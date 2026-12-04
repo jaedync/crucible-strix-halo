@@ -115,19 +115,21 @@ jobs:
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.ccache
-          key: ccache-constraint-v1-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
+          path: ${{ runner.temp }}/ccache
+          key: ccache-constraint-v2-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
           restore-keys: |
-            ccache-constraint-v1-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
-            ccache-constraint-v1-g++14-
+            ccache-constraint-v2-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
+            ccache-constraint-v2-g++14-
       - name: Build and run constraint C++ tests
         env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
           CCACHE_COMPILERCHECK: content
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_SLOPPINESS: pch_defines,time_macros
           CCACHE_MAXSIZE: 1G
         run: |
+          mkdir -p "$CCACHE_DIR"
           ccache -z
           targets=$(make -s print-constraint-build)
           run_targets=$(make -s print-constraint-run)
@@ -162,13 +164,14 @@ jobs:
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.ccache
-          key: ccache-cpp-s${{ matrix.shard }}-v1-g++14-${{ github.sha }}
+          path: ${{ runner.temp }}/ccache
+          key: ccache-cpp-s${{ matrix.shard }}-v2-g++14-${{ github.sha }}
           restore-keys: |
-            ccache-cpp-s${{ matrix.shard }}-v1-g++14-
+            ccache-cpp-s${{ matrix.shard }}-v2-g++14-
             ccache-cpp-
       - name: Build and run C++ shard ${{ matrix.shard }}/${{ matrix.of }}
         env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
           CCACHE_COMPILERCHECK: content
           CCACHE_NOHASHDIR: 'true'
           CCACHE_BASEDIR: ${{ github.workspace }}
@@ -176,6 +179,7 @@ jobs:
           CCACHE_MAXSIZE: 1G
           SHARD_FILES: ${{ toJSON(matrix.files) }}
         run: |
+          mkdir -p "$CCACHE_DIR"
           ccache -z
           build_targets=$(python3 -c 'import json,os; print(" ".join(json.loads(os.environ["SHARD_FILES"])))')
           make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $build_targets
@@ -183,7 +187,9 @@ jobs:
           shard_run=$(python3 -c '
           import json, os, sys
           shard = set(json.loads(os.environ["SHARD_FILES"]))
+          timings = json.load(open(".ci/timings-cpp.json")).get("files", {})
           runnable = [t for t in sys.argv[1:] if t in shard]
+          runnable.sort(key=lambda t: (-float(timings.get(t, 0.0)), t))
           print(" ".join(runnable))
           ' $all_run)
           if [ -n "$shard_run" ]; then

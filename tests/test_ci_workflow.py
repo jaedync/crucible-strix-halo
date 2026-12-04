@@ -137,6 +137,44 @@ class CiWorkflowTests(unittest.TestCase):
                                    cwd=repo, capture_output=True, text=True, check=True)
                 self.assertEqual(r.stdout.strip(), "full", f"canary {canary} was NOT forced to full!")
 
+    def test_ccache_dir_matches_cache_path(self):
+        """Every ccache actions/cache step must use the same directory as CCACHE_DIR (no ~/.ccache vs ~/.cache/ccache miss)."""
+        text = WORKFLOW.read_text()
+        cache_paths = re.findall(r"name:\s+Restore ccache[\s\S]*?path:\s+(\S+)", text)
+        ccache_dirs = re.findall(r"CCACHE_DIR:\s+(\S+)", text)
+        self.assertGreaterEqual(len(cache_paths), 2)
+        self.assertEqual(len(ccache_dirs), len(cache_paths),
+                         f"CCACHE_DIR count {len(ccache_dirs)} != ccache cache path count {len(cache_paths)}")
+        for path, cdir in zip(cache_paths, ccache_dirs):
+            self.assertFalse(path.startswith("~"), f"avoid unexpanded tilde in ccache path: {path}")
+            self.assertEqual(path, cdir, f"cache path {path} != CCACHE_DIR {cdir}")
+
+    def test_run_cpp_shard_does_not_head_of_line_block(self):
+        """A long test in slot 1 must not block later tests from running in slot 2."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            marker = t / "fast3.done"
+            slow = t / "slow.sh"
+            slow.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"for _ in $(seq 1 250); do [ -f '{marker}' ] && exit 0; sleep 0.02; done\n"
+                f"echo 'head-of-line blocked: fast3 never ran while slow held slot 1' >&2\n"
+                f"exit 1\n"
+            )
+            slow.chmod(0o755)
+            fasts = []
+            for i in (1, 2, 3):
+                p = t / f"fast{i}.sh"
+                body = f"#!/usr/bin/env bash\ntouch '{marker}'\n" if i == 3 else "#!/usr/bin/env bash\nexit 0\n"
+                p.write_text(body)
+                p.chmod(0o755)
+                fasts.append(str(p))
+            r = subprocess.run(
+                ["bash", str(CI_DIR / "run_cpp_shard.sh"), "2", str(slow), *fasts],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

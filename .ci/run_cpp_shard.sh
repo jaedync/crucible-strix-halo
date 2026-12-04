@@ -25,28 +25,26 @@ run_one() {
   fi
 }
 
-pids=()
-names=()
+active=0
 idx=0
 status=0
 for bin in "$@"; do
   idx=$((idx + 1))
   run_one "$bin" "$idx" &
-  pids+=("$!")
-  names+=("$bin")
-  if [ "${#pids[@]}" -ge "$jobs" ]; then
-    if ! wait "${pids[0]}"; then
+  active=$((active + 1))
+  if [ "$active" -ge "$jobs" ]; then
+    if ! wait -n; then
       status=1
     fi
-    pids=("${pids[@]:1}")
-    names=("${names[@]:1}")
+    active=$((active - 1))
   fi
 done
 
-for pid in "${pids[@]}"; do
-  if ! wait "$pid"; then
+while [ "$active" -gt 0 ]; do
+  if ! wait -n; then
     status=1
   fi
+  active=$((active - 1))
 done
 
 exit "$status"
