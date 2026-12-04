@@ -125,6 +125,7 @@ void TestSampledDFlashParity() {
 
   assert(r_df.ids == r_serial.ids);
   assert(df_emitted == ref_emitted);
+  assert(committed_end == int(df_eng.Length()));
   assert(r_df.accepted > 0);
   assert(r_df.forwards < r_serial.forwards);
 
@@ -133,24 +134,31 @@ void TestSampledDFlashParity() {
   MockDFlashEngine cut_eng;
   NoopMetrics m2;
   std::vector<int> cut_emitted;
-  int calls = 0, empty_calls = 0;
+  int calls = 0, empty_calls = 0, commit_calls = 0, last_draft_depth = -1;
   SampledGenerationOptions cut_opt = df_opt;
   cut_opt.dflash_draft = [&](int anchor, int cur_pos, int limit) {
     if (++calls % 2 == 0) {
       ++empty_calls;
+      last_draft_depth = 0;
       return std::vector<int>{};
     }
-    return df_opt.dflash_draft(anchor, cur_pos, limit);
+    auto out = df_opt.dflash_draft(anchor, cur_pos, limit);
+    last_draft_depth = int(out.size());
+    return out;
   };
   int cut_committed = int(prompt.size());
   cut_opt.dflash_commit = [&](int pos0, int count) {
+    // Must not fire when depth == 0 (a plain verify step commits its single row inside Engine::Forward).
+    assert(last_draft_depth > 0);
     assert(pos0 >= cut_committed);
     assert(count >= 1);
+    ++commit_calls;
     cut_committed = pos0 + count;
   };
   auto r_cut = GenerateSampled(cut_eng, prompt, cut_opt, stk.data(), carry.data(), copy,
                                [&](int t) { cut_emitted.push_back(t); }, m2);
   assert(empty_calls > 0);
+  assert(commit_calls == calls - empty_calls);
   assert(r_cut.ids == r_serial.ids);
   assert(cut_emitted == ref_emitted);
 }
@@ -257,13 +265,25 @@ int main() {
     DFlashSelectorGreedyWalkRef(ids0, unary0, hproj, pred_cb.data(), succ_cb.data(), 1, P, K, R, out0);
     assert(out0[0] == -1 && out0[1] == -1);
     assert(DFlashProposalCount(out0, P) == 0);
-    // Rows with some -1 candidates (small V, partial NaN): skip the -1 entries and keep the valid ones.
-    int idsp[P * K] = {3, -1, -1, -1, 6, -1};
-    float unaryp[P * K] = {1.0f, -INFINITY, -INFINITY, -INFINITY, 0.8f, -INFINITY};
+    // Rows with some -1 candidates (small V, partial NaN): skip the -1 entries even if their unary score is huge.
+    // Pad succ_cb with one row before index 0 so reading cid == -1 stays inside valid storage if the guard were absent.
+    // Place valid candidate first and -1 second so a higher score on -1 would overwrite best_id if cid < 0 were not skipped.
+    std::vector<uint16_t> succ_padded((V + 1) * R, DFlashFloatToBf16(0.f));
+    for (int r = 0; r < R; ++r) succ_padded[r] = DFlashFloatToBf16(100.f);  // poisoned row at index -1
+    std::copy(succ_cb.begin(), succ_cb.end(), succ_padded.begin() + R);
+    int idsp[P * K] = {3, -1, -1, 6, -1, -1};
+    float unaryp[P * K] = {1.0f, 100.0f, -INFINITY, 0.8f, 100.0f, -INFINITY};
     int outp[P] = {};
-    DFlashSelectorGreedyWalkRef(idsp, unaryp, hproj, pred_cb.data(), succ_cb.data(), 1, P, K, R, outp);
+    DFlashSelectorGreedyWalkRef(idsp, unaryp, hproj, pred_cb.data(), succ_padded.data() + R, 1, P, K, R, outp);
     assert(outp[0] == 3 && outp[1] == 6);
     assert(DFlashProposalCount(outp, P) == 2);
+    // Also cover -1 in slot 0 followed by a valid candidate.
+    int idsp2[P * K] = {-1, 3, -1, -1, 6, -1};
+    float unaryp2[P * K] = {-INFINITY, 1.0f, -INFINITY, -INFINITY, 0.8f, -INFINITY};
+    int outp2[P] = {};
+    DFlashSelectorGreedyWalkRef(idsp2, unaryp2, hproj, pred_cb.data(), succ_padded.data() + R, 1, P, K, R, outp2);
+    assert(outp2[0] == 3 && outp2[1] == 6);
+    assert(DFlashProposalCount(outp2, P) == 2);
     // Normal rows: the count is the full list.
     assert(DFlashProposalCount(out, P) == P);
   }

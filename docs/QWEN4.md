@@ -25,7 +25,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.4` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.5` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -73,11 +73,37 @@ draft head instead of the larger `exl3` draft head.
 `tools/fetch_qwen4_mtp_bf16.py` uses HTTP Range requests to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor
 from `Qwen/Qwen4-35B-A3B-FP8` into `mtp_fc_hidden_bf16.safetensors` (or extracts it offline with `--from-local DIR`).
 `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` quantizes `mtp.fc_hidden` to 5-bit EXL3, which lowers MTP acceptance; adding
-this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s decode.
+this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s greedy decode.
 
-## Measured results (v0.41.5 to v0.42.0)
+## Default sampling and greedy vs sampled speed
 
-Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`):
+From `v0.42.5`, Qwen4 checkpoints run with thinking on by default (template effort `high`; use `--default-thinking off`
+to turn it off) and apply the Qwen4-35B-A3B model-card sampling defaults for any omitted request field:
+
+| Effective mode | `temperature` | `top_p` | `top_k` | `min_p` | `presence_penalty` |
+|---|---:|---:|---:|---:|---:|
+| Thinking (default) | `1.0` | `0.95` | `20` | `0.0` | `0.0` |
+| Non-thinking (`enable_thinking: false`) | `0.7` | `0.80` | `20` | `0.0` | `1.5` |
+
+Request fields override serve flags, and serve flags (`--temperature`, `--top-k`, `--top-p`, `--min-p`,
+`--presence-penalty`) override the model-card defaults. Scoring requests stay greedy with no penalty. A request with
+`max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the non-thinking sampling
+defaults to unset fields; a request that omits `max_tokens` receives all remaining context room (`--default-max-tokens
+max`) and keeps thinking on. For pure greedy decoding on Qwen4, send `temperature: 0` and `presence_penalty: 0` in
+non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`, or with `--top-k 0 --top-p 1`
+added for explicit neutral filters). Sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking
+mode, which is deterministic but not pure greedy.
+
+Speculative drafting accepts fewer draft tokens under sampling than under greedy decoding. Default sampled Qwen4
+requests therefore decode more slowly than the greedy MTP speeds in the tables below. With the model-card sampling
+defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on both EXL3 packs (draft acceptance
+dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
+balanced power profile, 1,536-token budget; each mode produced a different answer).
+
+## Measured results (v0.41.5 to v0.42.0, greedy unless noted)
+
+Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`). All decode speeds below are greedy
+decoding (`temperature=0`, no presence penalty) except the explicitly marked sampled DFlash2 row:
 
 ### ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw (K8 head/dense/shared/PLE, K5 routed, v0.42.0)
 

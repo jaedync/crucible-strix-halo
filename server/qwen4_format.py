@@ -36,6 +36,11 @@ MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
 HIDDEN_SIZE = 2048
 VOCAB_SIZE = 248320
 MAX_POSITION_EMBEDDINGS = 1048576
+# Qwen/Qwen4-35B-A3B README "Best Practices" (generation_config.json: do_sample true, T 1.0, top_k 20, top_p 0.95): the
+# server defaults of a request that leaves the field out, by its effective thinking mode. A serve flag and
+# a request field win. repetition_penalty 1.0 is the server's neutral value already.
+VENDOR_THINKING = dict(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0)
+VENDOR_NON_THINKING = dict(temperature=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5)
 
 # Canonical control-token strings (encoding_qwen4.py) and exact Qwen3.5/Qwen4 vocabulary IDs.
 ENDOFTEXT = "<|endoftext|>"

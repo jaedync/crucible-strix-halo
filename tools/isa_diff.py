@@ -30,6 +30,7 @@ BEFORE and AFTER may be bare code objects (.hsaco) in both modes. Exit codes as 
 Run it where the ROCm LLVM tools are (/opt/rocm); `--llvm` or LLVM_BIN picks a dir.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import json
@@ -73,13 +74,21 @@ def find_llvm(explicit=None):
     raise RuntimeError("no llvm-objdump found; pass --llvm DIR or set LLVM_BIN")
 
 
-def extract_code_object(binary, workdir, llvm, arch="gfx1151"):
-    """Unbundle the `arch` code object of `binary` into workdir. The tool writes beside its input, so it reads a
-    symlink in workdir (the binary may sit in a read-only folder)."""
+def extract_code_objects(binary, workdir, llvm, arch="gfx1151"):
+    """Unbundle all non-empty `arch` code objects of `binary` into workdir, sorted by bundle name."""
     link = Path(workdir) / "bin"
     link.symlink_to(Path(binary).resolve())
     subprocess.run([llvm / "llvm-objdump", "--offloading", str(link)], check=True, capture_output=True, text=True)
-    found = [p for p in Path(workdir).iterdir() if p.name.endswith(arch) and p.stat().st_size > 0]
+    found = sorted((p for p in Path(workdir).iterdir() if p.name.endswith(arch) and p.stat().st_size > 0),
+                   key=lambda p: p.name)
+    if not found:
+        raise RuntimeError(f"{binary}: found no non-empty {arch} code object")
+    return found
+
+
+def extract_code_object(binary, workdir, llvm, arch="gfx1151"):
+    """Unbundle the single `arch` code object of `binary` into workdir."""
+    found = extract_code_objects(binary, workdir, llvm, arch)
     if len(found) != 1:
         raise RuntimeError(f"{binary}: expected one non-empty {arch} code object, found {[p.name for p in found]}")
     return found[0]
@@ -90,8 +99,13 @@ def is_code_object(path, llvm):
     return "AMDGPU" in header
 
 
+def open_code_objects(path, workdir, llvm, arch):
+    """All `arch` code objects of a host binary, or `[Path(path)]` for a bare code object (.hsaco)."""
+    return [Path(path)] if is_code_object(path, llvm) else extract_code_objects(path, workdir, llvm, arch)
+
+
 def open_code_object(path, workdir, llvm, arch):
-    """The code object itself for a bare one (.hsaco), else the unbundled `arch` object of a host binary."""
+    """The code object itself for a bare one (.hsaco), else the single unbundled `arch` object of a host binary."""
     return Path(path) if is_code_object(path, llvm) else extract_code_object(path, workdir, llvm, arch)
 
 
@@ -181,12 +195,52 @@ def demangle(names, llvm):
     return dict(zip(names, out.splitlines()))
 
 
+def _merge_code_objects(per_co):
+    """Merge per-code-object (units, kds) maps without silent overwrites; order-independent across bundle slots."""
+    if len(per_co) == 1:
+        return per_co[0]
+    u_counts, k_counts = {}, {}
+    for units, kds in per_co:
+        for name in units:
+            u_counts[name] = u_counts.get(name, 0) + 1
+        for name in kds:
+            k_counts[name] = k_counts.get(name, 0) + 1
+    out_u, out_k = {}, {}
+    for units, kds in per_co:
+        anchor = sorted(kds)[0] if kds else (sorted(units)[0] if units else "empty")
+        for name, text in units.items():
+            key = name if u_counts[name] == 1 else f"{name} [{anchor}]"
+            while key in out_u:
+                key += "*"
+            out_u[key] = text
+        for name, digest in kds.items():
+            key = name if k_counts[name] == 1 else f"{name} [{anchor}]"
+            while key in out_k:
+                key += "*"
+            out_k[key] = digest
+    return out_u, out_k
+
+
+def _load_one_unit(co, llvm):
+    syms, units = disassemble(co, llvm)
+    kds = {n: "" for _, _, n in syms if n.endswith(".kd")}
+    return (units, kds), hashlib.sha256(co.read_bytes()).hexdigest()
+
+
 def load_units(binary, llvm, arch):
-    """Normalized function texts of one binary, and the sha256 of its code object."""
+    """Normalized function texts of one binary (single or multi code object), and a combined code-object sha256."""
     with tempfile.TemporaryDirectory(prefix="isa_diff_") as work:
-        co = open_code_object(binary, work, llvm, arch)
-        syms, units = disassemble(co, llvm)
-        return units, hashlib.sha256(co.read_bytes()).hexdigest()
+        cos = open_code_objects(binary, work, llvm, arch)
+        if len(cos) == 1:
+            rows = [_load_one_unit(cos[0], llvm)]
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, len(cos))) as pool:
+                rows = list(pool.map(lambda c: _load_one_unit(c, llvm), cos))
+        per_co = [r[0] for r in rows]
+        hashes = [r[1] for r in rows]
+        merged_u, _ = _merge_code_objects(per_co)
+        digest = hashes[0] if len(hashes) == 1 else hashlib.sha256("\n".join(sorted(hashes)).encode()).hexdigest()
+        return merged_u, digest
 
 
 def disassemble(co, llvm):
@@ -335,12 +389,21 @@ def kernel_descriptors(co, llvm, syms):
     return {n: hashlib.sha256(masked(a, s)).hexdigest() for a, s, n in syms if n.endswith(".kd")}
 
 
+def _load_one_strict(co, llvm):
+    syms, units = disassemble(co, llvm)
+    return strip_fill(units), kernel_descriptors(co, llvm, syms)
+
+
 def load_strict(path, llvm, arch):
-    """(function texts without fill, kernel descriptor hashes) of a binary or of a bare code object."""
+    """(function texts without fill, kernel descriptor hashes) across all `arch` code objects of a binary or .hsaco."""
     with tempfile.TemporaryDirectory(prefix="isa_same_") as work:
-        co = open_code_object(path, work, llvm, arch)
-        syms, units = disassemble(co, llvm)
-        return strip_fill(units), kernel_descriptors(co, llvm, syms)
+        cos = open_code_objects(path, work, llvm, arch)
+        if len(cos) == 1:
+            per_co = [_load_one_strict(cos[0], llvm)]
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, len(cos))) as pool:
+                per_co = list(pool.map(lambda c: _load_one_strict(c, llvm), cos))
+        return _merge_code_objects(per_co)
 
 
 def same_main(argv):

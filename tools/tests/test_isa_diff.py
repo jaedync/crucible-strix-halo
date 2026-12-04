@@ -181,3 +181,56 @@ def test_makefile_gives_the_rocm_prefix_to_the_state_epoch_stamp():
     assert stamp, "no state_epoch stamp line"
     for line in stamp:
         assert "ROCM_PATH='$(call shq,$(ROCM_PATH))'" in line and "HIPCC='$(call shq,$(HIPCC))'" in line, line
+
+
+def test_same_mode_compares_multi_code_object_binaries_per_object(tmp_path, monkeypatch, capsys):
+    """Modular release engines carry multiple gfx1151 code objects; same mode must compare every object without overwrite."""
+    llvm = _tool(tmp_path / "llvm")
+    bin_a = tmp_path / "a.bin"
+    bin_b = tmp_path / "b.bin"
+    bin_c = tmp_path / "c.bin"
+    for p in (bin_a, bin_b, bin_c):
+        p.write_bytes(b"ELF-HOST")
+
+    # Binary layouts: (a) and (b) carry identical code objects in reversed bundle order; (c) changes one shared helper.
+    layouts = {
+        bin_a.resolve(): [
+            ("bin.0.hipv4-amdgcn-amd-amdhsa--gfx1151", {"ka": "s_mov_b32 s0, 1\ns_endpgm", "helper": "s_nop 1\ns_endpgm"}, {"ka.kd": "h1"}),
+            ("bin.1.hipv4-amdgcn-amd-amdhsa--gfx1151", {"kb": "s_mov_b32 s0, 2\ns_endpgm", "helper": "s_nop 2\ns_endpgm"}, {"kb.kd": "h2"}),
+        ],
+        bin_b.resolve(): [
+            ("bin.0.hipv4-amdgcn-amd-amdhsa--gfx1151", {"kb": "s_mov_b32 s0, 2\ns_endpgm", "helper": "s_nop 2\ns_endpgm"}, {"kb.kd": "h2"}),
+            ("bin.1.hipv4-amdgcn-amd-amdhsa--gfx1151", {"ka": "s_mov_b32 s0, 1\ns_endpgm", "helper": "s_nop 1\ns_endpgm"}, {"ka.kd": "h1"}),
+        ],
+        bin_c.resolve(): [
+            ("bin.0.hipv4-amdgcn-amd-amdhsa--gfx1151", {"ka": "s_mov_b32 s0, 1\ns_endpgm", "helper": "s_nop 9\ns_endpgm"}, {"ka.kd": "h1"}),
+            ("bin.1.hipv4-amdgcn-amd-amdhsa--gfx1151", {"kb": "s_mov_b32 s0, 2\ns_endpgm", "helper": "s_nop 2\ns_endpgm"}, {"kb.kd": "h2"}),
+        ],
+    }
+    co_data = {}
+
+    def fake_run(cmd, **kwargs):
+        if Path(cmd[0]).name == "llvm-readelf" and "-h" in cmd:
+            return type("R", (), {"stdout": "Machine: Advanced Micro Devices X86-64"})()
+        if Path(cmd[0]).name == "llvm-objdump" and "--offloading" in cmd:
+            link = Path(cmd[-1])
+            target = link.resolve()
+            for fname, units, kds in layouts[target]:
+                out = link.parent / fname
+                out.write_bytes(b"CO")
+                co_data[out] = (units, kds)
+            return type("R", (), {"stdout": ""})()
+        raise AssertionError(f"unexpected subprocess: {cmd}")
+
+    monkeypatch.setattr(isa_diff.subprocess, "run", fake_run)
+    monkeypatch.setattr(isa_diff, "disassemble", lambda co, _llvm: ([], co_data[Path(co)][0]))
+    monkeypatch.setattr(isa_diff, "kernel_descriptors", lambda co, _llvm, _syms: co_data[Path(co)][1])
+
+    # Reversed code object order with identical code -> SAME ISA (rc=0)
+    assert isa_diff.same_main([str(bin_a), str(bin_b), "--llvm", str(llvm)]) == 0
+    assert "SAME ISA" in capsys.readouterr().out
+
+    # Mutated duplicate helper inside object 0 -> ISA DIFFERS (rc=1) without silent overwrite by object 1
+    assert isa_diff.same_main([str(bin_a), str(bin_c), "--llvm", str(llvm)]) == 1
+    out = capsys.readouterr().out
+    assert "ISA DIFFERS" in out and "helper" in out

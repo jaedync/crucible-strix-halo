@@ -116,12 +116,14 @@ def hy4_start(args, parser):
     from . import hy4_format, qwen4_format
     build = Path(__file__).resolve().parents[1] / "build/engine"
     args.native_positions = ROPE_NATIVE_POSITIONS
+    args.qwen4 = False
     if hy4_format.is_hy4(args.checkpoint):
         parser.error(f"{args.checkpoint} is a Hy4-flash checkpoint: this release has no engine for it")
     if qwen4_format.is_qwen4(args.checkpoint):
         if args.engine is None: args.engine = build / qwen4_format.ENGINE_NAME
         if not args.model_name: args.model_name = qwen4_format.MODEL_NAME
         args.native_positions = qwen4_format.MAX_POSITION_EMBEDDINGS
+        args.qwen4 = True
         return
     if args.dflash is not None:
         parser.error("--dflash is only supported for Qwen4-35B-A3B checkpoints")
@@ -269,6 +271,9 @@ def main():
                         help="Server default top_p for requests that send none (default 1, off).")
     parser.add_argument("--min-p", type=float, default=None, metavar="0..1",
                         help="Server default min_p for requests that send none (default 0, off).")
+    parser.add_argument("--presence-penalty", type=float, default=None, metavar="-2..2",
+                        help="Server default presence_penalty for requests that send none (default 0, off; a Qwen4 "
+                             "non-thinking request gets 1.5, the vendor value). A scoring request keeps 0.")
     # Default max, so a client that sends no count is not cut at 128 tokens. ./crucible start runs this server, so
     # it gets the same default. The library default (api.ServerDefaults, 128) stays for direct callers of validate_request.
     parser.add_argument("--default-max-tokens", default=MAX_ALL, metavar=f"1..{MAX_COUNT}|max",
@@ -345,9 +350,10 @@ def main():
                              "counts of draft tokens by position, turn class and rejected target token to "
                              "DIR/draft-stats-DAY.json. Counts of single token IDs only; the engine merges each "
                              "request before it reports.")
-    parser.add_argument("--default-thinking", choices=("on", "off"), default="off",
-                        help="Thinking for chat requests that set no thinking field. The checkpoint template, "
-                             "other engines, and Halogen use on; off keeps older clients and benchmarks unchanged.")
+    parser.add_argument("--default-thinking", choices=("on", "off"), default=None,
+                        help="Thinking for chat requests that set no thinking field (default on for a Qwen4 checkpoint, "
+                             "effort high, as the Qwen card; off for the other models). The checkpoint template, other engines, "
+                             "and Halogen use on; off keeps older clients and benchmarks unchanged.")
     parser.add_argument("--systemd", action="store_true",
                         help="Run as a systemd Type=notify service (the unit that ./crucible service install writes sets "
                              "it): tell systemd when the engine is loaded and the port listens, feed the watchdog while "
@@ -357,6 +363,8 @@ def main():
                              f"(default {WATCHDOG_STALL_DEFAULT}). A hung engine is found within this time plus WatchdogSec.")
     args = parser.parse_args()
     hy4_start(args, parser)
+    # Qwen4: thinking on by default (the Qwen card; template effort high, qwen4_format.template_effort).
+    default_thinking = (args.default_thinking or ("on" if args.qwen4 else "off")) == "on"
     # The three service names leave the environment here, so that no later child process inherits them.
     notifier = Notifier.from_environ(os.environ)
     if not args.systemd:
@@ -401,12 +409,19 @@ def main():
     if room != "auto" and not (room.isdecimal() and int(room) <= 262144):
         parser.error("--thinking-answer-room must be auto or a token count in [0,262144]")
     try:
-        sampling = {name: getattr(args, name) for name in ("temperature", "top_k", "top_p", "min_p")
+        sampling = {name: getattr(args, name) for name in ("temperature", "top_k", "top_p", "min_p", "presence_penalty")
                     if getattr(args, name) is not None}
         count = args.default_max_tokens
         if count != MAX_ALL and not count.isdecimal():
             parser.error(f"--default-max-tokens must be a count in [1,{MAX_COUNT}] or {MAX_ALL}")
-        defaults = ServerDefaults.checked(**sampling, max_tokens=count if count == MAX_ALL else int(count))
+        count = count if count == MAX_ALL else int(count)
+        non_thinking = None
+        if getattr(args, "qwen4", False):
+            # Apply the Qwen model card defaults for the request's thinking mode, under any serve flags.
+            from .qwen4_format import VENDOR_NON_THINKING, VENDOR_THINKING
+            non_thinking = ServerDefaults.checked(**(VENDOR_NON_THINKING | sampling), max_tokens=count)
+            sampling = VENDOR_THINKING | sampling
+        defaults = ServerDefaults.checked(**sampling, max_tokens=count, non_thinking=non_thinking)
     except ApiError as error:
         parser.error(f"{error} (server default)")
     if not 0 <= args.mtp_window <= MAX_MTP_WINDOW:
@@ -633,7 +648,7 @@ def main():
         server = bind_server(args.host, args.port, handler_for(
             Service(backend, tokenizer, args.model_id, model_name=args.model_name,
                     clamp_max_tokens=args.clamp_max_tokens,
-                    default_thinking=args.default_thinking == "on", max_body_mib=args.max_body_mib,
+                    default_thinking=default_thinking, max_body_mib=args.max_body_mib,
                     thinking_answer_room=None if room == "auto" else int(room),
                     max_thinking_tokens=args.max_thinking_tokens, min_thinking_tokens=args.min_thinking_tokens,
                     stream_tool_calls=args.stream_tool_calls == "on", end_of_turn_guard=args.end_of_turn_guard == "on",

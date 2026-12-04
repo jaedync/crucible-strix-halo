@@ -310,7 +310,7 @@ The server protects itself against a bad client:
 - Prompt lookup is a server setting, not a request option. The server flag `--lookup N` sets the depth
   (`0` to `7`, default `7`; minimum match 8 tokens). A speculative request then also proposes earlier prompt or
   output tokens that follow the same 8 or more tokens. Use `--lookup 0` to turn it off. The output does not change.
-- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`off` unless set).
+- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for a Qwen4 checkpoint, else `off`, unless set).
 - `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, and `reasoning_effort` only.
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.
@@ -480,11 +480,24 @@ A field in the request always wins over a server default.
 | `--top-k` | an integer from `0` through `248320` | `0` (off) |
 | `--top-p` | a number from `0` through `1` | `1` (off) |
 | `--min-p` | a number from `0` through `1` | `0` (off) |
+| `--presence-penalty` | a number from `-2` through `2` | `0` (off) |
 | `--default-max-tokens` | an integer from `1` through `262144`, or `max` | `max` |
 
 - The server checks each value at start. A bad value stops the start with exit code 2, before the engine loads.
-- Without these flags, requests stay greedy (temperature 0) and receive all remaining context room when `max_tokens` is
-  omitted (`--default-max-tokens max`).
+- Without these flags, a Flash-Next request stays greedy (temperature 0) and receives all remaining context room when
+  `max_tokens` is omitted (`--default-max-tokens max`).
+- A Qwen4 checkpoint has other defaults: the values of the Qwen4-35B-A3B model card. A request with no thinking field
+  runs with thinking on (effort `high`; `--default-thinking off` changes this). A field that the request does not send
+  gets the value of its thinking mode. A serve flag replaces the model card value, and a request field wins over both.
+
+  | Mode | temperature | top_p | top_k | min_p | presence_penalty |
+  | --- | --- | --- | --- | --- | --- |
+  | thinking | 1.0 | 0.95 | 20 | 0 | 0 |
+  | non-thinking | 0.7 | 0.80 | 20 | 0 | 1.5 |
+
+  For greedy output on Qwen4, send `temperature` 0, `top_k` 0, `top_p` 1 and `presence_penalty` 0, or start the server
+  with `--temperature 0 --top-k 0 --top-p 1 --presence-penalty 0`. A scoring request stays greedy with no penalty.
+  Sampling accepts fewer drafts than greedy decoding, so a Qwen4 request with these defaults decodes more slowly.
 - `--default-max-tokens max` gives a request that has no `max_tokens` and no `max_completion_tokens` all the
   context room after its prompt. The room is `context - prompt tokens + 1`, the same room that `--clamp-max-tokens`
   uses. The rule applies to that request only.
@@ -509,8 +522,8 @@ Qwen recommends sampling for thinking mode: `temperature=1.0`, `top_p=0.95`, `to
 (model card of Qwen3.8-Flash-Next, section "Best Practices"). For non-thinking mode, Qwen recommends
 `temperature=0.7`, `top_p=0.8`, `top_k=20`, `min_p=0.0`.
 The card also warns of endless repetition and suggests `presence_penalty` (from `0` to `2`), which this server applies.
-Qwen recommends sampling, not greedy decoding (the Crucible default), for thinking mode.
-Example for thinking mode, with all the context room for the output:
+Qwen recommends sampling, not greedy decoding (the Crucible default for Flash-Next), for thinking mode.
+A Qwen4 checkpoint uses its own card values by default (see above). Example for Flash-Next thinking mode, with all the context room for the output:
 
 ```bash
 python -m server "$CKPT" --engine build/engine/crucible --ctx 32768 \

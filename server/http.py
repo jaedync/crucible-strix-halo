@@ -14,7 +14,8 @@ from os.path import basename
 from traceback import extract_tb
 from . import anthropic, lenient, messages_api, metrics, responses_api
 from . import ablation, qwen4_format, tool_tail
-from .api import DEFAULTS, LEGACY_MODEL, MTP_WINDOW, PENALTY_FIELDS, STOP_IDS, ApiError, validate_request
+from .api import (DEFAULTS, LEGACY_MODEL, MTP_WINDOW, PENALTY_FIELDS, SAMPLING_DEFAULT_FIELDS, STOP_IDS, ApiError,
+                  validate_request)
 from .hosts import REFUSED, host_allowed
 from .request_id import DEFAULT_CLIENT_REQUEST_ID_HEADER
 from .response import CompletionResponse
@@ -359,7 +360,15 @@ class Service:
         ids, offsets = self.prompt_ids(request)
         fitted = self.fit(request, len(ids))
         if self.skips_thinking(fitted) and self.fits(ids, fitted):
-            off = replace(request, enable_thinking=False, thinking_skipped_by=SKIPPED_BY)
+            updates = dict(enable_thinking=False, thinking_skipped_by=SKIPPED_BY)
+            if self.defaults.non_thinking is not None:
+                nt = self.defaults.non_thinking
+                vocab = getattr(getattr(self.backend, "model_info", None), "vocab", LEGACY_MODEL.vocab)
+                for name in SAMPLING_DEFAULT_FIELDS:
+                    if name not in request.supplied_sampling:
+                        value = getattr(nt, name)
+                        updates[name] = min(value, vocab) if name == "top_k" else value
+            off = replace(request, **updates)
             off_ids, off_offsets = self.prompt_ids(off)
             off_fitted = self.fit(off, len(off_ids))
             if self.fits(off_ids, off_fitted):

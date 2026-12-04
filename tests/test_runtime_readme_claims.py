@@ -1,4 +1,4 @@
-"""engine/runtime/README.md makes no claim that the docs removed (desk seq 24, Nov 13): a restored state is not always bitwise
+"""engine/runtime/README.md makes no claim that the docs removed: a restored state is not always bitwise
 the state of a fresh prefill (ARCHITECTURE.md exception: a state that holds decode rows), and the cache state can change
 the output in that case. The public ARCHITECTURE.md lost the same two claims (docs lane 181894c)."""
 import unittest

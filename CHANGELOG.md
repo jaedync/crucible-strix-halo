@@ -3,6 +3,31 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.5 (2026-12-04)
+
+Release v0.42.5 enables Qwen4-35B-A3B model-card sampling and thinking mode (effort `high`) by default on Qwen4
+checkpoints, adds `--presence-penalty`, adds multi-code-object comparison to `tools/isa_diff.py`, and strengthens
+the DFlash2 CPU regression tests.
+
+### Qwen4 sampling defaults and tooling
+
+- Enabled Qwen4-35B-A3B model-card sampling defaults and thinking mode (template effort `high`) on Qwen4 checkpoints
+  when request fields are omitted: thinking uses `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`,
+  `presence_penalty=0.0`; non-thinking uses `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`,
+  `presence_penalty=1.5`. Request fields override serve flags, serve flags override model-card defaults, scoring
+  requests stay greedy with no penalty, and Qwen3.8-Flash-Next keeps greedy decoding and thinking off by default.
+  A thinking request with `max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the
+  non-thinking sampling defaults to unset fields. For pure greedy output on Qwen4, send `temperature: 0` and
+  `presence_penalty: 0` in non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`);
+  sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking mode, which is deterministic but not
+  pure greedy.
+- Added `--presence-penalty` to `python3 -m server` (`-2` through `2`, default `0`; `server/tests/test_qwen4_vendor_sampling.py`).
+- Added mutation-killing CPU tests for the DFlash2 negative-candidate skip and empty-draft commit guard
+  (`tests/qwen4_dflash2_test.cpp`).
+- Updated `tools/isa_diff.py` (`same` and default modes) to compare every `gfx1151` code object of modular
+  multi-object engine binaries (`tools/tests/test_isa_diff.py`).
+- Updated `docs/QWEN4.md` with the Qwen4 sampling defaults and greedy vs sampled speed note.
+
 ## v0.42.4 (2026-12-04)
 
 Release v0.42.4 updates the changelog ordering tests (`tests/test_changelog_v0380.py` through

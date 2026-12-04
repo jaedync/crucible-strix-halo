@@ -1,5 +1,5 @@
 """Validate the supported OpenAI request subset before queueing GPU work."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import secrets
 from . import ablation
@@ -28,6 +28,7 @@ VOCAB = LEGACY_MODEL.vocab
 # serve --default-max-tokens max: a request without a count gets all the context room after its prompt (http.Service.fit).
 MAX_ALL = "max"
 MAX_COUNT = 262144
+SAMPLING_DEFAULT_FIELDS = ("temperature", "top_k", "top_p", "min_p", "presence_penalty")
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,10 @@ class ServerDefaults:
     # server/hy4_format.py) has 0 and 0, so its engine gets only spec 0 requests.
     spec: int = 7
     max_spec: int = 7
+    presence_penalty: float = 0.0
+    # The sampling of a request whose effective mode is non-thinking, when it differs (Qwen4 vendor values,
+    # qwen4_format.VENDOR_NON_THINKING); None: these defaults for both modes.
+    non_thinking: "ServerDefaults | None" = None
 
     @classmethod
     def checked(cls, **fields):
@@ -51,6 +56,8 @@ class ServerDefaults:
         for name, high in (("temperature", 2), ("top_p", 1), ("min_p", 1)):
             if name in values:
                 values[name] = number(values[name], name, 0, high)
+        if "presence_penalty" in values:
+            values["presence_penalty"] = number(values["presence_penalty"], "presence_penalty", -2, 2) + 0.0
         if "top_k" in values:
             values["top_k"] = integer(values["top_k"], "top_k", 0, VOCAB)
         if "max_tokens" in values and values["max_tokens"] != MAX_ALL:
@@ -60,8 +67,15 @@ class ServerDefaults:
     def describe(self):
         """The values that differ from the built-in ones, for the start line (empty when none)."""
         built_in = ServerDefaults()
-        return ", ".join(f"{name} {getattr(self, name)}" for name in ("temperature", "top_k", "top_p", "min_p", "max_tokens")
-                         if getattr(self, name) != getattr(built_in, name))
+        names = ("temperature", "top_k", "top_p", "min_p", "presence_penalty", "max_tokens")
+        text = ", ".join(f"{name} {getattr(self, name)}" for name in names if getattr(self, name) != getattr(built_in, name))
+        if self.non_thinking is not None:
+            text += "; non-thinking: " + ", ".join(f"{name} {getattr(self.non_thinking, name)}" for name in names[:5])
+        return text
+
+    def for_mode(self, thinking):
+        """The defaults of a request whose effective thinking mode is `thinking`."""
+        return self if thinking or self.non_thinking is None else self.non_thinking
 
 
 DEFAULTS = ServerDefaults()
@@ -139,6 +153,9 @@ class Request:
     # A continuation job of the server (think cap, end-of-turn guard): the client's prompt length. The engine counts
     # the IDs after it as output. None for the first job.
     penalty_prompt: int | None = None
+    # Sampling fields explicitly set in the client body (not defaulted). When --min-thinking-tokens switches a request
+    # from thinking to non-thinking, only fields outside this set take the non-thinking defaults.
+    supplied_sampling: frozenset = field(default=frozenset(), compare=False)
 
 def rendered_tools(tools):
     """`tools` without the `strict` key of each function, or None when no function has one."""
@@ -301,6 +318,15 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
         ablate = ablate or ablated
     if ablate and not ablate_available:
         raise ApiError(ablation.NO_REQUEST_MODE, "model")
+    # The sampling defaults follow the request's thinking mode (ServerDefaults.non_thinking, the Qwen4 vendor values).
+    thinking, effort, preserve, effort_word = thinking_controls(body, default_thinking)
+    defaults = defaults.for_mode(thinking)
+    supplied_sampling = frozenset(
+        name for name in SAMPLING_DEFAULT_FIELDS
+        if (body.get(name) is not None if name == "presence_penalty" else name in body)
+    )
+    if body.get("presence_penalty") is None and not asks_scores(body):  # a scoring request keeps the raw values
+        penalties["presence_penalty"] = defaults.presence_penalty
     # A scoring request needs temperature 0 (scoring_count), so a server default never applies to it.
     temperature = number(body.get("temperature", 0 if asks_scores(body) else defaults.temperature), "temperature", 0, 2)
     # A default above the vocabulary filters nothing, so it is capped instead of failing every request.
@@ -332,7 +358,6 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
     if draft_adapt == 1 and draft_head != "64k":
         raise ApiError("draft_adapt 1 requires the 64k head.", "draft_adapt")
     stream = boolean(body.get("stream", False), "stream")
-    thinking, effort, preserve, effort_word = thinking_controls(body, default_thinking)
     budget = thinking_budget(body)
     token_ids = boolean(body.get("return_token_ids", False), "return_token_ids")
     options = body.get("stream_options", {})
@@ -376,4 +401,4 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
                    crucible_metrics=metrics, preserve_thinking=preserve, effort_word=effort_word,
                    thinking_budget=budget, images=tuple(images), top_logprobs=top, max_tokens_all=fill, ablate=ablate,
                    constraint=constraint, render_tools=rendered_tools(tools) if structured or not render_strict else None,
-                   **penalties)
+                   supplied_sampling=supplied_sampling, **penalties)

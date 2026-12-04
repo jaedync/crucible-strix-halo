@@ -840,7 +840,11 @@ class HttpAndStartupIntegrationTests(unittest.TestCase):
             self.assertEqual(service.call_args.kwargs["model_name"], q4.MODEL_NAME)
             self.assertEqual(backend.call_args.kwargs["streams"], 4)
             self.assertEqual(backend.call_args.kwargs["conversation_cache_mib"], 2048)
-            self.assertEqual(service.call_args.kwargs["defaults"], ServerDefaults(max_tokens="max"))
+            # Qwen model card sampling by thinking mode (server/tests/test_qwen4_vendor_sampling.py).
+            self.assertEqual(service.call_args.kwargs["defaults"], ServerDefaults.checked(
+                **q4.VENDOR_THINKING, max_tokens="max",
+                non_thinking=ServerDefaults.checked(**q4.VENDOR_NON_THINKING, max_tokens="max")))
+            self.assertTrue(service.call_args.kwargs["default_thinking"])
 
             # Explicit --engine and --model-name override defaults
             code2, backend2, service2 = self._run_main(
