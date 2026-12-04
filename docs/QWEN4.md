@@ -21,7 +21,7 @@ ninja -C build/qwen4 crucible_qwen4
 cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 ```
 
-You can also download the prebuilt `crucible-qwen4` binary from the `v0.41.4` GitHub release assets.
+You can also download the prebuilt `crucible-qwen4` binary from the `v0.41.5` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -40,28 +40,31 @@ CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq --po
 ```
 
 `python3 -m server` detects Qwen4 from `config.json`, selects `build/engine/crucible-qwen4`, sets the default model ID
-to `qwen4-35b-a3b`, and enables the 1M native context limit.
+to `qwen4-35b-a3b`, and enables the 1M native context limit. If `mtp_fc_hidden_bf16.safetensors` is placed in a Qwen4
+EXL3 model folder, the engine loads it automatically for higher MTP acceptance.
 
-## Measured results (v0.41.4)
+## Measured results (v0.41.5)
 
 Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`):
 
-### Qwen/Qwen4-35B-A3B-FP8 (v0.41.4 vs v0.41.2 vs Day-0 v0.41.1)
+### Qwen/Qwen4-35B-A3B-FP8
 
-| Metric | Day-0 v0.41.1 | v0.41.2 | v0.41.4 | Gain vs v0.41.1 |
+| Metric | Day-0 v0.41.1 | v0.41.2 | v0.41.5 | Gain vs v0.41.1 |
 |---|---:|---:|---:|---:|
 | Serial decode (`--spec 0`) | 24.03 tok/s | 31.22 tok/s | **37.0 to 38.3 tok/s** | **+59%** |
-| Coding/thinking MTP (`--spec 7`) | 35.31 tok/s | 49.06 tok/s | **60.88 tok/s** | **+72%** |
+| Coding/thinking MTP (`--spec 7`) | 35.31 tok/s | 49.06 tok/s | **68.78 tok/s** | **+95%** |
 | High-accept 4K MTP (`--spec 7`) | 46.06 tok/s | 65.47 tok/s | **87.19 tok/s** | **+89%** |
 
-With `--mtp-prefix 0`, high-accept 4K MTP reaches `99.34 tok/s`. All Qwen4 FP8 outputs keep bit-exact greedy parity.
+With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. All outputs keep bit-exact greedy parity.
 
 ### heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq (EXL3 4.08bpw, K4 PLE)
 
-| Metric | v0.41.4 |
+| Metric | v0.41.5 |
 |---|---:|
 | Serial decode (`--spec 0`) | **68.91 tok/s** |
-| 4K bulk prefill | **3,424 tok/s** |
+| Coding MTP (`--spec 7`, BF16 `mtp.fc_hidden`) | **120.40 tok/s** (75.0% accept) |
+| High-accept 4K MTP (`--mtp-prefix 256` / `0`) | **139.72 tok/s** / **149.02 tok/s** |
+| 4K bulk prefill | **3,421 to 3,424 tok/s** |
 | Greedy parity vs FP8 | **64/64 identical tokens** (`KL = 0.087`) |
 
 All Qwen4 kernels compile with zero scratch and zero register spills (`SCRATCH=0`, `VSPILL=0`, `SSPILL=0`).

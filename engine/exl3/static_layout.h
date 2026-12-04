@@ -32,15 +32,15 @@ template<class Checkpoint> class StaticLayout {
   void SetHc8(bool hc8) { hc8_ = hc8; }
   size_t bytes() const { return bytes_; }
   void Raw(const std::string& n) { Add(Payload(n)); }
-  void F32(const std::string& n) {
+  void F32(const std::string& n, bool allow_f32 = false) {
     const size_t b = Payload(n);
     const auto& info = ck_.Info(n);
-    if (info.dtype == "F32" && (b % 4) == 0) {
+    if (allow_f32 && info.dtype == "F32" && (b % 4) == 0) {
       Add(b);
       return;
     }
     if ((info.dtype != "F16" && info.dtype != "BF16") || b % 2)
-      throw std::invalid_argument("static layout needs a 16-bit or 32-bit float tensor: " + n);
+      throw std::invalid_argument("static layout needs a 16-bit float tensor: " + n);
     Add(CheckedBytesAdd(b, b));
   }
   void Concat(const std::vector<std::string>& names) {
@@ -49,6 +49,11 @@ template<class Checkpoint> class StaticLayout {
     Add(b);
   }
   void Lin(const std::string& p) {
+    if ((p == "mtp.fc_hidden" || p == "mtp.fc_embedding") && ck_.Has(p + ".weight") &&
+        ck_.Info(p + ".weight").dtype == "BF16") {
+      Raw(p + ".weight");
+      return;
+    }
     Raw(p + ".trellis"); Raw(p + ".suh"); Raw(p + ".svh");
   }
   void Hc(const std::string& p, bool inject) {
@@ -80,7 +85,8 @@ template<class Checkpoint> class StaticLayout {
       const std::string g = p + "linear_attn.";
       for (const std::string n : {"in_proj_qkv", "in_proj_z", "out_proj"}) Lin(g + n);
       Concat({g + "in_proj_a.weight", g + "in_proj_b.weight"});
-      for (const std::string n : {"conv1d.weight", "A_log", "dt_bias", "norm.weight"}) F32(g + n);
+      F32(g + "conv1d.weight");
+      for (const std::string n : {"A_log", "dt_bias", "norm.weight"}) F32(g + n, true);
     }
     const std::string m = p + "mlp.";
     Concat({m + "gate.weight", m + "shared_expert_gate.weight"});

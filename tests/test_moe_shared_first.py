@@ -53,7 +53,9 @@ int main() {
         # non-modular Make build preprocesses and compiles identical MoE kernel ISA).
         # Repinned on purpose by Qwen4 geometry generalization (constexpr kMidBlocks = kMoeInter / 128 and
         # kCombBlocks = kHidden / 128; Flash-Next compiles identical constants 5 and 20 with identical MoE ISA).
-        expected="62ab0511cf41d9947492c3950bcc460d51bf159869f242e3f4595f5625a88c13"
+        # Repinned on purpose by Wht128Dpp in MoeRowsInSlots/MoeFused/MoeRowsCombine (bit-exact wave-uniform
+        # DPP Hadamard replacing LDS ds_bpermute; verified 128/128 exact tokens and -0.045 ms/fwd on Qwen4 EXL3).
+        expected="1b29ee4469464f416020228092c115cd28819b953663e0dcde8061ceb962c9d0"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

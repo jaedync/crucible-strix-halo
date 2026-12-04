@@ -365,13 +365,29 @@ class Engine {
     RebuildDraftHead();
     std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
                  draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
-    // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): a fixed head gets the low-bit copy; an adaptive head grows, so not.
+    // CRUCIBLE_DRAFT_HEAD=q4|q2 (draft_quant.h): on Qwen4 defaults to q2 and supports adaptive block append.
+#ifdef QWEN4_MODEL_TARGET
+    const int exl3_q_bits = [] {
+      const char* raw = crucible::SwitchText("CRUCIBLE_DRAFT_HEAD");
+      if (!raw || !*raw) return 2;
+      return ResolveDraftHeadBits(raw);
+    }();
+    if (exl3_q_bits > 0) {
+      const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
+                                   : (int)blocks.size();
+      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks);
+      HIP_OK(hipDeviceSynchronize());
+      std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
+                   exl3_q_bits, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
+    }
+#else
     if (draft_q_bits_ && !adapt) {
       draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, draft_q_bits_);
       HIP_OK(hipDeviceSynchronize());
       std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                    draft_q_bits_, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
     }
+#endif
   }
 
   void ObserveDraft(const int* tokens, int count) {
@@ -398,7 +414,16 @@ class Engine {
       return;
     }
 #endif
-    if (block_head_ && block_head_->Observe(tokens, count)) RebuildDraftHead();
+    if (block_head_) {
+      const size_t before = block_head_->Blocks().size();
+      if (block_head_->Observe(tokens, count)) {
+        RebuildDraftHead();
+        if (draft_q_) {
+          const int added = (int)(block_head_->Blocks().size() - before);
+          if (!draft_q_->AppendBlocks(m_.head, block_head_->Blocks().data() + before, added)) draft_q_.reset();
+        }
+      }
+    }
   }
   float DraftMargin() const { return draft_margin_; }
   int DraftVocabulary() const {
@@ -633,14 +658,17 @@ class Engine {
     Mark("start");
     MtpPrepKernel<<<R, 1024>>>(m_.embed, tok_, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
 #ifdef QWEN4_MODEL_TARGET
-    if (m_.native_fp8_bf16) {
+    if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
+    if (m_.mtp.fh.IsBf16())
       // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 ONCE for all streams!
       qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_, kHidden, mhp_, kHidden, nullptr, kStreams * R,
                               false, false);
-    } else
-#endif
+    if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
+      RunGroup(P.mtp_in, true, true);
+#else
     RunGroup(P.mtp_in, true, true);
+#endif
     MtpFuseKernel<<<dim3(kWide / 256, R), 256>>>(mhp_, mep_, H_);
     Mark("mtp_in");
     if (MtpLastRowMoe(R, score)) {
@@ -2074,11 +2102,14 @@ class Engine {
       plans_[R] = std::move(P);
       return *plans_[R];
     }
-    std::vector<LinJob> mi{Job(m_.mtp.fe, mE_, kHidden, mep_, kHidden, kEpiStore, nullptr, R)};
-    for (int st = 0; st < kStreams; ++st)
-      mi.push_back(Job(m_.mtp.fh, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide, kEpiStore,
-                       nullptr, R));
-    Build(P->mtp_in, mi, R, false);
+    std::vector<LinJob> mi;
+    if (!m_.mtp.fe.IsBf16()) mi.push_back(Job(m_.mtp.fe, mE_, kHidden, mep_, kHidden, kEpiStore, nullptr, R));
+    if (!m_.mtp.fh.IsBf16()) {
+      for (int st = 0; st < kStreams; ++st)
+        mi.push_back(Job(m_.mtp.fh, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide, kEpiStore,
+                         nullptr, R));
+    }
+    if (!mi.empty()) Build(P->mtp_in, mi, R, false);
     plans_[R] = std::move(P);
     return *plans_[R];
   }

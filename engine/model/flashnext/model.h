@@ -218,6 +218,10 @@ class Loader {
     if (!ck_.Has("mtp.hyper_connection_mixer.hc_norm.weight") &&
         std::filesystem::exists(std::filesystem::path(dir) / "mtp_hyper_connection_mixer_patch.safetensors"))
       ck_.AddFile("mtp_hyper_connection_mixer_patch.safetensors");
+    if (std::filesystem::exists(std::filesystem::path(dir) / "mtp_fc_hidden_bf16.safetensors")) {
+      ck_.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true);
+      std::fprintf(stderr, "mtp patch: loaded mtp_fc_hidden_bf16.safetensors\n");
+    }
     // A tuned MTP head changes only drafts; verification keeps the trunk exact.
     // What this engine runs with: the set switches and the sidecar by size and sha (never a path).
     std::fprintf(stderr, "%s\n", ActiveConfig().c_str());
@@ -455,8 +459,11 @@ class Loader {
         if (lin->tiles) dense.insert(lin->K);
     }
     const std::string ple = m.ple.bf16 ? "BF16" : "K" + std::to_string(m.ple.K);
-    std::fprintf(stderr, "EXL3 widths: routed %s, shared %s, dense %s, head K%d, mtp fc K%d, PLE rows %s\n",
-                 list(routed).c_str(), list(shared).c_str(), list(dense).c_str(), m.head.K, m.mtp.fe.K,
+    const std::string fe_w = m.mtp.fe.IsBf16() ? "BF16" : "K" + std::to_string(m.mtp.fe.K);
+    const std::string fh_w = m.mtp.fh.IsBf16() ? "BF16" : "K" + std::to_string(m.mtp.fh.K);
+    const std::string mtp_fc = fe_w == fh_w ? fe_w : (fe_w + "/" + fh_w);
+    std::fprintf(stderr, "EXL3 widths: routed %s, shared %s, dense %s, head K%d, mtp fc %s, PLE rows %s\n",
+                 list(routed).c_str(), list(shared).c_str(), list(dense).c_str(), m.head.K, mtp_fc.c_str(),
                  ple.c_str());
   }
 
@@ -642,7 +649,8 @@ class Loader {
 
   Lin LinW(const std::string& p, int front_s = 0) {
     Lin L;
-    if (native_fp8_bf16_) {
+    const bool bf16_mtp_fc = (p == "mtp.fc_hidden" || p == "mtp.fc_embedding") && ck_.Has(p + ".weight");
+    if (native_fp8_bf16_ || bf16_mtp_fc) {
       const std::string wn = p + ".weight";
       const auto& ti = Info(wn);
       if (ti.dtype != "BF16" || ti.shape.size() != 2) ck_.Error(wn, "expected 2D BF16 weight");

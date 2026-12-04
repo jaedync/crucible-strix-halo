@@ -788,19 +788,26 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
   const auto& mtp=m_.mtp;
   const auto& qsa=mtp.L.qsa;
   for (const Lin* lin : {&mtp.fe,&mtp.fh,&qsa.q,&qsa.k,&qsa.v,&qsa.idx})
-    if (!PrefillWidthSupported(lin->K)) return nullptr;
+    if (!lin->IsBf16() && !PrefillWidthSupported(lin->K)) return nullptr;
   // E (eple_), N (qkv_), fc_embedding (z_) and fc_hidden (kv_): attention scratch that the cache-only MTP block
   // never reads. Each holds R rows of its width (AllocateStageArena).
-  std::vector<LinJob> jobs{Job(mtp.fe,eple_,kHidden,z_,kHidden,kEpiStore,nullptr,R)};
-  std::vector<int> front{mtp.fe.front_s};
-  for (int st=0; st<kStreams; ++st) {
-    jobs.push_back(Job(mtp.fh,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,kEpiStore,nullptr,R));
-    front.push_back(mtp.fh.front_s);
+  std::vector<LinJob> jobs;
+  std::vector<int> front;
+  if (!mtp.fe.IsBf16()) {
+    jobs.push_back(Job(mtp.fe,eple_,kHidden,z_,kHidden,kEpiStore,nullptr,R));
+    front.push_back(mtp.fe.front_s);
+  }
+  if (!mtp.fh.IsBf16()) {
+    for (int st=0; st<kStreams; ++st) {
+      jobs.push_back(Job(mtp.fh,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,kEpiStore,nullptr,R));
+      front.push_back(mtp.fh.front_s);
+    }
   }
   for (size_t j=0; j<jobs.size(); ++j) jobs[j].S=front[j];  // carried through PackJobs, reset by Build
-  const auto groups=crucible::PackJobs(jobs,xh_capacity_,partial_plan_floats_,
-                                       [](const LinJob& a,const LinJob& b) { return (a.S>0)==(b.S>0); });
-  if (groups.empty()) return nullptr;
+  const auto groups=jobs.empty() ? std::vector<std::vector<LinJob>>{} :
+      crucible::PackJobs(jobs,xh_capacity_,partial_plan_floats_,
+                         [](const LinJob& a,const LinJob& b) { return (a.S>0)==(b.S>0); });
+  if (!jobs.empty() && groups.empty()) return nullptr;
   auto p=std::make_unique<MtpPrefillPlan>();
   for (const auto& group : groups) {
     std::vector<int> fs;
@@ -840,14 +847,14 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   Mark("start");
   MtpPrepPairsKernel<<<count,1024>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
 #ifdef QWEN4_MODEL_TARGET
-  if (m_.native_fp8_bf16) {
+  if (m_.mtp.fe.IsBf16())
     qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false);
+  if (m_.mtp.fh.IsBf16())
     for (int st=0; st<kStreams; ++st)
       qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,nullptr,count,
                               false,false);
-  } else
 #endif
-  {
+  if (plan && !plan->fuse.empty()) {
     const auto lin=[&](const char* n) { Mark(n); };
     for (const auto& group : plan->fuse) group.Run(true,true,lin);
   }

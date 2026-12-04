@@ -391,6 +391,32 @@ void TestSyntheticQwen4Exl3Validation() {
   const size_t sb_hc8 = ExpectedStaticBytes(ck, kLayers, true, false);
   assert(sb_f16 > sb_hc8 && sb_hc8 > 0);
 
+  // Also verify mixed EXL3 + BF16 mtp.fc_hidden.weight (both native and patch file).
+  {
+    const fs::path patch = dir / "mtp_fc_hidden_bf16.safetensors";
+    const uint64_t bf16_bytes = uint64_t(kHidden) * uint64_t(kHidden) * 2;
+    const std::string phdr = "{\"mtp.fc_hidden.weight\":{\"dtype\":\"BF16\",\"shape\":[" +
+                             std::to_string(kHidden) + "," + std::to_string(kHidden) +
+                             "],\"data_offsets\":[0," + std::to_string(bf16_bytes) + "]}}";
+    const uint64_t phlen = phdr.size();
+    const int pfd = ::open(patch.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    assert(pfd >= 0);
+    assert(::write(pfd, &phlen, 8) == 8);
+    assert(::write(pfd, phdr.data(), phdr.size()) == ssize_t(phdr.size()));
+    assert(::ftruncate(pfd, static_cast<off_t>(8 + phlen + bf16_bytes)) == 0);
+    ::close(pfd);
+
+    ck.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true);
+    assert(!CheckpointIsNativeFp8Bf16(ck));
+    ValidateCheckpoint(ck);
+    const size_t sb_bf16_fh = ExpectedStaticBytes(ck, kLayers, false, false);
+    const size_t trellis_bytes = size_t(kHidden / 16) * (kHidden / 16) * (16 * 5) * 2;
+    const size_t suh_bytes = size_t(kHidden) * 2;
+    const size_t expected_delta = AlignWeightBytes(bf16_bytes) -
+                                  (AlignWeightBytes(trellis_bytes) + 2 * AlignWeightBytes(suh_bytes));
+    assert(sb_bf16_fh == sb_f16 + expected_delta);
+  }
+
   fs::remove_all(dir);
 }
 

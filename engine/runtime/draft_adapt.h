@@ -48,6 +48,7 @@ class BlockDraftHead {
   // keeps its tile order, so the logits stay bitwise equal.
   const Lin& Front() const { return front_; }
   int* Mapping() const { return mapping_; }
+  const std::vector<int>& Blocks() const { return blocks_; }
 
  private:
   void Append(int block) {

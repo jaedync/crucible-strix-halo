@@ -850,7 +850,6 @@ struct ExpertPtrs {
 __global__ void __launch_bounds__(kExperts) MoeRouteKernel(const float* __restrict__ logits,
                                                            int* __restrict__ sel,
                                                            float* __restrict__ wts) {
-  __shared__ float lv[kExperts];
   __shared__ float sl[kTopK];
   const int r = blockIdx.x, e = threadIdx.x;
   const float* lg = logits + (size_t)r * (kExperts + 1);
@@ -858,16 +857,53 @@ __global__ void __launch_bounds__(kExperts) MoeRouteKernel(const float* __restri
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   if (NanOrPosInf(v)) FlagNonfinite(kNfDecodeRoute);
 #endif
-  lv[e] = v;
-  __syncthreads();
-  int rank = 0;
-  for (int i = 0; i < kExperts; ++i) {
-    const float o = lv[i];
-    rank += (o > v) || (o == v && i < e);
-  }
-  if (rank < kTopK) {
-    sel[r * kTopK + rank] = e;
-    sl[rank] = v;
+  if constexpr (kExperts == 256 && kTopK == 8) {
+    // Bit-exact 2-stage top-8: each 32-lane wave prunes to its top-8 via readlane (0 LDS), then
+    // only those 64 candidates rank against each other (4x fewer comparisons than 256-wide scan).
+    __shared__ float cv[64];
+    __shared__ int ci[64];
+    if (e < 64) { cv[e] = -INFINITY; ci[e] = kExperts; }
+    __syncthreads();
+    const int wave = e >> 5, lane = e & 31;
+    int wr = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const float o = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), j));
+      wr += (o > v) || (o == v && j < lane);
+    }
+    if (wr < 8) {
+      const int slot = wave * 8 + wr;
+      cv[slot] = v;
+      ci[slot] = e;
+    }
+    __syncthreads();
+    if (e < 64) {
+      const float my_v = cv[e];
+      const int my_e = ci[e];
+      int rank = 0;
+#pragma unroll 8
+      for (int i = 0; i < 64; ++i) {
+        const float o = cv[i];
+        rank += (o > my_v) || (o == my_v && ci[i] < my_e);
+      }
+      if (rank < kTopK) {
+        sel[r * kTopK + rank] = my_e;
+        sl[rank] = my_v;
+      }
+    }
+  } else {
+    __shared__ float lv[kExperts];
+    lv[e] = v;
+    __syncthreads();
+    int rank = 0;
+    for (int i = 0; i < kExperts; ++i) {
+      const float o = lv[i];
+      rank += (o > v) || (o == v && i < e);
+    }
+    if (rank < kTopK) {
+      sel[r * kTopK + rank] = e;
+      sl[rank] = v;
+    }
   }
   __syncthreads();
   if (e < kTopK) {

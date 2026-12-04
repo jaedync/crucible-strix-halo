@@ -3,6 +3,36 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.41.5 (2026-12-04)
+
+Release v0.41.5 raises Qwen4-35B-A3B EXL3 4.08bpw MTP throughput to 120.40 tok/s on coding and 139.72 to 149.02 tok/s
+on 4K prompts (with zero-LDS DPP Hadamard MoE kernels, default adaptive EXL3 q2 draft head, wave-pruned MoE routing,
+and mixed BF16 `mtp.fc_hidden` support) and fixes the `bench/static_layout` offline CPU test from v0.41.4.
+
+### Qwen4-35B-A3B EXL3 MTP & MoE optimizations
+
+- Added mixed BF16 `mtp.fc_hidden` and `mtp.fc_embedding` support in Qwen4 EXL3 checkpoints, plus automatic loading of
+  an optional `mtp_fc_hidden_bf16.safetensors` sidecar patch (keeping near-identity `mtp.fc_hidden` exact instead of
+  40.3% RMSE at EXL3 K5).
+- Replaced LDS Hadamard transforms with zero-LDS `Wht128Dpp` in EXL3 MoE input, mid, and combine kernels
+  (`engine/layers/moe_rows.h`).
+- Enabled the adaptive EXL3 `q2` draft head (`AppendBlocks`) by default on Qwen4 and added a bit-exact 2-stage
+  wave-pruned `MoeRouteKernel` (14 VGPRs, 0 scratch).
+- Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`, 128/128 bit-exact greedy parity vs serial,
+  zero register spills):
+  - `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` + 8.4 MB BF16 `mtp.fc_hidden`: `120.40 tok/s` on 128-token C++20 coding
+    (75.0% accept, 1.31 drafts/fwd, up from `74.52 tok/s`), `139.72 tok/s` on 4K MTP (`--mtp-prefix 256`, 87.8% accept),
+    and `149.02 tok/s` with `--mtp-prefix 0` (95.7% accept, `3,421 tok/s` 4K prefill).
+  - `Qwen/Qwen4-35B-A3B-FP8` coding MTP: `68.78 tok/s` (74.0% accept, zero regression).
+
+### Build and CI fixes
+
+- Scoped `StaticLayout::F32` `F32` dtype acceptance to GDN parameters (`A_log`, `dt_bias`, `norm.weight`) and required
+  `BF16` dtype for `mtp.fc_hidden` / `mtp.fc_embedding` weight overrides in `engine/exl3/static_layout.h`, fixing
+  `bench/static_layout` in offline CPU CI.
+- Parameterized `tests/ple_row_codec_test.cpp` by `crucible::kPleRowDim` (passes for both Flash-Next and Qwen4) and
+  repinned `engine/layers/moe_rows.h` SHA-256 in `tests/test_moe_shared_first.py`.
+
 ## v0.41.4 (2026-12-04)
 
 Release v0.41.4 pushes Qwen4-35B-A3B-FP8 decode throughput close to the Radeon 8060S memory roofline (38.3 tok/s

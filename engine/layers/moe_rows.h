@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(256) MoeRowsInSlotsKernel(const LinJob* __rest
   float v[4];
 #pragma unroll
   for (int k = 0; k < 4; ++k) v[k] = RoundH(RoundH(s[k]) * __half2float(j.suh[c0 + k]));
-  Wht128(v);
+  Wht128Dpp(v);
   __half* d = j.xh + (size_t)jr * j.I + c0;
 #pragma unroll
   for (int k = 0; k < 4; ++k) d[k] = __float2half(v[k] * kHadNorm);
@@ -563,7 +563,7 @@ __global__ void __launch_bounds__(256) MoeFusedKernel(const LinJob* __restrict__
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = RoundH(RoundH(Silu(gv[i]) * uv[i]) * __half2float(d.suh[c0 + i]));
-      Wht128(v);
+      Wht128Dpp(v);
 #pragma unroll
       for (int i = 0; i < 4; ++i) xh[r * kMoeInter + c0 + i] = __float2half(v[i] * kHadNorm);
     }
@@ -624,7 +624,7 @@ __global__ void __launch_bounds__(256) MoeFusedKernelWide(const LinJob* __restri
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = RoundH(RoundH(Silu(gv[i]) * uv[i]) * __half2float(d.suh[c0 + i]));
-      Wht128(v);
+      Wht128Dpp(v);
 #pragma unroll
       for (int i = 0; i < 4; ++i) xh[r * kMoeInter + c0 + i] = __float2half(v[i] * kHadNorm);
     }
@@ -670,7 +670,7 @@ __global__ void __launch_bounds__(256) MoeRowsCombineKernel(const LinJob* __rest
     float v[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] = 0.f + raw[k][i];  // LinOutBlock's S=1 sum, signed zeros included
-    Wht128(v);
+    Wht128Dpp(v);
 #pragma unroll
     for (int i = 0; i < 4; ++i) y[i] += wk[k] * (v[i] * (kHadNorm * sv[k][i]));
   }
