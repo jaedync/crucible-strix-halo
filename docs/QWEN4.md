@@ -21,7 +21,7 @@ ninja -C build/qwen4 crucible_qwen4
 cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 ```
 
-You can also download the prebuilt `crucible-qwen4` binary from the `v0.41.5` GitHub release assets.
+You can also download the prebuilt `crucible-qwen4` binary from the `v0.41.6` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -51,7 +51,7 @@ Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`):
 
 | Metric | Day-0 v0.41.1 | v0.41.2 | v0.41.5 | Gain vs v0.41.1 |
 |---|---:|---:|---:|---:|
-| Serial decode (`--spec 0`) | 24.03 tok/s | 31.22 tok/s | **37.0 to 38.3 tok/s** | **+59%** |
+| Serial decode (`--spec 0`) | 24.03 tok/s | 31.22 tok/s | **37.0 to 38.3 tok/s** | **+54% to +59%** |
 | Coding/thinking MTP (`--spec 7`) | 35.31 tok/s | 49.06 tok/s | **68.78 tok/s** | **+95%** |
 | High-accept 4K MTP (`--spec 7`) | 46.06 tok/s | 65.47 tok/s | **87.19 tok/s** | **+89%** |
 
@@ -66,5 +66,21 @@ With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. All outputs
 | High-accept 4K MTP (`--mtp-prefix 256` / `0`) | **139.72 tok/s** / **149.02 tok/s** |
 | 4K bulk prefill | **3,421 to 3,424 tok/s** |
 | Greedy parity vs FP8 | **64/64 identical tokens** (`KL = 0.087`) |
+
+### Cold long-context server runs (EXL3 4.08bpw, `python3 -m server --ctx 135168 --streams 1 --prefill 4096`)
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-prefill-by-context-dark.svg"><img src="img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B cold prefill by context length, in tokens per second: 4.08 bpw EXL3 from 3,523 at 32K to 3,530 at 64K and 3,382 at 130K. v0.41.5, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-decode-by-context-dark.svg"><img src="img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B decode by context length, in tokens per second: 4.08 bpw EXL3 from 95.4 at 32K to 90.0 at 64K and 86.7 at 130K. v0.41.5, Dec 4, 2026."></picture>
+</p>
+
+| Context length | Cold prefill time | Cold prefill speed | Decode speed (128 tok, MTP) |
+|---:|---:|---:|---:|
+| 32,692 tokens | 9.28 s | **3,523 tok/s** | **95.4 tok/s** |
+| 65,492 tokens | 18.55 s | **3,530 tok/s** | **90.0 tok/s** |
+| 130,929 tokens | 38.72 s | **3,382 tok/s** | **86.7 tok/s** |
+
+End-to-end HTTP serving with `--vision` (EXL3 K6 vision tower, two 64K sessions, 89.7 GB free device memory) reached
+140.5 tok/s non-streaming (TTFT 0.089 s) and 121.2 tok/s SSE streaming (TTFT 0.143 s).
 
 All Qwen4 kernels compile with zero scratch and zero register spills (`SCRATCH=0`, `VSPILL=0`, `SSPILL=0`).
