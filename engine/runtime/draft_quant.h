@@ -277,9 +277,9 @@ class DraftQuantHead {
         cap_blocks_(cap_blocks > (int)blocks.size() ? std::min(cap_blocks, kDraftQMaxBlocks) : (int)blocks.size()),
         V_((int)blocks.size() * 128), K_(weights.K),
         tiles_(weights.tiles), svh_(weights.svh) {
-    if ((bits != 4 && bits != 2) || head.I != kHidden || weights.I != kHidden || (K_ != 5 && K_ != 6) ||
+    if ((bits != 4 && bits != 2) || head.I != kHidden || weights.I != kHidden || (K_ != 5 && K_ != 6 && K_ != 8) ||
         head.K != K_ || blocks_ < 1 || cap_blocks_ > kDraftQMaxBlocks || weights.O != V_ || weights.front_s) {
-      std::fprintf(stderr, "low-bit draft head needs a %d-input K5 or K6 block head of 1..%d blocks\n",
+      std::fprintf(stderr, "low-bit draft head needs a %d-input K5, K6, or K8 block head of 1..%d blocks\n",
                    kHidden, kDraftQMaxBlocks);
       std::exit(2);
     }
@@ -324,7 +324,8 @@ class DraftQuantHead {
     base.I = kHidden;
     base.K = K_;
     const dim3 grid(kDraftQSplits, kDraftQBlocks, n);
-    if (K_ == 6) DraftQRescoreKernel<6><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
+    if (K_ == 8) DraftQRescoreKernel<8><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 6) DraftQRescoreKernel<6><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
     else DraftQRescoreKernel<5><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
   }
   void Choose(int n, float* logits, const int* ids, DraftChoice* choice) const {

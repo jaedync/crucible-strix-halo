@@ -410,6 +410,67 @@ __global__ void __launch_bounds__(256) Bf16SquareSplit4Kernel(const uint16_t* __
   }
 }
 
+// Single-pass R=5..8 Split-4 BF16 decode GEMV for square O=2048, I=2048 (DFlash2 q_proj / o_proj).
+// Uses __half LDS staging (8 * 4 KB = 32 KB) so R=8 completes in 1 DRAM pass across 1,024 blocks.
+__global__ void __launch_bounds__(256) Bf16SquareSplit4R8Kernel(const uint16_t* __restrict__ W, int O,
+                                                                const float* __restrict__ x_ptr, int ldx,
+                                                                float* __restrict__ y, int ldy, int R) {
+  static_assert(kHidden == 2048);
+  __shared__ union {
+    uint4 xs[8][256];  // 8 rows x 2048 __halfs = 32 KB
+    float partial[2][4][8];
+  } smem;
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row_in_blk = wave >> 2;
+  const int q_id = wave & 3;
+  const int o = blockIdx.x * 2 + row_in_blk;
+  const bool active = (o < O);
+
+  uint4 r0 = {}, r1 = {};
+  const int k_base = q_id * 512;
+  if (active) {
+    const uint16_t* w_row = W + (size_t)o * kHidden + k_base + lane * 8;
+    r0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+    r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+  }
+
+  for (int r = 0; r < R; ++r) smem.xs[r][threadIdx.x] = Float8ToHalfU4(x_ptr + (size_t)r * ldx + threadIdx.x * 8);
+  __syncthreads();
+
+  float acc[8];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) acc[r] = 0.f;
+
+  if (active) {
+    Bf16AccumStep<8, true, 256>(r0, smem.xs, k_base, lane, R, acc);
+    Bf16AccumStep<8, true, 256>(r1, smem.xs, k_base + 256, lane, R, acc);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (r >= R) break;
+      acc[r] = WaveSum(acc[r]);
+    }
+  }
+  __syncthreads();
+  if (active && lane == 0) {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (r >= R) break;
+      smem.partial[row_in_blk][q_id][r] = acc[r];
+    }
+  }
+  __syncthreads();
+  if (active && q_id == 0 && lane == 0) {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (r >= R) break;
+      y[(size_t)r * ldy + o] = (smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
+                               (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r]);
+    }
+  }
+}
+
 // Single-pass R=5..8 BF16 GEMV for float x with I multiple of 1024 (e.g. lm_head [248320, 2048]).
 template <bool RESIDUAL>
 __global__ void __launch_bounds__(256) Bf16GemvChunked8Kernel(const uint16_t* __restrict__ W, int O, int I,
@@ -661,6 +722,75 @@ __global__ void __launch_bounds__(256) Bf16GateUpSwigluKernel(const uint16_t* __
   }
 }
 
+// 1-wave-per-row BF16 Gate + Up + SwiGLU for wide O >= 1024 at R=5..8 (DFlash2 MLP O=6144, I=2048).
+// Launches O/8 = 768 blocks (8x fewer LDS x-loads and 1 sync instead of 3 vs Bf16GateUpSwigluKernel<8>).
+__global__ void __launch_bounds__(256) Bf16GateUpSwigluRow8Kernel(const uint16_t* __restrict__ Wg,
+                                                                  const uint16_t* __restrict__ Wu, int O,
+                                                                  const float* __restrict__ x, int ldx,
+                                                                  float* __restrict__ mid, int ldm, int R) {
+  static_assert(kHidden == 2048);
+  __shared__ uint4 xs[8][256];
+  for (int r = 0; r < R; ++r) xs[r][threadIdx.x] = Float8ToHalfU4(x + (size_t)r * ldx + threadIdx.x * 8);
+  __syncthreads();
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + wave;
+  if (o >= O) return;
+  const uint16_t* wg_row = Wg + (size_t)o * kHidden + lane * 8;
+  const uint16_t* wu_row = Wu + (size_t)o * kHidden + lane * 8;
+
+  float acc_g[8], acc_u[8];
+#pragma unroll
+  for (int r = 0; r < 8; ++r) acc_g[r] = 0.f, acc_u[r] = 0.f;
+
+  // Stream gate then up with 4-deep LoadNT ring (keeps VGPRs low -> zero spills, full wave occupancy).
+  {
+    const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(wg_row));
+    const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 256));
+    const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 512));
+    const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 768));
+    const uint4 r4 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 1024));
+    Bf16AccumStep<8, true, 256>(r0, xs, 0, lane, R, acc_g);
+    const uint4 r5 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 1280));
+    Bf16AccumStep<8, true, 256>(r1, xs, 256, lane, R, acc_g);
+    const uint4 r6 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 1536));
+    Bf16AccumStep<8, true, 256>(r2, xs, 512, lane, R, acc_g);
+    const uint4 r7 = LoadNT(reinterpret_cast<const uint4*>(wg_row + 1792));
+    Bf16AccumStep<8, true, 256>(r3, xs, 768, lane, R, acc_g);
+    Bf16AccumStep<8, true, 256>(r4, xs, 1024, lane, R, acc_g);
+    Bf16AccumStep<8, true, 256>(r5, xs, 1280, lane, R, acc_g);
+    Bf16AccumStep<8, true, 256>(r6, xs, 1536, lane, R, acc_g);
+    Bf16AccumStep<8, true, 256>(r7, xs, 1792, lane, R, acc_g);
+  }
+  {
+    const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(wu_row));
+    const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 256));
+    const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 512));
+    const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 768));
+    const uint4 r4 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 1024));
+    Bf16AccumStep<8, true, 256>(r0, xs, 0, lane, R, acc_u);
+    const uint4 r5 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 1280));
+    Bf16AccumStep<8, true, 256>(r1, xs, 256, lane, R, acc_u);
+    const uint4 r6 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 1536));
+    Bf16AccumStep<8, true, 256>(r2, xs, 512, lane, R, acc_u);
+    const uint4 r7 = LoadNT(reinterpret_cast<const uint4*>(wu_row + 1792));
+    Bf16AccumStep<8, true, 256>(r3, xs, 768, lane, R, acc_u);
+    Bf16AccumStep<8, true, 256>(r4, xs, 1024, lane, R, acc_u);
+    Bf16AccumStep<8, true, 256>(r5, xs, 1280, lane, R, acc_u);
+    Bf16AccumStep<8, true, 256>(r6, xs, 1536, lane, R, acc_u);
+    Bf16AccumStep<8, true, 256>(r7, xs, 1792, lane, R, acc_u);
+  }
+
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    if (r >= R) break;
+    const float gv = WaveSum(acc_g[r]);
+    const float uv = WaveSum(acc_u[r]);
+    if (lane == 0) mid[(size_t)r * ldm + o] = Silu(gv) * uv;
+  }
+}
+
 // ---- BF16 dense prefill WMMA GEMM (native gfx1151 bf16 16x16x16) -------------------------------
 // Tile: BM=64, BN=64, BK=32; 8 waves (256 threads): 4 M-waves x 2 N-waves, each wave owns 1x2 16x16
 // output tiles (16x32 outputs = 16 VGPR accumulators). Shared memory: 10.24 KB (no bank conflicts).
@@ -802,14 +932,15 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     }
     return;
   }
-  // Square O=2048, I=2048 (mtp.fc_embedding / mtp.fc_hidden): Split-4 -> 1,024 blocks (~235 GB/s).
+  // Square O=2048, I=2048 (mtp.fc_embedding / mtp.fc_hidden / DFlash2 q_proj, o_proj): Split-4 -> 1,024 blocks.
   if (!half_x && !residual && O == kHidden && I == kHidden && R <= 16) {
     const int qblocks = (O + 1) / 2;
-    for (int r0 = 0; r0 < R; r0 += 4) {
-      const int n = (R - r0 < 4) ? (R - r0) : 4;
+    for (int r0 = 0; r0 < R; r0 += 8) {
+      const int n = (R - r0 < 8) ? (R - r0) : 8;
       const float* xr = static_cast<const float*>(x_ptr) + (size_t)r0 * ldx;
       float* yr = y + (size_t)r0 * ldy;
-      if (n == 1) Bf16SquareSplit4Kernel<1><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
+      if (n > 4) Bf16SquareSplit4R8Kernel<<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
+      else if (n == 1) Bf16SquareSplit4Kernel<1><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
       else if (n == 2) Bf16SquareSplit4Kernel<2><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
       else if (n == 3) Bf16SquareSplit4Kernel<3><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
       else Bf16SquareSplit4Kernel<4><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
@@ -940,7 +1071,10 @@ inline void LaunchBf16GateUpSwiglu(const uint16_t* Wg, const uint16_t* Wu, int O
     const int n = (R - r0 < 8) ? (R - r0) : 8;
     const float* xr = x + (size_t)r0 * ldx;
     float* mr = mid + (size_t)r0 * ldm;
-    if (n > 4) Bf16GateUpSwigluKernel<8><<<O, 256, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+    if (n > 4) {
+      if (O >= 1024) Bf16GateUpSwigluRow8Kernel<<<(O + 7) / 8, 256, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+      else Bf16GateUpSwigluKernel<8><<<O, 256, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+    }
     else if (n == 1) Bf16GateUpSwigluKernel<1><<<O, 256, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
     else if (n == 2) Bf16GateUpSwigluKernel<2><<<O, 256, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
     else if (n == 3) Bf16GateUpSwigluKernel<3><<<O, 256, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);

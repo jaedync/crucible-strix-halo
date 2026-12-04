@@ -224,7 +224,7 @@ and `. .venv/bin/activate` again.
 **Check:**
 
 ```sh
-python -m server --version    # expect: crucible 0.41.9 or newer
+python -m server --version    # expect: crucible 0.42.0 or newer
 hf version
 ```
 

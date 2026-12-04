@@ -86,6 +86,7 @@
 #ifdef QWEN4_MODEL_TARGET
 #include "layers/qwen4_kernels.h"
 #include "runtime/qwen4_draft_quant.h"
+#include "runtime/qwen4_dflash2.h"
 #endif
 
 using namespace crucible;
@@ -437,7 +438,60 @@ class Engine {
     return m_.head.IsBf16() ? (size_t)m_.head.I * 2 : (size_t)m_.head.I * m_.head.K / 8 + 2;
   }
 
-  void Reset() { sequence_->Reset(); }
+  void Reset() {
+    sequence_->Reset();
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) dflash2_->Reset();
+#endif
+  }
+#ifdef QWEN4_MODEL_TARGET
+  void LoadDFlash2(const std::string& dir) {
+    dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir);
+  }
+  bool HasDFlash2() const { return dflash2_ != nullptr; }
+  void DFlashCommit(int pos0, int count, int row_offset = 0) {
+    if (dflash2_) dflash2_->CommitContext(pos0, count, row_offset);
+  }
+  std::array<int, qwen4::kDFlashProposals> DFlashDraft(int anchor_tok, int cur_pos, bool full_head) {
+    profile_scope_ = "dflash2:";
+    Mark("start");
+    dflash2_->ForwardBlock(m_.embed, nullptr, true, anchor_tok, cur_pos, x_);
+    Mark("dflash_body");
+    const bool block_head = draft_blocks_ && !full_head;
+    const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
+    const bool exl3_q_head = !m_.head.IsBf16() && block_head && draft_q_;
+    int stride = kVocab, V = kVocab;
+    const int* b_ids = nullptr;
+    if (m_.head.IsBf16()) {
+      if (bf16_q_head) {
+        bf16_draft_q_->Score(x_, xh_, qwen4::kDFlashProposals, logits_, draft_blocks_, choice_);
+        stride = draft_head_.O;
+        V = draft_head_.O;
+        b_ids = draft_blocks_;
+      } else {
+        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
+                                qwen4::kDFlashProposals, false, false);
+      }
+    } else if (exl3_q_head) {
+      const Group& hg = PlansFor(qwen4::kDFlashProposals).head;
+      LinInKernel<<<(hg.nin + 7) / 8, 256>>>(hg.d_jobs, hg.d_in, hg.nin);
+      draft_q_->Score(hg.jobs[0].xh, qwen4::kDFlashProposals, logits_, draft_blocks_, choice_);
+      stride = draft_head_.O;
+      V = draft_head_.O;
+      b_ids = draft_blocks_;
+    } else {
+      const Plans& P7 = PlansFor(qwen4::kDFlashProposals);
+      lookahead_.Start(P7.policy);
+      RunGroup(P7.head, true, true);
+      lookahead_.Stop();
+    }
+    Mark("dflash_head");
+    auto out = dflash2_->SelectProposals(x_, logits_, stride, V, b_ids, anchor_tok);
+    Mark("dflash_select");
+    Collect();
+    return out;
+  }
+#endif
 
   // gen --jobs: returns every piece of per-request state to its value after construction.
   // Weights, decode and prefill plans, and warmup stay.
@@ -609,7 +663,15 @@ class Engine {
     RunActiveTrunk(R, H_, kWide,
                    [&](int) { Ple(R, pos0); Mark("ple"); },
                    [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
-                   [&](int l) { Dump(dump, l + 1, R); });
+                   [&](int l) {
+                     Dump(dump, l + 1, R);
+#ifdef QWEN4_MODEL_TARGET
+                     if (dflash2_) dflash2_->CaptureLayer(l, H_, kWide, R);
+#endif
+                   });
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_ && commit == R) dflash2_->CommitContext(pos0, R);
+#endif
     if (mtp_pos >= 0) {
       if (!overlap_) overlap_ = std::make_unique<AsyncHead>();
       HcRead(m_.final_hc, R, false);
@@ -3233,6 +3295,7 @@ class Engine {
   std::vector<uint8_t> bf16_draft_seen_;
   int* bf16_draft_blocks_dev_ = nullptr;
   std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
+  std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
 #endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between

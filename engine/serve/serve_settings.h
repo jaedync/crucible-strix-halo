@@ -27,6 +27,7 @@ struct ServeSettings {
   // G15 (opt-in A/B): a later turn resumes from the previous turn's decode-time state when its prompt extends it.
   bool session_replay = false;
   bool vision = false;  // load the vision tower and accept request images
+  std::string dflash;   // optional Qwen4 DFlash2 drafter directory
 };
 
 template <class T> inline T ServeNumber(std::string_view value) {
@@ -70,12 +71,17 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
     else if (key == "--draft-adapt") {
       settings.policy.draft_adapt = ServeNumber<int>(value);
       if (settings.policy.draft_adapt < 0) throw std::runtime_error("draft-adapt must be 0 or 1");
+    } else if (key == "--dflash") {
+      if (value.empty()) throw std::runtime_error("dflash requires a directory path");
+      settings.dflash = std::string(value);
     } else throw std::runtime_error("unknown serve option");
   }
   CheckRopeContext(settings.ctx, RopeSettingFromEnv(), "serve context");
   if (settings.cache_mib < 0 || settings.cache_mib > kServeMaxCacheMib ||
       settings.prefill_rows < kServePrefillAuto || settings.prefill_rows > kServeMaxPrefillRows)
     throw std::runtime_error("serve cache and prefill settings exceed their supported ranges");
+  if (!settings.dflash.empty() && (settings.cache_mib > 0 || settings.session_replay))
+    throw std::runtime_error("serve --dflash does not support conversation cache or session replay yet");
   CheckHostReserve(settings.host_reserve_mib);
   CheckDecodePolicy(settings.policy);
   return settings;

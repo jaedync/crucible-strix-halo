@@ -34,6 +34,14 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
     return 2;
   }
   if (settings.vision) eng.EnableVision(ckpt);
+  if (!settings.dflash.empty()) {
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+    eng.LoadDFlash2(settings.dflash);
+#else
+    std::fprintf(stderr, "serve error: --dflash is only supported on Qwen4 GPU builds\n");
+    return 2;
+#endif
+  }
   PrefixCache<ConversationSnapshot, ConversationPolicy> cache(cache_budget);
   // The budget is this server's snapshot memory, so evicted snapshot chunks stay pinned for the next save.
   SnapshotChunkPool::Instance().SetPinnedLimit(cache_budget);

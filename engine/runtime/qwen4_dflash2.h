@@ -1,0 +1,983 @@
+// DFlash2 parallel block-diffusion drafter for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2).
+//
+// Captures the 4-stream hyper-connection mean after target layers {19, 23, 27, 31, 35}, projects committed tokens
+// through fc + hidden_norm into a 2048-token sliding-window draft KV cache across 5 causal GQA layers, drafts a
+// block of 8 tokens [anchor, MASK x 7] in one parallel pass with 2-tap grouped dynamic convolutions around every
+// attention and MLP sublayer, scores top-16 unary candidates via the target lm_head, and walks the rank-256
+// predecessor/successor bigram transition lattice to propose 7 coherent tokens for exact 8-row target verification.
+#pragma once
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "../exl3/safetensors.h"
+#include "../model/flashnext/geometry.h"
+
+#ifdef __HIPCC__
+#include "../gfx1151/common.h"
+#include "../layers/qwen4_kernels.h"
+#endif
+
+namespace crucible::qwen4 {
+
+inline constexpr int kDFlashLayers = 5;
+inline constexpr int kDFlashAuxCount = 5;
+inline constexpr std::array<int, kDFlashAuxCount> kDFlashTargetLayers{19, 23, 27, 31, 35};
+inline constexpr int kDFlashHidden = kHidden;       // 2048
+inline constexpr int kDFlashAuxWidth = kDFlashAuxCount * kDFlashHidden;  // 10240
+inline constexpr int kDFlashInter = 3 * kDFlashHidden;  // 6144
+inline constexpr int kDFlashQHeads = 16;
+inline constexpr int kDFlashKvHeads = 2;
+inline constexpr int kDFlashHeadDim = 128;
+inline constexpr int kDFlashGqaRatio = kDFlashQHeads / kDFlashKvHeads;  // 8
+inline constexpr int kDFlashKvWidth = kDFlashKvHeads * kDFlashHeadDim;  // 256
+inline constexpr int kDFlashBlock = 8;
+inline constexpr int kDFlashProposals = kDFlashBlock - 1;  // 7
+inline constexpr int kDFlashWindow = 2048;
+inline constexpr int kDFlashTaps = 2;
+inline constexpr int kDFlashConvGroupSize = 16;
+inline constexpr int kDFlashConvGroups = kDFlashHidden / kDFlashConvGroupSize;  // 128
+inline constexpr int kDFlashConvProjOut = 2 * kDFlashTaps * kDFlashConvGroups;  // 512
+inline constexpr int kDFlashSelRank = 256;
+inline constexpr int kDFlashSelTopK = 16;
+inline constexpr int kDFlashTopKChunks = 32;
+inline constexpr int kDFlashMaskTokenId = 248077;
+inline constexpr float kDFlashRmsEps = 1e-6f;
+inline constexpr double kDFlashRopeTheta = 10000000.0;
+
+// Returns the aux tap slot (0..4) for target layer `li`, or -1 if `li` is not captured.
+constexpr int DFlashAuxSlot(int li) {
+  for (int i = 0; i < kDFlashAuxCount; ++i)
+    if (kDFlashTargetLayers[i] == li) return i;
+  return -1;
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline uint32_t DFlashFloatBits(float x) {
+#ifdef __HIP_DEVICE_COMPILE__
+  return __float_as_uint(x);
+#else
+  uint32_t u;
+  std::memcpy(&u, &x, sizeof(u));
+  return u;
+#endif
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline float DFlashBitsFloat(uint32_t u) {
+#ifdef __HIP_DEVICE_COMPILE__
+  return __uint_as_float(u);
+#else
+  float y;
+  std::memcpy(&y, &u, sizeof(y));
+  return y;
+#endif
+}
+
+// Host-and-device BF16 round-to-nearest-even (matches the checkpoint's BF16 conv_prepare / conv_finish materialization).
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline float DFlashRoundBf16(float x) {
+  uint32_t u = DFlashFloatBits(x);
+  const uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7FFFu + lsb;
+  u &= 0xFFFF0000u;
+  return DFlashBitsFloat(u);
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline uint16_t DFlashFloatToBf16(float x) {
+  uint32_t u = DFlashFloatBits(x);
+  const uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7FFFu + lsb;
+  return uint16_t(u >> 16);
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline float DFlashBf16ToFloat(uint16_t b) {
+  return DFlashBitsFloat(uint32_t(b) << 16);
+}
+
+// Pure CPU reference helpers (used directly by tests/qwen4_dflash2_test.cpp).
+inline void DFlashConvPrepareRef(const float* proj, const float* x, const uint16_t* base0,
+                                 float* y, float* d1, int block_size) {
+  constexpr int G = kDFlashConvGroups;
+  constexpr int GS = kDFlashConvGroupSize;
+  constexpr int NC = kDFlashConvProjOut;
+  for (int t = 0; t < block_size; ++t) {
+    for (int g = 0; g < G; ++g) {
+      const float d0_0 = DFlashRoundBf16(proj[t * NC + 0 * G + g]);
+      const float d0_1 = DFlashRoundBf16(proj[t * NC + 1 * G + g]);
+      d1[(t * 2 + 0) * G + g] = DFlashRoundBf16(proj[t * NC + 2 * G + g]);
+      d1[(t * 2 + 1) * G + g] = DFlashRoundBf16(proj[t * NC + 3 * G + g]);
+      for (int s = 0; s < GS; ++s) {
+        const int c = g * GS + s;
+        float acc = (DFlashBf16ToFloat(base0[0 * kDFlashHidden + c]) + d0_0) * x[t * kDFlashHidden + c];
+        if (t >= 1)
+          acc += (DFlashBf16ToFloat(base0[1 * kDFlashHidden + c]) + d0_1) * x[(t - 1) * kDFlashHidden + c];
+        y[t * kDFlashHidden + c] = DFlashRoundBf16(acc);
+      }
+    }
+  }
+}
+
+inline void DFlashTopK16TwoStageRef(const float* row, int V, const int* block_ids,
+                                   int* out_ids, float* out_vals) {
+  const int chunk = (V + kDFlashTopKChunks - 1) / kDFlashTopKChunks;
+  int tmp_ids[kDFlashTopKChunks * kDFlashSelTopK];
+  float tmp_vals[kDFlashTopKChunks * kDFlashSelTopK];
+  for (int ch = 0; ch < kDFlashTopKChunks; ++ch) {
+    const int begin = ch * chunk;
+    const int end = std::min(V, begin + chunk);
+    int picked[kDFlashSelTopK];
+    for (int k = 0; k < kDFlashSelTopK; ++k) {
+      float bv = -INFINITY;
+      int bi = -1;
+      for (int j = begin; j < end; ++j) {
+        bool skip = false;
+        for (int p = 0; p < k; ++p)
+          if (picked[p] == j) { skip = true; break; }
+        if (skip) continue;
+        const float v = row[j];
+        if (v > bv || (v == bv && (bi < 0 || j < bi))) bv = v, bi = j;
+      }
+      picked[k] = bi;
+      tmp_ids[ch * kDFlashSelTopK + k] = bi;
+      tmp_vals[ch * kDFlashSelTopK + k] = bv;
+    }
+  }
+  constexpr int M = kDFlashTopKChunks * kDFlashSelTopK;
+  int picked[kDFlashSelTopK];
+  for (int k = 0; k < kDFlashSelTopK; ++k) {
+    float bv = -INFINITY;
+    int bi = -1;
+    int bpos = -1;
+    for (int j = 0; j < M; ++j) {
+      const int idx = tmp_ids[j];
+      if (idx < 0) continue;
+      bool skip = false;
+      for (int p = 0; p < k; ++p)
+        if (picked[p] == j) { skip = true; break; }
+      if (skip) continue;
+      const float v = tmp_vals[j];
+      if (v > bv || (v == bv && (bi < 0 || idx < bi))) bv = v, bi = idx, bpos = j;
+    }
+    picked[k] = bpos;
+    out_ids[k] = (bi >= 0 && block_ids) ? (block_ids[bi >> 7] * 128 + (bi & 127)) : bi;
+    out_vals[k] = bv;
+  }
+}
+
+inline void DFlashSelectorGreedyWalkRef(const int* cand_ids, const float* unary_logits,
+                                        const float* hidden_proj, const uint16_t* pred_cb,
+                                        const uint16_t* succ_cb, int anchor_tok,
+                                        int proposals, int top_k, int rank, int* out_tokens) {
+  int prev = anchor_tok;
+  for (int e = 0; e < proposals; ++e) {
+    float best_score = -INFINITY;
+    int best_id = cand_ids[e * top_k];
+    for (int c = 0; c < top_k; ++c) {
+      const int cid = cand_ids[e * top_k + c];
+      float dot = 0.f;
+      for (int r = 0; r < rank; ++r) {
+        const float pv = DFlashBf16ToFloat(pred_cb[(size_t)prev * rank + r]) * hidden_proj[e * rank + r];
+        dot += pv * DFlashBf16ToFloat(succ_cb[(size_t)cid * rank + r]);
+      }
+      const float score = unary_logits[e * top_k + c] + dot;
+      if (score > best_score) {
+        best_score = score;
+        best_id = cid;
+      }
+    }
+    out_tokens[e] = best_id;
+    prev = best_id;
+  }
+}
+
+#ifdef __HIPCC__
+
+// ---- DFlash2 GPU kernels (gfx1151 wave32, SCRATCH=0) ------------------------------------------
+
+// Captures the mean of Qwen4's 4 FP32 hyper-connection streams into interleaved aux[r][slot][d].
+__global__ void __launch_bounds__(256) DFlashCaptureAuxKernel(const float* __restrict__ H, int ldh,
+                                                              float* __restrict__ aux_concat, int slot, int R) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  if (r >= R || d >= kDFlashHidden) return;
+  const float* row = H + (size_t)r * ldh;
+  const float m = 0.25f * (row[d] + row[kDFlashHidden + d] + row[2 * kDFlashHidden + d] + row[3 * kDFlashHidden + d]);
+  aux_concat[(size_t)r * kDFlashAuxWidth + slot * kDFlashHidden + d] = DFlashRoundBf16(m);
+}
+
+// Standard Qwen3 RMSNorm: y[r, d] = w[d] * x[r, d] * rsqrt(mean(x^2) + eps), optional BF16 output rounding.
+template <bool kRoundOut>
+__global__ void __launch_bounds__(256) DFlashRmsNormKernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                           float* __restrict__ y, int R, float eps) {
+  __shared__ float smem[8];
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const float* xr = x + (size_t)r * kDFlashHidden;
+  float* yr = y + (size_t)r * kDFlashHidden;
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v = xr[i * 256 + tid];
+    ss += v * v;
+  }
+  ss = WaveSum(ss);
+  if (lane == 0) smem[wave] = ss;
+  __syncthreads();
+  float total = (tid < 8) ? smem[tid] : 0.f;
+  total = WaveSum(total);
+  if (tid == 0) smem[0] = rsqrtf(total / float(kDFlashHidden) + eps);
+  __syncthreads();
+  const float inv = smem[0];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int d = i * 256 + tid;
+    const float v = xr[d] * inv * DFlashBf16ToFloat(w[d]);
+    yr[d] = kRoundOut ? DFlashRoundBf16(v) : v;
+  }
+}
+
+// Embeds [anchor_tok, mask_tok, ..., mask_tok] from target's BF16 or F16 embed_tokens into FP32 [8, 2048].
+__global__ void __launch_bounds__(256) DFlashEmbedBlockKernel(const uint16_t* __restrict__ emb_bf16,
+                                                              const __half* __restrict__ emb_f16, bool is_bf16,
+                                                              int anchor_tok, int mask_tok, float* __restrict__ out) {
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  if (r >= kDFlashBlock || d >= kDFlashHidden) return;
+  const int tok = (r == 0) ? anchor_tok : mask_tok;
+  const float v = is_bf16 ? DFlashBf16ToFloat(emb_bf16[(size_t)tok * kDFlashHidden + d])
+                          : __half2float(emb_f16[(size_t)tok * kDFlashHidden + d]);
+  out[(size_t)r * kDFlashHidden + d] = v;
+}
+
+// Side-0 grouped dynamic 2-tap convolution + store side-1 BF16-rounded deltas. Grid (kDFlashHidden/256, kDFlashBlock).
+__global__ void __launch_bounds__(256) DFlashConvPrepareKernel(const float* __restrict__ proj,
+                                                               const float* __restrict__ x,
+                                                               const uint16_t* __restrict__ base0,
+                                                               float* __restrict__ y, float* __restrict__ d1) {
+  const int t = blockIdx.y;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  if (t >= kDFlashBlock || c >= kDFlashHidden) return;
+  const int g = c / kDFlashConvGroupSize;
+  const float* pt = proj + t * kDFlashConvProjOut;
+  const float d0_0 = DFlashRoundBf16(pt[g]);
+  const float d0_1 = DFlashRoundBf16(pt[kDFlashConvGroups + g]);
+  if ((c & (kDFlashConvGroupSize - 1)) == 0) {
+    d1[(t * 2 + 0) * kDFlashConvGroups + g] = DFlashRoundBf16(pt[2 * kDFlashConvGroups + g]);
+    d1[(t * 2 + 1) * kDFlashConvGroups + g] = DFlashRoundBf16(pt[3 * kDFlashConvGroups + g]);
+  }
+  float acc = (DFlashBf16ToFloat(base0[c]) + d0_0) * x[t * kDFlashHidden + c];
+  if (t >= 1) acc += (DFlashBf16ToFloat(base0[kDFlashHidden + c]) + d0_1) * x[(t - 1) * kDFlashHidden + c];
+  y[t * kDFlashHidden + c] = DFlashRoundBf16(acc);
+}
+
+// Fused side-1 grouped dynamic 2-tap conv + BF16 round + residual add + RMSNorm. Grid (kDFlashBlock).
+__global__ void __launch_bounds__(256) DFlashConvFinishAddNormKernel(const float* __restrict__ x,
+                                                                     const float* __restrict__ d1,
+                                                                     const uint16_t* __restrict__ base1,
+                                                                     const float* __restrict__ residual,
+                                                                     const uint16_t* __restrict__ norm_w,
+                                                                     float* __restrict__ y_norm,
+                                                                     float* __restrict__ res_out, float eps) {
+  __shared__ float smem[8];
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  float vals[8];
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int c = i * 256 + tid;
+    const int g = c / kDFlashConvGroupSize;
+    const float d1_0 = d1[(t * 2 + 0) * kDFlashConvGroups + g];
+    const float d1_1 = d1[(t * 2 + 1) * kDFlashConvGroups + g];
+    float acc = (DFlashBf16ToFloat(base1[c]) + d1_0) * x[t * kDFlashHidden + c];
+    if (t >= 1) acc += (DFlashBf16ToFloat(base1[kDFlashHidden + c]) + d1_1) * x[(t - 1) * kDFlashHidden + c];
+    const float s = DFlashRoundBf16(acc) + residual[t * kDFlashHidden + c];
+    const float sr = DFlashRoundBf16(s);
+    if (res_out) res_out[t * kDFlashHidden + c] = sr;
+    vals[i] = sr;
+    ss += sr * sr;
+  }
+  ss = WaveSum(ss);
+  if (lane == 0) smem[wave] = ss;
+  __syncthreads();
+  float total = (tid < 8) ? smem[tid] : 0.f;
+  total = WaveSum(total);
+  if (tid == 0) smem[0] = rsqrtf(total / float(kDFlashHidden) + eps);
+  __syncthreads();
+  const float inv = smem[0];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int c = i * 256 + tid;
+    y_norm[t * kDFlashHidden + c] = DFlashRoundBf16(vals[i] * inv * DFlashBf16ToFloat(norm_w[c]));
+  }
+}
+
+// Per-head RMSNorm + NeoX RoPE (full head_dim=128, theta=10M) for context KV commit into 2048-slot ring cache.
+// Grid (kDFlashKvHeads, count), 64 threads (1 thread per pair (i, i+64)).
+__global__ void __launch_bounds__(64) DFlashCtxKvWriteKernel(const float* __restrict__ k_in,
+                                                             const float* __restrict__ v_in,
+                                                             const uint16_t* __restrict__ k_norm_w,
+                                                             uint16_t* __restrict__ k_cache,
+                                                             uint16_t* __restrict__ v_cache, int pos0, int count) {
+  __shared__ float smem[2];
+  const int h = blockIdx.x, r = blockIdx.y;
+  const int i = threadIdx.x;  // 0..63
+  if (r >= count || h >= kDFlashKvHeads) return;
+  const int pos = pos0 + r;
+  const int slot = pos % kDFlashWindow;
+  const float* kr = k_in + (size_t)r * kDFlashKvWidth + h * kDFlashHeadDim;
+  const float* vr = v_in + (size_t)r * kDFlashKvWidth + h * kDFlashHeadDim;
+  const float k0 = kr[i], k1 = kr[i + 64];
+  float ss = WaveSum(k0 * k0 + k1 * k1);
+  if ((i & 31) == 0) smem[i >> 5] = ss;
+  __syncthreads();
+  const float inv = rsqrtf((smem[0] + smem[1]) / float(kDFlashHeadDim) + kDFlashRmsEps);
+  const float n0 = k0 * inv * DFlashBf16ToFloat(k_norm_w[i]);
+  const float n1 = k1 * inv * DFlashBf16ToFloat(k_norm_w[i + 64]);
+  const double inv_freq = pow(kDFlashRopeTheta, -2.0 * double(i) / double(kDFlashHeadDim));
+  const double ang = double(pos) * inv_freq;
+  const float cs = float(cos(ang)), sn = float(sin(ang));
+  uint16_t* kd = k_cache + ((size_t)slot * kDFlashKvHeads + h) * kDFlashHeadDim;
+  uint16_t* vd = v_cache + ((size_t)slot * kDFlashKvHeads + h) * kDFlashHeadDim;
+  kd[i] = DFlashFloatToBf16(n0 * cs - n1 * sn);
+  kd[i + 64] = DFlashFloatToBf16(n1 * cs + n0 * sn);
+  vd[i] = DFlashFloatToBf16(vr[i]);
+  vd[i + 64] = DFlashFloatToBf16(vr[i + 64]);
+}
+
+// In-place per-head RMSNorm + NeoX RoPE for Q (16 heads) and K (2 heads) of the 8-token draft block.
+// Grid (kDFlashQHeads + kDFlashKvHeads, kDFlashBlock), 64 threads.
+__global__ void __launch_bounds__(64) DFlashBlockQkNormRopeKernel(float* __restrict__ Q, float* __restrict__ K,
+                                                                  const uint16_t* __restrict__ q_norm_w,
+                                                                  const uint16_t* __restrict__ k_norm_w, int pos0) {
+  __shared__ float smem[2];
+  const int bh = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
+  const bool is_k = bh >= kDFlashQHeads;
+  const int h = is_k ? (bh - kDFlashQHeads) : bh;
+  float* ptr = is_k ? (K + (size_t)r * kDFlashKvWidth + h * kDFlashHeadDim)
+                    : (Q + (size_t)r * kDFlashHidden + h * kDFlashHeadDim);
+  const uint16_t* nw = is_k ? k_norm_w : q_norm_w;
+  const float x0 = ptr[i], x1 = ptr[i + 64];
+  float ss = WaveSum(x0 * x0 + x1 * x1);
+  if ((i & 31) == 0) smem[i >> 5] = ss;
+  __syncthreads();
+  const float inv = rsqrtf((smem[0] + smem[1]) / float(kDFlashHeadDim) + kDFlashRmsEps);
+  const float n0 = x0 * inv * DFlashBf16ToFloat(nw[i]);
+  const float n1 = x1 * inv * DFlashBf16ToFloat(nw[i + 64]);
+  const double inv_freq = pow(kDFlashRopeTheta, -2.0 * double(i) / double(kDFlashHeadDim));
+  const double ang = double(pos0 + r) * inv_freq;
+  const float cs = float(cos(ang)), sn = float(sin(ang));
+  ptr[i] = DFlashRoundBf16(n0 * cs - n1 * sn);
+  ptr[i + 64] = DFlashRoundBf16(n1 * cs + n0 * sn);
+}
+
+// Causal sliding-window (2048) GQA attention over [ctx_kv | block_kv]. Grid (kDFlashQHeads, kDFlashBlock), 32 threads.
+// Each lane owns 4 head_dim elements (32 * 4 = 128). Zero LDS, zero spills!
+__global__ void __launch_bounds__(32) DFlashSlidingAttnKernel(const float* __restrict__ Q,
+                                                              const uint16_t* __restrict__ K_ctx,
+                                                              const uint16_t* __restrict__ V_ctx,
+                                                              const float* __restrict__ K_blk,
+                                                              const float* __restrict__ V_blk,
+                                                              float* __restrict__ out, int cur_pos, int ctx_len) {
+  const int qh = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
+  const int kvh = qh / kDFlashGqaRatio;
+  const float* qr = Q + (size_t)r * kDFlashHidden + qh * kDFlashHeadDim + lane * 4;
+  float qv[4] = {qr[0], qr[1], qr[2], qr[3]};
+  constexpr float kScale = 0.08838834764831845f;  // 1 / sqrt(128)
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  float m = -INFINITY, l = 0.f;
+
+  const int q_pos = cur_pos + r;
+  const int start_p = max(0, q_pos - kDFlashWindow + 1);
+  const int end_ctx = min(ctx_len, cur_pos);
+  for (int p = start_p; p < end_ctx; ++p) {
+    const int slot = p % kDFlashWindow;
+    const uint16_t* kr = K_ctx + ((size_t)slot * kDFlashKvHeads + kvh) * kDFlashHeadDim + lane * 4;
+    const uint16_t* vr = V_ctx + ((size_t)slot * kDFlashKvHeads + kvh) * kDFlashHeadDim + lane * 4;
+    float dot = qv[0] * DFlashBf16ToFloat(kr[0]) + qv[1] * DFlashBf16ToFloat(kr[1]) +
+                qv[2] * DFlashBf16ToFloat(kr[2]) + qv[3] * DFlashBf16ToFloat(kr[3]);
+    const float sc = WaveSum(dot) * kScale;
+    const float m_new = fmaxf(m, sc);
+    const float alpha = expf(m - m_new);
+    const float beta = expf(sc - m_new);
+    l = l * alpha + beta;
+    acc[0] = acc[0] * alpha + beta * DFlashBf16ToFloat(vr[0]);
+    acc[1] = acc[1] * alpha + beta * DFlashBf16ToFloat(vr[1]);
+    acc[2] = acc[2] * alpha + beta * DFlashBf16ToFloat(vr[2]);
+    acc[3] = acc[3] * alpha + beta * DFlashBf16ToFloat(vr[3]);
+    m = m_new;
+  }
+  // Causal block attention: RadixArk/Qwen4-35B-A3B-Dflash2 config.json explicitly sets "is_causal": true
+  // (causal decoder attention across all 5 sliding_attention layers).
+  for (int j = 0; j <= r; ++j) {
+    const float* kr = K_blk + (size_t)j * kDFlashKvWidth + kvh * kDFlashHeadDim + lane * 4;
+    const float* vr = V_blk + (size_t)j * kDFlashKvWidth + kvh * kDFlashHeadDim + lane * 4;
+    float dot = qv[0] * kr[0] + qv[1] * kr[1] + qv[2] * kr[2] + qv[3] * kr[3];
+    const float sc = WaveSum(dot) * kScale;
+    const float m_new = fmaxf(m, sc);
+    const float alpha = expf(m - m_new);
+    const float beta = expf(sc - m_new);
+    l = l * alpha + beta;
+    acc[0] = acc[0] * alpha + beta * vr[0];
+    acc[1] = acc[1] * alpha + beta * vr[1];
+    acc[2] = acc[2] * alpha + beta * vr[2];
+    acc[3] = acc[3] * alpha + beta * vr[3];
+    m = m_new;
+  }
+  const float inv_l = 1.f / l;
+  float* dst = out + (size_t)r * kDFlashHidden + qh * kDFlashHeadDim + lane * 4;
+  dst[0] = DFlashRoundBf16(acc[0] * inv_l);
+  dst[1] = DFlashRoundBf16(acc[1] * inv_l);
+  dst[2] = DFlashRoundBf16(acc[2] * inv_l);
+  dst[3] = DFlashRoundBf16(acc[3] * inv_l);
+}
+
+// Two-stage parallel exact top-16 per row across all 40 CUs:
+// Stage 1: Grid (kDFlashTopKChunks=32, kDFlashProposals=7) = 224 blocks; each scans V/32 floats (L1/L2-resident).
+__global__ void __launch_bounds__(256) DFlashTopK16ChunkKernel(const float* __restrict__ logits, int stride, int V,
+                                                               int* __restrict__ tmp_ids, float* __restrict__ tmp_vals) {
+  __shared__ float wv[8];
+  __shared__ int wi[8];
+  __shared__ int picked[kDFlashSelTopK];
+  const int ch = blockIdx.x, r = blockIdx.y;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int chunk = (V + kDFlashTopKChunks - 1) / kDFlashTopKChunks;
+  const int begin = ch * chunk;
+  const int end = min(V, begin + chunk);
+  const float* row = logits + (size_t)r * stride;
+  const int out_base = (r * kDFlashTopKChunks + ch) * kDFlashSelTopK;
+  for (int k = 0; k < kDFlashSelTopK; ++k) {
+    float bv = -INFINITY;
+    int bi = -1;
+    for (int j = begin + tid; j < end; j += 256) {
+      bool skip = false;
+      for (int p = 0; p < k; ++p)
+        if (picked[p] == j) { skip = true; break; }
+      if (skip) continue;
+      const float v = row[j];
+      if (v > bv || (v == bv && (bi < 0 || j < bi))) bv = v, bi = j;
+    }
+#pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+      const float ov = __shfl_xor(bv, s);
+      const int oi = __shfl_xor(bi, s);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+    }
+    if (lane == 0) wv[wave] = bv, wi[wave] = bi;
+    __syncthreads();
+    if (tid == 0) {
+      float mb = wv[0];
+      int mi = wi[0];
+      for (int w = 1; w < 8; ++w)
+        if (wi[w] >= 0 && (mi < 0 || wv[w] > mb || (wv[w] == mb && wi[w] < mi))) mb = wv[w], mi = wi[w];
+      picked[k] = mi;
+      tmp_ids[out_base + k] = mi;
+      tmp_vals[out_base + k] = mb;
+    }
+    __syncthreads();
+  }
+}
+
+// Stage 2: Grid (kDFlashProposals=7), 256 threads; merges 32 * 16 = 512 chunk candidates into final top-16.
+__global__ void __launch_bounds__(256) DFlashTopK16MergeKernel(const int* __restrict__ tmp_ids,
+                                                               const float* __restrict__ tmp_vals,
+                                                               const int* __restrict__ block_ids,
+                                                               int* __restrict__ cand_ids, float* __restrict__ cand_vals) {
+  constexpr int M = kDFlashTopKChunks * kDFlashSelTopK;  // 512
+  static_assert(M == 512);
+  __shared__ float wv[8];
+  __shared__ int wi[8];
+  __shared__ int wp[8];
+  __shared__ int picked[kDFlashSelTopK];
+  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int base = r * M;
+  const int i0 = tmp_ids[base + tid];
+  const float v0 = tmp_vals[base + tid];
+  const int i1 = tmp_ids[base + tid + 256];
+  const float v1 = tmp_vals[base + tid + 256];
+  for (int k = 0; k < kDFlashSelTopK; ++k) {
+    bool skip0 = (i0 < 0), skip1 = (i1 < 0);
+    for (int p = 0; p < k; ++p) {
+      if (picked[p] == tid) skip0 = true;
+      if (picked[p] == tid + 256) skip1 = true;
+    }
+    float bv = -INFINITY;
+    int bi = -1, bp = -1;
+    if (!skip0) bv = v0, bi = i0, bp = tid;
+    if (!skip1 && (bi < 0 || v1 > bv || (v1 == bv && i1 < bi))) bv = v1, bi = i1, bp = tid + 256;
+#pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+      const float ov = __shfl_xor(bv, s);
+      const int oi = __shfl_xor(bi, s);
+      const int op = __shfl_xor(bp, s);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi, bp = op;
+    }
+    if (lane == 0) wv[wave] = bv, wi[wave] = bi, wp[wave] = bp;
+    __syncthreads();
+    if (tid == 0) {
+      float mb = wv[0];
+      int mi = wi[0], mp = wp[0];
+      for (int w = 1; w < 8; ++w)
+        if (wi[w] >= 0 && (mi < 0 || wv[w] > mb || (wv[w] == mb && wi[w] < mi))) mb = wv[w], mi = wi[w], mp = wp[w];
+      picked[k] = mp;
+      const int tok = (mi >= 0 && block_ids) ? (block_ids[mi >> 7] * 128 + (mi & 127)) : mi;
+      cand_ids[r * kDFlashSelTopK + k] = tok;
+      cand_vals[r * kDFlashSelTopK + k] = mb;
+    }
+    __syncthreads();
+  }
+}
+
+// Greedy left-to-right CandidateSelector walk across 7 proposal slots using rank-256 predecessor/successor codebooks.
+// Grid (1), 256 threads (1 thread per rank dimension). Zero spills, <5 us!
+__global__ void __launch_bounds__(256) DFlashSelectorWalkKernel(const int* __restrict__ cand_ids,
+                                                                const float* __restrict__ cand_vals,
+                                                                const float* __restrict__ hidden_proj,
+                                                                const uint16_t* __restrict__ pred_cb,
+                                                                const uint16_t* __restrict__ succ_cb,
+                                                                int anchor_tok, int* __restrict__ out_tokens) {
+  __shared__ float wsum[8];
+  __shared__ int prev_tok;
+  const int r = threadIdx.x, lane = r & 31, wave = r >> 5;
+  if (r == 0) prev_tok = anchor_tok;
+  __syncthreads();
+  for (int e = 0; e < kDFlashProposals; ++e) {
+    const float pv = DFlashBf16ToFloat(pred_cb[(size_t)prev_tok * kDFlashSelRank + r]) *
+                     hidden_proj[e * kDFlashSelRank + r];
+    float best_score = -INFINITY;
+    int best_tok = cand_ids[e * kDFlashSelTopK];
+    for (int c = 0; c < kDFlashSelTopK; ++c) {
+      const int cid = cand_ids[e * kDFlashSelTopK + c];
+      if (cid < 0) continue;
+      const float prod = pv * DFlashBf16ToFloat(succ_cb[(size_t)cid * kDFlashSelRank + r]);
+      const float ws = WaveSum(prod);
+      if (lane == 0) wsum[wave] = ws;
+      __syncthreads();
+      if (r == 0) {
+        float dot = wsum[0] + wsum[1] + wsum[2] + wsum[3] + wsum[4] + wsum[5] + wsum[6] + wsum[7];
+        const float sc = cand_vals[e * kDFlashSelTopK + c] + dot;
+        if (sc > best_score) best_score = sc, best_tok = cid;
+      }
+      __syncthreads();
+    }
+    if (r == 0) {
+      out_tokens[e] = best_tok;
+      prev_tok = best_tok;
+    }
+    __syncthreads();
+  }
+}
+
+// ---- DFlash2 Drafter runtime class ------------------------------------------------------------
+
+class DFlash2Drafter {
+ public:
+  explicit DFlash2Drafter(const std::string& dir) { Load(dir); }
+  ~DFlash2Drafter() {
+    for (void* p : {weights_arena_, kv_arena_, work_arena_, static_cast<void*>(aux_concat_)})
+      if (p) HIP_OK(hipFree(p));
+  }
+  DFlash2Drafter(const DFlash2Drafter&) = delete;
+  DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
+
+  void Reset() { ctx_len_ = 0; }
+  int ContextLength() const { return ctx_len_; }
+
+  // Captures target layer `li` (if in {19, 23, 27, 31, 35}) from Qwen4's 4-stream H [R, ldh].
+  void CaptureLayer(int li, const float* H, int ldh, int R) {
+    const int slot = DFlashAuxSlot(li);
+    if (slot < 0 || R <= 0) return;
+    EnsureAuxCapacity(R);
+    DFlashCaptureAuxKernel<<<dim3(kDFlashHidden / 256, R), 256>>>(H, ldh, aux_concat_, slot, R);
+  }
+
+  // Commits `count` rows (from the start of the most recent CaptureLayer buffer) into the sliding draft KV cache
+  // at positions `pos0 .. pos0 + count - 1`.
+  void CommitContext(int pos0, int count, int row_offset = 0) {
+    if (count <= 0) return;
+    // Project only the tail that actually falls within the 2048-token sliding window.
+    int skip = 0;
+    if (count > kDFlashWindow) {
+      skip = count - kDFlashWindow;
+      pos0 += skip;
+      row_offset += skip;
+      count = kDFlashWindow;
+    }
+    for (int off = 0; off < count; off += kCtxChunk) {
+      const int n = std::min(kCtxChunk, count - off);
+      const float* src = aux_concat_ + (size_t)(row_offset + off) * kDFlashAuxWidth;
+      LaunchBf16Linear(w_fc_, kDFlashHidden, kDFlashAuxWidth, src, kDFlashAuxWidth,
+                       ctx_proj_, kDFlashHidden, nullptr, n, false, false);
+      DFlashRmsNormKernel<true><<<n, 256>>>(ctx_proj_, w_hidden_norm_, ctx_hidden_, n, kDFlashRmsEps);
+      for (int l = 0; l < kDFlashLayers; ++l) {
+        LaunchBf16FusedProj2(layers_[l].k_proj, kDFlashKvWidth, ctx_k_,
+                             layers_[l].v_proj, kDFlashKvWidth, ctx_v_,
+                             ctx_hidden_, kDFlashHidden, n);
+        DFlashCtxKvWriteKernel<<<dim3(kDFlashKvHeads, n), 64>>>(
+            ctx_k_, ctx_v_, layers_[l].k_norm, k_cache_[l], v_cache_[l], pos0 + off, n);
+      }
+    }
+    ctx_len_ = pos0 + count;
+  }
+
+  // Runs the 5-layer DFlash2 transformer on [anchor_tok, MASK x 7] at positions [cur_pos .. cur_pos + 7].
+  // Writes the 7 normalized proposal hidden states to `proposal_hidden_out` ([7, 2048] FP32).
+  void ForwardBlock(const uint16_t* emb_bf16, const __half* emb_f16, bool emb_is_bf16,
+                    int anchor_tok, int cur_pos, float* proposal_hidden_out) {
+    DFlashEmbedBlockKernel<<<dim3(kDFlashHidden / 256, kDFlashBlock), 256>>>(
+        emb_bf16, emb_f16, emb_is_bf16, anchor_tok, kDFlashMaskTokenId, blk_res_);
+    DFlashRmsNormKernel<true><<<kDFlashBlock, 256>>>(blk_res_, layers_[0].input_ln, blk_h_, kDFlashBlock, kDFlashRmsEps);
+    for (int l = 0; l < kDFlashLayers; ++l) {
+      const LayerW& L = layers_[l];
+      // Attention grouped conv prepare
+      LaunchBf16Linear(L.attn_conv_proj, kDFlashConvProjOut, kDFlashHidden,
+                       blk_h_, kDFlashHidden, blk_conv_p_, kDFlashConvProjOut, nullptr, kDFlashBlock, false, false);
+      DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, kDFlashBlock), 256>>>(
+          blk_conv_p_, blk_h_, L.attn_conv_base, blk_tmp_, blk_d1_);
+      // Q, K, V projections
+      LaunchBf16Linear(L.q_proj, kDFlashHidden, kDFlashHidden,
+                       blk_tmp_, kDFlashHidden, blk_q_, kDFlashHidden, nullptr, kDFlashBlock, false, false);
+      LaunchBf16FusedProj2(L.k_proj, kDFlashKvWidth, blk_k_,
+                           L.v_proj, kDFlashKvWidth, blk_v_,
+                           blk_tmp_, kDFlashHidden, kDFlashBlock);
+      DFlashBlockQkNormRopeKernel<<<dim3(kDFlashQHeads + kDFlashKvHeads, kDFlashBlock), 64>>>(
+          blk_q_, blk_k_, L.q_norm, L.k_norm, cur_pos);
+      DFlashSlidingAttnKernel<<<dim3(kDFlashQHeads, kDFlashBlock), 32>>>(
+          blk_q_, k_cache_[l], v_cache_[l], blk_k_, blk_v_, blk_attn_, cur_pos, ctx_len_);
+      LaunchBf16Linear(L.o_proj, kDFlashHidden, kDFlashHidden,
+                       blk_attn_, kDFlashHidden, blk_tmp_, kDFlashHidden, nullptr, kDFlashBlock, false, false);
+      // Attention conv finish + residual add + post_attention_layernorm
+      DFlashConvFinishAddNormKernel<<<kDFlashBlock, 256>>>(
+          blk_tmp_, blk_d1_, L.attn_conv_base + 2 * kDFlashHidden, blk_res_, L.post_attn_ln,
+          blk_h_, blk_res_, kDFlashRmsEps);
+      // MLP grouped conv prepare + fused Gate/Up SwiGLU + Down
+      LaunchBf16Linear(L.mlp_conv_proj, kDFlashConvProjOut, kDFlashHidden,
+                       blk_h_, kDFlashHidden, blk_conv_p_, kDFlashConvProjOut, nullptr, kDFlashBlock, false, false);
+      DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, kDFlashBlock), 256>>>(
+          blk_conv_p_, blk_h_, L.mlp_conv_base, blk_tmp_, blk_d1_);
+      LaunchBf16GateUpSwiglu(L.gate_proj, L.up_proj, kDFlashInter,
+                             blk_tmp_, kDFlashHidden, blk_mlp_mid_, kDFlashInter, kDFlashBlock);
+      LaunchBf16Linear(L.down_proj, kDFlashHidden, kDFlashInter,
+                       blk_mlp_mid_, kDFlashInter, blk_tmp_, kDFlashHidden, nullptr, kDFlashBlock, false, false);
+      // MLP conv finish + residual add + next layer input_layernorm (or final norm)
+      const uint16_t* next_ln = (l + 1 < kDFlashLayers) ? layers_[l + 1].input_ln : w_norm_;
+      DFlashConvFinishAddNormKernel<<<kDFlashBlock, 256>>>(
+          blk_tmp_, blk_d1_, L.mlp_conv_base + 2 * kDFlashHidden, blk_res_, next_ln,
+          blk_h_, (l + 1 < kDFlashLayers) ? blk_res_ : nullptr, kDFlashRmsEps);
+    }
+    // Rows 1..7 of blk_h_ are the 7 proposal hidden states!
+    HIP_OK(hipMemcpyAsync(proposal_hidden_out, blk_h_ + kDFlashHidden,
+                          (size_t)kDFlashProposals * kDFlashHidden * sizeof(float), hipMemcpyDeviceToDevice, 0));
+  }
+
+  // Runs CandidateSelector given target lm_head logits [7, stride] over V columns (optional block_ids).
+  std::array<int, kDFlashProposals> SelectProposals(const float* proposal_hidden, const float* logits,
+                                                    int stride, int V, const int* block_ids, int anchor_tok) {
+    DFlashTopK16ChunkKernel<<<dim3(kDFlashTopKChunks, kDFlashProposals), 256>>>(
+        logits, stride, V, topk_tmp_ids_, topk_tmp_vals_);
+    DFlashTopK16MergeKernel<<<kDFlashProposals, 256>>>(
+        topk_tmp_ids_, topk_tmp_vals_, block_ids, cand_ids_, cand_vals_);
+    LaunchBf16Linear(w_sel_proj_, kDFlashSelRank, kDFlashHidden,
+                     proposal_hidden, kDFlashHidden, sel_proj_, kDFlashSelRank, nullptr, kDFlashProposals, false, false);
+    DFlashSelectorWalkKernel<<<1, 256>>>(cand_ids_, cand_vals_, sel_proj_, w_pred_cb_, w_succ_cb_,
+                                         anchor_tok, out_tokens_dev_);
+    std::array<int, kDFlashProposals> out{};
+    HIP_OK(hipMemcpy(out.data(), out_tokens_dev_, sizeof(out), hipMemcpyDeviceToHost));
+    return out;
+  }
+
+  size_t WeightBytes() const { return weight_bytes_; }
+
+ private:
+  static constexpr int kCtxChunk = 256;
+
+  struct LayerW {
+    const uint16_t* input_ln = nullptr;
+    const uint16_t* post_attn_ln = nullptr;
+    const uint16_t* attn_conv_base = nullptr;
+    const uint16_t* attn_conv_proj = nullptr;
+    const uint16_t* mlp_conv_base = nullptr;
+    const uint16_t* mlp_conv_proj = nullptr;
+    const uint16_t* q_proj = nullptr;
+    const uint16_t* k_proj = nullptr;
+    const uint16_t* v_proj = nullptr;
+    const uint16_t* o_proj = nullptr;
+    const uint16_t* q_norm = nullptr;
+    const uint16_t* k_norm = nullptr;
+    const uint16_t* gate_proj = nullptr;
+    const uint16_t* up_proj = nullptr;
+    const uint16_t* down_proj = nullptr;
+  };
+
+  struct TensorEntry {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t begin = 0, end = 0;
+  };
+
+  void EnsureAuxCapacity(int R) {
+    if (R <= aux_cap_) return;
+    if (aux_concat_) HIP_OK(hipFree(aux_concat_));
+    aux_cap_ = std::max(R, 64);
+    HIP_OK(hipMalloc(&aux_concat_, (size_t)aux_cap_ * kDFlashAuxWidth * sizeof(float)));
+  }
+
+  void Load(const std::string& dir) {
+    const std::string path = dir + "/model.safetensors";
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("DFlash2: cannot open " + path);
+    struct stat st_buf{};
+    if (fstat(fd, &st_buf) != 0 || st_buf.st_size < 16) {
+      close(fd);
+      throw std::runtime_error("DFlash2: invalid safetensors file " + path);
+    }
+    const size_t fsize = (size_t)st_buf.st_size;
+    void* base_ptr = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base_ptr == MAP_FAILED) throw std::runtime_error("DFlash2: mmap failed for " + path);
+    struct MmapGuard {
+      void* ptr = nullptr;
+      size_t sz = 0;
+      ~MmapGuard() { if (ptr && ptr != MAP_FAILED) munmap(ptr, sz); }
+    };
+    MmapGuard guard{base_ptr, fsize};
+    const uint8_t* bytes = static_cast<const uint8_t*>(base_ptr);
+    uint64_t hdr_len = 0;
+    std::memcpy(&hdr_len, bytes, sizeof(hdr_len));
+    if (hdr_len > fsize - 8) {
+      throw std::runtime_error("DFlash2: corrupt safetensors header length");
+    }
+    const size_t data_bytes = fsize - (8 + (size_t)hdr_len);
+    std::unordered_map<std::string, TensorEntry> entries;
+    {
+      st::Scanner sc(std::string_view(reinterpret_cast<const char*>(bytes + 8), hdr_len), path);
+      sc.Expect('{');
+      while (!sc.Peek('}')) {
+        const std::string name = sc.Str();
+        sc.Expect(':');
+        if (name == "__metadata__") {
+          sc.Skip();
+        } else {
+          TensorEntry e;
+          sc.Expect('{');
+          while (!sc.Peek('}')) {
+            const std::string k = sc.Str();
+            sc.Expect(':');
+            if (k == "dtype") e.dtype = sc.Str();
+            else if (k == "shape") {
+              sc.Expect('[');
+              while (!sc.Peek(']')) { e.shape.push_back(sc.Int()); sc.Separator(']'); }
+              sc.Expect(']');
+            } else if (k == "data_offsets") {
+              sc.Expect('[');
+              e.begin = sc.Uint();
+              sc.Expect(',');
+              e.end = sc.Uint();
+              sc.Expect(']');
+            } else {
+              sc.Skip();
+            }
+            sc.Separator('}');
+          }
+          sc.Expect('}');
+          entries.emplace(name, std::move(e));
+        }
+        sc.Separator('}');
+      }
+      sc.Expect('}');
+      sc.Finish();
+    }
+
+    auto need = [&](const std::string& name, std::vector<int64_t> shape) -> const TensorEntry& {
+      auto it = entries.find(name);
+      if (it == entries.end()) throw std::runtime_error("DFlash2: missing tensor " + name);
+      if (it->second.dtype != "BF16" || it->second.shape != shape)
+        throw std::runtime_error("DFlash2: unexpected dtype/shape for " + name);
+      size_t expected = 2;
+      for (int64_t dim : shape) expected *= (size_t)dim;
+      if (it->second.begin > it->second.end || it->second.end > data_bytes ||
+          (size_t)(it->second.end - it->second.begin) != expected)
+        throw std::runtime_error("DFlash2: out-of-bounds tensor offsets for " + name);
+      return it->second;
+    };
+
+    struct CopyItem { const TensorEntry* e; const uint16_t** dst; size_t off; };
+    std::vector<CopyItem> plan;
+    size_t total_bytes = 0;
+    auto add = [&](const std::string& name, std::vector<int64_t> shape, const uint16_t** dst) {
+      const TensorEntry& e = need(name, std::move(shape));
+      const size_t sz = (size_t)(e.end - e.begin);
+      total_bytes = (total_bytes + 255) & ~size_t(255);
+      plan.push_back({&e, dst, total_bytes});
+      total_bytes += sz;
+    };
+
+    add("fc.weight", {kDFlashHidden, kDFlashAuxWidth}, &w_fc_);
+    add("hidden_norm.weight", {kDFlashHidden}, &w_hidden_norm_);
+    add("norm.weight", {kDFlashHidden}, &w_norm_);
+    add("candidate_selector.hidden_projection.weight", {kDFlashSelRank, kDFlashHidden}, &w_sel_proj_);
+    add("candidate_selector.predecessor_codebook", {kVocab, kDFlashSelRank}, &w_pred_cb_);
+    add("candidate_selector.successor_codebook", {kVocab, kDFlashSelRank}, &w_succ_cb_);
+    for (int l = 0; l < kDFlashLayers; ++l) {
+      const std::string p = "layers." + std::to_string(l) + ".";
+      LayerW& L = layers_[l];
+      add(p + "input_layernorm.weight", {kDFlashHidden}, &L.input_ln);
+      add(p + "post_attention_layernorm.weight", {kDFlashHidden}, &L.post_attn_ln);
+      add(p + "attention_conv.base_kernel", {2, kDFlashTaps, kDFlashHidden}, &L.attn_conv_base);
+      add(p + "attention_conv.kernel_projection.weight", {kDFlashConvProjOut, kDFlashHidden}, &L.attn_conv_proj);
+      add(p + "mlp_conv.base_kernel", {2, kDFlashTaps, kDFlashHidden}, &L.mlp_conv_base);
+      add(p + "mlp_conv.kernel_projection.weight", {kDFlashConvProjOut, kDFlashHidden}, &L.mlp_conv_proj);
+      add(p + "self_attn.q_proj.weight", {kDFlashHidden, kDFlashHidden}, &L.q_proj);
+      add(p + "self_attn.k_proj.weight", {kDFlashKvWidth, kDFlashHidden}, &L.k_proj);
+      add(p + "self_attn.v_proj.weight", {kDFlashKvWidth, kDFlashHidden}, &L.v_proj);
+      add(p + "self_attn.o_proj.weight", {kDFlashHidden, kDFlashHidden}, &L.o_proj);
+      add(p + "self_attn.q_norm.weight", {kDFlashHeadDim}, &L.q_norm);
+      add(p + "self_attn.k_norm.weight", {kDFlashHeadDim}, &L.k_norm);
+      add(p + "mlp.gate_proj.weight", {kDFlashInter, kDFlashHidden}, &L.gate_proj);
+      add(p + "mlp.up_proj.weight", {kDFlashInter, kDFlashHidden}, &L.up_proj);
+      add(p + "mlp.down_proj.weight", {kDFlashHidden, kDFlashInter}, &L.down_proj);
+    }
+
+    HIP_OK(hipMalloc(&weights_arena_, total_bytes));
+    weight_bytes_ = total_bytes;
+    const uint8_t* payload = bytes + 8 + hdr_len;
+    for (const auto& item : plan) {
+      uint8_t* dst = static_cast<uint8_t*>(weights_arena_) + item.off;
+      HIP_OK(hipMemcpy(dst, payload + item.e->begin, (size_t)(item.e->end - item.e->begin), hipMemcpyHostToDevice));
+      *item.dst = reinterpret_cast<const uint16_t*>(dst);
+    }
+
+    // Allocate 2048-slot BF16 KV cache (5 layers * 2 * 2048 * 256 * 2 bytes = 10.5 MB)
+    const size_t kv_one = (size_t)kDFlashWindow * kDFlashKvWidth;
+    HIP_OK(hipMalloc(&kv_arena_, (size_t)kDFlashLayers * 2 * kv_one * sizeof(uint16_t)));
+    for (int l = 0; l < kDFlashLayers; ++l) {
+      k_cache_[l] = static_cast<uint16_t*>(kv_arena_) + (size_t)(2 * l) * kv_one;
+      v_cache_[l] = static_cast<uint16_t*>(kv_arena_) + (size_t)(2 * l + 1) * kv_one;
+    }
+
+    // Allocate compact workspace (~6 MB total)
+    size_t work_floats = 0;
+    auto alloc_f = [&](size_t n) {
+      size_t off = (work_floats + 63) & ~size_t(63);
+      work_floats = off + n;
+      return off;
+    };
+    const size_t o_ctx_proj = alloc_f((size_t)kCtxChunk * kDFlashHidden);
+    const size_t o_ctx_hid = alloc_f((size_t)kCtxChunk * kDFlashHidden);
+    const size_t o_ctx_k = alloc_f((size_t)kCtxChunk * kDFlashKvWidth);
+    const size_t o_ctx_v = alloc_f((size_t)kCtxChunk * kDFlashKvWidth);
+    const size_t o_blk_res = alloc_f((size_t)kDFlashBlock * kDFlashHidden);
+    const size_t o_blk_h = alloc_f((size_t)kDFlashBlock * kDFlashHidden);
+    const size_t o_blk_tmp = alloc_f((size_t)kDFlashBlock * kDFlashHidden);
+    const size_t o_blk_cp = alloc_f((size_t)kDFlashBlock * kDFlashConvProjOut);
+    const size_t o_blk_d1 = alloc_f((size_t)kDFlashBlock * kDFlashTaps * kDFlashConvGroups);
+    const size_t o_blk_q = alloc_f((size_t)kDFlashBlock * kDFlashHidden);
+    const size_t o_blk_k = alloc_f((size_t)kDFlashBlock * kDFlashKvWidth);
+    const size_t o_blk_v = alloc_f((size_t)kDFlashBlock * kDFlashKvWidth);
+    const size_t o_blk_attn = alloc_f((size_t)kDFlashBlock * kDFlashHidden);
+    const size_t o_blk_mid = alloc_f((size_t)kDFlashBlock * kDFlashInter);
+    const size_t o_sel_proj = alloc_f((size_t)kDFlashProposals * kDFlashSelRank);
+    const size_t o_cvals = alloc_f((size_t)kDFlashProposals * kDFlashSelTopK);
+    const size_t o_cids = alloc_f((size_t)kDFlashProposals * kDFlashSelTopK);
+    const size_t o_tvals = alloc_f((size_t)kDFlashProposals * kDFlashTopKChunks * kDFlashSelTopK);
+    const size_t o_tids = alloc_f((size_t)kDFlashProposals * kDFlashTopKChunks * kDFlashSelTopK);
+    const size_t o_out = alloc_f(16);
+    HIP_OK(hipMalloc(&work_arena_, work_floats * sizeof(float)));
+    float* wf = static_cast<float*>(work_arena_);
+    ctx_proj_ = wf + o_ctx_proj;
+    ctx_hidden_ = wf + o_ctx_hid;
+    ctx_k_ = wf + o_ctx_k;
+    ctx_v_ = wf + o_ctx_v;
+    blk_res_ = wf + o_blk_res;
+    blk_h_ = wf + o_blk_h;
+    blk_tmp_ = wf + o_blk_tmp;
+    blk_conv_p_ = wf + o_blk_cp;
+    blk_d1_ = wf + o_blk_d1;
+    blk_q_ = wf + o_blk_q;
+    blk_k_ = wf + o_blk_k;
+    blk_v_ = wf + o_blk_v;
+    blk_attn_ = wf + o_blk_attn;
+    blk_mlp_mid_ = wf + o_blk_mid;
+    sel_proj_ = wf + o_sel_proj;
+    cand_vals_ = wf + o_cvals;
+    cand_ids_ = reinterpret_cast<int*>(wf + o_cids);
+    topk_tmp_vals_ = wf + o_tvals;
+    topk_tmp_ids_ = reinterpret_cast<int*>(wf + o_tids);
+    out_tokens_dev_ = reinterpret_cast<int*>(wf + o_out);
+
+    EnsureAuxCapacity(256);
+    std::fprintf(stderr, "DFlash2 drafter loaded: %.1f MB weights (5 layers, B=%d, topK=%d, window=%d)\n",
+                 double(weight_bytes_) / 1e6, kDFlashBlock, kDFlashSelTopK, kDFlashWindow);
+  }
+
+  void* weights_arena_ = nullptr;
+  void* kv_arena_ = nullptr;
+  void* work_arena_ = nullptr;
+  size_t weight_bytes_ = 0;
+
+  const uint16_t* w_fc_ = nullptr;
+  const uint16_t* w_hidden_norm_ = nullptr;
+  const uint16_t* w_norm_ = nullptr;
+  const uint16_t* w_sel_proj_ = nullptr;
+  const uint16_t* w_pred_cb_ = nullptr;
+  const uint16_t* w_succ_cb_ = nullptr;
+  std::array<LayerW, kDFlashLayers> layers_{};
+  std::array<uint16_t*, kDFlashLayers> k_cache_{};
+  std::array<uint16_t*, kDFlashLayers> v_cache_{};
+
+  float* aux_concat_ = nullptr;
+  int aux_cap_ = 0;
+  int ctx_len_ = 0;
+
+  float* ctx_proj_ = nullptr;
+  float* ctx_hidden_ = nullptr;
+  float* ctx_k_ = nullptr;
+  float* ctx_v_ = nullptr;
+  float* blk_res_ = nullptr;
+  float* blk_h_ = nullptr;
+  float* blk_tmp_ = nullptr;
+  float* blk_conv_p_ = nullptr;
+  float* blk_d1_ = nullptr;
+  float* blk_q_ = nullptr;
+  float* blk_k_ = nullptr;
+  float* blk_v_ = nullptr;
+  float* blk_attn_ = nullptr;
+  float* blk_mlp_mid_ = nullptr;
+  float* sel_proj_ = nullptr;
+  float* cand_vals_ = nullptr;
+  int* cand_ids_ = nullptr;
+  float* topk_tmp_vals_ = nullptr;
+  int* topk_tmp_ids_ = nullptr;
+  int* out_tokens_dev_ = nullptr;
+};
+
+#endif  // __HIPCC__
+
+}  // namespace crucible::qwen4

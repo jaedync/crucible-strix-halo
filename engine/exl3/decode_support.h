@@ -52,6 +52,7 @@ inline constexpr std::array kSupportedMoeWidths{
     MoeWidths{2, 6},   // 2.18 (h6_ng8): 41 layers with the MTP layer
     MoeWidths{25, 6},  // 2.18: 8 layers; 2.68: 41 layers with the MTP layer
     MoeWidths{3, 6},   // 2.68: 8 layers
+    MoeWidths{6, 8},   // Qwen4 ProCreations 4.5/5.05 MTP & 6.05 body
 };
 constexpr bool SupportedMoeWidths(MoeWidths w) {
   for (const MoeWidths& supported : kSupportedMoeWidths) if (w == supported) return true;
@@ -63,7 +64,8 @@ constexpr int WidthHalves(int k) { return HalfDecodeK(k) ? 2 * (k / 10) + 1 : 2 
 constexpr bool NarrowMoeWidths(MoeWidths w) { return (w.kr == 3 || w.kr == 4) && w.ks == w.kr + 2; }
 // MoeFusedKernelWide<R, kr, ks>: the engine instantiates one launch for each pair (MoeFusedWideR).
 inline constexpr std::array kWideMoeWidths{MoeWidths{4, 8}, MoeWidths{5, 8}, MoeWidths{3, 7}, MoeWidths{35, 7},
-                                           MoeWidths{4, 7}, MoeWidths{2, 6}, MoeWidths{25, 6}, MoeWidths{3, 6}};
+                                           MoeWidths{4, 7}, MoeWidths{2, 6}, MoeWidths{25, 6}, MoeWidths{3, 6},
+                                           MoeWidths{6, 8}};
 
 // KMAX code of the prefill MoE kernels (prefill_moe.h) that hold K3.5 routed experts next to a K7
 // shared expert (3.18, 3.68). They are separate instantiations, so the KMAX 7 kernels keep their code.

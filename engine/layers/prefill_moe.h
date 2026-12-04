@@ -298,6 +298,11 @@ template<int RM,bool P,int KMAX=5,bool HALF=false> __global__ void __launch_boun
       else if (j.K==35) PrefillMoeGemmBody<35,RM,P,HALF>(j,it,ws);
       else __builtin_trap();
     }
+    else if constexpr (KMAX==8) {
+      if (j.K==6) PrefillMoeGemmBody<6,RM,P,HALF>(j,it,ws);
+      else if (j.K==8) PrefillMoeGemmBody<8,RM,P,HALF>(j,it,ws);
+      else __builtin_trap();
+    }
     else if constexpr (KMAX>=7) { if (j.K==KMAX) PrefillMoeGemmBody<KMAX,RM,P,HALF>(j,it,ws); else __builtin_trap(); }
     __syncthreads();
   }
@@ -563,6 +568,11 @@ template<int RM,int KMAX=5> __global__ void __launch_bounds__(128) PrefillMoeFxK
     else if constexpr (KMAX==kPrefillMoeK7Half) {
       if (j.K==7) PrefillMoeGemmBody<7,RM,true,false,1>(j,it,ws);
       else if (j.K==35) PrefillMoeGemmBody<35,RM,true>(j,it,ws);
+      else __builtin_trap();
+    }
+    else if constexpr (KMAX==8) {
+      if (j.K==6) PrefillMoeGemmBody<6,RM,true>(j,it,ws);
+      else if (j.K==8) PrefillMoeGemmBody<8,RM,true>(j,it,ws);
       else __builtin_trap();
     }
     else if constexpr (KMAX>=7) { if (j.K==KMAX) PrefillMoeGemmBody<KMAX,RM,true>(j,it,ws); else __builtin_trap(); }

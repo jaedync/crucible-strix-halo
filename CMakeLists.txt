@@ -51,6 +51,11 @@ target_link_libraries(qwen4_loader_test PRIVATE crucible_host Threads::Threads)
 target_compile_definitions(qwen4_loader_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(qwen4_loader_test PRIVATE -O2 -UNDEBUG)
 
+add_executable(qwen4_dflash2_test tests/qwen4_dflash2_test.cpp)
+target_link_libraries(qwen4_dflash2_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(qwen4_dflash2_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_options(qwen4_dflash2_test PRIVATE -O2 -UNDEBUG)
+
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------

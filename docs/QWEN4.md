@@ -1,9 +1,11 @@
 # Qwen4-35B-A3B
 
-Crucible supports both `Qwen/Qwen4-35B-A3B-FP8` (native FP8 E4M3FN 128x128 block-scaled routed MoE + BF16 dense +
-FP8/BF16 PLE) and Qwen4 EXL3 checkpoints (`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, 4.08 bpw EXL3 + 4-bit EXL3 PLE) on
-AMD Strix Halo (`gfx1151`). Support includes Qwen4 control-token chat encoding, reasoning effort (`off`, `low`,
-`medium`, `high`, `xhigh`), XML tool-call parsing, and MTP speculative decoding with a GPU-quantized draft head.
+Crucible supports `Qwen/Qwen4-35B-A3B-FP8` (native FP8 E4M3FN 128x128 block-scaled routed MoE + BF16 dense +
+FP8/BF16 PLE) and Qwen4 EXL3 checkpoints (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw` with K8 head/dense/shared/PLE
+and K5 routed, and `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, 4.08 bpw EXL3 + 4-bit EXL3 PLE) on AMD Strix Halo
+(`gfx1151`). Support includes Qwen4 control-token chat encoding, reasoning effort (`off`, `low`, `medium`, `high`,
+`xhigh`), XML tool-call parsing, MTP speculative decoding with a GPU-quantized draft head, and optional DFlash2
+parallel block-diffusion drafting (`RadixArk/Qwen4-35B-A3B-Dflash2`).
 
 ## Build the Qwen4 engine
 
@@ -23,15 +25,15 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.41.9` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.0` GitHub release assets.
 
 ## Download the weights and start the server
 
-For native FP8:
+For EXL3 5.05bpw (recommended quality and speed; no `mtp_fc_hidden` patch needed):
 
 ```sh
-hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-FP8 \
+hf download ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw --local-dir ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
   --port 8790 --ctx 131072 --conversation-cache-mib 9700 --host-reserve-mib 11264
 ```
 
@@ -42,6 +44,22 @@ hf download heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq --local-dir ~/models/Qwen4-35B-A
 python3 tools/fetch_qwen4_mtp_bf16.py ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
 CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq \
   --port 8790 --ctx 131072 --conversation-cache-mib 9700 --host-reserve-mib 11264
+```
+
+For native FP8:
+
+```sh
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-FP8 \
+  --port 8790 --ctx 131072 --conversation-cache-mib 9700 --host-reserve-mib 11264
+```
+
+To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+  --serial --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
 ```
 
 `python3 -m server` detects Qwen4 from `config.json`, selects `build/engine/crucible-qwen4`, sets the default model ID
@@ -56,9 +74,23 @@ from `Qwen/Qwen4-35B-A3B-FP8` into `mtp_fc_hidden_bf16.safetensors` (or extracts
 `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` quantizes `mtp.fc_hidden` to 5-bit EXL3, which lowers MTP acceptance; adding
 this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s decode.
 
-## Measured results (v0.41.5)
+## Measured results (v0.41.5 to v0.42.0)
 
 Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`):
+
+### ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw (K8 head/dense/shared/PLE, K5 routed, v0.42.0)
+
+| Metric | v0.42.0 |
+|---|---:|
+| 4K bulk prefill / 32K bulk prefill | **3,230 tok/s** / **3,755.6 tok/s** (8.73 s) |
+| 4K MTP decode / 32K MTP decode | **120.71 tok/s** (93.5% accept) / **111.14 tok/s** (93.3% accept) |
+| GSM8K MTP / coding MTP | **101.2 tok/s** / **92.7 to 94.6 tok/s** |
+| Sampled GSM8K with DFlash2 (`T=1.0`, `top_p=0.95`, `top_k=20`) | **84.11 tok/s** vs 56.10 tok/s serial (+50%, 128/128 bit-exact) |
+| Multi-position FP64 KLD vs official FP8 (GSM8K / HumanEval) | **mean KL 0.00573**, **p95 0.01851** (55/64 exact) / **median KL 0.00017** (53/64 exact, 98.1% top-1) |
+
+With `RadixArk/Qwen4-35B-A3B-Dflash2` on GSM8K (`--stop-ids 248046`), EXL3 5.05bpw + DFlash2 finishes end-to-end
+faster than MTP (1.536 s vs 1.621 s total, 40 vs 60 forwards, 2.70 drafts/fwd = 3.70 tokens/fwd) with 128/128
+bit-exact greedy and sampled parity.
 
 ### Qwen/Qwen4-35B-A3B-FP8
 

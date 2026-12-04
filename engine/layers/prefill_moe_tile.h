@@ -396,7 +396,12 @@ template <int KMAX, class F> __device__ __forceinline__ void TileDispatchK(int K
       else if (K == 35) f(integral_constant<int, 35>{});
       else __builtin_trap();
     }
-    else if constexpr (KMAX == 7 || KMAX == 8) { if (K == KMAX) f(integral_constant<int, KMAX>{}); else __builtin_trap(); }
+    else if constexpr (KMAX == 8) {
+      if (K == 6) f(integral_constant<int, 6>{});
+      else if (K == 8) f(integral_constant<int, 8>{});
+      else __builtin_trap();
+    }
+    else if constexpr (KMAX == 7) { if (K == 7) f(integral_constant<int, 7>{}); else __builtin_trap(); }
     else __builtin_trap();
   }
 }

@@ -19,6 +19,9 @@ struct SampledGenerationOptions {
   std::string dump;
   ConversationHooks* conversation = nullptr;
   std::function<void(std::span<const float>)> target_trace;
+  // Optional DFlash2 parallel block-diffusion drafter callbacks (null for standard MTP).
+  std::function<std::vector<int>(int anchor, int cur_pos, int limit)> dflash_draft;
+  std::function<void(int pos0, int count)> dflash_commit;
 };
 
 struct SampledGenerationResult : GenerationResult {
@@ -86,7 +89,7 @@ class SampledGeneration {
     Push(*first_);
     FlushDeferredPrompt(o_.conversation, stk_, carry_);
     Trace(tail_logits_);
-    if (o_.spec > 0) {
+    if (o_.spec > 0 && !o_.dflash_draft) {
       if (resume_.length == ids_.size() && !resume_.pending_tokens.empty()) {
         ctoks_ = resume_.pending_tokens;
         ctoks_.back() = result_.ids.back();
@@ -94,8 +97,10 @@ class SampledGeneration {
     }
     while (!Done()) {
       if (o_.spec == 0) { Serial(); continue; }
-      const int bound = BoundedDraftDepth(std::max(o_.spec, o_.lookup), eng_.Context(),
-                                          int(eng_.Length()), mpos_, int(ctoks_.size()));
+      const int bound = o_.dflash_draft
+          ? std::min(o_.spec, std::max(0, eng_.Context() - int(eng_.Length()) - 1))
+          : BoundedDraftDepth(std::max(o_.spec, o_.lookup), eng_.Context(),
+                              int(eng_.Length()), mpos_, int(ctoks_.size()));
       const int depth = std::min(bound, o_.n - int(result_.ids.size()) - 1);
       if (depth == 0) { Serial(); continue; }
       Step(depth);
@@ -140,7 +145,7 @@ class SampledGeneration {
 
   // The shared prompt path keeps GEMM prefill, MTP pairing, and the warmup cap equal to greedy RunGen.
   void Prefill() {
-    RunPrompt(eng_, ids_, o_.chunk, o_.spec > 0, o_.dump, stk_, carry_, mpos_, copy_,
+    RunPrompt(eng_, ids_, o_.chunk, o_.spec > 0 && !o_.dflash_draft, o_.dump, stk_, carry_, mpos_, copy_,
         [&](float* stacks, const int* tokens, int count, int position) {
           eng_.Mtp(stacks, tokens, count, position, o_.score_prefill);
         },
@@ -254,7 +259,15 @@ class SampledGeneration {
   void Step(int limit) {
     const size_t base = eng_.Length();
     const uint64_t next = Next();
-    const Proposals proposals = Drafts(limit);
+    const Proposals proposals = [&] {
+      if (!o_.dflash_draft) return Drafts(limit);
+      Proposals p;
+      metrics_.Begin();
+      p.ids = o_.dflash_draft(result_.ids.back(), int(base), limit);
+      metrics_.End(Metrics::kMtpFirst, int(p.ids.size()) + 1);
+      TrimDrafts(p.ids, o_.stop_ids, limit);
+      return p;
+    }();
     const int depth = int(proposals.ids.size());
     std::vector<int> input{result_.ids.back()};
     input.insert(input.end(), proposals.ids.begin(), proposals.ids.end());
@@ -271,8 +284,12 @@ class SampledGeneration {
     tail_logits_.assign(logits.begin() + size_t(accepted) * eng_.Vocabulary(),
                         logits.begin() + size_t(accepted + 1) * eng_.Vocabulary());
     eng_.Truncate(base + accepted + 1);
-    Rows(stk_, 0, 0, accepted + 1);
-    ctoks_ = verified;
+    if (o_.dflash_draft) {
+      if (depth > 0 && o_.dflash_commit) o_.dflash_commit(int(base), accepted + 1);
+    } else {
+      Rows(stk_, 0, 0, accepted + 1);
+      ctoks_ = verified;
+    }
     for (size_t i = 0; i < verified.size() && !Done(); ++i) {
       Push(verified[i]);
       Trace(std::span(logits).subspan(i * eng_.Vocabulary(), eng_.Vocabulary()));

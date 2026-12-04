@@ -33,9 +33,9 @@ inline RowPolicy ResolveRowPolicy(int rows, int headK, int expertK) {
   if (RowPolicyInt("CRUCIBLE_TUNE_ROWS",1,0,1) && rows>=1 && rows<=16) {
     const int row=rows<8 ? rows : 8;
     if (headK==5 && expertK==3) policy=regular[row-1];
-    // Every head-K6 pack takes the quality table: the h6_ng8 packs (routed K2..K5) keep the
+    // Every head-K6 or head-K8 pack takes the quality table: the h6_ng8 packs (routed K2..K5) keep the
     // same token IDs with it, and their layer-0 routed width is not 4.
-    else if (headK==6) policy=quality[row-1];
+    else if (headK==6 || headK==8) policy=quality[row-1];
   }
   policy.fuse=RowPolicyInt("CRUCIBLE_FUSE",policy.fuse,0,3);
   policy.cache=RowPolicyInt("CRUCIBLE_STATIC_CACHE",policy.cache,0,4);

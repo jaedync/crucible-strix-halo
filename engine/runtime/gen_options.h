@@ -14,7 +14,7 @@
 #include "sampling.h"
 
 struct GenOptions {
-  std::string dump, draft_blocks, state_dump, logits_dump, draft_head = "full";
+  std::string dump, draft_blocks, state_dump, logits_dump, draft_head = "full", dflash;
 #if CRUCIBLE_DEBUG_NONFINITE & 4
   std::string inject;  // --inject KIND,LAYER,POS[,STREAM] (debug build only)
 #endif

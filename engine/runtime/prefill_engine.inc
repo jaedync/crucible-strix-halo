@@ -733,6 +733,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                  },
                  [&](int l) {
                    Dump(dump,l+1,R,bulk_H,ldh);
+#ifdef QWEN4_MODEL_TARGET
+                   if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R);
+#endif
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
                      SequenceState* const prefilling=sequence_;
@@ -748,6 +751,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   pf_cut_={}; pf_cut_done_.clear();
   // The stacks stay in bulk_H: the head reads its row there, and readers copy rows with CopyPrefillStacks (T2).
   last_prefill_rows_=R;
+#ifdef QWEN4_MODEL_TARGET
+  if (dflash2_) dflash2_->CommitContext(pos0, R);
+#endif
   if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); CheckChunk(pos0,R,false); return {}; }
   HcReadR<1>(m_.final_hc,false,R-1,bulk_H+(size_t)(R-1)*ldh);
   if (R>1) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)(R-1)*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));

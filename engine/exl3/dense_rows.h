@@ -64,7 +64,9 @@ inline
 #endif
 void LaunchExl3DenseRows(int K, int count, const uint32_t* tiles, const __half* svh, const int* blocks, int I, int O,
                          int front_s, __half* dense) {
-  if (K == 6)
+  if (K == 8)
+    Exl3DenseRowsKernel<8><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+  else if (K == 6)
     Exl3DenseRowsKernel<6><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
   else
     Exl3DenseRowsKernel<5><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);

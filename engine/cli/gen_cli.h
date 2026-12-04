@@ -49,6 +49,7 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
     else if (k == "--chunk") { o.chunk = std::stoi(v); o.chunk_set = true; }
     else if (k == "--spec") o.spec = std::stoi(v);
     else if (k == "--draft-head") { o.draft_head = v; ++o.selection_options; }
+    else if (k == "--dflash") o.dflash = v;
     else if (k == "--draft-blocks") {
       if (v.empty()) return false;
       o.draft_blocks = v; ++o.selection_options;
@@ -98,6 +99,17 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
   if (const std::string error = o.sampling.Error(kVocab); !error.empty()) {
     std::fprintf(stderr, "invalid sampling: %s\n", error.c_str());
     return 2;
+  }
+  if (!o.dflash.empty()) {
+#if !defined(__HIPCC__) || !defined(QWEN4_MODEL_TARGET)
+    std::fprintf(stderr, "--dflash is only supported on Qwen4 GPU builds\n");
+    return 2;
+#else
+    if (o.spec <= 0) {
+      std::fprintf(stderr, "--dflash requires --spec > 0\n");
+      return 2;
+    }
+#endif
   }
   if (o.sampling.HostDraw() && o.overlap) {
     std::fprintf(stderr, "sampling does not support --draft-overlap; use --draft-overlap 0\n");
@@ -200,6 +212,17 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
   options.stop_ids = o.stop_ids; options.dump = o.dump;
   options.conversation = o.conversation;
   options.target_trace = o.sampling_trace;
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (eng.HasDFlash2()) {
+    const bool full_head = (o.draft_head == "full");
+    options.dflash_draft = [&eng, full_head](int anchor, int cur_pos, int limit) {
+      const auto props = eng.DFlashDraft(anchor, cur_pos, full_head);
+      const int k = std::min(limit, crucible::qwen4::kDFlashProposals);
+      return std::vector<int>(props.begin(), props.begin() + k);
+    };
+    options.dflash_commit = [&eng](int pos0, int count) { eng.DFlashCommit(pos0, count, 0); };
+  }
+#endif
   GenResult result;
   result.steps.Enable(o.steps);
   const auto copy = [](float* dst, const float* src, size_t count) {
@@ -230,6 +253,10 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
 #endif
 #ifdef __HIPCC__
   if (!o.debug_schedule.empty()) return RunDebugSchedule(eng, o);
+#endif
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (eng.HasDFlash2() && o.conversation)
+    throw std::invalid_argument("--dflash does not support conversation resume/save yet");
 #endif
   const std::vector<int> selected = ResolveDraftBlocks(o, blocks);
   // A penalized greedy request takes the host path too: its token comes from the penalized logits row.
@@ -264,7 +291,13 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   const auto copy = [](float* dst, const float* src, size_t count) {
     HIP_OK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, 0));
   };
-  const std::vector<int> last = RunPrompt(eng, std::span<const int>(ids), chunk, spec > 0, o.dump,
+  const std::vector<int> last = RunPrompt(eng, std::span<const int>(ids), chunk,
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+      spec > 0 && !eng.HasDFlash2(),
+#else
+      spec > 0,
+#endif
+      o.dump,
       stk, carry, mpos, copy,
       [&](float* s, const int* tokens, int count, int pos) { eng.Mtp(s, tokens, count, pos, o.last_head == 0); },
       [&](int row) { if (next_logits) copy(next_logits, eng.logits() + size_t(row) * kVocab, kVocab); },
@@ -314,6 +347,50 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       PublishGen(o, res, gen.size() - 1);
     }
     forwards = long(gen.size()) - 1;
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  } else if (eng.HasDFlash2()) {
+    int replay = 0;
+    while ((int)gen.size() < n && !res.stopped) {
+      const size_t base = eng.Length();
+      const int room = DraftRoom(size_t(n) - gen.size());
+      const int max_d = std::min({crucible::qwen4::kDFlashProposals, spec, room, ctx - (int)base - 1});
+      if (max_d <= 0) {
+        gen.push_back(eng.Forward(&gen.back(), 1, replay, 1)[0]);
+        eng.ObserveDraft(&gen.back(), 1);
+        replay = 0;
+        ++forwards;
+        PublishGen(o, res, gen.size() - 1);
+        continue;
+      }
+      st.Begin();
+      const bool full_head = (o.draft_head == "full");
+      const auto props = eng.DFlashDraft(gen.back(), (int)base, full_head);
+      st.End(SpecSteps::kMtpFirst, crucible::qwen4::kDFlashBlock);
+      std::vector<int> drafts(props.begin(), props.begin() + max_d);
+      TrimDrafts(drafts, o.stop_ids, room);
+      const int depth = (int)drafts.size();
+      res.proposed += depth;
+      std::vector<int> rows{gen.back()};
+      rows.insert(rows.end(), drafts.begin(), drafts.end());
+      st.Begin();
+      const std::vector<int> ys = eng.Forward(rows.data(), depth + 1, replay, 1);
+      st.End(SpecSteps::kVerify, depth + 1);
+      int a = 0;
+      while (a < depth && drafts[a] == ys[a]) ++a;
+      eng.Truncate(base + a + 1);
+      if (depth > 0) eng.DFlashCommit((int)base, a + 1, 0);
+      const size_t first = gen.size();
+      gen.insert(gen.end(), ys.begin(), ys.begin() + a + 1);
+      eng.ObserveDraft(ys.data(), a + 1);
+      replay = a;
+      accepted += a;
+      ++forwards;
+      st.Accepted(depth, a);
+      st.StepDone();
+      PublishGen(o, res, first);
+    }
+    if (!res.stopped) gen.resize(n);
+#endif
   } else {
     // Pending trunk stacks pair with the exact tokens that follow them.
     if (resume.length != ids.size() || resume.pending_tokens.empty())
@@ -597,6 +674,9 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
   }
   if (const int rc = CheckGenOptions(o, blocks)) return rc;
   Engine eng(argv[2], o.ctx, o.prefill_rows);
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (!o.dflash.empty()) eng.LoadDFlash2(o.dflash);
+#endif
   const GenResult r = RunGen(eng, o, blocks);
   FinishGen(eng, o, r);
   return 0;
