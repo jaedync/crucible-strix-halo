@@ -872,6 +872,56 @@ class HttpAndStartupIntegrationTests(unittest.TestCase):
                 self.assertEqual(Path(backend.call_args.args[0]).name, hy4.ENGINE_NAME)
                 self.assertEqual(service.call_args.kwargs["model_name"], hy4.MODEL_NAME)
 
+    def _run_main_serial(self, argv):
+        listener = MagicMock()
+        listener.serve_forever.side_effect = KeyboardInterrupt
+        with patch.object(sys, "argv", ["crucible", *argv]), patch.object(startup, "ModelTokenizer"), \
+                patch.object(startup, "ThreadingHTTPServer", return_value=listener), \
+                patch.object(startup, "Service") as service, patch.object(startup, "handler_for"), \
+                patch.object(startup, "EngineBackend") as backend:
+            code = startup.main()
+        return code, backend, service
+
+    def test_main_dflash_passthrough_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "qwen4"
+            root.mkdir()
+            (root / "config.json").write_text(json.dumps(QWEN4_CONFIG))
+            dflash_dir = Path(tmp) / "dflash"
+            dflash_dir.mkdir()
+            fn_dir = Path(tmp) / "flash-next"
+            fn_dir.mkdir()
+            (fn_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "hidden_size": 2560}))
+
+            # Valid Qwen4 + --serial + existing directory forwards --dflash to engine_options.
+            code, backend, _ = self._run_main_serial([str(root), "--serial", "--dflash", str(dflash_dir)])
+            self.assertEqual(code, 0)
+            self.assertEqual(Path(backend.call_args.args[0]).name, q4.ENGINE_NAME)
+            opts = backend.call_args.kwargs["engine_options"]
+            self.assertIn("--dflash", opts)
+            self.assertEqual(opts[opts.index("--dflash") + 1], str(dflash_dir))
+
+            # Refused without --serial (batched stack does not support --dflash yet).
+            with self.assertRaises(SystemExit) as cm:
+                self._run_main([str(root), "--dflash", str(dflash_dir)])
+            self.assertEqual(cm.exception.code, 2)
+
+            # Refused with --conversation-cache-mib > 0.
+            with self.assertRaises(SystemExit) as cm:
+                self._run_main_serial([str(root), "--serial", "--conversation-cache-mib", "1024",
+                                       "--dflash", str(dflash_dir)])
+            self.assertEqual(cm.exception.code, 2)
+
+            # Refused for non-Qwen4 checkpoints.
+            with self.assertRaises(SystemExit) as cm:
+                self._run_main_serial([str(fn_dir), "--serial", "--dflash", str(dflash_dir)])
+            self.assertEqual(cm.exception.code, 2)
+
+            # Refused when the DFlash2 directory does not exist.
+            with self.assertRaises(SystemExit) as cm:
+                self._run_main_serial([str(root), "--serial", "--dflash", str(Path(tmp) / "missing")])
+            self.assertEqual(cm.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

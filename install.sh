@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.41.6"
-PIN_SUMS_SHA256="f36c2e29c2fd8838cf23abb667322cdf4ae7b47f9921ff1e4d7e1c1281c4d97f"
+PIN_TAG="v0.41.7"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -732,6 +732,8 @@ init_settings() {
   STEM="crucible-engine-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64"
   ASSET_GZ="$STEM.gz"
   ASSET_NEEDS="$STEM.needs"
+  QWEN4_STEM="crucible-qwen4-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64"
+  QWEN4_GZ="$QWEN4_STEM.gz"
   ROCM_DIR=${ROCM_PATH:-/opt/rocm}
   PROC_DIR=${CRUCIBLE_PROC:-/proc}
   SYS_DIR=${CRUCIBLE_SYS:-/sys}
@@ -815,10 +817,15 @@ file_sha256() {
 
 # 0 when DIR holds the release engine of TAG as installed by this script
 engine_record_ok() {
-  local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible"
+  local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible" q4="$DIR/build/engine/crucible-qwen4" q4sha
   [ -f "$rec" ] && [ -f "$eng" ] && [ ! -L "$eng" ] || return 1
   [ "$(json_get "$rec" tag)" = "$TAG" ] || return 1
-  [ "$(json_get "$rec" engine_sha256)" = "$(file_sha256 "$eng")" ]
+  [ "$(json_get "$rec" engine_sha256)" = "$(file_sha256 "$eng")" ] || return 1
+  q4sha=$(json_get "$rec" qwen4_sha256)
+  if [ -n "$q4sha" ]; then
+    [ -f "$q4" ] && [ ! -L "$q4" ] || return 1
+    [ "$q4sha" = "$(file_sha256 "$q4")" ] || return 1
+  fi
 }
 
 # ---- download and checks ------------------------------------------------------------------------------------------
@@ -838,6 +845,10 @@ fetch() {
 
 sums_hash() {
   awk -v n="$1" '{ f = $2; sub(/^\*/, "", f); if (f == n) print $1 }' "$WORK/SHA256SUMS"
+}
+
+sums_has() {
+  [ -n "$(sums_hash "$1")" ]
 }
 
 verify_download() {
@@ -863,10 +874,14 @@ check_manifest() {
   [ "$(man_get rocm)" = "$ROCM_SERIES" ] || die 4 "The manifest is for ROCm $(man_get rocm), not $ROCM_SERIES. Nothing was installed."
   MAN_COMMIT=$(man_get commit)
   MAN_SHA=$(man_get binary_sha256)
+  MAN_QWEN4_SHA=$(man_get qwen4_binary_sha256)
   GLIBC_MIN=$(man_get glibc_min)
   GLIBCXX_MIN=$(man_get glibcxx_min)
   [[ $MAN_COMMIT =~ ^[0-9a-f]{40}$ ]] || die 4 "The manifest has a bad commit. Nothing was installed."
   [[ $MAN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad engine hash. Nothing was installed."
+  if [ -n "$MAN_QWEN4_SHA" ]; then
+    [[ $MAN_QWEN4_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad qwen4 engine hash. Nothing was installed."
+  fi
   [[ $GLIBC_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad glibc version. Nothing was installed."
   [[ $GLIBCXX_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad libstdc++ version. Nothing was installed."
   NEEDS=()
@@ -881,6 +896,15 @@ unpack_engine() {
   gzip -dc "$WORK/$ASSET_GZ" >"$WORK/engine" 2>>"${LOG:-/dev/null}" || die 4 "The engine file could not be unpacked. Nothing was installed."
   [ "$(file_sha256 "$WORK/engine")" = "$MAN_SHA" ] || die 4 "The unpacked engine does not match the sha256 in the manifest. Nothing was installed."
   chmod 700 "$WORK/engine"
+  QWEN4_SHA=""
+  if [ "${HAS_QWEN4:-0}" = 1 ]; then
+    gzip -dc "$WORK/$QWEN4_GZ" >"$WORK/engine-qwen4" 2>>"${LOG:-/dev/null}" || die 4 "The qwen4 engine file could not be unpacked. Nothing was installed."
+    QWEN4_SHA=$(file_sha256 "$WORK/engine-qwen4")
+    if [ -n "$MAN_QWEN4_SHA" ] && [ "$QWEN4_SHA" != "$MAN_QWEN4_SHA" ]; then
+      die 4 "The unpacked qwen4 engine does not match the sha256 in the manifest. Nothing was installed."
+    fi
+    chmod 700 "$WORK/engine-qwen4"
+  fi
 }
 
 # ---- the libraries of the target ------------------------------------------------------------------------------------
@@ -1044,11 +1068,21 @@ get_pin() {
 
 get_engine() {
   fetch_lists
+  HAS_QWEN4=0
+  if sums_has "$QWEN4_GZ"; then
+    HAS_QWEN4=1
+  fi
   step 3 "Download the engine ($ASSET_GZ)"
   fetch "$ASSET_GZ"
+  if [ "$HAS_QWEN4" = 1 ]; then
+    fetch "$QWEN4_GZ"
+  fi
   step 4 "Check the sha256 of every download"
   verify_download "$ASSET_GZ"
   verify_download "$ASSET_NEEDS"
+  if [ "$HAS_QWEN4" = 1 ]; then
+    verify_download "$QWEN4_GZ"
+  fi
   check_manifest
   if [ ${#PENDING_PKGS[@]} -gt 0 ]; then
     # A tool is missing (gzip, for the unpack). Ask one question for the tool and for the libraries of the manifest.
@@ -1090,9 +1124,18 @@ place_engine() {
   if ! { cp -- "$WORK/engine" "$eng/crucible.tmp" && chmod 755 "$eng/crucible.tmp" && mv -f -- "$eng/crucible.tmp" "$eng/crucible"; }; then
     die 4 "Could not write the engine to $eng."
   fi
-  printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"}\n' \
-    "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" >"$eng/release.json.tmp" ||
-    die 4 "Could not write $eng/release.json."
+  if [ "${HAS_QWEN4:-0}" = 1 ]; then
+    if ! { cp -- "$WORK/engine-qwen4" "$eng/crucible-qwen4.tmp" && chmod 755 "$eng/crucible-qwen4.tmp" && mv -f -- "$eng/crucible-qwen4.tmp" "$eng/crucible-qwen4"; }; then
+      die 4 "Could not write the qwen4 engine to $eng."
+    fi
+    printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s", "qwen4_asset": "%s", "qwen4_sha256": "%s"}\n' \
+      "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" "$QWEN4_GZ" "$QWEN4_SHA" >"$eng/release.json.tmp" ||
+      die 4 "Could not write $eng/release.json."
+  else
+    printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"}\n' \
+      "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" >"$eng/release.json.tmp" ||
+      die 4 "Could not write $eng/release.json."
+  fi
   mv -f -- "$eng/release.json.tmp" "$eng/release.json" || die 4 "Could not write $eng/release.json."
 }
 

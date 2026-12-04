@@ -21,7 +21,9 @@ ninja -C build/qwen4 crucible_qwen4
 cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 ```
 
-You can also download the prebuilt `crucible-qwen4` binary from the `v0.41.6` GitHub release assets.
+`install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
+`build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
+also download `crucible-qwen4` directly from the `v0.41.7` GitHub release assets.
 
 ## Download the weights and start the server
 

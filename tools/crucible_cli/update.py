@@ -93,6 +93,18 @@ def asset_stem(tag, series=ROCM_SERIES):
     return f"crucible-engine-{tag}-{ARCH}-rocm{series}-linux-x86_64"
 
 
+def qwen4_asset_stem(tag, series=ROCM_SERIES):
+    return f"crucible-qwen4-{tag}-{ARCH}-rocm{series}-linux-x86_64"
+
+
+def sums_has(text, name):
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].removeprefix("*") == name:
+            return True
+    return False
+
+
 def pick_series(sums_text, tag):
     """The ROCm series of the engine files of TAG: the first word of SERIES whose manifest name SHA256SUMS lists, else
     ROCM_SERIES (the download then names the missing file). The release engine of v0.37.2 is a 7.2.4 build under the
@@ -454,18 +466,24 @@ class Update:
         say(f"Downloading the release files of {tag} ...")
         try:
             fetch(f"{base}/SHA256SUMS", dl / "SHA256SUMS", MAX_SMALL_BYTES, self.box)
-            series = pick_series((dl / "SHA256SUMS").read_text(errors="replace"), tag)
+            sums_text = (dl / "SHA256SUMS").read_text(errors="replace")
+            series = pick_series(sums_text, tag)
             stem = asset_stem(tag, series)
             gz, needs = f"{stem}.gz", f"{stem}.needs"
+            qwen4_gz = f"{qwen4_asset_stem(tag, series)}.gz"
+            has_qwen4 = sums_has(sums_text, qwen4_gz)
             fetch(f"{base}/{needs}", dl / needs, MAX_SMALL_BYTES, self.box)
             fetch(f"{base}/{gz}", dl / gz, MAX_DOWNLOAD_BYTES, self.box)
+            if has_qwen4:
+                fetch(f"{base}/{qwen4_gz}", dl / qwen4_gz, MAX_DOWNLOAD_BYTES, self.box)
         except CheckFailed as exc:
             raise CheckFailed(f"{exc} To build the engine from source instead, run: ./crucible update --source-build") from None
         sums = dl / "SHA256SUMS"
         if self.sums_pin and sha256_file(sums) != self.sums_pin:
             raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
         text = sums.read_text(errors="replace")
-        for name in (gz, needs):
+        check_names = (gz, needs, qwen4_gz) if has_qwen4 else (gz, needs)
+        for name in check_names:
             want, have = sums_hash(text, name), sha256_file(dl / name)
             if want != have:
                 raise CheckFailed(f"The sha256 of {name} does not match SHA256SUMS (expected {want}, got {have}). "
@@ -476,8 +494,15 @@ class Update:
             raise CheckFailed(f"The commit in the release manifest ({manifest['commit']}) is not the commit of tag {tag} ({pinned}).")
         engine = self.unpack(dl / gz, dl / "engine", manifest["binary_sha256"])
         say("  engine sha256 ok after unpacking")
+        result = {"path": engine, "manifest": manifest, "asset": gz, "series": series}
+        if has_qwen4:
+            qwen4_want = manifest.get("qwen4_binary_sha256")
+            qwen4_engine = self.unpack(dl / qwen4_gz, dl / "engine-qwen4", qwen4_want)
+            qwen4_sha = qwen4_want or sha256_file(qwen4_engine)
+            say("  qwen4 engine sha256 ok after unpacking")
+            result.update({"qwen4_path": qwen4_engine, "qwen4_asset": qwen4_gz, "qwen4_sha256": qwen4_sha})
         self.check_target(manifest)
-        return {"path": engine, "manifest": manifest, "asset": gz, "series": series}
+        return result
 
     def read_manifest(self, path, tag, series=ROCM_SERIES):
         keys, libs = {}, []
@@ -499,6 +524,8 @@ class Update:
             raise CheckFailed("The release manifest has a bad commit.")
         if not HEX64.match(keys.get("binary_sha256", "")):
             raise CheckFailed("The release manifest has a bad engine hash.")
+        if "qwen4_binary_sha256" in keys and not HEX64.match(keys["qwen4_binary_sha256"]):
+            raise CheckFailed("The release manifest has a bad qwen4 engine hash.")
         for key in ("glibc_min", "glibcxx_min"):
             if not VERSION_RE.match(keys.get(key, "")):
                 raise CheckFailed(f"The release manifest has a bad {key}.")
@@ -506,7 +533,7 @@ class Update:
             raise CheckFailed("The release manifest names a library with a bad name.")
         return {**keys, "needs": libs}
 
-    def unpack(self, gz_path, out_path, want_sha):
+    def unpack(self, gz_path, out_path, want_sha=None):
         h = hashlib.sha256()
         total = 0
         try:
@@ -519,7 +546,7 @@ class Update:
                     dst.write(block)
         except (OSError, EOFError) as exc:
             raise CheckFailed(f"The engine file could not be unpacked ({exc}).") from None
-        if h.hexdigest() != want_sha:
+        if want_sha is not None and h.hexdigest() != want_sha:
             raise CheckFailed("The unpacked engine does not match the sha256 in the release manifest.")
         self.box.chmod(out_path, 0o700)
         return out_path
@@ -613,6 +640,12 @@ class Update:
         record = {"format": 1, "tag": tag, "commit": m["commit"], "engine_sha256": m["binary_sha256"], "arch": ARCH,
                   "rocm": engine.get("series", ROCM_SERIES), "asset": engine["asset"], "glibc_min": m.get("glibc_min", ""),
                   "glibcxx_min": m.get("glibcxx_min", "")}
+        if engine.get("qwen4_path"):
+            self.box.copyfile(engine["qwen4_path"], eng / "crucible-qwen4.tmp")
+            self.box.chmod(eng / "crucible-qwen4.tmp", 0o755)
+            self.box.replace(eng / "crucible-qwen4.tmp", eng / "crucible-qwen4")
+            record["qwen4_asset"] = engine["qwen4_asset"]
+            record["qwen4_sha256"] = engine["qwen4_sha256"]
         self.box.write_text(eng / "release.json", json.dumps(record) + "\n")
 
     def build(self, stage, work):

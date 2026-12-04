@@ -345,7 +345,17 @@ def cmd_release(args):
         raise Refusal(f"{out} exists. Give a new folder.")
     check_build_info(args.binary, args.build_info or _info_path(args.binary), args.commit)
     data = needs(args.binary, args.rocm_path, args.libdir, args.allow_incomplete)
+    qwen4_bin = getattr(args, "qwen4_binary", None)
+    if qwen4_bin is not None:
+        q4_data = needs(qwen4_bin, args.rocm_path, args.libdir, args.allow_incomplete)
+        for key in ("external", "rocm_external"):
+            for lib, parents in q4_data[key].items():
+                data[key][lib] = sorted(set(data[key].get(lib, [])) | set(parents))
+        for key in ("glibc_min", "glibcxx_min"):
+            vals = [v for v in (data[key], q4_data[key]) if v]
+            data[key] = max(vals, key=_vkey) if vals else ""
     stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64"
+    qwen4_stem = f"crucible-qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64"
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".release-", dir=out.parent))
     try:
@@ -354,10 +364,17 @@ def cmd_release(args):
             shutil.copyfileobj(src, dst, 1 << 20)
         lines = ["format %d" % FORMAT, f"tag {args.tag}", f"commit {args.commit}", f"arch {ARCH}", f"rocm {ROCM_SERIES}",
                  f"binary_sha256 {_sha256(args.binary)}", f"glibc_min {data['glibc_min']}", f"glibcxx_min {data['glibcxx_min']}"]
-        lines += [f"need {n}" for n in data["external"]]
-        lines += [f"rocm_external {n}" for n in data["rocm_external"]]
+        asset_names = [gz.name, f"{stem}.needs"]
+        if qwen4_bin is not None:
+            q4_gz = work / f"{qwen4_stem}.gz"
+            with open(qwen4_bin, "rb") as src, open(q4_gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            lines.append(f"qwen4_binary_sha256 {_sha256(qwen4_bin)}")
+            asset_names.append(q4_gz.name)
+        lines += [f"need {n}" for n in sorted(data["external"])]
+        lines += [f"rocm_external {n}" for n in sorted(data["rocm_external"])]
         (work / f"{stem}.needs").write_text("\n".join(lines) + "\n")
-        sums = [f"{_sha256(work / n)}  {n}" for n in sorted((gz.name, f"{stem}.needs"))]
+        sums = [f"{_sha256(work / n)}  {n}" for n in sorted(asset_names)]
         (work / "SHA256SUMS").write_text("\n".join(sums) + "\n")
         for p in work.iterdir():
             p.chmod(0o644)
@@ -366,7 +383,7 @@ def cmd_release(args):
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
-    print(f"Wrote {out}: {stem}.gz, {stem}.needs, SHA256SUMS")
+    print(f"Wrote {out}: {', '.join(sorted(asset_names))}, SHA256SUMS")
     print(f"Libraries the engine needs besides ROCm and the base system: {', '.join(data['external']) or 'none'}")
     print(f"Libraries that ROCm of this build host needs (information only): {', '.join(data['rocm_external']) or 'none'}")
     print(f"Lowest glibc {data['glibc_min']}, lowest GLIBCXX {data['glibcxx_min']}")
@@ -396,6 +413,7 @@ def parser():
     r.add_argument("--version-file", type=Path, default=ROOT / "VERSION")
     r.add_argument("--install-sh", type=Path, default=ROOT / "install.sh")
     r.add_argument("--build-info", type=Path, help="default: ENGINE.build-info")
+    r.add_argument("--qwen4-binary", type=Path, help="optional Qwen4 engine binary to ship alongside crucible")
     st = sub.add_parser("stamp", help="write the build-info of an engine build (the Makefile calls this)")
     st.add_argument("phase", choices=("begin", "end"))
     st.add_argument("--binary", required=True, type=Path)

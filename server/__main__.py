@@ -114,6 +114,8 @@ def hy4_start(args, parser):
         if not args.model_name: args.model_name = qwen4_format.MODEL_NAME
         args.native_positions = qwen4_format.MAX_POSITION_EMBEDDINGS
         return
+    if args.dflash is not None:
+        parser.error("--dflash is only supported for Qwen4-35B-A3B checkpoints")
     if args.engine is None: args.engine = build / "crucible"
 
 
@@ -317,6 +319,9 @@ def main():
                         help="Batch mode: the draft head's 128-token vocabulary blocks (sorted unique IDs, comma-"
                              "separated; default the built-in 64K head). It changes only the drafts, never an "
                              "output.")
+    parser.add_argument("--dflash", type=Path, default=None, metavar="DIR",
+                        help="Qwen4-35B-A3B serial mode (--serial): directory of a DFlash2 parallel drafter "
+                             "checkpoint. Lossless verification keeps exact target outputs.")
     parser.add_argument("--draft-stats", action="store_true",
                         help="Batch mode, default off (needs --draft-capture in counts mode): also write "
                              "counts of draft tokens by position, turn class and rejected target token to "
@@ -393,6 +398,14 @@ def main():
         # The engine reads at most 64 KiB (kDraftBlocksFileMax); the full 1940-block selection is about 10 KB.
         if not 0 < args.draft_blocks.stat().st_size <= DRAFT_BLOCKS_FILE_MAX:
             parser.error(f"--draft-blocks must be a file of 1 to {DRAFT_BLOCKS_FILE_MAX} bytes")
+    if args.dflash is not None:
+        args.dflash = args.dflash.expanduser()
+        if not args.serial:
+            parser.error("--dflash requires --serial (batched mode does not support DFlash2 yet)")
+        if args.conversation_cache_mib or args.session_replay:
+            parser.error("--dflash does not support --conversation-cache-mib or --session-replay yet")
+        if not args.dflash.is_dir():
+            parser.error("--dflash must be an existing directory")
     if not 0 <= args.min_thinking_tokens <= 262144:
         parser.error("--min-thinking-tokens must be in [0,262144]")
     if args.max_thinking_tokens is not None and not 1 <= args.max_thinking_tokens <= 262144:
@@ -483,6 +496,8 @@ def main():
         engine_options += ("--admission-reserve-mib", str(args.admission_reserve_mib))
     if args.draft_blocks is not None:
         engine_options += ("--draft-blocks", str(args.draft_blocks))
+    if args.dflash is not None:
+        engine_options += ("--dflash", str(args.dflash))
     try:
         allowed_hosts = resolve_allowed_hosts(args.allowed_host, os.environ)
     except HostError as error:
