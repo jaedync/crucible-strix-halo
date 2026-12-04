@@ -285,18 +285,56 @@ class Engine {
       HIP_OK(hipFree(draft_dense_));
       if (draft_blocks_) HIP_OK(hipFree(draft_blocks_));
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_draft_blocks_dev_) {
+      HIP_OK(hipFree(bf16_draft_blocks_dev_));
+      bf16_draft_blocks_dev_ = nullptr;
+    }
+    bf16_draft_active_ = false;
+    bf16_draft_dense_ = false;
+    bf16_draft_adaptive_ = false;
+    bf16_draft_blocks_host_.clear();
+    bf16_draft_seen_.clear();
+#endif
     draft_q_.reset();  // it reads the block head's tiles
     block_head_.reset();
     draft_blocks_ = nullptr;
     draft_dense_ = nullptr;
     draft_size_ = 0;
+    draft_head_.O = 0;
     draft_last_only_ = last_only || !blocks.empty();
-    if (blocks.empty() || m_.head.IsBf16()) return;
+    if (blocks.empty()) return;
     const int limit = dense ? kVocab : kVocab / 128;
     if (!ValidDraftSelection(blocks, limit)) {
       std::fprintf(stderr, "draft selection must be sorted unique IDs in [0, %d)\n", limit);
       std::exit(2);
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.head.IsBf16()) {
+      bf16_draft_active_ = true;
+      bf16_draft_dense_ = dense;
+      bf16_draft_adaptive_ = !dense && adapt;
+      bf16_draft_blocks_host_ = blocks;
+      const size_t cap = dense ? blocks.size() : (adapt ? (size_t)(kVocab / 128) : blocks.size());
+      HIP_OK(hipMalloc(&bf16_draft_blocks_dev_, cap * sizeof(int)));
+      HIP_OK(hipMemcpy(bf16_draft_blocks_dev_, blocks.data(), blocks.size() * sizeof(int), hipMemcpyHostToDevice));
+      draft_blocks_ = bf16_draft_blocks_dev_;
+      if (dense) {
+        draft_size_ = (int)blocks.size();
+      } else {
+        draft_head_.O = (int)blocks.size() * 128;
+        if (adapt) {
+          bf16_draft_seen_.assign(kVocab / 128, 0);
+          for (int b : blocks) bf16_draft_seen_[size_t(b)] = 1;
+        }
+      }
+      const int v = dense ? draft_size_ : draft_head_.O;
+      std::fprintf(stderr, "draft head %d tokens, %.2f MB, BF16 %s (zero copy)\n",
+                   v, (double)v * kHidden * 2 / 1e6, dense ? "selected rows" : "blocks");
+      return;
+    }
+#endif
+    if (m_.head.IsBf16()) return;
     if (dense) {
       draft_blocks_ = Upload(blocks);
       draft_size_ = (int)blocks.size();
@@ -319,12 +357,38 @@ class Engine {
   }
 
   void ObserveDraft(const int* tokens, int count) {
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_draft_active_ && bf16_draft_adaptive_) {
+      const size_t before = bf16_draft_blocks_host_.size();
+      for (int i = 0; i < count; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= kVocab) std::abort();
+        const int b = tokens[i] / 128;
+        if (!bf16_draft_seen_[size_t(b)]) {
+          bf16_draft_seen_[size_t(b)] = 1;
+          bf16_draft_blocks_host_.push_back(b);
+        }
+      }
+      if (bf16_draft_blocks_host_.size() > before) {
+        HIP_OK(hipMemcpyAsync(bf16_draft_blocks_dev_ + before, bf16_draft_blocks_host_.data() + before,
+                              (bf16_draft_blocks_host_.size() - before) * sizeof(int), hipMemcpyHostToDevice, 0));
+        draft_head_.O = (int)bf16_draft_blocks_host_.size() * 128;
+      }
+      return;
+    }
+#endif
     if (block_head_ && block_head_->Observe(tokens, count)) RebuildDraftHead();
   }
   float DraftMargin() const { return draft_margin_; }
-  int DraftVocabulary() const { return draft_dense_ ? draft_size_ : draft_head_.O; }
-  // Bytes of one row of the block draft head (EXL3 tiles plus the fp16 scale), as in the DraftHead line above.
-  size_t DraftTokenBytes() const { return (size_t)m_.head.I * m_.head.K / 8 + 2; }
+  int DraftVocabulary() const {
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_draft_active_) return bf16_draft_dense_ ? draft_size_ : draft_head_.O;
+#endif
+    return draft_dense_ ? draft_size_ : draft_head_.O;
+  }
+  // Bytes of one row of the block draft head (EXL3 tiles plus the fp16 scale, or BF16 row).
+  size_t DraftTokenBytes() const {
+    return m_.head.IsBf16() ? (size_t)m_.head.I * 2 : (size_t)m_.head.I * m_.head.K / 8 + 2;
+  }
 
   void Reset() { sequence_->Reset(); }
 
@@ -583,25 +647,34 @@ class Engine {
       HcMixKernel<1><<<kHidden / 16, 256>>>(hc.up, hc.w1, dots_, hc.M, ss_, last, x_, nullptr);
     }
     Mark("hc_mix");
-    const bool dense_head = draft_dense_ && !full_head;
-    const bool block_head = draft_blocks_ && !draft_dense_ && !full_head;
+#ifdef QWEN4_MODEL_TARGET
+    const bool bf16_dense = bf16_draft_active_ && bf16_draft_dense_;
+#else
+    const bool bf16_dense = false;
+#endif
+    const bool dense_head = (draft_dense_ != nullptr || bf16_dense) && !full_head;
+    const bool block_head = draft_blocks_ && !dense_head && !full_head;
     const Group& head = block_head ? draft_group_ : PlansFor(1).head;
     const bool q_head = block_head && draft_q_;
     DraftChoice* const out_choice = lead_keep ? choice_lead_ : choice_;
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.head.IsBf16()) {
+      if (dense_head)
+        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_size_, x_, kHidden, logits_, kVocab, 1, true);
+      else if (block_head)
+        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_head_.O, x_, kHidden, logits_, kVocab, 1,
+                                     false);
+      else
+        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
+    } else
+#endif
     if (dense_head) {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       DraftDenseGemvKernel<<<(draft_size_ + 7) / 8, 256>>>(draft_dense_, head.jobs[0].xh, logits_, draft_size_);
     } else if (q_head) {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
-    } else {
-#ifdef QWEN4_MODEL_TARGET
-      if (m_.head.IsBf16())
-        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
-      else
-#endif
-      RunGroup(head, true, true);
-    }
+    } else RunGroup(head, true, true);
     if (!q_head)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
@@ -892,16 +965,21 @@ class Engine {
   // Selected draft columns can change after ObserveDraft(). Snapshot the actual
   // mapping with the logits, not the original selection or the next selection.
   std::pair<std::vector<float>, std::vector<int>> DraftLogits(int rows) const {
-    const int vocabulary = draft_dense_ ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
+#ifdef QWEN4_MODEL_TARGET
+    const bool individual = draft_dense_ != nullptr || (bf16_draft_active_ && bf16_draft_dense_);
+#else
+    const bool individual = draft_dense_ != nullptr;
+#endif
+    const int vocabulary = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
     const int first = draft_last_only_ ? 0 : rows - 1;
     if (rows < 1 || rows > kMaxRows || vocabulary < 1)
       throw std::runtime_error("invalid sampled draft head");
     const float* host = HostLogits(logits_ + size_t(first) * kVocab, size_t(vocabulary));
     std::vector<int> ids;
     if (draft_blocks_) {
-      PinnedVector<int> selection(draft_dense_ ? vocabulary : vocabulary / 128);
+      PinnedVector<int> selection(individual ? vocabulary : vocabulary / 128);
       HIP_OK(hipMemcpy(selection.data(), draft_blocks_, selection.size() * sizeof(int), hipMemcpyDeviceToHost));
-      if (draft_dense_) ids.assign(selection.begin(), selection.end());
+      if (individual) ids.assign(selection.begin(), selection.end());
       else {
         ids.reserve(vocabulary);
         for (int block : selection) for (int column = 0; column < 128; ++column) ids.push_back(block * 128 + column);
@@ -1470,13 +1548,11 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16) {
       if (L.attn) {
-        qwen4::LaunchBf16Linear(L.qsa.q.bf16, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth, nullptr, R, false, false);
-        qwen4::LaunchBf16Linear(L.qsa.k.bf16, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth, nullptr, R, false, false);
-        qwen4::LaunchBf16Linear(L.qsa.v.bf16, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth, nullptr, R, false, false);
-        qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, x_, kHidden, idx_, kQsaIdxWidth, nullptr, R, false, false);
+        qwen4::LaunchBf16FusedProj4(L.qsa.q.bf16, kQsaQWidth, q_, L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16,
+                                    kQsaKvWidth, v_, L.qsa.idx.bf16, kQsaIdxWidth, idx_, x_, kHidden, R);
       } else {
-        qwen4::LaunchBf16Linear(L.gdn.qkv.bf16, kGdnQkvWidth, kHidden, x_, kHidden, qkv_, kGdnQkvWidth, nullptr, R, false, false);
-        qwen4::LaunchBf16Linear(L.gdn.z.bf16, kGdnValueWidth, kHidden, x_, kHidden, z_, kGdnValueWidth, nullptr, R, false, false);
+        qwen4::LaunchBf16FusedProj2(L.gdn.qkv.bf16, kGdnQkvWidth, qkv_, L.gdn.z.bf16, kGdnValueWidth, z_, x_, kHidden,
+                                    R);
       }
     } else
 #endif
@@ -1562,16 +1638,9 @@ class Engine {
                                                  fp8_num_unique_);
       Mark("moe_route");
       const int max_u = std::min(R * kTopK, kExperts);
-      qwen4::Fp8MoeDecodeGateUpKernel<<<dim3((kMoeInter + 7) / 8, max_u), 256>>>(
-          L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_, fp8_moe_mid_);
-      qwen4::Fp8MoeDecodeDownKernel<<<dim3((kHidden + 7) / 8, max_u), 256>>>(
-          L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_num_unique_, fp8_moe_mid_, fp8_moe_dn_);
-      qwen4::LaunchBf16Linear(L.moe.sg.bf16, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_, kMoeInter, nullptr, R, false,
-                              false);
-      qwen4::LaunchBf16Linear(L.moe.su.bf16, kMoeInter, kHidden, x_, kHidden, fp8_sh_u_, kMoeInter, nullptr, R, false,
-                              false);
-      qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
-                                                                        (size_t)R * kMoeInter);
+      qwen4::LaunchFp8MoeDecode(L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_,
+                                fp8_moe_mid_, fp8_moe_dn_, max_u, R);
+      qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
       qwen4::LaunchBf16Linear(L.moe.sd.bf16, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_, kHidden, nullptr, R,
                               false, false);
       Mark("moe_gateup");
@@ -3068,6 +3137,10 @@ class Engine {
   float *fp8_moe_mid_ = nullptr, *fp8_moe_dn_ = nullptr;
   float *fp8_sh_g_ = nullptr, *fp8_sh_u_ = nullptr, *fp8_sh_dn_ = nullptr;
   qwen4::Fp8PrefillTile *fp8_pf_gu_tiles_ = nullptr, *fp8_pf_dn_tiles_ = nullptr;
+  bool bf16_draft_active_ = false, bf16_draft_dense_ = false, bf16_draft_adaptive_ = false;
+  std::vector<int> bf16_draft_blocks_host_;
+  std::vector<uint8_t> bf16_draft_seen_;
+  int* bf16_draft_blocks_dev_ = nullptr;
 #endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between

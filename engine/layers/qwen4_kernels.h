@@ -49,56 +49,121 @@ __global__ void __launch_bounds__(kPleRowDim) PleBf16ResidentGatherKernel(const 
 // ---- BF16 dense decode GEMV --------------------------------------------------------------------
 // y[r][o] = sum_i Bf16ToF32(W[o][i]) * x[r][i], with optional HC residual write-back:
 //   H[r][s][o] += post[r][s] * y[r][o]  for s in [0, kStreams).
-// One wave32 per output row, 8 waves (256 threads) per block. Each lane reads 8 BF16 (16 B) per
-// 256-element K step via non-temporal global loads. R_MAX <= 4 keeps VGPR pressure low (0 spills).
+// One wave32 per output row, 8 waves (256 threads) per block. Stages up to 8 KB/row of x in LDS
+// (2048 floats or 4096 __halfs; R_MAX=1 uses 8 KB -> 4 blocks/CU, R_MAX=4 uses 32 KB -> 2 blocks/CU)
+// and issues 4-deep LoadNT(uint4) software prefetching so DRAM latency is hidden with zero spills.
+
+template <int R_MAX, bool HALF_X>
+__device__ __forceinline__ void Bf16AccumStep(const uint4 w4, const uint4 xs[R_MAX][512], int local_k, int lane,
+                                              int R, float (&acc)[R_MAX]) {
+  const uint32_t wu[4] = {w4.x, w4.y, w4.z, w4.w};
+  float wf[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    wf[2 * i] = BitsToF32(wu[i] << 16);
+    wf[2 * i + 1] = BitsToF32(wu[i] & 0xffff0000u);
+  }
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) {
+    if (r >= R) break;
+    if constexpr (HALF_X) {
+      const uint4 x4 = xs[r][(local_k >> 3) + lane];
+      const __half* xh = reinterpret_cast<const __half*>(&x4);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], __half2float(xh[i]), acc[r]);
+    } else {
+      const int idx4 = (local_k >> 2) + lane * 2;
+      const float4 xa = *reinterpret_cast<const float4*>(&xs[r][idx4]);
+      const float4 xb = *reinterpret_cast<const float4*>(&xs[r][idx4 + 1]);
+      acc[r] = fmaf(wf[0], xa.x, acc[r]);
+      acc[r] = fmaf(wf[1], xa.y, acc[r]);
+      acc[r] = fmaf(wf[2], xa.z, acc[r]);
+      acc[r] = fmaf(wf[3], xa.w, acc[r]);
+      acc[r] = fmaf(wf[4], xb.x, acc[r]);
+      acc[r] = fmaf(wf[5], xb.y, acc[r]);
+      acc[r] = fmaf(wf[6], xb.z, acc[r]);
+      acc[r] = fmaf(wf[7], xb.w, acc[r]);
+    }
+  }
+}
 
 template <int R_MAX, bool HALF_X, bool RESIDUAL>
 __global__ void __launch_bounds__(256) Bf16GemvKernel(const uint16_t* __restrict__ W, int O, int I,
                                                       const void* __restrict__ x_ptr, int ldx,
                                                       float* __restrict__ y, int ldy,
                                                       const float* __restrict__ post, int R) {
+  constexpr int kChunk = HALF_X ? 4096 : 2048;  // 8192 bytes per row in LDS
+  __shared__ uint4 xs[R_MAX][512];
+
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int o = blockIdx.x * 8 + wave;
-  if (o >= O) return;
-  const uint16_t* w_row = W + (size_t)o * I + lane * 8;
+  const bool active = (o < O);
+  const uint16_t* w_row = active ? (W + (size_t)o * I + lane * 8) : nullptr;
+
   float acc[R_MAX];
 #pragma unroll
   for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
 
-  for (int k = 0; k < I; k += 256) {
-    const uint4 w4 = LoadNT(reinterpret_cast<const uint4*>(w_row + k));
-    const uint32_t wu[4] = {w4.x, w4.y, w4.z, w4.w};
-    float wf[8];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      wf[2 * i] = BitsToF32(wu[i] << 16);
-      wf[2 * i + 1] = BitsToF32(wu[i] & 0xffff0000u);
+  for (int k0 = 0; k0 < I; k0 += kChunk) {
+    const int tile_len = (I - k0 < kChunk) ? (I - k0) : kChunk;
+    const int vecs = (tile_len * (HALF_X ? 2 : 4)) >> 4;
+    for (int r = 0; r < R; ++r) {
+      const uint4* src = HALF_X
+          ? reinterpret_cast<const uint4*>(static_cast<const __half*>(x_ptr) + (size_t)r * ldx + k0)
+          : reinterpret_cast<const uint4*>(static_cast<const float*>(x_ptr) + (size_t)r * ldx + k0);
+      for (int i = threadIdx.x; i < vecs; i += 256) xs[r][i] = src[i];
     }
-#pragma unroll
-    for (int r = 0; r < R_MAX; ++r) {
-      if (r >= R) break;
-      if constexpr (HALF_X) {
-        const __half* xr = static_cast<const __half*>(x_ptr) + (size_t)r * ldx + k + lane * 8;
-        const uint4 x4 = *reinterpret_cast<const uint4*>(xr);
-        const __half* xh = reinterpret_cast<const __half*>(&x4);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], __half2float(xh[i]), acc[r]);
+    __syncthreads();
+
+    if (active) {
+      const int steps = tile_len >> 8;  // tile_len / 256 (2 for I=512, 8 for I=2048, 16 for I=4096)
+      if ((steps & 3) == 0 && steps >= 4) {
+        // Branch-free 4-deep ring body + epilogue (zero dynamic indexing -> SCRATCH=0, single basic block).
+        uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0));
+        uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 256));
+        uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 512));
+        uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 768));
+        for (int s = 0; s < steps - 4; s += 4) {
+          const int base_k = s * 256;
+          const uint4 c0 = r0;
+          r0 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + base_k + 1024));
+          Bf16AccumStep<R_MAX, HALF_X>(c0, xs, base_k, lane, R, acc);
+
+          const uint4 c1 = r1;
+          r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + base_k + 1280));
+          Bf16AccumStep<R_MAX, HALF_X>(c1, xs, base_k + 256, lane, R, acc);
+
+          const uint4 c2 = r2;
+          r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + base_k + 1536));
+          Bf16AccumStep<R_MAX, HALF_X>(c2, xs, base_k + 512, lane, R, acc);
+
+          const uint4 c3 = r3;
+          r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + base_k + 1792));
+          Bf16AccumStep<R_MAX, HALF_X>(c3, xs, base_k + 768, lane, R, acc);
+        }
+        const int tail_k = (steps - 4) * 256;
+        Bf16AccumStep<R_MAX, HALF_X>(r0, xs, tail_k, lane, R, acc);
+        Bf16AccumStep<R_MAX, HALF_X>(r1, xs, tail_k + 256, lane, R, acc);
+        Bf16AccumStep<R_MAX, HALF_X>(r2, xs, tail_k + 512, lane, R, acc);
+        Bf16AccumStep<R_MAX, HALF_X>(r3, xs, tail_k + 768, lane, R, acc);
+      } else if (steps == 2) {
+        // Fast path for I=512 (shared_expert down): issue both LoadNT upfront before wait.
+        const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0));
+        const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + 256));
+        Bf16AccumStep<R_MAX, HALF_X>(r0, xs, 0, lane, R, acc);
+        Bf16AccumStep<R_MAX, HALF_X>(r1, xs, 256, lane, R, acc);
       } else {
-        const float* xr = static_cast<const float*>(x_ptr) + (size_t)r * ldx + k + lane * 8;
-        const float4 xa = *reinterpret_cast<const float4*>(xr);
-        const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
-        acc[r] = fmaf(wf[0], xa.x, acc[r]);
-        acc[r] = fmaf(wf[1], xa.y, acc[r]);
-        acc[r] = fmaf(wf[2], xa.z, acc[r]);
-        acc[r] = fmaf(wf[3], xa.w, acc[r]);
-        acc[r] = fmaf(wf[4], xb.x, acc[r]);
-        acc[r] = fmaf(wf[5], xb.y, acc[r]);
-        acc[r] = fmaf(wf[6], xb.z, acc[r]);
-        acc[r] = fmaf(wf[7], xb.w, acc[r]);
+        for (int s = 0; s < steps; ++s) {
+          const uint4 c = LoadNT(reinterpret_cast<const uint4*>(w_row + k0 + s * 256));
+          Bf16AccumStep<R_MAX, HALF_X>(c, xs, s * 256, lane, R, acc);
+        }
       }
     }
+    if (k0 + kChunk < I) __syncthreads();
   }
+
+  if (!active) return;
 #pragma unroll
   for (int r = 0; r < R_MAX; ++r) {
     if (r >= R) break;
@@ -112,6 +177,205 @@ __global__ void __launch_bounds__(256) Bf16GemvKernel(const uint16_t* __restrict
         y[(size_t)r * ldy + o] = v;
       }
     }
+  }
+}
+
+// ---- Split-2 BF16 decode GEMV for O=2048, I=4096 (gdn_oproj, qsa_oproj) -------------------------
+// 2 waves per output row (4 rows per 256-thread block -> 512 blocks = 4,096 waves on 40 CUs vs 256
+// blocks). Each wave runs a fully unrolled 8-step 4-deep LoadNT ring (identical to Bf16FusedProj)
+// and merges the two halves deterministically in LDS with zero atomics and zero scratch.
+template <int R_MAX, bool RESIDUAL>
+__global__ void __launch_bounds__(256) Bf16OprojSplit2Kernel(const uint16_t* __restrict__ W, int O,
+                                                             const __half* __restrict__ x_ptr, int ldx,
+                                                             float* __restrict__ y, int ldy,
+                                                             const float* __restrict__ post, int R) {
+  static_assert(kMixerOutWidth % 512 == 0);
+  constexpr int kHalfK = kMixerOutWidth / 2;
+  constexpr int kSteps = kHalfK / 256;
+  static_assert(kSteps >= 4);
+  __shared__ union {
+    uint4 xs[R_MAX][512];
+    float partial[4][2][R_MAX];
+  } smem;
+
+  for (int r = 0; r < R; ++r) {
+    const uint4* src = reinterpret_cast<const uint4*>(x_ptr + (size_t)r * ldx);
+    for (int i = threadIdx.x; i < kMixerOutWidth / 8; i += 256) smem.xs[r][i] = src[i];
+  }
+  __syncthreads();
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row_in_blk = wave >> 1;  // 0..3
+  const int half_id = wave & 1;      // 0: [0, kHalfK), 1: [kHalfK, kMixerOutWidth)
+  const int o = blockIdx.x * 4 + row_in_blk;
+  const bool active = (o < O);
+
+  float acc[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+  if (active) {
+    const int k_base = half_id * kHalfK;
+    const uint16_t* w_row = W + (size_t)o * kMixerOutWidth + k_base + lane * 8;
+    uint4 ring[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) ring[p] = LoadNT(reinterpret_cast<const uint4*>(w_row + p * 256));
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      const uint4 cur = ring[s & 3];
+      if (s + 4 < kSteps) ring[s & 3] = LoadNT(reinterpret_cast<const uint4*>(w_row + (s + 4) * 256));
+      Bf16AccumStep<R_MAX, true>(cur, smem.xs, k_base + s * 256, lane, R, acc);
+    }
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if (r >= R) break;
+      acc[r] = WaveSum(acc[r]);
+    }
+  }
+  __syncthreads();
+  if (active && lane == 0) {
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if (r >= R) break;
+      smem.partial[row_in_blk][half_id][r] = acc[r];
+    }
+  }
+  __syncthreads();
+
+  if (active && half_id == 0 && lane == 0) {
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if (r >= R) break;
+      const float v = smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r];
+      if constexpr (RESIDUAL) {
+        const float* pr = post + (size_t)r * kStreams;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) y[(size_t)r * ldy + s * kHidden + o] += pr[s] * v;
+      } else {
+        y[(size_t)r * ldy + o] = v;
+      }
+    }
+  }
+}
+
+// ---- Fused multi-output BF16 decode projection (e.g. GDN qkv+z, QSA q+k+v+idx) -----------------
+// Stages x[R][kHidden] once in LDS and projects into N_OUT output matrices in a single launch.
+template <int N_OUT>
+struct Bf16ProjSpec {
+  const uint16_t* W[N_OUT];
+  float* y[N_OUT];
+  int O[N_OUT];
+  int cumO[N_OUT];
+};
+
+template <int R_MAX, int N_OUT>
+__global__ void __launch_bounds__(256) Bf16FusedProjKernel(Bf16ProjSpec<N_OUT> spec,
+                                                           const float* __restrict__ x, int ldx, int R) {
+  __shared__ uint4 xs[R_MAX][512];
+  for (int r = 0; r < R; ++r) {
+    const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)r * ldx);
+    for (int i = threadIdx.x; i < kHidden / 4; i += 256) xs[r][i] = src[i];
+  }
+  __syncthreads();
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + wave;
+  if (g >= spec.cumO[N_OUT - 1]) return;
+
+  int idx = N_OUT - 1;
+  int base = 0;
+#pragma unroll
+  for (int j = 0; j < N_OUT; ++j) {
+    if (g < spec.cumO[j]) {
+      idx = j;
+      base = (j == 0) ? 0 : spec.cumO[j - 1];
+      break;
+    }
+  }
+  const int o = g - base;
+  const uint16_t* w_row = spec.W[idx] + (size_t)o * kHidden + lane * 8;
+  constexpr int kSteps = kHidden / 256;
+  static_assert(kSteps >= 4 && kHidden % 256 == 0);
+
+  uint4 ring[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) ring[p] = LoadNT(reinterpret_cast<const uint4*>(w_row + p * 256));
+
+  float acc[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+#pragma unroll
+  for (int s = 0; s < kSteps; ++s) {
+    const uint4 cur = ring[s & 3];
+    if (s + 4 < kSteps) ring[s & 3] = LoadNT(reinterpret_cast<const uint4*>(w_row + (s + 4) * 256));
+    Bf16AccumStep<R_MAX, false>(cur, xs, s * 256, lane, R, acc);
+  }
+  float* y_out = spec.y[idx];
+  const int ldy = spec.O[idx];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) {
+    if (r >= R) break;
+    const float v = WaveSum(acc[r]);
+    if (lane == 0) y_out[(size_t)r * ldy + o] = v;
+  }
+}
+
+// ---- Fused BF16 shared-expert Gate + Up + SwiGLU -----------------------------------------------
+// 4 waves/block (128 threads) gives 128 blocks for O=512 (3.2 blocks/CU vs 1.6) and reads x once.
+template <int R_MAX>
+__global__ void __launch_bounds__(128) Bf16GateUpSwigluKernel(const uint16_t* __restrict__ Wg,
+                                                              const uint16_t* __restrict__ Wu, int O,
+                                                              const float* __restrict__ x, int ldx,
+                                                              float* __restrict__ mid, int ldm, int R) {
+  __shared__ uint4 xs[R_MAX][512];
+  for (int r = 0; r < R; ++r) {
+    const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)r * ldx);
+    for (int i = threadIdx.x; i < kHidden / 4; i += 128) xs[r][i] = src[i];
+  }
+  __syncthreads();
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 4 + wave;
+  if (o >= O) return;
+  const uint16_t* wg_row = Wg + (size_t)o * kHidden + lane * 8;
+  const uint16_t* wu_row = Wu + (size_t)o * kHidden + lane * 8;
+  constexpr int kSteps = kHidden / 256;
+  static_assert(kSteps >= 2 && kHidden % 256 == 0);
+
+  uint4 rg[2], ru[2];
+  rg[0] = LoadNT(reinterpret_cast<const uint4*>(wg_row));
+  ru[0] = LoadNT(reinterpret_cast<const uint4*>(wu_row));
+  rg[1] = LoadNT(reinterpret_cast<const uint4*>(wg_row + 256));
+  ru[1] = LoadNT(reinterpret_cast<const uint4*>(wu_row + 256));
+
+  float ag[R_MAX], au[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) {
+    ag[r] = 0.f;
+    au[r] = 0.f;
+  }
+
+#pragma unroll
+  for (int s = 0; s < kSteps; ++s) {
+    const uint4 cg = rg[s & 1];
+    const uint4 cu = ru[s & 1];
+    if (s + 2 < kSteps) {
+      rg[s & 1] = LoadNT(reinterpret_cast<const uint4*>(wg_row + (s + 2) * 256));
+      ru[s & 1] = LoadNT(reinterpret_cast<const uint4*>(wu_row + (s + 2) * 256));
+    }
+    Bf16AccumStep<R_MAX, false>(cg, xs, s * 256, lane, R, ag);
+    Bf16AccumStep<R_MAX, false>(cu, xs, s * 256, lane, R, au);
+  }
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) {
+    if (r >= R) break;
+    const float gv = WaveSum(ag[r]);
+    const float uv = WaveSum(au[r]);
+    if (lane == 0) mid[(size_t)r * ldm + o] = Silu(gv) * uv;
   }
 }
 
@@ -232,6 +496,24 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     }
     return;
   }
+  if (half_x && I == kMixerOutWidth && O <= 4096) {
+    const int sblocks = (O + 3) / 4;
+    for (int r0 = 0; r0 < R; r0 += 4) {
+      const int n = (R - r0 < 4) ? (R - r0) : 4;
+      const __half* xr = static_cast<const __half*>(x_ptr) + (size_t)r0 * ldx;
+      float* yr = y + (size_t)r0 * ldy;
+      const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
+      auto go_s = [&]<int RM>() {
+        if (residual) Bf16OprojSplit2Kernel<RM, true><<<sblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, pr, n);
+        else Bf16OprojSplit2Kernel<RM, false><<<sblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, nullptr, n);
+      };
+      if (n == 1) go_s.template operator()<1>();
+      else if (n == 2) go_s.template operator()<2>();
+      else if (n == 3) go_s.template operator()<3>();
+      else go_s.template operator()<4>();
+    }
+    return;
+  }
   const int blocks = (O + 7) / 8;
   const size_t x_elem = half_x ? sizeof(__half) : sizeof(float);
   for (int r0 = 0; r0 < R; r0 += 4) {
@@ -247,6 +529,163 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
         if (residual) Bf16GemvKernel<RM, false, true><<<blocks, 256, 0, stream>>>(W, O, I, xr, ldx, yr, ldy, pr, n);
         else Bf16GemvKernel<RM, false, false><<<blocks, 256, 0, stream>>>(W, O, I, xr, ldx, yr, ldy, nullptr, n);
       }
+    };
+    if (n == 1) go.template operator()<1>();
+    else if (n == 2) go.template operator()<2>();
+    else if (n == 3) go.template operator()<3>();
+    else go.template operator()<4>();
+  }
+}
+
+// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z). Falls back to WMMA for R > 16.
+inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
+                                 const uint16_t* W1, int O1, float* y1,
+                                 const float* x, int ldx, int R, hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  if (R > 16) {
+    LaunchBf16Linear(W0, O0, kHidden, x, ldx, y0, O0, nullptr, R, false, false, stream);
+    LaunchBf16Linear(W1, O1, kHidden, x, ldx, y1, O1, nullptr, R, false, false, stream);
+    return;
+  }
+  const int total_o = O0 + O1;
+  const int blocks = (total_o + 7) / 8;
+  for (int r0 = 0; r0 < R; r0 += 4) {
+    const int n = (R - r0 < 4) ? (R - r0) : 4;
+    Bf16ProjSpec<2> spec{{W0, W1}, {y0 + (size_t)r0 * O0, y1 + (size_t)r0 * O1}, {O0, O1}, {O0, total_o}};
+    const float* xr = x + (size_t)r0 * ldx;
+    if (n == 1) Bf16FusedProjKernel<1, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+    else if (n == 2) Bf16FusedProjKernel<2, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+    else if (n == 3) Bf16FusedProjKernel<3, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+    else Bf16FusedProjKernel<4, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+  }
+}
+
+// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx). Falls back to WMMA for R > 16.
+inline void LaunchBf16FusedProj4(const uint16_t* W0, int O0, float* y0,
+                                 const uint16_t* W1, int O1, float* y1,
+                                 const uint16_t* W2, int O2, float* y2,
+                                 const uint16_t* W3, int O3, float* y3,
+                                 const float* x, int ldx, int R, hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  if (R > 16) {
+    LaunchBf16Linear(W0, O0, kHidden, x, ldx, y0, O0, nullptr, R, false, false, stream);
+    LaunchBf16Linear(W1, O1, kHidden, x, ldx, y1, O1, nullptr, R, false, false, stream);
+    LaunchBf16Linear(W2, O2, kHidden, x, ldx, y2, O2, nullptr, R, false, false, stream);
+    LaunchBf16Linear(W3, O3, kHidden, x, ldx, y3, O3, nullptr, R, false, false, stream);
+    return;
+  }
+  const int c0 = O0, c1 = c0 + O1, c2 = c1 + O2, total_o = c2 + O3;
+  const int blocks = (total_o + 7) / 8;
+  for (int r0 = 0; r0 < R; r0 += 4) {
+    const int n = (R - r0 < 4) ? (R - r0) : 4;
+    Bf16ProjSpec<4> spec{
+        {W0, W1, W2, W3},
+        {y0 + (size_t)r0 * O0, y1 + (size_t)r0 * O1, y2 + (size_t)r0 * O2, y3 + (size_t)r0 * O3},
+        {O0, O1, O2, O3},
+        {c0, c1, c2, total_o}};
+    const float* xr = x + (size_t)r0 * ldx;
+    if (n == 1) Bf16FusedProjKernel<1, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+    else if (n == 2) Bf16FusedProjKernel<2, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+    else if (n == 3) Bf16FusedProjKernel<3, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+    else Bf16FusedProjKernel<4, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+  }
+}
+
+// Host launcher for fused BF16 shared-expert Gate + Up + SwiGLU (R <= 16 decode).
+inline void LaunchBf16GateUpSwiglu(const uint16_t* Wg, const uint16_t* Wu, int O,
+                                   const float* x, int ldx, float* mid, int ldm, int R,
+                                   hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  const int blocks = (O + 3) / 4;
+  for (int r0 = 0; r0 < R; r0 += 4) {
+    const int n = (R - r0 < 4) ? (R - r0) : 4;
+    const float* xr = x + (size_t)r0 * ldx;
+    float* mr = mid + (size_t)r0 * ldm;
+    if (n == 1) Bf16GateUpSwigluKernel<1><<<blocks, 128, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+    else if (n == 2) Bf16GateUpSwigluKernel<2><<<blocks, 128, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+    else if (n == 3) Bf16GateUpSwigluKernel<3><<<blocks, 128, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+    else Bf16GateUpSwigluKernel<4><<<blocks, 128, 0, stream>>>(Wg, Wu, O, xr, ldx, mr, ldm, n);
+  }
+}
+
+// ---- BF16 subset draft head GEMV (block-128 or individual token IDs, zero weight copy) ---------
+// Reads only selected rows directly from m_.head.bf16 using 4-deep LoadNT(uint4) prefetching and
+// LDS-staged x[R][kHidden] so memory latency is hidden with zero spills.
+template <int R_MAX, bool INDIVIDUAL>
+__global__ void __launch_bounds__(256) Bf16DraftGemvKernel(const uint16_t* __restrict__ W,
+                                                           const int* __restrict__ sel, int V,
+                                                           const float* __restrict__ x, int ldx,
+                                                           float* __restrict__ logits, int ldy, int R) {
+  __shared__ float xs[R_MAX][kHidden];
+  for (int r = 0; r < R; ++r) {
+    const float4* src = reinterpret_cast<const float4*>(x + (size_t)r * ldx);
+    float4* dst = reinterpret_cast<float4*>(xs[r]);
+    for (int i = threadIdx.x; i < kHidden / 4; i += 256) dst[i] = src[i];
+  }
+  __syncthreads();
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + wave;
+  if (o >= V) return;
+  const int tok = INDIVIDUAL ? sel[o] : (sel[o >> 7] * 128 + (o & 127));
+  const uint16_t* w_row = W + (size_t)tok * kHidden + lane * 8;
+  constexpr int kSteps = kHidden / 256;
+  static_assert(kSteps >= 4 && kHidden % 256 == 0);
+
+  uint4 ring[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) ring[i] = LoadNT(reinterpret_cast<const uint4*>(w_row + i * 256));
+
+  float acc[R_MAX];
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+#pragma unroll
+  for (int k = 0; k < kSteps; ++k) {
+    const uint4 cur = ring[k & 3];
+    if (k + 4 < kSteps) ring[k & 3] = LoadNT(reinterpret_cast<const uint4*>(w_row + (k + 4) * 256));
+    const uint32_t wu[4] = {cur.x, cur.y, cur.z, cur.w};
+    float wf[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      wf[2 * i] = BitsToF32(wu[i] << 16);
+      wf[2 * i + 1] = BitsToF32(wu[i] & 0xffff0000u);
+    }
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if (r >= R) break;
+      const float4* xr = reinterpret_cast<const float4*>(xs[r] + k * 256 + lane * 8);
+      const float4 xa = xr[0], xb = xr[1];
+      acc[r] = fmaf(wf[0], xa.x, acc[r]);
+      acc[r] = fmaf(wf[1], xa.y, acc[r]);
+      acc[r] = fmaf(wf[2], xa.z, acc[r]);
+      acc[r] = fmaf(wf[3], xa.w, acc[r]);
+      acc[r] = fmaf(wf[4], xb.x, acc[r]);
+      acc[r] = fmaf(wf[5], xb.y, acc[r]);
+      acc[r] = fmaf(wf[6], xb.z, acc[r]);
+      acc[r] = fmaf(wf[7], xb.w, acc[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R_MAX; ++r) {
+    if (r >= R) break;
+    const float v = WaveSum(acc[r]);
+    if (lane == 0) logits[(size_t)r * ldy + o] = v;
+  }
+}
+
+inline void LaunchBf16DraftLinear(const uint16_t* W, const int* sel, int V, const float* x, int ldx,
+                                  float* logits, int ldy, int R, bool individual, hipStream_t stream = nullptr) {
+  if (R <= 0 || V <= 0) return;
+  const int blocks = (V + 7) / 8;
+  for (int r0 = 0; r0 < R; r0 += 4) {
+    const int n = (R - r0 < 4) ? (R - r0) : 4;
+    const float* xr = x + (size_t)r0 * ldx;
+    float* lr = logits + (size_t)r0 * ldy;
+    auto go = [&]<int RM>() {
+      if (individual) Bf16DraftGemvKernel<RM, true><<<blocks, 256, 0, stream>>>(W, sel, V, xr, ldx, lr, ldy, n);
+      else Bf16DraftGemvKernel<RM, false><<<blocks, 256, 0, stream>>>(W, sel, V, xr, ldx, lr, ldy, n);
     };
     if (n == 1) go.template operator()<1>();
     else if (n == 2) go.template operator()<2>();
@@ -303,25 +742,27 @@ __global__ void __launch_bounds__(kExperts) Fp8MoeUniqueKernel(const int* __rest
   }
 }
 
-// Helper: dot product of 16 packed FP8 E4M3FN bytes (one uint4) with 16 floats.
-__device__ __forceinline__ float Fp8Dot16(const uint4 w4, const float* __restrict__ x16) {
+// Helper: dot product of 16 packed FP8 E4M3FN bytes (one uint4) with 16 floats using 1 KB LDS LUT.
+__device__ __forceinline__ float Fp8Dot16Lut(const uint4 w4, const float* __restrict__ x16,
+                                             const float* __restrict__ lut) {
   const uint32_t wu[4] = {w4.x, w4.y, w4.z, w4.w};
   float s = 0.f;
 #pragma unroll
   for (int g = 0; g < 4; ++g) {
     const float4 xv = *reinterpret_cast<const float4*>(x16 + g * 4);
     const uint32_t u = wu[g];
-    s = fmaf(E4m3FnFiniteToF32(uint8_t(u)), xv.x, s);
-    s = fmaf(E4m3FnFiniteToF32(uint8_t(u >> 8)), xv.y, s);
-    s = fmaf(E4m3FnFiniteToF32(uint8_t(u >> 16)), xv.z, s);
-    s = fmaf(E4m3FnFiniteToF32(uint8_t(u >> 24)), xv.w, s);
+    s = fmaf(lut[u & 0xffu], xv.x, s);
+    s = fmaf(lut[(u >> 8) & 0xffu], xv.y, s);
+    s = fmaf(lut[(u >> 16) & 0xffu], xv.z, s);
+    s = fmaf(lut[u >> 24], xv.w, s);
   }
   return s;
 }
 
 // Decode routed MoE Gate + Up + SiLU: 1 wave per output row o in [0, kMoeInter), 8 waves/block.
-// Each lane reads 16 consecutive FP8 weights (one uint4) strictly inside one 128-element scale block.
-// 32 lanes cover 512 input elements (4 blocks of 128) per step: 4 steps cover kHidden = 2048.
+// Uses a 1 KB LDS E4M3FN lookup table, LDS-staged x[M_MAX][kHidden] (9 KB for M_MAX=1 -> 4 blocks/CU,
+// 17 KB for M_MAX=2 -> 3 blocks/CU), and 2-deep LoadNT(uint4) prefetching across the 4 K-steps.
+template <int M_MAX>
 __global__ void __launch_bounds__(256) Fp8MoeDecodeGateUpKernel(const Fp8ExpertPtrs* __restrict__ experts,
                                                                 const int* __restrict__ u_exp,
                                                                 const int* __restrict__ u_off,
@@ -331,55 +772,97 @@ __global__ void __launch_bounds__(256) Fp8MoeDecodeGateUpKernel(const Fp8ExpertP
                                                                 float* __restrict__ mid) {
   const int u = blockIdx.y;
   if (u >= num_unique[0]) return;
+  __shared__ float e4m3_lut[256];
+  __shared__ float xs[M_MAX][kHidden];
+  e4m3_lut[threadIdx.x] = E4m3FnFiniteToF32(static_cast<uint8_t>(threadIdx.x));
+
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int o = blockIdx.x * 8 + wave;
-  if (o >= kMoeInter) return;
+  const bool active = (o < kMoeInter);
 
   const int e = u_exp[u];
   const int s0 = u_off[u], s1 = u_off[u + 1];
   const int cnt = s1 - s0;
   const Fp8ExpertPtrs ep = experts[e];
-  const int k_blocks = Fp8Grid(kHidden);
-  const int sb = o / kFp8Block;
-  const uint8_t* wg = ep.w[0] + (size_t)o * kHidden + lane * 16;
-  const uint8_t* wu = ep.w[1] + (size_t)o * kHidden + lane * 16;
-  const float* sg_row = ep.scale[0] + (size_t)sb * k_blocks;
-  const float* su_row = ep.scale[1] + (size_t)sb * k_blocks;
+  constexpr int kBlocks = Fp8Grid(kHidden);
+  constexpr int kSteps = kHidden / 512;
+  static_assert(kSteps >= 2 && kHidden % 512 == 0);
+  const int sb = active ? (o / kFp8Block) : 0;
+  const uint8_t* wg = active ? (ep.w[0] + (size_t)o * kHidden + lane * 16) : nullptr;
+  const uint8_t* wu = active ? (ep.w[1] + (size_t)o * kHidden + lane * 16) : nullptr;
+  const float* sg_row = ep.scale[0] + (size_t)sb * kBlocks;
+  const float* su_row = ep.scale[1] + (size_t)sb * kBlocks;
+  const int kb0 = lane >> 3;
 
-  for (int m0 = 0; m0 < cnt; m0 += 4) {
-    const int nm = (cnt - m0 < 4) ? (cnt - m0) : 4;
-    int rows[4];
-    float ag[4] = {}, au[4] = {};
-#pragma unroll
-    for (int m = 0; m < 4; ++m) rows[m] = (m < nm) ? u_rows[s0 + m0 + m] : 0;
+  for (int m0 = 0; m0 < cnt; m0 += M_MAX) {
+    const int nm = (cnt - m0 < M_MAX) ? (cnt - m0) : M_MAX;
+    for (int m = 0; m < nm; ++m) {
+      const int r = u_rows[s0 + m0 + m];
+      const float4* src = reinterpret_cast<const float4*>(x + (size_t)r * kHidden);
+      float4* dst = reinterpret_cast<float4*>(xs[m]);
+      for (int i = threadIdx.x; i < kHidden / 4; i += 256) dst[i] = src[i];
+    }
+    __syncthreads();
 
-    for (int k = 0; k < kHidden; k += 512) {
-      const int kb = (k >> 7) + (lane >> 3);
-      const uint4 g4 = LoadNT(reinterpret_cast<const uint4*>(wg + k));
-      const uint4 u4 = LoadNT(reinterpret_cast<const uint4*>(wu + k));
-      const float sg = sg_row[kb];
-      const float su = su_row[kb];
-      const int xoff = k + lane * 16;
+    if (active) {
+      float ag[M_MAX], au[M_MAX];
 #pragma unroll
-      for (int m = 0; m < 4; ++m) {
+      for (int m = 0; m < M_MAX; ++m) {
+        ag[m] = 0.f;
+        au[m] = 0.f;
+      }
+
+      uint4 rg[2], ru[2];
+      float sg[2], su[2];
+      rg[0] = LoadNT(reinterpret_cast<const uint4*>(wg));
+      ru[0] = LoadNT(reinterpret_cast<const uint4*>(wu));
+      sg[0] = sg_row[kb0];
+      su[0] = su_row[kb0];
+      rg[1] = LoadNT(reinterpret_cast<const uint4*>(wg + 512));
+      ru[1] = LoadNT(reinterpret_cast<const uint4*>(wu + 512));
+      sg[1] = sg_row[kb0 + 4];
+      su[1] = su_row[kb0 + 4];
+
+#pragma unroll
+      for (int s = 0; s < kSteps; ++s) {
+        const uint4 cg = rg[s & 1];
+        const uint4 cu = ru[s & 1];
+        const float csg = sg[s & 1];
+        const float csu = su[s & 1];
+        if (s + 2 < kSteps) {
+          const int nk = (s + 2) * 512;
+          const int nkb = (s + 2) * 4 + kb0;
+          rg[s & 1] = LoadNT(reinterpret_cast<const uint4*>(wg + nk));
+          ru[s & 1] = LoadNT(reinterpret_cast<const uint4*>(wu + nk));
+          sg[s & 1] = sg_row[nkb];
+          su[s & 1] = su_row[nkb];
+        }
+        const int xoff = s * 512 + lane * 16;
+#pragma unroll
+        for (int m = 0; m < M_MAX; ++m) {
+          if (m >= nm) break;
+          const float* xm = xs[m] + xoff;
+          ag[m] = fmaf(Fp8Dot16Lut(cg, xm, e4m3_lut), csg, ag[m]);
+          au[m] = fmaf(Fp8Dot16Lut(cu, xm, e4m3_lut), csu, au[m]);
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < M_MAX; ++m) {
         if (m >= nm) break;
-        const float* xm = x + (size_t)rows[m] * kHidden + xoff;
-        ag[m] = fmaf(Fp8Dot16(g4, xm), sg, ag[m]);
-        au[m] = fmaf(Fp8Dot16(u4, xm), su, au[m]);
+        const float gv = WaveSum(ag[m]);
+        const float uv = WaveSum(au[m]);
+        if (lane == 0) mid[(size_t)(s0 + m0 + m) * kMoeInter + o] = Silu(gv) * uv;
       }
     }
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      if (m >= nm) break;
-      const float gv = WaveSum(ag[m]);
-      const float uv = WaveSum(au[m]);
-      if (lane == 0) mid[(size_t)(s0 + m0 + m) * kMoeInter + o] = Silu(gv) * uv;
-    }
+    if (m0 + M_MAX < cnt) __syncthreads();
   }
 }
 
 // Decode routed MoE Down: [kHidden, kMoeInter] FP8 128x128 block-scaled.
+// 1 KB LDS LUT + LDS-staged mid[M_MAX][kMoeInter] (3 KB for M_MAX=1, 9 KB for M_MAX=4 -> 4 blocks/CU)
+// + 2 output rows per wave so both row loads issue back-to-back before wait.
+template <int M_MAX>
 __global__ void __launch_bounds__(256) Fp8MoeDecodeDownKernel(const Fp8ExpertPtrs* __restrict__ experts,
                                                               const int* __restrict__ u_exp,
                                                               const int* __restrict__ u_off,
@@ -388,40 +871,89 @@ __global__ void __launch_bounds__(256) Fp8MoeDecodeDownKernel(const Fp8ExpertPtr
                                                               float* __restrict__ dn) {
   const int u = blockIdx.y;
   if (u >= num_unique[0]) return;
+  __shared__ float e4m3_lut[256];
+  __shared__ float ms[M_MAX][kMoeInter];
+  e4m3_lut[threadIdx.x] = E4m3FnFiniteToF32(static_cast<uint8_t>(threadIdx.x));
+
   const int wave = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int o = blockIdx.x * 8 + wave;
-  if (o >= kHidden) return;
+  const int o0 = blockIdx.x * 16 + wave;
+  const int o1 = o0 + 8;
+  const bool a0 = (o0 < kHidden);
+  const bool a1 = (o1 < kHidden);
 
   const int e = u_exp[u];
   const int s0 = u_off[u], s1 = u_off[u + 1];
   const int cnt = s1 - s0;
   const Fp8ExpertPtrs ep = experts[e];
-  const int k_blocks = Fp8Grid(kMoeInter);
-  const int sb = o / kFp8Block;
-  const uint8_t* wd = ep.w[2] + (size_t)o * kMoeInter + lane * 16;
-  const float* sd_row = ep.scale[2] + (size_t)sb * k_blocks;
+  constexpr int kBlocks = Fp8Grid(kMoeInter);
+  const uint8_t* wd0 = a0 ? (ep.w[2] + (size_t)o0 * kMoeInter + lane * 16) : nullptr;
+  const uint8_t* wd1 = a1 ? (ep.w[2] + (size_t)o1 * kMoeInter + lane * 16) : nullptr;
+  const float* sd0_row = a0 ? (ep.scale[2] + (size_t)(o0 / kFp8Block) * kBlocks) : nullptr;
+  const float* sd1_row = a1 ? (ep.scale[2] + (size_t)(o1 / kFp8Block) * kBlocks) : nullptr;
+  const int kb0 = lane >> 3;
 
-  for (int m0 = 0; m0 < cnt; m0 += 4) {
-    const int nm = (cnt - m0 < 4) ? (cnt - m0) : 4;
-    float ad[4] = {};
-    for (int k = 0; k < kMoeInter; k += 512) {
-      const int kb = (k >> 7) + (lane >> 3);
-      const uint4 d4 = LoadNT(reinterpret_cast<const uint4*>(wd + k));
-      const float sd = sd_row[kb];
-      const int moff = k + lane * 16;
+  for (int m0 = 0; m0 < cnt; m0 += M_MAX) {
+    const int nm = (cnt - m0 < M_MAX) ? (cnt - m0) : M_MAX;
+    for (int m = 0; m < nm; ++m) {
+      const float4* src = reinterpret_cast<const float4*>(mid + (size_t)(s0 + m0 + m) * kMoeInter);
+      float4* dst = reinterpret_cast<float4*>(ms[m]);
+      for (int i = threadIdx.x; i < kMoeInter / 4; i += 256) dst[i] = src[i];
+    }
+    __syncthreads();
+
+    if (a0) {
+      float ad0[M_MAX], ad1[M_MAX];
 #pragma unroll
-      for (int m = 0; m < 4; ++m) {
+      for (int m = 0; m < M_MAX; ++m) {
+        ad0[m] = 0.f;
+        ad1[m] = 0.f;
+      }
+      for (int k = 0; k < kMoeInter; k += 512) {
+        const int kb = (k >> 7) + kb0;
+        const uint4 d4_0 = LoadNT(reinterpret_cast<const uint4*>(wd0 + k));
+        const float sd0 = sd0_row[kb];
+        uint4 d4_1 = {};
+        float sd1 = 0.f;
+        if (a1) {
+          d4_1 = LoadNT(reinterpret_cast<const uint4*>(wd1 + k));
+          sd1 = sd1_row[kb];
+        }
+        const int moff = k + lane * 16;
+#pragma unroll
+        for (int m = 0; m < M_MAX; ++m) {
+          if (m >= nm) break;
+          const float* mm = ms[m] + moff;
+          ad0[m] = fmaf(Fp8Dot16Lut(d4_0, mm, e4m3_lut), sd0, ad0[m]);
+          if (a1) ad1[m] = fmaf(Fp8Dot16Lut(d4_1, mm, e4m3_lut), sd1, ad1[m]);
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < M_MAX; ++m) {
         if (m >= nm) break;
-        ad[m] = fmaf(Fp8Dot16(d4, mid + (size_t)(s0 + m0 + m) * kMoeInter + moff), sd, ad[m]);
+        const float dv0 = WaveSum(ad0[m]);
+        if (lane == 0) dn[(size_t)(s0 + m0 + m) * kHidden + o0] = dv0;
+        if (a1) {
+          const float dv1 = WaveSum(ad1[m]);
+          if (lane == 0) dn[(size_t)(s0 + m0 + m) * kHidden + o1] = dv1;
+        }
       }
     }
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      if (m >= nm) break;
-      const float dv = WaveSum(ad[m]);
-      if (lane == 0) dn[(size_t)(s0 + m0 + m) * kHidden + o] = dv;
-    }
+    if (m0 + M_MAX < cnt) __syncthreads();
+  }
+}
+
+inline void LaunchFp8MoeDecode(const Fp8ExpertPtrs* experts, const int* u_exp, const int* u_off,
+                               const int* u_rows, const int* num_unique, const float* x,
+                               float* mid, float* dn, int max_u, int R, hipStream_t stream = nullptr) {
+  const dim3 gu_grid((kMoeInter + 7) / 8, max_u);
+  const dim3 dn_grid((kHidden + 15) / 16, max_u);
+  if (R == 1) {
+    Fp8MoeDecodeGateUpKernel<1><<<gu_grid, 256, 0, stream>>>(experts, u_exp, u_off, u_rows, num_unique, x, mid);
+    Fp8MoeDecodeDownKernel<1><<<dn_grid, 256, 0, stream>>>(experts, u_exp, u_off, num_unique, mid, dn);
+  } else {
+    Fp8MoeDecodeGateUpKernel<2><<<gu_grid, 256, 0, stream>>>(experts, u_exp, u_off, u_rows, num_unique, x, mid);
+    Fp8MoeDecodeDownKernel<4><<<dn_grid, 256, 0, stream>>>(experts, u_exp, u_off, num_unique, mid, dn);
   }
 }
 

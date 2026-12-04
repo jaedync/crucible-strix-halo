@@ -3,6 +3,33 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.41.2 (2026-12-04)
+
+Release v0.41.2 delivers major Qwen4-35B-A3B-FP8 decode throughput optimizations (+30% serial, +39% to +42% MTP on
+Radeon 8060S) and fixes two offline CPU CI checks from v0.41.1.
+
+### Qwen4-35B-A3B-FP8 throughput optimizations
+
+- Added a zero-copy native BF16 subset draft head (`Bf16DraftGemvKernel`) wired into Crucible's dynamic 64K draft
+  vocabulary (`66,560` tokens), cutting `mtp:draft_head` 4.4x (`10.76 ms` to `2.46 ms/fwd`).
+- Upgraded `Bf16GemvKernel` with LDS-staged `x` and a branch-free 4-deep `LoadNT` software prefetch ring (`SCRATCH=0`),
+  fused GDN (`qkv + z`), QSA (`q + k + v + idx`), and shared-expert (`gate + up + SwiGLU`) projections into single
+  launches (`gdn_proj` 230 GB/s, `qsa_proj` 235 GB/s, 94% to 96% of the 245 GB/s DRAM ceiling), and added
+  `Bf16OprojSplit2Kernel` (2 waves per row, deterministic union-LDS merge) for `gdn_oproj` and `qsa_oproj`.
+- Optimized `Fp8MoeDecodeGateUpKernel` and `Fp8MoeDecodeDownKernel` with a 1 KB LDS E4M3FN lookup table, LDS-staged
+  activations, 2-deep weight prefetch, and 2 output rows per wave in Down.
+- All Qwen4 kernels compile with `SCRATCH=0`, `VSPILL=0`, and `SSPILL=0` on ROCm 7.2.4.
+- Measured live on Radeon 8060S (128 GB, `CRUCIBLE_PLE_HOST=1`) vs v0.41.1:
+  - Serial decode (`--spec 0`): `24.03` to `31.22 tok/s` (+29.9%, `31.85 ms/fwd`).
+  - Coding/thinking MTP (`--spec 7`): `35.31` to `49.06 tok/s` (+38.9%, `44.92 ms/fwd`).
+  - High-accept 4K MTP (`--spec 7`): `46.06` to `65.47 tok/s` (+42.1%, `1,364 tok/s` 4K prefill).
+
+### Build and CI fixes
+
+- Added missing `#include "../model/flashnext/geometry.h"` in `engine/runtime/batch_admission.h` for `kNativeCtx` in
+  standalone CPU builds (`tests/batch_admission_test.cpp`).
+- Registered `engine/layers/qwen4_math.h` and `engine/layers/qwen4_kernels.h` in `tools/layout_map.tsv`.
+
 ## v0.41.1 (2026-12-04)
 
 Release v0.41.1 adds Day-0 support for Qwen/Qwen4-35B-A3B-FP8 on AMD Strix Halo (gfx1151), built on top of all

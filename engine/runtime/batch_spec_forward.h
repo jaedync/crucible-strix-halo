@@ -134,6 +134,14 @@
     profile_scope_="mtp_spans:";
     Mark("start");
     MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.native_fp8_bf16) {
+      qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
+      for (int st=0; st<kStreams; ++st)
+        qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,mN_+st*kHidden,kWide,mhp_+st*kHidden,kWide,nullptr,
+                                rows,false,false);
+    } else
+#endif
     RunGroup(P.mtp_in,true,true);
     MtpFuseKernel<<<dim3(kWide/256,rows),256>>>(mhp_,mep_,H_);
     Mark("mtp_in");
@@ -166,6 +174,12 @@
       LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
       draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
     } else {
+#ifdef QWEN4_MODEL_TARGET
+      if (m_.head.IsBf16())
+        qwen4::LaunchBf16DraftLinear(m_.head.bf16,draft_blocks_,draft_head_.O,x_,kHidden,logits_,draft_head_.O,n,
+                                     false);
+      else
+#endif
       RunGroup(DraftGroup(n),true,true);
       for (int k=0;k<n;++k)
         DraftChoiceKernel<<<1,1024>>>(logits_+size_t(k)*draft_head_.O,draft_head_.O,draft_blocks_,choice_+k,false);

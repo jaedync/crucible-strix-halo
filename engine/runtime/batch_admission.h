@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <stdexcept>
+#include "../model/flashnext/geometry.h"
 
 namespace crucible {
 class AdmissionRefused : public std::runtime_error {
