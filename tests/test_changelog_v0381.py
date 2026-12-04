@@ -33,7 +33,7 @@ def test_v0381_is_the_newest_release_above_v0380() -> None:
     above = releases[:i]
     v041_tail = ["## v0.41.0 (2026-12-04)", "## v0.40.0 (2026-11-28)", "## v0.39.0 (2026-11-26)"]
     assert above in ([], ["## v0.39.0 (2026-11-26)"], ["## v0.40.0 (2026-11-28)", "## v0.39.0 (2026-11-26)"]) or (
-        above[-3:] == v041_tail and all(re.fullmatch(r"## v0\.41\.\d+ \(\d{4}-\d{2}-\d{2}\)", h) for h in above[:-3])
+        above[-3:] == v041_tail and all(re.fullmatch(r"## v0\.(?:4[1-9]|[5-9]\d)\.\d+ \(\d{4}-\d{2}-\d{2}\)", h) for h in above[:-3])
     )
     assert releases[i : i + 3] == [HEAD, "## v0.38.0 (2026-11-19)", "## v0.37.3 (2026-11-17)"]
 

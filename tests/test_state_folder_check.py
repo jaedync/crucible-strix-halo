@@ -1,4 +1,4 @@
-"""Cache folder check item 2 (owner chat via desk, Nov 13 12:29): setup, doctor and uninstall use ONE canonical check of the
+"""Cache folder check: setup, doctor and uninstall use ONE canonical check of the
 state folder (tools/crucible_cli/settings.py state_dir_problem). The folder may be outside the home
 folder. The check follows the engine rule (engine/runtime/state_root.h; host copy tools/crucible_cli/state_root.py): a folder
 that only this user or root can change is accepted, anywhere but a system folder."""

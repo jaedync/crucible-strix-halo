@@ -3,6 +3,12 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.4 (2026-12-04)
+
+Release v0.42.4 updates the changelog ordering tests (`tests/test_changelog_v0380.py` through
+`tests/test_changelog_v0400.py`) to accept `v0.42+` release headings and removes an obsolete comment from
+`tests/test_state_folder_check.py`.
+
 ## v0.42.3 (2026-12-04)
 
 Release v0.42.3 aligns raw `python3 -m server` startup defaults with `./crucible start` (`--ctx 262144`,
