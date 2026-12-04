@@ -144,7 +144,8 @@ def test_both_serve_loops_read_with_the_context_limit_and_report_it():
 
 
 @pytest.mark.parametrize("argv,body_mib", [
-    ([], 1),  # the default context (32768) keeps 1 MiB
+    ([], 4),  # the default context (262144) keeps 4 MiB
+    (["--ctx", "32768"], 1),
     (["--ctx", "262144", "--streams", "4"], 4),
     (["--ctx", "524288", "--streams", "2"], 8),
     (["--ctx", "524288", "--streams", "2", "--max-body-mib", "2"], 2),  # an explicit value wins

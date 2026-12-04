@@ -77,6 +77,7 @@ class ImageStartPathTest(unittest.TestCase):
         captured = []
         backend = ScriptBackend(token_events(["hi"]))
         backend.close = lambda: None
+        backend.context = 262144  # --clamp-max-tokens is on by default: it reads the context of a real backend
         err = io.StringIO()
         with patch.dict(os.environ, environ, clear=True), \
                 patch.object(sys, "argv", ["crucible", *image_arguments()]), patch.object(startup.signal, "signal"), \
@@ -132,6 +133,7 @@ class ImageStartPathTest(unittest.TestCase):
         captured = []
         backend = ScriptBackend(token_events(["hi"]))
         backend.close = lambda: None
+        backend.context = 262144  # --clamp-max-tokens is on by default: it reads the context of a real backend
         err = io.StringIO()
         with patch.dict(os.environ, environ, clear=True), \
                 patch.object(sys, "argv", ["crucible", "/models/pack", "--host", "192.168.1.20"]), \

@@ -59,15 +59,19 @@ class SessionReplayLabel(unittest.TestCase):
         self.assertIs(batched.call_args.kwargs["session_replay"], True)
         _, batched = self.startup("--streams", "2", "--conversation-cache-mib", "32", "--session-replay", "0")
         self.assertIs(batched.call_args.kwargs["session_replay"], False)
-        _, batched = self.startup("--streams", "2")
+        _, batched = self.startup("--streams", "2", "--conversation-cache-mib", "0")
         self.assertIs(batched.call_args.kwargs["session_replay"], False)
+        # The batched server has a cache by default, so replay is on with no cache flag.
+        _, batched = self.startup("--streams", "2")
+        self.assertIs(batched.call_args.kwargs["session_replay"], True)
         # No --streams flag is --streams 1 (the batched stack); replay is the default there too.
         serial, batched = self.startup("--conversation-cache-mib", "32")
         serial.assert_not_called()
         self.assertIs(batched.call_args.kwargs["session_replay"], True)
 
     def test_cli_needs_cache(self):
-        for extra in (["--session-replay", "1"], ["--session-replay", "1", "--streams", "2"]):
+        for extra in (["--session-replay", "1", "--conversation-cache-mib", "0"], ["--session-replay", "1", "--serial"],
+                      ["--session-replay", "1", "--streams", "2", "--conversation-cache-mib", "0"]):
             result = subprocess.run([sys.executable, "-m", "server", "/nonexistent", *extra],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)

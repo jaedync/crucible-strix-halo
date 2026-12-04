@@ -217,7 +217,8 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
     const bool full_head = (o.draft_head == "full");
     options.dflash_draft = [&eng, full_head](int anchor, int cur_pos, int limit) {
       const auto props = eng.DFlashDraft(anchor, cur_pos, full_head);
-      const int k = std::min(limit, crucible::qwen4::kDFlashProposals);
+      // Cut at the first negative id (NaN drafter row): zero drafts make Step run a plain verify step.
+      const int k = std::min(limit, crucible::qwen4::DFlashProposalCount(props.data(), int(props.size())));
       return std::vector<int>(props.begin(), props.begin() + k);
     };
     options.dflash_commit = [&eng](int pos0, int count) { eng.DFlashCommit(pos0, count, 0); };
@@ -366,7 +367,9 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       const bool full_head = (o.draft_head == "full");
       const auto props = eng.DFlashDraft(gen.back(), (int)base, full_head);
       st.End(SpecSteps::kMtpFirst, crucible::qwen4::kDFlashBlock);
-      std::vector<int> drafts(props.begin(), props.begin() + max_d);
+      // Cut at the first negative id (NaN drafter row): zero drafts run a plain one-row verify step.
+      const int usable = crucible::qwen4::DFlashProposalCount(props.data(), int(props.size()));
+      std::vector<int> drafts(props.begin(), props.begin() + std::min(max_d, usable));
       TrimDrafts(drafts, o.stop_ids, room);
       const int depth = (int)drafts.size();
       res.proposed += depth;

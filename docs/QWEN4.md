@@ -25,7 +25,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.2` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.3` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -33,8 +33,7 @@ For EXL3 5.05bpw (recommended quality and speed; no `mtp_fc_hidden` patch needed
 
 ```sh
 hf download ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw --local-dir ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
-  --port 8790 --ctx 131072 --conversation-cache-mib 9700 --host-reserve-mib 11264
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw --port 8790
 ```
 
 For EXL3 4.08bpw:
@@ -42,16 +41,14 @@ For EXL3 4.08bpw:
 ```sh
 hf download heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq --local-dir ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
 python3 tools/fetch_qwen4_mtp_bf16.py ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq \
-  --port 8790 --ctx 131072 --conversation-cache-mib 9700 --host-reserve-mib 11264
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq --port 8790
 ```
 
 For native FP8:
 
 ```sh
 hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-FP8 \
-  --port 8790 --ctx 131072 --conversation-cache-mib 9700 --host-reserve-mib 11264
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-FP8 --port 8790
 ```
 
 To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
@@ -63,11 +60,15 @@ CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
 ```
 
 `python3 -m server` detects Qwen4 from `config.json`, selects `build/engine/crucible-qwen4`, sets the default model ID
-to `qwen4-35b-a3b`, prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm runtime is installed, and
-allows native RoPE context up to 1M tokens without YaRN. Pass `--ctx` explicitly to raise the session context above
-the default `32768` (for example `--ctx 131072` or `--ctx 262144`; avoid `--ctx 1048576` unless you need full 1M
-context, as it allocates ~35 GB of KV cache per slot). Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast
-adaptive `q2` draft head instead of the larger `exl3` draft head.
+to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm runtime is installed.
+Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
+tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
+fallback on smaller-memory hosts; `--serial` and `--dflash` keep the cache off and have no memory fit, so they do not
+lower `--ctx` automatically), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
+`max_tokens` with HTTP 400). A request with no `max_tokens` gets all the context room after its prompt
+(`--default-max-tokens max`; give a number to cap it). Avoid `--ctx 1048576` unless you need full 1M context, as it
+allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
+draft head instead of the larger `exl3` draft head.
 
 `tools/fetch_qwen4_mtp_bf16.py` uses HTTP Range requests to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor
 from `Qwen/Qwen4-35B-A3B-FP8` into `mtp_fc_hidden_bf16.safetensors` (or extracts it offline with `--from-local DIR`).

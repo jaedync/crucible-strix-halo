@@ -246,8 +246,12 @@ def parse(argv):
 
 
 class FlagTest(unittest.TestCase):
-    def test_no_flag_gives_the_built_in_defaults_and_no_extra_start_line(self):
+    def test_no_flag_gives_the_built_in_defaults_with_the_serve_count(self):
+        # The serve default of max_tokens is max; the start line names it, as it names every other change.
         options, err = parse([])
+        self.assertEqual(options["defaults"], ServerDefaults(max_tokens="max"))
+        self.assertIn("Request defaults: max_tokens max\n", err)
+        options, err = parse(["--default-max-tokens", "128"])
         self.assertEqual(options["defaults"], ServerDefaults())
         self.assertNotIn("defaults:", err)
 

@@ -840,7 +840,7 @@ class HttpAndStartupIntegrationTests(unittest.TestCase):
             self.assertEqual(service.call_args.kwargs["model_name"], q4.MODEL_NAME)
             self.assertEqual(backend.call_args.kwargs["streams"], 4)
             self.assertEqual(backend.call_args.kwargs["conversation_cache_mib"], 2048)
-            self.assertEqual(service.call_args.kwargs["defaults"], ServerDefaults())
+            self.assertEqual(service.call_args.kwargs["defaults"], ServerDefaults(max_tokens="max"))
 
             # Explicit --engine and --model-name override defaults
             code2, backend2, service2 = self._run_main(

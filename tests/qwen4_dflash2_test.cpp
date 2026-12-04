@@ -38,6 +38,7 @@ struct MockDFlashEngine {
     last_logits.assign(size_t(R) * kV, 0.f);
     std::vector<int> greedy(R, 0);
     for (int r = 0; r < R; ++r) {
+      assert(tokens[r] >= 0 && tokens[r] < kV);  // Engine::Forward exits on an invalid id.
       hist.push_back(tokens[r]);
       // Deterministic position+history-dependent logits
       const uint32_t state = uint32_t(hist.size()) * 2654435761u ^ uint32_t(tokens[r]) * 2246822519u;
@@ -126,6 +127,32 @@ void TestSampledDFlashParity() {
   assert(df_emitted == ref_emitted);
   assert(r_df.accepted > 0);
   assert(r_df.forwards < r_serial.forwards);
+
+  // 3. A NaN drafter row cuts the proposals to zero on some steps. Each such step is a plain verify step
+  // (the engine commits that one row itself), and the output stays equal to serial decode.
+  MockDFlashEngine cut_eng;
+  NoopMetrics m2;
+  std::vector<int> cut_emitted;
+  int calls = 0, empty_calls = 0;
+  SampledGenerationOptions cut_opt = df_opt;
+  cut_opt.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+    if (++calls % 2 == 0) {
+      ++empty_calls;
+      return std::vector<int>{};
+    }
+    return df_opt.dflash_draft(anchor, cur_pos, limit);
+  };
+  int cut_committed = int(prompt.size());
+  cut_opt.dflash_commit = [&](int pos0, int count) {
+    assert(pos0 >= cut_committed);
+    assert(count >= 1);
+    cut_committed = pos0 + count;
+  };
+  auto r_cut = GenerateSampled(cut_eng, prompt, cut_opt, stk.data(), carry.data(), copy,
+                               [&](int t) { cut_emitted.push_back(t); }, m2);
+  assert(empty_calls > 0);
+  assert(r_cut.ids == r_serial.ids);
+  assert(cut_emitted == ref_emitted);
 }
 
 void TestServeDFlashSettings() {
@@ -205,6 +232,41 @@ int main() {
   DFlashSelectorGreedyWalkRef(cand_ids, unary, hproj, pred_cb.data(), succ_cb.data(), 1, P, K, R, out);
   assert(out[0] == 3);
   assert(out[1] == 6);
+
+  // 4b. A NaN drafter row gives no candidates (all ids -1). The walk must stop there and never propose -1.
+  {
+    std::vector<float> nan_row(4096, std::nanf(""));
+    int nan_ids[kDFlashSelTopK] = {};
+    float nan_vals[kDFlashSelTopK] = {};
+    DFlashTopK16TwoStageRef(nan_row.data(), int(nan_row.size()), nullptr, nan_ids, nan_vals);
+    for (int k = 0; k < kDFlashSelTopK; ++k) assert(nan_ids[k] == -1);
+    // Slot 0 normal, slot 1 all -1 (NaN row), slot 2 normal: the walk proposes slot 0 only.
+    constexpr int P3 = 3;
+    int ids3[P3 * K] = {2, 3, 4, nan_ids[0], nan_ids[1], nan_ids[2], 5, 6, 7};
+    float unary3[P3 * K] = {1.0f, 0.9f, 0.5f, -INFINITY, -INFINITY, -INFINITY, 1.0f, 0.8f, 0.2f};
+    float hproj3[P3 * R] = {};
+    int out3[P3] = {7, 7, 7};
+    DFlashSelectorGreedyWalkRef(ids3, unary3, hproj3, pred_cb.data(), succ_cb.data(), 1, P3, K, R, out3);
+    assert(out3[0] == 2);
+    assert(out3[1] == -1 && out3[2] == -1);
+    assert(DFlashProposalCount(out3, P3) == 1);
+    // Slot 0 all -1: zero proposals, so the caller runs a plain verify step.
+    int ids0[P * K] = {-1, -1, -1, 5, 6, 7};
+    float unary0[P * K] = {-INFINITY, -INFINITY, -INFINITY, 1.0f, 0.8f, 0.2f};
+    int out0[P] = {7, 7};
+    DFlashSelectorGreedyWalkRef(ids0, unary0, hproj, pred_cb.data(), succ_cb.data(), 1, P, K, R, out0);
+    assert(out0[0] == -1 && out0[1] == -1);
+    assert(DFlashProposalCount(out0, P) == 0);
+    // Rows with some -1 candidates (small V, partial NaN): skip the -1 entries and keep the valid ones.
+    int idsp[P * K] = {3, -1, -1, -1, 6, -1};
+    float unaryp[P * K] = {1.0f, -INFINITY, -INFINITY, -INFINITY, 0.8f, -INFINITY};
+    int outp[P] = {};
+    DFlashSelectorGreedyWalkRef(idsp, unaryp, hproj, pred_cb.data(), succ_cb.data(), 1, P, K, R, outp);
+    assert(outp[0] == 3 && outp[1] == 6);
+    assert(DFlashProposalCount(outp, P) == 2);
+    // Normal rows: the count is the full list.
+    assert(DFlashProposalCount(out, P) == P);
+  }
 
   // 5. Two-stage parallel top-16 exact parity (including ties and block_ids mapping)
   {

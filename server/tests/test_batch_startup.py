@@ -81,15 +81,17 @@ class BatchStartupTest(unittest.TestCase):
     def test_host_reserve_is_checked(self):
         for extra in (['--conversation-cache-mib', '64', '--host-reserve-mib', '1023'],
                       ['--conversation-cache-mib', '64', '--host-reserve-mib', '131073'],
-                      ['--host-reserve-mib', '4096']):
+                      ['--conversation-cache-mib', '0', '--host-reserve-mib', '4096']):
             with patch.object(sys, 'argv', ['crucible', 'checkpoint', '--streams', '2'] + extra):
                 with self.assertRaises(SystemExit): startup.main()
 
     def test_admission_reserve_reaches_the_engine_only_when_set(self):
-        # The start-time reserve stays the engine's 9216 MiB unless the server names another; the default command is unchanged.
-        for extra, expected in (([], ()), (['--admission-reserve-mib', '4096'], ('--admission-reserve-mib', '4096')),
-                                (['--admission-reserve-mib', '1024'], ('--admission-reserve-mib', '1024')),
-                                (['--admission-reserve-mib', '1048576'], ('--admission-reserve-mib', '1048576'))):
+        # The start-time reserve stays the engine's 9216 MiB unless the server names another. The default cache
+        # sends its host reserve first.
+        host = ('--host-reserve-mib', '11264')
+        for extra, expected in (([], host), (['--admission-reserve-mib', '4096'], host + ('--admission-reserve-mib', '4096')),
+                                (['--admission-reserve-mib', '1024'], host + ('--admission-reserve-mib', '1024')),
+                                (['--admission-reserve-mib', '1048576'], host + ('--admission-reserve-mib', '1048576'))):
             listener = MagicMock()
             listener.serve_forever.side_effect = KeyboardInterrupt
             with patch.object(sys, 'argv', ['crucible', 'checkpoint', '--streams', '2', *extra]), \
@@ -125,7 +127,7 @@ class BatchStartupTest(unittest.TestCase):
             self.assertEqual((backend.call_args.kwargs['short_streams'], backend.call_args.kwargs['short_ctx']), (5, 32768))
         for extra in (['--short-streams', '2', '--short-ctx', '64'], ['--streams', '2', '--short-streams', '2', '--short-ctx', '64'],
                       ['--streams', '2', '--short-streams', '1'], ['--streams', '2', '--short-ctx', '64'],
-                      ['--streams', '2', '--short-streams', '1', '--short-ctx', '32768']):
+                      ['--streams', '2', '--short-streams', '1', '--short-ctx', '262144']):
             with patch.object(sys, 'argv', ['crucible', 'checkpoint'] + extra):
                 with self.assertRaises(SystemExit): startup.main()
 

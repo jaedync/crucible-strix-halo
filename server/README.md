@@ -27,6 +27,11 @@ CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5"
 python -m server "$CKPT" --engine build/engine/crucible --ctx 32768
 ```
 
+Without `--ctx`, the server uses 262144 tokens, the highest context without YaRN.
+The batched server then also uses a 9700 MiB conversation cache with `--host-reserve-mib 11264`, as `./crucible start`.
+`--serial` keeps the cache off.
+When the layout does not fit the free memory, the memory fit starts a smaller cache, then a lower `--ctx`, and prints why.
+
 These commands assume exclusive use of your own GPU.
 On a shared GPU, start each command through `tools/gpu-run` with a timeout.
 Stop the server with Ctrl-C after the test.
@@ -257,10 +262,10 @@ The server protects itself against a bad client:
   Null is the default value. A value outside the range gets HTTP 400 that names the field.
   A request with the default values gives the same tokens as a request without the fields.
   With speculation on, a penalized request gives the same tokens as with `spec` 0. Logprobs stay the raw model values.
-- `max_tokens` or `max_completion_tokens`: a positive integer. The default is 128 when the request has neither field.
-  The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
+- `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
+  all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
   With thinking on, the server keeps room for the answer (see below). A thinking request with a `max_tokens` below 1280
-  is served with thinking off. This includes a request with no count under the default of 128.
+  is served with thinking off. This includes a request with no count under `--default-max-tokens 128`.
   See `--min-thinking-tokens` below. Send a large value, for example 8192, for real
   thinking.
 - `stop`: one string or at most four strings, each with 1 to 4096 UTF-8 bytes.
@@ -363,7 +368,7 @@ The server keeps room for the answer, with Halogen's rule (Halogen 0.11 to 0.15)
   An explicit thinking budget never skips. `--thinking-answer-room 0` never skips. `--min-thinking-tokens 0` turns the rule off.
   The limit of 256 is the point where the forced close sentence (about 25 tokens) is a large part of the thinking.
   Below it, real thinking has no room.
-- With the default room, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens`, which gets the default of 128.
+- With the default room, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens` under `--default-max-tokens 128`.
   To keep thinking, send a `max_tokens` of 1280 or more, or a thinking budget.
 - With `--default-max-tokens max` or `--clamp-max-tokens`, the rule uses the final `max_tokens`. A skip counts the prompt again with thinking off.
 - The server skips only when the request fits the context both with thinking on and with thinking off.
@@ -426,9 +431,10 @@ allow-list of fields that cannot change the tokens and refuses all other unknown
 Generation stops at `<|im_end|>` (`248046`) or `<|endoftext|>` (`248044`).
 The response omits these markers from text.
 Usage counts include the generated stop token.
-The prompt and requested output must fit the configured context.
+The prompt must fit the configured context.
 Otherwise the server returns HTTP 400 with a message that contains "exceeds the context window".
-Start the server with `--clamp-max-tokens` to lower `max_tokens` to the remaining context instead.
+When the prompt fits but the prompt and `max_tokens` do not, the server lowers `max_tokens` to the remaining context
+(`--clamp-max-tokens`, the default). With `--no-clamp-max-tokens`, it returns that HTTP 400.
 
 A YaRN server (`--ctx` above 262144, or `CRUCIBLE_ROPE_MODE=auto:2|auto:4`) has a reply reserve R
 (`--yarn-reply-reserve N`, default 32768):
@@ -474,15 +480,16 @@ A field in the request always wins over a server default.
 | `--top-k` | an integer from `0` through `248320` | `0` (off) |
 | `--top-p` | a number from `0` through `1` | `1` (off) |
 | `--min-p` | a number from `0` through `1` | `0` (off) |
-| `--default-max-tokens` | an integer from `1` through `262144`, or `max` | `128` |
+| `--default-max-tokens` | an integer from `1` through `262144`, or `max` | `max` |
 
 - The server checks each value at start. A bad value stops the start with exit code 2, before the engine loads.
-- Without these flags, every request gives the same result as before.
+- Without these flags, requests stay greedy (temperature 0) and receive all remaining context room when `max_tokens` is
+  omitted (`--default-max-tokens max`).
 - `--default-max-tokens max` gives a request that has no `max_tokens` and no `max_completion_tokens` all the
   context room after its prompt. The room is `context - prompt tokens + 1`, the same room that `--clamp-max-tokens`
   uses. The rule applies to that request only.
-- A request that sends `max_tokens` keeps the old rules. The server rejects a count that does not fit the context,
-  or lowers it when `--clamp-max-tokens` is on.
+- A request that sends `max_tokens` keeps the old rules. The server lowers a count that does not fit the context
+  (`--clamp-max-tokens`, the default), or rejects it with `--no-clamp-max-tokens`.
 - With thinking on, the answer room and the think close position use the final count. For example, a context room of 30000
   tokens gives an answer room of 4500 tokens.
 - A prompt that fills the context fails as before, with HTTP 400.

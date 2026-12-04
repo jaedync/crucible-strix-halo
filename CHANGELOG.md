@@ -3,6 +3,70 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.3 (2026-12-04)
+
+Release v0.42.3 aligns raw `python3 -m server` startup defaults with `./crucible start` (`--ctx 262144`,
+`--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server, `--clamp-max-tokens` on by default,
+and `--default-max-tokens max`), fixes the DFlash2 walk kernel to stop on an all-NaN drafter row instead of proposing
+token `-1`, includes `build/engine/crucible-qwen4.d` in `Makefile`, regenerates `tools/devsplit_facts.tsv` on ROCm
+7.2.4, and updates `docs/QWEN4.md`.
+
+### Raw server defaults, DFlash2 guard, and build hygiene
+
+- Raised the default `--ctx` for `python3 -m server` from `32768` to `262144` (native RoPE without YaRN for both
+  Qwen4-35B-A3B and Qwen3.8-Flash-Next). The batched server keeps automatic memory-fit fallback on smaller-memory
+  hosts; `--serial` and `--dflash` have no memory fit and do not lower `--ctx` automatically (pass `--ctx` explicitly
+  when needed).
+- Enabled the batched conversation cache by default (`--conversation-cache-mib 9700 --host-reserve-mib 11264`;
+  `--serial` and `--dflash` keep `0`), enabled `--clamp-max-tokens` by default (`--no-clamp-max-tokens` turns it off),
+  and changed `--default-max-tokens` default from `128` to `max` (requests without `max_tokens` receive all remaining
+  context room; an explicit number still caps it), preventing HTTP 400 context rejections on clients that send large
+  `max_tokens`.
+- Fixed `DFlashSelectorWalkKernel` and its CPU reference (`engine/runtime/qwen4_dflash2.h`, `engine/cli/gen_cli.h`)
+  to stop on an all-NaN drafter row and cut proposals at the first negative ID instead of proposing `-1` and triggering
+  `std::exit(2)` in `serve`.
+- Added `build/engine/crucible-qwen4.d` to `Makefile` `-include` so header-only edits always rebuild
+  `build/engine/crucible-qwen4` (`tests/test_engine_depfiles.py`).
+- Regenerated `tools/devsplit_facts.tsv` on ROCm 7.2.4 (332 facts across 307 functions) so `make engine` passes
+  `SPLIT_CHECK=1`.
+- Backfilled changelog entries for v0.41.7 through v0.42.2 and updated `docs/QWEN4.md` for the new defaults.
+
+## v0.42.2 (2026-12-04)
+
+Release v0.42.2 fixes the CI `ccache` directory path (`CCACHE_DIR: ${{ runner.temp }}/ccache`) so C++ CPU test shards
+achieve 100% cache hits across GitHub Actions runs (`4m47s` warm full suite, `16.6` runner-minutes), sorts C++ shards
+longest-first, and replaces FIFO waiting with `wait -n` in `.ci/run_cpp_shard.sh`.
+
+## v0.42.1 (2026-12-04)
+
+Release v0.42.1 registers the two new `--dflash` serve refusal messages in `server/engine_messages.py`, restoring a
+green `server/tests/test_serve_regressions.py` suite on GitHub Actions.
+
+## v0.42.0 (2026-12-04)
+
+Release v0.42.0 adds full EXL3 8-bit (`K8`) and `MoeWidths{6,8}` support for `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`
+and adds optional DFlash2 parallel block-diffusion speculative decoding (`RadixArk/Qwen4-35B-A3B-Dflash2`) in serial
+`gen` and `serve` modes with 128/128 bit-exact greedy and sampled parity.
+
+## v0.41.9 (2026-12-04)
+
+Release v0.41.9 speeds up GitHub Actions CPU CI from `24m09s` p50 (`31m51s` p95) to under 7 minutes cold (and `4m47s`
+warm in v0.42.2) via time-packed C++ and pytest shards, `Makefile` object-file splitting for `ccache`, cached Python
+virtual environments, job timeouts, workflow concurrency cancellation, and PR affected-test selection with fail-closed
+full-run triggers.
+
+## v0.41.8 (2026-12-04)
+
+Release v0.41.8 auto-prepends `.crucible/rocm-runtime/lib` in `server/backend.py` when a private ROCm runtime is
+installed, adds `tools/fetch_qwen4_mtp_bf16.py` to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor over HTTP
+Range requests, and updates `docs/QWEN4.md`.
+
+## v0.41.7 (2026-12-04)
+
+Release v0.41.7 adds automatic SHA-256 verified installation and update of prebuilt `crucible-qwen4` binaries in
+`install.sh`, `tools/crucible_cli/update.py`, and `tools/release_engine.py --qwen4-binary`, and wires `--dflash DIR`
+passthrough into `server/__main__.py`.
+
 ## v0.41.6 (2026-12-04)
 
 Release v0.41.6 fixes the `devsplit` argument-facts drift that broke `make engine` and Docker builds,

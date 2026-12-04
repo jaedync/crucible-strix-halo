@@ -201,6 +201,7 @@ inline void DFlashSelectorGreedyWalkRef(const int* cand_ids, const float* unary_
     int best_id = cand_ids[e * top_k];
     for (int c = 0; c < top_k; ++c) {
       const int cid = cand_ids[e * top_k + c];
+      if (cid < 0) continue;
       float dot = 0.f;
       for (int r = 0; r < rank; ++r) {
         const float pv = DFlashBf16ToFloat(pred_cb[(size_t)prev * rank + r]) * hidden_proj[e * rank + r];
@@ -210,11 +211,26 @@ inline void DFlashSelectorGreedyWalkRef(const int* cand_ids, const float* unary_
       if (score > best_score) {
         best_score = score;
         best_id = cid;
+      } else if (best_id < 0) {
+        best_id = cid;
       }
     }
     out_tokens[e] = best_id;
+    if (best_id < 0) {
+      // No candidate (NaN row): propose nothing from this slot on.
+      for (int f = e + 1; f < proposals; ++f) out_tokens[f] = -1;
+      return;
+    }
     prev = best_id;
   }
+}
+
+// Number of usable proposals: the walk output up to (not including) the first negative id.
+// A NaN drafter row gives no candidates, so the walk writes -1 from that slot on.
+inline int DFlashProposalCount(const int* tokens, int n) {
+  int k = 0;
+  while (k < n && tokens[k] >= 0) ++k;
+  return k;
 }
 
 #ifdef __HIPCC__
@@ -565,8 +581,9 @@ __global__ void __launch_bounds__(256) DFlashSelectorWalkKernel(const int* __res
                                                                 int anchor_tok, int* __restrict__ out_tokens) {
   __shared__ float wsum[8];
   __shared__ int prev_tok;
+  __shared__ int stop;
   const int r = threadIdx.x, lane = r & 31, wave = r >> 5;
-  if (r == 0) prev_tok = anchor_tok;
+  if (r == 0) prev_tok = anchor_tok, stop = 0;
   __syncthreads();
   for (int e = 0; e < kDFlashProposals; ++e) {
     const float pv = DFlashBf16ToFloat(pred_cb[(size_t)prev_tok * kDFlashSelRank + r]) *
@@ -584,14 +601,23 @@ __global__ void __launch_bounds__(256) DFlashSelectorWalkKernel(const int* __res
         float dot = wsum[0] + wsum[1] + wsum[2] + wsum[3] + wsum[4] + wsum[5] + wsum[6] + wsum[7];
         const float sc = cand_vals[e * kDFlashSelTopK + c] + dot;
         if (sc > best_score) best_score = sc, best_tok = cid;
+        else if (best_tok < 0) best_tok = cid;
       }
       __syncthreads();
     }
     if (r == 0) {
       out_tokens[e] = best_tok;
-      prev_tok = best_tok;
+      if (best_tok < 0) {
+        // No candidate (NaN row): write -1 for this and every later slot. The host cuts the list there.
+        // prev_tok keeps a valid id, so no thread reads the codebooks at a negative row.
+        for (int f = e + 1; f < kDFlashProposals; ++f) out_tokens[f] = -1;
+        stop = 1;
+      } else {
+        prev_tok = best_tok;
+      }
     }
     __syncthreads();
+    if (stop) break;
   }
 }
 

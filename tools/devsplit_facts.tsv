@@ -320,8 +320,6 @@ _ZN8crucible8lin_ring10ChunkBytesEi	0	32:2:9
 _ZN8crucible9FrontTileEiiiii	2	any
 _ZN8crucible9FrontTileEiiiii	3	any
 _ZN8crucible9FrontTileEiiiii	4	any
-_ZN8crucible9ring_rows13SlotWordsRowsEi	0	any
-_ZN8crucible9ring_rows9StageRowsEi	0	any
 _ZNK8crucible3SgXILi1EE4LoadEiRA1_Dv4_j	1	32:-2147483647:-2147483648
 _ZNK8crucible3SgXILi2EE4LoadEiRA1_Dv4_j	1	32:-2147483647:-2147483648
 _ZNK8crucible3SgXILi3EE4LoadEiRA1_Dv4_j	1	32:-2147483647:-2147483648

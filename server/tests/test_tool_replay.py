@@ -589,7 +589,8 @@ def test_the_drain_line_has_counts_only():
     assert set(fields) == {"prompt_tokens", "shared_tokens", "previous_tokens", "outcome", "cached_tokens", "seconds"}
 
 
-@pytest.mark.parametrize("argv, expected", [([], False), (["--conversation-cache-mib", "32"], True),
+@pytest.mark.parametrize("argv, expected", [([], True), (["--conversation-cache-mib", "0"], False),
+                                            (["--conversation-cache-mib", "32"], True),
                                             (["--conversation-cache-mib", "32", "--extend-tool-tails", "0"], False),
                                             (["--conversation-cache-mib", "32", "--session-replay", "0"], False)])
 def test_the_switch_follows_session_replay(argv, expected):
@@ -603,7 +604,7 @@ def test_the_switch_follows_session_replay(argv, expected):
 
 def test_the_switch_needs_session_replay():
     from server.tests.test_serial_flag import refused
-    assert "--extend-tool-tails needs session replay" in refused(["--extend-tool-tails", "1"])
+    assert "--extend-tool-tails needs session replay" in refused(["--extend-tool-tails", "1", "--conversation-cache-mib", "0"])
 
 
 def test_a_next_request_waits_for_the_running_extension():

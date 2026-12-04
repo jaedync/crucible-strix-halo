@@ -112,6 +112,26 @@ class ConversationCacheNoticeTest(unittest.TestCase):
         self.assertIsNone(conversation_cache_notice(9700))
 
 
+class RawServerDefaultsTest(unittest.TestCase):
+    """python3 -m server with no flags starts with the context and cache of ./crucible start. server/
+    keeps its own constants (a server copy may run without tools/); this test keeps the two in step."""
+
+    def test_the_server_defaults_are_the_measured_values(self):
+        import server.__main__ as startup
+        self.assertEqual(str(startup.CTX_DEFAULT), measured.SERVER_FLAGS["--ctx"])
+        self.assertEqual(startup.CTX_DEFAULT, measured.PLAIN_CTX)  # the highest context without YaRN
+        self.assertEqual(str(startup.CONVERSATION_CACHE_MIB_DEFAULT), measured.SERVER_FLAGS["--conversation-cache-mib"])
+        self.assertEqual(str(startup.HOST_RESERVE_MIB_DEFAULT), measured.SERVER_FLAGS["--host-reserve-mib"])
+
+    def test_the_service_still_passes_every_value(self):
+        for pack in packs.PACKS:
+            _, argv = service_command(pack)
+            values = flag_values(argv)
+            for flag in ("--ctx", "--conversation-cache-mib", "--host-reserve-mib"):
+                self.assertIn(flag, values, flag)
+            self.assertIn("--clamp-max-tokens", argv)
+
+
 
 class Row7ReleaseStartTest(unittest.TestCase):
     """A release start (./crucible start, the service, the Docker run line) prefills one new prompt of 4 sessions once.
