@@ -765,6 +765,8 @@ void MoeSgEngineLaunch(const LinJob* gu, const LinJob* dn, unsigned* ctl, int pa
 // defaults of MoeSgGrid and MoeSgEngineLaunch). This ties the defaults to MoeSgModeShape(3).
 constexpr MoeSgShape kSgModeShape12 = MoeSgModeShape(kMoeB128Hold);
 static_assert(kSgModeShape12.waves > 0 && (kSgModeShape12.opt & 8) != 0);
+static_assert((kHidden / 64) % kSgModeShape12.depth == 0 && (kMoeInter / 64) % kSgModeShape12.depth == 0,
+              "MoeSgModeShape(12).depth must divide both kHidden/64 and kMoeInter/64");
 static_assert(MoeSgModeShape(kMoeB128Stream).depth == kSgDepth && MoeSgModeShape(kMoeB128Stream).np == kSgNp &&
               MoeSgModeShape(kMoeB128Stream).waves == 0 && MoeSgModeShape(kMoeB128Stream).opt == 0);
 

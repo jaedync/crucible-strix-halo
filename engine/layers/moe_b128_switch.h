@@ -42,7 +42,12 @@ struct MoeSgShape {
   int depth, np, waves = 0, opt = 0, grid = 0;
 };
 inline constexpr MoeSgShape MoeSgModeShape(int mode) {
+#ifdef QWEN4_MODEL_TARGET
+  // Qwen4 has kHidden=2048 (steps=32) and kMoeInter=512 (steps=8): D=4 divides both 32 and 8 (D=5 traps).
+  return mode == kMoeB128Hold ? MoeSgShape{4, 3, 6, 16 << 8 | 27, 50} : MoeSgShape{2, 1};
+#else
   return mode == kMoeB128Hold ? MoeSgShape{5, 3, 6, 20 << 8 | 27, 50} : MoeSgShape{2, 1};
+#endif
 }
 
 // The modes whose MoeSgKernel holds the lookahead helper (OPT bit 3): the engine starts the helper's hold kernel.

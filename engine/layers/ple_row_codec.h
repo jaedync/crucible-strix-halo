@@ -27,10 +27,12 @@ PLE_ROW_HD inline uint32_t PleRowSymbol(const uint16_t* row, int jj) {
 
 template <int K>
 PLE_ROW_HD inline uint32_t PleRowState(const uint16_t* row, int i) {
-  static_assert(K == 5 || K == 6 || K == 8);
+  static_assert(K == 4 || K == 5 || K == 6 || K == 8);
   auto sym = [&](int jj) -> uint32_t { return PleRowSymbol<K>(row, jj); };
   uint32_t state;
-  if constexpr (K == 5)
+  if constexpr (K == 4)
+    state = sym(i) | (sym(i - 1) << 4) | (sym(i - 2) << 8) | (sym(i - 3) << 12);
+  else if constexpr (K == 5)
     state = sym(i) | (sym(i - 1) << 5) | (sym(i - 2) << 10) | ((sym(i - 3) & 1u) << 15);
   else if constexpr (K == 6)
     state = sym(i) | (sym(i - 1) << 6) | ((sym(i - 2) & 15u) << 12);

@@ -28,7 +28,8 @@ inline int TrellisK(int64_t words) {
 // Width of an n-gram table row with `words` int16 words (PleGatherKernel); 0: not supported.
 inline int PleRowK(int64_t words) {
   constexpr int kG = kPleRowDim / 16;
-  if (words == kG * 5 + 1 || words == kG * 6 + 1 || words == kG * 8 + 1) return int((words - 1) / kG);
+  if (words == kG * 4 + 1 || words == kG * 5 + 1 || words == kG * 6 + 1 || words == kG * 8 + 1)
+    return int((words - 1) / kG);
   return 0;
 }
 

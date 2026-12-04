@@ -173,6 +173,10 @@
       const Group& head=DraftGroup(n);
       LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
       draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
+#ifdef QWEN4_MODEL_TARGET
+    } else if (m_.head.IsBf16() && bf16_draft_q_ && n == 1) {
+      bf16_draft_q_->Score(x_,xh_,1,logits_,draft_blocks_,choice_);
+#endif
     } else {
 #ifdef QWEN4_MODEL_TARGET
       if (m_.head.IsBf16())

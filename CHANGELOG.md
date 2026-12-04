@@ -3,6 +3,33 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.41.4 (2026-12-04)
+
+Release v0.41.4 pushes Qwen4-35B-A3B-FP8 decode throughput close to the Radeon 8060S memory roofline (38.3 tok/s
+serial, 60.88 tok/s coding MTP, 87.19 tok/s 4K MTP) and adds live-verified Qwen4 EXL3 4.08bpw support (68.91 tok/s
+serial, 3,424 tok/s 4K prefill).
+
+### Qwen4-35B-A3B-FP8 roofline optimizations
+
+- Added a GPU-quantized low-bit BF16 draft head (`engine/runtime/qwen4_draft_quant.h`, `q2` default on Qwen4 BF16,
+  exact BF16 rescoring of top-8 blocks, adaptive append) and fused 4-stream MTP `fc_hidden` into one weight pass.
+- Optimized Qwen4 FP8 MoE decode, BF16 dense decode, HC INT8 VALU, and GDN verify kernels (`GdnVerifyMinRows` enabled
+  by default for Qwen4, `HcW2Launch` tile grouping tuned for Qwen4's 17 HC column tiles).
+- All Qwen4 kernels compile with zero scratch and zero register spills (`SCRATCH=0`, `VSPILL=0`, `SSPILL=0`).
+- Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`) with bit-exact greedy parity:
+  - Serial decode (`--spec 0`): `37.0` to `38.3 tok/s` (+59% over Day-0 v0.41.1).
+  - Coding/thinking MTP (`--spec 7`): `60.88 tok/s` (+72% over Day-0 v0.41.1).
+  - High-accept 4K MTP (`--spec 7`): `87.19 tok/s` (+89% over Day-0 v0.41.1, 91.7% accept; `99.34 tok/s` with
+    `--mtp-prefix 0`).
+
+### Qwen4-35B-A3B EXL3 4.08bpw support
+
+- Added 4-bit EXL3 PLE row decoding (`K4` in `ple_row_codec.h`, `load_plan.h`, `weight_validation.h`, and
+  `engine.hip`), optional `head_bias` handling, F32 `A_log`/`dt_bias` support in `StaticLayout::F32`, and Qwen4
+  `MoeSgModeShape(12)` `depth=4` so `kHidden/64` (32) and `kMoeInter/64` (8) divide `depth` cleanly.
+- Verified live on `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` (Radeon 8060S, 128 GB): `68.91 tok/s` serial decode,
+  `3,424 tok/s` 4K prefill, 64/64 greedy tokens identical to FP8 (`KL = 0.087`).
+
 ## v0.41.3 (2026-12-04)
 
 Release v0.41.3 fixes all seven offline CPU CI checks reported on v0.41.2 so the public test suite passes cleanly

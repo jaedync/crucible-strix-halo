@@ -223,7 +223,7 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
   // Support: (1) EXL3 trellis table/shards, (2) Qwen4 FP8 shards + weight_scale, (3) Qwen4 BF16 shards.
   const bool has_exl3 = ck.Has(n + "trellis") || ck.Has(n + "shard_0.trellis");
   if (has_exl3) {
-    if (!ck.Has(n + "head_bias")) ck.Error(n + "head_bias", "EXL3 PLE table requires head_bias");
+    if (!qwen4_meta && !ck.Has(n + "head_bias")) ck.Error(n + "head_bias", "EXL3 PLE table requires head_bias");
     std::vector<std::string> tables;
     if (ck.Has(n + "trellis")) tables.push_back(n + "trellis");
     else
@@ -232,7 +232,7 @@ inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
     for (const std::string& name : tables) {
       const auto& ti = ck.Info(name);
       if (ti.shape.size() != 2 || ti.shape[0] <= 0 || PleRowK(ti.shape[1]) == 0)
-        ck.Error(name, "PLE gather requires nonempty 5-, 6- or 8-bit rows on this engine");
+        ck.Error(name, "PLE gather requires nonempty 4-, 5-, 6- or 8-bit rows on this engine");
       ck.Require(name, {"I16"}, ti.shape);
       if (rows > std::numeric_limits<int64_t>::max() - ti.shape[0]) ck.Error(name, "PLE row count overflow");
       rows += ti.shape[0];

@@ -35,8 +35,12 @@ template<class Checkpoint> class StaticLayout {
   void F32(const std::string& n) {
     const size_t b = Payload(n);
     const auto& info = ck_.Info(n);
+    if (info.dtype == "F32" && (b % 4) == 0) {
+      Add(b);
+      return;
+    }
     if ((info.dtype != "F16" && info.dtype != "BF16") || b % 2)
-      throw std::invalid_argument("static layout needs a 16-bit float tensor: " + n);
+      throw std::invalid_argument("static layout needs a 16-bit or 32-bit float tensor: " + n);
     Add(CheckedBytesAdd(b, b));
   }
   void Concat(const std::vector<std::string>& names) {
@@ -86,7 +90,8 @@ template<class Checkpoint> class StaticLayout {
     Concat({p + "key_proj.weight", p + "value_proj.weight"});
     for (const std::string n : {"norm_key", "norm_query", "norm_conv"}) F32(p + n + ".weight");
     F32(p + "conv1d.weight");
-    Raw(p + "ple_embedding.ngram_embedding.head_bias");
+    const std::string hb = p + "ple_embedding.ngram_embedding.head_bias";
+    if (ck_.Has(hb)) Raw(hb);
   }
  private:
   size_t Payload(const std::string& n) const {

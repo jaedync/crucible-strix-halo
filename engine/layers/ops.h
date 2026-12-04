@@ -897,8 +897,8 @@ __global__ void __launch_bounds__(kPleRowDim) PleGatherKernel(const uint16_t* __
   const __half hv = __hfma(__ushort_as_half((unsigned short)(0x6400 + bs)), __ushort_as_half(0x1eee),
                            __ushort_as_half(0xc931));
   const float scale = __half2float(__ushort_as_half(row[0]));
-  out[(size_t)r * kHidden + hd * kPleRowDim + i] =
-      RoundH(__half2float(hv) * scale + __half2float(head_bias[hd * kPleRowDim + i]));
+  const float bias = head_bias ? __half2float(head_bias[hd * kPleRowDim + i]) : 0.f;
+  out[(size_t)r * kHidden + hd * kPleRowDim + i] = RoundH(__half2float(hv) * scale + bias);
 }
 
 // CRUCIBLE_PLE_BF16: table holds the gathered BF16 rows of the original weights in [R][16] order.

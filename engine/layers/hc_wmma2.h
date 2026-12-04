@@ -527,9 +527,14 @@ inline
 void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half* up, const __half* upf,
                 const float* w1, const float* H, int R, float* x, float* post, const HcWScratch& sc,
                 unsigned epoch, const HcW8& q8 = {}) {
-  if (q8.fn)
+  if (q8.fn) {
+#ifdef QWEN4_MODEL_TARGET
+    // Qwen4 has 17 HC column tiles (kRank=256): GT=1 (272 dots blocks) beats Flash-Next's GT=7 (48 blocks, 7+7+3 tail).
+    HcW2Run<kHcWKs, kHcW8Pf, true, 1, 0>(fn, M, up, w1, H, R, x, post, sc, epoch, q8);
+#else
     HcW2Run<kHcWKs, kHcW8Pf, true, kHcW2Gt8, 0>(fn, M, up, w1, H, R, x, post, sc, epoch, q8);
-  else if (fnf && upf && R == 1)
+#endif
+  } else if (fnf && upf && R == 1)
     HcW2Run<kHcWKs, kHcW2Pf, false, kHcW2GtR1, 1>(fnf, M, upf, w1, H, R, x, post, sc, epoch, {});
   else if (fnf && upf && R <= kHcW2GtSplitRows)
     HcW2Run<kHcWKs, kHcW2Pf, false, kHcW2GtR8, 1>(fnf, M, upf, w1, H, R, x, post, sc, epoch, {});

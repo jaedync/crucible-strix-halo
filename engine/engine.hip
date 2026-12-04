@@ -85,6 +85,7 @@
 #include "model/flashnext/vision.h"
 #ifdef QWEN4_MODEL_TARGET
 #include "layers/qwen4_kernels.h"
+#include "runtime/qwen4_draft_quant.h"
 #endif
 
 using namespace crucible;
@@ -290,6 +291,7 @@ class Engine {
       HIP_OK(hipFree(bf16_draft_blocks_dev_));
       bf16_draft_blocks_dev_ = nullptr;
     }
+    bf16_draft_q_.reset();
     bf16_draft_active_ = false;
     bf16_draft_dense_ = false;
     bf16_draft_adaptive_ = false;
@@ -331,6 +333,22 @@ class Engine {
       const int v = dense ? draft_size_ : draft_head_.O;
       std::fprintf(stderr, "draft head %d tokens, %.2f MB, BF16 %s (zero copy)\n",
                    v, (double)v * kHidden * 2 / 1e6, dense ? "selected rows" : "blocks");
+      // Low-bit BF16 draft head (proposer-only, exact BF16 rescoring of top-8 blocks):
+      // defaults to q2 on Qwen4 BF16 unless CRUCIBLE_DRAFT_HEAD=exl3 (exact BF16) or q4 is set.
+      const int bf16_q_bits = [] {
+        const char* raw = crucible::SwitchText("CRUCIBLE_DRAFT_HEAD");
+        if (!raw || !*raw) return 2;
+        return ResolveDraftHeadBits(raw);
+      }();
+      if (!dense && bf16_q_bits > 0) {
+        const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
+                                     : (int)blocks.size();
+        bf16_draft_q_ = std::make_unique<qwen4::Bf16DraftQuantHead>(m_.head.bf16, bf16_draft_blocks_dev_,
+                                                                    (int)blocks.size(), cap_blocks, bf16_q_bits);
+        HIP_OK(hipDeviceSynchronize());
+        std::fprintf(stderr, "draft head q%d (BF16 GPU-quantized): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
+                     bf16_q_bits, bf16_draft_q_->Vocabulary(), bf16_draft_q_->Bytes() / 1e6, kDraftQBlocks);
+      }
       return;
     }
 #endif
@@ -369,9 +387,13 @@ class Engine {
         }
       }
       if (bf16_draft_blocks_host_.size() > before) {
+        const int added = (int)(bf16_draft_blocks_host_.size() - before);
         HIP_OK(hipMemcpyAsync(bf16_draft_blocks_dev_ + before, bf16_draft_blocks_host_.data() + before,
-                              (bf16_draft_blocks_host_.size() - before) * sizeof(int), hipMemcpyHostToDevice, 0));
+                              (size_t)added * sizeof(int), hipMemcpyHostToDevice, 0));
         draft_head_.O = (int)bf16_draft_blocks_host_.size() * 128;
+        if (bf16_draft_q_ && !bf16_draft_q_->AppendBlocks(bf16_draft_blocks_dev_ + before, added)) {
+          bf16_draft_q_.reset();
+        }
       }
       return;
     }
@@ -613,9 +635,9 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16) {
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
-      for (int st = 0; st < kStreams; ++st)
-        qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide,
-                                nullptr, R, false, false);
+      // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 ONCE for all streams!
+      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_, kHidden, mhp_, kHidden, nullptr, kStreams * R,
+                              false, false);
     } else
 #endif
     RunGroup(P.mtp_in, true, true);
@@ -640,6 +662,11 @@ class Engine {
     const Hc& hc = m_.mtp.mixer;
     const float* last = H_ + (size_t)(R - 1) * kWide;
     if (hc_wmma_) {
+#ifdef QWEN4_MODEL_TARGET
+      if (hc.q8.fn)
+        qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, last, 1, x_, nullptr, hcw_);
+      else
+#endif
       HcW2Launch(hc.fn, hc.fnf, hc.M, hc.up, hc.upf, hc.w1, last, 1, x_, nullptr, hcw_, ++hcw_epoch_, hc.q8);
     } else {
       HcDotsKernel<1><<<((hc.M + 1) * kStreams + 7) / 8, 256>>>(hc.fn, hc.M, last, dots_, ss_);
@@ -655,11 +682,18 @@ class Engine {
     const bool dense_head = (draft_dense_ != nullptr || bf16_dense) && !full_head;
     const bool block_head = draft_blocks_ && !dense_head && !full_head;
     const Group& head = block_head ? draft_group_ : PlansFor(1).head;
-    const bool q_head = block_head && draft_q_;
+#ifdef QWEN4_MODEL_TARGET
+    const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
+#else
+    const bool bf16_q_head = false;
+#endif
+    const bool q_head = (block_head && draft_q_) || bf16_q_head;
     DraftChoice* const out_choice = lead_keep ? choice_lead_ : choice_;
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16()) {
-      if (dense_head)
+      if (bf16_q_head)
+        bf16_draft_q_->Score(x_, xh_, 1, logits_, draft_blocks_, out_choice);
+      else if (dense_head)
         qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_size_, x_, kHidden, logits_, kVocab, 1, true);
       else if (block_head)
         qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_head_.O, x_, kHidden, logits_, kVocab, 1,
@@ -1613,6 +1647,11 @@ class Engine {
     Mark("hc_mix");
     // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
     const bool stage = MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
+#ifdef QWEN4_MODEL_TARGET
+    if (R <= 16)
+      qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
+    else
+#endif
     LaunchDense(L.moe.router, kExperts + 1, kHidden, x_, kHidden, rlog_, kExperts + 1, R);
     if (loop_active_passes_ > 0 && li < kLayers)
       LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
@@ -1621,36 +1660,45 @@ class Engine {
       Mark("moe_gateup");
       return;
     }
+    const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
+#ifdef QWEN4_MODEL_TARGET
+    if (L.moe.is_fp8 && !route_dump_ && !ecount_ && !sh_lora && R == 1) {
+      qwen4::Fp8MoeRouteAndUniqueKernel<<<1, kExperts>>>(rlog_, 1, sel_moe_, wts_, fp8_u_exp_, fp8_u_off_, fp8_u_rows_,
+                                                         fp8_slot_map_, fp8_num_unique_);
+      Mark("moe_route");
+      MoeRows(li, L, G, 1, false, true);
+      return;
+    }
+#endif
     MoeRouteKernel<<<R, kExperts>>>(rlog_, sel_moe_, wts_);
     if (route_dump_ && li < kLayers) DumpRoutes(li, R);
     if (ecount_) CountExpertsKernel<<<1, 32>>>(sel_moe_, R, ecount_ + (li == kLayers ? 2 * (kPackedRows + 1) : 0));
-    const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
     if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, loop_sh_w_, R);
     MoeRows(li, L, G, R, sh_lora);
   }
 
   // Routed experts with compact rows (moe_rows.h): each distinct expert runs
   // only the rows routed to it.
-  void MoeRows(int li, const Layer& L, const LayerGroups& G, int R, bool sh_lora = false) {
+  void MoeRows(int li, const Layer& L, const LayerGroups& G, int R, bool sh_lora = false, bool route_fused = false) {
 #ifdef QWEN4_MODEL_TARGET
     if (L.moe.is_fp8) {
-      qwen4::Fp8MoeUniqueKernel<<<1, kExperts>>>(sel_moe_, R, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_slot_map_,
-                                                 fp8_num_unique_);
-      Mark("moe_route");
+      if (!route_fused) {
+        qwen4::Fp8MoeUniqueKernel<<<1, kExperts>>>(sel_moe_, R, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_slot_map_,
+                                                   fp8_num_unique_);
+        Mark("moe_route");
+      }
       const int max_u = std::min(R * kTopK, kExperts);
       qwen4::LaunchFp8MoeDecode(L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_,
                                 fp8_moe_mid_, fp8_moe_dn_, max_u, R);
       qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
-      qwen4::LaunchBf16Linear(L.moe.sd.bf16, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_, kHidden, nullptr, R,
-                              false, false);
       Mark("moe_gateup");
       if (const float* ab = AblMlp(li)) {
-        qwen4::Fp8MoeCombineKernel<true><<<dim3((kHidden + 255) / 256, R), 256>>>(
-            fp8_moe_dn_, fp8_sh_dn_, fp8_slot_map_, wts_, nullptr, abl_y_, kHidden, R);
+        qwen4::LaunchFp8MoeSharedDownCombine(L.moe.sd.bf16, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_, wts_, nullptr,
+                                             abl_y_, kHidden, R, true);
         AblateWrite(ab, H_, kWide, R);
       } else {
-        qwen4::Fp8MoeCombineKernel<false><<<dim3((kHidden + 255) / 256, R), 256>>>(
-            fp8_moe_dn_, fp8_sh_dn_, fp8_slot_map_, wts_, post_, H_, kWide, R);
+        qwen4::LaunchFp8MoeSharedDownCombine(L.moe.sd.bf16, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_, wts_, post_, H_,
+                                             kWide, R, false);
       }
       Mark("moe_combine");
       return;
@@ -2217,6 +2265,12 @@ class Engine {
     }
     if (H != H_ || ldh != kWide) std::abort();
     if (hc_wmma_) {
+#ifdef QWEN4_MODEL_TARGET
+      if (hc.q8.fn && R <= 8) {
+        qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_);
+        return;
+      }
+#endif
       // One arithmetic for every R: each row's x and post are bitwise equal
       // for any R and any row offset (Gates 2 and 3).
       for (int o = 0; o < R; o += kHcWRows)
@@ -2385,6 +2439,7 @@ class Engine {
     } else
 #endif
     if (m_.ple.bf16) PleBf16GatherKernel<<<dim3(kPleHeads, R), kPleRowDim>>>(GatherPle(R), eple_);
+    else if (m_.ple.K == 4) LaunchPleGather<4>(R);
     else if (m_.ple.K == 5) LaunchPleGather<5>(R);
     else if (m_.ple.K == 8) LaunchPleGather<8>(R);
     else LaunchPleGather<6>(R);
@@ -3146,6 +3201,7 @@ class Engine {
   std::vector<int> bf16_draft_blocks_host_;
   std::vector<uint8_t> bf16_draft_seen_;
   int* bf16_draft_blocks_dev_ = nullptr;
+  std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
 #endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between

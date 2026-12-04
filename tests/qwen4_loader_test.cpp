@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "../engine/exl3/static_layout.h"
 #include "../engine/model/flashnext/ple_host.h"
 #include "../engine/model/flashnext/weight_validation.h"
 
@@ -232,11 +233,173 @@ void TestSyntheticQwen4Validation() {
   fs::remove_all(dir);
 }
 
+void TestSyntheticQwen4Exl3Validation() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "crucible_qwen4_exl3_ckpt_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  std::ostringstream hdr;
+  hdr << "{";
+  bool first = true;
+  uint64_t offset = 0;
+  auto elem_bytes = [](const std::string& dt) -> uint64_t {
+    if (dt == "F8_E4M3") return 1;
+    if (dt == "BF16" || dt == "F16" || dt == "I16") return 2;
+    if (dt == "F32" || dt == "I32") return 4;
+    if (dt == "I64") return 8;
+    std::abort();
+  };
+  struct Spec {
+    std::string name, dtype;
+    std::vector<int64_t> shape;
+    uint64_t begin, end;
+  };
+  std::vector<Spec> specs;
+  auto add = [&](const std::string& name, const std::string& dtype, std::vector<int64_t> shape) {
+    uint64_t elems = 1;
+    for (int64_t d : shape) elems *= static_cast<uint64_t>(d);
+    const uint64_t bytes = elems * elem_bytes(dtype);
+    const uint64_t b = offset;
+    offset += bytes;
+    if (!first) hdr << ",";
+    first = false;
+    hdr << "\"" << name << "\":{\"dtype\":\"" << dtype << "\",\"shape\":[";
+    for (size_t i = 0; i < shape.size(); ++i) hdr << (i ? "," : "") << shape[i];
+    hdr << "],\"data_offsets\":[" << b << "," << offset << "]}";
+    specs.push_back({name, dtype, std::move(shape), b, offset});
+  };
+  auto add_hc = [&](const std::string& p, bool has_inject) {
+    add(p + ".hc_norm.weight", "F16", {kWide});
+    add(p + ".input_mix_weight_down.weight", "F16", {kRank, kWide});
+    add(p + ".input_mix_weight_up.weight", "F16", {kWide, kRank});
+    if (has_inject) add(p + ".block_inject_weight.weight", "F16", {kStreams, kWide});
+  };
+  auto add_exl3 = [&](const std::string& p, int I, int O, int K) {
+    add(p + ".trellis", "I16", {I / 16, O / 16, K * 16});
+    add(p + ".suh", "F16", {I});
+    add(p + ".svh", "F16", {O});
+    add(p + ".mul1", "I32", {});
+  };
+  auto add_layer = [&](const std::string& p, bool qsa) {
+    add_hc(p + ".attn_hyper_connection", true);
+    if (qsa) {
+      add_exl3(p + ".self_attn.q_proj", kHidden, kQsaQWidth, 6);
+      add_exl3(p + ".self_attn.k_proj", kHidden, kQsaKvWidth, 6);
+      add_exl3(p + ".self_attn.v_proj", kHidden, kQsaKvWidth, 6);
+      add_exl3(p + ".self_attn.indexer.index_qk_proj", kHidden, kQsaIdxWidth, 4);
+      add_exl3(p + ".self_attn.o_proj", kQsaOutWidth, kHidden, 6);
+      add(p + ".self_attn.q_norm.weight", "BF16", {kHeadDim});
+      add(p + ".self_attn.k_norm.weight", "BF16", {kHeadDim});
+      add(p + ".self_attn.indexer.q_layernorm.weight", "BF16", {kIdxDim});
+      add(p + ".self_attn.indexer.k_layernorm.weight", "BF16", {kIdxDim});
+    } else {
+      add_exl3(p + ".linear_attn.in_proj_qkv", kHidden, kGdnQkvWidth, 6);
+      add_exl3(p + ".linear_attn.in_proj_z", kHidden, kGdnValueWidth, 6);
+      add_exl3(p + ".linear_attn.out_proj", kGdnValueWidth, kHidden, 6);
+      add(p + ".linear_attn.in_proj_a.weight", "F16", {kGdnHeads, kHidden});
+      add(p + ".linear_attn.in_proj_b.weight", "F16", {kGdnHeads, kHidden});
+      add(p + ".linear_attn.conv1d.weight", "F16", {kGdnQkvWidth, 1, 4});
+      add(p + ".linear_attn.A_log", "F32", {kGdnHeads});
+      add(p + ".linear_attn.dt_bias", "F32", {kGdnHeads});
+      add(p + ".linear_attn.norm.weight", "F32", {kGdnDim});
+    }
+    add_hc(p + ".mlp_hyper_connection", true);
+    add(p + ".mlp.gate.weight", "F16", {kExperts, kHidden});
+    add(p + ".mlp.shared_expert_gate.weight", "F16", {1, kHidden});
+    add_exl3(p + ".mlp.shared_expert.gate_proj", kHidden, kMoeInter, 6);
+    add_exl3(p + ".mlp.shared_expert.up_proj", kHidden, kMoeInter, 6);
+    add_exl3(p + ".mlp.shared_expert.down_proj", kMoeInter, kHidden, 6);
+    for (int e = 0; e < kExperts; ++e) {
+      const std::string ep = p + ".mlp.experts." + std::to_string(e);
+      add_exl3(ep + ".gate_proj", kHidden, kMoeInter, 4);
+      add_exl3(ep + ".up_proj", kHidden, kMoeInter, 4);
+      add_exl3(ep + ".down_proj", kMoeInter, kHidden, 4);
+    }
+  };
+
+  add("model.language_model.embed_tokens.weight", "BF16", {kVocab, kHidden});
+  add_exl3("lm_head", kHidden, kVocab, 6);
+  add_hc("model.language_model.hyper_connection_mixer", false);
+  for (int l = 0; l < kLayers; ++l)
+    add_layer("model.language_model.layers." + std::to_string(l), IsQsa(l));
+
+  // EXL3 K6 PLE table without head_bias (Qwen4 has no head_bias tensor).
+  const std::string ple = "model.language_model.layers.1.ple";
+  add(ple + ".ple_embedding.layer_multipliers", "I64", {3});
+  add(ple + ".ple_embedding.ngram_heads_vocab_sizes", "I64", {kPleHeads});
+  add(ple + ".ple_embedding.ngram_heads_offsets", "I64", {kPleHeads});
+  add(ple + ".ple_embedding.ngram_embedding.trellis", "I16", {2048, (kPleRowDim / 16) * 6 + 1});
+  add(ple + ".key_proj.weight", "F16", {kWide, kHidden});
+  add(ple + ".value_proj.weight", "F16", {kHidden, kHidden});
+  add(ple + ".norm_key.weight", "F16", {kWide});
+  add(ple + ".norm_query.weight", "F16", {kWide});
+  add(ple + ".norm_conv.weight", "F16", {kWide});
+  add(ple + ".conv1d.weight", "F16", {kWide, 1, 4});
+
+  add("mtp.pre_fc_norm_embedding.weight", "BF16", {kHidden});
+  add("mtp.pre_fc_norm_hidden.weight", "F16", {kWide});
+  add_exl3("mtp.fc_embedding", kHidden, kHidden, 5);
+  add_exl3("mtp.fc_hidden", kHidden, kHidden, 5);
+  add_hc("mtp.hyper_connection_mixer", false);
+  add_layer("mtp.layers.0", true);
+  hdr << "}";
+
+  const std::string header = hdr.str();
+  const uint64_t hlen = header.size();
+  const fs::path sf = dir / "model.safetensors";
+  const int fd = ::open(sf.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  assert(fd >= 0);
+  assert(::write(fd, &hlen, 8) == 8);
+  size_t written = 0;
+  while (written < header.size()) {
+    const ssize_t n = ::write(fd, header.data() + written, header.size() - written);
+    assert(n > 0);
+    written += static_cast<size_t>(n);
+  }
+  assert(::ftruncate(fd, static_cast<off_t>(8 + hlen + offset)) == 0);
+  const uint64_t payload0 = 8 + hlen;
+  const uint32_t mul1 = 0x83DCD12Du;
+  for (const auto& sp : specs) {
+    if (sp.name.size() > 5 && sp.name.compare(sp.name.size() - 5, 5, ".mul1") == 0) {
+      assert(::pwrite(fd, &mul1, sizeof(mul1), static_cast<off_t>(payload0 + sp.begin)) == sizeof(mul1));
+    } else if (sp.name == ple + ".ple_embedding.ngram_heads_vocab_sizes") {
+      int64_t vs[kPleHeads];
+      for (int i = 0; i < kPleHeads; ++i) vs[i] = 128;
+      assert(::pwrite(fd, vs, sizeof(vs), static_cast<off_t>(payload0 + sp.begin)) == sizeof(vs));
+    } else if (sp.name == ple + ".ple_embedding.ngram_heads_offsets") {
+      int64_t offs[kPleHeads];
+      for (int i = 0; i < kPleHeads; ++i) offs[i] = i * 128;
+      assert(::pwrite(fd, offs, sizeof(offs), static_cast<off_t>(payload0 + sp.begin)) == sizeof(offs));
+    }
+  }
+  ::close(fd);
+  {
+    std::ofstream idx(dir / "model.safetensors.index.json");
+    idx << "{\"weight_map\":{";
+    for (size_t i = 0; i < specs.size(); ++i) {
+      if (i) idx << ",";
+      idx << "\"" << specs[i].name << "\":\"model.safetensors\"";
+    }
+    idx << "}}";
+  }
+
+  st::Checkpoint ck(dir.string());
+  assert(!CheckpointIsNativeFp8Bf16(ck));
+  ValidateCheckpoint(ck);
+  const size_t sb_f16 = ExpectedStaticBytes(ck, kLayers, false, false);
+  const size_t sb_hc8 = ExpectedStaticBytes(ck, kLayers, true, false);
+  assert(sb_f16 > sb_hc8 && sb_hc8 > 0);
+
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
   TestMultiFilePleHostTable();
   TestSyntheticQwen4Validation();
-  std::printf("qwen4_loader_test: ALL PASS (multi-file PLE + Qwen4 FP8/BF16 checkpoint validation)\n");
+  TestSyntheticQwen4Exl3Validation();
+  std::printf("qwen4_loader_test: ALL PASS (multi-file PLE + Qwen4 FP8/BF16 + Qwen4 EXL3 4.05bpw validation)\n");
   return 0;
 }

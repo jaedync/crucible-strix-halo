@@ -38,9 +38,9 @@ static long Check(std::mt19937& rng, int rows) {
 int main() {
   std::mt19937 rng(461);
   long total = 0;
-  for (const long n : {Check<5>(rng, 200), Check<6>(rng, 200), Check<8>(rng, 200)}) {
+  for (const long n : {Check<4>(rng, 200), Check<5>(rng, 200), Check<6>(rng, 200), Check<8>(rng, 200)}) {
     if (n < 0) return 1;
     total += n;
   }
-  std::printf("ple_row_codec_test: %ld states of K5, K6 and K8 rows match the codec\n", total);
+  std::printf("ple_row_codec_test: %ld states of K4, K5, K6 and K8 rows match the codec\n", total);
 }

@@ -44,8 +44,13 @@ int main() {
   // 12: D5, bodies 1 and R at one call site, 6 waves per SIMD, OPT 20 << 8 | 27 (the shared downs last, the mid loads
   // first, the hold between the ramp and the tail, late claim lead 20), at most 50 blocks for the passes of 2..8 rows;
   // the packed passes (9..16 rows) keep the full grid.
+#ifdef QWEN4_MODEL_TARGET
+  static_assert(MoeSgModeShape(12).depth == 4 && MoeSgModeShape(12).np == 3 && MoeSgModeShape(12).waves == 6);
+  static_assert(MoeSgModeShape(12).opt == (16 << 8 | 27) && MoeSgModeShape(12).grid == 50);
+#else
   static_assert(MoeSgModeShape(12).depth == 5 && MoeSgModeShape(12).np == 3 && MoeSgModeShape(12).waves == 6);
   static_assert(MoeSgModeShape(12).opt == (20 << 8 | 27) && MoeSgModeShape(12).grid == 50);
+#endif
   static_assert(MoeSgGridCap(12, 2) == 50 && MoeSgGridCap(12, 8) == 50 && MoeSgGridCap(12, 9) == 0);
   static_assert(MoeSgGridCap(12, 16) == 0 && MoeSgGridCap(3, 4) == 0);
   // Only mode 12 starts the helper's hold kernel (LookaheadHoldKernel).
