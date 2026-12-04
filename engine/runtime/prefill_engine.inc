@@ -528,8 +528,9 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
 #ifdef MODULAR_BUILD
   LaunchPrefillMoePlanModular(fused,a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
 #else
-  if (fused) PrefillMoeFxPlanKernel<<<1,kExperts>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
-  else PrefillMoePlanKernel<<<1,kExperts>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
+  // PrefillBlockScan512 requires all 16 warps (512 threads); both kernels guard e < kExperts.
+  if (fused) PrefillMoeFxPlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
+  else PrefillMoePlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
 #endif
   Mark("moe_route");
   // M1: packed RM 2, 4 and 6 run gate/up and the mid step in one

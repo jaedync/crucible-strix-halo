@@ -1748,7 +1748,7 @@ class Engine {
     }
     Mark("moe_combine");
 #else
-    MoeRowsUniqueKernel<<<1, kExperts>>>(sel_moe_, R, L.moe.d_experts, G.gu.d_jobs, G.dn.d_jobs, map_, mapj_,
+    MoeRowsUniqueKernel<<<1, 512>>>(sel_moe_, R, L.moe.d_experts, G.gu.d_jobs, G.dn.d_jobs, map_, mapj_,
                                     rowl_, moe_done_);
     Mark("moe_route");
     // 55 R blocks instead of 3240 at R=8, most of them dead (3.05 forward -0.2 to -0.4 ms at R=3..8, 4.05 up to

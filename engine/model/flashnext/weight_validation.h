@@ -388,11 +388,11 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
   ck.Require(p + "embed_tokens.weight", {"BF16"}, {kVocab, kHidden});
   for (int l = 0; l < kLayers; ++l)
     ValidateLayer(ck, p + "layers." + std::to_string(l) + ".", IsQsa(l), native_fp8_bf16);
-  if (native_fp8_bf16 || ck.Has("mtp.fc_embedding.weight"))
+  if (native_fp8_bf16 || (ck.Has("mtp.fc_embedding.weight") && ck.Info("mtp.fc_embedding.weight").dtype == "BF16"))
     ValidateBf16Linear(ck, "mtp.fc_embedding", kHidden, kHidden);
   else
     ValidateLinear(ck, "mtp.fc_embedding", kHidden, kHidden);
-  if (native_fp8_bf16 || ck.Has("mtp.fc_hidden.weight"))
+  if (native_fp8_bf16 || (ck.Has("mtp.fc_hidden.weight") && ck.Info("mtp.fc_hidden.weight").dtype == "BF16"))
     ValidateBf16Linear(ck, "mtp.fc_hidden", kHidden, kHidden);
   else
     ValidateLinear(ck, "mtp.fc_hidden", kHidden, kHidden);

@@ -3,6 +3,26 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.41.6 (2026-12-04)
+
+Release v0.41.6 fixes the `devsplit` argument-facts drift that broke `make engine` and Docker builds,
+fixes the single-TU `make qwen4-engine` GPU page fault on Qwen4 EXL3 prefill, and builds `crucible-qwen4` in the
+Docker image.
+
+### Fixes and Docker support
+
+- Fixed the single-TU `make qwen4-engine` GPU page fault on the first Qwen4 EXL3 prefill: `PrefillMoeFxPlanKernel`
+  (`PrefillBlockScan512`), `PrefillMoePlanKernel`, and `MoeRowsUniqueKernel` now launch with `512` threads instead of
+  `kExperts` (`256` on Qwen4) in non-modular builds (`engine/runtime/prefill_engine.inc`, `engine/engine.hip`),
+  matching the modular launchers, with a regression test in `tests/test_qwen4_single_tu_launches.py`.
+- Tightened mixed BF16 `mtp.fc_hidden` and `mtp.fc_embedding` override detection in `engine/model/flashnext/model.h`
+  and `engine/model/flashnext/weight_validation.h` to require `dtype == "BF16"`.
+- Regenerated `tools/devsplit_facts.tsv` on ROCm 7.2.4 (`_ZN8crucible7prefill16QsaUnionTileMaskEi`,
+  `PrefillDownItems`, `PrefillGateUpItems`) and verified `make engine` passes `devsplit --check` cleanly (thanks to
+  Thilo-Alexander Ginkel for reporting an earlier change).
+- Updated `Dockerfile` and `docs/DOCKER.md` to build both the Flash-Next engine (`make engine`) and the modular Qwen4
+  engine (CMake/Ninja `crucible_qwen4`), with `tests/test_docker_qwen4.py` (thanks to Thilo-Alexander Ginkel).
+
 ## v0.41.5 (2026-12-04)
 
 Release v0.41.5 raises Qwen4-35B-A3B EXL3 4.08bpw MTP throughput to 120.40 tok/s on coding and 139.72 to 149.02 tok/s

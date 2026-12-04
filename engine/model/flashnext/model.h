@@ -649,7 +649,8 @@ class Loader {
 
   Lin LinW(const std::string& p, int front_s = 0) {
     Lin L;
-    const bool bf16_mtp_fc = (p == "mtp.fc_hidden" || p == "mtp.fc_embedding") && ck_.Has(p + ".weight");
+    const bool bf16_mtp_fc = (p == "mtp.fc_hidden" || p == "mtp.fc_embedding") &&
+                             ck_.Has(p + ".weight") && ck_.Info(p + ".weight").dtype == "BF16";
     if (native_fp8_bf16_ || bf16_mtp_fc) {
       const std::string wn = p + ".weight";
       const auto& ti = Info(wn);
