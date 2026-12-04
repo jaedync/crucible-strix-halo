@@ -22,7 +22,9 @@ Other kernels and ROCm versions are not tested.
 docker build -t crucible:v0.41.5 .
 ```
 
-The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and runs `make engine` for gfx1151.
+The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and builds two engines for gfx1151: the Flash-Next
+engine with `make engine`, and the [Qwen4](QWEN4.md) engine with the CMake/Ninja modular build, as the release binary
+is built. The server selects the engine from the `config.json` of the mounted model.
 These build arguments change the defaults:
 
 | Argument | Default | Content |
@@ -144,6 +146,28 @@ Test a request:
 curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":32}'
 ```
+
+## Qwen4
+
+The same image serves `Qwen/Qwen4-35B-A3B-FP8` and the Qwen4 EXL3 checkpoint (see [Qwen4](QWEN4.md)). Mount the
+checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, runs
+`build/engine/crucible-qwen4` and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
+n-gram table stays on the host.
+
+```sh
+docker run --rm --name crucible \
+  --device /dev/kfd --device /dev/dri \
+  --group-add "$(getent group video | cut -d: -f3)" \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --security-opt seccomp=unconfined \
+  -v "$QWEN4_CKPT":/models/qwen4:ro \
+  -p 127.0.0.1:8790:8790 \
+  crucible:v0.41.5 \
+  /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
+```
+
+- Without `--ctx`, the server uses 32,768 tokens. The model's native limit is 1,048,576.
+- The Flash-Next options above (`--vision`, the draft words) are for Flash-Next packs.
 
 ## Stop
 
