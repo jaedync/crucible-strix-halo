@@ -15,7 +15,7 @@ STATE_MARKER = "state-dir.json"
 STATE_IDENTITY = state_root.IDENTITY
 SAVED = ("pack", "models_dir", "state_dir", "port", "streams", "ctx", "state_disk_gib", "jobs", "bind", "api_key_file",
          "allowed_hosts", "layout", "short_streams", "short_ctx", "ngram16", "abliterated",
-         "state_write_gib_day")
+         "state_write_gib_day", "no_state_dir")
 
 # One name for the Host list: a host name or an IPv4 address, or an IPv6 literal in brackets, then an optional port.
 HOST_NAME = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?")
@@ -51,6 +51,8 @@ class Settings:
     abliterated: bool = False  # --abliterated: CRUCIBLE_ABLATE with CRUCIBLE_ABLATE_MODE=request (stock stays the default)
     ablation_dir: Path = None  # where the sidecar lives: outside the repo (tools/ablation_pack.py refuses the repo)
     memory: object = None      # the machine.Fit of this machine (not saved); None: the measured 128 GB values
+    state_off_yarn: bool = False  # a saved or default state folder that a YaRN context turned off (not saved; issue 17)
+    no_state_dir: bool = False    # no state folder: --no-state-dir, or "none" to the folder question
 
     def __post_init__(self):
         self.repo = Path(self.repo)
@@ -200,10 +202,14 @@ def build(repo, host, **kw):
         values["layout"], values["short_streams"], values["short_ctx"] = "default", 0, 0  # own sizes: no short class
     api_key = values.pop("api_key", None)
     state_dir = values.pop("state_dir", UNSET)
-    if state_dir is None and kw.get("state_dir") in (None, UNSET) and int(saved.get("ctx") or 0) > measured.PLAIN_CTX:
+    explicit_state = kw.get("state_dir") not in (None, UNSET)
+    # The user's choice of no folder: --no-state-dir now, or a saved one that no --state-dir now replaces.
+    no_state = bool(kw.get("no_state_dir")) or (saved.get("no_state_dir") is True and not explicit_state)
+    values.pop("no_state_dir", None)
+    if (state_dir is None and not explicit_state and not no_state
+            and int(saved.get("ctx") or 0) > measured.PLAIN_CTX):
         state_dir = UNSET  # the saved "no folder" came from a YaRN layout: a plain layout gets the default folder back
-    no_state = kw.get("no_state_dir", False)
-    s = Settings(repo=Path(repo), memory=fit, **{k: v for k, v in values.items() if k != "no_state_dir"})
+    s = Settings(repo=Path(repo), memory=fit, no_state_dir=no_state, **values)
     xdg = host.env.get("XDG_DATA_HOME")
     s.own_head_dir = (Path(xdg) if xdg else Path(host.home) / ".local/share") / "crucible/own-head"
     s.ablation_dir = (Path(xdg) if xdg else Path(host.home) / ".local/share") / "crucible/ablation"
@@ -225,14 +231,38 @@ def build(repo, host, **kw):
     else:
         s.state_dir = Path(state_dir).expanduser() if state_dir else None
     if s.ctx > measured.PLAIN_CTX:
-        s.state_dir = None  # YaRN: the server refuses --state-dir (first version), so the cache stays in memory
+        # YaRN: the server refuses --state-dir (first version), so the cache stays in memory. A folder on the command
+        # line is refused here, before setup changes anything; a saved or default folder is turned off with a reason.
+        if not no_state and explicit_state:
+            raise ValueError(STATE_DIR_YARN_REFUSAL)
+        s.state_off_yarn = s.state_dir is not None
+        s.state_dir = None
     return s
+
+
+YARN_STATE_REASON = f"contexts above {measured.PLAIN_CTX:,} tokens keep states in memory"
+# Setup and doctor refuse --state-dir with a YaRN context with this text; install.sh has the same text
+# (tests/test_install_sh.py pins the two equal). Two sentences of 25 words or fewer (ASD-STE100).
+STATE_DIR_YARN_REFUSAL = (f"Crucible cannot use --state-dir with a context above {measured.PLAIN_CTX:,} tokens a session, "
+                          "because the engine then uses YaRN and keeps the conversation states in memory. "
+                          f"Remove --state-dir, or use a context of {measured.PLAIN_CTX:,} or less "
+                          f"(--layout default or --ctx {measured.PLAIN_CTX}).")
+
+
+def _no_folder(s):
+    """The words "no state folder", with the reason when a YaRN context turned off a saved or default folder."""
+    return "no state folder" + (f": {YARN_STATE_REASON}" if getattr(s, "state_off_yarn", False) else "")
+
+
+def memory_only_line(s):
+    """The status line of a conversation cache with no state folder."""
+    return f"conversation cache: in memory only ({_no_folder(s)})"
 
 
 def stop_note(s):
     """What a stop message says about the conversation states. They reach the disk only when a state folder is on."""
     if getattr(s, "state_dir", None) is None:
-        return "The conversation cache is in memory only (no state folder), so it is lost."
+        return f"The conversation cache is in memory only ({_no_folder(s)}), so it is lost."
     return "It saves its conversation states first; this can take a minute."
 
 

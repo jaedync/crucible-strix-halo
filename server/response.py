@@ -4,7 +4,7 @@ import json
 import math
 import time
 import uuid
-from . import hy4_format, metrics
+from . import hy4_format, metrics, qwen4_format
 from .api import ApiError
 from .timings import timings
 from .tool_output import ToolOutput
@@ -34,9 +34,10 @@ class CompletionResponse:
         # Client stop strings do not cut a constrained answer: it would no longer parse.
         self.stop_filter = StopSequences(() if getattr(request, "constraint", None) is not None else request.stop)
         stream_calls = request.stream and getattr(service, "stream_tool_calls", True)
-        # The Hy4-flash family has its own tool tags and think close tag (server/hy4_format.py).
+        # Hy4-flash and Qwen4 use family-specific tool-call parsers (server/hy4_format.py, server/qwen4_format.py).
         hy4 = getattr(service.tokenizer, "hy4", False) is True
-        output = hy4_format.Hy4ToolOutput if hy4 else ToolOutput
+        qwen4 = getattr(service.tokenizer, "qwen4", False) is True
+        output = hy4_format.Hy4ToolOutput if hy4 else (qwen4_format.Qwen4ToolOutput if qwen4 else ToolOutput)
         self.tools = (output(request, stream_calls, getattr(service, "extend_tool_tails", False))
                       if request.kind == "chat" and request.tools else None)
         end_id = getattr(service.tokenizer, "think_end_id", None)  # None for a stub tokenizer: the text ends it

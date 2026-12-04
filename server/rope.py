@@ -12,13 +12,13 @@ ROPE_ENV = "CRUCIBLE_ROPE_MODE"
 _FACTORS = {"2": 2, "2.0": 2, "4": 4, "4.0": 4}
 
 
-def rope_context_cap(word):
+def rope_context_cap(word, native_positions=ROPE_NATIVE_POSITIONS):
     """The largest --ctx that the word allows, or None for a word that the engine refuses."""
     if word is None or word in ("", "plain"):
-        return ROPE_NATIVE_POSITIONS
+        return native_positions
     for kind in ("yarn:", "auto:"):
         if word.startswith(kind) and word[len(kind):] in _FACTORS:
-            return ROPE_NATIVE_POSITIONS * _FACTORS[word[len(kind):]]
+            return max(native_positions, ROPE_NATIVE_POSITIONS * _FACTORS[word[len(kind):]])
     return None
 
 
@@ -26,43 +26,44 @@ def rope_context_cap(word):
 ROPE_DEFAULT_LONG = 2 * ROPE_NATIVE_POSITIONS
 
 
-def implied_word(ctx, environ):
+def implied_word(ctx, environ, native_positions=ROPE_NATIVE_POSITIONS):
     """The word that the server gives the engine for --ctx when the environment names none: auto:2 above 262,144
     (YaRN for the requests that need it, plain for the others), else None (today's engine)."""
-    if environ.get(ROPE_ENV) or not ROPE_NATIVE_POSITIONS < ctx <= ROPE_DEFAULT_LONG:
+    if environ.get(ROPE_ENV) or not native_positions < ctx <= ROPE_DEFAULT_LONG:
         return None
     return "auto:2"
 
 
-def context_error(ctx, environ):
+def context_error(ctx, environ, native_positions=ROPE_NATIVE_POSITIONS):
     """Why --ctx does not fit the environment's word (or the word that --ctx implies), or None."""
-    word = environ.get(ROPE_ENV) or implied_word(ctx, environ)
-    cap = rope_context_cap(word)
+    word = environ.get(ROPE_ENV) or implied_word(ctx, environ, native_positions=native_positions)
+    cap = rope_context_cap(word, native_positions=native_positions)
     if cap is None:
         return f"{ROPE_ENV} must be plain, yarn:2, yarn:4, auto:2 or auto:4"
-    if not 1 <= ctx <= ROPE_MAX_POSITIONS:
-        return f"--ctx must be in [1,{ROPE_MAX_POSITIONS}]"
+    max_positions = max(ROPE_MAX_POSITIONS, native_positions)
+    if not 1 <= ctx <= max_positions:
+        return f"--ctx must be in [1,{max_positions}]"
     if ctx > cap:
         need = "auto:2" if ctx <= 2 * ROPE_NATIVE_POSITIONS else "auto:4"
-        return (f"--ctx {ctx} is above the native 262144 positions: it needs {ROPE_ENV}={need} in the environment "
-                f"(YaRN above 262144; requests at or below it stay plain)")
+        return (f"--ctx {ctx} is above the native {native_positions} positions: it needs {ROPE_ENV}={need} in the environment "
+                f"(YaRN above {native_positions}; requests at or below it stay plain)")
     return None
 
 
-def max_room(context, prompt_count):
+def max_room(context, prompt_count, native_positions=ROPE_NATIVE_POSITIONS):
     """--default-max-tokens max: the output room after the prompt. A prompt that fits the native positions gets the
     room up to them, so it stays plain (the same request as on a 262,144 context); a longer prompt gets the room up
     to the context (YaRN)."""
-    if context > ROPE_NATIVE_POSITIONS and prompt_count <= ROPE_NATIVE_POSITIONS:
-        return ROPE_NATIVE_POSITIONS - prompt_count + 1
+    if context > native_positions and prompt_count <= native_positions:
+        return native_positions - prompt_count + 1
     return context - prompt_count + 1
 
 
-def state_dir_error(environ, ctx=0):
+def state_dir_error(environ, ctx=0, native_positions=ROPE_NATIVE_POSITIONS):
     """v1 (review M2): the disk tier does not record the RoPE mode, so a YaRN word
     (yarn:F or auto:F, also the one that --ctx implies) runs without --state-dir. None when the word is plain."""
-    word = environ.get(ROPE_ENV) or implied_word(ctx, environ)
-    if rope_context_cap(word) == ROPE_NATIVE_POSITIONS:
+    word = environ.get(ROPE_ENV) or implied_word(ctx, environ, native_positions=native_positions)
+    if rope_context_cap(word, native_positions=native_positions) == native_positions:
         return None
     return f"{ROPE_ENV}={word} keeps states out of the disk tier: remove --state-dir"
 

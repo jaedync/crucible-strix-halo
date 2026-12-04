@@ -92,6 +92,7 @@ class Host:
     dev: Path = Path("/dev")
     rocm: Path = Path("/opt/rocm")
     etc: Path = Path("/etc")
+    run_dir: Path = Path("/run")
     boot_dirs: tuple = (Path("/boot"), Path("/efi"), Path("/boot/efi"))  # where boot loader files may be (kernelparams reads them)
     home: Path = field(default_factory=Path.home)
     env: Mapping[str, str] = field(default_factory=lambda: dict(os.environ))

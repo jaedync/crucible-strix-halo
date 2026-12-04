@@ -4,12 +4,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <hip/hip_fp16.h>
 
-#include "exl3.h"
+#if !defined(MODULAR_BUILD) || defined(MODULAR_EXL3_TU)
+#include "../gfx1151/common.h"
+#include "kernels/exl3_gemv.h"
 #include "front_order.h"
+#endif
 
 namespace crucible {
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_EXL3_TU)
+void LaunchExl3DenseRows(int K, int count, const uint32_t* tiles, const __half* svh, const int* blocks, int I, int O,
+                         int front_s, __half* dense);
+#else
 // The fp16 rows of `count` 128-column blocks (column block IDs `blocks`) of an EXL3 linear (I inputs, O outputs,
 // tiles in engine order or front order front_s), output Hadamard and svh folded in, as DraftDensePackKernel
 // (runtime/draft_dense.h) for any integer K: dense[(i * 128 + c) * I + input], i the place in `blocks`. With the
@@ -24,7 +32,7 @@ __global__ void __launch_bounds__(256) Exl3DenseRowsKernel(const uint32_t* tiles
   const LaneWindow<K> win(lane);
   const uint32_t* src = tiles + (front_s ? FrontTile(b, a, I / 16, O / 16, front_s) : (size_t)b * (I / 16) + a) * T;
   __half2 p[4];
-  DecodeLane<K, kMulMode>(src[win.d0], src[(win.d0 + 1) % T], src[(win.d0 + 2) % T], win.shift, p);
+  DecodeLane<K, kMulTrue16>(src[win.d0], src[(win.d0 + 1) % T], src[(win.d0 + 2) % T], win.shift, p);
   const int r = 2 * (lane & 3), c = wave * 16 + lane / 4;
   tile[r][c] = __low2half(p[0]);
   tile[r + 1][c] = __high2half(p[0]);
@@ -50,5 +58,17 @@ __global__ void __launch_bounds__(256) Exl3DenseRowsKernel(const uint32_t* tiles
     }
   }
 }
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchExl3DenseRows(int K, int count, const uint32_t* tiles, const __half* svh, const int* blocks, int I, int O,
+                         int front_s, __half* dense) {
+  if (K == 6)
+    Exl3DenseRowsKernel<6><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+  else
+    Exl3DenseRowsKernel<5><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+}
+#endif
 
 }  // namespace crucible

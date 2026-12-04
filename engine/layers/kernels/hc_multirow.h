@@ -25,7 +25,8 @@ __global__ void __launch_bounds__(256) HcRowsDotsShared(
     }
     return;
   }
-  uint4 raw[Outputs][10];
+  constexpr int KSteps = kHidden / 256;
+  uint4 raw[Outputs][KSteps];
   if constexpr (Prefetch) {
 #pragma unroll
     for (int e = 0; e < Outputs; ++e) {
@@ -33,13 +34,13 @@ __global__ void __launch_bounds__(256) HcRowsDotsShared(
       const __half* wp = fn + (size_t)m * kWide + s * kHidden + lane * 8;
       if (m < M) {
 #pragma unroll
-        for (int k = 0; k < 10; ++k) raw[e][k] = LoadNT(wp + k * 256);
+        for (int k = 0; k < KSteps; ++k) raw[e][k] = LoadNT(wp + k * 256);
       }
     }
   }
   float acc[Outputs][R] = {};
 #pragma unroll
-  for (int k = 0; k < 10; ++k) {
+  for (int k = 0; k < KSteps; ++k) {
 #pragma unroll
     for (int r = 0; r < R; ++r)
       activation[r][threadIdx.x] = H[((size_t)r * kStreams + s) * kHidden + k * 256 + threadIdx.x];
@@ -111,12 +112,13 @@ __global__ void __launch_bounds__(256) HcRowsMix(
   __syncthreads();
   const int lane = threadIdx.x & 31, s = lane >> 3, li = lane & 7;
   const int d0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
-  uint4 raw[2][5];
+  constexpr int RSteps = kRank / 64;
+  uint4 raw[2][RSteps];
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
     const __half* w = up + ((size_t)s * kHidden + d0 + e) * kRank + li * 8;
 #pragma unroll
-    for (int k = 0; k < 5; ++k) raw[e][k] = LoadNT(w + k * 64);
+    for (int k = 0; k < RSteps; ++k) raw[e][k] = LoadNT(w + k * 64);
   }
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
@@ -135,7 +137,7 @@ __global__ void __launch_bounds__(256) HcRowsMix(
       float acc[R] = {};
       unsigned ready = li * 8;
 #pragma unroll
-      for (int k = 0; k < 5; ++k) {
+      for (int k = 0; k < RSteps; ++k) {
         const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -157,7 +159,7 @@ __global__ void __launch_bounds__(256) HcRowsMix(
       for (int base = 0; base < R; base += Tile) {
         float acc[Tile] = {};
 #pragma unroll
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < RSteps; ++k) {
           const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
           const int c = k * 64 + li * 8;
 #pragma unroll
@@ -177,7 +179,7 @@ __global__ void __launch_bounds__(256) HcRowsMix(
       for (int r = 0; r < R; ++r) {
         float acc = 0.f;
 #pragma unroll
-        for (int k = 0; k < 5; ++k) {
+        for (int k = 0; k < RSteps; ++k) {
           const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
           const int c = k * 64 + li * 8;
           asm volatile("" ::: "memory");

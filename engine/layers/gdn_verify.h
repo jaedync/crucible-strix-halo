@@ -144,12 +144,14 @@ __device__ __forceinline__ void GdnVerifyUpdate(float (&S)[128], const float* kq
 // 4 no eps in the output norm; 5 no q/k ring write; 6 first replay row skips decay;
 // 7 a/b chains in reverse order; 8 one more ulp on delta of the last row.
 // RB: rows per input batch (all loads of a batch issue together).
-template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs, int MUT = 0, int RB = 2>
+template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs, int MUT = 0, int RB = 2, class StateT = float>
 __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) {
+  static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
+  constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
   const GdnArgs a = GdnRowArgs(args, blockIdx.y);
   PublishWeights(a.ab);
   __shared__ GdnVerifyLds L;
-  const int h = blockIdx.x, kh = h / 3;
+  const int h = blockIdx.x, kh = h / kGdnVPerK;
   const int w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
   const int KR = a.replay + a.R;
   if (w >= kGdnVerifyRowWaves) {
@@ -158,15 +160,30 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
     // Buffer loads and stores (GdnKernel's addresses and cache policy) with one VGPR offset: row i is at
     // soffset (i / 8) * 4096 plus the immediate (i % 8) * 512 (64-bit addresses do not fit beside the state).
     float S[128];
-    const auto state_rs = StreamRsrc(reinterpret_cast<const uint32_t*>(a.state + (size_t)h * 128 * 128), 128 * 128 * 4);
-    const int jo = j * 4;
+    const auto state_rs = StreamRsrc(
+        reinterpret_cast<const uint32_t*>(reinterpret_cast<StateT*>(a.state) + (size_t)h * 128 * 128),
+        128 * 128 * (kBf16State ? 2u : 4u));
+    const int jo = j * (kBf16State ? 16 : 4);
     // B0: the row waves issue their input loads first, so those do not queue behind the 6.3 MB state stream.
     GdnVerifyBarrier();
+    if constexpr (kBf16State) {
+      GdnBf16x8 raw[16];
 #pragma unroll
-    for (int i = 0; i < 128; ++i)
-      S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(state_rs, jo + (i & 7) * 512, (i >> 3) * 4096, CACHE));
-    GdnVerifyBarrier();  // B1: wave sums and raw conv outputs
-    GdnVerifyBarrier();  // B2: k, q, v, decay, beta of every row
+      for (int g = 0; g < 16; ++g) {
+        raw[g] = __builtin_amdgcn_raw_buffer_load_b128(state_rs, jo + (g & 1) * 2048, (g >> 1) * 4096, CACHE);
+      }
+      GdnVerifyBarrier();  // B1: wave sums and raw conv outputs
+#pragma unroll
+      for (int g = 0; g < 16; ++g) UnpackBf16x8(raw[g], S + g * 8);
+      GdnVerifyBarrier();  // B2: k, q, v, decay, beta of every row
+    } else {
+#pragma unroll
+      for (int i = 0; i < 128; ++i) {
+        S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(state_rs, jo + (i & 7) * 512, (i >> 3) * 4096, CACHE));
+      }
+      GdnVerifyBarrier();  // B1: wave sums and raw conv outputs
+      GdnVerifyBarrier();  // B2: k, q, v, decay, beta of every row
+    }
     for (int i = 0; i < KR; ++i) {
       asm volatile("" ::: "memory");
       float decay = L.dec[i][0];
@@ -192,10 +209,30 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
       // commit == 0 with replay > 0 would store the last replay row here, which GdnKernel never does. It cannot happen:
       // RetainedPrefix::Forward rejects commit < 1 (engine/runtime/retained_prefix.h:14) and every GDN launch goes through it.
       if (r == a.commit - 1 + (MUT == 2 ? 1 : 0)) {
+        if constexpr (kBf16State) {
 #pragma unroll
-        for (int ii = 0; ii < 128; ++ii)
-          __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(S[ii]), state_rs, jo + (ii & 7) * 512, (ii >> 3) * 4096,
-                                                STREAM_STORE ? CACHE : 0);
+          for (int g = 0; g < 16; ++g) {
+            __builtin_amdgcn_raw_buffer_store_b128(PackBf16x8Rne(S + g * 8), state_rs, jo + (g & 1) * 2048,
+                                                   (g >> 1) * 4096, STREAM_STORE ? CACHE : 0);
+          }
+        } else {
+#pragma unroll
+          for (int ii = 0; ii < 128; ++ii) {
+            __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(S[ii]), state_rs, jo + (ii & 7) * 512,
+                                                  (ii >> 3) * 4096, STREAM_STORE ? CACHE : 0);
+          }
+        }
+      }
+      if constexpr (kBf16State) {
+        // Match serial R=1 DRAM round-trip quantization after every replay row and every row r < a.R - 1.
+        if (i < KR - 1) {
+#pragma unroll
+          for (int ii = 0; ii < 128; ii += 4) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+            asm volatile("" ::: "memory");
+          }
+        }
       }
     }
     GdnVerifyBarrier();  // B3: y of every row
@@ -226,7 +263,7 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
   __half wa0[KH], wb0[KH], wa1[KH], wb1[KH];
   {
     const __half* pa = a.ab + (size_t)h * kHidden;
-    const __half* pb = a.ab + (size_t)(48 + h) * kHidden;
+    const __half* pb = a.ab + (size_t)(kGdnHeads + h) * kHidden;
 #pragma unroll
     for (int k = 0; k < KH; ++k) {
       wa0[k] = pa[t0 + 256 * k];
@@ -360,7 +397,7 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
     float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
     const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
     hs[chv] = q[chv];
-    if (MUT != 5 && h % 3 == 0) {
+    if (MUT != 5 && h % kGdnVPerK == 0) {
       hs[chq] = q[chq];
       hs[chk] = q[chk];
     }
@@ -375,7 +412,11 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
     for (int e = 0; e < 2; ++e)
       zv[e][m] = a.z[(size_t)min(w + 4 * e, a.R - 1) * kGdnValueWidth + h * 128 + 32 * m + lane];
   }
+#ifdef QWEN4_MODEL_TARGET
+  if (a.suh_out) LinScaleLane(a.suh_out + h * 128, 4 * lane, sv);
+#else
   LinScaleLane(a.suh_out + h * 128, 4 * lane, sv);
+#endif
   GdnVerifyBarrier();  // B3
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
@@ -393,8 +434,6 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
       const float yn = y[m] * rsqrtf(MUT == 4 ? yy / 128.f : yy / 128.f + kEps) * gv[m];
-      // RoundH here, as GdnKernel's RoundH(o): the compiler fuses the product and the fp16 rounding into one
-      // v_fma_mixlo_f16 (one rounding). An fp32 store first rounds twice and changes about 1 in 6000 outputs.
       L.u.out.o[r][32 * m + lane] = RoundH(yn * Sigmoid(zv[e][m]));
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
@@ -403,10 +442,21 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
     float o4[4], v[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o4[i] = L.u.out.o[r][4 * lane + i];
-    LinInLane(o4, sv, v);  // ob = RoundH(RoundH(o) * suh), Wht128
     __half* d = a.xh_out + (size_t)r * kGdnValueWidth + h * 128 + lane * 4;
+#ifdef QWEN4_MODEL_TARGET
+    if (!a.suh_out) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) d[i] = __float2half(o4[i]);
+    } else {
+      LinInLane(o4, sv, v);  // ob = RoundH(RoundH(o) * suh), Wht128
+#pragma unroll
+      for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
+    }
+#else
+    LinInLane(o4, sv, v);  // ob = RoundH(RoundH(o) * suh), Wht128
 #pragma unroll
     for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
+#endif
   }
 }
 
@@ -426,8 +476,15 @@ inline int GdnVerifyMinRows() {
 inline bool GdnVerifyOn(int rows) { return GdnVerifyUses(GdnVerifyMinRows(), rows); }
 
 template <class Args>
-inline void LaunchGdnVerify(const Args& a, unsigned spans, int state_cache, hipStream_t stream = 0) {
+inline void LaunchGdnVerify(const Args& a, unsigned spans, int state_cache, hipStream_t stream = 0,
+                            bool state_bf16 = false) {
   const dim3 grid(kGdnHeads, spans);
+  if (state_bf16) {
+    if (state_cache == 6) GdnVerifyKernel<4, true, Args, 0, 2, uint16_t><<<grid, kGdnVerifyThreads, 0, stream>>>(a);
+    else if (state_cache == 4) GdnVerifyKernel<4, false, Args, 0, 2, uint16_t><<<grid, kGdnVerifyThreads, 0, stream>>>(a);
+    else GdnVerifyKernel<0, false, Args, 0, 2, uint16_t><<<grid, kGdnVerifyThreads, 0, stream>>>(a);
+    return;
+  }
   if (state_cache == 6) GdnVerifyKernel<4, true, Args><<<grid, kGdnVerifyThreads, 0, stream>>>(a);
   else if (state_cache == 4) GdnVerifyKernel<4, false, Args><<<grid, kGdnVerifyThreads, 0, stream>>>(a);
   else GdnVerifyKernel<0, false, Args><<<grid, kGdnVerifyThreads, 0, stream>>>(a);

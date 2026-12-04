@@ -8,11 +8,20 @@
 // +0, and Sigmoid gives the same value for both), so the bits equal PrefillHcMixWideKernel on a zero tlo
 // (tests/hc_mix_hi_gpu_test.hip). A row's result depends only on its own row, so R and the row block do not change it.
 #pragma once
+#include <hip/hip_fp16.h>
 #include "hc_mix_hi.h"
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HC_TU)
 #include "prefill_hc.h"
+#endif
 
 namespace crucible {
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_HC_TU)
+void LaunchPrefillHcMidPack(bool hi,const float* dots,int M,const float* ss,__half* thi,__half* tlo,
+    float* post,int R);
+void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const float* w1,const __half* thi,
+    const __half* tlo,const float* ss,const float* H,float* mixed,int R,__half* xh,int ldh);
+#else
 template<bool FB=false,int RT=kHcMixHiRowTiles>
 __global__ void __launch_bounds__(256) PrefillHcMixHiKernel(const __half* up,const float* w1,
     const __half* thi,const float* ss,const float* H,float* mixed,int R,
@@ -89,7 +98,10 @@ __global__ void __launch_bounds__(256) PrefillHcMixHiKernel(const __half* up,con
 
 // The bulk mid of engine.hip HcRead (R > 8): hi (the switch) writes no tlo (about 10 MB a call at 16,384 rows);
 // thi and post have the trunk bits. Off launches the trunk kernel exactly as before.
-inline void LaunchPrefillHcMidPack(bool hi,const float* dots,int M,const float* ss,__half* thi,__half* tlo,
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillHcMidPack(bool hi,const float* dots,int M,const float* ss,__half* thi,__half* tlo,
     float* post,int R) {
   if (hi) PrefillHcMidPackKernel<false><<<R,256>>>(dots,M,ss,thi,nullptr,post,R);
   else PrefillHcMidPackKernel<<<R,256>>>(dots,M,ss,thi,tlo,post,R);
@@ -97,7 +109,10 @@ inline void LaunchPrefillHcMidPack(bool hi,const float* dots,int M,const float* 
 
 // The bulk mix of engine.hip HcRead (R > 8). upf: the fragment-order up (HcFragUpKernel) or null. hi: the switch
 // (the engine passes hc_mix_hi_); off launches PrefillHcMixWideKernel exactly as before.
-inline void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const float* w1,const __half* thi,
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const float* w1,const __half* thi,
     const __half* tlo,const float* ss,const float* H,float* mixed,int R,__half* xh,int ldh) {
   if (hi) {
     const dim3 grid(kHidden/16,HcMixHiRowBlocks(R));
@@ -109,5 +124,6 @@ inline void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const 
   if (upf) PrefillHcMixWideKernel<true,true><<<dim3(kHidden/16,(R+127)/128),256>>>(upf,w1,thi,tlo,ss,H,mixed,R,xh,ldh);
   else PrefillHcMixWideKernel<true><<<dim3(kHidden/16,(R+127)/128),256>>>(up,w1,thi,tlo,ss,H,mixed,R,xh,ldh);
 }
+#endif
 
 }  // namespace crucible

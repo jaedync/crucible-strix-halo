@@ -2,11 +2,18 @@
 // the CPU reference AblateWriteRef, which this kernel matches bit for bit).
 #pragma once
 
+#include <cstdint>
 #include "ablation.h"
+#if !defined(MODULAR_BUILD) || defined(MODULAR_LAYERS_TU)
 #include "../gfx1151/common.h"
+#endif
 
 namespace crucible {
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_LAYERS_TU)
+void LaunchAblateWrite(int R, const float* y, const float* ab, const float* post, float* H, int ldh,
+                       uint32_t stock = 0);
+#else
 // One block per row: c = dot(y, a) in a fixed order, then the
 // hyper-connection write-back H[s] += post[s] * (y - c * b). The order depends
 // only on the row, never on R, so ablated runs keep row-count exactness.
@@ -58,5 +65,14 @@ __global__ void __launch_bounds__(kAblateThreads) AblateWriteKernel(const float*
     for (int s = 0; s < kStreams; ++s) hr[s * kHidden + d] = __fmaf_rn(g[s], v, hr[s * kHidden + d]);
   }
 }
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchAblateWrite(int R, const float* y, const float* ab, const float* post, float* H, int ldh,
+                       uint32_t stock) {
+  AblateWriteKernel<<<R, kAblateThreads>>>(y, ab, post, H, ldh, stock);
+}
+#endif
 
 }  // namespace crucible

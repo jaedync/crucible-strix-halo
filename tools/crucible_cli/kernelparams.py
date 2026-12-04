@@ -12,13 +12,18 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import machine
+from . import hostcheck, machine
 from .doctor import GTT_PARAMS
 from .files import Sandbox
 
 REQUIRED = GTT_PARAMS.split()   # the 128 GB class; plan() asks for the values of the machine's memory class
 _LOADER_WORDS = ("initrd=", "BOOT_IMAGE=")
-METHODS = {"grub": "GRUB", "systemd-boot": "systemd-boot", "uki": "a unified kernel image"}
+METHODS = {
+    "grub": "GRUB",
+    "systemd-boot": "systemd-boot",
+    "uki": "a unified kernel image",
+    "rpm-ostree": "rpm-ostree (immutable OSTree)",
+}
 _BARE = re.compile(r"[A-Za-z0-9_.=:,/@%+-]*")
 
 
@@ -36,9 +41,17 @@ def _key(word):
 
 
 def missing(cmdline, required=None):
-    """The required tokens (default: the 128 GB class) that the command line does not hold with the right value."""
+    """The required tokens (default: the 128 GB class) that the command line does not hold with the right value.
+    Accepts amdttm.pages_limit=<N> as equivalent to ttm.pages_limit=<N> for AMD DKMS kernels."""
     have = set(cmdline.split())
-    return [t for t in (REQUIRED if required is None else required) if t not in have]
+    out = []
+    for t in (REQUIRED if required is None else required):
+        if t in have:
+            continue
+        if t.startswith("ttm.pages_limit=") and ("amd" + t) in have:
+            continue
+        out.append(t)
+    return out
 
 
 def set_params(line, tokens):
@@ -206,6 +219,9 @@ def plan(host):
     want = missing(cmd, machine.of_host(host).gtt_params.split())
     if not want:
         return None
+    if hostcheck.detect_distro(host).immutable:
+        return Plan(tokens=want, method="rpm-ostree", can_apply=False,
+                    reason="immutable OSTree system: use rpm-ostree kargs instead of editing boot files")
     running = core(cmd.split())
     unreadable = [str(b) for b in host.boot_dirs if Path(b).is_dir() and not os.access(b, os.R_OK | os.X_OK)]
     found = _grub(host, cmd, want) + _sdboot(host, running, want) + _uki(host, running, want)
@@ -237,6 +253,14 @@ def _mode(path):
 def describe(p, host):
     """The lines that setup prints for a plan."""
     out = [f"The kernel command line needs these parameters: {' '.join(p.tokens)}"]
+    if p.method == "rpm-ostree":
+        args = " ".join(f"--append-if-missing={t}" for t in p.tokens)
+        out.append(f"Boot method: {METHODS[p.method]}.")
+        out.append("Run these commands yourself, then restart the machine:")
+        out.append(f"  sudo rpm-ostree kargs {args}")
+        out.append("  systemctl reboot")
+        out.append("Setup does not edit boot files directly on immutable systems and never restarts the machine.")
+        return out
     if p.unreadable:
         out.append("This user cannot read " + ", ".join(p.unreadable) + ", so the boot files there were not checked. "
                    "Run the checks as root or use the lines below.")

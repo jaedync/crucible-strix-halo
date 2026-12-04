@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include "../gfx1151/common.h"
 
 namespace crucible {
@@ -19,7 +20,11 @@ enum NonfiniteSite : unsigned {
   kNfHidden = 8u,        // a hidden row after a layer (Engine::Dump hook)
 };
 
+#ifdef MODULAR_SKIP_SHARED_GLOBALS
+static __device__ unsigned g_nonfinite_sites;
+#else
 __device__ unsigned g_nonfinite_sites;
+#endif
 
 // NaN or +Inf: the values that sampling.h rejects in logits.
 __device__ inline bool NanOrPosInf(float x) { return !(x < INFINITY); }
@@ -28,6 +33,18 @@ __device__ inline bool Nonfinite(float x) { return !(fabsf(x) < INFINITY); }
 
 __device__ inline void FlagNonfinite(unsigned site) { atomicOr(&g_nonfinite_sites, site); }
 
+// Reads and clears this TU's device site word. The caller has synchronized the null stream.
+inline unsigned TakeLocalNonfiniteSites() {
+  unsigned sites = 0;
+  HIP_OK(hipMemcpyFromSymbol(&sites, HIP_SYMBOL(g_nonfinite_sites), sizeof(sites)));
+  if (sites) {
+    const unsigned zero = 0;
+    HIP_OK(hipMemcpyToSymbol(HIP_SYMBOL(g_nonfinite_sites), &zero, sizeof(zero)));
+  }
+  return sites;
+}
+
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 // One block per row: flags kNfHidden when a value of the row is not finite.
 __global__ void __launch_bounds__(256) NonfiniteRowsKernel(const float* __restrict__ H, int ld, int width) {
   const float* row = H + (size_t)blockIdx.x * ld;
@@ -40,14 +57,28 @@ inline void ScanNonfiniteRows(const float* H, int R, int ld, int width) {
   if (R > 0) NonfiniteRowsKernel<<<R, 256>>>(H, ld, width);
 }
 
-// Reads and clears the site word. The caller has synchronized the null stream.
-inline unsigned TakeNonfiniteSites() {
-  unsigned sites = 0;
-  HIP_OK(hipMemcpyFromSymbol(&sites, HIP_SYMBOL(g_nonfinite_sites), sizeof(sites)));
-  if (sites) {
-    const unsigned zero = 0;
-    HIP_OK(hipMemcpyToSymbol(HIP_SYMBOL(g_nonfinite_sites), &zero, sizeof(zero)));
+using NonfiniteTakeHook = unsigned (*)();
+inline std::vector<NonfiniteTakeHook>& ModularNonfiniteHooks() {
+  static std::vector<NonfiniteTakeHook> hooks;
+  return hooks;
+}
+inline void RegisterNonfiniteHook(NonfiniteTakeHook hook) {
+  auto& hooks = ModularNonfiniteHooks();
+  for (NonfiniteTakeHook existing : hooks) {
+    if (existing == hook) return;
   }
+  hooks.push_back(hook);
+}
+
+#ifdef MODULAR_BUILD
+unsigned QsaTakeNonfiniteSites();
+unsigned PrefillMoeTakeNonfiniteSites();
+#endif
+
+// Reads and clears the site word across engine.hip and any registered modular debug TUs.
+inline unsigned TakeNonfiniteSites() {
+  unsigned sites = TakeLocalNonfiniteSites();
+  for (NonfiniteTakeHook hook : ModularNonfiniteHooks()) sites |= hook();
   return sites;
 }
 
@@ -57,6 +88,7 @@ inline void RequireNoNonfiniteSites() {
     throw std::invalid_argument("nonfinite model logits (debug probe sites " + std::to_string(sites) + ")");
   }
 }
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 }  // namespace crucible
 #endif

@@ -5,13 +5,18 @@
 #include "../gfx1151/common.h"
 #include "../exl3/exl3.h"
 #include "cache_storage.h"
-#include "packed_state.h"
+#include "gdn_state_bf16.h"
 #include "nonfinite_probe.h"
-#include "ple_row_codec.h"
+#include "packed_state.h"
+#include "ple_args.h"
 #include "rope_tables.h"
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
+#include "ple_row_codec.h"
+#endif
 
 namespace crucible {
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 // ---- embedding ---------------------------------------------------------------
 
 __global__ void EmbedKernel(const uint16_t* __restrict__ table, const int* __restrict__ tokens,
@@ -25,7 +30,7 @@ __global__ void EmbedKernel(const uint16_t* __restrict__ table, const int* __res
 
 // ---- dense fp16 matvec: y[r][o] = W[o] . x[r] ---------------------------------
 
-// I = 2560: each lane streams 10 x 16 B of its row, all issued up front.
+// I = kHidden: each lane streams (kHidden / 256) x 16 B of its row, all issued up front.
 template <int R>
 __global__ void __launch_bounds__(256) DenseGemvKernel(const __half* __restrict__ W, int O,
                                                        const float* __restrict__ x, int ldx,
@@ -35,20 +40,17 @@ __global__ void __launch_bounds__(256) DenseGemvKernel(const __half* __restrict_
   if (o >= O) return;
   const int lane = threadIdx.x & 31;
   const __half* w = W + (size_t)o * kHidden + lane * 8;
-  uint4 raw[10];
+  constexpr int KSteps = kHidden / 256;
+  static_assert(kHidden % 256 == 0);
+  uint4 raw[KSteps];
 #pragma unroll
-  for (int k = 0; k < 10; ++k) raw[k] = LoadNT(w + k * 256);
+  for (int k = 0; k < KSteps; ++k) raw[k] = LoadNT(w + k * 256);
   float acc[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) acc[r] = 0.f;
   if constexpr (R >= 3) {
-    // rocm10-retune: with 3 rows the scheduler hoisted all 30 activation pairs (240 VGPR) above the math and
-    // spilled (7.2.4 32 B, 10.1 68 B). The activations of step k + D load during the math of step k; the
-    // sched_barrier keeps that order. Same per-lane expression and order, so the results are bitwise equal.
-    // D = 7 (252 VGPR, no scratch): bench/retune/rk.hip, 6 rotated reps, against the old kernel: O 513 0.937 (7.2.4)
-    // and 0.872 (10.1), O 12800 0.993 and 0.998. D 1 to 6 were 0.5 to 4.8% slower at O 12800.
-    constexpr int D = 7;
-    float4 a[10][R], b[10][R];
+    constexpr int D = KSteps > 7 ? 7 : (KSteps - 1);
+    float4 a[KSteps][R], b[KSteps][R];
     auto load_x = [&](int k) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -60,8 +62,8 @@ __global__ void __launch_bounds__(256) DenseGemvKernel(const __half* __restrict_
 #pragma unroll
     for (int k = 0; k < D; ++k) load_x(k);
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-      if (k + D < 10) load_x(k + D);
+    for (int k = 0; k < KSteps; ++k) {
+      if (k + D < KSteps) load_x(k + D);
       // The empty asm makes raw[k] appear here, so its 8 halves unpack in step k, not all at the top.
       asm volatile("" : "+v"(raw[k].x), "+v"(raw[k].y), "+v"(raw[k].z), "+v"(raw[k].w));
       const __half* h = reinterpret_cast<const __half*>(&raw[k]);
@@ -77,7 +79,7 @@ __global__ void __launch_bounds__(256) DenseGemvKernel(const __half* __restrict_
     }
   } else {
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < KSteps; ++k) {
       const __half* h = reinterpret_cast<const __half*>(&raw[k]);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -129,19 +131,16 @@ __global__ void __launch_bounds__(256) HcDotsKernel(const __half* __restrict__ f
     return;
   }
   const __half* wp = fn + (size_t)m * kWide + s * kHidden + lane * 8;
-  uint4 raw[10];
+  constexpr int KSteps = kHidden / 256;
+  uint4 raw[KSteps];
 #pragma unroll
-  for (int k = 0; k < 10; ++k) raw[k] = LoadNT(wp + k * 256);
+  for (int k = 0; k < KSteps; ++k) raw[k] = LoadNT(wp + k * 256);
   float acc[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) acc[r] = 0.f;
   if constexpr (R >= 3) {
-    // rocm10-retune: DenseGemvKernel<3>'s order (the streams of step k + D load during the math of step k; the
-    // empty asm statements keep the unpack and each row's sum in step k). 10.1 had 88 B of scratch here, 7.2.4 256
-    // VGPR. Same per-lane expression and order, so the results are bitwise equal. D = 5 (199 VGPR): M 320 and 324,
-    // 0.958 and 0.947 of the old kernel on 7.2.4, 0.813 and 0.805 on 10.1 (bench/retune/rk.hip, 6 rotated reps).
-    constexpr int D = 5;
-    float4 a[10][R], b[10][R];
+    constexpr int D = KSteps > 5 ? 5 : (KSteps - 1);
+    float4 a[KSteps][R], b[KSteps][R];
     auto load_h = [&](int k) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -153,8 +152,8 @@ __global__ void __launch_bounds__(256) HcDotsKernel(const __half* __restrict__ f
 #pragma unroll
     for (int k = 0; k < D; ++k) load_h(k);
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-      if (k + D < 10) load_h(k + D);
+    for (int k = 0; k < KSteps; ++k) {
+      if (k + D < KSteps) load_h(k + D);
       asm volatile("" : "+v"(raw[k].x), "+v"(raw[k].y), "+v"(raw[k].z), "+v"(raw[k].w));
       const __half* hw = reinterpret_cast<const __half*>(&raw[k]);
       float wf[8];
@@ -170,7 +169,7 @@ __global__ void __launch_bounds__(256) HcDotsKernel(const __half* __restrict__ f
     }
   } else {
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < KSteps; ++k) {
       const __half* hw = reinterpret_cast<const __half*>(&raw[k]);
       float wf[8];
 #pragma unroll
@@ -233,12 +232,14 @@ __global__ void __launch_bounds__(256) HcMixKernel(const __half* __restrict__ up
   const int lane = threadIdx.x & 31;
   const int s = lane >> 3, li = lane & 7;
   const int d0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
-  uint4 raw[2][5];
+  constexpr int RSteps = kRank / 64;
+  static_assert(kRank % 64 == 0);
+  uint4 raw[2][RSteps];
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
     const __half* w = up + ((size_t)s * kHidden + d0 + e) * kRank + li * 8;
 #pragma unroll
-    for (int k = 0; k < 5; ++k) raw[e][k] = LoadNT(w + k * 64);
+    for (int k = 0; k < RSteps; ++k) raw[e][k] = LoadNT(w + k * 64);
   }
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
@@ -247,7 +248,7 @@ __global__ void __launch_bounds__(256) HcMixKernel(const __half* __restrict__ up
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.f;
 #pragma unroll
-    for (int k = 0; k < 5; ++k) {
+    for (int k = 0; k < RSteps; ++k) {
       const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
       const int c = k * 64 + li * 8;
 #pragma unroll
@@ -270,6 +271,8 @@ __global__ void __launch_bounds__(256) HcMixKernel(const __half* __restrict__ up
   }
 }
 
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
+
 // ---- Gated DeltaNet ------------------------------------------------------------
 
 struct GdnArgs {
@@ -290,6 +293,7 @@ struct GdnArgs {
   int replay;             // pending rows of the previous forward to fold in first
   int commit;             // rows of this forward whose state update is certain
   int pack_rows = 0, pack_off = 0;  // prefill: xh_out in the packed GEMM layout
+  const float* ab_delta = nullptr;  // optional [R][96] LoRA delta for in_proj_a (0..47) and in_proj_b (48..95)
 };
 
 // Out-projection input index: row-major [R][6144], or (pack_rows > 0) the
@@ -301,6 +305,7 @@ __host__ __device__ __forceinline__ size_t OutProjIndex(int r, int c, int pack_r
 
 constexpr int kPend = 258;
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 // One block per value head, two threads per state column: thread t owns
 // column j = t % 128, rows [64 hf, 64 hf + 64) with hf = t / 128, so the
 // column half stays in 64 registers without spilling.
@@ -320,23 +325,47 @@ template <class Args> inline constexpr int kGdnPendRows = kMaxRows;
 template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = kPackedRows;
 template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = kPackedRows;
 
-template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs>
+template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs, class StateT = float>
 __global__ void __launch_bounds__(256) GdnKernel(Args args) {
+  static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
+  constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
   constexpr int PEND = kGdnPendRows<Args>;  // pending rows per head in a.pend
   const GdnArgs a = GdnRowArgs(args, blockIdx.y);
   PublishWeights(a.ab);
   __shared__ float qs[128], ks[128], red[8], ob[128], part[2][128];
-  const int h = blockIdx.x, t = threadIdx.x, j = t & 127, hf = t >> 7, kh = h / 3;
-  const int chq = kh * 128 + j, chk = 2048 + kh * 128 + j, chv = 4096 + h * 128 + j;
+  const int h = blockIdx.x, t = threadIdx.x, j = t & 127, hf = t >> 7, kh = h / kGdnVPerK;
+  const int chq = kh * kGdnDim + j, chk = kGdnKeyWidth + kh * kGdnDim + j, chv = 2 * kGdnKeyWidth + h * kGdnDim + j;
   float S[64];
-  float* st = a.state + (size_t)h * 128 * 128 + (size_t)hf * 64 * 128;
-  const auto state_rs = StreamRsrc(
-      reinterpret_cast<const uint32_t*>(a.state + (size_t)h * 128 * 128), 128 * 128 * 4);
+  StateT* const st_head = reinterpret_cast<StateT*>(a.state) + (size_t)h * 128 * 128;
+  StateT* const st = st_head + (size_t)hf * 64 * 128;
+  const auto state_rs =
+      StreamRsrc(reinterpret_cast<const uint32_t*>(st_head), 128 * 128 * (kBf16State ? 2u : 4u));
+  if constexpr (kBf16State) {
+    GdnBf16x8* const st_u4 = reinterpret_cast<GdnBf16x8*>(st_head) + (size_t)hf * 8 * 128;
+    const int hf_s = __builtin_amdgcn_readfirstlane(hf);
+    const int jo = j * 16;
+    GdnBf16x8 raw[8];
 #pragma unroll
-  for (int i = 0; i < 64; ++i) {
-    if constexpr (CACHE == 0) S[i] = st[i * 128 + j];
-    else S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(
-        state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE));
+    for (int g = 0; g < 8; ++g) {
+      if constexpr (CACHE == 0) {
+        raw[g] = st_u4[g * 128 + j];
+      } else {
+        raw[g] = __builtin_amdgcn_raw_buffer_load_b128(state_rs, jo + (g & 1) * 2048,
+                                                       (hf_s * 4 + (g >> 1)) * 4096, CACHE);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < 8; ++g) UnpackBf16x8(raw[g], S + g * 8);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 64; ++i) {
+      if constexpr (CACHE == 0) {
+        S[i] = st[i * 128 + j];
+      } else {
+        S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(
+            state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE));
+      }
+    }
   }
   const float A = -__expf(a.A_log[h]), dtb = a.dt_bias[h];
   const float g = a.gamma[j];
@@ -361,6 +390,16 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
 #pragma unroll
     for (int ii = 0; ii < 64; ++ii) S[ii] += kq[ii] * delta;
     __syncthreads();
+    // Match serial R=1 DRAM round-trip quantization after every replayed row (Gate 3 invariance).
+    // Placed after __syncthreads() so kq/delta are dead and peak VGPR pressure stays unchanged.
+    if constexpr (kBf16State) {
+#pragma unroll
+      for (int ii = 0; ii < 64; ii += 4) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
   }
   for (int r = 0; r < a.R; ++r) {
     const int p = a.pos0 + r;
@@ -383,7 +422,7 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     float pa = 0.f, pb = 0.f;
     const float* xr = a.x + (size_t)r * kHidden;
     const __half* wa = a.ab + (size_t)h * kHidden;
-    const __half* wb = a.ab + (size_t)(48 + h) * kHidden;
+    const __half* wb = a.ab + (size_t)(kGdnHeads + h) * kHidden;
     for (int i = t; i < kHidden; i += 256) {
       pa += __half2float(wa[i]) * xr[i];
       pb += __half2float(wb[i]) * xr[i];
@@ -392,6 +431,10 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     const float sk = BlockSum<256>(hf ? cqk * cqk : 0.f, red);
     pa = BlockSum<256>(pa, red);
     pb = BlockSum<256>(pb, red);
+    if (a.ab_delta) {
+      pa += a.ab_delta[(size_t)r * (2 * kGdnHeads) + h];
+      pb += a.ab_delta[(size_t)r * (2 * kGdnHeads) + kGdnHeads + h];
+    }
     if (hf) ks[j] = cqk * rsqrtf(sk + kEps);
     else qs[j] = cqk * rsqrtf(sq + kEps) * 0.08838834764831845f;  // l2norm, then 1/sqrt(128)
     __syncthreads();
@@ -430,11 +473,30 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     }
     part[hf][j] = y;
     if (r == a.commit - 1) {
+      if constexpr (kBf16State) {
+        GdnBf16x8* const st_u4 = reinterpret_cast<GdnBf16x8*>(st_head) + (size_t)hf * 8 * 128;
+        const int hf_s = __builtin_amdgcn_readfirstlane(hf);
+        const int jo = j * 16;
 #pragma unroll
-      for (int i = 0; i < 64; ++i) {
-        if constexpr (!STREAM_STORE) st[i * 128 + j] = S[i];
-        else __builtin_amdgcn_raw_buffer_store_b32(
-            __float_as_uint(S[i]), state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE);
+        for (int g = 0; g < 8; ++g) {
+          const GdnBf16x8 packed = PackBf16x8Rne(S + g * 8);
+          if constexpr (!STREAM_STORE) {
+            st_u4[g * 128 + j] = packed;
+          } else {
+            __builtin_amdgcn_raw_buffer_store_b128(packed, state_rs, jo + (g & 1) * 2048,
+                                                   (hf_s * 4 + (g >> 1)) * 4096, CACHE);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 64; ++i) {
+          if constexpr (!STREAM_STORE) {
+            st[i * 128 + j] = S[i];
+          } else {
+            __builtin_amdgcn_raw_buffer_store_b32(
+                __float_as_uint(S[i]), state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE);
+          }
+        }
       }
     }
     __syncthreads();
@@ -443,10 +505,23 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     if (hf == 0) {
       const float yn = y * rsqrtf(yy / 128.f + kEps) * g;
       const float o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+#ifdef QWEN4_MODEL_TARGET
+      if (!a.suh_out) {
+        a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
+      } else {
+        ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
+      }
+#else
       ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
+#endif
     }
     __syncthreads();
-    if (t < 32) {
+#ifdef QWEN4_MODEL_TARGET
+    const bool do_wht = a.suh_out && t < 32;
+#else
+    const bool do_wht = t < 32;
+#endif
+    if (do_wht) {
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = ob[t * 4 + i];
@@ -456,6 +531,18 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
       for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
     }
     __syncthreads();
+    // Match serial R=1 DRAM round-trip quantization before the next row (Gates 2 & 3 invariance).
+    // Placed after __syncthreads() at the end of the row when all row temporaries are dead.
+    if constexpr (kBf16State) {
+      if (r < a.R - 1) {
+#pragma unroll
+        for (int i = 0; i < 64; i += 4) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) S[i + e] = RoundBf16Rne(S[i + e]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    }
   }
   // Ring slots of this forward never alias the three slots any block reads.
   if (hf == 0) {
@@ -463,13 +550,15 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
       float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
       const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
       hs[chv] = q[chv];
-      if (h % 3 == 0) {
+      if (h % kGdnVPerK == 0) {
         hs[chq] = q[chq];
         hs[chk] = q[chk];
       }
     }
   }
 }
+
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 // ---- QSA sparse attention -----------------------------------------------------
 
@@ -523,8 +612,8 @@ struct PackedQsaArgs {
   QsaArgs rows[kMaxRows]{};
   int base[kMaxRows]{};
 };
-template <class Args> constexpr bool kPackedQsa = false;
-template <> constexpr bool kPackedQsa<PackedQsaArgs> = true;
+template <class Args> inline constexpr bool kPackedQsa = false;
+template <> inline constexpr bool kPackedQsa<PackedQsaArgs> = true;
 __device__ __forceinline__ QsaArgs QsaSpanArgs(const QsaArgs& a, unsigned) { return a; }
 __device__ __forceinline__ QsaArgs QsaSpanArgs(const PackedQsaArgs& p, unsigned s) { return p.rows[s]; }
 __device__ __forceinline__ int QsaSpanBase(const QsaArgs&, unsigned) { return 0; }
@@ -536,6 +625,7 @@ constexpr int kRopeTableFloats = 64;
 constexpr int kRopeMul = kRotDim / 2;
 static_assert(kRopeMul < kRopeTableFloats);
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 // The plain table on the device, with the expression the kernels used before the table: the same bits.
 __global__ void RopePlainFillKernel(float* table) {
   const int j = threadIdx.x;
@@ -562,6 +652,7 @@ inline const float* PlainRopeTable() {
   }();
   return table;
 }
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 // Split-half partial RoPE over channels 0..63 of x (in LDS), position p, with the table `rope`.
 __device__ __forceinline__ void Rope64(float* x, const float* rope, int p) {
@@ -629,33 +720,33 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
 // cache units only (grid x 9), for the prefill query kernel.
 // Tail (R = 1 decode): unit 32 also runs QsaPoolKernel and,
 // at short context, QsaTopKernel's result, so neither is launched.
-template <class Args = QsaArgs, int U0 = 0, bool Tail = false>
+template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true>
 __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
-  PublishWeights(a.q_norm1);
+  if constexpr (PUBLISH) PublishWeights(a.q_norm1);
   __shared__ float x[256], red[8];
   const int u = blockIdx.x + U0, r = blockIdx.y, j = threadIdx.x, p = a.pos0 + r;
-  if (u < 24) {
+  if (u < kQHeads) {
     float* q = a.q + ((size_t)r * kQHeads + u) * 512;
     x[j] = q[j];
     __syncthreads();
     CNormLds(x, 256, a.q_norm1, red);
     RopeAt(x, a.rope, a.mrope, p);
     q[j] = x[j];
-  } else if (u < 26) {
-    const int g = u - 24;
-    x[j] = a.k[(size_t)r * 512 + g * 256 + j];
+  } else if (u < kQHeads + kKvHeads) {
+    const int g = u - kQHeads;
+    x[j] = a.k[(size_t)r * kQsaKvWidth + g * kHeadDim + j];
     __syncthreads();
     CNormLds(x, 256, a.k_norm1, red);
     RopeAt(x, a.rope, a.mrope, p);
     a.c.k[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(x[j]);
-  } else if (u < 28) {
-    const int g = u - 26;
+  } else if (u < kQHeads + 2 * kKvHeads) {
+    const int g = u - (kQHeads + kKvHeads);
     a.c.v[((size_t)p * kKvHeads + g) * kHeadDim + j] =
-        __float2half(a.v[(size_t)r * 512 + g * 256 + j]);
-  } else if (u < 32) {
-    float* iq = a.idx + (size_t)r * kQsaIdxWidth + (u - 28) * kIdxDim;
+        __float2half(a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j]);
+  } else if (u < kQHeads + 2 * kKvHeads + kIdxHeads) {
+    float* iq = a.idx + (size_t)r * kQsaIdxWidth + (u - (kQHeads + 2 * kKvHeads)) * kIdxDim;
     if (j < kIdxDim) x[j] = iq[j];
     __syncthreads();
     CNormLds(x, kIdxDim, a.iq_norm1, red);
@@ -663,11 +754,11 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     if (j < kIdxDim) iq[j] = x[j];
   } else if constexpr (Tail) {
     // QsaRawUsesChunk is false at R = 1 (kQsaRawDecodeRows), so the raw key always goes to the cache.
-    const float own = j < kIdxDim ? a.idx[512 + j] : 0.f;
+    const float own = j < kIdxDim ? a.idx[kIdxHeads * kIdxDim + j] : 0.f;
     if (j < kIdxDim) a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = own;
     QsaPoolTail<1>(a, own, x, red);
   } else if (j < kIdxDim && !QsaRawUsesChunk(a.c.raw_slots, a.R)) {
-    a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = a.idx[(size_t)r * kQsaIdxWidth + 512 + j];
+    a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = a.idx[(size_t)r * kQsaIdxWidth + kIdxHeads * kIdxDim + j];
   }
 }
 
@@ -678,6 +769,9 @@ __device__ __forceinline__ float QsaRawValue(const QsaArgs& a, int position, int
 }
 
 // Bulk preparation must not overwrite the old tail before every pool reads it.
+#if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
+void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr);
+#else
 __global__ void QsaRetainRawKernel(QsaArgs a) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int keep = min(a.R, a.c.raw_slots);
@@ -686,10 +780,14 @@ __global__ void QsaRetainRawKernel(QsaArgs a) {
   a.c.ik_raw[QsaRawOffset(a.c.raw_slots, a.pos0 + row, dimension)] =
       a.idx[(size_t)row * kQsaIdxWidth + 512 + dimension];
 }
-inline void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr) {
   if (QsaRawUsesChunk(a.c.raw_slots, a.R))
     QsaRetainRawKernel<<<(a.c.raw_slots * kIdxDim + 255) / 256, 256, 0, stream>>>(a);
 }
+#endif
 
 // Pools every 4-token block completed by this forward's rows. One block.
 template <class Args = QsaArgs>
@@ -748,12 +846,13 @@ struct ExpertPtrs {
   int K[3];
 };
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 // Routes each row: top-10 of 512 router logits (logit desc, id asc) by
 // direct ranking (each thread counts the logits that beat its own), then
 // softmax over the selection. Slot kTopK of wts is the shared-expert gate.
-__global__ void __launch_bounds__(512) MoeRouteKernel(const float* __restrict__ logits,
-                                                      int* __restrict__ sel,
-                                                      float* __restrict__ wts) {
+__global__ void __launch_bounds__(kExperts) MoeRouteKernel(const float* __restrict__ logits,
+                                                           int* __restrict__ sel,
+                                                           float* __restrict__ wts) {
   __shared__ float lv[kExperts];
   __shared__ float sl[kTopK];
   const int r = blockIdx.x, e = threadIdx.x;
@@ -787,13 +886,13 @@ __global__ void __launch_bounds__(512) MoeRouteKernel(const float* __restrict__ 
 // The row codec (ple_row_codec.h) packs symbols LSB-first, unlike the linear tile codec.
 // Packed: table holds the gathered rows in [R][16] order (CRUCIBLE_PLE_HOST).
 template <int K, bool Packed = false>
-__global__ void __launch_bounds__(160) PleGatherKernel(const uint16_t* __restrict__ table,
-                                                       const int64_t* __restrict__ rows,
-                                                       const __half* __restrict__ head_bias,
-                                                       float* __restrict__ out) {
+__global__ void __launch_bounds__(kPleRowDim) PleGatherKernel(const uint16_t* __restrict__ table,
+                                                              const int64_t* __restrict__ rows,
+                                                              const __half* __restrict__ head_bias,
+                                                              float* __restrict__ out) {
   const int hd = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
-  constexpr int Words = 10 * K;
-  const size_t index = Packed ? (size_t)r * 16 + hd : (size_t)rows[r * 16 + hd];
+  constexpr int Words = (kPleRowDim / 16) * K;
+  const size_t index = Packed ? (size_t)r * kPleHeads + hd : (size_t)rows[r * kPleHeads + hd];
   const uint16_t* row = table + index * (Words + 1);
   const uint32_t state = PleRowState<K>(row, i);
   const uint32_t p = state * kMul1;
@@ -801,8 +900,8 @@ __global__ void __launch_bounds__(160) PleGatherKernel(const uint16_t* __restric
   const __half hv = __hfma(__ushort_as_half((unsigned short)(0x6400 + bs)), __ushort_as_half(0x1eee),
                            __ushort_as_half(0xc931));
   const float scale = __half2float(__ushort_as_half(row[0]));
-  out[(size_t)r * kHidden + hd * 160 + i] =
-      RoundH(__half2float(hv) * scale + __half2float(head_bias[hd * 160 + i]));
+  out[(size_t)r * kHidden + hd * kPleRowDim + i] =
+      RoundH(__half2float(hv) * scale + __half2float(head_bias[hd * kPleRowDim + i]));
 }
 
 // CRUCIBLE_PLE_BF16: table holds the gathered BF16 rows of the original weights in [R][16] order.
@@ -816,26 +915,19 @@ __global__ void __launch_bounds__(kPleRowDim) PleBf16GatherKernel(const uint16_t
   out[(size_t)r * kHidden + hd * kPleRowDim + i] = RoundH(__uint_as_float(bits));
 }
 
-struct PleArgs {
-  const float* kv;        // [R][12800]: key 10240 | value 2560
-  const float* norm_key1, *norm_query1, *norm_conv1;  // (1 + w), [10240]
-  const float* conv;      // [10240][4]
-  float* ring;            // [16][10240] normalized gated values, slot = pos & 15
-  float* H;
-  int pos0, R;
-  int ldh = kWide;
-};
+// PleArgs is defined in ple_args.h.
 
-// One block per stream; each thread owns 5 channels for every row in order, so
+// One block per stream; each thread owns (kHidden / 512) channels for every row in order, so
 // the dilated conv history needs no cross-block synchronization.
 __global__ void __launch_bounds__(512) PleMixKernel(PleArgs a) {
   __shared__ float red[16];
   const int s = blockIdx.x, j = threadIdx.x;
-  constexpr int C = 5;
+  constexpr int C = kHidden / 512;
+  static_assert(kHidden % 512 == 0);
   for (int r = 0; r < a.R; ++r) {
     const int p = a.pos0 + r;
-    const float* key = a.kv + (size_t)r * 12800 + s * kHidden;
-    const float* val = a.kv + (size_t)r * 12800 + kWide;
+    const float* key = a.kv + (size_t)r * kPleKvWidth + s * kHidden;
+    const float* val = a.kv + (size_t)r * kPleKvWidth + kWide;
     float* hs = a.H + (size_t)r * a.ldh + s * kHidden;
     float kk[C], qq[C];
     float sk = 0.f, sq = 0.f;
@@ -856,7 +948,7 @@ __global__ void __launch_bounds__(512) PleMixKernel(PleArgs a) {
       const int ch = s * kHidden + j + c * 512;
       dot += (kk[c] * ik * a.norm_key1[ch]) * (qq[c] * iqn * a.norm_query1[ch]);
     }
-    dot = BlockSum<512>(dot, red) * 0.019764235376052372f;  // 1/sqrt(2560)
+    dot = BlockSum<512>(dot, red) * kInvSqrtHidden;
     const float sg = dot > 0.f ? 1.f : (dot < 0.f ? -1.f : 0.f);
     const float gate = Sigmoid(sg * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
     float gv[C], sn = 0.f;
@@ -891,11 +983,11 @@ __global__ void __launch_bounds__(512) PleMixKernel(PleArgs a) {
 __global__ void __launch_bounds__(512) PleMixSpanKernel(PleArgs a, float* side) {
   __shared__ float red[16];
   const int s = blockIdx.x, j = threadIdx.x;
-  constexpr int C = 5;
+  constexpr int C = kHidden / 512;
   for (int r = 0; r < a.R; ++r) {
     const int p = a.pos0 + r;
-    const float* key = a.kv + (size_t)r * 12800 + s * kHidden;
-    const float* val = a.kv + (size_t)r * 12800 + kWide;
+    const float* key = a.kv + (size_t)r * kPleKvWidth + s * kHidden;
+    const float* val = a.kv + (size_t)r * kPleKvWidth + kWide;
     float* hs = a.H + (size_t)r * a.ldh + s * kHidden;
     float kk[C], qq[C];
     float sk = 0.f, sq = 0.f;
@@ -916,7 +1008,7 @@ __global__ void __launch_bounds__(512) PleMixSpanKernel(PleArgs a, float* side) 
       const int ch = s * kHidden + j + c * 512;
       dot += (kk[c] * ik * a.norm_key1[ch]) * (qq[c] * iqn * a.norm_query1[ch]);
     }
-    dot = BlockSum<512>(dot, red) * 0.019764235376052372f;  // 1/sqrt(2560)
+    dot = BlockSum<512>(dot, red) * kInvSqrtHidden;
     const float sg = dot > 0.f ? 1.f : (dot < 0.f ? -1.f : 0.f);
     const float gate = Sigmoid(sg * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
     float gv[C], sn = 0.f;
@@ -1072,5 +1164,6 @@ __global__ void __launch_bounds__(1024) ArgmaxKernel(const float* __restrict__ l
     out[r] = row_bad ? kNonfiniteId : i0;
   }
 }
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 }  // namespace crucible

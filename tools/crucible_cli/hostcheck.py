@@ -22,18 +22,90 @@ The rule, in order:
 4. Else pass, code "ok".
 """
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import machine, packs
 
 STATUSES = ("pass", "warn", "fail")
 CODES = ("ok", "no-gtt", "pack", "gtt-low")
 GB = 1_000_000_000
+MIN_MAX_MAP_COUNT = 524288
+RECOMMENDED_MAX_MAP_COUNT = 1048576
+
+_IMMUTABLE_VARIANTS = frozenset({
+    "bazzite", "silverblue", "kinoite", "sericea", "onyx", "sway-atomic", "budgie-atomic", "iot",
+})
 
 NO_GTT = "no amdgpu memory value found in /sys/class/drm"
 NO_GTT_CONTAINER = NO_GTT + ". The engine checks the free memory at start."
 WHY = "The GPU of Strix Halo uses the system memory, and Linux lets it use only part of it by default. "
 FULL_NEED = "The 4.05 pack with 4 long sessions needs about 133 GB."
 ON_CMDLINE = " The two parameters are on the command line already: restart if you changed them just now."
+
+
+@dataclass(frozen=True)
+class Distro:
+    id: str           # arch | ubuntu | debian | fedora | bazzite | ostree | linux
+    name: str
+    version_id: str = ""
+    immutable: bool = False
+
+
+GENERIC_LINUX = Distro("linux", "Linux", "", False)
+
+
+def _strip_quotes(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1]
+    return value
+
+
+def parse_os_release(text, ostree_booted=False):
+    """Parse /etc/os-release text into a Distro. Pure and injectable for unit tests."""
+    kv = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        kv[key.strip()] = _strip_quotes(val)
+    raw_id = kv.get("ID", "").lower()
+    id_like = set(kv.get("ID_LIKE", "").lower().split())
+    variant = kv.get("VARIANT_ID", "").lower()
+    name = kv.get("PRETTY_NAME") or kv.get("NAME") or "Linux"
+    ver = kv.get("VERSION_ID", "")
+    is_bazzite = raw_id == "bazzite" or "bazzite" in variant or "bazzite" in name.lower()
+    is_ostree = bool(ostree_booted) or variant in _IMMUTABLE_VARIANTS
+    if is_bazzite:
+        return Distro("bazzite", name if name != "Linux" else "Bazzite", ver, True)
+    if is_ostree:
+        return Distro("ostree", name if name != "Linux" else "Fedora Atomic", ver, True)
+    if raw_id == "arch" or "arch" in id_like:
+        return Distro("arch", name if name != "Linux" else "Arch Linux", ver, False)
+    if raw_id == "ubuntu" or "ubuntu" in id_like:
+        return Distro("ubuntu", name if name != "Linux" else "Ubuntu", ver, False)
+    if raw_id == "debian" or "debian" in id_like:
+        return Distro("debian", name if name != "Linux" else "Debian", ver, False)
+    if raw_id == "fedora" or "fedora" in id_like:
+        return Distro("fedora", name if name != "Linux" else "Fedora", ver, False)
+    return Distro("linux", name, ver, False)
+
+
+def detect_distro(host):
+    """Detect the Linux distribution from host.etc/os-release and host.run_dir/ostree-booted."""
+    etc = Path(getattr(host, "etc", Path("/etc")))
+    run_dir = Path(getattr(host, "run_dir", Path("/run")))
+    ostree = (run_dir / "ostree-booted").exists()
+    candidates = [etc / "os-release"]
+    if etc == Path("/etc"):
+        candidates.append(Path("/usr/lib/os-release"))
+    for path in candidates:
+        try:
+            return parse_os_release(path.read_text(errors="replace"), ostree_booted=ostree)
+        except OSError:
+            continue
+    return Distro("ostree", "Linux (OSTree)", "", True) if ostree else GENERIC_LINUX
 
 
 @dataclass(frozen=True)

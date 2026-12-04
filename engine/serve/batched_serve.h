@@ -1545,10 +1545,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // (G6d) runs the same Propose and Accept around one shared pass, so both apply the same policy.
   std::vector<int> Solo(State& s, int last, size_t remaining, uint64_t next) {
     const auto input = Propose(s, last, remaining, next, s.spec);
-    // A span past kMaxRows rows (CRUCIBLE_SPEC_SPAN) runs as one lone span of a verify pass.
-    const auto greedy = input.size() > size_t(kMaxRows)
-        ? engine_.ForwardVerifySpans({crucible::VerifySpan{s.slot, input, s.replay, 1}})
-        : engine_.Forward(input.data(), int(input.size()), s.replay, 1);
+    // Keep single-stream verify spans (R = 1..SpanRows()) on the fast Engine::Forward path (A2-F4).
+    engine_.SelectStream(s.slot);
+    const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1);
     auto output = Accept(s, 0, greedy);
     if (s.resumed && s.proposal.consumed) {
       ++s.resumed_steps;
@@ -2040,6 +2039,8 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
     }
   }
   crucible::BatchSession<Engine> session(engine, streams, cache_budget, short_streams, short_ctx);
+  // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
+  session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxRows, true});
   engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
   std::unique_ptr<BatchPrefixCache> cache;
   if (cache_budget) {
@@ -2110,11 +2111,14 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
   // "state_disk": the engine takes stage commands (the server sends them only then).
   // the line limit follows the largest slot context (serve_line.h); the server reads it from "line_bytes".
   crucible::ServeLineReader reader(0, crucible::ServeLineBytes(context));
+  const std::string loop_ready = engine.LoopRequests()
+      ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses())) : "";
   std::printf("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-              "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s}\n", context, streams,
+              "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s}\n", context, streams,
               engine.PrefillRows(), contexts.c_str(), reader.Limit(), crucible::ReadyModelJson().c_str(),
               disk ? ",\"state_disk\":true,\"stage_job\":true" : "", engine.AblateRequests() ? ",\"ablate_request\":1" : "",
-              crucible::BatchReadyConstraintField().c_str(), fit_json.empty() ? "" : (",\"fit\":" + fit_json).c_str());
+              loop_ready.c_str(), crucible::BatchReadyConstraintField().c_str(),
+              fit_json.empty() ? "" : (",\"fit\":" + fit_json).c_str());
   std::fflush(stdout);
   std::string line;
   bool oversized;

@@ -1,6 +1,7 @@
 // Exact fp32 indexer and split-K sparse attention for long-context decoding.
 #pragma once
 #include "ops.h"
+#include "qsa_top_plan.h"
 
 namespace crucible {
 
@@ -103,7 +104,13 @@ __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
   }
 }
 
-inline void LaunchQsaScore(QsaArgs a, hipStream_t stream = nullptr) {
+#if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
+void LaunchQsaScore(QsaArgs a, hipStream_t stream = nullptr);
+#else
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaScore(QsaArgs a, hipStream_t stream = nullptr) {
   const int nb = (a.pos0+a.R)/4, grid = (nb+255)/256;
   switch (a.R) {
     case 1: QsaScoreRowsKernel<1><<<grid,256,0,stream>>>(a); break;
@@ -117,6 +124,7 @@ inline void LaunchQsaScore(QsaArgs a, hipStream_t stream = nullptr) {
     default: QsaScoreKernel<<<dim3(grid,a.R),256,0,stream>>>(a);
   }
 }
+#endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 
 // Small groups of waves share histograms to bound contention.
 template<int HistWaves, int Threads = 1024>
@@ -231,10 +239,7 @@ __global__ void __launch_bounds__(1024) QsaTopKernel(Args args) {
   if (threadIdx.x == 0) a.nsel[r] = kSelBlocks;
 }
 
-constexpr int kQsaTopMaxBlocks = 262144/4, kQsaTopTile = 4096;
-constexpr int kQsaCandidates = kQsaTopMaxBlocks/kQsaTopTile*kSelBlocks;
-static_assert(kQsaTopTile >= kSelBlocks && kQsaTopMaxBlocks%kQsaTopTile == 0);
-constexpr size_t QsaSelectScratchFloats(int rows) { return (size_t)rows*kQsaCandidates*2; }
+static_assert(kQsaTopSelBlocks == kSelBlocks);
 
 // A value outside a tile's top-512 cannot enter the global top-512. Tile
 // outputs stay in ID order, so their concatenation preserves the tie rule.
@@ -375,7 +380,118 @@ __global__ void __launch_bounds__(Threads) QsaTopRegKernel(QsaArgs a) {
   if (j == 0) a.nsel[r] = kSelBlocks;
 }
 
-inline void LaunchQsaTop(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr) {
+// Chunked tiled top-512 for contexts above kQsaTopMaxBlocks (512K, 1M and beyond).
+// Each chunk processes up to 16 tiles (chunk 0) or 15 tiles (later chunks, with slot 0 holding
+// the carried top-512) of `Tile` blocks (8192 blocks = 32 KB LDS + 16 KB hist <= 64 KB).
+// Every score is read from DRAM once; tile and merge outputs stay in ascending ID order.
+template <int Tile = kQsaTopLongTile, int Threads = 1024>
+__global__ void __launch_bounds__(Threads) QsaTopChunkTileKernel(
+    QsaArgs a, float* scores, int* ids, int start, int slot_offset) {
+  constexpr int Hist = Threads / 32 < 16 ? Threads / 32 : 16;
+  __shared__ float cached[Tile];
+  __shared__ unsigned hist[Hist][256], prefix_gt[32], prefix_eq[32], threshold, remaining;
+  const int r = blockIdx.y, part = blockIdx.x, j = threadIdx.x;
+  const int nb = (a.pos0 + r + 1) / 4;
+  if (nb <= kSelBlocks) return;
+  const int base = start + part * Tile;
+  const int count = min(Tile, max(0, nb - base));
+  if (count <= 0) return;
+  const size_t dst = (size_t)r * kQsaCandidates + (size_t)(slot_offset + part) * kSelBlocks;
+  const float* source = a.scores + (size_t)r * a.sstride + base;
+  int* selected = ids + dst;
+  float* selected_scores = scores + dst;
+  if (count <= kSelBlocks) {
+    if (j < count) { selected[j] = base + j; selected_scores[j] = source[j]; }
+    return;
+  }
+  for (int i = j; i < count; i += Threads) cached[i] = source[i];
+  if (j == 0) { threshold = 0; remaining = kSelBlocks; }
+  __syncthreads();
+  unsigned mask = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    QsaRadixPass<Hist, Threads>(cached, count, shift, mask, hist, prefix_gt, threshold, remaining);
+    mask |= 255u << shift;
+  }
+  QsaEmitSelected<Threads>(cached, count, threshold, selected, prefix_gt, prefix_eq, nullptr, base, selected_scores);
+}
+
+template <bool Final, int Tile = kQsaTopLongTile, int Threads = 1024>
+__global__ void __launch_bounds__(Threads) QsaTopChunkMergeKernel(
+    QsaArgs a, float* scores, int* ids, int start, int chunk_end, int slot_offset) {
+  constexpr int Hist = Threads / 32 < 16 ? Threads / 32 : 16;
+  static_assert(Hist >= 4 && kSelBlocks <= 512);
+  __shared__ float cached[kQsaCandidates];
+  __shared__ union {
+    unsigned hist[Hist][256];
+    struct { int ids[kSelBlocks]; float scores[kSelBlocks]; } tmp;
+  } shared;
+  __shared__ unsigned prefix_gt[32], prefix_eq[32], threshold, remaining;
+  const int r = blockIdx.x, j = threadIdx.x;
+  const int nb = (a.pos0 + r + 1) / 4;
+  if (nb <= kSelBlocks) { if (Final && j == 0) a.nsel[r] = -1; return; }
+  const int count = QsaTopMergeCount(nb, start, chunk_end, slot_offset, Tile);
+  const size_t row = (size_t)r * kQsaCandidates;
+  if (count <= kSelBlocks) {
+    if constexpr (Final) {
+      if (j < count) a.sel[r * kSelBlocks + j] = ids[row + j];
+      if (j == 0) a.nsel[r] = kSelBlocks;
+    }
+    return;
+  }
+  for (int i = j; i < count; i += Threads) cached[i] = scores[row + i];
+  if (j == 0) { threshold = 0; remaining = kSelBlocks; }
+  __syncthreads();
+  unsigned mask = 0;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    QsaRadixPass<Hist, Threads>(cached, count, shift, mask, shared.hist, prefix_gt, threshold, remaining);
+    mask |= 255u << shift;
+  }
+  if constexpr (Final) {
+    QsaEmitSelected<Threads>(cached, count, threshold, a.sel + r * kSelBlocks, prefix_gt, prefix_eq,
+                             ids + row, 0, nullptr);
+    if (j == 0) a.nsel[r] = kSelBlocks;
+  } else {
+    // Stage the 512 winning candidates in dead histogram LDS before writing back to slot 0 in place.
+    QsaEmitSelected<Threads>(cached, count, threshold, shared.tmp.ids, prefix_gt, prefix_eq,
+                             ids + row, 0, shared.tmp.scores);
+    __syncthreads();
+    if (j < kSelBlocks) {
+      ids[row + j] = shared.tmp.ids[j];
+      scores[row + j] = shared.tmp.scores[j];
+    }
+  }
+}
+
+#if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
+void LaunchQsaTopTiledLong(QsaArgs a, int nb, float* scratch, hipStream_t stream = nullptr);
+void LaunchQsaTop(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr);
+void LaunchQsaSelect(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr);
+#else
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaTopTiledLong(QsaArgs a, int nb, float* scratch, hipStream_t stream = nullptr) {
+  int* ids = reinterpret_cast<int*>(scratch + (size_t)a.R * kQsaCandidates);
+  int start = 0;
+  while (start < nb) {
+    const QsaTopChunk c = QsaTopNextChunk(nb, start);
+    QsaTopChunkTileKernel<kQsaTopLongTile><<<dim3(c.ntiles, a.R), 1024, 0, stream>>>(
+        a, scratch, ids, c.start, c.slot_offset);
+    if (c.final_chunk) {
+      QsaTopChunkMergeKernel<true, kQsaTopLongTile><<<a.R, 1024, 0, stream>>>(
+          a, scratch, ids, c.start, c.end, c.slot_offset);
+    } else {
+      QsaTopChunkMergeKernel<false, kQsaTopLongTile><<<a.R, 1024, 0, stream>>>(
+          a, scratch, ids, c.start, c.end, c.slot_offset);
+    }
+    start = c.end;
+  }
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaTop(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr) {
   const int nb = (a.pos0+a.R)/4;
   if (nb > kSelBlocks && nb <= kQsaCandidates) {
     QsaTopPassKernel<0><<<a.R,1024,0,stream>>>(a,nullptr,nullptr);
@@ -387,15 +503,21 @@ inline void LaunchQsaTop(QsaArgs a, float* scratch = nullptr, hipStream_t stream
     int* ids = reinterpret_cast<int*>(scratch+(size_t)a.R*kQsaCandidates);
     QsaTopPassKernel<1><<<dim3((nb+kQsaTopTile-1)/kQsaTopTile,a.R),1024,0,stream>>>(a,scratch,ids);
     QsaTopPassKernel<2><<<a.R,1024,0,stream>>>(a,scratch,ids);
+  } else if (QsaTopUsesTiledLong(nb, scratch != nullptr)) {
+    LaunchQsaTopTiledLong(a,nb,scratch,stream);
   } else QsaTopKernel<<<a.R,1024,0,stream>>>(a);
 }
 
 // scratch: QsaSelectScratchFloats(a.R) floats, needed when (pos0+R)/4 > kQsaCandidates.
-inline void LaunchQsaSelect(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaSelect(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr) {
   const int nb = (a.pos0+a.R)/4;
   if (nb > kSelBlocks) LaunchQsaScore(a,stream);
   LaunchQsaTop(a,scratch,stream);
 }
+#endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 
 #ifndef CRUCIBLE_QSA_SPLITS
 #define CRUCIBLE_QSA_SPLITS 32
@@ -404,7 +526,7 @@ constexpr int kQsaSplits = CRUCIBLE_QSA_SPLITS;
 static_assert(kQsaSplits == 16 || kQsaSplits == 32 || kQsaSplits == 64);
 constexpr int kQsaSplitTokens = 2048/kQsaSplits;
 constexpr int kQsaPart = 258;  // max, denominator, 256 weighted values
-constexpr size_t QsaScratchFloats(int rows) { return (size_t)rows*24*kQsaSplits*kQsaPart; }
+constexpr size_t QsaScratchFloats(int rows) { return (size_t)rows * kQHeads * kQsaSplits * kQsaPart; }
 static_assert(QsaScratchFloats(1) >= QsaSelectScratchFloats(1));
 
 __device__ __forceinline__ int QsaPosition(QsaArgs a, int r, int t, int ns, int nb) {
@@ -416,21 +538,22 @@ __device__ __forceinline__ int QsaPosition(QsaArgs a, int r, int t, int ns, int 
 // Split `split` of KV group g for row r; partial is the row span's base.
 __device__ __forceinline__ void QsaGqaSplitBody(const QsaArgs& a, float* partial, int g, int r, int split,
                                                 uint4 (&keys)[16][32], uint4 (&values)[16][32]) {
-  const int lane = threadIdx.x&31, h = g*12+threadIdx.x/32;
+  constexpr int kGqaThreads = kQsaGqa * 32;
+  const int lane = threadIdx.x&31, h = g*kQsaGqa+threadIdx.x/32;
   const int ns = a.nsel[r], nb = (a.pos0+r+1)/4;
   const int n = ns < 0 ? a.pos0+r+1 : ns*4+(a.pos0+r+1)%4;
   const int begin = split*kQsaSplitTokens;
   const int end = split == kQsaSplits-1 ? n : min(begin+kQsaSplitTokens,n);
-  const float* q = a.q+((size_t)r*24+h)*512;
+  const float* q = a.q+((size_t)r*kQHeads+h)*512;
   float qr[8], acc[8] = {};
 #pragma unroll
   for (int i = 0; i < 8; ++i) qr[i] = q[lane*8+i];
   float m = -INFINITY, l = 0;
   for (int tile = begin; tile < end; tile += 16) {
     const int count = min(16,end-tile);
-    for (int i = threadIdx.x; i < count*32; i += 384) {
+    for (int i = threadIdx.x; i < count*32; i += kGqaThreads) {
       const int p = QsaPosition(a,r,tile+i/32,ns,nb);
-      const size_t off = ((size_t)p*2+g)*256+(i%32)*8;
+      const size_t off = ((size_t)p*kKvHeads+g)*256+(i%32)*8;
       keys[i/32][i%32] = *reinterpret_cast<const uint4*>(a.c.k+off);
       values[i/32][i%32] = *reinterpret_cast<const uint4*>(a.c.v+off);
     }
@@ -450,18 +573,18 @@ __device__ __forceinline__ void QsaGqaSplitBody(const QsaArgs& a, float* partial
     }
     __syncthreads();
   }
-  float* dst = partial+(((size_t)r*24+h)*kQsaSplits+split)*kQsaPart;
+  float* dst = partial+(((size_t)r*kQHeads+h)*kQsaSplits+split)*kQsaPart;
   if (lane == 0) { dst[0] = m; dst[1] = l; }
 #pragma unroll
   for (int i = 0; i < 8; ++i) dst[2+lane*8+i] = acc[i];
 }
 
 template <class Args = QsaArgs>
-__global__ void __launch_bounds__(384) QsaGqaSplitKernel(Args args, float* partial) {
+__global__ void __launch_bounds__(kQsaGqa * 32) QsaGqaSplitKernel(Args args, float* partial) {
   const unsigned span = blockIdx.z/kQsaSplits;
   const QsaArgs a = QsaSpanArgs(args, span);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
-  partial += (size_t)QsaSpanBase(args, span)*24*kQsaSplits*kQsaPart;
+  partial += (size_t)QsaSpanBase(args, span)*kQHeads*kQsaSplits*kQsaPart;
   __shared__ uint4 keys[16][32], values[16][32];
   QsaGqaSplitBody(a, partial, blockIdx.x, blockIdx.y, blockIdx.z%kQsaSplits, keys, values);
 }
@@ -471,7 +594,7 @@ __global__ void __launch_bounds__(384) QsaGqaSplitKernel(Args args, float* parti
 __device__ __forceinline__ void QsaMergeBody(const QsaArgs& a, const float* partial, int h, int r, float* ob) {
   const int d = threadIdx.x;
   if (d < 256) {
-    const float* src = partial+((size_t)r*24+h)*kQsaSplits*kQsaPart;
+    const float* src = partial+((size_t)r*kQHeads+h)*kQsaSplits*kQsaPart;
     float m = -INFINITY;
     for (int s = 0; s < kQsaSplits; ++s) m = fmaxf(m,src[s*kQsaPart]);
     float l = 0, o = 0;
@@ -482,13 +605,25 @@ __device__ __forceinline__ void QsaMergeBody(const QsaArgs& a, const float* part
       l += p[1]*f; o += p[2+d]*f;
     }
     o /= l;
-    if (a.context) a.context[((size_t)r*24+h)*256+d] = o;
-    const float* q = a.q+((size_t)r*24+h)*512;
+    if (a.context) a.context[((size_t)r*kQHeads+h)*256+d] = o;
+    const float* q = a.q+((size_t)r*kQHeads+h)*512;
     o *= Sigmoid(q[256+d]);
+#ifdef QWEN4_MODEL_TARGET
+    if (!a.suh_o) {
+      a.xh_o[(size_t)r*kQsaOutWidth+h*256+d] = __float2half(o);
+    } else {
+      ob[d] = RoundH(RoundH(o)*__half2float(a.suh_o[h*256+d]));
+    }
+#else
     ob[d] = RoundH(RoundH(o)*__half2float(a.suh_o[h*256+d]));
+#endif
   }
   __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+  if (a.suh_o && d < 64) {
+#else
   if (d < 64) {
+#endif
     const int half = d/32, lane = d&31;
     float v[4];
 #pragma unroll
@@ -504,44 +639,45 @@ template <class Args = QsaArgs>
 __global__ void __launch_bounds__(256) QsaMergeKernel(Args args, const float* partial) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
-  partial += (size_t)QsaSpanBase(args, blockIdx.z)*24*kQsaSplits*kQsaPart;
+  partial += (size_t)QsaSpanBase(args, blockIdx.z)*kQHeads*kQsaSplits*kQsaPart;
   __shared__ float ob[256];
   QsaMergeBody(a, partial, blockIdx.x, blockIdx.y, ob);
 }
 
-// QsaGqaSplitKernel and QsaMergeKernel in one launch for one row
-// (the R = 1 tail). Each block counts its split in its group's word of
-// sync; the blocks of the last 12 splits of a group then wait for all 32
-// splits and merge one head each. They are the last blocks to dispatch, so
-// every block they wait for is already resident. sync: [2] split counts and
-// [2] finished merges, zero between launches (the last merger of a group
-// clears its two words).
-__global__ void __launch_bounds__(384) QsaAttnTailKernel(QsaArgs a, float* partial, unsigned* sync) {
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
+__global__ void __launch_bounds__(kQsaGqa * 32) QsaAttnTailKernel(QsaArgs a, float* partial, unsigned* sync) {
   __shared__ uint4 keys[16][32], values[16][32];
   const int g = blockIdx.x, split = blockIdx.z;
   QsaGqaSplitBody(a, partial, g, 0, split, keys, values);
   __syncthreads();  // every wave's partial stores before the release
   if (threadIdx.x == 0) __hip_atomic_fetch_add(sync + g, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-  constexpr int kFirstMerger = kQsaSplits - 12;
+  constexpr int kFirstMerger = kQsaSplits - kQsaGqa;
   if (split < kFirstMerger) return;
   if (threadIdx.x == 0)
     while (__hip_atomic_load(sync + g, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned)kQsaSplits)
       __builtin_amdgcn_s_sleep(1);
   __syncthreads();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-  QsaMergeBody(a, partial, g*12+split-kFirstMerger, 0, reinterpret_cast<float*>(&keys[0][0]));
-  // Every split of the group has counted itself (the wait above), so its words are free after 12 merges.
+  QsaMergeBody(a, partial, g*kQsaGqa+split-kFirstMerger, 0, reinterpret_cast<float*>(&keys[0][0]));
   if (threadIdx.x == 0 &&
-      __hip_atomic_fetch_add(sync + 2 + g, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 11u) {
+      __hip_atomic_fetch_add(sync + 2 + g, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == unsigned(kQsaGqa - 1)) {
     sync[g] = 0;
     sync[2 + g] = 0;
   }
 }
-static_assert(kQsaSplits >= 12, "twelve merging splits per group");
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
+static_assert(kQsaSplits >= kQsaGqa, "merging splits per group");
 
-inline void LaunchQsaAttn(QsaArgs a, float* scratch) {
-  QsaGqaSplitKernel<<<dim3(2,a.R,kQsaSplits),384>>>(a,scratch);
-  QsaMergeKernel<<<dim3(24,a.R),256>>>(a,scratch);
+#if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
+void LaunchQsaAttn(QsaArgs a, float* scratch);
+#else
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaAttn(QsaArgs a, float* scratch) {
+  QsaGqaSplitKernel<<<dim3(kKvHeads,a.R,kQsaSplits),kQsaGqa*32>>>(a,scratch);
+  QsaMergeKernel<<<dim3(kQHeads,a.R),256>>>(a,scratch);
 }
+#endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 
 }  // namespace crucible

@@ -45,8 +45,14 @@ __global__ void __launch_bounds__(256) GemmDecodeCopyKernel(const uint32_t* __re
   if (lane < 16) *reinterpret_cast<GemmH16*>(copy + HalfCopyIndex(a, b * 16 + lane, NB * 16)) = bf;
 }
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_LINEAR_TU)
+void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, int O);
+#elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_LINEAR_TU)
 // One matrix of a group: K3..6, front split S (0: engine order).
-inline void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, int O) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, int O) {
   const int A = I / 16, NB = O / 16;
   const unsigned blocks = (unsigned)(((size_t)A * NB + 7) / 8);
   auto go = [&](auto kc) {
@@ -60,6 +66,7 @@ inline void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, in
   else if (K == 6) go(std::integral_constant<int, 6>{});
   else { std::fprintf(stderr, "internal error: half prefill GEMM copy with K%d\n", K); std::abort(); }
 }
+#endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS
 
 struct HalfGemmJob {
   const __half* x;  // packed input [I/16][Xrows][16]
@@ -263,6 +270,15 @@ __global__ void __launch_bounds__(128) HalfGemmOutKernel(const LinJob* __restric
   static_assert(KC == 1);
   HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut>(lin, jobs, items, n, epi...);
 }
+
+#ifdef MODULAR_BUILD
+void LaunchHalfGemmOutModular(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items, int n);
+#endif
+#ifdef MODULAR_PREFILL_LINEAR_TU
+void LaunchHalfGemmOutModular(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items, int n) {
+  HalfGemmOutKernel<kHalfKC><<<n, 128>>>(lin, jobs, items, n);
+}
+#endif
 
 inline std::vector<Exl3GemmItem> HalfItems(const std::vector<HalfGemmJob>& jobs, int G) {
   std::vector<int> M, O;

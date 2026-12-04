@@ -11,8 +11,12 @@ struct LookaheadState {
   unsigned next,active;
   unsigned hold;  // LookaheadHoldKernel blocks below this index wait (MoeSgKernel OPT bit 3 sets it for its launch)
 };
+#ifdef MODULAR_SKIP_SHARED_GLOBALS
+static __device__ LookaheadState* g_lookahead=nullptr;
+#else
 __device__ LookaheadState* g_lookahead=nullptr;
 __device__ uint32_t g_lookahead_sink;
+#endif
 
 __device__ __forceinline__ void PublishWeights(const void* weights) {
   if (blockIdx.x!=0 || blockIdx.y!=0 || threadIdx.x!=0) return;
@@ -23,6 +27,12 @@ __device__ __forceinline__ void PublishWeights(const void* weights) {
     __hip_atomic_store(&s->progress,static_cast<unsigned long long>(p-b),__ATOMIC_RELAXED,
                        __HIP_MEMORY_SCOPE_AGENT);
 }
+// MoeSgKernel OPT bit 3: the hold of v helper blocks for one launch (set at the start or after the ramp, cleared at
+// the first empty claim or by the last wave).
+__device__ __forceinline__ void LookaheadHold(unsigned v) {
+  if (LookaheadState* s=g_lookahead) __hip_atomic_store(&s->hold,v,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
+}
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 __global__ void LookaheadInitKernel(LookaheadState* s) { g_lookahead=s; }
 __global__ void LookaheadResetKernel(LookaheadState* s, unsigned long long window) {
   s->window=window; s->progress=0; s->next=0; s->fetched=0;
@@ -110,11 +120,14 @@ __global__ void __launch_bounds__(256) LookaheadHoldKernel(LookaheadState* s) {
   if (acc==0x9e3779b9u) atomicExch(&g_lookahead_sink,acc);
 }
 
-// MoeSgKernel OPT bit 3: the hold of v helper blocks for one launch (set at the start or after the ramp, cleared at
-// the first empty claim or by the last wave).
-__device__ __forceinline__ void LookaheadHold(unsigned v) {
-  if (LookaheadState* s=g_lookahead) __hip_atomic_store(&s->hold,v,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
-}
+#ifdef MODULAR_BUILD
+void HcLookaheadInit(LookaheadState* s);
+void DecodePolicyLookaheadInit(LookaheadState* s);
+void DecodePolicyHiLookaheadInit(LookaheadState* s);
+void DecodeBaseLookaheadInit(LookaheadState* s);
+void DecodeRingLookaheadInit(LookaheadState* s);
+void DecodeMoeSgLookaheadInit(LookaheadState* s);
+#endif
 
 class LookaheadRunner {
  public:
@@ -125,11 +138,19 @@ class LookaheadRunner {
     if (!state_) return;
     Stop();
     LookaheadInitKernel<<<1,1>>>(nullptr);
+#ifdef MODULAR_BUILD
+    for (int i=0;i<num_hooks_;++i) hooks_[i](nullptr);
+#endif
     HIP_OK(hipStreamSynchronize(0));
     HIP_OK(hipStreamDestroy(stream_));
     HIP_OK(hipEventDestroy(ready_));
     HIP_OK(hipFree(state_));
   }
+#ifdef MODULAR_BUILD
+  void AddHook(void (*fn)(LookaheadState*)) {
+    if (num_hooks_ < 16) hooks_[num_hooks_++] = fn;
+  }
+#endif
   // hold: run LookaheadHoldKernel (CRUCIBLE_MOE_B128=12).
   void Init(uint8_t* base,size_t bytes,bool enabled,bool hold=false) {
     if (!enabled) return;
@@ -138,6 +159,9 @@ class LookaheadRunner {
     HIP_OK(hipMalloc(&state_,sizeof(state)));
     HIP_OK(hipMemcpy(state_,&state,sizeof(state),hipMemcpyHostToDevice));
     LookaheadInitKernel<<<1,1>>>(state_);
+#ifdef MODULAR_BUILD
+    for (int i=0;i<num_hooks_;++i) hooks_[i](state_);
+#endif
     HIP_OK(hipStreamCreateWithFlags(&stream_,hipStreamNonBlocking));
     HIP_OK(hipEventCreateWithFlags(&ready_,hipEventDisableTiming));
   }
@@ -162,11 +186,17 @@ class LookaheadRunner {
     LookaheadStopKernel<<<1,1>>>(state_);
     HIP_OK(hipStreamSynchronize(stream_)); running_=false;
   }
+  LookaheadState* State() const { return state_; }
  private:
   LookaheadState* state_=nullptr;
   hipStream_t stream_=nullptr;
   hipEvent_t ready_=nullptr;
   bool running_=false;
   bool hold_=false;
+#ifdef MODULAR_BUILD
+  void (*hooks_[16])(LookaheadState*) = {};
+  int num_hooks_ = 0;
+#endif
 };
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 }  // namespace crucible

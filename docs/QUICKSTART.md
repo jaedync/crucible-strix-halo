@@ -224,7 +224,7 @@ and `. .venv/bin/activate` again.
 **Check:**
 
 ```sh
-python -m server --version    # expect: crucible 0.40.0 or newer
+python -m server --version    # expect: crucible 0.41.1 or newer
 hf version
 ```
 
@@ -307,7 +307,7 @@ What each part does:
 | `CRUCIBLE_PF_LAUNCH_ROWS=16384+128` | Prefill launches of 16,384 rows. This is the engine default; it is named here to match the speed table. |
 | `--streams 4 --ctx 262144` | 4 sessions at the same time, each up to 262,144 tokens. |
 | `--conversation-cache-mib 9700` | Memory for the states of earlier turns, so a later turn pays only for its new tokens. Without it (the default of `python -m server` is 0) every turn prefills the whole conversation again. |
-| `--state-dir ... --state-disk-gib 200` | States that leave the memory cache go to the SSD (at most 200 GiB), also at a stop. The folder must be a new folder inside your home folder and hold nothing else. A guard limits the writes to 300 GiB per day. |
+| `--state-dir ... --state-disk-gib 200` | States that leave the memory cache go to the SSD (at most 200 GiB), also at a stop. The folder can be on any disk and holds only the states (rules: docs/CONVERSATION_CACHE.md, "Where the state folder can be"). A guard limits the writes to 300 GiB per day. |
 | `--vision` | Accepts images in requests. |
 | `--clamp-max-tokens` | Lowers `max_tokens` to the room that is left instead of refusing the request. |
 | `--default-thinking on` | The model thinks when a request does not say. This is the model's own default. |
@@ -471,7 +471,7 @@ KL divergence in our test. Decode speed changed between -1.3% (4 sessions) and +
 | The server stops at start with an out-of-memory message | Do the check of step 2. Close other programs that use memory. Try `--streams 2` or `--ctx 131072`. |
 | The download stops | Run the same `hf download` command again. |
 | `Address already in use` | Another server uses port 8790. Stop it, or add `--port 8791`. |
-| `--state-dir` refuses the folder | The folder must be a new, empty folder inside your home folder. |
+| `--state-dir` refuses the folder | See the rules in docs/CONVERSATION_CACHE.md ("Where the state folder can be"). The folder can be on any disk. Your home folder itself, a system folder and a folder that other users can write are refused. |
 | `"$CKPT"` is empty | You are in a new terminal. Run the `PACK=` and `CKPT=` lines of step 5 again. |
 
 Not tested: a new installation of Arch Linux or another distribution from zero. The commands of steps 3 to 7 are

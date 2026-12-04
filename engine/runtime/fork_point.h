@@ -23,7 +23,8 @@ struct ForkRule {
 // above floor(P) (the longest disk state at or below P that the tail extends). The longest candidate wins.
 template<class Floor>
 std::optional<int> PickForkPoint(const SlotCheckpoints& points, int slot, std::span<const int> tail_key,
-                                 const StateTenant& tenant, size_t keep, Floor floor, const ForkRule& rule = {}) {
+                                 const StateTenant& tenant, size_t keep, Floor floor, const ForkRule& rule = {},
+                                 const AddonSet& addons = AddonSet::Stock()) {
   std::optional<int> best;
   size_t best_rows = 0;
   points.ForEach(slot, [&](int index, const SlotCheckpoint& point) {
@@ -31,7 +32,7 @@ std::optional<int> PickForkPoint(const SlotCheckpoints& points, int slot, std::s
     const size_t rows = key.size();
     const bool general = point.kind == CheckpointKind::End || point.kind == CheckpointKind::Pre ||
                          point.kind == CheckpointKind::Grid;
-    if (!general || point.tenant != tenant || point.replay != 0 || rows <= best_rows) return;
+    if (!general || point.tenant != tenant || point.addons != addons || point.replay != 0 || rows <= best_rows) return;
     if (rows % rule.grid || rows < rule.min_tokens || rows <= keep || rows + rule.tail_slack > tail_key.size()) return;
     if (!std::equal(key.begin(), key.end(), tail_key.begin())) return;
     if (rows - std::min(size_t(floor(rows)), rows) < rule.min_gain) return;

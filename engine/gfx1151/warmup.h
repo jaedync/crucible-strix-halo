@@ -12,6 +12,7 @@ namespace crucible {
 
 struct DeviceSpan { const void* pointer; size_t bytes; };
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 __global__ void WarmPagesKernel(const unsigned char* input, size_t bytes, unsigned* sink) {
   const int t = blockIdx.x*blockDim.x+threadIdx.x;
   unsigned value = 0;
@@ -52,5 +53,6 @@ inline void WarmDeviceBuffers(const std::vector<DeviceSpan>& spans) {
   if (result.stable != 3)
     std::fprintf(stderr,"warmup warning: migration did not settle; decode latency may vary\n");
 }
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 }  // namespace crucible

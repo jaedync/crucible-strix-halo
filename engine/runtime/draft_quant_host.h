@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include "../model/flashnext/geometry.h"
 
 #ifdef __HIPCC__
 #define DRAFTQ_HD __host__ __device__
@@ -24,8 +25,8 @@ namespace crucible {
 
 // Blocks of 128 tokens that the rescoring recomputes from the EXL3 tiles, per scored row.
 inline constexpr int kDraftQBlocks = 8;
-// K splits of the rescoring GEMV: 160 input tiles of the 2560-wide head, 16 per split.
-inline constexpr int kDraftQSplits = 10;
+// K splits of the rescoring GEMV: (kHidden / 16) input tiles, 16 per split.
+inline constexpr int kDraftQSplits = kHidden / 256;
 
 // CRUCIBLE_DRAFT_HEAD: unset, "" or "exl3" keep the EXL3 block head (0); "q4" and "q2" give the coarse width in
 // bits. Any other text gives -1 (the caller stops).

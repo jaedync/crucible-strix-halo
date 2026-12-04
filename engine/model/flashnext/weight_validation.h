@@ -90,42 +90,84 @@ inline void ValidateVision(st::Checkpoint& ck, const std::string& P) {
   ck.Require(P + "merger.norm.bias", {"F16", "BF16"}, {1152});
 }
 
-inline void ValidateHc(st::Checkpoint& ck, const std::string& p, bool inject) {
-  ck.Require(p + "hc_norm.weight", {"F16", "BF16"}, {kWide});
-  ck.Require(p + "input_mix_weight_down.weight", {"F16"}, {kRank, kWide});
-  ck.Require(p + "input_mix_weight_up.weight", {"F16"}, {kWide, kRank});
-  if (inject) ck.Require(p + "block_inject_weight.weight", {"F16"}, {kStreams, kWide});
+inline bool CheckpointIsNativeFp8Bf16(const st::Checkpoint& ck) {
+  return !ck.Has("model.language_model.layers.0.linear_attn.in_proj_qkv.trellis") &&
+         ck.Has("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
 }
 
-inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn) {
+inline void ValidateBf16Linear(st::Checkpoint& ck, const std::string& p, int I, int O) {
+  ck.Require(p + ".weight", {"BF16"}, {O, I});
+}
+
+inline void ValidateFp8ExpertLinear(st::Checkpoint& ck, const std::string& p, int I, int O) {
+  ck.Require(p + ".weight", {"F8_E4M3"}, {O, I});
+  const int go = (O + 127) / 128;
+  const int gi = (I + 127) / 128;
+  ck.Require(p + ".weight_scale_inv", {"F32", "BF16", "F16"}, {go, gi});
+}
+
+inline void ValidateHc(st::Checkpoint& ck, const std::string& p, bool inject) {
+  ck.Require(p + "hc_norm.weight", {"F16", "BF16"}, {kWide});
+  ck.Require(p + "input_mix_weight_down.weight", {"F16", "BF16"}, {kRank, kWide});
+  ck.Require(p + "input_mix_weight_up.weight", {"F16", "BF16"}, {kWide, kRank});
+  if (inject) ck.Require(p + "block_inject_weight.weight", {"F16", "BF16"}, {kStreams, kWide});
+}
+
+inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn, bool native_fp8_bf16 = false) {
   ValidateHc(ck, p + "attn_hyper_connection.", true);
   ValidateHc(ck, p + "mlp_hyper_connection.", true);
   if (attn) {
     const std::string a = p + "self_attn.";
-    ValidateLinear(ck, a + "q_proj", kHidden, kQsaQWidth);
-    ValidateLinear(ck, a + "k_proj", kHidden, kQsaKvWidth);
-    ValidateLinear(ck, a + "v_proj", kHidden, kQsaKvWidth);
-    ValidateLinear(ck, a + "indexer.index_qk_proj", kHidden, kQsaIdxWidth);
-    ValidateLinear(ck, a + "o_proj", kQsaOutWidth, kHidden);
+    if (native_fp8_bf16) {
+      ValidateBf16Linear(ck, a + "q_proj", kHidden, kQsaQWidth);
+      ValidateBf16Linear(ck, a + "k_proj", kHidden, kQsaKvWidth);
+      ValidateBf16Linear(ck, a + "v_proj", kHidden, kQsaKvWidth);
+      ValidateBf16Linear(ck, a + "indexer.index_qk_proj", kHidden, kQsaIdxWidth);
+      ValidateBf16Linear(ck, a + "o_proj", kQsaOutWidth, kHidden);
+    } else {
+      ValidateLinear(ck, a + "q_proj", kHidden, kQsaQWidth);
+      ValidateLinear(ck, a + "k_proj", kHidden, kQsaKvWidth);
+      ValidateLinear(ck, a + "v_proj", kHidden, kQsaKvWidth);
+      ValidateLinear(ck, a + "indexer.index_qk_proj", kHidden, kQsaIdxWidth);
+      ValidateLinear(ck, a + "o_proj", kQsaOutWidth, kHidden);
+    }
     ck.Require(a + "q_norm.weight", {"F16", "BF16"}, {kHeadDim});
     ck.Require(a + "k_norm.weight", {"F16", "BF16"}, {kHeadDim});
     ck.Require(a + "indexer.q_layernorm.weight", {"F16", "BF16"}, {kIdxDim});
     ck.Require(a + "indexer.k_layernorm.weight", {"F16", "BF16"}, {kIdxDim});
   } else {
     const std::string g = p + "linear_attn.";
-    ValidateLinear(ck, g + "in_proj_qkv", kHidden, kGdnQkvWidth);
-    ValidateLinear(ck, g + "in_proj_z", kHidden, kGdnValueWidth);
-    ValidateLinear(ck, g + "out_proj", kGdnValueWidth, kHidden);
-    ck.Require(g + "in_proj_a.weight", {"F16"}, {kGdnHeads, kHidden});
-    ck.Require(g + "in_proj_b.weight", {"F16"}, {kGdnHeads, kHidden});
+    if (native_fp8_bf16) {
+      ValidateBf16Linear(ck, g + "in_proj_qkv", kHidden, kGdnQkvWidth);
+      ValidateBf16Linear(ck, g + "in_proj_z", kHidden, kGdnValueWidth);
+      ValidateBf16Linear(ck, g + "out_proj", kGdnValueWidth, kHidden);
+    } else {
+      ValidateLinear(ck, g + "in_proj_qkv", kHidden, kGdnQkvWidth);
+      ValidateLinear(ck, g + "in_proj_z", kHidden, kGdnValueWidth);
+      ValidateLinear(ck, g + "out_proj", kGdnValueWidth, kHidden);
+    }
+    ck.Require(g + "in_proj_a.weight", {"F16", "BF16"}, {kGdnHeads, kHidden});
+    ck.Require(g + "in_proj_b.weight", {"F16", "BF16"}, {kGdnHeads, kHidden});
     ck.Require(g + "conv1d.weight", {"F16", "BF16"}, {kGdnQkvWidth, 1, 4});
-    ck.Require(g + "A_log", {"F16", "BF16"}, {kGdnHeads});
-    ck.Require(g + "dt_bias", {"F16", "BF16"}, {kGdnHeads});
-    ck.Require(g + "norm.weight", {"F16", "BF16"}, {kGdnDim});
+    ck.Require(g + "A_log", {"F16", "BF16", "F32"}, {kGdnHeads});
+    ck.Require(g + "dt_bias", {"F16", "BF16", "F32"}, {kGdnHeads});
+    ck.Require(g + "norm.weight", {"F16", "BF16", "F32"}, {kGdnDim});
   }
   const std::string m = p + "mlp.";
-  ck.Require(m + "gate.weight", {"F16"}, {kExperts, kHidden});
-  ck.Require(m + "shared_expert_gate.weight", {"F16"}, {1, kHidden});
+  ck.Require(m + "gate.weight", {"F16", "BF16"}, {kExperts, kHidden});
+  ck.Require(m + "shared_expert_gate.weight", {"F16", "BF16"}, {1, kHidden});
+  if (native_fp8_bf16) {
+    ValidateBf16Linear(ck, m + "shared_expert.gate_proj", kHidden, kMoeInter);
+    ValidateBf16Linear(ck, m + "shared_expert.up_proj", kHidden, kMoeInter);
+    ValidateBf16Linear(ck, m + "shared_expert.down_proj", kMoeInter, kHidden);
+    for (int e = 0; e < kExperts; ++e) {
+      const std::string ep = m + "experts." + std::to_string(e) + ".";
+      ValidateFp8ExpertLinear(ck, ep + "gate_proj", kHidden, kMoeInter);
+      ValidateFp8ExpertLinear(ck, ep + "up_proj", kHidden, kMoeInter);
+      ValidateFp8ExpertLinear(ck, ep + "down_proj", kMoeInter, kHidden);
+    }
+    return;
+  }
   // MoeFusedKernel<R, KR> (moe_rows.h) runs every routed projection at one width KR (3 or 4) and
   // every shared projection at KR + 2. MoeFusedKernelWide runs the h6_ng8 packs' K8 shared expert with
   // K4 or K5 routed experts, their K7 shared expert with K3, K3.5 or K4 routed experts and their K6
@@ -161,43 +203,77 @@ inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn) {
 }
 
 inline void ValidatePle(st::Checkpoint& ck, const std::string& p) {
-  ck.Require(p + "key_proj.weight", {"F16"}, {kWide, kHidden});
-  ck.Require(p + "value_proj.weight", {"F16"}, {kHidden, kHidden});
+  ck.Require(p + "key_proj.weight", {"F16", "BF16"}, {kWide, kHidden});
+  ck.Require(p + "value_proj.weight", {"F16", "BF16"}, {kHidden, kHidden});
   for (const std::string norm : {"norm_key", "norm_query", "norm_conv"})
     ck.Require(p + norm + ".weight", {"F16", "BF16"}, {kWide});
   ck.Require(p + "conv1d.weight", {"F16", "BF16"}, {kWide, 1, 4});
-  const std::string n = p + "ple_embedding.ngram_embedding.";
-  ck.Require(n + "layer_multipliers", {"I64"}, {3});
-  ck.Require(n + "head_vocab_sizes", {"I64"}, {16});
-  ck.Require(n + "head_offsets", {"I64"}, {16});
-  ck.Require(n + "head_bias", {"F16"}, {16, 160});
+  const std::string pe = p + "ple_embedding.";
+  const std::string n = pe + "ngram_embedding.";
+  const bool qwen4_meta = ck.Has(pe + "layer_multipliers");
+  const std::string mult_name = qwen4_meta ? (pe + "layer_multipliers") : (n + "layer_multipliers");
+  const std::string vocab_name = qwen4_meta ? (pe + "ngram_heads_vocab_sizes") : (n + "head_vocab_sizes");
+  const std::string off_name = qwen4_meta ? (pe + "ngram_heads_offsets") : (n + "head_offsets");
+  ck.Require(mult_name, {"I64"}, {3});
+  ck.Require(vocab_name, {"I64"}, {kPleHeads});
+  ck.Require(off_name, {"I64"}, {kPleHeads});
+  if (ck.Has(n + "head_bias")) ck.Require(n + "head_bias", {"F16", "BF16"}, {kPleHeads, kPleRowDim});
+
   int64_t rows = 0;
-  // The 4.05 pack stores one table tensor; the 3.05 pack stores shards.
-  std::vector<std::string> tables;
-  if (ck.Has(n + "trellis")) tables.push_back(n + "trellis");
-  else
-    for (int shard = 0; ck.Has(n + "shard_" + std::to_string(shard) + ".trellis"); ++shard)
-      tables.push_back(n + "shard_" + std::to_string(shard) + ".trellis");
-  for (const std::string& name : tables) {
-    const auto& ti = ck.Info(name);
-    // PleGatherKernel<K> uses a K-bit row codec with 10K+1 words (K=5, 6 or 8),
-    // not the linear trellis codec.
-    if (ti.shape.size() != 2 || ti.shape[0] <= 0 || (ti.shape[1] != 51 && ti.shape[1] != 61 && ti.shape[1] != 81))
-      ck.Error(name, "PLE gather requires nonempty 5-, 6- or 8-bit rows with 51, 61 or 81 words on this engine");
-    ck.Require(name, {"I16"}, ti.shape);
-    if (rows > std::numeric_limits<int64_t>::max() - ti.shape[0]) ck.Error(name, "PLE row count overflow");
-    rows += ti.shape[0];
-    if (uint64_t(rows) > (std::numeric_limits<size_t>::max() - 255) / 122)
-      ck.Error(name, "PLE table byte count exceeds the host address space");
+  // Support: (1) EXL3 trellis table/shards, (2) Qwen4 FP8 shards + weight_scale, (3) Qwen4 BF16 shards.
+  const bool has_exl3 = ck.Has(n + "trellis") || ck.Has(n + "shard_0.trellis");
+  if (has_exl3) {
+    if (!ck.Has(n + "head_bias")) ck.Error(n + "head_bias", "EXL3 PLE table requires head_bias");
+    std::vector<std::string> tables;
+    if (ck.Has(n + "trellis")) tables.push_back(n + "trellis");
+    else
+      for (int shard = 0; ck.Has(n + "shard_" + std::to_string(shard) + ".trellis"); ++shard)
+        tables.push_back(n + "shard_" + std::to_string(shard) + ".trellis");
+    for (const std::string& name : tables) {
+      const auto& ti = ck.Info(name);
+      if (ti.shape.size() != 2 || ti.shape[0] <= 0 || PleRowK(ti.shape[1]) == 0)
+        ck.Error(name, "PLE gather requires nonempty 5-, 6- or 8-bit rows on this engine");
+      ck.Require(name, {"I16"}, ti.shape);
+      if (rows > std::numeric_limits<int64_t>::max() - ti.shape[0]) ck.Error(name, "PLE row count overflow");
+      rows += ti.shape[0];
+      if (uint64_t(rows) > (std::numeric_limits<size_t>::max() - 255) / (size_t(ti.shape[1]) * 2))
+        ck.Error(name, "PLE table byte count exceeds the host address space");
+    }
+  } else {
+    std::vector<std::string> tables;
+    if (ck.Has(n + "weight")) tables.push_back(n + "weight");
+    else
+      for (int shard = 0; ck.Has(n + "shard_" + std::to_string(shard) + ".weight"); ++shard)
+        tables.push_back(n + "shard_" + std::to_string(shard) + ".weight");
+    if (tables.empty()) ck.Error(n + "shard_0.weight", "required PLE table is missing");
+    const std::string dtype = ck.Info(tables[0]).dtype;
+    if (dtype != "F8_E4M3" && dtype != "BF16")
+      ck.Error(tables[0], "native PLE table requires F8_E4M3 or BF16 shards, got " + dtype);
+    if (dtype == "F8_E4M3") {
+      const auto& sc = ck.Info(n + "weight_scale");
+      if (sc.dtype != "F32" && sc.dtype != "BF16" && sc.dtype != "F16")
+        ck.Error(n + "weight_scale", "PLE weight_scale must be F32, BF16, or F16");
+      int64_t numel = 1;
+      for (int64_t d : sc.shape) numel *= d;
+      if (numel != 1) ck.Error(n + "weight_scale", "PLE weight_scale must be a scalar tensor");
+    }
+    for (const std::string& name : tables) {
+      const auto& ti = ck.Info(name);
+      if (ti.shape.size() != 2 || ti.shape[0] <= 0 || ti.shape[1] != kPleRowDim)
+        ck.Error(name, "PLE shard shape must be [rows, " + std::to_string(kPleRowDim) + "]");
+      ck.Require(name, {dtype}, ti.shape);
+      if (rows > std::numeric_limits<int64_t>::max() - ti.shape[0]) ck.Error(name, "PLE row count overflow");
+      rows += ti.shape[0];
+    }
   }
   if (!rows) ck.Error(n + "shard_0.trellis", "required PLE table is missing");
-  int64_t vocab[16], offsets[16];
-  ck.ReadBytes(n + "head_vocab_sizes", vocab, sizeof(vocab));
-  ck.ReadBytes(n + "head_offsets", offsets, sizeof(offsets));
-  for (int h = 0; h < 16; ++h) {
-    if (vocab[h] <= 0) ck.Error(n + "head_vocab_sizes", "PLE moduli must be positive");
+  int64_t vocab[kPleHeads], offsets[kPleHeads];
+  ck.ReadBytes(vocab_name, vocab, sizeof(vocab));
+  ck.ReadBytes(off_name, offsets, sizeof(offsets));
+  for (int h = 0; h < kPleHeads; ++h) {
+    if (vocab[h] <= 0) ck.Error(vocab_name, "PLE moduli must be positive");
     if (offsets[h] < 0 || offsets[h] > rows || vocab[h] > rows - offsets[h])
-      ck.Error(n + "head_offsets", "PLE head range exceeds the packed table");
+      ck.Error(off_name, "PLE head range exceeds the packed table");
   }
 }
 
@@ -302,22 +378,30 @@ inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& 
 }
 
 inline void ValidateCheckpoint(st::Checkpoint& ck) {
+  const bool native_fp8_bf16 = CheckpointIsNativeFp8Bf16(ck);
   // About 37,000 marker reads: through the mapping each one read up to 4 MB, and the
   // arena evicted those pages before the load read them again (1.55x the checkpoint).
   st::NoMappedReads small_reads_only(ck);
   // The markers are independent 4-byte reads; read them all at once on several threads.
-  ck.Prefetch(ck.NamesEndingWith(".mul1"));
+  if (!native_fp8_bf16) ck.Prefetch(ck.NamesEndingWith(".mul1"));
   const std::string p = "model.language_model.";
   ck.Require(p + "embed_tokens.weight", {"BF16"}, {kVocab, kHidden});
-  for (int l = 0; l < kLayers; ++l) ValidateLayer(ck, p + "layers." + std::to_string(l) + ".", IsQsa(l));
-  ValidateLinear(ck, "mtp.fc_embedding", kHidden, kHidden);
-  ValidateLinear(ck, "mtp.fc_hidden", kHidden, kHidden);
+  for (int l = 0; l < kLayers; ++l)
+    ValidateLayer(ck, p + "layers." + std::to_string(l) + ".", IsQsa(l), native_fp8_bf16);
+  if (native_fp8_bf16) {
+    ValidateBf16Linear(ck, "mtp.fc_embedding", kHidden, kHidden);
+    ValidateBf16Linear(ck, "mtp.fc_hidden", kHidden, kHidden);
+  } else {
+    ValidateLinear(ck, "mtp.fc_embedding", kHidden, kHidden);
+    ValidateLinear(ck, "mtp.fc_hidden", kHidden, kHidden);
+  }
   ck.Require("mtp.pre_fc_norm_embedding.weight", {"F16", "BF16"}, {kHidden});
   ck.Require("mtp.pre_fc_norm_hidden.weight", {"F16", "BF16"}, {kWide});
-  ValidateLayer(ck, "mtp.layers.0.", IsQsa(kMtpLayer));
+  ValidateLayer(ck, "mtp.layers.0.", IsQsa(kMtpLayer), native_fp8_bf16);
   ValidateHc(ck, "mtp.hyper_connection_mixer.", false);
   ValidateHc(ck, p + "hyper_connection_mixer.", false);
-  ValidateLinear(ck, "lm_head", kHidden, kVocab);
+  if (native_fp8_bf16) ValidateBf16Linear(ck, "lm_head", kHidden, kVocab);
+  else ValidateLinear(ck, "lm_head", kHidden, kVocab);
   ValidatePle(ck, p + kPleTensor);
 }
 }  // namespace crucible

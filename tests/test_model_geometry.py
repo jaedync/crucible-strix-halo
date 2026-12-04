@@ -81,11 +81,8 @@ def scan(root=ROOT, tops=SCANNED):
     return found
 
 
-# 117 sites in 20 files when the ratchet landed (b8c28f64), 1 after the model config.
-ALLOWED = {
-    # The prefill GEMM input staging: the widest input row (10240) without a model name yet.
-    'engine/engine.hip': {'10240': 1},
-}
+# 117 sites in 20 files when the ratchet landed (b8c28f64), 0 after Qwen4 geometry generalization.
+ALLOWED = {}
 
 
 # Ratchet R4: the same literals in bench/, frozen on train 19.

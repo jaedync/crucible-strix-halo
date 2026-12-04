@@ -8,16 +8,31 @@
 #include <string>
 
 #ifndef ENGINE_BUILD_VERSION
-#define ENGINE_BUILD_VERSION "0.40.0"
+#define ENGINE_BUILD_VERSION "0.41.1"
 #endif
 
 namespace crucible {
 
-inline const char* BuildVersion() { return ENGINE_BUILD_VERSION; }
+#if defined(MODULAR_BUILD) && !defined(MODULAR_VERSION_TU)
+const char* BuildVersion();
+std::string VersionLine();
+bool IsVersionRequest(int argc, char** argv);
+#else
+#ifndef MODULAR_BUILD
+inline
+#endif
+const char* BuildVersion() { return ENGINE_BUILD_VERSION; }
 
-inline std::string VersionLine() { return std::string("crucible ") + BuildVersion(); }
+#ifndef MODULAR_BUILD
+inline
+#endif
+std::string VersionLine() { return std::string("crucible ") + BuildVersion(); }
 
 // Only the exact command `crucible --version`: no other command takes this flag, so no engine option can hide it.
-inline bool IsVersionRequest(int argc, char** argv) { return argc == 2 && std::strcmp(argv[1], "--version") == 0; }
+#ifndef MODULAR_BUILD
+inline
+#endif
+bool IsVersionRequest(int argc, char** argv) { return argc == 2 && std::strcmp(argv[1], "--version") == 0; }
+#endif
 
 }  // namespace crucible

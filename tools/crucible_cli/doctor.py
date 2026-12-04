@@ -61,14 +61,50 @@ def boot_loader_lines(grub_update="sudo grub-mkconfig -o /boot/grub/grub.cfg"):
     )
 
 
-def kernel_fix(params):
+def kernel_fix(params, distro=None):
     """The fix text of the GTT check for the two kernel parameters PARAMS of this machine."""
+    if distro is None or distro.id == "linux":
+        return (
+            f"Add these two parameters to the kernel command line, then restart: {params}\n"
+            "Keep every parameter that is already there (see: cat /proc/cmdline) and do not add one twice. "
+            "Where the line is depends on how your system starts:\n"
+            + boot_loader_lines() +
+            "Keep a working boot entry until the new one starts. A wrong command line can stop the machine from starting.\n"
+            "./crucible setup shows the exact change for this machine. It applies the change with sudo only after you type yes, "
+            "makes a backup first, and never restarts the machine."
+        )
+    parts = params.split()
+    dkms_note = ("On AMD DKMS kernels, use amdttm.pages_limit instead of ttm.pages_limit if ttm.pages_limit has no effect.\n")
+    if distro.immutable:
+        args = " ".join(f"--append-if-missing={t}" for t in parts)
+        return (
+            f"Add these two parameters to the kernel command line, then restart: {params}\n"
+            f"On {distro.name} (immutable OSTree), use rpm-ostree kargs instead of editing /etc/default/grub:\n"
+            f"  sudo rpm-ostree kargs {args}\n"
+            "  systemctl reboot\n"
+            + dkms_note +
+            "This tool never restarts the machine."
+        )
+    if distro.id == "fedora":
+        how = (
+            f'On Fedora, run:\n  sudo grubby --update-kernel=ALL --args="{params}"\n'
+            "Or add them to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, then run:\n"
+            "  sudo grub2-mkconfig -o /boot/grub2/grub.cfg\n"
+        )
+    elif distro.id in ("ubuntu", "debian"):
+        how = (
+            f"On {distro.name}, add them to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, then run:\n"
+            "  sudo update-grub\n"
+        )
+    else:  # arch
+        how = (
+            "On Arch Linux, add them to your boot loader:\n"
+            + boot_loader_lines("sudo grub-mkconfig -o /boot/grub/grub.cfg")
+        )
     return (
         f"Add these two parameters to the kernel command line, then restart: {params}\n"
-        "Keep every parameter that is already there (see: cat /proc/cmdline) and do not add one twice. "
-        "Where the line is depends on how your system starts:\n"
-        + boot_loader_lines() +
-        "Keep a working boot entry until the new one starts. A wrong command line can stop the machine from starting.\n"
+        + how + dkms_note +
+        "Keep every parameter that is already there (see: cat /proc/cmdline) and do not add one twice.\n"
         "./crucible setup shows the exact change for this machine. It applies the change with sudo only after you type yes, "
         "makes a backup first, and never restarts the machine."
     )
@@ -87,6 +123,152 @@ CMA_FIX = (
     + boot_loader_lines("sudo update-grub") +
     "Keep every parameter that is already there. After the restart, grep CmaFree /proc/meminfo shows 0 kB. "
     "If it does not, look for a cma= parameter in /proc/cmdline: it also keeps CMA memory.")
+
+
+def cma_fix(distro=None):
+    """Distro-specific fix text for high CmaFree memory (kho=off)."""
+    if distro is None or distro.id == "linux":
+        return CMA_FIX
+    head = (
+        "Only movable memory can use CMA memory. GPU memory and the conversation cache cannot use it. With --fit auto "
+        "(the default), Crucible starts a smaller layout. With --fit off, the start stops. Add kho=off to the kernel "
+        "command line, then restart.\n"
+    )
+    if distro.immutable:
+        how = "  sudo rpm-ostree kargs --append-if-missing=kho=off\n  systemctl reboot\n"
+    elif distro.id == "fedora":
+        how = '  sudo grubby --update-kernel=ALL --args="kho=off"\n'
+    elif distro.id in ("ubuntu", "debian"):
+        how = "Add kho=off to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, then run:\n  sudo update-grub\n"
+    else:
+        how = boot_loader_lines("sudo grub-mkconfig -o /boot/grub/grub.cfg")
+    tail = (
+        "Keep every parameter that is already there. After the restart, grep CmaFree /proc/meminfo shows 0 kB. "
+        "If it does not, look for a cma= parameter in /proc/cmdline: it also keeps CMA memory."
+    )
+    return head + how + tail
+
+
+def python_fix(distro=None):
+    """Distro-specific fix text when Python is older than 3.12."""
+    uv_line = (
+        "Or let uv install Python 3.12 without root:\n"
+        "  curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+        "  uv python install 3.12 && uv run --python 3.12 ./crucible setup"
+    )
+    base = "Install Python 3.12 or newer, then run the command with it: python3.12 ./crucible setup"
+    if distro is None or distro.id == "linux":
+        return base + "\n" + uv_line
+    if distro.immutable:
+        return (
+            f"On {distro.name} (immutable OSTree), let uv manage Python 3.12 without layering host packages:\n"
+            "  curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+            "  uv python install 3.12 && uv run --python 3.12 ./crucible setup\n"
+            "Or run with an installed Python 3.12 binary: python3.12 ./crucible setup"
+        )
+    if distro.id == "arch":
+        cmd = "On Arch Linux: sudo pacman -Syu python"
+    elif distro.id == "fedora":
+        cmd = "On Fedora: sudo dnf install python3.12"
+    else:
+        cmd = f"On {distro.name}: install Python 3.12 (with python3-venv) or use uv below."
+    return f"{base}\n{cmd}\n{uv_line}"
+
+
+def rocm_runtime_fix(rt, rel, distro=None, offer_private=True):
+    """Clear steering to the pinned private ROCm runtime in .crucible/rocm-runtime."""
+    private_cmd = (
+        f"Recommended: use Crucible's pinned private ROCm {rocm.RECOMMENDED} runtime "
+        "(isolated in .crucible/rocm-runtime, no root, no distro ROCm package changes):\n"
+        "  ./crucible setup --private-runtime yes"
+    )
+    if rt.state == "none":
+        if not offer_private:
+            return ROCM_FIX
+        return private_cmd + "\nOr use a system ROCm runtime:\n" + ROCM_FIX
+    why = (
+        f"System ROCm {rt.version} is not a tested version (tested: {', '.join(rocm.TESTED)}). "
+        "Do not replace your distro ROCm packages."
+        if rt.state == "other"
+        else f"System HIP libraries have an unknown ROCm version (tested: {', '.join(rocm.TESTED)}). "
+             "Do not replace your distro ROCm packages."
+    )
+    return f"{why}\n{private_cmd}" if offer_private else why
+
+
+def gpu_access_fix(groups, distro=None):
+    """Distro-specific fix text when the user cannot open /dev/kfd or /dev/dri/renderD*."""
+    missing = [g for g in ("render", "video") if g not in groups]
+    need = " and ".join(missing) if missing else "render and video"
+    base = (
+        f'Add your user to the groups {need}, then log out and log in again: sudo usermod -aG render,video "$USER" '
+        "(run it yourself; this tool does not use sudo). If /dev/kfd is missing, the amdgpu driver or ROCm is not complete."
+    )
+    if distro is not None and distro.immutable:
+        return (
+            f"On {distro.name} (immutable OSTree), make sure render and video exist in /etc/group first, then add your user:\n"
+            "  grep -E '^(render|video):' /usr/lib/group | sudo tee -a /etc/group\n"
+            '  sudo usermod -aG render,video "$USER"\n'
+            "Then log out and log in again (or reboot). This tool does not use sudo."
+        )
+    return base
+
+
+def max_map_count_fix(distro=None):
+    """Copy-pasteable sysctl drop-in fix for low vm.max_map_count."""
+    note = (
+        f"On {distro.name} (immutable OSTree), /etc/sysctl.d persists across rpm-ostree updates.\n"
+        if distro is not None and distro.immutable else ""
+    )
+    return (
+        "Sharded checkpoints and GPU buffers create many memory maps (mmap). Raise vm.max_map_count:\n"
+        f'  echo "vm.max_map_count={hostcheck.RECOMMENDED_MAX_MAP_COUNT}" | sudo tee /etc/sysctl.d/99-crucible.conf\n'
+        "  sudo sysctl --system\n"
+        + note +
+        "Run these commands yourself; this tool does not use sudo."
+    )
+
+
+def build_tools_fix(distro=None):
+    """Distro-specific build tool install guidance."""
+    if distro is None or distro.id == "linux":
+        return (
+            "Install the build tools: Arch: sudo pacman -S --needed base-devel git. "
+            "Ubuntu or Debian: sudo apt install build-essential git. Fedora: sudo dnf install make gcc-c++ git."
+        )
+    if distro.immutable:
+        return (
+            f"On {distro.name} (immutable OSTree), install a prebuilt release binary with install.sh instead of "
+            "layering host compilers, or build inside a distrobox container."
+        )
+    if distro.id == "arch":
+        return "On Arch Linux: sudo pacman -S --needed base-devel git"
+    if distro.id in ("ubuntu", "debian"):
+        return f"On {distro.name}: sudo apt install build-essential git"
+    return "On Fedora: sudo dnf install make gcc-c++ git"
+
+
+def engine_missing_fix(s):
+    """Clear step-by-step guidance when the engine binary is missing."""
+    return (
+        f"The engine binary {s.engine} is missing. Choose one path:\n"
+        "  1. Prebuilt release binary (recommended): install a release with install.sh, then run "
+        "./crucible setup --private-runtime yes for the isolated ROCm runtime.\n"
+        "  2. Local source build: run ./crucible setup (or run make with a system ROCm compiler hipcc)."
+    )
+
+
+def engine_results(s, rel=None):
+    """Check whether the engine binary is present at build/engine/crucible."""
+    rel = release_engine(s.repo) if rel is None else rel
+    if s.engine.exists():
+        return [CheckResult("engine", "Engine is built", "pass", f"release engine {rel['tag']}" if rel else str(s.engine))]
+    if (s.work / "config.json").exists() and not rel:
+        return [CheckResult("engine", "Engine is built", "fail", f"the engine binary {s.engine} is missing",
+                            engine_missing_fix(s), ("start",))]
+    return [CheckResult("engine", "Engine is built", "skip",
+                        f"no engine binary at {s.engine} yet: install a release binary with install.sh, or run ./crucible setup to build",
+                        engine_missing_fix(s))]
 
 
 @dataclass
@@ -209,7 +391,7 @@ def _disk_speed(host, s, add, measure):
         add("disk-speed", title, "pass", detail)
 
 
-def run_checks(host, s, measure=False):
+def run_checks(host, s, measure=False, offer_private_runtime=True):
     out = []
     rel = release_engine(s.repo)  # a verified release engine needs no compiler and no make
 
@@ -217,31 +399,38 @@ def run_checks(host, s, measure=False):
         out.append(CheckResult(id_, title, status, detail, fix, tuple(blocks)))
 
     # System and Python
+    distro = hostcheck.detect_distro(host)
     if host.platform.startswith("linux"):
-        add("os", "Linux", "pass", host.platform)
+        if distro.id != "linux":
+            tag = f"{distro.name}, immutable OSTree" if distro.immutable else distro.name
+            os_detail = f"{host.platform} ({tag})"
+        else:
+            os_detail = host.platform
+        add("os", "Linux", "pass", os_detail)
     else:
         add("os", "Linux", "fail", f"this system is {host.platform}", "Use a Linux system on a Strix Halo machine.", STEPS_ALL)
     ver = ".".join(str(x) for x in host.py_version)
     if tuple(host.py_version[:2]) >= PY_MIN:
         add("python", "Python 3.12 or newer", "pass", ver)
     else:
-        add("python", "Python 3.12 or newer", "fail", f"this Python is {ver}",
-            "Install Python 3.12 or newer, then run the command with it: python3.12 ./crucible setup", STEPS_ALL)
+        add("python", "Python 3.12 or newer", "fail", f"this Python is {ver}", python_fix(distro), STEPS_ALL)
 
     # HIP runtime (the latest ROCm and 7.2.4 both pass)
     hipcc = Path(host.rocm) / "bin/hipcc"
     rt = rocm.detect(host, work=s.work)
     tested = " and ".join(rocm.TESTED)
     if rt.state == "none":
-        add("rocm-version", "HIP runtime (ROCm)", "fail", f"no ROCm found under {host.rocm}", ROCM_FIX,
-            ("start",) if rel else ("build", "start"))
+        add("rocm-version", "HIP runtime (ROCm)", "fail", f"no ROCm found under {host.rocm}",
+            rocm_runtime_fix(rt, rel, distro, offer_private=offer_private_runtime), ("start",) if rel else ("build", "start"))
     elif rt.state in ("current", "tested"):
         where = " (private runtime in the install folder)" if rt.source == "private" else ""
         add("rocm-version", "HIP runtime (ROCm)", "pass", f"{rt.version}{where}")
     elif rt.state == "unknown":
-        add("rocm-version", "HIP runtime (ROCm)", "warn", f"no version file and an unknown HIP library; tested: {tested}")
+        add("rocm-version", "HIP runtime (ROCm)", "warn", f"no version file and an unknown HIP library; tested: {tested}",
+            rocm_runtime_fix(rt, rel, distro, offer_private=offer_private_runtime))
     else:
-        add("rocm-version", "HIP runtime (ROCm)", "warn", f"found {rt.version}; tested: {tested}")
+        add("rocm-version", "HIP runtime (ROCm)", "warn", f"found {rt.version}; tested: {tested}",
+            rocm_runtime_fix(rt, rel, distro, offer_private=offer_private_runtime))
     if hipcc.exists():
         add("hipcc", "HIP compiler (hipcc)", "pass", str(hipcc))
     elif rel:
@@ -285,8 +474,7 @@ def run_checks(host, s, measure=False):
         groups = host.groups()
         add("gpu-access", "User can open the GPU", "fail",
             f"cannot open /dev/kfd or a render node; your groups: {', '.join(dict.fromkeys(groups)) or 'none'}",
-            'Add your user to the groups render and video, then log out and in again: sudo usermod -aG render,video "$USER" '
-            "(run it yourself; this tool does not use sudo). If /dev/kfd is missing, the amdgpu driver or ROCm is not complete.",
+            gpu_access_fix(groups, distro),
             ("start",))
 
     # Build tools
@@ -299,9 +487,7 @@ def run_checks(host, s, measure=False):
         elif rel and id_ != "tool-git":
             add(id_, title, "skip", NOT_NEEDED)
         else:
-            add(id_, title, level, f"{names[0]} not found",
-                "Install the build tools: Arch: sudo pacman -S --needed base-devel git. "
-                "Ubuntu or Debian: sudo apt install build-essential git. Fedora: sudo dnf install make gcc-c++ git.",
+            add(id_, title, level, f"{names[0]} not found", build_tools_fix(distro),
                 ("build", "start") if id_ == "tool-make" else ())
 
     # Memory
@@ -333,7 +519,16 @@ def run_checks(host, s, measure=False):
         available = max(available - cma_free, 0)
     if cma_free > CMA_WARN_KB:
         add("memory-cma", "Host memory that GPU memory cannot use (CMA)", "warn",
-            f"{cma_free / 1024 / 1024:.1f} GiB of free memory is CMA (CmaFree in /proc/meminfo)", CMA_FIX)
+            f"{cma_free / 1024 / 1024:.1f} GiB of free memory is CMA (CmaFree in /proc/meminfo)", cma_fix(distro))
+    maps = _int(Path(host.proc) / "sys/vm/max_map_count")
+    if maps is None:
+        add("max-map-count", "Kernel memory map limit (vm.max_map_count)", "skip", "not available on this host")
+    elif maps >= hostcheck.MIN_MAX_MAP_COUNT:
+        add("max-map-count", "Kernel memory map limit (vm.max_map_count)", "pass", f"{maps:,}")
+    else:
+        add("max-map-count", "Kernel memory map limit (vm.max_map_count)", "fail",
+            f"{maps:,}; shard memory maps and GPU buffers need at least {hostcheck.MIN_MAX_MAP_COUNT:,}",
+            max_map_count_fix(distro), ("start",))
     reserve_kb = int(SERVER_FLAGS["--host-reserve-mib"]) * 1024
     if available is not None and available < reserve_kb and _server_alive(host, s):
         # The Crucible server itself holds that memory: no warning about it.
@@ -348,16 +543,17 @@ def run_checks(host, s, measure=False):
 
     # GPU memory limit (GTT): the rule of hostcheck.gtt_verdict, with no pack (the memory line checks the pack)
     cmdline = _read(Path(host.proc) / "cmdline") or ""
+    has_pages_limit = "ttm.pages_limit" in cmdline or "amdttm.pages_limit" in cmdline
     gtt = hostcheck.gtt_verdict([_int(c / "mem_info_gtt_total") for c in _cards(host)], total,
-                                params_on_cmdline="amdgpu.gttsize" in cmdline and "ttm.pages_limit" in cmdline)
+                                params_on_cmdline="amdgpu.gttsize" in cmdline and has_pages_limit)
     if gtt.code == "no-gtt":
         add("gtt", "GPU memory limit (GTT)", gtt.status, gtt.reason,
             "Check that the amdgpu driver is loaded (lsmod | grep amdgpu) and that this is a Strix Halo machine.\n"
-            + KERNEL_FIX, ("start",))
+            + kernel_fix(GTT_PARAMS, distro), ("start",))
     elif gtt.status == "pass":
         add("gtt", "GPU memory limit (GTT)", "pass", gtt.reason)
     else:
-        add("gtt", "GPU memory limit (GTT)", gtt.status, gtt.reason, kernel_fix(gtt.params), ("start",))
+        add("gtt", "GPU memory limit (GTT)", gtt.status, gtt.reason, kernel_fix(gtt.params, distro), ("start",))
 
     # GPU memory in use
     live = _server_alive(host, s)
@@ -421,7 +617,8 @@ def run_checks(host, s, measure=False):
             add("state-dir", "State folder", "pass", str(sd))
         _disk_speed(host, s, add, measure)
     else:
-        add("state-dir", "State folder", "skip", "the conversation cache stays in memory (--no-state-dir)")
+        why = settings_mod.YARN_STATE_REASON if getattr(s, "state_off_yarn", False) else "--no-state-dir"
+        add("state-dir", "State folder", "skip", f"the conversation cache stays in memory ({why})")
 
     # Port
     if live:
@@ -437,10 +634,7 @@ def run_checks(host, s, measure=False):
         add("venv", "Python environment", "pass", str(s.venv))
     else:
         add("venv", "Python environment", "skip", "not made yet: ./crucible setup makes it")
-    if s.engine.exists():
-        add("engine", "Engine is built", "pass", f"release engine {rel['tag']}" if rel else str(s.engine))
-    else:
-        add("engine", "Engine is built", "skip", "not built yet: ./crucible setup builds it")
+    out.extend(engine_results(s, rel=rel))
     if state == "ok":
         add("pack", f"Pack {s.pack} is complete", "pass", str(s.ckpt))
     elif state == "missing":
@@ -565,7 +759,8 @@ def start_failures(host, s):
     if not s.venv_python.exists():
         fails.append(CheckResult("venv", "Python environment", "fail", f"the Python environment {s.venv} is missing", fix, ("start",)))
     if not s.engine.exists():
-        fails.append(CheckResult("engine", "Engine is built", "fail", f"the engine file {s.engine} is missing", fix, ("start",)))
+        fails.append(CheckResult("engine", "Engine is built", "fail", f"the engine file {s.engine} is missing",
+                                 engine_missing_fix(s), ("start",)))
     state, detail = packs.verify(s.ckpt)
     if state != "ok":
         what = "is missing" if state == "missing" else "is incomplete (" + detail + ")"

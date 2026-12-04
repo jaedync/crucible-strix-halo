@@ -9,7 +9,11 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GENERATED_CPU_FIXTURES = ("tests/gen_cli_cpu_test.cpp", "tests/gen_jobs_cpu_test.cpp")
 # Built by tools/split2048_probe.py --build. Its generated header is not in git.
-TOOL_BUILT_PROBES = ("bench/split2048.hip",)
+# tests/modular_link_smoke.cc links modular CMake/Ninja host + kernel static libraries (CMakeLists.txt).
+TOOL_BUILT_PROBES = (
+    "bench/split2048.hip",
+    "tests/modular_link_smoke.cc",
+)
 PINNED_REFERENCE_PROBES = (
     "bench/isa_hc_regs.hip", "bench/isa_hc_pitch.hip", "bench/isa_hc_bounds.hip",
 )
@@ -55,8 +59,8 @@ class BuildTests(unittest.TestCase):
         commands = self.dry_run("test-cpu")
         self.assertNotIn("hipcc", commands)
         self.assertNotIn("engine/engine.hip", commands)
-        for directory in ("tests", "bench/suite"):
-            self.assertIn("discover -s " + directory, commands)
+        self.assertRegex(commands, r"CXX=.*pytest.*tests\b")
+        self.assertIn("discover -s bench/suite", commands)
         # serve-tests 44850fd runs the server suite with pytest (parametrized cases).
         # -n runs the files in parallel (pytest-xdist; make test-cpu and test-server).
         self.assertRegex(commands, r"pytest -q -n \d+ server/tests")
@@ -94,7 +98,7 @@ class BuildTests(unittest.TestCase):
     def test_generated_driver_runs_through_python_only(self):
         commands = self.dry_run("cpu-tests")
         self.assertNotIn("tests/gen_cli_cpu_test.cpp", commands)
-        self.assertIn("discover -s tests", self.dry_run("test-cpu"))
+        self.assertRegex(self.dry_run("test-cpu"), r"CXX=.*pytest.*tests\b")
 
     def test_cpu_assertions_stay_enabled(self):
         commands = self.dry_run("cpu-tests")
@@ -127,6 +131,32 @@ class BuildTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("64 lowercase hex", result.stderr)
         self.assertNotIn("hipcc", result.stdout)
+
+    def test_test_cpu_runs_pytest_on_tests_not_unittest_discover(self):
+        commands = self.dry_run("test-cpu")
+        self.assertNotIn("discover -s tests", commands)
+        self.assertRegex(commands, r"CXX=.*pytest.*tests\b")
+
+    def test_isa_check_skips_tautological_comparison_on_clang24_and_split0(self):
+        import tempfile
+        res_split0 = subprocess.run(
+            ["make", "--no-print-directory", "isa-check", "SPLIT=0"],
+            cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        self.assertEqual(res_split0.returncode, 0, res_split0.stderr)
+        self.assertIn("SKIP", res_split0.stdout)
+        self.assertNotIn("SAME ISA", res_split0.stdout)
+        with tempfile.TemporaryDirectory() as td:
+            fake_hipcc = pathlib.Path(td) / "hipcc"
+            fake_hipcc.write_text("#!/bin/sh\necho 'AMD clang version 24.0.0'\n")
+            fake_hipcc.chmod(0o755)
+            res_c24 = subprocess.run(
+                ["make", "--no-print-directory", "isa-check", f"HIPCC={fake_hipcc}"],
+                cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+            self.assertEqual(res_c24.returncode, 0, res_c24.stderr)
+            self.assertIn("SKIP", res_c24.stdout)
+            self.assertNotIn("SAME ISA", res_c24.stdout)
 
 
 if __name__ == "__main__":

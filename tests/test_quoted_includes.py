@@ -42,7 +42,11 @@ def git_files(*patterns):
 
 
 def tree_files(*patterns):
-    names = [path.relative_to(ROOT).as_posix() for path in ROOT.rglob("*") if path.is_file()]
+    names = [
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("*")
+        if path.is_file() and not path.relative_to(ROOT).as_posix().startswith("build/")
+    ]
     if not patterns:
         return names
     # fnmatch lets "*" cross "/", as git pathspecs do by default.

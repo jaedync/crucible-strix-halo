@@ -174,7 +174,21 @@ void Argmax() {
   assert(MaskedArgmax(row, only03) == 3);
   assert(MaskedArgmax(row, only4) == 4);
   assert(MaskedArgmax(row, none) == -1);
-  std::puts("PASS: masked argmax keeps the device tie rule (lower ID)");
+  // Any NaN or +Inf legal logit throws "nonfinite model logits" (matching sampling::FromLogits).
+  const auto expect_nonfinite = [](const std::vector<float>& logits, const std::vector<uint32_t>& mask) {
+    bool threw = false;
+    try { (void)MaskedArgmax(logits, mask); } catch (const std::invalid_argument& e) {
+      threw = std::string(e.what()) == "nonfinite model logits";
+    }
+    assert(threw);
+  };
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float pinf = std::numeric_limits<float>::infinity();
+  expect_nonfinite({qnan, 100.f, 200.f}, {0x03u});
+  expect_nonfinite({1.f, qnan, 200.f}, {0x03u});
+  expect_nonfinite({1.f, pinf, 2.f}, {0x03u});
+  expect_nonfinite({pinf, 1.f, 2.f}, {0x03u});
+  std::puts("PASS: masked argmax keeps the device tie rule (lower ID) and rejects legal NaN/+Inf");
 }
 
 void Greedy(ConstraintVocab& vocab) {
@@ -286,23 +300,12 @@ void StopDraft(ConstraintVocab& vocab) {
   std::puts("PASS: a verify span ends at an accepted stop draft (greedy, sampled, reasoning); no row after it runs");
 }
 
-// The lazy rule (3.b): the masked draw equals the full masked race over the kept and legal tokens, on 10,000 random
-// rows and masks; and when the unmasked draw is legal, it is that draw.
-int FullMaskedRace(const sampling::Distribution& kept, std::span<const uint32_t> mask, uint64_t seed, uint64_t position) {
-  int best = -1;
-  double rate = 0;
-  for (size_t i = 0; i < kept.Ids().size(); ++i) {
-    const int id = kept.Ids()[i];
-    if (!MaskAllows(mask, id)) continue;
-    const double value = kept.Probabilities()[i] / -std::log(sampling::KeyedUniform(seed, position, id));
-    if (best < 0 || value > rate || (value == rate && id < best)) { best = id; rate = value; }
-  }
-  return best;
-}
+// Mask first, then filters (top_k, top_p, min_p), then keyed race: matches FromLogits on masked logits on 10,000
+// random rows and masks; when no truncation filter is active and the unmasked draw is legal, the unmasked draw matches.
 void LazyDraw() {
   std::mt19937_64 rng(7);
   std::normal_distribution<float> normal(0, 2);
-  int lazy = 0, fallback = 0;
+  int unfiltered_lazy = 0;
   for (int trial = 0; trial < 10000; ++trial) {
     const int vocab = 64;
     std::vector<float> logits(vocab);
@@ -318,21 +321,111 @@ void LazyDraw() {
     o.top_p = trial % 4 == 0 ? 0.9 : 1;
     o.min_p = trial % 5 == 0 ? 0.05 : 0;
     const uint64_t seed = rng(), position = rng() % 100000;
-    const auto kept = sampling::FromLogits(logits, o);
-    int expected = FullMaskedRace(kept, mask, seed, position);
-    if (expected < 0) {
-      std::vector<float> masked = logits;
-      for (int t = 0; t < vocab; ++t) if (!MaskAllows(mask, t)) masked[size_t(t)] = -std::numeric_limits<float>::infinity();
-      expected = FullMaskedRace(sampling::FromLogits(masked, o), mask, seed, position);
-      ++fallback;
-    }
+    std::vector<float> masked = logits;
+    for (int t = 0; t < vocab; ++t) if (!MaskAllows(mask, t)) masked[size_t(t)] = -std::numeric_limits<float>::infinity();
+    const int expected = sampling::FromLogits(masked, o).KeyedSample(seed, position);
     assert(MaskedKeyedDraw(logits, o, mask, seed, position) == expected);
-    const int drawn = kept.KeyedSample(seed, position);
-    if (MaskAllows(mask, drawn)) { assert(drawn == expected); ++lazy; }
+    if (o.top_k == 0 && o.top_p == 1 && o.min_p == 0) {
+      const int drawn = sampling::FromLogits(logits, o).KeyedSample(seed, position);
+      if (MaskAllows(mask, drawn)) { assert(drawn == expected); ++unfiltered_lazy; }
+    }
   }
-  assert(lazy > 1000 && fallback > 10);
-  std::printf("PASS: masked keyed draw equals the full masked race on 10000 rows (%d lazy, %d mask-first)\n", lazy,
-              fallback);
+  assert(unfiltered_lazy > 500);
+  // top_p=0.90: illegal mass 0.890 must not evict legal token 2 (0.019) next to legal token 1 (0.020).
+  {
+    std::vector<float> logits{std::log(0.890f), std::log(0.020f), std::log(0.019f)};
+    for (int k = 0; k < 10; ++k) logits.push_back(std::log(0.0071f));
+    const std::vector<uint32_t> mask{0b0110u};
+    sampling::Options opt;
+    opt.temperature = 1.0;
+    opt.top_p = 0.90;
+    int c1 = 0, c2 = 0;
+    for (uint64_t s = 0; s < 10000; ++s) {
+      const int tok = MaskedKeyedDraw(logits, opt, mask, s, 0);
+      assert(tok == 1 || tok == 2);
+      c1 += tok == 1;
+      c2 += tok == 2;
+    }
+    assert(c1 > 4800 && c1 < 5500 && c2 > 4500 && c2 < 5200);
+  }
+  // min_p=0.05: continuous across the unmasked 0.05 threshold (no 50-point cliff).
+  {
+    const std::vector<uint32_t> mask{0b0110u};
+    sampling::Options opt;
+    opt.temperature = 1.0;
+    opt.top_p = 1.0;
+    opt.min_p = 0.05;
+    const std::vector<float> logits_a{std::log(0.950f), std::log(0.0480f), std::log(0.0470f), std::log(0.001f)};
+    const std::vector<float> logits_b{std::log(0.950f), std::log(0.0474f), std::log(0.0470f), std::log(0.001f)};
+    int ca2 = 0, cb2 = 0;
+    for (uint64_t s = 0; s < 10000; ++s) {
+      ca2 += MaskedKeyedDraw(logits_a, opt, mask, s, 0) == 2;
+      cb2 += MaskedKeyedDraw(logits_b, opt, mask, s, 0) == 2;
+    }
+    assert(ca2 > 4600 && ca2 < 5300 && cb2 > 4600 && cb2 < 5300);
+  }
+  // top_k=2: illegal tokens with larger logits do not crowd out legal tokens.
+  {
+    const std::vector<float> logits{10.f, 9.f, 1.f, 1.f};
+    const std::vector<uint32_t> mask{0b1100u};
+    sampling::Options opt;
+    opt.temperature = 1.0;
+    opt.top_k = 2;
+    int c2 = 0, c3 = 0;
+    for (uint64_t s = 0; s < 2000; ++s) {
+      const int tok = MaskedKeyedDraw(logits, opt, mask, s, 0);
+      assert(tok == 2 || tok == 3);
+      c2 += tok == 2;
+      c3 += tok == 3;
+    }
+    assert(c2 > 800 && c3 > 800);
+  }
+  // Nonfinite logits throw "nonfinite model logits"; empty or all -inf legal set returns -1.
+  {
+    sampling::Options opt;
+    opt.temperature = 1.0;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    for (const auto& bad : {std::vector<float>{qnan, 1.f}, std::vector<float>{1.f, pinf}}) {
+      bool threw = false;
+      try { (void)MaskedKeyedDraw(bad, opt, std::vector<uint32_t>{0b11u}, 1, 0); }
+      catch (const std::invalid_argument& e) { threw = std::string(e.what()) == "nonfinite model logits"; }
+      assert(threw);
+    }
+    assert(MaskedKeyedDraw(std::vector<float>{ninf, 1.f}, opt, std::vector<uint32_t>{0b01u}, 1, 0) == -1);
+    assert(MaskedKeyedDraw(std::vector<float>{1.f, 2.f}, opt, std::vector<uint32_t>{0u}, 1, 0) == -1);
+  }
+  std::printf("PASS: masked keyed draw masks before top_k/top_p/min_p on 10000 rows (%d unfiltered lazy)\n",
+              unfiltered_lazy);
+}
+void ChooseKeyedFiltered(ConstraintVocab& vocab) {
+  // After "{", both '"' and ' ' are legal while 'x' is illegal. With top_p=0.90 and illegal 'x' carrying 0.890 mass,
+  // ChooseKeyed must match MaskedKeyedDraw on every seed (even when an unmasked draw would pick '"').
+  const int rows = ConstraintVocabRows(vocab);
+  std::vector<float> logits(size_t(rows), -30.f);
+  logits[size_t(Id('x'))] = std::log(0.890f);
+  logits[size_t(Id('"'))] = std::log(0.020f);
+  logits[size_t(Id(' '))] = std::log(0.019f);
+  for (int i = 0; i < 10; ++i) logits[size_t(Id('a' + i))] = std::log(0.0071f);
+  sampling::Options opt;
+  opt.temperature = 1.0;
+  opt.top_p = 0.90;
+  auto probe = MakeConstraint(vocab, {"json_schema", kPerson, false});
+  assert(probe->Accept(Id('{')));
+  const auto mask = Mask(*probe);
+  int spaces = 0, quotes = 0;
+  for (uint64_t s = 0; s < 1000; ++s) {
+    auto c = MakeConstraint(vocab, {"json_schema", kPerson, false});
+    assert(c->Accept(Id('{')));
+    const int got = ChooseKeyed(*c, logits, opt, s, 0);
+    const int want = MaskedKeyedDraw(logits, opt, mask, s, 0);
+    assert(got == want);
+    spaces += got == Id(' ');
+    quotes += got == Id('"');
+  }
+  assert(spaces > 350 && quotes > 350);
+  std::puts("PASS: ChooseKeyed with top_p masks before filtering and matches MaskedKeyedDraw");
 }
 
 std::string RealTokenizer() {
@@ -417,6 +510,7 @@ int main() {
   PenaltyMask(*vocab);
   PenaltySpan(*vocab);
   LazyDraw();
+  ChooseKeyedFiltered(*vocab);
   Real();
   Hy4Real();
   std::puts("PASS: constraint");

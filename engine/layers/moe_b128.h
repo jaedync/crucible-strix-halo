@@ -284,8 +284,9 @@ __global__ void __launch_bounds__(32 * W) MoeQ4Kernel(const LinJob* __restrict__
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     __half* xh = reinterpret_cast<__half*>(xs);
     const int lane = threadIdx.x & 31;
-    for (int t = threadIdx.x >> 5; t < rows * 5; t += W) {
-      const int r = t / 5, blk = t % 5;
+    constexpr int kMidBlocks = kMoeInter / 128;
+    for (int t = threadIdx.x >> 5; t < rows * kMidBlocks; t += W) {
+      const int r = t / kMidBlocks, blk = t % kMidBlocks;
       float gv[4], uv[4];
       LinOutBlock(gu[u * 2], r, blk, gv);
       LinOutBlock(gu[u * 2 + 1], r, blk, uv);

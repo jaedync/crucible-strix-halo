@@ -1,0 +1,303 @@
+cmake_minimum_required(VERSION 3.22)
+project(crucible LANGUAGES CXX ASM)
+
+# Architecture 3 Phase 1: Modular multi-TU CMake + Ninja build for Crucible.
+# Compiles pure host C++20 TUs with host clang++/g++ and extracted gfx1151
+# kernel families as standalone .hip TUs with hipcc (zero devsplit.py, zero -fgpu-rdc).
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(ROCM_PATH "/opt/rocm" CACHE PATH "ROCm installation root")
+set(GPU_ARCH "gfx1151" CACHE STRING "Target AMDGPU offload architecture")
+set(HIPCC "${ROCM_PATH}/bin/hipcc" CACHE FILEPATH "Path to hipcc driver")
+set(CRUCIBLE_HIP_FLAGS "-O3" CACHE STRING "Optimization flags for HIP TUs")
+option(QWEN4_MODEL_TARGET "Compile engine TUs with Qwen4-35B-A3B geometry and native FP8/BF16 kernels" OFF)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------------------
+# 1. Pure host C++20 static library: crucible_host (zero HIP dependency)
+# ---------------------------------------------------------------------------
+add_library(crucible_host STATIC
+  engine/runtime/addon_pipeline.cc
+  engine/cli/version_tu.cc
+)
+target_compile_definitions(crucible_host PUBLIC MODULAR_BUILD=1)
+target_compile_options(crucible_host PRIVATE -O2 -g -fPIC)
+target_include_directories(crucible_host PUBLIC ${CMAKE_SOURCE_DIR}/engine)
+
+# Pure C++20 host unit tests for AddonPipeline and serve addon wiring (zero HIP).
+add_executable(addon_pipeline_test tests/addon_pipeline_test.cpp)
+target_link_libraries(addon_pipeline_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(addon_pipeline_test PRIVATE -O2 -UNDEBUG)
+
+add_executable(serve_addon_protocol_test tests/serve_addon_protocol_test.cpp)
+target_link_libraries(serve_addon_protocol_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(serve_addon_protocol_test PRIVATE -O2 -UNDEBUG)
+
+# BatchSession unit and invariant suite.
+add_executable(batch_session_test tests/batch_session_test.cpp)
+target_link_libraries(batch_session_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(batch_session_test PRIVATE -O2 -UNDEBUG)
+
+add_executable(qwen4_math_test tests/qwen4_math_test.cpp)
+target_link_libraries(qwen4_math_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(qwen4_math_test PRIVATE -O2 -UNDEBUG)
+
+add_executable(qwen4_loader_test tests/qwen4_loader_test.cpp)
+target_link_libraries(qwen4_loader_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(qwen4_loader_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_options(qwen4_loader_test PRIVATE -O2 -UNDEBUG)
+
+# ---------------------------------------------------------------------------
+# 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
+# ---------------------------------------------------------------------------
+set(XGR_DIR "${CMAKE_SOURCE_DIR}/third_party/xgrammar")
+set(XGR_PATCH_SRC "${XGR_DIR}/cpp/json_schema_converter.cc")
+set(XGR_PATCH_FILE "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/0001-bounded-string-control-characters.patch")
+set(XGR_PATCHED_OUT "${CMAKE_BINARY_DIR}/patched/third_party/xgrammar/cpp/json_schema_converter.cc")
+
+add_custom_command(
+  OUTPUT "${XGR_PATCHED_OUT}"
+  COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+          "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${XGR_PATCHED_OUT}"
+          --path "third_party/xgrammar/cpp/json_schema_converter.cc"
+  DEPENDS "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+  COMMENT "Patching vendored xgrammar json_schema_converter.cc"
+)
+
+file(GLOB XGR_ALL_SRCS CONFIGURE_DEPENDS
+  "${XGR_DIR}/cpp/*.cc"
+  "${XGR_DIR}/cpp/support/*.cc"
+  "${XGR_DIR}/cpp/converter_ext/*.cc"
+)
+list(REMOVE_ITEM XGR_ALL_SRCS "${XGR_PATCH_SRC}")
+
+add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS} "${XGR_PATCHED_OUT}")
+set_target_properties(crucible_xgr_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_compile_definitions(crucible_xgr_core PRIVATE
+  XGRAMMAR_ENABLE_CPPTRACE=0
+  XGRAMMAR_LOG_CUSTOMIZE=1
+)
+target_compile_options(crucible_xgr_core PRIVATE -O2 -fPIC)
+target_include_directories(crucible_xgr_core PRIVATE
+  "${XGR_DIR}/include"
+  "${XGR_DIR}/cpp"
+)
+target_include_directories(crucible_xgr_core SYSTEM PRIVATE
+  "${XGR_DIR}/3rdparty/picojson"
+  "${XGR_DIR}/3rdparty/dlpack/include"
+)
+set_source_files_properties("${XGR_PATCHED_OUT}" PROPERTIES
+  COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
+)
+
+add_library(crucible_constraint_xgr OBJECT engine/runtime/constraint_xgr.cc)
+target_compile_definitions(crucible_constraint_xgr PRIVATE
+  XGRAMMAR_ENABLE_CPPTRACE=0
+  XGRAMMAR_LOG_CUSTOMIZE=1
+)
+target_compile_options(crucible_constraint_xgr PRIVATE -O2 -g -fPIC)
+target_include_directories(crucible_constraint_xgr PRIVATE "${XGR_DIR}/include")
+target_include_directories(crucible_constraint_xgr SYSTEM PRIVATE
+  "${XGR_DIR}/cpp"
+  "${XGR_DIR}/3rdparty/picojson"
+  "${XGR_DIR}/3rdparty/dlpack/include"
+)
+
+add_executable(crucible-grammar-helper
+  engine/runtime/constraint_helper_main.cc
+  $<TARGET_OBJECTS:crucible_constraint_xgr>
+)
+target_link_libraries(crucible-grammar-helper PRIVATE crucible_xgr_core Threads::Threads)
+target_compile_options(crucible-grammar-helper PRIVATE -O2)
+
+set(HELPER_IMAGE_OBJ "${CMAKE_BINARY_DIR}/constraint_helper_image_data.o")
+add_custom_command(
+  OUTPUT "${HELPER_IMAGE_OBJ}"
+  COMMAND "${CMAKE_CXX_COMPILER}" -c
+          "-DGRAMMAR_HELPER_PATH=\"$<TARGET_FILE:crucible-grammar-helper>\""
+          "${CMAKE_SOURCE_DIR}/engine/runtime/constraint_helper_image.S"
+          -o "${HELPER_IMAGE_OBJ}"
+  DEPENDS crucible-grammar-helper "${CMAKE_SOURCE_DIR}/engine/runtime/constraint_helper_image.S"
+  COMMENT "Embedding crucible-grammar-helper image"
+  VERBATIM
+)
+
+add_library(crucible_constraint STATIC
+  engine/runtime/constraint_helper_image.cc
+  $<TARGET_OBJECTS:crucible_constraint_xgr>
+  "${HELPER_IMAGE_OBJ}"
+)
+target_compile_options(crucible_constraint PRIVATE -O2 -fPIC)
+target_link_libraries(crucible_constraint PUBLIC crucible_xgr_core Threads::Threads)
+
+# ---------------------------------------------------------------------------
+# 3. Modular HIP kernel TUs (zero -fgpu-rdc, zero devsplit.py)
+# ---------------------------------------------------------------------------
+separate_arguments(HIP_EXTRA_FLAGS UNIX_COMMAND "${CRUCIBLE_HIP_FLAGS}")
+set(CRUCIBLE_MODEL_DEFS "")
+if(QWEN4_MODEL_TARGET)
+  list(APPEND CRUCIBLE_MODEL_DEFS -DQWEN4_MODEL_TARGET=1)
+endif()
+
+function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
+  set(SRC_ABS "${CMAKE_SOURCE_DIR}/${SRC_REL}")
+  get_filename_component(STEM "${SRC_REL}" NAME_WE)
+  set(OBJ_PATH "${CMAKE_BINARY_DIR}/hip_objs/${STEM}.hip.o")
+  set(DEP_PATH "${CMAKE_BINARY_DIR}/hip_objs/${STEM}.hip.o.d")
+
+  add_custom_command(
+    OUTPUT "${OBJ_PATH}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/hip_objs"
+    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} ${CRUCIBLE_MODEL_DEFS} -std=c++20
+            --offload-arch=${GPU_ARCH}
+            --rocm-path=${ROCM_PATH}
+            -I${ROCM_PATH}/include
+            -DMODULAR_BUILD=1
+            -MMD -MP -MF "${DEP_PATH}"
+            -c "${SRC_ABS}" -o "${OBJ_PATH}"
+    DEPFILE "${DEP_PATH}"
+    DEPENDS "${SRC_ABS}"
+    COMMENT "HIP (${GPU_ARCH}, no-rdc) ${SRC_REL}"
+  )
+  add_custom_target(${TARGET_NAME} DEPENDS "${OBJ_PATH}")
+  set(${OUT_OBJ_VAR} "${OBJ_PATH}" PARENT_SCOPE)
+endfunction()
+
+# Extracted real kernel families (35 standalone .hip TUs, zero -fgpu-rdc, zero devsplit.py).
+# Ordered heaviest-first so Ninja schedules long HIP compiles at t=0 in parallel with host/xgrammar TUs.
+add_hip_tu(crucible_decode_moe_wide_r8_b  engine/layers/decode_moe_wide_r8_b_tu.hip  DECODE_MOE_WIDE_R8_B_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r8_a  engine/layers/decode_moe_wide_r8_a_tu.hip  DECODE_MOE_WIDE_R8_A_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r7_b  engine/layers/decode_moe_wide_r7_b_tu.hip  DECODE_MOE_WIDE_R7_B_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r7_a  engine/layers/decode_moe_wide_r7_a_tu.hip  DECODE_MOE_WIDE_R7_A_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r6_b  engine/layers/decode_moe_wide_r6_b_tu.hip  DECODE_MOE_WIDE_R6_B_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r6_a  engine/layers/decode_moe_wide_r6_a_tu.hip  DECODE_MOE_WIDE_R6_A_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r5_b  engine/layers/decode_moe_wide_r5_b_tu.hip  DECODE_MOE_WIDE_R5_B_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r5_a  engine/layers/decode_moe_wide_r5_a_tu.hip  DECODE_MOE_WIDE_R5_A_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r34_b engine/layers/decode_moe_wide_r34_b_tu.hip DECODE_MOE_WIDE_R34_B_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r34_a engine/layers/decode_moe_wide_r34_a_tu.hip DECODE_MOE_WIDE_R34_A_OBJ)
+add_hip_tu(crucible_decode_moe_wide_r12   engine/layers/decode_moe_wide_r12_tu.hip   DECODE_MOE_WIDE_R12_OBJ)
+add_hip_tu(crucible_decode_moe_k3_hi      engine/layers/decode_moe_k3_hi_tu.hip      DECODE_MOE_K3_HI_OBJ)
+add_hip_tu(crucible_decode_moe_k3_lo      engine/layers/decode_moe_k3_lo_tu.hip      DECODE_MOE_K3_LO_OBJ)
+add_hip_tu(crucible_decode_moe_k4         engine/layers/decode_moe_k4_tu.hip         DECODE_MOE_K4_OBJ)
+add_hip_tu(crucible_decode_moe_narrow     engine/layers/decode_moe_narrow_tu.hip     DECODE_MOE_NARROW_OBJ)
+add_hip_tu(crucible_decode_gemv_policy_hi engine/exl3/decode_gemv_policy_hi_tu.hip   DECODE_GEMV_POLICY_HI_OBJ)
+add_hip_tu(crucible_decode_gemv_policy    engine/exl3/decode_gemv_policy_tu.hip      DECODE_GEMV_POLICY_OBJ)
+add_hip_tu(crucible_decode_gemv_base      engine/exl3/decode_gemv_base_tu.hip        DECODE_GEMV_BASE_OBJ)
+add_hip_tu(crucible_decode_gemv_ring      engine/exl3/decode_gemv_ring_tu.hip        DECODE_GEMV_RING_OBJ)
+add_hip_tu(crucible_moe_tile_pair_hi      engine/layers/moe_tile_pair_hi_tu.hip      MOE_TILE_PAIR_HI_OBJ)
+add_hip_tu(crucible_moe_tile_pair_k75     engine/layers/moe_tile_pair_k75_tu.hip     MOE_TILE_PAIR_K75_OBJ)
+add_hip_tu(crucible_moe_tile_pair_lo      engine/layers/moe_tile_pair_lo_tu.hip      MOE_TILE_PAIR_LO_OBJ)
+add_hip_tu(crucible_moe_tile_kernels      engine/layers/moe_tile_kernels_tu.hip      MOE_TILE_TU_OBJ)
+add_hip_tu(crucible_prefill_moe_fx        engine/layers/prefill_moe_fx_tu.hip        PREFILL_MOE_FX_OBJ)
+add_hip_tu(crucible_prefill_moe_pair      engine/layers/prefill_moe_pair_tu.hip      PREFILL_MOE_PAIR_OBJ)
+add_hip_tu(crucible_prefill_moe_gemm_f32  engine/layers/prefill_moe_gemm_f32_tu.hip  PREFILL_MOE_GEMM_F32_OBJ)
+add_hip_tu(crucible_prefill_moe_gemm_f16  engine/layers/prefill_moe_gemm_f16_tu.hip  PREFILL_MOE_GEMM_F16_OBJ)
+add_hip_tu(crucible_prefill_linear        engine/exl3/prefill_linear_tu.hip          PREFILL_LINEAR_OBJ)
+add_hip_tu(crucible_prefill_gdn_epi       engine/layers/prefill_gdn_epi_tu.hip       PREFILL_GDN_EPI_OBJ)
+add_hip_tu(crucible_decode_moe_sg         engine/layers/decode_moe_sg_tu.hip         DECODE_MOE_SG_OBJ)
+add_hip_tu(crucible_hc_kernels            engine/layers/hc_kernels_tu.hip            HC_TU_OBJ)
+add_hip_tu(crucible_qsa_kernels           engine/layers/qsa_kernels_tu.hip           QSA_TU_OBJ)
+add_hip_tu(crucible_gdn_kernels           engine/layers/gdn_kernels_tu.hip           GDN_TU_OBJ)
+add_hip_tu(crucible_exl3_kernels          engine/exl3/exl3_kernels_tu.hip            EXL3_TU_OBJ)
+add_hip_tu(crucible_layers_kernels        engine/layers/layers_kernels_tu.hip        LAYERS_TU_OBJ)
+add_hip_tu(crucible_engine_core           engine/engine.hip                          ENGINE_CORE_OBJ)
+
+set(CRUCIBLE_KERNEL_TU_OBJS
+  "${DECODE_MOE_WIDE_R8_B_OBJ}"
+  "${DECODE_MOE_WIDE_R8_A_OBJ}"
+  "${DECODE_MOE_WIDE_R7_B_OBJ}"
+  "${DECODE_MOE_WIDE_R7_A_OBJ}"
+  "${DECODE_MOE_WIDE_R6_B_OBJ}"
+  "${DECODE_MOE_WIDE_R6_A_OBJ}"
+  "${DECODE_MOE_WIDE_R5_B_OBJ}"
+  "${DECODE_MOE_WIDE_R5_A_OBJ}"
+  "${DECODE_MOE_WIDE_R34_B_OBJ}"
+  "${DECODE_MOE_WIDE_R34_A_OBJ}"
+  "${DECODE_MOE_WIDE_R12_OBJ}"
+  "${DECODE_MOE_K3_HI_OBJ}"
+  "${DECODE_MOE_K3_LO_OBJ}"
+  "${DECODE_MOE_K4_OBJ}"
+  "${DECODE_MOE_NARROW_OBJ}"
+  "${DECODE_GEMV_POLICY_HI_OBJ}"
+  "${DECODE_GEMV_POLICY_OBJ}"
+  "${DECODE_GEMV_BASE_OBJ}"
+  "${DECODE_GEMV_RING_OBJ}"
+  "${MOE_TILE_PAIR_HI_OBJ}"
+  "${MOE_TILE_PAIR_K75_OBJ}"
+  "${MOE_TILE_PAIR_LO_OBJ}"
+  "${MOE_TILE_TU_OBJ}"
+  "${PREFILL_MOE_FX_OBJ}"
+  "${PREFILL_MOE_PAIR_OBJ}"
+  "${PREFILL_MOE_GEMM_F32_OBJ}"
+  "${PREFILL_MOE_GEMM_F16_OBJ}"
+  "${PREFILL_LINEAR_OBJ}"
+  "${PREFILL_GDN_EPI_OBJ}"
+  "${DECODE_MOE_SG_OBJ}"
+  "${HC_TU_OBJ}"
+  "${QSA_TU_OBJ}"
+  "${GDN_TU_OBJ}"
+  "${EXL3_TU_OBJ}"
+  "${LAYERS_TU_OBJ}"
+)
+
+# Fast modular link verification executable (links extracted HIP TUs + pure host libs).
+set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")
+add_custom_command(
+  OUTPUT "${SMOKE_HOST_OBJ}"
+  COMMAND "${CMAKE_CXX_COMPILER}" -std=c++20 -O2 -UNDEBUG -DMODULAR_BUILD=1
+          -I${ROCM_PATH}/include -D__HIP_PLATFORM_AMD__
+          -c "${CMAKE_SOURCE_DIR}/tests/modular_link_smoke.cc" -o "${SMOKE_HOST_OBJ}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/tests/modular_link_smoke.cc" crucible_host
+  COMMENT "CXX tests/modular_link_smoke.cc"
+)
+
+set(MODULAR_SMOKE_BIN "${CMAKE_BINARY_DIR}/bin/crucible_modular_smoke")
+add_custom_command(
+  OUTPUT "${MODULAR_SMOKE_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${SMOKE_HOST_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
+          -Wl,--end-group
+          -Wl,-rpath,${ROCM_PATH}/lib -pthread
+          -o "${MODULAR_SMOKE_BIN}"
+  DEPENDS "${SMOKE_HOST_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
+          crucible_host crucible_constraint crucible_xgr_core
+  COMMENT "LINK bin/crucible_modular_smoke (modular multi-TU)"
+)
+add_custom_target(crucible_modular_smoke ALL DEPENDS "${MODULAR_SMOKE_BIN}")
+
+# Full modular Flash-Next or Qwen4 engine binary (links engine.hip + extracted kernel TUs + host libs).
+if(QWEN4_MODEL_TARGET)
+  set(CRUCIBLE_BIN "${CMAKE_BINARY_DIR}/bin/crucible-qwen4")
+else()
+  set(CRUCIBLE_BIN "${CMAKE_BINARY_DIR}/bin/crucible")
+endif()
+add_custom_command(
+  OUTPUT "${CRUCIBLE_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${ENGINE_CORE_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
+          -Wl,--end-group
+          -Wl,-rpath,${ROCM_PATH}/lib -pthread
+          -o "${CRUCIBLE_BIN}"
+  DEPENDS "${ENGINE_CORE_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
+          crucible_host crucible_constraint crucible_xgr_core
+  COMMENT "LINK ${CRUCIBLE_BIN} (modular multi-TU, zero devsplit, zero -fgpu-rdc)"
+)
+if(QWEN4_MODEL_TARGET)
+  add_custom_target(crucible_qwen4 DEPENDS "${CRUCIBLE_BIN}")
+else()
+  add_custom_target(crucible DEPENDS "${CRUCIBLE_BIN}")
+endif()

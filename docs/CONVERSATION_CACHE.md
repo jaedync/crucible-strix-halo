@@ -114,5 +114,7 @@ and it holds only Crucible state. It never removes the parent folder.
 ## Limits
 
 - With more than 262,144 tokens a session (YaRN), setup starts the server with no state folder in this version.
+  Setup, `./crucible doctor` and install.sh refuse an explicit `--state-dir` with such a context before they change
+  anything on the disk.
 - A state is read only by an engine with the same state identity (state epoch, pack and state settings). After an
   update that changes it, the first turn of an old conversation computes again one time.

@@ -237,7 +237,7 @@ inline constexpr uint64_t kFitCacheFloor = 2048ull << 20;
 inline constexpr uint64_t kFitMargin = 256ull << 20;
 // The native RoPE positions. A --ctx above it is a YaRN layout (the server sets the YaRN word from --ctx), so the fit
 // keeps --ctx above it: a lower --ctx would turn YaRN off without a word.
-inline constexpr int kFitPlainContext = 262144;
+inline constexpr int kFitPlainContext = kNativeCtx;
 
 enum class FitStep : uint8_t { kRequested, kCache, kStreams, kContext, kRefused };
 inline const char* FitStepName(FitStep step) {

@@ -291,6 +291,11 @@ inline constexpr size_t kPreEndMinTokens = 32768;
 //   left longest ago (Affinity): the tail that the open overwrites costs at most that much to build again.
 inline constexpr size_t kPreEndMargin = 64;
 inline constexpr size_t kPreMarginSlack = 16;
+// Row 6: a joined launch whose one cut saves a slot frontier ends at that frontier when the
+// end Pre point lies at least this many rows past it, so the next launch takes the Pre point as its cut. The extra
+// launch costs about 0.1 s (it reads the MoE weights once more); the next turn then
+// resumes this many rows or more later (about 0.3 s at 130K).
+inline constexpr size_t kSplitGainRows = 512;
 inline constexpr size_t kHeaderMinRows = 64;
 inline constexpr size_t kHeaderSlotTail = 2048;
 
@@ -507,6 +512,7 @@ class BatchSession {
     checkpoints_ = SlotCheckpoints(slots);
     // Y2: every slot starts in the process start mode (plain, or the forced test word's mode).
     slot_rope_.assign(size_t(slots), rope_setting_.start);
+    slot_addons_.assign(size_t(slots), AddonSet::Stock());
     for (int slot = 0; slot < slots; ++slot) {
       contexts_.push_back(slot < slots - short_slots ? engine.Context() : short_ctx);
       // Short slots may carry verification headroom beyond their admitted context.
@@ -551,6 +557,39 @@ class BatchSession {
     header_min_ = header_min;
   }
   const std::vector<int>& SlotContexts() const { return contexts_; }
+  const AddonSet& SlotAddons(int slot) const { return slot_addons_.at(size_t(slot)); }
+  void SetAddonBucketOptions(BucketPlannerOptions options) {
+    if (options.max_rows_per_bucket < 0)
+      throw std::invalid_argument("max_rows_per_bucket must be >= 0");
+    addon_bucket_options_ = options;
+  }
+  const BucketPlannerOptions& AddonBucketOptions() const { return addon_bucket_options_; }
+  std::vector<AddonBucket> PlanStepBuckets(const std::vector<uint64_t>& ids,
+                                           const BucketPlannerOptions& options) const {
+    std::vector<BatchSlotAddon> slots;
+    std::map<int, const Request*> slot_to_req;
+    slots.reserve(ids.size());
+    for (uint64_t id : ids) {
+      const Request& state = *active_.at(id);
+      slots.push_back({state.slot, 1, state.options.base_tenant, RequestAddons(state.options)});
+      slot_to_req[state.slot] = &state;
+    }
+    auto buckets = PlanAddonBuckets(slots, options);
+    for (AddonBucket& bucket : buckets) {
+      for (size_t i = 0; i < bucket.slot_ids.size(); ++i) {
+        const Request& state = *slot_to_req.at(bucket.slot_ids[i]);
+        if (state.options.addons.IsStock() && state.options.ablate == 0 && state.options.loop_passes == 0) {
+          bucket.derived_tenants[i] = state.options.tenant;
+        } else if (!rope_setting_.Forced()) {
+          bucket.derived_tenants[i] = RopeTenant(bucket.derived_tenants[i], state.options.rope);
+        }
+      }
+    }
+    return buckets;
+  }
+  std::vector<AddonBucket> PlanStepBuckets(const std::vector<uint64_t>& ids) const {
+    return PlanStepBuckets(ids, addon_bucket_options_);
+  }
   void SetCacheHooks(BatchCacheHooks hooks) { cache_ = std::move(hooks); }
   size_t Active() const { return active_.size(); }
   // The prompt cursor after the last Prefill. The frontend ranks waiting turns by the rows that remain (SRPT).
@@ -569,9 +608,16 @@ class BatchSession {
     // Before the slot lease: a constraint that does not compile or replay refuses only this open.
     auto grammar = OpenConstraint(request);
     const int slot = FreeSlot(request);
-    // Y2: a slot that last ran the other RoPE mode holds no state that this request may resume (a state keeps its
-    // mode from token 0): the open resets it, sets the mode, then restores or prefills (Way A).
+    AddonSet addons;
+    try {
+      addons = RequestAddons(request);
+    } catch (const std::invalid_argument& error) {
+      throw RecoverableOpenError(error.what());
+    }
+    // Y2: a slot that last ran the other RoPE mode or a different AddonSet holds no state that this request may
+    // resume: the open resets it, binds the mode/addons, then restores or prefills.
     const bool rope_change = slot_rope_[size_t(slot)] != request.rope;
+    const bool addon_change = slot_addons_[size_t(slot)] != addons;
     const size_t plain_tokens = request.rope == RopeMode::Plain ? 0 : PlainStateTokens(request);
     if (generations_[slot] == std::numeric_limits<uint64_t>::max())
       throw std::overflow_error("sequence slot generation limit reached; restart the worker");
@@ -580,12 +626,12 @@ class BatchSession {
     std::optional<BatchResident> resident;
     const bool held = resident_[size_t(slot)].has_value();
     const std::vector<int> key = Key(request, request.ids);
-    if (cache_.resume && !rope_change && Resumable(slot, request, key))
+    if (cache_.resume && !rope_change && !addon_change && Resumable(slot, request, key))
       resident = BatchResident{resident_[size_t(slot)]->key.size(), resident_[size_t(slot)]->replay,
                                resident_[size_t(slot)]->guarded};
     // frontier-copy: another slot's Frontier point that is longer than the host state and this slot's own point.
     const auto donor = resident ? std::nullopt : Donor(slot, request, key);
-    const auto point = resident || donor || rope_change ? std::nullopt : Checkpoint(slot, request, key);
+    const auto point = resident || donor || rope_change || addon_change ? std::nullopt : Checkpoint(slot, request, key);
     const bool from_frontier = point && checkpoints_.At(slot, *point).kind == CheckpointKind::Frontier;
     // Where the prompt leaves the slot's previous tail, for the divergence line of a checkpoint resume.
     std::optional<std::pair<size_t, size_t>> left;
@@ -608,12 +654,12 @@ class BatchSession {
         ledger_tiers = {};
       }
       for (int other = 0; other < slots_; ++other) {
-        if (const auto& tail = resident_[size_t(other)]; tail && tail->tenant == request.tenant) {
+        if (const auto& tail = resident_[size_t(other)]; tail && tail->tenant == request.tenant && tail->addons == addons) {
           const size_t shared = CommonTokens(tail->key, key);
           if (shared > ledger_tiers.slot.shared) ledger_tiers.slot = {shared, tail->key.size()};
         }
         checkpoints_.ForEach(other, [&](int, const SlotCheckpoint& saved) {
-          if (saved.tenant != request.tenant) return;
+          if (saved.tenant != request.tenant || saved.addons != addons) return;
           const std::vector<int>& point_key = saved.key.empty() ? saved.hist : saved.key;
           const size_t shared = CommonTokens(point_key, key);
           if (shared > ledger_tiers.point.shared) ledger_tiers.point = {shared, point_key.size()};
@@ -627,9 +673,6 @@ class BatchSession {
     resident_[size_t(slot)].reset();  // this request writes the slot
     DeviceUpdate([&] {
       engine_.SelectStream(slot);
-      // The request's mode holds for every forward on this slot until the next open.
-      if constexpr (requires { engine_.SetStreamAblate(slot, true); }) engine_.SetStreamAblate(slot, request.ablate == 1);
-      else if (request.ablate) throw RecoverableOpenError("this engine serves no ablated requests");
       if (cache_.request) cache_.request(id);
       // The hold ends on every exit of this block, also on a throw.
       if (cache_.hold) cache_.hold(&request);
@@ -649,6 +692,11 @@ class BatchSession {
         if (cache_.overwrite) cache_.overwrite(slot);
         engine_.Reset();
       }
+      // Bind canonical per-slot runtime addons on the reset/resumed slot before any forward or restore.
+      if constexpr (requires { engine_.SetStreamAddons(slot, addons); }) engine_.SetStreamAddons(slot, addons);
+      if constexpr (requires { engine_.SetStreamAblate(slot, true); }) engine_.SetStreamAblate(slot, addons.ablate());
+      if constexpr (requires { engine_.SetStreamLoop(slot, 0); }) engine_.SetStreamLoop(slot, addons.loop_passes());
+      slot_addons_[size_t(slot)] = addons;
       // Y2: on the reset slot (a mode change) or on a resume of this mode (a no-op), before any forward or restore.
       SetSlotRope(slot, request.rope);
       if (request.rope != RopeMode::Plain) ++rope_counters_.yarn_opens;
@@ -703,7 +751,10 @@ class BatchSession {
           owned.cold_plan = owned.cold_plan && saved.cold && saved.replay == 0 &&
                             (owned.core_point || owned.end_outputs != nullptr);
         } else {
-          owned.cold_plan = owned.cold_plan && !hit.tail && hit.replay == 0;
+          // A Frontier point of this slot or a copy of another slot's: only a cold point keeps the plan.
+          const bool frontier_cold = point ? checkpoints_.At(slot, *point).cold
+                                           : !owned.frontier_copy || checkpoints_.At(donor->first, donor->second).cold;
+          owned.cold_plan = owned.cold_plan && !hit.tail && hit.replay == 0 && frontier_cold;
         }
         if (left && left->second > hit.tokens && cache_.diverged)
           cache_.diverged(owned.options.ids.size(), hit.tokens, left->first, left->second);
@@ -874,7 +925,10 @@ class BatchSession {
     if (!state.header_tried && state.cursor == 0) {
       state.header_tried = true;
       const size_t before = state.cached;
-      if (state.cached == 0 && !TwinCopy(state)) HeaderCopy(state);
+      // A longer cold Frontier point of another slot goes before a twin point.
+      const auto twin = TwinDonor(state);
+      const size_t twin_rows = twin ? checkpoints_.At(twin->first, twin->second).hist.size() : 0;
+      if (state.cached == 0 && !SharedFrontierCopy(state, twin_rows) && !TwinCopy(state)) HeaderCopy(state);
       prefill_restored_ = state.cached - before;
       if (state.end_outputs) return ResumeEnd(state);
     }
@@ -914,6 +968,7 @@ class BatchSession {
       }
     }
     std::optional<JoinedLaunch> joined;
+    bool capture_cut = true;  // row 6: false when this launch ends at its capture point (SplitAtCapture)
     size_t pre = bulk && !state.pre_done ? PreEndPoint(state, step) : 0;
     const size_t margin = bulk && !state.pre_done ? PreMarginPoint(state, step) : 0;
     const size_t header = bulk && !state.pre_done ? HeaderPoint(state, step) : 0;
@@ -936,7 +991,7 @@ class BatchSession {
         // Fix B: a join that reaches over the Pre point is dropped (the plain launch above ends at the point), and no
         // launch from the point on joins: the plan without joins has no ledger off the grid.
         if (EngineJoinRows(engine_) > 0 && !(point && state.cursor >= point)) {
-          auto join = JoinLaunch(state, step);
+          auto join = JoinLaunch(state, step, capture_cut);
           if (!(point > state.cursor && point < state.cursor + size_t(join.rows))) {
             planned = join.rows;
             join_plan = std::move(join);
@@ -956,6 +1011,13 @@ class BatchSession {
     bool pre_cut = false, header_cut = false;
     if ((pre > state.cursor || margin > state.cursor || header > state.cursor) && PreCutReady(state, decoders.empty())) {
       auto [planned, join_plan] = plan(0);
+      // Row 6: the frontier cut of this launch would take the cut of the end Pre point after it. The launch ends at
+      // the frontier instead (the plan without the capture cut), and the next launch cuts at the Pre point.
+      if (join_plan && SplitAtCapture(join_plan->cut, state.cursor + size_t(planned),
+                                       margin > state.cursor ? margin : pre)) {
+        capture_cut = false;
+        std::tie(planned, join_plan) = plan(0);
+      }
       const size_t launch_end = state.cursor + size_t(planned);
       const auto cuttable = [&](size_t at) {
         return at > state.cursor && at < launch_end && at % size_t(step) && !(join_plan && join_plan->cut) &&
@@ -1138,24 +1200,47 @@ class BatchSession {
       slots.push_back(state.slot);
     }
     if (batch.empty()) return events;
-    const double start = Clock();
-    const auto greedy = engine_.ForwardBatch(tokens, slots);
-    if (greedy.size() != batch.size()) throw std::runtime_error("engine returned the wrong batch width");
-    std::vector<int> output;
-    for (size_t row = 0; row < batch.size(); ++row)
-      output.push_back(Sample(*active_.at(batch[row]), greedy[row], int(row)));
-    // The draft catch-up reads the pass's rows, so it runs before any publication can close a request.
-    std::vector<uint64_t> spec_ids;
-    std::vector<int> spec_rows, spec_tokens;
-    for (size_t row = 0; row < batch.size(); ++row)
-      if (active_.at(batch[row])->spec) {
-        spec_ids.push_back(batch[row]); spec_rows.push_back(int(row)); spec_tokens.push_back(output[row]);
+    const auto buckets = PlanStepBuckets(batch, addon_bucket_options_);
+    std::map<int, uint64_t> slot_to_id;
+    for (uint64_t id : batch) slot_to_id[active_.at(id)->slot] = id;
+    std::map<uint64_t, int> sampled;
+    std::map<uint64_t, double> elapsed_by_id;
+    for (const AddonBucket& bucket : buckets) {
+      std::vector<uint64_t> b_ids;
+      std::vector<int> b_tokens, b_slots;
+      b_ids.reserve(bucket.slot_ids.size());
+      b_tokens.reserve(bucket.slot_ids.size());
+      b_slots.reserve(bucket.slot_ids.size());
+      for (int slot : bucket.slot_ids) {
+        const uint64_t id = slot_to_id.at(slot);
+        b_ids.push_back(id);
+        b_tokens.push_back(active_.at(id)->last);
+        b_slots.push_back(slot);
       }
-    if (!spec_ids.empty()) spec_.packed(spec_ids, spec_rows, spec_tokens);
-    const double elapsed = Clock() - start;
-    for (size_t row = 0; row < batch.size(); ++row) {
-      active_.at(batch[row])->decode += elapsed;
-      const auto one = Publish(batch[row], output[row]);
+      const double start = Clock();
+      const auto greedy = engine_.ForwardBatch(b_tokens, b_slots);
+      if (greedy.size() != b_ids.size()) throw std::runtime_error("engine returned the wrong batch width");
+      std::vector<int> output;
+      output.reserve(b_ids.size());
+      for (size_t row = 0; row < b_ids.size(); ++row)
+        output.push_back(Sample(*active_.at(b_ids[row]), greedy[row], int(row)));
+      // The draft catch-up reads the pass's rows, so it runs before any next bucket or publication can close a request.
+      std::vector<uint64_t> spec_ids;
+      std::vector<int> spec_rows, spec_tokens;
+      for (size_t row = 0; row < b_ids.size(); ++row)
+        if (active_.at(b_ids[row])->spec) {
+          spec_ids.push_back(b_ids[row]); spec_rows.push_back(int(row)); spec_tokens.push_back(output[row]);
+        }
+      if (!spec_ids.empty()) spec_.packed(spec_ids, spec_rows, spec_tokens);
+      const double elapsed = Clock() - start;
+      for (size_t row = 0; row < b_ids.size(); ++row) {
+        sampled[b_ids[row]] = output[row];
+        elapsed_by_id[b_ids[row]] = elapsed;
+      }
+    }
+    for (uint64_t id : batch) {
+      active_.at(id)->decode += elapsed_by_id.at(id);
+      const auto one = Publish(id, sampled.at(id));
       events.insert(events.end(), one.begin(), one.end());
     }
     return events;
@@ -1204,6 +1289,36 @@ class BatchSession {
     return speculative;
   }
   std::vector<BatchEvent> VerifyEvents(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative) {
+    BucketPlannerOptions verify_opts = addon_bucket_options_;
+    verify_opts.max_rows_per_bucket = 0;
+    const auto buckets = PlanStepBuckets(ids, verify_opts);
+    if (buckets.size() <= 1) return VerifyEventsBucket(ids, speculative);
+    std::map<int, size_t> slot_to_index;
+    for (size_t i = 0; i < ids.size(); ++i) slot_to_index[active_.at(ids[i])->slot] = i;
+    std::map<uint64_t, std::vector<BatchEvent>> by_id;
+    for (const AddonBucket& bucket : buckets) {
+      std::vector<uint64_t> b_ids;
+      std::vector<bool> b_spec;
+      b_ids.reserve(bucket.slot_ids.size());
+      b_spec.reserve(bucket.slot_ids.size());
+      for (int slot : bucket.slot_ids) {
+        const size_t idx = slot_to_index.at(slot);
+        b_ids.push_back(ids[idx]);
+        b_spec.push_back(speculative[idx]);
+      }
+      auto part = VerifyEventsBucket(b_ids, b_spec);
+      for (auto& event : part) by_id[event.request_id].push_back(std::move(event));
+    }
+    std::vector<BatchEvent> all_events;
+    for (uint64_t id : ids) {
+      auto it = by_id.find(id);
+      if (it == by_id.end()) continue;
+      all_events.insert(all_events.end(), std::make_move_iterator(it->second.begin()),
+                        std::make_move_iterator(it->second.end()));
+    }
+    return all_events;
+  }
+  std::vector<BatchEvent> VerifyEventsBucket(const std::vector<uint64_t>& ids, const std::vector<bool>& speculative) {
     const double start = Clock();
     std::vector<int> want(ids.size(), 0);
     if (spec_.want)
@@ -1499,7 +1614,10 @@ class BatchSession {
       return 0;
     const size_t point = shared / tile * tile;
     if (point <= state.cursor || point >= size_t(step) || request.ids.size() <= point + size_t(kMaxRows)) return 0;
-    return checkpoints_.Holds(Key(request, std::span<const int>(request.ids.data(), point)), request.tenant) ? 0 : point;
+    return checkpoints_.Holds(Key(request, std::span<const int>(request.ids.data(), point)), request.tenant,
+                              RequestAddons(request))
+               ? 0
+               : point;
   }
   // Header point: the Pre point of another slot, `header_min_` rows or more, at most the
   // shared header of `request`, that a cold prompt resumes from as it resumes from its own slot's point (PointFits).
@@ -1509,14 +1627,16 @@ class BatchSession {
     if (!exact_resume_ || !header_min_ || !cache_.point_copy || !cache_.checkpoint_save || request.cache_control != "auto" ||
         !request.images.empty() || request.shared_prefix_tokens < int(header_min_))
       return std::nullopt;
+    const AddonSet addons = RequestAddons(request);
     const std::vector<int> key = Key(request, request.ids);
     std::optional<std::pair<int, int>> donor;
     size_t longest = 0;
     for (int from = 0; from < slots_; ++from) {
       if (from == own) continue;
       const auto best = checkpoints_.Best(from, key, request.tenant, [&](const SlotCheckpoint& point) {
-        return point.kind == CheckpointKind::Pre && point.replay == 0 && point.hist.size() >= header_min_ &&
-               point.hist.size() <= size_t(request.shared_prefix_tokens) && PointFits(request, key, point);
+        return point.addons == addons && point.kind == CheckpointKind::Pre && point.replay == 0 &&
+               point.hist.size() >= header_min_ && point.hist.size() <= size_t(request.shared_prefix_tokens) &&
+               PointFits(request, key, point);
       });
       if (best && checkpoints_.At(from, *best).hist.size() > longest)
         donor = {from, *best}, longest = checkpoints_.At(from, *best).hist.size();
@@ -1530,6 +1650,8 @@ class BatchSession {
     if (!donor) return;
     const auto [from, index] = *donor;
     const SlotCheckpoint& point = checkpoints_.At(from, index);
+    if (point.tenant != state.options.tenant || point.addons != RequestAddons(state.options))
+      throw std::logic_error("a header copy must restore the donor point");
     const double start = Clock();
     const size_t tokens = cache_.point_copy(state.options, from, index, point);
     engine_.SelectStream(state.slot);
@@ -1558,13 +1680,15 @@ class BatchSession {
     if (!twin_ || !exact_resume_ || !cache_.point_copy || !cache_.checkpoint_save || request.cache_control != "auto" ||
         !request.images.empty())
       return std::nullopt;
+    const AddonSet addons = RequestAddons(request);
     const std::vector<int> key = Key(request, request.ids);
     std::optional<std::pair<int, int>> donor;
     size_t longest = 0;
     for (int from = 0; from < slots_; ++from) {
       if (from == state.slot) continue;
       const auto best = checkpoints_.Best(from, key, request.tenant, [&](const SlotCheckpoint& point) {
-        return point.cold && (point.kind == CheckpointKind::End || point.kind == CheckpointKind::Pre) &&
+        return point.addons == addons && point.cold &&
+               (point.kind == CheckpointKind::End || point.kind == CheckpointKind::Pre) &&
                point.replay == 0 && PointFits(request, key, point);
       });
       if (best && checkpoints_.At(from, *best).hist.size() > longest)
@@ -1580,6 +1704,8 @@ class BatchSession {
     if (!donor) return false;
     const auto [from, index] = *donor;
     const SlotCheckpoint& point = checkpoints_.At(from, index);
+    if (point.tenant != state.options.tenant || point.addons != RequestAddons(state.options))
+      throw std::logic_error("a twin copy must restore the donor point");
     const size_t length = state.options.ids.size();
     const double start = Clock();
     if (cache_.request) cache_.request(state.id);  // the log tag of the copy and end_resume lines
@@ -1605,6 +1731,41 @@ class BatchSession {
     if (state.end_resumed && cache_.end_resumed) cache_.end_resumed(state.slot, tokens);
     // The draft state of the open assumed a cold start; a restored prefix starts a fresh MTP warm-up (Open's rule).
     if (state.spec) spec_.open(state.id, state.slot, state.options, state.cached);
+    return true;
+  }
+  // Row 7: sessions that open at one moment with one new prefix and their own tails find
+  // no Frontier point at their open, and no End or Pre point of another slot is a prefix of their prompts. So in the
+  // first prefill command of such a cold request (twin prompts only), with no twin point, take the longest cold Frontier
+  // point of another slot (the donor prefilled that prefix since the open). It is the open's frontier copy one command
+  // later (Donor, CopyFrontier; the donor may be busy): the request then starts as an open with that copy starts, so its
+  // plan and its bits are those of a frontier hit. A twin or header point that is as long or longer wins.
+  // `over`: the length of the twin point (TwinDonor) that the request takes when this copy does not run.
+  bool SharedFrontierCopy(Request& state, size_t over) {
+    const ServeRequest& request = state.options;
+    if (!twin_ || !exact_resume_ || !request.images.empty()) return false;
+    const auto donor = Donor(state.slot, request, Key(request, request.ids));
+    if (!donor) return false;
+    const SlotCheckpoint& point = checkpoints_.At(donor->first, donor->second);
+    const size_t tokens = point.hist.size();
+    // Only the state that a cold prefill of these rows gives (a donor that began on a session tail gives none).
+    if (!point.cold || point.addons != RequestAddons(request) || tokens <= over) return false;
+    if (const auto header = HeaderDonor(state, state.slot);
+        header && checkpoints_.At(header->first, header->second).hist.size() >= tokens)
+      return false;
+    const double start = Clock();
+    if (cache_.request) cache_.request(state.id);  // the log tag of the copy line
+    const BatchRestore hit = CopyFrontier(state.slot, request, *donor);
+    if (!hit.tokens) return false;
+    state.cached = state.cursor = hit.tokens;
+    state.frontier_copy = true;
+    state.diag.miss = "none";
+    if (state.ledger_set)
+      state.ledger = LedgerVerdict(state.ledger_tiers, request.ids.size(), hit.tokens, "point", "frontier");
+    // The slot keeps the copied state as its own Frontier point, as after the open's copy (frontier-copy.md).
+    KeepFrontier(state);
+    state.restore += Clock() - start;
+    // The draft state of the open assumed a cold start; a restored prefix starts a fresh MTP warm-up (Open's rule).
+    if (state.spec) spec_.open(state.id, state.slot, request, state.cached);
     return true;
   }
   // b-cut lever 1 (exact resume): an End point on the tile grid whose last chunk piece has more than 8 rows (or is a
@@ -1684,6 +1845,7 @@ class BatchSession {
     bool guarded = false;
     uint64_t used = 0;
     StateTenant tenant = kLocalTenant;
+    AddonSet addons;
   };
   // Start plan B1a: the slots whose resident tail or one of whose points the disk holds (the durable hook). A slot
   // counts once. A failed allocation in the hook counts the slot as not durable: a diagnostic never stops a turn.
@@ -1723,7 +1885,7 @@ class BatchSession {
         tokens.insert(tokens.end(), tail.generated.begin(),
                       tail.generated.begin() + std::ptrdiff_t(kept->length - tail.options.ids.size()));
         resident_[size_t(tail.slot)] = Resident{Key(tail.options, tokens), kept->replay, kept->guarded, ++resident_tick_,
-                                                tail.options.tenant};
+                                                tail.options.tenant, RequestAddons(tail.options)};
       }
       if (events)
         for (auto& event : *events)
@@ -1755,7 +1917,14 @@ class BatchSession {
     size_t cut = 0, cut_window = 0;
     PrefillJoinSpec spec;
   };
-  JoinedLaunch JoinLaunch(const Request& state, int step) const {
+  // Row 6 (kSplitGainRows): whether a launch that ends at `launch_end` and saves the frontier at `capture` by its cut
+  // ends at the frontier instead, so that the next launch can cut at the end Pre point `point` (0: none). Only when
+  // the point is a valid cut of a launch from the frontier to `launch_end` (PrefillPreCutValid).
+  static bool SplitAtCapture(size_t capture, size_t launch_end, size_t point) {
+    return capture && point >= capture + kSplitGainRows && point < launch_end &&
+           PrefillPreCutValid(capture, int(launch_end - capture), int(point - capture));
+  }
+  JoinedLaunch JoinLaunch(const Request& state, int step, bool capture_cut = true) const {
     const ServeRequest& request = state.options;
     const size_t end = request.ids.size();
     const int launch = EngineLaunchRows(engine_);
@@ -1771,7 +1940,8 @@ class BatchSession {
     in.join = EngineJoinRows(engine_);
     in.first = next(state.cursor);
     in.second = in.first == SIZE_MAX ? SIZE_MAX : next(in.first);
-    in.cut = cache_.capture && cache_.cut_ready && cache_.cut_prepare && cache_.cut_capture && cache_.cut_ready(request);
+    in.cut = capture_cut && cache_.capture && cache_.cut_ready && cache_.cut_prepare && cache_.cut_capture &&
+             cache_.cut_ready(request);
     // The warm-up start stops a launch unless one grid chunk holds the window: then the MTP warms per grid chunk of
     // the launch (BatchSpecHooks::chunk), the calls of the plan without joins.
     in.warm = request.mtp_prefix > 0 && request.mtp_prefix <= step ? SIZE_MAX : warm;
@@ -1825,6 +1995,41 @@ class BatchSession {
     // Y2: an engine without per-stream RoPE modes serves plain requests only.
     if constexpr (!requires { engine_.SetStreamRope(0, RopeMode::Plain); })
       if (request.rope != RopeMode::Plain) throw RecoverableOpenError("this engine serves no YaRN requests");
+    AddonSet addons;
+    try {
+      addons = RequestAddons(request);
+    } catch (const std::invalid_argument& error) {
+      throw RecoverableOpenError(error.what());
+    }
+    if (!addons.IsStock()) {
+      const StateTenant expected_plain = DeriveAddonTenant(request.base_tenant, addons);
+      const StateTenant expected_tenant =
+          rope_setting_.Forced() ? expected_plain : RopeTenant(expected_plain, request.rope);
+      if (request.tenant != expected_tenant)
+        throw RecoverableOpenError("the request's addons do not match its state tenant");
+      if constexpr (requires { engine_.SupportsAddons(addons); }) {
+        if (!engine_.SupportsAddons(addons))
+          throw RecoverableOpenError("this engine does not support the requested addons");
+      }
+      if constexpr (requires { engine_.SetStreamAddons(0, addons); }) {
+        // Engine accepts first-class AddonSet binding.
+      } else {
+        if (addons.HasAblate()) {
+          if constexpr (!requires { engine_.SetStreamAblate(0, true); })
+            throw RecoverableOpenError("this engine serves no ablated requests");
+          if (!addons.ablate_id().empty())
+            throw RecoverableOpenError("this engine serves no named ablate_id addons");
+        }
+        if (addons.HasLoop()) {
+          if constexpr (!requires { engine_.SetStreamLoop(0, 0); })
+            throw RecoverableOpenError("this engine serves no looped requests");
+          if (!addons.loop_id().empty())
+            throw RecoverableOpenError("this engine serves no named loop_id addons");
+        }
+        if (!addons.lora_ids().empty() || addons.HasSteer())
+          throw RecoverableOpenError("this engine serves no LoRA or steering addons");
+      }
+    }
     if (request.spec > 0 && request.max_tokens > 1) {
       const std::string error = spec_.check ? spec_.check(request) : "this batch worker has no speculative decoder";
       if (!error.empty()) throw RecoverableOpenError(error);
@@ -1887,10 +2092,11 @@ class BatchSession {
   std::vector<int> Key(const ServeRequest& request, std::span<const int> tokens) const {
     return cache_.key ? cache_.key(request, tokens) : RequestCacheKey(request, tokens);
   }
-  // `key`: the request's prompt key. Only the tail's own tenant resumes it.
+  // `key`: the request's prompt key. Only the tail's own tenant and matching addons resume it.
   bool Resumable(int slot, const ServeRequest& request, const std::vector<int>& key) const {
     const auto& held = resident_[size_t(slot)];
-    return held && request.cache_control == "auto" && held->tenant == request.tenant && held->key.size() < key.size() &&
+    return held && request.cache_control == "auto" && held->tenant == request.tenant &&
+           held->addons == RequestAddons(request) && held->key.size() < key.size() &&
            std::equal(held->key.begin(), held->key.end(), key.begin());
   }
   std::tuple<int, size_t, uint64_t> Affinity(int slot, const ServeRequest& request, const std::vector<int>& key) const {
@@ -1902,7 +2108,8 @@ class BatchSession {
     // a tail of another tenant shares nothing with this prompt, so its slot ranks as the slot left longest ago.
     // merge-pen review L1: a bypass request uses no state, so it ranks as another tenant: an empty slot first, then
     // the smallest loss, then the oldest. It must not take the slot that holds the session's state.
-    const size_t common = held && held->tenant == request.tenant && request.cache_control != "bypass"
+    const size_t common = held && held->tenant == request.tenant && held->addons == RequestAddons(request) &&
+                                      request.cache_control != "bypass"
                               ? size_t(std::mismatch(held->key.begin(), held->key.end(), key.begin(), key.end()).first -
                                        held->key.begin()) : 0;
     if (point > size_t(request.shared_prefix_tokens)) return {3, std::max(point, common), 0};
@@ -1952,11 +2159,14 @@ class BatchSession {
   // MEDIUM-2: a Frontier point resumes only where the host rule (Find) would restore a host frontier of its length,
   // so the slot and the host give the same restore for one prompt.
   std::optional<int> BestPoint(int slot, const ServeRequest& request, std::span<const int> key) const {
-    return checkpoints_.Best(slot, key, request.tenant,
-                             [&](const SlotCheckpoint& point) { return PointFits(request, key, point); });
+    const AddonSet addons = RequestAddons(request);
+    return checkpoints_.Best(slot, key, request.tenant, [&](const SlotCheckpoint& point) {
+      return point.addons == addons && PointFits(request, key, point);
+    });
   }
   // The resume rules for one point of the prompt `key` (BestPoint, and the header donors of another slot).
   bool PointFits(const ServeRequest& request, std::span<const int> key, const SlotCheckpoint& point) const {
+    if (point.addons != RequestAddons(request)) return false;
     // Exact resume: an End point off the core grid is not a prefill state of a longer prompt (resume-exact);
     // a prompt that repeats it whole still resumes there (fix A).
     // an End point that resumes as bulk rows (BulkResumes) is exact off the grid too.
@@ -1993,13 +2203,14 @@ class BatchSession {
   std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const std::vector<int>& key) const {
     if (!cache_.frontier_copy || !cache_.peek || !cache_.restore || !FrontiersOn() || request.cache_control != "auto")
       return std::nullopt;
+    const AddonSet addons = RequestAddons(request);
     const auto own = BestPoint(slot, request, key);
     size_t longest = std::max(cache_.peek(request), own ? checkpoints_.At(slot, *own).hist.size() : 0);
     std::optional<std::pair<int, int>> donor;
     for (int from = 0; from < slots_; ++from) {
       if (from == slot) continue;
       const auto best = checkpoints_.Best(from, key, request.tenant, [&](const SlotCheckpoint& point) {
-        return point.kind == CheckpointKind::Frontier && cache_.frontier_fits(request, point);
+        return point.addons == addons && point.kind == CheckpointKind::Frontier && cache_.frontier_fits(request, point);
       });
       if (best && checkpoints_.At(from, *best).hist.size() > longest)
         donor = {from, *best}, longest = checkpoints_.At(from, *best).hist.size();
@@ -2014,7 +2225,8 @@ class BatchSession {
     const struct Reselect { E& engine; int slot; ~Reselect() { engine.SelectStream(slot); } } reselect{engine_, slot};
     const auto [from, index] = donor;
     const SlotCheckpoint& point = checkpoints_.At(from, index);
-    if (point.tenant != request.tenant) throw std::logic_error("a frontier copy must restore the donor point");
+    if (point.tenant != request.tenant || point.addons != RequestAddons(request))
+      throw std::logic_error("a frontier copy must restore the donor point");
     const BatchRestore hit = cache_.frontier_copy(request, from, index, point);
     if (!hit.tokens) return hit;
     if (hit.tokens != point.hist.size() || hit.tail || hit.slot || hit.shared)
@@ -2034,7 +2246,8 @@ class BatchSession {
     return cache_.frontier(state.options, cursor, [&](const SlotFrontier& meta) {
       const std::span<const int> below(state.options.ids.data(), cursor);
       auto key = Key(state.options, below);
-      const auto pick = checkpoints_.FrontierVictim(state.slot, key, state.id, state.options.tenant);
+      const AddonSet addons = RequestAddons(state.options);
+      const auto pick = checkpoints_.FrontierVictim(state.slot, key, state.id, state.options.tenant, addons);
       if (!pick.held && !pick.index) return false;
       if (pick.held) {
         // The slot holds this state already; a confirmed frontier confirms it (LOW-3).
@@ -2044,7 +2257,7 @@ class BatchSession {
         else cache_.checkpoint_save(state.slot, *pick.index);
         checkpoints_.Store(state.slot, *pick.index, {std::vector<int>(below.begin(), below.end()), std::move(key), 0,
                                                      false, CheckpointKind::Frontier, state.id, meta,
-                                                     state.options.tenant});
+                                                     state.options.tenant, nullptr, state.cold_plan, addons});
       }
       state.saved_tokens = std::max(state.saved_tokens, cursor);
       return true;
@@ -2083,7 +2296,7 @@ class BatchSession {
     else if (point) keep = checkpoints_.At(slot, *point).hist.size();
     const auto floor = [&](size_t rows) { return cache_.fork_floor(std::span<const int>(tail.key.data(), rows), tail.tenant); };
     try {
-      if (const auto index = PickForkPoint(checkpoints_, slot, tail.key, tail.tenant, keep, floor, fork_rule_))
+      if (const auto index = PickForkPoint(checkpoints_, slot, tail.key, tail.tenant, keep, floor, fork_rule_, tail.addons))
         cache_.fork_point(slot, *index, checkpoints_.At(slot, *index), tail.key);
     } catch (const std::exception& error) {
       std::fprintf(stderr, "batch fork_point lost slot=%d tokens=%zu error=%s\n", slot, tail.key.size(), error.what());
@@ -2101,13 +2314,20 @@ class BatchSession {
     // first job's point below the boundary stays: Victim), and the client's next prompt with the reasoning resumes there.
     if (boundary && exact_resume_ && kind == CheckpointKind::End && !cut && !EndExtends(below.size())) return false;
     auto key = Key(state.options, below);
-    const auto victim = checkpoints_.Victim(state.slot, key, kind, state.id, state.options.tenant, boundary);
+    const AddonSet addons = RequestAddons(state.options);
+    const auto victim = checkpoints_.Victim(state.slot, key, kind, state.id, state.options.tenant, boundary, addons);
     if (!victim) return false;
+    // Row 6: with its own Pre point in the slot, a request's End point does not evict
+    // another request's point (the point it resumed from: a branch point of the chat). The Pre point serves its next
+    // turn and an identical re-send (64 rows more than the End point); the branch point serves an edit or a second
+    // follow-up of the earlier prompt, which would else prefill the whole prompt.
+    if (exact_resume_ && kind == CheckpointKind::End && !cut && checkpoints_.DisplacesBase(state.slot, *victim, state.id))
+      return false;
     if (cut) cache_.cut_save(state.slot, *victim);
     else cache_.checkpoint_save(state.slot, *victim);
     checkpoints_.Store(state.slot, *victim, {std::vector<int>(below.begin(), below.end()), std::move(key),
                                              replay, guarded, kind, state.id, {}, state.options.tenant,
-                                             std::move(outputs), state.cold_plan && replay == 0});
+                                             std::move(outputs), state.cold_plan && replay == 0, addons});
     return true;
   }
   // `saved`: the row's logits, copied already (fix A); else they are copied from the engine's row `row`. An End
@@ -2232,6 +2452,9 @@ class BatchSession {
   // Y2: the process RoPE setting (CRUCIBLE_ROPE_MODE), the mode that each slot's sequence holds, and the counters.
   const RopeSetting rope_setting_ = RopeSettingFromEnv();
   std::vector<RopeMode> slot_rope_;
+  std::vector<AddonSet> slot_addons_;
+  static constexpr bool kDefaultMaskedAblateWithStock = requires(E& e) { e.SetStreamAblate(0, true); };
+  BucketPlannerOptions addon_bucket_options_{kMaxRows, kDefaultMaskedAblateWithStock};
   BatchRopeCounters rope_counters_;
   bool poisoned_ = false;
   std::optional<size_t> prefill_cursor_;

@@ -91,6 +91,8 @@ def next_prompt_ids(tokenizer, request, message):
     if message.get("reasoning_content"):
         reply["reasoning_content"] = message["reasoning_content"]
     following = replace(request, messages=tuple(request.messages) + (normalize_message(reply, len(request.messages)),))
+    if getattr(tokenizer, "qwen4", False) and hasattr(tokenizer, "encode_chat"):
+        return tokenizer.encode_chat(following, add_generation_prompt=False)
     return tokenizer.encode_prompt(*tokenizer.render_prompt(following, add_generation_prompt=False))
 
 

@@ -4,6 +4,7 @@
 // A state contains the current symbol, then older symbols, truncated to 16 bits.
 #pragma once
 #include <cstdint>
+#include "../model/flashnext/geometry.h"
 
 #ifdef __HIPCC__
 #define PLE_ROW_HD __host__ __device__ __attribute__((always_inline))
@@ -16,8 +17,8 @@ namespace crucible {
 // row: word 0 is the fp16 scale, then 10K words of 160 K-bit symbols.
 template <int K>
 PLE_ROW_HD inline uint32_t PleRowSymbol(const uint16_t* row, int jj) {
-  constexpr int Words = 10 * K;
-  const int j = (jj + 160) % 160;
+  constexpr int Words = (kPleRowDim / 16) * K;
+  const int j = (jj + kPleRowDim) % kPleRowDim;
   const int bit = j * K, w = bit >> 4, sh = bit & 15;
   uint32_t v = row[1 + w];
   if (w + 1 < Words) v |= (uint32_t)row[2 + w] << 16;

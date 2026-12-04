@@ -872,6 +872,171 @@ class PackTest(unittest.TestCase):
         self.assertEqual(argv[:3], ["py", "-m", "server"])
 
 
+class YarnStateDirTest(Base):
+    """Issue 17: a context above 262,144 tokens (YaRN) keeps the conversation states in memory in this version. Setup
+    refuses an explicit --state-dir with it, and says why a saved or default state folder is off."""
+
+    REASON = "conversation cache: in memory only (no state folder: contexts above 262,144 tokens keep states in memory)"
+
+    def test_an_explicit_state_dir_with_a_yarn_context_is_refused_before_any_change(self):
+        sd = self.t / "home/states"
+        for argv in (["--streams", "1", "--ctx", "524288"], ["--layout", "long"], ["--layout", "two-long"]):
+            with self.subTest(argv=argv):
+                host = wire(self.t)
+                with self.assertRaises(SystemExit) as stop:
+                    self.setup(["--yes", "--state-dir", str(sd), *argv], host=host)
+                out = "\n".join(host.lines)
+                self.assertEqual(stop.exception.code, 2, out)
+                self.assertIn(settings_mod.STATE_DIR_YARN_REFUSAL, host.lines)
+                self.assertEqual(host.runner.calls, [])
+                self.assertEqual(host.runner.spawned, [])
+                self.assertFalse(sd.exists())
+                self.assertFalse((self.repo / ".crucible/config.json").exists())
+
+    def test_an_explicit_state_dir_with_a_plain_context_is_kept(self):
+        sd = self.t / "home/states"
+        code, host, out = self.setup(["--yes", "--state-dir", str(sd), "--streams", "1", "--ctx", "262144"])
+        self.assertEqual(code, 0, out)
+        argv = host.runner.spawned[0]["argv"]
+        self.assertEqual(argv[argv.index("--state-dir") + 1], str(sd))
+
+    def test_a_default_state_folder_with_a_yarn_layout_is_off_and_setup_and_status_say_why(self):
+        code, host, out = self.setup(["--yes", "--layout", "long"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--state-dir", host.runner.spawned[0]["argv"])
+        self.assertIn(self.REASON, out)
+        host = wire(self.t)
+        self.assertEqual(cli.main(["status"], host=host, repo=self.repo), 0)
+        self.assertIn(self.REASON, host.lines)
+        s = self.settings(wire(self.t))
+        self.assertIn("(no state folder: contexts above 262,144 tokens keep states in memory)", settings_mod.stop_note(s))
+        row = {r.id: r for r in doctor.run_checks(wire(self.t), s)}["state-dir"]
+        self.assertEqual(row.detail, "the conversation cache stays in memory (contexts above 262,144 tokens keep states in memory)")
+
+    def test_the_dry_run_of_setup_with_a_yarn_layout_says_why(self):
+        code, host, out = self.setup(["--yes", "--dry-run", "--layout", "long"])
+        self.assertIn(self.REASON, out)
+
+    def test_a_saved_state_folder_with_a_yarn_context_is_off_and_setup_says_why(self):
+        sd = self.t / "home/states"
+        self.assertEqual(self.setup(["--yes", "--state-dir", str(sd)])[0], 0)
+        code, host, out = self.setup(["--yes", "--streams", "1", "--ctx", "524288"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--state-dir", host.runner.spawned[0]["argv"])
+        self.assertIn(self.REASON, out)
+
+    def test_interactive_setup_with_a_yarn_layout_does_not_ask_for_a_state_folder(self):
+        host = wire(self.t, prompt=FakePrompt())
+        host.is_tty = True
+        code, host, out = self.setup(["--layout", "long"], host=host)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Folder for the conversation cache on the disk (type none to keep it in memory)", host.prompt.asked)
+        self.assertIn(self.REASON, out)
+
+    def test_interactive_setup_after_a_saved_no_state_dir_offers_none_as_the_default(self):
+        # Issue 17 review L2: the folder question showed the text "None" as its default. The default is now "none",
+        # the word that the question names, so Enter keeps the saved choice (the cache stays in memory).
+        self.assertEqual(self.setup(["--yes", "--no-state-dir"])[0], 0)
+        defaults = {}
+
+        class Recorder(FakePrompt):
+            def __call__(self, question, default=""):
+                defaults[question] = default
+                return super().__call__(question, default)
+
+        host = wire(self.t, prompt=Recorder())
+        host.is_tty = True
+        code, host, out = self.setup([], host=host)
+        self.assertEqual(code, 0, out)
+        question = "Folder for the conversation cache on the disk (type none to keep it in memory)"
+        self.assertEqual(defaults[question], "none")
+        self.assertNotIn("None", defaults.values())
+        self.assertNotIn("--state-dir", host.runner.spawned[0]["argv"])
+        self.assertIs(json.loads((self.repo / ".crucible/config.json").read_text())["no_state_dir"], True)
+
+    def test_no_state_dir_with_a_yarn_context_is_accepted_with_no_new_message(self):
+        code, host, out = self.setup(["--yes", "--no-state-dir", "--layout", "long"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--state-dir", host.runner.spawned[0]["argv"])
+        self.assertNotIn(settings_mod.STATE_DIR_YARN_REFUSAL, out)
+        self.assertNotIn("contexts above 262,144 tokens", out)
+
+    def test_the_refusal_is_two_short_sentences_that_name_the_ways_out(self):
+        text = settings_mod.STATE_DIR_YARN_REFUSAL
+        sentences = [x for x in text.split(". ") if x]
+        self.assertEqual(len(sentences), 2, text)
+        for sentence in sentences:
+            self.assertLessEqual(len(sentence.split()), 25, sentence)
+        for words in ("262,144", "YaRN", "Remove --state-dir", "--layout default", "--ctx 262144"):
+            self.assertIn(words, text)
+        self.assertNotIn("\u2014", text)
+
+    def test_doctor_with_state_dir_and_a_saved_yarn_context_gives_the_same_refusal(self):
+        self.assertEqual(self.setup(["--yes", "--layout", "long"])[0], 0)
+        host = wire(self.t)
+        with self.assertRaises(SystemExit) as stop:
+            cli.main(["doctor", "--state-dir", str(self.t / "home/states")], host=host, repo=self.repo)
+        self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(host.lines, [settings_mod.STATE_DIR_YARN_REFUSAL])
+
+    def plain_lines(self):
+        host = wire(self.t)
+        self.assertEqual(cli.main(["status"], host=host, repo=self.repo), 0)
+        s = self.settings(wire(self.t))
+        row = {r.id: r for r in doctor.run_checks(wire(self.t), s)}["state-dir"]
+        return host.lines, settings_mod.stop_note(s), row.detail
+
+    def test_a_saved_no_state_dir_choice_with_yarn_gives_the_plain_line(self):
+        # Review M1: --no-state-dir is the user's choice, so status, doctor and stop do not name YaRN as the cause.
+        self.assertEqual(self.setup(["--yes", "--no-state-dir", "--layout", "long"])[0], 0)
+        self.assertIs(json.loads((self.repo / ".crucible/config.json").read_text())["no_state_dir"], True)
+        status, stop, row = self.plain_lines()
+        self.assertIn("conversation cache: in memory only (no state folder)", status)
+        self.assertEqual(stop, "The conversation cache is in memory only (no state folder), so it is lost.")
+        self.assertEqual(row, "the conversation cache stays in memory (--no-state-dir)")
+
+    def test_a_saved_no_state_dir_choice_stays_with_a_later_plain_layout(self):
+        self.assertEqual(self.setup(["--yes", "--no-state-dir", "--layout", "long"])[0], 0)
+        code, host, out = self.setup(["--yes", "--layout", "default"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--state-dir", host.runner.spawned[0]["argv"])
+        self.assertIs(json.loads((self.repo / ".crucible/config.json").read_text())["no_state_dir"], True)
+
+    def test_a_later_state_dir_with_a_plain_context_clears_the_choice(self):
+        sd = self.t / "home/states"
+        self.assertEqual(self.setup(["--yes", "--no-state-dir"])[0], 0)
+        code, host, out = self.setup(["--yes", "--state-dir", str(sd)])
+        self.assertEqual(code, 0, out)
+        argv = host.runner.spawned[0]["argv"]
+        self.assertEqual(argv[argv.index("--state-dir") + 1], str(sd))
+        saved = json.loads((self.repo / ".crucible/config.json").read_text())
+        self.assertEqual((saved["no_state_dir"], saved["state_dir"]), (False, str(sd)))
+        self.assertIsNotNone(self.settings(wire(self.t)).state_dir)
+
+    def test_an_old_config_without_the_choice_keeps_the_yarn_reason_and_gets_the_default_folder_back(self):
+        # A config of v0.40.0 has no "no_state_dir" key: its saved "no folder" with a YaRN context came from YaRN
+        # (settings.py, the saved "no folder" of a YaRN layout).
+        self.assertEqual(self.setup(["--yes", "--layout", "long"])[0], 0)
+        path = self.repo / ".crucible/config.json"
+        saved = json.loads(path.read_text())
+        saved.pop("no_state_dir", None)
+        self.assertIsNone(saved["state_dir"])
+        path.write_text(json.dumps(saved))
+        status, stop, row = self.plain_lines()
+        self.assertIn(self.REASON, status)
+        self.assertIsNotNone(self.settings(wire(self.t), layout="default").state_dir)
+
+    def test_the_plain_in_memory_wording_does_not_change(self):
+        self.assertEqual(self.setup(["--yes", "--no-state-dir"])[0], 0)
+        host = wire(self.t)
+        self.assertEqual(cli.main(["status"], host=host, repo=self.repo), 0)
+        self.assertIn("conversation cache: in memory only (no state folder)", host.lines)
+        s = self.settings(wire(self.t))
+        self.assertEqual(settings_mod.stop_note(s), "The conversation cache is in memory only (no state folder), so it is lost.")
+        row = {r.id: r for r in doctor.run_checks(wire(self.t), s)}["state-dir"]
+        self.assertEqual(row.detail, "the conversation cache stays in memory (--no-state-dir)")
+
+
 if __name__ == "__main__":
     unittest.main()
 

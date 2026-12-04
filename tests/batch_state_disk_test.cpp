@@ -139,7 +139,7 @@ void YarnStatesStayOffDisk() {
   assert(cache.Capture(x, yarn, {16, CacheRetention::Session}, 64, uint64_t(64) << 30,
                        [&] { return Make(key, false, x.size() - 1); }));
   assert(tier.FlushHost(cache) == 0);
-  assert(tier.Drain(30) && !tier.Holds(key, yarn) && !tier.Holds(key, Policy()));
+  assert(tier.Drain(kDrainS) && !tier.Holds(key, yarn) && !tier.Holds(key, Policy()));
   // A YaRN request reads nothing: a stage says "rope", and Take and Peek give no state.
   DiskQuery query = Query(x);
   query.policy = yarn;
@@ -147,7 +147,7 @@ void YarnStatesStayOffDisk() {
   assert(status.state == StageState::None && status.reason == "rope");
   assert(!tier.Take(query, 0).snapshot && tier.Peek(query) == 0);
   // The plain states keep the tier: the same key under the plain tenant goes to disk.
-  assert(tier.Spill(key, Policy(), entry, UINT64_MAX) && tier.Drain(30) && tier.Holds(key, Policy()));
+  assert(tier.Spill(key, Policy(), entry, UINT64_MAX) && tier.Drain(kDrainS) && tier.Holds(key, Policy()));
 }
 
 // Stage reserves a read before the reader allocates it, so MemAvailable does not show those bytes
@@ -162,7 +162,7 @@ void SpillRoomLeavesUnallocatedReads() {
   Tier tier(options, false);
   const auto x = Tokens(1, 40), y = Tokens(101, 40);
   const auto xs = Make(std::span<const int>(x).first(16), false, x.size() - 1);
-  assert(tier.Disk().Spill(xs->hist, Policy(), false, false, false, xs, *xs).empty() && tier.Drain(30));
+  assert(tier.Disk().Spill(xs->hist, Policy(), false, false, false, xs, *xs).empty() && tier.Drain(kDrainS));
   assert(tier.Stage(Query(x), 0, UINT64_MAX).state == StageState::Reading);
   while (waiting == 0) std::this_thread::yield();
   const uint64_t pending = xs->bytes.size();
@@ -173,7 +173,7 @@ void SpillRoomLeavesUnallocatedReads() {
   assert(!tier.Spill(std::span<const int>(y).first(16), Policy(), entry, pending + need - 1));  // refused: memory
   release.set_value();
   assert(StageWait(tier, Query(x), 0).state == StageState::Ready && tier.Disk().UnallocatedReadBytes() == 0);
-  assert(tier.Spill(std::span<const int>(y).first(16), Policy(), entry, need) && tier.Drain(30));
+  assert(tier.Spill(std::span<const int>(y).first(16), Policy(), entry, need) && tier.Drain(kDrainS));
 }
 
 // the writer's queue is pinned memory beside the cache. It counts in the budget (Outside) for the next save,
@@ -209,7 +209,7 @@ void QueueCountsInTheBudget() {
   assert(save(401) && tier.Disk().QueuedBytes() == payload * 2 && cache.Bytes() == payload * 2);
   assert(cache.Bytes() + tier.Disk().QueuedBytes() == payload * 4);  // the budget and the slack, never more
   release.set_value();
-  assert(tier.Drain(30) && tier.Disk().QueuedBytes() == 0);
+  assert(tier.Drain(kDrainS) && tier.Disk().QueuedBytes() == 0);
   const auto held = [&](int first) { auto key = ids(first); key.resize(16); return tier.Holds(key, Policy()); };
   assert(held(1) && held(101) && !held(201));
 }
@@ -226,7 +226,7 @@ void QueueFallsAfterMemoryLeaves() {
   std::shared_ptr<const void> keep(xs.get(), [&, xs](const void*) { counted_at_release = tier.Disk().QueuedBytes(); });
   const uint64_t payload = xs->bytes.size();
   assert(tier.Disk().Spill(xs->hist, Policy(), false, false, false, std::move(keep), *xs).empty());
-  assert(tier.Drain(30) && tier.Disk().QueuedBytes() == 0);
+  assert(tier.Drain(kDrainS) && tier.Disk().QueuedBytes() == 0);
   assert(counted_at_release == payload);
 }
 
@@ -261,7 +261,7 @@ void DirectSpill() {
     assert(tier.SpillDirect(tail, Policy(), false, refused, bytes, need, need - 1, save) == "memory" && saves == 0);
     // `need`, not the whole state, must fit the room (the shared chunks are in host memory already).
     assert(tier.SpillDirect(tail, Policy(), false, refused, bytes, need, need, save) == "queued" && saves == 1);
-    assert(tier.Drain(30) && tier.Disk().Present(tail, Policy(), false));
+    assert(tier.Drain(kDrainS) && tier.Disk().Present(tail, Policy(), false));
     // The same state again: on disk, no device copy.
     assert(tier.SpillDirect(tail, Policy(), false, "host", bytes, need, UINT64_MAX, save) == "present" && saves == 1);
     // The writer holds one state and another one waits: the queue is full, so no device copy.
@@ -278,7 +278,7 @@ void DirectSpill() {
     assert(tier.SpillDirect(std::span<const int>(c).first(30), Policy(), false, "budget", bytes, need, UINT64_MAX,
                             save) == "busy" && saves == 1);
     release.set_value();
-    assert(tier.Drain(30));
+    assert(tier.Drain(kDrainS));
   }
   {
     auto small = options;
@@ -317,7 +317,7 @@ void InRunFrontier() {
   assert(tier.Stage(query, 0, UINT64_MAX).reason == "nostate");
   // The host cache evicts it while the turn waits: the writer puts it on disk in this process.
   const auto entry = std::make_shared<const Cache::Entry>(Cache::Entry{{}, frontier, CacheRetention::Session});
-  assert(tier.Spill(frontier->hist, Policy(), entry, UINT64_MAX) && tier.Drain(30));
+  assert(tier.Spill(frontier->hist, Policy(), entry, UINT64_MAX) && tier.Drain(kDrainS));
   status = tier.Stage(query, 24, UINT64_MAX);  // a host entry of the same length still wins
   assert(status.state == StageState::None && status.tokens == 24 && status.reason == "floor");
   // The read room is the last guard ("room"), as the host reserve was before.
@@ -328,7 +328,7 @@ void InRunFrontier() {
   // A poll of the held read never starts a second read, even when a longer state reaches the disk (rule 1).
   const auto longer = Make(std::span<const int>(turn1).first(32), false, turn1.size() - 3);
   const auto longer_entry = std::make_shared<const Cache::Entry>(Cache::Entry{{}, longer, CacheRetention::Session});
-  assert(tier.Spill(longer->hist, Policy(), longer_entry, UINT64_MAX) && tier.Drain(30));
+  assert(tier.Spill(longer->hist, Policy(), longer_entry, UINT64_MAX) && tier.Drain(kDrainS));
   status = StageWait(tier, query, 12);
   assert(status.state == StageState::Ready && status.tokens == 24 && status.reason.empty());
   assert(tier.Disk().StagedBytes() == frontier->bytes.size());
@@ -547,7 +547,7 @@ void StageWaitsForWriter() {
   assert(ready.snapshot && ready.meta.key.size() == 30 && !ready.meta.resume.prompt_only);
   assert(ready.snapshot->hist == saved->hist && ready.snapshot->bytes == saved->bytes);  // Save's bytes
   tier.Consume(ready);
-  assert(tier.Drain(30));
+  assert(tier.Drain(kDrainS));
 }
 
 // The same-second proof flag (serve --state-disk-write-delay-ms): each write waits, and the start line says so
@@ -567,7 +567,7 @@ void WriteDelay() {
     assert(tier.Disk().Spill(as->hist, Policy(), false, false, false, as, *as).empty());
     // Inside the delay the state is not on disk yet; the stage waits for it.
     assert(tier.Stage(Query(a), 0, UINT64_MAX).reason == "writing");
-    assert(tier.Drain(30) && tier.Disk().Present(as->hist, Policy(), false));
+    assert(tier.Drain(kDrainS) && tier.Disk().Present(as->hist, Policy(), false));
     assert(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(300));
   }
   // Every tier has stopped: no thread logs now.
@@ -637,7 +637,7 @@ void ReadVictimSkipsQueueLimit() {
   const auto d_entry = std::make_shared<const Cache::Entry>(Cache::Entry{{}, ds, CacheRetention::Session});
   assert(!tier.Spill(ds->hist, Policy(), d_entry, 1, true) && tier.LastSpill() == "memory");
   release.set_value();
-  assert(tier.Drain(30) && tier.Disk().Present(cs->hist, Policy(), false));
+  assert(tier.Drain(kDrainS) && tier.Disk().Present(cs->hist, Policy(), false));
 }
 
 // Start plan B3 (a load test: `host_evict ... disk=refused spill=memory kept=1`, then `stage ... reason=room`, then
@@ -777,7 +777,7 @@ void HoldSendsReleasedTailToDisk() {
   std::shared_ptr<const Snapshot> saved;
   const auto save = [&] { return saved = Make(tail, true, 0); };
   assert(tier.SpillDirect(tail, Policy(), false, refused, 3030, 1000, UINT64_MAX, save) == "queued");
-  assert(tier.Drain(30) && tier.Disk().Present(tail, Policy(), false));
+  assert(tier.Drain(kDrainS) && tier.Disk().Present(tail, Policy(), false));
   const auto status = StageWait(tier, Query(b), 0);
   assert(status.state == StageState::Ready && status.tokens == 30);
   const auto ready = tier.Take(Query(b), 0);
@@ -857,7 +857,7 @@ void TailTakesPrefixQueuePlace() {
   assert(ready.snapshot && ready.meta.key.size() == 30 && !ready.meta.resume.prompt_only);
   assert(ready.snapshot->hist == saved->hist && ready.snapshot->bytes == saved->bytes);  // Save's bytes
   tier.Consume(ready);
-  assert(tier.Drain(30) && tier.Disk().QueuedBytes() == 0);
+  assert(tier.Drain(kDrainS) && tier.Disk().QueuedBytes() == 0);
   status = StageWait(tier, Query(regen), 0);
   assert(status.state == StageState::None && status.reason == "nostate");
   assert(tier.Disk().Present(d->hist, Policy(), false) && tier.Disk().Present(c->hist, Policy(), false));
@@ -908,7 +908,7 @@ void PrefixStaysWithoutRoom() {
   assert(other.Disk().Spill(t30->hist, Policy(), false, false, false, t30, *t30) == "busy");
   assert(other.Holds(t16->hist, Policy()));
   release.set_value();
-  assert(tier.Drain(30) && other.Drain(30));
+  assert(tier.Drain(kDrainS) && other.Drain(kDrainS));
   assert(tier.Disk().QueuedBytes() == 0 && other.Disk().QueuedBytes() == 0);
 }
 
@@ -938,7 +938,7 @@ void HandoverDrainBound() {
     assert(!DrainHandover(short_bound, true, [&](double seconds) { return tier.Drain(seconds); }));
     const auto waited = std::chrono::steady_clock::now() - start;
     assert(waited >= std::chrono::milliseconds(190) && waited < std::chrono::milliseconds(1200));
-    assert(tier.Drain(30) && tier.Disk().Present(as->hist, Policy(), false));
+    assert(tier.Drain(kDrainS) && tier.Disk().Present(as->hist, Policy(), false));
   }
 }
 
@@ -957,15 +957,15 @@ void ForkPointChecks() {
   assert(tier.SpillFork(std::span<const int>(ids.data(), 8), Policy(), false, tail, true, 1, 100, UINT64_MAX, save) == "short");
   assert(tier.ForkFloor(point, Policy()) == 0);
   const auto low = Make(std::span<const int>(ids.data(), 20), true, 0), base = Make(tail, true, 0);
-  assert(tier.Disk().Spill(low->hist, Policy(), false, false, false, low, *low).empty() && tier.Drain(30));
+  assert(tier.Disk().Spill(low->hist, Policy(), false, false, false, low, *low).empty() && tier.Drain(kDrainS));
   assert(tier.ForkFloor(point, Policy()) == 20 && tier.ForkFloor(tail, Policy()) == 20);
-  assert(tier.Disk().Spill(base->hist, Policy(), false, false, false, base, *base).empty() && tier.Drain(30));
+  assert(tier.Disk().Spill(base->hist, Policy(), false, false, false, base, *base).empty() && tier.Drain(kDrainS));
   assert(tier.ForkFloor(point, Policy()) == 20);
   // M1: a tail that is on disk but that this release did not queue may hold the bytes of another
   // computation of the same tokens (a retry after another restore point). The fork point must not derive from it.
   const size_t entries = tier.Disk().Entries();
   assert(tier.SpillFork(point, Policy(), false, tail, false, 1, 100, UINT64_MAX, save) == "base" && saves == 0);
-  assert(tier.Drain(30) && tier.Disk().Entries() == entries && !tier.Disk().Present(point, Policy(), false));
+  assert(tier.Drain(kDrainS) && tier.Disk().Entries() == entries && !tier.Disk().Present(point, Policy(), false));
   // M2: a copy that throws (SaveDerived and SplitAtSources throw logic_error) loses the point; it does not throw.
   const auto broken = [&]() -> std::shared_ptr<const Snapshot> { ++saves; throw std::logic_error("fork copy"); };
   assert(tier.SpillFork(point, Policy(), false, tail, true, 1, 100, UINT64_MAX, broken) == "fault" && saves == 1);
@@ -974,7 +974,7 @@ void ForkPointChecks() {
   assert(tier.SpillFork(point, Policy(), false, tail, true, 1, 100, 99, save) == "memory" && saves == 0);
   assert(tier.SpillFork(point, Policy(), false, tail, true, 1, 100, UINT64_MAX, save) == "policy" && saves == 1);
   const auto whole = Make(point, true, 0);
-  assert(tier.Disk().Spill(whole->hist, Policy(), false, false, false, whole, *whole).empty() && tier.Drain(30));
+  assert(tier.Disk().Spill(whole->hist, Policy(), false, false, false, whole, *whole).empty() && tier.Drain(kDrainS));
   assert(tier.SpillFork(point, Policy(), false, tail, true, 1, 100, UINT64_MAX, save) == "present" && saves == 1);
 }
 
@@ -997,14 +997,14 @@ int main() {
     assert(hit && hit->snapshot->hist.size() == 21);
     x_tail = hit->snapshot;
     assert(Capture(cache, y, 16) && Capture(cache, z, 16));  // the superseded frontier leaves, not to disk
-    assert(tier.Drain(30) && tier.Disk().Entries() == 0);
+    assert(tier.Drain(kDrainS) && tier.Disk().Entries() == 0);
     for (uint64_t i = 0; i < Cache::kIdleRounds * 2; ++i)
       assert(cache.Find(y, Policy(), 39, 39, 8) && cache.Find(z, Policy(), 39, 39, 8));
     assert(Capture(cache, w, 16));  // the idle tail leaves to disk
-    assert(tier.Drain(30) && tier.Disk().Entries() == 1);
+    assert(tier.Drain(kDrainS) && tier.Disk().Entries() == 1);
     // A stopping engine writes the host entries that are not superseded.
     const size_t before = tier.Disk().Entries();
-    assert(tier.FlushHost(cache) >= 1 && tier.Drain(30) && tier.Disk().Entries() > before);
+    assert(tier.FlushHost(cache) >= 1 && tier.Drain(kDrainS) && tier.Disk().Entries() > before);
   }
   {
     // A stop flush skips superseded entries: v's frontier, superseded by its tail.
@@ -1014,7 +1014,7 @@ int main() {
     Cache cache(64 * 4, {}, 2);
     const auto v = Tokens(401, 40);
     assert(Capture(cache, v, 16) && Tail(cache, v, 21) && cache.FindTail(Tokens(401, 30), Policy()));
-    assert(tier.FlushHost(cache) == 1 && tier.Drain(30) && tier.Disk().Entries() == 1);
+    assert(tier.FlushHost(cache) == 1 && tier.Drain(kDrainS) && tier.Disk().Entries() == 1);
     assert(!tier.Disk().Present(std::vector<int>(v.begin(), v.begin() + 16), Policy(), false));
     assert(tier.Disk().Present(std::vector<int>(v.begin(), v.begin() + 21), Policy(), false));
   }

@@ -56,10 +56,13 @@
 #include "exl3/exl3_ring.h"
 #include "exl3/ring_rows.h"
 #include "runtime/pass_rows.h"
+#include "runtime/verify_dispatch.h"
 
 #include "layers/gdn_rows.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
+#include "layers/loop_adapter_device.h"
+#include "runtime/loop_request.h"
 #include "layers/prefill_moe.h"
 #include "layers/prefill_moe_pair.h"
 #include "layers/prefill_moe_tile.h"
@@ -80,6 +83,9 @@
 #include "layers/numerics.h"
 #include "layers/kernels/prefill_qsa.h"
 #include "model/flashnext/vision.h"
+#ifdef QWEN4_MODEL_TARGET
+#include "layers/qwen4_kernels.h"
+#endif
 
 using namespace crucible;
 
@@ -159,7 +165,19 @@ class Engine {
     // x4-tail: join rows only with "L+T"; else 0, and the row buffers hold the launch rows as before.
     pf_join_rows_ = PrefillJoinSetting(launch_value, prefill_rows_);
     pf_room_rows_ = PrefillRoomRows(pf_launch_rows_, pf_join_rows_);
-    lookahead_.Init(m_.static_base, m_.static_bytes, streaming, MoeSgHoldsLookahead(moe_b128_));
+#ifdef MODULAR_BUILD
+    lookahead_.AddHook(HcLookaheadInit);
+    lookahead_.AddHook(DecodePolicyLookaheadInit);
+    lookahead_.AddHook(DecodePolicyHiLookaheadInit);
+    lookahead_.AddHook(DecodeBaseLookaheadInit);
+    lookahead_.AddHook(DecodeRingLookaheadInit);
+    lookahead_.AddHook(DecodeMoeSgLookaheadInit);
+#if CRUCIBLE_DEBUG_NONFINITE & 1
+    RegisterNonfiniteHook(QsaTakeNonfiniteSites);
+    RegisterNonfiniteHook(PrefillMoeTakeNonfiniteSites);
+#endif
+#endif
+    lookahead_.Init(m_.static_base, m_.static_bytes, streaming && !m_.native_fp8_bf16, MoeSgHoldsLookahead(moe_b128_));
     if (!draft_chain_.Default())
       std::fprintf(stderr, "draft chain: %s (CRUCIBLE_DRAFT_CHAIN)\n", DraftChainLabel(draft_chain_).c_str());
     // Row buffers hold a packed verify pass (kPackedRows) or one bulk launch with its join rows (PrefillRoomRows).
@@ -178,14 +196,14 @@ class Engine {
 
     logits_ = Scratch<float>((size_t)kPackedRows * kVocab);
     tok_ = Zeros<int>(capacity);
-    rows_ = Zeros<int64_t>(capacity * 16);
+    rows_ = Zeros<int64_t>(capacity * kPleHeads);
     if (m_.ple.host) {
-      ple_packed_ = Zeros<uint16_t>((size_t)capacity * 16 * m_.ple.RowWords());
-      // A BF16 row (160 words) does not fit the K-bit stage; it gets its own whole-launch stage (ple_stage.h).
-      if (m_.ple.bf16) ple_stage16_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * 16 * kPleRowDim>>();
-      // An 8-bit row (the h6_ng8 table) has 81 words.
-      else if (m_.ple.RowWords() > 61) ple_stage8_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * 16 * 81>>();
-      else ple_stage_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * 16 * 61>>();
+      ple_packed_ = Zeros<uint16_t>((size_t)capacity * kPleHeads * m_.ple.RowWords());
+      // A BF16 row does not fit the K-bit stage; it gets its own whole-launch stage (ple_stage.h).
+      if (m_.ple.bf16) ple_stage16_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * kPleRowDim>>();
+      // An 8-bit row (the h6_ng8 table or FP8 PLE) uses the 81-word stage.
+      else if (m_.ple.RowWords() > 61) ple_stage8_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 81>>();
+      else ple_stage_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 61>>();
     }
     ids_ = Zeros<int>(kPackedRows);
     HIP_OK(hipEventCreateWithFlags(&host_wait_, hipEventDisableTiming));
@@ -196,12 +214,14 @@ class Engine {
       HIP_OK(hipEventCreateWithFlags(&lead_ready_, hipEventDisableTiming));
     }
     mtp_stacks_ = Scratch<float>((size_t)kMaxRows * kWide);
-    xh_capacity_ = std::max({kXh, (size_t)capacity * 10240, MoeDownXhOffset() + MoeDownHalves(kPackedRows)});
+    xh_capacity_ = std::max({kXh, (size_t)capacity * (size_t)std::max(kWide, kGdnQkvWidth),
+                             MoeDownXhOffset() + MoeDownHalves(kPackedRows)});
     xh_ = Scratch<__half>(xh_capacity_);
     mE_ = Scratch<float>(kMaxRows * kHidden);
     mN_ = Scratch<float>(kMaxRows * kWide);
     mhp_ = Scratch<float>(kMaxRows * kWide);
     mep_ = Scratch<float>(kMaxRows * kHidden);
+    LoadLoopAdapter(capacity);
     AddSequence();
     sequence_ = sequences_[0].get();
     // QSA runs at most kPrefillCoreRows rows per call.
@@ -216,10 +236,24 @@ class Engine {
     mapj_ = Zeros<int>(kPackedRows * kTopK);
     rowl_ = Zeros<int>(MoeExpertJobs(kPackedRows) * kMaxRows);
     moe_done_ = Zeros<unsigned>(MoeExpertJobs(kPackedRows));
-    if (MoeSgCtlNeeded(moe_b128_)) {
+    if (!m_.native_fp8_bf16 && MoeSgCtlNeeded(moe_b128_)) {
       moe_sg_ctl_ = Zeros<unsigned>(kSgCtlWords);
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.native_fp8_bf16) {
+      fp8_u_exp_ = Zeros<int>(kExperts);
+      fp8_u_off_ = Zeros<int>(kExperts + 1);
+      fp8_u_rows_ = Zeros<int>(kPackedRows * kTopK);
+      fp8_slot_map_ = Zeros<int>(kPackedRows * kTopK);
+      fp8_num_unique_ = Zeros<int>(1);
+      fp8_moe_mid_ = Scratch<float>((size_t)kPackedRows * kTopK * kMoeInter);
+      fp8_moe_dn_ = Scratch<float>((size_t)kPackedRows * kTopK * kHidden);
+      fp8_sh_g_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
+      fp8_sh_u_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
+      fp8_sh_dn_ = Scratch<float>((size_t)kPackedRows * kHidden);
+    }
+#endif
     moe_sync_ = Zeros<unsigned>(kMoeStageWords);
     qsa_sync_ = Zeros<unsigned>(4);
     hcw_ = HcW2Alloc();
@@ -231,6 +265,11 @@ class Engine {
     if (compact_state_)
       std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_), SequenceState::FixedBytes());
+    if (loop_loaded_)
+      std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
+                   LoopExtraGdn(), LoopExtraQsa(),
+                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()),
+                   SequenceState::FixedBytesWithExtra(LoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
     if (!warmup || std::string(warmup) != "0") WarmUp();
@@ -252,7 +291,7 @@ class Engine {
     draft_dense_ = nullptr;
     draft_size_ = 0;
     draft_last_only_ = last_only || !blocks.empty();
-    if (blocks.empty()) return;
+    if (blocks.empty() || m_.head.IsBf16()) return;
     const int limit = dense ? kVocab : kVocab / 128;
     if (!ValidDraftSelection(blocks, limit)) {
       std::fprintf(stderr, "draft selection must be sorted unique IDs in [0, %d)\n", limit);
@@ -297,6 +336,9 @@ class Engine {
       HIP_OK(hipMemset(const_cast<void*>(span.pointer), 0, span.bytes));
     sequence_->hist.clear();
     sequence_->retained.Reset();
+    sequence_->gdn_lazy = false;
+    sequence_->gdn_bf16 = false;
+    sequence_->gdn_bf16_unknown = false;
     DraftHead({}, true);
     draft_margin_ = INFINITY;
     overlap_.reset();
@@ -387,12 +429,29 @@ class Engine {
 
   // S_true in every GDN state of `s` before a small-row forward reads it (a bulk prefill or a restore may
   // have left the lazy form, prefill_gdn.h). Once per request; a no-op kernel for heads whose scale is 1.
+  // When CRUCIBLE_GDN_STATE_BF16=1, also packs the materialized state into tight BF16 once before decode/verify.
   void MaterializeGdn(SequenceState& s) {
-    if (!s.gdn_lazy) return;
+    if (s.gdn_lazy) {
+      std::vector<float*> states;
+      for (const auto& [layer, state] : s.gstate) states.push_back(state);
+      prefill::LaunchGdnMaterialize(states);
+      s.gdn_lazy = false;
+    }
+    if (gdn_state_bf16_ && (!s.gdn_bf16 || s.gdn_bf16_unknown)) {
+      std::vector<float*> states;
+      for (const auto& [layer, state] : s.gstate) states.push_back(state);
+      LaunchGdnStateFp32ToBf16(states);
+      s.gdn_bf16 = true;
+      s.gdn_bf16_unknown = false;
+    }
+  }
+  void EnsureGdnFp32(SequenceState& s) {
+    if (!s.gdn_bf16 && !(gdn_state_bf16_ && s.gdn_bf16_unknown)) return;
     std::vector<float*> states;
     for (const auto& [layer, state] : s.gstate) states.push_back(state);
-    prefill::LaunchGdnMaterialize(states);
-    s.gdn_lazy = false;
+    LaunchGdnStateBf16ToFp32(states);
+    s.gdn_bf16 = false;
+    s.gdn_bf16_unknown = false;
   }
 
   // Runs rows tokens[0..R) at positions pos0..pos0+R-1; returns greedy ids.
@@ -400,9 +459,11 @@ class Engine {
   // commit: rows of this forward whose GDN updates are certain (R unless verifying).
   std::vector<int> Forward(const int* tokens, int R, int replay, int commit,
                            const std::string& dump = "", int mtp_pos = -1) {
+    InPrefillScope decode_scope(in_prefill_, false);
     SettlePleSide();
     const int pos0 = (int)sequence_->hist.size();
-    if (!ContextRowsFit(pos0, R, sequence_->capacity, kMaxRows)) {
+    const int row_limit = R > kMaxRows ? SpanRows() : kMaxRows;
+    if (!ContextRowsFit(pos0, R, sequence_->capacity, row_limit) || !VerifyScratchFits(R)) {
       std::fprintf(stderr, "context full or invalid forward row count\n");
       std::exit(1);
     }
@@ -411,7 +472,7 @@ class Engine {
       std::fprintf(stderr, "token IDs must be in [0, %d)\n", kVocab);
       std::exit(2);
     }
-    if (mtp_pos >= 0 && !ContextRowsFit(mtp_pos, R - 1, sequence_->mtp_capacity, kMaxRows)) {
+    if (mtp_pos >= 0 && !OverlappingMtpWindowFits(mtp_pos, R, sequence_->mtp_capacity)) {
       std::fprintf(stderr, "invalid overlapping MTP window\n");
       std::exit(2);
     }
@@ -425,22 +486,28 @@ class Engine {
     const Plans& P = PlansFor(R);
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_, tokens, R);
-    host_rows_.FillTo(rows_, R * 16, [&](int64_t* rows) { PleRows(pos0, R, rows); });
-    PleRowsUploaded(host_rows_.data(), R * 16);
+    host_rows_.FillTo(rows_, R * kPleHeads, [&](int64_t* rows) { PleRows(pos0, R, rows); });
+    PleRowsUploaded(host_rows_.data(), R * kPleHeads);
     profile_scope_ = "verify:";
     Mark("start");
     EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, H_);
     OverlayImages(*sequence_, pos0, R, H_, kWide);
     Mark("embed");
     Dump(dump, 0, R);
-    RunTrunk([&](int) { Ple(R, pos0); Mark("ple"); },
-             [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
-             [&](int l) { Dump(dump, l + 1, R); });
+    LoopPassScope loop_scope(loop_active_passes_, loop_pass_, ActivePassLoop());
+    RunActiveTrunk(R, H_, kWide,
+                   [&](int) { Ple(R, pos0); Mark("ple"); },
+                   [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
+                   [&](int l) { Dump(dump, l + 1, R); });
     if (mtp_pos >= 0) {
       if (!overlap_) overlap_ = std::make_unique<AsyncHead>();
       HcRead(m_.final_hc, R, false);
       Mark("hc_mix");
       lookahead_.Stop();
+#ifdef QWEN4_MODEL_TARGET
+      if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R);
+      else
+#endif
       overlap_->Begin(P.head, x_, H_, R);
       // Pair each known next token with its exact trunk stack. On rejection,
       // later calls overwrite the unused suffix of the MTP cache.
@@ -461,6 +528,7 @@ class Engine {
   // and the call returns no IDs.
   std::vector<int> Mtp(const float* stacks, const int* tokens, int R, int mpos,
                        bool score = true, bool full_head = false, float* lead_keep = nullptr) {
+    InPrefillScope decode_scope(in_prefill_, false);
     if (!ContextRowsFit(mpos, R, sequence_->mtp_capacity, kMaxRows)) {
       std::fprintf(stderr, "MTP context full or invalid row count\n");
       std::exit(1);
@@ -478,6 +546,14 @@ class Engine {
     profile_scope_ = "mtp:";
     Mark("start");
     MtpPrepKernel<<<R, 1024>>>(m_.embed, tok_, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.native_fp8_bf16) {
+      qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
+      for (int st = 0; st < kStreams; ++st)
+        qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide,
+                                nullptr, R, false, false);
+    } else
+#endif
     RunGroup(P.mtp_in, true, true);
     MtpFuseKernel<<<dim3(kWide / 256, R), 256>>>(mhp_, mep_, H_);
     Mark("mtp_in");
@@ -518,7 +594,14 @@ class Engine {
     } else if (q_head) {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
-    } else RunGroup(head, true, true);
+    } else {
+#ifdef QWEN4_MODEL_TARGET
+      if (m_.head.IsBf16())
+        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
+      else
+#endif
+      RunGroup(head, true, true);
+    }
     if (!q_head)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
@@ -584,6 +667,10 @@ class Engine {
   // with packing allowed builds the 16-row plans.
   int MaxPassRows() {
     if (max_pass_rows_) return max_pass_rows_;
+    if (m_.native_fp8_bf16) {
+      max_pass_rows_ = crucible::MaxPassRows(true);
+      return max_pass_rows_;
+    }
     const Plans& P = PlansFor(kPackedRows);
     bool fit = true;
     for (int l = 0; l < kLayers && fit; ++l) fit = PackedFits(P.L[l].a_in) && PackedFits(P.L[l].a_out);
@@ -916,7 +1003,8 @@ class Engine {
   }
 
   void AddSequence(int capacity = 0) {
-    auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_);
+    auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_,
+                                                 loop_extra_layers_);
     state->rope_mode = rope_.start;
     const auto spans = state->Spans();
     buffers_.insert(buffers_.end(), spans.begin(), spans.end());
@@ -940,12 +1028,13 @@ class Engine {
   // and the scratch is dead before the next layer or an interleaved decode pass starts. Inside each view, buffers
   // whose live ranges never meet share bytes (stage_plan.h, tests/stage_plan_test.cpp): about 117 KB of attention
   // buffers and 127 KB of MoE buffers a prefill row (the plan before arena-trim: 281 KB and 296 KB).
-  // CRUCIBLE_PF_STAGE_SHARE=0 keeps two separate regions.
+  // Shared prefill stage arena (attention and MoE live ranges never overlap).
   // The prefill GEMM groups are all fused packed groups (O % 128 == 0), which never write the fp32 split-K
   // partial. A run with CRUCIBLE_PF_TILES may use an unfused group, which keeps the full workspace.
   // The MoE plain path (fp32 pg and pu) runs only on launches of fewer than kPrefillMoeTileRows rows when every
   // layer takes the tile path on larger ones (MoeAllTile); a pack with a layer that does not keeps pg and pu whole.
   bool MoeAllTile() const {
+    if (m_.native_fp8_bf16) return false;
     if (!prefill_rows_ || NumericsOn("CRUCIBLE_PF_EXACT_SPLIT")) return false;
     const PrefillGemmShape moe = PrefillTilesFromEnv(PrefillTiles{}).Moe(kPrefillMoeTileRows);
     if (!PrefillMoeHalfOut(moe)) return false;
@@ -970,8 +1059,7 @@ class Engine {
     partial_plan_floats_ = crucible::StagePlanFloats(in);
     const crucible::AttentionPlan ap = crucible::PlanAttention(in);
     const crucible::MoePlan mp = crucible::PlanMoe(in);
-    const char* share = crucible::SwitchText("CRUCIBLE_PF_STAGE_SHARE");
-    const bool shared = !(share && std::string(share) == "0");
+    constexpr bool shared = true;
     const StageLayout layout = StageArenaLayout(ap.bytes, mp.bytes, shared);
     char* arena = Scratch<char>(layout.bytes);
     char* at = arena;
@@ -1019,6 +1107,8 @@ class Engine {
     Group a_in, a_out, gu, dn;
     // CRUCIBLE_ABLATE_MODE=request: the ablated output projection of an ablated layer (a_out is then the stock one).
     Group a_out_abl;
+    // CRUCIBLE_LOOP_ADAPTER: standalone shared-expert groups for layers with shared_expert LoRAs.
+    Group sh_gu, sh_dn;
     int kr = 3;  // routed expert K; the shared expert has kr + 2
     // The shared expert's width: kr + 2 on the K3..6 packs, 7 or 8 on the h6_ng8 packs.
     int ks = 5;
@@ -1030,7 +1120,8 @@ class Engine {
     int state_cache = 0;
   };
   // output_abl: CRUCIBLE_ABLATE_MODE=request only, the ablated output projection (output is then the stock one).
-  struct PrefillLayer { PrefillLinear input, output, output_abl; };
+  // sh_gu, sh_dn: CRUCIBLE_LOOP_ADAPTER bulk shared-expert prefill GEMMs for layers with shared-expert LoRAs.
+  struct PrefillLayer { PrefillLinear input, output, output_abl, sh_gu, sh_dn; };
   // The bulk MTP warm-up of one row count: fc_embedding and fc_hidden groups, and the MTP layer's input projections.
   struct MtpPrefillPlan {
     std::vector<PrefillLinear> fuse;
@@ -1041,7 +1132,8 @@ class Engine {
     size_t DeviceBytes() const {
       size_t bytes = 0;
       for (const auto& layer : layers)
-        bytes += layer.input.DeviceBytes() + layer.output.DeviceBytes() + layer.output_abl.DeviceBytes();
+        bytes += layer.input.DeviceBytes() + layer.output.DeviceBytes() + layer.output_abl.DeviceBytes() +
+                 layer.sh_gu.DeviceBytes() + layer.sh_dn.DeviceBytes();
       return bytes;
     }
   };
@@ -1136,7 +1228,8 @@ class Engine {
                                   [](const LinJob& j) { return (j.I / 16 / j.S) % lin_ring::kChunk == 0; });
   }
 
-  static constexpr int StaticRows(int R) { return R > kMaxRows ? kPackedRows : R; }
+  static_assert(kHcWRows == kHcWRowsMax);
+  static constexpr int StaticRows(int R) { return VerifyStaticRows(R); }
 
   // The tile order GemvR reads for this group.
   bool ReadsFront(const Group& g) const { return g.d_front != nullptr; }
@@ -1189,7 +1282,7 @@ class Engine {
     AblationSet set;
     try {
       set = LoadAblationFile(path);
-      if (!EnvOn("CRUCIBLE_ABLATE_ANY_CHECKPOINT"))
+      if (!m_.native_fp8_bf16 && !EnvOn("CRUCIBLE_ABLATE_ANY_CHECKPOINT"))
         CheckAblationCheckpoint(*set.pin, m_.L[0].moe.experts[0].K[0], m_.head.K);
     } catch (const std::invalid_argument& error) {
       std::fprintf(stderr, "CRUCIBLE_ABLATE error: %s; unset CRUCIBLE_ABLATE for the stock model\n", error.what());
@@ -1211,6 +1304,40 @@ class Engine {
  public:
   // CRUCIBLE_ABLATE_MODE=request: each request chooses.
   bool AblateRequests() const { return abl_request_; }
+  // CRUCIBLE_LOOP_ADAPTER (mode=request): each request chooses 0 (stock), 1 (coda-only), or 2..T (looped).
+  bool LoopRequests() const { return loop_request_; }
+  int LoopMaxPasses() const { return loop_loaded_ ? loop_cfg_.max_passes : 0; }
+  EngineAddonCapabilities AddonCapabilities() const {
+    return EngineAddonCapabilities{abl_request_, loop_request_, LoopMaxPasses()};
+  }
+  bool SupportsLoopPasses(int passes) const { return AddonCapabilities().SupportsLoopPasses(passes); }
+  bool SupportsAddons(const AddonSet& addons) const { return AddonCapabilities().Supports(addons); }
+  void SetStreamLoop(int stream, int passes) {
+    if (stream < 0 || size_t(stream) >= sequences_.size()) throw std::out_of_range("SetStreamLoop: no such stream");
+    if (!SupportsLoopPasses(passes)) {
+      throw std::invalid_argument("loop_passes value is not supported by this engine");
+    }
+    if (size_t(stream) >= stream_loop_.size()) stream_loop_.resize(size_t(stream) + 1, 0);
+    stream_loop_[size_t(stream)] = static_cast<uint8_t>(passes);
+  }
+  int StreamLoop(int stream) const {
+    if (!loop_loaded_) return 0;
+    if (!loop_request_) return loop_cfg_.max_passes;
+    return stream >= 0 && size_t(stream) < stream_loop_.size() ? int(stream_loop_[size_t(stream)]) : 0;
+  }
+  void SetStreamAddons(int stream, const AddonSet& addons) {
+    if (stream < 0 || size_t(stream) >= sequences_.size()) throw std::out_of_range("SetStreamAddons: no such stream");
+    if (!SupportsAddons(addons)) {
+      throw std::invalid_argument("this engine does not support the requested addons");
+    }
+    SetStreamAblate(stream, addons.ablate());
+    SetStreamLoop(stream, addons.loop_passes());
+    if (size_t(stream) >= stream_addons_.size()) stream_addons_.resize(size_t(stream) + 1, AddonSet::Stock());
+    stream_addons_[size_t(stream)] = addons;
+  }
+  AddonSet StreamAddons(int stream) const {
+    return stream >= 0 && size_t(stream) < stream_addons_.size() ? stream_addons_[size_t(stream)] : AddonSet::Stock();
+  }
   // The mode of the request on `stream`; BatchSession::Open and serial serve set it before the request's forwards.
   // The RoPE mode of the sequence on `stream` (rope_mode.h). The same mode does
   // nothing. A different mode needs an empty sequence (a full prefill from token 0) and a mode that the process allows;
@@ -1279,12 +1406,12 @@ class Engine {
       std::fprintf(stderr, "ablation scratch holds %d rows, not %d\n", abl_rows_, R);
       std::abort();
     }
-    AblateWriteKernel<<<R, kAblateThreads>>>(abl_y_, ab, post_, H, ldh, abl_now_.stock);
+    LaunchAblateWrite(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
   }
 
   // Opt-in (CRUCIBLE_PERSISTENT_GDN=1): one persistent kernel runs the R=1
   // GDN attention side (HC read, projections, recurrence, residual).
-  bool PersistentGdnOn() const { return use_pgdn_; }
+  bool PersistentGdnOn() const { return !m_.native_fp8_bf16 && use_pgdn_; }
 
   void PersistentGdnSide(int li, const Layer& L, const LayerGroups& G, int pos0) {
     if (!pgdn_bar_) {
@@ -1324,7 +1451,7 @@ class Engine {
     abl_now_ = li < kLayers ? AblPass(R) : AblPassRows{};
     const float* const abl_attn = AblAttn(li);
     if (li < kLayers && !L.attn && R == 1 && replay == 0 && commit == 1 && batch_streams_.empty() && !VerificationSpansActive() &&
-        PersistentGdnOn() && !abl_attn) {
+        PersistentGdnOn() && !abl_attn && loop_active_passes_ == 0) {
       PersistentGdnSide(li, L, G, pos0);
       Mark("gdn_side");
       BlockMoe(li, L, G, R);
@@ -1340,7 +1467,37 @@ class Engine {
     const float* const abl_attn = AblAttn(li);
     HcRead(L.hca, R, true);
     Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.native_fp8_bf16) {
+      if (L.attn) {
+        qwen4::LaunchBf16Linear(L.qsa.q.bf16, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth, nullptr, R, false, false);
+        qwen4::LaunchBf16Linear(L.qsa.k.bf16, kQsaKvWidth, kHidden, x_, kHidden, k_, kQsaKvWidth, nullptr, R, false, false);
+        qwen4::LaunchBf16Linear(L.qsa.v.bf16, kQsaKvWidth, kHidden, x_, kHidden, v_, kQsaKvWidth, nullptr, R, false, false);
+        qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, x_, kHidden, idx_, kQsaIdxWidth, nullptr, R, false, false);
+      } else {
+        qwen4::LaunchBf16Linear(L.gdn.qkv.bf16, kGdnQkvWidth, kHidden, x_, kHidden, qkv_, kGdnQkvWidth, nullptr, R, false, false);
+        qwen4::LaunchBf16Linear(L.gdn.z.bf16, kGdnValueWidth, kHidden, x_, kHidden, z_, kGdnValueWidth, nullptr, R, false, false);
+      }
+    } else
+#endif
     RunGroup(G.a_in, true, true);
+    loop_ab_delta_active_ = false;
+    if (loop_active_passes_ > 0 && li < kLayers) {
+      if (L.attn) {
+        LoopLoraAddF32(x_, kHidden, q_, kQsaQWidth, loop_pass_, li, LoopTarget::kQsaQ, R);
+        LoopLoraAddF32(x_, kHidden, k_, kQsaKvWidth, loop_pass_, li, LoopTarget::kQsaK, R);
+        LoopLoraAddF32(x_, kHidden, v_, kQsaKvWidth, loop_pass_, li, LoopTarget::kQsaV, R);
+      } else {
+        LoopLoraAddF32(x_, kHidden, qkv_, kGdnQkvWidth, loop_pass_, li, LoopTarget::kGdnQkv, R);
+        LoopLoraAddF32(x_, kHidden, z_, kGdnValueWidth, loop_pass_, li, LoopTarget::kGdnZ, R);
+        if (HasLoopLora(loop_pass_, li, LoopTarget::kGdnA) || HasLoopLora(loop_pass_, li, LoopTarget::kGdnB)) {
+          HIP_OK(hipMemsetAsync(loop_ab_delta_, 0, sizeof(float) * (size_t)R * (2 * kGdnHeads), 0));
+          LoopLoraAddF32(x_, kHidden, loop_ab_delta_, 2 * kGdnHeads, loop_pass_, li, LoopTarget::kGdnA, R);
+          LoopLoraAddF32(x_, kHidden, loop_ab_delta_ + kGdnHeads, 2 * kGdnHeads, loop_pass_, li, LoopTarget::kGdnB, R);
+          loop_ab_delta_active_ = true;
+        }
+      }
+    }
     Mark(L.attn ? "qsa_proj" : "gdn_proj");
     if (VerificationSpansActive()) VerificationAttentionCore(li,L,G);
     else
@@ -1349,8 +1506,28 @@ class Engine {
     } else {
       BatchAttentionCore(li, L, G, R);
     }
+    loop_ab_delta_active_ = false;
     Mark(L.attn ? "qsa_core" : "gdn_core");
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.native_fp8_bf16) {
+      const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
+      if (abl_attn)
+        qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, abl_y_, kHidden, nullptr, R,
+                                true, false);
+      else
+        qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, H_, kWide, post_, R, true,
+                                true);
+    } else
+#endif
     RunGroup(abl_attn && abl_request_ ? G.a_out_abl : G.a_out, false, true);
+    if (loop_active_passes_ > 0 && li < kLayers) {
+      const LoopTarget out_t = L.attn ? LoopTarget::kQsaO : LoopTarget::kGdnOut;
+      const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
+      if (HasLoopLora(loop_pass_, li, out_t)) {
+        if (abl_attn) LoopLoraAddF16(G.a_out.jobs[0].xh, out_in, abl_y_, kHidden, loop_pass_, li, out_t, R);
+        else LoopLoraAddF16Residual(G.a_out.jobs[0].xh, out_in, H_, kWide, loop_pass_, li, out_t, R);
+      }
+    }
     if (abl_attn) AblateWrite(abl_attn, H_, kWide, R);
     Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   }
@@ -1361,21 +1538,72 @@ class Engine {
     // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
     const bool stage = MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
     LaunchDense(L.moe.router, kExperts + 1, kHidden, x_, kHidden, rlog_, kExperts + 1, R);
+    if (loop_active_passes_ > 0 && li < kLayers)
+      LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
     if (stage) {
       MoeStage(L, G);
       Mark("moe_gateup");
       return;
     }
-    MoeRouteKernel<<<R, 512>>>(rlog_, sel_moe_, wts_);
+    MoeRouteKernel<<<R, kExperts>>>(rlog_, sel_moe_, wts_);
     if (route_dump_ && li < kLayers) DumpRoutes(li, R);
     if (ecount_) CountExpertsKernel<<<1, 32>>>(sel_moe_, R, ecount_ + (li == kLayers ? 2 * (kPackedRows + 1) : 0));
-    MoeRows(li, L, G, R);
+    const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
+    if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, loop_sh_w_, R);
+    MoeRows(li, L, G, R, sh_lora);
   }
 
   // Routed experts with compact rows (moe_rows.h): each distinct expert runs
   // only the rows routed to it.
-  void MoeRows(int li, const Layer& L, const LayerGroups& G, int R) {
-    MoeRowsUniqueKernel<<<1, 512>>>(sel_moe_, R, L.moe.d_experts, G.gu.d_jobs, G.dn.d_jobs, map_, mapj_,
+  void MoeRows(int li, const Layer& L, const LayerGroups& G, int R, bool sh_lora = false) {
+#ifdef QWEN4_MODEL_TARGET
+    if (L.moe.is_fp8) {
+      qwen4::Fp8MoeUniqueKernel<<<1, kExperts>>>(sel_moe_, R, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_slot_map_,
+                                                 fp8_num_unique_);
+      Mark("moe_route");
+      const int max_u = std::min(R * kTopK, kExperts);
+      qwen4::Fp8MoeDecodeGateUpKernel<<<dim3((kMoeInter + 7) / 8, max_u), 256>>>(
+          L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_, fp8_moe_mid_);
+      qwen4::Fp8MoeDecodeDownKernel<<<dim3((kHidden + 7) / 8, max_u), 256>>>(
+          L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_num_unique_, fp8_moe_mid_, fp8_moe_dn_);
+      qwen4::LaunchBf16Linear(L.moe.sg.bf16, kMoeInter, kHidden, x_, kHidden, fp8_sh_g_, kMoeInter, nullptr, R, false,
+                              false);
+      qwen4::LaunchBf16Linear(L.moe.su.bf16, kMoeInter, kHidden, x_, kHidden, fp8_sh_u_, kMoeInter, nullptr, R, false,
+                              false);
+      qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
+                                                                        (size_t)R * kMoeInter);
+      qwen4::LaunchBf16Linear(L.moe.sd.bf16, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_, kHidden, nullptr, R,
+                              false, false);
+      Mark("moe_gateup");
+      if (const float* ab = AblMlp(li)) {
+        qwen4::Fp8MoeCombineKernel<true><<<dim3((kHidden + 255) / 256, R), 256>>>(
+            fp8_moe_dn_, fp8_sh_dn_, fp8_slot_map_, wts_, nullptr, abl_y_, kHidden, R);
+        AblateWrite(ab, H_, kWide, R);
+      } else {
+        qwen4::Fp8MoeCombineKernel<false><<<dim3((kHidden + 255) / 256, R), 256>>>(
+            fp8_moe_dn_, fp8_sh_dn_, fp8_slot_map_, wts_, post_, H_, kWide, R);
+      }
+      Mark("moe_combine");
+      return;
+    }
+#endif
+#ifdef MODULAR_BUILD
+    LaunchMoeRowsUniqueModular(sel_moe_, R, L.moe.d_experts, G.gu.d_jobs, G.dn.d_jobs, map_, mapj_, rowl_, moe_done_);
+    Mark("moe_route");
+    LaunchMoeRowsInSlotsModular(G.gu.d_jobs, map_, mapj_, R);
+    MoeFused(G, R);
+    Mark("moe_gateup");
+    if (const float* ab = AblMlp(li)) {
+      LaunchMoeRowsCombineModular(true, G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R);
+      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
+      AblateWrite(ab, H_, kWide, R);
+    } else {
+      LaunchMoeRowsCombineModular(false, G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R);
+      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
+    }
+    Mark("moe_combine");
+#else
+    MoeRowsUniqueKernel<<<1, kExperts>>>(sel_moe_, R, L.moe.d_experts, G.gu.d_jobs, G.dn.d_jobs, map_, mapj_,
                                     rowl_, moe_done_);
     Mark("moe_route");
     // 55 R blocks instead of 3240 at R=8, most of them dead (3.05 forward -0.2 to -0.4 ms at R=3..8, 4.05 up to
@@ -1386,12 +1614,15 @@ class Engine {
     MoeFused(G, R);
     Mark("moe_gateup");
     if (const float* ab = AblMlp(li)) {
-      MoeRowsCombineKernel<true><<<(R * 20 + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R);
+      MoeRowsCombineKernel<true><<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R);
+      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
       AblateWrite(ab, H_, kWide, R);
     } else {
-      MoeRowsCombineKernel<<<(R * 20 + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R);
+      MoeRowsCombineKernel<<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R);
+      if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
     }
     Mark("moe_combine");
+#endif
   }
 
   // The route, map, input transform and combine inside the expert launch (moe_stage.h). The route dump, the
@@ -1400,7 +1631,7 @@ class Engine {
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     return false;  // the probes sit in MoeRouteKernel
 #endif
-    return R == 1 && !route_dump_ && !ecount_ && !AblMlp(li);
+    return !m_.native_fp8_bf16 && R == 1 && !route_dump_ && !ecount_ && !AblMlp(li) && loop_active_passes_ == 0;
   }
 
   // 8-block gate/up items (G.d_gu8). Only the cache policy of the tuned row policy (4) has instances; another
@@ -1408,11 +1639,16 @@ class Engine {
   void MoeStage(const Layer& L, const LayerGroups& G) {
     const MoeStageArgs a{G.gu.d_jobs, G.d_gu8, G.n_gu8, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
                          rlog_, L.moe.d_experts, post_, H_, moe_sync_};
-    const auto kernel = G.kr == 4 ? MoeStageKernel<1, 4, kMoePf, 4> : MoeStageKernel<1, 3, kMoePf, 4>;
     const int grid = G.n_gu8 + G.dn.nitems;
+#ifdef MODULAR_BUILD
+    LaunchMoeStageModular(G.kr, grid, MoeFusedLds(1, 0, G.gu.lds, G.dn.lds), a);
+#else
+    const auto kernel = G.kr == 4 ? MoeStageKernel<1, 4, kMoePf, 4> : MoeStageKernel<1, 3, kMoePf, 4>;
     hipLaunchKernelGGL(kernel, dim3(grid), dim3(256), MoeFusedLds(1, 0, G.gu.lds, G.dn.lds), 0, a);
+#endif
   }
 
+#ifndef MODULAR_BUILD
   // pass_rows: rows of the forward (up to kPackedRows); R = min(pass_rows, kMaxRows).
   template <int R>
   void MoeFusedR(const LayerGroups& G, int pass_rows) {
@@ -1504,10 +1740,37 @@ class Engine {
     hipLaunchKernelGGL(kernel, dim3(G.gu.nitems + G.dn.nitems), dim3(256), lds, 0,
         G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
   }
+#endif  // !MODULAR_BUILD
 
   // R: rows of the forward. Expert jobs hold at most kMaxRows compact rows (moe_chunk_map.h), so the kernels run
   // at min(R, kMaxRows) rows.
   void MoeFused(const LayerGroups& G, int R) {
+#ifdef MODULAR_BUILD
+    const int r = std::min(R, kMaxRows);
+    const MoeFusedLaunchArgs a{G.kr, G.ks, G.gu.cache, G.moe_ib, moe_b128_, G.moe_chunk_fits, G.gu.lds, G.dn.lds,
+                               G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
+                               moe_done_, moe_sg_ctl_};
+    if (NarrowMoeWidths({G.kr, G.ks})) {
+      LaunchMoeFusedNarrowModular(r, R, a);
+    } else if (r <= 2) {
+      LaunchMoeFusedWideR12Modular(r, a);
+    } else if (r <= 4) {
+      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR34AModular(r, a);
+      else LaunchMoeFusedWideR34BModular(r, a);
+    } else if (r == 5) {
+      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR5AModular(a);
+      else LaunchMoeFusedWideR5BModular(a);
+    } else if (r == 6) {
+      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR6AModular(a);
+      else LaunchMoeFusedWideR6BModular(a);
+    } else if (r == 7) {
+      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR7AModular(a);
+      else LaunchMoeFusedWideR7BModular(a);
+    } else {
+      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR8AModular(a);
+      else LaunchMoeFusedWideR8BModular(a);
+    }
+#else
     switch (std::min(R, kMaxRows)) {
       case 1: MoeFusedR<1>(G, R); break;
       case 2: MoeFusedR<2>(G, R); break;
@@ -1518,12 +1781,18 @@ class Engine {
       case 7: MoeFusedR<7>(G, R); break;
       default: MoeFusedR<8>(G, R); break;
     }
+#endif
   }
 
   // draft: the MTP head, whose rows only propose (sampling::ReplaceNonfiniteDraftIds); else a target head.
   std::vector<int> Head(const Hc& mixer, const Plans& P, int R, bool draft = false) {
     HcRead(mixer, R, false);
     Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.head.IsBf16())
+      qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false);
+    else
+#endif
     RunGroup(P.head, true, true);
     ArgmaxKernel<<<R, 1024>>>(logits_, kVocab, ids_);
     Mark("head");
@@ -1586,6 +1855,14 @@ class Engine {
     if (split && (G.a_out_abl.jobs[0].xh != G.a_out.jobs[0].xh || G.a_out_abl.R != G.a_out.R)) {
       std::fprintf(stderr, "ablated output plan does not share the stock plan's input\n");
       std::exit(2);
+    }
+    if (loop_loaded_ && li < kLayers && li >= loop_cfg_.core_start &&
+        li < loop_cfg_.core_end + loop_cfg_.coda_lora_layers) {
+      Build(G.sh_gu,
+            {Job(L.moe.sg, loop_sh_x_, kHidden, loop_sh_g_, kMoeInter, kEpiStore, nullptr, N),
+             Job(L.moe.su, loop_sh_x_, kHidden, loop_sh_u_, kMoeInter, kEpiStore, nullptr, N)},
+            N, true);
+      Build(G.sh_dn, {Job(L.moe.sd, loop_sh_mid_, kMoeInter, loop_sh_y_, kHidden, kEpiStore, nullptr, N)}, N, true);
     }
     // Unique-expert jobs [0, R*kTopK), then the shared expert in chunks of
     // kMaxRows rows (moe_chunk_map.h). Routed slots start on expert 0;
@@ -1652,11 +1929,19 @@ class Engine {
     auto it = plans_.find(R);
     if (it != plans_.end()) return *it->second;
     auto P = std::make_unique<Plans>();
-    P->policy = ResolveRowPolicy(R, m_.head.K, m_.L[0].moe.experts[0].K[0]);
     if (R < 1 || R > kPackedRows) {
       std::fprintf(stderr, "invalid forward row count %d\n", R);
       std::exit(2);
     }
+    if (m_.native_fp8_bf16) {
+      for (int l = 0; l <= kLayers; ++l) {
+        P->L[l].a_out.jobs.resize(1);
+        P->L[l].a_out.jobs[0].xh = xh_;
+      }
+      plans_[R] = std::move(P);
+      return *plans_[R];
+    }
+    P->policy = ResolveRowPolicy(R, m_.head.K, m_.L[0].moe.experts[0].K[0]);
     for (int l = 0; l < kLayers; ++l) BuildLayer(P->L[l], m_.L[l], R, l);
     if (R <= kMaxRows) BuildLayer(P->L[kLayers], m_.mtp.L, R, kLayers);
     const int N = StaticRows(R);
@@ -1762,6 +2047,37 @@ class Engine {
   void RunGroup(const Group& g, bool in, bool out) {
     const bool fi = in && (g.fuse & 1), fo = out && (g.fuse & 2);
     if (in && !fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+#ifdef MODULAR_BUILD
+    const bool front = ReadsFront(g);
+    const LinJob* jobs = front ? g.d_front : g.d_jobs;
+    if (g.R == 1) {
+      const bool ring = ring_mode_ == kRingOn || (ring_mode_ == kRingFront && front);
+      if (ring && g.jobs[0].dst) {
+        LaunchLinRingFlowModular(g.wide, front, std::min(kRingBlocks, g.nitems), 2 * g.lds, jobs, g.d_items, g.nitems,
+                                 (int)(g.lds / 4), fi, fo);
+        if (out && !fo) LinOutKernel<<<(g.nout + 7) / 8, 256>>>(g.d_jobs, g.d_out, g.nout);
+        return;
+      }
+    }
+    if (g.R > 1 && front && g.jobs[0].dst && !g.wide) {
+      if (fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+      LaunchLinRingRowsModular(g.R, true, std::min(kRingBlocks, g.nitems), jobs, g.d_items, g.nitems, fo);
+      if (out && !fo) LinOutKernel<<<(g.nout + 7) / 8, 256>>>(g.d_jobs, g.d_out, g.nout);
+      return;
+    }
+    if (g.R > kMaxRows) {
+      if (!PackedFits(g)) {
+        std::fprintf(stderr, "internal error: a %d-row pass reached a group that MaxPassRows rejects\n", g.R);
+        std::abort();
+      }
+      if (fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+      LaunchLinRingRowsModular(g.R, false, std::min(kRingBlocks, g.nitems), jobs, g.d_items, g.nitems, fo);
+    } else if (g.fuse || g.cache) {
+      LaunchLinPolicyModular(g.R, g.wide, g.has_k6, front, jobs, g.d_items, g.nitems, g.lds, fi, fo);
+    } else {
+      LaunchLinGemvModular(g.R, g.wide, g.has_k6, front, jobs, g.d_items, g.nitems, g.lds);
+    }
+#else
     switch (g.R) {
       case 1: GemvR<1>(g, fi, fo); break;
       case 2: GemvR<2>(g, fi, fo); break;
@@ -1771,8 +2087,16 @@ class Engine {
       case 6: GemvR<6>(g, fi, fo); break;
       case 7: GemvR<7>(g, fi, fo); break;
       case 8: GemvR<8>(g, fi, fo); break;
+      case 9: GemvR<9>(g, fi, fo); break;
+      case 10: GemvR<10>(g, fi, fo); break;
+      case 11: GemvR<11>(g, fi, fo); break;
+      case 12: GemvR<12>(g, fi, fo); break;
+      case 13: GemvR<13>(g, fi, fo); break;
+      case 14: GemvR<14>(g, fi, fo); break;
+      case 15: GemvR<15>(g, fi, fo); break;
       default: GemvR<kPackedRows>(g, fi, fo); break;
     }
+#endif
     if (out && !fo) LinOutKernel<<<(g.nout + 7) / 8, 256>>>(g.d_jobs, g.d_out, g.nout);
   }
 
@@ -1806,23 +2130,12 @@ class Engine {
     H = H ? H : H_;
     if (half_only && !xh) std::abort();
     const int S = shape_rows ? shape_rows : R;
-    // A packed verify pass keeps the decode arithmetic above 8 rows.
-    if (R > 8 && prefill_rows_ && !VerificationSpansActive()) {
+    // Single-stream verify spans (R = 9..16) and packed verify passes keep the decode WMMA HC path.
+    if (HcReadUsesBulkPrefill(in_prefill_, R, prefill_rows_)) {
       if (hc.M>kHcWsTiles*16) std::abort();
       // CRUCIBLE_PF_HC_FUSED selects the previous dots kernel (A/B tests).
       static const bool fused=NumericsOn("CRUCIBLE_PF_HC_FUSED");
-      if (fused) PrefillHcDotsFusedKernel<128><<<dim3((R+kHcRows-1)/kHcRows,kStreams),256>>>(hc.fn,hc.M,H,dots_,ss_,R,ldh);
-      else if (pf_split_) PrefillHcDotsWsKernel<64,0,true,2,4,true><<<kStreams*((R+kHcRows-1)/kHcRows),(kHcWsCompute+2)*32>>>(
-          hc.fn,hc.M,H,dots_,ss_,R,ldh);
-      // 64-row blocks halve the fn reads (bench R4096 2323 -> 2023 us, same
-      // dots); small chunks keep 32-row blocks for more blocks per CU.
-      // Fragment-order fn: bench hc_frag R4096 1208 -> 1035 us, bitwise.
-      else if (S>=512 && hc.fnf) PrefillHcDotsWsKernel<64,0,true,2,2,false,4,true><<<kStreams*((R+63)/64),(kHcWsCompute+2)*32>>>(
-          hc.fnf,hc.M,H,dots_,ss_,R,ldh);
-      else if (S>=512) PrefillHcDotsWsKernel<64,0,true,2,2,false,4><<<kStreams*((R+63)/64),(kHcWsCompute+2)*32>>>(
-          hc.fn,hc.M,H,dots_,ss_,R,ldh);
-      else PrefillHcDotsWsKernel<64,0,true,2,4,false><<<kStreams*((R+kHcRows-1)/kHcRows),(kHcWsCompute+2)*32>>>(
-          hc.fn,hc.M,H,dots_,ss_,R,ldh);
+      LaunchPrefillHcDots(fused,pf_split_,S,hc.fn,hc.fnf,hc.M,H,dots_,ss_,R,ldh);
       Mark("hc_dots");
       LaunchPrefillHcMidPack(hc_mix_hi_,dots_,hc.M,ss_,pf_thi_,pf_tlo_,inject ? post_ : nullptr,R);
       LaunchPrefillHcMix(hc_mix_hi_,hc.up,hc.upf,hc.w1,pf_thi_,pf_tlo_,ss_,H,half_only ? nullptr : x_,R,xh,ldh);
@@ -1864,25 +2177,15 @@ class Engine {
   // Supertile grids (bench/dense_next.hip, R8192, cold caches): router O=513 1,930 -> 826 us, a/b O=96
   // 1,150 -> 561 us, PLE kv O=12800 28.1 -> 17.1 ms. All dense kernels are bitwise equal.
   void LaunchDenseHalf(const __half* W, int O, const __half* x, float* y, int ldy, int R) {
-    const int cbs = (O + 127) / 128;
-    if (O < 256 && R <= 1024) PrefillDenseTileKernel<<<dim3((R+63)/64,cbs),256>>>(W,O,x,y,ldy,R);
-    else if (O > 1024) PrefillDenseSwKernel<4,128><<<(R+127)/128*cbs,256>>>(W,O,x,y,ldy,R,16);
-    else PrefillDenseSwKernel<4,64><<<(R+63)/64*cbs,128>>>(W,O,x,y,ldy,R,8);
+    LaunchPrefillDenseHalf(W, O, x, y, ldy, R);
   }
 
-  // x_in_xh: above 8 rows, xh_ already holds the fp16 copy of x.
+  // x_in_xh: above 8 rows in bulk prefill, xh_ already holds the fp16 copy of x.
   void LaunchDense(const __half* W, int O, int I, const float* x, int ldx, float* y, int ldy,
                    int R, bool x_in_xh = false) {
-    if (R > 8 && VerificationSpansActive()) {
-      // Packed verify: the decode kernel at kPackedRows rows, so every row
-      // is bitwise its R <= 8 value. Rows >= R are scratch.
-      if (R > kPackedRows) std::abort();
-      DenseR<kPackedRows>(W, O, I, x, ldx, y, ldy);
-      return;
-    }
-    if (R > 8) {
+    if (DenseUsesBulkPrefill(in_prefill_, R)) {
       if (I != kHidden || ldx != kHidden) std::abort();
-      if (!x_in_xh) PrefillPackKernel<<<(R*kHidden+255)/256,256>>>(x,xh_,nullptr,R*kHidden);
+      if (!x_in_xh) LaunchPrefillPack(x, xh_, nullptr, R * kHidden);
       // Measured (bench/prefill_dense.hip, us at R4096 / R1024): a/b O=96
       // tile 116 / 32, big 98 / 51; router O=513 big 557 / 113, fast 410 /
       // 104; PLE kv O=12800 big 8015 / 2144, fast 8066 / 2108. All are
@@ -1890,6 +2193,7 @@ class Engine {
       LaunchDenseHalf(W,O,xh_,y,ldy,R);
       return;
     }
+    if (VerifyDenseRows(R) < 0) std::abort();
     switch (R) {
       case 1: DenseR<1>(W, O, I, x, ldx, y, ldy); break;
       case 2: DenseR<2>(W, O, I, x, ldx, y, ldy); break;
@@ -1898,7 +2202,15 @@ class Engine {
       case 5: DenseR<5>(W, O, I, x, ldx, y, ldy); break;
       case 6: DenseR<6>(W, O, I, x, ldx, y, ldy); break;
       case 7: DenseR<7>(W, O, I, x, ldx, y, ldy); break;
-      default: DenseR<8>(W, O, I, x, ldx, y, ldy); break;
+      case 8: DenseR<8>(W, O, I, x, ldx, y, ldy); break;
+      case 9: DenseR<9>(W, O, I, x, ldx, y, ldy); break;
+      case 10: DenseR<10>(W, O, I, x, ldx, y, ldy); break;
+      case 11: DenseR<11>(W, O, I, x, ldx, y, ldy); break;
+      case 12: DenseR<12>(W, O, I, x, ldx, y, ldy); break;
+      case 13: DenseR<13>(W, O, I, x, ldx, y, ldy); break;
+      case 14: DenseR<14>(W, O, I, x, ldx, y, ldy); break;
+      case 15: DenseR<15>(W, O, I, x, ldx, y, ldy); break;
+      default: DenseR<kPackedRows>(W, O, I, x, ldx, y, ldy); break;
     }
   }
 
@@ -1979,29 +2291,46 @@ class Engine {
   template <int K>
   void LaunchPleGather(int R) {
     if (m_.ple.host)
-      PleGatherKernel<K, true><<<dim3(16, R), 160>>>(GatherPle(R), rows_, m_.ple.head_bias, eple_);
+      PleGatherKernel<K, true><<<dim3(kPleHeads, R), kPleRowDim>>>(GatherPle(R), rows_, m_.ple.head_bias, eple_);
     else
-      PleGatherKernel<K><<<dim3(16, R), 160>>>(m_.ple.table, rows_, m_.ple.head_bias, eple_);
+      PleGatherKernel<K><<<dim3(kPleHeads, R), kPleRowDim>>>(m_.ple.table, rows_, m_.ple.head_bias, eple_);
   }
 
   void Ple(int R, int pos0, float* H = nullptr, int ldh = kWide) {
     H = H ? H : H_;
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.ple.is_fp8) {
+      if (m_.ple.host)
+        qwen4::PleFp8GatherKernel<true><<<dim3(kPleHeads, R), kPleRowDim>>>(
+            reinterpret_cast<const uint8_t*>(GatherPle(R)), rows_, m_.ple.fp8_scale, eple_);
+      else
+        qwen4::PleFp8GatherKernel<false><<<dim3(kPleHeads, R), kPleRowDim>>>(
+            m_.ple.fp8_table, rows_, m_.ple.fp8_scale, eple_);
+    } else if (m_.ple.bf16 && !m_.ple.host) {
+      qwen4::PleBf16ResidentGatherKernel<<<dim3(kPleHeads, R), kPleRowDim>>>(m_.ple.bf16_table, rows_, eple_);
+    } else
+#endif
     if (m_.ple.bf16) PleBf16GatherKernel<<<dim3(kPleHeads, R), kPleRowDim>>>(GatherPle(R), eple_);
     else if (m_.ple.K == 5) LaunchPleGather<5>(R);
     else if (m_.ple.K == 8) LaunchPleGather<8>(R);
     else LaunchPleGather<6>(R);
-    LaunchDense(m_.ple.kv, 12800, kHidden, eple_, kHidden, kv_, 12800, R);
+    LaunchDense(m_.ple.kv, kPleKvWidth, kHidden, eple_, kHidden, kv_, kPleKvWidth, R);
     if (VerificationSpansActive()) VerificationPle(H,ldh);
     else
     if (batch_streams_.empty()) {
       PleArgs a{kv_, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv, sequence_->ple_ring, H, pos0, R, ldh};
-      if (R > kMaxRows && prefill_rows_) LaunchPrefillPle(a, pf_plenv_, pf_plegate_);
-      else PleMixKernel<<<kStreams, 512>>>(a);
+      if (PleUsesBulkPrefill(in_prefill_, R, prefill_rows_)) LaunchPrefillPle(a, pf_plenv_, pf_plegate_);
+      else if (PleUsesSpanSide(in_prefill_, 0, R)) {
+        if (H != H_ || ldh != kWide) std::abort();
+        if (!ple_side_) ple_side_ = Zeros<float>(size_t(kPleSideRows) * kWide);
+        PleMixSpanKernel<<<kStreams, 512>>>(a, ple_side_);
+        side_ = {ActiveStream(), pos0, R};
+      } else PleMixKernel<<<kStreams, 512>>>(a);
     } else {
       if (H != H_ || ldh != kWide) std::abort();
       for (int r = 0; r < R; ++r) {
         SequenceState& s = *sequences_[batch_streams_[r]];
-        PleArgs a{kv_ + (size_t)r * 12800, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv,
+        PleArgs a{kv_ + (size_t)r * kPleKvWidth, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv,
                   s.ple_ring, H_ + (size_t)r * kWide, (int)s.hist.size() - 1, 1};
         PleMixKernel<<<kStreams, 512>>>(a);
       }
@@ -2265,6 +2594,15 @@ class Engine {
   float* pf_H_ = nullptr;
   int pf_hstride_ = kWide;
   bool pf_pad_h_ = false;      // pf_H_ exists (CRUCIBLE_PF_PAD_H), so H_ holds only kPackedRows rows
+  // RAII guard separating bulk prefill passes from single-stream/packed decode passes (R = 9..16),
+  // safe across interleaved decode calls inside Prefill.
+  struct InPrefillScope {
+    bool& flag;
+    bool prev;
+    InPrefillScope(bool& f, bool v) : flag(f), prev(f) { flag = v; }
+    ~InPrefillScope() { flag = prev; }
+  };
+  bool in_prefill_ = false;
   int last_prefill_rows_ = 0;  // rows of the last Prefill call, for CopyPrefillStacks
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
@@ -2296,6 +2634,15 @@ class Engine {
   // CRUCIBLE_GDN_VERIFY (gdn_verify_switch.h): resolved here so a bad value stops the engine at start, not at the first
   // GDN launch. The launch paths read the same value through GdnVerifyOn.
   [[maybe_unused]] const int gdn_verify_ = GdnVerifyMinRows();
+  // CRUCIBLE_GDN_STATE_BF16 (layers/gdn_state_bf16.h): opt-in BF16 recurrent state storage (100% FP32 arithmetic).
+  const bool gdn_state_bf16_ = [this] {
+    const bool on = GdnStateBf16On();
+    if (on && use_pgdn_) {
+      std::fprintf(stderr, "CRUCIBLE_GDN_STATE_BF16=1 needs CRUCIBLE_PERSISTENT_GDN=0\n");
+      std::exit(2);
+    }
+    return on;
+  }();
   // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
   // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
   const int span_rows_ = [] {
@@ -2335,6 +2682,371 @@ class Engine {
   bool abl_request_ = false;
   std::vector<uint8_t> stream_ablate_;
   AblPassRows abl_now_;
+  std::vector<AddonSet> stream_addons_;
+
+  // CRUCIBLE_LOOP_ADAPTER: recurrent-depth adapter (loop_adapter.h, loop_adapter_device.h, loop_request.h).
+  struct LoopPassScope {
+    int& active;
+    int& pass;
+    int prev_active;
+    int prev_pass;
+    LoopPassScope(int& a, int& p, int next_active) : active(a), pass(p), prev_active(a), prev_pass(p) {
+      active = next_active;
+      pass = 0;
+    }
+    ~LoopPassScope() {
+      active = prev_active;
+      pass = prev_pass;
+    }
+  };
+  bool loop_loaded_ = false;
+  bool loop_request_ = false;
+  LoopAdapterConfig loop_cfg_{};
+  std::vector<std::pair<int, bool>> loop_extra_layers_;
+  int loop_extra_gdn_ = 0;
+  int loop_extra_qsa_ = 0;
+  LoopDevWorkspaceEntry loop_we_{};
+  std::vector<LoopDevMixer> loop_mixers_;
+  std::vector<LoopDevLora> loop_core_loras_;
+  std::vector<LoopDevLora> loop_coda_loras_;
+  std::vector<uint8_t> stream_loop_;
+  int loop_active_passes_ = 0;
+  int loop_pass_ = 0;
+  bool loop_ab_delta_active_ = false;
+  float *loop_anchor_ = nullptr, *loop_mprev_ = nullptr, *loop_mref_ = nullptr;
+  float *loop_ws_ns_ = nullptr, *loop_ws_na_ = nullptr, *loop_ws_rms_ = nullptr;
+  float *loop_tmp_ = nullptr, *loop_ab_delta_ = nullptr;
+  float *loop_sh_x_ = nullptr, *loop_sh_g_ = nullptr, *loop_sh_u_ = nullptr;
+  float *loop_sh_mid_ = nullptr, *loop_sh_y_ = nullptr, *loop_sh_w_ = nullptr;
+  float *loop_mix_h_ = nullptr, *loop_mix_logits_ = nullptr;
+  int loop_rows_ = 0;
+
+  void EnsureLoopMixStaging() {
+    if (!loop_mix_h_) loop_mix_h_ = Scratch<float>((size_t)kPackedRows * kWide);
+    if (!loop_mix_logits_) loop_mix_logits_ = Scratch<float>((size_t)kPackedRows * kVocab);
+  }
+  int LoopExtraGdn() const { return loop_extra_gdn_; }
+  int LoopExtraQsa() const { return loop_extra_qsa_; }
+  int StateLayer(int li) const {
+    return (li < kLayers && loop_pass_ > 0) ? LoopStateLayer(li, loop_pass_, loop_cfg_.core_start, loop_cfg_.core_end) : li;
+  }
+  int ActivePassLoop() const {
+    if (!loop_loaded_) return 0;
+    if (!loop_request_) return loop_cfg_.max_passes;
+    return StreamLoop(ActiveStream());
+  }
+
+  void LoadLoopAdapter(int capacity) {
+    LoopAdapterSwitch sw;
+    try {
+      sw = LoopAdapterSwitchFromEnv();
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "CRUCIBLE_LOOP_ADAPTER error: %s\n", error.what());
+      std::exit(2);
+    }
+    if (!sw.enabled) return;
+    loop_request_ = sw.request_mode;
+    LoopHostAdapter host;
+    try {
+      host = LoadLoopAdapterHost(sw.path, sw.max_passes, sw.cd_omega);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "CRUCIBLE_LOOP_ADAPTER error: %s\n", error.what());
+      std::exit(2);
+    }
+    loop_cfg_ = host.cfg;
+    loop_extra_layers_ = LoopExtraStateLayers(loop_cfg_.ExtraPasses(), loop_cfg_.core_start, loop_cfg_.core_end);
+    loop_extra_gdn_ = 0;
+    loop_extra_qsa_ = 0;
+    for (const auto& [id, is_qsa] : loop_extra_layers_) (is_qsa ? loop_extra_qsa_ : loop_extra_gdn_)++;
+
+    loop_we_.norm_s_w = Upload(host.workspace_entry.norm_s_w);
+    loop_we_.norm_a_w = Upload(host.workspace_entry.norm_a_w);
+    loop_we_.entry_a = Upload(host.workspace_entry.entry_a);
+    loop_we_.entry_b = Upload(host.workspace_entry.entry_b);
+    for (const auto& v : host.workspace_entry.gs_eff) loop_we_.gs_eff.push_back(Upload(v));
+    for (const auto& v : host.workspace_entry.gm_eff) loop_we_.gm_eff.push_back(Upload(v));
+
+    loop_mixers_.resize(host.mixers.size());
+    for (size_t i = 0; i < host.mixers.size(); ++i) {
+      loop_mixers_[i].norm_w = Upload(host.mixers[i].norm_w);
+      loop_mixers_[i].mix_a = Upload(host.mixers[i].mix_a);
+      loop_mixers_[i].mix_b = Upload(host.mixers[i].mix_b);
+      for (const auto& v : host.mixers[i].g_eff) loop_mixers_[i].g_eff.push_back(Upload(v));
+      for (const auto& v : host.mixers[i].dk_eff) loop_mixers_[i].dk_eff.push_back(Upload(v));
+    }
+
+    auto upload_lora = [&](const LoopHostLora& src, int layer, LoopTarget target,
+                           const float* shared_a = nullptr) -> LoopDevLora {
+      LoopDevLora d{};
+      if (!src.Valid()) return d;
+      if (shared_a != nullptr) {
+        d.a = shared_a;
+      } else {
+        const std::vector<float>* a_host = &src.a;
+        std::vector<float> a_rotated;
+        if (target == LoopTarget::kGdnOut || target == LoopTarget::kQsaO) {
+          const __half* scale_dev = (target == LoopTarget::kQsaO) ? m_.L[layer].qsa.o.suh : m_.L[layer].gdn.out.suh;
+          std::vector<uint16_t> scale_bits((size_t)src.in_dim);
+          HIP_OK(hipMemcpy(scale_bits.data(), scale_dev, sizeof(uint16_t) * (size_t)src.in_dim, hipMemcpyDeviceToHost));
+          a_rotated = RotateLoraAForExl3F16Scale(src.a, src.rank, src.in_dim, scale_bits.data());
+          a_host = &a_rotated;
+        }
+        d.a = Upload(*a_host);
+      }
+      d.b_eff = Upload(src.b_eff);
+      d.in_dim = src.in_dim;
+      d.out_dim = src.out_dim;
+      d.rank = src.rank;
+      return d;
+    };
+
+    const int n_slots = LoopPassSlotCount(loop_cfg_.max_passes);
+    const int core_len = loop_cfg_.CoreLen();
+    const size_t n_tgt = (size_t)LoopTarget::kCount;
+    std::vector<const float*> shared_core_a((size_t)core_len * n_tgt, nullptr);
+    loop_core_loras_.resize(host.core_loras.size());
+    for (int slot = 0; slot < n_slots; ++slot) {
+      for (int i = 0; i < core_len; ++i) {
+        const int layer = loop_cfg_.core_start + i;
+        for (int t = 0; t < (int)LoopTarget::kCount; ++t) {
+          const size_t key = (size_t)i * n_tgt + (size_t)t;
+          const size_t idx = ((size_t)slot * (size_t)core_len + (size_t)i) * n_tgt + (size_t)t;
+          LoopDevLora d = upload_lora(host.core_loras[idx], layer, (LoopTarget)t, shared_core_a[key]);
+          if (shared_core_a[key] == nullptr && d.Valid()) shared_core_a[key] = d.a;
+          loop_core_loras_[idx] = d;
+        }
+      }
+    }
+    loop_coda_loras_.resize(host.coda_loras.size());
+    for (int j = 0; j < loop_cfg_.coda_lora_layers; ++j) {
+      const int layer = loop_cfg_.core_end + j;
+      for (int t = 0; t < (int)LoopTarget::kCount; ++t) {
+        const size_t idx = (size_t)j * n_tgt + (size_t)t;
+        loop_coda_loras_[idx] = upload_lora(host.coda_loras[idx], layer, (LoopTarget)t);
+      }
+    }
+
+    loop_rows_ = capacity;
+    loop_anchor_ = Scratch<float>((size_t)capacity * kWide);
+    loop_mprev_ = Scratch<float>((size_t)capacity * kWide);
+    if (loop_cfg_.cd_omega != 0.f) loop_mref_ = Scratch<float>((size_t)capacity * kWide);
+    loop_ws_ns_ = Scratch<float>((size_t)capacity * kWide);
+    loop_ws_na_ = Scratch<float>((size_t)capacity * kWide);
+    loop_ws_rms_ = Scratch<float>((size_t)capacity * kStreams);
+    loop_tmp_ = Scratch<float>((size_t)capacity * kLoopMaxRank);
+    loop_ab_delta_ = Scratch<float>((size_t)capacity * (2 * kGdnHeads));
+    loop_sh_x_ = Scratch<float>((size_t)kPackedRows * kHidden);
+    loop_sh_g_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
+    loop_sh_u_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
+    loop_sh_mid_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
+    loop_sh_y_ = Scratch<float>((size_t)kPackedRows * kHidden);
+    loop_sh_w_ = Scratch<float>((size_t)capacity);
+    loop_loaded_ = true;
+
+    std::fprintf(stderr, "loop adapter: T=%d core=[%d,%d) coda=%d hooks=%d extra_gdn=%d extra_qsa=%d cd_omega=%.3f%s (%s)\n",
+                 loop_cfg_.max_passes, loop_cfg_.core_start, loop_cfg_.core_end, loop_cfg_.coda_lora_layers,
+                 host.total_lora_hooks, loop_extra_gdn_, loop_extra_qsa_, loop_cfg_.cd_omega,
+                 loop_request_ ? ", per request" : "", sw.path.c_str());
+  }
+
+  const LoopDevLora* LoopLora(int pass, int li, LoopTarget target) const {
+    if (!loop_loaded_ || loop_active_passes_ <= 0) return nullptr;
+    const size_t n_tgt = (size_t)LoopTarget::kCount;
+    if (pass >= 1 && loop_active_passes_ >= 2 && pass < loop_active_passes_ &&
+        loop_active_passes_ <= loop_cfg_.max_passes && li >= loop_cfg_.core_start && li < loop_cfg_.core_end) {
+      const int slot = LoopPassSlot(loop_active_passes_, pass);
+      const size_t idx =
+          ((size_t)slot * (size_t)loop_cfg_.CoreLen() + (size_t)(li - loop_cfg_.core_start)) * n_tgt +
+          (size_t)target;
+      return idx < loop_core_loras_.size() && loop_core_loras_[idx].Valid() ? &loop_core_loras_[idx] : nullptr;
+    }
+    if (pass == 0 && li >= loop_cfg_.core_end && li < loop_cfg_.core_end + loop_cfg_.coda_lora_layers) {
+      const size_t idx = (size_t)(li - loop_cfg_.core_end) * n_tgt + (size_t)target;
+      return idx < loop_coda_loras_.size() && loop_coda_loras_[idx].Valid() ? &loop_coda_loras_[idx] : nullptr;
+    }
+    return nullptr;
+  }
+
+  bool HasLoopLora(int pass, int li, LoopTarget target) const { return LoopLora(pass, li, target) != nullptr; }
+  bool HasLoopSharedLora(int pass, int li) const {
+    return HasLoopLora(pass, li, LoopTarget::kShGate) || HasLoopLora(pass, li, LoopTarget::kShUp) ||
+           HasLoopLora(pass, li, LoopTarget::kShDown);
+  }
+
+  static constexpr int kLoopTiledMinRows = 16;
+
+  void LoopLoraAddF32(const float* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
+    const LoopDevLora* lp = LoopLora(pass, li, target);
+    if (!lp || R <= 0) return;
+    if (R >= kLoopTiledMinRows) {
+      LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
+      LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          loop_tmp_, lp->b_eff, y, y_ld, R, lp->out_dim, lp->rank);
+    } else {
+      LoopLoraProjAF32Kernel<<<dim3((unsigned)lp->rank, (unsigned)R), 256>>>(x, x_ld, lp->a, loop_tmp_, lp->in_dim,
+                                                                             lp->rank);
+      LoopLoraProjBAddKernel<<<dim3((unsigned)((lp->out_dim + 255) / 256), (unsigned)R), 256>>>(
+          loop_tmp_, lp->b_eff, y, y_ld, lp->out_dim, lp->rank);
+    }
+  }
+
+  void LoopLoraAddF16(const __half* x, int x_ld, float* y, int y_ld, int pass, int li, LoopTarget target, int R) {
+    const LoopDevLora* lp = LoopLora(pass, li, target);
+    if (!lp || R <= 0) return;
+    if (R >= kLoopTiledMinRows) {
+      LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
+      LoopLoraProjBAddTiledKernel<<<dim3((unsigned)((lp->out_dim + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          loop_tmp_, lp->b_eff, y, y_ld, R, lp->out_dim, lp->rank);
+    } else {
+      LoopLoraProjAF16Kernel<<<dim3((unsigned)lp->rank, (unsigned)R), 256>>>(x, x_ld, lp->a, loop_tmp_, lp->in_dim,
+                                                                             lp->rank);
+      LoopLoraProjBAddKernel<<<dim3((unsigned)((lp->out_dim + 255) / 256), (unsigned)R), 256>>>(
+          loop_tmp_, lp->b_eff, y, y_ld, lp->out_dim, lp->rank);
+    }
+  }
+
+  void LoopLoraAddF16Residual(const __half* x, int x_ld, float* H, int ldh, int pass, int li, LoopTarget target,
+                              int R) {
+    const LoopDevLora* lp = LoopLora(pass, li, target);
+    if (!lp || R <= 0) return;
+    if (R >= kLoopTiledMinRows) {
+      LoopLoraProjAF16TiledKernel<<<dim3((unsigned)((lp->rank + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          x, x_ld, lp->a, loop_tmp_, R, lp->in_dim, lp->rank);
+      LoopLoraProjBResidualTiledKernel<<<dim3((unsigned)((kHidden + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          loop_tmp_, lp->b_eff, post_, H, ldh, R, lp->rank);
+    } else {
+      LoopLoraProjAF16Kernel<<<dim3((unsigned)lp->rank, (unsigned)R), 256>>>(x, x_ld, lp->a, loop_tmp_, lp->in_dim,
+                                                                             lp->rank);
+      LoopLoraProjBResidualKernel<<<dim3((unsigned)((kHidden + 255) / 256), (unsigned)R), 256>>>(
+          loop_tmp_, lp->b_eff, post_, H, ldh, lp->rank);
+    }
+  }
+
+  void LoopSaveFlatH(const float* H, int ldh, float* dst, int R) {
+    if (ldh == kWide) {
+      HIP_OK(hipMemcpyAsync(dst, H, sizeof(float) * (size_t)R * kWide, hipMemcpyDeviceToDevice, 0));
+    } else {
+      LoopCopyStridedHToFlatKernel<<<dim3((kWide + 255) / 256, (unsigned)R), 256>>>(H, ldh, dst, R);
+    }
+  }
+
+  void LoopRunWorkspaceEntry(float* H, int ldh, int pass_idx, int R) {
+    const int slot = LoopPassSlot(loop_active_passes_, pass_idx + 1);
+    LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_mprev_, kWide, loop_we_.norm_s_w, loop_ws_ns_,
+                                                                   nullptr);
+    LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_anchor_, kWide, loop_we_.norm_a_w, loop_ws_na_,
+                                                                   loop_ws_rms_);
+    if (R >= kLoopTiledMinRows) {
+      LoopWorkspaceProjATiledKernel<<<dim3((unsigned)((loop_cfg_.entry_rank + 31) / 32), (unsigned)((R + 63) / 64)),
+                                      256>>>(loop_ws_ns_, loop_ws_na_, loop_we_.entry_a, loop_tmp_, R,
+                                             loop_cfg_.entry_rank);
+      LoopWorkspaceCombineTiledKernel<<<dim3((unsigned)((kWide + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          loop_anchor_, loop_ws_ns_, loop_ws_rms_, loop_tmp_, loop_we_.entry_b, loop_we_.gs_eff[(size_t)slot],
+          loop_we_.gm_eff[(size_t)slot], H, ldh, R, loop_cfg_.entry_rank);
+    } else {
+      LoopWorkspaceProjAKernel<<<dim3((unsigned)loop_cfg_.entry_rank, (unsigned)R), 256>>>(
+          loop_ws_ns_, loop_ws_na_, loop_we_.entry_a, loop_tmp_, loop_cfg_.entry_rank);
+      LoopWorkspaceCombineKernel<<<dim3((kWide + 255) / 256, (unsigned)R), 256>>>(
+          loop_anchor_, loop_ws_ns_, loop_ws_rms_, loop_tmp_, loop_we_.entry_b, loop_we_.gs_eff[(size_t)slot],
+          loop_we_.gm_eff[(size_t)slot], H, ldh, loop_cfg_.entry_rank);
+    }
+  }
+
+  void LoopRunCrossPassMixer(float* H, int ldh, int pass_idx, int core_step, int R) {
+    const int slot = LoopPassSlot(loop_active_passes_, pass_idx + 1);
+    const auto& mx = loop_mixers_[(size_t)core_step];
+    LoopGroupedRmsNormKernel<<<dim3(kStreams, (unsigned)R), 256>>>(loop_mprev_, kWide, mx.norm_w, loop_ws_ns_, nullptr);
+    if (R >= kLoopTiledMinRows) {
+      LoopLoraProjAF32TiledKernel<<<dim3((unsigned)((loop_cfg_.mixer_rank + 31) / 32), (unsigned)((R + 63) / 64)),
+                                    256>>>(loop_ws_ns_, kWide, mx.mix_a, loop_tmp_, R, kWide, loop_cfg_.mixer_rank);
+      LoopMixerCombineTiledKernel<<<dim3((unsigned)((kWide + 31) / 32), (unsigned)((R + 63) / 64)), 256>>>(
+          H, ldh, loop_tmp_, mx.mix_b, mx.g_eff[(size_t)slot], mx.dk_eff[(size_t)slot], H, ldh, R,
+          loop_cfg_.mixer_rank);
+    } else {
+      LoopLoraProjAF32Kernel<<<dim3((unsigned)loop_cfg_.mixer_rank, (unsigned)R), 256>>>(
+          loop_ws_ns_, kWide, mx.mix_a, loop_tmp_, kWide, loop_cfg_.mixer_rank);
+      LoopMixerCombineKernel<<<dim3((kWide + 255) / 256, (unsigned)R), 256>>>(
+          H, ldh, loop_tmp_, mx.mix_b, mx.g_eff[(size_t)slot], mx.dk_eff[(size_t)slot], H, ldh,
+          loop_cfg_.mixer_rank);
+    }
+  }
+
+  void LoopRunPostCore(float* H, int ldh, int R) {
+    if (loop_cfg_.cd_omega != 0.f && loop_mref_) {
+      LoopCdHiddenKernel<<<dim3(kStreams, (unsigned)R), 256>>>(H, ldh, loop_mref_, H, ldh, loop_cfg_.cd_omega);
+    }
+  }
+
+  void LoopRunSharedExpertDecode(int pass, int li, const LayerGroups& G, int R, float* dst, int ldd, bool to_hc) {
+    HIP_OK(hipMemcpyAsync(loop_sh_x_, x_, sizeof(float) * (size_t)R * kHidden, hipMemcpyDeviceToDevice, 0));
+    RunGroup(G.sh_gu, true, true);
+    LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_g_, kMoeInter, pass, li, LoopTarget::kShGate, R);
+    LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_u_, kMoeInter, pass, li, LoopTarget::kShUp, R);
+    LoopSharedSiluMulKernel<<<(R * kMoeInter + 255) / 256, 256>>>(loop_sh_g_, loop_sh_u_, loop_sh_mid_, R * kMoeInter);
+    RunGroup(G.sh_dn, true, true);
+    LoopLoraAddF32(loop_sh_mid_, kMoeInter, loop_sh_y_, kHidden, pass, li, LoopTarget::kShDown, R);
+    LoopSharedWriteKernel<<<dim3((kHidden + 255) / 256, (unsigned)R), 256>>>(loop_sh_y_, loop_sh_w_, post_, dst, ldd,
+                                                                             to_hc);
+  }
+
+  void LoopRunSharedExpertPrefill(int pass, int li, const PrefillLayer& P, int R, float* dst, int ldd, bool to_hc,
+                                  bool bulk_ok) {
+    if (bulk_ok && P.sh_gu.count > 0 && P.sh_dn.count > 0) {
+      const auto lin = [&](const char* n) { Mark(n); };
+      // Stage attention buffers qkv_, z_, kv_ are dead after PrefillMoeCombineKernel and disjoint from partial_/wcopy_/xh_.
+      P.sh_gu.Run(true, true, lin);
+      LoopLoraAddF32(x_, kHidden, qkv_, kMoeInter, pass, li, LoopTarget::kShGate, R);
+      LoopLoraAddF32(x_, kHidden, z_, kMoeInter, pass, li, LoopTarget::kShUp, R);
+      LoopSharedSiluMulKernel<<<(R * kMoeInter + 255) / 256, 256>>>(qkv_, z_, kv_, R * kMoeInter);
+      P.sh_dn.Run(true, true, lin);
+      LoopLoraAddF32(kv_, kMoeInter, qkv_, kHidden, pass, li, LoopTarget::kShDown, R);
+      LoopSharedWriteKernel<<<dim3((kHidden + 255) / 256, (unsigned)R), 256>>>(qkv_, loop_sh_w_, post_, dst, ldd, to_hc);
+      return;
+    }
+    for (int r0 = 0; r0 < R; r0 += kMaxRows) {
+      const int nr = std::min(kMaxRows, R - r0);
+      const LayerGroups& G = PlansFor(nr).L[li];
+      HIP_OK(hipMemcpyAsync(loop_sh_x_, x_ + (size_t)r0 * kHidden, sizeof(float) * (size_t)nr * kHidden,
+                            hipMemcpyDeviceToDevice, 0));
+      RunGroup(G.sh_gu, true, true);
+      LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_g_, kMoeInter, pass, li, LoopTarget::kShGate, nr);
+      LoopLoraAddF32(loop_sh_x_, kHidden, loop_sh_u_, kMoeInter, pass, li, LoopTarget::kShUp, nr);
+      LoopSharedSiluMulKernel<<<(nr * kMoeInter + 255) / 256, 256>>>(loop_sh_g_, loop_sh_u_, loop_sh_mid_,
+                                                                     nr * kMoeInter);
+      RunGroup(G.sh_dn, true, true);
+      LoopLoraAddF32(loop_sh_mid_, kMoeInter, loop_sh_y_, kHidden, pass, li, LoopTarget::kShDown, nr);
+      LoopSharedWriteKernel<<<dim3((kHidden + 255) / 256, (unsigned)nr), 256>>>(
+          loop_sh_y_, loop_sh_w_ + r0, post_ + (size_t)r0 * kStreams, dst + (size_t)r0 * (size_t)ldd, ldd, to_hc);
+    }
+  }
+
+  template <class Pre, class Body, class After>
+  void RunActiveTrunk(int R, float* H, int ldh, Pre&& pre, Body&& body, After&& after) {
+    if (loop_active_passes_ <= 0) {
+      loop_pass_ = 0;
+      RunTrunk(std::forward<Pre>(pre), std::forward<Body>(body), std::forward<After>(after));
+      return;
+    }
+    RunTrunkLooped(
+        loop_active_passes_, loop_cfg_.core_start, loop_cfg_.core_end, kLayers,
+        std::forward<Pre>(pre),
+        [&](int l, int p) {
+          loop_pass_ = p;
+          body(l);
+        },
+        std::forward<After>(after),
+        [&]() { LoopSaveFlatH(H, ldh, loop_anchor_, R); },
+        [&]() {
+          LoopSaveFlatH(H, ldh, loop_mprev_, R);
+          if (loop_mref_) LoopSaveFlatH(H, ldh, loop_mref_, R);
+        },
+        [&](int pass_idx) { LoopRunWorkspaceEntry(H, ldh, pass_idx, R); },
+        [&](int pass_idx, int core_step) { LoopRunCrossPassMixer(H, ldh, pass_idx, core_step, R); },
+        [&]() { LoopRunPostCore(H, ldh, R); });
+    loop_pass_ = 0;
+  }
   float *eple_, *kv_, *logits_, *partial_, *scores_, *qsa_scratch_;
   mutable PinnedVector<float> logit_host_;
   __half* xh_;
@@ -2347,9 +3059,16 @@ class Engine {
   static constexpr int kPleStageRows = PleStageRowsFor(false);
   static_assert(PleStageRowsFor(true) == kPleStageRows);
   int PleStageRows() const { return kPleStageRows; }
-  std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * 16 * 61>> ple_stage_;
-  std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * 16 * kPleRowDim>> ple_stage16_;
-  std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * 16 * 81>> ple_stage8_;
+  std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 61>> ple_stage_;
+  std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * kPleRowDim>> ple_stage16_;
+  std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 81>> ple_stage8_;
+#ifdef QWEN4_MODEL_TARGET
+  int *fp8_u_exp_ = nullptr, *fp8_u_off_ = nullptr, *fp8_u_rows_ = nullptr, *fp8_slot_map_ = nullptr;
+  int *fp8_num_unique_ = nullptr, *fp8_pf_counts_ = nullptr;
+  float *fp8_moe_mid_ = nullptr, *fp8_moe_dn_ = nullptr;
+  float *fp8_sh_g_ = nullptr, *fp8_sh_u_ = nullptr, *fp8_sh_dn_ = nullptr;
+  qwen4::Fp8PrefillTile *fp8_pf_gu_tiles_ = nullptr, *fp8_pf_dn_tiles_ = nullptr;
+#endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between
   // PleRowsUploaded and Ple() leaves a gather that still writes there.

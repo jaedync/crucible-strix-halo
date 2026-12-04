@@ -12,6 +12,6 @@ namespace crucible {
 constexpr int PleStageRowsFor(bool /*bf16*/) { return kMaxPrefillLaunchRows; }
 // Pinned bytes of the BF16 stage (16 rows of kPleRowDim 16-bit words per token); the K-bit stages hold 61 or 81 words.
 constexpr size_t PleStageBytes(bool bf16) {
-  return (size_t)PleStageRowsFor(bf16) * 16 * (bf16 ? kPleRowDim : 61) * sizeof(uint16_t);
+  return (size_t)PleStageRowsFor(bf16) * kPleHeads * (bf16 ? kPleRowDim : (kPleRowDim / 16) * 6 + 1) * sizeof(uint16_t);
 }
 }  // namespace crucible

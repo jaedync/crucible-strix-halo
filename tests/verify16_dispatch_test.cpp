@@ -1,0 +1,150 @@
+// CPU unit tests for Lane 2 (A2-F4): verify16 R>8 dispatch cliff fix (engine/runtime/verify_dispatch.h).
+// Tests:
+//   1. Single-stream verify span planning for R = 1..16 stays on the fast Engine::Forward path (no cliff at R = 9).
+//   2. Static dense ring row count and dense router/PLE row count match exact R for R = 1..16 (no 9 -> 16 jump).
+//   3. Scratch buffer capacity bounds hold for all R = 1..16 (kPackedRows) and reject R = 0 or R > 16.
+//   4. Decode/verify passes at R = 9..16 stay on decode kernels (HcW2, DenseRows, PleMixSpan) instead of bulk prefill.
+//   5. Multi-stream packed spans (2..8 streams, total <= 16) still route safely to ForwardVerifySpans.
+#include "../engine/runtime/verify_dispatch.h"
+
+#include <cassert>
+#include <iostream>
+
+using namespace crucible;
+
+namespace {
+
+void TestExactRowCountsNoCliffAtR9() {
+  for (int R = 1; R <= kPackedRows; ++R) {
+    assert(VerifyStaticRows(R) == R);
+    assert(VerifyDenseRows(R) == R);
+  }
+  // Confirm specifically that R = 9..15 do NOT jump to kPackedRows (16).
+  for (int R = kMaxRows + 1; R < kPackedRows; ++R) {
+    assert(VerifyStaticRows(R) != kPackedRows);
+    assert(VerifyDenseRows(R) != kPackedRows);
+  }
+  // Out-of-range row counts are rejected.
+  for (int bad : {-4, -1, 0, kPackedRows + 1, 32}) {
+    assert(VerifyStaticRows(bad) == -1);
+    assert(VerifyDenseRows(bad) == -1);
+  }
+}
+
+void TestSingleStreamFastPathR1To16() {
+  // With span_limit = 16 (and max_pass_rows = 16), every single-stream R = 1..16 stays on kSingleStreamFast.
+  for (int R = 1; R <= kPackedRows; ++R) {
+    const VerifyPassPlan plan = PlanVerifyPass(/*spans=*/1, R, /*span_limit=*/kPackedRows, /*max_pass_rows=*/kPackedRows);
+    assert(plan.route == VerifyRoute::kSingleStreamFast);
+    assert(plan.static_rows == R);
+    assert(plan.dense_rows == R);
+    assert(plan.uses_ple_side == (R > kMaxRows));
+  }
+  // With CRUCIBLE_SPEC_SPAN=13 (ring-safe cap), R = 1..13 stay on kSingleStreamFast; R = 14 is rejected.
+  for (int R = 1; R <= kSpecSpanMax; ++R) {
+    const VerifyPassPlan plan = PlanVerifyPass(/*spans=*/1, R, /*span_limit=*/kSpecSpanMax, /*max_pass_rows=*/kPackedRows);
+    assert(plan.route == VerifyRoute::kSingleStreamFast);
+    assert(plan.static_rows == R);
+    assert(plan.dense_rows == R);
+    assert(plan.uses_ple_side == (R > kMaxRows));
+  }
+  assert(PlanVerifyPass(1, kSpecSpanMax + 1, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
+  // Default trunk (span_limit = 8): R = 1..8 fast path, R = 9 rejected.
+  for (int R = 1; R <= kMaxRows; ++R) {
+    const VerifyPassPlan plan = PlanVerifyPass(1, R, kMaxRows, kPackedRows);
+    assert(plan.route == VerifyRoute::kSingleStreamFast);
+    assert(!plan.uses_ple_side);
+  }
+  assert(PlanVerifyPass(1, 9, kMaxRows, kPackedRows).route == VerifyRoute::kRejected);
+}
+
+void TestMultiStreamPackedRouting() {
+  // Multi-stream packed passes (D4: 4 streams x 13 rows, D5: 8 streams x 16 rows, 2 streams x 9..16 rows)
+  // route to kPackedMultiSpan with exact static_rows and dense_rows (eliminating dead scratch rows in D4 too).
+  for (int streams : {2, 3, 4, 8}) {
+    for (int total = streams; total <= kPackedRows; ++total) {
+      const VerifyPassPlan plan = PlanVerifyPass(streams, total, kSpecSpanMax, kPackedRows);
+      assert(plan.route == VerifyRoute::kPackedMultiSpan);
+      assert(plan.static_rows == total);
+      assert(plan.dense_rows == total);
+      assert(!plan.uses_ple_side);  // Each packed span is <= kMaxRows.
+    }
+  }
+  // Exceeding max_pass_rows or invalid stream counts must be rejected.
+  assert(PlanVerifyPass(2, 17, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
+  assert(PlanVerifyPass(2, 9, kSpecSpanMax, kMaxRows).route == VerifyRoute::kRejected);
+  assert(PlanVerifyPass(0, 4, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
+  assert(PlanVerifyPass(4, 3, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);  // total < spans
+  assert(PlanVerifyPass(9, 16, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);  // > kMaxRows streams
+}
+
+void TestScratchBufferCapacityBoundsR16() {
+  for (int R = 1; R <= kPackedRows; ++R) {
+    assert(VerifyScratchFits(R));
+    const VerifyScratchDemand d = VerifyScratchFor(R);
+    assert(d.valid);
+    assert(d.row_slots <= kPackedRows);
+    assert(d.hc_rows <= kHcWRowsMax);
+    assert(d.moe_jobs == MoeExpertJobs(R));
+    assert(d.moe_jobs <= MoeExpertJobs(kPackedRows));
+    assert(d.moe_gu_halves <= MoeGateUpHalves(kPackedRows));
+    assert(d.moe_dn_halves <= MoeDownHalves(kPackedRows));
+    assert(d.sg_ctl_words <= 2 + 8 * (kPackedRows * kTopK + 2));
+  }
+  assert(!VerifyScratchFits(0));
+  assert(!VerifyScratchFits(-1));
+  assert(!VerifyScratchFits(kPackedRows + 1));
+  assert(!VerifyScratchFor(kPackedRows + 1).valid);
+}
+
+void TestPrefillVsDecodeKernelSelection() {
+  // Single-stream Forward at R = 9..16 (in_prefill = false) MUST NOT route to bulk prefill kernels.
+  for (int R = 1; R <= kPackedRows; ++R) {
+    assert(!HcReadUsesBulkPrefill(/*in_prefill=*/false, R, /*prefill_rows=*/4096));
+    assert(!DenseUsesBulkPrefill(/*in_prefill=*/false, R));
+    assert(PleUsesSpanSide(/*in_prefill=*/false, /*batch_streams=*/0, R) == (R > kMaxRows));
+    assert(!PleUsesBulkPrefill(/*in_prefill=*/false, R, /*prefill_rows=*/4096));
+  }
+  // Bulk prefill (in_prefill = true) keeps its bulk kernels for R > 8 when prefill_rows > 0.
+  assert(!HcReadUsesBulkPrefill(true, 8, 4096));
+  assert(HcReadUsesBulkPrefill(true, 9, 4096));
+  assert(HcReadUsesBulkPrefill(true, 16, 4096));
+  assert(!HcReadUsesBulkPrefill(true, 16, 0));
+  assert(!DenseUsesBulkPrefill(true, 8));
+  assert(DenseUsesBulkPrefill(true, 9));
+  assert(DenseUsesBulkPrefill(true, 16));
+  assert(PleUsesBulkPrefill(true, 9, 4096));
+  assert(!PleUsesSpanSide(true, 0, 13));
+  assert(!PleUsesSpanSide(false, 4, 4));
+}
+
+void TestOverlappingMtpWindowRejectsAboveMaxRows() {
+  // AsyncHead allocates kMaxRows (8) row buffers. At R = 9, R - 1 == 8 fits ContextRowsFit(..., kMaxRows),
+  // so OverlappingMtpWindowFits must explicitly reject R > kMaxRows whenever mtp_pos >= 0 (HIGH-13).
+  assert(!OverlappingMtpWindowFits(/*mtp_pos=*/16, /*R=*/9, /*mtp_capacity=*/1024));
+  for (int R = kMaxRows + 1; R <= kPackedRows; ++R) {
+    assert(!OverlappingMtpWindowFits(0, R, 1024));
+    assert(!OverlappingMtpWindowFits(16, R, 1024));
+  }
+  // R = 2..8 pass when mtp_pos + (R - 1) <= mtp_capacity; R = 1 has 0 MTP rows and is rejected.
+  assert(!OverlappingMtpWindowFits(0, 1, 1024));
+  for (int R = 2; R <= kMaxRows; ++R) {
+    assert(OverlappingMtpWindowFits(0, R, 1024));
+    assert(OverlappingMtpWindowFits(1024 - (R - 1), R, 1024));
+    assert(!OverlappingMtpWindowFits(1024 - (R - 1) + 1, R, 1024));
+  }
+  assert(!OverlappingMtpWindowFits(-1, 4, 1024));
+}
+
+}  // namespace
+
+int main() {
+  TestExactRowCountsNoCliffAtR9();
+  TestSingleStreamFastPathR1To16();
+  TestMultiStreamPackedRouting();
+  TestScratchBufferCapacityBoundsR16();
+  TestPrefillVsDecodeKernelSelection();
+  TestOverlappingMtpWindowRejectsAboveMaxRows();
+  std::cout << "verify16_dispatch_test: ok\n";
+  return 0;
+}

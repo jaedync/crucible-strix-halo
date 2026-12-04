@@ -73,12 +73,20 @@ def pin_id(pin):
     return hashlib.sha256(json.dumps([pin["rocm"], pin["hip"], rows]).encode()).hexdigest()
 
 
-def offer_text(pin, work):
+def offer_text(pin, work, detected=None):
     host = urlparse(pin["url"]).hostname
-    return (f"No HIP runtime (ROCm) was found on this machine. Setup can download a private copy of the ROCm {pin['rocm']} "
+    if detected is not None and detected.state == "other":
+        lead = (f"System ROCm {detected.version} is not a tested version (tested: 10.1 and 7.2.4). "
+                "Do not replace your system ROCm packages.")
+    elif detected is not None and detected.state == "unknown":
+        lead = ("System HIP libraries have an unknown ROCm version (tested: 10.1 and 7.2.4). "
+                "Do not replace your system ROCm packages.")
+    else:
+        lead = "No HIP runtime (ROCm) was found on this machine."
+    return (f"{lead} Setup can download a private copy of the ROCm {pin['rocm']} "
             f"runtime for Crucible: {_mib(pin['download_bytes'])} MB from {host}, into {Path(work) / PRIVATE_DIR}. "
             "It needs no root and changes no system package. ./crucible uninstall removes it. "
-            "A system ROCm that you install later is used instead.")
+            "A supported system ROCm that you install later is used instead.")
 
 
 def installed_ok(base, pin):

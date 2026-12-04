@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <vector>
 #include "tenant.h"
+#include "addon_pipeline.h"
 
 namespace crucible {
 enum class CheckpointKind { Start, Grid, End, Frontier, Pre };
@@ -83,6 +84,7 @@ struct SlotCheckpoint {
   std::shared_ptr<const PromptOutputs> outputs;  // kind End only: the prompt end of fix A
   // Twin prompts (BatchSession::TwinDonor): the state is the one that a cold prefill of these rows alone gives.
   bool cold = false;
+  AddonSet addons;  // runtime addons active when this checkpoint was saved
 };
 // Whether `point` resumes a prompt of its own length (fix A): an End point with outputs. Every other point needs the
 // last prompt row to run.
@@ -106,15 +108,18 @@ class SlotCheckpoints {
   // boundary (BatchSession::KeepBoundary); without the rule its Pre and End points took both buffers from the first
   // job's Pre point, and the client's next prompt, which resumes below the boundary, found no point.
   std::optional<int> Victim(int slot, std::span<const int> key, CheckpointKind kind, uint64_t owner,
-                            const StateTenant& tenant, size_t boundary = 0) const {
+                            const StateTenant& tenant, size_t boundary = 0,
+                            const AddonSet& addons = AddonSet::Stock()) const {
     if (kind == CheckpointKind::Frontier) throw std::invalid_argument("a Frontier point takes FrontierVictim");
     const auto& held = Slot(slot);
     for (int i = 0; i < kSlotCheckpoints; ++i)
       if (held[i] && held[i]->key.size() == key.size()) {
-        if (held[i]->tenant == tenant && std::equal(key.begin(), key.end(), held[i]->key.begin())) return std::nullopt;
+        if (held[i]->tenant == tenant && held[i]->addons == addons &&
+            std::equal(key.begin(), key.end(), held[i]->key.begin()))
+          return std::nullopt;
         if (i < kGeneralCheckpoints) return i;
       }
-    const auto kept = KeptPoint(slot, boundary, tenant);
+    const auto kept = KeptPoint(slot, boundary, tenant, addons);
     if (kind == CheckpointKind::Grid)
       for (int i = 0; i < kGeneralCheckpoints; ++i)
         if (held[i] && i != kept && held[i]->owner == owner && held[i]->kind == CheckpointKind::Grid) return i;
@@ -126,21 +131,35 @@ class SlotCheckpoints {
     return victim ? *victim : 0;
   }
   // The general buffer of the longest point of `tenant` at or below `boundary` rows (nullopt: none, or boundary 0).
-  std::optional<int> KeptPoint(int slot, size_t boundary, const StateTenant& tenant) const {
+  std::optional<int> KeptPoint(int slot, size_t boundary, const StateTenant& tenant,
+                               const AddonSet& addons = AddonSet::Stock()) const {
     std::optional<int> kept;
     const auto& held = Slot(slot);
     for (int i = 0; boundary && i < kGeneralCheckpoints; ++i)
-      if (held[i] && held[i]->tenant == tenant && held[i]->hist.size() <= boundary &&
+      if (held[i] && held[i]->tenant == tenant && held[i]->addons == addons && held[i]->hist.size() <= boundary &&
           (!kept || held[i]->hist.size() > held[*kept]->hist.size()))
         kept = i;
     return kept;
   }
+  // Row 6: whether a save into general buffer `index` by request `owner` would evict a
+  // point of another request while another general buffer holds a Pre point of `owner`.
+  bool DisplacesBase(int slot, int index, uint64_t owner) const {
+    const auto& held = Slot(slot);
+    if (index < 0 || index >= kGeneralCheckpoints || !held[size_t(index)] || held[size_t(index)]->owner == owner)
+      return false;
+    for (int i = 0; i < kGeneralCheckpoints; ++i)
+      if (i != index && held[size_t(i)] && held[size_t(i)]->owner == owner && held[size_t(i)]->kind == CheckpointKind::Pre)
+        return true;
+    return false;
+  }
   // Whether any slot holds a checkpoint of `tenant` with exactly this cache key, which is the same state (save points:
   // the shared-header point is saved once, not again by every prompt that repeats the header).
-  bool Holds(std::span<const int> key, const StateTenant& tenant) const {
+  bool Holds(std::span<const int> key, const StateTenant& tenant,
+             const AddonSet& addons = AddonSet::Stock()) const {
     for (const auto& held : held_)
       for (const auto& item : held)
-        if (item && item->tenant == tenant && std::ranges::equal(item->key, key)) return true;
+        if (item && item->tenant == tenant && item->addons == addons && std::ranges::equal(item->key, key))
+          return true;
     return false;
   }
   // The buffer for a new Frontier point of request `owner` (MEDIUM-4):
@@ -148,10 +167,11 @@ class SlotCheckpoints {
   //   prefix of this one: the session moved past it, as a host frontier supersedes the ones that it extends);
   // - else an empty general buffer, so the request's confirmed frontier and its header grid point both stay;
   // - else none: the host copies this frontier as before.
-  FrontierPick FrontierVictim(int slot, std::span<const int> key, uint64_t owner, const StateTenant& tenant) const {
+  FrontierPick FrontierVictim(int slot, std::span<const int> key, uint64_t owner, const StateTenant& tenant,
+                              const AddonSet& addons = AddonSet::Stock()) const {
     const auto& held = Slot(slot);
     for (int i = 0; i < kSlotCheckpoints; ++i)
-      if (held[i] && held[i]->tenant == tenant && std::ranges::equal(held[i]->key, key))
+      if (held[i] && held[i]->tenant == tenant && held[i]->addons == addons && std::ranges::equal(held[i]->key, key))
         return held[i]->kind == CheckpointKind::Frontier ? FrontierPick{true, i} : FrontierPick{};
     const auto& frontier = held[kFrontierCheckpoint];
     if (!frontier || frontier->owner != owner) return {false, kFrontierCheckpoint};

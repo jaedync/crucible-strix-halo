@@ -1,10 +1,26 @@
 // Packed operands remove repeated fp16 conversion and scalar half loads.
 #pragma once
+#include <hip/hip_fp16.h>
+#include "../model/flashnext/geometry.h"
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HC_TU)
 #include "ops.h"
 #include "../gfx1151/prefill_wmma.h"
 #include "hc_dots_index.h"
+#endif
 
 namespace crucible {
+constexpr int kHcRows=32, kHcStep=64;
+constexpr int kHcWsCompute=7, kHcWsTiles=3*kHcWsCompute;
+constexpr int kBigStep=32, kBigPad=kBigStep+8;
+
+#if defined(MODULAR_BUILD) && !defined(MODULAR_HC_TU)
+void LaunchPrefillPack(const float* x, __half* hi, __half* lo, int N);
+void LaunchHcFragFn(const __half* fn, int M, __half* ff);
+void LaunchHcFragUp(const __half* up, __half* uf);
+void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, const __half* fnf, int M,
+                         const float* H, float* dots, float* ss, int R, int ldh);
+void LaunchPrefillDenseHalf(const __half* W, int O, const __half* x, float* y, int ldy, int R);
+#else
 static_assert(kHcDotsStreams==kStreams);
 __device__ __forceinline__ prefill::H16 PrefillLoad16(const __half* p) {
   return *reinterpret_cast<const prefill::H16*>(p);
@@ -37,7 +53,6 @@ __global__ void __launch_bounds__(256) HcFragFnKernel(const __half* fn,int M,__h
 }
 // One block owns 32 rows of one stream and every output column, so it reads H
 // once, splits it into high/low halves in LDS and sums the squares on the way.
-constexpr int kHcRows=32, kHcStep=64;
 // STEP is the k span staged per barrier pair. Each thread keeps STEP/32
 // float4 of H in flight, so a larger STEP keeps more DRAM reads outstanding;
 // squares keep the same per-thread order for any STEP.
@@ -121,7 +136,6 @@ __global__ void __launch_bounds__(256) PrefillHcDotsFusedKernel(const __half* fn
 // Same tiles, k order and per-thread square order (a loader thread holds the
 // two fused-kernel square sums of k groups 2p and 2p+1), so dots and ss are
 // bitwise equal to PrefillHcDotsFusedKernel.
-constexpr int kHcWsCompute=7, kHcWsTiles=3*kHcWsCompute;
 __device__ __forceinline__ void PrefillLdsSync() {
   // LDS only: global loads stay in flight across the barrier.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -229,8 +243,9 @@ __global__ void __launch_bounds__((kHcWsCompute+LW)*32) PrefillHcDotsWsKernel(co
   for (int j=0;j<3;++j) {
     // Columns past M load row M-1 and are never stored.
     const int n=DIAG&4 ? (lane&15) : min((wave+kHcWsCompute*j)*16+(lane&15),M-1);
-    // Fragment order pads M to whole zero tiles, so no clamp is needed.
-    if constexpr (FB) bp[j]=fn+(((size_t)(DIAG&4 ? 0 : wave+kHcWsCompute*j)*kStreams+s)*(kHidden/16))*256+(lane&15)*16;
+    // Fragment order pads M to whole zero tiles; clamp to the last allocated tile when kHcWsTiles > (M+15)/16.
+    const int ft = min(wave + kHcWsCompute * j, (M + 15) / 16 - 1);
+    if constexpr (FB) bp[j]=fn+(((size_t)(DIAG&4 ? 0 : ft)*kStreams+s)*(kHidden/16))*256+(lane&15)*16;
     else bp[j]=fn+(size_t)n*kWide+s*kHidden;
   }
   // Offset of k (a multiple of 16) inside one column tile's k run.
@@ -526,7 +541,6 @@ __global__ void __launch_bounds__(256) PrefillDenseTileKernel(const __half* W,in
     }
 }
 // Dense GEMM stages: 32 k per LDS stage, rows padded by 8 halfs.
-constexpr int kBigStep=32, kBigPad=kBigStep+8;
 
 // PrefillDenseFastKernel<DEPTH> (now in bench/kernels/prefill_hc.h) with three changes:
 // - a 1-D grid in supertiles: G consecutive row blocks take column block 0,
@@ -652,5 +666,55 @@ __global__ void __launch_bounds__(RB*2) PrefillDenseSwKernel(const __half* W,int
       }
     }
 }
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillPack(const float* x, __half* hi, __half* lo, int N) {
+  PrefillPackKernel<<<(N + 255) / 256, 256>>>(x, hi, lo, N);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchHcFragFn(const __half* fn, int M, __half* ff) {
+  const size_t fnh = (size_t)(kRank + kStreams + 15) / 16 * 16 * kWide;
+  HcFragFnKernel<<<(fnh + 255) / 256, 256>>>(fn, M, ff);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchHcFragUp(const __half* up, __half* uf) {
+  const size_t uph = (size_t)kWide * kRank;
+  HcFragUpKernel<<<(uph + 255) / 256, 256>>>(up, uf);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, const __half* fnf, int M,
+                         const float* H, float* dots, float* ss, int R, int ldh) {
+  if (fused) PrefillHcDotsFusedKernel<128><<<dim3((R + kHcRows - 1) / kHcRows, kStreams), 256>>>(fn, M, H, dots, ss, R, ldh);
+  else if (pf_split) PrefillHcDotsWsKernel<64, 0, true, 2, 4, true><<<kStreams * ((R + kHcRows - 1) / kHcRows), (kHcWsCompute + 2) * 32>>>(
+      fn, M, H, dots, ss, R, ldh);
+  else if (S >= 512 && fnf) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, true><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
+      fnf, M, H, dots, ss, R, ldh);
+  else if (S >= 512) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
+      fn, M, H, dots, ss, R, ldh);
+  else PrefillHcDotsWsKernel<64, 0, true, 2, 4, false><<<kStreams * ((R + kHcRows - 1) / kHcRows), (kHcWsCompute + 2) * 32>>>(
+      fn, M, H, dots, ss, R, ldh);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillDenseHalf(const __half* W, int O, const __half* x, float* y, int ldy, int R) {
+  const int cbs = (O + 127) / 128;
+  if (O < 256 && R <= 1024) PrefillDenseTileKernel<<<dim3((R + 63) / 64, cbs), 256>>>(W, O, x, y, ldy, R);
+  else if (O > 1024) PrefillDenseSwKernel<4, 128><<<(R + 127) / 128 * cbs, 256>>>(W, O, x, y, ldy, R, 16);
+  else PrefillDenseSwKernel<4, 64><<<(R + 63) / 64 * cbs, 128>>>(W, O, x, y, ldy, R, 8);
+}
+#endif
 
 }  // namespace crucible

@@ -51,13 +51,14 @@ __global__ void __launch_bounds__(256) DraftDenseGemvKernel(
     const __half* weights, const __half* x, float* logits, int V) {
   const int o = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (o >= V) return;
-  uint4 raw[10];
+  constexpr int KSteps = kHidden / 256;
+  uint4 raw[KSteps];
 #pragma unroll
-  for (int k = 0; k < 10; ++k)
+  for (int k = 0; k < KSteps; ++k)
     raw[k] = LoadNT(weights + (size_t)o * kHidden + k * 256 + lane * 8);
   float sum = 0.f;
 #pragma unroll
-  for (int k = 0; k < 10; ++k) {
+  for (int k = 0; k < KSteps; ++k) {
     const __half2* w = reinterpret_cast<const __half2*>(&raw[k]);
     const __half2* xx = reinterpret_cast<const __half2*>(x + k * 256 + lane * 8);
 #pragma unroll
@@ -71,7 +72,7 @@ __global__ void __launch_bounds__(256) DraftDenseGemvKernel(
 template <typename Linear>
 inline __half* PackDraftDense(const Linear& head, const std::vector<int>& tokens) {
   if (head.I != kHidden || head.K != 5) {
-    std::fprintf(stderr, "fp16 draft packing requires a 2560-input, 5-bit EXL3 head\n");
+    std::fprintf(stderr, "fp16 draft packing requires a %d-input, 5-bit EXL3 head\n", kHidden);
     std::exit(2);
   }
   std::vector<int> mapping(kVocab, -1), blocks;

@@ -221,7 +221,7 @@ void RoundTripAndRebuild() {
     Disk disk(Options("a", logs));
     assert(disk.Enabled());
     Spill(disk, snapshot);
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     assert(disk.Entries() == 1);
     // A second spill of the same state writes nothing.
     Spill(disk, snapshot, Policy(), false, "present");
@@ -269,7 +269,7 @@ void ComposedSnapshotSpills() {
   assert(composed->bytes.HeldElsewhere() == 2 * kChunk && composed->bytes.Copy() == device);
   Disk disk(Options("composed", logs));
   Spill(disk, composed);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   const auto meta = disk.Best(Tokens(50), Policy(), false, Any);
   assert(meta && StageWait(disk, *meta).state == StageState::Ready);
   const auto ready = disk.Ready(Tokens(50), Policy(), false, Any);
@@ -282,7 +282,7 @@ void KeyMatchesExactly() {
   Disk disk(Options("b", logs));
   const auto snapshot = Make(Tokens(20), 5000, 1, true);
   Spill(disk, snapshot);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   auto prompt = Tokens(30);
   assert(disk.Best(prompt, Policy(), false, Any));
   prompt[19] += 1;  // the last stored token differs
@@ -301,7 +301,7 @@ void IdentitiesAndLocks() {
   {
     Disk old(Options("c", logs, "ids"));
     Spill(old, Make(Tokens(10), 3000, 2));
-    assert(old.Drain(30));
+    assert(old.Drain(kDrainS));
     old_dir = old.Directory();
     // A second engine of the same identity must not share the directory.
     Disk twin(Options("c", logs, "ids"));
@@ -356,7 +356,7 @@ void RootOutsideHome() {
     Disk disk(fresh);
     assert(disk.Enabled() && Mode(fresh.root) == 0700 && Mode(fresh.root.parent_path()) == 0700);
     Spill(disk, Make(Tokens(10), 3000, 3));
-    assert(disk.Drain(30) && disk.Entries() == 1);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 1);
   }
   // Without HOME, the same root still opens and finds its state.
   const std::string home = std::getenv("HOME");
@@ -452,7 +452,7 @@ void OldBinaryRemovesBlocks() {
     assert(disk.Enabled());
     assert(fs::exists(newer));  // the directory of the previous identity stays, with its block files
     Spill(disk, Make(Tokens(10), 3000, 4));
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     std::ofstream(disk.Directory() / (digest + ".block")) << "stray";
     std::ofstream(disk.Directory() / (digest + ".block.tmp.9")) << "stray";
   }
@@ -473,7 +473,7 @@ void CorruptFilesFail() {
   Disk disk(Options("g", logs));
   const auto snapshot = Make(Tokens(12), kChunk + 777, 3);
   Spill(disk, snapshot);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   const auto meta = disk.Best(Tokens(12), Policy(), false, Any);
   assert(meta);
   {
@@ -487,7 +487,7 @@ void CorruptFilesFail() {
   assert(!disk.Ready(Tokens(12), Policy(), false, Any).snapshot);
   // A damaged header drops the file at the next start.
   Spill(disk, snapshot);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   const auto again = disk.Best(Tokens(12), Policy(), false, Any);
   const fs::path path = disk.Directory() / again->name;
   {
@@ -519,11 +519,11 @@ void BudgetAndFullDisk() {
   longer_ids.push_back(999);
   const auto newer = Make(longer_ids, 3 * 4096, 6);
   Spill(disk, unrelated);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   Spill(disk, older);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   Spill(disk, newer);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   // The state that a longer state of its branch extends leaves first, before the older unrelated state.
   assert(disk.Entries() == 2);
   assert(disk.Best(Tokens(20, 500), Policy(), false, Any));
@@ -533,7 +533,7 @@ void BudgetAndFullDisk() {
   free_bytes = 4096;
   const auto evicted = disk.Stats().evicted;
   Spill(disk, Make(Tokens(30, 500), 3 * 4096, 8));
-  assert(disk.Drain(30) && disk.Entries() == 2 && disk.Stats().evicted == evicted);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 2 && disk.Stats().evicted == evicted);
   // A disk without the reserve refuses the spill and the server goes on.
   auto full = Options("i", logs);
   full.free_space = [] { return uint64_t(1) << 20; };
@@ -541,7 +541,7 @@ void BudgetAndFullDisk() {
   const auto snapshot = Make(Tokens(10), 4096, 7);
   std::weak_ptr<TestSnapshot> weak = snapshot;
   Spill(small, snapshot);
-  assert(small.Drain(30));
+  assert(small.Drain(kDrainS));
   assert(small.Entries() == 0 && small.Stats().refused == 1 && logs.Has("result=refused reason=full"));
   for (const auto& item : fs::directory_iterator(small.Directory()))
     assert(item.path().filename() == ".lock");
@@ -582,7 +582,7 @@ void QueueLimitAndMemory() {
   first.reset();
   assert(!weak.expired());  // the queue keeps the evicted bytes until the write completes
   release.set_value();
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   assert(weak.expired() && disk.Entries() == 2 && disk.QueuedBytes() == 0);
   assert(disk.Present(Tokens(13, 1), Policy(), false) && !disk.Present(Tokens(11, 1), Policy(), false));
 }
@@ -596,13 +596,13 @@ void HostRoom() {
   assert(disk.Spill(state->hist, Policy(), false, false, false, state, *state, false, 5999) == "memory");
   assert(logs.Has("bytes=6000 result=refused reason=memory") && disk.Entries() == 0);
   assert(disk.Spill(state->hist, Policy(), false, false, false, state, *state, false, 6000).empty());
-  assert(disk.Drain(30) && disk.Entries() == 1);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 1);
   // A state on disk already holds no memory: "present" comes first.
   assert(disk.Spill(state->hist, Policy(), false, false, false, state, *state, false, 0) == "present");
   // A stopping engine's flush ignores the room: its states are in host memory anyway.
   const auto other = Make(Tokens(13), 6000, 4);
   assert(disk.Spill(other->hist, Policy(), false, false, false, other, *other, true, 0).empty());
-  assert(disk.Drain(30) && disk.Entries() == 2);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 2);
 }
 
 void LogsHoldNoTokens() {
@@ -610,7 +610,7 @@ void LogsHoldNoTokens() {
   {
     Disk disk(Options("k", logs));
     Spill(disk, Make(Tokens(10, 123), 4096, 1));
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     const auto meta = disk.Best(Tokens(10, 123), Policy(), false, Any);
     StageWait(disk, *meta);
   }
@@ -752,11 +752,11 @@ void WearGuards() {
   {
     Disk disk(options);
     Spill(disk, one);
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     Spill(disk, one, Policy(), false, "present");  // the same full key: no second write
     auto two_ids = Tokens(10); two_ids.push_back(5);
     Spill(disk, Make(two_ids, 3 * 4096, 2));
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     auto three_ids = two_ids; three_ids.push_back(6);
     const auto three = Make(three_ids, 3 * 4096, 3);
     Spill(disk, three, Policy(), false, "daily");
@@ -781,7 +781,7 @@ void WearGuards() {
     Spill(disk, other, Policy(), false, "daily");
     today = "2026-10-09";
     Spill(disk, other);
-    assert(disk.Drain(30) && disk.DayWritten() == file && disk.Stats().written == 1);
+    assert(disk.Drain(kDrainS) && disk.DayWritten() == file && disk.Stats().written == 1);
   }
   // A budget of zero: the tier reads but never writes.
   auto read_only = Options("l", logs, "wear");
@@ -799,7 +799,7 @@ void ReadStaysWhilePolled() {
   options.stage_seconds = 0.3;
   Disk disk(options);
   Spill(disk, Make(Tokens(10), 4096, 1));
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   const auto meta = disk.Best(Tokens(11), Policy(), false, Any);
   assert(StageWait(disk, *meta).state == StageState::Ready);
   for (int i = 0; i < 4; ++i) {  // 0.6 s in all, each poll within the 0.3 s limit
@@ -835,7 +835,7 @@ void EvictionScales() {
     auto first = options;
     Disk disk(first);
     for (int k = 0; k < 200; ++k) Spill(disk, Make(session(k), 64, uint8_t(k)));
-    assert(disk.Drain(120) && disk.Entries() == 200);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 200);
   }
   options.budget = disk_budget_for_test(200, logs, options);
   Disk disk(options);
@@ -853,7 +853,7 @@ void EvictionScales() {
   });
   const uint64_t checks_before = disk.Stats().branch_checks;
   for (int k = 200; k < 240; ++k) Spill(disk, Make(session(k), 64, uint8_t(k)));
-  assert(disk.Drain(120));
+  assert(disk.Drain(kDrainS));
   done = true;
   probe.join();
   const uint64_t checks = disk.Stats().branch_checks - checks_before;
@@ -952,7 +952,7 @@ void QueueDropsPrefixesInPlace() {
   assert(disk.Waiting(behind, Policy(), false) && disk.Waiting(b16, Policy(8), false));
   assert(disk.Waiting(b16, Policy(), true) && disk.Waiting(b16, tenant_policy, false));
   release.set_value();
-  assert(disk.Drain(30) && disk.QueuedBytes() == 0);
+  assert(disk.Drain(kDrainS) && disk.QueuedBytes() == 0);
   assert(disk.Present(b, Policy(), false) && !disk.Present(b12, Policy(), false) && !disk.Present(b16, Policy(), false));
   assert(disk.Present(behind, Policy(), false) && disk.Present(b16, Policy(8), false));
   assert(disk.Present(b16, Policy(), true) && disk.Present(b16, tenant_policy, false));
@@ -984,7 +984,7 @@ void FlushIgnoresQueueLimit() {
   Spill(disk, third, Policy(), false, "busy");
   assert(disk.Spill(third->hist, Policy(), false, false, false, third, *third, true).empty());  // a stop flush
   release.set_value();
-  assert(disk.Drain(30) && disk.Entries() == 3);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 3);
 }
 
 uint64_t Field(const fs::path& path, std::streamoff offset) {
@@ -1007,20 +1007,20 @@ void SizeAndHeaderChecks() {
   {
     Disk disk(Options("q", logs));
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     const auto meta = disk.Best(Tokens(10), Policy(), false, Any);
     path = disk.Directory() / meta->name;
     // A file that grew after the index read its header fails the read.
     { std::ofstream(path, std::ios::app | std::ios::binary) << std::string(4096, 'x'); }
     assert(StageWait(disk, *meta).state == StageState::Failed);
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
     // Version 2: a changed checksum of the last payload chunk is in the resume section, which only a read
     // checks. The read fails and the state leaves.
     Flip(path, Field(path, 24) - 9);
     assert(StageWait(disk, *meta).reason == "header" && disk.Entries() == 0);
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
   }
   // A changed byte of the index section: the header checksum finds it at the next start.
   Flip(path, Field(path, 48) - 9);
@@ -1044,11 +1044,11 @@ void SharedLedger() {
   Disk a(a_options);
   Disk b(b_options);
   Spill(a, Make(Tokens(10), 3 * 4096, 1));
-  assert(a.Drain(30) && a.DayWritten() == file);
+  assert(a.Drain(kDrainS) && a.DayWritten() == file);
   Spill(b, Make(Tokens(10, 3), 3 * 4096, 2));
-  assert(b.Drain(30) && b.DayWritten() == 2 * file);
+  assert(b.Drain(kDrainS) && b.DayWritten() == 2 * file);
   Spill(a, Make(Tokens(10, 5), 3 * 4096, 3));  // A's own view is one file, so the spill queues
-  assert(a.Drain(30) && a.Entries() == 1 && a.Stats().refused_daily == 1 && a.DayWritten() == 2 * file);
+  assert(a.Drain(kDrainS) && a.Entries() == 1 && a.Stats().refused_daily == 1 && a.DayWritten() == 2 * file);
 }
 
 void SupersededMarks() {
@@ -1065,18 +1065,18 @@ void SupersededMarks() {
     Disk disk(options);
     for (const auto& snapshot : {unrelated, older, newer}) {
       Spill(disk, snapshot);
-      assert(disk.Drain(30));
+      assert(disk.Drain(kDrainS));
     }
     // The insert of `newer` marked `older`: a fourth, unrelated write evicts it, not the least recently used.
     Spill(disk, Make(Tokens(10, 600), 3 * 4096, 4));
-    assert(disk.Drain(30) && disk.Entries() == 3);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 3);
     assert(!disk.Present(older->hist, Policy(), false) && disk.Present(unrelated->hist, Policy(), false));
   }
   fs::remove_all(options.root);
   Disk disk(options);
   for (const auto& snapshot : {unrelated, older, newer}) {
     Spill(disk, snapshot);
-    assert(disk.Drain(30));
+    assert(disk.Drain(kDrainS));
   }
   // `newer` leaves (its read fails), so `older` is not superseded any more: the least recently used leaves.
   const auto meta = disk.Best(longer, Policy(), false, Any);
@@ -1084,7 +1084,7 @@ void SupersededMarks() {
   assert(StageWait(disk, *meta).state == StageState::Failed && disk.Entries() == 2);
   Spill(disk, Make(Tokens(10, 600), 3 * 4096, 4));
   Spill(disk, Make(Tokens(10, 700), 3 * 4096, 5));
-  assert(disk.Drain(30) && disk.Entries() == 3);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 3);
   assert(disk.Present(older->hist, Policy(), false) && !disk.Present(unrelated->hist, Policy(), false));
 }
 
@@ -1099,10 +1099,10 @@ void EvictionFreesSpace() {
   Disk disk(options);
   Spill(disk, Make(Tokens(10, 1), 3 * 4096, 1));
   Spill(disk, Make(Tokens(10, 2), 3 * 4096, 2));
-  assert(disk.Drain(30) && disk.Entries() == 2);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 2);
   free_bytes = file + options.free_reserve - 1;  // not enough alone; enough with the file that eviction frees
   Spill(disk, Make(Tokens(10, 3), 3 * 4096, 3));
-  assert(disk.Drain(30) && disk.Entries() == 2 && disk.Stats().evicted == 1 && disk.Present(Tokens(10, 3), Policy(), false));
+  assert(disk.Drain(kDrainS) && disk.Entries() == 2 && disk.Stats().evicted == 1 && disk.Present(Tokens(10, 3), Policy(), false));
 }
 
 void StopEndsAWrite() {
@@ -1138,7 +1138,7 @@ void DirectIoFromPinnedMemory() {
   Disk disk(options);
   const auto snapshot = Make(Tokens(30), 3 * kChunk + 4096, 3);
   Spill(disk, snapshot);
-  assert(disk.Drain(30));
+  assert(disk.Drain(kDrainS));
   assert(disk.Entries() == 1 && disk.Stats().refused == 0 && !logs.Has("result=refused"));
   const auto meta = disk.Best(Tokens(31), Policy(), false, Any);
   assert(meta && StageWait(disk, *meta).state == StageState::Ready);
@@ -1153,12 +1153,12 @@ void IoErrorsNameErrno() {
   options.io_fault = [&](const void*) { return fault.load(); };
   Disk disk(options);
   Spill(disk, Make(Tokens(20), kChunk + 100, 4));
-  assert(disk.Drain(30) && disk.Entries() == 0);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 0);
   assert(logs.Has("result=refused reason=io errno=5 "));
   fault = 0;
   const auto snapshot = Make(Tokens(20), kChunk + 100, 4);
   Spill(disk, snapshot);
-  assert(disk.Drain(30) && disk.Entries() == 1);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 1);
   fault = EFAULT;
   const auto meta = disk.Best(Tokens(21), Policy(), false, Any);
   assert(meta && StageWait(disk, *meta).state == StageState::Failed);
@@ -1190,7 +1190,7 @@ void PaddingIsZeroWithReusedBuffer() {
   static_assert(kPayload % 4096 != 0);
   const auto snapshot = Make(Tokens(40), kPayload, 11);
   Spill(disk, snapshot);
-  assert(disk.Drain(30) && disk.Entries() == 1);
+  assert(disk.Drain(kDrainS) && disk.Entries() == 1);
   const auto meta = disk.Best(Tokens(41), Policy(), false, Any);
   assert(meta);
   std::ifstream in(disk.Directory() / meta->name, std::ios::binary);
@@ -1237,7 +1237,7 @@ void StoredSumsAndBytesMatchReference() {
       Disk disk(options);
       const auto snapshot = Make(Tokens(40), payload, uint8_t(20 + id++));
       Spill(disk, snapshot);
-      assert(disk.Drain(30) && disk.Entries() == 1);
+      assert(disk.Drain(kDrainS) && disk.Entries() == 1);
       const auto meta = disk.Best(Tokens(41), Policy(), false, Any);
       assert(meta);
       std::ifstream in(disk.Directory() / meta->name, std::ios::binary);
@@ -1382,10 +1382,10 @@ void OtherIdentitiesCountAgainstCap() {
     // Two own files: 2 + 1 (other) = 3 files, inside the cap.
     Spill(disk, Make(Tokens(10, 1), 3 * 4096, 1));
     Spill(disk, Make(Tokens(10, 2), 3 * 4096, 2));
-    assert(disk.Drain(30) && disk.Entries() == 2 && fs::exists(state_of(newer, '2')));
+    assert(disk.Drain(kDrainS) && disk.Entries() == 2 && fs::exists(state_of(newer, '2')));
     // A third own file would make 4: the other folder leaves first, so no own state is evicted.
     Spill(disk, Make(Tokens(10, 3), 3 * 4096, 3));
-    assert(disk.Drain(30) && disk.Entries() == 3 && disk.Stats().evicted == 0);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 3 && disk.Stats().evicted == 0);
     assert(!fs::exists(newer));
     assert(logs.Has("state_disk remove_dir dir=" + DirName('2') + " reason=cap bytes=" + std::to_string(file) +
                     " files=1 newest_age_s="));
@@ -1393,7 +1393,7 @@ void OtherIdentitiesCountAgainstCap() {
     // then one own state, because the own states alone fill the cap. The held folder neither leaves nor counts.
     const fs::path later = OtherFolder(root, '5', file, 2 * kDay);
     Spill(disk, Make(Tokens(10, 4), 3 * 4096, 4));
-    assert(disk.Drain(30) && disk.Entries() == 3 && disk.Stats().evicted == 1);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 3 && disk.Stats().evicted == 1);
     assert(!fs::exists(later) && fs::exists(state_of(held, '3')) && fs::exists(root / "write-ledger"));
     std::lock_guard lock(logs.mutex);
     const auto at = [&](const std::string& text) {
@@ -1426,9 +1426,9 @@ void WalkErrorKeepsServing() {
       walk_fault_hits = 0;
       walk_fault_errno = fault;
       Spill(disk, Make(Tokens(10, 1), 3 * 4096, 1));
-      assert(disk.Drain(30));
+      assert(disk.Drain(kDrainS));
       Spill(disk, Make(Tokens(10, 2), 3 * 4096, 2));
-      assert(disk.Drain(30));
+      assert(disk.Drain(kDrainS));
       walk_fault_errno = 0;
       assert(walk_fault_hits > 0);  // the fault did fire in a walk
       assert(disk.Entries() == 2);
@@ -1468,7 +1468,7 @@ void UnremovableFoldersLogOnce() {
     assert(disk.Enabled());
     for (int i = 1; i <= 8; ++i) {
       Spill(disk, Make(Tokens(10, i), 3 * 4096, uint8_t(i)));
-      assert(disk.Drain(30));
+      assert(disk.Drain(kDrainS));
     }
     const auto noted_lines = lines_of('1');
     assert(noted_lines.size() == 1);
@@ -1499,7 +1499,7 @@ void DigestIgnoresIdentity() {
       Disk disk(options);
       assert(disk.Enabled());
       Spill(disk, snapshot);
-      assert(disk.Drain(30));
+      assert(disk.Drain(kDrainS));
       dir = disk.Directory();
     }
     return dir;

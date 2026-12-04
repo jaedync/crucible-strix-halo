@@ -14,19 +14,20 @@
 #   6. clones the source at the pinned tag (a normal git checkout, so updates work)
 #   7. puts the engine in build/engine/ and hands over to ./crucible setup
 # It never touches the boot loader, the kernel command line or any file outside the install folder, the install log and
-# the folders of a package install that you approve. The whole script is functions plus one last line, so a download
-# that stops half way runs nothing.
+# the folders of a package install that you approve. The whole script is one { ... } group: bash reads it to the
+# closing brace before it runs a line, so a download that stops half way runs nothing.
 #
 # Environment (for mirrors and tests): CRUCIBLE_TAG, CRUCIBLE_RELEASE_BASE (https:// or file://), CRUCIBLE_REPO_URL,
 # CRUCIBLE_DIR, CRUCIBLE_SUMS_SHA256, CRUCIBLE_TTY, CRUCIBLE_OS_RELEASE, CRUCIBLE_PROC, CRUCIBLE_SYS, ROCM_PATH.
 
+{
 # PIN_SUMS_SHA256: the sha256 of SHA256SUMS of release PIN_TAG. The release step sets it in one commit on main after the
 # release (tools/release_pin.py), so a tag's own copy has it empty. Scope of the pin:
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.40.0"
-PIN_SUMS_SHA256="ed507cdd22bb0fa82b02f3303a6953c00af2bd00342b31745783bad8a029d66e"
+PIN_TAG="v0.41.1"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -78,6 +79,11 @@ GTT_MIN_BYTES=130000000000
 # The 96 GB class (tools/crucible_cli/machine.py): from 88 GiB, the 3.05 pack with 2 sessions; the GTT limit within 3 GiB
 # of MemTotal less 1 GiB.
 MEM_MID_KB=92274688
+# Above PLAIN_CTX the engine uses YaRN and setup refuses --state-dir (tools/crucible_cli/measured.py PLAIN_CTX and LAYOUTS,
+# tools/crucible_cli/settings.py STATE_DIR_YARN_REFUSAL; tests/test_install_sh.py pins them equal).
+PLAIN_CTX=262144
+YARN_LAYOUTS="long two-long"
+STATE_DIR_YARN_REFUSAL="Crucible cannot use --state-dir with a context above 262,144 tokens a session, because the engine then uses YaRN and keeps the conversation states in memory. Remove --state-dir, or use a context of 262,144 or less (--layout default or --ctx 262144)."
 
 usage() {
   command_text "$(usage_text)"
@@ -456,6 +462,17 @@ setup_opt_kind() {
   awk -v o="$1" '$1 == o { print $2; exit }' <<<"$SETUP_OPTIONS"
 }
 
+# num_gt A B: 0 when the digits A give a larger number than the digits B. The shell compare stops above 2^63-1 with an
+# error, and setup takes any number, so compare the count of digits (without leading zeros) and then the digits.
+num_gt() {
+  local a=${1#"${1%%[!0]*}"} b=${2#"${2%%[!0]*}"}
+  [ "${#a}" = "${#b}" ] || {
+    [ "${#a}" -gt "${#b}" ]
+    return
+  }
+  [[ $a > $b ]]
+}
+
 # check_value NAME KIND VALUE: stops (exit 2) when VALUE is not a value of option NAME.
 check_value() {
   local name=$1 kind=$2 val=$3 list lo hi
@@ -473,7 +490,7 @@ check_value() {
         lo=${kind#int:}
         hi=${lo#*-}
         lo=${lo%-*}
-        { [ "$val" -ge "$lo" ] && [ "$val" -le "$hi" ]; } || die 2 "$name must be from $lo to $hi, not $val. Nothing was downloaded."
+        { ! num_gt "$lo" "$val" && ! num_gt "$val" "$hi"; } || die 2 "$name must be from $lo to $hi, not $val. Nothing was downloaded."
       fi
       ;;
     value) [ -n "$val" ] || die 2 "$name needs a value. Nothing was downloaded." ;;
@@ -512,6 +529,22 @@ check_setup_args() {
     fi
     i=$((i + 1))
   done
+  check_state_dir_yarn
+}
+
+# check_state_dir_yarn: setup refuses --state-dir with a context above PLAIN_CTX (YaRN keeps the states in memory), so
+# stop here with the same text, before the disk check and any download.
+check_state_dir_yarn() {
+  local ctx yarn=0
+  [ -n "$(setup_arg --state-dir)" ] || return 0
+  setup_flag --no-state-dir && return 0
+  case " $YARN_LAYOUTS " in *" $(setup_arg --layout) "*) yarn=1 ;; esac
+  ctx=$(setup_arg --ctx)
+  if [ -n "$ctx" ] && num_gt "$ctx" "$PLAIN_CTX"; then
+    yarn=1
+  fi
+  [ "$yarn" = 0 ] || die 2 "$STATE_DIR_YARN_REFUSAL Nothing was downloaded."
+  return 0
 }
 
 # setup_arg NAME: the last value of a setup option in PASS (empty when it is not given). setup_flag NAME: 0 when it is given.
@@ -581,7 +614,7 @@ uma_advice() {
 machine_check() {
   CANNOT=()
   FIXES=()
-  local names mem gtt f best=0 pack need models free state gib want
+  local names mem gtt f best=0 pack need models free state gib
   say "Machine checks (read only):"
   names=$(gpu_names)
   case " $names " in
@@ -664,8 +697,8 @@ machine_check() {
     gib=$(setup_arg --state-disk-gib)
     [ -n "$gib" ] || gib=200
     free=$(free_kib "$state")
-    want=$((gib * 1048576))
-    if [ -n "$free" ] && [ "$free" -ge "$want" ]; then
+    # Compare whole GiB with num_gt: the shell reads 08 as octal, and a large limit wraps in $((gib * 1048576)).
+    if [ -n "$free" ] && ! num_gt "$gib" "$((free / 1048576))"; then
       check_line PASS "disk for the conversation cache: $((free / 1048576)) GiB free, limit $gib GiB"
     elif [ -n "$free" ]; then
       check_line WARN "disk for the conversation cache: $((free / 1048576)) GiB free, limit $gib GiB. Lower the limit (--state-disk-gib N) or use --no-state-dir"
@@ -1478,3 +1511,4 @@ main() {
 }
 
 if true; then main "$@"; fi
+}

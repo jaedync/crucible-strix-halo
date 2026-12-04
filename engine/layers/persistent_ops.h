@@ -22,19 +22,16 @@ __device__ __forceinline__ void PersistentHcDots(ComputeContext& ct, int task, c
     return;
   }
   const __half* wp = fn + (size_t)m * kWide + s * kHidden + lane * 8;
-  uint4 raw[10];
+  constexpr int KSteps = kHidden / 256;
+  uint4 raw[KSteps];
 #pragma unroll
-  for (int k = 0; k < 10; ++k) raw[k] = LoadNT(wp + k * 256);
+  for (int k = 0; k < KSteps; ++k) raw[k] = LoadNT(wp + k * 256);
   float acc[R];
 #pragma unroll
   for (int r = 0; r < R; ++r) acc[r] = 0.f;
   if constexpr (R >= 3) {
-    // rocm10-retune: DenseGemvKernel<3>'s order (the streams of step k + D load during the math of step k; the
-    // empty asm statements keep the unpack and each row's sum in step k). 10.1 had 88 B of scratch here, 7.2.4 256
-    // VGPR. Same per-lane expression and order, so the results are bitwise equal. D = 5 (199 VGPR): M 320 and 324,
-    // 0.958 and 0.947 of the old kernel on 7.2.4, 0.813 and 0.805 on 10.1 (bench/retune/rk.hip, 6 rotated reps).
-    constexpr int D = 5;
-    float4 a[10][R], b[10][R];
+    constexpr int D = KSteps > 5 ? 5 : (KSteps - 1);
+    float4 a[KSteps][R], b[KSteps][R];
     auto load_h = [&](int k) {
 #pragma unroll
       for (int r = 0; r < R; ++r) {
@@ -46,8 +43,8 @@ __device__ __forceinline__ void PersistentHcDots(ComputeContext& ct, int task, c
 #pragma unroll
     for (int k = 0; k < D; ++k) load_h(k);
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-      if (k + D < 10) load_h(k + D);
+    for (int k = 0; k < KSteps; ++k) {
+      if (k + D < KSteps) load_h(k + D);
       asm volatile("" : "+v"(raw[k].x), "+v"(raw[k].y), "+v"(raw[k].z), "+v"(raw[k].w));
       const __half* hw = reinterpret_cast<const __half*>(&raw[k]);
       float wf[8];
@@ -63,7 +60,7 @@ __device__ __forceinline__ void PersistentHcDots(ComputeContext& ct, int task, c
     }
   } else {
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < KSteps; ++k) {
       const __half* hw = reinterpret_cast<const __half*>(&raw[k]);
       float wf[8];
 #pragma unroll
@@ -114,12 +111,14 @@ __device__ __forceinline__ void PersistentHcMix(ComputeContext& ct, int task, co
   const int lane = ct.t & 31;
   const int s = lane >> 3, li = lane & 7;
   const int d0 = (task * 8 + (ct.t >> 5)) * 2;
-  uint4 raw[2][5];
+  constexpr int RSteps = kRank / 64;
+  static_assert(kRank % 64 == 0);
+  uint4 raw[2][RSteps];
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
     const __half* w = up + ((size_t)s * kHidden + d0 + e) * kRank + li * 8;
 #pragma unroll
-    for (int k = 0; k < 5; ++k) raw[e][k] = LoadNT(w + k * 64);
+    for (int k = 0; k < RSteps; ++k) raw[e][k] = LoadNT(w + k * 64);
   }
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
@@ -128,7 +127,7 @@ __device__ __forceinline__ void PersistentHcMix(ComputeContext& ct, int task, co
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.f;
 #pragma unroll
-    for (int k = 0; k < 5; ++k) {
+    for (int k = 0; k < RSteps; ++k) {
       const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
       const int c = k * 64 + li * 8;
 #pragma unroll
@@ -158,19 +157,44 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
 
   constexpr int CACHE = 0;
   constexpr bool STREAM_STORE = false;
+  using StateT = float;
+  static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
+  constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
   constexpr int PEND = kMaxRows;  // pending rows per head in a.pend
   __shared__ float qs[128], ks[128], red[8], ob[128], part[2][128];
-  const int h = task, t = ct.t, j = t & 127, hf = t >> 7, kh = h / 3;
-  const int chq = kh * 128 + j, chk = 2048 + kh * 128 + j, chv = 4096 + h * 128 + j;
+  const int h = task, t = ct.t, j = t & 127, hf = t >> 7, kh = h / kGdnVPerK;
+  const int chq = kh * kGdnDim + j, chk = kGdnKeyWidth + kh * kGdnDim + j, chv = 2 * kGdnKeyWidth + h * kGdnDim + j;
   float S[64];
-  float* st = a.state + (size_t)h * 128 * 128 + (size_t)hf * 64 * 128;
-  const auto state_rs = StreamRsrc(
-      reinterpret_cast<const uint32_t*>(a.state + (size_t)h * 128 * 128), 128 * 128 * 4);
+  StateT* const st_head = reinterpret_cast<StateT*>(a.state) + (size_t)h * 128 * 128;
+  StateT* const st = st_head + (size_t)hf * 64 * 128;
+  const auto state_rs =
+      StreamRsrc(reinterpret_cast<const uint32_t*>(st_head), 128 * 128 * (kBf16State ? 2u : 4u));
+  if constexpr (kBf16State) {
+    GdnBf16x8* const st_u4 = reinterpret_cast<GdnBf16x8*>(st_head) + (size_t)hf * 8 * 128;
+    const int hf_s = __builtin_amdgcn_readfirstlane(hf);
+    const int jo = j * 16;
+    GdnBf16x8 raw[8];
 #pragma unroll
-  for (int i = 0; i < 64; ++i) {
-    if constexpr (CACHE == 0) S[i] = st[i * 128 + j];
-    else S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(
-        state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE));
+    for (int g = 0; g < 8; ++g) {
+      if constexpr (CACHE == 0) {
+        raw[g] = st_u4[g * 128 + j];
+      } else {
+        raw[g] = __builtin_amdgcn_raw_buffer_load_b128(state_rs, jo + (g & 1) * 2048,
+                                                       (hf_s * 4 + (g >> 1)) * 4096, CACHE);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < 8; ++g) UnpackBf16x8(raw[g], S + g * 8);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 64; ++i) {
+      if constexpr (CACHE == 0) {
+        S[i] = st[i * 128 + j];
+      } else {
+        S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(
+            state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE));
+      }
+    }
   }
   const float A = -__expf(a.A_log[h]), dtb = a.dt_bias[h];
   const float g = a.gamma[j];
@@ -195,6 +219,16 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
 #pragma unroll
     for (int ii = 0; ii < 64; ++ii) S[ii] += kq[ii] * delta;
     ComputeBarrier(ct);
+    // Match serial R=1 DRAM round-trip quantization after every replayed row (Gate 3 invariance).
+    // Placed after ComputeBarrier(ct) so kq/delta are dead and peak VGPR pressure stays unchanged.
+    if constexpr (kBf16State) {
+#pragma unroll
+      for (int ii = 0; ii < 64; ii += 4) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
   }
   for (int r = 0; r < a.R; ++r) {
     const int p = a.pos0 + r;
@@ -217,7 +251,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     float pa = 0.f, pb = 0.f;
     const float* xr = a.x + (size_t)r * kHidden;
     const __half* wa = a.ab + (size_t)h * kHidden;
-    const __half* wb = a.ab + (size_t)(48 + h) * kHidden;
+    const __half* wb = a.ab + (size_t)(kGdnHeads + h) * kHidden;
     for (int i = t; i < kHidden; i += 256) {
       pa += __half2float(wa[i]) * xr[i];
       pb += __half2float(wb[i]) * xr[i];
@@ -226,6 +260,10 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     const float sk = PersistentBlockSum(hf ? cqk * cqk : 0.f, red, ct);
     pa = PersistentBlockSum(pa, red, ct);
     pb = PersistentBlockSum(pb, red, ct);
+    if (a.ab_delta) {
+      pa += a.ab_delta[(size_t)r * (2 * kGdnHeads) + h];
+      pb += a.ab_delta[(size_t)r * (2 * kGdnHeads) + kGdnHeads + h];
+    }
     if (hf) ks[j] = cqk * rsqrtf(sk + kEps);
     else qs[j] = cqk * rsqrtf(sq + kEps) * 0.08838834764831845f;  // l2norm, then 1/sqrt(128)
     ComputeBarrier(ct);
@@ -264,11 +302,30 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     }
     part[hf][j] = y;
     if (r == a.commit - 1) {
+      if constexpr (kBf16State) {
+        GdnBf16x8* const st_u4 = reinterpret_cast<GdnBf16x8*>(st_head) + (size_t)hf * 8 * 128;
+        const int hf_s = __builtin_amdgcn_readfirstlane(hf);
+        const int jo = j * 16;
 #pragma unroll
-      for (int i = 0; i < 64; ++i) {
-        if constexpr (!STREAM_STORE) st[i * 128 + j] = S[i];
-        else __builtin_amdgcn_raw_buffer_store_b32(
-            __float_as_uint(S[i]), state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE);
+        for (int g = 0; g < 8; ++g) {
+          const GdnBf16x8 packed = PackBf16x8Rne(S + g * 8);
+          if constexpr (!STREAM_STORE) {
+            st_u4[g * 128 + j] = packed;
+          } else {
+            __builtin_amdgcn_raw_buffer_store_b128(packed, state_rs, jo + (g & 1) * 2048,
+                                                   (hf_s * 4 + (g >> 1)) * 4096, CACHE);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 64; ++i) {
+          if constexpr (!STREAM_STORE) {
+            st[i * 128 + j] = S[i];
+          } else {
+            __builtin_amdgcn_raw_buffer_store_b32(
+                __float_as_uint(S[i]), state_rs, ((hf * 64 + i) * 128 + j) * 4, 0, CACHE);
+          }
+        }
       }
     }
     ComputeBarrier(ct);
@@ -277,10 +334,23 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     if (hf == 0) {
       const float yn = y * rsqrtf(yy / 128.f + kEps) * g;
       const float o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+#ifdef QWEN4_MODEL_TARGET
+      if (!a.suh_out) {
+        a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
+      } else {
+        ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
+      }
+#else
       ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
+#endif
     }
     ComputeBarrier(ct);
-    if (t < 32) {
+#ifdef QWEN4_MODEL_TARGET
+    const bool do_wht = a.suh_out && t < 32;
+#else
+    const bool do_wht = t < 32;
+#endif
+    if (do_wht) {
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = ob[t * 4 + i];
@@ -290,6 +360,18 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
       for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
     }
     ComputeBarrier(ct);
+    // Match serial R=1 DRAM round-trip quantization before the next row (Gates 2 & 3 invariance).
+    // Placed after ComputeBarrier(ct) at the end of the row when all row temporaries are dead.
+    if constexpr (kBf16State) {
+      if (r < a.R - 1) {
+#pragma unroll
+        for (int i = 0; i < 64; i += 4) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) S[i + e] = RoundBf16Rne(S[i + e]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    }
   }
   // Ring slots of this forward never alias the three slots any block reads.
   if (hf == 0) {
@@ -297,7 +379,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
       float* hs = a.hist + (size_t)((a.pos0 + r) & 15) * kGdnQkvWidth;
       const float* q = a.qkv + (size_t)r * kGdnQkvWidth;
       hs[chv] = q[chv];
-      if (h % 3 == 0) {
+      if (h % kGdnVPerK == 0) {
         hs[chq] = q[chq];
         hs[chk] = q[chk];
       }

@@ -19,19 +19,21 @@ __global__ void __launch_bounds__(256) DenseRowsKernel(const __half* __restrict_
   __shared__ float act[R][256];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int base = __builtin_amdgcn_readfirstlane(blockIdx.x * 8 * Outputs + wave);
-  uint4 raw[Outputs][10];
+  constexpr int KSteps = kHidden / 256;
+  static_assert(kHidden % 256 == 0);
+  uint4 raw[Outputs][KSteps];
 #pragma unroll
   for (int e = 0; e < Outputs; ++e) {
     const int o = base + e * 8;
     if (o < O) {
       const __half* w = W + (size_t)o * kHidden + lane * 8;
 #pragma unroll
-      for (int k = 0; k < 10; ++k) raw[e][k] = LoadNT(w + k * 256);
+      for (int k = 0; k < KSteps; ++k) raw[e][k] = LoadNT(w + k * 256);
     }
   }
   float acc[Outputs][R] = {};
 #pragma unroll
-  for (int k = 0; k < 10; ++k) {
+  for (int k = 0; k < KSteps; ++k) {
 #pragma unroll
     for (int r = 0; r < R; ++r) act[r][threadIdx.x] = x[(size_t)r * ldx + k * 256 + threadIdx.x];
     __syncthreads();

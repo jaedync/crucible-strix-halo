@@ -34,8 +34,9 @@ constexpr int kHcWTiles = (kRank + kStreams + 15) / 16;  // 21 column tiles of f
 constexpr int kHcWPad = kHcWTiles * 16;                  // 336
 constexpr int kHcWMixBlocks = kHidden / 16;              // 160
 constexpr int kHcWMixSteps = kRank / 32;                 // 16-k steps per mix K half
-constexpr int kHcWGroups = 3, kHcWGroupTiles = 7;        // dots column groups
-static_assert(kHcWGroups * kHcWGroupTiles == kHcWTiles);
+constexpr int kHcWGroupTiles = 7;
+constexpr int kHcWGroups = (kHcWTiles + kHcWGroupTiles - 1) / kHcWGroupTiles;  // dots column groups
+static_assert(kHcWGroups * kHcWGroupTiles >= kHcWTiles);
 
 // 16 biased int8 codes (one B fragment row) to W' with scale s: fp16 bits
 // 0x6400 | u are 1024 + u exactly, minus 1152 gives q exactly, and the
@@ -90,6 +91,7 @@ inline size_t HcWLds(int R) {
   return dots > mix ? dots : mix;
 }
 
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HC_TU)
 // One block: the dots of 7 fn column tiles with the R rows of stream s over
 // K chunk kc. The block stages that slice of H once, split into high/low
 // fp16, so every wave reads its A fragments from LDS. Lanes 16..31 repeat
@@ -435,11 +437,12 @@ __global__ void __launch_bounds__(256) HcWmmaKernel(const __half* __restrict__ f
     __hip_atomic_store(sc.flag, epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   }
 }
+#endif  // !MODULAR_BUILD || MODULAR_HC_TU
 
 // Engine shape: 4 K chunks, 20 fn fragments in flight per wave. Int8: also
 // 20 (bench/hc8: 47.7 against 48.9 us at R = 1 and 61.1 against 65.0 us at
 // R = 8 for the whole 40-step chunk in flight).
-constexpr int kHcWKs = 4, kHcWPf = 20, kHcW8Pf = 20;
+constexpr int kHcWKs = 4, kHcWPf = kHidden / kHcWKs / 32, kHcW8Pf = kHidden / kHcWKs / 32;
 
 // Scratch for one site at a time (sites on one stream run in order).
 inline HcWScratch HcWAlloc() {
@@ -454,6 +457,7 @@ inline HcWScratch HcWAlloc() {
   return sc;
 }
 
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HC_TU)
 // x[r] (and post[r] if non-null) for rows r < R <= 16 of H. `epoch` must
 // differ from the previous launch on the same scratch.
 inline void HcWLaunch(const __half* fn, int M, const __half* up, const float* w1, const float* H, int R,
@@ -465,5 +469,6 @@ inline void HcWLaunch(const __half* fn, int M, const __half* up, const float* w1
     HcWmmaKernel<kHcWKs, kHcWPf><<<HcWDotsBlocks<kHcWKs>() + kHcWMixBlocks, 256, HcWLds<kHcWKs>(R)>>>(
         fn, M, up, w1, H, R, x, post, sc, epoch);
 }
+#endif
 
 }  // namespace crucible

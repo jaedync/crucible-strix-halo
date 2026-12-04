@@ -153,7 +153,8 @@ inline bool MaskAllows(std::span<const uint32_t> mask, int token) {
   return token >= 0 && size_t(token) / 32 < mask.size() && (mask[size_t(token) / 32] >> (token % 32) & 1u);
 }
 // The masked greedy target: the largest logit among legal IDs, ties to the lower ID (as ArgmaxKernel). -1 if no ID
-// is legal. A -inf logit can win only when every legal logit is -inf.
+// is legal. A -inf logit can win only when every legal logit is -inf. Throws "nonfinite model logits" on any NaN or
+// +Inf legal logit (matching sampling::FromLogits).
 inline int MaskedArgmax(std::span<const float> row, std::span<const uint32_t> mask) {
   int best = -1;
   float value = -std::numeric_limits<float>::infinity();
@@ -164,7 +165,10 @@ inline int MaskedArgmax(std::span<const float> row, std::span<const uint32_t> ma
       bits &= bits - 1;
       const size_t token = w * 32 + size_t(bit);
       if (token >= row.size()) return best;
-      if (best < 0 || row[token] > value) { best = int(token); value = row[token]; }
+      const float v = row[token];
+      if (std::isnan(v) || v == std::numeric_limits<float>::infinity())
+        throw std::invalid_argument("nonfinite model logits");
+      if (best < 0 || v > value) { best = int(token); value = v; }
     }
   }
   return best;
@@ -200,29 +204,52 @@ int ChooseGreedy(Constraint& c, int greedy, Row&& row) {
   return target;
 }
 
-// Sampled (3.b): filters, then the mask, then the keyed race. If the unmasked draw is legal it wins the masked race
-// too (the race takes the largest p/E, and the legal set is a subset), so only a refused draw scans again. When no
-// kept token is legal, the mask comes first and the filters after it. Commits the returned token.
+// Sampled: grammar mask first, then filters (temperature, top_k, top_p, min_p), then the keyed race. Any NaN or +Inf
+// logit throws "nonfinite model logits". Returns -1 when no legal token has a finite logit.
 inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Options& options,
                            std::span<const uint32_t> mask, uint64_t seed, uint64_t position) {
-  const auto kept = sampling::FromLogits(logits, options);
-  const int token = kept.KeyedSampleWhere(seed, position, [&](int id) { return MaskAllows(mask, id); });
-  if (token >= 0) return token;
-  std::vector<float> masked(logits.begin(), logits.end());
-  bool any = false;
-  for (size_t id = 0; id < masked.size(); ++id) {
-    if (MaskAllows(mask, int(id)) && !std::isinf(masked[id])) any = true;
-    else masked[id] = -std::numeric_limits<float>::infinity();
+  if (logits.empty()) throw std::invalid_argument("empty logits or mismatched token mapping");
+  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
+    throw std::invalid_argument(error);
+  size_t legal_cap = 0;
+  for (const uint32_t word : mask) legal_cap += size_t(__builtin_popcount(word));
+  legal_cap = std::min(legal_cap, logits.size());
+  std::vector<float> legal_logits;
+  std::vector<int> legal_ids;
+  legal_logits.reserve(legal_cap);
+  legal_ids.reserve(legal_cap);
+  const size_t n = logits.size(), nwords = mask.size();
+  for (size_t id = 0; id < n; ++id) {
+    const float v = logits[id];
+    if (std::isnan(v) || v == std::numeric_limits<float>::infinity())
+      throw std::invalid_argument("nonfinite model logits");
+    const size_t w = id >> 5;
+    if (w < nwords && ((mask[w] >> (id & 31)) & 1u) && std::isfinite(v)) {
+      legal_logits.push_back(v);
+      legal_ids.push_back(int(id));
+    }
   }
-  if (!any) return -1;
-  return sampling::FromLogits(masked, options).KeyedSample(seed, position);
+  if (legal_logits.empty()) return -1;
+  return sampling::FromLogits(legal_logits, options, legal_ids).KeyedSample(seed, position);
 }
+// Commits the returned token. Unarmed (reasoning) or unfiltered draws keep the lazy unmasked fast path; when armed
+// with top_k, top_p or min_p, the grammar mask runs before the filters.
 inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampling::Options& options,
                        uint64_t seed, uint64_t position) {
-  const int drawn = sampling::FromLogits(logits, options).KeyedSample(seed, position);
-  if (c.Accept(drawn)) return drawn;
+  const bool filtered = options.top_k > 0 || options.top_p < 1 || options.min_p > 0;
+  if (!c.Armed() || !filtered) {
+    const int drawn = sampling::FromLogits(logits, options).KeyedSample(seed, position);
+    if (c.Accept(drawn)) return drawn;
+    const auto start = std::chrono::steady_clock::now();
+    ++c.counts.refusals;
+    std::vector<uint32_t> mask;
+    c.FillMask(mask);
+    const int target = MaskedKeyedDraw(logits, options, mask, seed, position);
+    if (target < 0 || !c.Accept(target)) return constraint_detail::DeadEndToken(c);
+    c.counts.fallback_us += constraint_detail::Since(start);
+    return target;
+  }
   const auto start = std::chrono::steady_clock::now();
-  ++c.counts.refusals;
   std::vector<uint32_t> mask;
   c.FillMask(mask);
   const int target = MaskedKeyedDraw(logits, options, mask, seed, position);

@@ -1,0 +1,242 @@
+// Host unit tests for Qwen4-35B-A3B-FP8 checkpoint validation (matching live index_fp8.json names)
+// and multi-file PleHostTable. Compiled with -DQWEN4_MODEL_TARGET=1 on CPU (zero HIP dependency).
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../engine/model/flashnext/ple_host.h"
+#include "../engine/model/flashnext/weight_validation.h"
+
+namespace {
+
+using namespace crucible;
+
+void TestMultiFilePleHostTable() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "crucible_qwen4_ple_test";
+  fs::create_directories(dir);
+  const fs::path f0 = dir / "shard0.bin";
+  const fs::path f1 = dir / "shard1.bin";
+
+  constexpr size_t kRowBytes = 128;  // Qwen4 FP8 PLE row: 128 bytes
+  constexpr size_t kRows0 = 10;
+  constexpr size_t kRows1 = 14;
+  constexpr size_t kOff0 = 64;
+  constexpr size_t kOff1 = 128;
+
+  std::vector<uint8_t> buf0(kOff0 + kRows0 * kRowBytes, 0);
+  std::vector<uint8_t> buf1(kOff1 + kRows1 * kRowBytes, 0);
+  for (size_t r = 0; r < kRows0; ++r)
+    for (size_t c = 0; c < kRowBytes; ++c) buf0[kOff0 + r * kRowBytes + c] = static_cast<uint8_t>((r * 13 + c) & 0xff);
+  for (size_t r = 0; r < kRows1; ++r)
+    for (size_t c = 0; c < kRowBytes; ++c)
+      buf1[kOff1 + r * kRowBytes + c] = static_cast<uint8_t>(((r + kRows0) * 13 + c) & 0xff);
+
+  {
+    std::ofstream out0(f0, std::ios::binary);
+    out0.write(reinterpret_cast<const char*>(buf0.data()), static_cast<std::streamsize>(buf0.size()));
+    std::ofstream out1(f1, std::ios::binary);
+    out1.write(reinterpret_cast<const char*>(buf1.data()), static_cast<std::streamsize>(buf1.size()));
+  }
+
+  std::vector<PleSegment> segs = {
+      {0, kRows0, kOff0, 0},
+      {kRows0, kRows1, kOff1, 1},
+  };
+  PleHostTable tbl({f0.string(), f1.string()}, kRowBytes, std::move(segs));
+  assert(tbl.RowBytes() == kRowBytes);
+
+  const std::vector<int64_t> query = {0, 9, 10, 23, 5, 17};
+  std::vector<uint8_t> gathered(query.size() * kRowBytes, 0);
+  tbl.Gather(query.data(), query.size(), gathered.data());
+
+  for (size_t qi = 0; qi < query.size(); ++qi) {
+    const size_t r = static_cast<size_t>(query[qi]);
+    for (size_t c = 0; c < kRowBytes; ++c) {
+      const uint8_t want = static_cast<uint8_t>((r * 13 + c) & 0xff);
+      assert(gathered[qi * kRowBytes + c] == want);
+    }
+  }
+
+  std::vector<uint8_t> gathered2(query.size() * kRowBytes, 0);
+  tbl.Start(query.data(), query.size(), gathered2.data());
+  tbl.Wait();
+  assert(gathered2 == gathered);
+
+  fs::remove_all(dir);
+}
+
+void TestSyntheticQwen4Validation() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "crucible_qwen4_ckpt_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  std::ostringstream hdr;
+  hdr << "{";
+  bool first = true;
+  uint64_t offset = 0;
+  auto elem_bytes = [](const std::string& dt) -> uint64_t {
+    if (dt == "F8_E4M3") return 1;
+    if (dt == "BF16" || dt == "F16" || dt == "I16") return 2;
+    if (dt == "F32" || dt == "I32") return 4;
+    if (dt == "I64") return 8;
+    std::abort();
+  };
+  struct Spec {
+    std::string name, dtype;
+    std::vector<int64_t> shape;
+    uint64_t begin, end;
+  };
+  std::vector<Spec> specs;
+  auto add = [&](const std::string& name, const std::string& dtype, std::vector<int64_t> shape) {
+    uint64_t elems = 1;
+    for (int64_t d : shape) elems *= static_cast<uint64_t>(d);
+    const uint64_t bytes = elems * elem_bytes(dtype);
+    const uint64_t b = offset;
+    offset += bytes;
+    if (!first) hdr << ",";
+    first = false;
+    hdr << "\"" << name << "\":{\"dtype\":\"" << dtype << "\",\"shape\":[";
+    for (size_t i = 0; i < shape.size(); ++i) hdr << (i ? "," : "") << shape[i];
+    hdr << "],\"data_offsets\":[" << b << "," << offset << "]}";
+    specs.push_back({name, dtype, std::move(shape), b, offset});
+  };
+  auto add_hc = [&](const std::string& p, bool has_inject) {
+    add(p + ".hc_norm.weight", "BF16", {kWide});
+    add(p + ".input_mix_weight_down.weight", "BF16", {kRank, kWide});
+    add(p + ".input_mix_weight_up.weight", "BF16", {kWide, kRank});
+    if (has_inject) add(p + ".block_inject_weight.weight", "BF16", {kStreams, kWide});
+  };
+  auto add_bf16 = [&](const std::string& p, int O, int I) { add(p + ".weight", "BF16", {O, I}); };
+  auto add_fp8 = [&](const std::string& p, int O, int I) {
+    add(p + ".weight", "F8_E4M3", {O, I});
+    add(p + ".weight_scale_inv", "F32", {(O + 127) / 128, (I + 127) / 128});
+  };
+  auto add_layer = [&](const std::string& p, bool qsa) {
+    add_hc(p + ".attn_hyper_connection", true);
+    if (qsa) {
+      add_bf16(p + ".self_attn.q_proj", kQsaQWidth, kHidden);
+      add_bf16(p + ".self_attn.k_proj", kQsaKvWidth, kHidden);
+      add_bf16(p + ".self_attn.v_proj", kQsaKvWidth, kHidden);
+      add_bf16(p + ".self_attn.indexer.index_qk_proj", kQsaIdxWidth, kHidden);
+      add_bf16(p + ".self_attn.o_proj", kHidden, kQsaOutWidth);
+      add(p + ".self_attn.q_norm.weight", "BF16", {kHeadDim});
+      add(p + ".self_attn.k_norm.weight", "BF16", {kHeadDim});
+      add(p + ".self_attn.indexer.q_layernorm.weight", "BF16", {kIdxDim});
+      add(p + ".self_attn.indexer.k_layernorm.weight", "BF16", {kIdxDim});
+    } else {
+      add_bf16(p + ".linear_attn.in_proj_qkv", kGdnQkvWidth, kHidden);
+      add_bf16(p + ".linear_attn.in_proj_z", kGdnValueWidth, kHidden);
+      add_bf16(p + ".linear_attn.out_proj", kHidden, kGdnValueWidth);
+      add(p + ".linear_attn.in_proj_a.weight", "BF16", {kGdnHeads, kHidden});
+      add(p + ".linear_attn.in_proj_b.weight", "BF16", {kGdnHeads, kHidden});
+      add(p + ".linear_attn.conv1d.weight", "BF16", {kGdnQkvWidth, 1, 4});
+      add(p + ".linear_attn.A_log", "F32", {kGdnHeads});
+      add(p + ".linear_attn.dt_bias", "BF16", {kGdnHeads});
+      add(p + ".linear_attn.norm.weight", "F32", {kGdnDim});
+    }
+    add_hc(p + ".mlp_hyper_connection", true);
+    add(p + ".mlp.gate.weight", "BF16", {kExperts, kHidden});
+    add(p + ".mlp.shared_expert_gate.weight", "BF16", {1, kHidden});
+    add_bf16(p + ".mlp.shared_expert.gate_proj", kMoeInter, kHidden);
+    add_bf16(p + ".mlp.shared_expert.up_proj", kMoeInter, kHidden);
+    add_bf16(p + ".mlp.shared_expert.down_proj", kHidden, kMoeInter);
+    for (int e = 0; e < kExperts; ++e) {
+      const std::string ep = p + ".mlp.experts." + std::to_string(e);
+      add_fp8(ep + ".gate_proj", kMoeInter, kHidden);
+      add_fp8(ep + ".up_proj", kMoeInter, kHidden);
+      add_fp8(ep + ".down_proj", kHidden, kMoeInter);
+    }
+  };
+
+  add("model.language_model.embed_tokens.weight", "BF16", {kVocab, kHidden});
+  add_bf16("lm_head", kVocab, kHidden);
+  add_hc("model.language_model.hyper_connection_mixer", false);
+  for (int l = 0; l < kLayers; ++l)
+    add_layer("model.language_model.layers." + std::to_string(l), IsQsa(l));
+
+  // PLE at layer 1 (exact Qwen4 live naming, FP8 shards + scalar weight_scale)
+  const std::string ple = "model.language_model.layers.1.ple";
+  add(ple + ".ple_embedding.layer_multipliers", "I64", {3});
+  add(ple + ".ple_embedding.ngram_heads_vocab_sizes", "I64", {kPleHeads});
+  add(ple + ".ple_embedding.ngram_heads_offsets", "I64", {kPleHeads});
+  add(ple + ".ple_embedding.ngram_embedding.weight_scale", "F32", {});
+  add(ple + ".ple_embedding.ngram_embedding.shard_0.weight", "F8_E4M3", {1024, kPleRowDim});
+  add(ple + ".ple_embedding.ngram_embedding.shard_1.weight", "F8_E4M3", {2048, kPleRowDim});
+  add(ple + ".key_proj.weight", "BF16", {kWide, kHidden});
+  add(ple + ".value_proj.weight", "BF16", {kHidden, kHidden});
+  add(ple + ".norm_key.weight", "BF16", {kWide});
+  add(ple + ".norm_query.weight", "BF16", {kWide});
+  add(ple + ".norm_conv.weight", "BF16", {kWide});
+  add(ple + ".conv1d.weight", "BF16", {kWide, 1, 4});
+
+  // MTP
+  add("mtp.pre_fc_norm_embedding.weight", "BF16", {kHidden});
+  add("mtp.pre_fc_norm_hidden.weight", "BF16", {kWide});
+  add_bf16("mtp.fc_embedding", kHidden, kHidden);
+  add_bf16("mtp.fc_hidden", kHidden, kHidden);
+  add_hc("mtp.hyper_connection_mixer", false);
+  add_layer("mtp.layers.0", true);
+  hdr << "}";
+
+  const std::string header = hdr.str();
+  const uint64_t hlen = header.size();
+  const fs::path sf = dir / "model.safetensors";
+  const int fd = ::open(sf.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  assert(fd >= 0);
+  assert(::write(fd, &hlen, 8) == 8);
+  size_t written = 0;
+  while (written < header.size()) {
+    const ssize_t n = ::write(fd, header.data() + written, header.size() - written);
+    assert(n > 0);
+    written += static_cast<size_t>(n);
+  }
+  assert(::ftruncate(fd, static_cast<off_t>(8 + hlen + offset)) == 0);
+  const uint64_t payload0 = 8 + hlen;
+  for (const auto& sp : specs) {
+    if (sp.name == ple + ".ple_embedding.ngram_heads_vocab_sizes") {
+      int64_t vs[kPleHeads];
+      for (int i = 0; i < kPleHeads; ++i) vs[i] = 128;
+      assert(::pwrite(fd, vs, sizeof(vs), static_cast<off_t>(payload0 + sp.begin)) == sizeof(vs));
+    } else if (sp.name == ple + ".ple_embedding.ngram_heads_offsets") {
+      int64_t offs[kPleHeads];
+      for (int i = 0; i < kPleHeads; ++i) offs[i] = i * 128;
+      assert(::pwrite(fd, offs, sizeof(offs), static_cast<off_t>(payload0 + sp.begin)) == sizeof(offs));
+    } else if (sp.name == ple + ".ple_embedding.ngram_embedding.weight_scale") {
+      const float sc = 0.015625f;
+      assert(::pwrite(fd, &sc, sizeof(sc), static_cast<off_t>(payload0 + sp.begin)) == sizeof(sc));
+    }
+  }
+  ::close(fd);
+  {
+    std::ofstream idx(dir / "model.safetensors.index.json");
+    idx << "{\"weight_map\":{";
+    for (size_t i = 0; i < specs.size(); ++i) {
+      if (i) idx << ",";
+      idx << "\"" << specs[i].name << "\":\"model.safetensors\"";
+    }
+    idx << "}}";
+  }
+
+  st::Checkpoint ck(dir.string());
+  assert(CheckpointIsNativeFp8Bf16(ck));
+  ValidateCheckpoint(ck);
+
+  fs::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+  TestMultiFilePleHostTable();
+  TestSyntheticQwen4Validation();
+  std::printf("qwen4_loader_test: ALL PASS (multi-file PLE + Qwen4 FP8/BF16 checkpoint validation)\n");
+  return 0;
+}

@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler
 from os.path import basename
 from traceback import extract_tb
 from . import anthropic, lenient, messages_api, metrics, responses_api
-from . import ablation, tool_tail
+from . import ablation, qwen4_format, tool_tail
 from .api import DEFAULTS, LEGACY_MODEL, MTP_WINDOW, PENALTY_FIELDS, STOP_IDS, ApiError, validate_request
 from .hosts import REFUSED, host_allowed
 from .request_id import DEFAULT_CLIENT_REQUEST_ID_HEADER
@@ -318,7 +318,8 @@ class Service:
         room = self.backend.context - prompt_count + 1
         if request.max_tokens_all:
             # Y2: a prompt that fits the native positions stays plain (server/rope.py max_room).
-            room = max_room(self.backend.context, prompt_count)
+            native = qwen4_format.MAX_POSITION_EMBEDDINGS if getattr(self.tokenizer, "qwen4", False) else None
+            room = max_room(self.backend.context, prompt_count, **(dict(native_positions=native) if native else {}))
             # Room below 1 means the prompt overflows: 1 token lets the backend refuse it with the usual message.
             return replace(request, max_tokens=max(room, 1), max_tokens_all=False)
         return replace(request, max_tokens=room) if 1 <= room < request.max_tokens else request

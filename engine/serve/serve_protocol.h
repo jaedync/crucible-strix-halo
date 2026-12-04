@@ -7,6 +7,7 @@
 #include "../runtime/sampling.h"
 #include "../runtime/tenant.h"
 #include "../runtime/ablate_request.h"
+#include "../runtime/addon_pipeline.h"
 #include "../runtime/rope_policy.h"
 #include "logprobs.h"
 #include "../runtime/constraint.h"
@@ -43,8 +44,12 @@ struct ServeRequest : DecodePolicy {
   // slot and disk match stays inside it. Never logged.
   StateTenant tenant = kLocalTenant;
   // 1: an ablated request (CRUCIBLE_ABLATE_MODE=request only). Its tenant is then
-  // AblatedTenant of the named one, so no state crosses the modes.
+  // derived by DeriveAddonTenant, so no state crosses the modes.
   int ablate = 0;
+  // 0: stock; 1: coda-only control; 2..8: looped core passes. Mirrors addons.loop_passes().
+  int loop_passes = 0;
+  // Canonical immutable runtime addon set (loop, ablate, LoRA, steering).
+  AddonSet addons;
   // Structured output: the grammar of the output; none for a request without one.
   // constraint_from: where the output starts in ids (a continuation job replays ids[constraint_from:]); -1: at the end.
   std::optional<ConstraintSpec> constraint;
@@ -55,6 +60,7 @@ struct ServeRequest : DecodePolicy {
   // is then RopeTenant of `plain_tenant`, so no state crosses the modes; a plain request keeps its tenant.
   RopeMode rope = RopeMode::Plain;
   StateTenant plain_tenant = kLocalTenant;  // the tenant before the mode (Way A crossing count only)
+  StateTenant base_tenant = kLocalTenant;   // the tenant before addon and RoPE derivation
 };
 // The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
@@ -105,6 +111,36 @@ inline std::vector<int> RequestIds(st::Scanner& scanner) {
   }
   return ids;
 }
+inline std::vector<std::string> RequestStrings(st::Scanner& scanner) {
+  std::vector<std::string> values;
+  scanner.Expect('[');
+  while (!scanner.Peek(']')) {
+    if (values.size() >= 64) throw std::runtime_error("addon identifier list exceeds 64 entries");
+    values.push_back(scanner.Str());
+    scanner.Separator(']');
+  }
+  scanner.Expect(']');
+  return values;
+}
+// Returns the canonical AddonSet for `request`, synthesizing one if a C++ caller set legacy fields directly.
+inline AddonSet RequestAddons(const ServeRequest& request) {
+  if (request.ablate != 0 && request.ablate != 1)
+    throw std::invalid_argument("ablate must be 0 or 1");
+  if (request.loop_passes < kAddonMinLoopPasses || request.loop_passes > kAddonMaxLoopPasses)
+    throw std::invalid_argument("loop_passes must be in [0, 8]");
+  if (!request.addons.IsStock()) {
+    if ((request.ablate != 0) != request.addons.ablate() ||
+        request.loop_passes != request.addons.loop_passes()) {
+      throw std::invalid_argument("request ablate/loop_passes fields disagree with request.addons");
+    }
+    return request.addons;
+  }
+  if (request.ablate == 0 && request.loop_passes == 0) return request.addons;
+  AddonSet::Spec spec;
+  spec.ablate = request.ablate == 1;
+  spec.loop_passes = request.loop_passes;
+  return AddonSet::Make(std::move(spec));
+}
 inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const DecodePolicy& defaults = {}) {
   st::Scanner scanner(line, "request", true);
   ServeRequest request;
@@ -112,6 +148,7 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   std::set<std::string> fields;
   std::optional<std::string> tenant;
   std::optional<std::string> rope_word;  // Y2: the server's mode of the request (a YaRN server only)
+  AddonSet::Spec addon_spec;
   scanner.Expect('{');
   while (!scanner.Peek('}')) {
     const std::string key = scanner.Str();
@@ -158,7 +195,17 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
       if (request.ablate < 0 || request.ablate > 1) throw std::runtime_error("ablate must be 0 or 1");
       if (request.ablate && !AblateRequestMode())
         throw std::runtime_error("ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
+      addon_spec.ablate = request.ablate == 1;
     }
+    else if (key == "ablate_id") addon_spec.ablate_id = scanner.Str();
+    else if (key == "loop_passes") {
+      addon_spec.loop_passes = RequestInt(scanner);
+      if (addon_spec.loop_passes < kAddonMinLoopPasses || addon_spec.loop_passes > kAddonMaxLoopPasses)
+        throw std::runtime_error("loop_passes must be in [0, 8]");
+    }
+    else if (key == "loop_id") addon_spec.loop_id = scanner.Str();
+    else if (key == "lora_ids") addon_spec.lora_ids = RequestStrings(scanner);
+    else if (key == "steer_ids") addon_spec.steer_ids = RequestStrings(scanner);
     // A tenant that is not one JSON string (another type, or a second tenant field) is a bad tenant: the empty value
     // fails ParseTenantHex below, so only this request is refused, with the fixed message.
     else if (key == "rope") rope_word = scanner.Str();
@@ -193,13 +240,21 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   if (!RequestFitsContext(request.ids.size(), request.max_tokens, ctx))
     throw std::runtime_error("nonempty prompt and positive max_tokens must fit the configured context");
+  try {
+    request.addons = AddonSet::Make(std::move(addon_spec));
+  } catch (const std::invalid_argument& error) {
+    throw std::runtime_error(error.what());
+  }
+  request.ablate = request.addons.ablate() ? 1 : 0;
+  request.loop_passes = request.addons.loop_passes();
   // Last, so that a refused tenant means the rest of the request is valid.
   if (tenant) {
     const auto parsed = ParseTenantHex(*tenant);
     if (!parsed) throw ServeTenantError("tenant must be 64 hex characters");
     request.tenant = *parsed;
   }
-  if (request.ablate) request.tenant = AblatedTenant(request.tenant);
+  request.base_tenant = request.tenant;
+  request.tenant = DeriveAddonTenant(request.tenant, request.addons);
   // Y2: the mode is fixed here, at the open, by the request's own length. A process without a YaRN word has only
   // plain requests, so this leaves every field of today's request unchanged.
   const RopeSetting rope = RopeSettingFromEnv();

@@ -185,7 +185,7 @@ std::string Spill(Disk& disk, const std::shared_ptr<TestSnapshot>& s, bool share
 void SpillOk(Disk& disk, const std::shared_ptr<TestSnapshot>& s, bool shared = false,
              const StateTenant& tenant = kLocalTenant) {
   assert(Spill(disk, s, shared, tenant).empty());
-  assert(disk.Drain(60));
+  assert(disk.Drain(kDrainS));
 }
 StageStatus StageWait(Disk& disk, const StateMeta& meta) {
   for (int i = 0; i < 5000; ++i) {
@@ -788,7 +788,7 @@ void ReadPinsBlocks() {
   Disk* self = nullptr;
   options.before_read = [&] {
     if (!once.exchange(false)) return;
-    assert(Spill(*self, d).empty() && self->Drain(60));  // needs A's state file: A leaves during the read
+    assert(Spill(*self, d).empty() && self->Drain(kDrainS));  // needs A's state file: A leaves during the read
   };
   Disk probe(Options('n', "pins-probe"));
   SpillOk(probe, a);
@@ -813,7 +813,7 @@ void WriteDigestChecked() {
   options.write_ranges = [](std::vector<StreamRange>& ranges) { std::rotate(ranges.begin(), ranges.begin() + 1, ranges.end()); };
   Disk disk(options);
   const auto s = Make(Tokens(2 * kRows + 4), 0, 30);
-  assert(Spill(disk, s).empty() && disk.Drain(60));
+  assert(Spill(disk, s).empty() && disk.Drain(kDrainS));
   assert(disk.Entries() == 0 && disk.Blocks() == 0 && logs.Has("result=refused reason=digest"));
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
 }
@@ -864,7 +864,7 @@ void LazySpillRoundTrip() {
       // The queue pins the host bytes only (the old path pinned the whole payload).
       assert(disk.QueuedBytes() == lazy.snapshot->bytes.HostBytes() && disk.QueuedBytes() < s->bytes.size());
       release.set_value();
-      assert(disk.Drain(60));
+      assert(disk.Drain(kDrainS));
       assert(disk.Entries() == 1 && disk.QueuedBytes() == 0 && lazy.source->Reads() > 0);
       Restores(disk, *s);  // byte-identical to the eager snapshot
       // The restore of a lazily written file is counted and logged (the night summary reads it).
@@ -891,7 +891,7 @@ void LazySourceLost() {
       if (!fired.exchange(true)) lazy.source->Invalidate();
     };
     Disk disk(options);
-    assert(Spill(disk, lazy.snapshot).empty() && disk.Drain(60));
+    assert(Spill(disk, lazy.snapshot).empty() && disk.Drain(kDrainS));
     assert(disk.Entries() == 0 && disk.Blocks() == 0 && disk.QueuedBytes() == 0 && logs.Has("result=refused reason=lost"));
     for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
     // The same disk takes an eager spill afterwards.
@@ -923,7 +923,7 @@ void LazySourceLostInPass1() {
   auto options = Options('m', "lost-pass1");
   options.before_chunk = [&] { ++chunks; };
   Disk disk(options);
-  assert(Spill(disk, lazy.snapshot).empty() && disk.Drain(60));
+  assert(Spill(disk, lazy.snapshot).empty() && disk.Drain(kDrainS));
   for (auto& helper : helpers) helper.join();
   assert(reads >= 2 && !source->Valid());  // the source ended while the second read ran
   assert(chunks == 0);                     // pass 1 failed: no payload chunk was written
@@ -962,7 +962,7 @@ void LazyLostLeavesQueue() {
   assert(disk.DropLost() == 0);
   assert(Find("queue_drop").find("reason=lost") != std::string::npos);
   release.set_value();
-  assert(disk.Drain(60));
+  assert(disk.Drain(kDrainS));
   assert(disk.Entries() == 1 && disk.QueuedBytes() == 0 && refused_lost() == lost_before);
   assert(lazy.source->Reads() == 0);  // the dropped job never read the device
   fs::remove_all(Root() / ".cache" / "lazy-lost-queue");
@@ -983,7 +983,7 @@ void LazyChangedRowsRefused() {
     lazy.device[lazy_ranges.front().offset + 5] ^= 0x40;  // the first lazy byte region changes
   };
   Disk disk(options);
-  assert(Spill(disk, lazy.snapshot).empty() && disk.Drain(60));
+  assert(Spill(disk, lazy.snapshot).empty() && disk.Drain(kDrainS));
   assert(disk.Entries() == 0 && disk.Blocks() == 0 && logs.Has("result=refused reason=digest"));
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
 }
@@ -1011,7 +1011,7 @@ void BadBlockWhileShared() {
   SpillOk(disk, b);
   shared = disk.Best(a->hist, Policy(), false, Any)->blocks[0];
   armed = true;
-  assert(Spill(disk, c).empty() && disk.Drain(60));
+  assert(Spill(disk, c).empty() && disk.Drain(kDrainS));
   assert(logs.Has("result=refused reason=damaged") && disk.Entries() == 0 && disk.Blocks() == 0);
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
 }
@@ -1053,7 +1053,7 @@ void PruneBranch() {
   Disk* self = nullptr;
   options.before_read = [&] {
     if (!once.exchange(false)) return;
-    for (size_t k = 2; k < 6; ++k) assert(Spill(*self, turns[k]).empty() && self->Drain(60));
+    for (size_t k = 2; k < 6; ++k) assert(Spill(*self, turns[k]).empty() && self->Drain(kDrainS));
   };
   Disk disk(options);
   self = &disk;
@@ -1258,7 +1258,7 @@ void DerivedSharesBase() {
     Disk disk(options);
     SpillOk(disk, tail);
     const uint64_t before = disk.DayWritten(), blocks = disk.Stats().blocks_written;
-    assert(Derive(disk, Hollow(point->hist, 61, 3), tail->hist, 3).empty() && disk.Drain(60));
+    assert(Derive(disk, Hollow(point->hist, 61, 3), tail->hist, 3).empty() && disk.Drain(kDrainS));
     const auto line = Find("result=written");
     assert(Field(line, "tokens") == p && Field(line, "new_blocks") == 0 && Field(line, "shared") == 3);
     assert(Field(line, "derived") == 3);
@@ -1271,7 +1271,7 @@ void DerivedSharesBase() {
   }
   Disk disk(options);
   Restores(disk, *point);
-  assert(Derive(disk, Hollow(second->hist, 62, 4), tail->hist, 4).empty() && disk.Drain(60));
+  assert(Derive(disk, Hollow(second->hist, 62, 4), tail->hist, 4).empty() && disk.Drain(kDrainS));
   assert(Field(Find("result=written"), "new_blocks") == 0);
   Restores(disk, *second);
 }
@@ -1285,7 +1285,7 @@ void DerivedRefusals() {
   const size_t p = 3 * kRows + 20;
   const auto point = Hollow(Prefix(ids, p), 64, 3);
   Disk disk(Options('E', "derived-refused"));
-  assert(Derive(disk, point, tail->hist, 3).empty() && disk.Drain(60));
+  assert(Derive(disk, point, tail->hist, 3).empty() && disk.Drain(kDrainS));
   assert(Find("state_disk spill tokens=" + std::to_string(p)).find("result=refused reason=base") != std::string::npos);
   assert(!disk.Present(point->hist, Policy(), false) && disk.Entries() == 0 && disk.Blocks() == 0);
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
@@ -1338,7 +1338,7 @@ void LedgerPerBlock() {
   options.io_fault = [&](const void*) { return ++calls == 3 ? EIO : 0; };
   Disk disk(options);
   const auto s = Make(Tokens(3 * kRows), 0, 51, nullptr, {{3, 0}});
-  assert(Spill(disk, s).empty() && disk.Drain(60));
+  assert(Spill(disk, s).empty() && disk.Drain(kDrainS));
   assert(logs.Has("result=refused reason=io errno=5") && disk.Entries() == 0 && disk.Blocks() == 0);
   const auto plan = PlanBlocks(Geometry(*s), kRows);
   BlockHeader header{options.identity, kLocalTenant, {}, RangeBytes(plan.blocks[0].ranges), 0,
@@ -1361,7 +1361,7 @@ void QueueEstimate() {
   Disk disk(options);
   SpillOk(disk, a);
   assert(disk.DayWritten() == probe.DayWritten());
-  assert(Spill(disk, b).empty() && disk.Drain(60) && disk.Present(b->hist, Policy(), false));
+  assert(Spill(disk, b).empty() && disk.Drain(kDrainS) && disk.Present(b->hist, Policy(), false));
   // Without A on disk the whole size counts: an unrelated state of B's size is refused.
   assert(Spill(disk, Make(Tokens(4 * kRows, 300), 0, 54)) == "daily");
 }
@@ -1449,9 +1449,9 @@ void IndexScale() {
       s->resume.length = tokens;
       s->bytes = SnapshotBytes(4096);
       assert(disk.Spill(s->hist, Policy(), false, false, false, s, *s).empty());
-      if (k % 32 == 31) assert(disk.Drain(120));
+      if (k % 32 == 31) assert(disk.Drain(kDrainS));
     }
-    assert(disk.Drain(120) && disk.Entries() == states);
+    assert(disk.Drain(kDrainS) && disk.Entries() == states);
   }
   const double write_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   Disk disk(options);

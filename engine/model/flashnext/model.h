@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "../../exl3/safetensors.h"
@@ -33,6 +34,7 @@
 #include "../../layers/hc_frag.h"
 #include "../../layers/hc_int8.h"
 #include "../../layers/numerics.h"
+#include "../../layers/qwen4_math.h"
 #include "draft_chain_switch.h"
 
 namespace crucible {
@@ -43,6 +45,8 @@ struct Lin {
   __half* suh = nullptr;
   __half* svh = nullptr;
   int front_s = 0;  // > 0: tiles in front order (front_order.h) for this decode split
+  uint16_t* bf16 = nullptr;  // non-null: native BF16 [O][I] row-major weight (no Hadamard/EXL3)
+  bool IsBf16() const { return bf16 != nullptr; }
 };
 
 struct Hc {
@@ -69,10 +73,13 @@ struct Qsa {
 };
 
 struct Moe {
-  __half* router = nullptr;  // [513][2560], row 512 = shared expert gate
+  __half* router = nullptr;  // [kExperts+1][kHidden], row kExperts = shared expert gate
   Lin sg, su, sd;
-  std::vector<ExpertPtrs> experts;  // host copy
+  std::vector<ExpertPtrs> experts;  // host copy (EXL3)
   ExpertPtrs* d_experts = nullptr;
+  std::vector<qwen4::Fp8ExpertPtrs> fp8_experts;  // host copy (FP8 128x128 block-scaled)
+  qwen4::Fp8ExpertPtrs* d_fp8_experts = nullptr;
+  bool is_fp8 = false;
 };
 
 struct Layer {
@@ -84,15 +91,26 @@ struct Layer {
 };
 
 struct Ple {
-  __half* kv = nullptr;  // [12800][2560] key_proj | value_proj
+  __half* kv = nullptr;  // [kPleKvWidth][kHidden] key_proj | value_proj
   float *nk1 = nullptr, *nq1 = nullptr, *nc1 = nullptr, *conv = nullptr;
-  uint16_t* table = nullptr;  // [rows][1 + 10*K], including the row scale; null with host
+  uint16_t* table = nullptr;           // EXL3: [rows][1 + 10*K], including row scale; null with host
+  uint8_t* fp8_table = nullptr;        // Qwen4 FP8: [rows][kPleRowDim] F8_E4M3; null with host
+  uint16_t* bf16_table = nullptr;      // Qwen4 BF16: [rows][kPleRowDim] BF16; null with host
+  float fp8_scale = 1.f;               // Qwen4 FP8 scalar weight_scale
   std::shared_ptr<PleHostTable> host;  // CRUCIBLE_PLE_HOST=1: gathered on the CPU
-  bool bf16 = false;                   // CRUCIBLE_PLE_BF16: host rows are BF16, not the pack's K-bit rows
+  bool bf16 = false;                   // CRUCIBLE_PLE_BF16 or native BF16 PLE
+  bool is_fp8 = false;                 // native FP8 E4M3FN PLE table
   int K = 0;
-  int RowWords() const { return bf16 ? kPleRowDim : 10 * K + 1; }
+  int RowWords() const {
+    if (is_fp8) return kPleRowDim / 2;  // kPleRowDim bytes = kPleRowDim/2 uint16_t words
+    return bf16 ? kPleRowDim : (kPleRowDim / 16) * K + 1;
+  }
+  size_t RowBytes() const {
+    if (is_fp8) return size_t(kPleRowDim);
+    return size_t(RowWords()) * 2;
+  }
   __half* head_bias = nullptr;
-  int64_t mult[3], vocab[16], offset[16];
+  int64_t mult[3], vocab[kPleHeads], offset[kPleHeads];
 };
 
 struct Mtp {
@@ -120,12 +138,13 @@ struct VisionW {
 };
 
 struct Model {
-  uint16_t* embed = nullptr;  // bf16 [V][2560]
+  uint16_t* embed = nullptr;  // bf16 [V][kHidden]
   Layer L[kLayers];
   Mtp mtp;
   Hc final_hc;
   Lin head;
   Ple ple;
+  bool native_fp8_bf16 = false;  // true: Qwen4-35B-A3B-FP8 (BF16 dense + FP8 128x128 MoE)
   size_t bytes = 0;
   std::vector<DeviceSpan> buffers;
   uint8_t* static_base = nullptr;
@@ -191,11 +210,13 @@ class Arena {
 class Loader {
  public:
   explicit Loader(const std::string& dir, bool vision = false) : dir_(dir), ck_(dir) {
-    ck_.AddFile("ngram_embedding.safetensors");
+    if (std::filesystem::exists(std::filesystem::path(dir) / "ngram_embedding.safetensors"))
+      ck_.AddFile("ngram_embedding.safetensors");
     // The 4.05 pack keeps its 6-bit tower outside the index; 3.05 keeps it in a shard.
     if (vision && std::filesystem::exists(std::filesystem::path(dir) / "vision_k6.safetensors"))
       ck_.AddFile("vision_k6.safetensors", /*wins=*/true);
-    if (!ck_.Has("mtp.hyper_connection_mixer.hc_norm.weight"))
+    if (!ck_.Has("mtp.hyper_connection_mixer.hc_norm.weight") &&
+        std::filesystem::exists(std::filesystem::path(dir) / "mtp_hyper_connection_mixer_patch.safetensors"))
       ck_.AddFile("mtp_hyper_connection_mixer_patch.safetensors");
     // A tuned MTP head changes only drafts; verification keeps the trunk exact.
     // What this engine runs with: the set switches and the sidecar by size and sha (never a path).
@@ -218,6 +239,7 @@ class Loader {
     }
     // Fixed-size kernels cannot safely consume arbitrary checkpoint geometry.
     // Validate every source before the first allocation or conversion task.
+    native_fp8_bf16_ = CheckpointIsNativeFp8Bf16(ck_);
     ValidateCheckpoint(ck_);
     // Validation has read every shard header, so the count is complete; a run log shows that a mix loaded.
     if (ck_.mixed()) std::fprintf(stderr, "mixed pack: the index picks each tensor; %zu copies in other shards skipped\n", ck_.shadowed());
@@ -226,6 +248,7 @@ class Loader {
   // Dense attention and head tiles load in front order (exact, no extra
   // memory). Each group's split follows the decode plan (DecodeSplits).
   std::vector<int> FrontSplits(const std::vector<std::string>& prefixes) {
+    if (native_fp8_bf16_) return std::vector<int>(prefixes.size(), 0);
     std::vector<std::vector<int64_t>> trellis;
     for (const auto& p : prefixes) trellis.push_back(ck_.Info(p + ".trellis").shape);
     front_total_ += prefixes.size();
@@ -273,11 +296,24 @@ class Loader {
     y.moe.sg = LinW(M + "shared_expert.gate_proj");
     y.moe.su = LinW(M + "shared_expert.up_proj");
     y.moe.sd = LinW(M + "shared_expert.down_proj");
-    y.moe.experts.resize(kExperts);
-    for (int e = 0; e < kExperts; ++e) ExpertW(M + "experts." + std::to_string(e) + ".", y.moe.experts[e]);
+    if (native_fp8_bf16_) {
+      y.moe.is_fp8 = true;
+      y.moe.fp8_experts.resize(kExperts);
+      for (int e = 0; e < kExperts; ++e)
+        Fp8ExpertW(M + "experts." + std::to_string(e) + ".", y.moe.fp8_experts[e]);
+    } else {
+      y.moe.experts.resize(kExperts);
+      for (int e = 0; e < kExperts; ++e) ExpertW(M + "experts." + std::to_string(e) + ".", y.moe.experts[e]);
+    }
   }
 
   static void Upload(Moe& mo) {
+    if (mo.is_fp8) {
+      HIP_OK(hipMalloc(&mo.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts));
+      HIP_OK(hipMemcpy(mo.d_fp8_experts, mo.fp8_experts.data(), sizeof(qwen4::Fp8ExpertPtrs) * kExperts,
+                       hipMemcpyHostToDevice));
+      return;
+    }
     HIP_OK(hipMalloc(&mo.d_experts, sizeof(ExpertPtrs) * kExperts));
 #ifdef CRUCIBLE_QSA_TRACE
     TraceBuffer(mo.d_experts,sizeof(ExpertPtrs)*kExperts);
@@ -325,6 +361,9 @@ class Loader {
   void ValidateVision(const std::string& P) { crucible::ValidateVision(ck_, P); }
 
   void Load(Model& m, bool streaming = false) {
+    m.native_fp8_bf16 = native_fp8_bf16_;
+    // EXL3 static-arena streaming lookahead applies to EXL3 packs only.
+    if (native_fp8_bf16_) streaming = false;
     streaming_ = streaming;
     const std::string P = "model.language_model.";
     auto t0 = std::chrono::steady_clock::now();
@@ -365,9 +404,16 @@ class Loader {
     m.buffers = arena_.buffers();
     const auto& static_buffers = static_arena.buffers();
     m.buffers.insert(m.buffers.end(), static_buffers.begin(), static_buffers.end());
-    for (int l = 0; l < kLayers; ++l)
-      m.buffers.push_back({m.L[l].moe.d_experts,sizeof(ExpertPtrs)*kExperts});
-    m.buffers.push_back({m.mtp.L.moe.d_experts,sizeof(ExpertPtrs)*kExperts});
+    for (int l = 0; l < kLayers; ++l) {
+      if (m.L[l].moe.is_fp8)
+        m.buffers.push_back({m.L[l].moe.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts});
+      else
+        m.buffers.push_back({m.L[l].moe.d_experts, sizeof(ExpertPtrs) * kExperts});
+    }
+    if (m.mtp.L.moe.is_fp8)
+      m.buffers.push_back({m.mtp.L.moe.d_fp8_experts, sizeof(qwen4::Fp8ExpertPtrs) * kExperts});
+    else
+      m.buffers.push_back({m.mtp.L.moe.d_experts, sizeof(ExpertPtrs) * kExperts});
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "loaded %.2f GB in %.1f s (%zu tasks)\n", m.bytes / 1e9, s, ndone_.load());
     std::fprintf(stderr, "weight payload %zu bytes, arena reserved %zu bytes, staging peak %zu bytes\n",
@@ -384,6 +430,13 @@ class Loader {
 
   // One line of the loaded EXL3 widths (each set of K values), so a run log shows which pack loaded.
   static void PrintWidths(const Model& m) {
+    if (m.native_fp8_bf16) {
+      const char* ple_kind = m.ple.is_fp8 ? "FP8-E4M3" : (m.ple.bf16 ? "BF16" : "EXL3");
+      std::fprintf(stderr,
+                   "weights: native Qwen4 FP8+BF16 (routed experts FP8-E4M3 128x128, dense/shared/head/mtp BF16, PLE %s%s)\n",
+                   ple_kind, m.ple.host ? " host-mmapped" : " GPU-resident");
+      return;
+    }
     // Sorted by width (35 = K3.5 sorts between K3 and K4).
     auto list = [](const std::set<int>& seen) {
       std::vector<int> order(seen.begin(), seen.end());
@@ -421,12 +474,29 @@ class Loader {
     return d;
   }
 
-  // fp32 copy of a bf16/f16 tensor, plus a constant (1 for centered norms).
+  // fp32 copy of a bf16/f16/f32 tensor, plus a constant (1 for centered norms).
   float* F32(const std::string& n, float add) {
     size_t b;
     const uint8_t* s = Src(n, &b);
     const auto& ti = Info(n);
-    if (ti.dtype != "BF16" && ti.dtype != "F16") ck_.Error(n, "expected dtype F16/BF16 for conversion");
+    if (ti.dtype == "F32") {
+      const size_t cnt = b / 4;
+      uint8_t* d = active_->Alloc(b);
+      if (add == 0.f) {
+        tasks_.push_back({b, d, s, nullptr});
+      } else {
+        tasks_.push_back({b, d, nullptr, [=](uint8_t* buf) {
+                            float* out = reinterpret_cast<float*>(buf);
+                            for (size_t i = 0; i < cnt; ++i) {
+                              float v;
+                              std::memcpy(&v, s + i * 4, 4);
+                              out[i] = v + add;
+                            }
+                          }});
+      }
+      return reinterpret_cast<float*>(d);
+    }
+    if (ti.dtype != "BF16" && ti.dtype != "F16") ck_.Error(n, "expected dtype F16/BF16/F32 for conversion");
     const bool bf = ti.dtype == "BF16";
     const size_t cnt = b / 2;
     uint8_t* d = active_->Alloc(cnt * 4);
@@ -572,8 +642,29 @@ class Loader {
 
   Lin LinW(const std::string& p, int front_s = 0) {
     Lin L;
+    if (native_fp8_bf16_) {
+      const std::string wn = p + ".weight";
+      const auto& ti = Info(wn);
+      if (ti.dtype != "BF16" || ti.shape.size() != 2) ck_.Error(wn, "expected 2D BF16 weight");
+      L.O = int(ti.shape[0]);
+      L.I = int(ti.shape[1]);
+      L.bf16 = reinterpret_cast<uint16_t*>(Raw(wn));
+      return L;
+    }
     LinGroup({p}, {&L}, front_s);
     return L;
+  }
+
+  void Fp8ExpertW(const std::string& p, qwen4::Fp8ExpertPtrs& e) {
+    Arena* previous = active_;
+    active_ = &arena_;
+    const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
+    for (int i = 0; i < 3; ++i) {
+      const std::string base = p + projs[i];
+      e.w[i] = Raw(base + ".weight");
+      e.scale[i] = F32(base + ".weight_scale_inv", 0.f);
+    }
+    active_ = previous;
   }
 
   void ExpertW(const std::string& p, ExpertPtrs& e) {
@@ -607,7 +698,9 @@ class Loader {
     // readers (VALU and persistent HC, small prefill). Same values.
     const std::string un = p + "input_mix_weight_up.weight";
     size_t ub = 0;
-    if (Info(un).dtype != "F16") ck_.Error(un, "expected dtype F16");
+    const std::string& udtype = Info(un).dtype;
+    if (udtype != "F16" && udtype != "BF16") ck_.Error(un, "expected dtype F16/BF16");
+    const bool ubf = udtype == "BF16";
     const uint8_t* usrc = Src(un, &ub);
     if (ub != (size_t)kWide * kRank * 2) ck_.Error(un, "unexpected HC up size");
     const int M = h.M;
@@ -617,10 +710,23 @@ class Loader {
     uint8_t* ff = active_->Alloc(ffb);
     uint8_t* uw = arena_.Alloc(ub);
     uint8_t* fw = arena_.Alloc(fb);
-    tasks_.push_back({ub, uw, usrc, nullptr});
-    tasks_.push_back({ub, uf, nullptr, [=](uint8_t* buf) {
-                        HcUpFragOrder(reinterpret_cast<const _Float16*>(usrc), reinterpret_cast<_Float16*>(buf));
-                      }});
+    if (ubf) {
+      tasks_.push_back({ub, uw, nullptr, [=](uint8_t* buf) {
+                          _Float16* out = reinterpret_cast<_Float16*>(buf);
+                          const size_t n = (size_t)kWide * kRank;
+                          for (size_t i = 0; i < n; ++i) out[i] = (_Float16)ToF(Read16(usrc, i), true);
+                        }});
+      tasks_.push_back({ub, uf, nullptr, [=](uint8_t* buf) {
+                          std::vector<_Float16> tmp((size_t)kWide * kRank);
+                          for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = (_Float16)ToF(Read16(usrc, i), true);
+                          HcUpFragOrder(tmp.data(), reinterpret_cast<_Float16*>(buf));
+                        }});
+    } else {
+      tasks_.push_back({ub, uw, usrc, nullptr});
+      tasks_.push_back({ub, uf, nullptr, [=](uint8_t* buf) {
+                          HcUpFragOrder(reinterpret_cast<const _Float16*>(usrc), reinterpret_cast<_Float16*>(buf));
+                        }});
+    }
     tasks_.push_back({fb, fw, nullptr, fn});
     tasks_.push_back({ffb, ff, nullptr, [=](uint8_t* buf) {
                         std::vector<_Float16> w((size_t)M * kWide);
@@ -636,17 +742,22 @@ class Loader {
 
   // fp16 fn = [down; inject] * (1 + w), row-major [M][kWide].
   std::function<void(uint8_t*)> HcFn(const std::string& p, bool inject) {
-    const uint8_t* down = Src(p + "input_mix_weight_down.weight");
-    const uint8_t* inj = inject ? Src(p + "block_inject_weight.weight") : nullptr;
+    const std::string dn = p + "input_mix_weight_down.weight";
+    const std::string in = p + "block_inject_weight.weight";
+    const uint8_t* down = Src(dn);
+    const uint8_t* inj = inject ? Src(in) : nullptr;
     const uint8_t* nw = Src(p + "hc_norm.weight");
+    const bool dbf = Info(dn).dtype == "BF16";
+    const bool ibf = inject && Info(in).dtype == "BF16";
     const bool nbf = Info(p + "hc_norm.weight").dtype == "BF16";
     const int M = kRank + (inject ? kStreams : 0);
     return [=](uint8_t* buf) {
       _Float16* out = reinterpret_cast<_Float16*>(buf);
       for (int m = 0; m < M; ++m) {
         const uint8_t* row = m < kRank ? down + (size_t)m * kWide * 2 : inj + (size_t)(m - kRank) * kWide * 2;
+        const bool rbf = m < kRank ? dbf : ibf;
         for (int c = 0; c < kWide; ++c)
-          out[(size_t)m * kWide + c] = (_Float16)(ToF(Read16(row, c), false) * (1.f + ToF(Read16(nw, c), nbf)));
+          out[(size_t)m * kWide + c] = (_Float16)(ToF(Read16(row, c), rbf) * (1.f + ToF(Read16(nw, c), nbf)));
       }
     };
   }
@@ -658,7 +769,9 @@ class Loader {
   Hc HcW8Load(const std::string& p, bool inject, Hc h) {
     const std::string un = p + "input_mix_weight_up.weight";
     size_t ub = 0;
-    if (Info(un).dtype != "F16") ck_.Error(un, "expected dtype F16");
+    const std::string& udtype = Info(un).dtype;
+    if (udtype != "F16" && udtype != "BF16") ck_.Error(un, "expected dtype F16/BF16");
+    const bool ubf = udtype == "BF16";
     const uint8_t* usrc = Src(un, &ub);
     if (ub != (size_t)kWide * kRank * 2) ck_.Error(un, "unexpected HC up size");
     const int M = h.M;
@@ -681,11 +794,22 @@ class Loader {
                       }});
     tasks_.push_back({upb, uq, nullptr, [=](uint8_t* buf) {
                         std::memset(buf, 0, upb);
-                        Hc8Quantize(reinterpret_cast<const _Float16*>(usrc), kWide, kRank, kHc8UpGroup, buf, nullptr);
+                        if (ubf) {
+                          std::vector<_Float16> tmp((size_t)kWide * kRank);
+                          for (size_t i = 0; i < tmp.size(); ++i) tmp[i] = (_Float16)ToF(Read16(usrc, i), true);
+                          Hc8Quantize(tmp.data(), kWide, kRank, kHc8UpGroup, buf, nullptr);
+                        } else {
+                          Hc8Quantize(reinterpret_cast<const _Float16*>(usrc), kWide, kRank, kHc8UpGroup, buf, nullptr);
+                        }
                       }});
     tasks_.push_back({ub, uw, nullptr, [=](uint8_t* buf) {
-                        std::memcpy(buf, usrc, ub);
                         auto* w = reinterpret_cast<_Float16*>(buf);
+                        if (ubf) {
+                          const size_t n = (size_t)kWide * kRank;
+                          for (size_t i = 0; i < n; ++i) w[i] = (_Float16)ToF(Read16(usrc, i), true);
+                        } else {
+                          std::memcpy(buf, usrc, ub);
+                        }
                         Hc8Quantize(w, kWide, kRank, kHc8UpGroup, nullptr, w);
                       }});
     h.fn = reinterpret_cast<__half*>(fw);
@@ -701,11 +825,64 @@ class Loader {
     e.nq1 = F32(p + "norm_query.weight", 1.f);
     e.nc1 = F32(p + "norm_conv.weight", 1.f);
     e.conv = F32(p + "conv1d.weight", 0.f);
-    const std::string N = p + "ple_embedding.ngram_embedding.";
-    std::memcpy(e.mult, Src(N + "layer_multipliers"), sizeof(e.mult));
-    std::memcpy(e.vocab, Src(N + "head_vocab_sizes"), sizeof(e.vocab));
-    std::memcpy(e.offset, Src(N + "head_offsets"), sizeof(e.offset));
-    e.head_bias = Concat16({N + "head_bias"});
+    const std::string PE = p + "ple_embedding.";
+    const std::string N = PE + "ngram_embedding.";
+    const bool qwen4_meta = ck_.Has(PE + "layer_multipliers");
+    std::memcpy(e.mult, Src(qwen4_meta ? (PE + "layer_multipliers") : (N + "layer_multipliers")), sizeof(e.mult));
+    std::memcpy(e.vocab, Src(qwen4_meta ? (PE + "ngram_heads_vocab_sizes") : (N + "head_vocab_sizes")),
+                sizeof(e.vocab));
+    std::memcpy(e.offset, Src(qwen4_meta ? (PE + "ngram_heads_offsets") : (N + "head_offsets")), sizeof(e.offset));
+    if (ck_.Has(N + "head_bias")) e.head_bias = Concat16({N + "head_bias"});
+
+    const bool has_exl3 = ck_.Has(N + "trellis") || ck_.Has(N + "shard_0.trellis");
+    if (!has_exl3) {
+      std::vector<std::string> shards;
+      if (ck_.Has(N + "weight")) shards.push_back(N + "weight");
+      else
+        for (int s = 0; ck_.Has(N + "shard_" + std::to_string(s) + ".weight"); ++s)
+          shards.push_back(N + "shard_" + std::to_string(s) + ".weight");
+      if (shards.empty()) Die("missing native PLE table");
+      const std::string dtype = Info(shards[0]).dtype;
+      e.is_fp8 = (dtype == "F8_E4M3");
+      e.bf16 = (dtype == "BF16");
+      if (e.is_fp8) {
+        const auto& sc = Info(N + "weight_scale");
+        const uint8_t* sb = Src(N + "weight_scale");
+        if (sc.dtype == "F32") std::memcpy(&e.fp8_scale, sb, 4);
+        else e.fp8_scale = ToF(Read16(sb, 0), sc.dtype == "BF16");
+        std::fprintf(stderr, "PLE table: FP8 E4M3FN, weight_scale=%.8g (%zu shard(s))\n", e.fp8_scale, shards.size());
+      } else {
+        std::fprintf(stderr, "PLE table: native BF16 (%zu shard(s))\n", shards.size());
+      }
+      size_t total = 0;
+      int64_t rows = 0;
+      for (const auto& s : shards) {
+        const auto& ti = Info(s);
+        total += ti.end - ti.begin;
+        rows += ti.shape[0];
+      }
+      if (const char* bf16 = PleBf16()) {
+        e.is_fp8 = false;
+        HostPleBf16(bf16, p + "ple_embedding.ngram_embedding.weight", e, rows);
+        return;
+      }
+      if (PleHost()) {
+        HostPleMulti(shards, e, total);
+        return;
+      }
+      uint8_t* d = arena_.Alloc(total);
+      size_t off = 0;
+      for (const auto& s : shards) {
+        size_t b;
+        const uint8_t* src = Src(s, &b);
+        tasks_.push_back({b, d + off, src, nullptr});
+        off += b;
+      }
+      if (e.is_fp8) e.fp8_table = d;
+      else e.bf16_table = reinterpret_cast<uint16_t*>(d);
+      return;
+    }
+
     size_t total = 0;
     int64_t rows = 0;
     std::vector<std::string> shards;
@@ -806,9 +983,33 @@ class Loader {
                  std::filesystem::path(path).filename().c_str());
   }
 
+  // Native Qwen4 FP8 or BF16 PLE shards spanning one or multiple safetensors files.
+  void HostPleMulti(const std::vector<std::string>& shards, Ple& e, size_t total) {
+    const size_t row = e.RowBytes();
+    std::vector<std::string> paths;
+    std::unordered_map<std::string, int> file_idx;
+    std::vector<PleSegment> segments;
+    int64_t first = 0;
+    for (const auto& s : shards) {
+      const auto& ti = Info(s);
+      auto [it, ins] = file_idx.emplace(ti.file, int(paths.size()));
+      if (ins) paths.push_back(dir_ + "/" + ti.file);
+      segments.push_back({first, ti.shape[0], ti.begin, it->second});
+      first += ti.shape[0];
+    }
+    try {
+      e.host = std::make_shared<PleHostTable>(std::move(paths), row, std::move(segments));
+      e.host->SetFetch(PleFetch());
+    } catch (const std::exception& error) {
+      Die(error.what());
+    }
+    std::fprintf(stderr, "PLE table on host: %s, %zu bytes not resident, %zu segment(s) across %zu file(s)\n",
+                 e.is_fp8 ? "FP8-E4M3" : "BF16", total, e.host->Segments(), file_idx.size());
+  }
+
   // The shards stay in the checkpoint file; ple_host.h maps it read-only.
   void HostPle(const std::vector<std::string>& shards, Ple& e, size_t total) {
-    const size_t row = size_t(10 * e.K + 1) * 2;
+    const size_t row = size_t((kPleRowDim / 16) * e.K + 1) * 2;
     std::vector<PleSegment> segments;
     int64_t first = 0;
     for (const auto& s : shards) {
@@ -889,6 +1090,7 @@ class Loader {
   Arena* active_ = &arena_;
   int front_count_ = 0, front_total_ = 0;
   bool streaming_ = false;
+  bool native_fp8_bf16_ = false;
   const bool hc8_ = HcInt8();
   const bool mtp_hc8_ = !hc8_ && MtpHc8();
   bool hc8_site_ = hc8_;

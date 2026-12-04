@@ -432,6 +432,44 @@ class BadDownloadTest(InstallTestCase):
         self.assertEqual(self.w.calls("curl"), [])
 
 
+def cut_points(text):
+    """Every line start, every byte of the first word of each line and the byte after it (the whole text runs)."""
+    points, pos = set(), 0
+    for line in text.splitlines(keepends=True):
+        word = re.match(r"[ \t]*[^\s;(){}|&<>]*", line)
+        points.update(range(pos, pos + word.end() + 1))
+        pos += len(line)
+    return sorted(p for p in points if p < len(text))
+
+
+def quiet_line(line):
+    """A bash line for a cut script that ran nothing: it stopped at the end of the text (a syntax error)."""
+    if re.search(r"line \d+: `.*'$", line):   # bash shows the text of the line of a syntax error
+        return True
+    return any(w in line for w in ("syntax error", "unexpected end of file", "unexpected EOF", "unexpected token", "here-document"))
+
+
+def cuts_that_run(text, workdir):
+    """The cuts of TEXT after which bash ran a line: output, or an exit code other than 0 (only comments) or 2 (a
+    syntax error at the end). PATH is an empty folder, so a command prints "command not found" and runs nothing."""
+    import concurrent.futures
+
+    empty = Path(workdir) / "empty-path"
+    empty.mkdir(exist_ok=True)
+    env = {"PATH": str(empty), "HOME": str(empty), "LC_ALL": "C"}
+    data = text.encode()
+
+    def one(n):
+        r = subprocess.run(["/bin/bash", "-s", "--", "--yes"], input=data[:n], capture_output=True, env=env, cwd=empty,
+                           timeout=60)
+        err = [ln for ln in r.stderr.decode(errors="replace").splitlines() if ln.strip()]
+        ran = r.stdout or not ((r.returncode == 0 and not err) or (r.returncode == 2 and err and all(map(quiet_line, err))))
+        return (n, data[max(0, n - 24):n].decode(errors="replace"), r.returncode, err[-2:]) if ran else None
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return [x for x in pool.map(one, cut_points(text)) if x]
+
+
 class TruncatedScriptTest(InstallTestCase):
     """A download that stops anywhere must run nothing: the whole script is functions and one last call."""
 
@@ -455,13 +493,23 @@ class TruncatedScriptTest(InstallTestCase):
         self.assertEqual(before, sorted(p.name for p in self.w.home.rglob("*")))
 
     def test_all_but_the_last_line_runs_nothing(self):
+        # The body is one { ... } group (bash reads the whole group before it runs a line); its last line closes it.
         lines = INSTALL.read_text().splitlines()
-        self.assertTrue(lines[-1].startswith("if ") and lines[-1].rstrip().endswith("fi") and 'main "$@"' in lines[-1])
+        self.assertEqual(lines[-1], "}")
+        self.assertTrue(lines[-2].startswith("if ") and lines[-2].rstrip().endswith("fi") and 'main "$@"' in lines[-2])
         body = self.w.t / "body.sh"
         body.write_text("\n".join(lines[:-1]) + "\n")
         r = run(["bash", str(body), "--yes"], env=self.w.env(), cwd=self.w.t, stdin=subprocess.DEVNULL)
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+        self.assertTrue(r.stderr.strip() and all(quiet_line(ln) for ln in r.stderr.splitlines() if ln.strip()), r.stderr)
         self.assertEqual(self.w.calls(), [])
+
+    def test_a_cut_at_any_line_start_or_inside_a_first_word_runs_nothing(self):
+        # A cut can end on the first letters of a name ("top" of top_name, "su" of sums_hash), which is also a
+        # command. Cut at every line start and at every byte of the first word of each line. With an empty PATH, a
+        # command that runs prints "command not found".
+        bad = cuts_that_run(INSTALL.read_text(), self.w.t)
+        self.assertEqual(bad[:5], [], f"{len(bad)} cuts run something")
 
 
 class PackageTest(InstallTestCase):
@@ -872,6 +920,73 @@ class MachineCheckTest(InstallTestCase):
         r = self.w.install("--dry-run", "--pack=3.05", "--streams", "2", "--service", "no", "--state-dir", "x", "--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertIn("setup --pack=3.05 --streams 2 --service no --state-dir x --yes", self.out(r))
+
+    def test_state_dir_with_a_yarn_context_stops_before_any_download(self):
+        # Issue 17 review L3: the same refusal as setup, before the disk check and before any download.
+        sys.path.insert(0, str(ROOT / "tools"))
+        from crucible_cli import settings as settings_mod
+        for args in (("--layout", "long"), ("--layout=two-long",), ("--ctx", "524288"), ("--ctx=262145",)):
+            for mode in ((), ("--dry-run",)):
+                with self.subTest(args=args, mode=mode):
+                    r = self.w.install(*mode, "--yes", "--state-dir", "x", *args)
+                    self.assertEqual(r.returncode, 2, self.out(r))
+                    self.assertIn(settings_mod.STATE_DIR_YARN_REFUSAL + " Nothing was downloaded.", self.out(r))
+                    self.assertNotIn("disk for the conversation cache", self.out(r))
+                    self.no_download(r)
+        for args in (("--ctx", "262144"), ("--ctx", "000000000000000000000262144"), ("--layout", "default"),
+                     ("--layout", "long", "--no-state-dir")):
+            with self.subTest(args=args):
+                r = self.w.install("--dry-run", "--yes", "--state-dir", "x", *args)
+                self.assertEqual(r.returncode, 0, self.out(r))
+
+    def test_a_context_too_large_for_the_shell_gets_the_refusal_and_no_shell_error(self):
+        # Issue 17 review L1: a --ctx above 2^63-1 made the shell compare fail ("integer expected"), so install.sh did
+        # not refuse and went on to the download.
+        sys.path.insert(0, str(ROOT / "tools"))
+        from crucible_cli import settings as settings_mod
+        for ctx in ("9223372036854775808", "99999999999999999999", "0000000000000000000000000000262145"):
+            for mode in ((), ("--dry-run",)):
+                with self.subTest(ctx=ctx, mode=mode):
+                    r = self.w.install(*mode, "--yes", "--state-dir", "x", "--ctx", ctx)
+                    self.assertEqual(r.returncode, 2, self.out(r))
+                    self.assertIn(settings_mod.STATE_DIR_YARN_REFUSAL + " Nothing was downloaded.", self.out(r))
+                    self.assertNotIn("integer expected", self.out(r))
+                    self.assertNotIn("disk for the conversation cache", self.out(r))
+                    self.no_download(r)
+
+    def test_a_ranged_number_too_large_for_the_shell_gets_the_range_message(self):
+        for args, text in ((("--streams", "99999999999999999999"), "--streams must be from 1 to 8, not 99999999999999999999."),
+                           (("--state-write-gib-day=9223372036854775808",),
+                            "--state-write-gib-day must be from 0 to 65536, not 9223372036854775808.")):
+            with self.subTest(args=args):
+                r = self.w.install("--dry-run", "--yes", *args)
+                self.assertEqual(r.returncode, 2, self.out(r))
+                self.assertIn(text + " Nothing was downloaded.", self.out(r))
+                self.assertNotIn("integer expected", self.out(r))
+                self.no_download(r)
+        r = self.w.install("--dry-run", "--yes", "--streams", "0008")
+        self.assertEqual(r.returncode, 0, self.out(r))
+
+    def test_a_state_disk_limit_with_leading_zeros_or_too_large_for_the_shell_gets_a_clean_line(self):
+        # The shell reads 08 as a bad octal number, and a limit above 2^63 / 2^20 wraps in the shell arithmetic.
+        for gib, line in (("08", "PASS  disk for the conversation cache: 2048 GiB free, limit 08 GiB"),
+                          ("99999999999999999999", "WARN  disk for the conversation cache: 2048 GiB free, "
+                                                   "limit 99999999999999999999 GiB. Lower the limit")):
+            with self.subTest(gib=gib):
+                r = self.w.install("--dry-run", "--yes", "--state-disk-gib", gib)
+                self.assertEqual(r.returncode, 0, self.out(r))
+                self.assertIn(line, self.out(r))
+                self.assertNotIn("install.sh: line", self.out(r))
+
+    def test_the_state_dir_refusal_and_the_yarn_layouts_are_the_ones_of_setup(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        from crucible_cli import measured
+        from crucible_cli import settings as settings_mod
+        text = INSTALL.read_text()
+        self.assertIn(f'STATE_DIR_YARN_REFUSAL="{settings_mod.STATE_DIR_YARN_REFUSAL}"\n', text)
+        self.assertIn(f"PLAIN_CTX={measured.PLAIN_CTX}\n", text)
+        yarn = " ".join(name for name, value in measured.LAYOUTS.items() if value[1] > measured.PLAIN_CTX)
+        self.assertIn(f'YARN_LAYOUTS="{yarn}"\n', text)
 
     def test_the_sizes_are_the_ones_of_setup(self):
         sys.path.insert(0, str(ROOT / "tools"))

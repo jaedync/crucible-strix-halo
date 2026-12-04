@@ -55,8 +55,8 @@ class BlockDraftHead {
     const size_t index = blocks_.size();
     // The draft head keeps engine order; a front-order source is gathered.
     if (source_.front_s)
-      FrontColumnsKernel<<<256, 256>>>(source_.tiles, head_.tiles + index * words, source_.I / 16,
-                                       source_.O / 16, 8 * source_.K, source_.front_s, block);
+      LaunchFrontColumns(source_.tiles, head_.tiles + index * words, source_.I / 16, source_.O / 16,
+                         8 * source_.K, source_.front_s, block);
     else
       HIP_OK(hipMemcpyAsync(head_.tiles + index * words, source_.tiles + block * words,
                             words * sizeof(uint32_t), hipMemcpyDeviceToDevice, 0));
@@ -74,7 +74,7 @@ class BlockDraftHead {
     front_ = head_;
     front_.tiles = tiles;
     front_.front_s = 1;
-    EngineToFrontKernel<<<256, 256>>>(head_.tiles, front_.tiles, head_.I / 16, head_.O / 16, 8 * head_.K);
+    LaunchEngineToFront(head_.tiles, front_.tiles, head_.I / 16, head_.O / 16, 8 * head_.K);
     HIP_OK(hipGetLastError());
   }
 

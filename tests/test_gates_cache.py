@@ -97,7 +97,7 @@ class PinTests(unittest.TestCase):
     def test_the_key_holds_the_source_pin(self):
         key = inputs()
         self.assertEqual(key['capture_sources_sha256'], bc.CAPTURE_SOURCE_SHA256[bc.CAPTURE_VERSION])
-        self.assertEqual(key['capture_version'], 'gates-baseline-capture-4')
+        self.assertEqual(key['capture_version'], 'gates-baseline-capture-5')
 
 
 class DeviceIdentityTests(unittest.TestCase):

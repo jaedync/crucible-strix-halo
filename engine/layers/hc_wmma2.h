@@ -32,8 +32,8 @@ namespace crucible {
 
 template <int GT>
 constexpr int HcW2Groups() {
-  static_assert(kHcWTiles % GT == 0);
-  return kHcWTiles / GT;
+  static_assert(GT > 0 && GT <= kHcWTiles);
+  return (kHcWTiles + GT - 1) / GT;
 }
 
 template <int KS, int GT>
@@ -47,6 +47,7 @@ constexpr size_t HcW2PssFloats() { return (size_t)HcW2Groups<GT>() * KS * kStrea
 template <int GT>
 constexpr int HcW2Counters() { return HcW2Groups<GT>() + 1; }
 
+#if !defined(MODULAR_BUILD) || defined(MODULAR_HC_TU)
 // HcWDots with GT tiles per block, the pss slot of the block's group and
 // the fragment-order read (FB). The staging, the square sums and the WMMA
 // loop are the same text.
@@ -55,9 +56,8 @@ __device__ __forceinline__ void HcW2Dots(int db, const __half* __restrict__ fn, 
                                          const float* __restrict__ H, int R, const HcWScratch& sc,
                                          unsigned char* smem, const uint8_t* __restrict__ fq) {
   constexpr int KC = kHidden / KS, STEPS = KC / 16, LD = HcWStride<KS>(), V = KC / 4;
-  constexpr int NV = kHcWRows * V / 256;
   constexpr int NGR = HcW2Groups<GT>();
-  static_assert(STEPS % PF == 0 && kHcWRows * V % 256 == 0 && V % 16 == 0 && GT <= 8);
+  static_assert(kHcWRows == 16 && STEPS % PF == 0 && kHcWRows * V % 256 == 0 && V % 16 == 0 && GT <= 8);
   _Float16* ahi = reinterpret_cast<_Float16*>(smem);
   _Float16* alo = ahi + R * LD;
   const int t = threadIdx.x, lane = t & 31, wave = t >> 5, row = lane & 15;
@@ -97,19 +97,18 @@ __device__ __forceinline__ void HcW2Dots(int db, const __half* __restrict__ fn, 
       for (int f = 0; f < PF; ++f) ring[f] = bp[f * BS];
     }
   }
+  // Stage H into ahi/alo and compute square sums in one global read per row slice.
+  // For R == 1, spread the V=160 float4 loads across 160 threads (5 waves) for full
+  // MLP and stage raw float4 values in 2,560 B static LDS, then reduce in HcWDots's
+  // exact (l + 16 * j) FMA order. For R >= 2, (r = t >> 4, l = t & 15) uses >= 32 threads
+  // and keeps the exact reduction order in registers with zero extra barrier.
   const float* hs = H + s * kHidden + kc * KC;
-  {
-    float4 v[NV];
-#pragma unroll
-    for (int j = 0; j < NV; ++j) {
-      const int i = t + 256 * j, r = i / V, k4 = i - r * V;
-      if (r < R) v[j] = *reinterpret_cast<const float4*>(hs + (size_t)r * kWide + k4 * 4);
-    }
-#pragma unroll
-    for (int j = 0; j < NV; ++j) {
-      const int i = t + 256 * j, r = i / V, k4 = i - r * V;
-      if (r >= R) continue;
-      const float f[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
+  if (R == 1) {
+    static_assert(V <= 256, "R == 1 single-pass loader maps one thread per float4");
+    __shared__ float4 raw4[V];
+    if (t < V) {
+      const float4 v = *reinterpret_cast<const float4*>(hs + t * 4);
+      const float f[4] = {v.x, v.y, v.z, v.w};
       typedef _Float16 H4 __attribute__((ext_vector_type(4)));
       H4 h4, l4;
 #pragma unroll
@@ -117,12 +116,26 @@ __device__ __forceinline__ void HcW2Dots(int db, const __half* __restrict__ fn, 
         h4[e] = (_Float16)f[e];
         l4[e] = (_Float16)((f[e] - (float)h4[e]) * prefill::kResidualScale);
       }
-      *reinterpret_cast<H4*>(ahi + r * LD + k4 * 4) = h4;
-      *reinterpret_cast<H4*>(alo + r * LD + k4 * 4) = l4;
+      *reinterpret_cast<H4*>(ahi + t * 4) = h4;
+      *reinterpret_cast<H4*>(alo + t * 4) = l4;
+      raw4[t] = v;
     }
-  }
-  // The square sums of HcWDots (same order), into the group's own slot.
-  {
+    __syncthreads();
+    float sq = 0.f;
+    if (t < 16) {
+#pragma unroll
+      for (int j = 0; j < V / 16; ++j) {
+        const float4 r4 = raw4[t + 16 * j];
+        sq += r4.x * r4.x;
+        sq += r4.y * r4.y;
+        sq += r4.z * r4.z;
+        sq += r4.w * r4.w;
+      }
+    }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) sq += __shfl_xor(sq, o);
+    if (t == 0) sc.pss[(ntg * KS + kc) * kStreams * kHcWRows + s * kHcWRows] = sq;
+  } else {
     const int r = t >> 4, l = t & 15;
     float4 v[V / 16];
     if (r < R) {
@@ -132,12 +145,20 @@ __device__ __forceinline__ void HcW2Dots(int db, const __half* __restrict__ fn, 
     }
     float sq = 0.f;
     if (r < R) {
+      typedef _Float16 H4 __attribute__((ext_vector_type(4)));
 #pragma unroll
       for (int j = 0; j < V / 16; ++j) {
-        sq += v[j].x * v[j].x;
-        sq += v[j].y * v[j].y;
-        sq += v[j].z * v[j].z;
-        sq += v[j].w * v[j].w;
+        const int k4 = l + 16 * j;
+        const float f[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
+        H4 h4, l4;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          h4[e] = (_Float16)f[e];
+          l4[e] = (_Float16)((f[e] - (float)h4[e]) * prefill::kResidualScale);
+          sq += f[e] * f[e];
+        }
+        *reinterpret_cast<H4*>(ahi + r * LD + k4 * 4) = h4;
+        *reinterpret_cast<H4*>(alo + r * LD + k4 * 4) = l4;
       }
     }
 #pragma unroll
@@ -247,7 +268,7 @@ __device__ __forceinline__ void HcW2Mid(int g, int M, int R, float* __restrict__
         const float v = Silu(a * .25f);
         const __half h = __float2half(v);
         sc.thi[r * kRank + m] = h;
-        sc.tlo[r * kRank + m] = sc.hi_only ? __float2half(0.f) : __float2half((v - __half2float(h)) * prefill::kResidualScale);
+        if (!sc.hi_only) sc.tlo[r * kRank + m] = __float2half((v - __half2float(h)) * prefill::kResidualScale);
       } else if (post) {
         post[r * kStreams + m - kRank] = 2.f * Sigmoid(a * .25f);
       }
@@ -321,44 +342,78 @@ __device__ __forceinline__ void HcW2Mix(int b, const __half* __restrict__ up, co
   float iv[kStreams];
 #pragma unroll
   for (int st = 0; st < kStreams; ++st) iv[st] = er < R ? sc.inv[er * kStreams + st] : 0.f;
+  static_assert(kHcWRows * KT <= 512);
+  if (sc.hi_only) {
+    // Stage thi only (no sc.tlo traffic): at most 16 * 20 = 320 fragments (at most 2 per thread).
 #pragma unroll
-  for (int j = 0; j < 3; ++j) {
-    const int i = t + 256 * j;
-    if (i >= 2 * R * KT) break;
-    const int hl = i / (R * KT), rem = i - hl * R * KT;
-    ts[i] = *reinterpret_cast<const prefill::H16*>((hl ? sc.tlo : sc.thi) + rem * 16);
+    for (int j = 0; j < 2; ++j) {
+      const int i = t + 256 * j;
+      if (i >= R * KT) break;
+      ts[i] = *reinterpret_cast<const prefill::H16*>(sc.thi + i * 16);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const int i = t + 256 * j;
+      if (i >= 2 * R * KT) break;
+      const int hl = i / (R * KT), rem = i - hl * R * KT;
+      ts[i] = *reinterpret_cast<const prefill::H16*>((hl ? sc.tlo : sc.thi) + rem * 16);
+    }
   }
   __syncthreads();
   const int NT = (R + 7) >> 3, i7 = row & 7;
+  const prefill::H16* ar_hi = ts + row * KT + kh * STEPS;
   const prefill::H16* ar = ts + ((row < 8 ? 0 : R) + i7) * KT + kh * STEPS;
-  const bool live0 = i7 < R, live1 = 8 + i7 < R;
+  const bool live_hi = row < R, live0 = i7 < R, live1 = 8 + i7 < R;
 #pragma unroll
   for (int u = 0; u < MT; ++u) {
-    prefill::F8 acc[2] = {};
+    if (sc.hi_only) {
+      // Pack thi rows 0..15 directly into one 16x16 WMMA A-matrix (halves WMMAs for R = 9..16).
+      prefill::F8 acc = {};
 #pragma unroll
-    for (int st = 0; st < STEPS; ++st) {
-      prefill::H16 bw;
-      if constexpr (!Q8) bw = w[u][st];
-      else if constexpr (MT == 1) bw = w8[st];
-      else bw = Hc8Dequant(q[u][st], sv[u][st * 16 / G]);
-      prefill::H16 a0 = {};
-      if (live0) a0 = ar[st];
-      acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bw, acc[0]);
-      if (NT > 1) {
-        prefill::H16 a1 = {};
-        if (live1) a1 = ar[8 * KT + st];
-        acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bw, acc[1]);
+      for (int st = 0; st < STEPS; ++st) {
+        prefill::H16 bw;
+        if constexpr (!Q8) bw = w[u][st];
+        else if constexpr (MT == 1) bw = w8[st];
+        else bw = Hc8Dequant(q[u][st], sv[u][st * 16 / G]);
+        prefill::H16 a0 = {};
+        if (live_hi) a0 = ar_hi[st];
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bw, acc);
+        __builtin_amdgcn_sched_barrier(0);
       }
-      __builtin_amdgcn_sched_barrier(0);
-    }
-    if (u > 0) __syncthreads();  // the epilogue of tile u - 1 has read g
+      if (u > 0) __syncthreads();  // the epilogue of tile u - 1 has read g
 #pragma unroll
-    for (int t2 = 0; t2 < 2; ++t2) {
+      for (int z = 0; z < 8; ++z) {
+        const int r = prefill::FragmentRow(z);
+        if (r < R) g[((kh * kStreams + s) * R + r) * 17 + row] = acc[z];
+      }
+    } else {
+      prefill::F8 acc[2] = {};
 #pragma unroll
-      for (int z = 0; z < 4; ++z) {
-        const int r = 8 * t2 + prefill::FragmentRow(z);
-        if (r < R)
-          g[((kh * kStreams + s) * R + r) * 17 + row] = acc[t2][z] + acc[t2][z + 4] * (1.f / prefill::kResidualScale);
+      for (int st = 0; st < STEPS; ++st) {
+        prefill::H16 bw;
+        if constexpr (!Q8) bw = w[u][st];
+        else if constexpr (MT == 1) bw = w8[st];
+        else bw = Hc8Dequant(q[u][st], sv[u][st * 16 / G]);
+        prefill::H16 a0 = {};
+        if (live0) a0 = ar[st];
+        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bw, acc[0]);
+        if (NT > 1) {
+          prefill::H16 a1 = {};
+          if (live1) a1 = ar[8 * KT + st];
+          acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bw, acc[1]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      if (u > 0) __syncthreads();  // the epilogue of tile u - 1 has read g
+#pragma unroll
+      for (int t2 = 0; t2 < 2; ++t2) {
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+          const int r = 8 * t2 + prefill::FragmentRow(z);
+          if (r < R)
+            g[((kh * kStreams + s) * R + r) * 17 + row] = acc[t2][z] + acc[t2][z + 4] * (1.f / prefill::kResidualScale);
+        }
       }
     }
     __syncthreads();
@@ -422,6 +477,7 @@ __global__ void __launch_bounds__(256) HcW2Kernel(const __half* __restrict__ fn,
     }
   }
 }
+#endif  // !MODULAR_BUILD || MODULAR_HC_TU
 
 // Engine shape. The cold bench (bench/hc8.hip section 5, 2026-10-24) has fp16 FB 1 GT 1
 // fastest at R = 1 to 8 (73.4 us against 82.4 at R = 1) and GT 3 at R = 16. In the engine the
@@ -431,7 +487,7 @@ __global__ void __launch_bounds__(256) HcW2Kernel(const __half* __restrict__ fn,
 // GT 3 94.10, GT 7 94.17 (baseline 93.17). R = 9..16 keeps GT 3 from the bench (not swept).
 // int8 GT 7 (GT 1 and GT 3 are slower than the old kernel). PF 10 and MT 2 are slower everywhere.
 // The scratch fits the largest group count (GT 1).
-constexpr int kHcW2Pf = 20, kHcW2Mt = 1, kHcW2GtMax = 1;
+constexpr int kHcW2Pf = kHidden / kHcWKs / 32, kHcW2Mt = 1, kHcW2GtMax = 1;
 constexpr int kHcW2GtR1 = 1, kHcW2GtR8 = 7, kHcW2GtR16 = 3, kHcW2GtSplitRows = 8, kHcW2Gt8 = 7;
 
 inline HcWScratch HcW2Alloc() {
@@ -446,6 +502,12 @@ inline HcWScratch HcW2Alloc() {
   return sc;
 }
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_HC_TU)
+void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half* up, const __half* upf,
+                const float* w1, const float* H, int R, float* x, float* post, const HcWScratch& sc,
+                unsigned epoch, const HcW8& q8 = {});
+void HcLookaheadInit(LookaheadState* s);
+#else
 template <int KS, int PF, bool Q8, int GT, int FB>
 inline void HcW2Run(const __half* fn, int M, const __half* up, const float* w1, const float* H, int R, float* x,
                     float* post, const HcWScratch& sc, unsigned epoch, const HcW8& q8) {
@@ -459,9 +521,12 @@ inline void HcW2Run(const __half* fn, int M, const __half* up, const float* w1, 
 // the same bits, so the choice by R does not change the tokens. The counters
 // of a group are zero again at the end of each call, so calls with another
 // GT can share the scratch.
-inline void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half* up, const __half* upf,
-                       const float* w1, const float* H, int R, float* x, float* post, const HcWScratch& sc,
-                       unsigned epoch, const HcW8& q8 = {}) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half* up, const __half* upf,
+                const float* w1, const float* H, int R, float* x, float* post, const HcWScratch& sc,
+                unsigned epoch, const HcW8& q8 = {}) {
   if (q8.fn)
     HcW2Run<kHcWKs, kHcW8Pf, true, kHcW2Gt8, 0>(fn, M, up, w1, H, R, x, post, sc, epoch, q8);
   else if (fnf && upf && R == 1)
@@ -473,5 +538,6 @@ inline void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half*
   else
     HcW2Run<kHcWKs, kHcW2Pf, false, kHcW2GtR16, 0>(fn, M, up, w1, H, R, x, post, sc, epoch, {});
 }
+#endif
 
 }  // namespace crucible

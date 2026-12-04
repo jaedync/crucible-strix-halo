@@ -48,22 +48,23 @@ inline bool CacheAllocationFits(size_t free, size_t needed, size_t reserve) {
   return free > reserve && needed <= free - reserve;
 }
 // mtp_rows: the positions of the MTP cache.
-inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp, int mtp_rows) {
+inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp, int mtp_rows, int extra_qsa = 0) {
   if (mtp_rows < 1 || mtp_rows > context) throw std::invalid_argument("MTP cache rows are out of range");
   const auto bytes = QsaCacheBytes(context, compact), own = QsaCacheBytes(mtp_rows, compact);
-  return 12ull * (bytes[0] + bytes[1] + bytes[2] + bytes[3]) +
+  return (size_t(kLayers / kQsaPeriod) + size_t(extra_qsa > 0 ? extra_qsa : 0)) *
+             (bytes[0] + bytes[1] + bytes[2] + bytes[3]) +
          (compact && !mtp ? 0 : own[0] + own[1] + own[2] + own[3]);
 }
 inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp) {
-  return QsaSequenceCacheBytes(context, compact, mtp, context);
+  return QsaSequenceCacheBytes(context, compact, mtp, context, 0);
 }
 // Serve admission charges the lazy MTP cache. A speculative request promotes it later;
 // a promotion that fails after admission would make that request depend on server load.
-inline size_t ServeQsaCacheBytes(int context, bool compact, int mtp_rows) {
-  return QsaSequenceCacheBytes(context, compact, true, mtp_rows);
+inline size_t ServeQsaCacheBytes(int context, bool compact, int mtp_rows, int extra_qsa = 0) {
+  return QsaSequenceCacheBytes(context, compact, true, mtp_rows, extra_qsa);
 }
 inline size_t ServeQsaCacheBytes(int context, bool compact) {
-  return ServeQsaCacheBytes(context, compact, context);
+  return ServeQsaCacheBytes(context, compact, context, 0);
 }
 // Full storage always holds its MTP cache; a compact slot may not have one yet.
 inline size_t MissingMtpCacheBytes(int mtp_rows, bool compact, bool has_mtp) {

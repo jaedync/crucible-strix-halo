@@ -20,6 +20,19 @@ struct QsaUnion {
   int* count;  // [tiles]
 };
 
+inline size_t QsaUnionListInts(int rows) {
+  return (size_t)((rows + kUnionRows - 1) / kUnionRows) * kUnionCap;
+}
+
+#if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
+void LaunchQsaPrefillUnionCb(QsaPrefill a, QsaUnion u, void (*mark)(void*, const char*), void* ctx,
+                             hipStream_t stream = nullptr, int skip = 0);
+template <class Mark>
+inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream_t stream = nullptr, int skip = 0) {
+  auto cb = [](void* p, const char* name) { (*static_cast<Mark*>(p))(name); };
+  LaunchQsaPrefillUnionCb(a, u, cb, &mark, stream, skip);
+}
+#else
 // mask[b] bit t: row t of the tile attends block b. Dense rows see blocks
 // 0..p/4; sparse rows see their selected blocks and blocks nb..p/4 (the tail).
 __global__ void __launch_bounds__(256) QsaUnionBuildKernel(QsaArgs a, QsaUnion u) {
@@ -73,10 +86,21 @@ __global__ void __launch_bounds__(256) QsaUnionBuildKernel(QsaArgs a, QsaUnion u
 // the online softmax, then each wave applies P (hi/lo) to 32 of the 256 value
 // dimensions with V transposed through LDS.
 // LO adds the low halves of q and P (QsaPrefill::q_lo).
+constexpr int kUnionM = kUnionRows * kQsaGqa;  // 48 (Flash-Next) or 32 (Qwen4)
+constexpr int kUnionMTiles = kUnionM / 16;     // 3 (Flash-Next) or 2 (Qwen4)
+static_assert(kUnionM % 16 == 0 && (kUnionMTiles == 2 || kUnionMTiles == 3));
+__device__ __forceinline__ int QsaUnionTileMask(int mt) {
+  const int r0 = (mt * 16) / kQsaGqa;
+  const int r1 = (mt * 16 + 15) / kQsaGqa;
+  int mask = 0;
+  for (int r = r0; r <= r1; ++r) mask |= 1 << r;
+  return mask;
+}
+
 template <bool LO = true>
 __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnion u) {
-  __shared__ float score[48][kUnionKeys], maxima[48], sums[48], scale[48];
-  __shared__ __attribute__((aligned(16))) _Float16 phi[48][kUnionPad], plo[LO ? 48 : 1][kUnionPad];
+  __shared__ float score[kUnionM][kUnionKeys], maxima[kUnionM], sums[kUnionM], scale[kUnionM];
+  __shared__ __attribute__((aligned(16))) _Float16 phi[kUnionM][kUnionPad], plo[LO ? kUnionM : 1][kUnionPad];
   __shared__ __attribute__((aligned(16))) _Float16 vt[256][kUnionPad];
   __shared__ int keypos[kUnionKeys], keymask[kUnionKeys], stepmask;
   const QsaArgs q = a.input;
@@ -85,21 +109,17 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
   const int rows = min(kUnionRows, q.R - r0);
   const int n = u.count[tile] * 4;
   const int* list = u.list + (size_t)tile * kUnionCap;
-  if (t < 48) { maxima[t] = -INFINITY; sums[t] = 0.f; }
-  F8 out[3][2] = {};
-  // QK operand rows for waves 0..5: M tile mt = wave / 2, key tile nt = wave % 2.
+  if (t < kUnionM) { maxima[t] = -INFINITY; sums[t] = 0.f; }
+  F8 out[kUnionMTiles][2] = {};
   const int mt = wave >> 1, nt = wave & 1;
-  const int qm = mt * 16 + (lane & 15), qrow = qm / 12, qhead = qm % 12;
+  const int qm = min(mt, kUnionMTiles - 1) * 16 + (lane & 15), qrow = qm / kQsaGqa, qhead = qm % kQsaGqa;
   const bool qvalid = qrow < rows;
-  const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * 24 + g * 12 + qhead) * 256;
+  const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * kQHeads + g * kQsaGqa + qhead) * 256;
   for (int start = 0; start < n; start += kUnionKeys) {
     __syncthreads();
     if (t < kUnionKeys) {
       const int idx = start + t;
       const int e = idx < n ? list[idx >> 2] : 0;
-      // Keys past the last row of this call are never visible. Marking them
-      // absent keeps the K/V loads inside the cache (ctx need not be a
-      // multiple of 4) and off uninitialized rows, whose V could be non-finite.
       const int pos = (e & 0xffffff) * 4 + (idx & 3);
       keypos[t] = idx < n && pos < q.pos0 + q.R ? pos : -1;
       int km = idx < n ? (e >> 24) & 0xff : 0;
@@ -109,14 +129,7 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
       if (t == 0) stepmask = km;
     }
     __syncthreads();
-    // M tile mt holds query rows m = 16 mt .. 16 mt + 15, i.e. tile rows
-    // {0,1}, {1,2}, {2,3}. A tile with no row in this step's masks has no
-    // visible key: its scores are -inf, its softmax state is unchanged
-    // (scale 1, sum + 0) and its P V update is skipped.
     const int sm = stepmask;
-    const bool live0 = sm & 3, live1 = sm & 6, live2 = sm & 12;
-    // V^T: 32 keys x 256 dims, 16-byte loads, transposed into LDS. Lanes of a
-    // wave take different keys, so their 2-byte stores hit different banks.
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int part = t + i * 256, key = part & 31, d0 = (part >> 5) * 8;
@@ -127,10 +140,10 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
 #pragma unroll
       for (int k = 0; k < 8; ++k) vt[d0 + k][key] = h[k];
     }
-    if (wave < 6 && !(mt == 0 ? live0 : mt == 1 ? live1 : live2)) {
+    if (wave < 2 * kUnionMTiles && !(sm & QsaUnionTileMask(mt))) {
 #pragma unroll
       for (int z = 0; z < 8; ++z) score[mt * 16 + FragmentRow(z)][nt * 16 + (lane & 15)] = -INFINITY;
-    } else if (wave < 6) {
+    } else if (wave < 2 * kUnionMTiles) {
       const int key = nt * 16 + (lane & 15), pos = keypos[key];
       const __half* kp = q.c.k + ((size_t)max(pos, 0) * 2 + g) * 256;
       F8 high = {}, low = {};
@@ -148,15 +161,14 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
       if constexpr (LO) dots = high + low * (1.f / kResidualScale);
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
-        const int m = mt * 16 + FragmentRow(z), row = m / 12;
+        const int m = mt * 16 + FragmentRow(z), row = m / kQsaGqa;
         const bool visible = pos >= 0 && row < rows && (keymask[key] >> row & 1)
             && pos <= q.pos0 + r0 + row;
         score[m][key] = visible ? dots[z] * .0625f : -INFINITY;
       }
     }
     __syncthreads();
-    // Online softmax: four threads per query row, eight keys each.
-    if (t < 192 && ((t >> 6) == 0 ? live0 : (t >> 6) == 1 ? live1 : live2)) {
+    if (t < 4 * kUnionM && (sm & QsaUnionTileMask(t >> 6))) {
       const int m = t >> 2, part = t & 3;
       float maximum = -INFINITY;
 #pragma unroll
@@ -164,7 +176,6 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
       maximum = fmaxf(maximum, __shfl_xor(maximum, 1));
       maximum = fmaxf(maximum, __shfl_xor(maximum, 2));
       const float old_max = maxima[m], new_max = fmaxf(old_max, maximum);
-      // A row with no visible key yet keeps zero weights.
       const float base = new_max == -INFINITY ? 0.f : new_max;
       float sum = 0.f;
 #pragma unroll
@@ -184,10 +195,9 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
       }
     }
     __syncthreads();
-    // P V: wave owns value dims [32 wave, 32 wave + 32) for all 48 query rows.
 #pragma unroll
-    for (int m3 = 0; m3 < 3; ++m3) {
-      if (!(m3 == 0 ? live0 : m3 == 1 ? live1 : live2)) continue;
+    for (int m3 = 0; m3 < kUnionMTiles; ++m3) {
+      if (!(sm & QsaUnionTileMask(m3))) continue;
       F8 high[2] = {}, low[2] = {};
 #pragma unroll
       for (int k = 0; k < kUnionKeys; k += 16) {
@@ -212,23 +222,22 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
     }
   }
 #pragma unroll
-  for (int m3 = 0; m3 < 3; ++m3)
+  for (int m3 = 0; m3 < kUnionMTiles; ++m3)
 #pragma unroll
     for (int d2 = 0; d2 < 2; ++d2)
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
-        const int m = m3 * 16 + FragmentRow(z), row = m / 12, head = m % 12;
+        const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, head = m % kQsaGqa;
         const int d = wave * 32 + d2 * 16 + (lane & 15);
         if (row < rows)
-          a.context[((size_t)(r0 + row) * 24 + g * 12 + head) * 256 + d] = out[m3][d2][z] / sums[m];
+          a.context[((size_t)(r0 + row) * kQHeads + g * kQsaGqa + head) * 256 + d] = out[m3][d2][z] / sums[m];
       }
 }
 
-constexpr int kUnionScoreBytes = 48 * kUnionKeys * 4, kUnionPhiBytes = 48 * kUnionPad * 2;
+constexpr int kUnionScoreBytes = kUnionM * kUnionKeys * 4, kUnionPhiBytes = kUnionM * kUnionPad * 2;
 constexpr int kUnionVtBytes = 256 * kUnionPad * 2;
 constexpr int kUnionLoopBytes = kUnionScoreBytes + kUnionPhiBytes + kUnionVtBytes;
-// The fp16 gate outputs of 48 query rows reuse the dead loop buffers.
-static_assert(48 * 256 * 2 <= kUnionLoopBytes);
+static_assert(kUnionM * 256 * 2 <= kUnionLoopBytes);
 
 // Default no-lo union flash (half-q). Waves 0..2 hold q chunks 0..7 of M tile `wave` in
 // VGPRs Waves 0..2 hold q chunks 0..7 of M tile `wave` in
@@ -252,7 +261,7 @@ template <bool Gate = true>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) QSA_UNION_CU_MODE
 QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
   __shared__ __attribute__((aligned(16))) unsigned char smem[kUnionLoopBytes];
-  __shared__ float maxima[48], sums[48], scale[48];
+  __shared__ float maxima[kUnionM], sums[kUnionM], scale[kUnionM];
   __shared__ int keypos[kUnionKeys], keymask[kUnionKeys], stepmask;
   auto score = reinterpret_cast<float(*)[kUnionKeys]>(smem);
   auto phi = reinterpret_cast<_Float16(*)[kUnionPad]>(smem + kUnionScoreBytes);
@@ -263,20 +272,17 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
   const int rows = min(kUnionRows, q.R - r0);
   const int n = u.count[tile] * 4;
   const int* list = u.list + (size_t)tile * kUnionCap;
-  if (t < 48) { maxima[t] = -INFINITY; sums[t] = 0.f; }
-  F8 out[3][2] = {};
-  const bool first = wave < 3, second = wave >= 3 && wave < 6;
-  const int mt = first ? wave : second ? wave - 3 : 0, c0 = second ? 8 : 0;
-  const int qm = mt * 16 + (lane & 15), qrow = qm / 12, qhead = qm % 12;
-  // Rows past the tile load a clamped row. Their scores are never visible.
-  const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * 24 + g * 12 + qhead) * 256 + c0 * 16;
-  // Tile row of each fragment element, 4 bits per z. Rebuilt from an opaque
-  // copy each step so the compiler does not hoist eight live row values.
+  if (t < kUnionM) { maxima[t] = -INFINITY; sums[t] = 0.f; }
+  F8 out[kUnionMTiles][2] = {};
+  const bool first = wave < kUnionMTiles, second = wave >= kUnionMTiles && wave < 2 * kUnionMTiles;
+  const int mt = first ? wave : second ? wave - kUnionMTiles : 0, c0 = second ? 8 : 0;
+  const int qm = mt * 16 + (lane & 15), qrow = qm / kQsaGqa, qhead = qm % kQsaGqa;
+  const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * kQHeads + g * kQsaGqa + qhead) * 256 + c0 * 16;
   unsigned rowpack = 0;
 #pragma unroll
-  for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / 12) << (4 * z);
+  for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / kQsaGqa) << (4 * z);
   H16 qf[8];
-  if (wave < 6) {
+  if (wave < 2 * kUnionMTiles) {
 #pragma unroll
     for (int c = 0; c < 8; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
   }
@@ -295,16 +301,10 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
     }
     __syncthreads();
     const int sm = stepmask;
-    const bool live0 = sm & 3, live1 = sm & 6, live2 = sm & 12;
-    const bool live = mt == 0 ? live0 : mt == 1 ? live1 : live2;
+    const bool live = (sm & QsaUnionTileMask(mt)) != 0;
     const int pos0 = keypos[lane & 15], pos1 = keypos[16 + (lane & 15)];
     if (first) {
       if (live) {
-        // The chains of both key tiles run interleaved, each in the order
-        // c = 0..7. Fragments c + 1 load before the WMMAs of c, so the loads
-        // of one chain overlap the other chain's WMMA.
-        // Absent keys read position 0. Each key feeds only its own score
-        // column, which the visibility test sets to -inf.
         const __half* kp0 = q.c.k + ((size_t)max(pos0, 0) * 2 + g) * 256;
         const __half* kp1 = q.c.k + ((size_t)max(pos1, 0) * 2 + g) * 256;
         F8 high[2] = {};
@@ -314,7 +314,6 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
           high[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], b0, high[0]);
           high[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], b1, high[1]);
           if (c < 7) { b0 = HalfFragment(kp0 + (c + 1) * 16); b1 = HalfFragment(kp1 + (c + 1) * 16); }
-          // More loads in flight spill VGPRs (191 of 192 used).
           __builtin_amdgcn_sched_barrier(0);
         }
 #pragma unroll
@@ -323,8 +322,9 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
           for (int z = 0; z < 8; ++z) score[mt * 16 + FragmentRow(z)][nt * 16 + (lane & 15)] = high[nt][z];
       }
     } else {
-      // V^T: 32 keys x 256 dims in 1024 16-byte parts over 160 threads.
-      for (int part = t - 96; part < 1024; part += 160) {
+      constexpr int kVtStart = 32 * kUnionMTiles;
+      constexpr int kVtStride = 256 - kVtStart;
+      for (int part = t - kVtStart; part < 1024; part += kVtStride) {
         const int key = part & 31, v0 = (part >> 5) * 8;
         const int pos = keypos[key];
         uint4 raw = {};
@@ -365,7 +365,7 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
       }
     }
     __syncthreads();
-    if (t < 192 && ((t >> 6) == 0 ? live0 : (t >> 6) == 1 ? live1 : live2)) {
+    if (t < 4 * kUnionM && (sm & QsaUnionTileMask(t >> 6))) {
       const int m = t >> 2, part = t & 3;
       float maximum = -INFINITY;
 #pragma unroll
@@ -391,8 +391,8 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
     }
     __syncthreads();
 #pragma unroll
-    for (int m3 = 0; m3 < 3; ++m3) {
-      if (!(m3 == 0 ? live0 : m3 == 1 ? live1 : live2)) continue;
+    for (int m3 = 0; m3 < kUnionMTiles; ++m3) {
+      if (!(sm & QsaUnionTileMask(m3))) continue;
       F8 high[2] = {};
 #pragma unroll
       for (int k = 0; k < kUnionKeys; k += 16) {
@@ -412,42 +412,49 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
   }
   if constexpr (!Gate) {
 #pragma unroll
-    for (int m3 = 0; m3 < 3; ++m3)
+    for (int m3 = 0; m3 < kUnionMTiles; ++m3)
 #pragma unroll
       for (int d2 = 0; d2 < 2; ++d2)
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
-          const int m = m3 * 16 + FragmentRow(z), row = m / 12, head = m % 12;
+          const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, head = m % kQsaGqa;
           const int d = wave * 32 + d2 * 16 + (lane & 15);
           if (row < rows)
-            a.context[((size_t)(r0 + row) * 24 + g * 12 + head) * 256 + d] = out[m3][d2][z] / sums[m];
+            a.context[((size_t)(r0 + row) * kQHeads + g * kQsaGqa + head) * 256 + d] = out[m3][d2][z] / sums[m];
         }
     return;
   }
-  // QsaPrefillGateKernel, element by element, on the context values that it
-  // would read back: x = context * sigmoid(gate), then RoundH(RoundH(x) * suh_o),
-  // which fp16 holds exactly. The fp16 rows reuse the dead loop buffers.
   auto gated = reinterpret_cast<_Float16(*)[256]>(smem);
   __syncthreads();
 #pragma unroll
-  for (int m3 = 0; m3 < 3; ++m3)
+  for (int m3 = 0; m3 < kUnionMTiles; ++m3)
 #pragma unroll
     for (int d2 = 0; d2 < 2; ++d2)
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
-        const int m = m3 * 16 + FragmentRow(z), row = m / 12, h = g * 12 + m % 12;
+        const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
         const int d = wave * 32 + d2 * 16 + (lane & 15);
         if (row < rows) {
           const float context = out[m3][d2][z] / sums[m];
-          const float gate = Sigmoid(q.q[((size_t)(r0 + row) * 24 + h) * 512 + 256 + d]);
+          const float gate = Sigmoid(q.q[((size_t)(r0 + row) * kQHeads + h) * 512 + 256 + d]);
           const float x = context * gate;
+#ifdef QWEN4_MODEL_TARGET
+          if (!q.suh_o) {
+            q.xh_o[OutProjIndex(r0 + row, h * 256 + d, q.pack_rows, q.pack_off)] = __float2half(x);
+          } else {
+            gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+          }
+#else
           gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+#endif
         }
       }
+#ifdef QWEN4_MODEL_TARGET
+  if (!q.suh_o) return;
+#endif
   __syncthreads();
-  // Wht128 over each 128-dim half, with the gate kernel's lane mapping.
-  for (int job = wave; job < 96; job += 8) {
-    const int m = job >> 1, half = job & 1, row = m / 12, h = g * 12 + m % 12;
+  for (int job = wave; job < 2 * kUnionM; job += 8) {
+    const int m = job >> 1, half = job & 1, row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
     if (row >= rows) continue;
     float v[4];
 #pragma unroll
@@ -519,7 +526,7 @@ template <bool Gate = true, int Mut = 0, int Map = 1>
 __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnion u) {
   __shared__ __attribute__((aligned(16))) unsigned char smem[kStageLoopBytes];
   __shared__ int slist[kUnionCap];
-  __shared__ float maxima[48], sums[48], scale[48];
+  __shared__ float maxima[kUnionM], sums[kUnionM], scale[kUnionM];
   // Key positions and masks of steps s .. s + 2 live at once (slot s & 3).
   __shared__ int keypos[4][kUnionKeys], keymask[4][kUnionKeys], stepmask[4];
   auto score = reinterpret_cast<float(*)[kUnionKeys]>(smem);
@@ -533,16 +540,14 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
   const int n = u.count[tile] * 4, steps = (n + kUnionKeys - 1) / kUnionKeys, end = q.pos0 + q.R;
   const int* list = u.list + (size_t)tile * kUnionCap;
   for (int i = t; i < n / 4; i += 256) slist[i] = list[i];
-  if (t < 48) { maxima[t] = -INFINITY; sums[t] = 0.f; }
-  F8 out[3][2] = {};
-  // P V of step s for this wave's 32 value dims (QsaUnionHalfQKernel's code).
+  if (t < kUnionM) { maxima[t] = -INFINITY; sums[t] = 0.f; }
+  F8 out[kUnionMTiles][2] = {};
   auto pv = [&](int s) {
     if constexpr (Mut == 4) return;
     const int sm = stepmask[s & 3];
-    const bool live0 = sm & 3, live1 = sm & 6, live2 = sm & 12;
 #pragma unroll
-    for (int m3 = 0; m3 < 3; ++m3) {
-      if (!(m3 == 0 ? live0 : m3 == 1 ? live1 : live2)) continue;
+    for (int m3 = 0; m3 < kUnionMTiles; ++m3) {
+      if (!(sm & QsaUnionTileMask(m3))) continue;
       F8 high[2] = {};
 #pragma unroll
       for (int kk = 0; kk < kUnionKeys; kk += 16) {
@@ -623,25 +628,25 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       StageBarrier();
     }
   } else {
-    const int mt = wave >> 1, nt = wave & 1;
-    const int qm = mt * 16 + (lane & 15), qrow = qm / 12, qhead = qm % 12;
-    // Rows past the tile load a clamped row. Their scores are never visible.
-    const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * 24 + g * 12 + qhead) * 256;
+    const bool active_qk = wave < 2 * kUnionMTiles;
+    const int mt = min(wave >> 1, kUnionMTiles - 1), nt = wave & 1;
+    const int qm = mt * 16 + (lane & 15), qrow = qm / kQsaGqa, qhead = qm % kQsaGqa;
+    const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * kQHeads + g * kQsaGqa + qhead) * 256;
     H16 qf[16];
+    if (active_qk) {
 #pragma unroll
-    for (int c = 0; c < 16; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
+      for (int c = 0; c < 16; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
+    }
     unsigned rowpack = 0;
 #pragma unroll
-    for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / 12) << (4 * z);
+    for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / kQsaGqa) << (4 * z);
     StageBarrier();  // slist
     StageBarrier();
     for (int s = 0; s < steps; ++s) {
       const int slot = s & 3, sm = stepmask[slot];
-      const bool live0 = sm & 3, live1 = sm & 6, live2 = sm & 12;
-      if (Mut != 4 && (mt == 0 ? live0 : mt == 1 ? live1 : live2)) {
+      if (active_qk && Mut != 4 && (sm & QsaUnionTileMask(mt))) {
         const int key = nt * 16 + (lane & 15);
         const _Float16* kp = kst[key];
-        // K chunk c + 4 loads into the slot of chunk c after its WMMA: four chunks in flight from LDS.
         H16 kb[4];
 #pragma unroll
         for (int c = 0; c < 4; ++c) kb[c] = *reinterpret_cast<const H16*>(kp + c * 16);
@@ -659,14 +664,12 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
           const int m = mt * 16 + FragmentRow(z), row = rz >> (4 * z) & 15;
-          // QsaUnionHalfQKernel's test, without the short-circuit branches.
           const bool visible = (pos >= 0) & (row < rows) & ((km >> row & 1) != 0) & (pos <= q.pos0 + r0 + row);
           score[m][key] = visible ? high[z] * .0625f : -INFINITY;
         }
       }
       StageBarrier();
-      // Online softmax (QsaUnionHalfQKernel's code): four threads per query row, eight keys each.
-      if (Mut != 4 && ((t >> 6) == 0 ? live0 : (t >> 6) == 1 ? live1 : live2)) {
+      if (Mut != 4 && t < 4 * kUnionM && (sm & QsaUnionTileMask(t >> 6))) {
         const int m = t >> 2, part = t & 3;
         float maximum = -INFINITY;
 #pragma unroll
@@ -697,38 +700,48 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
   }
   if constexpr (!Gate) {
 #pragma unroll
-    for (int m3 = 0; m3 < 3; ++m3)
+    for (int m3 = 0; m3 < kUnionMTiles; ++m3)
 #pragma unroll
       for (int d2 = 0; d2 < 2; ++d2)
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
-          const int m = m3 * 16 + FragmentRow(z), row = m / 12, head = m % 12;
+          const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, head = m % kQsaGqa;
           const int d = wave * 32 + d2 * 16 + (lane & 15);
           if (row < rows)
-            a.context[((size_t)(r0 + row) * 24 + g * 12 + head) * 256 + d] = out[m3][d2][z] / sums[m];
+            a.context[((size_t)(r0 + row) * kQHeads + g * kQsaGqa + head) * 256 + d] = out[m3][d2][z] / sums[m];
         }
     return;
   }
-  // The fused gate of QsaUnionHalfQKernel<true>, element by element.
   auto gated = reinterpret_cast<_Float16(*)[256]>(smem);
 #pragma unroll
-  for (int m3 = 0; m3 < 3; ++m3)
+  for (int m3 = 0; m3 < kUnionMTiles; ++m3)
 #pragma unroll
     for (int d2 = 0; d2 < 2; ++d2)
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
-        const int m = m3 * 16 + FragmentRow(z), row = m / 12, h = g * 12 + m % 12;
+        const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
         const int d = wave * 32 + d2 * 16 + (lane & 15);
         if (row < rows) {
           const float context = out[m3][d2][z] / sums[m];
-          const float gate = Sigmoid(q.q[((size_t)(r0 + row) * 24 + h) * 512 + 256 + d]);
+          const float gate = Sigmoid(q.q[((size_t)(r0 + row) * kQHeads + h) * 512 + 256 + d]);
           const float x = context * gate;
+#ifdef QWEN4_MODEL_TARGET
+          if (!q.suh_o) {
+            q.xh_o[OutProjIndex(r0 + row, h * 256 + d, q.pack_rows, q.pack_off)] = __float2half(x);
+          } else {
+            gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+          }
+#else
           gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+#endif
         }
       }
+#ifdef QWEN4_MODEL_TARGET
+  if (!q.suh_o) return;
+#endif
   StageBarrier();
-  for (int job = wave; job < 96; job += 8) {
-    const int m = job >> 1, half = job & 1, row = m / 12, h = g * 12 + m % 12;
+  for (int job = wave; job < 2 * kUnionM; job += 8) {
+    const int m = job >> 1, half = job & 1, row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
     if (row >= rows) continue;
     float v[4];
 #pragma unroll
@@ -741,10 +754,6 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
   }
 }
 
-
-inline size_t QsaUnionListInts(int rows) {
-  return (size_t)((rows + kUnionRows - 1) / kUnionRows) * kUnionCap;
-}
 
 // qsa-attn: QsaUnionStageKernel in place of QsaUnionHalfQKernel (same bits). On since its gate of Oct 31
 // (token gates 4.05 and 3.05 pass, exact-extend load 6 of 6, cold prefill +2.62% at 32K and +3.86% at 130K);
@@ -770,7 +779,7 @@ inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream
   const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
   if (a.q_lo) {
     LaunchQsaUnionFlash(a, u, stream);
-    QsaPrefillGateKernel<<<dim3(24, q.R), 256, 0, stream>>>(a);
+    QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
     return;
   }
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
@@ -793,7 +802,7 @@ inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream
   if (!QsaUnionFits(q.pos0, q.R)) return LaunchQsaPrefill(a, mark, stream, skip);
   if (skip < 0 || skip >= q.R || skip % 16) { std::fprintf(stderr, "QSA prefill skip must be a multiple of 16 below R\n"); std::abort(); }
   LaunchQsaPrefillCache(q, stream, true);
-  QsaPrefillQueryKernel<2><<<dim3(12, q.R - skip), 256, 0, stream>>>(a, skip);
+  QsaPrefillQueryKernel<2><<<dim3(kQHeads / 2, q.R - skip), 256, 0, stream>>>(a, skip);
   mark("qsa_prep");
   a.input = QsaOutputRows(q, skip);
   const auto out = a.input;
@@ -805,4 +814,11 @@ inline void LaunchQsaPrefillUnion(QsaPrefill a, QsaUnion u, Mark mark, hipStream
   LaunchQsaUnionFlashGate(a, u, stream);
   mark("qsa_flash");
 }
+#ifdef MODULAR_QSA_TU
+void LaunchQsaPrefillUnionCb(QsaPrefill a, QsaUnion u, void (*mark)(void*, const char*), void* ctx,
+                             hipStream_t stream = nullptr, int skip = 0) {
+  LaunchQsaPrefillUnion(a, u, [mark, ctx](const char* name) { if (mark) mark(ctx, name); }, stream, skip);
+}
+#endif
+#endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 }  // namespace crucible::prefill

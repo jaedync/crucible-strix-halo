@@ -5,7 +5,54 @@
   std::vector<ActiveVerifySpan> verify_spans_;
  public:
   std::vector<int> ForwardVerifySpans(const std::vector<VerifySpan>& spans,const std::string& dump="") {
+    InPrefillScope decode_scope(in_prefill_, false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested verification pass");
+    if (loop_request_ && spans.size() > 1) {
+      bool valid_streams = true;
+      for (const auto& sp : spans)
+        if (sp.stream < 0 || size_t(sp.stream) >= sequences_.size()) { valid_streams = false; break; }
+      if (valid_streams) {
+        const int mode0 = StreamLoop(spans[0].stream);
+        bool mixed = false;
+        for (size_t i = 1; i < spans.size(); ++i)
+          if (StreamLoop(spans[i].stream) != mode0) { mixed = true; break; }
+        if (mixed) {
+          std::vector<SpecPrefix> prefixes;
+          for (const auto& state : sequences_) prefixes.push_back({state->hist.size(), state->capacity, state->retained});
+          size_t total_rows = 0;
+          std::vector<size_t> span_off(spans.size(), 0);
+          for (size_t i = 0; i < spans.size(); ++i) { span_off[i] = total_rows; total_rows += spans[i].tokens.size(); }
+          const int cap = total_rows > size_t(kMaxRows) ? MaxPassRows() : kMaxRows;
+          if (const auto error = SpecSpansError(spans, prefixes, cap, kMaxRows, kVocab); !error.empty())
+            throw std::invalid_argument(error);
+          EnsureLoopMixStaging();
+          std::vector<int> out(total_rows, -1);
+          std::map<int, std::vector<size_t>> groups;
+          for (size_t i = 0; i < spans.size(); ++i) groups[StreamLoop(spans[i].stream)].push_back(i);
+          for (const auto& [mode, idxs] : groups) {
+            std::vector<VerifySpan> sub;
+            sub.reserve(idxs.size());
+            for (size_t idx : idxs) sub.push_back(spans[idx]);
+            const auto sub_out = ForwardVerifySpans(sub, dump);
+            size_t pos = 0;
+            for (size_t idx : idxs) {
+              const size_t n = spans[idx].tokens.size();
+              const size_t dst = span_off[idx];
+              std::copy(sub_out.begin() + pos, sub_out.begin() + pos + n, out.begin() + dst);
+              HIP_OK(hipMemcpyAsync(loop_mix_h_ + dst * kWide, H_ + pos * kWide,
+                                    sizeof(float) * n * kWide, hipMemcpyDeviceToDevice, 0));
+              HIP_OK(hipMemcpyAsync(loop_mix_logits_ + dst * kVocab, logits_ + pos * kVocab,
+                                    sizeof(float) * n * kVocab, hipMemcpyDeviceToDevice, 0));
+              pos += n;
+            }
+          }
+          HIP_OK(hipMemcpyAsync(H_, loop_mix_h_, sizeof(float) * total_rows * kWide, hipMemcpyDeviceToDevice, 0));
+          HIP_OK(hipMemcpyAsync(logits_, loop_mix_logits_, sizeof(float) * total_rows * kVocab, hipMemcpyDeviceToDevice, 0));
+          HIP_OK(hipStreamSynchronize(0));
+          return out;
+        }
+      }
+    }
     std::vector<SpecPrefix> prefixes;
     for (const auto& state:sequences_) prefixes.push_back({state->hist.size(),state->capacity,state->retained});
     // Only a pass above kMaxRows rows asks MaxPassRows (it may build the 16-row plans).
@@ -38,9 +85,11 @@
     Mark("start");
     EmbedKernel<<<dim3(kHidden/256,rows),256>>>(m_.embed,tok_,H_);
     Mark("embed"); Dump(dump,0,rows);
-    RunTrunk([&](int) { Ple(rows,0); Mark("ple"); },
-             [&](int layer) { Block(layer,m_.L[layer],P.L[layer],rows,0,0,1); },
-             [&](int layer) { Dump(dump,layer+1,rows); });
+    LoopPassScope loop_scope(loop_active_passes_, loop_pass_, spans.empty() ? 0 : StreamLoop(spans[0].stream));
+    RunActiveTrunk(rows, H_, kWide,
+                   [&](int) { Ple(rows,0); Mark("ple"); },
+                   [&](int layer) { Block(layer,m_.L[layer],P.L[layer],rows,0,0,1); },
+                   [&](int layer) { Dump(dump,layer+1,rows); });
     return Head(m_.final_hc,P,rows);
   }
   // One MTP pass over several requests' rows (grouped drafting). Each span is Mtp(stacks, tokens, R, mpos, score)
@@ -51,6 +100,7 @@
   // The greedy chain's prior for a draft not yet computed (CRUCIBLE_DRAFT_CHAIN stop=NN; default kDraftNextPrior).
   float DraftPrior() const { return draft_chain_.Prior(kDraftNextPrior); }
   std::vector<DraftChoice> MtpSpans(const std::vector<MtpSpan>& spans) {
+    InPrefillScope decode_scope(in_prefill_, false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested MTP pass");
     int rows=0;
     for (const auto& span:spans) {
@@ -165,11 +215,15 @@
         const auto& span=verify_spans_[i];
         args.rows[i]=GdnRow(li,L,G,span.rows,span.pos,span.replay,span.commit,*sequences_[span.stream],span.row);
       }
-      const dim3 grid(48,unsigned(verify_spans_.size()));
+      const dim3 grid(kGdnHeads,unsigned(verify_spans_.size()));
       const auto& last=verify_spans_.back();
-      if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,G.state_cache);
-      else if (GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,G.state_cache);
-      else if (G.state_cache==6) GdnKernel<4,true><<<grid,256>>>(args);
+      if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,G.state_cache,0,gdn_state_bf16_);
+      else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,G.state_cache,0,gdn_state_bf16_);
+      else if (gdn_state_bf16_) {
+        if (G.state_cache==6) GdnKernel<4,true,PackedStateArgs<GdnArgs,kMaxRows>,uint16_t><<<grid,256>>>(args);
+        else if (G.state_cache==4) GdnKernel<4,false,PackedStateArgs<GdnArgs,kMaxRows>,uint16_t><<<grid,256>>>(args);
+        else GdnKernel<0,false,PackedStateArgs<GdnArgs,kMaxRows>,uint16_t><<<grid,256>>>(args);
+      } else if (G.state_cache==6) GdnKernel<4,true><<<grid,256>>>(args);
       else if (G.state_cache==4) GdnKernel<4><<<grid,256>>>(args);
       else GdnKernel<0><<<grid,256>>>(args);
       return;
@@ -239,23 +293,23 @@
       if (nb>kSelBlocks) blocks=std::max(blocks,nb);
       // The same path as LaunchQsaTop for this span alone.
       if (nb>kSelBlocks && nb<=kQsaCandidates) pass.rows[npass++]=a;
-      else if (nb>kQsaCandidates && nb<=kQsaTopMaxBlocks) scratch_top.push_back(a);
+      else if (nb>kQsaCandidates) scratch_top.push_back(a);
       else top.rows[ntop++]=a;
     }
-    QsaPrepKernel<<<dim3(33,rows,spans),256>>>(p);
+    QsaPrepKernel<<<dim3(kQsaPrepUnits,rows,spans),256>>>(p);
     QsaPoolKernel<<<dim3(1,1,spans),256>>>(p);
     if (blocks) QsaScoreKernel<<<dim3((blocks+255)/256,rows,spans),256>>>(p);
     if (ntop) QsaTopKernel<<<dim3(rows,1,ntop),1024>>>(top);
     if (npass) QsaTopPassKernel<0><<<dim3(rows,1,npass),1024>>>(pass,nullptr,nullptr);
     for (const auto& a:scratch_top) LaunchQsaTop(a,qsa_scratch_);
-    QsaGqaSplitKernel<<<dim3(2,rows,kQsaSplits*spans),384>>>(p,qsa_scratch_);
-    QsaMergeKernel<<<dim3(24,rows,spans),256>>>(p,qsa_scratch_);
+    QsaGqaSplitKernel<<<dim3(kKvHeads,rows,kQsaSplits*spans),kQsaGqa*32>>>(p,qsa_scratch_);
+    QsaMergeKernel<<<dim3(kQHeads,rows,spans),256>>>(p,qsa_scratch_);
     if (!warming_) for (unsigned i=0;i<spans;++i) CaptureQsa(p.rows[i],li);
   }
   void VerificationPle(float* H,int ldh) {
     if (H!=H_ || ldh!=kWide) throw std::logic_error("verification requires native stack layout");
     for (const auto& span:verify_spans_) {
-      PleArgs args{kv_+size_t(span.row)*12800,m_.ple.nk1,m_.ple.nq1,m_.ple.nc1,m_.ple.conv,
+      PleArgs args{kv_+size_t(span.row)*kPleKvWidth,m_.ple.nk1,m_.ple.nq1,m_.ple.nc1,m_.ple.conv,
         sequences_[span.stream]->ple_ring,H_+size_t(span.row)*kWide,span.pos,span.rows};
       if (span.rows>kMaxRows) {
         // A lone span past kMaxRows rows (CRUCIBLE_SPEC_SPAN): rows 8.. wait in the side buffer until Truncate.

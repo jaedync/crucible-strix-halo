@@ -99,7 +99,7 @@ template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void Prefil
 // waves per WGP instead of 3, and the 4.05 bench lost 44-58 ms per 4,096 rows.
 template<int RM,int KMAX=5,int MUT=0> __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
 PrefillMoePairKernel(PrefillMoe a, int lead) {
-  constexpr int per=10/kMoeNb;  // pairs per unit
+  constexpr int per=kMoeGuGroups/kMoeNb;  // pairs per unit
   __shared__ __attribute__((aligned(16))) uint32_t lds[kPairTileWords];
   __shared__ int claim;
   const int t=threadIdx.x, side=__builtin_amdgcn_readfirstlane(t>>7), T=a.tile_rows;
@@ -142,6 +142,13 @@ PrefillMoePairKernel(PrefillMoe a, int lead) {
 }
 // Shapes of the paired path: packed RM 2, 4 and 6 (the engine's MoE shapes).
 inline bool PrefillMoePairShape(PrefillGemmShape g) { return g.packed && (g.rm==6 || g.rm==4 || g.rm==2); }
+#if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_MOE_PAIR_TU)
+void LaunchPrefillMoePairModular(int rm, const PrefillMoe& a, bool k6);
+template<int MUT=0> inline void LaunchPrefillMoePair(int rm, const PrefillMoe& a, bool k6) {
+  static_assert(MUT == 0, "modular build exports MUT=0 only");
+  LaunchPrefillMoePairModular(rm, a, k6);
+}
+#else
 // 1,024 x 256 threads: the FX grid's thread count.
 template<int MUT=0> inline void LaunchPrefillMoePair(int rm, const PrefillMoe& a, bool k6) {
   if (rm!=6 && rm!=4 && rm!=2) { std::fprintf(stderr,"M1 pair path supports RM 2, 4 and 6\n"); std::abort(); }
@@ -155,4 +162,10 @@ template<int MUT=0> inline void LaunchPrefillMoePair(int rm, const PrefillMoe& a
     else PrefillMoePairKernel<2,5,MUT><<<1024,256>>>(a,kFxLead);
   }
 }
+#ifdef MODULAR_PREFILL_MOE_PAIR_TU
+void LaunchPrefillMoePairModular(int rm, const PrefillMoe& a, bool k6) {
+  LaunchPrefillMoePair<0>(rm, a, k6);
+}
+#endif
+#endif  // MODULAR_BUILD && !MODULAR_PREFILL_MOE_PAIR_TU
 }  // namespace crucible

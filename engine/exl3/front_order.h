@@ -6,20 +6,30 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <hip/hip_runtime.h>
 
 #include "decode_split.h"  // kFrontCols, kFrontTiles, FrontFitsShape
+
+#if defined(__HIPCC__) || defined(__HIP__)
+#include <hip/hip_runtime.h>
+#endif
 
 namespace crucible {
 
 // Tile index of column block b, row tile a, for A row tiles, B column blocks, split S.
-__host__ __device__ inline size_t FrontTile(int b, int a, int A, int B, int S) {
+#if defined(__HIPCC__) || defined(__HIP__)
+__host__ __device__
+#endif
+inline size_t FrontTile(int b, int a, int A, int B, int S) {
   const int span = A / S, items = S * (B / kFrontCols), s = a / span, a2 = a % span;
   return ((size_t)(a2 / kFrontTiles) * items + (size_t)s * (B / kFrontCols) + b / kFrontCols) *
              (kFrontCols * kFrontTiles) +
          (b % kFrontCols) * kFrontTiles + a2 % kFrontTiles;
 }
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_EXL3_TU)
+void LaunchFrontColumns(const uint32_t* src, uint32_t* dst, int A, int B, int T, int S, int g);
+void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T);
+#else
 // Engine-order copy of the 128 columns of block g (column blocks 8g..8g+7).
 __global__ void FrontColumnsKernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
                                    int A, int B, int T, int S, int g) {
@@ -44,5 +54,20 @@ __global__ void EngineToFrontKernel(const uint32_t* __restrict__ src, uint32_t* 
     dst[FrontTile(c, a, A, B, 1) * T + w % T] = src[w];
   }
 }
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchFrontColumns(const uint32_t* src, uint32_t* dst, int A, int B, int T, int S, int g) {
+  FrontColumnsKernel<<<256, 256>>>(src, dst, A, B, T, S, g);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T) {
+  EngineToFrontKernel<<<256, 256>>>(src, dst, A, B, T);
+}
+#endif
 
 }  // namespace crucible

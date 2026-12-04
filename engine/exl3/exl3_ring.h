@@ -263,4 +263,9 @@ __global__ void __launch_bounds__(320) LinRingFlowKernel(const LinJob* __restric
   }
 }
 
+#ifdef MODULAR_BUILD
+void LaunchLinRingFlowModular(bool wide, bool front, int grid, size_t lds2, const LinJob* jobs, const GemvItem* items,
+                              int nitems, int words, bool in, bool out);
+#endif
+
 }  // namespace crucible

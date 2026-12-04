@@ -38,14 +38,23 @@ BLOCK = 16  # reference rows held in memory at once: 16 * vocab * 8 bytes, about
 def row_kl(p_row, q_ids, q_logp, floor=REST_FLOOR):
     """The 21-bucket KL of one position: P from a reference log-probability row, Q from the engine's top 20.
 
-    p_row: the reference log-softmax row (float32 or float64). q_ids: the engine's token ids, best first.
+    p_row: the reference log-probability row (float32 or float64). q_ids: the engine's token ids, best first.
     q_logp: the engine's log-probabilities for those ids, same order.
+    Enforces MASS_TOLERANCE (rejecting unnormalized q_logp) and guarantees a finite non-negative KL.
     """
     q_ids = np.asarray(q_ids, np.int64)
-    p = np.exp(np.asarray(p_row[q_ids], np.float64))
-    q = np.exp(np.asarray(q_logp, np.float64))
+    p_logp = np.asarray(p_row[q_ids], np.float64)
+    q_lp = np.asarray(q_logp, np.float64)
+    if np.any(np.isnan(p_logp)) or np.any(np.isposinf(p_logp)):
+        raise ValueError("reference log-probabilities contain NaN or +inf")
+    if np.any(np.isnan(q_lp)) or np.any(np.isposinf(q_lp)):
+        raise ValueError("engine log-probabilities contain NaN or +inf")
+    p = np.exp(p_logp)
+    q = np.exp(q_lp)
     p_sum = float(p.sum())
     q_mass = float(q.sum())
+    if not math.isfinite(q_mass) or q_mass > 1.0 + MASS_TOLERANCE:
+        raise ValueError(f"top-20 mass {q_mass!r} exceeds 1 + {MASS_TOLERANCE}: unnormalized log-probabilities")
     p_rest, q_rest = 1.0 - p_sum, 1.0 - q_mass
     p_clamped, q_clamped = p_rest <= 0.0, q_rest <= 0.0
     if p_clamped:
@@ -53,9 +62,23 @@ def row_kl(p_row, q_ids, q_logp, floor=REST_FLOOR):
     if q_clamped:
         q_rest = floor
     q_zeros = int(np.count_nonzero(q <= 0.0))
+    # Normalize the 21-bucket vector whenever clamping occurred (rounding within MASS_TOLERANCE) so Gibbs' inequality
+    # holds and KL cannot turn negative from small excess mass.
+    p_eff, p_rest_eff = p, p_rest
+    if p_clamped:
+        p_tot = p_sum + p_rest
+        p_eff, p_rest_eff = p / p_tot, p_rest / p_tot
+    q_eff, q_rest_eff = np.maximum(q, floor), q_rest
+    if q_clamped:
+        q_tot = float(q_eff.sum()) + q_rest
+        q_eff, q_rest_eff = q_eff / q_tot, q_rest / q_tot
     with np.errstate(divide="ignore", invalid="ignore"):
-        terms = np.where(p > 0.0, p * np.log(p / np.maximum(q, floor)), 0.0)
-    kl = float(terms.sum()) + p_rest * math.log(p_rest / q_rest)
+        terms = np.where(p_eff > 0.0, p_eff * np.log(p_eff / q_eff), 0.0)
+    kl = float(terms.sum()) + p_rest_eff * math.log(p_rest_eff / q_rest_eff)
+    if not math.isfinite(kl) or kl < -1e-9:
+        raise ValueError(f"invalid KL {kl!r} (q_mass={q_mass!r})")
+    if kl < 0.0:
+        kl = 0.0
     return dict(kl=kl, q_mass=q_mass, p_rest=p_rest, q_rest=q_rest, p_rest_clamped=p_clamped,
                 q_rest_clamped=q_clamped, q_zeros=q_zeros)
 

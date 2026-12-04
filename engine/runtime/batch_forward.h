@@ -103,7 +103,7 @@
     HIP_OK(hipMemGetInfo(&free, &total));
     // The measured R=1..8 plan sweep adds about 437 MB after engine construction.
     constexpr size_t kPlanReserveBytes = 512ull << 20;
-    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_))) {
+    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()))) {
       std::fprintf(stderr, "not enough device memory for stream state; reduce --streams or --ctx\n");
       std::exit(2);
     }
@@ -134,6 +134,38 @@
 
   std::vector<int> ForwardBatch(const std::vector<int>& tokens, const std::vector<int>& streams,
                                 const std::string& dump = "") {
+    InPrefillScope decode_scope(in_prefill_, false);
+    if (loop_request_ && streams.size() > 1) {
+      CheckBatch(tokens, streams);
+      const int mode0 = StreamLoop(streams[0]);
+      bool mixed = false;
+      for (size_t i = 1; i < streams.size(); ++i)
+        if (StreamLoop(streams[i]) != mode0) { mixed = true; break; }
+      if (mixed) {
+        EnsureLoopMixStaging();
+        std::vector<int> out(tokens.size(), -1);
+        std::map<int, std::vector<size_t>> groups;
+        for (size_t i = 0; i < streams.size(); ++i) groups[StreamLoop(streams[i])].push_back(i);
+        for (const auto& [mode, idxs] : groups) {
+          std::vector<int> sub_t, sub_s;
+          sub_t.reserve(idxs.size()); sub_s.reserve(idxs.size());
+          for (size_t idx : idxs) { sub_t.push_back(tokens[idx]); sub_s.push_back(streams[idx]); }
+          const auto sub_out = ForwardBatch(sub_t, sub_s, dump);
+          for (size_t k = 0; k < idxs.size(); ++k) {
+            const size_t dst = idxs[k];
+            out[dst] = sub_out[k];
+            HIP_OK(hipMemcpyAsync(loop_mix_h_ + dst * kWide, H_ + k * kWide,
+                                  sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
+            HIP_OK(hipMemcpyAsync(loop_mix_logits_ + dst * kVocab, logits_ + k * kVocab,
+                                  sizeof(float) * kVocab, hipMemcpyDeviceToDevice, 0));
+          }
+        }
+        HIP_OK(hipMemcpyAsync(H_, loop_mix_h_, sizeof(float) * tokens.size() * kWide, hipMemcpyDeviceToDevice, 0));
+        HIP_OK(hipMemcpyAsync(logits_, loop_mix_logits_, sizeof(float) * tokens.size() * kVocab, hipMemcpyDeviceToDevice, 0));
+        HIP_OK(hipStreamSynchronize(0));
+        return out;
+      }
+    }
     CheckBatch(tokens, streams);
     for (const int stream : streams) CheckRopeRows(sequences_[stream]->hist.size(), 1, sequences_[stream]->rope_mode);
     SettlePleSide();
@@ -154,9 +186,11 @@
     EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, H_);
     Mark("embed");
     Dump(dump, 0, R);
-    RunTrunk([&](int) { Ple(R, 0); Mark("ple"); },
-             [&](int l) { Block(l, m_.L[l], P.L[l], R, 0, 0, R); },
-             [&](int l) { Dump(dump, l + 1, R); });
+    LoopPassScope loop_scope(loop_active_passes_, loop_pass_, streams.empty() ? 0 : StreamLoop(streams[0]));
+    RunActiveTrunk(R, H_, kWide,
+                   [&](int) { Ple(R, 0); Mark("ple"); },
+                   [&](int l) { Block(l, m_.L[l], P.L[l], R, 0, 0, R); },
+                   [&](int l) { Dump(dump, l + 1, R); });
     auto out = Head(m_.final_hc, P, R);
     batch_streams_.clear();
     return out;
@@ -179,7 +213,7 @@
     std::vector<int> contexts;
     for (int slot = 0; slot < count; ++slot) contexts.push_back(SlotContext(slot, count, short_count, short_ctx));
     for (int slot = 0; slot < count; ++slot) {
-      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_);
+      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
       slots_state += bytes;
       if (slot < int(sequences_.size())) {
         // An existing compact slot may still lack its MTP cache, so it holds less than its whole state.
@@ -221,11 +255,11 @@
       for (int slot = 0; slot < streams; ++slot)
         slot_contexts.push_back(slot < streams - short_count ? context : short_ctx + kMaxRows);
       for (const int slot_context : slot_contexts)
-        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_);
-      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_) -
+        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
+      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()) -
           MissingMtpCacheBytes(SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
       for (size_t slot = 1; slot < slot_contexts.size(); ++slot)
-        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_);
+        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
       charge.new_states_bytes += MissingMtpCacheBytes(
           SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
       charge.new_states_bytes += VisionReserveBytes(slot_contexts);
@@ -272,10 +306,13 @@
 
   GdnArgs GdnRow(int li, const Layer& L, const LayerGroups& G, int R, int pos0,
                  int replay, int commit, SequenceState& state, int row) {
-    return {qkv_ + (size_t)row * kGdnQkvWidth, z_ + (size_t)row * kGdnValueWidth, x_ + (size_t)row * kHidden,
-            L.gdn.ab, L.gdn.conv, L.gdn.A_log, L.gdn.dt_bias, L.gdn.gamma,
-            state.ghist.at(li), state.gstate.at(li), L.gdn.out.suh,
-            G.a_out.jobs[0].xh + (size_t)row * kGdnValueWidth, state.gpend.at(li), pos0, R, replay, commit};
+    const int sli = StateLayer(li);
+    GdnArgs a{qkv_ + (size_t)row * kGdnQkvWidth, z_ + (size_t)row * kGdnValueWidth, x_ + (size_t)row * kHidden,
+              L.gdn.ab, L.gdn.conv, L.gdn.A_log, L.gdn.dt_bias, L.gdn.gamma,
+              state.ghist.at(sli), state.gstate.at(sli), L.gdn.out.suh,
+              G.a_out.jobs[0].xh + (size_t)row * kGdnValueWidth, state.gpend.at(sli), pos0, R, replay, commit};
+    if (loop_ab_delta_active_) a.ab_delta = loop_ab_delta_ + (size_t)row * (2 * kGdnHeads);
+    return a;
   }
 
   void BatchAttentionCore(int li, const Layer& L, const LayerGroups& G, int R) {
@@ -287,7 +324,8 @@
   }
 
   QsaArgs QsaRow(int li, const Layer& L, const LayerGroups& G, int R, int pos0, SequenceState& state, int row) {
-    QsaArgs a = QArgs(L.qsa, state.qc.at(li), G.a_out.jobs[0].xh + (size_t)row * kQsaOutWidth, R, pos0, state);
+    const int sli = StateLayer(li);
+    QsaArgs a = QArgs(L.qsa, state.qc.at(sli), G.a_out.jobs[0].xh + (size_t)row * kQsaOutWidth, R, pos0, state);
     a.q += (size_t)row * kQsaQWidth;
     a.k += (size_t)row * kQsaKvWidth;
     a.v += (size_t)row * kQsaKvWidth;
@@ -309,9 +347,9 @@
       // merges in its own launch (QsaAttnTailKernel).
       const bool tail = R == 1;
       if (tail) {
-        QsaPrepKernel<QsaArgs, 0, true><<<dim3(33, 1), 256>>>(a);
+        QsaPrepKernel<QsaArgs, 0, true><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
       } else {
-        QsaPrepKernel<<<dim3(33, R), 256>>>(a);
+        QsaPrepKernel<<<dim3(kQsaPrepUnits, R), 256>>>(a);
         QsaPoolKernel<<<1, 256>>>(a);
       }
       LaunchQsaRetainRaw(a);
@@ -322,13 +360,14 @@
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 2);
 #endif
-      if (tail) QsaAttnTailKernel<<<dim3(2, 1, kQsaSplits), 384>>>(a, qsa_scratch_, qsa_sync_);
+      if (tail) QsaAttnTailKernel<<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
       else LaunchQsaAttn(a, qsa_scratch_);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 3);
 #endif
       if (!warming_) CaptureQsa(a, li);
     } else {
-      LaunchGdnCore(GdnRow(li, L, G, R, pos0, replay, commit, state, row), G.state_cache, 0, pend_rows_);
+      LaunchGdnCore(GdnRow(li, L, G, R, pos0, replay, commit, state, row), G.state_cache, 0, pend_rows_,
+                    gdn_state_bf16_);
     }
   }

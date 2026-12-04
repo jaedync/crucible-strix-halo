@@ -60,19 +60,19 @@ RUNTIME_KNOBS = (
     'CRUCIBLE_WARMUP','CRUCIBLE_PROFILE','CRUCIBLE_TUNE_ROWS',
     'CRUCIBLE_FUSE','CRUCIBLE_LOOKAHEAD','CRUCIBLE_LOOKAHEAD_MIB',
     'CRUCIBLE_STATE_CACHE','CRUCIBLE_STATIC_CACHE',
-    'CRUCIBLE_DECODE_RING','CRUCIBLE_DRAFT_CHAIN','CRUCIBLE_DRAFT_HEAD','CRUCIBLE_MOE_B128','CRUCIBLE_GDN_VERIFY',
+    'CRUCIBLE_DECODE_RING','CRUCIBLE_DRAFT_CHAIN','CRUCIBLE_DRAFT_HEAD','CRUCIBLE_MOE_B128','CRUCIBLE_GDN_STATE_BF16','CRUCIBLE_GDN_VERIFY',
     'CRUCIBLE_PERSISTENT_GDN',
     'CRUCIBLE_PF_EXACT_SPLIT','CRUCIBLE_PF_HC_FUSED',
     'CRUCIBLE_PF_GDN_MICRO','CRUCIBLE_PF_GDN_EAGER',
-    'CRUCIBLE_PF_QSA_ROWS','CRUCIBLE_PF_MOE_RM',
+    'CRUCIBLE_PF_QSA_ROWS',
     'CRUCIBLE_PF_TILES',
-    'CRUCIBLE_PF_FX_LEAD','CRUCIBLE_PF_PAD_H',
+    'CRUCIBLE_PF_PAD_H',
     'CRUCIBLE_QSA_CAPTURE_AT','CRUCIBLE_QSA_CAPTURE_DIR',
-    'CRUCIBLE_PF_OUT','CRUCIBLE_PF_LAUNCH_ROWS','CRUCIBLE_PF_STAGE_SHARE',
+    'CRUCIBLE_PF_OUT','CRUCIBLE_PF_LAUNCH_ROWS',
     'CRUCIBLE_COMPACT_STATE',
     'CRUCIBLE_QSA_CAPTURE_INDEX_ONLY',
     'CRUCIBLE_HC_WMMA','CRUCIBLE_HC_MIX_HI',
-    'CRUCIBLE_ABLATE','CRUCIBLE_ABLATE_ANY_CHECKPOINT','CRUCIBLE_ABLATE_MODE','CRUCIBLE_PLE_BF16','CRUCIBLE_PLE_FETCH','CRUCIBLE_PLE_HOST','CRUCIBLE_PF_PRUNE','CRUCIBLE_PLE_TRACE',
+    'CRUCIBLE_ABLATE','CRUCIBLE_ABLATE_ANY_CHECKPOINT','CRUCIBLE_ABLATE_MODE','CRUCIBLE_LOOP_ADAPTER','CRUCIBLE_PLE_BF16','CRUCIBLE_PLE_FETCH','CRUCIBLE_PLE_HOST','CRUCIBLE_PF_PRUNE','CRUCIBLE_PLE_TRACE',
 
     'CRUCIBLE_MTP_SIDECAR',
     'CRUCIBLE_EXACT','CRUCIBLE_EXACT_RESUME','CRUCIBLE_TWIN',
@@ -86,6 +86,7 @@ RUNTIME_KNOBS = (
 NUMERICS_SWITCHES = (
     'CRUCIBLE_PF_EXACT_SPLIT', 'CRUCIBLE_PF_HC_FUSED', 'CRUCIBLE_PF_GDN_EAGER', 'CRUCIBLE_PF_GDN_MICRO',
     'CRUCIBLE_PF_QSA_ROWS', 'CRUCIBLE_HC_WMMA', 'CRUCIBLE_HC_MIX_HI', 'CRUCIBLE_PERSISTENT_GDN',
+    'CRUCIBLE_GDN_STATE_BF16',
 )
 
 # Cache keys keep the sidecar and BF16 table paths hashed: they name the user's home.
@@ -113,20 +114,35 @@ def runtime_environment(env):
     return out
 
 
+def _env_enabled(value):
+    """True when an env switch value is truthy under C++ strtol(..., 10) or boolean text ('1', '+1', '01', ' 1', 'true')."""
+    if value is None:
+        return False
+    s = value.strip().lower()
+    if not s or s in ('false', 'no', 'off'):
+        return False
+    if s in ('true', 'yes', 'on'):
+        return True
+    try:
+        return int(s, 10) != 0
+    except ValueError:
+        return True
+
+
 def capture_environment(reference=False):
     env = {**os.environ, 'HSA_USERPTR_FOR_PAGED_MEM': os.environ.get('HSA_USERPTR_FOR_PAGED_MEM', '0')}
     # A storage qualification must compare the opt-in with the baseline's full layout.
-    if reference and env.get('CRUCIBLE_COMPACT_STATE') == '1':
+    if reference and _env_enabled(env.get('CRUCIBLE_COMPACT_STATE')):
         env = {**env, 'CRUCIBLE_COMPACT_STATE': '0'}
     # The same: the host PLE gather is compared with the resident table. The engine parses the value
-    # with strtol ('01', '+1' and ' 1' turn the gather on), so every value except '0' gets '0'.
-    if reference and env.get('CRUCIBLE_PLE_HOST') not in (None, '0'):
+    # with strtol ('01', '+1' and ' 1' turn the gather on), so every truthy value gets '0'.
+    if reference and _env_enabled(env.get('CRUCIBLE_PLE_HOST')):
         env = {**env, 'CRUCIBLE_PLE_HOST': '0'}
     # A named baseline is the stock model; the ablation is the candidate's opt-in.
     if reference:
         env = {k: v for k, v in env.items() if not k.startswith('CRUCIBLE_ABLATE')}
     # Option A ignores the numerics switches, so its reference is the stock baseline without them.
-    if reference and env.get('CRUCIBLE_EXACT') == '1':
+    if reference and _env_enabled(env.get('CRUCIBLE_EXACT')):
         env = {k: v for k, v in env.items() if k != 'CRUCIBLE_EXACT' and k not in NUMERICS_SWITCHES}
     return env
 

@@ -58,10 +58,11 @@ SYSTEM_DIRS = ("/usr/lib", "/usr/lib64", "/lib64", "/lib", "/usr/lib/x86_64-linu
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 # The compile settings of the release engine: the defaults of the Makefile. `make HIPFLAGS=... build/engine/crucible` writes
 # the settings that it used to the build-info, and `release` refuses an engine that was built with other ones. LDLIBS is the
-# value of the engine target: the Makefile adds CONSTRAINT_LDLIBS (the static structured-output library) to it.
+# value of the engine target: the Makefile adds ADDON_LDLIBS and CONSTRAINT_LDLIBS (the static addon and structured-output
+# libraries) to it.
 # tests/test_release_engine_defaults.py runs the stamp line of the real engine recipe (make -n) against these values.
 # CXX, XGR_DEFINES and XGR_INCLUDES build the static constraint library that links into the engine (Makefile XGR_DEFINES).
-ENGINE_LDLIBS = "-pthread -Wl,-Lbuild/third_party/,-lcrucible_constraint"
+ENGINE_LDLIBS = "-pthread -Wl,-Lbuild/engine/runtime/,-lcrucible_addon -Wl,-Lbuild/third_party/,-lcrucible_constraint"
 XGR_DEFINES = "-DXGRAMMAR_ENABLE_CPPTRACE=0 -DXGRAMMAR_LOG_CUSTOMIZE=1"
 XGR_INCLUDES = ("-Ithird_party/xgrammar/include -isystem third_party/xgrammar/3rdparty/picojson "
                 "-isystem third_party/xgrammar/3rdparty/dlpack/include")

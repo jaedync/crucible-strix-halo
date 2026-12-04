@@ -20,17 +20,19 @@ __device__ __forceinline__ unsigned MatchMask(bool p) {
   return (unsigned)__ballot(p);
 }
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
+void LaunchMoeDispatch(MoeDispatch a, hipStream_t stream = nullptr);
+#elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
 // Shared integer atomics count routes, but never decide output order. Work
 // scales with routes, not experts*routes; all writes have exclusive owners.
 __global__ void __launch_bounds__(256) MoeCountKernel(MoeDispatch a) {
   __shared__ int histogram[kExperts];
   const int tile = blockIdx.x, t = threadIdx.x, i = tile * 256 + t;
-  histogram[t] = histogram[t + 256] = 0;
+  for (int e = t; e < kExperts; e += 256) histogram[e] = 0;
   __syncthreads();
   if (i < a.rows * kTopK) atomicAdd(histogram + a.selected[i], 1);
   __syncthreads();
-  a.tile_counts[t * gridDim.x + tile] = histogram[t];
-  a.tile_counts[(t + 256) * gridDim.x + tile] = histogram[t + 256];
+  for (int e = t; e < kExperts; e += 256) a.tile_counts[e * gridDim.x + tile] = histogram[e];
 }
 
 // Converts tile counts to per-expert tile prefixes in place; one block per
@@ -87,7 +89,10 @@ __global__ void __launch_bounds__(256) MoeScatterKernel(MoeDispatch a) {
   a.row_ids[out] = i / kTopK;
 }
 
-inline void LaunchMoeDispatch(MoeDispatch a, hipStream_t stream = nullptr) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchMoeDispatch(MoeDispatch a, hipStream_t stream = nullptr) {
   if (a.rows < 1 || a.rows > kMaxPrefillLaunchRows) {
     std::fprintf(stderr, "MoE prefill requires 1..%d rows\n", kMaxPrefillLaunchRows);
     std::abort();
@@ -98,4 +103,5 @@ inline void LaunchMoeDispatch(MoeDispatch a, hipStream_t stream = nullptr) {
   MoePrefixExpertsKernel<<<1, 32, 0, stream>>>(a);
   MoeScatterKernel<<<tiles, 256, 0, stream>>>(a);
 }
+#endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS
 }  // namespace crucible::prefill

@@ -47,6 +47,7 @@ namespace crucible {
 struct PleSegment {
   int64_t first_row, rows;
   uint64_t file_offset;
+  int file_idx = 0;
 };
 
 // Persistent workers: thread creation would cost more than a hot gather.
@@ -131,39 +132,56 @@ class PleHostTable {
   static constexpr size_t kFetchParMin = 160;
 
   PleHostTable(const std::string& path, size_t row_bytes, std::vector<PleSegment> segments)
-      : row_(row_bytes), path_(path) {
-    if (row_bytes == 0 || segments.empty()) throw std::invalid_argument("PLE host table geometry is empty");
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error("cannot open PLE table " + path + ": " + std::strerror(errno));
-    struct stat sb{};
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-      close(fd);
-      throw std::runtime_error("PLE table is not a regular file: " + path);
-    }
-    size_ = size_t(sb.st_size);
-    for (const auto& s : segments) {
-      const bool next_row = segs_.empty() ? s.first_row == 0 : s.first_row == segs_.back().first_row + segs_.back().rows;
-      if (!next_row || s.rows <= 0 || s.file_offset > size_ || uint64_t(s.rows) > (size_ - s.file_offset) / row_) {
+      : PleHostTable(std::vector<std::string>{path}, row_bytes, std::move(segments)) {}
+
+  PleHostTable(std::vector<std::string> paths, size_t row_bytes, std::vector<PleSegment> segments) : row_(row_bytes) {
+    if (paths.empty() || row_bytes == 0 || segments.empty())
+      throw std::invalid_argument("PLE host table geometry is empty");
+    size_t total_pages = 0;
+    files_.reserve(paths.size());
+    try {
+      for (const std::string& path : paths) {
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("cannot open PLE table " + path + ": " + std::strerror(errno));
+        struct stat sb{};
+        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+          close(fd);
+          throw std::runtime_error("PLE table is not a regular file: " + path);
+        }
+        const size_t fsize = size_t(sb.st_size);
+        // Read-only private pages are the page-cache pages; nothing is copied.
+        void* p = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        const int error = errno;
         close(fd);
-        throw std::invalid_argument("PLE host table segment lies outside " + path);
+        if (p == MAP_FAILED) throw std::runtime_error("cannot map PLE table " + path + ": " + std::strerror(error));
+        // Fault readahead (read_ahead_kb is 4096 on the test host) would read megabytes per row.
+        madvise(p, fsize, MADV_RANDOM);
+        const size_t pages = (fsize + kPage - 1) / kPage;
+        files_.push_back({path, static_cast<const uint8_t*>(p), fsize, total_pages});
+        total_pages += pages;
       }
-      // The 3.05 shards are back to back in one file; one segment keeps lookup a multiply.
-      if (!segs_.empty() && segs_.back().file_offset + uint64_t(segs_.back().rows) * row_ == s.file_offset)
-        segs_.back().rows += s.rows;
-      else
-        segs_.push_back(s);
+      for (const auto& s : segments) {
+        const bool next_row =
+            segs_.empty() ? s.first_row == 0 : s.first_row == segs_.back().first_row + segs_.back().rows;
+        if (s.file_idx < 0 || size_t(s.file_idx) >= files_.size())
+          throw std::invalid_argument("PLE host table segment file index out of range");
+        const auto& f = files_[size_t(s.file_idx)];
+        if (!next_row || s.rows <= 0 || s.file_offset > f.size || uint64_t(s.rows) > (f.size - s.file_offset) / row_)
+          throw std::invalid_argument("PLE host table segment lies outside " + f.path);
+        // Back-to-back shards in one file merge so lookup stays a multiply.
+        if (!segs_.empty() && segs_.back().file_idx == s.file_idx &&
+            segs_.back().file_offset + uint64_t(segs_.back().rows) * row_ == s.file_offset)
+          segs_.back().rows += s.rows;
+        else
+          segs_.push_back(s);
+      }
+    } catch (...) {
+      for (auto& f : files_)
+        if (f.base) munmap(const_cast<uint8_t*>(f.base), f.size);
+      throw;
     }
     rows_ = segs_.back().first_row + segs_.back().rows;
-    // Read-only private pages are the page-cache pages; nothing is copied.
-    void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    const int error = errno;
-    close(fd);
-    if (p == MAP_FAILED) throw std::runtime_error("cannot map PLE table " + path + ": " + std::strerror(error));
-    base_ = static_cast<const uint8_t*>(p);
-    // Fault readahead (read_ahead_kb is 4096 on the test host) would read megabytes per row.
-    madvise(p, size_, MADV_RANDOM);
-    const size_t pages = (size_ + kPage - 1) / kPage;
-    seen_words_ = (pages + 63) / 64;
+    seen_words_ = (total_pages + 63) / 64;
     seen_ = std::make_unique<std::atomic<uint64_t>[]>(seen_words_);
   }
   ~PleHostTable() {
@@ -179,7 +197,8 @@ class PleHostTable {
     }
     hint_wake_.notify_all();
     if (hint_.joinable()) hint_.join();
-    munmap(const_cast<uint8_t*>(base_), size_);
+    for (auto& f : files_)
+      if (f.base) munmap(const_cast<uint8_t*>(f.base), f.size);
   }
   PleHostTable(const PleHostTable&) = delete;
   PleHostTable& operator=(const PleHostTable&) = delete;
@@ -202,11 +221,13 @@ class PleHostTable {
   // Tests and benches only: unmaps the file's pages from this process and drops the clean page-cache pages of
   // this one file (POSIX_FADV_DONTNEED), so the next read is cold. The engine never calls it.
   void EvictForTest() {
-    madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
-    const int fd = open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    close(fd);
+    for (auto& f : files_) {
+      madvise(const_cast<uint8_t*>(f.base), f.size, MADV_DONTNEED);
+      const int fd = open(f.path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0) continue;
+      posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+      close(fd);
+    }
   }
 
   int64_t Rows() const { return rows_; }
@@ -280,11 +301,15 @@ class PleHostTable {
   }
 
  private:
-  size_t Offset(int64_t r) const {
-    if (segs_.size() == 1) return segs_[0].file_offset + size_t(r) * row_;
+  struct RowLoc {
+    int file_idx;
+    size_t offset;
+  };
+  RowLoc Locate(int64_t r) const {
+    if (segs_.size() == 1) return {segs_[0].file_idx, segs_[0].file_offset + size_t(r) * row_};
     const auto it = std::upper_bound(segs_.begin(), segs_.end(), r,
                                      [](int64_t v, const PleSegment& s) { return v < s.first_row; }) - 1;
-    return it->file_offset + size_t(r - it->first_row) * row_;
+    return {it->file_idx, it->file_offset + size_t(r - it->first_row) * row_};
   }
 
   void GatherFetch(const int64_t* rows, size_t n, uint8_t* out, int mode) {
@@ -299,9 +324,10 @@ class PleHostTable {
   }
 
   void HintRow(int64_t r) const {
-    const size_t o = Offset(r);
-    const size_t p0 = o / kPage, p1 = (o + row_ - 1) / kPage;
-    madvise(const_cast<uint8_t*>(base_) + p0 * kPage, (p1 - p0 + 1) * kPage, MADV_WILLNEED);
+    const RowLoc loc = Locate(r);
+    const auto& f = files_[size_t(loc.file_idx)];
+    const size_t p0 = loc.offset / kPage, p1 = (loc.offset + row_ - 1) / kPage;
+    madvise(const_cast<uint8_t*>(f.base) + p0 * kPage, (p1 - p0 + 1) * kPage, MADV_WILLNEED);
   }
 
   // Rows [b, e): every page is hinted (no seen filter), kFetchAhead blocks ahead of the copy. A page that is
@@ -327,7 +353,10 @@ class PleHostTable {
       hint_to(std::min(e, s + kFetchAhead * kFetchBlock));
       max_ahead = std::max<uint64_t>(max_ahead, hinted - s);
       const size_t end = std::min(e, s + kFetchBlock);
-      for (size_t i = s; i < end; ++i) std::memcpy(out + i * row_, base_ + Offset(rows[i]), row_);
+      for (size_t i = s; i < end; ++i) {
+        const RowLoc loc = Locate(rows[i]);
+        std::memcpy(out + i * row_, files_[size_t(loc.file_idx)].base + loc.offset, row_);
+      }
     }
     const auto t1 = std::chrono::steady_clock::now();
     stats_.major_faults += MajorFaults() - major0;
@@ -345,20 +374,25 @@ class PleHostTable {
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t fresh_pages = 0;
     for (size_t i = b; i < e; ++i) {
-      const size_t o = Offset(rows[i]);
-      const size_t p0 = o / kPage, p1 = (o + row_ - 1) / kPage;
+      const RowLoc loc = Locate(rows[i]);
+      const auto& f = files_[size_t(loc.file_idx)];
+      const size_t p0 = loc.offset / kPage, p1 = (loc.offset + row_ - 1) / kPage;
       bool fresh = false;
       for (size_t p = p0; p <= p1; ++p) {
-        const uint64_t bit = uint64_t(1) << (p & 63);
-        fresh |= !(seen_[p / 64].fetch_or(bit, std::memory_order_relaxed) & bit);
+        const size_t gp = f.page_offset + p;
+        const uint64_t bit = uint64_t(1) << (gp & 63);
+        fresh |= !(seen_[gp / 64].fetch_or(bit, std::memory_order_relaxed) & bit);
       }
-      if (fresh) madvise(const_cast<uint8_t*>(base_) + p0 * kPage, (p1 - p0 + 1) * kPage, MADV_WILLNEED);
+      if (fresh) madvise(const_cast<uint8_t*>(f.base) + p0 * kPage, (p1 - p0 + 1) * kPage, MADV_WILLNEED);
       fresh_pages += fresh;
     }
     const auto t1 = std::chrono::steady_clock::now();
     if (!out) return;
     const long major = MajorFaults();
-    for (size_t i = b; i < e; ++i) std::memcpy(out + i * row_, base_ + Offset(rows[i]), row_);
+    for (size_t i = b; i < e; ++i) {
+      const RowLoc loc = Locate(rows[i]);
+      std::memcpy(out + i * row_, files_[size_t(loc.file_idx)].base + loc.offset, row_);
+    }
     if (const long faults = MajorFaults() - major) {
       stale_.store(true, std::memory_order_relaxed);
       stats_.major_faults += faults;
@@ -432,13 +466,17 @@ class PleHostTable {
     uint8_t* out = nullptr;
   };
 
+  struct MappedFile {
+    std::string path;
+    const uint8_t* base = nullptr;
+    size_t size = 0;
+    size_t page_offset = 0;
+  };
   const size_t row_;
-  std::string path_;
+  std::vector<MappedFile> files_;
   std::atomic<int> fetch_{0};
-  size_t size_ = 0;
   int64_t rows_ = 0;
   std::vector<PleSegment> segs_;
-  const uint8_t* base_ = nullptr;
   std::unique_ptr<std::atomic<uint64_t>[]> seen_;
   size_t seen_words_ = 0;
   std::atomic<bool> stale_{false};

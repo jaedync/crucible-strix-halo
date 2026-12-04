@@ -20,13 +20,16 @@ class PassBracketTests(unittest.TestCase):
         for name in FILES:
             text = (ROOT / name).read_text()
             previous = 0
-            for match in re.finditer(r"\bRunTrunk\(", text):
+            for match in re.finditer(r"(?<!void )\bRunActiveTrunk\(", text):
                 segment = text[previous:match.start()]
                 for start in STARTS:
-                    self.assertTrue(start in segment, f"{name}: a RunTrunk pass without {start}")
+                    self.assertTrue(start in segment, f"{name}: a RunActiveTrunk pass without {start}")
                 previous = match.end()
                 passes += 1
         self.assertEqual(passes, 3, "the decode trunk passes are Forward, ForwardBatch and ForwardVerifySpans")
+        engine_text = (ROOT / "engine/engine.hip").read_text()
+        self.assertIn("RunTrunk(", engine_text)
+        self.assertIn("RunTrunkLooped(", engine_text)
 
 
 if __name__ == "__main__":

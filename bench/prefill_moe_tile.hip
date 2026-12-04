@@ -227,7 +227,7 @@ struct Fixture {
     LaunchPrefillMoePcEngine(set.Kmax(), a, lead);
   }
   void PcDown() { LaunchPrefillMoePcDownEngine(set.Kmax(), a.g_down, a.i_down, a.item_counts + 1); }
-  // moe-lds: the engine's fat gate/up kernel with the old 32-word A plane skew (the same bytes on other LDS banks).
+  // LDS arm: the engine's fat gate/up kernel with the old 32-word A plane skew (the same bytes on other LDS banks).
   void PcGateUpPlane32(int lead = kTileFxLead) {
     Plan(kTileRows);
     LaunchPrefillMoePcFatPair<kTileMutPlane32>(set.Kmax(), a, lead);
@@ -640,12 +640,12 @@ void PrintResources() {
   std::printf("resources TileDown<6> vgpr=%d max-threads=%d lds=%zu scratch=%zu\n", at.numRegs, at.maxThreadsPerBlock,
               at.sharedSizeBytes, at.localSizeBytes);
 }
-// p1-decode and p1-critpath: arms of the engine's MoE expert
+// Decode and removal arms of the engine's MoE expert
 // kernels (the fat gate/up kernel and the tile down kernel, KMAX 6), each measured against the engine kernels (base).
 // One harness, two arm tables: `dec` (exact variants and levers; rule equal: their bytes must be trunk's) and `crit`
 // (removal mutants; rule info: wrong outputs on purpose, the time they save bounds the cost they remove).
 // Arm names say what the arm runs in this build (kTileDecodeSched, engine/layers/prefill_moe_tile.h):
-// - base, aa: the engine kernels (aa: base again, the noise floor). Since p1-decsw they run the scheduled decode.
+// - base, aa: the engine kernels (aa: base again, the noise floor). Since v0.40.0 they run the scheduled decode.
 // - old (switch on) or sched (switch off): the other form of the decode switch (MUT kMutDecodeSched): with the switch on
 //   it is the old decode, a reference arm (not a lever); with the switch off it is the scheduled decode variant.
 // - sched-p0, sched-d3, early, early1, early2: the scheduled decode (kMutDecodeNew) with one more exact change.
@@ -699,7 +699,7 @@ const std::vector<DecArm>& DecArms() {
   };
   return arms;
 }
-// p1-critpath: each mutant removes one cost and keeps the rest (the comments at kPcMutNoDecode .. kPcMutNoPad).
+// Removal arms: each mutant removes one cost and keeps the rest (the comments at kPcMutNoDecode .. kPcMutNoPad).
 const std::vector<DecArm>& CritArms() {
   static const std::vector<DecArm> arms = {
       MakeDecArm<0, 0>("base", "equal"),
@@ -868,7 +868,7 @@ void DecPower(Fixture& f, const char* tag, double secs, const std::vector<DecArm
 }
 }  // namespace
 
-// moe-lds: the engine's MoE kernels (fat gate/up, tile down) with the A plane skew of the
+// LDS bank check: the engine's MoE kernels (fat gate/up, tile down) with the A plane skew of the
 // switch (B: kTileAPlaneSkew16, 16 words) against the old 32-word skew (A: kTileMutPlane32). Bytes first: trunk's RM6
 // path, B and A give the same xd and pd (pd from trunk's xd), and a k-order mutant differs. Then ABAB cold timing,
 // the arm order flipped in every other pair. Exit 1 on a byte FAIL (no timing then).
@@ -936,12 +936,12 @@ void LdsTime(Fixture& f, const char* tag, int pairs) {
 }
 
 // prefill_moe_tile check|time|timex|lds|dec|crit ROWS SETS [uniform|skew|PATH@LAYER] [PAIRS] [SETTLE_S] [POWER_S]
-//   dec: p1-decode arms, crit: p1-critpath removal mutants (set 4/6 only; one harness):
+//   dec: decode arms, crit: removal mutants (set 4/6 only; one harness):
 //   the switch and arm lines, resources, the byte check of every arm (twice), and only
 //   when every check passes a settle loop (SETTLE_S, default 20 s), ABAB of every arm against base, then the clock and
 //   power loops (POWER_S seconds per arm, default 0: none). After a byte FAIL the set has no timing rows (exit 1).
 //   SETTLE_S and POWER_S are arguments, not environment variables (tests/test_switch_ratchet.py: no new raw read).
-//   lds: moe-lds byte check (trunk = A plane skew of the switch = skew 32) and ABAB of the two skews (only KMAX 5 and 6
+//   lds: LDS byte check (trunk = A plane skew of the switch = skew 32) and ABAB of the two skews (only KMAX 5 and 6
 //   sets). The switch kTileAPlaneSkew16 is off, so both lds arms run the same 32-word skew (an A/A).
 //   timex: time with every routed job's X from one cached region (diagnostic bound of the X traffic, not exact).
 //   PATH@LAYER: the routes of one layer from a CRUCIBLE_ROUTE_DUMP file of the engine (prefill-rows).

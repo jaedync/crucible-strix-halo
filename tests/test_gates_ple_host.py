@@ -78,6 +78,18 @@ class PleHostEnvironmentTests(unittest.TestCase):
         self.assertIn('CRUCIBLE_PLE_TRACE', g.RUNTIME_KNOBS)
         self.assertIn('CRUCIBLE_PLE_TRACE', batch.RUNTIME_KNOBS)
 
+    def test_reference_capture_neutralizes_truthy_compact_state_and_exact_values(self):
+        for val in ('+1', '01', ' 1', 'true', 'TRUE'):
+            with self.subTest(val=val), patch.dict(g.os.environ, {
+                'CRUCIBLE_COMPACT_STATE': val,
+                'CRUCIBLE_EXACT': val,
+                'CRUCIBLE_HC_WMMA': '2',
+            }):
+                ref = g.capture_environment(reference=True)
+                self.assertEqual(ref.get('CRUCIBLE_COMPACT_STATE'), '0')
+                self.assertNotIn('CRUCIBLE_EXACT', ref)
+                self.assertNotIn('CRUCIBLE_HC_WMMA', ref)
+
 
 class EngineDrainTests(unittest.TestCase):
     def test_engine_drains_the_host_gather_before_its_rows_and_buffer_go(self):

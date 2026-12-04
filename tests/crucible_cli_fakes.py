@@ -213,14 +213,14 @@ def make_machine(tmp, *, gtt=GTT_OK, gtt_used=2_000_000, vram_used=600_000_000, 
         (node / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {kfd_gfx}\n")
     if hipcc:
         (r / "bin/hipcc").write_text("")
-    for d in ("etc", "boot", "efi"):
+    for d in ("etc", "boot", "efi", "run"):
         (m / d).mkdir(exist_ok=True)
     home = Path(tmp) / "home"
     home.mkdir(exist_ok=True)
     bins = {t: f"/usr/bin/{t}" for t in tools}
     denied = {str(m / d) for d in deny}
     return hostmod.Host(
-        proc=m / "proc", sysfs=m / "sys", dev=m / "dev", rocm=r, etc=m / "etc", boot_dirs=(m / "boot", m / "efi"), home=home, env={"HOME": str(home), **(env or {})},
+        proc=m / "proc", sysfs=m / "sys", dev=m / "dev", rocm=r, etc=m / "etc", run_dir=m / "run", boot_dirs=(m / "boot", m / "efi"), home=home, env={"HOME": str(home), **(env or {})},
         py_version=py, platform=platform, which=lambda n: bins.get(n),
         disk_free=lambda p: free, port_free=lambda h, p: p not in busy_ports, port_in_use=lambda h, p: p in busy_ports,
         groups=lambda: list(groups), can_access=lambda p, mode: str(p) not in denied,

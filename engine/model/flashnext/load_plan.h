@@ -8,6 +8,7 @@
 
 #include "../../exl3/decode_split.h"
 #include "../../exl3/decode_support.h"
+#include "geometry.h"
 
 namespace crucible {
 
@@ -26,7 +27,8 @@ inline int TrellisK(int64_t words) {
 
 // Width of an n-gram table row with `words` int16 words (PleGatherKernel); 0: not supported.
 inline int PleRowK(int64_t words) {
-  if (words == 51 || words == 61 || words == 81) return int((words - 1) / 10);
+  constexpr int kG = kPleRowDim / 16;
+  if (words == kG * 5 + 1 || words == kG * 6 + 1 || words == kG * 8 + 1) return int((words - 1) / kG);
   return 0;
 }
 

@@ -28,7 +28,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
 
-.PHONY: FORCE install-hooks update rollback isa-check kernel-regs split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help
+.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help
 all: engine
 engine: build/engine/crucible
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
@@ -124,6 +124,20 @@ CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
+ADDON_LIB := build/engine/runtime/libcrucible_addon.a
+ADDON_LDLIBS := -Wl,-L$(dir $(ADDON_LIB)),-lcrucible_addon
+build/engine/runtime/addon_pipeline.o: engine/runtime/addon_pipeline.cc engine/runtime/addon_pipeline.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
+$(ADDON_LIB): build/engine/runtime/addon_pipeline.o
+	@mkdir -p $(@D)
+	rm -f $@ && ar rcs $@ $^
+ifneq ($(wildcard engine/runtime/addon_pipeline.cc),)
+$(filter build/tests/%,$(CPU_BINARIES)): $(ADDON_LIB)
+$(filter build/tests/%,$(CPU_BINARIES)): LDLIBS += $(ADDON_LIB)
+$(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: $(ADDON_LIB)
+$(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(ADDON_LDLIBS)
+endif
 # A host-linker option, not the archive path or a plain -l: hipcc compiles every input file after its -x hip as
 # device source, and it unbundles a -l archive for the device link (tools/devsplit.py does not run that step).
 CONSTRAINT_LDLIBS := -Wl,-L$(dir $(CONSTRAINT_LIB)),-lcrucible_constraint
@@ -131,9 +145,15 @@ $(CONSTRAINT_TESTS): LDLIBS += $(CONSTRAINT_LDLIBS)
 # The stub trees of the build-recipe tests (tests/test_hipcc_series.py, test_hipcc_checked.py, test_sec_server.py) hold
 # no constraint source, so they build no library. A real tree always holds it: engine.hip does not link without it.
 ifneq ($(wildcard engine/runtime/constraint_xgr.cc),)
-build/engine/crucible build/engine/crucible.mono: $(CONSTRAINT_LIB)
-build/engine/crucible build/engine/crucible.mono: LDLIBS += $(CONSTRAINT_LDLIBS)
+build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4: $(CONSTRAINT_LIB)
+build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(CONSTRAINT_LDLIBS)
 endif
+
+# The Qwen4-35B-A3B engine: compiled with Qwen4 geometry and native FP8/BF16 kernels (-DQWEN4_MODEL_TARGET=1).
+qwen4-engine: build/engine/crucible-qwen4
+build/engine/crucible-qwen4: engine/engine.hip Makefile $(CONSTRAINT_LIB)
+	@mkdir -p $(@D)
+	$(HIPCC_CHECKED) $(HIPCC) -DQWEN4_MODEL_TARGET=1 $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
 
 ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS)
 # Every hipcc recipe runs through tools/hipcc_checked.sh: hipcc exits 0 when its clang child is killed (out of memory),
@@ -187,8 +207,17 @@ endif
 build/engine/crucible.mono: engine/engine.hip Makefile
 	@mkdir -p $(@D)
 	$(ENGINE_HIPCC) -o $@
-isa-check: build/engine/crucible build/engine/crucible.mono
-	$(PYTHON) -I tools/isa_diff.py same build/engine/crucible.mono build/engine/crucible
+isa-check:
+ifeq ($(SPLIT),0)
+	@echo "isa-check: SKIP (SPLIT=0 builds plain hipcc; refusing tautological plain-vs-plain comparison)"
+else
+	@if $(HIPCC_SERIES) clang24 --hipcc='$(call shq,$(HIPCC))'; then \
+		echo "isa-check: SKIP (hipcc is clang 24 / ROCm 10.x: gated build is plain hipcc, refusing tautological plain-vs-plain comparison)"; \
+	else \
+		$(MAKE) build/engine/crucible build/engine/crucible.mono && \
+		$(PYTHON) -I tools/isa_diff.py same build/engine/crucible.mono build/engine/crucible; \
+	fi
+endif
 split-groups: engine/engine.hip
 	@test -n "$(CHANGED)" || { echo 'Set CHANGED=<file with the names of the changed kernels>.' >&2; exit 2; }
 	$(PYTHON) -I tools/devsplit.py --derive $(CHANGED) --groups $(SPLIT_GROUPS) --out build/engine/crucible --work build/engine/split-derive --hipcc $(HIPCC) -- $(ENGINE_FLAGS)
@@ -256,7 +285,7 @@ test-service:
 test-cpu: cpu-tests
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CXX="$(CXX)" $(PYTHON) -m unittest discover -s tests -p 'test_*.py'
+	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
 	$(PYTHON) -m pytest -q -n $(TEST_JOBS) server/tests
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
 	# Own run: the ngram16 tools import their sibling modules (common, codec) by plain name.

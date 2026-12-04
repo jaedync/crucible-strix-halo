@@ -18,7 +18,7 @@ from .backend import EngineBackend, LOOKUP_DEPTH, MAX_CONVERSATION_CACHE_MIB
 from .batch_scheduler import INTERLEAVE_MIN_ROWS
 from .hosts import ALLOWED_HOSTS_ENV, HostError, resolve_allowed_hosts
 from .http import Service, handler_for
-from .rope import ROPE_ENV, YARN_REPLY_RESERVE, context_error, implied_word, reserve_word, state_dir_error
+from .rope import ROPE_ENV, ROPE_NATIVE_POSITIONS, YARN_REPLY_RESERVE, context_error, implied_word, reserve_word, state_dir_error
 from .sd_notify import Notifier, Watchdog
 from .request_id import CLIENT_REQUEST_ID_HEADER_ENV, HeaderNameError, resolve_client_request_id_header
 from .think_budget import MIN_THINKING_DEFAULT
@@ -100,6 +100,23 @@ def ngram_notice(environ):
             "Set CRUCIBLE_PLE_HOST=1 before you start the server to keep the table on the host.")
 
 
+def hy4_start(args, parser):
+    """The family switch at start (config.json model_type: hy4_format.is_hy4, qwen4_format.is_qwen4). A Flash-Next
+    checkpoint gets build/engine/crucible. A Qwen4-35B-A3B checkpoint gets build/engine/crucible-qwen4 with default
+    model name qwen4-35b-a3b and 1M native context. This release has no engine for a Hy4-flash checkpoint."""
+    from . import hy4_format, qwen4_format
+    build = Path(__file__).resolve().parents[1] / "build/engine"
+    args.native_positions = ROPE_NATIVE_POSITIONS
+    if hy4_format.is_hy4(args.checkpoint):
+        parser.error(f"{args.checkpoint} is a Hy4-flash checkpoint: this release has no engine for it")
+    if qwen4_format.is_qwen4(args.checkpoint):
+        if args.engine is None: args.engine = build / qwen4_format.ENGINE_NAME
+        if not args.model_name: args.model_name = qwen4_format.MODEL_NAME
+        args.native_positions = qwen4_format.MAX_POSITION_EMBEDDINGS
+        return
+    if args.engine is None: args.engine = build / "crucible"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Temporary local Crucible server (default 127.0.0.1:8790)")
     parser.add_argument("checkpoint", type=Path)
@@ -107,7 +124,8 @@ def main():
     parser.add_argument("--no-update-check", action="store_true",
                         help="Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1 does the same. "
                              "The check is a notice only: it never updates anything.")
-    parser.add_argument("--engine", type=Path, default=Path(__file__).resolve().parents[1] / "build/engine/crucible")
+    # Default: build/engine/crucible.
+    parser.add_argument("--engine", type=Path, default=None)
     parser.add_argument("--ctx", type=int, default=32768)
     parser.add_argument("--model-id", default="crucible")
     # A second public model name (for example qwen3.8-flash-next). Its -abliterated form also selects the ablated mode:
@@ -315,6 +333,7 @@ def main():
                         help=f"With --systemd: stop feeding the systemd watchdog when the engine sent no line for this long "
                              f"(default {WATCHDOG_STALL_DEFAULT}). A hung engine is found within this time plus WatchdogSec.")
     args = parser.parse_args()
+    hy4_start(args, parser)
     # The three service names leave the environment here, so that no later child process inherits them.
     notifier = Notifier.from_environ(os.environ)
     if not args.systemd:
@@ -378,11 +397,12 @@ def main():
         parser.error("--min-thinking-tokens must be in [0,262144]")
     if args.max_thinking_tokens is not None and not 1 <= args.max_thinking_tokens <= 262144:
         parser.error("--max-thinking-tokens must be in [1,262144]")
-    # Y2: above 262,144 the engine needs a YaRN word (server/rope.py); at or below it every request stays plain.
-    if error := context_error(args.ctx, os.environ):
+    # Y2: above native_positions the engine needs a YaRN word (server/rope.py); at or below it every request stays plain.
+    native_positions = getattr(args, "native_positions", ROPE_NATIVE_POSITIONS)
+    if error := context_error(args.ctx, os.environ, native_positions=native_positions):
         parser.error(error)
     rope_reserve = rope_word = None
-    if reserve_word(word := os.environ.get(ROPE_ENV) or implied_word(args.ctx, os.environ)):
+    if reserve_word(word := os.environ.get(ROPE_ENV) or implied_word(args.ctx, os.environ, native_positions=native_positions)):
         rope_reserve = YARN_REPLY_RESERVE if args.yarn_reply_reserve is None else args.yarn_reply_reserve
         rope_word = word
     if args.yarn_reply_reserve is not None and (rope_reserve is None or not 1 <= rope_reserve <= MAX_COUNT):
@@ -411,7 +431,7 @@ def main():
     if args.state_dir is not None:
         if args.serial or not args.session_replay:
             parser.error("--state-dir needs session replay (a conversation cache) and not --serial")
-        if error := state_dir_error(os.environ, args.ctx):
+        if error := state_dir_error(os.environ, args.ctx, native_positions=native_positions):
             parser.error(error)
         args.state_dir = args.state_dir.expanduser().absolute()
     if args.cache_idle_minutes is not None and (args.serial or not args.conversation_cache_mib or
@@ -505,9 +525,9 @@ def main():
     metrics.LOG_ENGINE_TEXT = args.log_engine_errors
     # --ctx above 262,144 alone turns YaRN on (one binary, a start option). The engine reads the word;
     # at or below 262,144 the server sets nothing, so the engine starts as today.
-    if word := implied_word(args.ctx, os.environ):
+    if word := implied_word(args.ctx, os.environ, native_positions=native_positions):
         os.environ[ROPE_ENV] = word
-        print(f"rope: --ctx {args.ctx} starts the engine with {ROPE_ENV}={word} (plain at or below 262144 positions, "
+        print(f"rope: --ctx {args.ctx} starts the engine with {ROPE_ENV}={word} (plain at or below {native_positions} positions, "
               "YaRN above)", file=sys.stderr, flush=True)
     def stop(_signal, _frame):
         # REPORT C an earlier change: the first SIGTERM or SIGINT starts the stop; later ones are ignored, so a second Ctrl-C or kill

@@ -46,18 +46,20 @@ __device__ __forceinline__ Exl3GemmJob PrefillGemmJob(const LinJob& j) {
 // columns); unpacked items cover 64 columns.
 constexpr int kMoeNb=2;
 __device__ __forceinline__ int PrefillMoeNb(const PrefillMoe& a) { return a.packed ? kMoeNb : 1; }
-// Gate/up items of expert e per row tile: 10 / nb column groups x gate, up.
-__device__ __forceinline__ int PrefillGateUpPer(const PrefillMoe& a) { return 20/PrefillMoeNb(a); }
+// Gate/up items of expert e per row tile: (kMoeInter/64) / nb column groups x gate, up.
+constexpr int kMoeGuGroups = kMoeInter / 64;
+constexpr int kMoeDownGroups = kHidden / 64;
+__device__ __forceinline__ int PrefillGateUpPer(const PrefillMoe& a) { return (2 * kMoeGuGroups)/PrefillMoeNb(a); }
 __device__ __forceinline__ void PrefillGateUpItems(PrefillMoe a, int e, int first, int tiles) {
-  const int T=a.tile_rows, nb=PrefillMoeNb(a), per=20/nb;
+  const int T=a.tile_rows, nb=PrefillMoeNb(a), per=(2 * kMoeGuGroups)/nb;
   for (int m=0; m<tiles; ++m)
-    for (int b=0; b<10/nb; ++b) {
+    for (int b=0; b<kMoeGuGroups/nb; ++b) {
       a.i_gu[first+m*per+b*2]={e*2,0,m*T,b*4*nb};
       a.i_gu[first+m*per+b*2+1]={e*2+1,0,m*T,b*4*nb};
     }
 }
 __device__ __forceinline__ void PrefillDownItems(PrefillMoe a, int e, int M) {
-  const int T=a.tile_rows, tiles=(M+T-1)/T, nb=PrefillMoeNb(a), per=40/nb;
+  const int T=a.tile_rows, tiles=(M+T-1)/T, nb=PrefillMoeNb(a), per=kMoeDownGroups/nb;
   const int bd=atomicAdd(a.item_counts+1,tiles*per);
   for (int m=0; m<tiles; ++m)
     for (int b=0; b<per; ++b) a.i_down[bd+m*per+b]={e,0,m*T,b*4*nb};
@@ -73,16 +75,18 @@ __device__ __forceinline__ void PrefillExpertItems(PrefillMoe a, int e, int M) {
 __device__ __forceinline__ void PrefillMoeJobs(PrefillMoe a, const ExpertPtrs* experts,
     Lin sg, Lin su, Lin sd) {
   const int e=threadIdx.x, R=a.dispatch.rows;
-  const int M=a.dispatch.counts[e], off=a.dispatch.offsets[e];
-  const auto p=experts[e];
-  a.gu[e*2]=PrefillExpertJob(p.tiles[0],p.suh[0],p.svh[0],a.xg+(size_t)off*kHidden,
-                           a.pg+(size_t)off*kMoeInter,kHidden,kMoeInter,M,p.K[0]);
-  a.gu[e*2+1]=PrefillExpertJob(p.tiles[1],p.suh[1],p.svh[1],a.xu+(size_t)off*kHidden,
-                           a.pu+(size_t)off*kMoeInter,kHidden,kMoeInter,M,p.K[1]);
-  a.down[e]=PrefillExpertJob(p.tiles[2],p.suh[2],p.svh[2],a.xd+(size_t)off*kMoeInter,
-                           a.pd+(size_t)off*kHidden,kMoeInter,kHidden,M,p.K[2]);
-  a.g_gu[e*2]=PrefillGemmJob(a.gu[e*2]); a.g_gu[e*2+1]=PrefillGemmJob(a.gu[e*2+1]);
-  a.g_down[e]=PrefillGemmJob(a.down[e]);
+  if (e < kExperts) {
+    const int M=a.dispatch.counts[e], off=a.dispatch.offsets[e];
+    const auto p=experts[e];
+    a.gu[e*2]=PrefillExpertJob(p.tiles[0],p.suh[0],p.svh[0],a.xg+(size_t)off*kHidden,
+                             a.pg+(size_t)off*kMoeInter,kHidden,kMoeInter,M,p.K[0]);
+    a.gu[e*2+1]=PrefillExpertJob(p.tiles[1],p.suh[1],p.svh[1],a.xu+(size_t)off*kHidden,
+                             a.pu+(size_t)off*kMoeInter,kHidden,kMoeInter,M,p.K[1]);
+    a.down[e]=PrefillExpertJob(p.tiles[2],p.suh[2],p.svh[2],a.xd+(size_t)off*kMoeInter,
+                             a.pd+(size_t)off*kHidden,kMoeInter,kHidden,M,p.K[2]);
+    a.g_gu[e*2]=PrefillGemmJob(a.gu[e*2]); a.g_gu[e*2+1]=PrefillGemmJob(a.gu[e*2+1]);
+    a.g_down[e]=PrefillGemmJob(a.down[e]);
+  }
   for (int i=e; i<R*kTopK; i+=512) a.inverse[a.dispatch.pairs[i]]=i;
   if (e==0) {
     const int off=R*kTopK, sh=kExperts;
@@ -97,13 +101,15 @@ __device__ __forceinline__ void PrefillMoeJobs(PrefillMoe a, const ExpertPtrs* e
   }
 }
 
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
 __global__ void __launch_bounds__(512) PrefillMoePlanKernel(PrefillMoe a,
     const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
   PrefillMoeJobs(a,experts,sg,su,sd);
   const int e=threadIdx.x;
-  PrefillExpertItems(a,e,a.dispatch.counts[e]);
+  if (e < kExperts) PrefillExpertItems(a,e,a.dispatch.counts[e]);
   if (e==0) PrefillExpertItems(a,kExperts,a.dispatch.rows);
 }
+#endif  // !MODULAR_BUILD || MODULAR_PREFILL_MOE_GEMM_F32_TU
 
 // Exclusive prefix sum over a 512-thread block; *total gets the block sum.
 __device__ __forceinline__ int PrefillBlockScan512(int v, int* s, int* total) {
@@ -139,16 +145,19 @@ __device__ __forceinline__ void PrefillFxUnits(PrefillMoe a, int e, int M, int u
     a.fx_items[ux+g*2+1]=e<<16|g<<1|1;
   }
 }
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
 __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
     const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
   __shared__ int scan[16];
   PrefillMoeJobs(a,experts,sg,su,sd);
-  const int e=threadIdx.x, R=a.dispatch.rows, T=a.tile_rows, M=a.dispatch.counts[e];
+  const int e=threadIdx.x, R=a.dispatch.rows, T=a.tile_rows, M=(e < kExperts) ? a.dispatch.counts[e] : 0;
   int tiles, xs;
   const int ut=PrefillBlockScan512((M+T-1)/T,scan,&tiles);
   const int ux=PrefillBlockScan512(2*((M+15)/16),scan,&xs);
-  PrefillFxUnits(a,e,M,ut,ux);
-  PrefillDownItems(a,e,M);
+  if (e < kExperts) {
+    PrefillFxUnits(a,e,M,ut,ux);
+    PrefillDownItems(a,e,M);
+  }
   if (e==0) {
     PrefillFxUnits(a,kExperts,R,tiles,xs);
     PrefillDownItems(a,kExperts,R);
@@ -158,10 +167,11 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
 }
 
 __global__ void __launch_bounds__(256) PrefillMoeInputKernel(PrefillMoe a) {
+  constexpr int kInBlocks = kHidden / 128;
   const int w=blockIdx.x*8+(threadIdx.x>>5), lane=threadIdx.x&31;
   const int rows=a.dispatch.rows*kSlots;
-  if (w>=rows*40) return;
-  const int p=w/40, which=(w/20)&1, blk=w%20;
+  if (w>=rows*(2*kInBlocks)) return;
+  const int p=w/(2*kInBlocks), which=(w/kInBlocks)&1, blk=w%kInBlocks;
   const bool shared=p>=a.dispatch.rows*kTopK;
   const int pair=shared ? p-a.dispatch.rows*kTopK : a.dispatch.pairs[p];
   const int e=shared ? kExperts : a.dispatch.selected[pair];
@@ -188,7 +198,8 @@ __global__ void __launch_bounds__(256) PrefillMoeInputPackedKernel(PrefillMoe a)
   const int lane=threadIdx.x&31, wave=threadIdx.x>>5, t=threadIdx.x;
   // The 40 blocks of one row group run back to back, so the gathered x rows
   // stay in L2 for all of them.
-  const int which=blockIdx.x/20, blk=blockIdx.x%20, p0=blockIdx.y*16;
+  constexpr int kInBlocks = kHidden / 128;
+  const int which=blockIdx.x/kInBlocks, blk=blockIdx.x%kInBlocks, p0=blockIdx.y*16;
   const int rows=a.dispatch.rows*kSlots, d=blk*128+lane*4;
 #pragma unroll
   for (int i=0; i<2; ++i) {
@@ -216,6 +227,7 @@ __global__ void __launch_bounds__(256) PrefillMoeInputPackedKernel(PrefillMoe a)
   *reinterpret_cast<uint4*>(base[lr]+PackedIndex(local[lr],c,height[lr]))=
       *reinterpret_cast<const uint4*>(&tile[lr][g*16+h*8]);
 }
+#endif  // !MODULAR_BUILD || MODULAR_PREFILL_MOE_GEMM_F32_TU
 
 // Items with more than 32 live rows skip their padded row tiles at run time.
 // Packed items use exl3-gemm's measured compact choice for every row count.
@@ -292,22 +304,34 @@ template<int RM,bool P,int KMAX=5,bool HALF=false> __global__ void __launch_boun
 }
 // half: fp16 partial output (the down projection's pd); packed RM 2, 4 or 6.
 inline bool PrefillMoeHalfOut(PrefillGemmShape g) { return g.packed && (g.rm==6 || g.rm==4 || g.rm==2); }
+#if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_MOE_GEMM_F32_TU) && !defined(MODULAR_PREFILL_MOE_GEMM_F16_TU)
+void LaunchPrefillMoeGemmF32Modular(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                    const int* count, int kmax);
+void LaunchPrefillMoeGemmF16Modular(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                    const int* count, int kmax);
+inline void LaunchPrefillMoeGemmK(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                  const int* count, int kmax, bool half = false) {
+  if (half) LaunchPrefillMoeGemmF16Modular(g, jobs, items, count, kmax);
+  else LaunchPrefillMoeGemmF32Modular(g, jobs, items, count, kmax);
+}
+#elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU) || defined(MODULAR_PREFILL_MOE_GEMM_F16_TU)
 // KW 7, 8, kPrefillMoeK7Half or kPrefillMoeK6Low: packed RM 2, 4 and 6 only, as K6.
-template <int KW>
-inline void LaunchPrefillMoeGemmWide(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
-                                     const int* count, bool half) {
+template <int KW, bool HALF>
+inline void LaunchPrefillMoeGemmWideHalf(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                         const int* count) {
   if (!g.packed || (g.rm != 6 && g.rm != 4 && g.rm != 2)) {
     std::fprintf(stderr, "K%d MoE GEMM supports packed RM 2, 4 and 6\n", KW); std::abort();
   }
-  if (half) {
-    if (g.rm==6) PrefillMoeGemmKernel<6,true,KW,true><<<2048,128>>>(jobs,items,count);
-    else if (g.rm==4) PrefillMoeGemmKernel<4,true,KW,true><<<2048,128>>>(jobs,items,count);
-    else PrefillMoeGemmKernel<2,true,KW,true><<<2048,128>>>(jobs,items,count);
-    return;
-  }
-  if (g.rm==6) PrefillMoeGemmKernel<6,true,KW><<<2048,128>>>(jobs,items,count);
-  else if (g.rm==4) PrefillMoeGemmKernel<4,true,KW><<<2048,128>>>(jobs,items,count);
-  else PrefillMoeGemmKernel<2,true,KW><<<2048,128>>>(jobs,items,count);
+  if (g.rm==6) PrefillMoeGemmKernel<6,true,KW,HALF><<<2048,128>>>(jobs,items,count);
+  else if (g.rm==4) PrefillMoeGemmKernel<4,true,KW,HALF><<<2048,128>>>(jobs,items,count);
+  else PrefillMoeGemmKernel<2,true,KW,HALF><<<2048,128>>>(jobs,items,count);
+}
+#ifndef MODULAR_BUILD
+template <int KW>
+inline void LaunchPrefillMoeGemmWide(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                     const int* count, bool half) {
+  if (half) LaunchPrefillMoeGemmWideHalf<KW, true>(g, jobs, items, count);
+  else LaunchPrefillMoeGemmWideHalf<KW, false>(g, jobs, items, count);
 }
 inline void LaunchPrefillMoeGemm(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
                                  const int* count, bool k6 = false, bool half = false) {
@@ -345,6 +369,56 @@ inline void LaunchPrefillMoeGemm(PrefillGemmShape g, const Exl3GemmJob* jobs, co
   else if (g.rm==4) PrefillMoeGemmKernel<4,false><<<2048,128>>>(jobs,items,count);
   else PrefillMoeGemmKernel<2,false><<<2048,128>>>(jobs,items,count);
 }
+#endif
+#ifdef MODULAR_PREFILL_MOE_GEMM_F32_TU
+void LaunchPrefillMoeGemmF32Modular(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                    const int* count, int kmax) {
+  if (kmax == kPrefillMoeK7Half) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK7Half, false>(g, jobs, items, count); return; }
+  if (kmax == kPrefillMoeK6Low) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK6Low, false>(g, jobs, items, count); return; }
+  if (kmax == 7) { LaunchPrefillMoeGemmWideHalf<7, false>(g, jobs, items, count); return; }
+  if (kmax == 8) { LaunchPrefillMoeGemmWideHalf<8, false>(g, jobs, items, count); return; }
+  if (kmax == 6) {
+    if (!g.packed || (g.rm != 6 && g.rm != 4 && g.rm != 2)) {
+      std::fprintf(stderr, "K6 MoE GEMM supports packed RM 2, 4 and 6\n"); std::abort();
+    }
+    if (g.rm==6) PrefillMoeGemmKernel<6,true,6><<<2048,128>>>(jobs,items,count);
+    else if (g.rm==4) PrefillMoeGemmKernel<4,true,6><<<2048,128>>>(jobs,items,count);
+    else PrefillMoeGemmKernel<2,true,6><<<2048,128>>>(jobs,items,count);
+    return;
+  }
+  if (g.packed) {
+    if (g.rm==8) PrefillMoeGemmKernel<8,true><<<2048,128>>>(jobs,items,count);
+    else if (g.rm==7) PrefillMoeGemmKernel<7,true><<<2048,128>>>(jobs,items,count);
+    else if (g.rm==6) PrefillMoeGemmKernel<6,true><<<2048,128>>>(jobs,items,count);
+    else if (g.rm==4) PrefillMoeGemmKernel<4,true><<<2048,128>>>(jobs,items,count);
+    else PrefillMoeGemmKernel<2,true><<<2048,128>>>(jobs,items,count);
+    return;
+  }
+  if (g.rm==8) PrefillMoeGemmKernel<8,false><<<2048,128>>>(jobs,items,count);
+  else if (g.rm==4) PrefillMoeGemmKernel<4,false><<<2048,128>>>(jobs,items,count);
+  else PrefillMoeGemmKernel<2,false><<<2048,128>>>(jobs,items,count);
+}
+#endif
+#ifdef MODULAR_PREFILL_MOE_GEMM_F16_TU
+void LaunchPrefillMoeGemmF16Modular(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
+                                    const int* count, int kmax) {
+  if (kmax == kPrefillMoeK7Half) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK7Half, true>(g, jobs, items, count); return; }
+  if (kmax == kPrefillMoeK6Low) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK6Low, true>(g, jobs, items, count); return; }
+  if (kmax == 7) { LaunchPrefillMoeGemmWideHalf<7, true>(g, jobs, items, count); return; }
+  if (kmax == 8) { LaunchPrefillMoeGemmWideHalf<8, true>(g, jobs, items, count); return; }
+  if (!PrefillMoeHalfOut(g)) { std::fprintf(stderr, "fp16 MoE output needs packed RM 2, 4 or 6\n"); std::abort(); }
+  if (kmax == 6) {
+    if (g.rm==6) PrefillMoeGemmKernel<6,true,6,true><<<2048,128>>>(jobs,items,count);
+    else if (g.rm==4) PrefillMoeGemmKernel<4,true,6,true><<<2048,128>>>(jobs,items,count);
+    else PrefillMoeGemmKernel<2,true,6,true><<<2048,128>>>(jobs,items,count);
+  } else {
+    if (g.rm==6) PrefillMoeGemmKernel<6,true,5,true><<<2048,128>>>(jobs,items,count);
+    else if (g.rm==4) PrefillMoeGemmKernel<4,true,5,true><<<2048,128>>>(jobs,items,count);
+    else PrefillMoeGemmKernel<2,true,5,true><<<2048,128>>>(jobs,items,count);
+  }
+}
+#endif
+#endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS
 
 // X item: the packed input transform of 16 compact rows of one expert for
 // gate or up, all 2560 columns; the same arithmetic as
@@ -471,7 +545,7 @@ template<int RM,int KMAX=5> __global__ void __launch_bounds__(128) PrefillMoeFxK
     if (g>=ng) return;
     const int target=2*((min(j.M,it.m0+T)-it.m0+15)/16);
     if (t==0)
-      while (__hip_atomic_load(a.fx_ready+g/(20/kMoeNb),__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT)<target)
+      while (__hip_atomic_load(a.fx_ready+g/((2*kMoeGuGroups)/kMoeNb),__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT)<target)
         __builtin_amdgcn_s_sleep(1);
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
@@ -495,22 +569,10 @@ template<int RM,int KMAX=5> __global__ void __launch_bounds__(128) PrefillMoeFxK
     __syncthreads();
   }
 }
-inline int PrefillFxLead() {
-  // A negative lead would stop every block from claiming X items while all
-  // wait on fx_ready, so a bad value is rejected.
-  static const int lead=[] {
-    const char* v=crucible::SwitchText("CRUCIBLE_PF_FX_LEAD");
-    if (!v) return kFxLead;
-    char* end=nullptr;
-    const long x=std::strtol(v,&end,10);
-    if (!*v || *end || x<0 || x>(1<<20)) {
-      std::fprintf(stderr,"CRUCIBLE_PF_FX_LEAD must be an integer in [0, 1048576]\n");
-      std::exit(2);
-    }
-    return (int)x;
-  }();
-  return lead;
-}
+inline int PrefillFxLead() { return kFxLead; }
+#if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_MOE_FX_TU)
+void LaunchPrefillMoeFxK(int rm, const PrefillMoe& a, int kmax);
+#elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_MOE_FX_TU)
 inline void LaunchPrefillMoeFx(int rm, const PrefillMoe& a, bool k6 = false) {
   const int lead=PrefillFxLead();
   if (k6) {
@@ -527,6 +589,7 @@ inline void LaunchPrefillMoeFx(int rm, const PrefillMoe& a, bool k6 = false) {
   else PrefillMoeFxKernel<2><<<2048,128>>>(a,lead);
 }
 
+#ifndef MODULAR_BUILD
 // The engine's MoE launches by the layer's PrefillMoeKmax (decode_support.h): 6 selects the K6
 // kernels as before; 7, 8, kPrefillMoeK7Half and kPrefillMoeK6Low the wide kernels (packed RM 2, 4 and 6 only).
 inline void LaunchPrefillMoeGemmK(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
@@ -537,7 +600,11 @@ inline void LaunchPrefillMoeGemmK(PrefillGemmShape g, const Exl3GemmJob* jobs, c
   else if (kmax == 8) LaunchPrefillMoeGemmWide<8>(g, jobs, items, count, half);
   else LaunchPrefillMoeGemm(g, jobs, items, count, kmax == 6, half);
 }
-inline void LaunchPrefillMoeFxK(int rm, const PrefillMoe& a, int kmax) {
+#endif
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillMoeFxK(int rm, const PrefillMoe& a, int kmax) {
   if (kmax < 7) return LaunchPrefillMoeFx(rm, a, kmax == 6);
   if (rm!=6 && rm!=4 && rm!=2) { std::fprintf(stderr,"K%d MoE queue supports RM 2, 4 and 6\n",kmax); std::abort(); }
   const int lead=PrefillFxLead();
@@ -559,7 +626,9 @@ inline void LaunchPrefillMoeFxK(int rm, const PrefillMoe& a, int kmax) {
     else PrefillMoeFxKernel<2,8><<<2048,128>>>(a,lead);
   }
 }
+#endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS (FX)
 
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
 // One wave per row: ten rounds of a wave argmax (ties to the lower expert),
 // so the k-th winner has the same rank as in MoeRouteKernel, and the weights
 // use the same expressions and sum order. Equal to MoeRouteKernel for rows
@@ -615,9 +684,10 @@ __global__ void __launch_bounds__(256) PrefillMoeRouteWaveKernel(const float* __
 }
 
 __global__ void __launch_bounds__(256) PrefillMoeMidKernel(PrefillMoe a) {
+  constexpr int kMidBlocks = kMoeInter / 128;
   const int w=blockIdx.x*8+(threadIdx.x>>5), lane=threadIdx.x&31;
-  if (w>=a.dispatch.rows*kSlots*5) return;
-  const int p=w/5, blk=w%5;
+  if (w>=a.dispatch.rows*kSlots*kMidBlocks) return;
+  const int p=w/kMidBlocks, blk=w%kMidBlocks;
   const bool shared=p>=a.dispatch.rows*kTopK;
   const int pair=shared ? p-a.dispatch.rows*kTopK : a.dispatch.pairs[p];
   const int e=shared ? kExperts : a.dispatch.selected[pair];
@@ -632,6 +702,7 @@ __global__ void __launch_bounds__(256) PrefillMoeMidKernel(PrefillMoe a) {
 #pragma unroll
   for (int i=0; i<4; ++i) dst[i]=__float2half(v[i]*kHadNorm);
 }
+#endif  // !MODULAR_BUILD || MODULAR_PREFILL_MOE_GEMM_F32_TU
 
 // LinOutBlock (S = 1) over an fp16 partial: 0 + p, then the same transform. Wht128Dpp gives Wht128's bits
 // without the ds_bpermute round trips; the combine calls it with whole waves.
@@ -650,9 +721,10 @@ __device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk,
 template<bool HALF=false, bool STORE_Y=false>
 __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
     const float* weights, const float* post, float* H,int ldh=kWide) {
+  constexpr int kCombBlocks = kHidden / 128;
   const int w=blockIdx.x*8+(threadIdx.x>>5), lane=threadIdx.x&31;
-  if (w>=a.dispatch.rows*20) return;
-  const int r=w/20, blk=w%20;
+  if (w>=a.dispatch.rows*kCombBlocks) return;
+  const int r=w/kCombBlocks, blk=w%kCombBlocks;
   float y[4]={};
   for (int k=0; k<kSlots; ++k) {
     const int pair=r*kTopK+k;
@@ -678,4 +750,41 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
     for (int i=0; i<4; ++i) H[(size_t)r*ldh+s*kHidden+c+i]+=gate*y[i];
   }
 }
+
+#ifdef MODULAR_BUILD
+void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts, int R);
+void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd);
+void LaunchPrefillMoeInputModular(bool packed, int R, PrefillMoe a);
+void LaunchPrefillMoeMidModular(int R, PrefillMoe a);
+void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMoe a,
+                                    const float* weights, const float* post, float* H, int ldh);
+#endif
+#ifdef MODULAR_PREFILL_MOE_GEMM_F32_TU
+void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts, int R) {
+  PrefillMoeRouteWaveKernel<<<(R + 7) / 8, 256>>>(logits, sel, wts, R);
+}
+void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
+  if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
+  else PrefillMoePlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
+}
+void LaunchPrefillMoeInputModular(bool packed, int R, PrefillMoe a) {
+  constexpr int kInBlocks = kHidden / 128;
+  if (packed) PrefillMoeInputPackedKernel<<<dim3(2 * kInBlocks, (R * kSlots + 15) / 16), 256>>>(a);
+  else PrefillMoeInputKernel<<<(R * kSlots * (2 * kInBlocks) + 7) / 8, 256>>>(a);
+}
+void LaunchPrefillMoeMidModular(int R, PrefillMoe a) {
+  PrefillMoeMidKernel<<<(R * kSlots * (kMoeInter / 128) + 7) / 8, 256>>>(a);
+}
+void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMoe a,
+                                    const float* weights, const float* post, float* H, int ldh) {
+  const int blocks = (R * (kHidden / 128) + 7) / 8;
+  if (store_y) {
+    if (half_pd) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(a, weights, post, H, ldh);
+    else PrefillMoeCombineKernel<false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
+  } else {
+    if (half_pd) PrefillMoeCombineKernel<true><<<blocks, 256>>>(a, weights, post, H, ldh);
+    else PrefillMoeCombineKernel<false><<<blocks, 256>>>(a, weights, post, H, ldh);
+  }
+}
+#endif
 }  // namespace crucible

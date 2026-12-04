@@ -222,7 +222,7 @@ void Budget() {
   Cache cache(kTwo, {}, 1, 1000, false);
   Wire(cache, tier);
   assert(Save(cache, Conversation(1)) && Save(cache, Conversation(2)) && Save(cache, Conversation(3)));
-  assert(tier.Drain(30));
+  assert(tier.Drain(kDrainS));
   Expect("budget", "budget", Open(cache, Next(1), &tier), "lost", kState);
 }
 // The writer cannot hold the evicted state (no host room): `spill`.
@@ -231,7 +231,7 @@ void Spill() {
   Cache cache(kTwo, {}, 1, 1000, false);
   Wire(cache, tier, 0);
   assert(Save(cache, Conversation(1)) && Save(cache, Conversation(2)) && Save(cache, Conversation(3)));
-  assert(tier.Drain(30));
+  assert(tier.Drain(kDrainS));
   Expect("spill", "spill", Open(cache, Next(1), &tier), "lost", kState);
 }
 // Defect 1: an evicted state whose write ends is on disk: the best tier is the disk, and the record is no loss.
@@ -248,7 +248,7 @@ void Durable() {
   LedgerTiers tiers = tier.Ledger(cache, Query(Next(1)));
   assert(tiers.disk.shared == kState && tiers.lost.shared == 0);
   release.set_value();
-  assert(tier.Drain(30));
+  assert(tier.Drain(kDrainS));
   tiers = tier.Ledger(cache, Query(Next(1)));
   assert(tiers.disk.shared == kState && tiers.lost.shared == 0);
   const BatchLedger got = LedgerVerdict(tiers, Next(1).size(), 0);
@@ -406,7 +406,7 @@ void Switch() {
     Cache cache(kTwo, {}, 1, 1000, false);
     Wire(cache, tier);
     assert(Save(cache, Conversation(1)));
-    assert(tier.FlushHost(cache) == 1 && tier.Drain(30));
+    assert(tier.FlushHost(cache) == 1 && tier.Drain(kDrainS));
     tier.NoteStop(cache);
     assert(tier.SaveLedger(cache));
   }
@@ -453,7 +453,7 @@ void Stage() {
   Tier tier(Options("states-stage"), false);
   const auto ids = Conversation(1);
   const auto state = Make(std::span<const int>(ids).first(kState), false, ids.size() - 1);
-  assert(tier.Disk().Spill(state->hist, Policy(), false, false, false, state, *state).empty() && tier.Drain(30));
+  assert(tier.Disk().Spill(state->hist, Policy(), false, false, false, state, *state).empty() && tier.Drain(kDrainS));
   const auto refused = tier.StageWith(Query(Next(1)), 0, [](const StateMeta&) { return StageAdmit{0, "room"}; });
   assert(refused.state == StageState::None && refused.tokens == kState);
   assert(std::string(StageWaitCause(refused)) == "room");

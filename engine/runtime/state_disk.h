@@ -99,6 +99,11 @@ inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefi
     settings.push_back(entry);
     if (entry.rfind("CRUCIBLE_ABLATE=", 0) == 0)
       settings.push_back("ablate_sha256=" + FileSha256(entry.substr(16)));
+    if (entry.rfind("CRUCIBLE_LOOP_ADAPTER=", 0) == 0) {
+      const std::string val = entry.substr(22);
+      const size_t comma = val.find(',');
+      settings.push_back("loop_adapter_sha256=" + FileSha256(comma == std::string::npos ? val : val.substr(0, comma)));
+    }
     // The sidecar's content, not only its path: a file that changes in place gives other MTP rows and drafts.
     if (entry.rfind("CRUCIBLE_MTP_SIDECAR=", 0) == 0)
       settings.push_back("mtp_sidecar_sha256=" + FileSha256(entry.substr(21)));

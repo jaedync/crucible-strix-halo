@@ -81,26 +81,36 @@ def _from_lib_dir(folder, root, source):
 
 
 def detect(host, work=None):
-    """Look for a HIP runtime in this order: the system ROCm folder, the folders of LD_LIBRARY_PATH, the private runtime
-    that setup made in WORK (the .crucible folder)."""
+    """Look for a HIP runtime in this order: a supported system or LD_LIBRARY_PATH runtime, the pinned private runtime
+    in WORK (.crucible/rocm-runtime), then an unsupported or unknown system/env runtime."""
+    fallback = None
     root = Path(host.rocm)
     version = _read(root / ".info/version")
     if version:
-        lib = root / "lib"
-        return Runtime(root, lib, version, classify(version), "system")
-    found = _from_lib_dir(root / "lib", root, "system")
-    if found:
-        return found
+        found = Runtime(root, root / "lib", version, classify(version), "system")
+        if found.state in ("current", "tested"):
+            return found
+        fallback = found
+    else:
+        found = _from_lib_dir(root / "lib", root, "system")
+        if found:
+            if found.state in ("current", "tested"):
+                return found
+            fallback = found
     for entry in (host.env.get("LD_LIBRARY_PATH") or "").split(":"):
         if entry:
             found = _from_lib_dir(entry, None, "env")
             if found:
-                return found
+                if found.state in ("current", "tested"):
+                    return found
+                if fallback is None:
+                    fallback = found
     if work is not None:
         found = private(work)
         if found:
-            return found
-    return Runtime(None, None, None, "none", "none")
+            if found.state in ("current", "tested") or fallback is None:
+                return found
+    return fallback if fallback is not None else Runtime(None, None, None, "none", "none")
 
 
 def private(work):

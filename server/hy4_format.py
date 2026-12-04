@@ -39,11 +39,77 @@ MODEL_TYPE = "hy_v4_flash"
 ALLOCATOR_ENV = {"HSA_DISABLE_FRAGMENT_ALLOCATOR": "1"}
 
 
-def is_hy4(checkpoint):
-    """True when the checkpoint's config.json names model_type hy_v4_flash. No config, or a config that does not
-    parse, means another family: that family's own loader reports the file."""
+# The Hy4-flash family (this release has no engine for it): the second public model
+# name of the family (server --model-name), and no draft head (requests run with spec 0).
+ENGINE_NAME = "crucible-hy4"
+MODEL_NAME = "hy4-flash"
+# generation_config.json fields that set a server sampling default (api.ServerDefaults), and the fields that carry
+# no sampling rule. Another field stops the start: the server must not drop a vendor sampling rule without a word.
+GENERATION_SAMPLING = ("temperature", "top_k", "top_p", "min_p")
+GENERATION_OTHER = frozenset({"bos_token_id", "eos_token_id", "pad_token_id", "do_sample", "transformers_version",
+                              "_from_model_config"})
+
+
+def generation_defaults(checkpoint):
+    """The server sampling defaults of the checkpoint's generation_config.json (the vendor default;
+    a serve flag and a request field win). The vendor file gives temperature 0.9, top_p 1, top_k 0 (its -1 is off).
+    do_sample false is greedy (temperature 0), as in transformers. No file gives {} (the built-in defaults). A file that
+    does not parse, a value of the wrong type, or a sampling field that the server has no default for raises ValueError."""
     try:
-        config = json.loads((Path(checkpoint) / "config.json").read_text(encoding="utf-8"))
+        text = (Path(checkpoint) / "generation_config.json").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    config = json.loads(text)
+    if not isinstance(config, dict):
+        raise ValueError("generation_config.json must hold one JSON object")
+    if unknown := sorted(set(config) - set(GENERATION_SAMPLING) - GENERATION_OTHER):
+        raise ValueError(f"generation_config.json field {unknown[0]} has no server default; set it with a serve flag "
+                         "or remove it")
+    if "do_sample" in config and type(config["do_sample"]) is not bool:
+        raise ValueError("generation_config.json do_sample must be true or false")
+    if config.get("do_sample") is False:
+        return dict(temperature=0)
+    defaults = {}
+    for name in GENERATION_SAMPLING:
+        if name not in config:
+            continue
+        value = config[name]
+        if type(value) not in (int, float):
+            raise ValueError(f"generation_config.json {name} must be a number")
+        if name == "top_k":
+            if value != int(value):
+                raise ValueError("generation_config.json top_k must be an integer")
+            value = max(int(value), 0)  # transformers and other engines: 0 or -1 is off
+        defaults[name] = value
+    return defaults
+
+
+K4MC_FORMAT = "hy4-exl3-mc"  # the K4-MC pack form: no config.json, one config a view
+K4MC_VIEWS = ("k8-compact", "k6-compact")  # the engine's --view (the first is the default)
+
+
+def is_k4mc(checkpoint):
+    """True when crucible_pack.json names the K4-MC pack form hy4-exl3-mc (the engine needs its Engram folder)."""
+    try:
+        pack = json.loads((Path(checkpoint) / "crucible_pack.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(pack, dict) and pack.get("format") == K4MC_FORMAT
+
+
+def config_path(checkpoint, view=None):
+    """The config file of a checkpoint: config.json, or for a K4-MC pack the config.kN.json of the view (k8-compact, the
+    default, or k6-compact)."""
+    if not is_k4mc(checkpoint):
+        return Path(checkpoint) / "config.json"
+    return Path(checkpoint) / ("config.k6.json" if view == "k6-compact" else "config.k8.json")
+
+
+def is_hy4(checkpoint):
+    """True when the checkpoint's config (config_path) names model_type hy_v4_flash. No config, or a config that does
+    not parse, means another family: that family's own loader reports the file."""
+    try:
+        config = json.loads(config_path(checkpoint).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return isinstance(config, dict) and config.get("model_type") == MODEL_TYPE

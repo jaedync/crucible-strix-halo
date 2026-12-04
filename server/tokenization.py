@@ -1,6 +1,6 @@
 """Checkpoint tokenization and Unicode-safe incremental decoding."""
 from pathlib import Path
-from . import hy4_format
+from . import hy4_format, qwen4_format
 from .api import ApiError, STOP_IDS
 from .content_tokens import ContentEncoder, MODES
 from .template import ChatTemplate, effort_option
@@ -13,10 +13,25 @@ class ModelTokenizer:
     def __init__(self, checkpoint, content_special_tokens="text"):
         """content_special_tokens: "text" encodes special-token strings in client content as text (RA-8);
         "parse" keeps the old rule, where they become control tokens."""
-        from tokenizers import Tokenizer
-        from tokenizers.decoders import DecodeStream
         if content_special_tokens not in MODES:
             raise ValueError("content_special_tokens must be text or parse.")
+        self.qwen4 = qwen4_format.is_qwen4(checkpoint)
+        if self.qwen4:
+            self.hy4 = False
+            self.qwen4_tokenizer = qwen4_format.load_qwen4_tokenizer(checkpoint)
+            self.qwen4_encoder = qwen4_format.Qwen4ChatEncoder(self.qwen4_tokenizer)
+            self.tokenizer = self.qwen4_tokenizer._hf_full or self.qwen4_tokenizer
+            self.tokenizer_path = self.qwen4_tokenizer.tokenizer_path
+            self.template = qwen4_format.Qwen4ChatTemplate(self.qwen4_encoder)
+            self.decode_stream = None
+            self.stop_ids = qwen4_format.STOP_IDS
+            self.think_end_id = qwen4_format.SPECIAL_IDS[qwen4_format.THINK_CLOSE]
+            self.content = None
+            self.turn_start = qwen4_format.IM_START
+            self.vision = QWEN_VISION
+            return
+        from tokenizers import Tokenizer
+        from tokenizers.decoders import DecodeStream
         path = Path(checkpoint) / "tokenizer.json"
         self.tokenizer_path = path
         self.tokenizer = Tokenizer.from_file(str(path))
@@ -36,9 +51,37 @@ class ModelTokenizer:
             if self.tokenizer.token_to_id(token) != token_id:
                 raise ValueError(f"The checkpoint has an unexpected special-token ID for {token}.")
 
+    def _qwen4_segments(self, request, add_generation_prompt=True, messages=None):
+        messages = request.messages if messages is None else messages
+        rendered = getattr(request, "render_tools", None)
+        tools = request.tools if rendered is None else rendered
+        prepared, available = qwen4_format.prepare_chat_inputs(messages, tools, request.tool_choice)
+        effort = qwen4_format.template_effort(
+            request.enable_thinking,
+            getattr(request, "effort_word", None),
+            level=getattr(request, "reasoning_effort", None),
+        )
+        preserve = getattr(request, "preserve_thinking", None)
+        return self.qwen4_encoder.encode(
+            prepared,
+            available,
+            add_generation_prompt=add_generation_prompt,
+            reasoning_effort=effort,
+            preserve_thinking=preserve,
+        )
+
+    def encode_chat(self, request, add_generation_prompt=True, messages=None):
+        """Encode a chat request directly through Qwen4ChatEncoder segments when on Qwen4."""
+        if getattr(self, "qwen4", False):
+            return self.qwen4_encoder.to_tokens(self._qwen4_segments(request, add_generation_prompt, messages))
+        return self.encode_prompt(*self.render_prompt(request, add_generation_prompt, messages))
+
     def render_prompt(self, request, add_generation_prompt=True, messages=None):
         """(rendered text, {sentinel: special-token string}). The table is empty, and the text is the old render,
         unless client content holds a special-token string (RA-8)."""
+        if getattr(self, "qwen4", False):
+            segs = self._qwen4_segments(request, add_generation_prompt=add_generation_prompt, messages=messages)
+            return "".join(s.text for s in segs), {}
         messages = request.messages if messages is None else messages
         rendered = getattr(request, "render_tools", None)
         tools, restore = (request.tools if rendered is None else rendered), {}
@@ -55,6 +98,8 @@ class ModelTokenizer:
         return self.render_prompt(request, add_generation_prompt)[0]
 
     def encode_prompt(self, text, restore=None):
+        if getattr(self, "qwen4", False):
+            return self.qwen4_tokenizer.tokenize_segment(text, allow_special=True)
         # The text mode encodes the pieces between added tokens in one parallel encode_batch: the same IDs as one
         # encode, and about 17 ms instead of 160 ms for a 128K prompt on the test machine.
         if getattr(self, "content", None) is None:
@@ -63,6 +108,17 @@ class ModelTokenizer:
 
     def encode(self, request):
         # A completion prompt is raw model input, so its special-token strings stay control tokens.
+        if getattr(self, "qwen4", False):
+            try:
+                if request.kind == "chat":
+                    return self.encode_chat(request, add_generation_prompt=True)
+                if isinstance(request.prompt, tuple):
+                    return list(request.prompt)
+                return self.qwen4_tokenizer.tokenize_segment(request.prompt, allow_special=True)
+            except ApiError:
+                raise
+            except Exception as error:
+                raise ApiError("The prompt could not be tokenized.", "messages" if request.kind == "chat" else "prompt") from error
         restore = None
         if request.kind == "chat":
             text, restore = self.render_prompt(request)
@@ -82,7 +138,10 @@ class ModelTokenizer:
     def cache_prefix_tokens(self, request, ids):
         if request.kind != "chat":
             return 0
-        prefix = self.encode_prompt(*self.render_prompt(request, add_generation_prompt=False))
+        if getattr(self, "qwen4", False):
+            prefix = self.encode_chat(request, add_generation_prompt=False)
+        else:
+            prefix = self.encode_prompt(*self.render_prompt(request, add_generation_prompt=False))
         images = getattr(request, "images", ())
         if images:
             prefix = expand_pads(prefix, images, getattr(self, "vision", QWEN_VISION))[0]
@@ -96,6 +155,22 @@ class ModelTokenizer:
         system = request.messages[:1] if request.messages and request.messages[0]["role"] == "system" else ()
         # The template needs a user turn. A sentinel turn marks where the shared block ends.
         sentinel = dict(role="user", content=SHARED_SENTINEL)
+        if getattr(self, "qwen4", False):
+            try:
+                segs = self._qwen4_segments(request, add_generation_prompt=False, messages=system + (sentinel,))
+            except ApiError:
+                return 0
+            sentinel_idx = next((i for i, s in enumerate(segs) if SHARED_SENTINEL in s.text), -1)
+            if sentinel_idx <= 0:
+                return 0
+            # Back up to the <|im_start|>user\n segment opening the sentinel turn.
+            cut = sentinel_idx - 1
+            while cut > 0 and not segs[cut].text.startswith(qwen4_format.IM_START):
+                cut -= 1
+            if cut <= 0:
+                return 0
+            prefix = self.qwen4_encoder.to_tokens(segs[:cut])
+            return len(prefix) if ids[:len(prefix)] == prefix else 0
         try:
             text, restore = self.render_prompt(request, add_generation_prompt=False, messages=system + (sentinel,))
         except ApiError:
@@ -116,8 +191,11 @@ class ModelTokenizer:
         """The forced close of a think block (see think_budget), tokenized once."""
         if not hasattr(self, "_think_close"):
             from .think_budget import close_ids
-            hy4 = dict(end_tag=hy4_format.THINK_END, before="", after="") if getattr(self, "hy4", False) else {}
-            self._think_close = close_ids(self.tokenizer, **hy4)
+            if getattr(self, "qwen4", False):
+                self._think_close = close_ids(self.qwen4_tokenizer, end_tag=qwen4_format.THINK_CLOSE, before="", after="")
+            else:
+                hy4 = dict(end_tag=hy4_format.THINK_END, before="", after="") if getattr(self, "hy4", False) else {}
+                self._think_close = close_ids(self.tokenizer, **hy4)
         return self._think_close
 
     def closed_think_ids(self, reasoning, ids=()):
@@ -128,6 +206,10 @@ class ModelTokenizer:
         "\\n\\n"), and then the next prompt leaves the replay tail inside the reasoning. `ids` are the generated
         IDs so far: an added token that the model wrote in its reasoning keeps its ID, as on the next turn.
         """
+        if getattr(self, "qwen4", False):
+            # Qwen4 uses compact <think>{reasoning.strip()}</think> with allow_special=False on reasoning data.
+            body = self.qwen4_tokenizer.tokenize_segment(reasoning.strip(), allow_special=False)
+            return tuple(body) + (qwen4_format.SPECIAL_IDS[qwen4_format.THINK_CLOSE],)
         from .think_budget import THINK_END
         # Hy4-flash renders <think>reasoning</think>answer: no newline before or after the end tag.
         hy4 = getattr(self, "hy4", False)
@@ -147,9 +229,13 @@ class ModelTokenizer:
         (http.keep_end_of_turn). The text mode encodes that string so when a client sends it back in its history."""
         cache = self.__dict__.setdefault("_end_of_turn_text", {})
         if token_id not in cache:
-            content = getattr(self, "content", None) or ContentEncoder(self.tokenizer, self.tokenizer_path)
-            name = self.tokenizer.id_to_token(token_id)
-            cache[token_id] = tuple(content.text_tokenizer().encode(name, add_special_tokens=False).ids)
+            if getattr(self, "qwen4", False):
+                name = self.qwen4_tokenizer.id_to_token(token_id)
+                cache[token_id] = tuple(self.qwen4_tokenizer.tokenize_segment(name, allow_special=False))
+            else:
+                content = getattr(self, "content", None) or ContentEncoder(self.tokenizer, self.tokenizer_path)
+                name = self.tokenizer.id_to_token(token_id)
+                cache[token_id] = tuple(content.text_tokenizer().encode(name, add_special_tokens=False).ids)
         return cache[token_id]
 
     def remember_output(self, ids, message):
@@ -166,13 +252,20 @@ class ModelTokenizer:
                 content.remember(text, content.generated_strings(self.decode, ids, text))
 
     def stream(self):
+        if getattr(self, "qwen4", False):
+            return self.qwen4_tokenizer.stream()
         return self.decode_stream(skip_special_tokens=False)
 
     def step(self, stream, token_id):
         if token_id in getattr(self, "stop_ids", STOP_IDS):
             return ""
+        if getattr(self, "qwen4", False):
+            return self.qwen4_tokenizer.step(stream, token_id)
         return stream.step(self.tokenizer, token_id) or ""
 
     def decode(self, ids):
         stop = getattr(self, "stop_ids", STOP_IDS)
-        return self.tokenizer.decode([token for token in ids if token not in stop], skip_special_tokens=False)
+        filtered = [token for token in ids if token not in stop]
+        if getattr(self, "qwen4", False):
+            return self.qwen4_tokenizer.decode(filtered, skip_special_tokens=False)
+        return self.tokenizer.decode(filtered, skip_special_tokens=False)

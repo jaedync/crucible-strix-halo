@@ -2,8 +2,10 @@
 // query heads of one row, including rows with different sparse selections.
 #pragma once
 #include "../ops.h"
+#if !defined(MODULAR_BUILD) || defined(MODULAR_QSA_TU)
 #include "prefill_qsa_select.h"
 #include "../../gfx1151/prefill_wmma.h"
+#endif
 
 namespace crucible::prefill {
 __host__ __device__ __forceinline__ size_t PrefillPoolOffset(int block, int dim) {
@@ -31,6 +33,19 @@ struct QsaPrefill {
   float* select_scratch = nullptr;
 };
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
+void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false);
+void LaunchQsaPrefillCb(QsaPrefill a, void (*mark)(void*, const char*), void* ctx,
+                        hipStream_t stream = nullptr, int skip = 0);
+template <class Mark>
+inline void LaunchQsaPrefill(QsaPrefill a, Mark mark, hipStream_t stream = nullptr, int skip = 0) {
+  auto cb = [](void* p, const char* name) { (*static_cast<Mark*>(p))(name); };
+  LaunchQsaPrefillCb(a, cb, &mark, stream, skip);
+}
+inline void LaunchQsaPrefill(QsaPrefill a, hipStream_t stream = nullptr) {
+  LaunchQsaPrefillCb(a, nullptr, nullptr, stream, 0);
+}
+#else
 // Completion interval includes a block that started in an earlier chunk.
 __global__ void __launch_bounds__(256) QsaPrefillPoolKernel(QsaArgs a) {
   __shared__ float x[256], red[8];
@@ -69,7 +84,7 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
   __shared__ __half probability[16][64], residual[LO ? 16 : 1][64], values[256][24];
   const QsaArgs q = a.input;
   const int r = Dense ? blockIdx.x * 16 : blockIdx.x;
-  const int group = Dense ? blockIdx.y / 12 : blockIdx.y;
+  const int group = Dense ? blockIdx.y / kQsaGqa : blockIdx.y;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int ns = Dense ? -1 : q.nsel[r];
   const int end = Dense ? q.pos0 + min(r + 16, q.R) : q.pos0 + r + 1;
@@ -80,9 +95,9 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
   for (int start = 0; start < n; start += 64) {
     if (wave < 4) {
       const int head = lane & 15, col = wave * 16 + (lane & 15), index = start + col;
-      const size_t qi = Dense ? ((size_t)(r + head) * 24 + blockIdx.y) * 256
-          : ((size_t)r * 24 + group * 12 + head) * 256;
-      const bool valid = Dense ? r + head < q.R : head < 12;
+      const size_t qi = Dense ? ((size_t)(r + head) * kQHeads + blockIdx.y) * 256
+          : ((size_t)r * kQHeads + group * kQsaGqa + head) * 256;
+      const bool valid = Dense ? r + head < q.R : head < kQsaGqa;
       const int pos = index < n ? (Dense ? index : QsaPosition(q, r, index)) : 0;
       F8 high = {}, low = {};
 #pragma clang loop unroll(disable)
@@ -166,9 +181,9 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
     for (int z = 0; z < 8; ++z) {
       const int head = FragmentRow(z), d = wave * 16 + part * 128 + (lane & 15);
       if constexpr (Dense) {
-        if (r + head < q.R) a.context[((size_t)(r + head) * 24 + blockIdx.y) * 256 + d] = output[part][z] / sums[head];
+        if (r + head < q.R) a.context[((size_t)(r + head) * kQHeads + blockIdx.y) * 256 + d] = output[part][z] / sums[head];
       } else {
-        if (head < 12) a.context[((size_t)r * 24 + group * 12 + head) * 256 + d] = output[part][z] / sums[head];
+        if (head < kQsaGqa) a.context[((size_t)r * kQHeads + group * kQsaGqa + head) * 256 + d] = output[part][z] / sums[head];
       }
     }
   }
@@ -177,8 +192,8 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
 template <bool LO>
 inline void LaunchQsaFlashSplit(QsaPrefill a, hipStream_t stream) {
   if (a.input.pos0 + a.input.R <= 2048)
-    QsaPrefillFlashKernel<true, LO><<<dim3((a.input.R + 15) / 16, 24), 256, 0, stream>>>(a);
-  else QsaPrefillFlashKernel<false, LO><<<dim3(a.input.R, 2), 256, 0, stream>>>(a);
+    QsaPrefillFlashKernel<true, LO><<<dim3((a.input.R + 15) / 16, kQHeads), 256, 0, stream>>>(a);
+  else QsaPrefillFlashKernel<false, LO><<<dim3(a.input.R, kKvHeads), 256, 0, stream>>>(a);
 }
 inline void LaunchQsaFlash(QsaPrefill a, hipStream_t stream = nullptr) {
   if (a.q_lo) LaunchQsaFlashSplit<true>(a, stream);
@@ -189,8 +204,14 @@ __global__ void __launch_bounds__(256) QsaPrefillGateKernel(QsaPrefill a) {
   __shared__ float output[256];
   const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, wave = t >> 5, lane = t & 31;
   const QsaArgs q = a.input;
-  const float gate = Sigmoid(q.q[((size_t)r * 24 + h) * 512 + 256 + t]);
-  const float x = a.context[((size_t)r * 24 + h) * 256 + t] * gate;
+  const float gate = Sigmoid(q.q[((size_t)r * kQHeads + h) * 512 + 256 + t]);
+  const float x = a.context[((size_t)r * kQHeads + h) * 256 + t] * gate;
+#ifdef QWEN4_MODEL_TARGET
+  if (!q.suh_o) {
+    q.xh_o[OutProjIndex(r, h * 256 + t, q.pack_rows, q.pack_off)] = __float2half(x);
+    return;
+  }
+#endif
   output[t] = RoundH(RoundH(x) * __half2float(q.suh_o[h * 256 + t]));
   __syncthreads();
   if (wave < 2) {
@@ -245,14 +266,17 @@ __global__ void __launch_bounds__(256) QsaPrefillQueryKernel(QsaPrefill f, int s
 // The cache half of a QSA prefill part: K/V rows, indexer pool blocks and raw indexer keys. Later chunks and
 // decode read only these; the select and flash stages produce this part's output rows.
 // cache_units: only units 24..32 of QsaPrepKernel (the query heads go to QsaPrefillQueryKernel).
-inline void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false) {
   // The cache-only path (last-layer pruning) has no select guard, so it checks its own bounds.
   if (q.R < 1 || q.R > 2048 || q.pos0 < 0 || q.sstride < (q.pos0 + q.R) / 4) {
     std::fprintf(stderr, "QSA prefill cache rows require 1..2048 rows and sufficient score stride\n");
     std::abort();
   }
-  if (cache_units) QsaPrepKernel<QsaArgs, 24><<<dim3(9, q.R), 256, 0, stream>>>(q);
-  else QsaPrepKernel<<<dim3(33, q.R), 256, 0, stream>>>(q);
+  if (cache_units) QsaPrepKernel<QsaArgs, kQHeads, false, false><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
+  else QsaPrepKernel<QsaArgs, 0, false, false><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
   const int completed = (q.pos0 + q.R) / 4 - q.pos0 / 4;
   if (completed) QsaPrefillPoolKernel<<<completed, 256, 0, stream>>>(q);
   LaunchQsaRetainRaw(q, stream);
@@ -282,7 +306,7 @@ inline void LaunchQsaPrefill(QsaPrefill a, Mark mark, hipStream_t stream = nullp
   }
   if (skip < 0 || skip >= q.R || skip % 16) { std::fprintf(stderr, "QSA prefill skip must be a multiple of 16 below R\n"); std::abort(); }
   LaunchQsaPrefillCache(q, stream, true);
-  QsaPrefillQueryKernel<2><<<dim3(12, q.R - skip), 256, 0, stream>>>(a, skip);
+  QsaPrefillQueryKernel<2><<<dim3(kQHeads / 2, q.R - skip), 256, 0, stream>>>(a, skip);
   mark("qsa_prep");
   a.input = QsaOutputRows(q, skip);
   const auto out = a.input;
@@ -292,9 +316,16 @@ inline void LaunchQsaPrefill(QsaPrefill a, Mark mark, hipStream_t stream = nullp
   mark("qsa_select");
   LaunchQsaFlash(a, stream);
   mark("qsa_flash");
-  QsaPrefillGateKernel<<<dim3(24, out.R), 256, 0, stream>>>(a);
+  QsaPrefillGateKernel<<<dim3(kQHeads, out.R), 256, 0, stream>>>(a);
 }
 inline void LaunchQsaPrefill(QsaPrefill a, hipStream_t stream = nullptr) {
   LaunchQsaPrefill(a, [](const char*) {}, stream);
 }
+#ifdef MODULAR_QSA_TU
+void LaunchQsaPrefillCb(QsaPrefill a, void (*mark)(void*, const char*), void* ctx,
+                        hipStream_t stream = nullptr, int skip = 0) {
+  LaunchQsaPrefill(a, [mark, ctx](const char* name) { if (mark) mark(ctx, name); }, stream, skip);
+}
+#endif
+#endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 }  // namespace crucible::prefill

@@ -57,6 +57,18 @@ class AsyncHead {
     ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
   }
 
+#ifdef QWEN4_MODEL_TARGET
+  void BeginBf16(const uint16_t* head_bf16, const float* x, const float* stacks, int R) {
+    HIP_OK(hipMemcpyAsync(x_, x, sizeof(float) * R * kHidden, hipMemcpyDeviceToDevice, 0));
+    HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
+    HIP_OK(hipEventRecord(ready_, 0));
+    HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
+    qwen4::LaunchBf16Linear(head_bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false,
+                            stream_);
+    ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
+  }
+#endif
+
   const float* Stacks() const { return stacks_; }
 
   std::vector<int> Finish(float* stacks, int R) {
@@ -74,8 +86,12 @@ class AsyncHead {
 
  private:
   template <int R> void Gemv(const Group& g) {
+#ifdef MODULAR_BUILD
+    LaunchLinGemvModular(R, false, true, g.d_front != nullptr, g.d_jobs, g.d_items, g.nitems, g.lds, stream_);
+#else
     if (g.d_front) LinGemvKernel<R, 6, true><<<g.nitems, 256, g.lds, stream_>>>(g.d_jobs, g.d_items, g.nitems);
     else LinGemvKernel<R><<<g.nitems, 256, g.lds, stream_>>>(g.d_jobs, g.d_items, g.nitems);
+#endif
   }
 
   std::map<int, Group> groups_;

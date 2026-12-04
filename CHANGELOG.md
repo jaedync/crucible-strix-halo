@@ -3,6 +3,82 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.41.1 (2026-12-04)
+
+Release v0.41.1 adds Day-0 support for Qwen/Qwen4-35B-A3B-FP8 on AMD Strix Halo (gfx1151), built on top of all
+v0.41.0 engine, server, and installer changes.
+
+### Qwen4-35B-A3B-FP8 engine
+
+- Added the `crucible-qwen4` engine target (`make qwen4-engine` or `cmake -DQWEN4_MODEL_TARGET=ON`), compiled for
+  Qwen4-35B-A3B geometry (40 layers, hidden 2048, 256 routed experts top-8, 32 GDN heads, 16 QSA heads, 1M native
+  context, layer-2 PLE, and MTP).
+- Implemented native gfx1151 kernels for BF16 dense decode GEMV, BF16 WMMA prefill GEMM, FP8 E4M3FN 128x128
+  block-scaled routed MoE (decode and BF16-WMMA prefill), and FP8/BF16 PLE n-gram gather (GPU-resident and host-mapped
+  `CRUCIBLE_PLE_HOST=1`). All 33 Qwen4 kernels compile with zero scratch and zero register spills on ROCm 7.2.4.
+- Verified live on Radeon 8060S (128 GB): 39.17 GB GPU payload plus 20.48 GB host-mapped FP8 PLE loads in 2.0 s warm
+  (6.3 s cold), with bit-exact parity between serial decode (`--spec 0`) and MTP speculation (`--spec 7`), and 31/32
+  bit-exact token parity between 4K WMMA prefill and decode GEMV.
+- Day-0 unoptimized rates on Radeon 8060S: 24.6 to 27.6 tok/s serial decode, 35.3 to 46.1 tok/s MTP (`--spec 7`), and
+  1,368 tok/s 4K bulk prefill. Kernel throughput optimizations follow in v0.41.2.
+
+### Qwen4 tokenizer, chat encoding, and server
+
+- Added `server/qwen4_format.py` implementing Qwen4 control-token-aware chat encoding, reasoning effort controls
+  (`off`, `low`, `medium`, `high`, `xhigh`), and Qwen4 XML tool-call parsing (including streaming).
+- `python3 -m server` auto-detects Qwen4 checkpoints from `config.json`, selects `build/engine/crucible-qwen4`, sets the
+  default model ID to `qwen4-35b-a3b`, and enables 1M native context.
+
+## v0.41.0 (2026-12-04)
+
+Release v0.41.0 folds the state folder refusal for YaRN contexts, streamlines Linux onboarding across
+major distributions, adds engine speedups for long conversations and sparse attention, fixes constrained sampling,
+and refreshes all README benchmark numbers.
+
+### Setup and install
+
+- Setup and `./crucible doctor` refuse `--state-dir` with a context above 262,144 tokens a session (YaRN), and tell
+  you why. install.sh gives the same refusal before it downloads anything. Before, setup ignored the
+  folder with no message. Thanks to @ilikenwf for the report.
+- When a YaRN context turns off a saved or default state folder, setup, `./crucible status`, `./crucible doctor` and
+  the stop messages give the reason. Setup now saves `--no-state-dir` as your choice, also with a YaRN context: the
+  cache stays in memory until you give `--state-dir DIR`.
+- install.sh wraps its body in one `{ ... }` group so a cut download runs nothing at any length. It also reads
+  `--state-disk-gib 08` as 8, warns on 20-digit `--state-disk-gib`, and stops with the allowed range for 20-digit
+  `--streams` and `--state-write-gib-day` without a raw `integer expected` line. After `--no-state-dir`, setup offers
+  `none` as its default.
+- `./crucible setup` and `./crucible doctor` detect Arch, Ubuntu, Debian, Fedora, and Bazzite hosts, steer users to
+  the pinned private ROCm runtime by default, and print distro-specific fixes up front for `render`/`video` groups,
+  `vm.max_map_count`, memory settings (`kho=off`, `rpm-ostree kargs`), Python 3.12 (`uv`), and missing binaries.
+- Added `docs/WHY_CRUCIBLE.md`, a plain-English guide to what Crucible is built for and when another engine fits
+  better, linked from the README.
+
+### Engine and build
+
+- A follow-up turn of a long conversation resumes from a saved point nearer to its end. In one test at 130K tokens,
+  the first token of a follow-up came after 1.6 s in place of 3.3 s, and of a second, different follow-up to the
+  same prompt after 1.6 s in place of 70 s. This applies with the default settings of `./crucible start`. The output
+  bytes do not change.
+- When 4 sessions send prompts with the same long start, a session copies the saved start of another session in
+  place of a new prefill. In one test (4 prompts with the same 32K start and different 2K ends), the last first token
+  came after 21.8 s in place of 71.0 s. This applies with the default settings of `./crucible start`. The output
+  bytes do not change.
+- Sparse attention above 262,144 tokens now uses a tiled GPU path, and batched decode residual projection uses a
+  single-read GPU path. The output bytes do not change.
+- Constrained sampling now applies logit masks before `top_p` and `min_p` truncation and handles `NaN` and `+Inf`
+  logits safely without corrupting the draw.
+- Added opt-in BF16 recurrent state storage (`CRUCIBLE_GDN_STATE_BF16=1`), runtime addon hooks for looped passes
+  (`T=2..8`) and per-request ablation, and a 36-unit CMake/Ninja build alongside the default Make build.
+
+### README
+
+- Correction to the v0.40.0 notes: only the 2 charts by context length have a warm-up run before their 32K point. The
+  chart by release still takes its 32K point from a cold run. The notes also said that the cold v0.39.0 point was low.
+  One check gave 65.2 tok/s on a cold first run and 68.3 tok/s computed for a warm run (4.05 pack, decode at 32K),
+  but the v0.40.0 runs do not show this effect clearly.
+- The speed table, the charts by context length, the chart by release, and the long-context table in the README give
+  the measured numbers of this release.
+
 ## v0.40.0 (2026-11-28)
 
 Release v0.40.0 makes bulk prefill faster: its MoE kernels decode the weights in a new instruction order. The output

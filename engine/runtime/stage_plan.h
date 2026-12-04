@@ -46,7 +46,7 @@ constexpr bool StageWidthsFuse() {
 }
 static_assert(StageWidthsFuse(), "every prefill linear group must take the fused packed GEMM (no fp32 partial)");
 
-constexpr int kStagePleWidth = 12800;       // PLE projection output floats per row (kv)
+constexpr int kStagePleWidth = kPleKvWidth;   // PLE projection output floats per row (kv)
 constexpr size_t kStageHalfBytes = 2;       // sizeof(__half)
 constexpr size_t kStageVisionRows = 4096;   // VisionEncoder::kChunk: the unfused vision groups' row limit
 constexpr size_t kStagePartialWidth = 16384;  // floats per row of the unfused workspace (PrefillLinear::Build)

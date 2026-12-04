@@ -26,6 +26,10 @@ struct SequenceState {
   // a bulk prefill or a restore may have left a GDN state in the lazy form (S and a per-head scale, see
   // engine/layers/kernels/prefill_gdn.h). The first small-row forward makes it S_true (Engine::MaterializeGdn).
   bool gdn_lazy = false;
+  // Opt-in BF16 recurrent state (CRUCIBLE_GDN_STATE_BF16=1): true while gstate holds tight BF16 matrices.
+  bool gdn_bf16 = false;
+  // True after snapshot restore when gstate may hold either FP32 or BF16 (resolved by in-buffer tag on first use).
+  bool gdn_bf16_unknown = false;
   float* ple_ring = nullptr;
   // Image request context (engine/model/flashnext/multimodal.h). Reset() keeps it: the request owner binds it before
   // the prompt and clears it when the request ends, so text requests always see a null table.
@@ -47,10 +51,13 @@ struct SequenceState {
   // Engine::SetStreamRope changes it, and only while hist is empty. Reset() keeps it.
   RopeMode rope_mode = RopeMode::Plain;
 
-  // One layer's pending GDN rows: [48 heads][pend rows][kPend]; 16 pend rows with a verify span (spec_span.h).
-  static size_t PendBytes() { return sizeof(float) * 48 * SpecPendRows(SpecSpanRows()) * kPend; }
+  // One layer's pending GDN rows: [kGdnHeads][pend rows][kPend]; 16 pend rows with a verify span (spec_span.h).
+  static size_t PendBytes() { return sizeof(float) * kGdnHeads * SpecPendRows(SpecSpanRows()) * kPend; }
   static size_t FixedBytes() {
-    return 36ull * (kGdnStateBytes + kGdnHistBytes + PendBytes()) + kPleRingBytes;
+    return size_t(kLayers - kLayers / kQsaPeriod) * (kGdnStateBytes + kGdnHistBytes + PendBytes()) + kPleRingBytes;
+  }
+  static size_t FixedBytesWithExtra(int extra_gdn) {
+    return FixedBytes() + size_t(extra_gdn > 0 ? extra_gdn : 0) * (kGdnStateBytes + kGdnHistBytes + PendBytes());
   }
   // The fixed-size buffers (fixed_state.h): every copy of a sequence's state visits this one list.
   std::vector<DeviceSpan> FixedSpans() const {
@@ -58,11 +65,12 @@ struct SequenceState {
     VisitFixedState(*this, PendBytes(), [&](const void* pointer, size_t bytes) { spans.push_back({pointer, bytes}); });
     return spans;
   }
-  static size_t Bytes(int ctx, bool compact = false, bool mtp = false, int mtp_rows = 0) {
-    return FixedBytes() + QsaSequenceCacheBytes(ctx, compact, mtp, MtpCapacity(ctx, mtp_rows));
+  static size_t Bytes(int ctx, bool compact = false, bool mtp = false, int mtp_rows = 0,
+                      int extra_gdn = 0, int extra_qsa = 0) {
+    return FixedBytesWithExtra(extra_gdn) + QsaSequenceCacheBytes(ctx, compact, mtp, MtpCapacity(ctx, mtp_rows), extra_qsa);
   }
-  static size_t ServeBytes(int ctx, bool compact, int mtp_rows = 0) {
-    return FixedBytes() + ServeQsaCacheBytes(ctx, compact, MtpCapacity(ctx, mtp_rows));
+  static size_t ServeBytes(int ctx, bool compact, int mtp_rows = 0, int extra_gdn = 0, int extra_qsa = 0) {
+    return FixedBytesWithExtra(extra_gdn) + ServeQsaCacheBytes(ctx, compact, MtpCapacity(ctx, mtp_rows), extra_qsa);
   }
   // mtp_rows 0: the MTP cache holds the whole context.
   static int MtpCapacity(int ctx, int mtp_rows) { return mtp_rows > 0 ? std::min(ctx, mtp_rows) : ctx; }
@@ -81,7 +89,8 @@ struct SequenceState {
     return spans;
   }
 
-  SequenceState(const Model& model, int ctx, bool compact = false, int mtp_rows = 0)
+  SequenceState(const Model& model, int ctx, bool compact = false, int mtp_rows = 0,
+                const std::vector<std::pair<int, bool>>& extra_layers = {})
       : capacity(ctx), mtp_capacity(MtpCapacity(ctx, mtp_rows)), compact_state(compact) {
     for (int l = 0; l <= kLayers; ++l) {
       if (l == kLayers && compact) continue;
@@ -99,6 +108,22 @@ struct SequenceState {
         gpend[l] = Zeros<float>(PendBytes() / sizeof(float));
       }
     }
+    int extra_gdn = 0;
+    for (const auto& [state_id, is_qsa] : extra_layers) {
+      if (is_qsa) {
+        QsaCache& c = qc[state_id];
+        c.k = Zeros<__half>((size_t)ctx * 512);
+        c.v = Zeros<__half>((size_t)ctx * 512);
+        c.raw_slots = compact ? kQsaRawSlots : 0;
+        c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : ctx) * 128);
+        c.ik_pool = Zeros<float>(QsaPoolFloats(ctx));
+      } else {
+        gstate[state_id] = Zeros<float>(kGdnStateBytes / sizeof(float));
+        ghist[state_id] = Zeros<float>(kGdnHistBytes / sizeof(float));
+        gpend[state_id] = Zeros<float>(PendBytes() / sizeof(float));
+        ++extra_gdn;
+      }
+    }
     ple_ring = Zeros<float>(kPleRingBytes / sizeof(float));
 #if CRUCIBLE_DEBUG_NONFINITE & 16
     // a fresh sequence has no KV row, so every row is above its length. Reads above the length
@@ -107,7 +132,7 @@ struct SequenceState {
     for (size_t i = 0; i < 4 * qc.size(); ++i) HIP_OK(hipMemset(const_cast<void*>(spans[i].pointer), 0xFF, spans[i].bytes));
 #endif
     // The admission formula and the copy list must name the same buffers.
-    if (!FixedStateMatches(*this, PendBytes(), FixedBytes()))
+    if (!FixedStateMatches(*this, PendBytes(), FixedBytesWithExtra(extra_gdn)))
       throw std::logic_error("sequence state buffers do not match SequenceState::FixedBytes");
   }
   void AllocateMtpCache() {
@@ -150,6 +175,8 @@ struct SequenceState {
   void Reset() {
     for (const auto& [l, s] : gstate) HIP_OK(hipMemset(s, 0, kGdnStateBytes));  // with the scale (0 means 1)
     gdn_lazy = false;
+    gdn_bf16 = false;
+    gdn_bf16_unknown = false;
     for (const auto& [l, h] : ghist) HIP_OK(hipMemset(h, 0, sizeof(float) * 16 * kGdnQkvWidth));
     HIP_OK(hipMemset(ple_ring, 0, sizeof(float) * 16 * kWide));
     hist.clear();

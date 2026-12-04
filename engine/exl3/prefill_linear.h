@@ -41,6 +41,7 @@ __host__ __device__ inline XfItem PrefillInItem(const LinJob* jobs, const XfItem
   const PrefillInIndex i = PrefillInItemAt(jobs[0].R, jobs[0].I, w);
   return {i.job, i.r, i.blk};
 }
+#if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_LINEAR_TU)
 __global__ void __launch_bounds__(256) PrefillLinInPackedKernel(const LinJob* __restrict__ jobs,
     const XfItem* __restrict__ items, int n) {
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -122,14 +123,44 @@ __global__ void __launch_bounds__(256) PrefillPackRowsKernel(const __half* src, 
   uint4* q = reinterpret_cast<uint4*>(dst + ((size_t)a * R + r) * 16);
   q[0] = p[0]; q[1] = p[1];
 }
+#endif  // !MODULAR_BUILD || MODULAR_PREFILL_LINEAR_TU
+
+#ifdef MODULAR_BUILD
+void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n);
+void LaunchPrefillLinInHalfModular(bool packed, const LinJob* jobs, const XfItem* items, int n, const __half* source);
+void LaunchPrefillLinInHalfJobsModular(const LinJob* jobs, int njobs, int n, const __half* source);
+void LaunchPrefillPackRowsModular(const __half* src, __half* dst, int R, int I);
+#endif
+#ifdef MODULAR_PREFILL_LINEAR_TU
+void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n) {
+  PrefillLinInPackedKernel<<<(n + 7) / 8, 256>>>(jobs, items, n);
+}
+void LaunchPrefillLinInHalfModular(bool packed, const LinJob* jobs, const XfItem* items, int n, const __half* source) {
+  if (packed) PrefillLinInHalfKernel<true><<<(n + 7) / 8, 256>>>(jobs, items, n, source);
+  else PrefillLinInHalfKernel<false><<<(n + 7) / 8, 256>>>(jobs, items, n, source);
+}
+void LaunchPrefillLinInHalfJobsModular(const LinJob* jobs, int njobs, int n, const __half* source) {
+  PrefillLinInHalfJobsKernel<<<(n + 7) / 8, 256>>>(jobs, njobs, n, source);
+}
+void LaunchPrefillPackRowsModular(const __half* src, __half* dst, int R, int I) {
+  PrefillPackRowsKernel<<<(PackRowsThreads(R, I) + 255) / 256, 256>>>(src, dst, R, I);
+}
+#endif
 
 // GEMM item shape: row tiles per item and the activation layout.
 struct PrefillGemmShape {
   int rm = 2;
   bool packed = false;
 };
-inline void LaunchPrefillGemm(PrefillGemmShape g, const Exl3GemmJob* jobs,
-                              const Exl3GemmItem* items, int count) {
+#if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_LINEAR_TU)
+void LaunchPrefillGemm(PrefillGemmShape g, const Exl3GemmJob* jobs,
+                       const Exl3GemmItem* items, int count);
+#elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_LINEAR_TU)
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPrefillGemm(PrefillGemmShape g, const Exl3GemmJob* jobs,
+                       const Exl3GemmItem* items, int count) {
   // exl3-gemm's measured dense choice: packed, register A order, no skips.
   if (g.packed) {
     if (g.rm == 16) Exl3GemmKernel<16,true,false,1,true,true,false,false><<<count,128>>>(jobs,items,count);
@@ -143,6 +174,7 @@ inline void LaunchPrefillGemm(PrefillGemmShape g, const Exl3GemmJob* jobs,
   else if (g.rm == 4) Exl3GemmKernel<4,true,false,1,false,false,true><<<count,128>>>(jobs,items,count);
   else Exl3GemmKernel<2,true,false,1,false><<<count,128>>>(jobs,items,count);
 }
+#endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS
 
 // k-step walk over the tiles of one column block in the front order
 // (front_order.h, split S): FrontTile(b, a) = base(a) + Col(b). base walks
@@ -498,6 +530,38 @@ inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, const LinJob* l
   else { std::fprintf(stderr, "internal error: wide prefill GEMM with K%d\n", kw); std::abort(); }
 }
 
+#ifdef MODULAR_BUILD
+void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
+                                 const Exl3GemmItem* items, int count, bool k6, bool front);
+void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+                                     const Exl3GemmItem* items, int count);
+template <class Epi>
+inline void LaunchPrefillGemmOutWithEpi(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
+                                        const Exl3GemmItem* items, int count, bool k6, bool front, const Epi& epi) {
+  LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front, epi);
+}
+template <class Epi>
+inline void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+                                            const Exl3GemmItem* items, int count, const Epi& epi) {
+  LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count, epi);
+}
+template <class Epi>
+inline void LaunchHalfGemmOutWithEpi(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items,
+                                     int count, const Epi& epi) {
+  HalfGemmOutKernel<kHalfKC, Epi><<<count, 128>>>(lin, jobs, items, count, epi);
+}
+#endif
+#ifdef MODULAR_PREFILL_LINEAR_TU
+void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
+                                 const Exl3GemmItem* items, int count, bool k6, bool front) {
+  LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front);
+}
+void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+                                     const Exl3GemmItem* items, int count) {
+  LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count);
+}
+#endif
+
 // Per-group GEMM shapes. By default they follow the chunk rows, as measured by
 // exl3-gemm and in the engine: about 10R/512 rows per expert, and out
 // projections need enough items for 40 CUs. CRUCIBLE_PF_TILES
@@ -510,11 +574,9 @@ struct PrefillTiles {
   // kernel. RM6 is also the fastest at 1024 to 3072 rows (about 20 to 60 rows per expert; verify-moe trace,
   // Pair + Gemm ms per layer, RM 2/4/6: 1024 8.52/7.94/7.42, 2048 14.10/12.17/11.46, 3072 -/16.69/15.49;
   // probably the experts with the most rows, which need several RM2 or RM4 row tiles, cause not measured).
-  // CRUCIBLE_PF_MOE_RM (2, 4, 6, 7 or 8) overrides it for tests.
   static constexpr int kPrefillMoeRm6Rows = 1024;
   PrefillGemmShape Moe(int R) const {
-    static const int big=crucible::SwitchText("CRUCIBLE_PF_MOE_RM") ? std::atoi(crucible::SwitchText("CRUCIBLE_PF_MOE_RM")) : 6;
-    return fixed ? moe : PrefillGemmShape{R >= kPrefillMoeRm6Rows ? big : 2, true};
+    return fixed ? moe : PrefillGemmShape{R >= kPrefillMoeRm6Rows ? 6 : 2, true};
   }
   // With the fused output transform, RM16 items run about 2x slower than RM8
   // in the engine at 4K (8-wave blocks; cause not found yet), so dense groups
@@ -532,6 +594,7 @@ inline PrefillTiles PrefillTilesFromEnv(PrefillTiles t) {
           {ParseRows(v[4]), v[5] != 0}};
 }
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 struct PrefillLinear {
   std::vector<LinJob> jobs;
   LinJob* linear = nullptr;
@@ -688,14 +751,33 @@ struct PrefillLinear {
       if (input_half) {
         if (shape.packed && !input && SharedSource()) {
           const int per = jobs[0].R * (jobs[0].I / 128);
+#ifdef MODULAR_BUILD
+          LaunchPrefillLinInHalfJobsModular(linear, (int)jobs.size(), per, input_half);
+#else
           PrefillLinInHalfJobsKernel<<<(per+7)/8,256>>>(linear,(int)jobs.size(),per,input_half);
-        } else if (shape.packed) PrefillLinInHalfKernel<true><<<(nin+7)/8,256>>>(linear,input,nin,input_half);
-        else PrefillLinInHalfKernel<false><<<(nin+7)/8,256>>>(linear,input,nin,input_half);
-      } else if (shape.packed) PrefillLinInPackedKernel<<<(nin+7)/8,256>>>(linear,input,nin);
-      else LinInKernel<<<(nin+7)/8,256>>>(linear,input,nin);
+#endif
+        } else {
+#ifdef MODULAR_BUILD
+          LaunchPrefillLinInHalfModular(shape.packed, linear, input, nin, input_half);
+#else
+          if (shape.packed) PrefillLinInHalfKernel<true><<<(nin+7)/8,256>>>(linear,input,nin,input_half);
+          else PrefillLinInHalfKernel<false><<<(nin+7)/8,256>>>(linear,input,nin,input_half);
+#endif
+        }
+      } else if (shape.packed) {
+#ifdef MODULAR_BUILD
+        LaunchPrefillLinInPackedModular(linear, input, nin);
+#else
+        PrefillLinInPackedKernel<<<(nin+7)/8,256>>>(linear,input,nin);
+#endif
+      } else LinInKernel<<<(nin+7)/8,256>>>(linear,input,nin);
     } else if (repack && !input_packed) {
       const LinJob& j = jobs[0];
+#ifdef MODULAR_BUILD
+      LaunchPrefillPackRowsModular(j.xh, repack, j.R, j.I);
+#else
       PrefillPackRowsKernel<<<(PackRowsThreads(j.R,j.I)+255)/256,256>>>(j.xh,repack,j.R,j.I);
+#endif
     }
     mark("lin_in");
     if (fused && transform_output) {
@@ -706,13 +788,40 @@ struct PrefillLinear {
           const LinJob& J = jobs[j];
           LaunchHalfCopy(J.K, hfront[j], J.tiles, HalfCopyOf(j), J.I, J.O);
         }
+#ifdef MODULAR_BUILD
+        if constexpr (sizeof...(EPI) == 0) LaunchHalfGemmOutModular(linear, hjobs, hitems, hcount);
+        else LaunchHalfGemmOutWithEpi(linear, hjobs, hitems, hcount, epi...);
+#else
         HalfGemmOutKernel<kHalfKC, EPI...><<<hcount, 128>>>(linear, hjobs, hitems, hcount, epi...);
+#endif
       } else if (wide) {
+#ifdef MODULAR_BUILD
+        if constexpr (sizeof...(EPI) == 0) LaunchPrefillGemmOutWideModular(wide,shape.rm,front,linear,gemm,items,count);
+        else LaunchPrefillGemmOutWideWithEpi(wide,shape.rm,front,linear,gemm,items,count,epi...);
+#else
         LaunchPrefillGemmOutWide(wide,shape.rm,front,linear,gemm,items,count,epi...);
+#endif
       } else if (split) {
+#ifdef MODULAR_BUILD
+        if constexpr (sizeof...(EPI) == 0) {
+          LaunchPrefillGemmOutModular(shape.rm,linear,gemm,items,count6,true,front);
+          LaunchPrefillGemmOutModular(shape.rm,linear,gemm,items+count6,count-count6,false,front);
+        } else {
+          LaunchPrefillGemmOutWithEpi(shape.rm,linear,gemm,items,count6,true,front,epi...);
+          LaunchPrefillGemmOutWithEpi(shape.rm,linear,gemm,items+count6,count-count6,false,front,epi...);
+        }
+#else
         LaunchPrefillGemmOut(shape.rm,linear,gemm,items,count6,true,front,epi...);
         LaunchPrefillGemmOut(shape.rm,linear,gemm,items+count6,count-count6,false,front,epi...);
-      } else LaunchPrefillGemmOut(shape.rm,linear,gemm,items,count,k6,front,epi...);
+#endif
+      } else {
+#ifdef MODULAR_BUILD
+        if constexpr (sizeof...(EPI) == 0) LaunchPrefillGemmOutModular(shape.rm,linear,gemm,items,count,k6,front);
+        else LaunchPrefillGemmOutWithEpi(shape.rm,linear,gemm,items,count,k6,front,epi...);
+#else
+        LaunchPrefillGemmOut(shape.rm,linear,gemm,items,count,k6,front,epi...);
+#endif
+      }
       mark("lin_gemm");
       return;
     }
@@ -731,5 +840,6 @@ struct PrefillLinear {
     Run(transform_input, transform_output, [](const char*) {});
   }
 };
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 }  // namespace crucible

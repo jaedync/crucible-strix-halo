@@ -16,14 +16,26 @@ namespace crucible {
 enum class RopeMode : uint8_t { Plain = 0, Yarn2 = 1, Yarn4 = 2 };
 inline constexpr int kRopeModes = 3;
 static_assert(kRopeModes == kRopeTableModes, "one engine table per RopeMode");
+#ifdef QWEN4_MODEL_TARGET
+inline constexpr int kRopeNativePositions = 1048576;
+inline constexpr int kRopeMaxPositions = 1048576;
+#else
 inline constexpr int kRopeNativePositions = 262144;
 inline constexpr int kRopeMaxPositions = 4 * kRopeNativePositions;  // 1,048,576: the largest YaRN factor
+#endif
 
 constexpr int RopeFactor(RopeMode mode) {
   return mode == RopeMode::Yarn4 ? 4 : mode == RopeMode::Yarn2 ? 2 : 1;
 }
 // The positions that a sequence in this mode may hold.
-constexpr int RopeMaxPositions(RopeMode mode) { return kRopeNativePositions * RopeFactor(mode); }
+constexpr int RopeMaxPositions(RopeMode mode) {
+#ifdef QWEN4_MODEL_TARGET
+  (void)mode;
+  return kRopeMaxPositions;
+#else
+  return kRopeNativePositions * RopeFactor(mode);
+#endif
+}
 // Whether `rows` more positions after `length` fit the mode (review M1: checked at the entry of every forward,
 // before a kernel writes state).
 constexpr bool RopeRowsFit(size_t length, int rows, RopeMode mode) {

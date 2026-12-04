@@ -222,8 +222,11 @@ def _ask_settings(args, host, repo):
     probe = _settings(args, host, repo)
     if args.models_dir is None:
         args.models_dir = Path(ask(f"Folder for the pack ({probe.spec.download_gb} GB)", str(probe.models_dir))).expanduser()
-    if args.state_dir is None and not args.no_state_dir:
-        answer = ask("Folder for the conversation cache on the disk (type none to keep it in memory)", str(probe.state_dir))
+    if args.state_dir is None and not args.no_state_dir and not probe.state_off_yarn:
+        # A YaRN context keeps the states in memory (issue 17): no question; the plan line says why.
+        # No folder (a saved --no-state-dir): the default is "none", the word of the question (issue 17 review L2).
+        default = "none" if probe.state_dir is None else str(probe.state_dir)
+        answer = ask("Folder for the conversation cache on the disk (type none to keep it in memory)", default)
         if answer.strip().lower() == "none":
             args.no_state_dir = True
         else:
@@ -330,33 +333,43 @@ RUNTIME_HINT = ("No HIP runtime (ROCm) was found. Install the current ROCm (10.1
 
 def runtime_answer(args, host, s, repo):
     """"yes" (download the private runtime), "no", "offer" (a dry run: it would ask) or "" (nothing to offer).
-    The offer is for a machine with no HIP runtime and a release engine (a source build needs the compiler of a system
-    ROCm). --private-runtime answers it. --yes, or no terminal, gives "no" and a hint. Enter means yes."""
+    The offer is for a machine with no supported HIP runtime and a prebuilt or release engine (a source build needs
+    the compiler of a system ROCm). --private-runtime answers it. --yes, or no terminal, gives "no" and a hint.
+    Enter means yes."""
     rt = rocm.detect(host, s.work)
-    if rt.state != "none":
+    if rt.state in ("current", "tested"):
         if args.private_runtime == "yes":
-            host.out(f"A HIP runtime is installed ({rt.source}, {rt.version or 'unknown version'}), so the private runtime is not needed.")
+            host.out(f"A supported HIP runtime is installed ({rt.source}, {rt.version or 'unknown version'}), so the private runtime is not needed.")
         return ""
-    if not doctor.release_engine(repo):
+    if not doctor.release_engine(repo) and not s.engine.exists():
         if args.private_runtime == "yes":
-            host.out("The private runtime is for the release engine. A source build needs the compiler of a system ROCm.")
+            host.out("The private runtime is for a prebuilt or release engine. A source build needs the compiler of a system ROCm, or install a release binary with install.sh.")
         return ""
     if args.private_runtime:
         return args.private_runtime
     if args.dry_run:
         return "offer"
     ask = host.prompt if host.is_tty else host.tty_prompt
+    hint = (
+        f"System ROCm {rt.version} is not tested (tested: 10.1 and 7.2.4). Run: ./crucible setup --private-runtime yes "
+        "(downloads an isolated ROCm 10.1 runtime into .crucible/rocm-runtime without changing system packages)."
+        if rt.state == "other"
+        else "System HIP libraries have an unknown ROCm version (tested: 10.1 and 7.2.4). Run: ./crucible setup --private-runtime yes "
+             "(downloads an isolated ROCm 10.1 runtime into .crucible/rocm-runtime without changing system packages)."
+        if rt.state == "unknown"
+        else RUNTIME_HINT
+    )
     if args.yes or ask is None:
-        host.out(RUNTIME_HINT)
+        host.out(hint)
         return "no"
     try:
-        host.out(runtime.offer_text(runtime.load_pin(), s.work))
+        host.out(runtime.offer_text(runtime.load_pin(), s.work, detected=rt))
     except runtime.RuntimeFailed as exc:
         host.out(f"The private runtime is not available: {exc}")
         return "no"
     answer = ask(RUNTIME_QUESTION, "y")
     if answer.strip().lower() in ("n", "no"):
-        host.out(RUNTIME_HINT)
+        host.out(hint)
         return "no"
     return "yes"
 
@@ -376,7 +389,7 @@ def status(host, repo):
             for line in causes:
                 host.out("  " + line)
     if s.state_dir is None:
-        host.out("conversation cache: in memory only (no state folder)")
+        host.out(settings_mod.memory_only_line(s))
         return 0
     host.out(f"conversation cache: {s.state_dir} (at most {s.state_disk_gib} GiB)")
     written = settings_mod.ledger_today(s.state_dir, host.clock())
@@ -469,6 +482,8 @@ def main(argv=None, host=None, repo=None):
         run.plan()
         if s.state_dir is not None:
             host.out(settings_mod.write_limit_line(s))
+        elif s.state_off_yarn:
+            host.out(settings_mod.memory_only_line(s))
         results = doctor.run_checks(host, s)
         host.out(doctor.format_text(results))
         bad = steps.download_stoppers(results)

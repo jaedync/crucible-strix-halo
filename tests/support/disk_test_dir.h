@@ -12,6 +12,12 @@
 #include <system_error>
 #include <vector>
 
+// The bound of an asserted writer drain in the disk-tier tests (assert(disk.Drain(kDrainS))): the writer must finish, not
+// finish fast. An fsync on the shared ext4 disk waits for the journal commit of the data of other processes: with two
+// gate runs and an engine build on the test machine, one 2 MB spill did not drain in 30 s (state_disk_test.cpp:224, Nov 29). A
+// writer that hangs still fails the assert, after this bound.
+inline constexpr double kDrainS = 600;
+
 // A fresh, empty directory for one test process.
 struct DiskTestDir {
   std::filesystem::path path;

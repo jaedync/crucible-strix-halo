@@ -47,11 +47,11 @@ def test_top20_score_is_a_lower_bound_of_the_full_kl():
 
 def test_a_rest_bucket_at_or_below_zero_is_clamped_and_counted():
     p_row = np.log(np.array([0.5, 0.5]))
-    q_logp = np.log(np.array([0.6, 0.5]))  # the 20 log-probabilities sum to 1.1, so the rest is negative
+    q_logp = np.log(np.array([0.50003, 0.50002]))  # rounding within MASS_TOLERANCE (1.00005), rest <= 0
     got = score_kl.row_kl(p_row, np.array([0, 1]), q_logp)
     assert got["q_rest_clamped"]
     assert got["q_rest"] == score_kl.REST_FLOOR
-    assert math.isfinite(got["kl"])
+    assert math.isfinite(got["kl"]) and got["kl"] >= 0.0
 
 
 def test_a_probability_row_cannot_pass_as_a_log_row():
@@ -127,3 +127,18 @@ def test_summary_statistics():
     assert s["median"] == pytest.approx(2.5)
     assert s["max"] == pytest.approx(4.0)
     assert s["p99"] == pytest.approx(float(np.percentile([1.0, 2.0, 3.0, 4.0], 99)))
+
+
+def test_unnormalized_q_mass_raises_and_within_tolerance_kl_is_nonnegative():
+    p_row = np.log(np.array([0.6, 0.3, 0.1, 1e-12]))
+    q_bad = np.log(np.array([0.50, 0.40, 0.25]))  # mass = 1.15 > 1 + MASS_TOLERANCE
+    with pytest.raises(ValueError, match="MASS_TOLERANCE|unnormalized|mass"):
+        score_kl.row_kl(p_row, np.array([0, 1, 2]), q_bad)
+    # Within MASS_TOLERANCE (1.00005): must not produce negative KL
+    p_tok0 = np.log(np.array([1.0 - 1e-11, 1e-11]))
+    q_tol = np.array([math.log(1.00005), -30.0])
+    got = score_kl.row_kl(p_tok0, np.array([0, 1]), q_tol)
+    assert math.isfinite(got["kl"]) and got["kl"] >= 0.0
+    # NaN in q_logp must raise
+    with pytest.raises(ValueError):
+        score_kl.row_kl(p_row, np.array([0, 1, 2]), np.array([float("nan"), -1.0, -2.0]))

@@ -70,6 +70,15 @@ class RuleTest(unittest.TestCase):
         rows[1]["cached_tokens"] = None
         self.assertEqual(soak.check(rows)["verdict"], "ERROR")
 
+    def test_zero_cached_tokens_on_repeat_turn_fails_even_for_short_prompt(self):
+        rows = [
+            {"session": "s0", "turn": 0, "prompt_tokens": 4000, "cached_tokens": 0, "completion_tokens": 10},
+            {"session": "s0", "turn": 1, "prompt_tokens": 8000, "cached_tokens": 0, "completion_tokens": 10},
+        ]
+        report = soak.check(rows)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertTrue(report["failures"])
+
 
 class ContentTest(unittest.TestCase):
     def test_deterministic_and_sized(self):

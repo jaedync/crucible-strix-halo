@@ -191,7 +191,7 @@ inline AblationSet ParseAblation(const std::vector<uint8_t>& bytes) {
       sc.Expect('}');
       if (fields != 7) Reject("missing dtype, shape or data_offsets for " + name);
       if (dtype != "F32") Reject(name + " must be F32, not " + dtype);
-      if (shape != std::vector<int64_t>{kHidden}) Reject(name + " must have shape [2560]");
+      if (shape != std::vector<int64_t>{kHidden}) Reject(name + " must have shape [" + std::to_string(kHidden) + "]");
       if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] - offsets[0] != int64_t(kHidden * 4) ||
           uint64_t(offsets[1]) > payload_bytes)
         Reject("data_offsets of " + name + " lie outside the payload or do not match the shape");

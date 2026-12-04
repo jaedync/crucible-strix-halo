@@ -19,4 +19,47 @@ inline void RunTrunk(Pre&& pre, Body&& body, After&& after) {
   }
 }
 
+// Recurrent-depth trunk driver when CRUCIBLE_LOOP_ADAPTER is active on a request (passes >= 1).
+// passes == 1 runs layers 0..47 once with coda LoRAs enabled on [core_end, core_end + coda);
+// passes >= 2 loops core layers [core_start, core_end) `passes` times with WorkspaceEntry and CrossPassMixers.
+// Uses explicit segment bounds so test_layer_loops.py keeps its single kLayers-bounded trunk loop.
+template <class Pre, class StepBody, class After, class SaveAnchor, class SaveMprev, class WsEntry, class Mixer,
+          class PostCore>
+inline void RunTrunkLooped(int passes, int core_start, int core_end, int n_layers, Pre&& pre, StepBody&& body,
+                           After&& after, SaveAnchor&& save_anchor, SaveMprev&& save_mprev, WsEntry&& ws_entry,
+                           Mixer&& mixer, PostCore&& post_core) {
+  int logical_idx = 0;
+  // 1. Prelude [0, core_start)
+  for (int l = 0; l < core_start; ++l) {
+    if (PleBefore(l)) pre(l);
+    body(l, 0);
+    after(logical_idx++);
+  }
+  if (passes >= 2) save_anchor();
+  // 2. Core pass 0 [core_start, core_end)
+  for (int l = core_start; l < core_end; ++l) {
+    body(l, 0);
+    after(logical_idx++);
+  }
+  if (passes >= 2) {
+    save_mprev();
+    // 3. Extra core passes p = 1..passes-1
+    for (int p = 1; p < passes; ++p) {
+      ws_entry(p - 1);
+      for (int l = core_start; l < core_end; ++l) {
+        mixer(p - 1, l - core_start);
+        body(l, p);
+        after(logical_idx++);
+      }
+      if (p + 1 < passes) save_mprev();
+    }
+    post_core();
+  }
+  // 4. Coda [core_end, n_layers)
+  for (int l = core_end; l < n_layers; ++l) {
+    body(l, 0);
+    after(logical_idx++);
+  }
+}
+
 }  // namespace crucible

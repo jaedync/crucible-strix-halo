@@ -45,6 +45,7 @@ constexpr int kPrefetch = 8;
 
 // ---- input transform ---------------------------------------------------
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 __global__ void __launch_bounds__(256) LinInKernel(const LinJob* __restrict__ jobs,
                                                    const XfItem* __restrict__ items, int n) {
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -63,6 +64,7 @@ __global__ void __launch_bounds__(256) LinInKernel(const LinJob* __restrict__ jo
 #pragma unroll
   for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
 }
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 // ---- output transform ----------------------------------------------------
 
@@ -165,6 +167,7 @@ __device__ __forceinline__ void LinWriteBlock(const LinJob& j, int r, int blk) {
   }
 }
 
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
 __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ jobs,
                                                     const XfItem* __restrict__ items, int n) {
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -172,6 +175,7 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
   const XfItem it = items[w];
   LinWriteBlock(jobs[it.job], it.r, it.blk);
 }
+#endif  // MODULAR_SKIP_SHARED_GLOBALS
 
 // ---- matvec ----------------------------------------------------------------
 
@@ -414,5 +418,12 @@ __global__ void __launch_bounds__(256) LinGemvKernel(const LinJob* __restrict__ 
     DispatchLinBaseline<R, 0, MaxK, Front>(K, job, item, xs);
   }
 }
+
+#ifdef MODULAR_BUILD
+void LaunchLinPolicyModular(int R, bool wide, bool has_k6, bool front, const LinJob* jobs, const GemvItem* items,
+                            int nitems, size_t lds, bool in, bool out);
+void LaunchLinGemvModular(int R, bool wide, bool has_k6, bool front, const LinJob* jobs, const GemvItem* items,
+                          int nitems, size_t lds, hipStream_t stream = nullptr);
+#endif
 
 }  // namespace crucible

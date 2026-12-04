@@ -307,6 +307,9 @@ _ZN8crucible7prefill12GdnLoadScaleERKNS0_10GdnPrefillEi	1	any
 _ZN8crucible7prefill7GdnBaseENS0_10GdnPrefillEii	1	any
 _ZN8crucible7prefill7GdnBaseENS0_10GdnPrefillEii	2	any
 _ZN8crucible8CNormLdsEPfiPKfS0_	1	32:128:257
+_ZN8crucible8HcDotsAtEiiiii	0	any
+_ZN8crucible8HcDotsAtEiiiii	2	32:-2147483648:768
+_ZN8crucible8HcDotsAtEiiiii	4	any
 _ZN8crucible8MoeSgMidEPKNS_6LinJobERS1_iii	2	any
 _ZN8crucible8MoeSgMidEPKNS_6LinJobERS1_iii	3	32:-134217728:134217728
 _ZN8crucible8TileStepILi0EEEii	0	32:-2147483646:-2147483648
@@ -314,8 +317,8 @@ _ZN8crucible8lin_ring10ChunkBytesEi	0	32:2:9
 _ZN8crucible9FrontTileEiiiii	2	any
 _ZN8crucible9FrontTileEiiiii	3	any
 _ZN8crucible9FrontTileEiiiii	4	any
-_ZN8crucible9ring_rows13SlotWordsRowsEi	0	32:2:17
-_ZN8crucible9ring_rows9StageRowsEi	0	32:2:17
+_ZN8crucible9ring_rows13SlotWordsRowsEi	0	any
+_ZN8crucible9ring_rows9StageRowsEi	0	any
 _ZNK8crucible3SgXILi1EE4LoadEiRA1_Dv4_j	1	32:-2147483647:-2147483648
 _ZNK8crucible3SgXILi2EE4LoadEiRA1_Dv4_j	1	32:-2147483647:-2147483648
 _ZNK8crucible3SgXILi3EE4LoadEiRA1_Dv4_j	1	32:-2147483647:-2147483648

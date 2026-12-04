@@ -39,6 +39,10 @@ class ServerDefaults:
     top_p: float = 1
     min_p: float = 0
     max_tokens: int | str = 128  # a count, or MAX_ALL
+    # The draft depth of a request that sends none, and the largest one. A family without a draft head (Hy4-flash:
+    # server/hy4_format.py) has 0 and 0, so its engine gets only spec 0 requests.
+    spec: int = 7
+    max_spec: int = 7
 
     @classmethod
     def checked(cls, **fields):
@@ -175,9 +179,9 @@ def boolean(value, field):
         raise ApiError(f"{field} must be true or false.", field)
     return value
 
-# OpenAI-style levels mapped to the template's three. "none" turns thinking off, as on Halogen and other engines.
-EFFORTS = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
-           "max": "xhigh"}
+# OpenAI-style levels mapped to the template's three. "none" and Qwen4's "off" turn thinking off.
+EFFORTS = {"off": None, "none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh",
+           "xhigh": "xhigh", "max": "xhigh"}
 TEMPLATE_KWARGS = {"enable_thinking", "preserve_thinking", "reasoning_effort"}
 
 def thinking_controls(body, default):
@@ -185,7 +189,7 @@ def thinking_controls(body, default):
     thinking.
 
     An explicit enable_thinking (top level or chat_template_kwargs) wins. Otherwise a reasoning_effort turns
-    thinking on, or off for "none". Otherwise the server default applies. The effort word is the client's word, None
+    thinking on, or off for "none"/"off". Otherwise the server default applies. The effort word is the client's word, None
     without one; two words of one level (high and max) agree, and the later word of EFFORTS applies.
     """
     kwargs = body.get("chat_template_kwargs", {})
@@ -198,7 +202,7 @@ def thinking_controls(body, default):
         raise ApiError("enable_thinking and chat_template_kwargs.enable_thinking disagree.", "enable_thinking")
     efforts = [source["reasoning_effort"] for source in (body, kwargs) if source.get("reasoning_effort") is not None]
     if any(not isinstance(effort, str) or effort not in EFFORTS for effort in efforts):
-        raise ApiError("reasoning_effort must be none, minimal, low, medium, high, xhigh, or max.", "reasoning_effort")
+        raise ApiError("reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.", "reasoning_effort")
     levels = {EFFORTS[effort] for effort in efforts}
     if len(levels) > 1:
         raise ApiError("reasoning_effort and chat_template_kwargs.reasoning_effort disagree.", "reasoning_effort")
@@ -315,7 +319,10 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
     count_field = "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
     fill = count_field not in body and defaults.max_tokens == MAX_ALL
     count = integer(MAX_COUNT if fill else body.get(count_field, defaults.max_tokens), count_field, 1, MAX_COUNT)
-    spec = integer(body.get("spec", 7), "spec", 0, 7)
+    spec = body.get("spec", defaults.spec)
+    if defaults.max_spec == 0 and type(spec) is int and spec > 0:
+        raise ApiError("spec: this model has no draft head. Send spec 0 or no spec.", "spec")
+    spec = integer(spec, "spec", 0, defaults.max_spec)
     draft_q = number(body.get("draft_q", 0.3), "draft_q", 0, 1)
     draft_head = body.get("draft_head", "64k")
     if draft_head not in ("full", "64k"):

@@ -33,7 +33,10 @@ def test_v0400_is_the_newest_release_above_v0390() -> None:
     heads = [line for line in TEXT.splitlines() if line.startswith("## ")]
     releases = [line for line in heads if line != "## Unreleased"]
     assert heads[: len(heads) - len(releases)] in ([], ["## Unreleased"])
-    assert releases[:3] == [HEAD, "## v0.39.0 (2026-11-26)", "## v0.38.1 (2026-11-23)"]
+    # The next release (v0.41.0) can stand above v0.40.0.
+    i = releases.index(HEAD)
+    assert releases[:i] in ([], ["## v0.41.0 (2026-12-04)"])
+    assert releases[i : i + 3] == [HEAD, "## v0.39.0 (2026-11-26)", "## v0.38.1 (2026-11-23)"]
 
 
 def test_the_v0390_section_equals_the_v0390_release_notes() -> None:
@@ -92,3 +95,24 @@ def test_each_bullet_is_one_change_of_a_few_lines_and_each_line_fits() -> None:
         assert len(body.splitlines()) <= 4, body
     for line in _section().splitlines():
         assert len(line) <= 120, line
+
+
+# The v0.40.0 section is public (the v0.40.0 release notes); it stays as published. A fix to its text goes into the
+# section above it (## Unreleased, then the next release). sha256 of the section (from "## v0.40.0 " to the next "## ")
+# in the private and the public CHANGELOG of v0.40.0 (the same bytes).
+V0400_SHA256 = "e6acf766f53b1faa44f77f352e9faa39af71dc4ed684c76c9ecfca0f2dd8c98c"
+
+
+def test_the_v0400_section_equals_the_v0400_release_notes() -> None:
+    assert hashlib.sha256(_section().encode()).hexdigest() == V0400_SHA256
+
+
+def test_the_text_above_v0400_corrects_the_scope_of_the_warm_32k_point() -> None:
+    # The v0.40.0 notes say "the 32K point of each chart" comes after a warm-up run, and that the cold v0.39.0 point "was
+    # low". Only the 2 charts by context length have the warm-up run; the chart by release takes its 32K point from a
+    # cold run (its method did not change). The only data for "low" is one check: 65.2 tok/s cold, 68.3 warm (4.05
+    # decode at 32K), and the v0.40.0 runs do not show the effect clearly.
+    above = _flat(TEXT[: TEXT.index(f"{HEAD}\n")])
+    for words in ("v0.40.0 notes", "only the 2 charts by context length", "warm-up run", "chart by release",
+                  "cold run", "65.2 tok/s", "68.3 tok/s"):
+        assert words in above, words

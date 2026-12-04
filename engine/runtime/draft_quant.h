@@ -35,8 +35,10 @@ __global__ void __launch_bounds__(256) DraftQGemvKernel(const uint4* __restrict_
                                                         const __half* __restrict__ xh, int n, int V,
                                                         float* __restrict__ logits, float* __restrict__ maxima) {
   constexpr int L = DraftQLoads(kHidden, BITS);  // uint4 per row
-  constexpr int P = 160 / L, PPW = 16 / BITS, NS = 16 / P, H = kHidden / 2;
-  static_assert(P * L == 160 && 16 % P == 0 && NR <= kDraftQMaxRows);
+  constexpr int kLaneLoads = kHidden / 512;
+  constexpr int kStepLoads = 32 * kLaneLoads;
+  constexpr int P = kStepLoads / L, PPW = 16 / BITS, NS = 16 / P, H = kHidden / 2;
+  static_assert(P * L == kStepLoads && 16 % P == 0 && NR <= kDraftQMaxRows);
   constexpr uint32_t kMask = ((1u << BITS) - 1) * 0x10001u;
   extern __shared__ uint32_t xs_raw[];  // [NR][kHidden / 2] half2 (the engine's one dynamic LDS name and type)
   const __half2* xs = reinterpret_cast<const __half2*>(xs_raw);
@@ -49,12 +51,12 @@ __global__ void __launch_bounds__(256) DraftQGemvKernel(const uint4* __restrict_
 #pragma unroll
   for (int r = 0; r < NR; ++r) best[r] = -INFINITY;
   const int base = blockIdx.x * 128 + wave * 16;
-  uint4 raw[5];
-  float scale[5];
-  auto load = [&](int step, uint4 (&w)[5], float (&sc)[5]) {
+  uint4 raw[kLaneLoads];
+  float scale[kLaneLoads];
+  auto load = [&](int step, uint4 (&w)[kLaneLoads], float (&sc)[kLaneLoads]) {
     const int row0 = base + step * P;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kLaneLoads; ++j) {
       const int c = lane + 32 * j;
       w[j] = LoadNT(words + (size_t)row0 * L + c);
       sc[j] = __half2float(scales[(size_t)row0 * L + c]);
@@ -66,8 +68,8 @@ __global__ void __launch_bounds__(256) DraftQGemvKernel(const uint4* __restrict_
     // One row: the next step's loads fly during the dots. More rows: enough ALU work per load, and the registers of
     // the second set would spill.
     constexpr bool kAhead = NR == 1;
-    uint4 next[5];
-    float next_scale[5];
+    uint4 next[kLaneLoads];
+    float next_scale[kLaneLoads];
     if (kAhead && step + 1 < NS) load(step + 1, next, next_scale);
     const int row0 = base + step * P;
     float acc[NR][P];
@@ -76,7 +78,7 @@ __global__ void __launch_bounds__(256) DraftQGemvKernel(const uint4* __restrict_
 #pragma unroll
       for (int q = 0; q < P; ++q) acc[r][q] = 0.f;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kLaneLoads; ++j) {
       const int c = lane + 32 * j, p = c / L, k = c % L;
       const uint32_t w4[4] = {raw[j].x, raw[j].y, raw[j].z, raw[j].w};
       float part[NR];
@@ -120,7 +122,7 @@ __global__ void __launch_bounds__(256) DraftQGemvKernel(const uint4* __restrict_
     if (step + 1 < NS) {
       if constexpr (kAhead) {
 #pragma unroll
-        for (int j = 0; j < 5; ++j) raw[j] = next[j], scale[j] = next_scale[j];
+        for (int j = 0; j < kLaneLoads; ++j) raw[j] = next[j], scale[j] = next_scale[j];
       } else {
         load(step + 1, raw, scale);
       }
@@ -274,8 +276,8 @@ class DraftQuantHead {
         tiles_(weights.tiles), svh_(weights.svh) {
     if ((bits != 4 && bits != 2) || head.I != kHidden || weights.I != kHidden || (K_ != 5 && K_ != 6) ||
         head.K != K_ || blocks_ < 1 || blocks_ > kDraftQMaxBlocks || weights.O != V_ || weights.front_s) {
-      std::fprintf(stderr, "low-bit draft head needs a 2560-input K5 or K6 block head of 1..%d blocks\n",
-                   kDraftQMaxBlocks);
+      std::fprintf(stderr, "low-bit draft head needs a %d-input K5 or K6 block head of 1..%d blocks\n",
+                   kHidden, kDraftQMaxBlocks);
       std::exit(2);
     }
     const int wpr = DraftQWords(kHidden, bits), ng = DraftQScales(kHidden, bits);
@@ -291,12 +293,7 @@ class DraftQuantHead {
     for (int c0 = 0; c0 < blocks_; c0 += kChunk) {
       const int count = std::min(kChunk, blocks_ - c0);
       HIP_OK(hipMemcpy(ids, blocks.data() + c0, count * sizeof(int), hipMemcpyHostToDevice));
-      if (K_ == 6)
-        Exl3DenseRowsKernel<6><<<dim3(kHidden / 16, count), 256>>>(head.tiles, head.svh, ids, kHidden, head.O,
-                                                                  head.front_s, dense);
-      else
-        Exl3DenseRowsKernel<5><<<dim3(kHidden / 16, count), 256>>>(head.tiles, head.svh, ids, kHidden, head.O,
-                                                                  head.front_s, dense);
+      LaunchExl3DenseRows(K_, count, head.tiles, head.svh, ids, kHidden, head.O, head.front_s, dense);
       HIP_OK(hipGetLastError());
       HIP_OK(hipMemcpy(host.data(), dense, (size_t)count * 128 * kHidden * sizeof(__half), hipMemcpyDeviceToHost));
       const int rows = count * 128;

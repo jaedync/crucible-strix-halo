@@ -31,7 +31,7 @@ HINT = "To run it as a service: ./crucible service install"
 
 # Item 10: a failed machine check stops the pack download (about 100 GB) before it starts. These checks do not stop it: a busy
 # GPU or port passes when the other program stops, setup makes the key file itself, and the disk check blocks the download already.
-DOWNLOAD_GOES_ON = frozenset({"gpu-free", "port", "key-file", "disk-models", "pack"})
+DOWNLOAD_GOES_ON = frozenset({"gpu-free", "port", "key-file", "disk-models", "pack", "engine"})
 ANYWAY_QUESTION = "These checks failed, so the server cannot start yet. Download the pack anyway? (y/N)"
 
 
@@ -110,6 +110,8 @@ class Setup:
         self.say(f"Pack {s.pack} ({s.spec.revision}), server on {s.base_url}, work folder {s.work}")
         if s.state_dir is not None:
             self.say(settings_mod.write_limit_line(s))
+        elif s.state_off_yarn:
+            self.say(settings_mod.memory_only_line(s))
         results = []
         failed = []
         if self.runtime == "yes":
@@ -258,7 +260,8 @@ class Setup:
 
     # steps ------------------------------------------------------------------------------------------
     def step_check(self, results):
-        results.extend(doctor.run_checks(self.host, self.s, measure=self.measure_disk))
+        results.extend(doctor.run_checks(self.host, self.s, measure=self.measure_disk,
+                                         offer_private_runtime=self.runtime != "no"))
         bad = [r for r in results if r.status == "fail"]
         for r in results:
             if r.status in ("fail", "warn"):
@@ -399,6 +402,8 @@ class Setup:
             res = h.runner.run(argv + ["SPLIT=0"], cwd=s.repo, env=env, log=log)
         if res.rc != 0 or not s.engine.exists():
             raise StepFailed(f"make failed (log: {s.work / 'build.log'}). Last lines: " + res.out[-400:])
+        results[:] = [r for r in results if r.id != "engine"] + doctor.engine_results(s)
+        self._block(results)
         return "built build/engine/crucible"
 
     def step_config(self, results):
@@ -487,6 +492,8 @@ class Setup:
         if pid is not None and h.runner.alive(pid):
             self.say(f"  The server from an earlier run is still running (process {pid}).")
         else:
+            if not s.engine.exists() and not doctor.release_engine(s.repo):
+                raise StepFailed(f"the engine binary {s.engine} is missing.\n" + doctor.engine_missing_fix(s))
             causes = logcause.last_stop(s.work / "server.log")
             if causes:
                 self.say(f"  The last server stopped. From {s.work / 'server.log'}:")

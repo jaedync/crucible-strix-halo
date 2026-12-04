@@ -395,8 +395,9 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16))) 
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
       __half* xh = reinterpret_cast<__half*>(xs);
       const int lane = threadIdx.x & 31;
-      for (int t = threadIdx.x >> 5; t < rows * 5; t += 8) {
-        const int r = t / 5, blk = t % 5;
+      constexpr int kMidBlocks = kMoeInter / 128;
+      for (int t = threadIdx.x >> 5; t < rows * kMidBlocks; t += 8) {
+        const int r = t / kMidBlocks, blk = t % kMidBlocks;
         float gv[4], uv[4];
         LinOutBlock(sj[0], r, blk, gv);
         LinOutBlock(sj[1], r, blk, uv);
@@ -433,5 +434,9 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16))) 
       for (int i = 0; i < kMoeStageWords; ++i) a.sync[i] = 0;
   }
 }
+
+#ifdef MODULAR_BUILD
+void LaunchMoeStageModular(int kr, int grid, size_t lds, const MoeStageArgs& a);
+#endif
 
 }  // namespace crucible

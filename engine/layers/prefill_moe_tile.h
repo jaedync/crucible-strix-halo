@@ -14,6 +14,41 @@
 
 namespace crucible {
 constexpr int kTileRm = 12;                         // row tiles per item: tile_rows 192
+constexpr int kTileRows = 16 * kTileRm;
+constexpr int kTileFxLead = 32;
+inline int PrefillTileFxLead() { return kTileFxLead; }
+inline bool PrefillMoeTileShape(PrefillGemmShape g, bool half_pd, int kmax) {
+  return g.packed && g.rm == 6 && half_pd && PrefillMoeTileKmax(kmax);
+}
+constexpr bool kPrefillMoePc = true;
+constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
+constexpr bool PrefillMoePcOn(int kmax) { return kPrefillMoePc && PrefillMoePcKmax(kmax); }
+
+#if defined(MODULAR_BUILD) && !defined(MODULAR_MOE_TILE_TU) && !defined(MODULAR_MOE_TILE_PAIR_LO_TU) && !defined(MODULAR_MOE_TILE_PAIR_HI_TU) && !defined(MODULAR_MOE_TILE_PAIR_K75_TU)
+void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead);
+void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
+void LaunchPrefillMoePcEngineModular(int kmax, const PrefillMoe& a, int lead);
+void LaunchPrefillMoePcDownEngineModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
+
+template <int MUT = 0>
+inline void LaunchPrefillMoeTilePair(int kmax, const PrefillMoe& a, int lead) {
+  static_assert(MUT == 0, "modular build exports MUT=0 only");
+  LaunchPrefillMoeTilePairModular(kmax, a, lead);
+}
+template <int MUT = 0>
+inline void LaunchPrefillMoeTileDown(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+  static_assert(MUT == 0, "modular build exports MUT=0 only");
+  LaunchPrefillMoeTileDownModular(kmax, jobs, items, count);
+}
+template <bool ON = kPrefillMoePc>
+inline void LaunchPrefillMoePcEngine(int kmax, const PrefillMoe& a, int lead) {
+  if constexpr (ON) LaunchPrefillMoePcEngineModular(kmax, a, lead);
+}
+template <bool ON = kPrefillMoePc>
+inline void LaunchPrefillMoePcDownEngine(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+  if constexpr (ON) LaunchPrefillMoePcDownEngineModular(kmax, jobs, items, count);
+}
+#else
 constexpr int kTileSlots = 3;                       // row group g (0..3) owns row tiles g, g + 4, g + 8
 constexpr int kTileCols = 4;                        // column group cg (0, 1) owns column tiles 4 cg .. 4 cg + 3
 constexpr int kTileBufWords = 8 * kGemmWaveWords;   // the 8 decoded tiles of one side and k step
@@ -22,12 +57,12 @@ constexpr int kTileBufWords = 8 * kGemmWaveWords;   // the 8 decoded tiles of on
 // A of one side and k step in LDS: two planes, plane h holds halves 8 h .. 8 h + 7 of the 192 rows at a 4-word
 // row stride, and plane 1 starts TileAPlane<MUT>() words after plane 0 (a whole plane and a skew). The 12-word row
 // stride of the B tiles gave 9% LDS bank conflicts here (counters, Oct 24). The skew of 32 words (half of 64 banks)
-// still gave 9.6% (TileDown) and 12.6% (PcFatPair) on the t41 unit of Nov 23: a wave sees 32 banks (below), so plane 1
+// still gave 9.6% (TileDown) and 12.6% (PcFatPair) in the bench of Nov 23: a wave sees 32 banks (below), so plane 1
 // fell on the banks of plane 0 in every A store. kTileAPlane is the footprint (room for the 32-word skew), so both
 // skews have the same LDS size, occupancy and buffer bases.
 constexpr int kTileAPlane = 16 * kTileRm * 4 + 32;
 constexpr int kTileAWords = 2 * kTileAPlane;
-// moe-lds: the LDS bank model of gfx11 (RDNA3 ISA, LDS chapter): 128 KB per WGP in 64 one-dword banks, in two sets of
+// The LDS bank model of gfx11 (RDNA3 ISA, LDS chapter): 128 KB per WGP in 64 one-dword banks, in two sets of
 // 32; a wave uses the set of its SIMD pair, so for one wave the bank of dword d is d % 32 (not d % 64). One ds clock
 // serves 32 dwords: 8 lanes of a b128 op, 16 lanes of a b64 op.
 constexpr int kLdsWaveBanks = 32;
@@ -59,10 +94,10 @@ constexpr bool TileAStoresBankFree(int p) {
       }
   return true;
 }
-// Switch (moe-lds, compile time): true puts plane 1 16 words past a whole plane (the A stores have no bank conflict);
+// Switch (compile time): true puts plane 1 16 words past a whole plane (the A stores have no bank conflict);
 // false gives the old 32-word skew. Only LDS addresses change: the same bytes go to the same WMMA operands in the same
 // order, so the outputs are bitwise equal. MUT kTileMutPlane32 (bench only) is the old skew with the switch on.
-// OFF: the moe-lds bench of Nov 24 (the test machine, layer 24, 16,512 rows) gave a MoE save of -0.56%, below the kill line of
+// OFF: the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%, below the kill line of
 // 1.25%, so the engine keeps the 32-word skew (the trunk device code).
 constexpr bool kTileAPlaneSkew16 = false;
 constexpr int kTileMutPlane32 = 35;
@@ -96,7 +131,7 @@ constexpr int kTileMutDeepW = 9, kTileMutDeepA = 10, kTileMutDeep = 11;
 // One A fragment (12), one B fragment (13) or one of each (15) read from LDS per k step and reused; 14: no decode, no
 // A loads, no weight loads (the WMMAs, the LDS fragment reads and the barriers only). Wrong outputs, timing bounds.
 constexpr int kTileMutOneA = 12, kTileMutOneB = 13, kTileMutBare = 14, kTileMutOneAB = 15;
-// p1-critpath (bench only, wrong outputs): the down kernel skips its pd stores; an empty asm takes the accumulators, so
+// Mutant (bench only, wrong outputs): the down kernel skips its pd stores; an empty asm takes the accumulators, so
 // the WMMAs stay.
 constexpr int kTileMutNoStore = 40;
 // TileBodyPipe of depth 2 (16) or 3 (17); 18 and 19: depth 1 and 2 with the fewer-VALU decode and the weight
@@ -183,7 +218,7 @@ __device__ __forceinline__ void TileDecodeFast(uint32_t w0, uint32_t w1, uint32_
   TileMul1Pairs(p, P);
 }
 
-// p1-decode: TileDecodeFast's instructions in one scheduled asm block. The multiplies
+// Scheduled decode: TileDecodeFast's instructions in one scheduled asm block. The multiplies
 // are inline asm (op_sel and .h/.l reads), so the compiler put each v_mad_u32_u16 right after its v_pk_mul_lo_u16
 // and put no s_delay_alu next to them. On gfx11 a VALU op that reads the result of one of the 4 VALU ops before it
 // stalls the ALU, and the SIMD issues nothing else meanwhile (Mesa aco_insert_delay_alu.cpp). The ISA model of
@@ -193,7 +228,7 @@ __device__ __forceinline__ void TileDecodeFast(uint32_t w0, uint32_t w1, uint32_
 // of TileDecodeFast, so of DecodeLane.
 // Switch (compile time): kTileDecodeSched true gives the engine kernels the scheduled blocks. MUT kMutDecodeSched
 // (bench) is the other form of the switch, so a bench can time both forms in one build (with the switch on, MUT
-// kMutDecodeSched gives the old decode). On since p1-decsw (night unit p1-decode: layer 24 MoE save 1.85%, byte-exact).
+// kMutDecodeSched gives the old decode). On since v0.40.0 (layer 24 MoE save 1.85%, byte-exact).
 constexpr int kMutDecodeSched = 44;
 constexpr bool kTileDecodeSched = true;
 // Bench variant (exact): the scheduled decode, and TileBody (down) reads the A fragments and the first B fragment of
@@ -383,7 +418,11 @@ __device__ __forceinline__ void TileBody(const Exl3GemmJob& j, int m0, int b0, u
   constexpr int T = TileDwords(K), kBuf = S * kTileBufWords;
   const int lane = threadIdx.x & 31, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int side = w >> 3, cg = (w >> 2) & 1, g = TileGroup(w), A = j.I / 16;
-  const LaneWindow<K> win(lane);
+  // Keep LaneWindow<K> inside the active K branch: hoisting all K branches' offsets above the outer item loop
+  // of PrefillMoeTileDownKernel adds 30+ live VGPRs and causes a 32 B/lane spill at amdgpu_waves_per_eu(8).
+  int win_lane = lane;
+  if constexpr (S == 1) asm volatile("" : "+v"(win_lane));
+  const LaneWindow<K> win(win_lane);
   const auto rs = StreamRsrc(j.tiles + (size_t)(b0 + (w & 7)) * A * T, A * T * 4);
   const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4, o2 = ((win.d0 + 2) % T) * 4;
   const uint32_t xbytes = (uint32_t)j.Xrows * j.I * 2;
@@ -537,7 +576,9 @@ __device__ __forceinline__ void TileBodyPipe(const Exl3GemmJob& j, int m0, int b
   constexpr int T = TileDwords(K), kBuf = S * kTileBufWords, kU = D == 3 ? 6 : 2;  // unroll: lcm(2, D)
   const int lane = threadIdx.x & 31, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int side = w >> 3, cg = (w >> 2) & 1, g = TileGroup(w), A = j.I / 16;
-  const LaneWindow<K> win(lane);
+  int win_lane = lane;
+  asm volatile("" : "+v"(win_lane));
+  const LaneWindow<K> win(win_lane);
   const auto rs = StreamRsrc(j.tiles + (size_t)(b0 + (w & 7)) * A * T, A * T * 4);
   const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4, o2 = ((win.d0 + 2) % T) * 4;
   const uint32_t xbytes = (uint32_t)j.Xrows * j.I * 2;
@@ -815,7 +856,7 @@ __device__ __forceinline__ void PrefillFxIdle() {
 template <int KMAX, int MUT = 0>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8)))
 PrefillMoeTilePairKernel(PrefillMoe a, int lead) {
-  constexpr int per = 10 / kMoeNb;  // pairs per unit
+  constexpr int per = kMoeGuGroups / kMoeNb;  // pairs per unit
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords];
   __shared__ int claim;
   const int t = threadIdx.x, grp = __builtin_amdgcn_readfirstlane(t >> 7), side = __builtin_amdgcn_readfirstlane(t >> 8);
@@ -868,21 +909,9 @@ PrefillMoeTilePairKernel(PrefillMoe a, int lead) {
   }
 }
 
-// X queue lead of the tile gate/up kernel, unless CRUCIBLE_PF_FX_LEAD is set (then its value, as for the other
-// launches). 32 instead of kFxLead (128): gate/up 25.7 -> 25.1 ms at 8,192 rows and 46.7 -> 46.0 at 16,512 (bench,
-// layer 24 routes); 0 and 16 are slower. The lead changes only the claim order, not the bytes.
-constexpr int kTileFxLead = 32;
-inline int PrefillTileFxLead() {
-  static const int lead = crucible::SwitchText("CRUCIBLE_PF_FX_LEAD") ? PrefillFxLead() : kTileFxLead;
-  return lead;
-}
-
-// The tile path: packed RM6 shapes with the fp16 pd (the engine's 4,096+ row launches), for every KMAX code of
-// the RM6 kernels. tile_rows must be 16 kTileRm in the plan and both kernels.
-constexpr int kTileRows = 16 * kTileRm;
-inline bool PrefillMoeTileShape(PrefillGemmShape g, bool half_pd, int kmax) {
-  return g.packed && g.rm == 6 && half_pd && PrefillMoeTileKmax(kmax);
-}
+// X queue lead of the tile gate/up kernel. 32 instead of kFxLead (128): gate/up 25.7 -> 25.1 ms at 8,192 rows and
+// 46.7 -> 46.0 at 16,512 (bench, layer 24 routes); 0 and 16 are slower. The lead changes only the claim order, not the bytes.
+// (kTileFxLead, PrefillTileFxLead, kTileRows, and PrefillMoeTileShape are defined at the top of this header.)
 // Grids: 2 blocks of 16 waves (gate/up) and 4 of 8 waves (down) per WGP; the blocks loop over the queues.
 template <int MUT = 0> inline void LaunchPrefillMoeTilePair(int kmax, const PrefillMoe& a, int lead) {
   switch (kmax) {
@@ -934,10 +963,7 @@ constexpr int kPcDepth = 2, kPcPrio = 1, kPcXDist = 10;
 // against the tile gate/up on real routes (layers 8, 24, 40 of a cold 32K prompt, 5 valid pairs each): MoE -4.0 to
 // -4.3% at 8,320 rows and -2.2 to -3.1% at 16,512 rows, xg, xu, xd and pd byte-equal at every layer and shape, the
 // mutants differ. False gives the tile kernels. A compile-time switch: no new CRUCIBLE_* name (SWITCH_CEILING).
-constexpr bool kPrefillMoePc = true;
-// The KMAX codes with kernels (the 3.05 and 4.05 sets); the others keep the tile kernels.
-constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
-constexpr bool PrefillMoePcOn(int kmax) { return kPrefillMoePc && PrefillMoePcKmax(kmax); }
+// (kPrefillMoePc, PrefillMoePcKmax, and PrefillMoePcOn are defined at the top of this header.)
 
 // The X producer of a gate/up claim (XD > 0, the D1 queue rule): G claim g writes the X values of the same
 // claim slot c = g % 5 of unit g / 5 + XD. Producer p takes the 128-column block cb = c + 5 p of that unit, both
@@ -1086,7 +1112,7 @@ constexpr int kPcMutFatCs = 32;
 // issue only the WMMAs and barriers in it (NoLds), and NoLds with bare producers (WmmaOnly: the WMMA, barrier, X claim
 // and epilogue floor of the kernel structure).
 constexpr int kPcMutNoLds = 33, kPcMutWmmaOnly = 34;
-// p1-critpath removal mutants (wrong outputs, timing bounds). Each one removes
+// Removal mutants (wrong outputs, timing bounds). Each one removes
 // one cost of the fat gate/up kernel and keeps the rest. NoDecode: the producers store the raw weight words as the
 // decoded tile (the weight loads and the LDS stores stay; the trellis decode VALU goes). NoStage: the epilogue stage
 // stores (the kPairPad rows) are skipped; the mid step reads stale LDS. NoOut: the xd stores (the global output of the
@@ -1094,7 +1120,7 @@ constexpr int kPcMutNoLds = 33, kPcMutWmmaOnly = 34;
 // (the prologue barrier stays, so every wave takes the same barrier count); a compiler-only fence keeps the code order.
 // The values of a skipped store go to an empty asm (PcFakeUse, one float each), so the compiler keeps the WMMAs. A
 // first form with the stores behind a run-time false condition, NoSync with no fence, fake uses of whole 8-float
-// tuples, and a mutant with no mid step spilled 336 to 1,320 VGPRs (644 to 1,316 bytes of scratch, kernel_tu ROCm
+// tuples, and a mutant with no mid step spilled 336 to 1,320 VGPRs (644 to 1,316 bytes of scratch, ROCm
 // 7.2.4): such a mutant measures the spills, not the removed cost.
 constexpr int kPcMutNoDecode = 36, kPcMutNoStage = 37, kPcMutNoOut = 38, kPcMutNoSync = 39;
 // NoPad (H3 exact bound): the stage stores stay (the same count) at lane-linear addresses, so no store has a bank
@@ -1541,7 +1567,7 @@ __device__ __forceinline__ void PcFatPairItem(const PrefillMoe& a, const Exl3Gem
 // FAT: the fat consumer map (8 consumers, producers 8 .. 11, 3 X claim groups: 6 X items per claim).
 template <int KMAX, int MUT, int XD, int D, int PRIO, bool PROD, bool FAT = false>
 __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32_t* lds, int& claim) {
-  constexpr int per = 10 / kMoeNb, kGroups = (FAT ? kFatPairWaves : kPcPairWaves) / 4, P0 = FAT ? 8 : 16;
+  constexpr int per = kMoeGuGroups / kMoeNb, kGroups = (FAT ? kFatPairWaves : kPcPairWaves) / 4, P0 = FAT ? 8 : 16;
   const int w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), grp = __builtin_amdgcn_readfirstlane(threadIdx.x >> 7);
   const int side = PROD ? (w - P0) >> 1 : FAT ? (w >> 1) & 1 : w >> 3, T = a.tile_rows;
   const int ng = PrefillUniform(a.item_counts[0]) / 2;
@@ -1593,7 +1619,7 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
         uint32_t* rows = lds + kTilePairWords;
         const int t = PcTid();
         if constexpr (PROD) {
-          const int lane = t & 31, cb = g % per + 5 * (w - P0);
+          const int lane = t & 31, cb = g % per + per * (w - P0);
           xp.xh = PrefillUniform(a.xh);
           xp.dg = PrefillUniform(a.gu[e * 2].xh);
           xp.du = PrefillUniform(a.gu[e * 2 + 1].xh);
@@ -1827,4 +1853,48 @@ inline void LaunchPrefillMoePcDownEngine(int kmax, const Exl3GemmJob* jobs, cons
   else if constexpr (ON && kPcFat) LaunchPrefillMoeTileDown(kmax, jobs, items, count);
   else if constexpr (ON) LaunchPrefillMoePcDown<ON ? 0 : 1>(kmax, jobs, items, count);
 }
+#ifdef MODULAR_MOE_TILE_PAIR_LO_TU
+void LaunchPrefillMoeTilePairLoModular(int kmax, const PrefillMoe& a, int lead) {
+  switch (kmax) {
+    case 5: PrefillMoeTilePairKernel<5, 0><<<512, 512>>>(a, lead); break;
+    case 6: PrefillMoeTilePairKernel<6, 0><<<512, 512>>>(a, lead); break;
+    case 7: PrefillMoeTilePairKernel<7, 0><<<512, 512>>>(a, lead); break;
+    default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
+  }
+}
+#endif
+#ifdef MODULAR_MOE_TILE_PAIR_HI_TU
+void LaunchPrefillMoeTilePairHiModular(int kmax, const PrefillMoe& a, int lead) {
+  switch (kmax) {
+    case 8: PrefillMoeTilePairKernel<8, 0><<<512, 512>>>(a, lead); break;
+    case kPrefillMoeK6Low: PrefillMoeTilePairKernel<kPrefillMoeK6Low, 0><<<512, 512>>>(a, lead); break;
+    default: std::fprintf(stderr, "MoE tile path: no kernel set for KMAX %d\n", kmax); std::abort();
+  }
+}
+#endif
+#ifdef MODULAR_MOE_TILE_PAIR_K75_TU
+void LaunchPrefillMoeTilePairK75Modular(const PrefillMoe& a, int lead) {
+  PrefillMoeTilePairKernel<kPrefillMoeK7Half, 0><<<512, 512>>>(a, lead);
+}
+#endif
+#ifdef MODULAR_MOE_TILE_TU
+void LaunchPrefillMoeTilePairLoModular(int kmax, const PrefillMoe& a, int lead);
+void LaunchPrefillMoeTilePairHiModular(int kmax, const PrefillMoe& a, int lead);
+void LaunchPrefillMoeTilePairK75Modular(const PrefillMoe& a, int lead);
+void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead) {
+  if (kmax == 5 || kmax == 6 || kmax == 7) LaunchPrefillMoeTilePairLoModular(kmax, a, lead);
+  else if (kmax == kPrefillMoeK7Half) LaunchPrefillMoeTilePairK75Modular(a, lead);
+  else LaunchPrefillMoeTilePairHiModular(kmax, a, lead);
+}
+void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+  LaunchPrefillMoeTileDown<0>(kmax, jobs, items, count);
+}
+void LaunchPrefillMoePcEngineModular(int kmax, const PrefillMoe& a, int lead) {
+  LaunchPrefillMoePcEngine<kPrefillMoePc>(kmax, a, lead);
+}
+void LaunchPrefillMoePcDownEngineModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+  LaunchPrefillMoePcDownEngine<kPrefillMoePc>(kmax, jobs, items, count);
+}
+#endif
+#endif  // MODULAR_BUILD && !MODULAR_MOE_TILE_TU && !MODULAR_MOE_TILE_PAIR_LO_TU && !MODULAR_MOE_TILE_PAIR_HI_TU
 }  // namespace crucible

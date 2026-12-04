@@ -24,6 +24,8 @@ def test_the_cause_comes_from_the_lines_after_the_last_ready_line(tmp_path):
 def configured(tmp_path, log_text, ready_after=10 ** 6):
     host = wire(tmp_path, runner=FakeRunner(), http=FakeHttp(ready_after=ready_after))
     repo = make_repo(tmp_path)
+    (repo / "build/engine").mkdir(parents=True, exist_ok=True)
+    (repo / "build/engine/crucible").write_text("#!/bin/sh\n")
     (repo / ".crucible").mkdir()
     (repo / ".crucible/config.json").write_text("{}")
     (repo / ".crucible/server.log").write_text(log_text)

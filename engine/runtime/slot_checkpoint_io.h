@@ -72,6 +72,10 @@ struct SlotCheckpointIO {
     state.hist = point.hist;
     state.retained = buffer.retained;
     state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(state);
   }
   // the host snapshot of a Frontier point while the stream holds later rows.
   // The buffer holds Spans(state, length) as Save copied them; the rows below the point are the stream's own, written
@@ -137,6 +141,7 @@ struct SlotCheckpointIO {
     if (mtp) {
       auto expected = ConversationStateIO::Layout(target, false);
       expected.emplace_back(kLayers, target.compact_state ? kQsaRawSlots : 0);
+      std::sort(expected.begin(), expected.end());
       if (expected != layout) throw std::runtime_error("snapshot raw cache layout changed");
     }
     // With mpos 0 the MTP layer has no span, so these are Restore's spans also before EnsureMtpCache.
@@ -154,6 +159,10 @@ struct SlotCheckpointIO {
     // As Restore: the target's state is complete when the open goes on.
     HIP_OK(hipStreamSynchronize(0));
     target.gdn_lazy = true;
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(target);
     target.hist = std::move(hist);
     target.retained = buffer.retained;
   }

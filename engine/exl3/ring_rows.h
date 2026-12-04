@@ -241,4 +241,9 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
   }
 }
 
+#ifdef MODULAR_BUILD
+void LaunchLinRingRowsModular(int R, bool front, int grid, const LinJob* jobs, const GemvItem* items, int nitems,
+                              bool out);
+#endif
+
 }  // namespace crucible

@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 if sys.version_info < (3, 12):
-    sys.exit("Crucible needs Python 3.12 or newer. This is Python %d.%d. Run: python3.12 ./crucible ..." % sys.version_info[:2])
+    sys.exit("Crucible needs Python 3.12 or newer. This is Python %d.%d. Run: python3.12 ./crucible ... (or: uv run --python 3.12 ./crucible ...)" % sys.version_info[:2])
 
 from crucible_cli.cli import main  # noqa: E402
 

@@ -5,6 +5,7 @@ These documents are part of the public source tree.
 | Document | Content |
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | From a new machine to a running server, step by step, with a check after each step |
+| [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |
 | [RESULTS.md](RESULTS.md) | Release data, method, hardware limits and the dated history of earlier tables |

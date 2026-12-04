@@ -147,8 +147,7 @@ int main(int argc,char** argv) {
     for (int rep=0;rep<7;++rep) {
       EngineStateIO::Restore(engine,saved,prefix);
       const double begin=Now();
-      if (R<=kMaxRows) engine.Forward(tokens.data(),R,0,1);
-      else engine.ForwardVerifySpans({VerifySpan{0,std::vector<int>(tokens.begin(),tokens.begin()+R),0,1}});
+      engine.Forward(tokens.data(),R,0,1);
       if (rep>=2) times.push_back((Now()-begin)*1000);
     }
     const auto counts=engine.ExpertCounts();

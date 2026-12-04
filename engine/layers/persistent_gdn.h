@@ -166,7 +166,7 @@ PersistentGdnKernel(PersistentGdnArgs a) {
     // The in-proj stream has ended. While compute runs LinOut and the
     // recurrence, warm this block's head state and its out-proj tiles.
     uint32_t sink = 0;
-    for (int h = blockIdx.x; h < 48; h += gridDim.x)
+    for (int h = blockIdx.x; h < kGdnHeads; h += gridDim.x)
       sink = persistent_gdn::PrefetchSpan(a.gdn.state + (size_t)h * 128 * 128, 128 * 128 * 4, sink);
     sink = persistent_gdn::PrefetchPhase<Front>(a.out, sink);
     if (sink == 0x9e3779b9u) a.error[0] = sink;
@@ -207,7 +207,7 @@ PersistentGdnKernel(PersistentGdnArgs a) {
     PersistentLinOut(ct, task, a.in.jobs, a.in.out, a.in.nout);
   PersistentGridBarrier(ct);
   persistent_gdn::StampClock(a.clocks, ct, 5);
-  for (int task = blockIdx.x; task < 48; task += gridDim.x) PersistentGdn(ct, task, a.gdn);
+  for (int task = blockIdx.x; task < kGdnHeads; task += gridDim.x) PersistentGdn(ct, task, a.gdn);
   PersistentGridBarrier(ct);
   persistent_gdn::StampClock(a.clocks, ct, 6);
   persistent_gdn::RingPhase<false, Front>(a.out, payload, ring, xs, seq, ct);

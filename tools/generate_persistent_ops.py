@@ -63,7 +63,7 @@ def scheduled_body(source, name):
     result = re.sub(r'\n[ \t]*(?:if constexpr \([^)]*\) )?PublishWeights\([^;]*\);', '', result)
     if name == 'GdnKernel':
         # The reference template's default cache policy: plain state loads and stores.
-        result = '\n  constexpr int CACHE = 0;\n  constexpr bool STREAM_STORE = false;' + result
+        result = '\n  constexpr int CACHE = 0;\n  constexpr bool STREAM_STORE = false;\n  using StateT = float;' + result
         result = '\n#if CRUCIBLE_PERSISTENT_GDN_SERIAL\n  a.R = 1; a.replay = 0; a.commit = 1;\n#endif\n' + result
         for term in ('ii', 'i'):
             result = result.replace(f'mem += S[{term}] * kq[{term}];',

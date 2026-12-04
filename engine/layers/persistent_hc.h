@@ -21,12 +21,13 @@ __device__ __forceinline__ void PersistentHcDotsPipe(ComputeContext& ct, const _
   const float4* src = reinterpret_cast<const float4*>(H + s * kHidden);
   for (int i = ct.t; i < kHidden / 4; i += 256) reinterpret_cast<float4*>(hs)[i] = src[i];
   ComputeBarrier(ct);
+  constexpr int kHiddenSteps = kHidden / 256;
   const int lane = ct.t & 31;
   auto load = [&](uint4* raw, int m) {
     if (m >= M) return;
     const __half* wp = fn + (size_t)m * kWide + s * kHidden + lane * 8;
 #pragma unroll
-    for (int k = 0; k < 10; ++k) raw[k] = LoadNT(wp + k * 256);
+    for (int k = 0; k < kHiddenSteps; ++k) raw[k] = LoadNT(wp + k * 256);
   };
   auto compute = [&](const uint4* raw, int m) {
     if (m > M) return;
@@ -39,7 +40,7 @@ __device__ __forceinline__ void PersistentHcDotsPipe(ComputeContext& ct, const _
     }
     float acc = 0.f;
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < kHiddenSteps; ++k) {
       const __half* hw = reinterpret_cast<const __half*>(&raw[k]);
       float wf[8];
 #pragma unroll
@@ -52,7 +53,7 @@ __device__ __forceinline__ void PersistentHcDotsPipe(ComputeContext& ct, const _
     const float v = WaveSum(acc);
     if (lane == 0) dots[(size_t)m * kStreams + s] = v;
   };
-  uint4 A[10], B[10];
+  uint4 A[kHiddenSteps], B[kHiddenSteps];
   int m = group * 8 + (ct.t >> 5);
   load(A, m);
   for (; m <= M; m += 2 * stride) {
@@ -91,15 +92,16 @@ __device__ __forceinline__ void PersistentHcMixPipe(ComputeContext& ct, const __
     post[s] = 2.f * Sigmoid(a / kStreams);
   }
   ComputeBarrier(ct);
+  constexpr int kRankSteps = kRank / 64;
   const int lane = ct.t & 31, s = lane >> 3, li = lane & 7;
   const int stride = gridDim.x * 8, units = kHidden / 2;
-  auto load = [&](uint4 (*raw)[5], int u) {
+  auto load = [&](uint4 (*raw)[kRankSteps], int u) {
     if (u >= units) return;
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
       const __half* w = up + ((size_t)s * kHidden + 2 * u + e) * kRank + li * 8;
 #pragma unroll
-      for (int k = 0; k < 5; ++k) raw[e][k] = LoadNT(w + k * 64);
+      for (int k = 0; k < kRankSteps; ++k) raw[e][k] = LoadNT(w + k * 64);
     }
   };
   auto side = [&](float* hv, float* wv, int u) {
@@ -110,14 +112,14 @@ __device__ __forceinline__ void PersistentHcMixPipe(ComputeContext& ct, const __
       wv[e] = w1[s * kHidden + 2 * u + e];
     }
   };
-  auto compute = [&](const uint4 (*raw)[5], const float* hv, const float* wv, int u) {
+  auto compute = [&](const uint4 (*raw)[kRankSteps], const float* hv, const float* wv, int u) {
     if (u >= units) return;
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
       const int d = 2 * u + e;
       float acc = 0.f;
 #pragma unroll
-      for (int k = 0; k < 5; ++k) {
+      for (int k = 0; k < kRankSteps; ++k) {
         const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
         const int c = k * 64 + li * 8;
 #pragma unroll
@@ -133,7 +135,7 @@ __device__ __forceinline__ void PersistentHcMixPipe(ComputeContext& ct, const __
       if (lane == 0) mixed[d] = RoundH(v / kStreams);
     }
   };
-  uint4 A[2][5], B[2][5];
+  uint4 A[2][kRankSteps], B[2][kRankSteps];
   float ha[2], wa[2], hb[2], wb[2];
   int u = blockIdx.x * 8 + (ct.t >> 5);
   load(A, u);
@@ -160,8 +162,10 @@ __device__ __forceinline__ void PersistentHcMixPipe(ComputeContext& ct, const __
 namespace crucible {
 namespace persistent_hc {
 
-constexpr int kUnitVectors = 320;  // 16-byte vectors per 5 KB unit
+constexpr int kUnitVectors = kHidden / 8;  // 16-byte vectors per unit (kHidden * 2 B)
+constexpr int kUnitLoadIters = kUnitVectors / 64;
 static_assert(kUnitVectors * 4 <= lin_ring::kSlotWords);
+static_assert(kUnitVectors % 64 == 0);
 
 struct DotsRange {
   int s, r0, r1;
@@ -186,7 +190,7 @@ __device__ __forceinline__ void LoadUnits(const void* base, uint32_t bytes, int 
   auto ld = [&](uint4* r, int u) {
     if (u >= u1) return;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kUnitLoadIters; ++j) {
       const auto raw = __builtin_amdgcn_raw_buffer_load_b128(rs, offset(u, j * 64 + L), 0, 0);
       r[j] = *reinterpret_cast<const uint4*>(&raw);
     }
@@ -197,10 +201,10 @@ __device__ __forceinline__ void LoadUnits(const void* base, uint32_t bytes, int 
     ring.WaitWritable(g);
     uint4* d = reinterpret_cast<uint4*>(payload + (g % lin_ring::kSlots) * lin_ring::kSlotWords) + L;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) d[j * 64] = r[j];
+    for (int j = 0; j < kUnitLoadIters; ++j) d[j * 64] = r[j];
     ring.Publish(g, lane);
   };
-  uint4 A[5], B[5];
+  uint4 A[kUnitLoadIters], B[kUnitLoadIters];
   ld(A, u0);
   for (int u = u0; u < u1; u += 2) {
     ld(B, u + 1);
@@ -222,8 +226,9 @@ __device__ __forceinline__ void LoadDots(const __half* fn, int M, uint32_t* payl
 __device__ __forceinline__ void LoadMix(const __half* up, uint32_t* payload, lin_ring::Control& ring,
                                        uint32_t& seq) {
   const int2 r = MixUnits();
+  constexpr int kMixStreamVecs = kRank / 4;
   LoadUnits(up, (uint32_t)kWide * kRank * 2, r.x, r.y,
-            [&](int u, int v) { return ((v / 80) * kHidden + 2 * u) * kRank * 2 + (v % 80) * 16; },
+            [&](int u, int v) { return ((v / kMixStreamVecs) * kHidden + 2 * u) * kRank * 2 + (v % kMixStreamVecs) * 16; },
             payload, ring, seq);
 }
 
@@ -238,22 +243,23 @@ __device__ __forceinline__ void PersistentHcDotsRing(ComputeContext& ct, int M, 
   const float4* src = reinterpret_cast<const float4*>(H + s * kHidden);
   for (int i = ct.t; i < kHidden / 4; i += 256) reinterpret_cast<float4*>(hs)[i] = src[i];
   ComputeBarrier(ct);
+  constexpr int kHiddenSteps = kHidden / 256;
   const int lane = ct.t & 31, warp = ct.t >> 5;
   for (int m = r.r0; m < r.r1; ++m) {
     const uint32_t g = seq + (m - r.r0);
     const bool mine = ((m - r.r0) & 7) == warp;
     ring.WaitReady(g);
-    uint4 raw[10];
+    uint4 raw[kHiddenSteps];
     if (mine) {
       const uint4* slot = reinterpret_cast<const uint4*>(payload + (g % lin_ring::kSlots) * lin_ring::kSlotWords);
 #pragma unroll
-      for (int k = 0; k < 10; ++k) raw[k] = slot[k * 32 + lane];
+      for (int k = 0; k < kHiddenSteps; ++k) raw[k] = slot[k * 32 + lane];
     }
     ring.Release(g, lane);
     if (!mine) continue;
     float acc = 0.f;
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < kHiddenSteps; ++k) {
       const __half* hw = reinterpret_cast<const __half*>(&raw[k]);
       float wf[8];
 #pragma unroll
@@ -302,19 +308,22 @@ __device__ __forceinline__ void PersistentHcMixRing(ComputeContext& ct, const fl
     post[s] = 2.f * Sigmoid(a / kStreams);
   }
   ComputeBarrier(ct);
+  constexpr int kRankSteps = kRank / 64;
+  constexpr int kMixStreamVecs = kRank / 4;
+  constexpr int kMixRowVecs = kRank / 8;
   const int lane = ct.t & 31, warp = ct.t >> 5, s = lane >> 3, li = lane & 7;
   const int2 r = persistent_hc::MixUnits();
   for (int u = r.x; u < r.y; ++u) {
     const uint32_t g = seq + (u - r.x);
     const bool mine = ((u - r.x) & 7) == warp;
     ring.WaitReady(g);
-    uint4 raw[2][5];
+    uint4 raw[2][kRankSteps];
     if (mine) {
       const uint4* slot = reinterpret_cast<const uint4*>(payload + (g % lin_ring::kSlots) * lin_ring::kSlotWords);
 #pragma unroll
       for (int e = 0; e < 2; ++e)
 #pragma unroll
-        for (int k = 0; k < 5; ++k) raw[e][k] = slot[s * 80 + e * 40 + k * 8 + li];
+        for (int k = 0; k < kRankSteps; ++k) raw[e][k] = slot[s * kMixStreamVecs + e * kMixRowVecs + k * 8 + li];
     }
     ring.Release(g, lane);
     if (!mine) continue;
@@ -323,7 +332,7 @@ __device__ __forceinline__ void PersistentHcMixRing(ComputeContext& ct, const fl
       const int d = 2 * u + e;
       float acc = 0.f;
 #pragma unroll
-      for (int k = 0; k < 5; ++k) {
+      for (int k = 0; k < kRankSteps; ++k) {
         const __half* hw = reinterpret_cast<const __half*>(&raw[e][k]);
         const int c = k * 64 + li * 8;
 #pragma unroll

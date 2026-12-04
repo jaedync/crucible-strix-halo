@@ -83,6 +83,7 @@ __device__ __forceinline__ void MoeRowsUniqueBody(const int* __restrict__ sel, i
   }
 }
 
+#if !defined(MODULAR_BUILD) || defined(MODULAR_DECODE_MOE_NARROW_TU)
 __global__ void __launch_bounds__(512) MoeRowsUniqueKernel(const int* __restrict__ sel, int R,
                                                            const ExpertPtrs* __restrict__ experts,
                                                            LinJob* gu, LinJob* dn, int* __restrict__ map,
@@ -90,6 +91,7 @@ __global__ void __launch_bounds__(512) MoeRowsUniqueKernel(const int* __restrict
                                                            unsigned* __restrict__ done = nullptr) {
   MoeRowsUniqueBody(sel, R, experts, gu, dn, map, mapj, rows, done);
 }
+#endif  // !MODULAR_BUILD || MODULAR_DECODE_MOE_NARROW_TU
 
 // MoeRowsInKernel (bench/kernels/moe_rows.h) without dead waves: launch with
 // grid MoeInSlotsBlocks(R).
@@ -101,6 +103,7 @@ __global__ void __launch_bounds__(512) MoeRowsUniqueKernel(const int* __restrict
 // (R x kTopK + 1) x 2 x R x 20, of which most exit at once.
 constexpr int kMoeInBlocks = kHidden / 128;
 constexpr int MoeInSlotsBlocks(int R) { return (R * (kTopK + 1) * 2 * kMoeInBlocks + 7) / 8; }
+#if !defined(MODULAR_BUILD) || defined(MODULAR_DECODE_MOE_NARROW_TU)
 __global__ void __launch_bounds__(256) MoeRowsInSlotsKernel(const LinJob* __restrict__ jobs,
                                                             const int* __restrict__ map,
                                                             const int* __restrict__ mapj, int R) {
@@ -123,6 +126,7 @@ __global__ void __launch_bounds__(256) MoeRowsInSlotsKernel(const LinJob* __rest
 #pragma unroll
   for (int k = 0; k < 4; ++k) d[k] = __float2half(v[k] * kHadNorm);
 }
+#endif  // !MODULAR_BUILD || MODULAR_DECODE_MOE_NARROW_TU
 
 // Stages tiles [a0, a0 + span) of the job's first `rows` x rows in LDS.
 __device__ __forceinline__ void MoeFillX(const LinJob& job, const GemvItem& item, int rows, uint32_t* xs) {
@@ -549,8 +553,9 @@ __global__ void __launch_bounds__(256) MoeFusedKernel(const LinJob* __restrict__
     // Mid for this job's rows into LDS, in the xh layout the body reads.
     __half* xh = reinterpret_cast<__half*>(xs);
     const int lane = threadIdx.x & 31;
-    for (int t = threadIdx.x >> 5; t < rows * 5; t += 8) {
-      const int r = t / 5, blk = t % 5;
+    constexpr int kMidBlocks = kMoeInter / 128;
+    for (int t = threadIdx.x >> 5; t < rows * kMidBlocks; t += 8) {
+      const int r = t / kMidBlocks, blk = t % kMidBlocks;
       float gv[4], uv[4];
       LinOutBlock(gu[u * 2], r, blk, gv);
       LinOutBlock(gu[u * 2 + 1], r, blk, uv);
@@ -609,8 +614,9 @@ __global__ void __launch_bounds__(256) MoeFusedKernelWide(const LinJob* __restri
     // Mid for this job's rows into LDS, in the xh layout the body reads.
     __half* xh = reinterpret_cast<__half*>(xs);
     const int lane = threadIdx.x & 31;
-    for (int t = threadIdx.x >> 5; t < rows * 5; t += 8) {
-      const int r = t / 5, blk = t % 5;
+    constexpr int kMidBlocks = kMoeInter / 128;
+    for (int t = threadIdx.x >> 5; t < rows * kMidBlocks; t += 8) {
+      const int r = t / kMidBlocks, blk = t % kMidBlocks;
       float gv[4], uv[4];
       LinOutBlock(gu[u * 2], r, blk, gv);
       LinOutBlock(gu[u * 2 + 1], r, blk, uv);
@@ -638,9 +644,10 @@ __global__ void __launch_bounds__(256) MoeRowsCombineKernel(const LinJob* __rest
                                                             const float* __restrict__ wts,
                                                             const float* __restrict__ post,
                                                             float* __restrict__ H, int R) {
+  constexpr int kCombBlocks = kHidden / 128;
   const int wv = blockIdx.x * 8 + (threadIdx.x >> 5);
-  if (wv >= R * 20) return;
-  const int r = wv / 20, blk = wv % 20, lane = threadIdx.x & 31;
+  if (wv >= R * kCombBlocks) return;
+  const int r = wv / kCombBlocks, blk = wv % kCombBlocks, lane = threadIdx.x & 31;
   const int c0 = blk * 128 + lane * 4;
   float raw[kSlots][4], sv[kSlots][4], wk[kSlots];
 #pragma unroll
@@ -680,5 +687,90 @@ __global__ void __launch_bounds__(256) MoeRowsCombineKernel(const LinJob* __rest
     for (int i = 0; i < 4; ++i) h[i] += gs * y[i];
   }
 }
+
+#ifdef MODULAR_BUILD
+struct MoeFusedLaunchArgs {
+  int kr, ks, cache, moe_ib, moe_b128;
+  bool chunk_fits;
+  size_t gu_lds, dn_lds;
+  const LinJob* gu;
+  const GemvItem* gu_items;
+  int n_gu;
+  const LinJob* dn;
+  const GemvItem* dn_items;
+  int n_dn;
+  unsigned* done;
+  unsigned* sg_ctl;
+};
+
+void LaunchMoeRowsUniqueModular(const int* sel, int R, const ExpertPtrs* experts, LinJob* gu, LinJob* dn, int* map,
+                                int* mapj, int* rows, unsigned* done);
+void LaunchMoeRowsInSlotsModular(const LinJob* jobs, const int* map, const int* mapj, int R);
+void LaunchMoeRowsCombineModular(bool store_y, const LinJob* dn, const int* map, const int* mapj, const float* wts,
+                                 const float* post, float* H, int R);
+void LaunchMoeFusedNarrowModular(int R, int pass_rows, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedK3LoModular(int R, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedK3HiModular(int R, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedK4Modular(int R, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR12Modular(int R, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR34AModular(int R, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR34BModular(int R, const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR5AModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR5BModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR6AModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR6BModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR7AModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR7BModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR8AModular(const MoeFusedLaunchArgs& a);
+void LaunchMoeFusedWideR8BModular(const MoeFusedLaunchArgs& a);
+
+template <int R, int KR>
+inline void LaunchMoeFusedNarrowExact(const MoeFusedLaunchArgs& a) {
+  bool chunk = false;
+  auto kernel = a.cache == 4 ? MoeFusedKernel<R, KR, kMoePf, 4> : MoeFusedKernel<R, KR>;
+  if constexpr (R > 1 && KR == 3) {
+    chunk = a.chunk_fits;
+    if (chunk)
+      kernel = a.cache == 4 ? MoeFusedKernel<R, KR, kMoePf, 4, kMoeCols, kMoeChunk>
+                            : MoeFusedKernel<R, KR, kMoePf, 0, kMoeCols, kMoeChunk>;
+  }
+  const size_t lds = MoeFusedLds(R, chunk ? kMoeChunk : 0, a.gu_lds, a.dn_lds);
+  hipLaunchKernelGGL(kernel, dim3(a.n_gu + a.n_dn), dim3(256), lds, 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items,
+                     a.n_dn, a.done);
+}
+
+template <int R, int KR, int KS>
+inline void LaunchMoeFusedWideExact(const MoeFusedLaunchArgs& a) {
+  bool chunk = false;
+  auto kernel = a.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4> : MoeFusedKernelWide<R, KR, KS>;
+  if constexpr (R > 1 && (KR == 2 || KR == 25 || KR == 3 || KR == 35)) {
+    chunk = a.chunk_fits;
+    if (chunk)
+      kernel = a.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk>
+                            : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk>;
+  }
+  const size_t lds = MoeFusedLds(R, chunk ? kMoeChunk : 0, a.gu_lds, a.dn_lds);
+  hipLaunchKernelGGL(kernel, dim3(a.n_gu + a.n_dn), dim3(256), lds, 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items,
+                     a.n_dn, a.done);
+}
+
+template <int R, size_t N, size_t End>
+inline void LaunchMoeFusedWideRange(const MoeFusedLaunchArgs& a) {
+  if constexpr (N < End) {
+    constexpr MoeWidths w = kWideMoeWidths[N];
+    if (a.kr == w.kr && a.ks == w.ks) LaunchMoeFusedWideExact<R, w.kr, w.ks>(a);
+    else LaunchMoeFusedWideRange<R, N + 1, End>(a);
+  } else {
+    std::fprintf(stderr, "internal error: MoE widths routed %d shared %d\n", a.kr, a.ks);
+    std::abort();
+  }
+}
+
+inline bool WideMoeIsGroupA(int kr, int ks) {
+  for (size_t i = 0; i < 4; ++i)
+    if (kWideMoeWidths[i].kr == kr && kWideMoeWidths[i].ks == ks) return true;
+  return false;
+}
+#endif
 
 }  // namespace crucible

@@ -123,6 +123,11 @@ def check(turns, margin=4096, replay_margin=64, expect_replay=False):
             continue
         prefilled = row["prompt_tokens"] - row["cached_tokens"]
         appended = row["prompt_tokens"] - prev["prompt_tokens"]
+        if prev["prompt_tokens"] > 0 and row["cached_tokens"] <= 0:
+            failures.append(dict(session=row["session"], turn=row["turn"], prompt_tokens=row["prompt_tokens"],
+                                 cached_tokens=row["cached_tokens"], prefilled=prefilled, appended=appended,
+                                 allowed=0, rule="zero_cache"))
+            continue
         after_output = max(0, appended - prev["completion_tokens"])
         rules = [("chunk", appended + margin)] + ([("replay", after_output + replay_margin)] if expect_replay else [])
         for rule, allowed in rules:
