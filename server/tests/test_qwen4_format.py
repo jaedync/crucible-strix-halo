@@ -922,6 +922,26 @@ class HttpAndStartupIntegrationTests(unittest.TestCase):
                 self._run_main_serial([str(root), "--serial", "--dflash", str(Path(tmp) / "missing")])
             self.assertEqual(cm.exception.code, 2)
 
+    def test_backend_prepends_private_rocm_runtime_when_present(self):
+        from server import backend as backend_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Absent runtime leaves LD_LIBRARY_PATH untouched.
+            env0 = backend_mod._with_private_runtime({"PATH": "/usr/bin"}, repo_root=repo)
+            self.assertNotIn("LD_LIBRARY_PATH", env0)
+
+            # Present private runtime with libamdhip64.so.* is prepended cleanly.
+            lib = repo / ".crucible/rocm-runtime/lib"
+            lib.mkdir(parents=True)
+            (lib / "libamdhip64.so.7").write_bytes(b"")
+            env1 = backend_mod._with_private_runtime({"PATH": "/usr/bin"}, repo_root=repo)
+            self.assertEqual(env1["LD_LIBRARY_PATH"], str(lib))
+            env2 = backend_mod._with_private_runtime({"LD_LIBRARY_PATH": "/opt/custom/lib"}, repo_root=repo)
+            self.assertEqual(env2["LD_LIBRARY_PATH"], f"{lib}:/opt/custom/lib")
+            # Does not duplicate when already present.
+            env3 = backend_mod._with_private_runtime({"LD_LIBRARY_PATH": f"{lib}:/opt/custom/lib"}, repo_root=repo)
+            self.assertEqual(env3["LD_LIBRARY_PATH"], f"{lib}:/opt/custom/lib")
+
 
 if __name__ == "__main__":
     unittest.main()

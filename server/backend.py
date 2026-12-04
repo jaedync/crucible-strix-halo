@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
 import queue
 import subprocess
 import sys
@@ -91,6 +92,25 @@ ENGINE_KEEP_SWITCHES = frozenset({
 SERVER_ONLY_VARIABLES = frozenset({"CRUCIBLE_NO_UPDATE_CHECK", CLIENT_REQUEST_ID_HEADER_ENV})
 
 
+def _with_private_runtime(environ, repo_root=None):
+    """Prepend the install's private ROCm runtime (.crucible/rocm-runtime/lib) to LD_LIBRARY_PATH when present."""
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    lib = root / ".crucible" / "rocm-runtime" / "lib"
+    try:
+        has_hip = lib.is_dir() and any(p.name.startswith("libamdhip64.so") for p in lib.iterdir())
+    except OSError:
+        has_hip = False
+    if not has_hip:
+        return dict(environ)
+    env = dict(environ)
+    lib_str = os.fspath(lib)
+    existing = env.get("LD_LIBRARY_PATH", "")
+    parts = [p for p in existing.split(":") if p]
+    if lib_str not in parts:
+        env["LD_LIBRARY_PATH"] = f"{lib_str}:{existing}" if existing else lib_str
+    return env
+
+
 def engine_environment(environ, checkpoint=None):
     """The engine's environment with only the allowed CRUCIBLE_* switches (RA-15), and the removed names to report.
 
@@ -178,6 +198,7 @@ class EngineBackend:
             arguments += ["--prefill", str(prefill)]
         arguments += list(engine_options)
         environment, removed = engine_environment(os.environ, checkpoint)
+        environment = _with_private_runtime(environment)
         if removed:
             # The names only: a value can be a path that names a user.
             print("crucible: serve ignores " + ", ".join(removed) + " (not on the serve allow-list of engine switches)",
