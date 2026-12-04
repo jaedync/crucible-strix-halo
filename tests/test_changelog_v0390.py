@@ -32,7 +32,11 @@ def test_v0390_is_the_newest_release_above_v0381() -> None:
     assert heads[: len(heads) - len(releases)] in ([], ["## Unreleased"])
     # The next releases (v0.40.0, then v0.41.0) can stand above v0.39.0.
     i = releases.index(HEAD)
-    assert releases[:i] in ([], ["## v0.40.0 (2026-11-28)"], ["## v0.41.0 (2026-12-04)", "## v0.40.0 (2026-11-28)"])
+    above = releases[:i]
+    v041_tail = ["## v0.41.0 (2026-12-04)", "## v0.40.0 (2026-11-28)"]
+    assert above in ([], ["## v0.40.0 (2026-11-28)"]) or (
+        above[-2:] == v041_tail and all(re.fullmatch(r"## v0\.41\.\d+ \(\d{4}-\d{2}-\d{2}\)", h) for h in above[:-2])
+    )
     assert releases[i : i + 3] == [HEAD, "## v0.38.1 (2026-11-23)", "## v0.38.0 (2026-11-19)"]
 
 

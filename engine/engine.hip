@@ -2002,16 +2002,21 @@ class Engine {
       std::fprintf(stderr, "invalid forward row count %d\n", R);
       std::exit(2);
     }
-    if (m_.native_fp8_bf16) {
-      for (int l = 0; l <= kLayers; ++l) {
+    if (!m_.native_fp8_bf16) P->policy = ResolveRowPolicy(R, m_.head.K, m_.L[0].moe.experts[0].K[0]);
+    for (int l = 0; l < kLayers; ++l) {
+      if (m_.native_fp8_bf16) {
         P->L[l].a_out.jobs.resize(1);
         P->L[l].a_out.jobs[0].xh = xh_;
+      } else {
+        BuildLayer(P->L[l], m_.L[l], R, l);
       }
+    }
+    if (m_.native_fp8_bf16) {
+      P->L[kLayers].a_out.jobs.resize(1);
+      P->L[kLayers].a_out.jobs[0].xh = xh_;
       plans_[R] = std::move(P);
       return *plans_[R];
     }
-    P->policy = ResolveRowPolicy(R, m_.head.K, m_.L[0].moe.experts[0].K[0]);
-    for (int l = 0; l < kLayers; ++l) BuildLayer(P->L[l], m_.L[l], R, l);
     if (R <= kMaxRows) BuildLayer(P->L[kLayers], m_.mtp.L, R, kLayers);
     const int N = StaticRows(R);
     Build(P->head, {Job(m_.head, x_, kHidden, logits_, kVocab, kEpiStore, nullptr, N)}, N, false, 0,

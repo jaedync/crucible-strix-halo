@@ -441,12 +441,9 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
 #ifdef QWEN4_MODEL_TARGET
           if (!q.suh_o) {
             q.xh_o[OutProjIndex(r0 + row, h * 256 + d, q.pack_rows, q.pack_off)] = __float2half(x);
-          } else {
-            gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
-          }
-#else
-          gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+          } else
 #endif
+          gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
         }
       }
 #ifdef QWEN4_MODEL_TARGET
@@ -728,12 +725,9 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
 #ifdef QWEN4_MODEL_TARGET
           if (!q.suh_o) {
             q.xh_o[OutProjIndex(r0 + row, h * 256 + d, q.pack_rows, q.pack_off)] = __float2half(x);
-          } else {
-            gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
-          }
-#else
-          gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+          } else
 #endif
+          gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
         }
       }
 #ifdef QWEN4_MODEL_TARGET

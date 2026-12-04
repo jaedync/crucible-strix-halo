@@ -180,17 +180,13 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R) {
   if (prefill_plans_.size()>=kPrefillPlanCache) FreePrefillPlans(true);
   const auto t0=std::chrono::steady_clock::now();
   auto p=std::make_unique<PrefillPlans>();
-  if (m_.native_fp8_bf16) {
-    for (int l=0; l<kLayers; ++l) {
+  for (int l=0; l<kLayers; ++l) {
+    if (m_.native_fp8_bf16) {
       p->layers[l].output.jobs.resize(1);
       p->layers[l].output.jobs[0].xh = xh_;
       p->layers[l].output.repack = nullptr;
+      continue;
     }
-    auto& slot=prefill_plans_[R];
-    slot={++plan_tick_,std::move(p)};
-    return *slot.second;
-  }
-  for (int l=0; l<kLayers; ++l) {
     const auto& w=m_.L[l]; auto& g=p->layers[l];
     std::vector<LinJob> input;
     std::vector<int> front;
@@ -833,38 +829,33 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
     std::fprintf(stderr,"token IDs must be in [0, %d)\n",kVocab); std::exit(2);
   }
   EnsureMtpCache(*sequence_,mpos);
-#ifdef QWEN4_MODEL_TARGET
-  if (m_.native_fp8_bf16) {
-    if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
-    pf_host_tokens_->CopyTo(tok_,tokens,count);
-    profile_scope_="mtp_bulk:";
-    Mark("start");
-    MtpPrepPairsKernel<<<count,1024>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
-    qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false);
-    for (int st=0; st<kStreams; ++st)
-      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,nullptr,count,
-                              false,false);
-    MtpFuseStrideKernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillH(count),PrefillHStride(count));
-    Mark("mtp_in");
-    PrefillLayer dummy{};
-    PrefillBlock(kLayers,m_.mtp.L,dummy,count,mpos,true,0);
-    Collect();
-    return true;
+  const MtpPrefillPlan* plan=nullptr;
+  if (!m_.native_fp8_bf16) {
+    plan=MtpPrefillPlanFor(count);
+    if (!plan) return false;
   }
-#endif
-  const MtpPrefillPlan* plan=MtpPrefillPlanFor(count);
-  if (!plan) return false;
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   pf_host_tokens_->CopyTo(tok_,tokens,count);
   profile_scope_="mtp_bulk:";
   Mark("start");
   MtpPrepPairsKernel<<<count,1024>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
-  const auto lin=[&](const char* n) { Mark(n); };
-  for (const auto& group : plan->fuse) group.Run(true,true,lin);
+#ifdef QWEN4_MODEL_TARGET
+  if (m_.native_fp8_bf16) {
+    qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false);
+    for (int st=0; st<kStreams; ++st)
+      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,nullptr,count,
+                              false,false);
+  } else
+#endif
+  {
+    const auto lin=[&](const char* n) { Mark(n); };
+    for (const auto& group : plan->fuse) group.Run(true,true,lin);
+  }
   MtpFuseStrideKernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillH(count),PrefillHStride(count));
   Mark("mtp_in");
+  PrefillLayer dummy{};
   // Only the MTP cache rows matter here: the layer's output rows are dead (cache-only, as a pruned last layer).
-  PrefillBlock(kLayers,m_.mtp.L,plan->layer,count,mpos,true,0);
+  PrefillBlock(kLayers,m_.mtp.L,m_.native_fp8_bf16 ? dummy : plan->layer,count,mpos,true,0);
   Collect();
   return true;
 }

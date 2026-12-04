@@ -3,6 +3,23 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.41.3 (2026-12-04)
+
+Release v0.41.3 fixes all seven offline CPU CI checks reported on v0.41.2 so the public test suite passes cleanly
+without changing Flash-Next or Qwen4 GPU behavior.
+
+### Build and CI fixes
+
+- Removed duplicated `suh_o` and `suh_out` scale lookups across `#ifdef QWEN4_MODEL_TARGET` branches in
+  `engine/layers/kernels/prefill_qsa_union.h`, `engine/layers/ops.h`, `engine/layers/persistent_ops.h`, and
+  `engine/layers/qsa_long.h` to satisfy `tests/test_format_seam.py`.
+- Folded Qwen4 plan setup and bulk MTP prefill into the existing loops in `engine/engine.hip` and
+  `engine/runtime/prefill_engine.inc` to satisfy `tests/test_layer_loops.py`.
+- Repinned `tests/test_moe_shared_first.py` for the `constexpr` geometry constants in `engine/layers/moe_rows.h`
+  (identical Flash-Next constants and MoE ISA).
+- Updated historical changelog ordering tests (`test_changelog_v0380.py` through `test_changelog_v0400.py`) to accept
+  third-digit `v0.41.x` patch releases above `v0.41.0`.
+
 ## v0.41.2 (2026-12-04)
 
 Release v0.41.2 delivers major Qwen4-35B-A3B-FP8 decode throughput optimizations (+30% serial, +39% to +42% MTP on

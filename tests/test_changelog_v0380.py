@@ -25,8 +25,11 @@ def test_v0380_has_its_date_below_v0381() -> None:
     releases = [line for line in heads if line != "## Unreleased"]
     assert heads[: len(heads) - len(releases)] in ([], ["## Unreleased"])
     i = releases.index("## v0.38.1 (2026-11-23)")
-    assert releases[:i] in ([], ["## v0.39.0 (2026-11-26)"], ["## v0.40.0 (2026-11-28)", "## v0.39.0 (2026-11-26)"],
-                            ["## v0.41.0 (2026-12-04)", "## v0.40.0 (2026-11-28)", "## v0.39.0 (2026-11-26)"])
+    above = releases[:i]
+    v041_tail = ["## v0.41.0 (2026-12-04)", "## v0.40.0 (2026-11-28)", "## v0.39.0 (2026-11-26)"]
+    assert above in ([], ["## v0.39.0 (2026-11-26)"], ["## v0.40.0 (2026-11-28)", "## v0.39.0 (2026-11-26)"]) or (
+        above[-3:] == v041_tail and all(re.fullmatch(r"## v0\.41\.\d+ \(\d{4}-\d{2}-\d{2}\)", h) for h in above[:-3])
+    )
     assert releases[i : i + 3] == ["## v0.38.1 (2026-11-23)", HEAD, "## v0.37.3 (2026-11-17)"]
 
 

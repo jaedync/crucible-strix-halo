@@ -337,12 +337,9 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
 #ifdef QWEN4_MODEL_TARGET
       if (!a.suh_out) {
         a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
-      } else {
-        ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
-      }
-#else
-      ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
+      } else
 #endif
+      ob[j] = RoundH(RoundH(o) * __half2float(a.suh_out[h * 128 + j]));
     }
     ComputeBarrier(ct);
 #ifdef QWEN4_MODEL_TARGET

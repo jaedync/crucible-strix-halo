@@ -51,7 +51,9 @@ int main() {
         # (KS 6 in MoeFusedKernelWide for 2.18 and 2.68).
         # Repinned on purpose for v0.41.0 modular TU guards (#ifdef MODULAR_BUILD declarations only; default
         # non-modular Make build preprocesses and compiles identical MoE kernel ISA).
-        expected="4e045c594b3934ec3775c8af1adc4dfa0259fa28e9fd6305fad86e317e0394e5"
+        # Repinned on purpose by Qwen4 geometry generalization (constexpr kMidBlocks = kMoeInter / 128 and
+        # kCombBlocks = kHidden / 128; Flash-Next compiles identical constants 5 and 20 with identical MoE ISA).
+        expected="62ab0511cf41d9947492c3950bcc460d51bf159869f242e3f4595f5625a88c13"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

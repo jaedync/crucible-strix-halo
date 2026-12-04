@@ -611,12 +611,9 @@ __device__ __forceinline__ void QsaMergeBody(const QsaArgs& a, const float* part
 #ifdef QWEN4_MODEL_TARGET
     if (!a.suh_o) {
       a.xh_o[(size_t)r*kQsaOutWidth+h*256+d] = __float2half(o);
-    } else {
-      ob[d] = RoundH(RoundH(o)*__half2float(a.suh_o[h*256+d]));
-    }
-#else
-    ob[d] = RoundH(RoundH(o)*__half2float(a.suh_o[h*256+d]));
+    } else
 #endif
+    ob[d] = RoundH(RoundH(o)*__half2float(a.suh_o[h*256+d]));
   }
   __syncthreads();
 #ifdef QWEN4_MODEL_TARGET
