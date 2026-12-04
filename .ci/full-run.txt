@@ -1,0 +1,36 @@
+# Inputs that reach Crucible tests without a direct Python import edge.
+# Any PR touching one of these paths runs the full CI suite (never narrowed).
+
+# Build files, version constants, and C++/HIP sources
+/Makefile
+/CMakeLists.txt
+/VERSION
+/engine/**
+/third_party/**
+/bench/**
+/ref/**
+/tests/*.cpp
+/tests/*.cc
+/tests/*.h
+/tests/*.hip
+
+# Installer, CLI launcher, and subprocess-invoked scripts/tables
+/install.sh
+/crucible
+/tools/crucible_cli/**
+/tools/release_*.py
+/tools/fetch_qwen4_mtp_bf16.py
+/tools/lease_runner.py
+/tools/devsplit*
+/tools/*.sh
+/tools/*.tsv
+
+# Documentation, data tables, and shared test fixtures/fakes read from disk
+/docs/**
+/README.md
+/tests/data/**
+/tests/*fakes*.py
+/server/__main__.py
+/server/tests/fake_*.py
+/server/tests/sdk_fixture.py
+/server/tests/*.mjs

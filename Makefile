@@ -28,7 +28,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
 
-.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help
+.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
 all: engine
 engine: build/engine/crucible
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
@@ -228,13 +228,30 @@ build/%: %.hip Makefile
 	@mkdir -p $(@D)
 	$(HIPCC_CHECKED) $(HIPCC) $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
 
-build/%: %.cpp Makefile
+.SECONDARY: $(addsuffix .o,$(CPU_BINARIES))
+build/%.o: %.cpp Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
 
-build/%: %.cc Makefile
+build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+
+build/%: build/%.o
+	@mkdir -p $(@D)
+	$(CXX) $(SANITIZERS) $< $(LDFLAGS) $(LDLIBS) -o $@
+
+print-constraint-build:
+	@printf '%s\n' $(sort $(filter $(CPU_BINARIES),$(CONSTRAINT_TESTS)))
+
+print-constraint-run:
+	@printf '%s\n' $(sort $(filter $(CPU_TESTS),$(CONSTRAINT_TESTS)))
+
+print-cpp-non-constraint-build:
+	@printf '%s\n' $(sort $(filter-out $(CONSTRAINT_TESTS),$(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)))
+
+print-cpp-non-constraint-run:
+	@printf '%s\n' $(sort $(filter-out $(CONSTRAINT_TESTS),$(CPU_TESTS)))
 
 # make update: move this checkout to the newest release, rebuild and self-test (CKPT=<model folder> adds the GPU
 # test). make rollback: undo the last update. tools/update.sh has the rules. MAKEFLAGS is cleared so that the

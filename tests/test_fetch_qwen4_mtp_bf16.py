@@ -105,8 +105,9 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
     def test_fetches_exact_range_over_http(self):
         handler = type("H", (_RangeHandler,), {"root": self.src})
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.addCleanup(srv.shutdown)
+        # addCleanup runs LIFO: register server_close first so shutdown runs first.
         self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         base_url = f"http://127.0.0.1:{srv.server_address[1]}"

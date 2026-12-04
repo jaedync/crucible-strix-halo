@@ -4,36 +4,409 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: cpu-${{ github.workflow }}-${{ github.ref }}
+  group: cpu-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  SANITIZERS: -fsanitize=address,undefined -fno-omit-frame-pointer
+
 jobs:
-  test:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      affected_tests: ${{ steps.select.outputs.affected_tests }}
+      cpp_matrix: ${{ steps.plan.outputs.cpp_matrix }}
+      tests_matrix: ${{ steps.plan.outputs.tests_matrix }}
+      server_matrix: ${{ steps.plan.outputs.server_matrix }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Cache Python CPU venv
+        id: venv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+      - name: Install CPU dependencies
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv-ci
+          .venv-ci/bin/python -m pip install --upgrade pip
+          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+      - name: Restore latest test timings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ci/timings-tests.json
+            .ci/timings-server.json
+          key: ci-timings-v1-${{ github.sha }}
+          restore-keys: |
+            ci-timings-v1-
+      - id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            mode=$(node .ci/ci.mjs select --base "origin/$BASE_REF" --triggers .ci/full-run.txt)
+            if [ "$mode" = affected ]; then
+              selected=$(python3 .ci/select_py.py --base "origin/$BASE_REF")
+              if [ "$selected" = FULL ] || [ -z "$selected" ]; then
+                echo "mode=full" >> "$GITHUB_OUTPUT"
+                echo "affected_tests=[]" >> "$GITHUB_OUTPUT"
+              else
+                echo "mode=affected" >> "$GITHUB_OUTPUT"
+                json_list=$(printf '%s\n' "$selected" | python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+                echo "affected_tests=$json_list" >> "$GITHUB_OUTPUT"
+              fi
+            else
+              echo "mode=full" >> "$GITHUB_OUTPUT"
+              echo "affected_tests=[]" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "affected_tests=[]" >> "$GITHUB_OUTPUT"
+          fi
+      - id: plan
+        run: |
+          make -s print-cpp-non-constraint-build > cpp-targets.txt
+          cpp_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-cpp.json --files cpp-targets.txt --count 4 --matrix)
+          echo "cpp_matrix=$cpp_matrix" >> "$GITHUB_OUTPUT"
+
+          .venv-ci/bin/python -m pytest --collect-only -q tests | awk -F:: '/^tests\//{print $1}' | sort -u > tests-files.txt
+          test -s tests-files.txt
+          tests_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-tests.json --files tests-files.txt --count 3 --matrix)
+          echo "tests_matrix=$tests_matrix" >> "$GITHUB_OUTPUT"
+
+          .venv-ci/bin/python -m pytest --collect-only -q server/tests | awk -F:: '/^server\/tests\//{print $1}' | sort -u > server-files.txt
+          test -s server-files.txt
+          server_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-server.json --files server-files.txt --count 2 --matrix)
+          echo "server_matrix=$server_matrix" >> "$GITHUB_OUTPUT"
+
+  cpp-constraint:
+    needs: plan
+    if: needs.plan.outputs.mode != 'affected'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Install the tested compiler
-        run: sudo apt-get install -y g++-14
-      - name: Install CPU dependencies
-        run: python -m pip install -r requirements-cpu.txt
-      - name: Run offline CPU tests
-        run: make -j2 test-cpu CXX=g++-14 PYTHON=python SANITIZERS='-fsanitize=address,undefined -fno-omit-frame-pointer'
-      - name: Install optional CPU reference dependency
+      - name: Install compiler and ccache
+        run: sudo apt-get install -y g++-14 ccache
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ccache
+          key: ccache-constraint-v1-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-constraint-v1-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
+            ccache-constraint-v1-g++14-
+      - name: Build and run constraint C++ tests
+        env:
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          CCACHE_MAXSIZE: 1G
         run: |
-          python -m pip install 'torch>=2.4,<3' --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install 'safetensors>=0.4,<1'
-      - name: Run synthetic codec reference tests
-        run: make test-reference PYTHON=python
+          ccache -z
+          targets=$(make -s print-constraint-build)
+          run_targets=$(make -s print-constraint-run)
+          make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $targets
+          bash .ci/run_cpp_shard.sh "$(nproc)" $run_targets
+          ccache -s
+      - name: Upload constraint helper binaries for Python tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: constraint-bins
+          path: |
+            build/tests/constraint_text_check
+            build/tests/constraint_property_test
+          retention-days: 1
+
+  cpp:
+    needs: plan
+    if: needs.plan.outputs.mode != 'affected'
+    name: cpp ${{ matrix.shard }}/${{ matrix.of }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.cpp_matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install compiler and ccache
+        run: sudo apt-get install -y g++-14 ccache
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ccache
+          key: ccache-cpp-s${{ matrix.shard }}-v1-g++14-${{ github.sha }}
+          restore-keys: |
+            ccache-cpp-s${{ matrix.shard }}-v1-g++14-
+            ccache-cpp-
+      - name: Build and run C++ shard ${{ matrix.shard }}/${{ matrix.of }}
+        env:
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          CCACHE_MAXSIZE: 1G
+          SHARD_FILES: ${{ toJSON(matrix.files) }}
+        run: |
+          ccache -z
+          build_targets=$(python3 -c 'import json,os; print(" ".join(json.loads(os.environ["SHARD_FILES"])))')
+          make -j"$(nproc)" CXX="ccache g++-14" PYTHON=python SANITIZERS="$SANITIZERS" $build_targets
+          all_run=$(make -s print-cpp-non-constraint-run)
+          shard_run=$(python3 -c '
+          import json, os, sys
+          shard = set(json.loads(os.environ["SHARD_FILES"]))
+          runnable = [t for t in sys.argv[1:] if t in shard]
+          print(" ".join(runnable))
+          ' $all_run)
+          if [ -n "$shard_run" ]; then
+            bash .ci/run_cpp_shard.sh "$(nproc)" $shard_run
+          fi
+          if printf '%s\n' $build_targets | grep -qx 'build/tests/draft_vocab_test'; then
+            build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
+          fi
+          ccache -s
+
+  pytest-tests:
+    needs: [plan, cpp-constraint]
+    if: needs.plan.outputs.mode != 'affected'
+    name: tests ${{ matrix.shard }}/${{ matrix.of }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.tests_matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Install tested C++ compiler
+        run: sudo apt-get install -y g++-14
+      - name: Cache Python CPU venv
+        id: venv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+      - name: Install CPU dependencies
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv-ci
+          .venv-ci/bin/python -m pip install --upgrade pip
+          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+      - name: Download constraint helper binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: constraint-bins
+          path: build/tests
+      - name: Run tests/ shard ${{ matrix.shard }}/${{ matrix.of }}
+        env:
+          CXX: g++-14
+          SHARD_FILES: ${{ toJSON(matrix.files) }}
+          SHARD_ID: ${{ matrix.shard }}
+        run: |
+          chmod +x build/tests/constraint_text_check build/tests/constraint_property_test
+          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
+          .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-tests-${SHARD_ID}.xml" "${files[@]}"
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-tests-${{ matrix.shard }}
+          path: report-tests-${{ matrix.shard }}.xml
+          retention-days: 1
+
+  pytest-server:
+    needs: [plan, cpp-constraint]
+    if: needs.plan.outputs.mode != 'affected'
+    name: server ${{ matrix.shard }}/${{ matrix.of }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.server_matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Cache Python CPU venv
+        id: venv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+      - name: Install CPU dependencies
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv-ci
+          .venv-ci/bin/python -m pip install --upgrade pip
+          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+      - name: Download constraint helper binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: constraint-bins
+          path: build/tests
+      - name: Run server/tests/ shard ${{ matrix.shard }}/${{ matrix.of }}
+        env:
+          SHARD_FILES: ${{ toJSON(matrix.files) }}
+          SHARD_ID: ${{ matrix.shard }}
+        run: |
+          chmod +x build/tests/constraint_text_check build/tests/constraint_property_test
+          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
+          .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-server-${SHARD_ID}.xml" "${files[@]}"
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-server-${{ matrix.shard }}
+          path: report-server-${{ matrix.shard }}.xml
+          retention-days: 1
+
+  misc-and-reference:
+    needs: plan
+    if: needs.plan.outputs.mode != 'affected'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Cache Python reference venv
+        id: venv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ref
+          key: venv-ref-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+      - name: Install CPU and reference dependencies
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv-ref
+          .venv-ref/bin/python -m pip install --upgrade pip
+          .venv-ref/bin/python -m pip install -r requirements-cpu.txt
+          .venv-ref/bin/python -m pip install 'torch>=2.4,<3' --index-url https://download.pytorch.org/whl/cpu
+          .venv-ref/bin/python -m pip install 'safetensors>=0.4,<1'
+      - name: Run tools, bench, and reference tests
+        run: |
+          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
+          .venv-ref/bin/python -m pytest -q -p no:cacheprovider tools/ngram16
+          .venv-ref/bin/python -m unittest discover -s bench/suite -p 'test_*.py'
+          .venv-ref/bin/python -m pytest -q ref/test_exl3_ref.py ref/test_prefill.py ref/test_vision_ref.py
+          make test-reference PYTHON=.venv-ref/bin/python
+
+  affected:
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.mode == 'affected'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Cache Python CPU venv
+        id: venv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv-ci
+          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
+      - name: Install CPU dependencies
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv-ci
+          .venv-ci/bin/python -m pip install --upgrade pip
+          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
+      - name: Run affected Python tests
+        env:
+          AFFECTED_FILES: ${{ needs.plan.outputs.affected_tests }}
+        run: |
+          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["AFFECTED_FILES"])))')
+          test "${#files[@]}" -gt 0
+          .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto "${files[@]}"
+
+  timings:
+    if: github.ref == 'refs/heads/main'
+    needs: [pytest-tests, pytest-server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: report-tests-*
+          path: reports/tests
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: report-server-*
+          path: reports/server
+      - name: Record per-file timings
+        run: |
+          node .ci/ci.mjs timings reports/tests/*/report-tests-*.xml --out .ci/timings-tests.json
+          node .ci/ci.mjs timings reports/server/*/report-server-*.xml --out .ci/timings-server.json
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ci/timings-tests.json
+            .ci/timings-server.json
+          key: ci-timings-v1-${{ github.sha }}
+
+  tests-ok:
+    needs: [plan, cpp-constraint, cpp, pytest-tests, pytest-server, misc-and-reference, affected]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Enforce required test results
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          PLAN: ${{ needs.plan.result }}
+          CPP_CONSTRAINT: ${{ needs.cpp-constraint.result }}
+          CPP: ${{ needs.cpp.result }}
+          TESTS: ${{ needs.pytest-tests.result }}
+          SERVER: ${{ needs.pytest-server.result }}
+          MISC: ${{ needs.misc-and-reference.result }}
+          AFFECTED: ${{ needs.affected.result }}
+        run: |
+          test "$PLAN" = success
+          if [ "$MODE" = affected ]; then
+            test "$AFFECTED" = success
+          else
+            test "$CPP_CONSTRAINT" = success
+            test "$CPP" = success
+            test "$TESTS" = success
+            test "$SERVER" = success
+            test "$MISC" = success
+          fi
 
 # GPU gates need the dedicated machine, checkpoints, and the shared queue.
 # Never run untrusted pull-request code on that machine through this workflow.
