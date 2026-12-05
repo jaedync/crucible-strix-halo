@@ -2172,7 +2172,8 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
                                                                      const int* __restrict__ slot_map,
                                                                      const float* __restrict__ wts,
                                                                      const float* __restrict__ post,
-                                                                     float* __restrict__ out, int ldo, int R) {
+                                                                     float* __restrict__ out, int ldo, int R,
+                                                                     float* __restrict__ ys = nullptr) {
   static_assert(kMoeInter == 512);
   constexpr bool kExact = (R_MAX <= 4);
   __shared__ uint4 xs[R_MAX][128];  // 2 KB/row (R=1: 2 KB, R=8: 16 KB -> 3-4 blocks/CU)
@@ -2218,6 +2219,8 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
       }
       if constexpr (ABLATE) {
         out[(size_t)r * ldo + d] = sum;
+        // The extended ablation (ablation_ext_device.h) reads the shared output before its gate.
+        if (ys) ys[(size_t)r * kHidden + d] = sh_dn;
       } else {
         const float* pr = post + (size_t)r * kStreams;
 #pragma unroll
@@ -2229,7 +2232,8 @@ __global__ void __launch_bounds__(256) Fp8MoeSharedDownCombineKernel(const uint1
 
 inline void LaunchFp8MoeSharedDownCombine(const uint16_t* Wsd, const float* sh_mid, const float* routed_dn,
                                           const int* slot_map, const float* wts, const float* post, float* out,
-                                          int ldo, int R, bool ablate, hipStream_t stream = nullptr) {
+                                          int ldo, int R, bool ablate, float* ys = nullptr,
+                                          hipStream_t stream = nullptr) {
   const int blocks = (kHidden + 7) / 8;
   for (int r0 = 0; r0 < R; r0 += 8) {
     const int n = (R - r0 < 8) ? (R - r0) : 8;
@@ -2238,10 +2242,11 @@ inline void LaunchFp8MoeSharedDownCombine(const uint16_t* Wsd, const float* sh_m
     const float* wr = wts + (size_t)r0 * kSlots;
     const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
     float* outr = out + (size_t)r0 * ldo;
+    float* ysr = ys ? ys + (size_t)r0 * kHidden : nullptr;
     auto go = [&]<int RM>() {
       if (ablate)
         Fp8MoeSharedDownCombineKernel<RM, true><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, nullptr, outr,
-                                                                            ldo, n);
+                                                                            ldo, n, ysr);
       else
         Fp8MoeSharedDownCombineKernel<RM, false><<<blocks, 256, 0, stream>>>(Wsd, sm, routed_dn, smap, wr, pr, outr,
                                                                              ldo, n);

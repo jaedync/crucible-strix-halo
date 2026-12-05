@@ -4,7 +4,16 @@
 // For each listed sublayer the branch output y (the input of the
 // hyper-connection write-back) becomes y - b * dot(y, a) before
 // H[s] += post[s] * y. The sidecar format is Heretic's ExLlamaV3 runtime
-// file: model.language_model.layers.N.abl_{attn,mlp}.{a,b}, F32 [2560].
+// file: model.language_model.layers.N.abl_{attn,mlp}.{a,b}, F32 [kHidden].
+//
+// Format crucible.ablate.2 (Qwen4 Heretic, tools/qwen4_heretic_sidecar.py) adds three sites that one pair on y
+// cannot carry:
+//   abl_attn_in  a [kMixerOutWidth] reads the output projection's input x:
+//                y' = y - b * dot(x, a)                (AblateAttnInWriteRef)
+//   abl_routed   the pair on the routed sum y - g * y_s
+//   abl_shexp    the pair on the shared expert output y_s (before its gate g)
+//                y' = y - b_r dot(y, a_r) - g (b_s dot(y_s, a_s) - b_r dot(y_s, a_r))
+//                                                      (AblateMoeWriteRef)
 #pragma once
 
 #include <algorithm>
@@ -46,6 +55,30 @@ inline constexpr AblationPin kAblationPins[] = {
      "andrevp/Qwen3.8-Flash-Next-exl3-3.05bpw-heretic@da2b870f01da36c6601557bc386d0d45c51b36fc "
      "abliteration.safetensors, 4.05 metadata copy (pack 4.05bpw_h6_ng6)",
      4, 6},
+    // Qwen4-35B-A3B (format crucible.ablate.2): the davetha Heretic delta mapped to 27 sites of layers 20-30
+    // (tools/qwen4_heretic_sidecar.py convert; base Qwen/Qwen4-35B-A3B@849378c8). Expert K and head K 0: native
+    // FP8/BF16, which skips the check, and an EXL3 pack refuses it. The identity copies have every b zero.
+    {"4c207abd5aa20955bc7f445ccc429b300aae866bf34e4f8df343eff64d61a4b4",
+     "davetha/Qwen4-35B-A3B-Heretic@5c6958c207730184257aca3057904f19d7d46762 delta, pack fp8", 0, 0},
+    {"731a9ef5ce5b0803231f865b3403714ba9c8a0e1c971b715708b7ccef2578155",
+     "identity test sidecar (b = 0) of the davetha Qwen4 delta, pack fp8", 0, 0},
+    {"8b7a5197a71578ff6ea248a4dbf03f534a64ed2234a44d687d4226f720c540af",
+     "davetha/Qwen4-35B-A3B-Heretic@5c6958c207730184257aca3057904f19d7d46762 delta, pack exl3-4.08bpw-hq", 4, 6},
+    {"bf0fa4fb4842767f3a08b0ca79a7e9061ae831c8b5bdf0b9783734fa51796244",
+     "identity test sidecar (b = 0) of the davetha Qwen4 delta, pack exl3-4.08bpw-hq", 4, 6},
+    {"2e7d929b771ce4b966c1d9f72cdd8462cef0a0bf13ff38f5b28fcfc638b90ece",
+     "davetha/Qwen4-35B-A3B-Heretic@5c6958c207730184257aca3057904f19d7d46762 delta, pack exl3-5.05bpw", 5, 8},
+    {"a8ea429a9727e5cd82a958e625316d91ac8a5ecf61c0c3bed1a4755480d88c6e",
+     "identity test sidecar (b = 0) of the davetha Qwen4 delta, pack exl3-5.05bpw", 5, 8},
+};
+
+// Measurement only, never in the release allow list: partial ablations that a release must not load. The engine
+// accepts them only in a build with -DABLATE_TEST_PINS (kAblationTestPinsBuild, FindAblationPin allow_test).
+inline constexpr AblationPin kAblationTestPins[] = {
+    // The 11 abl_routed sites alone, for the KL reference (the attention and shared-expert edits merged into the BF16
+    // tensors of the FP8 checkpoint).
+    {"f49fa03bd10355729615acbf22417eb43365aa13e896b0638dc1d0bf7e823dbd",
+     "routed-only test sidecar of the davetha Qwen4 delta, pack fp8", 0, 0},
 };
 
 // A sidecar is under 1 MB; the cap bounds the read of a wrong path.
@@ -53,9 +86,16 @@ constexpr size_t kAblationMaxBytes = size_t(16) << 20;
 // Heretic stores a unit direction; anything else is a different format.
 constexpr double kAblationUnitTolerance = 1e-3;
 
+// The order of the values is the order of the sites inside a layer: attention first.
+enum class AblationKind : uint8_t { kAttn = 0, kAttnIn = 1, kMlp = 2, kRouted = 3, kShexp = 4 };
+
+// The length of a: the attention input site reads the projection input, every other site reads y.
+constexpr int AblationReadWidth(AblationKind kind) { return kind == AblationKind::kAttnIn ? kMixerOutWidth : kHidden; }
+
 struct AblationSite {
   int layer = 0;
   bool mlp = false;  // false: attention or GDN output projection
+  AblationKind kind = AblationKind::kAttn;
   std::vector<float> a, b;
 };
 
@@ -115,9 +155,21 @@ inline std::string Sha256Hex(const uint8_t* p, size_t n) {
   return out;
 }
 
-inline const AblationPin* FindAblationPin(const std::string& sha256) {
+// Test pins load only in a build with -DABLATE_TEST_PINS (make qwen4-engine CPPFLAGS=-DABLATE_TEST_PINS): a release
+// binary never accepts them, and no runtime switch exists (the switch ratchet).
+#ifdef ABLATE_TEST_PINS
+inline constexpr bool kAblationTestPinsBuild = true;
+#else
+inline constexpr bool kAblationTestPinsBuild = false;
+#endif
+
+// allow_test: also accept kAblationTestPins (kAblationTestPinsBuild, measurements only).
+inline const AblationPin* FindAblationPin(const std::string& sha256, bool allow_test = false) {
   for (const AblationPin& pin : kAblationPins)
     if (sha256 == pin.sha256) return &pin;
+  if (allow_test)
+    for (const AblationPin& pin : kAblationTestPins)
+      if (sha256 == pin.sha256) return &pin;
   return nullptr;
 }
 
@@ -136,7 +188,7 @@ namespace ablation_detail {
 }
 
 // Parses "model.language_model.layers.N.abl_SITE.X"; returns false otherwise.
-inline bool SplitKey(const std::string& name, int& layer, bool& mlp, char& part) {
+inline bool SplitKey(const std::string& name, int& layer, AblationKind& kind, char& part) {
   static const std::string prefix = "model.language_model.layers.";
   if (name.compare(0, prefix.size(), prefix) != 0) return false;
   size_t i = prefix.size(), j = i;
@@ -144,11 +196,34 @@ inline bool SplitKey(const std::string& name, int& layer, bool& mlp, char& part)
   if (j == i || (name[i] == '0' && j - i > 1)) return false;
   layer = std::stoi(name.substr(i, j - i));
   const std::string rest = name.substr(j);
-  if (rest == ".abl_attn.a" || rest == ".abl_attn.b") mlp = false;
-  else if (rest == ".abl_mlp.a" || rest == ".abl_mlp.b") mlp = true;
-  else return false;
-  part = rest.back();
-  return true;
+  static const std::pair<const char*, AblationKind> sites[] = {
+      {".abl_attn.", AblationKind::kAttn},     {".abl_attn_in.", AblationKind::kAttnIn},
+      {".abl_mlp.", AblationKind::kMlp},       {".abl_routed.", AblationKind::kRouted},
+      {".abl_shexp.", AblationKind::kShexp}};
+  for (const auto& [site, k] : sites) {
+    const std::string s(site);
+    if (rest.size() == s.size() + 1 && rest.compare(0, s.size(), s) == 0 && (rest.back() == 'a' || rest.back() == 'b')) {
+      kind = k;
+      part = rest.back();
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool IsMoeSite(AblationKind kind) {
+  return kind == AblationKind::kMlp || kind == AblationKind::kRouted || kind == AblationKind::kShexp;
+}
+
+inline const char* SiteName(AblationKind kind) {
+  switch (kind) {
+    case AblationKind::kAttn: return "attn";
+    case AblationKind::kAttnIn: return "attn_in";
+    case AblationKind::kMlp: return "mlp";
+    case AblationKind::kRouted: return "routed";
+    case AblationKind::kShexp: return "shexp";
+  }
+  return "?";
 }
 
 }  // namespace ablation_detail
@@ -162,8 +237,8 @@ inline AblationSet ParseAblation(const std::vector<uint8_t>& bytes) {
   if (hlen > bytes.size() - 8) Reject("header length exceeds the file size");
   const uint8_t* payload = bytes.data() + 8 + hlen;
   const uint64_t payload_bytes = bytes.size() - 8 - hlen;
-  // key: (layer, mlp) -> {a, b}
-  std::map<std::pair<int, bool>, std::array<std::vector<float>, 2>> found;
+  // key: (layer, kind) -> {a, b}
+  std::map<std::pair<int, AblationKind>, std::array<std::vector<float>, 2>> found;
   try {
     st::Scanner sc(std::string_view(reinterpret_cast<const char*>(bytes.data() + 8), size_t(hlen)),
                    "ablation", true);
@@ -172,8 +247,9 @@ inline AblationSet ParseAblation(const std::vector<uint8_t>& bytes) {
       const std::string name = sc.Str();
       sc.Expect(':');
       if (name == "__metadata__") { sc.Skip(); sc.Separator('}'); continue; }
-      int layer = 0; bool mlp = false; char part = 0;
-      if (!ablation_detail::SplitKey(name, layer, mlp, part)) Reject("unexpected tensor " + name);
+      int layer = 0; AblationKind kind = AblationKind::kAttn; char part = 0;
+      if (!ablation_detail::SplitKey(name, layer, kind, part)) Reject("unexpected tensor " + name);
+      const int width = part == 'a' ? AblationReadWidth(kind) : kHidden;
       if (layer < 0 || layer >= kLayers) Reject("layer out of range in " + name);
       std::string dtype;
       std::vector<int64_t> shape, offsets;
@@ -191,14 +267,14 @@ inline AblationSet ParseAblation(const std::vector<uint8_t>& bytes) {
       sc.Expect('}');
       if (fields != 7) Reject("missing dtype, shape or data_offsets for " + name);
       if (dtype != "F32") Reject(name + " must be F32, not " + dtype);
-      if (shape != std::vector<int64_t>{kHidden}) Reject(name + " must have shape [" + std::to_string(kHidden) + "]");
-      if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] - offsets[0] != int64_t(kHidden * 4) ||
+      if (shape != std::vector<int64_t>{width}) Reject(name + " must have shape [" + std::to_string(width) + "]");
+      if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] - offsets[0] != int64_t(width) * 4 ||
           uint64_t(offsets[1]) > payload_bytes)
         Reject("data_offsets of " + name + " lie outside the payload or do not match the shape");
-      auto& slot = found[{layer, mlp}][part == 'a' ? 0 : 1];
+      auto& slot = found[{layer, kind}][part == 'a' ? 0 : 1];
       if (!slot.empty()) Reject("duplicate tensor " + name);
-      slot.resize(kHidden);
-      std::memcpy(slot.data(), payload + offsets[0], kHidden * sizeof(float));
+      slot.resize(width);
+      std::memcpy(slot.data(), payload + offsets[0], size_t(width) * sizeof(float));
       for (const float v : slot)
         if (!std::isfinite(v)) Reject(name + " has a value that is not finite");
       sc.Separator('}');
@@ -209,21 +285,52 @@ inline AblationSet ParseAblation(const std::vector<uint8_t>& bytes) {
     Reject(std::string("malformed header: ") + e.what());
   }
   if (found.empty()) Reject("the file has no ablation vectors");
+  // One pair on y and the extended sites of the same sublayer do not combine.
+  for (const auto& [key, ab] : found) {
+    const auto has = [&](AblationKind k) { return found.count({key.first, k}) != 0; };
+    if (key.second == AblationKind::kAttn && has(AblationKind::kAttnIn))
+      Reject("layer " + std::to_string(key.first) + " mixes abl_attn and abl_attn_in");
+    if (key.second == AblationKind::kMlp && (has(AblationKind::kRouted) || has(AblationKind::kShexp)))
+      Reject("layer " + std::to_string(key.first) + " mixes abl_mlp with abl_routed or abl_shexp");
+  }
   AblationSet set;
   for (auto& [key, ab] : found) {
-    const std::string where = "layer " + std::to_string(key.first) + (key.second ? " mlp" : " attn");
+    const std::string where = "layer " + std::to_string(key.first) + " " + ablation_detail::SiteName(key.second);
     if (ab[0].empty() || ab[1].empty()) Reject(where + " needs both a and b");
     double n = 0;
     for (const float v : ab[0]) n += double(v) * v;
     if (std::fabs(std::sqrt(n) - 1.0) > kAblationUnitTolerance) Reject(where + ": a is not a unit vector");
-    set.sites.push_back({key.first, key.second, std::move(ab[0]), std::move(ab[1])});
+    set.sites.push_back({key.first, ablation_detail::IsMoeSite(key.second), key.second, std::move(ab[0]),
+                         std::move(ab[1])});
   }
-  // std::map orders (layer, false) before (layer, true): attention first.
+  // std::map orders by (layer, kind): attention sites first (AblationKind).
   return set;
 }
 
+// True when a site needs the extended write (format crucible.ablate.2), not only y - b * dot(y, a).
+inline bool AblationNeedsExtendedWrite(const AblationSet& set) {
+  for (const AblationSite& site : set.sites)
+    if (site.kind != AblationKind::kAttn && site.kind != AblationKind::kMlp) return true;
+  return false;
+}
+
+// The extended write (abl_attn_in, abl_routed, abl_shexp; ablation_ext_device.h) exists in every Qwen4 build: the
+// single-TU Makefile build and the modular CMake build (the release binary; kernels in layers/ablation_ext_tu.hip).
+#if defined(QWEN4_MODEL_TARGET)
+inline constexpr bool kAblationExtWriteBuild = true;
+#else
+inline constexpr bool kAblationExtWriteBuild = false;
+#endif
+
+// Throws std::invalid_argument when a build without the extended write gets a file with extended sites.
+inline void CheckAblationWriteSupport(const AblationSet& set, bool ext_build = kAblationExtWriteBuild) {
+  if (!ext_build && AblationNeedsExtendedWrite(set))
+    throw std::invalid_argument("the file has abl_attn_in, abl_routed or abl_shexp sites (format crucible.ablate.2), "
+                                "and only the Qwen4 engine applies them");
+}
+
 // Reads, pins and parses CRUCIBLE_ABLATE. Throws std::invalid_argument.
-inline AblationSet LoadAblationFile(const std::string& path) {
+inline AblationSet LoadAblationFile(const std::string& path, bool allow_test = false) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) throw std::invalid_argument("cannot open ablation file " + path + ": " + std::strerror(errno));
   const std::streamoff size = f.tellg();
@@ -234,7 +341,7 @@ inline AblationSet LoadAblationFile(const std::string& path) {
   if (!f.read(reinterpret_cast<char*>(bytes.data()), size))
     throw std::invalid_argument("cannot read ablation file " + path);
   const std::string sha = Sha256Hex(bytes.data(), bytes.size());
-  const AblationPin* pin = FindAblationPin(sha);
+  const AblationPin* pin = FindAblationPin(sha, allow_test);
   if (!pin)
     throw std::invalid_argument("ablation file " + path + " has sha256 " + sha +
                                 ", which is not a reviewed sidecar (see kAblationPins in engine/layers/ablation.h)");
@@ -248,19 +355,23 @@ inline AblationSet LoadAblationFile(const std::string& path) {
 // 256 accumulates elements t, t + 256, ... with fma, then a halving tree.
 constexpr int kAblateThreads = 256;
 constexpr int kAblatePer = kHidden / kAblateThreads;
-static_assert(kHidden % kAblateThreads == 0);
+static_assert(kHidden % kAblateThreads == 0 && kMixerOutWidth % kAblateThreads == 0);
 
-inline float AblationDotRef(const float* y, const float* a) {
+template <int N>
+inline float AblationDotRefN(const float* y, const float* a) {
   float part[kAblateThreads];
   for (int t = 0; t < kAblateThreads; ++t) {
     float acc = 0.f;
-    for (int k = 0; k < kAblatePer; ++k) acc = std::fmaf(y[t + kAblateThreads * k], a[t + kAblateThreads * k], acc);
+    for (int k = 0; k < N / kAblateThreads; ++k)
+      acc = std::fmaf(y[t + kAblateThreads * k], a[t + kAblateThreads * k], acc);
     part[t] = acc;
   }
   for (int s = kAblateThreads / 2; s > 0; s >>= 1)
     for (int t = 0; t < s; ++t) part[t] = part[t] + part[t + s];
   return part[0];
 }
+
+inline float AblationDotRef(const float* y, const float* a) { return AblationDotRefN<kHidden>(y, a); }
 
 // A stock row of a mixed step (CRUCIBLE_ABLATE_MODE=request): H[s] += post[s] * y, the stock residual epilogue.
 inline void AblateWriteStockRef(const float* y, const float* post, float* H) {
@@ -272,6 +383,35 @@ inline void AblateWriteRef(const float* y, const float* a, const float* b, const
   const float c = AblationDotRef(y, a);
   for (int d = 0; d < kHidden; ++d) {
     const float v = std::fmaf(-c, b[d], y[d]);
+    for (int s = 0; s < kStreams; ++s) H[s * kHidden + d] = std::fmaf(post[s], v, H[s * kHidden + d]);
+  }
+}
+
+// abl_attn_in: x is the vector that the output projection reads [kMixerOutWidth], as F16 widened exactly. On FP8 it
+// is the projection input; on EXL3 it is the Hadamard-rotated xh, and the engine loads a rotated to match
+// (Engine::RotateAttnInRead). y' = y - b * dot(x, a); every product with b = 0 leaves y bit for bit (the stock write).
+inline void AblateAttnInWriteRef(const float* y, const float* x, const float* a, const float* b, const float* post,
+                                 float* H) {
+  const float c = AblationDotRefN<kMixerOutWidth>(x, a);
+  for (int d = 0; d < kHidden; ++d) {
+    const float v = std::fmaf(-c, b[d], y[d]);
+    for (int s = 0; s < kStreams; ++s) H[s * kHidden + d] = std::fmaf(post[s], v, H[s * kHidden + d]);
+  }
+}
+
+// abl_routed (+ abl_shexp): y is the combined MoE output, y_s the shared expert output before its gate g.
+// The routed pair acts on y - g * y_s, the shared pair on y_s:
+//   y' = y - b_r dot(y, a_r) + g dot(y_s, a_r) b_r - g dot(y_s, a_s) b_s.
+// a_s and b_s are null when the layer has no abl_shexp site. With every b zero the write is the stock write.
+inline void AblateMoeWriteRef(const float* y, const float* y_s, float g, const float* a_r, const float* b_r,
+                              const float* a_s, const float* b_s, const float* post, float* H) {
+  const float c = AblationDotRef(y, a_r);
+  const float gr = g * AblationDotRef(y_s, a_r);
+  const float gs = a_s ? g * AblationDotRef(y_s, a_s) : 0.f;
+  for (int d = 0; d < kHidden; ++d) {
+    float v = std::fmaf(-c, b_r[d], y[d]);
+    v = std::fmaf(gr, b_r[d], v);
+    if (a_s) v = std::fmaf(-gs, b_s[d], v);
     for (int s = 0; s < kStreams; ++s) H[s * kHidden + d] = std::fmaf(post[s], v, H[s * kHidden + d]);
   }
 }

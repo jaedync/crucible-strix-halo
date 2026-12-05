@@ -25,7 +25,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.7` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.8` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -74,6 +74,19 @@ draft head instead of the larger `exl3` draft head.
 from `Qwen/Qwen4-35B-A3B-FP8` into `mtp_fc_hidden_bf16.safetensors` (or extracts it offline with `--from-local DIR`).
 `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` quantizes `mtp.fc_hidden` to 5-bit EXL3, which lowers MTP acceptance; adding
 this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s greedy decode.
+
+### Batch exactness
+
+The B=1..8 bit-exact batching gate covers the Flash-Next engine today. On the Qwen4 EXL3 packs (`4.08 bpw` and `5.05 bpw`)
+at one session and the default verify span (8 rows), greedy speculative decoding matched serial decode token IDs on 32 of
+32 test requests (up to 256 tokens each; only token IDs are measured, not bit-level logits). On `crucible-qwen4`, FP8 batch
+decode at B >= 2, single-stream FP8 speculation (2 of 32 requests matched serial decode at 1 session), the batched server
+with speculation on any Qwen4 pack (packed verification passes over 8 rows), and `CRUCIBLE_SPEC_SPAN` above 8 on any
+Qwen4 pack are not bit-exact today and token IDs can differ (for example, FP8 at 4 sessions matched 2 to 3 of 32 requests,
+and `4.08 bpw` with default speculation at 4 sessions matched 1 of 32 requests); a fix is in progress. At `--spec 0`, the
+batched server gave the same token IDs at 4 and 8 sessions as at 1 session (32 of 32 requests, `4.08` and `5.05`). On
+`5.05`, `gen --batch-list` at B = 1..8 was bit-exact against `gen --chunk 8 --prefill 0` (compare batch streams only with
+single runs that use the same prefill mode; plain `gen` uses GEMM prefill, whose bits differ by design).
 
 ## Default sampling and greedy vs sampled speed
 
@@ -246,7 +259,7 @@ bit-exact greedy and sampled parity.
 | Coding/thinking MTP (`--spec 7`) | 35.31 tok/s | 49.06 tok/s | **68.78 tok/s** | **+95%** |
 | High-accept 4K MTP (`--spec 7`) | 46.06 tok/s | 65.47 tok/s | **87.19 tok/s** | **+89%** |
 
-With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. All outputs keep bit-exact greedy parity.
+With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. On that 4K prompt, outputs matched greedy serial decoding.
 
 ### heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq (EXL3 4.08bpw, K4 PLE)
 

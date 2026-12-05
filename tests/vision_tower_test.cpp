@@ -1,5 +1,6 @@
 // A checkpoint whose vision tower is plain HF tensors (BF16 matrices, no EXL3 trellis), and the vision_k6.safetensors file
 // that makes it run (issue 3). Also the BF16 PLE norms of such a checkpoint. CPU only, synthetic sparse files.
+#include "../engine/exl3/prefill_items.h"
 #include "../engine/model/flashnext/weight_validation.h"
 
 #include <fcntl.h>
@@ -96,14 +97,14 @@ void WriteIndex(const fs::path& dir, const std::vector<Tensor>& ts, const std::s
   std::ofstream(dir / "model.safetensors.index.json") << index << "}}";
 }
 
-// The EXL3 tower as vision_k6.safetensors holds it (all F16 small tensors).
-std::vector<Tensor> ExlTower() {
+// The EXL3 tower at uniform width K (all F16 small tensors).
+std::vector<Tensor> ExlTower(int K = 3) {
   std::vector<Tensor> ts;
   ts.push_back({P + "patch_embed.proj.weight", "F16", {1152, 3, 2, 16, 16}});
   ts.push_back({P + "patch_embed.proj.bias", "F16", {1152}});
   ts.push_back({P + "pos_embed.weight", "BF16", {2304, 1152}});
   auto lin = [&](const std::string& n, int64_t I, int64_t O) {
-    ts.push_back({n + ".trellis", "I16", {I / 16, O / 16, 48}});
+    ts.push_back({n + ".trellis", "I16", {I / 16, O / 16, 16 * K}});
     ts.push_back({n + ".suh", "F16", {I}});
     ts.push_back({n + ".svh", "F16", {O}});
     ts.push_back({n + ".mul1", "I32", {}});
@@ -281,8 +282,8 @@ void PleNorms() {
         {n + "layer_multipliers", "I64", {3}},
         {n + "head_vocab_sizes", "I64", {16}},
         {n + "head_offsets", "I64", {16}},
-        {n + "head_bias", "F16", {16, 160}},
-        {n + "trellis", "I16", {4096, 61}},
+        {n + "head_bias", "F16", {kPleHeads, kPleRowDim}},
+        {n + "trellis", "I16", {4096, (kPleRowDim / 16) * 6 + 1}},
     };
     WriteShard(dir / "s.safetensors", ts, [&](const Tensor& t, std::vector<uint8_t>& bytes) {
       auto* w = reinterpret_cast<int64_t*>(bytes.data());
@@ -306,11 +307,72 @@ void PleNorms() {
   }
 }
 
+// Vision EXL3 widths: K3..K8 pass ValidateVision and map to fused prefill GEMM classes (K7/K8 via PrefillGemmOutWideKernel);
+// K1, K2, K > 8, and mixed widths are rejected.
+void VisionWidths() {
+  for (const int O : {1152, 4352, 4608, kHidden}) CHECK(O % 128 == 0);
+  for (const int K : {3, 4, 5, 6, 7, 8}) {
+    const int qkv[3] = {K, K, K};
+    const PrefillFusedClasses fc = PrefillFusedClassesOf(qkv, 3, true);
+    const int wide = PrefillWideKOf(qkv, 3);
+    CHECK(fc.fused && !fc.split);
+    CHECK(fc.k6 == (K == 6));
+    CHECK(wide == (K >= 7 ? K : 0));
+
+    const fs::path dir = MakeDir();
+    const std::vector<Tensor> ts = ExlTower(K);
+    WriteShard(dir / "model-00001-of-00001.safetensors", ts);
+    WriteIndex(dir, ts, "model-00001-of-00001.safetensors");
+    std::string err;
+    const int rc = Child([&] {
+      st::Checkpoint ck(dir.string());
+      ValidateVision(ck, P);
+    }, &err);
+    if (rc != 0) std::fprintf(stderr, "K%d rejected (rc %d): %s\n", K, rc, err.c_str());
+    CHECK(rc == 0);
+    fs::remove_all(dir);
+  }
+  for (const int K : {1, 2, 9}) {
+    const fs::path dir = MakeDir();
+    const std::vector<Tensor> ts = ExlTower(K);
+    WriteShard(dir / "model-00001-of-00001.safetensors", ts);
+    WriteIndex(dir, ts, "model-00001-of-00001.safetensors");
+    std::string err;
+    const int rc = Child([&] {
+      st::Checkpoint ck(dir.string());
+      ValidateVision(ck, P);
+    }, &err);
+    if (rc != 1) std::fprintf(stderr, "K%d should fail (rc %d): %s\n", K, rc, err.c_str());
+    CHECK(rc == 1);
+    if (K == 2) CHECK(Has(err, "vision GEMMs need EXL3 K3..8"));
+    else CHECK(Has(err, "supported K values"));
+    fs::remove_all(dir);
+  }
+  // Mixed widths (K6 and K8 in one tower) are still rejected.
+  {
+    const fs::path dir = MakeDir();
+    std::vector<Tensor> ts = ExlTower(8);
+    for (Tensor& t : ts) {
+      if (t.name == P + "blocks.0.attn.k_proj.trellis") t.shape[2] = 16 * 6;
+    }
+    WriteShard(dir / "model-00001-of-00001.safetensors", ts);
+    WriteIndex(dir, ts, "model-00001-of-00001.safetensors");
+    std::string err;
+    const int rc = Child([&] {
+      st::Checkpoint ck(dir.string());
+      ValidateVision(ck, P);
+    }, &err);
+    CHECK(rc == 1 && Has(err, "every vision linear must use the same EXL3 width"));
+    fs::remove_all(dir);
+  }
+}
+
 }  // namespace
 
 int main() {
   MissingFile();
   WithFile();
   PleNorms();
+  VisionWidths();
   std::puts("vision tower test passed");
 }

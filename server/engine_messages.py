@@ -59,9 +59,11 @@ KNOWN = frozenset((
     'constraint_vocab: the library refused the vocabulary',
     'constraint_vocab: the tokenizer file does not open',
     'constraint_vocab: the tokenizer file is not JSON',
-    # Per-request ablation and runtime addons (engine/serve/serve_protocol.h, engine/serve/batch_session.h).
+    # Per-request ablation and runtime addons (engine/serve/serve_protocol.h, engine/serve/batch_session.h, engine/engine.hip).
     'ablate must be 0 or 1',
     'ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request',
+    'the EXL3 output projection of the layer has no input scale (suh)',
+    'the extended ablation sites do not combine with CRUCIBLE_LOOP_ADAPTER',
     'this engine serves no ablated requests',
     'SetStreamAddons: no such stream',
     'SetStreamLoop: no such stream',

@@ -350,7 +350,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   }
   // The lanes GDN and QSA gate kernels write the packed out-projection input
   // directly, so the out-projection needs no repack.
-  const bool direct=P.output.repack && !pf_gdn_micro_ && !loop_out_lora;
+  // abl_attn_in reads the row-major projection input (xh), so its passes take the repack path.
+  const bool direct=P.output.repack && !pf_gdn_micro_ && !loop_out_lora && !(abl_attn && AblAttnIn(li));
   __half* out=direct ? P.output.repack : P.output.jobs[0].xh;
   if (L.attn) {
     // The QSA and GDN prefill kernels take at most kPrefillCoreRows rows; later
@@ -449,7 +450,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     if (abl_attn) LoopLoraAddF16(P.output.jobs[0].xh, out_in, abl_y_, kHidden, loop_pass_, li, out_t, R);
     else LoopLoraAddF16Residual(P.output.jobs[0].xh, out_in, PrefillH(R), PrefillHStride(R), loop_pass_, li, out_t, R);
   }
-  if (abl_attn) AblateWrite(abl_attn,PrefillH(R),PrefillHStride(R),R);
+  if (abl_attn) AblateWriteAttn(li,abl_attn,P.output.jobs[0].xh,PrefillH(R),PrefillHStride(R),R);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   // The MoE half keeps the shapes and numerics of all R rows; it runs on rows [first, R) only.
   const PrefillGemmShape moe=pf_tiles_.Moe(R);
@@ -498,7 +499,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     if (const float* ab=AblMlp(li)) {
       qwen4::Fp8MoeCombineKernel<true><<<dim3((kHidden+255)/256,R),256>>>(
           routed_dn,shared_dn,a.inverse,wts_,nullptr,abl_y_,kHidden,R);
-      AblateWrite(ab,H,ldh,R);
+      AblateWriteMoe(li,ab,shared_dn,kHidden,H,ldh,R);
     } else {
       qwen4::Fp8MoeCombineKernel<false><<<dim3((kHidden+255)/256,R),256>>>(
           routed_dn,shared_dn,a.inverse,wts_,post_,H,ldh,R);
@@ -579,7 +580,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     else PrefillMoeCombineKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
 #endif
     if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, abl_y_, kHidden, false, first == 0);
-    AblateWrite(ab,H,ldh,R);
+#ifdef QWEN4_ABLATE_EXT_WRITE
+    if (AblMoeExt(li)) LaunchPrefillMoeSharedY(half_pd,a,abl_ys_,R);
+#endif
+    AblateWriteMoe(li,ab,abl_ys_,kHidden,H,ldh,R);
   } else {
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh);

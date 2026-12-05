@@ -261,7 +261,8 @@ The server protects itself against a bad client:
   The penalties apply to greedy and sampled requests, before `temperature`, `top_k`, `top_p` and `min_p`.
   Null is the default value. A value outside the range gets HTTP 400 that names the field.
   A request with the default values gives the same tokens as a request without the fields.
-  With speculation on, a penalized request gives the same tokens as with `spec` 0. Logprobs stay the raw model values.
+  On Flash-Next, with speculation on, a penalized request gives the same tokens as with `spec` 0. For Qwen4, see
+  [docs/QWEN4.md](../docs/QWEN4.md#batch-exactness). Logprobs stay the raw model values.
 - `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
   all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
   With thinking on, the server keeps room for the answer (see below). A thinking request with a `max_tokens` below 1280
@@ -532,8 +533,9 @@ python -m server "$CKPT" --engine build/engine/crucible --ctx 32768 \
   --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --default-max-tokens max
 ```
 
-Greedy output is the same for every run of a request. Sampled output changes with the `seed` field.
-A request that sends a `seed` still gives the same tokens each time.
+On Flash-Next, greedy output is the same for every run of a request, and a sampled request that sends a `seed` gives
+the same tokens each time. Sampled output changes with the `seed` field. For Qwen4, see
+[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
 
 ## Image input
 
@@ -695,8 +697,9 @@ Min-p compares each probability with the largest probability.
 Temperature zero ignores these filters and preserves greedy output.
 Sampling uses a keyed draw: each draw depends only on the seed, the absolute token position, and the token ID.
 Repeated identical requests with an explicit seed return identical token IDs.
-Serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
-(`engine/runtime/sampling.h`, keyed sampling law).
+On Flash-Next, serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
+(`engine/runtime/sampling.h`, keyed sampling law). For Qwen4 batch and speculation limits, see
+[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
 
 The CLI also supports optional draft policies and the same sampling parameters.
 Use `--temperature`, `--top-k`, `--top-p`, `--min-p`, and `--seed`.

@@ -27,7 +27,7 @@ Lower KL per bit has two practical results on Strix Halo:
 ## 2. KL Quality Discipline
 
 Fast kernels have little value if numerical errors silently degrade answers.
-Crucible enforces three shared verification gates on every engine change (see [ARCHITECTURE.md](ARCHITECTURE.md#gates)):
+Crucible enforces three shared verification gates on every Flash-Next engine change (see [ARCHITECTURE.md](ARCHITECTURE.md#gates)). For Qwen4 batch and speculation limits, see [QWEN4.md](QWEN4.md#batch-exactness):
 
 1. **Gate 1 (Reference and BF16 KL accuracy):** Compares all 49 layer residual dumps byte-for-byte against a named baseline binary.
    When a change alters arithmetic on purpose, Gate 1 checks every layer against an fp64 oracle and bounds KL divergence against the BF16 reference.

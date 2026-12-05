@@ -13,23 +13,23 @@ import release_engine  # noqa: E402
 
 
 def test_the_version_is_0_41_0():
-    assert (ROOT / "VERSION").read_text().strip() == "0.42.7"
-    assert '#define ENGINE_BUILD_VERSION "0.42.7"' in (ROOT / "engine/cli/version.h").read_text()
-    assert re.search(r'^PIN_TAG="v0\.42\.7"$', (ROOT / "install.sh").read_text(), re.M)
+    assert (ROOT / "VERSION").read_text().strip() == "0.42.8"
+    assert '#define ENGINE_BUILD_VERSION "0.42.8"' in (ROOT / "engine/cli/version.h").read_text()
+    assert re.search(r'^PIN_TAG="v0\.42\.8"$', (ROOT / "install.sh").read_text(), re.M)
 
 
 def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
-    record = (ROOT / "tests/data/setup_options/v0.42.7.txt").read_text()
+    record = (ROOT / "tests/data/setup_options/v0.42.8.txt").read_text()
     assert "--pack choice:3.05,4.05,4.18" in record.splitlines()
     assert record == (ROOT / "tests/data/setup_options/v0.40.0.txt").read_text()
     assert "--pack choice:3.05,4.05,4.18\n" in (ROOT / "install.sh").read_text()
 
 
 def test_the_docker_build_and_guide_name_v0_41_0():
-    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.42\.7$", (ROOT / "Dockerfile").read_text(), re.M)
+    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.42\.8$", (ROOT / "Dockerfile").read_text(), re.M)
     guide = (ROOT / "docs/DOCKER.md").read_text()
-    assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.42.7"}
-    assert "| `CRUCIBLE_VERSION` | `v0.42.7` |" in guide
+    assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.42.8"}
+    assert "| `CRUCIBLE_VERSION` | `v0.42.8` |" in guide
 
 
 def test_the_release_engine_is_the_rocm_7_2_series():
@@ -37,7 +37,7 @@ def test_the_release_engine_is_the_rocm_7_2_series():
     assert release_engine.ROCM_SERIES == "7.2"
     assert update.ROCM_SERIES == "7.2"
     assert update.SERIES == ("7.2", "10.1")
-    assert update.asset_stem("v0.42.7") == "crucible-engine-v0.42.7-gfx1151-rocm7.2-linux-x86_64"
+    assert update.asset_stem("v0.42.8") == "crucible-engine-v0.42.8-gfx1151-rocm7.2-linux-x86_64"
 
 
 def test_the_installer_header_names_the_7_2_4_build():

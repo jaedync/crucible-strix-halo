@@ -63,7 +63,7 @@ A cold prompt is still slow: the first 32K tokens need about 18 s. The cache hel
 
 ## 5. Keep the output exact
 
-A speed change is useful only if the answer stays the same. Crucible has three rules:
+A speed change is useful only if the answer stays the same. On Flash-Next, Crucible enforces three rules (for Qwen4 limits, see [QWEN4.md](QWEN4.md#batch-exactness)):
 
 - The chunks of a prompt follow a fixed plan. Load and other sessions never change the plan.
 - Rows of a packed batch give the same bits as one row alone.

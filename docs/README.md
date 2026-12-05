@@ -34,7 +34,7 @@ Each module also has a charter `README.md` in its directory.
 
 ## Features
 
-- Exact speculative decoding with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check)).
+- Exact speculative decoding on Flash-Next with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check); Qwen4 limits: [QWEN4.md](QWEN4.md#batch-exactness)).
 - Local OpenAI-compatible server: chat, streaming, tools, up to 8 sessions on one engine ([server guide](../server/README.md)).
 - Conversation cache with an optional disk tier (`--state-dir`) ([session replay](SESSION_REPLAY.md)).
 - Image input, opt-in with `--vision`. No video.

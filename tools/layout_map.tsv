@@ -2,6 +2,7 @@ old_path	new_path	module	reason	decide
 bench/safetensors.h	engine/exl3/safetensors.h	exl3	Checkpoint container reader (mmap, JSON header, tensor bounds). Six engine headers include it from bench/.	Decision (Oct 10): move it.
 engine/ablation.h	engine/layers/ablation.h	layers	Host half of the opt-in HC write-back edit (CRUCIBLE_ABLATE).	
 engine/ablation_device.h	engine/layers/ablation_device.h	layers	Device half of the HC write-back edit.	
+engine/layers/ablation_ext_device.h	engine/layers/ablation_ext_device.h	layers	Device half of the extended Qwen4 ablation write (abl_attn_in, abl_routed, abl_shexp).	New file (qwen4-ablate); tests/qwen4_ablation_kernel_test.hip.
 engine/model/flashnext/active_config.h	engine/model/flashnext/active_config.h	model/flashnext	One stderr line at engine start: set CRUCIBLE_* switches and the MTP sidecar by size and sha prefix.	
 engine/balanced_items.h	engine/exl3/balanced_items.h	exl3	Dense EXL3 work lists per column block.	
 engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admission for batched streams.	
@@ -240,6 +241,7 @@ engine/runtime/addon_pipeline.cc	engine/runtime/addon_pipeline.cc	runtime	First-
 engine/cli/version_tu.cc	engine/cli/version_tu.cc	cli	Pure host CXX20 CLI version translation unit for modular CMake and Ninja builds (zero HIP dependency).	Architecture 3 Phase 1 modular host TU.
 engine/exl3/exl3_kernels_tu.hip	engine/exl3/exl3_kernels_tu.hip	exl3	Standalone EXL3 kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (front order and dense rows).	Architecture 3 Phase 1 modular EXL3 TU.
 engine/layers/layers_kernels_tu.hip	engine/layers/layers_kernels_tu.hip	layers	Standalone layers kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (prefill PLE and ablation).	Architecture 3 Phase 1 modular layers TU.
+engine/layers/ablation_ext_tu.hip	engine/layers/ablation_ext_tu.hip	layers	Standalone extended-ablation kernel translation unit for the modular CMake and Ninja Qwen4 build (abl_attn_in, abl_routed, abl_shexp).	New file (qwen4-ablate); Qwen4 only, CMakeLists.txt.
 engine/layers/ple_args.h	engine/layers/ple_args.h	layers	Shared PleArgs descriptor header for decode and prefill PLE mix kernels (eliminates modular ABI duplication).	Architecture 3 Phase 1 MED-6 fix.
 engine/layers/hc_kernels_tu.hip	engine/layers/hc_kernels_tu.hip	layers	Standalone HC kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (prefill HC, dense half, and decode HC WMMA2).	Architecture 3 Phase 1 modular HC TU.
 engine/layers/gdn_kernels_tu.hip	engine/layers/gdn_kernels_tu.hip	layers	Standalone GDN prefill kernel translation unit for modular CMake and Ninja builds without -fgpu-rdc (vscan, scan-gate, micro, and materialize).	Architecture 3 Phase 1 modular GDN TU.

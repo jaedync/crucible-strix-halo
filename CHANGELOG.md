@@ -3,6 +3,38 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.8 (2026-12-05)
+
+Release v0.42.8 adds opt-in abliterated mode for Qwen4-35B-A3B (`FP8`, `EXL3 4.08 bpw`, and `EXL3 5.05 bpw`) with
+the `tools/qwen4_heretic_sidecar.py` converter, enables EXL3 K7 and K8 vision towers (fixing `--vision` on
+`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`), and updates the ABAB default golden file for the pooled AB/BA
+standard error.
+
+### Qwen4-35B-A3B opt-in abliterated mode
+
+- Added extended runtime ablation (`crucible.ablate.2`, 27 output edits across layers 20 to 30: routed MoE, shared
+  MoE, and attention output projections) in both the modular release build (`engine/layers/ablation_ext_tu.hip`) and
+  the single-TU build (`engine/layers/ablation_ext_device.h`, `engine/layers/ablation.h`, `engine/engine.hip`,
+  `engine/runtime/prefill_engine.inc`). Off by default. With ablation off, the GPU instructions are unchanged: the 5 new
+  kernels run only when ablation is on, the 5 renamed default `Fp8MoeSharedDownCombineKernel` instances keep identical
+  instructions (their argument block grew by 8 bytes), and the Flash-Next `crucible` binary is `SAME ISA`.
+- Added `tools/qwen4_heretic_sidecar.py` (`fetch-base` and `convert` for `fp8`, `408`, and `505` packs with SHA-256
+  pins) and unit/C++ tests (`tests/qwen4_ablation_test.cpp`, `tests/qwen4_ablation_modular_test.cpp`,
+  `tests/test_ablation_modular_parity.py`, `tests/test_qwen4_heretic_sidecar.py`).
+- Documented Qwen4 abliterated setup, refusal counts, BF16 gold KL check, and release-build verification in
+  `docs/ABLITERATED.md`.
+
+### Vision, documentation, and test fixes
+
+- Relaxed `ValidateVision` (`engine/model/flashnext/weight_validation.h`) from EXL3 `K3..6` to `K3..8` so checkpoints
+  with EXL3 K7/K8 vision towers (such as `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`) route to the existing
+  `PrefillGemmOutWideKernel` without changing `K3..6` paths (`tests/vision_tower_test.cpp`).
+- Scoped speculative and batch bit-exactness claims in `README.md`, `docs/ARCHITECTURE.md`, `docs/QWEN4.md`, and
+  related docs to Flash-Next today, documented the Qwen4 single-stream EXL3 measurement (32 of 32 requests at the
+  default verify span) alongside the FP8, batched speculation, and `CRUCIBLE_SPEC_SPAN > 8` limits (fix in progress),
+  and noted that batch comparisons must match the prefill mode.
+- Updated the internal ABAB benchmark golden snapshot for the pooled AB/BA standard error (`df = n - 2`).
+
 ## v0.42.7 (2026-12-04)
 
 Release v0.42.7 publishes the Qwen4-35B-A3B quality table measured against the BF16 gold reference (`Qwen/Qwen4-35B-A3B`)

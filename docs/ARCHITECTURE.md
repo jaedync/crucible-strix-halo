@@ -12,11 +12,12 @@ Commit hashes in the comments and in `docs/BENCHMARKS.md` name that history. The
 
 ## Overview
 
-Crucible is an exact inference engine.
-It runs one model family: Qwen3.8-Flash-Next in EXL3 weight packs, on AMD Strix Halo (gfx1151).
+Crucible is an inference engine for AMD Strix Halo (gfx1151).
+It runs two model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact speculative and batched decode) and
+Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
 It has two parts:
 
-- The engine: one C++20 and HIP program, `build/engine/crucible`.
+- The engine: two C++20 and HIP programs, `build/engine/crucible` (Flash-Next) and `build/engine/crucible-qwen4` (Qwen4-35B-A3B).
 - The server: a Python HTTP frontend in `server/`. It speaks the OpenAI Chat Completions API on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:
@@ -37,7 +38,9 @@ The request path, from HTTP to the kernels and back:
 
 The server never runs a tool call. It only parses and checks it.
 The engine is one translation unit: `engine/engine.hip` includes all other headers.
-`make` builds it to `build/engine/crucible` (see the [build guide](BUILD.md)).
+`make` builds `build/engine/crucible`, `make qwen4-engine` builds `build/engine/crucible-qwen4`, and CMake/Ninja builds
+each in its own build folder (one configure per engine, with `-DQWEN4_MODEL_TARGET=ON` for `crucible-qwen4`; see
+[docs/QWEN4.md](QWEN4.md) and the [build guide](BUILD.md)).
 
 ## Layer diagram
 
@@ -140,8 +143,9 @@ path. The loader checks the metadata before it uses a tensor.
 The parts of class `Engine` and their rules: decode, verification, sampling, drafts, prefill scheduling,
 batch contracts and state caches.
 
-- The output of a request depends only on the request. Batches, the load and the speculation depth do
-  not change it. Session replay is the exception: see [session replay](SESSION_REPLAY.md).
+- On Flash-Next, the output of a request depends only on the request. Batches, the load and the speculation depth do
+  not change it. Session replay is the exception: see [session replay](SESSION_REPLAY.md). On `crucible-qwen4`, see the
+  batch exactness note under [Exactness rules](#exactness-rules).
 
 ### serve (rank 5)
 
@@ -206,19 +210,26 @@ this. A request with `cache_control: "bypass"` always runs a cold prefill.
 The draft source is the MTP head of the checkpoint. An n-gram lookup can add drafts.
 
 - The target model verifies every draft. A rejected suffix never becomes committed state.
-- Greedy IDs do not change with the speculation depth.
-- A sampled request uses its own random stream (a keyed sampling law). A seeded request gives the same IDs
+- On Flash-Next, greedy IDs do not change with the speculation depth.
+- On Flash-Next, a sampled request uses its own random stream (a keyed sampling law). A seeded request gives the same IDs
   at each speculation depth and in a packed batch pass.
 
-The acceptance rate changes the speed. It does not change the output.
+On Flash-Next, the acceptance rate changes the speed and does not change the output. For Qwen4-35B-A3B (single-stream
+EXL3, FP8, `CRUCIBLE_SPEC_SPAN` above 8, and batched serving), see [Qwen4 batch exactness](QWEN4.md#batch-exactness).
 
 ## Exactness rules
 
 The default build keeps these rules:
 
 - The prompt chunk schedule is a fixed function of the request. The load and other sessions never change it.
-- Packed decode rows give the same bits as one row.
+- On Flash-Next, packed decode rows give the same bits as one row (B=1..8 batching gate).
   Prefill rows (WMMA) and decode rows (VALU) of different requests never share a pass.
+  Compare a batch stream only with a single run that uses the same prefill mode (`gen --chunk 8` or `--prefill 0`),
+  because bulk GEMM prefill bits differ by design.
+  On `crucible-qwen4`, FP8 batch decode at B >= 2, single-stream FP8 speculation, `CRUCIBLE_SPEC_SPAN` above 8 on any
+  pack, and the batched server with speculation on any Qwen4 pack (packed verification passes over 8 rows) are not
+  bit-exact today and token IDs can differ (`4.08 bpw`: 1 of 32 requests matched at 4 sessions; FP8: 2 of 32 at 1
+  session); a fix is in progress. See [Qwen4 batch exactness](QWEN4.md#batch-exactness).
 - A cache hit on a snapshot or a block entry gives the same bits as a miss. The block cache never uses generated
   decode rows as prompt rows. Session replay is the exception that the cache section names.
 

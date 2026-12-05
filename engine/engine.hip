@@ -64,6 +64,15 @@
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
 #include "layers/prefill_moe.h"
+#if defined(QWEN4_MODEL_TARGET)
+// The extended ablation write (abl_attn_in, abl_routed, abl_shexp): every Qwen4 build. The modular build gets the
+// launchers here and the kernels from layers/ablation_ext_tu.hip.
+#define QWEN4_ABLATE_EXT_WRITE 1
+#include "layers/ablation_ext_device.h"
+static_assert(crucible::kAblationExtWriteBuild, "the Qwen4 engine applies the extended ablation sites");
+#else
+static_assert(!crucible::kAblationExtWriteBuild, "only the Qwen4 engine has the extended ablation write");
+#endif
 #include "layers/prefill_moe_pair.h"
 #include "layers/prefill_moe_tile.h"
 #include "runtime/prefill_front_check.h"
@@ -1465,6 +1474,23 @@ class Engine {
     return v && std::string(v) == "1";
   }
 
+  // abl_attn_in on an EXL3 pack: the GDN and QSA output kernels store xh = WHT128(diag(suh) x) / sqrt(128) with F16
+  // rounding (ops.h Wht128, prefill_gdn.h, qsa_long.h), not x. Rotate a as the loop adapter rotates its out_proj
+  // LoRA A, so that dot(xh, a_rot) = dot(x, a) (tests/qwen4_ablation_test.cpp, TestAttnInExl3Rotation).
+  std::vector<float> RotateAttnInRead(const AblationSite& site) {
+    const __half* suh = IsQsa(site.layer) ? m_.L[site.layer].qsa.o.suh : m_.L[site.layer].gdn.out.suh;
+    try {
+      if (!suh) throw std::invalid_argument("the EXL3 output projection of the layer has no input scale (suh)");
+      std::vector<uint16_t> bits(site.a.size());
+      HIP_OK(hipMemcpy(bits.data(), suh, sizeof(uint16_t) * bits.size(), hipMemcpyDeviceToHost));
+      return RotateLoraAForExl3F16Scale(site.a, 1, int(site.a.size()), bits.data());
+    } catch (const std::invalid_argument& error) {
+      std::fprintf(stderr, "CRUCIBLE_ABLATE error: abl_attn_in of layer %d: %s; unset CRUCIBLE_ABLATE for the stock model\n",
+                   site.layer, error.what());
+      std::exit(2);
+    }
+  }
+
   // Opt-in (CRUCIBLE_ABLATE=FILE, ablation.h): fail closed on any file that
   // is not a reviewed sidecar for this checkpoint's geometry.
   void LoadAblation(int rows) {
@@ -1483,7 +1509,15 @@ class Engine {
     if (!path || !*path) return;
     AblationSet set;
     try {
-      set = LoadAblationFile(path);
+      set = LoadAblationFile(path, kAblationTestPinsBuild);
+      // The Qwen4 Heretic sites (abl_attn_in, abl_routed, abl_shexp) need the extended write (ablation_ext_device.h).
+      CheckAblationWriteSupport(set);
+      if (AblationNeedsExtendedWrite(set)) {
+        // abl_routed and abl_shexp read the stock shared expert and its gate; the loop adapter replaces both.
+        // LoadLoopAdapter runs before LoadAblation, so loop_loaded_ is final here.
+        if (loop_loaded_)
+          throw std::invalid_argument("the extended ablation sites do not combine with CRUCIBLE_LOOP_ADAPTER");
+      }
       if (!m_.native_fp8_bf16 && !EnvOn("CRUCIBLE_ABLATE_ANY_CHECKPOINT"))
         CheckAblationCheckpoint(*set.pin, m_.L[0].moe.experts[0].K[0], m_.head.K);
     } catch (const std::invalid_argument& error) {
@@ -1492,13 +1526,36 @@ class Engine {
     }
     if (EnvOn("CRUCIBLE_ABLATE_ANY_CHECKPOINT"))
       std::fprintf(stderr, "CRUCIBLE_ABLATE_ANY_CHECKPOINT=1: checkpoint geometry check skipped (measurement only)\n");
+    if (!FindAblationPin(set.sha256))
+      std::fprintf(stderr, "ablation: test-only sidecar %s (a build with -DABLATE_TEST_PINS; measurement only)\n",
+                   set.pin->source);
+    // abl_routed and abl_shexp of one layer share one buffer: a_r, b_r, a_s, b_s (zero where the file has none).
+    std::array<std::vector<float>, kLayers> moe_ext;
     for (const AblationSite& site : set.sites) {
+      if (site.kind == AblationKind::kRouted || site.kind == AblationKind::kShexp) {
+        std::vector<float>& v = moe_ext[site.layer];
+        if (v.empty()) v.assign(4 * size_t(kHidden), 0.f);
+        const size_t at = site.kind == AblationKind::kRouted ? 0 : 2 * size_t(kHidden);
+        std::copy(site.a.begin(), site.a.end(), v.begin() + at);
+        std::copy(site.b.begin(), site.b.end(), v.begin() + at + kHidden);
+        if (site.kind == AblationKind::kShexp) abl_moe_shexp_[site.layer] = true;
+        continue;
+      }
       std::vector<float> ab(site.a);
+      if (site.kind == AblationKind::kAttnIn && !m_.native_fp8_bf16) ab = RotateAttnInRead(site);
       ab.insert(ab.end(), site.b.begin(), site.b.end());
       (site.mlp ? abl_mlp_ : abl_attn_)[site.layer] = Upload(ab);
+      if (site.kind == AblationKind::kAttnIn) abl_attn_in_[site.layer] = true;
     }
+    bool moe_ys = false;
+    for (const AblationSite& site : set.sites)
+      if ((site.kind == AblationKind::kRouted || site.kind == AblationKind::kShexp) && !abl_moe_ext_[site.layer]) {
+        abl_mlp_[site.layer] = Upload(moe_ext[site.layer]);
+        abl_moe_ext_[site.layer] = moe_ys = true;
+      }
     abl_rows_ = rows;
     abl_y_ = Scratch<float>((size_t)rows * kHidden);
+    if (moe_ys) abl_ys_ = Scratch<float>((size_t)rows * kHidden);
     std::fprintf(stderr, "ablation: %zu sublayers from %s (sha256 %s, %s)%s\n", set.sites.size(), path,
                  set.sha256.c_str(), set.pin->source, abl_request_ ? ", per request" : "");
   }
@@ -1602,13 +1659,49 @@ class Engine {
   const float* AblMlp(int li) const { return li < kLayers && abl_now_.on ? abl_mlp_[li] : nullptr; }
   const float* AblAttn(int li) const { return li < kLayers && abl_now_.on ? abl_attn_[li] : nullptr; }
 
-  // y is in abl_y_; post_ holds the inject gates of the current HC read.
-  void AblateWrite(const float* ab, float* H, int ldh, int R) {
+  bool AblAttnIn(int li) const { return li < kLayers && abl_attn_in_[li]; }
+  bool AblMoeExt(int li) const { return li < kLayers && abl_moe_ext_[li]; }
+
+  void CheckAblRows(int R) const {
     if (R > abl_rows_) {
       std::fprintf(stderr, "ablation scratch holds %d rows, not %d\n", abl_rows_, R);
       std::abort();
     }
+  }
+
+  // y is in abl_y_; post_ holds the inject gates of the current HC read.
+  void AblateWrite(const float* ab, float* H, int ldh, int R) {
+    CheckAblRows(R);
     LaunchAblateWrite(R, abl_y_, ab, post_, H, ldh, abl_now_.stock);
+  }
+
+  // The attention site of layer li; x is the output projection's input (F16 rows of kMixerOutWidth), which only
+  // abl_attn_in reads.
+  void AblateWriteAttn(int li, const float* ab, const __half* x, float* H, int ldh, int R) {
+#ifdef QWEN4_ABLATE_EXT_WRITE
+    if (AblAttnIn(li)) {
+      CheckAblRows(R);
+      LaunchAblateWriteAttnIn(R, abl_y_, x, kMixerOutWidth, ab, post_, H, ldh, abl_now_.stock);
+      return;
+    }
+#endif
+    (void)x;
+    AblateWrite(ab, H, ldh, R);
+  }
+
+  // The MoE site of layer li; ys is the shared expert output before its gate (rows of ldys), which only
+  // abl_routed and abl_shexp read.
+  void AblateWriteMoe(int li, const float* ab, const float* ys, int ldys, float* H, int ldh, int R) {
+#ifdef QWEN4_ABLATE_EXT_WRITE
+    if (AblMoeExt(li)) {
+      CheckAblRows(R);
+      LaunchAblateWriteMoe(R, abl_y_, ys, ldys, ab, abl_moe_shexp_[li], wts_, post_, H, ldh, abl_now_.stock);
+      return;
+    }
+#endif
+    (void)ys;
+    (void)ldys;
+    AblateWrite(ab, H, ldh, R);
   }
 
   // Opt-in (CRUCIBLE_PERSISTENT_GDN=1): one persistent kernel runs the R=1
@@ -1728,7 +1821,7 @@ class Engine {
         else LoopLoraAddF16Residual(G.a_out.jobs[0].xh, out_in, H_, kWide, loop_pass_, li, out_t, R);
       }
     }
-    if (abl_attn) AblateWrite(abl_attn, H_, kWide, R);
+    if (abl_attn) AblateWriteAttn(li, abl_attn, G.a_out.jobs[0].xh, H_, kWide, R);
     Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   }
 
@@ -1784,8 +1877,8 @@ class Engine {
       Mark("moe_gateup");
       if (const float* ab = AblMlp(li)) {
         qwen4::LaunchFp8MoeSharedDownCombine(L.moe.sd.bf16, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_, wts_, nullptr,
-                                             abl_y_, kHidden, R, true);
-        AblateWrite(ab, H_, kWide, R);
+                                             abl_y_, kHidden, R, true, AblMoeExt(li) ? abl_ys_ : nullptr);
+        AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
       } else {
         qwen4::LaunchFp8MoeSharedDownCombine(L.moe.sd.bf16, fp8_sh_g_, fp8_moe_dn_, fp8_slot_map_, wts_, post_, H_,
                                              kWide, R, false);
@@ -1803,7 +1896,10 @@ class Engine {
     if (const float* ab = AblMlp(li)) {
       LaunchMoeRowsCombineModular(true, G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R);
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
-      AblateWrite(ab, H_, kWide, R);
+#ifdef QWEN4_ABLATE_EXT_WRITE
+      if (AblMoeExt(li)) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R);
+#endif
+      AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
     } else {
       LaunchMoeRowsCombineModular(false, G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R);
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
@@ -1823,7 +1919,10 @@ class Engine {
     if (const float* ab = AblMlp(li)) {
       MoeRowsCombineKernel<true><<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, nullptr, abl_y_, R);
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, abl_y_, kHidden, false);
-      AblateWrite(ab, H_, kWide, R);
+#ifdef QWEN4_ABLATE_EXT_WRITE
+      if (AblMoeExt(li)) LaunchMoeRowsSharedY(G.dn.d_jobs, abl_ys_, R);
+#endif
+      AblateWriteMoe(li, ab, abl_ys_, kHidden, H_, kWide, R);
     } else {
       MoeRowsCombineKernel<<<(R * (kHidden / 128) + 7) / 8, 256>>>(G.dn.d_jobs, map_, mapj_, wts_, post_, H_, R);
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
@@ -2898,6 +2997,10 @@ class Engine {
   float *H_, *x_, *dots_, *ss_, *post_, *qkv_, *z_, *q_, *k_, *v_, *idx_, *rlog_, *wts_;
   // CRUCIBLE_ABLATE: per layer [a; b] on the device, or null; y scratch [rows][kHidden].
   std::array<const float*, kLayers> abl_attn_{}, abl_mlp_{};
+  // Format crucible.ablate.2: abl_attn_[l] holds abl_attn_in (a [kMixerOutWidth], b); abl_mlp_[l] holds
+  // abl_routed and abl_shexp (a_r, b_r, a_s, b_s). abl_ys_ is the shared expert output that they read.
+  std::array<bool, kLayers> abl_attn_in_{}, abl_moe_ext_{}, abl_moe_shexp_{};
+  float* abl_ys_ = nullptr;
   float* abl_y_ = nullptr;
   int abl_rows_ = 0;
   // CRUCIBLE_ABLATE_MODE=request: the mode of each stream's request, and the rows of the current pass.

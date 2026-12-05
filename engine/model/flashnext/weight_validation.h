@@ -67,7 +67,7 @@ inline void ValidateVision(st::Checkpoint& ck, const std::string& P) {
   auto lin = [&](const std::string& n, int I, int O) {
     const int kn = ValidateLinear(ck, n, I, O);
     if (k && kn != k) ck.Error(n + ".trellis", "every vision linear must use the same EXL3 width");
-    if (kn < 3 || kn > 6) ck.Error(n + ".trellis", "vision GEMMs need EXL3 K3..6");
+    if (kn < 3 || kn > 8) ck.Error(n + ".trellis", "vision GEMMs need EXL3 K3..8");
     k = kn;
     VisionHalf(n + ".bias", {O});
   };

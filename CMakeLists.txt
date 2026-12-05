@@ -248,6 +248,11 @@ set(CRUCIBLE_KERNEL_TU_OBJS
   "${EXL3_TU_OBJ}"
   "${LAYERS_TU_OBJ}"
 )
+# The extended ablation kernels (Qwen4 Heretic sidecars, format crucible.ablate.2): Qwen4 only.
+if(QWEN4_MODEL_TARGET)
+  add_hip_tu(crucible_ablation_ext engine/layers/ablation_ext_tu.hip ABLATION_EXT_OBJ)
+  list(APPEND CRUCIBLE_KERNEL_TU_OBJS "${ABLATION_EXT_OBJ}")
+endif()
 
 # Fast modular link verification executable (links extracted HIP TUs + pure host libs).
 set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")
