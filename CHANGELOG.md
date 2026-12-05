@@ -3,6 +3,55 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.9 (2026-12-05)
+
+Release v0.42.9 fixes Qwen4-35B-A3B batch decode exactness on native FP8 and batched speculative verification at more
+than 8 packed rows on all Qwen4 packs. On EXL3 packs, single-request output is unchanged at the default verify span
+(8 of 8 test prompts in every mode, and 10 of 10 short prompts of 5 to 16 tokens); with `CRUCIBLE_SPEC_SPAN=13`,
+EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (not bit-exact in v0.42.8 either; the remaining cause is under
+investigation; at span 13, 4 sessions still equal 1 session). On FP8, single-request `--spec 0` output with the default prefill is unchanged on the test
+prompts (8 of 8 bit-identical step logits and IDs against v0.42.8; 32 of 32 server requests). On FP8, every pass of
+2 to 16 rows now gives the one-row result, so output changes against v0.42.8 where such passes occur: default
+speculation (5 of 8 test prompts kept the same IDs; it now equals the `--spec 0` output), `--prefill 0` and
+`gen --chunk` (3 of 8 kept the same IDs, 0 of 8 step logits), short prompts of 5 to 16 tokens under default prefill
+(3 of 10 kept the same IDs; a long prompt with 5 to 8 tokens past a multiple of 4096 gets new logits, while a
+remainder of 12 tokens was unchanged), and session tail restore.
+
+### Qwen4-35B-A3B batch and speculative row invariance
+
+- Made `Fp8MoeDecodeDownKernel` (`engine/layers/qwen4_kernels.h`) use the same `WaveSumScaled` contraction order on both
+  the one-row and shared-expert paths (`Fp8Dot16Lut` + `WaveSumScaled`), keeping `Fp8MoeDecodeDownKernel<1>` identical
+  to v0.42.7 and v0.42.8 so one-row decode keeps its v0.42.8 bits.
+- Updated `Bf16OprojSplit2Chunked8Kernel` (`R = 5..8` GDN and QSA output projections in `engine/layers/qwen4_kernels.h`)
+  to keep one accumulator per K quarter and merge `(q0 + q1) + (q2 + q3)`, matching `Bf16OprojSplit4Kernel` (`R = 1..4`).
+- Added `LaunchHcQ8Rows` (`engine/layers/qwen4_kernels.h`, `engine/engine.hip`) to run 8-row int8 VALU hyper-connection
+  reads for all `R <= kPackedRows` (`16`), fixing packed speculative verification passes over 8 rows on FP8 and EXL3 packs.
+- Added the GPU kernel row-invariance test `tests/qwen4_batch_rows_test.hip` (`R = 1..16`): 14 of 14 checks pass on the
+  GPU with the v0.42.9 release binary (the v0.42.8 kernels fail 6).
+- Measured on the v0.42.9 `crucible-qwen4` release binary:
+  - Batched server (greedy, 32 prompts): 32 of 32 requests matched at 4 and 8 sessions against 1 session (`--spec 0` and
+    default speculation), and default speculation matched `--spec 0` at 1 session (32 of 32), on FP8, EXL3 `4.08 bpw`,
+    and EXL3 `5.05 bpw`.
+  - Batch CLI (`gen --batch-list`, `B = 1..8`): 39 of 39 streams exact across all 41 layer dumps against
+    `gen --chunk 8 --prefill 0` on FP8, EXL3 `5.05 bpw`, and EXL3 `4.08 bpw`.
+  - Additional measured checks: abliterated mode (`5.05 bpw` with the Heretic sidecar, `B = 1..8`: 39 of 39 streams
+    exact); sampled requests with a fixed seed and default speculation (FP8 and `4.08 bpw`, 32 prompts, `temperature 0.8`,
+    `top_p 0.95`: 4 sessions matched 1 session, 32 of 32); long-context batching (`5.05 bpw`, 4 streams with 16K
+    prompts against single runs: all 4 token-ID sequences equal).
+  - Known limit (`CRUCIBLE_SPEC_SPAN=13`): FP8 span 13 matched span 8 on 32 of 32 requests; EXL3 `4.08 bpw` span 13
+    matched span 8 on 1 of 32 (4 sessions still matched 1 session; not bit-exact in v0.42.8 either, and the remaining
+    cause is under investigation).
+  - Speed (balanced profile, median ratio of 4 interleaved pairs, `v0.42.9 / v0.42.8`): batch decode `B = 1 / 4 / 8`:
+    `1.000 / 1.000 / 0.996`; server at 1 session: FP8 `0.995`, `4.08` `0.998`; server at 4 sessions with default
+    speculation: FP8 `0.972`, `4.08` `1.017`. The FP8 ratios compare different generated text at 1 and 4 sessions,
+    because FP8 default-speculation output changed in this release (0 of 8 speed prompts equal). The `4.08 bpw`
+    4-session ratio also compares different text, because v0.42.8 output at 4 sessions differed from single runs
+    (7 of 8 prompts).
+- GPU ISA against v0.42.8: Flash-Next `crucible` is `SAME ISA`; `crucible-qwen4` changes only
+  `Fp8MoeDecodeDownKernel<2,4,8>` and `Bf16OprojSplit2Chunked8Kernel<false,true>` (0 new scratch).
+- Updated `README.md`, `docs/QWEN4.md`, `docs/ARCHITECTURE.md`, and `server/README.md` with the v0.42.9 release-binary
+  measurements and known limits.
+
 ## v0.42.8 (2026-12-05)
 
 Release v0.42.8 adds opt-in abliterated mode for Qwen4-35B-A3B (`FP8`, `EXL3 4.08 bpw`, and `EXL3 5.05 bpw`) with

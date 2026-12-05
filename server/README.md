@@ -534,7 +534,10 @@ python -m server "$CKPT" --engine build/engine/crucible --ctx 32768 \
 ```
 
 On Flash-Next, greedy output is the same for every run of a request, and a sampled request that sends a `seed` gives
-the same tokens each time. Sampled output changes with the `seed` field. For Qwen4, see
+the same tokens each time. Sampled output changes with the `seed` field. On Qwen4 (`v0.42.9` release binary), greedy
+server runs matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default speculation) on FP8, `4.08`, and
+`5.05`, and seeded sampled requests with default speculation matched at 4 vs 1 sessions on FP8 and `4.08` (32 of 32);
+for the `CRUCIBLE_SPEC_SPAN=13` EXL3 known limit and full details, see
 [docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
 
 ## Image input

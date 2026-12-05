@@ -214,8 +214,11 @@ The draft source is the MTP head of the checkpoint. An n-gram lookup can add dra
 - On Flash-Next, a sampled request uses its own random stream (a keyed sampling law). A seeded request gives the same IDs
   at each speculation depth and in a packed batch pass.
 
-On Flash-Next, the acceptance rate changes the speed and does not change the output. For Qwen4-35B-A3B (single-stream
-EXL3, FP8, `CRUCIBLE_SPEC_SPAN` above 8, and batched serving), see [Qwen4 batch exactness](QWEN4.md#batch-exactness).
+On Flash-Next, the acceptance rate changes the speed and does not change the output. On Qwen4-35B-A3B (`v0.42.9`
+release binary), greedy batched serving matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default
+speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, and seeded sampled requests with default speculation matched at 4 vs 1
+sessions on FP8 and `4.08 bpw` (32 of 32). Known limit: `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1
+of 32 requests (4 sessions still matched 1 session; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
 
 ## Exactness rules
 
@@ -226,10 +229,13 @@ The default build keeps these rules:
   Prefill rows (WMMA) and decode rows (VALU) of different requests never share a pass.
   Compare a batch stream only with a single run that uses the same prefill mode (`gen --chunk 8` or `--prefill 0`),
   because bulk GEMM prefill bits differ by design.
-  On `crucible-qwen4`, FP8 batch decode at B >= 2, single-stream FP8 speculation, `CRUCIBLE_SPEC_SPAN` above 8 on any
-  pack, and the batched server with speculation on any Qwen4 pack (packed verification passes over 8 rows) are not
-  bit-exact today and token IDs can differ (`4.08 bpw`: 1 of 32 requests matched at 4 sessions; FP8: 2 of 32 at 1
-  session); a fix is in progress. See [Qwen4 batch exactness](QWEN4.md#batch-exactness).
+  On `crucible-qwen4` (`v0.42.9` release binary), greedy batched server runs matched 32 of 32 requests at 1, 4, and 8
+  sessions (`--spec 0` and default speculation) on FP8, `4.08 bpw`, and `5.05 bpw`, `gen --batch-list` B = 1..8 layer
+  dumps matched single-stream `gen --chunk 8 --prefill 0` bit for bit (39 of 39 streams) on FP8, `5.05 bpw`, and
+  `4.08 bpw`, and abliterated `5.05 bpw` (`B = 1..8`, 39 of 39), seeded sampled speculation (FP8 and `4.08 bpw`, 4 vs 1
+  sessions, 32 of 32), and 16K long-context batching (`5.05 bpw`, 4 streams) also matched. Known limit:
+  `CRUCIBLE_SPEC_SPAN=13` on EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (4 sessions still matched 1 session).
+  See [Qwen4 batch exactness](QWEN4.md#batch-exactness).
 - A cache hit on a snapshot or a block entry gives the same bits as a miss. The block cache never uses generated
   decode rows as prompt rows. Session replay is the exception that the cache section names.
 

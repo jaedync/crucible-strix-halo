@@ -2444,7 +2444,7 @@ class Engine {
     H = H ? H : H_;
     if (half_only && !xh) std::abort();
     const int S = shape_rows ? shape_rows : R;
-    // Single-stream verify spans (R = 9..16) and packed verify passes keep the decode WMMA HC path.
+    // Single-stream verify spans (R = 9..16) and packed verify passes keep the decode HC path below, not the bulk one.
     if (HcReadUsesBulkPrefill(in_prefill_, R, prefill_rows_)) {
       if (hc.M>kHcWsTiles*16) std::abort();
       // CRUCIBLE_PF_HC_FUSED selects the previous dots kernel (A/B tests).
@@ -2458,8 +2458,10 @@ class Engine {
     if (H != H_ || ldh != kWide) std::abort();
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
-      if (hc.q8.fn && R <= 8) {
-        qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_);
+      // Every decode and verify row count (packed verify passes reach 16 rows) keeps the R = 1 arithmetic: the
+      // fp16 WMMA read below gives other bits, so a row would depend on its peers.
+      if (hc.q8.fn && R <= kPackedRows) {
+        qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_);
         return;
       }
 #endif

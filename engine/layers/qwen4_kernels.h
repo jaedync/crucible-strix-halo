@@ -274,6 +274,9 @@ __global__ void __launch_bounds__(256) Bf16OprojSplit4Kernel(const uint16_t* __r
 }
 
 // Single-pass R=5..8 Split-2 oproj (2 chunks of 2048 __halfs = 32 KB LDS -> 1 DRAM pass over W).
+// Row invariance: wave half_id of chunk c reads K quarter q = 2c + half_id, the quarter that wave
+// q reads in Bf16OprojSplit4Kernel. Each quarter keeps its own accumulator and the merge is (q0 + q1) + (q2 + q3), so
+// a row of an R = 5..8 launch equals the R = 1..4 result bit for bit (tests/qwen4_batch_rows_test.hip).
 template <bool RESIDUAL>
 __global__ void __launch_bounds__(256) Bf16OprojSplit2Chunked8Kernel(const uint16_t* __restrict__ W, int O,
                                                                      const __half* __restrict__ x_ptr, int ldx,
@@ -282,7 +285,7 @@ __global__ void __launch_bounds__(256) Bf16OprojSplit2Chunked8Kernel(const uint1
   static_assert(kMixerOutWidth == 4096);
   __shared__ union {
     uint4 xs[8][256];  // 8 rows x 2048 __halfs = 32 KB
-    float partial[4][2][8];
+    float partial[4][4][8];  // [row_in_blk][K quarter][row]
   } smem;
 
   const int wave = threadIdx.x >> 5;
@@ -292,10 +295,13 @@ __global__ void __launch_bounds__(256) Bf16OprojSplit2Chunked8Kernel(const uint1
   const int o = blockIdx.x * 4 + row_in_blk;
   const bool active = (o < O);
 
-  float acc[8];
+  float acc[2][8];  // [chunk][row]: one accumulator per K quarter
 #pragma unroll
-  for (int r = 0; r < 8; ++r) acc[r] = 0.f;
+  for (int c = 0; c < 2; ++c)
+#pragma unroll
+    for (int r = 0; r < 8; ++r) acc[c][r] = 0.f;
 
+#pragma unroll
   for (int c = 0; c < 2; ++c) {
     const int c_base = c * 2048;
     for (int r = 0; r < R; ++r) {
@@ -310,34 +316,39 @@ __global__ void __launch_bounds__(256) Bf16OprojSplit2Chunked8Kernel(const uint1
       const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
       const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + 512));
       const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + 768));
-      Bf16AccumStep<8, true, 256>(r0, smem.xs, local_base, lane, R, acc);
-      Bf16AccumStep<8, true, 256>(r1, smem.xs, local_base + 256, lane, R, acc);
-      Bf16AccumStep<8, true, 256>(r2, smem.xs, local_base + 512, lane, R, acc);
-      Bf16AccumStep<8, true, 256>(r3, smem.xs, local_base + 768, lane, R, acc);
+      Bf16AccumStep<8, true, 256>(r0, smem.xs, local_base, lane, R, acc[c]);
+      Bf16AccumStep<8, true, 256>(r1, smem.xs, local_base + 256, lane, R, acc[c]);
+      Bf16AccumStep<8, true, 256>(r2, smem.xs, local_base + 512, lane, R, acc[c]);
+      Bf16AccumStep<8, true, 256>(r3, smem.xs, local_base + 768, lane, R, acc[c]);
     }
     __syncthreads();
   }
 
   if (active) {
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      if (r >= R) break;
-      acc[r] = WaveSum(acc[r]);
-    }
-    if (lane == 0) {
+    for (int c = 0; c < 2; ++c)
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         if (r >= R) break;
-        smem.partial[row_in_blk][half_id][r] = acc[r];
+        acc[c][r] = WaveSum(acc[c][r]);
       }
+    if (lane == 0) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          if (r >= R) break;
+          smem.partial[row_in_blk][2 * c + half_id][r] = acc[c][r];
+        }
     }
   }
   __syncthreads();
-    if (active && half_id == 0 && lane == 0) {
+  if (active && half_id == 0 && lane == 0) {
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
       if (r >= R) break;
-      const float v = smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r];
+      const float v = (smem.partial[row_in_blk][0][r] + smem.partial[row_in_blk][1][r]) +
+                      (smem.partial[row_in_blk][2][r] + smem.partial[row_in_blk][3][r]);
       if constexpr (RESIDUAL) {
         const float* pr = post + (size_t)r * kStreams;
 #pragma unroll
@@ -1340,11 +1351,11 @@ __global__ void __launch_bounds__(kExperts) Fp8MoeRouteAndUniqueKernel(const flo
   }
 }
 
-// Decode 16 packed FP8 bytes ONCE via 1 KB LDS LUT and accumulate across all nm <= M_MAX rows.
+// Decode 16 packed FP8 bytes ONCE via 1 KB LDS LUT and give the unscaled dot of each of the nm <= M_MAX rows (the
+// block scale goes into WaveSumScaled, as in the cnt == 1 path of Fp8MoeDecodeDownKernel).
 template <int M_MAX, int X_STRIDE>
-__device__ __forceinline__ void Fp8Accum16Lut(const uint4 w4, float scale, const float xs[M_MAX][X_STRIDE],
-                                              int x_base, const float* __restrict__ lut, int nm,
-                                              float (&acc)[M_MAX]) {
+__device__ __forceinline__ void Fp8Dot16Lut(const uint4 w4, const float xs[M_MAX][X_STRIDE], int x_base,
+                                            const float* __restrict__ lut, int nm, float (&dot)[M_MAX]) {
   const uint32_t wu[4] = {w4.x, w4.y, w4.z, w4.w};
   float sub[M_MAX];
 #pragma unroll
@@ -1370,8 +1381,19 @@ __device__ __forceinline__ void Fp8Accum16Lut(const uint4 w4, float scale, const
 #pragma unroll
   for (int m = 0; m < M_MAX; ++m) {
     if (m >= nm) break;
-    acc[m] = fmaf(sub[m], scale, acc[m]);
+    dot[m] = sub[m];
   }
+}
+
+// WaveSum(a * s) with the first add fused: v = fmaf(a, s, p), where p is the rounded product a * s of lane ^ 1.
+// v0.42.7 compiled WaveSum(ad * sd) of the cnt == 1 path of Fp8MoeDecodeDownKernel to this form (v_mul_f32,
+// ds_bpermute_b32, v_fmac_f32). Both paths of that kernel use it, so a row keeps its bits when a peer row of the pass
+// shares its expert, and R = 1 keeps the v0.42.7 bits (tests/qwen4_batch_rows_test.hip).
+__device__ __forceinline__ float WaveSumScaled(float a, float s) {
+  float v = fmaf(s, a, __shfl_xor(__fmul_rn(a, s), 1));
+#pragma unroll
+  for (int m = 2; m < 32; m <<= 1) v += __shfl_xor(v, m);
+  return v;
 }
 
 // Decode 4 FP8 bytes at a time via 1 KB LDS LUT and accumulate across all nm <= M_MAX rows
@@ -1603,12 +1625,14 @@ __global__ void __launch_bounds__(256) Fp8MoeDecodeDownKernel(const Fp8ExpertPtr
         ad1 = fmaf(e4m3_lut[uv >> 24], xv.w, ad1);
       }
     }
+    // The cnt > 1 path below uses the same WaveSumScaled: a row of an expert that a peer row shares keeps the bits
+    // of this path (tests/qwen4_batch_rows_test.hip).
     if (a0) {
-      const float dv0 = WaveSum(ad0 * sd0);
+      const float dv0 = WaveSumScaled(ad0, sd0);
       if (lane == 0) dn[(size_t)s0 * kHidden + o0] = dv0;
     }
     if (a1) {
-      const float dv1 = WaveSum(ad1 * sd1);
+      const float dv1 = WaveSumScaled(ad1, sd1);
       if (lane == 0) dn[(size_t)s0 * kHidden + o1] = dv1;
     }
     return;
@@ -1630,11 +1654,11 @@ __global__ void __launch_bounds__(256) Fp8MoeDecodeDownKernel(const Fp8ExpertPtr
       float ad0[M_MAX];
 #pragma unroll
       for (int m = 0; m < M_MAX; ++m) ad0[m] = 0.f;
-      Fp8Accum16Lut<M_MAX, 512>(d0, sd0, ms, lane * 16, e4m3_lut, nm, ad0);
+      Fp8Dot16Lut<M_MAX, 512>(d0, ms, lane * 16, e4m3_lut, nm, ad0);
 #pragma unroll
       for (int m = 0; m < M_MAX; ++m) {
         if (m >= nm) break;
-        const float dv0 = WaveSum(ad0[m]);
+        const float dv0 = WaveSumScaled(ad0[m], sd0);
         if (lane == 0) dn[(size_t)(s0 + m0 + m) * kHidden + o0] = dv0;
       }
     }
@@ -1642,11 +1666,11 @@ __global__ void __launch_bounds__(256) Fp8MoeDecodeDownKernel(const Fp8ExpertPtr
       float ad1[M_MAX];
 #pragma unroll
       for (int m = 0; m < M_MAX; ++m) ad1[m] = 0.f;
-      Fp8Accum16Lut<M_MAX, 512>(d1, sd1, ms, lane * 16, e4m3_lut, nm, ad1);
+      Fp8Dot16Lut<M_MAX, 512>(d1, ms, lane * 16, e4m3_lut, nm, ad1);
 #pragma unroll
       for (int m = 0; m < M_MAX; ++m) {
         if (m >= nm) break;
-        const float dv1 = WaveSum(ad1[m]);
+        const float dv1 = WaveSumScaled(ad1[m], sd1);
         if (lane == 0) dn[(size_t)(s0 + m0 + m) * kHidden + o1] = dv1;
       }
     }
@@ -2162,6 +2186,18 @@ inline void LaunchHcQ8Valu(const ::crucible::HcW8& q8, int M, const float* w1, c
   else if (R == 3) go.template operator()<3>();
   else if (R == 4) go.template operator()<4>();
   else go.template operator()<8>();
+}
+
+// The int8 HC read for any decode or verify pass (R = 1..kPackedRows): 8-row launches of LaunchHcQ8Valu, so every
+// row has the R = 1 arithmetic at any R and any row offset (tests/qwen4_batch_rows_test.hip). The
+// launches run in order on one stream, so they can share the scratch.
+inline void LaunchHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R, float* x,
+                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr) {
+  for (int r0 = 0; r0 < R; r0 += kMaxRows) {
+    const int n = (R - r0 < kMaxRows) ? (R - r0) : kMaxRows;
+    LaunchHcQ8Valu(q8, M, w1, H + (size_t)r0 * kWide, n, x + (size_t)r0 * kHidden,
+                   post ? post + (size_t)r0 * kStreams : nullptr, sc, stream);
+  }
 }
 
 // ---- Fused Shared-Expert Down (BF16 [2048, 512]) + MoE Combine (1-barrier, 256 blocks) ---------

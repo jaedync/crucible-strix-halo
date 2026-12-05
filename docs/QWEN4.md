@@ -25,7 +25,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.8` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.9` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -77,16 +77,50 @@ this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s greedy 
 
 ### Batch exactness
 
-The B=1..8 bit-exact batching gate covers the Flash-Next engine today. On the Qwen4 EXL3 packs (`4.08 bpw` and `5.05 bpw`)
-at one session and the default verify span (8 rows), greedy speculative decoding matched serial decode token IDs on 32 of
-32 test requests (up to 256 tokens each; only token IDs are measured, not bit-level logits). On `crucible-qwen4`, FP8 batch
-decode at B >= 2, single-stream FP8 speculation (2 of 32 requests matched serial decode at 1 session), the batched server
-with speculation on any Qwen4 pack (packed verification passes over 8 rows), and `CRUCIBLE_SPEC_SPAN` above 8 on any
-Qwen4 pack are not bit-exact today and token IDs can differ (for example, FP8 at 4 sessions matched 2 to 3 of 32 requests,
-and `4.08 bpw` with default speculation at 4 sessions matched 1 of 32 requests); a fix is in progress. At `--spec 0`, the
-batched server gave the same token IDs at 4 and 8 sessions as at 1 session (32 of 32 requests, `4.08` and `5.05`). On
-`5.05`, `gen --batch-list` at B = 1..8 was bit-exact against `gen --chunk 8 --prefill 0` (compare batch streams only with
-single runs that use the same prefill mode; plain `gen` uses GEMM prefill, whose bits differ by design).
+From `v0.42.9`, Qwen4 decode rows are independent of their batch peers across the three fixed paths (FP8 MoE down
+projection `WaveSumScaled`, BF16 `o_proj` quarter-accumulator merge for `R = 5..8`, and int8 hyper-connection read
+`LaunchHcQ8Rows` for `R <= 16`). Measured on the `v0.42.9` `crucible-qwen4` release binary:
+
+- **Kernel row-invariance test (`tests/qwen4_batch_rows_test.hip`, R = 1..16):** build and run with
+  `make gpu-tests && ./build/tests/qwen4_batch_rows_test` (expect `qwen4_batch_rows_test: PASS (0 failed)`). All 14 of
+  14 checks pass on the GPU with the `v0.42.9` release binary (the `v0.42.8` kernels fail 6).
+- **Batched server (greedy, 32 prompts, up to 256 tokens each):** 32 of 32 requests matched at 4 and 8 sessions against
+  1 session, with both `--spec 0` and default speculation, and default speculation matched `--spec 0` at 1 session
+  (32 of 32), on FP8, EXL3 `4.08 bpw`, and EXL3 `5.05 bpw`.
+- **Batch CLI (`gen --batch-list`, B = 1..8, 32 tokens):** 39 of 39 streams matched single-stream
+  `gen --chunk 8 --prefill 0` bit for bit across all 41 layer residual dumps and token IDs on FP8, EXL3 `5.05 bpw`, and
+  EXL3 `4.08 bpw`. Compare batch streams only with single runs that use the same prefill mode; plain `gen` uses
+  automatic GEMM prefill, whose bits differ by design.
+- **Single-request baseline against `v0.42.8`:**
+  - On EXL3 `4.08 bpw` and `5.05 bpw`, single-request output is unchanged at the default verify span (8 of 8 test
+    prompts in every mode including `--prefill 0`, and 10 of 10 short prompts of 5 to 16 tokens).
+  - On FP8, single-request `--spec 0` output with the default prefill is unchanged on the test prompts (8 of 8
+    bit-identical step logits and IDs; 32 of 32 server requests).
+  - On FP8, every pass of 2 to 16 rows now gives the one-row result, so output changes against `v0.42.8` where such
+    passes occur: default speculation (5 of 8 test prompts kept the same IDs; it now equals the `--spec 0` output, 32 of
+    32 server requests), `--prefill 0` and `gen --chunk` (3 of 8 kept the same IDs, 0 of 8 step logits), short prompts
+    of 5 to 16 tokens under default prefill (3 of 10 kept the same IDs; a long prompt with 5 to 8 tokens past a multiple
+    of 4096 gets new logits, while the measured 4,101-token prompt kept its IDs and a remainder of 12 tokens was
+    unchanged), and session tail restore.
+- **Additional measured modes (`v0.42.9` release binary):**
+  - Abliterated mode: EXL3 `5.05 bpw` with the Heretic sidecar (`2e7d929b...`), `gen --batch-list` B = 1..8: 39 of 39
+    streams exact across all 41 layer dumps.
+  - Sampled requests with a fixed seed and default speculation (`temperature 0.8`, `top_p 0.95`, 32 prompts): on FP8 and
+    EXL3 `4.08 bpw`, 4 sessions matched 1 session (32 of 32) and repeated 1-session runs matched (32 of 32).
+  - Long-context batching: EXL3 `5.05 bpw`, 4 streams with 16K prompts (`128` output tokens, `--spec 0`,
+    `--prefill 0 --chunk 8`): all 4 streams matched single-stream token IDs.
+- **Known limit (`CRUCIBLE_SPEC_SPAN=13`):** FP8 span 13 matched span 8 on 32 of 32 requests. EXL3 `4.08 bpw` span 13
+  matched span 8 on only 1 of 32 requests (at span 13, 4 sessions still matched 1 session). It was not bit-exact in
+  `v0.42.8` either; the remaining cause is under investigation.
+- **Speed ratios (balanced profile, median of 4 interleaved pairs, `v0.42.9 / v0.42.8`):** batch decode `B = 1 / 4 / 8`:
+  `1.000 / 1.000 / 0.996`; server at 1 session (default speculation): FP8 `0.995`, `4.08` `0.998`; server at 4 sessions
+  (default speculation): FP8 `0.972`, `4.08` `1.017`. The FP8 ratios compare different generated text at 1 and 4
+  sessions, because FP8 default-speculation output changed in this release (0 of 8 speed prompts equal). The `4.08 bpw`
+  4-session ratio also compares different text, because `v0.42.8` output at 4 sessions differed from single runs (7 of
+  8 prompts).
+
+The automated `tools/gates.py` B=1..8 release gate covers Flash-Next today; a Qwen4 batch gate is not yet wired into
+release automation.
 
 ## Default sampling and greedy vs sampled speed
 
