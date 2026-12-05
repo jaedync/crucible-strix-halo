@@ -1,28 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 286" width="480" height="286" role="img" aria-label="Line chart: Qwen4-35B-A3B cold prefill by context length, in tokens per second: 4.08 bpw EXL3 from 3,523 at 32K to 3,530 at 64K and 3,382 at 130K. v0.41.5, Dec 4, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title>Line chart: Qwen4-35B-A3B cold prefill by context length, in tokens per second: 4.08 bpw EXL3 from 3,523 at 32K to 3,530 at 64K and 3,382 at 130K. v0.41.5, Dec 4, 2026.</title>
-<rect x="0.5" y="0.5" width="479" height="285" rx="6" fill="#ffffff" stroke="#d1d9e0"/>
-<text x="16" y="29" font-size="17" font-weight="600" fill="#1f2328">Qwen4-35B-A3B: Prefill by context</text>
-<text x="16" y="50" font-size="15" fill="#59636e">v0.41.5 · Dec 4, 2026 · 1 run</text>
-<line x1="52" y1="238.0" x2="402" y2="238.0" stroke="#e6eaef" stroke-width="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 294" width="480" height="294" role="img" aria-label="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of 3 workloads: prose, code, copy; 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of 3 workloads: prose, code, copy; 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026.</title>
+<rect x="0.5" y="0.5" width="479" height="293" rx="6" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="16" y="29" font-size="17" font-weight="600" fill="#1f2328">Qwen4-35B-A3B: Prefill (whole-prompt avg)</text>
+<text x="16" y="50" font-size="15" fill="#59636e">v0.42.6 · Dec 4, 2026 · median of 3 workloads (1 run)</text>
+<line x1="52" y1="238.0" x2="376" y2="238.0" stroke="#e6eaef" stroke-width="1"/>
 <text x="44" y="243.0" font-size="15" text-anchor="end" fill="#59636e">0</text>
-<line x1="52" y1="197.0" x2="402" y2="197.0" stroke="#e6eaef" stroke-width="1"/>
+<line x1="52" y1="197.0" x2="376" y2="197.0" stroke="#e6eaef" stroke-width="1"/>
 <text x="44" y="202.0" font-size="15" text-anchor="end" fill="#59636e">1,000</text>
-<line x1="52" y1="156.0" x2="402" y2="156.0" stroke="#e6eaef" stroke-width="1"/>
+<line x1="52" y1="156.0" x2="376" y2="156.0" stroke="#e6eaef" stroke-width="1"/>
 <text x="44" y="161.0" font-size="15" text-anchor="end" fill="#59636e">2,000</text>
-<line x1="52" y1="115.0" x2="402" y2="115.0" stroke="#e6eaef" stroke-width="1"/>
+<line x1="52" y1="115.0" x2="376" y2="115.0" stroke="#e6eaef" stroke-width="1"/>
 <text x="44" y="120.0" font-size="15" text-anchor="end" fill="#59636e">3,000</text>
-<line x1="52" y1="74.0" x2="402" y2="74.0" stroke="#e6eaef" stroke-width="1"/>
+<line x1="52" y1="74.0" x2="376" y2="74.0" stroke="#e6eaef" stroke-width="1"/>
 <text x="44" y="79.0" font-size="15" text-anchor="end" fill="#59636e">4,000</text>
 <text x="464" y="29" font-size="15" text-anchor="end" fill="#59636e">tok/s</text>
-<text x="82.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">32K</text>
-<text x="178.9" y="258" font-size="15" text-anchor="middle" fill="#59636e">64K</text>
-<text x="372.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">130K</text>
-<text x="227.0" y="276" font-size="15" text-anchor="middle" fill="#59636e">context length (tokens)</text>
-<polyline points="82.0,93.6 178.9,93.3 372.0,99.3" fill="none" stroke="#c45a2d" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="82.0" cy="93.6" r="4" fill="#c45a2d"/>
-<circle cx="178.9" cy="93.3" r="4" fill="#c45a2d"/>
-<circle cx="372.0" cy="99.3" r="4" fill="#c45a2d"/>
-<text x="82.0" y="81.6" font-size="15" font-weight="600" text-anchor="middle" fill="#1f2328">3,523</text>
-<text x="360.0" y="87.3" font-size="15" font-weight="600" text-anchor="start" fill="#1f2328">3,382</text>
-<text x="411" y="104.3" font-size="15" font-weight="600" fill="#c45a2d">4.08 bpw</text>
+<text x="66.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">4K</text>
+<text x="177.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">32K</text>
+<text x="251.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">128K</text>
+<text x="288.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">256K</text>
+<text x="325.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">512K</text>
+<text x="362.0" y="258" font-size="15" text-anchor="middle" fill="#59636e">1M</text>
+<text x="214.0" y="284" font-size="15" text-anchor="middle" fill="#59636e">context length (log2 scale)</text>
+<polyline points="66.0,100.3 177.0,85.8 251.0,95.0 288.0,115.6 325.0,141.5 362.0,159.8" fill="none" stroke="#c45a2d" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="66.0" cy="100.3" r="4" fill="#c45a2d"/>
+<circle cx="177.0" cy="85.8" r="4" fill="#c45a2d"/>
+<circle cx="251.0" cy="95.0" r="4" fill="#c45a2d"/>
+<circle cx="288.0" cy="115.6" r="4" fill="#c45a2d"/>
+<circle cx="325.0" cy="141.5" r="4" fill="#c45a2d"/>
+<circle cx="362.0" cy="159.8" r="4" fill="#c45a2d"/>
+<text x="72.0" y="88.3" font-size="15" font-weight="600" text-anchor="start" fill="#1f2328">3,358</text>
+<text x="384" y="150.2" font-size="15" font-weight="600" fill="#c45a2d">5.05 bpw</text>
+<text x="384" y="171.2" font-size="15" font-weight="600" fill="#1f2328">1,908</text>
+<polyline points="66.0,181.2 177.0,175.7 251.0,177.2 288.0,182.8 325.0,188.5 362.0,194.6" fill="none" stroke="#44576b" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7 4"/>
+<rect x="62.5" y="177.7" width="7" height="7" fill="#ffffff" stroke="#44576b" stroke-width="2"/>
+<rect x="173.5" y="172.2" width="7" height="7" fill="#ffffff" stroke="#44576b" stroke-width="2"/>
+<rect x="247.5" y="173.7" width="7" height="7" fill="#ffffff" stroke="#44576b" stroke-width="2"/>
+<rect x="284.5" y="179.3" width="7" height="7" fill="#ffffff" stroke="#44576b" stroke-width="2"/>
+<rect x="321.5" y="185.0" width="7" height="7" fill="#ffffff" stroke="#44576b" stroke-width="2"/>
+<rect x="358.5" y="191.1" width="7" height="7" fill="#ffffff" stroke="#44576b" stroke-width="2"/>
+<text x="72.0" y="204.2" font-size="15" font-weight="600" text-anchor="start" fill="#1f2328">1,385</text>
+<text x="384" y="194.2" font-size="15" font-weight="600" fill="#44576b">FP8</text>
+<text x="384" y="215.2" font-size="15" font-weight="600" fill="#1f2328">1,059</text>
 </svg>

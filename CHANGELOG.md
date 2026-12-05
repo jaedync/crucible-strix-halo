@@ -3,6 +3,26 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.6 (2026-12-04)
+
+Release v0.42.6 publishes the reproducible 4K-to-1M long-context benchmark charts and tables for Qwen4-35B-A3B
+(EXL3 `5.05 bpw` and official `FP8`) and Qwen3.8-Flash-Next (EXL3 `4.05 bpw` to 512K YaRN), adds the deterministic
+prompt generator `tools/bench_prompts.py`, and clarifies the `--min-thinking-tokens` Qwen4 sampling behavior in
+`server/README.md`.
+
+### Reproducible 4K-to-1M benchmarks and docs
+
+- Added `tools/bench_prompts.py` and `tests/test_bench_prompts.py` to generate deterministic, license-clean `prose`,
+  `code`, and mid-context `copy` benchmark prompts from 4K to 1M tokens.
+- Published log2 multi-series charts and full tables in `README.md`, `docs/QWEN4.md`, and `docs/BENCHMARKS.md`
+  (Radeon 8060S, 128 GB, ROCm 7.2.4, performance power profile, greedy `temperature 0`, `--spec 7 --lookup 7`),
+  separating whole-prompt average prefill (median of 3 workloads, 1 run each) from incremental depth-segment prefill
+  `(N1 - N0) / (T1 - T0)` derived from the runs at 2 tiers, and labeling decode speeds at each context depth with the
+  drafter named. The EXL3 `4.08 bpw` long-context sweep with the BF16 `mtp.fc_hidden` sidecar follows in a later
+  release.
+- Documented in `server/README.md` that a Qwen4 request whose thinking is skipped by `--min-thinking-tokens` takes
+  the non-thinking model-card sampling defaults for unset fields.
+
 ## v0.42.5 (2026-12-04)
 
 Release v0.42.5 enables Qwen4-35B-A3B model-card sampling and thinking mode (effort `high`) by default on Qwen4

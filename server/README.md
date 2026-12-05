@@ -365,6 +365,8 @@ The server keeps room for the answer, with Halogen's rule (Halogen 0.11 to 0.15)
   The rule applies to a chat request with thinking on and no explicit thinking budget (from the request or `--max-thinking-tokens`).
   It applies when `max_tokens - room` is below N. The server then serves the request with thinking off.
   The prompt is the `enable_thinking: false` render, and the answer gets all of `max_tokens`.
+  On a Qwen4 checkpoint, a skipped request also takes the non-thinking model-card sampling defaults for any field not
+  set by the request or a serve flag.
   An explicit thinking budget never skips. `--thinking-answer-room 0` never skips. `--min-thinking-tokens 0` turns the rule off.
   The limit of 256 is the point where the forced close sentence (about 25 tokens) is a large part of the thinking.
   Below it, real thinking has no room.

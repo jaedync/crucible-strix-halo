@@ -25,7 +25,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.5` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.6` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -100,6 +100,78 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
+## Reproducible long-context suite (4K to 1M, v0.42.6, greedy)
+
+Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, performance power profile, Dec 4, 2026, `v0.42.6`,
+`CRUCIBLE_PLE_HOST=1`, greedy decoding at `temperature 0`, `--prefill 4096 --spec 7 --lookup 7 --n 256`, 1 run per
+cell, 255 decode tokens) using deterministic prompts from `tools/bench_prompts.py` (`prose`, `code`, and mid-context
+`copy` retrieval at 50% depth). Prefill rates are shown both as the **average over the whole prompt** (median of the
+3 workloads `prose`, `code`, and `copy`, 1 run each) and as the incremental **depth-segment rate** `(N1 - N0) / (T1 -
+T0)` derived from the runs at 2 tiers. Decode rates are measured **at this context depth**. In every `copy` run, all
+255 generated tokens (about half of the 524-token block, including both edits) matched the edited target block
+verbatim. The binary of the sweep is not recorded. The MTP code path is the same in v0.42.0 to v0.42.6. The DFlash2
+rows finished before the v0.42.3 NaN-row fix. That fix does not change the tokens of normal rows.
+
+The EXL3 `4.08 bpw` long-context sweep with the BF16 `mtp.fc_hidden` sidecar follows in a later release.
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-prefill-by-context-dark.svg"><img src="img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of 3 workloads: prose, code, copy; 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-prefill-depth-by-context-dark.svg"><img src="img/qwen4-prefill-depth-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill at depth (segment), incremental depth-segment prefill rate (N1-N0)/(T1-T0) derived from the runs at 2 tiers, in tokens per second: 5.05 bpw from 3,358 at 4K to 1,605 at 1M; FP8 from 1,385 at 4K to 942 at 1M. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-decode-by-context-dark.svg"><img src="img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-fp8-decode-by-context-dark.svg"><img src="img/qwen4-fp8-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (FP8 · BF16 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 116.7 at 4K to 99.0 at 1M; code from 68.6 at 4K to 53.1 at 1M; prose from 55.3 at 4K to 40.9 at 1M. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+### EXL3 5.05 bpw (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, K8 `mtp.fc_hidden` + prompt lookup, `--spec 7 --lookup 7`)
+
+| Context | Prompt tokens | Prefill avg over whole prompt (median, 3 workloads, 1 run each) | Prefill segment at depth `(N1-N0)/(T1-T0)`, derived from 2 tiers | `prose` decode at depth (greedy) | `code` decode at depth (greedy) | `copy` decode at depth (greedy) |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 3,584 | 3,358 tok/s | 3,358 tok/s | 69.4 tok/s | 107.7 tok/s | **178.3 tok/s** |
+| 32K | 32,256 | **3,712 tok/s** | **3,761 tok/s** | 73.2 tok/s | 90.0 tok/s | **179.9 tok/s** |
+| 128K | 130,560 | 3,487 tok/s | 3,419 tok/s | 65.8 tok/s | 89.6 tok/s | 160.2 tok/s |
+| 256K | 261,632 | 2,986 tok/s | 2,612 tok/s | 58.8 tok/s | 99.2 tok/s | 178.4 tok/s |
+| 512K | 523,776 | 2,353 tok/s | 1,942 tok/s | 63.2 tok/s | 92.2 tok/s | 156.5 tok/s |
+| 1M | 1,048,064 | **1,908 tok/s** | **1,605 tok/s** | **55.6 tok/s** | **73.7 tok/s** | **140.5 tok/s** |
+
+### Official FP8 (`Qwen/Qwen4-35B-A3B-FP8`, BF16 `mtp.fc_hidden` + prompt lookup, `--spec 7 --lookup 7`)
+
+| Context | Prompt tokens | Prefill avg over whole prompt (median, 3 workloads, 1 run each) | Prefill segment at depth `(N1-N0)/(T1-T0)`, derived from 2 tiers | `prose` decode at depth (greedy) | `code` decode at depth (greedy) | `copy` decode at depth (greedy) |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 3,584 | 1,385 tok/s | 1,385 tok/s | 55.3 tok/s | 68.6 tok/s | 116.7 tok/s |
+| 32K | 32,256 | **1,521 tok/s** | **1,540 tok/s** | 52.3 tok/s | 64.4 tok/s | 116.8 tok/s |
+| 128K | 130,560 | 1,482 tok/s | 1,470 tok/s | 51.6 tok/s | 66.9 tok/s | 110.9 tok/s |
+| 256K | 261,632 | 1,347 tok/s | 1,235 tok/s | 48.4 tok/s | 60.1 tok/s | 109.1 tok/s |
+| 512K | 523,776 | 1,208 tok/s | 1,096 tok/s | 46.5 tok/s | 57.8 tok/s | 106.9 tok/s |
+| 1M | 1,048,064 | **1,059 tok/s** | **942 tok/s** | 40.9 tok/s | 53.1 tok/s | **99.0 tok/s** |
+
+### MTP + lookup (`--spec 7 --lookup 7`) vs DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--dflash --spec 7 --lookup 0`, greedy)
+
+On these greedy workloads on `5.05 bpw` (K8 `mtp.fc_hidden`) and `FP8` (BF16 `mtp.fc_hidden`), `MTP + lookup` was
+faster than `DFlash2` (`--dflash --spec 7`, which verifies up to 8 rows per step with prompt lookup off, `--lookup 0`;
+the DFlash2 runs also used `--ctx` equal to each tier rather than `262,144`).
+
+| Checkpoint | Context | `prose` decode at depth (MTP / DFlash2) | `code` decode at depth (MTP / DFlash2) | `copy` decode at depth (MTP / DFlash2) |
+|---|---|---:|---:|---:|
+| `5.05 bpw` | 4K | **69.4** / 41.4 tok/s | **107.7** / 64.6 tok/s | **178.3** / 72.5 tok/s |
+| `5.05 bpw` | 32K | **73.2** / 42.5 tok/s | **90.0** / 72.7 tok/s | **179.9** / 68.9 tok/s |
+| `5.05 bpw` | 128K | **65.8** / 37.7 tok/s | **89.6** / 77.8 tok/s | **160.2** / 68.3 tok/s |
+| `FP8` | 4K | **55.3** / 26.8 tok/s | **68.6** / 41.6 tok/s | **116.7** / 43.0 tok/s |
+| `FP8` | 32K | **52.3** / 24.5 tok/s | **64.4** / 50.2 tok/s | **116.8** / 48.3 tok/s |
+| `FP8` | 128K | **51.6** / 27.5 tok/s | **66.9** / 47.3 tok/s | **110.9** / 46.4 tok/s |
+
+Reproduce the Qwen4 suite:
+
+```sh
+python3 tools/bench_prompts.py --suite-dir /tmp/qwen4-bench --tiers 4k,32k,128k,256k,512k,1m \
+  --reserve 512 --checkpoint ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
+CRUCIBLE_PLE_HOST=1 build/engine/crucible-qwen4 gen ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+  --ids-file /tmp/qwen4-bench/copy_1m.ids --ctx 1048576 --prefill 4096 --spec 7 --lookup 7 --n 256
+```
+
+To test `DFlash2` instead of native MTP, pass `--dflash ~/models/Qwen4-35B-A3B-Dflash2 --spec 7` to `crucible-qwen4 gen`.
+
 ## Measured results (v0.41.5 to v0.42.0, greedy unless noted)
 
 Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`). All decode speeds below are greedy
@@ -140,11 +212,6 @@ With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. All outputs
 | Greedy parity vs FP8 | **64/64 identical tokens** (`KL = 0.087`) |
 
 ### Cold long-context server runs (EXL3 4.08bpw, `python3 -m server --ctx 135168 --streams 1 --prefill 4096`)
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-prefill-by-context-dark.svg"><img src="img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B cold prefill by context length, in tokens per second: 4.08 bpw EXL3 from 3,523 at 32K to 3,530 at 64K and 3,382 at 130K. v0.41.5, Dec 4, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-decode-by-context-dark.svg"><img src="img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B decode by context length, in tokens per second: 4.08 bpw EXL3 from 95.4 at 32K to 90.0 at 64K and 86.7 at 130K. v0.41.5, Dec 4, 2026."></picture>
-</p>
 
 | Context length | Cold prefill time | Cold prefill speed | Decode speed (128 tok, MTP) |
 |---:|---:|---:|---:|

@@ -21,6 +21,69 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Reproducible long-context suite (4K to 1M)
+
+`tools/bench_prompts.py` builds deterministic, license-clean prompts for three workloads that separate speculative
+decoding behavior: `prose` (original technical narrative), `code` (C++20 module implementation), and `copy` (verbatim
+retrieval and 2-field edit of a target specification placed at 50% context depth).
+
+Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, performance power profile, Dec 4, 2026, `v0.42.6`, greedy
+decoding at `temperature 0`, `--prefill 4096 --spec 7 --lookup 7 --n 256`, 1 run per cell, 255 decode tokens). Prefill
+rates are the average over the whole prompt (median of the 3 workloads `prose`, `code`, and `copy`, 1 run each), plus
+the incremental depth-segment rate `(N1 - N0) / (T1 - T0)` derived from the runs at 2 tiers. Decode rates are measured
+at that context depth. In every `copy` run, all 255 generated tokens (about half of the 524-token block, including
+both edits) matched the edited target block verbatim. The binary of the sweep is not recorded. The MTP code path is the
+same in v0.42.0 to v0.42.6. The DFlash2 rows finished before the v0.42.3 NaN-row fix. That fix does not change the
+tokens of normal rows.
+
+### Qwen3.8-Flash-Next (EXL3 4.05 bpw, MTP (`mtp.fc` K5) + prompt lookup, 4K to 512K YaRN)
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/flashnext-405-decode-by-workload-dark.svg"><img src="img/flashnext-405-decode-by-workload-light.svg" width="412" alt="Line chart: Flash-Next 4.05 bpw: Decode at depth, greedy decode speed at this context depth (MTP (mtp.fc K5) + lookup, --spec 7 --lookup 7; 512K yarn:2 test mode), in tokens per second: copy from 121.1 at 4K to 104.4 at 512K; code from 84.5 at 4K to 74.7 at 512K; prose from 52.0 at 4K to 49.1 at 512K. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+The 512K row ran with `CRUCIBLE_ROPE_MODE=yarn:2`, a test-only mode that applies YaRN from token 0; the served `long`
+layout uses `auto:2`.
+
+| Context | RoPE mode | Prompt tokens | Prefill avg over whole prompt (median, 3 workloads, 1 run each) | Prefill segment at depth `(N1-N0)/(T1-T0)`, derived from 2 tiers | `prose` decode at depth (greedy) | `code` decode at depth (greedy) | `copy` decode at depth (greedy) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4K | plain | 3,584 | 1,925 tok/s | 1,925 tok/s | 52.0 tok/s | 84.5 tok/s | 121.1 tok/s |
+| 32K | plain | 32,256 | 2,143 tok/s | 2,173 tok/s | 53.0 tok/s | 79.1 tok/s | 122.7 tok/s |
+| 128K | plain | 130,560 | 2,059 tok/s | 2,033 tok/s | 50.6 tok/s | 82.9 tok/s | 118.6 tok/s |
+| 256K | plain | 261,632 | 1,783 tok/s | 1,574 tok/s | 50.5 tok/s | 85.9 tok/s | 111.8 tok/s |
+| 512K | `yarn:2` | 523,776 | 1,497 tok/s | 1,290 tok/s | 49.1 tok/s | 74.7 tok/s | 104.4 tok/s |
+
+Reproduce the Flash-Next suite:
+
+```sh
+python3 tools/bench_prompts.py --suite-dir /tmp/flashnext-bench --tiers 4k,32k,128k,256k,512k \
+  --reserve 512 --checkpoint ~/models/Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6
+CRUCIBLE_ROPE_MODE=yarn:2 build/engine/crucible gen ~/models/Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6 \
+  --ids-file /tmp/flashnext-bench/copy_512k.ids --ctx 524288 --prefill 4096 --spec 7 --lookup 7 --n 256
+```
+
+### Qwen4-35B-A3B (4K to 1M summary, greedy)
+
+Full per-context tables and `MTP + lookup` vs `DFlash2` comparisons live in [QWEN4.md](QWEN4.md). Summary at `4K`
+(`3,584` prompt tokens) and `1M` (`1,048,064` prompt tokens, native 1M context, `CRUCIBLE_PLE_HOST=1`, greedy
+`temperature 0`, `--spec 7 --lookup 7`, performance profile, Radeon 8060S, ROCm 7.2.4, Dec 4, 2026, `v0.42.6`):
+
+| Checkpoint and drafter | 4K / 1M prefill avg over whole prompt (median, 3 workloads, 1 run each) | 4K `prose` / `code` / `copy` decode at depth (greedy) | 1M `prose` / `code` / `copy` decode at depth (greedy) |
+|---|---:|---:|---:|
+| EXL3 `5.05 bpw` (K8 `mtp.fc_hidden` + prompt lookup) | 3,358 / 1,908 tok/s | 69.4 / 107.7 / 178.3 tok/s | 55.6 / 73.7 / 140.5 tok/s |
+| Official `FP8` (BF16 `mtp.fc_hidden` + prompt lookup) | 1,385 / 1,059 tok/s | 55.3 / 68.6 / 116.7 tok/s | 40.9 / 53.1 / 99.0 tok/s |
+
+The Qwen4 EXL3 `4.08 bpw` long-context sweep with the BF16 `mtp.fc_hidden` sidecar follows in a later release.
+
+Reproduce the Qwen4 suite:
+
+```sh
+python3 tools/bench_prompts.py --suite-dir /tmp/qwen4-bench --tiers 4k,32k,128k,256k,512k,1m \
+  --reserve 512 --checkpoint ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
+CRUCIBLE_PLE_HOST=1 build/engine/crucible-qwen4 gen ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+  --ids-file /tmp/qwen4-bench/copy_1m.ids --ctx 1048576 --prefill 4096 --spec 7 --lookup 7 --n 256
+```
+
 ## Published main results: October 3, 2026
 
 Engine source: `origin/main` `c286bda`, with bulk prefill rows set to 4,096.

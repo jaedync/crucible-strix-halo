@@ -9,22 +9,22 @@ It serves Qwen4-35B-A3B and Qwen3.8-Flash-Next with exact speculative decoding a
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/decode-by-context-dark.svg"><img src="docs/img/decode-by-context-light.svg" width="412" alt="Line chart: Decode by context length, in tokens per second: 4.05 bpw from 65.4 at 32K to 63.6 at 250K; 3.05 bpw from 77.4 at 32K to 71.0 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
 </p>
 
-<sub>1 session, default configuration, balanced power profile, v0.40.0 (Nov 27 to 28, 2026). No new run for v0.42.5.</sub>
+<sub>1 session, default configuration, balanced power profile, v0.40.0 (Nov 27 to 28, 2026). No new run for v0.42.6.</sub>
 <!-- results:end charts -->
 
 ## Qwen4-35B-A3B
 
-Runs EXL3 (`4.08 bpw`) and native FP8 with 1M context, tool calls, reasoning effort, and vision.
+EXL3 (`4.08`, `5.05 bpw`) and FP8 to 1M context with tools, reasoning effort, and vision.
 
 <p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B cold prefill by context length, in tokens per second: 4.08 bpw EXL3 from 3,523 at 32K to 3,530 at 64K and 3,382 at 130K. v0.41.5, Dec 4, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B decode by context length, in tokens per second: 4.08 bpw EXL3 from 95.4 at 32K to 90.0 at 64K and 86.7 at 130K. v0.41.5, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of the 3 workloads (prose, code, copy), 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
 </p>
 
-<sub>1 session, cold server prompts, 4.08 bpw EXL3, v0.41.5 (Dec 4, 2026).</sub>
+<sub>Radeon 8060S, ROCm 7.2.4, performance profile, greedy (T=0), `--spec 7 --lookup 7`, v0.42.6 (Dec 4, 2026).</sub>
 
-Short context with MTP: 120.4 tok/s coding and 139.7 to 149.0 tok/s at 4K on EXL3; 68.8 and 87.2 to 99.3 tok/s on FP8.
-[Qwen4-35B-A3B guide and results](docs/QWEN4.md).
+At 1M, `5.05 bpw` EXL3 (K8 MTP + lookup): 1,908 tok/s whole-prompt avg prefill, median of the 3 workloads (prose, code,
+copy), 1 run each; 140.5 tok/s copy decode. [Qwen4 guide](docs/QWEN4.md).
 
 ## Install
 
@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.42.5 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.42.6 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -89,7 +89,7 @@ tokens. A longer request uses YaRN. Measured in `long`:
 | Cold prompt: prefill | 1,752.9 tok/s | 1,495.5 tok/s |
 | Decode, code | 61.9 tok/s | 65.6 tok/s |
 
-<sub>v0.40.0, measured Nov 28, 2026: 1 run, balanced power profile. No new run for v0.42.5.</sub>
+<sub>v0.40.0, measured Nov 28, 2026: 1 run, balanced power profile. No new run for v0.42.6.</sub>
 <!-- results:end long -->
 
 Read more: [long context](docs/LONG_CONTEXT.md)
@@ -101,7 +101,7 @@ Read more: [long context](docs/LONG_CONTEXT.md)
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-by-release-dark.svg"><img src="docs/img/prefill-by-release-light.svg" width="412" alt="Line chart: Cold prefill of a 32K prompt, by release, in tokens per second: 4.05 bpw from 1,741 at v0.30.0 to 1,972 at v0.40.0; 3.05 bpw from 1,843 at v0.30.0 to 1,982 at v0.40.0. Oct 31 to Nov 28, 2026."></picture>
 </p>
 
-<sub>Each release ran with the settings of its own time, balanced power profile. No new run for v0.42.5.</sub>
+<sub>Each release ran with the settings of its own time, balanced power profile. No new run for v0.42.6.</sub>
 <!-- results:end releases -->
 
 <!-- results:start table -->
@@ -114,7 +114,7 @@ Read more: [long context](docs/LONG_CONTEXT.md)
 | Decode at 32K, 1 session, prose | 59.6 tok/s | 63.6 tok/s |
 | Decode, 4 sessions, total | 115.2 tok/s | 127.3 tok/s |
 
-<sub>v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced. No new run for v0.42.5.</sub>
+<sub>v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced. No new run for v0.42.6.</sub>
 <!-- results:end table -->
 
 The 4-session row uses warm prompts and the all-4 window. 4 sessions, one new 32K prompt: last first token after 17.4 s (was 79.5 s).

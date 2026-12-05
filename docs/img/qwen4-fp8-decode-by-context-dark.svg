@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 294" width="480" height="294" role="img" aria-label="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (FP8 · BF16 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 116.7 at 4K to 99.0 at 1M; code from 68.6 at 4K to 53.1 at 1M; prose from 55.3 at 4K to 40.9 at 1M. v0.42.6, Dec 4, 2026." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (FP8 · BF16 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 116.7 at 4K to 99.0 at 1M; code from 68.6 at 4K to 53.1 at 1M; prose from 55.3 at 4K to 40.9 at 1M. v0.42.6, Dec 4, 2026.</title>
+<rect x="0.5" y="0.5" width="479" height="293" rx="6" fill="#0d1117" stroke="#30363d"/>
+<text x="16" y="29" font-size="17" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B: Decode at depth</text>
+<text x="16" y="50" font-size="15" fill="#9198a1">v0.42.6 · greedy · FP8 · BF16 MTP + lookup</text>
+<line x1="52" y1="238.0" x2="376" y2="238.0" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="243.0" font-size="15" text-anchor="end" fill="#9198a1">0</text>
+<line x1="52" y1="183.3" x2="376" y2="183.3" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="188.3" font-size="15" text-anchor="end" fill="#9198a1">50</text>
+<line x1="52" y1="128.7" x2="376" y2="128.7" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="133.7" font-size="15" text-anchor="end" fill="#9198a1">100</text>
+<line x1="52" y1="74.0" x2="376" y2="74.0" stroke="#21262d" stroke-width="1"/>
+<text x="44" y="79.0" font-size="15" text-anchor="end" fill="#9198a1">150</text>
+<text x="464" y="29" font-size="15" text-anchor="end" fill="#9198a1">tok/s</text>
+<text x="66.0" y="258" font-size="15" text-anchor="middle" fill="#9198a1">4K</text>
+<text x="177.0" y="258" font-size="15" text-anchor="middle" fill="#9198a1">32K</text>
+<text x="251.0" y="258" font-size="15" text-anchor="middle" fill="#9198a1">128K</text>
+<text x="288.0" y="258" font-size="15" text-anchor="middle" fill="#9198a1">256K</text>
+<text x="325.0" y="258" font-size="15" text-anchor="middle" fill="#9198a1">512K</text>
+<text x="362.0" y="258" font-size="15" text-anchor="middle" fill="#9198a1">1M</text>
+<text x="214.0" y="284" font-size="15" text-anchor="middle" fill="#9198a1">context depth (log2 scale)</text>
+<polyline points="66.0,110.4 177.0,110.3 251.0,116.7 288.0,118.7 325.0,121.1 362.0,129.8" fill="none" stroke="#f0875a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="66.0" cy="110.4" r="4" fill="#f0875a"/>
+<circle cx="177.0" cy="110.3" r="4" fill="#f0875a"/>
+<circle cx="251.0" cy="116.7" r="4" fill="#f0875a"/>
+<circle cx="288.0" cy="118.7" r="4" fill="#f0875a"/>
+<circle cx="325.0" cy="121.1" r="4" fill="#f0875a"/>
+<circle cx="362.0" cy="129.8" r="4" fill="#f0875a"/>
+<text x="74.0" y="98.4" font-size="15" font-weight="600" text-anchor="start" fill="#e6edf3">116.7</text>
+<text x="384" y="134.8" font-size="15" font-weight="600" fill="#f0875a">copy 99.0</text>
+<polyline points="66.0,163.0 177.0,167.6 251.0,164.9 288.0,172.3 325.0,174.8 362.0,179.9" fill="none" stroke="#a5b8cb" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7 4"/>
+<rect x="62.5" y="159.5" width="7" height="7" fill="#0d1117" stroke="#a5b8cb" stroke-width="2"/>
+<rect x="173.5" y="164.1" width="7" height="7" fill="#0d1117" stroke="#a5b8cb" stroke-width="2"/>
+<rect x="247.5" y="161.4" width="7" height="7" fill="#0d1117" stroke="#a5b8cb" stroke-width="2"/>
+<rect x="284.5" y="168.8" width="7" height="7" fill="#0d1117" stroke="#a5b8cb" stroke-width="2"/>
+<rect x="321.5" y="171.3" width="7" height="7" fill="#0d1117" stroke="#a5b8cb" stroke-width="2"/>
+<rect x="358.5" y="176.4" width="7" height="7" fill="#0d1117" stroke="#a5b8cb" stroke-width="2"/>
+<text x="74.0" y="153.0" font-size="15" font-weight="600" text-anchor="start" fill="#e6edf3">68.6</text>
+<text x="384" y="180.6" font-size="15" font-weight="600" fill="#a5b8cb">code 53.1</text>
+<polyline points="66.0,177.5 177.0,180.8 251.0,181.6 288.0,185.1 325.0,187.2 362.0,193.3" fill="none" stroke="#5ec2b0" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2.5 3.5"/>
+<polygon points="66.0,173.0 70.5,177.5 66.0,182.0 61.5,177.5" fill="#0d1117" stroke="#5ec2b0" stroke-width="2"/>
+<polygon points="177.0,176.3 181.5,180.8 177.0,185.3 172.5,180.8" fill="#0d1117" stroke="#5ec2b0" stroke-width="2"/>
+<polygon points="251.0,177.1 255.5,181.6 251.0,186.1 246.5,181.6" fill="#0d1117" stroke="#5ec2b0" stroke-width="2"/>
+<polygon points="288.0,180.6 292.5,185.1 288.0,189.6 283.5,185.1" fill="#0d1117" stroke="#5ec2b0" stroke-width="2"/>
+<polygon points="325.0,182.7 329.5,187.2 325.0,191.7 320.5,187.2" fill="#0d1117" stroke="#5ec2b0" stroke-width="2"/>
+<polygon points="362.0,188.8 366.5,193.3 362.0,197.8 357.5,193.3" fill="#0d1117" stroke="#5ec2b0" stroke-width="2"/>
+<text x="74.0" y="199.5" font-size="15" font-weight="600" text-anchor="start" fill="#e6edf3">55.3</text>
+<text x="384" y="202.6" font-size="15" font-weight="600" fill="#5ec2b0">prose 40.9</text>
+</svg>
