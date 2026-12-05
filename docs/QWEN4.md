@@ -25,7 +25,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.6` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.7` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -172,6 +172,53 @@ CRUCIBLE_PLE_HOST=1 build/engine/crucible-qwen4 gen ~/models/Qwen4-35B-A3B-EXL3-
 
 To test `DFlash2` instead of native MTP, pass `--dflash ~/models/Qwen4-35B-A3B-Dflash2 --spec 7` to `crucible-qwen4 gen`.
 
+## Quality against BF16
+
+Measured on Dec 4, 2026 against the BF16 gold reference (`Qwen/Qwen4-35B-A3B`, revision
+`849378c8db0d4537b7c6731738147378729d8920`). All Crucible rows are release-binary numbers (the measuring build gave
+bit-equal logits to the `v0.42.5` release `crucible-qwen4` binary on FP8, EXL3 `5.05 bpw`, and EXL3 `4.08 bpw`, and the
+engine code did not change in `v0.42.6` or `v0.42.7`). Lower KL is closer to BF16.
+
+| Candidate vs BF16 (mean KL [95% CI] / top-1) | short (14 seq, 4,059 rows) | 4K (2 seq, 537 rows) | 32K (2 seq, 536 rows) | all (18 seq, 5,132 rows) |
+|---|---|---|---|---|
+| Noise floor: BF16 weights, attention kernel order change only (short/4K: eager vs sdpa; 32K: sdpa vs eager, both in 1,024-row query blocks) | 0.0256 [0.0211, 0.0304] / 94.60% | 0.0382 [0.0231, 0.0558] / 94.41% | 0.0390 [0.0241, 0.0551] / 93.10% | n/a |
+| Crucible FP8 (`Qwen/Qwen4-35B-A3B-FP8`) | 0.0376 [0.0307, 0.0457] / 93.94% | 0.0776 [0.0399, 0.1251] / 92.36% | 0.0645 [0.0385, 0.0960] / 91.04% | 0.0446 [0.0363, 0.0535] / 93.47% [92.56, 94.41] |
+| Crucible EXL3 5.05 (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`) | 0.0370 [0.0305, 0.0443] / 93.69% | 0.0721 [0.0396, 0.1089] / 92.55% | 0.0598 [0.0393, 0.0843] / 91.60% | 0.0431 [0.0359, 0.0509] / 93.36% [92.46, 94.29] |
+| Crucible EXL3 4.08 (`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`) | 0.0625 [0.0526, 0.0731] / 91.55% | 0.1022 [0.0622, 0.1474] / 89.20% | 0.1015 [0.0538, 0.1594] / 89.37% | 0.0707 [0.0592, 0.0823] / 91.08% [89.90, 92.31] |
+| HF FP8, dequantized (quantization only) | 0.0333 [0.0278, 0.0393] / 93.47% | 0.0701 [0.0381, 0.1037] / 92.92% | 0.0625 [0.0335, 0.1038] / 90.11% | 0.0402 [0.0329, 0.0477] / 93.06% [92.03, 94.06] |
+| Crucible FP8 vs HF FP8 (engine only) | 0.0304 [0.0248, 0.0368] / 94.41% | 0.0571 [0.0317, 0.0854] / 91.99% | 0.0566 [0.0327, 0.0831] / 90.86% | 0.0360 [0.0296, 0.0428] / 93.78% [92.80, 94.74] |
+
+The 95% intervals come from a cluster bootstrap over 32-row blocks inside each text (2,000 resamples), so they do not
+include the variation between texts; a bootstrap over whole texts gives wider intervals (for example, Crucible FP8 all
+rows: 0.030 to 0.061).
+
+Method and scope:
+
+- **Scoring:** Teacher-forced next-token scoring over the full vocabulary. All Crucible rows ran at `--spec 0` through
+  the single-row decode path with forced token IDs. `KL(BF16 || X)` is computed in float64 from centered FP16 logits
+  (FP16 storage changes per-row KL by up to `7.8e-5` and the means by less than `1e-5`); top-1 agreement compares FP32
+  argmax token IDs.
+- **BF16 reference:** Hugging Face `transformers` (`5.26.0`, PyTorch `2.10` ROCm) with one-layer-at-a-time streaming
+  (SDPA for short and 4K, 1,024-row query-block eager attention for 32K, FP32 `lm_head` matmul).
+- **Tier sample size:** The 4K and 32K tiers have only 2 sequences each (1 prose and 1 code, about 17 blocks per tier),
+  so their CIs are wide.
+- **Eval text:** 18 sequences (`5,132` scored rows) across 5 categories: chat with thinking (3 short, 977 rows),
+  Chinese (3 short, 650 rows), and tool calls (3 short, 934 rows) written for this test with a language model (not by
+  the scored models), plus public-domain prose (2 short, 1 at 4K, 1 at 32K) and Python standard-library code (3 short,
+  1 at 4K, 1 at 32K).
+- **EXL3 4.08 drafter:** EXL3 `4.08 bpw` ran without the BF16 `mtp.fc_hidden` sidecar; at `--spec 0` the MTP head does
+  not run. Against Crucible FP8 instead of BF16 across all 5,132 rows, EXL3 `4.08 bpw` gives mean KL
+  `0.0613 [0.0519, 0.0714]` (`92.15%` top-1) and EXL3 `5.05 bpw` gives `0.0426 [0.0348, 0.0508]` (`93.30%` top-1).
+- **Near-ties:** Most top-1 mismatches are close calls. On short + 4K (`4,596` rows), when the BF16 top-1 minus top-2
+  log-prob gap is `0.5` or more, Crucible FP8 top-1 agreement is `98.23%` (`99.27%` at gap `1.0` or more).
+
+Across the 40 MoE layers (short + 4K, 4,596 rows), the top-8 expert set differs in 38.1% of row-layers for HF FP8 vs
+BF16 (mean overlap 7.50 of 8) and in 31.6% for the BF16 attention kernel-order floor (7.59 of 8). Both rates rise with
+layer depth (reaching 57.3% at layer 31 for HF FP8 and 53.3% at layer 36 for the floor). The number of flipped layers
+in a row does not predict the KL of that row (correlation -0.008 for HF FP8 and 0.003 for the floor), and router
+weights were not recorded. The BF16 kernel-order noise floor is 0.0256 to 0.0390 KL; read every row of the table
+against that floor.
+
 ## Measured results (v0.41.5 to v0.42.0, greedy unless noted)
 
 Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`). All decode speeds below are greedy
@@ -185,7 +232,7 @@ decoding (`temperature=0`, no presence penalty) except the explicitly marked sam
 | 4K MTP decode / 32K MTP decode | **120.71 tok/s** (93.5% accept) / **111.14 tok/s** (93.3% accept) |
 | GSM8K MTP / coding MTP | **101.2 tok/s** / **92.7 to 94.6 tok/s** |
 | Sampled GSM8K with DFlash2 (`T=1.0`, `top_p=0.95`, `top_k=20`) | **84.11 tok/s** vs 56.10 tok/s serial (+50%, 128/128 bit-exact) |
-| Multi-position FP64 KLD vs official FP8 (GSM8K / HumanEval) | **mean KL 0.00573**, **p95 0.01851** (55/64 exact) / **median KL 0.00017** (53/64 exact, 98.1% top-1) |
+| Quality vs BF16 (5,132 rows) | See [Quality against BF16](#quality-against-bf16) (**0.0431** mean KL, **93.36%** top-1) |
 
 With `RadixArk/Qwen4-35B-A3B-Dflash2` on GSM8K (`--stop-ids 248046`), EXL3 5.05bpw + DFlash2 finishes end-to-end
 faster than MTP (1.536 s vs 1.621 s total, 40 vs 60 forwards, 2.70 drafts/fwd = 3.70 tokens/fwd) with 128/128
@@ -209,7 +256,7 @@ With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. All outputs
 | Coding MTP (`--spec 7`, BF16 `mtp.fc_hidden`) | **120.40 tok/s** (75.0% accept) |
 | High-accept 4K MTP (`--mtp-prefix 256` / `0`) | **139.72 tok/s** / **149.02 tok/s** |
 | 4K bulk prefill | **3,421 to 3,424 tok/s** |
-| Greedy parity vs FP8 | **64/64 identical tokens** (`KL = 0.087`) |
+| Quality vs BF16 (5,132 rows) | See [Quality against BF16](#quality-against-bf16) (**0.0707** mean KL, **91.08%** top-1) |
 
 ### Cold long-context server runs (EXL3 4.08bpw, `python3 -m server --ctx 135168 --streams 1 --prefill 4096`)
 

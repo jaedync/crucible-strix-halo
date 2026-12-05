@@ -2,6 +2,13 @@
 
 How much of the 16-bit model each weight file keeps. Speed is in [Results](RESULTS.md).
 
+## Qwen4-35B-A3B
+
+For Qwen4-35B-A3B (`FP8`, `EXL3 5.05 bpw`, and `EXL3 4.08 bpw`) measured against the BF16 gold reference with
+teacher-forced full-vocabulary KL across 5,132 positions (short, 4K, and 32K tiers), see
+[Qwen4-35B-A3B: Quality against BF16](QWEN4.md#quality-against-bf16). The Qwen3.8-Flash-Next table below uses a
+different method (a 21-bucket lower bound on 896 positions), so the two tables are not comparable number for number.
+
 ## Distance from the 16-bit model, Oct 24 to 25, 2026
 
 KL divergence from the BF16 model on 896 text positions, scored by us. The reference is the BF16 model. Lower is closer.

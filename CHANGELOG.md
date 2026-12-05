@@ -3,6 +3,27 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.7 (2026-12-04)
+
+Release v0.42.7 publishes the Qwen4-35B-A3B quality table measured against the BF16 gold reference (`Qwen/Qwen4-35B-A3B`)
+in `docs/QWEN4.md` and adds a cross-reference in `docs/QUALITY.md`.
+
+### Qwen4-35B-A3B quality against BF16
+
+- Added `Quality against BF16` in `docs/QWEN4.md`: teacher-forced full-vocabulary `KL(BF16 || X)` and top-1 agreement
+  across 18 sequences (5,132 scored rows across short, 4K, and 32K tiers) with 95% cluster-bootstrap confidence
+  intervals, the BF16 attention kernel-order noise floor (`0.0256` short, `0.0382` 4K, `0.0390` 32K), and MoE routing
+  flip analysis.
+- Replaced the two earlier FP8-reference quality entries in `docs/QWEN4.md` (which used FP8 rather than BF16 as the
+  reference: one prompt and 64 greedy tokens at `KL = 0.087` for `4.08 bpw`, and generated GSM8K text at
+  `mean KL 0.00573` plus HumanEval at `median KL 0.00017` for `5.05 bpw`) with pointers to the BF16 table:
+  - `EXL3 4.08 bpw`: mean KL `0.0707 [0.0592, 0.0823]`, top-1 `91.08% [89.90, 92.31]` vs BF16 (`0.0613 [0.0519, 0.0714]`,
+    `92.15%` top-1 vs Crucible FP8).
+  - `EXL3 5.05 bpw`: mean KL `0.0431 [0.0359, 0.0509]`, top-1 `93.36% [92.46, 94.29]` vs BF16.
+  - `Crucible FP8`: mean KL `0.0446 [0.0363, 0.0535]`, top-1 `93.47% [92.56, 94.41]` vs BF16.
+- Added a short Qwen4 cross-reference paragraph in `docs/QUALITY.md` noting that the Flash-Next table uses a 21-bucket
+  lower bound on 896 positions, so the two tables are not comparable number for number.
+
 ## v0.42.6 (2026-12-04)
 
 Release v0.42.6 publishes the reproducible 4K-to-1M long-context benchmark charts and tables for Qwen4-35B-A3B
