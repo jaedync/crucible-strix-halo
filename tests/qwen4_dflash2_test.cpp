@@ -7,6 +7,10 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace crucible::qwen4;
@@ -325,6 +329,43 @@ int main() {
   // 6. Sampled DFlash2 keyed-sampling parity + Serve --dflash settings validation
   TestSampledDFlashParity();
   TestServeDFlashSettings();
+
+  // 7. DFlash2 fixed-R=8 square q_proj and o_proj keep the single-pass fp16-R8 opt-in path (D-M1).
+  {
+    static_assert(kDFlashBlock == 8, "DFlash2 ForwardBlock must run fixed R=8 rows");
+    static_assert(kDFlashSquareUseFp16R8, "DFlash2 q_proj/o_proj must opt into Bf16SquareSplit4R8Kernel");
+    auto find_header = []() -> std::filesystem::path {
+      namespace fs = std::filesystem;
+      const fs::path rel("engine/runtime/qwen4_dflash2.h");
+#ifdef CRUCIBLE_REPO_ROOT
+      if (const fs::path p = fs::path(CRUCIBLE_REPO_ROOT) / rel; fs::exists(p)) return p;
+#endif
+      if (const fs::path p = fs::path(__FILE__).parent_path().parent_path() / rel; fs::exists(p)) return p;
+      std::error_code ec;
+      fs::path dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
+      for (int up = 0; !ec && up < 5 && !dir.empty(); ++up, dir = dir.parent_path()) {
+        if (fs::exists(dir / rel)) return dir / rel;
+      }
+      return rel;
+    };
+    const auto hdr_path = find_header();
+    std::ifstream in(hdr_path);
+    assert(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    const auto has_opt_in = [&](const std::string& weight_expr) {
+      const size_t pos = src.find("LaunchBf16Linear(" + weight_expr);
+      assert(pos != std::string::npos);
+      const size_t semi = src.find(';', pos);
+      assert(semi != std::string::npos);
+      const std::string call = src.substr(pos, semi - pos);
+      return call.find("kDFlashBlock") != std::string::npos &&
+             call.find("kDFlashSquareUseFp16R8") != std::string::npos;
+    };
+    assert(has_opt_in("L.q_proj"));
+    assert(has_opt_in("L.o_proj"));
+  }
 
   std::printf("qwen4_dflash2_test: OK\n");
   return 0;

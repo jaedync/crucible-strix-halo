@@ -3,6 +3,66 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.10 (2026-12-05)
+
+Release v0.42.10 adds EXL3 trellis-quantized `embed_tokens` decoding for Turboderp Qwen4-35B-A3B checkpoints (`3.17 bpw`
+and `2.17 bpw`), fixes BF16 `mtp.fc_hidden` sidecar dispatch in `MtpSpans`, speeds up Qwen4 concurrent decode and
+FP8+BF16 bulk prefill without changing output bits against v0.42.9, strips host build paths from release binaries with
+`-ffile-prefix-map`, and adds the fail-closed Qwen4 batch exactness gate (`tools/qwen4_batch_gate.py`).
+
+### Turboderp Qwen4 EXL3 checkpoints and draft-path fixes
+
+- Added load-time decode for EXL3 trellis-quantized `embed_tokens` (`engine/exl3/embed_trellis.h`,
+  `engine/model/flashnext/model.h`, `engine/model/flashnext/weight_validation.h`, `tests/embed_trellis_test.cpp`) when
+  `embed_tokens.weight` is absent and `embed_tokens.trellis` is present, with 64-bit `EmbedTrellisK` overflow guards
+  and a real-checkpoint 2-row golden fixture test.
+- Added K3, K4, and K7 EXL3 draft-head support (`engine/runtime/draft_quant.h`) and prompt lookup drafting with
+  `--dflash` in both greedy and sampled generation (`engine/runtime/dflash_lookup_greedy.h`,
+  `engine/runtime/sampling_generation.h`, `engine/cli/gen_cli.h`, `tests/dflash_lookup_prop_test.cpp`,
+  `tests/sampling_generation_test.cpp`).
+- Fixed `MtpSpans` (`engine/runtime/batch_spec_forward.h`) to dispatch the BF16 `mtp.fc_hidden` sidecar on EXL3
+  checkpoints.
+
+### Qwen4 concurrent decode and FP8+BF16 prefill speedups
+
+- Added wide EXL3 ring row kernels (`engine/exl3/ring_rows.h`, `engine/exl3/decode_gemv_ring_tu.hip`), kept square
+  BF16 linears on float-x 4-row Split-4 chunks for `R = 1..16` and DFlash2 fixed-`R = 8` `q_proj` and `o_proj` on
+  `Bf16SquareSplit4R8Kernel`, and added `64x128` WMMA BF16 prefill (`Bf16PrefillGemm128Kernel`) plus 256-thread FP8 MoE
+  prefill kernels (`Fp8MoePrefillPlanKernel`, `Fp8MoePrefillGateUpKernel`, `Fp8MoePrefillDownKernel`) in
+  `engine/layers/qwen4_kernels.h` and `engine/runtime/prefill_engine.inc`.
+- Measured on the v0.42.10 Qwen4 GPU gate suite (balanced profile, ratio only, 5 interleaved ABAB pairs,
+  `v0.42.10 / v0.42.9`):
+  - FP8+BF16 prefill speedup (final prompt logit vector bit-exact, `max_abs = 0.000e+00`, `KL = 0.000e+00` vs
+    v0.42.9 at `L = 512 / 2048 / 8192`): median `1.242x` (`1.236` to `1.279`), `1.449x` (`1.443` to `1.453`), and
+    `1.455x` (`1.448` to `1.458`).
+  - Concurrent decode (`--spec 7`, `B = 1 / 2 / 4`): FP8+BF16 `0.998x / 1.034x / 1.179x`; EXL3 `5.05 bpw`
+    `1.034x / 1.025x / 1.063x`; EXL3 `4.08 bpw` `1.002x / 1.011x / 1.005x`.
+- Exactness and quality verified on the GPU:
+  - `tests/qwen4_batch_rows_test.hip` (`R = 1..16`, including square `O = I = 2048`): 16 of 16 checks pass (`0` fail).
+  - Full-vocab BF16 gold KL (`18` sequences, `5,132` rows): EXL3 `4.08 bpw` (`KL 0.07071`, `91.08%` top-1), EXL3
+    `5.05 bpw` (`KL 0.04307`, `93.36%` top-1), and `FP8+BF16` (`KL 0.04459`, `93.47%` top-1) are unchanged against
+    v0.42.9 (`dKL = +0.000000`, `dTop1 = +0.000 pp`). Turboderp EXL3 `3.17 bpw` measured `KL 0.11429` (`88.37%` top-1)
+    and `2.17 bpw` measured `KL 0.27485` (`83.67%` top-1).
+  - `packed16` vs `--spec 0` (`11,103` positions): `11,103/11,103` bit-exact (`mean_kl = 0.000e+00`,
+    `max_abs = 0.000e+00`) on `FP8+BF16` (and FP8 span 13), Turboderp `3.17 bpw`, and Turboderp `2.17 bpw`.
+  - Batched server token gate (`32` prompts): `32/32` equal across `c1/c4/c8` (`--spec 0` and default) on `4.08`,
+    `5.05`, and `FP8`, and `32/32` across `c1/c4` on Turboderp `3.17` and `2.17`.
+  - Short-prompt and leftover-tail gate (`5, 6, 8, 12, 16` tokens, 2 prompts each, plus `4101` and `4108` tokens; 12
+    prompts total, default prefill and `--prefill 0`): `12/12` IDs and `12/12` step logits equal vs v0.42.9 on `FP8`,
+    `4.08`, and `5.05`, and vs the Turboderp baseline on `3.17` and `2.17`.
+  - DFlash2 traces: bitwise identical at every step on `4.08` (`118` steps vs v0.42.9), and on `3.17` and `2.17` (vs
+    the pre-release Turboderp baseline), with `--dflash --lookup 7` greedy identity verified on all 3 packs.
+
+### Build hygiene and Qwen4 batch gate
+
+- Added `-ffile-prefix-map` to `CMakeLists.txt` and `Makefile` to strip host build paths from compiled binaries, and
+  added `CRUCIBLE_EMBED_RPATH` (`ON` by default, `OFF` for release links) to omit embedded `RUNPATH` entries
+  (`tests/test_release_prefix_map.py`).
+- Added fail-closed Qwen4 batch exactness gate runner `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`,
+  `tests/test_qwen4_batch_gate.py`).
+- GPU ISA against v0.42.9: Flash-Next `crucible` is `SAME ISA` (`850 -> 850`, `0` changed); `crucible-qwen4` compiles
+  with `0` new scratch and `0` increased scratch.
+
 ## v0.42.9 (2026-12-05)
 
 Release v0.42.9 fixes Qwen4-35B-A3B batch decode exactness on native FP8 and batched speculative verification at more

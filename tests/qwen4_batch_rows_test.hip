@@ -189,6 +189,30 @@ void ProjCases() {
                                  lg.p + (size_t)r0 * kVocab, kVocab, nullptr, R, false, false);
               });
   }
+  {
+    // Square O=I=2048 with plain float32 inputs (as MtpPrepKernel RMSNorm mN_ -> mtp.fc_hidden): must stay bitwise
+    // identical across R=1..16 (rounding x to fp16 for R=5..8 fails this check).
+    Dev<float> xf32((size_t)kRows * kHidden);
+    xf32.Fill(4, 32, 1.f);
+    Dev<uint16_t> Wsq((size_t)kHidden * kHidden);
+    Wsq.Fill(0, 33, 0.05f);
+    Dev<float> ysq((size_t)kRows * kHidden);
+    CheckRows("Bf16Linear square float-x (O=2048, I=2048, MTP fc_hidden)", ysq, kHidden, kHidden,
+              [&] { CK(hipMemset(ysq.p, 0, ysq.n * 4)); },
+              [&](int R, int r0) {
+                LaunchBf16Linear(Wsq.p, kHidden, kHidden, xf32.p + (size_t)r0 * kHidden, kHidden,
+                                 ysq.p + (size_t)r0 * kHidden, kHidden, nullptr, R, false, false);
+              });
+    // DFlash2 q_proj / o_proj fixed R=8 opt-in must dispatch Bf16SquareSplit4R8Kernel bitwise (D-M1).
+    Dev<float> yd_opt((size_t)8 * kHidden), yd_ref((size_t)8 * kHidden);
+    LaunchBf16Linear(Wsq.p, kHidden, kHidden, xf32.p, kHidden, yd_opt.p, kHidden, nullptr, 8, false, false, nullptr, true);
+    Bf16SquareSplit4R8Kernel<<<(kHidden + 1) / 2, 256>>>(Wsq.p, kHidden, xf32.p, kHidden, yd_ref.p, kHidden, 8);
+    CK(hipGetLastError());
+    const auto v_opt = yd_opt.Get();
+    const auto v_ref = yd_ref.Get();
+    Expect(std::memcmp(v_opt.data(), v_ref.data(), v_opt.size() * sizeof(float)) == 0,
+           "Bf16Linear DFlash2 square fp16-R8 opt-in matches Bf16SquareSplit4R8Kernel bitwise");
+  }
 }
 
 // Diagnostic for a MoE failure: which stage (gate-up mid or down dn) differs, and for which experts (one row or
@@ -268,7 +292,8 @@ void MoeCase() {
   sel.Set(sel_host);
   Dev<float> x((size_t)kRows * kHidden), wts((size_t)kRows * kSlots), post((size_t)kRows * kStreams),
       mid((size_t)kPackedRows * kTopK * kMoeInter), dn((size_t)kPackedRows * kTopK * kHidden),
-      shg((size_t)kRows * kMoeInter), H((size_t)kRows * kWide), H0((size_t)kRows * kWide);
+      shg((size_t)kRows * kMoeInter), shu((size_t)kRows * kMoeInter), shdn((size_t)kRows * kHidden),
+      H((size_t)kRows * kWide), H0((size_t)kRows * kWide);
   Dev<uint16_t> Wsg((size_t)kMoeInter * kHidden), Wsu(Wsg.n), Wsd((size_t)kHidden * kMoeInter);
   x.Fill(1, 47, 1.f); wts.Fill(5, 48, 0.2f); post.Fill(5, 49, 1.f); H0.Fill(4, 50, 2.f);
   Wsg.Fill(0, 51, 0.05f); Wsu.Fill(0, 52, 0.05f); Wsd.Fill(0, 53, 0.05f);
@@ -281,24 +306,50 @@ void MoeCase() {
               const int max_u = std::min(R * kTopK, kExperts);
               LaunchFp8MoeDecode(experts, u_exp.p, u_off.p, u_rows.p, num_unique.p, x.p + (size_t)r0 * kHidden, mid.p,
                                  dn.p, max_u, R);
-              LaunchBf16GateUpSwiglu(Wsg.p, Wsu.p, kMoeInter, x.p + (size_t)r0 * kHidden, kHidden,
-                                     shg.p + (size_t)r0 * kMoeInter, kMoeInter, R);
-              LaunchFp8MoeSharedDownCombine(Wsd.p, shg.p + (size_t)r0 * kMoeInter, dn.p, slot_map.p,
-                                            wts.p + (size_t)r0 * kSlots, post.p + (size_t)r0 * kStreams,
-                                            H.p + (size_t)r0 * kWide, kWide, R, false);
+              if (R > kMaxRows) {
+                LaunchBf16FusedProj2Split4(Wsg.p, kMoeInter, shg.p + (size_t)r0 * kMoeInter, Wsu.p, kMoeInter,
+                                           shu.p + (size_t)r0 * kMoeInter, x.p + (size_t)r0 * kHidden, kHidden, R);
+                SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(
+                    shg.p + (size_t)r0 * kMoeInter, shu.p + (size_t)r0 * kMoeInter, shg.p + (size_t)r0 * kMoeInter,
+                    (size_t)R * kMoeInter);
+                LaunchBf16Linear(Wsd.p, kHidden, kMoeInter, shg.p + (size_t)r0 * kMoeInter, kMoeInter,
+                                 shdn.p + (size_t)r0 * kHidden, kHidden, nullptr, R, false, false);
+                Fp8MoeCombineKernel<false><<<dim3((kHidden + 255) / 256, R), 256>>>(
+                    dn.p, shdn.p + (size_t)r0 * kHidden, slot_map.p, wts.p + (size_t)r0 * kSlots,
+                    post.p + (size_t)r0 * kStreams, H.p + (size_t)r0 * kWide, kWide, R);
+              } else {
+                LaunchBf16GateUpSwiglu(Wsg.p, Wsu.p, kMoeInter, x.p + (size_t)r0 * kHidden, kHidden,
+                                       shg.p + (size_t)r0 * kMoeInter, kMoeInter, R);
+                LaunchFp8MoeSharedDownCombine(Wsd.p, shg.p + (size_t)r0 * kMoeInter, dn.p, slot_map.p,
+                                              wts.p + (size_t)r0 * kSlots, post.p + (size_t)r0 * kStreams,
+                                              H.p + (size_t)r0 * kWide, kWide, R, false);
+              }
             });
-  // The ablation store of the same kernel (Fp8MoeSharedDownCombineKernel<RM, true>): out gets the combined sum and ys
-  // the shared output before its gate (ablation_ext_device.h reads it).
+  // The ablation store of the same path: out gets the combined sum and ys the shared output before its gate.
   Dev<float> y((size_t)kRows * kHidden), ys((size_t)kRows * kHidden);
   auto ablate_reset = [&] { CK(hipMemset(y.p, 0, y.n * 4)); CK(hipMemset(ys.p, 0, ys.n * 4)); };
   auto ablate_launch = [&](int R, int r0) {
     Fp8MoeUniqueKernel<<<1, kExperts>>>(sel.p + r0 * kTopK, R, u_exp.p, u_off.p, u_rows.p, slot_map.p, num_unique.p);
     LaunchFp8MoeDecode(experts, u_exp.p, u_off.p, u_rows.p, num_unique.p, x.p + (size_t)r0 * kHidden, mid.p, dn.p,
                        std::min(R * kTopK, kExperts), R);
-    LaunchBf16GateUpSwiglu(Wsg.p, Wsu.p, kMoeInter, x.p + (size_t)r0 * kHidden, kHidden, shg.p + (size_t)r0 * kMoeInter,
-                           kMoeInter, R);
-    LaunchFp8MoeSharedDownCombine(Wsd.p, shg.p + (size_t)r0 * kMoeInter, dn.p, slot_map.p, wts.p + (size_t)r0 * kSlots,
-                                  nullptr, y.p + (size_t)r0 * kHidden, kHidden, R, true, ys.p + (size_t)r0 * kHidden);
+    if (R > kMaxRows) {
+      LaunchBf16FusedProj2Split4(Wsg.p, kMoeInter, shg.p + (size_t)r0 * kMoeInter, Wsu.p, kMoeInter,
+                                 shu.p + (size_t)r0 * kMoeInter, x.p + (size_t)r0 * kHidden, kHidden, R);
+      SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(
+          shg.p + (size_t)r0 * kMoeInter, shu.p + (size_t)r0 * kMoeInter, shg.p + (size_t)r0 * kMoeInter,
+          (size_t)R * kMoeInter);
+      LaunchBf16Linear(Wsd.p, kHidden, kMoeInter, shg.p + (size_t)r0 * kMoeInter, kMoeInter,
+                       ys.p + (size_t)r0 * kHidden, kHidden, nullptr, R, false, false);
+      Fp8MoeCombineKernel<true><<<dim3((kHidden + 255) / 256, R), 256>>>(
+          dn.p, ys.p + (size_t)r0 * kHidden, slot_map.p, wts.p + (size_t)r0 * kSlots, nullptr,
+          y.p + (size_t)r0 * kHidden, kHidden, R);
+    } else {
+      LaunchBf16GateUpSwiglu(Wsg.p, Wsu.p, kMoeInter, x.p + (size_t)r0 * kHidden, kHidden,
+                             shg.p + (size_t)r0 * kMoeInter, kMoeInter, R);
+      LaunchFp8MoeSharedDownCombine(Wsd.p, shg.p + (size_t)r0 * kMoeInter, dn.p, slot_map.p,
+                                    wts.p + (size_t)r0 * kSlots, nullptr, y.p + (size_t)r0 * kHidden, kHidden, R, true,
+                                    ys.p + (size_t)r0 * kHidden);
+    }
   };
   CheckRows("FP8 routed MoE + shared expert, ablation store (out)", y, kHidden, kHidden, ablate_reset, ablate_launch);
   CheckRows("FP8 routed MoE + shared expert, ablation store (ys, shared output)", ys, kHidden, kHidden, ablate_reset,

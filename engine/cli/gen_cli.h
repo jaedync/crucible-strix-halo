@@ -10,6 +10,7 @@
 #include "../runtime/draft_vocab.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../runtime/draft_accept.h"
+#include "../runtime/dflash_lookup_greedy.h"
 #include "../runtime/gen_options.h"
 #include "version.h"
 
@@ -350,49 +351,12 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
     forwards = long(gen.size()) - 1;
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   } else if (eng.HasDFlash2()) {
-    int replay = 0;
-    while ((int)gen.size() < n && !res.stopped) {
-      const size_t base = eng.Length();
-      const int room = DraftRoom(size_t(n) - gen.size());
-      const int max_d = std::min({crucible::qwen4::kDFlashProposals, spec, room, ctx - (int)base - 1});
-      if (max_d <= 0) {
-        gen.push_back(eng.Forward(&gen.back(), 1, replay, 1)[0]);
-        eng.ObserveDraft(&gen.back(), 1);
-        replay = 0;
-        ++forwards;
-        PublishGen(o, res, gen.size() - 1);
-        continue;
-      }
-      st.Begin();
-      const bool full_head = (o.draft_head == "full");
-      const auto props = eng.DFlashDraft(gen.back(), (int)base, full_head);
-      st.End(SpecSteps::kMtpFirst, crucible::qwen4::kDFlashBlock);
-      // Cut at the first negative id (NaN drafter row): zero drafts run a plain one-row verify step.
-      const int usable = crucible::qwen4::DFlashProposalCount(props.data(), int(props.size()));
-      std::vector<int> drafts(props.begin(), props.begin() + std::min(max_d, usable));
-      TrimDrafts(drafts, o.stop_ids, room);
-      const int depth = (int)drafts.size();
-      res.proposed += depth;
-      std::vector<int> rows{gen.back()};
-      rows.insert(rows.end(), drafts.begin(), drafts.end());
-      st.Begin();
-      const std::vector<int> ys = eng.Forward(rows.data(), depth + 1, replay, 1);
-      st.End(SpecSteps::kVerify, depth + 1);
-      int a = 0;
-      while (a < depth && drafts[a] == ys[a]) ++a;
-      eng.Truncate(base + a + 1);
-      if (depth > 0) eng.DFlashCommit((int)base, a + 1, 0);
-      const size_t first = gen.size();
-      gen.insert(gen.end(), ys.begin(), ys.begin() + a + 1);
-      eng.ObserveDraft(ys.data(), a + 1);
-      replay = a;
-      accepted += a;
-      ++forwards;
-      st.Accepted(depth, a);
-      st.StepDone();
-      PublishGen(o, res, first);
-    }
-    if (!res.stopped) gen.resize(n);
+    crucible::RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup,
+                                        crucible::qwen4::kDFlashProposals, crucible::qwen4::kDFlashBlock,
+                                        forwards, accepted,
+                                        [](const GenOptions& oo, GenResult& rr, size_t first) {
+                                          return PublishGen(oo, rr, first);
+                                        });
 #endif
   } else {
     // Pending trunk stacks pair with the exact tokens that follow them.

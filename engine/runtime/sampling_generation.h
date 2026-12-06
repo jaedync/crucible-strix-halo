@@ -96,9 +96,9 @@ class SampledGeneration {
       } else { copy_(stk_, carry_, kWide); ctoks_ = {result_.ids.back()}; }
     }
     while (!Done()) {
-      if (o_.spec == 0) { Serial(); continue; }
+      if (o_.spec == 0 && !(o_.dflash_draft && o_.lookup > 1)) { Serial(); continue; }
       const int bound = o_.dflash_draft
-          ? std::min(o_.spec, std::max(0, eng_.Context() - int(eng_.Length()) - 1))
+          ? std::min(std::max(o_.spec, o_.lookup), std::max(0, eng_.Context() - int(eng_.Length()) - 1))
           : BoundedDraftDepth(std::max(o_.spec, o_.lookup), eng_.Context(),
                               int(eng_.Length()), mpos_, int(ctoks_.size()));
       const int depth = std::min(bound, o_.n - int(result_.ids.size()) - 1);
@@ -262,10 +262,23 @@ class SampledGeneration {
     const Proposals proposals = [&] {
       if (!o_.dflash_draft) return Drafts(limit);
       Proposals p;
-      metrics_.Begin();
-      p.ids = o_.dflash_draft(result_.ids.back(), int(base), limit);
-      metrics_.End(Metrics::kMtpFirst, int(p.ids.size()) + 1);
-      TrimDrafts(p.ids, o_.stop_ids, limit);
+      if (const int lu = std::min(o_.lookup, limit); lu > 1) {
+        auto copied = history_.Draft(lu);
+        if (copied.size() > 1) {
+          TrimDrafts(copied, o_.stop_ids, limit);
+          p.ids = std::move(copied);
+          p.lookup = true;
+          metrics_.Margin(0, -1);
+          ++result_.lookup_steps;
+          return p;
+        }
+      }
+      if (const int df = std::min(o_.spec, limit); df > 0) {
+        metrics_.Begin();
+        p.ids = o_.dflash_draft(result_.ids.back(), int(base), df);
+        metrics_.End(Metrics::kMtpFirst, int(p.ids.size()) + 1);
+        TrimDrafts(p.ids, o_.stop_ids, limit);
+      }
       return p;
     }();
     const int depth = int(proposals.ids.size());

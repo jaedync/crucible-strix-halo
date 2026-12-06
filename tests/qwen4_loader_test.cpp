@@ -8,6 +8,8 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 #include "../engine/exl3/static_layout.h"
@@ -415,6 +417,91 @@ void TestSyntheticQwen4Exl3Validation() {
     const size_t expected_delta = AlignWeightBytes(bf16_bytes) -
                                   (AlignWeightBytes(trellis_bytes) + 2 * AlignWeightBytes(suh_bytes));
     assert(sb_bf16_fh == sb_f16 + expected_delta);
+  }
+
+  // Also verify EXL3-quantized embed_tokens (.trellis + .signs, no .weight, as in turboderp packs).
+  {
+    const fs::path edir = dir.parent_path() / (dir.filename().string() + "_exl3_embed");
+    fs::remove_all(edir);
+    fs::create_directories(edir);
+    const fs::path esf = edir / "model.safetensors";
+    std::ostringstream ehdr;
+    ehdr << "{";
+    uint64_t eoff = 0;
+    bool efirst = true;
+    std::vector<std::string> enames;
+    auto eadd = [&](const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape) {
+      uint64_t n = 1;
+      for (int64_t d : shape) n *= static_cast<uint64_t>(d);
+      const uint64_t bytes = n * elem_bytes(dtype);
+      if (!efirst) ehdr << ",";
+      efirst = false;
+      ehdr << "\"" << name << "\":{\"dtype\":\"" << dtype << "\",\"shape\":[";
+      for (size_t i = 0; i < shape.size(); ++i) ehdr << (i ? "," : "") << shape[i];
+      ehdr << "],\"data_offsets\":[" << eoff << "," << (eoff + bytes) << "]}";
+      enames.push_back(name);
+      eoff += bytes;
+    };
+    const int egroups = EmbedTrellisGroups(kHidden);
+    eadd("model.language_model.embed_tokens.trellis", "I16", {kVocab, EmbedTrellisRowWords(egroups, 6)});
+    eadd("model.language_model.embed_tokens.signs", "F16", {egroups, kEmbedGroupDim});
+    ehdr << "}";
+    const std::string eh = ehdr.str();
+    const uint64_t ehlen = eh.size();
+    const int efd = ::open(esf.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    assert(efd >= 0);
+    assert(::write(efd, &ehlen, 8) == 8);
+    assert(::write(efd, eh.data(), eh.size()) == ssize_t(eh.size()));
+    assert(::ftruncate(efd, static_cast<off_t>(8 + ehlen + eoff)) == 0);
+    ::close(efd);
+    fs::create_hard_link(sf, edir / "base.safetensors");
+    {
+      std::ofstream idx(edir / "model.safetensors.index.json");
+      idx << "{\"weight_map\":{";
+      bool comma = false;
+      for (const auto& sp : specs) {
+        if (sp.name == "model.language_model.embed_tokens.weight") continue;
+        if (comma) idx << ",";
+        comma = true;
+        idx << "\"" << sp.name << "\":\"base.safetensors\"";
+      }
+      for (const auto& nm : enames) {
+        if (comma) idx << ",";
+        comma = true;
+        idx << "\"" << nm << "\":\"model.safetensors\"";
+      }
+      idx << "}}";
+    }
+    st::Checkpoint eck(edir.string());
+    assert(!CheckpointIsNativeFp8Bf16(eck));
+    ValidateCheckpoint(eck);
+    assert(ExpectedStaticBytes(eck, kLayers, false, false) == sb_f16);
+    assert(ExpectedStaticBytes(eck, kLayers, true, false) == sb_hc8);
+    // Negative case: missing .signs must exit non-zero inside ValidateCheckpoint.
+    {
+      std::ofstream idx(edir / "model.safetensors.index.json");
+      idx << "{\"weight_map\":{";
+      bool comma = false;
+      for (const auto& sp : specs) {
+        if (sp.name == "model.language_model.embed_tokens.weight") continue;
+        if (comma) idx << ",";
+        comma = true;
+        idx << "\"" << sp.name << "\":\"base.safetensors\"";
+      }
+      idx << ",\"model.language_model.embed_tokens.trellis\":\"model.safetensors\"}}";
+    }
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      std::freopen("/dev/null", "w", stderr);
+      st::Checkpoint bad(edir.string());
+      ValidateCheckpoint(bad);
+      ::_exit(0);
+    }
+    int status = 0;
+    assert(::waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    fs::remove_all(edir);
   }
 
   fs::remove_all(dir);

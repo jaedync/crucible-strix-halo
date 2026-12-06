@@ -486,10 +486,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     float* shared_u = a.pu;
     float* routed_dn = a.pd;
     float* shared_dn = a.pd + (size_t)R * kTopK * kHidden;
-    qwen4::Fp8MoePrefillGateUpKernel<<<1024,128>>>(
+    qwen4::Fp8MoePrefillGateUpKernel<<<1024,256>>>(
         L.moe.d_fp8_experts,fp8_pf_gu_tiles_,fp8_pf_counts_,a.dispatch.row_ids,x_,routed_mid);
     Mark("moe_gateup");
-    qwen4::Fp8MoePrefillDownKernel<<<1024,128>>>(
+    qwen4::Fp8MoePrefillDownKernel<<<1024,256>>>(
         L.moe.d_fp8_experts,fp8_pf_dn_tiles_,fp8_pf_counts_+1,routed_mid,routed_dn);
     qwen4::LaunchBf16Linear(L.moe.sg.bf16,kMoeInter,kHidden,x_,kHidden,shared_g,kMoeInter,nullptr,R,false,false);
     qwen4::LaunchBf16Linear(L.moe.su.bf16,kMoeInter,kHidden,x_,kHidden,shared_u,kMoeInter,nullptr,R,false,false);

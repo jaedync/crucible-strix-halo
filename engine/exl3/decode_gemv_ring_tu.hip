@@ -27,6 +27,78 @@ void LaunchLinRingFlowModular(bool wide, bool front, int grid, size_t lds2, cons
   }
 }
 
+#ifdef QWEN4_MODEL_TARGET
+void LaunchLinRingRowsModular(int R, bool wide, bool front, int grid, const LinJob* jobs, const GemvItem* items,
+                              int nitems, bool out) {
+  auto launch = [&]<bool F>() {
+    if (wide) {
+      if constexpr (F) {
+        switch (R) {
+          case 2: LinRingRowsWideKernel<2, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 3: LinRingRowsWideKernel<3, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 4: LinRingRowsWideKernel<4, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 5: LinRingRowsWideKernel<5, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 6: LinRingRowsWideKernel<6, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 7: LinRingRowsWideKernel<7, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 8: LinRingRowsWideKernel<8, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 9: LinRingRowsWideKernel<9, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 10: LinRingRowsWideKernel<10, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 11: LinRingRowsWideKernel<11, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 12: LinRingRowsWideKernel<12, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 13: LinRingRowsWideKernel<13, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 14: LinRingRowsWideKernel<14, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 15: LinRingRowsWideKernel<15, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+          default: LinRingRowsWideKernel<16, true><<<grid, 320>>>(jobs, items, nitems, out); break;
+        }
+      } else {
+        switch (R) {
+          case 9: LinRingRowsWideKernel<9, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 10: LinRingRowsWideKernel<10, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 11: LinRingRowsWideKernel<11, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 12: LinRingRowsWideKernel<12, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 13: LinRingRowsWideKernel<13, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 14: LinRingRowsWideKernel<14, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          case 15: LinRingRowsWideKernel<15, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+          default: LinRingRowsWideKernel<16, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        }
+      }
+      return;
+    }
+    if constexpr (F) {
+      switch (R) {
+        case 2: LinRingRowsKernel<2><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 3: LinRingRowsKernel<3><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 4: LinRingRowsKernel<4><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 5: LinRingRowsKernel<5><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 6: LinRingRowsKernel<6><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 7: LinRingRowsKernel<7><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 8: LinRingRowsKernel<8><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 9: LinRingRowsKernel<9><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 10: LinRingRowsKernel<10><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 11: LinRingRowsKernel<11><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 12: LinRingRowsKernel<12><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 13: LinRingRowsKernel<13><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 14: LinRingRowsKernel<14><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 15: LinRingRowsKernel<15><<<grid, 320>>>(jobs, items, nitems, out); break;
+        default: LinRingRowsKernel<16><<<grid, 320>>>(jobs, items, nitems, out); break;
+      }
+    } else {
+      switch (R) {
+        case 9: LinRingRowsKernel<9, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 10: LinRingRowsKernel<10, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 11: LinRingRowsKernel<11, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 12: LinRingRowsKernel<12, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 13: LinRingRowsKernel<13, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 14: LinRingRowsKernel<14, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        case 15: LinRingRowsKernel<15, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+        default: LinRingRowsKernel<16, false><<<grid, 320>>>(jobs, items, nitems, out); break;
+      }
+    }
+  };
+  if (front) launch.template operator()<true>();
+  else launch.template operator()<false>();
+}
+#else
 void LaunchLinRingRowsModular(int R, bool front, int grid, const LinJob* jobs, const GemvItem* items, int nitems,
                               bool out) {
   if (front) {
@@ -60,4 +132,5 @@ void LaunchLinRingRowsModular(int R, bool front, int grid, const LinJob* jobs, c
     default: LinRingRowsKernel<16, false><<<grid, 320>>>(jobs, items, nitems, out); break;
   }
 }
+#endif
 }  // namespace crucible

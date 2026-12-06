@@ -47,6 +47,9 @@ inline constexpr int kDFlashGqaRatio = kDFlashQHeads / kDFlashKvHeads;  // 8
 inline constexpr int kDFlashKvWidth = kDFlashKvHeads * kDFlashHeadDim;  // 256
 inline constexpr int kDFlashBlock = 8;
 inline constexpr int kDFlashProposals = kDFlashBlock - 1;  // 7
+// DFlash2 q_proj and o_proj always run fixed R = kDFlashBlock (8) rows on one stream, so they opt into the
+// single-pass 8-row fp16-staged square kernel (identical to v0.42.9) rather than two 4-row float launches.
+inline constexpr bool kDFlashSquareUseFp16R8 = true;
 inline constexpr int kDFlashWindow = 2048;
 inline constexpr int kDFlashTaps = 2;
 inline constexpr int kDFlashConvGroupSize = 16;
@@ -689,7 +692,8 @@ class DFlash2Drafter {
           blk_conv_p_, blk_h_, L.attn_conv_base, blk_tmp_, blk_d1_);
       // Q, K, V projections
       LaunchBf16Linear(L.q_proj, kDFlashHidden, kDFlashHidden,
-                       blk_tmp_, kDFlashHidden, blk_q_, kDFlashHidden, nullptr, kDFlashBlock, false, false);
+                       blk_tmp_, kDFlashHidden, blk_q_, kDFlashHidden, nullptr, kDFlashBlock, false, false,
+                       nullptr, kDFlashSquareUseFp16R8);
       LaunchBf16FusedProj2(L.k_proj, kDFlashKvWidth, blk_k_,
                            L.v_proj, kDFlashKvWidth, blk_v_,
                            blk_tmp_, kDFlashHidden, kDFlashBlock);
@@ -698,7 +702,8 @@ class DFlash2Drafter {
       DFlashSlidingAttnKernel<<<dim3(kDFlashQHeads, kDFlashBlock), 32>>>(
           blk_q_, k_cache_[l], v_cache_[l], blk_k_, blk_v_, blk_attn_, cur_pos, ctx_len_);
       LaunchBf16Linear(L.o_proj, kDFlashHidden, kDFlashHidden,
-                       blk_attn_, kDFlashHidden, blk_tmp_, kDFlashHidden, nullptr, kDFlashBlock, false, false);
+                       blk_attn_, kDFlashHidden, blk_tmp_, kDFlashHidden, nullptr, kDFlashBlock, false, false,
+                       nullptr, kDFlashSquareUseFp16R8);
       // Attention conv finish + residual add + post_attention_layernorm
       DFlashConvFinishAddNormKernel<<<kDFlashBlock, 256>>>(
           blk_tmp_, blk_d1_, L.attn_conv_base + 2 * kDFlashHidden, blk_res_, L.post_attn_ln,

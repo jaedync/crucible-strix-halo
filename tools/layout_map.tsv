@@ -35,6 +35,7 @@ engine/conversation_snapshot.h	engine/runtime/conversation_snapshot.h	runtime	Fr
 engine/decode_policy.h	engine/runtime/decode_policy.h	runtime	User-facing decode defaults.	
 engine/decode_split.h	engine/exl3/decode_split.h	exl3	Split policy shared by EXL3 plan building and front tile order.	
 engine/decode_support.h	engine/exl3/decode_support.h	exl3	Supported EXL3 decode capabilities.	
+engine/exl3/embed_trellis.h	engine/exl3/embed_trellis.h	exl3	Host codec for ExLlamaV3 trellis-quantized token embeddings (embed_tokens.trellis and signs).	New file (turboderp EXL3 embed); tests/embed_trellis_test.cpp.
 engine/dense_rows.h	engine/layers/dense_rows.h	layers	Multi-row fp16 matvec (router, PLE dense).	
 engine/device_zero.h	engine/runtime/device_zero.h	runtime	Zero-span check for gen --jobs state.	
 engine/draft_adapt.h	engine/runtime/draft_adapt.h	runtime	Draft block selection.	
@@ -45,6 +46,7 @@ engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine
 engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
+engine/runtime/dflash_lookup_greedy.h	engine/runtime/dflash_lookup_greedy.h	runtime	Greedy DFlash2 and prompt lookup decode loop shared by gen_cli.h and CPU property tests.	New file (tdlk-review M1); tests/dflash_lookup_prop_test.cpp.
 engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row after a stop ID or past the token limit.	
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	

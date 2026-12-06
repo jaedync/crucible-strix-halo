@@ -66,10 +66,20 @@ void LaunchExl3DenseRows(int K, int count, const uint32_t* tiles, const __half* 
                          int front_s, __half* dense) {
   if (K == 8)
     Exl3DenseRowsKernel<8><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+#ifdef QWEN4_MODEL_TARGET
+  else if (K == 7)
+    Exl3DenseRowsKernel<7><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+  else if (K == 4)
+    Exl3DenseRowsKernel<4><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+  else if (K == 3)
+    Exl3DenseRowsKernel<3><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+#endif
   else if (K == 6)
     Exl3DenseRowsKernel<6><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
-  else
+  else if (K == 5)
     Exl3DenseRowsKernel<5><<<dim3(I / 16, count), 256>>>(tiles, svh, blocks, I, O, front_s, dense);
+  else
+    std::abort();
 }
 #endif
 

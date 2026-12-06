@@ -135,14 +135,16 @@
     Mark("start");
     MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
 #ifdef QWEN4_MODEL_TARGET
-    if (m_.native_fp8_bf16) {
+    if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
-      for (int st=0; st<kStreams; ++st)
-        qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,mN_+st*kHidden,kWide,mhp_+st*kHidden,kWide,nullptr,
-                                rows,false,false);
-    } else
-#endif
+    if (m_.mtp.fh.IsBf16())
+      // mN_ and mhp_ store [rows][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 once for all streams.
+      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,mN_,kHidden,mhp_,kHidden,nullptr,kStreams*rows,false,false);
+    if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
+      RunGroup(P.mtp_in,true,true);
+#else
     RunGroup(P.mtp_in,true,true);
+#endif
     MtpFuseKernel<<<dim3(kWide/256,rows),256>>>(mhp_,mep_,H_);
     Mark("mtp_in");
     Block(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
@@ -167,17 +169,24 @@
     }
     Mark("hc_mix");
     const int n=int(scored.size());
+#ifdef QWEN4_MODEL_TARGET
+    // Qwen4 (kHidden=2048): DraftQGemvKernel<2|4, 1|2|4|8> has 0 spills and reads 38 MB vs 101-268 MB full draft head.
+    if (draft_q_ && n <= kDraftQMaxRows) {
+      const Group& head=DraftGroup(n);
+      LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
+      draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
+    } else if (m_.head.IsBf16() && bf16_draft_q_ && n <= kDraftQMaxRows) {
+      bf16_draft_q_->Score(x_,xh_,n,logits_,draft_blocks_,choice_);
+    } else {
+#else
     if (draft_q_ && n == 1) {
       // CRUCIBLE_DRAFT_HEAD=q4|q2: the block head's input transform, then the low-bit head (draft_quant.h). One row
       // only: for 2..8 rows the EXL3 group reads its tiles once for all rows, and the coarse pass spills (draft-cost.md).
       const Group& head=DraftGroup(n);
       LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
       draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
-#ifdef QWEN4_MODEL_TARGET
-    } else if (m_.head.IsBf16() && bf16_draft_q_ && n == 1) {
-      bf16_draft_q_->Score(x_,xh_,1,logits_,draft_blocks_,choice_);
-#endif
     } else {
+#endif
 #ifdef QWEN4_MODEL_TARGET
       if (m_.head.IsBf16())
         qwen4::LaunchBf16DraftLinear(m_.head.bf16,draft_blocks_,draft_head_.O,x_,kHidden,logits_,draft_head_.O,n,

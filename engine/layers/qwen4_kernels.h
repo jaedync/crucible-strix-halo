@@ -7,6 +7,7 @@
 // Designed for zero scratch / zero VGPR spills on gfx1151 (verified with tools/kernel_regs.py).
 #pragma once
 
+#include <cstdlib>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -360,6 +361,80 @@ __global__ void __launch_bounds__(256) Bf16OprojSplit2Chunked8Kernel(const uint1
   }
 }
 
+// Single-pass R=9..16 oproj (4 quarter-chunks of 1024 __halfs = 32 KB LDS -> 1x DRAM pass over W).
+// 1 wave per output row (8 rows/block); per-quarter WaveSum + (q0+q1)+(q2+q3) is bitwise equal to Bf16OprojSplit4Kernel.
+template <bool RESIDUAL>
+__global__ void __launch_bounds__(256) Bf16OprojChunked16Kernel(const uint16_t* __restrict__ W, int O,
+                                                                const __half* __restrict__ x_ptr, int ldx,
+                                                                float* __restrict__ y, int ldy,
+                                                                const float* __restrict__ post, int R) {
+  static_assert(kMixerOutWidth == 4096);
+  __shared__ uint4 xs[16][128];  // 16 rows x 1024 __halfs = 32 KB
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + wave;
+  const bool active = (o < O);
+  const int load_r = threadIdx.x >> 7;   // 0..1
+  const int load_c = threadIdx.x & 127;  // 0..127
+
+  float p01[16], p23[16];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    p01[r] = 0.f;
+    p23[r] = 0.f;
+  }
+
+  for (int c = 0; c < 4; ++c) {
+    const int c_base = c * 1024;
+    for (int r0 = 0; r0 < R; r0 += 2) {
+      const int rr = r0 + load_r;
+      if (rr < R) {
+        const uint4* src = reinterpret_cast<const uint4*>(x_ptr + (size_t)rr * ldx + c_base);
+        xs[rr][load_c] = src[load_c];
+      }
+    }
+    __syncthreads();
+    if (active) {
+      float acc[16];
+#pragma unroll
+      for (int r = 0; r < 16; ++r) acc[r] = 0.f;
+      const uint16_t* w_row = W + (size_t)o * kMixerOutWidth + c_base + lane * 8;
+      const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+      const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+      const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + 512));
+      const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + 768));
+      Bf16AccumStep<16, true, 128>(r0, xs, 0, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r1, xs, 256, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r2, xs, 512, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r3, xs, 768, lane, R, acc);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        if (r < R) {
+          const float qv = WaveSum(acc[r]);
+          if (c == 0) {
+            p01[r] = qv;
+          } else if (c == 1) {
+            p01[r] += qv;
+          } else if (c == 2) {
+            p23[r] = qv;
+          } else if (lane == 0) {
+            const float v = p01[r] + (p23[r] + qv);
+            if constexpr (RESIDUAL) {
+              const float* pr = post + (size_t)r * kStreams;
+#pragma unroll
+              for (int s = 0; s < kStreams; ++s) y[(size_t)r * ldy + s * kHidden + o] += pr[s] * v;
+            } else {
+              y[(size_t)r * ldy + o] = v;
+            }
+          }
+        }
+      }
+    }
+    if (c < 3) __syncthreads();
+  }
+}
+
 // ---- Split-4 BF16 decode GEMV for square O=2048, I=2048 (mtp.fc_embedding / mtp.fc_hidden) ----
 // 4 waves/row (2 rows/block -> 1,024 blocks vs 256 in Bf16GemvKernel), 2 upfront LoadNT(uint4)s,
 // float LDS (8..32 KB for R=1..4) so R=4 (e.g. 4 streams of R=1 fh) completes in 1 DRAM pass!
@@ -537,6 +612,62 @@ __global__ void __launch_bounds__(256) Bf16GemvChunked8Kernel(const uint16_t* __
 
 // ---- Fused multi-output BF16 decode projection (e.g. GDN qkv+z, QSA q+k+v+idx) -----------------
 // Stages x[R][kHidden] once in LDS and projects into N_OUT output matrices in a single launch.
+// Single-pass R=9..16 BF16 GEMV for float x and I % 512 == 0 (512-float chunks -> 32 KB LDS, 1x DRAM pass).
+template <bool RESIDUAL>
+__global__ void __launch_bounds__(256) Bf16GemvChunked16Kernel(const uint16_t* __restrict__ W, int O, int I,
+                                                               const float* __restrict__ x_ptr, int ldx,
+                                                               float* __restrict__ y, int ldy,
+                                                               const float* __restrict__ post, int R) {
+  __shared__ uint4 xs[16][128];  // 16 rows x 512 floats = 32 KB
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + wave;
+  const bool active = (o < O);
+  const int load_r = threadIdx.x >> 7;   // 0..1
+  const int load_c = threadIdx.x & 127;  // 0..127
+
+  float acc[16];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) acc[r] = 0.f;
+
+  for (int k0 = 0; k0 < I; k0 += 512) {
+    for (int r0 = 0; r0 < R; r0 += 2) {
+      const int rr = r0 + load_r;
+      if (rr < R) {
+        const uint4* src = reinterpret_cast<const uint4*>(x_ptr + (size_t)rr * ldx + k0);
+        xs[rr][load_c] = src[load_c];
+      }
+    }
+    __syncthreads();
+    if (active) {
+      const uint16_t* w_row = W + (size_t)o * I + k0 + lane * 8;
+      const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+      const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+      Bf16AccumStep<16, false, 128>(r0, xs, 0, lane, R, acc);
+      Bf16AccumStep<16, false, 128>(r1, xs, 256, lane, R, acc);
+    }
+    __syncthreads();
+  }
+
+  if (!active) return;
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    if (r < R) {
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) {
+        if constexpr (RESIDUAL) {
+          const float* pr = post + (size_t)r * kStreams;
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) y[(size_t)r * ldy + s * kHidden + o] += pr[s] * v;
+        } else {
+          y[(size_t)r * ldy + o] = v;
+        }
+      }
+    }
+  }
+}
+
 template <int N_OUT>
 struct Bf16ProjSpec {
   const uint16_t* W[N_OUT];
@@ -613,6 +744,212 @@ __global__ void __launch_bounds__(256) Bf16FusedProjKernel(Bf16ProjSpec<N_OUT> s
     }
     const float v = WaveSum(acc[r]);
     if (lane == 0) y_out[(size_t)r * ldy + o] = v;
+  }
+}
+
+// Single-pass R=9..16 fused multi-output BF16 decode projection (2 chunks of 1024 __halfs = 32 KB LDS -> 1x DRAM pass).
+template <int N_OUT>
+__global__ void __launch_bounds__(256) Bf16FusedProjChunked16Kernel(Bf16ProjSpec<N_OUT> spec,
+                                                                    const float* __restrict__ x, int ldx, int R) {
+  static_assert(kHidden == 2048);
+  __shared__ uint4 xs[16][128];  // 16 rows x 1024 __halfs = 32 KB
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + wave;
+  const bool active = (g < spec.cumO[N_OUT - 1]);
+  const int load_r = threadIdx.x >> 7;   // 0..1
+  const int load_c = threadIdx.x & 127;  // 0..127
+
+  int idx = N_OUT - 1;
+  int base = 0;
+  if (active) {
+#pragma unroll
+    for (int j = 0; j < N_OUT; ++j) {
+      if (g < spec.cumO[j]) {
+        idx = j;
+        base = (j == 0) ? 0 : spec.cumO[j - 1];
+        break;
+      }
+    }
+  }
+  const int o = g - base;
+  const uint16_t* w_base = active ? (spec.W[idx] + (size_t)o * kHidden + lane * 8) : nullptr;
+
+  float acc[16];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) acc[r] = 0.f;
+
+  for (int c = 0; c < 2; ++c) {
+    const int c_base = c * 1024;
+    for (int r0 = 0; r0 < R; r0 += 2) {
+      const int rr = r0 + load_r;
+      if (rr < R) xs[rr][load_c] = Float8ToHalfU4(x + (size_t)rr * ldx + c_base + load_c * 8);
+    }
+    __syncthreads();
+    if (active) {
+      const uint16_t* w_row = w_base + c_base;
+      const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+      const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+      const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + 512));
+      const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + 768));
+      Bf16AccumStep<16, true, 128>(r0, xs, 0, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r1, xs, 256, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r2, xs, 512, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r3, xs, 768, lane, R, acc);
+    }
+    __syncthreads();
+  }
+
+  if (!active) return;
+  float* y_out = spec.y[idx];
+  const int ldy = spec.O[idx];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    if (r < R) {
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) y_out[(size_t)r * ldy + o] = v;
+    }
+  }
+}
+
+// Single-pass R=9..16 fused 2-output BF16 projection with exact 4-quarter (q0+q1)+(q2+q3) WaveSum order
+// so shared-expert sg+su is bitwise equal to Bf16GateUpSwigluKernel<1..8> while keeping 1x DRAM pass.
+__global__ void __launch_bounds__(256) Bf16FusedProj2Split4Chunked16Kernel(Bf16ProjSpec<2> spec,
+                                                                           const float* __restrict__ x, int ldx,
+                                                                           int R) {
+  static_assert(kHidden == 2048);
+  __shared__ uint4 xs[16][128];  // 16 rows x 1024 __halfs = 32 KB
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + wave;
+  const bool active = (g < spec.cumO[1]);
+  const int load_r = threadIdx.x >> 7;
+  const int load_c = threadIdx.x & 127;
+
+  const int idx = (g < spec.cumO[0]) ? 0 : 1;
+  const int o = g - (idx ? spec.cumO[0] : 0);
+  const uint16_t* w_base = active ? (spec.W[idx] + (size_t)o * kHidden + lane * 8) : nullptr;
+
+  float p01[16];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) p01[r] = 0.f;
+
+  // Chunk 0: quarters 0 (0..511) and 1 (512..1023)
+  for (int r0 = 0; r0 < R; r0 += 2) {
+    const int rr = r0 + load_r;
+    if (rr < R) xs[rr][load_c] = Float8ToHalfU4(x + (size_t)rr * ldx + load_c * 8);
+  }
+  __syncthreads();
+  if (active) {
+    const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_base));
+    const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_base + 256));
+    const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_base + 512));
+    const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_base + 768));
+    float acc[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) acc[r] = 0.f;
+    Bf16AccumStep<16, true, 128>(r0, xs, 0, lane, R, acc);
+    Bf16AccumStep<16, true, 128>(r1, xs, 256, lane, R, acc);
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (r < R) p01[r] = WaveSum(acc[r]);
+      acc[r] = 0.f;
+    }
+    Bf16AccumStep<16, true, 128>(r2, xs, 512, lane, R, acc);
+    Bf16AccumStep<16, true, 128>(r3, xs, 768, lane, R, acc);
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (r < R) p01[r] += WaveSum(acc[r]);
+    }
+  }
+  __syncthreads();
+
+  // Chunk 1: quarters 2 (1024..1535) and 3 (1536..2047)
+  for (int r0 = 0; r0 < R; r0 += 2) {
+    const int rr = r0 + load_r;
+    if (rr < R) xs[rr][load_c] = Float8ToHalfU4(x + (size_t)rr * ldx + 1024 + load_c * 8);
+  }
+  __syncthreads();
+  if (!active) return;
+  const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_base + 1024));
+  const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_base + 1280));
+  const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_base + 1536));
+  const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_base + 1792));
+  float acc[16], p2[16];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    acc[r] = 0.f;
+    p2[r] = 0.f;
+  }
+  Bf16AccumStep<16, true, 128>(r0, xs, 0, lane, R, acc);
+  Bf16AccumStep<16, true, 128>(r1, xs, 256, lane, R, acc);
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    if (r < R) p2[r] = WaveSum(acc[r]);
+    acc[r] = 0.f;
+  }
+  Bf16AccumStep<16, true, 128>(r2, xs, 512, lane, R, acc);
+  Bf16AccumStep<16, true, 128>(r3, xs, 768, lane, R, acc);
+  float* y_out = spec.y[idx];
+  const int ldy = spec.O[idx];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    if (r < R) {
+      const float q3 = WaveSum(acc[r]);
+      if (lane == 0) y_out[(size_t)r * ldy + o] = p01[r] + (p2[r] + q3);
+    }
+  }
+}
+
+// Single-pass R=9..16 BF16 lm_head GEMV (2 chunks of 1024 __halfs = 32 KB LDS -> 1x read of 1.0 GB lm_head).
+__global__ void __launch_bounds__(256) Bf16HeadChunked16Kernel(const uint16_t* __restrict__ W, int O,
+                                                               const float* __restrict__ x, int ldx,
+                                                               float* __restrict__ y, int ldy, int R) {
+  static_assert(kHidden == 2048);
+  __shared__ uint4 xs[16][128];
+
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + wave;
+  const bool active = (o < O);
+  const int load_r = threadIdx.x >> 7;
+  const int load_c = threadIdx.x & 127;
+  const uint16_t* w_base = active ? (W + (size_t)o * kHidden + lane * 8) : nullptr;
+
+  float acc[16];
+#pragma unroll
+  for (int r = 0; r < 16; ++r) acc[r] = 0.f;
+
+  for (int c = 0; c < 2; ++c) {
+    const int c_base = c * 1024;
+    for (int r0 = 0; r0 < R; r0 += 2) {
+      const int rr = r0 + load_r;
+      if (rr < R) xs[rr][load_c] = Float8ToHalfU4(x + (size_t)rr * ldx + c_base + load_c * 8);
+    }
+    __syncthreads();
+    if (active) {
+      const uint16_t* w_row = w_base + c_base;
+      const uint4 r0 = LoadNT(reinterpret_cast<const uint4*>(w_row));
+      const uint4 r1 = LoadNT(reinterpret_cast<const uint4*>(w_row + 256));
+      const uint4 r2 = LoadNT(reinterpret_cast<const uint4*>(w_row + 512));
+      const uint4 r3 = LoadNT(reinterpret_cast<const uint4*>(w_row + 768));
+      Bf16AccumStep<16, true, 128>(r0, xs, 0, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r1, xs, 256, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r2, xs, 512, lane, R, acc);
+      Bf16AccumStep<16, true, 128>(r3, xs, 768, lane, R, acc);
+    }
+    __syncthreads();
+  }
+
+  if (!active) return;
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    if (r < R) {
+      const float v = WaveSum(acc[r]);
+      if (lane == 0) y[(size_t)r * ldy + o] = v;
+    }
   }
 }
 
@@ -903,11 +1240,145 @@ __global__ void __launch_bounds__(256) Bf16PrefillGemmKernel(const uint16_t* __r
   }
 }
 
-// Host launcher for BF16 dense linear (decode GEMV for R <= 16, native BF16 WMMA GEMM for R > 16).
+// High-intensity BF16 prefill WMMA GEMM: BM=64, BN=128, BK=32, 8 waves (256 threads).
+// 2 M-waves (32 rows = 2 M-tiles) x 4 N-waves (32 cols = 2 N-tiles) = 4 WMMA tiles/wave (8 WMMAs per BK=32).
+// M-major grid (blockIdx.x = M, blockIdx.y = N) keeps each 128-col W strip hot in L2 across all M-blocks.
+// Uses cached W loads (no LoadNT), register-prefetched next-K loads, 15.36 KB LDS, ~107-123 VGPRs (high occupancy).
+template <bool HALF_X, bool RESIDUAL>
+__global__ void __launch_bounds__(256) Bf16PrefillGemm128Kernel(const uint16_t* __restrict__ W, int O, int I,
+                                                                const void* __restrict__ x_ptr, int ldx,
+                                                                float* __restrict__ y, int ldy,
+                                                                const float* __restrict__ post, int R) {
+  constexpr int BM = 64, BN = 128, BK = 32, PAD = 8;
+  __shared__ uint16_t As[BM][BK + PAD];
+  __shared__ uint16_t Bs[BN][BK + PAD];
+
+  const int t = threadIdx.x;
+  const int wave = t >> 5;
+  const int lane = t & 31;
+  const int wm = wave >> 2;  // 0..1 (32 rows = 2 M-tiles)
+  const int wn = wave & 3;   // 0..3 (32 cols = 2 N-tiles)
+  // M-major block order: consecutive blocks share the exact same 128-col W strip in L2 cache.
+  const int m0 = blockIdx.x * BM;
+  const int n0 = blockIdx.y * BN;
+
+  const int lr0 = t >> 2;       // 0..63
+  const int lr1 = lr0 + 64;     // 64..127
+  const int lc = (t & 3) * 8;   // 0, 8, 16, 24
+
+  auto load_a8 = [&](int row, int k0) -> uint4 {
+    if (m0 + row >= R) return uint4{0, 0, 0, 0};
+    uint16_t tmp[8];
+    if constexpr (HALF_X) {
+      const __half* xr = static_cast<const __half*>(x_ptr) + (size_t)(m0 + row) * ldx + k0 + lc;
+      const uint4 x4 = *reinterpret_cast<const uint4*>(xr);
+      const __half* xh = reinterpret_cast<const __half*>(&x4);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) tmp[i] = F32ToBf16(__half2float(xh[i]));
+    } else {
+      const float* xr = static_cast<const float*>(x_ptr) + (size_t)(m0 + row) * ldx + k0 + lc;
+      const float4 xa = *reinterpret_cast<const float4*>(xr);
+      const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
+      tmp[0] = F32ToBf16(xa.x);
+      tmp[1] = F32ToBf16(xa.y);
+      tmp[2] = F32ToBf16(xa.z);
+      tmp[3] = F32ToBf16(xa.w);
+      tmp[4] = F32ToBf16(xb.x);
+      tmp[5] = F32ToBf16(xb.y);
+      tmp[6] = F32ToBf16(xb.z);
+      tmp[7] = F32ToBf16(xb.w);
+    }
+    uint4 out;
+    __builtin_memcpy(&out, tmp, sizeof(out));
+    return out;
+  };
+  auto load_b8 = [&](int row, int k0) -> uint4 {
+    // Cached load: all M-blocks along blockIdx.x reuse this exact 128-col W strip from L2.
+    if (n0 + row < O) return *reinterpret_cast<const uint4*>(W + (size_t)(n0 + row) * I + k0 + lc);
+    return uint4{0, 0, 0, 0};
+  };
+
+  uint4 a_reg = load_a8(lr0, 0);
+  uint4 b0_reg = load_b8(lr0, 0);
+  uint4 b1_reg = load_b8(lr1, 0);
+  *reinterpret_cast<uint4*>(&As[lr0][lc]) = a_reg;
+  *reinterpret_cast<uint4*>(&Bs[lr0][lc]) = b0_reg;
+  *reinterpret_cast<uint4*>(&Bs[lr1][lc]) = b1_reg;
+  __syncthreads();
+
+  F8 c00 = {}, c01 = {}, c10 = {}, c11 = {};
+  const int row_l = lane & 15;
+  for (int k0 = 0; k0 < I; k0 += BK) {
+    const bool has_next = (k0 + BK < I);
+    if (has_next) {
+      a_reg = load_a8(lr0, k0 + BK);
+      b0_reg = load_b8(lr0, k0 + BK);
+      b1_reg = load_b8(lr1, k0 + BK);
+    }
+#pragma unroll
+    for (int ks = 0; ks < BK; ks += 16) {
+      const BF16x16 af0 = *reinterpret_cast<const BF16x16*>(&As[(wm * 2 + 0) * 16 + row_l][ks]);
+      const BF16x16 af1 = *reinterpret_cast<const BF16x16*>(&As[(wm * 2 + 1) * 16 + row_l][ks]);
+      const BF16x16 bf0 = *reinterpret_cast<const BF16x16*>(&Bs[(wn * 2 + 0) * 16 + row_l][ks]);
+      c00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af0, bf0, c00);
+      c10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af1, bf0, c10);
+      const BF16x16 bf1 = *reinterpret_cast<const BF16x16*>(&Bs[(wn * 2 + 1) * 16 + row_l][ks]);
+      c01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af0, bf1, c01);
+      c11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af1, bf1, c11);
+    }
+    if (has_next) {
+      __syncthreads();
+      *reinterpret_cast<uint4*>(&As[lr0][lc]) = a_reg;
+      *reinterpret_cast<uint4*>(&Bs[lr0][lc]) = b0_reg;
+      *reinterpret_cast<uint4*>(&Bs[lr1][lc]) = b1_reg;
+      __syncthreads();
+    }
+  }
+
+  const int col0 = n0 + (wn * 2 + 0) * 16 + row_l;
+  const int col1 = n0 + (wn * 2 + 1) * 16 + row_l;
+  auto store_tile = [&](int mi, const F8& v0, const F8& v1) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int r = m0 + (wm * 2 + mi) * 16 + prefill::FragmentRow(z);
+      if (r >= R) continue;
+      if constexpr (RESIDUAL) {
+        const float* pr = post + (size_t)r * kStreams;
+        if (col0 < O) {
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) y[(size_t)r * ldy + s * kHidden + col0] += pr[s] * v0[z];
+        }
+        if (col1 < O) {
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) y[(size_t)r * ldy + s * kHidden + col1] += pr[s] * v1[z];
+        }
+      } else {
+        if (col0 < O) y[(size_t)r * ldy + col0] = v0[z];
+        if (col1 < O) y[(size_t)r * ldy + col1] = v1[z];
+      }
+    }
+  };
+  store_tile(0, c00, c01);
+  store_tile(1, c10, c11);
+}
+
+// Host launcher for BF16 dense linear (100% coalesced GEMV for R <= 16, 64x64 / 64x128 WMMA for R > 16).
+inline constexpr bool Bf16SquareShouldUseFp16R8(int O, int I, int R, bool half_x, bool residual,
+                                                bool allow_square_fp16_r8) {
+  return allow_square_fp16_r8 && !half_x && !residual && O == kHidden && I == kHidden && R == 8;
+}
+
 inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr, int ldx,
                              float* y, int ldy, const float* post, int R, bool half_x, bool residual,
-                             hipStream_t stream = nullptr) {
+                             hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false) {
   if (R <= 0) return;
+  if (!residual && R >= 64 && I > 0 && (I % 32) == 0) {
+    // M-major grid: blockIdx.x = M-tile, blockIdx.y = N-tile (keeps 128-col W strip hot in L2).
+    const dim3 grid((R + 63) / 64, (O + 127) / 128);
+    if (half_x) Bf16PrefillGemm128Kernel<true, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
+    else Bf16PrefillGemm128Kernel<false, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
+    return;
+  }
   if (R > 16) {
     const dim3 grid((O + 63) / 64, (R + 63) / 64);
     if (half_x) {
@@ -920,6 +1391,13 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     return;
   }
   if (half_x && I == kMixerOutWidth && O <= 4096) {
+    if (R > 8) {
+      const int blocks16 = (O + 7) / 8;
+      const __half* xr = static_cast<const __half*>(x_ptr);
+      if (residual) Bf16OprojChunked16Kernel<true><<<blocks16, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, post, R);
+      else Bf16OprojChunked16Kernel<false><<<blocks16, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, nullptr, R);
+      return;
+    }
     for (int r0 = 0; r0 < R; r0 += 8) {
       const int n = (R - r0 < 8) ? (R - r0) : 8;
       const __half* xr = static_cast<const __half*>(x_ptr) + (size_t)r0 * ldx;
@@ -944,14 +1422,20 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     return;
   }
   // Square O=2048, I=2048 (mtp.fc_embedding / mtp.fc_hidden / DFlash2 q_proj, o_proj): Split-4 -> 1,024 blocks.
+  // Default: chunk by 4 rows with float LDS staging (Bf16SquareSplit4Kernel<1..4>) so plain float inputs such as
+  // MtpPrepKernel's RMSNorm output mN_ stay bitwise row-invariant across R=1..16 (MtpSpans rows=1..4).
+  // Opt-in (allow_square_fp16_r8): fixed R=8 callers (DFlash2 q_proj / o_proj) keep the single-pass v0.42.9 kernel.
   if (!half_x && !residual && O == kHidden && I == kHidden && R <= 16) {
     const int qblocks = (O + 1) / 2;
-    for (int r0 = 0; r0 < R; r0 += 8) {
-      const int n = (R - r0 < 8) ? (R - r0) : 8;
+    if (Bf16SquareShouldUseFp16R8(O, I, R, half_x, residual, allow_square_fp16_r8)) {
+      Bf16SquareSplit4R8Kernel<<<qblocks, 256, 0, stream>>>(W, O, static_cast<const float*>(x_ptr), ldx, y, ldy, 8);
+      return;
+    }
+    for (int r0 = 0; r0 < R; r0 += 4) {
+      const int n = (R - r0 < 4) ? (R - r0) : 4;
       const float* xr = static_cast<const float*>(x_ptr) + (size_t)r0 * ldx;
       float* yr = y + (size_t)r0 * ldy;
-      if (n > 4) Bf16SquareSplit4R8Kernel<<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-      else if (n == 1) Bf16SquareSplit4Kernel<1><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
+      if (n == 1) Bf16SquareSplit4Kernel<1><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
       else if (n == 2) Bf16SquareSplit4Kernel<2><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
       else if (n == 3) Bf16SquareSplit4Kernel<3><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
       else Bf16SquareSplit4Kernel<4><<<qblocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
@@ -959,18 +1443,21 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     return;
   }
   const int blocks = (O + 7) / 8;
-  // lm_head reads RoundH-quantized x_ from HC mixer: use exact __half LDS staging (4..32 KB for R=1..8).
+  // lm_head reads RoundH-quantized x_ from HC mixer: use exact __half LDS staging (1x DRAM pass for R=1..16).
   if (!half_x && !residual && O == kVocab && I == kHidden) {
-    for (int r0 = 0; r0 < R; r0 += 8) {
-      const int n = (R - r0 < 8) ? (R - r0) : 8;
-      const float* xr = static_cast<const float*>(x_ptr) + (size_t)r0 * ldx;
-      float* yr = y + (size_t)r0 * ldy;
-      if (n == 1) Bf16HeadGemvKernel<1><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-      else if (n == 2) Bf16HeadGemvKernel<2><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-      else if (n == 3) Bf16HeadGemvKernel<3><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-      else if (n == 4) Bf16HeadGemvKernel<4><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-      else Bf16HeadGemvKernel<8><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    }
+    const float* xr = static_cast<const float*>(x_ptr);
+    if (R > 8) Bf16HeadChunked16Kernel<<<blocks, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, R);
+    else if (R == 1) Bf16HeadGemvKernel<1><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, R);
+    else if (R == 2) Bf16HeadGemvKernel<2><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, R);
+    else if (R == 3) Bf16HeadGemvKernel<3><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, R);
+    else if (R == 4) Bf16HeadGemvKernel<4><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, R);
+    else Bf16HeadGemvKernel<8><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, y, ldy, R);
+    return;
+  }
+  if (!half_x && (I % 512) == 0 && R > 8) {
+    const float* xr = static_cast<const float*>(x_ptr);
+    if (residual) Bf16GemvChunked16Kernel<true><<<blocks, 256, 0, stream>>>(W, O, I, xr, ldx, y, ldy, post, R);
+    else Bf16GemvChunked16Kernel<false><<<blocks, 256, 0, stream>>>(W, O, I, xr, ldx, y, ldy, nullptr, R);
     return;
   }
   if (!half_x && (I % 1024) == 0 && R > 4) {
@@ -1017,7 +1504,7 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
   }
 }
 
-// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z). Falls back to WMMA for R > 16.
+// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z, or shared sg + su). 1x DRAM pass for R=1..16.
 inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
                                  const uint16_t* W1, int O1, float* y1,
                                  const float* x, int ldx, int R, hipStream_t stream = nullptr) {
@@ -1029,19 +1516,31 @@ inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
   }
   const int total_o = O0 + O1;
   const int blocks = (total_o + 7) / 8;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    Bf16ProjSpec<2> spec{{W0, W1}, {y0 + (size_t)r0 * O0, y1 + (size_t)r0 * O1}, {O0, O1}, {O0, total_o}};
-    const float* xr = x + (size_t)r0 * ldx;
-    if (n > 4) Bf16FusedProjKernel<8, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else if (n == 1) Bf16FusedProjKernel<1, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else if (n == 2) Bf16FusedProjKernel<2, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else if (n == 3) Bf16FusedProjKernel<3, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else Bf16FusedProjKernel<4, 2><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+  Bf16ProjSpec<2> spec{{W0, W1}, {y0, y1}, {O0, O1}, {O0, total_o}};
+  if (R > 8) {
+    Bf16FusedProjChunked16Kernel<2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+    return;
   }
+  if (R > 4) Bf16FusedProjKernel<8, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else if (R == 1) Bf16FusedProjKernel<1, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else if (R == 2) Bf16FusedProjKernel<2, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else if (R == 3) Bf16FusedProjKernel<3, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else Bf16FusedProjKernel<4, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
 }
 
-// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx). Falls back to WMMA for R > 16.
+// Host launcher for 2-output fused BF16 decode projection with exact 4-quarter sum order (shared sg + su, R=9..16).
+inline void LaunchBf16FusedProj2Split4(const uint16_t* W0, int O0, float* y0,
+                                       const uint16_t* W1, int O1, float* y1,
+                                       const float* x, int ldx, int R, hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  if (R > 16) std::abort();
+  const int total_o = O0 + O1;
+  const int blocks = (total_o + 7) / 8;
+  Bf16ProjSpec<2> spec{{W0, W1}, {y0, y1}, {O0, O1}, {O0, total_o}};
+  Bf16FusedProj2Split4Chunked16Kernel<<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+}
+
+// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx). 1x DRAM pass for R=1..16.
 inline void LaunchBf16FusedProj4(const uint16_t* W0, int O0, float* y0,
                                  const uint16_t* W1, int O1, float* y1,
                                  const uint16_t* W2, int O2, float* y2,
@@ -1057,20 +1556,16 @@ inline void LaunchBf16FusedProj4(const uint16_t* W0, int O0, float* y0,
   }
   const int c0 = O0, c1 = c0 + O1, c2 = c1 + O2, total_o = c2 + O3;
   const int blocks = (total_o + 7) / 8;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    Bf16ProjSpec<4> spec{
-        {W0, W1, W2, W3},
-        {y0 + (size_t)r0 * O0, y1 + (size_t)r0 * O1, y2 + (size_t)r0 * O2, y3 + (size_t)r0 * O3},
-        {O0, O1, O2, O3},
-        {c0, c1, c2, total_o}};
-    const float* xr = x + (size_t)r0 * ldx;
-    if (n > 4) Bf16FusedProjKernel<8, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else if (n == 1) Bf16FusedProjKernel<1, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else if (n == 2) Bf16FusedProjKernel<2, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else if (n == 3) Bf16FusedProjKernel<3, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
-    else Bf16FusedProjKernel<4, 4><<<blocks, 256, 0, stream>>>(spec, xr, ldx, n);
+  Bf16ProjSpec<4> spec{{W0, W1, W2, W3}, {y0, y1, y2, y3}, {O0, O1, O2, O3}, {c0, c1, c2, total_o}};
+  if (R > 8) {
+    Bf16FusedProjChunked16Kernel<4><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+    return;
   }
+  if (R > 4) Bf16FusedProjKernel<8, 4><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else if (R == 1) Bf16FusedProjKernel<1, 4><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else if (R == 2) Bf16FusedProjKernel<2, 4><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else if (R == 3) Bf16FusedProjKernel<3, 4><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  else Bf16FusedProjKernel<4, 4><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
 }
 
 // Host launcher for fused BF16 shared-expert Gate + Up + SwiGLU (512 blocks = 1 row/block).
@@ -1698,9 +2193,9 @@ inline void LaunchFp8MoeDecode(const Fp8ExpertPtrs* experts, const int* u_exp, c
   }
 }
 
-// Elementwise SwiGLU for BF16 shared expert: mid[i] = Silu(g[i]) * u[i].
-__global__ void __launch_bounds__(256) SwigluKernel(const float* __restrict__ g, const float* __restrict__ u,
-                                                    float* __restrict__ mid, size_t n) {
+// Elementwise SwiGLU for BF16 shared expert: mid[i] = Silu(g[i]) * u[i]. Supports in-place mid == g.
+__global__ void __launch_bounds__(256) SwigluKernel(const float* g, const float* __restrict__ u,
+                                                    float* mid, size_t n) {
   const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
   if (i < n) mid[i] = Silu(g[i]) * u[i];
 }
@@ -1737,11 +2232,12 @@ __global__ void __launch_bounds__(256) Fp8MoeCombineKernel(const float* __restri
 struct Fp8PrefillTile {
   int expert;
   int start;  // offset in sorted pairs/row_ids
-  int count;  // 1..16
+  int count;  // 1..64
   int n0;     // output column block start (multiple of 64)
 };
 
-// Plans 16-row x 64-col tiles for both GateUp (N=kMoeInter) and Down (N=kHidden).
+// Plans 64-row x 64-col tiles for both GateUp (N=kMoeInter) and Down (N=kHidden) -> 4x FP8 weight reuse vs 16-row.
+// Emits tiles with N-block outer, M-chunk inner so adjacent workgroups reuse the same expert weights in L2 cache.
 __global__ void __launch_bounds__(256) Fp8MoePrefillPlanKernel(const int* __restrict__ offsets,
                                                                Fp8PrefillTile* __restrict__ gu_tiles,
                                                                Fp8PrefillTile* __restrict__ dn_tiles,
@@ -1752,178 +2248,251 @@ __global__ void __launch_bounds__(256) Fp8MoePrefillPlanKernel(const int* __rest
   constexpr int kDnCols = (kHidden + 63) / 64;
   for (int e = 0; e < kExperts; ++e) {
     const int s0 = offsets[e], s1 = offsets[e + 1];
-    for (int s = s0; s < s1; s += 16) {
-      const int c = (s1 - s < 16) ? (s1 - s) : 16;
-      for (int nb = 0; nb < kGuCols; ++nb) gu_tiles[ng++] = {e, s, c, nb * 64};
-      for (int nb = 0; nb < kDnCols; ++nb) dn_tiles[nd++] = {e, s, c, nb * 64};
+    if (s0 >= s1) continue;
+    for (int nb = 0; nb < kGuCols; ++nb) {
+      for (int s = s0; s < s1; s += 64) {
+        const int c = (s1 - s < 64) ? (s1 - s) : 64;
+        gu_tiles[ng++] = {e, s, c, nb * 64};
+      }
+    }
+    for (int nb = 0; nb < kDnCols; ++nb) {
+      for (int s = s0; s < s1; s += 64) {
+        const int c = (s1 - s < 64) ? (s1 - s) : 64;
+        dn_tiles[nd++] = {e, s, c, nb * 64};
+      }
     }
   }
   counts[0] = ng;
   counts[1] = nd;
 }
 
-// Unpack 16 consecutive FP8 bytes into a BF16 WMMA fragment.
-// Every finite E4M3FN value has <= 3 mantissa bits, so bits [15:0] of its IEEE FP32 encoding are 0
-// and shifting right by 16 produces an exact BF16 code with full FP32 exponent range (no FP16 overflow).
-__device__ __forceinline__ BF16x16 LoadFp8AsBf16x16(const uint8_t* p) {
-  const uint4 q = *reinterpret_cast<const uint4*>(p);
-  const uint32_t u[4] = {q.x, q.y, q.z, q.w};
-  BF16x16 h;
-#pragma unroll
-  for (int g = 0; g < 4; ++g) {
-    h[4 * g + 0] = static_cast<short>(F32ToBits(E4m3FnFiniteToF32(uint8_t(u[g]))) >> 16);
-    h[4 * g + 1] = static_cast<short>(F32ToBits(E4m3FnFiniteToF32(uint8_t(u[g] >> 8))) >> 16);
-    h[4 * g + 2] = static_cast<short>(F32ToBits(E4m3FnFiniteToF32(uint8_t(u[g] >> 16))) >> 16);
-    h[4 * g + 3] = static_cast<short>(F32ToBits(E4m3FnFiniteToF32(uint8_t(u[g] >> 24))) >> 16);
-  }
-  return h;
+// Branchless bit-exact E4M3FN byte -> BF16 (matches F32ToBits(E4m3FnFiniteToF32(c)) >> 16 for all 256 codes).
+__device__ __forceinline__ uint16_t E4m3FnFiniteToBf16(uint8_t c) {
+  const uint32_t s = uint32_t(c & 0x80u) << 8;
+  const uint32_t em = c & 0x7fu;
+  const uint16_t norm = static_cast<uint16_t>(s | ((em + 0x3c0u) << 4));
+  const uint16_t sub = static_cast<uint16_t>(s | (F32ToBits(static_cast<float>(em) * 0.001953125f) >> 16));
+  return em < 8u ? sub : norm;
+}
+
+// Unpack 8 consecutive cached FP8 bytes into 8 BF16s (one uint4 for bank-conflict-free LDS staging).
+__device__ __forceinline__ uint4 LoadFp8x8AsBf16U4(const uint8_t* p) {
+  const uint2 q = *reinterpret_cast<const uint2*>(p);
+  uint16_t h[8];
+  h[0] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.x));
+  h[1] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.x >> 8));
+  h[2] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.x >> 16));
+  h[3] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.x >> 24));
+  h[4] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.y));
+  h[5] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.y >> 8));
+  h[6] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.y >> 16));
+  h[7] = E4m3FnFiniteToBf16(static_cast<uint8_t>(q.y >> 24));
+  uint4 out;
+  __builtin_memcpy(&out, h, sizeof(out));
+  return out;
 }
 
 // Prefill routed MoE Gate + Up + SiLU using native gfx1151 BF16 WMMA over 128-element FP8 scale blocks.
-// 4 waves (128 threads) per block: wave w owns output cols [n0 + 16*w, n0 + 16*w + 16).
-// Since 64 divides 128, every row in the wave shares a single scalar scale_inv[n0/128, kb].
-__global__ void __launch_bounds__(128) Fp8MoePrefillGateUpKernel(const Fp8ExpertPtrs* __restrict__ experts,
+// BM=64, BN=64, BK=32, 8 waves (256 threads): 4 M-waves (16 rows each) x 2 N-waves (32 cols = 2 N-tiles).
+// All 256 threads cooperatively unpack each 64x32 FP8 block ONCE with cached loads into LDS (15.36 KB total),
+// eliminating 4x duplicate weight loads, LoadNT cache bypass, and LUT bank conflicts.
+__global__ void __launch_bounds__(256) Fp8MoePrefillGateUpKernel(const Fp8ExpertPtrs* __restrict__ experts,
                                                                  const Fp8PrefillTile* __restrict__ tiles,
                                                                  const int* __restrict__ tile_count,
                                                                  const int* __restrict__ row_ids,
                                                                  const float* __restrict__ x,
                                                                  float* __restrict__ mid) {
-  __shared__ uint16_t As[16][128 + 8];
+  constexpr int BM = 64, BN = 64, BK = 32, PAD = 8;
+  static_assert(kHidden % 128 == 0 && kMoeInter % 128 == 0);
+  __shared__ uint16_t As[BM][BK + PAD];
+  __shared__ uint16_t Bg[BN][BK + PAD];
+  __shared__ uint16_t Bu[BN][BK + PAD];
+
   const int t = threadIdx.x;
   const int wave = t >> 5;
   const int lane = t & 31;
+  const int wm = wave >> 1;   // 0..3 (16 rows each)
+  const int wn = wave & 1;    // 0..1 (32 cols = 2 N-tiles)
   const int row_l = lane & 15;
+  const int lr = t >> 2;          // 0..63
+  const int lc = (t & 3) * 8;     // 0, 8, 16, 24
   const int total = tile_count[0];
 
   for (int tid = blockIdx.x; tid < total; tid += gridDim.x) {
     const Fp8PrefillTile tile = tiles[tid];
     const Fp8ExpertPtrs ep = experts[tile.expert];
-    const int n_col = tile.n0 + wave * 16 + row_l;
     const int sb = tile.n0 / kFp8Block;
     const int k_blocks = Fp8Grid(kHidden);
-    const bool valid_col = n_col < kMoeInter;
-    const uint8_t* wg = valid_col ? (ep.w[0] + (size_t)n_col * kHidden) : nullptr;
-    const uint8_t* wu = valid_col ? (ep.w[1] + (size_t)n_col * kHidden) : nullptr;
+    const int col0 = tile.n0 + (wn * 2 + 0) * 16 + row_l;
+    const int col1 = tile.n0 + (wn * 2 + 1) * 16 + row_l;
+    const bool active_m = (wm * 16 < tile.count);
+    const bool valid_b = (tile.n0 + lr < kMoeInter);
+    const uint8_t* wg_row = valid_b ? (ep.w[0] + (size_t)(tile.n0 + lr) * kHidden) : nullptr;
+    const uint8_t* wu_row = valid_b ? (ep.w[1] + (size_t)(tile.n0 + lr) * kHidden) : nullptr;
     const float* sg_row = ep.scale[0] + (size_t)sb * k_blocks;
     const float* su_row = ep.scale[1] + (size_t)sb * k_blocks;
+    const int src_row = (lr < tile.count) ? row_ids[tile.start + lr] : -1;
 
-    F8 ag = {}, au = {};
+    F8 ag0 = {}, ag1 = {}, au0 = {}, au1 = {};
     for (int kb = 0; kb < k_blocks; ++kb) {
-      const int k0 = kb * 128;
-      for (int idx = t; idx < 16 * 32; idx += 128) {
-        const int mr = idx >> 5;
-        const int mc = (idx & 31) * 4;
-        if (mr < tile.count) {
-          const int r = row_ids[tile.start + mr];
-          const float4 xv = *reinterpret_cast<const float4*>(x + (size_t)r * kHidden + k0 + mc);
-          As[mr][mc + 0] = F32ToBf16(xv.x);
-          As[mr][mc + 1] = F32ToBf16(xv.y);
-          As[mr][mc + 2] = F32ToBf16(xv.z);
-          As[mr][mc + 3] = F32ToBf16(xv.w);
+      F8 bg0 = {}, bg1 = {}, bu0 = {}, bu1 = {};
+      const int k_base = kb * 128;
+#pragma unroll 1
+      for (int k_sub = 0; k_sub < 128; k_sub += BK) {
+        const int k_off = k_base + k_sub + lc;
+        if (src_row >= 0) {
+          const float* xr = x + (size_t)src_row * kHidden + k_off;
+          const float4 xa = *reinterpret_cast<const float4*>(xr);
+          const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
+          uint16_t tmp[8] = {F32ToBf16(xa.x), F32ToBf16(xa.y), F32ToBf16(xa.z), F32ToBf16(xa.w),
+                             F32ToBf16(xb.x), F32ToBf16(xb.y), F32ToBf16(xb.z), F32ToBf16(xb.w)};
+          uint4 a4;
+          __builtin_memcpy(&a4, tmp, sizeof(a4));
+          *reinterpret_cast<uint4*>(&As[lr][lc]) = a4;
         } else {
-          As[mr][mc + 0] = 0;
-          As[mr][mc + 1] = 0;
-          As[mr][mc + 2] = 0;
-          As[mr][mc + 3] = 0;
+          *reinterpret_cast<uint4*>(&As[lr][lc]) = uint4{0, 0, 0, 0};
         }
-      }
-      __syncthreads();
+        if (valid_b) {
+          *reinterpret_cast<uint4*>(&Bg[lr][lc]) = LoadFp8x8AsBf16U4(wg_row + k_off);
+          *reinterpret_cast<uint4*>(&Bu[lr][lc]) = LoadFp8x8AsBf16U4(wu_row + k_off);
+        } else {
+          *reinterpret_cast<uint4*>(&Bg[lr][lc]) = uint4{0, 0, 0, 0};
+          *reinterpret_cast<uint4*>(&Bu[lr][lc]) = uint4{0, 0, 0, 0};
+        }
+        __syncthreads();
 
-      F8 bg = {}, bu = {};
-      if (valid_col) {
+        if (active_m) {
 #pragma unroll
-        for (int ks = 0; ks < 128; ks += 16) {
-          const BF16x16 a_frag = *reinterpret_cast<const BF16x16*>(&As[row_l][ks]);
-          const BF16x16 g_frag = LoadFp8AsBf16x16(wg + k0 + ks);
-          const BF16x16 u_frag = LoadFp8AsBf16x16(wu + k0 + ks);
-          bg = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag, g_frag, bg);
-          bu = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag, u_frag, bu);
+          for (int ks = 0; ks < BK; ks += 16) {
+            const BF16x16 af = *reinterpret_cast<const BF16x16*>(&As[wm * 16 + row_l][ks]);
+            const BF16x16 g0 = *reinterpret_cast<const BF16x16*>(&Bg[(wn * 2 + 0) * 16 + row_l][ks]);
+            const BF16x16 g1 = *reinterpret_cast<const BF16x16*>(&Bg[(wn * 2 + 1) * 16 + row_l][ks]);
+            bg0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, g0, bg0);
+            bg1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, g1, bg1);
+            const BF16x16 u0 = *reinterpret_cast<const BF16x16*>(&Bu[(wn * 2 + 0) * 16 + row_l][ks]);
+            const BF16x16 u1 = *reinterpret_cast<const BF16x16*>(&Bu[(wn * 2 + 1) * 16 + row_l][ks]);
+            bu0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, u0, bu0);
+            bu1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, u1, bu1);
+          }
         }
+        __syncthreads();
+      }
+      if (active_m) {
         const float sg = sg_row[kb];
         const float su = su_row[kb];
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
-          ag[z] = fmaf(bg[z], sg, ag[z]);
-          au[z] = fmaf(bu[z], su, au[z]);
+          ag0[z] = fmaf(bg0[z], sg, ag0[z]);
+          ag1[z] = fmaf(bg1[z], sg, ag1[z]);
+          au0[z] = fmaf(bu0[z], su, au0[z]);
+          au1[z] = fmaf(bu1[z], su, au1[z]);
         }
       }
-      __syncthreads();
     }
 
-    if (valid_col) {
+    if (active_m) {
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
-        const int mr = prefill::FragmentRow(z);
-        if (mr < tile.count) mid[(size_t)(tile.start + mr) * kMoeInter + n_col] = Silu(ag[z]) * au[z];
+        const int mr = wm * 16 + prefill::FragmentRow(z);
+        if (mr < tile.count) {
+          if (col0 < kMoeInter) mid[(size_t)(tile.start + mr) * kMoeInter + col0] = Silu(ag0[z]) * au0[z];
+          if (col1 < kMoeInter) mid[(size_t)(tile.start + mr) * kMoeInter + col1] = Silu(ag1[z]) * au1[z];
+        }
       }
     }
   }
 }
 
 // Prefill routed MoE Down using native gfx1151 BF16 WMMA over 128-element FP8 scale blocks.
-__global__ void __launch_bounds__(128) Fp8MoePrefillDownKernel(const Fp8ExpertPtrs* __restrict__ experts,
+// BM=64, BN=64, BK=32, 8 waves (256 threads): 4 M-waves x 2 N-waves, 10.24 KB LDS, cached FP8 loads.
+__global__ void __launch_bounds__(256) Fp8MoePrefillDownKernel(const Fp8ExpertPtrs* __restrict__ experts,
                                                                const Fp8PrefillTile* __restrict__ tiles,
                                                                const int* __restrict__ tile_count,
                                                                const float* __restrict__ mid,
                                                                float* __restrict__ dn) {
-  __shared__ uint16_t As[16][128 + 8];
+  constexpr int BM = 64, BN = 64, BK = 32, PAD = 8;
+  static_assert(kHidden % 128 == 0 && kMoeInter % 128 == 0);
+  __shared__ uint16_t As[BM][BK + PAD];
+  __shared__ uint16_t Bd[BN][BK + PAD];
+
   const int t = threadIdx.x;
   const int wave = t >> 5;
   const int lane = t & 31;
+  const int wm = wave >> 1;   // 0..3 (16 rows each)
+  const int wn = wave & 1;    // 0..1 (32 cols = 2 N-tiles)
   const int row_l = lane & 15;
+  const int lr = t >> 2;          // 0..63
+  const int lc = (t & 3) * 8;     // 0, 8, 16, 24
   const int total = tile_count[0];
 
   for (int tid = blockIdx.x; tid < total; tid += gridDim.x) {
     const Fp8PrefillTile tile = tiles[tid];
     const Fp8ExpertPtrs ep = experts[tile.expert];
-    const int n_col = tile.n0 + wave * 16 + row_l;
     const int sb = tile.n0 / kFp8Block;
     const int k_blocks = Fp8Grid(kMoeInter);
-    const bool valid_col = n_col < kHidden;
-    const uint8_t* wd = valid_col ? (ep.w[2] + (size_t)n_col * kMoeInter) : nullptr;
+    const int col0 = tile.n0 + (wn * 2 + 0) * 16 + row_l;
+    const int col1 = tile.n0 + (wn * 2 + 1) * 16 + row_l;
+    const bool active_m = (wm * 16 < tile.count);
+    const bool valid_b = (tile.n0 + lr < kHidden);
+    const uint8_t* wd_row = valid_b ? (ep.w[2] + (size_t)(tile.n0 + lr) * kMoeInter) : nullptr;
     const float* sd_row = ep.scale[2] + (size_t)sb * k_blocks;
 
-    F8 ad = {};
+    F8 ad0 = {}, ad1 = {};
     for (int kb = 0; kb < k_blocks; ++kb) {
-      const int k0 = kb * 128;
-      for (int idx = t; idx < 16 * 32; idx += 128) {
-        const int mr = idx >> 5;
-        const int mc = (idx & 31) * 4;
-        if (mr < tile.count) {
-          const float4 mv = *reinterpret_cast<const float4*>(mid + (size_t)(tile.start + mr) * kMoeInter + k0 + mc);
-          As[mr][mc + 0] = F32ToBf16(mv.x);
-          As[mr][mc + 1] = F32ToBf16(mv.y);
-          As[mr][mc + 2] = F32ToBf16(mv.z);
-          As[mr][mc + 3] = F32ToBf16(mv.w);
+      F8 bd0 = {}, bd1 = {};
+      const int k_base = kb * 128;
+#pragma unroll 1
+      for (int k_sub = 0; k_sub < 128; k_sub += BK) {
+        const int k_off = k_base + k_sub + lc;
+        if (lr < tile.count) {
+          const float* mr = mid + (size_t)(tile.start + lr) * kMoeInter + k_off;
+          const float4 ma = *reinterpret_cast<const float4*>(mr);
+          const float4 mb = *reinterpret_cast<const float4*>(mr + 4);
+          uint16_t tmp[8] = {F32ToBf16(ma.x), F32ToBf16(ma.y), F32ToBf16(ma.z), F32ToBf16(ma.w),
+                             F32ToBf16(mb.x), F32ToBf16(mb.y), F32ToBf16(mb.z), F32ToBf16(mb.w)};
+          uint4 a4;
+          __builtin_memcpy(&a4, tmp, sizeof(a4));
+          *reinterpret_cast<uint4*>(&As[lr][lc]) = a4;
         } else {
-          As[mr][mc + 0] = 0;
-          As[mr][mc + 1] = 0;
-          As[mr][mc + 2] = 0;
-          As[mr][mc + 3] = 0;
+          *reinterpret_cast<uint4*>(&As[lr][lc]) = uint4{0, 0, 0, 0};
         }
-      }
-      __syncthreads();
+        if (valid_b) {
+          *reinterpret_cast<uint4*>(&Bd[lr][lc]) = LoadFp8x8AsBf16U4(wd_row + k_off);
+        } else {
+          *reinterpret_cast<uint4*>(&Bd[lr][lc]) = uint4{0, 0, 0, 0};
+        }
+        __syncthreads();
 
-      F8 bd = {};
-      if (valid_col) {
+        if (active_m) {
 #pragma unroll
-        for (int ks = 0; ks < 128; ks += 16) {
-          const BF16x16 a_frag = *reinterpret_cast<const BF16x16*>(&As[row_l][ks]);
-          const BF16x16 d_frag = LoadFp8AsBf16x16(wd + k0 + ks);
-          bd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_frag, d_frag, bd);
+          for (int ks = 0; ks < BK; ks += 16) {
+            const BF16x16 af = *reinterpret_cast<const BF16x16*>(&As[wm * 16 + row_l][ks]);
+            const BF16x16 d0 = *reinterpret_cast<const BF16x16*>(&Bd[(wn * 2 + 0) * 16 + row_l][ks]);
+            const BF16x16 d1 = *reinterpret_cast<const BF16x16*>(&Bd[(wn * 2 + 1) * 16 + row_l][ks]);
+            bd0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, d0, bd0);
+            bd1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, d1, bd1);
+          }
         }
+        __syncthreads();
+      }
+      if (active_m) {
         const float sd = sd_row[kb];
 #pragma unroll
-        for (int z = 0; z < 8; ++z) ad[z] = fmaf(bd[z], sd, ad[z]);
+        for (int z = 0; z < 8; ++z) {
+          ad0[z] = fmaf(bd0[z], sd, ad0[z]);
+          ad1[z] = fmaf(bd1[z], sd, ad1[z]);
+        }
       }
-      __syncthreads();
     }
 
-    if (valid_col) {
+    if (active_m) {
 #pragma unroll
       for (int z = 0; z < 8; ++z) {
-        const int mr = prefill::FragmentRow(z);
-        if (mr < tile.count) dn[(size_t)(tile.start + mr) * kHidden + n_col] = ad[z];
+        const int mr = wm * 16 + prefill::FragmentRow(z);
+        if (mr < tile.count) {
+          if (col0 < kHidden) dn[(size_t)(tile.start + mr) * kHidden + col0] = ad0[z];
+          if (col1 < kHidden) dn[(size_t)(tile.start + mr) * kHidden + col1] = ad1[z];
+        }
       }
     }
   }

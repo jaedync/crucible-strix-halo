@@ -30,7 +30,9 @@ struct Engine {
   float DraftMargin() const { return stale_margin; }
   void ClearExpertCounts() {} void EnableProfile() {} void ObserveDraft(const int*, int) {}
   void Synchronize() {}
-  void Reset() { ++resets; history.clear(); retained.Reset(); }
+  bool dflash_active = false;
+  size_t dflash_committed = 0;
+  void Reset() { ++resets; history.clear(); retained.Reset(); dflash_committed = 0; }
   void Truncate(size_t n) { assert(retained.Truncate(n).empty()); history.resize(n); }
   static std::array<float, 3> Logits(int token, bool proposal) {
     const std::array<float, 3> p = token == 0 ? std::array<float, 3>{1.1, 0.2, -0.8} :
@@ -39,8 +41,13 @@ struct Engine {
   }
   std::vector<int> Forward(const int* tokens, int rows, int replay, int commit, const std::string& = "") {
     assert(retained.Forward(rows, replay, commit).empty());
-    verifies.emplace_back(history.size(), std::vector<int>(tokens, tokens + rows));
+    const size_t pos0 = history.size();
+    verifies.emplace_back(pos0, std::vector<int>(tokens, tokens + rows));
     history.insert(history.end(), tokens, tokens + rows);
+    if (dflash_active && commit == rows) {
+      assert(dflash_committed == pos0);
+      dflash_committed += size_t(rows);
+    }
     target.clear();
     for (int r = 0; r < rows; ++r) {
       const auto row = Logits(tokens[r], false);
@@ -420,5 +427,88 @@ int main() {
   const auto delayed_hit = GenerateSampled(engine, prompt, options, stacks.data(), carry.data(), copy, [](int) {}, metrics);
   assert(delayed.ids == delayed_hit.ids);
   assert(!hooks.deferred_prompt);
-  std::puts("PASS: sampled restore, pending replay, streamed saves, stops, and 32 seeded bounded-MTP comparisons");
+  // DFlash2 + prompt lookup: exact token-ID parity, skips dflash_draft on lookup hits, keeps dflash_commit in sync.
+  {
+    const std::vector<int> rep_prompt{0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2};
+    for (const double temp : {0.0, 0.7}) {
+      SampledGenerationOptions base_o;
+      base_o.sampling.temperature = temp; base_o.sampling.seed = 42;
+      if (temp == 0.0) base_o.sampling.repetition_penalty = 1.05;  // HostDraw() requires sampling or penalty
+      base_o.n = 24; base_o.chunk = 4; base_o.spec = 0; base_o.lookup = 0;
+      const auto ref = GenerateSampled(engine, rep_prompt, base_o, stacks.data(), carry.data(), copy, [](int) {}, metrics);
+
+      int dflash_calls_no_lu = 0, dflash_calls_lu = 0;
+      engine.dflash_active = true;
+      auto make_opts = [&](int lu, int& call_count) {
+        SampledGenerationOptions o = base_o;
+        o.spec = 7; o.lookup = lu; o.lookup_min = 2;
+        o.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+          assert(cur_pos == int(engine.dflash_committed));
+          ++call_count;
+          std::vector<int> out;
+          for (int k = 0; k < limit; ++k) out.push_back((anchor + k + 1) % 3);
+          return out;
+        };
+        o.dflash_commit = [&](int pos0, int count) {
+          assert(pos0 == int(engine.dflash_committed));
+          assert(count >= 1);
+          engine.dflash_committed += size_t(count);
+        };
+        return o;
+      };
+
+      const auto df_only = GenerateSampled(engine, rep_prompt, make_opts(0, dflash_calls_no_lu),
+                                           stacks.data(), carry.data(), copy, [](int) {}, metrics);
+      assert(df_only.ids == ref.ids && df_only.lookup_steps == 0 && dflash_calls_no_lu > 0);
+
+      const auto df_lu = GenerateSampled(engine, rep_prompt, make_opts(7, dflash_calls_lu),
+                                         stacks.data(), carry.data(), copy, [](int) {}, metrics);
+      assert(df_lu.ids == ref.ids);
+      assert(df_lu.lookup_steps > 0 && df_lu.lookup_accepted > 0);
+      assert(dflash_calls_lu < dflash_calls_no_lu);
+
+      // Edge cases: spec < lookup, spec > lookup, lookup == 1, spec == 0 with lookup > 0, and tight context boundary.
+      for (const auto [sp, lu] : std::array<std::pair<int, int>, 4>{{{2, 7}, {7, 2}, {7, 1}, {0, 7}}}) {
+        int calls = 0;
+        auto eo = make_opts(lu, calls);
+        eo.spec = sp;
+        const auto r = GenerateSampled(engine, rep_prompt, eo, stacks.data(), carry.data(), copy, [](int) {}, metrics);
+        assert(r.ids == ref.ids);
+        if (sp == 0) assert(calls == 0 && r.lookup_steps > 0);
+        else if (lu == 1) assert(r.lookup_steps == 0 && calls > 0);
+        else assert(r.lookup_steps > 0);
+      }
+      {
+        const int saved_ctx = engine.context;
+        engine.context = int(rep_prompt.size()) + 8;
+        int calls = 0;
+        auto co = make_opts(7, calls);
+        co.n = 8;
+        const auto r = GenerateSampled(engine, rep_prompt, co, stacks.data(), carry.data(), copy, [](int) {}, metrics);
+        assert(r.ids == std::vector<int>(ref.ids.begin(), ref.ids.begin() + 8));
+        engine.context = saved_ctx;
+      }
+
+      // Stop IDs trim lookup drafts under DFlash2 identically to serial, with no verify row past stop_id.
+      // With stop_prompt ending in {0, 0} -> LookupIndex drafts {1, 2, 0, 0, 1, 2}, which TrimDrafts trims
+      // to {1, 2} (size 2 -> lookup fires, stop 2 only at tail). Removing TrimDrafts (Mutant S4) fails below.
+      if (temp == 0.0) {
+        const std::vector<int> stop_prompt{0, 0, 1, 2, 0, 0, 1, 2, 0};
+        auto base_stop = base_o;
+        base_stop.stop_ids = {2};
+        const auto sref = GenerateSampled(engine, stop_prompt, base_stop, stacks.data(), carry.data(), copy, [](int) {}, metrics);
+        auto stop_o = make_opts(7, dflash_calls_lu);
+        stop_o.stop_ids = {2};
+        engine.verifies.clear();
+        const auto stopped = GenerateSampled(engine, stop_prompt, stop_o, stacks.data(), carry.data(), copy, [](int) {}, metrics);
+        assert(stopped.ids == sref.ids && stopped.lookup_steps > 0);
+        for (const auto& [before, rows] : engine.verifies) {
+          if (before < stop_prompt.size()) continue;
+          for (size_t i = 0; i + 1 < rows.size(); ++i) assert(rows[i] != 2);
+        }
+      }
+      engine.dflash_active = false;
+    }
+  }
+  std::puts("PASS: sampled restore, pending replay, streamed saves, stops, DFlash+lookup, and 32 seeded bounded-MTP comparisons");
 }

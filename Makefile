@@ -11,6 +11,8 @@ CPPFLAGS ?=
 LDFLAGS ?=
 LDLIBS ?= -pthread
 SANITIZERS ?=
+# Strip build-host absolute paths from __FILE__ and debug info in engine binaries without changing HIPFLAGS/CPPFLAGS defaults.
+PREFIX_MAP_FLAGS := -ffile-prefix-map=$(abspath .)=. -ffile-prefix-map=$(abspath $(ROCM_PATH))=/opt/rocm
 
 # These probes require an archived reference header, not the current engine.
 PINNED_HC_SOURCES := bench/isa_hc_regs.hip bench/isa_hc_pitch.hip bench/isa_hc_bounds.hip
@@ -94,22 +96,22 @@ XGR_PATCHED := $(XGR_DIR)/cpp/json_schema_converter.cc
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
 build/$(XGR_DIR)/cpp/json_schema_converter.o: build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 # -isystem: the codec reads the mask cache of a compiled grammar (third_party/xgrammar/cpp/compiled_grammar_impl.h).
 build/engine/runtime/constraint_xgr.o: engine/runtime/constraint_xgr.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -g -fPIC $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++20 -O2 -g -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 $(CONSTRAINT_HELPER): engine/runtime/constraint_helper_main.cc $(CONSTRAINT_CORE) Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -s -MMD -MP -MF $@.d $< $(CONSTRAINT_CORE) -pthread -o $@
+	$(CXX) -std=c++20 -O2 -s $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d $< $(CONSTRAINT_CORE) -pthread -o $@
 build/engine/runtime/constraint_helper_image.o: engine/runtime/constraint_helper_image.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -fPIC -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++20 -O2 -fPIC $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d -c $< -o $@
 build/engine/runtime/constraint_helper_image_data.o: engine/runtime/constraint_helper_image.S $(CONSTRAINT_HELPER) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -c -DGRAMMAR_HELPER_PATH='"$(CONSTRAINT_HELPER)"' $< -o $@
@@ -128,7 +130,7 @@ ADDON_LIB := build/engine/runtime/libcrucible_addon.a
 ADDON_LDLIBS := -Wl,-L$(dir $(ADDON_LIB)),-lcrucible_addon
 build/engine/runtime/addon_pipeline.o: engine/runtime/addon_pipeline.cc engine/runtime/addon_pipeline.h Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) $(PREFIX_MAP_FLAGS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
 $(ADDON_LIB): build/engine/runtime/addon_pipeline.o
 	@mkdir -p $(@D)
 	rm -f $@ && ar rcs $@ $^
@@ -153,9 +155,9 @@ endif
 qwen4-engine: build/engine/crucible-qwen4
 build/engine/crucible-qwen4: engine/engine.hip Makefile $(CONSTRAINT_LIB)
 	@mkdir -p $(@D)
-	$(HIPCC_CHECKED) $(HIPCC) -DQWEN4_MODEL_TARGET=1 $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+	$(HIPCC_CHECKED) $(HIPCC) -DQWEN4_MODEL_TARGET=1 $(CPPFLAGS) $(HIPFLAGS) $(PREFIX_MAP_FLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
 
-ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS)
+ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) $(PREFIX_MAP_FLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS)
 # Every hipcc recipe runs through tools/hipcc_checked.sh: hipcc exits 0 when its clang child is killed (out of memory),
 # so the helper removes the old output first and fails when the compiler leaves none.
 HIPCC_CHECKED = bash tools/hipcc_checked.sh $@
@@ -227,6 +229,8 @@ split-facts: engine/engine.hip
 build/%: %.hip Makefile
 	@mkdir -p $(@D)
 	$(HIPCC_CHECKED) $(HIPCC) $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+
+build/tests/qwen4_dflash2_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
 
 .SECONDARY: $(addsuffix .o,$(CPU_BINARIES))
 build/%.o: %.cpp Makefile

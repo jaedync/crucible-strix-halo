@@ -946,7 +946,7 @@ class BatchedEngineBackend(EngineBackend):
         below interleave_min_rows ends within the decode gap anyway, so its passes would only delay its own turn.
         """
         if not self.prefill_interleave or rows <= SMALL_ROW_CHUNK or rows < self.interleave_min_rows: return []
-        need = PASS_EVENTS * interleave_passes(self.prefill_interleave)
+        need = PASS_EVENTS * interleave_passes(self.prefill_interleave, layers=getattr(self.model, "layers", MODEL_LAYERS))
         decoders = [ready for ready in self._ready() if ready != id and
                     self.active[ready].job.events.qsize() <= self.active[ready].job.events.maxsize - need]
         return decoders[:SMALL_ROW_CHUNK]

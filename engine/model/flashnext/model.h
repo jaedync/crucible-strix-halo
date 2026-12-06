@@ -373,7 +373,10 @@ class Loader {
     auto t0 = std::chrono::steady_clock::now();
     const size_t planned = streaming ? ExpectedStaticBytes(ck_, kLayers, hc8_, mtp_hc8_) : 0;
     Arena static_arena(streaming ? StaticArenaCapacity(planned) : size_t(2) << 20, true);
-    m.embed = (uint16_t*)Raw(P + "embed_tokens.weight");
+    if (!native_fp8_bf16_ && !ck_.Has(P + "embed_tokens.weight") && ck_.Has(P + "embed_tokens.trellis"))
+      m.embed = EmbedTrellisW(P + "embed_tokens");
+    else
+      m.embed = (uint16_t*)Raw(P + "embed_tokens.weight");
     if (streaming) active_ = &static_arena;
     for (int l = 0; l < kLayers; ++l) {
       if (streaming && PleBefore(l)) PleW(P + kPleTensor, m.ple);
@@ -472,6 +475,32 @@ class Loader {
 
   const uint8_t* Src(const std::string& n, size_t* bytes = nullptr) { return ck_.Data(n, bytes); }
   const st::TensorInfo& Info(const std::string& n) { return ck_.Info(n); }
+
+  uint16_t* EmbedTrellisW(const std::string& p) {
+    const auto& ti = Info(p + ".trellis");
+    const int k = EmbedTrellisK(ti.shape[1], kHidden);
+    if (k == 0) ck_.Error(p + ".trellis", "unsupported EXL3 embed_tokens trellis shape");
+    const int groups = EmbedTrellisGroups(kHidden);
+    const size_t row_trellis_bytes = size_t(EmbedTrellisRowWords(groups, k)) * sizeof(uint16_t);
+    const size_t row_out_bytes = size_t(kHidden) * sizeof(uint16_t);
+    const uint8_t* trellis = Src(p + ".trellis");
+    const uint8_t* signs = Src(p + ".signs");
+    uint8_t* dst = active_->Alloc(size_t(kVocab) * row_out_bytes);
+    // Decode in 4096-row chunks (<= 20 MiB <= kStage) across the loader worker pool.
+    constexpr int kChunkRows = 4096;
+    for (int r0 = 0; r0 < kVocab; r0 += kChunkRows) {
+      const int rows = std::min(kChunkRows, kVocab - r0);
+      const size_t out_bytes = size_t(rows) * row_out_bytes;
+      const uint8_t* rsrc = trellis + size_t(r0) * row_trellis_bytes;
+      tasks_.push_back({out_bytes, dst + size_t(r0) * row_out_bytes, nullptr, [=](uint8_t* buf) {
+                          DecodeEmbedTrellisRowsBf16(rsrc, signs, rows, kHidden, k,
+                                                     reinterpret_cast<uint16_t*>(buf));
+                        }});
+    }
+    std::fprintf(stderr, "embed_tokens: decoding EXL3 K%d trellis (%d x %d, %d groups) to BF16\n",
+                 k, kVocab, kHidden, groups);
+    return reinterpret_cast<uint16_t*>(dst);
+  }
 
   uint8_t* Raw(const std::string& n) {
     size_t b;

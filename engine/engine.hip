@@ -1444,9 +1444,13 @@ class Engine {
 
   // The tile order GemvR reads for this group.
   bool ReadsFront(const Group& g) const { return g.d_front != nullptr; }
-  // The rows ring (ring_rows.h) holds K <= 6 only, so a wide group keeps verify passes at kMaxRows rows.
+  // The rows ring (ring_rows.h) supports K <= 6 (LinRingRowsKernel) and on Qwen4 K7/K8 (LinRingRowsWideKernel).
   bool PackedFits(const Group& g) const {
+#ifdef QWEN4_MODEL_TARGET
+    return PackedGroupFits({g.jobs[0].dst != nullptr, ReadsFront(g), g.aligned_chunk});
+#else
     return !g.wide && PackedGroupFits({g.jobs[0].dst != nullptr, ReadsFront(g), g.aligned_chunk});
+#endif
   }
 
   static LinJob Job(const Lin& L, const float* src, int lds, float* dst, int ldd, int epi,
@@ -1873,6 +1877,26 @@ class Engine {
       const int max_u = std::min(R * kTopK, kExperts);
       qwen4::LaunchFp8MoeDecode(L.moe.d_fp8_experts, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_num_unique_, x_,
                                 fp8_moe_mid_, fp8_moe_dn_, max_u, R);
+      if (R > kMaxRows) {
+        // Packed verify (R = 9..16): 1x coalesced DRAM pass for shared sg+su (exact 4-quarter sum = R<=8) and sd.
+        qwen4::LaunchBf16FusedProj2Split4(L.moe.sg.bf16, kMoeInter, fp8_sh_g_, L.moe.su.bf16, kMoeInter, fp8_sh_u_,
+                                          x_, kHidden, R);
+        qwen4::SwigluKernel<<<((size_t)R * kMoeInter + 255) / 256, 256>>>(fp8_sh_g_, fp8_sh_u_, fp8_sh_g_,
+                                                                          (size_t)R * kMoeInter);
+        qwen4::LaunchBf16Linear(L.moe.sd.bf16, kHidden, kMoeInter, fp8_sh_g_, kMoeInter, fp8_sh_dn_, kHidden, nullptr,
+                                R, false, false);
+        Mark("moe_gateup");
+        if (const float* ab = AblMlp(li)) {
+          qwen4::Fp8MoeCombineKernel<true><<<dim3((kHidden + 255) / 256, R), 256>>>(
+              fp8_moe_dn_, fp8_sh_dn_, fp8_slot_map_, wts_, nullptr, abl_y_, kHidden, R);
+          AblateWriteMoe(li, ab, fp8_sh_dn_, kHidden, H_, kWide, R);
+        } else {
+          qwen4::Fp8MoeCombineKernel<false><<<dim3((kHidden + 255) / 256, R), 256>>>(
+              fp8_moe_dn_, fp8_sh_dn_, fp8_slot_map_, wts_, post_, H_, kWide, R);
+        }
+        Mark("moe_combine");
+        return;
+      }
       qwen4::LaunchBf16GateUpSwiglu(L.moe.sg.bf16, L.moe.su.bf16, kMoeInter, x_, kHidden, fp8_sh_g_, kMoeInter, R);
       Mark("moe_gateup");
       if (const float* ab = AblMlp(li)) {
@@ -2308,11 +2332,20 @@ class Engine {
       // R > 1 front-order dense groups through the ring (ring_rows.h): 3.05 dense groups 9.7-10.5 ms against
       // 10.7-12.5 ms for LinPolicyKernel at R=2..8, and each whole verify forward is faster with the lookahead
       // kept.
+#ifdef QWEN4_MODEL_TARGET
+      if (front && g.jobs[0].dst) {
+        if (in) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+        if (g.wide) LinRingRowsWideKernel<R><<<std::min(kRingBlocks, g.nitems), 320>>>(jobs, g.d_items, g.nitems, out);
+        else LinRingRowsKernel<R><<<std::min(kRingBlocks, g.nitems), 320>>>(jobs, g.d_items, g.nitems, out);
+        return;
+      }
+#else
       if (front && g.jobs[0].dst && !g.wide) {
         if (in) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
         LinRingRowsKernel<R><<<std::min(kRingBlocks, g.nitems), 320>>>(jobs, g.d_items, g.nitems, out);
         return;
       }
+#endif
     }
     if constexpr (R > kMaxRows) {
       // A full-span activation stage for 16 rows needs 80 KB of LDS, so a
@@ -2325,7 +2358,12 @@ class Engine {
         std::abort();
       }
       if (in) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+#ifdef QWEN4_MODEL_TARGET
+      if (g.wide) LinRingRowsWideKernel<R, false><<<std::min(kRingBlocks, g.nitems), 320>>>(jobs, g.d_items, g.nitems, out);
+      else LinRingRowsKernel<R, false><<<std::min(kRingBlocks, g.nitems), 320>>>(jobs, g.d_items, g.nitems, out);
+#else
       LinRingRowsKernel<R, false><<<std::min(kRingBlocks, g.nitems), 320>>>(jobs, g.d_items, g.nitems, out);
+#endif
     } else if (g.wide) {
       // K7 and K8 (the h6_ng8 packs) have their own instantiations, so K3..6 keep their code.
       if (g.fuse || g.cache) {
@@ -2373,19 +2411,32 @@ class Engine {
         return;
       }
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (g.R > 1 && front && g.jobs[0].dst) {
+      if (fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+      LaunchLinRingRowsModular(g.R, g.wide, true, std::min(kRingBlocks, g.nitems), jobs, g.d_items, g.nitems, fo);
+      if (out && !fo) LinOutKernel<<<(g.nout + 7) / 8, 256>>>(g.d_jobs, g.d_out, g.nout);
+      return;
+    }
+#else
     if (g.R > 1 && front && g.jobs[0].dst && !g.wide) {
       if (fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
       LaunchLinRingRowsModular(g.R, true, std::min(kRingBlocks, g.nitems), jobs, g.d_items, g.nitems, fo);
       if (out && !fo) LinOutKernel<<<(g.nout + 7) / 8, 256>>>(g.d_jobs, g.d_out, g.nout);
       return;
     }
+#endif
     if (g.R > kMaxRows) {
       if (!PackedFits(g)) {
         std::fprintf(stderr, "internal error: a %d-row pass reached a group that MaxPassRows rejects\n", g.R);
         std::abort();
       }
       if (fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+#ifdef QWEN4_MODEL_TARGET
+      LaunchLinRingRowsModular(g.R, g.wide, false, std::min(kRingBlocks, g.nitems), jobs, g.d_items, g.nitems, fo);
+#else
       LaunchLinRingRowsModular(g.R, false, std::min(kRingBlocks, g.nitems), jobs, g.d_items, g.nitems, fo);
+#endif
     } else if (g.fuse || g.cache) {
       LaunchLinPolicyModular(g.R, g.wide, g.has_k6, front, jobs, g.d_items, g.nitems, g.lds, fi, fo);
     } else {

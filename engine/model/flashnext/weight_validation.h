@@ -4,6 +4,7 @@
 
 #include "../../exl3/safetensors.h"
 #include "../../exl3/decode_support.h"
+#include "../../exl3/embed_trellis.h"
 #include "bf16_half.h"
 #include "geometry.h"
 #include "load_plan.h"
@@ -385,7 +386,17 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
   // The markers are independent 4-byte reads; read them all at once on several threads.
   if (!native_fp8_bf16) ck.Prefetch(ck.NamesEndingWith(".mul1"));
   const std::string p = "model.language_model.";
-  ck.Require(p + "embed_tokens.weight", {"BF16"}, {kVocab, kHidden});
+  const std::string emb = p + "embed_tokens";
+  if (!native_fp8_bf16 && !ck.Has(emb + ".weight") && ck.Has(emb + ".trellis")) {
+    const auto& ti = ck.Info(emb + ".trellis");
+    const int ek = ti.shape.size() == 2 ? EmbedTrellisK(ti.shape[1], kHidden) : 0;
+    if (ek == 0) ck.Error(emb + ".trellis", "unsupported EXL3 embed_tokens trellis shape");
+    const int groups = EmbedTrellisGroups(kHidden);
+    ck.Require(emb + ".trellis", {"I16"}, {kVocab, EmbedTrellisRowWords(groups, ek)});
+    ck.Require(emb + ".signs", {"F16"}, {groups, kEmbedGroupDim});
+  } else {
+    ck.Require(emb + ".weight", {"BF16"}, {kVocab, kHidden});
+  }
   for (int l = 0; l < kLayers; ++l)
     ValidateLayer(ck, p + "layers." + std::to_string(l) + ".", IsQsa(l), native_fp8_bf16);
   if (native_fp8_bf16 || (ck.Has("mtp.fc_embedding.weight") && ck.Info("mtp.fc_embedding.weight").dtype == "BF16"))

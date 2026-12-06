@@ -2,7 +2,8 @@
 
 Crucible supports `Qwen/Qwen4-35B-A3B-FP8` (native FP8 E4M3FN 128x128 block-scaled routed MoE + BF16 dense +
 FP8/BF16 PLE) and Qwen4 EXL3 checkpoints (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw` with K8 head/dense/shared/PLE
-and K5 routed, and `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, 4.08 bpw EXL3 + 4-bit EXL3 PLE) on AMD Strix Halo
+and K5 routed, `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` 4.08 bpw EXL3 + 4-bit EXL3 PLE, and Turboderp `3.17 bpw` and
+`2.17 bpw` EXL3 checkpoints with trellis-quantized `embed_tokens`) on AMD Strix Halo
 (`gfx1151`). Support includes Qwen4 control-token chat encoding, reasoning effort (`off`, `low`, `medium`, `high`,
 `xhigh`), XML tool-call parsing, MTP speculative decoding with a GPU-quantized draft head, and optional DFlash2
 parallel block-diffusion drafting (`RadixArk/Qwen4-35B-A3B-Dflash2`).
@@ -25,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.9` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.42.10` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -119,8 +120,25 @@ projection `WaveSumScaled`, BF16 `o_proj` quarter-accumulator merge for `R = 5..
   4-session ratio also compares different text, because `v0.42.8` output at 4 sessions differed from single runs (7 of
   8 prompts).
 
-The automated `tools/gates.py` B=1..8 release gate covers Flash-Next today; a Qwen4 batch gate is not yet wired into
-release automation.
+- **v0.42.10 additions and gate results:**
+  - `tests/qwen4_batch_rows_test.hip` passes 16 of 16 checks (adds square `O = I = 2048` row invariance).
+  - Greedy batched server (32 prompts): 32 of 32 matched across `c1/c4/c8` (`--spec 0` and default) on `FP8`, `4.08`,
+    and `5.05` against `v0.42.9`, and 32 of 32 matched across `c1/c4` on Turboderp `3.17 bpw` and `2.17 bpw`.
+  - Full-vocab BF16 gold KL (`18` sequences, `5,132` rows): `4.08 bpw` (`KL 0.07071`, `91.08%` top-1), `5.05 bpw`
+    (`KL 0.04307`, `93.36%` top-1), and `FP8` (`KL 0.04459`, `93.47%` top-1) are unchanged against `v0.42.9`
+    (`dKL = +0.000000`, `dTop1 = +0.000 pp`). Turboderp `3.17 bpw` measured `KL 0.11429` (`88.37%` top-1) and `2.17 bpw`
+    measured `KL 0.27485` (`83.67%` top-1); `packed16` vs `--spec 0` matched `11,103/11,103` bit-exact
+    (`max_abs = 0.000e+00`) on `FP8` (and FP8 span 13), `3.17 bpw`, and `2.17 bpw`.
+  - Short-prompt and leftover-tail gate (`5, 6, 8, 12, 16` tokens, 2 each, plus `4101` and `4108` tokens; default prefill
+    and `--prefill 0`): 12 of 12 IDs and 12 of 12 step logits matched vs `v0.42.9` on `FP8`, `4.08`, and `5.05`, and vs
+    the pre-release Turboderp baseline on `3.17` and `2.17`.
+  - Speed ratios (balanced profile, ratio only, median of 5 interleaved ABAB pairs, `v0.42.10 / v0.42.9`): FP8+BF16 prefill
+    `1.242x / 1.449x / 1.455x` at `L = 512 / 2048 / 8192` (final prompt logit vector bit-exact, `max_abs = 0.000e+00`);
+    concurrent decode (`--spec 7`, `B = 1 / 2 / 4`): FP8 `0.998x / 1.034x / 1.179x`, `5.05 bpw` `1.034x / 1.025x / 1.063x`,
+    `4.08 bpw` `1.002x / 1.011x / 1.005x`.
+
+Use `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`) to run the fail-closed Qwen4 batch exactness gate alongside
+`tools/gates.py` (which covers Flash-Next).
 
 ## Default sampling and greedy vs sampled speed
 

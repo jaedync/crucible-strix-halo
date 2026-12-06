@@ -424,3 +424,19 @@ class InterleaveBackendTest(unittest.TestCase):
         for bad in (-1, 48, 1.5):
             with self.assertRaises(ValueError):
                 BatchedEngineBackend("unused", "unused", context=128, streams=2, prefill_interleave=bad)
+
+    def test_interleave_decoders_uses_model_layer_count(self):
+        from types import SimpleNamespace
+        from server.backend import Job
+        from server.batch_backend import LiveRequest
+        # With every=8, 40 layers runs 5 passes (45 events) while 48 layers or None fallback runs 6 passes (54 events).
+        for model, expected in ((SimpleNamespace(layers=40), [2]), (SimpleNamespace(layers=48), []), (None, [])):
+            backend = object.__new__(BatchedEngineBackend)
+            backend.prefill_interleave, backend.interleave_min_rows, backend.spec_span = 8, 0, 8
+            backend.output_timeout, backend.model = 1.0, model
+            job = Job(dict(ids=[1], max_tokens=16, spec=0))
+            job.events = queue.Queue(maxsize=50)
+            for _ in range(5): job.events.put_nowait(dict(event="token", id=1))  # 45 free slots
+            backend.active = {1: LiveRequest(Job(dict(ids=[1] * 40, max_tokens=2, spec=0)), ready=False),
+                              2: LiveRequest(job, ready=True)}
+            self.assertEqual(backend._interleave_decoders(1, 40), expected)

@@ -14,8 +14,22 @@ set(GPU_ARCH "gfx1151" CACHE STRING "Target AMDGPU offload architecture")
 set(HIPCC "${ROCM_PATH}/bin/hipcc" CACHE FILEPATH "Path to hipcc driver")
 set(CRUCIBLE_HIP_FLAGS "-O3" CACHE STRING "Optimization flags for HIP TUs")
 option(QWEN4_MODEL_TARGET "Compile engine TUs with Qwen4-35B-A3B geometry and native FP8/BF16 kernels" OFF)
+option(CRUCIBLE_EMBED_RPATH "Embed ROCM_PATH/lib as RUNPATH in linked modular binaries" ON)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
+
+# Strip build-host absolute paths from __FILE__ and debug info so release binaries carry no private worktree paths.
+set(CRUCIBLE_PREFIX_MAP_FLAGS
+  "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+  "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build"
+  "-ffile-prefix-map=${ROCM_PATH}=/opt/rocm"
+)
+add_compile_options(${CRUCIBLE_PREFIX_MAP_FLAGS})
+
+set(CRUCIBLE_LINK_RPATH "")
+if(CRUCIBLE_EMBED_RPATH)
+  set(CRUCIBLE_LINK_RPATH "-Wl,-rpath,${ROCM_PATH}/lib")
+endif()
 
 # ---------------------------------------------------------------------------
 # 1. Pure host C++20 static library: crucible_host (zero HIP dependency)
@@ -53,7 +67,10 @@ target_compile_options(qwen4_loader_test PRIVATE -O2 -UNDEBUG)
 
 add_executable(qwen4_dflash2_test tests/qwen4_dflash2_test.cpp)
 target_link_libraries(qwen4_dflash2_test PRIVATE crucible_host Threads::Threads)
-target_compile_definitions(qwen4_dflash2_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_definitions(qwen4_dflash2_test PRIVATE
+  QWEN4_MODEL_TARGET=1
+  CRUCIBLE_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+)
 target_compile_options(qwen4_dflash2_test PRIVATE -O2 -UNDEBUG)
 
 # ---------------------------------------------------------------------------
@@ -157,7 +174,7 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
   add_custom_command(
     OUTPUT "${OBJ_PATH}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/hip_objs"
-    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} ${CRUCIBLE_MODEL_DEFS} -std=c++20
+    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} ${CRUCIBLE_PREFIX_MAP_FLAGS} ${CRUCIBLE_MODEL_DEFS} -std=c++20
             --offload-arch=${GPU_ARCH}
             --rocm-path=${ROCM_PATH}
             -I${ROCM_PATH}/include
@@ -259,6 +276,7 @@ set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")
 add_custom_command(
   OUTPUT "${SMOKE_HOST_OBJ}"
   COMMAND "${CMAKE_CXX_COMPILER}" -std=c++20 -O2 -UNDEBUG -DMODULAR_BUILD=1
+          ${CRUCIBLE_PREFIX_MAP_FLAGS}
           -I${ROCM_PATH}/include -D__HIP_PLATFORM_AMD__
           -c "${CMAKE_SOURCE_DIR}/tests/modular_link_smoke.cc" -o "${SMOKE_HOST_OBJ}"
   DEPENDS "${CMAKE_SOURCE_DIR}/tests/modular_link_smoke.cc" crucible_host
@@ -276,7 +294,7 @@ add_custom_command(
           "$<TARGET_FILE:crucible_constraint>"
           "$<TARGET_FILE:crucible_xgr_core>"
           -Wl,--end-group
-          -Wl,-rpath,${ROCM_PATH}/lib -pthread
+          ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${MODULAR_SMOKE_BIN}"
   DEPENDS "${SMOKE_HOST_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
           crucible_host crucible_constraint crucible_xgr_core
@@ -300,7 +318,7 @@ add_custom_command(
           "$<TARGET_FILE:crucible_constraint>"
           "$<TARGET_FILE:crucible_xgr_core>"
           -Wl,--end-group
-          -Wl,-rpath,${ROCM_PATH}/lib -pthread
+          ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${CRUCIBLE_BIN}"
   DEPENDS "${ENGINE_CORE_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
           crucible_host crucible_constraint crucible_xgr_core
