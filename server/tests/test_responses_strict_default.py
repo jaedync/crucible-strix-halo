@@ -14,6 +14,7 @@ import json
 import pytest
 
 from server.grammar_limits import MAX_LENGTH_BOUND, MAX_OPTIONAL_PROPERTIES_TOTAL
+from server.schema_limits import MAX_GRAMMAR_SCHEMA_NODES
 from server.tests.sdk_fixture import tool_block
 from server.tests.test_count_tokens import tokenizer as fixture_tokenizer
 from server.tests.test_structured_adapters import ADD_C, ADD_R, REFUSED_AT_OPEN, post, submitted
@@ -171,3 +172,41 @@ def test_an_engine_without_structured_output_keeps_the_prompt_of_the_client_flag
     assert via_r[0] == via_c[0]
     assert via_r[1].render_tools == via_c[1].tools
     assert [item["function"]["strict"] for item in via_r[1].tools] == [False, True]
+
+
+def test_grammar_node_cap_falls_back_excess_unset_tools_on_responses():
+    # 92 MCP-style tools (~4,692 nodes > MAX_GRAMMAR_SCHEMA_NODES = 4096) with strict omitted: the tools that fit
+    # inside MAX_GRAMMAR_SCHEMA_NODES get strict true, and the rest fall back to strict false with HTTP 200.
+    params = dict(
+        type="object",
+        properties={f"p{j}": dict(type="string", description=f"Field {j}") for j in range(6)},
+        required=[f"p{j}" for j in range(6)],
+        additionalProperties=False,
+    )
+    tools = [tool(params, f"mcp_tool_{i:03d}") for i in range(92)]
+    response = post(responses(tools), path="/v1/responses")
+    echo = reply_tools(response)
+    strict_flags = [item["strict"] for item in echo]
+    assert any(strict_flags) and not all(strict_flags)
+    # Strict tools come first in list order; once the 4,096-node grammar budget fills, the remaining tools fall back.
+    first_false = strict_flags.index(False)
+    assert strict_flags == [True] * first_false + [False] * (92 - first_false)
+    assert response.backend.submissions[0][1].constraint is not None
+
+    # Explicit strict true across all 92 tools still returns HTTP 400 naming MAX_GRAMMAR_SCHEMA_NODES.
+    explicit = [tool(params, f"mcp_tool_{i:03d}", strict=True) for i in range(92)]
+    refused = post(responses(explicit), path="/v1/responses")
+    assert refused.statuses == [400], refused.body
+    error = json.loads(refused.body)["error"]
+    assert error["param"] == "tools" and f"MAX_GRAMMAR_SCHEMA_NODES = {MAX_GRAMMAR_SCHEMA_NODES}" in error["message"]
+
+
+def test_responses_fallback_counts_default_parameters_for_explicit_strict_tools():
+    # Regression (review H1): an explicit strict: true tool with omitted parameters normalizes to
+    # {"type":"object","properties":{}} (5 nodes), not {} (1 node). strict_budget must count the normalized 5 nodes
+    # so a 4,093-node unset tool falls back to strict: false (HTTP 200) instead of failing with HTTP 400.
+    ping = dict(type="function", name="ping", strict=True)
+    big = dict(type="object", properties={}, **{"x-pad": [0] * (MAX_GRAMMAR_SCHEMA_NODES - 10)})  # 4,093 nodes
+    response = post(responses([ping, tool(big, "big")]), path="/v1/responses")
+    echo = reply_tools(response)
+    assert [item["strict"] for item in echo] == [True, False]

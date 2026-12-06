@@ -3,6 +3,7 @@ import re
 from .api import ApiError, text_content
 from .vision import decode_url, image_url_of
 from .json_values import history_arguments, json_value
+from .schema_limits import SchemaLimitError
 from .tool_schema import check_schema, WorkBudget
 
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -45,6 +46,8 @@ def validate_tools(value):
             budget.inspect(parameters)
             tool = json_value(dict(type="function", function=function | dict(parameters=parameters)), "tools")
             check_schema(tool["function"]["parameters"], tool["function"]["parameters"], budget=budget)
+        except SchemaLimitError as exc:
+            raise ApiError(str(exc), "tools") from None
         except (ValueError, TypeError, RecursionError):
             raise ApiError("The tool schema is invalid or exceeds its size, depth, reference, or work limit.", "tools") from None
         normalized.append(tool)

@@ -11,7 +11,7 @@ import json
 from .api import ApiError
 from .format_grammar import grammar_schema
 from .grammar_limits import GrammarBudget
-from .schema_limits import WorkBudget
+from .schema_limits import MAX_GRAMMAR_SCHEMA_NODES, MAX_GRAMMAR_SCHEMA_WORK, SchemaLimitError, WorkBudget
 from .schema_exact import check_exact
 from .tool_schema import check_schema, resolve, types
 
@@ -66,6 +66,15 @@ def response_format(value, kind, field=FORMAT_FIELD):
     return ("json_schema", answer_schema(value["json_schema"], field))
 
 
+def grammar_work_budget():
+    return WorkBudget(
+        max_nodes=MAX_GRAMMAR_SCHEMA_NODES,
+        max_work=MAX_GRAMMAR_SCHEMA_WORK,
+        node_limit_name="MAX_GRAMMAR_SCHEMA_NODES",
+        work_limit_name="MAX_GRAMMAR_SCHEMA_WORK",
+    )
+
+
 def answer_schema(spec, field):
     """The schema of a json_schema answer (name, description, schema, strict), after the checks of every schema."""
     if set(spec) - {"name", "description", "schema", "strict"}:
@@ -79,10 +88,12 @@ def answer_schema(spec, field):
     schema = spec.get("schema", {})  # enforced at every value of strict (STRICT_DEFAULT)
     if not isinstance(schema, dict):
         raise ApiError(f"{field} json_schema schema must be a JSON object.", field)
-    budget = WorkBudget()
+    budget = grammar_work_budget()
     try:
         budget.inspect(schema)
         check_schema(schema, schema, budget=budget)
+    except SchemaLimitError as exc:
+        raise ApiError(str(exc), field, code="constraint_limit") from None
     except (ValueError, TypeError, RecursionError):
         raise ApiError("The JSON schema is invalid or exceeds its size, depth, reference, or work limit.",
                        field) from None
@@ -173,25 +184,28 @@ def call_format(tool, strict):
     if not strict:
         return dict(type="tag", begin=begin, content=dict(type="any_text", excludes=["</tool_call>"]), end=end)
     parameters = function.get("parameters", dict(type="object", properties={}))
-    budget = WorkBudget()
+    budget = grammar_work_budget()
     root = parameters
-    resolved = tool_root(parameters, budget)
-    properties = resolved.get("properties", {})
-    required = set(resolved.get("required", []))
-    if required - set(properties):
-        # The call grammar writes only the defined parameters, but such a call can match (not constraint_impossible).
-        raise ApiError("A strict tool requires a parameter that it does not define.", "tools",
-                       code="constraint_keyword")
-    elements = []
-    for key, schema in properties.items():
-        # The boolean schema false forbids the parameter: the call never holds it.
-        if resolve(schema, root, budget=budget) is False:
-            if key in required:
-                raise ApiError("A strict tool requires a parameter whose schema is false.", "tools",
-                               code="constraint_impossible")
-            continue
-        element = parameter_tag(key, parameter_value(schema, root, "tools", budget))
-        elements.append(element if key in required else dict(type="optional", content=element))
+    try:
+        resolved = tool_root(parameters, budget)
+        properties = resolved.get("properties", {})
+        required = set(resolved.get("required", []))
+        if required - set(properties):
+            # The call grammar writes only the defined parameters, but such a call can match (not constraint_impossible).
+            raise ApiError("A strict tool requires a parameter that it does not define.", "tools",
+                           code="constraint_keyword")
+        elements = []
+        for key, schema in properties.items():
+            # The boolean schema false forbids the parameter: the call never holds it.
+            if resolve(schema, root, budget=budget) is False:
+                if key in required:
+                    raise ApiError("A strict tool requires a parameter whose schema is false.", "tools",
+                                   code="constraint_impossible")
+                continue
+            element = parameter_tag(key, parameter_value(schema, root, "tools", budget))
+            elements.append(element if key in required else dict(type="optional", content=element))
+    except SchemaLimitError as exc:
+        raise ApiError(str(exc), "tools", code="constraint_limit") from None
     content = dict(type="sequence", elements=elements) if elements else const("")
     return dict(type="tag", begin=begin, content=content, end=end)
 
@@ -234,8 +248,23 @@ def constraint(body, kind, tools, choice, parallel, field=FORMAT_FIELD, form=Non
     field: the place that an error of body's response_format names. form "hy4": the Hy4-flash call tags
     (server/hy4_structured.py); None: the checkpoint's Qwen form."""
     answer = response_format(body.get("response_format"), kind, field)
+    need_calls = kind == "chat" and tools and choice != "none" and (answer is not None or choice != "auto" or enforced(tools))
+    # Bound every schema that reaches the grammar compiler at the shared v0.42.10 node cap (4,096) before building tags.
+    grammar_nodes = grammar_work_budget()
+    active_field = field
+    try:
+        if answer is not None and answer[0] == "json_schema":
+            grammar_nodes.inspect(answer[1])
+        if need_calls:
+            active_field = "tools"
+            named = choice["function"]["name"] if isinstance(choice, dict) else None
+            for tool in tools:
+                if tool["function"].get("strict") is True and named in (None, tool["function"]["name"]):
+                    grammar_nodes.inspect(tool["function"].get("parameters", {}))
+    except SchemaLimitError as exc:
+        raise ApiError(str(exc), active_field, code="constraint_limit") from None
     calls = None
-    if kind == "chat" and tools and choice != "none" and (answer is not None or choice != "auto" or enforced(tools)):
+    if need_calls:
         if form == "hy4":
             from .hy4_structured import tool_format as hy4_tool_format
             calls = ("hy4", hy4_tool_format(tools, choice, parallel))

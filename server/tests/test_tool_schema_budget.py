@@ -2,6 +2,7 @@ import copy
 import json
 import random
 import unittest
+from server import schema_limits as S
 from server.api import ApiError, validate_request
 from server.tool_output import ToolOutput
 from server.tool_schema import check_schema, matches, types
@@ -31,9 +32,10 @@ class SchemaWorkTests(unittest.TestCase):
 
     def test_limits_rejected_before_submit(self):
         for schema in (
-            dict(type="object", description="x" * 131073),
-            dict(type="object", properties={"p" + str(i): True for i in range(5000)}),
-            dict(type="object", **{"$defs": {"d": True}}, allOf=[{"$ref": "#/$defs/d"} for _ in range(513)]),
+            dict(type="object", description="x" * (S.MAX_SCHEMA_BYTES + 1)),
+            dict(type="object", properties={"p" + str(i): True for i in range(S.MAX_SCHEMA_NODES // 2 + 1)}),
+            dict(type="object", **{"$defs": {"d": True}},
+                 allOf=[{"$ref": "#/$defs/d"} for _ in range(S.MAX_SCHEMA_REFERENCES + 1)]),
             dict(type="object", **{"$defs": {"loop": {"$ref": "#/$defs/loop"}}}, allOf=[{"$ref": "#/$defs/loop"}]),
         ):
             with self.assertRaises(ApiError) as raised:
@@ -88,11 +90,13 @@ class SchemaWorkTests(unittest.TestCase):
     def test_output_budget_is_shared_across_calls(self):
         schema = dict(type="object", properties=dict(values=dict(type="array", items=dict(type="integer"))))
         request = validate_request(request_body(schema), "chat", "crucible")
-        block = ("<tool_call><function=f><parameter=values>" + json.dumps([0] * 1500) +
+        items = S.MAX_SCHEMA_WORK // 10
+        block = ("<tool_call><function=f><parameter=values>" + json.dumps([0] * items) +
                  "</parameter></function></tool_call>")
         single = ToolOutput(request)
         single.feed(block)
-        single.finish("stop")
+        single_msg, _, _ = single.finish("stop")
+        self.assertIn("tool_calls", single_msg)
         output = ToolOutput(request)
         output.feed(block + block)
         message, _, _ = output.finish("stop")

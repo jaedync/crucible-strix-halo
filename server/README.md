@@ -641,8 +641,8 @@ The parser validates common types, required fields, bounds, and local schema ref
 It does not implement complete JSON Schema. Structured output (`response_format` and tools with `strict: true`)
 constrains the decoding with a grammar (see `docs/OPENAI_CLIENTS.md`).
 It does not execute untrusted schema regular expressions.
-Schema processing has a shared limit of 16,384 traversal steps per request or output.
-Input schemas share limits of 4,096 JSON nodes, 128 KiB of compact UTF-8 JSON, and 512 reference entries.
+Schema processing has a shared limit of 65,536 traversal steps per request or output.
+Input schemas share limits of 16,384 JSON nodes (4,096 JSON nodes shared across schemas sent to the grammar compiler, and 16,384 traversal steps per grammar schema: `response_format` `json_schema` and `strict: true` tools), 128 KiB of compact UTF-8 JSON, and 512 reference entries.
 Nesting cannot exceed 64 levels; each reference chain cannot exceed 32 links.
 Cyclic references are not supported.
 The validator checks each schema node once and caches output matches by schema node and argument path.

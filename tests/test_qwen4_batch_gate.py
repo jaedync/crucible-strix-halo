@@ -21,13 +21,15 @@ import qwen4_batch_gate as gate  # noqa: E402
 
 
 def _write_exe(path: Path, body: str) -> Path:
+    if body.startswith("#!/usr/bin/env python3\n"):
+        body = f"#!{sys.executable}\n" + body.split("\n", 1)[1]
     path.write_text(body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IRUSR)
     return path
 
 
 def _make_fake_engine(path: Path, *, flip_batch_layer: int | None = None, bad_batch_id: bool = False) -> Path:
-    script = f"""#!/usr/bin/env python3
+    script = f"""#!{sys.executable}
 import json, os, sys
 from pathlib import Path
 import numpy as np
@@ -82,7 +84,7 @@ sys.exit(2)
 
 
 def _make_fake_server(path: Path, *, diverge_spec: bool = False, diverge_conc: bool = False) -> Path:
-    script = f"""#!/usr/bin/env python3
+    script = f"""#!{sys.executable}
 import hashlib, http.server, json, socketserver, sys, threading
 
 port = int(sys.argv[sys.argv.index("--port") + 1])
@@ -182,11 +184,11 @@ class Qwen4BatchGateTest(unittest.TestCase):
     def test_rows_subcommand_enforces_expect_checks_default_16(self):
         rows_short = _write_exe(
             self.t / "rows_short",
-            "#!/usr/bin/env python3\nprint('ok single')\nprint('qwen4_batch_rows_test: PASS (0 failed)')\n",
+            f"#!{sys.executable}\nprint('ok single')\nprint('qwen4_batch_rows_test: PASS (0 failed)')\n",
         )
         rows_full = _write_exe(
             self.t / "rows_full",
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "for i in range(16): print(f'ok check {i}')\n"
             "print('qwen4_batch_rows_test: PASS (0 failed)')\n",
         )

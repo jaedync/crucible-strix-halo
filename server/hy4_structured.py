@@ -7,8 +7,9 @@ JSON for another type (the template's tojson). Another engine leaves each value 
 """
 from . import hy4_format as hy4
 from .api import ApiError
-from .structured import const, parameter_value, tool_root
-from .tool_schema import WorkBudget, resolve
+from .schema_limits import SchemaLimitError
+from .structured import const, grammar_work_budget, parameter_value, tool_root
+from .tool_schema import resolve
 
 
 def argument_tag(key, value):
@@ -26,22 +27,25 @@ def call_format(tool, strict):
     if not strict:
         return dict(type="tag", begin=begin, content=dict(type="any_text", excludes=[hy4.CALL_END]), end=hy4.CALL_END)
     root = function.get("parameters", dict(type="object", properties={}))
-    budget = WorkBudget()
-    resolved = tool_root(root, budget)
-    properties = resolved.get("properties", {})
-    required = set(resolved.get("required", []))
-    if required - set(properties):
-        raise ApiError("A strict tool requires a parameter that it does not define.", "tools",
-                       code="constraint_keyword")
-    elements = []
-    for key, schema in properties.items():
-        if resolve(schema, root, budget=budget) is False:
-            if key in required:
-                raise ApiError("A strict tool requires a parameter whose schema is false.", "tools",
-                               code="constraint_impossible")
-            continue
-        element = argument_tag(key, parameter_value(schema, root, "tools", budget, hy4.ARG_VALUE_END))
-        elements.append(element if key in required else dict(type="optional", content=element))
+    budget = grammar_work_budget()
+    try:
+        resolved = tool_root(root, budget)
+        properties = resolved.get("properties", {})
+        required = set(resolved.get("required", []))
+        if required - set(properties):
+            raise ApiError("A strict tool requires a parameter that it does not define.", "tools",
+                           code="constraint_keyword")
+        elements = []
+        for key, schema in properties.items():
+            if resolve(schema, root, budget=budget) is False:
+                if key in required:
+                    raise ApiError("A strict tool requires a parameter whose schema is false.", "tools",
+                                   code="constraint_impossible")
+                continue
+            element = argument_tag(key, parameter_value(schema, root, "tools", budget, hy4.ARG_VALUE_END))
+            elements.append(element if key in required else dict(type="optional", content=element))
+    except SchemaLimitError as exc:
+        raise ApiError(str(exc), "tools", code="constraint_limit") from None
     content = dict(type="sequence", elements=elements) if elements else const("")
     return dict(type="tag", begin=begin, content=content, end=hy4.CALL_END)
 

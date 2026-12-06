@@ -19,7 +19,8 @@ from dataclasses import replace
 
 from .api import ApiError
 from .grammar_limits import GrammarBudget
-from .structured import call_format
+from .schema_limits import SchemaLimitError
+from .structured import call_format, grammar_work_budget
 from .tool_requests import validate_tools
 
 
@@ -41,34 +42,42 @@ def counted(function, choice):
 
 
 def fits(function, budget, choice):
-    """The budget after one tool with strict true, or None when the strict checks refuse the tool."""
+    """The (GrammarBudget, WorkBudget) pair after one tool with strict true, or None when strict checks refuse it."""
+    grammar, nodes = budget
     try:
         tool = validate_tools([dict(type="function", function=function | dict(strict=True))])[0]
         call_format(tool, True)
-        trial = copy.copy(budget)
+        trial_grammar = copy.copy(grammar)
+        trial_nodes = nodes.clone()
         if counted(function, choice):
-            trial.check(tool["function"].get("parameters", {}), "tools")
-        return trial
-    except ApiError:
+            parameters = tool["function"].get("parameters", {})
+            trial_nodes.inspect(parameters)
+            trial_grammar.check(parameters, "tools")
+        return trial_grammar, trial_nodes
+    except (ApiError, SchemaLimitError):
         return None
 
 
 def strict_budget(tools, unset, answer, choice):
-    """The grammar budget after the answer format and every explicit strict true tool, or None when they alone go
-    over a limit (validate_request then gives its own 400). The total limits are sums, so these count first: a tool
-    with no strict never takes the room of a tool that the client marked strict."""
-    budget = GrammarBudget()
+    """The grammar and schema-node budgets after the answer format and every explicit strict true tool, or None when
+    they alone go over a limit (validate_request then gives its own 400). The total limits are sums, so these count
+    first: a tool with no strict never takes the room of a tool that the client marked strict."""
+    grammar = GrammarBudget()
+    nodes = grammar_work_budget()
     try:
         schema = answer_schema(answer)
         if schema is not None:
-            budget.check(schema, "text.format")
+            nodes.inspect(schema)
+            grammar.check(schema, "text.format")
         for i, tool in enumerate(tools):
             function = tool["function"]
             if i not in unset and function.get("strict") is True and counted(function, choice):
-                budget.check(function.get("parameters", {}), "tools")
-    except ApiError:
+                parameters = function.get("parameters", dict(type="object", properties={}))
+                nodes.inspect(parameters)
+                grammar.check(parameters, "tools")
+    except (ApiError, SchemaLimitError, ValueError, TypeError, RecursionError):
         return None
-    return budget
+    return grammar, nodes
 
 
 def apply_default(tools, unset, answer=None, choice=None, structured=True):

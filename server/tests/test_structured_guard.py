@@ -169,14 +169,152 @@ class LimitTests(unittest.TestCase):
         with self.assertRaises(ApiError) as caught:
             answer(array_depth(S.MAX_SCHEMA_DEPTH))
         self.assertEqual(caught.exception.status, 400)
+        self.assertIn(f"MAX_SCHEMA_DEPTH = {S.MAX_SCHEMA_DEPTH}", str(caught.exception))
 
     def test_schema_bytes_at_and_above(self):
         base = len(json.dumps(string(description=""), separators=(",", ":")))
         at = string(description="d" * (S.MAX_SCHEMA_BYTES - base))
         self.assertEqual(len(json.dumps(at, separators=(",", ":"))), S.MAX_SCHEMA_BYTES)
         self.assertIsNotNone(answer(at).constraint)
-        with self.assertRaises(ApiError):
+        with self.assertRaises(ApiError) as caught:
             answer(string(description="d" * (S.MAX_SCHEMA_BYTES - base + 1)))
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn(f"MAX_SCHEMA_BYTES = {S.MAX_SCHEMA_BYTES}", str(caught.exception))
+
+    def test_realistic_92_and_128_mcp_tools_under_byte_cap_are_accepted(self):
+        def make_mcp_tools(count, props_per_tool):
+            tools = []
+            for i in range(count):
+                properties = {
+                    f"p{j}": {"type": "string", "description": f"Field {j} for tool {i}"}
+                    for j in range(props_per_tool)
+                }
+                tools.append(dict(type="function", function=dict(
+                    name=f"mcp_tool_{i:03d}",
+                    description=f"Run MCP action {i}",
+                    parameters={
+                        "type": "object",
+                        "properties": properties,
+                        "required": ["p0", "p1"],
+                        "additionalProperties": False,
+                    },
+                )))
+            return tools
+
+        # 92 MCP tools (~37-42 KB compact JSON, >4,096 nodes) must not hit MAX_SCHEMA_NODES.
+        tools_92 = make_mcp_tools(92, 6)
+        bytes_92 = sum(len(json.dumps(t["function"]["parameters"], separators=(",", ":")).encode()) for t in tools_92)
+        self.assertLess(bytes_92, 50 * 1024)
+        self.assertEqual(len(chat(tools=tools_92).tools), 92)
+
+        # Full 128-tool cap under 128 KiB must also stay below the node and work budgets.
+        tools_128 = make_mcp_tools(128, 10)
+        bytes_128 = sum(len(json.dumps(t["function"]["parameters"], separators=(",", ":")).encode()) for t in tools_128)
+        self.assertLess(bytes_128, S.MAX_SCHEMA_BYTES)
+        self.assertEqual(len(chat(tools=tools_128).tools), 128)
+
+    def test_schema_nodes_at_and_above_names_limit(self):
+        # Non-strict tool schemas share MAX_SCHEMA_NODES (16,384):
+        # {"type":"object","properties":{},"x-pad":[0,...]}: root(1) + 2*3(6) + n items = 7 + n nodes.
+        at_tool = {"type": "object", "properties": {}, "x-pad": [0] * (S.MAX_SCHEMA_NODES - 7)}
+        above_tool = {"type": "object", "properties": {}, "x-pad": [0] * (S.MAX_SCHEMA_NODES - 6)}
+        self.assertLess(len(json.dumps(above_tool, separators=(",", ":")).encode()), S.MAX_SCHEMA_BYTES)
+        self.assertEqual(len(chat(tools=[dict(type="function", function=dict(name="f", parameters=at_tool))]).tools), 1)
+        with self.assertRaises(ApiError) as caught:
+            chat(tools=[dict(type="function", function=dict(name="f", parameters=above_tool))])
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn(f"MAX_SCHEMA_NODES = {S.MAX_SCHEMA_NODES}", str(caught.exception))
+
+    def test_grammar_schema_nodes_cap_for_response_format_and_strict_tools(self):
+        cap = S.MAX_GRAMMAR_SCHEMA_NODES
+        self.assertEqual(cap, 4096)
+
+        # (1) response_format json_schema: accepted at 4,096, rejected at 4,097 naming MAX_GRAMMAR_SCHEMA_NODES.
+        at_answer = {"type": "string", "x-pad": [0] * (cap - 5)}
+        above_answer = {"type": "string", "x-pad": [0] * (cap - 4)}
+        self.assertIsNotNone(answer(at_answer).constraint)
+        with self.assertRaises(ApiError) as caught:
+            answer(above_answer)
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.param, "response_format")
+        self.assertIn(f"MAX_GRAMMAR_SCHEMA_NODES = {cap}", str(caught.exception))
+
+        # (2) Single strict tool (Qwen and Hy4 call forms): accepted at 4,096, rejected at 4,097.
+        # {"type":"object","properties":{},"additionalProperties":false,"x-pad":[0,...]}: 1 + 2*4 + n = 9 + n nodes.
+        at_strict = {"type": "object", "properties": {}, "additionalProperties": False, "x-pad": [0] * (cap - 9)}
+        above_strict = {"type": "object", "properties": {}, "additionalProperties": False, "x-pad": [0] * (cap - 8)}
+        self.assertIsNotNone(chat(tools=strict_tool(at_strict), tool_choice="auto").constraint)
+        for call_form in (None, "hy4"):
+            with self.subTest(call_form=call_form):
+                body = dict(messages=[dict(role="user", content="Hi")], max_tokens=8,
+                            tools=strict_tool(above_strict), tool_choice="auto")
+                with self.assertRaises(ApiError) as caught:
+                    validate_request(body, "chat", "crucible", call_form=call_form)
+                self.assertEqual(caught.exception.status, 400)
+                self.assertEqual(caught.exception.param, "tools")
+                self.assertIn(f"MAX_GRAMMAR_SCHEMA_NODES = {cap}", str(caught.exception))
+
+        # (3) 92 strict MCP tools (4,692 nodes > 4,096) rejected on the grammar path, while non-strict passes.
+        strict_92 = [
+            dict(type="function", function=dict(
+                name=f"mcp_tool_{i:03d}",
+                strict=True,
+                parameters={
+                    "type": "object",
+                    "properties": {f"p{j}": {"type": "string", "description": f"Field {j}"} for j in range(6)},
+                    "required": [f"p{j}" for j in range(6)],
+                    "additionalProperties": False,
+                },
+            ))
+            for i in range(92)
+        ]
+        with self.assertRaises(ApiError) as caught:
+            chat(tools=strict_92, tool_choice="auto")
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.param, "tools")
+        self.assertIn(f"MAX_GRAMMAR_SCHEMA_NODES = {cap}", str(caught.exception))
+
+        # (4) Combined response_format + strict tool share the same MAX_GRAMMAR_SCHEMA_NODES budget.
+        half_ans = {"type": "string", "x-pad": [0] * (cap // 2 - 5)}
+        half_tool = {"type": "object", "properties": {}, "additionalProperties": False, "x-pad": [0] * (cap // 2 - 9)}
+        over_tool = {"type": "object", "properties": {}, "additionalProperties": False, "x-pad": [0] * (cap // 2 - 8)}
+        self.assertIsNotNone(chat(
+            response_format=dict(type="json_schema", json_schema=dict(name="x", schema=half_ans)),
+            tools=strict_tool(half_tool), tool_choice="auto",
+        ).constraint)
+        with self.assertRaises(ApiError) as caught:
+            chat(
+                response_format=dict(type="json_schema", json_schema=dict(name="x", schema=half_ans)),
+                tools=strict_tool(over_tool), tool_choice="auto",
+            )
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.param, "tools")
+        self.assertIn(f"MAX_GRAMMAR_SCHEMA_NODES = {cap}", str(caught.exception))
+
+    def test_schema_references_limit_names_limit(self):
+        defs = {f"d{i}": {"type": "string"} for i in range(S.MAX_SCHEMA_REFERENCES + 1)}
+        props_map = {f"p{i}": {"$ref": f"#/$defs/d{i}"} for i in range(S.MAX_SCHEMA_REFERENCES + 1)}
+        schema = {"type": "object", "$defs": defs, "properties": props_map}
+        with self.assertRaises(ApiError) as caught:
+            answer(schema)
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn(f"MAX_SCHEMA_REFERENCES = {S.MAX_SCHEMA_REFERENCES}", str(caught.exception))
+
+    def test_schema_work_budget_names_limit(self):
+        budget = S.WorkBudget()
+        budget.remaining = 0
+        with self.assertRaises(S.SchemaLimitError) as caught:
+            budget.visit(0)
+        self.assertIn(f"MAX_SCHEMA_WORK = {S.MAX_SCHEMA_WORK}", str(caught.exception))
+
+    def test_schema_reference_chain_names_limit(self):
+        defs = {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(S.MAX_REFERENCE_CHAIN + 1)}
+        defs[f"d{S.MAX_REFERENCE_CHAIN + 1}"] = {"type": "string"}
+        schema = {"$defs": defs, "$ref": "#/$defs/d0"}
+        with self.assertRaises(ApiError) as caught:
+            answer(schema)
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn(f"MAX_REFERENCE_CHAIN = {S.MAX_REFERENCE_CHAIN}", str(caught.exception))
 
     def test_reference_cycles_are_refused(self):
         for schema in ({"$ref": "#"}, {"type": "array", "items": {"$ref": "#"}},

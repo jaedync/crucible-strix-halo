@@ -1,5 +1,5 @@
 """Validate common tool argument schema rules without an extra dependency."""
-from .schema_limits import MAX_REFERENCE_CHAIN, WorkBudget
+from .schema_limits import MAX_REFERENCE_CHAIN, SchemaLimitError, WorkBudget
 
 TYPES = {"string", "integer", "number", "boolean", "object", "array", "null"}
 
@@ -7,7 +7,10 @@ def resolve(schema, root, depth=0, budget=None):
     budget = budget if budget is not None else WorkBudget()
     budget.visit()
     if depth > MAX_REFERENCE_CHAIN:
-        raise ValueError("schema reference chain exceeds 32 levels")
+        raise SchemaLimitError(
+            f"The JSON schema exceeds the schema limit MAX_REFERENCE_CHAIN = {MAX_REFERENCE_CHAIN} "
+            "(reference chain depth)."
+        )
     if isinstance(schema, dict) and "$ref" in schema:
         ref = schema["$ref"]
         if not isinstance(ref, str) or not ref.startswith("#/"):

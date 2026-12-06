@@ -3,6 +3,46 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.11 (2026-12-06)
+
+Release v0.42.11 raises the shared non-strict tool schema node and work budgets so large MCP and agent tool sets
+(92 to 128 tools under the 128 KiB byte cap) are accepted cleanly, keeps the `v0.42.10` `4,096`-node cap on schemas
+compiled into xgrammar (`response_format` `json_schema` and `strict: true` tools), makes schema-limit HTTP 400 errors
+name the exceeded limit, and fixes the fake-engine shebang in `tests/test_qwen4_batch_gate.py`. Engine device code is
+unchanged against v0.42.10 (`SAME ISA`).
+
+### Server schema limits and CI test fix
+
+- Raised `MAX_SCHEMA_NODES` from `4,096` to `16,384` and `MAX_SCHEMA_WORK` from `16,384` to `65,536` in
+  `server/schema_limits.py` (preserving the 4:1 work-to-node ratio; `server/README.md` updated) so `MAX_SCHEMA_BYTES`
+  (`128 KiB`) is the binding cap for normal non-strict multi-tool requests (`92` to `128` tools).
+- Added `MAX_GRAMMAR_SCHEMA_NODES = 4,096` (shared per request) and `MAX_GRAMMAR_SCHEMA_WORK = 16,384` (per grammar
+  schema) in `server/schema_limits.py` and enforced them in `server/structured.py` and `server/hy4_structured.py`
+  across every schema sent to the xgrammar compiler (`response_format` `json_schema` and active `strict: true` tools;
+  `/v1/responses` tools with omitted `strict` fall back to `strict: false` in `server/responses_strict.py` once the
+  `4,096`-node grammar budget fills), keeping worst-case grammar compilation unchanged from `v0.42.10`.
+  `MAX_SCHEMA_BYTES` (`128 KiB`), `MAX_SCHEMA_DEPTH` (`64`), `MAX_SCHEMA_REFERENCES` (`512`),
+  `MAX_REFERENCE_CHAIN` (`32`), all 15 limits in `server/grammar_limits.py`, and the isolated grammar helper process
+  are unchanged.
+- Added `SchemaLimitError` in `server/schema_limits.py` and surfaced it in `server/tool_requests.py`,
+  `server/structured.py`, and `server/tool_schema.py` so HTTP 400 responses name the exceeded limit constant and value
+  without echoing client schema text.
+- Measured CPU timings on x86-64 Linux (`server/tests/test_structured_guard.py`, `build/tests/constraint_text_check`
+  with xgrammar 0.2.9):
+  - Non-strict tool inspection (`MAX_SCHEMA_NODES = 16,384`, no grammar compile):
+    - 92 MCP tools (`42.0 KiB`, `4,324` nodes): `15.9 ms` Python validation.
+    - 128 MCP tools x 10 properties (`90.5 KiB`, `9,088` nodes): `13.0 ms` Python validation.
+    - Adversarial node-dense schemas filling `16,384` nodes inside `128 KiB` (`3,274` tiny keys or max nesting depth
+      plus `3,200` keys): `44.7` to `52.8 ms` Python inspection (`<= 53 ms`).
+  - Grammar-compiled path (`MAX_GRAMMAR_SCHEMA_NODES = 4,096`, unchanged from `v0.42.10`):
+    - Adversarial `4,094`-node (`817` required keys) and max-depth `4,071`-node (`790` required keys) schemas: `13.2`
+      to `15.2 ms` Python validation, cleanly refused by the isolated grammar helper (`constraint_limit`) in `1.73` to
+      `1.80 s`.
+- Fixed `tests/test_qwen4_batch_gate.py` to write `#!{sys.executable}` instead of `#!/usr/bin/env python3` for fake
+  engine and server test helpers so subprocesses run with the test venv interpreter (fixing the v0.42.10 CI failure).
+- GPU ISA against v0.42.10: both `crucible` (`850 -> 850`, `0` changed) and `crucible-qwen4` (`1022 -> 1022`, `0`
+  changed) are `SAME ISA` with zero `RPATH`/`RUNPATH` and zero private build paths.
+
 ## v0.42.10 (2026-12-05)
 
 Release v0.42.10 adds EXL3 trellis-quantized `embed_tokens` decoding for Turboderp Qwen4-35B-A3B checkpoints (`3.17 bpw`
