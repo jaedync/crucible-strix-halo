@@ -290,6 +290,9 @@ impl Startup for RpcStartup<'_> {
             need_bytes: i("need_bytes"),
         }))
     }
+    fn backend_output_sampling_ready(&mut self, backend: &i64) -> R<bool> {
+        Ok(self.on("backend_output_sampling_ready", *backend)?.truthy())
+    }
     fn memory_holders_now(&mut self, backend: &i64) -> R<Option<Vec<Holder>>> {
         let v = self.on("memory_holders_now", *backend)?;
         let Value::List(items) = v else { return Ok(None) };

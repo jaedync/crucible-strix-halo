@@ -74,6 +74,8 @@ def request_of(fields):
     if isinstance(values["prompt"], list):
         values["prompt"] = tuple(values["prompt"])
     values["supplied_sampling"] = frozenset(values["supplied_sampling"])
+    if isinstance(values.get("output_sampling"), dict):
+        values["output_sampling"] = api.OutputSampling(**values["output_sampling"])
     return api.Request(**values)
 
 

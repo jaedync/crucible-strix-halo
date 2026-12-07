@@ -169,6 +169,7 @@ CALLS = {
     "method": lambda message: getattr(OBJECTS.get(message["obj"]), message["name"])(),
     "patched": _patched,
     "backend_fit": _backend_fit,
+    "backend_output_sampling_ready": lambda message: bool(getattr(OBJECTS.get(message["obj"]), "output_sampling_ready", False)),
     "memory_holders_now": _memory_holders_now,
     "session_facts": _session_facts,
     "update_check": _update_check,

@@ -306,6 +306,7 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
     let rope_theta = match rope_theta_val {
         None => 10_000_000.0,
         Some(Value::Int(i)) => *i as f64,
+        Some(Value::Big(s)) => s.parse::<f64>().unwrap_or(f64::INFINITY),
         Some(Value::Float(f)) => *f,
         Some(other) => {
             return Err(format!("qwen4 dense requires finite rope_theta in (0, float32_max], got {other:?}"))

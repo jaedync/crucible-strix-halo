@@ -78,6 +78,7 @@ fn qwen4_dense_config_parses_nested_and_flat() {
             "num_hidden_layers": 2,
             "intermediate_size": 12288,
             "full_attention_interval": 2,
+            "rope_parameters": {"rope_theta": 100000000000000000000},
             "max_position_embeddings": 262144
         }"#,
     );
@@ -135,24 +136,7 @@ fn qwen4_dense_config_fails_closed_on_invalid_fields() {
 
     let dir = scratch_dir("invalid");
     for (i, (override_kv, needle)) in cases.iter().enumerate() {
-        let base = format!(
-            r#"{{
-                "model_type": "qwen4_text",
-                "hidden_size": 2048,
-                "num_hidden_layers": 4,
-                "intermediate_size": 12288,
-                "indexer_n_heads": 16,
-                "indexer_kv_heads": 1,
-                "indexer_head_dim": 256,
-                "indexer_budget": 2048,
-                "indexer_compress_ratio": 4,
-                "hc_count": 4,
-                {override_kv}
-            }}"#
-        );
-        // Deduplicate keys via pyjson? Build without duplicates by overriding cleanly using serde-free map:
         let case_dir = dir.join(format!("c{i}"));
-        // Merge override into base dict cleanly so duplicate keys never trip JSON parser.
         let mut doc = match crucible_chat::pyjson::loads(
             r#"{"model_type":"qwen4_text","hidden_size":2048,"num_hidden_layers":4,"intermediate_size":12288,"indexer_n_heads":16,"indexer_kv_heads":1,"indexer_head_dim":256,"indexer_budget":2048,"indexer_compress_ratio":4,"hc_count":4}"#,
         )
@@ -165,7 +149,6 @@ fn qwen4_dense_config_fails_closed_on_invalid_fields() {
             crucible_server::Value::Dict(d) => d,
             _ => unreachable!(),
         };
-        let _ = base;
         for (k, v) in patch {
             doc.insert(k, v);
         }

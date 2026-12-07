@@ -147,6 +147,8 @@ def request_value(request):
             value = sorted(value)
         if field.name == "images":
             value = [image_value(image) for image in value]
+        if isinstance(value, api.OutputSampling):
+            value = dataclasses.asdict(value)
         fields[field.name] = value
     return {REQUEST: fields}
 
