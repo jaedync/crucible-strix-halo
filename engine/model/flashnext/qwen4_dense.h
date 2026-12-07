@@ -5,7 +5,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -535,6 +539,242 @@ inline Qwen4DensePackPlan ValidateQwen4DenseCheckpoint(st::Checkpoint& ck, const
     plan.layers.push_back(ValidateQwen4DenseLayer(ck, lp, cfg, cfg.layer_types[static_cast<size_t>(i)]));
   }
   return plan;
+}
+
+inline constexpr int kQwen4DenseRawSlots = 16;
+
+struct Qwen4DenseSlotBytes {
+  uint64_t qsa = 0;
+  uint64_t gdn = 0;
+  uint64_t total = 0;
+};
+
+struct Qwen4DenseMemoryBudget {
+  uint64_t weights_bytes = 0;
+  uint64_t slot_qsa_bytes = 0;
+  uint64_t slot_gdn_bytes = 0;
+  uint64_t slot_total_bytes = 0;
+  uint64_t activation_scratch_bytes = 0;
+};
+
+struct Qwen4DenseEngineDescriptor {
+  std::string arch = kQwen4DenseArch;
+  int vocab = kVocab;
+  int eos = kEos;
+  int layers = kQwen4DenseLayers;
+  int hidden = kQwen4DenseHidden;
+  int intermediate = kQwen4DenseIntermediate;
+  int idx_heads = kQwen4DenseIdxHeads;
+  int idx_dim = kQwen4DenseIdxDim;
+  int max_position_embeddings = kQwen4DenseMaxCtx;
+  qwen4::OutputGateType output_gate = qwen4::OutputGateType::kSilu;
+  bool has_ple = false;
+};
+
+struct Qwen4DenseLoadPlan {
+  std::string tensor_prefix;
+  Qwen4DensePackPlan pack;
+  int lm_head_front_split = 0;
+  bool has_mtp = false;
+  DenseLinearPlan mtp_fc_embedding;
+  DenseLinearPlan mtp_fc_hidden;
+  std::optional<Qwen4DenseLayerPlan> mtp_layer;
+};
+
+// Detect whether `dir/config.json` describes a Qwen4 dense checkpoint ("qwen4" / "qwen4_text").
+// Returns std::nullopt for non-dense families (qwen4_moe, qwen4_exp, hy_v4_flash) or missing config.json.
+// Throws std::runtime_error if model_type is qwen4 / qwen4_text and validation fails.
+inline std::optional<Qwen4DenseConfig> DetectQwen4DenseCheckpoint(const std::string& dir) {
+  const std::filesystem::path cfg_path = std::filesystem::path(dir) / "config.json";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(cfg_path, ec)) return std::nullopt;
+  std::ifstream in(cfg_path, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string text = ss.str();
+
+  std::string outer_type;
+  try {
+    st::Scanner sc(text, "config.json", /*recover=*/true);
+    if (!sc.Peek('{')) return std::nullopt;
+    sc.Expect('{');
+    while (!sc.Peek('}')) {
+      const std::string key = sc.Str();
+      sc.Expect(':');
+      if (key == "model_type" && sc.Peek('"')) {
+        outer_type = sc.Str();
+        break;
+      }
+      sc.Skip();
+      sc.Separator('}');
+    }
+  } catch (...) {
+    return std::nullopt;
+  }
+  if (outer_type != kQwen4DenseArch && outer_type != kQwen4DenseTextArch) return std::nullopt;
+  return ParseQwen4DenseConfig(text);
+}
+
+inline uint64_t DenseSatAdd(uint64_t a, uint64_t b) {
+  return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+
+inline uint64_t DenseSatMul(uint64_t a, uint64_t b) {
+  if (a == 0 || b == 0) return 0;
+  return a > std::numeric_limits<uint64_t>::max() / b ? std::numeric_limits<uint64_t>::max() : a * b;
+}
+
+inline Qwen4DenseSlotBytes EstimateQwen4DenseSlotBytes(const Qwen4DenseConfig& cfg, int ctx,
+                                                       bool qsa_pool_bf16 = false, bool compact_raw = true) {
+  ValidateQwen4DenseConfig(cfg);
+  if (ctx <= 0) throw std::runtime_error("qwen4 dense context length must be positive");
+  uint64_t qsa_layers = 0;
+  uint64_t gdn_layers = 0;
+  for (LayerKind kind : cfg.layer_types) {
+    if (kind == LayerKind::kQsa) ++qsa_layers;
+    else ++gdn_layers;
+  }
+  const uint64_t kv_per_qsa = DenseSatMul(DenseSatMul(2ull, static_cast<uint64_t>(ctx)),
+                                          DenseSatMul(static_cast<uint64_t>(cfg.QsaKvWidth()), 2ull));
+  const uint64_t raw_rows = static_cast<uint64_t>(compact_raw ? kQwen4DenseRawSlots : ctx);
+  const uint64_t raw_per_qsa =
+      DenseSatMul(DenseSatMul(raw_rows, static_cast<uint64_t>(cfg.indexer_head_dim)), sizeof(float));
+  const uint64_t pool_grain = DenseSatMul(32ull, static_cast<uint64_t>(cfg.indexer_compress_ratio));
+  const uint64_t pool_tiles = DenseSatAdd(static_cast<uint64_t>(ctx), pool_grain - 1ull) / pool_grain;
+  const uint64_t pool_per_qsa = DenseSatMul(
+      DenseSatMul(pool_tiles, DenseSatMul(32ull, static_cast<uint64_t>(cfg.indexer_head_dim))),
+      qsa_pool_bf16 ? 2ull : 4ull);
+
+  const uint64_t gdn_state_elems = DenseSatAdd(
+      DenseSatMul(DenseSatMul(static_cast<uint64_t>(cfg.linear_num_value_heads),
+                              static_cast<uint64_t>(cfg.linear_key_head_dim)),
+                  static_cast<uint64_t>(cfg.linear_value_head_dim)),
+      static_cast<uint64_t>(kGdnScaleFloats));
+  const uint64_t gdn_state_per_layer = DenseSatMul(gdn_state_elems, sizeof(float));
+  const uint64_t conv_hist =
+      cfg.linear_conv_kernel_dim > 1 ? static_cast<uint64_t>(cfg.linear_conv_kernel_dim - 1) : 0ull;
+  const uint64_t gdn_conv_per_layer =
+      DenseSatMul(DenseSatMul(static_cast<uint64_t>(cfg.GdnQkvWidth()), conv_hist), sizeof(float));
+
+  Qwen4DenseSlotBytes out;
+  out.qsa = DenseSatMul(qsa_layers, DenseSatAdd(kv_per_qsa, DenseSatAdd(raw_per_qsa, pool_per_qsa)));
+  out.gdn = DenseSatMul(gdn_layers, DenseSatAdd(gdn_state_per_layer, gdn_conv_per_layer));
+  out.total = DenseSatAdd(out.qsa, out.gdn);
+  return out;
+}
+
+inline uint64_t DenseLinearWeightBytes(const DenseLinearPlan& p) {
+  const uint64_t in = static_cast<uint64_t>(p.in_dim);
+  const uint64_t out = static_cast<uint64_t>(p.out_dim);
+  switch (p.kind) {
+    case DenseWeightKind::kExl3: {
+      const uint64_t tiles = (in / 16ull) * (out / 16ull) * static_cast<uint64_t>(p.exl3_k) * 16ull * 2ull;
+      return tiles + (in + out) * 2ull;
+    }
+    case DenseWeightKind::kFp8Block128: {
+      const uint64_t scales = static_cast<uint64_t>(qwen4::Fp8Grid(p.out_dim)) *
+                              static_cast<uint64_t>(qwen4::Fp8Grid(p.in_dim)) * sizeof(float);
+      return in * out + scales;
+    }
+    case DenseWeightKind::kBf16:
+    default:
+      return in * out * 2ull;
+  }
+}
+
+inline uint64_t DenseHcWeightBytes(const Qwen4DenseConfig& cfg, bool inject) {
+  const uint64_t wide = static_cast<uint64_t>(cfg.Wide());
+  const uint64_t rank = static_cast<uint64_t>(cfg.hc_lowrank);
+  const uint64_t norm = wide * sizeof(float);
+  const uint64_t down_up = 2ull * wide * rank * 2ull;
+  const uint64_t inj = inject ? static_cast<uint64_t>(cfg.hc_count) * wide * 2ull : 0ull;
+  return norm + down_up + inj;
+}
+
+inline Qwen4DenseMemoryBudget EstimateQwen4DenseMemory(const Qwen4DenseConfig& cfg, const Qwen4DensePackPlan& pack,
+                                                       int ctx, bool qsa_pool_bf16 = false, bool compact_raw = true) {
+  const Qwen4DenseSlotBytes slots = EstimateQwen4DenseSlotBytes(cfg, ctx, qsa_pool_bf16, compact_raw);
+  uint64_t weights = static_cast<uint64_t>(cfg.vocab_size) * static_cast<uint64_t>(cfg.hidden_size) * 2ull;
+  weights += static_cast<uint64_t>(cfg.hidden_size) * sizeof(float);
+  weights += DenseHcWeightBytes(cfg, false);
+  weights += DenseLinearWeightBytes(pack.lm_head);
+  for (const auto& layer : pack.layers) {
+    weights += 2ull * DenseHcWeightBytes(cfg, true);
+    if (layer.kind == LayerKind::kQsa) {
+      weights += DenseLinearWeightBytes(layer.qsa_q) + DenseLinearWeightBytes(layer.qsa_k) +
+                 DenseLinearWeightBytes(layer.qsa_v) + DenseLinearWeightBytes(layer.qsa_idx) +
+                 DenseLinearWeightBytes(layer.qsa_o);
+      weights += (2ull * static_cast<uint64_t>(cfg.head_dim) + 2ull * static_cast<uint64_t>(cfg.indexer_head_dim)) *
+                 sizeof(float);
+    } else {
+      weights += DenseLinearWeightBytes(layer.gdn_qkv) + DenseLinearWeightBytes(layer.gdn_z) +
+                 DenseLinearWeightBytes(layer.gdn_out);
+      weights += 2ull * static_cast<uint64_t>(cfg.linear_num_value_heads) * static_cast<uint64_t>(cfg.hidden_size) * 2ull;
+      weights += static_cast<uint64_t>(cfg.GdnQkvWidth()) * static_cast<uint64_t>(cfg.linear_conv_kernel_dim) * sizeof(float);
+      weights += (2ull * static_cast<uint64_t>(cfg.linear_num_value_heads) +
+                  static_cast<uint64_t>(cfg.linear_value_head_dim)) *
+                 sizeof(float);
+    }
+    weights += DenseLinearWeightBytes(layer.mlp_gate) + DenseLinearWeightBytes(layer.mlp_up) +
+               DenseLinearWeightBytes(layer.mlp_down);
+  }
+  const uint64_t scratch =
+      static_cast<uint64_t>(kPackedRows) *
+      (static_cast<uint64_t>(cfg.Wide()) + 2ull * static_cast<uint64_t>(cfg.intermediate_size)) * sizeof(float);
+  return {weights, slots.qsa, slots.gdn, slots.total, scratch};
+}
+
+inline Qwen4DenseEngineDescriptor MakeQwen4DenseEngineDescriptor(const Qwen4DenseConfig& cfg) {
+  ValidateQwen4DenseConfig(cfg);
+  Qwen4DenseEngineDescriptor desc;
+  desc.arch = kQwen4DenseArch;
+  desc.vocab = cfg.vocab_size;
+  desc.eos = kEos;
+  desc.layers = cfg.num_hidden_layers;
+  desc.hidden = cfg.hidden_size;
+  desc.intermediate = cfg.intermediate_size;
+  desc.idx_heads = cfg.indexer_n_heads;
+  desc.idx_dim = cfg.indexer_head_dim;
+  desc.max_position_embeddings = cfg.max_position_embeddings;
+  desc.output_gate = cfg.output_gate;
+  desc.has_ple = false;
+  return desc;
+}
+
+inline std::string ReadyModelJson(const Qwen4DenseConfig& cfg) {
+  const auto desc = MakeQwen4DenseEngineDescriptor(cfg);
+  return std::string("\"model\":{\"arch\":\"") + desc.arch + "\",\"vocab\":" + std::to_string(desc.vocab) +
+         ",\"eos\":" + std::to_string(desc.eos) + ",\"layers\":" + std::to_string(desc.layers) +
+         ",\"hidden\":" + std::to_string(desc.hidden) + "}";
+}
+
+inline Qwen4DenseLoadPlan BuildQwen4DenseLoadPlan(st::Checkpoint& ck, const Qwen4DenseConfig& cfg) {
+  Qwen4DenseLoadPlan out;
+  out.tensor_prefix = ck.Has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+  out.pack = ValidateQwen4DenseCheckpoint(ck, cfg);
+  if (out.pack.lm_head.kind == DenseWeightKind::kExl3) {
+    const auto splits =
+        FrontSplitsFor({{out.pack.lm_head.in_dim / 16, out.pack.lm_head.out_dim / 16, out.pack.lm_head.exl3_k}});
+    out.lm_head_front_split = splits.empty() ? 0 : splits[0];
+  }
+  bool any_mtp = false;
+  for (const auto& [name, _] : ck.IndexMap()) {
+    if (name.starts_with("mtp.")) {
+      any_mtp = true;
+      break;
+    }
+  }
+  if (any_mtp) {
+    ck.Require("mtp.pre_fc_norm_embedding.weight", {"F16", "BF16"}, {cfg.hidden_size});
+    ck.Require("mtp.pre_fc_norm_hidden.weight", {"F16", "BF16"}, {cfg.Wide()});
+    out.mtp_fc_embedding = ValidateDenseLinear(ck, "mtp.fc_embedding", cfg.hidden_size, cfg.hidden_size);
+    out.mtp_fc_hidden = ValidateDenseLinear(ck, "mtp.fc_hidden", cfg.hidden_size, cfg.hidden_size);
+    ValidateDenseHc(ck, "mtp.hyper_connection_mixer.", cfg, false);
+    out.mtp_layer = ValidateQwen4DenseLayer(ck, "mtp.layers.0.", cfg, LayerKind::kQsa);
+    out.has_mtp = true;
+  }
+  return out;
 }
 
 }  // namespace crucible

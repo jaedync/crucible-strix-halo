@@ -154,14 +154,24 @@ pub fn is_hy4(checkpoint: &Path) -> bool {
     }
 }
 
-/// Validated Qwen4 dense (qwen4 / qwen4_text) config.json fields (server/qwen4_format.py qwen4_dense_config).
+/// Validated Qwen4 dense (qwen4 / qwen4_text) config.json fields (matches engine/model/flashnext/qwen4_dense.h).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4DenseConfig {
     pub model_type: String,
+    pub vocab_size: i64,
     pub hidden_size: i64,
     pub num_hidden_layers: i64,
     pub intermediate_size: i64,
     pub hc_count: i64,
+    pub hc_lowrank: i64,
+    pub num_attention_heads: i64,
+    pub num_key_value_heads: i64,
+    pub head_dim: i64,
+    pub linear_num_key_heads: i64,
+    pub linear_num_value_heads: i64,
+    pub linear_key_head_dim: i64,
+    pub linear_value_head_dim: i64,
+    pub linear_conv_kernel_dim: i64,
     pub indexer_n_heads: i64,
     pub indexer_kv_heads: i64,
     pub indexer_head_dim: i64,
@@ -171,6 +181,58 @@ pub struct Qwen4DenseConfig {
     pub layer_types: Vec<String>,
     pub max_position_embeddings: i64,
     pub has_ple: bool,
+}
+
+impl Qwen4DenseConfig {
+    pub fn qsa_layer_count(&self) -> usize {
+        self.layer_types.iter().filter(|t| t.as_str() == "indexed_attention").count()
+    }
+
+    pub fn gdn_layer_count(&self) -> usize {
+        self.layer_types.len().saturating_sub(self.qsa_layer_count())
+    }
+
+    /// Exact per-slot KV, QSA indexer raw/pool, and GDN recurrent+conv state bytes (matches C++ EstimateQwen4DenseSlotBytes).
+    pub fn slot_state_bytes(&self, ctx: i64, qsa_pool_bf16: bool, compact_raw: bool) -> u64 {
+        if ctx <= 0 {
+            return 0;
+        }
+        const RAW_SLOTS: u64 = 16;
+        const GDN_SCALE_FLOATS: u64 = 64;
+        let ctx_u = ctx as u64;
+        let qsa_kv_width = (self.num_key_value_heads as u64).saturating_mul(self.head_dim as u64);
+        let kv_per_qsa = 2u64.saturating_mul(ctx_u).saturating_mul(qsa_kv_width).saturating_mul(2);
+        let raw_rows = if compact_raw { RAW_SLOTS } else { ctx_u };
+        let raw_per_qsa = raw_rows.saturating_mul(self.indexer_head_dim as u64).saturating_mul(4);
+        let pool_grain = 32u64.saturating_mul(self.indexer_compress_ratio as u64).max(1);
+        let pool_tiles = ctx_u.saturating_add(pool_grain - 1) / pool_grain;
+        let pool_elem = if qsa_pool_bf16 { 2u64 } else { 4u64 };
+        let pool_per_qsa =
+            pool_tiles.saturating_mul(32).saturating_mul(self.indexer_head_dim as u64).saturating_mul(pool_elem);
+        let qsa_total =
+            (self.qsa_layer_count() as u64).saturating_mul(kv_per_qsa.saturating_add(raw_per_qsa).saturating_add(pool_per_qsa));
+
+        let gdn_state_elems = (self.linear_num_value_heads as u64)
+            .saturating_mul(self.linear_key_head_dim as u64)
+            .saturating_mul(self.linear_value_head_dim as u64)
+            .saturating_add(GDN_SCALE_FLOATS);
+        let gdn_state_per_layer = gdn_state_elems.saturating_mul(4);
+        let gdn_qkv_width = 2u64
+            .saturating_mul(self.linear_num_key_heads as u64)
+            .saturating_mul(self.linear_key_head_dim as u64)
+            .saturating_add((self.linear_num_value_heads as u64).saturating_mul(self.linear_value_head_dim as u64));
+        let conv_hist = (self.linear_conv_kernel_dim.saturating_sub(1)).max(0) as u64;
+        let gdn_conv_per_layer = gdn_qkv_width.saturating_mul(conv_hist).saturating_mul(4);
+        let gdn_total = (self.gdn_layer_count() as u64).saturating_mul(gdn_state_per_layer.saturating_add(gdn_conv_per_layer));
+        qsa_total.saturating_add(gdn_total)
+    }
+}
+
+fn check_dense_dim_range(val: Option<i64>, name: &str) -> Result<(), String> {
+    match val {
+        Some(v) if (1..=MAX_DENSE_INT).contains(&v) => Ok(()),
+        _ => Err(format!("qwen4 dense derived dimension overflow or non-positive: {name}")),
+    }
 }
 
 fn require_dense_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Result<i64, String> {
@@ -257,12 +319,24 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
         }
     }
 
+    let vocab_size = require_dense_int(text_cfg, "vocab_size", 248320)?;
     let hidden_size = require_dense_int(text_cfg, "hidden_size", QWEN4_HIDDEN_SIZE)?;
     let num_layers = require_dense_int(text_cfg, "num_hidden_layers", 40)?;
     let intermediate_size = require_dense_int(text_cfg, "intermediate_size", QWEN4_DENSE_INTERMEDIATE_SIZE)?;
     let hc_count = require_dense_int(text_cfg, "hc_count", 4)?;
+    let hc_lowrank = require_dense_int(text_cfg, "hc_lowrank", 320)?;
+    let num_attention_heads = require_dense_int(text_cfg, "num_attention_heads", 16)?;
+    let num_key_value_heads = require_dense_int(text_cfg, "num_key_value_heads", 2)?;
     let head_dim = require_dense_int(text_cfg, "head_dim", 256)?;
+    let linear_num_key_heads = require_dense_int(text_cfg, "linear_num_key_heads", 16)?;
+    let linear_num_value_heads = require_dense_int(text_cfg, "linear_num_value_heads", 32)?;
+    let linear_key_head_dim = require_dense_int(text_cfg, "linear_key_head_dim", 128)?;
+    let linear_value_head_dim = require_dense_int(text_cfg, "linear_value_head_dim", 128)?;
+    let linear_conv_kernel_dim = require_dense_int(text_cfg, "linear_conv_kernel_dim", 4)?;
     let max_pos = require_dense_int(text_cfg, "max_position_embeddings", QWEN4_MAX_POSITION_EMBEDDINGS)?;
+    if vocab_size <= 0 {
+        return Err(format!("qwen4 dense requires vocab_size > 0, got {vocab_size}"));
+    }
     if hidden_size <= 0 {
         return Err(format!("qwen4 dense requires hidden_size > 0, got {hidden_size}"));
     }
@@ -275,8 +349,29 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
     if hc_count <= 1 {
         return Err(format!("qwen4 dense requires hc_count > 1, got {hc_count}"));
     }
+    if hc_lowrank <= 0 {
+        return Err(format!("qwen4 dense requires hc_lowrank > 0, got {hc_lowrank}"));
+    }
+    if num_attention_heads <= 0 || num_key_value_heads <= 0 || num_attention_heads % num_key_value_heads != 0 {
+        return Err(format!(
+            "qwen4 dense requires positive num_attention_heads divisible by num_key_value_heads, got {num_attention_heads}/{num_key_value_heads}"
+        ));
+    }
     if head_dim <= 0 {
         return Err(format!("qwen4 dense requires head_dim > 0, got {head_dim}"));
+    }
+    if linear_num_key_heads <= 0
+        || linear_num_value_heads <= 0
+        || linear_num_value_heads % linear_num_key_heads != 0
+        || linear_key_head_dim <= 0
+        || linear_value_head_dim <= 0
+    {
+        return Err(format!(
+            "qwen4 dense requires positive linear_num_value_heads divisible by linear_num_key_heads, got {linear_num_value_heads}/{linear_num_key_heads}"
+        ));
+    }
+    if linear_conv_kernel_dim <= 0 {
+        return Err(format!("qwen4 dense requires linear_conv_kernel_dim > 0, got {linear_conv_kernel_dim}"));
     }
     if max_pos <= 0 {
         return Err(format!("qwen4 dense requires max_position_embeddings > 0, got {max_pos}"));
@@ -380,6 +475,17 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
         Some(_) => return Err("qwen4 dense layer_types must be a list of length num_hidden_layers".into()),
     };
 
+    check_dense_dim_range(hc_count.checked_mul(hidden_size), "Wide")?;
+    let gdn_key = linear_num_key_heads.checked_mul(linear_key_head_dim);
+    let gdn_val = linear_num_value_heads.checked_mul(linear_value_head_dim);
+    check_dense_dim_range(gdn_key, "GdnKeyWidth")?;
+    check_dense_dim_range(gdn_val, "GdnValueWidth")?;
+    check_dense_dim_range(gdn_key.and_then(|k| k.checked_mul(2)).and_then(|k2| gdn_val.and_then(|v| k2.checked_add(v))), "GdnQkvWidth")?;
+    check_dense_dim_range(num_attention_heads.checked_mul(2).and_then(|h| h.checked_mul(head_dim)), "QsaQWidth")?;
+    check_dense_dim_range(num_key_value_heads.checked_mul(head_dim), "QsaKvWidth")?;
+    check_dense_dim_range(indexer_n_heads.checked_add(indexer_kv_heads).and_then(|h| h.checked_mul(indexer_head_dim)), "QsaIdxWidth")?;
+    check_dense_dim_range(num_attention_heads.checked_mul(head_dim), "QsaOutWidth")?;
+
     let model_type = text_cfg
         .get("model_type")
         .and_then(Value::as_str)
@@ -387,10 +493,20 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
         .to_string();
     Ok(Qwen4DenseConfig {
         model_type,
+        vocab_size,
         hidden_size,
         num_hidden_layers: num_layers,
         intermediate_size,
         hc_count,
+        hc_lowrank,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        linear_num_key_heads,
+        linear_num_value_heads,
+        linear_key_head_dim,
+        linear_value_head_dim,
+        linear_conv_kernel_dim,
         indexer_n_heads,
         indexer_kv_heads,
         indexer_head_dim,

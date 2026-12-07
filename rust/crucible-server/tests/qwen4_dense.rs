@@ -221,3 +221,178 @@ fn startup_rejects_dflash_and_bad_configs_on_dense_and_skips_moe_only_auto_helpe
 
     let _ = fs::remove_dir_all(&ckpt);
 }
+
+fn write_synthetic_2layer_dense_pack(dir: &Path, hidden: i64, inter: i64) {
+    fs::create_dir_all(dir).unwrap();
+    let cfg = format!(
+        r#"{{
+            "model_type": "qwen4",
+            "text_config": {{
+                "model_type": "qwen4_text",
+                "vocab_size": 1024,
+                "hidden_size": {hidden},
+                "num_hidden_layers": 2,
+                "intermediate_size": {inter},
+                "hc_count": 4,
+                "hc_lowrank": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "linear_num_key_heads": 4,
+                "linear_num_value_heads": 8,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "indexer_n_heads": 16,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 256,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "output_gate_type": "silu",
+                "layer_types": ["linear_attention", "indexed_attention"],
+                "max_position_embeddings": 1048576
+            }}
+        }}"#
+    );
+    fs::write(dir.join("config.json"), cfg).unwrap();
+    // Minimal index + synthetic shard file so uma_fit::measure_checkpoint measures non-zero weights.
+    fs::write(
+        dir.join("model.safetensors.index.json"),
+        r#"{"metadata":{"total_size":16106127360},"weight_map":{"model.embed_tokens.weight":"model-00001-of-00001.safetensors"}}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn qwen4_dense_full_geometry_and_exact_slot_bytes_match_cpp() {
+    let dir = scratch_dir("geom-slot");
+    write_synthetic_2layer_dense_pack(&dir, 2048, 12288);
+    let info = qwen4_dense_config(&dir).expect("valid 2-layer dense config");
+    assert_eq!(info.vocab_size, 1024);
+    assert_eq!(info.hc_lowrank, 64);
+    assert_eq!(info.num_attention_heads, 4);
+    assert_eq!(info.num_key_value_heads, 2);
+    assert_eq!(info.head_dim, 256);
+    assert_eq!(info.linear_num_key_heads, 4);
+    assert_eq!(info.linear_num_value_heads, 8);
+    assert_eq!(info.linear_key_head_dim, 128);
+    assert_eq!(info.linear_value_head_dim, 128);
+    assert_eq!(info.linear_conv_kernel_dim, 4);
+    assert_eq!(info.qsa_layer_count(), 1);
+    assert_eq!(info.gdn_layer_count(), 1);
+
+    // Exact per-slot math at ctx = 262144 for this 2-layer pack (1 QSA + 1 GDN):
+    // QSA K+V: 2 * 262144 * (2*256) * 2 = 536,870,912 B
+    // QSA raw (compact=16): 16 * 256 * 4 = 16,384 B
+    // QSA pool (FP32, compress=4): ceil(262144/128) * 32 * 256 * 4 = 2048 * 32768 = 67,108,864 B
+    // GDN state+scale: (8*128*128 + 64) * 4 = 524,544 B
+    // GDN conv: (2*4*128 + 8*128) * 3 * 4 = 2048 * 12 = 24,576 B
+    let expected_fp32 = 536_870_912u64 + 16_384 + 67_108_864 + 524_544 + 24_576;
+    assert_eq!(info.slot_state_bytes(262_144, false, true), expected_fp32);
+    let expected_bf16 = 536_870_912u64 + 16_384 + (67_108_864 / 2) + 524_544 + 24_576;
+    assert_eq!(info.slot_state_bytes(262_144, true, true), expected_bf16);
+
+    // Invalid attention / linear geometry must fail closed.
+    let bad_geom = scratch_dir("bad-geom");
+    for (snippet, needle) in [
+        (r#""num_attention_heads": 7, "num_key_value_heads": 2"#, "num_attention_heads"),
+        (r#""linear_num_key_heads": 5, "linear_num_value_heads": 8"#, "linear_num_value_heads"),
+        (r#""hc_lowrank": 0"#, "hc_lowrank"),
+        (r#""vocab_size": 0"#, "vocab_size"),
+        (r#""linear_conv_kernel_dim": 0"#, "linear_conv_kernel_dim"),
+    ] {
+        let c = bad_geom.join(needle);
+        write_config(
+            &c,
+            &format!(
+                r#"{{"model_type":"qwen4_text","hidden_size":2048,"num_hidden_layers":2,"intermediate_size":12288,{snippet}}}"#
+            ),
+        );
+        let err = qwen4_dense_config(&c).expect_err(snippet);
+        assert!(err.contains(needle), "err={err:?} missing {needle:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&bad_geom);
+}
+
+#[test]
+fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
+    use crucible_server::cli::hf_hub::HfOptions;
+    use crucible_server::cli::mtp_fetch::MtpFetchOptions;
+    use crucible_server::cli::plugin_link::{checkpoint_family, resolve_plugin};
+    use crucible_server::cli::uma_fit::{measure_checkpoint, recommend_defaults, HostMemory, MemoryClass};
+    use crucible_server::cli::zero_config::prepare_serve_with;
+
+    let dir = scratch_dir("e2e-dense");
+    write_synthetic_2layer_dense_pack(&dir, 2048, 12288);
+    // Even if a stray ngram_embedding.safetensors is placed in a dense dir, dense ignores PLE bytes.
+    fs::write(dir.join("ngram_embedding.safetensors"), vec![0u8; 4096]).unwrap();
+
+    let fp = measure_checkpoint(&dir);
+    assert!(fp.is_qwen4);
+    assert!(fp.is_qwen4_dense);
+    assert!(!fp.is_hy4);
+    assert_eq!(fp.ple_bytes, 0, "dense checkpoint must never charge PLE bytes");
+    assert_eq!(fp.weights_bytes, 16_106_127_360);
+    assert!(fp.slot_256k_bytes > 0 && fp.slot_256k_bytes < 1_000_000_000);
+
+    // 96 GB Strix Halo with a 15 GiB dense pack (no 20 GB PLE) fits 4 full 256K streams comfortably.
+    let host_96 = HostMemory {
+        mem_total_kb: Some(93 * 1024 * 1024),
+        mem_available_kb: Some(88 * 1024 * 1024),
+        kfd_gfx: vec!["gfx1151".into()],
+        class: MemoryClass::Mid96G,
+    };
+    let rec96 = recommend_defaults(&host_96, &fp, false).expect("96G dense defaults");
+    assert_eq!(rec96.streams, 4);
+    assert_eq!(rec96.ctx, 262_144);
+    assert_eq!(rec96.short_streams, 0);
+    assert_eq!(rec96.conversation_cache_mib, 4096);
+
+    // Zero-config prepare_serve_with injects auto-fit flags, skips PLE and MTP fetch cleanly.
+    let argv: Vec<String> = ["crucible", dir.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+    let prep = prepare_serve_with(
+        &argv,
+        None,
+        &host_96,
+        &HfOptions::default(),
+        &MtpFetchOptions { offline: true, ..MtpFetchOptions::default() },
+    )
+    .expect("zero-config dense prepare");
+    assert!(!prep.set_ple_host);
+    assert!(prep.argv.windows(2).any(|w| w == ["--streams", "4"]), "argv={:?}", prep.argv);
+    assert!(prep.argv.windows(2).any(|w| w == ["--ctx", "262144"]), "argv={:?}", prep.argv);
+
+    // Plugin routing resolves libcrucible_qwen4.so for dense checkpoints.
+    let plugin_dir = dir.join("plugins");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    let q4_so = plugin_dir.join("libcrucible_qwen4.so");
+    fs::write(&q4_so, b"stub").unwrap();
+    let fake_root = dir.join("repo");
+    let default_bin = fake_root.join("build/engine/crucible-qwen4");
+    assert_eq!(checkpoint_family(&dir), "qwen4");
+    let resolved = resolve_plugin(
+        default_bin.to_str().unwrap(),
+        &dir,
+        &fake_root,
+        Some(plugin_dir.to_str().unwrap()),
+        None,
+        false,
+    )
+    .expect("resolve_plugin");
+    assert_eq!(resolved, Some((q4_so, false)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen4_dense_suppresses_spurious_ngram_ple_warning() {
+    use crucible_server::cli::run::ngram_notice_for_family;
+    // Flash-Next / Qwen4-MoE still warn when CRUCIBLE_PLE_HOST != 1.
+    assert!(ngram_notice_for_family(None, false).is_some());
+    assert!(ngram_notice_for_family(Some("0"), false).is_some());
+    assert!(ngram_notice_for_family(Some("1"), false).is_none());
+    // Qwen4-27B dense has no n-gram PLE table, so it never prints the warning.
+    assert!(ngram_notice_for_family(None, true).is_none());
+    assert!(ngram_notice_for_family(Some("0"), true).is_none());
+}

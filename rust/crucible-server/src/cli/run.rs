@@ -61,7 +61,12 @@ pub fn conversation_cache_notice(conversation_cache_mib: i64) -> Option<String> 
 
 /// ngram_notice: warn before model loading when the table uses the engine's default GPU placement.
 pub fn ngram_notice(ple_host: Option<&str>) -> Option<&'static str> {
-    if ple_host == Some("1") {
+    ngram_notice_for_family(ple_host, false)
+}
+
+/// Family-aware n-gram PLE notice: Qwen4-27B dense has no PLE table, so suppress the warning.
+pub fn ngram_notice_for_family(ple_host: Option<&str>, qwen4_dense: bool) -> Option<&'static str> {
+    if qwen4_dense || ple_host == Some("1") {
         return None;
     }
     Some(
@@ -228,13 +233,19 @@ struct Family {
     hy4_engine_options: Vec<String>,
     native_positions: i64,
     qwen4: bool,
+    qwen4_dense: bool,
 }
 
 fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
     m.s.set_engine_explicit(!args.get("engine").is_none());
     let build = m.s.root().join("build/engine");
-    let mut family =
-        Family { hy4: None, hy4_engine_options: vec![], native_positions: ROPE_NATIVE_POSITIONS, qwen4: false };
+    let mut family = Family {
+        hy4: None,
+        hy4_engine_options: vec![],
+        native_positions: ROPE_NATIVE_POSITIONS,
+        qwen4: false,
+        qwen4_dense: false,
+    };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
     let ckpt = m.fs(&checkpoint);
     let k4mc = formats::is_k4mc(&ckpt);
@@ -260,6 +271,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             }
             family.native_positions = info.max_position_embeddings;
             family.qwen4 = true;
+            family.qwen4_dense = true;
             return Ok(family);
         }
         if formats::is_qwen4_moe(&ckpt) {
@@ -818,7 +830,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             m.say(&notice);
         }
     }
-    if let Some(notice) = ngram_notice(m.s.env("CRUCIBLE_PLE_HOST").as_deref()) {
+    if let Some(notice) = ngram_notice_for_family(m.s.env("CRUCIBLE_PLE_HOST").as_deref(), family.qwen4_dense) {
         m.say(notice);
     }
     notifier.send("STATUS=loading the model");
