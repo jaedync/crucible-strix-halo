@@ -1,0 +1,19 @@
+[package]
+name = "crucible-ffi"
+version = "0.1.0"
+description = "Safe Rust wrappers over the Crucible engine C ABI (engine/ffi/crucible_c_api.h)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+links = "crucible_engine"
+
+[features]
+default = ["static-fake"]
+# Link the CPU fake library statically (for crucible-ffi unit/ABI tests) and build libcrucible_fake.so.
+static-fake = []
+# Link the real engine (libcrucible_engine.a from the CMake build in CRUCIBLE_ENGINE_BUILD_DIR) in place of the fake.
+engine = []
+
+[dependencies]
+libc = "0.2"

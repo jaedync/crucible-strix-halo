@@ -1,0 +1,1351 @@
+//! server/__main__.py main(), line by line: the options and their checks, hy4_start, the start lines and notices,
+//! the serial or batched stack, the api key file, the allowed hosts, the signal handling and the clean stop. Every
+//! collaborator goes through the Startup trait; the Python names stay in the comments.
+use super::api_key::{self, EXIT_BAD_KEY_FILE};
+use super::argparse::{Arg, Parser};
+use super::defaults::{Field, PyDefaults};
+use super::formats::{self, Num};
+use super::ip::Ip;
+use super::memory_fit;
+use super::options::{self, normalize_path, Args};
+use super::sd_notify::{Notifier, Watchdog, WatchdogOptions};
+use super::startup::{Call, Class, Flow, Raised, Startup, Stream, A, R};
+use crate::api::{MAX_COUNT, MAX_MTP_WINDOW};
+use crate::rope::{self, ROPE_ENV, ROPE_NATIVE_POSITIONS, YARN_REPLY_RESERVE};
+use crucible_chat::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// DRAFT_BLOCKS_FILE_MAX: the engine's file limit (draft_policy.h kDraftBlocksFileMax).
+pub const DRAFT_BLOCKS_FILE_MAX: u64 = 64 * 1024;
+/// WATCHDOG_STALL_DEFAULT
+pub const WATCHDOG_STALL_DEFAULT: i64 = 50;
+/// EXIT_ENGINE_STOPPED: the engine stopped or failed; the unit's Restart=on-failure starts the server again.
+pub const EXIT_ENGINE_STOPPED: i32 = 3;
+/// CTX_DEFAULT: the native RoPE context of Flash-Next; the default never turns YaRN on.
+pub const CTX_DEFAULT: i64 = 262144;
+/// CONVERSATION_CACHE_MIB_DEFAULT: the batched server only.
+pub const CONVERSATION_CACHE_MIB_DEFAULT: i64 = 9700;
+/// HOST_RESERVE_MIB_DEFAULT: sent with the default cache only.
+pub const HOST_RESERVE_MIB_DEFAULT: i64 = 11264;
+/// HY4_CTX_DEFAULT: the one-slot Hy4-flash engine has no memory fit and no conversation cache.
+pub const HY4_CTX_DEFAULT: i64 = 32768;
+/// backend.MAX_CONVERSATION_CACHE_MIB
+pub const MAX_CONVERSATION_CACHE_MIB: i64 = 131072;
+/// batch_scheduler.INTERLEAVE_MIN_ROWS
+pub const INTERLEAVE_MIN_ROWS: i64 = 300;
+/// api.MAX_ALL
+pub const MAX_ALL: &str = "max";
+/// request.MTP_WINDOW
+const MTP_WINDOW: i64 = crate::request::MTP_WINDOW;
+
+/// listen_url
+pub fn listen_url(host: Ip, port: i64) -> String {
+    match host {
+        Ip::V6(_) => format!("http://[{host}]:{port}/v1"),
+        Ip::V4(_) => format!("http://{host}:{port}/v1"),
+    }
+}
+
+/// conversation_cache_notice: one line for stderr when the conversation cache is off, else None.
+pub fn conversation_cache_notice(conversation_cache_mib: i64) -> Option<String> {
+    if conversation_cache_mib != 0 {
+        return None;
+    }
+    Some(format!(
+        "NOTICE: the conversation cache is off (--conversation-cache-mib 0): every follow-up turn prefills the whole \
+         conversation again. Use --conversation-cache-mib {CONVERSATION_CACHE_MIB_DEFAULT} --host-reserve-mib \
+         {HOST_RESERVE_MIB_DEFAULT}, the default of the batched server and ./crucible start."
+    ))
+}
+
+/// ngram_notice: warn before model loading when the table uses the engine's default GPU placement.
+pub fn ngram_notice(ple_host: Option<&str>) -> Option<&'static str> {
+    if ple_host == Some("1") {
+        return None;
+    }
+    Some(
+        "WARNING: the n-gram table uses GPU memory because CRUCIBLE_PLE_HOST is not 1. This can leave too little memory \
+         for the model and its sessions. Set CRUCIBLE_PLE_HOST=1 before you start the server to keep the table on the host.",
+    )
+}
+
+/// request_id.resolve_client_request_id_header: the flag wins over the environment variable.
+pub fn resolve_client_request_id_header(flag: Option<&str>, env: Option<&str>) -> Result<String, String> {
+    const ENV: &str = "CRUCIBLE_CLIENT_REQUEST_ID_HEADER";
+    const CREDENTIAL_HEADERS: [&str; 5] = ["authorization", "proxy-authorization", "x-api-key", "cookie", "set-cookie"];
+    let (source, name) = match flag {
+        Some(f) => ("--client-request-id-header", f.to_string()),
+        None => {
+            (ENV, env.filter(|v| !v.is_empty()).unwrap_or(crate::service::DEFAULT_CLIENT_REQUEST_ID_HEADER).to_string())
+        }
+    };
+    let repr = |s: &str| crucible_chat::qwen4::py_repr(&Value::str(s));
+    let count = name.chars().count();
+    if !(1..=64).contains(&count) || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        let short: String = name.chars().take(40).collect();
+        return Err(format!("{source}: {} is not a header name (1 to 64 letters, digits or hyphens)", repr(&short)));
+    }
+    if CREDENTIAL_HEADERS.contains(&name.to_lowercase().as_str()) {
+        return Err(format!(
+            "{source}: {} carries a credential, and the id is written to the log. Name another header, for example \
+             X-Request-Id.",
+            repr(&name)
+        ));
+    }
+    Ok(name)
+}
+
+/// format(x, "g")
+pub fn py_g(x: f64) -> String {
+    if x == 0.0 {
+        return "0".into();
+    }
+    if !x.is_finite() {
+        return if x.is_nan() {
+            "nan".into()
+        } else if x > 0.0 {
+            "inf".into()
+        } else {
+            "-inf".into()
+        };
+    }
+    let exp = format!("{x:.5e}");
+    let (mantissa, e) = exp.split_once('e').unwrap_or((&exp, "0"));
+    let e: i32 = e.parse().unwrap_or(0);
+    if (-4..6).contains(&e) {
+        let decimals = (5 - e).max(0) as usize;
+        let s = format!("{x:.decimals$}");
+        let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+        s
+    } else {
+        let m = if mantissa.contains('.') { mantissa.trim_end_matches('0').trim_end_matches('.') } else { mantissa };
+        format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
+    }
+}
+
+/// version.build_label and startup_line
+pub fn build_label(root: &Path) -> String {
+    let version = crate::version::read_version(root);
+    let commit = crate::version::git_commit(root);
+    match commit {
+        None => format!("v{version}"),
+        Some(_) if version != crate::version::UNKNOWN && at_release_tag(root, &version) => format!("v{version}"),
+        Some(c) => format!("development build {c}, based on v{version}"),
+    }
+}
+
+fn at_release_tag(root: &Path, version: &str) -> bool {
+    let out = std::process::Command::new("git")
+        .args(["-C", &root.to_string_lossy(), "tag", "--points-at", "HEAD", "--list", &format!("v{version}")])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>() == [format!("v{version}")]
+        }
+        _ => false,
+    }
+}
+
+pub fn startup_line(root: &Path) -> String {
+    let label = build_label(root);
+    match crate::version::git_commit(root) {
+        Some(c) if label.starts_with('v') => format!("Crucible {label} ({c})"),
+        _ => format!("Crucible {label}"),
+    }
+}
+
+/// A way out of main() before the try block: an exit (parser.error), a return, or an exception.
+type Early = Flow;
+
+struct Main<'a, S: Startup> {
+    s: &'a mut S,
+    parser: Parser,
+}
+
+impl<S: Startup> Main<'_, S> {
+    fn say(&mut self, text: &str) {
+        self.s.write(Stream::Stderr, &format!("{text}\n"));
+    }
+
+    /// parser.error(message)
+    fn error(&mut self, message: &str) -> Early {
+        let exit = self.parser.error(message);
+        self.s.write(Stream::Stderr, &exit.stderr);
+        Flow::Exit(exit.code)
+    }
+
+    /// A file system path of a (possibly relative) Path of the Python process.
+    fn fs(&self, p: &str) -> PathBuf {
+        if p.starts_with('/') {
+            PathBuf::from(p)
+        } else {
+            self.s.cwd().join(p)
+        }
+    }
+
+    /// Path.expanduser()
+    fn expanduser(&self, p: &str) -> Result<String, Raised> {
+        if !p.starts_with('~') {
+            return Ok(p.to_string());
+        }
+        let (user, rest) = match p.find('/') {
+            Some(i) => (&p[1..i], &p[i..]),
+            None => (&p[1..], ""),
+        };
+        let home = if user.is_empty() { self.s.env("HOME").or_else(|| home_of(None)) } else { home_of(Some(user)) };
+        match home {
+            Some(h) => Ok(normalize_path(&format!("{}{rest}", h.trim_end_matches('/')))),
+            None => Err(Raised::native("RuntimeError", "Could not determine home directory.")),
+        }
+    }
+}
+
+/// The home folder of a user (pwd.getpwnam or getpwuid).
+fn home_of(user: Option<&str>) -> Option<String> {
+    // SAFETY: getpwnam/getpwuid return a pointer into static storage or null; it is read at once.
+    unsafe {
+        let entry = match user {
+            Some(u) => {
+                let c = std::ffi::CString::new(u).ok()?;
+                libc::getpwnam(c.as_ptr())
+            }
+            None => libc::getpwuid(libc::getuid()),
+        };
+        if entry.is_null() || (*entry).pw_dir.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr((*entry).pw_dir).to_string_lossy().into_owned())
+    }
+}
+
+/// hy4_start: the family switch at start. It sets engine, model_name, native_positions, qwen4 and
+/// hy4_engine_options, and returns the Hy4-flash sampling defaults (None for another family).
+struct Family {
+    hy4: Option<Vec<(String, Num)>>,
+    hy4_engine_options: Vec<String>,
+    native_positions: i64,
+    qwen4: bool,
+}
+
+fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
+    m.s.set_engine_explicit(!args.get("engine").is_none());
+    let build = m.s.root().join("build/engine");
+    let mut family =
+        Family { hy4: None, hy4_engine_options: vec![], native_positions: ROPE_NATIVE_POSITIONS, qwen4: false };
+    let checkpoint = args.str("checkpoint").unwrap_or_default();
+    let ckpt = m.fs(&checkpoint);
+    let k4mc = formats::is_k4mc(&ckpt);
+    let engram = args.str("hy4_engram");
+    let view = args.str("hy4_view");
+    if (engram.is_some() || view.is_some()) && !(k4mc && formats::is_hy4(&ckpt)) {
+        return Err(
+            m.error("--hy4-engram and --hy4-view are for a K4-MC pack (crucible_pack.json format hy4-exl3-mc) only")
+        );
+    }
+    let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
+    if !formats::is_hy4(&ckpt) {
+        if formats::is_qwen4(&ckpt) {
+            if args.get("engine").is_none() {
+                args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
+            }
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::QWEN4_MODEL_NAME.into()));
+            }
+            family.native_positions = formats::QWEN4_MAX_POSITION_EMBEDDINGS;
+            family.qwen4 = true;
+            return Ok(family);
+        }
+        if args.get("dflash").str().is_some() {
+            return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+        }
+        if args.get("engine").is_none() {
+            args.set("engine", Arg::Str(path_text(build.join("crucible"))));
+        }
+        return Ok(family);
+    }
+    if k4mc {
+        let Some(engram) = engram else {
+            return Err(m.error("a K4-MC pack has no Engram tables: give --hy4-engram <the kusuriya pack folder>"));
+        };
+        family.hy4_engine_options =
+            vec!["--view".into(), view.unwrap_or_else(|| formats::K4MC_VIEWS[0].into()), "--engram".into(), engram];
+    }
+    if args.get("engine").is_none() {
+        args.set("engine", Arg::Str(path_text(build.join(formats::HY4_ENGINE_NAME))));
+    }
+    if args.str("model_name").unwrap_or_default().is_empty() {
+        args.set("model_name", Arg::Str(formats::HY4_MODEL_NAME.into()));
+    }
+    let set = |d: &str| !args.get(d).is_none();
+    let refused = [
+        ("--serial", args.flag("serial")),
+        ("--conversation-cache-mib", args.int("conversation_cache_mib").is_some_and(|v| v != 0)),
+        ("--short-streams", args.int("short_streams").is_some_and(|v| v != 0)),
+        ("--fit", set("fit")),
+        ("--admission-reserve-mib", set("admission_reserve_mib")),
+        ("--draft-blocks", set("draft_blocks")),
+        ("--draft-capture", set("draft_capture")),
+        ("--dflash", set("dflash")),
+        ("--mtp-window", args.int("mtp_window") != Some(MTP_WINDOW)),
+        ("--state-dir", set("state_dir")),
+    ];
+    for (flag, used) in refused {
+        if used {
+            return Err(m.error(&format!(
+                "{flag} is an option of the Flash-Next engine; the Hy4-flash engine (step a) runs one slot with spec 0 and \
+                 no conversation cache"
+            )));
+        }
+    }
+    if !matches!(args.int("streams"), None | Some(1)) {
+        return Err(m.error("the Hy4-flash engine runs one slot (step a): use --streams 1"));
+    }
+    match formats::generation_defaults(&ckpt) {
+        Ok(d) => {
+            family.hy4 = Some(d);
+            Ok(family)
+        }
+        Err(e) if e.is_value_error() => Err(m.error(&format!("{checkpoint}: {}", e.text))),
+        Err(e) => Err(Flow::Raise(Raised::native(e.kind, e.text))),
+    }
+}
+
+/// dict a | dict b (the right side wins; a new key goes to the end).
+fn merge(a: &[(String, Num)], b: &[(String, Num)]) -> Vec<(String, Num)> {
+    let mut out = a.to_vec();
+    for (k, v) in b {
+        match out.iter_mut().find(|(n, _)| n == k) {
+            Some(slot) => slot.1 = *v,
+            None => out.push((k.clone(), *v)),
+        }
+    }
+    out
+}
+
+fn fields_of(sampling: &[(String, Num)], count: &Field) -> Vec<(String, Field)> {
+    let mut f: Vec<(String, Field)> = sampling.iter().map(|(k, v)| (k.clone(), Field::Num(*v))).collect();
+    f.push(("max_tokens".into(), count.clone()));
+    f
+}
+
+/// main(): what the process does, as the Python main() returns or raises.
+pub fn main<S: Startup>(s: &mut S) -> Flow {
+    let version = crate::version::read_version(&s.root());
+    let parser = options::parser(&s.prog(), &version, s.columns());
+    let argv = s.argv();
+    let parsed = parser.parse_args(argv.get(1..).unwrap_or(&[]));
+    let mut m = Main { s, parser };
+    let mut args = match parsed {
+        Ok(ns) => Args(ns),
+        Err(exit) => {
+            if !exit.stdout.is_empty() {
+                m.s.write(Stream::Stdout, &exit.stdout);
+            }
+            if !exit.stderr.is_empty() {
+                m.s.write(Stream::Stderr, &exit.stderr);
+            }
+            return Flow::Exit(exit.code);
+        }
+    };
+    match start(&mut m, &mut args) {
+        Ok(flow) | Err(flow) => flow,
+    }
+}
+
+fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
+    let family = hy4_start(m, args)?;
+    let hy4 = family.hy4.clone();
+    // Qwen4: thinking on by default (the Qwen card; template effort high).
+    let default_thinking =
+        args.str("default_thinking").unwrap_or_else(|| if family.qwen4 { "on" } else { "off" }.into()) == "on";
+    // The three service names leave the environment here, so that no later child process inherits them.
+    let pid = m.s.pid();
+    let log = m.s.log();
+    let mut notifier = {
+        let s = &mut *m.s;
+        Notifier::from_environ(&mut |name| s.env_pop(name), pid, log.clone())
+    };
+    let systemd = args.flag("systemd");
+    if !systemd {
+        // Without the flag nothing changes: the server sends nothing, whatever the environment holds.
+        notifier = Notifier::disabled(log.clone());
+    } else if !notifier.enabled() {
+        let tail = notifier.refused.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+        return Err(m.error(&format!("--systemd needs NOTIFY_SOCKET (run it from a systemd Type=notify unit){tail}")));
+    }
+    let notifier = Arc::new(notifier);
+    if args.int("watchdog_stall_seconds").is_some() && !systemd {
+        return Err(m.error("--watchdog-stall-seconds needs --systemd"));
+    }
+    let stall = args.int("watchdog_stall_seconds").unwrap_or(WATCHDOG_STALL_DEFAULT);
+    if !(10..=600).contains(&stall) {
+        return Err(m.error("--watchdog-stall-seconds must be in [10,600]"));
+    }
+    let serial = args.flag("serial");
+    if serial && !args.get("fit").is_none() {
+        return Err(m.error("--fit applies to the batched server only; remove it with --serial"));
+    }
+    if serial && !args.get("streams").is_none() {
+        return Err(m.error("--serial runs one request at a time; do not use it with --streams"));
+    }
+    if !serial && args.get("streams").is_none() {
+        args.set("streams", Arg::Int(1)); // #84: the batched stack is the default.
+    }
+    // Public issue #21: a start with no flags gets the context and cache of ./crucible start.
+    if args.get("ctx").is_none() {
+        args.set("ctx", Arg::Int(if hy4.is_none() { CTX_DEFAULT } else { HY4_CTX_DEFAULT }));
+    }
+    if args.get("conversation_cache_mib").is_none() {
+        args.set("conversation_cache_mib", Arg::Int(0));
+        if hy4.is_none() && !serial {
+            args.set("conversation_cache_mib", Arg::Int(CONVERSATION_CACHE_MIB_DEFAULT));
+            if args.get("host_reserve_mib").is_none() {
+                args.set("host_reserve_mib", Arg::Int(HOST_RESERVE_MIB_DEFAULT));
+            }
+        }
+    }
+    // These options exist only in the batched stack: None means "not given", so that --serial can refuse them.
+    for (flag, dest) in [
+        ("--slot-resume", "slot_resume"),
+        ("--slot-checkpoints", "slot_checkpoints"),
+        ("--packed-op", "packed_op"),
+        ("--prefill-interleave", "prefill_interleave"),
+        ("--interleave-min-rows", "interleave_min_rows"),
+        ("--draft-capture", "draft_capture"),
+        ("--draft-blocks", "draft_blocks"),
+        ("--admission-reserve-mib", "admission_reserve_mib"),
+    ] {
+        if serial && !args.get(dest).is_none() {
+            return Err(m.error(&format!("{flag} needs the batched stack; do not use it with --serial")));
+        }
+    }
+    if args.get("packed_op").is_none() {
+        args.set("packed_op", Arg::Str("verify_step".into()));
+    }
+    if args.get("prefill_interleave").is_none() {
+        args.set("prefill_interleave", Arg::Int(10));
+    }
+    if args.get("interleave_min_rows").is_none() {
+        args.set("interleave_min_rows", Arg::Int(INTERLEAVE_MIN_ROWS));
+    }
+    let room = args.str("thinking_answer_room").unwrap_or_default();
+    let room_count = (room != "auto").then(|| decimal(&room)).flatten();
+    if room != "auto" && room_count.is_none_or(|n| n > 262144) {
+        return Err(m.error("--thinking-answer-room must be auto or a token count in [0,262144]"));
+    }
+    // try: ... except ApiError as error: parser.error(f"{error} (server default)")
+    let mut sampling: Vec<(String, Num)> = vec![];
+    for name in ["temperature", "top_k", "top_p", "min_p", "presence_penalty"] {
+        match args.get(name) {
+            Arg::Float(f) => sampling.push((name.into(), Num::Float(*f))),
+            Arg::Int(i) => sampling.push((name.into(), Num::Int(*i))),
+            _ => {}
+        }
+    }
+    let count_text = args.str("default_max_tokens").unwrap_or_default();
+    if count_text != MAX_ALL && decimal(&count_text).is_none() {
+        return Err(m.error(&format!("--default-max-tokens must be a count in [1,{MAX_COUNT}] or {MAX_ALL}")));
+    }
+    if let Some(h) = &hy4 {
+        // The vendor sampling (generation_config.json) under the serve flags; no draft head (spec 0).
+        sampling = merge(&merge(h, &sampling), &[("spec".into(), Num::Int(0)), ("max_spec".into(), Num::Int(0))]);
+    }
+    let count =
+        if count_text == MAX_ALL { Field::Max } else { Field::Num(Num::Int(decimal(&count_text).unwrap_or(i64::MAX))) };
+    let mut non_thinking = None;
+    if family.qwen4 {
+        // Apply the Qwen model card defaults for the request's thinking mode, under any serve flags.
+        let vendor_nt: Vec<(String, Num)> =
+            formats::VENDOR_NON_THINKING.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        match PyDefaults::checked(fields_of(&merge(&vendor_nt, &sampling), &count)) {
+            Ok(d) => non_thinking = Some(d),
+            Err(e) => return Err(m.error(&format!("{e} (server default)"))),
+        }
+        let vendor: Vec<(String, Num)> = formats::VENDOR_THINKING.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        sampling = merge(&vendor, &sampling);
+    }
+    let mut fields = fields_of(&sampling, &count);
+    if let Some(nt) = non_thinking {
+        fields.push(("non_thinking".into(), Field::NonThinking(Box::new(nt))));
+    }
+    let defaults = match PyDefaults::checked(fields) {
+        Ok(d) => d,
+        Err(e) => return Err(m.error(&format!("{e} (server default)"))),
+    };
+    let mtp_window = args.int("mtp_window").unwrap_or(MTP_WINDOW);
+    if !(0..=MAX_MTP_WINDOW).contains(&mtp_window) {
+        return Err(m.error(&format!("--mtp-window must be in [0,{MAX_MTP_WINDOW}]")));
+    }
+    let draft_capture = args.str("draft_capture");
+    if draft_capture.as_deref().is_some_and(|p| !p.starts_with('/')) {
+        return Err(m.error("--draft-capture must be an absolute directory path"));
+    }
+    let capture_mode = args.str("draft_capture_mode").unwrap_or_default();
+    let draft_stats = args.flag("draft_stats");
+    if draft_stats && (draft_capture.is_none() || capture_mode != "counts" || serial) {
+        return Err(m.error("--draft-stats needs --draft-capture in counts mode and the batch server"));
+    }
+    let max_gib = args.int("draft_capture_max_gib");
+    if draft_capture.is_none() && (capture_mode != "counts" || max_gib.is_some()) {
+        return Err(m.error("--draft-capture-mode and --draft-capture-max-gib need --draft-capture"));
+    }
+    if max_gib.is_some_and(|g| capture_mode != "tokens" || !(1..=1024).contains(&g)) {
+        return Err(m.error("--draft-capture-max-gib needs --draft-capture-mode tokens and a value in [1,1024]"));
+    }
+    if let Some(blocks) = args.str("draft_blocks") {
+        let meta = std::fs::metadata(m.fs(&blocks));
+        if !blocks.starts_with('/') || !meta.as_ref().is_ok_and(|md| md.is_file()) {
+            return Err(m.error("--draft-blocks must be an absolute path of an existing file"));
+        }
+        // The engine reads at most 64 KiB (kDraftBlocksFileMax).
+        let size = meta.map(|md| md.len()).unwrap_or(0);
+        if !(size > 0 && size <= DRAFT_BLOCKS_FILE_MAX) {
+            return Err(m.error(&format!("--draft-blocks must be a file of 1 to {DRAFT_BLOCKS_FILE_MAX} bytes")));
+        }
+    }
+    let conversation_cache_mib = args.int("conversation_cache_mib").unwrap_or(0);
+    if let Some(dflash) = args.str("dflash") {
+        let dflash = m.expanduser(&dflash).map_err(Flow::Raise)?;
+        args.set("dflash", Arg::Str(dflash.clone()));
+        if !serial {
+            return Err(m.error("--dflash requires --serial (batched mode does not support DFlash2 yet)"));
+        }
+        if conversation_cache_mib != 0 || args.int("session_replay").is_some_and(|v| v != 0) {
+            return Err(m.error("--dflash does not support --conversation-cache-mib or --session-replay yet"));
+        }
+        if !m.fs(&dflash).is_dir() {
+            return Err(m.error("--dflash must be an existing directory"));
+        }
+    }
+    let min_thinking = args.int("min_thinking_tokens").unwrap_or(0);
+    if !(0..=262144).contains(&min_thinking) {
+        return Err(m.error("--min-thinking-tokens must be in [0,262144]"));
+    }
+    let max_thinking = args.int("max_thinking_tokens");
+    if max_thinking.is_some_and(|v| !(1..=262144).contains(&v)) {
+        return Err(m.error("--max-thinking-tokens must be in [1,262144]"));
+    }
+    // Y2: above native_positions the engine needs a YaRN word; at or below it every request stays plain.
+    let native = family.native_positions;
+    let ctx = args.int("ctx").unwrap_or(CTX_DEFAULT);
+    let env_word = m.s.env(ROPE_ENV);
+    if let Some(e) = rope::context_error(ctx, env_word.as_deref(), native) {
+        return Err(m.error(&e));
+    }
+    let (mut rope_reserve, mut rope_word) = (None, None);
+    let word = env_word
+        .clone()
+        .filter(|w| !w.is_empty())
+        .or_else(|| rope::implied_word(ctx, env_word.as_deref(), native).map(str::to_string));
+    let yarn_reply_reserve = args.int("yarn_reply_reserve");
+    if rope::reserve_word(word.as_deref()) {
+        rope_reserve = Some(yarn_reply_reserve.unwrap_or(YARN_REPLY_RESERVE));
+        rope_word = word.clone();
+    }
+    if yarn_reply_reserve.is_some() && rope_reserve.is_none_or(|r| !(1..=MAX_COUNT).contains(&r)) {
+        return Err(m.error(&format!(
+            "--yarn-reply-reserve needs a count in [1,{MAX_COUNT}] and a YaRN context (--ctx above 262144 or {ROPE_ENV}=auto:2 \
+             or auto:4)"
+        )));
+    }
+    let prefill = args.int("prefill");
+    if !(0..=MAX_CONVERSATION_CACHE_MIB).contains(&conversation_cache_mib)
+        || prefill.is_some_and(|p| !(0..=4096).contains(&p))
+    {
+        return Err(m.error(&format!(
+            "The cache must fit 0..{MAX_CONVERSATION_CACHE_MIB} MiB. Prefill rows must fit 0..4096."
+        )));
+    }
+    let short_streams = args.int("short_streams").unwrap_or(0);
+    let short_ctx = args.int("short_ctx").unwrap_or(0);
+    let streams = args.int("streams");
+    if (short_streams != 0 || short_ctx != 0)
+        && (serial || !(0 < short_streams && Some(short_streams) < streams) || !(0 < short_ctx && short_ctx < ctx))
+    {
+        return Err(m.error("--short-streams needs 1..streams-1 slots (not with --serial) and --short-ctx below --ctx"));
+    }
+    let host_reserve = args.int("host_reserve_mib");
+    if host_reserve.is_some_and(|h| conversation_cache_mib == 0 || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
+        return Err(m.error(&format!(
+            "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
+        )));
+    }
+    let admission = args.int("admission_reserve_mib");
+    if admission.is_some_and(|a| !(1024..=1048576).contains(&a)) {
+        return Err(m.error("--admission-reserve-mib must be in [1024,1048576] MiB"));
+    }
+    if args.int("session_replay").is_some_and(|v| v != 0) && conversation_cache_mib == 0 {
+        return Err(m.error("--session-replay needs --conversation-cache-mib"));
+    }
+    // User decision (Oct 4): replay is the default whenever a conversation cache exists.
+    let session_replay = args.int("session_replay").unwrap_or(if conversation_cache_mib != 0 { 1 } else { 0 });
+    if args.int("extend_tool_tails").is_some_and(|v| v != 0) && session_replay == 0 {
+        return Err(m.error("--extend-tool-tails needs session replay (a conversation cache)"));
+    }
+    let extend_tool_tails = args.int("extend_tool_tails").unwrap_or(session_replay);
+    let mut state_dir = args.str("state_dir");
+    if let Some(dir) = state_dir.clone() {
+        if serial || session_replay == 0 {
+            return Err(m.error("--state-dir needs session replay (a conversation cache) and not --serial"));
+        }
+        if let Some(e) = rope::state_dir_error(env_word.as_deref(), ctx, native) {
+            return Err(m.error(&e));
+        }
+        let expanded = m.expanduser(&dir).map_err(Flow::Raise)?;
+        let absolute = if expanded.starts_with('/') {
+            expanded
+        } else {
+            normalize_path(&format!("{}/{expanded}", m.s.cwd().to_string_lossy()))
+        };
+        state_dir = Some(absolute);
+    }
+    let cache_idle = args.int("cache_idle_minutes");
+    if cache_idle.is_some_and(|c| serial || conversation_cache_mib == 0 || !(1..=10080).contains(&c)) {
+        return Err(
+            m.error("--cache-idle-minutes needs --conversation-cache-mib, a value in [1,10080], and not --serial")
+        );
+    }
+    let probation = args.int("cache_probation");
+    if probation.is_some() && (serial || conversation_cache_mib == 0) {
+        return Err(m.error("--cache-probation needs --conversation-cache-mib and not --serial"));
+    }
+    let per_day = args.int("state_disk_write_gib_per_day");
+    if per_day.is_some_and(|d| state_dir.is_none() || !(0..=65536).contains(&d)) {
+        return Err(m.error("--state-disk-write-gib-per-day needs --state-dir and a value in [0,65536]"));
+    }
+    let delay = args.int("state_disk_write_delay_ms");
+    if delay.is_some_and(|d| state_dir.is_none() || !(0..=60000).contains(&d)) {
+        return Err(m.error("--state-disk-write-delay-ms needs --state-dir and a value in [0,60000]"));
+    }
+    let disk_gib = args.int("state_disk_gib");
+    if disk_gib.is_some_and(|g| state_dir.is_none() || !(1..=65536).contains(&g)) {
+        return Err(m.error("--state-disk-gib needs --state-dir and a value in [1,65536]"));
+    }
+    let vision_on = args.flag("vision");
+    let max_pixels = args.int("vision_max_pixels");
+    if max_pixels.is_some_and(|p| !vision_on || !(65536..=4194304).contains(&p)) {
+        return Err(m.error("--vision-max-pixels needs --vision and a value in [65536,4194304]"));
+    }
+    for (flag, dest, high) in
+        [("--vision-max-images", "vision_max_images", 256), ("--vision-max-image-mib", "vision_max_image_mib", 64)]
+    {
+        if args.int(dest).is_some_and(|v| !vision_on || !(1..=high).contains(&v)) {
+            return Err(m.error(&format!("{flag} needs --vision and a value in [1,{high}]")));
+        }
+    }
+    let checkpoint = args.str("checkpoint").unwrap_or_default();
+    let mut vision = None;
+    if vision_on {
+        match m.s.tower_fault(&checkpoint) {
+            Ok(Some(fault)) => return Err(m.error(&format!("--vision: {fault}"))),
+            Ok(None) => {}
+            Err(raised) => return Err(Flow::Raise(raised)),
+        }
+        let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
+        let family_pixels = if is_hy4 { formats::HY4_MAX_PIXELS } else { formats::QWEN_MAX_PIXELS };
+        // The image tokens of one request must fit the context (review F2: no aggregate pixel cap otherwise).
+        let call = Call::new(vec![])
+            .kw("max_image_tokens", A::int(ctx))
+            .kw("max_pixels", A::int(max_pixels.filter(|p| *p != 0).unwrap_or(family_pixels)))
+            .kw(
+                "max_images",
+                A::int(args.int("vision_max_images").filter(|v| *v != 0).unwrap_or(formats::VISION_MAX_IMAGES)),
+            )
+            .kw(
+                "max_image_bytes",
+                A::int(match args.int("vision_max_image_mib").filter(|v| *v != 0) {
+                    Some(mib) => mib << 20,
+                    None => formats::VISION_MAX_IMAGE_BYTES,
+                }),
+            );
+        vision = Some(m.s.vision_settings(call, if is_hy4 { "hy4" } else { "qwen" }).map_err(Flow::Raise)?);
+    }
+    let body_high = if vision_on { formats::VISION_BODY_MIB_MAX } else { 64 };
+    let max_body = args.int("max_body_mib");
+    if max_body.is_some_and(|b| !(1..=body_high).contains(&b)) {
+        let tail = if vision_on { "" } else { " without --vision" };
+        return Err(m.error(&format!("--max-body-mib must be in [1,{body_high}]{tail}")));
+    }
+    // yarn-line: the default body holds a text prompt that fills --ctx.
+    let max_body_mib = max_body.unwrap_or_else(|| {
+        body_high.min((if vision_on { formats::VISION_BODY_MIB } else { 1 }).max(formats::context_body_mib(ctx)))
+    });
+    let mut engine_options: Vec<String> = if vision_on { vec!["--vision".into(), "1".into()] } else { vec![] };
+    // Sent only when set, so the default engine command stays as before.
+    if let Some(h) = host_reserve {
+        engine_options.extend(["--host-reserve-mib".into(), h.to_string()]);
+    }
+    if let Some(a) = admission {
+        engine_options.extend(["--admission-reserve-mib".into(), a.to_string()]);
+    }
+    if let Some(b) = args.str("draft_blocks") {
+        engine_options.extend(["--draft-blocks".into(), b]);
+    }
+    if let Some(d) = args.str("dflash") {
+        engine_options.extend(["--dflash".into(), d]);
+    }
+    engine_options.extend(family.hy4_engine_options.iter().cloned());
+    let flags = match args.get("allowed_host") {
+        Arg::List(l) => l.clone(),
+        _ => vec![],
+    };
+    let mut allowed_hosts =
+        match crate::hosts::resolve_allowed_hosts(&flags, m.s.env(crate::hosts::ALLOWED_HOSTS_ENV).as_deref()) {
+            Ok(a) => a,
+            Err(e) => return Err(m.error(&e)),
+        };
+    let request_id_header = match resolve_client_request_id_header(
+        args.str("client_request_id_header").as_deref(),
+        m.s.env("CRUCIBLE_CLIENT_REQUEST_ID_HEADER").as_deref(),
+    ) {
+        Ok(h) => h,
+        Err(e) => return Err(m.error(&e)),
+    };
+    let lenient_fields =
+        match crate::lenient::resolve(args.str("lenient_fields").as_deref(), m.s.env(crate::lenient::ENV).as_deref()) {
+            Ok(l) => l,
+            Err(e) => return Err(m.error(&e)),
+        };
+    let port = args.int("port").unwrap_or(8790);
+    if !(1024..=65535).contains(&port) {
+        return Err(m.error("--port must be in [1024,65535]"));
+    }
+    let model_id = args.str("model_id").unwrap_or_default();
+    if model_id.is_empty() || model_id.chars().count() > 200 {
+        return Err(m.error("--model-id must contain 1 to 200 characters"));
+    }
+    let model_name = args.str("model_name").unwrap_or_default();
+    if model_name.chars().count() > 200 {
+        return Err(m.error("--model-name must contain at most 200 characters"));
+    }
+    let mut api_key_file = args.str("api_key_file");
+    if let Some(p) = api_key_file.clone() {
+        let p = m.expanduser(&p).map_err(Flow::Raise)?;
+        if !p.starts_with('/') {
+            return Err(m.error("--api-key-file must be an absolute path"));
+        }
+        api_key_file = Some(p);
+    }
+    let host = args.host();
+    let markers = m.s.container_markers();
+    let switch = m.s.env(api_key::CONTAINER_SWITCH);
+    let open_in_container = api_key::container_open_bind(host, switch.as_deref(), &markers);
+    if let Some(refusal) = api_key::bind_error(host, api_key_file.is_some(), open_in_container) {
+        return Err(m.error(&refusal));
+    }
+    if api_key_file.is_none() && allowed_hosts.is_none() && !open_in_container {
+        // An unkeyed server must not accept a DNS-rebinding Host, including on hand starts (owner answer 991).
+        let mut names: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()];
+        if !host.is_unspecified() {
+            names.push(match host {
+                Ip::V6(_) => format!("[{host}]"),
+                Ip::V4(_) => host.to_string(),
+            });
+        }
+        let mut unique: Vec<String> = vec![];
+        for n in names {
+            if !unique.contains(&n) {
+                unique.push(n);
+            }
+        }
+        allowed_hosts = crate::hosts::resolve_allowed_hosts(&unique, None).unwrap_or(None);
+    }
+    let mut api_gate = None;
+    if let Some(path) = &api_key_file {
+        match api_key::load_digest(Path::new(path), m.s.uid()) {
+            Ok(digest) => api_gate = Some(m.s.key_gate(digest).map_err(Flow::Raise)?),
+            Err(e) => {
+                m.say(&format!("server error: {e}"));
+                return Ok(Flow::Return(EXIT_BAD_KEY_FILE));
+            }
+        }
+    }
+    m.s.set_log_engine_text(args.flag("log_engine_errors")).map_err(Flow::Raise)?;
+    // --ctx above 262,144 alone turns YaRN on. The engine reads the word.
+    if let Some(word) = rope::implied_word(ctx, m.s.env(ROPE_ENV).as_deref(), native) {
+        m.s.env_set(ROPE_ENV, word);
+        m.say(&format!(
+            "rope: --ctx {ctx} starts the engine with {ROPE_ENV}={word} (plain at or below {native} positions, YaRN above)"
+        ));
+    }
+    // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
+    let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;
+    let mut capture = None;
+    if let Some(dir) = &draft_capture {
+        let call = Call::new(vec![A::Path(dir.clone())])
+            .kw("mode", A::str(&capture_mode))
+            .kw("max_bytes", A::int(max_gib.filter(|g| *g != 0).unwrap_or(8) << 30))
+            .kw("draft_stats", A::bool(draft_stats));
+        match m.s.draft_capture(call) {
+            Ok(c) => capture = Some(c),
+            Err(e) if e.capture_error => {
+                m.say(&format!("draft capture: {}", e.text));
+                return Ok(Flow::Return(2));
+            }
+            Err(e) => return Err(Flow::Raise(e)),
+        }
+        let mode = m.s.capture_mode(capture.as_ref().expect("made")).map_err(Flow::Raise)?;
+        m.say(&format!("draft capture: {mode} mode{}", if draft_stats { ", per-token draft stats on" } else { "" }));
+    }
+    // Hy4-flash and --dflash refuse a conversation cache: the notice would name a flag that they cannot use.
+    if hy4.is_none() && args.get("dflash").is_none() {
+        if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
+            m.say(&notice);
+        }
+    }
+    if let Some(notice) = ngram_notice(m.s.env("CRUCIBLE_PLE_HOST").as_deref()) {
+        m.say(notice);
+    }
+    notifier.send("STATUS=loading the model");
+    if systemd {
+        if let Some(w) = notifier.watchdog_seconds.filter(|w| *w != 0.0) {
+            if stall as f64 + w > 90.0 {
+                m.say(&format!(
+                    "WARNING: stall {stall} s + WatchdogSec {} s is more than 90 s: a hung engine is found later than the target.",
+                    py_g(w)
+                ));
+            }
+        }
+    }
+    let plan = Plan {
+        serial,
+        systemd,
+        stall,
+        checkpoint,
+        engine: args.str("engine").unwrap_or_default(),
+        ctx,
+        conversation_cache_mib,
+        prefill,
+        session_replay,
+        engine_options,
+        lookup: args.int("lookup").unwrap_or(7),
+        streams: args.int("streams").unwrap_or(1),
+        short_streams,
+        short_ctx,
+        packed_op: args.str("packed_op").unwrap_or_default(),
+        slot_resume: args.int("slot_resume"),
+        slot_checkpoints: args.int("slot_checkpoints"),
+        prefill_interleave: args.int("prefill_interleave").unwrap_or(10),
+        interleave_min_rows: args.int("interleave_min_rows").unwrap_or(INTERLEAVE_MIN_ROWS),
+        state_dir,
+        disk_gib,
+        probation,
+        per_day,
+        delay,
+        cache_idle,
+        mtp_window,
+        fit: args.str("fit").unwrap_or_else(|| "auto".into()),
+        draft_stats,
+        content_special_tokens: args.str("content_special_tokens").unwrap_or_default(),
+        model_id,
+        model_name,
+        clamp_max_tokens: args.flag("clamp_max_tokens"),
+        default_thinking,
+        max_body_mib,
+        room: room_count,
+        max_thinking,
+        min_thinking,
+        stream_tool_calls: args.str("stream_tool_calls").as_deref() == Some("on"),
+        end_of_turn_guard: args.str("end_of_turn_guard").as_deref() == Some("on"),
+        max_requests_per_client: args.int("max_requests_per_client").unwrap_or(0),
+        allowed_hosts,
+        request_id_header,
+        rope_reserve,
+        rope_word,
+        lenient_fields,
+        extend_tool_tails: extend_tool_tails != 0,
+        host,
+        port,
+        api_key_file,
+        open_in_container,
+        no_update_check: args.flag("no_update_check"),
+    };
+    let mut held = Held { backend: None, server: None, watchdog: None, exit_code: 0 };
+    let result = serve(m, &plan, &defaults, vision, capture.clone(), api_gate, &notifier, &mut held);
+    let mut flow: Option<Flow> = match result {
+        Ok(()) => None,
+        Err(e) if e.class == Class::KeyboardInterrupt => {
+            notifier.send("STOPPING=1\nSTATUS=stopping: saving conversation states (85 s at most)");
+            None
+        }
+        Err(e) if e.class == Class::AdmissionRefused => {
+            m.say(&format!("server error: {}", e.text));
+            Some(Flow::Return(4))
+        }
+        Err(e) if e.class == Class::Exception => {
+            m.say(&format!("server error: {}", e.text));
+            Some(Flow::Return(1))
+        }
+        Err(e) => Some(Flow::Raise(e)),
+    };
+    // finally:
+    if let Some(w) = &held.watchdog {
+        w.stop();
+    }
+    if let Some(server) = &held.server {
+        if let Err(e) = m.s.server_close(server) {
+            return Ok(Flow::Raise(e));
+        }
+    }
+    // The capture writes its last sums before the engine stops, and the engine stops even if that fails.
+    let capture_closed = match &capture {
+        Some(c) => m.s.close(c),
+        None => Ok(()),
+    };
+    if let Some(backend) = &held.backend {
+        if let Err(e) = m.s.close(backend) {
+            return Ok(Flow::Raise(e));
+        }
+        notifier.close();
+    }
+    if let Err(e) = capture_closed {
+        return Ok(Flow::Raise(e));
+    }
+    // The engine has exited: a caller in the same process (a test) gets its own handlers back.
+    if let Err(e) = m.s.restore_stop(&old_handlers) {
+        return Ok(Flow::Raise(e));
+    }
+    if flow.is_none() {
+        flow = Some(Flow::Return(held.exit_code));
+    }
+    Ok(flow.unwrap_or(Flow::Return(0)))
+}
+
+/// str.isdecimal() and int(): the value of a text of decimal digits (ASCII; a value beyond i64 is i64::MAX).
+fn decimal(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.trim_start_matches('0').parse::<i64>().unwrap_or(if text.trim_start_matches('0').is_empty() {
+        0
+    } else {
+        i64::MAX
+    }))
+}
+
+struct Plan {
+    serial: bool,
+    systemd: bool,
+    stall: i64,
+    checkpoint: String,
+    engine: String,
+    ctx: i64,
+    conversation_cache_mib: i64,
+    prefill: Option<i64>,
+    session_replay: i64,
+    engine_options: Vec<String>,
+    lookup: i64,
+    streams: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    packed_op: String,
+    slot_resume: Option<i64>,
+    slot_checkpoints: Option<i64>,
+    prefill_interleave: i64,
+    interleave_min_rows: i64,
+    state_dir: Option<String>,
+    disk_gib: Option<i64>,
+    probation: Option<i64>,
+    per_day: Option<i64>,
+    delay: Option<i64>,
+    cache_idle: Option<i64>,
+    mtp_window: i64,
+    fit: String,
+    draft_stats: bool,
+    content_special_tokens: String,
+    model_id: String,
+    model_name: String,
+    clamp_max_tokens: bool,
+    default_thinking: bool,
+    max_body_mib: i64,
+    room: Option<i64>,
+    max_thinking: Option<i64>,
+    min_thinking: i64,
+    stream_tool_calls: bool,
+    end_of_turn_guard: bool,
+    max_requests_per_client: i64,
+    allowed_hosts: Option<crate::hosts::Allowed>,
+    request_id_header: String,
+    rope_reserve: Option<i64>,
+    rope_word: Option<String>,
+    lenient_fields: bool,
+    extend_tool_tails: bool,
+    host: Ip,
+    port: i64,
+    api_key_file: Option<String>,
+    open_in_container: bool,
+    no_update_check: bool,
+}
+
+struct Held<O> {
+    backend: Option<O>,
+    server: Option<O>,
+    watchdog: Option<Arc<Watchdog>>,
+    exit_code: i32,
+}
+
+fn obj<O>(o: &Option<O>) -> A<O>
+where
+    O: Clone,
+{
+    match o {
+        Some(v) => A::Obj(v.clone()),
+        None => A::none(),
+    }
+}
+
+/// The try block of main(): load the model, start the engine, bind the port and serve.
+#[allow(clippy::too_many_arguments)] // one argument per local of the Python try block
+fn serve<S: Startup>(
+    m: &mut Main<S>,
+    p: &Plan,
+    defaults: &PyDefaults,
+    vision: Option<S::Obj>,
+    capture: Option<S::Obj>,
+    api_gate: Option<S::Obj>,
+    notifier: &Arc<Notifier>,
+    held: &mut Held<S::Obj>,
+) -> R<()> {
+    let s = &mut *m.s;
+    let tokenizer = s.tokenizer(
+        Call::new(vec![A::Path(p.checkpoint.clone())]).kw("content_special_tokens", A::str(&p.content_special_tokens)),
+    )?;
+    let backend = if p.serial {
+        let mut options: Vec<String> =
+            if p.session_replay != 0 { vec!["--session-replay".into(), "1".into()] } else { vec![] };
+        options.extend(p.engine_options.iter().cloned());
+        let b = s.serial_backend(
+            Call::new(vec![
+                A::Path(p.engine.clone()),
+                A::Path(p.checkpoint.clone()),
+                A::int(p.ctx),
+                A::int(p.conversation_cache_mib),
+                A::opt_int(p.prefill),
+            ])
+            .kw("engine_options", A::strs(&options))
+            .kw("lookup", A::int(p.lookup)),
+        )?;
+        held.backend = Some(b.clone());
+        b
+    } else {
+        let call = Call::new(vec![A::Path(p.engine.clone()), A::Path(p.checkpoint.clone()), A::int(p.ctx)])
+            .kw("streams", A::int(p.streams))
+            .kw("prefill", A::opt_int(p.prefill))
+            .kw("conversation_cache_mib", A::int(p.conversation_cache_mib))
+            .kw("short_streams", A::int(p.short_streams))
+            .kw("short_ctx", A::int(p.short_ctx))
+            .kw("packed_op", A::str(&p.packed_op))
+            .kw("session_replay", A::bool(p.session_replay != 0))
+            .kw("slot_resume", A::opt_int(p.slot_resume))
+            .kw("slot_checkpoints", A::opt_int(p.slot_checkpoints))
+            .kw("prefill_interleave", A::int(p.prefill_interleave))
+            .kw("interleave_min_rows", A::int(p.interleave_min_rows))
+            .kw("state_dir", p.state_dir.as_deref().map(A::str).unwrap_or_else(A::none))
+            .kw("state_disk_gib", A::opt_int(p.disk_gib))
+            .kw("cache_probation", A::opt_int(p.probation))
+            .kw("state_write_gib_per_day", A::opt_int(p.per_day))
+            .kw("state_write_delay_ms", A::opt_int(p.delay))
+            .kw("cache_idle_minutes", A::opt_int(p.cache_idle))
+            .kw("engine_options", A::strs(&p.engine_options))
+            .kw("lookup", A::int(p.lookup))
+            .kw("mtp_window", A::int(p.mtp_window))
+            .kw("fit", A::str(&p.fit));
+        let b = s.batched_backend(call)?;
+        held.backend = Some(b.clone());
+        s.set_attr(&b, "draft_detail", Value::Bool(p.draft_stats))?;
+        // A ping must fit well inside the stall time (the default 50 s gives the design's 10 s).
+        if p.systemd {
+            s.set_attr(&b, "ping_idle_seconds", Value::Float(10.0f64.min(p.stall as f64 / 5.0)))?;
+        }
+        b
+    };
+    let defaults_obj = s.server_defaults(defaults)?;
+    let hosts = match &p.allowed_hosts {
+        None => A::none(),
+        Some(list) => A::Tuple(
+            list.iter()
+                .map(|(h, port)| A::Tuple(vec![A::str(h), port.as_deref().map(A::str).unwrap_or_else(A::none)]))
+                .collect(),
+        ),
+    };
+    let call = Call::new(vec![A::Obj(backend.clone()), A::Obj(tokenizer), A::str(&p.model_id)])
+        .kw("model_name", A::str(&p.model_name))
+        .kw("clamp_max_tokens", A::bool(p.clamp_max_tokens))
+        .kw("default_thinking", A::bool(p.default_thinking))
+        .kw("max_body_mib", A::int(p.max_body_mib))
+        .kw("thinking_answer_room", A::opt_int(p.room))
+        .kw("max_thinking_tokens", A::opt_int(p.max_thinking))
+        .kw("min_thinking_tokens", A::int(p.min_thinking))
+        .kw("stream_tool_calls", A::bool(p.stream_tool_calls))
+        .kw("end_of_turn_guard", A::bool(p.end_of_turn_guard))
+        .kw("max_requests_per_client", A::int(p.max_requests_per_client))
+        .kw("vision", obj(&vision))
+        .kw("default_mtp_prefix", A::int(p.mtp_window))
+        .kw("capture", obj(&capture))
+        .kw("allowed_hosts", hosts)
+        .kw("defaults", A::Obj(defaults_obj))
+        .kw("client_request_id_header", A::str(&p.request_id_header))
+        .kw("rope_reserve", A::opt_int(p.rope_reserve))
+        .kw("rope_word", p.rope_word.as_deref().map(A::str).unwrap_or_else(A::none))
+        .kw("api_key", obj(&api_gate))
+        .kw("lenient_fields", A::bool(p.lenient_fields))
+        .kw("extend_tool_tails", A::bool(p.extend_tool_tails));
+    let service = s.service(call)?;
+    let handler = s.handler_for(&service)?;
+    let server = s.bind_server(p.host, p.port, &handler)?;
+    held.server = Some(server.clone());
+    s.set_attr(&server, "daemon_threads", Value::Bool(true))?;
+    let root = s.root();
+    m.say(&startup_line(&root));
+    let s = &mut *m.s;
+    let fit = s.backend_fit(&backend)?;
+    if let Some(f) = &fit {
+        let holders = s.memory_holders_now(&backend)?;
+        let line = memory_fit::fit_line(f, holders.as_deref());
+        m.say(&line);
+    }
+    let (sessions, context) = m.s.session_facts(&backend)?;
+    if let Some(line) = memory_fit::sessions_line(sessions, context, fit.as_ref()) {
+        m.say(&line);
+    }
+    // The switch changes prompt IDs, so the startup line records it with the address.
+    m.say(&format!(
+        "Crucible is ready at {} (content special tokens: {})",
+        listen_url(p.host, p.port),
+        p.content_special_tokens
+    ));
+    if p.lenient_fields {
+        m.say("Lenient request fields: on (an allow-list of fields is ignored; see docs/OPENAI_CLIENTS.md).");
+    }
+    if api_gate.is_some() {
+        m.say(&format!(
+            "API key required for every request but GET /health (key file {}).",
+            p.api_key_file.as_deref().unwrap_or("")
+        ));
+    }
+    let host = p.host;
+    if p.open_in_container && api_gate.is_none() {
+        m.say(&format!(
+            "WARNING: no API key, and {host} listens on every address of the container. A published port on all addresses \
+             is an open server: publish only to 127.0.0.1 (-p 127.0.0.1:8790:8790), or use --api-key-file."
+        ));
+    } else if api_gate.is_none() && !api_key::is_loopback(host) {
+        let address = match host {
+            Ip::V6(_) => format!("[{host}]"),
+            Ip::V4(_) => host.to_string(),
+        };
+        m.say(&format!(
+            "WARNING: no API key on {address}:{}. Every device that can reach this server can send prompts and fill its \
+             sessions. Add a key with: ./crucible setup --api-key",
+            p.port
+        ));
+    } else if !api_key::is_loopback(host) {
+        m.say(&format!(
+            "WARNING: listening on {host}, which is not loopback. Every machine that can reach this address can send \
+             requests, and the API key is its only protection. Use --allowed-host (strict Host mode), a firewall and TLS \
+             (a reverse proxy)."
+        ));
+    }
+    match &p.allowed_hosts {
+        Some(list) if !list.is_empty() => {
+            let names: Vec<String> = list
+                .iter()
+                .map(|(h, port)| match port {
+                    Some(pt) if !pt.is_empty() => format!("{h}:{pt}"),
+                    _ => h.clone(),
+                })
+                .collect();
+            m.say(&format!("Host check: only {}", names.join(", ")));
+        }
+        _ => m.say("Host check: off (any Host)"),
+    }
+    let described = defaults.describe();
+    if !described.is_empty() {
+        m.say(&format!("Request defaults: {described}"));
+    }
+    let root = m.s.root();
+    m.s.update_check(&crate::version::read_version(&root), &build_label(&root), p.no_update_check)?;
+    let target = m.s.watch_target(&backend, &server);
+    let watchdog = Watchdog::new(notifier.clone(), target, WatchdogOptions::new(p.stall as f64, m.s.log()));
+    held.watchdog = Some(watchdog.clone());
+    if p.systemd {
+        notifier.send("READY=1\nSTATUS=ready");
+    }
+    watchdog.start();
+    m.s.serve_forever(&server)?;
+    if watchdog.fatal_exit() {
+        held.exit_code = EXIT_ENGINE_STOPPED;
+        notifier.send("STOPPING=1");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Mirrors the helper tests of server/tests/test_ngram_notice.py, test_raw_start_defaults.py
+    //! (conversation_cache_notice), test_client_request_id_header.py (the resolver) and test_host_flag.py (listen_url).
+    use super::*;
+
+    #[test]
+    fn ngram_notice_follows_ple_host() {
+        let expected = "WARNING: the n-gram table uses GPU memory because CRUCIBLE_PLE_HOST is not 1. This can leave too \
+                        little memory for the model and its sessions. Set CRUCIBLE_PLE_HOST=1 before you start the server \
+                        to keep the table on the host.";
+        assert_eq!(ngram_notice(None), Some(expected));
+        assert_eq!(ngram_notice(Some("0")), Some(expected));
+        assert_eq!(ngram_notice(Some("1")), None);
+    }
+
+    #[test]
+    fn the_notice_does_not_call_zero_the_default() {
+        let line = conversation_cache_notice(0).unwrap();
+        assert!(!line.contains("the default)"));
+        assert!(line.contains("--conversation-cache-mib 9700 --host-reserve-mib 11264"));
+        assert_eq!(conversation_cache_notice(32), None);
+        assert_eq!(CTX_DEFAULT, ROPE_NATIVE_POSITIONS);
+    }
+
+    #[test]
+    fn the_request_id_header_resolver() {
+        assert_eq!(resolve_client_request_id_header(None, None).unwrap(), "X-Client-Request-Id");
+        assert_eq!(resolve_client_request_id_header(None, Some("")).unwrap(), "X-Client-Request-Id");
+        assert_eq!(resolve_client_request_id_header(Some("X-Trace"), Some("X-Other")).unwrap(), "X-Trace");
+        assert_eq!(resolve_client_request_id_header(None, Some("X-Other")).unwrap(), "X-Other");
+        let e = resolve_client_request_id_header(Some("a b"), None).unwrap_err();
+        assert_eq!(e, "--client-request-id-header: 'a b' is not a header name (1 to 64 letters, digits or hyphens)");
+        assert!(resolve_client_request_id_header(Some(""), Some("X-Ok")).is_err());
+        let e = resolve_client_request_id_header(None, Some("Authorization")).unwrap_err();
+        assert!(e.starts_with("CRUCIBLE_CLIENT_REQUEST_ID_HEADER: 'Authorization' carries a credential"));
+    }
+
+    #[test]
+    fn listen_url_brackets_ipv6() {
+        assert_eq!(listen_url(super::super::ip::ip_address("::1").unwrap(), 8790), "http://[::1]:8790/v1");
+        assert_eq!(listen_url(super::super::ip::ip_address("127.0.0.1").unwrap(), 80), "http://127.0.0.1:80/v1");
+    }
+
+    /// A scratch folder for the tests of tests/test_version.py (removed on drop).
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let p = std::env::temp_dir().join(format!("crucible-cli-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env_clear()
+            .envs([
+                ("GIT_AUTHOR_NAME", "t"),
+                ("GIT_AUTHOR_EMAIL", "t@t"),
+                ("GIT_COMMITTER_NAME", "t"),
+                ("GIT_COMMITTER_EMAIL", "t@t"),
+                ("PATH", "/usr/bin:/bin"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ])
+            .env("HOME", root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn checkout(root: &Path) -> PathBuf {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("VERSION"), "0.22.2\n").unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "VERSION"]);
+        git(root, &["commit", "-q", "-m", "x"]);
+        root.to_path_buf()
+    }
+
+    fn commit(root: &Path) -> String {
+        crate::version::git_commit(root).unwrap()
+    }
+
+    /// tests/test_version.py test_a_tree_without_git_is_the_release_of_its_version_file
+    #[test]
+    fn a_tree_without_git_is_the_release_of_its_version_file() {
+        let s = Scratch::new("plain");
+        std::fs::write(s.0.join("VERSION"), "0.22.2\n").unwrap();
+        assert_eq!(build_label(&s.0), "v0.22.2");
+    }
+
+    /// tests/test_version.py test_a_checkout_of_the_release_tag_is_the_release (plain and annotated)
+    #[test]
+    fn a_checkout_of_the_release_tag_is_the_release() {
+        for (i, annotated) in [false, true].into_iter().enumerate() {
+            let s = Scratch::new(&format!("tag{i}"));
+            let root = checkout(&s.0);
+            if annotated {
+                git(&root, &["tag", "-a", "-m", "v0.22.2", "v0.22.2"]);
+            } else {
+                git(&root, &["tag", "v0.22.2"]);
+            }
+            assert_eq!(build_label(&root), "v0.22.2");
+        }
+    }
+
+    /// tests/test_version.py test_a_checkout_that_is_not_the_release_tag_is_a_development_build
+    #[test]
+    fn a_checkout_that_is_not_the_release_tag_is_a_development_build() {
+        let s = Scratch::new("dev");
+        let root = checkout(&s.0);
+        assert_eq!(build_label(&root), format!("development build {}, based on v0.22.2", commit(&root)));
+        git(&root, &["tag", "v0.22.2"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "after the release"]);
+        assert_eq!(build_label(&root), format!("development build {}, based on v0.22.2", commit(&root)));
+    }
+
+    /// tests/test_version.py test_a_tag_of_another_version_does_not_make_a_release
+    #[test]
+    fn a_tag_of_another_version_does_not_make_a_release() {
+        let s = Scratch::new("other");
+        let root = checkout(&s.0);
+        git(&root, &["tag", "v0.22.1"]);
+        assert!(build_label(&root).starts_with("development build "));
+    }
+
+    /// tests/test_version.py test_the_startup_line_of_a_release_and_of_a_development_build
+    #[test]
+    fn the_startup_line_of_a_release_and_of_a_development_build() {
+        let s = Scratch::new("line");
+        std::fs::write(s.0.join("VERSION"), "0.22.2\n").unwrap();
+        assert_eq!(startup_line(&s.0), "Crucible v0.22.2");
+        let root = checkout(&s.0.join("c"));
+        git(&root, &["tag", "v0.22.2"]);
+        assert_eq!(startup_line(&root), format!("Crucible v0.22.2 ({})", commit(&root)));
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "after the release"]);
+        assert_eq!(startup_line(&root), format!("Crucible development build {}, based on v0.22.2", commit(&root)));
+    }
+
+    #[test]
+    fn g_format() {
+        for (x, want) in [
+            (30.0, "30"),
+            (3.5, "3.5"),
+            (0.25, "0.25"),
+            (1e-05, "1e-05"),
+            (1234567.0, "1.23457e+06"),
+            (100000.0, "100000"),
+        ] {
+            assert_eq!(py_g(x), want);
+        }
+    }
+}

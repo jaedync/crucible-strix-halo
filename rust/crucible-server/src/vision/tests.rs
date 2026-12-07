@@ -1,0 +1,215 @@
+//! Mirrors of server/tests/test_vision.py (ResizeTests, ExpandTests, the decode parts of RequestTests and
+//! InputLimitTests), and fixtures that Pillow decoded: each format goes through the C shim (libjpeg, zlib, libwebp).
+use super::*;
+use base64::Engine;
+
+mod fixtures;
+
+fn b64(data: &str) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD.decode(data).expect("fixture base64")
+}
+
+fn png_rgb_url() -> String {
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(fixtures::png_rgb()))
+}
+
+#[test]
+fn smart_resize_follows_the_reference_engine_rule() {
+    let r = |h, w| smart_resize(h, w, MIN_PIXELS, MAX_PIXELS).expect("valid size");
+    assert_eq!(r(1080, 1920), (1088, 1920));
+    assert_eq!(r(10, 10), (256, 256));
+    assert_eq!(r(2160, 3840), (1440, 2560));
+    // Python results of smart_resize for these sizes.
+    assert_eq!(r(9, 13), (224, 320));
+    assert_eq!(r(1000, 1000), (992, 992));
+    assert_eq!(r(3000, 4000), (1632, 2208));
+    assert_eq!(r(10, 1999), (32, 3648));
+    assert_eq!(r(4000, 30), (4000, 32));
+    assert_eq!(r(768, 255), (768, 256));
+}
+
+#[test]
+fn smart_resize_refuses_zero_and_aspect() {
+    for (h, w, text) in [(0, 4, "zero dimension"), (1, 300, "aspect ratio must be below 200:1")] {
+        let error = smart_resize(h, w, MIN_PIXELS, MAX_PIXELS).expect_err("refused");
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains(text), "{}", error.message);
+    }
+}
+
+#[test]
+fn b64decode_matches_cpython_non_strict_mode() {
+    let ok: &[(&str, &[u8])] = &[
+        ("YWJj", b"abc"),
+        ("YW Jj\n", b"abc"),
+        ("YWI=", b"ab"),
+        ("YQ==YQ==", &[97, 6, 16]),
+        ("abc=d", &[105, 183, 29]),
+        ("@@YWJj@@", b"abc"),
+        ("ab==", &[105]),
+        ("ab===", &[105]),
+        ("abcd=", &[105, 183, 29]),
+    ];
+    for (text, bytes) in ok {
+        assert_eq!(b64decode(text).as_deref(), Some(*bytes), "{text:?}");
+    }
+    for text in ["YWI", "ab==x", "a=bc", "ab=c", "ab=", "abcd==x", "é"] {
+        assert_eq!(b64decode(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn expand_pads_writes_template_pads_in_order() {
+    let (s, p, e) = (VISION_START, IMAGE_PAD, VISION_END);
+    let (out, offsets) = expand_pads_tokens(&[1, s, p, e, 2, s, p, e], &[3, 2], &QWEN_VISION).expect("expands");
+    assert_eq!(out, vec![1, s, p, p, p, e, 2, s, p, p, e]);
+    assert_eq!(offsets, vec![2, 8]);
+}
+
+#[test]
+fn expand_pads_keeps_a_mention_as_one_token() {
+    let (s, p, e) = (VISION_START, IMAGE_PAD, VISION_END);
+    let (out, offsets) = expand_pads_tokens(&[p, 5, s, p, e, p], &[4], &QWEN_VISION).expect("expands");
+    assert_eq!(out, vec![p, 5, s, p, p, p, p, e, p]);
+    assert_eq!(offsets, vec![3]);
+}
+
+#[test]
+fn expand_pads_count_mismatch_is_400_and_no_images_is_identity() {
+    let (s, p, e) = (VISION_START, IMAGE_PAD, VISION_END);
+    let error = expand_pads_tokens(&[s, p, e, s, p, e], &[1], &QWEN_VISION).expect_err("mismatch");
+    assert_eq!(error.status, 400);
+    assert!(error.message.starts_with("The chat template wrote 2 image placeholders for 1 images."));
+    assert_eq!(expand_pads_tokens(&[1, p, 2], &[], &QWEN_VISION).expect("identity"), (vec![1, p, 2], vec![]));
+}
+
+#[test]
+fn every_fixture_decodes_to_the_pillow_bytes() {
+    let settings = VisionSettings::default();
+    let corpus = fixtures::pillow_corpus();
+    assert_eq!(corpus.files.len(), 17);
+    for entry in &corpus.files {
+        let image =
+            decode_bytes(&b64(&entry.base64), &settings, 0).unwrap_or_else(|e| panic!("{}: {}", entry.name, e.message));
+        assert_eq!((image.height, image.width), (entry.height, entry.width), "{}", entry.name);
+        assert_eq!(image.rgb.len() as i64, entry.height * entry.width * 3, "{}", entry.name);
+        assert_eq!(image.digest, entry.digest, "{}", entry.name);
+        assert_eq!(image.digest, image_digest(image.height, image.width, &image.rgb), "{}", entry.name);
+    }
+}
+
+#[test]
+fn hy4_settings_change_the_size_and_add_a_pad_per_row() {
+    let settings =
+        VisionSettings { family: HY4_VISION, max_pixels: HY4_VISION.max_pixels, ..VisionSettings::default() };
+    let corpus = fixtures::pillow_corpus();
+    let png_rgb = corpus.files.iter().find(|f| f.name == "png_rgb").expect("png_rgb");
+    let image = decode_bytes(&b64(&png_rgb.base64), &settings, 0).expect("decodes");
+    assert_eq!((image.height, image.width, image.row_end, image.tokens()), (448, 640, true, 294));
+    assert_eq!(image.digest, corpus.hy4_digest);
+}
+
+#[test]
+fn broken_files_give_the_fixed_decode_error() {
+    let png = fixtures::png_rgb();
+    let jpeg = fixtures::truncated_jpeg();
+    for raw in [&png[..60], b"not an image".as_slice(), jpeg.as_slice()] {
+        let error = decode_bytes(raw, &VisionSettings::default(), 0).expect_err("refused");
+        assert_eq!((error.status, error.message.as_str()), (400, DECODE_ERROR));
+    }
+}
+
+#[test]
+fn decode_url_rejections() {
+    let settings = VisionSettings::default();
+    let cases = [
+        ("https://example.com/a.png", "does not fetch image URLs"),
+        ("data:image/png,abc", "Only base64 data: URLs"),
+        ("data:image/png;base64,", "The image data is empty."),
+        ("data:image/png;base64,bm90IGFuIGltYWdl", DECODE_ERROR),
+        ("data:image/png;base64,YWI", "not valid base64"),
+        ("", "nonempty string"),
+    ];
+    for (text, expected) in cases {
+        let error = decode_url(text, &settings, 0).expect_err(text);
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains(expected), "{text}: {}", error.message);
+    }
+}
+
+#[test]
+fn encoded_size_is_checked_before_the_base64_decode() {
+    let settings = VisionSettings { max_image_bytes: 16, ..VisionSettings::default() };
+    // Not base64 at all: the size check must refuse it first.
+    let error = decode_url(&format!("data:image/png;base64,{}", "@".repeat(40)), &settings, 0).expect_err("refused");
+    assert_eq!(error.message, "The encoded image is larger than 16 bytes.");
+}
+
+#[test]
+fn pixel_limit_and_token_limit_hold_before_the_pixels_decode() {
+    // 13x9 = 117 pixels: over a limit of 25 * DECODE_FACTOR = 100.
+    let small = VisionSettings { max_pixels: 25, ..VisionSettings::default() };
+    let error = decode_url(&png_rgb_url(), &small, 0).expect_err("too large");
+    assert_eq!(error.message, "The image is 13x9. The limit before resizing is 100 pixels.");
+    // The image is 224x320: 70 tokens.
+    let tokens = VisionSettings { max_image_tokens: 100, ..VisionSettings::default() };
+    assert_eq!(decode_url(&png_rgb_url(), &tokens, 30).expect("fits").tokens(), 70);
+    let error = decode_url(&png_rgb_url(), &tokens, 31).expect_err("over");
+    assert!(error.message.starts_with(
+        "The images of this request need at least 101 tokens, which exceeds the context window of 100 tokens."
+    ));
+}
+
+#[test]
+fn image_url_of_reads_the_part_forms() {
+    let parse = |text: &str| crucible_chat::pyjson::loads(text).expect("json");
+    let of = |text: &str| image_url_of(parse(text).as_dict().expect("dict"));
+    assert_eq!(
+        of(r#"{"type": "image_url", "image_url": {"url": "u", "detail": "low"}}"#).expect("ok"),
+        Some("u".into())
+    );
+    assert_eq!(of(r#"{"type": "image_url", "image_url": "u"}"#).expect("ok"), Some("u".into()));
+    assert_eq!(of(r#"{"image_url": {"url": "u"}}"#).expect("ok"), Some("u".into()));
+    assert_eq!(of(r#"{"type": null, "image": "v"}"#).expect("ok"), Some("v".into()));
+    assert_eq!(of(r#"{"type": "image_url", "image_url": {"url": 5}}"#).expect("ok"), Some(String::new()));
+    assert_eq!(of(r#"{"type": "text", "text": "a"}"#).expect("ok"), None);
+    let error = of(r#"{"type": "image_url", "image_url": {"url": "u", "x": 1}}"#).expect_err("extra key");
+    assert_eq!(error.message, "image_url supports url and detail only.");
+}
+
+#[test]
+fn engine_images_lists_one_entry_per_image() {
+    let image = decode_bytes(&fixtures::png_rgb(), &VisionSettings::default(), 0).expect("decodes");
+    let entries = engine_images(std::slice::from_ref(&image), &[7], &["/dev/shm/x/0a".into()]).expect("same lengths");
+    let text = crucible_chat::pyjson::dumps(&entries[0]);
+    let expected = format!(
+        r#"{{"offset": 7, "height": 224, "width": 320, "digest": "{}", "path": "/dev/shm/x/0a"}}"#,
+        image.digest
+    );
+    assert_eq!(text, expected);
+    assert!(engine_images(&[image], &[], &[]).is_err());
+}
+
+#[test]
+fn settings_round_trip_through_the_asdict_value() {
+    let settings = VisionSettings { family: HY4_VISION, max_images: 3, ..VisionSettings::default() };
+    assert_eq!(VisionSettings::from_value(&settings.to_value()), Ok(settings));
+    let parse = |text: &str| crucible_chat::pyjson::loads(text).expect("json");
+    assert_eq!(VisionSettings::from_value(&parse("{}")), Ok(VisionSettings::default()));
+    assert!(VisionSettings::from_value(&parse(r#"{"max_line_bytes": 1}"#)).is_err());
+    assert!(VisionSettings::from_value(&parse(r#"{"max_images": "2"}"#)).is_err());
+}
+
+#[test]
+fn tower_fault_reads_the_index() {
+    let root = std::env::temp_dir().join(format!("crucible-vision-test-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("make the folder");
+    let index = r#"{"weight_map": {"model.visual.blocks.0.attn.qkv.weight": "a"}}"#;
+    std::fs::write(root.join("model.safetensors.index.json"), index).expect("write the index");
+    assert_eq!(tower_fault(&root), Some(TOWER_MISSING));
+    std::fs::write(root.join("vision_k6.safetensors"), b"").expect("write the tower");
+    assert_eq!(tower_fault(&root), None);
+    std::fs::write(root.join("config.json"), r#"{"model_type": "hy_v4_flash"}"#).expect("write the config");
+    assert_eq!(tower_fault(&root), Some(HY4_TOWER_MISSING));
+    std::fs::remove_dir_all(&root).expect("remove the folder");
+}

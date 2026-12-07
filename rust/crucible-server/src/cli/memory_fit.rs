@@ -1,0 +1,264 @@
+//! server/memory_fit.py, the start side: the fit line, the sessions line, and the holder scan of
+//! tools/crucible_cli/memfit.py (memory_holders, which memory_holders_now calls).
+
+/// HOLDERS_SHOWN
+pub const HOLDERS_SHOWN: usize = 3;
+
+/// MemoryFit (the engine's fit object after parse_fit).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryFit {
+    pub step: String,
+    pub requested_streams: i64,
+    pub requested_context: i64,
+    pub requested_cache_mib: i64,
+    pub streams: i64,
+    pub context: i64,
+    pub cache_mib: i64,
+    pub free_bytes: i64,
+    pub need_bytes: i64,
+}
+
+/// MemoryHolder: a process and the memory that it holds (rss and gtt may be floats in a test stand-in).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Holder {
+    pub pid: String,
+    pub name: String,
+    pub rss: f64,
+    pub gtt: f64,
+}
+
+/// f"{n:,}"
+pub fn commas(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+fn layout(streams: i64, context: i64, cache_mib: i64) -> String {
+    let text = format!("{streams} {} of {} tokens", if streams == 1 { "session" } else { "sessions" }, commas(context));
+    if cache_mib != 0 {
+        format!("{text} with a {} MiB conversation cache", commas(cache_mib))
+    } else {
+        text
+    }
+}
+
+fn gib(value: i64) -> String {
+    format!("{:.1} GiB", value as f64 / (1u64 << 30) as f64)
+}
+
+/// fit_line: one line: the requested layout and why it does not fit, the started layout, the holders and the
+/// choices. \`holders\` is None when the scan is not available.
+pub fn fit_line(fit: &MemoryFit, holders: Option<&[Holder]>) -> String {
+    let names = match holders {
+        None => "not known (the holder scan of tools/crucible_cli is not available)".to_string(),
+        Some(list) => list
+            .iter()
+            .map(|h| format!("PID {} {}: {:.1} GB host, {:.1} GB GPU", h.pid, h.name, h.rss / 1e9, h.gtt / 1e9))
+            .collect::<Vec<_>>()
+            .join("; "),
+    };
+    let verb = if fit.requested_streams == 1 { "needs" } else { "need" };
+    let names = if names.is_empty() { "no readable process memory values".to_string() } else { names };
+    format!(
+        "Memory fit: {} {verb} {} free (with the start-time reserve), but only {} is free. Crucible starts {}. Programs \
+         that hold the most memory: {names}. Crucible does not stop other programs. For the requested layout, free \
+         memory and start again, or use the smaller 3.05 pack. Use --fit off to refuse a layout that does not fit.",
+        layout(fit.requested_streams, fit.requested_context, fit.requested_cache_mib),
+        gib(fit.need_bytes),
+        gib(fit.free_bytes),
+        layout(fit.streams, fit.context, fit.cache_mib),
+    )
+}
+
+/// sessions_line from the backend's slot count (counts()[1] when it is an int), its context (when an int) and its fit.
+pub fn sessions_line(sessions: Option<i64>, context: Option<i64>, fit: Option<&MemoryFit>) -> Option<String> {
+    let (sessions, context) = (sessions?, context?);
+    let mut text = format!("Sessions: {sessions} of {} tokens", commas(context));
+    if let Some(f) = fit {
+        text += &format!(" (memory fit; {} requested)", f.requested_streams);
+    }
+    Some(text + ".")
+}
+
+/// _fields of a "name: value" file.
+fn fields(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    text.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn field<'a>(f: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    f.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// _size: "1000 kB" in bytes.
+fn size(text: &str) -> i64 {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let factor = match parts.get(1) {
+        Some(&"B") | Some(&"bytes") => 1,
+        Some(&"kB") | Some(&"KiB") => 1024,
+        Some(&"MiB") => 1 << 20,
+        Some(&"GiB") => 1 << 30,
+        _ => return 0,
+    };
+    if parts.len() != 2 {
+        return 0;
+    }
+    super::options::to_int(parts[0]).ok().and_then(|a| a.int()).map(|n| n.max(0).saturating_mul(factor)).unwrap_or(0)
+}
+
+/// process_name
+fn process_name(entry: &std::path::Path) -> String {
+    let name =
+        std::fs::read_to_string(entry.join("comm")).map(|t| t.trim().to_string()).unwrap_or_else(|_| "unknown".into());
+    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    if name.is_empty() {
+        "unknown".into()
+    } else {
+        name
+    }
+}
+
+/// memory_holders(host, limit) of tools/crucible_cli/memfit.py, then the exclusion of memory_holders_now.
+pub fn memory_holders_now(exclude: &[i64], proc_root: &std::path::Path, uid: u32) -> Vec<Holder> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found: Vec<(i64, String, i64, i64)> = vec![];
+    if let Ok(entries) = std::fs::read_dir(proc_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(entry.path()) else { continue };
+            if meta.uid() != uid {
+                continue;
+            }
+            let path = entry.path();
+            let rss = size(field(&fields(&path.join("status")), "VmRSS").unwrap_or(""));
+            let mut clients: Vec<((String, String), i64)> = vec![];
+            if let Ok(fds) = std::fs::read_dir(path.join("fdinfo")) {
+                for fd in fds.flatten() {
+                    let f = fields(&fd.path());
+                    let key = (
+                        field(&f, "drm-pdev").unwrap_or("").trim().to_string(),
+                        field(&f, "drm-client-id").unwrap_or("unknown").trim().to_string(),
+                    );
+                    let bytes = size(field(&f, "drm-memory-gtt").unwrap_or(""))
+                        .max(size(field(&f, "drm-total-gtt").unwrap_or("")));
+                    match clients.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, v)) => *v = (*v).max(bytes),
+                        None => clients.push((key, bytes)),
+                    }
+                }
+            }
+            let gtt: i64 = clients.iter().map(|(_, v)| v).sum();
+            if rss != 0 || gtt != 0 {
+                let pid: i64 = name.parse().unwrap_or(0);
+                found.push((pid, process_name(&path), rss, gtt));
+            }
+        }
+    }
+    found.sort_by_key(|(pid, _, rss, gtt)| (-(*rss.max(gtt)), *pid));
+    found.truncate(HOLDERS_SHOWN + exclude.len());
+    found
+        .into_iter()
+        .filter(|(pid, ..)| !exclude.contains(pid))
+        .take(HOLDERS_SHOWN)
+        .map(|(pid, name, rss, gtt)| Holder { pid: pid.to_string(), name, rss: rss as f64, gtt: gtt as f64 })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Mirrors the helper tests of server/tests/test_memory_fit.py.
+    use super::*;
+    const GIB: i64 = 1 << 30;
+
+    fn holder(pid: i64, name: &str, rss_gb: f64, gtt_gb: f64) -> Holder {
+        Holder { pid: pid.to_string(), name: name.into(), rss: (rss_gb * 1e9).trunc(), gtt: (gtt_gb * 1e9).trunc() }
+    }
+
+    fn fit(step: &str, v: [i64; 8]) -> MemoryFit {
+        MemoryFit {
+            step: step.into(),
+            requested_streams: v[0],
+            requested_context: v[1],
+            requested_cache_mib: v[2],
+            streams: v[3],
+            context: v[4],
+            cache_mib: v[5],
+            free_bytes: v[6],
+            need_bytes: v[7],
+        }
+    }
+
+    #[test]
+    fn the_fit_line_names_old_and_new_values_the_cause_and_the_holders() {
+        let f = fit("streams", [4, 262144, 9700, 3, 262144, 2048, 70 * GIB, 80 * GIB]);
+        let line = fit_line(&f, Some(&[holder(4120, "ollama", 0.4, 31.2), holder(2210, "firefox", 6.1, 0.0)]));
+        assert!(!line.contains('\n'));
+        assert!(line.starts_with("Memory fit: "));
+        assert!(line.contains("4 sessions of 262,144 tokens with a 9,700 MiB conversation cache need 80.0 GiB free"));
+        assert!(line.contains("70.0 GiB is free"));
+        assert!(line.contains("Crucible starts 3 sessions of 262,144 tokens with a 2,048 MiB conversation cache"));
+        assert!(line.contains("PID 4120 ollama: 0.4 GB host, 31.2 GB GPU; PID 2210 firefox: 6.1 GB host, 0.0 GB GPU"));
+        assert!(line.contains("Crucible does not stop other programs"));
+        assert!(line.contains("3.05 pack") && line.contains("--fit off"));
+        let one = fit_line(&fit("context", [1, 262144, 0, 1, 131072, 0, 8 * GIB, 16 * GIB]), Some(&[]));
+        assert!(
+            one.contains("1 session of 262,144 tokens needs")
+                && one.contains("Crucible starts 1 session of 131,072 tokens.")
+        );
+        assert!(one.contains("no readable process memory values"));
+    }
+
+    #[test]
+    fn the_holder_scan_leaves_out_the_server_and_its_engine() {
+        let root = std::env::temp_dir().join(format!("crs-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (pid, name, gtt) in [(10, "crucible", 70_000_000), (11, "python", 0), (12, "ollama", 31_000_000)] {
+            let entry = root.join(pid.to_string());
+            std::fs::create_dir_all(entry.join("fdinfo")).unwrap();
+            std::fs::write(entry.join("comm"), format!("{name}\n")).unwrap();
+            std::fs::write(entry.join("status"), "VmRSS:\t1000 kB\n").unwrap();
+            std::fs::write(entry.join("fdinfo/5"), format!("drm-client-id:\t{pid}\ndrm-memory-gtt:\t{gtt} KiB\n"))
+                .unwrap();
+        }
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let found = memory_holders_now(&[10, 11], &root, uid);
+        assert_eq!(
+            found,
+            [Holder { pid: "12".into(), name: "ollama".into(), rss: 1024000.0, gtt: 31_000_000.0 * 1024.0 }]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_fit_line_says_when_the_holder_scan_is_not_available() {
+        let line = fit_line(&fit("streams", [4, 262144, 9700, 3, 262144, 2048, 70 * GIB, 80 * GIB]), None);
+        assert!(line.contains(
+            "Programs that hold the most memory: not known (the holder scan of tools/crucible_cli is not available)"
+        ));
+    }
+
+    #[test]
+    fn the_sessions_line() {
+        let f = fit("streams", [4, 262144, 9700, 3, 262144, 2048, 70 * GIB, 80 * GIB]);
+        assert_eq!(
+            sessions_line(Some(3), Some(262144), Some(&f)).unwrap(),
+            "Sessions: 3 of 262,144 tokens (memory fit; 4 requested)."
+        );
+        assert_eq!(sessions_line(Some(3), None, None), None);
+    }
+}

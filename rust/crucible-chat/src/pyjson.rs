@@ -1,0 +1,848 @@
+//! Python's json module on [Value]: json.loads (the C scanner, strict mode) and json.dumps, byte for byte.
+use crate::surrogates;
+use crate::value::{Dict, Value};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonError(pub String);
+
+impl std::fmt::Display for JsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+const TOO_DEEP: &str = "maximum recursion depth exceeded while decoding a JSON document";
+
+impl JsonError {
+    /// The text nests deeper than MAX_DEPTH. Python 3.14 reads about 52000 levels (a C stack check), so for the
+    /// depths in between its value exists and fails the 64-level check of json_values.json_value: a caller maps
+    /// this error to that failure (review M1 finding M1).
+    pub fn is_too_deep(&self) -> bool {
+        self.0 == TOO_DEEP
+    }
+}
+
+/// What json.loads does with a repeated object key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Duplicates {
+    /// The plain json.loads: the last value wins, at the position of the first key.
+    LastWins,
+    /// object_pairs_hook=json_values.json_object: ValueError.
+    Refuse,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LoadOptions {
+    pub duplicates: Duplicates,
+    /// parse_constant that raises: NaN, Infinity and -Infinity are errors.
+    pub finite_only: bool,
+    /// Python keeps a lone surrogate escape ("\\ud800") in a str, which a Rust String cannot hold. false: an error.
+    /// true: U+FFFD in its place, and [loads_report] says that the value holds text that is not valid Unicode.
+    pub replace_surrogates: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        LoadOptions { duplicates: Duplicates::LastWins, finite_only: false, replace_surrogates: false }
+    }
+}
+
+/// Python's sys.get_int_max_str_digits() default: a longer int literal is a ValueError.
+const MAX_INT_DIGITS: usize = 4300;
+/// The nesting that this recursive parser reads (a 2 MB thread stack holds it in a debug build). Python 3.14's C
+/// scanner stops at about 52000 levels; see JsonError::is_too_deep for the depths in between.
+const MAX_DEPTH: usize = 900;
+
+pub fn loads(text: &str) -> Result<Value, JsonError> {
+    loads_with(text, LoadOptions::default())
+}
+
+pub fn loads_with(text: &str, options: LoadOptions) -> Result<Value, JsonError> {
+    loads_report(text, options).map(|(value, _)| value)
+}
+
+/// json.loads, and true when the value holds a lone surrogate (only with replace_surrogates): Python's value then
+/// fails a later UTF-8 check (json_values.json_value).
+pub fn loads_report(text: &str, options: LoadOptions) -> Result<(Value, bool), JsonError> {
+    load(Parser::new(text, options, surrogates::active())).map(|(value, p)| (value, p.tainted))
+}
+
+/// What [loads_lone] found in the text.
+#[derive(Clone, Debug, Default)]
+pub struct LoneReport {
+    /// A lone surrogate escape became a stand-in.
+    pub lone: bool,
+    /// The blocks (crate::surrogates::block_of) of the characters from plane 4 up that escapes give (a valid pair).
+    pub blocks: BTreeSet<u32>,
+}
+
+/// json.loads of a request body whose escapes can hold lone surrogates: each one becomes its stand-in in the block at
+/// base (crate::surrogates). The report names the blocks that escapes use, so the caller can check that base is free.
+/// The characters of the text itself are the caller's to check (it decoded them).
+pub fn loads_lone(text: &str, options: LoadOptions, base: u32) -> Result<(Value, LoneReport), JsonError> {
+    let mut parser = Parser::new(text, options, Some(base));
+    parser.report = Some(LoneReport::default());
+    load(parser).map(|(value, p)| (value, p.report.unwrap_or_default()))
+}
+
+fn load(mut p: Parser<'_>) -> Result<(Value, Parser<'_>), JsonError> {
+    p.ws();
+    let value = match p.value() {
+        // Too deep for this parser: Python reads it when the whole text is JSON, else it is a syntax error there.
+        Err(error) if error.is_too_deep() && !valid_without_depth_limit(p.text, p.options, p.lone_base) => {
+            return Err(JsonError("Expecting value (a syntax error past the nesting that this parser reads)".into()));
+        }
+        other => other?,
+    };
+    p.ws();
+    if p.i != p.s.len() {
+        return Err(JsonError("Extra data".into()));
+    }
+    Ok((value, p))
+}
+
+/// Whether text is one JSON value under options (the duplicate and finite rules too), checked with a stack in place of
+/// recursion, so any depth fits. Only for text deeper than MAX_DEPTH (round 2 of the M1 review, finding M-B).
+fn valid_without_depth_limit(text: &str, options: LoadOptions, lone_base: Option<u32>) -> bool {
+    let mut p = Parser::new(text, options, lone_base);
+    // One entry per open container: the keys of an object, or None for an array.
+    let mut open: Vec<Option<ObjectKeys>> = Vec::new();
+    p.ws();
+    loop {
+        // A value starts at p.i.
+        match p.s.get(p.i) {
+            Some(b'{') => {
+                p.i += 1;
+                p.ws();
+                if p.s.get(p.i) == Some(&b'}') {
+                    p.i += 1;
+                } else {
+                    open.push(Some(ObjectKeys::default()));
+                    if !p.object_key(open.last_mut().and_then(Option::as_mut)) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            Some(b'[') => {
+                p.i += 1;
+                p.ws();
+                if p.s.get(p.i) == Some(&b']') {
+                    p.i += 1;
+                } else {
+                    open.push(None);
+                    continue;
+                }
+            }
+            _ => {
+                if p.value().is_err() {
+                    return false;
+                }
+            }
+        }
+        // After a value: close containers, or go on to the next item.
+        loop {
+            p.ws();
+            let Some(top) = open.last_mut() else { return p.i == p.s.len() };
+            match (p.s.get(p.i), top.is_some()) {
+                (Some(b','), is_object) => {
+                    p.i += 1;
+                    p.ws();
+                    if is_object && !p.object_key(top.as_mut()) {
+                        return false;
+                    }
+                    break;
+                }
+                (Some(b'}'), true) | (Some(b']'), false) => {
+                    p.i += 1;
+                    open.pop();
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// The keys of one object, compared as Python compares them. A key that held a lone surrogate reads as U+FFFD, so it
+/// is compared by the code points of its escaped text: "\ud800" and "\udbff" are two keys, "\ud800" twice repeats
+/// (round 3 of the M1 review, finding L-3).
+#[derive(Default)]
+struct ObjectKeys {
+    plain: std::collections::HashSet<String>,
+    lone: std::collections::HashSet<Vec<u32>>,
+}
+
+/// The code points of the body of a valid JSON string, with lone surrogates kept (Python's str).
+fn python_code_points(raw: &str) -> Vec<u32> {
+    let hex = |at: usize| raw.get(at..at + 4).and_then(|h| u32::from_str_radix(h, 16).ok());
+    let mut out = Vec::new();
+    let mut chars = raw.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c != '\\' {
+            out.push(u32::from(c));
+            continue;
+        }
+        let Some((_, kind)) = chars.next() else { break };
+        let code = match kind {
+            'b' => 0x8,
+            'f' => 0xc,
+            'n' => 0xa,
+            'r' => 0xd,
+            't' => 0x9,
+            'u' => {
+                let first = hex(at + 2).unwrap_or(0);
+                chars.nth(3);
+                let second = raw[at + 6..].starts_with("\\u").then(|| hex(at + 8)).flatten();
+                match second {
+                    Some(low) if (0xd800..0xdc00).contains(&first) && (0xdc00..0xe000).contains(&low) => {
+                        chars.nth(5);
+                        0x10000 + ((first - 0xd800) << 10) + (low - 0xdc00)
+                    }
+                    _ => first,
+                }
+            }
+            other => u32::from(other),
+        };
+        out.push(code);
+    }
+    out
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    text: &'a str,
+    i: usize,
+    options: LoadOptions,
+    depth: usize,
+    tainted: bool,
+    /// The block of the stand-ins of lone surrogate escapes (crate::surrogates); None: such an escape is an error
+    /// (or U+FFFD with replace_surrogates, which comes first).
+    lone_base: Option<u32>,
+    report: Option<LoneReport>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(text: &'a str, options: LoadOptions, lone_base: Option<u32>) -> Parser<'a> {
+        Parser { s: text.as_bytes(), text, i: 0, options, depth: 0, tainted: false, lone_base, report: None }
+    }
+
+    fn ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+
+    fn err<T>(&self, what: &str) -> Result<T, JsonError> {
+        Err(JsonError(format!("{what}: char {}", self.text[..self.i].chars().count())))
+    }
+
+    fn lit(&mut self, word: &str) -> bool {
+        if self.s[self.i..].starts_with(word.as_bytes()) {
+            self.i += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(&mut self) -> Result<Value, JsonError> {
+        let Some(&c) = self.s.get(self.i) else { return self.err("Expecting value") };
+        match c {
+            b'"' => {
+                self.i += 1;
+                Ok(Value::Str(self.string()?))
+            }
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'n' if self.lit("null") => Ok(Value::Null),
+            b't' if self.lit("true") => Ok(Value::Bool(true)),
+            b'f' if self.lit("false") => Ok(Value::Bool(false)),
+            b'N' if self.lit("NaN") => self.constant(f64::NAN),
+            b'I' if self.lit("Infinity") => self.constant(f64::INFINITY),
+            b'-' if self.s[self.i..].starts_with(b"-Infinity") => {
+                self.i += 9;
+                self.constant(f64::NEG_INFINITY)
+            }
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => self.err("Expecting value"),
+        }
+    }
+
+    fn constant(&self, value: f64) -> Result<Value, JsonError> {
+        if self.options.finite_only {
+            return Err(JsonError("nonfinite JSON".into()));
+        }
+        Ok(Value::Float(value))
+    }
+
+    fn enter(&mut self) -> Result<(), JsonError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(JsonError(TOO_DEEP.into()));
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<Value, JsonError> {
+        let start = self.i;
+        if self.s[self.i] == b'-' {
+            self.i += 1;
+        }
+        let digits = |p: &mut Self| {
+            let b = p.i;
+            while p.i < p.s.len() && p.s[p.i].is_ascii_digit() {
+                p.i += 1;
+            }
+            p.i - b
+        };
+        match self.s.get(self.i) {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                digits(self);
+            }
+            _ => {
+                self.i = start;
+                return self.err("Expecting value");
+            }
+        }
+        let mut float = false;
+        if self.s.get(self.i) == Some(&b'.') && self.s.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
+            self.i += 1;
+            digits(self);
+            float = true;
+        }
+        if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
+            let save = self.i;
+            self.i += 1;
+            if matches!(self.s.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if digits(self) == 0 {
+                self.i = save;
+            } else {
+                float = true;
+            }
+        }
+        let text = &self.text[start..self.i];
+        if float {
+            return Ok(Value::Float(text.parse::<f64>().map_err(|e| JsonError(e.to_string()))?));
+        }
+        int_value(text)
+    }
+
+    fn string(&mut self) -> Result<String, JsonError> {
+        let mut out = String::new();
+        loop {
+            let start = self.i;
+            while self.i < self.s.len() && !matches!(self.s[self.i], b'"' | b'\\') && self.s[self.i] >= 0x20 {
+                self.i += 1;
+            }
+            out.push_str(&self.text[start..self.i]);
+            let Some(&c) = self.s.get(self.i) else { return self.err("Unterminated string starting at") };
+            self.i += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(&e) = self.s.get(self.i) else { return self.err("Unterminated string starting at") };
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.hex4()?;
+                            let code = if (0xd800..0xdc00).contains(&first) && self.s[self.i..].starts_with(b"\\u") {
+                                let save = self.i;
+                                self.i += 2;
+                                let second = self.hex4()?;
+                                if (0xdc00..0xe000).contains(&second) {
+                                    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                                } else {
+                                    self.i = save;
+                                    first
+                                }
+                            } else {
+                                first
+                            };
+                            // Python keeps a lone surrogate in a str; a Rust String cannot hold one.
+                            match char::from_u32(code) {
+                                Some(ch) => {
+                                    if let Some(report) = self.report.as_mut().filter(|_| code >= 0x40000) {
+                                        report.blocks.insert(surrogates::block_of(code));
+                                    }
+                                    out.push(ch)
+                                }
+                                None if self.options.replace_surrogates => {
+                                    self.tainted = true;
+                                    out.push('\u{fffd}');
+                                }
+                                None => match self.lone_base {
+                                    Some(base) => {
+                                        if let Some(report) = self.report.as_mut() {
+                                            report.lone = true;
+                                        }
+                                        out.push(surrogates::stand_in(code, base));
+                                    }
+                                    None => return self.err("Lone surrogate in a JSON string (not valid Unicode)"),
+                                },
+                            }
+                        }
+                        _ => {
+                            self.i -= 2;
+                            return self.err("Invalid \\escape");
+                        }
+                    }
+                }
+                _ => {
+                    self.i -= 1;
+                    return self.err("Invalid control character at");
+                }
+            }
+        }
+    }
+
+    /// A key, its ':' and the white space after it (valid_without_depth_limit); false on a syntax error or on a
+    /// key that repeats when the options refuse duplicates.
+    fn object_key(&mut self, keys: Option<&mut ObjectKeys>) -> bool {
+        if self.s.get(self.i) != Some(&b'"') {
+            return false;
+        }
+        self.i += 1;
+        let Some(keys) = keys else { return false };
+        let Ok((_, repeated)) = self.key(keys) else { return false };
+        self.ws();
+        if self.s.get(self.i) != Some(&b':') {
+            return false;
+        }
+        self.i += 1;
+        self.ws();
+        !repeated || self.options.duplicates != Duplicates::Refuse
+    }
+
+    /// The key whose body starts at self.i, and whether it repeats a key of keys (as Python compares them).
+    fn key(&mut self, keys: &mut ObjectKeys) -> Result<(String, bool), JsonError> {
+        let start = self.i;
+        let before = std::mem::replace(&mut self.tainted, false);
+        let key = self.string();
+        let lone = self.tainted;
+        self.tainted |= before;
+        let key = key?;
+        let fresh = if lone {
+            keys.lone.insert(python_code_points(&self.text[start..self.i - 1]))
+        } else {
+            keys.plain.insert(key.clone())
+        };
+        Ok((key, !fresh))
+    }
+
+    fn hex4(&mut self) -> Result<u32, JsonError> {
+        let Some(h) = self.text.get(self.i..self.i + 4) else { return self.err("Invalid \\uXXXX escape") };
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return self.err("Invalid \\uXXXX escape");
+        }
+        self.i += 4;
+        Ok(u32::from_str_radix(h, 16).expect("four hex digits"))
+    }
+
+    fn object(&mut self) -> Result<Value, JsonError> {
+        self.enter()?;
+        self.i += 1;
+        let mut map = Dict::new();
+        let mut keys = (self.options.duplicates == Duplicates::Refuse).then(ObjectKeys::default);
+        self.ws();
+        if self.s.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(Value::Dict(map));
+        }
+        loop {
+            if self.s.get(self.i) != Some(&b'"') {
+                return self.err("Expecting property name enclosed in double quotes");
+            }
+            self.i += 1;
+            let (key, repeated) = match keys.as_mut() {
+                Some(keys) => self.key(keys)?,
+                None => (self.string()?, false),
+            };
+            self.ws();
+            if self.s.get(self.i) != Some(&b':') {
+                return self.err("Expecting ':' delimiter");
+            }
+            self.i += 1;
+            self.ws();
+            let value = self.value()?;
+            if repeated {
+                return Err(JsonError("duplicate JSON field".into()));
+            }
+            // Two keys with different lone surrogates share one entry here; the value is tainted, so json_value
+            // refuses it as Python does (Python checks a key before its value, so the dropped value never counts).
+            map.insert(key, value);
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => {
+                    self.i += 1;
+                    self.ws();
+                }
+                Some(b'}') => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Dict(map));
+                }
+                _ => return self.err("Expecting ',' delimiter"),
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<Value, JsonError> {
+        self.enter()?;
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.s.get(self.i) == Some(&b']') {
+            self.i += 1;
+            self.depth -= 1;
+            return Ok(Value::List(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => {
+                    self.i += 1;
+                    self.ws();
+                }
+                Some(b']') => {
+                    self.i += 1;
+                    self.depth -= 1;
+                    return Ok(Value::List(items));
+                }
+                _ => return self.err("Expecting ',' delimiter"),
+            }
+        }
+    }
+}
+
+/// A Python int from JSON integer text ("-?(0|[1-9][0-9]*)").
+pub fn int_value(text: &str) -> Result<Value, JsonError> {
+    let digits = text.trim_start_matches('-');
+    if digits.len() > MAX_INT_DIGITS {
+        return Err(JsonError("Exceeds the limit (4300 digits) for integer string conversion".into()));
+    }
+    if let Ok(i) = text.parse::<i64>() {
+        return Ok(Value::Int(i));
+    }
+    Ok(Value::Big(text.to_string()))
+}
+
+/// The options of json.dumps that the server uses.
+#[derive(Clone, Debug)]
+pub struct DumpOptions {
+    pub ensure_ascii: bool,
+    pub allow_nan: bool,
+    pub item_separator: String,
+    pub key_separator: String,
+    /// indent=N: a newline and N spaces per level (the default separators become "," and ": ").
+    pub indent: Option<String>,
+    pub sort_keys: bool,
+}
+
+impl DumpOptions {
+    /// json.dumps(value, ensure_ascii=False): ", " and ": ".
+    pub fn python(ensure_ascii: bool) -> Self {
+        DumpOptions {
+            ensure_ascii,
+            allow_nan: true,
+            item_separator: ", ".into(),
+            key_separator: ": ".into(),
+            indent: None,
+            sort_keys: false,
+        }
+    }
+
+    /// json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")) (tool_stream.dumps).
+    pub fn compact() -> Self {
+        DumpOptions {
+            ensure_ascii: false,
+            allow_nan: false,
+            item_separator: ",".into(),
+            key_separator: ":".into(),
+            indent: None,
+            sort_keys: false,
+        }
+    }
+}
+
+/// json.dumps(value, ensure_ascii=False) with the default separators.
+pub fn dumps(value: &Value) -> String {
+    dumps_with(value, &DumpOptions::python(false)).expect("allow_nan: no error")
+}
+
+/// tool_stream.dumps: compact, no NaN.
+pub fn dumps_compact(value: &Value) -> Result<String, JsonError> {
+    dumps_with(value, &DumpOptions::compact())
+}
+
+pub fn dumps_with(value: &Value, options: &DumpOptions) -> Result<String, JsonError> {
+    let mut out = String::new();
+    write_value(&mut out, value, options, 0)?;
+    Ok(out)
+}
+
+fn newline(out: &mut String, options: &DumpOptions, level: usize) {
+    if let Some(indent) = &options.indent {
+        out.push('\n');
+        for _ in 0..level {
+            out.push_str(indent);
+        }
+    }
+}
+
+fn write_value(out: &mut String, value: &Value, options: &DumpOptions, level: usize) -> Result<(), JsonError> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
+        Value::Big(s) => out.push_str(s),
+        Value::Float(f) => {
+            if !f.is_finite() {
+                if !options.allow_nan {
+                    return Err(JsonError(format!(
+                        "Out of range float values are not JSON compliant: {}",
+                        float_repr(*f)
+                    )));
+                }
+                out.push_str(if f.is_nan() {
+                    "NaN"
+                } else if *f > 0.0 {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                });
+            } else {
+                out.push_str(&float_repr(*f));
+            }
+        }
+        Value::Str(s) => write_string(out, s, options.ensure_ascii),
+        Value::List(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return Ok(());
+            }
+            out.push('[');
+            newline(out, options, level + 1);
+            for (k, item) in items.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(&options.item_separator);
+                    newline(out, options, level + 1);
+                }
+                write_value(out, item, options, level + 1)?;
+            }
+            newline(out, options, level);
+            out.push(']');
+        }
+        Value::Dict(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return Ok(());
+            }
+            out.push('{');
+            newline(out, options, level + 1);
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            if options.sort_keys {
+                entries.sort_by(|a, b| surrogates::py_cmp(a.0, b.0));
+            }
+            for (k, (key, item)) in entries.into_iter().enumerate() {
+                if k > 0 {
+                    out.push_str(&options.item_separator);
+                    newline(out, options, level + 1);
+                }
+                write_string(out, key, options.ensure_ascii);
+                out.push_str(&options.key_separator);
+                write_value(out, item, options, level + 1)?;
+            }
+            newline(out, options, level);
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// A JSON string as Python writes it: ensure_ascii escapes every non-ASCII character as \uXXXX (lowercase hex, a
+/// surrogate pair above U+FFFF); both modes escape the quote, the backslash and the control characters below 0x20.
+pub fn write_string(out: &mut String, s: &str, ensure_ascii: bool) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if ensure_ascii && (c as u32) > 0x7e => {
+                let code = c as u32;
+                if code > 0xffff {
+                    match surrogates::unit(c) {
+                        // A stand-in of a lone surrogate (crate::surrogates): Python writes the surrogate.
+                        Some(unit) => {
+                            let _ = write!(out, "\\u{unit:04x}");
+                        }
+                        None => {
+                            let v = code - 0x10000;
+                            let _ = write!(out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+                        }
+                    }
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Python's repr(float): the shortest digits that read back exactly; exponent form when the decimal point is more
+/// than 16 places right of the first digit or 4 or more places left of it ("1e+16", "1e-05"), else ".0" for a whole
+/// number.
+pub fn float_repr(f: f64) -> String {
+    if f.is_nan() {
+        return "nan".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    // Rust's {:e} gives the shortest round-trip digits: "d.ddde[-]x".
+    let sci = format!("{:e}", f.abs());
+    let (mantissa, exp) = sci.split_once('e').expect("exponent");
+    let exp: i32 = exp.parse().expect("exponent number");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let decpt = exp + 1; // the value is 0.DIGITS x 10^decpt
+    let sign = if f < 0.0 { "-" } else { "" };
+    let n = digits.len() as i32;
+    if decpt <= -4 || decpt > 16 {
+        let rest = &digits[1..];
+        let e = decpt - 1;
+        let esign = if e < 0 { '-' } else { '+' };
+        let frac = if rest.is_empty() { String::new() } else { format!(".{rest}") };
+        return format!("{sign}{}{frac}e{esign}{:02}", &digits[..1], e.abs());
+    }
+    if decpt <= 0 {
+        return format!("{sign}0.{}{digits}", "0".repeat((-decpt) as usize));
+    }
+    if decpt >= n {
+        return format!("{sign}{digits}{}.0", "0".repeat((decpt - n) as usize));
+    }
+    let (a, b) = digits.split_at(decpt as usize);
+    format!("{sign}{a}.{b}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_repr_matches_python() {
+        let cases = [
+            (1.0, "1.0"),
+            (0.1, "0.1"),
+            (1e16, "1e+16"),
+            (1e15, "1000000000000000.0"),
+            (1.5e16, "1.5e+16"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (123456789.125, "123456789.125"),
+            (-2.5e-7, "-2.5e-07"),
+            (1e300, "1e+300"),
+            (5e-324, "5e-324"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (100.0, "100.0"),
+            (-0.0, "-0.0"),
+            (9007199254740993.0, "9007199254740992.0"),
+        ];
+        for (f, want) in cases {
+            assert_eq!(float_repr(f), want, "{f}");
+        }
+    }
+
+    #[test]
+    fn loads_and_dumps_round_trip_python_forms() {
+        let text = r#"{"b": [1, 2.0, -0, 1e2, 12345678901234567890123], "a": {"x": null, "y": true}, "s": "\u00e9\ud83d\ude00\n"}"#;
+        let v = loads(text).unwrap();
+        assert_eq!(
+            dumps(&v),
+            "{\"b\": [1, 2.0, 0, 100.0, 12345678901234567890123], \"a\": {\"x\": null, \"y\": true}, \"s\": \"\u{e9}\u{1f600}\\n\"}"
+        );
+        let ascii = dumps_with(&v, &DumpOptions::python(true)).unwrap();
+        assert!(ascii.contains("\\u00e9\\ud83d\\ude00\\n"), "{ascii}");
+        assert!(loads("[1,]").is_err());
+        assert!(loads("01").is_err());
+        assert!(loads("\"a\tb\"").is_err());
+        assert!(loads(" [NaN, -Infinity] ").is_ok());
+        let strict = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+        assert!(loads_with("NaN", strict).is_err());
+        assert!(loads_with("{\"a\":1,\"a\":2}", strict).is_err());
+        let last = loads("{\"a\":1,\"b\":0,\"a\":2}").unwrap();
+        assert_eq!(dumps(&last), "{\"a\": 2, \"b\": 0}");
+    }
+
+    const BODY: LoadOptions =
+        LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+
+    #[test]
+    fn a_lone_surrogate_gets_a_stand_in_and_writes_back_as_python_does() {
+        let _scope = crate::surrogates::Scope::request();
+        let text = r#"{"\ud800": ["\udc00\ud800", "\ud83d\ude00", "\uDBFFx", "\ud83d"], "a": 1}"#;
+        let (value, report) = loads_lone(text, BODY, 0xFF800).unwrap();
+        assert!(report.lone);
+        assert!(report.blocks.is_empty(), "U+1F600 lies below plane 4");
+        crate::surrogates::set(Some(0xFF800));
+        assert_eq!(
+            dumps_with(&value, &DumpOptions::python(true)).unwrap(),
+            r#"{"\ud800": ["\udc00\ud800", "\ud83d\ude00", "\udbffx", "\ud83d"], "a": 1}"#
+        );
+        // Python sorts a surrogate below U+E000 and above ASCII.
+        let sorted = DumpOptions { sort_keys: true, ..DumpOptions::python(true) };
+        let keys = loads_lone(r#"{"\ue000": 1, "\ud800": 2, "z": 3}"#, BODY, 0xFF800).unwrap().0;
+        assert_eq!(dumps_with(&keys, &sorted).unwrap(), r#"{"z": 3, "\ud800": 2, "\ue000": 1}"#);
+        // The same surrogate twice repeats a key; two surrogates are two keys.
+        assert!(loads_lone(r#"{"\ud800": 1, "\ud800": 2}"#, BODY, 0xFF800).is_err());
+        assert!(loads_lone(r#"{"\ud800": 1, "\udbff": 2}"#, BODY, 0xFF800).is_ok());
+        // A JSON reply of the test RPC under the active block reads its escapes back.
+        assert_eq!(loads(r#""\ud800""#).unwrap().as_str(), Some("\u{FF800}"));
+    }
+
+    #[test]
+    fn the_report_names_the_blocks_that_escapes_use() {
+        let (_, report) = loads_lone(r#"["\udbbe\udc00", "\ud800\udc00"]"#, BODY, 0xFF800).unwrap();
+        assert!(!report.lone);
+        assert!(report.blocks.contains(&0xFF800));
+        assert!(!report.blocks.contains(&0x10000), "only blocks from plane 4 up");
+    }
+
+    #[test]
+    fn without_a_block_a_lone_surrogate_stays_an_error() {
+        let _scope = crate::surrogates::Scope::request();
+        assert!(loads(r#""\ud800""#).is_err());
+        assert!(loads_with(r#""\ud800""#, BODY).is_err());
+    }
+}

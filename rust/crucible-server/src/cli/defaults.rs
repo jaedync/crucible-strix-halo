@@ -1,0 +1,234 @@
+//! server/api.py ServerDefaults.checked and describe, with the Python value types of each field (int or float), so the
+//! start line and the RPC ServerDefaults object match the Python server's.
+use super::formats::Num;
+use crate::api::{MaxDefault, ServerDefaults, MAX_COUNT, VOCAB};
+
+/// A field value of ServerDefaults(...).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Field {
+    Num(Num),
+    /// MAX_ALL ("max")
+    Max,
+    NonThinking(Box<PyDefaults>),
+}
+
+/// ServerDefaults as the keyword arguments that main() gives it (only the given fields; the others keep the
+/// dataclass defaults).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PyDefaults {
+    pub fields: Vec<(String, Field)>,
+}
+
+/// The dataclass defaults: temperature 0, top_k 0, top_p 1, min_p 0, max_tokens 128, spec 7, max_spec 7,
+/// presence_penalty 0.0.
+fn built_in(name: &str) -> Field {
+    match name {
+        "top_p" => Field::Num(Num::Int(1)),
+        "max_tokens" => Field::Num(Num::Int(128)),
+        "spec" | "max_spec" => Field::Num(Num::Int(7)),
+        "presence_penalty" => Field::Num(Num::Float(0.0)),
+        _ => Field::Num(Num::Int(0)),
+    }
+}
+
+/// str() of a field value.
+fn text(field: &Field) -> String {
+    match field {
+        Field::Num(Num::Int(i)) => i.to_string(),
+        Field::Num(Num::Float(f)) => crucible_chat::pyjson::float_repr(*f),
+        Field::Max => "max".into(),
+        Field::NonThinking(_) => "ServerDefaults(...)".into(),
+    }
+}
+
+fn equal(a: &Field, b: &Field) -> bool {
+    match (a, b) {
+        (Field::Num(x), Field::Num(y)) => x.f64() == y.f64(),
+        (Field::Max, Field::Max) => true,
+        _ => false,
+    }
+}
+
+/// number(value, field, low, high): a finite number in range, as a float.
+fn number(value: &Field, name: &str, low: i64, high: i64) -> Result<Field, String> {
+    let message = || format!("{name} must be a finite number in [{low},{high}].");
+    match value {
+        Field::Num(n) if n.f64().is_finite() && (low as f64) <= n.f64() && n.f64() <= high as f64 => {
+            Ok(Field::Num(Num::Float(n.f64())))
+        }
+        _ => Err(message()),
+    }
+}
+
+/// integer(value, field, low, high)
+fn integer(value: &Field, name: &str, low: i64, high: i64) -> Result<Field, String> {
+    match value {
+        Field::Num(Num::Int(i)) if low <= *i && *i <= high => Ok(value.clone()),
+        _ => Err(format!("{name} must be an integer in [{low},{high}].")),
+    }
+}
+
+impl PyDefaults {
+    pub fn get(&self, name: &str) -> Field {
+        self.fields.iter().find(|(n, _)| n == name).map(|(_, f)| f.clone()).unwrap_or_else(|| built_in(name))
+    }
+
+    /// ServerDefaults.checked(**fields): the ApiError text for a bad value.
+    pub fn checked(fields: Vec<(String, Field)>) -> Result<PyDefaults, String> {
+        let mut values = fields;
+        for (name, value) in values.iter_mut() {
+            *value = match name.as_str() {
+                "temperature" => number(value, name, 0, 2)?,
+                "top_p" | "min_p" => number(value, name, 0, 1)?,
+                "presence_penalty" => match number(value, name, -2, 2)? {
+                    // + 0.0: -0.0 becomes 0.0
+                    Field::Num(Num::Float(f)) => Field::Num(Num::Float(f + 0.0)),
+                    other => other,
+                },
+                "top_k" => integer(value, name, 0, VOCAB)?,
+                "max_tokens" if *value != Field::Max => integer(value, name, 1, MAX_COUNT)?,
+                _ => value.clone(),
+            };
+        }
+        Ok(PyDefaults { fields: values })
+    }
+
+    /// describe: the values that differ from the built-in ones, for the start line (empty when none).
+    pub fn describe(&self) -> String {
+        let names = ["temperature", "top_k", "top_p", "min_p", "presence_penalty", "max_tokens"];
+        let mut out: Vec<String> = vec![];
+        for name in names {
+            let value = self.get(name);
+            if !equal(&value, &built_in(name)) {
+                out.push(format!("{name} {}", text(&value)));
+            }
+        }
+        let mut s = out.join(", ");
+        if let Field::NonThinking(nt) = self.get("non_thinking") {
+            let parts: Vec<String> = names[..5].iter().map(|n| format!("{n} {}", text(&nt.get(n)))).collect();
+            s += &format!("; non-thinking: {}", parts.join(", "));
+        }
+        s
+    }
+
+    /// The native api::ServerDefaults.
+    pub fn native(&self) -> ServerDefaults {
+        let f = |name: &str| match self.get(name) {
+            Field::Num(n) => n.f64(),
+            _ => 0.0,
+        };
+        let i = |name: &str| match self.get(name) {
+            Field::Num(Num::Int(v)) => v,
+            Field::Num(Num::Float(v)) => v as i64,
+            _ => 0,
+        };
+        ServerDefaults {
+            temperature: f("temperature"),
+            top_k: i("top_k"),
+            top_p: f("top_p"),
+            min_p: f("min_p"),
+            max_tokens: match self.get("max_tokens") {
+                Field::Max => MaxDefault::All,
+                _ => MaxDefault::Count(i("max_tokens")),
+            },
+            spec: i("spec"),
+            max_spec: i("max_spec"),
+            presence_penalty: f("presence_penalty"),
+            non_thinking: match self.get("non_thinking") {
+                Field::NonThinking(nt) => Some(Box::new(nt.native())),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num(f: f64) -> Field {
+        Field::Num(Num::Float(f))
+    }
+
+    #[test]
+    fn checked_follows_the_request_ranges() {
+        let ok = PyDefaults::checked(vec![
+            ("temperature".into(), Field::Num(Num::Int(1))),
+            ("max_tokens".into(), Field::Max),
+        ])
+        .unwrap();
+        assert_eq!(ok.get("temperature"), num(1.0));
+        assert_eq!(ok.describe(), "temperature 1.0, max_tokens max");
+        for (name, value, text) in [
+            ("temperature", num(f64::NAN), "temperature must be a finite number in [0,2]."),
+            ("top_p", num(1.5), "top_p must be a finite number in [0,1]."),
+            ("presence_penalty", num(-3.0), "presence_penalty must be a finite number in [-2,2]."),
+            ("top_k", Field::Num(Num::Int(248321)), "top_k must be an integer in [0,248320]."),
+            ("max_tokens", Field::Num(Num::Int(0)), "max_tokens must be an integer in [1,262144]."),
+        ] {
+            assert_eq!(PyDefaults::checked(vec![(name.into(), value)]).unwrap_err(), text);
+        }
+        let zero = PyDefaults::checked(vec![("presence_penalty".into(), num(-0.0))]).unwrap();
+        assert_eq!(text(&zero.get("presence_penalty")), "0.0");
+    }
+
+    /// server/tests/test_server_defaults.py test_checked_defaults (max_tokens="all" has no Field: main() refuses
+    /// that text before ServerDefaults.checked).
+    #[test]
+    fn test_checked_defaults() {
+        let d = PyDefaults::checked(vec![
+            ("temperature".into(), num(0.6)),
+            ("top_k".into(), Field::Num(Num::Int(20))),
+            ("top_p".into(), num(0.95)),
+            ("min_p".into(), num(0.0)),
+            ("max_tokens".into(), Field::Max),
+        ])
+        .unwrap();
+        let n = d.native();
+        assert_eq!((n.temperature, n.top_k, n.top_p, n.min_p), (0.6, 20, 0.95, 0.0));
+        assert_eq!(n.max_tokens, MaxDefault::All);
+        for (name, value) in [
+            ("temperature", num(2.5)),
+            ("temperature", num(f64::NAN)),
+            ("top_p", num(1.5)),
+            ("min_p", num(-0.1)),
+            ("top_k", Field::Num(Num::Int(-1))),
+            ("top_k", Field::Num(Num::Int(VOCAB + 1))),
+            ("max_tokens", Field::Num(Num::Int(0))),
+            ("max_tokens", Field::Num(Num::Int(262145))),
+        ] {
+            assert!(PyDefaults::checked(vec![(name.into(), value.clone())]).is_err(), "{name} {value:?}");
+        }
+    }
+
+    /// server/tests/test_server_defaults.py test_non_default_description_names_only_the_changes
+    #[test]
+    fn test_non_default_description_names_only_the_changes() {
+        assert_eq!(PyDefaults::default().describe(), "");
+        let d = PyDefaults {
+            fields: vec![
+                ("temperature".into(), num(0.6)),
+                ("top_k".into(), Field::Num(Num::Int(20))),
+                ("max_tokens".into(), Field::Max),
+            ],
+        };
+        assert_eq!(d.describe(), "temperature 0.6, top_k 20, max_tokens max");
+        let d = PyDefaults { fields: vec![("max_tokens".into(), Field::Num(Num::Int(512)))] };
+        assert_eq!(d.describe(), "max_tokens 512");
+    }
+
+    #[test]
+    fn describe_names_the_non_thinking_values() {
+        let nt =
+            PyDefaults::checked(vec![("temperature".into(), num(0.7)), ("presence_penalty".into(), num(1.5))]).unwrap();
+        let d = PyDefaults::checked(vec![
+            ("top_k".into(), Field::Num(Num::Int(20))),
+            ("non_thinking".into(), Field::NonThinking(Box::new(nt))),
+        ])
+        .unwrap();
+        assert_eq!(
+            d.describe(),
+            "top_k 20; non-thinking: temperature 0.7, top_k 0, top_p 1, min_p 0, presence_penalty 1.5"
+        );
+    }
+}

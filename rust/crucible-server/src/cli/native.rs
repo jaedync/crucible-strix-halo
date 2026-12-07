@@ -1,0 +1,876 @@
+//! The native Startup of the product: `crucible-server serve CHECKPOINT ...` (the argv of python -m server).
+//!
+//! All runtime components are native: `NativeTokenizer` (`native_tokenizer`), `BatchedEngineBackend` and
+//! `EngineBackend` (`native_backend`), `Service`, the HTTP listener, signal handling, sd_notify, and the watchdog.
+//! Tests may override `tokenizer_factory` and `backend_factory` on `NativeStartup`.
+use super::api_key::NativeKeyGate;
+use super::memory_fit::{self, Holder, MemoryFit};
+use super::sd_notify::{Fatal, Fault, LogFn, WatchTarget};
+use super::startup::{Call, Class, Raised, Startup, Stream, A, R};
+use crate::listener::Server;
+use crate::service::{Capture, KeyGate, Service, ServiceOptions, StderrLog};
+use crate::traits::{Backend, Tokenizer};
+use crucible_chat::Value;
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// What the native start needs of an engine backend beyond the HTTP Backend trait (backend.py EngineBackend and
+/// batch_backend.BatchedEngineBackend attributes that main() and the watchdog read).
+pub trait ServeBackend: Backend {
+    /// backend.last_event_at (time.monotonic of the last engine line)
+    fn last_event_at(&self) -> f64;
+    /// bool(backend.ping_op)
+    fn ping_op(&self) -> bool;
+    /// bool(backend.awaiting)
+    fn awaiting(&self) -> bool;
+    /// backend.process.pid
+    fn pid(&self) -> Option<i64>;
+    /// _exit_code(backend.process): the exit code once the engine has exited (negative: the signal)
+    fn exit_code(&self, seconds: f64) -> Option<i64>;
+    /// backend.memory_fit
+    fn memory_fit(&self) -> Option<MemoryFit>;
+    /// backend.session_counts() as (busy, total)
+    fn session_pair(&self) -> Option<(i64, i64)>;
+    /// backend.draft_detail = on
+    fn set_draft_detail(&self, on: bool);
+    /// backend.ping_idle_seconds = seconds
+    fn set_ping_idle_seconds(&self, seconds: f64);
+    /// backend.close()
+    fn close(&self);
+}
+
+pub type TokenizerFactory = fn(&Call<NativeObj>) -> R<Arc<dyn Tokenizer>>;
+/// (the call, serial): EngineBackend(...) when serial, else BatchedEngineBackend(...)
+pub type BackendFactory = fn(&Call<NativeObj>, bool) -> R<Arc<dyn ServeBackend>>;
+
+/// The objects of a native start.
+#[derive(Clone)]
+pub enum NativeObj {
+    Tokenizer(Arc<dyn Tokenizer>),
+    Backend(Arc<dyn ServeBackend>),
+    Service(Arc<Service>),
+    Server(Arc<NativeServer>),
+    Capture(Arc<dyn Capture>),
+    Vision(Value),
+    Defaults(crate::api::ServerDefaults),
+    KeyGate(Arc<dyn KeyGate>),
+    Handlers(Arc<OldHandlers>),
+}
+
+fn not_built(what: &str) -> Raised {
+    Raised::native(
+        "RuntimeError",
+        format!("{what} is not built into crucible-server yet (Pillar 2 M2: the lead wires it in a later step)"),
+    )
+}
+
+// ---- signals: REPORT C #8, the first SIGTERM or SIGINT starts the stop; later ones are ignored ----
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop_handler(_: libc::c_int) {
+    // SAFETY: sigaction is async-signal-safe; the zeroed struct names SIG_IGN.
+    unsafe {
+        let mut ignore: libc::sigaction = std::mem::zeroed();
+        ignore.sa_sigaction = libc::SIG_IGN;
+        libc::sigaction(libc::SIGTERM, &ignore, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &ignore, std::ptr::null_mut());
+    }
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// The handlers that install_stop replaced.
+pub struct OldHandlers {
+    term: libc::sigaction,
+    int: libc::sigaction,
+}
+
+// SAFETY: plain data (handler addresses and flags), never dereferenced here.
+unsafe impl Send for OldHandlers {}
+// SAFETY: as above.
+unsafe impl Sync for OldHandlers {}
+
+/// The HTTP server of handler_for(service), bound (bind_server).
+pub struct NativeServer {
+    pub server: Arc<Server>,
+    listener: Mutex<Option<TcpListener>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub port: u16,
+}
+
+/// bind_server: an IPv6 address gets IPV6_V6ONLY 0, so "::" accepts IPv4 clients on every host. SO_REUSEADDR as
+/// HTTPServer (allow_reuse_address), and the backlog of socketserver (request_queue_size 5).
+fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
+    use std::os::fd::FromRawFd;
+    let (family, v6) = match host {
+        super::ip::Ip::V4(_) => (libc::AF_INET, false),
+        super::ip::Ip::V6(_) => (libc::AF_INET6, true),
+    };
+    // SAFETY: plain socket calls on a descriptor that this function owns until from_raw_fd takes it.
+    unsafe {
+        let fd = libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fail = |fd: i32| {
+            let e = std::io::Error::last_os_error();
+            libc::close(fd);
+            Err(e)
+        };
+        let one: libc::c_int = 1;
+        let size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, (&one as *const libc::c_int).cast(), size) != 0 {
+            return fail(fd);
+        }
+        let rc = match host {
+            super::ip::Ip::V4(a) => {
+                let mut addr: libc::sockaddr_in = std::mem::zeroed();
+                addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                addr.sin_port = port.to_be();
+                addr.sin_addr.s_addr = a.to_be();
+                libc::bind(
+                    fd,
+                    (&addr as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as u32,
+                )
+            }
+            super::ip::Ip::V6(a) => {
+                let zero: libc::c_int = 0;
+                if v6
+                    && libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_V6ONLY,
+                        (&zero as *const libc::c_int).cast(),
+                        size,
+                    ) != 0
+                {
+                    return fail(fd);
+                }
+                let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+                addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                addr.sin6_port = port.to_be();
+                addr.sin6_addr.s6_addr = a.to_be_bytes();
+                libc::bind(
+                    fd,
+                    (&addr as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as u32,
+                )
+            }
+        };
+        if rc != 0 || libc::listen(fd, 5) != 0 {
+            return fail(fd);
+        }
+        Ok(TcpListener::from_raw_fd(fd))
+    }
+}
+
+/// An OSError as main() prints it: "[Errno 98] Address already in use".
+fn os_raised(e: &std::io::Error) -> Raised {
+    let errno = e.raw_os_error().unwrap_or(0);
+    Raised::native(
+        super::sd_notify::os_error_name(Some(errno)),
+        format!("[Errno {errno}] {}", super::api_key::strerror(errno)),
+    )
+}
+
+pub struct NativeStartup {
+    argv: Vec<String>,
+    env: HashMap<String, String>,
+    pub tokenizer_factory: TokenizerFactory,
+    pub backend_factory: Option<BackendFactory>,
+    engine_explicit: bool,
+    log_engine_text: bool,
+}
+
+impl NativeStartup {
+    /// The process: argv (argv[0] is the program), the environment of this process.
+    pub fn new(argv: Vec<String>) -> NativeStartup {
+        NativeStartup {
+            argv,
+            env: std::env::vars().collect(),
+            tokenizer_factory: super::native_tokenizer::build_native_tokenizer,
+            backend_factory: None,
+            engine_explicit: false,
+            log_engine_text: false,
+        }
+    }
+
+    /// metrics.LOG_ENGINE_TEXT of this start (the native backend reads it).
+    pub fn log_engine_text(&self) -> bool {
+        self.log_engine_text
+    }
+}
+
+fn backend_of(o: &NativeObj) -> R<Arc<dyn ServeBackend>> {
+    match o {
+        NativeObj::Backend(b) => Ok(b.clone()),
+        _ => Err(Raised::native("TypeError", "not an engine backend")),
+    }
+}
+
+fn server_of(o: &NativeObj) -> R<Arc<NativeServer>> {
+    match o {
+        NativeObj::Server(s) => Ok(s.clone()),
+        _ => Err(Raised::native("TypeError", "not an HTTP server")),
+    }
+}
+
+fn kw_int(call: &Call<NativeObj>, name: &str) -> Option<i64> {
+    match call.get(name) {
+        Some(A::V(Value::Int(i))) => Some(*i),
+        _ => None,
+    }
+}
+
+fn kw_bool_opt(call: &Call<NativeObj>, name: &str) -> Option<bool> {
+    match call.get(name) {
+        Some(A::V(Value::Bool(b))) => Some(*b),
+        _ => None,
+    }
+}
+
+fn kw_bool(call: &Call<NativeObj>, name: &str) -> bool {
+    kw_bool_opt(call, name).unwrap_or(false)
+}
+
+fn kw_str(call: &Call<NativeObj>, name: &str) -> Option<String> {
+    match call.get(name) {
+        Some(A::V(Value::Str(s))) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn kw_obj<'a>(call: &'a Call<NativeObj>, name: &str) -> Option<&'a NativeObj> {
+    match call.get(name) {
+        Some(A::Obj(o)) => Some(o),
+        _ => None,
+    }
+}
+
+impl Startup for NativeStartup {
+    type Obj = NativeObj;
+
+    fn argv(&self) -> Vec<String> {
+        self.argv.clone()
+    }
+    fn prog(&self) -> String {
+        let zero = self.argv.first().cloned().unwrap_or_default();
+        let base = zero.rsplit('/').next().unwrap_or("crucible-server").to_string();
+        format!("{base} serve")
+    }
+    fn columns(&self) -> usize {
+        if let Some(c) = self.env.get("COLUMNS").and_then(|c| c.trim().parse::<usize>().ok()).filter(|c| *c > 0) {
+            return c;
+        }
+        // SAFETY: TIOCGWINSZ on fd 1 with a valid winsize out pointer.
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+        80
+    }
+    fn pid(&self) -> i64 {
+        std::process::id() as i64
+    }
+    fn cwd(&self) -> PathBuf {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    }
+    fn uid(&self) -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+    fn root(&self) -> PathBuf {
+        self.env
+            .get("CRUCIBLE_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::version::compile_root)
+    }
+    fn env(&self, name: &str) -> Option<String> {
+        self.env.get(name).cloned()
+    }
+    fn env_pop(&mut self, name: &str) -> Option<String> {
+        // The engine is a child of this process: the name must leave the real environment too.
+        std::env::remove_var(name);
+        self.env.remove(name)
+    }
+    fn env_set(&mut self, name: &str, value: &str) {
+        std::env::set_var(name, value);
+        self.env.insert(name.into(), value.into());
+    }
+    fn write(&mut self, stream: Stream, text: &str) {
+        use std::io::Write;
+        match stream {
+            Stream::Stderr => crate::conn::stderr_write(text),
+            Stream::Stdout => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+            }
+        }
+    }
+    fn log(&self) -> LogFn {
+        Arc::new(|line: &str| crate::conn::stderr_write(&format!("{line}\n")))
+    }
+    fn container_markers(&mut self) -> Vec<String> {
+        super::api_key::CONTAINER_MARKERS.iter().map(|s| s.to_string()).collect()
+    }
+    fn tower_fault(&mut self, checkpoint: &str) -> R<Option<String>> {
+        let path = if checkpoint.starts_with('/') { PathBuf::from(checkpoint) } else { self.cwd().join(checkpoint) };
+        Ok(super::formats::tower_fault(&path).map(str::to_string))
+    }
+    fn set_log_engine_text(&mut self, on: bool) -> R<()> {
+        self.log_engine_text = on;
+        crate::sched::lines::LOG_ENGINE_TEXT.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+    fn install_stop(&mut self) -> R<NativeObj> {
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        // SAFETY: sigaction with valid structs; the handler only stores an atomic and calls sigaction.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = stop_handler as extern "C" fn(libc::c_int) as usize;
+            let mut term: libc::sigaction = std::mem::zeroed();
+            let mut int: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTERM, &action, &mut term);
+            libc::sigaction(libc::SIGINT, &action, &mut int);
+            Ok(NativeObj::Handlers(Arc::new(OldHandlers { term, int })))
+        }
+    }
+    fn restore_stop(&mut self, old: &NativeObj) -> R<()> {
+        if let NativeObj::Handlers(h) = old {
+            // SAFETY: the saved sigaction structs of install_stop.
+            unsafe {
+                libc::sigaction(libc::SIGTERM, &h.term, std::ptr::null_mut());
+                libc::sigaction(libc::SIGINT, &h.int, std::ptr::null_mut());
+            }
+        }
+        Ok(())
+    }
+    fn draft_capture(&mut self, _call: Call<NativeObj>) -> R<NativeObj> {
+        Err(not_built("the draft capture (server/draft_capture.py DraftCapture)"))
+    }
+    fn capture_mode(&mut self, _capture: &NativeObj) -> R<String> {
+        Err(not_built("the draft capture (server/draft_capture.py DraftCapture)"))
+    }
+    fn tokenizer(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
+        (self.tokenizer_factory)(&call).map(NativeObj::Tokenizer)
+    }
+    fn serial_backend(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
+        let b = match self.backend_factory {
+            Some(f) => f(&call, true)?,
+            None => super::native_backend::build_native_backend_with_mode(&call, true, self.engine_explicit)?,
+        };
+        Ok(NativeObj::Backend(b))
+    }
+    fn batched_backend(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
+        let b = match self.backend_factory {
+            Some(f) => f(&call, false)?,
+            None => super::native_backend::build_native_backend_with_mode(&call, false, self.engine_explicit)?,
+        };
+        Ok(NativeObj::Backend(b))
+    }
+    fn set_engine_explicit(&mut self, explicit: bool) {
+        self.engine_explicit = explicit;
+    }
+    fn set_attr(&mut self, obj: &NativeObj, name: &str, value: Value) -> R<()> {
+        match (obj, name, &value) {
+            (NativeObj::Backend(b), "draft_detail", Value::Bool(on)) => b.set_draft_detail(*on),
+            (NativeObj::Backend(b), "ping_idle_seconds", Value::Float(s)) => b.set_ping_idle_seconds(*s),
+            (NativeObj::Server(_), "daemon_threads", _) => {} // each connection thread is detached already
+            _ => return Err(Raised::native("AttributeError", format!("cannot set {name}"))),
+        }
+        Ok(())
+    }
+    fn vision_settings(&mut self, call: Call<NativeObj>, family: &str) -> R<NativeObj> {
+        // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
+        let mut settings = crate::vision::VisionSettings {
+            family: if family == "hy4" { crate::vision::HY4_VISION } else { crate::vision::QWEN_VISION },
+            ..crate::vision::VisionSettings::default()
+        };
+        if let Some(v) = kw_int(&call, "max_pixels") {
+            settings.max_pixels = v;
+        }
+        if let Some(v) = kw_int(&call, "max_images") {
+            settings.max_images = v;
+        }
+        if let Some(v) = kw_int(&call, "max_image_bytes") {
+            settings.max_image_bytes = v;
+        }
+        if let Some(v) = kw_int(&call, "max_image_tokens") {
+            settings.max_image_tokens = v;
+        }
+        Ok(NativeObj::Vision(settings.to_value()))
+    }
+    fn server_defaults(&mut self, defaults: &super::defaults::PyDefaults) -> R<NativeObj> {
+        Ok(NativeObj::Defaults(defaults.native()))
+    }
+    fn key_gate(&mut self, digest: [u8; 32]) -> R<NativeObj> {
+        Ok(NativeObj::KeyGate(Arc::new(NativeKeyGate(digest))))
+    }
+    fn service(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
+        let backend = match call.args.first() {
+            Some(A::Obj(NativeObj::Backend(b))) => b.clone(),
+            _ => return Err(Raised::native("TypeError", "Service needs a backend")),
+        };
+        let tokenizer = match call.args.get(1) {
+            Some(A::Obj(NativeObj::Tokenizer(t))) => t.clone(),
+            _ => return Err(Raised::native("TypeError", "Service needs a tokenizer")),
+        };
+        let mut o = ServiceOptions {
+            model: match call.args.get(2) {
+                Some(A::V(Value::Str(s))) => s.clone(),
+                _ => "crucible".into(),
+            },
+            ..ServiceOptions::default()
+        };
+        o.model_name = kw_str(&call, "model_name").unwrap_or_default();
+        o.clamp_max_tokens = kw_bool(&call, "clamp_max_tokens");
+        o.default_thinking = kw_bool(&call, "default_thinking");
+        o.max_body_mib = kw_int(&call, "max_body_mib").unwrap_or(1);
+        o.thinking_answer_room = kw_int(&call, "thinking_answer_room");
+        o.max_thinking_tokens = kw_int(&call, "max_thinking_tokens");
+        o.min_thinking_tokens = kw_int(&call, "min_thinking_tokens").unwrap_or(0);
+        o.stream_tool_calls = kw_bool_opt(&call, "stream_tool_calls").unwrap_or(o.stream_tool_calls);
+        o.end_of_turn_guard = kw_bool_opt(&call, "end_of_turn_guard").unwrap_or(o.end_of_turn_guard);
+        o.max_requests_per_client = kw_int(&call, "max_requests_per_client").unwrap_or(0);
+        o.vision = match kw_obj(&call, "vision") {
+            Some(NativeObj::Vision(v)) => Some(v.clone()),
+            _ => None,
+        };
+        o.default_mtp_prefix = kw_int(&call, "default_mtp_prefix").unwrap_or(crate::request::MTP_WINDOW);
+        o.allowed_hosts = match call.get("allowed_hosts") {
+            Some(A::Tuple(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(|i| match i {
+                        A::Tuple(pair) => match (pair.first(), pair.get(1)) {
+                            (Some(A::V(Value::Str(h))), Some(A::V(port))) => {
+                                Some((h.clone(), port.as_str().map(str::to_string)))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
+        if let Some(NativeObj::Defaults(d)) = kw_obj(&call, "defaults") {
+            o.defaults = d.clone();
+        }
+        o.client_request_id_header = kw_str(&call, "client_request_id_header").unwrap_or(o.client_request_id_header);
+        o.rope_reserve = kw_int(&call, "rope_reserve");
+        o.rope_word = kw_str(&call, "rope_word");
+        o.lenient_fields = kw_bool_opt(&call, "lenient_fields").unwrap_or(o.lenient_fields);
+        o.extend_tool_tails = kw_bool_opt(&call, "extend_tool_tails").unwrap_or(o.extend_tool_tails);
+        let api_key = match kw_obj(&call, "api_key") {
+            Some(NativeObj::KeyGate(k)) => Some(k.clone()),
+            _ => None,
+        };
+        let capture = match kw_obj(&call, "capture") {
+            Some(NativeObj::Capture(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let backend: Arc<dyn Backend> = Arc::new(BackendRef(backend));
+        Ok(NativeObj::Service(Arc::new(Service::new(backend, tokenizer, o, api_key, capture, Arc::new(StderrLog)))))
+    }
+    fn handler_for(&mut self, service: &NativeObj) -> R<NativeObj> {
+        Ok(service.clone())
+    }
+    fn bind_server(&mut self, host: super::ip::Ip, port: i64, handler: &NativeObj) -> R<NativeObj> {
+        let NativeObj::Service(service) = handler else { return Err(Raised::native("TypeError", "not a handler")) };
+        let listener = bind(host, port as u16).map_err(|e| os_raised(&e))?;
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
+        let server = Server::new(service.clone());
+        Ok(NativeObj::Server(Arc::new(NativeServer {
+            server,
+            listener: Mutex::new(Some(listener)),
+            thread: Mutex::new(None),
+            port,
+        })))
+    }
+    fn backend_fit(&mut self, backend: &NativeObj) -> R<Option<MemoryFit>> {
+        Ok(backend_of(backend)?.memory_fit())
+    }
+    fn memory_holders_now(&mut self, backend: &NativeObj) -> R<Option<Vec<Holder>>> {
+        let mut exclude = vec![self.pid()];
+        exclude.extend(backend_of(backend)?.pid());
+        Ok(Some(memory_fit::memory_holders_now(&exclude, std::path::Path::new("/proc"), self.uid())))
+    }
+    fn session_facts(&mut self, backend: &NativeObj) -> R<(Option<i64>, Option<i64>)> {
+        let b = backend_of(backend)?;
+        Ok((b.session_pair().map(|p| p.1), crate::pyval::as_int(Some(&b.context()))))
+    }
+    fn update_check(&mut self, _version: &str, _label: &str, _disabled: bool) -> R<()> {
+        // server/update_check.py asks GitHub over HTTPS; this crate has no TLS client. The check is a notice only, so
+        // the native start skips it (open item of the report).
+        Ok(())
+    }
+    fn watch_target(&mut self, backend: &NativeObj, server: &NativeObj) -> Arc<dyn WatchTarget> {
+        Arc::new(NativeWatch { backend: backend_of(backend).ok(), server: server_of(server).ok() })
+    }
+    fn serve_forever(&mut self, server: &NativeObj) -> R<()> {
+        let s = server_of(server)?;
+        let listener = s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(listener) = listener else { return Err(Raised::native("OSError", "the server is closed")) };
+        let serving = s.server.clone();
+        let handle = std::thread::spawn(move || serving.serve(listener));
+        *s.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        loop {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                s.server.stop.store(true, Ordering::SeqCst);
+                join(&s);
+                return Err(Raised { class: Class::KeyboardInterrupt, ..Raised::native("KeyboardInterrupt", "") });
+            }
+            let done = s.thread.lock().map(|t| t.as_ref().is_none_or(|h| h.is_finished())).unwrap_or(true);
+            if done {
+                join(&s);
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    fn server_close(&mut self, server: &NativeObj) -> R<()> {
+        let s = server_of(server)?;
+        s.server.stop.store(true, Ordering::SeqCst);
+        join(&s);
+        s.listener.lock().unwrap_or_else(|e| e.into_inner()).take();
+        Ok(())
+    }
+    fn close(&mut self, obj: &NativeObj) -> R<()> {
+        if let NativeObj::Backend(b) = obj {
+            b.close();
+        }
+        Ok(())
+    }
+}
+
+fn join(s: &NativeServer) {
+    let handle = s.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = handle {
+        if h.join().is_err() {
+            crate::conn::stderr_write("server error: the HTTP listener thread panicked\n");
+        }
+    }
+}
+
+/// The HTTP Backend of a ServeBackend.
+struct BackendRef(Arc<dyn ServeBackend>);
+
+impl Backend for BackendRef {
+    fn submit(
+        &self,
+        ids: &[i64],
+        request: &crate::request::Request,
+        options: &crucible_chat::Dict,
+    ) -> crate::error::Res<crate::traits::JobRef> {
+        self.0.submit(ids, request, options)
+    }
+    fn has_continue_job(&self) -> bool {
+        self.0.has_continue_job()
+    }
+    fn continue_job(
+        &self,
+        first: &crate::traits::JobRef,
+        ids: &[i64],
+        request: &crate::request::Request,
+        options: &crucible_chat::Dict,
+    ) -> crate::error::Res<crate::traits::JobRef> {
+        self.0.continue_job(first, ids, request, options)
+    }
+    fn context(&self) -> Value {
+        self.0.context()
+    }
+    fn session_counts(&self) -> Option<Value> {
+        self.0.session_counts()
+    }
+    fn fatal(&self) -> Value {
+        self.0.fatal()
+    }
+    fn trace_since(&self, since: f64) -> crate::error::Res<Value> {
+        self.0.trace_since(since)
+    }
+    fn ablate_request(&self) -> bool {
+        self.0.ablate_request()
+    }
+    fn constraint_ready(&self) -> bool {
+        self.0.constraint_ready()
+    }
+    fn model_vocab(&self) -> crate::error::Res<i64> {
+        self.0.model_vocab()
+    }
+    fn model_info_vocab(&self) -> i64 {
+        self.0.model_info_vocab()
+    }
+}
+
+/// The watchdog's reads of a native backend and server.
+struct NativeWatch {
+    backend: Option<Arc<dyn ServeBackend>>,
+    server: Option<Arc<NativeServer>>,
+}
+
+fn missing() -> Fault {
+    Fault { kind: "AttributeError".into(), text: "no backend".into() }
+}
+
+impl WatchTarget for NativeWatch {
+    fn fatal(&self) -> Result<Fatal, Fault> {
+        let v = self.backend.as_ref().ok_or_else(missing)?.fatal();
+        Ok(match v {
+            Value::Str(s) => Fatal { truthy: !s.is_empty(), text: s, is_str: true },
+            Value::Null => Fatal { truthy: false, text: "None".into(), is_str: false },
+            other => Fatal { truthy: other.truthy(), text: crate::api::py_str(&other), is_str: false },
+        })
+    }
+    fn ping_op(&self) -> Result<bool, Fault> {
+        Ok(self.backend.as_ref().ok_or_else(missing)?.ping_op())
+    }
+    fn awaiting(&self) -> Result<bool, Fault> {
+        Ok(self.backend.as_ref().ok_or_else(missing)?.awaiting())
+    }
+    fn process_state(&self) -> Result<Option<String>, Fault> {
+        Ok(self.backend.as_ref().ok_or_else(missing)?.pid().and_then(super::sd_notify::proc_state))
+    }
+    fn last_event_at(&self) -> Result<f64, Fault> {
+        Ok(self.backend.as_ref().ok_or_else(missing)?.last_event_at())
+    }
+    fn session_counts(&self) -> Result<(String, String), Fault> {
+        match self.backend.as_ref().ok_or_else(missing)?.session_pair() {
+            Some((busy, total)) => Ok((busy.to_string(), total.to_string())),
+            None => Err(Fault { kind: "TypeError".into(), text: "cannot unpack non-iterable NoneType object".into() }),
+        }
+    }
+    fn exit_code(&self, seconds: f64) -> Option<i64> {
+        self.backend.as_ref()?.exit_code(seconds)
+    }
+    fn server_port(&self) -> Option<String> {
+        self.server.as_ref().map(|s| s.port.to_string()).filter(|p| p != "0")
+    }
+    fn http_alive_at(&self) -> Result<Option<f64>, Fault> {
+        Ok(self.server.as_ref().map(|s| s.server.alive_at()))
+    }
+    fn shutdown(&self) -> Result<(), Fault> {
+        if let Some(s) = &self.server {
+            s.server.stop.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// `crucible-server serve ...`: the exit code of the native main().
+pub fn serve(argv: Vec<String>) -> i32 {
+    let mut s = NativeStartup::new(argv);
+    match super::run::main(&mut s) {
+        super::startup::Flow::Return(code) | super::startup::Flow::Exit(code) => code,
+        super::startup::Flow::Raise(raised) => {
+            crate::conn::stderr_write(&format!(
+                "Traceback (most recent call last):\n{}: {}\n",
+                raised.kind, raised.text
+            ));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The native start end to end with a fake tokenizer and a fake engine (the server/tests/test_engine_exit.py path):
+    //! the engine stops, the watchdog shuts the HTTP loop down, main() returns 3 and the port is free again.
+    use super::*;
+    use crate::error::Res;
+    use crate::request::Request;
+    use crate::traits::{JobRef, StreamState};
+    use std::time::{Duration, Instant};
+
+    struct FakeTokenizer;
+
+    impl Tokenizer for FakeTokenizer {
+        fn has(&self, _name: &str) -> bool {
+            false
+        }
+        fn flag(&self, _name: &str) -> bool {
+            false
+        }
+        fn encode(&self, _request: &Request) -> Res<Vec<i64>> {
+            Ok(vec![1])
+        }
+        fn encode_images(&self, _request: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+            Ok((vec![1], vec![]))
+        }
+        fn render_chat(&self, _request: &Request) -> Res<String> {
+            Ok(String::new())
+        }
+        fn stream(&self) -> Res<StreamState> {
+            Ok(StreamState::Value(Value::Null))
+        }
+        fn step(&self, _stream: &StreamState, _token: i64) -> Res<String> {
+            Ok(String::new())
+        }
+        fn decode(&self, _ids: &[i64]) -> Res<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// Whether the next fake engine stops 300 ms after it starts (else it runs until close).
+    static ENGINE_STOPS: AtomicBool = AtomicBool::new(true);
+    static ENGINE_CLOSED: AtomicBool = AtomicBool::new(false);
+
+    struct FakeEngine {
+        started: Instant,
+        stops: bool,
+    }
+
+    impl Backend for FakeEngine {
+        fn submit(&self, _ids: &[i64], _request: &Request, _options: &crucible_chat::Dict) -> Res<JobRef> {
+            Err(crate::error::Fail::unexpected("RuntimeError", "the fake engine takes no jobs"))
+        }
+        fn context(&self) -> Value {
+            Value::Int(512)
+        }
+        fn fatal(&self) -> Value {
+            if self.stops && self.started.elapsed() > Duration::from_millis(300) {
+                Value::str("The engine stopped. Check its stderr log.")
+            } else {
+                Value::Null
+            }
+        }
+    }
+
+    impl ServeBackend for FakeEngine {
+        fn last_event_at(&self) -> f64 {
+            crate::pyval::monotonic()
+        }
+        fn ping_op(&self) -> bool {
+            true
+        }
+        fn awaiting(&self) -> bool {
+            false
+        }
+        fn pid(&self) -> Option<i64> {
+            None
+        }
+        fn exit_code(&self, _seconds: f64) -> Option<i64> {
+            Some(-9)
+        }
+        fn memory_fit(&self) -> Option<MemoryFit> {
+            None
+        }
+        fn session_pair(&self) -> Option<(i64, i64)> {
+            Some((0, 1))
+        }
+        fn set_draft_detail(&self, _on: bool) {}
+        fn set_ping_idle_seconds(&self, _seconds: f64) {}
+        fn close(&self) {
+            ENGINE_CLOSED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn fake_tokenizer(_: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
+        Ok(Arc::new(FakeTokenizer))
+    }
+
+    fn fake_engine(call: &Call<NativeObj>, serial: bool) -> R<Arc<dyn ServeBackend>> {
+        assert!(!serial);
+        assert!(matches!(call.get("streams"), Some(A::V(Value::Int(1)))));
+        Ok(Arc::new(FakeEngine { started: Instant::now(), stops: ENGINE_STOPS.load(Ordering::SeqCst) }))
+    }
+
+    #[test]
+    fn the_native_factories_reject_missing_arguments() {
+        let e = super::super::native_tokenizer::build_native_tokenizer(&Call::new(vec![])).err().unwrap();
+        assert_eq!(e.kind, "TypeError");
+        assert_eq!(e.class, Class::Exception);
+        let b = super::super::native_backend::build_native_backend(&Call::new(vec![]), false).err().unwrap();
+        assert_eq!(b.kind, "TypeError");
+        assert_eq!(b.class, Class::Exception);
+    }
+
+    fn free_port() -> u16 {
+        // Pick a free port outside the kernel ephemeral range (32768..60999) so concurrent tests calling
+        // bind("127.0.0.1:0") or opening outbound client sockets cannot steal this port before line 824 re-binds it.
+        let base = 20000 + (std::process::id() % 8000) as u16;
+        for offset in 0..1000u16 {
+            let candidate = base + offset;
+            if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+                return candidate;
+            }
+        }
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn run_once(stops: bool, port: u16) -> crate::cli::startup::Flow {
+        ENGINE_STOPS.store(stops, Ordering::SeqCst);
+        ENGINE_CLOSED.store(false, Ordering::SeqCst);
+        let argv = ["crucible-server", "/nonexistent-checkpoint", "--no-update-check", "--port", &port.to_string()];
+        let mut s = NativeStartup::new(argv.iter().map(|a| a.to_string()).collect());
+        s.tokenizer_factory = fake_tokenizer;
+        s.backend_factory = Some(fake_engine);
+        crate::cli::run::main(&mut s)
+    }
+
+    fn sigterm_action() -> usize {
+        // SAFETY: a query of the current action into a zeroed struct.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut now);
+            now.sa_sigaction
+        }
+    }
+
+    /// One test for both paths: the stop handler is process-wide, so the two starts must not overlap.
+    #[test]
+    fn the_native_server_stops_on_an_engine_stop_and_on_sigterm() {
+        // The engine stops: exit 3 (test_engine_exit.py), the engine is closed, and the port is free again.
+        let port = free_port();
+        assert_eq!(run_once(true, port), crate::cli::startup::Flow::Return(3));
+        assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
+        // SIGTERM (REPORT C #8): the stop, exit 0, and the old handler comes back.
+        let before = sigterm_action();
+        let port = free_port();
+        let killer = std::thread::spawn(move || {
+            // The port accepts once main() has bound it, which is after it installed the stop handler.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                assert!(Instant::now() < deadline, "the server did not listen");
+                std::thread::yield_now();
+            }
+            // SAFETY: a signal to this process, which has the stop handler of main() in place.
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        });
+        let flow = run_once(false, port);
+        killer.join().unwrap();
+        assert_eq!(flow, crate::cli::startup::Flow::Return(0));
+        assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
+        assert_eq!(sigterm_action(), before);
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+
+    /// Review R1 C1: NativeStartup::vision_settings must produce a dict that VisionSettings::from_value accepts.
+    #[test]
+    fn vision_settings_round_trips_through_vision_module() {
+        let mut s = NativeStartup::new(vec!["crucible-server".into()]);
+        for family in ["qwen", "hy4"] {
+            let mut call = Call::new(vec![]);
+            call.kwargs.push(("max_pixels".into(), A::V(Value::Int(1_000_000))));
+            call.kwargs.push(("max_images".into(), A::V(Value::Int(4))));
+            call.kwargs.push(("max_image_bytes".into(), A::V(Value::Int(8_000_000))));
+            call.kwargs.push(("max_image_tokens".into(), A::V(Value::Int(2048))));
+            let NativeObj::Vision(v) = s.vision_settings(call, family).expect("vision_settings") else {
+                panic!("expected NativeObj::Vision");
+            };
+            let parsed = crate::vision::VisionSettings::from_value(&v)
+                .unwrap_or_else(|e| panic!("VisionSettings::from_value failed for {family}: {e}"));
+            assert_eq!(parsed.max_pixels, 1_000_000);
+            assert_eq!(parsed.max_images, 4);
+            let want = if family == "hy4" { crate::vision::HY4_VISION } else { crate::vision::QWEN_VISION };
+            assert_eq!(parsed.family, want);
+        }
+    }
+}

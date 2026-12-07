@@ -1,0 +1,220 @@
+//! Property tests of the stream parsers: any split of the model text into pieces gives the same parse as one piece
+//! (ToolOutput of both families with and without the call stream, Qwen4ToolParser, ThinkSplitter), and the
+//! streamed argument deltas of a call join to the arguments of the final message.
+use crucible_chat::pyjson;
+use crucible_chat::thinking::{ThinkSplitter, END};
+use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
+use crucible_chat::tools::qwen4::Qwen4ToolParser;
+use crucible_chat::value::Value;
+use proptest::prelude::*;
+use regex::Regex;
+use std::collections::HashMap;
+
+const PIECES: &[&str] = &[
+    "Hello ",
+    " ",
+    "\n",
+    "\r\n",
+    "é",
+    "😀",
+    "<",
+    ">",
+    "{",
+    "x</para",
+    "<tool_call>",
+    "</tool_call>",
+    "\n<function=read>\n",
+    "<function=ping>",
+    "<function=strict_read>\n",
+    "<parameter=path>\na.py\n</parameter>\n",
+    "<parameter=path>\nsay </parameter> twice\n</parameter>\n",
+    "<parameter=offset>\n4\n</parameter>\n",
+    "<parameter=offset>\nfour\n</parameter>\n",
+    "<parameter=flags>\n{\"full\":true}\n</parameter>\n",
+    "<parameter=flags>\n{\"a\": \"</tool_call>\"}\n</parameter>\n",
+    "</function>\n",
+    "<invoke name=\"read\">",
+    "<parameter name=\"path\">b.py</parameter>",
+    "</invoke>",
+    "<think>",
+    "</think>",
+    "<tool_call>\n<function=read>\n<parameter=path>\nc.py\n</parameter>\n</function>\n</tool_call>",
+    "<tool_call>\r\n<function=read>\r\n<parameter=path>\r\nd.py\r\n</parameter>\r\n</function>\r\n</tool_call>",
+    "<tool_call>\n<function=strict_read>\n<parameter=path>\ne.py\n</parameter>\n<parameter=flags>\n{\"q\": \"</parameter>\"}\n</parameter>\n</function>\n</tool_call>",
+];
+
+fn tools() -> Vec<Value> {
+    let text = r#"[
+      {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}, "offset": {"type": "integer"}, "flags": {"type": "object"}}, "required": ["path"]}}},
+      {"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}},
+      {"type": "function", "function": {"name": "strict_read", "strict": true, "parameters": {"type": "object",
+        "properties": {"path": {"type": "string"}, "flags": {"type": "object"}}, "required": ["path"],
+        "additionalProperties": false}}}]"#;
+    pyjson::loads(text).unwrap().as_list().unwrap().to_vec()
+}
+
+fn model_text() -> impl Strategy<Value = String> {
+    prop::collection::vec(prop::sample::select(PIECES), 0..14).prop_map(|parts| parts.concat())
+}
+
+/// The text cut at the given fractions (on character boundaries).
+fn split(text: &str, cuts: &[f64]) -> Vec<String> {
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    let mut at: Vec<usize> = cuts.iter().map(|f| bounds[((bounds.len() - 1) as f64 * f) as usize]).collect();
+    at.sort_unstable();
+    at.dedup();
+    let mut pieces = Vec::new();
+    let mut last = 0;
+    for a in at.into_iter().chain([text.len()]) {
+        pieces.push(text[last..a].to_string());
+        last = a;
+    }
+    pieces
+}
+
+struct Normalizer {
+    re: Regex,
+    seen: HashMap<String, usize>,
+}
+
+impl Normalizer {
+    fn new() -> Self {
+        Normalizer { re: Regex::new("call_[0-9a-f]{32}").unwrap(), seen: HashMap::new() }
+    }
+
+    fn text(&mut self, v: &Value) -> String {
+        let text = pyjson::dumps(v);
+        let mut out = String::new();
+        let mut last = 0;
+        for m in self.re.find_iter(&text) {
+            out.push_str(&text[last..m.start()]);
+            let next = self.seen.len();
+            out.push_str(&format!("#{}", self.seen.entry(m.as_str().to_string()).or_insert(next)));
+            last = m.end();
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+}
+
+struct Run {
+    content: String,
+    message: String,
+    reason: String,
+    invalid: Option<String>,
+    /// The joined argument deltas of each streamed call.
+    arguments: Vec<String>,
+}
+
+fn run_output(flavor: Flavor, stream: bool, pieces: &[String]) -> Run {
+    let request =
+        ToolRequest { tools: tools(), tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint: false };
+    let mut out = ToolOutput::new(flavor, request, stream, false).unwrap();
+    let mut content = String::new();
+    let mut deltas = Vec::new();
+    for piece in pieces {
+        content.push_str(&out.feed(piece).unwrap());
+        deltas.extend(out.take_deltas());
+    }
+    let (message, rest, reason) = out.finish("stop").unwrap();
+    deltas.extend(rest);
+    let mut arguments: Vec<String> = Vec::new();
+    for delta in &deltas {
+        let item = &delta.get("tool_calls").unwrap().as_list().unwrap()[0];
+        let index = match item.get("index") {
+            Some(Value::Int(i)) => *i as usize,
+            _ => unreachable!(),
+        };
+        if arguments.len() <= index {
+            arguments.resize(index + 1, String::new());
+        }
+        if let Some(a) = item.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str) {
+            arguments[index].push_str(a);
+        }
+    }
+    let mut ids = Normalizer::new();
+    Run { content, message: ids.text(&message), reason, invalid: out.invalid.clone(), arguments }
+}
+
+fn final_arguments(message: &str) -> Vec<String> {
+    let message = pyjson::loads(message).unwrap();
+    match message.get("tool_calls") {
+        Some(Value::List(calls)) => calls
+            .iter()
+            .map(|c| c.get("function").unwrap().get("arguments").unwrap().as_str().unwrap().to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 768, ..ProptestConfig::default() })]
+
+    #[test]
+    fn tool_output_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12)) {
+        let pieces = split(&text, &cuts);
+        for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+            for stream in [false, true] {
+                let one = run_output(flavor, stream, std::slice::from_ref(&text));
+                let many = run_output(flavor, stream, &pieces);
+                prop_assert_eq!(&one.message, &many.message, "{:?} stream {} pieces {:?}", flavor, stream, pieces);
+                prop_assert_eq!(&one.reason, &many.reason);
+                prop_assert_eq!(&one.invalid, &many.invalid);
+                if one.invalid.is_none() {
+                    // Valid calls: the content deltas are a prefix of the message content (finish releases the rest),
+                    // and each call's argument deltas join to its final arguments.
+                    let message = pyjson::loads(&many.message).unwrap();
+                    let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+                    prop_assert!(content.starts_with(&many.content), "{:?} / {:?}", many.content, content);
+                    prop_assert_eq!(&many.arguments, &final_arguments(&many.message));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_tool_parser_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12)) {
+        let tools = tools();
+        let run = |pieces: &[String]| {
+            let mut parser = Qwen4ToolParser::new();
+            let mut normal = String::new();
+            let mut calls = Vec::new();
+            for piece in pieces {
+                let r = parser.parse_streaming_increment(piece, &tools).unwrap();
+                normal.push_str(&r.normal_text);
+                calls.extend(r.calls);
+            }
+            let r = parser.finish(&tools).unwrap();
+            normal.push_str(&r.normal_text);
+            calls.extend(r.calls);
+            (normal, calls)
+        };
+        let one = run(std::slice::from_ref(&text));
+        let many = run(&split(&text, &cuts));
+        prop_assert_eq!(one, many);
+    }
+
+    #[test]
+    fn think_splitter_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12),
+                                        enabled in any::<bool>()) {
+        let run = |pieces: &[String]| {
+            let mut s = ThinkSplitter::new(enabled, END, None);
+            let (mut r, mut c) = (String::new(), String::new());
+            for piece in pieces {
+                let (a, b) = s.feed(piece, None);
+                r.push_str(&a);
+                c.push_str(&b);
+            }
+            let (a, b) = s.flush();
+            r.push_str(&a);
+            c.push_str(&b);
+            (r, c, s.reasoning.clone(), s.answer.clone())
+        };
+        let one = run(std::slice::from_ref(&text));
+        let many = run(&split(&text, &cuts));
+        prop_assert_eq!(&one, &many);
+        prop_assert_eq!(&one.0, &one.2);
+        prop_assert_eq!(&one.1, &one.3);
+    }
+}

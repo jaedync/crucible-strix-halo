@@ -1,0 +1,340 @@
+//! Automatic RAM / context / conversation-cache fit for 96 GB and 128 GB Strix Halo UMA hosts (Pillar 2 M3b).
+//!
+//! Reads `/proc/meminfo` (`MemTotal`, `MemAvailable`), KFD topology (`/sys/class/kfd/kfd/topology/nodes`), and
+//! checkpoint weight footprint (`model.safetensors.index.json` / `*.safetensors` + `ngram_embedding.safetensors`) to
+//! pick safe defaults for `--streams`, `--ctx`, `--short-streams`, `--short-ctx`, and `--conversation-cache-mib`
+//! whenever the user did not supply those flags explicitly.
+use super::formats;
+use super::rocm_setup;
+use super::run::{CONVERSATION_CACHE_MIB_DEFAULT, CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
+use crucible_chat::pyjson;
+use crucible_chat::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+const KIB_PER_GIB: u64 = 1024 * 1024;
+const BYTES_PER_MIB: u64 = 1 << 20;
+const BYTES_PER_GIB: u64 = 1 << 30;
+/// 128 GB Strix Halo class threshold (matches `tools/crucible_cli/machine.py::FULL_MIN_KB`).
+pub const FULL_MIN_KB: u64 = 120 * KIB_PER_GIB;
+/// 96 GB Strix Halo class threshold (matches `tools/crucible_cli/machine.py::MID_MIN_KB`).
+pub const MID_MIN_KB: u64 = 88 * KIB_PER_GIB;
+/// Default Qwen4 host PLE headroom when `ngram_embedding.safetensors` is present and size cannot be read.
+const QWEN4_PLE_FALLBACK_BYTES: u64 = 10_737_418_240; // ~10.0 GiB
+/// Approximate per-slot KV + recurrent state bytes at 262,144 context (~7 GiB per full slot on Flash-Next/Qwen4).
+const FULL_SLOT_256K_BYTES: u64 = 7 * BYTES_PER_GIB;
+const CACHE_96G_MIB: i64 = 4096;
+const CACHE_TIGHT_MIB: i64 = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryClass {
+    Full128G,
+    Mid96G,
+    Small,
+    Unknown,
+}
+
+impl MemoryClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            MemoryClass::Full128G => "128 GB",
+            MemoryClass::Mid96G => "96 GB",
+            MemoryClass::Small => "small (<88 GiB)",
+            MemoryClass::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostMemory {
+    pub mem_total_kb: Option<u64>,
+    pub mem_available_kb: Option<u64>,
+    pub kfd_gfx: Vec<String>,
+    pub class: MemoryClass,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointFootprint {
+    pub weights_bytes: u64,
+    pub ple_bytes: u64,
+    pub is_qwen4: bool,
+    pub is_hy4: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmaDefaults {
+    pub class: MemoryClass,
+    pub streams: i64,
+    pub ctx: i64,
+    pub short_streams: i64,
+    pub short_ctx: i64,
+    pub conversation_cache_mib: i64,
+    pub host_reserve_mib: i64,
+}
+
+pub fn classify_mem_kb(mem_total_kb: Option<u64>) -> MemoryClass {
+    match mem_total_kb {
+        None => MemoryClass::Unknown,
+        Some(kb) if kb >= FULL_MIN_KB => MemoryClass::Full128G,
+        Some(kb) if kb >= MID_MIN_KB => MemoryClass::Mid96G,
+        Some(_) => MemoryClass::Small,
+    }
+}
+
+/// Parse `MemTotal` and `MemAvailable` (in KiB) from `/proc/meminfo` text.
+pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut total = None;
+    let mut avail = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) {
+            (Some("MemTotal:"), Some(v)) => total = Some(v),
+            (Some("MemAvailable:"), Some(v)) => avail = Some(v),
+            _ => {}
+        }
+    }
+    (total, avail)
+}
+
+/// Probe host memory from `<proc_root>/meminfo` and `<sysfs_root>/class/kfd/kfd/topology/nodes`.
+pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
+    let (mem_total_kb, mem_available_kb) =
+        fs::read_to_string(proc_root.join("meminfo")).map(|t| parse_meminfo(&t)).unwrap_or((None, None));
+    let kfd_gfx = rocm_setup::kfd_gfx_targets(sysfs_root);
+    let class = classify_mem_kb(mem_total_kb);
+    HostMemory { mem_total_kb, mem_available_kb, kfd_gfx, class }
+}
+
+/// Compute checkpoint weight footprint and n-gram PLE table size on disk.
+pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
+    let is_qwen4 = formats::is_qwen4(checkpoint);
+    let is_hy4 = formats::is_hy4(checkpoint);
+    let ple_path = checkpoint.join("ngram_embedding.safetensors");
+    let ple_bytes = if ple_path.is_file() {
+        fs::metadata(&ple_path).map(|m| m.len()).unwrap_or(QWEN4_PLE_FALLBACK_BYTES)
+    } else {
+        0
+    };
+
+    let mut weights_bytes: u64 = 0;
+    let index_path = checkpoint.join("model.safetensors.index.json");
+    if let Ok(text) = fs::read_to_string(&index_path) {
+        if let Ok(doc) = pyjson::loads(&text) {
+            if let Some(Value::Dict(wm)) = doc.get("weight_map") {
+                let mut shards = BTreeSet::new();
+                for v in wm.values() {
+                    if let Some(name) = v.as_str() {
+                        if !name.contains("..") && !name.contains('/') {
+                            shards.insert(name.to_string());
+                        }
+                    }
+                }
+                for shard in shards {
+                    if let Ok(meta) = fs::metadata(checkpoint.join(shard)) {
+                        weights_bytes = weights_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+            if weights_bytes == 0 {
+                if let Some(Value::Int(total)) = doc.get("metadata").and_then(|m| m.get("total_size")) {
+                    if *total > 0 {
+                        weights_bytes = *total as u64;
+                    }
+                }
+            }
+        }
+    }
+    if weights_bytes == 0 {
+        if let Ok(entries) = fs::read_dir(checkpoint) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.ends_with(".safetensors") && s != "ngram_embedding.safetensors" {
+                    // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
+                    if let Ok(meta) = fs::metadata(entry.path()) {
+                        weights_bytes = weights_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    CheckpointFootprint { weights_bytes, ple_bytes, is_qwen4, is_hy4 }
+}
+
+/// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
+/// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
+pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
+    if ckpt.is_hy4 {
+        return None;
+    }
+    // Budget uses MemTotal for class selection and MemAvailable (when present) as a safety cap if heavily loaded.
+    let total_bytes = host.mem_total_kb.map(|kb| kb.saturating_mul(1024));
+    let avail_bytes = host.mem_available_kb.map(|kb| kb.saturating_mul(1024));
+    let budget_bytes = match (total_bytes, avail_bytes) {
+        (Some(t), Some(a)) => t.min(a.saturating_add(4 * BYTES_PER_GIB)),
+        (Some(t), None) => t,
+        (None, Some(a)) => a,
+        (None, None) => return Some(full_128g_defaults(host.class)),
+    };
+
+    let reserve_mib = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => HOST_RESERVE_MIB_DEFAULT,
+        MemoryClass::Mid96G => 8192,
+        MemoryClass::Small => 6144,
+    };
+    let ple_overhead = if ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
+    let fixed_bytes = ckpt
+        .weights_bytes
+        .saturating_add(ple_overhead)
+        .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
+    let headroom = budget_bytes.saturating_sub(fixed_bytes);
+
+    match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => {
+            // 128 GB Strix Halo default: 4 x 262,144 + 9,700 MiB cache when headroom fits comfortably.
+            let cache_bytes = (CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB;
+            if ckpt.weights_bytes == 0 || headroom >= 4 * FULL_SLOT_256K_BYTES + cache_bytes {
+                Some(full_128g_defaults(host.class))
+            } else if headroom >= 2 * FULL_SLOT_256K_BYTES + (CACHE_96G_MIB as u64) * BYTES_PER_MIB {
+                // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
+                Some(UmaDefaults {
+                    class: host.class,
+                    streams: 4,
+                    ctx: CTX_DEFAULT,
+                    short_streams: 2,
+                    short_ctx: 65536,
+                    conversation_cache_mib: CACHE_96G_MIB,
+                    host_reserve_mib: reserve_mib,
+                })
+            } else {
+                Some(UmaDefaults {
+                    class: host.class,
+                    streams: 2,
+                    ctx: CTX_DEFAULT,
+                    short_streams: 0,
+                    short_ctx: 0,
+                    conversation_cache_mib: CACHE_96G_MIB,
+                    host_reserve_mib: reserve_mib,
+                })
+            }
+        }
+        MemoryClass::Mid96G => {
+            // 96 GB Strix Halo: matches machine.py (2 x 262,144 + 4,096 MiB cache) for large packs, and allows
+            // 3 streams (2 full + 1 short) for smaller ~30 GB Qwen4 EXL3 packs when headroom permits.
+            let cache_bytes = (CACHE_96G_MIB as u64) * BYTES_PER_MIB;
+            if ckpt.is_qwen4 && ckpt.weights_bytes > 0 && headroom >= 3 * FULL_SLOT_256K_BYTES + cache_bytes {
+                Some(UmaDefaults {
+                    class: host.class,
+                    streams: 3,
+                    ctx: CTX_DEFAULT,
+                    short_streams: 1,
+                    short_ctx: 65536,
+                    conversation_cache_mib: CACHE_96G_MIB,
+                    host_reserve_mib: reserve_mib,
+                })
+            } else if headroom >= 2 * FULL_SLOT_256K_BYTES + cache_bytes || ckpt.weights_bytes == 0 {
+                Some(UmaDefaults {
+                    class: host.class,
+                    streams: 2,
+                    ctx: CTX_DEFAULT,
+                    short_streams: 0,
+                    short_ctx: 0,
+                    conversation_cache_mib: CACHE_96G_MIB,
+                    host_reserve_mib: reserve_mib,
+                })
+            } else {
+                Some(UmaDefaults {
+                    class: host.class,
+                    streams: 2,
+                    ctx: 131072,
+                    short_streams: 1,
+                    short_ctx: 32768,
+                    conversation_cache_mib: CACHE_TIGHT_MIB,
+                    host_reserve_mib: reserve_mib,
+                })
+            }
+        }
+        MemoryClass::Small => Some(UmaDefaults {
+            class: host.class,
+            streams: 1,
+            ctx: 32768,
+            short_streams: 0,
+            short_ctx: 0,
+            conversation_cache_mib: CACHE_TIGHT_MIB,
+            host_reserve_mib: reserve_mib,
+        }),
+    }
+}
+
+fn full_128g_defaults(class: MemoryClass) -> UmaDefaults {
+    UmaDefaults {
+        class,
+        streams: 4,
+        ctx: CTX_DEFAULT,
+        short_streams: 0,
+        short_ctx: 0,
+        conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
+        host_reserve_mib: HOST_RESERVE_MIB_DEFAULT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_meminfo_and_classify_tiers() {
+        let txt = "MemTotal:       131156768 kB\nMemFree:         2000000 kB\nMemAvailable:   120000000 kB\n";
+        assert_eq!(parse_meminfo(txt), (Some(131_156_768), Some(120_000_000)));
+        assert_eq!(classify_mem_kb(Some(131_156_768)), MemoryClass::Full128G);
+        assert_eq!(classify_mem_kb(Some(96 * KIB_PER_GIB)), MemoryClass::Mid96G);
+        assert_eq!(classify_mem_kb(Some(64 * KIB_PER_GIB)), MemoryClass::Small);
+        assert_eq!(classify_mem_kb(None), MemoryClass::Unknown);
+    }
+
+    #[test]
+    fn recommend_defaults_for_128g_and_96g_strix_halo() {
+        let host_128 = HostMemory {
+            mem_total_kb: Some(125 * KIB_PER_GIB),
+            mem_available_kb: Some(120 * KIB_PER_GIB),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Full128G,
+        };
+        let host_96 = HostMemory {
+            mem_total_kb: Some(93 * KIB_PER_GIB),
+            mem_available_kb: Some(88 * KIB_PER_GIB),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Mid96G,
+        };
+        let q4_408 = CheckpointFootprint {
+            weights_bytes: 20 * BYTES_PER_GIB,
+            ple_bytes: 10 * BYTES_PER_GIB,
+            is_qwen4: true,
+            is_hy4: false,
+        };
+        let fn_305 = CheckpointFootprint {
+            weights_bytes: 70 * BYTES_PER_GIB,
+            ple_bytes: 10 * BYTES_PER_GIB,
+            is_qwen4: false,
+            is_hy4: false,
+        };
+        let hy4 = CheckpointFootprint { weights_bytes: 20 * BYTES_PER_GIB, ple_bytes: 0, is_qwen4: false, is_hy4: true };
+
+        let d128_q4 = recommend_defaults(&host_128, &q4_408, true).unwrap();
+        assert_eq!(d128_q4.streams, 4);
+        assert_eq!(d128_q4.ctx, 262144);
+        assert_eq!(d128_q4.conversation_cache_mib, 9700);
+
+        let d96_q4 = recommend_defaults(&host_96, &q4_408, true).unwrap();
+        assert_eq!(d96_q4.streams, 3);
+        assert_eq!(d96_q4.short_streams, 1);
+        assert_eq!(d96_q4.conversation_cache_mib, 4096);
+
+        let d96_fn = recommend_defaults(&host_96, &fn_305, true).unwrap();
+        assert_eq!(d96_fn.streams, 2);
+        assert_eq!(d96_fn.conversation_cache_mib, 2048);
+
+        assert_eq!(recommend_defaults(&host_128, &hy4, true), None);
+    }
+}

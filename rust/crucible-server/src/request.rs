@@ -1,0 +1,284 @@
+//! server/api.py Request: one validated chat or completion request.
+use crate::dict;
+use crucible_chat::{Dict, Value};
+
+pub const MTP_WINDOW: i64 = 256;
+
+/// The fields of server/api.py Request, in its order. Value holds the fields whose Python type varies.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub kind: String,
+    pub model: String,
+    pub max_tokens: i64,
+    pub spec: i64,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub enable_thinking: bool,
+    pub reasoning_effort: String,
+    pub return_token_ids: bool,
+    /// None, a str, or a tuple of token IDs (a list here).
+    pub prompt: Value,
+    pub messages: Vec<Value>,
+    pub temperature: f64,
+    pub top_k: i64,
+    pub top_p: f64,
+    pub min_p: f64,
+    /// A Python int in [0, 2**64).
+    pub seed: u64,
+    pub draft_q: f64,
+    pub draft_head: String,
+    pub mtp_prefix: i64,
+    pub draft_adapt: Option<i64>,
+    pub cache_control: String,
+    pub tools: Vec<Value>,
+    pub tool_choice: Value,
+    pub parallel_tool_calls: bool,
+    pub stop: Vec<String>,
+    pub crucible_metrics: bool,
+    pub preserve_thinking: Option<bool>,
+    pub thinking_budget: Option<i64>,
+    pub images: Vec<crate::vision::VisionImage>,
+    pub top_logprobs: i64,
+    pub max_tokens_all: bool,
+    pub thinking_skipped_by: Option<String>,
+    pub ablate: bool,
+    pub constraint: Option<Value>,
+    pub render_tools: Option<Vec<Value>>,
+    pub effort_word: Option<String>,
+    pub rope_clamped_from: i64,
+    pub rope_mode: Option<String>,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub repetition_penalty: f64,
+    pub penalty_prompt: Option<i64>,
+    /// frozenset of field names; not part of equality in Python.
+    pub supplied_sampling: Vec<String>,
+}
+
+impl Request {
+    /// The positional fields of Request(...) and the defaults of the rest.
+    pub fn new(kind: &str, model: &str, max_tokens: i64, spec: i64) -> Request {
+        Request {
+            kind: kind.into(),
+            model: model.into(),
+            max_tokens,
+            spec,
+            stream: false,
+            include_usage: false,
+            enable_thinking: false,
+            reasoning_effort: "xhigh".into(),
+            return_token_ids: false,
+            prompt: Value::Null,
+            messages: vec![],
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 0,
+            draft_q: 0.3,
+            draft_head: "64k".into(),
+            mtp_prefix: MTP_WINDOW,
+            draft_adapt: None,
+            cache_control: "auto".into(),
+            tools: vec![],
+            tool_choice: Value::str("auto"),
+            parallel_tool_calls: true,
+            stop: vec![],
+            crucible_metrics: false,
+            preserve_thinking: None,
+            thinking_budget: None,
+            images: vec![],
+            top_logprobs: 0,
+            max_tokens_all: false,
+            thinking_skipped_by: None,
+            ablate: false,
+            constraint: None,
+            render_tools: None,
+            effort_word: None,
+            rope_clamped_from: 0,
+            rope_mode: None,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            penalty_prompt: None,
+            supplied_sampling: vec![],
+        }
+    }
+
+    pub fn is_chat(&self) -> bool {
+        self.kind == "chat"
+    }
+
+    /// Every field as a dict with the Python names and order (the RPC form; the adapter makes a Request of it).
+    pub fn to_value(&self) -> Value {
+        fn opt_i(v: Option<i64>) -> Value {
+            v.map(Value::Int).unwrap_or(Value::Null)
+        }
+        fn opt_s(v: &Option<String>) -> Value {
+            v.as_ref().map(|s| Value::Str(s.clone())).unwrap_or(Value::Null)
+        }
+        let d: Dict = dict! {
+            "kind" => &self.kind,
+            "model" => &self.model,
+            "max_tokens" => self.max_tokens,
+            "spec" => self.spec,
+            "stream" => self.stream,
+            "include_usage" => self.include_usage,
+            "enable_thinking" => self.enable_thinking,
+            "reasoning_effort" => &self.reasoning_effort,
+            "return_token_ids" => self.return_token_ids,
+            "prompt" => self.prompt.clone(),
+            "messages" => Value::List(self.messages.clone()),
+            "temperature" => self.temperature,
+            "top_k" => self.top_k,
+            "top_p" => self.top_p,
+            "min_p" => self.min_p,
+            "seed" => self.seed,
+            "draft_q" => self.draft_q,
+            "draft_head" => &self.draft_head,
+            "mtp_prefix" => self.mtp_prefix,
+            "draft_adapt" => opt_i(self.draft_adapt),
+            "cache_control" => &self.cache_control,
+            "tools" => Value::List(self.tools.clone()),
+            "tool_choice" => self.tool_choice.clone(),
+            "parallel_tool_calls" => self.parallel_tool_calls,
+            "stop" => Value::List(self.stop.iter().map(|s| Value::Str(s.clone())).collect()),
+            "crucible_metrics" => self.crucible_metrics,
+            "preserve_thinking" => self.preserve_thinking.map(Value::Bool).unwrap_or(Value::Null),
+            "thinking_budget" => opt_i(self.thinking_budget),
+            "images" => Value::List(self.images.iter().map(crate::vision_input::image_value).collect()),
+            "top_logprobs" => self.top_logprobs,
+            "max_tokens_all" => self.max_tokens_all,
+            "thinking_skipped_by" => opt_s(&self.thinking_skipped_by),
+            "ablate" => self.ablate,
+            "constraint" => self.constraint.clone().unwrap_or(Value::Null),
+            "render_tools" => self.render_tools.clone().map(Value::List).unwrap_or(Value::Null),
+            "effort_word" => opt_s(&self.effort_word),
+            "rope_clamped_from" => self.rope_clamped_from,
+            "rope_mode" => opt_s(&self.rope_mode),
+            "presence_penalty" => self.presence_penalty,
+            "frequency_penalty" => self.frequency_penalty,
+            "repetition_penalty" => self.repetition_penalty,
+            "penalty_prompt" => opt_i(self.penalty_prompt),
+            "supplied_sampling" => Value::List(self.supplied_sampling.iter().map(|s| Value::Str(s.clone())).collect()),
+        };
+        Value::Dict(d)
+    }
+
+    /// The reverse of to_value (the test seam sends a Python Request this way). A missing field keeps its default;
+    /// a field of the wrong type is an error that names it.
+    pub fn from_value(d: &Dict) -> Result<Request, String> {
+        use crate::pyval::{as_f64, as_int};
+        let mut r = Request::new("chat", "", 0, 0);
+        for (k, v) in d {
+            let bad = || format!("Request.{k}: wrong type");
+            let int = || as_int(Some(v)).ok_or_else(bad);
+            let float = || as_f64(Some(v)).ok_or_else(bad);
+            let boolean = || match v {
+                Value::Bool(b) => Ok(*b),
+                _ => Err(bad()),
+            };
+            let string = || v.as_str().map(str::to_string).ok_or_else(bad);
+            let opt_int = || if v.is_null() { Ok(None) } else { int().map(Some) };
+            let opt_str = || if v.is_null() { Ok(None) } else { string().map(Some) };
+            let list = || v.as_list().map(<[Value]>::to_vec).ok_or_else(bad);
+            match k.as_str() {
+                "kind" => r.kind = string()?,
+                "model" => r.model = string()?,
+                "max_tokens" => r.max_tokens = int()?,
+                "spec" => r.spec = int()?,
+                "stream" => r.stream = boolean()?,
+                "include_usage" => r.include_usage = boolean()?,
+                "enable_thinking" => r.enable_thinking = boolean()?,
+                "reasoning_effort" => r.reasoning_effort = string()?,
+                "return_token_ids" => r.return_token_ids = boolean()?,
+                "prompt" => r.prompt = v.clone(),
+                "messages" => r.messages = list()?,
+                "temperature" => r.temperature = float()?,
+                "top_k" => r.top_k = int()?,
+                "top_p" => r.top_p = float()?,
+                "min_p" => r.min_p = float()?,
+                "seed" => {
+                    r.seed = match v {
+                        Value::Int(i) if *i >= 0 => *i as u64,
+                        Value::Big(b) => b.parse().map_err(|_| bad())?,
+                        _ => return Err(bad()),
+                    }
+                }
+                "draft_q" => r.draft_q = float()?,
+                "draft_head" => r.draft_head = string()?,
+                "mtp_prefix" => r.mtp_prefix = int()?,
+                "draft_adapt" => r.draft_adapt = opt_int()?,
+                "cache_control" => r.cache_control = string()?,
+                "tools" => r.tools = list()?,
+                "tool_choice" => r.tool_choice = v.clone(),
+                "parallel_tool_calls" => r.parallel_tool_calls = boolean()?,
+                "stop" => {
+                    r.stop = list()?
+                        .iter()
+                        .map(|s| s.as_str().map(str::to_string).ok_or_else(bad))
+                        .collect::<Result<_, _>>()?
+                }
+                "crucible_metrics" => r.crucible_metrics = boolean()?,
+                "preserve_thinking" => r.preserve_thinking = if v.is_null() { None } else { Some(boolean()?) },
+                "thinking_budget" => r.thinking_budget = opt_int()?,
+                "images" => {
+                    r.images = list()?
+                        .iter()
+                        .map(|v| crate::vision_input::image_of_value(v).ok_or_else(bad))
+                        .collect::<Result<_, _>>()?
+                }
+                "top_logprobs" => r.top_logprobs = int()?,
+                "max_tokens_all" => r.max_tokens_all = boolean()?,
+                "thinking_skipped_by" => r.thinking_skipped_by = opt_str()?,
+                "ablate" => r.ablate = boolean()?,
+                "constraint" => r.constraint = if v.is_null() { None } else { Some(v.clone()) },
+                "render_tools" => r.render_tools = if v.is_null() { None } else { Some(list()?) },
+                "effort_word" => r.effort_word = opt_str()?,
+                "rope_clamped_from" => r.rope_clamped_from = int()?,
+                "rope_mode" => r.rope_mode = opt_str()?,
+                "presence_penalty" => r.presence_penalty = float()?,
+                "frequency_penalty" => r.frequency_penalty = float()?,
+                "repetition_penalty" => r.repetition_penalty = float()?,
+                "penalty_prompt" => r.penalty_prompt = opt_int()?,
+                "supplied_sampling" => {
+                    r.supplied_sampling = list()?
+                        .iter()
+                        .map(|s| s.as_str().map(str::to_string).ok_or_else(bad))
+                        .collect::<Result<_, _>>()?
+                }
+                other => return Err(format!("Request has no field {other}")),
+            }
+        }
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_value_reverses_to_value() {
+        let mut r = Request::new("completion", "m", 9, 3);
+        r.prompt = crate::pyval::ints(&[1, 2]);
+        r.stop = vec!["x".into()];
+        r.seed = u64::MAX;
+        r.preserve_thinking = Some(true);
+        r.supplied_sampling = vec!["top_k".into()];
+        let Value::Dict(d) = r.to_value() else { panic!("a dict") };
+        let back = Request::from_value(&d).expect("valid");
+        let text = |v: &Value| crucible_chat::pyjson::dumps(v);
+        assert_eq!(text(&back.to_value()), text(&r.to_value()));
+    }
+
+    #[test]
+    fn from_value_names_a_bad_field() {
+        let mut d = Dict::new();
+        d.insert("max_tokens".into(), Value::str("x"));
+        assert_eq!(Request::from_value(&d).unwrap_err(), "Request.max_tokens: wrong type");
+        let mut d = Dict::new();
+        d.insert("nope".into(), Value::Int(1));
+        assert!(Request::from_value(&d).is_err());
+    }
+}

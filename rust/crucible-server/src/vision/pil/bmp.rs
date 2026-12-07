@@ -1,0 +1,353 @@
+//! BMP: BmpImagePlugin.py (_open, _bitmap, BmpRleDecoder) and RawDecode.c.
+use super::{byte, fail, i16le, i32le, unpack, Decoder, Im, Loaded, Mode, Reader, Res};
+
+pub fn accept(prefix: &[u8]) -> bool {
+    prefix.starts_with(b"BM")
+}
+
+const RAW: u32 = 0;
+const RLE8: u32 = 1;
+const RLE4: u32 = 2;
+const BITFIELDS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Raw { stride: i64 },
+    Rle { rle4: bool },
+}
+
+/// An opened BMP file (BmpImageFile after _open).
+pub struct BmpFile<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub mode: Mode,
+    raw: &'a [u8],
+    rawmode: &'static str,
+    kind: Kind,
+    direction: i64,
+    offset: usize,
+    palette: Option<(&'static str, Vec<u8>)>,
+}
+
+/// MASK_MODES for 32 bits: (r, g, b, a) -> rawmode.
+fn mask_mode_32(mask: (u32, u32, u32, u32)) -> Option<&'static str> {
+    Some(match mask {
+        (0xFF0000, 0xFF00, 0xFF, 0x0) => "BGRX",
+        (0xFF000000, 0xFF0000, 0xFF00, 0x0) => "XBGR",
+        (0xFF000000, 0xFF00, 0xFF, 0x0) => "BGXR",
+        (0xFF000000, 0xFF0000, 0xFF00, 0xFF) => "ABGR",
+        (0xFF, 0xFF00, 0xFF0000, 0xFF000000) => "RGBA",
+        (0xFF0000, 0xFF00, 0xFF, 0xFF000000) => "BGRA",
+        (0xFF000000, 0xFF00, 0xFF, 0xFF0000) => "BGAR",
+        (0x0, 0x0, 0x0, 0x0) => "BGRA",
+        _ => return None,
+    })
+}
+
+impl<'a> BmpFile<'a> {
+    pub fn open(raw: &'a [u8]) -> Res<BmpFile<'a>> {
+        let mut fp = Reader::new(raw);
+        let head = fp.read(14);
+        if !accept(head) {
+            return fail("Not a BMP file");
+        }
+        let mut offset = u64::from(i32le(head, 10)?);
+        let header_size = i64::from(i32le(fp.read(4), 0)?);
+        let hd = fp.safe_read(header_size - 4)?;
+        let (width, height, bits, compression, palette_padding, colors, direction);
+        let mut masks = (0u32, 0u32, 0u32, 0u32);
+        if header_size == 12 {
+            width = u64::from(i16le(hd, 0)?);
+            height = u64::from(i16le(hd, 2)?);
+            i16le(hd, 4)?;
+            bits = i16le(hd, 6)?;
+            compression = RAW;
+            palette_padding = 3u64;
+            colors = 0u32;
+            direction = -1i64;
+        } else if matches!(header_size, 40 | 52 | 56 | 64 | 108 | 124) {
+            let y_flip = byte(hd, 7)? == 0xFF;
+            direction = if y_flip { 1 } else { -1 };
+            width = u64::from(i32le(hd, 0)?);
+            height = if y_flip { (1u64 << 32) - u64::from(i32le(hd, 4)?) } else { u64::from(i32le(hd, 4)?) };
+            i16le(hd, 8)?;
+            bits = i16le(hd, 10)?;
+            compression = i32le(hd, 12)?;
+            i32le(hd, 16)?;
+            i32le(hd, 20)?;
+            i32le(hd, 24)?;
+            colors = i32le(hd, 28)?;
+            palette_padding = 4;
+            if compression == BITFIELDS {
+                if hd.len() >= 48 {
+                    masks.0 = i32le(hd, 36)?;
+                    masks.1 = i32le(hd, 40)?;
+                    masks.2 = i32le(hd, 44)?;
+                    if hd.len() >= 52 {
+                        masks.3 = i32le(hd, 48)?;
+                    }
+                } else {
+                    masks.0 = i32le(fp.read(4), 0)?;
+                    masks.1 = i32le(fp.read(4), 0)?;
+                    masks.2 = i32le(fp.read(4), 0)?;
+                }
+            }
+        } else {
+            return fail("Unsupported BMP header type");
+        }
+        // colors: 1 << bits when the header gives 0 (a Python int: no overflow).
+        let colors: u128 = if colors == 0 {
+            if bits < 100 {
+                1u128 << bits
+            } else {
+                u128::MAX
+            }
+        } else {
+            u128::from(colors)
+        };
+        if offset == 14 + header_size as u64 && bits <= 8 {
+            offset += (u128::from(palette_padding) * colors) as u64;
+        }
+        let (mut mode, mut rawmode) = match bits {
+            1 => (Mode::P, "P;1"),
+            4 => (Mode::P, "P;4"),
+            8 => (Mode::P, "P"),
+            16 => (Mode::Rgb, "BGR;15"),
+            24 => (Mode::Rgb, "BGR"),
+            32 => (Mode::Rgb, "BGRX"),
+            _ => return fail("Unsupported BMP pixel depth"),
+        };
+        let mut kind_rle = None;
+        if compression == BITFIELDS {
+            let found = match bits {
+                32 => mask_mode_32(masks),
+                24 if (masks.0, masks.1, masks.2) == (0xFF0000, 0xFF00, 0xFF) => Some("BGR"),
+                16 if (masks.0, masks.1, masks.2) == (0xF800, 0x7E0, 0x1F) => Some("BGR;16"),
+                16 if (masks.0, masks.1, masks.2) == (0x7C00, 0x3E0, 0x1F) => Some("BGR;15"),
+                _ => None,
+            };
+            let Some(found) = found else { return fail("Unsupported BMP bitfields layout") };
+            rawmode = found;
+            if bits == 32 && found.contains('A') {
+                mode = Mode::Rgba;
+            }
+        } else if compression == RAW {
+        } else if compression == RLE8 || compression == RLE4 {
+            kind_rle = Some(compression == RLE4);
+        } else {
+            return fail("Unsupported BMP compression");
+        }
+        let mut palette = None;
+        if mode == Mode::P {
+            if !(colors > 0 && colors <= 65536) {
+                return fail("Unsupported BMP Palette size");
+            }
+            let padding = palette_padding as usize;
+            let data = fp.read(padding * colors as usize);
+            let mut grayscale = true;
+            let count = colors as usize;
+            for ind in 0..if count == 2 { 2 } else { count } {
+                let val = if count == 2 { [0u8, 255][ind] } else { (ind & 255) as u8 };
+                let start = (ind * padding).min(data.len());
+                let rgb = &data[start..(ind * padding + 3).min(data.len())];
+                if rgb != [val, val, val] {
+                    grayscale = false;
+                }
+            }
+            if grayscale {
+                mode = if count == 2 { Mode::One } else { Mode::L };
+                rawmode = if count == 2 { "1" } else { "L" };
+            } else {
+                palette = Some((if padding == 4 { "BGRX" } else { "BGR" }, data.to_vec()));
+            }
+        }
+        let kind = match kind_rle {
+            Some(rle4) => Kind::Rle { rle4 },
+            None => Kind::Raw { stride: ((width as i64 * i64::from(bits) + 31) >> 3) & !3 },
+        };
+        let offset = if offset != 0 { offset as usize } else { fp.tell() };
+        Ok(BmpFile {
+            width: width as usize,
+            height: height as usize,
+            mode,
+            raw,
+            rawmode,
+            kind,
+            direction,
+            offset,
+            palette,
+        })
+    }
+
+    pub fn load(self) -> Res<Loaded> {
+        let mut im = Im::new(self.mode, self.width, self.height)?;
+        if self.mode == Mode::P {
+            if let Some((rawmode, data)) = &self.palette {
+                im.putpalette(rawmode, data)?;
+            }
+        }
+        let (Ok(xsize), Ok(ysize)) = (i64::try_from(self.width), i64::try_from(self.height)) else {
+            return fail("tile cannot extend outside image");
+        };
+        let mut fp = Reader::new(self.raw);
+        fp.seek(self.offset);
+        match self.kind {
+            Kind::Raw { stride } => {
+                let Ok(stride) = i32::try_from(stride) else { return fail("OverflowError: stride") };
+                let (bits, unpacker) = unpack::find(self.mode, self.rawmode)?;
+                super::check_extents(&im, 0, 0, xsize, ysize)?;
+                let mut decoder =
+                    RawDecoder::new(bits, unpacker, stride as i64, self.direction, self.width, self.height);
+                super::run_decoder(&mut im, &mut decoder, |n| Ok(fp.read(n).to_vec()))?;
+            }
+            Kind::Rle { rle4 } => {
+                super::check_extents(&im, 0, 0, xsize, ysize)?;
+                let data = rle_decode(&mut fp, rle4, self.width, self.height);
+                let rawmode = if self.mode == Mode::L { "L" } else { "P" };
+                let (bits, unpacker) = unpack::find(self.mode, rawmode)?;
+                let mut decoder = RawDecoder::new(bits, unpacker, 0, self.direction, self.width, self.height);
+                let (n, err) = decoder.decode(&mut im, &data);
+                if n >= 0 {
+                    return fail("not enough image data");
+                }
+                if err != 0 {
+                    return fail("cannot decode image data");
+                }
+            }
+        }
+        Ok(Loaded { im, mode: self.mode, transparency: None })
+    }
+}
+
+/// BmpRleDecoder.decode: the 8-bit pixel rows that set_as_raw decodes.
+fn rle_decode(fd: &mut Reader, rle4: bool, xsize: usize, ysize: usize) -> Vec<u8> {
+    let mut data: Vec<u8> = vec![];
+    let mut x: usize = 0;
+    let dest_length = xsize * ysize;
+    while data.len() < dest_length {
+        let pixels = fd.read(1);
+        let value = fd.read(1);
+        if pixels.is_empty() || value.is_empty() {
+            break;
+        }
+        let byte = value[0];
+        let mut num_pixels = usize::from(pixels[0]);
+        if num_pixels != 0 {
+            if x + num_pixels > xsize {
+                num_pixels = xsize.saturating_sub(x);
+            }
+            if rle4 {
+                for index in 0..num_pixels {
+                    data.push(if index % 2 == 0 { byte >> 4 } else { byte & 0x0F });
+                }
+            } else {
+                data.extend(std::iter::repeat_n(byte, num_pixels));
+            }
+            x += num_pixels;
+        } else if byte == 0 {
+            while !data.len().is_multiple_of(xsize) {
+                data.push(0);
+            }
+            x = 0;
+        } else if byte == 1 {
+            break;
+        } else if byte == 2 {
+            let moved = fd.read(2);
+            if moved.len() < 2 {
+                break;
+            }
+            let (right, up) = (usize::from(moved[0]), usize::from(moved[1]));
+            data.extend(std::iter::repeat_n(0u8, right + up * xsize));
+            x = data.len() % xsize;
+        } else {
+            let (byte_count, bytes_read) = if rle4 {
+                let count = usize::from(byte) / 2;
+                let read = fd.read(count);
+                for b in read {
+                    data.push(b >> 4);
+                    data.push(b & 0x0F);
+                }
+                (count, read.len())
+            } else {
+                let count = usize::from(byte);
+                let read = fd.read(count);
+                data.extend_from_slice(read);
+                (count, read.len())
+            };
+            if bytes_read < byte_count {
+                break;
+            }
+            x += usize::from(byte);
+            if !fd.tell().is_multiple_of(2) {
+                fd.seek(fd.tell() + 1);
+            }
+        }
+    }
+    data
+}
+
+const CODEC_CONFIG: i32 = -8;
+
+/// ImagingRawDecode
+struct RawDecoder {
+    started: bool,
+    bits: usize,
+    unpacker: unpack::Unpacker,
+    stride: i64,
+    skip: usize,
+    ystep: i64,
+    xsize: usize,
+    ysize: usize,
+    y: i64,
+    skipping: bool,
+}
+
+impl RawDecoder {
+    fn new(bits: usize, unpacker: unpack::Unpacker, stride: i64, ystep: i64, xsize: usize, ysize: usize) -> RawDecoder {
+        RawDecoder { started: false, bits, unpacker, stride, skip: 0, ystep, xsize, ysize, y: 0, skipping: false }
+    }
+}
+
+impl Decoder for RawDecoder {
+    fn decode(&mut self, im: &mut Im, buf: &[u8]) -> (i64, i32) {
+        let bytes = (self.xsize * self.bits).div_ceil(8);
+        if !self.started {
+            if self.stride != 0 {
+                let skip = self.stride - bytes as i64;
+                if skip < 0 {
+                    return (-1, CODEC_CONFIG);
+                }
+                self.skip = skip as usize;
+            }
+            if self.ystep < 0 {
+                self.y = self.ysize as i64 - 1;
+                self.ystep = -1;
+            } else {
+                self.ystep = 1;
+            }
+            self.started = true;
+        }
+        let mut ptr = 0usize;
+        loop {
+            if self.skipping {
+                if buf.len() - ptr < self.skip {
+                    return (ptr as i64, 0);
+                }
+                ptr += self.skip;
+                self.skipping = false;
+            }
+            if buf.len() - ptr < bytes {
+                return (ptr as i64, 0);
+            }
+            let width = self.xsize * im.mode.pixelsize();
+            let at = self.y as usize * im.linesize();
+            (self.unpacker)(&mut im.data[at..at + width], &buf[ptr..ptr + bytes], self.xsize);
+            ptr += bytes;
+            self.y += self.ystep;
+            if self.y < 0 || self.y >= self.ysize as i64 {
+                return (-1, 0);
+            }
+            self.skipping = true;
+        }
+    }
+}
