@@ -26,6 +26,7 @@ RANKS = {
     'exl3': 1, 'exl3/kernels': 1,
     'layers': 2, 'layers/kernels': 2,
     'model/flashnext': 3,
+    'model/inkling2': 3,
     'runtime': 4,
     'serve': 5,
     'cli': 6,
@@ -37,8 +38,8 @@ RANKS = {
 # quoted. Fixed shapes need the named model geometry at every rank (an earlier change grows
 # it into the model config); every switch read goes through the registry;
 # image and state digests use SHA-256 (design decision, Oct 10).
-LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/switches.h',
-                    'engine/runtime/sha256.h', 'engine/runtime/fatal.h'})
+LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
+                    'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 
