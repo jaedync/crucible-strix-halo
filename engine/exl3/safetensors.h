@@ -277,6 +277,7 @@ class Checkpoint {
     for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
   }
   bool Has(const std::string& name) const { return shard_of_.count(name) != 0; }
+  const std::unordered_map<std::string, std::string>& IndexMap() const { return shard_of_; }
   // The index holds "crucible_mixed_pack": an index shard may hold copies of names that the index puts in another
   // file or does not list. LoadHeader skips them and counts them here (complete once every shard header has loaded).
   bool mixed() const { return mixed_; }

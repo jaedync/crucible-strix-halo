@@ -114,6 +114,29 @@ constexpr int kMaxRows = 8;     // rows of one forward, one verify span and one 
 constexpr int kPackedRows = 16;  // rows of one packed multi-session verify pass
 constexpr float kHadNorm = 0.088388347648f;  // 1/sqrt(128), ExLlamaV3's constant
 
+// ---- Qwen4 dense (qwen4 / qwen4_text, transformers#51678 defaults) -------------------------
+constexpr char kQwen4DenseArch[] = "qwen4";
+constexpr char kQwen4DenseTextArch[] = "qwen4_text";
+constexpr int kQwen4DenseHidden = 2048;
+constexpr int kQwen4DenseLayers = 40;
+constexpr int kQwen4DenseIntermediate = 12288;
+constexpr int kQwen4DenseHcCount = 4;
+constexpr int kQwen4DenseHcLowrank = 320;
+constexpr int kQwen4DenseQHeads = 16;
+constexpr int kQwen4DenseKvHeads = 2;
+constexpr int kQwen4DenseHeadDim = 256;
+constexpr int kQwen4DenseRotDim = 64;
+constexpr int kQwen4DenseGdnKeyHeads = 16;
+constexpr int kQwen4DenseGdnValueHeads = 32;
+constexpr int kQwen4DenseGdnDim = 128;
+constexpr int kQwen4DenseConvKernel = 4;
+constexpr int kQwen4DenseIdxHeads = 16;
+constexpr int kQwen4DenseIdxKvHeads = 1;
+constexpr int kQwen4DenseIdxDim = 256;
+constexpr int kQwen4DenseIdxBudget = 2048;
+constexpr int kQwen4DenseIdxCompress = 4;
+constexpr int kQwen4DenseMaxCtx = 1048576;
+
 #ifdef QWEN4_MODEL_TARGET
 static_assert(kWide == 8192 && kGdnQkvWidth == 8192 && kGdnValueWidth == 4096);
 static_assert(kQsaQWidth == 8192 && kQsaKvWidth == 512 && kQsaIdxWidth == 640 && kQsaOutWidth == 4096);
