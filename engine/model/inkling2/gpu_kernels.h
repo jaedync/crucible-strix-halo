@@ -342,15 +342,17 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(
 // Grid: (kv_heads, R), Block: 256.
 // For R == 1, updates conv_k and conv_v rings in-place with zero extra launch.
 // For R > 1, caller launches InklingUpdateConvRingKernel right after (race-free).
+// For SWA multi-token batches (write_linear_chunk == true), writes post-conv K/V to
+// workspace chunk buffers [n_tokens, kv_dim] instead of overwriting the KV ring in place.
 __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float* __restrict__ k_lin, const float* __restrict__ v_lin,
     const float* __restrict__ k_in, const float* __restrict__ v_in,
     const float* __restrict__ k_sconv_w, const float* __restrict__ k_sconv_dyn,
     const float* __restrict__ v_sconv_w, const float* __restrict__ v_sconv_dyn,
     float* __restrict__ conv_k_ring, float* __restrict__ conv_v_ring,
-    float* __restrict__ kv_k_cache, float* __restrict__ kv_v_cache,
+    float* __restrict__ kv_k_dst, float* __restrict__ kv_v_dst,
     int n_tokens, int pos0, int kv_heads, int head_dim, int hidden, int sconv_k,
-    int kv_cap, bool is_full, float qk_l2_clip, float eps, bool bf16_act) {
+    int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act) {
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (h >= kv_heads || t >= n_tokens) return;
@@ -441,10 +443,29 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float k_mult = fminf(1.0f, qk_l2_clip / (sqrtf(k_sq) + 1e-6f));
     const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
     const int pos = pos0 + t;
-    const int idx = is_full ? pos : (pos % kv_cap);
-    kv_k_cache[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(kval * k_mult, bf16_act);
-    kv_v_cache[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(vval * v_inv, bf16_act);
+    const int idx = write_linear_chunk ? t : (is_full ? pos : (pos % kv_cap));
+    kv_k_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(kval * k_mult, bf16_act);
+    kv_v_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(vval * v_inv, bf16_act);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3c: Race-free commit of last min(n_tokens, kv_cap) staged SWA tokens to ring
+// ---------------------------------------------------------------------------
+// Grid: ((kv_dim + 255) / 256, keep), Block: 256. keep <= kv_cap guarantees distinct ring slots.
+__global__ void __launch_bounds__(256) InklingCommitSwaChunkKernel(
+    const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
+    float* __restrict__ kv_k_cache, float* __restrict__ kv_v_cache,
+    int pos0, int start_t, int keep, int kv_dim, int kv_cap) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int off = blockIdx.y;
+  if (c >= kv_dim || off >= keep) return;
+  const int t = start_t + off;
+  const int ring_idx = (pos0 + t) % kv_cap;
+  const size_t src = size_t(t) * size_t(kv_dim) + size_t(c);
+  const size_t dst = size_t(ring_idx) * size_t(kv_dim) + size_t(c);
+  kv_k_cache[dst] = k_chunk[src];
+  kv_v_cache[dst] = v_chunk[src];
 }
 
 // ---------------------------------------------------------------------------
@@ -534,8 +555,11 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
 // Kernel 5: InklingAttnGatedKernel (GQA SWA/FullAttn + RelBias + Sink + Gated o_proj input)
 // ---------------------------------------------------------------------------
 // Grid: (q_heads, R), Block: 256 (8 waves x 32 lanes). Supports head_dim <= 128.
+// When k_chunk/v_chunk are non-null (SWA multi-token batch), reads pk >= pos0 from the staged
+// chunk buffer and pk < pos0 from the ring cache to avoid write races and future-token leakage.
 __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ q, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
+    const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int head_dim, int rel_ext,
@@ -572,9 +596,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
 
   for (int j = wave; j < n_keys; j += 8) {
     const int pk = k_start + j;
-    const int idx = is_full ? pk : (pk % kv_cap);
-    const float* kh = kv_k + size_t(idx) * size_t(kv_dim) + size_t(kvh * head_dim);
-    const float* vh = kv_v + size_t(idx) * size_t(kv_dim) + size_t(kvh * head_dim);
+    const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
+    const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+    const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+    const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
 
     float dot = 0.0f;
     if (lane < head_dim) dot += s_q[lane] * kh[lane];

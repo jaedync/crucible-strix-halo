@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -79,6 +80,7 @@ struct DeviceArena {
 
   uint8_t* UploadRaw(const void* src, size_t bytes) {
     if (bytes == 0) return nullptr;
+    if (!src) throw std::invalid_argument("inkling2: null source pointer in DeviceArena::UploadRaw");
     uint8_t* dst = AllocBytes(bytes);
     HIP_OK(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
     return dst;
@@ -182,10 +184,13 @@ struct Inkling2DeviceWeights {
 inline Inkling2LinearRef UploadExl3LinearToArena(DeviceArena& arena, const uint8_t* trellis_bytes,
                                                  const uint16_t* suh_f16, const uint16_t* svh_f16, int in_dim,
                                                  int out_dim, int k) {
-  if (!crucible::LoadableDecodeK(k) || in_dim <= 0 || out_dim <= 0 || (in_dim % 16) != 0 || (out_dim % 16) != 0) {
+  if (!trellis_bytes || !suh_f16 || !svh_f16) {
+    throw std::invalid_argument("inkling2: null EXL3 linear buffer pointer");
+  }
+  if (!crucible::LoadableDecodeK(k) || in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0) {
     throw std::invalid_argument("inkling2: invalid EXL3 linear dimensions or K");
   }
-  const size_t tiles_dwords = CheckedMulBytes(size_t(in_dim / 16) * size_t(out_dim / 16), size_t(8 * k));
+  const size_t tiles_dwords = CheckedMul3(size_t(in_dim / 16), size_t(out_dim / 16), size_t(8 * k));
   std::vector<uint32_t> repacked(tiles_dwords);
   RepackExl3TrellisToCrucible(trellis_bytes, in_dim, out_dim, k, repacked.data());
 
@@ -194,14 +199,92 @@ inline Inkling2LinearRef UploadExl3LinearToArena(DeviceArena& arena, const uint8
   ref.out_dim = out_dim;
   ref.k = k;
   ref.tiles = arena.UploadVector(repacked);
-  ref.suh = reinterpret_cast<const __half*>(arena.UploadRaw(suh_f16, size_t(in_dim) * sizeof(uint16_t)));
-  ref.svh = reinterpret_cast<const __half*>(arena.UploadRaw(svh_f16, size_t(out_dim) * sizeof(uint16_t)));
+  ref.suh = reinterpret_cast<const __half*>(arena.UploadRaw(suh_f16, CheckedMulBytes(size_t(in_dim), sizeof(uint16_t))));
+  ref.svh = reinterpret_cast<const __half*>(arena.UploadRaw(svh_f16, CheckedMulBytes(size_t(out_dim), sizeof(uint16_t))));
   return ref;
+}
+
+inline void RequireVecSize(const std::vector<float>& v, size_t expected, const char* name) {
+  if (v.size() != expected) {
+    throw std::invalid_argument(std::string("inkling2: host weight size mismatch for ") + name);
+  }
 }
 
 inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w) {
   const auto& g = w.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry for GPU upload");
+  if (w.layers.size() != size_t(g.layers)) {
+    throw std::invalid_argument("inkling2: host layers count mismatch");
+  }
+
+  const size_t d = size_t(g.hidden);
+  const size_t q_dim = CheckedDimProd(g.q_heads, g.head_dim);
+  const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+  const size_t r_dim = CheckedDimProd(g.q_heads, g.d_rel);
+  const size_t sck = size_t(g.sconv_kernel);
+  const size_t two_inter = CheckedMulBytes(2, size_t(g.moe_inter));
+
+  // Validate all host tensor sizes and layer flags before allocating any GPU memory.
+  RequireVecSize(w.embed, CheckedMulBytes(size_t(g.vocab), d), "embed");
+  RequireVecSize(w.embed_norm, d, "embed_norm");
+  RequireVecSize(w.final_norm, d, "final_norm");
+  RequireVecSize(w.output_query, d, "output_query");
+  RequireVecSize(w.unembed, CheckedMulBytes(size_t(g.unpadded_vocab), d), "unembed");
+  if (g.loop_passes > 1) {
+    RequireVecSize(w.message_query, CheckedMul3(size_t(g.LoopLen()), 4, d), "message_query");
+  }
+  for (int l = 0; l < g.layers; ++l) {
+    const LayerWeights& src = w.layers[size_t(l)];
+    if (src.is_full != g.IsFullAttn(l) || src.is_loop != g.IsLoopLayer(l)) {
+      throw std::invalid_argument("inkling2: layer is_full/is_loop flag does not match geometry");
+    }
+    const size_t rel_ext = size_t(src.is_full ? g.rel_extent : g.sliding_window);
+    RequireVecSize(src.mlp_query, d, "mlp_query");
+    if (l > 0) RequireVecSize(src.attn_query, src.is_full ? CheckedMulBytes(3, d) : d, "attn_query");
+    if (src.is_full) {
+      RequireVecSize(src.q_input_norm, d, "q_input_norm");
+      RequireVecSize(src.k_input_norm, d, "k_input_norm");
+      RequireVecSize(src.v_input_norm, d, "v_input_norm");
+      RequireVecSize(src.k_sconv_w, CheckedMulBytes(sck, kv_dim), "k_sconv_w");
+      RequireVecSize(src.k_sconv_dyn, CheckedMul3(size_t(g.kv_heads), sck, d), "k_sconv_dyn");
+      RequireVecSize(src.v_sconv_w, CheckedMulBytes(sck, kv_dim), "v_sconv_w");
+      RequireVecSize(src.v_sconv_dyn, CheckedMul3(size_t(g.kv_heads), sck, d), "v_sconv_dyn");
+    } else {
+      RequireVecSize(src.input_norm, d, "input_norm");
+      RequireVecSize(src.k_sconv_w, CheckedMulBytes(kv_dim, sck), "k_sconv_w");
+      RequireVecSize(src.v_sconv_w, CheckedMulBytes(kv_dim, sck), "v_sconv_w");
+    }
+    RequireVecSize(src.mlp_norm, d, "mlp_norm");
+    RequireVecSize(src.wq, CheckedMulBytes(q_dim, d), "wq");
+    RequireVecSize(src.wk, CheckedMulBytes(kv_dim, d), "wk");
+    RequireVecSize(src.wv, CheckedMulBytes(kv_dim, d), "wv");
+    RequireVecSize(src.wo, CheckedMulBytes(d, q_dim), "wo");
+    RequireVecSize(src.gate_attn, CheckedMulBytes(q_dim, d), "gate_attn");
+    RequireVecSize(src.wr, CheckedMulBytes(r_dim, d), "wr");
+    RequireVecSize(src.sink_proj, CheckedMulBytes(size_t(g.q_heads), d), "sink_proj");
+    RequireVecSize(src.q_clip_s, q_dim, "q_clip_s");
+    RequireVecSize(src.rel_clip_s, r_dim, "rel_clip_s");
+    RequireVecSize(src.rel_proj, CheckedMulBytes(size_t(g.d_rel), rel_ext), "rel_proj");
+    RequireVecSize(src.post_attn_conv, CheckedMulBytes(d, sck), "post_attn_conv");
+    RequireVecSize(src.post_mlp_conv, CheckedMulBytes(d, sck), "post_mlp_conv");
+    RequireVecSize(src.router_w, CheckedMulBytes(size_t(g.n_experts), d), "router_w");
+    RequireVecSize(src.router_bias, size_t(g.n_experts), "router_bias");
+    RequireVecSize(src.gate_up, CheckedMul3(size_t(g.n_experts), two_inter, d), "gate_up");
+    RequireVecSize(src.down, CheckedMul3(size_t(g.n_experts), d, size_t(g.moe_inter)), "down");
+    if (src.is_loop) {
+      const size_t r = size_t(g.loop_gate_rank);
+      auto check_ctrl = [&](const MessageGateWeights& m) {
+        RequireVecSize(m.down, CheckedMul3(r, 2, d), "ctrl.down");
+        RequireVecSize(m.gain, CheckedMulBytes(d, r), "ctrl.gain");
+        RequireVecSize(m.forget, CheckedMulBytes(d, r), "ctrl.forget");
+      };
+      check_ctrl(src.ctrl_q);
+      check_ctrl(src.ctrl_k);
+      check_ctrl(src.ctrl_v);
+      check_ctrl(src.ctrl_mlp);
+    }
+  }
+
   const Inkling2ArenaPlan plan = PlanInkling2DenseArenas(g);
 
   Inkling2DeviceWeights dw;
@@ -218,7 +301,7 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
   dw.embed_norm = dw.arena2_small_embed.UploadVector(w.embed_norm);
   dw.final_norm = dw.arena2_small_embed.UploadVector(w.final_norm);
   dw.output_query = dw.arena2_small_embed.UploadVector(w.output_query);
-  if (!w.message_query.empty()) {
+  if (g.loop_passes > 1) {
     dw.message_query = dw.arena2_small_embed.UploadVector(w.message_query);
   }
 
@@ -231,10 +314,6 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
     return r;
   };
 
-  const int q_dim = g.q_heads * g.head_dim;
-  const int kv_dim = g.kv_heads * g.head_dim;
-  const int r_dim = g.q_heads * g.d_rel;
-
   dw.layers.resize(size_t(g.layers));
   for (int l = 0; l < g.layers; ++l) {
     const LayerWeights& src = w.layers[size_t(l)];
@@ -242,9 +321,8 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
     dst.is_full = src.is_full;
     dst.is_loop = src.is_loop;
 
-    // Arena 2: small dense / strict-FP32 tensors.
     dst.mlp_query = dw.arena2_small_embed.UploadVector(src.mlp_query);
-    if (!src.attn_query.empty()) dst.attn_query = dw.arena2_small_embed.UploadVector(src.attn_query);
+    if (l > 0) dst.attn_query = dw.arena2_small_embed.UploadVector(src.attn_query);
     if (src.is_full) {
       dst.q_input_norm = dw.arena2_small_embed.UploadVector(src.q_input_norm);
       dst.k_input_norm = dw.arena2_small_embed.UploadVector(src.k_input_norm);
@@ -279,15 +357,13 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
       upload_ctrl(src.ctrl_mlp, dst.ctrl_mlp);
     }
 
-    // Arena 1: attention linears.
-    dst.wq = make_dense(dw.arena1_attn_head, src.wq, g.hidden, q_dim);
-    dst.wk = make_dense(dw.arena1_attn_head, src.wk, g.hidden, kv_dim);
-    dst.wv = make_dense(dw.arena1_attn_head, src.wv, g.hidden, kv_dim);
-    dst.wo = make_dense(dw.arena1_attn_head, src.wo, q_dim, g.hidden);
-    dst.gate_attn = make_dense(dw.arena1_attn_head, src.gate_attn, g.hidden, q_dim);
-    dst.wr = make_dense(dw.arena1_attn_head, src.wr, g.hidden, r_dim);
+    dst.wq = make_dense(dw.arena1_attn_head, src.wq, g.hidden, int(q_dim));
+    dst.wk = make_dense(dw.arena1_attn_head, src.wk, g.hidden, int(kv_dim));
+    dst.wv = make_dense(dw.arena1_attn_head, src.wv, g.hidden, int(kv_dim));
+    dst.wo = make_dense(dw.arena1_attn_head, src.wo, int(q_dim), g.hidden);
+    dst.gate_attn = make_dense(dw.arena1_attn_head, src.gate_attn, g.hidden, int(q_dim));
+    dst.wr = make_dense(dw.arena1_attn_head, src.wr, g.hidden, int(r_dim));
 
-    // Arena 0: per-layer MoE experts.
     dst.dense_gate_up = dw.arena0_moe_layers[size_t(l)].UploadVector(src.gate_up);
     dst.dense_down = dw.arena0_moe_layers[size_t(l)].UploadVector(src.down);
   }

@@ -1,13 +1,26 @@
-// Pure host C++20 unit test for Inkling 2 Mini/Tiny 3-arena planner and EXL3 tile repacking.
+// Pure host C++20 unit test for Inkling 2 Mini/Tiny 3-arena planner, workspace/state sizing,
+// EXL3 tile repacking, and Round 1 overflow/bounds regression checks.
 #include "../../engine/model/inkling2/arena_plan.h"
 
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 using namespace crucible::inkling2;
+
+template <class Exc, class Fn>
+static void AssertThrows(Fn&& fn) {
+  bool threw = false;
+  try {
+    fn();
+  } catch (const Exc&) {
+    threw = true;
+  }
+  assert(threw);
+}
 
 static void TestMiniExl3Plan() {
   const auto plan = PlanInkling2Exl3Arenas(kInkling2Mini, /*attn_k=*/8, /*head_k=*/6, /*moe_k=*/4,
@@ -16,14 +29,11 @@ static void TestMiniExl3Plan() {
   assert(plan.AllocationCount() == 26);  // 24 MoE layer arenas + 1 attn/head + 1 small/embed
   for (size_t b : plan.arena0_moe_layers) {
     assert(b > 0 && (b % kGpuWeightAlign) == 0);
-    // ~430 MiB per layer at 4 bpw (128 experts x 3 projections of 2304x1152).
     assert(b > (400ULL << 20) && b < (500ULL << 20));
   }
   assert((plan.arena1_attn_head % kGpuWeightAlign) == 0);
-  // 24 layers x 6 attn linears @ K=8 + unembed @ K=6 (~1.0 GiB).
   assert(plan.arena1_attn_head > (850ULL << 20) && plan.arena1_attn_head < (1400ULL << 20));
   assert((plan.arena2_small_embed % kGpuWeightAlign) == 0);
-  // QuantEmbedding + strict-FP32 small tensors (~400-500 MiB).
   assert(plan.arena2_small_embed > (300ULL << 20) && plan.arena2_small_embed < (700ULL << 20));
   assert(plan.TotalBytes() > (11ULL << 30) && plan.TotalBytes() < (14ULL << 30));
   std::printf("PASS: TestMiniExl3Plan (allocs=%zu, total=%.2f GiB, moe_layer=%.1f MiB, a1=%.1f MiB, a2=%.1f MiB)\n",
@@ -47,7 +57,7 @@ static void TestTinyDensePlan() {
 static void TestRepackExl3Tiles() {
   constexpr int I = 128;
   constexpr int O = 256;
-  for (int k : {2, 4, 6, 8}) {
+  for (int k : {2, 3, 4, 5, 6, 7, 8}) {
     const int A = I / 16;
     const int B = O / 16;
     const size_t T = size_t(8 * k);
@@ -72,56 +82,102 @@ static void TestRepackExl3Tiles() {
       }
     }
   }
-  std::printf("PASS: TestRepackExl3Tiles\n");
+  std::printf("PASS: TestRepackExl3Tiles (K=2..8)\n");
 }
 
-static void TestInvalidInputsRejected() {
-  bool threw = false;
-  try {
-    (void)Exl3MatrixBytes(128, 128, 1);
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  assert(threw);
+static void TestRound1OverflowAndBoundsRegressions() {
+  // L1 / basic invalid EXL3 K and non-128 dims.
+  AssertThrows<std::invalid_argument>([] { (void)Exl3MatrixBytes(128, 128, 1); });
+  AssertThrows<std::invalid_argument>([] { (void)Exl3MatrixBytes(128, 128, 9); });
+  AssertThrows<std::invalid_argument>([] { (void)Exl3MatrixBytes(144, 128, 4); });
+  AssertThrows<std::invalid_argument>([] { (void)Exl3MatrixBytes(128, 144, 4); });
 
-  threw = false;
-  try {
-    (void)Exl3MatrixBytes(128, 128, 9);
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  assert(threw);
+  // Checked byte arithmetic overflow.
+  AssertThrows<std::overflow_error>([] { (void)CheckedAddBytes(std::numeric_limits<size_t>::max(), 1); });
+  AssertThrows<std::overflow_error>([] { (void)CheckedMulBytes(std::numeric_limits<size_t>::max() / 2 + 1, 2); });
 
-  threw = false;
-  try {
-    (void)Exl3MatrixBytes(130, 128, 4);
-  } catch (const std::invalid_argument&) {
-    threw = true;
+  // M4: LogicalApps() signed int32 overflow rejected in geometry.h::IsValid().
+  {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.loop_passes = 1000000000;
+    assert(!g.IsValid());
+    AssertThrows<std::invalid_argument>([&] { (void)PlanInkling2StateBytes(g, 16); });
   }
-  assert(threw);
 
-  threw = false;
-  try {
-    (void)CheckedAddBytes(std::numeric_limits<size_t>::max(), 1);
-  } catch (const std::overflow_error&) {
-    threw = true;
+  // H1: signed int32 overflows in derived dimensions rejected by IsValid().
+  {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.q_heads = 65537;
+    g.kv_heads = 1;
+    g.head_dim = 65536;
+    assert(!g.IsValid());
+    AssertThrows<std::invalid_argument>([&] { (void)PlanInkling2Exl3Arenas(g, 8, 6, 4, 6); });
   }
-  assert(threw);
+  {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.kv_heads = 100000;
+    g.q_heads = 100000;
+    g.sconv_kernel = 30000;
+    assert(!g.IsValid());
+  }
+  {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.moe_inter = 1500000000;
+    assert(!g.IsValid());
+  }
 
-  threw = false;
-  try {
-    (void)CheckedMulBytes(std::numeric_limits<size_t>::max() / 2 + 1, 2);
-  } catch (const std::overflow_error&) {
-    threw = true;
+  // H1: negative embed_k, out-of-range embed_k, negative/undersized unembed_padded_vocab.
+  AssertThrows<std::invalid_argument>([] { (void)PlanSmallEmbedArenaBytes(kInkling2Tiny, -5); });
+  AssertThrows<std::invalid_argument>([] { (void)PlanSmallEmbedArenaBytes(kInkling2Tiny, 9); });
+  AssertThrows<std::invalid_argument>([] { (void)PlanInkling2Exl3Arenas(kInkling2Mini, 8, 6, 4, -1); });
+  AssertThrows<std::invalid_argument>([] { (void)PlanInkling2Exl3Arenas(kInkling2Mini, 8, 6, 4, 6, -128); });
+  AssertThrows<std::invalid_argument>([] { (void)PlanInkling2Exl3Arenas(kInkling2Mini, 8, 6, 4, 6, 128); });
+
+  // H1: unpadded_vocab near INT_MAX must not trigger UB in CheckedAlignUp/CheckedIntSize.
+  {
+    Inkling2Geometry g = kInkling2Mini;
+    g.vocab = std::numeric_limits<int>::max();
+    g.unpadded_vocab = std::numeric_limits<int>::max() - 10;
+    assert(g.IsValid());
+    AssertThrows<std::overflow_error>([&] { (void)PlanInkling2Exl3Arenas(g, 8, 6, 4, 6, 0); });
   }
-  assert(threw);
-  std::printf("PASS: TestInvalidInputsRejected\n");
+
+  // H1: silent 64-bit size_t wraparound in dense arenas, state bytes, and workspace bytes must throw.
+  {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.hidden = 1 << 30;
+    g.q_heads = 1 << 20;
+    g.kv_heads = 1 << 20;
+    g.head_dim = 1 << 10;  // q_dim = 2^30; q_dim * d = 2^60, * 4 * layers overflows size_t
+    assert(g.IsValid());
+    AssertThrows<std::overflow_error>([&] { (void)PlanInkling2DenseArenas(g); });
+    AssertThrows<std::overflow_error>([&] { (void)PlanInkling2StateBytes(g, 1 << 30); });
+    AssertThrows<std::overflow_error>([&] { (void)PlanInkling2WorkspaceBytes(g, 1 << 30); });
+  }
+
+  // H3: ws.max_io must include r_dim = q_heads * d_rel when d_rel > head_dim.
+  {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.hidden = 128;
+    g.vocab = 128;
+    g.unpadded_vocab = 128;
+    g.q_heads = 16;
+    g.kv_heads = 8;
+    g.head_dim = 8;
+    g.d_rel = 32;  // r_dim = 512 > q_dim = 128, d = 128
+    assert(g.IsValid());
+    const auto wp = PlanInkling2WorkspaceBytes(g, 4);
+    assert(wp.max_io == 512);
+    assert(wp.exl3_r == 4);
+  }
+
+  std::printf("PASS: TestRound1OverflowAndBoundsRegressions\n");
 }
 
 int main() {
   TestMiniExl3Plan();
   TestTinyDensePlan();
   TestRepackExl3Tiles();
-  TestInvalidInputsRejected();
+  TestRound1OverflowAndBoundsRegressions();
   return 0;
 }

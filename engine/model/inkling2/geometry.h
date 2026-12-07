@@ -132,6 +132,17 @@ struct Inkling2Geometry {
       return false;
     }
     if (n_experts <= 0 || top_k <= 0 || top_k > n_experts || moe_inter <= 0) return false;
+    // Prevent signed int32 overflow in LogicalApps() and derived layer dimensions.
+    constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    const int64_t loop_len = int64_t(loop_end) - int64_t(loop_start);
+    if (loop_passes > 1 && loop_len > (kMaxInt - int64_t(layers)) / int64_t(loop_passes - 1)) {
+      return false;
+    }
+    if (int64_t(q_heads) * int64_t(head_dim) > kMaxInt) return false;
+    if (int64_t(kv_heads) * int64_t(head_dim) > kMaxInt) return false;
+    if (int64_t(q_heads) * int64_t(d_rel) > kMaxInt) return false;
+    if (int64_t(kv_heads) * int64_t(sconv_kernel) > kMaxInt) return false;
+    if (int64_t(moe_inter) > kMaxInt / 2) return false;
     return true;
   }
 

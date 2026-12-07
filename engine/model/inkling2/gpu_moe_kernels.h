@@ -150,14 +150,14 @@ __global__ void __launch_bounds__(256) InklingMlpPrepRouterKernel(
 __global__ void __launch_bounds__(256) InklingMoeSoftcapActKernel(
     const float* __restrict__ expert_gu, int n_tokens, int top_k, int moe_inter,
     float gate_softcap, float up_softcap, bool bf16_act, float* __restrict__ expert_act) {
-  const int total = n_tokens * top_k * moe_inter;
-  const int idx = blockIdx.x * 256 + threadIdx.x;
+  const size_t total = size_t(n_tokens) * size_t(top_k) * size_t(moe_inter);
+  const size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
   if (idx >= total) return;
-  const int slot = idx / moe_inter;
-  const int i = idx - slot * moe_inter;
-  const float* gu = expert_gu + size_t(slot) * size_t(2 * moe_inter);
+  const size_t slot = idx / size_t(moe_inter);
+  const size_t i = idx - slot * size_t(moe_inter);
+  const float* gu = expert_gu + slot * size_t(2 * moe_inter);
   const float gv = gu[i];
-  const float uv = gu[moe_inter + i];
+  const float uv = gu[size_t(moe_inter) + i];
   const float act = DevSoftcap(gv, gate_softcap) * DevSigmoid(gv) * DevSoftcap(uv, up_softcap);
   expert_act[idx] = DevMaybeBf16(act, bf16_act);
 }
@@ -290,21 +290,83 @@ __global__ void __launch_bounds__(256) InklingDenseMoeLinearKernel(
 }
 
 // ---------------------------------------------------------------------------
-// Crucible EXL3 mul1 K = 2..8 linear reuse launcher (engine/exl3/exl3.h)
+// Crucible EXL3 mul1 K = 2..8 linear reuse kernels and launcher (engine/exl3/exl3.h)
 // ---------------------------------------------------------------------------
+// Namespaced wrappers reuse the header-only __device__ helpers (Wht128, DispatchLinBaseline,
+// LinWriteBlock) so this header works both standalone and under MODULAR_SKIP_SHARED_GLOBALS.
+__global__ void __launch_bounds__(256) InklingExl3InKernel(
+    const crucible::LinJob* __restrict__ jobs, const crucible::XfItem* __restrict__ items, int n) {
+  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (w >= n) return;
+  const int lane = threadIdx.x & 31;
+  const crucible::XfItem it = items[w];
+  const crucible::LinJob& j = jobs[it.job];
+  if (j.K == 0) return;
+  const int c0 = it.blk * 128 + lane * 4;
+  const float* s = j.src + size_t(it.r) * size_t(j.lds) + c0;
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = crucible::RoundH(crucible::RoundH(s[i]) * __half2float(j.suh[c0 + i]));
+  crucible::Wht128(v);
+  __half* d = j.xh + size_t(it.r) * size_t(j.I) + c0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * crucible::kHadNorm);
+}
+
+template <int R>
+__global__ void __launch_bounds__(256) InklingExl3GemvKernel(
+    const crucible::LinJob* __restrict__ jobs, const crucible::GemvItem* __restrict__ items, int n) {
+  extern __shared__ uint32_t xs[];
+  for (int it = blockIdx.x; it < n; it += gridDim.x) {
+    const crucible::GemvItem item = items[it];
+    const crucible::LinJob& job = jobs[item.job];
+    const int K = __builtin_amdgcn_readfirstlane(job.K);
+    crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(K, job, item, xs);
+  }
+}
+
+__global__ void __launch_bounds__(256) InklingExl3OutKernel(
+    const crucible::LinJob* __restrict__ jobs, const crucible::XfItem* __restrict__ items, int n) {
+  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (w >= n) return;
+  const crucible::XfItem it = items[w];
+  crucible::LinWriteBlock(jobs[it.job], it.r, it.blk);
+}
+
 inline void LaunchInkling2Exl3Linear(
     const Inkling2LinearRef& lin, const float* d_src, int n_tokens, int out_stride,
     float* d_dst, Inkling2DeviceWorkspace& ws, hipStream_t stream = nullptr) {
-  if (!lin.IsExl3() || (lin.in_dim % 128) != 0 || (lin.out_dim % 128) != 0) {
-    throw std::invalid_argument("inkling2: EXL3 linear requires mul1 K=2..8 and I,O multiples of 128");
+  if (!lin.IsExl3() || !crucible::LoadableDecodeK(lin.k) || !lin.suh || !lin.svh) {
+    throw std::invalid_argument("inkling2: EXL3 linear requires mul1 K in [2, 8] and non-null tiles/suh/svh");
   }
+  if (!d_src || !d_dst || n_tokens <= 0) {
+    throw std::invalid_argument("inkling2: invalid EXL3 linear runtime pointers or token count");
+  }
+  if (lin.in_dim <= 0 || lin.out_dim <= 0 || (lin.in_dim % 128) != 0 || (lin.out_dim % 128) != 0) {
+    throw std::invalid_argument("inkling2: EXL3 linear requires positive I and O multiples of 128");
+  }
+  if (out_stride < lin.out_dim) {
+    throw std::invalid_argument("inkling2: EXL3 linear out_stride smaller than out_dim");
+  }
+  if (size_t(lin.in_dim) > ws.max_io || size_t(lin.out_dim) > ws.max_io) {
+    throw std::invalid_argument("inkling2: EXL3 linear dimensions exceed workspace max_io");
+  }
+  if (ws.exl3_r < 1) {
+    throw std::invalid_argument("inkling2: workspace exl3_r capacity is zero");
+  }
+
   const int a_blocks = lin.in_dim / 16;
   const int b_blocks = lin.out_dim / 16;
   const int n_out_groups = b_blocks / 8;
 
   for (int r0 = 0; r0 < n_tokens;) {
     const int rem = n_tokens - r0;
-    const int chunk = (rem >= 4 && size_t(4) * size_t(lin.in_dim) * 2 <= 49152) ? 4 : 1;
+    const size_t lds_4 = CheckedMulBytes(size_t(4) * size_t(lin.in_dim), sizeof(__half));
+    const int chunk = (rem >= 4 && ws.exl3_r >= 4 && lds_4 <= 49152) ? 4 : 1;
+    const size_t lds_bytes = CheckedMulBytes(size_t(chunk) * size_t(a_blocks) * 8, sizeof(uint32_t));
+    if (lds_bytes > 65536) {
+      throw std::invalid_argument("inkling2: EXL3 GEMV input LDS exceeds 64 KiB");
+    }
 
     crucible::LinJob job{};
     job.tiles = lin.tiles;
@@ -348,20 +410,23 @@ inline void LaunchInkling2Exl3Linear(
     HIP_OK(hipMemcpyAsync(ws.exl3_out_xf, out_items.data(), out_items.size() * sizeof(crucible::XfItem),
                           hipMemcpyHostToDevice, stream));
 
-    crucible::LinInKernel<<<(int(in_items.size()) + 7) / 8, 256, 0, stream>>>(
+    InklingExl3InKernel<<<(int(in_items.size()) + 7) / 8, 256, 0, stream>>>(
         ws.exl3_jobs, ws.exl3_in_xf, int(in_items.size()));
+    HIP_OK(hipGetLastError());
 
-    const size_t lds_bytes = size_t(chunk) * size_t(a_blocks) * 8 * sizeof(uint32_t);
     if (chunk == 4) {
-      crucible::LinGemvKernel<4, crucible::kMaxWideDecodeK><<<n_out_groups, 256, lds_bytes, stream>>>(
+      InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(
           ws.exl3_jobs, ws.exl3_items, n_out_groups);
     } else {
-      crucible::LinGemvKernel<1, crucible::kMaxWideDecodeK><<<n_out_groups, 256, lds_bytes, stream>>>(
+      InklingExl3GemvKernel<1><<<n_out_groups, 256, lds_bytes, stream>>>(
           ws.exl3_jobs, ws.exl3_items, n_out_groups);
     }
+    HIP_OK(hipGetLastError());
 
-    crucible::LinOutKernel<<<(int(out_items.size()) + 7) / 8, 256, 0, stream>>>(
+    InklingExl3OutKernel<<<(int(out_items.size()) + 7) / 8, 256, 0, stream>>>(
         ws.exl3_jobs, ws.exl3_out_xf, int(out_items.size()));
+    HIP_OK(hipGetLastError());
+
     // Synchronize stream before freeing stack descriptor vectors and before reusing ws.exl3_* buffers.
     HIP_OK(hipStreamSynchronize(stream));
 

@@ -1,4 +1,4 @@
-// Pure-host 3-arena byte planner and EXL3 tile repack helper for inkling2_loop.
+// Pure-host 3-arena byte planner, GPU state/workspace sizing, and EXL3 tile repack helper.
 // Arena 0: one contiguous 256-byte-aligned device allocation per physical layer for MoE experts.
 // Arena 1: one contiguous allocation for all attention linears and unembed.
 // Arena 2: one contiguous allocation for QuantEmbedding (or dense embed) and small dense/FP32 tensors.
@@ -8,6 +8,7 @@
 #include "../../exl3/embed_trellis.h"
 #include "geometry.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,13 +34,42 @@ inline size_t CheckedMulBytes(size_t a, size_t b) {
   return a * b;
 }
 
-inline size_t Align256(size_t n) {
-  return CheckedAddBytes(n, kGpuWeightAlign - 1) & ~(kGpuWeightAlign - 1);
+inline size_t CheckedMul3(size_t a, size_t b, size_t c) {
+  return CheckedMulBytes(CheckedMulBytes(a, b), c);
 }
 
+inline size_t CheckedMul4(size_t a, size_t b, size_t c, size_t d) {
+  return CheckedMulBytes(CheckedMul3(a, b, c), d);
+}
+
+inline size_t CheckedAlignUp(size_t n, size_t align) {
+  if (align == 0 || (align & (align - 1)) != 0) {
+    throw std::invalid_argument("inkling2: alignment must be a power of two");
+  }
+  return CheckedAddBytes(n, align - 1) & ~(align - 1);
+}
+
+inline size_t Align256(size_t n) {
+  return CheckedAlignUp(n, kGpuWeightAlign);
+}
+
+inline size_t CheckedDimProd(int a, int b) {
+  if (a < 0 || b < 0) throw std::invalid_argument("inkling2: negative dimension");
+  return CheckedMulBytes(size_t(a), size_t(b));
+}
+
+inline int CheckedIntSize(size_t n) {
+  if (n > size_t(std::numeric_limits<int>::max())) {
+    throw std::overflow_error("inkling2: dimension exceeds int32 range");
+  }
+  return int(n);
+}
+
+// EXL3 linear dimensions must be positive multiples of 128 to match LaunchInkling2Exl3Linear
+// (128-wide Hadamard transform blocks and 8-column-block GEMV tiles).
 inline size_t Exl3MatrixBytes(int in_dim, int out_dim, int k) {
-  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 16) != 0 || (out_dim % 16) != 0) {
-    throw std::invalid_argument("inkling2: EXL3 dimensions must be positive multiples of 16");
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0) {
+    throw std::invalid_argument("inkling2: EXL3 dimensions must be positive multiples of 128");
   }
   if (!crucible::LoadableDecodeK(k)) {
     throw std::invalid_argument("inkling2: unsupported EXL3 K (expected 2..8)");
@@ -59,7 +89,7 @@ inline void RepackExl3TrellisToCrucible(const uint8_t* src_bytes, int in_dim, in
   if (!src_bytes || !dst_tiles) {
     throw std::invalid_argument("inkling2: null pointer in RepackExl3TrellisToCrucible");
   }
-  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 16) != 0 || (out_dim % 16) != 0 ||
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0 ||
       !crucible::LoadableDecodeK(k)) {
     throw std::invalid_argument("inkling2: invalid EXL3 geometry for tile repack");
   }
@@ -90,21 +120,26 @@ struct Inkling2ArenaPlan {
   }
 };
 
+// embed_k == 0 selects dense FP32 embeddings; embed_k in [1, 8] selects 1D trellis QuantEmbedding.
 inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k) {
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry for Arena 2 plan");
+  if (embed_k < 0 || embed_k > 8) {
+    throw std::invalid_argument("inkling2: embed_k must be 0 (dense) or in [1, 8]");
+  }
   const size_t d = size_t(g.hidden);
-  const size_t kv_dim = size_t(g.kv_heads) * size_t(g.head_dim);
-  const size_t q_dim = size_t(g.q_heads) * size_t(g.head_dim);
-  const size_t r_dim = size_t(g.q_heads) * size_t(g.d_rel);
+  const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+  const size_t q_dim = CheckedDimProd(g.q_heads, g.head_dim);
+  const size_t r_dim = CheckedDimProd(g.q_heads, g.d_rel);
+  const size_t sck = size_t(g.sconv_kernel);
   size_t b = 0;
   auto add_f32 = [&](size_t elems) { b = CheckedAddBytes(b, Align256(CheckedMulBytes(elems, sizeof(float)))); };
 
   if (embed_k > 0) {
     const int groups = crucible::EmbedTrellisGroups(g.hidden);
-    if (groups <= 0 || embed_k > 8) throw std::invalid_argument("inkling2: invalid embed_k");
+    if (groups <= 0) throw std::invalid_argument("inkling2: hidden exceeds trellis group limit");
     const size_t row_bytes = CheckedMulBytes(size_t(crucible::EmbedTrellisRowWords(groups, embed_k)), sizeof(uint16_t));
     b = CheckedAddBytes(b, Align256(CheckedMulBytes(size_t(g.vocab), row_bytes)));
-    add_f32(size_t(groups) * size_t(crucible::kEmbedGroupDim));
+    add_f32(CheckedMulBytes(size_t(groups), size_t(crucible::kEmbedGroupDim)));
   } else {
     add_f32(CheckedMulBytes(size_t(g.vocab), d));
   }
@@ -112,41 +147,41 @@ inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k) {
   add_f32(d);  // embed_norm
   add_f32(d);  // final_norm
   add_f32(d);  // output_query
-  if (g.loop_passes > 1) add_f32(CheckedMulBytes(size_t(g.LoopLen()) * 4, d));  // message_query
+  if (g.loop_passes > 1) add_f32(CheckedMul3(size_t(g.LoopLen()), 4, d));  // message_query
 
   for (int l = 0; l < g.layers; ++l) {
     const bool is_full = g.IsFullAttn(l);
-    const int rel_ext = is_full ? g.rel_extent : g.sliding_window;
+    const size_t rel_ext = size_t(is_full ? g.rel_extent : g.sliding_window);
     add_f32(d);  // mlp_query
-    if (l > 0) add_f32(is_full ? 3 * d : d);
+    if (l > 0) add_f32(is_full ? CheckedMulBytes(3, d) : d);
     if (is_full) {
       add_f32(d);  // q_input_norm
       add_f32(d);  // k_input_norm
       add_f32(d);  // v_input_norm
-      add_f32(size_t(g.sconv_kernel) * kv_dim);
-      add_f32(size_t(g.kv_heads * g.sconv_kernel) * d);
-      add_f32(size_t(g.sconv_kernel) * kv_dim);
-      add_f32(size_t(g.kv_heads * g.sconv_kernel) * d);
+      add_f32(CheckedMulBytes(sck, kv_dim));
+      add_f32(CheckedMul3(size_t(g.kv_heads), sck, d));
+      add_f32(CheckedMulBytes(sck, kv_dim));
+      add_f32(CheckedMul3(size_t(g.kv_heads), sck, d));
     } else {
       add_f32(d);  // input_norm
-      add_f32(kv_dim * size_t(g.sconv_kernel));
-      add_f32(kv_dim * size_t(g.sconv_kernel));
+      add_f32(CheckedMulBytes(kv_dim, sck));
+      add_f32(CheckedMulBytes(kv_dim, sck));
     }
-    add_f32(d);  // mlp_norm
-    add_f32(size_t(g.q_heads) * d);  // sink_proj
-    add_f32(q_dim);                  // q_clip_s
-    add_f32(r_dim);                  // rel_clip_s
-    add_f32(size_t(g.d_rel) * size_t(rel_ext));
-    add_f32(d * size_t(g.sconv_kernel));  // post_attn_conv
-    add_f32(d * size_t(g.sconv_kernel));  // post_mlp_conv
-    add_f32(size_t(g.n_experts) * d);     // router_w
-    add_f32(size_t(g.n_experts));         // router_bias
+    add_f32(d);                                   // mlp_norm
+    add_f32(CheckedMulBytes(size_t(g.q_heads), d));  // sink_proj
+    add_f32(q_dim);                               // q_clip_s
+    add_f32(r_dim);                               // rel_clip_s
+    add_f32(CheckedMulBytes(size_t(g.d_rel), rel_ext));
+    add_f32(CheckedMulBytes(d, sck));             // post_attn_conv
+    add_f32(CheckedMulBytes(d, sck));             // post_mlp_conv
+    add_f32(CheckedMulBytes(size_t(g.n_experts), d));  // router_w
+    add_f32(size_t(g.n_experts));                 // router_bias
     if (g.IsLoopLayer(l)) {
       const size_t r = size_t(g.loop_gate_rank);
       for (int c = 0; c < 4; ++c) {
-        add_f32(r * 2 * d);  // down
-        add_f32(d * r);      // gain
-        add_f32(d * r);      // forget
+        add_f32(CheckedMul3(r, 2, d));  // down
+        add_f32(CheckedMulBytes(d, r));  // gain
+        add_f32(CheckedMulBytes(d, r));  // forget
       }
     }
   }
@@ -157,26 +192,27 @@ inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g) {
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry");
   Inkling2ArenaPlan plan;
   const size_t d = size_t(g.hidden);
-  const size_t q_dim = size_t(g.q_heads) * size_t(g.head_dim);
-  const size_t kv_dim = size_t(g.kv_heads) * size_t(g.head_dim);
-  const size_t r_dim = size_t(g.q_heads) * size_t(g.d_rel);
+  const size_t q_dim = CheckedDimProd(g.q_heads, g.head_dim);
+  const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+  const size_t r_dim = CheckedDimProd(g.q_heads, g.d_rel);
+  const size_t two_inter = CheckedMulBytes(2, size_t(g.moe_inter));
 
   const size_t per_layer_moe = CheckedAddBytes(
-      Align256(CheckedMulBytes(size_t(g.n_experts) * size_t(2 * g.moe_inter), d * sizeof(float))),
-      Align256(CheckedMulBytes(size_t(g.n_experts) * d, size_t(g.moe_inter) * sizeof(float))));
+      Align256(CheckedMul4(size_t(g.n_experts), two_inter, d, sizeof(float))),
+      Align256(CheckedMul4(size_t(g.n_experts), d, size_t(g.moe_inter), sizeof(float))));
   plan.arena0_moe_layers.assign(size_t(g.layers), per_layer_moe);
 
   size_t a1 = 0;
   auto add_f32_a1 = [&](size_t elems) { a1 = CheckedAddBytes(a1, Align256(CheckedMulBytes(elems, sizeof(float)))); };
   for (int l = 0; l < g.layers; ++l) {
-    add_f32_a1(q_dim * d);   // wq
-    add_f32_a1(kv_dim * d);  // wk
-    add_f32_a1(kv_dim * d);  // wv
-    add_f32_a1(d * q_dim);   // wo
-    add_f32_a1(q_dim * d);   // gate_attn
-    add_f32_a1(r_dim * d);   // wr
+    add_f32_a1(CheckedMulBytes(q_dim, d));   // wq
+    add_f32_a1(CheckedMulBytes(kv_dim, d));  // wk
+    add_f32_a1(CheckedMulBytes(kv_dim, d));  // wv
+    add_f32_a1(CheckedMulBytes(d, q_dim));   // wo
+    add_f32_a1(CheckedMulBytes(q_dim, d));   // gate_attn
+    add_f32_a1(CheckedMulBytes(r_dim, d));   // wr
   }
-  add_f32_a1(size_t(g.unpadded_vocab) * d);  // unembed
+  add_f32_a1(CheckedMulBytes(size_t(g.unpadded_vocab), d));  // unembed
   plan.arena1_attn_head = a1;
   plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, /*embed_k=*/0);
   return plan;
@@ -185,11 +221,18 @@ inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g) {
 inline Inkling2ArenaPlan PlanInkling2Exl3Arenas(const Inkling2Geometry& g, int attn_k, int head_k, int moe_k,
                                                 int embed_k, int unembed_padded_vocab = 0) {
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry");
+  if (embed_k < 0 || embed_k > 8) {
+    throw std::invalid_argument("inkling2: embed_k must be 0 (dense) or in [1, 8]");
+  }
+  if (unembed_padded_vocab < 0 || (unembed_padded_vocab > 0 && unembed_padded_vocab < g.unpadded_vocab)) {
+    throw std::invalid_argument("inkling2: unembed_padded_vocab must be 0 or >= unpadded_vocab");
+  }
   const int d = g.hidden;
-  const int q_dim = g.q_heads * g.head_dim;
-  const int kv_dim = g.kv_heads * g.head_dim;
-  const int r_dim = g.q_heads * g.d_rel;
-  const int unembed_rows = unembed_padded_vocab > 0 ? unembed_padded_vocab : ((g.unpadded_vocab + 127) / 128) * 128;
+  const int q_dim = CheckedIntSize(CheckedDimProd(g.q_heads, g.head_dim));
+  const int kv_dim = CheckedIntSize(CheckedDimProd(g.kv_heads, g.head_dim));
+  const int r_dim = CheckedIntSize(CheckedDimProd(g.q_heads, g.d_rel));
+  const int unembed_rows =
+      unembed_padded_vocab > 0 ? unembed_padded_vocab : CheckedIntSize(CheckedAlignUp(size_t(g.unpadded_vocab), 128));
 
   const size_t one_expert = CheckedAddBytes(
       CheckedAddBytes(Exl3MatrixBytes(d, g.moe_inter, moe_k), Exl3MatrixBytes(d, g.moe_inter, moe_k)),
@@ -212,6 +255,110 @@ inline Inkling2ArenaPlan PlanInkling2Exl3Arenas(const Inkling2Geometry& g, int a
   plan.arena1_attn_head = a1;
   plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, embed_k);
   return plan;
+}
+
+// Pure-host checked byte sizing for GPU device state and activation workspace (testable on CPU).
+struct Inkling2StateBytesPlan {
+  size_t kv_pool_bytes = 0;
+  size_t conv_pool_bytes = 0;
+};
+
+inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, int max_context) {
+  if (!g.IsValid() || max_context <= 0) {
+    throw std::invalid_argument("inkling2: invalid GPU state geometry or max_ctx");
+  }
+  const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+  const size_t d = size_t(g.hidden);
+  const size_t hist = g.sconv_kernel > 1 ? size_t(g.sconv_kernel - 1) : 0;
+  size_t kv_elems = 0;
+  size_t conv_elems = 0;
+  for (const AppStep& s : g.BuildSchedule()) {
+    const size_t cap = size_t(s.is_full ? max_context : std::min(max_context, g.sliding_window));
+    const size_t slot_kv = CheckedMulBytes(cap, kv_dim);
+    kv_elems = CheckedAddBytes(kv_elems, CheckedMulBytes(2, slot_kv));
+    const size_t conv_kv = CheckedMulBytes(hist, kv_dim);
+    const size_t conv_d = CheckedMulBytes(hist, d);
+    conv_elems = CheckedAddBytes(conv_elems, CheckedMulBytes(2, conv_kv));
+    conv_elems = CheckedAddBytes(conv_elems, CheckedMulBytes(2, conv_d));
+  }
+  return {CheckedMulBytes(kv_elems, sizeof(float)), CheckedMulBytes(conv_elems, sizeof(float))};
+}
+
+struct Inkling2WorkspacePlan {
+  size_t max_vocab_pad = 0;
+  size_t max_io = 0;
+  size_t exl3_r = 0;
+  size_t pool_bytes = 0;
+};
+
+inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
+    const Inkling2Geometry& g, int max_r, size_t lin_job_bytes = 128, size_t gemv_item_bytes = 16,
+    size_t xf_item_bytes = 12, size_t prep_param_bytes = 256) {
+  if (!g.IsValid() || max_r <= 0) {
+    throw std::invalid_argument("inkling2: invalid workspace geometry or max_tokens");
+  }
+  const size_t r = size_t(max_r);
+  const size_t d = size_t(g.hidden);
+  const size_t q_dim = CheckedDimProd(g.q_heads, g.head_dim);
+  const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+  const size_t r_dim = CheckedDimProd(g.q_heads, g.d_rel);
+  const size_t two_inter = CheckedMulBytes(2, size_t(g.moe_inter));
+  const size_t max_rel_ext = size_t(std::max(g.rel_extent, g.sliding_window));
+  const size_t max_blocks = size_t(std::max(1, g.MaxBlockStates()));
+  const size_t pre_b = size_t(std::max(1, g.PreLoopBlocks()));
+  const size_t prev_b = size_t(std::max(1, g.PrevPassBlocks()));
+  const size_t max_vocab_pad = CheckedAlignUp(size_t(std::max(g.vocab, g.unpadded_vocab)), 128);
+  const size_t max_io = std::max({d, q_dim, kv_dim, r_dim, size_t(g.moe_inter), max_vocab_pad});
+  const size_t exl3_r = std::min(r, size_t(8));
+  const size_t io_blocks = CheckedAlignUp(max_io, 128) / 128;
+
+  size_t off = 0;
+  auto add = [&](size_t bytes) { off = CheckedAddBytes(off, Align256(bytes)); };
+
+  add(CheckedMulBytes(r, sizeof(int)));
+  add(CheckedMul3(r, d, sizeof(float)));          // h_cur
+  add(CheckedMul3(r, d, sizeof(float)));          // h_next
+  add(CheckedMul3(r, d, sizeof(float)));          // pre_h
+  add(CheckedMul3(r, d, sizeof(float)));          // prev_h
+  add(CheckedMul4(max_blocks, r, d, sizeof(float)));  // blocks
+  add(CheckedMul4(pre_b, r, d, sizeof(float)));   // pre_blocks
+  add(CheckedMul4(prev_b, r, d, sizeof(float)));  // prev_blocks
+  add(CheckedMul3(r, d, sizeof(float)));          // msg_mlp
+
+  add(CheckedMul3(r, d, sizeof(float)));          // q_in
+  add(CheckedMul3(r, d, sizeof(float)));          // k_in
+  add(CheckedMul3(r, d, sizeof(float)));          // v_in
+  add(CheckedMul3(r, q_dim, sizeof(float)));      // q_lin
+  add(CheckedMul3(r, kv_dim, sizeof(float)));     // k_lin
+  add(CheckedMul3(r, kv_dim, sizeof(float)));     // v_lin
+  add(CheckedMul3(r, kv_dim, sizeof(float)));     // k_chunk (SWA multi-token staging)
+  add(CheckedMul3(r, kv_dim, sizeof(float)));     // v_chunk (SWA multi-token staging)
+  add(CheckedMul3(r, r_dim, sizeof(float)));      // rel_lin
+  add(CheckedMul3(r, q_dim, sizeof(float)));      // gate_lin
+  add(CheckedMul4(r, size_t(g.q_heads), max_rel_ext, sizeof(float)));  // bias_table
+  add(CheckedMul3(r, size_t(g.q_heads), sizeof(float)));               // sinks
+  add(CheckedMul3(r, q_dim, sizeof(float)));      // attn_gated
+  add(CheckedMul3(r, d, sizeof(float)));          // o_lin
+  add(CheckedMul3(r, d, sizeof(float)));          // residual
+
+  add(CheckedMul3(r, d, sizeof(float)));                                // mlp_in
+  add(CheckedMul3(r, size_t(g.top_k), sizeof(int)));                    // top_k_idx
+  add(CheckedMul3(r, size_t(g.top_k), sizeof(float)));                  // top_k_w
+  add(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float)));       // expert_gu
+  add(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float)));  // expert_act
+  add(CheckedMul4(r, size_t(g.top_k), d, sizeof(float)));               // expert_out
+  add(CheckedMul3(r, max_vocab_pad, sizeof(float)));                    // logits
+
+  add(CheckedMul3(exl3_r, max_io, sizeof(uint16_t)));  // exl3_xh
+  add(CheckedMul3(exl3_r, max_io, sizeof(float)));     // exl3_partial
+  add(CheckedMulBytes(io_blocks, sizeof(unsigned)));   // exl3_done
+  add(lin_job_bytes);                                  // exl3_jobs
+  add(CheckedMulBytes(io_blocks, gemv_item_bytes));    // exl3_items
+  add(CheckedMul3(exl3_r, io_blocks, xf_item_bytes));  // exl3_in_xf
+  add(CheckedMul3(exl3_r, io_blocks, xf_item_bytes));  // exl3_out_xf
+  add(CheckedMulBytes(size_t(g.LogicalApps()), prep_param_bytes));  // attn_prep_params
+
+  return {max_vocab_pad, max_io, exl3_r, off};
 }
 
 }  // namespace crucible::inkling2
