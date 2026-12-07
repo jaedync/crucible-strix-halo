@@ -292,8 +292,8 @@ __global__ void __launch_bounds__(256) InklingDenseMoeLinearKernel(
 // ---------------------------------------------------------------------------
 // Crucible EXL3 mul1 K = 2..8 linear reuse kernels and launcher (engine/exl3/exl3.h)
 // ---------------------------------------------------------------------------
-// Namespaced wrappers reuse the header-only __device__ helpers (Wht128, DispatchLinBaseline,
-// LinWriteBlock) so this header works both standalone and under MODULAR_SKIP_SHARED_GLOBALS.
+// Namespaced wrappers reuse the header-only __device__ helpers (LinScaleLane, LinInLane,
+// DispatchLinBaseline, LinWriteBlock) so this header works both standalone and under MODULAR_SKIP_SHARED_GLOBALS.
 __global__ void __launch_bounds__(256) InklingExl3InKernel(
     const crucible::LinJob* __restrict__ jobs, const crucible::XfItem* __restrict__ items, int n) {
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -304,10 +304,10 @@ __global__ void __launch_bounds__(256) InklingExl3InKernel(
   if (j.K == 0) return;
   const int c0 = it.blk * 128 + lane * 4;
   const float* s = j.src + size_t(it.r) * size_t(j.lds) + c0;
+  __half scale_in[4];
+  crucible::LinScaleLane(j.suh, c0, scale_in);
   float v[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) v[i] = crucible::RoundH(crucible::RoundH(s[i]) * __half2float(j.suh[c0 + i]));
-  crucible::Wht128(v);
+  crucible::LinInLane(s, scale_in, v);
   __half* d = j.xh + size_t(it.r) * size_t(j.I) + c0;
 #pragma unroll
   for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * crucible::kHadNorm);
