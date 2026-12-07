@@ -284,6 +284,100 @@ in a row does not predict the KL of that row (correlation -0.008 for HF FP8 and 
 weights were not recorded. The BF16 kernel-order noise floor is 0.0256 to 0.0390 KL; read every row of the table
 against that floor.
 
+## Head-to-head comparison (Radeon 8060S, `balanced` profile, `v0.42.13`)
+
+Measured on December 6, 2026 on one AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 128 GB shared LPDDR5X, Arch
+ROCm `7.2.4`) in the **`balanced` (~100 W) firmware power profile** (`sclk` `2,774` to `2,899 MHz`). Every cell is the
+median of `3` interleaved ABAB repetitions on identical deterministic `code` prompts from `tools/bench_prompts.py`
+(`512` and `17,408` prompt tokens, `256` output tokens, `ctx = 32768`, `FP16` KV cache, cold prefill verified at
+`cached_tokens = 0`).
+
+- **Engines and revisions:** `Crucible v0.42.13` (`cdd0057f`, `CRUCIBLE_PLE_HOST=1`), `Gufo v0.40.0` (`37f2000f`,
+  `-DGUFO_EXTENSIONS=qwen4_35b_a3b`, ROCm `7.2.4`, `--sessions 1 --cache-ram-bytes off`), `llama.cpp` Vulkan
+  (`e339c7d3`, `-DGGML_VULKAN=ON`, Mesa RADV `1:26.2.5-1`, `-ngl 999 -fa on`), and `llama.cpp` ROCm (`e339c7d3`,
+  `-DGGML_HIP=ON -DGPU_TARGETS=gfx1151`, ROCm `7.2.4`, `-ngl 999 -fa on`).
+- **Checkpoints:** Crucible ran `EXL3 4.08 bpw` (`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` + `mtp_fc_hidden_bf16.safetensors`,
+  `28.98 GiB`) and `EXL3 5.05 bpw` (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, `43.01 GiB`). Gufo and `llama.cpp` ran
+  `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_XL` (`85a51187...`, `33.75 GiB`, built-in `blk.40` MTP head).
+- **Acceptance definition:** `accepted_draft_tokens / proposed_draft_tokens` (`%`), alongside `delivered_tokens / verify_forwards`.
+- **Denominator note:** Crucible and `llama.cpp` divide decode speed by `N - 1` (`255`) tokens generated after prefill;
+  Gufo divides `predicted_n` (`256`) by `predicted_ms` (about `0.4%` difference over 256 tokens).
+
+### Greedy (`temperature = 0`, `presence_penalty = 0`, `balanced` profile, median of `3` ABAB reps)
+
+| Engine and pack | Spec / lookup | Short `512` decode (tok/s) | Cold `17K` prefill (tok/s) | `17K` prefill wall (s) | Post-`17K` decode (tok/s) | MTP accept (%) | Delivered / fwd |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Crucible `v0.42.13` `EXL3 4.08+BF16` (default) | `--spec 7 --lookup 7` | 123.1 | **3,663.2** | **4.75** | 118.3 | 73.9% | 2.43 |
+| Crucible `v0.42.13` `EXL3 4.08+BF16` (pure MTP) | `--spec 7 --lookup 0` | **128.3** | 3,657.2 | 4.76 | **118.4** | 75.8% | 2.43 |
+| Crucible `v0.42.13` `EXL3 5.05` (default) | `--spec 7 --lookup 7` | 104.0 | 3,557.0 | 4.89 | 96.7 | 70.5% | 2.38 |
+| Crucible `v0.42.13` `EXL3 5.05` (pure MTP) | `--spec 7 --lookup 0` | 100.6 | 3,569.1 | 4.88 | 96.4 | 75.1% | 2.38 |
+| Gufo `v0.40.0` `UD-Q4_K_XL` (ROCm) | `--speculative mtp` (lookup on) | 107.0 | 3,069.2 | 5.67 | 96.3 | 69.6% | 2.64 |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (Vulkan) | `--spec-type draft-mtp` (depth 3) | 69.9 | 1,001.4 | 17.38 | 63.3 | 50.5% | 2.48 |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (ROCm) | `--spec-type draft-mtp` (depth 3) | 62.8 | 1,067.9 | 16.30 | 59.7 | 55.4% | 2.64 |
+| Crucible `v0.42.13` `EXL3 4.08` (no spec) | `--spec 0 --lookup 0` | 68.3 | 3,673.5 | 4.74 | 65.8 | 0.0% | 1.00 |
+| Crucible `v0.42.13` `EXL3 5.05` (no spec) | `--spec 0 --lookup 0` | 56.4 | 3,635.4 | 4.79 | 55.1 | 0.0% | 1.00 |
+| Gufo `v0.40.0` `UD-Q4_K_XL` (ROCm, no spec) | `--speculative off` | 55.5 | 3,356.4 | 5.19 | 52.9 | 0.0% | 1.00 |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (Vulkan, no spec) | no `--spec-type` | 49.7 | 1,115.4 | 15.61 | 46.6 | 0.0% | 1.00 |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (ROCm, no spec) | no `--spec-type` | 43.4 | 1,111.2 | 15.67 | 39.3 | 0.0% | 1.00 |
+
+### Sampled (`T = 0.7`, `top_p = 0.80`, `top_k = 20`, `min_p = 0.0`, `presence_penalty = 1.5`, `balanced` profile, median of `3` ABAB reps)
+
+All engines ran with the identical Qwen4 non-thinking model-card sampling settings (`seed = 42 + rep`):
+
+| Engine and pack | Spec / lookup | Short `512` decode (tok/s) | Cold `17K` prefill (tok/s) | `17K` prefill wall (s) | Post-`17K` decode (tok/s) | MTP accept (%) | Delivered / fwd |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Crucible `v0.42.13` `EXL3 4.08+BF16` (default) | `--spec 7 --lookup 7` | **114.2** | 3,705.1 | 4.70 | **106.8** | 64.4% | 2.28 |
+| Crucible `v0.42.13` `EXL3 4.08+BF16` (pure MTP) | `--spec 7 --lookup 0` | 113.0 | **3,710.3** | **4.69** | 105.8 | 69.2% | 2.30 |
+| Crucible `v0.42.13` `EXL3 5.05` (default) | `--spec 7 --lookup 7` | 93.4 | 3,600.2 | 4.83 | 85.9 | 62.5% | 2.24 |
+| Crucible `v0.42.13` `EXL3 5.05` (pure MTP) | `--spec 7 --lookup 0` | 94.4 | 3,588.4 | 4.85 | 86.2 | 65.0% | 2.22 |
+| Gufo `v0.40.0` `UD-Q4_K_XL` (ROCm) | `--speculative mtp` (lookup on) | 95.8 | 3,171.2 | 5.49 | 88.7 | 60.8% | 2.56 |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (Vulkan) | `--spec-type draft-mtp` (depth 3) | 65.9 | 1,008.9 | 17.25 | 61.7 | 47.9% | 2.42 |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (ROCm) | `--spec-type draft-mtp` (depth 3) | 59.9 | 1,074.8 | 16.20 | 54.1 | 49.5% | 2.46 |
+
+### Quality and `32K + 256` unified memory across packs
+
+Quality uses the same 18-sequence (`5,132`-row) full-vocabulary BF16-gold evaluation above (`Qwen/Qwen4-35B-A3B`
+`849378c8...`). Runtime memory was measured on the identical `code_32k` (`32,256` prompt + `256` decode) workload at
+`ctx = 32768`, `FP16` KV cache, and default speculation (`GPU` is peak AMD DRM `vram + gtt` delta above idle; host
+memory separates non-reclaimable `/proc/<pid>/smaps` `RssAnon` from kernel-reclaimable clean file pages):
+
+| Pack and engine | On-disk (GiB) | GPU delta (GiB) | Host `RssAnon` (GiB) | Clean file RSS (GiB) | GPU + non-reclaimable host (`+PLE`) (GiB) | BF16-gold mean KL `[95% CI]` | Top-1 |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Crucible `v0.42.13` `EXL3 5.05` | 43.01 | 30.20 | 0.18 | 0.08 (PLE) | **30.46** | **`0.0431 [0.0359, 0.0509]`** | 93.36% |
+| Crucible `FP8` (`v0.42.5`, bit-equal) | 56.03 | 42.68 | 0.19 | ~0.08 (sharded PLE) | **42.87** | `0.0446 [0.0363, 0.0535]` | 93.47% |
+| Gufo `v0.40.0` `UD-Q4_K_XL` (ROCm) | 33.75 | 32.06 | 1.11 | 5.63 (GGUF) | **33.17** (`38.78` incl. GGUF RSS) | `0.0528 [0.0448, 0.0608]` | 92.54% |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (Vulkan) | 33.75 | 24.71 | 11.06 | 0.00 | **35.77** | `0.0528 [0.0448, 0.0608]` | 92.54% |
+| `llama.cpp` `e339c7d3` `UD-Q4_K_XL` (ROCm) | 33.75 | 24.43 | 11.71 | 0.00 | **36.14** | `0.0528 [0.0448, 0.0608]` | 92.54% |
+| Crucible `v0.42.13` `EXL3 4.08+BF16` | 28.98 | 25.45 | 0.18 | 0.08 (PLE) | **25.71** | `0.0707 [0.0592, 0.0823]` | 91.08% |
+
+- **Paired quality ordering (`whole-seq` 18-cluster 95% CI, all `5,132` rows):** `EXL3 5.05` has lower KL than
+  `UD-Q4_K_XL` (`+0.00970`, CI `[+0.00422, +0.01599]`), and `UD-Q4_K_XL` has lower KL than `EXL3 4.08` (`-0.01794`,
+  CI `[-0.02508, -0.01121]`).
+- **Host PLE residency:** With `CRUCIBLE_PLE_HOST=1`, Crucible demand-pages only the touched `ngram_embedding` pages
+  (`0.08 GiB` clean file RSS on `code_32k + 256`), which the Linux kernel can drop under memory pressure. Both
+  `llama.cpp` Vulkan and `llama.cpp` ROCm keep the `10.73 GiB` PLE table in non-reclaimable anonymous host RAM (`11.06`
+  and `11.71 GiB` `RssAnon`).
+- **TensorFold `1.3.10` (`TFQ Pro 4.00 bpw`, `60.81 GiB` disk, BF16-gold KL `0.0568 [0.0482, 0.0655]`, `92.56%` top-1):**
+  The `1.3.10` Linux release (`tensorfold-native`) ships CUDA only, the source (`45aae07b`) has no Qwen4 HIP path, and
+  unmodified `vulkan_tf` refuses `TFQ Pro 4.00` (`error: VulkanTfq6UnsupportedFormat` on `6,576` rate-6 expert tensors).
+  In a separate balanced-profile ratio run (`n = 2` interleaved pairs, `20`-token decode / `2,048`-token prefill, labeled
+  "TensorFold `vulkan_tf`, user-space RADV, locally patched for TFQ rate 6 (not the release, not HIP); balanced profile,
+  ratio only"), patched `vulkan_tf` decoded at `0.060x` of Crucible default spec (`4.6` / `5.0` vs `79.7` / `79.5 tok/s`)
+  and `0.069x` of Crucible `--spec 0` (`69.7` / `69.3 tok/s`), and prefilled `2,048` tokens at `0.0021x` (`7.0` / `6.8`
+  vs `3,337` / `3,346 tok/s`).
+
+Reproduce the `512` and `17,408`-token `code` prompts:
+
+```sh
+python3 tools/bench_prompts.py --workload code --tokens 512 \
+  --checkpoint ~/models/Qwen4-35B-A3B-EXL3-5.05bpw --out-ids /tmp/h2h/code_512.ids
+python3 tools/bench_prompts.py --workload code --tokens 17408 \
+  --checkpoint ~/models/Qwen4-35B-A3B-EXL3-5.05bpw --out-ids /tmp/h2h/code_17k.ids
+CRUCIBLE_PLE_HOST=1 build/engine/crucible-qwen4 gen ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+  --ids-file /tmp/h2h/code_17k.ids --ctx 32768 --prefill 4096 --spec 7 --lookup 7 --n 256 \
+  --temperature 0 --presence-penalty 0
+```
+
 ## Measured results (v0.41.5 to v0.42.0, greedy unless noted)
 
 Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`). All decode speeds below are greedy
