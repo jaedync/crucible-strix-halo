@@ -70,7 +70,7 @@ def test_a_spill_claim_names_its_kernels() -> None:
 def test_the_responses_line_names_the_strict_default() -> None:
     # server/responses_strict.py: a Responses function tool without strict gets the strict grammar when its schema
     # allows it; Chat Completions keep no grammar for it, so the tokens can differ from the equal chat request.
-    assert (ROOT / "server/responses_strict.py").is_file()
+    assert (ROOT / "rust/crucible-server/src/responses_strict.rs").is_file()
     text = _flat(_section())
     assert "same prompt and tokens" not in text
     assert "a function tool without `strict` (or with `null`) gets the strict call grammar" in text

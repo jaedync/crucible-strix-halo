@@ -11,7 +11,7 @@ reason = "Synthetic placeholder path in a redaction unit test"
 
 [[allow]]
 rule = "home-path"
-globs = ["tests/batched_serve_settings_test.cpp", "server/tests/test_state_disk.py"]
+globs = ["tests/batched_serve_settings_test.cpp"]
 match = '/home/(?:u|SECRET)/?'
 reason = "Synthetic placeholder home path in state-disk unit tests"
 
@@ -29,28 +29,16 @@ reason = "Python attribute holding symbols with local linkage, not an mDNS hostn
 
 [[allow]]
 rule = "private-ipv4"
-globs = ["server/api_key.py", "tools/crucible_cli/keyfile.py"]
+globs = ["tools/crucible_cli/keyfile.py"]
 match = '(?:10\.0\.0\.0|172\.16\.0\.0|192\.168\.0\.0)'
 line = '10\.0\.0\.0/8.*172\.16\.0\.0/12.*192\.168\.0\.0/16'
 reason = "RFC 1918 CIDR definitions for the server private-network API key policy"
 
 [[allow]]
 rule = "private-ipv4"
-globs = ["server/api_key.py", "docs/REMOTE_ACCESS.md"]
+globs = ["docs/REMOTE_ACCESS.md"]
 match = '192\.168\.1\.2'
 reason = "Generic RFC 1918 documentation example address for LAN bind help"
-
-[[allow]]
-rule = "private-ipv4"
-globs = ["server/tests/test_docker_hosts.py"]
-match = '192\.168\.1\.20'
-reason = "Generic RFC 1918 test address in Host-header guard tests"
-
-[[allow]]
-rule = "private-ipv4"
-globs = ["tests/test_soft_api_key.py"]
-match = '(?:10\.0\.0\.1|10\.255\.255\.254|172\.16\.0\.1|172\.31\.255\.254|192\.168\.1\.2)'
-reason = "Generic RFC 1918 boundary test vectors for private-network key checks"
 
 [[allow]]
 rule = "private-ipv4"
@@ -60,27 +48,9 @@ reason = "Generic RFC 1918 test address in stop-probe unit test"
 
 [[allow]]
 rule = "private-ipv6"
-globs = ["tests/test_soft_api_key.py"]
-match = '(?:fc00::1|fdff::1|fd00::1)'
-reason = "Generic RFC 4193 IPv6 ULA boundary test vectors for private-network key checks"
-
-[[allow]]
-rule = "private-ipv6"
 globs = ["tests/test_stop_probe_key.py"]
 match = 'fd00::1'
 reason = "Generic RFC 4193 IPv6 ULA test address in stop-probe unit test"
-
-[[allow]]
-rule = "email-address"
-globs = ["server/tests/test_structured_format_exact.py"]
-match = 'a@(?:b\.co|-b\.org)'
-reason = "Synthetic JSON Schema format validation test vectors"
-
-[[allow]]
-rule = "mdns-name"
-globs = ["rust/crucible-chat/parity/build_corpus.py", "rust/crucible-chat/parity/record_plugin.py"]
-match = '(?:rec\.LOCAL|threading\.local)'
-reason = "Python thread-local attribute and constructor, not an mDNS hostname"
 
 [[allow]]
 rule = "private-ipv4"

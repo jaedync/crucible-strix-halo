@@ -40,8 +40,7 @@ What the one command checks for steps 1 and 2:
 
 - The installer checks the tools (`git`, `curl`, `python3`, `gzip`, `sha256sum`) and the libraries of the engine.
   It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
-- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, Python 3.12 or
-  newer, the ROCm version (10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
+- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
   render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
   (`mem_info_gtt_total` is 130 GB or more, the check of step 2). They also cover free GPU memory, disk space, the state
   folder and the port.

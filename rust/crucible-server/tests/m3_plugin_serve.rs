@@ -145,7 +145,7 @@ fn http_req(port: u16, raw: &str) -> (u16, String) {
 fn plugin_serve_line_link_serves_http_completions_and_health() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fake_so = find_fake_plugin_so();
-    let script = repo_root().join("server/tests/fake_batch_engine.py");
+    let script = repo_root().join("tests/fake_batch_engine.py");
     let py = std::env::var("CRUCIBLE_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
     let saved = std::env::var("FAKE_SERVE_COMMAND").ok();
     std::env::set_var("FAKE_SERVE_COMMAND", format!("{py} {}", script.display()));

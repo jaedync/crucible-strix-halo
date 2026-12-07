@@ -1,11 +1,12 @@
 # Inputs that reach Crucible tests without a direct Python import edge.
 # Any PR touching one of these paths runs the full CI suite (never narrowed).
 
-# Build files, version constants, and C++/HIP sources
+# Build files, version constants, Rust workspace, and C++/HIP sources
 /Makefile
 /CMakeLists.txt
 /VERSION
 /engine/**
+/rust/**
 /third_party/**
 /bench/**
 /ref/**
@@ -29,8 +30,6 @@
 /docs/**
 /README.md
 /tests/data/**
+/tests/fixtures/**
 /tests/*fakes*.py
-/server/__main__.py
-/server/tests/fake_*.py
-/server/tests/sdk_fixture.py
-/server/tests/*.mjs
+/tests/fake_*.py

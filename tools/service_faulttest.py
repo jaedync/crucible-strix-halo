@@ -1092,9 +1092,9 @@ def prepare_fake(cfg):
     data["added_tokens"] = [dict(id=i, content=c, single_word=False, lstrip=False, rstrip=False, normalized=False, special=True)
                             for c, i in special.items()]
     path.write_text(json.dumps(data))
-    template = (cfg.repo / "server/tests/fixtures/qwen_chat_template.jinja").read_text()
+    template = (cfg.repo / "tests/fixtures/qwen_chat_template.jinja").read_text()
     (cfg.ckpt / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
-    wrapper = f'#!/bin/sh\nexec "{cfg.python}" "{cfg.repo}/server/tests/fake_batch_engine.py" "$@"\n'
+    wrapper = f'#!/bin/sh\nexec "{cfg.python}" "{cfg.repo}/tests/fake_batch_engine.py" "$@"\n'
     cfg.engine.parent.mkdir(parents=True, exist_ok=True)
     cfg.engine.write_text(wrapper)
     cfg.engine.chmod(0o755)

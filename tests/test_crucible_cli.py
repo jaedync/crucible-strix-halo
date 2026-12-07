@@ -374,7 +374,7 @@ class SetupTest(Base):
         self.assertEqual(cfg["pack"], "4.05")
         serve = (self.repo / ".crucible/serve.sh").read_text()
         self.assertIn("CRUCIBLE_PLE_HOST=1", serve)
-        self.assertIn("-m server", serve)
+        self.assertIn("build/crucible serve", serve)
         self.assertTrue(os.access(self.repo / ".crucible/serve.sh", os.X_OK))
 
     def test_venv_installs_the_requirements_and_the_download_client(self):
@@ -869,7 +869,7 @@ class PackTest(unittest.TestCase):
         env, argv = launch.server_command(settings_mod.Settings(
             repo=Path("/r"), pack="4.05", models_dir=Path("/m"), state_dir=Path("/h/s")), "py")
         self.assertEqual(env, dict(measured.ENV))   # the pinned words are in tests/test_service_config.py
-        self.assertEqual(argv[:3], ["py", "-m", "server"])
+        self.assertEqual(argv[:2], ["/r/build/crucible", "serve"])
 
 
 class YarnStateDirTest(Base):

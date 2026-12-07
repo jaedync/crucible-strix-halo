@@ -109,7 +109,8 @@ class Runner:
             words = Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0")
         except (OSError, ValueError):
             return False
-        return b"-m" in words and b"server" in words
+        is_unified = len(words) >= 2 and os.path.basename(words[0]) == b"crucible" and words[1] == b"serve"
+        return is_unified or (b"-m" in words and b"server" in words)
 
     def terminate(self, pid, wait_s=180):
         """SIGTERM to the server PID, then wait until the server and its children (the engine) have exited (REPORT C an earlier change:

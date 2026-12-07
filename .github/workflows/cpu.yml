@@ -26,7 +26,6 @@ jobs:
       affected_tests: ${{ steps.select.outputs.affected_tests }}
       cpp_matrix: ${{ steps.plan.outputs.cpp_matrix }}
       tests_matrix: ${{ steps.plan.outputs.tests_matrix }}
-      server_matrix: ${{ steps.plan.outputs.server_matrix }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -55,10 +54,9 @@ jobs:
         with:
           path: |
             .ci/timings-tests.json
-            .ci/timings-server.json
-          key: ci-timings-v1-${{ github.sha }}
+          key: ci-timings-v2-${{ github.sha }}
           restore-keys: |
-            ci-timings-v1-
+            ci-timings-v2-
       - id: select
         env:
           EVENT: ${{ github.event_name }}
@@ -94,11 +92,6 @@ jobs:
           test -s tests-files.txt
           tests_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-tests.json --files tests-files.txt --count 3 --matrix)
           echo "tests_matrix=$tests_matrix" >> "$GITHUB_OUTPUT"
-
-          .venv-ci/bin/python -m pytest --collect-only -q server/tests | awk -F:: '/^server\/tests\//{print $1}' | sort -u > server-files.txt
-          test -s server-files.txt
-          server_matrix=$(node .ci/ci.mjs shards --timings .ci/timings-server.json --files server-files.txt --count 2 --matrix)
-          echo "server_matrix=$server_matrix" >> "$GITHUB_OUTPUT"
 
   cpp-constraint:
     needs: plan
@@ -200,6 +193,35 @@ jobs:
           fi
           ccache -s
 
+  rust:
+    needs: plan
+    if: needs.plan.outputs.mode != 'affected'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run Rust clippy, tests, and ASan/UBSan suite
+        run: |
+          rustup component add clippy || true
+          cargo fetch --manifest-path rust/Cargo.toml
+          cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --workspace
+          bash rust/test_sanitized.sh
+
   pytest-tests:
     needs: [plan, cpp-constraint]
     if: needs.plan.outputs.mode != 'affected'
@@ -247,52 +269,6 @@ jobs:
         with:
           name: report-tests-${{ matrix.shard }}
           path: report-tests-${{ matrix.shard }}.xml
-          retention-days: 1
-
-  pytest-server:
-    needs: [plan, cpp-constraint]
-    if: needs.plan.outputs.mode != 'affected'
-    name: server ${{ matrix.shard }}/${{ matrix.of }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.server_matrix) }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-      - name: Cache Python CPU venv
-        id: venv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv-ci
-          key: venv-cpu-v1-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements-cpu.txt') }}
-      - name: Install CPU dependencies
-        if: steps.venv.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv-ci
-          .venv-ci/bin/python -m pip install --upgrade pip
-          .venv-ci/bin/python -m pip install -r requirements-cpu.txt
-      - name: Download constraint helper binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: constraint-bins
-          path: build/tests
-      - name: Run server/tests/ shard ${{ matrix.shard }}/${{ matrix.of }}
-        env:
-          SHARD_FILES: ${{ toJSON(matrix.files) }}
-          SHARD_ID: ${{ matrix.shard }}
-        run: |
-          chmod +x build/tests/constraint_text_check build/tests/constraint_property_test
-          mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
-          .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-server-${SHARD_ID}.xml" "${files[@]}"
-      - if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: report-server-${{ matrix.shard }}
-          path: report-server-${{ matrix.shard }}.xml
           retention-days: 1
 
   misc-and-reference:
@@ -359,7 +335,7 @@ jobs:
 
   timings:
     if: github.ref == 'refs/heads/main'
-    needs: [pytest-tests, pytest-server]
+    needs: [pytest-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -371,23 +347,17 @@ jobs:
         with:
           pattern: report-tests-*
           path: reports/tests
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: report-server-*
-          path: reports/server
       - name: Record per-file timings
         run: |
           node .ci/ci.mjs timings reports/tests/*/report-tests-*.xml --out .ci/timings-tests.json
-          node .ci/ci.mjs timings reports/server/*/report-server-*.xml --out .ci/timings-server.json
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .ci/timings-tests.json
-            .ci/timings-server.json
-          key: ci-timings-v1-${{ github.sha }}
+          key: ci-timings-v2-${{ github.sha }}
 
   tests-ok:
-    needs: [plan, cpp-constraint, cpp, pytest-tests, pytest-server, misc-and-reference, affected]
+    needs: [plan, cpp-constraint, cpp, rust, pytest-tests, misc-and-reference, affected]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -398,8 +368,8 @@ jobs:
           PLAN: ${{ needs.plan.result }}
           CPP_CONSTRAINT: ${{ needs.cpp-constraint.result }}
           CPP: ${{ needs.cpp.result }}
+          RUST: ${{ needs.rust.result }}
           TESTS: ${{ needs.pytest-tests.result }}
-          SERVER: ${{ needs.pytest-server.result }}
           MISC: ${{ needs.misc-and-reference.result }}
           AFFECTED: ${{ needs.affected.result }}
         run: |
@@ -409,8 +379,8 @@ jobs:
           else
             test "$CPP_CONSTRAINT" = success
             test "$CPP" = success
+            test "$RUST" = success
             test "$TESTS" = success
-            test "$SERVER" = success
             test "$MISC" = success
           fi
 

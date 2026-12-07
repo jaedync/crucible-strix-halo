@@ -937,14 +937,14 @@ class SetupRestartTest(Base):
         self.assertIn("start", host.runner.verbs())
 
     def test_the_refusal_text_names_the_command_and_the_restart(self):
-        from server import hosts
-        self.assertIn("./crucible setup --allowed-host NAME", hosts.REFUSED)
-        self.assertIn("restarts the server", hosts.REFUSED)
+        hosts_rs = (ROOT / "rust/crucible-server/src/hosts.rs").read_text()
+        self.assertIn("./crucible setup --allowed-host NAME", hosts_rs)
+        self.assertIn("restarts the server", hosts_rs)
 
     def test_the_refusal_text_names_a_server_from_start_and_a_server_made_by_hand(self):
-        from server import hosts
-        self.assertIn("./crucible start", hosts.REFUSED)
-        self.assertIn("python -m server", hosts.REFUSED)
+        hosts_rs = (ROOT / "rust/crucible-server/src/hosts.rs").read_text()
+        self.assertIn("./crucible start", hosts_rs)
+        self.assertIn("--allowed-host", hosts_rs)
 
 
 class SetupRestartPendingTest(Base):

@@ -14,3 +14,4 @@ scratch/
 /tools/rival/q2/tokenizer.json
 /.crucible/
 dist/
+rust/target/

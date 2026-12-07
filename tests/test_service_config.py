@@ -99,29 +99,25 @@ class DockerRunMatchesServiceTest(unittest.TestCase):
 
 class ConversationCacheNoticeTest(unittest.TestCase):
     def test_off_cache_gets_one_line_that_names_the_flag_and_the_service_value(self):
-        from server.__main__ import conversation_cache_notice
-        line = conversation_cache_notice(0)
-        self.assertIsNotNone(line)
-        self.assertNotIn("\n", line)
-        self.assertIn("--conversation-cache-mib", line)
-        self.assertIn(measured.SERVER_FLAGS["--conversation-cache-mib"], line)
-        self.assertIn(measured.SERVER_FLAGS["--host-reserve-mib"], line)
-
-    def test_a_set_cache_gets_no_line(self):
-        from server.__main__ import conversation_cache_notice
-        self.assertIsNone(conversation_cache_notice(9700))
+        run_rs = (ROOT / "rust/crucible-server/src/cli/run.rs").read_text()
+        self.assertIn("pub fn conversation_cache_notice(", run_rs)
+        self.assertIn("--conversation-cache-mib {CONVERSATION_CACHE_MIB_DEFAULT}", run_rs)
+        self.assertIn("--host-reserve-mib", run_rs)
+        self.assertIn("{HOST_RESERVE_MIB_DEFAULT}", run_rs)
 
 
 class RawServerDefaultsTest(unittest.TestCase):
-    """python3 -m server with no flags starts with the context and cache of ./crucible start. server/
-    keeps its own constants (a server copy may run without tools/); this test keeps the two in step."""
+    """crucible serve with no flags starts with the context and cache of ./crucible start."""
 
     def test_the_server_defaults_are_the_measured_values(self):
-        import server.__main__ as startup
-        self.assertEqual(str(startup.CTX_DEFAULT), measured.SERVER_FLAGS["--ctx"])
-        self.assertEqual(startup.CTX_DEFAULT, measured.PLAIN_CTX)  # the highest context without YaRN
-        self.assertEqual(str(startup.CONVERSATION_CACHE_MIB_DEFAULT), measured.SERVER_FLAGS["--conversation-cache-mib"])
-        self.assertEqual(str(startup.HOST_RESERVE_MIB_DEFAULT), measured.SERVER_FLAGS["--host-reserve-mib"])
+        run_rs = (ROOT / "rust/crucible-server/src/cli/run.rs").read_text()
+        ctx = int(re.search(r"pub const CTX_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
+        cache = int(re.search(r"pub const CONVERSATION_CACHE_MIB_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
+        reserve = int(re.search(r"pub const HOST_RESERVE_MIB_DEFAULT:\s*i64\s*=\s*(\d+);", run_rs)[1])
+        self.assertEqual(str(ctx), measured.SERVER_FLAGS["--ctx"])
+        self.assertEqual(ctx, measured.PLAIN_CTX)  # the highest context without YaRN
+        self.assertEqual(str(cache), measured.SERVER_FLAGS["--conversation-cache-mib"])
+        self.assertEqual(str(reserve), measured.SERVER_FLAGS["--host-reserve-mib"])
 
     def test_the_service_still_passes_every_value(self):
         for pack in packs.PACKS:
@@ -156,12 +152,12 @@ class Row7ReleaseStartTest(unittest.TestCase):
             self.assertEqual(env.get(key), value, key)
 
     def test_the_server_passes_them_to_the_engine(self):
-        from server.backend import engine_environment
-        env, _ = service_command("4.05")
-        kept, removed = engine_environment(launch.process_env({"PATH": "/bin"}, env))
-        for key, value in ROW7_ENV.items():
-            self.assertEqual(kept.get(key), value, key)
-            self.assertNotIn(key, removed)
+        backend_rs = (ROOT / "rust/crucible-server/src/sched/backend.rs").read_text()
+        keep_match = re.search(r"pub const ENGINE_KEEP_SWITCHES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];", backend_rs, re.S)
+        self.assertIsNotNone(keep_match)
+        kept = set(re.findall(r'"(CRUCIBLE_[A-Z0-9_]+)"', keep_match.group(1)))
+        for key in ROW7_ENV:
+            self.assertIn(key, kept)
 
     def test_the_engine_defaults_stay_off(self):
         text = (ROOT / "engine/switches.h").read_text()
@@ -207,9 +203,10 @@ class UserEnvWinsTest(unittest.TestCase):
         self.assertNotIn("CRUCIBLE_MTP_SIDECAR", launch.process_env({"CRUCIBLE_MTP_SIDECAR": "/x"}, {"CRUCIBLE_MTP_SIDECAR": None}))
 
     def run_script(self, user):
-        """Run serve.sh with a stand-in for the python program that prints the CRUCIBLE_ environment, and return it."""
+        """Run serve.sh with a stand-in for the crucible binary that prints the CRUCIBLE_ environment, and return it."""
         with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp) / "py"
+            fake = Path(tmp) / "build" / "crucible"
+            fake.parent.mkdir(parents=True)
             fake.write_text("#!/bin/sh\nenv | grep '^CRUCIBLE_' | sort\n")
             fake.chmod(0o755)
             s = self.settings()

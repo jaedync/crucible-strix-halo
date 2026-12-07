@@ -1,6 +1,6 @@
 """The taint rule of the leak guard (WP part 1): a file made from capture data carries the canary.
 
-A derived file is tainted when any input is tainted. The canary comes from server/leak_canary.py.
+A derived file is tainted when any input is tainted. The canary comes from tools/leak_canary.py.
 
   list shard   the first line is `#<CANARY>`. It has no space, so mtp_dump skips it (it skips a line without a space).
   ids file     the same first line. read_ids() skips a line that starts with `#`.
@@ -17,7 +17,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-from server.leak_canary import CANARY, CANARY_BYTES, refuse_inside_git_tree, shield_folder  # noqa: E402,F401
+from tools.leak_canary import CANARY, CANARY_BYTES, refuse_inside_git_tree, shield_folder  # noqa: E402,F401
 
 HEADER = "#" + CANARY
 PUBLIC_HEADER = "#CRUCIBLE-PUBLIC-SOURCE-v1"   # first word of the first line of a list made from public text only (prep.py)

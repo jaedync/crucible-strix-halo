@@ -21,7 +21,7 @@ class RuntimeReadmeClaimsTest(unittest.TestCase):
         self.assertNotIn("Batching, cache state, load and speculation do not change it", arch)
         self.assertNotIn("is bitwise the state that a fresh prefill makes", arch)
         self.assertNotIn("A request's output depends only on the request. The server passes", arch)
-        server = " ".join((ROOT / "server/README.md").read_text().split())
+        server = " ".join((ROOT / "docs/SERVER.md").read_text().split())
         self.assertNotIn("A request's output depends only on the request. The serial backend", server)
         self.assertIn("depends only on the request, except with session replay", server)
 

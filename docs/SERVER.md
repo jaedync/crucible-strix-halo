@@ -5,26 +5,23 @@ It supports text chat and text completions with greedy or exact sampled decoding
 It binds to `127.0.0.1` by default, on port 8790 unless `--port` selects another port.
 `--host ADDRESS` selects another bind address (see [Bind address](#bind-address)).
 It needs no key on loopback or private LAN addresses. A public address needs an API key (see [API key](#api-key)).
-It has no TLS: use a reverse proxy for other machines (see [Remote access](../docs/REMOTE_ACCESS.md)).
+It has no TLS: use a reverse proxy for other machines (see [Remote access](REMOTE_ACCESS.md)).
 It is not a persistent service.
 
 ## Agent clients
 
-See [OpenAI and Pi connections](../docs/OPENAI_CLIENTS.md) for client settings and CPU compatibility checks.
+See [OpenAI and Pi connections](OPENAI_CLIENTS.md) for client settings and CPU compatibility checks.
 Use Chat Completions with text input, streamed usage, and validated function calls, or the Responses API
 (`POST /v1/responses`) or the Anthropic Messages API
 (`POST /v1/messages`) on the same chat code.
 
 ## Run a local server
 
-Follow the [build guide](../docs/BUILD.md) to install Python dependencies.
-Run these commands from the repository root.
-Use a complete checkpoint from the [download guide](../README.md#download-a-model).
+Build the unified Rust `crucible` binary and per-family engine plugins (zero Python required at runtime; see the [build guide](BUILD.md)).
+Use a complete checkpoint from the [install guide](../README.md#install).
 
 ```bash
-make
-CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5"
-python -m server "$CKPT" --engine build/engine/crucible --ctx 32768
+crucible serve "$CKPT" --ctx 32768
 ```
 
 Without `--ctx`, the server uses 262144 tokens, the highest context without YaRN.
@@ -133,7 +130,7 @@ export CRUCIBLE_ALLOWED_HOSTS='127.0.0.1,localhost,[::1],myserver'
 - Private addresses need no key: loopback (`127.0.0.0/8`, `::1`), RFC1918, link-local (`169.254/16`, `fe80::/10`) and ULA (`fc00::/7`).
 - Public addresses need `--api-key-file`. Wildcards (`0.0.0.0`, `::`), mapped IPv6 and reserved addresses also need it.
   Without the flag, these binds exit with code 2 before the model loads.
-  The one exception is the Docker image: there `0.0.0.0` and `::` start with no key (see [Docker](../docs/DOCKER.md)).
+  The one exception is the Docker image: there `0.0.0.0` and `::` start with no key (see [Docker](DOCKER.md)).
 - An address that is not loopback prints one `WARNING` line at start. With a key, the key is then the only protection.
   In the Docker image with no key, the line says that a published port on all addresses is an open server.
 - Without a key, strict Host mode stays on. It accepts loopback names and the bind address by default.
@@ -262,7 +259,7 @@ The server protects itself against a bad client:
   Null is the default value. A value outside the range gets HTTP 400 that names the field.
   A request with the default values gives the same tokens as a request without the fields.
   On Flash-Next, with speculation on, a penalized request gives the same tokens as with `spec` 0. For Qwen4, see
-  [docs/QWEN4.md](../docs/QWEN4.md#batch-exactness). Logprobs stay the raw model values.
+  [docs/QWEN4.md](QWEN4.md#batch-exactness). Logprobs stay the raw model values.
 - `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
   all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
   With thinking on, the server keeps room for the answer (see below). A thinking request with a `max_tokens` below 1280
@@ -468,9 +465,9 @@ The serial worker (`--serial`) finishes a disconnected request internally before
 This keeps the engine protocol synchronized.
 Without `--conversation-cache-mib`, each request resets the sequence state and the server keeps no conversation state.
 With it, the server keeps prompt snapshots in host memory, and session replay is on by default
-([session replay](../docs/SESSION_REPLAY.md)). A restart clears the cache.
+([session replay](SESSION_REPLAY.md)). A restart clears the cache.
 With `--state-dir`, states also go to the disk and stay over a restart
-([conversation cache](../docs/CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
+([conversation cache](CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
 
 ### Server defaults
 
@@ -538,7 +535,7 @@ the same tokens each time. Sampled output changes with the `seed` field. On Qwen
 server runs matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default speculation) on FP8, `4.08`, and
 `5.05`, and seeded sampled requests with default speculation matched at 4 vs 1 sessions on FP8 and `4.08` (32 of 32);
 for the `CRUCIBLE_SPEC_SPAN=13` EXL3 known limit and full details, see
-[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
+[docs/QWEN4.md](QWEN4.md#batch-exactness).
 
 ## Image input
 
@@ -702,7 +699,7 @@ Sampling uses a keyed draw: each draw depends only on the seed, the absolute tok
 Repeated identical requests with an explicit seed return identical token IDs.
 On Flash-Next, serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
 (`engine/runtime/sampling.h`, keyed sampling law). For Qwen4 batch and speculation limits, see
-[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
+[docs/QWEN4.md](QWEN4.md#batch-exactness).
 
 The CLI also supports optional draft policies and the same sampling parameters.
 Use `--temperature`, `--top-k`, `--top-p`, `--min-p`, and `--seed`.
@@ -745,7 +742,7 @@ It records readiness, time to first token, and decode speed under `results/`.
   `BatchedEngineBackend` talk to the engine's JSON-line protocol
   (`engine/serve/serve_protocol.h`, `engine/serve/batched_serve_protocol.h`).
 - **Invariants:** binds to `127.0.0.1` unless `--host` says otherwise. A request's output depends only
-  on the request, except with session replay ([session replay](../docs/SESSION_REPLAY.md)). The serial backend is
+  on the request, except with session replay ([session replay](SESSION_REPLAY.md)). The serial backend is
   behind `--serial`.
 - **Allowed dependencies:** `requirements-cpu.txt` and the engine binary.
   Model metadata comes from the engine's `ready` event, not from new

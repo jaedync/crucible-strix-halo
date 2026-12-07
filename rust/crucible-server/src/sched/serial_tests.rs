@@ -1,4 +1,4 @@
-//! Integration tests of the serial EngineBackend on the Python fake engine (server/tests/fake_engine.py): the cases
+//! Integration tests of the serial EngineBackend on the Python fake engine (tests/fake_engine.py): the cases
 //! of server/tests/test_backend.py and the serial cases of test_backend_paths.py. Each test names its Python test.
 use super::backend::{os_environ, EngineConfig, Shared, SubmitOptions};
 use super::error::SchedError;
@@ -24,7 +24,7 @@ fn serial_options(context: i64, env: &[(&str, &str)]) -> SerialOptions {
     for (k, val) in env {
         environ.insert(k.to_string(), val.to_string());
     }
-    let fake = repo().join("server/tests/fake_engine.py");
+    let fake = repo().join("tests/fake_engine.py");
     SerialOptions {
         context,
         environ: Some(environ),
@@ -236,7 +236,7 @@ fn test_bad_serial_handshake_stops_the_child() {
     for mode in ["wrong-context", "invalid-json", "oversized", "exit"] {
         let scratch = Scratch::new();
         let pid_file = scratch.file("pid");
-        let fake = repo().join("server/tests/fake_engine.py").to_string_lossy().to_string();
+        let fake = repo().join("tests/fake_engine.py").to_string_lossy().to_string();
         let mut options = serial_options(32, &[("FAKE_ENGINE_MODE", mode)]);
         // The child writes its pid, then becomes the fake engine (exec keeps the pid).
         let script = format!("import os, sys\nopen({pid_file:?}, 'w').write(str(os.getpid()))\nos.execv(sys.executable, [sys.executable, {fake:?}])");

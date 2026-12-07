@@ -62,8 +62,8 @@ class StopWaitsForTheEngineTest(unittest.TestCase):
         stop yet", or systemd kills the server, while the engine still saves its states."""
         import inspect
         import re
-        sys.path.insert(0, str(ROOT))
-        from server.batch_backend import STATE_FLUSH_SECONDS
+        batch_rs = (ROOT / "rust/crucible-server/src/sched/batch.rs").read_text()
+        STATE_FLUSH_SECONDS = float(re.search(r"pub const STATE_FLUSH_SECONDS:\s*f64\s*=\s*([0-9.]+);", batch_rs)[1])
         wait = inspect.signature(runner.Runner.terminate).parameters["wait_s"].default
         unit = (ROOT / "deploy/user-systemd/crucible-server.service").read_text()
         stop_unit = float(re.search(r"^TimeoutStopSec=(\d+)s?$", unit, re.M)[1])

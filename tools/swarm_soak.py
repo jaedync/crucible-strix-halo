@@ -48,15 +48,9 @@ SWARM_SERVER_ARGS = (
 )
 LEASE_LEAK_RE = re.compile(r"(_kept|lease mismatch|slot multiset|fatal engine)", re.I)
 
-LAUNCH_SERVER = """import sys, http.server
-tree, port = sys.argv[1], int(sys.argv[2]); sys.path.insert(0, tree)
-import server.__main__ as entry
-class Bound(http.server.ThreadingHTTPServer):
-    def __init__(self, address, handler): super().__init__(("127.0.0.1", port), handler)
-entry.ThreadingHTTPServer = Bound
-sys.argv = ["server"] + sys.argv[3:]
-raise SystemExit(entry.main())
-"""
+def _crucible_bin(tree: Path) -> str:
+    binary = Path(tree) / "build" / "crucible"
+    return str(binary) if binary.is_file() else "crucible"
 
 
 @dataclass(frozen=True)
@@ -110,8 +104,8 @@ class _ServerManager:
     def start(self, stop_ev=None):
         self.stopped_for_shutdown = False
         self.log_handle = open(self.log_path, "a", encoding="utf-8")
-        cmd = [self.cfg.python, "-c", LAUNCH_SERVER, str(self.cfg.tree), str(self.cfg.port),
-               str(self.cfg.checkpoint), "--engine", str(self.cfg.engine)] + shlex.split(self.cfg.server_args)
+        cmd = [_crucible_bin(self.cfg.tree), "serve", str(self.cfg.checkpoint), "--host", "127.0.0.1",
+               "--port", str(self.cfg.port), "--engine", str(self.cfg.engine)] + shlex.split(self.cfg.server_args)
         proc = subprocess.Popen(cmd, cwd=self.cfg.tree, stdout=self.log_handle, stderr=subprocess.STDOUT,
                                 start_new_session=True)
         self.process = proc

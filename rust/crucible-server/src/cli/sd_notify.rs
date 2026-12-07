@@ -475,7 +475,9 @@ impl Watchdog {
         *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
-    /// stop: set the flag, then wait at most 5 s for the thread (thread.join(timeout=5)).
+    /// stop: set the flag, then wait at most STOP_JOIN_SECONDS for the thread.
+    pub const STOP_JOIN_SECONDS: u64 = 5;
+
     pub fn stop(&self) {
         let (lock, cv) = &*self.stop;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -488,7 +490,7 @@ impl Watchdog {
             let (lock, cv) = &*self.done;
             let done = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (done, _) = cv
-                .wait_timeout_while(done, std::time::Duration::from_secs(5), |d| !*d)
+                .wait_timeout_while(done, std::time::Duration::from_secs(Self::STOP_JOIN_SECONDS), |d| !*d)
                 .unwrap_or_else(|e| e.into_inner());
             if *done {
                 // The loop has ended: the join returns at once.

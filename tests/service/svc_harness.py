@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-FAKE = REPO / "server/tests/fake_batch_engine.py"
+FAKE = REPO / "tests/fake_batch_engine.py"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "systemd/user"
 
 # The unit of the design (s1) with the placeholders the generator fills; used only when service.py is absent.
@@ -102,7 +102,8 @@ class Unit:
         engine = tmp_path / "engine.sh"
         engine.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
         engine.chmod(0o755)
-        args = [sys.executable, "-m", "server", str(self.checkpoint), "--engine", str(engine), "--ctx", str(ctx),
+        crucible = REPO / "build" / "crucible"
+        args = [str(crucible), "serve", str(self.checkpoint), "--engine", str(engine), "--ctx", str(ctx),
                 "--streams", str(streams), "--port", str(self.port), "--systemd", "--no-update-check", "--lookup", "0"]
         if state:
             args += ["--conversation-cache-mib", "64", "--state-dir", str(self.state_dir)]

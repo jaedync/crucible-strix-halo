@@ -1,11 +1,9 @@
 //! Programmatic vision test fixtures (no binary blobs committed in source).
 //!
 //! - `png_rgb()` builds a valid 13x9 RGB PNG in pure Rust (uncompressed zlib stored block) for standalone unit tests.
-//! - `pillow_corpus()` invokes `server/tests/rust_parity/vision_fixtures.py --json` once to check all 17 Pillow
-//!   image formats (PNG RGB/RGBA/P+tRNS/L/1/I16, JPEG/progressive/gray/CMYK, WebP lossy/lossless+alpha, GIF, BMP).
+//! - `pillow_corpus()` loads the frozen 17-format Pillow reference corpus (`pillow_corpus.json`) covering
+//!   PNG RGB/RGBA/P+tRNS/L/1/I16, JPEG/progressive/gray/CMYK, WebP lossy/lossless+alpha, GIF, and BMP.
 use crucible_chat::Value;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::OnceLock;
 
 pub struct PillowFixture {
@@ -92,31 +90,11 @@ pub fn truncated_jpeg() -> Vec<u8> {
     vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01]
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
-}
-
 pub fn pillow_corpus() -> &'static PillowCorpus {
     static CORPUS: OnceLock<PillowCorpus> = OnceLock::new();
     CORPUS.get_or_init(|| {
-        let root = repo_root();
-        let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
-        let output = Command::new(&python)
-            .args(["-m", "server.tests.rust_parity.vision_fixtures", "--json"])
-            .current_dir(&root)
-            .env("PYTHONPATH", &root)
-            .env_remove("LD_PRELOAD")
-            .env_remove("ASAN_OPTIONS")
-            .env_remove("UBSAN_OPTIONS")
-            .output()
-            .unwrap_or_else(|e| panic!("cannot run {python} vision_fixtures: {e}"));
-        assert!(
-            output.status.success(),
-            "vision_fixtures.py --json failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let parsed = crucible_chat::pyjson::loads(&String::from_utf8(output.stdout).expect("utf8"))
-            .expect("valid json from vision_fixtures.py");
+        let parsed = crucible_chat::pyjson::loads(include_str!("pillow_corpus.json"))
+            .expect("valid json in pillow_corpus.json");
         let hy4_digest = parsed.get("hy4_digest").and_then(Value::as_str).expect("hy4_digest").to_string();
         let files = parsed
             .get("files")
