@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 298] = [
+pub const KNOWN: [&str; 305] = [
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
     "CRUCIBLE_PACKED_ROWS must be 8 to 16",
     "CRUCIBLE_ROPE_MODE=yarn:F or auto:F keeps states out of the disk tier: remove --state-dir",
@@ -130,6 +130,7 @@ pub const KNOWN: [&str; 298] = [
     "duplicate batch command field",
     "duplicate batch option",
     "duplicate constraint field",
+    "duplicate output_sampling field",
     "duplicate serve option",
     "each batch prompt and output must fit --ctx",
     "empty logits or mismatched token mapping",
@@ -150,6 +151,8 @@ pub const KNOWN: [&str; 298] = [
     "image path must be absolute and at most 4096 bytes",
     "image sides must be multiples of 32 within 4194304 pixels",
     "images must be ordered, disjoint, and inside the prompt",
+    "in_thinking must be 0 or 1",
+    "in_thinking with output_sampling requires think_end_id",
     "interleaved prefill cannot decode its own request",
     "interleaved prefill needs a layer interval and a sink",
     "interleaved prefill requires its request ID, other unique decoders, and every",
@@ -185,6 +188,7 @@ pub const KNOWN: [&str; 298] = [
     "not enough device memory for the MTP cache at start; reduce --streams or --ctx, or stop other programs that use memory",
     "not enough device memory for the MTP cache; reduce the context, or use --spec 0 in gen",
     "open requires a positive request ID and an explicit spec request",
+    "output_sampling_unsupported: phase-dependent sampling needs the batch worker",
     "packed verify rows must be 8 to 16",
     "penalized request without a penalty history",
     "penalty history has no such output token",
@@ -269,6 +273,7 @@ pub const KNOWN: [&str; 298] = [
     "the extended ablation sites do not combine with CRUCIBLE_LOOP_ADAPTER",
     "the request's RoPE mode does not match its state tenant",
     "the request's addons do not match its state tenant",
+    "think_end_id must be in [0, vocabulary)",
     "this engine does not support the requested addons",
     "this engine runs packed verify passes of at most 8 rows",
     "this engine runs without the vision tower; start serve with --vision 1",
@@ -282,11 +287,13 @@ pub const KNOWN: [&str; 298] = [
     "this worker has no packed verification",
     "token integer exceeds the supported range",
     "top_k must be in [0, vocabulary]",
+    "top_logprobs is not supported with output_sampling",
     "top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0",
     "top_p must be in [0, 1]",
     "unknown batch command field",
     "unknown constraint field; check the serve protocol documentation",
     "unknown image field",
+    "unknown output_sampling field; check the serve protocol documentation",
     "unknown request field; check the serve protocol documentation",
     "unknown serve option",
     "unsupported batch option",
@@ -362,7 +369,7 @@ mod tests {
 
     #[test]
     fn test_known_matches_the_python_list() {
-        assert_eq!(KNOWN.len(), 298);
+        assert_eq!(KNOWN.len(), 305);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
