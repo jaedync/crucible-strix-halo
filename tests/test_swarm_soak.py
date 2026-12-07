@@ -864,6 +864,108 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
             srv.server_close()
             t.join(timeout=5)
 
+    def test_worker_turn_body_respects_thinking_answer_room_and_smoke_budget(self):
+        """Regression for v0.42.13 live 15-min soak finding (zero_cache_failures from close_thinking room=0)."""
+        import random
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from server import think_budget as tb
+
+        self.assertEqual(soak._configured_answer_room(soak.SWARM_SERVER_ARGS), 1024)
+        self.assertEqual(soak._configured_answer_room("--thinking-answer-room=128"), 128)
+        self.assertEqual(soak._configured_answer_room("--thinking-answer-room 0"), 0)
+        self.assertEqual(soak._configured_answer_room("--streams 3"), 1024)
+
+        sys_msg = {"role": "system", "content": "sys"}
+        tools = soak.tool_specs(4, strict=True)
+
+        # Smoke mode (scale=0.05) with default --thinking-answer-room 1024:
+        # max_tokens >= 64 (above forced close sentence) and no explicit max_thinking_tokens so skips_thinking=True.
+        cfg_smoke = soak.SwarmConfig(output=Path("/tmp/smoke.json"), scale=0.05)
+        for kind in ("long", "short", "vision"):
+            _, body = soak._worker_turn_body(kind, 0, cfg_smoke, "m", random.Random(1), sys_msg, [sys_msg], tools)
+            self.assertGreaterEqual(body["max_tokens"], 64)
+            self.assertNotIn("max_thinking_tokens", body)
+            self.assertTrue(tb.skips_thinking(body["max_tokens"], budget=None, room_setting=1024, minimum=256))
+
+        # Production 24h mode (scale=1.0) with default --thinking-answer-room 1024:
+        # long worker exercises real 64-token thinking without answer_room clamping to 1 token.
+        cfg_prod = soak.SwarmConfig(output=Path("/tmp/prod.json"), scale=1.0)
+        _, body_long = soak._worker_turn_body("long", 0, cfg_prod, "m", random.Random(1), sys_msg, [sys_msg], tools)
+        self.assertEqual(body_long["max_thinking_tokens"], 64)
+        self.assertGreaterEqual(body_long["max_tokens"], 1280)
+        cap = tb.think_cap(body_long["max_tokens"], budget=body_long["max_thinking_tokens"], room_setting=1024)
+        self.assertEqual(cap, tb.ThinkCap(64, "max_thinking_tokens"))
+
+        # Custom smaller answer room (--thinking-answer-room 128): scales down cleanly while preserving budget=64.
+        cfg_custom = soak.SwarmConfig(output=Path("/tmp/c.json"), scale=1.0, server_args="--thinking-answer-room 128")
+        _, body_c = soak._worker_turn_body("long", 0, cfg_custom, "m", random.Random(1), sys_msg, [sys_msg], tools)
+        self.assertEqual(body_c["max_tokens"], 384)
+        self.assertEqual(tb.think_cap(body_c["max_tokens"], budget=body_c["max_thinking_tokens"], room_setting=128),
+                         tb.ThinkCap(64, "max_thinking_tokens"))
+
+    def test_sse_collects_streamed_tool_calls_and_replays_valid_history(self):
+        """Regression for v0.42.13 eb1953055 live soak finding (dropped delta tool_calls broke prefix cache)."""
+        import io
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from server import tool_requests as tr
+        import swarm_soak_lib as lib
+
+        sse_lines = [
+            {"choices": [{"delta": {"content": "Checking status."}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function", "function": {"name": "tool_0", "arguments": '{"a":'}}
+            ]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": ' 1}'}}
+            ]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            {"choices": [], "usage": {"prompt_tokens": 300, "completion_tokens": 25,
+                                      "prompt_tokens_details": {"cached_tokens": 250}}},
+        ]
+        raw_stream = "".join(f"data: {json.dumps(c)}\n\n" for c in sse_lines) + "data: [DONE]\n\n"
+        result = dict(
+            status=200, content="", reasoning="", tool_calls=[], finish_reason=None,
+            prompt_tokens=None, cached_tokens=None, completion_tokens=None,
+            ttft_s=None, itls_ms=[], error=None, seconds=0.0,
+        )
+        lib._read_sse(io.BytesIO(raw_stream.encode("utf-8")), time.monotonic(), result, None)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["finish_reason"], "tool_calls")
+        self.assertEqual(result["content"], "Checking status.")
+        self.assertEqual(result["tool_calls"], [
+            {"id": "call_1", "type": "function", "function": {"name": "tool_0", "arguments": '{"a": 1}'}}
+        ])
+
+        turn_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Turn 0"}]
+        updated, cacheable = soak._append_assistant_reply(turn_msgs, result)
+        self.assertTrue(cacheable)
+        self.assertEqual(updated[-2]["role"], "assistant")
+        self.assertEqual(updated[-2]["tool_calls"], result["tool_calls"])
+        self.assertEqual(updated[-1], {"role": "tool", "tool_call_id": "call_1", "name": "tool_0",
+                                       "content": '{"status":"ok"}'})
+        # Verify the resulting history + follow-up user turn passes Crucible's strict tool_requests validator.
+        next_msgs = updated + [{"role": "user", "content": "Turn 1"}]
+        validated = tr.chat_messages(next_msgs)
+        self.assertEqual(len(validated), 5)
+
+        # Truncated/malformed tool_call JSON must not produce invalid history and marks cacheable=False.
+        bad_res = dict(result, tool_calls=[
+            {"id": "call_2", "type": "function", "function": {"name": "tool_0", "arguments": '{"a":'}}
+        ])
+        fallback_msgs, cacheable_bad = soak._append_assistant_reply(turn_msgs, bad_res)
+        self.assertFalse(cacheable_bad)
+        self.assertNotIn("tool_calls", fallback_msgs[-1])
+
+        # Empty-content non-tool reply marks cacheable=False so synthetic "ok" never trips zero_cache_failures.
+        empty_res = dict(result, content="", tool_calls=[], finish_reason="length")
+        empty_msgs, cacheable_empty = soak._append_assistant_reply(turn_msgs, empty_res)
+        self.assertFalse(cacheable_empty)
+        self.assertEqual(empty_msgs[-1]["content"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
