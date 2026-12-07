@@ -758,7 +758,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
 #ifdef QWEN4_MODEL_TARGET
   if (dflash2_) dflash2_->CommitContext(pos0, R);
 #endif
-  if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); CheckChunk(pos0,R,false); return {}; }
+  if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather(); CheckChunk(pos0,R,false); return {}; }
   HcReadR<1>(m_.final_hc,false,R-1,bulk_H+(size_t)(R-1)*ldh);
   if (R>1) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)(R-1)*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));
   Mark("hc_mix");
@@ -771,6 +771,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   ArgmaxKernel<<<1,1024>>>(logits_,kVocab,ids_); Mark("head"); SleepForDevice(); Collect();
   CheckChunk(pos0,R,true);
   int result; HIP_OK(hipMemcpy(&result,ids_,sizeof(int),hipMemcpyDeviceToHost));
+  FinishPleGather();
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   RequireNoNonfiniteSites();
 #endif

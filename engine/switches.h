@@ -105,6 +105,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_STATIC_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy static cache 0..4"},
   {"CRUCIBLE_TUNE_ROWS", K::kExactSpeed, "1", "runtime", 0, 20, SR, "0: untuned row policy"},
   {"CRUCIBLE_TWIN", K::kExactSpeed, "0", "serve", 0, 20, SR, "1 (needs CRUCIBLE_EXACT_RESUME=1): twin prompts: the first prefill command of a cold request copies the End or Pre point of another slot's prompt that it resumes exactly (a cold state, PointFits), device to device, and prefills only the rest; 4 identical new prompts then prefill once"},
+  {"CRUCIBLE_UMA_OVERLAP", K::kExactSpeed, "off", "gfx1151", 0, 20, N, "1: UMA zero-copy coherent CPU/GPU ring for host PLE gather (gfx1151/uma_ring.h); bitwise equal"},
   {"CRUCIBLE_VERIFY_QSA_CHECK", K::kDiagnostic, "off", "serve", 0, 0, S, "kill check counts; synchronizes"},
   {"CRUCIBLE_WARMUP", K::kExactSpeed, "on", "runtime", 0, 20, SR, "0: no startup buffer warm-up"},
 };
