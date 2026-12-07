@@ -108,6 +108,8 @@ struct Inkling2Geometry {
 
   constexpr int CarryWidth() const noexcept { return CarrySlots() * hidden; }
 
+  constexpr bool operator==(const Inkling2Geometry&) const = default;
+
   constexpr bool IsValid() const noexcept {
     if (hidden <= 0 || layers <= 0 || attn_res_block <= 0) return false;
     if (loop_start <= 0 || loop_start >= loop_end || loop_end > layers) return false;
@@ -116,6 +118,7 @@ struct Inkling2Geometry {
     if (vocab <= 0 || unpadded_vocab <= 0 || unpadded_vocab > vocab) return false;
     if (q_heads <= 0 || kv_heads <= 0 || (q_heads % kv_heads) != 0 || head_dim <= 0) return false;
     if (d_rel <= 0 || rel_extent <= 0 || sliding_window <= 0 || sconv_kernel <= 0) return false;
+    if (full_attn_stride < 0 || rms_norm_eps < 0.0f || log_scale_n_floor <= 0.0f || max_context <= 0) return false;
     if (n_experts <= 0 || top_k <= 0 || top_k > n_experts || moe_inter <= 0) return false;
     return true;
   }

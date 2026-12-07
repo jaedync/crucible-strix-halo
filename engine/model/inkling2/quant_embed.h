@@ -36,6 +36,9 @@ inline QuantEmbedView MakeQuantEmbedView(const uint8_t* trellis_bytes, size_t tr
     throw std::invalid_argument("quant_embed: invalid vocab, hidden, or K");
   }
   const int groups = crucible::EmbedTrellisGroups(hidden);
+  if (groups <= 0) {
+    throw std::invalid_argument("quant_embed: hidden exceeds trellis group limit");
+  }
   const int64_t row_words = crucible::EmbedTrellisRowWords(groups, k);
   const size_t row_bytes = size_t(row_words) * sizeof(uint16_t);
   if (size_t(vocab) > std::numeric_limits<size_t>::max() / row_bytes) {

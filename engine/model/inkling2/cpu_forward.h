@@ -15,6 +15,7 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -448,11 +449,18 @@ inline std::vector<float> RunLayerApplication(const Inkling2Weights& w, const Ap
   const size_t du = static_cast<size_t>(D);
   std::vector<float> q_in(du), k_in(du), v_in(du);
   if (lw.is_full) {
-    std::vector<float> qkv(3 * du);
-    AttnResMix(srcs, lw.attn_query.data(), 3, D, g.rms_norm_eps, qkv.data());
-    std::vector<float> hq(qkv.begin(), qkv.begin() + D);
-    std::vector<float> hk(qkv.begin() + D, qkv.begin() + 2 * D);
-    std::vector<float> hv(qkv.begin() + 2 * D, qkv.end());
+    std::vector<float> hq, hk, hv;
+    if (step.phys == 0) {
+      hq = h_in;
+      hk = h_in;
+      hv = h_in;
+    } else {
+      std::vector<float> qkv(3 * du);
+      AttnResMix(srcs, lw.attn_query.data(), 3, D, g.rms_norm_eps, qkv.data());
+      hq.assign(qkv.begin(), qkv.begin() + D);
+      hk.assign(qkv.begin() + D, qkv.begin() + 2 * D);
+      hv.assign(qkv.begin() + 2 * D, qkv.end());
+    }
     if (msgs) {
       ApplyMessageGate(hq.data(), msgs->data() + 0 * D, lw.ctrl_q, D, g.loop_gate_rank, g.rms_norm_eps, hq.data());
       ApplyMessageGate(hk.data(), msgs->data() + 1 * D, lw.ctrl_k, D, g.loop_gate_rank, g.rms_norm_eps, hk.data());
@@ -525,9 +533,15 @@ inline std::vector<float> ForwardTokens(
     bool bf16_act_rounding = false,
     const std::function<void(int, const std::vector<float>&)>& on_app = nullptr) {
   const auto& g = w.geom;
-  Inkling2State local_state(g, std::max(1, int(tokens.size())));
-  Inkling2State& st = state ? *state : local_state;
+  if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid weights geometry");
+  if (state && !(state->geom == g)) throw std::invalid_argument("inkling2: state geometry mismatch");
   const int T = int(tokens.size());
+  for (int tok : tokens) {
+    if (tok < 0 || tok >= g.vocab) throw std::out_of_range("inkling2: token_id out of vocab");
+  }
+  std::optional<Inkling2State> local_state;
+  if (!state) local_state.emplace(g, std::max(1, T));
+  Inkling2State& st = state ? *state : *local_state;
   if (st.pos < 0 || st.pos + T > st.max_ctx) {
     throw std::out_of_range("inkling2: sequence exceeds state max_ctx");
   }

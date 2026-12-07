@@ -69,10 +69,16 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
   if ((in_dim % 16) != 0 || (!allow_padded_out && (out_dim % 16) != 0)) {
     throw std::runtime_error("inkling2 pack: unaligned EXL3 dimensions on " + prefix);
   }
-  const st::TensorInfo& tr = RequireTensor(ck, prefix + ".trellis");
-  const st::TensorInfo& suh = RequireTensor(ck, prefix + ".suh");
-  const st::TensorInfo& svh = RequireTensor(ck, prefix + ".svh");
-  const st::TensorInfo& mul1 = RequireTensor(ck, prefix + ".mul1");
+  if (ck.Has(prefix + ".mcg")) {
+    throw std::runtime_error("inkling2 pack: unsupported mcg codebook marker on " + prefix);
+  }
+  if (ck.Has(prefix + ".out_scales")) {
+    throw std::runtime_error("inkling2 pack: unsupported unfused out_scales tensor on " + prefix);
+  }
+  const st::TensorInfo tr = RequireTensor(ck, prefix + ".trellis");
+  const st::TensorInfo suh = RequireTensor(ck, prefix + ".suh");
+  const st::TensorInfo svh = RequireTensor(ck, prefix + ".svh");
+  const st::TensorInfo mul1 = RequireTensor(ck, prefix + ".mul1");
 
   if (tr.dtype != "I16" || tr.shape.size() != 3) {
     throw std::runtime_error("inkling2 pack: bad trellis dtype/rank on " + prefix);
@@ -80,19 +86,19 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
   if (tr.shape[0] != in_dim / 16) {
     throw std::runtime_error("inkling2 pack: trellis in-tile count mismatch on " + prefix);
   }
-  const int64_t actual_out = tr.shape[1] * 16;
-  if (actual_out <= 0 || actual_out > std::numeric_limits<int>::max()) {
-    throw std::runtime_error("inkling2 pack: trellis out dimension overflow on " + prefix);
-  }
-  if (allow_padded_out ? (actual_out < out_dim) : (actual_out != out_dim)) {
-    throw std::runtime_error("inkling2 pack: trellis out-tile count mismatch on " + prefix);
-  }
   if (tr.shape[2] <= 0 || (tr.shape[2] % 16) != 0) {
     throw std::runtime_error("inkling2 pack: trellis K dimension not multiple of 16 on " + prefix);
   }
-  const int k = int(tr.shape[2] / 16);
+  const int64_t k = tr.shape[2] / 16;
   if (k < 1 || k > 8) {
     throw std::runtime_error("inkling2 pack: trellis K out of range [1,8] on " + prefix);
+  }
+  if (tr.shape[1] <= 0 || tr.shape[1] > std::numeric_limits<int>::max() / 16) {
+    throw std::runtime_error("inkling2 pack: trellis out dimension overflow on " + prefix);
+  }
+  const int64_t actual_out = tr.shape[1] * 16;
+  if (allow_padded_out ? (actual_out < out_dim) : (actual_out != out_dim)) {
+    throw std::runtime_error("inkling2 pack: trellis out-tile count mismatch on " + prefix);
   }
   if (suh.dtype != "F16" || suh.shape != std::vector<int64_t>{in_dim}) {
     throw std::runtime_error("inkling2 pack: bad suh on " + prefix);
@@ -104,11 +110,11 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
     throw std::runtime_error("inkling2 pack: bad mul1 marker tensor on " + prefix);
   }
   uint32_t marker = 0;
-  std::memcpy(&marker, ck.Data(prefix + ".mul1"), sizeof(marker));
+  ck.ReadBytes(prefix + ".mul1", &marker, sizeof(marker));
   if (marker != kExl3Mul1Marker) {
     throw std::runtime_error("inkling2 pack: unsupported EXL3 codebook marker on " + prefix);
   }
-  return Exl3LinearMeta{prefix, in_dim, int(actual_out), k, marker};
+  return Exl3LinearMeta{prefix, in_dim, int(actual_out), int(k), marker};
 }
 
 inline void ValidateBlockFpExperts(st::Checkpoint& ck, int l, const Inkling2Geometry& g) {
@@ -227,9 +233,11 @@ inline void ValidateLayerCommon(st::Checkpoint& ck, int l, const Inkling2Geometr
 // Detects format and validates every required text-trunk tensor in ck against g. Fails closed via std::runtime_error.
 inline PackSummary ValidatePack(st::Checkpoint& ck, const Inkling2Geometry& g) {
   if (!g.IsValid()) throw std::runtime_error("inkling2 pack: invalid geometry");
+  st::NoMappedReads no_mapped_reads(ck);
   PackSummary out;
   if (ck.Has("model.llm.layers.0.attn.wq_du.trellis")) {
     out.format = PackFormat::kExl3Mul1;
+    ck.Prefetch(ck.NamesEndingWith(".mul1"));
   } else if (ck.Has("model.llm.layers.0.mlp.experts.w13_weight_scale")) {
     out.format = PackFormat::kUpstreamBlockFp;
   } else {

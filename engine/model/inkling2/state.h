@@ -16,11 +16,13 @@ inline constexpr int kSconvStatesPerApp = 4;  // 0: k_sconv, 1: v_sconv, 2: post
 
 // Exact BF16 KV cache bytes per token across all full-attention logical applications (8 apps in Mini = 32 KiB).
 constexpr uint64_t TokenFullKvBytes(const Inkling2Geometry& g, int elem_bytes = 2) noexcept {
+  if (elem_bytes <= 0) return 0;
   return uint64_t(g.TotalFullApps()) * 2ULL * uint64_t(g.kv_heads) * uint64_t(g.head_dim) * uint64_t(elem_bytes);
 }
 
 // Fixed BF16 KV ring bytes across all sliding-window logical applications (40 apps x 1024 in Mini = 160 MiB).
 constexpr uint64_t FixedSwaKvBytes(const Inkling2Geometry& g, int elem_bytes = 2) noexcept {
+  if (elem_bytes <= 0) return 0;
   return uint64_t(g.TotalSlidingApps()) * uint64_t(g.sliding_window) * 2ULL * uint64_t(g.kv_heads) *
          uint64_t(g.head_dim) * uint64_t(elem_bytes);
 }
@@ -34,11 +36,13 @@ constexpr uint64_t FixedConvBytes(const Inkling2Geometry& g) noexcept {
 
 // Multi-slot AttnRes carry scratch bytes for a chunk of seq_len tokens.
 constexpr uint64_t CarryScratchBytes(const Inkling2Geometry& g, int seq_len, int elem_bytes = 2) noexcept {
+  if (seq_len <= 0 || elem_bytes <= 0) return 0;
   return uint64_t(seq_len) * uint64_t(g.CarryWidth()) * uint64_t(elem_bytes);
 }
 
 // Total per-stream target KV + short-conv state bytes at max_ctx.
 constexpr uint64_t TotalStreamBytes(const Inkling2Geometry& g, int max_ctx, int kv_elem_bytes = 2) noexcept {
+  if (max_ctx <= 0 || kv_elem_bytes <= 0) return 0;
   const uint64_t swa_cap = uint64_t(std::min(max_ctx, g.sliding_window));
   const uint64_t swa_bytes = uint64_t(g.TotalSlidingApps()) * swa_cap * 2ULL * uint64_t(g.kv_heads) *
                              uint64_t(g.head_dim) * uint64_t(kv_elem_bytes);

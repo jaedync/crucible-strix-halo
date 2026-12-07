@@ -567,6 +567,220 @@ void TestPackReaderFailClosedAndTransforms() {
   std::printf("PASS TestPackReaderFailClosedAndTransforms\n");
 }
 
+void TestReviewRound1Regressions() {
+  const auto& g = ink::kInkling2Tiny;
+  const fs::path tmp = fs::temp_directory_path() / "inkling2_r1_regressions";
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  // H1: crafted trellis shape [2, 1152921504606846979, 0] must throw without signed int64 overflow UB.
+  {
+    auto m = BuildSyntheticExl3Pack(g, true, 48, 4);
+    m["model.llm.layers.0.attn.wq_du.trellis"] =
+        RawTensor{"I16", {2, 1152921504606846979LL, 0}, {}};
+    WriteSafetensors(tmp / "model-00001-of-00001.safetensors", m);
+    WriteIndex(tmp, "model-00001-of-00001.safetensors", m);
+    st::Checkpoint ck(tmp.string());
+    bool threw = false;
+    try {
+      (void)ink::ValidatePack(ck, g);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  // H2: hidden > INT_MAX - 256 (groups == 0) must throw without div-by-zero UB or fail-open view.
+  {
+    uint8_t dummy = 0;
+    volatile int huge_hidden = std::numeric_limits<int>::max();
+    bool threw = false;
+    try {
+      (void)ink::MakeQuantEmbedView(&dummy, 0, &dummy, 0, 1, huge_hidden, 6);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  // H3a: ValidatePack must pass under st::NoMappedReads (no mapped payload reads during validation).
+  {
+    auto m = BuildSyntheticExl3Pack(g, true, 48, 4);
+    WriteSafetensors(tmp / "model-00001-of-00001.safetensors", m);
+    WriteIndex(tmp, "model-00001-of-00001.safetensors", m);
+    st::Checkpoint ck(tmp.string());
+    st::NoMappedReads guard(ck);
+    const ink::PackSummary s = ink::ValidatePack(ck, g);
+    assert(s.format == ink::PackFormat::kExl3Mul1);
+  }
+
+  // H3b: ValidatePack must fail closed if .out_scales or .mcg is present alongside .mul1.
+  for (const char* forbidden : {".out_scales", ".mcg"}) {
+    auto m = BuildSyntheticExl3Pack(g, true, 48, 4);
+    if (std::string(forbidden) == ".out_scales") {
+      m["model.llm.layers.0.attn.wq_du.out_scales"] = MakeZeros("F16", {g.q_heads * g.head_dim});
+    } else {
+      m["model.llm.layers.0.attn.wq_du.mcg"] = MakeTensor<int32_t>("I32", {}, {0});
+    }
+    WriteSafetensors(tmp / "model-00001-of-00001.safetensors", m);
+    WriteIndex(tmp, "model-00001-of-00001.safetensors", m);
+    st::Checkpoint ck(tmp.string());
+    bool threw = false;
+    try {
+      (void)ink::ValidatePack(ck, g);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  // H4: full_attn_stride == 1 (layer 0 is full-attention with empty attn_query) must not SEGV in ForwardTokens.
+  {
+    ink::Inkling2Geometry gf = g;
+    gf.full_attn_stride = 1;
+    assert(gf.IsValid() && gf.IsFullAttn(0));
+    std::map<std::string, RawTensor> m;
+    m["model.llm.embed.weight"] = MakeZeros("F32", {gf.vocab, gf.hidden});
+    m["model.llm.embed_norm.weight"] = MakeZeros("F32", {gf.hidden});
+    m["model.llm.norm.weight"] = MakeZeros("F32", {gf.hidden});
+    m["model.llm.unembed.weight"] = MakeZeros("F32", {gf.vocab, gf.hidden});
+    m["model.llm.attn_res.output_query"] = MakeZeros("F32", {gf.hidden});
+    m["model.llm.middle_cycle_cross_pass_queries"] = MakeZeros("F32", {2 * gf.LoopLen(), gf.hidden});
+    m["model.llm.middle_cycle_cross_pass_kv_queries"] = MakeZeros("F32", {2 * gf.LoopLen(), gf.hidden});
+    const int q_dim = gf.q_heads * gf.head_dim, kv_dim = gf.kv_heads * gf.head_dim, r_dim = gf.q_heads * gf.d_rel;
+    for (int l = 0; l < gf.layers; ++l) {
+      const std::string lp = "model.llm.layers." + std::to_string(l) + ".";
+      m["model.llm.attn_res.mlp_queries." + std::to_string(l)] = MakeZeros("F32", {gf.hidden});
+      if (l > 0) m["model.llm.attn_res.attn_queries." + std::to_string(l - 1)] = MakeZeros("F32", {3, gf.hidden});
+      m[lp + "attn.wq_du.weight"] = MakeZeros("F32", {q_dim, gf.hidden});
+      m[lp + "attn.wk_dv.weight"] = MakeZeros("F32", {kv_dim, gf.hidden});
+      m[lp + "attn.wv_dv.weight"] = MakeZeros("F32", {kv_dim, gf.hidden});
+      m[lp + "attn.wo_ud.weight"] = MakeZeros("F32", {gf.hidden, q_dim});
+      m[lp + "attn.gate_attn.weight"] = MakeZeros("F32", {q_dim, gf.hidden});
+      m[lp + "attn.wr_du.weight"] = MakeZeros("F32", {r_dim, gf.hidden});
+      m[lp + "attn.attn_sink_proj.weight"] = MakeZeros("F32", {gf.q_heads, gf.hidden});
+      m[lp + "attn.q_l2_clip.scale"] = MakeZeros("F32", {gf.q_heads, gf.head_dim});
+      m[lp + "attn.rel_l2_clip.scale"] = MakeZeros("F32", {gf.q_heads, gf.d_rel});
+      m[lp + "attn.rel_logits_proj.proj"] = MakeZeros("F32", {gf.d_rel, gf.rel_extent});
+      m[lp + "attn.k_sconv.static_w"] = MakeZeros("F32", {gf.sconv_kernel, kv_dim});
+      m[lp + "attn.k_sconv.weight_proj"] = MakeZeros("F32", {gf.kv_heads * gf.sconv_kernel, gf.hidden});
+      m[lp + "attn.v_sconv.static_w"] = MakeZeros("F32", {gf.sconv_kernel, kv_dim});
+      m[lp + "attn.v_sconv.weight_proj"] = MakeZeros("F32", {gf.kv_heads * gf.sconv_kernel, gf.hidden});
+      m[lp + "q_input_norm.weight"] = MakeZeros("F32", {gf.hidden});
+      m[lp + "k_input_norm.weight"] = MakeZeros("F32", {gf.hidden});
+      m[lp + "v_input_norm.weight"] = MakeZeros("F32", {gf.hidden});
+      m[lp + "attn_sconv.weight"] = MakeZeros("F32", {gf.hidden, 1, gf.sconv_kernel});
+      m[lp + "mlp_norm.weight"] = MakeZeros("F32", {gf.hidden});
+      m[lp + "mlp_sconv.weight"] = MakeZeros("F32", {gf.hidden, 1, gf.sconv_kernel});
+      m[lp + "mlp.gate.weight"] = MakeZeros("F32", {gf.n_experts, gf.hidden});
+      m[lp + "mlp.gate.bias"] = MakeZeros("F32", {gf.n_experts});
+      m[lp + "mlp.experts.w13_weight"] = MakeZeros("F32", {gf.n_experts, 2 * gf.moe_inter, gf.hidden});
+      m[lp + "mlp.experts.w2_weight"] = MakeZeros("F32", {gf.n_experts, gf.hidden, gf.moe_inter});
+      if (gf.IsLoopLayer(l)) {
+        for (const char* tag : {"attn", "k", "v", "mlp"}) {
+          const std::string cp = lp + "controllers." + tag + ".";
+          m[cp + "down_weight"] = MakeZeros("F32", {gf.loop_gate_rank, 2 * gf.hidden});
+          m[cp + "gain_weight"] = MakeZeros("F32", {gf.hidden, gf.loop_gate_rank});
+          m[cp + "forget_weight"] = MakeZeros("F32", {gf.hidden, gf.loop_gate_rank});
+        }
+      }
+    }
+    WriteSafetensors(tmp / "model-00001-of-00001.safetensors", m);
+    WriteIndex(tmp, "model-00001-of-00001.safetensors", m);
+    st::Checkpoint ck(tmp.string());
+    (void)ink::ValidatePack(ck, gf);
+    const auto w = ink::LoadDenseWeights(ck, gf);
+    ink::Inkling2State st(gf, 8);
+    const auto logits = ink::ForwardTokens(w, {1, 2}, &st);
+    assert(logits.size() == size_t(2 * gf.unpadded_vocab));
+    assert(st.pos == 2);
+
+    // L1a: OOB token later in batch must throw BEFORE mutating st.pos.
+    bool threw_oob = false;
+    try {
+      (void)ink::ForwardTokens(w, {1, 99999}, &st);
+    } catch (const std::out_of_range&) {
+      threw_oob = true;
+    }
+    assert(threw_oob);
+    assert(st.pos == 2);
+  }
+
+  // M2a: NVFP4 exact 1-rounding associativity (e2m1 * e4m3) * outer + reject bad denom/amax.
+  {
+    std::vector<uint8_t> packed(8, 0x73);  // low=3 (1.5f), high=7 (6.0f)
+    std::vector<uint8_t> scale_e4m3(1, 0x3D);  // E4M3 1.625f
+    std::vector<float> out(16, 0.0f);
+    const float outer = 1.0f / 3.0f;
+    ink::DequantizeNvfp4Expert(packed.data(), scale_e4m3.data(), 1.0f, 3.0f, 1, 16, out.data());
+    const float e4m3 = ink::DecodeF8E4M3Fn(0x3D);
+    assert(out[0] == (1.5f * e4m3) * outer);
+    assert(out[1] == (6.0f * e4m3) * outer);
+
+    for (float bad_denom : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+      bool threw = false;
+      try {
+        ink::DequantizeNvfp4Expert(packed.data(), scale_e4m3.data(), 1.0f, bad_denom, 1, 16, out.data());
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      assert(threw);
+    }
+    bool threw_amax = false;
+    try {
+      ink::DequantizeNvfp4Expert(packed.data(), scale_e4m3.data(), std::numeric_limits<float>::infinity(), 1.0f, 1, 16, out.data());
+    } catch (const std::invalid_argument&) {
+      threw_amax = true;
+    }
+    assert(threw_amax);
+  }
+
+  // M2b: MXFP8 OCP E8M0 0xFF must decode as NaN (not +inf).
+  {
+    std::vector<uint8_t> w_e4m3(32, 0x38);  // 1.0f
+    std::vector<uint8_t> scale_ff(1, 0xFF);
+    std::vector<float> out(32, 0.0f);
+    ink::DequantizeMxfp8Expert(w_e4m3.data(), scale_ff.data(), 1, 32, out.data());
+    for (float v : out) assert(std::isnan(v));
+  }
+
+  // L1b: DeinterleaveGateUp must reject in-place aliasing (src == dst).
+  {
+    std::vector<float> buf = {1, 2, 10, 20, 3, 4, 30, 40};
+    bool threw = false;
+    try {
+      ink::DeinterleaveGateUp(buf.data(), 1, 4, 2, buf.data());
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  // L1c: IsValid() rejects bad log_scale_n_floor / rms_norm_eps / full_attn_stride / max_context;
+  // CarryScratchBytes and TotalStreamBytes clamp negative inputs to 0.
+  {
+    ink::Inkling2Geometry bad = g;
+    bad.log_scale_n_floor = 0.0f;
+    assert(!bad.IsValid());
+    bad = g;
+    bad.rms_norm_eps = -1e-6f;
+    assert(!bad.IsValid());
+    bad = g;
+    bad.full_attn_stride = -1;
+    assert(!bad.IsValid());
+    bad = g;
+    bad.max_context = 0;
+    assert(!bad.IsValid());
+    assert(ink::CarryScratchBytes(g, -4, 2) == 0);
+    assert(ink::CarryScratchBytes(g, 4, -2) == 0);
+    assert(ink::TotalStreamBytes(g, -1, 2) == 0);
+    assert(ink::TotalStreamBytes(g, 16, -2) == 0);
+  }
+
+  fs::remove_all(tmp);
+  std::printf("PASS TestReviewRound1Regressions\n");
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +788,7 @@ int main() {
   TestFamilyDetection();
   TestQuantEmbeddingBitExact();
   TestPackReaderFailClosedAndTransforms();
+  TestReviewRound1Regressions();
   std::printf("ALL INKLING2 PACK READER TESTS PASSED\n");
   return 0;
 }

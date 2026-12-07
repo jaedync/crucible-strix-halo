@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -55,6 +56,11 @@ inline bool IsStrictFp32Tensor(std::string_view name) noexcept {
 inline void DeinterleaveGateUp(const float* src, int experts, int rows_2i, int cols_d, float* dst) {
   if (!src || !dst || experts <= 0 || rows_2i <= 0 || (rows_2i % 2) != 0 || cols_d <= 0) {
     throw std::invalid_argument("inkling2: invalid DeinterleaveGateUp dimensions");
+  }
+  const size_t total = size_t(experts) * size_t(rows_2i) * size_t(cols_d);
+  std::less<const float*> ptr_lt;
+  if (ptr_lt(src, dst + total) && ptr_lt(dst, src + total)) {
+    throw std::invalid_argument("inkling2: DeinterleaveGateUp buffers must not overlap");
   }
   const int half = rows_2i / 2;
   const size_t expert_stride = size_t(rows_2i) * size_t(cols_d);
@@ -116,7 +122,7 @@ inline void DequantizeNvfp4Expert(const uint8_t* packed_u8, const uint8_t* scale
       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
   };
   if (!packed_u8 || !scale_e4m3 || !out_f32 || rows <= 0 || cols <= 0 || (cols % 16) != 0 ||
-      outer_scale_denom == 0.0f) {
+      !std::isfinite(amax) || !std::isfinite(outer_scale_denom) || outer_scale_denom <= 0.0f) {
     throw std::invalid_argument("inkling2: invalid NVFP4 dequantization arguments");
   }
   const float outer = amax / outer_scale_denom;
@@ -126,11 +132,12 @@ inline void DequantizeNvfp4Expert(const uint8_t* packed_u8, const uint8_t* scale
     const uint8_t* row_s = scale_e4m3 + size_t(r) * size_t(blocks_per_row);
     float* row_o = out_f32 + size_t(r) * size_t(cols);
     for (int blk = 0; blk < blocks_per_row; ++blk) {
-      const float s = DecodeF8E4M3Fn(row_s[blk]) * outer;
+      // Compute (e2m1 * e4m3) * outer to match Inkling2LoopDequantizeExperts (single rounding).
+      const float e4m3 = DecodeF8E4M3Fn(row_s[blk]);
       for (int j = 0; j < 8; ++j) {
         const uint8_t byte = row_p[blk * 8 + j];
-        row_o[blk * 16 + 2 * j] = kE2M1[byte & 0x0Fu] * s;
-        row_o[blk * 16 + 2 * j + 1] = kE2M1[(byte >> 4) & 0x0Fu] * s;
+        row_o[blk * 16 + 2 * j] = (kE2M1[byte & 0x0Fu] * e4m3) * outer;
+        row_o[blk * 16 + 2 * j + 1] = (kE2M1[(byte >> 4) & 0x0Fu] * e4m3) * outer;
       }
     }
   }
@@ -148,7 +155,8 @@ inline void DequantizeMxfp8Expert(const uint8_t* w_e4m3, const uint8_t* scale_ue
     const uint8_t* row_s = scale_ue8m0 + size_t(r) * size_t(blocks_per_row);
     float* row_o = out_f32 + size_t(r) * size_t(cols);
     for (int blk = 0; blk < blocks_per_row; ++blk) {
-      const float s = std::ldexp(1.0f, int(row_s[blk]) - 127);
+      // OCP MXFP8 E8M0 defines 0xFF as NaN (not 2^128 = +inf).
+      const float s = (row_s[blk] == 0xFFu) ? std::nanf("") : std::ldexp(1.0f, int(row_s[blk]) - 127);
       for (int j = 0; j < 32; ++j) {
         row_o[blk * 32 + j] = DecodeF8E4M3Fn(row_w[blk * 32 + j]) * s;
       }
