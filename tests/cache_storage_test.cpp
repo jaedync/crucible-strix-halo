@@ -36,6 +36,24 @@ void AllocationTest() {
   for (void* p : owned) release(p);
 }
 
+// Review M1 round 3 L-1: a release that fails must not stop the others; the loop frees every buffer first.
+void ReleaseFailureTest() {
+  std::map<void*, size_t> live;
+  int calls = 0;
+  void* first = nullptr;
+  Reject([&] {
+    CacheBufferTransaction tx({1, 2, 3, 4}, [&](size_t bytes) -> void* {
+      if (calls++ == 3) return nullptr;
+      void* p = new char[bytes]; live[p] = bytes; if (!first) first = p; return p;
+    }, [&](void* p) {
+      if (p == first) throw std::runtime_error("release failed");
+      assert(live.erase(p) == 1); delete[] static_cast<char*>(p);
+    });
+  });
+  assert(live.size() == 1 && live.count(first) == 1);
+  delete[] static_cast<char*>(first);
+}
+
 void LifetimeTest() {
   for (int pos : {0, 1, 2, 3, 13, 14, 15, 16, 1023, 65535, 131071}) {
     for (int rows : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 2048}) {
@@ -115,5 +133,5 @@ int main() {
   // YaRN contexts: the storage formula holds to 1,048,576; the mode decides the cap.
   assert(QsaCacheBytes(524288, true)[0] == size_t(524288) * 1024 && QsaCacheBytes(1048576, false)[2] == size_t(1048576) * 512);
   Reject([] { QsaCacheBytes(1048577, true); });
-  AllocationTest(); LifetimeTest();
+  AllocationTest(); ReleaseFailureTest(); LifetimeTest();
 }

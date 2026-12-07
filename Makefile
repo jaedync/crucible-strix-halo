@@ -140,6 +140,14 @@ $(filter build/tests/%,$(CPU_BINARIES)): LDLIBS += $(ADDON_LIB)
 $(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: $(ADDON_LIB)
 $(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(ADDON_LDLIBS)
 endif
+# The engine C ABI (engine/ffi/crucible_c_api.h, Pillar 2) on the CPU fake backend: the C layer, the fake engine and
+# the serve-line relay, as plain objects for its unit tests. The Rust crate rust/crucible-ffi builds the same files itself.
+FFI_FAKE_OBJECTS := build/engine/ffi/crucible_c_api.o build/engine/ffi/fake_backend.o build/engine/ffi/serve_relay.o
+DEPFILES += $(FFI_FAKE_OBJECTS:.o=.d)
+build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: $(FFI_FAKE_OBJECTS)
+build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: LDLIBS += $(FFI_FAKE_OBJECTS)
+# The serve-line test relays to server/tests/fake_batch_engine.py by its absolute path (the test can run from any folder).
+build/tests/crucible_serve_line_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
 # A host-linker option, not the archive path or a plain -l: hipcc compiles every input file after its -x hip as
 # device source, and it unbundles a -l archive for the device link (tools/devsplit.py does not run that step).
 CONSTRAINT_LDLIBS := -Wl,-L$(dir $(CONSTRAINT_LIB)),-lcrucible_constraint

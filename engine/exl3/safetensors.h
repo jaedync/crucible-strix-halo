@@ -29,6 +29,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../runtime/fatal.h"
+
 namespace st {
 
 // The file name without its folder. A message never prints a folder: the file may be a draft sidecar in a
@@ -37,9 +39,9 @@ inline std::string BaseName(const std::string& path) { return path.substr(path.f
 
 [[noreturn]] inline void Fail(const std::string& file, const std::string& tensor,
                              const std::string& reason) {
-  std::fprintf(stderr, "checkpoint error: %s, tensor %s: %s; check or replace the checkpoint\n",
-               BaseName(file).c_str(), tensor.empty() ? "<header>" : tensor.c_str(), reason.c_str());
-  std::exit(1);
+  // Exit 1 in the CLI, CRUCIBLE_E_ENGINE in a C ABI load (runtime/fatal.h).
+  crucible::LoadFatal("checkpoint error: " + BaseName(file) + ", tensor " + (tensor.empty() ? "<header>" : tensor) +
+                      ": " + reason + "; check or replace the checkpoint");
 }
 
 struct TensorInfo {

@@ -26,6 +26,7 @@
 #pragma once
 
 #include "../exl3/exl3.h"
+#include "../runtime/fatal.h"
 #include "../switches.h"
 #include "gdn_verify_switch.h"
 #include "ops.h"
@@ -482,8 +483,7 @@ inline int GdnVerifyMinRows() {
 #endif
     const int n = ResolveGdnVerify(raw);
     if (n < 0) {
-      std::fprintf(stderr, "CRUCIBLE_GDN_VERIFY must be 0..%d (one digit)\n", kGdnVerifyMaxRows);
-      std::exit(2);
+      crucible::SwitchFatal(crucible::FatalText("CRUCIBLE_GDN_VERIFY must be 0..%d (one digit)", kGdnVerifyMaxRows));
     }
     return n;
   }();

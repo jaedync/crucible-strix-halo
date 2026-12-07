@@ -35,13 +35,20 @@ class HcMixHiTests(unittest.TestCase):
 
     def test_engine_reads_it_once_and_refuses_the_valu_read(self):
         engine = (ROOT / "engine/engine.hip").read_text()
+        # The start checks live in runtime/engine_start_switches.h (shared with the C ABI's CPU fake); the engine calls
+        # them once with its HC read and takes the value from the result.
+        start = (ROOT / "engine/runtime/engine_start_switches.h").read_text()
+        self.assertEqual(len(re.findall(r"\bReadEngineStartSwitches\(", engine)), 1)
+        self.assertIn("ReadEngineStartSwitches(hc_wmma_, ctx_)", engine)
         # The default follows the HC read: on with WMMA, off with VALU; read once, inside the start error handler.
-        self.assertEqual(len(re.findall(r"\bHcMixHiFromEnv\(", engine)), 1)
-        self.assertRegex(engine, r"try \{ hc_mix_hi_ = HcMixHiFromEnv\(hc_wmma_\); \}")
+        self.assertEqual([rel for rel, text in engine_sources() if re.search(r"\bHcMixHiFromEnv\(", text)
+                          and rel != "engine/layers/hc_mix_hi.h"], ["engine/runtime/engine_start_switches.h"])
+        self.assertEqual(len(re.findall(r"\bHcMixHiFromEnv\(", start)), 1)
+        self.assertRegex(start, r"try \{\s*s\.hc_mix_hi = HcMixHiFromEnv\(hc_wmma\);\s*\} catch")
         mix = (ROOT / "engine/layers/hc_mix_hi.h").read_text()
         self.assertRegex(mix, r'NumericsDefaultInt\("%s", hc_wmma \? 1 : 0, 0, 0, 1\)' % NAME)
         self.assertNotRegex(mix, r'NumericsOn\("%s"' % NAME)
-        self.assertIn("HcMixHiConflict(hc_mix_hi_, hc_wmma_)", engine)
+        self.assertIn("HcMixHiConflict(s.hc_mix_hi, hc_wmma)) SwitchFatal(conflict);", start)
         reads = [rel for rel, text in engine_sources() if '"%s"' % NAME in text and rel != "engine/switches.h"]
         self.assertEqual(reads, ["engine/layers/hc_mix_hi.h"])
 
@@ -92,8 +99,10 @@ class HcMixHiTests(unittest.TestCase):
         uses = [m.start() for m in re.finditer(r"\bhc_mix_hi_\b", code)]
         decl = [m.start(1) for m in re.finditer(r"\bbool (hc_mix_hi_) = false;", code)]
         self.assertEqual(len(decl), 1)
-        setter = [m.start() for m in re.finditer(r"\bhc_mix_hi_ = HcMixHiFromEnv\(", code)]
+        # The constructor reads the switch through ReadEngineStartSwitches (runtime/engine_start_switches.h).
+        setter = [m.start() for m in re.finditer(r"\bhc_mix_hi_ = start\.hc_mix_hi;", code)]
         self.assertEqual(len(setter), 1)
+        self.assertLess(code.index("= ReadEngineStartSwitches(hc_wmma_, ctx_);", start), setter[0])
         # No other write to the member anywhere in the engine.
         writes = [m.start() for m in re.finditer(r"\bhc_mix_hi_\s*=[^=]", code)]
         self.assertEqual(sorted(w for w in writes if w not in decl), sorted(setter))

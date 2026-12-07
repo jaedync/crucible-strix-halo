@@ -79,6 +79,9 @@ def _header_names(header: str, body: bool = True) -> set[str]:
         m = re.match(r'using\s+([A-Za-z_]\w*)\s*=', flat)
         if m:
             return {m.group(1)}
+        fnptr = re.search(r'\(\s*\*\s*([A-Za-z_]\w*)\s*\)', flat)
+        if fnptr:
+            return {fnptr.group(1)}
         names = IDENT.findall(re.sub(r'\([^)]*\)', ' ', flat))
         return {names[-1]} if names else set()
     types = TYPE_HEAD.search(flat)

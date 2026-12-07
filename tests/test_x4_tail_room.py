@@ -58,7 +58,8 @@ class RoomRows(unittest.TestCase):
         start = self.engine.index('pf_launch_rows_ = PrefillLaunchSetting(launch_value, prefill_rows_);')
         block = self.engine[start:start + 900]
         self.assertIn('if (pf_launch_rows_ < 0)', block)
-        self.assertIn('std::exit(2);', block)
+        # SwitchFatal (runtime/fatal.h): exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load.
+        self.assertIn('crucible::SwitchFatal(', block)
         self.assertIn('\\"+T\\" suffix', block)
 
 

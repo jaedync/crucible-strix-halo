@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -229,15 +230,13 @@ class Loader {
     // broken drafter from every token gate, and only the speed shows it.
     if (const char* side = crucible::SwitchText("CRUCIBLE_MTP_SIDECAR"); side && *side) {
       if (const std::string unreadable = MtpSidecarUnreadable(side); !unreadable.empty()) {
-        std::fprintf(stderr, "%s\n", unreadable.c_str());
-        std::exit(2);
+        crucible::SwitchFatal(unreadable);
       }
       const size_t replaced = ck_.Override(side, "mtp.", /*allow_empty=*/true);
       const std::string label = MtpSidecarLabel(side);
       const size_t expected = MtpSidecarExpected([&](const std::string& name) { return ck_.Has(name); });
       if (const std::string fault = MtpSidecarFault(replaced, expected, label); !fault.empty()) {
-        std::fprintf(stderr, "%s\n", fault.c_str());
-        std::exit(2);
+        crucible::SwitchFatal(fault);
       }
       std::fprintf(stderr, "%s\n", MtpSidecarLine(replaced, label).c_str());
     }
@@ -601,10 +600,10 @@ class Loader {
     return (float)h;
   }
 
-  static void Die(const std::string& msg) {
-    std::fprintf(stderr, "load error: %s\n", msg.c_str());
-    std::exit(1);
-  }
+  // A checkpoint the engine cannot load: exit 1 in the CLI, CRUCIBLE_E_ENGINE in a C ABI load (runtime/fatal.h).
+  [[noreturn]] static void Die(const std::string& msg) { crucible::LoadFatal("load error: " + msg); }
+  // A bad CRUCIBLE_* switch found during the load: exit 1 in the CLI (as Die), CRUCIBLE_E_CONFIG in a C ABI load.
+  [[noreturn]] static void DieSwitch(const std::string& msg) { crucible::SwitchFatal("load error: " + msg, 1); }
 
   // Trellis repacked to crucible order (column-block-major tiles), or to front
   // order when front_s > 0.
@@ -962,7 +961,7 @@ class Loader {
     try {
       return NumericsDefaultInt("CRUCIBLE_HC_WMMA", 2, 1, 0, 2) == 2;
     } catch (const std::invalid_argument& error) {
-      Die(error.what());
+      DieSwitch(error.what());
     }
     return false;
   }
@@ -971,7 +970,7 @@ class Loader {
   static bool MtpHc8() {
     DraftChain d;
     if (!ResolveDraftChain(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), d))
-      Die("CRUCIBLE_DRAFT_CHAIN must be a comma list of hc8, lead and stop=01..99");
+      DieSwitch("CRUCIBLE_DRAFT_CHAIN must be a comma list of hc8, lead and stop=01..99");
     return d.hc8;
   }
 
@@ -979,7 +978,7 @@ class Loader {
     try {
       return RowPolicyInt("CRUCIBLE_PLE_HOST", 0, 0, 1) != 0;
     } catch (const std::invalid_argument& error) {
-      Die(error.what());
+      DieSwitch(error.what());
     }
     return false;
   }
@@ -990,7 +989,7 @@ class Loader {
     try {
       return RowPolicyInt("CRUCIBLE_PLE_FETCH", 0, 0, 2);
     } catch (const std::invalid_argument& error) {
-      Die(error.what());
+      DieSwitch(error.what());
     }
     return 0;
   }
@@ -999,7 +998,7 @@ class Loader {
     try {
       return PleBf16Path(crucible::SwitchText("CRUCIBLE_PLE_BF16"), PleHost());
     } catch (const std::invalid_argument& error) {
-      Die(error.what());
+      DieSwitch(error.what());
     }
     return nullptr;
   }
@@ -1109,9 +1108,26 @@ class Loader {
       HIP_OK(hipHostFree(stage));
       stage_live_.fetch_sub(capacity);
     };
+    // A C ABI load (FatalMode::kThrow): the workers throw a fatal error too, and the first one is thrown here after
+    // the joins. The CLI (kExit) runs the workers as before.
+    const crucible::FatalMode mode = crucible::CurrentFatalMode();
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    auto guarded = [&]() {
+      if (mode == crucible::FatalMode::kExit) return work();
+      const crucible::FatalScope scope(mode);
+      try {
+        work();
+      } catch (...) {
+        next = tasks_.size();  // the other workers stop at their next task
+        const std::lock_guard<std::mutex> lock(failure_mutex);
+        if (!failure) failure = std::current_exception();
+      }
+    };
     std::vector<std::thread> ts;
-    for (int i = 0; i < kWorkers; ++i) ts.emplace_back(work);
+    for (int i = 0; i < kWorkers; ++i) ts.emplace_back(guarded);
     for (auto& t : ts) t.join();
+    if (failure) std::rethrow_exception(failure);
     tasks_.clear();
   }
 

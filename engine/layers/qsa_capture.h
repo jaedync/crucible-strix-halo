@@ -5,6 +5,7 @@
 #include <vector>
 #include "ops.h"
 #include "qsa_capture_policy.h"
+#include "../runtime/fatal.h"
 #include "../switches.h"
 
 namespace crucible {
@@ -50,8 +51,7 @@ inline void CaptureQsa(const QsaArgs& a, int layer, bool q_normed = true) {
   const std::string prefix = std::string(dir)+"/qsa_"+std::to_string(layer);
   const QsaCaptureKind mode = QsaCaptureMode(crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_INDEX_ONLY"), q_normed);
   if (mode == QsaCaptureKind::kRefused) {
-    std::fprintf(stderr,"QSA capture at %d: %s\n",n,kQsaFullCaptureRefusal);
-    std::exit(2);
+    crucible::SwitchFatal(crucible::FatalText("QSA capture at %d: %s",n,kQsaFullCaptureRefusal));
   }
   std::ofstream meta(prefix+".meta");
   if (!(meta << a.pos0 << ' ' << a.R << '\n')) {

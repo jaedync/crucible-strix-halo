@@ -16,6 +16,7 @@
 
 #include "../model/flashnext/geometry.h"
 #include "../switches.h"
+#include "fatal.h"
 
 namespace crucible {
 inline constexpr int kSpecSpanMax = 13;
@@ -59,8 +60,7 @@ inline int SpecSpanRows() {
   static const int v = [] {
     const int n = ResolveSpecSpan(SwitchText("CRUCIBLE_SPEC_SPAN"));
     if (n < 0) {
-      std::fprintf(stderr, "CRUCIBLE_SPEC_SPAN must be %d..%d\n", kMaxRows, kSpecSpanMax);
-      std::exit(2);
+      crucible::SwitchFatal(crucible::FatalText("CRUCIBLE_SPEC_SPAN must be %d..%d", kMaxRows, kSpecSpanMax));
     }
     return n;
   }();

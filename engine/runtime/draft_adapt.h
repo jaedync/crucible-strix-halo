@@ -23,10 +23,10 @@ class BlockDraftHead {
   }
 
   ~BlockDraftHead() {
-    HIP_OK(hipFree(head_.tiles));
-    HIP_OK(hipFree(front_.tiles));
-    HIP_OK(hipFree(head_.svh));
-    HIP_OK(hipFree(mapping_));
+    HIP_OK_CLEANUP(hipFree(head_.tiles));
+    HIP_OK_CLEANUP(hipFree(front_.tiles));
+    HIP_OK_CLEANUP(hipFree(head_.svh));
+    HIP_OK_CLEANUP(hipFree(mapping_));
   }
 
   bool Observe(const int* tokens, int count) {

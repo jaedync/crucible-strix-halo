@@ -28,6 +28,8 @@
 #include "runtime/batch_inputs.h"
 #include "runtime/batch_spec_contract.h"
 #include "runtime/sequence_state.h"
+#include "runtime/engine_start_switches.h"
+#include "runtime/fatal.h"
 #include "runtime/device_zero.h"
 #include "cli/gen_job_state.h"
 #include "runtime/dump_io.h"
@@ -120,38 +122,16 @@ class Engine {
   // mtp_rows: positions of each slot's MTP cache (batch serve MtpSlotRows); 0 keeps the context.
   Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0)
       : ctx_(max_ctx), mtp_rows_(mtp_rows) {
-    RowPolicy explicit_policy;
-    try {
-      explicit_policy = ResolveRowPolicy(1, 0, 0);
-    }
-    catch (const std::invalid_argument& error) {
-      std::fprintf(stderr, "row policy error: %s; correct or unset that environment variable\n", error.what());
-      std::exit(2);
-    }
-    try { hc_mix_hi_ = HcMixHiFromEnv(hc_wmma_); }
-    catch (const std::invalid_argument& error) {
-      std::fprintf(stderr, "%s\n", error.what());
-      std::exit(2);
-    }
-    if (const char* conflict = HcMixHiConflict(hc_mix_hi_, hc_wmma_)) {
-      std::fprintf(stderr, "%s\n", conflict);
-      std::exit(2);
-    }
+    // The start switch checks (runtime/engine_start_switches.h, shared with the C ABI's CPU fake): a bad value is
+    // fatal (exit 2 in the CLI, CRUCIBLE_E_CONFIG in a C ABI load).
+    const EngineStartSwitches start = ReadEngineStartSwitches(hc_wmma_, ctx_);
+    const RowPolicy explicit_policy = start.explicit_policy;
+    hc_mix_hi_ = start.hc_mix_hi;
+    compact_state_ = start.compact_state;
+    rope_ = start.rope;
     // Two literals: the first one stays one line of `strings` (the night unit check binary_has of hcmix-on).
     if (hc_mix_hi_) std::fprintf(stderr, "%s; the VALU final HC of a bulk prefill chunk keeps both halves\n",
                                  "hc mix: fp16 high half of t only (CRUCIBLE_HC_MIX_HI default on, every HC read; =0 turns it off)");
-    try { compact_state_ = EngineCompactState(crucible::SwitchText("CRUCIBLE_COMPACT_STATE")); }
-    catch (const std::invalid_argument& error) {
-      std::fprintf(stderr, "%s\n", error.what());
-      std::exit(2);
-    }
-    try {
-      rope_ = RopeSettingFromEnv();
-      CheckRopeContext(ctx_, rope_, "context");
-    } catch (const std::exception& error) {
-      std::fprintf(stderr, "%s\n", error.what());
-      std::exit(2);
-    }
     const bool streaming = explicit_policy.blocks != 0 || RowPolicyInt("CRUCIBLE_TUNE_ROWS", 1, 0, 1) != 0;
     Loader(dir).Load(m_, streaming);
     rope_tables_ = Scratch<float>((size_t)kRopeModes * kRopeTableFloats);
@@ -167,12 +147,12 @@ class Engine {
     const char* launch_value = crucible::SwitchText("CRUCIBLE_PF_LAUNCH_ROWS");
     pf_launch_rows_ = PrefillLaunchSetting(launch_value, prefill_rows_);
     if (pf_launch_rows_ < 0) {
-      std::fprintf(stderr, "CRUCIBLE_PF_LAUNCH_ROWS must be a multiple of the prefill rows (%d) up to %d, "
+      crucible::SwitchFatal(crucible::FatalText(
+                   "CRUCIBLE_PF_LAUNCH_ROWS must be a multiple of the prefill rows (%d) up to %d, "
                    "and above them only for prefill rows that are a multiple of %d; a \"+T\" suffix (join rows, "
                    "x4-tail) needs launch rows above the prefill rows, T from 1 to the prefill rows less 1, and the "
-                   "sum at most %d\n",
-                   prefill_rows_, kMaxPrefillLaunchRows, kPrefillLaunchCoreRows, kMaxPrefillLaunchRows);
-      std::exit(2);
+                   "sum at most %d",
+                   prefill_rows_, kMaxPrefillLaunchRows, kPrefillLaunchCoreRows, kMaxPrefillLaunchRows));
     }
     // x4-tail: join rows only with "L+T"; else 0, and the row buffers hold the launch rows as before.
     pf_join_rows_ = PrefillJoinSetting(launch_value, prefill_rows_);
@@ -1505,9 +1485,9 @@ class Engine {
       HIP_OK(hipMemcpy(bits.data(), suh, sizeof(uint16_t) * bits.size(), hipMemcpyDeviceToHost));
       return RotateLoraAForExl3F16Scale(site.a, 1, int(site.a.size()), bits.data());
     } catch (const std::invalid_argument& error) {
-      std::fprintf(stderr, "CRUCIBLE_ABLATE error: abl_attn_in of layer %d: %s; unset CRUCIBLE_ABLATE for the stock model\n",
-                   site.layer, error.what());
-      std::exit(2);
+      crucible::SwitchFatal(crucible::FatalText(
+          "CRUCIBLE_ABLATE error: abl_attn_in of layer %d: %s; unset CRUCIBLE_ABLATE for the stock model", site.layer,
+          error.what()));
     }
   }
 
@@ -1517,12 +1497,10 @@ class Engine {
     const char* path = crucible::SwitchText("CRUCIBLE_ABLATE");
     if (const char* mode = crucible::SwitchText("CRUCIBLE_ABLATE_MODE")) {
       if (std::string(mode) != "request") {
-        std::fprintf(stderr, "CRUCIBLE_ABLATE_MODE must be request (or unset for the process-wide ablation)\n");
-        std::exit(2);
+        crucible::SwitchFatal("CRUCIBLE_ABLATE_MODE must be request (or unset for the process-wide ablation)");
       }
       if (!path || !*path) {
-        std::fprintf(stderr, "CRUCIBLE_ABLATE_MODE=request needs CRUCIBLE_ABLATE=FILE\n");
-        std::exit(2);
+        crucible::SwitchFatal("CRUCIBLE_ABLATE_MODE=request needs CRUCIBLE_ABLATE=FILE");
       }
       abl_request_ = true;
     }
@@ -1541,8 +1519,8 @@ class Engine {
       if (!m_.native_fp8_bf16 && !EnvOn("CRUCIBLE_ABLATE_ANY_CHECKPOINT"))
         CheckAblationCheckpoint(*set.pin, m_.L[0].moe.experts[0].K[0], m_.head.K);
     } catch (const std::invalid_argument& error) {
-      std::fprintf(stderr, "CRUCIBLE_ABLATE error: %s; unset CRUCIBLE_ABLATE for the stock model\n", error.what());
-      std::exit(2);
+      crucible::SwitchFatal(
+          crucible::FatalText("CRUCIBLE_ABLATE error: %s; unset CRUCIBLE_ABLATE for the stock model", error.what()));
     }
     if (EnvOn("CRUCIBLE_ABLATE_ANY_CHECKPOINT"))
       std::fprintf(stderr, "CRUCIBLE_ABLATE_ANY_CHECKPOINT=1: checkpoint geometry check skipped (measurement only)\n");
@@ -1638,8 +1616,7 @@ class Engine {
 
   void SetStreamAblate(int stream, bool on) {
     if (on && !abl_request_) {
-      std::fprintf(stderr, "an ablated request needs CRUCIBLE_ABLATE_MODE=request\n");
-      std::exit(2);
+      crucible::SwitchFatal("an ablated request needs CRUCIBLE_ABLATE_MODE=request");
     }
     if (stream < 0) std::abort();
     if (size_t(stream) >= stream_ablate_.size()) stream_ablate_.resize(size_t(stream) + 1, 0);
@@ -1742,13 +1719,11 @@ class Engine {
     }
     // The grid barriers need every block resident; lookahead blocks take CU slots.
     if (PlansFor(1).policy.blocks != 0) {
-      std::fprintf(stderr, "CRUCIBLE_PERSISTENT_GDN=1 needs CRUCIBLE_LOOKAHEAD=0\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_PERSISTENT_GDN=1 needs CRUCIBLE_LOOKAHEAD=0");
     }
     // Its HC read has the VALU arithmetic; R > 1 would use the WMMA one.
     if (hc_wmma_) {
-      std::fprintf(stderr, "CRUCIBLE_PERSISTENT_GDN=1 needs CRUCIBLE_HC_WMMA=0\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_PERSISTENT_GDN=1 needs CRUCIBLE_HC_WMMA=0");
     }
     SequenceState& s = *sequence_;
     GdnArgs g{qkv_, z_, x_, L.gdn.ab, L.gdn.conv, L.gdn.A_log, L.gdn.dt_bias, L.gdn.gamma,
@@ -2907,8 +2882,7 @@ class Engine {
   static int DraftHeadBits() {
     const int bits = ResolveDraftHeadBits(crucible::SwitchText("CRUCIBLE_DRAFT_HEAD"));
     if (bits < 0) {
-      std::fprintf(stderr, "CRUCIBLE_DRAFT_HEAD must be exl3, q4 or q2\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_DRAFT_HEAD must be exl3, q4 or q2");
     }
     return bits;
   }
@@ -2917,8 +2891,7 @@ class Engine {
   static DraftChain DraftChainFromEnv() {
     DraftChain d;
     if (!ResolveDraftChain(crucible::SwitchText("CRUCIBLE_DRAFT_CHAIN"), d)) {
-      std::fprintf(stderr, "CRUCIBLE_DRAFT_CHAIN must be a comma list of hc8, lead and stop=01..99\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_DRAFT_CHAIN must be a comma list of hc8, lead and stop=01..99");
     }
     return d;
   }
@@ -3044,8 +3017,7 @@ class Engine {
   const int moe_b128_ = [] {
     const int v = ResolveMoeB128(crucible::SwitchText("CRUCIBLE_MOE_B128"));
     if (v < 0) {
-      std::fprintf(stderr, "CRUCIBLE_MOE_B128 must be 0, 1, 2, 3 or 12\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_MOE_B128 must be 0, 1, 2, 3 or 12");
     }
     return v;
   }();
@@ -3056,8 +3028,7 @@ class Engine {
   const bool gdn_state_bf16_ = [this] {
     const bool on = GdnStateBf16On();
     if (on && use_pgdn_) {
-      std::fprintf(stderr, "CRUCIBLE_GDN_STATE_BF16=1 needs CRUCIBLE_PERSISTENT_GDN=0\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_GDN_STATE_BF16=1 needs CRUCIBLE_PERSISTENT_GDN=0");
     }
     return on;
   }();
@@ -3066,8 +3037,7 @@ class Engine {
   const int span_rows_ = [] {
     const int n = SpecSpanRows();
     if (n > kMaxRows && GdnVerifyMinRows() > 0) {
-      std::fprintf(stderr, "CRUCIBLE_SPEC_SPAN above 8 needs CRUCIBLE_GDN_VERIFY=0\n");
-      std::exit(2);
+      crucible::SwitchFatal("CRUCIBLE_SPEC_SPAN above 8 needs CRUCIBLE_GDN_VERIFY=0");
     }
     return n;
   }();
@@ -3163,8 +3133,7 @@ class Engine {
     try {
       sw = LoopAdapterSwitchFromEnv();
     } catch (const std::exception& error) {
-      std::fprintf(stderr, "CRUCIBLE_LOOP_ADAPTER error: %s\n", error.what());
-      std::exit(2);
+      crucible::SwitchFatal(crucible::FatalText("CRUCIBLE_LOOP_ADAPTER error: %s", error.what()));
     }
     if (!sw.enabled) return;
     loop_request_ = sw.request_mode;
@@ -3172,8 +3141,7 @@ class Engine {
     try {
       host = LoadLoopAdapterHost(sw.path, sw.max_passes, sw.cd_omega);
     } catch (const std::exception& error) {
-      std::fprintf(stderr, "CRUCIBLE_LOOP_ADAPTER error: %s\n", error.what());
-      std::exit(2);
+      crucible::SwitchFatal(crucible::FatalText("CRUCIBLE_LOOP_ADAPTER error: %s", error.what()));
     }
     loop_cfg_ = host.cfg;
     loop_extra_layers_ = LoopExtraStateLayers(loop_cfg_.ExtraPasses(), loop_cfg_.core_start, loop_cfg_.core_end);
