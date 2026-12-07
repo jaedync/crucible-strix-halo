@@ -1,0 +1,51 @@
+title = "Crucible public gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public tokenizer SHA-256 constants recorded for benchmark reproducibility"
+condition = "AND"
+paths = [
+  '''^bench/suite/manifest\.json$''',
+  '''^bench/suite/conversations/manifest\.json$''',
+  '''^bench/suite/results/2026-10-03-main-c286bda/.*/results\.json$''',
+  '''^bench/tree_draft/manifest\.json$''', # present in historical commit ff7f6551 (scanned in git-history mode)
+  '''^ref/bf16/tokens\.py$''',
+  '''^tools/repro/kl/texts\.json$''',
+]
+regexes = [
+  '''0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3''',
+]
+
+[[allowlists]]
+description = "Constexpr token split expression in QSA long-context kernel"
+condition = "AND"
+paths = [
+  '''^engine/layers/qsa_long\.h$''',
+]
+regexTarget = "line"
+regexes = [
+  '''kQsaSplitTokens\s*=\s*2048/kQsaSplits''',
+]
+
+[[allowlists]]
+description = "Pinned upstream xgrammar source verified by tools/ci/check_vendored.py"
+condition = "AND"
+paths = [
+  '''^third_party/xgrammar/cpp/lark_converter\.cc$''',
+]
+regexes = [
+  '''allow_invalid_utf8''',
+]
+
+[[allowlists]]
+description = "Git blob IDs of pinned upstream xgrammar tokenizer_info files in vendored_pins.json"
+condition = "AND"
+paths = [
+  '''^tools/ci/vendored_pins\.json$''',
+]
+regexTarget = "line"
+regexes = [
+  '''^\s*\["100644",\s*"tokenizer_info[^"]*",\s*"[0-9a-f]{40}"\],?$''',
+]
