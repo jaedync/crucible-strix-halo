@@ -32,8 +32,12 @@ from .tool_stream import Stopped, ToolCallStream, dumps as json_dumps, held as s
 
 ENGINE_NAME = "crucible-qwen4"
 MODEL_NAME = "qwen4-35b-a3b"
-MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
+DENSE_MODEL_NAME = "qwen4-27b"
+MOE_MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
+DENSE_MODEL_TYPES = ("qwen4", "qwen4_text")
+MODEL_TYPES = MOE_MODEL_TYPES + DENSE_MODEL_TYPES
 HIDDEN_SIZE = 2048
+DENSE_INTERMEDIATE_SIZE = 12288
 VOCAB_SIZE = 248320
 MAX_POSITION_EMBEDDINGS = 1048576
 # Qwen/Qwen4-35B-A3B README "Best Practices" (generation_config.json: do_sample true, T 1.0, top_k 20, top_p 0.95): the
@@ -117,13 +121,18 @@ TIKTOKEN_FILENAMES = ("vocab.tiktoken", "qwen.tiktoken", "qwen4.tiktoken")
 ReasoningEffortType: TypeAlias = Literal["xhigh", "high", "low", "off", "none"] | None
 
 
-def is_qwen4(checkpoint) -> bool:
-    """True when checkpoint/config.json identifies Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text, hidden_size 2048)."""
+def _read_config_json(checkpoint) -> dict[str, Any] | None:
     try:
         config = json.loads((Path(checkpoint) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    if not isinstance(config, dict) or config.get("model_type") not in MODEL_TYPES:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def is_qwen4_moe(checkpoint) -> bool:
+    """True when checkpoint/config.json identifies Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text, hidden_size 2048)."""
+    config = _read_config_json(checkpoint)
+    if config is None or config.get("model_type") not in MOE_MODEL_TYPES:
         return False
     text_cfg = config.get("text_config")
     if isinstance(text_cfg, dict) and "hidden_size" in text_cfg:
@@ -131,6 +140,104 @@ def is_qwen4(checkpoint) -> bool:
     else:
         hidden = config.get("hidden_size")
     return hidden == HIDDEN_SIZE
+
+
+def is_qwen4_dense(checkpoint) -> bool:
+    """True when checkpoint/config.json identifies Qwen4 dense (model_type qwen4 / qwen4_text)."""
+    config = _read_config_json(checkpoint)
+    if config is None or config.get("model_type") not in DENSE_MODEL_TYPES:
+        return False
+    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    if text_cfg.get("model_type") not in (None, *DENSE_MODEL_TYPES):
+        return False
+    return True
+
+
+def qwen4_dense_config(checkpoint) -> dict[str, Any]:
+    """Parse and fail-closed validate a Qwen4 dense (qwen4 / qwen4_text) config.json."""
+    config = _read_config_json(checkpoint)
+    if config is None or config.get("model_type") not in DENSE_MODEL_TYPES:
+        raise ValueError(f"checkpoint {checkpoint} is not a qwen4 dense model")
+    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    if text_cfg.get("model_type") not in (None, *DENSE_MODEL_TYPES):
+        raise ValueError(f"unsupported qwen4 text model_type: {text_cfg.get('model_type')}")
+
+    num_experts = text_cfg.get("num_experts", 0) or 0
+    if num_experts != 0:
+        raise ValueError(f"qwen4 dense forbids num_experts={num_experts}")
+    ple_layer_ids = text_cfg.get("ple_layer_ids")
+    if ple_layer_ids:
+        raise ValueError(f"qwen4 dense forbids non-empty ple_layer_ids={ple_layer_ids}")
+
+    hidden_size = int(text_cfg.get("hidden_size", HIDDEN_SIZE))
+    num_layers = int(text_cfg.get("num_hidden_layers", 40))
+    intermediate_size = int(text_cfg.get("intermediate_size", DENSE_INTERMEDIATE_SIZE))
+    hc_count = int(text_cfg.get("hc_count", 4))
+    if hidden_size <= 0 or num_layers <= 0:
+        raise ValueError("qwen4 dense requires positive hidden_size and num_hidden_layers")
+    if intermediate_size <= 0:
+        raise ValueError(f"qwen4 dense requires intermediate_size > 0, got {intermediate_size}")
+    if hc_count <= 1:
+        raise ValueError(f"qwen4 dense requires hc_count > 1, got {hc_count}")
+
+    indexer_n_heads = int(text_cfg.get("indexer_n_heads", 16))
+    indexer_kv_heads = int(text_cfg.get("indexer_kv_heads", 1))
+    indexer_head_dim = int(text_cfg.get("indexer_head_dim", 256))
+    indexer_budget = int(text_cfg.get("indexer_budget", 2048))
+    indexer_compress_ratio = int(text_cfg.get("indexer_compress_ratio", 4))
+    if indexer_kv_heads != 1:
+        raise ValueError(f"qwen4 dense requires indexer_kv_heads=1, got {indexer_kv_heads}")
+    if min(indexer_n_heads, indexer_head_dim, indexer_budget, indexer_compress_ratio) <= 0:
+        raise ValueError("qwen4 dense QSA indexer fields must be positive")
+    if indexer_budget % indexer_compress_ratio != 0:
+        raise ValueError("qwen4 dense requires indexer_budget divisible by indexer_compress_ratio")
+
+    hidden_act = str(text_cfg.get("hidden_act", "silu"))
+    gate = str(text_cfg.get("output_gate_type") or hidden_act)
+    if gate not in ("sigmoid", "silu"):
+        raise ValueError(f"unsupported qwen4 dense output_gate_type: {gate}")
+
+    raw_layers = text_cfg.get("layer_types")
+    if raw_layers is None:
+        interval = int(text_cfg.get("full_attention_interval", 4))
+        if interval <= 0:
+            raise ValueError("qwen4 dense full_attention_interval must be positive")
+        layer_types = [
+            "indexed_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(num_layers)
+        ]
+    else:
+        if not isinstance(raw_layers, list) or len(raw_layers) != num_layers:
+            raise ValueError("qwen4 dense layer_types length must equal num_hidden_layers")
+        layer_types = []
+        for entry in raw_layers:
+            if entry == "linear_attention":
+                layer_types.append("linear_attention")
+            elif entry in ("indexed_attention", "full_attention"):
+                layer_types.append("indexed_attention")
+            else:
+                raise ValueError(f"unsupported qwen4 dense layer_types entry: {entry}")
+
+    return {
+        "model_type": text_cfg.get("model_type") or config.get("model_type"),
+        "hidden_size": hidden_size,
+        "num_hidden_layers": num_layers,
+        "intermediate_size": intermediate_size,
+        "hc_count": hc_count,
+        "indexer_n_heads": indexer_n_heads,
+        "indexer_kv_heads": indexer_kv_heads,
+        "indexer_head_dim": indexer_head_dim,
+        "indexer_budget": indexer_budget,
+        "indexer_compress_ratio": indexer_compress_ratio,
+        "output_gate_type": gate,
+        "layer_types": layer_types,
+        "max_position_embeddings": int(text_cfg.get("max_position_embeddings", MAX_POSITION_EMBEDDINGS)),
+        "has_ple": False,
+    }
+
+
+def is_qwen4(checkpoint) -> bool:
+    """True when checkpoint/config.json identifies a Qwen4 MoE (35B-A3B) or Qwen4 dense (27B) model."""
+    return is_qwen4_moe(checkpoint) or is_qwen4_dense(checkpoint)
 
 
 def template_effort(thinking: bool, word: str | None = None, level: str | None = None) -> str:

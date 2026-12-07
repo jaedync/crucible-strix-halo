@@ -119,7 +119,19 @@ def hy4_start(args, parser):
     args.qwen4 = False
     if hy4_format.is_hy4(args.checkpoint):
         parser.error(f"{args.checkpoint} is a Hy4-flash checkpoint: this release has no engine for it")
-    if qwen4_format.is_qwen4(args.checkpoint):
+    if qwen4_format.is_qwen4_dense(args.checkpoint):
+        try:
+            info = qwen4_format.qwen4_dense_config(args.checkpoint)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.dflash is not None:
+            parser.error("--dflash is only supported for Qwen4-35B-A3B checkpoints")
+        if args.engine is None: args.engine = build / qwen4_format.ENGINE_NAME
+        if not args.model_name: args.model_name = qwen4_format.DENSE_MODEL_NAME
+        args.native_positions = info["max_position_embeddings"]
+        args.qwen4 = True
+        return
+    if qwen4_format.is_qwen4_moe(args.checkpoint):
         if args.engine is None: args.engine = build / qwen4_format.ENGINE_NAME
         if not args.model_name: args.model_name = qwen4_format.MODEL_NAME
         args.native_positions = qwen4_format.MAX_POSITION_EMBEDDINGS
