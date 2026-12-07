@@ -771,6 +771,19 @@ void TestReviewRound1Regressions() {
     bad = g;
     bad.max_context = 0;
     assert(!bad.IsValid());
+    // L1-R2: NaN and Inf floats must be rejected by IsValid().
+    bad = g;
+    bad.rms_norm_eps = std::numeric_limits<float>::quiet_NaN();
+    assert(!bad.IsValid());
+    bad = g;
+    bad.log_scale_n_floor = std::numeric_limits<float>::quiet_NaN();
+    assert(!bad.IsValid());
+    bad = g;
+    bad.log_scale_n_floor = std::numeric_limits<float>::infinity();
+    assert(!bad.IsValid());
+    bad = g;
+    bad.final_logit_softcap = std::numeric_limits<float>::quiet_NaN();
+    assert(!bad.IsValid());
     assert(ink::CarryScratchBytes(g, -4, 2) == 0);
     assert(ink::CarryScratchBytes(g, 4, -2) == 0);
     assert(ink::TotalStreamBytes(g, -1, 2) == 0);
