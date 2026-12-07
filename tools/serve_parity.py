@@ -245,7 +245,7 @@ def parser_for():
         launch.add_argument("--ctx", type=int, default=32768)
         launch.add_argument("--port-base", type=int, default=8830,
                             help="launch: serial uses this port, batch the next one. heads: one port per server.")
-        launch.add_argument("--server-command", default=f"{sys.executable} -m server")
+        launch.add_argument("--server-command", default="build/crucible serve")
         launch.add_argument("--extra", default="", help="Extra server flags for every server, as one string.")
     commands.choices["heads"].add_argument("--blocks", type=head_file, action="append", required=True,
                                            metavar="NAME=FILE", help="A --draft-blocks file to compare. May repeat.")

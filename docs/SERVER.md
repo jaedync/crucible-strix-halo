@@ -5,26 +5,23 @@ It supports text chat and text completions with greedy or exact sampled decoding
 It binds to `127.0.0.1` by default, on port 8790 unless `--port` selects another port.
 `--host ADDRESS` selects another bind address (see [Bind address](#bind-address)).
 It needs no key on loopback or private LAN addresses. A public address needs an API key (see [API key](#api-key)).
-It has no TLS: use a reverse proxy for other machines (see [Remote access](../docs/REMOTE_ACCESS.md)).
+It has no TLS: use a reverse proxy for other machines (see [Remote access](REMOTE_ACCESS.md)).
 It is not a persistent service.
 
 ## Agent clients
 
-See [OpenAI and Pi connections](../docs/OPENAI_CLIENTS.md) for client settings and CPU compatibility checks.
+See [OpenAI and Pi connections](OPENAI_CLIENTS.md) for client settings and CPU compatibility checks.
 Use Chat Completions with text input, streamed usage, and validated function calls, or the Responses API
 (`POST /v1/responses`) or the Anthropic Messages API
 (`POST /v1/messages`) on the same chat code.
 
 ## Run a local server
 
-Follow the [build guide](../docs/BUILD.md) to install Python dependencies.
-Run these commands from the repository root.
-Use a complete checkpoint from the [download guide](../README.md#download-a-model).
+Build the unified Rust `crucible` binary and per-family engine plugins (zero Python required at runtime; see the [build guide](BUILD.md)).
+Use a complete checkpoint from the [install guide](../README.md#install).
 
 ```bash
-make
-CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5"
-python -m server "$CKPT" --engine build/engine/crucible --ctx 32768
+crucible serve "$CKPT" --ctx 32768
 ```
 
 Without `--ctx`, the server uses 262144 tokens, the highest context without YaRN.
@@ -92,17 +89,14 @@ healthCheckTimeout: 600   # seconds to wait for a model to load; the default is 
 models:
   crucible:
     proxy: http://127.0.0.1:${PORT}
-    env:
-      - PYTHONPATH=/path/to/crucible-strix-halo
     cmd: >
-      /path/to/venv/bin/python -m server /path/to/checkpoint
-      --engine /path/to/crucible-strix-halo/build/engine/crucible --port ${PORT}
+      /path/to/crucible serve /path/to/checkpoint
+      --port ${PORT}
 ```
 
 - llama-swap polls `checkEndpoint` (default `/health`) for HTTP 200. `GET /health` answers `{"status":"ok",...}` once the
   engine is ready. The server binds its port only after that. `checkEndpoint: /v1/models` works too.
-- llama-swap has no working-directory setting, so `python -m server` finds the `server` package through
-  `PYTHONPATH`. Use absolute paths in `cmd`.
+- llama-swap launches the unified `crucible serve` binary directly with no Python environment. Use absolute paths in `cmd`.
 - The `Host` rule below applies to `/health` as it does to every other path.
 
 Without a key, strict mode accepts only loopback names and the bind address. This stops DNS rebinding.
@@ -110,7 +104,7 @@ To add a proxy name, set a strict list. The server refuses other `Host` values w
 
 ```bash
 export CRUCIBLE_ALLOWED_HOSTS='127.0.0.1,localhost,[::1],myserver'
-# or: python -m server ... --allowed-host 127.0.0.1 --allowed-host localhost --allowed-host myserver
+# or: crucible serve ... --allowed-host 127.0.0.1 --allowed-host localhost --allowed-host myserver
 ```
 
 - Each entry is `HOST` or `HOST:PORT`. A `HOST` with no port matches any port. The match ignores case, leading zeros
@@ -133,7 +127,7 @@ export CRUCIBLE_ALLOWED_HOSTS='127.0.0.1,localhost,[::1],myserver'
 - Private addresses need no key: loopback (`127.0.0.0/8`, `::1`), RFC1918, link-local (`169.254/16`, `fe80::/10`) and ULA (`fc00::/7`).
 - Public addresses need `--api-key-file`. Wildcards (`0.0.0.0`, `::`), mapped IPv6 and reserved addresses also need it.
   Without the flag, these binds exit with code 2 before the model loads.
-  The one exception is the Docker image: there `0.0.0.0` and `::` start with no key (see [Docker](../docs/DOCKER.md)).
+  The one exception is the Docker image: there `0.0.0.0` and `::` start with no key (see [Docker](DOCKER.md)).
 - An address that is not loopback prints one `WARNING` line at start. With a key, the key is then the only protection.
   In the Docker image with no key, the line says that a published port on all addresses is an open server.
 - Without a key, strict Host mode stays on. It accepts loopback names and the bind address by default.
@@ -183,11 +177,11 @@ slot, and no cache change. A success writes no log line; a refusal writes one `c
 Gateways that use the Anthropic Messages format ask for the input token count before each request. The server
 answers `200 {"input_tokens": N}`. N is the number of prompt IDs that `/v1/chat/completions` prefills for the same
 conversation with the same server flags (template, tools, `--default-thinking`, `--vision`). The count calls the same
-prompt function as the chat path (`Service.prompt_ids` in `server/http.py`). It uses the CPU only: no engine command,
+prompt function as the chat path (`Service::prompt_ids` in `rust/crucible-server/src/service.rs`). It uses the CPU only: no engine command,
 no queue entry, no slot, and no cache change. A query string such as `?beta=true` is accepted.
 The count uses the thinking-on prompt. An Anthropic count body has no `max_tokens`, so the thinking skip (`--min-thinking-tokens`) does not apply.
 
-The request body is an Anthropic Messages body. `server/anthropic.py` maps it to a chat request:
+The request body is an Anthropic Messages body. `rust/crucible-server/src/anthropic.rs` maps it to a chat request:
 
 | Anthropic field | Chat request |
 |---|---|
@@ -224,7 +218,7 @@ The server protects itself against a bad client:
   its length and a sha256 prefix. `--log-engine-errors` also logs that text. Use it only with your own data, because
   the text could quote request content.
 - The server passes only the allowed `CRUCIBLE_*` switches to the engine (`ENGINE_KEEP_SWITCHES` in
-  `server/backend.py`): kernel and layout switches, and switches that print numbers only (timings, draft counts,
+  `rust/crucible-server/src/sched/backend.rs`): kernel and layout switches, and switches that print numbers only (timings, draft counts,
   kill-check counts). It removes every other `CRUCIBLE_*` name, for example the capture, dump and interleave check
   switches, and names the removed switches once on stderr.
   The `kServe` column of the switch registry `engine/switches.h` is the source of this set. A CPU test checks it.
@@ -240,7 +234,7 @@ The server protects itself against a bad client:
   this memory, one fixed request body can give other prompt IDs after a restart, as with session replay (main's
   decision). The token count and the tokenize paths follow the same memory.
   `--content-special-tokens parse` sets the old rule. The startup line names the mode
-  (`Crucible is ready at ... (content special tokens: text)`). `server/content_tokens.py` has the method.
+  (`Crucible is ready at ... (content special tokens: text)`). `rust/crucible-chat/src/content.rs` has the method.
 
 ## Supported request options
 
@@ -262,7 +256,7 @@ The server protects itself against a bad client:
   Null is the default value. A value outside the range gets HTTP 400 that names the field.
   A request with the default values gives the same tokens as a request without the fields.
   On Flash-Next, with speculation on, a penalized request gives the same tokens as with `spec` 0. For Qwen4, see
-  [docs/QWEN4.md](../docs/QWEN4.md#batch-exactness). Logprobs stay the raw model values.
+  [docs/QWEN4.md](QWEN4.md#batch-exactness). Logprobs stay the raw model values.
 - `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
   all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
   With thinking on, the server keeps room for the answer (see below). A thinking request with a `max_tokens` below 1280
@@ -468,9 +462,9 @@ The serial worker (`--serial`) finishes a disconnected request internally before
 This keeps the engine protocol synchronized.
 Without `--conversation-cache-mib`, each request resets the sequence state and the server keeps no conversation state.
 With it, the server keeps prompt snapshots in host memory, and session replay is on by default
-([session replay](../docs/SESSION_REPLAY.md)). A restart clears the cache.
+([session replay](SESSION_REPLAY.md)). A restart clears the cache.
 With `--state-dir`, states also go to the disk and stay over a restart
-([conversation cache](../docs/CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
+([conversation cache](CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
 
 ### Server defaults
 
@@ -529,7 +523,7 @@ Qwen recommends sampling, not greedy decoding (the Crucible default for Flash-Ne
 A Qwen4 checkpoint uses its own card values by default (see above). Example for Flash-Next thinking mode, with all the context room for the output:
 
 ```bash
-python -m server "$CKPT" --engine build/engine/crucible --ctx 32768 \
+crucible serve "$CKPT" --ctx 32768 \
   --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --default-max-tokens max
 ```
 
@@ -538,7 +532,7 @@ the same tokens each time. Sampled output changes with the `seed` field. On Qwen
 server runs matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default speculation) on FP8, `4.08`, and
 `5.05`, and seeded sampled requests with default speculation matched at 4 vs 1 sessions on FP8 and `4.08` (32 of 32);
 for the `CRUCIBLE_SPEC_SPAN=13` EXL3 known limit and full details, see
-[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
+[docs/QWEN4.md](QWEN4.md#batch-exactness).
 
 ## Image input
 
@@ -702,7 +696,7 @@ Sampling uses a keyed draw: each draw depends only on the seed, the absolute tok
 Repeated identical requests with an explicit seed return identical token IDs.
 On Flash-Next, serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
 (`engine/runtime/sampling.h`, keyed sampling law). For Qwen4 batch and speculation limits, see
-[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
+[docs/QWEN4.md](QWEN4.md#batch-exactness).
 
 The CLI also supports optional draft policies and the same sampling parameters.
 Use `--temperature`, `--top-k`, `--top-p`, `--min-p`, and `--seed`.
@@ -720,34 +714,22 @@ Run the CPU tests:
 CRUCIBLE_TEST_CKPT="$CKPT" make test-cpu
 ```
 
-Run these supplemental device tests only with exclusive GPU access.
-On a shared GPU, start each command through `tools/gpu-run` with a 300-second timeout.
+Run the offline Rust server and sanitizer suite (no GPU or Python required):
 
 ```bash
-python -m server.tests.live_server_test "$CKPT"
-python -m server.tests.live_tools_test "$CKPT"
+cargo test --manifest-path rust/Cargo.toml
+bash rust/test_sanitized.sh
 ```
-
-These acceptance tests do not replace shared gate evidence.
-
-It checks a real tool call, its result, streaming deltas, and exact greedy gen IDs.
-It also checks explicit replay with the reported random seed.
-It stops the temporary server and resident engine.
-
-The original server test uses curl and stops its server in a cleanup block.
-It checks exact dump files, exact output IDs, streaming, usage, queueing, and stop IDs.
-It records readiness, time to first token, and decode speed under `results/`.
 
 ## Charter
 
-- **Interface:** the local HTTP API (OpenAI and Anthropic shapes), the chat
-  template, tokenization and tool-call checks. `EngineBackend` and
-  `BatchedEngineBackend` talk to the engine's JSON-line protocol
-  (`engine/serve/serve_protocol.h`, `engine/serve/batched_serve_protocol.h`).
+- **Interface:** the local HTTP API (OpenAI Chat Completions, Responses, and Anthropic Messages), the chat
+  template, tokenization, structured output, and tool-call checks (`rust/crucible-server`, `rust/crucible-chat`).
+  In-process per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`) load via `crucible_plugin_v1`.
 - **Invariants:** binds to `127.0.0.1` unless `--host` says otherwise. A request's output depends only
-  on the request, except with session replay ([session replay](../docs/SESSION_REPLAY.md)). The serial backend is
+  on the request, except with session replay ([session replay](SESSION_REPLAY.md)). The serial backend is
   behind `--serial`.
-- **Allowed dependencies:** `requirements-cpu.txt` and the engine binary.
+- **Allowed dependencies:** the unified Rust binary (`crucible`) and per-family engine plugins; zero Python at runtime.
   Model metadata comes from the engine's `ready` event, not from new
   literals.
 - **Switches:** server flags. Engine switches that the server passes come

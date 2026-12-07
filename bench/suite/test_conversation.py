@@ -36,24 +36,19 @@ class ConversationTests(unittest.TestCase):
                 previous = ids
 
     def test_generator_main_with_cpu_template(self):
-        class Template:
-            special_tokens = {}
-            def __init__(self, checkpoint):
-                self.template = self
-            def render(self, messages, add_generation_prompt, **kwargs):
-                return json.dumps(messages) + ("[GEN]" if add_generation_prompt else "")
         class Tokenizer:
             @staticmethod
             def from_file(path):
                 return Tokenizer()
             def encode(self, text, **kwargs):
                 return SimpleNamespace(ids=[ord(char) for char in text])
-        modules = {"server.template": SimpleNamespace(ChatTemplate=Template),
-                   "tokenizers": SimpleNamespace(Tokenizer=Tokenizer)}
+        modules = {"tokenizers": SimpleNamespace(Tokenizer=Tokenizer)}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "tokenizer.json").write_text("{}")
-            (root / "chat_template.jinja").write_text("cpu test template")
+            (root / "chat_template.jinja").write_text(
+                "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}{% if add_generation_prompt %}[GEN]{% endif %}"
+            )
             argv = ["generate", str(root), "--output", str(root / "out")]
             with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "argv", argv):
                 conversation.main()

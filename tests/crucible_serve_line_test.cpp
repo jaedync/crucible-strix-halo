@@ -82,7 +82,7 @@ class StderrCapture {
 class Env {
  public:
   explicit Env(std::vector<std::pair<std::string, std::string>> values) : values_(std::move(values)) {
-    CHECK(setenv("FAKE_SERVE_COMMAND", "python3 -I " CRUCIBLE_REPO_ROOT "/server/tests/fake_batch_engine.py", 1) == 0);
+    CHECK(setenv("FAKE_SERVE_COMMAND", "python3 -I " CRUCIBLE_REPO_ROOT "/tests/fake_batch_engine.py", 1) == 0);
     for (const auto& [name, value] : values_) CHECK(setenv(name.c_str(), value.c_str(), 1) == 0);
   }
   ~Env() {

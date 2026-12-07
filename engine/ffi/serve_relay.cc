@@ -36,7 +36,7 @@ constexpr int kReapSeconds = 30;        // the wait for a child after its input 
 // status of a bad switch.
 constexpr const char* kChildScript =
     "[ -n \"$FAKE_SERVE_COMMAND\" ] || { echo 'the fake serve line needs FAKE_SERVE_COMMAND (for example python3 "
-    "server/tests/fake_batch_engine.py)' >&2; exit 2; }; eval \"exec $FAKE_SERVE_COMMAND \\\"\\$@\\\"\"";
+    "tests/fake_batch_engine.py)' >&2; exit 2; }; eval \"exec $FAKE_SERVE_COMMAND \\\"\\$@\\\"\"";
 
 std::string ErrnoText(const char* what) { return std::string(what) + ": " + std::strerror(errno); }
 

@@ -6,7 +6,7 @@
   readme_rows.py rows --url http://127.0.0.1:PORT/v1 --kind {crucible,halogen,gufo} --out DIR [--row ROW ...] [--runs 2]
   readme_rows.py table DIR/result.json [...]
 
-`rows` with --ckpt starts `python -m server` in the settings of the README (4 sessions of 262,144 tokens, image input and
+`rows` with --ckpt starts `crucible serve` in the settings of the README (4 sessions of 262,144 tokens, image input and
 MTP on, CRUCIBLE_PF_LAUNCH_ROWS=8192+128 on the 4.05 pack), runs the rows, and stops the server it started. With --url it
 measures a server that already runs (Halogen, Gufo or Crucible): start that server as `docs/RIVALS.md` describes.
 Each run builds the prompts once (tools/h2h_decode.py build: Python standard-library files as tool results, no private
@@ -109,9 +109,17 @@ SERVER_ENV = {"4.05": {"CRUCIBLE_PLE_HOST": "1", "CRUCIBLE_COMPACT_STATE": "1", 
               "3.05": {"CRUCIBLE_PLE_HOST": "1", "CRUCIBLE_COMPACT_STATE": "1"}}   # the 3.05 pack keeps its default launch rows
 
 
+def _crucible_bin():
+    for rel in ("build/crucible", "rust/target/release/crucible"):
+        candidate = ROOT / rel
+        if candidate.is_file():
+            return str(candidate)
+    return "crucible"
+
+
 def server_cmd(ckpt, pack, engine, port=8790):
     """(argv, env words) of the server in the README settings. No sidecar, no tuned draft head file: public files only."""
-    argv = [sys.executable, "-m", "server", str(ckpt), "--engine", str(engine), "--port", str(port), *SERVER_LAYOUT, *SERVER_FIXED]
+    argv = [_crucible_bin(), "serve", str(ckpt), "--engine", str(engine), "--port", str(port), *SERVER_LAYOUT, *SERVER_FIXED]
     return argv, dict(SERVER_ENV[pack])
 
 
@@ -297,7 +305,7 @@ def wait_ready(base, process, timeout_s=900):
 
 
 class StartedServer:
-    """`python -m server` in the README settings. Stops only the process group that it started."""
+    """`crucible serve` in the README settings. Stops only the process group that it started."""
 
     def __init__(self, ckpt, pack, engine, log, port):
         self.argv, words = server_cmd(ckpt, pack, engine, port)

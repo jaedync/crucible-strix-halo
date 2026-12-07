@@ -88,10 +88,31 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
         )
         self.dst = self.t / "exl3-dst"
         self.dst.mkdir()
+        self.payload_sha = hashlib.sha256(self.payload).hexdigest()
+
+    def test_default_base_url_uses_pinned_40_hex_revision(self):
+        import importlib.util
+        import re
+        spec = importlib.util.spec_from_file_location("fetch_qwen4_mtp_bf16", TOOL)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertNotIn("/resolve/main", mod.DEFAULT_BASE_URL)
+        m = re.search(r"/resolve/([0-9a-f]{40})$", mod.DEFAULT_BASE_URL)
+        self.assertIsNotNone(m, f"DEFAULT_BASE_URL must end in a 40-hex commit SHA: {mod.DEFAULT_BASE_URL}")
+        rust_src = (ROOT / "rust/crucible-server/src/cli/mtp_fetch.rs").read_text()
+        self.assertRegex(
+            rust_src,
+            r'pub const DEFAULT_BASE_URL:\s*&str\s*=\s*"' + re.escape(mod.DEFAULT_BASE_URL) + r'";',
+        )
+        self.assertRegex(
+            rust_src,
+            r'pub const EXPECTED_TENSOR_SHA256:\s*&str\s*=\s*"' + re.escape(mod.EXPECTED_TENSOR_SHA256) + r'";',
+        )
 
     def test_extracts_from_local_checkpoint(self):
         r = subprocess.run(
-            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src)],
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", self.payload_sha],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -100,7 +121,7 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
         dtype, shape, raw = read_safetensors_tensor(out, TENSOR_NAME)
         self.assertEqual(dtype, "BF16")
         self.assertEqual(shape, [ROWS, COLS])
-        self.assertEqual(hashlib.sha256(raw).hexdigest(), hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.payload_sha)
 
     def test_fetches_exact_range_over_http(self):
         handler = type("H", (_RangeHandler,), {"root": self.src})
@@ -112,7 +133,8 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
         thread.start()
         base_url = f"http://127.0.0.1:{srv.server_address[1]}"
         r = subprocess.run(
-            [sys.executable, str(TOOL), str(self.dst), "--base-url", base_url, "--allow-insecure-local"],
+            [sys.executable, str(TOOL), str(self.dst), "--base-url", base_url, "--allow-insecure-local",
+             "--expected-sha256", self.payload_sha],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -122,6 +144,67 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
         self.assertEqual(dtype, "BF16")
         self.assertEqual(shape, [ROWS, COLS])
         self.assertEqual(raw, self.payload)
+
+    def test_refuses_sha256_mismatch_and_writes_no_file(self):
+        # Default pinned EXPECTED_TENSOR_SHA256 must reject synthetic payload on both local and HTTP paths.
+        r = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("SHA-256 mismatch", r.stderr)
+        self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
+
+        handler = type("H", (_RangeHandler,), {"root": self.src})
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        r2 = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--base-url", base_url, "--allow-insecure-local"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("SHA-256 mismatch", r2.stderr)
+        self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
+
+    def test_sha256_flag_validation_and_opt_out(self):
+        # Conflicting --expected-sha256 and --no-verify-sha256 must be rejected by argparse.
+        r_conflict = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", self.payload_sha, "--no-verify-sha256"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_conflict.returncode, 2)
+        self.assertIn("not allowed with argument", r_conflict.stderr)
+
+        # Malformed --expected-sha256 must fail fast without writing any file.
+        r_bad = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", "not-a-sha"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("64 hex characters", r_bad.stderr)
+        self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
+
+        # Uppercase + surrounding whitespace is accepted.
+        r_upper = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", f"  {self.payload_sha.upper()}\n"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_upper.returncode, 0, r_upper.stdout + r_upper.stderr)
+        self.assertTrue((self.dst / "mtp_fc_hidden_bf16.safetensors").is_file())
+
+        # Explicit --no-verify-sha256 opt-out succeeds with --force.
+        r_skip = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--no-verify-sha256", "--force"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
 
     def test_refuses_wrong_dtype_or_shape(self):
         bad_src = self.t / "bad-src"

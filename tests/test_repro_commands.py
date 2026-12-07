@@ -40,15 +40,15 @@ def private_hits(argv, env):
 def test_serve_cmd_parses_and_holds_public_settings_only(pack, monkeypatch):
     args = rr.build_parser().parse_args(["serve-cmd", "--ckpt", "/p", "--pack", pack])
     with monkeypatch.context() as m:
-        m.setattr(rr.sys, "executable", CONTRIBUTOR_PYTHON)
+        m.setattr(rr, "_crucible_bin", lambda: CONTRIBUTOR_PYTHON)
         argv, env = rr.server_cmd(args.ckpt, args.pack, args.engine, args.port)
     text = " ".join(argv) + " " + " ".join(env)
     assert "--streams 4 --ctx 262144" in text and "--vision" in text
-    assert argv[0] == CONTRIBUTOR_PYTHON and argv[1:4] == ["-m", "server", "/p"]
+    assert argv[0] == CONTRIBUTOR_PYTHON and argv[1:3] == ["serve", "/p"]
     assert private_hits(argv, env) == []
     assert ("CRUCIBLE_PF_LAUNCH_ROWS" in env) == (pack == "4.05")
     out = run_help("readme_rows.py", "serve-cmd", "--ckpt", "/p", "--pack", pack)
-    assert out.returncode == 0 and "-m server /p" in out.stdout
+    assert out.returncode == 0 and "serve /p" in out.stdout
 
 
 def test_private_guard_still_finds_a_private_path_or_name(monkeypatch):

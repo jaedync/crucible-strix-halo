@@ -56,16 +56,6 @@ def cpu(version, root=ROOT, engine=ENGINE):
     found = re.search(r'#define ENGINE_BUILD_VERSION "([^"]+)"', header.read_text()) if header.is_file() else None
     results.append(check("engine/cli/version.h matches", bool(found) and found.group(1) == version,
                          found.group(1) if found else "no version line"))
-    sys.path.insert(0, str(root))
-    try:
-        import server.http  # noqa: F401
-        import server.update_check  # noqa: F401
-        loaded = True
-    except Exception as error:  # any failure to load the server code is a failed self-test
-        loaded = False
-        results.append(check("server modules load", False, repr(error)))
-    if loaded:
-        results.append(check("server modules load", True))
     if not (engine.is_file() and engine.stat().st_mode & 0o111):
         results.append(check("engine binary exists", False, str(engine)))
     else:

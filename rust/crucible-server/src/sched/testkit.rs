@@ -57,7 +57,7 @@ pub fn fake_options(env: &[(&str, &str)]) -> BatchOptions {
     for (k, val) in env {
         environ.insert(k.to_string(), val.to_string());
     }
-    let fake = repo().join("server/tests/fake_batch_engine.py");
+    let fake = repo().join("tests/fake_batch_engine.py");
     BatchOptions {
         context: 128,
         streams: 2,

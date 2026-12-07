@@ -4,7 +4,6 @@ The unit text comes from the generator of the service CLI (tools/crucible_cli/se
 the tests run the shipped unit. Only the paths and the timing values are changed. Without the generator, a copy of
 the unit text in this file stands in."""
 import http.client
-import importlib.util
 import json
 import os
 import re
@@ -17,7 +16,7 @@ import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-FAKE = REPO / "server/tests/fake_batch_engine.py"
+FAKE = REPO / "tests/fake_batch_engine.py"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "systemd/user"
 
 # The unit of the design (s1) with the placeholders the generator fills; used only when service.py is absent.
@@ -102,7 +101,8 @@ class Unit:
         engine = tmp_path / "engine.sh"
         engine.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
         engine.chmod(0o755)
-        args = [sys.executable, "-m", "server", str(self.checkpoint), "--engine", str(engine), "--ctx", str(ctx),
+        crucible = REPO / "build" / "crucible"
+        args = [str(crucible), "serve", str(self.checkpoint), "--engine", str(engine), "--ctx", str(ctx),
                 "--streams", str(streams), "--port", str(self.port), "--systemd", "--no-update-check", "--lookup", "0"]
         if state:
             args += ["--conversation-cache-mib", "64", "--state-dir", str(self.state_dir)]
@@ -129,12 +129,42 @@ class Unit:
 
     @staticmethod
     def make_checkpoint(root):
-        spec = importlib.util.spec_from_file_location("content_tokens_fixture", REPO / "server/tests/test_content_tokens.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.path.insert(0, str(REPO))
-        spec.loader.exec_module(module)
+        from tokenizers import pre_tokenizers
+        added = ("<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
+                 "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>",
+                 "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>",
+                 "</tool_call>", "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>",
+                 "<|repo_name|>", "<|file_sep|>", "<tool_response>", "</tool_response>", "<think>", "</think>",
+                 "<|audio_start|>", "<|audio_end|>", "<tts_pad>", "<tts_text_bos>", "<tts_text_eod>",
+                 "<tts_text_bos_single>", "<|audio_pad|>")
+        first_added = 248044
+        qwen_split = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
+                      r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+        alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+        merges = [("<", "|"), ("Ġ", "<"), ("|", ">"), ("\u010a", "\u010a"), ("i", "m")]
+        vocab = {character: index for index, character in enumerate(alphabet)}
+        vocab |= {left + right: len(alphabet) + index for index, (left, right) in enumerate(merges)}
+        vocab |= {f"\u0100fill{index}": index for index in range(len(vocab), first_added)}
+        byte_level = {"add_prefix_space": False, "trim_offsets": False, "use_regex": True}
+        spec = {
+            "version": "1.0", "truncation": None, "padding": None, "normalizer": {"type": "NFC"},
+            "added_tokens": [dict(id=first_added + index, content=content, single_word=False, lstrip=False,
+                                  rstrip=False, normalized=False, special=content not in added[14:26])
+                             for index, content in enumerate(added)],
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "behavior": "Isolated", "invert": False, "pattern": {"Regex": qwen_split}},
+                {"type": "ByteLevel", **byte_level, "use_regex": False}]},
+            "post_processor": None,
+            "decoder": {"type": "ByteLevel", **byte_level},
+            "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                      "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                      "vocab": vocab, "merges": [list(pair) for pair in merges]},
+        }
         root.mkdir(parents=True, exist_ok=True)
-        return module.synthetic_checkpoint(root)
+        (root / "tokenizer.json").write_text(json.dumps(spec))
+        template = (REPO / "tests/fixtures/qwen_chat_template.jinja").read_text()
+        (root / "tokenizer_config.json").write_text(json.dumps({"chat_template": template}))
+        return root
 
     # ----- systemd
     def show(self, *props):

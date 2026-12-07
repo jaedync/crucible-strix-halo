@@ -11,7 +11,10 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub const DEFAULT_BASE_URL: &str = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main";
+/// Pinned pre-1207 revision of `Qwen/Qwen4-35B-A3B-FP8` whose `mtp.fc_hidden.weight` matches `EXPECTED_TENSOR_SHA256`.
+/// Never use `/resolve/main`: upstream HF updates can change `mtp.*` weights and break pre-1207 EXL3 packs.
+pub const DEFAULT_BASE_URL: &str =
+    "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/4d35041fcd017a5608bd83bb65388757919d029c";
 pub const TENSOR_NAME: &str = "mtp.fc_hidden.weight";
 pub const EXL3_TRELLIS_NAME: &str = "mtp.fc_hidden.trellis";
 pub const OUTPUT_NAME: &str = "mtp_fc_hidden_bf16.safetensors";
@@ -126,8 +129,9 @@ fn parse_header_len(raw: &[u8]) -> Result<u64, String> {
 fn verify_sha256(raw: &[u8], expected: Option<&str>) -> Result<String, String> {
     let digest = hex_digest(&Sha256::digest(raw));
     if let Some(want) = expected {
-        if digest != want {
-            return Err(format!("{OUTPUT_NAME}: SHA-256 mismatch (expected {want}, got {digest})"));
+        let want_norm = want.trim().to_ascii_lowercase();
+        if digest != want_norm {
+            return Err(format!("{OUTPUT_NAME}: SHA-256 mismatch (expected {want_norm}, got {digest})"));
         }
     }
     Ok(digest)
@@ -342,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn default_base_url_uses_pinned_40_hex_revision() {
+        assert!(!DEFAULT_BASE_URL.contains("/resolve/main"), "unpinned URL: {DEFAULT_BASE_URL}");
+        let rev = DEFAULT_BASE_URL
+            .rsplit_once("/resolve/")
+            .map(|(_, r)| r)
+            .expect("DEFAULT_BASE_URL must contain /resolve/<sha>");
+        assert_eq!(rev.len(), 40, "expected 40-hex commit SHA, got {rev:?}");
+        assert!(rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "non-hex rev: {rev:?}");
+        assert_eq!(rev, "4d35041fcd017a5608bd83bb65388757919d029c");
+        let defaults = MtpFetchOptions::default();
+        assert_eq!(defaults.base_url, DEFAULT_BASE_URL);
+        assert_eq!(defaults.expected_sha256.as_deref(), Some(EXPECTED_TENSOR_SHA256));
+    }
+
+    #[test]
     fn needs_mtp_patch_and_offline_fail_closed() {
         let dir = std::env::temp_dir().join(format!("crucible-mtp-need-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -386,19 +405,26 @@ mod tests {
         let shard = make_mock_shard(&raw);
         let index = br#"{"weight_map":{"mtp.fc_hidden.weight":"shard-32.safetensors"}}"#.to_vec();
 
-        // Bad SHA-256 must fail closed and leave no file behind.
+        // Default pinned EXPECTED_TENSOR_SHA256 must fail closed on HTTP fetch and leave no file behind.
         let (url_bad, h1) = spawn_range_server(index.clone(), shard.clone());
         let bad_opts = MtpFetchOptions {
             base_url: url_bad,
-            expected_sha256: Some("0".repeat(64)),
             allow_insecure_local: true,
-            offline: false,
-            force: false,
+            ..MtpFetchOptions::default()
         };
         let err = ensure_mtp_patch(&dir, &bad_opts).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "err={err}");
         assert!(!dir.join(OUTPUT_NAME).exists());
         let _ = h1.join();
+
+        // fetch_or_extract (--from-local) must also enforce default EXPECTED_TENSOR_SHA256 fail-closed.
+        let src_dir = dir.join("local-src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("model.safetensors.index.json"), &index).unwrap();
+        fs::write(src_dir.join("shard-32.safetensors"), &shard).unwrap();
+        let err_local = fetch_or_extract(&dir, Some(&src_dir), &MtpFetchOptions::default()).unwrap_err();
+        assert!(err_local.contains("SHA-256 mismatch"), "err={err_local}");
+        assert!(!dir.join(OUTPUT_NAME).exists());
 
         // Good SHA-256 downloads, verifies, and writes a readable safetensors patch file.
         let (url_ok, h2) = spawn_range_server(index, shard);

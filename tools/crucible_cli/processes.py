@@ -25,14 +25,15 @@ def process_name(entry):
 
 
 def crucible_servers(host, repo):
-    """This user's hand-started servers of the install REPO (python -m server with REPO as its working folder)."""
+    """This user's hand-started servers of the install REPO (crucible serve or legacy -m server in REPO)."""
     found = []
     for entry in own_processes(host):
         try:
             argv = (entry / 'cmdline').read_bytes().split(b'\0')
             cwd = (entry / 'cwd').resolve(strict=True)
+            is_unified = len(argv) >= 2 and os.path.basename(argv[0]) == b'crucible' and argv[1] == b'serve'
             is_module = any(argv[i:i + 2] == [b'-m', b'server'] for i in range(len(argv) - 1))
-            if is_module and cwd == Path(repo).resolve():
+            if (is_unified or is_module) and cwd == Path(repo).resolve():
                 found.append((int(entry.name), process_name(entry)))
         except OSError:
             continue

@@ -5,8 +5,8 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export CRUCIBLE_FFI_SANITIZE=1
-asan="$(gcc -print-file-name=libasan.so)"
-[ -f "$asan" ] || { echo "no libasan.so from gcc" >&2; exit 2; }
+asan="$("${CXX:-gcc}" -print-file-name=libasan.so)"
+[ -f "$asan" ] || { echo "no libasan.so from ${CXX:-gcc}" >&2; exit 2; }
 # A failed build must fail the run: a crate that does not build has no test program, and the others would still pass.
 build_log="$(mktemp)"
 artifacts="$(mktemp)"

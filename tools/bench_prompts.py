@@ -406,25 +406,14 @@ def build_prompt_ids(
 def load_checkpoint_encoders(
     checkpoint: str | Path,
 ) -> tuple[str, Callable[[str], list[int]], Callable[[str], list[int]]]:
-    """Load Crucible's ModelTokenizer and return (chat_format, encode_plain, encode_special)."""
-    repo = Path(__file__).resolve().parents[1]
-    if str(repo) not in sys.path:
-        sys.path.insert(0, str(repo))
-    from server.tokenization import ModelTokenizer  # noqa: E402
+    """Load the checkpoint tokenizer directly and return (chat_format, encode_plain, encode_special)."""
+    from tokenizers import Tokenizer  # noqa: E402
 
-    mt = ModelTokenizer(Path(checkpoint))
-    if mt.qwen4:
-        qtok = mt.qwen4_tokenizer
-
-        def encode_plain(text: str) -> list[int]:
-            return qtok.tokenize_segment(text, allow_special=False)
-
-        def encode_special(text: str) -> list[int]:
-            return qtok.tokenize_segment(text, allow_special=True)
-
-        return "qwen4", encode_plain, encode_special
-
-    tok = mt.tokenizer
+    ckpt = Path(checkpoint)
+    cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8")) if (ckpt / "config.json").is_file() else {}
+    model_type = str(cfg.get("model_type") or "")
+    chat_format = "qwen4" if model_type.startswith("qwen4") else "flashnext"
+    tok = Tokenizer.from_file(str(ckpt / "tokenizer.json"))
     specials = {
         s: tok.token_to_id(s)
         for s in ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
@@ -437,7 +426,7 @@ def load_checkpoint_encoders(
     def encode_special_fn(text: str) -> list[int]:
         return _encode_control_sequence(text, specials, encode_plain_fn)
 
-    return "flashnext", encode_plain_fn, encode_special_fn
+    return chat_format, encode_plain_fn, encode_special_fn
 
 
 def _encode_control_sequence(

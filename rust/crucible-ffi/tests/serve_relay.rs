@@ -20,8 +20,8 @@ struct Fake {
 impl Fake {
     fn new(switches: &[(&'static str, &str)]) -> Fake {
         let lock = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server/tests/fake_batch_engine.py");
-        let script = script.canonicalize().expect("server/tests/fake_batch_engine.py");
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake_batch_engine.py");
+        let script = script.canonicalize().expect("tests/fake_batch_engine.py");
         std::env::set_var("FAKE_SERVE_COMMAND", format!("python3 -I {}", script.display()));
         for (name, value) in switches {
             std::env::set_var(name, value);

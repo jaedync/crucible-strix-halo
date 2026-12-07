@@ -439,8 +439,9 @@ def run_serve_probe(
     port = port or _pick_free_port()
     base_url = f"http://127.0.0.1:{port}"
     prompts = SERVER_PROMPTS[:prompt_count]
+    crucible_bin = Path(repo) / "build" / "crucible"
     cmd = server_cmd or [
-        python_exe, "-m", "server", str(checkpoint),
+        str(crucible_bin if crucible_bin.is_file() else "crucible"), "serve", str(checkpoint),
         "--engine", str(engine),
         "--ctx", str(ctx),
         "--streams", str(streams),

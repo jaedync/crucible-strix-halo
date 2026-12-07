@@ -29,13 +29,13 @@ These documents are part of the public source tree.
 | [THIRD_PARTY.md](THIRD_PARTY.md) | Third-party software and the model license |
 | [oracle/](oracle/) | The fp64 oracle tables of Gate 1 |
 
-The server guide is [server/README.md](../server/README.md).
+The server guide is [docs/SERVER.md](SERVER.md).
 Each module also has a charter `README.md` in its directory.
 
 ## Features
 
 - Exact speculative decoding on Flash-Next with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check); Qwen4 limits: [QWEN4.md](QWEN4.md#batch-exactness)).
-- Local OpenAI-compatible server: chat, streaming, tools, up to 8 sessions on one engine ([server guide](../server/README.md)).
+- Local OpenAI-compatible server: chat, streaming, tools, up to 8 sessions on one engine ([server guide](SERVER.md)).
 - Conversation cache with an optional disk tier (`--state-dir`) ([session replay](SESSION_REPLAY.md)).
 - Image input, opt-in with `--vision`. No video.
 - EXL3 packs from 2.18 to 4.18 bits per weight load. The qualified packs are 3.05 and 4.05 ([changelog](../CHANGELOG.md)).

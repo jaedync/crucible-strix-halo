@@ -86,7 +86,7 @@ fn plugin_load_rejects_missing_or_non_plugin_library() {
 #[test]
 fn plugin_serve_line_runs_batch_v1_lifecycle() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let script = repo_root().join("server/tests/fake_batch_engine.py");
+    let script = repo_root().join("tests/fake_batch_engine.py");
     let py = std::env::var("CRUCIBLE_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
     let saved = std::env::var("FAKE_SERVE_COMMAND").ok();
     std::env::set_var("FAKE_SERVE_COMMAND", format!("{py} {}", script.display()));

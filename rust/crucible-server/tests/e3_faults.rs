@@ -306,7 +306,7 @@ impl Drop for EnvGuard {
 }
 
 fn start_relay_backend(extra_env: &[(&str, &str)]) -> (EnvGuard, Arc<BatchedEngineBackend>) {
-    let fake = repo_root().join("server/tests/fake_batch_engine.py");
+    let fake = repo_root().join("tests/fake_batch_engine.py");
     let cmd = format!("{} {}", python_exe(), fake.display());
     let mut env_pairs: Vec<(&str, &str)> =
         vec![("FAKE_SERVE_COMMAND", &cmd), ("FAKE_SLOT_CONTEXTS", "128,128"), ("FAKE_DELAY", "0.002")];

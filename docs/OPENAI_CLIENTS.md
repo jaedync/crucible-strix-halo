@@ -17,12 +17,12 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
   the prompt size that Chat Completions prefills for the same conversation. It does no generation. The field
   mapping (system, text, thinking, `tool_use`, `tool_result`, tools, `tool_choice`, thinking and effort) is in
-  `server/README.md`. It never applies the thinking skip, so its count can differ from what a served request
+  `docs/SERVER.md`. It never applies the thinking skip, so its count can differ from what a served request
   prefills.
   Generation with an Anthropic body uses `POST /v1/messages` (see "Anthropic Messages API").
 
 - Tokenize and template: `POST /tokenize` (also `/v1/tokenize`) and `POST /apply-template` use the OpenAI-compatible
-  shapes. They return the prompt IDs or the prompt text of a request and do no generation. See `server/README.md`.
+  shapes. They return the prompt IDs or the prompt text of a request and do no generation. See `docs/SERVER.md`.
 
 - Readiness: `GET /health` returns `{"status":"ok","sessions":N,"context":C}` when the engine is ready (the real slot
   count and `--ctx`), and HTTP 503 after it stops.
@@ -30,9 +30,9 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 The server needs no key on loopback or a private LAN address. An unkeyed LAN start prints a warning.
 Use `./crucible setup --api-key` to require a key, or `--no-api-key` to stop using it on a private address.
 With `--api-key-file` it needs the key on every route but `/health`:
-set the key as the API key of the client (see `server/README.md`, API key).
+set the key as the API key of the client (see `docs/SERVER.md`, API key).
 Keep it on loopback or behind a reverse proxy (see `docs/REMOTE_ACCESS.md`). Do not expose it to an untrusted network.
-See `server/README.md` for server startup.
+See `docs/SERVER.md` for server startup.
 
 If the agent runs on another machine, use a foreground SSH tunnel:
 
@@ -97,7 +97,7 @@ The field is always on. A client that does not know it ignores it.
 ## Token limits and stop sequences
 
 Use `max_tokens` or `max_completion_tokens`, but not both.
-A request that sends neither field takes the server default (see `server/README.md`, "Server defaults").
+A request that sends neither field takes the server default (see `docs/SERVER.md`, "Server defaults").
 Send one when you need a specific limit.
 The prompt and requested output must fit the server context.
 The finish reason is `stop`, `length`, or `tool_calls`.
@@ -123,7 +123,7 @@ The launcher `./crucible` passes `--max-body-mib 16`, so its limit is 16 MiB.
 A request body above the limit returns HTTP 413.
 A client address above `--max-requests-per-client` returns HTTP 429. This limit is off by default.
 A full or failed engine queue returns HTTP 503.
-Invalid generated function calls come back as content with `usage.tool_call_fallback` (see server/README.md, "Tool calls").
+Invalid generated function calls come back as content with `usage.tool_call_fallback` (see docs/SERVER.md, "Tool calls").
 Multiple output choices are not supported.
 A JSON Schema keyword that the grammar cannot enforce returns HTTP 400 `constraint_keyword` with its JSON pointer.
 The grammar is stricter than JSON Schema in six named cases.
@@ -157,7 +157,7 @@ The thinking fields are `enable_thinking`, `chat_template_kwargs`, and `reasonin
 The thinking budget field is `max_thinking_tokens`.
 `thinking_budget_tokens`, `thinking_budget`, and `thinking_token_budget` are aliases.
 
-`server/README.md` "Supported request options" gives the accepted values and the thinking rules for these fields.
+`docs/SERVER.md` "Supported request options" gives the accepted values and the thinking rules for these fields.
 Its "Server defaults" subsection gives the flags that set a default.
 
 The server refuses every unknown request field outside the allow-list of "Lenient request fields" with HTTP 400.
@@ -169,7 +169,7 @@ It ignores only the allow-listed fields, which cannot change the tokens.
 Other fields that another OpenAI-compatible server accepts can fail here.
 The server applies `presence_penalty` and `frequency_penalty` (from `-2` to `2`) and `repetition_penalty`
 (from `0.01` to `2`). Null is the default value. A value outside the range returns HTTP 400.
-`server/README.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
+`docs/SERVER.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
 mask applies after them, so a penalty never lets a token through that the grammar refuses.
 `response_format` takes `text`, `json_object` and `json_schema` (chat completions only). `/v1/responses` and
 `/v1/messages` use their own fields for it (see "Structured output on the adapters").
@@ -244,7 +244,7 @@ The server can drop thinking from a chat request that asks for it, so do not ass
 present.
 It does that when thinking is on, no thinking budget is set, and the room left for thinking is small.
 Detect a drop with `usage.completion_tokens_details.reasoning_skipped_by`, which is `min_thinking_tokens`.
-`server/README.md`, `--min-thinking-tokens`, gives the threshold, the exact rule, and the ways to turn it off.
+`docs/SERVER.md`, `--min-thinking-tokens`, gives the threshold, the exact rule, and the ways to turn it off.
 
 ## OpenAI Responses API
 
@@ -275,7 +275,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
   compatible with strict mode." On an engine with no structured output, the tool falls back too.
   Chat Completions keep no grammar for a tool without `strict`. The engine compiles
   the grammar after the server checks: a compile refusal stays HTTP 400 and does not fall back. The prompt never
-  holds a `strict` flag that the server set (`server/responses_strict.py`).
+  holds a `strict` flag that the server set (`rust/crucible-server/src/responses_strict.rs`).
 - `reasoning.effort` uses the `reasoning_effort` levels of Chat Completions (`none` turns thinking off).
   `reasoning.summary` is accepted and has no effect: the reply gives the reasoning text itself.
 - `text.format` type `text`, `json_schema` or `json_object`. A JSON format gets the grammar of the chat field
@@ -323,9 +323,9 @@ print(response.output_text)
 ## Structured output on the adapters
 
 `/v1/responses` and `/v1/messages` map their answer format field to the chat field `response_format`
-(`server/responses_api.py` `text_format`, `server/anthropic.py` `output_format`). So the request gets the same
-grammar, the same refused JSON Schema keywords and the same limits as the equal chat request. A CPU test checks that
-the engine constraint and the prompt are equal (`server/tests/test_structured_formats.py`).
+(`rust/crucible-server/src/responses_api.rs` `text_format`, `rust/crucible-server/src/anthropic.rs` `output_format`). So the request gets the same
+grammar, the same refused JSON Schema keywords and the same limits as the equal chat request. Rust tests check that
+the engine constraint and the prompt are equal (`rust/crucible-server`).
 
 | API field | Value | Chat field `response_format` |
 |---|---|---|
@@ -336,7 +336,7 @@ the engine constraint and the prompt are equal (`server/tests/test_structured_fo
 | Anthropic `output_config.format` | `{"type":"json_schema", "schema"}` | `{"type":"json_schema", "json_schema": {"schema"}}` |
 
 - The server enforces the schema at every value of `strict`: `true`, `false`, `null` or absent. The OpenAI default is
-  `false`. The constant `STRICT_DEFAULT` in `server/structured.py` holds the value that a missing `strict` takes
+  `false`. The constant `STRICT_DEFAULT` in `rust/crucible-server/src/structured.rs` holds the value that a missing `strict` takes
   (`true`). A Responses reply echoes the format in `text.format`, with `strict` at this value.
 - A null `description` or `strict` in `text.format` counts as absent.
 - The answer is the JSON text: on `/v1/responses` the `output_text` of the `message` item (and `output_text` in the
@@ -355,7 +355,7 @@ the engine constraint and the prompt are equal (`server/tests/test_structured_fo
 `POST /v1/messages` takes an Anthropic Messages body. The server maps it to a chat request, so the prompt, the
 sampling and the tokens are the same as for the equal `/v1/chat/completions` request. A CPU test checks that the
 prompt bytes and the engine request are equal. The message, tool and thinking mapping is the table of
-`server/README.md`, "Token count". A query string such as `?beta=true` is accepted.
+`docs/SERVER.md`, "Token count". A query string such as `?beta=true` is accepted.
 
 - Base URL: `http://127.0.0.1:8790` (the SDK adds `/v1/messages`).
 - API key: any dummy value. With `--api-key-file`, send the key as `x-api-key` or as a bearer token.
@@ -466,7 +466,7 @@ For thinking, make these changes to the model entry:
 
 Pi then sends `reasoning_effort`. The server returns the reasoning in `reasoning_content`.
 Pi stores that reasoning and sends it back in later turns, as the chat template expects.
-`server/tests/pi_thinking_client.mjs` tests this profile.
+The Rust server test suite (`rust/crucible-server`) tests this profile.
 
 The server keeps conversation state only with `--conversation-cache-mib`.
 Pi sends the complete history in each turn. A later turn is fast only when its early tokens do not change.
@@ -481,30 +481,12 @@ The Pi source file `pi-ai/dist/api/openai-completions.js` shows the request flag
 
 ## CPU compatibility checks
 
-Install the test SDK in a private environment:
+Run the offline Rust server and sanitizer suite (no Python or GPU required):
 
 ```bash
-python3 -m venv .venv-sdk
-.venv-sdk/bin/python -m pip install -r server/tests/requirements-sdk.txt Jinja2 tokenizers
-.venv-sdk/bin/python -m unittest server.tests.test_openai_sdk server.tests.test_openai_backend server.tests.test_stop_sequences
+cargo test --manifest-path rust/Cargo.toml
+bash rust/test_sanitized.sh
 ```
-
-The HTTP tests use loopback port 8790.
-Run only one such suite at a time.
-The optional Pi transport check needs Node and `CRUCIBLE_PI_AI_DIR`:
-
-```bash
-CRUCIBLE_PI_AI_DIR=/path/to/pi-ai \
-  .venv-sdk/bin/python -m unittest server.tests.test_openai_sdk
-```
-
-The Pi check also runs Pi's agent loop. It needs the `pi-agent-core` package beside `pi-ai`.
-It checks that Pi does not run a streamed call that the server judges invalid, and that the loop continues.
-Add `server.tests.test_thinking` to the command to check the thinking profile.
 
 The tests cover text, streams, multiple calls, tool policies, tool results, token limits, stops, usage, models, errors, and cancellation.
-They also check Unicode, repeated stop prefixes, and cross-request native protocol draining.
-
-To run the same SDK tests against a running server, set `CRUCIBLE_LIVE_BASE_URL` to its root URL (for example
-`http://127.0.0.1:8790`). The tests that need the CPU fake backend then skip, and `server/tests/test_sdk_live.py` runs
-its live cases.
+They also check Unicode, repeated stop prefixes, Responses and Anthropic Messages adapters, and cross-request native protocol draining.

@@ -575,7 +575,7 @@ fn stop_times() -> StopTimes {
         grace: number_after(&header, "kStateTermGrace = "),
         input_wait: number_after(&header, "kStateInputWait = "),
         drain: number_after(&read("engine/serve/handover_spill.h"), "kHandoverDrainSeconds = "),
-        join: number_after(&read("server/sd_notify.py"), "self.thread.join(timeout="),
+        join: number_after(&read("rust/crucible-server/src/cli/sd_notify.rs"), "pub const STOP_JOIN_SECONDS: u64 = "),
         stop_unit: number_after(stop_line, "TimeoutStopSec="),
     }
 }

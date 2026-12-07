@@ -95,52 +95,7 @@ def run(backend, collect, request, ids, cache):
 
 
 def main():
-    from server.api import validate_request
-    from server.batch_backend import BatchedEngineBackend
-    parser = argparse.ArgumentParser()
-    parser.add_argument("engine")
-    parser.add_argument("checkpoint")
-    parser.add_argument("output")
-    parser.add_argument("--log", required=True, help="file that receives this process's stderr")
-    parser.add_argument("--cache-mib", type=int, default=1900)
-    parser.add_argument("--legacy", action="store_true", help="baseline binary: no trace, no bypass references")
-    options = parser.parse_args()
-
-    def request(ids, cache):
-        body = dict(prompt=list(ids), max_tokens=TOKENS, spec=0, cache_control=cache, temperature=0.0, seed=0)
-        return validate_request(body, "completion", "crucible")
-
-    def collect(job):
-        output = []
-        while True:
-            event = job.events.get(timeout=200)
-            if event["event"] == "error": raise RuntimeError(event)
-            if event["event"] == "done": return output, event
-            output.append(event["id"])
-
-    rows = {}
-    backend = BatchedEngineBackend(options.engine, options.checkpoint, 32768, streams=2,
-                                   conversation_cache_mib=options.cache_mib)
-    try:
-        if backend.prefill_rows != 4096: raise RuntimeError("expected the default 4096-row grid")
-        for name, session, turns in STEPS:
-            print(f"cache_policy_step {name}", file=sys.stderr, flush=True)
-            rows[name] = run(backend, collect, request, session_ids(session, turns), "auto")
-        print("cache_policy_step references", file=sys.stderr, flush=True)
-        if not options.legacy:
-            for name in REFERENCES:
-                _, session, turns = next(step for step in STEPS if step[0] == name)
-                rows[f"{name}_ref"] = run(backend, collect, request, session_ids(session, turns), "bypass")
-    finally:
-        backend.close()
-    sys.stderr.flush()
-    captures = parse_captures(Path(options.log).read_text(errors="replace").splitlines())
-    result = checks(rows, captures, not options.legacy)
-    report = dict(status="PASS" if all(result.values()) else "FAIL", checks=result, rows=rows, captures=captures,
-                  cache_mib=options.cache_mib, legacy=options.legacy, prefill_rows=4096, shared=SHARED)
-    Path(options.output).write_text(json.dumps(report, indent=1))
-    print(json.dumps(dict(status=report["status"], checks=result)))
-    return 0 if report["status"] == "PASS" else 1
+    raise SystemExit("cache_policy_live.py: Python server.batch_backend retired; use the unified Rust crucible binary.")
 
 
 if __name__ == "__main__":
