@@ -142,49 +142,68 @@ def is_qwen4_moe(checkpoint) -> bool:
     return hidden == HIDDEN_SIZE
 
 
+def _require_int(cfg: dict[str, Any], key: str, default: int) -> int:
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"qwen4 dense field {key} must be an integer, got {type(val).__name__}")
+    return val
+
+
 def is_qwen4_dense(checkpoint) -> bool:
     """True when checkpoint/config.json identifies Qwen4 dense (model_type qwen4 / qwen4_text)."""
     config = _read_config_json(checkpoint)
-    if config is None or config.get("model_type") not in DENSE_MODEL_TYPES:
-        return False
-    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
-    if text_cfg.get("model_type") not in (None, *DENSE_MODEL_TYPES):
-        return False
-    return True
+    return config is not None and config.get("model_type") in DENSE_MODEL_TYPES
 
 
 def qwen4_dense_config(checkpoint) -> dict[str, Any]:
     """Parse and fail-closed validate a Qwen4 dense (qwen4 / qwen4_text) config.json."""
+    import math
+
     config = _read_config_json(checkpoint)
     if config is None or config.get("model_type") not in DENSE_MODEL_TYPES:
         raise ValueError(f"checkpoint {checkpoint} is not a qwen4 dense model")
-    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    raw_text_cfg = config.get("text_config")
+    if "text_config" in config and raw_text_cfg is not None and not isinstance(raw_text_cfg, dict):
+        raise ValueError("qwen4 dense text_config must be an object or null")
+    text_cfg = raw_text_cfg if isinstance(raw_text_cfg, dict) else config
     if text_cfg.get("model_type") not in (None, *DENSE_MODEL_TYPES):
         raise ValueError(f"unsupported qwen4 text model_type: {text_cfg.get('model_type')}")
 
-    num_experts = text_cfg.get("num_experts", 0) or 0
-    if num_experts != 0:
-        raise ValueError(f"qwen4 dense forbids num_experts={num_experts}")
-    ple_layer_ids = text_cfg.get("ple_layer_ids")
-    if ple_layer_ids:
-        raise ValueError(f"qwen4 dense forbids non-empty ple_layer_ids={ple_layer_ids}")
+    raw_experts = text_cfg.get("num_experts")
+    if raw_experts is not None:
+        if isinstance(raw_experts, bool) or not isinstance(raw_experts, int) or raw_experts != 0:
+            raise ValueError(f"qwen4 dense forbids num_experts={raw_experts!r}")
+    raw_ple = text_cfg.get("ple_layer_ids")
+    if raw_ple is not None:
+        if not isinstance(raw_ple, list) or len(raw_ple) > 0:
+            raise ValueError(f"qwen4 dense forbids ple_layer_ids={raw_ple!r}")
 
-    hidden_size = int(text_cfg.get("hidden_size", HIDDEN_SIZE))
-    num_layers = int(text_cfg.get("num_hidden_layers", 40))
-    intermediate_size = int(text_cfg.get("intermediate_size", DENSE_INTERMEDIATE_SIZE))
-    hc_count = int(text_cfg.get("hc_count", 4))
-    if hidden_size <= 0 or num_layers <= 0:
-        raise ValueError("qwen4 dense requires positive hidden_size and num_hidden_layers")
+    hidden_size = _require_int(text_cfg, "hidden_size", HIDDEN_SIZE)
+    num_layers = _require_int(text_cfg, "num_hidden_layers", 40)
+    intermediate_size = _require_int(text_cfg, "intermediate_size", DENSE_INTERMEDIATE_SIZE)
+    hc_count = _require_int(text_cfg, "hc_count", 4)
+    head_dim = _require_int(text_cfg, "head_dim", 256)
+    max_pos = _require_int(text_cfg, "max_position_embeddings", MAX_POSITION_EMBEDDINGS)
+    if hidden_size <= 0:
+        raise ValueError(f"qwen4 dense requires hidden_size > 0, got {hidden_size}")
+    if num_layers <= 0 or num_layers > 1024:
+        raise ValueError(f"qwen4 dense requires num_hidden_layers in [1, 1024], got {num_layers}")
     if intermediate_size <= 0:
         raise ValueError(f"qwen4 dense requires intermediate_size > 0, got {intermediate_size}")
     if hc_count <= 1:
         raise ValueError(f"qwen4 dense requires hc_count > 1, got {hc_count}")
+    if head_dim <= 0:
+        raise ValueError(f"qwen4 dense requires head_dim > 0, got {head_dim}")
+    if max_pos <= 0:
+        raise ValueError(f"qwen4 dense requires max_position_embeddings > 0, got {max_pos}")
 
-    indexer_n_heads = int(text_cfg.get("indexer_n_heads", 16))
-    indexer_kv_heads = int(text_cfg.get("indexer_kv_heads", 1))
-    indexer_head_dim = int(text_cfg.get("indexer_head_dim", 256))
-    indexer_budget = int(text_cfg.get("indexer_budget", 2048))
-    indexer_compress_ratio = int(text_cfg.get("indexer_compress_ratio", 4))
+    indexer_n_heads = _require_int(text_cfg, "indexer_n_heads", 16)
+    indexer_kv_heads = _require_int(text_cfg, "indexer_kv_heads", 1)
+    indexer_head_dim = _require_int(text_cfg, "indexer_head_dim", 256)
+    indexer_budget = _require_int(text_cfg, "indexer_budget", 2048)
+    indexer_compress_ratio = _require_int(text_cfg, "indexer_compress_ratio", 4)
     if indexer_kv_heads != 1:
         raise ValueError(f"qwen4 dense requires indexer_kv_heads=1, got {indexer_kv_heads}")
     if min(indexer_n_heads, indexer_head_dim, indexer_budget, indexer_compress_ratio) <= 0:
@@ -192,14 +211,30 @@ def qwen4_dense_config(checkpoint) -> dict[str, Any]:
     if indexer_budget % indexer_compress_ratio != 0:
         raise ValueError("qwen4 dense requires indexer_budget divisible by indexer_compress_ratio")
 
-    hidden_act = str(text_cfg.get("hidden_act", "silu"))
-    gate = str(text_cfg.get("output_gate_type") or hidden_act)
-    if gate not in ("sigmoid", "silu"):
-        raise ValueError(f"unsupported qwen4 dense output_gate_type: {gate}")
+    rope_params = text_cfg.get("rope_parameters")
+    if rope_params is not None and not isinstance(rope_params, dict):
+        raise ValueError("qwen4 dense rope_parameters must be an object or null")
+    rope_theta = (rope_params or {}).get("rope_theta", text_cfg.get("rope_theta", 10000000.0))
+    if isinstance(rope_theta, bool) or not isinstance(rope_theta, (int, float)) or not math.isfinite(rope_theta) or rope_theta <= 0:
+        raise ValueError(f"qwen4 dense requires finite rope_theta > 0, got {rope_theta!r}")
+    prf = (rope_params or {}).get("partial_rotary_factor", text_cfg.get("partial_rotary_factor", 0.25))
+    if isinstance(prf, bool) or not isinstance(prf, (int, float)) or not math.isfinite(prf) or prf <= 0 or prf > 1.0:
+        raise ValueError(f"qwen4 dense requires partial_rotary_factor in (0, 1], got {prf!r}")
+    rotary_dim = math.floor(head_dim * prf)
+    if rotary_dim <= 0 or rotary_dim % 2 != 0 or rotary_dim > head_dim or rotary_dim > indexer_head_dim:
+        raise ValueError(f"qwen4 dense requires positive even rotary_dim <= head_dim and indexer_head_dim, got {rotary_dim}")
+
+    hidden_act = text_cfg.get("hidden_act", "silu")
+    if not isinstance(hidden_act, str):
+        raise ValueError(f"qwen4 dense hidden_act must be a string, got {type(hidden_act).__name__}")
+    raw_gate = text_cfg.get("output_gate_type")
+    gate = hidden_act if raw_gate is None else raw_gate
+    if not isinstance(gate, str) or gate not in ("sigmoid", "silu"):
+        raise ValueError(f"unsupported qwen4 dense output_gate_type: {gate!r}")
 
     raw_layers = text_cfg.get("layer_types")
     if raw_layers is None:
-        interval = int(text_cfg.get("full_attention_interval", 4))
+        interval = _require_int(text_cfg, "full_attention_interval", 4)
         if interval <= 0:
             raise ValueError("qwen4 dense full_attention_interval must be positive")
         layer_types = [
@@ -207,7 +242,7 @@ def qwen4_dense_config(checkpoint) -> dict[str, Any]:
         ]
     else:
         if not isinstance(raw_layers, list) or len(raw_layers) != num_layers:
-            raise ValueError("qwen4 dense layer_types length must equal num_hidden_layers")
+            raise ValueError("qwen4 dense layer_types must be a list of length num_hidden_layers")
         layer_types = []
         for entry in raw_layers:
             if entry == "linear_attention":
@@ -215,7 +250,7 @@ def qwen4_dense_config(checkpoint) -> dict[str, Any]:
             elif entry in ("indexed_attention", "full_attention"):
                 layer_types.append("indexed_attention")
             else:
-                raise ValueError(f"unsupported qwen4 dense layer_types entry: {entry}")
+                raise ValueError(f"unsupported qwen4 dense layer_types entry: {entry!r}")
 
     return {
         "model_type": text_cfg.get("model_type") or config.get("model_type"),
@@ -230,7 +265,7 @@ def qwen4_dense_config(checkpoint) -> dict[str, Any]:
         "indexer_compress_ratio": indexer_compress_ratio,
         "output_gate_type": gate,
         "layer_types": layer_types,
-        "max_position_embeddings": int(text_cfg.get("max_position_embeddings", MAX_POSITION_EMBEDDINGS)),
+        "max_position_embeddings": max_pos,
         "has_ple": False,
     }
 

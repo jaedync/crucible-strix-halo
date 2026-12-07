@@ -26,7 +26,9 @@ struct Fp8ExpertPtrs {
   const float* scale[3];  // [ceil(O/128)][ceil(I/128)] F32 weight_scale_inv
 };
 
-Q4_HD constexpr int Fp8Grid(int n) { return (n + kFp8Block - 1) / kFp8Block; }
+Q4_HD constexpr int Fp8Grid(int n) {
+  return static_cast<int>((static_cast<int64_t>(n) + kFp8Block - 1) / kFp8Block);
+}
 
 Q4_HD float BitsToF32(uint32_t u) { return __builtin_bit_cast(float, u); }
 Q4_HD uint32_t F32ToBits(float f) { return __builtin_bit_cast(uint32_t, f); }

@@ -277,6 +277,42 @@ void TestDefaultsAndConfigParsing() {
   assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","num_experts":256})", "num_experts"));
   assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","intermediate_size":0})", "intermediate_size"));
   assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","hc_count":1})", "hc_count"));
+
+  // Regression (H1): signed integer overflow and float-to-int overflow UB in geometry and Fp8Grid.
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","hc_count":1000000,"hidden_size":4096})", "overflow"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","indexer_n_heads":2147483647,"indexer_kv_heads":1,"indexer_head_dim":256})", "overflow"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","num_attention_heads":1000000,"num_key_value_heads":1,"head_dim":4096})", "overflow"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","linear_num_key_heads":1000000,"linear_num_value_heads":1000000,"linear_key_head_dim":4096,"linear_value_head_dim":4096})", "overflow"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","partial_rotary_factor":1e20})", "partial_rotary_factor"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","partial_rotary_factor":0.0})", "partial_rotary_factor"));
+  assert(qwen4::Fp8Grid(2147483600) == 16777216);
+
+  // Regression (H2): 64-to-32 integer truncation bypasses.
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","num_experts":4294967296})", "range"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","hidden_size":4294969344})", "range"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","intermediate_size":-4294955008})", "range"));
+
+  // Regression (H3): outer vs nested model_type mismatch, wrong JSON types, empty output_gate_type,
+  // non-positive max_position_embeddings, and invalid rope_theta.
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_text"}})", "model_type"));
+  assert(ExpectInvalidConfig(R"({"text_config":{"model_type":"qwen4_moe_text"},"model_type":"qwen4"})", "model_type"));
+  assert(ExpectInvalidConfig(R"({"model_type":"llama","text_config":{"model_type":"qwen4_text"}})", "model_type"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4","text_config":"bad"})", "text_config"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","output_gate_type":""})", "output_gate_type"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","output_gate_type":123})", "output_gate_type"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","output_gate_type":true})", "output_gate_type"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","hidden_act":123})", "hidden_act"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","layer_types":"invalid"})", "layer_types"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","ple_layer_ids":2})", "ple_layer_ids"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","rope_parameters":"bad"})", "rope_parameters"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","max_position_embeddings":0})", "max_position_embeddings"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","max_position_embeddings":-1})", "max_position_embeddings"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","rope_parameters":{"rope_theta":-1.0}})", "rope_theta"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","rope_parameters":{"rope_theta":1e40}})", "rope_theta"));
+
+  // Regression (L2): unbounded num_hidden_layers and odd rotary_dim.
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","num_hidden_layers":1000000000})", "num_hidden_layers"));
+  assert(ExpectInvalidConfig(R"({"model_type":"qwen4_text","head_dim":256,"partial_rotary_factor":0.25390625})", "rotary_dim"));
 }
 
 void TestDecoupledPerTensorValidationAndFailClosed() {
@@ -389,6 +425,55 @@ void TestDecoupledPerTensorValidationAndFailClosed() {
     expect_pack_error(bad, "weight_scale_inv");
   }
 
+  // Regression (H4): reject .out_scales, .scale, .bias, .su, .sv on EXL3 dense linear.
+  for (const char* suffix : {".out_scales", ".scale", ".bias", ".su", ".sv"}) {
+    auto bad = BuildMixedPrecisionDensePack(cfg);
+    AddZeroTensor(bad, std::string("model.language_model.layers.0.mlp.gate_proj") + suffix, "F16", {cfg.intermediate_size});
+    expect_pack_error(bad, "unsupported");
+  }
+
+  // Regression (H4): reject EXL3 dense linear with non-128-aligned dimensions (48x48).
+  {
+    std::vector<SyntheticTensor> small;
+    AddExl3Linear(small, "lin", 48, 48, 4);
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    WriteSafetensors(dir, small);
+    int fds[2];
+    assert(pipe(fds) == 0);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      close(fds[0]);
+      dup2(fds[1], STDERR_FILENO);
+      close(fds[1]);
+      st::Checkpoint ck(dir.string());
+      (void)ValidateDenseLinear(ck, "lin", 48, 48);
+      _exit(0);
+    }
+    close(fds[1]);
+    std::string err;
+    char buf[512];
+    for (ssize_t n; (n = read(fds[0], buf, sizeof(buf))) > 0;) err.append(buf, static_cast<size_t>(n));
+    close(fds[0]);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    assert(err.find("128") != std::string::npos);
+  }
+
+  // Regression (M2): reject EXL3 MoE router (.mlp.gate.trellis) and dual .trellis + .weight on same prefix.
+  {
+    auto bad = BuildMixedPrecisionDensePack(cfg);
+    AddZeroTensor(bad, "model.language_model.layers.0.mlp.gate.trellis", "I16", {1, 1, 64});
+    expect_pack_error(bad, "MoE");
+  }
+  {
+    auto bad = BuildMixedPrecisionDensePack(cfg);
+    AddBf16Linear(bad, "model.language_model.layers.0.mlp.gate_proj", cfg.hidden_size, cfg.intermediate_size);
+    expect_pack_error(bad, "both");
+  }
+
   fs::remove_all(dir);
 }
 
@@ -419,6 +504,26 @@ void TestQsaIdx16GdnGateAndDenseSwiGluMath() {
     ref /= std::sqrt(static_cast<double>(idx_dim));
     assert(std::fabs(got - static_cast<float>(ref)) < 1e-5f);
     assert(got > 0.0f);
+    // Regression (L1): bit-exact match against multiply-by-(1/sqrt(idx_dim)) kernel scale.
+    if (idx_dim == 128) {
+      float sum_f32 = 0.0f;
+      for (int h = 0; h < kH; ++h) {
+        float dot = 0.0f;
+        for (int d = 0; d < 128; ++d) dot = std::fmaf(q[static_cast<size_t>(h * 128 + d)], k[static_cast<size_t>(d)], dot);
+        sum_f32 += dot > 0.0f ? dot : 0.0f;
+      }
+      assert(got == sum_f32 * 0.08838834764831845f);
+    }
+  }
+
+  // Regression (M3): QsaIndexScoreExact must propagate NaN and guard idx_dim <= 0.
+  {
+    std::vector<float> q(4 * 128, 1.0f);
+    std::vector<float> k(128, 1.0f);
+    q[0] = std::numeric_limits<float>::quiet_NaN();
+    assert(std::isnan(qwen4::QsaIndexScoreExact(q.data(), k.data(), 4, 128)));
+    assert(std::isnan(qwen4::QsaIndexScoreExact(q.data(), k.data(), 4, 0)));
+    assert(std::isnan(qwen4::QsaIndexScoreExact(q.data(), k.data(), 4, -16)));
   }
 
   // 2. GDN output gate: silu vs sigmoid.

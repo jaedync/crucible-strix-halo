@@ -80,13 +80,28 @@ def test_detects_nested_and_flat_qwen4_dense_checkpoints(tmp_path: Path):
     "bad_text_cfg,needle",
     [
         ({"output_gate_type": "gelu"}, "output_gate_type"),
+        ({"output_gate_type": ""}, "output_gate_type"),
+        ({"output_gate_type": False}, "output_gate_type"),
+        ({"output_gate_type": 0}, "output_gate_type"),
+        ({"hidden_act": 123}, "hidden_act"),
         ({"num_hidden_layers": 2, "layer_types": ["linear_attention", "sliding_attention"]}, "layer_types"),
+        ({"layer_types": "invalid"}, "layer_types"),
         ({"indexer_kv_heads": 2}, "indexer_kv_heads"),
         ({"indexer_budget": 2050, "indexer_compress_ratio": 4}, "divisible"),
         ({"ple_layer_ids": [2]}, "ple_layer_ids"),
+        ({"ple_layer_ids": 2}, "ple_layer_ids"),
         ({"num_experts": 256}, "num_experts"),
+        ({"num_experts": True}, "num_experts"),
         ({"intermediate_size": 0}, "intermediate_size"),
         ({"hc_count": 1}, "hc_count"),
+        ({"hidden_size": None}, "hidden_size"),
+        ({"hidden_size": True}, "hidden_size"),
+        ({"hidden_size": 2048.9}, "hidden_size"),
+        ({"max_position_embeddings": 0}, "max_position_embeddings"),
+        ({"max_position_embeddings": -1}, "max_position_embeddings"),
+        ({"num_hidden_layers": 1000000000}, "num_hidden_layers"),
+        ({"head_dim": 256, "partial_rotary_factor": 0.25390625}, "rotary_dim"),
+        ({"rope_parameters": {"rope_theta": -1.0}}, "rope_theta"),
     ],
 )
 def test_qwen4_dense_config_fails_closed_on_invalid_fields(tmp_path: Path, bad_text_cfg: dict, needle: str):
@@ -136,3 +151,14 @@ def test_server_startup_selects_qwen4_27b_and_rejects_dflash_on_dense(tmp_path: 
     bad_args = argparse.Namespace(checkpoint=ckpt, engine=None, model_name=None, dflash=tmp_path)
     with pytest.raises(SystemExit):
         startup.hy4_start(bad_args, parser)
+
+    # Regression (H3): null hidden_size or non-dict text_config must exit cleanly via parser.error, never unhandled TypeError.
+    for bad_doc in (
+        {"model_type": "qwen4_text", "hidden_size": None},
+        {"model_type": "qwen4", "text_config": "bad"},
+        {"model_type": "qwen4", "text_config": {"model_type": "qwen4_moe_text"}},
+    ):
+        bad_dir = _write_config(tmp_path / f"bad_{abs(hash(json.dumps(bad_doc, sort_keys=True)))}", bad_doc)
+        bad_start = argparse.Namespace(checkpoint=bad_dir, engine=None, model_name=None, dflash=None)
+        with pytest.raises(SystemExit):
+            startup.hy4_start(bad_start, parser)

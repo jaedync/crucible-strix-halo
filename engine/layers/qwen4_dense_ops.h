@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 #include "qwen4_math.h"
 
@@ -26,18 +27,21 @@ Q4_HD float ApplyGdnOutputGate(float normed_y, float z, OutputGateType gate) {
 }
 
 // Exact serial dimension-order FMA QSA indexer score for one compressed key block:
-// score = (sum_{h=0..idx_heads-1} max(0, dot(iq[h], ik_pool))) / sqrt(idx_dim).
-// Preserves serial dimension order across idx_dim (128 or 256) so CPU reference and GPU kernels
-// agree on marginal top-K block boundaries.
+// score = (sum_{h=0..idx_heads-1} max(0, dot(iq[h], ik_pool))) * (1 / sqrt(idx_dim)).
+// Preserves serial dimension order across idx_dim (128 or 256), propagates NaN, and multiplies
+// by 1/sqrt(idx_dim) so idx_dim=128 agrees bit-for-bit with GPU indexer kernels.
 Q4_HD float QsaIndexScoreExact(const float* iq, const float* ik_pool, int idx_heads, int idx_dim) {
+  if (idx_dim <= 0 || idx_heads <= 0) return std::numeric_limits<float>::quiet_NaN();
   float sum = 0.0f;
   for (int h = 0; h < idx_heads; ++h) {
     const float* qh = iq + static_cast<size_t>(h) * static_cast<size_t>(idx_dim);
     float dot = 0.0f;
     for (int d = 0; d < idx_dim; ++d) dot = std::fmaf(qh[d], ik_pool[d], dot);
+    if (std::isnan(dot)) return dot;
     sum += dot > 0.0f ? dot : 0.0f;
   }
-  return sum / std::sqrt(static_cast<float>(idx_dim));
+  const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(idx_dim));
+  return sum * inv_sqrt;
 }
 
 // Score `num_blocks` compressed key blocks stored row-major as [num_blocks][idx_dim].
