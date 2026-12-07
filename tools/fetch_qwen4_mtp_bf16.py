@@ -20,12 +20,15 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DEFAULT_BASE_URL = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main"
+# Pinned pre-1207 revision of Qwen/Qwen4-35B-A3B-FP8 matching EXPECTED_TENSOR_SHA256.
+# Never use /resolve/main: upstream HF updates can change mtp.* weights and mismatch existing EXL3 packs.
+DEFAULT_BASE_URL = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/4d35041fcd017a5608bd83bb65388757919d029c"
 TENSOR_NAME = "mtp.fc_hidden.weight"
 OUTPUT_NAME = "mtp_fc_hidden_bf16.safetensors"
 EXPECTED_DTYPE = "BF16"
 EXPECTED_SHAPE = [2048, 2048]
 EXPECTED_BYTES = EXPECTED_SHAPE[0] * EXPECTED_SHAPE[1] * 2
+EXPECTED_TENSOR_SHA256 = "ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef"
 MAX_INDEX_BYTES = 8 << 20
 MAX_HEADER_BYTES = 16 << 20
 
@@ -192,6 +195,13 @@ def write_patch_safetensors(out_path, raw_bytes):
         raise
 
 
+def verify_sha256(raw_bytes, expected_sha256):
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise FetchError(f"{OUTPUT_NAME}: SHA-256 mismatch (expected {expected_sha256.lower()}, got {digest}).")
+    return digest
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target_dir", type=Path, help="Qwen4-35B-A3B EXL3 checkpoint folder to patch")
@@ -199,6 +209,10 @@ def main(argv=None):
                     help="extract from a local Qwen4-35B-A3B FP8/BF16 checkpoint folder instead of downloading")
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL,
                     help=f"source Hugging Face resolve URL (default: {DEFAULT_BASE_URL})")
+    ap.add_argument("--expected-sha256", default=EXPECTED_TENSOR_SHA256,
+                    help=f"expected SHA-256 of the raw BF16 tensor (default: {EXPECTED_TENSOR_SHA256})")
+    ap.add_argument("--no-verify-sha256", action="store_true",
+                    help="skip SHA-256 verification (unsafe; for custom checkpoints only)")
     ap.add_argument("--allow-insecure-local", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--force", action="store_true", help="overwrite an existing mtp_fc_hidden_bf16.safetensors")
     args = ap.parse_args(argv)
@@ -209,15 +223,16 @@ def main(argv=None):
     if out_path.exists() and not args.force:
         print(f"Already exists: {out_path} (pass --force to overwrite).")
         return 0
+    expected = None if args.no_verify_sha256 else args.expected_sha256
     try:
         raw = extract_from_local(args.from_local) if args.from_local is not None else fetch_from_http(
             args.base_url, allow_insecure_local=args.allow_insecure_local
         )
+        digest = verify_sha256(raw, expected)
         write_patch_safetensors(out_path, raw)
     except (FetchError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    digest = hashlib.sha256(raw).hexdigest()
     print(f"Wrote {out_path} ({len(raw):,} bytes BF16 {EXPECTED_SHAPE}, tensor sha256={digest[:16]}...)")
     return 0
 

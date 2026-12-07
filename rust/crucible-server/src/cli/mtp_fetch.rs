@@ -11,7 +11,10 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub const DEFAULT_BASE_URL: &str = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main";
+/// Pinned pre-1207 revision of `Qwen/Qwen4-35B-A3B-FP8` whose `mtp.fc_hidden.weight` matches `EXPECTED_TENSOR_SHA256`.
+/// Never use `/resolve/main`: upstream HF updates can change `mtp.*` weights and break pre-1207 EXL3 packs.
+pub const DEFAULT_BASE_URL: &str =
+    "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/4d35041fcd017a5608bd83bb65388757919d029c";
 pub const TENSOR_NAME: &str = "mtp.fc_hidden.weight";
 pub const EXL3_TRELLIS_NAME: &str = "mtp.fc_hidden.trellis";
 pub const OUTPUT_NAME: &str = "mtp_fc_hidden_bf16.safetensors";
@@ -339,6 +342,18 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[test]
+    fn default_base_url_uses_pinned_40_hex_revision() {
+        assert!(!DEFAULT_BASE_URL.contains("/resolve/main"), "unpinned URL: {DEFAULT_BASE_URL}");
+        let rev = DEFAULT_BASE_URL
+            .rsplit_once("/resolve/")
+            .map(|(_, r)| r)
+            .expect("DEFAULT_BASE_URL must contain /resolve/<sha>");
+        assert_eq!(rev.len(), 40, "expected 40-hex commit SHA, got {rev:?}");
+        assert!(rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "non-hex rev: {rev:?}");
+        assert_eq!(rev, "4d35041fcd017a5608bd83bb65388757919d029c");
     }
 
     #[test]
