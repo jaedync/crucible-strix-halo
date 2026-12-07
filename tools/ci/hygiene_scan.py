@@ -206,6 +206,19 @@ def is_allowed(rule: str, rel: str, token: str, line: str, allows: list[dict]) -
 def check_ancestry(root: Path) -> list[dict]:
     """Require HEAD to descend from PUBLIC_ROOT_COMMIT and forbid FORBIDDEN_PRIVATE_ROOT_COMMIT."""
     problems: list[dict] = []
+    shallow_proc = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if shallow_proc.returncode == 0 and shallow_proc.stdout.strip() == "true":
+        return [{
+            "rule": "ancestry",
+            "path": ".git",
+            "line": 0,
+            "detail": "repository is a shallow clone; fetch full history (fetch-depth: 0) to verify ancestry",
+        }]
     roots_proc = subprocess.run(
         ["git", "-C", str(root), "rev-list", "--max-parents=0", "HEAD"],
         capture_output=True,

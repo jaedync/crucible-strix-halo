@@ -94,8 +94,24 @@ class HygieneScanTests(unittest.TestCase):
             self.assertIn("ts-net", rules)
             self.assertIn("private-ipv6", rules)
 
+    @staticmethod
+    def _is_shallow_repo(repo: Path) -> bool:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode == 0 and proc.stdout.strip() == "true"
+
     def test_ancestry_guard_passes_on_public_repo_and_rejects_unrelated_root(self):
-        self.assertEqual(hygiene_scan.check_ancestry(ROOT), [])
+        if self._is_shallow_repo(ROOT):
+            shallow_problems = hygiene_scan.check_ancestry(ROOT)
+            self.assertEqual(len(shallow_problems), 1)
+            self.assertEqual(shallow_problems[0]["rule"], "ancestry")
+            self.assertIn("shallow", shallow_problems[0]["detail"])
+        else:
+            self.assertEqual(hygiene_scan.check_ancestry(ROOT), [])
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "other"
             repo.mkdir()
@@ -109,7 +125,8 @@ class HygieneScanTests(unittest.TestCase):
             self.assertEqual(problems[0]["rule"], "ancestry")
 
     def test_real_repo_passes_hygiene_scan(self):
-        res = hygiene_scan.scan_repo(ROOT, ancestry=True)
+        # cpu.yml shards run with default shallow checkout (fetch-depth: 1); hygiene.yml runs --check-ancestry with fetch-depth: 0.
+        res = hygiene_scan.scan_repo(ROOT, ancestry=not self._is_shallow_repo(ROOT))
         self.assertEqual(res["findings"], [], f"unexpected hygiene findings: {res['findings'][:10]}")
 
 
