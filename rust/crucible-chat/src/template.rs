@@ -2,9 +2,11 @@
 //! as the Python server sets up jinja2: trim_blocks, lstrip_blocks, the {% generation %} tag as a pass-through,
 //! raise_exception, and a tojson that is json.dumps(value, ensure_ascii=False). Output and the trim and string
 //! filters follow Python's str() and str.strip().
+use crate::inkling2;
 use crate::pyjson::{self, DumpOptions};
 use crate::pystr;
 use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
+use crate::surrogates;
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use minijinja::value::{Kwargs, Value as JValue, ValueKind};
@@ -57,6 +59,9 @@ pub fn model_family(root: &Path) -> &'static str {
         return "other";
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
+    if model_type == Some(inkling2::MODEL_TYPE) {
+        return "inkling2";
+    }
     if model_type == Some("hy_v4_flash") {
         return "hy4";
     }
@@ -180,21 +185,124 @@ fn environment() -> Environment<'static> {
         let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
         let indent: Option<i64> = kwargs.get("indent")?;
         let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+        let separators: Option<JValue> = kwargs.get("separators")?;
         kwargs.assert_all_used()?;
         let mut options = DumpOptions::python(ensure_ascii.unwrap_or(false));
         if let Some(n) = indent {
             options.indent = Some(" ".repeat(usize::try_from(n).unwrap_or(0)));
             options.item_separator = ",".into();
         }
+        if let Some(seps) = separators {
+            let (item_sep, key_sep) = parse_json_separators(&seps)?;
+            options.item_separator = item_sep;
+            options.key_separator = key_sep;
+        }
         options.sort_keys = sort_keys.unwrap_or(false);
         pyjson::dumps_with(&from_jinja(&value)?, &options)
             .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
+    });
+    env.add_filter("dictsort", |value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+        let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
+        let by: String = kwargs.get::<Option<String>>("by")?.unwrap_or_else(|| "key".to_string());
+        let reverse: bool = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
+        kwargs.assert_all_used()?;
+        dictsort_filter(&value, case_sensitive, &by, reverse)
+    });
+    env.add_filter("float", |value: JValue, default: Option<f64>| -> std::result::Result<JValue, minijinja::Error> {
+        let fallback = default.unwrap_or(0.0);
+        let num = match value.kind() {
+            ValueKind::Bool => {
+                if value.is_true() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            ValueKind::Number => f64::try_from(value).unwrap_or(fallback),
+            ValueKind::String => value.as_str().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(fallback),
+            _ => fallback,
+        };
+        Ok(JValue::from(num))
     });
     env.add_filter("trim", |value: JValue, chars: Option<String>| -> std::result::Result<String, minijinja::Error> {
         Ok(strip_chars(&py_text(&value)?, chars.as_deref()).to_string())
     });
     env.add_filter("string", |value: JValue| -> std::result::Result<String, minijinja::Error> { py_text(&value) });
     env
+}
+
+fn parse_json_separators(seps: &JValue) -> std::result::Result<(String, String), minijinja::Error> {
+    if !matches!(seps.kind(), ValueKind::Seq | ValueKind::Iterable) {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson separators must be a 2-tuple of strings",
+        ));
+    }
+    let items: Vec<JValue> = seps.try_iter()?.collect();
+    if items.len() != 2 {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson separators must have exactly 2 elements",
+        ));
+    }
+    let (Some(item_sep), Some(key_sep)) = (items[0].as_str(), items[1].as_str()) else {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be strings"));
+    };
+    Ok((item_sep.to_string(), key_sep.to_string()))
+}
+
+fn dictsort_filter(
+    value: &JValue,
+    case_sensitive: bool,
+    by: &str,
+    reverse: bool,
+) -> std::result::Result<JValue, minijinja::Error> {
+    if value.kind() != ValueKind::Map {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "dictsort requires a mapping"));
+    }
+    let by_key = match by {
+        "key" => true,
+        "value" => false,
+        other => {
+            return Err(minijinja::Error::new(
+                ErrorKind::InvalidOperation,
+                format!("dictsort 'by' must be 'key' or 'value', got {other:?}"),
+            ));
+        }
+    };
+    enum SortKey {
+        Text(String),
+        Num(f64),
+    }
+
+    let mut entries: Vec<(JValue, JValue, SortKey)> = Vec::new();
+    for k in value.try_iter()? {
+        let v = value.get_item(&k)?;
+        let target = if by_key { &k } else { &v };
+        let sort_key = if target.kind() == ValueKind::Number {
+            SortKey::Num(f64::try_from(target.clone()).unwrap_or(0.0))
+        } else if target.kind() == ValueKind::Bool {
+            SortKey::Num(if target.is_true() { 1.0 } else { 0.0 })
+        } else {
+            let text = py_text(target)?;
+            SortKey::Text(if case_sensitive { text } else { text.to_lowercase() })
+        };
+        entries.push((k, v, sort_key));
+    }
+    entries.sort_by(|a, b| {
+        let ord = match (&a.2, &b.2) {
+            (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(y),
+            (SortKey::Text(x), SortKey::Text(y)) => surrogates::py_cmp(x, y),
+            (SortKey::Num(_), SortKey::Text(_)) => std::cmp::Ordering::Less,
+            (SortKey::Text(_), SortKey::Num(_)) => std::cmp::Ordering::Greater,
+        };
+        if reverse {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    Ok(JValue::from(entries.into_iter().map(|(k, v, _)| JValue::from(vec![k, v])).collect::<Vec<_>>()))
 }
 
 /// The render options of ChatTemplate.render.
@@ -225,11 +333,12 @@ impl Default for RenderOptions {
     }
 }
 
-/// template.ChatTemplate (Flash-Next, Qwen4, and Hy4-flash).
+/// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, and Inkling 2).
 pub struct ChatTemplate {
     env: Environment<'static>,
     pub qwen4: bool,
     pub hy4: bool,
+    pub inkling2: bool,
     /// The *_token strings of the tokenizer config, passed to the template.
     pub special_tokens: Dict,
 }
@@ -246,42 +355,61 @@ impl ChatTemplate {
                 }
             }
         }
-        let mut t = Self::from_source(&source, family == "qwen4", special_tokens)?;
-        t.hy4 = family == "hy4";
-        Ok(t)
+        Self::from_source_for_family(&source, family, special_tokens)
     }
 
     pub fn from_source(source: &str, qwen4: bool, special_tokens: Dict) -> Result<ChatTemplate> {
+        Self::from_source_for_family(source, if qwen4 { "qwen4" } else { "other" }, special_tokens)
+    }
+
+    pub fn from_source_for_family(source: &str, family: &str, special_tokens: Dict) -> Result<ChatTemplate> {
         let mut env = environment();
         env.add_template_owned("chat", pass_generation(source)).map_err(|e| Error::Template(e.to_string()))?;
-        Ok(ChatTemplate { env, qwen4, hy4: false, special_tokens })
+        Ok(ChatTemplate {
+            env,
+            qwen4: family == "qwen4",
+            hy4: family == "hy4",
+            inkling2: family == "inkling2",
+            special_tokens,
+        })
     }
 
     /// ChatTemplate.render: messages are the normalized chat messages (api.chat_messages).
     pub fn render(&self, messages: &[Value], options: &RenderOptions) -> Result<String> {
         let (prepared, available) =
             prepare_chat_inputs(messages, &Value::List(options.tools.clone()), &options.tool_choice)?;
-        let reasoning_effort = if self.hy4 {
-            if !options.enable_thinking {
-                "no_think".to_string()
+        let prepared = if self.inkling2 { inkling2::canonicalize_messages(&prepared)? } else { prepared };
+        let reasoning_effort: Value = if self.inkling2 {
+            inkling2::map_reasoning_effort(
+                options.enable_thinking,
+                options.effort_word.as_deref(),
+                &options.reasoning_effort,
+            )?
+        } else if self.hy4 {
+            let word = if !options.enable_thinking {
+                "no_think"
             } else if matches!(options.effort_word.as_deref(), Some("xhigh" | "max")) {
-                "max".to_string()
+                "max"
             } else {
-                "high".to_string()
-            }
+                "high"
+            };
+            Value::str(word)
         } else if self.qwen4 {
             let word = options.effort_word.clone().map_or(Value::Null, Value::Str);
-            template_effort(&Value::Bool(options.enable_thinking), &word, &Value::str(&options.reasoning_effort))
-                .to_string()
+            Value::str(template_effort(
+                &Value::Bool(options.enable_thinking),
+                &word,
+                &Value::str(&options.reasoning_effort),
+            ))
         } else {
-            options.reasoning_effort.clone()
+            Value::Str(options.reasoning_effort.clone())
         };
         let mut context = Dict::new();
         context.insert("messages".into(), Value::List(prepared));
         context.insert("tools".into(), available);
         context.insert("add_generation_prompt".into(), Value::Bool(options.add_generation_prompt));
         context.insert("enable_thinking".into(), Value::Bool(options.enable_thinking));
-        context.insert("reasoning_effort".into(), Value::Str(reasoning_effort));
+        context.insert("reasoning_effort".into(), reasoning_effort);
         if let Some(preserve) = options.preserve_thinking {
             let key = if self.hy4 { "preserved_thinking" } else { "preserve_thinking" };
             context.insert(key.into(), Value::Bool(preserve));
