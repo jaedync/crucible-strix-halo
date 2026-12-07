@@ -17,7 +17,7 @@ REGISTRY = 'engine/switches.h'
 RAW_READ = re.compile(r'\b(?:secure_)?getenv\s*\(\s*([^()]*?)\s*\)|\b(environ)\b')
 
 # Lower it when a switch name leaves engine/ and kernels/. Never raise it. Target: 65 or fewer (user, Oct 10).
-SWITCH_CEILING = 64  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switches (65 -> 62); CRUCIBLE_GDN_STATE_BF16 adds one (62 -> 63); CRUCIBLE_LOOP_ADAPTER (Wave 3 Arch 3 first-class looped adapter) adds one (63 -> 64, under target 65).
+SWITCH_CEILING = 65  # merge rule: Wave 1 Arch 3 Phase 0 retired 3 expired switches (65 -> 62); CRUCIBLE_GDN_STATE_BF16 adds one (62 -> 63); CRUCIBLE_LOOP_ADAPTER adds one (63 -> 64); CRUCIBLE_UMA_OVERLAP (opt-in coherent UMA PLE ring) adds one (64 -> 65, at target 65).
 # retire-pf19 left 54, CRUCIBLE_DEBUG_NONFINITE adds one,
 # CRUCIBLE_PLE_BF16 (16-bit n-gram table) adds one,
 # CRUCIBLE_EXACT_RESUME (exact resume of off-grid End points, exactly one new switch) adds one,

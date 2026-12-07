@@ -216,12 +216,12 @@ class Engine {
       // An 8-bit row (the h6_ng8 table or FP8 PLE) uses the 81-word stage.
       else if (m_.ple.RowWords() > 61) ple_stage8_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 81>>();
       else ple_stage_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 61>>();
-      if (uma_overlap_) {
-        uma_ple_ring_ = std::make_unique<uma::UmaCoherentRing<uint16_t, 2>>(
-            (size_t)kPackedRows * kPleHeads * m_.ple.RowWords());
-      }
     }
     ids_ = Zeros<int>(kPackedRows);
+    if (m_.ple.host && uma_overlap_) {
+      uma_ple_ring_ = std::make_unique<uma::UmaCoherentRing<uint16_t, 2>>(
+          (size_t)kPackedRows * kPleHeads * m_.ple.RowWords());
+    }
     HIP_OK(hipEventCreateWithFlags(&host_wait_, hipEventDisableTiming));
     choice_ = Zeros<DraftChoice>(kMaxRows);
     if (draft_chain_.lead) {
