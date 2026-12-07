@@ -573,6 +573,35 @@ inline int GenJobsCommand(int argc, char** argv) {
   return 0;
 }
 
+// The start of every engine command, before any HIP setup: the HIP host allocation defaults. Returns 0, or the exit
+// status (the text is on stderr). The C ABI's serve line runs it too (engine/ffi/engine_ffi.hip), so its stderr is the CLI's.
+inline int EngineStartDefaults() {
+  if (!SetRuntimeMemoryDefaults()) {
+    std::perror("cannot set HIP host allocation policy");
+    return 1;
+  }
+  std::fprintf(stderr, "HSA_USERPTR_FOR_PAGED_MEM=%s HSA_USE_SVM=%s GPU_PINNED_MIN_XFER_SIZE=%s\n",
+               crucible::SwitchText("HSA_USERPTR_FOR_PAGED_MEM"), crucible::SwitchText("HSA_USE_SVM"),
+               crucible::SwitchText("GPU_PINNED_MIN_XFER_SIZE"));
+  return 0;
+}
+
+// The numerics mode decides which switches apply; a bad value stops here, before any engine is
+// built, so every command (serve, gen, gen --jobs, batch, pfbench) exits 2 and no request meets it. Returns 0 or 2;
+// error (when not NULL) gets the text of a bad value.
+inline int EngineStartNumerics(std::string* error = nullptr) {
+  try {
+    ValidateNumericsSwitches();
+    std::fprintf(stderr, "numerics: %s\n", NumericsModeText());
+  }
+  catch (const std::invalid_argument& bad) {
+    std::fprintf(stderr, "%s\n", bad.what());
+    if (error) *error = bad.what();
+    return 2;
+  }
+  return 0;
+}
+
 // A bench program that includes engine.hip defines ENGINE_LIBRARY, gets this CLI as CrucibleCliMain
 // and writes its own main. The served binary leaves ENGINE_LIBRARY unset and keeps main.
 #ifdef ENGINE_LIBRARY
@@ -587,23 +616,8 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
     return 0;
   }
   // Apply before dispatch: serve and pfbench also initialize HIP below.
-  if (!SetRuntimeMemoryDefaults()) {
-    std::perror("cannot set HIP host allocation policy");
-    return 1;
-  }
-  std::fprintf(stderr, "HSA_USERPTR_FOR_PAGED_MEM=%s HSA_USE_SVM=%s GPU_PINNED_MIN_XFER_SIZE=%s\n",
-               crucible::SwitchText("HSA_USERPTR_FOR_PAGED_MEM"), crucible::SwitchText("HSA_USE_SVM"),
-               crucible::SwitchText("GPU_PINNED_MIN_XFER_SIZE"));
-  // The numerics mode decides which switches apply; a bad value stops here, before any engine is
-  // built, so every command (serve, gen, gen --jobs, batch, pfbench) exits 2 and no request meets it.
-  try {
-    ValidateNumericsSwitches();
-    std::fprintf(stderr, "numerics: %s\n", NumericsModeText());
-  }
-  catch (const std::invalid_argument& error) {
-    std::fprintf(stderr, "%s\n", error.what());
-    return 2;
-  }
+  if (const int status = EngineStartDefaults()) return status;
+  if (const int status = EngineStartNumerics()) return status;
   if (argc >= 3 && std::string(argv[1]) == "serve") {
     if (const auto batch = TryBatchedServeCommand(argc, argv)) return *batch;
     return ServeCommand(argc, argv);

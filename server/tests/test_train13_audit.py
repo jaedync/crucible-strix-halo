@@ -18,13 +18,16 @@ SWITCHES = {s.name: ("keep" if s.serve else "strip", s.note) for s in REGISTRY}
 
 
 def engine_names():
-    """Every CRUCIBLE_* literal in the engine and kernel sources, also those read through helpers or macros."""
+    """Every CRUCIBLE_* literal in the engine and kernel sources, also those read through helpers or macros, less the
+    C ABI constants."""
     names = set()
     for directory in ("engine", "kernels"):
         for source in (ROOT / directory).rglob("*"):
             if source.is_file():
                 names |= set(re.findall(r"CRUCIBLE_[A-Z0-9_]+", source.read_text(errors="replace")))
-    return names
+    # The C ABI header (engine/ffi/crucible_c_api.h) declares API constants (CRUCIBLE_OK, CRUCIBLE_E_*, ...), not
+    # switches: the other switch scans skip them the same way (tests/test_switch_ratchet.py).
+    return names - switch_registry.abi_names()
 
 
 def test_every_engine_switch_is_classified():

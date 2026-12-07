@@ -1,0 +1,421 @@
+//! server/tool_stream.py ToolCallStream and qwen4_format.Qwen4ToolCallStream: stream tool calls while the model
+//! writes them. For a valid call, the joined argument deltas are byte-equal to the arguments that
+//! ToolOutput.finish returns. Once the stream finds a problem it sends nothing more.
+use super::frame::{
+    raw_string, value_close, Definitions, Scan, END, FUNCTION_CLOSE, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN,
+    START,
+};
+use super::output::{argument_value, parse_function, tool_calls_delta, Flavor, SentCall, ToolRequest, CHECKPOINT};
+use super::schema::{resolve, types, TypeSet, WorkBudget};
+use super::{dict_get, held_suffix, new_call_id, ToolError, ToolResult, EMPTY_DICT};
+use crate::pyjson;
+use crate::pystr;
+use crate::value::{Dict, Value};
+use std::collections::HashSet;
+use std::rc::Rc;
+
+// hy4_stream.Hy4CallStream: a child module, so it reads the stream's private state as the Python subclass does.
+#[path = "hy4_stream.rs"]
+mod hy4_stream;
+
+/// A string with any of these rules is checked whole before it goes out.
+const STRING_RULES: [&str; 9] = ["enum", "const", "minLength", "maxLength", "anyOf", "allOf", "oneOf", "not", "$ref"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// The Hy4 states open, key and done (hy4_stream.Hy4CallStream).
+    Open,
+    Key,
+    Done,
+    Between,
+    Function,
+    Parameters,
+    Str,
+    Val,
+    CallEnd,
+}
+
+pub struct ToolCallStream {
+    flavor: Flavor,
+    request: Rc<ToolRequest>,
+    definitions: Rc<Definitions>,
+    whole: bool,
+    /// The calls with the argument text already sent.
+    pub calls: Vec<SentCall>,
+    pos: usize,
+    state: State,
+    pub stopped: bool,
+    budget: WorkBudget,
+    call_start: usize,
+    name: String,
+    strict: bool,
+    keys: HashSet<String>,
+    key: String,
+    value_start: usize,
+    value_sent: usize,
+    raw: Option<bool>,
+    scan: usize,
+}
+
+fn dumps(value: &Value) -> ToolResult<String> {
+    pyjson::dumps_compact(value).map_err(|e| ToolError::Value(e.to_string()))
+}
+
+fn dumps_str(text: &str) -> String {
+    let mut out = String::new();
+    pyjson::write_string(&mut out, text, false);
+    out
+}
+
+impl ToolCallStream {
+    pub fn new(flavor: Flavor, request: Rc<ToolRequest>, definitions: Rc<Definitions>, whole: bool) -> Self {
+        ToolCallStream {
+            flavor,
+            request,
+            definitions,
+            whole,
+            calls: Vec::new(),
+            pos: 0,
+            state: if flavor == Flavor::Hy4 { State::Open } else { State::Between },
+            stopped: false,
+            budget: WorkBudget::new(),
+            call_start: 0,
+            name: String::new(),
+            strict: false,
+            keys: HashSet::new(),
+            key: String::new(),
+            value_start: 0,
+            value_sent: 0,
+            raw: None,
+            scan: 0,
+        }
+    }
+
+    /// Deltas for the new part of text (everything from the first "<tool_call>").
+    pub fn advance(&mut self, text: &str) -> ToolResult<Vec<Value>> {
+        let mut deltas = Vec::new();
+        if self.stopped {
+            return Ok(deltas);
+        }
+        loop {
+            let step = match self.state {
+                // The Hy4 stream has its own states; the flavor matches of the states below read Hy4 as Checkpoint
+                // only to stay exhaustive.
+                _ if self.flavor == Flavor::Hy4 => self.hy4_step(text, &mut deltas),
+                State::Open | State::Key | State::Done => unreachable!("only the Hy4 stream has these states"),
+                State::Between => self.between(text),
+                State::Function => self.function(text, &mut deltas),
+                State::Parameters => self.parameters(text, &mut deltas),
+                State::Str => self.string(text, &mut deltas),
+                State::Val => self.value(text, &mut deltas),
+                State::CallEnd => self.call_end(text, &mut deltas),
+            };
+            match step {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(ToolError::Escape(message)) => return Err(ToolError::Escape(message)),
+                Err(_) => {
+                    self.stopped = true;
+                    break;
+                }
+            }
+        }
+        Ok(deltas)
+    }
+
+    fn between(&mut self, text: &str) -> ToolResult<bool> {
+        let rest = &text[self.pos..];
+        let stripped = pystr::lstrip(rest);
+        if stripped.is_empty() {
+            return Ok(false);
+        }
+        if stripped.starts_with(START) {
+            self.pos += rest.len() - stripped.len() + START.len();
+            self.call_start = self.pos;
+            self.state = State::Function;
+            return Ok(true);
+        }
+        if START.starts_with(stripped) {
+            return Ok(false);
+        }
+        Err(ToolError::Stopped)
+    }
+
+    fn function(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        let rest = &text[self.pos..];
+        let stripped = pystr::lstrip(rest);
+        if stripped.is_empty() {
+            return Ok(false);
+        }
+        if !stripped.starts_with(FUNCTION_OPEN) {
+            if FUNCTION_OPEN.starts_with(stripped) {
+                return Ok(false);
+            }
+            return Err(ToolError::Stopped);
+        }
+        let Some(close) = stripped.find('>') else {
+            if stripped[FUNCTION_OPEN.len()..].contains(['<', '\r', '\n']) {
+                return Err(ToolError::Stopped);
+            }
+            return Ok(false);
+        };
+        let name = &stripped[FUNCTION_OPEN.len()..close];
+        if name.is_empty() || name.contains(['<', '\r', '\n']) {
+            return Err(ToolError::Stopped);
+        }
+        self.check_policy(name)?;
+        let definition = &self.definitions[name];
+        self.strict = matches!(definition.get("strict"), Some(Value::Bool(true)));
+        self.name = name.to_string();
+        let definitions = self.definitions.clone();
+        let schema = dict_get(&definitions[name], "parameters", &EMPTY_DICT)?;
+        resolve(schema, schema, 0, &mut self.budget)?;
+        self.keys.clear();
+        let id = new_call_id();
+        self.calls.push(SentCall { id: id.clone(), name: name.to_string(), sent: String::new() });
+        let mut function = Dict::new();
+        function.insert("name".into(), Value::str(name));
+        function.insert("arguments".into(), Value::str(""));
+        let mut item = Dict::new();
+        item.insert("index".into(), Value::Int(self.calls.len() as i64 - 1));
+        item.insert("id".into(), Value::Str(id));
+        item.insert("type".into(), Value::str("function"));
+        item.insert("function".into(), Value::Dict(function));
+        deltas.push(tool_calls_delta(item));
+        self.pos += rest.len() - stripped.len() + close + 1;
+        self.state = State::Parameters;
+        Ok(true)
+    }
+
+    /// The checks that can fail before the first delta: the name and the request's tool policy.
+    fn check_policy(&self, name: &str) -> ToolResult<()> {
+        let choice = &self.request.tool_choice;
+        let named_other = matches!(choice, Value::Dict(_)) && self.request.choice_name() != Some(name);
+        if !self.definitions.contains_key(name)
+            || choice.as_str() == Some("none")
+            || self.calls.len() >= 128
+            || named_other
+            || (!self.request.parallel_tool_calls && !self.calls.is_empty())
+        {
+            return Err(ToolError::Stopped);
+        }
+        Ok(())
+    }
+
+    /// The resolved properties of the current call's schema ({} when it has none). The original resolves them once
+    /// at the function tag (function() does the same on the request's budget), so this second resolve, which gives
+    /// the same result, runs on a budget of its own and leaves the request's work count as in the original.
+    fn properties<'d>(definitions: &'d Definitions, name: &str) -> ToolResult<&'d Value> {
+        let schema = dict_get(&definitions[name], "parameters", &EMPTY_DICT)?;
+        let resolved = resolve(schema, schema, 0, &mut WorkBudget::new())?;
+        Ok(match resolved {
+            Value::Dict(_) => dict_get(resolved, "properties", &EMPTY_DICT)?,
+            _ => &EMPTY_DICT,
+        })
+    }
+
+    fn parameters(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        let rest = &text[self.pos..];
+        let stripped = pystr::lstrip(rest);
+        if stripped.is_empty() {
+            return Ok(false);
+        }
+        let skip = rest.len() - stripped.len();
+        if stripped.starts_with(FUNCTION_CLOSE) {
+            self.pos += skip + FUNCTION_CLOSE.len();
+            self.state = State::CallEnd;
+            return Ok(true);
+        }
+        if !stripped.starts_with(PARAMETER_OPEN) {
+            if PARAMETER_OPEN.starts_with(stripped) || FUNCTION_CLOSE.starts_with(stripped) {
+                return Ok(false);
+            }
+            return Err(ToolError::Stopped);
+        }
+        let Some(close) = stripped.find('>') else {
+            if stripped[PARAMETER_OPEN.len()..].contains(['<', '\r', '\n']) {
+                return Err(ToolError::Stopped);
+            }
+            return Ok(false);
+        };
+        let key = &stripped[PARAMETER_OPEN.len()..close];
+        if key.is_empty() || key.contains(['<', '\r', '\n']) || self.keys.contains(key) {
+            return Err(ToolError::Stopped);
+        }
+        self.keys.insert(key.to_string());
+        self.key = key.to_string();
+        self.pos += skip + close + 1;
+        self.value_start = self.pos;
+        self.value_sent = 0;
+        let definitions = self.definitions.clone();
+        let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
+        let properties = Self::properties(&definitions, &self.name)?;
+        // A strict value in the grammar's form: raw is its reader's mode; scan is where the next end tag search starts.
+        self.raw = match properties.get(key) {
+            Some(property) if self.strict => Some(raw_string(property, schema, &mut self.budget)?),
+            _ => None,
+        };
+        self.scan = 0;
+        self.state = if self.streams_as_string(properties, schema, key)? { State::Str } else { State::Val };
+        if self.state == State::Str {
+            let head = if self.keys.len() == 1 { "{" } else { "," };
+            self.send(deltas, &format!("{head}{}:\"", dumps_str(key)));
+        }
+        Ok(true)
+    }
+
+    fn streams_as_string(&mut self, properties: &Value, schema: &Value, key: &str) -> ToolResult<bool> {
+        let Some(Value::Dict(property)) = properties.get(key) else { return Ok(false) };
+        if STRING_RULES.iter().any(|rule| property.contains_key(*rule)) {
+            return Ok(false);
+        }
+        let property = properties.get(key).expect("checked above");
+        Ok(types(property, schema, 0, &mut self.budget)? == TypeSet::STRING)
+    }
+
+    /// Where the value ends, or None while open.
+    fn value_end(&mut self, raw: &str) -> ToolResult<Option<usize>> {
+        if let Some(raw_mode) = self.raw {
+            // The value can close only at a "</parameter>": read it again only when a new one arrives.
+            let Some(tag) = raw[self.scan..].find(PARAMETER_CLOSE).map(|i| self.scan + i) else { return Ok(None) };
+            self.scan = tag + PARAMETER_CLOSE.len();
+            match value_close(raw, 0, raw_mode) {
+                Scan::At(close) => return Ok(Some(close)),
+                Scan::Open => return Ok(None),
+                // A raw value always has a close here (find found the tag above).
+                Scan::Off if raw_mode => return Ok(None),
+                _ => {}
+            }
+        }
+        let close = raw.find(PARAMETER_CLOSE);
+        let end = raw.find(END);
+        if let Some(end) = end {
+            if close.is_none_or(|close| end < close) {
+                return Err(ToolError::Stopped);
+            }
+        }
+        Ok(close)
+    }
+
+    fn string(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        let raw = &text[self.value_start..];
+        let close = self.value_end(raw)?;
+        let value: String = match close {
+            None => {
+                let mut ready = &raw[..raw.len() - held_suffix(raw, &[PARAMETER_CLOSE, END])];
+                match self.flavor {
+                    Flavor::Checkpoint | Flavor::Hy4 => ready = ready.strip_suffix('\n').unwrap_or(ready),
+                    Flavor::Qwen4 => {
+                        ready = match ready.strip_suffix("\r\n") {
+                            Some(cut) => cut,
+                            None => ready.strip_suffix(['\n', '\r']).unwrap_or(ready),
+                        }
+                    }
+                }
+                if ready.is_empty() {
+                    return Ok(false);
+                }
+                let ready = match self.flavor {
+                    Flavor::Checkpoint | Flavor::Hy4 => ready.to_string(),
+                    Flavor::Qwen4 => ready.replace("\r\n", "\n"),
+                };
+                ready.strip_prefix('\n').map(str::to_string).unwrap_or(ready)
+            }
+            Some(close) => match self.flavor {
+                Flavor::Checkpoint | Flavor::Hy4 => {
+                    let value = &raw[..close];
+                    let value = value.strip_prefix('\n').unwrap_or(value);
+                    value.strip_suffix('\n').unwrap_or(value).to_string()
+                }
+                Flavor::Qwen4 => super::qwen4::strip_param_newlines(&raw[..close]),
+            },
+        };
+        if value.len() > self.value_sent {
+            let piece = dumps_str(&value[self.value_sent..]);
+            self.send(deltas, &piece[1..piece.len() - 1]);
+            self.value_sent = value.len();
+        }
+        let Some(close) = close else { return Ok(false) };
+        self.send(deltas, "\"");
+        self.pos = self.value_start + close + PARAMETER_CLOSE.len();
+        self.state = State::Parameters;
+        Ok(true)
+    }
+
+    fn value(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        let raw = &text[self.value_start..];
+        let Some(close) = self.value_end(raw)? else { return Ok(false) };
+        let definitions = self.definitions.clone();
+        let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
+        let properties = Self::properties(&definitions, &self.name)?;
+        let property = dict_get(properties, &self.key, &EMPTY_DICT)?;
+        // As the final parser: a schema-only failure keeps the value (UNCHECKED), so the stream goes on.
+        let mut soft = Vec::new();
+        let soft = if self.strict { None } else { Some(&mut soft) };
+        let parsed = match self.flavor {
+            Flavor::Checkpoint | Flavor::Hy4 => {
+                argument_value(&raw[..close], property, schema, &mut self.budget, soft, self.whole)?
+            }
+            Flavor::Qwen4 => {
+                super::qwen4::qwen4_argument_value(&raw[..close], property, schema, &mut self.budget, soft, self.whole)?
+            }
+        };
+        let head = if self.keys.len() == 1 { "{" } else { "," };
+        let piece = format!("{head}{}:{}", dumps_str(&self.key), dumps(&parsed)?);
+        self.send(deltas, &piece);
+        self.pos = self.value_start + close + PARAMETER_CLOSE.len();
+        self.state = State::Parameters;
+        Ok(true)
+    }
+
+    fn call_end(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        let rest = &text[self.pos..];
+        let Some(end) = rest.find(END) else {
+            let stripped = pystr::strip(rest);
+            if !stripped.is_empty() && !END.starts_with(stripped) {
+                return Err(ToolError::Stopped);
+            }
+            return Ok(false);
+        };
+        if !pystr::strip(&rest[..end]).is_empty() {
+            return Err(ToolError::Stopped);
+        }
+        let block = &text[self.call_start..self.pos + end];
+        let definitions = self.definitions.clone();
+        let mut soft = Vec::new();
+        let call = match self.flavor {
+            Flavor::Checkpoint | Flavor::Hy4 => {
+                parse_function(block, &definitions, &mut self.budget, Some(&mut soft), &CHECKPOINT, self.whole)?
+            }
+            Flavor::Qwen4 => {
+                super::qwen4::parse_qwen4_function(block, &definitions, &mut self.budget, Some(&mut soft), self.whole)?
+            }
+        };
+        let arguments = call.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str);
+        let arguments = arguments.expect("a parsed call has arguments text");
+        let sent = &self.calls.last().expect("a call is open").sent;
+        if !arguments.starts_with(sent.as_str()) {
+            return Err(ToolError::Stopped);
+        }
+        let piece = arguments[sent.len()..].to_string();
+        self.send(deltas, &piece);
+        self.pos += end + END.len();
+        self.state = State::Between;
+        Ok(true)
+    }
+
+    fn send(&mut self, deltas: &mut Vec<Value>, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        let index = self.calls.len() as i64 - 1;
+        let call = self.calls.last_mut().expect("a call is open");
+        call.sent.push_str(piece);
+        let mut function = Dict::new();
+        function.insert("arguments".into(), Value::str(piece));
+        let mut item = Dict::new();
+        item.insert("index".into(), Value::Int(index));
+        item.insert("function".into(), Value::Dict(function));
+        deltas.push(tool_calls_delta(item));
+    }
+}

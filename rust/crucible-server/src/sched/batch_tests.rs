@@ -1,0 +1,1063 @@
+//! Unit tests of the batch worker on a scripted engine (the object.__new__(BatchedEngineBackend) tests of
+//! server/tests/test_batch_backend.py, test_batch_scheduler.py, test_sched_l2.py, test_spec_span_server.py and
+//! test_ready_model.py). Each test names the Python test that it mirrors.
+use super::backend::{batch_submit_for_test, EngineConfig, Shared, SubmitOptions};
+use super::batch::{Batch, LiveRequest, StageReply, SPEC_SPAN_MAX, STAGE_MIN_TOKENS};
+use super::batch_backend::{plan, BatchOptions, ReadyCheck};
+use super::error::SchedError;
+use super::job::SchedJob;
+use super::lines::int_of;
+use super::scheduler::{choose, Action, PendingPrefill, ENCODER_SLICES_MAX, ENCODER_SLICE_BAND};
+use super::sync::lock;
+use super::testkit::*;
+use crucible_chat::{Dict, Value};
+use indexmap::IndexMap;
+use std::sync::{Arc, Mutex};
+
+fn err_is_runtime<T>(r: Result<T, SchedError>) -> bool {
+    matches!(r, Err(e) if e.is_runtime_error())
+}
+
+fn batch_end(op: &str) -> Value {
+    v(&format!(r#"{{"event": "batch_end", "op": "{op}"}}"#))
+}
+
+fn token(id: u64, generation: u64, token: i64) -> Value {
+    v(&format!(r#"{{"event": "token", "request_id": {id}, "slot_generation": {generation}, "id": {token}}}"#))
+}
+
+/// Answer every command with its batch_end (the engine of a close).
+fn answer_boundaries(s: &Scripted) {
+    s.link.respond(|command| vec![batch_end(command.get("op").and_then(Value::as_str).unwrap_or(""))]);
+}
+
+// ---- test_batch_backend.py
+
+#[test]
+fn test_a_cancelled_prefill_counts_its_rows() {
+    let mut s = scripted();
+    answer_boundaries(&s);
+    let in_prefill = job(&format!(r#"{{"ids": {}, "max_tokens": 4}}"#, range_ids(9000)));
+    let decoding = job(r#"{"ids": [1, 2], "max_tokens": 4}"#);
+    in_prefill.turn_set("opened_cached", Value::Int(4096));
+    let mut a = live(in_prefill.clone());
+    a.prefilled = 8192;
+    a.slot_context = 128;
+    let mut b = live(decoding.clone());
+    b.ready = true;
+    b.prefilled = 2;
+    b.slot_context = 128;
+    s.batch.active.insert(1, a);
+    s.batch.active.insert(2, b);
+    in_prefill.cancel_job();
+    decoding.cancel_job();
+    assert!(s.batch.cancelled().expect("cancelled"));
+    assert_eq!(in_prefill.turn_get("cancel_prefill_tokens").and_then(|v| int_of(Some(&v))), Some(4096));
+    assert!(decoding.turn_get("cancel_prefill_tokens").is_none());
+    assert_eq!(s.link.ops(), vec!["close", "close"]);
+    let turn = lock(&in_prefill.turn).clone();
+    assert_eq!(int_of(super::lines::load_fields(&[&turn]).get("cancel_prefill_tokens")), Some(4096));
+}
+
+fn ready_check(context: i64, streams: i64) -> (ReadyCheck, EngineConfig) {
+    let check = ReadyCheck {
+        streams,
+        expected_contexts: vec![context; streams as usize],
+        requested_layout: (streams, context, 0),
+        ..Default::default()
+    };
+    (check, EngineConfig { context, ..Default::default() })
+}
+
+#[test]
+fn test_ready_and_timeout_types_are_strict() {
+    for ready in [
+        r#"{"event": "ready", "context": true, "streams": 1, "protocol": "batch-v1"}"#,
+        r#"{"event": "ready", "context": 1, "streams": true, "protocol": "batch-v1"}"#,
+    ] {
+        let (mut check, mut config) = ready_check(1, 1);
+        assert!(err_is_runtime(check.validate(&mut config, &v(ready))), "{ready}");
+    }
+    // Python also refuses True, "1" and None: the Rust type is f64, so only the range check remains.
+    for timeout in [0.0, -1.0, 300.5, f64::NAN] {
+        let options = BatchOptions { output_timeout: timeout, ..BatchOptions::default() };
+        assert!(matches!(plan(&options), Err(SchedError::Value(_))), "{timeout}");
+    }
+}
+
+#[test]
+fn test_prefill_option_is_forwarded_including_zero() {
+    for rows in [0, 1024, 4096] {
+        let p = plan(&BatchOptions { streams: 2, prefill: Some(rows), ..BatchOptions::default() }).expect("plan");
+        let at = p.engine_options.iter().position(|o| o == "--prefill").expect("--prefill");
+        assert_eq!(p.engine_options[at + 1], rows.to_string());
+    }
+    for rows in [-1, 4097] {
+        assert!(matches!(
+            plan(&BatchOptions { prefill: Some(rows), ..BatchOptions::default() }),
+            Err(SchedError::Value(_))
+        ));
+    }
+}
+
+#[test]
+fn test_ready_prefill_is_required_and_strict() {
+    let ready = |rows: &str, contexts: &str| {
+        v(&format!(
+            r#"{{"event": "ready", "context": 128, "streams": 2, "protocol": "batch-v1", "slot_contexts": {contexts}, "prefill_rows": {rows}}}"#
+        ))
+    };
+    for rows in ["null", "true", "-1", "4097", "\"1024\""] {
+        let (mut check, mut config) = ready_check(128, 2);
+        assert!(err_is_runtime(check.validate(&mut config, &ready(rows, "[128, 128]"))), "{rows}");
+    }
+    let (mut check, mut config) = ready_check(128, 2);
+    check.validate(&mut config, &ready("0", "[128, 128]")).expect("ready");
+    assert_eq!(check.prefill_rows, Some(0));
+    check.requested_prefill = Some(1024);
+    assert!(err_is_runtime(check.validate(&mut config, &ready("4096", "[128, 128]"))));
+    check.requested_prefill = None;
+    for contexts in ["null", "[128]", "[128, 16]", "[128, 128, 128]"] {
+        let (mut check, mut config) = ready_check(128, 2);
+        assert!(err_is_runtime(check.validate(&mut config, &ready("0", contexts))), "{contexts}");
+        assert!(check.free_contexts.is_empty());
+    }
+    assert_eq!(check.free_contexts, vec![128, 128]);
+}
+
+#[test]
+fn test_slot_classes_are_forwarded_and_validated() {
+    let p =
+        plan(&BatchOptions { context: 128, streams: 3, short_streams: 2, short_ctx: 16, ..BatchOptions::default() })
+            .expect("plan");
+    let at = p.engine_options.iter().position(|o| o == "--short-streams").expect("--short-streams");
+    assert_eq!(&p.engine_options[at..at + 4], &["--short-streams", "2", "--short-ctx", "16"]);
+    assert_eq!(p.expected_contexts, vec![128, 16, 16]);
+    let plain = plan(&BatchOptions { context: 128, streams: 3, ..BatchOptions::default() }).expect("plan");
+    assert!(!plain.engine_options.contains(&"--short-streams".to_string()));
+    for (short, size) in [(3, 16), (-1, 16), (1, 0), (1, 128), (0, 16)] {
+        let options =
+            BatchOptions { context: 128, streams: 3, short_streams: short, short_ctx: size, ..BatchOptions::default() };
+        assert!(matches!(plan(&options), Err(SchedError::Value(_))), "{short} {size}");
+    }
+}
+
+/// The admission backend of test_admission_takes_the_smallest_fitting_slot_without_head_of_line_blocking: the
+/// _command patch records the max_tokens of each open.
+fn admission_backend(free: &[i64]) -> (Scripted, Arc<Mutex<Vec<i64>>>) {
+    let mut s = scripted();
+    s.batch.free_contexts = free.to_vec();
+    let opened = Arc::new(Mutex::new(vec![]));
+    let record = opened.clone();
+    s.batch.command_stub = Some(Box::new(move |payload: &Dict, _rows| {
+        if let Some(max) = payload.get("request").and_then(|r| r.get("max_tokens")).and_then(|m| int_of(Some(m))) {
+            lock(&record).push(max);
+        }
+        (0.0, 0.0)
+    }));
+    (s, opened)
+}
+
+#[test]
+fn test_admission_takes_the_smallest_fitting_slot_without_head_of_line_blocking() {
+    let (mut s, opened) = admission_backend(&[128, 16, 16]);
+    for count in [10, 40, 60, 16, 17] {
+        s.batch.shared.add_pending(1);
+        let j = job(&format!(r#"{{"ids": [1], "max_tokens": {count}}}"#));
+        assert!(s.batch.shared.jobs.put_nowait(j).is_ok());
+    }
+    while s.batch.admit().expect("admit") {}
+    // 10 and 16 take the short slots, 40 takes the full slot; 60 and 17 wait for a slot that holds them.
+    assert_eq!(*lock(&opened), vec![10, 40, 16]);
+    let mut slots: Vec<i64> = s.batch.active.values().map(|e| e.slot_context).collect();
+    slots.sort();
+    assert_eq!(slots, vec![16, 16, 128]);
+    assert_eq!(s.batch.waiting.iter().map(|j| j.max_tokens()).collect::<Vec<_>>(), vec![60, 17]);
+    s.batch.release(3).expect("release");
+    assert!(!s.batch.admit().expect("admit"));
+    s.batch.release(2).expect("release");
+    assert!(s.batch.admit().expect("admit"));
+    assert_eq!(lock(&opened).last(), Some(&60));
+    assert!(!s.batch.admit().expect("admit"));
+    s.batch.waiting[0].cancel_job();
+    assert!(s.batch.admit().expect("admit"));
+    assert_eq!(s.batch.waiting.len(), 0);
+    assert_eq!(s.batch.shared.pending_tokens(), 0);
+    let mut free = s.batch.free_contexts.clone();
+    free.sort();
+    assert_eq!(free, vec![16]);
+}
+
+/// reading_backend(): a state-disk backend with one free slot; every stage reply is "reading".
+fn reading_backend() -> (Scripted, Arc<Mutex<Vec<Arc<SchedJob>>>>) {
+    let mut s = scripted();
+    s.batch.state_disk = true;
+    s.batch.free_contexts = vec![40000];
+    s.batch.stage_stub = Some(Box::new(|_, _, _, _| StageReply::state("reading")));
+    let opened = Arc::new(Mutex::new(vec![]));
+    let record = opened.clone();
+    s.batch.open_stub = Some(Box::new(move |job, _slot| {
+        lock(&record).push(job.clone());
+        true
+    }));
+    (s, opened)
+}
+
+fn long_job(s: &Scripted, after: Option<Arc<SchedJob>>) -> Arc<SchedJob> {
+    let mut parts = super::job::JobParts::new(
+        d(&format!(
+            r#"{{"ids": [{}], "cache_control": "auto", "max_tokens": 8}}"#,
+            vec!["1"; STAGE_MIN_TOKENS as usize].join(",")
+        )),
+        0.0,
+    );
+    parts.after = after;
+    let j = SchedJob::from_parts(parts);
+    s.batch.shared.add_pending(j.ids_len());
+    assert!(s.batch.shared.jobs.put_nowait(j.clone()).is_ok());
+    j
+}
+
+#[test]
+fn test_cancelled_turns_leave_the_queue_while_the_head_reads() {
+    let (mut s, opened) = reading_backend();
+    let head = long_job(&s, None);
+    for _ in 0..4 {
+        long_job(&s, None).cancel_job();
+    }
+    for _ in 0..3 {
+        s.batch.admit().expect("admit");
+    }
+    assert!(!s.batch.admit().expect("admit")); // the head still waits for its read
+    assert_eq!(s.batch.shared.pending_tokens(), head.ids_len());
+    assert_eq!(s.batch.waiting.iter().map(|j| Arc::ptr_eq(j, &head)).collect::<Vec<_>>(), vec![true]);
+    assert!(lock(&opened).is_empty());
+    assert_eq!(s.batch.staging.keys().copied().collect::<Vec<_>>(), vec![head.key()]);
+}
+
+#[test]
+fn test_a_cancelled_kept_successor_gives_back_its_tokens_once() {
+    let (mut s, opened) = reading_backend();
+    let head = long_job(&s, None);
+    let first = job(r#"{"ids": [1], "max_tokens": 8}"#);
+    let follow = long_job(&s, Some(first.clone()));
+    let now = s.clock.monotonic_now();
+    s.batch.kept.insert(first.key(), (first.clone(), 4096, now));
+    follow.cancel_job();
+    for _ in 0..5 {
+        s.batch.admit().expect("admit");
+    }
+    assert_eq!(s.batch.shared.pending_tokens(), head.ids_len());
+    assert_eq!(s.batch.waiting.iter().map(|j| Arc::ptr_eq(j, &head)).collect::<Vec<_>>(), vec![true]);
+    assert!(s.batch.kept.is_empty() && lock(&opened).is_empty());
+    let mut free = s.batch.free_contexts.clone();
+    free.sort();
+    assert_eq!(free, vec![4096, 40000]);
+}
+
+#[test]
+fn test_unsupported_speculation_is_rejected_before_enqueue() {
+    let shared = Shared::new(
+        EngineConfig { context: 128, bounds_think_cap: false, ..Default::default() },
+        Arc::new(super::clock::SystemClock),
+        Arc::new(super::lines::CaptureSink::default()),
+    );
+    for extra in [r#""draft_adapt": 1"#, r#""draft_q": 0"#, r#""draft_head": "full""#] {
+        let r = request_kind(&format!(r#"{{"prompt": "x", "spec": 7, {extra}}}"#), "completion");
+        assert!(matches!(batch_submit_for_test(&shared, &[1], &r), Err(SchedError::Api(_))), "{extra}");
+    }
+    assert_eq!(shared.pending_tokens(), 0);
+}
+
+#[test]
+fn test_packed_op_switch() {
+    assert!(matches!(
+        plan(&BatchOptions { context: 128, streams: 2, packed_op: "bogus".into(), ..BatchOptions::default() }),
+        Err(SchedError::Value(_))
+    ));
+}
+
+fn window_backend(max_tokens: i64, stops: &str) -> Batch {
+    let s = scripted();
+    let mut batch = s.batch;
+    let mut entry = live(job(&format!(r#"{{"max_tokens": {max_tokens}, "stop_ids": {stops}, "ids": [1]}}"#)));
+    entry.count = 1;
+    entry.generation = 5;
+    batch.active.insert(1, entry);
+    batch
+}
+
+#[test]
+fn test_spec_window_contract() {
+    let batch = window_backend(4, "[99]");
+    let mut tokens = IndexMap::new();
+    for id in [2, 3, 4] {
+        batch.validate_event(&token(1, 5, id), "spec_step", &[1], &mut tokens).expect("in window");
+    }
+    assert!(err_is_runtime(batch.validate_event(&token(1, 5, 5), "spec_step", &[1], &mut tokens))); // past max
+    let mut tokens = IndexMap::new();
+    batch.validate_event(&token(1, 5, 99), "spec_step", &[1], &mut tokens).expect("stop");
+    assert!(err_is_runtime(batch.validate_event(&token(1, 5, 3), "spec_step", &[1], &mut tokens))); // after stop
+    let mut tokens = IndexMap::new();
+    batch.validate_event(&token(1, 5, 2), "step", &[1], &mut tokens).expect("one");
+    assert!(err_is_runtime(batch.validate_event(&token(1, 5, 3), "step", &[1], &mut tokens)));
+}
+
+#[test]
+fn test_token_budget_rejects_before_queue() {
+    let shared = Shared::new(
+        EngineConfig { context: 128, bounds_think_cap: false, ..Default::default() },
+        Arc::new(super::clock::SystemClock),
+        Arc::new(super::lines::CaptureSink::default()),
+    );
+    lock(&shared.admission).1 = 2;
+    let refused = batch_submit_for_test(&shared, &[1, 2, 3], &request(8));
+    assert!(matches!(refused, Err(SchedError::Api(e)) if e.status == 503));
+    assert_eq!(shared.pending_tokens(), 0);
+}
+
+#[test]
+fn test_terminal_contract_rejects_invalid_or_missing_done() {
+    let cases: [(i64, &str, Option<&str>); 7] = [
+        (8, "[99]", Some(r#""finish_reason": "length", "prompt_tokens": 1, "completion_tokens": 1"#)),
+        (8, "[99]", Some(r#""finish_reason": "stop", "prompt_tokens": 1, "completion_tokens": 1"#)),
+        (1, "[]", Some(r#""finish_reason": "length", "prompt_tokens": true, "completion_tokens": 1"#)),
+        (1, "[]", Some(r#""finish_reason": "length", "prompt_tokens": 1, "completion_tokens": true"#)),
+        (1, "[]", None),
+        (8, "[2]", None),
+        (8, "[2]", Some(r#""finish_reason": "length", "prompt_tokens": 1, "completion_tokens": 1"#)),
+    ];
+    for (max_tokens, stops, done) in cases {
+        let s = scripted();
+        let mut batch = s.batch;
+        let j = job(&format!(r#"{{"ids": [1], "max_tokens": {max_tokens}, "stop_ids": {stops}}}"#));
+        let mut entry = live(j.clone());
+        entry.generation = 2;
+        batch.active.insert(900, entry);
+        s.link.push([token(900, 2, 2)]);
+        if let Some(done) = done {
+            s.link.push([v(&format!(r#"{{"event": "done", "request_id": 900, "slot_generation": 2, {done}}}"#))]);
+        }
+        s.link.push([batch_end("step")]);
+        assert!(
+            err_is_runtime(batch.command(d(r#"{"op": "step", "request_ids": [900]}"#), None)),
+            "{max_tokens} {stops} {done:?}"
+        );
+        assert!(j.events.is_empty());
+        assert_eq!(batch.active[&900].count, 0);
+    }
+}
+
+#[test]
+fn test_stale_generation_is_fatal() {
+    let s = scripted();
+    let mut batch = s.batch;
+    let mut entry = live(job(r#"{"ids": [1], "max_tokens": 8}"#));
+    entry.generation = 2;
+    batch.active.insert(900, entry);
+    assert!(err_is_runtime(batch.validate_event(&token(900, 1, 2), "step", &[900], &mut IndexMap::new())));
+}
+
+#[test]
+fn test_interleave_range() {
+    for bad in [-1, 48] {
+        assert!(matches!(
+            plan(&BatchOptions { context: 128, streams: 2, prefill_interleave: bad, ..BatchOptions::default() }),
+            Err(SchedError::Value(_))
+        ));
+    }
+}
+
+#[test]
+fn test_interleave_decoders_uses_model_layer_count() {
+    // every=8: 40 layers run 5 passes (45 events), 48 layers (also the fallback) 6 passes (54 events).
+    for (layers, expected) in [(40, vec![2u64]), (48, vec![]), (super::scheduler::MODEL_LAYERS, vec![])] {
+        let s = scripted();
+        let mut batch = s.batch;
+        batch.prefill_interleave = 8;
+        batch.interleave_min_rows = 0;
+        batch.spec_span = 8;
+        batch.output_timeout = 1.0;
+        batch.model_layers = layers;
+        let decoder = job_with(d(r#"{"ids": [1], "max_tokens": 16, "spec": 0}"#), 50);
+        for _ in 0..5 {
+            assert!(decoder.events.put_nowait(v(r#"{"event": "token", "id": 1}"#)).is_ok());
+            // 45 free places
+        }
+        batch.active.insert(1, live(job(&format!(r#"{{"ids": {}, "max_tokens": 2, "spec": 0}}"#, range_ids(40)))));
+        let mut ready = live(decoder);
+        ready.ready = true;
+        batch.active.insert(2, ready);
+        assert_eq!(batch.interleave_decoders(1, 40).expect("decoders"), expected);
+    }
+}
+
+// ---- test_batch_scheduler.py (backend parts)
+
+#[test]
+fn test_backend_marks_think_cap_continuations() {
+    let s = scripted();
+    let mut batch = s.batch;
+    let first = job(r#"{"ids": [1, 2, 3]}"#);
+    let mut a = live(job(&format!(r#"{{"ids": {}}}"#, range_ids(40))));
+    a.admitted_at = 2.0;
+    let mut parts = super::job::JobParts::new(d(r#"{"ids": [1, 2, 3, 4]}"#), 0.0);
+    parts.after = Some(first);
+    let mut b = live(SchedJob::from_parts(parts));
+    b.admitted_at = 3.0;
+    b.prefilled = 1;
+    batch.active.insert(1, a);
+    batch.active.insert(2, b);
+    assert_eq!(
+        batch.pending_prefills(),
+        vec![PendingPrefill::new(1, 40, 2.0), PendingPrefill { continuation: true, ..PendingPrefill::new(2, 3, 3.0) }]
+    );
+}
+
+#[test]
+fn test_a_capped_job_holds_new_chunks_until_it_closes() {
+    let s = scripted();
+    let mut batch = s.batch;
+    let now = s.clock.monotonic_now();
+    let capped = job(r#"{"ids": [1, 2, 3]}"#);
+    capped.set_think_cap(Some(1));
+    let mut first = live(capped.clone());
+    first.capped_at = Some(now);
+    batch.active.insert(1, first);
+    assert!(batch.awaiting_continuation());
+    capped.cancel_job();
+    assert!(batch.awaiting_continuation());
+    let old = job(r#"{"ids": [1]}"#);
+    old.set_think_cap(Some(1));
+    let mut entry = live(old);
+    entry.capped_at = Some(now - 1.0);
+    batch.active = IndexMap::from([(1, entry)]);
+    assert!(!batch.awaiting_continuation());
+    let mut disarmed = live(job(r#"{"ids": [1]}"#));
+    disarmed.capped_at = Some(now);
+    batch.active = IndexMap::from([(1, disarmed)]);
+    assert!(!batch.awaiting_continuation());
+    batch.active.clear();
+    assert!(!batch.awaiting_continuation());
+}
+
+#[test]
+fn test_progress_matches_reported_chunk_size() {
+    for (rows, expected, rate) in
+        [(None, 0, Some(1000.0)), (Some(8), 24, None), (Some(0), 24, None), (Some(16), 40, None)]
+    {
+        let s = scripted();
+        let mut batch = s.batch;
+        batch.prefill_rows = rows;
+        batch.prefill_rate = 1000.0;
+        batch.active.insert(1, live(job(&format!(r#"{{"ids": {}, "max_tokens": 4}}"#, range_ids(40)))));
+        batch.command_stub = Some(Box::new(|_, _| (0.0, 0.01)));
+        for _ in 0..3 {
+            batch.prefill(1).expect("prefill");
+        }
+        assert_eq!(batch.active[&1].prefilled, expected, "{rows:?}");
+        if let Some(rate) = rate {
+            assert_eq!(batch.prefill_rate, rate);
+        }
+        assert!(batch.prefill_rate > 1.0);
+    }
+}
+
+#[test]
+fn test_invalid_rows_rejected() {
+    for rows in ["true", "-1", "4097", "\"8\"", "null"] {
+        let (mut check, mut config) = ready_check(1, 1);
+        let ready = v(&format!(
+            r#"{{"event": "ready", "context": 1, "streams": 1, "protocol": "batch-v1", "prefill_rows": {rows}}}"#
+        ));
+        assert!(err_is_runtime(check.validate(&mut config, &ready)), "{rows}");
+    }
+}
+
+/// RestoredRemainingTest.backend: A is a 100K follow-up that restores 99K; B is a cold 30K turn admitted earlier.
+fn restored_backend() -> Scripted {
+    let mut s = scripted();
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    for (id, count, admitted) in [(1u64, 100_000, 5.0), (2, 30_000, 0.0)] {
+        let mut entry = live(job(&format!(r#"{{"ids": {}, "max_tokens": 4, "stop_ids": []}}"#, range_ids(count))));
+        entry.admitted_at = admitted;
+        entry.slot_context = 262144;
+        s.batch.active.insert(id, entry);
+    }
+    s
+}
+
+fn open_scripted(s: &mut Scripted, id: u64, cached: i64) {
+    s.link.push([
+        v(&format!(r#"{{"event": "opened", "request_id": {id}, "slot_generation": {id}, "slot_context": 262144, "cached_tokens": {cached}}}"#)),
+        batch_end("open"),
+    ]);
+    s.batch.command(d(&format!(r#"{{"op": "open", "request_id": {id}, "request": {{}}}}"#)), None).expect("open");
+}
+
+/// RestoredRemainingTest.chunk: one prefill command with metrics.now() at 10.0 and 10.1.
+fn chunk(s: &mut Scripted, boundary: &str) -> Result<(), SchedError> {
+    s.link.push([v(boundary)]);
+    s.clock.script_now(&[10.0, 10.1]);
+    let result = s.batch.prefill(1);
+    lock(&s.clock.now_script).clear();
+    result
+}
+
+fn remaining(batch: &Batch) -> Vec<(u64, i64)> {
+    batch.pending_prefills().iter().map(|p| (p.request_id, p.remaining)).collect()
+}
+
+fn last_rows(s: &Scripted) -> Option<i64> {
+    s.batch.shared.trace.since(0.0).last().and_then(|e| e.rows)
+}
+
+#[test]
+fn test_cached_follow_up_goes_before_cold_prefill() {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 99_000);
+    open_scripted(&mut s, 2, 0);
+    assert_eq!(remaining(&s.batch), vec![(1, 1_000), (2, 30_000)]);
+    assert_eq!(choose(6.0, &[], &s.batch.pending_prefills(), 0.0, s.batch.prefill_rate), Some(Action::Prefill(1)));
+}
+
+#[test]
+fn test_reported_cursor_sets_progress_and_a_head_chunk_does_not_inflate_the_rate() {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 99_000);
+    chunk(&mut s, r#"{"event": "batch_end", "op": "prefill", "cursor": 99008}"#).expect("chunk");
+    assert_eq!(s.batch.active[&1].prefilled, 99_008);
+    assert!(s.batch.prefill_rate < 5000.0);
+    assert_eq!(last_rows(&s), Some(8));
+    chunk(&mut s, r#"{"event": "batch_end", "op": "prefill", "cursor": 100000}"#).expect("chunk");
+    assert_eq!(s.batch.active[&1].prefilled, 100_000);
+    assert_eq!(last_rows(&s), Some(992));
+    assert!((s.batch.prefill_rate - (0.7 * 1000.0 + 0.3 * 9920.0)).abs() < 1e-6);
+}
+
+#[test]
+fn test_engine_without_cursor_keeps_the_rate_after_a_restore() {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 99_000);
+    chunk(&mut s, r#"{"event": "batch_end", "op": "prefill"}"#).expect("chunk");
+    assert_eq!(s.batch.active[&1].prefilled, 100_000);
+    assert_eq!(s.batch.prefill_rate, 1000.0);
+}
+
+#[test]
+fn test_invalid_cursor_is_fatal() {
+    for cursor in ["99000", "100001", "\"99008\"", "true"] {
+        let mut s = restored_backend();
+        open_scripted(&mut s, 1, 99_000);
+        let boundary = format!(r#"{{"event": "batch_end", "op": "prefill", "cursor": {cursor}}}"#);
+        assert!(err_is_runtime(chunk(&mut s, &boundary)), "{cursor}");
+    }
+}
+
+#[test]
+fn test_interleaved_chunk_reports_its_cursor() {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 99_000);
+    {
+        let decoder = s.batch.active.get_mut(&2).expect("decoder");
+        decoder.generation = 2;
+        decoder.ready = true;
+    }
+    s.link.push([
+        token(2, 2, 5),
+        v(r#"{"event": "batch_part", "op": "verify_step"}"#),
+        v(r#"{"event": "batch_end", "op": "prefill", "cursor": 99008, "engine_s": 0.25}"#),
+    ]);
+    s.batch
+        .command(d(r#"{"op": "prefill", "request_id": 1, "request_ids": [2], "every": 10}"#), Some(4096))
+        .expect("prefill");
+    assert_eq!(s.batch.prefill_cursor, Some(99_008));
+    assert_eq!(s.batch.active[&2].count, 1);
+    let entries = s.batch.shared.trace.since(0.0);
+    let ops: Vec<&str> = entries[entries.len() - 2..].iter().map(|e| e.op.as_str()).collect();
+    assert_eq!(ops, vec!["verify_step", "prefill"]);
+    assert_eq!(entries.last().and_then(|e| e.rows), Some(8));
+}
+
+fn copied_backend() -> Scripted {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 0);
+    s
+}
+
+#[test]
+fn test_whole_end_copy_is_progress_and_keeps_the_rate() {
+    let mut s = copied_backend();
+    chunk(&mut s, r#"{"event": "batch_end", "op": "prefill", "restored": 100000, "engine_s": 0.01}"#).expect("chunk");
+    assert_eq!(s.batch.active[&1].prefilled, 100_000);
+    assert_eq!(s.batch.prefill_rate, 1000.0);
+    assert_eq!(last_rows(&s), Some(0));
+}
+
+#[test]
+fn test_partial_copy_counts_only_the_rows_that_ran() {
+    let mut s = copied_backend();
+    chunk(&mut s, r#"{"event": "batch_end", "op": "prefill", "cursor": 100000, "restored": 99000, "engine_s": 0.1}"#)
+        .expect("chunk");
+    assert_eq!(s.batch.active[&1].prefilled, 100_000);
+    assert_eq!(last_rows(&s), Some(1_000));
+    assert!((s.batch.prefill_rate - (0.7 * 1000.0 + 0.3 * 10_000.0)).abs() < 1e-6);
+}
+
+#[test]
+fn test_srpt_keeps_the_donor_first_after_twin_copies() {
+    let mut s = copied_backend();
+    for _ in 0..3 {
+        s.batch.active.get_mut(&1).expect("entry").prefilled = 0;
+        chunk(&mut s, r#"{"event": "batch_end", "op": "prefill", "restored": 100000}"#).expect("chunk");
+    }
+    let pending = [PendingPrefill::new(11, 33_828, 0.0), PendingPrefill::new(14, 16_420, 0.02)];
+    assert_eq!(choose(8.5, &[], &pending, 0.0, s.batch.prefill_rate), Some(Action::Prefill(14)));
+}
+
+#[test]
+fn test_invalid_restored_rows_are_fatal() {
+    for boundary in [
+        r#""restored": 0"#,
+        r#""restored": -1"#,
+        r#""restored": true"#,
+        r#""restored": "5""#,
+        r#""restored": 100001"#,
+        r#""restored": 99000"#,
+        r#""restored": 99000, "cursor": 99000"#,
+    ] {
+        let mut s = copied_backend();
+        let text = format!(r#"{{"event": "batch_end", "op": "prefill", {boundary}}}"#);
+        assert!(err_is_runtime(chunk(&mut s, &text)), "{boundary}");
+    }
+}
+
+/// EncoderRowsTest.backend: a 2560x1440 screenshot turn (3,600 rows, 29 slices) and a text turn of 5,000 rows.
+fn encoder_backend() -> Scripted {
+    let mut s = restored_backend();
+    s.batch.prefill_rate = 1500.0;
+    s.batch.active.clear();
+    for (id, count, slices) in [(1u64, 3_600, 29), (2, 5_000, 0)] {
+        let mut entry =
+            live(job(&format!(r#"{{"ids": {}, "max_tokens": 4, "stop_ids": [], "spec": 0}}"#, range_ids(count))));
+        entry.admitted_at = 1.0;
+        entry.slot_context = 262144;
+        entry.vision_slices = slices;
+        s.batch.active.insert(id, entry);
+    }
+    s
+}
+
+#[test]
+fn test_a_longer_text_turn_goes_before_an_image_turn_of_more_work() {
+    let mut s = encoder_backend();
+    assert_eq!(remaining(&s.batch), vec![(1, 3_600 + 3_306), (2, 5_000)]);
+    assert_eq!(choose(1.5, &[], &s.batch.pending_prefills(), 0.0, s.batch.prefill_rate), Some(Action::Prefill(2)));
+    s.batch.active.get_mut(&1).expect("entry").vision_slices = 0;
+    assert_eq!(choose(1.5, &[], &s.batch.pending_prefills(), 0.0, s.batch.prefill_rate), Some(Action::Prefill(1)));
+}
+
+#[test]
+fn test_a_slice_command_lowers_the_remaining_work_and_feeds_the_slice_time() {
+    let mut s = encoder_backend();
+    chunk(&mut s, r#"{"event": "batch_end", "op": "prefill"}"#).expect("slice");
+    let entry = &s.batch.active[&1];
+    assert_eq!((entry.vision_slices, entry.prefilled), (28, 0));
+    assert!((s.batch.encoder_slice_seconds - (0.7 * 0.076 + 0.3 * 0.1)).abs() < 1e-9);
+    assert_eq!(s.batch.prefill_rate, 1500.0);
+    let expected = 3_600 + super::scheduler::py_round(28.0 * s.batch.encoder_slice_seconds * 1500.0);
+    assert_eq!(remaining(&s.batch)[0], (1, expected));
+}
+
+fn slice(s: &mut Scripted, seconds: f64) {
+    s.link.push([batch_end("prefill")]);
+    s.clock.script_now(&[10.0, 10.0 + seconds]);
+    s.batch.prefill(1).expect("slice");
+    lock(&s.clock.now_script).clear();
+}
+
+#[test]
+fn test_each_slice_sample_is_held_to_the_band() {
+    let mut s = encoder_backend();
+    slice(&mut s, 2.5);
+    assert!((s.batch.encoder_slice_seconds - (0.7 * 0.076 + 0.3 * ENCODER_SLICE_BAND.1)).abs() < 1e-9);
+    assert_eq!(s.batch.active[&1].vision_slices, 28);
+    let before = s.batch.encoder_slice_seconds;
+    slice(&mut s, 0.001);
+    assert!((s.batch.encoder_slice_seconds - (0.7 * before + 0.3 * ENCODER_SLICE_BAND.0)).abs() < 1e-9);
+}
+
+#[test]
+fn test_a_slice_command_with_decoders_does_not_feed_the_slice_time() {
+    let mut s = encoder_backend();
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_interleave = 10;
+    let roomy = job_with(s.batch.active[&2].job.payload.clone(), 256);
+    {
+        let entry = s.batch.active.get_mut(&2).expect("entry");
+        entry.ready = true;
+        entry.job = roomy;
+    }
+    assert_eq!(s.batch.interleave_decoders(1, 3_600).expect("decoders"), vec![2]);
+    s.link.push([batch_end("prefill")]);
+    s.clock.script_now(&[10.0, 10.9]);
+    s.batch.prefill(1).expect("slice");
+    assert_eq!(s.batch.encoder_slice_seconds, 0.076);
+    assert_eq!(s.batch.active[&1].vision_slices, 28);
+}
+
+#[test]
+fn test_a_failed_slice_does_not_feed_the_slice_time() {
+    // The Python test deletes active[1] after the command; here the engine fails the request (a changed image file).
+    let mut s = encoder_backend();
+    s.batch.active.get_mut(&1).expect("entry").generation = 5;
+    s.link.push([v(r#"{"event": "error", "request_id": 1, "slot_generation": 5, "error": "an image file does not match its digest", "recoverable": true}"#), batch_end("prefill")]);
+    s.clock.script_now(&[10.0, 10.1]);
+    s.batch.prefill(1).expect("slice");
+    assert!(!s.batch.active.contains_key(&1));
+    assert_eq!(s.batch.encoder_slice_seconds, 0.076);
+}
+
+#[test]
+fn test_a_first_image_counts_at_the_default_slice_time_and_rate() {
+    let mut s = restored_backend();
+    s.batch.active.clear();
+    let mut entry = live(job(&format!(r#"{{"ids": {}, "max_tokens": 4, "stop_ids": []}}"#, range_ids(3_600))));
+    entry.admitted_at = 1.0;
+    entry.vision_slices = 29;
+    s.batch.active.insert(1, entry);
+    assert_eq!(remaining(&s.batch), vec![(1, 3_600 + super::scheduler::py_round(29.0 * 0.076 * 1000.0))]);
+    assert_eq!(
+        super::scheduler::encoder_rows(1 << 20, 0.076, 1000.0),
+        super::scheduler::py_round(ENCODER_SLICES_MAX as f64 * 0.076 * 1000.0)
+    );
+}
+
+#[test]
+fn test_aging_counts_the_encoder_work() {
+    let mut s = encoder_backend();
+    s.batch.active.get_mut(&1).expect("entry").admitted_at = 0.0;
+    s.batch.active.get_mut(&2).expect("entry").admitted_at = 0.1;
+    assert_eq!(choose(6.0, &[], &s.batch.pending_prefills(), 0.0, s.batch.prefill_rate), Some(Action::Prefill(2)));
+    s.batch.active.get_mut(&1).expect("entry").vision_slices = 0;
+    assert_eq!(choose(6.0, &[], &s.batch.pending_prefills(), 0.0, s.batch.prefill_rate), Some(Action::Prefill(1)));
+}
+
+// ---- test_sched_l2.py
+
+/// backend_with(*lives, rows=4096, interleave=10)
+fn backend_with(lives: &[(u64, i64, i64)]) -> Scripted {
+    let mut s = scripted();
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_rate = 1000.0;
+    s.batch.prefill_interleave = 10;
+    for (id, prompt, max_tokens) in lives {
+        let j = job_with(
+            d(&format!(
+                r#"{{"ids": {}, "max_tokens": {max_tokens}, "stop_ids": [99], "spec": 0}}"#,
+                range_ids(*prompt)
+            )),
+            77,
+        );
+        let mut entry = live(j);
+        entry.slot_context = 262144;
+        s.batch.active.insert(*id, entry);
+    }
+    s
+}
+
+#[test]
+fn test_excluded_decoder_keeps_its_own_step_clock() {
+    let mut s = backend_with(&[(1, 100_000, 100), (2, 10, 100), (3, 10, 100)]);
+    for id in [1, 2, 3] {
+        open_scripted(&mut s, id, 0);
+    }
+    for id in [2, 3] {
+        let entry = s.batch.active.get_mut(&id).expect("entry");
+        entry.ready = true;
+        entry.count = 1;
+        entry.last_step = Some(0.0);
+    }
+    let slow = s.batch.active[&3].job.clone();
+    for _ in 0..40 {
+        assert!(slow.events.put_nowait(v(r#"{"event": "token"}"#)).is_ok()); // ready, but no room for 45
+    }
+    assert_eq!(s.batch.ready().expect("ready"), vec![2, 3]);
+    assert_eq!(s.batch.interleave_decoders(1, 4096).expect("decoders"), vec![2]);
+    s.link.push([
+        token(2, 2, 5),
+        v(r#"{"event": "batch_part", "op": "verify_step"}"#),
+        v(r#"{"event": "batch_end", "op": "prefill", "cursor": 4096, "engine_s": 0.5}"#),
+    ]);
+    s.clock.set(0.3);
+    s.batch
+        .command(d(r#"{"op": "prefill", "request_id": 1, "request_ids": [2], "every": 10}"#), Some(4096))
+        .expect("prefill");
+    assert_eq!(s.batch.active[&2].last_step, Some(0.3));
+    assert_eq!(s.batch.active[&3].last_step, Some(0.0));
+    assert_eq!(s.batch.step_clock(&[2, 3]), 0.0);
+    let action = choose(0.31, &[2, 3], &s.batch.pending_prefills(), s.batch.step_clock(&[2, 3]), 1000.0);
+    assert!(matches!(action, Some(Action::Step(_))));
+}
+
+#[test]
+fn test_every_decoder_in_the_passes_keeps_todays_choice() {
+    let mut s = backend_with(&[(1, 100_000, 100), (2, 10, 100)]);
+    open_scripted(&mut s, 1, 0);
+    open_scripted(&mut s, 2, 0);
+    {
+        let entry = s.batch.active.get_mut(&2).expect("entry");
+        entry.ready = true;
+        entry.count = 1;
+        entry.last_step = Some(0.0);
+    }
+    s.link.push([
+        token(2, 2, 5),
+        v(r#"{"event": "batch_part", "op": "verify_step"}"#),
+        v(r#"{"event": "batch_end", "op": "prefill", "cursor": 4096, "engine_s": 0.5}"#),
+    ]);
+    s.clock.set(0.3);
+    s.batch
+        .command(d(r#"{"op": "prefill", "request_id": 1, "request_ids": [2], "every": 10}"#), Some(4096))
+        .expect("prefill");
+    assert_eq!(s.batch.step_clock(&[2]), 0.3);
+    let action = choose(0.31, &[2], &s.batch.pending_prefills(), s.batch.step_clock(&[2]), 1000.0);
+    assert!(matches!(action, Some(Action::Prefill(_))));
+}
+
+#[test]
+fn test_a_new_decoder_starts_its_clock_at_its_first_token() {
+    let mut s = backend_with(&[(1, 10, 100)]);
+    open_scripted(&mut s, 1, 0);
+    s.link.push([token(1, 1, 5), v(r#"{"event": "batch_end", "op": "prefill", "cursor": 10, "engine_s": 0.1}"#)]);
+    s.clock.set(7.0);
+    s.batch.command(d(r#"{"op": "prefill", "request_id": 1}"#), Some(10)).expect("prefill");
+    assert_eq!(s.batch.active[&1].last_step, Some(7.0));
+}
+
+#[test]
+fn test_resumed_first_job_counts_its_rows() {
+    // The prefill half: the chunk records hold the rows that ran (8 and 674: 682), which metrics.request_line sums.
+    let mut s = backend_with(&[(1, 14_163, 200)]);
+    open_scripted(&mut s, 1, 13_481);
+    for cursor in [13_489, 14_163] {
+        s.link.push([v(&format!(r#"{{"event": "batch_end", "op": "prefill", "cursor": {cursor}, "engine_s": 0.1}}"#))]);
+        s.batch.prefill(1).expect("prefill");
+    }
+    let turn = lock(&s.batch.active[&1].job.turn).clone();
+    let rows: Vec<i64> = turn["prefill_chunks"]
+        .as_list()
+        .expect("chunks")
+        .iter()
+        .filter_map(|c| c.as_list().and_then(|c| int_of(c.get(2))))
+        .collect();
+    assert_eq!(rows, vec![8, 674]);
+    assert_eq!(int_of(turn.get("chunk_count")), Some(2));
+}
+
+// ---- test_spec_span_server.py
+
+#[test]
+fn test_limit_is_the_engine_one() {
+    let text = std::fs::read_to_string(repo().join("engine/runtime/spec_span.h")).expect("spec_span.h");
+    let at = text.find("inline constexpr int kSpecSpanMax = ").expect("kSpecSpanMax");
+    let rest = &text[at + "inline constexpr int kSpecSpanMax = ".len()..];
+    let value: usize = rest[..rest.find(';').expect(";")].parse().expect("number");
+    assert_eq!(SPEC_SPAN_MAX, value);
+    assert_eq!(SPEC_SPAN_MAX, 13);
+}
+
+fn span_backend() -> (Batch, Arc<SchedJob>) {
+    let s = scripted();
+    let mut batch = s.batch;
+    let j = job(r#"{"max_tokens": 64, "stop_ids": [99999], "ids": [1], "spec": 7}"#);
+    let mut entry = live(j.clone());
+    entry.count = 1;
+    entry.generation = 5;
+    entry.ready = true;
+    batch.active.insert(1, entry);
+    batch.output_timeout = 300.0;
+    (batch, j)
+}
+
+#[test]
+fn test_a_spec_step_of_13_tokens_is_accepted() {
+    let (batch, _) = span_backend();
+    for op in ["spec_step", "verify_step"] {
+        let mut tokens = IndexMap::new();
+        for id in 2..2 + SPEC_SPAN_MAX as i64 {
+            batch.validate_event(&token(1, 5, id), op, &[1], &mut tokens).expect("in span");
+        }
+        assert_eq!(tokens[&1].len(), 13);
+        assert!(err_is_runtime(batch.validate_event(&token(1, 5, 50), op, &[1], &mut tokens)));
+    }
+}
+
+#[test]
+fn test_spec_entry_with_19_queued_events_stays_ready_on_default_engine() {
+    let (mut batch, j) = span_backend();
+    for _ in 0..19 {
+        assert!(j.events.put_nowait(Value::Null).is_ok());
+    }
+    assert_eq!(batch.ready().expect("ready"), vec![1]);
+}
+
+/// The room of test_output_room_follows_the_engine_span for one spec span.
+pub fn room_for_span(spec_span: usize) -> usize {
+    let (mut batch, j) = span_backend();
+    batch.spec_span = spec_span;
+    while j.events.qsize() < j.events.maxsize() && batch.ready().expect("ready") == vec![1] {
+        assert!(j.events.put_nowait(Value::Null).is_ok());
+    }
+    j.events.qsize() - 1
+}
+
+// ---- test_ready_model.py
+
+#[test]
+fn test_batch_tokens_use_the_engine_vocabulary() {
+    let s = scripted();
+    let mut batch = s.batch;
+    batch.model_vocab = 248100;
+    let mut entry = live(job(r#"{"max_tokens": 4, "stop_ids": [], "ids": [1]}"#));
+    entry.count = 1;
+    entry.generation = 5;
+    batch.active.insert(1, entry);
+    batch.validate_event(&token(1, 5, 248099), "spec_step", &[1], &mut IndexMap::new()).expect("in vocabulary");
+    assert!(matches!(
+        batch.validate_event(&token(1, 5, 248100), "spec_step", &[1], &mut IndexMap::new()),
+        Err(SchedError::Protocol(_))
+    ));
+}
+
+// ---- test_interleave_min_rows.py
+
+fn ready_peer(min_rows: i64) -> Scripted {
+    let mut s = backend_with(&[(1, 100_000, 100), (2, 10, 100)]);
+    s.batch.interleave_min_rows = min_rows;
+    open_scripted(&mut s, 1, 0);
+    open_scripted(&mut s, 2, 0);
+    let entry = s.batch.active.get_mut(&2).expect("entry");
+    entry.ready = true;
+    entry.count = 1;
+    entry.last_step = Some(0.0);
+    s
+}
+
+#[test]
+fn test_default_threshold_is_300_rows() {
+    assert_eq!(super::scheduler::INTERLEAVE_MIN_ROWS, 300);
+}
+
+#[test]
+fn test_a_short_chunk_gets_no_decoders() {
+    let mut s = ready_peer(super::scheduler::INTERLEAVE_MIN_ROWS);
+    for rows in [9, 84, 299] {
+        assert_eq!(s.batch.interleave_decoders(1, rows).expect("decoders"), Vec::<u64>::new(), "{rows}");
+    }
+}
+
+#[test]
+fn test_a_chunk_at_the_threshold_keeps_its_passes() {
+    let mut s = ready_peer(super::scheduler::INTERLEAVE_MIN_ROWS);
+    for rows in [300, 4096] {
+        assert_eq!(s.batch.interleave_decoders(1, rows).expect("decoders"), vec![2], "{rows}");
+    }
+}
+
+#[test]
+fn test_zero_keeps_the_old_rule() {
+    let mut s = ready_peer(0);
+    assert_eq!(s.batch.interleave_decoders(1, 8).expect("decoders"), Vec::<u64>::new());
+    for rows in [9, 84, 299, 4096] {
+        assert_eq!(s.batch.interleave_decoders(1, rows).expect("decoders"), vec![2], "{rows}");
+    }
+}
+
+#[test]
+fn test_a_short_chunk_command_names_no_decoders() {
+    let mut s = ready_peer(super::scheduler::INTERLEAVE_MIN_ROWS);
+    s.batch.prefill_rows = Some(4096);
+    let short =
+        job_with(d(&format!(r#"{{"ids": {}, "max_tokens": 100, "stop_ids": [99], "spec": 0}}"#, range_ids(84))), 77);
+    s.batch.active.get_mut(&1).expect("entry").job = short;
+    let sent = Arc::new(Mutex::new(vec![]));
+    let record = sent.clone();
+    s.batch.command_stub = Some(Box::new(move |payload: &Dict, _| {
+        lock(&record).push(Value::Dict(payload.clone()));
+        (0.0, 0.1)
+    }));
+    s.batch.prefill(1).expect("prefill");
+    let sent = lock(&sent).clone();
+    assert_eq!(sent.len(), 1);
+    assert!(crucible_chat::value::py_eq(&sent[0], &v(r#"{"op": "prefill", "request_id": 1}"#)), "{sent:?}");
+}
+
+#[test]
+fn test_the_worker_defaults_to_the_threshold_and_checks_it() {
+    assert_eq!(BatchOptions::default().interleave_min_rows, super::scheduler::INTERLEAVE_MIN_ROWS);
+    assert_eq!(scripted().batch.interleave_min_rows, super::scheduler::INTERLEAVE_MIN_ROWS);
+    // Python also refuses 1.5, "512" and True: the Rust type is i64, so only the range check remains.
+    for bad in [-1, 4097] {
+        let options = BatchOptions { context: 128, streams: 2, interleave_min_rows: bad, ..BatchOptions::default() };
+        assert!(matches!(plan(&options), Err(SchedError::Value(_))), "{bad}");
+    }
+}
+
+// ---- test_batch_startup.py, test_lookup_default.py, test_mtp_window_flag.py (the BatchedEngineBackend parts)
+
+fn pairs(options: &[String]) -> Vec<(String, String)> {
+    options.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].clone(), c[1].clone())).collect()
+}
+
+#[test]
+fn test_cache_option_reaches_the_engine_command() {
+    for (streams, mib) in [(2, 4096), (4, 28672)] {
+        let p = plan(&BatchOptions { context: 128, streams, conversation_cache_mib: mib, ..BatchOptions::default() })
+            .expect("plan");
+        assert!(pairs(&p.engine_options[..p.engine_options.len().min(6)])
+            .contains(&("--conversation-cache-mib".into(), mib.to_string())));
+    }
+    let p = plan(&BatchOptions { context: 128, streams: 2, ..BatchOptions::default() }).expect("plan");
+    assert!(!p.engine_options.contains(&"--conversation-cache-mib".to_string()));
+    // Python also refuses True: the Rust type is i64.
+    for bad in [-1, 131073] {
+        assert!(matches!(
+            plan(&BatchOptions { streams: 2, conversation_cache_mib: bad, ..BatchOptions::default() }),
+            Err(SchedError::Value(_))
+        ));
+    }
+}
+
+#[test]
+fn test_batched_backend_keeps_the_depth() {
+    // test_lookup_default.py: the depth reaches the base backend (config.lookup), and the library default is 7.
+    assert_eq!(BatchOptions::default().lookup, 7);
+    assert!(plan(&BatchOptions { context: 128, streams: 2, lookup: 7, ..BatchOptions::default() }).is_ok());
+    for bad in [-1, 8] {
+        assert!(matches!(
+            plan(&BatchOptions { context: 128, streams: 2, lookup: bad, ..BatchOptions::default() }),
+            Err(SchedError::Value(_))
+        ));
+    }
+}
+
+#[test]
+fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
+    for (window, sent) in [(256, None), (0, Some("0")), (4096, Some("4096"))] {
+        let p = plan(&BatchOptions { streams: 2, mtp_window: window, ..BatchOptions::default() }).expect("plan");
+        let at = p.engine_options.iter().position(|o| o == "--mtp-window");
+        assert_eq!(at.map(|i| p.engine_options[i + 1].as_str()), sent, "{window}");
+    }
+    // Python also refuses "0" and 1.0: the Rust type is i64.
+    for bad in [-1, 262145] {
+        assert!(matches!(
+            plan(&BatchOptions { streams: 2, mtp_window: bad, ..BatchOptions::default() }),
+            Err(SchedError::Value(_))
+        ));
+    }
+}
+
+#[allow(dead_code)] // a type check of the test seam
+fn _uses(_: LiveRequest, _: SubmitOptions) {}

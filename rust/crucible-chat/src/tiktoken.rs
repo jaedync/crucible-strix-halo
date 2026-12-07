@@ -1,0 +1,300 @@
+//! The BPE of the tiktoken library (tiktoken/src/lib.rs, MIT license), for a vocab.tiktoken file: split the text
+//! with the pattern, take a piece whole when the vocabulary holds it (Qwen4's ignore_merges), else merge its byte
+//! pairs by rank. Special tokens split the text first when they are allowed.
+use base64::Engine as _;
+use fancy_regex::Regex;
+use std::collections::HashMap;
+
+pub type Rank = u32;
+
+pub struct Tiktoken {
+    encoder: HashMap<Vec<u8>, Rank>,
+    decoder: HashMap<Rank, Vec<u8>>,
+    specials: HashMap<String, Rank>,
+    special_decoder: HashMap<Rank, String>,
+    pattern: Regex,
+    special_pattern: Option<Regex>,
+}
+
+#[derive(Debug)]
+pub struct TiktokenError(pub String);
+
+impl std::fmt::Display for TiktokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TiktokenError {}
+
+/// tiktoken.load.load_tiktoken_bpe / qwen4_format._load_tiktoken_bpe: "BASE64 RANK" lines.
+pub fn load_ranks(text: &str) -> Result<HashMap<Vec<u8>, Rank>, TiktokenError> {
+    let mut ranks = HashMap::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(token), Some(rank), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(TiktokenError(format!("bad vocabulary line: {line:?}")));
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(token)
+            .map_err(|e| TiktokenError(format!("bad base64 in the vocabulary: {e}")))?;
+        let rank: Rank = rank.parse().map_err(|e| TiktokenError(format!("bad rank in the vocabulary: {e}")))?;
+        ranks.insert(bytes, rank);
+    }
+    Ok(ranks)
+}
+
+impl Tiktoken {
+    pub fn new(
+        encoder: HashMap<Vec<u8>, Rank>,
+        specials: HashMap<String, Rank>,
+        pattern: &str,
+    ) -> Result<Self, TiktokenError> {
+        let pattern = Regex::new(pattern).map_err(|e| TiktokenError(format!("bad pattern: {e}")))?;
+        let special_pattern = if specials.is_empty() {
+            None
+        } else {
+            let mut names: Vec<&String> = specials.keys().collect();
+            // tiktoken joins the names in hash order; sort for a fixed order (no name is a prefix of another here).
+            names.sort();
+            let joined = names.iter().map(|s| fancy_regex::escape(s).into_owned()).collect::<Vec<_>>().join("|");
+            Some(Regex::new(&joined).map_err(|e| TiktokenError(format!("bad special pattern: {e}")))?)
+        };
+        let decoder = encoder.iter().map(|(k, v)| (*v, k.clone())).collect();
+        let special_decoder = specials.iter().map(|(k, v)| (*v, k.clone())).collect();
+        Ok(Tiktoken { encoder, decoder, specials, special_decoder, pattern, special_pattern })
+    }
+
+    pub fn special(&self, text: &str) -> Option<Rank> {
+        self.specials.get(text).copied()
+    }
+
+    pub fn single_token(&self, text: &str) -> Option<Rank> {
+        self.encoder.get(text.as_bytes()).copied().or_else(|| self.special(text))
+    }
+
+    /// encode(text, allowed_special="all") when allow_special, else encode(text, allowed_special=set(),
+    /// disallowed_special=()): every special string is plain text.
+    pub fn encode(&self, text: &str, allow_special: bool) -> Result<Vec<Rank>, TiktokenError> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        loop {
+            let next = match (&self.special_pattern, allow_special) {
+                (Some(re), true) => re.find_from_pos(text, start).map_err(|e| TiktokenError(e.to_string()))?,
+                _ => None,
+            };
+            let end = next.as_ref().map_or(text.len(), |m| m.start());
+            self.encode_ordinary(&text[start..end], &mut out)?;
+            match next {
+                Some(m) => {
+                    out.push(self.specials[m.as_str()]);
+                    start = m.end();
+                }
+                None => return Ok(out),
+            }
+        }
+    }
+
+    fn encode_ordinary(&self, text: &str, out: &mut Vec<Rank>) -> Result<(), TiktokenError> {
+        for piece in self.pattern.find_iter(text) {
+            let piece = piece.map_err(|e| TiktokenError(e.to_string()))?.as_str().as_bytes();
+            if let Some(token) = self.encoder.get(piece) {
+                out.push(*token);
+                continue;
+            }
+            byte_pair_encode(piece, &self.encoder, out)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of the tokens (tiktoken decode_bytes).
+    pub fn decode_bytes(&self, ids: &[Rank]) -> Result<Vec<u8>, TiktokenError> {
+        let mut bytes = Vec::new();
+        for id in ids {
+            if let Some(b) = self.decoder.get(id) {
+                bytes.extend_from_slice(b);
+            } else if let Some(s) = self.special_decoder.get(id) {
+                bytes.extend_from_slice(s.as_bytes());
+            } else {
+                return Err(TiktokenError(format!("Invalid token for decoding: {id}")));
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub fn token_bytes(&self, id: Rank) -> Option<Vec<u8>> {
+        self.decoder.get(&id).cloned().or_else(|| self.special_decoder.get(&id).map(|s| s.as_bytes().to_vec()))
+    }
+}
+
+/// Pieces of at least this many bytes take the heap merge (linear in the piece, up to a log factor); shorter pieces
+/// take the scan of the original, which is faster for them. Both give the same parts.
+const HEAP_MERGE_BYTES: usize = 128;
+
+/// The rank of the bytes from start to end, or Rank::MAX when the vocabulary does not hold them.
+fn rank_of(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8], start: usize, end: usize) -> Rank {
+    *ranks.get(&piece[start..end]).unwrap_or(&Rank::MAX)
+}
+
+/// The part boundaries of a piece (the first is 0, the last is piece.len()): merge the adjacent pair of lowest rank,
+/// the leftmost one on a tie, until no pair is in the vocabulary (tiktoken _byte_pair_merge).
+fn byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<usize> {
+    if piece.len() < HEAP_MERGE_BYTES {
+        byte_pair_merge_scan(ranks, piece)
+    } else {
+        byte_pair_merge_heap(ranks, piece)
+    }
+}
+
+/// The original merge: after each merge it scans all parts again (quadratic in the piece length).
+fn byte_pair_merge_scan(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<usize> {
+    let mut parts = Vec::with_capacity(piece.len() + 1);
+    let mut min_rank: (Rank, usize) = (Rank::MAX, usize::MAX);
+    for i in 0..piece.len() - 1 {
+        let rank = rank_of(ranks, piece, i, i + 2);
+        if rank < min_rank.0 {
+            min_rank = (rank, i);
+        }
+        parts.push((i, rank));
+    }
+    parts.push((piece.len() - 1, Rank::MAX));
+    parts.push((piece.len(), Rank::MAX));
+    let get_rank = |parts: &Vec<(usize, Rank)>, i: usize| {
+        if (i + 3) < parts.len() {
+            rank_of(ranks, piece, parts[i].0, parts[i + 3].0)
+        } else {
+            Rank::MAX
+        }
+    };
+    while min_rank.0 != Rank::MAX {
+        let i = min_rank.1;
+        if i > 0 {
+            parts[i - 1].1 = get_rank(&parts, i - 1);
+        }
+        parts[i].1 = get_rank(&parts, i);
+        parts.remove(i + 1);
+        min_rank = (Rank::MAX, usize::MAX);
+        for (i, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
+            if rank < min_rank.0 {
+                min_rank = (rank, i);
+            }
+        }
+    }
+    parts.into_iter().map(|(start, _)| start).collect()
+}
+
+/// The same merge with a min-heap of (rank, start) over a linked list of parts, as tiktoken does for long pieces.
+/// A part is named by its start byte. A heap entry whose part is gone or whose rank changed is stale and skipped;
+/// the (rank, start) order picks the leftmost pair of lowest rank, as the scan does.
+fn byte_pair_merge_heap(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<usize> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let n = piece.len();
+    // next[i] and prev[i] of a live part i; n is the end. rank[i]: the rank of part i joined with the part after it.
+    let mut next: Vec<usize> = (1..=n).collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+    let mut live = vec![true; n];
+    let pair_rank = |next: &Vec<usize>, i: usize| {
+        let j = next[i];
+        if j >= n {
+            Rank::MAX
+        } else {
+            rank_of(ranks, piece, i, next[j].min(n))
+        }
+    };
+    let mut rank: Vec<Rank> = (0..n).map(|i| pair_rank(&next, i)).collect();
+    let mut heap: BinaryHeap<Reverse<(Rank, usize)>> =
+        (0..n).filter(|&i| rank[i] != Rank::MAX).map(|i| Reverse((rank[i], i))).collect();
+    while let Some(Reverse((r, i))) = heap.pop() {
+        if !live[i] || rank[i] != r {
+            continue;
+        }
+        let j = next[i];
+        live[j] = false;
+        next[i] = next[j];
+        if next[j] < n {
+            prev[next[j]] = i;
+        }
+        rank[i] = pair_rank(&next, i);
+        if rank[i] != Rank::MAX {
+            heap.push(Reverse((rank[i], i)));
+        }
+        let p = prev[i];
+        if p != usize::MAX {
+            rank[p] = pair_rank(&next, p);
+            if rank[p] != Rank::MAX {
+                heap.push(Reverse((rank[p], p)));
+            }
+        }
+    }
+    let mut bounds = Vec::new();
+    let mut i = 0;
+    while i < n {
+        bounds.push(i);
+        i = next[i];
+    }
+    bounds.push(n);
+    bounds
+}
+
+fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>, out: &mut Vec<Rank>) -> Result<(), TiktokenError> {
+    let missing = || TiktokenError("a byte sequence is not in the vocabulary (an incomplete vocabulary file)".into());
+    if piece.len() == 1 {
+        out.push(*ranks.get(piece).ok_or_else(missing)?);
+        return Ok(());
+    }
+    for part in byte_pair_merge(ranks, piece).windows(2) {
+        out.push(*ranks.get(&piece[part[0]..part[1]]).ok_or_else(missing)?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Every byte, plus merges of "a" runs and of a few mixed pairs (ranks give the merge order).
+    fn vocab() -> HashMap<Vec<u8>, Rank> {
+        let mut ranks: HashMap<Vec<u8>, Rank> = (0..=255u8).map(|b| (vec![b], Rank::from(b))).collect();
+        let mut next: Rank = 256;
+        let mut add = |bytes: &[u8], ranks: &mut HashMap<Vec<u8>, Rank>| {
+            if !ranks.contains_key(bytes) {
+                ranks.insert(bytes.to_vec(), next);
+                next += 1;
+            }
+        };
+        for extra in [&b"ab"[..], b"ba", b"bc", b"abc", b"ca", b"cab", b"abab", b"bcbc", b"aab"] {
+            add(extra, &mut ranks);
+        }
+        for len in 2..=64 {
+            add(&vec![b'a'; len], &mut ranks);
+        }
+        ranks
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2000, ..ProptestConfig::default() })]
+
+        #[test]
+        fn heap_merge_gives_the_parts_of_the_scan(piece in prop::collection::vec(prop::sample::select(&b"aabc"[..]), 2..300)) {
+            let ranks = vocab();
+            prop_assert_eq!(byte_pair_merge_heap(&ranks, &piece), byte_pair_merge_scan(&ranks, &piece));
+        }
+    }
+
+    // Review M1 H1: one long piece (a run of letters is one piece of the Qwen pattern) was quadratic; 1 MiB of text
+    // took minutes. This size finishes at once with the heap merge and does not finish in a test run without it.
+    #[test]
+    fn a_long_piece_merges_in_linear_time() {
+        let ranks = vocab();
+        let piece = vec![b'a'; 1 << 20];
+        let bounds = byte_pair_merge(&ranks, &piece);
+        assert_eq!((bounds[0], bounds[bounds.len() - 1]), (0, piece.len()));
+        assert!(bounds.windows(2).all(|w| w[0] < w[1] && ranks.contains_key(&piece[w[0]..w[1]])));
+        assert!(bounds.len() < piece.len() / 32, "{} parts: the merge stopped early", bounds.len());
+    }
+}

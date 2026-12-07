@@ -147,11 +147,11 @@ class UmaCoherentRing {
 
   ~UmaCoherentRing() {
     for (int s = 0; s < kSlots; ++s) {
-      if (slots_[s].pending) HIP_OK(hipEventSynchronize(slots_[s].consumed));
-      HIP_OK(hipEventDestroy(slots_[s].consumed));
-      HIP_OK(hipHostFree(slots_[s].host));
+      if (slots_[s].pending) HIP_OK_CLEANUP(hipEventSynchronize(slots_[s].consumed));
+      if (slots_[s].consumed) HIP_OK_CLEANUP(hipEventDestroy(slots_[s].consumed));
+      if (slots_[s].host) HIP_OK_CLEANUP(hipHostFree(slots_[s].host));
     }
-    if (ctrl_host_) HIP_OK(hipHostFree(ctrl_host_));
+    if (ctrl_host_) HIP_OK_CLEANUP(hipHostFree(ctrl_host_));
   }
 
   UmaCoherentRing(const UmaCoherentRing&) = delete;

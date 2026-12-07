@@ -31,6 +31,7 @@ RANKS = {
     'serve': 5,
     'cli': 6,
     'engine': 7,  # engine/engine.hip, the one translation unit
+    'ffi': 7,     # engine C ABI (Pillar 2); its real backend includes engine.hip
     'bench': 8,  # bench/kernels: bench-only kernel headers; engine code never includes them
 }
 # Leaves: any module (kernels too) may include them, and they include nothing
@@ -38,7 +39,7 @@ RANKS = {
 # it into the model config); every switch read goes through the registry;
 # image and state digests use SHA-256 (design decision, Oct 10).
 LEAVES = frozenset({'engine/model/flashnext/geometry.h', 'engine/model/inkling2/geometry.h',
-                    'engine/switches.h', 'engine/runtime/sha256.h'})
+                    'engine/switches.h', 'engine/runtime/sha256.h', 'engine/runtime/fatal.h'})
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
 
 

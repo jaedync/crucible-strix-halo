@@ -1,0 +1,1022 @@
+//! The options of server/__main__.py main(): the ArgumentParser of the Python server, action by action (the table was
+//! made from the Python parser's _actions, so the names, defaults, metavars, choices and help texts are the same),
+//! the type functions (int, float, Path, listen_address), and the typed namespace (Args).
+use super::argparse::{Action, Arg, Conv, Kind, Namespace, Parser};
+use super::ip::{ip_address, Ip};
+
+pub const DESCRIPTION: &str = "Temporary local Crucible server (default 127.0.0.1:8790)";
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// str.strip() whitespace of int() and float().
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// The digits of int() and float() with "_" only between two digits; the text without the underscores.
+fn digits_with_underscores(text: &str) -> Option<String> {
+    let b: Vec<char> = text.chars().collect();
+    for (i, c) in b.iter().enumerate() {
+        if *c == '_' && !(i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).is_some_and(|n| n.is_ascii_digit())) {
+            return None;
+        }
+    }
+    Some(text.replace('_', ""))
+}
+
+/// int(text) in base 10 (ASCII digits; a value beyond 64 bits keeps the sign at the i64 limit).
+pub fn to_int(text: &str) -> Result<Arg, Conv> {
+    let t = text.trim_matches(py_space);
+    let (negative, body) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let body = digits_with_underscores(body).ok_or(Conv::Type("int"))?;
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Conv::Type("int"));
+    }
+    let value: i128 = body
+        .trim_start_matches('0')
+        .parse::<i128>()
+        .unwrap_or(if body.trim_start_matches('0').is_empty() { 0 } else { i128::MAX });
+    let value = if negative { -value } else { value };
+    Ok(Arg::Int(value.clamp(i64::MIN as i128, i64::MAX as i128) as i64))
+}
+
+/// float(text)
+pub fn to_float(text: &str) -> Result<Arg, Conv> {
+    let t = text.trim_matches(py_space);
+    let lower = t.to_ascii_lowercase();
+    let unsigned = lower.trim_start_matches(['+', '-']);
+    if lower.len() - unsigned.len() > 1 {
+        return Err(Conv::Type("float"));
+    }
+    let negative = lower.starts_with('-');
+    let special = match unsigned {
+        "inf" | "infinity" => Some(f64::INFINITY),
+        "nan" => Some(f64::NAN),
+        _ => None,
+    };
+    if let Some(v) = special {
+        return Ok(Arg::Float(if negative { -v } else { v }));
+    }
+    let body = digits_with_underscores(unsigned).ok_or(Conv::Type("float"))?;
+    let ok = !body.is_empty()
+        && body.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-'))
+        && body.chars().any(|c| c.is_ascii_digit());
+    if !ok {
+        return Err(Conv::Type("float"));
+    }
+    let value: f64 = body.parse().map_err(|_| Conv::Type("float"))?;
+    Ok(Arg::Float(if negative { -value } else { value }))
+}
+
+/// str(pathlib.Path(text)) on POSIX: repeated and trailing slashes and "." parts go; "" is ".".
+pub fn normalize_path(text: &str) -> String {
+    let root = if text.starts_with("//") && !text.starts_with("///") {
+        "//"
+    } else if text.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let parts: Vec<&str> = text.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let joined = format!("{root}{}", parts.join("/"));
+    if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}
+
+pub fn to_path(text: &str) -> Result<Arg, Conv> {
+    Ok(Arg::Str(normalize_path(text)))
+}
+
+/// listen_address: an IPv4 or IPv6 literal. A host name is refused, so the address never comes from a lookup.
+pub fn to_address(text: &str) -> Result<Arg, Conv> {
+    match (!text.contains('%')).then(|| ip_address(text)).flatten() {
+        Some(_) => Ok(Arg::Str(text.into())),
+        None => Err(Conv::Message(format!(
+            "{} is not an IPv4 or IPv6 address literal (host names and scope ids are not accepted)",
+            crucible_chat::qwen4::py_repr(&crucible_chat::Value::str(text))
+        ))),
+    }
+}
+
+/// The parser of main() (argparse.ArgumentParser(description=...) and its add_argument calls).
+pub fn parser(prog: &str, version: &str, columns: usize) -> Parser {
+    let mut p = Parser::new(prog, DESCRIPTION, &format!("crucible {version}"), columns);
+    for a in actions() {
+        p.add(a);
+    }
+    p
+}
+
+fn actions() -> Vec<Action> {
+    vec![
+        Action {
+            option_strings: vec![],
+            dest: "checkpoint".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: None,
+            required: true,
+        },
+        Action {
+            option_strings: vec!["--version".into()],
+            dest: "version".into(),
+            kind: Kind::Version,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("show program's version number and exit".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--no-update-check".into()],
+            dest: "no_update_check".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1 does the same. The check is a notice only: it never updates anything.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--engine".into()],
+            dest: "engine".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: None,
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--hy4-engram".into()],
+            dest: "hy4_engram".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("a K4-MC Hy4-flash pack: the folder with the kusuriya Engram tables (the engine's --engram)".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--hy4-view".into()],
+            dest: "hy4_view".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["k8-compact", "k6-compact"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("a K4-MC Hy4-flash pack: the view (default k8-compact; the engine's --view)".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--ctx".into()],
+            dest: "ctx".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Context tokens of each slot (default 262144, the highest context without YaRN; 32768 for a Hy4-flash checkpoint). Above the native RoPE context (262144 for Flash-Next, 1048576 for Qwen4), YaRN is on. When the layout does not fit the free memory, the memory fit (--fit) can start a lower --ctx.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--model-id".into()],
+            dest: "model_id".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::Str("crucible".into()),
+            default_is_str: true,
+            metavar: None,
+            help: None,
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--model-name".into()],
+            dest: "model_name".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::Str("".into()),
+            default_is_str: true,
+            metavar: None,
+            help: None,
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--host".into()],
+            dest: "host".into(),
+            kind: Kind::Store,
+            convert: Some(to_address),
+            choices: None,
+            default: Arg::Str("127.0.0.1".into()),
+            default_is_str: true,
+            metavar: Some("ADDRESS".into()),
+            help: Some("Bind address: an IPv4 or IPv6 literal (default 127.0.0.1). An address that is not private needs --api-key-file, including 0.0.0.0, :: and IPv4-mapped addresses. A private LAN address starts without a key, with a warning. Use --allowed-host and a firewall too.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--api-key-file".into()],
+            dest: "api_key_file".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("PATH".into()),
+            help: Some("An absolute path of a file that holds the API key (one key of 32 to 256 characters). Every request but GET /health then needs it: Authorization: Bearer KEY or x-api-key: KEY. The file must be a regular file of the server user with mode 0600 (exit 78 otherwise). The key is read once at start: to change it, replace the file and restart. ./crucible setup --bind ADDRESS makes the file.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--port".into()],
+            dest: "port".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(8790),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Port (default 8790).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--streams".into()],
+            dest: "streams".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["1", "2", "3", "4", "5", "6", "7", "8"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch slots (default 1). The batched stack serves every request, including speculation.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--fit".into()],
+            dest: "fit".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["auto", "off"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Memory fit at start of the batched server (default auto): when the layout does not fit the free memory, the engine starts with a smaller conversation cache, then fewer --streams at the same --ctx, then (with one slot) a lower --ctx, and prints one line that says why. Tokens do not change. off: a layout that does not fit stops the start (exit 4). Not with --serial.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--serial".into()],
+            dest: "serial".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Serve with the serial worker: one request at a time, in a FIFO queue. It accepts draft_head full, draft_adapt 1 and draft_q 0. Not with --streams.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--conversation-cache-mib".into()],
+            dest: "conversation_cache_mib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("MiB".into()),
+            help: Some("Host memory for the saved states of conversations (default 9700 with --host-reserve-mib 11264, as ./crucible start; 0 with --serial and for a Hy4-flash checkpoint). 0 turns it off: every follow-up turn then prefills the whole conversation again. The memory fit can start a smaller cache.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--prefill".into()],
+            dest: "prefill".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: None,
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--host-reserve-mib".into()],
+            dest: "host_reserve_mib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1024..131072".into()),
+            help: Some("Free host memory (MemAvailable less free CMA pages (CmaFree)) that each conversation cache save keeps (default 11264 with the default cache; 8192, the engine's, with an explicit --conversation-cache-mib). On a unified-memory host the GPU uses the same memory.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--admission-reserve-mib".into()],
+            dest: "admission_reserve_mib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1024..1048576".into()),
+            help: Some("Free memory (the smaller of host MemAvailable less free CMA pages (CmaFree) and device free) kept at each start (default 9216 MiB: 8 GiB OS, 512 MiB plans, 512 MiB host part). Batched server only. A low value leaves less memory for the OS; on a unified-memory host the GPU uses the same memory. Cache saves keep --host-reserve-mib separately.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--short-streams".into()],
+            dest: "short_streams".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(0),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch slots that hold only --short-ctx tokens.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--short-ctx".into()],
+            dest: "short_ctx".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(0),
+            default_is_str: false,
+            metavar: None,
+            help: None,
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--packed-op".into()],
+            dest: "packed_op".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["verify_step", "step"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch decode with several sessions: packed verification (default verify_step) or the G6c packed step.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--prefill-interleave".into()],
+            dest: "prefill_interleave".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("LAYERS".into()),
+            help: Some("Batch mode (default 10): decoders run one pass after every LAYERS layers of another request's prompt chunk (0 = off). Lower values cut the longest token gap and slow the prompt.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--interleave-min-rows".into()],
+            dest: "interleave_min_rows".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("ROWS".into()),
+            help: Some("Batch mode: a prompt chunk with fewer rows runs without decode passes; it ends within the decode gap (default 300; 0 = passes in every bulk chunk).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--session-replay".into()],
+            dest: "session_replay".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Session replay (default 1 with a conversation cache): a later turn resumes from the previous turn's decode-time state when its prompt repeats the generated tokens. Use 0 for the fresh-request path (exact reproduction of a request alone).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--extend-tool-tails".into()],
+            dest: "extend_tool_tails".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Session replay (default 1 with it): after a turn with tool calls, prefill the reply as the next request renders it while the client runs its tools, so that request resumes from the end of the reply. 0 turns it off.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--slot-resume".into()],
+            dest: "slot_resume".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch serve with session replay (default 1): a turn that repeats the state still on its slot resumes there with no host restore. 0 always restores from the host cache; outputs are the same.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--slot-checkpoints".into()],
+            dest: "slot_checkpoints".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch serve with session replay (default 1): keep resume points on each slot at a turn's start, last chunk boundary and prompt end, so a turn that leaves the previous output prefills only the rest. 0 turns them off.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--cache-probation".into()],
+            dest: "cache_probation".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch serve with a conversation cache (default 1): a state that no later request used (for example a one-time summary request) leaves the cache first and never takes the place of a live session's state. Outputs are the same; 0 turns it off.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--cache-idle-minutes".into()],
+            dest: "cache_idle_minutes".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1..10080".into()),
+            help: Some("Batch serve with a conversation cache (default 30): a session state that no request used for this many minutes may leave the host cache (to --state-dir when set).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--state-dir".into()],
+            dest: "state_dir".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("DIR".into()),
+            help: Some("Batch serve with session replay: write conversation states that the host cache evicts, and the states at a stop, to this directory (mode 0700; any folder that only you can change, also on another disk, but not a system folder), so a later turn or a restarted server continues without a full prefill. Off by default. DIR must be a folder of its own: a file of anything else in it stops the engine start. Example: ~/.cache/crucible/states".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--state-disk-gib".into()],
+            dest: "state_disk_gib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1..65536".into()),
+            help: Some("Largest size of the files in --state-dir (default 64 GiB).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--state-disk-write-gib-per-day".into()],
+            dest: "state_disk_write_gib_per_day".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..65536".into()),
+            help: Some("SSD wear guard: GiB that --state-dir may write in one local day, across restarts (default 300). Above it, spills and stop flushes are refused; 0 only reads.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--state-disk-write-delay-ms".into()],
+            dest: "state_disk_write_delay_ms".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..60000".into()),
+            help: Some("Tests only: each state write waits this long first (the same-second restore proof). Its states go to their own folder. Default 0.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--client-request-id-header".into()],
+            dest: "client_request_id_header".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("NAME".into()),
+            help: Some("Name of the request header in which a gateway sends its id for the request. A valid value (1 to 64 characters of letters, digits and _ . : -) goes to the log lines as client_request_id; it is never part of a reply. It replaces CRUCIBLE_CLIENT_REQUEST_ID_HEADER. Default: X-Client-Request-Id.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--allowed-host".into()],
+            dest: "allowed_host".into(),
+            kind: Kind::Append,
+            convert: None,
+            choices: None,
+            default: Arg::List(vec![]),
+            default_is_str: false,
+            metavar: Some("HOST[:PORT]".into()),
+            help: Some("Strict mode: refuse (HTTP 403) every request whose Host header is not listed. Repeat the flag or use commas; HOST without a port matches any port; the match ignores case. It replaces CRUCIBLE_ALLOWED_HOSTS (same format). Default: any Host is accepted, which a reverse proxy needs; strict mode is the defence against DNS rebinding, so use it where a browser can reach the server, for example --allowed-host 127.0.0.1,localhost,[::1].".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--lenient-fields".into()],
+            dest: "lenient_fields".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("on: ignore an allow-list of request fields that cannot change the tokens (user, metadata, neutral sampling values, docs/OPENAI_CLIENTS.md); every other unknown field is still refused. off: strict mode, every unknown field is refused. Default on, or CRUCIBLE_LENIENT_FIELDS (0 turns it off).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--clamp-max-tokens".into(), "--no-clamp-max-tokens".into()],
+            dest: "clamp_max_tokens".into(),
+            kind: Kind::BoolOptional,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(true),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Lower max_tokens to the context room instead of rejecting the request (default on, as ./crucible start). --no-clamp-max-tokens refuses such a request with HTTP 400.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--yarn-reply-reserve".into()],
+            dest: "yarn_reply_reserve".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1..262144".into()),
+            help: Some("YaRN servers only (--ctx above 262144 or CRUCIBLE_ROPE_MODE=auto:F): a request is plain when its prompt plus min(max_tokens, N) - 1 fits 262144 positions, else YaRN. The server lowers the max_tokens of a plain request to that limit; a reply that reaches it ends with finish_reason length, and the next request runs YaRN (default 32768).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--temperature".into()],
+            dest: "temperature".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..2".into()),
+            help: Some("Server default temperature for requests that send none (default 0, greedy). A request with logprobs and no temperature stays at 0. A request field always wins.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--top-k".into()],
+            dest: "top_k".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..248320".into()),
+            help: Some("Server default top_k for requests that send none (default 0, off).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--top-p".into()],
+            dest: "top_p".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..1".into()),
+            help: Some("Server default top_p for requests that send none (default 1, off).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--min-p".into()],
+            dest: "min_p".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..1".into()),
+            help: Some("Server default min_p for requests that send none (default 0, off).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--presence-penalty".into()],
+            dest: "presence_penalty".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("-2..2".into()),
+            help: Some("Server default presence_penalty for requests that send none (default 0, off; a Qwen4 non-thinking request gets 1.5, the vendor value). A scoring request keeps 0.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--output-sampling-preset".into()],
+            dest: "output_sampling_preset".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(vec!["none".into(), "vendor-non-thinking".into()]),
+            default: Arg::Str("none".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("Default output_sampling applied after </think> for thinking chat requests that send no output_sampling (default none: single-phase sampling; vendor-non-thinking: Qwen4 non-thinking values).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--default-max-tokens".into()],
+            dest: "default_max_tokens".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::Str("max".into()),
+            default_is_str: true,
+            metavar: Some("1..262144|max".into()),
+            help: Some("Output tokens for a request that sends no max_tokens or max_completion_tokens (default max: all the context room after its prompt). A request count is not changed.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--max-body-mib".into()],
+            dest: "max_body_mib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Largest request body: 1..64 MiB, or 1..1024 MiB with --vision (default 256). The default holds 16 bytes for each --ctx token, at least 1 MiB: 1 at 32768, 4 at 262144, 8 at 524288. ./crucible passes --max-body-mib 16.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--vision".into()],
+            dest: "vision".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Load the vision tower and accept image_url parts (base64 data: URLs).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--vision-max-pixels".into()],
+            dest: "vision_max_pixels".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Downscale larger images to this pixel count (default 2560*1440, as Halogen).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--vision-max-images".into()],
+            dest: "vision_max_images".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Most images in one request (default and limit 256).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--vision-max-image-mib".into()],
+            dest: "vision_max_image_mib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Largest encoded image in MiB (default 16).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--thinking-answer-room".into()],
+            dest: "thinking_answer_room".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::Str("auto".into()),
+            default_is_str: true,
+            metavar: Some("auto|N".into()),
+            help: Some("Tokens of max_tokens kept for the answer of a thinking request. auto is Halogen's max(1024, 15%% of max_tokens); 0 lets thinking use all of max_tokens.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--min-thinking-tokens".into()],
+            dest: "min_thinking_tokens".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(256),
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("A thinking request with no explicit thinking budget is served with thinking off when the answer room leaves fewer than N tokens before the close (default 256; 0 = never). Below it the forced close sentence is a large part of the thinking.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--max-thinking-tokens".into()],
+            dest: "max_thinking_tokens".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Server default thinking budget. A request's own budget wins.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--stream-tool-calls".into()],
+            dest: "stream_tool_calls".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::Str("on".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("Stream tool-call ids, names and string arguments as they are written (default on).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--end-of-turn-guard".into()],
+            dest: "end_of_turn_guard".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::Str("on".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("An end-of-turn token (<|im_end|> or <|endoftext|>) that the model writes inside its reasoning (16 a reply) or inside an open tool call (4 a reply) is kept as text and generation goes on, as in Halogen. A model that quotes a chat template then does not end its reply there. Chat requests only (default on; off: the token ends the reply, as before).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--max-requests-per-client".into()],
+            dest: "max_requests_per_client".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64"])),
+            default: Arg::Int(0),
+            default_is_str: false,
+            metavar: Some("0..64".into()),
+            help: Some("Open completion requests per client address (0, the default: no limit). All loopback clients share one address.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--log-engine-errors".into()],
+            dest: "log_engine_errors".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Also log the raw text of engine errors that are not known engine messages. Off by default: such a text could quote request content, so use it only to debug with your own data.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--content-special-tokens".into()],
+            dest: "content_special_tokens".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["text", "parse"])),
+            default: Arg::Str("text".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("Special-token strings such as <|im_end|> or <tool_call> in message content, tool results, tool arguments and tool definitions: text (default) encodes them as plain text; parse makes them control tokens, as before. Only the chat template writes control tokens with text. Prompts with no such string get the same IDs in both modes.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--lookup".into()],
+            dest: "lookup".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: Some(strings(&["0", "1", "2", "3", "4", "5", "6", "7"])),
+            default: Arg::Int(7),
+            default_is_str: false,
+            metavar: Some("0..7".into()),
+            help: Some("Prompt lookup depth for speculative requests (default 7; 0 turns it off). It copies earlier prompt or output tokens as drafts; outputs do not change.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--mtp-window".into()],
+            dest: "mtp_window".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::Int(256),
+            default_is_str: false,
+            metavar: Some("0..262144".into()),
+            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 256; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--draft-capture".into()],
+            dest: "draft_capture".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("DIR".into()),
+            help: Some("Batch mode, default off (#122): write draft vocabulary data of finished turns to DIR (absolute, made 0700). Never text, request IDs or times finer than the day.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--draft-capture-mode".into()],
+            dest: "draft_capture_mode".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["counts", "tokens"])),
+            default: Arg::Str("counts".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("counts (default): block counts of generated tokens per day and turn class, numbers only; it never writes a token ID. tokens: a token ID spool for the machine-only training pipeline; only this exact value turns it on, and it needs the user's explicit approval.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--draft-capture-max-gib".into()],
+            dest: "draft_capture_max_gib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("1..1024".into()),
+            help: Some("tokens mode: the spool size limit over all days (default 8).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--draft-blocks".into()],
+            dest: "draft_blocks".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("FILE".into()),
+            help: Some("Batch mode: the draft head's 128-token vocabulary blocks (sorted unique IDs, comma-separated; default the built-in 64K head). It changes only the drafts, never an output (#122).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--dflash".into()],
+            dest: "dflash".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("DIR".into()),
+            help: Some("Qwen4-35B-A3B serial mode (--serial): directory of a DFlash2 parallel drafter checkpoint. Lossless verification keeps exact target outputs.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--draft-stats".into()],
+            dest: "draft_stats".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Batch mode, default off (#122; needs --draft-capture in counts mode): also write counts of draft tokens by position, turn class and rejected target token to DIR/draft-stats-DAY.json. Counts of single token IDs only; the engine merges each request before it reports.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--default-thinking".into()],
+            dest: "default_thinking".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["on", "off"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("Thinking for chat requests that set no thinking field (default on for a Qwen4 checkpoint, effort high, as the Qwen card; off for the other models). The checkpoint template, vLLM, and Halogen use on; off keeps older clients and benchmarks unchanged.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--systemd".into()],
+            dest: "systemd".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Run as a systemd Type=notify service (the unit that ./crucible service install writes sets it): tell systemd when the engine is loaded and the port listens, feed the watchdog while the engine makes progress, and exit with code 3 when the engine stops. Needs NOTIFY_SOCKET.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--watchdog-stall-seconds".into()],
+            dest: "watchdog_stall_seconds".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("10..600".into()),
+            help: Some("With --systemd: stop feeding the systemd watchdog when the engine sent no line for this long (default 50). A hung engine is found within this time plus WatchdogSec.".into()),
+            required: false,
+        },
+    ]
+}
+
+/// The namespace of parse_args, by attribute.
+pub struct Args(pub Namespace);
+
+impl Args {
+    pub fn get(&self, dest: &str) -> &Arg {
+        self.0.get(dest).unwrap_or(&Arg::None)
+    }
+    pub fn set(&mut self, dest: &str, value: Arg) {
+        self.0.insert(dest.into(), value);
+    }
+    pub fn int(&self, dest: &str) -> Option<i64> {
+        self.get(dest).int()
+    }
+    pub fn flag(&self, dest: &str) -> bool {
+        self.get(dest).flag()
+    }
+    pub fn str(&self, dest: &str) -> Option<String> {
+        self.get(dest).str().map(str::to_string)
+    }
+    /// args.host as the address object.
+    pub fn host(&self) -> Ip {
+        ip_address(self.get("host").str().unwrap_or("127.0.0.1")).expect("listen_address checked it")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int_follows_python() {
+        for (t, v) in [("12", 12), (" 7 ", 7), ("+5", 5), ("-5", -5), ("1_000", 1000), ("007", 7), ("0", 0)] {
+            assert_eq!(to_int(t).ok(), Some(Arg::Int(v)), "{t}");
+        }
+        for t in ["", "1_", "_1", "1__0", "0x10", "1.0", "--1", "q"] {
+            assert!(to_int(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn float_follows_python() {
+        for (t, v) in [("0.5", 0.5), ("1", 1.0), ("-2", -2.0), (".5", 0.5), ("1e3", 1000.0), ("1_0.5", 10.5)] {
+            assert_eq!(to_float(t).ok(), Some(Arg::Float(v)), "{t}");
+        }
+        assert!(matches!(to_float("nan"), Ok(Arg::Float(f)) if f.is_nan()));
+        assert_eq!(to_float("-Infinity").ok(), Some(Arg::Float(f64::NEG_INFINITY)));
+        for t in ["", "e5", ".", "1e", "x", "--1", "1_"] {
+            assert!(to_float(t).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn paths_follow_pathlib() {
+        for (t, v) in
+            [("a//b/", "a/b"), ("", "."), ("./a/./b", "a/b"), ("//x", "//x"), ("///x", "/x"), ("/", "/"), ("..", "..")]
+        {
+            assert_eq!(normalize_path(t), v, "{t}");
+        }
+    }
+}

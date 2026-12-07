@@ -44,7 +44,7 @@ struct SlotCheckpointIO {
     }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
-    ~Buffer() { if (device) HIP_OK(hipFree(device)); }
+    ~Buffer() { if (device) HIP_OK_CLEANUP(hipFree(device)); }
   };
   static void Save(const SequenceState& state, Buffer& buffer) {
     size_t offset = 0;

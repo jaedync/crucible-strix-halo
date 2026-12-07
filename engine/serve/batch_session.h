@@ -14,6 +14,7 @@
 #include "../runtime/packed_rows_option.h"
 #include "../runtime/spec_span.h"
 #include "../runtime/sampling_penalty.h"
+#include "../runtime/fatal.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1163,6 +1164,9 @@ class BatchSession {
   // which the loop sends as an error event.
   std::optional<std::string> TrySettlePrompt() {
     try { SettlePrompt(); }
+    // A FatalError exists only inside a C ABI call (runtime/fatal.h), where the CLI would have exited: the caller's C
+    // layer maps it, so it must not become an error event.
+    catch (const FatalError&) { throw; }
     catch (const std::exception& error) { return std::string(error.what()); }
     return std::nullopt;
   }

@@ -1,0 +1,663 @@
+//! Pinned ROCm runtime detection and native Rust bootstrap (`crucible setup` / `crucible setup --check`).
+//!
+//! Mirrors `tools/crucible_cli/rocm.py` and `tools/crucible_cli/runtime.py` in pure Rust (`ureq` + `rustls` +
+//! `flate2` `miniz_oxide`), embedding `tools/crucible_cli/runtime-pin.json` so `crucible setup` works with zero
+//! Python and zero repo checkout (including immutable-`/usr` systems like Bazzite via `~/.local/share/crucible`).
+use super::http_fetch::{self, build_agent, hex_digest, stream_to_writer};
+use crucible_chat::pyjson::{self, DumpOptions};
+use crucible_chat::{Dict, Value};
+use flate2::read::DeflateDecoder;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+pub const EMBEDDED_RUNTIME_PIN_JSON: &str = include_str!("../../../../tools/crucible_cli/runtime-pin.json");
+pub const RUNTIME_URL_ENV: &str = "CRUCIBLE_RUNTIME_URL";
+pub const PRIVATE_DIR_NAME: &str = "rocm-runtime";
+const CURRENT_MAJOR: u32 = 10;
+const SONAME_MIN: u32 = 7;
+const INFLATE_CHUNK_BYTES: usize = 256 * 1024;
+const DISK_RESERVE_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinMember {
+    pub to: String,
+    pub offset: u64,
+    pub csize: u64,
+    pub size: u64,
+    pub method: u32,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimePin {
+    pub rocm: String,
+    pub hip: String,
+    pub url: String,
+    pub download_bytes: u64,
+    pub disk_bytes: u64,
+    pub members: Vec<PinMember>,
+    pub licenses: Vec<PinMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedRuntime {
+    pub root: Option<PathBuf>,
+    pub lib: Option<PathBuf>,
+    pub version: Option<String>,
+    pub state: &'static str,  // "current" | "tested" | "other" | "unknown" | "none"
+    pub source: &'static str, // "system" | "env" | "private" | "none"
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn safe_to(to: &str, top: &str) -> bool {
+    if to.contains('\\') || to.contains('\0') {
+        return false;
+    }
+    let parts: Vec<&str> = to.split('/').collect();
+    parts.len() > 1 && parts[0] == top && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != "..")
+}
+
+fn parse_u64(v: Option<&Value>) -> Option<u64> {
+    match v {
+        Some(Value::Int(i)) if *i >= 0 => Some(*i as u64),
+        _ => None,
+    }
+}
+
+fn parse_member(v: &Value, top: &str) -> Result<PinMember, String> {
+    let to = v.get("to").and_then(Value::as_str).unwrap_or("");
+    let method = parse_u64(v.get("method")).unwrap_or(99) as u32;
+    let sha256 = v.get("sha256").and_then(Value::as_str).unwrap_or("");
+    let offset = parse_u64(v.get("offset")).ok_or_else(|| format!("bad offset in pin entry {to:?}"))?;
+    let csize = parse_u64(v.get("csize")).ok_or_else(|| format!("bad csize in pin entry {to:?}"))?;
+    let size = parse_u64(v.get("size")).ok_or_else(|| format!("bad size in pin entry {to:?}"))?;
+    if !safe_to(to, top) || !matches!(method, 0 | 8) || !is_hex64(sha256) || size == 0 || csize == 0 {
+        return Err(format!("invalid runtime pin entry: {to:?}"));
+    }
+    Ok(PinMember { to: to.to_string(), offset, csize, size, method, sha256: sha256.to_string() })
+}
+
+/// Parse and validate a `runtime-pin.json` document (requiring HTTPS URL unless `allow_insecure_local`).
+pub fn parse_pin(json_text: &str) -> Result<RuntimePin, String> {
+    parse_pin_with_local(json_text, false)
+}
+
+/// Same as [`parse_pin`], with opt-in localhost HTTP for tests.
+pub fn parse_pin_with_local(json_text: &str, allow_insecure_local: bool) -> Result<RuntimePin, String> {
+    let doc = pyjson::loads(json_text).map_err(|e| format!("cannot parse runtime pin JSON: {e}"))?;
+    if !matches!(doc.get("format"), Some(Value::Int(1))) {
+        return Err("runtime pin format must be 1".into());
+    }
+    let url = doc.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    http_fetch::validate_url(&url, allow_insecure_local)?;
+    let rocm = doc.get("rocm").and_then(Value::as_str).unwrap_or("").to_string();
+    let hip = doc.get("hip").and_then(Value::as_str).unwrap_or("").to_string();
+    let download_bytes = parse_u64(doc.get("download_bytes")).unwrap_or(0);
+    let disk_bytes = parse_u64(doc.get("disk_bytes")).unwrap_or(0);
+    let Some(Value::List(raw_members)) = doc.get("members") else {
+        return Err("runtime pin missing members list".into());
+    };
+    if raw_members.is_empty() {
+        return Err("runtime pin members list is empty".into());
+    }
+    let mut members = Vec::with_capacity(raw_members.len());
+    for m in raw_members {
+        members.push(parse_member(m, "lib")?);
+    }
+    let mut licenses = Vec::new();
+    if let Some(Value::List(raw_lic)) = doc.get("licenses") {
+        for m in raw_lic {
+            licenses.push(parse_member(m, "licenses")?);
+        }
+    }
+    Ok(RuntimePin { rocm, hip, url, download_bytes, disk_bytes, members, licenses })
+}
+
+/// Compute the deterministic `pin_sha256` matching `tools/crucible_cli/runtime.py::pin_id` via proper JSON escaping.
+pub fn pin_id(pin: &RuntimePin) -> String {
+    let rows: Vec<Value> = pin
+        .members
+        .iter()
+        .chain(pin.licenses.iter())
+        .map(|m| Value::List(vec![Value::str(&m.to), Value::str(&m.sha256), Value::Int(m.size as i64)]))
+        .collect();
+    let payload = Value::List(vec![Value::str(&pin.rocm), Value::str(&pin.hip), Value::List(rows)]);
+    let serialized = pyjson::dumps_with(&payload, &DumpOptions::python(true)).expect("pin_id payload is JSON-safe");
+    hex_digest(&Sha256::digest(serialized.as_bytes()))
+}
+
+/// Default user-writable private ROCm runtime directory (`$XDG_DATA_HOME/crucible/rocm-runtime` or
+/// `$HOME/.local/share/crucible/rocm-runtime`). Returns `None` unless `XDG_DATA_HOME` or `HOME` is a non-empty
+/// absolute path (never falls back to world-writable `/tmp`).
+pub fn default_user_runtime_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let p = PathBuf::from(&xdg);
+        if !xdg.is_empty() && p.is_absolute() {
+            return Some(p.join("crucible").join(PRIVATE_DIR_NAME));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(&home);
+        if !home.is_empty() && p.is_absolute() {
+            return Some(p.join(".local/share/crucible").join(PRIVATE_DIR_NAME));
+        }
+    }
+    None
+}
+
+/// Candidate private ROCm runtime `lib/` directories in priority order:
+/// 1. `<repo_root>/.crucible/rocm-runtime/lib`
+/// 2. `<exe_dir>/../share/crucible/rocm-runtime/lib`
+/// 3. `$XDG_DATA_HOME/crucible/rocm-runtime/lib` (or `~/.local/share/crucible/rocm-runtime/lib`) when absolute
+pub fn private_runtime_lib_candidates(repo_root: &Path, exe_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![repo_root.join(".crucible").join(PRIVATE_DIR_NAME).join("lib")];
+    if let Some(parent) = exe_path.and_then(Path::parent).and_then(Path::parent) {
+        dirs.push(parent.join("share/crucible").join(PRIVATE_DIR_NAME).join("lib"));
+    }
+    if let Some(user_dir) = default_user_runtime_dir() {
+        dirs.push(user_dir.join("lib"));
+    }
+    dirs
+}
+
+/// True when `dir` holds a usable `libamdhip64.so.<major>[.<minor>...]` with `major >= SONAME_MIN`.
+pub fn dir_has_usable_hip(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let Some(s) = name.to_str() else { return false };
+        hip_soname_major(s).is_some_and(|maj| maj >= SONAME_MIN)
+    })
+}
+
+fn hip_soname_major(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("libamdhip64.so.")?;
+    let mut parts = rest.split('.');
+    let major_str = parts.next()?;
+    if major_str.is_empty() || !major_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !parts.all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    major_str.parse::<u32>().ok()
+}
+
+fn version_from_hip_lib(name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix("libamdhip64.so.")?;
+    match rest {
+        "7.16.26385" => Some("10.1"),
+        "7.2.53211" => Some("7.2.4"),
+        _ => None,
+    }
+}
+
+fn version_from_lib_dir(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        if let Some(s) = e.file_name().to_str().and_then(version_from_hip_lib) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// Classify a ROCm version string (`current` >= 10, `tested` == 7.2.4, else `other`).
+pub fn classify_rocm_version(version: &str) -> &'static str {
+    let nums: Vec<u32> = version
+        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect();
+    let Some(&major) = nums.first() else { return "other" };
+    if major >= CURRENT_MAJOR {
+        return "current";
+    }
+    if major == 7 && nums.get(1) == Some(&2) && nums.get(2) == Some(&4) {
+        return "tested";
+    }
+    "other"
+}
+
+fn runtime_from_lib_dir(dir: &Path, root: Option<PathBuf>, source: &'static str) -> Option<DetectedRuntime> {
+    if !dir_has_usable_hip(dir) {
+        return None;
+    }
+    let version = version_from_lib_dir(dir);
+    let state = version.as_deref().map(classify_rocm_version).unwrap_or("unknown");
+    Some(DetectedRuntime { root, lib: Some(dir.to_path_buf()), version, state, source })
+}
+
+/// Detect the active ROCm runtime in priority order: supported system `/opt/rocm`, supported `LD_LIBRARY_PATH`,
+/// private Crucible runtime, then any remaining fallback.
+pub fn detect_rocm(rocm_root: &Path, ld_library_path: Option<&str>, private_bases: &[PathBuf]) -> DetectedRuntime {
+    detect_rocm_os(rocm_root, ld_library_path.map(std::ffi::OsStr::new), private_bases)
+}
+
+/// Same as [`detect_rocm`], splitting `LD_LIBRARY_PATH` on raw `b':'` bytes so non-UTF-8 entries do not hide later
+/// valid ROCm directories.
+pub fn detect_rocm_os(
+    rocm_root: &Path,
+    ld_library_path: Option<&std::ffi::OsStr>,
+    private_bases: &[PathBuf],
+) -> DetectedRuntime {
+    use std::os::unix::ffi::OsStrExt;
+    let mut fallback: Option<DetectedRuntime> = None;
+    if let Ok(ver) = fs::read_to_string(rocm_root.join(".info/version")) {
+        let ver = ver.trim().to_string();
+        if !ver.is_empty() {
+            let state = classify_rocm_version(&ver);
+            let rt = DetectedRuntime {
+                root: Some(rocm_root.to_path_buf()),
+                lib: Some(rocm_root.join("lib")),
+                version: Some(ver),
+                state,
+                source: "system",
+            };
+            if matches!(state, "current" | "tested") {
+                return rt;
+            }
+            fallback = Some(rt);
+        }
+    } else if let Some(rt) = runtime_from_lib_dir(&rocm_root.join("lib"), Some(rocm_root.to_path_buf()), "system") {
+        if matches!(rt.state, "current" | "tested") {
+            return rt;
+        }
+        fallback = Some(rt);
+    }
+
+    if let Some(ld) = ld_library_path {
+        for raw_entry in ld.as_bytes().split(|&b| b == b':').filter(|s| !s.is_empty()) {
+            let dir = Path::new(std::ffi::OsStr::from_bytes(raw_entry));
+            if let Some(rt) = runtime_from_lib_dir(dir, None, "env") {
+                if matches!(rt.state, "current" | "tested") {
+                    return rt;
+                }
+                if fallback.is_none() {
+                    fallback = Some(rt);
+                }
+            }
+        }
+    }
+
+    for base in private_bases {
+        let lib = base.join("lib");
+        if dir_has_usable_hip(&lib) {
+            let ver = fs::read_to_string(base.join("runtime.json"))
+                .ok()
+                .and_then(|t| pyjson::loads(&t).ok())
+                .and_then(|d| d.get("rocm").and_then(Value::as_str).map(str::to_string))
+                .or_else(|| version_from_lib_dir(&lib));
+            let state = ver.as_deref().map(classify_rocm_version).unwrap_or("unknown");
+            let rt = DetectedRuntime {
+                root: Some(base.clone()),
+                lib: Some(lib),
+                version: ver,
+                state,
+                source: "private",
+            };
+            if matches!(state, "current" | "tested") || fallback.is_none() {
+                return rt;
+            }
+        }
+    }
+
+    fallback.unwrap_or(DetectedRuntime { root: None, lib: None, version: None, state: "none", source: "none" })
+}
+
+/// Detect KFD GPU target architectures (e.g. `gfx1151`) from `<sysfs>/class/kfd/kfd/topology/nodes/*/properties`.
+pub fn kfd_gfx_targets(sysfs_root: &Path) -> Vec<String> {
+    let nodes = sysfs_root.join("class/kfd/kfd/topology/nodes");
+    let Ok(entries) = fs::read_dir(&nodes) else { return vec![] };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(text) = fs::read_to_string(entry.path().join("properties")) else { continue };
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("gfx_target_version") {
+                if let Some(v) = parts.next().and_then(|s| s.parse::<u32>().ok()).filter(|&v| v > 0) {
+                    let gfx = format!("gfx{}{:x}{:x}", v / 10000, (v / 100) % 100, v % 100);
+                    if !out.contains(&gfx) {
+                        out.push(gfx);
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// True when `base` already holds a complete verified installation of `pin`.
+pub fn installed_ok(base: &Path, pin: &RuntimePin) -> bool {
+    let Ok(text) = fs::read_to_string(base.join("runtime.json")) else { return false };
+    let Ok(doc) = pyjson::loads(&text) else { return false };
+    if doc.get("pin_sha256").and_then(Value::as_str) != Some(pin_id(pin).as_str()) {
+        return false;
+    }
+    for m in pin.members.iter().chain(pin.licenses.iter()) {
+        let p = base.join(&m.to);
+        let Ok(meta) = fs::symlink_metadata(&p) else { return false };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != m.size {
+            return false;
+        }
+    }
+    true
+}
+
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs takes a NUL-terminated path and a valid out struct.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        Some(st.f_bavail.saturating_mul(st.f_frsize))
+    }
+}
+
+fn runtime_meta_json(pin: &RuntimePin, file_count: usize) -> String {
+    let mut dict = Dict::new();
+    dict.insert("rocm".into(), Value::str(&pin.rocm));
+    dict.insert("hip".into(), Value::str(&pin.hip));
+    dict.insert("url".into(), Value::str(&pin.url));
+    dict.insert("pin_sha256".into(), Value::str(pin_id(pin)));
+    dict.insert("files".into(), Value::Int(file_count as i64));
+    dict.insert("made_by".into(), Value::str("crucible setup"));
+    pyjson::dumps_with(&Value::Dict(dict), &DumpOptions::python(true)).expect("runtime.json metadata is JSON-safe")
+}
+
+fn fetch_member(
+    agent: &ureq::Agent,
+    url: &str,
+    stage: &Path,
+    m: &PinMember,
+    allow_insecure_local: bool,
+) -> Result<(), String> {
+    let part = stage.join(".part");
+    let dest = stage.join(&m.to);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    let end = m.offset.checked_add(m.csize).and_then(|v| v.checked_sub(1)).ok_or("offset overflow")?;
+    {
+        let mut f = File::create(&part).map_err(|e| format!("create {} failed: {e}", part.display()))?;
+        let (_st, got) =
+            stream_to_writer(agent, url, m.csize, Some((m.offset, end)), None, allow_insecure_local, &mut f)?;
+        if got != m.csize {
+            return Err(format!("{}: download stopped at {got} of {} bytes", m.to, m.csize));
+        }
+    }
+    let src = File::open(&part).map_err(|e| format!("open {} failed: {e}", part.display()))?;
+    let mut reader: Box<dyn Read> = if m.method == 8 { Box::new(DeflateDecoder::new(src)) } else { Box::new(src) };
+    let mut out = File::create(&dest).map_err(|e| format!("create {} failed: {e}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; INFLATE_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("inflate {} failed: {e}", m.to))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > m.size {
+            return Err(format!("{} exceeded pinned size ({} bytes)", m.to, m.size));
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(|e| format!("write {} failed: {e}", dest.display()))?;
+    }
+    out.flush().map_err(|e| format!("flush {} failed: {e}", dest.display()))?;
+    let _ = fs::remove_file(&part);
+    if total != m.size {
+        return Err(format!("{} has {total} bytes, pin expects {} bytes", m.to, m.size));
+    }
+    let digest = hex_digest(&hasher.finalize());
+    if digest != m.sha256 {
+        return Err(format!("{}: SHA-256 mismatch (expected {}, got {digest})", m.to, m.sha256));
+    }
+    let is_so = dest.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".so"));
+    fs::set_permissions(&dest, fs::Permissions::from_mode(if is_so { 0o755 } else { 0o644 }))
+        .map_err(|e| format!("chmod {} failed: {e}", dest.display()))?;
+    Ok(())
+}
+
+/// Download and verify every member of `pin` into `dest_base` atomically via `<dest_base>.new`.
+pub fn install_pinned_runtime(
+    dest_base: &Path,
+    pin: &RuntimePin,
+    url_override: Option<&str>,
+    allow_insecure_local: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    // Validate destination path before any network/URL work (reject "", "/", ".", "..", and trailing "/." or "/..").
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = dest_base.as_os_str().as_bytes();
+        let trimmed = match raw.iter().rposition(|&b| b != b'/') {
+            Some(pos) => &raw[..=pos],
+            None => b"",
+        };
+        if trimmed.is_empty()
+            || trimmed == b"."
+            || trimmed == b".."
+            || trimmed.ends_with(b"/.")
+            || trimmed.ends_with(b"/..")
+        {
+            return Err(format!("invalid runtime destination path: {}", dest_base.display()));
+        }
+    }
+    let Some(name) = dest_base.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) else {
+        return Err(format!("invalid runtime destination path: {}", dest_base.display()));
+    };
+    let parent = match dest_base.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dest_base_norm = parent.join(name);
+    let dest_base = dest_base_norm.as_path();
+    if installed_ok(dest_base, pin) {
+        return Ok(format!("already installed (ROCm {} in {})", pin.rocm, dest_base.display()));
+    }
+    let url = url_override.filter(|s| !s.is_empty()).unwrap_or(&pin.url);
+    http_fetch::validate_url(url, allow_insecure_local)?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+
+    let need = pin.disk_bytes.saturating_add(DISK_RESERVE_BYTES);
+    if let Some(avail) = free_disk_bytes(parent) {
+        if avail < need {
+            return Err(format!(
+                "not enough disk space for the runtime: {} MiB needed in {}",
+                need / (1 << 20),
+                parent.display()
+            ));
+        }
+    }
+
+    let stage = parent.join(format!("{name}.new.{}", std::process::id()));
+    let old = parent.join(format!("{name}.old.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("mkdir {} failed: {e}", stage.display()))?;
+
+    let agent = build_agent(allow_insecure_local);
+    let members: Vec<&PinMember> = pin.members.iter().chain(pin.licenses.iter()).collect();
+    let res = (|| -> Result<(), String> {
+        for (i, m) in members.iter().enumerate() {
+            log(&format!("  [{}/{}] {} ({:.1} MiB)", i + 1, members.len(), m.to, m.csize as f64 / (1u64 << 20) as f64));
+            fetch_member(&agent, url, &stage, m, allow_insecure_local)?;
+        }
+        let meta = runtime_meta_json(pin, members.len());
+        fs::write(stage.join("runtime.json"), meta).map_err(|e| format!("write runtime.json failed: {e}"))?;
+        let _ = fs::remove_dir_all(&old);
+        if dest_base.exists() || dest_base.symlink_metadata().is_ok() {
+            fs::rename(dest_base, &old).map_err(|e| format!("backup {} failed: {e}", dest_base.display()))?;
+        }
+        if let Err(e) = fs::rename(&stage, dest_base) {
+            if old.exists() {
+                let _ = fs::rename(&old, dest_base);
+            }
+            return Err(format!("activate {} failed: {e}", dest_base.display()));
+        }
+        let _ = fs::remove_dir_all(&old);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    res?;
+    Ok(format!("ROCm {} runtime installed in {}", pin.rocm, dest_base.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    #[test]
+    fn embedded_runtime_pin_parses_and_matches_python_pin_id() {
+        let pin = parse_pin(EMBEDDED_RUNTIME_PIN_JSON).expect("parse embedded runtime-pin.json");
+        assert_eq!(pin.rocm, "10.1");
+        assert!(pin.url.starts_with("https://"));
+        assert!(!pin.members.is_empty());
+        assert!(pin.members.iter().any(|m| m.to == "lib/libamdhip64.so.7"));
+        assert_eq!(pin_id(&pin), "4e20ff6d89e61fcb7aed9f2dbe1c5c24736f2bdbaaad7016aa802805b4c617e8");
+    }
+
+    #[test]
+    fn runtime_meta_json_escapes_special_characters_and_parse_pin_rejects_http() {
+        let bad = r#"{"format":1,"url":"http://evil.example/w.whl","rocm":"10.1","hip":"7.16","members":[{"to":"lib/a.so","offset":0,"csize":1,"size":1,"method":0,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#;
+        assert!(parse_pin(bad).is_err());
+
+        let pin = RuntimePin {
+            rocm: "10.1\"injected".into(),
+            hip: "7.16".into(),
+            url: "https://example.com/a\",\"pin_sha256\":\"fake".into(),
+            download_bytes: 1,
+            disk_bytes: 1,
+            members: vec![],
+            licenses: vec![],
+        };
+        let meta = runtime_meta_json(&pin, 1);
+        let parsed = pyjson::loads(&meta).expect("valid escaped JSON");
+        assert_eq!(parsed.get("pin_sha256").and_then(Value::as_str), Some(pin_id(&pin).as_str()));
+        assert_eq!(parsed.get("rocm").and_then(Value::as_str), Some("10.1\"injected"));
+    }
+
+    #[test]
+    fn kfd_and_rocm_classification() {
+        assert_eq!(classify_rocm_version("10.1.0"), "current");
+        assert_eq!(classify_rocm_version("7.2.4"), "tested");
+        assert_eq!(classify_rocm_version("6.4.0"), "other");
+        assert_eq!(hip_soname_major("libamdhip64.so.7.16.26385"), Some(7));
+        assert_eq!(hip_soname_major("libamdhip64.so.7.bak"), None);
+
+        let dir = std::env::temp_dir().join(format!("crucible-kfd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let node = dir.join("class/kfd/kfd/topology/nodes/1");
+        fs::create_dir_all(&node).unwrap();
+        fs::write(node.join("properties"), "cpu_cores_count 0\ngfx_target_version 110501\n").unwrap();
+        assert_eq!(kfd_gfx_targets(&dir), vec!["gfx1151"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_pinned_runtime_downloads_inflates_and_verifies_sha256() {
+        let payload = b"FAKE_ELF_LIBAMDHIP64_PAYLOAD_BYTES_FOR_TEST".to_vec();
+        let sha = hex_digest(&Sha256::digest(&payload));
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let prefix = b"WHEEL_HEADER_PADDING";
+        let offset = prefix.len() as u64;
+        let mut wheel = Vec::new();
+        wheel.extend_from_slice(prefix);
+        wheel.extend_from_slice(&compressed);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wheel_arc = Arc::new(wheel);
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut range = (0usize, 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                    if let Some((a, b)) = v.trim().split_once('-') {
+                        range = (a.parse().unwrap_or(0), b.parse().unwrap_or(0));
+                    }
+                }
+            }
+            let slice = &wheel_arc[range.0..=range.1];
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                range.0,
+                range.1,
+                wheel_arc.len(),
+                slice.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(slice);
+        });
+
+        let pin = RuntimePin {
+            rocm: "10.1".into(),
+            hip: "7.16.26385".into(),
+            url: format!("http://127.0.0.1:{}/wheel.whl", addr.port()),
+            download_bytes: compressed.len() as u64,
+            disk_bytes: payload.len() as u64,
+            members: vec![PinMember {
+                to: "lib/libamdhip64.so.7".into(),
+                offset,
+                csize: compressed.len() as u64,
+                size: payload.len() as u64,
+                method: 8,
+                sha256: sha,
+            }],
+            licenses: vec![],
+        };
+
+        let dir = std::env::temp_dir().join(format!("crucible-rocm-inst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dest = dir.join("rocm-runtime");
+        let mut logs = Vec::new();
+        let msg = install_pinned_runtime(&dest, &pin, None, true, &mut |s| logs.push(s.to_string())).unwrap();
+        let _ = server.join();
+        assert!(msg.contains("ROCm 10.1"), "msg={msg}");
+        assert!(installed_ok(&dest, &pin));
+        assert_eq!(fs::read(dest.join("lib/libamdhip64.so.7")).unwrap(), payload);
+
+        // Idempotent second call hits already-installed without network.
+        let msg2 = install_pinned_runtime(&dest, &pin, None, false, &mut |s| logs.push(s.to_string())).unwrap();
+        assert!(msg2.contains("already installed"), "msg2={msg2}");
+
+        let rt = detect_rocm(Path::new("/nonexistent-rocm"), None, std::slice::from_ref(&dest));
+        assert_eq!(rt.source, "private");
+        assert_eq!(rt.state, "current");
+
+        // Invalid destination roots fail closed before any network access.
+        for bad_dest in ["", "/", ".", "..", "/tmp/rocm/.", "/tmp/rocm/.."] {
+            let err = install_pinned_runtime(Path::new(bad_dest), &pin, None, false, &mut |_| {}).unwrap_err();
+            assert!(err.contains("invalid runtime destination path"), "bad_dest={bad_dest:?} err={err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

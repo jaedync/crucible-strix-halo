@@ -1,0 +1,562 @@
+//! server/response.py CompletionResponse: the chat and completion replies (JSON and SSE) from the engine tokens.
+use crate::dict;
+use crate::error::{ApiError, Fail, Res};
+use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
+use crate::request::Request;
+use crate::service::Service;
+use crate::stop::StopSequences;
+use crate::traits::StreamState;
+use crate::wire::{OutView, Sink, Wire};
+use crucible_chat::thinking::{ThinkCap, ThinkSplitter, END as THINK_END};
+use crucible_chat::tools::hy4::THINK_END as HY4_THINK_END;
+use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
+use crucible_chat::tools::ToolError;
+use crucible_chat::{Dict, Value};
+
+/// A tool parser failure as the Python original raises it.
+pub fn tool_fail(error: ToolError) -> Fail {
+    match error {
+        ToolError::Malformed { message, code } => Fail::Api(ApiError {
+            code: Some(code.to_string()),
+            ..ApiError::status(format!("Malformed model tool call: {message}"), 502)
+        }),
+        ToolError::Api(m) => Fail::Api(ApiError::new(m)),
+        ToolError::Value(m) => Fail::unexpected("ValueError", &m),
+        ToolError::Type(m) => Fail::unexpected("TypeError", &m),
+        ToolError::Stopped => Fail::unexpected("Stopped", "tool_stream"),
+        ToolError::Escape(m) => Fail::unexpected(m.split(':').next().unwrap_or("Exception"), &m),
+    }
+}
+
+/// response.scoring_field
+pub fn scoring_field(request: &Request, token: i64, scores: &Value) -> Res<Value> {
+    let bad = || Fail::Api(ApiError::status("The engine returned an invalid logprobs list.", 500));
+    let list = scores.as_list().ok_or_else(bad)?;
+    if list.is_empty() || list.len() > 20 {
+        return Err(bad());
+    }
+    let mut top = vec![];
+    for pair in list {
+        let p = pair.as_list().ok_or_else(bad)?;
+        if p.len() != 2 {
+            return Err(bad());
+        }
+        let Value::Int(id) = p[0] else { return Err(bad()) };
+        let lp = match &p[1] {
+            Value::Int(i) => Value::Int(*i),
+            Value::Float(f) if f.is_finite() => Value::Float(*f),
+            _ => return Err(bad()),
+        };
+        top.push((id, lp));
+    }
+    let chosen = top.iter().find(|(id, _)| *id == token).map(|(_, lp)| lp.clone()).unwrap_or(Value::Null);
+    let n = request.top_logprobs.max(1) as usize;
+    let entries: Vec<Value> =
+        top.iter().take(n).map(|(id, lp)| Value::Dict(dict! {"token_id" => *id, "logprob" => lp.clone()})).collect();
+    Ok(Value::Dict(dict! {"content" => vec![Value::Dict(dict! {
+        "token_id" => token, "logprob" => chosen, "top_logprobs" => Value::List(entries)
+    })]}))
+}
+
+pub struct CompletionResponse {
+    pub request: Request,
+    pub prompt_count: i64,
+    pub base: Dict,
+    pub stream: StreamState,
+    pub ids: Vec<i64>,
+    pub text: String,
+    pub raw_text: String,
+    /// Characters of content sent (Python len).
+    pub displayed: usize,
+    pub scores: Option<Value>,
+    pub stop_filter: StopSequences,
+    pub tools: Option<ToolOutput>,
+    pub think: ThinkSplitter,
+    pub reasoning_tokens: i64,
+    pub closed: Option<ThinkCap>,
+    pub end_of_turn_kept: [i64; 2],
+    pub end_of_turn_at: Option<usize>,
+    pub reasoning_calls: Option<String>,
+    pub token_time: Value,
+    pub headers_sent: bool,
+    pub message: Option<Value>,
+    pub sink: Option<Box<dyn Sink>>,
+    pub flavor: Flavor,
+    pub stream_tool_calls: bool,
+    pub whole: bool,
+}
+
+pub const KEPT_REASONING: usize = 0;
+pub const KEPT_TOOL_CALL: usize = 1;
+
+/// The tool-call parser and think end tag of the tokenizer's family (CompletionResponse.__init__): Hy4-flash and Qwen4
+/// use their own parsers (server/hy4_format.py, server/qwen4_format.py); Hy4-flash closes its reasoning with
+/// hy4_format.THINK_END. hy4 and qwen4: the tokenizer's attribute is True.
+pub fn family_parsers(hy4: bool, qwen4: bool) -> (Flavor, &'static str) {
+    if hy4 {
+        (Flavor::Hy4, HY4_THINK_END)
+    } else if qwen4 {
+        (Flavor::Qwen4, THINK_END)
+    } else {
+        (Flavor::Checkpoint, THINK_END)
+    }
+}
+
+fn tool_request(request: &Request) -> ToolRequest {
+    ToolRequest {
+        tools: request.tools.clone(),
+        tool_choice: request.tool_choice.clone(),
+        parallel_tool_calls: request.parallel_tool_calls,
+        constraint: request.constraint.is_some(),
+    }
+}
+
+impl CompletionResponse {
+    pub fn new(
+        service: &Service,
+        request: &Request,
+        prompt_ids: &[i64],
+        sink: Option<Box<dyn Sink>>,
+    ) -> Res<CompletionResponse> {
+        let chat = request.kind == "chat";
+        let mut base = Dict::new();
+        base.insert("id".into(), Value::Str(format!("{}{}", if chat { "chatcmpl-" } else { "cmpl-" }, uuid4_hex())));
+        base.insert("object".into(), Value::str(if chat { "chat.completion.chunk" } else { "text_completion" }));
+        base.insert("created".into(), Value::Int(wall_time() as i64));
+        base.insert("model".into(), Value::Str(service.opt.model.clone()));
+        base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
+        let stream = service.tokenizer.stream()?;
+        let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
+        let stream_calls = request.stream && service.opt.stream_tool_calls;
+        let (flavor, think_end) = family_parsers(service.tokenizer.flag("hy4"), service.tokenizer.flag("qwen4"));
+        let whole = service.opt.extend_tool_tails;
+        let tools = if chat && !request.tools.is_empty() {
+            Some(ToolOutput::new(flavor, tool_request(request), stream_calls, whole).map_err(tool_fail)?)
+        } else {
+            None
+        };
+        let end_id = match service.tokenizer.think_end_id() {
+            Value::Int(i) if i >= 0 => Some(i as u32),
+            _ => None,
+        };
+        let think = ThinkSplitter::new(chat && request.enable_thinking, think_end, end_id);
+        Ok(CompletionResponse {
+            request: request.clone(),
+            prompt_count: prompt_ids.len() as i64,
+            base,
+            stream,
+            ids: vec![],
+            text: String::new(),
+            raw_text: String::new(),
+            displayed: 0,
+            scores: None,
+            stop_filter: StopSequences::new(&stop),
+            tools,
+            think,
+            reasoning_tokens: 0,
+            closed: None,
+            end_of_turn_kept: [0, 0],
+            end_of_turn_at: None,
+            reasoning_calls: None,
+            token_time: Value::Null,
+            headers_sent: false,
+            message: None,
+            sink,
+            flavor,
+            stream_tool_calls: stream_calls,
+            whole,
+        })
+    }
+
+    fn view(&self) -> OutView {
+        OutView {
+            prompt_count: self.prompt_count,
+            matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
+        }
+    }
+
+    /// The handler's sse() or the sink's.
+    fn sse(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
+        if let Some(mut sink) = self.sink.take() {
+            let view = self.view();
+            let result = match &body {
+                Value::Str(s) if s == "[DONE]" => sink.done(wire, &view),
+                Value::Dict(d) => sink.chunk(wire, d, &view),
+                _ => Ok(()),
+            };
+            self.sink = Some(sink);
+            return result;
+        }
+        wire.sse(&body)
+    }
+
+    fn send_json(&mut self, wire: &mut Wire, body: Value) -> Res<()> {
+        if let Some(sink) = self.sink.as_mut() {
+            let view = OutView {
+                prompt_count: self.prompt_count,
+                matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
+            };
+            let reply = sink.reply(&body, &view);
+            return wire.send_json(200, &reply, &[]);
+        }
+        wire.send_json(200, &body, &[])
+    }
+
+    /// Send the stream's HTTP 200 headers (at admission).
+    pub fn headers(&mut self, wire: &mut Wire) -> Res<()> {
+        if !self.request.stream || self.headers_sent {
+            return Ok(());
+        }
+        wire.send_response(200);
+        wire.send_header("Content-Type", "text/event-stream");
+        wire.send_header("Cache-Control", "no-cache");
+        wire.send_header("Connection", "close");
+        wire.end_headers()?;
+        self.headers_sent = true;
+        Ok(())
+    }
+
+    pub fn start(&mut self, wire: &mut Wire) -> Res<()> {
+        if !self.request.stream {
+            return Ok(());
+        }
+        self.headers(wire)?;
+        if self.request.kind == "chat" {
+            self.chunk(wire, Value::Dict(dict! {"role" => "assistant", "content" => ""}), None, None, None, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn chunk(
+        &mut self,
+        wire: &mut Wire,
+        delta: Value,
+        reason: Option<&str>,
+        token: Option<i64>,
+        extra: Option<&Dict>,
+        ended: bool,
+    ) -> Res<()> {
+        let mut choice = dict! {"index" => 0i64, "finish_reason" => reason.map(Value::str).unwrap_or(Value::Null)};
+        if ended {
+            choice.insert("stop_reason".into(), self.stop_reason());
+        }
+        choice.insert(if self.request.kind == "chat" { "delta" } else { "text" }.into(), delta);
+        if let Some(t) = token {
+            if self.request.return_token_ids {
+                choice.insert("token_id".into(), Value::Int(t));
+            }
+        }
+        let mut body = self.base.clone();
+        body.insert("choices".into(), Value::List(vec![Value::Dict(choice)]));
+        if self.request.include_usage {
+            body.insert("usage".into(), Value::Null);
+        }
+        if self.request.crucible_metrics && token.is_some() {
+            body.insert("crucible_t".into(), self.token_time.clone());
+        }
+        if let Some(extra) = extra {
+            for (k, v) in extra {
+                body.insert(k.clone(), v.clone());
+            }
+        }
+        self.sse(wire, Value::Dict(body))
+    }
+
+    pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
+        if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
+            let delta =
+                if self.request.kind == "chat" { Value::Dict(dict! {"content" => text}) } else { Value::str(text) };
+            self.chunk(wire, delta, None, token, None, false)?;
+            self.displayed += py_len(text);
+        }
+        Ok(())
+    }
+
+    pub fn reasoning(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
+        if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
+            self.chunk(wire, Value::Dict(dict! {"reasoning_content" => text}), None, token, None, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn stop_reason(&self) -> Value {
+        if self.stop_filter.stopped {
+            self.stop_filter.matched.clone().map(Value::Str).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        }
+    }
+
+    pub fn token(&mut self, wire: &mut Wire, service: &Service, token: i64, server_time: Value) -> Res<()> {
+        self.ids.push(token);
+        self.token_time = server_time;
+        let raw_delta = service.tokenizer.step(&self.stream, token)?;
+        self.raw_text.push_str(&raw_delta);
+        let thinking = self.think.thinking;
+        let (reasoning, answer) = self.think.feed(&raw_delta, u32::try_from(token).ok());
+        let mut token = Some(token);
+        if thinking {
+            self.reasoning_tokens += 1;
+            self.reasoning(wire, &reasoning, token)?;
+            token = None;
+        }
+        let delta = self.stop_filter.feed(&answer);
+        self.text.push_str(&delta);
+        let shown = match self.tools.as_mut() {
+            Some(tools) => tools.feed(&delta).map_err(tool_fail)?,
+            None => delta,
+        };
+        self.content(wire, &shown, token)?;
+        if let Some(tools) = self.tools.as_mut() {
+            let deltas = tools.take_deltas();
+            for d in deltas {
+                self.chunk(wire, d, None, None, None, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The reasoning parser: a new tool parser of the same class on the reasoning text, with no grammar.
+    fn reasoning_parser(&self, text: &str) -> Res<ToolOutput> {
+        let mut request = tool_request(&self.request);
+        request.constraint = false;
+        let mut parser = ToolOutput::new(self.flavor, request, false, self.whole).map_err(tool_fail)?;
+        parser.feed(text).map_err(tool_fail)?;
+        Ok(parser)
+    }
+
+    /// CompletionResponse.calls_from_reasoning
+    pub fn calls_from_reasoning(&mut self) -> Res<bool> {
+        if self.tools.is_none() {
+            return Ok(false);
+        }
+        let text = if self.think.thinking {
+            format!("{}{}", self.think.reasoning, self.think.pending())
+        } else if self.think.enabled && crucible_chat::pystr::strip(&self.think.answer).is_empty() {
+            self.think.reasoning.clone()
+        } else {
+            return Ok(false);
+        };
+        let calls = match self.reasoning_parser(&text).and_then(|mut p| p.checked_calls().map_err(tool_fail)) {
+            Ok(calls) => calls,
+            Err(Fail::Api(e)) if e.status == 502 => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !calls.is_empty() {
+            self.reasoning_calls = Some(text);
+        }
+        Ok(!calls.is_empty())
+    }
+
+    pub fn open_call(&self) -> Res<bool> {
+        match &self.tools {
+            Some(t) => t.open_call().map_err(tool_fail),
+            None => Ok(false),
+        }
+    }
+
+    pub fn finish(&mut self, wire: &mut Wire, service: &Service, event: &Dict) -> Res<()> {
+        let decoded = service.tokenizer.decode(&self.ids)?;
+        if !decoded.starts_with(&self.raw_text) {
+            return Err(ApiError::status("The incremental tokenizer output is inconsistent.", 500).into());
+        }
+        let rest = decoded[self.raw_text.len()..].to_string();
+        let (reasoning, answer) = self.think.feed(&rest, None);
+        let (held, _) = self.think.flush();
+        let reasoning_tail = format!("{reasoning}{held}");
+        let tail = format!("{}{}", self.stop_filter.feed(&answer), self.stop_filter.flush());
+        let full_text = format!("{}{}", self.text, tail);
+        let mut reason = if self.stop_filter.stopped {
+            "stop".to_string()
+        } else {
+            event.get("finish_reason").and_then(Value::as_str).unwrap_or("").to_string()
+        };
+        let mut deltas = vec![];
+        let mut message;
+        if let Some(text) = self.reasoning_calls.clone() {
+            let mut parser = self.reasoning_parser(&text)?;
+            let (m, d, r) = parser.finish(&reason).map_err(tool_fail)?;
+            self.tools = Some(parser);
+            message = m;
+            deltas = d;
+            reason = r;
+            if let Value::Dict(d) = &mut message {
+                d.insert("content".into(), Value::Null);
+            }
+        } else if let Some(tools) = self.tools.as_mut() {
+            tools.feed(&tail).map_err(tool_fail)?;
+            let (m, d, r) = tools.finish(&reason).map_err(tool_fail)?;
+            message = m;
+            deltas = d;
+            reason = r;
+        } else {
+            message = Value::Dict(dict! {"role" => "assistant", "content" => full_text.clone()});
+        }
+        if self.think.enabled {
+            if let Value::Dict(d) = &mut message {
+                d.insert(
+                    "reasoning_content".into(),
+                    Value::Str(crucible_chat::pystr::strip(&self.think.reasoning).to_string()),
+                );
+            }
+        }
+        self.message = Some(message.clone());
+        if self.request.kind == "chat" && service.tokenizer.has("remember_output") {
+            service.tokenizer.remember_output(&self.ids, &message)?;
+        }
+        let n = self.ids.len() as i64;
+        let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
+        let mut details: Option<Dict> = None;
+        if self.think.enabled {
+            let mut d = dict! {"reasoning_tokens" => self.reasoning_tokens};
+            if let Some(c) = &self.closed {
+                d.insert("reasoning_closed_at".into(), Value::Int(c.tokens));
+                d.insert("reasoning_closed_by".into(), Value::str(c.by));
+            }
+            details = Some(d);
+        } else if let Some(by) = &self.request.thinking_skipped_by {
+            details = Some(dict! {"reasoning_skipped_by" => by});
+        }
+        if self.reasoning_calls.is_some() {
+            let calls = message.get("tool_calls").and_then(|c| c.as_list()).map(|c| c.len()).unwrap_or(0);
+            // Python: usage["completion_tokens_details"] |= ... raises KeyError when the dict is missing.
+            let Some(d) = details.as_mut() else {
+                return Err(Fail::unexpected("KeyError", "response.py:finish"));
+            };
+            d.insert("tool_call_from_reasoning".into(), Value::Int(calls as i64));
+        }
+        if let Some(d) = details.take() {
+            usage.insert("completion_tokens_details".into(), Value::Dict(d));
+        }
+        let kept: i64 = self.end_of_turn_kept.iter().sum();
+        if kept != 0 {
+            let mut d = usage.get("completion_tokens_details").and_then(|v| v.as_dict().cloned()).unwrap_or_default();
+            d.insert("end_of_turn_kept".into(), Value::Int(kept));
+            usage.insert("completion_tokens_details".into(), Value::Dict(d));
+        }
+        if let Some(cached) = event.get("cached_tokens") {
+            let Value::Int(c) = cached else {
+                return Err(ApiError::status("The engine returned an invalid cache count.", 500).into());
+            };
+            if !(0..=self.prompt_count).contains(c) {
+                return Err(ApiError::status("The engine returned an invalid cache count.", 500).into());
+            }
+            usage.insert("prompt_tokens_details".into(), Value::Dict(dict! {"cached_tokens" => *c}));
+        }
+        if self.request.crucible_metrics {
+            usage.insert("crucible_metrics".into(), event.get("crucible_metrics").cloned().unwrap_or(Value::Null));
+        }
+        let request_id = wire.request_id();
+        let fallback = self.tools.as_ref().is_some_and(|t| t.fallback);
+        if fallback {
+            let tools = self.tools.as_ref().unwrap();
+            usage.insert("tool_call_fallback".into(), Value::Bool(true));
+            usage.insert("tool_call_invalid".into(), tools.invalid.clone().map(Value::Str).unwrap_or(Value::Null));
+            let violation = crate::structured::violation(&self.request) && !tools.free_text;
+            service.emit(&crate::metrics::fallback_line(
+                &request_id,
+                n,
+                self.request.stream,
+                tools.invalid.as_deref(),
+                wire.client_request_id.as_deref(),
+                violation,
+            ));
+        } else if let Some(tools) = self.tools.as_ref() {
+            let calls = message.get("tool_calls").and_then(|c| c.as_list()).map(|c| c.len()).unwrap_or(0);
+            if !tools.unchecked.is_empty() && calls > 0 {
+                service.emit(&crate::metrics::tool_pass_line(
+                    &request_id,
+                    self.request.stream,
+                    calls,
+                    &tools.unchecked,
+                ));
+            }
+        }
+        let cached = event.get("cached_tokens").cloned();
+        let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None);
+        let timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});
+        if self.request.stream {
+            self.reasoning(wire, &reasoning_tail, None)?;
+            self.finish_stream(wire, &message, deltas, &reason, usage, timing)
+        } else {
+            let mut choice =
+                dict! {"index" => 0i64, "finish_reason" => reason.as_str(), "stop_reason" => self.stop_reason()};
+            if self.request.kind == "chat" {
+                choice.insert("message".into(), message);
+            } else {
+                choice.insert("text".into(), Value::Str(full_text));
+            }
+            if self.request.return_token_ids {
+                choice.insert("token_ids".into(), ints(&self.ids));
+            }
+            if self.request.top_logprobs != 0 {
+                let scores = self.scores.clone().unwrap_or(Value::Null);
+                let first =
+                    self.ids.first().copied().ok_or_else(|| Fail::unexpected("IndexError", "response.py:finish"))?;
+                choice.insert("logprobs".into(), scoring_field(&self.request, first, &scores)?);
+            }
+            let mut body = self.base.clone();
+            body.insert(
+                "object".into(),
+                Value::str(if self.request.kind == "chat" { "chat.completion" } else { "text_completion" }),
+            );
+            body.insert("choices".into(), Value::List(vec![Value::Dict(choice)]));
+            body.insert("usage".into(), Value::Dict(usage));
+            if let Some(t) = timing {
+                body.extend(t);
+            }
+            self.send_json(wire, Value::Dict(body))
+        }
+    }
+
+    fn finish_stream(
+        &mut self,
+        wire: &mut Wire,
+        message: &Value,
+        deltas: Vec<Value>,
+        reason: &str,
+        usage: Dict,
+        timing: Option<Dict>,
+    ) -> Res<()> {
+        let content = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+        let rest = py_slice_from(&content, self.displayed).to_string();
+        self.content(wire, &rest, None)?;
+        for d in deltas {
+            self.chunk(wire, d, None, None, None, false)?;
+        }
+        let last = if self.request.include_usage { None } else { timing.clone() };
+        let empty = if self.request.kind == "chat" { Value::Dict(Dict::new()) } else { Value::str("") };
+        self.chunk(wire, empty, Some(reason), None, last.as_ref(), true)?;
+        if self.request.include_usage {
+            let mut body = self.base.clone();
+            body.insert("choices".into(), Value::List(vec![]));
+            body.insert("usage".into(), Value::Dict(usage));
+            if let Some(t) = timing {
+                body.extend(t);
+            }
+            self.sse(wire, Value::Dict(body))?;
+        }
+        self.sse(wire, Value::str("[DONE]"))?;
+        wire.close_connection = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Mirrors of server/tests/test_hy4_format.py ResponseWiringTests.
+    use super::*;
+
+    #[test]
+    fn a_hy4_tokenizer_selects_the_hy4_parsers() {
+        assert_eq!(family_parsers(true, false), (Flavor::Hy4, "</think:opensource>"));
+        // Python tests hy4 first.
+        assert_eq!(family_parsers(true, true).0, Flavor::Hy4);
+    }
+
+    #[test]
+    fn another_tokenizer_keeps_the_checkpoint_parsers() {
+        assert_eq!(family_parsers(false, false), (Flavor::Checkpoint, THINK_END));
+        assert_eq!(family_parsers(false, true), (Flavor::Qwen4, THINK_END));
+    }
+}

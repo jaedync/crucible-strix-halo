@@ -42,6 +42,7 @@ inline int hipMemcpy(void* out, const void* in, size_t n, int direction) {
   std::memcpy(out, in, n); return 0;
 }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
 struct SequenceState {
   const int capacity, mtp_capacity;

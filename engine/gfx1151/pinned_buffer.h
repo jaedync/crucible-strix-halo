@@ -10,7 +10,7 @@ template <typename T, size_t N>
 class PinnedBuffer {
  public:
   PinnedBuffer() { HIP_OK(hipHostMalloc(&data_, sizeof(T) * N)); }
-  ~PinnedBuffer() { HIP_OK(hipHostFree(data_)); }
+  ~PinnedBuffer() { HIP_OK_CLEANUP(hipHostFree(data_)); }
   PinnedBuffer(const PinnedBuffer&) = delete;
   PinnedBuffer& operator=(const PinnedBuffer&) = delete;
   T* data() { return data_; }
@@ -26,8 +26,9 @@ class PinnedInputBuffer {
  public:
   PinnedInputBuffer() { HIP_OK(hipEventCreateWithFlags(&copied_, hipEventDisableTiming)); }
   ~PinnedInputBuffer() {
-    Wait();
-    HIP_OK(hipEventDestroy(copied_));
+    // Wait() with the destructor form: a destructor must not throw (HIP_OK_CLEANUP).
+    if (pending_) HIP_OK_CLEANUP(hipEventSynchronize(copied_));
+    HIP_OK_CLEANUP(hipEventDestroy(copied_));
   }
   PinnedInputBuffer(const PinnedInputBuffer&) = delete;
   PinnedInputBuffer& operator=(const PinnedInputBuffer&) = delete;

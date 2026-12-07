@@ -143,7 +143,7 @@ struct SequenceState {
       const hipError_t error = hipMalloc(&pointer, count);
       if (error != hipSuccess) throw std::runtime_error(std::string("MTP cache allocation failed: ") + hipGetErrorString(error));
       return pointer;
-    }, [](void* pointer) { HIP_OK(hipFree(pointer)); });
+    }, [](void* pointer) { HIP_OK_CLEANUP(hipFree(pointer)); });  // runs in ~CacheBufferTransaction
     const auto& pointers = pending.Pointers();
     for (size_t i = 0; i < pointers.size(); ++i) {
 #if CRUCIBLE_DEBUG_NONFINITE & 16
@@ -163,13 +163,13 @@ struct SequenceState {
 
   ~SequenceState() {
     for (const auto& [l, c] : qc)
-      for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool}) HIP_OK(hipFree(p));
+      for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool}) HIP_OK_CLEANUP(hipFree(p));
     for (const auto* group : {&gstate, &ghist, &gpend})
-      for (const auto& [l, p] : *group) HIP_OK(hipFree(p));
-    HIP_OK(hipFree(ple_ring));
-    if (mrope) HIP_OK(hipFree(mrope));
-    for (const auto& image : vision_images) if (image.embeds) HIP_OK(hipFree(image.embeds));
-    if (vision_x) HIP_OK(hipFree(vision_x));
+      for (const auto& [l, p] : *group) HIP_OK_CLEANUP(hipFree(p));
+    HIP_OK_CLEANUP(hipFree(ple_ring));
+    if (mrope) HIP_OK_CLEANUP(hipFree(mrope));
+    for (const auto& image : vision_images) if (image.embeds) HIP_OK_CLEANUP(hipFree(image.embeds));
+    if (vision_x) HIP_OK_CLEANUP(hipFree(vision_x));
   }
 
   void Reset() {

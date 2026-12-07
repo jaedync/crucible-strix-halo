@@ -45,6 +45,13 @@ class DefinedSymbolsTest(unittest.TestCase):
         text = 'const char* k = R"x(struct Hidden { })x";\n#if defined(A) \\\n && B\nint After = 1;\n'
         self.assertEqual(sym.defined_symbols(text), {'k', 'After'})
 
+    def test_function_pointer_typedef_names_the_alias(self):
+        text = (
+            'typedef size_t (*crucible_last_error_fn)(char* buf, size_t cap);\n'
+            'typedef int32_t (*crucible_plugin_v1_fn)(crucible_plugin_v1_t* out);\n'
+        )
+        self.assertEqual(sym.defined_symbols(text), {'crucible_last_error_fn', 'crucible_plugin_v1_fn'})
+
 
 class UsedIdentifiersTest(unittest.TestCase):
     def test_members_and_comments_do_not_count(self):

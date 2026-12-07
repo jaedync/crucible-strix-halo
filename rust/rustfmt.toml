@@ -1,0 +1,3 @@
+# The repository's C++ and Python code use 120 columns.
+max_width = 120
+use_small_heuristics = "Max"

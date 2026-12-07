@@ -133,10 +133,12 @@ def test_http_gate_a_prompt_at_the_full_configured_context(start_backend, argv, 
 
 
 def test_both_serve_loops_read_with_the_context_limit_and_report_it():
-    # engine/serve/serve.h and batched_serve.h run on the GPU host only, so this reads their source.
+    # engine/serve/serve.h and batched_serve.h run on the GPU host only, so this reads their source. The batched loop's
+    # ready line and command loop are in batch_serve_loop.h (the serve-line refactor, Pillar 2 M2).
     from pathlib import Path
     root = Path(__file__).parents[2] / "engine/serve"
-    serial, batched = (root / "serve.h").read_text(), (root / "batched_serve.h").read_text()
+    serial = (root / "serve.h").read_text()
+    batched = (root / "batched_serve.h").read_text() + (root / "batch_serve_loop.h").read_text()
     for source, name in ((serial, "ctx"), (batched, "context")):
         assert f"crucible::ServeLineReader reader(0, crucible::ServeLineBytes({name}));" in source
         assert '\\"line_bytes\\":%zu' in source

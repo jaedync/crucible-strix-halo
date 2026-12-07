@@ -261,7 +261,7 @@ class Bf16DraftQuantHead {
 
   ~Bf16DraftQuantHead() {
     for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)rescored_})
-      if (p) HIP_OK(hipFree(p));
+      if (p) HIP_OK_CLEANUP(hipFree(p));
   }
   Bf16DraftQuantHead(const Bf16DraftQuantHead&) = delete;
   Bf16DraftQuantHead& operator=(const Bf16DraftQuantHead&) = delete;

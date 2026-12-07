@@ -1,0 +1,680 @@
+//! server/batch_backend.py: BatchedEngineBackend as the HTTP threads see it: the constructor checks and engine
+//! options, the ready event, submit with the token admission, continue_job, session_counts, close(), and the worker
+//! thread (_work) that runs Batch (batch.rs).
+use super::backend::{
+    build_job, check_lookup, engine_environment, enqueue, family_markers, family_stop_ids, os_environ, repo_root,
+    validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions,
+    MAX_CONVERSATION_CACHE_MIB,
+};
+use super::batch::{spec_span_rows, Batch, STATE_FLUSH_SECONDS, WORKER_FAILED};
+use super::clock::{Clock, SystemClock};
+use super::error::{SchedError, SchedResult};
+use super::job::SchedJob;
+use super::lines::{self, int_of, LineSink, StderrSink};
+use super::link::{EngineLink, SubprocessLink};
+use super::memory_fit::{self, MemoryFit};
+use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS, PASS_EVENTS};
+use super::sync::{lock, Event};
+use crate::error::{ApiError, Res};
+use crate::request::{Request, MTP_WINDOW};
+use crate::traits::{Backend, JobRef};
+use crucible_chat::{Dict, Value};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+/// Test timing overrides matching `server/tests/test_start_fuzz.py SCALE`.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchTimings {
+    pub stage_min_tokens: i64,
+    pub stage_wait_seconds: f64,
+    pub keep_seconds: f64,
+    pub stage_cold_tokens_per_s: f64,
+}
+
+/// The keyword arguments of BatchedEngineBackend(...), with the Python defaults, and the start hooks of the Rust
+/// port (the environment, a launcher in place of the engine executable, the clock and the log sink).
+#[derive(Clone)]
+pub struct BatchOptions {
+    pub executable: String,
+    pub checkpoint: String,
+    pub context: i64,
+    pub streams: i64,
+    pub output_timeout: f64,
+    pub prefill: Option<i64>,
+    pub conversation_cache_mib: i64,
+    pub short_streams: i64,
+    pub short_ctx: i64,
+    pub packed_op: String,
+    pub session_replay: bool,
+    pub slot_resume: Option<i64>,
+    pub slot_checkpoints: Option<i64>,
+    pub prefill_interleave: i64,
+    pub interleave_min_rows: i64,
+    pub state_dir: Option<String>,
+    pub state_disk_gib: Option<i64>,
+    pub cache_probation: Option<i64>,
+    pub state_write_gib_per_day: Option<i64>,
+    pub cache_idle_minutes: Option<i64>,
+    pub engine_options: Vec<String>,
+    pub lookup: i64,
+    pub state_write_delay_ms: Option<i64>,
+    pub mtp_window: i64,
+    pub fit: String,
+    /// backend.draft_detail (serve --draft-stats)
+    pub draft_detail: bool,
+    /// os.environ (None: the process environment)
+    pub environ: Option<Environ>,
+    /// The test's Popen patch: this command in place of the executable (the engine arguments follow it).
+    pub launcher: Option<Vec<String>>,
+    pub clock: Option<Arc<dyn Clock>>,
+    pub sink: Option<Arc<dyn LineSink>>,
+    pub pixels: Option<Arc<dyn PixelStore>>,
+    pub timings: Option<BatchTimings>,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        BatchOptions {
+            executable: "unused".into(),
+            checkpoint: "unused".into(),
+            context: 32768,
+            streams: 8,
+            output_timeout: 30.0,
+            prefill: None,
+            conversation_cache_mib: 0,
+            short_streams: 0,
+            short_ctx: 0,
+            packed_op: "verify_step".into(),
+            session_replay: false,
+            slot_resume: None,
+            slot_checkpoints: None,
+            prefill_interleave: 0,
+            interleave_min_rows: INTERLEAVE_MIN_ROWS,
+            state_dir: None,
+            state_disk_gib: None,
+            cache_probation: None,
+            state_write_gib_per_day: None,
+            cache_idle_minutes: None,
+            engine_options: vec![],
+            lookup: super::backend::LOOKUP_DEPTH,
+            state_write_delay_ms: None,
+            mtp_window: MTP_WINDOW,
+            fit: "auto".into(),
+            draft_detail: false,
+            environ: None,
+            launcher: None,
+            clock: None,
+            sink: None,
+            pixels: None,
+            timings: None,
+        }
+    }
+}
+
+/// What the constructor checks give: the engine options and the requested layout.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub engine_options: Vec<String>,
+    pub expected_contexts: Vec<i64>,
+    pub event_capacity: usize,
+    pub pack_enter: usize,
+}
+
+fn binary(value: Option<i64>) -> bool {
+    value.is_none_or(|v| v == 0 || v == 1)
+}
+
+/// The checks and the option list of BatchedEngineBackend.__init__, in the Python order (ValueError texts).
+pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
+    let bad = |text: &str| Err(SchedError::value(text));
+    if !(1..=8).contains(&o.streams) || !(o.output_timeout > 0.0 && o.output_timeout <= 300.0) {
+        return bad("Use one to eight batch streams and an output timeout within 300 seconds.");
+    }
+    if o.prefill.is_some_and(|p| !(0..=4096).contains(&p)) {
+        return bad("Use prefill rows within 0..4096.");
+    }
+    if !(0..=MAX_CONVERSATION_CACHE_MIB).contains(&o.conversation_cache_mib) {
+        return Err(SchedError::value(format!(
+            "Use a conversation cache budget within 0..{MAX_CONVERSATION_CACHE_MIB} MiB."
+        )));
+    }
+    let short_ok = (0..o.streams).contains(&o.short_streams)
+        && if o.short_streams != 0 { 0 < o.short_ctx && o.short_ctx < o.context } else { o.short_ctx == 0 };
+    if !short_ok {
+        return bad("Use 1..streams-1 short streams with a short context below the full context.");
+    }
+    if o.session_replay && o.conversation_cache_mib == 0 {
+        return bad("Session replay needs a conversation cache.");
+    }
+    if let Some(dir) = &o.state_dir {
+        if !dir.starts_with('/')
+            || dir.chars().count() > 4096
+            || dir.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
+            || !o.session_replay
+        {
+            return bad("The state directory is an absolute path and needs session replay.");
+        }
+    }
+    if o.state_disk_gib.is_some_and(|g| !(1..=65536).contains(&g) || o.state_dir.is_none()) {
+        return bad("The state disk size is 1..65536 GiB and needs a state directory.");
+    }
+    if o.state_write_gib_per_day.is_some_and(|g| !(0..=65536).contains(&g) || o.state_dir.is_none()) {
+        return bad("The daily state write budget is 0..65536 GiB and needs a state directory.");
+    }
+    if o.state_write_delay_ms.is_some_and(|d| !(0..=60000).contains(&d) || o.state_dir.is_none()) {
+        return bad("The state write delay is 0..60000 ms and needs a state directory.");
+    }
+    if o.packed_op != "verify_step" && o.packed_op != "step" {
+        return bad("Use the packed op verify_step or step.");
+    }
+    if !(0..MODEL_LAYERS).contains(&o.prefill_interleave) {
+        return Err(SchedError::value(format!("Use a prefill interleave within 0..{} layers.", MODEL_LAYERS - 1)));
+    }
+    if !(0..=4096).contains(&o.interleave_min_rows) {
+        return bad("Use interleave minimum rows within 0..4096.");
+    }
+    let event_capacity = if o.prefill_interleave != 0 {
+        32 + PASS_EVENTS * interleave_passes(o.prefill_interleave, MODEL_LAYERS)
+    } else {
+        32
+    };
+    if o.fit != "auto" && o.fit != "off" {
+        return bad("Use the memory fit auto or off.");
+    }
+    let mut expected = vec![o.context; (o.streams - o.short_streams) as usize];
+    expected.extend(vec![o.short_ctx; o.short_streams as usize]);
+    let mut options: Vec<String> = vec!["--streams".into(), o.streams.to_string()];
+    let mut add = |items: &[&str]| options.extend(items.iter().map(|s| s.to_string()));
+    if let Some(p) = o.prefill {
+        add(&["--prefill", &p.to_string()]);
+    }
+    if o.conversation_cache_mib != 0 {
+        add(&["--conversation-cache-mib", &o.conversation_cache_mib.to_string()]);
+    }
+    if o.short_streams != 0 {
+        add(&["--short-streams", &o.short_streams.to_string(), "--short-ctx", &o.short_ctx.to_string()]);
+    }
+    if o.session_replay {
+        add(&["--session-replay", "1"]);
+    }
+    if let Some(v) = o.slot_resume {
+        if !binary(Some(v)) || !o.session_replay {
+            return bad("Slot resume is 0 or 1 and needs session replay.");
+        }
+        add(&["--slot-resume", &v.to_string()]);
+    }
+    if let Some(v) = o.slot_checkpoints {
+        if !binary(Some(v)) || !o.session_replay {
+            return bad("Slot checkpoints are 0 or 1 and need session replay.");
+        }
+        add(&["--slot-checkpoints", &v.to_string()]);
+    }
+    if let Some(v) = o.cache_probation {
+        if !binary(Some(v)) || o.conversation_cache_mib == 0 {
+            return bad("Cache probation is 0 or 1 and needs a conversation cache.");
+        }
+        add(&["--cache-probation", &v.to_string()]);
+    }
+    if let Some(v) = o.cache_idle_minutes {
+        if !(1..=10080).contains(&v) || o.conversation_cache_mib == 0 {
+            return bad("The cache idle time is 1..10080 minutes and needs a conversation cache.");
+        }
+        add(&["--cache-idle-minutes", &v.to_string()]);
+    }
+    if !(0..=crate::api::MAX_MTP_WINDOW).contains(&o.mtp_window) {
+        return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
+    }
+    if o.mtp_window != MTP_WINDOW {
+        add(&["--mtp-window", &o.mtp_window.to_string()]);
+    }
+    if let Some(dir) = &o.state_dir {
+        add(&["--state-dir", dir]);
+    }
+    if let Some(g) = o.state_disk_gib {
+        add(&["--state-disk-gib", &g.to_string()]);
+    }
+    if let Some(g) = o.state_write_gib_per_day {
+        add(&["--state-disk-write-gib-per-day", &g.to_string()]);
+    }
+    if let Some(d) = o.state_write_delay_ms.filter(|d| *d != 0) {
+        add(&["--state-disk-write-delay-ms", &d.to_string()]);
+    }
+    if o.fit == "off" {
+        add(&["--fit", "off"]);
+    }
+    options.extend(o.engine_options.iter().cloned());
+    check_lookup(o.lookup)?;
+    Ok(Plan {
+        engine_options: options,
+        expected_contexts: expected,
+        event_capacity,
+        pack_enter: if o.packed_op == "verify_step" { super::scheduler::PACK_ENTER } else { 3 },
+    })
+}
+
+/// The ready-event state of the batch start (the attributes that BatchedEngineBackend._validate_ready reads and
+/// sets).
+#[derive(Clone, Debug, Default)]
+pub struct ReadyCheck {
+    pub streams: i64,
+    pub requested_prefill: Option<i64>,
+    pub expected_contexts: Vec<i64>,
+    pub short_streams: i64,
+    pub short_ctx: i64,
+    /// (streams, context, conversation_cache_mib)
+    pub requested_layout: (i64, i64, i64),
+    pub requested_state_dir: Option<String>,
+    // Results:
+    pub memory_fit: Option<MemoryFit>,
+    pub prefill_rows: Option<i64>,
+    pub free_contexts: Vec<i64>,
+    pub state_disk: bool,
+    pub stage_job: bool,
+}
+
+impl ReadyCheck {
+    /// server/batch_backend.py: _take_fit. The engine's memory fit: its slot count and --ctx.
+    fn take_fit(&mut self, config: &mut EngineConfig, ready: &Value) -> SchedResult<()> {
+        let fit = memory_fit::parse_fit(
+            ready.get("fit").unwrap_or(&Value::Null),
+            ready.get("streams"),
+            ready.get("context"),
+            self.requested_layout,
+            self.short_streams,
+        )
+        .ok_or_else(|| SchedError::protocol("The engine returned an invalid memory fit."))?;
+        self.streams = fit.streams;
+        config.context = fit.context;
+        self.expected_contexts = vec![fit.context; (fit.streams - self.short_streams).max(0) as usize];
+        self.expected_contexts.extend(vec![self.short_ctx; self.short_streams as usize]);
+        self.memory_fit = Some(fit);
+        Ok(())
+    }
+
+    /// server/batch_backend.py: BatchedEngineBackend._validate_ready
+    pub fn validate(&mut self, config: &mut EngineConfig, ready: &Value) -> SchedResult<()> {
+        if ready.get("event").and_then(Value::as_str) == Some("ready") && ready.get("fit").is_some() {
+            self.take_fit(config, ready)?;
+        }
+        validate_ready_base(config, ready)?;
+        if ready.get("protocol").and_then(Value::as_str) != Some("batch-v1")
+            || int_of(ready.get("context")).is_none()
+            || int_of(ready.get("streams")) != Some(self.streams)
+        {
+            return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
+        }
+        match int_of(ready.get("prefill_rows")) {
+            Some(rows) if (0..=4096).contains(&rows) && self.requested_prefill.is_none_or(|p| p == rows) => {
+                self.prefill_rows = Some(rows)
+            }
+            _ => return Err(SchedError::protocol("The engine did not return the selected prefill grid.")),
+        }
+        let want = crate::pyval::ints(&self.expected_contexts);
+        if !ready.get("slot_contexts").is_some_and(|c| crucible_chat::value::py_eq(c, &want)) {
+            return Err(SchedError::protocol("The engine did not return the selected slot contexts."));
+        }
+        self.free_contexts = self.expected_contexts.clone();
+        // An engine can refuse the tier (another engine holds the directory); then it gets no stage command.
+        self.state_disk = self.requested_state_dir.as_ref().is_some_and(|d| !d.is_empty())
+            && matches!(ready.get("state_disk"), Some(Value::Bool(true)));
+        if self.state_disk {
+            config.flush_seconds = STATE_FLUSH_SECONDS;
+        }
+        self.stage_job = self.state_disk && matches!(ready.get("stage_job"), Some(Value::Bool(true)));
+        config.ping_op = matches!(ready.get("ping"), Some(Value::Bool(true)));
+        Ok(())
+    }
+}
+
+/// The close() of the backend, shared with the worker thread (also the serial backend's).
+pub(super) struct Closer {
+    pub(super) shared: Arc<Shared>,
+    pub(super) link: Arc<dyn EngineLink>,
+    pub(super) worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Closer {
+    pub(super) fn new(shared: Arc<Shared>, link: Arc<dyn EngineLink>) -> Closer {
+        Closer { shared, link, worker: Mutex::new(None) }
+    }
+
+    /// server/backend.py: EngineBackend.close
+    pub(super) fn close(&self) -> SchedResult<()> {
+        self.shared.close_jobs();
+        let flush = self.shared.config().flush_seconds;
+        self.link.shutdown(flush, self.shared.sink.as_ref())?;
+        // The engine has exited, so no request reads a pixel file any more.
+        self.shared.pixels.close();
+        let handle = lock(&self.worker).take();
+        if let Some(handle) = handle {
+            if handle.thread().id() == std::thread::current().id() {
+                *lock(&self.worker) = Some(handle);
+            } else if handle.join().is_err() {
+                self.shared.emit(
+                    "crucible_worker_error {\"type\": \"panic\", \"error\": \"other\", \"at\": \"batch worker\"}",
+                );
+            }
+        }
+        self.link.join_reader(10.0);
+        Ok(())
+    }
+}
+
+/// server/batch_backend.py: BatchedEngineBackend
+pub struct BatchedEngineBackend {
+    pub shared: Arc<Shared>,
+    pub link: Arc<dyn EngineLink>,
+    /// backend.process (Some when backed by SubprocessLink, None for an in-process ServeLine link)
+    pub process: Option<Arc<SubprocessLink>>,
+    pub state: Arc<Mutex<Batch>>,
+    closer: Arc<Closer>,
+    pub memory_fit: Option<MemoryFit>,
+    pub streams: i64,
+    pub prefill_rows: Option<i64>,
+    pub engine_arguments: Vec<String>,
+    pub worker_done: Arc<Event>,
+}
+
+impl BatchedEngineBackend {
+    /// BatchedEngineBackend(executable, checkpoint, ...): the checks, the engine process, the ready event and the
+    /// worker thread.
+    pub fn start(options: BatchOptions) -> SchedResult<Arc<BatchedEngineBackend>> {
+        Self::start_inner(options, None)
+    }
+
+    /// Start a BatchedEngineBackend over a custom EngineLink (for example, an in-process `crucible_ffi::ServeLine`
+    /// link or a test relay). The factory receives the engine argv, environment, and shared observer.
+    pub fn start_with_link<F>(options: BatchOptions, make_link: F) -> SchedResult<Arc<BatchedEngineBackend>>
+    where
+        F: FnOnce(&[String], &Environ, Arc<Shared>) -> SchedResult<Arc<dyn EngineLink>> + 'static,
+    {
+        Self::start_inner(options, Some(Box::new(make_link)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn start_inner(
+        options: BatchOptions,
+        custom_link: Option<Box<dyn FnOnce(&[String], &Environ, Arc<Shared>) -> SchedResult<Arc<dyn EngineLink>>>>,
+    ) -> SchedResult<Arc<BatchedEngineBackend>> {
+        let plan = plan(&options)?;
+        let environ = options.environ.clone().unwrap_or_else(os_environ);
+        let checkpoint = Path::new(&options.checkpoint);
+        let clock = options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
+        let sink = options.sink.clone().unwrap_or_else(|| Arc::new(StderrSink));
+        let config = EngineConfig {
+            context: options.context,
+            stop_ids: family_stop_ids(checkpoint),
+            markers: family_markers(checkpoint),
+            engine_id: lines::file_id(Path::new(&options.executable)),
+            lookup: options.lookup,
+            draft_detail: options.draft_detail,
+            event_capacity: plan.event_capacity,
+            bounds_think_cap: false,
+            counts_stall: true,
+            ..EngineConfig::default()
+        };
+        let mut shared = Shared::new(config, clock, sink);
+        if let Some(pixels) = &options.pixels {
+            shared.pixels = pixels.clone();
+        }
+        let shared = Arc::new(shared);
+        let mut arguments = vec![
+            options.executable.clone(),
+            "serve".into(),
+            options.checkpoint.clone(),
+            "--ctx".into(),
+            options.context.to_string(),
+        ];
+        arguments.extend(plan.engine_options.iter().cloned());
+        let (environment, removed) = engine_environment(&environ, Some(checkpoint));
+        let environment = with_private_runtime(&environment, &repo_root(&environ));
+        if !removed.is_empty() {
+            // The names only: a value can be a path that names a user.
+            eprintln!(
+                "crucible: serve ignores {} (not on the serve allow-list of engine switches)",
+                removed.join(", ")
+            );
+        }
+        let argv = match &options.launcher {
+            Some(prefix) => prefix.iter().cloned().chain(arguments.iter().skip(1).cloned()).collect(),
+            None => arguments.clone(),
+        };
+        let (process, link): (Option<Arc<SubprocessLink>>, Arc<dyn EngineLink>) = match custom_link {
+            Some(make) => (None, make(&argv, &environment, shared.clone())?),
+            None => {
+                let p = SubprocessLink::spawn(&argv, &environment, shared.clone())?;
+                let l: Arc<dyn EngineLink> = p.clone();
+                (Some(p), l)
+            }
+        };
+        let closer = Arc::new(Closer { shared: shared.clone(), link: link.clone(), worker: Mutex::new(None) });
+        let mut check = ReadyCheck {
+            streams: options.streams,
+            requested_prefill: options.prefill,
+            expected_contexts: plan.expected_contexts.clone(),
+            short_streams: options.short_streams,
+            short_ctx: options.short_ctx,
+            requested_layout: (options.streams, options.context, options.conversation_cache_mib),
+            requested_state_dir: options.state_dir.clone(),
+            ..ReadyCheck::default()
+        };
+        let ready = shared.next_event(link.as_ref()).and_then(|ready| {
+            let mut config = shared.config_mut();
+            check.validate(&mut config, &ready)
+        });
+        if let Err(error) = ready {
+            // A failed start stops the engine without masking the original startup/admission error.
+            let _ = closer.close();
+            return Err(error);
+        }
+        lock(&shared.watch).measure_gaps = true;
+        let mut batch = Batch::new(shared.clone(), link.clone());
+        batch.expected_contexts = check.expected_contexts.clone();
+        batch.free_contexts = check.free_contexts.clone();
+        batch.prefill_rows = check.prefill_rows;
+        batch.streams = check.streams;
+        batch.output_timeout = options.output_timeout;
+        batch.packed_op = options.packed_op.clone();
+        batch.pack_enter = plan.pack_enter;
+        batch.prefill_interleave = options.prefill_interleave;
+        batch.interleave_min_rows = options.interleave_min_rows;
+        batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
+        batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
+        batch.state_disk = check.state_disk;
+        batch.stage_job = check.stage_job;
+        if let Some(t) = options.timings {
+            batch.stage_min_tokens = t.stage_min_tokens;
+            batch.stage_wait_seconds = t.stage_wait_seconds;
+            batch.keep_seconds = t.keep_seconds;
+            batch.stage_cold_tokens_per_s = t.stage_cold_tokens_per_s;
+        }
+        let state = Arc::new(Mutex::new(batch));
+        let worker_done = Arc::new(Event::new());
+        let backend = Arc::new(BatchedEngineBackend {
+            shared: shared.clone(),
+            link,
+            process,
+            state: state.clone(),
+            closer: closer.clone(),
+            memory_fit: check.memory_fit.clone(),
+            streams: check.streams,
+            prefill_rows: check.prefill_rows,
+            engine_arguments: arguments,
+            worker_done: worker_done.clone(),
+        });
+        let handle = std::thread::Builder::new().name("batch-worker".into()).spawn(move || {
+            work(&shared, &state, &closer);
+            worker_done.set();
+        })?;
+        *lock(&backend.closer.worker) = Some(handle);
+        Ok(backend)
+    }
+
+    /// server/batch_backend.py: BatchedEngineBackend.submit. Speculation checks, then the token admission of the
+    /// queue (503 when full), then EngineBackend.submit.
+    pub fn submit_job(&self, ids: &[i64], request: &Request, options: &SubmitOptions) -> SchedResult<Arc<SchedJob>> {
+        batch_submit(&self.shared, ids, request, options)
+    }
+
+    /// server/backend.py: continue_job. Queue the continuation (linked to job), then cancel job.
+    pub fn continue_with(
+        &self,
+        job: &Arc<SchedJob>,
+        ids: &[i64],
+        request: &Request,
+        options: &SubmitOptions,
+    ) -> SchedResult<Arc<SchedJob>> {
+        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
+        let follow = self.submit_job(ids, request, &options)?;
+        job.cancel_job();
+        Ok(follow)
+    }
+
+    /// session_counts(): (busy sessions, sessions)
+    pub fn counts(&self) -> (i64, i64) {
+        (self.shared.active_count.load(std::sync::atomic::Ordering::Relaxed) as i64, self.streams)
+    }
+
+    /// close()
+    pub fn close(&self) -> SchedResult<()> {
+        self.closer.close()
+    }
+
+    /// The worker state, for a check (a test reads active, free_contexts, ...).
+    pub fn with_state<R>(&self, f: impl FnOnce(&mut Batch) -> R) -> R {
+        f(&mut lock(&self.state))
+    }
+
+    pub fn fatal_text(&self) -> Option<String> {
+        self.shared.fatal()
+    }
+
+    pub fn pending_tokens(&self) -> i64 {
+        self.shared.pending_tokens()
+    }
+
+    pub fn context_value(&self) -> i64 {
+        self.shared.config().context
+    }
+}
+
+/// server/batch_backend.py: BatchedEngineBackend.submit on the shared state.
+pub fn batch_submit(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+) -> SchedResult<Arc<SchedJob>> {
+    let mut request = request.clone();
+    if request.spec != 0 && request.max_tokens > 1 {
+        // G6a: solo speculative steps with one fixed head; serial serve is the reference.
+        let serial_only: Vec<(&str, &str)> = [
+            ("draft_head full", "draft_head 64k", request.draft_head != "64k"),
+            ("draft_adapt 1", "draft_adapt 0", request.draft_adapt == Some(1)),
+            ("draft_q 0", "draft_q above 0", request.draft_q.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)),
+        ]
+        .iter()
+        .filter(|(_, _, bad)| *bad)
+        .map(|(n, f, _)| (*n, *f))
+        .collect();
+        if !serial_only.is_empty() {
+            let names: Vec<&str> = serial_only.iter().map(|(n, _)| *n).collect();
+            let fixes: Vec<&str> = serial_only.iter().map(|(_, f)| *f).collect();
+            return Err(SchedError::Api(ApiError::param(
+                format!("The batched server does not support {}. Use {}, or start the server with --serial (rollback only).", names.join(", "), fixes.join(", ")),
+                "spec",
+            )));
+        }
+        request.draft_adapt = Some(0);
+    }
+    let mut admission = lock(&shared.admission);
+    let (pending, limit) = *admission;
+    if shared.jobs.full() || ids.len() as i64 > limit - pending {
+        return Err(SchedError::Api(ApiError::status("The batch request queue is full. Try again later.", 503)));
+    }
+    let job = build_job(shared, ids, &request, options)?;
+    enqueue(shared, &job)?;
+    admission.0 += ids.len() as i64;
+    Ok(job)
+}
+
+/// server/batch_backend.py: _work. The worker loop; an error fails the backend and closes it.
+fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
+    let result = loop {
+        if shared.closed.is_set() {
+            break Ok(());
+        }
+        let mut batch = lock(state);
+        match batch.work_once() {
+            Err(error) => break Err(error),
+            Ok(true) => {}
+            Ok(false) => {
+                if batch.ping_due() {
+                    if let Err(error) = batch.ping() {
+                        break Err(error);
+                    }
+                } else {
+                    drop(batch);
+                    shared.closed.wait(0.005);
+                }
+            }
+        }
+    };
+    if let Err(error) = result {
+        if !shared.closed.is_set() {
+            shared.emit(&lines::worker_error_line(&error));
+            shared.set_fatal(WORKER_FAILED);
+            if let Err(close_error) = closer.close() {
+                // Python lets this escape the thread (threading.excepthook prints it); the log keeps its type.
+                shared.emit(&lines::worker_error_line(&close_error));
+            }
+        }
+    }
+    lock(state).finish();
+}
+
+impl Backend for BatchedEngineBackend {
+    fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
+        Ok(job)
+    }
+    fn has_continue_job(&self) -> bool {
+        true
+    }
+    fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let first = self.shared.find_job(first).ok_or_else(|| {
+            crate::error::Fail::unexpected("AttributeError", "backend.continue_job: not a job of this backend")
+        })?;
+        let job = self.continue_with(&first, ids, request, &SubmitOptions::from_dict(options))?;
+        Ok(job)
+    }
+    fn context(&self) -> Value {
+        Value::Int(self.context_value())
+    }
+    fn session_counts(&self) -> Option<Value> {
+        let (busy, total) = self.counts();
+        Some(Value::List(vec![Value::Int(busy), Value::Int(total)]))
+    }
+    fn fatal(&self) -> Value {
+        self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
+    }
+    fn trace_since(&self, since: f64) -> Res<Value> {
+        Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))
+    }
+    fn ablate_request(&self) -> bool {
+        self.shared.config().ablate_request
+    }
+    fn constraint_ready(&self) -> bool {
+        self.shared.config().constraint_ready
+    }
+    fn output_sampling_ready(&self) -> bool {
+        self.shared.config().output_sampling_ready
+    }
+    fn model_vocab(&self) -> Res<i64> {
+        Ok(self.shared.config().model.vocab)
+    }
+    fn model_info_vocab(&self) -> i64 {
+        self.shared.config().model.vocab
+    }
+}

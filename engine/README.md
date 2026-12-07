@@ -32,8 +32,8 @@ charters are `README.md` in each module directory.
 
 - Includes go down only. A kernel header includes only kernel headers,
   `gfx1151/` and the leaves. The leaves are `model/flashnext/geometry.h`,
-  `switches.h` and `runtime/sha256.h`; they include only the standard
-  library. `tests/test_layering.py` checks this; its baseline may only shrink.
+  `switches.h`, `runtime/sha256.h` and `runtime/fatal.h`; they include only
+  the standard library. `tests/test_layering.py` checks this; its baseline may only shrink.
 - Bench-only kernel headers live in `bench/kernels/` (rank 8). Engine code
   never includes them.
 - Every file has one row in `tools/layout_map.tsv` (ownership test).

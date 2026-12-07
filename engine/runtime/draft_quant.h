@@ -304,7 +304,7 @@ class DraftQuantHead {
   }
   ~DraftQuantHead() {
     for (void* p : {(void*)words_, (void*)scales_, (void*)maxima_, (void*)chosen_, (void*)partial_})
-      if (p) HIP_OK(hipFree(p));
+      if (p) HIP_OK_CLEANUP(hipFree(p));
   }
   DraftQuantHead(const DraftQuantHead&) = delete;
   DraftQuantHead& operator=(const DraftQuantHead&) = delete;

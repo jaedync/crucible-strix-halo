@@ -1,0 +1,146 @@
+// The C++ side of the engine C ABI (crucible_c_api.h). crucible_c_api.cc owns handles, argument checks, the owner
+// thread, reentrancy and error codes; a backend owns the engine. Two backends implement LoadEngineBackend: the real one
+// (engine_ffi.hip, BatchSession<Engine>) and the CPU fake (fake_backend.cc). A program links exactly one.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "crucible_c_api.h"
+
+namespace crucible::ffi {
+
+// A failure with a chosen status (for example CRUCIBLE_E_REFUSED). Other exception types map in crucible_c_api.cc.
+class Failure : public std::runtime_error {
+ public:
+  Failure(int32_t status, const std::string& message) : std::runtime_error(message), status_(status) {}
+  int32_t Status() const { return status_; }
+
+ private:
+  int32_t status_;
+};
+
+struct LoadConfig {
+  std::string checkpoint;
+  int context = 0;
+  int prefill_rows = -1;
+  int mtp_window = -1;
+};
+
+struct EngineInfo {
+  int vocab = 0, context = 0, prefill_rows = 0, eos = 0, layers = 0, hidden = 0;
+  bool fake = false;
+};
+
+struct SessionConfig {
+  int slots = 1;
+  int cache_mib = 0;
+  bool fit = false;
+};
+
+struct SessionInfo {
+  int slots = 0, context = 0, pass_rows = 0;
+};
+
+struct OpenRequest {
+  std::vector<int> ids;
+  int max_tokens = 0;
+  int spec = 0;
+  bool default_stop = true;
+  std::vector<int> stop_ids;
+  double temperature = 0;
+  int top_k = 0;
+  double top_p = 1, min_p = 0;
+  uint64_t seed = 0;
+  double presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1;
+};
+
+struct Event {
+  int kind = 0;
+  uint64_t request_id = 0, slot_generation = 0;
+  int token = -1;
+  bool stopped = false;
+  uint64_t prompt_tokens = 0, completion_tokens = 0, cached_tokens = 0;
+  int slot_context = 0;
+  double prefill_seconds = 0, decode_seconds = 0;
+  bool has_draft = false;
+  int64_t draft_proposed = 0, draft_accepted = 0, draft_steps = 0;
+  std::string message;  // ERROR events
+};
+
+using Events = std::vector<Event>;
+using PartCallback = std::function<void(const Events&)>;
+
+class SessionBackend {
+ public:
+  virtual ~SessionBackend() = default;
+  virtual SessionInfo Info() const = 0;
+  // True after a device failure: the state is uncertain and every later call must fail.
+  virtual bool Poisoned() const = 0;
+  virtual Events Open(uint64_t id, const OpenRequest& request) = 0;
+  virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
+  virtual Events Step(const std::vector<uint64_t>& ids) = 0;
+  virtual Events VerifyStep(const std::vector<uint64_t>& ids) = 0;
+  virtual Events SpecStep(uint64_t id) = 0;
+  virtual void Settle() = 0;
+  // Frees the slot of an active request. The C layer tracks the active requests and calls this only for one of them
+  // (BatchSession::Close throws on an inactive request).
+  virtual void Close(uint64_t id) = 0;
+};
+
+class EngineBackend {
+ public:
+  virtual ~EngineBackend() = default;
+  virtual EngineInfo Info() const = 0;
+  virtual std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) = 0;
+  // dst holds at least rows * vocab floats (checked by the caller).
+  virtual void CopyLogits(int first_row, int rows, float* dst) = 0;
+  // The rows that CopyLogits can read (first_row + rows must not pass it).
+  virtual int LogitRows() const = 0;
+};
+
+std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config);
+
+// Serve line (crucible_serve_*): the batch-v1 loop of "crucible serve CKPT --streams N ..." in process. Two
+// implementations: the real one (engine_ffi.hip, BatchedServeLoop) and the test relay to a child process
+// (serve_relay.cc, in the fake library).
+struct ServeConfig {
+  std::string checkpoint;
+  std::vector<std::string> args;  // after "serve CKPT"
+};
+
+// One stdout line of the CLI, without its newline.
+using LineSink = std::function<void(std::string_view line)>;
+
+// The loop ended (or did not start) with the exit status that the CLI process would have had. Status(): the C status.
+class ServeEnded : public Failure {
+ public:
+  ServeEnded(int32_t status, int exit_status, const std::string& message)
+      : Failure(status, message), exit_status_(exit_status) {}
+  int ExitStatus() const { return exit_status_; }
+
+ private:
+  int exit_status_;
+};
+
+class ServeBackend {
+ public:
+  virtual ~ServeBackend() = default;
+  // One command line (no newline). Returns the CLI's exit status when the loop ended after the command (a poisoned
+  // session), else nullopt. Throws ServeEnded when an error ended the loop.
+  virtual std::optional<int> Command(std::string_view line) = 0;
+  // The end of input (the state disk flush). Returns the CLI's exit status; throws ServeEnded on a failure.
+  virtual int Finish() = 0;
+};
+
+// Runs the start up to the ready event. The sink gets every line of the loop and must outlive the backend. A start
+// failure throws ServeEnded (or a crucible::FatalError, which carries the exit status itself).
+std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineSink sink);
+
+}  // namespace crucible::ffi

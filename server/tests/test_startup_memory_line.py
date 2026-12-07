@@ -11,13 +11,14 @@ ENGINE = ROOT / "engine"
 
 
 def test_batch_serve_reports_memory_after_slots_and_checkpoints():
+    # The setup of the batched serve loop (BatchedServeLoop::Setup) up to its ready line.
     source = (ROOT / "engine/serve/batched_serve.h").read_text()
-    body = source[source.index("inline int BatchedServe("):]
+    body = source[source.index("class BatchedServeLoop {"):]
     report = body.index('Engine::ReportMemory("serve")')
-    assert body.index("crucible::BatchSession<Engine> session(") < report
+    assert body.index("std::make_unique<crucible::BatchSession<Engine>>(") < report
     assert body.index("std::make_unique<BatchPrefixCache>(") < report
     assert body.index("engine.WarmPlans();") < report
-    assert report < body.index('"{\\"event\\":\\"ready\\"')
+    assert report < body.index("out_.Line(crucible::BatchReadyLine(ready));")
 
 
 def test_the_ready_lines_keep_their_format():

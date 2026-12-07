@@ -1,0 +1,6 @@
+{
+  global:
+    crucible_plugin_v1;
+  local:
+    *;
+};
