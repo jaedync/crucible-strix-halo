@@ -1,0 +1,269 @@
+// HIP device state (KV cache + 48x4 FP32 short-conv rings) and activation workspace for inkling2_loop.
+// All device pools use RAII DeviceArena members and checked byte-size arithmetic.
+#pragma once
+
+#include "../../exl3/exl3.h"
+#include "../../gfx1151/common.h"
+#include "arena_plan.h"
+#include "geometry.h"
+#include "gpu_arena.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace crucible::inkling2 {
+
+struct DeviceKvSlot {
+  bool is_sliding = false;
+  int capacity = 0;
+  float* k = nullptr;  // [capacity, kv_dim]
+  float* v = nullptr;  // [capacity, kv_dim]
+};
+
+struct DeviceConvSlot {
+  int hist_len = 0;       // sconv_kernel - 1
+  float* k = nullptr;     // [hist_len, kv_dim]
+  float* v = nullptr;     // [hist_len, kv_dim]
+  float* attn = nullptr;  // [hist_len, D]
+  float* mlp = nullptr;   // [hist_len, D]
+};
+
+struct Inkling2DeviceState {
+  Inkling2Geometry geom;
+  int max_ctx = 0;
+  int pos = 0;
+
+  DeviceArena kv_arena;
+  DeviceArena conv_arena;
+  size_t kv_pool_bytes = 0;
+  size_t conv_pool_bytes = 0;
+
+  std::vector<DeviceKvSlot> kv;
+  std::vector<DeviceConvSlot> conv;
+
+  Inkling2DeviceState(const Inkling2Geometry& g, int max_context) : geom(g), max_ctx(max_context), pos(0) {
+    const Inkling2StateBytesPlan plan = PlanInkling2StateBytes(g, max_context);
+    kv_pool_bytes = plan.kv_pool_bytes;
+    conv_pool_bytes = plan.conv_pool_bytes;
+
+    const auto sched = g.BuildSchedule();
+    const int apps = g.LogicalApps();
+    const size_t apps_u = static_cast<size_t>(apps);
+    const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+    const size_t d = size_t(g.hidden);
+    const int hist = g.sconv_kernel > 1 ? (g.sconv_kernel - 1) : 0;
+
+    kv.resize(apps_u);
+    conv.resize(apps_u);
+
+    std::vector<size_t> kv_k_off(apps_u), kv_v_off(apps_u);
+    std::vector<size_t> ck_off(apps_u), cv_off(apps_u), ca_off(apps_u), cm_off(apps_u);
+    size_t kv_elems = 0;
+    size_t conv_elems = 0;
+    for (const AppStep& s : sched) {
+      const size_t slot = size_t(s.cache_slot);
+      const int cap = s.is_full ? max_context : std::min(max_context, g.sliding_window);
+      const size_t slot_kv = CheckedMulBytes(size_t(cap), kv_dim);
+      kv[slot].is_sliding = !s.is_full;
+      kv[slot].capacity = cap;
+      kv_k_off[slot] = kv_elems;
+      kv_elems = CheckedAddBytes(kv_elems, slot_kv);
+      kv_v_off[slot] = kv_elems;
+      kv_elems = CheckedAddBytes(kv_elems, slot_kv);
+
+      const size_t hist_kv = CheckedMulBytes(size_t(hist), kv_dim);
+      const size_t hist_d = CheckedMulBytes(size_t(hist), d);
+      conv[slot].hist_len = hist;
+      ck_off[slot] = conv_elems;
+      conv_elems = CheckedAddBytes(conv_elems, hist_kv);
+      cv_off[slot] = conv_elems;
+      conv_elems = CheckedAddBytes(conv_elems, hist_kv);
+      ca_off[slot] = conv_elems;
+      conv_elems = CheckedAddBytes(conv_elems, hist_d);
+      cm_off[slot] = conv_elems;
+      conv_elems = CheckedAddBytes(conv_elems, hist_d);
+    }
+
+    kv_arena = DeviceArena(kv_pool_bytes);
+    conv_arena = DeviceArena(conv_pool_bytes);
+    float* kv_base = reinterpret_cast<float*>(kv_arena.base);
+    float* conv_base = reinterpret_cast<float*>(conv_arena.base);
+
+    for (int s = 0; s < apps; ++s) {
+      kv[size_t(s)].k = kv_base ? (kv_base + kv_k_off[size_t(s)]) : nullptr;
+      kv[size_t(s)].v = kv_base ? (kv_base + kv_v_off[size_t(s)]) : nullptr;
+      conv[size_t(s)].k = conv_base ? (conv_base + ck_off[size_t(s)]) : nullptr;
+      conv[size_t(s)].v = conv_base ? (conv_base + cv_off[size_t(s)]) : nullptr;
+      conv[size_t(s)].attn = conv_base ? (conv_base + ca_off[size_t(s)]) : nullptr;
+      conv[size_t(s)].mlp = conv_base ? (conv_base + cm_off[size_t(s)]) : nullptr;
+    }
+    Reset();
+  }
+
+  Inkling2DeviceState(const Inkling2DeviceState&) = delete;
+  Inkling2DeviceState& operator=(const Inkling2DeviceState&) = delete;
+
+  void Reset(hipStream_t stream = nullptr) {
+    pos = 0;
+    if (kv_pool_bytes > 0 && kv_arena.base) HIP_OK(hipMemsetAsync(kv_arena.base, 0, kv_pool_bytes, stream));
+    if (conv_pool_bytes > 0 && conv_arena.base) HIP_OK(hipMemsetAsync(conv_arena.base, 0, conv_pool_bytes, stream));
+  }
+};
+
+struct InklingAttnPrepParams {
+  const float* h_in;
+  const float* blocks;
+  const float* prev_blocks;
+  const float* prev_h;
+  const float* attn_query;
+  const float* msg_queries;
+  DeviceMessageGate ctrl[3];
+  const float* norm[3];
+  float* block_write_dst;
+  float* msg_mlp_out;
+  float* out[3];
+  int n_blocks;
+  int n_prev_blocks;
+  int n_tokens;
+  int hidden;
+  int rank;
+  int phys;
+  float eps;
+  uint8_t is_full;
+  uint8_t is_boundary;
+  uint8_t has_msg;
+  uint8_t bf16_act;
+};
+
+struct Inkling2DeviceWorkspace {
+  Inkling2Geometry geom;
+  int max_tokens = 0;
+  size_t max_vocab_pad = 0;
+  size_t max_io = 0;
+  int exl3_r = 0;
+  DeviceArena pool_arena;
+  size_t pool_bytes = 0;
+
+  int* tokens = nullptr;        // [R]
+  float* h_cur = nullptr;       // [R, D]
+  float* h_next = nullptr;      // [R, D]
+  float* pre_h = nullptr;       // [R, D]
+  float* prev_h = nullptr;      // [R, D]
+  float* blocks = nullptr;      // [MaxBlockStates, R, D]
+  float* pre_blocks = nullptr;  // [PreLoopBlocks, R, D]
+  float* prev_blocks = nullptr; // [PrevPassBlocks, R, D]
+  float* msg_mlp = nullptr;     // [R, D]
+
+  float* q_in = nullptr;        // [R, D]
+  float* k_in = nullptr;        // [R, D]
+  float* v_in = nullptr;        // [R, D]
+  float* q_lin = nullptr;       // [R, q_dim]
+  float* k_lin = nullptr;       // [R, kv_dim]
+  float* v_lin = nullptr;       // [R, kv_dim]
+  float* k_chunk = nullptr;     // [R, kv_dim] SWA multi-token staged K
+  float* v_chunk = nullptr;     // [R, kv_dim] SWA multi-token staged V
+  float* rel_lin = nullptr;     // [R, r_dim]
+  float* gate_lin = nullptr;    // [R, q_dim]
+  float* bias_table = nullptr;  // [R, q_heads, max(rel_extent, sliding_window)]
+  float* sinks = nullptr;       // [R, q_heads]
+  float* attn_gated = nullptr;  // [R, q_dim]
+  float* o_lin = nullptr;       // [R, D]
+  float* residual = nullptr;    // [R, D]
+
+  float* mlp_in = nullptr;      // [R, D]
+  int* top_k_idx = nullptr;     // [R, top_k]
+  float* top_k_w = nullptr;     // [R, top_k]
+  float* expert_gu = nullptr;   // [R, top_k, 2 * moe_inter]
+  float* expert_act = nullptr;  // [R, top_k, moe_inter]
+  float* expert_out = nullptr;  // [R, top_k, D]
+  float* logits = nullptr;      // [R, max_vocab_pad]
+
+  // EXL3 mul1 scratch buffers for reusing engine/exl3/exl3.h directly.
+  __half* exl3_xh = nullptr;
+  float* exl3_partial = nullptr;
+  unsigned* exl3_done = nullptr;
+  crucible::LinJob* exl3_jobs = nullptr;
+  crucible::GemvItem* exl3_items = nullptr;
+  crucible::XfItem* exl3_in_xf = nullptr;
+  crucible::XfItem* exl3_out_xf = nullptr;
+  InklingAttnPrepParams* attn_prep_params = nullptr;  // [LogicalApps()] per-app slots
+  std::vector<InklingAttnPrepParams> h_prep_slots;    // host backing alive for full ForwardTokensGpu stream
+
+  Inkling2DeviceWorkspace(const Inkling2Geometry& g, int max_r) : geom(g), max_tokens(max_r) {
+    const Inkling2WorkspacePlan plan = PlanInkling2WorkspaceBytes(
+        g, max_r, sizeof(crucible::LinJob), sizeof(crucible::GemvItem), sizeof(crucible::XfItem),
+        sizeof(InklingAttnPrepParams));
+    max_vocab_pad = plan.max_vocab_pad;
+    max_io = plan.max_io;
+    exl3_r = int(plan.exl3_r);
+    pool_bytes = plan.pool_bytes;
+    pool_arena = DeviceArena(pool_bytes);
+    h_prep_slots.resize(size_t(g.LogicalApps()));
+
+    const size_t r = size_t(max_r);
+    const size_t d = size_t(g.hidden);
+    const size_t q_dim = CheckedDimProd(g.q_heads, g.head_dim);
+    const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
+    const size_t r_dim = CheckedDimProd(g.q_heads, g.d_rel);
+    const size_t two_inter = CheckedMulBytes(2, size_t(g.moe_inter));
+    const size_t max_rel_ext = size_t(std::max(g.rel_extent, g.sliding_window));
+    const size_t max_blocks = size_t(std::max(1, g.MaxBlockStates()));
+    const size_t pre_b = size_t(std::max(1, g.PreLoopBlocks()));
+    const size_t prev_b = size_t(std::max(1, g.PrevPassBlocks()));
+    const size_t io_blocks = CheckedAlignUp(max_io, 128) / 128;
+
+    auto alloc = [&](size_t bytes) { return pool_arena.AllocBytes(bytes); };
+
+    tokens = reinterpret_cast<int*>(alloc(CheckedMulBytes(r, sizeof(int))));
+    h_cur = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    h_next = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    pre_h = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    prev_h = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    blocks = reinterpret_cast<float*>(alloc(CheckedMul4(max_blocks, r, d, sizeof(float))));
+    pre_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(pre_b, r, d, sizeof(float))));
+    prev_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(prev_b, r, d, sizeof(float))));
+    msg_mlp = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+
+    q_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    k_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    v_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    q_lin = reinterpret_cast<float*>(alloc(CheckedMul3(r, q_dim, sizeof(float))));
+    k_lin = reinterpret_cast<float*>(alloc(CheckedMul3(r, kv_dim, sizeof(float))));
+    v_lin = reinterpret_cast<float*>(alloc(CheckedMul3(r, kv_dim, sizeof(float))));
+    k_chunk = reinterpret_cast<float*>(alloc(CheckedMul3(r, kv_dim, sizeof(float))));
+    v_chunk = reinterpret_cast<float*>(alloc(CheckedMul3(r, kv_dim, sizeof(float))));
+    rel_lin = reinterpret_cast<float*>(alloc(CheckedMul3(r, r_dim, sizeof(float))));
+    gate_lin = reinterpret_cast<float*>(alloc(CheckedMul3(r, q_dim, sizeof(float))));
+    bias_table = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.q_heads), max_rel_ext, sizeof(float))));
+    sinks = reinterpret_cast<float*>(alloc(CheckedMul3(r, size_t(g.q_heads), sizeof(float))));
+    attn_gated = reinterpret_cast<float*>(alloc(CheckedMul3(r, q_dim, sizeof(float))));
+    o_lin = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    residual = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+
+    mlp_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    top_k_idx = reinterpret_cast<int*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(int))));
+    top_k_w = reinterpret_cast<float*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(float))));
+    expert_gu = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float))));
+    expert_act = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float))));
+    expert_out = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), d, sizeof(float))));
+    logits = reinterpret_cast<float*>(alloc(CheckedMul3(r, max_vocab_pad, sizeof(float))));
+
+    exl3_xh = reinterpret_cast<__half*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(__half))));
+    exl3_partial = reinterpret_cast<float*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(float))));
+    exl3_done = reinterpret_cast<unsigned*>(alloc(CheckedMulBytes(io_blocks, sizeof(unsigned))));
+    exl3_jobs = reinterpret_cast<crucible::LinJob*>(alloc(sizeof(crucible::LinJob)));
+    exl3_items = reinterpret_cast<crucible::GemvItem*>(alloc(CheckedMulBytes(io_blocks, sizeof(crucible::GemvItem))));
+    exl3_in_xf = reinterpret_cast<crucible::XfItem*>(alloc(CheckedMul3(size_t(exl3_r), io_blocks, sizeof(crucible::XfItem))));
+    exl3_out_xf = reinterpret_cast<crucible::XfItem*>(alloc(CheckedMul3(size_t(exl3_r), io_blocks, sizeof(crucible::XfItem))));
+    attn_prep_params = reinterpret_cast<InklingAttnPrepParams*>(
+        alloc(CheckedMulBytes(size_t(g.LogicalApps()), sizeof(InklingAttnPrepParams))));
+  }
+
+  Inkling2DeviceWorkspace(const Inkling2DeviceWorkspace&) = delete;
+  Inkling2DeviceWorkspace& operator=(const Inkling2DeviceWorkspace&) = delete;
+};
+
+}  // namespace crucible::inkling2
