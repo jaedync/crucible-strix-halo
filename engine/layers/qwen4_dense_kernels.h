@@ -89,10 +89,10 @@ template <int IdxHeads, int IdxDim>
 __global__ void __launch_bounds__(256) QsaDenseRetainRawKernel(QsaArgs a) {
   static_assert(IdxHeads > 0 && (IdxDim == 128 || IdxDim == 256));
   constexpr int kIdxWidth = (IdxHeads + 1) * IdxDim;
-  const int i = blockIdx.x * 256 + threadIdx.x;
-  const int keep = min(a.R, a.c.raw_slots);
-  if (i >= keep * IdxDim) return;
-  const int row = a.R - keep + i / IdxDim, dim = i % IdxDim;
+  const size_t i = (size_t)blockIdx.x * 256u + threadIdx.x;
+  const size_t keep = (size_t)min(a.R, a.c.raw_slots);
+  if (i >= keep * (size_t)IdxDim) return;
+  const int row = a.R - (int)keep + (int)(i / (size_t)IdxDim), dim = (int)(i % (size_t)IdxDim);
   a.c.ik_raw[QsaRawOffsetDim<IdxDim>(a.c.raw_slots, a.pos0 + row, dim)] =
       a.idx[(size_t)row * kIdxWidth + (size_t)IdxHeads * IdxDim + dim];
 }
@@ -247,11 +247,11 @@ inline void LaunchQsaDenseScore(QsaArgs a, int idx_heads, int idx_dim, hipStream
     HIP_OK(hipGetLastError());
     return;
   }
-  const int gy = (a.R + 3) / 4;
-  if (gy > 65535) {
+  if (a.R > 65535 * 4) {
     std::fprintf(stderr, "QSA dense score gridDim.y exceeds 65535 (R=%d)\n", a.R);
     std::abort();
   }
+  const int gy = (a.R + 3) / 4;
   const int gx = (nb + 255) / 256;
   auto dispatch_mr = [&](auto hc, auto dc) {
     constexpr int H = decltype(hc)::value;

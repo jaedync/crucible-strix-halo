@@ -223,9 +223,9 @@ void TestQsaDenseVariant(const char* label) {
   LaunchQsaDenseScore(small, 4, 128, nullptr, /*force_score=*/false);
   CK(hipDeviceSynchronize());
 
-  // Regression (R1 M6): bounded raw ring (raw_slots=kQsaRawSlots, R=20 > 8) + LaunchQsaDenseRetainRaw
-  // followed by incremental decode pooling at pos0=20..23 must match unbounded full-prefix pooling bit-for-bit.
-  constexpr int kChunkR = 20, kTailR = 4;
+  // Regression (R1 M6 / R2 M2): bounded raw ring (raw_slots=kQsaRawSlots, R=18 > 8) + LaunchQsaDenseRetainRaw
+  // followed by incremental decode pooling at pos0=18..23 so block 4 (pos 16..19) reads retained raw keys (16, 17).
+  constexpr int kChunkR = 18, kTailR = 6;
   std::vector<float> h_seq((size_t)(kChunkR + kTailR) * kWidth);
   for (size_t i = 0; i < h_seq.size(); ++i) h_seq[i] = HostUniform(288, (uint32_t)i, 0.5f);
   DevBuf<float> d_seq_u(h_seq.size()), d_seq_b(h_seq.size());
@@ -247,7 +247,7 @@ void TestQsaDenseVariant(const char* label) {
   LaunchQsaDenseIdxPrep(ab, IdxHeads, IdxDim);
   LaunchQsaDensePool(ab, IdxHeads, IdxDim);
   LaunchQsaDenseRetainRaw(ab, IdxHeads, IdxDim);
-  // Decode 4 more tokens starting at pos0=20 (uses retained raw keys + new tokens to close block 5).
+  // Decode 6 more tokens starting at pos0=18 (reads retained raw keys 16..17 to close block 4, then closes block 5).
   ab.idx = d_seq_b.p + (size_t)kChunkR * kWidth;
   ab.pos0 = kChunkR; ab.R = kTailR;
   LaunchQsaDenseIdxPrep(ab, IdxHeads, IdxDim);
