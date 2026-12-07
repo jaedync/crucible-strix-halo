@@ -114,6 +114,7 @@ const BETWEEN_TAGS: [&str; 8] = [
 ];
 
 const BODY_CLOSE_TAGS: [&str; 2] = [END_MESSAGE, EOS_TOKEN];
+const BODY_CLOSE_MAX_LEN: usize = if END_MESSAGE.len() > EOS_TOKEN.len() { END_MESSAGE.len() } else { EOS_TOKEN.len() };
 
 /// Look up an Inkling 2 special token's vocabulary ID.
 pub fn special_token_id(token: &str) -> Option<u32> {
@@ -121,12 +122,18 @@ pub fn special_token_id(token: &str) -> Option<u32> {
 }
 
 /// Map `RenderOptions` thinking switch and effort string to the validated float value expected by
-/// Inkling 2's `chat_template.jinja` (`[0.0, 0.99]`).
+/// Inkling 2's `chat_template.jinja` (`[0.0, 0.99]`). Always validates the supplied effort string even when
+/// `enable_thinking` is false.
 pub fn map_reasoning_effort(enable_thinking: bool, effort_word: Option<&str>, reasoning_effort: &str) -> Result<Value> {
+    let parsed = parse_effort_str(effort_word.unwrap_or(reasoning_effort))?;
     if !enable_thinking {
         return Ok(Value::Float(0.0));
     }
-    let raw = effort_word.unwrap_or(reasoning_effort).trim();
+    Ok(parsed)
+}
+
+fn parse_effort_str(raw: &str) -> Result<Value> {
+    let raw = raw.trim();
     if raw.is_empty() {
         return Ok(Value::Float(DEFAULT_REASONING_EFFORT));
     }
@@ -148,6 +155,13 @@ pub fn canonicalize_reasoning_effort(value: &Value) -> Result<Value> {
         Value::Null => Ok(Value::Float(DEFAULT_REASONING_EFFORT)),
         Value::Float(f) => validate_effort_float(*f),
         Value::Int(i) => validate_effort_float(*i as f64),
+        Value::Big(s) => {
+            if s == "0" {
+                Ok(Value::Float(0.0))
+            } else {
+                Err(Error::Value("reasoning_effort must be in [0.0, 0.99]".into()))
+            }
+        }
         Value::Str(s) => map_reasoning_effort(true, Some(s), ""),
         other => Err(Error::Value(format!("reasoning_effort must be a string or number, got {}", other.type_name()))),
     }
@@ -196,14 +210,21 @@ fn canonicalize_tool_call(tc: &Value) -> Result<Value> {
         return Ok(tc.clone());
     };
     let parsed_args = match raw_args {
-        Value::Null | Value::Dict(_) => return Ok(tc.clone()),
+        Value::Null => return Ok(tc.clone()),
+        Value::Dict(_) => {
+            check_finite_json(raw_args).map_err(Error::Value)?;
+            return Ok(tc.clone());
+        }
         Value::Str(s) => {
             let trimmed = pystr::strip(s);
             if trimmed.is_empty() {
                 Value::Dict(Dict::new())
             } else {
-                match pyjson::loads(trimmed) {
-                    Ok(Value::Dict(d)) => Value::Dict(d),
+                match pyjson::loads_with(trimmed, strict_json_options()) {
+                    Ok(v @ Value::Dict(_)) => {
+                        check_finite_json(&v).map_err(Error::Value)?;
+                        v
+                    }
                     Ok(_) => return Err(Error::Value("tool call arguments must be an object".into())),
                     Err(e) => return Err(Error::Value(format!("tool call arguments must be valid JSON: {e}"))),
                 }
@@ -257,8 +278,9 @@ enum ParserState {
 pub struct Inkling2StreamParser {
     state: ParserState,
     eos_seen: bool,
-    finished: bool,
+    finish_reason: Option<String>,
     buf: String,
+    tool_scan_from: usize,
     reasoning_content: String,
     content: String,
     tool_calls: Vec<Value>,
@@ -276,8 +298,9 @@ impl Inkling2StreamParser {
         Inkling2StreamParser {
             state: ParserState::Between,
             eos_seen: false,
-            finished: false,
+            finish_reason: None,
             buf: String::new(),
+            tool_scan_from: 0,
             reasoning_content: String::new(),
             content: String::new(),
             tool_calls: Vec::new(),
@@ -312,13 +335,13 @@ impl Inkling2StreamParser {
     }
 
     /// Finalize the stream at generation end, flushing any buffered text and computing the OpenAI `finish_reason`.
-    /// Idempotent: subsequent calls return the same final state with empty `tail_*` fields.
+    /// Idempotent: subsequent calls return the same cached `finish_reason` and final state with empty `tail_*` fields.
     pub fn finish(&mut self, upstream_reason: &str) -> Inkling2Finished {
         let mut tail_reasoning = String::new();
         let mut tail_content = String::new();
-        if !self.finished {
-            self.finished = true;
+        if self.finish_reason.is_none() {
             let remaining = std::mem::take(&mut self.buf);
+            self.tool_scan_from = 0;
             if !remaining.is_empty() {
                 match self.state {
                     ParserState::Thinking => {
@@ -338,15 +361,18 @@ impl Inkling2StreamParser {
                 self.malformed.push("unterminated <|content_invoke_tool_json|> block".into());
             }
             self.state = ParserState::Stopped;
-        }
 
-        let finish_reason = if !self.tool_calls.is_empty() {
-            "tool_calls".to_string()
-        } else if self.eos_seen {
-            "stop".to_string()
-        } else {
-            upstream_reason.to_string()
-        };
+            let reason = if !self.eos_seen && upstream_reason == "length" && !self.malformed.is_empty() {
+                "length".to_string()
+            } else if !self.tool_calls.is_empty() {
+                "tool_calls".to_string()
+            } else if self.eos_seen {
+                "stop".to_string()
+            } else {
+                upstream_reason.to_string()
+            };
+            self.finish_reason = Some(reason);
+        }
 
         Inkling2Finished {
             reasoning_content: self.reasoning_content.clone(),
@@ -356,7 +382,7 @@ impl Inkling2StreamParser {
             tail_content,
             tail_tool_calls: Vec::new(),
             malformed: self.malformed.clone(),
-            finish_reason,
+            finish_reason: self.finish_reason.clone().expect("resolved above"),
         }
     }
 
@@ -389,7 +415,7 @@ impl Inkling2StreamParser {
         }
         if let Some((tag, next_state)) = match_content_open(&self.buf) {
             self.buf.drain(..tag.len());
-            self.state = next_state;
+            self.enter_state(next_state);
             return true;
         }
         if self.buf.starts_with(MESSAGE_MODEL) {
@@ -422,7 +448,7 @@ impl Inkling2StreamParser {
         let after = &rest[lt_idx..];
         if let Some((tag, next_state)) = match_content_open(after) {
             self.buf.drain(..header_len + lt_idx + tag.len());
-            self.state = next_state;
+            self.enter_state(next_state);
             return true;
         }
         if lt_idx == 0 && after.starts_with(EOS_TOKEN) {
@@ -472,11 +498,19 @@ impl Inkling2StreamParser {
     }
 
     fn step_tool_json(&mut self, delta: &mut Inkling2Delta) -> bool {
-        let Some((pos, tag)) = find_earliest(&self.buf, &BODY_CLOSE_TAGS) else {
+        let scan_start = self.tool_scan_from.min(self.buf.len());
+        let Some((rel_pos, tag)) = find_earliest(&self.buf[scan_start..], &BODY_CLOSE_TAGS) else {
+            let mut next = self.buf.len().saturating_sub(BODY_CLOSE_MAX_LEN - 1);
+            while next > 0 && !self.buf.is_char_boundary(next) {
+                next -= 1;
+            }
+            self.tool_scan_from = next;
             return false;
         };
+        let pos = scan_start + rel_pos;
         let payload = self.buf[..pos].to_string();
         self.buf.drain(..pos + tag.len());
+        self.tool_scan_from = 0;
         match parse_tool_call_payload(&payload) {
             Ok((name, arguments)) => self.record_tool_call(delta, name, arguments),
             Err(reason) => self.malformed.push(reason),
@@ -489,8 +523,16 @@ impl Inkling2StreamParser {
         true
     }
 
+    fn enter_state(&mut self, next_state: ParserState) {
+        if next_state == ParserState::ToolJson {
+            self.tool_scan_from = 0;
+        }
+        self.state = next_state;
+    }
+
     fn stop_on_eos(&mut self) {
         self.buf.clear();
+        self.tool_scan_from = 0;
         self.eos_seen = true;
         self.state = ParserState::Stopped;
     }
@@ -552,9 +594,33 @@ fn find_earliest<'a>(text: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
     tags.iter().filter_map(|&tag| text.find(tag).map(|pos| (pos, tag))).min_by_key(|&(pos, _)| pos)
 }
 
+fn strict_json_options() -> LoadOptions {
+    LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false }
+}
+
+fn check_finite_json(value: &Value) -> std::result::Result<(), String> {
+    match value {
+        Value::Float(f) if !f.is_finite() => Err("non-finite float is not valid JSON".into()),
+        Value::List(items) => {
+            for item in items {
+                check_finite_json(item)?;
+            }
+            Ok(())
+        }
+        Value::Dict(map) => {
+            for item in map.values() {
+                check_finite_json(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse_tool_call_payload(payload: &str) -> std::result::Result<(String, String), String> {
-    let opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
-    let parsed = pyjson::loads_with(payload, opts).map_err(|e| format!("invalid tool call JSON: {e}"))?;
+    let parsed =
+        pyjson::loads_with(payload, strict_json_options()).map_err(|e| format!("invalid tool call JSON: {e}"))?;
+    check_finite_json(&parsed)?;
     let Some(obj) = parsed.as_dict() else {
         return Err(format!("tool call JSON must be an object, got {}", parsed.type_name()));
     };

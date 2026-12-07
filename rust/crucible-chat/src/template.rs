@@ -7,9 +7,9 @@ use crate::pyjson::{self, DumpOptions};
 use crate::pystr;
 use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
 use crate::surrogates;
-use crate::value::{Dict, Value};
+use crate::value::{py_cmp_num, Dict, Value};
 use crate::{Error, Result};
-use minijinja::value::{Kwargs, Value as JValue, ValueKind};
+use minijinja::value::{Kwargs, Rest, Value as JValue, ValueKind};
 use minijinja::{Environment, ErrorKind};
 use regex::Regex;
 use std::path::Path;
@@ -181,54 +181,186 @@ fn environment() -> Environment<'static> {
     env.add_function("raise_exception", |message: JValue| -> std::result::Result<JValue, minijinja::Error> {
         Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("{RAISE_MARKER}{}", py_text(&message)?)))
     });
-    env.add_filter("tojson", |value: JValue, kwargs: Kwargs| -> std::result::Result<String, minijinja::Error> {
-        let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
-        let indent: Option<i64> = kwargs.get("indent")?;
-        let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
-        let separators: Option<JValue> = kwargs.get("separators")?;
-        kwargs.assert_all_used()?;
-        let mut options = DumpOptions::python(ensure_ascii.unwrap_or(false));
-        if let Some(n) = indent {
-            options.indent = Some(" ".repeat(usize::try_from(n).unwrap_or(0)));
-            options.item_separator = ",".into();
-        }
-        if let Some(seps) = separators {
-            let (item_sep, key_sep) = parse_json_separators(&seps)?;
-            options.item_separator = item_sep;
-            options.key_separator = key_sep;
-        }
-        options.sort_keys = sort_keys.unwrap_or(false);
-        pyjson::dumps_with(&from_jinja(&value)?, &options)
-            .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
-    });
-    env.add_filter("dictsort", |value: JValue, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
-        let case_sensitive: bool = kwargs.get::<Option<bool>>("case_sensitive")?.unwrap_or(false);
-        let by: String = kwargs.get::<Option<String>>("by")?.unwrap_or_else(|| "key".to_string());
-        let reverse: bool = kwargs.get::<Option<bool>>("reverse")?.unwrap_or(false);
-        kwargs.assert_all_used()?;
-        dictsort_filter(&value, case_sensitive, &by, reverse)
-    });
-    env.add_filter("float", |value: JValue, default: Option<f64>| -> std::result::Result<JValue, minijinja::Error> {
-        let fallback = default.unwrap_or(0.0);
-        let num = match value.kind() {
-            ValueKind::Bool => {
-                if value.is_true() {
-                    1.0
-                } else {
-                    0.0
-                }
+    env.add_filter(
+        "tojson",
+        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<String, minijinja::Error> {
+            if args.len() > 1 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::TooManyArguments,
+                    "tojson takes at most 1 positional argument",
+                ));
             }
-            ValueKind::Number => f64::try_from(value).unwrap_or(fallback),
-            ValueKind::String => value.as_str().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(fallback),
-            _ => fallback,
-        };
-        Ok(JValue::from(num))
-    });
+            let kw_ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
+            let indent: Option<i64> = kwargs.get("indent")?;
+            let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+            let separators: Option<JValue> = kwargs.get("separators")?;
+            kwargs.assert_all_used()?;
+            let ensure_ascii = if let Some(pos) = args.first() {
+                if kw_ensure_ascii.is_some() {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson got multiple values for argument 'ensure_ascii'",
+                    ));
+                }
+                pos.is_true()
+            } else {
+                kw_ensure_ascii.unwrap_or(false)
+            };
+            let mut options = DumpOptions::python(ensure_ascii);
+            if let Some(n) = indent {
+                options.indent = Some(" ".repeat(usize::try_from(n).unwrap_or(0)));
+                options.item_separator = ",".into();
+            }
+            if let Some(seps) = separators {
+                let (item_sep, key_sep) = parse_json_separators(&seps)?;
+                options.item_separator = item_sep;
+                options.key_separator = key_sep;
+            }
+            options.sort_keys = sort_keys.unwrap_or(false);
+            pyjson::dumps_with(&from_jinja(&value)?, &options)
+                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
+        },
+    );
+    env.add_filter(
+        "dictsort",
+        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+            if args.len() > 3 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::TooManyArguments,
+                    "dictsort takes at most 3 positional arguments",
+                ));
+            }
+            let kw_case_sensitive: Option<bool> = kwargs.get("case_sensitive")?;
+            let kw_by: Option<String> = kwargs.get("by")?;
+            let kw_reverse: Option<bool> = kwargs.get("reverse")?;
+            kwargs.assert_all_used()?;
+
+            let case_sensitive = match (args.first(), kw_case_sensitive) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "dictsort got multiple values for argument 'case_sensitive'",
+                    ));
+                }
+                (Some(v), None) => v.is_true(),
+                (None, Some(b)) => b,
+                (None, None) => false,
+            };
+            let by = match (args.get(1), kw_by) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "dictsort got multiple values for argument 'by'",
+                    ));
+                }
+                (Some(v), None) => v.as_str().map(str::to_string).ok_or_else(|| {
+                    minijinja::Error::new(ErrorKind::InvalidOperation, "dictsort 'by' must be a string")
+                })?,
+                (None, Some(s)) => s,
+                (None, None) => "key".to_string(),
+            };
+            let reverse = match (args.get(2), kw_reverse) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "dictsort got multiple values for argument 'reverse'",
+                    ));
+                }
+                (Some(v), None) => v.is_true(),
+                (None, Some(b)) => b,
+                (None, None) => false,
+            };
+            dictsort_filter(&value, case_sensitive, &by, reverse)
+        },
+    );
+    env.add_filter(
+        "float",
+        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+            if args.len() > 1 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::TooManyArguments,
+                    "float takes at most 1 positional argument",
+                ));
+            }
+            let kw_default: Option<JValue> = kwargs.get("default")?;
+            kwargs.assert_all_used()?;
+            let default_val = match (args.first(), kw_default) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "float got multiple values for argument 'default'",
+                    ));
+                }
+                (Some(v), None) => jvalue_to_f64(v)?,
+                (None, Some(v)) => jvalue_to_f64(&v)?,
+                (None, None) => 0.0,
+            };
+            let num = match value.kind() {
+                ValueKind::Bool => {
+                    if value.is_true() {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                ValueKind::Number => f64::try_from(value).unwrap_or(default_val),
+                ValueKind::String => value.as_str().and_then(parse_python_float).unwrap_or(default_val),
+                _ => default_val,
+            };
+            Ok(JValue::from(num))
+        },
+    );
     env.add_filter("trim", |value: JValue, chars: Option<String>| -> std::result::Result<String, minijinja::Error> {
         Ok(strip_chars(&py_text(&value)?, chars.as_deref()).to_string())
     });
     env.add_filter("string", |value: JValue| -> std::result::Result<String, minijinja::Error> { py_text(&value) });
     env
+}
+
+fn jvalue_to_f64(v: &JValue) -> std::result::Result<f64, minijinja::Error> {
+    match v.kind() {
+        ValueKind::Bool => Ok(if v.is_true() { 1.0 } else { 0.0 }),
+        ValueKind::Number => f64::try_from(v.clone()),
+        _ => Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("cannot convert {} to f64", v.kind()))),
+    }
+}
+
+/// Parse a Python `float(s)` string, including Python 3.6+ digit underscores (`1_000.5`) and `inf`/`nan`.
+fn parse_python_float(raw: &str) -> Option<f64> {
+    let s = pystr::strip(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
+    if matches!(unsigned, "inf" | "infinity" | "nan") {
+        return lower.parse::<f64>().ok();
+    }
+    if !s.contains('_') {
+        return s.parse::<f64>().ok();
+    }
+    let cleaned = strip_python_float_underscores(s)?;
+    cleaned.parse::<f64>().ok()
+}
+
+fn strip_python_float_underscores(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii() {
+            return None;
+        }
+        if b == b'_' {
+            let prev = i.checked_sub(1).and_then(|j| bytes.get(j).copied())?;
+            let next = bytes.get(i + 1).copied()?;
+            if !prev.is_ascii_digit() || !next.is_ascii_digit() {
+                return None;
+            }
+        } else {
+            out.push(b as char);
+        }
+    }
+    Some(out)
 }
 
 fn parse_json_separators(seps: &JValue) -> std::result::Result<(String, String), minijinja::Error> {
@@ -270,39 +402,79 @@ fn dictsort_filter(
             ));
         }
     };
-    enum SortKey {
-        Text(String),
-        Num(f64),
-    }
-
-    let mut entries: Vec<(JValue, JValue, SortKey)> = Vec::new();
+    let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
     for k in value.try_iter()? {
         let v = value.get_item(&k)?;
-        let target = if by_key { &k } else { &v };
-        let sort_key = if target.kind() == ValueKind::Number {
-            SortKey::Num(f64::try_from(target.clone()).unwrap_or(0.0))
-        } else if target.kind() == ValueKind::Bool {
-            SortKey::Num(if target.is_true() { 1.0 } else { 0.0 })
-        } else {
-            let text = py_text(target)?;
-            SortKey::Text(if case_sensitive { text } else { text.to_lowercase() })
-        };
-        entries.push((k, v, sort_key));
+        let sort_val = from_jinja(if by_key { &k } else { &v })?;
+        entries.push((k, v, sort_val));
     }
-    entries.sort_by(|a, b| {
-        let ord = match (&a.2, &b.2) {
-            (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(y),
-            (SortKey::Text(x), SortKey::Text(y)) => surrogates::py_cmp(x, y),
-            (SortKey::Num(_), SortKey::Text(_)) => std::cmp::Ordering::Less,
-            (SortKey::Text(_), SortKey::Num(_)) => std::cmp::Ordering::Greater,
-        };
-        if reverse {
-            ord.reverse()
-        } else {
-            ord
+    let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+    Ok(JValue::from(sorted.into_iter().map(|(k, v, _)| JValue::from(vec![k, v])).collect::<Vec<_>>()))
+}
+
+fn py_cmp_value(
+    a: &Value,
+    b: &Value,
+    case_sensitive: bool,
+) -> std::result::Result<std::cmp::Ordering, minijinja::Error> {
+    use std::cmp::Ordering;
+    let is_num = |v: &Value| matches!(v, Value::Bool(_) | Value::Int(_) | Value::Big(_) | Value::Float(_));
+    if is_num(a) && is_num(b) {
+        return Ok(py_cmp_num(a, b).unwrap_or(Ordering::Equal));
+    }
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => {
+            if case_sensitive {
+                Ok(surrogates::py_cmp(x, y))
+            } else {
+                Ok(surrogates::py_cmp(&x.to_lowercase(), &y.to_lowercase()))
+            }
         }
-    });
-    Ok(JValue::from(entries.into_iter().map(|(k, v, _)| JValue::from(vec![k, v])).collect::<Vec<_>>()))
+        (Value::List(xs), Value::List(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                // Jinja2 do_dictsort only lowercases top-level str values, not nested list elements.
+                let ord = py_cmp_value(x, y, true)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(xs.len().cmp(&ys.len()))
+        }
+        _ => Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("'<' not supported between instances of '{}' and '{}'", a.type_name(), b.type_name()),
+        )),
+    }
+}
+
+fn stable_merge_sort(
+    mut entries: Vec<(JValue, JValue, Value)>,
+    case_sensitive: bool,
+    reverse: bool,
+) -> std::result::Result<Vec<(JValue, JValue, Value)>, minijinja::Error> {
+    use std::cmp::Ordering;
+    let len = entries.len();
+    if len <= 1 {
+        return Ok(entries);
+    }
+    let right_half = entries.split_off(len / 2);
+    let left = stable_merge_sort(entries, case_sensitive, reverse)?;
+    let right = stable_merge_sort(right_half, case_sensitive, reverse)?;
+    let mut out = Vec::with_capacity(len);
+    let mut li = left.into_iter().peekable();
+    let mut ri = right.into_iter().peekable();
+    while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
+        let ord = py_cmp_value(&l.2, &r.2, case_sensitive)?;
+        let take_left = if reverse { ord != Ordering::Less } else { ord != Ordering::Greater };
+        if take_left {
+            out.push(li.next().expect("peeked"));
+        } else {
+            out.push(ri.next().expect("peeked"));
+        }
+    }
+    out.extend(li);
+    out.extend(ri);
+    Ok(out)
 }
 
 /// The render options of ChatTemplate.render.

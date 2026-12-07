@@ -1,4 +1,8 @@
 //! TDD, upstream Jinja2 parity, and streaming chunk-split property tests for Inkling 2 Mini (inkling2_loop).
+//!
+//! Fixture provenance: `tests/fixtures/inkling2_chat_template.jinja` is `chat_template.jinja` from
+//! `thinkingmachines/Inkling-2-Mini` (revision `fcd43a4241eb71e9f56f5f4d4bb125438cc613d9`, Apache-2.0,
+//! Thinking Machines Lab, Inc.).
 use crucible_chat::inkling2::{
     self, Inkling2StreamParser, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT,
     CONTENT_THINKING, CONTENT_TOOL_ERROR, END_MESSAGE, EOS_TOKEN, EOS_TOKEN_ID, IMAGE_PLACEHOLDER,
@@ -537,6 +541,179 @@ fn canonicalize_reasoning_effort_handles_json_types() {
     assert!(matches!(inkling2::canonicalize_reasoning_effort(&Value::Bool(true)), Err(Error::Value(_))));
     assert!(matches!(inkling2::canonicalize_reasoning_effort(&Value::Float(f64::NAN)), Err(Error::Value(_))));
     assert!(matches!(inkling2::canonicalize_reasoning_effort(&Value::Float(1.0)), Err(Error::Value(_))));
+    // L1: Value::Big must report the range error (or 0.0 for "0"), never "got int".
+    assert_eq!(pyjson::dumps(&inkling2::canonicalize_reasoning_effort(&Value::Big("0".into())).unwrap()), "0.0");
+    let big_err = inkling2::canonicalize_reasoning_effort(&Value::Big("100000000000000000000".into())).unwrap_err();
+    assert_eq!(big_err, Error::Value("reasoning_effort must be in [0.0, 0.99]".into()));
+    // L1: bogus effort strings are rejected even when enable_thinking == false.
+    assert!(matches!(inkling2::map_reasoning_effort(false, Some("bogus"), "high"), Err(Error::Value(_))));
+    assert!(matches!(inkling2::map_reasoning_effort(false, Some("1.5"), "high"), Err(Error::Value(_))));
+}
+
+#[test]
+fn review_r1_h1_tool_json_scales_linearly_on_large_payload() {
+    // 160 KB valid tool-call payload fed in 4-byte chunks must stay linear and match single-chunk parsing.
+    let big_val = "abcd".repeat(40_000);
+    let full = format!(
+        r#"<|message_model|>write_file<|content_invoke_tool_json|>{{"name":"write_file","args":{{"body":"{big_val}"}}}}<|end_message|><|content_model_end_sampling|>"#
+    );
+    let mut parser = Inkling2StreamParser::new();
+    let start = std::time::Instant::now();
+    for chunk in full.as_bytes().chunks(4) {
+        let s = std::str::from_utf8(chunk).unwrap();
+        let _ = parser.feed(s);
+    }
+    let finished = parser.finish("stop");
+    let elapsed = start.elapsed();
+    assert!(finished.malformed.is_empty());
+    assert_eq!(finished.tool_calls.len(), 1);
+    assert_eq!(finished.finish_reason, "tool_calls");
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "ToolJson 160 KB in 4-byte chunks took {:?} (expected linear O(N) time)",
+        elapsed
+    );
+
+    // Also verify unclosed 128 KB ToolJson payload with multi-byte UTF-8 remains fast and invariant.
+    let unclosed = format!("<|content_invoke_tool_json|>{}", "éa".repeat(45_000));
+    let mut p2 = Inkling2StreamParser::new();
+    let t2 = std::time::Instant::now();
+    let mut idx = 0;
+    while idx < unclosed.len() {
+        let mut next = (idx + 5).min(unclosed.len());
+        while next < unclosed.len() && !unclosed.is_char_boundary(next) {
+            next += 1;
+        }
+        let _ = p2.feed(&unclosed[idx..next]);
+        idx = next;
+    }
+    let f2 = p2.finish("length");
+    assert_eq!(f2.malformed.len(), 1);
+    assert_eq!(f2.finish_reason, "length");
+    assert!(t2.elapsed() < std::time::Duration::from_millis(500), "unclosed ToolJson took {:?}", t2.elapsed());
+}
+
+#[test]
+fn review_r1_h2_dictsort_float_and_tojson_match_python_jinja2() {
+    let render = |src: &str, msg: &str| {
+        let t = ChatTemplate::from_source_for_family(src, "other", Dict::new()).unwrap();
+        t.render(&[json_val(msg)], &RenderOptions::default())
+    };
+
+    // Repro 1: positional dictsort(true)
+    assert_eq!(
+        render(
+            "{% for k, v in messages[0].d | dictsort(true) %}{{ k }}={{ v }};{% endfor %}",
+            r#"{"d": {"b": 1, "A": 2, "a": 3}}"#
+        )
+        .unwrap(),
+        "A=2;a=3;b=1;"
+    );
+    // Repro 2: positional dictsort(false, 'value')
+    assert_eq!(
+        render(
+            "{% for k, v in messages[0].d | dictsort(false, 'value') %}{{ k }}={{ v }};{% endfor %}",
+            r#"{"d": {"a": 10, "b": 2, "c": 5}}"#
+        )
+        .unwrap(),
+        "b=2;c=5;a=10;"
+    );
+    // Repro 3: float(default=1.5) keyword arg
+    assert_eq!(render("{{ 'abc' | float(default=1.5) }}", "{}").unwrap(), "1.5");
+    // Repro 4: dictsort(by='value') preserves exact >2^53 integer order
+    assert_eq!(
+        render(
+            "{% for k, v in messages[0].d | dictsort(by='value') %}{{ k }}={{ v }};{% endfor %}",
+            r#"{"d": {"hi": 9007199254740993, "lo": 9007199254740992}}"#
+        )
+        .unwrap(),
+        "lo=9007199254740992;hi=9007199254740993;"
+    );
+    // Repro 5: dictsort(by='value') compares lists element-by-element
+    assert_eq!(
+        render(
+            "{% for k, v in messages[0].d | dictsort(by='value') %}{{ k }}={{ v }};{% endfor %}",
+            r#"{"d": {"ten": [10], "two": [2]}}"#
+        )
+        .unwrap(),
+        "two=[2];ten=[10];"
+    );
+    // Repro 6: dictsort(by='value') errors on incomparable mixed types and None
+    assert!(render(
+        "{% for k, v in messages[0].d | dictsort(by='value') %}{{ k }}={{ v }};{% endfor %}",
+        r#"{"d": {"a": 1, "b": "x"}}"#
+    )
+    .is_err());
+    assert!(render(
+        "{% for k, v in messages[0].d | dictsort(by='value') %}{{ k }}={{ v }};{% endfor %}",
+        r#"{"d": {"a": null, "b": "x"}}"#
+    )
+    .is_err());
+    // Repro 7: Python underscore float literal
+    assert_eq!(render("{{ '1_000.5' | float }}", "{}").unwrap(), "1000.5");
+    assert_eq!(render("{{ '1__0' | float(default=2.5) }}", "{}").unwrap(), "2.5");
+    assert_eq!(render("{{ '1_.5' | float(default=2.5) }}", "{}").unwrap(), "2.5");
+    // Mixed positional + keyword arguments and duplicate-argument rejection
+    assert_eq!(
+        render(
+            "{% for k, v in messages[0].d | dictsort(true, reverse=true) %}{{ k }}={{ v }};{% endfor %}",
+            r#"{"d": {"b": 1, "A": 2, "a": 3}}"#
+        )
+        .unwrap(),
+        "b=1;a=3;A=2;"
+    );
+    assert!(render("{{ messages[0].d | dictsort(true, case_sensitive=false) }}", r#"{"d": {"a": 1}}"#).is_err());
+    assert!(render("{{ 'x' | float(1.0, default=2.0) }}", "{}").is_err());
+    // L2: positional tojson(true) and mixed positional + keyword
+    assert_eq!(render(r#"{{ messages[0].s | tojson(true) }}"#, r#"{"s": "é"}"#).unwrap(), r#""\u00e9""#);
+    assert_eq!(
+        render(r#"{{ messages[0].d | tojson(true, sort_keys=true) }}"#, r#"{"d": {"b": "é", "a": 1}}"#).unwrap(),
+        r#"{"a": 1, "b": "\u00e9"}"#
+    );
+    assert!(render(r#"{{ messages[0].s | tojson(true, ensure_ascii=false) }}"#, r#"{"s": "é"}"#).is_err());
+}
+
+#[test]
+fn review_r1_m1_finish_preserves_length_on_truncated_tool_and_caches_reason() {
+    // Repro 1: valid call followed by truncated call at max_tokens -> finish_reason == "length"
+    let mut p = Inkling2StreamParser::new();
+    let _ = p.feed(
+        r#"<|message_model|>f1<|content_invoke_tool_json|>{"name":"f1","args":{}}<|end_message|><|message_model|>f2<|content_invoke_tool_json|>{"name":"f2","args":{"x":"#,
+    );
+    let r1 = p.finish("length");
+    assert_eq!(r1.tool_calls.len(), 1);
+    assert_eq!(r1.malformed.len(), 1);
+    assert_eq!(r1.finish_reason, "length");
+
+    // Repro 2: repeat finish() with different upstream_reason stays idempotent
+    let mut p2 = Inkling2StreamParser::new();
+    let _ = p2.feed("<|content_text|>hi");
+    let first = p2.finish("length");
+    let second = p2.finish("stop");
+    assert_eq!(first.finish_reason, "length");
+    assert_eq!(second.finish_reason, "length");
+}
+
+#[test]
+fn review_r1_m2_rejects_non_finite_and_duplicate_keys_in_tool_arguments() {
+    let t = inkling2_template();
+    let opts = RenderOptions { enable_thinking: true, reasoning_effort: "high".into(), ..Default::default() };
+    for bad in [r#"{"a": NaN}"#, r#"{"a": Infinity}"#, r#"{"a": 1e999}"#, r#"{"a": 1, "a": 2}"#] {
+        let msgs = json_list(&format!(
+            r#"[{{"role": "assistant", "content": "", "tool_calls": [{{"id": "c1", "type": "function", "function": {{"name": "f", "arguments": {}}}}}]}}]"#,
+            pyjson::dumps(&Value::str(bad))
+        ));
+        assert!(matches!(t.render(&msgs, &opts), Err(Error::Value(_))), "expected ValueError for {bad}");
+    }
+
+    // Overflowing float in ignored top-level key of streamed tool JSON is also rejected.
+    let mut p = Inkling2StreamParser::new();
+    let _ = p.feed(
+        r#"<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{},"extra":1e999}<|end_message|><|content_model_end_sampling|>"#,
+    );
+    let done = p.finish("stop");
+    assert!(done.tool_calls.is_empty());
+    assert_eq!(done.malformed.len(), 1);
 }
 
 #[test]
