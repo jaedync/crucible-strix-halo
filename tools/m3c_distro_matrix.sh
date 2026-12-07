@@ -153,13 +153,13 @@ grep -q "200 OK" <<< "$MODELS" || { echo "FAIL [$LABEL]: /v1/models not 200: $MO
 grep -q "\"crucible\"" <<< "$MODELS" || { echo "FAIL [$LABEL]: /v1/models missing crucible: $MODELS" >&2; exit 1; }
 
 # 7. POST /v1/chat/completions (non-stream)
-NS_BODY='\''{"model":"crucible","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0,"spec":0,"enable_thinking":false,"stream":false}'\''
+NS_BODY='\''{"model":"crucible","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0,"spec":0,"reasoning_effort":"none","stream":false}'\''
 NS_RESP="$(http_call POST /v1/chat/completions "$NS_BODY")"
 grep -q "200 OK" <<< "$NS_RESP" || { echo "FAIL [$LABEL]: non-stream chat not 200: $NS_RESP" >&2; exit 1; }
 grep -qE "\"content\": ?\"ok\"" <<< "$NS_RESP" || { echo "FAIL [$LABEL]: non-stream chat unexpected body: $NS_RESP" >&2; exit 1; }
 
 # 8. POST /v1/chat/completions (SSE stream)
-SSE_BODY='\''{"model":"crucible","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0,"spec":0,"enable_thinking":false,"stream":true}'\''
+SSE_BODY='\''{"model":"crucible","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0,"spec":0,"reasoning_effort":"none","stream":true}'\''
 SSE_RESP="$(http_call POST /v1/chat/completions "$SSE_BODY")"
 grep -q "200 OK" <<< "$SSE_RESP" || { echo "FAIL [$LABEL]: SSE chat not 200: $SSE_RESP" >&2; exit 1; }
 grep -qE "\"content\": ?\"o\"" <<< "$SSE_RESP" || { echo "FAIL [$LABEL]: SSE missing first delta \"o\": $SSE_RESP" >&2; exit 1; }
