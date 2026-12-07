@@ -57,6 +57,8 @@ FLUSH_SECONDS = 85               # the longest save of conversation states at a 
 KEEP_OUT = frozenset({".git", "build", "__pycache__"})   # top-level names that never move to the new tree
 CACHE_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})   # made by tools; never yours
 GENERATED_PATHS = ("ref/fixtures/",   # made by ref/make_fixtures.py, listed in .gitignore, made again on demand; never yours
+                   "rust/target/",    # Cargo release/dev build directory; made again on demand
+                   "rust/target-asan/",   # Cargo ASan/UBSan build directory; made again on demand
                    "/tools/rival/q2/tokenizer.json")   # a staged copy of a public tokenizer file (private tree only, not exported)
 PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]*\])?==[A-Za-z0-9._+!-]+$")
 WORK_PREFIX = ".{name}-update-"

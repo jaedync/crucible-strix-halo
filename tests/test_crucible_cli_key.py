@@ -20,6 +20,7 @@ from crucible_cli import cli, doctor, keyfile, launch  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
 from crucible_cli.http import Http  # noqa: E402
 
+ROOT = Path(__file__).resolve().parents[1]
 KEY_TEXT = re.compile(r"crucible-[A-Za-z0-9_-]{43}")
 CANARY = "crucible-CANARYCANARYCANARYCANARYCANARYCANARY0123"
 
