@@ -27,9 +27,11 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       return 2;
     }
   Engine eng(ckpt, ctx, settings.prefill_rows);
-  // As in batch serve: a lazy compact MTP cache would fail on memory at a request, not at startup.
-  try { eng.EnsureServeMtpCaches(crucible::MtpCacheCaller::kSerialServe); }
-  catch (const std::exception& error) {
+  // As in batch serve: a lazy compact MTP cache or loop pass-bank pool would fail on memory at a request, not at startup.
+  try {
+    eng.EnsureServeMtpCaches(crucible::MtpCacheCaller::kSerialServe);
+    if (eng.LoopPassBanks() > 0) eng.EnsureServeLoopBankPool();
+  } catch (const std::exception& error) {
     std::fprintf(stderr, "serve error: %s\n", error.what());
     return 2;
   }
@@ -53,8 +55,12 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
   HIP_OK(hipDeviceSynchronize());
   // the line limit follows the context (serve_line.h); the server reads it from "line_bytes".
   crucible::ServeLineReader reader(0, crucible::ServeLineBytes(ctx));
-  const std::string loop_ready = eng.LoopRequests()
-      ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(eng.LoopMaxPasses())) : "";
+  std::string loop_ready;
+  if (eng.LoopRequests()) {
+    loop_ready = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(eng.LoopMaxPasses());
+    if (eng.LoopPassBanks() > 0) loop_ready += ",\"loop_pass_banks\":" + std::to_string(eng.LoopPassBanks());
+    if (eng.LoopContext() > 0) loop_ready += ",\"loop_ctx\":" + std::to_string(eng.LoopContext());
+  }
   std::printf("{\"event\":\"ready\",\"context\":%d,\"cache_tail\":true,\"line_bytes\":%zu,%s%s%s}\n", ctx, reader.Limit(),
               crucible::ReadyModelJson().c_str(), eng.AblateRequests() ? ",\"ablate_request\":1" : "", loop_ready.c_str());
   std::fflush(stdout);
@@ -71,6 +77,9 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       const AddonSet addons = RequestAddons(request);
       if (!eng.SupportsAddons(addons))
         throw std::runtime_error("this engine does not support the requested addons");
+      if (addons.IsLoopedRecurrent() && eng.LoopContext() > 0 &&
+          !RequestFitsContext(request.ids.size(), request.max_tokens, eng.LoopContext()))
+        throw std::runtime_error("looped prompt and max_tokens exceed the configured loop_ctx limit");
       if (!request.images.empty() && !eng.HasVision())
         throw std::runtime_error("this engine runs without the vision tower; start serve with --vision 1");
       // Bind canonical per-request runtime addons (ablate, loop_passes) on the active stream.

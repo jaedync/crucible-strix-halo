@@ -865,12 +865,206 @@ void TestCombinedLoopAndAblateDispatchAndCapabilities() {
   unsetenv("CRUCIBLE_ABLATE_MODE");
 }
 
+void TestPooledLoopPassBanksInBatchSession() {
+  struct PooledMockEngine : MockEngine {
+    crucible::EngineAddonCapabilities caps{false, true, 4, 3, 32};
+    std::map<int, AddonSet> stream_addons;
+    std::map<int, std::vector<int>> bound_banks;
+    std::vector<int> detach_calls;
+    int bind_calls = 0;
+
+    int LoopPassBanks() const { return caps.loop_pass_banks; }
+    int LoopContext() const { return caps.loop_ctx; }
+    bool SupportsAddons(const AddonSet& addons) const { return caps.Supports(addons); }
+    void SetStreamAddons(int stream, const AddonSet& addons) { stream_addons[stream] = addons; }
+    void BindSlotLoopBanks(int stream, const std::vector<int>& banks) {
+      bound_banks[stream] = banks;
+      ++bind_calls;
+    }
+    void DetachSlotLoopBanks(int stream) {
+      bound_banks[stream].clear();
+      detach_calls.push_back(stream);
+    }
+  };
+
+  PooledMockEngine engine;
+  BatchSession<PooledMockEngine> session(engine, 4);
+  std::vector<int> released_slots;
+  BatchCacheHooks hooks;
+  hooks.tail = [](const ServeRequest& req, std::span<const int> gen, int replay, BatchTailSource) {
+    return std::optional<BatchResident>{BatchResident{req.ids.size() + gen.size(), replay, false}};
+  };
+  hooks.resume = [](const ServeRequest&, BatchResident res) {
+    return BatchRestore{res.length, false, res.replay, true, true, res.guarded};
+  };
+  hooks.restore = [](const ServeRequest&) { return BatchRestore{}; };
+  hooks.release = [&](int slot, bool resumed) {
+    if (!resumed) released_slots.push_back(slot);
+  };
+  session.SetCacheHooks(hooks);
+
+  // 1. loop_ctx=32 rejects a looped request whose prompt+max_tokens exceeds 32, while allowing stock up to 64.
+  {
+    auto big_loop = ParseServeRequest(R"({"ids":[1,2,3],"max_tokens":31,"spec":0,"loop_passes":2})", 64);
+    bool refused = false;
+    try {
+      session.Open(100, big_loop, true);
+    } catch (const RecoverableOpenError& e) {
+      refused = std::string(e.what()).find("loop_ctx") != std::string::npos;
+    }
+    assert(refused);
+    assert(session.Active() == 0);
+  }
+
+  // 2. Three active T=2 requests consume all 3 banks; a 4th T=2 gets recoverable kLoopBanksBusyMessage,
+  //    while a 4th stock request succeeds immediately on the 4th slot!
+  auto r_t2_a = ParseServeRequest(R"({"ids":[1,2,3],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+  auto r_t2_b = ParseServeRequest(R"({"ids":[4,5,6],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+  auto r_t2_c = ParseServeRequest(R"({"ids":[7,8,9],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+  auto r_t2_d = ParseServeRequest(R"({"ids":[10,11,12],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+  auto r_stock = ParseServeRequest(R"({"ids":[13,14,15],"max_tokens":40,"spec":0})", 64);
+
+  session.Open(1, r_t2_a, true);
+  const int s1 = engine.selected;
+  session.Open(2, r_t2_b, true);
+  const int s2 = engine.selected;
+  session.Open(3, r_t2_c, true);
+  const int s3 = engine.selected;
+  assert(engine.bound_banks.at(s1).size() == 1);
+  assert(engine.bound_banks.at(s2).size() == 1);
+  assert(engine.bound_banks.at(s3).size() == 1);
+
+  {
+    bool busy = false;
+    try {
+      session.Open(4, r_t2_d, true);
+    } catch (const RecoverableOpenError& e) {
+      busy = std::string(e.what()) == crucible::kLoopBanksBusyMessage;
+    }
+    assert(busy);
+    assert(session.Active() == 3);
+  }
+
+  // Stock succeeds on slot 4 with 0 banks even while all 3 loop banks are active!
+  session.Open(5, r_stock, true);
+  const int s5 = engine.selected;
+  assert(session.Active() == 4);
+  assert(engine.bound_banks[s5].empty());
+  session.Close(5);
+
+  // 3. Finish request 1 (normal completion) and request 2 (Close): their banks become idle-resident.
+  session.Prefill(1);
+  session.Step({1});  // Prefill emitted token 1, Step emits token 2 (max_tokens=2) -> finishes normally!
+  assert(session.Active() == 2);
+  session.Close(2);
+
+  // 4. Same-conversation T=2 follow-up ([1,2,3] + MockEngine outputs [4,5] + new turn [6,7]) resumes slot s1 in-place!
+  const int binds_before = engine.bind_calls;
+  auto r_t2_a2 = ParseServeRequest(R"({"ids":[1,2,3,4,5,6,7],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+  session.Open(6, r_t2_a2, true);
+  assert(engine.selected == s1);
+  assert(engine.bind_calls == binds_before);
+  const auto ev_res = session.Prefill(6);
+  assert(!ev_res.empty() && ev_res[0].slot_resume);
+  session.Close(6);
+
+  // 5. Finish request 3 normally so s3 holds an idle-resident tail; then open T=4 (needs 3 banks):
+  //    must reclaim LRU victims cleanly, triggering cache_.release on s3 + DetachSlotLoopBanks!
+  session.Prefill(3);
+  session.Step({3});
+  auto r_t4 = ParseServeRequest(R"({"ids":[20,21,22],"max_tokens":2,"spec":0,"loop_passes":4})", 64);
+  session.Open(7, r_t4, true);
+  const int s7 = engine.selected;
+  assert(engine.bound_banks.at(s7).size() == 3);
+  assert(!engine.detach_calls.empty());
+  assert(!released_slots.empty());
+  session.Close(7);
+
+  // 6. C2 regression: Frontier donor slot that is also an LRU reclaim victim must NOT be passed to CopyFrontier
+  //    after ReclaimLoopVictim wipes its checkpoints and detaches its loop banks.
+  {
+    PooledMockEngine f_eng;
+    BatchSession<PooledMockEngine> f_sess(f_eng, 4);
+    int frontier_copy_calls = 0;
+    uint64_t active_cache_req = 0;
+    const ServeRequest* held_req = nullptr;
+    std::vector<int> victim_handovers;
+    std::vector<int> victim_releases;
+    BatchCacheHooks f_hooks;
+    f_hooks.request = [&](uint64_t req_id) { active_cache_req = req_id; };
+    f_hooks.hold = [&](const ServeRequest* req) { held_req = req; };
+    f_hooks.tail = [](const ServeRequest& req, std::span<const int> gen, int replay, BatchTailSource) {
+      return std::optional<BatchResident>{BatchResident{req.ids.size() + gen.size(), replay, false}};
+    };
+    f_hooks.resume = [](const ServeRequest&, BatchResident res) {
+      return BatchRestore{res.length, false, res.replay, true, true, res.guarded};
+    };
+    f_hooks.resume_host = [](const ServeRequest&, BatchResident) { return false; };
+    f_hooks.capture = [](const ServeRequest&, size_t) {};
+    f_hooks.restore = [](const ServeRequest&) { return BatchRestore{}; };
+    f_hooks.peek = [](const ServeRequest&) -> size_t { return 0; };
+    f_hooks.frontier = [](const ServeRequest&, size_t, const std::function<bool(const crucible::SlotFrontier&)>& keep) {
+      return keep({});
+    };
+    f_hooks.frontier_fits = [](const ServeRequest&, const crucible::SlotCheckpoint&) { return true; };
+    f_hooks.checkpoint_save = [](int, int) {};
+    f_hooks.checkpoint_load = [](int, int, const crucible::SlotCheckpoint&) {};
+    f_hooks.handover = [&](int slot, int, const crucible::SlotCheckpoint&) {
+      // H2 regression: victim Frontier handover during reclaim must run while opening request is held.
+      assert(held_req != nullptr);
+      assert(active_cache_req != 0);
+      victim_handovers.push_back(slot);
+    };
+    f_hooks.release = [&](int slot, bool) {
+      // H2 regression: victim tail release during reclaim must run while opening request is held.
+      assert(held_req != nullptr);
+      assert(active_cache_req != 0);
+      victim_releases.push_back(slot);
+    };
+    f_hooks.frontier_copy = [&](const ServeRequest&, int from, int, const crucible::SlotCheckpoint&) {
+      ++frontier_copy_calls;
+      assert(!f_eng.bound_banks[from].empty());  // must never copy from a reclaimed victim with detached banks!
+      return BatchRestore{4};
+    };
+    f_sess.SetCacheHooks(f_hooks);
+    f_eng.prefill_rows = 4;  // trigger non-final chunk frontier capture on a 6-token prompt
+
+    // Slot 0 runs T=2 with 6 tokens (chunk 4 captures Frontier checkpoint), then finishes (idle-resident bank 0).
+    auto f_seed = ParseServeRequest(R"({"ids":[1,2,3,4,5,6],"max_tokens":1,"spec":0,"loop_passes":2})", 64);
+    f_sess.Open(1, f_seed, true);
+    f_sess.Prefill(1);
+    f_sess.Prefill(1);
+    // Slots 1 and 2 hold the remaining 2 banks active.
+    auto f_b1 = ParseServeRequest(R"({"ids":[10,11,12],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+    auto f_b2 = ParseServeRequest(R"({"ids":[20,21,22],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+    f_sess.Open(2, f_b1, true);
+    f_sess.Open(3, f_b2, true);
+    // Slot 3 is empty; opening an unrelated T=2 request picks empty slot 3 and must reclaim idle-resident slot 0
+    // (handing over slot 0's Frontier checkpoint and releasing its tail while request 4 is held in cache hooks).
+    victim_handovers.clear();
+    victim_releases.clear();
+    auto f_peer = ParseServeRequest(R"({"ids":[90,91,92,93,94,95],"max_tokens":2,"spec":0,"loop_passes":2})", 64);
+    f_sess.Open(4, f_peer, true);
+    assert(!f_sess.Poisoned());
+    assert(f_eng.selected == 3);
+    assert(active_cache_req == 4);
+    assert(held_req == nullptr);  // RAII Unhold released after Open
+    assert(!victim_handovers.empty() && victim_handovers[0] == 0);
+    assert(!victim_releases.empty() && victim_releases[0] == 0);
+    f_sess.Close(4);
+    f_sess.Close(3);
+    f_sess.Close(2);
+    (void)frontier_copy_calls;
+  }
+}
+
 }  // namespace
 
 int main() {
   TestServeProtocolAddonParsingAndTenants();
   TestBatchSessionAddonIsolationAndBucketing();
   TestCombinedLoopAndAblateDispatchAndCapabilities();
+  TestPooledLoopPassBanksInBatchSession();
   std::printf("serve_addon_protocol_test passed\n");
   return 0;
 }

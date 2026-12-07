@@ -66,6 +66,7 @@
 #include "layers/ablation_device.h"
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
+#include "runtime/loop_pass_pool.h"
 #include "layers/prefill_moe.h"
 #if defined(QWEN4_MODEL_TARGET)
 // The extended ablation write (abl_attn_in, abl_routed, abl_shexp): every Qwen4 build. The modular build gets the
@@ -262,10 +263,10 @@ class Engine {
       std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_), SequenceState::FixedBytes());
     if (loop_loaded_)
-      std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   LoopExtraGdn(), LoopExtraQsa(),
-                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()),
-                   SequenceState::FixedBytesWithExtra(LoopExtraGdn()));
+      std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
+                   SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
+                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa()),
+                   SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
     if (!warmup || std::string(warmup) != "0") WarmUp();
@@ -624,7 +625,8 @@ class Engine {
     SettlePleSide();
     const int pos0 = (int)sequence_->hist.size();
     const int row_limit = R > kMaxRows ? SpanRows() : kMaxRows;
-    if (!ContextRowsFit(pos0, R, sequence_->capacity, row_limit) || !VerifyScratchFits(R)) {
+    const int cap = sequence_->EffectiveCapacity(ActivePassLoop());
+    if (!ContextRowsFit(pos0, R, cap, row_limit) || !VerifyScratchFits(R)) {
       std::fprintf(stderr, "context full or invalid forward row count\n");
       std::exit(1);
     }
@@ -1210,8 +1212,9 @@ class Engine {
   }
 
   void AddSequence(int capacity = 0) {
-    auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_,
-                                                 loop_extra_layers_);
+    static const std::vector<std::pair<int, bool>> kNoExtra;
+    const auto& extra = loop_pool_banks_ > 0 ? kNoExtra : loop_extra_layers_;
+    auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_, extra);
     state->rope_mode = rope_.start;
     const auto spans = state->Spans();
     buffers_.insert(buffers_.end(), spans.begin(), spans.end());
@@ -1564,8 +1567,58 @@ class Engine {
   // CRUCIBLE_LOOP_ADAPTER (mode=request): each request chooses 0 (stock), 1 (coda-only), or 2..T (looped).
   bool LoopRequests() const { return loop_request_; }
   int LoopMaxPasses() const { return loop_loaded_ ? loop_cfg_.max_passes : 0; }
+  int LoopPassBanks() const { return loop_loaded_ ? loop_pool_banks_ : 0; }
+  void EnsureServeLoopBankPool() { EnsureLoopBankPool(); }
+  int LoopContext() const { return (loop_loaded_ && loop_ctx_ > 0) ? std::min(loop_ctx_, ctx_) : 0; }
+  int MaxSlotPooledExtraGdn() const {
+    if (!loop_loaded_ || loop_pool_banks_ <= 0) return 0;
+    const int passes = std::min(loop_pool_banks_, loop_cfg_.ExtraPasses());
+    int gdn_per_pass = 0;
+    for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l)
+      if (!IsQsa(l)) ++gdn_per_pass;
+    return passes * gdn_per_pass;
+  }
+  int MaxSlotPooledExtraQsa() const {
+    if (!loop_loaded_ || loop_pool_banks_ <= 0) return 0;
+    const int passes = std::min(loop_pool_banks_, loop_cfg_.ExtraPasses());
+    int qsa_per_pass = 0;
+    for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l)
+      if (IsQsa(l)) ++qsa_per_pass;
+    return passes * qsa_per_pass;
+  }
   EngineAddonCapabilities AddonCapabilities() const {
-    return EngineAddonCapabilities{abl_request_, loop_request_, LoopMaxPasses()};
+    return EngineAddonCapabilities{abl_request_, loop_request_, LoopMaxPasses(), LoopPassBanks(), LoopContext()};
+  }
+  void BindSlotLoopBanks(int stream, const std::vector<int>& bank_ids) {
+    if (stream < 0 || size_t(stream) >= sequences_.size())
+      throw std::out_of_range("BindSlotLoopBanks: no such stream");
+    EnsureLoopBankPool();
+    SequenceState& state = *sequences_[size_t(stream)];
+    state.DetachBorrowedLayers();
+    const int core_start = loop_cfg_.core_start;
+    const int core_end = loop_cfg_.core_end;
+    for (size_t idx = 0; idx < bank_ids.size(); ++idx) {
+      const int bank_id = bank_ids[idx];
+      if (bank_id < 0 || size_t(bank_id) >= loop_banks_.size())
+        throw std::out_of_range("BindSlotLoopBanks: bank ID out of range");
+      const int pass = int(idx) + 1;
+      const LoopPassBankStorage& bank = loop_banks_[size_t(bank_id)];
+      size_t q_i = 0, g_i = 0;
+      for (int l = core_start; l < core_end; ++l) {
+        const int state_id = LoopStateLayer(l, pass, core_start, core_end);
+        if (IsQsa(l)) {
+          state.AttachBorrowedQsa(state_id, bank.qsa[q_i++], bank.bank_ctx);
+        } else {
+          const auto& g = bank.gdn[g_i++];
+          state.AttachBorrowedGdn(state_id, g.state, g.hist, g.pend);
+        }
+      }
+    }
+  }
+  void DetachSlotLoopBanks(int stream) {
+    if (stream < 0 || size_t(stream) >= sequences_.size())
+      throw std::out_of_range("DetachSlotLoopBanks: no such stream");
+    sequences_[size_t(stream)]->DetachBorrowedLayers();
   }
   bool SupportsLoopPasses(int passes) const { return AddonCapabilities().SupportsLoopPasses(passes); }
   bool SupportsAddons(const AddonSet& addons) const { return AddonCapabilities().Supports(addons); }
@@ -1573,6 +1626,18 @@ class Engine {
     if (stream < 0 || size_t(stream) >= sequences_.size()) throw std::out_of_range("SetStreamLoop: no such stream");
     if (!SupportsLoopPasses(passes)) {
       throw std::invalid_argument("loop_passes value is not supported by this engine");
+    }
+    // Serial serve calls SetStreamAddons/SetStreamLoop directly without BatchSession; bind banks [0..need-1] on demand.
+    if (loop_pool_banks_ > 0 && sequences_.size() == 1 && stream == 0) {
+      const int need = crucible::LoopPassesToBanks(passes);
+      const size_t expected_layers = size_t(need) * size_t(loop_cfg_.CoreLen());
+      SequenceState& st = *sequences_[0];
+      if (st.borrowed_qsa_layers.size() + st.borrowed_gdn_layers.size() != expected_layers) {
+        std::vector<int> ids;
+        ids.reserve(size_t(need));
+        for (int i = 0; i < need; ++i) ids.push_back(i);
+        BindSlotLoopBanks(0, ids);
+      }
     }
     if (size_t(stream) >= stream_loop_.size()) stream_loop_.resize(size_t(stream) + 1, 0);
     stream_loop_[size_t(stream)] = static_cast<uint8_t>(passes);
@@ -2938,6 +3003,64 @@ class Engine {
   std::vector<std::pair<hipEvent_t, std::string>> marks_;
   std::map<std::string, double> ptime_;
   Model m_;
+  // Fixed pre-allocated pass banks owned by Engine when CRUCIBLE_LOOP_ADAPTER sets banks=N.
+  struct LoopPassBankStorage {
+    struct GdnBuffers {
+      float* state = nullptr;
+      float* hist = nullptr;
+      float* pend = nullptr;
+    };
+    int bank_ctx = 0;
+    std::vector<QsaCache> qsa;
+    std::vector<GdnBuffers> gdn;
+    LoopPassBankStorage() = default;
+    LoopPassBankStorage(const LoopPassBankStorage&) = delete;
+    LoopPassBankStorage& operator=(const LoopPassBankStorage&) = delete;
+    LoopPassBankStorage(LoopPassBankStorage&& other) noexcept
+        : bank_ctx(other.bank_ctx), qsa(std::move(other.qsa)), gdn(std::move(other.gdn)) {
+      other.qsa.clear();
+      other.gdn.clear();
+    }
+    LoopPassBankStorage& operator=(LoopPassBankStorage&& other) noexcept {
+      if (this != &other) {
+        Free();
+        bank_ctx = other.bank_ctx;
+        qsa = std::move(other.qsa);
+        gdn = std::move(other.gdn);
+        other.qsa.clear();
+        other.gdn.clear();
+      }
+      return *this;
+    }
+    ~LoopPassBankStorage() { Free(); }
+    void Free() {
+      for (const auto& c : qsa)
+        for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool})
+          if (p) HIP_OK_CLEANUP(hipFree(p));
+      for (const auto& g : gdn)
+        for (void* p : {(void*)g.state, (void*)g.hist, (void*)g.pend})
+          if (p) HIP_OK_CLEANUP(hipFree(p));
+      qsa.clear();
+      gdn.clear();
+    }
+    std::vector<DeviceSpan> Spans() const {
+      std::vector<DeviceSpan> spans;
+      for (const auto& c : qsa) {
+        spans.push_back({c.k, size_t(bank_ctx) * 512 * sizeof(__half)});
+        spans.push_back({c.v, size_t(bank_ctx) * 512 * sizeof(__half)});
+        spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : bank_ctx) * 128 * sizeof(float)});
+        spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx)});
+      }
+      const size_t pend_bytes = SequenceState::PendBytes();
+      for (const auto& g : gdn) {
+        spans.push_back({g.state, kGdnStateBytes});
+        spans.push_back({g.hist, kGdnHistBytes});
+        spans.push_back({g.pend, pend_bytes});
+      }
+      return spans;
+    }
+  };
+  std::vector<LoopPassBankStorage> loop_banks_;
   std::vector<std::unique_ptr<SequenceState>> sequences_;
   SequenceState* sequence_ = nullptr;
   std::unique_ptr<VisionEncoder> vision_;
@@ -3097,6 +3220,8 @@ class Engine {
   std::vector<std::pair<int, bool>> loop_extra_layers_;
   int loop_extra_gdn_ = 0;
   int loop_extra_qsa_ = 0;
+  int loop_pool_banks_ = 0;
+  int loop_ctx_ = 0;
   LoopDevWorkspaceEntry loop_we_{};
   std::vector<LoopDevMixer> loop_mixers_;
   std::vector<LoopDevLora> loop_core_loras_;
@@ -3119,6 +3244,50 @@ class Engine {
   }
   int LoopExtraGdn() const { return loop_extra_gdn_; }
   int LoopExtraQsa() const { return loop_extra_qsa_; }
+  int SlotLoopExtraGdn() const { return loop_pool_banks_ > 0 ? 0 : loop_extra_gdn_; }
+  int SlotLoopExtraQsa() const { return loop_pool_banks_ > 0 ? 0 : loop_extra_qsa_; }
+  int LoopBankContext(int context = 0) const {
+    const int base = context > 0 ? context : ctx_;
+    return loop_ctx_ > 0 ? std::min(loop_ctx_, base) : base;
+  }
+  uint64_t LoopPoolBytes(int context = 0) const {
+    if (!loop_loaded_ || loop_pool_banks_ <= 0) return 0;
+    return uint64_t(loop_pool_banks_) *
+           crucible::LoopBankBytes(LoopBankContext(context), compact_state_, SequenceState::PendBytes(),
+                                   loop_cfg_.core_start, loop_cfg_.core_end);
+  }
+  std::vector<DeviceSpan> EnsureLoopBankPool() {
+    std::vector<DeviceSpan> added;
+    if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
+    const int bctx = LoopBankContext();
+    loop_banks_.reserve(size_t(loop_pool_banks_));
+    for (int b = 0; b < loop_pool_banks_; ++b) {
+      LoopPassBankStorage bank;
+      bank.bank_ctx = bctx;
+      for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
+        if (IsQsa(l)) {
+          QsaCache c{};
+          c.k = crucible::Zeros<__half>(size_t(bctx) * 512);
+          c.v = crucible::Zeros<__half>(size_t(bctx) * 512);
+          c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
+          c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
+          c.ik_pool = crucible::Zeros<QsaPoolElem>(QsaPoolElems(bctx));
+          bank.qsa.push_back(c);
+        } else {
+          LoopPassBankStorage::GdnBuffers g{};
+          g.state = crucible::Zeros<float>(kGdnStateBytes / sizeof(float));
+          g.hist = crucible::Zeros<float>(kGdnHistBytes / sizeof(float));
+          g.pend = crucible::Zeros<float>(SequenceState::PendBytes() / sizeof(float));
+          bank.gdn.push_back(g);
+        }
+      }
+      const auto spans = bank.Spans();
+      added.insert(added.end(), spans.begin(), spans.end());
+      buffers_.insert(buffers_.end(), spans.begin(), spans.end());
+      loop_banks_.push_back(std::move(bank));
+    }
+    return added;
+  }
   int StateLayer(int li) const {
     return (li < kLayers && loop_pass_ > 0) ? LoopStateLayer(li, loop_pass_, loop_cfg_.core_start, loop_cfg_.core_end) : li;
   }
@@ -3137,6 +3306,12 @@ class Engine {
     }
     if (!sw.enabled) return;
     loop_request_ = sw.request_mode;
+    loop_pool_banks_ = sw.pool_banks;
+    loop_ctx_ = sw.loop_ctx;
+    if (loop_ctx_ > ctx_) {
+      std::fprintf(stderr, "CRUCIBLE_LOOP_ADAPTER error: loop_ctx=%d exceeds engine context %d\n", loop_ctx_, ctx_);
+      std::exit(2);
+    }
     LoopHostAdapter host;
     try {
       host = LoadLoopAdapterHost(sw.path, sw.max_passes, sw.cd_omega);
@@ -3233,10 +3408,10 @@ class Engine {
     loop_sh_w_ = Scratch<float>((size_t)capacity);
     loop_loaded_ = true;
 
-    std::fprintf(stderr, "loop adapter: T=%d core=[%d,%d) coda=%d hooks=%d extra_gdn=%d extra_qsa=%d cd_omega=%.3f%s (%s)\n",
+    std::fprintf(stderr, "loop adapter: T=%d core=[%d,%d) coda=%d hooks=%d extra_gdn=%d extra_qsa=%d banks=%d loop_ctx=%d cd_omega=%.3f%s (%s)\n",
                  loop_cfg_.max_passes, loop_cfg_.core_start, loop_cfg_.core_end, loop_cfg_.coda_lora_layers,
-                 host.total_lora_hooks, loop_extra_gdn_, loop_extra_qsa_, loop_cfg_.cd_omega,
-                 loop_request_ ? ", per request" : "", sw.path.c_str());
+                 host.total_lora_hooks, SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
+                 loop_cfg_.cd_omega, loop_request_ ? ", per request" : "", sw.path.c_str());
   }
 
   const LoopDevLora* LoopLora(int pass, int li, LoopTarget target) const {

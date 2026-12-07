@@ -16,6 +16,7 @@ pub mod handler;
 pub mod hosts;
 pub mod lenient;
 pub mod listener;
+pub mod looped;
 pub mod messages_api;
 pub mod metrics;
 pub mod metrics_batch;

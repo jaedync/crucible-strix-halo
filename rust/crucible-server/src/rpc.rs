@@ -224,6 +224,27 @@ impl Backend for RpcBackend {
     fn ablate_request(&self) -> bool {
         matches!(helper("is_true", self.0, vec![Value::str("ablate_request")]), Ok(Value::Bool(true)))
     }
+    fn loop_request(&self) -> bool {
+        matches!(helper("is_true", self.0, vec![Value::str("loop_request")]), Ok(Value::Bool(true)))
+    }
+    fn loop_max_passes(&self) -> i64 {
+        match helper("getattr_none", self.0, vec![Value::str("loop_max_passes")]) {
+            Ok(Value::Int(i)) => i,
+            _ => 0,
+        }
+    }
+    fn loop_pass_banks(&self) -> i64 {
+        match helper("getattr_none", self.0, vec![Value::str("loop_pass_banks")]) {
+            Ok(Value::Int(i)) => i,
+            _ => 0,
+        }
+    }
+    fn loop_ctx(&self) -> i64 {
+        match helper("getattr_none", self.0, vec![Value::str("loop_ctx")]) {
+            Ok(Value::Int(i)) => i,
+            _ => 0,
+        }
+    }
     fn constraint_ready(&self) -> bool {
         matches!(helper("is_true", self.0, vec![Value::str("constraint_ready")]), Ok(Value::Bool(true)))
     }

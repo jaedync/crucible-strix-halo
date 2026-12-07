@@ -29,6 +29,17 @@ struct SlotCheckpointIO {
     for (const auto& span : Spans(state, 1)) bytes += span.bytes;
     return bytes;
   }
+  // Upper bound including dynamically borrowed pooled loop layers that may attach after startup.
+  static size_t MaxBytes(const SequenceState& state, int extra_gdn, int extra_qsa) {
+    size_t bytes = Bytes(state);
+    if (extra_gdn > 0)
+      bytes += size_t(extra_gdn) * (kGdnStateBytes + kGdnHistBytes + SequenceState::PendBytes());
+    if (extra_qsa > 0) {
+      const size_t raw = state.compact_state ? size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float) : 0;
+      bytes += size_t(extra_qsa) * (raw + kQsaPoolTileBytes);
+    }
+    return bytes;
+  }
   // One device buffer per checkpoint. Copies run on the null stream, in order with the forwards around them.
   struct Buffer {
     uint8_t* device = nullptr;
@@ -181,7 +192,8 @@ struct SlotCheckpointIO {
     if (!length || buffer.position != length || donor.hist.size() < length ||
         !std::equal(point.hist.begin(), point.hist.end(), donor.hist.begin()))
       throw std::logic_error("header point rows are no longer on the donor slot");
-    if (length > size_t(target.capacity)) throw std::runtime_error("header point copy target has too few rows");
+    const int target_rows = target.borrowed_loop_ctx > 0 ? std::min(target.capacity, target.borrowed_loop_ctx) : target.capacity;
+    if (length > size_t(target_rows)) throw std::runtime_error("header point copy target has too few rows");
     if (ConversationStateIO::Layout(donor, false) != ConversationStateIO::Layout(target, false))
       throw std::runtime_error("snapshot cache layout changed");
     std::vector<std::pair<const void*, void*>> rows;

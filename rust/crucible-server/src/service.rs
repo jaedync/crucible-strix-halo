@@ -106,6 +106,7 @@ pub struct Service {
     pub capture: Option<Arc<dyn Capture>>,
     pub log: Arc<dyn Log>,
     pub ablated_names: Vec<String>,
+    pub looped_names: Vec<String>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
     default_thinking: AtomicBool,
@@ -136,6 +137,7 @@ impl Service {
         log: Arc<dyn Log>,
     ) -> Service {
         let ablated_names = crate::ablation::ablated_names(&opt.model, &opt.model_name);
+        let looped_names = crate::looped::looped_names(&opt.model, &opt.model_name);
         let default_thinking = AtomicBool::new(opt.default_thinking);
         Service {
             backend,
@@ -145,6 +147,7 @@ impl Service {
             capture,
             log,
             ablated_names,
+            looped_names,
             client_requests: Mutex::new(HashMap::new()),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
@@ -238,6 +241,32 @@ impl Service {
         self.backend.ablate_request()
     }
 
+    pub fn loop_available(&self) -> bool {
+        self.backend.loop_request()
+    }
+
+    pub fn loop_max_passes(&self) -> i64 {
+        self.backend.loop_max_passes()
+    }
+
+    pub fn loop_pass_banks(&self) -> i64 {
+        self.backend.loop_pass_banks()
+    }
+
+    pub fn loop_ctx(&self) -> i64 {
+        self.backend.loop_ctx()
+    }
+
+    fn context_for(&self, request: &Request, base_context: i64) -> i64 {
+        if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES {
+            let limit = self.loop_ctx();
+            if limit > 0 {
+                return base_context.min(limit);
+            }
+        }
+        base_context
+    }
+
     pub fn structured(&self) -> bool {
         self.backend.constraint_ready()
     }
@@ -329,7 +358,7 @@ impl Service {
         if !(request.max_tokens_all || self.opt.clamp_max_tokens) {
             return Ok(request.clone());
         }
-        let context = self.context_required()?;
+        let context = self.context_for(request, self.context_required()?);
         let room = context - prompt_count + 1;
         if request.max_tokens_all {
             let native =
@@ -350,7 +379,7 @@ impl Service {
 
     /// Service.fit_reserve
     pub fn fit_reserve(&self, request: &Request, prompt_count: i64) -> Res<Request> {
-        let context = self.context_required()?;
+        let context = self.context_for(request, self.context_required()?);
         let room = context - prompt_count + 1;
         let mut count = request.max_tokens;
         if request.max_tokens_all {
@@ -420,8 +449,19 @@ impl Service {
     pub fn fits(&self, ids: &[i64], request: &Request) -> bool {
         match self.backend.context() {
             Value::Null => true,
-            Value::Int(context) => !ids.is_empty() && ids.len() as i64 + request.max_tokens - 1 <= context,
-            Value::Float(context) => !ids.is_empty() && (ids.len() as i64 + request.max_tokens - 1) as f64 <= context,
+            Value::Int(context) => {
+                let effective = self.context_for(request, context);
+                !ids.is_empty() && ids.len() as i64 + request.max_tokens - 1 <= effective
+            }
+            Value::Float(context) => {
+                let effective = if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES {
+                    let limit = self.loop_ctx();
+                    if limit > 0 { context.min(limit as f64) } else { context }
+                } else {
+                    context
+                };
+                !ids.is_empty() && (ids.len() as i64 + request.max_tokens - 1) as f64 <= effective
+            }
             _ => true,
         }
     }

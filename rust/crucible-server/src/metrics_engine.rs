@@ -9,12 +9,15 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 298] = [
+pub const KNOWN: [&str; 304] = [
+    "BindSlotLoopBanks: bank ID out of range",
+    "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
     "CRUCIBLE_PACKED_ROWS must be 8 to 16",
     "CRUCIBLE_ROPE_MODE=yarn:F or auto:F keeps states out of the disk tier: remove --state-dir",
     "CRUCIBLE_STATE_CACHE needs 0, 4, or 6",
     "CRUCIBLE_STATIC_CACHE needs 0 or 4",
+    "DetachSlotLoopBanks: no such stream",
     "MTP cache is absent; restart prompt warmup before a nonzero MTP position",
     "MtpLeadWait: the lead is not the latest",
     "QSA cache allocation failed; reduce context or stream count",
@@ -169,8 +172,11 @@ pub const KNOWN: [&str; 298] = [
     "invalid verification limits",
     "lookup history does not match the emitted tokens",
     "lookup minimum must be positive",
+    "loop pass banks are busy; wait for an active looped request to finish",
+    "loop_passes exceeds available loop pass banks",
     "loop_passes must be in [0, 8]",
     "loop_passes value is not supported by this engine",
+    "looped prompt and max_tokens exceed the configured loop_ctx limit",
     "max_rows_per_bucket must be >= 0",
     "min_p must be in [0, 1]",
     "model logits have no finite value",

@@ -147,6 +147,14 @@ impl SchedJob {
         lines::int_of(self.payload.get("spec")).unwrap_or(0)
     }
 
+    pub fn loop_passes(&self) -> i64 {
+        lines::int_of(self.payload.get(crate::looped::ENGINE_FIELD)).unwrap_or(0)
+    }
+
+    pub fn loop_banks_needed(&self) -> i64 {
+        crate::looped::passes_to_banks(self.loop_passes())
+    }
+
     /// token in payload["stop_ids"]
     pub fn is_stop(&self, token: i64) -> bool {
         match self.payload.get("stop_ids") {
