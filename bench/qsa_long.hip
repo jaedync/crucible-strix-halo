@@ -170,7 +170,7 @@ void Run(int n, bool ties, int rows, const std::string& prefix = "", bool cold =
     Require(q.size() == (size_t)rows*12288 && iq.size() == (size_t)rows*640,"capture row count");
     Require(captured.size() == (size_t)rows*512 && suh.size() == 6144,"capture selection/scale size");
     Require(k.size() == (size_t)(n+rows-1)*512 && k.size() == v.size(),"capture KV size");
-    Require(tile.size() == QsaPoolFloats(n+rows-1),"capture pool size");
+    Require(tile.size() == QsaPoolElems(n+rows-1),"capture pool size");
     for (int b = 0; b < nb; ++b) for (int i = 0; i < 128; ++i)
       pool[b*128+i] = b < (n+rows-1)/4 ? tile[QsaPoolOffset(b,i)] : 0;
   }
@@ -184,7 +184,7 @@ void Run(int n, bool ties, int rows, const std::string& prefix = "", bool cold =
   a.suh_o = ds.p; a.xh_o = out.p; a.pos0 = n-1; a.R = rows; a.context = context.p;
   const double select_us = Time([&] { QsaSelectKernel<<<rows,1024>>>(a); }, 3);
   const double attn_us = Time([&] { QsaAttnKernel<<<dim3(24,rows),256>>>(a); });
-  std::vector<float> tiled(QsaPoolFloats(ctx));
+  std::vector<float> tiled(QsaPoolElems(ctx));
   for (int b = 0; b < nb; ++b) for (int i = 0; i < 128; ++i)
     tiled[QsaPoolOffset(b,i)] = pool[b*128+i];
   Device<float> dt(tiled.size()), scratch(QsaScratchFloats(rows));

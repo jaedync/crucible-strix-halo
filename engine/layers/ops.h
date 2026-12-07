@@ -565,16 +565,35 @@ struct QsaCache {
   __half* k;        // [ctx][2][256]
   __half* v;        // [ctx][2][256]
   float* ik_raw;    // [ctx][128], or a retained raw ring
-  float* ik_pool;   // [ceil(ctx/128)][128][32], fp32, block-major tiles
+  QsaPoolElem* ik_pool;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
   int raw_slots = 0;  // zero keeps the full-prefix layout
 };
 
-#define CRUCIBLE_QSA_POOL_TILED 1
-__host__ __device__ constexpr size_t QsaPoolOffset(int b, int d) {
-  return (size_t)(b/32)*4096 + d*32 + b%32;
+// The unit of a pool load in the score kernels: one FP32 dim, or one word of two BF16 dims (CRUCIBLE_QSA_POOL_BF16).
+// A kernel loads kQsaPoolDimsPerWord dims at a time and keeps the serial dimension-order FMA chain of each dot.
+using QsaPoolWord = std::conditional_t<kQsaPoolBf16, uint32_t, float>;
+// The element types differ per layout, so each helper has one body per build (#if, not if constexpr).
+#if CRUCIBLE_QSA_POOL_BF16
+// The word that holds dim d (a multiple of kQsaPoolDimsPerWord) of block b.
+__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
+  return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffset(b, d)];
 }
-
-constexpr size_t QsaPoolFloats(int ctx) { return (size_t)((ctx+127)/128)*4096; }
+// A word from a raw 32-bit buffer load.
+__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return bits; }
+// Dim e (below kQsaPoolDimsPerWord) of a word, as FP32: exact for both layouts.
+__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int e) { return Bf16ToFloat(uint16_t(e ? w >> 16 : w)); }
+// The pool kernels' store of dim d of block b: BF16 rounds to nearest even.
+__device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) {
+  pool[QsaPoolOffset(b, d)].bits = FloatToBf16Rne(x);
+}
+#else
+__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
+  return pool[QsaPoolOffset(b, d)];
+}
+__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return __uint_as_float(bits); }
+__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int) { return w; }
+__device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) { pool[QsaPoolOffset(b, d)] = x; }
+#endif
 
 struct QsaArgs {
   float* q;          // [R][24][512] q_proj output: per head [q 256 | gate 256]; q normed in place
@@ -805,7 +824,7 @@ __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
     __syncthreads();
     CNormLds(x, kIdxDim, a.ik_norm1, red);
     RopeAt(x, a.rope, a.mrope, blk * 4);
-    if (j < kIdxDim) a.c.ik_pool[QsaPoolOffset(blk, j)] = x[j];
+    if (j < kIdxDim) QsaPoolStore(a.c.ik_pool, blk, j, x[j]);
     __syncthreads();
   }
 }
@@ -831,7 +850,7 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
   __syncthreads();
   CNormLds(x, kIdxDim, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, blk * 4);
-  if (j < kIdxDim) a.c.ik_pool[QsaPoolOffset(blk, j)] = x[j];
+  if (j < kIdxDim) QsaPoolStore(a.c.ik_pool, blk, j, x[j]);
 }
 
 // ---- MoE ------------------------------------------------------------------------

@@ -568,6 +568,8 @@ class Engine {
       else if (p.kind == "index") at = s.qc.at(p.layer).ik_pool + QsaPoolOffset(p.pos / 4, 0);
       else at = s.gstate.at(p.layer);
       if (p.kind == "kv") HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7e00, 1, 0));
+      else if (p.kind == "index" && crucible::kQsaPoolBf16)  // a BF16 quiet NaN in dim 0 of the block
+        HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7fc0, 1, 0));
       else HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7fc00000, 1, 0));
       p.done = true;
       std::fprintf(stderr, "debug inject: %s layer %d stream %d position %d (row %d of %d, at position %d)\n",

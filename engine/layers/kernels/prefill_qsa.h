@@ -8,20 +8,6 @@
 #endif
 
 namespace crucible::prefill {
-__host__ __device__ __forceinline__ size_t PrefillPoolOffset(int block, int dim) {
-#ifdef CRUCIBLE_QSA_POOL_TILED
-  return QsaPoolOffset(block, dim);
-#else
-  return (size_t)block * 128 + dim;
-#endif
-}
-inline size_t PrefillPoolFloats(int context) {
-#ifdef CRUCIBLE_QSA_POOL_TILED
-  return QsaPoolFloats(context);
-#else
-  return (size_t)(context / 4 > 0 ? context / 4 : 1) * 128;
-#endif
-}
 
 struct QsaPrefill {
   QsaArgs input;
@@ -60,7 +46,7 @@ __global__ void __launch_bounds__(256) QsaPrefillPoolKernel(QsaArgs a) {
   __syncthreads();
   CNormLds(x, 128, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, b * 4);
-  if (j < 128) a.c.ik_pool[PrefillPoolOffset(b, j)] = x[j];
+  if (j < 128) QsaPoolStore(a.c.ik_pool, b, j, x[j]);
 }
 
 __device__ __forceinline__ int QsaPosition(QsaArgs a, int r, int index) {

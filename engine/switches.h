@@ -92,7 +92,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_QSA_CAPTURE_AT", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
   {"CRUCIBLE_QSA_CAPTURE_DIR", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
   {"CRUCIBLE_QSA_CAPTURE_INDEX_ONLY", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
-  {"CRUCIBLE_QSA_POOL_TILED", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro (ops.h)"},
+  {"CRUCIBLE_QSA_POOL_BF16", K::kBuild, "0", "layers", 0, 0, N, "compile-time macro (layers/cache_storage.h): 1 stores the QSA indexer pool in BF16 (round to nearest even) with FP32 scores; halves the pool bytes and their read per score step at long context; 0 (default) FP32"},
   {"CRUCIBLE_QSA_PREFETCH", K::kBuild, "64", "layers", 0, 0, N, "compile-time macro (qsa_long.h)"},
   {"CRUCIBLE_QSA_SPLITS", K::kBuild, "32", "layers", 0, 0, N, "compile-time macro (qsa_long.h)"},
   {"CRUCIBLE_QSA_TRACE", K::kBuild, "unset", "layers", 0, 0, N, "compile-time macro (trace build)"},

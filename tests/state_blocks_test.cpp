@@ -316,7 +316,7 @@ void PlanSpansMatchSave() {
       const auto spans = QsaSnapshotSpans(0, slots, rows);
       assert(spans[0].bytes == rows * 512 * 2 && spans[1].bytes == rows * 512 * 2);
       assert(spans[2].bytes == QsaRawSnapshotBytes(slots, rows));
-      assert(spans[3].bytes == (rows + 127) / 128 * 4096 * sizeof(float));  // QsaPoolFloats (layers/ops.h)
+      assert(spans[3].bytes == (rows + 127) / 128 * 4096 * sizeof(float));  // QsaPoolBytes, FP32 pool
     }
   assert(KvqPositionBytes(0) == 1024);
 }

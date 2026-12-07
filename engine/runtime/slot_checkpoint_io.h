@@ -10,7 +10,7 @@
 #include "slot_checkpoints.h"
 
 struct SlotCheckpointIO {
-  static constexpr size_t kPoolBlockFloats = 4096;  // QsaPoolFloats: 4096 floats per 128 positions
+  static constexpr size_t kPoolBlockElems = kQsaPoolTileElems;  // 4096 pool elements per 128 positions
   // The trunk's QSA layers only: a tail and a checkpoint hold target state; a speculative request warms its MTP rows
   // again after either restore.
   static std::vector<DeviceSpan> Spans(const SequenceState& state, size_t position) {
@@ -19,7 +19,7 @@ struct SlotCheckpointIO {
       if (layer == kLayers) continue;
       if (cache.raw_slots) spans.push_back({cache.ik_raw, size_t(cache.raw_slots) * kQsaRawDim * sizeof(float)});
       if (position % 128)
-        spans.push_back({cache.ik_pool + position / 128 * kPoolBlockFloats, kPoolBlockFloats * sizeof(float)});
+        spans.push_back({cache.ik_pool + position / 128 * kPoolBlockElems, kQsaPoolTileBytes});
     }
     return spans;
   }

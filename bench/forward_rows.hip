@@ -63,7 +63,7 @@ struct EngineStateIO {
     for (const auto& [l,c] : state.qc) {
       add(c.k, sizeof(__half)*e.ctx_*512); add(c.v, sizeof(__half)*e.ctx_*512);
       add(c.ik_raw, QsaRawSnapshotBytes(c.raw_slots, e.ctx_));
-      add(c.ik_pool, sizeof(float)*QsaPoolFloats(e.ctx_));
+      add(c.ik_pool, QsaPoolBytes(e.ctx_));
     }
     return saved;
   }

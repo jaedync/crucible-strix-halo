@@ -2,9 +2,11 @@
 #pragma once
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include "../model/flashnext/geometry.h"
 
 namespace crucible {
@@ -25,6 +27,45 @@ CACHE_STORAGE_HD constexpr bool QsaRawUsesChunk(int slots, int rows) {
 CACHE_STORAGE_HD constexpr bool QsaRawFromChunk(int slots, int rows, int pos0, int position) {
   return QsaRawUsesChunk(slots, rows) && position >= pos0;
 }
+
+// The QSA indexer pool (ik_pool): the pooled, normed, roped key of each closed 4-token block, 128 dims, in tiles of
+// 32 blocks (128 positions, 4096 elements). Score kernels read it every step at long context, so its element size
+// sets their DRAM traffic.
+//   FP32 (default): [ceil(ctx/128)][128 dims][32 blocks] floats.
+//   BF16 (build with -DCRUCIBLE_QSA_POOL_BF16=1): [ceil(ctx/128)][64 dim pairs][32 blocks][2] halves, round to
+//     nearest even. One 32-bit word holds dims d (low half) and d + 1 (high half) of one block, so a wave of 32 blocks
+//     reads one 128-byte row of words per dim pair. Scores stay FP32 (q . k, ReLU, head sum), as in upstream
+//     transformers (modeling_qwen4_exp.py: BF16 block keys, .float() matmul).
+#ifndef CRUCIBLE_QSA_POOL_BF16
+#define CRUCIBLE_QSA_POOL_BF16 0
+#endif
+static_assert(CRUCIBLE_QSA_POOL_BF16 == 0 || CRUCIBLE_QSA_POOL_BF16 == 1, "CRUCIBLE_QSA_POOL_BF16 must be 0 or 1");
+inline constexpr bool kQsaPoolBf16 = CRUCIBLE_QSA_POOL_BF16 == 1;
+// One BF16 pool element. A struct, not uint16_t, so code that stores a float into the pool does not compile.
+struct QsaPoolBf16 { uint16_t bits; };
+using QsaPoolElem = std::conditional_t<kQsaPoolBf16, QsaPoolBf16, float>;
+inline constexpr size_t kQsaPoolTileElems = 4096;
+inline constexpr size_t kQsaPoolTileBytes = kQsaPoolTileElems * sizeof(QsaPoolElem);
+// Dims in one 32-bit word: the unit of a score kernel load.
+template <bool Bf16> inline constexpr int kQsaPoolDimsPerWordOf = Bf16 ? 2 : 1;
+inline constexpr int kQsaPoolDimsPerWord = kQsaPoolDimsPerWordOf<kQsaPoolBf16>;
+// Element offset of dim d of block b (FP32: the expression of every earlier release).
+template <bool Bf16> CACHE_STORAGE_HD constexpr size_t QsaPoolOffsetOf(int b, int d) {
+  if constexpr (Bf16) return (size_t)(b/32)*4096 + (size_t)(d/2)*64 + (b%32)*2 + d%2;
+  else return (size_t)(b/32)*4096 + d*32 + b%32;
+}
+// 32-bit word offset of the word that holds dim d of block b; d is a multiple of kQsaPoolDimsPerWordOf<Bf16>.
+template <bool Bf16> CACHE_STORAGE_HD constexpr size_t QsaPoolWordOffsetOf(int b, int d) {
+  if constexpr (Bf16) return (size_t)(b/32)*2048 + (d/2)*32 + b%32;
+  else return QsaPoolOffsetOf<false>(b, d);
+}
+CACHE_STORAGE_HD constexpr size_t QsaPoolOffset(int b, int d) { return QsaPoolOffsetOf<kQsaPoolBf16>(b, d); }
+CACHE_STORAGE_HD constexpr size_t QsaPoolWordOffset(int b, int d) { return QsaPoolWordOffsetOf<kQsaPoolBf16>(b, d); }
+// Elements (both layouts) and bytes of the pool of ctx positions.
+constexpr size_t QsaPoolElems(int ctx) { return (size_t)((ctx+127)/128)*4096; }
+template <bool Bf16> constexpr size_t QsaPoolBytesOf(int ctx) { return QsaPoolElems(ctx) * (Bf16 ? 2 : 4); }
+constexpr size_t QsaPoolBytes(int ctx) { return QsaPoolElems(ctx) * sizeof(QsaPoolElem); }
+static_assert(QsaPoolBytes(128) == QsaPoolBytesOf<kQsaPoolBf16>(128) && kQsaPoolTileBytes == QsaPoolBytes(128));
 #undef CACHE_STORAGE_HD
 
 inline bool CompactStateFlag(const char* value) {
@@ -42,7 +83,7 @@ inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded) {
   if (context < 1 || context > 1048576) throw std::invalid_argument("QSA cache context is out of range");
   return {size_t(context) * 1024, size_t(context) * 1024,
           size_t(bounded ? kQsaRawSlots : context) * kQsaRawDim * sizeof(float),
-          size_t((context + 127) / 128) * 4096 * sizeof(float)};
+          QsaPoolBytes(context)};
 }
 inline bool CacheAllocationFits(size_t free, size_t needed, size_t reserve) {
   return free > reserve && needed <= free - reserve;
@@ -87,7 +128,7 @@ struct QsaSnapshotSpan { size_t bytes, unit_rows, unit_bytes; };
 // The four spans of one QSA layer with `rows` positions, in Save order: K, V, raw keys, pool. ConversationStateIO::Spans
 // and the block plan of the NVMe tier (state_blocks.h) both use it, so they cannot disagree.
 inline std::array<QsaSnapshotSpan, 4> QsaSnapshotSpans(int kvl, int raw_slots, size_t rows) {
-  const size_t kv = KvqPositionBytes(kvl), pool = 4096 * sizeof(float);
+  const size_t kv = KvqPositionBytes(kvl), pool = kQsaPoolTileBytes;
   const size_t raw_unit = raw_slots ? 0 : kQsaRawDim * sizeof(float);
   return {{{rows * kv, 1, kv},
            {rows * kv, 1, kv},

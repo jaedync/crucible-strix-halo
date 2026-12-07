@@ -200,7 +200,7 @@ void DraftCase(int n, int launches) {
 void QsaCase(int ctx, int launches) {
   if (!Want("QsaScoreRows<8> ctx=" + std::to_string(ctx))) return;
   constexpr int R = 8;
-  const size_t pool = QsaPoolFloats(ctx + R);
+  const size_t pool = QsaPoolElems(ctx + R);
   const int copies = Copies(pool * 4);
   float* ik = Dev<float>(pool * copies);
   FillF<<<1024, 256>>>(ik, pool * copies, 41u);

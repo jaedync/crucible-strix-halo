@@ -163,7 +163,7 @@ void Run(int ctx, int rows, int mode, const std::string& capture, int repeats, i
   }
   const int stride = (ctx+3)/4;
   auto iq = capture.empty() ? Random((size_t)rows*640, 1.f, 17) : Read<float>(capture+".idx.f32", (size_t)rows*640);
-  auto pool = capture.empty() ? Random(QsaPoolFloats(ctx), 1.f, 19) : Read<float>(capture+".pool.f32", QsaPoolFloats(ctx));
+  auto pool = capture.empty() ? Random(QsaPoolElems(ctx), 1.f, 19) : Read<float>(capture+".pool.f32", QsaPoolElems(ctx));
   if (mode == 1) std::fill(pool.begin(), pool.end(), 0.f);
   if (mode == 2) {
     for (int b = 0; b < stride; ++b)
