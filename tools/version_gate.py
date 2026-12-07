@@ -54,12 +54,15 @@ def check_tree(tag: str, tree: Path) -> list[str]:
     if have != want:
         problems.append(f"VERSION says {have}, the tag {tag} needs {want}")
     header = tree / "engine/cli/version.h"
-    if header.exists():
-        found = HEADER_RE.search(header.read_text())
-        if not found:
-            problems.append("engine/cli/version.h has no ENGINE_BUILD_VERSION line")
-        elif found.group(1) != want:
-            problems.append(f"engine/cli/version.h says {found.group(1)}, the tag {tag} needs {want}")
+    if (tree / "engine").is_dir() or header.exists():
+        if not header.is_file():
+            problems.append("engine/cli/version.h is missing")
+        else:
+            found = HEADER_RE.search(header.read_text())
+            if not found:
+                problems.append("engine/cli/version.h has no ENGINE_BUILD_VERSION line")
+            elif found.group(1) != want:
+                problems.append(f"engine/cli/version.h says {found.group(1)}, the tag {tag} needs {want}")
     return problems
 
 

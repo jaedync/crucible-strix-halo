@@ -241,7 +241,7 @@ def main(argv=None):
     ap.add_argument("--table-only", action="store_true", help="do not check the load verdict")
     ap.add_argument("--slots", action="store_true", help="print the table with the named slots and stop")
     ap.add_argument("--blocks", action="store_true",
-                    help="fill the charts, the release point and the long table from DIR/blocks (VISION row 1011)")
+                    help="fill the charts, the release point and the long table from DIR/blocks")
     for name, default in (("data", "docs/results.tsv"), ("readme", "README.md"), ("history", "docs/HISTORY.md"), ("img", "docs/img")):
         ap.add_argument(f"--{name}", default=str(rr.ROOT / default))
     args = ap.parse_args(argv)
@@ -299,7 +299,7 @@ def fill_blocks(args):
             print(f"REFUSED {p}", file=sys.stderr)
         print(f"STAND FILL REFUSED {args.release} blocks: {len(found)} problem(s); nothing written", file=sys.stderr)
         return 1
-    # The source names the commit with 12 hex, as the table rows do (review LOW 3: the unit's rows.tsv has all 40).
+    # The source names the commit with 12 hex, as the table rows do (the unit's rows.tsv has all 40).
     new = [dict(r, source=":".join(["stand-eval", args.commit[:12], *r["source"].split(":")[2:]])) for r in new]
     print(tsv(new), end="")
     if not args.write:

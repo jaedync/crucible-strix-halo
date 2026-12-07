@@ -79,7 +79,7 @@ class Rule:
 RULES: tuple[Rule, ...] = (
     Rule(
         "home-path",
-        re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+(?:/|(?=\"|'|\s|$))"),
+        re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))"),
         "personal home directory path",
     ),
     Rule(
@@ -93,6 +93,16 @@ RULES: tuple[Rule, ...] = (
             r")(?![\d.])"
         ),
         "private RFC 1918 or RFC 6598 IPv4 address",
+    ),
+    Rule(
+        "private-ipv6",
+        re.compile(r"(?<![0-9a-fA-F:])f[cd][0-9a-fA-F]{2}:[0-9a-fA-F:]*[0-9a-fA-F](?![0-9a-fA-F:/])"),
+        "private RFC 4193 IPv6 ULA address",
+    ),
+    Rule(
+        "ts-net",
+        re.compile(r"\b[a-z0-9][a-z0-9.-]*\.ts\.net\b", re.IGNORECASE),
+        "Tailscale MagicDNS hostname",
     ),
     Rule(
         "mdns-name",
@@ -142,10 +152,13 @@ def load_allow(path: Path | None) -> list[dict]:
     for row in doc.get("allow", []):
         if not row.get("reason"):
             raise ValueError(f"{path}: allow entry for {row.get('rule')!r} requires a reason")
+        if not row.get("match"):
+            raise ValueError(f"{path}: allow entry for {row.get('rule')!r} requires a per-match 'match' regex")
         entries.append({
             "rule": row["rule"],
             "globs": list(row["globs"]),
-            "line": re.compile(row["line"]),
+            "match": re.compile(row["match"]),
+            "line": re.compile(row["line"]) if row.get("line") else None,
         })
     return entries
 
@@ -176,12 +189,17 @@ def is_forbidden_path(rel: str) -> bool:
     return any(fnmatch.fnmatch(rel, g) for g in FORBIDDEN_PATH_GLOBS)
 
 
-def is_allowed(rule: str, rel: str, line: str, allows: list[dict]) -> bool:
+def is_allowed(rule: str, rel: str, token: str, line: str, allows: list[dict]) -> bool:
     for entry in allows:
         if entry["rule"] != rule:
             continue
-        if any(fnmatch.fnmatch(rel, g) for g in entry["globs"]) and entry["line"].search(line):
-            return True
+        if not any(fnmatch.fnmatch(rel, g) for g in entry["globs"]):
+            continue
+        if not entry["match"].fullmatch(token):
+            continue
+        if entry["line"] is not None and not entry["line"].search(line):
+            continue
+        return True
     return False
 
 
@@ -250,17 +268,16 @@ def scan_repo(
         text = data.decode("utf-8", errors="replace")
         for lineno, line in enumerate(text.splitlines(), 1):
             for rule in RULES:
-                if not rule.pattern.search(line):
-                    continue
-                if is_allowed(rule.name, rel, line, allows):
-                    allowed_count += 1
-                    continue
-                findings.append({
-                    "rule": rule.name,
-                    "path": rel,
-                    "line": lineno,
-                    "detail": rule.message,
-                })
+                for match in rule.pattern.finditer(line):
+                    if is_allowed(rule.name, rel, match.group(0), line, allows):
+                        allowed_count += 1
+                        continue
+                    findings.append({
+                        "rule": rule.name,
+                        "path": rel,
+                        "line": lineno,
+                        "detail": rule.message,
+                    })
 
     return {
         "files_scanned": len(files),

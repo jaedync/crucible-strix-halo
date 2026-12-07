@@ -129,9 +129,11 @@ def check_imports(root: Path) -> tuple[list[dict], list[dict]]:
                     if parts and not resolves(parts, (base,), file_set, dir_set):
                         missing_imports.append({"path": rel, "line": node.lineno, "module": "." * node.level + (node.module or "")})
                     elif not parts:
-                        for alias in node.names:
-                            if alias.name != "*" and not resolves((alias.name,), (base,), file_set, dir_set):
-                                missing_imports.append({"path": rel, "line": node.lineno, "module": "." * node.level + alias.name})
+                        init_file = posixpath.join(base, "__init__.py") if base else "__init__.py"
+                        if init_file not in file_set:
+                            for alias in node.names:
+                                if alias.name != "*" and not resolves((alias.name,), (base,), file_set, dir_set):
+                                    missing_imports.append({"path": rel, "line": node.lineno, "module": "." * node.level + alias.name})
     return syntax_errors, missing_imports
 
 

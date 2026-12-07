@@ -1,6 +1,6 @@
 # Every number of the new README and of its charts, with its source: a public line (tag:file:line) or a measurement unit (unit:file, unit:commit:file).
 # kind: measured (a table or label value), chart point (drawn, no text), fact, name, version, date. needle: the text that the line holds, when it is not the token.
-# Check: python3 tools/readme/check_numbers.py templates/README.md tools/readme/numbers.tsv templates/docs/results.tsv PUBLIC_TREE --tree v0.38.1=TREE_0381 --evidence <unit status file or report>...
+# Check: python3 tools/readme/check_numbers.py README.md tools/readme/numbers.tsv docs/results.tsv . --tree v0.38.1=TREE_0381 --evidence <unit status file or report>...
 token	kind	where	meaning	source	needle	release	date
 Qwen3.8-Flash-Next	name	README text	the model	v0.37.0:README.md:3			
 EXL3	name	README text	the quantization format	v0.37.0:README.md:3			

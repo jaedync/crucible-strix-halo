@@ -64,6 +64,36 @@ class HygieneScanTests(unittest.TestCase):
             self.assertNotIn(("ok_email.txt", "email-address"), by_file)
             self.assertNotIn(("deploy/user-systemd/demo.service", "forbidden-path"), by_file)
 
+    def test_per_match_allowlist_never_hides_same_line_leak(self):
+        """Regression (review A4): an allowlisted token on a line must not hide a second leaked token."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "docs").mkdir()
+            # First address is allowlisted in docs/REMOTE_ACCESS.md; second (RFC 6598 tailnet) is NOT.
+            line = "Bind " + "192.168." + "1.2" + " or tailnet " + "100.64." + "99.99" + " here\n"
+            (t / "docs/REMOTE_ACCESS.md").write_text(line)
+            res = hygiene_scan.scan_repo(t, allow_path=ROOT / "tools/ci/hygiene_allow.toml", vendored_path=None)
+            self.assertEqual(res["allowed_hits"], 1)
+            self.assertEqual(len(res["findings"]), 1)
+            self.assertEqual(res["findings"][0]["rule"], "private-ipv4")
+            self.assertEqual(res["findings"][0]["path"], "docs/REMOTE_ACCESS.md")
+
+    def test_punctuation_bounded_home_paths_ts_net_and_ipv6_ula_are_caught(self):
+        """Regression (review A5): catch punctuation-bounded home paths, *.ts.net, and IPv6 ULA."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "punct.md").write_text(
+                "See (" + "/home" + "/alice) or [" + "/Users" + "/bob] or " + "/home" + "/alice, or " + "/home" + "/alice:\n"
+            )
+            (t / "tailnet.txt").write_text(
+                "host = box.tail12345" + ".ts.net, ipv6 = " + "fd7a:" + "115c:a1e0::1\n"
+            )
+            res = hygiene_scan.scan_repo(t, allow_path=None, vendored_path=None)
+            rules = [f["rule"] for f in res["findings"]]
+            self.assertEqual(rules.count("home-path"), 4, res["findings"])
+            self.assertIn("ts-net", rules)
+            self.assertIn("private-ipv6", rules)
+
     def test_ancestry_guard_passes_on_public_repo_and_rejects_unrelated_root(self):
         self.assertEqual(hygiene_scan.check_ancestry(ROOT), [])
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,13 +170,37 @@ class VendoredAndWorkflowTests(unittest.TestCase):
         self.assertIn("tools/ci/check_imports.py", wf)
         self.assertIn("tools/ci/check_vendored.py", wf)
         self.assertIn("tools/version_gate.py", wf)
+        self.assertIn("tools/readme/readme_results.py --check", wf)
+        self.assertIn("tools/readme/readme_charts.py --check", wf)
+        self.assertIn("tools/readme/readme_budget.py", wf)
         self.assertIn(".gitleaks.toml", wf)
+        # Regression (review A1): pinned direct gitleaks binary + SHA-256 verification, no broken action args.
+        self.assertNotIn("gitleaks-action", wf)
+        self.assertIn("GITLEAKS_SHA256:", wf)
+        self.assertIn("sha256sum -c -", wf)
         refs = re.findall(r"uses:\s+(\S+)", wf)
-        self.assertGreaterEqual(len(refs), 3)
+        self.assertGreaterEqual(len(refs), 2)
         for ref in refs:
             self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"unpinned action: {ref}")
         for timeout in (int(m) for m in re.findall(r"timeout-minutes:\s+(\d+)", wf)):
             self.assertLessEqual(timeout, 15)
+
+    def test_readme_tools_pass_default_checks_and_hold_no_internal_refs(self):
+        """Regression (review A2 + A3): default --check works on public root and no internal tracker refs remain."""
+        for script in ("tools/readme/readme_results.py", "tools/readme/readme_charts.py"):
+            proc = subprocess.run([sys.executable, "-I", str(ROOT / script), "--check"],
+                                  cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"{script} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        help_proc = subprocess.run([sys.executable, "-I", str(ROOT / "tools/readme/stand_fill.py"), "--help"],
+                                   cwd=ROOT, capture_output=True, text=True, check=True)
+        forbidden = ("VISION row", "desk review", "desk number rule", "review dod-blocks", "review LOW",
+                     "export.py", "export_check.sh", "private ref")
+        for token in forbidden:
+            self.assertNotIn(token, help_proc.stdout)
+        for p in sorted((ROOT / "tools/readme").glob("*.py")):
+            text = p.read_text(encoding="utf-8")
+            for token in forbidden:
+                self.assertNotIn(token, text, f"internal ref {token!r} found in {p.name}")
 
 
 if __name__ == "__main__":

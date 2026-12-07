@@ -14,7 +14,7 @@ import math
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2] / "templates"
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import readme_results as rr  # noqa: E402  (the rows, the chart list and the words)
 
@@ -226,11 +226,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--data", default=str(ROOT / "docs/results.tsv"))
     ap.add_argument("--out", default=str(ROOT / "docs/img"))
-    ap.add_argument("--version", required=True, help="the release, for example 0.37.0")
+    ap.add_argument("--version", default=None, help="the release, for example 0.37.0 (default: VERSION)")
     ap.add_argument("--check", action="store_true", help="write nothing; exit 1 when a committed chart differs")
     args = ap.parse_args(argv)
     rows = rr.load(args.data)
-    version = args.version.strip().removeprefix("v")
+    raw_ver = args.version
+    if raw_ver is None:
+        vfile = ROOT / "VERSION"
+        if not vfile.is_file():
+            ap.error("--version is required when VERSION file is absent")
+        raw_ver = vfile.read_text(encoding="utf-8")
+    version = raw_ver.strip().removeprefix("v")
     stale = []
     for name, text in files(rows, version).items():
         path = Path(args.out) / name

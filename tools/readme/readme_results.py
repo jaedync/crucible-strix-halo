@@ -9,9 +9,8 @@ and tools/readme/readme_charts.py writes the SVG files. Do not edit a block or a
 committed block or chart differs from the data (a stale number, a hand edit, a new VERSION with an old caption).
 
 The files live in the repository: README.md, docs/results.tsv,
-docs/HISTORY.md and docs/img/. This script regenerates them from docs/results.tsv and VERSION.
-there with the VERSION of the private ref (export.py, readme_view_problems): a stale or hand-edited block, chart or
-history, or a README over its budgets (tools/readme/readme_budget.py), stops the export.
+docs/HISTORY.md, and docs/img/. This script regenerates them from docs/results.tsv and VERSION,
+and `--check` verifies that no committed block, chart, history entry, or README budget is stale.
 
 Use:  python3 tools/readme/readme_results.py --version 0.37.0          write the blocks, the charts and docs/HISTORY.md
       python3 tools/readme/readme_results.py --check                   write nothing; exit 1 when one of them is stale
@@ -38,7 +37,7 @@ import sys
 from datetime import date as Date
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2] / "templates"
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 COLUMNS = ["metric", "pack", "config", "context_k", "value", "unit", "release", "date", "profile", "runs", "note", "source"]
 PACKS = ("4.05", "3.05")
@@ -202,7 +201,7 @@ DECODE_ROWS = ("dec32_code", "dec32_prose")
 
 
 def method_words(rows):
-    """How the cells of the table were made. Rows of the standing eval unit (desk number rule v2): the median of the
+    """How the cells of the table were made. Rows of the standing eval unit use the median of the
     texts, and for decode the mean of the texts, each the mean of its runs."""
     if not any(r["source"].startswith(STAND) for r in rows):
         return runs_words(rows)
@@ -319,7 +318,7 @@ def clone_version(readme_text):
     return m.group(1)
 
 
-# A false rule that no public page may state, in any words (desk review of 2026-11-11, L3): that a speed change merges
+# A false rule that no public page may state, in any words: that a speed change merges
 # only when its tokens are bit-equal. Some speed changes are not bitwise equal and are on by default
 # (docs/how-it-got-fast.md); a lossy change passes the KL, top-1 and long-context checks instead.
 BIT_EQUAL = re.compile(r"\b(?:bitwise|byte-identical|bit-identical|bit-equal|bitwise-equal|identical tokens|same bits)\b", re.I)
@@ -408,7 +407,7 @@ def tree_digest(pairs):
 
 def is_engine_file(rel):
     """True for a path that the engine identity counts: under engine/, not the version file, not a note. Every other file
-    counts as `git ls-tree -r` lists it, a Python cache file too (review dod-blocks L2)."""
+    counts as `git ls-tree -r` lists it, including any Python cache file."""
     return rel.startswith("engine/") and rel != VERSION_FILE and not rel.endswith(".md")
 
 
@@ -427,7 +426,7 @@ def engine_files(root):
     """[(path, git blob sha1)] of the engine source files under ROOT/engine (the version file and notes left out), as
     `git ls-tree -r` of the same files gives them: a symlink (also one to a folder) is one blob of its target text and
     is not followed. A Python cache file (`*.pyc`, `__pycache__/`) is refused with DataError: git can track one, and a
-    folder cannot tell a tracked one from one that a run left behind, so the two identities could differ (review L2)."""
+    folder cannot tell a tracked one from one that a run left behind, so the two identities could differ."""
     import os
     root = Path(root)
     out = []
@@ -488,10 +487,9 @@ def freshness_problems(rows, version, floor):
 
 
 def blocks_report(root, version):
-    """The block check of the tree ROOT (docs/results.tsv, docs/releases.tsv, engine/): export.py writes it to
-    report/readme-blocks.json. `problems` is empty on a pass. `kinds` holds one word for each problem, in the same order
-    (review dod-blocks L3; tools/export_check.sh counts each kind): no_check (the check cannot run), identity (the
-    releases.tsv row of the release names another engine tree) or behind (a block older than the newest engine change)."""
+    """The block check of the tree ROOT (docs/results.tsv, docs/releases.tsv, engine/). `problems` is empty on a pass.
+    `kinds` holds one word for each problem, in the same order: no_check (the check cannot run), identity (the
+    releases.tsv row of the release names another engine tree), or behind (a block older than the newest engine change)."""
     root = Path(root)
     version = version.strip().removeprefix("v")
     report = {"version": version, "engine_tree": None, "kind": None, "floor": None, "blocks": {}, "problems": [], "kinds": []}
@@ -503,7 +501,7 @@ def blocks_report(root, version):
         floor = engine_floor(releases, tree, version)
         report.update(engine_tree=tree, kind=own["kind"] if own else "release", floor=floor,
                       blocks=block_releases(rows, version))
-    except (DataError, OSError, ValueError) as e:   # ValueError: a data file that is not UTF-8 text (review L1)
+    except (DataError, OSError, ValueError) as e:   # ValueError: a data file that is not UTF-8 text
         report.update(problems=[f"blocks: the check cannot run: {e}"], kinds=["no_check"])
         return report
     if own is not None and own["engine_tree"] != tree:

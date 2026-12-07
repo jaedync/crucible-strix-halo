@@ -38,10 +38,22 @@ jobs:
         run: |
           tag="v$(tr -d '[:space:]' < VERSION)"
           python3 -I tools/version_gate.py "$tag" --tree .
-      - name: Gitleaks secret scan
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+      - name: README blocks, charts, and section budget check
+        run: |
+          python3 -I tools/readme/readme_results.py --check
+          python3 -I tools/readme/readme_charts.py --check
+          python3 -I tools/readme/readme_budget.py
+      - name: Gitleaks secret scan (pinned CLI binary)
         env:
-          GITLEAKS_CONFIG: .gitleaks.toml
-          GITLEAKS_ENABLE_SUMMARY: 'false'
-        with:
-          args: detect --no-git --config .gitleaks.toml --source . --redact
+          GITLEAKS_VERSION: '8.24.2'
+          GITLEAKS_SHA256: 'fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "$url" -o "$tmp/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  $tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/gitleaks.tar.gz" -C "$tmp" gitleaks
+          "$tmp/gitleaks" detect --no-git --config .gitleaks.toml --source . --redact
+          "$tmp/gitleaks" detect --config .gitleaks.toml --source . --redact

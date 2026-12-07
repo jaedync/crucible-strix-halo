@@ -8,7 +8,6 @@ description = "Public tokenizer SHA-256 constants recorded for benchmark reprodu
 paths = [
   '''^bench/suite/manifest\.json$''',
   '''^bench/suite/conversations/manifest\.json$''',
-  '''^bench/tree_draft/manifest\.json$''',
   '''^bench/suite/results/2026-10-03-main-c286bda/.*/results\.json$''',
   '''^ref/bf16/tokens\.py$''',
   '''^tools/repro/kl/texts\.json$''',

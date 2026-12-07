@@ -98,6 +98,12 @@ def test_tree_version_matching_and_mismatch(tmp_path):
     assert version_gate.check_tree("v0.34.0", make_tree(tmp_path / "ok")) == []
     problems = version_gate.check_tree("v0.34.0", make_tree(tmp_path / "bad", "0.33.1", header="0.34.0"))
     assert len(problems) == 1 and "VERSION" in problems[0]
+    # Regression (review A6): missing engine/cli/version.h when engine/ exists must fail.
+    no_hdr = tmp_path / "no_hdr"
+    (no_hdr / "engine").mkdir(parents=True)
+    (no_hdr / "VERSION").write_text("0.34.0\n")
+    missing_problems = version_gate.check_tree("v0.34.0", no_hdr)
+    assert any("version.h" in p for p in missing_problems)
 
 
 def test_served_version_matching_and_mismatch(server):
