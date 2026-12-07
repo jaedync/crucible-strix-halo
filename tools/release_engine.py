@@ -365,6 +365,8 @@ def cmd_release(args):
         for key in ("glibc_min", "glibcxx_min"):
             vals = [v for v in (data[key], extra_data[key]) if v]
             data[key] = max(vals, key=_vkey) if vals else ""
+    for lib in data["external"]:
+        data["rocm_external"].pop(lib, None)
     stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64"
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".release-", dir=out.parent))
@@ -399,7 +401,7 @@ def cmd_release(args):
     print(f"Libraries the engine needs besides ROCm and the base system: {', '.join(data['external']) or 'none'}")
     print(f"Libraries that ROCm of this build host needs (information only): {', '.join(data['rocm_external']) or 'none'}")
     print(f"Lowest glibc {data['glibc_min']}, lowest GLIBCXX {data['glibcxx_min']}")
-    print("Next: upload the three files to the release of the tag. Users can pin this hash with CRUCIBLE_SUMS_SHA256:")
+    print(f"Next: upload the {len(asset_names) + 1} files to the release of the tag. Users can pin this hash with CRUCIBLE_SUMS_SHA256:")
     print(f"  sha256sum {out}/SHA256SUMS")
     return 0
 

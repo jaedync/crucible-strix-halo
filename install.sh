@@ -1179,42 +1179,48 @@ get_engine() {
   hip_runtime_note
 }
 
+place_atomic() {
+  local src=$1 dst=$2 label=$3
+  local tmp="${dst}.tmp"
+  rm -f -- "$tmp"
+  if ! { cp -- "$src" "$tmp" && chmod 755 "$tmp" && mv -f -- "$tmp" "$dst"; }; then
+    rm -f -- "$tmp"
+    die 4 "Could not write $label to $(dirname "$dst")."
+  fi
+}
+
 place_engine() {
   local eng="$DIR/build/engine" libdir="$DIR/build/lib" extra=""
   mkdir -p "$eng" || die 4 "Could not make $eng."
-  if ! { cp -- "$WORK/engine" "$eng/crucible.tmp" && chmod 755 "$eng/crucible.tmp" && mv -f -- "$eng/crucible.tmp" "$eng/crucible"; }; then
-    die 4 "Could not write the engine to $eng."
-  fi
+  place_atomic "$WORK/engine" "$eng/crucible" "the engine"
   if [ "${HAS_QWEN4:-0}" = 1 ]; then
-    if ! { cp -- "$WORK/engine-qwen4" "$eng/crucible-qwen4.tmp" && chmod 755 "$eng/crucible-qwen4.tmp" && mv -f -- "$eng/crucible-qwen4.tmp" "$eng/crucible-qwen4"; }; then
-      die 4 "Could not write the qwen4 engine to $eng."
-    fi
+    place_atomic "$WORK/engine-qwen4" "$eng/crucible-qwen4" "the qwen4 engine"
     extra+=", \"qwen4_asset\": \"$QWEN4_GZ\", \"qwen4_sha256\": \"$QWEN4_SHA\""
   fi
   if [ "${HAS_SERVER:-0}" = 1 ]; then
-    if ! { cp -- "$WORK/crucible-server" "$DIR/build/crucible.tmp" && chmod 755 "$DIR/build/crucible.tmp" && mv -f -- "$DIR/build/crucible.tmp" "$DIR/build/crucible"; }; then
-      die 4 "Could not write the unified crucible binary to $DIR/build."
-    fi
+    place_atomic "$WORK/crucible-server" "$DIR/build/crucible" "the unified crucible binary"
     extra+=", \"server_asset\": \"$SERVER_GZ\", \"server_sha256\": \"$SERVER_SHA\""
   fi
   if [ "${HAS_FN_PLUGIN:-0}" = 1 ]; then
     mkdir -p "$libdir" || die 4 "Could not make $libdir."
-    if ! { cp -- "$WORK/libcrucible_flashnext.so" "$libdir/libcrucible_flashnext.so.tmp" && chmod 755 "$libdir/libcrucible_flashnext.so.tmp" && mv -f -- "$libdir/libcrucible_flashnext.so.tmp" "$libdir/libcrucible_flashnext.so"; }; then
-      die 4 "Could not write the flashnext plugin to $libdir."
-    fi
+    place_atomic "$WORK/libcrucible_flashnext.so" "$libdir/libcrucible_flashnext.so" "the flashnext plugin"
     extra+=", \"flashnext_plugin_asset\": \"$FN_PLUGIN_GZ\", \"flashnext_plugin_sha256\": \"$FN_PLUGIN_SHA\""
   fi
   if [ "${HAS_Q4_PLUGIN:-0}" = 1 ]; then
     mkdir -p "$libdir" || die 4 "Could not make $libdir."
-    if ! { cp -- "$WORK/libcrucible_qwen4.so" "$libdir/libcrucible_qwen4.so.tmp" && chmod 755 "$libdir/libcrucible_qwen4.so.tmp" && mv -f -- "$libdir/libcrucible_qwen4.so.tmp" "$libdir/libcrucible_qwen4.so"; }; then
-      die 4 "Could not write the qwen4 plugin to $libdir."
-    fi
+    place_atomic "$WORK/libcrucible_qwen4.so" "$libdir/libcrucible_qwen4.so" "the qwen4 plugin"
     extra+=", \"qwen4_plugin_asset\": \"$Q4_PLUGIN_GZ\", \"qwen4_plugin_sha256\": \"$Q4_PLUGIN_SHA\""
   fi
-  printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"%s}\n' \
-    "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" "$extra" >"$eng/release.json.tmp" ||
+  rm -f -- "$eng/release.json.tmp"
+  if ! printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"%s}\n' \
+    "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" "$extra" >"$eng/release.json.tmp"; then
+    rm -f -- "$eng/release.json.tmp"
     die 4 "Could not write $eng/release.json."
-  mv -f -- "$eng/release.json.tmp" "$eng/release.json" || die 4 "Could not write $eng/release.json."
+  fi
+  if ! mv -f -- "$eng/release.json.tmp" "$eng/release.json"; then
+    rm -f -- "$eng/release.json.tmp"
+    die 4 "Could not write $eng/release.json."
+  fi
 }
 
 # ---- step 6: the source --------------------------------------------------------------------------------------------

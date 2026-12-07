@@ -46,11 +46,11 @@ build/crucible fetch-mtp ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
 build/crucible serve ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq --port 8790
 ```
 
-For native FP8:
+For native FP8 (pass `CRUCIBLE_PLE_HOST=1` so the sharded 19 GiB PLE table stays in host memory):
 
 ```sh
 hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
-build/crucible serve ~/models/Qwen4-35B-A3B-FP8 --port 8790
+CRUCIBLE_PLE_HOST=1 build/crucible serve ~/models/Qwen4-35B-A3B-FP8 --port 8790
 ```
 
 To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
@@ -62,9 +62,10 @@ build/crucible serve ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
 ```
 
 `build/crucible serve` detects Qwen4 from `config.json`, loads `libcrucible_qwen4.so` in-process (or uses
-`build/engine/crucible-qwen4` when passed via `--engine`), enables `CRUCIBLE_PLE_HOST=1` automatically when a checkpoint
-includes an n-gram table, sets the default model ID to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib`
-automatically when a private ROCm runtime is installed.
+`build/engine/crucible-qwen4` when passed via `--engine`), enables `CRUCIBLE_PLE_HOST=1` automatically when a standalone
+`ngram_embedding.safetensors` file is present (pass `CRUCIBLE_PLE_HOST=1` explicitly for sharded FP8 checkpoints), sets
+the default model ID to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm
+runtime is installed.
 Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
 tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
 fallback on smaller-memory hosts; `--serial` and `--dflash` keep the cache off and have no memory fit, so they do not

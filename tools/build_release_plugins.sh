@@ -24,12 +24,16 @@ Builds portable libcrucible_qwen4.so and libcrucible_flashnext.so inside an Ubun
 EOF
 }
 
+need_arg() {
+  [ "$1" -ge 2 ] || { echo "error: $2 requires a value" >&2; usage >&2; exit 2; }
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --out) OUT_DIR="$2"; shift 2 ;;
-    --crucible-bin) CRUCIBLE_BIN="$2"; shift 2 ;;
-    --jobs|-j) JOBS="$2"; shift 2 ;;
-    --image) ROCM_IMAGE="$2"; shift 2 ;;
+    --out) need_arg "$#" "$1"; OUT_DIR="$2"; shift 2 ;;
+    --crucible-bin) need_arg "$#" "$1"; CRUCIBLE_BIN="$2"; shift 2 ;;
+    --jobs|-j) need_arg "$#" "$1"; JOBS="$2"; shift 2 ;;
+    --image) need_arg "$#" "$1"; ROCM_IMAGE="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -38,6 +42,10 @@ done
 
 [ -n "$OUT_DIR" ] || { echo "error: --out OUT_DIR is required" >&2; usage >&2; exit 2; }
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "error: --jobs must be a positive integer (got $JOBS)" >&2; exit 2; }
+if [ -n "$CRUCIBLE_BIN" ] && [ ! -f "$CRUCIBLE_BIN" ]; then
+  echo "error: --crucible-bin not found: $CRUCIBLE_BIN" >&2
+  exit 2
+fi
 
 RUNTIME="${CONTAINER_RUNTIME:-}"
 if [ -z "$RUNTIME" ]; then
@@ -70,15 +78,19 @@ for family in qwen4 flashnext; do
     qflag="OFF"
     so_name="libcrucible_flashnext.so"
   fi
-  bdir="/work/build-${family}"
+  bdir="/tmp/crucible-plugin-${family}"
   cmake -S /src -B "$bdir" -G Ninja \
     -DCMAKE_CXX_COMPILER="$CXX" \
     -DGPU_ARCH="$GPU_ARCH" \
     -DQWEN4_MODEL_TARGET="$qflag" \
     -DCRUCIBLE_EMBED_RPATH=OFF
   ninja -C "$bdir" -j "$JOBS" crucible_plugin
-  cp "${bdir}/lib/${so_name}" "/out/${so_name}"
+  cp -f -- "${bdir}/lib/${so_name}" "/out/${so_name}"
   chmod 755 "/out/${so_name}"
+  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" = 0 ]; then
+    chown "${HOST_UID}:${HOST_GID}" "/out/${so_name}" 2>/dev/null || true
+  fi
+  rm -rf -- "$bdir"
 done
 EOS
 )
@@ -94,15 +106,13 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-WORK_DIR="$(mktemp -d "${OUT_ABS}/.plugin-build.XXXXXX")"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
-
 "$RUNTIME" run --rm \
   -v "${ROOT}:/src:ro" \
-  -v "${WORK_DIR}:/work:Z" \
   -v "${OUT_ABS}:/out:Z" \
   -e "GPU_ARCH=${GPU_ARCH}" \
   -e "JOBS=${JOBS}" \
+  -e "HOST_UID=$(id -u)" \
+  -e "HOST_GID=$(id -g)" \
   "$ROCM_IMAGE" \
   bash -c "$CONTAINER_SCRIPT"
 

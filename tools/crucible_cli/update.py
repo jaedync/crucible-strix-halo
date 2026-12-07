@@ -657,7 +657,7 @@ class Update:
 
     def place_engine(self, stage, engine, tag):
         eng = stage / "build/engine"
-        eng.mkdir(parents=True, exist_ok=True)
+        self.box.mkdir(eng)
         self.box.copyfile(engine["path"], eng / "crucible.tmp")
         self.box.chmod(eng / "crucible.tmp", 0o755)
         self.box.replace(eng / "crucible.tmp", eng / "crucible")
@@ -673,7 +673,7 @@ class Update:
         )
         for key, dst in optional_targets:
             if engine.get(f"{key}_path"):
-                dst.parent.mkdir(parents=True, exist_ok=True)
+                self.box.mkdir(dst.parent)
                 tmp = dst.with_name(dst.name + ".tmp")
                 self.box.copyfile(engine[f"{key}_path"], tmp)
                 self.box.chmod(tmp, 0o755)

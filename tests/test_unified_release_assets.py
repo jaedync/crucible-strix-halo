@@ -293,6 +293,44 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             problems = version_gate.check_manifest("v0.43.0", repo, dist)
             self.assertTrue(any(srv.name in p for p in problems), problems)
 
+            # High 1 regression: path traversal and symlink entries in SHA256SUMS must be refused.
+            escape = root / "outside.txt"
+            escape.write_bytes(b"secret")
+            escape_sha = hashlib.sha256(b"secret").hexdigest()
+            needs_sha = hashlib.sha256(needs.read_bytes()).hexdigest()
+            (dist / "SHA256SUMS").write_text(
+                f"{needs_sha}  {needs.name}\n{escape_sha}  /etc/hosts\n{escape_sha}  ../outside.txt\n"
+            )
+            trav_problems = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("unsafe asset name" in p for p in trav_problems), trav_problems)
+
+            sym = dist / "crucible-v0.43.0-linux-x86_64.gz"
+            sym.unlink()
+            sym.symlink_to(escape)
+            (dist / "SHA256SUMS").write_text(f"{needs_sha}  {needs.name}\n{escape_sha}  {sym.name}\n")
+            sym_problems = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("non-regular asset" in p for p in sym_problems), sym_problems)
+            sym.unlink()
+
+            # High 2 regression: duplicate conflicting SHA256SUMS lines must fail even when --assets is a .needs file.
+            (dist / "SHA256SUMS").write_text(f"{'0' * 64}  {needs.name}\n{needs_sha}  {needs.name}\n")
+            dup_problems = version_gate.check_manifest("v0.43.0", repo, needs)
+            self.assertTrue(any("duplicate entry" in p for p in dup_problems), dup_problems)
+
+            # Medium 4 regression: .needs declaring server_binary_sha256 omitted from SHA256SUMS must fail.
+            (dist / "SHA256SUMS").write_text(f"{needs_sha}  {needs.name}\n")
+            omit_problems = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("omits crucible-v0.43.0-linux-x86_64.gz" in p for p in omit_problems), omit_problems)
+
+    def test_build_release_plugins_rejects_missing_flag_value_with_exit_2(self):
+        import subprocess
+        r = subprocess.run(
+            ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("requires a value", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

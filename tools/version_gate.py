@@ -108,24 +108,52 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
     sums = needs.parent / "SHA256SUMS"
     if sums.is_file():
         want_sha = hashlib.sha256(raw).hexdigest()
-        recorded = None
-        for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) != 2:
+        seen_names: dict[str, str] = {}
+        parent_real = needs.parent.resolve()
+        for lineno, raw_line in enumerate(sums.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            stripped = raw_line.strip()
+            if not stripped:
                 continue
-            name = parts[1].lstrip("*")
-            if name == needs.name:
-                recorded = parts[0]
+            parts = stripped.split(None, 1)
+            if len(parts) != 2:
+                problems.append(f"SHA256SUMS line {lineno} is malformed: {stripped!r}")
+                continue
+            digest, raw_name = parts[0], parts[1].lstrip("*")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                problems.append(f"SHA256SUMS line {lineno} has invalid SHA-256 for {raw_name!r}: {digest!r}")
+                continue
+            if not raw_name or "/" in raw_name or "\\" in raw_name or raw_name in (".", "..") or raw_name.startswith("-"):
+                problems.append(f"SHA256SUMS line {lineno} has unsafe asset name {raw_name!r}")
+                continue
+            if raw_name in seen_names:
+                problems.append(f"SHA256SUMS lists duplicate entry for {raw_name}")
+                continue
+            seen_names[raw_name] = digest
             if assets.is_dir():
-                asset_path = needs.parent / name
-                if not asset_path.is_file():
-                    problems.append(f"SHA256SUMS lists missing asset {name}")
-                else:
-                    actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
-                    if actual != parts[0]:
-                        problems.append(f"SHA256SUMS does not match {name} ({parts[0]!r} != {actual})")
+                asset_path = needs.parent / raw_name
+                if asset_path.is_symlink() or not asset_path.is_file():
+                    problems.append(f"SHA256SUMS lists missing or non-regular asset {raw_name}")
+                    continue
+                if asset_path.resolve().parent != parent_real:
+                    problems.append(f"SHA256SUMS asset {raw_name} resolves outside {needs.parent}")
+                    continue
+                with asset_path.open("rb") as fh:
+                    actual = hashlib.file_digest(fh, "sha256").hexdigest()
+                if actual != digest:
+                    problems.append(f"SHA256SUMS does not match {raw_name} ({digest!r} != {actual})")
+        recorded = seen_names.get(needs.name)
         if recorded != want_sha:
             problems.append(f"SHA256SUMS does not match {needs.name} ({recorded!r} != {want_sha})")
+        if assets.is_dir():
+            optional_map = {
+                "qwen4_binary_sha256": f"crucible-qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.gz",
+                "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
+                "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+                "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+            }
+            for man_key, expected_asset in optional_map.items():
+                if man_key in fields and expected_asset not in seen_names:
+                    problems.append(f"{needs.name} declares {man_key} but SHA256SUMS omits {expected_asset}")
     return problems
 
 
