@@ -1,0 +1,460 @@
+// End-to-end gfx1151 GPU parity test for Inkling 2 Phase 2:
+//   1. QuantEmbedding (mul1 1D trellis + 256-pt FWHT + embed_norm) GPU vs Host CPU
+//   2. Crucible EXL3 mul1 K = 4, 5, 6, 8 reuse (LinInKernel + LinGemvKernel + LinOutKernel)
+//   3. 3-arena device weight allocation audit (allocation count, 256B alignment, bounds)
+//   4. Full Inkling2Tiny GPU vs Phase 1 CPU Oracle (cpu_forward.h):
+//      - All 16 logical applications layer-by-layer + final logits (FP32 <= 1e-4, BF16 <= 1e-3)
+//      - Prefill (T = 22, 3.67x SWA wraparound) == incremental R = 1 == chunked R = 4 decode
+#include "../../engine/model/inkling2/cpu_forward.h"
+#include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/quant_embed.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace crucible::inkling2;
+
+static float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) {
+    assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+    m = std::max(m, std::fabs(a[i] - b[i]));
+  }
+  return m;
+}
+
+static float RelL2Diff(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  double num = 0.0, den = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const double d = double(a[i]) - double(b[i]);
+    num += d * d;
+    den += double(b[i]) * double(b[i]);
+  }
+  return float(std::sqrt(num / std::max(den, 1e-30)));
+}
+
+static uint16_t F32ToF16Bits(float x) {
+  const _Float16 h = static_cast<_Float16>(x);
+  uint16_t bits = 0;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: QuantEmbedding GPU vs Host CPU (K = 6 Mini hidden=2304 & K = 4 Tiny hidden=32)
+// ---------------------------------------------------------------------------
+static void TestQuantEmbeddingParity() {
+  std::mt19937 rng(20261206u);
+  for (auto [hidden, k, vocab] : std::vector<std::tuple<int, int, int>>{{2304, 6, 16}, {32, 4, 12}}) {
+    const int groups = crucible::EmbedTrellisGroups(hidden);
+    const int gwords = 1 + 16 * k;
+    const size_t row_words = size_t(groups) * size_t(gwords);
+    std::vector<uint16_t> trellis(size_t(vocab) * row_words);
+    std::uniform_int_distribution<uint32_t> u16(0, 65535);
+    std::uniform_real_distribution<float> scale_dist(0.05f, 0.4f);
+    for (int v = 0; v < vocab; ++v) {
+      for (int g = 0; g < groups; ++g) {
+        uint16_t* gp = trellis.data() + size_t(v) * row_words + size_t(g) * size_t(gwords);
+        gp[0] = F32ToF16Bits(scale_dist(rng));
+        for (int w = 1; w < gwords; ++w) gp[w] = uint16_t(u16(rng));
+      }
+    }
+    std::vector<uint16_t> signs_f16(size_t(groups * crucible::kEmbedGroupDim));
+    for (auto& s : signs_f16) s = F32ToF16Bits((u16(rng) & 1u) ? 1.0f : -1.0f);
+
+    std::uniform_real_distribution<float> norm_dist(0.5f, 1.5f);
+    std::vector<float> embed_norm(static_cast<size_t>(hidden));
+    for (float& x : embed_norm) x = norm_dist(rng);
+
+    const QuantEmbedView view = MakeQuantEmbedView(
+        reinterpret_cast<const uint8_t*>(trellis.data()), trellis.size() * sizeof(uint16_t),
+        reinterpret_cast<const uint8_t*>(signs_f16.data()), signs_f16.size() * sizeof(uint16_t),
+        vocab, hidden, k);
+
+    const std::vector<int> tokens = {0, 3, vocab - 1, 5};
+    const int R = int(tokens.size());
+    std::vector<float> cpu_out(size_t(R * hidden));
+    std::vector<float> raw(static_cast<size_t>(hidden));
+    for (int t = 0; t < R; ++t) {
+      DecodeQuantEmbedRowF32(view, tokens[size_t(t)], raw.data());
+      ApplyEmbedNormF32(raw.data(), embed_norm.data(), hidden, 1e-6f, cpu_out.data() + size_t(t * hidden));
+    }
+
+    uint16_t* d_trellis = nullptr;
+    float* d_signs = nullptr;
+    float* d_norm = nullptr;
+    int* d_toks = nullptr;
+    float* d_out = nullptr;
+    HIP_OK(hipMalloc(&d_trellis, trellis.size() * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&d_signs, view.signs_f32.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_norm, embed_norm.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_toks, tokens.size() * sizeof(int)));
+    HIP_OK(hipMalloc(&d_out, cpu_out.size() * sizeof(float)));
+    HIP_OK(hipMemcpy(d_trellis, trellis.data(), trellis.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_signs, view.signs_f32.data(), view.signs_f32.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_norm, embed_norm.data(), embed_norm.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_toks, tokens.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice));
+
+    InklingQuantEmbedNormKernel<<<R, 256>>>(d_trellis, d_signs, d_norm, d_toks, R, hidden, groups, k, 1e-6f, false,
+                                            d_out);
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<float> gpu_out(cpu_out.size());
+    HIP_OK(hipMemcpy(gpu_out.data(), d_out, gpu_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipFree(d_trellis));
+    HIP_OK(hipFree(d_signs));
+    HIP_OK(hipFree(d_norm));
+    HIP_OK(hipFree(d_toks));
+    HIP_OK(hipFree(d_out));
+
+    const float diff = MaxAbsDiff(gpu_out, cpu_out);
+    std::printf("PASS: TestQuantEmbeddingParity (hidden=%d, K=%d) max_abs=%.3e\n", hidden, k, diff);
+    assert(diff <= 1e-5f);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Crucible EXL3 mul1 K = 4, 5, 6, 8 reuse (host reference vs GPU LinGemv)
+// ---------------------------------------------------------------------------
+static void HostWht128(float* v) {
+  for (int h = 1; h < 128; h <<= 1) {
+    for (int base = 0; base < 128; base += 2 * h) {
+      for (int j = 0; j < h; ++j) {
+        const float a = v[base + j];
+        const float b = v[base + h + j];
+        v[base + j] = a + b;
+        v[base + h + j] = a - b;
+      }
+    }
+  }
+  const float s = 1.0f / std::sqrt(128.0f);
+  for (int i = 0; i < 128; ++i) v[i] *= s;
+}
+
+static void HostDecodeExl3TileMul1(const uint32_t* tile_u32, int k, float w16x16[16][16]) {
+  const auto& cb = crucible::EmbedMul1Codebook();
+  const int t_dwords = 8 * k;
+  const auto read_bits_be = [&](int bit_pos, int nbits) -> uint32_t {
+    uint32_t out = 0;
+    for (int i = 0; i < nbits; ++i) {
+      const int bp = (bit_pos + i) % (t_dwords * 32);
+      const uint32_t word = tile_u32[bp / 32];
+      const uint32_t bit = (word >> (31 - (bp % 32))) & 1u;
+      out = (out << 1) | bit;
+    }
+    return out;
+  };
+  for (int lane = 0; lane < 32; ++lane) {
+    const int r0 = 2 * (lane % 4);
+    const int c0 = lane / 4;
+    const int start_bit = 8 * lane * k;
+    float vals[8];
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t st = read_bits_be(start_bit + j * k, 16);
+      vals[j] = cb[st & 0xFFFFu];
+    }
+    w16x16[r0 + 0][c0 + 0] = vals[0];
+    w16x16[r0 + 1][c0 + 0] = vals[1];
+    w16x16[r0 + 8][c0 + 0] = vals[2];
+    w16x16[r0 + 9][c0 + 0] = vals[3];
+    w16x16[r0 + 0][c0 + 8] = vals[4];
+    w16x16[r0 + 1][c0 + 8] = vals[5];
+    w16x16[r0 + 8][c0 + 8] = vals[6];
+    w16x16[r0 + 9][c0 + 8] = vals[7];
+  }
+}
+
+static void TestExl3Mul1Reuse() {
+  constexpr int I = 256;
+  constexpr int O = 128;
+  constexpr int R = 4;
+  std::mt19937 rng(991122u);
+  std::uniform_int_distribution<uint32_t> u32(0, 0xFFFFFFFFu);
+  std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+
+  // Build workspace big enough for I=256, O=128.
+  Inkling2Geometry g = kInkling2Tiny;
+  g.hidden = 256;
+  g.unpadded_vocab = 128;
+  g.vocab = 128;
+  Inkling2DeviceWorkspace ws(g, R);
+
+  for (int k : {4, 5, 6, 8}) {
+    const int A = I / 16, B = O / 16;
+    const size_t t_dwords = size_t(8 * k);
+    std::vector<uint32_t> raw_trellis(size_t(A * B) * t_dwords);
+    for (auto& w : raw_trellis) w = u32(rng);
+
+    std::vector<uint16_t> suh_f16(I), svh_f16(O);
+    for (int i = 0; i < I; ++i) suh_f16[size_t(i)] = F32ToF16Bits((i & 1) ? 0.5f : -0.5f);
+    for (int o = 0; o < O; ++o) svh_f16[size_t(o)] = F32ToF16Bits((o & 1) ? 0.25f : -0.25f);
+
+    std::vector<float> x_host(size_t(R * I));
+    for (float& v : x_host) v = fdist(rng);
+
+    // Host reference: y = H_O(W_hat^T H_I(half(x) * suh)) * svh.
+    std::vector<float> w_full(size_t(I * O), 0.0f);
+    for (int a = 0; a < A; ++a) {
+      for (int b = 0; b < B; ++b) {
+        float tile[16][16];
+        HostDecodeExl3TileMul1(raw_trellis.data() + (size_t(a) * size_t(B) + size_t(b)) * t_dwords, k, tile);
+        for (int r = 0; r < 16; ++r) {
+          for (int c = 0; c < 16; ++c) {
+            w_full[size_t(a * 16 + r) * size_t(O) + size_t(b * 16 + c)] = tile[r][c];
+          }
+        }
+      }
+    }
+    std::vector<float> y_cpu(size_t(R * O), 0.0f);
+    for (int r = 0; r < R; ++r) {
+      std::vector<float> xh(I);
+      for (int i = 0; i < I; ++i) {
+        const float xf = float(static_cast<_Float16>(x_host[size_t(r * I + i)]));
+        const float sf = crucible::EmbedF16ToF32(suh_f16[size_t(i)]);
+        xh[size_t(i)] = float(static_cast<_Float16>(xf * sf));
+      }
+      for (int blk = 0; blk < I; blk += 128) HostWht128(xh.data() + blk);
+      for (int i = 0; i < I; ++i) xh[size_t(i)] = float(static_cast<_Float16>(xh[size_t(i)]));
+      std::vector<float> tmp(O, 0.0f);
+      for (int o = 0; o < O; ++o) {
+        float acc = 0.0f;
+        for (int i = 0; i < I; ++i) acc += xh[size_t(i)] * w_full[size_t(i * O + o)];
+        tmp[size_t(o)] = acc;
+      }
+      for (int blk = 0; blk < O; blk += 128) HostWht128(tmp.data() + blk);
+      for (int o = 0; o < O; ++o) {
+        y_cpu[size_t(r * O + o)] = tmp[size_t(o)] * crucible::EmbedF16ToF32(svh_f16[size_t(o)]);
+      }
+    }
+
+    DeviceArena arena(Exl3MatrixBytes(I, O, k));
+    const Inkling2LinearRef lin = UploadExl3LinearToArena(
+        arena, reinterpret_cast<const uint8_t*>(raw_trellis.data()), suh_f16.data(), svh_f16.data(), I, O, k);
+
+    float* d_x = nullptr;
+    float* d_y4 = nullptr;
+    float* d_y1 = nullptr;
+    HIP_OK(hipMalloc(&d_x, size_t(R * I) * sizeof(float)));
+    HIP_OK(hipMalloc(&d_y4, size_t(R * O) * sizeof(float)));
+    HIP_OK(hipMalloc(&d_y1, size_t(R * O) * sizeof(float)));
+    HIP_OK(hipMemcpy(d_x, x_host.data(), size_t(R * I) * sizeof(float), hipMemcpyHostToDevice));
+
+    // Batched R = 4.
+    LaunchInkling2Exl3Linear(lin, d_x, R, O, d_y4, ws);
+    // Single-row R = 1 x 4 (must match R = 4 bitwise/exact).
+    for (int r = 0; r < R; ++r) {
+      LaunchInkling2Exl3Linear(lin, d_x + size_t(r * I), 1, O, d_y1 + size_t(r * O), ws);
+    }
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<float> y4_host(size_t(R * O)), y1_host(size_t(R * O));
+    HIP_OK(hipMemcpy(y4_host.data(), d_y4, y4_host.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(y1_host.data(), d_y1, y1_host.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipFree(d_x));
+    HIP_OK(hipFree(d_y4));
+    HIP_OK(hipFree(d_y1));
+
+    const float rel_cpu = RelL2Diff(y4_host, y_cpu);
+    const float diff_r1_r4 = MaxAbsDiff(y4_host, y1_host);
+    std::printf("PASS: TestExl3Mul1Reuse (K=%d, I=%d, O=%d) rel_vs_cpu=%.3e, R4_vs_R1=%.3e\n",
+                k, I, O, rel_cpu, diff_r1_r4);
+    assert(rel_cpu <= 5e-4f);
+    assert(diff_r1_r4 == 0.0f);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic deterministic Inkling2Tiny weights generator
+// ---------------------------------------------------------------------------
+static Inkling2Weights MakeSyntheticTinyWeights() {
+  const Inkling2Geometry g = kInkling2Tiny;
+  std::mt19937 rng(424242u);
+  auto fill = [&](std::vector<float>& v, size_t n, float scale) {
+    v.resize(n);
+    std::normal_distribution<float> dist(0.0f, scale);
+    for (float& x : v) x = dist(rng);
+  };
+  auto fill_ones = [&](std::vector<float>& v, size_t n, float jitter) {
+    v.resize(n);
+    std::normal_distribution<float> dist(1.0f, jitter);
+    for (float& x : v) x = dist(rng);
+  };
+
+  Inkling2Weights w;
+  w.geom = g;
+  const size_t d = size_t(g.hidden);
+  const size_t q_dim = size_t(g.q_heads * g.head_dim);
+  const size_t kv_dim = size_t(g.kv_heads * g.head_dim);
+  const size_t r_dim = size_t(g.q_heads * g.d_rel);
+
+  fill(w.embed, size_t(g.vocab) * d, 0.25f);
+  fill_ones(w.embed_norm, d, 0.1f);
+  fill_ones(w.final_norm, d, 0.1f);
+  fill(w.output_query, d, 0.15f);
+  fill(w.message_query, size_t(g.LoopLen()) * 4 * d, 0.15f);
+  fill(w.unembed, size_t(g.unpadded_vocab) * d, 0.12f);
+
+  w.layers.resize(size_t(g.layers));
+  for (int l = 0; l < g.layers; ++l) {
+    LayerWeights& lw = w.layers[size_t(l)];
+    lw.is_full = g.IsFullAttn(l);
+    lw.is_loop = g.IsLoopLayer(l);
+    fill(lw.mlp_query, d, 0.15f);
+    if (l > 0) fill(lw.attn_query, lw.is_full ? 3 * d : d, 0.15f);
+    if (lw.is_full) {
+      fill_ones(lw.q_input_norm, d, 0.1f);
+      fill_ones(lw.k_input_norm, d, 0.1f);
+      fill_ones(lw.v_input_norm, d, 0.1f);
+      fill(lw.k_sconv_w, size_t(g.sconv_kernel) * kv_dim, 0.2f);
+      fill(lw.k_sconv_dyn, size_t(g.kv_heads * g.sconv_kernel) * d, 0.1f);
+      fill(lw.v_sconv_w, size_t(g.sconv_kernel) * kv_dim, 0.2f);
+      fill(lw.v_sconv_dyn, size_t(g.kv_heads * g.sconv_kernel) * d, 0.1f);
+    } else {
+      fill_ones(lw.input_norm, d, 0.1f);
+      fill(lw.k_sconv_w, kv_dim * size_t(g.sconv_kernel), 0.2f);
+      fill(lw.v_sconv_w, kv_dim * size_t(g.sconv_kernel), 0.2f);
+    }
+    fill_ones(lw.mlp_norm, d, 0.1f);
+    fill(lw.wq, q_dim * d, 0.15f);
+    fill(lw.wk, kv_dim * d, 0.15f);
+    fill(lw.wv, kv_dim * d, 0.15f);
+    fill(lw.wo, d * q_dim, 0.15f);
+    fill(lw.gate_attn, q_dim * d, 0.15f);
+    fill(lw.wr, r_dim * d, 0.15f);
+    fill(lw.sink_proj, size_t(g.q_heads) * d, 0.15f);
+    fill_ones(lw.q_clip_s, q_dim, 0.1f);
+    fill_ones(lw.rel_clip_s, r_dim, 0.1f);
+    const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
+    fill(lw.rel_proj, size_t(g.d_rel * rel_ext), 0.15f);
+    fill(lw.post_attn_conv, d * size_t(g.sconv_kernel), 0.2f);
+    fill(lw.post_mlp_conv, d * size_t(g.sconv_kernel), 0.2f);
+    fill(lw.router_w, size_t(g.n_experts) * d, 0.2f);
+    fill(lw.router_bias, size_t(g.n_experts), 0.05f);
+    fill(lw.gate_up, size_t(g.n_experts) * size_t(2 * g.moe_inter) * d, 0.12f);
+    fill(lw.down, size_t(g.n_experts) * d * size_t(g.moe_inter), 0.12f);
+    if (lw.is_loop) {
+      auto fill_ctrl = [&](MessageGateWeights& mg) {
+        fill(mg.down, size_t(g.loop_gate_rank) * 2 * d, 0.12f);
+        fill(mg.gain, d * size_t(g.loop_gate_rank), 0.12f);
+        fill(mg.forget, d * size_t(g.loop_gate_rank), 0.12f);
+      };
+      fill_ctrl(lw.ctrl_q);
+      fill_ctrl(lw.ctrl_k);
+      fill_ctrl(lw.ctrl_v);
+      fill_ctrl(lw.ctrl_mlp);
+    }
+  }
+  return w;
+}
+
+// ---------------------------------------------------------------------------
+// Test 3 & 4: 3-Arena Audit + Full Inkling2Tiny GPU vs Phase 1 CPU Oracle Parity
+// ---------------------------------------------------------------------------
+static void TestInkling2TinyGpuParity() {
+  const Inkling2Weights host_w = MakeSyntheticTinyWeights();
+  const Inkling2Geometry g = host_w.geom;
+  const Inkling2DeviceWeights dev_w = UploadInkling2DenseWeights(host_w);
+
+  // Audit 3-arena allocator invariants.
+  assert(dev_w.AllocationCount() == size_t(g.layers) + 2);
+  auto check_aligned = [](const void* p) {
+    assert(p != nullptr);
+    assert((reinterpret_cast<uintptr_t>(p) % kGpuWeightAlign) == 0);
+  };
+  check_aligned(dev_w.dense_embed);
+  assert(dev_w.arena2_small_embed.Contains(dev_w.dense_embed));
+  assert(dev_w.arena1_attn_head.Contains(dev_w.unembed.dense_w));
+  for (int l = 0; l < g.layers; ++l) {
+    check_aligned(dev_w.layers[size_t(l)].dense_gate_up);
+    check_aligned(dev_w.layers[size_t(l)].wq.dense_w);
+    check_aligned(dev_w.layers[size_t(l)].router_w);
+    assert(dev_w.arena0_moe_layers[size_t(l)].Contains(dev_w.layers[size_t(l)].dense_gate_up));
+    assert(dev_w.arena0_moe_layers[size_t(l)].Contains(dev_w.layers[size_t(l)].dense_down));
+    assert(dev_w.arena1_attn_head.Contains(dev_w.layers[size_t(l)].wq.dense_w));
+    assert(dev_w.arena2_small_embed.Contains(dev_w.layers[size_t(l)].router_w));
+  }
+  std::printf("PASS: Test3ArenaAudit (allocs=%zu, all 256B-aligned and in-bounds)\n", dev_w.AllocationCount());
+
+  // 22 tokens = 3.67x SWA wraparound (sliding_window=6) and crosses log_scale_n_floor=4.0.
+  const std::vector<int> tokens = {1, 7, 13, 2, 19, 31, 5, 11, 23, 37, 4, 8, 15, 16, 20, 29, 3, 9, 14, 27, 33, 6};
+  const int T = int(tokens.size());
+
+  for (bool bf16_act : {false, true}) {
+    const float app_tol = bf16_act ? 1e-3f : 1e-4f;
+    const float logit_tol = bf16_act ? 1e-3f : 1e-4f;
+    const float eq_tol = bf16_act ? 1e-3f : 1e-5f;
+
+    // 1. Phase 1 CPU oracle (layer-by-layer + logits).
+    std::vector<std::vector<float>> cpu_apps(size_t(g.LogicalApps()));
+    const std::vector<float> cpu_logits = ForwardTokens(
+        host_w, tokens, nullptr, bf16_act,
+        [&](int app, const std::vector<float>& h) { cpu_apps[size_t(app)] = h; });
+
+    // 2. GPU Prefill (T = 22 in one call).
+    Inkling2DeviceState gpu_st_prefill(g, 32);
+    Inkling2DeviceWorkspace ws(g, T);
+    std::vector<std::vector<float>> gpu_apps(size_t(g.LogicalApps()));
+    const std::vector<float> gpu_logits_prefill = ForwardTokensGpu(
+        dev_w, tokens, gpu_st_prefill, ws, bf16_act,
+        [&](int app, const std::vector<float>& h) { gpu_apps[size_t(app)] = h; });
+
+    float worst_app = 0.0f;
+    for (int a = 0; a < g.LogicalApps(); ++a) {
+      const float d = MaxAbsDiff(gpu_apps[size_t(a)], cpu_apps[size_t(a)]);
+      worst_app = std::max(worst_app, d);
+      if (d > app_tol) {
+        std::fprintf(stderr, "FAIL: app %d (bf16=%d) max_abs=%.6e > %.6e\n", a, int(bf16_act), d, app_tol);
+        assert(false);
+      }
+    }
+    const float logit_diff = MaxAbsDiff(gpu_logits_prefill, cpu_logits);
+    assert(logit_diff <= logit_tol);
+
+    // 3. GPU Incremental Decode (22 single-token R = 1 calls).
+    Inkling2DeviceState gpu_st_inc(g, 32);
+    std::vector<float> gpu_logits_inc;
+    gpu_logits_inc.reserve(gpu_logits_prefill.size());
+    for (int t = 0; t < T; ++t) {
+      const std::vector<float> step_logits = ForwardTokensGpu(dev_w, {tokens[size_t(t)]}, gpu_st_inc, ws, bf16_act);
+      gpu_logits_inc.insert(gpu_logits_inc.end(), step_logits.begin(), step_logits.end());
+    }
+    const float inc_vs_prefill = MaxAbsDiff(gpu_logits_inc, gpu_logits_prefill);
+    const float inc_vs_cpu = MaxAbsDiff(gpu_logits_inc, cpu_logits);
+    assert(inc_vs_prefill <= eq_tol);
+    assert(inc_vs_cpu <= logit_tol);
+
+    // 4. GPU Chunked Decode (R = 4 chunks: 4+4+4+4+4+2 = 22).
+    Inkling2DeviceState gpu_st_chunk(g, 32);
+    std::vector<float> gpu_logits_chunk;
+    gpu_logits_chunk.reserve(gpu_logits_prefill.size());
+    for (int off = 0; off < T; off += 4) {
+      const int n = std::min(4, T - off);
+      std::vector<int> chunk(tokens.begin() + off, tokens.begin() + off + n);
+      const std::vector<float> c_logits = ForwardTokensGpu(dev_w, chunk, gpu_st_chunk, ws, bf16_act);
+      gpu_logits_chunk.insert(gpu_logits_chunk.end(), c_logits.begin(), c_logits.end());
+    }
+    const float chunk_vs_prefill = MaxAbsDiff(gpu_logits_chunk, gpu_logits_prefill);
+    assert(chunk_vs_prefill <= eq_tol);
+
+    std::printf(
+        "PASS: TestInkling2TinyGpuParity (bf16=%d) apps_max=%.3e logits_vs_cpu=%.3e "
+        "inc_vs_prefill=%.3e chunk4_vs_prefill=%.3e\n",
+        int(bf16_act), worst_app, logit_diff, inc_vs_prefill, chunk_vs_prefill);
+  }
+}
+
+int main() {
+  TestQuantEmbeddingParity();
+  TestExl3Mul1Reuse();
+  TestInkling2TinyGpuParity();
+  std::printf("ALL INKLING2 GPU PARITY TESTS PASSED\n");
+  return 0;
+}

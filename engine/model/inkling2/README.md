@@ -1,6 +1,6 @@
 # engine/model/inkling2: charter
 
-Host-only C++20 geometry, pack validation, quantized embedding codec, state sizing, and CPU reference forward pass for the `inkling2_loop` model family (Inkling 2 Mini).
+Geometry, pack validation, quantized embedding codec, state sizing, CPU reference oracle, and `gfx1151` GPU kernels and 3-arena weight allocator for the `inkling2_loop` model family (Inkling 2 Mini).
 
 ## Files
 
@@ -11,9 +11,16 @@ Host-only C++20 geometry, pack validation, quantized embedding codec, state sizi
 - `pack_reader.h`: fail-closed validation of `kExl3Mul1`, `kUpstreamBlockFp`, and `kDenseBf16` checkpoints plus `F16`/`BF16`/`F32` host loading.
 - `state.h`: `48`-application KV cache, `48 x 4` short-convolution ring buffers, and memory sizing helpers.
 - `cpu_forward.h`: exact host `FP32`/`BF16` reference forward pass matching upstream `transformers` `Inkling2LoopForCausalLM`.
+- `arena_plan.h`: pure-host 3-arena byte planner (Arena 0 per-layer MoE, Arena 1 attention + unembed, Arena 2 embed + small FP32) and EXL3 tile repack helper.
+- `gpu_arena.h`: 3-arena HIP device allocator and weight uploader (`Inkling2DeviceWeights`).
+- `gpu_state.h`: HIP device KV cache, `48 x 4` short-convolution rings, and token workspace (`Inkling2DeviceState`, `Inkling2DeviceWorkspace`).
+- `gpu_kernels.h`: fused `gfx1151` wave32 HIP kernels for QuantEmbedding, AttnRes, MessageGate, ShortConv, QRelClip, and GQA attention.
+- `gpu_moe_kernels.h`: fused `gfx1151` wave32 HIP kernels for post-attention ShortConv, MoE router/softcapped SwiGLU, final head/logit softcap, dense fallback, and `mul1` EXL3 `K = 2..8` reuse (`engine/exl3/exl3.h`).
+- `gpu_forward.h`: full looped GPU forward pass (`ForwardTokensGpu`) for prefill, chunked decode, and cached single-token decode.
+- `gpu_kernels_tu.hip`: standalone `gfx1151` translation unit compiling the Inkling 2 kernels independently of `engine/engine.hip`.
 
 ## Invariants
 
-- Pure host C++20 with zero HIP dependency.
-- Includes stay within `model/inkling2/` and lower-rank `exl3/` (`safetensors.h`, `embed_trellis.h`).
-- No cross-family includes into `model/flashnext/`.
+- Phase 1 host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`) stay pure host C++20 with zero HIP dependency.
+- Includes stay within `model/inkling2/` and lower ranks (`gfx1151/`, `exl3/`).
+- No cross-family includes into `model/flashnext/`, and zero changes to `engine/engine.hip` or FlashNext/Qwen4 kernel binaries.
