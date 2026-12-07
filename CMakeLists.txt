@@ -178,7 +178,7 @@ function(add_hip_tu TARGET_NAME SRC_REL OUT_OBJ_VAR)
   add_custom_command(
     OUTPUT "${OBJ_PATH}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/hip_objs"
-    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} ${CRUCIBLE_PREFIX_MAP_FLAGS} ${CRUCIBLE_MODEL_DEFS} -std=c++20
+    COMMAND "${HIPCC}" ${HIP_EXTRA_FLAGS} -fPIC ${CRUCIBLE_PREFIX_MAP_FLAGS} ${CRUCIBLE_MODEL_DEFS} -std=c++20
             --offload-arch=${GPU_ARCH}
             --rocm-path=${ROCM_PATH}
             -I${ROCM_PATH}/include
@@ -230,7 +230,8 @@ add_hip_tu(crucible_qsa_kernels           engine/layers/qsa_kernels_tu.hip      
 add_hip_tu(crucible_gdn_kernels           engine/layers/gdn_kernels_tu.hip           GDN_TU_OBJ)
 add_hip_tu(crucible_exl3_kernels          engine/exl3/exl3_kernels_tu.hip            EXL3_TU_OBJ)
 add_hip_tu(crucible_layers_kernels        engine/layers/layers_kernels_tu.hip        LAYERS_TU_OBJ)
-add_hip_tu(crucible_engine_core           engine/engine.hip                          ENGINE_CORE_OBJ)
+# The engine core: engine/engine.hip with the C ABI backend (Pillar 2), the CLI entry renamed to CrucibleCliMain.
+add_hip_tu(crucible_engine_ffi            engine/ffi/engine_ffi.hip                  ENGINE_CORE_OBJ)
 
 set(CRUCIBLE_KERNEL_TU_OBJS
   "${DECODE_MOE_WIDE_R8_B_OBJ}"
@@ -275,6 +276,21 @@ if(QWEN4_MODEL_TARGET)
   list(APPEND CRUCIBLE_KERNEL_TU_OBJS "${ABLATION_EXT_OBJ}")
 endif()
 
+# ---------------------------------------------------------------------------
+# 4. libcrucible_engine.a (Pillar 2): the engine core, every kernel TU and the C ABI layer (engine/ffi/crucible_c_api.h).
+#    The engine binaries and the Rust binaries link it whole (--whole-archive), with crucible_host, crucible_constraint
+#    and crucible_xgr_core. No RPATH.
+# ---------------------------------------------------------------------------
+add_library(crucible_c_api OBJECT engine/ffi/crucible_c_api.cc)
+target_compile_options(crucible_c_api PRIVATE -O2 -g -fPIC)
+set_source_files_properties(${ENGINE_CORE_OBJ} ${CRUCIBLE_KERNEL_TU_OBJS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+add_library(crucible_engine STATIC $<TARGET_OBJECTS:crucible_c_api> ${ENGINE_CORE_OBJ} ${CRUCIBLE_KERNEL_TU_OBJS})
+set_target_properties(crucible_engine PROPERTIES LINKER_LANGUAGE CXX)
+add_dependencies(crucible_engine crucible_engine_ffi)
+
+add_library(crucible_cli_main OBJECT engine/cli/main.cc)
+target_compile_options(crucible_cli_main PRIVATE -O2)
+
 # Fast modular link verification executable (links extracted HIP TUs + pure host libs).
 set(SMOKE_HOST_OBJ "${CMAKE_BINARY_DIR}/modular_link_smoke.o")
 add_custom_command(
@@ -316,7 +332,9 @@ add_custom_command(
   OUTPUT "${CRUCIBLE_BIN}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
-          "${ENGINE_CORE_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
+          $<TARGET_OBJECTS:crucible_cli_main>
+          # One linker word: hipcc then passes the archive to the host linker and does not unbundle it.
+          "-Wl,--whole-archive,$<TARGET_FILE:crucible_engine>,--no-whole-archive"
           -Wl,--start-group
           "$<TARGET_FILE:crucible_host>"
           "$<TARGET_FILE:crucible_constraint>"
@@ -324,12 +342,54 @@ add_custom_command(
           -Wl,--end-group
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${CRUCIBLE_BIN}"
-  DEPENDS "${ENGINE_CORE_OBJ}" ${CRUCIBLE_KERNEL_TU_OBJS}
-          crucible_host crucible_constraint crucible_xgr_core
-  COMMENT "LINK ${CRUCIBLE_BIN} (modular multi-TU, zero devsplit, zero -fgpu-rdc)"
+  DEPENDS crucible_cli_main crucible_engine crucible_host crucible_constraint crucible_xgr_core
+          $<TARGET_OBJECTS:crucible_cli_main> $<TARGET_FILE:crucible_engine>
+  COMMENT "LINK ${CRUCIBLE_BIN} (libcrucible_engine.a, zero devsplit, zero -fgpu-rdc)"
+  COMMAND_EXPAND_LISTS
 )
 if(QWEN4_MODEL_TARGET)
   add_custom_target(crucible_qwen4 DEPENDS "${CRUCIBLE_BIN}")
 else()
   add_custom_target(crucible DEPENDS "${CRUCIBLE_BIN}")
 endif()
+
+# ---------------------------------------------------------------------------
+# 5. Per-family dynamic engine plugin (Pillar 2 M3): libcrucible_qwen4.so / libcrucible_flashnext.so.
+#    Compiles plugin_v1.cc with -fvisibility=hidden and links with plugin_v1.map so crucible_plugin_v1
+#    is the sole exported global symbol. Loaded on demand by the unified `crucible` Rust binary via dlopen.
+# ---------------------------------------------------------------------------
+if(QWEN4_MODEL_TARGET)
+  set(CRUCIBLE_PLUGIN_FAMILY_NAME "qwen4")
+  set(CRUCIBLE_PLUGIN_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_qwen4.so")
+else()
+  set(CRUCIBLE_PLUGIN_FAMILY_NAME "flashnext")
+  set(CRUCIBLE_PLUGIN_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_flashnext.so")
+endif()
+
+add_library(crucible_plugin_v1_obj OBJECT engine/ffi/plugin_v1.cc)
+target_compile_options(crucible_plugin_v1_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_compile_definitions(crucible_plugin_v1_obj PRIVATE
+  CRUCIBLE_PLUGIN_FAMILY="${CRUCIBLE_PLUGIN_FAMILY_NAME}"
+)
+
+add_custom_command(
+  OUTPUT "${CRUCIBLE_PLUGIN_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:crucible_plugin_v1_obj>
+          "-Wl,--whole-archive,$<TARGET_FILE:crucible_engine>,--no-whole-archive"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          "$<TARGET_FILE:crucible_constraint>"
+          "$<TARGET_FILE:crucible_xgr_core>"
+          -Wl,--end-group
+          "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${CRUCIBLE_PLUGIN_SO}"
+  DEPENDS crucible_plugin_v1_obj crucible_engine crucible_host crucible_constraint crucible_xgr_core
+          "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          $<TARGET_OBJECTS:crucible_plugin_v1_obj> $<TARGET_FILE:crucible_engine>
+  COMMENT "LINK ${CRUCIBLE_PLUGIN_SO} (crucible_plugin_v1)"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")

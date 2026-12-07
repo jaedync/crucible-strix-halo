@@ -1,0 +1,324 @@
+//! Integration tests of the serial EngineBackend on the Python fake engine (server/tests/fake_engine.py): the cases
+//! of server/tests/test_backend.py and the serial cases of test_backend_paths.py. Each test names its Python test.
+use super::backend::{os_environ, EngineConfig, Shared, SubmitOptions};
+use super::error::SchedError;
+use super::lines::{int_of, CaptureSink};
+use super::serial::{serial_submit, EngineBackend, SerialOptions};
+use super::sync::BoundedQueue;
+use super::testkit::*;
+use crucible_chat::Value;
+use std::sync::Arc;
+
+fn none() -> SubmitOptions {
+    SubmitOptions::new()
+}
+
+fn range(a: i64, b: i64) -> Vec<i64> {
+    (a..b).collect()
+}
+
+/// EngineBackend("unused", "unused", context) on fake_engine.py with these FAKE_* variables.
+fn serial_options(context: i64, env: &[(&str, &str)]) -> SerialOptions {
+    let mut environ = os_environ();
+    environ.retain(|k, _| !k.starts_with("FAKE_"));
+    for (k, val) in env {
+        environ.insert(k.to_string(), val.to_string());
+    }
+    let fake = repo().join("server/tests/fake_engine.py");
+    SerialOptions {
+        context,
+        environ: Some(environ),
+        launcher: Some(vec![python(), fake.to_string_lossy().to_string()]),
+        sink: Some(Arc::new(CaptureSink::default())),
+        ..SerialOptions::default()
+    }
+}
+
+pub(super) struct Serial(Arc<EngineBackend>, Arc<CaptureSink>);
+
+impl Serial {
+    /// The lines that the backend wrote (metrics.emit).
+    pub(super) fn sink_lines(&self) -> Vec<String> {
+        self.1.lines()
+    }
+}
+
+impl std::ops::Deref for Serial {
+    type Target = EngineBackend;
+    fn deref(&self) -> &EngineBackend {
+        &self.0
+    }
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.close() {
+            eprintln!("close: {e}");
+        }
+        // tearDown: the engine has exited.
+        if self.0.link.poll().is_none() {
+            eprintln!("the engine still runs after close");
+        }
+    }
+}
+
+pub(super) fn serial(context: i64, env: &[(&str, &str)]) -> Serial {
+    serial_with(context, env, |_| {})
+}
+
+/// serial() with a change of the options.
+pub(super) fn serial_with(context: i64, env: &[(&str, &str)], change: impl FnOnce(&mut SerialOptions)) -> Serial {
+    let mut options = serial_options(context, env);
+    let sink = Arc::new(CaptureSink::default());
+    options.sink = Some(sink.clone());
+    change(&mut options);
+    match EngineBackend::start(options) {
+        Ok(b) => Serial(b, sink),
+        Err(e) => panic!("start: {e}"),
+    }
+}
+
+fn request_full(body: &str) -> crate::request::Request {
+    request_kind(body, "completion")
+}
+
+/// The request of test_backend.py: max_tokens 8 with the default speculation.
+fn plain(max_tokens: i64) -> crate::request::Request {
+    request_full(&format!(r#"{{"prompt": "x", "max_tokens": {max_tokens}}}"#))
+}
+
+// ---- test_backend.py
+
+#[test]
+fn test_fifo_requests_and_reset() {
+    let b = serial(32, &[]);
+    let jobs: Vec<_> = [1, 9, 1].iter().map(|id| b.submit_job(&[*id], &plain(8), &none()).expect("submit")).collect();
+    assert_eq!(collect(&jobs[0]), range(2, 10));
+    assert_eq!(collect(&jobs[1]), range(10, 18));
+    assert_eq!(collect(&jobs[2]), range(2, 10));
+}
+
+#[test]
+fn test_disconnect_drains_before_next_request() {
+    let b = serial(32, &[]);
+    let cancelled = b.submit_job(&[1], &plain(8), &none()).expect("submit");
+    assert!(cancelled.events.get_timeout(5.0).is_some());
+    cancelled.cancel_job();
+    let next = b.submit_job(&[9], &plain(8), &none()).expect("submit");
+    assert_eq!(collect(&next), range(10, 18));
+}
+
+#[test]
+fn test_sampling_options_reach_the_engine() {
+    let b = serial(32, &[]);
+    let r = request_full(
+        r#"{"prompt": "x", "max_tokens": 8, "temperature": 0.7, "top_k": 50, "top_p": 0.9, "min_p": 0.05, "seed": 18446744073709551615}"#,
+    );
+    let job = b.submit_job(&[1], &r, &none()).expect("submit");
+    for (key, value) in
+        [("temperature", "0.7"), ("top_k", "50"), ("top_p", "0.9"), ("min_p", "0.05"), ("seed", "18446744073709551615")]
+    {
+        assert!(same(job.payload.get(key), value), "{key}: {:?}", job.payload.get(key));
+    }
+    collect(&job);
+}
+
+#[test]
+fn test_decode_defaults_and_off_switches_reach_engine() {
+    let b = serial(32, &[]);
+    let cases = [
+        (r#""#, [("spec", "7"), ("draft_q", "0.3"), ("draft_head", "\"64k\""), ("mtp_prefix", "256")], None),
+        (
+            r#", "spec": 0, "draft_q": 0, "draft_head": "full", "mtp_prefix": 0, "draft_adapt": 0"#,
+            [("spec", "0"), ("draft_q", "0"), ("draft_head", "\"full\""), ("mtp_prefix", "0")],
+            Some("0"),
+        ),
+    ];
+    for (extra, expected, adapt) in cases {
+        let job = b
+            .submit_job(&[1], &request_full(&format!(r#"{{"prompt": "x", "max_tokens": 8{extra}}}"#)), &none())
+            .expect("submit");
+        for (key, value) in expected {
+            assert!(same(job.payload.get(key), value), "{key}: {:?}", job.payload.get(key));
+        }
+        match adapt {
+            Some(value) => assert!(same(job.payload.get("draft_adapt"), value)),
+            None => assert!(job.payload.get("draft_adapt").is_none()),
+        }
+        collect(&job);
+    }
+}
+
+#[test]
+fn test_context_preflight() {
+    let b = serial(32, &[]);
+    assert!(matches!(b.submit_job(&[1; 32], &plain(8), &none()), Err(SchedError::Api(_))));
+}
+
+// ---- test_backend_paths.py (serial cases)
+
+#[test]
+fn test_cancelled_waiter_never_reaches_engine_and_releases_admission() {
+    // [batch=False]
+    let scratch = Scratch::new();
+    let log = scratch.file("commands.jsonl");
+    let b = serial(128, &[("FAKE_DELAY", ".002"), ("FAKE_REQUEST_LOG", &log), ("FAKE_CONTEXT", "128")]);
+    let first = b.submit_job(&[1], &request(80), &none()).expect("submit");
+    wait_for("32 queued events", || first.events.qsize() == 32);
+    let cancelled = b.submit_job(&[50], &request(8), &none()).expect("submit");
+    cancelled.cancel_job();
+    let peer = b.submit_job(&[9], &request(8), &none()).expect("submit");
+    first.cancel_job();
+    assert_eq!(collect(&peer), range(10, 18));
+    let ids: Vec<Value> = scratch.read("commands.jsonl").lines().map(v).filter_map(|r| r.get("ids").cloned()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(same(ids.first(), "[1]") && same(ids.get(1), "[9]"));
+    assert!(cancelled.events.is_empty());
+    assert!(b.fatal_text().is_none());
+}
+
+#[test]
+fn test_midstream_disconnect_keeps_next_session_exact() {
+    // [batch=False], the backend half (the writer errors belong to the handler tests).
+    let b = serial(32, &[("FAKE_DELAY", ".002")]);
+    let job = b.submit_job(&[1], &request(8), &none()).expect("submit");
+    for _ in 0..2 {
+        assert!(job.events.get_timeout(3.0).is_some());
+    }
+    job.cancel_job();
+    assert_eq!(collect(&b.submit_job(&[90], &request(8), &none()).expect("submit")), range(91, 99));
+    assert!(b.fatal_text().is_none());
+}
+
+#[test]
+fn test_serial_request_rejection_does_not_poison_next_turn() {
+    let b = serial(32, &[("FAKE_REJECT_TOKEN", "777")]);
+    let bad = b.submit_job(&[777], &request(8), &none()).expect("submit");
+    let event = bad.events.get_timeout(3.0).expect("an event");
+    assert!(
+        same(
+            Some(&event),
+            r#"{"event": "error", "error": "The engine rejected this request. The crucible_engine_error line in the server log has the cause."}"#
+        ),
+        "{event:?}"
+    );
+    assert_eq!(collect(&b.submit_job(&[9], &request(8), &none()).expect("submit")), range(10, 18));
+    assert!(b.fatal_text().is_none());
+}
+
+#[test]
+fn test_serial_metrics_stamp_every_token_and_usage() {
+    let mut options = serial_options(32, &[]);
+    options.conversation_cache_mib = 8;
+    options.prefill = Some(16);
+    let b = Serial(EngineBackend::start(options).expect("start"), Arc::new(CaptureSink::default()));
+    let n = b.engine_arguments.len();
+    assert_eq!(b.engine_arguments[n - 4..], ["--conversation-cache-mib", "8", "--prefill", "16"]);
+    let job = b
+        .submit_job(
+            &[1],
+            &request_full(r#"{"prompt": "x", "max_tokens": 2, "spec": 0, "crucible_metrics": true}"#),
+            &none(),
+        )
+        .expect("submit");
+    let events: Vec<Value> = (0..3).map(|_| job.events.get_timeout(3.0).expect("event")).collect();
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e.get("event").and_then(Value::as_str)).collect();
+    assert_eq!(kinds, vec!["token", "token", "done"]);
+    assert!(num(events[0].get("crucible_t")) <= num(events[1].get("crucible_t")));
+    let m = events[2].get("crucible_metrics").expect("crucible_metrics");
+    let f = |k: &str| num(m.get(k)).unwrap_or_else(|| panic!("{k}"));
+    assert!(f("t_submit") <= f("t_admit") && f("t_admit") <= f("t_first_token") && f("t_first_token") <= f("t_done"));
+    assert_eq!(int_of(m.get("completion_tokens")), Some(2));
+}
+
+#[test]
+fn test_bad_serial_handshake_stops_the_child() {
+    for mode in ["wrong-context", "invalid-json", "oversized", "exit"] {
+        let scratch = Scratch::new();
+        let pid_file = scratch.file("pid");
+        let fake = repo().join("server/tests/fake_engine.py").to_string_lossy().to_string();
+        let mut options = serial_options(32, &[("FAKE_ENGINE_MODE", mode)]);
+        // The child writes its pid, then becomes the fake engine (exec keeps the pid).
+        let script = format!("import os, sys\nopen({pid_file:?}, 'w').write(str(os.getpid()))\nos.execv(sys.executable, [sys.executable, {fake:?}])");
+        options.launcher = Some(vec![python(), "-c".into(), script]);
+        let started = EngineBackend::start(options);
+        assert!(matches!(&started, Err(e) if e.is_runtime_error()), "{mode}: {:?}", started.as_ref().err());
+        let pid: i32 = scratch.read("pid").trim().parse().expect("pid");
+        // SAFETY: signal 0 only checks that the process exists; close() has reaped the child.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "{mode}: the child still runs");
+    }
+}
+
+#[test]
+fn test_unexpected_serial_protocol_event_is_fatal_and_rejects_later_work() {
+    let b = serial(32, &[("FAKE_ENGINE_MODE", "unexpected-event")]);
+    let event = b.submit_job(&[1], &request(8), &none()).expect("submit").events.get_timeout(3.0).expect("event");
+    assert_eq!(event.get("event").and_then(Value::as_str), Some("error"));
+    assert!(event.get("error").and_then(Value::as_str).unwrap_or("").contains("Restart"));
+    assert!(matches!(b.submit_job(&[9], &request(8), &none()), Err(SchedError::Api(e)) if e.status == 503));
+}
+
+#[test]
+fn test_serial_queue_limits_and_shutdown_reject_without_enqueue() {
+    let mut shared = Shared::new(
+        EngineConfig { context: 32, ..Default::default() },
+        Arc::new(super::clock::SystemClock),
+        Arc::new(CaptureSink::default()),
+    );
+    shared.jobs = BoundedQueue::new(1);
+    serial_submit(&shared, &[1], &request(8), &none()).expect("submit");
+    let full = serial_submit(&shared, &[9], &request(8), &none());
+    assert!(
+        matches!(&full, Err(SchedError::Api(e)) if e.status == 503 && e.message.contains("queue is full")),
+        "{:?}",
+        full.err()
+    );
+    assert_eq!(shared.jobs.qsize(), 1);
+    shared.closed.set();
+    assert!(
+        matches!(serial_submit(&shared, &[9], &request(8), &none()), Err(SchedError::Api(e)) if e.message.contains("not available"))
+    );
+    assert!(
+        matches!(serial_submit(&shared, &[], &request(8), &none()), Err(SchedError::Api(e)) if e.message.contains("fit"))
+    );
+}
+
+fn chat(thinking: bool) -> crate::request::Request {
+    request_kind(
+        &format!(
+            r#"{{"messages": [{{"role": "user", "content": "x"}}], "max_tokens": 2, "enable_thinking": {thinking}}}"#
+        ),
+        "chat",
+    )
+}
+
+#[test]
+fn test_thinking_turns_guard_their_replay_tail() {
+    let b = serial(32, &[]);
+    let guarded = b.submit_job(&[1], &chat(true), &none()).expect("submit");
+    let plain = b.submit_job(&[2], &chat(false), &none()).expect("submit");
+    assert!(same(guarded.payload.get("cache_tail"), "\"guard\""));
+    assert!(plain.payload.get("cache_tail").is_none());
+    collect(&guarded);
+    collect(&plain);
+}
+
+#[test]
+fn test_cache_tail_guard_needs_engine_support() {
+    let b = serial(32, &[("FAKE_NO_CACHE_TAIL", "1")]);
+    let job = b.submit_job(&[1], &chat(true), &none()).expect("submit");
+    assert!(job.payload.get("cache_tail").is_none());
+    collect(&job);
+}
+
+#[test]
+fn test_serial_session_counts() {
+    // session_counts(): (1 if self.owned_jobs else 0, 1)
+    let b = serial(32, &[("FAKE_DELAY", ".01")]);
+    assert_eq!(b.counts(), (0, 1));
+    let job = b.submit_job(&[1], &request(8), &none()).expect("submit");
+    assert_eq!(b.counts(), (1, 1));
+    collect(&job);
+    wait_for("no owned job", || b.counts() == (0, 1));
+}

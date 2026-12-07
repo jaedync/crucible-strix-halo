@@ -36,7 +36,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([s.name for s in self.switches], sorted(self.by_name))
 
     def test_every_engine_name_is_registered(self):
-        names = {n for _, text in sources() for n in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)}
+        names = {n for _, text in sources() for n in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)} - reg.abi_names()
         self.assertEqual(sorted(names - set(self.by_name)), [], f'add the switch to {REGISTRY}')
         self.assertEqual(sorted(set(self.by_name) - names), [], 'delete the switch that the engine no longer names')
 

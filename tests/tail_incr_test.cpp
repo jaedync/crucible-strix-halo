@@ -55,6 +55,7 @@ int hipMemcpyAsync(void* output, const void* input, size_t bytes, int direction,
   return 0;
 }
 #define HIP_OK(expression) assert((expression) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
 struct Layer {
   std::vector<__half> k, v;

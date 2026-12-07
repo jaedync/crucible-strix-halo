@@ -33,6 +33,7 @@ constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n); return 0; }
 int hipStreamSynchronize(int) { return 0; }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 // The ledger file reaches the disk before its rename. This program's fsync counts the calls on the ledger's
 // temporary file and on its folder, then does the real call (the executable's symbol comes before libc's).
 #include <atomic>

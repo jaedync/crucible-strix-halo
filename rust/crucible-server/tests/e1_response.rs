@@ -1,0 +1,374 @@
+//! E1 mirror tests of server/response.py (rust/crucible-server/src/response.rs).
+//! The expected values are the Python outputs of the same calls (e1gen/gen_response.py). The Python handler is a
+//! SimpleNamespace; here a recording Conn under a Wire takes its place, and the test reads the JSON body that it wrote.
+mod e1_common;
+use crucible_chat::tools::output::Flavor;
+use crucible_server::conn::Conn;
+use crucible_server::error::{ApiError, Fail};
+use crucible_server::response::{scoring_field, CompletionResponse};
+use crucible_server::service::ServiceOptions;
+use crucible_server::wire::Wire;
+use crucible_server::{Dict, Value};
+use e1_common::fakes::*;
+#[allow(unused_imports)]
+use e1_common::*;
+use std::sync::{Arc, Mutex};
+
+/// The handler's output: the bytes that the response wrote.
+struct Recorder(Arc<Mutex<Vec<u8>>>);
+
+impl Conn for Recorder {
+    fn send_response(&mut self, code: u16) {
+        self.0.lock().unwrap().extend(format!("STATUS {code}\n").as_bytes());
+    }
+    fn send_header(&mut self, _name: &str, _value: &str) {}
+    fn end_headers(&mut self) -> Result<(), Fail> {
+        Ok(())
+    }
+    fn write(&mut self, data: &[u8]) -> Result<(), Fail> {
+        self.0.lock().unwrap().extend(data);
+        Ok(())
+    }
+    fn client_gone(&mut self) -> bool {
+        false
+    }
+    fn read_body(&mut self, _n: usize) -> Result<Vec<u8>, Fail> {
+        Ok(vec![])
+    }
+    fn client_address(&self) -> Option<String> {
+        None
+    }
+    fn log(&self, _text: &str) {}
+    fn local_port(&self) -> u16 {
+        0
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+fn wire() -> (Wire, Arc<Mutex<Vec<u8>>>) {
+    let out = Arc::new(Mutex::new(vec![]));
+    let w = Wire {
+        conn: Box::new(Recorder(out.clone())),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: Arc::new(Lines::default()),
+        canary: false,
+    };
+    (w, out)
+}
+
+/// The JSON body of a send_json reply (the bytes after the status line).
+fn sent_body(out: &Arc<Mutex<Vec<u8>>>) -> Dict {
+    let bytes = out.lock().unwrap().clone();
+    let text = String::from_utf8(bytes).unwrap();
+    let (status, body) = text.split_once('\n').unwrap();
+    assert_eq!(status, "STATUS 200");
+    d(body)
+}
+
+fn api(f: Fail) -> ApiError {
+    match f {
+        Fail::Api(e) => e,
+        other => panic!("not an ApiError: {other:?}"),
+    }
+}
+
+fn request_with(top_logprobs: i64) -> crucible_server::request::Request {
+    let mut r = validate(r#"{"prompt": [1], "max_tokens": 1}"#, "completion", &opts("crucible")).unwrap();
+    r.top_logprobs = top_logprobs;
+    r
+}
+
+fn named(model: &str) -> ServiceOptions {
+    ServiceOptions { model: model.into(), ..ServiceOptions::default() }
+}
+
+/// server/tests/test_logprobs.py::LogprobsTest::test_response_field (and more top_logprobs counts)
+#[test]
+fn logprobs_response_field() {
+    assert_eq!(dumps(&scoring_field(&request_with(2), 7, &j(r#"[[7, -0.25], [9, -2.5]]"#)).unwrap()), "{\"content\": [{\"token_id\": 7, \"logprob\": -0.25, \"top_logprobs\": [{\"token_id\": 7, \"logprob\": -0.25}, {\"token_id\": 9, \"logprob\": -2.5}]}]}");
+    assert_eq!(dumps(&scoring_field(&request_with(1), 7, &j(r#"[[7, -0.25], [9, -2.5]]"#)).unwrap()), "{\"content\": [{\"token_id\": 7, \"logprob\": -0.25, \"top_logprobs\": [{\"token_id\": 7, \"logprob\": -0.25}]}]}");
+    assert_eq!(dumps(&scoring_field(&request_with(0), 9, &j(r#"[[7, -0.25], [9, -2.5]]"#)).unwrap()), "{\"content\": [{\"token_id\": 9, \"logprob\": -2.5, \"top_logprobs\": [{\"token_id\": 7, \"logprob\": -0.25}]}]}");
+    assert_eq!(dumps(&scoring_field(&request_with(5), 3, &j(r#"[[7, -0.25], [9, -2]]"#)).unwrap()), "{\"content\": [{\"token_id\": 3, \"logprob\": null, \"top_logprobs\": [{\"token_id\": 7, \"logprob\": -0.25}, {\"token_id\": 9, \"logprob\": -2}]}]}");
+    assert_eq!(dumps(&scoring_field(&request_with(2), 7, &j(r#"[[7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0]]"#)).unwrap()), "{\"content\": [{\"token_id\": 7, \"logprob\": -1.0, \"top_logprobs\": [{\"token_id\": 7, \"logprob\": -1.0}, {\"token_id\": 7, \"logprob\": -1.0}]}]}");
+    {
+        let e = api(scoring_field(&request_with(2), 7, &Value::Null).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[[7]]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(
+            &request_with(2),
+            7,
+            &Value::List(vec![Value::List(vec![Value::Int(7), Value::Float(f64::NAN)])]),
+        )
+        .unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j(r#"[["a", -1.0]]"#)).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j(r#"[[7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0], [7, -1.0]]"#)).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[[true, -1.0]]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[[7, true]]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[[7, -1.0, 2]]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[7]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(&request_with(2), 7, &j("[[7.0, -1.0]]")).unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+    {
+        let e = api(scoring_field(
+            &request_with(2),
+            7,
+            &Value::List(vec![Value::List(vec![Value::Int(7), Value::Float(f64::INFINITY)])]),
+        )
+        .unwrap_err());
+        assert_eq!((e.message.as_str(), e.status), ("The engine returned an invalid logprobs list.", 500));
+    }
+}
+
+/// server/tests/test_cache.py::CacheTest::test_cached_usage_and_invalid_counts (the whole body but id, created and seed)
+#[test]
+fn cache_cached_usage_and_invalid_counts() {
+    let mut tok = FakeTokenizer::new(vec![]);
+    tok.text = "x".into();
+    let (s, _) = service(FakeBackend::new(Value::Null), tok, named("crucible"));
+    let r = validate(r#"{"prompt": [1, 2, 3], "max_tokens": 1}"#, "completion", &opts("crucible")).unwrap();
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": 0}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Ok("{\"object\": \"text_completion\", \"model\": \"crucible\", \"choices\": [{\"index\": 0, \"finish_reason\": \"length\", \"stop_reason\": null, \"text\": \"x\"}], \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 1, \"total_tokens\": 4, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}");
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": 2}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Ok("{\"object\": \"text_completion\", \"model\": \"crucible\", \"choices\": [{\"index\": 0, \"finish_reason\": \"length\", \"stop_reason\": null, \"text\": \"x\"}], \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 1, \"total_tokens\": 4, \"prompt_tokens_details\": {\"cached_tokens\": 2}}}");
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": 3}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Ok("{\"object\": \"text_completion\", \"model\": \"crucible\", \"choices\": [{\"index\": 0, \"finish_reason\": \"length\", \"stop_reason\": null, \"text\": \"x\"}], \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 1, \"total_tokens\": 4, \"prompt_tokens_details\": {\"cached_tokens\": 3}}}");
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length"}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Ok("{\"object\": \"text_completion\", \"model\": \"crucible\", \"choices\": [{\"index\": 0, \"finish_reason\": \"length\", \"stop_reason\": null, \"text\": \"x\"}], \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 1, \"total_tokens\": 4}}");
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": -1}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Err(("The engine returned an invalid cache count.", 500));
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": 4}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Err(("The engine returned an invalid cache count.", 500));
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": true}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Err(("The engine returned an invalid cache count.", 500));
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": "2"}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Err(("The engine returned an invalid cache count.", 500));
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+    {
+        let (mut w, out) = wire();
+        let mut resp = CompletionResponse::new(&s, &r, &[1, 2, 3], None).unwrap();
+        resp.token(&mut w, &s, 4, Value::Null).unwrap();
+        let got = resp.finish(&mut w, &s, &d(r#"{"finish_reason": "length", "cached_tokens": 2.0}"#)).map(|()| {
+            let mut body = sent_body(&out);
+            assert!(body.shift_remove("id").unwrap().as_str().unwrap().starts_with("cmpl-"));
+            body.shift_remove("created");
+            body.shift_remove("seed");
+            dumps(&Value::Dict(body))
+        });
+        let want: Result<&str, (&str, u16)> = Err(("The engine returned an invalid cache count.", 500));
+        assert_eq!(
+            got.map_err(|f| {
+                let e = api(f);
+                (e.message, e.status)
+            }),
+            want.map(String::from).map_err(|(m, s)| (m.to_string(), s))
+        );
+    }
+}
+
+/// server/tests/test_structured.py::StopStringTests::test_stop_strings_skip_constrained_answers (the constraint is set by hand: the Rust validation refuses response_format, see e1_api)
+#[test]
+fn structured_stop_strings_skip_constrained_answers() {
+    let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("crucible"));
+    let body = r#"{"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8, "stop": ["}"]}"#;
+    let r = validate(body, "chat", &opts("crucible")).unwrap();
+    let mut plain = CompletionResponse::new(&s, &r, &[1], None).unwrap();
+    assert_eq!(plain.stop_filter.feed("a}b"), "a");
+    let mut c = r.clone();
+    c.constraint = Some(j(r#"{"kind": "json_object", "spec": ""}"#));
+    let mut constrained = CompletionResponse::new(&s, &c, &[1], None).unwrap();
+    assert_eq!(constrained.stop_filter.feed("a}b"), "a}b");
+}
+
+/// server/tests/test_qwen4_format.py::...::test_response_wiring_selects_qwen4_tool_output (and a plain tokenizer)
+#[test]
+fn qwen4_response_wiring_selects_qwen4_tool_output() {
+    let r = validate(r#"{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "lookup_weather", "description": "Look up weather by postal code.", "parameters": {"type": "object", "properties": {"postal_code": {"type": "string"}, "days": {"type": "integer"}, "temp_c": {"type": "number"}, "hourly": {"type": "boolean"}, "tags": {"type": "array", "items": {"type": "string"}}, "opts": {"type": "object"}}, "required": ["postal_code"]}}}, {"type": "function", "function": {"name": "ping", "description": "No-arg tool.", "parameters": {"type": "object", "properties": {}}}}]}"#, "chat", &opts("m")).unwrap();
+    for (flags, flavor) in [(vec!["qwen4"], Flavor::Qwen4), (vec![], Flavor::Checkpoint)] {
+        let mut tok = FakeTokenizer::new(vec![]);
+        tok.flags = flags;
+        let (s, _) = service(FakeBackend::new(Value::Null), tok, named("m"));
+        let resp = CompletionResponse::new(&s, &r, &[1, 2], None).unwrap();
+        assert!(resp.tools.is_some());
+        assert_eq!(resp.flavor, flavor);
+    }
+}

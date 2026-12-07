@@ -94,6 +94,7 @@ Each module has one row in the table.
 | `engine/serve/` | serve | 5 | `engine/serve/README.md` | Serve protocols and batched sessions |
 | `engine/cli/` | cli | 6 | `engine/cli/README.md` | `gen` and bench modes |
 | `engine/` | engine | 7 | `engine/README.md` | `engine.hip`, the one translation unit |
+| `engine/ffi/` | ffi | 7 | `engine/ffi/README.md` | Engine C ABI for in-process hosts, real and CPU fake backends |
 | `bench/kernels/` | bench | 8 | `bench/README.md` | Bench-only kernel headers; engine code never includes them |
 
 The include check has a baseline of known violations (`BASELINE` in `tests/test_layering.py`).

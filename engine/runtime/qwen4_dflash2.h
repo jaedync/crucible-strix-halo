@@ -631,7 +631,7 @@ class DFlash2Drafter {
   explicit DFlash2Drafter(const std::string& dir) { Load(dir); }
   ~DFlash2Drafter() {
     for (void* p : {weights_arena_, kv_arena_, work_arena_, static_cast<void*>(aux_concat_)})
-      if (p) HIP_OK(hipFree(p));
+      if (p) HIP_OK_CLEANUP(hipFree(p));
   }
   DFlash2Drafter(const DFlash2Drafter&) = delete;
   DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;

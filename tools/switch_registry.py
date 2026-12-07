@@ -7,6 +7,25 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / 'engine/switches.h'
+
+
+# The engine C ABI and plugin headers declare CRUCIBLE_* macros and enum constants. They are API names, not
+# environment switches: the switch scans skip exactly the names that these headers declare.
+ABI_HEADER = ROOT / 'engine/ffi/crucible_c_api.h'
+ABI_HEADERS = (
+    ABI_HEADER,
+    ROOT / 'engine/ffi/crucible_plugin_v1.h',
+)
+ABI_NAME = re.compile(r'^\s*#define\s+(CRUCIBLE_[A-Z0-9_]+)|^\s*(CRUCIBLE_[A-Z0-9_]+)\s*=', re.M)
+
+
+def abi_names(header=ABI_HEADERS):
+    paths = (header,) if isinstance(header, Path) else tuple(header)
+    found = set()
+    for path in paths:
+        if path.is_file():
+            found.update(a or b for a, b in ABI_NAME.findall(path.read_text()))
+    return frozenset(found)
 KINDS = {'kNumerics': 'numerics', 'kExactSpeed': 'exact-speed', 'kLayout': 'layout', 'kDiagnostic': 'diagnostic',
          'kBuild': 'build', 'kProfile': 'profile'}
 USES = {'N': (False, False), 'S': (True, False), 'R': (False, True), 'SR': (True, True)}

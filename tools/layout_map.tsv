@@ -24,6 +24,7 @@ engine/serve/state_stop.h	engine/serve/state_stop.h	serve	Stop rule of the disk 
 engine/batched_serve.h	engine/serve/batched_serve.h	serve	Batched serve protocol loop.	
 engine/batched_serve_protocol.h	engine/serve/batched_serve_protocol.h	serve	Batched serve commands.	
 engine/batched_serve_settings.h	engine/serve/batched_serve_settings.h	serve	Batched serve startup settings.	
+engine/serve/batch_serve_loop.h	engine/serve/batch_serve_loop.h	serve	The command loop, ready line and output sink of batched serve (CPU code; the CLI and the serve line share it).	New file (Pillar 2 M2); tests/batch_serve_loop_test.cpp.
 engine/bounds.h	engine/runtime/bounds.h	runtime	Request bounds checked before upload or cache write.	
 engine/cache_status.h	engine/serve/cache_status.h	serve	Cache visibility fields for the serve protocol.	
 engine/cache_storage.h	engine/layers/cache_storage.h	layers	KV and state storage addresses that ops.h reads.	Could be model/flashnext (state layout), but then ops.h -> cache_storage.h is upward.
@@ -300,6 +301,20 @@ engine/model/inkling2/tensors.h	engine/model/inkling2/tensors.h	model/inkling2	I
 engine/model/inkling2/pack_reader.h	engine/model/inkling2/pack_reader.h	model/inkling2	Fail-closed Inkling 2 checkpoint validator and host F32 tensor loader.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
 engine/model/inkling2/state.h	engine/model/inkling2/state.h	model/inkling2	Inkling 2 48-application KV cache, short-conv rings, and memory sizing helpers.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_pack_reader.cc.
 engine/model/inkling2/cpu_forward.h	engine/model/inkling2/cpu_forward.h	model/inkling2	Host FP32/BF16 reference forward pass for inkling2_loop.	New file (feat/inkling2-phase1); tests/inkling2/test_inkling2_oracle.py.
+engine/cli/main.cc	engine/cli/main.cc	cli	The main() of the CMake engine binaries: calls CrucibleCliMain (gen_cli.h under ENGINE_LIBRARY).	New file (Pillar 2 M0): the engine builds as libcrucible_engine.a.
+engine/ffi/README.md	engine/ffi/README.md	ffi	Charter of the engine C ABI module.	New file (Pillar 2 M0).
+engine/ffi/crucible_c_api.h	engine/ffi/crucible_c_api.h	ffi	The engine C ABI (opaque handles, status codes, events) for in-process hosts such as the Rust binary.	Engine C ABI header.
+engine/ffi/crucible_c_api.cc	engine/ffi/crucible_c_api.cc	ffi	The C layer of the ABI: argument checks, owner thread, reentrancy, active requests, exception mapping.	tests/crucible_c_api_test.cpp.
+engine/ffi/crucible_plugin_v1.h	engine/ffi/crucible_plugin_v1.h	ffi	Per-family engine dlopen plugin vtable header (crucible_plugin_v1).	Unified binary plugin ABI.
+engine/ffi/plugin_v1.cc	engine/ffi/plugin_v1.cc	ffi	Sole exported symbol (crucible_plugin_v1) compiled into each per-family engine shared library.	Compiled with -fvisibility=hidden.
+engine/ffi/plugin_v1.map	engine/ffi/plugin_v1.map	ffi	Linker version script exporting only crucible_plugin_v1 from per-family engine plugins.	Symbol visibility gate.
+engine/ffi/backend.h	engine/ffi/backend.h	ffi	The internal backend interface under the C layer (real engine or CPU fake).	New file (Pillar 2 M0).
+engine/ffi/engine_ffi.hip	engine/ffi/engine_ffi.hip	ffi	The real backend: includes engine.hip and wraps BatchSession<Engine> as batched serve sets it up.	New file (Pillar 2 M0); GPU smoke against v0.42.10.
+engine/ffi/fake_backend.cc	engine/ffi/fake_backend.cc	ffi	The deterministic CPU fake backend for the C ABI and Rust tests.	New file (Pillar 2 M0).
+engine/ffi/fake_backend.h	engine/ffi/fake_backend.h	ffi	The token rule and options of the CPU fake backend.	New file (Pillar 2 M0).
+engine/ffi/serve_relay.cc	engine/ffi/serve_relay.cc	ffi	The serve line of the CPU fake library: relays the batch-v1 loop to a child process (FAKE_SERVE_COMMAND).	New file (Pillar 2 M2); tests/crucible_serve_line_test.cpp.
+engine/runtime/fatal.h	engine/runtime/fatal.h	runtime	Fatal engine errors (HIP_OK, a bad CRUCIBLE_* switch, a load error): exit in the CLI, FatalError inside a C ABI call. A leaf: standard library only.	New file (Pillar 2 M1); tests/crucible_c_api_test.cpp.
+engine/runtime/engine_start_switches.h	engine/runtime/engine_start_switches.h	runtime	The switch checks at the start of an engine load, shared by Engine::Engine and the C ABI's CPU fake.	New file (Pillar 2 M1); tests/crucible_c_api_test.cpp.
 engine/model/inkling2/arena_plan.h	engine/model/inkling2/arena_plan.h	model/inkling2	Pure-host 3-arena byte planner and EXL3 tile repack helper for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_arena_plan.cc.
 engine/model/inkling2/gpu_arena.h	engine/model/inkling2/gpu_arena.h	model/inkling2	3-arena HIP device weight allocator and uploader for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_state.h	engine/model/inkling2/gpu_state.h	model/inkling2	HIP device KV cache, short-conv rings, and activation workspace for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.

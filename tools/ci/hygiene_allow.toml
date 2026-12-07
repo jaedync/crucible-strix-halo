@@ -75,3 +75,52 @@ rule = "email-address"
 globs = ["server/tests/test_structured_format_exact.py"]
 match = 'a@(?:b\.co|-b\.org)'
 reason = "Synthetic JSON Schema format validation test vectors"
+
+[[allow]]
+rule = "mdns-name"
+globs = ["rust/crucible-chat/parity/build_corpus.py", "rust/crucible-chat/parity/record_plugin.py"]
+match = '(?:rec\.LOCAL|threading\.local)'
+reason = "Python thread-local attribute and constructor, not an mDNS hostname"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["rust/crucible-server/src/cli/api_key.rs"]
+match = '(?:10\.0\.0\.0|172\.16\.0\.0|192\.168\.0\.0)'
+line = '10\.0\.0\.0/8.*172\.16\.0\.0/12.*192\.168\.0\.0/16'
+reason = "RFC 1918 CIDR definitions for the Rust server private-network API key policy"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["rust/crucible-server/src/cli/api_key.rs"]
+match = '(?:10\.1\.2\.3|172\.16\.0\.1|192\.168\.1\.2)'
+reason = "Generic RFC 1918 documentation example and unit test addresses for private-network bind checks"
+
+[[allow]]
+rule = "private-ipv6"
+globs = ["rust/crucible-server/src/cli/api_key.rs", "rust/crucible-server/src/cli/ip.rs"]
+match = 'fd00::1'
+reason = "Generic RFC 4193 IPv6 ULA test address in private-network unit tests"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["rust/crucible-server/src/cli/ip.rs"]
+match = '(?:10\.0\.0\.1|10\.0\.0\.0)'
+reason = "Generic RFC 1918 test addresses in IP CIDR unit tests"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["rust/crucible-server/src/cli/http_fetch.rs"]
+match = '192\.168\.1\.1'
+reason = "Generic RFC 1918 test address in HTTPS-only URL validation unit test"
+
+[[allow]]
+rule = "home-path"
+globs = ["rust/crucible-server/src/sched/statedisk_tests.rs"]
+match = '/home/u/'
+reason = "Synthetic placeholder home path in Rust state-disk option unit tests"
+
+[[allow]]
+rule = "home-path"
+globs = ["tools/m3c_distro_matrix.sh"]
+match = '/home/bazzite'
+reason = "Ephemeral container tmpfs home path in immutable-rootfs smoke test script"

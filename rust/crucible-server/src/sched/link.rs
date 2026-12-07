@@ -1,0 +1,415 @@
+//! The link to the engine: one batch-v1 command line out, engine event lines back.
+//!
+//! server/backend.py keeps a subprocess (Popen with text pipes), a reader thread that parses each stdout line into
+//! the engine_events queue, and the close sequence of close(). EngineLink is that contract as a trait, so the same
+//! worker runs on:
+//! - SubprocessLink: an engine command over stdin and stdout (the Python server's way; the tests run the Python
+//!   fake engine server/tests/fake_batch_engine.py with it);
+//! - later, the in-process serve-line C ABI (serve_start, serve_command, events as JSON lines, serve_stop), driven
+//!   from the one GPU-owner thread. That implementation puts each event line through parse_event_line into the
+//!   same kind of queue and reports its end through the LinkObserver.
+//!
+//! Every send and recv happens on the one worker thread (batch_backend.py _work); pid, poll and shutdown may run on
+//! any thread.
+use super::error::{SchedError, SchedResult};
+use super::lines::{self, LineSink};
+use super::sync::{lock, BoundedQueue, Event};
+use crucible_chat::pyjson;
+use crucible_chat::Value;
+use indexmap::IndexMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+/// server/backend.py: the reader's fatal text for a line that is not one JSON value of at most 65536 characters.
+pub const INVALID_EVENT: &str = "The engine returned an invalid protocol event. Check its stderr log.";
+/// server/backend.py (and sd_notify.GENERIC_FATAL): the reader's fatal text when the engine closed its output.
+pub const ENGINE_STOPPED: &str = "The engine stopped. Check its stderr log.";
+/// server/backend.py: the engine_events queue size.
+pub const ENGINE_EVENTS: usize = 128;
+/// server/backend.py _read: the longest event line (characters, with the newline).
+pub const MAX_EVENT_CHARS: usize = 65536;
+
+/// What the link tells the backend (the attributes that server/backend.py _read writes).
+pub trait LinkObserver: Send + Sync {
+    /// _note_event(time.monotonic()): one engine line arrived.
+    fn note_event(&self);
+    /// self.closed.is_set()
+    fn is_closed(&self) -> bool;
+    /// self.fatal = text (the reader's except branch)
+    fn set_fatal(&self, text: &str);
+    /// self.fatal = self.fatal or text (the reader's finally branch, when not closed)
+    fn set_fatal_if_unset(&self, text: &str);
+}
+
+/// The engine as the worker sees it.
+pub trait EngineLink: Send + Sync {
+    /// process.stdin.write(line + "\n"); process.stdin.flush(). An OSError (BrokenPipeError after an engine exit)
+    /// keeps the line unsent, as Python's buffered writer does; a write after close is a ValueError.
+    fn send(&self, line: &str) -> SchedResult<()>;
+    /// engine_events.get(timeout=...): the next parsed engine event, or None when none came in time.
+    fn recv(&self, timeout: f64) -> Option<Value>;
+    /// process.pid
+    fn pid(&self) -> Option<u32>;
+    /// process.poll(): the exit code (negative: the signal), or None while the engine runs.
+    fn poll(&self) -> Option<i64>;
+    /// process.wait(timeout): the exit code, or None when the engine still runs after the timeout.
+    fn wait(&self, timeout: f64) -> Option<i64>;
+    /// The close_lock part of EngineBackend.close(): end of input and the flush wait, then SIGKILL (a tier engine)
+    /// or SIGTERM and SIGKILL, then _close_stdin and the stdout close.
+    fn shutdown(&self, flush_seconds: f64, sink: &dyn LineSink) -> SchedResult<()>;
+    /// reader.join(timeout): true when the reader has ended.
+    fn join_reader(&self, timeout: f64) -> bool;
+}
+
+/// One stdout line of the engine as server/backend.py _read takes it: at most MAX_EVENT_CHARS characters (with the
+/// newline) of one JSON value. Err: the reader's fatal error.
+pub fn parse_event_line(line: &[u8]) -> Result<Value, InvalidEvent> {
+    let text = std::str::from_utf8(line).map_err(|_| InvalidEvent)?;
+    if text.chars().count() > MAX_EVENT_CHARS {
+        return Err(InvalidEvent);
+    }
+    pyjson::loads(text).map_err(|_| InvalidEvent)
+}
+
+/// An engine line that is not one JSON value within MAX_EVENT_CHARS, or a read error of the pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidEvent;
+
+/// The reader loop of server/backend.py _read over any line source.
+pub fn read_events(source: &mut dyn BufRead, events: &BoundedQueue<Value>, observer: &dyn LinkObserver) {
+    let result = (|| -> Result<(), InvalidEvent> {
+        loop {
+            let mut line = Vec::new();
+            if source.read_until(b'\n', &mut line).map_err(|_| InvalidEvent)? == 0 {
+                return Ok(());
+            }
+            observer.note_event();
+            let mut event = parse_event_line(&line)?;
+            while !observer.is_closed() {
+                match events.put_timeout(event, 0.1) {
+                    Ok(()) => break,
+                    Err(back) => event = back,
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        observer.set_fatal(INVALID_EVENT);
+    }
+    if !observer.is_closed() {
+        observer.set_fatal_if_unset(ENGINE_STOPPED);
+    }
+}
+
+struct Stdin {
+    pipe: Option<ChildStdin>,
+    /// Bytes that a failed write left in Python's buffer: the close flushes them again.
+    unsent: Vec<u8>,
+    closed: bool,
+    /// A test seam: the errno that the next close() gives after it closed the pipe (the FailingStdin of
+    /// test_backend_close_pipe.py).
+    close_errno: Option<i32>,
+}
+
+impl Stdin {
+    /// Write the buffer; the written bytes leave it.
+    fn flush(&mut self) -> std::io::Result<()> {
+        let Some(pipe) = self.pipe.as_mut() else { return Ok(()) };
+        while !self.unsent.is_empty() {
+            match pipe.write(&self.unsent) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                Ok(n) => {
+                    self.unsent.drain(..n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        pipe.flush()
+    }
+
+    /// file.close(): flush, then close the pipe even when the flush failed.
+    fn close(&mut self) -> std::io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let result = self.flush();
+        self.pipe = None;
+        self.unsent.clear();
+        match self.close_errno.take() {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => result,
+        }
+    }
+}
+
+/// An engine subprocess (subprocess.Popen with stdin and stdout pipes, stderr inherited).
+pub struct SubprocessLink {
+    child: Mutex<Child>,
+    pid: u32,
+    exit: Mutex<Option<i64>>,
+    stdin: Mutex<Stdin>,
+    events: Arc<BoundedQueue<Value>>,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    reader_done: Arc<Event>,
+    close_lock: Mutex<()>,
+    /// The wait after SIGTERM before SIGKILL (process.wait(timeout=10)); a test makes it short.
+    term_seconds: Mutex<f64>,
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i64 {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => i64::from(code),
+        (None, Some(signal)) => -i64::from(signal),
+        (None, None) => -1,
+    }
+}
+
+impl SubprocessLink {
+    /// Popen(arguments, env=environment) and the reader thread.
+    pub fn spawn(
+        arguments: &[String],
+        environment: &IndexMap<String, String>,
+        observer: Arc<dyn LinkObserver>,
+    ) -> SchedResult<Arc<SubprocessLink>> {
+        let (program, rest) = arguments.split_first().ok_or_else(|| SchedError::value("no engine command"))?;
+        let mut child = Command::new(program)
+            .args(rest)
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or_else(|| SchedError::value("the engine has no stdout pipe"))?;
+        let events = Arc::new(BoundedQueue::new(ENGINE_EVENTS));
+        let reader_done = Arc::new(Event::new());
+        let (queue, done) = (events.clone(), reader_done.clone());
+        let reader = std::thread::Builder::new().name("engine-reader".into()).spawn(move || {
+            let mut source = BufReader::new(stdout);
+            read_events(&mut source, &queue, observer.as_ref());
+            done.set();
+        })?;
+        Ok(Arc::new(SubprocessLink {
+            pid: child.id(),
+            child: Mutex::new(child),
+            exit: Mutex::new(None),
+            stdin: Mutex::new(Stdin { pipe: stdin, unsent: vec![], closed: false, close_errno: None }),
+            events,
+            reader: Mutex::new(Some(reader)),
+            reader_done,
+            close_lock: Mutex::new(()),
+            term_seconds: Mutex::new(10.0),
+        }))
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        if self.poll().is_none() {
+            // SAFETY: kill(2) with the child's own pid, which is not reaped while poll() is None.
+            unsafe { libc::kill(self.pid as libc::pid_t, signal) };
+        }
+    }
+
+    /// process.terminate()
+    pub fn terminate(&self) {
+        self.signal(libc::SIGTERM);
+    }
+
+    /// process.kill()
+    pub fn kill(&self) {
+        self.signal(libc::SIGKILL);
+    }
+
+    /// stdin.close() without the error (the flush path of close: except OSError: pass).
+    fn close_stdin_quietly(&self) {
+        let _ignored = lock(&self.stdin).close();
+    }
+
+    /// server/backend.py: _close_stdin. A BrokenPipeError of an exited engine is logged once with its exit code;
+    /// any other error, or a pipe error of a live engine, is raised.
+    fn close_stdin(&self, sink: &dyn LineSink) -> SchedResult<()> {
+        let result = lock(&self.stdin).close();
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => match self.poll() {
+                None => Err(e.into()),
+                Some(code) => {
+                    sink.emit(&lines::engine_exit_line(Some(code)));
+                    Ok(())
+                }
+            },
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A test seam: the next stdin close fails with this errno (after it closed the pipe).
+    pub fn fail_next_close(&self, errno: i32) {
+        lock(&self.stdin).close_errno = Some(errno);
+    }
+
+    /// A test seam: the wait after SIGTERM.
+    pub fn set_term_seconds(&self, seconds: f64) {
+        *lock(&self.term_seconds) = seconds;
+    }
+
+    /// The stdin of a test: true when it is closed.
+    pub fn stdin_closed(&self) -> bool {
+        lock(&self.stdin).closed
+    }
+}
+
+impl EngineLink for SubprocessLink {
+    fn send(&self, line: &str) -> SchedResult<()> {
+        let mut stdin = lock(&self.stdin);
+        if stdin.closed {
+            return Err(SchedError::value("I/O operation on closed file."));
+        }
+        stdin.unsent.extend_from_slice(line.as_bytes());
+        stdin.unsent.push(b'\n');
+        stdin.flush().map_err(SchedError::from)
+    }
+
+    fn recv(&self, timeout: f64) -> Option<Value> {
+        self.events.get_timeout(timeout)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
+    fn poll(&self) -> Option<i64> {
+        let mut exit = lock(&self.exit);
+        if exit.is_none() {
+            if let Ok(Some(status)) = lock(&self.child).try_wait() {
+                *exit = Some(exit_code(status));
+            }
+        }
+        *exit
+    }
+
+    fn wait(&self, timeout: f64) -> Option<i64> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout.max(0.0));
+        loop {
+            if let Some(code) = self.poll() {
+                return Some(code);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn shutdown(&self, flush_seconds: f64, sink: &dyn LineSink) -> SchedResult<()> {
+        let _close = lock(&self.close_lock);
+        if self.poll().is_none() && flush_seconds > 0.0 {
+            self.close_stdin_quietly();
+            self.wait(flush_seconds);
+        }
+        if self.poll().is_none() && flush_seconds > 0.0 {
+            // A tier engine keeps running after SIGTERM (it would flush again): it overran its flush time.
+            self.kill();
+            self.wait(10.0);
+        }
+        if self.poll().is_none() {
+            self.terminate();
+            let term_seconds = *lock(&self.term_seconds);
+            if self.wait(term_seconds).is_none() {
+                self.kill();
+                self.wait(10.0);
+            }
+        }
+        self.close_stdin(sink)
+    }
+
+    fn join_reader(&self, timeout: f64) -> bool {
+        if !self.reader_done.wait(timeout) {
+            return false;
+        }
+        if let Some(handle) = lock(&self.reader).take() {
+            if handle.join().is_err() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A scripted engine for unit tests (the backend._next = lambda: script.pop(0) of the Python tests): the commands
+/// that the worker sends, and the events it reads. A responder may answer each command with its events.
+#[derive(Default)]
+pub struct ScriptLink {
+    pub script: Mutex<std::collections::VecDeque<Value>>,
+    pub sent: Mutex<Vec<String>>,
+    #[allow(clippy::type_complexity)] // one boxed closure type, named here only
+    pub responder: Mutex<Option<Box<dyn FnMut(&Value) -> Vec<Value> + Send>>>,
+    pub exit: Mutex<Option<i64>>,
+    /// The recv calls (engine_events.get.call_count).
+    pub recvs: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptLink {
+    pub fn new() -> Arc<ScriptLink> {
+        Arc::new(ScriptLink::default())
+    }
+
+    /// backend.script += events
+    pub fn push(&self, events: impl IntoIterator<Item = Value>) {
+        lock(&self.script).extend(events);
+    }
+
+    pub fn respond(&self, f: impl FnMut(&Value) -> Vec<Value> + Send + 'static) {
+        *lock(&self.responder) = Some(Box::new(f));
+    }
+
+    /// The commands sent so far, parsed.
+    pub fn commands(&self) -> Vec<Value> {
+        lock(&self.sent).iter().filter_map(|l| pyjson::loads(l).ok()).collect()
+    }
+
+    pub fn ops(&self) -> Vec<String> {
+        self.commands().iter().filter_map(|c| c.get("op").and_then(Value::as_str).map(String::from)).collect()
+    }
+}
+
+impl EngineLink for ScriptLink {
+    fn send(&self, line: &str) -> SchedResult<()> {
+        lock(&self.sent).push(line.to_string());
+        let command = pyjson::loads(line).unwrap_or(Value::Null);
+        let answer = lock(&self.responder).as_mut().map(|f| f(&command));
+        if let Some(events) = answer {
+            self.push(events);
+        }
+        Ok(())
+    }
+
+    fn recv(&self, _timeout: f64) -> Option<Value> {
+        self.recvs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(&self.script).pop_front()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+
+    fn poll(&self) -> Option<i64> {
+        *lock(&self.exit)
+    }
+
+    fn wait(&self, _timeout: f64) -> Option<i64> {
+        self.poll()
+    }
+
+    fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+        lock(&self.exit).get_or_insert(0);
+        Ok(())
+    }
+
+    fn join_reader(&self, _timeout: f64) -> bool {
+        true
+    }
+}

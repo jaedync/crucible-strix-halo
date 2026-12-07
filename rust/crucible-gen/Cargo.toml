@@ -1,0 +1,10 @@
+[package]
+name = "crucible-gen"
+version = "0.1.0"
+description = "Greedy generation through the engine C ABI and the real libcrucible_engine.a (Pillar 2 M0 smoke)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crucible-ffi = { path = "../crucible-ffi", features = ["engine"] }

@@ -1,0 +1,20 @@
+# Pillar 2 Rust workspace. `cargo test` here runs crucible-ffi against the CPU fake engine library.
+# crucible-gen links the real libcrucible_engine.a (CRUCIBLE_ENGINE_BUILD_DIR); build it with `cargo build -p crucible-gen`.
+[workspace]
+resolver = "2"
+members = ["crucible-ffi", "crucible-gen", "crucible-chat", "crucible-server"]
+default-members = ["crucible-ffi", "crucible-chat", "crucible-server"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# The agent server disk is nearly full: small debug info, no incremental cache (DESIGN.md risk 6).
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.release]
+debug = "line-tables-only"
+incremental = false

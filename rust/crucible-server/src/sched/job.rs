@@ -1,0 +1,186 @@
+//! server/backend.py: Job. One engine request: its payload, its bounded client event queue, its cancel flag, and the
+//! scheduler's turn record (metrics.new_turn).
+use super::lines;
+use super::sync::{lock, BoundedQueue, Event};
+use crate::error::Res;
+use crucible_chat::{Dict, Value};
+use std::sync::{Arc, Mutex, Weak};
+
+/// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
+pub trait PixelFiles: Send + Sync {
+    fn paths(&self) -> Vec<String>;
+    fn remove(&self);
+}
+
+/// server/backend.py: Job
+pub struct SchedJob {
+    pub payload: Dict,
+    pub events: BoundedQueue<Value>,
+    pub cancelled: Event,
+    pub turn: Mutex<Dict>,
+    /// A think-cap continuation names the job whose end state it resumes (job.after).
+    pub after: Option<Arc<SchedJob>>,
+    /// That job names it (job.successor). Weak: the continuation holds its first job, not the other way round. A
+    /// successor that nobody holds any more can never open, so it reads as cancelled (see successor_cancelled).
+    successor: Mutex<Option<Weak<SchedJob>>>,
+    pub pixels: Option<Box<dyn PixelFiles>>,
+    think_cap: Mutex<Option<i64>>,
+    pub bounded_at: Option<i64>,
+    pub markers: [i64; 3],
+}
+
+/// Options of a new job (the dataclass fields that a caller sets).
+pub struct JobParts {
+    pub payload: Dict,
+    pub capacity: usize,
+    pub turn: Dict,
+    pub after: Option<Arc<SchedJob>>,
+    pub pixels: Option<Box<dyn PixelFiles>>,
+    pub think_cap: Option<i64>,
+    pub bounded_at: Option<i64>,
+    pub markers: [i64; 3],
+}
+
+impl JobParts {
+    pub fn new(payload: Dict, now: f64) -> JobParts {
+        JobParts {
+            payload,
+            capacity: 32,
+            turn: lines::new_turn_at(Value::Null, now),
+            after: None,
+            pixels: None,
+            think_cap: None,
+            bounded_at: None,
+            markers: lines::MARKERS,
+        }
+    }
+}
+
+impl SchedJob {
+    pub fn from_parts(parts: JobParts) -> Arc<SchedJob> {
+        let job = Arc::new(SchedJob {
+            payload: parts.payload,
+            events: BoundedQueue::new(parts.capacity),
+            cancelled: Event::new(),
+            turn: Mutex::new(parts.turn),
+            after: parts.after,
+            successor: Mutex::new(None),
+            pixels: parts.pixels,
+            think_cap: Mutex::new(parts.think_cap),
+            bounded_at: parts.bounded_at,
+            markers: parts.markers,
+        });
+        if let Some(first) = &job.after {
+            *lock(&first.successor) = Some(Arc::downgrade(&job));
+        }
+        job
+    }
+
+    /// Job(payload) with the defaults (a test job).
+    pub fn new(payload: Dict) -> Arc<SchedJob> {
+        Self::from_parts(JobParts::new(payload, crate::pyval::monotonic()))
+    }
+
+    /// id(job): the key of the owned_jobs, kept, staging and compile_waits maps.
+    pub fn key(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+
+    /// job.successor
+    pub fn successor(&self) -> Option<Arc<SchedJob>> {
+        lock(&self.successor).as_ref().and_then(Weak::upgrade)
+    }
+
+    /// job.successor is not None (also a successor that nobody holds any more).
+    pub fn has_successor(&self) -> bool {
+        lock(&self.successor).is_some()
+    }
+
+    /// first.successor = job (a test links a job that it never submits).
+    pub fn set_successor(&self, job: &Arc<SchedJob>) {
+        *lock(&self.successor) = Some(Arc::downgrade(job));
+    }
+
+    pub fn think_cap_value(&self) -> Option<i64> {
+        *lock(&self.think_cap)
+    }
+
+    pub fn set_think_cap(&self, cap: Option<i64>) {
+        *lock(&self.think_cap) = cap;
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.is_set()
+    }
+
+    pub fn cancel_job(&self) {
+        self.cancelled.set();
+    }
+
+    /// job.turn.get(key) (a copy)
+    pub fn turn_get(&self, key: &str) -> Option<Value> {
+        lock(&self.turn).get(key).cloned()
+    }
+
+    pub fn turn_set(&self, key: &str, value: Value) {
+        lock(&self.turn).insert(key.to_string(), value);
+    }
+
+    pub fn with_turn<R>(&self, f: impl FnOnce(&mut Dict) -> R) -> R {
+        f(&mut lock(&self.turn))
+    }
+
+    // ---- payload reads (the worker's own payload, so a missing key reads as the Python default of the test jobs)
+
+    pub fn ids_len(&self) -> i64 {
+        match self.payload.get("ids") {
+            Some(Value::List(ids)) => ids.len() as i64,
+            _ => 0,
+        }
+    }
+
+    pub fn max_tokens(&self) -> i64 {
+        lines::int_of(self.payload.get("max_tokens")).unwrap_or(0)
+    }
+
+    pub fn spec(&self) -> i64 {
+        lines::int_of(self.payload.get("spec")).unwrap_or(0)
+    }
+
+    /// token in payload["stop_ids"]
+    pub fn is_stop(&self, token: i64) -> bool {
+        match self.payload.get("stop_ids") {
+            Some(Value::List(ids)) => ids.iter().any(|v| lines::int_of(Some(v)) == Some(token)),
+            _ => false,
+        }
+    }
+}
+
+impl crate::traits::Job for SchedJob {
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+        Ok(self.events.get_timeout(timeout))
+    }
+    fn cancel(&self) {
+        self.cancelled.set();
+    }
+    fn turn(&self) -> Value {
+        Value::Dict(lock(&self.turn).clone())
+    }
+    fn set_turn(&self, key: &str, value: Value) {
+        self.turn_set(key, value);
+    }
+    fn think_cap(&self) -> Value {
+        self.think_cap_value().map(Value::Int).unwrap_or(Value::Null)
+    }
+    fn clear_think_cap(&self) {
+        self.set_think_cap(None);
+    }
+    fn bounded_at(&self) -> Value {
+        self.bounded_at.map(Value::Int).unwrap_or(Value::Null)
+    }
+}
+
+/// A test payload: dict(ids=..., max_tokens=..., stop_ids=..., spec=...).
+pub fn payload(ids: &[i64], max_tokens: i64) -> Dict {
+    crate::dict! {"ids" => crate::pyval::ints(ids), "max_tokens" => max_tokens}
+}

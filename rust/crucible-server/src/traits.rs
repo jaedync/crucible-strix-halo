@@ -1,0 +1,168 @@
+//! The duck-typed collaborators of server/http.py Service: the backend, its jobs, and the tokenizer.
+//!
+//! The Python Service asks hasattr and getattr(..., default) of them. Each trait method here is one such access,
+//! with the Python default as its default, so the native types and the test seam (rpc.rs) answer the same way.
+use crate::error::{ApiError, Res};
+use crate::request::Request;
+use crucible_chat::{Dict, Value};
+use std::sync::Arc;
+
+/// An engine job (backend.Job): its events, its cancel flag, and the scheduler's turn record.
+pub trait Job: Send + Sync {
+    /// job.events.get(timeout=...): None when no event came in time (queue.Empty).
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>>;
+    /// job.cancelled.set()
+    fn cancel(&self);
+    /// getattr(job, "turn", None) as a value (a dict, or None).
+    fn turn(&self) -> Value {
+        Value::Null
+    }
+    /// job.turn[key] = value, when the turn is a dict.
+    fn set_turn(&self, _key: &str, _value: Value) {}
+    /// getattr(job, "think_cap", None)
+    fn think_cap(&self) -> Value {
+        Value::Null
+    }
+    /// job.think_cap = None
+    fn clear_think_cap(&self) {}
+    /// getattr(job, "bounded_at", None)
+    fn bounded_at(&self) -> Value {
+        Value::Null
+    }
+}
+
+pub type JobRef = Arc<dyn Job>;
+
+/// The backend (EngineBackend, BatchedEngineBackend, or a test fake).
+pub trait Backend: Send + Sync {
+    /// backend.submit(ids, request, **options)
+    fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef>;
+    /// getattr(backend, "continue_job", None) is not None
+    fn has_continue_job(&self) -> bool {
+        false
+    }
+    /// backend.continue_job(first, ids, request, **options)
+    fn continue_job(&self, _first: &JobRef, _ids: &[i64], _request: &Request, _options: &Dict) -> Res<JobRef> {
+        Err(ApiError::status("continue_job is not supported", 500).into())
+    }
+    /// getattr(backend, "context", None)
+    fn context(&self) -> Value {
+        Value::Null
+    }
+    /// getattr(backend, "session_counts", None), called when callable: its result, or None.
+    fn session_counts(&self) -> Option<Value> {
+        None
+    }
+    /// getattr(backend, "fatal", None)
+    fn fatal(&self) -> Value {
+        Value::Null
+    }
+    /// backend.trace.since(t)
+    fn trace_since(&self, _since: f64) -> Res<Value> {
+        Err(crate::error::Fail::unexpected("AttributeError", "backend.trace"))
+    }
+    /// getattr(backend, "ablate_request", False) is True
+    fn ablate_request(&self) -> bool {
+        false
+    }
+    /// getattr(backend, "constraint_ready", False) is True
+    fn constraint_ready(&self) -> bool {
+        false
+    }
+    /// getattr(backend, "output_sampling_ready", False) is True
+    fn output_sampling_ready(&self) -> bool {
+        false
+    }
+    /// getattr(backend, "model", LEGACY_MODEL).vocab
+    fn model_vocab(&self) -> Res<i64> {
+        Ok(LEGACY_VOCAB)
+    }
+    /// getattr(getattr(backend, "model_info", None), "vocab", LEGACY_MODEL.vocab)
+    fn model_info_vocab(&self) -> i64 {
+        LEGACY_VOCAB
+    }
+}
+
+pub const LEGACY_VOCAB: i64 = 248320;
+
+/// The incremental decode state of tokenizer.stream(): either an RPC handle Value or a native RAII stream.
+#[derive(Clone)]
+pub enum StreamState {
+    Value(Value),
+    Custom(Arc<dyn std::any::Any + Send + Sync>),
+}
+
+impl StreamState {
+    pub fn as_value(&self) -> Option<&Value> {
+        match self {
+            StreamState::Value(v) => Some(v),
+            StreamState::Custom(_) => None,
+        }
+    }
+}
+
+impl From<Value> for StreamState {
+    fn from(v: Value) -> StreamState {
+        StreamState::Value(v)
+    }
+}
+
+/// The tokenizer (server/tokenization.py ModelTokenizer, the Hy4 and Qwen4 ones, or a test fake).
+/// render_prompt: the prompt text and the restore map of the replaced spans.
+pub type RenderedPrompt = (String, Vec<(String, String)>);
+
+pub trait Tokenizer: Send + Sync {
+    /// hasattr(tokenizer, name) for the optional members that the server tests.
+    fn has(&self, name: &str) -> bool;
+    /// getattr(tokenizer, name, False) is True (hy4, qwen4)
+    fn flag(&self, name: &str) -> bool;
+    fn encode(&self, request: &Request) -> Res<Vec<i64>>;
+    /// (ids, image offsets)
+    fn encode_images(&self, request: &Request) -> Res<(Vec<i64>, Vec<i64>)>;
+    fn render_chat(&self, request: &Request) -> Res<String>;
+    /// render_prompt(request) -> (text, restore map) when the tokenizer has it.
+    fn render_prompt(&self, _request: &Request) -> Res<Option<RenderedPrompt>> {
+        Ok(None)
+    }
+    fn stream(&self) -> Res<StreamState>;
+    fn step(&self, stream: &StreamState, token: i64) -> Res<String>;
+    fn decode(&self, ids: &[i64]) -> Res<String>;
+    fn think_close_ids(&self) -> Res<Vec<i64>> {
+        Err(crate::error::Fail::unexpected("AttributeError", "tokenizer.think_close_ids"))
+    }
+    /// getattr(tokenizer, "closed_think_ids", None)(reasoning, ids); None without it.
+    fn closed_think_ids(&self, _reasoning: &str, _ids: &[i64]) -> Res<Option<Vec<i64>>> {
+        Ok(None)
+    }
+    /// getattr(tokenizer, "think_end_id", None)
+    fn think_end_id(&self) -> Value {
+        Value::Null
+    }
+    fn cache_prefix_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Value> {
+        Ok(Value::Int(0))
+    }
+    fn shared_prefix_tokens(&self, _request: &Request, _ids: &[i64]) -> Res<Value> {
+        Ok(Value::Int(0))
+    }
+    /// getattr(tokenizer, "prefix_marks", None)(request, ids, shared); None without it.
+    fn prefix_marks(&self, _request: &Request, _ids: &[i64], _shared: &Value) -> Res<Value> {
+        Ok(Value::Null)
+    }
+    /// getattr(tokenizer, "end_of_turn_text_ids", None)(token); None without it.
+    fn end_of_turn_text_ids(&self, _token: i64) -> Res<Option<Vec<i64>>> {
+        Ok(None)
+    }
+    /// getattr(tokenizer, "stop_ids", STOP_IDS)
+    fn stop_ids(&self) -> Res<Vec<i64>> {
+        Ok(vec![248046, 248044])
+    }
+    /// tool_tail.next_prompt_ids: the IDs of the request rendered with no generation prompt (encode_chat for a Qwen4
+    /// tokenizer, else encode_prompt(*render_prompt(...))).
+    fn next_prompt_ids(&self, _request: &Request) -> Res<Vec<i64>> {
+        Err(crate::error::Fail::unexpected("AttributeError", "tokenizer.render_prompt"))
+    }
+    /// getattr(tokenizer, "remember_output", None)(ids, message)
+    fn remember_output(&self, _ids: &[i64], _message: &Value) -> Res<()> {
+        Ok(())
+    }
+}

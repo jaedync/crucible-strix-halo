@@ -11,6 +11,7 @@ int hipStreamSynchronize(int) { return 0; }
 constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyHostToDevice = 1;
 int hipMemcpy(void* out, const void* in, size_t n, int) { std::memcpy(out, in, n); return 0; }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 #include "../engine/layers/cache_storage.h"
 #include "../engine/runtime/lazy_snapshot.h"
 using namespace crucible;

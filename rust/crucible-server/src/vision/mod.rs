@@ -1,0 +1,477 @@
+//! server/vision.py: image parts -> resized RGB, the prompt placeholder expansion and the engine payload.
+//!
+//! Pixel limits and the resize rule follow Halogen 0.15.3 and the transformers qwen2_vl smart_resize. The decode runs
+//! the port of Pillow in pil/, so the RGB bytes (and their digest, the key of the engine's conversation cache) are
+//! the bytes that the Python server sends.
+
+pub mod pil;
+pub mod pixel_files;
+
+use crate::error::ApiError;
+use crucible_chat::{Dict, Value};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const IMAGE_PAD: i64 = 248056;
+pub const VIDEO_PAD: i64 = 248057;
+pub const VISION_START: i64 = 248053;
+pub const VISION_END: i64 = 248054;
+/// patch 16 x spatial merge 2
+pub const UNIT: i64 = 32;
+pub const MIN_PIXELS: i64 = 256 * 256;
+pub const MAX_PIXELS: i64 = 2560 * 1440;
+
+/// The image placeholder of a model family. row_end: each merged row has one more pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionFamily {
+    pub start: i64,
+    pub pad: i64,
+    pub end: i64,
+    pub min_pixels: i64,
+    pub max_pixels: i64,
+    pub row_end: bool,
+}
+
+pub const QWEN_VISION: VisionFamily = VisionFamily {
+    start: VISION_START,
+    pad: IMAGE_PAD,
+    end: VISION_END,
+    min_pixels: MIN_PIXELS,
+    max_pixels: MAX_PIXELS,
+    row_end: false,
+};
+/// Hy4-flash: patch 16, merge 2, 512 x 512 to 2048 x 2048 pixels, one more pad per merged row.
+pub const HY4_VISION: VisionFamily = VisionFamily {
+    start: 120118,
+    pad: 120120,
+    end: 120119,
+    min_pixels: 512 * 512,
+    max_pixels: 2048 * 2048,
+    row_end: true,
+};
+pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
+pub const MAX_ASPECT: i64 = 200;
+/// Decoding cost is bounded before the resize, as Halogen does.
+pub const DECODE_FACTOR: i64 = 4;
+/// The engine's kMaxImages (engine/model/flashnext/multimodal.h).
+pub const MAX_IMAGES: i64 = 256;
+pub const MAX_IMAGE_BYTES: i64 = 16 << 20;
+pub const MAX_IMAGE_TOKENS: i64 = 262144;
+pub const VISION_BODY_MIB: i64 = 256;
+pub const VISION_BODY_MIB_MAX: i64 = 1024;
+pub const TOWER_MISSING: &str = concat!(
+    "this checkpoint stores the vision tower as plain BF16 tensors (for example model.visual.blocks.0.attn.qkv.weight), ",
+    "and the engine runs the EXL3 tower. Put the file vision_k6.safetensors in the model folder: ",
+    "hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6 --local-dir <model folder>. ",
+    "The images are exact only when the weights of the HF tower are the stock weights; the engine does not compare them"
+);
+pub const DECODE_ERROR: &str = "The image could not be decoded.";
+
+fn read_json(path: &Path) -> Option<Value> {
+    let text = std::fs::read(path).ok()?;
+    let text = String::from_utf8(text).ok()?;
+    crucible_chat::pyjson::loads(&text).ok()
+}
+
+/// hy4_format.is_hy4: the config (config.json, or config.k8.json of a K4-MC pack) names model_type hy_v4_flash.
+pub fn is_hy4(folder: &Path) -> bool {
+    let k4mc = read_json(&folder.join("crucible_pack.json"))
+        .is_some_and(|pack| pack.get("format").and_then(Value::as_str) == Some("hy4-exl3-mc"));
+    let config = folder.join(if k4mc { "config.k8.json" } else { "config.json" });
+    read_json(&config).is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("hy_v4_flash"))
+}
+
+/// tower_fault: TOWER_MISSING when --vision cannot run on this folder, else None. Reads the index only.
+pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
+    if is_hy4(checkpoint) {
+        return Some(HY4_TOWER_MISSING);
+    }
+    if checkpoint.join("vision_k6.safetensors").exists() {
+        return None;
+    }
+    let index = read_json(&checkpoint.join("model.safetensors.index.json"))?;
+    let names = index.get("weight_map")?.as_dict()?;
+    if names.contains_key("model.visual.blocks.0.attn.qkv.weight")
+        && !names.contains_key("model.visual.blocks.0.attn.q_proj.trellis")
+    {
+        return Some(TOWER_MISSING);
+    }
+    None
+}
+
+/// One decoded image: the resized RGB pixels and their digest. Clones share the pixels.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VisionImage {
+    pub height: i64,
+    pub width: i64,
+    pub rgb: Arc<[u8]>,
+    pub digest: String,
+    pub row_end: bool,
+}
+
+impl VisionImage {
+    pub fn tokens(&self) -> i64 {
+        (self.height / UNIT) * (self.width / UNIT + i64::from(self.row_end))
+    }
+}
+
+impl fmt::Debug for VisionImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VisionImage")
+            .field("height", &self.height)
+            .field("width", &self.width)
+            .field("rgb_len", &self.rgb.len())
+            .field("digest", &self.digest)
+            .field("row_end", &self.row_end)
+            .finish()
+    }
+}
+
+/// vision.VisionSettings
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionSettings {
+    pub max_pixels: i64,
+    pub max_images: i64,
+    pub max_image_bytes: i64,
+    pub max_image_tokens: i64,
+    pub family: VisionFamily,
+}
+
+impl Default for VisionSettings {
+    fn default() -> VisionSettings {
+        VisionSettings {
+            max_pixels: MAX_PIXELS,
+            max_images: MAX_IMAGES,
+            max_image_bytes: MAX_IMAGE_BYTES,
+            max_image_tokens: MAX_IMAGE_TOKENS,
+            family: QWEN_VISION,
+        }
+    }
+}
+
+impl VisionSettings {
+    /// The settings from dataclasses.asdict(VisionSettings(...)): the family is a nested dict. A missing field
+    /// keeps its default.
+    pub fn from_value(value: &Value) -> Result<VisionSettings, String> {
+        let d = value.as_dict().ok_or("vision: a dict of the VisionSettings fields")?;
+        let known = ["max_pixels", "max_images", "max_image_bytes", "max_image_tokens", "family"];
+        if let Some(key) = d.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(format!("vision: unknown field {key}"));
+        }
+        let int = |d: &Dict, key: &str, default: i64| -> Result<i64, String> {
+            match d.get(key) {
+                None => Ok(default),
+                Some(v) => crate::pyval::as_int(Some(v)).ok_or(format!("vision: {key} must be an int")),
+            }
+        };
+        let mut settings = VisionSettings::default();
+        settings.max_pixels = int(d, "max_pixels", settings.max_pixels)?;
+        settings.max_images = int(d, "max_images", settings.max_images)?;
+        settings.max_image_bytes = int(d, "max_image_bytes", settings.max_image_bytes)?;
+        settings.max_image_tokens = int(d, "max_image_tokens", settings.max_image_tokens)?;
+        if let Some(family) = d.get("family") {
+            let f = family.as_dict().ok_or("vision: family must be a dict")?;
+            let base = QWEN_VISION;
+            settings.family = VisionFamily {
+                start: int(f, "start", base.start)?,
+                pad: int(f, "pad", base.pad)?,
+                end: int(f, "end", base.end)?,
+                min_pixels: int(f, "min_pixels", base.min_pixels)?,
+                max_pixels: int(f, "max_pixels", base.max_pixels)?,
+                row_end: match f.get("row_end") {
+                    None => base.row_end,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err("vision: family.row_end must be a bool".into()),
+                },
+            };
+        }
+        Ok(settings)
+    }
+
+    /// The asdict value that from_value reads (ServiceOptions.vision holds it).
+    pub fn to_value(&self) -> Value {
+        let f = &self.family;
+        let mut family = Dict::new();
+        family.insert("start".into(), Value::Int(f.start));
+        family.insert("pad".into(), Value::Int(f.pad));
+        family.insert("end".into(), Value::Int(f.end));
+        family.insert("min_pixels".into(), Value::Int(f.min_pixels));
+        family.insert("max_pixels".into(), Value::Int(f.max_pixels));
+        family.insert("row_end".into(), Value::Bool(f.row_end));
+        let mut d = Dict::new();
+        d.insert("max_pixels".into(), Value::Int(self.max_pixels));
+        d.insert("max_images".into(), Value::Int(self.max_images));
+        d.insert("max_image_bytes".into(), Value::Int(self.max_image_bytes));
+        d.insert("max_image_tokens".into(), Value::Int(self.max_image_tokens));
+        d.insert("family".into(), Value::Dict(family));
+        Value::Dict(d)
+    }
+}
+
+fn error(message: impl Into<String>) -> ApiError {
+    ApiError::param(message, "messages")
+}
+
+/// smart_resize(height, width, min_pixels, max_pixels) with Python's float rules (round half to even).
+pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
+    if height.min(width) <= 0 {
+        return Err(error("The image has a zero dimension."));
+    }
+    if height.max(width) as f64 / height.min(width) as f64 > MAX_ASPECT as f64 {
+        return Err(error(format!("The image aspect ratio must be below {MAX_ASPECT}:1.")));
+    }
+    let unit = UNIT as f64;
+    let mut h_bar = UNIT.max((height as f64 / unit).round_ties_even() as i64 * UNIT);
+    let mut w_bar = UNIT.max((width as f64 / unit).round_ties_even() as i64 * UNIT);
+    if h_bar * w_bar > max_pixels {
+        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
+        h_bar = UNIT.max((height as f64 / beta / unit).floor() as i64 * UNIT);
+        w_bar = UNIT.max((width as f64 / beta / unit).floor() as i64 * UNIT);
+    } else if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
+        h_bar = (height as f64 * beta / unit).ceil() as i64 * UNIT;
+        w_bar = (width as f64 * beta / unit).ceil() as i64 * UNIT;
+    }
+    Ok((h_bar, w_bar))
+}
+
+/// image_digest: sha256 of struct.pack("<II", height, width) + rgb, in hex.
+pub fn image_digest(height: i64, width: i64, rgb: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((height as u32).to_le_bytes());
+    hasher.update((width as u32).to_le_bytes());
+    hasher.update(rgb);
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// base64.b64decode(payload, validate=False) of CPython 3.14 (binascii.a2b_base64, not strict): characters outside
+/// the alphabet are skipped, "=" counts only after two data characters of a quad, and a quad left open is an error
+/// unless a complete pad sequence closed it. Data after a pad sequence goes on in the same quad.
+pub fn b64decode(payload: &str) -> Option<Vec<u8>> {
+    if !payload.is_ascii() {
+        return None;
+    }
+    let value = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(payload.len() / 4 * 3 + 3);
+    let (mut quad_pos, mut leftchar, mut pads, mut padded) = (0u8, 0u8, 0u32, false);
+    for c in payload.bytes() {
+        if c == b'=' {
+            if quad_pos >= 2 {
+                pads += 1;
+                if u32::from(quad_pos) + pads >= 4 {
+                    padded = true;
+                }
+            }
+            continue;
+        }
+        let Some(v) = value(c) else { continue };
+        pads = 0;
+        padded = false;
+        match quad_pos {
+            0 => {
+                quad_pos = 1;
+                leftchar = v;
+            }
+            1 => {
+                quad_pos = 2;
+                out.push((leftchar << 2) | (v >> 4));
+                leftchar = v & 0x0f;
+            }
+            2 => {
+                quad_pos = 3;
+                out.push((leftchar << 4) | (v >> 2));
+                leftchar = v & 0x03;
+            }
+            _ => {
+                quad_pos = 0;
+                out.push((leftchar << 6) | v);
+                leftchar = 0;
+            }
+        }
+    }
+    if quad_pos != 0 && !padded {
+        return None;
+    }
+    Some(out)
+}
+
+/// decode_url: a data: URL or bare base64 -> VisionImage. The server never fetches remote URLs.
+pub fn decode_url(url: &str, settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    if url.is_empty() {
+        return Err(error("image_url.url must be a nonempty string."));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Err(error(
+            "This server does not fetch image URLs. Send the image as a data: URL (data:image/png;base64,...).",
+        ));
+    }
+    let mut payload = url;
+    if url.starts_with("data:") {
+        let (head, rest) = url.split_once(',').unwrap_or((url, ""));
+        if !head.contains(";base64") {
+            return Err(error("Only base64 data: URLs are supported for images."));
+        }
+        payload = rest;
+    }
+    // len() of a Python str counts code points.
+    let length = payload.chars().count() as i64;
+    if length * 3 / 4 > settings.max_image_bytes {
+        return Err(error(format!("The encoded image is larger than {} bytes.", settings.max_image_bytes)));
+    }
+    let Some(raw) = b64decode(payload) else { return Err(error("The image data is not valid base64.")) };
+    if raw.is_empty() {
+        return Err(error("The image data is empty."));
+    }
+    decode_bytes(&raw, settings, used_tokens)
+}
+
+/// flatten_rgb: RGB of a loaded image. Transparent pixels go onto opaque white; images without transparency take
+/// the plain convert path.
+pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
+    use pil::Mode;
+    let keyed = matches!(loaded.mode, Mode::One | Mode::L | Mode::P | Mode::Rgb) && loaded.transparency.is_some();
+    if !matches!(loaded.mode, Mode::Rgba | Mode::LA) && !keyed {
+        return pil::convert::convert(&loaded.im, Mode::Rgb);
+    }
+    let rgba = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
+    let white = pil::convert::composite_on_white(&rgba)?;
+    pil::convert::convert(&white, Mode::Rgb)
+}
+
+/// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
+pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> Result<VisionImage, ApiError> {
+    let limit = settings.max_pixels * DECODE_FACTOR;
+    let too_large = || error(format!("The image is too large. The limit before resizing is {limit} pixels."));
+    let failed = |e: pil::PilError| match e {
+        pil::PilError::Bomb => too_large(),
+        pil::PilError::Fail(_) => error(DECODE_ERROR),
+    };
+    let opened = pil::open(raw, limit.max(0) as u64).map_err(failed)?;
+    let (width0, height0) = (opened.width as i64, opened.height as i64);
+    if (width0 as i128) * (height0 as i128) > limit as i128 {
+        return Err(error(format!("The image is {width0}x{height0}. The limit before resizing is {limit} pixels.")));
+    }
+    let family = settings.family;
+    let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
+    let tokens = used_tokens + (height / UNIT) * (width / UNIT + i64::from(family.row_end));
+    if tokens > settings.max_image_tokens {
+        return Err(error(format!(
+            "The images of this request need at least {tokens} tokens, which exceeds the context window of {} tokens. Send fewer or smaller images.",
+            settings.max_image_tokens
+        )));
+    }
+    let loaded = opened.load().map_err(failed)?;
+    let mut image = flatten_rgb(&loaded).map_err(failed)?;
+    if (width, height) != (width0, height0) {
+        image = pil::resample::resize_bicubic(&image, width as usize, height as usize).map_err(failed)?;
+    }
+    let rgb = pil::convert::rgb_bytes(&image);
+    if rgb.len() as i64 != height * width * 3 {
+        return Err(error("The decoded image is not 3-channel RGB."));
+    }
+    let digest = image_digest(height, width, &rgb);
+    Ok(VisionImage { height, width, rgb: rgb.into(), digest, row_end: settings.family.row_end })
+}
+
+/// image_url_of(item): the URL of one image content part, Some("") for a part whose URL is not a string, or None
+/// for other parts.
+pub fn image_url_of(item: &Dict) -> Result<Option<String>, ApiError> {
+    let kind = item.get("type");
+    let as_url = |value: Option<&Value>| match value {
+        Some(Value::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    // kind == name, or no type (a missing key or JSON null) and the key is present.
+    let no_type = matches!(kind, None | Some(Value::Null));
+    let is = |name: &str| matches!(kind, Some(Value::Str(s)) if s == name) || (no_type && item.contains_key(name));
+    if is("image_url") {
+        let mut value = item.get("image_url");
+        if let Some(Value::Dict(inner)) = value {
+            if inner.keys().any(|k| k != "url" && k != "detail") {
+                return Err(error("image_url supports url and detail only."));
+            }
+            value = inner.get("url");
+        }
+        return Ok(Some(as_url(value)));
+    }
+    if is("image") {
+        return Ok(Some(as_url(item.get("image"))));
+    }
+    Ok(None)
+}
+
+/// expand_pads on the token counts of the images: one template placeholder per image becomes that many pads.
+/// Returns (expanded IDs, first-token offset of each image).
+pub fn expand_pads_tokens(
+    ids: &[i64],
+    tokens: &[i64],
+    family: &VisionFamily,
+) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
+    if tokens.is_empty() {
+        return Ok((ids.to_vec(), vec![]));
+    }
+    let pads: Vec<usize> = (1..ids.len().saturating_sub(1))
+        .filter(|&i| ids[i] == family.pad && ids[i - 1] == family.start && ids[i + 1] == family.end)
+        .collect();
+    if pads.len() != tokens.len() {
+        return Err(error(format!(
+            "The chat template wrote {} image placeholders for {} images. Do not type <|vision_start|><|image_pad|><|vision_end|> in a message with images.",
+            pads.len(),
+            tokens.len()
+        )));
+    }
+    let (mut out, mut offsets, mut previous) = (vec![], vec![], 0);
+    for (&index, &count) in pads.iter().zip(tokens) {
+        out.extend_from_slice(&ids[previous..index]);
+        offsets.push(out.len() as i64);
+        out.extend(std::iter::repeat_n(family.pad, count.max(0) as usize));
+        previous = index + 1;
+    }
+    out.extend_from_slice(&ids[previous..]);
+    Ok((out, offsets))
+}
+
+/// expand_pads(ids, images, family)
+pub fn expand_pads(
+    ids: &[i64],
+    images: &[VisionImage],
+    family: &VisionFamily,
+) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
+    let tokens: Vec<i64> = images.iter().map(VisionImage::tokens).collect();
+    expand_pads_tokens(ids, &tokens, family)
+}
+
+/// engine_images: one object per image, in prompt order. zip(strict=True) refuses lists of different lengths.
+pub fn engine_images(images: &[VisionImage], offsets: &[i64], paths: &[String]) -> Result<Vec<Value>, String> {
+    if images.len() != offsets.len() || images.len() != paths.len() {
+        return Err("zip() arguments have different lengths".into());
+    }
+    Ok(images
+        .iter()
+        .zip(offsets)
+        .zip(paths)
+        .map(|((image, offset), path)| {
+            let mut d = Dict::new();
+            d.insert("offset".into(), Value::Int(*offset));
+            d.insert("height".into(), Value::Int(image.height));
+            d.insert("width".into(), Value::Int(image.width));
+            d.insert("digest".into(), Value::Str(image.digest.clone()));
+            d.insert("path".into(), Value::Str(path.clone()));
+            Value::Dict(d)
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;
