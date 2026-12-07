@@ -792,16 +792,61 @@ mod tests {
     }
 
     fn free_port() -> u16 {
-        // Pick a free port outside the kernel ephemeral range (32768..60999) so concurrent tests calling
-        // bind("127.0.0.1:0") or opening outbound client sockets cannot steal this port before line 824 re-binds it.
-        let base = 20000 + (std::process::id() % 8000) as u16;
-        for offset in 0..1000u16 {
+        // Pick a distinct free port outside the kernel ephemeral range (32768..60999) without calling listen(), and
+        // with SO_REUSEADDR set so a concurrent test's fork()->execve() window cannot keep the probe port listening or
+        // cause EADDRINUSE when bind() opens it next.
+        static NEXT_OFFSET: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        let base = 20000 + (std::process::id() % 7000) as u16;
+        for _ in 0..1000u16 {
+            let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 2000;
             let candidate = base + offset;
-            if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            // SAFETY: probe socket closed immediately; SO_REUSEADDR without listen() avoids holding a LISTEN socket.
+            let ok = unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    false
+                } else {
+                    let one: libc::c_int = 1;
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        (&one as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                    let mut addr: libc::sockaddr_in = std::mem::zeroed();
+                    addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                    addr.sin_port = candidate.to_be();
+                    addr.sin_addr.s_addr = u32::from_be_bytes([127, 0, 0, 1]).to_be();
+                    let rc = libc::bind(
+                        fd,
+                        (&addr as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as u32,
+                    );
+                    libc::close(fd);
+                    rc == 0
+                }
+            };
+            if ok {
                 return candidate;
             }
         }
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn assert_port_free(port: u16) {
+        // Under parallel tests, a concurrent Command::spawn() fork()->execve() window can hold a CLOEXEC copy of the
+        // closed listener fd for a few milliseconds; retry briefly so only a genuinely leaked listener fails.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("port {port} stayed bound after server stop: {e}"),
+            }
+        }
     }
 
     fn run_once(stops: bool, port: u16) -> crate::cli::startup::Flow {
@@ -830,26 +875,33 @@ mod tests {
         let port = free_port();
         assert_eq!(run_once(true, port), crate::cli::startup::Flow::Return(3));
         assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
-        TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_port_free(port);
         // SIGTERM (REPORT C #8): the stop, exit 0, and the old handler comes back.
         let before = sigterm_action();
+        let handler_addr = stop_handler as extern "C" fn(libc::c_int) as usize;
         let port = free_port();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_k = done.clone();
         let killer = std::thread::spawn(move || {
-            // The port accepts once main() has bound it, which is after it installed the stop handler.
+            // Wait for both our stop_handler installation and the bound listener before sending SIGTERM.
             let deadline = Instant::now() + Duration::from_secs(30);
-            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            while !done_k.load(Ordering::SeqCst) {
+                if sigterm_action() == handler_addr && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    // SAFETY: stop_handler is confirmed installed in this process.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                    return;
+                }
                 assert!(Instant::now() < deadline, "the server did not listen");
                 std::thread::yield_now();
             }
-            // SAFETY: a signal to this process, which has the stop handler of main() in place.
-            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
         });
         let flow = run_once(false, port);
+        done.store(true, Ordering::SeqCst);
         killer.join().unwrap();
         assert_eq!(flow, crate::cli::startup::Flow::Return(0));
         assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
         assert_eq!(sigterm_action(), before);
-        TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_port_free(port);
     }
 
     /// Review R1 C1: NativeStartup::vision_settings must produce a dict that VisionSettings::from_value accepts.
