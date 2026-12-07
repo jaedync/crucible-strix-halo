@@ -59,8 +59,19 @@ if [ -z "$RUNTIME" ]; then
   fi
 fi
 
-mkdir -p "$OUT_DIR"
-OUT_ABS="$(cd "$OUT_DIR" && pwd -P)"
+if [ "$DRY_RUN" = 1 ]; then
+  echo "DRY RUN: runtime=$RUNTIME image=$ROCM_IMAGE gpu_arch=$GPU_ARCH jobs=$JOBS"
+  echo "  src: $ROOT"
+  echo "  out: $OUT_DIR"
+  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
+  if [ -n "$CRUCIBLE_BIN" ]; then
+    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_DIR/libcrucible_qwen4.so $OUT_DIR/libcrucible_flashnext.so"
+  fi
+  exit 0
+fi
+
+mkdir -p -- "$OUT_DIR"
+OUT_ABS="$(cd -- "$OUT_DIR" && pwd -P)"
 
 CONTAINER_SCRIPT=$(cat <<'EOS'
 set -euo pipefail
@@ -87,24 +98,14 @@ for family in qwen4 flashnext; do
   ninja -C "$bdir" -j "$JOBS" crucible_plugin
   cp -f -- "${bdir}/lib/${so_name}" "/out/${so_name}"
   chmod 755 "/out/${so_name}"
-  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" = 0 ]; then
+  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" = 0 ] \
+     && awk '$1 == 0 && $2 == 0 { ok = 1 } END { exit !ok }' /proc/self/uid_map 2>/dev/null; then
     chown "${HOST_UID}:${HOST_GID}" "/out/${so_name}" 2>/dev/null || true
   fi
   rm -rf -- "$bdir"
 done
 EOS
 )
-
-if [ "$DRY_RUN" = 1 ]; then
-  echo "DRY RUN: runtime=$RUNTIME image=$ROCM_IMAGE gpu_arch=$GPU_ARCH jobs=$JOBS"
-  echo "  src: $ROOT"
-  echo "  out: $OUT_ABS"
-  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
-  if [ -n "$CRUCIBLE_BIN" ]; then
-    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_ABS/libcrucible_qwen4.so $OUT_ABS/libcrucible_flashnext.so"
-  fi
-  exit 0
-fi
 
 "$RUNTIME" run --rm \
   -v "${ROOT}:/src:ro" \

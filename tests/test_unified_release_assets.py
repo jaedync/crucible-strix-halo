@@ -322,14 +322,44 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             omit_problems = version_gate.check_manifest("v0.43.0", repo, dist)
             self.assertTrue(any("omits crucible-v0.43.0-linux-x86_64.gz" in p for p in omit_problems), omit_problems)
 
-    def test_build_release_plugins_rejects_missing_flag_value_with_exit_2(self):
+            # R2 M1 regression: double-star ** prefix must be rejected.
+            (dist / "SHA256SUMS").write_text(f"{needs_sha}  **{needs.name}\n")
+            star_problems = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("malformed" in p for p in star_problems), star_problems)
+
+            # R2 M2 regression: embedded NUL byte must return a failure list, not raise ValueError.
+            (dist / "SHA256SUMS").write_text(f"{needs_sha}  {needs.name}\n{escape_sha}  foo\x00bar\n")
+            nul_problems = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("malformed" in p for p in nul_problems), nul_problems)
+
+            # R2 H1 regression: missing or symlinked SHA256SUMS in an assets directory must fail.
+            (dist / "SHA256SUMS").unlink()
+            missing_sums = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("SHA256SUMS is missing" in p for p in missing_sums), missing_sums)
+
+            (dist / "SHA256SUMS").symlink_to(escape)
+            sym_sums = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("must not be a symlink" in p for p in sym_sums), sym_sums)
+
+    def test_build_release_plugins_rejects_missing_flag_value_and_dry_run_creates_nothing(self):
         import subprocess
+        import tempfile
         r = subprocess.run(
             ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out"],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("requires a value", r.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "should-not-exist"
+            r2 = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

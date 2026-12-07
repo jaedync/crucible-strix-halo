@@ -106,23 +106,23 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
         if sha_key in fields and not re.fullmatch(r"[0-9a-f]{64}", fields[sha_key]):
             problems.append(f"{needs.name} {sha_key} is not a 64-hex SHA-256: {fields[sha_key]!r}")
     sums = needs.parent / "SHA256SUMS"
-    if sums.is_file():
+    if sums.is_symlink():
+        problems.append(f"SHA256SUMS must not be a symlink: {sums}")
+    elif assets.is_dir() and not sums.is_file():
+        problems.append(f"SHA256SUMS is missing in {assets}")
+    elif sums.is_file():
         want_sha = hashlib.sha256(raw).hexdigest()
         seen_names: dict[str, str] = {}
         parent_real = needs.parent.resolve()
         for lineno, raw_line in enumerate(sums.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            stripped = raw_line.strip()
-            if not stripped:
+            if not raw_line.strip():
                 continue
-            parts = stripped.split(None, 1)
-            if len(parts) != 2:
-                problems.append(f"SHA256SUMS line {lineno} is malformed: {stripped!r}")
+            m = re.fullmatch(r"([0-9a-f]{64}) [ *]([A-Za-z0-9._+-]+)", raw_line)
+            if not m:
+                problems.append(f"SHA256SUMS line {lineno} is malformed or has an unsafe asset name: {raw_line!r}")
                 continue
-            digest, raw_name = parts[0], parts[1].lstrip("*")
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
-                problems.append(f"SHA256SUMS line {lineno} has invalid SHA-256 for {raw_name!r}: {digest!r}")
-                continue
-            if not raw_name or "/" in raw_name or "\\" in raw_name or raw_name in (".", "..") or raw_name.startswith("-"):
+            digest, raw_name = m.group(1), m.group(2)
+            if raw_name in (".", "..") or raw_name.startswith("-"):
                 problems.append(f"SHA256SUMS line {lineno} has unsafe asset name {raw_name!r}")
                 continue
             if raw_name in seen_names:
@@ -144,16 +144,16 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
         recorded = seen_names.get(needs.name)
         if recorded != want_sha:
             problems.append(f"SHA256SUMS does not match {needs.name} ({recorded!r} != {want_sha})")
-        if assets.is_dir():
-            optional_map = {
-                "qwen4_binary_sha256": f"crucible-qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.gz",
-                "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
-                "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
-                "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
-            }
-            for man_key, expected_asset in optional_map.items():
-                if man_key in fields and expected_asset not in seen_names:
-                    problems.append(f"{needs.name} declares {man_key} but SHA256SUMS omits {expected_asset}")
+        manifest_assets = {
+            "binary_sha256": f"{stem}.gz",
+            "qwen4_binary_sha256": f"crucible-qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.gz",
+            "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
+            "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+            "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+        }
+        for man_key, expected_asset in manifest_assets.items():
+            if man_key in fields and expected_asset not in seen_names:
+                problems.append(f"{needs.name} declares {man_key} but SHA256SUMS omits {expected_asset}")
     return problems
 
 
