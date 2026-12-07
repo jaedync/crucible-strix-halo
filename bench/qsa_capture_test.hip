@@ -21,7 +21,7 @@ int main() {
   const fs::path root(tmp), full=root/"full", index=root/"index";
   fs::create_directory(full); fs::create_directory(index);
   Buffer<float> q(Random(3*12288,1.f,31)), iq(Random(3*640,1.f,33));
-  Buffer<float> pool(Random(QsaPoolFloats(4095),1.f,35));
+  Buffer<float> pool(Random(QsaPoolElems(4095),1.f,35));
   Buffer<__half> k(4095*512), v(4095*512), suh(6144);
   Buffer<int> sel(3*512), nsel(3);
   QsaArgs a{}; a.q=q.p; a.idx=iq.p; a.c={k.p,v.p,nullptr,pool.p};

@@ -1346,6 +1346,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
     bool resumed = false;
     size_t mtp_start = 0;
     crucible::sampling::Options sampling;
+    std::optional<crucible::sampling::Options> output_sampling;
+    int think_end_id = -1;
+    bool in_thinking = false;
+    const crucible::sampling::Options& ActiveSampling() const {
+      return crucible::sampling::ActiveSampling(sampling, output_sampling, in_thinking);
+    }
     // The prompt and the emitted tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
     crucible::sampling::PenaltyHistory penalties;
     Proposal proposal;
@@ -1380,7 +1386,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
     // CRUCIBLE_SPEC_SPAN: a request at spec 7 drafts up to span - 1 tokens in a solo step (spec_span.h).
     state.slot = slot; state.spec = crucible::SpanDraftDepth(r.spec, engine_.SpanRows()); state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
     state.sampling = r.sampling;
-    state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, kVocab);
+    state.output_sampling = r.output_sampling;
+    state.think_end_id = r.think_end_id;
+    state.in_thinking = r.in_thinking;
+    state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, r.output_sampling, kVocab);
     // The lookup copy depth maps as spec does: the serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1.
     state.lookup = crucible::SpanDraftDepth(r.lookup, engine_.SpanRows()); state.lookup_min = r.lookup_min;
     state.value = r.draft_value != 0;
@@ -1520,8 +1529,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // history entries are never read.
   static void Emit(State& s, std::span<const int> tokens) {
     if (s.lookup) s.history.Append(tokens);
-    if (s.penalties.Active())
-      for (const int token : tokens) s.penalties.Add(token);
+    for (const int token : tokens) {
+      if (s.penalties.Active()) s.penalties.Add(token);
+      if (s.in_thinking && s.think_end_id >= 0 && token == s.think_end_id) s.in_thinking = false;
+    }
   }
   // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
   std::vector<int> Lookup(const State& s, int depth) const {
@@ -1564,7 +1575,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // the depth bound. The pass writes the MTP cache rows of the pending pairs, as the next Propose would; its choice
   // and its last stack (stk row kMaxRows) wait for GreedyDrafts. A step that never comes leaves only those rows.
   void Lead(State& s) {
-    if (s.mtp_off || s.spec <= 0 || s.sampling.HostDraw() || !s.proposal.consumed || s.ctoks.empty() ||
+    if (s.mtp_off || s.spec <= 0 || s.ActiveSampling().HostDraw() || !s.proposal.consumed || s.ctoks.empty() ||
         s.ctoks.size() > size_t(kMaxRows))
       return;
     const int rc = int(s.ctoks.size());
@@ -1623,7 +1634,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     p.next = next;
     if (!s.mtp_off) {
       // A penalized greedy request drafts as a sampled one: its target token comes from the host's row.
-      const bool sampled = s.sampling.HostDraw();
+      const bool sampled = s.ActiveSampling().HostDraw();
       FitMtp(s, int(s.ctoks.size()), std::max(s.spec, s.lookup));
       const int bound = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(p.base), s.mpos,
                                           int(s.ctoks.size()), engine_.StreamMtpRows(s.slot));
@@ -1663,7 +1674,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
       engine_.SelectStream(s.slot);
-      if (s.sampling.HostDraw() || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
+      if (s.ActiveSampling().HostDraw() || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
         out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i]), s.replay, 1};
         continue;
       }
@@ -1839,8 +1850,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.mpos += rows;
     // A penalized draft sees the emitted tokens and the drafts before it, as its verify row does (chain.Add).
     crucible::sampling::ProvisionalTokens chain(s.penalties);
+    bool draft_thinking = s.in_thinking;
     const auto draw = [&](const std::vector<float>& logits, const std::vector<int>& mapping, uint64_t position) {
-      return crucible::sampling::Draw(logits, s.sampling, s.penalties, position, mapping);
+      const auto& active = crucible::sampling::ActiveSampling(s.sampling, s.output_sampling, draft_thinking);
+      const int token = crucible::sampling::Draw(logits, active, s.penalties, position, mapping);
+      if (draft_thinking && s.think_end_id >= 0 && token == s.think_end_id) draft_thinking = false;
+      return token;
     };
     const auto [first_logits, first_mapping] = engine_.DraftLogits(rows);
     std::vector<int> drafts{draw(first_logits, first_mapping, next)};
@@ -1905,22 +1920,20 @@ class BatchSpecDecoder : public BatchMtpSlots {
     const int depth = int(p.input.size()) - 1;
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
     std::vector<float> logits;
-    const bool sampled = s.sampling.HostDraw();
+    const bool sampled = s.ActiveSampling().HostDraw();
     if (sampled) logits = engine_.CopyLogits(depth + 1, first);
     const size_t vocab = size_t(engine_.Vocabulary());
+    const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
       verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
-                                      [&](int row) { return engine_.CopyLogits(1, first + row); }, &s.penalties);
+                                      copy_row, &s.penalties, &s.output_sampling, s.think_end_id, s.in_thinking);
     } else {
-      // The penalties of row r see the drafts before r (MatchAccept), as a run without drafts would see them.
-      verified = crucible::sampling::MatchAccept(
-          std::span<const int>(p.input).subspan(1), &s.penalties, [&](size_t row) {
-            return sampled ? crucible::sampling::Draw(std::span<const float>(logits).subspan(row * vocab, vocab),
-                                                      s.sampling, s.penalties, p.next + row)
-                           : greedy[row];
-          });
+      // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
+      verified = crucible::sampling::MatchAcceptPhased(
+          std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.output_sampling,
+          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties);
     }
     const int accepted = int(verified.size()) - 1;
     engine_.SelectStream(s.slot);
@@ -2114,10 +2127,11 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
   const std::string loop_ready = engine.LoopRequests()
       ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses())) : "";
   std::printf("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-              "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s}\n", context, streams,
+              "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s}\n", context, streams,
               engine.PrefillRows(), contexts.c_str(), reader.Limit(), crucible::ReadyModelJson().c_str(),
               disk ? ",\"state_disk\":true,\"stage_job\":true" : "", engine.AblateRequests() ? ",\"ablate_request\":1" : "",
               loop_ready.c_str(), crucible::BatchReadyConstraintField().c_str(),
+              crucible::BatchReadyOutputSamplingField().c_str(),
               fit_json.empty() ? "" : (",\"fit\":" + fit_json).c_str());
   std::fflush(stdout);
   std::string line;

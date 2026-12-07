@@ -56,7 +56,7 @@ void Run(int rows, int past) {
   Buffer<float> norm256(std::vector<float>(256, 1.f)), norm128(std::vector<float>(128, 1.f));
   Buffer<__half> ck(Half(Random((size_t)ctx * 512, 1.f, 35)));
   Buffer<__half> cv(Half(Random((size_t)ctx * 512, .4f, 36)));
-  Buffer<float> raw(Random((size_t)ctx * 128, .4f, 37)), pool(Random(PrefillPoolFloats(ctx), 1.f, 38));
+  Buffer<float> raw(Random((size_t)ctx * 128, .4f, 37)), pool(Random(QsaPoolElems(ctx), 1.f, 38));
   Buffer<float> scores((size_t)rows * std::max(1, blocks));
   Buffer<int> sel(rows * 512), nsel(rows);
   Buffer<__half> suh(std::vector<__half>(6144, __float2half(1.f))), output((size_t)rows * 6144);
@@ -79,7 +79,7 @@ void Run(int rows, int past) {
   // The retained serial selector always uses its original row-major layout.
   std::vector<float> row_major_pool((size_t)std::max(1, blocks) * 128);
   for (int b = 0; b < blocks; ++b) for (int d = 0; d < 128; ++d)
-    row_major_pool[(size_t)b * 128 + d] = pooled[PrefillPoolOffset(b, d)];
+    row_major_pool[(size_t)b * 128 + d] = pooled[QsaPoolOffset(b, d)];
   Buffer<float> legacy_pool(row_major_pool);
   QsaArgs legacy = a;
   legacy.c.ik_pool = legacy_pool.p;

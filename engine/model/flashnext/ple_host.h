@@ -236,14 +236,16 @@ class PleHostTable {
 
   // Starts Gather on a background thread, so the reads overlap the device work
   // queued before the rows are needed. rows and out must stay valid until Wait.
-  void Start(const int64_t* rows, size_t n, uint8_t* out) {
+  // Optional coherent UMA signal_ptr/error_ptr lets the GPU poll completion directly.
+  void Start(const int64_t* rows, size_t n, uint8_t* out, uint32_t* signal_ptr = nullptr,
+             uint32_t signal_val = 0, uint32_t* error_ptr = nullptr) {
     std::lock_guard<std::mutex> lock(front_mu_);
     if (front_job_) throw std::logic_error("PLE gather started twice");
     StartFront();
     front_job_ = true;
     front_done_ = false;
     front_error_ = nullptr;
-    front_args_ = {rows, n, out};
+    front_args_ = {rows, n, out, signal_ptr, signal_val, error_ptr};
     front_wake_.notify_all();
   }
 
@@ -431,7 +433,9 @@ class PleHostTable {
         Gather(args.rows, args.n, args.out);
       } catch (...) {
         error = std::current_exception();
+        if (args.error_ptr) __atomic_store_n(args.error_ptr, 0xDEAD0011u, __ATOMIC_RELEASE);
       }
+      if (args.signal_ptr) __atomic_store_n(args.signal_ptr, args.signal_val, __ATOMIC_RELEASE);
       std::lock_guard<std::mutex> lock(front_mu_);
       front_running_ = false;
       front_done_ = true;
@@ -464,6 +468,9 @@ class PleHostTable {
     const int64_t* rows = nullptr;
     size_t n = 0;
     uint8_t* out = nullptr;
+    uint32_t* signal_ptr = nullptr;
+    uint32_t signal_val = 0;
+    uint32_t* error_ptr = nullptr;
   };
 
   struct MappedFile {

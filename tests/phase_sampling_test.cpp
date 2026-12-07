@@ -1,0 +1,497 @@
+// Phase-dependent thinking vs output sampling (issue #17): protocol parsing, ActiveSampling,
+// boundary transition in one speculative span, penalty continuity, constrained interaction,
+// spec=0 == spec=7 == packed16 keyed-sampling invariance, and zero overhead when unset.
+#include "batch_mock_engine.h"
+#include "../engine/serve/batched_serve_protocol.h"
+#include "../engine/runtime/constraint_vocab.h"
+#include <cassert>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace crucible;
+
+namespace {
+constexpr int kVocabMock = 16;
+constexpr int kThinkEnd = 14;
+constexpr int kStop = 15;
+
+const std::vector<std::string> kTokens{"{", "\"", "k", "\":", "1", "2", ",", "}", " ", "a", "b", "[", "]", "x",
+                                       "</think>", "<|end|>"};
+const char* kSchema = R"({"type":"object","properties":{"k":{"type":"integer"}},"required":["k"],"additionalProperties":false})";
+
+void Rejected(const std::string& line, const char* needle) {
+  try {
+    ParseServeRequest(line, 64);
+    assert(false && "expected ParseServeRequest to throw");
+  } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find(needle) != std::string::npos);
+  }
+}
+
+void TestProtocolParsing() {
+  // Omitted fields keep defaults and unset output_sampling.
+  const auto plain = ParseServeRequest(R"({"ids":[1,2],"max_tokens":4,"spec":0})", 64);
+  assert(!plain.output_sampling.has_value());
+  assert(plain.think_end_id == -1);
+  assert(!plain.in_thinking);
+
+  // Key order invariance: output_sampling appearing before seed/top_k/top_p still inherits them.
+  const auto reordered = ParseServeRequest(
+      R"({"output_sampling":{"temperature":0.7,"presence_penalty":1.5},"ids":[1,2],"max_tokens":4,"spec":0,)"
+      R"("temperature":1.0,"top_k":20,"top_p":0.95,"min_p":0.05,"seed":42,"think_end_id":248069,"in_thinking":1})",
+      64);
+  assert(reordered.output_sampling.has_value());
+  assert(reordered.think_end_id == 248069);
+  assert(reordered.in_thinking);
+  assert(reordered.output_sampling->temperature == 0.7);
+  assert(reordered.output_sampling->top_k == 20);
+  assert(reordered.output_sampling->top_p == 0.95);
+  assert(reordered.output_sampling->min_p == 0.05);
+  assert(reordered.output_sampling->seed == 42);
+  assert(reordered.output_sampling->presence_penalty == 1.5);
+  assert(reordered.output_sampling->frequency_penalty == 0.0);
+  assert(reordered.output_sampling->repetition_penalty == 1.0);
+
+  // Explicit overrides inside output_sampling win over base fields.
+  const auto full = ParseServeRequest(
+      R"({"ids":[1,2],"max_tokens":4,"spec":0,"temperature":1.0,"top_k":40,"top_p":0.95,"seed":99,)"
+      R"("output_sampling":{"temperature":0.0,"top_k":10,"top_p":0.8,"min_p":0.1,)"
+      R"("presence_penalty":1.5,"frequency_penalty":0.25,"repetition_penalty":1.1},)"
+      R"("think_end_id":248069,"in_thinking":0})",
+      64);
+  assert(full.output_sampling.has_value());
+  assert(!full.in_thinking);
+  assert(full.output_sampling->temperature == 0.0);
+  assert(full.output_sampling->top_k == 10);
+  assert(full.output_sampling->top_p == 0.8);
+  assert(full.output_sampling->min_p == 0.1);
+  assert(full.output_sampling->presence_penalty == 1.5);
+  assert(full.output_sampling->frequency_penalty == 0.25);
+  assert(full.output_sampling->repetition_penalty == 1.1);
+  assert(full.output_sampling->seed == 99);
+
+  // Explicit neutral penalties in output_sampling must override non-neutral thinking-phase penalties (review P-H1).
+  const auto reset_pen = ParseServeRequest(
+      R"({"ids":[1,2],"max_tokens":4,"spec":0,"temperature":1.0,"presence_penalty":1.5,"frequency_penalty":0.5,)"
+      R"("repetition_penalty":1.2,"output_sampling":{"temperature":0.7,"top_k":0,"top_p":1.0,"min_p":0.0,)"
+      R"("presence_penalty":0.0,"frequency_penalty":0.0,"repetition_penalty":1.0},"think_end_id":248069,"in_thinking":1})",
+      64);
+  assert(reset_pen.sampling.presence_penalty == 1.5 && reset_pen.sampling.frequency_penalty == 0.5 &&
+         reset_pen.sampling.repetition_penalty == 1.2);
+  assert(reset_pen.output_sampling.has_value());
+  assert(reset_pen.output_sampling->presence_penalty == 0.0);
+  assert(reset_pen.output_sampling->frequency_penalty == 0.0);
+  assert(reset_pen.output_sampling->repetition_penalty == 1.0);
+  assert(!reset_pen.output_sampling->Penalized());
+
+  // Batch command wrapper accepts open with output_sampling.
+  const auto cmd = ParseBatchCommand(
+      R"({"op":"open","request_id":7,"request":{"ids":[1,2],"max_tokens":4,"spec":7,"temperature":1.0,)"
+      R"("output_sampling":{"temperature":0.0},"think_end_id":248069,"in_thinking":1}})",
+      64);
+  assert(cmd.op == "open" && cmd.request && cmd.request->output_sampling.has_value());
+  assert(cmd.request->output_sampling->temperature == 0.0 && cmd.request->think_end_id == 248069 &&
+         cmd.request->in_thinking);
+
+  // Validation rejections.
+  Rejected(R"({"ids":[1],"output_sampling":{"temperature":-0.1},"think_end_id":14,"in_thinking":1})", "temperature");
+  Rejected(R"({"ids":[1],"output_sampling":{"top_k":248321},"think_end_id":14,"in_thinking":1})", "top_k");
+  Rejected(R"({"ids":[1],"output_sampling":{"top_p":1.5},"think_end_id":14,"in_thinking":1})", "top_p");
+  Rejected(R"({"ids":[1],"output_sampling":{"min_p":-0.2},"think_end_id":14,"in_thinking":1})", "min_p");
+  Rejected(R"({"ids":[1],"output_sampling":{"presence_penalty":3.0},"think_end_id":14,"in_thinking":1})",
+           "presence_penalty");
+  Rejected(R"({"ids":[1],"output_sampling":{"repetition_penalty":0.0},"think_end_id":14,"in_thinking":1})",
+           "repetition_penalty");
+  Rejected(R"({"ids":[1],"output_sampling":{"seed":5},"think_end_id":14,"in_thinking":1})", "unknown");
+  Rejected(R"({"ids":[1],"output_sampling":{"temperature":0.5,"temperature":0.6}})", "duplicate");
+  Rejected(R"({"ids":[1],"output_sampling":{"temperature":0.5},"in_thinking":1})", "think_end_id");
+  Rejected(R"({"ids":[1],"output_sampling":{"temperature":0.5},"think_end_id":-1})", "think_end_id");
+  Rejected(R"({"ids":[1],"output_sampling":{"temperature":0.5},"think_end_id":248320})", "think_end_id");
+  Rejected(R"({"ids":[1],"output_sampling":{"temperature":0.5},"think_end_id":14,"in_thinking":2})", "in_thinking");
+  Rejected(R"({"ids":[1],"max_tokens":1,"top_logprobs":2,"output_sampling":{"temperature":0.5}})", "top_logprobs");
+}
+
+void TestActiveSamplingHelper() {
+  sampling::Options think;
+  think.temperature = 1.0;
+  think.top_p = 0.95;
+  sampling::Options out;
+  out.temperature = 0.0;
+  out.presence_penalty = 1.5;
+  const std::optional<sampling::Options> some_out = out;
+  const std::optional<sampling::Options> no_out = std::nullopt;
+
+  assert(&sampling::ActiveSampling(think, no_out, true) == &think);
+  assert(&sampling::ActiveSampling(think, no_out, false) == &think);
+  assert(&sampling::ActiveSampling(think, some_out, true) == &think);
+  assert(&sampling::ActiveSampling(think, some_out, false) == &(*some_out));
+}
+
+// Fake speculative decoder mirroring BatchSpecDecoder's exact phase-dependent sampling calls:
+// MatchAcceptPhased (unconstrained) and AcceptRows (constrained), plus Emit updating in_thinking and penalties.
+struct PhasedSpec {
+  struct SlotState {
+    ServeRequest req;
+    std::shared_ptr<Constraint> grammar;
+    sampling::PenaltyHistory penalties;
+    bool in_thinking = false;
+  };
+  std::map<uint64_t, SlotState> states;
+  std::map<uint64_t, std::pair<std::vector<int>, uint64_t>> pending;
+  int draft_depth = 7;
+
+  BatchSpecHooks Hooks(MockEngine& engine) {
+    BatchSpecHooks hooks;
+    hooks.check = [](const ServeRequest&) { return std::string(); };
+    hooks.open = [this](uint64_t id, int, const ServeRequest& r, size_t) {
+      SlotState s;
+      s.req = r;
+      s.grammar = r.grammar;
+      s.in_thinking = r.in_thinking;
+      s.penalties = sampling::RequestPenalties(r.ids, r.sampling, r.output_sampling, kVocabMock);
+      states[id] = std::move(s);
+    };
+    hooks.chunk = [](uint64_t, size_t, int, bool) {};
+    hooks.first = [this](uint64_t id, int token) { Emit(states.at(id), std::span<const int>(&token, 1)); };
+    hooks.step = [this, &engine](uint64_t id, int last, size_t remaining, uint64_t position) {
+      const auto span = Propose(id, last, remaining, position, draft_depth);
+      const auto greedy = engine.Forward(span.tokens.data(), int(span.tokens.size()), 0, 1);
+      return Accept(engine, id, 0, greedy);
+    };
+    hooks.propose = [this](uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
+      return Propose(id, last, remaining, position, std::min(cap, draft_depth));
+    };
+    hooks.accept = [this, &engine](uint64_t id, int first, std::span<const int> greedy) {
+      return Accept(engine, id, first, greedy);
+    };
+    hooks.close = [this](uint64_t id) { states.erase(id); pending.erase(id); };
+    hooks.settle = [] {};
+    return hooks;
+  }
+
+  static void Emit(SlotState& s, std::span<const int> tokens) {
+    for (const int token : tokens) {
+      if (s.penalties.Active()) s.penalties.Add(token);
+      if (s.in_thinking && s.req.think_end_id >= 0 && token == s.req.think_end_id) s.in_thinking = false;
+    }
+  }
+
+  VerifySpan Propose(uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
+    SlotState& s = states.at(id);
+    std::vector<int> drafts;
+    for (int k = 0; k < std::min<int>(cap, int(remaining) - 1); ++k)
+      drafts.push_back(((drafts.empty() ? last : drafts.back()) + 1) % kVocabMock);
+    if (s.grammar) CutDrafts(*s.grammar, drafts);
+    std::vector<int> rows{last};
+    rows.insert(rows.end(), drafts.begin(), drafts.end());
+    pending[id] = {rows, position};
+    return VerifySpan{-1, rows, 0, 1};
+  }
+
+  std::vector<int> Accept(MockEngine& engine, uint64_t id, int first, std::span<const int> greedy) {
+    SlotState& s = states.at(id);
+    const auto& [rows, position] = pending.at(id);
+    const auto& start_sampling = sampling::ActiveSampling(s.req.sampling, s.req.output_sampling, s.in_thinking);
+    const bool pre_copy = start_sampling.HostDraw();
+    std::vector<float> logits;
+    if (pre_copy) {
+      for (size_t row = 0; row < rows.size(); ++row) {
+        const auto one = engine.CopyLogits(1, first + int(row));
+        logits.insert(logits.end(), one.begin(), one.end());
+      }
+    }
+    const auto copy_row = [&](int row) { return engine.CopyLogits(1, first + row); };
+    std::vector<int> verified;
+    if (s.grammar) {
+      verified = AcceptRows(s.grammar.get(), rows, greedy, s.req.sampling, position, logits, kVocabMock,
+                            copy_row, &s.penalties, &s.req.output_sampling, s.req.think_end_id, s.in_thinking);
+    } else {
+      verified = sampling::MatchAcceptPhased(
+          std::span<const int>(rows).subspan(1), greedy, s.req.sampling, s.req.output_sampling,
+          s.req.think_end_id, s.in_thinking, position, logits, kVocabMock, copy_row, &s.penalties);
+    }
+    Emit(s, verified);
+    return verified;
+  }
+};
+
+std::vector<int> ExtractTokens(const std::vector<BatchEvent>& events, uint64_t id) {
+  std::vector<int> out;
+  for (const auto& e : events) if (e.request_id == id && e.token) out.push_back(*e.token);
+  return out;
+}
+
+std::vector<int> RunMode(const ServeRequest& base, int spec_mode, int pass_rows, int* copy_count = nullptr,
+                         ConstraintFactory factory = {}) {
+  MockEngine engine;
+  engine.prefill_rows = 4;
+  BatchSession<MockEngine> session(engine, 4);
+  if (factory) session.SetConstraintFactory(std::move(factory));
+  if (pass_rows > kMaxRows) session.SetPassRows(pass_rows);
+  PhasedSpec spec;
+  spec.draft_depth = spec_mode > 0 ? spec_mode : 0;
+  session.SetSpecHooks(spec.Hooks(engine));
+
+  ServeRequest r = base;
+  r.spec = spec_mode;
+  std::vector<int> tokens;
+  auto events = session.Open(1, r);
+  auto append = [&](const std::vector<BatchEvent>& evs) {
+    bool done = false;
+    for (const auto& e : evs) {
+      if (e.request_id == 1 && e.token) tokens.push_back(*e.token);
+      if (e.request_id == 1 && e.done) done = true;
+    }
+    return done;
+  };
+  bool done = append(events);
+  while (!done) {
+    if (spec_mode == 0) done = append(session.Step({1}));
+    else if (pass_rows > kMaxRows) done = append(session.VerifyStep({1}));
+    else done = append(session.SpecStep(1));
+  }
+  if (copy_count) *copy_count = engine.copied_logits;
+  return tokens;
+}
+
+void TestBoundaryTransitionInOneSpan() {
+  // Start at token 12: greedy chain is [13, 14 (</think>), 15, 0, 1, 2, ...].
+  // Thinking: greedy (T=0.0). Output: high temperature (T=2.0, seed=12345).
+  // In a single 4-row verify span [12, 13, 14, 15], rows 0 and 1 (yielding 13 and 14) use greedy with ZERO
+  // CopyLogits calls, row 1 emits </think>=14, and row 2 lazily copies logits and draws with output_sampling!
+  MockEngine engine;
+  const std::vector<int> input{12, 13, 14, 15};
+  const auto greedy = engine.Forward(input.data(), int(input.size()), 0, 1);  // greedy = {13, 14, 15, 0}
+
+  sampling::Options think;
+  think.temperature = 0.0;
+  think.seed = 12345;
+  sampling::Options output;
+  output.temperature = 2.0;
+  output.seed = 12345;
+  const std::optional<sampling::Options> out_opt = output;
+  sampling::PenaltyHistory empty_penalties;
+
+  int lazy_copies = 0;
+  const auto verified = sampling::MatchAcceptPhased(
+      std::span<const int>(input).subspan(1), greedy, think, out_opt, kThinkEnd, /*in_thinking=*/true,
+      /*next=*/10, /*logits=*/{}, kVocabMock,
+      [&](int row) {
+        assert(row >= 2 && "rows before </think> must not copy logits");
+        ++lazy_copies;
+        return engine.CopyLogits(1, row);
+      },
+      &empty_penalties);
+
+  // Row 0 -> 13 (matches draft 13), Row 1 -> 14 (</think>, matches draft 14), Row 2 -> sampled with output_sampling.
+  assert(verified.size() >= 3);
+  assert(verified[0] == 13 && verified[1] == 14);
+  assert(lazy_copies >= 1);
+  // Compare row 2 draw directly against sampling::Draw with output options at position 12.
+  const auto row2_logits = engine.CopyLogits(1, 2);
+  const int expected_row2 = sampling::Draw(row2_logits, output, empty_penalties, 12);
+  assert(verified[2] == expected_row2);
+}
+
+void TestSpecInvarianceAcrossModes() {
+  struct Case {
+    const char* name;
+    std::vector<int> ids;
+    sampling::Options think;
+    sampling::Options output;
+    bool expect_diff_from_single_phase;
+  };
+  std::vector<Case> cases;
+  {
+    // 1. Sampled thinking (T=1.0) -> Greedy output (T=0.0).
+    sampling::Options t, o;
+    t.temperature = 1.0; t.top_p = 0.95; t.seed = 777;
+    o.temperature = 0.0; o.seed = 777;
+    cases.push_back({"sampled_to_greedy", {13}, t, o, true});
+  }
+  {
+    // 2. Greedy thinking (T=0.0) -> Sampled output (T=1.5).
+    sampling::Options t, o;
+    t.temperature = 0.0; t.seed = 9001;
+    o.temperature = 1.5; o.top_p = 0.95; o.seed = 9001;
+    cases.push_back({"greedy_to_sampled", {11}, t, o, true});
+  }
+  {
+    // 3. Neutral thinking (presence_penalty=0) -> Penalized output (presence_penalty=2.0).
+    // Token 0 is prior output (penalty_prompt=1): after 13 -> 14 (</think>) -> 15, greedy peak 0 is penalized (-2.0)
+    // so unemitted neighbor 1 (-1.0) wins instead of 0.
+    sampling::Options t, o;
+    t.temperature = 0.0; t.presence_penalty = 0.0; t.penalty_prompt = 1; t.seed = 42;
+    o.temperature = 0.0; o.presence_penalty = 2.0; o.penalty_prompt = 1; o.seed = 42;
+    cases.push_back({"penalty_continuity", {11, 0, 13}, t, o, true});
+  }
+  {
+    // 4. Qwen4-like vendor thinking -> vendor non-thinking (T=1.0, top_p=0.95, pp=0 -> T=0.7, top_p=0.8, pp=1.5).
+    sampling::Options t, o;
+    t.temperature = 1.0; t.top_p = 0.95; t.top_k = 12; t.presence_penalty = 0.0; t.seed = 314159;
+    o.temperature = 0.7; o.top_p = 0.8; o.top_k = 12; o.presence_penalty = 1.5; o.seed = 314159;
+    cases.push_back({"vendor_thinking_to_non_thinking", {13}, t, o, true});
+  }
+  {
+    // 5. First token emitted by prefill IS </think> (start_token=13 -> first greedy token is 14).
+    sampling::Options t, o;
+    t.temperature = 0.0; t.seed = 555;
+    o.temperature = 1.8; o.seed = 555;
+    cases.push_back({"first_token_is_think_end", {13}, t, o, true});
+  }
+
+  for (const auto& c : cases) {
+    ServeRequest req = Request(c.ids.back(), 20, c.think.temperature, c.think.seed);
+    req.ids = c.ids;
+    req.sampling = c.think;
+    req.output_sampling = c.output;
+    req.think_end_id = kThinkEnd;
+    req.in_thinking = true;
+
+    const auto spec0 = RunMode(req, 0, kMaxRows);
+    const auto spec7 = RunMode(req, 7, kMaxRows);
+    const auto packed16 = RunMode(req, 7, kPackedRows);
+    assert(spec0 == spec7);
+    assert(spec0 == packed16);
+
+    // Also verify packed multi-request VerifyStep with two concurrent requests gives identical tokens.
+    {
+      MockEngine engine;
+      engine.prefill_rows = 4;
+      BatchSession<MockEngine> session(engine, 4);
+      session.SetPassRows(kPackedRows);
+      PhasedSpec spec;
+      spec.draft_depth = 7;
+      session.SetSpecHooks(spec.Hooks(engine));
+      ServeRequest r1 = req; r1.spec = 7;
+      ServeRequest r2 = req; r2.spec = 7; r2.sampling.seed += 1; r2.output_sampling->seed += 1;
+      std::map<uint64_t, std::vector<int>> got;
+      std::set<uint64_t> live{1, 2};
+      for (const uint64_t id : {uint64_t(1), uint64_t(2)}) {
+        const auto evs = session.Open(id, id == 1 ? r1 : r2);
+        for (const auto& e : evs) {
+          if (e.token) got[e.request_id].push_back(*e.token);
+          if (e.done) live.erase(e.request_id);
+        }
+      }
+      while (!live.empty()) {
+        std::vector<uint64_t> ids(live.begin(), live.end());
+        const auto evs = session.VerifyStep(ids);
+        for (const auto& e : evs) {
+          if (e.token) got[e.request_id].push_back(*e.token);
+          if (e.done) live.erase(e.request_id);
+        }
+      }
+      assert(got[1] == spec0);
+    }
+
+    if (c.expect_diff_from_single_phase) {
+      // Confirm the trajectory actually crossed </think> and that phase switch changed post-</think> output.
+      if (std::find(spec0.begin(), spec0.end(), kThinkEnd) == spec0.end()) {
+        std::fprintf(stderr, "case %s did not emit </think>\n", c.name);
+        assert(false);
+      }
+      ServeRequest single = req;
+      single.output_sampling.reset();
+      single.in_thinking = false;
+      single.think_end_id = -1;
+      const auto single_out = RunMode(single, 0, kMaxRows);
+      if (spec0 == single_out) {
+        std::fprintf(stderr, "case %s had spec0 == single_out (len=%zu)\n", c.name, spec0.size());
+        assert(false);
+      }
+    }
+  }
+}
+
+void TestPenaltyContinuityExactness() {
+  // 1. Direct phase-boundary penalty check in a single speculative span:
+  // Prompt [11, 0, 13] with penalty_prompt=1 -> token 0 is prior output (count=1), token 1 is unemitted (count=0).
+  // Thinking: presence_penalty=0.0, greedy. Output: presence_penalty=2.0, greedy.
+  // Emits: 14 (</think>), 15, then greedy peak 0 gets 0.0 - 2.0 = -2.0 so unemitted neighbor 1 (-1.0) wins!
+  // Meanwhile during thinking (row before </think>), presence_penalty=0.0 does NOT penalize prior output token 0.
+  ServeRequest req = Request(13, 10, 0.0, 1);
+  req.ids = {11, 0, 13};
+  req.sampling.presence_penalty = 0.0;
+  req.sampling.penalty_prompt = 1;
+  sampling::Options out = req.sampling;
+  out.presence_penalty = 2.0;
+  req.output_sampling = out;
+  req.think_end_id = kThinkEnd;
+  req.in_thinking = true;
+
+  const auto spec0 = RunMode(req, 0, kMaxRows);
+  const auto spec7 = RunMode(req, 7, kMaxRows);
+  const auto packed16 = RunMode(req, 7, kPackedRows);
+  assert(spec0 == spec7 && spec0 == packed16);
+  assert(spec0[0] == 14 && spec0[1] == 15 && spec0[2] == 1);
+
+  // Also verify thinking phase does NOT apply output presence_penalty before </think>:
+  // Start at 15 with prior output token 0 -> greedy next is 0, which stays 0 because in_thinking is true!
+  ServeRequest pre_think = req;
+  pre_think.ids = {11, 0, 15};
+  pre_think.max_tokens = 2;
+  const auto pre_out = RunMode(pre_think, 0, kMaxRows);
+  assert(pre_out[0] == 0);
+}
+
+void TestConstrainedWithPhaseSampling() {
+  auto vocab = MakeConstraintVocab(kTokens, kStop);
+  ConstraintFactory factory = [vocab](const ConstraintSpec& spec) {
+    return MakeConstraint(*vocab, spec, kThinkEnd);
+  };
+  ServeRequest req = Request(12, 16, 0.0, 2026);
+  req.stop_ids = {kStop};
+  req.constraint = ConstraintSpec{"json_schema", kSchema, /*reasoning=*/true};
+  // Greedy neutral thinking -> sampled penalized output inside JSON schema!
+  sampling::Options out;
+  out.temperature = 0.8;
+  out.top_p = 0.9;
+  out.presence_penalty = 1.5;
+  out.seed = 2026;
+  req.output_sampling = out;
+  req.think_end_id = kThinkEnd;
+  req.in_thinking = true;
+
+  const auto spec0 = RunMode(req, 0, kMaxRows, nullptr, factory);
+  const auto spec7 = RunMode(req, 7, kMaxRows, nullptr, factory);
+  const auto packed16 = RunMode(req, 7, kPackedRows, nullptr, factory);
+  assert(spec0 == spec7);
+  assert(spec0 == packed16);
+  // Every emitted token must be legal for a fresh grammar state.
+  auto check = MakeConstraint(*vocab, *req.constraint, kThinkEnd);
+  for (const int t : spec0) assert(check->Accept(t));
+}
+
+void TestDefaultUnsetZeroCopyOverhead() {
+  // Without output_sampling, greedy generation performs ZERO CopyLogits transfers across spec=0 and spec=7.
+  ServeRequest req = Request(10, 12, 0.0, 0);
+  int copies_spec0 = -1, copies_spec7 = -1;
+  const auto out0 = RunMode(req, 0, kMaxRows, &copies_spec0);
+  const auto out7 = RunMode(req, 7, kMaxRows, &copies_spec7);
+  assert(out0 == out7);
+  assert(copies_spec0 == 0);
+  assert(copies_spec7 == 0);
+}
+
+void TestReadyField() {
+  assert(BatchReadyOutputSamplingField() == ",\"output_sampling\":1");
+}
+
+}  // namespace
+
+int main() {
+  TestProtocolParsing();
+  TestActiveSamplingHelper();
+  TestBoundaryTransitionInOneSpan();
+  TestSpecInvarianceAcrossModes();
+  TestPenaltyContinuityExactness();
+  TestConstrainedWithPhaseSampling();
+  TestDefaultUnsetZeroCopyOverhead();
+  TestReadyField();
+  std::puts("PASS: phase_sampling_test");
+  return 0;
+}

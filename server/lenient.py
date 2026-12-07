@@ -106,7 +106,10 @@ def window_refusal(body):
     not a number is left to validate_request."""
     if body.get("repeat_last_n") is None:
         return None
-    active = [f for f, n in WINDOWED.items() if type(body.get(f)) in (int, float) and body.get(f) != n]
+    out = body.get("output_sampling") if isinstance(body.get("output_sampling"), dict) else {}
+    active = [f for f, n in WINDOWED.items()
+              if (type(body.get(f)) in (int, float) and body.get(f) != n) or
+                 (type(out.get(f)) in (int, float) and out.get(f) != n)]
     if not active:
         return None
     return ApiError(f"repeat_last_n must be null when {active[0]} is set: Crucible applies {active[0]} over the whole "

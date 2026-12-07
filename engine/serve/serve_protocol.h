@@ -34,6 +34,10 @@ struct ServeRequest : DecodePolicy {
   std::string cache_tail = "auto";
   std::vector<int> stop_ids{kEos, 248046};
   sampling::Options sampling;
+  // Phase-dependent sampling: optional output-phase options applied after `think_end_id` is emitted.
+  std::optional<sampling::Options> output_sampling;
+  int think_end_id = -1;
+  bool in_thinking = false;
   // The scoring position: 0 is off. N asks for the first token's top-N log-probabilities.
   int top_logprobs = 0;
   // Only `serve --vision 1` accepts images (docs: server/README.md).
@@ -84,6 +88,43 @@ inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
   if (spec.kind != "json_schema" && spec.kind != "json_object" && spec.kind != "structural_tag")
     throw std::runtime_error("constraint kind must be json_schema, json_object or structural_tag");
   return spec;
+}
+struct OutputSamplingPatch {
+  std::optional<double> temperature, top_p, min_p, presence_penalty, frequency_penalty, repetition_penalty;
+  std::optional<int> top_k;
+  sampling::Options Apply(const sampling::Options& base) const {
+    sampling::Options out = base;
+    if (temperature) out.temperature = *temperature;
+    if (top_k) out.top_k = *top_k;
+    if (top_p) out.top_p = *top_p;
+    if (min_p) out.min_p = *min_p;
+    if (presence_penalty) out.presence_penalty = *presence_penalty;
+    if (frequency_penalty) out.frequency_penalty = *frequency_penalty;
+    if (repetition_penalty) out.repetition_penalty = *repetition_penalty;
+    return out;
+  }
+};
+inline int RequestInt(st::Scanner& scanner);
+inline OutputSamplingPatch ParseOutputSamplingPatch(st::Scanner& scanner) {
+  OutputSamplingPatch patch;
+  std::set<std::string> fields;
+  scanner.Expect('{');
+  while (!scanner.Peek('}')) {
+    const std::string key = scanner.Str();
+    if (!fields.insert(key).second) throw std::runtime_error("duplicate output_sampling field");
+    scanner.Expect(':');
+    if (key == "temperature") patch.temperature = scanner.Real();
+    else if (key == "top_k") patch.top_k = RequestInt(scanner);
+    else if (key == "top_p") patch.top_p = scanner.Real();
+    else if (key == "min_p") patch.min_p = scanner.Real();
+    else if (key == "presence_penalty") patch.presence_penalty = scanner.Real();
+    else if (key == "frequency_penalty") patch.frequency_penalty = scanner.Real();
+    else if (key == "repetition_penalty") patch.repetition_penalty = scanner.Real();
+    else throw std::runtime_error("unknown output_sampling field; check the serve protocol documentation");
+    scanner.Separator('}');
+  }
+  scanner.Expect('}');
+  return patch;
 }
 // A tenant field that is not 64 hex characters. Only that request is refused (the batch line: a recoverable open
 // error); its message is fixed and holds no part of the value.
@@ -148,6 +189,7 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   std::set<std::string> fields;
   std::optional<std::string> tenant;
   std::optional<std::string> rope_word;  // Y2: the server's mode of the request (a YaRN server only)
+  std::optional<OutputSamplingPatch> output_patch;
   AddonSet::Spec addon_spec;
   scanner.Expect('{');
   while (!scanner.Peek('}')) {
@@ -186,6 +228,13 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     else if (key == "frequency_penalty") request.sampling.frequency_penalty = scanner.Real();
     else if (key == "repetition_penalty") request.sampling.repetition_penalty = scanner.Real();
     else if (key == "penalty_prompt") request.sampling.penalty_prompt = RequestInt(scanner);
+    else if (key == "output_sampling") output_patch = ParseOutputSamplingPatch(scanner);
+    else if (key == "think_end_id") request.think_end_id = RequestInt(scanner);
+    else if (key == "in_thinking") {
+      const int value = RequestInt(scanner);
+      if (value != 0 && value != 1) throw std::runtime_error("in_thinking must be 0 or 1");
+      request.in_thinking = value == 1;
+    }
     else if (key == "top_logprobs") request.top_logprobs = RequestInt(scanner);
     else if (key == "images") request.images = ParseImages(scanner);
     else if (key == "constraint") request.constraint = ParseConstraintSpec(scanner);
@@ -236,6 +285,17 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   CheckImages(request.images, request.ids);
   CheckDecodePolicy(request);
   if (const std::string error = request.sampling.Error(kVocab); !error.empty()) throw std::runtime_error(error);
+  if (output_patch) {
+    request.output_sampling = output_patch->Apply(request.sampling);
+    if (const std::string error = request.output_sampling->Error(kVocab); !error.empty())
+      throw std::runtime_error(error);
+  }
+  if (fields.contains("think_end_id") && (request.think_end_id < 0 || request.think_end_id >= kVocab))
+    throw std::runtime_error("think_end_id must be in [0, vocabulary)");
+  if (request.in_thinking && request.output_sampling && request.think_end_id < 0)
+    throw std::runtime_error("in_thinking with output_sampling requires think_end_id");
+  if (request.output_sampling && request.top_logprobs)
+    throw std::runtime_error("top_logprobs is not supported with output_sampling");
   if (request.sampling.penalty_prompt > int64_t(request.ids.size()))
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   if (!RequestFitsContext(request.ids.size(), request.max_tokens, ctx))

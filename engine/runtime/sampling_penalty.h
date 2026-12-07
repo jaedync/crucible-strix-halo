@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -105,6 +106,15 @@ inline PenaltyHistory RequestPenalties(std::span<const int> ids, const Options& 
   return PenaltyHistory(ids, prompt, vocabulary);
 }
 
+// Phase-dependent overload: active from token 0 whenever either the thinking or output phase applies a penalty,
+// so output-phase penalties see exact output counts across the </think> boundary without re-scanning history.
+inline PenaltyHistory RequestPenalties(std::span<const int> ids, const Options& base,
+                                       const std::optional<Options>& output, int vocabulary) {
+  if (!base.Penalized() && !(output && output->Penalized())) return {};
+  const size_t prompt = base.penalty_prompt < 0 ? ids.size() : size_t(base.penalty_prompt);
+  return PenaltyHistory(ids, prompt, vocabulary);
+}
+
 // Equals FromLogits(penalized copy, o with temperature 0, mapping): the same token, ties to the lower ID, the same
 // errors in the same row order. One pass, with no copy and no candidate list.
 inline int PenalizedArgmax(std::span<const float> logits, const Options& o, const PenaltyHistory& history,
@@ -188,6 +198,34 @@ std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* histor
   if (counted)
     for (size_t i = 0; i + 1 < verified.size(); ++i) history->Remove(verified[i]);
   return verified;
+}
+
+// Phase-aware match acceptance for unconstrained speculative verification. Draws row r with ActiveSampling and
+// flips `thinking` to false immediately after accepting `think_end_id`, so row r + 1 in the same span draws with
+// `*output`. Lazily calls `copy_row(row)` only when a span enters a HostDraw() phase without pre-copied `logits`.
+template <class CopyRow>
+std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const int> greedy,
+                                   const Options& base, const std::optional<Options>& output,
+                                   int think_end_id, bool in_thinking, uint64_t next,
+                                   std::span<const float> logits, size_t vocab,
+                                   CopyRow&& copy_row, PenaltyHistory* history) {
+  static const PenaltyHistory kInactive;
+  const PenaltyHistory& hist = history ? *history : kInactive;
+  bool thinking = in_thinking;
+  return MatchAccept(drafts, history, [&](size_t row) {
+    const Options& active = ActiveSampling(base, output, thinking);
+    int token;
+    if (!active.HostDraw()) {
+      token = greedy[row];
+    } else if (logits.size() >= (row + 1) * vocab) {
+      token = Draw(logits.subspan(row * vocab, vocab), active, hist, next + uint64_t(row));
+    } else {
+      const auto row_logits = copy_row(int(row));
+      token = Draw(row_logits, active, hist, next + uint64_t(row));
+    }
+    if (thinking && think_end_id >= 0 && token == think_end_id) thinking = false;
+    return token;
+  });
 }
 
 }  // namespace crucible::sampling

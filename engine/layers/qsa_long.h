@@ -25,6 +25,21 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
   constexpr int PF = CRUCIBLE_QSA_PREFETCH;
   static_assert(PF == 16 || PF == 32 || PF == 64 || PF == 128);
   for (int tile = 0; tile < 128; tile += PF) {
+#if CRUCIBLE_QSA_POOL_BF16
+    // One word holds dims tile+j and tile+j+1 (DW = 2); the FMA order is the FP32 one.
+    constexpr int DW = kQsaPoolDimsPerWord;
+    QsaPoolWord keys[PF/DW];
+#pragma unroll
+    for (int j = 0; j < PF/DW; ++j) keys[j] = QsaPoolLoadWord(a.c.ik_pool,b,tile+j*DW);
+#pragma unroll
+    for (int j = 0; j < PF; ++j) {
+      const int i = tile+j; const float k = QsaPoolWordDim(keys[j/DW],j%DW);
+      d0 = fmaf(iq[i], k, d0); d1 = fmaf(iq[128+i], k, d1);
+      d2 = fmaf(iq[256+i], k, d2); d3 = fmaf(iq[384+i], k, d3);
+    }
+#else
+    // The FP32 build keeps the text of the base kernel: the shared word form gave other machine code for this
+    // kernel on ROCm 7.2.4 (bf16pool review, 494 against 497 instructions), and the FP32 ISA must not change.
     float keys[PF];
 #pragma unroll
     for (int j = 0; j < PF; ++j) keys[j] = a.c.ik_pool[QsaPoolOffset(b,tile+j)];
@@ -34,6 +49,7 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
       d0 = fmaf(iq[i], k, d0); d1 = fmaf(iq[128+i], k, d1);
       d2 = fmaf(iq[256+i], k, d2); d3 = fmaf(iq[384+i], k, d3);
     }
+#endif
   }
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   if (Nonfinite(d0) || Nonfinite(d1) || Nonfinite(d2) || Nonfinite(d3)) FlagNonfinite(kNfQsaScore);
@@ -50,7 +66,7 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
 // (bench/decode_long/score_rows.hip).
 template<int R>
 __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
-  constexpr int PF = 32;
+  constexpr int PF = 32, DW = kQsaPoolDimsPerWord;
   // R = 8 (rocm10-retune): a sched_barrier after every 4 keys keeps the scheduler from hoisting the LDS reads of
   // later keys (249 VGPR on 7.2.4; 10.1 spilled 24 B). Now 229 VGPR, no scratch on both; the FMA chains are unchanged.
   // bench/retune/rk.hip (5 rotated reps): ctx 32K 0.999 (7.2.4) and 0.834 (10.1) of the old kernel, ctx 128K 1.004 and
@@ -69,18 +85,18 @@ __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
   __syncthreads();
   if (b >= nb_max) return;
   float d[R][4] = {};
-  float cur[PF], nxt[PF];
+  QsaPoolWord cur[PF/DW], nxt[PF/DW];
 #pragma unroll
-  for (int j = 0; j < PF; ++j) cur[j] = a.c.ik_pool[QsaPoolOffset(b,j)];
+  for (int j = 0; j < PF/DW; ++j) cur[j] = QsaPoolLoadWord(a.c.ik_pool,b,j*DW);
 #pragma unroll 1
   for (int tile = 0; tile < 128; tile += PF) {
     if (tile + PF < 128) {
 #pragma unroll
-      for (int j = 0; j < PF; ++j) nxt[j] = a.c.ik_pool[QsaPoolOffset(b,tile+PF+j)];
+      for (int j = 0; j < PF/DW; ++j) nxt[j] = QsaPoolLoadWord(a.c.ik_pool,b,tile+PF+j*DW);
     }
 #pragma unroll
     for (int j = 0; j < PF; ++j) {
-      const int i = tile+j; const float k = cur[j];
+      const int i = tile+j; const float k = QsaPoolWordDim(cur[j/DW],j%DW);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         d[r][0] = fmaf(iq[r][i], k, d[r][0]); d[r][1] = fmaf(iq[r][128+i], k, d[r][1]);
@@ -89,7 +105,7 @@ __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
       if constexpr (QSB > 0) if (j % QSB == QSB - 1) __builtin_amdgcn_sched_barrier(0);
     }
 #pragma unroll
-    for (int j = 0; j < PF; ++j) cur[j] = nxt[j];
+    for (int j = 0; j < PF/DW; ++j) cur[j] = nxt[j];
   }
 #pragma unroll
   for (int r = 0; r < R; ++r) {

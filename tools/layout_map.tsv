@@ -93,6 +93,7 @@ engine/persistent_hc.h	engine/layers/persistent_hc.h	layers	HC read for the pers
 engine/persistent_ops.h	engine/layers/persistent_ops.h	layers	Generated reference contractions.	
 engine/pinned_allocator.h	engine/gfx1151/pinned_allocator.h	gfx1151	Locked-page allocator.	
 engine/pinned_buffer.h	engine/gfx1151/pinned_buffer.h	gfx1151	Fixed pinned transfer storage.	
+engine/gfx1151/uma_ring.h	engine/gfx1151/uma_ring.h	gfx1151	UMA zero-copy coherent CPU/GPU ping-pong ring (CRUCIBLE_UMA_OVERLAP).	tests/uma_ring_test.cpp.
 engine/plans.h	engine/exl3/plans.h	exl3	EXL3 linear plan descriptors.	
 engine/ple_host.h	engine/model/flashnext/ple_host.h	model/flashnext	PLE n-gram rows gathered on the CPU.	
 engine/prefill_bench.h	engine/cli/prefill_bench.h	cli	Fragment after class Engine: prefill bench mode.	

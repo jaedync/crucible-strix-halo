@@ -38,12 +38,25 @@ struct FakeHost {
   int starts = 0, gathers = 0;
   size_t started = 0;
   Stats st;
-  void Start(const int64_t*, size_t n, uint8_t*) { ++starts; started = n; }
+  void Start(const int64_t*, size_t n, uint8_t*, uint32_t* = nullptr, uint32_t = 0, uint32_t* = nullptr) { ++starts; started = n; }
   void Wait() {}
   void Gather(const int64_t*, size_t, uint8_t*) { ++gathers; }
   Stats& stats() { return st; }
   int Fetch() { return 0; }
 };
+inline bool EnvOn(const char*) { return false; }
+namespace uma {
+template <typename T, int N>
+struct UmaCoherentRing {
+  explicit UmaCoherentRing(size_t) {}
+  T* BeginSlot(size_t, int* slot, uint32_t* seq) { *slot = 0; *seq = 1; return nullptr; }
+  uint32_t* ReadyHostPtr(int) { return nullptr; }
+  uint32_t* ErrorHostPtr() { return nullptr; }
+  const T* EnqueueWaitAndGetDevicePtr(int, uint32_t, int) { return nullptr; }
+  bool ErrorFlag() const { return false; }
+  void ClearErrorFlag() {}
+};
+}  // namespace uma
 struct FakePle {
   FakeHost* host = nullptr;
   bool bf16 = false;

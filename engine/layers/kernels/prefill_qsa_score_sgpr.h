@@ -18,7 +18,7 @@ __global__ void QsaQueryTileKernel(QsaArgs a, float* __restrict__ qt) {
 // Each dot keeps dimensions 0..127 in order, as in QsaPrefillExactScoreKernel.
 template<int MR, int NK>
 __global__ void __launch_bounds__(128) QsaPrefillSgprScoreKernel(QsaArgs a, const float* __restrict__ qt) {
-  constexpr int Threads = 128;
+  constexpr int Threads = 128, DW = kQsaPoolDimsPerWord;
   static_assert(MR == 4 || MR == 8 || MR == 16);
   const int row_tile = blockIdx.x, key_tile = blockIdx.y;
   const int r0 = row_tile*MR, b0 = key_tile*(Threads*NK)+threadIdx.x;
@@ -27,27 +27,31 @@ __global__ void __launch_bounds__(128) QsaPrefillSgprScoreKernel(QsaArgs a, cons
   const int lane = threadIdx.x&31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x/32);
   const auto pool = StreamRsrc(reinterpret_cast<const uint32_t*>(a.c.ik_pool),
-      (uint32_t)QsaPoolFloats(a.pos0+a.R)*sizeof(float));
-  const int last_tile = (int)(QsaPoolFloats(a.pos0+a.R)/4096)-1;
+      (uint32_t)QsaPoolElems(a.pos0+a.R)*sizeof(QsaPoolElem));
+  const int last_tile = (int)(QsaPoolElems(a.pos0+a.R)/4096)-1;
   const float* q = qt+(size_t)row_tile*512*MR;
   float dots[MR][4][NK] = {};
 #pragma clang loop unroll(disable)
-  for (int dim = 0; dim < 128; ++dim) {
-    float keys[NK], qv[4*MR];
+  for (int dim = 0; dim < 128; dim += DW) {
+    QsaPoolWord keys[NK];
+    float qv[4*MR];
 #pragma unroll
     for (int n = 0; n < NK; ++n) {
       const int tile = min(last_tile,key_tile*(Threads*NK/32)+wave+n*(Threads/32));
-      keys[n] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),
-          tile*4096*(int)sizeof(float)+dim*32*(int)sizeof(float),0));
+      keys[n] = QsaPoolWordFromBits(__builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),
+          tile*4096*(int)sizeof(QsaPoolElem)+dim/DW*32*(int)sizeof(uint32_t),0));
     }
 #pragma unroll
-    for (int i = 0; i < 4*MR; ++i) qv[i] = q[dim*4*MR+i];
+    for (int e = 0; e < DW; ++e) {
 #pragma unroll
-    for (int r = 0; r < MR; ++r)
+      for (int i = 0; i < 4*MR; ++i) qv[i] = q[(dim+e)*4*MR+i];
 #pragma unroll
-      for (int h = 0; h < 4; ++h)
+      for (int r = 0; r < MR; ++r)
 #pragma unroll
-        for (int n = 0; n < NK; ++n) dots[r][h][n] = fmaf(qv[r*4+h],keys[n],dots[r][h][n]);
+        for (int h = 0; h < 4; ++h)
+#pragma unroll
+          for (int n = 0; n < NK; ++n) dots[r][h][n] = fmaf(qv[r*4+h],QsaPoolWordDim(keys[n],e),dots[r][h][n]);
+    }
   }
 #pragma unroll
   for (int r = 0; r < MR; ++r) {

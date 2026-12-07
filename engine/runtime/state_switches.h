@@ -50,6 +50,7 @@ inline constexpr StateSwitchRule kStateSwitchRules[] = {
   {"CRUCIBLE_STATIC_CACHE", false, "row policy static cache level; schedule only"},
   {"CRUCIBLE_TUNE_ROWS", false, "switches the tuned row policy; schedule only"},
   {"CRUCIBLE_TWIN", true, "twin prompts copy another slot's End or Pre point; the rule takes only cold states, but no state-equality gate has shown equal bytes yet, so it stays (the safe side)"},
+  {"CRUCIBLE_UMA_OVERLAP", true, "UMA zero-copy coherent CPU/GPU ring for host PLE gather; bitwise equal on end-to-end checks, kept in state identity until the state-equality gate confirms equal saved-state bytes"},
   {"CRUCIBLE_VERIFY_QSA_CHECK", false, "kill check counts; it reads and synchronizes"},
   {"CRUCIBLE_WARMUP", false, "startup buffer warm-up; no state is written by it"},
 };

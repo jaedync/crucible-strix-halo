@@ -32,6 +32,7 @@
 #include "cli/gen_job_state.h"
 #include "runtime/dump_io.h"
 #include "gfx1151/pinned_buffer.h"
+#include "gfx1151/uma_ring.h"
 #include "gfx1151/sleep_wait.h"
 #include "gfx1151/pinned_allocator.h"
 #include "layers/qsa_long.h"
@@ -217,6 +218,10 @@ class Engine {
       else ple_stage_ = std::make_unique<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 61>>();
     }
     ids_ = Zeros<int>(kPackedRows);
+    if (m_.ple.host && uma_overlap_) {
+      uma_ple_ring_ = std::make_unique<uma::UmaCoherentRing<uint16_t, 2>>(
+          (size_t)kPackedRows * kPleHeads * m_.ple.RowWords());
+    }
     HIP_OK(hipEventCreateWithFlags(&host_wait_, hipEventDisableTiming));
     choice_ = Zeros<DraftChoice>(kMaxRows);
     if (draft_chain_.lead) {
@@ -568,6 +573,8 @@ class Engine {
       else if (p.kind == "index") at = s.qc.at(p.layer).ik_pool + QsaPoolOffset(p.pos / 4, 0);
       else at = s.gstate.at(p.layer);
       if (p.kind == "kv") HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7e00, 1, 0));
+      else if (p.kind == "index" && crucible::kQsaPoolBf16)  // a BF16 quiet NaN in dim 0 of the block
+        HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7fc0, 1, 0));
       else HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7fc00000, 1, 0));
       p.done = true;
       std::fprintf(stderr, "debug inject: %s layer %d stream %d position %d (row %d of %d, at position %d)\n",
@@ -694,7 +701,9 @@ class Engine {
       // Pair each known next token with its exact trunk stack. On rejection,
       // later calls overwrite the unused suffix of the MTP cache.
       Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
-      return overlap_->Finish(H_, R);
+      auto ids = overlap_->Finish(H_, R);
+      FinishPleGather();
+      return ids;
     }
     return Head(m_.final_hc, P, R);
   }
@@ -1092,6 +1101,13 @@ class Engine {
     if (logit_host_.size() < size_t(kPackedRows) * kVocab) logit_host_.resize(size_t(kPackedRows) * kVocab);
     if (count > logit_host_.size()) throw std::runtime_error("invalid sampling logit count");
     HIP_OK(hipMemcpy(logit_host_.data(), device, count * sizeof(float), hipMemcpyDeviceToHost));
+    if (uma_ple_ring_) {
+      const uint32_t err = uma_ple_ring_->ErrorFlag();
+      if (err != 0u) {
+        std::fprintf(stderr, "PLE UMA ring failed before logit read: error=0x%x\n", err);
+        std::abort();
+      }
+    }
     return logit_host_.data();
   }
 
@@ -2131,6 +2147,7 @@ class Engine {
     HIP_OK(hipMemcpyAsync(host_ids_.data(), ids_, sizeof(int) * R, hipMemcpyDeviceToHost, 0));
     // This also completes input transfers before the next Forward or Mtp reuse.
     HIP_OK(hipStreamSynchronize(0));
+    FinishPleGather();
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     RequireNoNonfiniteSites();
 #endif
@@ -2591,24 +2608,43 @@ class Engine {
   // rows, so the reads overlap the embedding and layer 0 on the device.
   void PleRowsUploaded(const int64_t* host, int count) {
     if (!m_.ple.host) return;
-    FinishPleGather();  // a forward that threw before Ple() leaves one behind
+    FinishPleGather();  // a forward that threw before Ple() or prior UMA step leaves one behind
     ple_host_rows_.assign(host, host + count);
     ple_gather_start_ = std::chrono::steady_clock::now();
     ple_host_count_ = count;
+    uma_ple_active_ = false;
     // A launch above the pinned stage's rows is gathered in pieces by GatherPle.
     if (count > PleStageRows() * 16) return;
+    if (uma_ple_ring_ && count > 0 && count <= kPackedRows * 16) {
+      uint16_t* out = uma_ple_ring_->BeginSlot((size_t)count * m_.ple.RowWords(), &uma_ple_slot_, &uma_ple_seq_);
+      m_.ple.host->Start(ple_host_rows_.data(), (size_t)count, reinterpret_cast<uint8_t*>(out),
+                         uma_ple_ring_->ReadyHostPtr(uma_ple_slot_), uma_ple_seq_, uma_ple_ring_->ErrorHostPtr());
+      uma_ple_active_ = true;
+      uma_ple_needs_drain_ = true;
+      return;
+    }
     uint16_t* out = nullptr;
     WithPleStage([&](auto& stage) { out = stage.Begin((size_t)count * m_.ple.RowWords()); });
     m_.ple.host->Start(ple_host_rows_.data(), (size_t)count, reinterpret_cast<uint8_t*>(out));
   }
 
   void FinishPleGather() {
-    if (!ple_host_count_) return;
+    if (!ple_host_count_ && !uma_ple_needs_drain_) return;
     try {
       m_.ple.host->Wait();
     } catch (const std::exception& error) {
       std::fprintf(stderr, "PLE host gather failed: %s\n", error.what());
       std::abort();
+    }
+    if (uma_ple_needs_drain_) {
+      uma_ple_needs_drain_ = false;
+      if (uma_ple_ring_) {
+        const uint32_t err = uma_ple_ring_->ErrorFlag();
+        if (err != 0u) {
+          std::fprintf(stderr, "PLE UMA ring failed: error=0x%x\n", err);
+          std::abort();
+        }
+      }
     }
   }
 
@@ -2617,6 +2653,10 @@ class Engine {
     if (ple_host_count_ != R * 16) {
       std::fprintf(stderr, "PLE host gather has no rows for this step\n");
       std::abort();
+    }
+    if (uma_ple_active_) {
+      ple_host_count_ = 0;
+      return uma_ple_ring_->EnqueueWaitAndGetDevicePtr(uma_ple_slot_, uma_ple_seq_, 0);
     }
     const auto waited = std::chrono::steady_clock::now();
     const size_t per_row = 16 * m_.ple.RowWords();
@@ -2688,6 +2728,10 @@ class Engine {
     else if (m_.ple.K == 5) LaunchPleGather<5>(R);
     else if (m_.ple.K == 8) LaunchPleGather<8>(R);
     else LaunchPleGather<6>(R);
+    if (uma_ple_active_) {
+      uma_ple_ring_->RecordConsumed(uma_ple_slot_, 0);
+      uma_ple_active_ = false;
+    }
     LaunchDense(m_.ple.kv, kPleKvWidth, kHidden, eple_, kHidden, kv_, kPleKvWidth, R);
     if (VerificationSpansActive()) VerificationPle(H,ldh);
     else
@@ -3440,6 +3484,12 @@ class Engine {
   std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 61>> ple_stage_;
   std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * kPleRowDim>> ple_stage16_;
   std::unique_ptr<PinnedInputBuffer<uint16_t, kPleStageRows * kPleHeads * 81>> ple_stage8_;
+  std::unique_ptr<uma::UmaCoherentRing<uint16_t, 2>> uma_ple_ring_;
+  int uma_ple_slot_ = 0;
+  uint32_t uma_ple_seq_ = 0;
+  bool uma_ple_active_ = false;
+  bool uma_ple_needs_drain_ = false;
+  const bool uma_overlap_ = EnvOn("CRUCIBLE_UMA_OVERLAP");
 #ifdef QWEN4_MODEL_TARGET
   int *fp8_u_exp_ = nullptr, *fp8_u_off_ = nullptr, *fp8_u_rows_ = nullptr, *fp8_slot_map_ = nullptr;
   int *fp8_num_unique_ = nullptr, *fp8_pf_counts_ = nullptr;

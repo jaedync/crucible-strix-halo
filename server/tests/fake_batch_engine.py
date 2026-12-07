@@ -48,6 +48,7 @@ if os.environ.get("FAKE_FIT"):
                         free_bytes=70 << 30, need_bytes=80 << 30)
 # FAKE_ABLATE_REQUEST=1: the engine was started in request mode (CRUCIBLE_ABLATE_MODE=request).
 if os.environ.get("FAKE_ABLATE_REQUEST") == "1": ready["ablate_request"] = 1
+if os.environ.get("FAKE_OUTPUT_SAMPLING") == "1": ready["output_sampling"] = 1
 line_limit = int(os.environ.get("FAKE_LINE_LIMIT", "0"))
 # As engine/serve/serve_line.h: the engine reports its line limit. FAKE_NO_LINE_BYTES=1 copies an older engine.
 if line_limit and os.environ.get("FAKE_NO_LINE_BYTES") != "1": ready["line_bytes"] = line_limit

@@ -50,7 +50,7 @@ struct ConversationStateIO {
     const size_t mpos = size_t(std::max(held.resume.mpos, 0));
     const size_t mtp_bytes = (mtp != held.qsa_layout.end())
                                  ? (2 * mpos * 512 * sizeof(__half) + QsaRawSnapshotBytes(mtp->second, mpos) +
-                                    (mpos ? QsaPoolFloats(int(mpos)) * sizeof(float) : 0))
+                                    (mpos ? QsaPoolBytes(int(mpos)) : 0))
                                  : 0;
     bool mtp_accounted = (mtp == held.qsa_layout.end());
     std::vector<SharedSpan> shared;
@@ -63,11 +63,11 @@ struct ConversationStateIO {
       }
       if (l == kLayers) continue;
       const size_t kv = held_rows * 512 * sizeof(__half), raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
-      const size_t pool = QsaPoolFloats(int(held_rows)) * sizeof(float);
+      const size_t pool = QsaPoolBytes(int(held_rows));
       shared.push_back({c.k, offset, rows * 512 * sizeof(__half)});
       shared.push_back({c.v, offset + kv, rows * 512 * sizeof(__half)});
       if (!c.raw_slots) shared.push_back({c.ik_raw, offset + 2 * kv, QsaRawSnapshotBytes(0, rows)});
-      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolFloats(int(rows)) * sizeof(float)});
+      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolBytes(int(rows))});
       offset += 2 * kv + raw + pool;
     }
     // The rest of the base: trailing MTP rows (when no looped QSA layers >= kLayers exist) and the two stacks.
@@ -142,7 +142,7 @@ struct ConversationStateIO {
   }
   // The MTP rows that a restore allocates the MTP cache for (the snapshot holds them; the stream does not yet).
   static size_t MtpBytes(const SequenceState& state, size_t n) {
-    return n * 2048 + QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) + QsaPoolFloats(int(n)) * sizeof(float);
+    return n * 2048 + QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) + QsaPoolBytes(int(n));
   }
   // The bytes that Save copies for `rows` rows of this stream, with MTP rows up to `rows` when `mtp`, also before the
   // stream has its MTP cache.

@@ -119,7 +119,7 @@ inline std::string AdmissionReserveLine() {
 }
 
 // A --ctx that the refusal suggests moves in 128 positions: QsaCacheBytes pools 128 positions at a time and the slot
-// checkpoints copy pool blocks of 4096 floats (slot_checkpoint_io.h kPoolBlockFloats).
+// checkpoints copy pool blocks of 4096 elements (slot_checkpoint_io.h kPoolBlockElems).
 inline constexpr int kAdmissionContextGrain = 128;
 
 // "8,544,751,616": the exact bytes, grouped for reading.

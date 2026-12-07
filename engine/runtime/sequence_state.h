@@ -83,7 +83,7 @@ struct SequenceState {
       spans.push_back({c.k, (size_t)rows * 512 * sizeof(__half)});
       spans.push_back({c.v, (size_t)rows * 512 * sizeof(__half)});
       spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : rows) * 128 * sizeof(float)});
-      spans.push_back({c.ik_pool, QsaPoolFloats(rows) * sizeof(float)});
+      spans.push_back({c.ik_pool, QsaPoolBytes(rows)});
     }
     for (const auto& span : FixedSpans()) spans.push_back(span);
     return spans;
@@ -101,7 +101,7 @@ struct SequenceState {
         c.v = Zeros<__half>((size_t)rows * 512);
         c.raw_slots = compact ? kQsaRawSlots : 0;
         c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : rows) * 128);
-        c.ik_pool = Zeros<float>(QsaPoolFloats(rows));
+        c.ik_pool = Zeros<QsaPoolElem>(QsaPoolElems(rows));
       } else {
         gstate[l] = Zeros<float>(kGdnStateBytes / sizeof(float));
         ghist[l] = Zeros<float>(kGdnHistBytes / sizeof(float));
@@ -116,7 +116,7 @@ struct SequenceState {
         c.v = Zeros<__half>((size_t)ctx * 512);
         c.raw_slots = compact ? kQsaRawSlots : 0;
         c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : ctx) * 128);
-        c.ik_pool = Zeros<float>(QsaPoolFloats(ctx));
+        c.ik_pool = Zeros<QsaPoolElem>(QsaPoolElems(ctx));
       } else {
         gstate[state_id] = Zeros<float>(kGdnStateBytes / sizeof(float));
         ghist[state_id] = Zeros<float>(kGdnHistBytes / sizeof(float));
@@ -154,7 +154,7 @@ struct SequenceState {
       if (error != hipSuccess) throw std::runtime_error(std::string("MTP cache initialization failed: ") + hipGetErrorString(error));
     }
     qc.emplace(kLayers, QsaCache{static_cast<__half*>(pointers[0]), static_cast<__half*>(pointers[1]),
-                               static_cast<float*>(pointers[2]), static_cast<float*>(pointers[3]),
+                               static_cast<float*>(pointers[2]), static_cast<QsaPoolElem*>(pointers[3]),
                                compact_state ? kQsaRawSlots : 0});
     pending.Commit();
   }

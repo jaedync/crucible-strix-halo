@@ -10,7 +10,7 @@ import time
 from .api import MAX_MTP_WINDOW, MTP_WINDOW, ApiError
 from . import memory_fit, metrics, structured
 from .engine_messages import ENGINE_REJECTED, IMAGE_FAILED, ProtocolError
-from .backend import EngineBackend, LOOKUP_DEPTH, MAX_CONVERSATION_CACHE_MIB, QUEUED_SECONDS
+from .backend import EngineBackend, LOOKUP_DEPTH, MAX_CONVERSATION_CACHE_MIB, QUEUED_SECONDS, UNSET_THINK_END
 from .batch_scheduler import (ENCODER_SLICE_BAND, ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER, PASS_EVENTS, MODEL_LAYERS,
                               PendingPrefill, choose, encoder_rows, interleave_passes, packed_mode)
 
@@ -297,7 +297,8 @@ class BatchedEngineBackend(EngineBackend):
             raise ProtocolError("The engine returned an unexpected ping reply.")
 
     def submit(self, ids, request, cache_prefix_tokens=0, shared_prefix_tokens=0, log_turn=True, image_offsets=(),
-               after=None, think_cap=None, client_request_id=None, constraint_from=None, prefix_marks=None):
+               after=None, think_cap=None, client_request_id=None, constraint_from=None, prefix_marks=None,
+               think_end_id=UNSET_THINK_END):
         if request.spec and request.max_tokens > 1:
             # G6a: solo speculative steps (greedy and sampled) with one fixed head.
             # Serial serve with the same policy and seed is the reference.
@@ -316,7 +317,7 @@ class BatchedEngineBackend(EngineBackend):
             if self.jobs.full() or len(ids) > self.pending_token_limit - self.pending_tokens:
                 raise ApiError("The batch request queue is full. Try again later.", status=503)
             job = super().submit(ids, request, cache_prefix_tokens, shared_prefix_tokens, log_turn, image_offsets, after,
-                                 think_cap, client_request_id, constraint_from, prefix_marks)
+                                 think_cap, client_request_id, constraint_from, prefix_marks, think_end_id)
             self.pending_tokens += len(ids)
             return job
 

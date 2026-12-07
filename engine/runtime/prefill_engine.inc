@@ -614,7 +614,7 @@ void Engine::BeginPrefillJoin(int R, int pos0) {
   if (join.cut && at%128)
     for (const auto& [layer,cache] : sequence_->qc)
       if (layer!=kLayers)
-        spans.emplace_back(cache.ik_pool+at/128*QsaPoolFloats(128),QsaPoolFloats(128)*sizeof(float));
+        spans.emplace_back(cache.ik_pool+at/128*kQsaPoolTileElems,kQsaPoolTileBytes);
   if (!crucible::PrefillJoinValid(join,R,prefill_rows_,spans) || (join.pre && join.start!=size_t(pos0))) {
     std::fprintf(stderr,"prefill join plan fault (x4-tail): rows %d, ledger %d, cut %d, %zu copies\n",R,join.ledger,
                  join.cut,join.copies.size());
@@ -676,7 +676,7 @@ const void* Engine::PrefillCutPool(int li, int pos0) const {
                 "PrefillPreCutValid keeps the QSA top-k steps of qsa_long.h");
   const size_t at=size_t(pos0)+size_t(pf_cut_.cut);
   if (!pf_cut_.cut || at%128==0) return nullptr;
-  return sequence_->qc.at(li).ik_pool+at/128*QsaPoolFloats(128);
+  return sequence_->qc.at(li).ik_pool+at/128*kQsaPoolTileElems;
 }
 
 // x4-tail: the PLE ring at the cut holds rows cut-16..cut-1 of this launch (the cut is at least one core part in).
@@ -758,7 +758,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
 #ifdef QWEN4_MODEL_TARGET
   if (dflash2_) dflash2_->CommitContext(pos0, R);
 #endif
-  if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); CheckChunk(pos0,R,false); return {}; }
+  if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather(); CheckChunk(pos0,R,false); return {}; }
   HcReadR<1>(m_.final_hc,false,R-1,bulk_H+(size_t)(R-1)*ldh);
   if (R>1) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)(R-1)*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));
   Mark("hc_mix");
@@ -771,6 +771,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   ArgmaxKernel<<<1,1024>>>(logits_,kVocab,ids_); Mark("head"); SleepForDevice(); Collect();
   CheckChunk(pos0,R,true);
   int result; HIP_OK(hipMemcpy(&result,ids_,sizeof(int),hipMemcpyDeviceToHost));
+  FinishPleGather();
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   RequireNoNonfiniteSites();
 #endif
@@ -912,7 +913,7 @@ void Engine::DumpState(const std::string& dir, int mtp_rows, const float* stk, c
     QsaWriteCapture(base+".k.f16",c.k,n*kQsaKvWidth);
     QsaWriteCapture(base+".v.f16",c.v,n*kQsaKvWidth);
     QsaWriteCapture(base+".raw.f32",c.ik_raw,QsaRawSnapshotBytes(c.raw_slots,n)/sizeof(float));
-    QsaWriteCapture(base+".pool.f32",c.ik_pool,QsaPoolFloats((int)n));
+    QsaWritePoolCapture(base+".pool.f32",c.ik_pool,(int)n);
   }
   if (stk) QsaWriteCapture(dir+"/mtp.stk.f32",stk,(size_t)(kMaxRows+1)*kWide);
   if (carry) QsaWriteCapture(dir+"/mtp.carry.f32",carry,kWide);

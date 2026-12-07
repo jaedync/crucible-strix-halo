@@ -27,7 +27,7 @@ struct Span {
     v = std::make_unique<Buffer<float>>(Random((size_t)R * 512, 1.f, seed + 2));
     idx = std::make_unique<Buffer<float>>(Random((size_t)R * 640, 1.f, seed + 3));
     raw = std::make_unique<Buffer<float>>(Random((size_t)kCtx * 128, .5f, seed + 4));
-    pool = std::make_unique<Buffer<float>>(std::vector<float>(QsaPoolFloats(kCtx), 0.f));
+    pool = std::make_unique<Buffer<float>>(std::vector<float>(QsaPoolElems(kCtx), 0.f));
     ck = std::make_unique<Buffer<__half>>(Half(std::vector<float>((size_t)kCtx * 512, 0.f)));
     cv = std::make_unique<Buffer<__half>>(Half(std::vector<float>((size_t)kCtx * 512, 0.f)));
     a.q = q->p; a.k = k->p; a.v = v->p; a.idx = idx->p;
