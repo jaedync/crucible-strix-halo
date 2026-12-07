@@ -84,6 +84,19 @@ __global__ void __launch_bounds__(256) QsaDensePoolKernel(QsaArgs a) {
   if (j < IdxDim) QsaPoolStoreDim<IdxDim>(a.c.ik_pool, b, j, x[j]);
 }
 
+// Retain trailing raw keys into the bounded ik_raw ring after a bulk chunk (raw_slots > 0, R > 8).
+template <int IdxHeads, int IdxDim>
+__global__ void __launch_bounds__(256) QsaDenseRetainRawKernel(QsaArgs a) {
+  static_assert(IdxHeads > 0 && (IdxDim == 128 || IdxDim == 256));
+  constexpr int kIdxWidth = (IdxHeads + 1) * IdxDim;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  const int keep = min(a.R, a.c.raw_slots);
+  if (i >= keep * IdxDim) return;
+  const int row = a.R - keep + i / IdxDim, dim = i % IdxDim;
+  a.c.ik_raw[QsaRawOffsetDim<IdxDim>(a.c.raw_slots, a.pos0 + row, dim)] =
+      a.idx[(size_t)row * kIdxWidth + (size_t)IdxHeads * IdxDim + dim];
+}
+
 // Exact serial dimension-order FMA QSA indexer score kernel for arbitrary IdxHeads (e.g. 16)
 // and IdxDim (128 or 256), supporting both FP32 and CRUCIBLE_QSA_POOL_BF16 pools with <= 16 KB LDS.
 // Matches crucible::qwen4::QsaIndexScoreExact bit-for-bit on FP32 pools (and on BF16-rounded pool keys).
@@ -167,8 +180,8 @@ __global__ void __launch_bounds__(256) QsaDenseScoreRowsKernel(QsaArgs a, bool f
 
 inline void LaunchQsaDenseIdxPrep(QsaArgs a, int idx_heads, int idx_dim, hipStream_t stream = nullptr) {
   if (a.R <= 0) return;
-  if (a.pos0 < 0 || (int64_t)a.pos0 + a.R > INT_MAX) {
-    std::fprintf(stderr, "QSA dense prep position overflow: pos0=%d R=%d\n", a.pos0, a.R);
+  if (a.pos0 < 0 || (int64_t)a.pos0 + a.R > INT_MAX || a.R > 65535) {
+    std::fprintf(stderr, "QSA dense prep bounds error: pos0=%d R=%d\n", a.pos0, a.R);
     std::abort();
   }
   if (idx_heads == 16 && idx_dim == 128) {
@@ -179,6 +192,7 @@ inline void LaunchQsaDenseIdxPrep(QsaArgs a, int idx_heads, int idx_dim, hipStre
     std::fprintf(stderr, "unsupported QSA dense prep geometry: idx_heads=%d idx_dim=%d\n", idx_heads, idx_dim);
     std::abort();
   }
+  HIP_OK(hipGetLastError());
 }
 
 inline void LaunchQsaDensePool(QsaArgs a, int idx_heads, int idx_dim, hipStream_t stream = nullptr) {
@@ -197,6 +211,26 @@ inline void LaunchQsaDensePool(QsaArgs a, int idx_heads, int idx_dim, hipStream_
     std::fprintf(stderr, "unsupported QSA dense pool geometry: idx_heads=%d idx_dim=%d\n", idx_heads, idx_dim);
     std::abort();
   }
+  HIP_OK(hipGetLastError());
+}
+
+inline void LaunchQsaDenseRetainRaw(QsaArgs a, int idx_heads, int idx_dim, hipStream_t stream = nullptr) {
+  if (a.R <= 0 || !QsaRawUsesChunk(a.c.raw_slots, a.R)) return;
+  if (a.pos0 < 0 || (int64_t)a.pos0 + a.R > INT_MAX || a.c.raw_slots < 0) {
+    std::fprintf(stderr, "QSA dense retain-raw bounds error: pos0=%d R=%d raw_slots=%d\n", a.pos0, a.R, a.c.raw_slots);
+    std::abort();
+  }
+  const int keep = a.R < a.c.raw_slots ? a.R : a.c.raw_slots;
+  const unsigned blocks = (unsigned)(((size_t)keep * (size_t)idx_dim + 255u) / 256u);
+  if (idx_heads == 16 && idx_dim == 128) {
+    QsaDenseRetainRawKernel<16, 128><<<blocks, 256, 0, stream>>>(a);
+  } else if (idx_heads == 16 && idx_dim == 256) {
+    QsaDenseRetainRawKernel<16, 256><<<blocks, 256, 0, stream>>>(a);
+  } else {
+    std::fprintf(stderr, "unsupported QSA dense retain-raw geometry: idx_heads=%d idx_dim=%d\n", idx_heads, idx_dim);
+    std::abort();
+  }
+  HIP_OK(hipGetLastError());
 }
 
 inline void LaunchQsaDenseScore(QsaArgs a, int idx_heads, int idx_dim, hipStream_t stream = nullptr,
@@ -206,12 +240,18 @@ inline void LaunchQsaDenseScore(QsaArgs a, int idx_heads, int idx_dim, hipStream
     std::fprintf(stderr, "QSA dense score position overflow: pos0=%d R=%d\n", a.pos0, a.R);
     std::abort();
   }
-  if (idx_heads == 4 && idx_dim == 128 && !force_score) {
-    LaunchQsaScore(a, stream);
-    return;
-  }
   const int nb = (a.pos0 + a.R) / 4;
   if (nb <= 0 || (!force_score && nb <= kSelBlocks)) return;
+  if (idx_heads == 4 && idx_dim == 128 && !force_score) {
+    LaunchQsaScore(a, stream);
+    HIP_OK(hipGetLastError());
+    return;
+  }
+  const int gy = (a.R + 3) / 4;
+  if (gy > 65535) {
+    std::fprintf(stderr, "QSA dense score gridDim.y exceeds 65535 (R=%d)\n", a.R);
+    std::abort();
+  }
   const int gx = (nb + 255) / 256;
   auto dispatch_mr = [&](auto hc, auto dc) {
     constexpr int H = decltype(hc)::value;
@@ -221,7 +261,7 @@ inline void LaunchQsaDenseScore(QsaArgs a, int idx_heads, int idx_dim, hipStream
       case 2: QsaDenseScoreRowsKernel<H, D, 2><<<dim3(gx, 1), 256, 0, stream>>>(a, force_score); break;
       case 3: QsaDenseScoreRowsKernel<H, D, 3><<<dim3(gx, 1), 256, 0, stream>>>(a, force_score); break;
       default:
-        QsaDenseScoreRowsKernel<H, D, 4><<<dim3(gx, (a.R + 3) / 4), 256, 0, stream>>>(a, force_score);
+        QsaDenseScoreRowsKernel<H, D, 4><<<dim3(gx, gy), 256, 0, stream>>>(a, force_score);
         break;
     }
   };
@@ -233,30 +273,49 @@ inline void LaunchQsaDenseScore(QsaArgs a, int idx_heads, int idx_dim, hipStream
     std::fprintf(stderr, "unsupported QSA dense score geometry: idx_heads=%d idx_dim=%d\n", idx_heads, idx_dim);
     std::abort();
   }
+  HIP_OK(hipGetLastError());
 }
 
 // ---- Section B: GDN output gate dispatch (sigmoid vs silu, zero GDN duplication) ---------------
 
 template <class StateT = float>
 inline void LaunchGdnDenseDecode(GdnArgs a, OutputGateType gate, hipStream_t stream = nullptr) {
+  if (a.R <= 0) return;
   if (gate == OutputGateType::kSilu) {
     GdnKernel<0, false, GdnSiluArgs, StateT><<<kGdnHeads, 256, 0, stream>>>(GdnSiluArgs{a});
   } else {
     GdnKernel<0, false, GdnArgs, StateT><<<kGdnHeads, 256, 0, stream>>>(a);
   }
+  HIP_OK(hipGetLastError());
 }
 
 inline void LaunchGdnDensePrefillGate(prefill::GdnPrefill a, OutputGateType gate, bool head_runs = true,
                                       hipStream_t stream = nullptr) {
-  if (head_runs) {
-    const int blocks = (a.input.R + 7) / 8 * kGdnHeads;
-    if (gate == OutputGateType::kSilu) prefill::GdnLanesSiluGateKernel<true><<<blocks, 256, 0, stream>>>(a);
-    else prefill::GdnLanesGateKernel<true><<<blocks, 256, 0, stream>>>(a);
-  } else {
-    const int blocks = (a.input.R * kGdnHeads + 7) / 8;
-    if (gate == OutputGateType::kSilu) prefill::GdnLanesSiluGateKernel<false><<<blocks, 256, 0, stream>>>(a);
-    else prefill::GdnLanesGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+  if (a.input.R <= 0) return;
+  if ((int64_t)a.input.R * kGdnHeads + 7 > INT_MAX) {
+    std::fprintf(stderr, "GDN prefill gate grid overflow: R=%d\n", a.input.R);
+    std::abort();
   }
+  prefill::LaunchGdnLanesGateMod(a, gate == OutputGateType::kSilu, head_runs, stream);
+  HIP_OK(hipGetLastError());
+}
+
+inline void LaunchGdnDensePrefillChunkedGate(prefill::GdnPrefill a, OutputGateType gate,
+                                             hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (a.input.R > 65535) {
+    std::fprintf(stderr, "GDN chunked prefill gate gridDim.y exceeds 65535 (R=%d)\n", a.input.R);
+    std::abort();
+  }
+  prefill::LaunchGdnPrefillGateMod(a, gate == OutputGateType::kSilu, stream);
+  HIP_OK(hipGetLastError());
+}
+
+inline void LaunchGdnDenseScanSiluGate(prefill::GdnPrefill a, unsigned long long* prog, unsigned gen,
+                                       hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  prefill::LaunchGdnScanSiluGateMod(a, prog, gen, stream);
+  HIP_OK(hipGetLastError());
 }
 
 // ---- Section C1: EXL3 Dense SwiGLU (decoupled K2..K8, decode R=1..8 + bulk prefill) ------------
@@ -285,7 +344,7 @@ inline void LaunchDenseHalfCopy(int K, int S, const uint32_t* tiles, __half* cop
   }
 }
 
-// Fused SwiGLU + EXL3 down-projection input transform: mid = Silu(gate) * up -> suh_down -> Wht128 -> xh_down.
+// Fused SwiGLU + EXL3 down-projection input transform via engine/exl3/ LinScaleLane + LinInLane.
 template <bool PACKED>
 __global__ void __launch_bounds__(256) DenseSwigluLinInKernel(const float* __restrict__ gate,
                                                               const float* __restrict__ up,
@@ -301,13 +360,12 @@ __global__ void __launch_bounds__(256) DenseSwigluLinInKernel(const float* __res
   const int c0 = blk * 128 + lane * 4;
   const float* gp = gate + (size_t)r * ld_gu + c0;
   const float* up_p = up + (size_t)r * ld_gu + c0;
-  float v[4];
+  float mid[4], v[4];
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float mid = Silu(gp[i]) * up_p[i];
-    v[i] = RoundH(RoundH(mid) * __half2float(suh_down[c0 + i]));
-  }
-  Wht128(v);
+  for (int i = 0; i < 4; ++i) mid[i] = Silu(gp[i]) * up_p[i];
+  __half sh[4];
+  LinScaleLane(suh_down, c0, sh);
+  LinInLane(mid, sh, v);
   __half* dst = PACKED ? (xh_down + PackedIndex(r, c0, R)) : (xh_down + (size_t)r * inter + c0);
 #pragma unroll
   for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
@@ -340,16 +398,17 @@ struct DenseExl3Matrix {
   int front_s = 0;
 };
 
-// Choose the smallest power-of-2 split count S dividing I/16 so R * (I/S) * 2 <= 32 KB dynamic LDS.
-inline int DenseExl3Split(int I, int R) {
+// Choose the smallest power-of-2 split count S dividing I/16 so R_max * (I/S) * 2 <= 32 KB dynamic LDS.
+// Using constant R_max=8 across decode R=1..8 keeps the split-K reduction tree invariant across batch sizes.
+inline int DenseExl3Split(int I, int R_max = 8) {
   constexpr size_t kTargetLds = 32768;
   const int A = I / 16;
   int S = 1;
-  while ((size_t)R * (size_t)(I / S) * sizeof(__half) > kTargetLds && (A % (S * 2) == 0)) {
+  while ((size_t)R_max * (size_t)(I / S) * sizeof(__half) > kTargetLds && (A % (S * 2) == 0)) {
     S *= 2;
   }
-  if ((size_t)R * (size_t)(I / S) * sizeof(__half) > 65536) {
-    std::fprintf(stderr, "EXL3 dense decode LDS exceeds 64 KB (I=%d R=%d S=%d)\n", I, R, S);
+  if ((size_t)R_max * (size_t)(I / S) * sizeof(__half) > 65536) {
+    std::fprintf(stderr, "EXL3 dense decode LDS exceeds 64 KB (I=%d R_max=%d S=%d)\n", I, R_max, S);
     std::abort();
   }
   return S;
@@ -395,20 +454,31 @@ inline void CheckDenseAlign(int in_dim, int inter, int R, const char* who) {
   }
 }
 
+inline void CheckDenseStrides(int in_dim, int inter, int ldx, int ldm, int ldo, const char* who) {
+  if (ldx < in_dim || ldx % 4 != 0 || ldm < inter || ldm % 4 != 0 || ldo < in_dim || ldo % 4 != 0) {
+    std::fprintf(stderr, "%s requires 4-float aligned strides >= dims (ldx=%d ldm=%d ldo=%d in=%d inter=%d)\n",
+                 who, ldx, ldm, ldo, in_dim, inter);
+    std::abort();
+  }
+}
+
 // End-to-end EXL3 dense SwiGLU decode (R=1..8) with independent K_gate, K_up, K_down in 2..8.
+// Uses fixed R_max=8 split counts so R=1..8 keeps bit-exact row invariance even when S > 1.
+// Phase 3 HIP Graph capture will pre-upload static workspace descriptors outside the capture region.
 inline void LaunchDenseSwigluExl3Decode(const DenseExl3Matrix& gate, const DenseExl3Matrix& up,
                                         const DenseExl3Matrix& down, int in_dim, int inter, int R,
                                         const float* x, int ldx, float* out, int ldo,
                                         const DenseExl3DecodeWorkspace& ws, hipStream_t stream = nullptr) {
   CheckDenseAlign(in_dim, inter, R, "LaunchDenseSwigluExl3Decode");
+  CheckDenseStrides(in_dim, inter, ldx, inter, ldo, "LaunchDenseSwigluExl3Decode");
   if (R > 8 || !LoadableDecodeK(gate.K) || !LoadableDecodeK(up.K) || !LoadableDecodeK(down.K) ||
       gate.front_s != 0 || up.front_s != 0 || down.front_s != 0) {
     std::fprintf(stderr, "unsupported EXL3 dense decode R=%d K=(%d,%d,%d) front_s=(%d,%d,%d)\n",
                  R, gate.K, up.K, down.K, gate.front_s, up.front_s, down.front_s);
     std::abort();
   }
-  const int s_gu = DenseExl3Split(in_dim, R);
-  const int s_dn = DenseExl3Split(inter, R);
+  const int s_gu = DenseExl3Split(in_dim, 8);
+  const int s_dn = DenseExl3Split(inter, 8);
   LinJob h_jobs[3]{};
   h_jobs[0] = {gate.tiles, gate.suh, gate.svh, x, ws.xh_gate, ws.partial_gu, ws.gate_out,
                nullptr, nullptr, 0, in_dim, inter, gate.K, s_gu, R, ldx, inter, kEpiStore};
@@ -455,18 +525,24 @@ inline void LaunchDenseSwigluExl3Decode(const DenseExl3Matrix& gate, const Dense
   LaunchDenseExl3Gemv(R, ws.d_jobs, ws.d_dn_items, (int)dn_items.size(),
                       (size_t)R * (inter / s_dn) * sizeof(__half), stream);
   LinOutKernel<<<(n_dn_out + 7) / 8, 256, 0, stream>>>(ws.d_jobs, ws.d_dn_out_items, n_dn_out);
+  HIP_OK(hipGetLastError());
 }
 
 // End-to-end EXL3 dense SwiGLU bulk prefill via HalfGemmOutKernel<1> with independent K_gate, K_up, K_down in 2..8.
+// Phase 3 HIP Graph integration will pre-upload static workspace descriptors outside capture.
 inline void LaunchDenseSwigluExl3Prefill(const DenseExl3Matrix& gate, const DenseExl3Matrix& up,
                                          const DenseExl3Matrix& down, int in_dim, int inter, int R,
                                          const float* x, int ldx, float* out, int ldo,
                                          const DenseExl3PrefillWorkspace& ws, hipStream_t stream = nullptr) {
   CheckDenseAlign(in_dim, inter, R, "LaunchDenseSwigluExl3Prefill");
+  CheckDenseStrides(in_dim, inter, ldx, inter, ldo, "LaunchDenseSwigluExl3Prefill");
+  auto valid_front = [](int I, int O, int s) { return s == 0 || (s > 0 && FrontFitsShape(I / 16, O / 16, s)); };
   if (!LoadableDecodeK(gate.K) || !LoadableDecodeK(up.K) || !LoadableDecodeK(down.K) ||
+      !valid_front(in_dim, inter, gate.front_s) || !valid_front(in_dim, inter, up.front_s) ||
+      !valid_front(inter, in_dim, down.front_s) ||
       (int64_t)in_dim * inter * 2 > UINT32_MAX || (int64_t)R * inter * 2 > UINT32_MAX) {
-    std::fprintf(stderr, "unsupported EXL3 dense prefill dims/K (in=%d inter=%d R=%d K=(%d,%d,%d))\n",
-                 in_dim, inter, R, gate.K, up.K, down.K);
+    std::fprintf(stderr, "unsupported EXL3 dense prefill dims/K/front_s (in=%d inter=%d R=%d K=(%d,%d,%d) s=(%d,%d,%d))\n",
+                 in_dim, inter, R, gate.K, up.K, down.K, gate.front_s, up.front_s, down.front_s);
     std::abort();
   }
   LinJob h_jobs[3]{};
@@ -497,7 +573,11 @@ inline void LaunchDenseSwigluExl3Prefill(const DenseExl3Matrix& gate, const Dens
   HIP_OK(hipStreamSynchronize(stream));
 
   const int n_in = 2 * R * (in_dim / 128);
+#ifdef MODULAR_BUILD
+  LaunchPrefillLinInPackedModular(ws.d_jobs, nullptr, n_in, stream);
+#else
   PrefillLinInPackedKernel<<<(n_in + 7) / 8, 256, 0, stream>>>(ws.d_jobs, nullptr, n_in);
+#endif
   LaunchDenseHalfCopy(gate.K, gate.front_s, gate.tiles, ws.w_copy_gate, in_dim, inter, stream);
   LaunchDenseHalfCopy(up.K, up.front_s, up.tiles, ws.w_copy_up, in_dim, inter, stream);
   HalfGemmOutKernel<kHalfKC><<<(int)gu_items.size(), 128, 0, stream>>>(
@@ -509,6 +589,7 @@ inline void LaunchDenseSwigluExl3Prefill(const DenseExl3Matrix& gate, const Dens
   LaunchDenseHalfCopy(down.K, down.front_s, down.tiles, ws.w_copy_down, inter, in_dim, stream);
   HalfGemmOutKernel<kHalfKC><<<(int)dn_items.size(), 128, 0, stream>>>(
       ws.d_jobs, ws.d_hjobs, ws.d_dn_items, (int)dn_items.size());
+  HIP_OK(hipGetLastError());
 }
 
 // ---- Section C2: BF16 Dense SwiGLU (arbitrary 128-aligned I/O, decode R=1..8 + bulk prefill) ---
@@ -658,6 +739,7 @@ inline void LaunchDenseSwigluBf16Decode(const uint16_t* Wg, const uint16_t* Wu, 
                                         float* mid, int ldm, float* out, int ldo, int R,
                                         hipStream_t stream = nullptr) {
   CheckDenseAlign(in_dim, inter, R, "LaunchDenseSwigluBf16Decode");
+  CheckDenseStrides(in_dim, inter, ldx, ldm, ldo, "LaunchDenseSwigluBf16Decode");
   const int g_gu = (inter + 7) / 8, g_dn = (in_dim + 7) / 8;
   if (R <= 1) {
     DenseBf16GateUpSwigluKernel<1><<<g_gu, 256, 0, stream>>>(Wg, Wu, inter, in_dim, x, ldx, mid, ldm, R);
@@ -672,6 +754,7 @@ inline void LaunchDenseSwigluBf16Decode(const uint16_t* Wg, const uint16_t* Wu, 
     std::fprintf(stderr, "unsupported BF16 dense decode R=%d (expected 1..8)\n", R);
     std::abort();
   }
+  HIP_OK(hipGetLastError());
 }
 
 // Bulk BF16 dense SwiGLU prefill: reuses Bf16PrefillGemm128Kernel + SwigluKernel from qwen4_kernels.h.
@@ -680,16 +763,19 @@ inline void LaunchDenseSwigluBf16Prefill(const uint16_t* Wg, const uint16_t* Wu,
                                          float* gate_buf, float* up_buf, float* out, int ldo, int R,
                                          hipStream_t stream = nullptr) {
   CheckDenseAlign(in_dim, inter, R, "LaunchDenseSwigluBf16Prefill");
+  CheckDenseStrides(in_dim, inter, ldx, inter, ldo, "LaunchDenseSwigluBf16Prefill");
   const dim3 g_gu((R + 63) / 64, (inter + 127) / 128);
   Bf16PrefillGemm128Kernel<false, false><<<g_gu, 256, 0, stream>>>(
       Wg, inter, in_dim, x, ldx, gate_buf, inter, nullptr, R);
   Bf16PrefillGemm128Kernel<false, false><<<g_gu, 256, 0, stream>>>(
       Wu, inter, in_dim, x, ldx, up_buf, inter, nullptr, R);
-  const int elems = R * inter;
-  SwigluKernel<<<(elems + 255) / 256, 256, 0, stream>>>(gate_buf, up_buf, gate_buf, elems);
+  const size_t elems = static_cast<size_t>(R) * static_cast<size_t>(inter);
+  SwigluKernel<<<static_cast<unsigned>((elems + 255u) / 256u), 256, 0, stream>>>(
+      gate_buf, up_buf, gate_buf, elems);
   const dim3 g_dn((R + 63) / 64, (in_dim + 127) / 128);
   Bf16PrefillGemm128Kernel<false, false><<<g_dn, 256, 0, stream>>>(
       Wd, in_dim, inter, gate_buf, inter, out, ldo, nullptr, R);
+  HIP_OK(hipGetLastError());
 }
 
 // ---- Section C3: FP8 E4M3FN 128x128 Block-Scaled Dense SwiGLU (decode R=1..8 + bulk prefill) ---
@@ -981,6 +1067,7 @@ inline void LaunchDenseSwigluFp8Decode(const uint8_t* Wg, const float* Sg, const
                                        const float* x, int ldx, float* mid, int ldm, float* out, int ldo,
                                        int R, hipStream_t stream = nullptr) {
   CheckDenseAlign(in_dim, inter, R, "LaunchDenseSwigluFp8Decode");
+  CheckDenseStrides(in_dim, inter, ldx, ldm, ldo, "LaunchDenseSwigluFp8Decode");
   const int g_gu = (inter + 7) / 8, g_dn = (in_dim + 7) / 8;
   if (R <= 1) {
     DenseFp8GateUpSwigluKernel<1><<<g_gu, 256, 0, stream>>>(Wg, Sg, Wu, Su, inter, in_dim, x, ldx, mid, ldm, R);
@@ -995,6 +1082,7 @@ inline void LaunchDenseSwigluFp8Decode(const uint8_t* Wg, const float* Sg, const
     std::fprintf(stderr, "unsupported FP8 dense decode R=%d (expected 1..8)\n", R);
     std::abort();
   }
+  HIP_OK(hipGetLastError());
 }
 
 inline void LaunchDenseSwigluFp8Prefill(const uint8_t* Wg, const float* Sg, const uint8_t* Wu, const float* Su,
@@ -1002,12 +1090,14 @@ inline void LaunchDenseSwigluFp8Prefill(const uint8_t* Wg, const float* Sg, cons
                                         const float* x, int ldx, float* mid, int ldm, float* out, int ldo,
                                         int R, hipStream_t stream = nullptr) {
   CheckDenseAlign(in_dim, inter, R, "LaunchDenseSwigluFp8Prefill");
+  CheckDenseStrides(in_dim, inter, ldx, ldm, ldo, "LaunchDenseSwigluFp8Prefill");
   const dim3 g_gu((R + 63) / 64, (inter + 63) / 64);
   DenseFp8PrefillGateUpSwigluKernel<<<g_gu, 256, 0, stream>>>(
       Wg, Sg, Wu, Su, inter, in_dim, x, ldx, mid, ldm, R);
   const dim3 g_dn((R + 63) / 64, (in_dim + 63) / 64);
   DenseFp8PrefillGemmKernel<<<g_dn, 256, 0, stream>>>(
       Wd, Sd, in_dim, inter, mid, ldm, out, ldo, R);
+  HIP_OK(hipGetLastError());
 }
 
 #endif  // !MODULAR_SKIP_SHARED_GLOBALS

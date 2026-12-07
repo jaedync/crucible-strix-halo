@@ -157,6 +157,7 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
 
   constexpr int CACHE = 0;
   constexpr bool STREAM_STORE = false;
+  using Args = GdnArgs;
   using StateT = float;
   static_assert(sizeof(StateT) == sizeof(float) || sizeof(StateT) == sizeof(uint16_t));
   constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
@@ -333,7 +334,12 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
     const float yy = PersistentBlockSum(hf ? 0.f : y * y, red, ct);
     if (hf == 0) {
       const float yn = y * rsqrtf(yy / 128.f + kEps) * g;
-      const float o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      float o;
+      if constexpr (kGdnSiluGate<Args>) {
+        o = yn * Silu(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      } else {
+        o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      }
 #ifdef QWEN4_MODEL_TARGET
       if (!a.suh_out) {
         a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);

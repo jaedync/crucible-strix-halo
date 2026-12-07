@@ -2,6 +2,7 @@
 // config parsing, fail-closed checkpoint validation, decoupled per-tensor EXL3 K2..K8 / BF16 / FP8
 // dispatch, QSA idx_heads=16 (idx_dim=128 and 256) scoring, GDN silu/sigmoid output gate, and dense SwiGLU.
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -584,6 +585,10 @@ void TestQsaPoolDimOffsets() {
   }
   const size_t total256 = QsaPoolElemsDim<256>(256);
   assert(total256 == 2 * 32 * 256);
+  // Regression (R1 L1): non-positive ctx returns 0 and INT_MAX does not overflow signed int.
+  assert(QsaPoolElemsDim<256>(0) == 0);
+  assert(QsaPoolElemsDim<256>(-128) == 0);
+  assert(QsaPoolElemsDim<256>(INT_MAX) == ((size_t(INT_MAX) + 127u) / 128u) * (size_t(32) * 256u));
   std::vector<uint8_t> seen_f32(total256, 0), seen_bf16(total256, 0);
   for (int b = 0; b < 64; ++b) {
     for (int d = 0; d < 256; ++d) {

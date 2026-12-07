@@ -215,6 +215,46 @@ void TestQsaDenseVariant(const char* label) {
     if (!std::isnan(gpu_nan[(size_t)1 * kMaxBlocks + b])) nan_ok = false;
   }
   Expect(nan_ok, std::string(label) + ": NaN propagates in row 1 without polluting row 0");
+
+  // Regression (R1 M1): (4, 128) with pos0=0, R=2 (nb=0) must return cleanly without launching grid=0.
+  QsaArgs small = a;
+  small.pos0 = 0;
+  small.R = 2;
+  LaunchQsaDenseScore(small, 4, 128, nullptr, /*force_score=*/false);
+  CK(hipDeviceSynchronize());
+
+  // Regression (R1 M6): bounded raw ring (raw_slots=kQsaRawSlots, R=20 > 8) + LaunchQsaDenseRetainRaw
+  // followed by incremental decode pooling at pos0=20..23 must match unbounded full-prefix pooling bit-for-bit.
+  constexpr int kChunkR = 20, kTailR = 4;
+  std::vector<float> h_seq((size_t)(kChunkR + kTailR) * kWidth);
+  for (size_t i = 0; i < h_seq.size(); ++i) h_seq[i] = HostUniform(288, (uint32_t)i, 0.5f);
+  DevBuf<float> d_seq_u(h_seq.size()), d_seq_b(h_seq.size());
+  DevBuf<float> d_raw_u((size_t)(kChunkR + kTailR) * IdxDim), d_raw_b((size_t)kQsaRawSlots * IdxDim);
+  DevBuf<QsaPoolElem> d_pool_u(QsaPoolElemsDim<IdxDim>(kChunkR + kTailR));
+  DevBuf<QsaPoolElem> d_pool_b(QsaPoolElemsDim<IdxDim>(kChunkR + kTailR));
+  d_seq_u.Upload(h_seq);
+  d_seq_b.Upload(h_seq);
+
+  QsaArgs au = a;
+  au.idx = d_seq_u.p; au.c.ik_raw = d_raw_u.p; au.c.ik_pool = d_pool_u.p; au.c.raw_slots = 0;
+  au.pos0 = 0; au.R = kChunkR + kTailR;
+  LaunchQsaDenseIdxPrep(au, IdxHeads, IdxDim);
+  LaunchQsaDensePool(au, IdxHeads, IdxDim);
+
+  QsaArgs ab = a;
+  ab.idx = d_seq_b.p; ab.c.ik_raw = d_raw_b.p; ab.c.ik_pool = d_pool_b.p; ab.c.raw_slots = kQsaRawSlots;
+  ab.pos0 = 0; ab.R = kChunkR;
+  LaunchQsaDenseIdxPrep(ab, IdxHeads, IdxDim);
+  LaunchQsaDensePool(ab, IdxHeads, IdxDim);
+  LaunchQsaDenseRetainRaw(ab, IdxHeads, IdxDim);
+  // Decode 4 more tokens starting at pos0=20 (uses retained raw keys + new tokens to close block 5).
+  ab.idx = d_seq_b.p + (size_t)kChunkR * kWidth;
+  ab.pos0 = kChunkR; ab.R = kTailR;
+  LaunchQsaDenseIdxPrep(ab, IdxHeads, IdxDim);
+  LaunchQsaDensePool(ab, IdxHeads, IdxDim);
+  const auto pu = d_pool_u.Download(), pb = d_pool_b.Download();
+  Expect(std::memcmp(pu.data(), pb.data(), pu.size() * sizeof(QsaPoolElem)) == 0,
+         std::string(label) + ": bounded raw_slots ring + LaunchQsaDenseRetainRaw bit-exact vs unbounded");
 }
 
 // ---- 2. GDN output gate (kSigmoid vs kSilu) on decode + prefill kernels ------------------------
@@ -261,9 +301,10 @@ void TestGdnOutputGateParity() {
   LaunchGdnDensePrefillGate(pf, OutputGateType::kSilu, true);
 
   pf.input.xh_out = d_xh_pf_sig.p;
-  prefill::GdnPrefillGateKernel<<<dim3(kGdnHeads, R), 256>>>(pf);
+  LaunchGdnDensePrefillChunkedGate(pf, OutputGateType::kSigmoid);
   pf.input.xh_out = d_xh_pf_silu.p;
-  prefill::GdnPrefillSiluGateKernel<><<<dim3(kGdnHeads, R), 256>>>(pf);
+  LaunchGdnDensePrefillChunkedGate(pf, OutputGateType::kSilu);
+  CK(hipGetLastError());
 
   const auto g_sig = d_xh_sig.Download();
   const auto g_silu = d_xh_silu.Download();
@@ -378,6 +419,54 @@ void TestGdnOutputGateParity() {
   Expect(states_equal && checked > 100 && max_ratio_err < 1e-2f && max_bf16_diff < 5e-2f,
          "GDN decode GdnKernel (GdnArgs vs GdnSiluArgs, FP32+BF16 state): bit-equal state and Silu/Sigmoid=z "
          "(checked=" + std::to_string(checked) + ", rel_err=" + std::to_string(max_ratio_err) + ")");
+
+  // Regression (R1 M6): fused prefill GdnScanGateKernel<0> (sigmoid) vs LaunchGdnDenseScanSiluGate (PROBE bit 8).
+  constexpr int kScanR = 32;
+  DevBuf<float> s_qkv((size_t)kScanR * kGdnQkvWidth), s_z((size_t)kScanR * kValW);
+  DevBuf<float> s_q((size_t)(kGdnHeads / kGdnVPerK) * 64 * 128), s_k((size_t)(kGdnHeads / kGdnVPerK) * 64 * 128);
+  DevBuf<float> s_g((size_t)kGdnHeads * 64), s_beta((size_t)kGdnHeads * 64);
+  DevBuf<float> s_y_sig((size_t)kGdnHeads * 64 * 128), s_y_silu((size_t)kGdnHeads * 64 * 128);
+  DevBuf<float> s_st_sig((size_t)kGdnHeads * 128 * 128), s_st_silu((size_t)kGdnHeads * 128 * 128);
+  DevBuf<unsigned long long> s_prog((size_t)kGdnHeads * 4);
+  DevBuf<__half> s_xh_sig((size_t)kScanR * kValW), s_xh_silu((size_t)kScanR * kValW);
+  std::vector<float> h_sqkv(s_qkv.n), h_sz(s_z.n), h_sq(s_q.n), h_sk(s_k.n), h_sg(s_g.n), h_sb(s_beta.n);
+  for (size_t i = 0; i < h_sqkv.size(); ++i) h_sqkv[i] = HostUniform(411, (uint32_t)i, 0.5f);
+  for (size_t i = 0; i < h_sz.size(); ++i) h_sz[i] = HostUniform(412, (uint32_t)i, 3.0f);
+  for (size_t i = 0; i < h_sq.size(); ++i) h_sq[i] = HostUniform(413, (uint32_t)i, 0.1f);
+  for (size_t i = 0; i < h_sk.size(); ++i) h_sk[i] = HostUniform(414, (uint32_t)i, 0.1f);
+  for (size_t i = 0; i < h_sg.size(); ++i) h_sg[i] = -0.05f - 0.05f * std::fabs(HostUniform(415, (uint32_t)i, 1.f));
+  for (size_t i = 0; i < h_sb.size(); ++i) h_sb[i] = 0.25f + 0.2f * std::fabs(HostUniform(416, (uint32_t)i, 1.f));
+  s_qkv.Upload(h_sqkv); s_z.Upload(h_sz); s_q.Upload(h_sq); s_k.Upload(h_sk); s_g.Upload(h_sg); s_beta.Upload(h_sb);
+
+  prefill::GdnPrefill sp{};
+  sp.input.qkv = s_qkv.p; sp.input.z = s_z.p; sp.input.conv = d_conv.p; sp.input.gamma = d_gamma.p;
+  sp.input.hist = d_hist.p; sp.input.suh_out = nullptr; sp.input.pos0 = 0; sp.input.R = kScanR;
+  sp.q = s_q.p; sp.k = s_k.p; sp.g = s_g.p; sp.beta = s_beta.p; sp.chunks = 1; sp.anchor = 0;
+  CK(hipMemset(d_hist.p, 0, d_hist.n * sizeof(float)));
+
+  sp.input.state = s_st_sig.p; sp.input.xh_out = s_xh_sig.p; sp.y = s_y_sig.p;
+  prefill::GdnScanGateKernel<0, false, true><<<kGdnHeads * 4, 128>>>(sp, sp.k, s_prog.p, 1u);
+  CK(hipGetLastError());
+
+  sp.input.state = s_st_silu.p; sp.input.xh_out = s_xh_silu.p; sp.y = s_y_silu.p;
+  LaunchGdnDenseScanSiluGate(sp, s_prog.p, 2u);
+
+  const auto sx_sig = s_xh_sig.Download(), sx_silu = s_xh_silu.Download();
+  const auto sst_sig = s_st_sig.Download(), sst_silu = s_st_silu.Download();
+  const bool scan_st_eq = std::memcmp(sst_sig.data(), sst_silu.data(), sst_sig.size() * sizeof(float)) == 0;
+  float scan_ratio_err = 0.f;
+  int scan_checked = 0;
+  for (size_t i = 0; i < sx_sig.size(); ++i) {
+    const float vs = __half2float(sx_sig[i]), vl = __half2float(sx_silu[i]);
+    if (std::fabs(vs) > 0.05f) {
+      const float exp_vl = vs * h_sz[i];
+      scan_ratio_err = std::max(scan_ratio_err, std::fabs(vl - exp_vl) / std::max(1.f, std::fabs(exp_vl)));
+      ++scan_checked;
+    }
+  }
+  Expect(scan_st_eq && scan_checked > 500 && scan_ratio_err < 1e-2f,
+         "GDN fused scan-gate (GdnScanGateKernel<0> vs LaunchGdnDenseScanSiluGate): bit-equal state and Silu/Sigmoid=z "
+         "(checked=" + std::to_string(scan_checked) + ", rel_err=" + std::to_string(scan_ratio_err) + ")");
 }
 
 // ---- 3. Dense SwiGLU BF16 (decode R=1..8 + bulk prefill) ---------------------------------------
@@ -631,9 +720,14 @@ void TestDenseSwigluExl3Triple(int in_dim, int inter, int kg, int ku, int kd) {
                                d_xh_g.p, d_xh_u.p, d_xh_d.p, d_pgu.p, d_pdn.p, d_go.p, d_uo.p};
 
   // Prefill workspace for kPrefillR=130.
+  const std::vector<HalfGemmJob> gu_probe = {{nullptr, nullptr, in_dim, inter, kPrefillR, kPrefillR},
+                                             {nullptr, nullptr, in_dim, inter, kPrefillR, kPrefillR}};
+  const std::vector<HalfGemmJob> dn_probe = {{nullptr, nullptr, inter, in_dim, kPrefillR, kPrefillR}};
+  const size_t n_gu_pf = HalfItems(gu_probe, HalfGroupFor(inter)).size();
+  const size_t n_dn_pf = HalfItems(dn_probe, HalfGroupFor(in_dim)).size();
   DevBuf<LinJob> pf_jobs(3);
   DevBuf<HalfGemmJob> pf_hjobs(3);
-  DevBuf<Exl3GemmItem> pf_gu_items(256), pf_dn_items(256);
+  DevBuf<Exl3GemmItem> pf_gu_items(n_gu_pf), pf_dn_items(n_dn_pf);
   DevBuf<__half> pf_xh_g((size_t)kPrefillR * in_dim), pf_xh_u((size_t)kPrefillR * in_dim);
   DevBuf<__half> pf_xh_d((size_t)kPrefillR * inter);
   DevBuf<__half> pf_wc_g((size_t)in_dim * inter), pf_wc_u((size_t)in_dim * inter), pf_wc_d((size_t)inter * in_dim);
@@ -727,6 +821,8 @@ int main() {
   TestDenseSwigluExl3Triple(256, 384, 3, 5, 8);
   TestDenseSwigluExl3Triple(256, 384, 2, 7, 4);
   TestDenseSwigluExl3Triple(256, 256, 6, 6, 6);
+  // Regression (R1 M3): inter=4096 exercises split-K S_dn=2 across R=1..8 with bit-exact row invariance.
+  TestDenseSwigluExl3Triple(256, 4096, 4, 5, 3);
   if (g_fails != 0) {
     std::printf("qwen4_dense_kernels_test: FAIL (%d failures)\n", g_fails);
     return 1;

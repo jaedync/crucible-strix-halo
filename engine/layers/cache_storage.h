@@ -94,7 +94,7 @@ CACHE_STORAGE_HD constexpr size_t QsaPoolWordOffsetDim(int b, int d) {
 }
 template <int IdxDim>
 CACHE_STORAGE_HD constexpr size_t QsaPoolElemsDim(int ctx) {
-  return size_t((ctx + 127) / 128) * (size_t(32) * IdxDim);
+  return ctx <= 0 ? size_t(0) : ((size_t(ctx) + 127u) / 128u) * (size_t(32) * IdxDim);
 }
 static_assert(QsaPoolOffsetDimOf<false, 128>(37, 91) == QsaPoolOffsetOf<false>(37, 91));
 static_assert(QsaPoolOffsetDimOf<true, 128>(37, 91) == QsaPoolOffsetOf<true>(37, 91));

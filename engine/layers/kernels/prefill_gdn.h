@@ -119,6 +119,9 @@ void LaunchGdnPrepQkHalo(GdnPrefill a, hipStream_t stream, int halo);
 void LaunchGdnScanGate(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr, int halo = 0);
 void LaunchGdnLanes(GdnPrefill a, hipStream_t stream = nullptr, bool sgpr = true, int halo = 0);
 void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw = false, hipStream_t stream = nullptr);
+void LaunchGdnLanesGateMod(GdnPrefill a, bool silu_gate, bool head_runs, hipStream_t stream = nullptr);
+void LaunchGdnPrefillGateMod(GdnPrefill a, bool silu_gate, hipStream_t stream = nullptr);
+void LaunchGdnScanSiluGateMod(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr);
 #else
 // The lazy scale of head h at the launch start. 0 (a zeroed state) means 1.
 __device__ __forceinline__ float GdnLoadScale(const GdnPrefill& a, int h) {
@@ -343,7 +346,9 @@ __global__ void __launch_bounds__(128) GdnPrefillStateKernel(GdnPrefill a, int c
   }
 }
 
-#define CRUCIBLE_GDN_PREFILL_GATE_BODY(GATE_FN)                                                 \
+// Helper macro keeps the exact body inside each __global__ (no wrapper call) so GdnPrefillGateKernel
+// keeps identical ISA; EARLY_RET=false avoids divergent __syncthreads() in GdnPrefillSiluGateKernel.
+#define GDN_PREFILL_GATE_BODY(GATE_FN, EARLY_RET)                                               \
   __shared__ float red[8], output[128];                                                         \
   const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, j = t & 127;                       \
   const size_t b = GdnBase(a, h, r / 64) + r % 64;                                              \
@@ -355,10 +360,11 @@ __global__ void __launch_bounds__(128) GdnPrefillStateKernel(GdnPrefill a, int c
     if constexpr (kQwen4Target) {                                                               \
       if (!a.input.suh_out) {                                                                   \
         a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);             \
-        return;                                                                                 \
+        if constexpr (EARLY_RET) return;                                                        \
       }                                                                                         \
     }                                                                                           \
-    output[j] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j]));                 \
+    if (EARLY_RET || !kQwen4Target || a.input.suh_out)                                          \
+      output[j] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j]));               \
   }                                                                                             \
   __syncthreads();                                                                              \
   if constexpr (kQwen4Target) {                                                                 \
@@ -381,14 +387,14 @@ inline constexpr bool kQwen4Target = false;
 #endif
 
 __global__ void __launch_bounds__(256) GdnPrefillGateKernel(GdnPrefill a) {
-  CRUCIBLE_GDN_PREFILL_GATE_BODY(Sigmoid)
+  GDN_PREFILL_GATE_BODY(Sigmoid, true)
 }
 
 template <int = 0>
 __global__ void __launch_bounds__(256) GdnPrefillSiluGateKernel(GdnPrefill a) {
-  CRUCIBLE_GDN_PREFILL_GATE_BODY(Silu)
+  GDN_PREFILL_GATE_BODY(Silu, false)
 }
-#undef CRUCIBLE_GDN_PREFILL_GATE_BODY
+#undef GDN_PREFILL_GATE_BODY
 
 __global__ void GdnPrefillHistoryKernel(GdnPrefill a) {
   // the scan's end scale goes to the state after every scan block has read the old one.
@@ -887,7 +893,7 @@ __global__ void __launch_bounds__(128) GdnScanSgprKernel(GdnPrefill a, const flo
 // HEAD_RUNS (the vscan path): a block takes 8 consecutive rows of one
 // head instead of 8 heads of one row, so its y reads are one 4 KB run and its
 // packed xh writes are 256-byte runs. Same arithmetic per element.
-#define CRUCIBLE_GDN_LANES_GATE_BODY(GATE_FN)                                                         \
+#define GDN_LANES_GATE_BODY(GATE_FN)                                                                  \
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;                         \
   int r, h;                                                                                           \
   if constexpr (HEAD_RUNS) {                                                                          \
@@ -950,14 +956,14 @@ __global__ void __launch_bounds__(128) GdnScanSgprKernel(GdnPrefill a, const flo
 
 template <bool HEAD_RUNS = false>
 __global__ void __launch_bounds__(256) GdnLanesGateKernel(GdnPrefill a) {
-  CRUCIBLE_GDN_LANES_GATE_BODY(Sigmoid)
+  GDN_LANES_GATE_BODY(Sigmoid)
 }
 
 template <bool HEAD_RUNS = false>
 __global__ void __launch_bounds__(256) GdnLanesSiluGateKernel(GdnPrefill a) {
-  CRUCIBLE_GDN_LANES_GATE_BODY(Silu)
+  GDN_LANES_GATE_BODY(Silu)
 }
-#undef CRUCIBLE_GDN_LANES_GATE_BODY
+#undef GDN_LANES_GATE_BODY
 
 // The gate of one (row r, head h) by one full wave, as in GdnLanesGateKernel<true>: lane t keeps
 // y[4t..4t+3], the same expression per element, the same WaveSum and Wht128.
@@ -1392,6 +1398,42 @@ void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw = false,
     LaunchGdnPrefill(small, stream);
     if (save_raw) GdnCopyRawKernel<<<dim3((rows * 128 + 255) / 256, kGdnHeads), 256, 0, stream>>>(a, chunk_y, start, rows);
   }
+}
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnLanesGateMod(GdnPrefill a, bool silu_gate, bool head_runs, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (head_runs) {
+    const int blocks = (int)(((int64_t)a.input.R + 7) / 8 * kGdnHeads);
+    if (silu_gate) GdnLanesSiluGateKernel<true><<<blocks, 256, 0, stream>>>(a);
+    else GdnLanesGateKernel<true><<<blocks, 256, 0, stream>>>(a);
+  } else {
+    const int blocks = (int)(((int64_t)a.input.R * kGdnHeads + 7) / 8);
+    if (silu_gate) GdnLanesSiluGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+    else GdnLanesGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+  }
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnPrefillGateMod(GdnPrefill a, bool silu_gate, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (silu_gate) GdnPrefillSiluGateKernel<><<<dim3(kGdnHeads, a.input.R), 256, 0, stream>>>(a);
+  else GdnPrefillGateKernel<<<dim3(kGdnHeads, a.input.R), 256, 0, stream>>>(a);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnScanSiluGateMod(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  const int first = a.anchor ? (a.anchor - a.input.pos0 % a.anchor) % a.anchor : 0;
+  if (a.anchor % 4 == 0 && first % 4 == 0)
+    GdnScanGateKernel<kGdnScanProbeSilu, false, true><<<kGdnHeads * 4, 128, 0, stream>>>(a, a.k, prog, gen);
+  else
+    GdnScanGateKernel<kGdnScanProbeSilu, false, false><<<kGdnHeads * 4, 128, 0, stream>>>(a, a.k, prog, gen);
 }
 #endif  // MODULAR_BUILD && !MODULAR_GDN_TU
 }  // namespace crucible::prefill
