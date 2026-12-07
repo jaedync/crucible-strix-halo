@@ -122,7 +122,7 @@ FORCE:
 $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
-CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check
+CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)

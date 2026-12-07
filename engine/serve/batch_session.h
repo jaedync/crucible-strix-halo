@@ -116,6 +116,8 @@ inline std::string BatchConstraintFields(const BatchEvent& event) {
 }
 // The ready event's field: this engine takes the constraint and constraint_from request keys.
 inline std::string BatchReadyConstraintField() { return ",\"constraint\":1"; }
+// The ready event's field: this engine takes output_sampling, think_end_id and in_thinking (issue #17).
+inline std::string BatchReadyOutputSamplingField() { return ",\"output_sampling\":1"; }
 
 // The done event's draft counters (JSON members with a leading comma); empty for a request without speculation, so
 // its done line stays byte-identical.
@@ -1516,11 +1518,17 @@ class BatchSession {
     int vision_slices = 0;
     // The prompt and the published tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
     sampling::PenaltyHistory penalties;
+    // Phase-dependent sampling (issue #17): starts from request.in_thinking and flips false when think_end_id is emitted.
+    bool in_thinking = false;
+    const sampling::Options& ActiveSampling() const {
+      return sampling::ActiveSampling(options.sampling, options.output_sampling, in_thinking);
+    }
     Request(uint64_t id, int slot, uint64_t generation, const ServeRequest& options,
             std::shared_ptr<Constraint> grammar = nullptr)
         : id(id), slot(slot), generation(generation), options(WithGrammar(options, std::move(grammar))),
           spec(options.spec > 0 && options.max_tokens > 1),
-          penalties(sampling::RequestPenalties(options.ids, options.sampling, kVocab)) {}
+          penalties(sampling::RequestPenalties(options.ids, options.sampling, options.output_sampling, kVocab)),
+          in_thinking(options.in_thinking) {}
     static ServeRequest WithGrammar(const ServeRequest& options, std::shared_ptr<Constraint> grammar) {
       ServeRequest copy = options;
       copy.grammar = std::move(grammar);
@@ -2036,7 +2044,11 @@ class BatchSession {
     }
     if (!ValidTokenIds(request.ids, kVocab) || !ValidTokenIds(request.stop_ids, kVocab) ||
         !RequestFitsContext(request.ids.size(), request.max_tokens, engine_.Context()) ||
-        !request.sampling.Error(kVocab).empty())
+        !request.sampling.Error(kVocab).empty() ||
+        (request.output_sampling && !request.output_sampling->Error(kVocab).empty()) ||
+        (request.think_end_id != -1 && (request.think_end_id < 0 || request.think_end_id >= kVocab)) ||
+        (request.in_thinking && request.output_sampling && request.think_end_id < 0) ||
+        (request.output_sampling && request.top_logprobs))
       throw RecoverableOpenError("invalid batch request sampling, token IDs, or context bounds");
     if (!request.images.empty()) {
       bool vision = false;
@@ -2334,7 +2346,8 @@ class BatchSession {
   // resume runs no row, so the engine's buffer then holds a later step's logits: the saved row is the only source.
   int Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved = nullptr) {
     if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
-    if (!state.options.sampling.HostDraw()) {
+    const sampling::Options& active = state.ActiveSampling();
+    if (!active.HostDraw()) {
       if (greedy < 0 || greedy >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
       if (state.options.top_logprobs) {
         // The row the sampler would copy. The token stays the device's greedy ID; the event carries both.
@@ -2347,23 +2360,24 @@ class BatchSession {
     if (state.options.top_logprobs) state.top = TopLogprobs(logits, state.options.top_logprobs);
     // Keyed law: the draw depends only on (seed, absolute position, token), as in serial generation. The penalties
     // see the prompt and the published tokens only, so the draw depends on the request alone.
-    return sampling::Draw(logits, state.options.sampling, state.penalties,
+    return sampling::Draw(logits, active, state.penalties,
                           state.options.ids.size() + state.count);
   }
   // Structured output: the masked target (constraint.h), committed to the request's grammar.
   int ConstrainedSample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved) {
     Constraint& grammar = *state.options.grammar;
+    const sampling::Options& active = state.ActiveSampling();
     const auto copy = [&] { return saved ? *saved : engine_.CopyLogits(1, row); };
-    // Penalized: the penalties first, then the grammar's choice (ChoosePenalized); neutral requests skip this.
-    if (state.penalties.Active())
-      return ChoosePenalized(grammar, copy(), state.options.sampling, state.penalties,
+    // Penalized: the penalties first, then the grammar's choice (ChoosePenalized); neutral phases skip this.
+    if (active.Penalized())
+      return ChoosePenalized(grammar, copy(), active, state.penalties,
                              state.options.ids.size() + state.count);
-    if (state.options.sampling.temperature == 0) {
+    if (active.temperature == 0) {
       if (greedy < 0 || greedy >= kVocab) throw std::runtime_error("engine returned an invalid token ID");
       return ChooseGreedy(grammar, greedy, copy);
     }
     const auto logits = copy();
-    return ChooseKeyed(grammar, logits, state.options.sampling, state.options.sampling.seed,
+    return ChooseKeyed(grammar, logits, active, active.seed,
                        state.options.ids.size() + state.count);
   }
   // The open's grammar: compiled (or cached), then the output so far (constraint_from) replayed through it.
@@ -2400,6 +2414,8 @@ class BatchSession {
     state.last = token;
     ++state.count;
     if (state.penalties.Active()) state.penalties.Add(token);
+    if (state.in_thinking && state.options.think_end_id >= 0 && token == state.options.think_end_id)
+      state.in_thinking = false;
     const bool stopped = Stops(state, token);
     const BatchEvent event{id, state.generation, token, false, stopped, state.options.ids.size(), state.count,
                            state.prefill, state.decode, state.cached, cache_.bytes ? cache_.bytes() : 0,

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -41,6 +42,12 @@ struct Options {
     return {};
   }
 };
+
+// Returns the active sampling options for the current phase: thinking (`base`) while `in_thinking` is true
+// or when no `output` options are configured, and `*output` once the think-end token has been emitted.
+inline const Options& ActiveSampling(const Options& base, const std::optional<Options>& output, bool in_thinking) {
+  return (in_thinking || !output) ? base : *output;
+}
 
 class Rng {
  public:

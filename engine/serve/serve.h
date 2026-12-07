@@ -66,6 +66,8 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       if (oversized) throw std::runtime_error("request exceeds the serve JSON-line limit");
       const ServeRequest request = ParseServeRequest(line, ctx, settings.policy);
       if (request.constraint) throw std::runtime_error("constraint_unsupported: structured output needs the batch worker");
+      if (request.output_sampling)
+        throw std::runtime_error("output_sampling_unsupported: phase-dependent sampling needs the batch worker");
       const AddonSet addons = RequestAddons(request);
       if (!eng.SupportsAddons(addons))
         throw std::runtime_error("this engine does not support the requested addons");

@@ -274,6 +274,10 @@ def main():
     parser.add_argument("--presence-penalty", type=float, default=None, metavar="-2..2",
                         help="Server default presence_penalty for requests that send none (default 0, off; a Qwen4 "
                              "non-thinking request gets 1.5, the vendor value). A scoring request keeps 0.")
+    parser.add_argument("--output-sampling-preset", choices=("none", "vendor-non-thinking"), default="none",
+                        help="Default output_sampling applied after </think> for thinking chat requests that send no "
+                             "output_sampling (default none: single-phase sampling; vendor-non-thinking: Qwen4 "
+                             "non-thinking values).")
     # Default max, so a client that sends no count is not cut at 128 tokens. ./crucible start runs this server, so
     # it gets the same default. The library default (api.ServerDefaults, 128) stays for direct callers of validate_request.
     parser.add_argument("--default-max-tokens", default=MAX_ALL, metavar=f"1..{MAX_COUNT}|max",
@@ -402,6 +406,8 @@ def main():
     for flag, value in batch_only.items():
         if args.serial and value is not None:
             parser.error(f"{flag} needs the batched stack; do not use it with --serial")
+    if args.serial and args.output_sampling_preset != "none":
+        parser.error("--output-sampling-preset needs the batched stack; do not use it with --serial")
     if args.packed_op is None: args.packed_op = "verify_step"
     if args.prefill_interleave is None: args.prefill_interleave = 10
     if args.interleave_min_rows is None: args.interleave_min_rows = INTERLEAVE_MIN_ROWS
@@ -421,7 +427,8 @@ def main():
             from .qwen4_format import VENDOR_NON_THINKING, VENDOR_THINKING
             non_thinking = ServerDefaults.checked(**(VENDOR_NON_THINKING | sampling), max_tokens=count)
             sampling = VENDOR_THINKING | sampling
-        defaults = ServerDefaults.checked(**sampling, max_tokens=count, non_thinking=non_thinking)
+        defaults = ServerDefaults.checked(**sampling, max_tokens=count, non_thinking=non_thinking,
+                                          output_sampling_preset=args.output_sampling_preset)
     except ApiError as error:
         parser.error(f"{error} (server default)")
     if not 0 <= args.mtp_window <= MAX_MTP_WINDOW:
@@ -645,6 +652,10 @@ def main():
             backend.draft_detail = args.draft_stats
             # A ping must fit well inside the stall time (the default 50 s gives the design's 10 s).
             if args.systemd: backend.ping_idle_seconds = min(10.0, args.watchdog_stall_seconds / 5)
+        if defaults.output_sampling_preset != "none" and not getattr(backend, "output_sampling_ready", False):
+            print("server error: --output-sampling-preset requires an engine with output_sampling support",
+                  file=sys.stderr, flush=True)
+            return 2
         server = bind_server(args.host, args.port, handler_for(
             Service(backend, tokenizer, args.model_id, model_name=args.model_name,
                     clamp_max_tokens=args.clamp_max_tokens,

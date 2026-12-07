@@ -301,22 +301,46 @@ inline int CutDrafts(Constraint& c, std::vector<int>& drafts) {
 template <class CopyRow>
 std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span<const int> greedy,
                             const sampling::Options& options, uint64_t next, std::span<const float> logits, size_t vocab,
-                            CopyRow&& copy_row, sampling::PenaltyHistory* penalties = nullptr) {
+                            CopyRow&& copy_row, sampling::PenaltyHistory* penalties = nullptr,
+                            const std::optional<sampling::Options>* output_sampling = nullptr,
+                            int think_end_id = -1, bool in_thinking = false) {
   if (!c) throw std::logic_error("AcceptRows needs a constraint");
+  static const std::optional<sampling::Options> kNoOutput;
+  const auto& output_opt = output_sampling ? *output_sampling : kNoOutput;
   const int depth = int(input.size()) - 1;
-  const bool sampled = options.temperature > 0;
-  const bool penalized = penalties && penalties->Active();
-  if (penalized && logits.size() < size_t(depth + 1) * vocab)
-    throw std::logic_error("a penalized verify span needs the logits of every row");
+  const bool history_active = penalties && penalties->Active();
   std::optional<sampling::ProvisionalTokens> drafts_seen;
-  if (penalized) drafts_seen.emplace(*penalties);
+  if (history_active) drafts_seen.emplace(*penalties);
+  bool thinking = in_thinking;
   std::vector<int> verified;
   for (int row = 0; row <= depth; ++row) {
-    const auto row_logits = [&] { return logits.subspan(size_t(row) * vocab, vocab); };
-    const int target = penalized ? ChoosePenalized(*c, row_logits(), options, *penalties, next + uint64_t(row))
-        : sampled ? ChooseKeyed(*c, row_logits(), options, options.seed, next + uint64_t(row))
-                  : ChooseGreedy(*c, greedy[size_t(row)], [&] { return copy_row(row); });
+    const sampling::Options& active = sampling::ActiveSampling(options, output_opt, thinking);
+    const bool row_penalized = active.Penalized();
+    const bool row_sampled = active.temperature > 0;
+    std::vector<float> lazy_row;
+    const auto row_logits = [&]() -> std::span<const float> {
+      if (logits.size() >= size_t(row + 1) * vocab) return logits.subspan(size_t(row) * vocab, vocab);
+      if (lazy_row.empty()) lazy_row = copy_row(row);
+      return lazy_row;
+    };
+    const auto row_copy = [&]() -> std::vector<float> {
+      if (logits.size() >= size_t(row + 1) * vocab) {
+        const auto s = logits.subspan(size_t(row) * vocab, vocab);
+        return std::vector<float>(s.begin(), s.end());
+      }
+      return copy_row(row);
+    };
+    int target;
+    if (row_penalized) {
+      if (!history_active) throw std::logic_error("ChoosePenalized needs an active penalty");
+      target = ChoosePenalized(*c, row_logits(), active, *penalties, next + uint64_t(row));
+    } else if (row_sampled) {
+      target = ChooseKeyed(*c, row_logits(), active, active.seed, next + uint64_t(row));
+    } else {
+      target = ChooseGreedy(*c, greedy[size_t(row)], row_copy);
+    }
     verified.push_back(target);
+    if (thinking && think_end_id >= 0 && target == think_end_id) thinking = false;
     if (row == depth || target != input[size_t(row) + 1] || target == c->StopToken() || c->Terminated() ||
         c->DeadEnd())
       break;
