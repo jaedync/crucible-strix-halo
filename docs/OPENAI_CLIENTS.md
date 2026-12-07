@@ -275,7 +275,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
   compatible with strict mode." On an engine with no structured output, the tool falls back too.
   Chat Completions keep no grammar for a tool without `strict`. The engine compiles
   the grammar after the server checks: a compile refusal stays HTTP 400 and does not fall back. The prompt never
-  holds a `strict` flag that the server set (`server/responses_strict.py`).
+  holds a `strict` flag that the server set (`rust/crucible-server/src/responses_strict.rs`).
 - `reasoning.effort` uses the `reasoning_effort` levels of Chat Completions (`none` turns thinking off).
   `reasoning.summary` is accepted and has no effect: the reply gives the reasoning text itself.
 - `text.format` type `text`, `json_schema` or `json_object`. A JSON format gets the grammar of the chat field
@@ -323,9 +323,9 @@ print(response.output_text)
 ## Structured output on the adapters
 
 `/v1/responses` and `/v1/messages` map their answer format field to the chat field `response_format`
-(`server/responses_api.py` `text_format`, `server/anthropic.py` `output_format`). So the request gets the same
-grammar, the same refused JSON Schema keywords and the same limits as the equal chat request. A CPU test checks that
-the engine constraint and the prompt are equal (`server/tests/test_structured_formats.py`).
+(`rust/crucible-server/src/responses_api.rs` `text_format`, `rust/crucible-server/src/anthropic.rs` `output_format`). So the request gets the same
+grammar, the same refused JSON Schema keywords and the same limits as the equal chat request. Rust tests check that
+the engine constraint and the prompt are equal (`rust/crucible-server`).
 
 | API field | Value | Chat field `response_format` |
 |---|---|---|
@@ -336,7 +336,7 @@ the engine constraint and the prompt are equal (`server/tests/test_structured_fo
 | Anthropic `output_config.format` | `{"type":"json_schema", "schema"}` | `{"type":"json_schema", "json_schema": {"schema"}}` |
 
 - The server enforces the schema at every value of `strict`: `true`, `false`, `null` or absent. The OpenAI default is
-  `false`. The constant `STRICT_DEFAULT` in `server/structured.py` holds the value that a missing `strict` takes
+  `false`. The constant `STRICT_DEFAULT` in `rust/crucible-server/src/structured.rs` holds the value that a missing `strict` takes
   (`true`). A Responses reply echoes the format in `text.format`, with `strict` at this value.
 - A null `description` or `strict` in `text.format` counts as absent.
 - The answer is the JSON text: on `/v1/responses` the `output_text` of the `message` item (and `output_text` in the
@@ -466,7 +466,7 @@ For thinking, make these changes to the model entry:
 
 Pi then sends `reasoning_effort`. The server returns the reasoning in `reasoning_content`.
 Pi stores that reasoning and sends it back in later turns, as the chat template expects.
-`server/tests/pi_thinking_client.mjs` tests this profile.
+The Rust server test suite (`rust/crucible-server`) tests this profile.
 
 The server keeps conversation state only with `--conversation-cache-mib`.
 Pi sends the complete history in each turn. A later turn is fast only when its early tokens do not change.
@@ -481,30 +481,12 @@ The Pi source file `pi-ai/dist/api/openai-completions.js` shows the request flag
 
 ## CPU compatibility checks
 
-Install the test SDK in a private environment:
+Run the offline Rust server and sanitizer suite (no Python or GPU required):
 
 ```bash
-python3 -m venv .venv-sdk
-.venv-sdk/bin/python -m pip install -r server/tests/requirements-sdk.txt Jinja2 tokenizers
-.venv-sdk/bin/python -m unittest server.tests.test_openai_sdk server.tests.test_openai_backend server.tests.test_stop_sequences
+cargo test --manifest-path rust/Cargo.toml
+bash rust/test_sanitized.sh
 ```
-
-The HTTP tests use loopback port 8790.
-Run only one such suite at a time.
-The optional Pi transport check needs Node and `CRUCIBLE_PI_AI_DIR`:
-
-```bash
-CRUCIBLE_PI_AI_DIR=/path/to/pi-ai \
-  .venv-sdk/bin/python -m unittest server.tests.test_openai_sdk
-```
-
-The Pi check also runs Pi's agent loop. It needs the `pi-agent-core` package beside `pi-ai`.
-It checks that Pi does not run a streamed call that the server judges invalid, and that the loop continues.
-Add `server.tests.test_thinking` to the command to check the thinking profile.
 
 The tests cover text, streams, multiple calls, tool policies, tool results, token limits, stops, usage, models, errors, and cancellation.
-They also check Unicode, repeated stop prefixes, and cross-request native protocol draining.
-
-To run the same SDK tests against a running server, set `CRUCIBLE_LIVE_BASE_URL` to its root URL (for example
-`http://127.0.0.1:8790`). The tests that need the CPU fake backend then skip, and `server/tests/test_sdk_live.py` runs
-its live cases.
+They also check Unicode, repeated stop prefixes, Responses and Anthropic Messages adapters, and cross-request native protocol draining.

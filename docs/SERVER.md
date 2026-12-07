@@ -89,17 +89,14 @@ healthCheckTimeout: 600   # seconds to wait for a model to load; the default is 
 models:
   crucible:
     proxy: http://127.0.0.1:${PORT}
-    env:
-      - PYTHONPATH=/path/to/crucible-strix-halo
     cmd: >
       /path/to/crucible serve /path/to/checkpoint
-      --engine /path/to/crucible-strix-halo/build/engine/crucible --port ${PORT}
+      --port ${PORT}
 ```
 
 - llama-swap polls `checkEndpoint` (default `/health`) for HTTP 200. `GET /health` answers `{"status":"ok",...}` once the
   engine is ready. The server binds its port only after that. `checkEndpoint: /v1/models` works too.
-- llama-swap launches the unified `crucible serve` binary directly with no Python environment.
-  `PYTHONPATH`. Use absolute paths in `cmd`.
+- llama-swap launches the unified `crucible serve` binary directly with no Python environment. Use absolute paths in `cmd`.
 - The `Host` rule below applies to `/health` as it does to every other path.
 
 Without a key, strict mode accepts only loopback names and the bind address. This stops DNS rebinding.
@@ -180,11 +177,11 @@ slot, and no cache change. A success writes no log line; a refusal writes one `c
 Gateways that use the Anthropic Messages format ask for the input token count before each request. The server
 answers `200 {"input_tokens": N}`. N is the number of prompt IDs that `/v1/chat/completions` prefills for the same
 conversation with the same server flags (template, tools, `--default-thinking`, `--vision`). The count calls the same
-prompt function as the chat path (`Service.prompt_ids` in `server/http.py`). It uses the CPU only: no engine command,
+prompt function as the chat path (`Service::prompt_ids` in `rust/crucible-server/src/service.rs`). It uses the CPU only: no engine command,
 no queue entry, no slot, and no cache change. A query string such as `?beta=true` is accepted.
 The count uses the thinking-on prompt. An Anthropic count body has no `max_tokens`, so the thinking skip (`--min-thinking-tokens`) does not apply.
 
-The request body is an Anthropic Messages body. `server/anthropic.py` maps it to a chat request:
+The request body is an Anthropic Messages body. `rust/crucible-server/src/anthropic.rs` maps it to a chat request:
 
 | Anthropic field | Chat request |
 |---|---|
@@ -221,7 +218,7 @@ The server protects itself against a bad client:
   its length and a sha256 prefix. `--log-engine-errors` also logs that text. Use it only with your own data, because
   the text could quote request content.
 - The server passes only the allowed `CRUCIBLE_*` switches to the engine (`ENGINE_KEEP_SWITCHES` in
-  `server/backend.py`): kernel and layout switches, and switches that print numbers only (timings, draft counts,
+  `rust/crucible-server/src/sched/backend.rs`): kernel and layout switches, and switches that print numbers only (timings, draft counts,
   kill-check counts). It removes every other `CRUCIBLE_*` name, for example the capture, dump and interleave check
   switches, and names the removed switches once on stderr.
   The `kServe` column of the switch registry `engine/switches.h` is the source of this set. A CPU test checks it.
@@ -237,7 +234,7 @@ The server protects itself against a bad client:
   this memory, one fixed request body can give other prompt IDs after a restart, as with session replay (main's
   decision). The token count and the tokenize paths follow the same memory.
   `--content-special-tokens parse` sets the old rule. The startup line names the mode
-  (`Crucible is ready at ... (content special tokens: text)`). `server/content_tokens.py` has the method.
+  (`Crucible is ready at ... (content special tokens: text)`). `rust/crucible-chat/src/content.rs` has the method.
 
 ## Supported request options
 
@@ -717,34 +714,22 @@ Run the CPU tests:
 CRUCIBLE_TEST_CKPT="$CKPT" make test-cpu
 ```
 
-Run these supplemental device tests only with exclusive GPU access.
-On a shared GPU, start each command through `tools/gpu-run` with a 300-second timeout.
+Run the offline Rust server and sanitizer suite (no GPU or Python required):
 
 ```bash
-# Run offline Rust server tests (including ASan/UBSan):
+cargo test --manifest-path rust/Cargo.toml
 bash rust/test_sanitized.sh
 ```
 
-These acceptance tests do not replace shared gate evidence.
-
-It checks a real tool call, its result, streaming deltas, and exact greedy gen IDs.
-It also checks explicit replay with the reported random seed.
-It stops the temporary server and resident engine.
-
-The original server test uses curl and stops its server in a cleanup block.
-It checks exact dump files, exact output IDs, streaming, usage, queueing, and stop IDs.
-It records readiness, time to first token, and decode speed under `results/`.
-
 ## Charter
 
-- **Interface:** the local HTTP API (OpenAI and Anthropic shapes), the chat
-  template, tokenization and tool-call checks. `EngineBackend` and
-  `BatchedEngineBackend` talk to the engine's JSON-line protocol
-  (`engine/serve/serve_protocol.h`, `engine/serve/batched_serve_protocol.h`).
+- **Interface:** the local HTTP API (OpenAI Chat Completions, Responses, and Anthropic Messages), the chat
+  template, tokenization, structured output, and tool-call checks (`rust/crucible-server`, `rust/crucible-chat`).
+  In-process per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`) load via `crucible_plugin_v1`.
 - **Invariants:** binds to `127.0.0.1` unless `--host` says otherwise. A request's output depends only
   on the request, except with session replay ([session replay](SESSION_REPLAY.md)). The serial backend is
   behind `--serial`.
-- **Allowed dependencies:** `requirements-cpu.txt` and the engine binary.
+- **Allowed dependencies:** the unified Rust binary (`crucible`) and per-family engine plugins; zero Python at runtime.
   Model metadata comes from the engine's `ready` event, not from new
   literals.
 - **Switches:** server flags. Engine switches that the server passes come

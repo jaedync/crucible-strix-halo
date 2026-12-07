@@ -33,11 +33,12 @@ DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES)
 .PHONY: FORCE update rollback qwen4-engine crucible isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-rust test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
 all: engine
 engine: build/engine/crucible
+CRUCIBLE_STATIC_CODECS ?= 0
 crucible: build/crucible
-build/crucible: rust/Cargo.toml rust/Cargo.lock
+build/crucible: FORCE
 	@mkdir -p $(@D)
-	CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
-	cp rust/target/release/crucible $@
+	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
+	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
 benchmarks: $(filter build/bench/%,$(HIP_BINARIES) $(CPU_BINARIES))
 cpu-tests: $(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)

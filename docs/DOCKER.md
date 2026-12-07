@@ -22,9 +22,10 @@ Other kernels and ROCm versions are not tested.
 docker build -t crucible:v0.42.13 .
 ```
 
-The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and builds two engines for gfx1151: the Flash-Next
-engine with `make engine`, and the [Qwen4](QWEN4.md) engine with the CMake/Ninja modular build, matching the release
-binary. The server selects the engine from the `config.json` of the mounted model.
+The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION`, builds the unified zero-Python Rust binary (`crucible`)
+and two per-family engine plugins for gfx1151 with CMake/Ninja (`libcrucible_flashnext.so` and the [Qwen4](QWEN4.md)
+plugin `libcrucible_qwen4.so`), and installs no Python in the runtime stage. The server selects the plugin from the
+`config.json` of the mounted model.
 These build arguments change the defaults:
 
 | Argument | Default | Content |
@@ -152,8 +153,8 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 ## Qwen4
 
 The same image serves `Qwen/Qwen4-35B-A3B-FP8` and the Qwen4 EXL3 checkpoint (see [Qwen4](QWEN4.md)). Mount the
-checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, runs
-`build/engine/crucible-qwen4` and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
+checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, loads
+`libcrucible_qwen4.so` in-process, and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
 n-gram table stays on the host.
 
 ```sh

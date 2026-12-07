@@ -222,7 +222,7 @@ def serve_script(cfg):
                  state_disk_gib=int(saved.get("state_disk_gib", 200)))
     env, argv = launch.server_command(s, cfg.python)
     argv[argv.index("--engine") + 1] = os.fspath(cfg.engine)
-    argv[3] = os.fspath(cfg.ckpt)
+    argv[argv.index("serve") + 1] = os.fspath(cfg.ckpt)
     env = {k: v for k, v in env.items() if v is not None}
     q = shlex.quote
     words = " ".join(f"{k}={q(v)}" for k, v in env.items())

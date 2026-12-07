@@ -239,7 +239,9 @@ class UnitText(Base):
             ft.render_unit(cfg)
 
     def test_the_serve_script_runs_the_server_on_the_ft_port_with_the_ft_state_folder(self):
-        text = ft.serve_script(self.config())
+        cfg = self.config()
+        text = ft.serve_script(cfg)
+        self.assertIn(f"serve {cfg.ckpt} --engine {cfg.engine}", text)
         self.assertIn("--port 8791", text)
         self.assertIn("--state-dir", text)
         self.assertIn('"$@"', text)

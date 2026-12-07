@@ -223,14 +223,13 @@ and `. .venv/bin/activate` again.
 **Check:**
 
 ```sh
-build/crucible --version    # expect: crucible 0.42.13 or newer
 hf version
 ```
 
-## Step 4: build the engine
+## Step 4: build the engine and unified binary
 
 ```sh
-make
+make && make crucible
 ```
 
 The build uses one compile job and takes about 16 minutes with the ROCm 7.2.4 compiler. More jobs (`make -j2`) need more
@@ -245,7 +244,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && echo ok   # expect: ok
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.42.13 or newer
 ```
 
 ## Step 5: download the 4.05 pack

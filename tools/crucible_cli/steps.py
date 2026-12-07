@@ -395,7 +395,7 @@ class Setup:
             self.say(f"  Building with {s.jobs} compile jobs; with 8 jobs a first build took 4 to 6 minutes on our "
                      f"build machine. Each job needs its own memory: lower --jobs if the machine runs out of memory. "
                      f"Log: {s.work / 'build.log'}")
-        argv = [make, f"-j{s.jobs}"]
+        argv = [make, f"-j{s.jobs}", "engine", "crucible"]
         res = h.runner.run(argv, cwd=s.repo, env=env, log=log)
         if res.rc != 0 and "argument facts drift" in res.out:
             self.say("  The build stopped with 'argument facts drift' (another ROCm build). Building again with SPLIT=0 (slower).")

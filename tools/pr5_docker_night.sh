@@ -127,9 +127,14 @@ podman container exists "$CID" >/dev/null 2>&1 && fail "the container $CID is st
 say "container stopped and removed"
 
 # ---- phase 5: the same chat on the native trunk binary ----
-chat_native() {                       # $1 = tree, $2 = engine binary, $3 = output file
-  local tree=$1 engine=$2 out=$3 rc=0
-  ( cd "$tree" && exec "${tree}/build/crucible" serve "$PACK" --engine "$engine" --host 127.0.0.1 --port "$PPORT" --ctx 32768 ) \
+chat_native() {                       # $1 = tree, $2 = engine binary (optional for plugin layout), $3 = output file
+  local tree=$1 engine=$2 out=$3 rc=0 bin=""
+  if [ -x "${tree}/bin/crucible" ]; then bin="${tree}/bin/crucible"
+  elif [ -x "${tree}/build/crucible" ]; then bin="${tree}/build/crucible"
+  else return 1; fi
+  local -a extra=()
+  [ -n "$engine" ] && [ -x "$engine" ] && extra=(--engine "$engine")
+  ( cd "$tree" && exec "$bin" serve "$PACK" "${extra[@]}" --host 127.0.0.1 --port "$PPORT" --ctx 32768 ) \
     > "$OUT/native.log" 2>&1 &
   NPID=$!
 
@@ -186,7 +191,7 @@ if [ $CRC -ne 0 ]; then
   if podman create --name "$NAME-x" "$REF" >/dev/null 2>&1 \
      && podman cp "$NAME-x:/opt/crucible" "$EXTRACT-tree" >/dev/null 2>&1; then
     podman rm -f "$NAME-x" >/dev/null 2>&1
-    if [ -x "$EXTRACT-tree/build/engine/crucible" ] \
+    if { [ -x "$EXTRACT-tree/bin/crucible" ] || [ -x "$EXTRACT-tree/build/crucible" ]; } \
        && chat_native "$EXTRACT-tree" "$EXTRACT-tree/build/engine/crucible" "$OUT/chat-image-native.json"; then
       IMGV=$(compare "$OUT/chat-image-native.json")
       say "image tree, native run: ${IMGV%%$'\n'*}"

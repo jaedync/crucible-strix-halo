@@ -4,7 +4,6 @@ The unit text comes from the generator of the service CLI (tools/crucible_cli/se
 the tests run the shipped unit. Only the paths and the timing values are changed. Without the generator, a copy of
 the unit text in this file stands in."""
 import http.client
-import importlib.util
 import json
 import os
 import re
