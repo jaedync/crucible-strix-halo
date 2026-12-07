@@ -228,6 +228,8 @@ hf version
 
 ## Step 4: build the engine and unified binary
 
+Building from source requires Rust (`cargo` 1.88 or newer) and the C++20/ROCm toolchain.
+
 ```sh
 make && make crucible
 ```
@@ -238,7 +240,7 @@ memory; see [BUILD](BUILD.md).
 With a ROCm 10 compiler, `make` builds with plain `hipcc`. With ROCm 10.1 that engine is about 1.5% slower at a 32K
 prefill than a build with the ROCm 7.2.4 compiler. `ALLOW_ROCM10=1` is still accepted and has no effect.
 
-Fallback: if `make` stops with `argument facts drift` (another ROCm build), run `make SPLIT=0`. It builds with plain
+Fallback: if `make` stops with `argument facts drift` (another ROCm build), run `make SPLIT=0 && make crucible`. It builds with plain
 `hipcc`, which takes longer. Please report the drift as an issue.
 
 **Check:**

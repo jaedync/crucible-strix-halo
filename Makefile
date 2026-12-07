@@ -297,7 +297,7 @@ TEST_JOBS ?= 8
 # The public CI's shellcheck (ubuntu-24.04 apt 0.9.0) flags notes that newer versions do not. When the pinned release binary
 # is installed (koalaman v0.9.0 linux.x86_64, tarball sha256 700324c6...), tests/test_install_sh.py must run it, not skip.
 SHELLCHECK_CI ?= $(wildcard $(HOME)/.local/share/shellcheck-0.9.0/shellcheck)
-test-fast:
+test-fast: build/crucible
 	$(MAKE) -j$(TEST_JOBS) cpu-tests
 	tools/run_cpu_tests.sh $(TEST_JOBS) $(CPU_TESTS)
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
@@ -316,7 +316,7 @@ test-service:
 	$(if $(wildcard tests/service),CRUCIBLE_SERVICE_TESTS=1 $(PYTHON) -m pytest -q -p no:cacheprovider tests/service)
 	$(PYTHON) tools/service_faulttest.py --fake
 
-test-cpu: cpu-tests
+test-cpu: cpu-tests build/crucible
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
 	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests

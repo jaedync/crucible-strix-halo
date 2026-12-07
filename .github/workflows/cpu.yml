@@ -225,10 +225,19 @@ jobs:
           cargo fetch --manifest-path rust/Cargo.toml
           cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path rust/Cargo.toml
+          cargo build --manifest-path rust/Cargo.toml --bin crucible
+          mkdir -p build
+          cp rust/target/debug/crucible build/crucible
           CARGO_TARGET_DIR="$PWD/rust/target-asan" bash rust/test_sanitized.sh
+      - name: Upload unified crucible binary for Python CLI tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crucible-bin
+          path: build/crucible
+          retention-days: 1
 
   pytest-tests:
-    needs: [plan, cpp-constraint]
+    needs: [plan, cpp-constraint, rust]
     if: needs.plan.outputs.mode != 'affected'
     name: tests ${{ matrix.shard }}/${{ matrix.of }}
     runs-on: ubuntu-24.04
@@ -260,13 +269,18 @@ jobs:
         with:
           name: constraint-bins
           path: build/tests
+      - name: Download unified crucible binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crucible-bin
+          path: build
       - name: Run tests/ shard ${{ matrix.shard }}/${{ matrix.of }}
         env:
           CXX: g++-14
           SHARD_FILES: ${{ toJSON(matrix.files) }}
           SHARD_ID: ${{ matrix.shard }}
         run: |
-          chmod +x build/tests/constraint_text_check build/tests/constraint_property_test
+          chmod +x build/crucible build/tests/constraint_text_check build/tests/constraint_property_test
           mapfile -t files < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["SHARD_FILES"])))')
           .venv-ci/bin/python -m pytest -q -p no:cacheprovider -n auto -o junit_family=xunit1 --junitxml="report-tests-${SHARD_ID}.xml" "${files[@]}"
       - if: github.ref == 'refs/heads/main'
