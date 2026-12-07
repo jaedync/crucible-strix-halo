@@ -7,6 +7,7 @@
 use super::argparse::Kind;
 use super::formats;
 use super::hf_hub::{self, HfOptions};
+use super::memory_fit;
 use super::mtp_fetch::{self, MtpFetchOptions};
 use super::options;
 use super::plugin_link;
@@ -43,10 +44,13 @@ pub struct PreFlightFlags {
     pub help_or_version: bool,
     pub serial: bool,
     pub has_streams: bool,
+    pub explicit_streams: Option<i64>,
     pub has_ctx: bool,
+    pub explicit_ctx: Option<i64>,
     pub has_short_streams: bool,
     pub has_short_ctx: bool,
     pub has_cache_mib: bool,
+    pub explicit_cache_mib: Option<i64>,
     pub has_host_reserve: bool,
     pub has_dflash: bool,
 }
@@ -107,11 +111,20 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                 }
                 "-h" | "--help" | "--version" => flags.help_or_version = true,
                 "--serial" => flags.serial = true,
-                "--streams" => flags.has_streams = true,
-                "--ctx" => flags.has_ctx = true,
+                "--streams" => {
+                    flags.has_streams = true;
+                    flags.explicit_streams = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--ctx" => {
+                    flags.has_ctx = true;
+                    flags.explicit_ctx = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
                 "--short-streams" => flags.has_short_streams = true,
                 "--short-ctx" => flags.has_short_ctx = true,
-                "--conversation-cache-mib" => flags.has_cache_mib = true,
+                "--conversation-cache-mib" => {
+                    flags.has_cache_mib = true;
+                    flags.explicit_cache_mib = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
                 "--host-reserve-mib" => flags.has_host_reserve = true,
                 "--dflash" => flags.has_dflash = true,
                 _ => {}
@@ -189,8 +202,10 @@ pub fn prepare_serve_with(
     }
     let ple_host_active = set_ple_host || existing_ple_env == Some("1");
 
-    // 3. Native Rust mtp_fc_hidden_bf16.safetensors fetch (unless --no-auto-mtp or --dflash)
-    if !flags.no_auto_mtp && !flags.has_dflash {
+    let is_inkling2 = formats::is_inkling2(&ckpt);
+
+    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2 DSpark)
+    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
         if let Some(sha) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
@@ -206,6 +221,40 @@ pub fn prepare_serve_with(
     if !flags.no_auto_fit && !flags.serial {
         let fp = uma_fit::measure_checkpoint(&ckpt);
         if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
+            if fp.is_inkling2 && (flags.has_streams || flags.has_ctx) {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::effective_budget_bytes(host), &fp.inkling2_config) {
+                    let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                    let eff_ctx = flags.explicit_ctx.unwrap_or(rec.ctx);
+                    let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+                    let reserve_bytes = (rec.host_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
+                    if eff_ctx > cfg.max_position_embeddings {
+                        return Err(format!(
+                            "Inkling 2 requested --ctx {eff_ctx} exceeds model_max_length {}",
+                            cfg.max_position_embeddings
+                        ));
+                    }
+                    if fp.weights_bytes > 0 {
+                        if let Err(need) = memory_fit::inkling2_fits_uma(
+                            budget,
+                            fp.weights_bytes,
+                            reserve_bytes,
+                            cfg,
+                            eff_streams,
+                            eff_ctx,
+                            eff_cache,
+                            cfg.has_mtp,
+                        ) {
+                            return Err(format!(
+                                "Inkling 2 UMA memory fit refused: {eff_streams} streams x {eff_ctx} ctx needs {:.1} GiB \
+                                 (weights + KV/conv + reserve), exceeding {:.1} GiB {} budget. Lower --streams/--ctx or pass --no-auto-fit.",
+                                need as f64 / (1u64 << 30) as f64,
+                                budget as f64 / (1u64 << 30) as f64,
+                                host.class.label()
+                            ));
+                        }
+                    }
+                }
+            }
             let mut injected: Vec<String> = Vec::new();
             let mut applied = Vec::new();
             if !flags.has_streams {

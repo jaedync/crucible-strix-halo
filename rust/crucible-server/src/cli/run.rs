@@ -228,13 +228,19 @@ struct Family {
     hy4_engine_options: Vec<String>,
     native_positions: i64,
     qwen4: bool,
+    inkling2: bool,
 }
 
 fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
     m.s.set_engine_explicit(!args.get("engine").is_none());
     let build = m.s.root().join("build/engine");
-    let mut family =
-        Family { hy4: None, hy4_engine_options: vec![], native_positions: ROPE_NATIVE_POSITIONS, qwen4: false };
+    let mut family = Family {
+        hy4: None,
+        hy4_engine_options: vec![],
+        native_positions: ROPE_NATIVE_POSITIONS,
+        qwen4: false,
+        inkling2: false,
+    };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
     let ckpt = m.fs(&checkpoint);
     let k4mc = formats::is_k4mc(&ckpt);
@@ -247,6 +253,21 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if !formats::is_hy4(&ckpt) {
+        if formats::is_inkling2(&ckpt) {
+            let info = formats::inkling2_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            if args.get("dflash").str().is_some() {
+                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            }
+            if args.get("engine").is_none() {
+                args.set("engine", Arg::Str(path_text(build.join(formats::INKLING2_ENGINE_NAME))));
+            }
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::INKLING2_MODEL_NAME.into()));
+            }
+            family.native_positions = info.max_position_embeddings;
+            family.inkling2 = true;
+            return Ok(family);
+        }
         if formats::is_qwen4_dense(&ckpt) {
             let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
             if args.get("dflash").str().is_some() {
@@ -375,7 +396,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let hy4 = family.hy4.clone();
     // Qwen4: thinking on by default (the Qwen card; template effort high).
     let default_thinking =
-        args.str("default_thinking").unwrap_or_else(|| if family.qwen4 { "on" } else { "off" }.into()) == "on";
+        args.str("default_thinking").unwrap_or_else(|| if family.qwen4 || family.inkling2 { "on" } else { "off" }.into())
+            == "on";
     // The three service names leave the environment here, so that no later child process inherits them.
     let pid = m.s.pid();
     let log = m.s.log();

@@ -1,6 +1,8 @@
 // The C++ side of the engine C ABI (crucible_c_api.h). crucible_c_api.cc owns handles, argument checks, the owner
-// thread, reentrancy and error codes; a backend owns the engine. Two backends implement LoadEngineBackend: the real one
-// (engine_ffi.hip, BatchSession<Engine>) and the CPU fake (fake_backend.cc). A program links exactly one.
+// thread, reentrancy and error codes; a backend owns the engine. Three backends implement LoadEngineBackend: the
+// Flash-Next/Qwen4 engine (engine_ffi.hip, BatchSession<Engine>), the Inkling 2 engine (inkling2_ffi.hip for GPU
+// libcrucible_inkling2.so and inkling2_backend.cc for host CPU tests), and the CPU fake (fake_backend.cc). A shared
+// library links exactly one.
 #pragma once
 #include <cstddef>
 #include <cstdint>

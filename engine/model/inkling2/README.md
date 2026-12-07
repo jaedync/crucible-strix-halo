@@ -18,9 +18,12 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `gpu_moe_kernels.h`: fused `gfx1151` wave32 HIP kernels for post-attention ShortConv, MoE router/softcapped SwiGLU, final head/logit softcap, dense fallback, and `mul1` EXL3 `K = 2..8` reuse (`engine/exl3/exl3.h`).
 - `gpu_forward.h`: full looped GPU forward pass (`ForwardTokensGpu`) for prefill, chunked decode, and cached single-token decode.
 - `gpu_kernels_tu.hip`: standalone `gfx1151` translation unit compiling the Inkling 2 kernels independently of `engine/engine.hip`.
+- `mtp_geometry.h`: DSpark MTP drafter geometry (`kInkling2MiniMtp`, `kInkling2TinyMtp`), 1M KV sizing, and `config.json` `mtp_config` parser.
+- `mtp_pack.h`: fail-closed 54-tensor DSpark MTP validator (`kDenseBf16`, `kExl3Mul1`) and host FP32 loader.
+- `mtp_cpu_forward.h`: exact host FP32 DSpark MTP oracle (`WarmMtpContext`, `ProposeMtpBlock` with bidirectional GQA + Markov RNN head).
 
 ## Invariants
 
-- Phase 1 host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`) stay pure host C++20 with zero HIP dependency.
+- Host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`, `mtp_geometry.h`, `mtp_pack.h`, `mtp_cpu_forward.h`) stay pure host C++20 with zero HIP dependency.
 - Includes stay within `model/inkling2/` and lower ranks (`gfx1151/`, `exl3/`).
 - No cross-family includes into `model/flashnext/`, and zero changes to `engine/engine.hip` or FlashNext/Qwen4 kernel binaries.

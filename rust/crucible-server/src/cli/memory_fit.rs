@@ -91,6 +91,66 @@ pub fn sessions_line(sessions: Option<i64>, context: Option<i64>, fit: Option<&M
     Some(text + ".")
 }
 
+/// Exact per-stream BF16 KV cache + FP32 short-conv (+ optional DSpark MTP KV) byte footprint for Inkling 2 Mini,
+/// supporting native contexts up to 1,048,576 tokens. Mirrors `engine/model/inkling2/state.h::TotalStreamBytes` and
+/// `engine/model/inkling2/mtp_geometry.h::MtpTotalStreamBytes`.
+pub fn inkling2_stream_bytes(cfg: &super::formats::Inkling2Config, ctx: i64, include_mtp: bool) -> u64 {
+    if ctx <= 0 {
+        return 0;
+    }
+    const KV_ELEM_BYTES: u64 = 2; // BF16 K and V
+    const CONV_ELEM_BYTES: u64 = 4; // FP32 short-conv ring state
+    let ctx_u = ctx as u64;
+    let kv_dim = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
+    let per_slot_tok = 2u64.saturating_mul(kv_dim).saturating_mul(KV_ELEM_BYTES);
+    let swa_cap = ctx_u.min(cfg.sliding_window.max(0) as u64);
+    let swa_bytes = (cfg.total_sliding_apps.max(0) as u64).saturating_mul(swa_cap).saturating_mul(per_slot_tok);
+    let full_bytes = (cfg.total_full_apps.max(0) as u64).saturating_mul(ctx_u).saturating_mul(per_slot_tok);
+    let conv_channels = 2u64.saturating_mul(kv_dim).saturating_add(2u64.saturating_mul(cfg.hidden_size.max(0) as u64));
+    let conv_bytes = (cfg.logical_apps.max(0) as u64)
+        .saturating_mul(conv_channels)
+        .saturating_mul(cfg.sconv_kernel.max(0) as u64)
+        .saturating_mul(CONV_ELEM_BYTES);
+    let mut total = swa_bytes.saturating_add(full_bytes).saturating_add(conv_bytes);
+    if include_mtp && cfg.has_mtp {
+        let mtp_kv_dim = (cfg.mtp_kv_heads.max(0) as u64).saturating_mul(cfg.mtp_head_dim.max(0) as u64);
+        let mtp_tok = 2u64.saturating_mul(mtp_kv_dim).saturating_mul(KV_ELEM_BYTES);
+        let mtp_swa = (cfg.mtp_sliding_layers.max(0) as u64)
+            .saturating_mul(ctx_u.min(cfg.mtp_sliding_window.max(0) as u64))
+            .saturating_mul(mtp_tok);
+        let mtp_full = (cfg.mtp_full_layers.max(0) as u64).saturating_mul(ctx_u).saturating_mul(mtp_tok);
+        total = total.saturating_add(mtp_swa).saturating_add(mtp_full);
+    }
+    total
+}
+
+/// Check whether an Inkling 2 serving layout (`streams`, `ctx`, `cache_mib`) fits within `budget_bytes` after
+/// `weights_bytes` and `reserve_bytes`. Returns `Ok(need_bytes)` if it fits, or `Err(need_bytes)` if it exceeds budget.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::Inkling2Config,
+    streams: i64,
+    ctx: i64,
+    cache_mib: i64,
+    include_mtp: bool,
+) -> Result<u64, u64> {
+    let per_stream = inkling2_stream_bytes(cfg, ctx, include_mtp);
+    let streams_bytes = (streams.max(0) as u64).saturating_mul(per_stream);
+    let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
+    let need = weights_bytes
+        .saturating_add(reserve_bytes)
+        .saturating_add(streams_bytes)
+        .saturating_add(cache_bytes);
+    if need <= budget_bytes {
+        Ok(need)
+    } else {
+        Err(need)
+    }
+}
+
 /// _fields of a "name: value" file.
 fn fields(path: &std::path::Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else { return vec![] };

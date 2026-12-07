@@ -5,6 +5,7 @@
 //! pick safe defaults for `--streams`, `--ctx`, `--short-streams`, `--short-ctx`, and `--conversation-cache-mib`
 //! whenever the user did not supply those flags explicitly.
 use super::formats;
+use super::memory_fit;
 use super::rocm_setup;
 use super::run::{CONVERSATION_CACHE_MIB_DEFAULT, CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
 use crucible_chat::pyjson;
@@ -60,6 +61,8 @@ pub struct CheckpointFootprint {
     pub ple_bytes: u64,
     pub is_qwen4: bool,
     pub is_hy4: bool,
+    pub is_inkling2: bool,
+    pub inkling2_config: Option<formats::Inkling2Config>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +113,8 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
     let is_qwen4 = formats::is_qwen4(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
+    let is_inkling2 = formats::is_inkling2(checkpoint);
+    let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
     let ple_path = checkpoint.join("ngram_embedding.safetensors");
     let ple_bytes = if ple_path.is_file() {
         fs::metadata(&ple_path).map(|m| m.len()).unwrap_or(QWEN4_PLE_FALLBACK_BYTES)
@@ -118,6 +123,7 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
     };
 
     let mut weights_bytes: u64 = 0;
+    let mut counted_mtp = false;
     let index_path = checkpoint.join("model.safetensors.index.json");
     if let Ok(text) = fs::read_to_string(&index_path) {
         if let Ok(doc) = pyjson::loads(&text) {
@@ -126,6 +132,9 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
                 for v in wm.values() {
                     if let Some(name) = v.as_str() {
                         if !name.contains("..") && !name.contains('/') {
+                            if name == "mtp.safetensors" {
+                                counted_mtp = true;
+                            }
                             shards.insert(name.to_string());
                         }
                     }
@@ -158,8 +167,97 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
                 }
             }
         }
+    } else if !counted_mtp {
+        // Standalone mtp.safetensors (DSpark drafter, ~606 MiB) sits outside model.safetensors.index.json.
+        if let Ok(meta) = fs::metadata(checkpoint.join("mtp.safetensors")) {
+            weights_bytes = weights_bytes.saturating_add(meta.len());
+        }
     }
-    CheckpointFootprint { weights_bytes, ple_bytes, is_qwen4, is_hy4 }
+    CheckpointFootprint { weights_bytes, ple_bytes, is_qwen4, is_hy4, is_inkling2, inkling2_config }
+}
+
+/// Effective UMA budget in bytes using `MemTotal` capped by `MemAvailable + 4 GiB` when both are known.
+pub fn effective_budget_bytes(host: &HostMemory) -> Option<u64> {
+    let total_bytes = host.mem_total_kb.map(|kb| kb.saturating_mul(1024));
+    let avail_bytes = host.mem_available_kb.map(|kb| kb.saturating_mul(1024));
+    match (total_bytes, avail_bytes) {
+        (Some(t), Some(a)) => Some(t.min(a.saturating_add(4 * BYTES_PER_GIB))),
+        (Some(t), None) => Some(t),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+pub fn reserve_mib_for_class(class: MemoryClass) -> i64 {
+    match class {
+        MemoryClass::Full128G | MemoryClass::Unknown => HOST_RESERVE_MIB_DEFAULT,
+        MemoryClass::Mid96G => 8192,
+        MemoryClass::Small => 6144,
+    }
+}
+
+fn recommend_inkling2_defaults(
+    host: &HostMemory,
+    ckpt: &CheckpointFootprint,
+    budget_bytes: u64,
+    reserve_mib: i64,
+) -> UmaDefaults {
+    let cfg = ckpt.inkling2_config.clone().unwrap_or_else(|| formats::Inkling2Config::mini(true));
+    let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
+    let candidates: &[(i64, i64, i64)] = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => &[
+            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), CONVERSATION_CACHE_MIB_DEFAULT),
+            (3, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (2, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (2, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+        ],
+        MemoryClass::Mid96G => &[
+            (4, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (3, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (2, CTX_DEFAULT.min(cfg.max_position_embeddings), CACHE_96G_MIB),
+            (2, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+        ],
+        MemoryClass::Small => &[
+            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+            (1, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
+        ],
+    };
+    for &(streams, ctx, cache_mib) in candidates {
+        if ckpt.weights_bytes == 0
+            || memory_fit::inkling2_fits_uma(
+                budget_bytes,
+                ckpt.weights_bytes,
+                reserve_bytes,
+                &cfg,
+                streams,
+                ctx,
+                cache_mib,
+                cfg.has_mtp,
+            )
+            .is_ok()
+        {
+            return UmaDefaults {
+                class: host.class,
+                streams,
+                ctx,
+                short_streams: 0,
+                short_ctx: 0,
+                conversation_cache_mib: cache_mib,
+                host_reserve_mib: reserve_mib,
+            };
+        }
+    }
+    UmaDefaults {
+        class: host.class,
+        streams: 1,
+        ctx: 32_768.min(cfg.max_position_embeddings),
+        short_streams: 0,
+        short_ctx: 0,
+        conversation_cache_mib: 0,
+        host_reserve_mib: reserve_mib,
+    }
 }
 
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
@@ -168,21 +266,13 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
     if ckpt.is_hy4 {
         return None;
     }
-    // Budget uses MemTotal for class selection and MemAvailable (when present) as a safety cap if heavily loaded.
-    let total_bytes = host.mem_total_kb.map(|kb| kb.saturating_mul(1024));
-    let avail_bytes = host.mem_available_kb.map(|kb| kb.saturating_mul(1024));
-    let budget_bytes = match (total_bytes, avail_bytes) {
-        (Some(t), Some(a)) => t.min(a.saturating_add(4 * BYTES_PER_GIB)),
-        (Some(t), None) => t,
-        (None, Some(a)) => a,
-        (None, None) => return Some(full_128g_defaults(host.class)),
+    let Some(budget_bytes) = effective_budget_bytes(host) else {
+        return Some(full_128g_defaults(host.class));
     };
-
-    let reserve_mib = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => HOST_RESERVE_MIB_DEFAULT,
-        MemoryClass::Mid96G => 8192,
-        MemoryClass::Small => 6144,
-    };
+    let reserve_mib = reserve_mib_for_class(host.class);
+    if ckpt.is_inkling2 {
+        return Some(recommend_inkling2_defaults(host, ckpt, budget_bytes, reserve_mib));
+    }
     let ple_overhead = if ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
     let fixed_bytes = ckpt
         .weights_bytes
@@ -312,14 +402,25 @@ mod tests {
             ple_bytes: 10 * BYTES_PER_GIB,
             is_qwen4: true,
             is_hy4: false,
+            is_inkling2: false,
+            inkling2_config: None,
         };
         let fn_305 = CheckpointFootprint {
             weights_bytes: 70 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
             is_qwen4: false,
             is_hy4: false,
+            is_inkling2: false,
+            inkling2_config: None,
         };
-        let hy4 = CheckpointFootprint { weights_bytes: 20 * BYTES_PER_GIB, ple_bytes: 0, is_qwen4: false, is_hy4: true };
+        let hy4 = CheckpointFootprint {
+            weights_bytes: 20 * BYTES_PER_GIB,
+            ple_bytes: 0,
+            is_qwen4: false,
+            is_hy4: true,
+            is_inkling2: false,
+            inkling2_config: None,
+        };
 
         let d128_q4 = recommend_defaults(&host_128, &q4_408, true).unwrap();
         assert_eq!(d128_q4.streams, 4);

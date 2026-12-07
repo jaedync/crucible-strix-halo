@@ -77,6 +77,19 @@ target_compile_definitions(qwen4_dflash2_test PRIVATE
 )
 target_compile_options(qwen4_dflash2_test PRIVATE -O2 -UNDEBUG)
 
+# Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
+add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
+target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_pack_reader_test PRIVATE -O2 -UNDEBUG)
+
+add_executable(inkling2_arena_plan_test tests/inkling2/test_inkling2_arena_plan.cc)
+target_link_libraries(inkling2_arena_plan_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_arena_plan_test PRIVATE -O2 -UNDEBUG)
+
+add_executable(inkling2_mtp_test tests/inkling2/test_inkling2_mtp.cc)
+target_link_libraries(inkling2_mtp_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_mtp_test PRIVATE -O2 -UNDEBUG)
+
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
@@ -393,3 +406,63 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin DEPENDS "${CRUCIBLE_PLUGIN_SO}")
+
+# ---------------------------------------------------------------------------
+# 6. Inkling 2 Mini per-family dynamic engine plugin (Pillar 3 Phase 3A):
+#    - crucible_plugin_inkling2: lib/libcrucible_inkling2.so (HIP gfx1151, independent of engine.hip)
+#    - crucible_plugin_inkling2_host: lib/libcrucible_inkling2_host.so (pure host C++20 for CPU CI dlopen tests)
+# ---------------------------------------------------------------------------
+add_library(crucible_plugin_v1_inkling2_obj OBJECT engine/ffi/plugin_v1.cc)
+target_compile_options(crucible_plugin_v1_inkling2_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_compile_definitions(crucible_plugin_v1_inkling2_obj PRIVATE
+  CRUCIBLE_PLUGIN_FAMILY="inkling2"
+)
+
+add_library(crucible_plugin_inkling2_host SHARED
+  $<TARGET_OBJECTS:crucible_plugin_v1_inkling2_obj>
+  $<TARGET_OBJECTS:crucible_c_api>
+  engine/ffi/inkling2_backend.cc
+)
+target_compile_options(crucible_plugin_inkling2_host PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_link_libraries(crucible_plugin_inkling2_host PRIVATE crucible_host Threads::Threads)
+target_link_options(crucible_plugin_inkling2_host PRIVATE
+  "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+set_target_properties(crucible_plugin_inkling2_host PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  OUTPUT_NAME "crucible_inkling2_host"
+  LINK_DEPENDS "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+
+add_executable(inkling2_plugin_abi_test tests/inkling2/test_inkling2_plugin_abi.cc)
+target_include_directories(inkling2_plugin_abi_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(inkling2_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME inkling2_plugin_abi_test
+         COMMAND inkling2_plugin_abi_test "$<TARGET_FILE:crucible_plugin_inkling2_host>")
+
+add_hip_tu(crucible_inkling2_kernels engine/model/inkling2/gpu_kernels_tu.hip INKLING2_KERNELS_OBJ)
+add_hip_tu(crucible_inkling2_ffi     engine/ffi/inkling2_ffi.hip             INKLING2_FFI_OBJ)
+
+set(CRUCIBLE_PLUGIN_INKLING2_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_inkling2.so")
+add_custom_command(
+  OUTPUT "${CRUCIBLE_PLUGIN_INKLING2_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:crucible_plugin_v1_inkling2_obj>
+          $<TARGET_OBJECTS:crucible_c_api>
+          "${INKLING2_FFI_OBJ}"
+          "${INKLING2_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${CRUCIBLE_PLUGIN_INKLING2_SO}"
+  DEPENDS crucible_plugin_v1_inkling2_obj crucible_c_api crucible_inkling2_ffi crucible_inkling2_kernels crucible_host
+          "${INKLING2_FFI_OBJ}" "${INKLING2_KERNELS_OBJ}"
+          "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          $<TARGET_OBJECTS:crucible_plugin_v1_inkling2_obj> $<TARGET_OBJECTS:crucible_c_api>
+  COMMENT "LINK ${CRUCIBLE_PLUGIN_INKLING2_SO} (crucible_plugin_v1 family=inkling2)"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(crucible_plugin_inkling2 DEPENDS "${CRUCIBLE_PLUGIN_INKLING2_SO}")
