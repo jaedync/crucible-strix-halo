@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""24-hour multi-agent swarm soak driver (Track 3B reliability).
+
+Exercises mixed long and short stream slots, interleaved vision inputs, XML tool calls,
+conversation cache spills/evictions, deterministic 7-class fault injection, periodic
+telemetry JSONL sampling, hourly greedy canary probes, and strict pass/fail gating.
+
+Runs against an existing server (--url) or manages a Crucible server on an isolated port
+(--tree/--engine/--checkpoint, default port 8794, never 8790). Refuses to run inside the
+09:00-17:00 America/Chicago daily engine window unless --allow-day-window is set.
+
+Exit codes: 0 PASS, 1 FAIL, 2 ERROR.
+"""
+import argparse
+from collections import deque
+import contextlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+from swarm_soak_lib import (
+    CHARS_PER_TOKEN, FAULT_CLASSES, chaos_schedule, child_pids, evaluate_soak,
+    fetch_json, gpu_memory_mib, host_header, http_target, in_blocked_day_window, make_png_data_url,
+    memavailable_mib, oversized_tool_spec, percentile, post_chat_stream,
+    rss_slope_mib_per_hour, strict_json_schema, synthetic_lines, tool_specs, tree_rss_mib,
+    validate_target_port,
+)
+
+PORT = 8794
+SWARM_SERVER_ARGS = (
+    "--streams 3 --ctx 131072 --short-streams 2 --short-ctx 16384 --prefill 4096 "
+    "--conversation-cache-mib 10240 --state-dir /tmp/soak-state --state-disk-gib 8 "
+    "--state-disk-write-gib-per-day 24 --default-thinking on --thinking-answer-room 1024 "
+    "--clamp-max-tokens --max-body-mib 16 --vision"
+)
+LEASE_LEAK_RE = re.compile(r"(_kept|lease mismatch|slot multiset|fatal engine)", re.I)
+
+LAUNCH_SERVER = """import sys, http.server
+tree, port = sys.argv[1], int(sys.argv[2]); sys.path.insert(0, tree)
+import server.__main__ as entry
+class Bound(http.server.ThreadingHTTPServer):
+    def __init__(self, address, handler): super().__init__(("127.0.0.1", port), handler)
+entry.ThreadingHTTPServer = Bound
+sys.argv = ["server"] + sys.argv[3:]
+raise SystemExit(entry.main())
+"""
+
+
+@dataclass(frozen=True)
+class SwarmConfig:
+    output: Path
+    telemetry_path: Path | None = None
+    url: str | None = None
+    model: str | None = None
+    tree: Path | None = None
+    engine: Path | None = None
+    checkpoint: Path | None = None
+    python: str = sys.executable
+    port: int = PORT
+    server_args: str = SWARM_SERVER_ARGS
+    ready_timeout_s: float = 300.0
+    duration_s: float = 24.0 * 3600.0
+    long_workers: int = 3
+    short_workers: int = 3
+    vision_workers: int = 1
+    chaos_interval_s: float = 180.0
+    telemetry_interval_s: float = 5.0
+    canary_interval_s: float = 3600.0
+    stuck_threshold_s: float = 120.0
+    request_timeout_s: float = 300.0
+    slow_pause_s: float = 10.0
+    restart_at_s: tuple[float, ...] = ()
+    mem_floor_mib: float = 16384.0
+    max_rss_slope: float = 2.0
+    rss_slope_start_s: float = 7200.0
+    seed: int = 20261206
+    scale: float = 1.0
+    allow_day_window: bool = False
+    oversized_schema_nodes: int = 16500
+
+
+class _ServerManager:
+    """Starts, restarts, and cleanly stops a managed Crucible server (--tree mode)."""
+
+    def __init__(self, cfg: SwarmConfig, log_path: Path):
+        self.cfg, self.log_path = cfg, log_path
+        self.process, self.log_handle = None, None
+        self.lock, self.restarting = threading.RLock(), threading.Event()
+        self.shutdown_failures = 0
+        self.stopped_for_shutdown = False
+
+    @property
+    def pid(self):
+        proc = self.process
+        return proc.pid if proc is not None and proc.poll() is None else None
+
+    def start(self, stop_ev=None):
+        self.stopped_for_shutdown = False
+        self.log_handle = open(self.log_path, "a", encoding="utf-8")
+        cmd = [self.cfg.python, "-c", LAUNCH_SERVER, str(self.cfg.tree), str(self.cfg.port),
+               str(self.cfg.checkpoint), "--engine", str(self.cfg.engine)] + shlex.split(self.cfg.server_args)
+        proc = subprocess.Popen(cmd, cwd=self.cfg.tree, stdout=self.log_handle, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        self.process = proc
+        deadline = time.monotonic() + self.cfg.ready_timeout_s
+        url = f"http://127.0.0.1:{self.cfg.port}"
+        while time.monotonic() < deadline:
+            if stop_ev is not None and stop_ev.is_set():
+                self.stopped_for_shutdown = True
+                self.stop(grace_s=15.0)
+                raise RuntimeError("managed server start interrupted by shutdown signal")
+            if proc.poll() is not None:
+                raise RuntimeError(f"managed server exited with {proc.returncode}")
+            try:
+                status, data = fetch_json(url, "/v1/models", timeout=3.0)
+                if status == 200 and data.get("data"):
+                    return data["data"][0]["id"]
+            except OSError:
+                pass
+            time.sleep(0.2)
+        self.stop(grace_s=15.0)
+        raise RuntimeError("managed server did not become ready before timeout")
+
+    def stop(self, grace_s=15.0):
+        with self.lock:
+            proc = self.process
+            if proc is None:
+                return True
+            ok = True
+            if proc.poll() is None:
+                descendants = child_pids(proc.pid)
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.send_signal(signal.SIGTERM)
+                try:
+                    if proc.wait(timeout=grace_s) not in (0, -signal.SIGTERM):
+                        ok = False
+                except subprocess.TimeoutExpired:
+                    ok = False
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.kill()
+                    proc.wait(timeout=10)
+                leftover = [p for p in descendants if p != proc.pid and Path(f"/proc/{p}").exists()]
+                if leftover:
+                    ok = False
+                    for pid in leftover:
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, signal.SIGKILL)
+            self.process = None
+            if self.log_handle is not None:
+                self.log_handle.close()
+                self.log_handle = None
+            if not ok:
+                self.shutdown_failures += 1
+            return ok
+
+    def planned_restart(self, stats=None, stop_ev=None):
+        if stop_ev is not None and stop_ev.is_set():
+            return True
+        self.restarting.set()
+        if stats is not None:
+            stats.begin_restart()
+        try:
+            with self.lock:
+                if stop_ev is not None and stop_ev.is_set():
+                    return True
+                clean = self.stop(grace_s=15.0)
+                if stop_ev is not None and stop_ev.is_set():
+                    self.stopped_for_shutdown = True
+                    return clean
+                self.start(stop_ev=stop_ev)
+                return clean
+        finally:
+            if stats is not None:
+                stats.end_restart()
+            self.restarting.clear()
+
+
+class _SwarmStats:
+    """Thread-safe shared metrics, bounded latency reservoirs, and in-flight stuck-slot tracker."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.http_counts = {"200": 0, "400": 0, "500": 0, "other": 0}
+        self.healthy_turns = self.healthy_errors = self.chaos_events = self.chaos_failures = 0
+        self.cache_hits = self.cache_misses = self.zero_cache_failures = 0
+        self.ttfts_s, self.itls_ms = deque(maxlen=4096), deque(maxlen=4096)
+        self.inflight, self.chaos_log = {}, []
+        self.stuck_slots = self.canary_probes = self.canary_drifts = 0
+        self.fatal_errors = self.unexpected_restarts = self.lease_mismatches = 0
+        self.worker_exceptions = self.cache_epoch = self.evicting_count = 0
+        self.restart_epoch = self.restarting_count = 0
+        self.canary_baseline = None
+
+    def bump_cache_epoch(self):
+        with self.lock:
+            self.cache_epoch += 1
+
+    def begin_eviction(self):
+        with self.lock:
+            self.evicting_count += 1
+            self.cache_epoch += 1
+
+    def end_eviction(self):
+        with self.lock:
+            self.cache_epoch += 1
+            self.evicting_count = max(0, self.evicting_count - 1)
+
+    def cache_state(self):
+        with self.lock:
+            return self.cache_epoch, self.evicting_count
+
+    def begin_restart(self):
+        with self.lock:
+            self.restarting_count += 1
+            self.restart_epoch += 1
+            self.cache_epoch += 1
+
+    def end_restart(self):
+        with self.lock:
+            self.restart_epoch += 1
+            self.cache_epoch += 1
+            self.restarting_count = max(0, self.restarting_count - 1)
+
+    def restart_state(self):
+        with self.lock:
+            return self.restart_epoch, self.restarting_count
+
+    def record_status(self, status):
+        with self.lock:
+            self.http_counts[str(status) if status in (200, 400, 500) else "other"] += 1
+
+    def mark_inflight(self, worker, now):
+        with self.lock:
+            self.inflight[worker] = now
+
+    def clear_inflight(self, worker):
+        with self.lock:
+            self.inflight.pop(worker, None)
+
+    def check_stuck(self, now, threshold_s):
+        with self.lock:
+            stuck = sum(1 for ts in self.inflight.values() if now - ts > threshold_s)
+            if stuck:
+                self.stuck_slots += stuck
+            return stuck
+
+
+def _raw_post_and_abort(host, port, body, delay_s, read_chunks=0):
+    payload = json.dumps(body).encode("utf-8")
+    req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host_header(host, port)}\r\n"
+           f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+           "Connection: close\r\n\r\n").encode("ascii") + payload
+    sock = socket.create_connection((host, port), timeout=10.0)
+    try:
+        sock.sendall(req)
+        if read_chunks > 0:
+            sock.settimeout(5.0)
+            buf = b""
+            while buf.count(b"data: ") < read_chunks:
+                data = sock.recv(512)
+                if not data:
+                    break
+                buf += data
+        else:
+            time.sleep(delay_s)
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
+
+
+def _fault_malformed(host, port, model, cfg, stats):
+    bad_payloads = [
+        b"{invalid json",
+        json.dumps(dict(model=model, messages=[dict(role="user", content="hi")], max_tokens=-5)).encode(),
+        json.dumps(dict(model=model, messages=[dict(role="user", content="hi")], max_tokens=8,
+                        tools=oversized_tool_spec(cfg.oversized_schema_nodes))).encode(),
+        json.dumps(dict(model=model, messages=[dict(role="user", content="hi")], max_tokens=8,
+                        response_format=dict(type="json_schema", json_schema=dict(
+                            name="bad", schema=dict(type="string", pattern="[invalid"))))).encode(),
+    ]
+    statuses = []
+    for raw in bad_payloads:
+        conn = http.client.HTTPConnection(host, port, timeout=10.0)
+        try:
+            conn.request("POST", "/v1/chat/completions", body=raw,
+                         headers={"Content-Type": "application/json", "Connection": "close"})
+            resp = conn.getresponse()
+            resp.read()
+            statuses.append(resp.status)
+            stats.record_status(resp.status)
+        finally:
+            conn.close()
+    return all(s == 400 for s in statuses), f"statuses={statuses}"
+
+
+def _fault_grammar_contention(cfg, model, stats):
+    results, lock = [], threading.Lock()
+
+    def one(i):
+        body = dict(model=model, max_tokens=16, temperature=0, stream=False,
+                    messages=[dict(role="user", content=f"Return JSON object for item {i}.")],
+                    response_format=strict_json_schema(i))
+        r = post_chat_stream(cfg.url, body, timeout=cfg.request_timeout_s)
+        stats.record_status(r["status"])
+        with lock:
+            results.append(r["status"])
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return len(results) == 4 and all(s == 200 for s in results), f"statuses={results}"
+
+
+def _fault_cache_eviction(cfg, model, rng, stats):
+    prefix_tokens = max(48, int(24000 * cfg.scale))
+    count = 16 if cfg.scale >= 0.5 else 4
+    statuses = []
+    for i in range(count):
+        body = dict(model=model, max_tokens=8, temperature=0, stream=False,
+                    messages=[dict(role="user",
+                                   content=f"evict_{i}\n" + synthetic_lines(rng, prefix_tokens * CHARS_PER_TOKEN))])
+        r = post_chat_stream(cfg.url, body, timeout=cfg.request_timeout_s)
+        stats.record_status(r["status"])
+        statuses.append(r["status"])
+    return all(s == 200 for s in statuses), f"evictions={count}"
+
+
+def _fault_slow_reader(host, port, model, cfg, stats):
+    conn = http.client.HTTPConnection(host, port, timeout=max(30.0, cfg.slow_pause_s + 15.0))
+    try:
+        body = dict(model=model, max_tokens=24, temperature=0, stream=True,
+                    messages=[dict(role="user", content="List ten short module names.")])
+        conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode("utf-8"),
+                     headers={"Content-Type": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        stats.record_status(resp.status)
+        resp.readline()
+        time.sleep(cfg.slow_pause_s)
+        resp.read()
+        return resp.status == 200, f"status={resp.status}"
+    finally:
+        conn.close()
+
+
+def inject_fault(fault_name, cfg: SwarmConfig, model: str, rng: random.Random,
+                 stats: _SwarmStats, manager: _ServerManager | None, stop_ev: threading.Event | None = None):
+    """Execute one deterministic fault class and verify the server remains healthy."""
+    host, port = http_target(cfg.url)
+    record = dict(fault=fault_name, ok=True, detail="")
+    if fault_name == "prefill_disconnect":
+        body = dict(model=model, max_tokens=16, temperature=0, stream=True,
+                    messages=[dict(role="user",
+                                   content=synthetic_lines(rng, max(64, int(32000 * cfg.scale)) * CHARS_PER_TOKEN))])
+        delay = rng.uniform(0.05, 0.30) * min(1.0, max(0.2, cfg.scale * 10))
+        _raw_post_and_abort(host, port, body, delay_s=delay)
+        record["ok"] = fetch_json(cfg.url, "/health", timeout=5.0)[0] == 200
+    elif fault_name == "decode_disconnect":
+        body = dict(model=model, max_tokens=32, temperature=0, stream=True,
+                    messages=[dict(role="user", content="Write a step-by-step trace of a parser.")])
+        _raw_post_and_abort(host, port, body, delay_s=0.0, read_chunks=rng.randint(2, 5))
+        record["ok"] = fetch_json(cfg.url, "/health", timeout=5.0)[0] == 200
+    elif fault_name == "slow_reader":
+        record["ok"], record["detail"] = _fault_slow_reader(host, port, model, cfg, stats)
+    elif fault_name == "malformed_requests":
+        record["ok"], record["detail"] = _fault_malformed(host, port, model, cfg, stats)
+    elif fault_name == "grammar_contention":
+        record["ok"], record["detail"] = _fault_grammar_contention(cfg, model, stats)
+    elif fault_name == "cache_eviction":
+        stats.begin_eviction()
+        try:
+            record["ok"], record["detail"] = _fault_cache_eviction(cfg, model, rng, stats)
+        finally:
+            stats.end_eviction()
+    elif fault_name == "planned_restart" and manager is not None:
+        record["ok"] = manager.planned_restart(stats=stats, stop_ev=stop_ev)
+    else:
+        record["ok"], record["detail"] = False, f"unsupported fault class: {fault_name}"
+    with stats.lock:
+        stats.chaos_events += 1
+        if not record["ok"]:
+            stats.chaos_failures += 1
+        stats.chaos_log.append(record)
+    return record
+
+
+def run_canary(cfg: SwarmConfig, model: str, stats: _SwarmStats, manager: _ServerManager | None = None):
+    """Run deterministic greedy canary probe and check for empty output or content drift."""
+    body = dict(
+        model=model, max_tokens=64, temperature=0, seed=7, stream=False, cache_control="bypass",
+        chat_template_kwargs=dict(enable_thinking=False),
+        messages=[dict(role="user", content="CANARY_PROBE: reply with a deterministic checksum summary.")],
+    )
+    start_r_epoch, start_restarting = stats.restart_state()
+
+    def restart_overlapped():
+        end_r_epoch, end_restarting = stats.restart_state()
+        return (manager is not None and (manager.restarting.is_set() or start_restarting > 0 or
+                                         end_restarting > 0 or end_r_epoch != start_r_epoch))
+
+    try:
+        res = post_chat_stream(cfg.url, body, timeout=cfg.request_timeout_s)
+    except Exception:
+        if restart_overlapped():
+            return None
+        with stats.lock:
+            stats.canary_probes += 1
+            stats.canary_drifts += 1
+        return None
+    if (res["status"] != 200 or res["error"]) and restart_overlapped():
+        return None
+    stats.record_status(res["status"])
+    text = (res["content"] + "|" + res["reasoning"]).strip("|").strip()
+    digest = hashlib.sha256((res["content"] + "|" + res["reasoning"]).encode("utf-8")).hexdigest()[:16]
+    with stats.lock:
+        stats.canary_probes += 1
+        if res["status"] != 200 or res["error"] or not text:
+            stats.canary_drifts += 1
+        elif stats.canary_baseline is None:
+            stats.canary_baseline = digest
+        elif digest != stats.canary_baseline:
+            stats.canary_drifts += 1
+    return digest
+
+
+def _worker_turn_body(kind, turn_idx, cfg, model, rng, sys_msg, messages, tools):
+    # Return a fresh turn message list without mutating `messages` until HTTP 200 succeeds (review S-M2).
+    if kind == "vision":
+        size = rng.choice((512, 640)) if cfg.scale >= 0.5 else 64
+        if turn_idx % 2 == 0:
+            turn_messages = [sys_msg, dict(role="user", content=[
+                dict(type="image_url", image_url=dict(url=make_png_data_url(size, size, cfg.seed + turn_idx))),
+                dict(type="text", text=f"Vision turn {turn_idx}: describe the colored bands."),
+            ])]
+        else:
+            turn_messages = list(messages) + [dict(role="user",
+                                                   content=f"Follow-up {turn_idx}: summarize the previous image.")]
+    else:
+        append_tokens = max(24, int((4000 if kind == "long" else 512) * cfg.scale))
+        turn_messages = list(messages) + [dict(role="user", content=f"Turn {turn_idx}:\n" +
+                                               synthetic_lines(rng, append_tokens * CHARS_PER_TOKEN))]
+    body = dict(model=model, messages=turn_messages, max_tokens=24 if cfg.scale < 0.2 else 256,
+                temperature=0, seed=cfg.seed + turn_idx, stream=True, stream_options=dict(include_usage=True))
+    if kind == "long":
+        body["tools"] = tools
+        body["max_thinking_tokens"] = 64
+    return turn_messages, body
+
+
+def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Event,
+                 stats: _SwarmStats, manager: _ServerManager | None):
+    rng = random.Random(cfg.seed + sum(ord(c) for c in name) * 31)
+    tools = tool_specs(23, strict=(kind == "long"))
+    sys_tokens = max(32, int((9000 if kind == "long" else 1000) * cfg.scale))
+    sys_msg = dict(role="system", content=f"[{name}] " + synthetic_lines(rng, sys_tokens * CHARS_PER_TOKEN))
+    messages, prev_prompt_tokens, turn_idx = [sys_msg], 0, 0
+    seen_epoch, _ = stats.cache_state()
+    while not stop_ev.is_set():
+        if manager is not None and manager.restarting.is_set():
+            time.sleep(0.1)
+            continue
+        start_epoch, start_evicting = stats.cache_state()
+        if start_epoch != seen_epoch or start_evicting > 0:
+            prev_prompt_tokens = 0
+            seen_epoch = start_epoch
+        start_r_epoch, start_restarting = stats.restart_state()
+        turn_messages, body = _worker_turn_body(kind, turn_idx, cfg, model, rng, sys_msg, messages, tools)
+
+        def restart_overlapped():
+            end_r_epoch, end_restarting = stats.restart_state()
+            return (manager is not None and (manager.restarting.is_set() or start_restarting > 0 or
+                                             end_restarting > 0 or end_r_epoch != start_r_epoch))
+
+        stats.mark_inflight(name, time.monotonic())
+        try:
+            res = post_chat_stream(cfg.url, body, timeout=cfg.request_timeout_s,
+                                   progress_cb=lambda now: stats.mark_inflight(name, now))
+        except (OSError, http.client.HTTPException):
+            if not restart_overlapped():
+                with stats.lock:
+                    stats.healthy_errors += 1
+            time.sleep(0.05)
+            continue
+        except Exception:
+            if not restart_overlapped():
+                with stats.lock:
+                    stats.healthy_errors += 1
+                    stats.worker_exceptions += 1
+            time.sleep(0.05)
+            continue
+        finally:
+            stats.clear_inflight(name)
+        end_epoch, end_evicting = stats.cache_state()
+        evicted = start_evicting > 0 or end_evicting > 0 or end_epoch != seen_epoch
+        seen_epoch = end_epoch
+        if (res["status"] != 200 or res["error"]) and restart_overlapped():
+            prev_prompt_tokens = 0
+            time.sleep(0.05)
+            continue
+        stats.record_status(res["status"])
+        with stats.lock:
+            if res["status"] != 200 or res["error"]:
+                stats.healthy_errors += 1
+            else:
+                stats.healthy_turns += 1
+                if res["ttft_s"] is not None:
+                    stats.ttfts_s.append(res["ttft_s"])
+                stats.itls_ms.extend(res["itls_ms"])
+                pt, ct = res["prompt_tokens"], res["cached_tokens"]
+                if prev_prompt_tokens > 0 and not evicted and kind != "vision" and isinstance(pt, int) and isinstance(ct, int):
+                    if pt > prev_prompt_tokens:
+                        if ct > 0:
+                            stats.cache_hits += 1
+                        else:
+                            stats.cache_misses += 1
+                            stats.zero_cache_failures += 1
+                if isinstance(pt, int):
+                    prev_prompt_tokens = 0 if evicted else pt
+        if res["status"] == 200 and not res["error"]:
+            messages = turn_messages + [dict(role="assistant", content=res["content"] or "ok")]
+            if len(messages) >= 13:
+                messages, prev_prompt_tokens = [sys_msg], 0
+        turn_idx += 1
+
+
+def _telemetry_record(elapsed_s, cfg: SwarmConfig, stats: _SwarmStats, manager: _ServerManager | None):
+    health = None
+    try:
+        st, data = fetch_json(cfg.url, "/health", timeout=3.0)
+        if st == 200:
+            health = data
+        elif st == 500:
+            stats.record_status(500)
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    vram_mib, gtt_mib = gpu_memory_mib()
+    stuck = stats.check_stuck(time.monotonic(), cfg.stuck_threshold_s)
+    with stats.lock:
+        ttfts_copy = list(stats.ttfts_s)
+        itls_copy = list(stats.itls_ms)
+        counts = dict(stats.http_counts)
+        snap = dict(
+            healthy_turns=stats.healthy_turns, healthy_errors=stats.healthy_errors,
+            chaos_events=stats.chaos_events, cache_hits=stats.cache_hits,
+            cache_misses=stats.cache_misses, canary_drifts=stats.canary_drifts,
+        )
+    # Compute percentiles outside stats.lock and avoid measuring driver PID RSS in --url mode (review S-M1).
+    return dict(
+        ts_utc=datetime.now(timezone.utc).isoformat(), elapsed_s=round(elapsed_s, 2),
+        rss_mib=tree_rss_mib(manager.pid) if manager is not None else None,
+        mem_available_mib=memavailable_mib(), gpu_vram_mib=vram_mib, gpu_gtt_mib=gtt_mib,
+        health=health, http_status_counts=counts,
+        ttft_p50_s=percentile(ttfts_copy, 50), ttft_p99_s=percentile(ttfts_copy, 99),
+        itl_p50_ms=percentile(itls_copy, 50), itl_p99_ms=percentile(itls_copy, 99),
+        stuck_slots=stuck, **snap,
+    )
+
+
+def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_path,
+                  stopped_by_day_window=False, stopped_by_signal=False):
+    mem_vals = [s["mem_available_mib"] for s in samples if s.get("mem_available_mib") is not None]
+    summary = dict(
+        elapsed_s=round(time.monotonic() - started, 2),
+        healthy_turns=stats.healthy_turns, healthy_errors=stats.healthy_errors,
+        chaos_events=stats.chaos_events, chaos_failures=stats.chaos_failures,
+        cache_hits=stats.cache_hits, cache_misses=stats.cache_misses,
+        zero_cache_failures=stats.zero_cache_failures,
+        http_status_counts=dict(stats.http_counts), http_500_count=stats.http_counts["500"],
+        ttft_p50_s=percentile(list(stats.ttfts_s), 50), ttft_p99_s=percentile(list(stats.ttfts_s), 99),
+        itl_p50_ms=percentile(list(stats.itls_ms), 50), itl_p99_ms=percentile(list(stats.itls_ms), 99),
+        stuck_slots=stats.stuck_slots, canary_probes=stats.canary_probes,
+        canary_drifts=stats.canary_drifts, canary_baseline=stats.canary_baseline,
+        fatal_errors=stats.fatal_errors, unexpected_restarts=stats.unexpected_restarts,
+        lease_mismatches=stats.lease_mismatches, worker_exceptions=stats.worker_exceptions,
+        shutdown_failures=manager.shutdown_failures if manager is not None else 0,
+        rss_slope_mib_per_hour=rss_slope_mib_per_hour(samples, start_elapsed_s=cfg.rss_slope_start_s),
+        min_mem_available_mib=min(mem_vals) if mem_vals else None,
+        telemetry_samples=len(samples),
+    )
+    verdict = evaluate_soak(summary, mem_floor_mib=cfg.mem_floor_mib, max_rss_slope=cfg.max_rss_slope)
+    return dict(verdict=verdict["verdict"], failures=verdict["failures"], summary=summary,
+                chaos_log=stats.chaos_log, model=model, url=url,
+                telemetry_path=str(telemetry_path), seed=cfg.seed,
+                stopped_by_day_window=stopped_by_day_window, stopped_by_signal=stopped_by_signal)
+
+
+def run_swarm(cfg: SwarmConfig):
+    """Execute the full multi-agent swarm soak and write telemetry JSONL + summary JSON report."""
+    validate_target_port(url=cfg.url, port=cfg.port)
+    if not cfg.allow_day_window and in_blocked_day_window():
+        raise RuntimeError("Refusing to run inside the 08:55-17:00 America/Chicago daily engine window. "
+                           "Use --allow-day-window only for isolated non-GPU tests.")
+    telemetry_path = cfg.telemetry_path or cfg.output.with_suffix(".telemetry.jsonl")
+    server_log_path = cfg.output.with_suffix(".server.log")
+    manager = _ServerManager(cfg, server_log_path) if cfg.tree is not None else None
+    if manager is not None:
+        server_log_path.parent.mkdir(parents=True, exist_ok=True)
+        server_log_path.write_text("", encoding="utf-8")  # truncate stale logs from prior runs (review S-L1)
+    stats, samples, started = _SwarmStats(), [], time.monotonic()
+    stop_ev = threading.Event()
+    stopped_by_day_window = False
+    stopped_by_signal = False
+    old_sigterm = old_sigint = None
+    is_main = threading.current_thread() is threading.main_thread()
+    if is_main:
+        def _on_signal(_signum, _frame):
+            nonlocal stopped_by_signal
+            stopped_by_signal = True
+            stop_ev.set()
+        old_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+        old_sigint = signal.signal(signal.SIGINT, _on_signal)
+    url, model = cfg.url, cfg.model
+    try:
+        if manager is not None:
+            model = manager.start(stop_ev=stop_ev)
+            url = f"http://127.0.0.1:{cfg.port}"
+            cfg = SwarmConfig(**(cfg.__dict__ | dict(url=url, model=model)))
+        elif not model:
+            model = fetch_json(url, "/v1/models", timeout=10.0)[1]["data"][0]["id"]
+        run_canary(cfg, model, stats)
+        specs = [("long", cfg.long_workers), ("short", cfg.short_workers), ("vision", cfg.vision_workers)]
+        workers = [threading.Thread(target=_worker_loop, args=(f"{k}-{i}", k, cfg, model, stop_ev, stats, manager),
+                                    daemon=True) for k, n in specs for i in range(n)]
+        fault_plan = chaos_schedule(cfg.seed, max(12, int(cfg.duration_s / max(0.1, cfg.chaos_interval_s)) + 6))
+        restarts = sorted(cfg.restart_at_s)
+
+        def chaos_loop():
+            rng, idx = random.Random(cfg.seed ^ 0x5A5A), 0
+            while not stop_ev.wait(cfg.chaos_interval_s):
+                if manager is not None and restarts and time.monotonic() - started >= restarts[0]:
+                    restarts.pop(0)
+                    try:
+                        inject_fault("planned_restart", cfg, model, rng, stats, manager, stop_ev=stop_ev)
+                    except Exception as exc:
+                        if not stop_ev.is_set():
+                            with stats.lock:
+                                stats.chaos_events += 1
+                                stats.chaos_failures += 1
+                                stats.worker_exceptions += 1
+                                stats.chaos_log.append(dict(fault="planned_restart", ok=False, detail=str(exc)))
+                    continue
+                fault = fault_plan[idx % len(fault_plan)]
+                idx += 1
+                try:
+                    inject_fault(fault, cfg, model, rng, stats, manager, stop_ev=stop_ev)
+                except OSError as exc:
+                    if manager is None or not manager.restarting.is_set():
+                        with stats.lock:
+                            stats.chaos_events += 1
+                            stats.chaos_failures += 1
+                            stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
+                except Exception as exc:
+                    with stats.lock:
+                        stats.chaos_events += 1
+                        stats.chaos_failures += 1
+                        stats.worker_exceptions += 1
+                        stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
+
+        chaos_thread = threading.Thread(target=chaos_loop, daemon=True)
+        for t in workers + [chaos_thread]:
+            t.start()
+        next_canary = started + cfg.canary_interval_s
+        telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(telemetry_path, "w", encoding="utf-8") as tlog:
+            while not stop_ev.is_set() and time.monotonic() - started < cfg.duration_s:
+                now = time.monotonic()
+                if not cfg.allow_day_window and in_blocked_day_window():
+                    stopped_by_day_window = True
+                    break
+                if manager is not None and not stop_ev.is_set() and not manager.restarting.is_set() and manager.pid is None:
+                    with stats.lock:
+                        stats.unexpected_restarts += 1
+                        stats.fatal_errors += 1
+                    break
+                if now >= next_canary and (manager is None or not manager.restarting.is_set()):
+                    run_canary(cfg, model, stats, manager=manager)
+                    next_canary = now + cfg.canary_interval_s
+                rec = _telemetry_record(now - started, cfg, stats, manager)
+                samples.append(rec)
+                tlog.write(json.dumps(rec) + "\n")
+                tlog.flush()
+                remaining = cfg.duration_s - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                stop_ev.wait(min(cfg.telemetry_interval_s, remaining))
+        stop_ev.set()
+        for t in workers + [chaos_thread]:
+            t.join(timeout=15.0)
+        if manager is None or not manager.stopped_for_shutdown:
+            try:
+                st, data = fetch_json(cfg.url, "/health", timeout=5.0)
+                if st != 200:
+                    stats.record_status(st)
+                    with stats.lock:
+                        stats.fatal_errors += 1
+                elif data.get("busy_sessions", 0) != 0:
+                    with stats.lock:
+                        stats.lease_mismatches += 1
+            except (OSError, ValueError, http.client.HTTPException):
+                with stats.lock:
+                    stats.fatal_errors += 1
+    finally:
+        if manager is not None:
+            manager.stop(grace_s=15.0)
+        if is_main:
+            signal.signal(signal.SIGTERM, old_sigterm)
+            signal.signal(signal.SIGINT, old_sigint)
+    if manager is not None and server_log_path.is_file() and LEASE_LEAK_RE.search(server_log_path.read_text(errors="replace")):
+        stats.lease_mismatches += 1
+    report = _build_report(cfg, started, stats, samples, manager, model, url, telemetry_path,
+                           stopped_by_day_window=stopped_by_day_window, stopped_by_signal=stopped_by_signal)
+    cfg.output.parent.mkdir(parents=True, exist_ok=True)
+    cfg.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("output", type=Path, help="Output JSON report path")
+    p.add_argument("--telemetry", type=Path, default=None, help="Telemetry JSONL path (default <output>.telemetry.jsonl)")
+    p.add_argument("--url", default=None, help="Running OpenAI-compatible server URL")
+    p.add_argument("--model", default=None, help="Model ID (default from /v1/models)")
+    p.add_argument("--tree", type=Path, default=None, help="Crucible checkout to launch server/ from")
+    p.add_argument("--engine", type=Path, default=None, help="Crucible engine binary (with --tree)")
+    p.add_argument("--checkpoint", type=Path, default=None, help="Model checkpoint directory (with --tree)")
+    p.add_argument("--port", type=int, default=PORT, help="Isolated soak port (default 8794, never 8790)")
+    p.add_argument("--server-args", default=SWARM_SERVER_ARGS, help="Server flags when managing --tree")
+    p.add_argument("--duration-hours", type=float, default=None, help="Soak duration in hours (default 24.0)")
+    p.add_argument("--duration-seconds", type=float, default=None, help="Soak duration in seconds (overrides hours)")
+    p.add_argument("--long-workers", type=int, default=3)
+    p.add_argument("--short-workers", type=int, default=3)
+    p.add_argument("--vision-workers", type=int, default=1)
+    p.add_argument("--chaos-interval-s", type=float, default=180.0)
+    p.add_argument("--telemetry-interval-s", type=float, default=5.0)
+    p.add_argument("--canary-interval-s", type=float, default=3600.0)
+    p.add_argument("--stuck-threshold-s", type=float, default=120.0)
+    p.add_argument("--slow-pause-s", type=float, default=10.0)
+    p.add_argument("--restart-at-hours", default="12,20", help="Comma-separated restart hours for --tree mode")
+    p.add_argument("--mem-floor-mib", type=float, default=16384.0)
+    p.add_argument("--max-rss-slope", type=float, default=2.0)
+    p.add_argument("--seed", type=int, default=20261206)
+    p.add_argument("--scale", type=float, default=1.0, help="Prompt-size scale factor (1.0 production, 0.01 smoke)")
+    p.add_argument("--allow-day-window", action="store_true", help="Bypass 09:00-17:00 America/Chicago guard")
+    args = p.parse_args(argv)
+    if bool(args.url) == bool(args.tree) or (args.tree and not (args.engine and args.checkpoint)):
+        p.error("Provide --url, or --tree together with --engine and --checkpoint.")
+    try:
+        validate_target_port(url=args.url, port=args.port)
+    except ValueError as exc:
+        p.error(str(exc))
+    duration_s = args.duration_seconds if args.duration_seconds is not None else (args.duration_hours or 24.0) * 3600.0
+    restarts = tuple(float(h.strip()) * 3600.0 for h in args.restart_at_hours.split(",") if h.strip()) if args.tree else ()
+    return SwarmConfig(
+        output=args.output, telemetry_path=args.telemetry, url=args.url, model=args.model,
+        tree=args.tree, engine=args.engine, checkpoint=args.checkpoint, port=args.port,
+        server_args=args.server_args, duration_s=duration_s, long_workers=args.long_workers,
+        short_workers=args.short_workers, vision_workers=args.vision_workers,
+        chaos_interval_s=args.chaos_interval_s, telemetry_interval_s=args.telemetry_interval_s,
+        canary_interval_s=args.canary_interval_s, stuck_threshold_s=args.stuck_threshold_s,
+        slow_pause_s=args.slow_pause_s, restart_at_s=restarts, mem_floor_mib=args.mem_floor_mib,
+        max_rss_slope=args.max_rss_slope, seed=args.seed, scale=args.scale,
+        allow_day_window=args.allow_day_window,
+    )
+
+
+def main(argv=None):
+    cfg = parse_args(argv)
+    try:
+        report = run_swarm(cfg)
+    except Exception as exc:
+        print(json.dumps(dict(verdict="ERROR", error=str(exc))), flush=True)
+        return 2
+    print(json.dumps(dict(verdict=report["verdict"], failures=report["failures"], summary=report["summary"])), flush=True)
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

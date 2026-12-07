@@ -1,0 +1,406 @@
+"""Helper utilities for tools/swarm_soak.py: synthetic data, PNGs, telemetry, HTTP client, and evaluation."""
+import base64
+from datetime import datetime, timedelta, timezone
+import http.client
+import json
+import os
+from pathlib import Path
+import random
+import struct
+import time
+from urllib.parse import urlparse
+import zlib
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+CHARS_PER_TOKEN = 3.58
+FAULT_CLASSES = (
+    "prefill_disconnect",
+    "decode_disconnect",
+    "slow_reader",
+    "malformed_requests",
+    "grammar_contention",
+    "cache_eviction",
+)
+WORDS = (
+    "alpha beta gamma delta value index buffer config request handler stream module parser "
+    "token cache state result error check update return import class function method field "
+    "record table query path file line count limit offset length string number object array"
+).split()
+TOOL_NAMES = (
+    "read", "write", "edit", "bash", "grep", "find", "ls", "fetch", "search", "test",
+    "build", "lint", "format", "diff", "commit", "status", "log", "blame", "open", "close",
+    "rename", "move", "delete",
+)
+
+
+def in_blocked_day_window(now=None):
+    """True when `now` falls inside 08:55 to 17:00 America/Chicago (5-min buffer before 09:00).
+
+    Fails closed (returns True) if America/Chicago timezone data is unavailable (review S-C2).
+    """
+    dt = datetime.now(timezone.utc) if now is None else now
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if ZoneInfo is None:
+        return True
+    try:
+        local = dt.astimezone(ZoneInfo("America/Chicago"))
+    except Exception:
+        return True
+    return (local.hour == 8 and local.minute >= 55) or (9 <= local.hour < 17)
+
+
+def make_png_data_url(width=512, height=512, seed=1):
+    """Build a deterministic valid 24-bit RGB PNG data URL using Python stdlib only."""
+    def chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+    rng = random.Random(seed)
+    bg = (20 + (seed * 37) % 180, 40 + (seed * 53) % 160, 60 + (seed * 29) % 140)
+    fg = (255 - bg[0], 220, 40)
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        c = fg if (y // 32 + seed) % 3 == 0 else bg
+        row_bytes = bytes(c) * width
+        if y == height // 2:
+            marker = bytes((rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255)))
+            row_bytes = marker + row_bytes[3:]
+        rows.extend(row_bytes)
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=1)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def synthetic_lines(rng, chars):
+    out, size = [], 0
+    target = max(32, int(chars))
+    while size < target:
+        words = " ".join(rng.choice(WORDS) for _ in range(rng.randint(4, 10)))
+        line = f"src/{rng.choice(WORDS)}_{rng.randint(0, 99)}/{rng.choice(WORDS)}.py:{rng.randint(1, 2000)}: {words}"
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out)[:target]
+
+
+def tool_specs(count=23, strict=False):
+    rng = random.Random(-2)
+    specs = []
+    for idx in range(count):
+        name = TOOL_NAMES[idx] if idx < len(TOOL_NAMES) else f"tool_{idx}"
+        fn = dict(
+            name=name,
+            description=f"{name}: " + " ".join(rng.choice(WORDS) for _ in range(16)),
+            parameters=dict(
+                type="object", required=["path"], additionalProperties=False,
+                properties=dict(path=dict(type="string", description="Target path"),
+                                options=dict(type="string", description="Options")),
+            ),
+        )
+        if strict:
+            fn["strict"] = True
+        specs.append(dict(type="function", function=fn))
+    return specs
+
+
+def oversized_tool_spec(nodes=16500):
+    props = {f"f_{i}": dict(type="string") for i in range(nodes)}
+    return [dict(type="function", function=dict(
+        name="huge_tool",
+        description="Oversized schema for SchemaLimitError check.",
+        parameters=dict(type="object", properties=props, required=[]),
+    ))]
+
+
+def strict_json_schema(index):
+    return dict(
+        type="json_schema",
+        json_schema=dict(
+            name=f"soak_schema_{index}", strict=True,
+            schema=dict(
+                type="object", additionalProperties=False, required=["ok", "id"],
+                properties=dict(ok=dict(type="boolean"), id=dict(type="integer"),
+                                tag=dict(type="string", enum=[f"t{index}", f"u{index}"])),
+            ),
+        ),
+    )
+
+
+def chaos_schedule(seed, count, allow_restart=False):
+    """Deterministic seeded list of fault class names covering all live fault classes."""
+    rng = random.Random(seed)
+    order = []
+    while len(order) < count:
+        block = list(FAULT_CLASSES)
+        rng.shuffle(block)
+        order.extend(block)
+    result = order[:count]
+    if allow_restart and count >= 8:
+        result[count // 2] = "planned_restart"
+    return result
+
+
+def memavailable_mib(path="/proc/meminfo"):
+    try:
+        with open(path) as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return round(int(line.split()[1]) / 1024.0, 2)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def child_pids(root_pid):
+    if root_pid is None:
+        return []
+    kids = {}
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                with open(f"/proc/{pid}/stat") as handle:
+                    rest = handle.read().rsplit(")", 1)[1].split()
+                if rest[0] not in ("Z", "X"):
+                    kids.setdefault(int(rest[1]), []).append(pid)
+            except (OSError, IndexError, ValueError):
+                continue
+    except OSError:
+        return [root_pid]
+    seen, stack = [], [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid not in seen:
+            seen.append(pid)
+            stack.extend(kids.get(pid, ()))
+    return seen
+
+
+def tree_rss_mib(root_pid):
+    """Total VmRSS (MiB) of root_pid and its live descendants, or None if unavailable."""
+    if root_pid is None:
+        return None
+    total_kb, found = 0, False
+    for pid in child_pids(root_pid):
+        try:
+            with open(f"/proc/{pid}/status") as handle:
+                for line in handle:
+                    if line.startswith("VmRSS:"):
+                        total_kb += int(line.split()[1])
+                        found = True
+                        break
+        except (OSError, ValueError, IndexError):
+            continue
+    return round(total_kb / 1024.0, 2) if found else None
+
+
+def gpu_memory_mib():
+    """Return (vram_mib, gtt_mib) from amdgpu sysfs if present, else (None, None)."""
+    drm = Path("/sys/class/drm")
+    if not drm.is_dir():
+        return None, None
+    for card in sorted(drm.glob("card[0-9]*/device")):
+        vram_p, gtt_p = card / "mem_info_vram_used", card / "mem_info_gtt_used"
+        if vram_p.is_file() and gtt_p.is_file():
+            try:
+                vram = round(int(vram_p.read_text().strip()) / (1024.0 * 1024.0), 2)
+                gtt = round(int(gtt_p.read_text().strip()) / (1024.0 * 1024.0), 2)
+                return vram, gtt
+            except (OSError, ValueError):
+                continue
+    return None, None
+
+
+def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0):
+    """Ordinary least squares slope (MiB/hour) of rss_mib for samples with elapsed_s >= start_elapsed_s, or None."""
+    pts = [
+        (s["elapsed_s"] / 3600.0, float(s["rss_mib"]))
+        for s in samples
+        if s.get("rss_mib") is not None and s.get("elapsed_s", 0.0) >= start_elapsed_s
+    ]
+    if len(pts) < 2:
+        return None
+    n = len(pts)
+    mean_x = sum(x for x, _ in pts) / n
+    mean_y = sum(y for _, y in pts) / n
+    denom = sum((x - mean_x) ** 2 for x, _ in pts)
+    if denom <= 0.0:
+        return None
+    return round(sum((x - mean_x) * (y - mean_y) for x, y in pts) / denom, 4)
+
+
+def percentile(values, p):
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((p / 100.0) * (len(ordered) - 1)))))
+    return round(ordered[idx], 4)
+
+
+def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0):
+    """Evaluate all Track 3B pass/fail criteria (fail-closed on missing metrics or zero work; review S-H1)."""
+    failures = []
+    zero_rules = (
+        ("fatal_errors", "fatal engine error"),
+        ("unexpected_restarts", "unexpected server restart"),
+        ("stuck_slots", "stuck slot exceeded threshold"),
+        ("lease_mismatches", "lease or slot-multiset mismatch"),
+        ("http_500_count", "unhandled HTTP 500 response"),
+        ("healthy_errors", "healthy worker turn error"),
+        ("chaos_failures", "injected fault check failed"),
+        ("zero_cache_failures", "repeat-turn cache hit regression"),
+        ("canary_drifts", "deterministic canary output drift"),
+        ("shutdown_failures", "unclean SIGTERM shutdown or orphan process"),
+        ("worker_exceptions", "unexpected worker or chaos thread exception"),
+    )
+    for key, reason in zero_rules:
+        if key not in summary or summary[key] is None:
+            failures.append(dict(metric=key, value=None, limit=0, reason=f"missing required metric: {key}"))
+        elif summary[key] > 0:
+            failures.append(dict(metric=key, value=summary[key], limit=0, reason=reason))
+    for key, reason in (("healthy_turns", "no completed healthy turns"),
+                        ("telemetry_samples", "no telemetry samples recorded"),
+                        ("canary_probes", "no canary probes executed")):
+        val = summary.get(key)
+        if val is None or val < 1:
+            failures.append(dict(metric=key, value=val, limit=1, reason=reason))
+    slope = summary.get("rss_slope_mib_per_hour")
+    if slope is not None and slope > max_rss_slope:
+        failures.append(dict(metric="rss_slope_mib_per_hour", value=slope, limit=max_rss_slope,
+                             reason="RSS growth slope exceeded limit"))
+    if mem_floor_mib > 0:
+        min_mem = summary.get("min_mem_available_mib")
+        if min_mem is None:
+            failures.append(dict(metric="min_mem_available_mib", value=None, limit=mem_floor_mib,
+                                 reason="missing MemAvailable telemetry"))
+        elif min_mem < mem_floor_mib:
+            failures.append(dict(metric="min_mem_available_mib", value=min_mem, limit=mem_floor_mib,
+                                 reason="MemAvailable dropped below floor"))
+    return dict(verdict="FAIL" if failures else "PASS", failures=failures)
+
+
+def http_target(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"url must start with http:// or https:// and include a host: {url!r}")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.hostname, port
+
+
+def host_header(host, port):
+    """RFC 3986 Host header value, bracketing IPv6 literals (review S-M3)."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def validate_target_port(url=None, port=None):
+    """Refuse port 8790 (daily production engine) across both --port and --url (review S-C1)."""
+    if port == 8790:
+        raise ValueError("Port 8790 is reserved for the daily engine; use an isolated soak port such as 8794.")
+    if url is not None:
+        _, parsed_port = http_target(url)
+        if parsed_port == 8790:
+            raise ValueError("Port 8790 is reserved for the daily engine; use an isolated soak port such as 8794.")
+
+
+def fetch_json(url, path, timeout=5.0):
+    host, port = http_target(url)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        return resp.status, json.loads(body) if body else {}
+    finally:
+        conn.close()
+
+
+def _read_sse(resp, start, result, progress_cb):
+    last_chunk_t = None
+    saw_done = False
+    saw_finish = False
+    has_tool_calls = False
+    while True:
+        raw = resp.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data: "):
+            continue
+        if line == "data: [DONE]":
+            saw_done = True
+            break
+        now = time.monotonic()
+        if progress_cb is not None:
+            progress_cb(now)
+        chunk = json.loads(line[6:])
+        if isinstance(chunk.get("error"), dict):
+            result["error"] = str(chunk["error"].get("message"))[:300]
+        usage = chunk.get("usage")
+        if usage:
+            details = usage.get("prompt_tokens_details") or {}
+            result["prompt_tokens"] = usage.get("prompt_tokens")
+            result["completion_tokens"] = usage.get("completion_tokens")
+            result["cached_tokens"] = details.get("cached_tokens", usage.get("cached_tokens"))
+        for choice in chunk.get("choices") or ():
+            if choice.get("finish_reason"):
+                saw_finish = True
+            delta = choice.get("delta") or {}
+            if delta.get("tool_calls"):
+                has_tool_calls = True
+            if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+                if result["ttft_s"] is None:
+                    result["ttft_s"] = now - start
+                elif last_chunk_t is not None:
+                    result["itls_ms"].append((now - last_chunk_t) * 1000.0)
+                last_chunk_t = now
+            result["content"] += delta.get("content") or ""
+            result["reasoning"] += delta.get("reasoning_content") or ""
+    if not result["error"]:
+        if not saw_done and not saw_finish:
+            result["error"] = "truncated SSE stream (missing [DONE])"
+        elif not (result["content"] or result["reasoning"] or has_tool_calls):
+            result["error"] = "empty SSE completion"
+
+
+def post_chat_stream(url, body, timeout=300.0, progress_cb=None):
+    """POST /v1/chat/completions with SSE parsing and per-chunk ITL measurement."""
+    host, port = http_target(url)
+    payload = json.dumps(body).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    start = time.monotonic()
+    result = dict(
+        status=0, content="", reasoning="", prompt_tokens=None, cached_tokens=None,
+        completion_tokens=None, ttft_s=None, itls_ms=[], error=None, seconds=0.0,
+    )
+    try:
+        conn.request("POST", "/v1/chat/completions", body=payload,
+                     headers={"Content-Type": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        result["status"] = resp.status
+        if resp.status != 200:
+            result["error"] = f"HTTP {resp.status}: " + resp.read().decode("utf-8", errors="replace")[:300]
+            return result
+        if not body.get("stream", False):
+            data = json.loads(resp.read().decode("utf-8"))
+            usage = data.get("usage") or {}
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            result["content"] = msg.get("content") or ""
+            result["reasoning"] = msg.get("reasoning_content") or ""
+            result["prompt_tokens"] = usage.get("prompt_tokens")
+            result["completion_tokens"] = usage.get("completion_tokens")
+            result["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get(
+                "cached_tokens", usage.get("cached_tokens"))
+            result["ttft_s"] = time.monotonic() - start
+            return result
+        _read_sse(resp, start, result, progress_cb)
+        return result
+    finally:
+        result["seconds"] = time.monotonic() - start
+        conn.close()
