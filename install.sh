@@ -734,6 +734,9 @@ init_settings() {
   ASSET_NEEDS="$STEM.needs"
   QWEN4_STEM="crucible-qwen4-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64"
   QWEN4_GZ="$QWEN4_STEM.gz"
+  SERVER_GZ="crucible-${TAG}-linux-x86_64.gz"
+  FN_PLUGIN_GZ="libcrucible_flashnext-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
+  Q4_PLUGIN_GZ="libcrucible_qwen4-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
   ROCM_DIR=${ROCM_PATH:-/opt/rocm}
   PROC_DIR=${CRUCIBLE_PROC:-/proc}
   SYS_DIR=${CRUCIBLE_SYS:-/sys}
@@ -817,14 +820,27 @@ file_sha256() {
 
 # 0 when DIR holds the release engine of TAG as installed by this script
 engine_record_ok() {
-  local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible" q4="$DIR/build/engine/crucible-qwen4" q4sha
+  local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible" q4="$DIR/build/engine/crucible-qwen4"
+  local srv="$DIR/build/crucible" fn_so="$DIR/build/lib/libcrucible_flashnext.so" q4_so="$DIR/build/lib/libcrucible_qwen4.so"
+  local sha
   [ -f "$rec" ] && [ -f "$eng" ] && [ ! -L "$eng" ] || return 1
   [ "$(json_get "$rec" tag)" = "$TAG" ] || return 1
   [ "$(json_get "$rec" engine_sha256)" = "$(file_sha256 "$eng")" ] || return 1
-  q4sha=$(json_get "$rec" qwen4_sha256)
-  if [ -n "$q4sha" ]; then
-    [ -f "$q4" ] && [ ! -L "$q4" ] || return 1
-    [ "$q4sha" = "$(file_sha256 "$q4")" ] || return 1
+  sha=$(json_get "$rec" qwen4_sha256)
+  if [ -n "$sha" ]; then
+    [ -f "$q4" ] && [ ! -L "$q4" ] && [ "$sha" = "$(file_sha256 "$q4")" ] || return 1
+  fi
+  sha=$(json_get "$rec" server_sha256)
+  if [ -n "$sha" ]; then
+    [ -f "$srv" ] && [ ! -L "$srv" ] && [ "$sha" = "$(file_sha256 "$srv")" ] || return 1
+  fi
+  sha=$(json_get "$rec" flashnext_plugin_sha256)
+  if [ -n "$sha" ]; then
+    [ -f "$fn_so" ] && [ ! -L "$fn_so" ] && [ "$sha" = "$(file_sha256 "$fn_so")" ] || return 1
+  fi
+  sha=$(json_get "$rec" qwen4_plugin_sha256)
+  if [ -n "$sha" ]; then
+    [ -f "$q4_so" ] && [ ! -L "$q4_so" ] && [ "$sha" = "$(file_sha256 "$q4_so")" ] || return 1
   fi
 }
 
@@ -875,12 +891,24 @@ check_manifest() {
   MAN_COMMIT=$(man_get commit)
   MAN_SHA=$(man_get binary_sha256)
   MAN_QWEN4_SHA=$(man_get qwen4_binary_sha256)
+  MAN_SERVER_SHA=$(man_get server_binary_sha256)
+  MAN_FN_PLUGIN_SHA=$(man_get flashnext_plugin_sha256)
+  MAN_Q4_PLUGIN_SHA=$(man_get qwen4_plugin_sha256)
   GLIBC_MIN=$(man_get glibc_min)
   GLIBCXX_MIN=$(man_get glibcxx_min)
   [[ $MAN_COMMIT =~ ^[0-9a-f]{40}$ ]] || die 4 "The manifest has a bad commit. Nothing was installed."
   [[ $MAN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad engine hash. Nothing was installed."
   if [ -n "$MAN_QWEN4_SHA" ]; then
     [[ $MAN_QWEN4_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad qwen4 engine hash. Nothing was installed."
+  fi
+  if [ -n "$MAN_SERVER_SHA" ]; then
+    [[ $MAN_SERVER_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad server binary hash. Nothing was installed."
+  fi
+  if [ -n "$MAN_FN_PLUGIN_SHA" ]; then
+    [[ $MAN_FN_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad flashnext plugin hash. Nothing was installed."
+  fi
+  if [ -n "$MAN_Q4_PLUGIN_SHA" ]; then
+    [[ $MAN_Q4_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad qwen4 plugin hash. Nothing was installed."
   fi
   [[ $GLIBC_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad glibc version. Nothing was installed."
   [[ $GLIBCXX_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad libstdc++ version. Nothing was installed."
@@ -904,6 +932,33 @@ unpack_engine() {
       die 4 "The unpacked qwen4 engine does not match the sha256 in the manifest. Nothing was installed."
     fi
     chmod 700 "$WORK/engine-qwen4"
+  fi
+  SERVER_SHA=""
+  if [ "${HAS_SERVER:-0}" = 1 ]; then
+    gzip -dc "$WORK/$SERVER_GZ" >"$WORK/crucible-server" 2>>"${LOG:-/dev/null}" || die 4 "The unified crucible binary could not be unpacked. Nothing was installed."
+    SERVER_SHA=$(file_sha256 "$WORK/crucible-server")
+    if [ -n "$MAN_SERVER_SHA" ] && [ "$SERVER_SHA" != "$MAN_SERVER_SHA" ]; then
+      die 4 "The unpacked crucible binary does not match the sha256 in the manifest. Nothing was installed."
+    fi
+    chmod 700 "$WORK/crucible-server"
+  fi
+  FN_PLUGIN_SHA=""
+  if [ "${HAS_FN_PLUGIN:-0}" = 1 ]; then
+    gzip -dc "$WORK/$FN_PLUGIN_GZ" >"$WORK/libcrucible_flashnext.so" 2>>"${LOG:-/dev/null}" || die 4 "The flashnext plugin could not be unpacked. Nothing was installed."
+    FN_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_flashnext.so")
+    if [ -n "$MAN_FN_PLUGIN_SHA" ] && [ "$FN_PLUGIN_SHA" != "$MAN_FN_PLUGIN_SHA" ]; then
+      die 4 "The unpacked flashnext plugin does not match the sha256 in the manifest. Nothing was installed."
+    fi
+    chmod 700 "$WORK/libcrucible_flashnext.so"
+  fi
+  Q4_PLUGIN_SHA=""
+  if [ "${HAS_Q4_PLUGIN:-0}" = 1 ]; then
+    gzip -dc "$WORK/$Q4_PLUGIN_GZ" >"$WORK/libcrucible_qwen4.so" 2>>"${LOG:-/dev/null}" || die 4 "The qwen4 plugin could not be unpacked. Nothing was installed."
+    Q4_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_qwen4.so")
+    if [ -n "$MAN_Q4_PLUGIN_SHA" ] && [ "$Q4_PLUGIN_SHA" != "$MAN_Q4_PLUGIN_SHA" ]; then
+      die 4 "The unpacked qwen4 plugin does not match the sha256 in the manifest. Nothing was installed."
+    fi
+    chmod 700 "$WORK/libcrucible_qwen4.so"
   fi
 }
 
@@ -1069,20 +1124,26 @@ get_pin() {
 get_engine() {
   fetch_lists
   HAS_QWEN4=0
-  if sums_has "$QWEN4_GZ"; then
-    HAS_QWEN4=1
-  fi
+  HAS_SERVER=0
+  HAS_FN_PLUGIN=0
+  HAS_Q4_PLUGIN=0
+  if sums_has "$QWEN4_GZ"; then HAS_QWEN4=1; fi
+  if sums_has "$SERVER_GZ"; then HAS_SERVER=1; fi
+  if sums_has "$FN_PLUGIN_GZ"; then HAS_FN_PLUGIN=1; fi
+  if sums_has "$Q4_PLUGIN_GZ"; then HAS_Q4_PLUGIN=1; fi
   step 3 "Download the engine ($ASSET_GZ)"
   fetch "$ASSET_GZ"
-  if [ "$HAS_QWEN4" = 1 ]; then
-    fetch "$QWEN4_GZ"
-  fi
+  if [ "$HAS_QWEN4" = 1 ]; then fetch "$QWEN4_GZ"; fi
+  if [ "$HAS_SERVER" = 1 ]; then fetch "$SERVER_GZ"; fi
+  if [ "$HAS_FN_PLUGIN" = 1 ]; then fetch "$FN_PLUGIN_GZ"; fi
+  if [ "$HAS_Q4_PLUGIN" = 1 ]; then fetch "$Q4_PLUGIN_GZ"; fi
   step 4 "Check the sha256 of every download"
   verify_download "$ASSET_GZ"
   verify_download "$ASSET_NEEDS"
-  if [ "$HAS_QWEN4" = 1 ]; then
-    verify_download "$QWEN4_GZ"
-  fi
+  if [ "$HAS_QWEN4" = 1 ]; then verify_download "$QWEN4_GZ"; fi
+  if [ "$HAS_SERVER" = 1 ]; then verify_download "$SERVER_GZ"; fi
+  if [ "$HAS_FN_PLUGIN" = 1 ]; then verify_download "$FN_PLUGIN_GZ"; fi
+  if [ "$HAS_Q4_PLUGIN" = 1 ]; then verify_download "$Q4_PLUGIN_GZ"; fi
   check_manifest
   if [ ${#PENDING_PKGS[@]} -gt 0 ]; then
     # A tool is missing (gzip, for the unpack). Ask one question for the tool and for the libraries of the manifest.
@@ -1119,7 +1180,7 @@ get_engine() {
 }
 
 place_engine() {
-  local eng="$DIR/build/engine"
+  local eng="$DIR/build/engine" libdir="$DIR/build/lib" extra=""
   mkdir -p "$eng" || die 4 "Could not make $eng."
   if ! { cp -- "$WORK/engine" "$eng/crucible.tmp" && chmod 755 "$eng/crucible.tmp" && mv -f -- "$eng/crucible.tmp" "$eng/crucible"; }; then
     die 4 "Could not write the engine to $eng."
@@ -1128,14 +1189,31 @@ place_engine() {
     if ! { cp -- "$WORK/engine-qwen4" "$eng/crucible-qwen4.tmp" && chmod 755 "$eng/crucible-qwen4.tmp" && mv -f -- "$eng/crucible-qwen4.tmp" "$eng/crucible-qwen4"; }; then
       die 4 "Could not write the qwen4 engine to $eng."
     fi
-    printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s", "qwen4_asset": "%s", "qwen4_sha256": "%s"}\n' \
-      "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" "$QWEN4_GZ" "$QWEN4_SHA" >"$eng/release.json.tmp" ||
-      die 4 "Could not write $eng/release.json."
-  else
-    printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"}\n' \
-      "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" >"$eng/release.json.tmp" ||
-      die 4 "Could not write $eng/release.json."
+    extra+=", \"qwen4_asset\": \"$QWEN4_GZ\", \"qwen4_sha256\": \"$QWEN4_SHA\""
   fi
+  if [ "${HAS_SERVER:-0}" = 1 ]; then
+    if ! { cp -- "$WORK/crucible-server" "$DIR/build/crucible.tmp" && chmod 755 "$DIR/build/crucible.tmp" && mv -f -- "$DIR/build/crucible.tmp" "$DIR/build/crucible"; }; then
+      die 4 "Could not write the unified crucible binary to $DIR/build."
+    fi
+    extra+=", \"server_asset\": \"$SERVER_GZ\", \"server_sha256\": \"$SERVER_SHA\""
+  fi
+  if [ "${HAS_FN_PLUGIN:-0}" = 1 ]; then
+    mkdir -p "$libdir" || die 4 "Could not make $libdir."
+    if ! { cp -- "$WORK/libcrucible_flashnext.so" "$libdir/libcrucible_flashnext.so.tmp" && chmod 755 "$libdir/libcrucible_flashnext.so.tmp" && mv -f -- "$libdir/libcrucible_flashnext.so.tmp" "$libdir/libcrucible_flashnext.so"; }; then
+      die 4 "Could not write the flashnext plugin to $libdir."
+    fi
+    extra+=", \"flashnext_plugin_asset\": \"$FN_PLUGIN_GZ\", \"flashnext_plugin_sha256\": \"$FN_PLUGIN_SHA\""
+  fi
+  if [ "${HAS_Q4_PLUGIN:-0}" = 1 ]; then
+    mkdir -p "$libdir" || die 4 "Could not make $libdir."
+    if ! { cp -- "$WORK/libcrucible_qwen4.so" "$libdir/libcrucible_qwen4.so.tmp" && chmod 755 "$libdir/libcrucible_qwen4.so.tmp" && mv -f -- "$libdir/libcrucible_qwen4.so.tmp" "$libdir/libcrucible_qwen4.so"; }; then
+      die 4 "Could not write the qwen4 plugin to $libdir."
+    fi
+    extra+=", \"qwen4_plugin_asset\": \"$Q4_PLUGIN_GZ\", \"qwen4_plugin_sha256\": \"$Q4_PLUGIN_SHA\""
+  fi
+  printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"%s}\n' \
+    "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" "$extra" >"$eng/release.json.tmp" ||
+    die 4 "Could not write $eng/release.json."
   mv -f -- "$eng/release.json.tmp" "$eng/release.json" || die 4 "Could not write $eng/release.json."
 }
 

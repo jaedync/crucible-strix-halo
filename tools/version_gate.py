@@ -101,15 +101,29 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
                     f"{needs.name} commit {man_commit} differs from public tag {tag} commit {tag_commit} "
                     "(install.sh refuses a mismatch)"
                 )
+    for sha_key in ("binary_sha256", "qwen4_binary_sha256", "server_binary_sha256",
+                    "flashnext_plugin_sha256", "qwen4_plugin_sha256"):
+        if sha_key in fields and not re.fullmatch(r"[0-9a-f]{64}", fields[sha_key]):
+            problems.append(f"{needs.name} {sha_key} is not a 64-hex SHA-256: {fields[sha_key]!r}")
     sums = needs.parent / "SHA256SUMS"
     if sums.is_file():
         want_sha = hashlib.sha256(raw).hexdigest()
         recorded = None
         for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.strip().split(None, 1)
-            if len(parts) == 2 and parts[1].lstrip("*") == needs.name:
+            if len(parts) != 2:
+                continue
+            name = parts[1].lstrip("*")
+            if name == needs.name:
                 recorded = parts[0]
-                break
+            if assets.is_dir():
+                asset_path = needs.parent / name
+                if not asset_path.is_file():
+                    problems.append(f"SHA256SUMS lists missing asset {name}")
+                else:
+                    actual = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+                    if actual != parts[0]:
+                        problems.append(f"SHA256SUMS does not match {name} ({parts[0]!r} != {actual})")
         if recorded != want_sha:
             problems.append(f"SHA256SUMS does not match {needs.name} ({recorded!r} != {want_sha})")
     return problems

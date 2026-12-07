@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Build portable gfx1151 ROCm 7.2.4 per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so)
+# inside an Ubuntu 22.04 ROCm 7.2.4 container (glibc 2.35 <= 2.36, GCC 12 GLIBCXX <= 3.4.30, zero RPATH) and
+# verify them with tools/m3c_link_gate.sh.
+#
+# Usage:
+#   tools/build_release_plugins.sh --out OUT_DIR [--crucible-bin PATH] [--jobs N] [--image IMAGE] [--dry-run]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+OUT_DIR=""
+CRUCIBLE_BIN=""
+JOBS="${BUILD_JOBS:-4}"
+ROCM_IMAGE="${ROCM_PLUGIN_IMAGE:-docker.io/rocm/dev-ubuntu-22.04:7.2.4}"
+GPU_ARCH="${GPU_ARCH:-gfx1151}"
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: tools/build_release_plugins.sh --out OUT_DIR [--crucible-bin PATH] [--jobs N] [--image IMAGE] [--dry-run]
+
+Builds portable libcrucible_qwen4.so and libcrucible_flashnext.so inside an Ubuntu 22.04 ROCm 7.2.4 container
+(glibc 2.35 <= 2.36, GLIBCXX <= 3.4.30, CXXABI <= 1.3.13, zero RPATH/RUNPATH) and runs tools/m3c_link_gate.sh.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) OUT_DIR="$2"; shift 2 ;;
+    --crucible-bin) CRUCIBLE_BIN="$2"; shift 2 ;;
+    --jobs|-j) JOBS="$2"; shift 2 ;;
+    --image) ROCM_IMAGE="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$OUT_DIR" ] || { echo "error: --out OUT_DIR is required" >&2; usage >&2; exit 2; }
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "error: --jobs must be a positive integer (got $JOBS)" >&2; exit 2; }
+
+RUNTIME="${CONTAINER_RUNTIME:-}"
+if [ -z "$RUNTIME" ]; then
+  if command -v podman >/dev/null 2>&1; then
+    RUNTIME=podman
+  elif command -v docker >/dev/null 2>&1; then
+    RUNTIME=docker
+  else
+    echo "error: neither podman nor docker found on PATH" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$OUT_DIR"
+OUT_ABS="$(cd "$OUT_DIR" && pwd -P)"
+
+CONTAINER_SCRIPT=$(cat <<'EOS'
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends cmake ninja-build python3 g++-12 >/dev/null
+export CXX=/usr/bin/g++-12
+export CC=/usr/bin/gcc-12
+
+for family in qwen4 flashnext; do
+  if [ "$family" = "qwen4" ]; then
+    qflag="ON"
+    so_name="libcrucible_qwen4.so"
+  else
+    qflag="OFF"
+    so_name="libcrucible_flashnext.so"
+  fi
+  bdir="/work/build-${family}"
+  cmake -S /src -B "$bdir" -G Ninja \
+    -DCMAKE_CXX_COMPILER="$CXX" \
+    -DGPU_ARCH="$GPU_ARCH" \
+    -DQWEN4_MODEL_TARGET="$qflag" \
+    -DCRUCIBLE_EMBED_RPATH=OFF
+  ninja -C "$bdir" -j "$JOBS" crucible_plugin
+  cp "${bdir}/lib/${so_name}" "/out/${so_name}"
+  chmod 755 "/out/${so_name}"
+done
+EOS
+)
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "DRY RUN: runtime=$RUNTIME image=$ROCM_IMAGE gpu_arch=$GPU_ARCH jobs=$JOBS"
+  echo "  src: $ROOT"
+  echo "  out: $OUT_ABS"
+  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
+  if [ -n "$CRUCIBLE_BIN" ]; then
+    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_ABS/libcrucible_qwen4.so $OUT_ABS/libcrucible_flashnext.so"
+  fi
+  exit 0
+fi
+
+WORK_DIR="$(mktemp -d "${OUT_ABS}/.plugin-build.XXXXXX")"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+
+"$RUNTIME" run --rm \
+  -v "${ROOT}:/src:ro" \
+  -v "${WORK_DIR}:/work:Z" \
+  -v "${OUT_ABS}:/out:Z" \
+  -e "GPU_ARCH=${GPU_ARCH}" \
+  -e "JOBS=${JOBS}" \
+  "$ROCM_IMAGE" \
+  bash -c "$CONTAINER_SCRIPT"
+
+if [ -n "$CRUCIBLE_BIN" ]; then
+  bash "${ROOT}/tools/m3c_link_gate.sh" \
+    "$CRUCIBLE_BIN" \
+    "${OUT_ABS}/libcrucible_qwen4.so" \
+    "${OUT_ABS}/libcrucible_flashnext.so"
+else
+  echo "Built ${OUT_ABS}/libcrucible_qwen4.so and ${OUT_ABS}/libcrucible_flashnext.so (pass --crucible-bin to run m3c_link_gate.sh)"
+fi

@@ -13,10 +13,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
 WORKDIR /opt/crucible
-# Build the per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so).
-RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=ON \
+# Build the per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so) with zero RPATH.
+RUN cmake -S . -B build/qwen4 -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=ON -DCRUCIBLE_EMBED_RPATH=OFF \
  && ninja -C build/qwen4 -j "${BUILD_JOBS}" crucible_plugin \
- && cmake -S . -B build/flashnext -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=OFF \
+ && cmake -S . -B build/flashnext -G Ninja -DGPU_ARCH=gfx1151 -DQWEN4_MODEL_TARGET=OFF -DCRUCIBLE_EMBED_RPATH=OFF \
  && ninja -C build/flashnext -j "${BUILD_JOBS}" crucible_plugin \
  && mkdir -p /opt/crucible/lib/crucible \
  && cp build/qwen4/lib/libcrucible_qwen4.so /opt/crucible/lib/crucible/libcrucible_qwen4.so \

@@ -41,6 +41,19 @@ def engine_release(repo):
     try:
         if _sha256(engine) != record["engine_sha256"]:
             return None
+        for sha_key, rel_path in (
+            ("qwen4_sha256", "build/engine/crucible-qwen4"),
+            ("server_sha256", "build/crucible"),
+            ("flashnext_plugin_sha256", "build/lib/libcrucible_flashnext.so"),
+            ("qwen4_plugin_sha256", "build/lib/libcrucible_qwen4.so"),
+        ):
+            want = record.get(sha_key)
+            if want is not None:
+                if not (isinstance(want, str) and HEX64.fullmatch(want)):
+                    return None
+                target = repo / rel_path
+                if target.is_symlink() or not target.is_file() or _sha256(target) != want:
+                    return None
     except OSError:
         return None
     return record
