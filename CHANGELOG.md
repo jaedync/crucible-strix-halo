@@ -3,6 +3,25 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.12 (2026-12-06)
+
+Release v0.42.12 fixes a slot lease mismatch in `server/batch_backend.py` when `--short-streams` is enabled.
+Engine device code is unchanged against v0.42.11 (`SAME ISA`).
+
+### Short-streams slot lease fix
+
+- Fixed kept-slot admission in `server/batch_backend.py` (`_slot_for` and `_admit_successor`) to match the
+  smallest-fitting-free-slot rule of `BatchSession::FreeSlot` across both free slots and closed kept slots.
+- Previously, a kept slot was already closed in the engine. When a continuation or regular turn opened on a larger
+  slot class while a smaller closed kept slot fit the request, the engine leased the smaller slot and caused a
+  fatal `ProtocolError` lease mismatch.
+- `_slot_for` now waits when a smaller kept slot fits the request, and `_admit_successor` admits smaller kept
+  classes first and swaps kept slot classes when `FreeSlot` selects another kept class, keeping the tracked slot
+  multiset equal to `expected_contexts`.
+- Added unit and randomized oracle tests in `server/tests/test_batch_backend.py` (`ShortStreamsKeptLeaseTest`).
+- GPU ISA against v0.42.11: both `crucible` (`850 -> 850`, `0` changed) and `crucible-qwen4` (`1022 -> 1022`, `0`
+  changed) are `SAME ISA` with zero `RPATH`/`RUNPATH` and zero private build paths.
+
 ## v0.42.11 (2026-12-06)
 
 Release v0.42.11 raises the shared non-strict tool schema node and work budgets so large MCP and agent tool sets

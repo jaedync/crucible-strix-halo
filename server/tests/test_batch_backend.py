@@ -440,3 +440,165 @@ class InterleaveBackendTest(unittest.TestCase):
             backend.active = {1: LiveRequest(Job(dict(ids=[1] * 40, max_tokens=2, spec=0)), ready=False),
                               2: LiveRequest(job, ready=True)}
             self.assertEqual(backend._interleave_decoders(1, 40), expected)
+
+
+class ShortStreamsKeptLeaseTest(unittest.TestCase):
+    """Kept continuation leases must match the engine's smallest-fitting-free-slot rule across mixed slot classes."""
+
+    def start(self, contexts="128,16,16", streams=3, short_streams=2, short_ctx=16):
+        popen = subprocess.Popen
+        env = {"FAKE_SLOT_CONTEXTS": contexts, "FAKE_CHECKPOINTS": "1", "FAKE_DELAY": ".002"}
+        with patch.dict(os.environ, env), patch(
+            "server.backend.subprocess.Popen",
+            side_effect=lambda *args, **kwargs: popen([sys.executable, str(FAKE)], **kwargs),
+        ):
+            backend = BatchedEngineBackend(
+                "unused", "unused", context=128, streams=streams, output_timeout=5,
+                short_streams=short_streams, short_ctx=short_ctx,
+            )
+        self.addCleanup(backend.close)
+        return backend
+
+    def test_full_slot_continuation_fitting_free_short_slot_uses_engine_class(self):
+        backend = self.start()
+        req = lambda n: validate_request(dict(prompt="x", max_tokens=n, spec=0), "completion", "crucible")
+        first = backend.submit([1, 2, 3, 4], req(40))
+        self.assertEqual(first.events.get(timeout=5)["event"], "token")
+        cont = backend.continue_job(first, [1, 2, 3, 4, 5, 6], req(4))
+        events = []
+        while not events or events[-1]["event"] not in ("done", "error"):
+            events.append(cont.events.get(timeout=5))
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertEqual(events[-1]["slot_context"], 16)
+        self.assertIsNone(backend.fatal)
+
+    def test_regular_short_job_does_not_steal_kept_short_slot_while_full_slot_free(self):
+        from collections import deque
+        from server.backend import Job
+        backend = object.__new__(BatchedEngineBackend)
+        backend.free_contexts = [128]
+        first_short = Job(dict(ids=[1, 2], max_tokens=4, spec=0))
+        follow_short = Job(dict(ids=[1, 2, 3], max_tokens=4, spec=0), after=first_short)
+        first_short.successor = follow_short
+        backend.kept = {id(first_short): (first_short, 16, time.monotonic())}
+        regular_short = Job(dict(ids=[1, 2], max_tokens=4, spec=0))
+        self.assertIsNone(backend._slot_for(regular_short.payload))
+        regular_long = Job(dict(ids=[1] * 20, max_tokens=4, spec=0))
+        self.assertEqual(backend._slot_for(regular_long.payload), 128)
+        backend.waiting = deque([regular_short])
+        backend.jobs = queue.Queue()
+        backend.active = {}
+        backend.state_disk = False
+        backend.compile_waits = None
+        self.assertFalse(backend._admit())
+
+    def test_kept_full_successor_stealing_smaller_kept_slot_preserves_multiset(self):
+        import threading
+        from collections import deque
+        from server.backend import Job
+        backend = object.__new__(BatchedEngineBackend)
+        backend.free_contexts = []
+        first_full = Job(dict(ids=[1] * 20, max_tokens=30, spec=0))
+        follow_full = Job(dict(ids=[1, 2, 3], max_tokens=4, spec=0), after=first_full)
+        first_full.successor = follow_full
+        first_short = Job(dict(ids=[1, 2], max_tokens=4, spec=0))
+        follow_short = Job(dict(ids=[1, 2, 3], max_tokens=4, spec=0), after=first_short)
+        first_short.successor = follow_short
+        now = time.monotonic()
+        backend.kept = {
+            id(first_full): (first_full, 128, now),
+            id(first_short): (first_short, 16, now),
+        }
+        backend.waiting = deque([follow_full])
+        backend.admission_lock = threading.Lock()
+        backend.pending_tokens = len(follow_full.payload["ids"])
+        opened = []
+        def fake_open(job, slot_context):
+            backend.free_contexts.remove(slot_context)
+            opened.append((job, slot_context))
+            return True
+        backend._open = fake_open
+        self.assertTrue(backend._admit_successor())
+        self.assertEqual(opened, [(follow_full, 16)])
+        self.assertEqual(backend.free_contexts, [])
+        self.assertEqual([ctx for _, ctx, _ in backend.kept.values()], [128])
+
+    def test_randomized_kept_and_admit_matches_engine_free_slot_oracle(self):
+        import random, threading
+        from collections import deque
+        from server.backend import Job
+        from server.batch_backend import LiveRequest
+        rng = random.Random(20261206)
+        expected = [128, 64, 16, 16]
+        for trial in range(40):
+            backend = object.__new__(BatchedEngineBackend)
+            backend.expected_contexts = list(expected)
+            backend.free_contexts = list(expected)
+            backend.kept = {}
+            backend.active = {}
+            backend.waiting = deque()
+            backend.jobs = queue.Queue()
+            backend.admission_lock = threading.Lock()
+            backend.pending_tokens = 0
+            backend.state_disk = False
+            backend.compile_waits = None
+            backend.next_id = 1
+            engine_free = list(expected)
+            engine_active = {}
+
+            def engine_open(job, slot_context):
+                need = len(job.payload["ids"]) + job.payload["max_tokens"] - 1
+                fit = [c for c in engine_free if c >= need]
+                self.assertTrue(fit, f"trial {trial}: engine has no fitting slot for need={need}")
+                chosen = min(fit)
+                self.assertEqual(slot_context, chosen, f"trial {trial}: lease mismatch {slot_context} != {chosen}")
+                engine_free.remove(chosen)
+                backend.free_contexts.remove(slot_context)
+                rid = backend.next_id
+                backend.next_id += 1
+                engine_active[rid] = chosen
+                backend.active[rid] = LiveRequest(job, admitted_at=time.monotonic(), slot_context=slot_context)
+                return True
+
+            backend._open = engine_open
+            pending_continuations = []
+
+            for _ in range(30):
+                op = rng.choice(("submit", "admit", "cancel_continue", "queue_cont", "release"))
+                if op == "submit" and len(backend.waiting) < 6:
+                    n_ids = rng.choice((4, 8, 20, 50, 80))
+                    max_t = rng.choice((4, 8, 20, 40))
+                    job = Job(dict(ids=[1] * n_ids, max_tokens=max_t, spec=0))
+                    backend.waiting.append(job)
+                    backend.pending_tokens += n_ids
+                elif op == "cancel_continue" and backend.active:
+                    rid = rng.choice(list(backend.active))
+                    entry = backend.active.pop(rid)
+                    engine_free.append(engine_active.pop(rid))
+                    n_ids = rng.choice((4, 6, 10, 20, 50))
+                    max_t = rng.choice((2, 4, 8, 20))
+                    follow = Job(dict(ids=[1] * n_ids, max_tokens=max_t, spec=0), after=entry.job)
+                    entry.job.successor = follow
+                    backend.kept[id(entry.job)] = (entry.job, entry.slot_context, time.monotonic())
+                    pending_continuations.append(follow)
+                elif op == "queue_cont" and pending_continuations:
+                    follow = pending_continuations.pop(0)
+                    backend.waiting.append(follow)
+                    backend.pending_tokens += len(follow.payload["ids"])
+                elif op == "release" and backend.active:
+                    rid = rng.choice(list(backend.active))
+                    entry = backend.active.pop(rid)
+                    engine_free.append(engine_active.pop(rid))
+                    backend.free_contexts.append(entry.slot_context)
+                else:
+                    backend._admit()
+                all_tracked = (
+                    list(backend.free_contexts)
+                    + [ctx for _, ctx, _ in backend.kept.values()]
+                    + [e.slot_context for e in backend.active.values()]
+                )
+                self.assertEqual(sorted(all_tracked), sorted(expected))
+                self.assertEqual(
+                    sorted(list(backend.free_contexts) + [ctx for _, ctx, _ in backend.kept.values()]),
+                    sorted(engine_free),
+                )
