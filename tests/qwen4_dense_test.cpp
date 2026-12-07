@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "../engine/layers/cache_storage.h"
 #include "../engine/layers/qwen4_dense_ops.h"
 #include "../engine/model/flashnext/qwen4_dense.h"
 
@@ -566,12 +567,47 @@ void TestQsaIdx16GdnGateAndDenseSwiGluMath() {
   }
 }
 
+void TestQsaPoolDimOffsets() {
+  // Verify IdxDim=128 matches legacy offsets for every (b, d) and IdxDim=256 is a bijection
+  // across 2 tiles (64 blocks x 256 dims = 16384 elements) for both FP32 and BF16 pool layouts.
+  for (int b = 0; b < 64; ++b) {
+    for (int d = 0; d < 128; ++d) {
+      assert((QsaPoolOffsetDimOf<false, 128>(b, d) == QsaPoolOffsetOf<false>(b, d)));
+      assert((QsaPoolOffsetDimOf<true, 128>(b, d) == QsaPoolOffsetOf<true>(b, d)));
+      assert((QsaRawOffsetDim<128>(0, b, d) == QsaRawOffset(0, b, d)));
+      assert((QsaRawOffsetDim<128>(16, b, d) == QsaRawOffset(16, b, d)));
+      if ((d & 1) == 0) {
+        assert((QsaPoolWordOffsetDimOf<false, 128>(b, d) == QsaPoolWordOffsetOf<false>(b, d)));
+        assert((QsaPoolWordOffsetDimOf<true, 128>(b, d) == QsaPoolWordOffsetOf<true>(b, d)));
+      }
+    }
+  }
+  const size_t total256 = QsaPoolElemsDim<256>(256);
+  assert(total256 == 2 * 32 * 256);
+  std::vector<uint8_t> seen_f32(total256, 0), seen_bf16(total256, 0);
+  for (int b = 0; b < 64; ++b) {
+    for (int d = 0; d < 256; ++d) {
+      const size_t o_f32 = QsaPoolOffsetDimOf<false, 256>(b, d);
+      const size_t o_bf16 = QsaPoolOffsetDimOf<true, 256>(b, d);
+      assert(o_f32 < total256 && seen_f32[o_f32] == 0);
+      assert(o_bf16 < total256 && seen_bf16[o_bf16] == 0);
+      seen_f32[o_f32] = 1;
+      seen_bf16[o_bf16] = 1;
+      if ((d & 1) == 0) {
+        assert((QsaPoolWordOffsetDimOf<true, 256>(b, d) * 2 == o_bf16));
+        assert((QsaPoolOffsetDimOf<true, 256>(b, d + 1) == o_bf16 + 1));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   TestDefaultsAndConfigParsing();
   TestDecoupledPerTensorValidationAndFailClosed();
   TestQsaIdx16GdnGateAndDenseSwiGluMath();
+  TestQsaPoolDimOffsets();
   std::printf("qwen4_dense_test: ALL PASS\n");
   return 0;
 }

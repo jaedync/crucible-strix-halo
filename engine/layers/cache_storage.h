@@ -21,6 +21,10 @@ static_assert(kQsaRawSlots >= kMaxRows + 3, "increase the raw ring before increa
 CACHE_STORAGE_HD constexpr size_t QsaRawOffset(int slots, int position, int dimension) {
   return size_t(slots ? position % slots : position) * kQsaRawDim + dimension;
 }
+template <int IdxDim>
+CACHE_STORAGE_HD constexpr size_t QsaRawOffsetDim(int slots, int position, int dimension) {
+  return size_t(slots ? position % slots : position) * size_t(IdxDim) + dimension;
+}
 CACHE_STORAGE_HD constexpr bool QsaRawUsesChunk(int slots, int rows) {
   return slots != 0 && rows > kQsaRawDecodeRows;
 }
@@ -66,6 +70,37 @@ constexpr size_t QsaPoolElems(int ctx) { return (size_t)((ctx+127)/128)*4096; }
 template <bool Bf16> constexpr size_t QsaPoolBytesOf(int ctx) { return QsaPoolElems(ctx) * (Bf16 ? 2 : 4); }
 constexpr size_t QsaPoolBytes(int ctx) { return QsaPoolElems(ctx) * sizeof(QsaPoolElem); }
 static_assert(QsaPoolBytes(128) == QsaPoolBytesOf<kQsaPoolBf16>(128) && kQsaPoolTileBytes == QsaPoolBytes(128));
+// Parameterized QSA indexer pool offsets for arbitrary IdxDim (e.g. 128 or 256 for Qwen4-27B dense).
+// Reduces identically to QsaPoolOffsetOf / QsaPoolWordOffsetOf at IdxDim == 128.
+template <bool Bf16, int IdxDim>
+CACHE_STORAGE_HD constexpr size_t QsaPoolOffsetDimOf(int b, int d) {
+  static_assert(IdxDim > 0 && IdxDim % 2 == 0);
+  if constexpr (Bf16) return size_t(b / 32) * (size_t(32) * IdxDim) + size_t(d / 2) * 64 + (b % 32) * 2 + (d % 2);
+  else return size_t(b / 32) * (size_t(32) * IdxDim) + size_t(d) * 32 + (b % 32);
+}
+template <bool Bf16, int IdxDim>
+CACHE_STORAGE_HD constexpr size_t QsaPoolWordOffsetDimOf(int b, int d) {
+  static_assert(IdxDim > 0 && IdxDim % 2 == 0);
+  if constexpr (Bf16) return size_t(b / 32) * (size_t(16) * IdxDim) + size_t(d / 2) * 32 + (b % 32);
+  else return QsaPoolOffsetDimOf<false, IdxDim>(b, d);
+}
+template <int IdxDim>
+CACHE_STORAGE_HD constexpr size_t QsaPoolOffsetDim(int b, int d) {
+  return QsaPoolOffsetDimOf<kQsaPoolBf16, IdxDim>(b, d);
+}
+template <int IdxDim>
+CACHE_STORAGE_HD constexpr size_t QsaPoolWordOffsetDim(int b, int d) {
+  return QsaPoolWordOffsetDimOf<kQsaPoolBf16, IdxDim>(b, d);
+}
+template <int IdxDim>
+CACHE_STORAGE_HD constexpr size_t QsaPoolElemsDim(int ctx) {
+  return size_t((ctx + 127) / 128) * (size_t(32) * IdxDim);
+}
+static_assert(QsaPoolOffsetDimOf<false, 128>(37, 91) == QsaPoolOffsetOf<false>(37, 91));
+static_assert(QsaPoolOffsetDimOf<true, 128>(37, 91) == QsaPoolOffsetOf<true>(37, 91));
+static_assert(QsaPoolWordOffsetDimOf<false, 128>(37, 90) == QsaPoolWordOffsetOf<false>(37, 90));
+static_assert(QsaPoolWordOffsetDimOf<true, 128>(37, 90) == QsaPoolWordOffsetOf<true>(37, 90));
+static_assert(QsaPoolElemsDim<128>(256) == QsaPoolElems(256));
 #undef CACHE_STORAGE_HD
 
 inline bool CompactStateFlag(const char* value) {

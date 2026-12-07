@@ -319,11 +319,20 @@ __device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, kMaxRows>
 // the names and the code of the default GdnKernel instances (kMaxRows pending rows) those of trunk.
 struct GdnSpanArgs { GdnArgs a; };
 struct GdnSpanPackedArgs { PackedStateArgs<GdnArgs, kMaxRows> p; };
+// Wrapper arg types for SiLU output gate (Qwen4-27B dense when output_gate_type is "silu").
+// Separate wrapper types keep GdnKernel's default symbols and ISA unchanged for Flash-Next and Qwen4-35B-A3B.
+struct GdnSiluArgs { GdnArgs a; };
+struct GdnSiluPackedArgs { PackedStateArgs<GdnArgs, kMaxRows> p; };
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSpanArgs a, unsigned) { return a.a; }
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSpanPackedArgs a, unsigned row) { return a.p.rows[row]; }
+__device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluArgs a, unsigned) { return a.a; }
+__device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluPackedArgs a, unsigned row) { return a.p.rows[row]; }
 template <class Args> inline constexpr int kGdnPendRows = kMaxRows;
 template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = kPackedRows;
 template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = kPackedRows;
+template <class Args> inline constexpr bool kGdnSiluGate = false;
+template <> inline constexpr bool kGdnSiluGate<GdnSiluArgs> = true;
+template <> inline constexpr bool kGdnSiluGate<GdnSiluPackedArgs> = true;
 
 template <int CACHE = 0, bool STREAM_STORE = false, class Args = GdnArgs, class StateT = float>
 __global__ void __launch_bounds__(256) GdnKernel(Args args) {
@@ -504,7 +513,12 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
     const float yy = BlockSum<256>(hf ? 0.f : y * y, red);
     if (hf == 0) {
       const float yn = y * rsqrtf(yy / 128.f + kEps) * g;
-      const float o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      float o;
+      if constexpr (kGdnSiluGate<Args>) {
+        o = yn * Silu(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      } else {
+        o = yn * Sigmoid(a.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
+      }
 #ifdef QWEN4_MODEL_TARGET
       if (!a.suh_out) {
         a.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
@@ -586,6 +600,14 @@ __device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int e) { return B
 __device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) {
   pool[QsaPoolOffset(b, d)].bits = FloatToBf16Rne(x);
 }
+template <int IdxDim>
+__device__ __forceinline__ QsaPoolWord QsaPoolLoadWordDim(const QsaPoolElem* pool, int b, int d) {
+  return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffsetDim<IdxDim>(b, d)];
+}
+template <int IdxDim>
+__device__ __forceinline__ void QsaPoolStoreDim(QsaPoolElem* pool, int b, int d, float x) {
+  pool[QsaPoolOffsetDim<IdxDim>(b, d)].bits = FloatToBf16Rne(x);
+}
 #else
 __device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
   return pool[QsaPoolOffset(b, d)];
@@ -593,6 +615,14 @@ __device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, 
 __device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return __uint_as_float(bits); }
 __device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int) { return w; }
 __device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) { pool[QsaPoolOffset(b, d)] = x; }
+template <int IdxDim>
+__device__ __forceinline__ QsaPoolWord QsaPoolLoadWordDim(const QsaPoolElem* pool, int b, int d) {
+  return pool[QsaPoolOffsetDim<IdxDim>(b, d)];
+}
+template <int IdxDim>
+__device__ __forceinline__ void QsaPoolStoreDim(QsaPoolElem* pool, int b, int d, float x) {
+  pool[QsaPoolOffsetDim<IdxDim>(b, d)] = x;
+}
 #endif
 
 struct QsaArgs {
