@@ -1,0 +1,56 @@
+# Explicit allowlist for structural hygiene checks in tools/ci/hygiene_scan.py.
+# Every entry requires a concrete reason and tight path + line-regex scope.
+
+[[allow]]
+rule = "home-path"
+globs = ["tests/test_mtp_tune_launch.py"]
+line = 'taint\.redact\("cannot read /home/someone/private/data/x\.id'
+reason = "Synthetic placeholder path in a redaction unit test"
+
+[[allow]]
+rule = "home-path"
+globs = ["tests/batched_serve_settings_test.cpp", "server/tests/test_state_disk.py"]
+line = '/home/(?:u|SECRET)(?:"|/)'
+reason = "Synthetic placeholder home path in state-disk unit tests"
+
+[[allow]]
+rule = "home-path"
+globs = ["tests/test_install_command_text.py"]
+line = '"/home/u/'
+reason = "Generic placeholder home path in install path quoting tests"
+
+[[allow]]
+rule = "mdns-name"
+globs = ["tools/devsplit_ir.py"]
+line = 'self\.local\b'
+reason = "Python attribute holding symbols with local linkage, not an mDNS hostname"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["server/api_key.py", "tools/crucible_cli/keyfile.py"]
+line = '10\.0\.0\.0/8.*172\.16\.0\.0/12.*192\.168\.0\.0/16'
+reason = "RFC 1918 CIDR definitions for the server private-network API key policy"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["server/api_key.py", "docs/REMOTE_ACCESS.md"]
+line = '192\.168\.1\.2\b'
+reason = "Generic RFC 1918 documentation example address for LAN bind help"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["server/tests/test_docker_hosts.py"]
+line = '192\.168\.1\.20(?::8790)?\b'
+reason = "Generic RFC 1918 test address in Host-header guard tests"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["tests/test_soft_api_key.py"]
+line = '^(?!.*(?<![\d.])(?!(?:10\.0\.0\.1|10\.255\.255\.254|172\.16\.0\.1|172\.31\.255\.254|192\.168\.1\.2)(?![\d.]))(?:10\.\d+|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d+\.\d+(?![\d.]))'
+reason = "Generic RFC 1918 boundary test vectors for private-network key checks"
+
+[[allow]]
+rule = "private-ipv4"
+globs = ["tests/test_stop_probe_key.py"]
+line = '10\.99\.99\.99\b'
+reason = "Generic RFC 1918 test address in stop-probe unit test"

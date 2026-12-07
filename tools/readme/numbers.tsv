@@ -1,0 +1,110 @@
+# Every number of the new README and of its charts, with its source: a public line (tag:file:line) or a measurement unit (unit:file, unit:commit:file).
+# kind: measured (a table or label value), chart point (drawn, no text), fact, name, version, date. needle: the text that the line holds, when it is not the token.
+# Check: python3 tools/readme/check_numbers.py templates/README.md tools/readme/numbers.tsv templates/docs/results.tsv PUBLIC_TREE --tree v0.38.1=TREE_0381 --evidence <unit status file or report>...
+token	kind	where	meaning	source	needle	release	date
+Qwen3.8-Flash-Next	name	README text	the model	v0.37.0:README.md:3			
+EXL3	name	README text	the quantization format	v0.37.0:README.md:3			
+395	name	README text	Ryzen AI Max+ 395	v0.37.0:README.md:5			
+128	fact	README text	GB of memory of the machine	v0.37.0:README.md:6	128 GB		
+4	fact	README text	sessions of the default configuration	v0.37.0:CHANGELOG.md:22	4 of 262,144	v0.37.0	
+262,144	fact	README text	tokens of one session, default configuration	v0.37.0:CHANGELOG.md:22		v0.37.0	
+4.05	name	README text	the 4.05 bpw pack	v0.37.0:README.md:21			
+32K	fact	README text	prompt length of the 32K rows	v0.37.0:README.md:26			
+250K	fact	README text	longest prompt of the runs by context length	v0.37.0:docs/RESULTS.md:91			
+3.05	name	README text	the 3.05 bpw pack	v0.37.0:README.md:35			
+25	fact	README text	MB of the release engine (about)	v0.37.0:docs/QUICKSTART.md:32	about 25 MB		
+sha256	name	README text	the check of the release engine	v0.37.0:docs/QUICKSTART.md:32			
+16	fact	README text	minutes of a source build (about)	v0.37.0:docs/QUICKSTART.md:236	about 16 minutes		
+7.2.4	fact	README text	the other tested ROCm	v0.37.0:CHANGELOG.md:48		v0.37.0	
+10.1	fact	README text	the recommended (current) ROCm	v0.37.0:CHANGELOG.md:48		v0.37.0	
+107	fact	README text	GB of the model download, 4.05 pack (about)	v0.37.0:docs/QUICKSTART.md:265	about 107 GB		
+8060S	name	README text	Radeon 8060S	v0.37.0:README.md:6			
+gfx1151	name	README text	the GPU architecture	v0.37.0:README.md:6			
+3.12	fact	README text	lowest Python version	v0.37.0:docs/QUICKSTART.md:205			
+110	fact	README text	GB of disk for the 4.05 pack (about)	v0.37.0:docs/QUICKSTART.md:16	About 110 GB		
+200	fact	README text	GiB, largest conversation cache on the disk	v0.37.0:docs/QUICKSTART.md:16	200 GiB		
+1	fact	README text	long sessions in the configuration long	v0.37.0:CHANGELOG.md:23	1 of 524,288	v0.37.0	
+2	fact	README text	sessions: 2 of 262,144 in long, 2 of 524,288 in two-long; runs in a median	v0.37.0:CHANGELOG.md:23	2 of 262,144	v0.37.0	
+4.05bpw_h6_ng6	name	README text	pack revision	v0.37.0:docs/QUICKSTART.md:260			
+3.05bpw_h5_ng5	name	README text	pack revision	v0.37.0:README.md:195			
+524,288	fact	README text	tokens of one long session	v0.37.0:CHANGELOG.md:23		v0.37.0	
+28	fact	README text	GB of GPU memory for the session state, each configuration (about)	v0.37.0:CHANGELOG.md:18	about 28 GB	v0.37.0	
+250,000	fact	README text	tokens of the shorter long-context prompt	v0.37.0:README.md:112		v0.37.0	2026-11-11
+490,000	fact	README text	tokens of the longer long-context prompt	v0.37.0:README.md:112		v0.37.0	2026-11-11
+1,585	measured	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, default configuration, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.22.0	2026-10-27..2026-10-28
+v0.22.0	version	README text	oldest release of the ladder	v0.37.0:README.md:23			
+1,831	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.34.0	2026-11-07
+1,656	measured	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, default configuration, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.22.0	2026-11-01..2026-11-02
+1,877	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.34.0	2026-11-07
+130K	fact	README text	prompt length of the 130K rows	v0.37.0:README.md:27			
+C++20	name	README text	the language of the engine	v0.37.0:README.md:6			
+8	fact	README text	largest number of sessions on one engine	v0.37.0:README.md:231	up to 8 sessions		
+127.0.0.1	fact	README text	the default listen address	v0.37.0:README.md:210	127.0.0.1:8790		
+24	fact	README text	hours between two release checks	v0.37.0:README.md:252	24 hours		
+Apache-2.0	name	README text	the engine license	v0.37.0:README.md:272			
+1.0	name	README text	Qwen Community License 1.0	v0.37.0:README.md:273	License 1.0		
+1,851	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.33.0	2026-11-03
+1,841	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.32.0	2026-11-03
+1,763	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.31.0	2026-11-01
+1,741	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.30.0	2026-10-31
+1,613	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:26		v0.26.0	2026-10-27..2026-10-28
+1,870	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.33.0	2026-11-03
+1,867	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.32.0	2026-11-03
+1,858	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.31.0	2026-11-01..2026-11-02
+1,843	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.30.0	2026-11-01..2026-11-02
+1,628	chart point	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, tok/s, 2 runs, balanced	v0.37.0:README.md:40		v0.26.0	2026-11-01..2026-11-02
+Nov 22, 2026	date	README text	date of the v0.38.1 first table run	v0.38.1:README.md:105	measured Nov 22, 2026	v0.38.1	2026-11-22
+Nov 22, 2026	date	README text	date of the v0.38.1 runs by context length and of the long run	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+Oct 27 to Nov 22, 2026	date	README text	first day of the ladder runs in the release chart	v0.37.0:README.md:18	Oct 27 to 28, 2026		
+Oct 27 to Nov 22, 2026	date	README text	last day of the ladder runs in the release chart (v0.38.1 ladder)	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+v0.38.1	version	README text	this release (VERSION); release of the charts and tables	v0.38.1:README.md:29		v0.38.1	2026-11-22
+96	fact	README text	GB of memory of the smaller machine (3.05 pack only)	v0.38.1:README.md:48	96 GB		
+125	fact	README text	GB of disk for the 4.18 pack (about)	v0.38.1:README.md:54	125 GB for 4.18		
+4.18	name	README text	the 4.18 bpw pack	v0.38.1:README.md:54			
+4.18bpw_h6_ng8	name	README text	pack revision	v0.38.1:README.md:63			
+1,888	measured	chart prefill-by-context	Cold prefill by context length at 32K, 4.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,701	measured	chart prefill-by-context	Cold prefill by context length at 250K, 4.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,910	measured	chart prefill-by-context	Cold prefill by context length at 32K, 3.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,705	measured	chart prefill-by-context	Cold prefill by context length at 250K, 3.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+73.0	measured	chart decode-by-context	Decode by context length at 32K, 4.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+67.4	measured	chart decode-by-context	Decode by context length at 250K, 4.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+79.4	measured	chart decode-by-context	Decode by context length at 32K, 3.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+67.5	measured	chart decode-by-context	Decode by context length at 250K, 3.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,881	chart point	chart prefill-by-context	Cold prefill by context length at 64K, 4.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,845	chart point	chart prefill-by-context	Cold prefill by context length at 128K, 4.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,805	chart point	chart prefill-by-context	Cold prefill by context length at 192K, 4.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,895	chart point	chart prefill-by-context	Cold prefill by context length at 64K, 3.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,862	chart point	chart prefill-by-context	Cold prefill by context length at 128K, 3.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,823	chart point	chart prefill-by-context	Cold prefill by context length at 192K, 3.05 pack, default configuration, tok/s, 2 runs, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+70.6	chart point	chart decode-by-context	Decode by context length at 64K, 4.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+68.9	chart point	chart decode-by-context	Decode by context length at 128K, 4.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+67.1	chart point	chart decode-by-context	Decode by context length at 192K, 4.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+78.1	chart point	chart decode-by-context	Decode by context length at 64K, 3.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+73.6	chart point	chart decode-by-context	Decode by context length at 128K, 3.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+73.3	chart point	chart decode-by-context	Decode by context length at 192K, 3.05 pack, default configuration, tok/s, median of the valid requests, balanced	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,883	measured	chart prefill-by-release	Cold 32K prompt: prefill, 4.05 pack, default configuration, tok/s, 2 runs, balanced (ladder t381)	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+1,903	measured	chart prefill-by-release	Cold 32K prompt: prefill, 3.05 pack, default configuration, tok/s, 2 runs, balanced (ladder t381)	chart-0380:unit-out/sum/g381.json		v0.38.1	2026-11-22
+148.0	measured	table Configurations	Cold prompt: first token at 250K, 4.05 pack, long configuration, s, 1 runs, balanced	chart-0380:long/y381/cell/cells.json		v0.38.1	2026-11-22
+342.4	measured	table Configurations	Cold prompt: first token at 490K, 4.05 pack, long configuration, s, 1 runs, balanced	chart-0380:long/y381/cell/cells.json		v0.38.1	2026-11-22
+1,688.9	measured	table Configurations	Cold prompt: prefill at 250K, 4.05 pack, long configuration, tok/s, 1 runs, balanced	chart-0380:long/y381/cell/cells.json		v0.38.1	2026-11-22
+1,427.8	measured	table Configurations	Cold prompt: prefill at 490K, 4.05 pack, long configuration, tok/s, 1 runs, balanced	chart-0380:long/y381/cell/cells.json		v0.38.1	2026-11-22
+64.1	measured	table Configurations	Decode, code at 250K, 4.05 pack, long configuration, tok/s, 1 runs, balanced	chart-0380:long/y381/cell/cells.json		v0.38.1	2026-11-22
+63.4	measured	table Configurations	Decode, code at 490K, 4.05 pack, long configuration, tok/s, 1 runs, balanced	chart-0380:long/y381/cell/cells.json		v0.38.1	2026-11-22
+16.6	measured	table first table	Cold 32K prompt: first token, 4.05 pack, default configuration, s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:98		v0.38.1	2026-11-22
+16.5	measured	table first table	Cold 32K prompt: first token, 3.05 pack, default configuration, s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:98		v0.38.1	2026-11-22
+70.0	measured	table first table	Cold 130K prompt: first token, 4.05 pack, default configuration, s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:99		v0.38.1	2026-11-22
+69.4	measured	table first table	Cold 130K prompt: first token, 3.05 pack, default configuration, s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:99		v0.38.1	2026-11-22
+0.009	measured	table first table	Same 32K prompt again: first token, 4.05 and 3.05 pack, default configuration, s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:100		v0.38.1	2026-11-22
+72.8	measured	table first table	Decode at 32K, 1 session, code, 4.05 pack, default configuration, tok/s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:101		v0.38.1	2026-11-22
+79.1	measured	table first table	Decode at 32K, 1 session, code, 3.05 pack, default configuration, tok/s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:101		v0.38.1	2026-11-22
+58.8	measured	table first table	Decode at 32K, 1 session, prose, 4.05 pack, default configuration, tok/s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:102		v0.38.1	2026-11-22
+63.4	measured	table first table	Decode at 32K, 1 session, prose, 3.05 pack, default configuration, tok/s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:102		v0.38.1	2026-11-22
+112.2	measured	table first table	Decode, 4 sessions, total, 4.05 pack, default configuration, tok/s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:103		v0.38.1	2026-11-22
+127.8	measured	table first table	Decode, 4 sessions, total, 3.05 pack, default configuration, tok/s, standing eval unit 11c6f12c, balanced	v0.38.1:README.md:103		v0.38.1	2026-11-22
+6	fact	README text	texts in the median of the first table	v0.38.1:README.md:105	6 texts	v0.38.1	2026-11-22
+3	fact	README text	runs a text, decode rows of the first table	v0.38.1:README.md:105	3 runs a text	v0.38.1	2026-11-22
+5	fact	README text	texts that gave a value, 4.05 pack, Decode, 4 sessions, total	v0.38.1:README.md:107	5 of 6 texts	v0.38.1	2026-11-22
+4-session	name	README text	the 4-session row of the first table	v0.38.1:README.md:110			
+all-4	name	README text	the all-4 window of the 4-session row	v0.38.1:README.md:110			
+17.4	measured	README text	4 sessions, one new 32K prompt: last first token, s	v0.38.1:README.md:110	after 17.4 s		
+79.5	measured	README text	4 sessions, one new 32K prompt: last first token before the change, s	v0.38.1:README.md:110	was 79.5 s		
