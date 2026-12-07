@@ -169,6 +169,43 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", r2.stderr)
         self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
 
+    def test_sha256_flag_validation_and_opt_out(self):
+        # Conflicting --expected-sha256 and --no-verify-sha256 must be rejected by argparse.
+        r_conflict = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", self.payload_sha, "--no-verify-sha256"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_conflict.returncode, 2)
+        self.assertIn("not allowed with argument", r_conflict.stderr)
+
+        # Malformed --expected-sha256 must fail fast without writing any file.
+        r_bad = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", "not-a-sha"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("64 hex characters", r_bad.stderr)
+        self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
+
+        # Uppercase + surrounding whitespace is accepted.
+        r_upper = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--expected-sha256", f"  {self.payload_sha.upper()}\n"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_upper.returncode, 0, r_upper.stdout + r_upper.stderr)
+        self.assertTrue((self.dst / "mtp_fc_hidden_bf16.safetensors").is_file())
+
+        # Explicit --no-verify-sha256 opt-out succeeds with --force.
+        r_skip = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src),
+             "--no-verify-sha256", "--force"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
+
     def test_refuses_wrong_dtype_or_shape(self):
         bad_src = self.t / "bad-src"
         bad_src.mkdir()
