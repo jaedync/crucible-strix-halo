@@ -17,12 +17,12 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
   the prompt size that Chat Completions prefills for the same conversation. It does no generation. The field
   mapping (system, text, thinking, `tool_use`, `tool_result`, tools, `tool_choice`, thinking and effort) is in
-  `server/README.md`. It never applies the thinking skip, so its count can differ from what a served request
+  `docs/SERVER.md`. It never applies the thinking skip, so its count can differ from what a served request
   prefills.
   Generation with an Anthropic body uses `POST /v1/messages` (see "Anthropic Messages API").
 
 - Tokenize and template: `POST /tokenize` (also `/v1/tokenize`) and `POST /apply-template` use the OpenAI-compatible
-  shapes. They return the prompt IDs or the prompt text of a request and do no generation. See `server/README.md`.
+  shapes. They return the prompt IDs or the prompt text of a request and do no generation. See `docs/SERVER.md`.
 
 - Readiness: `GET /health` returns `{"status":"ok","sessions":N,"context":C}` when the engine is ready (the real slot
   count and `--ctx`), and HTTP 503 after it stops.
@@ -30,9 +30,9 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 The server needs no key on loopback or a private LAN address. An unkeyed LAN start prints a warning.
 Use `./crucible setup --api-key` to require a key, or `--no-api-key` to stop using it on a private address.
 With `--api-key-file` it needs the key on every route but `/health`:
-set the key as the API key of the client (see `server/README.md`, API key).
+set the key as the API key of the client (see `docs/SERVER.md`, API key).
 Keep it on loopback or behind a reverse proxy (see `docs/REMOTE_ACCESS.md`). Do not expose it to an untrusted network.
-See `server/README.md` for server startup.
+See `docs/SERVER.md` for server startup.
 
 If the agent runs on another machine, use a foreground SSH tunnel:
 
@@ -97,7 +97,7 @@ The field is always on. A client that does not know it ignores it.
 ## Token limits and stop sequences
 
 Use `max_tokens` or `max_completion_tokens`, but not both.
-A request that sends neither field takes the server default (see `server/README.md`, "Server defaults").
+A request that sends neither field takes the server default (see `docs/SERVER.md`, "Server defaults").
 Send one when you need a specific limit.
 The prompt and requested output must fit the server context.
 The finish reason is `stop`, `length`, or `tool_calls`.
@@ -123,7 +123,7 @@ The launcher `./crucible` passes `--max-body-mib 16`, so its limit is 16 MiB.
 A request body above the limit returns HTTP 413.
 A client address above `--max-requests-per-client` returns HTTP 429. This limit is off by default.
 A full or failed engine queue returns HTTP 503.
-Invalid generated function calls come back as content with `usage.tool_call_fallback` (see server/README.md, "Tool calls").
+Invalid generated function calls come back as content with `usage.tool_call_fallback` (see docs/SERVER.md, "Tool calls").
 Multiple output choices are not supported.
 A JSON Schema keyword that the grammar cannot enforce returns HTTP 400 `constraint_keyword` with its JSON pointer.
 The grammar is stricter than JSON Schema in six named cases.
@@ -157,7 +157,7 @@ The thinking fields are `enable_thinking`, `chat_template_kwargs`, and `reasonin
 The thinking budget field is `max_thinking_tokens`.
 `thinking_budget_tokens`, `thinking_budget`, and `thinking_token_budget` are aliases.
 
-`server/README.md` "Supported request options" gives the accepted values and the thinking rules for these fields.
+`docs/SERVER.md` "Supported request options" gives the accepted values and the thinking rules for these fields.
 Its "Server defaults" subsection gives the flags that set a default.
 
 The server refuses every unknown request field outside the allow-list of "Lenient request fields" with HTTP 400.
@@ -169,7 +169,7 @@ It ignores only the allow-listed fields, which cannot change the tokens.
 Other fields that another OpenAI-compatible server accepts can fail here.
 The server applies `presence_penalty` and `frequency_penalty` (from `-2` to `2`) and `repetition_penalty`
 (from `0.01` to `2`). Null is the default value. A value outside the range returns HTTP 400.
-`server/README.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
+`docs/SERVER.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
 mask applies after them, so a penalty never lets a token through that the grammar refuses.
 `response_format` takes `text`, `json_object` and `json_schema` (chat completions only). `/v1/responses` and
 `/v1/messages` use their own fields for it (see "Structured output on the adapters").
@@ -244,7 +244,7 @@ The server can drop thinking from a chat request that asks for it, so do not ass
 present.
 It does that when thinking is on, no thinking budget is set, and the room left for thinking is small.
 Detect a drop with `usage.completion_tokens_details.reasoning_skipped_by`, which is `min_thinking_tokens`.
-`server/README.md`, `--min-thinking-tokens`, gives the threshold, the exact rule, and the ways to turn it off.
+`docs/SERVER.md`, `--min-thinking-tokens`, gives the threshold, the exact rule, and the ways to turn it off.
 
 ## OpenAI Responses API
 
@@ -355,7 +355,7 @@ the engine constraint and the prompt are equal (`server/tests/test_structured_fo
 `POST /v1/messages` takes an Anthropic Messages body. The server maps it to a chat request, so the prompt, the
 sampling and the tokens are the same as for the equal `/v1/chat/completions` request. A CPU test checks that the
 prompt bytes and the engine request are equal. The message, tool and thinking mapping is the table of
-`server/README.md`, "Token count". A query string such as `?beta=true` is accepted.
+`docs/SERVER.md`, "Token count". A query string such as `?beta=true` is accepted.
 
 - Base URL: `http://127.0.0.1:8790` (the SDK adds `/v1/messages`).
 - API key: any dummy value. With `--api-key-file`, send the key as `x-api-key` or as a bearer token.

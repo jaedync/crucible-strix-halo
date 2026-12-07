@@ -30,9 +30,14 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
 
-.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-rust test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
+.PHONY: FORCE update rollback qwen4-engine crucible isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-rust test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
 all: engine
 engine: build/engine/crucible
+crucible: build/crucible
+build/crucible: rust/Cargo.toml rust/Cargo.lock
+	@mkdir -p $(@D)
+	CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
+	cp rust/target/release/crucible $@
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
 benchmarks: $(filter build/bench/%,$(HIP_BINARIES) $(CPU_BINARIES))
 cpu-tests: $(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)
@@ -331,6 +336,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static AST import-graph selector for pure-Python PR diffs.
 
-Reads changed files against --base (or --changed FILE...), walks Python imports across server/, tests/, tools/,
+Reads changed files against --base (or --changed FILE...), walks Python imports across tests/, tools/,
 ref/, and bench/suite/, and prints the exact pytest test files reachable from the changed Python modules.
 Fails closed by printing FULL when any changed file is outside the Python graph, has no reachable tests,
 or cannot be parsed safely.

@@ -129,7 +129,7 @@ say "container stopped and removed"
 # ---- phase 5: the same chat on the native trunk binary ----
 chat_native() {                       # $1 = tree, $2 = engine binary, $3 = output file
   local tree=$1 engine=$2 out=$3 rc=0
-  ( cd "$tree" && exec "$PY" -m server "$PACK" --engine "$engine" --host 127.0.0.1 --port "$PPORT" --ctx 32768 ) \
+  ( cd "$tree" && exec "${tree}/build/crucible" serve "$PACK" --engine "$engine" --host 127.0.0.1 --port "$PPORT" --ctx 32768 ) \
     > "$OUT/native.log" 2>&1 &
   NPID=$!
 

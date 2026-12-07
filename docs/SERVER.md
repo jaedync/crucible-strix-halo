@@ -92,13 +92,13 @@ models:
     env:
       - PYTHONPATH=/path/to/crucible-strix-halo
     cmd: >
-      /path/to/venv/bin/python -m server /path/to/checkpoint
+      /path/to/crucible serve /path/to/checkpoint
       --engine /path/to/crucible-strix-halo/build/engine/crucible --port ${PORT}
 ```
 
 - llama-swap polls `checkEndpoint` (default `/health`) for HTTP 200. `GET /health` answers `{"status":"ok",...}` once the
   engine is ready. The server binds its port only after that. `checkEndpoint: /v1/models` works too.
-- llama-swap has no working-directory setting, so `python -m server` finds the `server` package through
+- llama-swap launches the unified `crucible serve` binary directly with no Python environment.
   `PYTHONPATH`. Use absolute paths in `cmd`.
 - The `Host` rule below applies to `/health` as it does to every other path.
 
@@ -107,7 +107,7 @@ To add a proxy name, set a strict list. The server refuses other `Host` values w
 
 ```bash
 export CRUCIBLE_ALLOWED_HOSTS='127.0.0.1,localhost,[::1],myserver'
-# or: python -m server ... --allowed-host 127.0.0.1 --allowed-host localhost --allowed-host myserver
+# or: crucible serve ... --allowed-host 127.0.0.1 --allowed-host localhost --allowed-host myserver
 ```
 
 - Each entry is `HOST` or `HOST:PORT`. A `HOST` with no port matches any port. The match ignores case, leading zeros
@@ -526,7 +526,7 @@ Qwen recommends sampling, not greedy decoding (the Crucible default for Flash-Ne
 A Qwen4 checkpoint uses its own card values by default (see above). Example for Flash-Next thinking mode, with all the context room for the output:
 
 ```bash
-python -m server "$CKPT" --engine build/engine/crucible --ctx 32768 \
+crucible serve "$CKPT" --ctx 32768 \
   --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --default-max-tokens max
 ```
 
@@ -721,8 +721,8 @@ Run these supplemental device tests only with exclusive GPU access.
 On a shared GPU, start each command through `tools/gpu-run` with a 300-second timeout.
 
 ```bash
-python -m server.tests.live_server_test "$CKPT"
-python -m server.tests.live_tools_test "$CKPT"
+# Run offline Rust server tests (including ASan/UBSan):
+bash rust/test_sanitized.sh
 ```
 
 These acceptance tests do not replace shared gate evidence.

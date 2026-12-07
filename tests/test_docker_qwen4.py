@@ -1,5 +1,6 @@
-"""The zero-Python Docker image builds the unified Rust crucible binary and per-family engine plugins
-(libcrucible_qwen4.so and libcrucible_flashnext.so) with CMake/Ninja, and ships no Python in its runtime stage."""
+"""The zero-Python Docker image builds the unified Rust crucible binary (with a Rust >= 1.88 toolchain
+and static image codecs) plus per-family engine plugins (libcrucible_qwen4.so and libcrucible_flashnext.so)
+with CMake/Ninja, and ships no Python in its runtime stage."""
 import re
 from pathlib import Path
 
@@ -8,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def runtime_stage(dockerfile):
     parts = re.split(r"^FROM\s+", dockerfile, flags=re.M)
-    assert len(parts) >= 3, "Dockerfile must use a multi-stage build"
+    assert len(parts) >= 4, "Dockerfile must separate engine-build, rust-build, and runtime stages"
     return parts[-1]
 
 
@@ -16,13 +17,16 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert re.search(r"apt-get install [^\n]*\bcmake\b", dockerfile)
     assert re.search(r"apt-get install [^\n]*\bninja-build\b", dockerfile)
-    assert re.search(r"apt-get install [^\n]*\bcargo\b", dockerfile)
+    assert re.search(r"ARG RUST_IMAGE=docker\.io/library/rust:1\.(?:8[89]|9\d|\d{3})", dockerfile)
+    assert "libjpeg62-turbo-dev" in dockerfile
+    assert "zlib1g-dev" in dockerfile
+    assert "libwebp-dev" in dockerfile
     assert "-DQWEN4_MODEL_TARGET=ON" in dockerfile
     assert "-DQWEN4_MODEL_TARGET=OFF" in dockerfile
     assert "crucible_plugin" in dockerfile
     assert "libcrucible_qwen4.so" in dockerfile
     assert "libcrucible_flashnext.so" in dockerfile
-    assert "cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible" in dockerfile
+    assert "CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible" in dockerfile
 
 
 def test_the_docker_runtime_stage_has_no_python():

@@ -223,7 +223,7 @@ and `. .venv/bin/activate` again.
 **Check:**
 
 ```sh
-python -m server --version    # expect: crucible 0.42.13 or newer
+build/crucible --version    # expect: crucible 0.42.13 or newer
 hf version
 ```
 
@@ -284,7 +284,7 @@ du -sh --apparent-size "$CKPT"    # expect: 100G
 mkdir -p ~/.cache/crucible/states
 CRUCIBLE_PLE_HOST=1 CRUCIBLE_COMPACT_STATE=1 CRUCIBLE_PLE_FETCH=1 \
 CRUCIBLE_DRAFT_HEAD=q2 CRUCIBLE_DRAFT_CHAIN=hc8,lead CRUCIBLE_PF_LAUNCH_ROWS=16384+128 \
-nohup python -m server "$CKPT" --engine build/engine/crucible \
+nohup build/crucible serve "$CKPT" --engine build/engine/crucible \
   --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 \
   --state-dir ~/.cache/crucible/states --state-disk-gib 200 \
@@ -294,7 +294,7 @@ nohup python -m server "$CKPT" --engine build/engine/crucible \
 
 The server is ready when `server.log` shows `Crucible is ready at http://127.0.0.1:8790`. The first start loads the
 weights and can take a few minutes. To stop the server, run `kill %1` in the same terminal. From another terminal, find its process ID with
-`pgrep -af 'python -m server'` and stop it with `kill`.
+`pgrep -af 'crucible serve'` and stop it with `kill`.
 
 What each part does:
 
@@ -305,7 +305,7 @@ What each part does:
 | `CRUCIBLE_DRAFT_HEAD=q2` `CRUCIBLE_DRAFT_CHAIN=hc8,lead` | Faster drafts. They change the drafts only; the verify pass checks every draft. |
 | `CRUCIBLE_PF_LAUNCH_ROWS=16384+128` | Prefill launches of 16,384 rows. This is the engine default; it is named here to match the speed table. |
 | `--streams 4 --ctx 262144` | 4 sessions at the same time, each up to 262,144 tokens. |
-| `--conversation-cache-mib 9700` | Memory for the states of earlier turns, so a later turn pays only for its new tokens. Without it (the default of `python -m server` is 0) every turn prefills the whole conversation again. |
+| `--conversation-cache-mib 9700` | Memory for the states of earlier turns, so a later turn pays only for its new tokens. With `--conversation-cache-mib 0`, every turn prefills the whole conversation again. |
 | `--state-dir ... --state-disk-gib 200` | States that leave the memory cache go to the SSD (at most 200 GiB), also at a stop. The folder can be on any disk and holds only the states (rules: docs/CONVERSATION_CACHE.md, "Where the state folder can be"). A guard limits the writes to 300 GiB per day. |
 | `--vision` | Accepts images in requests. |
 | `--clamp-max-tokens` | Lowers `max_tokens` to the room that is left instead of refusing the request. |

@@ -101,13 +101,15 @@ def die(signum, _frame):
 
 
 class Server:
-    """One `python -m server` in its own process group."""
+    """One `crucible serve` in its own process group."""
 
     def __init__(self, cfg, arm, binary, words, state_dir, log):
         self.cfg, self.arm, self.log = cfg, arm, log
         env = clean_env()
         env.update(w.split('=', 1) for w in shlex.split(words))
-        cmd = [cfg.python, '-m', 'server', str(cfg.ckpt), '--engine', str(binary), *shlex.split(cfg.layout),
+        crucible_bin = Path(cfg.tree) / 'build' / 'crucible'
+        cmd = [str(crucible_bin if crucible_bin.is_file() else 'crucible'), 'serve', str(cfg.ckpt),
+               '--engine', str(binary), *shlex.split(cfg.layout),
                '--port', str(cfg.port), '--state-dir', str(state_dir)]
         self.command = cmd
         self.handle = open(log, 'wb')
@@ -360,7 +362,7 @@ def plan(cfg):
                                       ('restore', cfg.cand_bin, '', 'on the state of cand: turn 2 from disk, turn 2 bypass, stop'),
                                       ('cross', cfg.ref_bin, '', 'only with one stamped epoch: ref binary on the state of cand, as restore')):
         out.append(f'arm {name}: env {words(extra)} | {binary} | {what}')
-    out.append(f'server: {cfg.python} -m server {cfg.ckpt} --engine BIN {cfg.layout} --port {cfg.port} --state-dir DIR')
+    out.append(f'server: {Path(cfg.tree) / "build" / "crucible"} serve {cfg.ckpt} --engine BIN {cfg.layout} --port {cfg.port} --state-dir DIR')
     return out
 
 

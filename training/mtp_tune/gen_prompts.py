@@ -27,7 +27,7 @@ def _load_template(ckpt):
     tmpl = env.from_string(src)
     class _Wrap:
         def render(self, messages, enable_thinking=False, tools=()):
-            return tmpl.render(messages=messages, tools=list(tools), add_generation_prompt=True, enable_thinking=enable_thinking)
+            return tmpl.render(messages=messages, tools=list(tools or ()), add_generation_prompt=True, enable_thinking=enable_thinking)
     return _Wrap()
 
 

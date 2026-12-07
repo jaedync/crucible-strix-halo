@@ -89,7 +89,11 @@ def server_command(s, python=None):
     flags = measured.SERVER_FLAGS
     memory = getattr(s, "memory", None)   # machine.Fit; None or the 128 GB class: the measured cache budget
     cache = memory.cache_mib if memory is not None else flags["--conversation-cache-mib"]
-    crucible_bin = getattr(s, "crucible_bin", None) or (Path(s.repo) / "build" / "crucible")
+    crucible_bin = getattr(s, "crucible_bin", None)
+    if crucible_bin is None:
+        built = Path(s.repo) / "build" / "crucible"
+        release = Path(s.repo) / "rust" / "target" / "release" / "crucible"
+        crucible_bin = built if built.exists() or not release.exists() else release
     argv = [str(crucible_bin), "serve", str(s.ckpt), "--engine", str(s.engine), "--host", s.bind,
             "--port", str(s.port), "--streams", str(s.streams), "--ctx", str(s.ctx), "--prefill", flags["--prefill"],
             "--conversation-cache-mib", cache, "--host-reserve-mib", flags["--host-reserve-mib"]]
