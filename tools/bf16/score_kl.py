@@ -43,8 +43,14 @@ def row_kl(p_row, q_ids, q_logp, floor=REST_FLOOR):
     Enforces MASS_TOLERANCE (rejecting unnormalized q_logp) and guarantees a finite non-negative KL.
     """
     q_ids = np.asarray(q_ids, np.int64)
-    p_logp = np.asarray(p_row[q_ids], np.float64)
     q_lp = np.asarray(q_logp, np.float64)
+    if q_ids.shape != q_lp.shape:
+        raise ValueError(f"q_ids shape {q_ids.shape} does not match q_logp shape {q_lp.shape}")
+    if np.any(q_ids < 0) or np.any(q_ids >= p_row.size):
+        raise ValueError("token ids out of range")
+    if np.unique(q_ids).size != q_ids.size:
+        raise ValueError("duplicate token ids in q_ids")
+    p_logp = np.asarray(p_row[q_ids], np.float64)
     if np.any(np.isnan(p_logp)) or np.any(np.isposinf(p_logp)):
         raise ValueError("reference log-probabilities contain NaN or +inf")
     if np.any(np.isnan(q_lp)) or np.any(np.isposinf(q_lp)):

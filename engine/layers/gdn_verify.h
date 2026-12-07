@@ -62,6 +62,14 @@ __device__ __forceinline__ float GdnVerifyOpaque(float v) {
   asm volatile("" : "+v"(v));
   return v;
 }
+// Pin the FP16 conversion before the !a.suh_out branch join so LLVM keeps
+// __float2half(v * kHadNorm) fused as v_fma_mix{lo,hi}_f16 (matching GdnKernel's
+// single rounding) instead of tail-merging into v_mul_f32 + v_cvt_f16_f32.
+__device__ __forceinline__ __half GdnVerifyScaleHalf(float v, float s) {
+  uint16_t bits = __half_as_ushort(__float2half(v * s));
+  asm volatile("" : "+v"(bits));
+  return __ushort_as_half(bits);
+}
 // GdnKernel's BlockSum<256> total over its 8 wave sums, in order.
 __device__ __forceinline__ float GdnVerifySum8(const float* s) {
   float t = 0.f;
@@ -450,7 +458,7 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
     } else {
       LinInLane(o4, sv, v);  // ob = RoundH(RoundH(o) * suh), Wht128
 #pragma unroll
-      for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * kHadNorm);
+      for (int i = 0; i < 4; ++i) d[i] = GdnVerifyScaleHalf(v[i], kHadNorm);
     }
 #else
     LinInLane(o4, sv, v);  // ob = RoundH(RoundH(o) * suh), Wht128

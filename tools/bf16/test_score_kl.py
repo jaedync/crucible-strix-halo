@@ -142,3 +142,11 @@ def test_unnormalized_q_mass_raises_and_within_tolerance_kl_is_nonnegative():
     # NaN in q_logp must raise
     with pytest.raises(ValueError):
         score_kl.row_kl(p_row, np.array([0, 1, 2]), np.array([float("nan"), -1.0, -2.0]))
+    # Duplicate token ids in q_ids must raise
+    with pytest.raises(ValueError, match="duplicate"):
+        score_kl.row_kl(p_row, np.array([0, 0, 1]), np.log(np.array([0.4, 0.4, 0.1])))
+    # Negative (aliasing) or out-of-range token ids in q_ids must raise (review M1)
+    with pytest.raises(ValueError, match="out of range"):
+        score_kl.row_kl(p_row, np.array([3, -1]), np.log(np.array([0.4, 0.4])))
+    with pytest.raises(ValueError, match="out of range"):
+        score_kl.row_kl(p_row, np.array([0, 4]), np.log(np.array([0.4, 0.4])))
