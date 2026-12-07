@@ -1,0 +1,12 @@
+# BF16 reference forward (task 112). CPU only. Install with uv into a project venv, for example:
+#   uv venv ~/.cache/bf16-ref/venv --python 3.12
+#   VIRTUAL_ENV=~/.cache/bf16-ref/venv uv pip install -r ref/bf16/requirements.txt \
+#       --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+# transformers is pinned: the reference math is its qwen4_exp modeling file
+# (sha256 87c27c88424cea73d5d8d9179f76a77a97e6e4249ce43ecff79a8b255fab0504).
+transformers==5.20.1
+torch==2.14.1
+safetensors
+numpy
+tokenizers
+pytest

@@ -1,0 +1,12 @@
+{
+  "8d87c7e0533c576e867f477e707637e7637a5110a8fb3e44731c010139dc6168": {
+    "lo": 0.70,
+    "hi": 0.72,
+    "source": "old 16 chunks (the Nov 2 reference, design section 7, band centre 0.71): the BF16 reference gives 0.7143, the engine (t35abl ctl32daily, chunks 0 to 15) 0.7146"
+  },
+  "411b7210385776f6daca9c653f29ca793bfd4836d5ed9e931b3584e7c335b7e1": {
+    "lo": 0.748,
+    "hi": 0.768,
+    "source": "new 16 chunks of the kl-ruler (texts-new16.json): the band is centred on the independent engine number, t35abl ctl32daily argmax accuracy on chunks 16 to 31 = 0.7581 (7168 rows, tools/kl_ruler rows), width 0.02 as the old band. The BF16 reference gives 0.7582. Nov 10"
+  }
+}

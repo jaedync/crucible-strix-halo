@@ -69,3 +69,9 @@ rule = "private-ipv6"
 globs = ["tests/test_stop_probe_key.py"]
 match = 'fd00::1'
 reason = "Generic RFC 4193 IPv6 ULA test address in stop-probe unit test"
+
+[[allow]]
+rule = "email-address"
+globs = ["server/tests/test_structured_format_exact.py"]
+match = 'a@(?:b\.co|-b\.org)'
+reason = "Synthetic JSON Schema format validation test vectors"
