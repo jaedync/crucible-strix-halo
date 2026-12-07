@@ -3,6 +3,37 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.13 (2026-12-06)
+
+Release v0.42.13 fixes LLVM tail-merge double rounding in Qwen4 `GdnVerifyKernel`, adds native phase-dependent
+thinking and output sampling (issue #17), adds opt-in BF16 QSA indexer pool storage (`CRUCIBLE_QSA_POOL_BF16`),
+adds an opt-in UMA coherent CPU/GPU ring for host PLE gather (`CRUCIBLE_UMA_OVERLAP`), and adds the multi-agent
+swarm soak driver.
+
+### Engine and server changes
+
+- Fixed LLVM tail-merge double rounding of `d[3]` in Qwen4 `GdnVerifyKernel` (`engine/layers/gdn_verify.h`),
+  restoring bitwise parity between `CRUCIBLE_SPEC_SPAN=8` and `CRUCIBLE_SPEC_SPAN=13` on Qwen4 EXL3 checkpoints
+  (`tests/gdn_verify_qwen4_gpu_test.hip`: 128 cases, 0 bit diffs; `tests/test_gdn_verify_qwen4_isa.py`; live Qwen4
+  `4.08bpw` `--spec 7` bitwise match). Hardened `tools/bf16/score_kl.py` to reject duplicate `q_id` rows.
+- Added native phase-dependent thinking and output sampling (`engine/runtime/sampling.h`,
+  `engine/runtime/sampling_penalty.h`, `engine/runtime/constraint.h`, `engine/serve/serve_protocol.h`,
+  `engine/serve/batch_session.h`, `engine/serve/batched_serve.h`, `server/api.py`, `server/http.py`,
+  `server/__main__.py`, `tests/phase_sampling_test.cpp`, `server/tests/test_phase_sampling.py`). Requests in
+  `batch-v1` can send `output_sampling`, `think_end_id`, and `in_thinking`, and the server adds
+  `--output-sampling-preset` (`none` default, or `vendor-non-thinking`).
+- Added opt-in BF16 QSA indexer pool storage (`CRUCIBLE_QSA_POOL_BF16=0` default, `engine/layers/cache_storage.h`,
+  `tests/qsa_pool_bf16_test.cpp`, `tests/qsa_pool_bf16_kernel_test.hip`) that halves pool bytes and read bandwidth
+  at long context while keeping FP32 scores.
+- Added opt-in UMA zero-copy coherent CPU/GPU ring for host PLE gather (`CRUCIBLE_UMA_OVERLAP=0` default,
+  `engine/gfx1151/uma_ring.h`, `tests/uma_ring_test.cpp`, `bench/uma_ring_verify.hip`), verified bitwise equal on
+  Qwen4 `5.05bpw`, Qwen4 `4.08bpw`, and Flash-Next `4.05bpw`.
+- Added the multi-agent swarm soak driver and fault injector (`tools/swarm_soak.py`, `tools/swarm_soak_lib.py`,
+  `tests/test_swarm_soak.py`).
+- GPU ISA against v0.42.12: `crucible` (`850 -> 851`, `0` existing functions changed, `+1` `UmaWaitKernel`) and
+  `crucible-qwen4` (`1022 -> 1023`, `12` `GdnVerifyKernel` instantiations changed, `+1` `UmaWaitKernel`, `0`
+  descriptor changes), with zero `RPATH`/`RUNPATH` and zero private build paths.
+
 ## v0.42.12 (2026-12-06)
 
 Release v0.42.12 fixes a slot lease mismatch in `server/batch_backend.py` when `--short-streams` is enabled.
