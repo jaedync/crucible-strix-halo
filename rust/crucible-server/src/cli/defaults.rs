@@ -1,7 +1,7 @@
 //! server/api.py ServerDefaults.checked and describe, with the Python value types of each field (int or float), so the
 //! start line and the RPC ServerDefaults object match the Python server's.
 use super::formats::Num;
-use crate::api::{MaxDefault, ServerDefaults, MAX_COUNT, VOCAB};
+use crate::api::{MaxDefault, ServerDefaults, MAX_COUNT, OUTPUT_SAMPLING_PRESETS, VOCAB};
 
 /// A field value of ServerDefaults(...).
 #[derive(Clone, Debug, PartialEq)]
@@ -9,6 +9,7 @@ pub enum Field {
     Num(Num),
     /// MAX_ALL ("max")
     Max,
+    Str(String),
     NonThinking(Box<PyDefaults>),
 }
 
@@ -27,6 +28,7 @@ fn built_in(name: &str) -> Field {
         "max_tokens" => Field::Num(Num::Int(128)),
         "spec" | "max_spec" => Field::Num(Num::Int(7)),
         "presence_penalty" => Field::Num(Num::Float(0.0)),
+        "output_sampling_preset" => Field::Str("none".into()),
         _ => Field::Num(Num::Int(0)),
     }
 }
@@ -37,6 +39,7 @@ fn text(field: &Field) -> String {
         Field::Num(Num::Int(i)) => i.to_string(),
         Field::Num(Num::Float(f)) => crucible_chat::pyjson::float_repr(*f),
         Field::Max => "max".into(),
+        Field::Str(s) => s.clone(),
         Field::NonThinking(_) => "ServerDefaults(...)".into(),
     }
 }
@@ -45,6 +48,7 @@ fn equal(a: &Field, b: &Field) -> bool {
     match (a, b) {
         (Field::Num(x), Field::Num(y)) => x.f64() == y.f64(),
         (Field::Max, Field::Max) => true,
+        (Field::Str(x), Field::Str(y)) => x == y,
         _ => false,
     }
 }
@@ -87,6 +91,10 @@ impl PyDefaults {
                 },
                 "top_k" => integer(value, name, 0, VOCAB)?,
                 "max_tokens" if *value != Field::Max => integer(value, name, 1, MAX_COUNT)?,
+                "output_sampling_preset" => match value {
+                    Field::Str(s) if OUTPUT_SAMPLING_PRESETS.contains(&s.as_str()) => value.clone(),
+                    _ => return Err("output_sampling_preset must be none or vendor-non-thinking.".into()),
+                },
                 _ => value.clone(),
             };
         }
@@ -107,6 +115,14 @@ impl PyDefaults {
         if let Field::NonThinking(nt) = self.get("non_thinking") {
             let parts: Vec<String> = names[..5].iter().map(|n| format!("{n} {}", text(&nt.get(n)))).collect();
             s += &format!("; non-thinking: {}", parts.join(", "));
+        }
+        if let Field::Str(preset) = self.get("output_sampling_preset") {
+            if preset != "none" {
+                if !s.is_empty() {
+                    s += "; ";
+                }
+                s += &format!("output-sampling-preset {preset}");
+            }
         }
         s
     }
@@ -137,6 +153,10 @@ impl PyDefaults {
             non_thinking: match self.get("non_thinking") {
                 Field::NonThinking(nt) => Some(Box::new(nt.native())),
                 _ => None,
+            },
+            output_sampling_preset: match self.get("output_sampling_preset") {
+                Field::Str(s) => s,
+                _ => "none".into(),
             },
         }
     }

@@ -4,6 +4,63 @@ use crucible_chat::{Dict, Value};
 
 pub const MTP_WINDOW: i64 = 256;
 
+/// Output-phase sampling options applied after the </think> token boundary (issue #17).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputSampling {
+    pub temperature: f64,
+    pub top_k: i64,
+    pub top_p: f64,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub repetition_penalty: f64,
+}
+
+impl OutputSampling {
+    pub fn penalized(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0 || self.repetition_penalty != 1.0
+    }
+
+    /// Always include all three penalty keys so explicit neutral output penalties override non-neutral
+    /// thinking-phase penalties in OutputSamplingPatch::Apply. Single-phase requests never emit output_sampling.
+    pub fn engine_dict(&self) -> Dict {
+        dict! {
+            "temperature" => self.temperature,
+            "top_k" => self.top_k,
+            "top_p" => self.top_p,
+            "min_p" => self.min_p,
+            "presence_penalty" => self.presence_penalty,
+            "frequency_penalty" => self.frequency_penalty,
+            "repetition_penalty" => self.repetition_penalty,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::Dict(self.engine_dict())
+    }
+
+    pub fn from_value(d: &Dict) -> Result<OutputSampling, String> {
+        use crate::pyval::{as_f64, as_int};
+        let f = |k: &str, dflt: Option<f64>| match d.get(k) {
+            None => dflt.ok_or_else(|| format!("OutputSampling.{k}: missing")),
+            Some(v) => as_f64(Some(v)).ok_or_else(|| format!("OutputSampling.{k}: wrong type")),
+        };
+        let i = |k: &str| match d.get(k) {
+            None => Err(format!("OutputSampling.{k}: missing")),
+            Some(v) => as_int(Some(v)).ok_or_else(|| format!("OutputSampling.{k}: wrong type")),
+        };
+        Ok(OutputSampling {
+            temperature: f("temperature", None)?,
+            top_k: i("top_k")?,
+            top_p: f("top_p", None)?,
+            min_p: f("min_p", None)?,
+            presence_penalty: f("presence_penalty", Some(0.0))?,
+            frequency_penalty: f("frequency_penalty", Some(0.0))?,
+            repetition_penalty: f("repetition_penalty", Some(1.0))?,
+        })
+    }
+}
+
 /// The fields of server/api.py Request, in its order. Value holds the fields whose Python type varies.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -53,6 +110,12 @@ pub struct Request {
     pub penalty_prompt: Option<i64>,
     /// frozenset of field names; not part of equality in Python.
     pub supplied_sampling: Vec<String>,
+    /// Phase-dependent output sampling applied after </think>. None keeps single-phase behavior unchanged.
+    pub output_sampling: Option<OutputSampling>,
+    /// True when the client sent an explicit output_sampling dict (false when filled by a preset).
+    pub supplied_output_sampling: bool,
+    /// Continuation phase override: None = infer from first job, Some(true/false) = explicit continuation state.
+    pub in_thinking: Option<bool>,
 }
 
 impl Request {
@@ -102,6 +165,9 @@ impl Request {
             repetition_penalty: 1.0,
             penalty_prompt: None,
             supplied_sampling: vec![],
+            output_sampling: None,
+            supplied_output_sampling: false,
+            in_thinking: None,
         }
     }
 
@@ -161,6 +227,9 @@ impl Request {
             "repetition_penalty" => self.repetition_penalty,
             "penalty_prompt" => opt_i(self.penalty_prompt),
             "supplied_sampling" => Value::List(self.supplied_sampling.iter().map(|s| Value::Str(s.clone())).collect()),
+            "output_sampling" => self.output_sampling.as_ref().map(OutputSampling::to_value).unwrap_or(Value::Null),
+            "supplied_output_sampling" => self.supplied_output_sampling,
+            "in_thinking" => self.in_thinking.map(Value::Bool).unwrap_or(Value::Null),
         };
         Value::Dict(d)
     }
@@ -247,6 +316,15 @@ impl Request {
                         .map(|s| s.as_str().map(str::to_string).ok_or_else(bad))
                         .collect::<Result<_, _>>()?
                 }
+                "output_sampling" => {
+                    r.output_sampling = match v {
+                        Value::Null => None,
+                        Value::Dict(od) => Some(OutputSampling::from_value(od)?),
+                        _ => return Err(bad()),
+                    }
+                }
+                "supplied_output_sampling" => r.supplied_output_sampling = boolean()?,
+                "in_thinking" => r.in_thinking = if v.is_null() { None } else { Some(boolean()?) },
                 other => return Err(format!("Request has no field {other}")),
             }
         }

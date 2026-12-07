@@ -69,6 +69,10 @@ pub trait Backend: Send + Sync {
     fn constraint_ready(&self) -> bool {
         false
     }
+    /// getattr(backend, "output_sampling_ready", False) is True
+    fn output_sampling_ready(&self) -> bool {
+        false
+    }
     /// getattr(backend, "model", LEGACY_MODEL).vocab
     fn model_vocab(&self) -> Res<i64> {
         Ok(LEGACY_VOCAB)

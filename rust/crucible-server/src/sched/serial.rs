@@ -284,6 +284,9 @@ impl Backend for EngineBackend {
     fn constraint_ready(&self) -> bool {
         self.shared.config().constraint_ready
     }
+    fn output_sampling_ready(&self) -> bool {
+        self.shared.config().output_sampling_ready
+    }
     fn model_vocab(&self) -> Res<i64> {
         Ok(self.shared.config().model.vocab)
     }

@@ -191,6 +191,10 @@ pub trait Startup {
     fn bind_server(&mut self, host: super::ip::Ip, port: i64, handler: &Self::Obj) -> R<Self::Obj>;
     /// memory_fit.backend_fit(backend)
     fn backend_fit(&mut self, backend: &Self::Obj) -> R<Option<MemoryFit>>;
+    /// getattr(backend, "output_sampling_ready", False)
+    fn backend_output_sampling_ready(&mut self, _backend: &Self::Obj) -> R<bool> {
+        Ok(false)
+    }
     /// memory_fit.memory_holders_now(exclude={os.getpid(), backend.process.pid})
     fn memory_holders_now(&mut self, backend: &Self::Obj) -> R<Option<Vec<Holder>>>;
     /// memory_fit.sessions_line's reads: (counts()[1] when an int, backend.context when an int)

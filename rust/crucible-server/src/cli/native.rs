@@ -497,6 +497,9 @@ impl Startup for NativeStartup {
     fn backend_fit(&mut self, backend: &NativeObj) -> R<Option<MemoryFit>> {
         Ok(backend_of(backend)?.memory_fit())
     }
+    fn backend_output_sampling_ready(&mut self, backend: &NativeObj) -> R<bool> {
+        Ok(backend_of(backend)?.output_sampling_ready())
+    }
     fn memory_holders_now(&mut self, backend: &NativeObj) -> R<Option<Vec<Holder>>> {
         let mut exclude = vec![self.pid()];
         exclude.extend(backend_of(backend)?.pid());
@@ -600,6 +603,9 @@ impl Backend for BackendRef {
     }
     fn constraint_ready(&self) -> bool {
         self.0.constraint_ready()
+    }
+    fn output_sampling_ready(&self) -> bool {
+        self.0.output_sampling_ready()
     }
     fn model_vocab(&self) -> crate::error::Res<i64> {
         self.0.model_vocab()
@@ -821,7 +827,7 @@ mod tests {
                     let rc = libc::bind(
                         fd,
                         (&addr as *const libc::sockaddr_in).cast(),
-                        std::mem::size_of::<libc::sockaddr_in>() as u32,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
                     );
                     libc::close(fd);
                     rc == 0
@@ -868,9 +874,12 @@ mod tests {
         }
     }
 
+    static NATIVE_RUN_LOCK: Mutex<()> = Mutex::new(());
+
     /// One test for both paths: the stop handler is process-wide, so the two starts must not overlap.
     #[test]
     fn the_native_server_stops_on_an_engine_stop_and_on_sigterm() {
+        let _guard = NATIVE_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The engine stops: exit 3 (test_engine_exit.py), the engine is closed, and the port is free again.
         let port = free_port();
         assert_eq!(run_once(true, port), crate::cli::startup::Flow::Return(3));
@@ -924,5 +933,27 @@ mod tests {
             let want = if family == "hy4" { crate::vision::HY4_VISION } else { crate::vision::QWEN_VISION };
             assert_eq!(parsed.family, want);
         }
+    }
+
+    #[test]
+    fn output_sampling_preset_exits_2_when_engine_lacks_support() {
+        let _guard = NATIVE_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ENGINE_STOPS.store(false, Ordering::SeqCst);
+        ENGINE_CLOSED.store(false, Ordering::SeqCst);
+        let port = free_port();
+        let argv = [
+            "crucible-server",
+            "/nonexistent-checkpoint",
+            "--no-update-check",
+            "--output-sampling-preset",
+            "vendor-non-thinking",
+            "--port",
+            &port.to_string(),
+        ];
+        let mut s = NativeStartup::new(argv.iter().map(|a| a.to_string()).collect());
+        s.tokenizer_factory = fake_tokenizer;
+        s.backend_factory = Some(fake_engine);
+        assert_eq!(crate::cli::run::main(&mut s), crate::cli::startup::Flow::Return(2));
+        assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
     }
 }

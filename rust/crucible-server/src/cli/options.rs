@@ -646,6 +646,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--output-sampling-preset".into()],
+            dest: "output_sampling_preset".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(vec!["none".into(), "vendor-non-thinking".into()]),
+            default: Arg::Str("none".into()),
+            default_is_str: true,
+            metavar: None,
+            help: Some("Default output_sampling applied after </think> for thinking chat requests that send no output_sampling (default none: single-phase sampling; vendor-non-thinking: Qwen4 non-thinking values).".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--default-max-tokens".into()],
             dest: "default_max_tokens".into(),
             kind: Kind::Store,

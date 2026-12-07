@@ -23,9 +23,17 @@ pub const GENERATION_OTHER: [&str; 6] =
 // ---- qwen4_format ----
 pub const QWEN4_ENGINE_NAME: &str = "crucible-qwen4";
 pub const QWEN4_MODEL_NAME: &str = "qwen4-35b-a3b";
-pub const QWEN4_MODEL_TYPES: [&str; 2] = ["qwen4_moe", "qwen4_moe_text"];
+pub const QWEN4_DENSE_MODEL_NAME: &str = "qwen4-27b";
+pub const QWEN4_MOE_MODEL_TYPES: [&str; 2] = ["qwen4_moe", "qwen4_moe_text"];
+pub const QWEN4_DENSE_MODEL_TYPES: [&str; 2] = ["qwen4", "qwen4_text"];
+pub const QWEN4_MODEL_TYPES: [&str; 4] = ["qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text"];
 pub const QWEN4_HIDDEN_SIZE: i64 = 2048;
+pub const QWEN4_DENSE_INTERMEDIATE_SIZE: i64 = 12288;
 pub const QWEN4_MAX_POSITION_EMBEDDINGS: i64 = 1048576;
+// Match C++ kMaxDenseDim (INT32_MAX - 128 + 1) and IEEE-754 float32 max.
+const MAX_DENSE_INT: i64 = 2_147_483_520;
+const MIN_INT32: i64 = -2_147_483_648;
+const MAX_FLOAT32: f64 = 3.4028234663852886e38;
 
 /// A number of a sampling dict, with its Python type (int or float).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,10 +154,55 @@ pub fn is_hy4(checkpoint: &Path) -> bool {
     }
 }
 
-/// is_qwen4: config.json identifies Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text, hidden_size 2048).
-pub fn is_qwen4(checkpoint: &Path) -> bool {
+/// Validated Qwen4 dense (qwen4 / qwen4_text) config.json fields (server/qwen4_format.py qwen4_dense_config).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4DenseConfig {
+    pub model_type: String,
+    pub hidden_size: i64,
+    pub num_hidden_layers: i64,
+    pub intermediate_size: i64,
+    pub hc_count: i64,
+    pub indexer_n_heads: i64,
+    pub indexer_kv_heads: i64,
+    pub indexer_head_dim: i64,
+    pub indexer_budget: i64,
+    pub indexer_compress_ratio: i64,
+    pub output_gate_type: String,
+    pub layer_types: Vec<String>,
+    pub max_position_embeddings: i64,
+    pub has_ple: bool,
+}
+
+fn require_dense_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Result<i64, String> {
+    let Some(val) = cfg.get(key) else { return Ok(default) };
+    match val {
+        Value::Int(i) => {
+            if !(MIN_INT32..=MAX_DENSE_INT).contains(i) {
+                return Err(format!("qwen4 dense field {key} out of int32 range: {i}"));
+            }
+            Ok(*i)
+        }
+        Value::Big(s) => Err(format!("qwen4 dense field {key} out of int32 range: {s}")),
+        other => Err(format!("qwen4 dense field {key} must be an integer, got {}", value_type_name(other))),
+    }
+}
+
+fn value_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Int(_) | Value::Big(_) => "int",
+        Value::Float(_) => "float",
+        Value::Str(_) => "str",
+        Value::List(_) => "list",
+        Value::Dict(_) => "dict",
+    }
+}
+
+/// is_qwen4_moe: config.json identifies Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text, hidden_size 2048).
+pub fn is_qwen4_moe(checkpoint: &Path) -> bool {
     let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
-    if !config.get("model_type").and_then(Value::as_str).is_some_and(|t| QWEN4_MODEL_TYPES.contains(&t)) {
+    if !config.get("model_type").and_then(Value::as_str).is_some_and(|t| QWEN4_MOE_MODEL_TYPES.contains(&t)) {
         return false;
     }
     let hidden = match config.get("text_config") {
@@ -161,6 +214,197 @@ pub fn is_qwen4(checkpoint: &Path) -> bool {
         Some(Value::Float(f)) => f == QWEN4_HIDDEN_SIZE as f64,
         _ => false,
     }
+}
+
+/// is_qwen4_dense: config.json identifies Qwen4 dense (model_type qwen4 / qwen4_text).
+pub fn is_qwen4_dense(checkpoint: &Path) -> bool {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
+    config.get("model_type").and_then(Value::as_str).is_some_and(|t| QWEN4_DENSE_MODEL_TYPES.contains(&t))
+}
+
+/// Parse and fail-closed validate a Qwen4 dense (qwen4 / qwen4_text) config.json.
+pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String> {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else {
+        return Err(format!("checkpoint {} is not a qwen4 dense model", checkpoint.display()));
+    };
+    let Some(outer_type) = config.get("model_type").and_then(Value::as_str) else {
+        return Err(format!("checkpoint {} is not a qwen4 dense model", checkpoint.display()));
+    };
+    if !QWEN4_DENSE_MODEL_TYPES.contains(&outer_type) {
+        return Err(format!("checkpoint {} is not a qwen4 dense model", checkpoint.display()));
+    }
+    let text_cfg = match config.get("text_config") {
+        None | Some(Value::Null) => &config,
+        Some(Value::Dict(t)) => t,
+        Some(_) => return Err("qwen4 dense text_config must be an object or null".into()),
+    };
+    match text_cfg.get("model_type") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(t)) if QWEN4_DENSE_MODEL_TYPES.contains(&t.as_str()) => {}
+        Some(other) => return Err(format!("unsupported qwen4 text model_type: {other:?}")),
+    }
+
+    for scope in [&config, text_cfg] {
+        if let Some(raw_experts) = scope.get("num_experts").filter(|v| !v.is_null()) {
+            if !matches!(raw_experts, Value::Int(0)) {
+                return Err(format!("qwen4 dense forbids num_experts={raw_experts:?}"));
+            }
+        }
+        if let Some(raw_ple) = scope.get("ple_layer_ids").filter(|v| !v.is_null()) {
+            if !matches!(raw_ple, Value::List(l) if l.is_empty()) {
+                return Err(format!("qwen4 dense forbids ple_layer_ids={raw_ple:?}"));
+            }
+        }
+    }
+
+    let hidden_size = require_dense_int(text_cfg, "hidden_size", QWEN4_HIDDEN_SIZE)?;
+    let num_layers = require_dense_int(text_cfg, "num_hidden_layers", 40)?;
+    let intermediate_size = require_dense_int(text_cfg, "intermediate_size", QWEN4_DENSE_INTERMEDIATE_SIZE)?;
+    let hc_count = require_dense_int(text_cfg, "hc_count", 4)?;
+    let head_dim = require_dense_int(text_cfg, "head_dim", 256)?;
+    let max_pos = require_dense_int(text_cfg, "max_position_embeddings", QWEN4_MAX_POSITION_EMBEDDINGS)?;
+    if hidden_size <= 0 {
+        return Err(format!("qwen4 dense requires hidden_size > 0, got {hidden_size}"));
+    }
+    if !(1..=1024).contains(&num_layers) {
+        return Err(format!("qwen4 dense requires num_hidden_layers in [1, 1024], got {num_layers}"));
+    }
+    if intermediate_size <= 0 {
+        return Err(format!("qwen4 dense requires intermediate_size > 0, got {intermediate_size}"));
+    }
+    if hc_count <= 1 {
+        return Err(format!("qwen4 dense requires hc_count > 1, got {hc_count}"));
+    }
+    if head_dim <= 0 {
+        return Err(format!("qwen4 dense requires head_dim > 0, got {head_dim}"));
+    }
+    if max_pos <= 0 {
+        return Err(format!("qwen4 dense requires max_position_embeddings > 0, got {max_pos}"));
+    }
+
+    let indexer_n_heads = require_dense_int(text_cfg, "indexer_n_heads", 16)?;
+    let indexer_kv_heads = require_dense_int(text_cfg, "indexer_kv_heads", 1)?;
+    let indexer_head_dim = require_dense_int(text_cfg, "indexer_head_dim", 256)?;
+    let indexer_budget = require_dense_int(text_cfg, "indexer_budget", 2048)?;
+    let indexer_compress_ratio = require_dense_int(text_cfg, "indexer_compress_ratio", 4)?;
+    if indexer_kv_heads != 1 {
+        return Err(format!("qwen4 dense requires indexer_kv_heads=1, got {indexer_kv_heads}"));
+    }
+    if indexer_n_heads <= 0 || indexer_head_dim <= 0 || indexer_budget <= 0 || indexer_compress_ratio <= 0 {
+        return Err("qwen4 dense QSA indexer fields must be positive".into());
+    }
+    if indexer_budget % indexer_compress_ratio != 0 {
+        return Err("qwen4 dense requires indexer_budget divisible by indexer_compress_ratio".into());
+    }
+
+    let rope_params = match text_cfg.get("rope_parameters") {
+        None | Some(Value::Null) => None,
+        Some(Value::Dict(d)) => Some(d),
+        Some(_) => return Err("qwen4 dense rope_parameters must be an object or null".into()),
+    };
+    let rope_theta_val = rope_params.and_then(|d| d.get("rope_theta")).or_else(|| text_cfg.get("rope_theta"));
+    let rope_theta = match rope_theta_val {
+        None => 10_000_000.0,
+        Some(Value::Int(i)) => *i as f64,
+        Some(Value::Float(f)) => *f,
+        Some(other) => {
+            return Err(format!("qwen4 dense requires finite rope_theta in (0, float32_max], got {other:?}"))
+        }
+    };
+    if !rope_theta.is_finite() || rope_theta <= 0.0 || rope_theta > MAX_FLOAT32 {
+        return Err(format!("qwen4 dense requires finite rope_theta in (0, float32_max], got {rope_theta:?}"));
+    }
+    let prf_val = rope_params
+        .and_then(|d| d.get("partial_rotary_factor"))
+        .or_else(|| text_cfg.get("partial_rotary_factor"));
+    let prf = match prf_val {
+        None => 0.25,
+        Some(Value::Int(i)) => *i as f64,
+        Some(Value::Float(f)) => *f,
+        Some(other) => {
+            return Err(format!("qwen4 dense requires partial_rotary_factor in (0, 1], got {other:?}"))
+        }
+    };
+    if !prf.is_finite() || prf <= 0.0 || prf > 1.0 {
+        return Err(format!("qwen4 dense requires partial_rotary_factor in (0, 1], got {prf:?}"));
+    }
+    let rotary_dim = ((head_dim as f64) * prf).floor() as i64;
+    if rotary_dim <= 0 || rotary_dim % 2 != 0 || rotary_dim > head_dim || rotary_dim > indexer_head_dim {
+        return Err(format!(
+            "qwen4 dense requires positive even rotary_dim <= head_dim and indexer_head_dim, got {rotary_dim}"
+        ));
+    }
+
+    let hidden_act = match text_cfg.get("hidden_act") {
+        None => "silu",
+        Some(Value::Str(s)) => s.as_str(),
+        Some(other) => return Err(format!("qwen4 dense hidden_act must be a string, got {}", value_type_name(other))),
+    };
+    let gate = match text_cfg.get("output_gate_type") {
+        None | Some(Value::Null) => hidden_act,
+        Some(Value::Str(s)) => s.as_str(),
+        Some(other) => return Err(format!("unsupported qwen4 dense output_gate_type: {other:?}")),
+    };
+    if gate != "sigmoid" && gate != "silu" {
+        return Err(format!("unsupported qwen4 dense output_gate_type: {gate:?}"));
+    }
+
+    let layer_types = match text_cfg.get("layer_types") {
+        None | Some(Value::Null) => {
+            let interval = require_dense_int(text_cfg, "full_attention_interval", 4)?;
+            if interval <= 0 {
+                return Err("qwen4 dense full_attention_interval must be positive".into());
+            }
+            (0..num_layers)
+                .map(|i| {
+                    if (i + 1) % interval == 0 {
+                        "indexed_attention".to_string()
+                    } else {
+                        "linear_attention".to_string()
+                    }
+                })
+                .collect()
+        }
+        Some(Value::List(raw_layers)) if raw_layers.len() == num_layers as usize => {
+            let mut out = Vec::with_capacity(raw_layers.len());
+            for entry in raw_layers {
+                match entry.as_str() {
+                    Some("linear_attention") => out.push("linear_attention".to_string()),
+                    Some("indexed_attention" | "full_attention") => out.push("indexed_attention".to_string()),
+                    _ => return Err(format!("unsupported qwen4 dense layer_types entry: {entry:?}")),
+                }
+            }
+            out
+        }
+        Some(_) => return Err("qwen4 dense layer_types must be a list of length num_hidden_layers".into()),
+    };
+
+    let model_type = text_cfg
+        .get("model_type")
+        .and_then(Value::as_str)
+        .unwrap_or(outer_type)
+        .to_string();
+    Ok(Qwen4DenseConfig {
+        model_type,
+        hidden_size,
+        num_hidden_layers: num_layers,
+        intermediate_size,
+        hc_count,
+        indexer_n_heads,
+        indexer_kv_heads,
+        indexer_head_dim,
+        indexer_budget,
+        indexer_compress_ratio,
+        output_gate_type: gate.to_string(),
+        layer_types,
+        max_position_embeddings: max_pos,
+        has_ple: false,
+    })
+}
+
+/// is_qwen4: config.json identifies a Qwen4 MoE (35B-A3B) or Qwen4 dense (27B) model.
+pub fn is_qwen4(checkpoint: &Path) -> bool {
+    is_qwen4_moe(checkpoint) || is_qwen4_dense(checkpoint)
 }
 
 /// generation_defaults: the server sampling defaults of generation_config.json. No file gives []. A bad file gives

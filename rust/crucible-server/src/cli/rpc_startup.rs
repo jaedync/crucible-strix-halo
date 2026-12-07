@@ -128,6 +128,7 @@ impl RpcStartup<'_> {
                 Field::Num(Num::Int(i)) => A::int(*i),
                 Field::Num(Num::Float(f)) => A::V(Value::Float(*f)),
                 Field::Max => A::str(super::run::MAX_ALL),
+                Field::Str(s) => A::str(s),
                 Field::NonThinking(nt) => A::Obj(self.defaults(nt, false)?),
             };
             call = call.kw(name, value);

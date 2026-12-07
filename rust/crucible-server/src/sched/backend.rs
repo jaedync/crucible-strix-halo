@@ -44,7 +44,7 @@ pub const HY4_ALLOCATOR_ENV: [(&str, &str); 1] = [("HSA_DISABLE_FRAGMENT_ALLOCAT
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 45] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 46] = [
     "CRUCIBLE_ABLATE",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
@@ -88,6 +88,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 45] = [
     "CRUCIBLE_STATIC_CACHE",
     "CRUCIBLE_TUNE_ROWS",
     "CRUCIBLE_TWIN",
+    "CRUCIBLE_UMA_OVERLAP",
     "CRUCIBLE_VERIFY_QSA_CHECK",
     "CRUCIBLE_WARMUP",
 ];
@@ -256,6 +257,7 @@ pub struct EngineConfig {
     pub engine_line_bytes: Option<i64>,
     pub ablate_request: bool,
     pub constraint_ready: bool,
+    pub output_sampling_ready: bool,
     pub model: ModelInfo,
     pub ping_op: bool,
 }
@@ -278,6 +280,7 @@ impl Default for EngineConfig {
             engine_line_bytes: None,
             ablate_request: false,
             constraint_ready: false,
+            output_sampling_ready: false,
             model: legacy_model(),
             ping_op: false,
         }
@@ -306,6 +309,8 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     config.ablate_request =
         ready.get(crate::ablation::READY_FIELD).is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
     config.constraint_ready = ready.get("constraint").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
+    config.output_sampling_ready =
+        ready.get("output_sampling").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
     if let Some(model) = ready.get("model") {
         config.model = ready_model(model, &config.stop_ids)?;
     }
@@ -627,6 +632,8 @@ pub struct SubmitOptions {
     pub client_request_id: Option<Value>,
     pub constraint_from: Option<Value>,
     pub prefix_marks: Option<Value>,
+    /// None = UNSET_THINK_END (fall back to markers[0]); Some(None) = tokenizer has think_end_id=None; Some(Some(id)) = explicit ID.
+    pub think_end_id: Option<Option<i64>>,
 }
 
 impl SubmitOptions {
@@ -651,6 +658,7 @@ impl SubmitOptions {
             client_request_id: some("client_request_id"),
             constraint_from: some("constraint_from"),
             prefix_marks: some("prefix_marks"),
+            think_end_id: options.get("think_end_id").map(|v| int_of(Some(v))),
         }
     }
 }
@@ -667,7 +675,8 @@ pub fn engine_penalties(request: &Request) -> Dict {
             fields.insert(name.into(), Value::Float(value));
         }
     }
-    if !fields.is_empty() {
+    let has_penalty = !fields.is_empty() || request.output_sampling.as_ref().is_some_and(|o| o.penalized());
+    if has_penalty {
         if let Some(prompt) = request.penalty_prompt {
             fields.insert("penalty_prompt".into(), Value::Int(prompt));
         }
@@ -764,6 +773,32 @@ pub fn build_job(
         pixels = Some(files);
     }
     let result = (|| {
+        if let Some(out_sampling) = &request.output_sampling {
+            if !config.output_sampling_ready {
+                return Err(SchedError::Api(
+                    ApiError::param("This engine does not support output_sampling.", "output_sampling")
+                        .with_code("output_sampling_unsupported"),
+                ));
+            }
+            let in_thinking = request
+                .in_thinking
+                .unwrap_or_else(|| options.after.is_none() && request.kind == "chat" && request.enable_thinking);
+            let resolved_think_end = match options.think_end_id {
+                None => Some(config.markers[0]),
+                Some(v) => v,
+            };
+            if in_thinking && resolved_think_end.is_none() {
+                return Err(SchedError::Api(ApiError::param(
+                    "This model has no think-end token for output_sampling.",
+                    "output_sampling",
+                )));
+            }
+            policy.insert("output_sampling".into(), Value::Dict(out_sampling.engine_dict()));
+            policy.insert("in_thinking".into(), Value::Int(i64::from(in_thinking)));
+            if let Some(id) = resolved_think_end {
+                policy.insert("think_end_id".into(), Value::Int(id));
+            }
+        }
         let mut scoring = Dict::new();
         if request.top_logprobs != 0 {
             scoring.insert("top_logprobs".into(), Value::Int(request.top_logprobs));
@@ -811,7 +846,12 @@ pub fn build_job(
         turn.insert("log".into(), Value::Bool(options.log_turn));
         turn.insert("engine_id".into(), config.engine_id.clone().map(Value::Str).unwrap_or(Value::Null));
         turn.insert("max_tokens".into(), Value::Int(request.max_tokens));
-        turn.insert("sampled".into(), Value::Int(i64::from(request.temperature > 0.0)));
+        turn.insert(
+            "sampled".into(),
+            Value::Int(i64::from(
+                request.temperature > 0.0 || request.output_sampling.as_ref().is_some_and(|o| o.temperature > 0.0),
+            )),
+        );
         if let Some(crid) = lines::client_request_id(options.client_request_id.as_ref()) {
             turn.insert("client_request_id".into(), Value::str(crid));
         }

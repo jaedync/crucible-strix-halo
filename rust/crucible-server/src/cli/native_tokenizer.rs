@@ -408,6 +408,7 @@ impl Tokenizer for NativeTokenizer {
                 | "encode_images"
                 | "cache_prefix_tokens"
                 | "shared_prefix_tokens"
+                | "think_end_id"
         )
     }
 

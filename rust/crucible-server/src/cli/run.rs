@@ -247,7 +247,22 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if !formats::is_hy4(&ckpt) {
-        if formats::is_qwen4(&ckpt) {
+        if formats::is_qwen4_dense(&ckpt) {
+            let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            if args.get("dflash").str().is_some() {
+                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            }
+            if args.get("engine").is_none() {
+                args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
+            }
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::QWEN4_DENSE_MODEL_NAME.into()));
+            }
+            family.native_positions = info.max_position_embeddings;
+            family.qwen4 = true;
+            return Ok(family);
+        }
+        if formats::is_qwen4_moe(&ckpt) {
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
             }
@@ -422,6 +437,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             return Err(m.error(&format!("{flag} needs the batched stack; do not use it with --serial")));
         }
     }
+    let output_sampling_preset = args.str("output_sampling_preset").unwrap_or_else(|| "none".into());
+    if serial && output_sampling_preset != "none" {
+        return Err(m.error("--output-sampling-preset needs the batched stack; do not use it with --serial"));
+    }
     if args.get("packed_op").is_none() {
         args.set("packed_op", Arg::Str("verify_step".into()));
     }
@@ -470,6 +489,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let mut fields = fields_of(&sampling, &count);
     if let Some(nt) = non_thinking {
         fields.push(("non_thinking".into(), Field::NonThinking(Box::new(nt))));
+    }
+    if output_sampling_preset != "none" {
+        fields.push(("output_sampling_preset".into(), Field::Str(output_sampling_preset)));
     }
     let defaults = match PyDefaults::checked(fields) {
         Ok(d) => d,
@@ -1062,6 +1084,13 @@ fn serve<S: Startup>(
         }
         b
     };
+    if matches!(defaults.get("output_sampling_preset"), Field::Str(ref preset) if preset != "none")
+        && !s.backend_output_sampling_ready(&backend)?
+    {
+        m.say("server error: --output-sampling-preset requires an engine with output_sampling support");
+        held.exit_code = 2;
+        return Ok(());
+    }
     let defaults_obj = s.server_defaults(defaults)?;
     let hosts = match &p.allowed_hosts {
         None => A::none(),
@@ -1347,5 +1376,37 @@ mod tests {
         ] {
             assert_eq!(py_g(x), want);
         }
+    }
+
+    #[test]
+    fn hy4_start_selects_qwen4_27b_and_native_positions() {
+        let s = Scratch::new("qwen4-dense-start");
+        std::fs::write(
+            s.0.join("config.json"),
+            r#"{
+                "model_type": "qwen4",
+                "text_config": {
+                    "model_type": "qwen4_text",
+                    "hidden_size": 4096,
+                    "num_hidden_layers": 4,
+                    "intermediate_size": 12288,
+                    "indexer_n_heads": 16,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 256,
+                    "max_position_embeddings": 524288
+                }
+            }"#,
+        )
+        .unwrap();
+        let argv = vec!["crucible-server".into(), s.0.to_string_lossy().into_owned()];
+        let mut startup = super::super::native::NativeStartup::new(argv.clone());
+        let parser = super::super::options::parser("crucible-server", "0.42.13", 80);
+        let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
+        let mut m = Main { s: &mut startup, parser };
+        let family = hy4_start(&mut m, &mut args).expect("hy4_start");
+        assert!(family.qwen4);
+        assert_eq!(family.native_positions, 524288);
+        assert_eq!(args.str("model_name").as_deref(), Some(formats::QWEN4_DENSE_MODEL_NAME));
+        assert!(args.str("engine").unwrap().ends_with(formats::QWEN4_ENGINE_NAME));
     }
 }

@@ -1,7 +1,7 @@
 //! server/api.py: validate the supported OpenAI request subset before any engine work.
 use crate::ablation;
 use crate::error::ApiError;
-use crate::request::{Request, MTP_WINDOW};
+use crate::request::{OutputSampling, Request, MTP_WINDOW};
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
 
@@ -10,6 +10,16 @@ pub const MAX_MTP_WINDOW: i64 = 262144;
 pub const MAX_COUNT: i64 = 262144;
 pub const VOCAB: i64 = 248320;
 pub const SAMPLING_DEFAULT_FIELDS: [&str; 5] = ["temperature", "top_k", "top_p", "min_p", "presence_penalty"];
+pub const OUTPUT_SAMPLING_PRESETS: [&str; 2] = ["none", "vendor-non-thinking"];
+pub const OUTPUT_SAMPLING_FIELDS: [&str; 7] = [
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+];
 pub const BUDGET_FIELDS: [&str; 4] =
     ["max_thinking_tokens", "thinking_budget_tokens", "thinking_budget", "thinking_token_budget"];
 pub const PENALTY_FIELDS: [(&str, f64); 3] =
@@ -53,11 +63,11 @@ pub const REQUEST_FIELDS: [&str; 45] = [
     "stop",
     "crucible_metrics",
     "response_format",
+    "output_sampling",
     "presence_penalty",
     "frequency_penalty",
     "repetition_penalty",
     "crucible_ablate",
-    "",
     "",
     "",
     "",
@@ -88,6 +98,7 @@ pub struct ServerDefaults {
     pub max_spec: i64,
     pub presence_penalty: f64,
     pub non_thinking: Option<Box<ServerDefaults>>,
+    pub output_sampling_preset: String,
 }
 
 impl Default for ServerDefaults {
@@ -102,6 +113,7 @@ impl Default for ServerDefaults {
             max_spec: 7,
             presence_penalty: 0.0,
             non_thinking: None,
+            output_sampling_preset: "none".into(),
         }
     }
 }
@@ -305,13 +317,74 @@ pub fn boolean(value: Option<&Value>, field: &str) -> Result<bool, ApiError> {
     }
 }
 
-/// penalty(body, field): the float value, the neutral value for null or a missing field.
-fn penalty(body: &Dict, field: &str, neutral: f64) -> Result<f64, ApiError> {
+/// penalty(body, field, param): the float value, the neutral value for null or a missing field.
+fn penalty(body: &Dict, field: &str, param: &str, neutral: f64) -> Result<f64, ApiError> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(neutral),
-        v if field == "repetition_penalty" => number(v, field, "0.01", "2"),
-        v => Ok(number(v, field, "-2", "2")? + 0.0),
+        v if field == "repetition_penalty" => number(v, param, "0.01", "2"),
+        v => Ok(number(v, param, "-2", "2")? + 0.0),
     }
+}
+
+/// Validate an output_sampling object and inherit any omitted fields from `base`.
+fn validate_output_sampling(raw: Option<&Value>, base: &OutputSampling, vocab: i64) -> Result<Option<OutputSampling>, ApiError> {
+    let Some(raw) = raw else { return Ok(None) };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Value::Dict(raw) = raw else {
+        return Err(ApiError::param("output_sampling must be a JSON object.", "output_sampling"));
+    };
+    let mut unknown: Vec<&String> = raw.keys().filter(|k| !OUTPUT_SAMPLING_FIELDS.contains(&k.as_str())).collect();
+    if !unknown.is_empty() {
+        unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b));
+        let name = unknown[0];
+        return Err(ApiError::param(format!("output_sampling.{name} is not supported."), "output_sampling"));
+    }
+    let temperature = if raw.contains_key("temperature") {
+        number(raw.get("temperature"), "output_sampling.temperature", "0", "2")?
+    } else {
+        base.temperature
+    };
+    let top_k = if raw.contains_key("top_k") {
+        integer(raw.get("top_k"), "output_sampling.top_k", 0, vocab)?
+    } else {
+        base.top_k
+    };
+    let top_p = if raw.contains_key("top_p") {
+        number(raw.get("top_p"), "output_sampling.top_p", "0", "1")?
+    } else {
+        base.top_p
+    };
+    let min_p = if raw.contains_key("min_p") {
+        number(raw.get("min_p"), "output_sampling.min_p", "0", "1")?
+    } else {
+        base.min_p
+    };
+    let presence_penalty = if raw.contains_key("presence_penalty") {
+        penalty(raw, "presence_penalty", "output_sampling.presence_penalty", 0.0)?
+    } else {
+        base.presence_penalty
+    };
+    let frequency_penalty = if raw.contains_key("frequency_penalty") {
+        penalty(raw, "frequency_penalty", "output_sampling.frequency_penalty", 0.0)?
+    } else {
+        base.frequency_penalty
+    };
+    let repetition_penalty = if raw.contains_key("repetition_penalty") {
+        penalty(raw, "repetition_penalty", "output_sampling.repetition_penalty", 1.0)?
+    } else {
+        base.repetition_penalty
+    };
+    Ok(Some(OutputSampling {
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
+    }))
 }
 
 /// EFFORTS: the client word -> the template level (None: thinking off).
@@ -506,7 +579,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     }
     let mut penalties = [0.0; 3];
     for (i, (field, neutral)) in PENALTY_FIELDS.iter().enumerate() {
-        penalties[i] = penalty(body, field, *neutral)?;
+        penalties[i] = penalty(body, field, field, *neutral)?;
     }
     let stop = crate::stop::validate_stop(body.get("stop"))?;
     let names = match &o.ablated_names {
@@ -536,6 +609,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         return Err(ApiError::param(ablation::NO_REQUEST_MODE, "model"));
     }
     let (thinking, effort, preserve, effort_word) = thinking_controls(body, o.default_thinking)?;
+    let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);
     let supplied: Vec<String> = SAMPLING_DEFAULT_FIELDS
         .iter()
@@ -676,6 +750,43 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         }
         constraint = None;
     }
+    if kind != "chat" && body.get("output_sampling").is_some_and(|v| !v.is_null()) {
+        return Err(ApiError::param("output_sampling is supported by chat completions only.", "output_sampling"));
+    }
+    let base_sampling = OutputSampling {
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        presence_penalty: penalties[0],
+        frequency_penalty: penalties[1],
+        repetition_penalty: penalties[2],
+    };
+    let mut output_sampling = validate_output_sampling(body.get("output_sampling"), &base_sampling, o.vocab)?;
+    let supplied_output_sampling = output_sampling.is_some();
+    let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| {
+        if PENALTY_FIELDS.iter().any(|(pf, _)| pf == name) {
+            body.get(*name).is_some_and(|v| !v.is_null())
+        } else {
+            body.contains_key(*name)
+        }
+    });
+    if output_sampling.is_none()
+        && !client_set_sampling
+        && kind == "chat"
+        && thinking
+        && output_preset == "vendor-non-thinking"
+    {
+        output_sampling = Some(OutputSampling {
+            temperature: 0.7,
+            top_k: 20_i64.min(o.vocab),
+            top_p: 0.8,
+            min_p: 0.0,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+        });
+    }
     if constraint.is_some() && top != 0 {
         return Err(ApiError::param("logprobs is not supported with structured output.", "logprobs"));
     }
@@ -712,6 +823,8 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     r.ablate = ablate;
     r.constraint = constraint;
     r.supplied_sampling = supplied;
+    r.output_sampling = output_sampling;
+    r.supplied_output_sampling = supplied_output_sampling;
     r.presence_penalty = penalties[0];
     r.frequency_penalty = penalties[1];
     r.repetition_penalty = penalties[2];

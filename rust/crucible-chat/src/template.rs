@@ -60,6 +60,9 @@ pub fn model_family(root: &Path) -> &'static str {
     if model_type == Some("hy_v4_flash") {
         return "hy4";
     }
+    if matches!(model_type, Some("qwen4" | "qwen4_text")) {
+        return "qwen4";
+    }
     if matches!(model_type, Some("qwen4_moe" | "qwen4_moe_text")) {
         let hidden = match config.get("text_config") {
             Some(Value::Dict(text)) if text.contains_key("hidden_size") => text.get("hidden_size"),

@@ -388,6 +388,9 @@ impl Service {
             let mut off = request.clone();
             off.enable_thinking = false;
             off.thinking_skipped_by = Some(SKIPPED_BY.into());
+            if request.output_sampling.is_some() && !request.supplied_output_sampling {
+                off.output_sampling = None;
+            }
             if let Some(nt) = &self.opt.defaults.non_thinking {
                 let vocab = self.backend.model_info_vocab();
                 for name in SAMPLING_DEFAULT_FIELDS {

@@ -143,7 +143,7 @@ pub fn should_auto_ple_host(checkpoint: &Path, existing_ple_env: Option<&str>) -
     if existing_ple_env.is_some_and(|v| !v.is_empty()) {
         return false;
     }
-    formats::is_qwen4(checkpoint) && checkpoint.join("ngram_embedding.safetensors").is_file()
+    formats::is_qwen4_moe(checkpoint) && checkpoint.join("ngram_embedding.safetensors").is_file()
 }
 
 /// Run the M3b zero-config pre-flight on `serve` argv using injectable host memory, env, and fetch options.

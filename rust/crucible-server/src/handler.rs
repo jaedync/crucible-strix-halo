@@ -137,13 +137,20 @@ pub struct Incoming {
 }
 
 /// http.continuation_request
-pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64]) -> Request {
+pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64], in_thinking: Option<bool>) -> Request {
     let mut follow = request.clone();
     follow.max_tokens = room;
-    let penalized =
-        request.presence_penalty != 0.0 || request.frequency_penalty != 0.0 || request.repetition_penalty != 1.0;
+    let penalized = request.presence_penalty != 0.0
+        || request.frequency_penalty != 0.0
+        || request.repetition_penalty != 1.0
+        || request.output_sampling.as_ref().is_some_and(|o| o.penalized());
     if penalized {
         follow.penalty_prompt = Some(prompt_ids.len() as i64);
+    }
+    if request.output_sampling.is_some() {
+        if let Some(thinking) = in_thinking {
+            follow.in_thinking = Some(thinking);
+        }
     }
     follow
 }
@@ -747,6 +754,9 @@ impl<'s> Handler<'s> {
         if !offsets.is_empty() {
             options.insert("image_offsets".into(), ints(&offsets));
         }
+        if request.output_sampling.is_some() && service.tokenizer.has("think_end_id") {
+            options.insert("think_end_id".into(), service.tokenizer.think_end_id());
+        }
         if service.tokenizer.has("cache_prefix_tokens") {
             let prefix = service.tokenizer.cache_prefix_tokens(&request, &prompt_ids)?;
             let shared = if service.tokenizer.has("shared_prefix_tokens") {
@@ -914,8 +924,11 @@ impl<'s> Handler<'s> {
         let continuation = concat(prompt_ids, &self.out().ids);
         let mut opts = options.clone();
         constraint_start(request, prompt_ids, &mut opts);
-        let next =
-            self.service.backend.submit(&continuation, &continuation_request(request, room, prompt_ids), &opts)?;
+        let next = self.service.backend.submit(
+            &continuation,
+            &continuation_request(request, room, prompt_ids, Some(false)),
+            &opts,
+        )?;
         self.wire.jobs.push(next);
         Ok(Some(continuation))
     }
@@ -993,7 +1006,7 @@ impl<'s> Handler<'s> {
         if stopped {
             return Ok(Some(Outcome::Ended));
         }
-        let follow = continuation_request(request, room, prompt_ids);
+        let follow = continuation_request(request, room, prompt_ids, Some(thinking_now));
         let left = match cap {
             Some(c) if thinking_now => c.tokens - count,
             _ => 0,
@@ -1096,7 +1109,7 @@ impl<'s> Handler<'s> {
                 }
             }
         }
-        let follow = continuation_request(request, room, prompt_ids);
+        let follow = continuation_request(request, room, prompt_ids, Some(false));
         let mut opts = options.clone();
         constraint_start(request, prompt_ids, &mut opts);
         let next = if service.backend.has_continue_job() {

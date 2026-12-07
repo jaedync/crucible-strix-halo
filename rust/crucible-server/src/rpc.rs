@@ -227,6 +227,9 @@ impl Backend for RpcBackend {
     fn constraint_ready(&self) -> bool {
         matches!(helper("is_true", self.0, vec![Value::str("constraint_ready")]), Ok(Value::Bool(true)))
     }
+    fn output_sampling_ready(&self) -> bool {
+        matches!(helper("is_true", self.0, vec![Value::str("output_sampling_ready")]), Ok(Value::Bool(true)))
+    }
     fn model_vocab(&self) -> Res<i64> {
         match helper("model_vocab", self.0, vec![])? {
             Value::Int(i) => Ok(i),
@@ -565,6 +568,11 @@ fn defaults_of(v: &Value) -> Result<crate::api::ServerDefaults, String> {
             None | Some(Value::Null) => None,
             Some(nt) => Some(Box::new(defaults_of(nt)?)),
         },
+        output_sampling_preset: d
+            .get("output_sampling_preset")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_string(),
     })
 }
 

@@ -50,7 +50,7 @@ impl Default for MtpFetchOptions {
 /// (`mtp.fc_hidden.trellis` present without BF16 `mtp.fc_hidden.weight`) and `mtp_fc_hidden_bf16.safetensors` is
 /// not yet present.
 pub fn needs_mtp_patch(checkpoint: &Path) -> bool {
-    if !formats::is_qwen4(checkpoint) {
+    if !formats::is_qwen4_moe(checkpoint) {
         return false;
     }
     if checkpoint.join(OUTPUT_NAME).is_file() {

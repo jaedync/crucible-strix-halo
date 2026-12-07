@@ -133,14 +133,19 @@ pub fn window_refusal(body: &Dict) -> Option<ApiError> {
         return None;
     }
     let windowed = [("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("repetition_penalty", 1.0)];
+    let out = match body.get("output_sampling") {
+        Some(Value::Dict(d)) => Some(d),
+        _ => None,
+    };
+    let non_neutral = |v: Option<&Value>, n: f64| match v {
+        Some(Value::Int(i)) => *i as f64 != n,
+        Some(Value::Float(x)) => *x != n,
+        Some(Value::Big(_)) => true,
+        _ => false,
+    };
     let active: Vec<&str> = windowed
         .iter()
-        .filter(|(f, n)| match body.get(*f) {
-            Some(Value::Int(i)) => *i as f64 != *n,
-            Some(Value::Float(x)) => *x != *n,
-            Some(Value::Big(_)) => true,
-            _ => false,
-        })
+        .filter(|(f, n)| non_neutral(body.get(*f), *n) || out.is_some_and(|d| non_neutral(d.get(*f), *n)))
         .map(|(f, _)| *f)
         .collect();
     let first = active.first()?;
