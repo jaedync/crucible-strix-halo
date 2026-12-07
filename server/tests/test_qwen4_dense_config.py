@@ -102,6 +102,11 @@ def test_detects_nested_and_flat_qwen4_dense_checkpoints(tmp_path: Path):
         ({"num_hidden_layers": 1000000000}, "num_hidden_layers"),
         ({"head_dim": 256, "partial_rotary_factor": 0.25390625}, "rotary_dim"),
         ({"rope_parameters": {"rope_theta": -1.0}}, "rope_theta"),
+        ({"rope_parameters": {"rope_theta": 1e40}}, "rope_theta"),
+        ({"rope_parameters": {"rope_theta": 10**400}}, "rope_theta"),
+        ({"rope_parameters": {"partial_rotary_factor": 10**400}}, "partial_rotary_factor"),
+        ({"head_dim": 10**400}, "head_dim"),
+        ({"hidden_size": 4294969344}, "hidden_size"),
     ],
 )
 def test_qwen4_dense_config_fails_closed_on_invalid_fields(tmp_path: Path, bad_text_cfg: dict, needle: str):
@@ -152,11 +157,14 @@ def test_server_startup_selects_qwen4_27b_and_rejects_dflash_on_dense(tmp_path: 
     with pytest.raises(SystemExit):
         startup.hy4_start(bad_args, parser)
 
-    # Regression (H3): null hidden_size or non-dict text_config must exit cleanly via parser.error, never unhandled TypeError.
+    # Regression (H3, R2 L1): null hidden_size, non-dict text_config, or huge head_dim must exit cleanly via parser.error.
     for bad_doc in (
         {"model_type": "qwen4_text", "hidden_size": None},
         {"model_type": "qwen4", "text_config": "bad"},
         {"model_type": "qwen4", "text_config": {"model_type": "qwen4_moe_text"}},
+        {"model_type": "qwen4_text", "head_dim": 10**400, "partial_rotary_factor": 0.25},
+        {"model_type": "qwen4", "num_experts": 256, "text_config": {"model_type": "qwen4_text"}},
+        {"model_type": "qwen4", "ple_layer_ids": [2], "text_config": {"model_type": "qwen4_text"}},
     ):
         bad_dir = _write_config(tmp_path / f"bad_{abs(hash(json.dumps(bad_doc, sort_keys=True)))}", bad_doc)
         bad_start = argparse.Namespace(checkpoint=bad_dir, engine=None, model_name=None, dflash=None)

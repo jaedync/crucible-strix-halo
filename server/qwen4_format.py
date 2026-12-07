@@ -142,12 +142,21 @@ def is_qwen4_moe(checkpoint) -> bool:
     return hidden == HIDDEN_SIZE
 
 
+# Match C++ kMaxDenseDim (INT32_MAX - 128 + 1) and IEEE-754 float32 max so Python never passes
+# values that overflow C++ int32/float32 parsing or Python int-to-float conversion.
+MAX_DENSE_INT = 2147483520
+MIN_INT32 = -2147483648
+MAX_FLOAT32 = 3.4028234663852886e38
+
+
 def _require_int(cfg: dict[str, Any], key: str, default: int) -> int:
     if key not in cfg:
         return default
     val = cfg[key]
     if isinstance(val, bool) or not isinstance(val, int):
         raise ValueError(f"qwen4 dense field {key} must be an integer, got {type(val).__name__}")
+    if val < MIN_INT32 or val > MAX_DENSE_INT:
+        raise ValueError(f"qwen4 dense field {key} out of int32 range: {val}")
     return val
 
 
@@ -171,14 +180,15 @@ def qwen4_dense_config(checkpoint) -> dict[str, Any]:
     if text_cfg.get("model_type") not in (None, *DENSE_MODEL_TYPES):
         raise ValueError(f"unsupported qwen4 text model_type: {text_cfg.get('model_type')}")
 
-    raw_experts = text_cfg.get("num_experts")
-    if raw_experts is not None:
-        if isinstance(raw_experts, bool) or not isinstance(raw_experts, int) or raw_experts != 0:
-            raise ValueError(f"qwen4 dense forbids num_experts={raw_experts!r}")
-    raw_ple = text_cfg.get("ple_layer_ids")
-    if raw_ple is not None:
-        if not isinstance(raw_ple, list) or len(raw_ple) > 0:
-            raise ValueError(f"qwen4 dense forbids ple_layer_ids={raw_ple!r}")
+    for scope in (config, text_cfg):
+        raw_experts = scope.get("num_experts")
+        if raw_experts is not None:
+            if isinstance(raw_experts, bool) or not isinstance(raw_experts, int) or raw_experts != 0:
+                raise ValueError(f"qwen4 dense forbids num_experts={raw_experts!r}")
+        raw_ple = scope.get("ple_layer_ids")
+        if raw_ple is not None:
+            if not isinstance(raw_ple, list) or len(raw_ple) > 0:
+                raise ValueError(f"qwen4 dense forbids ple_layer_ids={raw_ple!r}")
 
     hidden_size = _require_int(text_cfg, "hidden_size", HIDDEN_SIZE)
     num_layers = _require_int(text_cfg, "num_hidden_layers", 40)
@@ -215,10 +225,22 @@ def qwen4_dense_config(checkpoint) -> dict[str, Any]:
     if rope_params is not None and not isinstance(rope_params, dict):
         raise ValueError("qwen4 dense rope_parameters must be an object or null")
     rope_theta = (rope_params or {}).get("rope_theta", text_cfg.get("rope_theta", 10000000.0))
-    if isinstance(rope_theta, bool) or not isinstance(rope_theta, (int, float)) or not math.isfinite(rope_theta) or rope_theta <= 0:
-        raise ValueError(f"qwen4 dense requires finite rope_theta > 0, got {rope_theta!r}")
+    if (
+        isinstance(rope_theta, bool)
+        or not isinstance(rope_theta, (int, float))
+        or (isinstance(rope_theta, float) and not math.isfinite(rope_theta))
+        or rope_theta <= 0
+        or rope_theta > MAX_FLOAT32
+    ):
+        raise ValueError(f"qwen4 dense requires finite rope_theta in (0, float32_max], got {rope_theta!r}")
     prf = (rope_params or {}).get("partial_rotary_factor", text_cfg.get("partial_rotary_factor", 0.25))
-    if isinstance(prf, bool) or not isinstance(prf, (int, float)) or not math.isfinite(prf) or prf <= 0 or prf > 1.0:
+    if (
+        isinstance(prf, bool)
+        or not isinstance(prf, (int, float))
+        or (isinstance(prf, float) and not math.isfinite(prf))
+        or prf <= 0
+        or prf > 1.0
+    ):
         raise ValueError(f"qwen4 dense requires partial_rotary_factor in (0, 1], got {prf!r}")
     rotary_dim = math.floor(head_dim * prf)
     if rotary_dim <= 0 or rotary_dim % 2 != 0 or rotary_dim > head_dim or rotary_dim > indexer_head_dim:
