@@ -231,6 +231,9 @@ inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_cont
   if (req.max_tokens < 0) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: max_tokens must be nonnegative");
   }
+  if (req.spec < 0 || req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: spec depth out of range");
+  }
   const uint64_t prompt_len = uint64_t(req.ids.size());
   const uint64_t need = req.max_tokens > 0 ? (prompt_len + uint64_t(req.max_tokens) - 1u) : prompt_len;
   if (prompt_len > uint64_t(slot_context) || need > uint64_t(slot_context)) {
@@ -511,6 +514,9 @@ class Inkling2HostSession final : public SessionBackend {
     if (!mtp_weights_ || !r.mtp_state || r.req.spec <= 0) {
       return Step({id});
     }
+    if (r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: spec depth out of range");
+    }
     const int remaining = r.req.max_tokens - r.generated;
     const int room_ctx = r.state.max_ctx - r.state.pos;
     if (remaining <= 1 || room_ctx <= 1 || mtp_weights_->geom.block_size > r.mtp_state->max_ctx - r.mtp_state->pos) {
@@ -731,7 +737,7 @@ class Inkling2HostEngine final : public EngineBackend {
 
   void CopyLogits(int first_row, int rows, float* dst) override {
     const int avail = LogitRows();
-    if (first_row < 0 || rows < 0 || first_row + rows > avail) {
+    if (first_row < 0 || rows < 0 || first_row > avail || rows > avail - first_row || (rows > 0 && !dst)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host plugin: CopyLogits row range out of bounds");
     }
     const size_t vocab = size_t(info_.vocab);
@@ -945,40 +951,58 @@ inline std::string FormatBatchEventJson(const Event& ev, int slot_context_overri
   const auto id = static_cast<unsigned long long>(ev.request_id);
   const auto gen = static_cast<unsigned long long>(ev.slot_generation);
   const int ctx = slot_context_override > 0 ? slot_context_override : ev.slot_context;
-  char buf[512];
   if (ev.kind == CRUCIBLE_EVENT_OPENED) {
-    std::snprintf(buf, sizeof(buf),
-                  "{\"event\":\"opened\",\"request_id\":%llu,\"slot_generation\":%llu,\"slot_context\":%d,"
-                  "\"cached_tokens\":%llu}",
-                  id, gen, ctx, static_cast<unsigned long long>(ev.cached_tokens));
-    return buf;
+    return "{\"event\":\"opened\",\"request_id\":" + std::to_string(id) +
+           ",\"slot_generation\":" + std::to_string(gen) + ",\"slot_context\":" + std::to_string(ctx) +
+           ",\"cached_tokens\":" + std::to_string(static_cast<unsigned long long>(ev.cached_tokens)) + "}";
   }
   if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
-    std::snprintf(buf, sizeof(buf),
-                  "{\"event\":\"token\",\"request_id\":%llu,\"slot_generation\":%llu,\"id\":%d}",
-                  id, gen, ev.token);
-    return buf;
+    return "{\"event\":\"token\",\"request_id\":" + std::to_string(id) +
+           ",\"slot_generation\":" + std::to_string(gen) + ",\"id\":" + std::to_string(ev.token) + "}";
   }
   if (ev.kind == CRUCIBLE_EVENT_DONE) {
     const unsigned long long pt = static_cast<unsigned long long>(ev.prompt_tokens);
     const unsigned long long ct = static_cast<unsigned long long>(ev.completion_tokens);
     const unsigned long long cached = static_cast<unsigned long long>(ev.cached_tokens);
     const unsigned long long prefill_toks = pt >= cached ? (pt - cached) : 0ull;
-    std::string draft_fields;
+    char pf_s[64];
+    char dc_s[64];
+    std::snprintf(pf_s, sizeof(pf_s), "%.9f", std::isfinite(ev.prefill_seconds) ? std::max(0.0, ev.prefill_seconds) : 0.0);
+    std::snprintf(dc_s, sizeof(dc_s), "%.9f", std::isfinite(ev.decode_seconds) ? std::max(0.0, ev.decode_seconds) : 0.0);
+    std::string out;
+    out.reserve(512);
+    out += "{\"event\":\"done\",\"request_id\":";
+    out += std::to_string(id);
+    out += ",\"slot_generation\":";
+    out += std::to_string(gen);
+    out += ",\"prompt_tokens\":";
+    out += std::to_string(pt);
+    out += ",\"completion_tokens\":";
+    out += std::to_string(ct);
+    out += ",\"finish_reason\":\"";
+    out += (ev.stopped ? "stop" : "length");
+    out += "\",\"prefill_seconds\":";
+    out += pf_s;
+    out += ",\"decode_seconds\":";
+    out += dc_s;
+    out += ",\"cache_hit\":";
+    out += (cached ? "true" : "false");
+    out += ",\"cached_tokens\":";
+    out += std::to_string(cached);
+    out += ",\"prefill_tokens\":";
+    out += std::to_string(prefill_toks);
+    out += ",\"cache_bytes\":0,\"restore_seconds\":0.000000000,\"capture_seconds\":0.000000000,\"slot_context\":";
+    out += std::to_string(ctx);
     if (ev.has_draft) {
-      draft_fields = ",\"draft_proposed\":" + std::to_string(ev.draft_proposed) +
-                     ",\"draft_accepted\":" + std::to_string(ev.draft_accepted) +
-                     ",\"spec_steps\":" + std::to_string(ev.draft_steps);
+      out += ",\"draft_proposed\":";
+      out += std::to_string(ev.draft_proposed);
+      out += ",\"draft_accepted\":";
+      out += std::to_string(ev.draft_accepted);
+      out += ",\"spec_steps\":";
+      out += std::to_string(ev.draft_steps);
     }
-    std::snprintf(buf, sizeof(buf),
-                  "{\"event\":\"done\",\"request_id\":%llu,\"slot_generation\":%llu,"
-                  "\"prompt_tokens\":%llu,\"completion_tokens\":%llu,\"finish_reason\":\"%s\","
-                  "\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"cache_hit\":%s,\"cached_tokens\":%llu,"
-                  "\"prefill_tokens\":%llu,\"cache_bytes\":0,\"restore_seconds\":0.000000000,"
-                  "\"capture_seconds\":0.000000000,\"slot_context\":%d%s}",
-                  id, gen, pt, ct, ev.stopped ? "stop" : "length", ev.prefill_seconds, ev.decode_seconds,
-                  cached ? "true" : "false", cached, prefill_toks, ctx, draft_fields.c_str());
-    return buf;
+    out += "}";
+    return out;
   }
   return "{\"event\":\"error\",\"request_id\":" + std::to_string(id) + ",\"slot_generation\":" + std::to_string(gen) +
          ",\"error\":" + JsonQuoteServe(ev.message) + ",\"recoverable\":true}";

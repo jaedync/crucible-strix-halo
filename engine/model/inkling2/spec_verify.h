@@ -4,6 +4,7 @@
 // matching Crucible's exact keyed sampling verify discipline (engine/runtime/sampling_penalty.h MatchAccept).
 #pragma once
 
+#include "arena_plan.h"
 #include "cpu_forward.h"
 #include "geometry.h"
 #include "mtp_cpu_forward.h"
@@ -35,7 +36,7 @@ class Inkling2TapCollector {
       const int app0 = g.target_layer_ids[size_t(k)] - 1;
       if (app0 >= 0 && app0 < 64) app_mask_ |= (uint64_t(1) << app0);
     }
-    const size_t total = size_t(n_tokens) * size_t(g.num_taps) * size_t(g.hidden);
+    const size_t total = CheckedMul3(size_t(n_tokens), size_t(g.num_taps), size_t(g.hidden));
     buf_.assign(total, 0.0f);
   }
 
@@ -54,7 +55,7 @@ class Inkling2TapCollector {
     }
     if (tap_k < 0) return;
     const size_t d = size_t(geom_.hidden);
-    if (token_offset < 0 || chunk_tokens < 0 || token_offset + chunk_tokens > n_tokens_) {
+    if (token_offset < 0 || chunk_tokens < 0 || token_offset > n_tokens_ || chunk_tokens > n_tokens_ - token_offset) {
       throw std::out_of_range("inkling2 spec: tap collector token range out of bounds");
     }
     if (h_chunk.size() != size_t(chunk_tokens) * d) {
@@ -321,6 +322,9 @@ SpecVerifyResult SpeculativeStepCpu(
   if (remaining_tokens <= 0) throw std::invalid_argument("inkling2 spec: remaining_tokens must be positive");
   if (spec_depth < 0 || spec_depth > kInkling2MaxSpecDrafts) {
     throw std::invalid_argument("inkling2 spec: spec_depth out of range");
+  }
+  if (mtp_w && !ValidateMtpAgainstTarget(mtp_w->geom, target_w.geom)) {
+    throw std::invalid_argument("inkling2 spec: MTP geometry incompatible with target geometry");
   }
   const int room_ctx = target_state.max_ctx - target_state.pos;
   if (room_ctx <= 0) throw std::out_of_range("inkling2 spec: target state has no remaining context room");

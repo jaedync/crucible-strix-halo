@@ -86,7 +86,8 @@ class Inkling2GpuSession final : public SessionBackend {
                      const crucible::inkling2::Inkling2MtpDeviceWeights* mtp_dw = nullptr)
       : dw_(dw),
         mtp_dw_(mtp_dw),
-        ws_(dw.geom, std::max(std::max(1, prefill_rows), crucible::inkling2::kInkling2MaxSpecDrafts + 1)),
+        ws_(dw.geom, std::max(std::max(1, prefill_rows), crucible::inkling2::kInkling2MaxSpecDrafts + 1),
+            crucible::inkling2::kInkling2MaxSpecDrafts + 1),
         info_{slots, context, prefill_rows},
         last_logits_(last_logits) {
     if (mtp_dw_) {
@@ -158,7 +159,7 @@ class Inkling2GpuSession final : public SessionBackend {
         logits = crucible::inkling2::RunInkling2ForwardTu(
             dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr, mode, on_app_cb, app_mask);
         if (mtp_dw_ && mtp_ws_ && r.mtp_state && taps) {
-          crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, taps->Data(), int(n), *r.mtp_state, *mtp_ws_, nullptr,
+          crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, taps->Data(), int(n), *r.mtp_state, *mtp_ws_, &ws_,
                                                    nullptr);
         }
       }
@@ -202,7 +203,7 @@ class Inkling2GpuSession final : public SessionBackend {
             dw_, std::vector<int>{r.last_token}, r.state, ws_, true, nullptr,
             crucible::inkling2::ForwardLogitsMode::kAllRows, on_app_cb, app_mask);
         if (mtp_dw_ && mtp_ws_ && r.mtp_state && taps) {
-          crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, taps->Data(), 1, *r.mtp_state, *mtp_ws_, nullptr, nullptr);
+          crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, taps->Data(), 1, *r.mtp_state, *mtp_ws_, &ws_, nullptr);
         }
         r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
@@ -255,13 +256,17 @@ class Inkling2GpuSession final : public SessionBackend {
     if (!mtp_dw_ || !mtp_ws_ || !rollback_ || !r.mtp_state || r.req.spec <= 0 || !dw_.dense_embed) {
       return Step({id});
     }
+    if (r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: spec depth out of range");
+    }
     const int remaining = r.req.max_tokens - r.generated;
     const int room_ctx = r.state.max_ctx - r.state.pos;
     if (remaining <= 1 || room_ctx <= 1 || mtp_dw_->geom.block_size > r.mtp_state->max_ctx - r.mtp_state->pos) {
       return Step({id});
     }
 
-    const int max_drafts = std::min({r.req.spec, remaining - 1, room_ctx - 1, mtp_dw_->geom.block_size - 1});
+    const int max_drafts = std::min({r.req.spec, crucible::inkling2::kInkling2MaxSpecDrafts, remaining - 1,
+                                     room_ctx - 1, mtp_dw_->geom.block_size - 1});
     if (max_drafts <= 0) return Step({id});
 
     auto is_stop = [&](int tok) -> bool {
@@ -310,17 +315,19 @@ class Inkling2GpuSession final : public SessionBackend {
       const crucible::inkling2::SpecVerifyResult res = crucible::inkling2::VerifyDraftRows(
           drafts, verify_logits.data(), vocab, remaining, draw_row, add_prov, rem_prov, is_stop);
 
-      if (res.committed_rows < rows) {
-        rollback_->RestorePreVerify(r.state, nullptr);
-        std::vector<int> accepted_prefix(verify_tokens.begin(), verify_tokens.begin() + res.committed_rows);
-        (void)crucible::inkling2::RunInkling2ForwardTu(
-            dw_, accepted_prefix, r.state, ws_, /*bf16_act_rounding=*/true, nullptr,
-            crucible::inkling2::ForwardLogitsMode::kSkipLogits, nullptr, ~0ULL);
-      }
+      if (!res.done) {
+        if (res.committed_rows < rows) {
+          rollback_->RestorePreVerify(r.state, nullptr);
+          std::vector<int> accepted_prefix(verify_tokens.begin(), verify_tokens.begin() + res.committed_rows);
+          (void)crucible::inkling2::RunInkling2ForwardTu(
+              dw_, accepted_prefix, r.state, ws_, /*bf16_act_rounding=*/true, nullptr,
+              crucible::inkling2::ForwardLogitsMode::kSkipLogits, nullptr, ~0ULL);
+        }
 
-      if (res.committed_rows <= r.mtp_state->max_ctx - r.mtp_state->pos) {
-        crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, taps.Data(), res.committed_rows, *r.mtp_state, *mtp_ws_,
-                                                 nullptr, nullptr);
+        if (res.committed_rows <= r.mtp_state->max_ctx - r.mtp_state->pos) {
+          crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, taps.Data(), res.committed_rows, *r.mtp_state, *mtp_ws_,
+                                                   &ws_, nullptr);
+        }
       }
       r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
       const float* tail_row = verify_logits.data() + size_t(res.committed_rows - 1) * size_t(vocab);
@@ -519,7 +526,7 @@ class Inkling2GpuEngine final : public EngineBackend {
 
   void CopyLogits(int first_row, int rows, float* dst) override {
     const int avail = LogitRows();
-    if (first_row < 0 || rows < 0 || first_row + rows > avail) {
+    if (first_row < 0 || rows < 0 || first_row > avail || rows > avail - first_row || (rows > 0 && !dst)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU plugin: CopyLogits row range out of bounds");
     }
     const size_t vocab = size_t(info_.vocab);

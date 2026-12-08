@@ -581,17 +581,27 @@ static void TestPrefillSkipLogitsAndLastRowOnlyParity() {
   assert(all_logits.size() == toks.size() * size_t(g.unpadded_vocab));
   const std::vector<float> ref_last(all_logits.end() - std::ptrdiff_t(g.unpadded_vocab), all_logits.end());
 
-  // Multi-chunk prefill: chunk 0 uses kSkipLogits (returns empty, skips unembed/D2H),
+  // Multi-chunk prefill with compact ws_prefill (max_logit_rows = 1, R1-M2):
+  // chunk 0 uses kSkipLogits (returns empty, skips unembed/D2H),
   // chunk 1 uses kLastRowOnly (returns only [1, unpadded_vocab]).
   Inkling2DeviceState st_opt(g, 32);
+  Inkling2DeviceWorkspace ws_compact(g, int(toks.size()), /*max_logit_r=*/1);
+  assert(ws_compact.max_logit_rows == 1);
   const std::vector<int> c0(toks.begin(), toks.begin() + 7);
   const std::vector<int> c1(toks.begin() + 7, toks.end());
+  bool saw_k_all_reject = false;
+  try {
+    (void)ForwardTokensGpu(dw, c0, st_opt, ws_compact, false, nullptr, nullptr, ForwardLogitsMode::kAllRows);
+  } catch (const std::out_of_range&) {
+    saw_k_all_reject = true;
+  }
+  assert(saw_k_all_reject);
   const std::vector<float> r0 =
-      ForwardTokensGpu(dw, c0, st_opt, ws, false, nullptr, nullptr, ForwardLogitsMode::kSkipLogits);
+      ForwardTokensGpu(dw, c0, st_opt, ws_compact, false, nullptr, nullptr, ForwardLogitsMode::kSkipLogits);
   assert(r0.empty());
   assert(st_opt.pos == 7);
   const std::vector<float> r1 =
-      ForwardTokensGpu(dw, c1, st_opt, ws, false, nullptr, nullptr, ForwardLogitsMode::kLastRowOnly);
+      ForwardTokensGpu(dw, c1, st_opt, ws_compact, false, nullptr, nullptr, ForwardLogitsMode::kLastRowOnly);
   assert(r1.size() == size_t(g.unpadded_vocab));
   assert(st_opt.pos == int(toks.size()));
 

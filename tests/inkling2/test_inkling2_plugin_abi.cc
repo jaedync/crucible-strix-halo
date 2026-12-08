@@ -794,9 +794,109 @@ int main(int argc, char** argv) {
     CHECK(s0.size() == 10 && s0 == s3);
     CHECK(done_s3.find("\"draft_proposed\":") != std::string::npos);
 
+    // Phase 4A R1-H1 regression: out-of-range OpenRequest::spec (-1 or > kInkling2MaxSpecDrafts) must fail closed
+    // as a recoverable error on Open without poisoning active co-tenant streams!
+    {
+      const std::string open_good =
+          R"({"op":"open","request_id":201,"request":{"ids":[3,5,7],"max_tokens":2,"spec":0}})";
+      CHECK(p.serve_command(srv, open_good.data(), open_good.size()) == CRUCIBLE_OK);
+      const std::string pref_201 = R"({"op":"prefill","request_id":201})";
+      CHECK(p.serve_command(srv, pref_201.data(), pref_201.size()) == CRUCIBLE_OK);
+
+      for (int bad_spec : {-1, crucible::inkling2::kInkling2MaxSpecDrafts + 1}) {
+        const size_t before_bad = lines.size();
+        const std::string open_bad =
+            std::string(R"({"op":"open","request_id":202,"request":{"ids":[3,5],"max_tokens":3,"spec":)") +
+            std::to_string(bad_spec) + "}}";
+        CHECK(p.serve_command(srv, open_bad.data(), open_bad.size()) == CRUCIBLE_OK);
+        CHECK(lines.size() == before_bad + 2);
+        if (lines.size() >= before_bad + 2) {
+          CHECK(lines[before_bad].find("\"event\":\"error\"") != std::string::npos);
+          CHECK(lines[before_bad].find("\"recoverable\":true") != std::string::npos);
+        }
+      }
+      // Co-tenant stream 201 must still complete cleanly (session NOT poisoned!).
+      const size_t before_finish = lines.size();
+      const std::string step_201 = R"({"op":"step","request_ids":[201]})";
+      CHECK(p.serve_command(srv, step_201.data(), step_201.size()) == CRUCIBLE_OK);
+      bool saw_done_201 = false;
+      for (size_t i = before_finish; i < lines.size(); ++i) {
+        if (lines[i].find("\"event\":\"done\"") != std::string::npos &&
+            lines[i].find("\"request_id\":201") != std::string::npos) {
+          saw_done_201 = true;
+        }
+      }
+      CHECK(saw_done_201);
+    }
+
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
     CHECK(stop_code == 0);
+
+    // Phase 4A R1-H1 + R1-H2 direct C++ session/engine regressions (co-tenant survival + CopyLogits INT_MAX overflow).
+    {
+      crucible::ffi::LoadConfig lc;
+      lc.checkpoint = mtp_s;
+      lc.context = 64;
+      crucible::ffi::inkling2::Inkling2HostEngine eng(lc);
+      crucible::ffi::SessionConfig sc;
+      sc.slots = 2;
+      auto sess = eng.CreateSession(sc);
+
+      crucible::ffi::OpenRequest r_ok;
+      r_ok.ids = {3, 5, 7};
+      r_ok.max_tokens = 2;
+      r_ok.spec = 0;
+      (void)sess->Open(1, r_ok);
+      (void)sess->Prefill(1, {}, 0, {});
+
+      for (int bad_spec : {-1, crucible::inkling2::kInkling2MaxSpecDrafts + 1}) {
+        crucible::ffi::OpenRequest r_bad = r_ok;
+        r_bad.spec = bad_spec;
+        bool saw_invalid = false;
+        try {
+          (void)sess->Open(2, r_bad);
+        } catch (const crucible::ffi::Failure& f) {
+          saw_invalid = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+        }
+        CHECK(saw_invalid);
+      }
+      CHECK(!sess->Poisoned());
+      auto ev_ok = sess->Step({1});
+      CHECK(ev_ok.size() == 2 && ev_ok[1].kind == CRUCIBLE_EVENT_DONE);
+
+      // R1-H2: CopyLogits(INT_MAX, 1, ...) must fail closed without signed overflow UB.
+      float dummy = 0.0f;
+      bool saw_oob = false;
+      try {
+        eng.CopyLogits(std::numeric_limits<int>::max(), 1, &dummy);
+      } catch (const crucible::ffi::Failure& f) {
+        saw_oob = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+      }
+      CHECK(saw_oob);
+    }
+
+    // Phase 4A R1-M3 regression: FormatBatchEventJson must never truncate large 64-bit done + draft JSON lines.
+    {
+      crucible::ffi::Event big_done;
+      big_done.kind = CRUCIBLE_EVENT_DONE;
+      big_done.request_id = std::numeric_limits<uint64_t>::max();
+      big_done.slot_generation = std::numeric_limits<uint64_t>::max();
+      big_done.prompt_tokens = std::numeric_limits<uint64_t>::max();
+      big_done.completion_tokens = std::numeric_limits<uint64_t>::max();
+      big_done.cached_tokens = std::numeric_limits<uint64_t>::max() - 100u;
+      big_done.slot_context = 1048576;
+      big_done.prefill_seconds = 123456789.123456789;
+      big_done.decode_seconds = 987654321.987654321;
+      big_done.has_draft = true;
+      big_done.draft_proposed = std::numeric_limits<int64_t>::max();
+      big_done.draft_accepted = std::numeric_limits<int64_t>::max() - 1;
+      big_done.draft_steps = std::numeric_limits<int64_t>::max();
+      const std::string json = crucible::ffi::inkling2::FormatBatchEventJson(big_done, 0);
+      CHECK(json.size() > 512);
+      CHECK(!json.empty() && json.back() == '}');
+      CHECK(json.find("\"spec_steps\":9223372036854775807}") != std::string::npos);
+    }
 
     // Corrupt/incompatible mtp_config alongside mtp.safetensors fails closed with CRUCIBLE_E_CONFIG.
     const fs::path bad_mtp_dir = tmp / "inkling2_tiny_bad_mtp";

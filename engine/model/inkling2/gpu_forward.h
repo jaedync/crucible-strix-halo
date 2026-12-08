@@ -96,7 +96,13 @@ inline std::vector<float> ForwardTokensGpu(
   const int n_tokens = int(tokens.size());
   if (n_tokens == 0) return {};
   if (n_tokens > ws.max_tokens) throw std::out_of_range("inkling2: token batch exceeds workspace max_tokens");
-  if (st.pos < 0 || st.pos + n_tokens > st.max_ctx) {
+  if (logits_mode == ForwardLogitsMode::kAllRows && n_tokens > ws.max_logit_rows) {
+    throw std::out_of_range("inkling2: kAllRows token batch exceeds workspace max_logit_rows");
+  }
+  if (logits_mode == ForwardLogitsMode::kLastRowOnly && ws.max_logit_rows < 1) {
+    throw std::out_of_range("inkling2: workspace max_logit_rows must be positive");
+  }
+  if (st.pos < 0 || st.pos > st.max_ctx || n_tokens > st.max_ctx - st.pos) {
     throw std::out_of_range("inkling2: sequence exceeds GPU state max_ctx");
   }
   for (int tok : tokens) {

@@ -532,6 +532,26 @@ static void TestExceptionSafetyAndBoundsChecks() {
   CHECK_THROWS(ok_tc.RecordApp(kInkling2TinyMtp.target_layer_ids[0] - 1, std::vector<float>(1, 0.0f), 0, 1));
   CHECK_THROWS(ok_tc.RecordApp(kInkling2TinyMtp.target_layer_ids[0] - 1,
                                std::vector<float>(size_t(kInkling2TinyMtp.hidden), 0.0f), 2, 1));
+  // R1-H2 regression: INT_MAX + 1 signed overflow must NOT bypass bounds check or trigger UB/OOB write.
+  CHECK_THROWS(ok_tc.RecordApp(kInkling2TinyMtp.target_layer_ids[0] - 1,
+                               std::vector<float>(size_t(kInkling2TinyMtp.hidden), 0.0f),
+                               std::numeric_limits<int>::max(), 1));
+  CHECK_THROWS(ok_tc.RecordApp(kInkling2TinyMtp.target_layer_ids[0] - 1,
+                               std::vector<float>(size_t(kInkling2TinyMtp.hidden), 0.0f),
+                               1, std::numeric_limits<int>::max()));
+
+  // R1-L2 regression: SpeculativeStepCpu must reject incompatible MTP geometry before indexing target weights.
+  {
+    const Inkling2Weights tw = BuildTinyTargetWeights(61);
+    Inkling2MtpWeights bad_mw = BuildTinyMtpWeights(4, 1600);
+    bad_mw.geom.hidden = tw.geom.hidden * 2;
+    Inkling2State tst(tw.geom, 16);
+    Inkling2MtpState tmst(kInkling2TinyMtp, 16);
+    auto dummy_d = [](size_t, const float*, int) { return 0; };
+    auto noop_f = [](int) {};
+    auto no_stop_f = [](int) { return false; };
+    CHECK_THROWS(SpeculativeStepCpu(tw, &bad_mw, tst, &tmst, 1, 2, 4, false, dummy_d, noop_f, noop_f, no_stop_f));
+  }
 
   Inkling2State st(kInkling2Tiny, 16);
   Inkling2RollbackLog rb;

@@ -288,16 +288,21 @@ struct Inkling2WorkspacePlan {
   size_t max_vocab_pad = 0;
   size_t max_io = 0;
   size_t exl3_r = 0;
+  size_t max_logit_rows = 0;
   size_t pool_bytes = 0;
 };
 
 inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
     const Inkling2Geometry& g, int max_r, size_t lin_job_bytes = 128, size_t gemv_item_bytes = 16,
-    size_t xf_item_bytes = 12, size_t prep_param_bytes = 256) {
+    size_t xf_item_bytes = 12, size_t prep_param_bytes = 256, int max_logit_r = 0) {
   if (!g.IsValid() || max_r <= 0) {
     throw std::invalid_argument("inkling2: invalid workspace geometry or max_tokens");
   }
+  if (max_logit_r < 0 || max_logit_r > max_r) {
+    throw std::invalid_argument("inkling2: invalid workspace max_logit_rows");
+  }
   const size_t r = size_t(max_r);
+  const size_t logit_r = size_t(max_logit_r > 0 ? max_logit_r : max_r);
   const size_t d = size_t(g.hidden);
   const size_t q_dim = CheckedDimProd(g.q_heads, g.head_dim);
   const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
@@ -347,7 +352,7 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
   add(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float)));       // expert_gu
   add(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float)));  // expert_act
   add(CheckedMul4(r, size_t(g.top_k), d, sizeof(float)));               // expert_out
-  add(CheckedMul3(r, max_vocab_pad, sizeof(float)));                    // logits
+  add(CheckedMul3(logit_r, max_vocab_pad, sizeof(float)));              // logits
 
   add(CheckedMul3(exl3_r, max_io, sizeof(uint16_t)));  // exl3_xh
   add(CheckedMul3(exl3_r, max_io, sizeof(float)));     // exl3_partial
@@ -358,7 +363,7 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
   add(CheckedMul3(exl3_r, io_blocks, xf_item_bytes));  // exl3_out_xf
   add(CheckedMulBytes(size_t(g.LogicalApps()), prep_param_bytes));  // attn_prep_params
 
-  return {max_vocab_pad, max_io, exl3_r, off};
+  return {max_vocab_pad, max_io, exl3_r, logit_r, off};
 }
 
 }  // namespace crucible::inkling2

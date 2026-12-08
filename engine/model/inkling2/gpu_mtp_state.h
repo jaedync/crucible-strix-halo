@@ -20,7 +20,7 @@
 namespace crucible::inkling2 {
 
 inline constexpr int kMaxMtpTaps = 16;
-inline constexpr int kMaxMtpHeadDim = 256;
+inline constexpr int kMaxMtpHeadDim = 128;  // Matches kMaxHeadDim enforced in WarmMtpContextGpu/ProposeMtpBlockGpu.
 
 struct DeviceMtpLayerWeights {
   bool is_local = false;
@@ -363,6 +363,7 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
 // Device rollback buffer for exact GPU speculative verify rollback.
 // Saves pre-verify short-conv rings and the <= verify_rows overwritten sliding-window KV slots
 // so rejected speculative tokens can be rolled back cleanly without copying full-attention KV.
+// Uses simple per-slot D2D copies for Phase 4A correctness; Phase 4B can coalesce into a single snapshot kernel.
 struct Inkling2DeviceRollbackBuffer {
   Inkling2Geometry geom;
   int max_rows = 0;
