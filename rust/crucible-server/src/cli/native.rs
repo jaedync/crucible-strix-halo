@@ -7,6 +7,7 @@ use super::api_key::NativeKeyGate;
 use super::memory_fit::{self, Holder, MemoryFit};
 use super::sd_notify::{Fatal, Fault, LogFn, WatchTarget};
 use super::startup::{Call, Class, Raised, Startup, Stream, A, R};
+use crate::draft_capture::DraftCapture;
 use crate::listener::Server;
 use crate::service::{Capture, KeyGate, Service, ServiceOptions, StderrLog};
 use crate::traits::{Backend, Tokenizer};
@@ -53,18 +54,11 @@ pub enum NativeObj {
     Backend(Arc<dyn ServeBackend>),
     Service(Arc<Service>),
     Server(Arc<NativeServer>),
-    Capture(Arc<dyn Capture>),
+    Capture(Arc<DraftCapture>),
     Vision(Value),
     Defaults(crate::api::ServerDefaults),
     KeyGate(Arc<dyn KeyGate>),
     Handlers(Arc<OldHandlers>),
-}
-
-fn not_built(what: &str) -> Raised {
-    Raised::native(
-        "RuntimeError",
-        format!("{what} is not built into crucible-server yet (Pillar 2 M2: the lead wires it in a later step)"),
-    )
 }
 
 // ---- signals: REPORT C #8, the first SIGTERM or SIGINT starts the stop; later ones are ignored ----
@@ -351,11 +345,33 @@ impl Startup for NativeStartup {
         }
         Ok(())
     }
-    fn draft_capture(&mut self, _call: Call<NativeObj>) -> R<NativeObj> {
-        Err(not_built("the draft capture (server/draft_capture.py DraftCapture)"))
+    fn draft_capture(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
+        let dir = match call.args.first() {
+            Some(A::Path(s)) | Some(A::V(Value::Str(s))) => {
+                if s.starts_with('/') {
+                    PathBuf::from(s)
+                } else {
+                    self.cwd().join(s)
+                }
+            }
+            _ => return Err(Raised::native("ValueError", "draft capture needs a directory path")),
+        };
+        let mode = kw_str(&call, "mode").unwrap_or_default();
+        let max_bytes = match kw_int(&call, "max_bytes") {
+            Some(n) if n >= 0 => n as u64,
+            Some(_) => return Err(Raised::native("ValueError", "draft capture max_bytes must be non-negative")),
+            None => 8u64 << 30,
+        };
+        let draft_stats = kw_bool(&call, "draft_stats");
+        let cap = DraftCapture::new(dir, &mode, max_bytes, draft_stats)
+            .map_err(|e| Raised::native(e.kind, e.message))?;
+        Ok(NativeObj::Capture(Arc::new(cap)))
     }
-    fn capture_mode(&mut self, _capture: &NativeObj) -> R<String> {
-        Err(not_built("the draft capture (server/draft_capture.py DraftCapture)"))
+    fn capture_mode(&mut self, capture: &NativeObj) -> R<String> {
+        match capture {
+            NativeObj::Capture(c) => Ok(c.mode().to_string()),
+            _ => Err(Raised::native("TypeError", "not a draft capture")),
+        }
     }
     fn tokenizer(&mut self, call: Call<NativeObj>) -> R<NativeObj> {
         (self.tokenizer_factory)(&call).map(NativeObj::Tokenizer)
@@ -472,7 +488,7 @@ impl Startup for NativeStartup {
             Some(NativeObj::KeyGate(k)) => Some(k.clone()),
             _ => None,
         };
-        let capture = match kw_obj(&call, "capture") {
+        let capture: Option<Arc<dyn Capture>> = match kw_obj(&call, "capture") {
             Some(NativeObj::Capture(c)) => Some(c.clone()),
             _ => None,
         };
@@ -546,8 +562,12 @@ impl Startup for NativeStartup {
         Ok(())
     }
     fn close(&mut self, obj: &NativeObj) -> R<()> {
-        if let NativeObj::Backend(b) = obj {
-            b.close();
+        match obj {
+            NativeObj::Backend(b) => b.close(),
+            NativeObj::Capture(c) => {
+                c.close().map_err(|e| Raised::native(e.kind, e.message))?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -738,6 +758,7 @@ mod tests {
     /// Whether the next fake engine stops 300 ms after it starts (else it runs until close).
     static ENGINE_STOPS: AtomicBool = AtomicBool::new(true);
     static ENGINE_CLOSED: AtomicBool = AtomicBool::new(false);
+    static DRAFT_DETAIL_SET: AtomicBool = AtomicBool::new(false);
 
     struct FakeEngine {
         started: Instant,
@@ -782,7 +803,9 @@ mod tests {
         fn session_pair(&self) -> Option<(i64, i64)> {
             Some((0, 1))
         }
-        fn set_draft_detail(&self, _on: bool) {}
+        fn set_draft_detail(&self, on: bool) {
+            DRAFT_DETAIL_SET.store(on, Ordering::SeqCst);
+        }
         fn set_ping_idle_seconds(&self, _seconds: f64) {}
         fn close(&self) {
             ENGINE_CLOSED.store(true, Ordering::SeqCst);
@@ -967,5 +990,55 @@ mod tests {
         s.backend_factory = Some(fake_engine);
         assert_eq!(crate::cli::run::main(&mut s), crate::cli::startup::Flow::Return(2));
         assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn draft_capture_and_stats_start_through_cli_and_release_lock_on_exit() {
+        let _guard = NATIVE_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ENGINE_STOPS.store(true, Ordering::SeqCst);
+        ENGINE_CLOSED.store(false, Ordering::SeqCst);
+        DRAFT_DETAIL_SET.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("crucible-native-dc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let port = free_port();
+        let dir_s = dir.to_string_lossy().into_owned();
+        let argv = [
+            "crucible-server",
+            "/nonexistent-checkpoint",
+            "--no-update-check",
+            "--draft-capture",
+            &dir_s,
+            "--draft-stats",
+            "--port",
+            &port.to_string(),
+        ];
+        let mut s = NativeStartup::new(argv.iter().map(|a| a.to_string()).collect());
+        s.tokenizer_factory = fake_tokenizer;
+        s.backend_factory = Some(fake_engine);
+        assert_eq!(crate::cli::run::main(&mut s), crate::cli::startup::Flow::Return(3));
+        assert!(ENGINE_CLOSED.load(Ordering::SeqCst));
+        assert!(DRAFT_DETAIL_SET.load(Ordering::SeqCst));
+        assert!(dir.join(".gitignore").exists());
+        assert!(dir.join(".lock").exists());
+        // Lock was released cleanly on exit: another DraftCapture can acquire it immediately.
+        let cap = DraftCapture::new(dir.clone(), "counts", 8u64 << 30, true).expect("lock released");
+        // While held, a second CLI start exits 2 (lock contention).
+        let port2 = free_port();
+        let argv2 = [
+            "crucible-server",
+            "/nonexistent-checkpoint",
+            "--no-update-check",
+            "--draft-capture",
+            &dir_s,
+            "--draft-stats",
+            "--port",
+            &port2.to_string(),
+        ];
+        let mut s2 = NativeStartup::new(argv2.iter().map(|a| a.to_string()).collect());
+        s2.tokenizer_factory = fake_tokenizer;
+        s2.backend_factory = Some(fake_engine);
+        assert_eq!(crate::cli::run::main(&mut s2), crate::cli::startup::Flow::Return(2));
+        cap.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

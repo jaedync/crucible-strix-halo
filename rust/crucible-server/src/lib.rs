@@ -11,6 +11,7 @@ pub mod anthropic;
 pub mod api;
 pub mod cli;
 pub mod conn;
+pub mod draft_capture;
 pub mod error;
 pub mod handler;
 pub mod hosts;

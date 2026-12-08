@@ -1,0 +1,617 @@
+//! Native mirror of v0.42.13 `server/tests/test_draft_capture.py`, `test_draft_capture_leak.py`,
+//! `test_draft_stats.py`, plus `NativeStartup::draft_capture()` / `close()` end-to-end wiring tests.
+use crucible_chat::pyjson;
+use crucible_chat::{Dict, Value};
+use crucible_server::cli::native::NativeStartup;
+use crucible_server::cli::run;
+use crucible_server::cli::startup::{Call, Flow, Startup, A};
+use crucible_server::draft_capture::canary::{canary, canary_bytes, format_utc_day, day_start_epoch};
+use crucible_server::draft_capture::stats::{parse_detail, read_doc, ROWS_MAX};
+use crucible_server::draft_capture::{
+    read_spool, spool_header, valid_counts, without_canary, DraftCapture, BLOCKS, RECORD_HEADER_SIZE, SPOOL_MAGIC,
+};
+use crucible_server::service::Capture;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const DAY: f64 = 1_760_400_000.0; // 2025-10-14 00:00:00 UTC
+const SECRET: &[i64] = &[248_045, 77, 88, 99, 123_456, 248_046];
+const PINNED_CANARY_SHA256: &str = "8294a84ecb9b205fa42ee9d696d20eda7f78fda87255e89506b0cf5f3299a6aa";
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Create an isolated temp directory OUTSIDE any git work tree (under `/tmp`).
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from("/tmp").join(format!("crucible-dc-test-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixed_clock(ts: f64) -> Arc<dyn Fn() -> f64 + Send + Sync> {
+    Arc::new(move || ts)
+}
+
+fn doc_numbers_only(value: &Value, key: Option<&str>) -> bool {
+    match value {
+        Value::Dict(map) => map.iter().all(|(k, v)| doc_numbers_only(v, Some(k.as_str()))),
+        Value::List(items) => items.iter().all(|v| matches!(v, Value::Int(_))),
+        Value::Str(s) => matches!(key, Some("day" | "granularity")) || (key == Some("canary") && s == canary()),
+        Value::Int(_) | Value::Float(_) => true,
+        _ => false,
+    }
+}
+
+fn stats_numbers_only(value: &Value, key: Option<&str>) -> bool {
+    match value {
+        Value::Dict(map) => map.iter().all(|(k, v)| stats_numbers_only(v, Some(k.as_str()))),
+        Value::List(items) => items.iter().all(|v| stats_numbers_only(v, key)),
+        Value::Str(s) => key == Some("day") || (key == Some("canary") && s == canary()),
+        Value::Int(_) => true,
+        _ => false,
+    }
+}
+
+fn make_event(rows: &[[i64; 4]], misses: &[[i64; 4]], tokens: i64, cut: i64, lookup: i64) -> Value {
+    let mut d = Dict::new();
+    d.insert("event".into(), Value::Str("done".into()));
+    d.insert("completion_tokens".into(), Value::Int(tokens));
+    d.insert(
+        "draft_tally".into(),
+        Value::List(rows.iter().map(|r| Value::List(r.iter().copied().map(Value::Int).collect())).collect()),
+    );
+    d.insert(
+        "draft_miss".into(),
+        Value::List(misses.iter().map(|m| Value::List(m.iter().copied().map(Value::Int).collect())).collect()),
+    );
+    d.insert("draft_detail_cut".into(), Value::Int(cut));
+    d.insert("draft_lookup_rounds".into(), Value::Int(lookup));
+    d.insert("draft_pos_proposed".into(), Value::List([11, 9, 7, 5, 4, 2, 2].into_iter().map(Value::Int).collect()));
+    d.insert("draft_pos_tested".into(), Value::List([11, 9, 6, 4, 2, 1, 0].into_iter().map(Value::Int).collect()));
+    d.insert("draft_pos_accepted".into(), Value::List([9, 6, 4, 2, 1, 0, 0].into_iter().map(Value::Int).collect()));
+    d.insert("draft_len_hist".into(), Value::List([0, 2, 2, 2, 1, 2, 0, 2].into_iter().map(Value::Int).collect()));
+    Value::Dict(d)
+}
+
+fn as_int(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+fn int_list(v: Option<&Value>) -> Vec<i64> {
+    v.and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .map(|x| as_int(Some(x)).unwrap())
+        .collect()
+}
+
+fn visible_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != ".lock" && n != ".gitignore")
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn canary_matches_pinned_sha256_and_utc_day_math() {
+    let digest = Sha256::digest(canary_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    assert_eq!(hex, PINNED_CANARY_SHA256);
+    assert_eq!(format_utc_day(DAY + 60.0), "2025-10-14");
+    assert_eq!(format_utc_day(DAY + 86_400.0 + 10.0), "2025-10-15");
+    assert_eq!(day_start_epoch("2025-10-14").unwrap(), DAY as i64);
+    assert_eq!(day_start_epoch("2025-10-15").unwrap(), (DAY as i64) + 86_400);
+}
+
+#[test]
+fn counts_are_numbers_only_by_class_and_day() {
+    let s = Scratch::new("counts");
+    let root = s.0.join("cap");
+    let cap = DraftCapture::with_clock(root.clone(), "counts", 8 << 30, false, fixed_clock(DAY + 60.0)).unwrap();
+    cap.record_turn(true, false, SECRET, &[248_058, 1, 129, 248_059]).unwrap();
+    cap.record_turn(false, true, SECRET, &[5, 6]).unwrap();
+    cap.close().unwrap();
+
+    assert_eq!(visible_files(&root), vec!["draft-counts-2025-10-14.json"]);
+    assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+    let file = root.join("draft-counts-2025-10-14.json");
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let text = fs::read_to_string(&file).unwrap();
+    let doc = pyjson::loads(&text).unwrap();
+    assert!(doc_numbers_only(&doc, None));
+    let Value::Dict(ref map) = doc else { panic!("expected dict") };
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, vec!["block", "canary", "categories", "day", "granularity", "vocab"]);
+
+    let cats = map.get("categories").unwrap().as_dict().unwrap();
+    let tool = cats.get("tool").unwrap().as_dict().unwrap();
+    assert_eq!(as_int(tool.get("sequences")), Some(1));
+    assert_eq!(as_int(tool.get("tokens")), Some(4));
+    let counts = int_list(tool.get("counts"));
+    assert_eq!(counts.len(), BLOCKS);
+    assert_eq!((counts[0], counts[1], counts[1937]), (1, 1, 2));
+    assert_eq!(as_int(cats.get("chat+think").unwrap().as_dict().unwrap().get("tokens")), Some(2));
+    assert!(!text.contains("123456"));
+}
+
+#[test]
+fn new_day_starts_new_file_and_restart_adds_to_day() {
+    let s = Scratch::new("days");
+    let now = Arc::new(Mutex::new(DAY + 10.0));
+    let clk = {
+        let now = now.clone();
+        Arc::new(move || *now.lock().unwrap()) as Arc<dyn Fn() -> f64 + Send + Sync>
+    };
+    for _ in 0..2 {
+        let cap = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, clk.clone()).unwrap();
+        cap.record_turn(false, false, &[], &[1, 2, 3]).unwrap();
+        cap.close().unwrap();
+    }
+    *now.lock().unwrap() = DAY + 86_400.0 + 10.0;
+    let cap = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, clk).unwrap();
+    cap.record_turn(false, false, &[], &[1]).unwrap();
+    cap.close().unwrap();
+
+    let d14 = pyjson::loads(&fs::read_to_string(s.0.join("draft-counts-2025-10-14.json")).unwrap()).unwrap();
+    let d15 = pyjson::loads(&fs::read_to_string(s.0.join("draft-counts-2025-10-15.json")).unwrap()).unwrap();
+    assert_eq!(
+        as_int(d14.as_dict().unwrap().get("categories").unwrap().as_dict().unwrap().get("chat").unwrap().as_dict().unwrap().get("tokens")),
+        Some(6)
+    );
+    assert_eq!(
+        as_int(d15.as_dict().unwrap().get("categories").unwrap().as_dict().unwrap().get("chat").unwrap().as_dict().unwrap().get("tokens")),
+        Some(1)
+    );
+}
+
+#[test]
+fn bad_ids_modes_and_paths_are_refused() {
+    let s = Scratch::new("bad");
+    let cap = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    assert!(cap.record_turn(false, false, &[], &[248_320]).is_err());
+    assert!(cap.record_turn(false, false, &[], &[-1]).is_err());
+    // Counts mode ignores invalid prompt IDs because it never reads prompts.
+    assert!(cap.record_turn(false, false, &[-999, 999_999], &[3]).is_ok());
+    cap.close().unwrap();
+
+    assert!(DraftCapture::new(PathBuf::from("relative"), "counts", 8 << 30, false).is_err());
+    for bad_mode in ["text", "token", "Tokens", "tokens ", ""] {
+        assert!(DraftCapture::new(s.0.clone(), bad_mode, 8 << 30, false).is_err());
+    }
+}
+
+#[test]
+fn bad_day_file_moves_aside_with_canary_and_day_starts_empty() {
+    let bad_inputs = [
+        "{not json".to_string(),
+        r#"{"day":"2025-10-14","granularity":"block","categories":{"chat":{"sequences":1,"tokens":1,"counts":[1,2]}}}"#.to_string(),
+        format!(
+            r#"{{"day":"2025-10-14","granularity":"block","vocab":248320,"block":128,"categories":{{"text":{{"sequences":1,"tokens":1,"counts":[{}]}}}}"#,
+            vec!["0"; BLOCKS].join(",")
+        ),
+    ];
+    for (idx, bad) in bad_inputs.iter().enumerate() {
+        let s = Scratch::new(&format!("badday-{idx}"));
+        fs::write(s.0.join("draft-counts-2025-10-14.json"), bad).unwrap();
+        let cap = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).unwrap();
+        cap.record_turn(false, false, &[], &[1]).unwrap();
+        cap.close().unwrap();
+
+        let doc = pyjson::loads(&fs::read_to_string(s.0.join("draft-counts-2025-10-14.json")).unwrap()).unwrap();
+        assert_eq!(
+            as_int(doc.as_dict().unwrap().get("categories").unwrap().as_dict().unwrap().get("chat").unwrap().as_dict().unwrap().get("tokens")),
+            Some(1)
+        );
+        let aside = fs::read_to_string(s.0.join("draft-counts-2025-10-14.json.bad")).unwrap();
+        assert!(aside.contains(canary()));
+    }
+}
+
+#[test]
+fn without_canary_drops_only_canary_key() {
+    let s = Scratch::new("nocan");
+    let cap = DraftCapture::with_clock(s.0.join("cap"), "counts", 8 << 30, false, fixed_clock(DAY + 60.0)).unwrap();
+    cap.record_turn(false, false, &[], &[1]).unwrap();
+    cap.close().unwrap();
+
+    let doc = pyjson::loads(&fs::read_to_string(s.0.join("cap/draft-counts-2025-10-14.json")).unwrap()).unwrap();
+    assert!(doc.as_dict().unwrap().contains_key("canary"));
+    assert!(!valid_counts(&doc, "2025-10-14"));
+    let body = without_canary(&doc);
+    assert!(doc.as_dict().unwrap().contains_key("canary"));
+    assert!(!body.as_dict().unwrap().contains_key("canary"));
+    assert!(valid_counts(&body, "2025-10-14"));
+
+    let mut extra = doc.as_dict().unwrap().clone();
+    extra.insert("extra".into(), Value::Int(1));
+    assert!(!valid_counts(&without_canary(&Value::Dict(extra)), "2025-10-14"));
+    assert_eq!(pyjson::dumps(&without_canary(&Value::List(vec![Value::Int(1)]))), "[1]");
+    assert!(matches!(without_canary(&Value::Null), Value::Null));
+}
+
+#[test]
+fn one_writer_per_directory_and_unsafe_dirs_refused() {
+    let s = Scratch::new("lock");
+    let first = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    let err = DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, fixed_clock(DAY))
+        .err()
+        .expect("second writer must fail");
+    assert_eq!(err.kind, "RuntimeError");
+    first.close().unwrap();
+    DraftCapture::with_clock(s.0.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).unwrap().close().unwrap();
+
+    let open_dir = s.0.join("open");
+    fs::create_dir(&open_dir).unwrap();
+    fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(DraftCapture::new(open_dir, "counts", 8 << 30, false).is_err());
+
+    let priv_dir = s.0.join("private");
+    fs::create_dir(&priv_dir).unwrap();
+    fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = s.0.join("link");
+    symlink(&priv_dir, &link).unwrap();
+    assert!(DraftCapture::new(link, "counts", 8 << 30, false).is_err());
+
+    let bad_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+    assert!(DraftCapture::with_clock_and_uid(priv_dir, "counts", 8 << 30, false, fixed_clock(DAY), bad_uid).is_err());
+}
+
+#[test]
+fn file_times_are_day_start_for_counts_and_spool() {
+    let s = Scratch::new("times");
+    let cdir = s.0.join("c");
+    let cap = DraftCapture::with_clock(cdir.clone(), "counts", 8 << 30, false, fixed_clock(DAY + 3.0 * 3600.0 + 17.0))
+        .unwrap();
+    cap.record_turn(false, false, &[], &[1]).unwrap();
+    cap.close().unwrap();
+    let meta = fs::metadata(cdir.join("draft-counts-2025-10-14.json")).unwrap();
+    assert_eq!((meta.mtime(), meta.atime()), (DAY as i64, DAY as i64));
+
+    let tdir = s.0.join("t");
+    let cap = DraftCapture::with_clock(tdir.clone(), "tokens", 8 << 30, false, fixed_clock(DAY + 7000.0)).unwrap();
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    cap.close().unwrap();
+    let smeta = fs::metadata(tdir.join("draft-tokens-2025-10-14.bin")).unwrap();
+    assert_eq!(smeta.mtime(), DAY as i64);
+}
+
+#[test]
+fn tokens_spool_cap_counts_all_files_and_upgrades_old_dct1() {
+    let s = Scratch::new("spool");
+    let root = s.0.join("spool");
+    let cap = DraftCapture::with_clock(root.clone(), "tokens", 200, false, fixed_clock(DAY + 5.0)).unwrap();
+    cap.record_turn(true, true, SECRET, &[1, 2]).unwrap();
+    cap.record_turn(false, false, &vec![3; 60], &[4]).unwrap(); // over 200-byte cap: dropped
+    assert_eq!(cap.dropped(), 1);
+    cap.close().unwrap();
+
+    let sp = root.join("draft-tokens-2025-10-14.bin");
+    assert_eq!(fs::metadata(&sp).unwrap().permissions().mode() & 0o777, 0o600);
+    let data = fs::read(&sp).unwrap();
+    assert_eq!(data.len(), spool_header().len() + RECORD_HEADER_SIZE + 4 * 8);
+    assert_eq!(read_spool(&sp).unwrap(), vec![("tool+think".to_string(), SECRET.to_vec(), vec![1, 2])]);
+
+    // Multi-file cap check
+    let s2 = Scratch::new("spool-cap");
+    fs::write(s2.0.join("draft-tokens-2025-10-13.bin"), vec![b'x'; 500]).unwrap();
+    let cap2 = DraftCapture::with_clock(s2.0.clone(), "tokens", 600, false, fixed_clock(DAY)).unwrap();
+    cap2.record_turn(false, false, &vec![1; 40], &[2]).unwrap();
+    assert_eq!(cap2.dropped(), 1);
+    cap2.close().unwrap();
+
+    // Old DCT1 spool upgrades to DCT2 + canary while preserving records
+    let s3 = Scratch::new("dct1");
+    let old_sp = s3.0.join("draft-tokens-2025-10-14.bin");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(SPOOL_MAGIC);
+    raw.push(0);
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&7u32.to_le_bytes());
+    raw.extend_from_slice(&8u32.to_le_bytes());
+    fs::write(&old_sp, &raw).unwrap();
+    fs::set_permissions(&old_sp, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read_spool(&old_sp).unwrap(), vec![("chat".to_string(), vec![7], vec![8])]);
+
+    let cap3 = DraftCapture::with_clock(s3.0.clone(), "tokens", 8 << 30, false, fixed_clock(DAY + 5.0)).unwrap();
+    cap3.record_turn(false, false, &[9], &[10]).unwrap();
+    cap3.close().unwrap();
+    let upgraded = fs::read(&old_sp).unwrap();
+    assert!(upgraded.windows(canary_bytes().len()).any(|w| w == canary_bytes()));
+    assert_eq!(
+        read_spool(&old_sp).unwrap(),
+        vec![("chat".to_string(), vec![7], vec![8]), ("chat".to_string(), vec![9], vec![10])]
+    );
+
+    // Wrong canary in DCT2 is refused
+    let bad_sp = s3.0.join("wrong.bin");
+    let mut bad_raw = b"DCT2".to_vec();
+    bad_raw.extend(vec![b'x'; canary_bytes().len()]);
+    bad_raw.extend_from_slice(&raw[4..]);
+    fs::write(&bad_sp, &bad_raw).unwrap();
+    assert!(read_spool(&bad_sp).is_err());
+}
+
+#[test]
+fn canary_present_in_every_file_and_git_worktree_refused() {
+    let s = Scratch::new("leak");
+    let cap_dir = s.0.join("cap");
+    let cap = DraftCapture::with_clock(cap_dir.clone(), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap();
+    cap.record_turn(false, false, &[1], &[2, 3]).unwrap();
+    cap.record_draft_events(false, false, &[make_event(&[[70, 1, 3, 2]], &[], 40, 0, 0)]).unwrap();
+    cap.close().unwrap();
+
+    let files: Vec<PathBuf> = fs::read_dir(&cap_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    assert!(files.len() >= 3); // .lock, .gitignore, draft-counts-*, draft-stats-*
+    for p in files {
+        let bytes = fs::read(&p).unwrap();
+        assert!(bytes.windows(canary_bytes().len()).any(|w| w == canary_bytes()), "missing canary in {}", p.display());
+    }
+
+    // Refuse inside a git repo (.git directory)
+    let repo = s.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for sub in ["cap", "a/b/cap", "."] {
+        let err = DraftCapture::new(repo.join(sub), "counts", 8 << 30, false).err().expect("git tree must fail");
+        assert!(err.message.to_lowercase().contains("git"));
+    }
+    assert_eq!(
+        fs::read_dir(&repo).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        vec![".git"]
+    );
+
+    // Refuse inside a linked git worktree (.git file)
+    let wt = s.0.join("wt");
+    fs::create_dir(&wt).unwrap();
+    fs::write(wt.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    assert!(DraftCapture::new(wt.join("deep/cap"), "tokens", 8 << 30, false).is_err());
+    assert!(!wt.join("deep").exists());
+
+    // Refuse symlinked parent into a git tree
+    let link = s.0.join("link");
+    symlink(&repo, &link).unwrap();
+    assert!(DraftCapture::new(link.join("cap"), "counts", 8 << 30, false).is_err());
+}
+
+#[test]
+fn draft_stats_parse_accumulate_bounds_and_migration() {
+    assert!(parse_detail(&make_event(&[[70, 1, 3, 2]], &[[70, 2, 99, 1]], 40, 0, 0)).is_some());
+    assert!(parse_detail(&make_event(&[[248_320, 1, 1, 1]], &[], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&[[1, 0, 1, 1]], &[], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&[[1, 8, 1, 1]], &[], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&[[1, 1, 1, 2]], &[], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&[[1, 1, -1, 0]], &[], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&[], &[[1, 1, 248_320, 1]], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&[], &[[1, 1, 2, 0]], 40, 0, 0)).is_none());
+    assert!(parse_detail(&make_event(&vec![[1, 1, 1, 1]; ROWS_MAX + 1], &[], 40, 0, 0)).is_none());
+    assert!(parse_detail(&Value::Null).is_none());
+
+    let s = Scratch::new("stats");
+    let root = s.0.join("cap");
+    let cap = DraftCapture::with_clock(root.clone(), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap();
+    assert!(cap.has_stats());
+    cap.record_draft_events(true, false, &[make_event(&[[70, 1, 3, 2], [71, 2, 1, 0]], &[[71, 2, 99, 1]], 40, 0, 0)])
+        .unwrap();
+    cap.record_draft_events(true, false, &[make_event(&[[70, 1, 1, 1]], &[[70, 3, 5, 2]], 40, 1, 3)]).unwrap();
+    cap.record_draft_events(false, true, &[make_event(&[], &[], 40, 0, 0)]).unwrap();
+    cap.close().unwrap();
+
+    let sf = root.join("draft-stats-2025-10-14.json");
+    assert_eq!(fs::metadata(&sf).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&sf).unwrap().mtime(), DAY as i64);
+    let text = fs::read_to_string(&sf).unwrap();
+    let doc = pyjson::loads(&text).unwrap();
+    assert!(stats_numbers_only(&doc, None));
+    assert!(read_doc(&text, "2025-10-14").is_some());
+
+    let tool = doc.as_dict().unwrap().get("classes").unwrap().as_dict().unwrap().get("tool").unwrap().as_dict().unwrap();
+    assert_eq!(as_int(tool.get("turns")), Some(2));
+    assert_eq!(as_int(tool.get("rounds")), Some(22));
+    assert_eq!(as_int(tool.get("tokens")), Some(80));
+    assert_eq!(as_int(tool.get("lookup_rounds")), Some(3));
+    assert_eq!(as_int(tool.get("detail_cut")), Some(1));
+    assert_eq!(
+        int_list(tool.get("tok").unwrap().as_dict().unwrap().get("70")),
+        vec![4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]
+    );
+
+    // Table bounds and overflow counting
+    let s2 = Scratch::new("stats-cap");
+    let cap2 = DraftCapture::with_clock(s2.0.join("cap"), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap();
+    cap2.set_stats_limits_for_test(2, 2);
+    cap2.record_draft_events(
+        true,
+        false,
+        &[make_event(
+            &[[1, 1, 1, 1], [2, 1, 1, 1], [3, 1, 1, 1]],
+            &[[1, 1, 9, 1], [2, 2, 9, 1], [3, 3, 9, 4], [1, 1, 9, 2]],
+            40,
+            0,
+            0,
+        )],
+    )
+    .unwrap();
+    cap2.close().unwrap();
+    let doc2 = pyjson::loads(&fs::read_to_string(s2.0.join("cap/draft-stats-2025-10-14.json")).unwrap()).unwrap();
+    let t2 = doc2.as_dict().unwrap().get("classes").unwrap().as_dict().unwrap().get("tool").unwrap().as_dict().unwrap();
+    assert_eq!(t2.get("tok").unwrap().as_dict().unwrap().len(), 2);
+    assert_eq!(as_int(t2.get("detail_cut")), Some(1));
+    assert_eq!(t2.get("miss").unwrap().as_list().unwrap().len(), 2);
+    assert_eq!(int_list(t2.get("overflow")), vec![0, 0, 4, 0, 0, 0, 0]);
+    assert_eq!(as_int(t2.get("miss").unwrap().as_list().unwrap()[0].as_list().unwrap().get(2)), Some(3));
+
+    // Non-UTF-8 existing stats file moves to .bad and turn is counted
+    let s3 = Scratch::new("stats-nonutf8");
+    let cap3 = DraftCapture::with_clock(s3.0.join("cap"), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap();
+    fs::write(s3.0.join("cap/draft-stats-2025-10-14.json"), [0xffu8]).unwrap();
+    cap3.record_draft_events(false, false, &[make_event(&[[70, 1, 3, 2]], &[], 40, 0, 0)]).unwrap();
+    cap3.close().unwrap();
+    assert_eq!(fs::read(s3.0.join("cap/draft-stats-2025-10-14.json.bad")).unwrap(), vec![0xffu8]);
+    let doc3 = pyjson::loads(&fs::read_to_string(s3.0.join("cap/draft-stats-2025-10-14.json")).unwrap()).unwrap();
+    assert_eq!(
+        as_int(
+            doc3.as_dict().unwrap().get("classes").unwrap().as_dict().unwrap().get("chat").unwrap().as_dict().unwrap()
+                .get("tok").unwrap().as_dict().unwrap().get("70").unwrap().as_list().unwrap().first()
+        ),
+        Some(3)
+    );
+}
+
+#[test]
+fn native_startup_wires_draft_capture_and_stops_on_held_lock_or_git_tree() {
+    let s = Scratch::new("native");
+    let cap_dir = s.0.join("cap");
+
+    // 1. Direct NativeStartup::draft_capture() + capture_mode() + close() releases flock
+    let mut ns = NativeStartup::new(vec!["crucible".into()]);
+    let call = Call::new(vec![A::Path(cap_dir.to_string_lossy().into_owned())])
+        .kw("mode", A::str("counts"))
+        .kw("max_bytes", A::int(8i64 << 30))
+        .kw("draft_stats", A::bool(true));
+    let obj = ns.draft_capture(call).expect("native draft_capture must succeed");
+    assert_eq!(ns.capture_mode(&obj).unwrap(), "counts");
+
+    // While held, cli::run::main with --draft-capture exits 2 cleanly before loading tokenizer.
+    let ckpt = s.0.join("ckpt");
+    fs::create_dir(&ckpt).unwrap();
+    let mut ns2 = NativeStartup::new(vec![
+        "crucible".into(),
+        ckpt.to_string_lossy().into_owned(),
+        "--streams".into(),
+        "2".into(),
+        "--draft-capture".into(),
+        cap_dir.to_string_lossy().into_owned(),
+        "--draft-stats".into(),
+    ]);
+    assert_eq!(run::main(&mut ns2), Flow::Return(2));
+
+    // Closing obj via NativeStartup::close releases the lock so a new DraftCapture succeeds.
+    ns.close(&obj).unwrap();
+    DraftCapture::new(cap_dir, "counts", 8 << 30, true).unwrap().close().unwrap();
+
+    // 2. Directory inside a git work tree stops cli::run::main with exit 2 and leaves repo clean.
+    let repo = s.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let target = repo.join("cap");
+    let mut ns3 = NativeStartup::new(vec![
+        "crucible".into(),
+        ckpt.to_string_lossy().into_owned(),
+        "--streams".into(),
+        "2".into(),
+        "--draft-capture".into(),
+        target.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(run::main(&mut ns3), Flow::Return(2));
+    assert!(!target.exists());
+}
+
+#[test]
+fn failed_write_releases_lock_and_leaves_no_temp_file() {
+    let s = Scratch::new("failwrite");
+    let cap_dir = s.0.join("cap");
+    let cap = DraftCapture::with_clock(cap_dir.clone(), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap();
+    cap.record_turn(false, false, &[], &[1, 2]).unwrap();
+    cap.record_draft_events(false, false, &[make_event(&[[70, 1, 1, 1]], &[], 40, 0, 0)]).unwrap();
+    // Make directory read-only so flush fails on temp file creation; close() must still release .lock.
+    fs::set_permissions(&cap_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(cap.flush_stats().is_err());
+    assert!(cap.close().is_err());
+    fs::set_permissions(&cap_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let leftovers: Vec<_> = fs::read_dir(&cap_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+    // Lock must be free again for a new writer.
+    DraftCapture::with_clock(cap_dir, "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap().close().unwrap();
+}
+
+#[test]
+fn capture_trait_records_counts_and_stats_end_to_end() {
+    let s = Scratch::new("trait");
+    let cap_dir = s.0.join("cap");
+    let cap = Arc::new(DraftCapture::with_clock(cap_dir.clone(), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap());
+    let cap_dyn: Arc<dyn Capture> = cap.clone();
+    assert!(cap_dyn.has_stats());
+    cap_dyn.record(true, true, SECRET, &[12, 130]).unwrap();
+    cap_dyn.record_draft(true, true, &[make_event(&[[70, 1, 2, 1]], &[[70, 1, 71, 1]], 20, 0, 1)]).unwrap();
+    cap.close().unwrap();
+
+    let counts = pyjson::loads(&fs::read_to_string(cap_dir.join("draft-counts-2025-10-14.json")).unwrap()).unwrap();
+    assert_eq!(
+        as_int(
+            counts.as_dict().unwrap().get("categories").unwrap().as_dict().unwrap()
+                .get("tool+think").unwrap().as_dict().unwrap().get("tokens")
+        ),
+        Some(2)
+    );
+    let stats = pyjson::loads(&fs::read_to_string(cap_dir.join("draft-stats-2025-10-14.json")).unwrap()).unwrap();
+    assert_eq!(
+        as_int(
+            stats.as_dict().unwrap().get("classes").unwrap().as_dict().unwrap()
+                .get("tool+think").unwrap().as_dict().unwrap().get("turns")
+        ),
+        Some(1)
+    );
+}
+
+#[test]
+fn drop_after_close_does_not_overwrite_newer_writer() {
+    let s = Scratch::new("drop-idempotent");
+    let cap_dir = s.0.join("cap");
+    let first = DraftCapture::with_clock(cap_dir.clone(), "counts", 8 << 30, true, fixed_clock(DAY + 5.0)).unwrap();
+    first.record_turn(false, false, &[], &[10]).unwrap();
+    first.close().unwrap();
+
+    // A second writer takes over and appends a second turn before `first` is dropped.
+    let second = DraftCapture::with_clock(cap_dir.clone(), "counts", 8 << 30, true, fixed_clock(DAY + 10.0)).unwrap();
+    second.record_turn(false, false, &[], &[20, 30]).unwrap();
+    second.close().unwrap();
+
+    // Dropping `first` must be a no-op and must not clobber `second`'s flushed counts.
+    drop(first);
+
+    let counts = pyjson::loads(&fs::read_to_string(cap_dir.join("draft-counts-2025-10-14.json")).unwrap()).unwrap();
+    assert_eq!(
+        as_int(
+            counts.as_dict().unwrap().get("categories").unwrap().as_dict().unwrap()
+                .get("chat").unwrap().as_dict().unwrap().get("tokens")
+        ),
+        Some(3)
+    );
+}
+
