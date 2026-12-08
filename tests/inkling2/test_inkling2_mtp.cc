@@ -1,10 +1,10 @@
 // Host C++20 TDD unit tests for Inkling 2 Mini DSpark MTP drafter:
 // geometry & 1M KV sizing, config.json mtp_config parser, fail-closed 54-tensor pack validator
 // (dense BF16/F16/F32 and EXL3 mul1), and exact CPU oracle (WarmMtpContext + ProposeMtpBlock).
-#include "engine/model/inkling2/cpu_forward.h"
-#include "engine/model/inkling2/mtp_cpu_forward.h"
-#include "engine/model/inkling2/mtp_geometry.h"
-#include "engine/model/inkling2/mtp_pack.h"
+#include "../../engine/model/inkling2/cpu_forward.h"
+#include "../../engine/model/inkling2/mtp_cpu_forward.h"
+#include "../../engine/model/inkling2/mtp_geometry.h"
+#include "../../engine/model/inkling2/mtp_pack.h"
 
 #include <cmath>
 #include <cstdint>

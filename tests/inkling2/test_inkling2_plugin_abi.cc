@@ -1,10 +1,10 @@
 // End-to-end host dlopen ABI verification for libcrucible_inkling2_host.so (crucible_plugin_v1).
 // Verifies symbol table handshake, fail-closed family checks, dense kInkling2Tiny engine/session lifecycle,
 // and batch-v1 serve ready/ping/shutdown lines without any GPU or ROCm dependency.
-#include "engine/ffi/crucible_plugin_v1.h"
-#include "engine/ffi/inkling2_backend.h"
-#include "engine/model/inkling2/geometry.h"
-#include "engine/model/inkling2/tensors.h"
+#include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/ffi/inkling2_backend.h"
+#include "../../engine/model/inkling2/geometry.h"
+#include "../../engine/model/inkling2/tensors.h"
 
 #include <cmath>
 #include <cstdint>
