@@ -22,7 +22,18 @@ pub const FORMAT_FIELD: &str = anthropic::FORMAT_FIELD;
 pub const RENDER_STRICT: bool = anthropic::RENDER_STRICT;
 /// GENERATION: the generation fields that this module maps. seed is a Crucible extension (Anthropic has none) for
 /// repeatable sampling.
-pub const GENERATION: [&str; 7] = ["max_tokens", "temperature", "top_p", "top_k", "stop_sequences", "stream", "seed"];
+pub const GENERATION: [&str; 10] = [
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "stream",
+    "seed",
+    "crucible_ablate",
+    "crucible_loop",
+    "crucible_loop_passes",
+];
 /// HINTS: client hints with no effect on the reply: account, routing and speed hints of the hosted API, and prompt
 /// caching (Crucible caches by itself).
 pub const HINTS: [&str; 7] =
@@ -100,7 +111,7 @@ pub fn chat_body(body: &Value) -> R<Value> {
         api.iter().filter(|(k, _)| anthropic::is_field(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut result = anthropic::chat_dict(&converted)?;
     result.insert("max_tokens".into(), max_tokens.clone());
-    for name in ["temperature", "top_p", "top_k", "seed"] {
+    for name in ["temperature", "top_p", "top_k", "seed", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
         if let Some(value) = api.get(name).filter(|v| !v.is_null()) {
             result.insert(name.into(), value.clone());
         }

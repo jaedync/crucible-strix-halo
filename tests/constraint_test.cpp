@@ -428,6 +428,256 @@ void ChooseKeyedFiltered(ConstraintVocab& vocab) {
   std::puts("PASS: ChooseKeyed with top_p masks before filtering and matches MaskedKeyedDraw");
 }
 
+// Reference mask-before-filter draw (copies legal finite logits and calls sampling::FromLogits) for bit-exact parity.
+int ReferenceMaskedKeyedDraw(std::span<const float> logits, const sampling::Options& options,
+                             std::span<const uint32_t> mask, uint64_t seed, uint64_t position) {
+  std::vector<float> legal_logits;
+  std::vector<int> legal_ids;
+  for (size_t id = 0; id < logits.size(); ++id) {
+    const float v = logits[id];
+    if (std::isnan(v) || v == std::numeric_limits<float>::infinity())
+      throw std::invalid_argument("nonfinite model logits");
+    if (MaskAllows(mask, int(id)) && std::isfinite(v)) {
+      legal_logits.push_back(v);
+      legal_ids.push_back(int(id));
+    }
+  }
+  if (legal_logits.empty()) return -1;
+  return sampling::FromLogits(legal_logits, options, legal_ids).KeyedSample(seed, position);
+}
+
+// Grammar stub that counts FillMask calls and enforces an explicit bitmask.
+class CountingMaskGrammar final : public GrammarState {
+ public:
+  explicit CountingMaskGrammar(std::vector<uint32_t> mask) : mask_(std::move(mask)) {}
+  bool Accept(int token) override {
+    ++accept_calls;
+    if (!MaskAllows(mask_, token)) return false;
+    ++accepted_;
+    return true;
+  }
+  void Rollback(int tokens) override { accepted_ -= tokens; }
+  void FillMask(std::span<uint32_t> words) override {
+    ++fill_mask_calls;
+    for (size_t i = 0; i < words.size(); ++i) words[i] = i < mask_.size() ? mask_[i] : 0u;
+  }
+  bool Terminated() const override { return false; }
+  int fill_mask_calls = 0;
+  int accept_calls = 0;
+
+ private:
+  std::vector<uint32_t> mask_;
+  int accepted_ = 0;
+};
+
+void MaskedKeyedDrawBitExactProperty() {
+  std::mt19937_64 rng(0xC0FFEE42ull);
+  std::normal_distribution<float> normal(0.f, 2.f);
+  const float ninf = -std::numeric_limits<float>::infinity();
+  const float pinf = std::numeric_limits<float>::infinity();
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+  // 1. Counting fast-path regression test: armed + top_k > 0 where all global top-k tokens are legal (and >=1 extra
+  //    legal finite token exists) must match ReferenceMaskedKeyedDraw without calling FillMask().
+  {
+    const int vocab = 64;
+    std::vector<uint32_t> mask(2, ~0u);
+    mask[1] &= ~(1u << 31);  // token 63 illegal, tokens 0..62 legal
+    std::vector<float> logits(vocab, -5.f);
+    for (int t = 0; t < 10; ++t) logits[size_t(t)] = 10.f - float(t) * 0.1f;
+    logits[63] = -10.f;  // illegal token well below top-8
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 8;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 62, false);
+    for (uint64_t pos = 0; pos < 16; ++pos) {
+      const int got = ChooseKeyed(c, logits, opt, 12345, pos);
+      const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, 12345, pos);
+      assert(got == want);
+    }
+    assert(raw->fill_mask_calls == 0);
+    assert(c.counts.fallback_us == 0.0);
+  }
+
+  // 2. When an illegal token enters the global top-k, ChooseKeyed must fall back to FillMask and stay bit-exact.
+  {
+    const int vocab = 64;
+    std::vector<uint32_t> mask(2, ~0u);
+    mask[0] &= ~(1u << 2);  // token 2 illegal
+    std::vector<float> logits(vocab, -5.f);
+    for (int t = 0; t < 12; ++t) logits[size_t(t)] = 10.f - float(t) * 0.1f;
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 8;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 63, false);
+    const int got = ChooseKeyed(c, logits, opt, 99, 7);
+    const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, 99, 7);
+    assert(got == want && got != 2 && raw->fill_mask_calls == 1);
+  }
+
+  // 2b. Large top_k (> kFastTopKMax) must bypass the per-candidate Allows fast path and use FillMask directly,
+  //     avoiding O(k^2) probe stalls while staying bit-identical (H1 regression test).
+  {
+    const int vocab = 256;
+    std::vector<uint32_t> mask(size_t(vocab / 32), ~0u);
+    std::vector<float> tied(size_t(vocab), 1.0f);
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 128;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, vocab - 1, false);
+    const int got = ChooseKeyed(c, tied, opt, 42, 3);
+    const int want = ReferenceMaskedKeyedDraw(tied, opt, mask, 42, 3);
+    assert(got == want);
+    assert(raw->fill_mask_calls == 1);
+    assert(raw->accept_calls == 1);  // only the final chosen token commit; zero Allows() probes
+  }
+
+  // 2c. Full 248,320-vocab tied logits with top_k=100000 must stay bit-exact and skip per-candidate Allows probes.
+  {
+    const int vocab = 248320;
+    std::vector<uint32_t> mask(size_t(vocab / 32), ~0u);
+    std::vector<float> tied(size_t(vocab), 1.0f);
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 100000;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 248046, false);
+    const int got = ChooseKeyed(c, tied, opt, 7, 1);
+    const int want = MaskedKeyedDraw(tied, opt, mask, 7, 1);
+    assert(got == want);
+    assert(raw->fill_mask_calls == 1);
+    assert(raw->accept_calls == 1);
+  }
+
+  // 3. Adversarial edge cases: ties at top_k boundary, legal_count == top_k - 1 / top_k / top_k + 1,
+  //    temperature == 0, short mask, pad bits set, -inf logits, and nonfinite logits on illegal tokens.
+  {
+    const std::vector<int> vocabs{1, 7, 31, 32, 33, 64, 97};
+    for (const int vocab : vocabs) {
+      // Exact ties across legal and illegal tokens.
+      std::vector<float> tied(size_t(vocab), 1.5f);
+      std::vector<uint32_t> mask(size_t(vocab + 31) / 32, ~0u);
+      // Set pad bits deliberately to confirm MaskedKeyedDraw ignores bits past logits.size().
+      if (vocab > 2) mask[0] &= ~(1u << 1);
+      for (const int tk : {0, 1, 2, 4, vocab - 1, vocab, vocab + 5}) {
+        for (const double tp : {0.5, 0.8, 1.0}) {
+          for (const double mp : {0.0, 0.05}) {
+            sampling::Options opt;
+            opt.temperature = 0.7;
+            opt.top_k = tk;
+            opt.top_p = tp;
+            opt.min_p = mp;
+            assert(MaskedKeyedDraw(tied, opt, mask, 777, uint64_t(tk)) ==
+                   ReferenceMaskedKeyedDraw(tied, opt, mask, 777, uint64_t(tk)));
+          }
+        }
+      }
+      // temperature == 0 with MaskedKeyedDraw
+      sampling::Options greedy_opt;
+      greedy_opt.temperature = 0.0;
+      greedy_opt.top_k = 4;
+      assert(MaskedKeyedDraw(tied, greedy_opt, mask, 1, 0) ==
+             ReferenceMaskedKeyedDraw(tied, greedy_opt, mask, 1, 0));
+    }
+
+    // Nonfinite logits on ILLEGAL tokens must still throw "nonfinite model logits" even with top_k > 0.
+    for (const float bad_val : {qnan, pinf}) {
+      for (const int tk : {0, 1, 4}) {
+        std::vector<float> logits(64, 1.0f);
+        logits[50] = bad_val;  // illegal token well after top_k heap fills
+        std::vector<uint32_t> mask{0xFFFFFFFFu, 0x00000000u};  // tokens 32..63 illegal
+        sampling::Options opt;
+        opt.temperature = 0.7;
+        opt.top_k = tk;
+        opt.top_p = 0.8;
+        bool threw = false;
+        try { (void)MaskedKeyedDraw(logits, opt, mask, 1, 0); }
+        catch (const std::invalid_argument& e) { threw = std::string(e.what()) == "nonfinite model logits"; }
+        assert(threw);
+      }
+    }
+
+    // Short mask (fewer words than (vocab+31)/32) and mixed -inf logits.
+    std::vector<float> logits(64, 2.0f);
+    logits[0] = ninf;
+    logits[3] = 5.0f;
+    std::vector<uint32_t> short_mask{0b1001u};  // only tokens 0 (-inf) and 3 (5.0) legal; words >= 1 missing
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_k = 2;
+    assert(MaskedKeyedDraw(logits, opt, short_mask, 5, 1) == 3);
+    short_mask[0] = 0b0001u;  // only -inf token 0 legal
+    assert(MaskedKeyedDraw(logits, opt, short_mask, 5, 1) == -1);
+  }
+
+  // 4. 20,000 randomized property trials across densities, ties, -inf, top_k/top_p/min_p/temperature, and ChooseKeyed.
+  const int ks[] = {0, 1, 2, 3, 5, 8, 16, 32, 64, 80};
+  const double ps[] = {0.1, 0.5, 0.8, 0.95, 1.0};
+  const double ms[] = {0.0, 0.02, 0.1, 0.5};
+  for (int trial = 0; trial < 20000; ++trial) {
+    const int vocab = (trial % 7 == 0) ? 33 : 64;
+    std::vector<float> logits(static_cast<size_t>(vocab));
+    const bool quantized_ties = (trial % 5 == 0);
+    for (int t = 0; t < vocab; ++t) {
+      if (trial % 11 == 0 && (rng() % 4 == 0)) logits[size_t(t)] = ninf;
+      else logits[size_t(t)] = quantized_ties ? float(int(rng() % 7) - 3) : normal(rng);
+    }
+    std::vector<uint32_t> mask(size_t(vocab + 31) / 32, 0u);
+    const int mode = trial % 6;
+    if (mode == 0) {
+      std::fill(mask.begin(), mask.end(), ~0u);
+    } else if (mode == 1) {
+      const int one = int(rng() % uint64_t(vocab));
+      mask[size_t(one) / 32] |= 1u << (one % 32);
+    } else if (mode == 2) {
+      // Exact legal_count near top_k
+      const int target = int(rng() % 10);
+      for (int j = 0; j < target; ++j) {
+        const int idx = int(rng() % uint64_t(vocab));
+        mask[size_t(idx) / 32] |= 1u << (idx % 32);
+      }
+    } else {
+      const double density = std::uniform_real_distribution<double>(0.01, 1.0)(rng);
+      for (int t = 0; t < vocab; ++t)
+        if (std::uniform_real_distribution<double>(0, 1)(rng) < density) mask[size_t(t) / 32] |= 1u << (t % 32);
+    }
+    // Preserve unmasked pad bits on half of trials with vocab % 32 != 0.
+    if (vocab % 32 != 0 && (trial & 1)) mask.back() |= ~((1u << (vocab % 32)) - 1u);
+
+    sampling::Options opt;
+    opt.temperature = (trial % 17 == 0) ? 0.0 : std::uniform_real_distribution<double>(0.1, 1.8)(rng);
+    opt.top_k = ks[trial % 10];
+    opt.top_p = ps[(trial / 10) % 5];
+    opt.min_p = ms[(trial / 50) % 4];
+    const uint64_t seed = rng(), pos = rng() % 50000;
+
+    const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, seed, pos);
+    const int got = MaskedKeyedDraw(logits, opt, mask, seed, pos);
+    assert(got == want);
+
+    if (trial < 2000 && opt.temperature > 0 && want >= 0) {
+      std::vector<uint32_t> clean_mask = mask;
+      if (vocab % 32 != 0) clean_mask.back() &= (1u << (vocab % 32)) - 1u;
+      auto g = std::make_unique<CountingMaskGrammar>(clean_mask);
+      Constraint c(std::move(g), vocab, vocab - 1, false);
+      const int chosen = ChooseKeyed(c, logits, opt, seed, pos);
+      assert(chosen == want);
+    }
+  }
+  std::puts("PASS: MaskedKeyedDraw and ChooseKeyed bit-exact parity across 20,000+ trials and edge cases");
+}
+
 std::string RealTokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_TOKENIZER_JSON")) return path;
   const char* home = std::getenv("HOME");
@@ -511,6 +761,7 @@ int main() {
   PenaltySpan(*vocab);
   LazyDraw();
   ChooseKeyedFiltered(*vocab);
+  MaskedKeyedDrawBitExactProperty();
   Real();
   Hy4Real();
   std::puts("PASS: constraint");

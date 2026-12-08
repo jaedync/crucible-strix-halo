@@ -5,6 +5,24 @@ Releases page of this repository on GitHub. The file `VERSION` has the number of
 checkout. The server shows it at start, in `GET /v1/crucible/version`, and in `GET /v1/models`
 (`crucible_version`). `build/engine/crucible --version` shows the number of the engine build.
 
+## Upgrading from v0.42.13 (or earlier) to v0.43.0
+
+Release `v0.43.0` retires the Python `server/` package and replaces it with the unified zero-Python Rust binary (`build/crucible`) and per-family engine plugins (`build/lib/libcrucible_qwen4.so`, `build/lib/libcrucible_flashnext.so`).
+
+The updater in `v0.42.13` and earlier downloads only `build/engine/crucible` and `build/engine/crucible-qwen4`. If you run `./crucible update` from `v0.42.13`, `build/crucible` is absent at restart, so the updater rolls back safely to `v0.42.13` and holds `v0.43.0`. Complete this one-time cutover with one of the commands below (later `v0.43.x` updates work automatically with `./crucible update`):
+
+- **Release binary install:** inside your install folder (default `~/crucible`), check out `v0.43.0`, fetch the verified binaries and plugins, and refresh the service:
+
+  ```sh
+  git fetch --tags && git checkout v0.43.0 && ./install.sh engine && ./crucible service install
+  ```
+
+- **Source build install** (requires Rust `cargo` 1.88 or newer):
+
+  ```sh
+  git fetch --tags && git checkout v0.43.0 && make -j8 engine crucible && ./crucible service install
+  ```
+
 **Watch for releases.** On GitHub, select Watch, then Custom, then Releases. GitHub sends you a message for each
 new release.
 
@@ -82,8 +100,7 @@ systemctl --user disable --now crucible-update.timer
 ```
 
 After a good update, the timer job restarts the user unit `crucible-server.service` if that unit runs. A restart
-stops the requests that are in progress. The folder `deploy/user-systemd/` has a template for that unit. In the
-template, replace `/usr/bin/python3` with the `python` of your virtual environment if you installed
-`requirements-cpu.txt` in one.
+stops the requests that are in progress. Run `./crucible service install` to write the unit from the current
+template in `deploy/user-systemd/`.
 Use no restart if you start the server in another way: delete the `CRUCIBLE_RESTART_UNIT` line in the installed
 service file. The timer job does not run the GPU self-test.

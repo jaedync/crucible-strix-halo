@@ -15,7 +15,7 @@ or a private measurement tool.
 
 ## Speed rows
 
-`readme_rows.py` starts `python -m server` with the settings of the README (4 sessions of 262,144 tokens, image input and MTP on,
+`readme_rows.py` starts `build/crucible serve` with the settings of the README (4 sessions of 262,144 tokens, image input and MTP on,
 `CRUCIBLE_PF_LAUNCH_ROWS=8192+128` on the 4.05 pack), runs the rows, stops the server, and prints the median of the runs.
 
     python3 tools/repro/readme_rows.py serve-cmd --ckpt PACK_DIR --pack 4.05        # print the server command only

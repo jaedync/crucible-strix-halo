@@ -30,23 +30,32 @@ inline int LoopStateLayer(int physical_layer, int pass, int core_start = kAddonD
   return kLoopStateBase + (pass - 1) * core_len + (physical_layer - core_start);
 }
 
+inline constexpr int kMaxLoopPoolBanks = kMaxRows * (kAddonMaxLoopPasses - 1);
+inline constexpr int kMinLoopCtx = 128;
+inline constexpr int kMaxLoopCtx = 1048576;
+
 struct LoopAdapterSwitch {
   bool enabled = false;
   std::string path;
   bool request_mode = false;
   int max_passes = 2;
   float cd_omega = 0.0f;
+  // Pooled pass-bank mode (0 = legacy eager per-slot extra buffers).
+  int pool_banks = 0;
+  // Optional context cap for extra loop pass banks (0 = full engine context).
+  int loop_ctx = 0;
 };
 
 // Parses CRUCIBLE_LOOP_ADAPTER:
-//   PATH[,mode=request|all][,request][,passes=2..8][,omega=FLOAT]
+//   PATH[,mode=request|all][,request][,passes=2..8][,omega=FLOAT][,banks=1..56][,loop_ctx=128..1048576]
 // Empty or null returns enabled=false. Rejects unknown options, duplicate keys,
-// empty path, passes outside [2, 8], or non-finite omega.
+// empty path, passes outside [2, 8], non-finite omega, banks/loop_ctx without mode=request,
+// banks outside [1, 56], or loop_ctx outside [128, 1048576] or not a multiple of 128.
 inline LoopAdapterSwitch ParseLoopAdapterSwitch(const char* raw) {
   LoopAdapterSwitch cfg;
   if (!raw || *raw == '\0') return cfg;
   const std::string_view input(raw);
-  bool saw_mode = false, saw_passes = false, saw_omega = false;
+  bool saw_mode = false, saw_passes = false, saw_omega = false, saw_banks = false, saw_loop_ctx = false;
 
   size_t pos = 0;
   bool first = true;
@@ -88,6 +97,26 @@ inline LoopAdapterSwitch ParseLoopAdapterSwitch(const char* raw) {
           throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER omega must be a finite float");
         cfg.cd_omega = val;
         saw_omega = true;
+      } else if (tok.rfind("banks=", 0) == 0) {
+        if (saw_banks) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER duplicate banks option");
+        const std::string val_str(tok.substr(6));
+        if (val_str.empty()) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks must be in [1, 56]");
+        char* end = nullptr;
+        const long val = std::strtol(val_str.c_str(), &end, 10);
+        if (end == val_str.c_str() || *end != '\0' || val < 1 || val > kMaxLoopPoolBanks)
+          throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks must be an integer in [1, 56]");
+        cfg.pool_banks = int(val);
+        saw_banks = true;
+      } else if (tok.rfind("loop_ctx=", 0) == 0) {
+        if (saw_loop_ctx) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER duplicate loop_ctx option");
+        const std::string val_str(tok.substr(9));
+        if (val_str.empty()) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER loop_ctx must be a multiple of 128 in [128, 1048576]");
+        char* end = nullptr;
+        const long val = std::strtol(val_str.c_str(), &end, 10);
+        if (end == val_str.c_str() || *end != '\0' || val < kMinLoopCtx || val > kMaxLoopCtx || (val % 128) != 0)
+          throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER loop_ctx must be a multiple of 128 in [128, 1048576]");
+        cfg.loop_ctx = int(val);
+        saw_loop_ctx = true;
       } else {
         throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER unknown option: " + std::string(tok));
       }
@@ -95,6 +124,10 @@ inline LoopAdapterSwitch ParseLoopAdapterSwitch(const char* raw) {
     if (comma == std::string_view::npos) break;
     pos = comma + 1;
   }
+  if (cfg.pool_banks > 0 && !cfg.request_mode)
+    throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks requires mode=request");
+  if (cfg.loop_ctx > 0 && !cfg.request_mode)
+    throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER loop_ctx requires mode=request");
   return cfg;
 }
 
@@ -113,10 +146,14 @@ struct EngineAddonCapabilities {
   bool ablate_request = false;
   bool loop_request = false;
   int loop_max_passes = 0;
+  int loop_pass_banks = 0;
+  int loop_ctx = 0;
 
   bool SupportsLoopPasses(int passes) const noexcept {
     if (passes == 0) return true;
-    return loop_request && passes >= 1 && passes <= loop_max_passes;
+    if (!loop_request || passes < 1 || passes > loop_max_passes) return false;
+    if (loop_pass_banks > 0 && passes >= 2 && (passes - 1) > loop_pass_banks) return false;
+    return true;
   }
 
   bool Supports(const AddonSet& addons) const noexcept {

@@ -1,6 +1,7 @@
 //! server/api.py: validate the supported OpenAI request subset before any engine work.
 use crate::ablation;
 use crate::error::ApiError;
+use crate::looped;
 use crate::request::{OutputSampling, Request, MTP_WINDOW};
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::{Dict, Value};
@@ -68,8 +69,8 @@ pub const REQUEST_FIELDS: [&str; 45] = [
     "frequency_penalty",
     "repetition_penalty",
     "crucible_ablate",
-    "",
-    "",
+    "crucible_loop",
+    "crucible_loop_passes",
     "",
     "",
     "",
@@ -138,6 +139,10 @@ pub struct ValidateOptions {
     pub defaults: ServerDefaults,
     pub ablated_names: Option<Vec<String>>,
     pub ablate_available: bool,
+    pub looped_names: Option<Vec<String>>,
+    pub loop_available: bool,
+    pub loop_max_passes: i64,
+    pub loop_pass_banks: i64,
     pub structured: bool,
     pub format_field: String,
     pub render_strict: bool,
@@ -155,6 +160,10 @@ impl ValidateOptions {
             defaults: ServerDefaults::default(),
             ablated_names: None,
             ablate_available: false,
+            looped_names: None,
+            loop_available: false,
+            loop_max_passes: 0,
+            loop_pass_banks: 0,
             structured: true,
             format_field: "response_format".into(),
             render_strict: true,
@@ -582,19 +591,26 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         penalties[i] = penalty(body, field, field, *neutral)?;
     }
     let stop = crate::stop::validate_stop(body.get("stop"))?;
-    let names = match &o.ablated_names {
+    let ablate_names = match &o.ablated_names {
         Some(n) => n.clone(),
         None => ablation::ablated_names(&o.model, ""),
+    };
+    let loop_names = match &o.looped_names {
+        Some(n) => n.clone(),
+        None => looped::looped_names(&o.model, ""),
     };
     let model_value = Value::Str(o.model.clone());
     let requested = body.get("model").unwrap_or(&model_value);
     let requested_name = requested.as_str();
     let is_model = requested_name == Some(o.model.as_str());
-    if !is_model && !requested_name.is_some_and(|n| names.iter().any(|x| x == n)) {
+    let is_ablated_alias = !is_model && requested_name.is_some_and(|n| ablate_names.iter().any(|x| x == n));
+    let is_looped_alias =
+        !is_model && !is_ablated_alias && requested_name.is_some_and(|n| loop_names.iter().any(|x| x == n));
+    if !is_model && !is_ablated_alias && !is_looped_alias {
         return Err(ApiError { status: 404, ..ApiError::param(format!("The loaded model is {}.", o.model), "model") });
     }
     let requested_name = requested_name.unwrap().to_string();
-    let mut ablate = !is_model;
+    let mut ablate = is_ablated_alias;
     if body.contains_key(ablation::REQUEST_FIELD) {
         let ablated = boolean(body.get(ablation::REQUEST_FIELD), ablation::REQUEST_FIELD)?;
         if ablate && !ablated {
@@ -607,6 +623,74 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     }
     if ablate && !o.ablate_available {
         return Err(ApiError::param(ablation::NO_REQUEST_MODE, "model"));
+    }
+    let loop_flag = if body.contains_key(looped::REQUEST_FIELD) {
+        Some(boolean(body.get(looped::REQUEST_FIELD), looped::REQUEST_FIELD)?)
+    } else {
+        None
+    };
+    if is_looped_alias && loop_flag == Some(false) {
+        return Err(ApiError::param(
+            format!("{} false and the looped model name disagree. Use one mode.", looped::REQUEST_FIELD),
+            looped::REQUEST_FIELD,
+        ));
+    }
+    let loop_passes = if body.contains_key(looped::PASSES_FIELD) {
+        let passes = integer(body.get(looped::PASSES_FIELD), looped::PASSES_FIELD, 0, looped::MAX_LOOP_PASSES)?;
+        if (is_looped_alias || loop_flag == Some(true)) && passes < looped::DEFAULT_LOOP_PASSES {
+            return Err(ApiError::param(
+                format!(
+                    "{} and the looped mode disagree. Use passes >= {} or disable looping.",
+                    looped::PASSES_FIELD,
+                    looped::DEFAULT_LOOP_PASSES
+                ),
+                looped::PASSES_FIELD,
+            ));
+        }
+        if loop_flag == Some(false) && passes >= looped::DEFAULT_LOOP_PASSES {
+            return Err(ApiError::param(
+                format!(
+                    "{} false and {} >= {} disagree. Use one mode.",
+                    looped::REQUEST_FIELD,
+                    looped::PASSES_FIELD,
+                    looped::DEFAULT_LOOP_PASSES
+                ),
+                looped::PASSES_FIELD,
+            ));
+        }
+        if passes >= looped::DEFAULT_LOOP_PASSES { passes } else { 0 }
+    } else if is_looped_alias || loop_flag == Some(true) {
+        looped::DEFAULT_LOOP_PASSES
+    } else {
+        0
+    };
+    if loop_passes >= looped::DEFAULT_LOOP_PASSES {
+        if !o.loop_available {
+            let param = if body.contains_key(looped::PASSES_FIELD) {
+                looped::PASSES_FIELD
+            } else if body.contains_key(looped::REQUEST_FIELD) {
+                looped::REQUEST_FIELD
+            } else {
+                "model"
+            };
+            return Err(ApiError::param(looped::NO_REQUEST_MODE, param));
+        }
+        if o.loop_max_passes > 0 && loop_passes > o.loop_max_passes {
+            return Err(ApiError::param(
+                format!("{} exceeds the engine limit of {} passes.", looped::PASSES_FIELD, o.loop_max_passes),
+                looped::PASSES_FIELD,
+            ));
+        }
+        let need_banks = looped::passes_to_banks(loop_passes);
+        if o.loop_pass_banks > 0 && need_banks > o.loop_pass_banks {
+            return Err(ApiError::param(
+                format!(
+                    "{} requires {} loop pass banks, exceeding the configured pool of {}.",
+                    looped::PASSES_FIELD, need_banks, o.loop_pass_banks
+                ),
+                looped::PASSES_FIELD,
+            ));
+        }
     }
     let (thinking, effort, preserve, effort_word) = thinking_controls(body, o.default_thinking)?;
     let output_preset = o.defaults.output_sampling_preset.as_str();
@@ -821,6 +905,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     r.top_logprobs = top;
     r.max_tokens_all = fill;
     r.ablate = ablate;
+    r.loop_passes = loop_passes;
     r.constraint = constraint;
     r.supplied_sampling = supplied;
     r.output_sampling = output_sampling;

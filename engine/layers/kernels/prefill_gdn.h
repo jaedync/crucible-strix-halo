@@ -119,6 +119,9 @@ void LaunchGdnPrepQkHalo(GdnPrefill a, hipStream_t stream, int halo);
 void LaunchGdnScanGate(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr, int halo = 0);
 void LaunchGdnLanes(GdnPrefill a, hipStream_t stream = nullptr, bool sgpr = true, int halo = 0);
 void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw = false, hipStream_t stream = nullptr);
+void LaunchGdnLanesGateMod(GdnPrefill a, bool silu_gate, bool head_runs, hipStream_t stream = nullptr);
+void LaunchGdnPrefillGateMod(GdnPrefill a, bool silu_gate, hipStream_t stream = nullptr);
+void LaunchGdnScanSiluGateMod(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr);
 #else
 // The lazy scale of head h at the launch start. 0 (a zeroed state) means 1.
 __device__ __forceinline__ float GdnLoadScale(const GdnPrefill& a, int h) {
@@ -343,37 +346,55 @@ __global__ void __launch_bounds__(128) GdnPrefillStateKernel(GdnPrefill a, int c
   }
 }
 
+// Helper macro keeps the exact body inside each __global__ (no wrapper call) so GdnPrefillGateKernel
+// keeps identical ISA; EARLY_RET=false avoids divergent __syncthreads() in GdnPrefillSiluGateKernel.
+#define GDN_PREFILL_GATE_BODY(GATE_FN, EARLY_RET)                                               \
+  __shared__ float red[8], output[128];                                                         \
+  const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, j = t & 127;                       \
+  const size_t b = GdnBase(a, h, r / 64) + r % 64;                                              \
+  const float y = a.y[b * 128 + j];                                                             \
+  const float yy = BlockSum<256>(t < 128 ? y * y : 0.f, red);                                   \
+  if (t < 128) {                                                                                \
+    const float o = y * rsqrtf(yy / 128.f + kEps) * a.input.gamma[j]                            \
+        * GATE_FN(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j]);                         \
+    if constexpr (kQwen4Target) {                                                               \
+      if (!a.input.suh_out) {                                                                   \
+        a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);             \
+        if constexpr (EARLY_RET) return;                                                        \
+      }                                                                                         \
+    }                                                                                           \
+    if (EARLY_RET || !kQwen4Target || a.input.suh_out)                                          \
+      output[j] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j]));               \
+  }                                                                                             \
+  __syncthreads();                                                                              \
+  if constexpr (kQwen4Target) {                                                                 \
+    if (!a.input.suh_out) return;                                                               \
+  }                                                                                             \
+  if (t < 32) {                                                                                 \
+    float v[4];                                                                                 \
+    _Pragma("unroll")                                                                           \
+    for (int i = 0; i < 4; ++i) v[i] = output[t * 4 + i];                                       \
+    Wht128(v);                                                                                  \
+    _Pragma("unroll")                                                                           \
+    for (int i = 0; i < 4; ++i)                                                                 \
+      a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + t * 4 + i] = __float2half(v[i] * kHadNorm); \
+  }
+
+#ifdef QWEN4_MODEL_TARGET
+inline constexpr bool kQwen4Target = true;
+#else
+inline constexpr bool kQwen4Target = false;
+#endif
+
 __global__ void __launch_bounds__(256) GdnPrefillGateKernel(GdnPrefill a) {
-  __shared__ float red[8], output[128];
-  const int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x, j = t & 127;
-  const size_t b = GdnBase(a, h, r / 64) + r % 64;
-  const float y = a.y[b * 128 + j];
-  const float yy = BlockSum<256>(t < 128 ? y * y : 0.f, red);
-  if (t < 128) {
-    const float o = y * rsqrtf(yy / 128.f + kEps) * a.input.gamma[j]
-        * Sigmoid(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j]);
-#ifdef QWEN4_MODEL_TARGET
-    if (!a.input.suh_out) {
-      a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + j] = __float2half(o);
-      return;
-    }
-#endif
-    output[j] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j]));
-  }
-  __syncthreads();
-#ifdef QWEN4_MODEL_TARGET
-  if (!a.input.suh_out) return;
-#endif
-  if (t < 32) {
-    float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = output[t * 4 + i];
-    Wht128(v);
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-      a.input.xh_out[(size_t)r * kGdnValueWidth + h * 128 + t * 4 + i] = __float2half(v[i] * kHadNorm);
-  }
+  GDN_PREFILL_GATE_BODY(Sigmoid, true)
 }
+
+template <int = 0>
+__global__ void __launch_bounds__(256) GdnPrefillSiluGateKernel(GdnPrefill a) {
+  GDN_PREFILL_GATE_BODY(Silu, false)
+}
+#undef GDN_PREFILL_GATE_BODY
 
 __global__ void GdnPrefillHistoryKernel(GdnPrefill a) {
   // the scan's end scale goes to the state after every scan block has read the old one.
@@ -872,70 +893,77 @@ __global__ void __launch_bounds__(128) GdnScanSgprKernel(GdnPrefill a, const flo
 // HEAD_RUNS (the vscan path): a block takes 8 consecutive rows of one
 // head instead of 8 heads of one row, so its y reads are one 4 KB run and its
 // packed xh writes are 256-byte runs. Same arithmetic per element.
+#define GDN_LANES_GATE_BODY(GATE_FN)                                                                  \
+  const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;                         \
+  int r, h;                                                                                           \
+  if constexpr (HEAD_RUNS) {                                                                          \
+    h = blockIdx.x % kGdnHeads; r = blockIdx.x / kGdnHeads * 8 + (threadIdx.x >> 5);                  \
+    if (r >= a.input.R) return;                                                                       \
+  } else {                                                                                            \
+    if (w >= a.input.R * kGdnHeads) return;                                                           \
+    r = w / kGdnHeads; h = w % kGdnHeads;                                                             \
+  }                                                                                                   \
+  const int j = lane * 4;                                                                             \
+  const size_t b = (size_t)h * a.chunks * 64 + r;                                                     \
+  const float4 yv = *reinterpret_cast<const float4*>(a.y + b * 128 + j);                              \
+  const float y[4] = {yv.x, yv.y, yv.z, yv.w};                                                        \
+  const float inv = rsqrtf(WaveSum(y[0]*y[0] + y[1]*y[1] + y[2]*y[2] + y[3]*y[3]) / 128.f + kEps);    \
+  float v[4];                                                                                         \
+  if constexpr (HEAD_RUNS) {                                                                          \
+    const float4 zv = *reinterpret_cast<const float4*>(a.input.z + (size_t)r * kGdnValueWidth + h * 128 + j); \
+    const float z[4] = {zv.x, zv.y, zv.z, zv.w};                                                      \
+    if constexpr (kQwen4Target) {                                                                     \
+      if (!a.input.suh_out) {                                                                         \
+        union { __half h[4]; uint2 u; } out;                                                          \
+        _Pragma("unroll")                                                                             \
+        for (int i = 0; i < 4; ++i) out.h[i] = __float2half(y[i] * inv * a.input.gamma[j + i] * GATE_FN(z[i])); \
+        *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u; \
+        return;                                                                                       \
+      }                                                                                               \
+    }                                                                                                 \
+    _Pragma("unroll")                                                                                 \
+    for (int i = 0; i < 4; ++i) {                                                                     \
+      const float o = y[i] * inv * a.input.gamma[j + i] * GATE_FN(z[i]);                              \
+      v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));                      \
+    }                                                                                                 \
+    Wht128(v);                                                                                        \
+    union { __half h[4]; uint2 u; } out;                                                              \
+    _Pragma("unroll")                                                                                 \
+    for (int i = 0; i < 4; ++i) out.h[i] = __float2half(v[i] * kHadNorm);                             \
+    *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u; \
+    return;                                                                                           \
+  }                                                                                                   \
+  if constexpr (kQwen4Target) {                                                                       \
+    if (!a.input.suh_out) {                                                                           \
+      _Pragma("unroll")                                                                               \
+      for (int i = 0; i < 4; ++i) {                                                                   \
+        const float o = y[i] * inv * a.input.gamma[j + i] * GATE_FN(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]); \
+        a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] = __float2half(o); \
+      }                                                                                               \
+      return;                                                                                         \
+    }                                                                                                 \
+  }                                                                                                   \
+  _Pragma("unroll")                                                                                   \
+  for (int i = 0; i < 4; ++i) {                                                                       \
+    const float o = y[i] * inv * a.input.gamma[j + i] * GATE_FN(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]); \
+    v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));                        \
+  }                                                                                                   \
+  Wht128(v);                                                                                          \
+  _Pragma("unroll")                                                                                   \
+  for (int i = 0; i < 4; ++i)                                                                         \
+    a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] =           \
+        __float2half(v[i] * kHadNorm);
+
 template <bool HEAD_RUNS = false>
 __global__ void __launch_bounds__(256) GdnLanesGateKernel(GdnPrefill a) {
-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-  int r, h;
-  if constexpr (HEAD_RUNS) {
-    h = blockIdx.x % kGdnHeads; r = blockIdx.x / kGdnHeads * 8 + (threadIdx.x >> 5);
-    if (r >= a.input.R) return;
-  } else {
-    if (w >= a.input.R * kGdnHeads) return;
-    r = w / kGdnHeads; h = w % kGdnHeads;
-  }
-  const int j = lane * 4;
-  const size_t b = (size_t)h * a.chunks * 64 + r;
-  const float4 yv = *reinterpret_cast<const float4*>(a.y + b * 128 + j);
-  const float y[4] = {yv.x, yv.y, yv.z, yv.w};
-  const float inv = rsqrtf(WaveSum(y[0]*y[0] + y[1]*y[1] + y[2]*y[2] + y[3]*y[3]) / 128.f + kEps);
-  float v[4];
-  if constexpr (HEAD_RUNS) {
-    // One 16-byte z load and one 8-byte xh store per lane: the 4 columns of a
-    // lane are adjacent in both xh layouts (j % 4 == 0). Same values.
-    const float4 zv = *reinterpret_cast<const float4*>(a.input.z + (size_t)r * kGdnValueWidth + h * 128 + j);
-    const float z[4] = {zv.x, zv.y, zv.z, zv.w};
-#ifdef QWEN4_MODEL_TARGET
-    if (!a.input.suh_out) {
-      union { __half h[4]; uint2 u; } out;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) out.h[i] = __float2half(y[i] * inv * a.input.gamma[j + i] * Sigmoid(z[i]));
-      *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
-      return;
-    }
-#endif
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float o = y[i] * inv * a.input.gamma[j + i] * Sigmoid(z[i]);
-      v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));
-    }
-    Wht128(v);
-    union { __half h[4]; uint2 u; } out;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) out.h[i] = __float2half(v[i] * kHadNorm);
-    *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
-    return;
-  }
-#ifdef QWEN4_MODEL_TARGET
-  if (!a.input.suh_out) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float o = y[i] * inv * a.input.gamma[j + i] * Sigmoid(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]);
-      a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] = __float2half(o);
-    }
-    return;
-  }
-#endif
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const float o = y[i] * inv * a.input.gamma[j + i] * Sigmoid(a.input.z[(size_t)r * kGdnValueWidth + h * 128 + j + i]);
-    v[i] = RoundH(RoundH(o) * __half2float(a.input.suh_out[h * 128 + j + i]));
-  }
-  Wht128(v);
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    a.input.xh_out[OutProjIndex(r, h * 128 + j + i, a.input.pack_rows, a.input.pack_off)] =
-        __float2half(v[i] * kHadNorm);
+  GDN_LANES_GATE_BODY(Sigmoid)
 }
+
+template <bool HEAD_RUNS = false>
+__global__ void __launch_bounds__(256) GdnLanesSiluGateKernel(GdnPrefill a) {
+  GDN_LANES_GATE_BODY(Silu)
+}
+#undef GDN_LANES_GATE_BODY
 
 // The gate of one (row r, head h) by one full wave, as in GdnLanesGateKernel<true>: lane t keeps
 // y[4t..4t+3], the same expression per element, the same WaveSum and Wht128.
@@ -958,6 +986,7 @@ __device__ __forceinline__ int GdnLaneZero() {
   asm volatile("s_mov_b32 %0, 0" : "=s"(z));
   return z;
 }
+template <bool SiluGate = false>
 __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, float4 yv, float4 zv,
                                            const float* gam, const float* hs) {
   const int lane = (threadIdx.x & 31) + GdnLaneZero(), j = lane * 4;
@@ -971,7 +1000,10 @@ __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, fl
   if (!a.input.suh_out) {
     union { __half h[4]; uint2 u; } out;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) out.h[i] = __float2half(y[i] * inv * gam[j + i] * Sigmoid(z[i]));
+    for (int i = 0; i < 4; ++i) {
+      if constexpr (SiluGate) out.h[i] = __float2half(y[i] * inv * gam[j + i] * Silu(z[i]));
+      else out.h[i] = __float2half(y[i] * inv * gam[j + i] * Sigmoid(z[i]));
+    }
     *reinterpret_cast<uint2*>(a.input.xh_out + OutProjIndex(r, h * 128 + j, a.input.pack_rows, a.input.pack_off)) = out.u;
     return;
   }
@@ -981,7 +1013,9 @@ __device__ __forceinline__ void GdnGateRow(const GdnPrefill& a, int r, int h, fl
   float v[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float o = y[i] * inv * gam[j + i] * Sigmoid(z[i]);
+    float o;
+    if constexpr (SiluGate) o = y[i] * inv * gam[j + i] * Silu(z[i]);
+    else o = y[i] * inv * gam[j + i] * Sigmoid(z[i]);
     v[i] = RoundH(RoundH(o) * hs[j + i]);
   }
   if constexpr (kGdnLaneOpaque) Wht128DppLane(v, lane);
@@ -1008,9 +1042,12 @@ constexpr int kGdnGateGroup = 16, kGdnGateLag = 3;
 // GRID4: every anchor row of the launch is a multiple of 4 (GdnFirstAnchor and the anchor; a cold prefill), so the
 // lazy-scale reset runs once at the top of a 4-row block instead of a check in every step (the per-step reset code
 // costs about 5% of the kernel). The reset is at the same point of the row's arithmetic either way.
+// PROBE bit 8 selects SiLU output gate (Qwen4-27B dense); default PROBE=0 keeps identical Sigmoid ISA.
+constexpr int kGdnScanProbeSilu = 8;
 template <int PROBE = 0, bool QDB = false, bool GRID4 = true>
 __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const float* __restrict__ kv,
                                                           unsigned long long* prog, unsigned gen) {
+  constexpr bool kSiluGate = (PROBE & kGdnScanProbeSilu) != 0;
   __shared__ float4 memx[2][32], yx[2][32];
   __shared__ float vx[2][4][32], gam[128], hs[128];
   const int h=blockIdx.x>>2, hb=blockIdx.x&3, lane=threadIdx.x&31, sub=__builtin_amdgcn_readfirstlane(threadIdx.x>>5);
@@ -1161,7 +1198,7 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
         if constexpr (!(PROBE&1)) wait(rr-hb*4-sub+kGdnGateGroup);
         yn=PROBE&2 ? zn : yrow(rr+oz());
       }
-      if ((rs&(kGdnGateGroup-1))==4 && !(PROBE&4)) GdnGateRow(a,rr,h,yn,zn,gam+oz(),hs+oz());
+      if ((rs&(kGdnGateGroup-1))==4 && !(PROBE&4)) GdnGateRow<kSiluGate>(a,rr,h,yn,zn,gam+oz(),hs+oz());
     }
     if constexpr (QDB) ql(qb[0],r0);
     step(std::integral_constant<int,0>{},r0,slot,dq,bq);
@@ -1188,7 +1225,7 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
   // The groups the loop did not gate: it gated groups 0 .. (R-1-stagger)/16-3.
   const int done=max(0,(R-1-stagger)/kGdnGateGroup-(kGdnGateLag-1));
   wait(R);
-  for (int rr=done*kGdnGateGroup+hb*4+sub;rr<R;rr+=kGdnGateGroup) GdnGateRow(a,rr,h,yrow(rr),zrow(rr),gam,hs);
+  for (int rr=done*kGdnGateGroup+hb*4+sub;rr<R;rr+=kGdnGateGroup) GdnGateRow<kSiluGate>(a,rr,h,yrow(rr),zrow(rr),gam,hs);
 }
 
 // vscan: the v conv in the scan, the only lazy path since train 20. Same values bit for bit as
@@ -1361,6 +1398,42 @@ void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw = false,
     LaunchGdnPrefill(small, stream);
     if (save_raw) GdnCopyRawKernel<<<dim3((rows * 128 + 255) / 256, kGdnHeads), 256, 0, stream>>>(a, chunk_y, start, rows);
   }
+}
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnLanesGateMod(GdnPrefill a, bool silu_gate, bool head_runs, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (head_runs) {
+    const int blocks = (int)(((int64_t)a.input.R + 7) / 8 * kGdnHeads);
+    if (silu_gate) GdnLanesSiluGateKernel<true><<<blocks, 256, 0, stream>>>(a);
+    else GdnLanesGateKernel<true><<<blocks, 256, 0, stream>>>(a);
+  } else {
+    const int blocks = (int)(((int64_t)a.input.R * kGdnHeads + 7) / 8);
+    if (silu_gate) GdnLanesSiluGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+    else GdnLanesGateKernel<false><<<blocks, 256, 0, stream>>>(a);
+  }
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnPrefillGateMod(GdnPrefill a, bool silu_gate, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  if (silu_gate) GdnPrefillSiluGateKernel<><<<dim3(kGdnHeads, a.input.R), 256, 0, stream>>>(a);
+  else GdnPrefillGateKernel<<<dim3(kGdnHeads, a.input.R), 256, 0, stream>>>(a);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchGdnScanSiluGateMod(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream = nullptr) {
+  if (a.input.R <= 0) return;
+  const int first = a.anchor ? (a.anchor - a.input.pos0 % a.anchor) % a.anchor : 0;
+  if (a.anchor % 4 == 0 && first % 4 == 0)
+    GdnScanGateKernel<kGdnScanProbeSilu, false, true><<<kGdnHeads * 4, 128, 0, stream>>>(a, a.k, prog, gen);
+  else
+    GdnScanGateKernel<kGdnScanProbeSilu, false, false><<<kGdnHeads * 4, 128, 0, stream>>>(a, a.k, prog, gen);
 }
 #endif  // MODULAR_BUILD && !MODULAR_GDN_TU
 }  // namespace crucible::prefill

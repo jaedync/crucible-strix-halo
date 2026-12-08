@@ -16,6 +16,7 @@ A usage error exits 2. The tool changes no file and sends one GET request, only 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import re
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 TAG_RE = re.compile(r"v(0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
@@ -30,6 +32,7 @@ HEADER_RE = re.compile(r'#define ENGINE_BUILD_VERSION "([^"]*)"')
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ENGINE_ARCH = "gfx1151"
 ENGINE_ROCM = "7.2"
+MAX_UNPACKED_BYTES = 4 << 30
 
 
 class GateError(Exception):
@@ -66,11 +69,31 @@ def check_tree(tag: str, tree: Path) -> list[str]:
     return problems
 
 
+def _unpacked_gzip_sha256(path: Path) -> tuple[str | None, str | None]:
+    h = hashlib.sha256()
+    total = 0
+    try:
+        with gzip.open(path, "rb") as gz:
+            for chunk in iter(lambda: gz.read(1 << 20), b""):
+                total += len(chunk)
+                if total > MAX_UNPACKED_BYTES:
+                    return None, f"{path.name}: unpacked size exceeds {MAX_UNPACKED_BYTES} bytes"
+                h.update(chunk)
+    except (OSError, EOFError, zlib.error) as exc:
+        return None, f"{path.name}: gzip decompress failed ({exc})"
+    return h.hexdigest(), None
+
+
 def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
     """Verify the release .needs manifest commit matches refs/tags/<tag>^{commit} in the public repo."""
     plain_version(tag)
     stem = f"crucible-engine-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64"
-    needs = assets / f"{stem}.needs" if assets.is_dir() else assets
+    expected_needs_name = f"{stem}.needs"
+    needs = assets / expected_needs_name if assets.is_dir() else assets
+    if needs.is_symlink():
+        return [f"manifest: must not be a symlink: {needs}"]
+    if needs.name != expected_needs_name:
+        return [f"manifest: file name {needs.name!r} does not match expected {expected_needs_name!r}"]
     try:
         raw = needs.read_bytes()
     except OSError:
@@ -101,17 +124,75 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
                     f"{needs.name} commit {man_commit} differs from public tag {tag} commit {tag_commit} "
                     "(install.sh refuses a mismatch)"
                 )
+    for sha_key in ("binary_sha256", "qwen4_binary_sha256", "server_binary_sha256",
+                    "flashnext_plugin_sha256", "qwen4_plugin_sha256"):
+        if sha_key in fields and not re.fullmatch(r"[0-9a-f]{64}", fields[sha_key]):
+            problems.append(f"{needs.name} {sha_key} is not a 64-hex SHA-256: {fields[sha_key]!r}")
+    manifest_assets = {
+        "binary_sha256": f"{stem}.gz",
+        "qwen4_binary_sha256": f"crucible-qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.gz",
+        "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
+        "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+        "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+    }
+    asset_to_key = {asset: key for key, asset in manifest_assets.items()}
     sums = needs.parent / "SHA256SUMS"
-    if sums.is_file():
+    if sums.is_symlink():
+        problems.append(f"SHA256SUMS must not be a symlink: {sums}")
+    elif not sums.is_file():
+        problems.append(f"SHA256SUMS is missing in {needs.parent}")
+    else:
         want_sha = hashlib.sha256(raw).hexdigest()
-        recorded = None
-        for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2 and parts[1].lstrip("*") == needs.name:
-                recorded = parts[0]
-                break
+        seen_names: dict[str, str] = {}
+        parent_real = needs.parent.resolve()
+        for lineno, raw_line in enumerate(sums.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            m = re.fullmatch(r"([0-9a-f]{64}) [ *]([A-Za-z0-9._+-]+)", raw_line)
+            if not m:
+                problems.append(f"SHA256SUMS line {lineno} is malformed or has an unsafe asset name: {raw_line!r}")
+                continue
+            digest, raw_name = m.group(1), m.group(2)
+            if raw_name in (".", "..") or raw_name.startswith("-"):
+                problems.append(f"SHA256SUMS line {lineno} has unsafe asset name {raw_name!r}")
+                continue
+            if raw_name in seen_names:
+                problems.append(f"SHA256SUMS lists duplicate entry for {raw_name}")
+                continue
+            seen_names[raw_name] = digest
+            asset_path = needs.parent / raw_name
+            if asset_path.is_symlink() or not asset_path.is_file():
+                problems.append(f"SHA256SUMS lists missing or non-regular asset {raw_name}")
+                continue
+            if asset_path.resolve().parent != parent_real:
+                problems.append(f"SHA256SUMS asset {raw_name} resolves outside {needs.parent}")
+                continue
+            with asset_path.open("rb") as fh:
+                actual = hashlib.file_digest(fh, "sha256").hexdigest()
+            if actual != digest:
+                problems.append(f"SHA256SUMS does not match {raw_name} ({digest!r} != {actual})")
+                continue
+            if raw_name != needs.name:
+                man_key = asset_to_key.get(raw_name)
+                if man_key is None:
+                    problems.append(f"SHA256SUMS lists unmanifested asset {raw_name}")
+                elif man_key not in fields:
+                    problems.append(f"SHA256SUMS lists {raw_name} but {needs.name} omits {man_key}")
+                elif re.fullmatch(r"[0-9a-f]{64}", fields[man_key]):
+                    unpacked_sha, unpack_err = _unpacked_gzip_sha256(asset_path)
+                    if unpack_err is not None:
+                        problems.append(unpack_err)
+                    elif unpacked_sha != fields[man_key]:
+                        problems.append(
+                            f"{raw_name}: unpacked SHA-256 mismatch against {man_key} "
+                            f"({fields[man_key]!r} != {unpacked_sha!r})"
+                        )
+        recorded = seen_names.get(needs.name)
         if recorded != want_sha:
             problems.append(f"SHA256SUMS does not match {needs.name} ({recorded!r} != {want_sha})")
+        for man_key, expected_asset in manifest_assets.items():
+            if man_key in fields and expected_asset not in seen_names:
+                problems.append(f"{needs.name} declares {man_key} but SHA256SUMS omits {expected_asset}")
     return problems
 
 

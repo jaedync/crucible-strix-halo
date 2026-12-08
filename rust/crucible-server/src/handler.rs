@@ -449,6 +449,9 @@ impl<'s> Handler<'s> {
         if service.ablate_available() {
             names.extend(service.ablated_names.iter().cloned());
         }
+        if service.loop_available() {
+            names.extend(service.looped_names.iter().cloned());
+        }
         let version = crate::version::server_version();
         let data: Vec<Value> = names
             .into_iter()
@@ -573,6 +576,10 @@ impl<'s> Handler<'s> {
             defaults: s.opt.defaults.clone(),
             ablated_names: Some(s.ablated_names.clone()),
             ablate_available: s.ablate_available(),
+            looped_names: Some(s.looped_names.clone()),
+            loop_available: s.loop_available(),
+            loop_max_passes: s.loop_max_passes(),
+            loop_pass_banks: s.loop_pass_banks(),
             structured: s.structured(),
             format_field: format_field.unwrap_or("response_format").to_string(),
             render_strict,

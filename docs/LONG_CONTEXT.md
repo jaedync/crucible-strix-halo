@@ -30,7 +30,7 @@ profile balanced, Nov 11, 2026. One server start held both prompts, and both wen
 
 ```sh
 CRUCIBLE_PLE_HOST=1 CRUCIBLE_COMPACT_STATE=1 CRUCIBLE_PLE_FETCH=1 CRUCIBLE_DRAFT_HEAD=q2 CRUCIBLE_DRAFT_CHAIN=hc8,lead \
-CRUCIBLE_PF_LAUNCH_ROWS=16384+128 python -m server models/Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6 \
+CRUCIBLE_PF_LAUNCH_ROWS=16384+128 build/crucible serve models/Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6 \
   --streams 3 --ctx 524288 --short-streams 2 --short-ctx 262144 --prefill 4096 --conversation-cache-mib 9700 \
   --host-reserve-mib 11264 --vision --clamp-max-tokens --default-thinking on --max-body-mib 16 --model-id crucible \
   --session-replay 1 --slot-resume 1 --slot-checkpoints 1 --draft-capture DIR --draft-stats

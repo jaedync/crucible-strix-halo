@@ -45,7 +45,7 @@ After a kernel change:
 Before you add a kernel, read the comment above the `isa-check` target in the Makefile.
 The same binary provides `gen`, `serve`, and `pfbench` commands.
 Experimental batching uses options on `gen`, not a separate `batch` command.
-The HTTP frontend runs as `python -m server`. It needs no separate compilation.
+The HTTP server is the unified zero-Python Rust binary `build/crucible` (`make crucible`). It loads per-family engine plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`) in-process or talks to `build/engine/crucible` over `--engine`.
 
 Build the standard C++ and HIP executables, without running them:
 
@@ -95,7 +95,7 @@ make -j2 test-cpu
 
 `make test` is an alias for this target.
 It runs C++ state, parser, sampling, and layout tests.
-It also runs Python server, tooling, suite, and NumPy reference tests.
+It also runs the Rust server tests (`rust/test_sanitized.sh`), tooling, suite, and NumPy reference tests.
 Tests that require a checkpoint, GPU binary, or upstream fixtures report skips when those inputs are absent.
 They are not gate passes.
 

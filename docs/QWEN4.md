@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.42.13` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.43.0` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -34,34 +34,38 @@ For EXL3 5.05bpw (recommended quality and speed; no `mtp_fc_hidden` patch needed
 
 ```sh
 hf download ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw --local-dir ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw --port 8790
+build/crucible serve ~/models/Qwen4-35B-A3B-EXL3-5.05bpw --port 8790
 ```
 
-For EXL3 4.08bpw:
+For EXL3 4.08bpw (`build/crucible serve` fetches the pinned `mtp_fc_hidden_bf16.safetensors` automatically, or run
+`build/crucible fetch-mtp` / `tools/fetch_qwen4_mtp_bf16.py` ahead of time for offline use):
 
 ```sh
 hf download heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq --local-dir ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
-python3 tools/fetch_qwen4_mtp_bf16.py ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq --port 8790
+build/crucible fetch-mtp ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
+build/crucible serve ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq --port 8790
 ```
 
-For native FP8:
+For native FP8 (pass `CRUCIBLE_PLE_HOST=1` so the sharded 19 GiB PLE table stays in host memory):
 
 ```sh
 hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-FP8 --port 8790
+CRUCIBLE_PLE_HOST=1 build/crucible serve ~/models/Qwen4-35B-A3B-FP8 --port 8790
 ```
 
 To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
 
 ```sh
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
-CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+build/crucible serve ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
   --serial --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
 ```
 
-`python3 -m server` detects Qwen4 from `config.json`, selects `build/engine/crucible-qwen4`, sets the default model ID
-to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm runtime is installed.
+`build/crucible serve` detects Qwen4 from `config.json`, loads `libcrucible_qwen4.so` in-process (or uses
+`build/engine/crucible-qwen4` when passed via `--engine`), enables `CRUCIBLE_PLE_HOST=1` automatically when a standalone
+`ngram_embedding.safetensors` file is present (pass `CRUCIBLE_PLE_HOST=1` explicitly for sharded FP8 checkpoints), sets
+the default model ID to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm
+runtime is installed.
 Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
 tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
 fallback on smaller-memory hosts; `--serial` and `--dflash` keep the cache off and have no memory fit, so they do not
@@ -71,8 +75,10 @@ lower `--ctx` automatically), and `--clamp-max-tokens` enabled (use `--no-clamp-
 allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
 draft head instead of the larger `exl3` draft head.
 
-`tools/fetch_qwen4_mtp_bf16.py` uses HTTP Range requests to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor
-from `Qwen/Qwen4-35B-A3B-FP8` into `mtp_fc_hidden_bf16.safetensors` (or extracts it offline with `--from-local DIR`).
+`build/crucible fetch-mtp` and `tools/fetch_qwen4_mtp_bf16.py` use HTTP Range requests against the pinned
+`Qwen/Qwen4-35B-A3B-FP8` commit `4d35041fcd017a5608bd83bb65388757919d029c` to fetch only the 8.4 MB BF16
+`mtp.fc_hidden.weight` tensor (verified by SHA-256 `ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef`)
+into `mtp_fc_hidden_bf16.safetensors` (or extract it offline with `--from-local DIR`).
 `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` quantizes `mtp.fc_hidden` to 5-bit EXL3, which lowers MTP acceptance; adding
 this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s greedy decode.
 

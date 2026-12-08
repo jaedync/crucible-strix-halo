@@ -15,6 +15,7 @@
 #include "../runtime/spec_span.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/fatal.h"
+#include "../runtime/loop_pass_pool.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -516,6 +517,16 @@ class BatchSession {
     // Y2: every slot starts in the process start mode (plain, or the forced test word's mode).
     slot_rope_.assign(size_t(slots), rope_setting_.start);
     slot_addons_.assign(size_t(slots), AddonSet::Stock());
+    if constexpr (requires { engine_.LoopPassBanks(); }) {
+      const int banks = engine_.LoopPassBanks();
+      if (banks > 0) {
+        int bank_ctx = engine_.Context();
+        if constexpr (requires { engine_.LoopContext(); }) {
+          if (engine_.LoopContext() > 0) bank_ctx = engine_.LoopContext();
+        }
+        loop_pool_.emplace(slots, banks, bank_ctx);
+      }
+    }
     for (int slot = 0; slot < slots; ++slot) {
       contexts_.push_back(slot < slots - short_slots ? engine.Context() : short_ctx);
       // Short slots may carry verification headroom beyond their admitted context.
@@ -619,6 +630,14 @@ class BatchSession {
     }
     // Y2: a slot that last ran the other RoPE mode or a different AddonSet holds no state that this request may
     // resume: the open resets it, binds the mode/addons, then restores or prefills.
+    LoopPassPool::ReclaimPlan loop_plan;
+    if (loop_pool_) {
+      loop_plan = loop_pool_->PlanReclaim(slot, addons.loop_passes());
+      if (loop_plan.status == LoopPassPool::Status::kImpossible)
+        throw RecoverableOpenError("loop_passes exceeds available loop pass banks");
+      if (loop_plan.status == LoopPassPool::Status::kBusy)
+        throw RecoverableOpenError(kLoopBanksBusyMessage);
+    }
     const bool rope_change = slot_rope_[size_t(slot)] != request.rope;
     const bool addon_change = slot_addons_[size_t(slot)] != addons;
     const size_t plain_tokens = request.rope == RopeMode::Plain ? 0 : PlainStateTokens(request);
@@ -633,7 +652,9 @@ class BatchSession {
       resident = BatchResident{resident_[size_t(slot)]->key.size(), resident_[size_t(slot)]->replay,
                                resident_[size_t(slot)]->guarded};
     // frontier-copy: another slot's Frontier point that is longer than the host state and this slot's own point.
-    const auto donor = resident ? std::nullopt : Donor(slot, request, key);
+    // Exclude slots in loop_plan.victims: ReclaimLoopVictim wipes their checkpoints and detaches their loop banks
+    // before CopyFrontier runs.
+    const auto donor = resident ? std::nullopt : Donor(slot, request, key, loop_plan.victims);
     const auto point = resident || donor || rope_change || addon_change ? std::nullopt : Checkpoint(slot, request, key);
     const bool from_frontier = point && checkpoints_.At(slot, *point).kind == CheckpointKind::Frontier;
     // Where the prompt leaves the slot's previous tail, for the divergence line of a checkpoint resume.
@@ -675,14 +696,18 @@ class BatchSession {
     if (held && cache_.fork_point && cache_.fork_floor) released = resident_[size_t(slot)];
     resident_[size_t(slot)].reset();  // this request writes the slot
     DeviceUpdate([&] {
-      engine_.SelectStream(slot);
       if (cache_.request) cache_.request(id);
-      // The hold ends on every exit of this block, also on a throw.
+      // The hold ends on every exit of this block, also on a throw (must cover victim reclaim releases too).
       if (cache_.hold) cache_.hold(&request);
       const struct Unhold {
         const BatchCacheHooks& hooks;
         ~Unhold() { if (hooks.hold) hooks.hold(nullptr); }
       } unhold{cache_};
+      // Reclaim idle-resident loop pass banks from LRU victim slots before binding this slot.
+      if (loop_pool_ && !loop_plan.victims.empty()) {
+        for (const int victim : loop_plan.victims) ReclaimLoopVictim(victim);
+      }
+      engine_.SelectStream(slot);
       // a Frontier point that this open does not keep goes to the host before any write.
       GuardFrontiers(slot, request, resident, point);
       // HIGH-2: a resume from the slot's own Frontier point leaves the slot's tail, which the prompt does not repeat.
@@ -690,6 +715,14 @@ class BatchSession {
       else if (held && cache_.release) {
         cache_.release(slot, resident.has_value());
         if (released) GuardForkPoint(slot, request, resident, point, *released);
+      }
+      if (loop_pool_) {
+        const bool keep_same = (resident.has_value() || point.has_value()) && !addon_change;
+        const auto bound = loop_pool_->BindSlot(slot, addons.loop_passes(), keep_same);
+        if (!bound.reused) {
+          if constexpr (requires { engine_.BindSlotLoopBanks(slot, bound.attached); })
+            engine_.BindSlotLoopBanks(slot, bound.attached);
+        }
       }
       if (!resident && !point) {
         if (cache_.overwrite) cache_.overwrite(slot);
@@ -1456,13 +1489,38 @@ class BatchSession {
     const auto found = active_.find(id);
     if (found == active_.end()) throw std::invalid_argument("request is not active");
     if (cache_.expect) cache_.expect(found->second->options, found->second->slot, 0);
-    slot_used_[size_t(found->second->slot)] = ++resident_tick_;
+    const int slot = found->second->slot;
+    slot_used_[size_t(slot)] = ++resident_tick_;
+    MarkSlotLoopIdle(slot);
     const bool spec = found->second->spec;
     active_.erase(found);
     if (spec) spec_.close(id);
   }
 
  private:
+  void MarkSlotLoopIdle(int slot) {
+    if (loop_pool_) loop_pool_->MarkSlotIdle(slot);
+  }
+  void ReclaimLoopVictim(int victim) {
+    engine_.SelectStream(victim);
+    if (FrontiersOn()) {
+      for (const int index : checkpoints_.Frontiers(victim))
+        cache_.handover(victim, index, checkpoints_.At(victim, index));
+    }
+    const bool victim_held = resident_[size_t(victim)].has_value();
+    resident_[size_t(victim)].reset();
+    if (victim_held && cache_.release) cache_.release(victim, false);
+    if (cache_.overwrite) cache_.overwrite(victim);
+    checkpoints_.Keep(victim, 0);
+    engine_.Reset();
+    if constexpr (requires { engine_.DetachSlotLoopBanks(victim); }) engine_.DetachSlotLoopBanks(victim);
+    if constexpr (requires { engine_.SetStreamAddons(victim, AddonSet::Stock()); })
+      engine_.SetStreamAddons(victim, AddonSet::Stock());
+    if constexpr (requires { engine_.SetStreamAblate(victim, false); }) engine_.SetStreamAblate(victim, false);
+    if constexpr (requires { engine_.SetStreamLoop(victim, 0); }) engine_.SetStreamLoop(victim, 0);
+    slot_addons_[size_t(victim)] = AddonSet::Stock();
+    loop_pool_->ReclaimIdleSlot(victim);
+  }
   // A request whose grammar has no legal token (constraint.h DeadEndToken): one error event in place of the stop
   // sentinel, then the slot is free, as Close. Its tokens so far are published; no done event, no tail is saved.
   std::vector<BatchEvent> EndDeadEnd(uint64_t id) {
@@ -1470,7 +1528,9 @@ class BatchSession {
     BatchEvent failed{id, state.generation};
     failed.error = kConstraintDeadEndMessage;
     if (cache_.expect) cache_.expect(state.options, state.slot, 0);
-    slot_used_[size_t(state.slot)] = ++resident_tick_;
+    const int slot = state.slot;
+    slot_used_[size_t(slot)] = ++resident_tick_;
+    MarkSlotLoopIdle(slot);
     const bool spec = state.spec;
     active_.erase(id);
     if (spec) spec_.close(id);
@@ -2042,6 +2102,12 @@ class BatchSession {
           throw RecoverableOpenError("this engine serves no LoRA or steering addons");
       }
     }
+    if (addons.IsLoopedRecurrent()) {
+      int loop_ctx = 0;
+      if constexpr (requires { engine_.LoopContext(); }) loop_ctx = engine_.LoopContext();
+      if (loop_ctx > 0 && !RequestFitsContext(request.ids.size(), request.max_tokens, loop_ctx))
+        throw RecoverableOpenError("looped prompt and max_tokens exceed the configured loop_ctx limit");
+    }
     if (request.spec > 0 && request.max_tokens > 1) {
       const std::string error = spec_.check ? spec_.check(request) : "this batch worker has no speculative decoder";
       if (!error.empty()) throw RecoverableOpenError(error);
@@ -2216,7 +2282,8 @@ class BatchSession {
   // accepts for `request` (the lowest slot on a tie), when it is longer than the host state and this slot's own
   // point. Rows below a Frontier point never change while its slot decodes, so a busy slot can give it. Only a point of
   // the request's own tenant can be a donor.
-  std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const std::vector<int>& key) const {
+  std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const std::vector<int>& key,
+                                           std::span<const int> excluded = {}) const {
     if (!cache_.frontier_copy || !cache_.peek || !cache_.restore || !FrontiersOn() || request.cache_control != "auto")
       return std::nullopt;
     const AddonSet addons = RequestAddons(request);
@@ -2225,6 +2292,7 @@ class BatchSession {
     std::optional<std::pair<int, int>> donor;
     for (int from = 0; from < slots_; ++from) {
       if (from == slot) continue;
+      if (std::find(excluded.begin(), excluded.end(), from) != excluded.end()) continue;
       const auto best = checkpoints_.Best(from, key, request.tenant, [&](const SlotCheckpoint& point) {
         return point.addons == addons && point.kind == CheckpointKind::Frontier && cache_.frontier_fits(request, point);
       });
@@ -2460,7 +2528,9 @@ class BatchSession {
         tails_.push_back({id, state.slot, state.options, std::move(state.generated),
                           spec && spec_.replay ? spec_.replay(id) : 0,
                           {state.from_tail && !state.from_checkpoint, state.tail_guarded, state.slot}});
-      slot_used_[size_t(state.slot)] = ++resident_tick_;
+      const int slot = state.slot;
+      slot_used_[size_t(slot)] = ++resident_tick_;
+      MarkSlotLoopIdle(slot);
       active_.erase(id);
       if (spec) spec_.close(id);
     }
@@ -2473,6 +2543,7 @@ class BatchSession {
   const RopeSetting rope_setting_ = RopeSettingFromEnv();
   std::vector<RopeMode> slot_rope_;
   std::vector<AddonSet> slot_addons_;
+  std::optional<LoopPassPool> loop_pool_;
   static constexpr bool kDefaultMaskedAblateWithStock = requires(E& e) { e.SetStreamAblate(0, true); };
   BucketPlannerOptions addon_bucket_options_{kMaxRows, kDefaultMaskedAblateWithStock};
   BatchRopeCounters rope_counters_;

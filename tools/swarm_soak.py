@@ -435,6 +435,27 @@ def run_canary(cfg: SwarmConfig, model: str, stats: _SwarmStats, manager: _Serve
     return digest
 
 
+def _configured_answer_room(server_args: str, default: int = 1024) -> int:
+    """Parse --thinking-answer-room from server_args (defaults to 1024 when omitted)."""
+    try:
+        tokens = shlex.split(server_args or "")
+    except ValueError:
+        return default
+    room = default
+    for i, tok in enumerate(tokens):
+        val = None
+        if tok == "--thinking-answer-room" and i + 1 < len(tokens):
+            val = tokens[i + 1]
+        elif tok.startswith("--thinking-answer-room="):
+            val = tok.split("=", 1)[1]
+        if val is not None:
+            try:
+                room = max(0, int(val))
+            except ValueError:
+                pass
+    return room
+
+
 def _worker_turn_body(kind, turn_idx, cfg, model, rng, sys_msg, messages, tools):
     # Return a fresh turn message list without mutating `messages` until HTTP 200 succeeds (review S-M2).
     if kind == "vision":
@@ -451,12 +472,78 @@ def _worker_turn_body(kind, turn_idx, cfg, model, rng, sys_msg, messages, tools)
         append_tokens = max(24, int((4000 if kind == "long" else 512) * cfg.scale))
         turn_messages = list(messages) + [dict(role="user", content=f"Turn {turn_idx}:\n" +
                                                synthetic_lines(rng, append_tokens * CHARS_PER_TOKEN))]
-    body = dict(model=model, messages=turn_messages, max_tokens=24 if cfg.scale < 0.2 else 256,
+    # Keep smoke max_tokens >= 64 (above the ~26-token forced thinking close sentence) so close_thinking()
+    # never cancels a turn with room=0 and skips session_replay tail saves (v0.42.13 live smoke finding).
+    max_tokens = 64 if cfg.scale < 0.2 else 256
+    body = dict(model=model, messages=turn_messages, max_tokens=max_tokens,
                 temperature=0, seed=cfg.seed + turn_idx, stream=True, stream_options=dict(include_usage=True))
     if kind == "long":
         body["tools"] = tools
-        body["max_thinking_tokens"] = 64
+        answer_room = _configured_answer_room(cfg.server_args)
+        if cfg.scale >= 0.2:
+            # Ensure max_tokens - answer_room >= think_budget so think_cap() enforces max_thinking_tokens=64
+            # instead of clamping thinking to 1 token under answer_room.
+            think_budget = 64
+            body["max_thinking_tokens"] = think_budget
+            body["max_tokens"] = max(256, answer_room + think_budget + 192)
+        elif answer_room == 0:
+            body["max_thinking_tokens"] = 16
     return turn_messages, body
+
+
+def _valid_replay_tool_calls(tool_calls, existing_messages):
+    """Return normalized OpenAI tool_calls list when every call is replay-safe, else None."""
+    if not tool_calls:
+        return None
+    seen_ids = {
+        call["id"]
+        for msg in existing_messages
+        if isinstance(msg, dict)
+        for call in (msg.get("tool_calls") or ())
+        if isinstance(call, dict) and call.get("id")
+    }
+    normalized = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            return None
+        cid = tc.get("id")
+        fn = tc.get("function") or {}
+        name = fn.get("name") if isinstance(fn, dict) else None
+        args = fn.get("arguments") if isinstance(fn, dict) else None
+        if (not isinstance(cid, str) or not cid or len(cid) > 256 or cid in seen_ids or
+                not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or
+                not isinstance(args, str)):
+            return None
+        try:
+            parsed = json.loads(args)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        seen_ids.add(cid)
+        normalized.append(dict(id=cid, type="function", function=dict(name=name, arguments=args)))
+    return normalized
+
+
+def _append_assistant_reply(turn_messages, res):
+    """Append assistant reply (preserving tool_calls + role=tool results) and report whether prefix stays cacheable."""
+    raw_calls = res.get("tool_calls") or []
+    content = res.get("content") or ""
+    if raw_calls:
+        calls = _valid_replay_tool_calls(raw_calls, turn_messages)
+        if calls is None:
+            # Truncated or malformed tool call cannot be replayed verbatim; preserve text and skip next cache assert.
+            return turn_messages + [dict(role="assistant", content=content or "ok")], False
+        asst = dict(role="assistant", content=content or None, tool_calls=calls)
+        tool_msgs = [
+            dict(role="tool", tool_call_id=c["id"], name=c["function"]["name"], content='{"status":"ok"}')
+            for c in calls
+        ]
+        return turn_messages + [asst] + tool_msgs, True
+    if not content:
+        # Synthetic "ok" diverges from the engine's saved empty-content tail.
+        return turn_messages + [dict(role="assistant", content="ok")], False
+    return turn_messages + [dict(role="assistant", content=content)], True
 
 
 def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Event,
@@ -529,7 +616,9 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
                 if isinstance(pt, int):
                     prev_prompt_tokens = 0 if evicted else pt
         if res["status"] == 200 and not res["error"]:
-            messages = turn_messages + [dict(role="assistant", content=res["content"] or "ok")]
+            messages, cacheable = _append_assistant_reply(turn_messages, res)
+            if not cacheable:
+                prev_prompt_tokens = 0
             if len(messages) >= 13:
                 messages, prev_prompt_tokens = [sys_msg], 0
         turn_idx += 1

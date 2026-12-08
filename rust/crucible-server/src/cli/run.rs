@@ -61,7 +61,12 @@ pub fn conversation_cache_notice(conversation_cache_mib: i64) -> Option<String> 
 
 /// ngram_notice: warn before model loading when the table uses the engine's default GPU placement.
 pub fn ngram_notice(ple_host: Option<&str>) -> Option<&'static str> {
-    if ple_host == Some("1") {
+    ngram_notice_for_family(ple_host, false)
+}
+
+/// Family-aware n-gram PLE notice: Qwen4-27B dense has no PLE table, so suppress the warning.
+pub fn ngram_notice_for_family(ple_host: Option<&str>, qwen4_dense: bool) -> Option<&'static str> {
+    if qwen4_dense || ple_host == Some("1") {
         return None;
     }
     Some(
@@ -126,7 +131,7 @@ pub fn py_g(x: f64) -> String {
 
 /// version.build_label and startup_line
 pub fn build_label(root: &Path) -> String {
-    let version = crate::version::read_version(root);
+    let version = crate::version::binary_version_from(root);
     let commit = crate::version::git_commit(root);
     match commit {
         None => format!("v{version}"),
@@ -228,6 +233,7 @@ struct Family {
     hy4_engine_options: Vec<String>,
     native_positions: i64,
     qwen4: bool,
+    qwen4_dense: bool,
     inkling2: bool,
 }
 
@@ -239,6 +245,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         hy4_engine_options: vec![],
         native_positions: ROPE_NATIVE_POSITIONS,
         qwen4: false,
+        qwen4_dense: false,
         inkling2: false,
     };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
@@ -281,6 +288,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             }
             family.native_positions = info.max_position_embeddings;
             family.qwen4 = true;
+            family.qwen4_dense = true;
             return Ok(family);
         }
         if formats::is_qwen4_moe(&ckpt) {
@@ -369,7 +377,7 @@ fn fields_of(sampling: &[(String, Num)], count: &Field) -> Vec<(String, Field)> 
 
 /// main(): what the process does, as the Python main() returns or raises.
 pub fn main<S: Startup>(s: &mut S) -> Flow {
-    let version = crate::version::read_version(&s.root());
+    let version = crate::version::binary_version_from(&s.root());
     let parser = options::parser(&s.prog(), &version, s.columns());
     let argv = s.argv();
     let parsed = parser.parse_args(argv.get(1..).unwrap_or(&[]));
@@ -840,7 +848,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             m.say(&notice);
         }
     }
-    if let Some(notice) = ngram_notice(m.s.env("CRUCIBLE_PLE_HOST").as_deref()) {
+    if let Some(notice) = ngram_notice_for_family(m.s.env("CRUCIBLE_PLE_HOST").as_deref(), family.qwen4_dense) {
         m.say(notice);
     }
     notifier.send("STATUS=loading the model");
@@ -1218,7 +1226,7 @@ fn serve<S: Startup>(
         m.say(&format!("Request defaults: {described}"));
     }
     let root = m.s.root();
-    m.s.update_check(&crate::version::read_version(&root), &build_label(&root), p.no_update_check)?;
+    m.s.update_check(&crate::version::binary_version_from(&root), &build_label(&root), p.no_update_check)?;
     let target = m.s.watch_target(&backend, &server);
     let watchdog = Watchdog::new(notifier.clone(), target, WatchdogOptions::new(p.stall as f64, m.s.log()));
     held.watchdog = Some(watchdog.clone());

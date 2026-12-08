@@ -358,6 +358,10 @@ class UpdateRunner(Runner):
             exe.parent.mkdir(parents=True, exist_ok=True)
             exe.write_text("#!/bin/sh\necho built\n")
             exe.chmod(0o755)
+            if "crucible" in argv:
+                srv = Path(cwd) / "build/crucible"
+                srv.write_text("#!/bin/sh\necho built-crucible\n")
+                srv.chmod(0o755)
             return hostmod.Result(0, "")
         if name in ("ldconfig",):
             return hostmod.Result(0, "")

@@ -9,7 +9,8 @@ The docs keep the Python names, so you can find the original.
 | Module | Python original |
 | --- | --- |
 | `qwen4`, `tiktoken` | `server/qwen4_format.py` (chat encoding with the tiktoken or the HF tokenizer) |
-| `template` | the Jinja chat template of a Flash-Next checkpoint (minijinja with pycompat, a Python `tojson`) |
+| `inkling2` | Inkling 2 Mini (`inkling2_loop`) effort mapping, tool-call canonicalizer, and streaming output parser |
+| `template` | the Jinja chat template of a Flash-Next, Qwen4, Hy4-flash, or Inkling 2 checkpoint (minijinja with pycompat, Python `tojson` and `dictsort`) |
 | `content` | `ContentEncoder` (special-token escape and the generated strings) |
 | `tools` | `ToolOutput`, `ToolCallStream`, `Qwen4ToolOutput`, `Qwen4ToolParser` (the XML tool-call parsers) |
 | `thinking` | `ThinkSplitter`, `think_cap`, `answer_room` |

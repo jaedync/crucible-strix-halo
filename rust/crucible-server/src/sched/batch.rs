@@ -215,6 +215,7 @@ pub struct Batch {
     pub spec_span: usize,
     pub packed_rows: String,
     pub streams: i64,
+    pub loop_pass_banks: i64,
     pub output_timeout: f64,
     pub state_disk: bool,
     pub stage_job: bool,
@@ -243,9 +244,9 @@ pub type StageStub = Box<dyn FnMut(&Dict, i64, bool, i64) -> StageReply + Send>;
 impl Batch {
     /// A worker state with the class defaults of BatchedEngineBackend (object.__new__ in the Python tests).
     pub fn new(shared: Arc<Shared>, link: Arc<dyn EngineLink>) -> Batch {
-        let (vocab, layers, ping) = {
+        let (vocab, layers, ping, loop_pass_banks) = {
             let config = shared.config();
-            (config.model.vocab, config.model.layers, config.ping_op)
+            (config.model.vocab, config.model.layers, config.ping_op, config.loop_pass_banks)
         };
         Batch {
             shared,
@@ -274,6 +275,7 @@ impl Batch {
             spec_span: PASS_ROWS as usize,
             packed_rows: String::new(),
             streams: PASS_ROWS,
+            loop_pass_banks,
             output_timeout: 30.0,
             state_disk: false,
             stage_job: false,
@@ -889,7 +891,20 @@ impl Batch {
         }
     }
 
+    /// Free pooled loop pass banks available for a new looped turn.
+    /// Kept think-cap continuations reserve their pass banks until admitted, cancelled, or expired.
+    pub fn free_loop_banks(&self) -> i64 {
+        if self.loop_pass_banks <= 0 {
+            return i64::MAX;
+        }
+        let active_used: i64 = self.active.values().map(|e| e.job.loop_banks_needed()).sum();
+        let kept_used: i64 = self.kept.values().map(|(first, _, _)| first.loop_banks_needed()).sum();
+        (self.loop_pass_banks - active_used - kept_used).max(0)
+    }
+
     /// server/batch_backend.py: _admit. FIFO among turns that fit a free slot.
+    /// Stock turns (0 loop banks) bypass a bank-blocked looped head; looped turns stay FIFO behind the head looped
+    /// turn so wide requests (such as T=4) never starve behind smaller T=2 turns.
     pub fn admit(&mut self) -> SchedResult<bool> {
         while self.waiting.len() < WAITING_LIMIT || (!self.kept.is_empty() && self.successors().is_empty()) {
             match self.shared.jobs.get_nowait() {
@@ -907,6 +922,7 @@ impl Batch {
         if self.state_disk {
             self.stage_ahead()?;
         }
+        let mut looped_blocked = false;
         for job in self.waiting.clone() {
             // continue_job queues the continuation before it cancels the first job: wait for that close.
             if let Some(after) = &job.after {
@@ -922,11 +938,21 @@ impl Batch {
                 if self.mono() < wait.1 {
                     continue;
                 }
+                let need_banks = job.loop_banks_needed();
+                if need_banks > 0 && (looped_blocked || need_banks > self.free_loop_banks()) {
+                    looped_blocked = true;
+                    continue;
+                }
                 match self.slot_for(&job) {
                     Some(slot) => slot_context = Some(slot),
                     None => continue,
                 }
             } else {
+                let need_banks = job.loop_banks_needed();
+                if need_banks > 0 && (looped_blocked || need_banks > self.free_loop_banks()) {
+                    looped_blocked = true;
+                    continue;
+                }
                 match self.slot_for(&job) {
                     Some(slot) => slot_context = Some(slot),
                     None => continue,
@@ -1344,6 +1370,11 @@ impl Batch {
                 return Ok(true);
             }
             if let (true, Some(follow)) = (queued, follow) {
+                let reserved = first.loop_banks_needed();
+                let need_banks = follow.loop_banks_needed();
+                if self.loop_pass_banks > 0 && need_banks > reserved.saturating_add(self.free_loop_banks()) {
+                    continue;
+                }
                 let need = follow.ids_len() + follow.max_tokens() - 1;
                 let chosen = self
                     .free_contexts

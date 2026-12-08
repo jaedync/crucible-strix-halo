@@ -188,9 +188,11 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         weights_bytes: 14 * GIB, // turboderp sc_4.10bpw (~13.3 GiB) + mtp
         ple_bytes: 0,
         is_qwen4: false,
+        is_qwen4_dense: false,
         is_hy4: false,
         is_inkling2: true,
         inkling2_config: Some(Inkling2Config::mini(true)),
+        slot_256k_bytes: 0,
     };
 
     let d128 = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();

@@ -665,6 +665,18 @@ impl Backend for BatchedEngineBackend {
     fn ablate_request(&self) -> bool {
         self.shared.config().ablate_request
     }
+    fn loop_request(&self) -> bool {
+        self.shared.config().loop_request
+    }
+    fn loop_max_passes(&self) -> i64 {
+        self.shared.config().loop_max_passes
+    }
+    fn loop_pass_banks(&self) -> i64 {
+        self.shared.config().loop_pass_banks
+    }
+    fn loop_ctx(&self) -> i64 {
+        self.shared.config().loop_ctx
+    }
     fn constraint_ready(&self) -> bool {
         self.shared.config().constraint_ready
     }

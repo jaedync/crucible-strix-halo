@@ -496,7 +496,8 @@ class BatchPrefixCache {
   static size_t CutBytes(Engine& engine, size_t budget) {
     if (engine.PrefillJoinRows() <= 0) return 0;
     engine.SelectStream(0);
-    const size_t bytes = SlotCheckpointIO::Bytes(engine.ActiveSequence());
+    const size_t bytes = SlotCheckpointIO::MaxBytes(
+        engine.ActiveSequence(), engine.MaxSlotPooledExtraGdn(), engine.MaxSlotPooledExtraQsa());
     if (bytes * 2 > budget) {
       std::fprintf(stderr, "prefill cut off: its buffer needs %zu bytes, more than half of the cache budget\n", bytes);
       return 0;
@@ -535,7 +536,8 @@ class BatchPrefixCache {
                 "the checkpoint carry tail holds exactly one BatchMtpSlots::Carry row");
   static size_t BufferBytes(Engine& engine) {
     engine.SelectStream(0);
-    return SlotCheckpointIO::Bytes(engine.ActiveSequence()) + kCarryBytes;
+    return SlotCheckpointIO::MaxBytes(
+        engine.ActiveSequence(), engine.MaxSlotPooledExtraGdn(), engine.MaxSlotPooledExtraQsa()) + kCarryBytes;
   }
   // Fix A: an End point's logits row is host memory, at most one per general buffer, plus a final chunk's row.
   static size_t LogitsBytes(int streams) {
@@ -2159,8 +2161,11 @@ class BatchedServeLoop {
   ready.model = crucible::ReadyModelJson();
   ready.state_disk = disk;
   ready.ablate_request = engine.AblateRequests();
-  ready.loop = engine.LoopRequests()
-      ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses())) : "";
+  if (engine.LoopRequests()) {
+    ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
+    if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());
+    if (engine.LoopContext() > 0) ready.loop += ",\"loop_ctx\":" + std::to_string(engine.LoopContext());
+  }
   ready.constraint = crucible::BatchReadyConstraintField();
   ready.output_sampling = crucible::BatchReadyOutputSamplingField();
   ready.fit = fit_json;

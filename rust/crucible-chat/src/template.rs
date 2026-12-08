@@ -2,12 +2,14 @@
 //! as the Python server sets up jinja2: trim_blocks, lstrip_blocks, the {% generation %} tag as a pass-through,
 //! raise_exception, and a tojson that is json.dumps(value, ensure_ascii=False). Output and the trim and string
 //! filters follow Python's str() and str.strip().
+use crate::inkling2;
 use crate::pyjson::{self, DumpOptions};
 use crate::pystr;
 use crate::qwen4::{prepare_chat_inputs, py_str, template_effort};
-use crate::value::{Dict, Value};
+use crate::surrogates;
+use crate::value::{py_cmp_num, Dict, Value};
 use crate::{Error, Result};
-use minijinja::value::{Kwargs, Value as JValue, ValueKind};
+use minijinja::value::{Kwargs, Rest, Value as JValue, ValueKind};
 use minijinja::{Environment, ErrorKind};
 use regex::Regex;
 use std::path::Path;
@@ -57,6 +59,9 @@ pub fn model_family(root: &Path) -> &'static str {
         return "other";
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
+    if model_type == Some(inkling2::MODEL_TYPE) {
+        return "inkling2";
+    }
     if model_type == Some("hy_v4_flash") {
         return "hy4";
     }
@@ -176,25 +181,300 @@ fn environment() -> Environment<'static> {
     env.add_function("raise_exception", |message: JValue| -> std::result::Result<JValue, minijinja::Error> {
         Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("{RAISE_MARKER}{}", py_text(&message)?)))
     });
-    env.add_filter("tojson", |value: JValue, kwargs: Kwargs| -> std::result::Result<String, minijinja::Error> {
-        let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
-        let indent: Option<i64> = kwargs.get("indent")?;
-        let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
-        kwargs.assert_all_used()?;
-        let mut options = DumpOptions::python(ensure_ascii.unwrap_or(false));
-        if let Some(n) = indent {
-            options.indent = Some(" ".repeat(usize::try_from(n).unwrap_or(0)));
-            options.item_separator = ",".into();
-        }
-        options.sort_keys = sort_keys.unwrap_or(false);
-        pyjson::dumps_with(&from_jinja(&value)?, &options)
-            .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
-    });
+    env.add_filter(
+        "tojson",
+        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<String, minijinja::Error> {
+            if args.len() > 1 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::TooManyArguments,
+                    "tojson takes at most 1 positional argument",
+                ));
+            }
+            let kw_ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
+            let indent: Option<i64> = kwargs.get("indent")?;
+            let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+            let separators: Option<JValue> = kwargs.get("separators")?;
+            kwargs.assert_all_used()?;
+            let ensure_ascii = if let Some(pos) = args.first() {
+                if kw_ensure_ascii.is_some() {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson got multiple values for argument 'ensure_ascii'",
+                    ));
+                }
+                pos.is_true()
+            } else {
+                kw_ensure_ascii.unwrap_or(false)
+            };
+            let mut options = DumpOptions::python(ensure_ascii);
+            if let Some(n) = indent {
+                options.indent = Some(" ".repeat(usize::try_from(n).unwrap_or(0)));
+                options.item_separator = ",".into();
+            }
+            if let Some(seps) = separators {
+                let (item_sep, key_sep) = parse_json_separators(&seps)?;
+                options.item_separator = item_sep;
+                options.key_separator = key_sep;
+            }
+            options.sort_keys = sort_keys.unwrap_or(false);
+            pyjson::dumps_with(&from_jinja(&value)?, &options)
+                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
+        },
+    );
+    env.add_filter(
+        "dictsort",
+        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+            if args.len() > 3 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::TooManyArguments,
+                    "dictsort takes at most 3 positional arguments",
+                ));
+            }
+            let kw_case_sensitive: Option<bool> = kwargs.get("case_sensitive")?;
+            let kw_by: Option<String> = kwargs.get("by")?;
+            let kw_reverse: Option<bool> = kwargs.get("reverse")?;
+            kwargs.assert_all_used()?;
+
+            let case_sensitive = match (args.first(), kw_case_sensitive) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "dictsort got multiple values for argument 'case_sensitive'",
+                    ));
+                }
+                (Some(v), None) => v.is_true(),
+                (None, Some(b)) => b,
+                (None, None) => false,
+            };
+            let by = match (args.get(1), kw_by) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "dictsort got multiple values for argument 'by'",
+                    ));
+                }
+                (Some(v), None) => v.as_str().map(str::to_string).ok_or_else(|| {
+                    minijinja::Error::new(ErrorKind::InvalidOperation, "dictsort 'by' must be a string")
+                })?,
+                (None, Some(s)) => s,
+                (None, None) => "key".to_string(),
+            };
+            let reverse = match (args.get(2), kw_reverse) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "dictsort got multiple values for argument 'reverse'",
+                    ));
+                }
+                (Some(v), None) => v.is_true(),
+                (None, Some(b)) => b,
+                (None, None) => false,
+            };
+            dictsort_filter(&value, case_sensitive, &by, reverse)
+        },
+    );
+    env.add_filter(
+        "float",
+        |value: JValue, args: Rest<JValue>, kwargs: Kwargs| -> std::result::Result<JValue, minijinja::Error> {
+            if args.len() > 1 {
+                return Err(minijinja::Error::new(
+                    ErrorKind::TooManyArguments,
+                    "float takes at most 1 positional argument",
+                ));
+            }
+            let kw_default: Option<JValue> = kwargs.get("default")?;
+            kwargs.assert_all_used()?;
+            let default_val = match (args.first(), kw_default) {
+                (Some(_), Some(_)) => {
+                    return Err(minijinja::Error::new(
+                        ErrorKind::InvalidOperation,
+                        "float got multiple values for argument 'default'",
+                    ));
+                }
+                (Some(v), None) => jvalue_to_f64(v)?,
+                (None, Some(v)) => jvalue_to_f64(&v)?,
+                (None, None) => 0.0,
+            };
+            let num = match value.kind() {
+                ValueKind::Bool => {
+                    if value.is_true() {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                ValueKind::Number => f64::try_from(value).unwrap_or(default_val),
+                ValueKind::String => value.as_str().and_then(parse_python_float).unwrap_or(default_val),
+                _ => default_val,
+            };
+            Ok(JValue::from(num))
+        },
+    );
     env.add_filter("trim", |value: JValue, chars: Option<String>| -> std::result::Result<String, minijinja::Error> {
         Ok(strip_chars(&py_text(&value)?, chars.as_deref()).to_string())
     });
     env.add_filter("string", |value: JValue| -> std::result::Result<String, minijinja::Error> { py_text(&value) });
     env
+}
+
+fn jvalue_to_f64(v: &JValue) -> std::result::Result<f64, minijinja::Error> {
+    match v.kind() {
+        ValueKind::Bool => Ok(if v.is_true() { 1.0 } else { 0.0 }),
+        ValueKind::Number => f64::try_from(v.clone()),
+        _ => Err(minijinja::Error::new(ErrorKind::InvalidOperation, format!("cannot convert {} to f64", v.kind()))),
+    }
+}
+
+/// Parse a Python `float(s)` string, including Python 3.6+ digit underscores (`1_000.5`) and `inf`/`nan`.
+fn parse_python_float(raw: &str) -> Option<f64> {
+    let s = pystr::strip(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
+    if matches!(unsigned, "inf" | "infinity" | "nan") {
+        return lower.parse::<f64>().ok();
+    }
+    if !s.contains('_') {
+        return s.parse::<f64>().ok();
+    }
+    let cleaned = strip_python_float_underscores(s)?;
+    cleaned.parse::<f64>().ok()
+}
+
+fn strip_python_float_underscores(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if !b.is_ascii() {
+            return None;
+        }
+        if b == b'_' {
+            let prev = i.checked_sub(1).and_then(|j| bytes.get(j).copied())?;
+            let next = bytes.get(i + 1).copied()?;
+            if !prev.is_ascii_digit() || !next.is_ascii_digit() {
+                return None;
+            }
+        } else {
+            out.push(b as char);
+        }
+    }
+    Some(out)
+}
+
+fn parse_json_separators(seps: &JValue) -> std::result::Result<(String, String), minijinja::Error> {
+    if !matches!(seps.kind(), ValueKind::Seq | ValueKind::Iterable) {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson separators must be a 2-tuple of strings",
+        ));
+    }
+    let items: Vec<JValue> = seps.try_iter()?.collect();
+    if items.len() != 2 {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            "tojson separators must have exactly 2 elements",
+        ));
+    }
+    let (Some(item_sep), Some(key_sep)) = (items[0].as_str(), items[1].as_str()) else {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson separators must be strings"));
+    };
+    Ok((item_sep.to_string(), key_sep.to_string()))
+}
+
+fn dictsort_filter(
+    value: &JValue,
+    case_sensitive: bool,
+    by: &str,
+    reverse: bool,
+) -> std::result::Result<JValue, minijinja::Error> {
+    if value.kind() != ValueKind::Map {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "dictsort requires a mapping"));
+    }
+    let by_key = match by {
+        "key" => true,
+        "value" => false,
+        other => {
+            return Err(minijinja::Error::new(
+                ErrorKind::InvalidOperation,
+                format!("dictsort 'by' must be 'key' or 'value', got {other:?}"),
+            ));
+        }
+    };
+    let mut entries: Vec<(JValue, JValue, Value)> = Vec::new();
+    for k in value.try_iter()? {
+        let v = value.get_item(&k)?;
+        let sort_val = from_jinja(if by_key { &k } else { &v })?;
+        entries.push((k, v, sort_val));
+    }
+    let sorted = stable_merge_sort(entries, case_sensitive, reverse)?;
+    Ok(JValue::from(sorted.into_iter().map(|(k, v, _)| JValue::from(vec![k, v])).collect::<Vec<_>>()))
+}
+
+fn py_cmp_value(
+    a: &Value,
+    b: &Value,
+    case_sensitive: bool,
+) -> std::result::Result<std::cmp::Ordering, minijinja::Error> {
+    use std::cmp::Ordering;
+    let is_num = |v: &Value| matches!(v, Value::Bool(_) | Value::Int(_) | Value::Big(_) | Value::Float(_));
+    if is_num(a) && is_num(b) {
+        return Ok(py_cmp_num(a, b).unwrap_or(Ordering::Equal));
+    }
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => {
+            if case_sensitive {
+                Ok(surrogates::py_cmp(x, y))
+            } else {
+                Ok(surrogates::py_cmp(&x.to_lowercase(), &y.to_lowercase()))
+            }
+        }
+        (Value::List(xs), Value::List(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                // Jinja2 do_dictsort only lowercases top-level str values, not nested list elements.
+                let ord = py_cmp_value(x, y, true)?;
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(xs.len().cmp(&ys.len()))
+        }
+        _ => Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("'<' not supported between instances of '{}' and '{}'", a.type_name(), b.type_name()),
+        )),
+    }
+}
+
+fn stable_merge_sort(
+    mut entries: Vec<(JValue, JValue, Value)>,
+    case_sensitive: bool,
+    reverse: bool,
+) -> std::result::Result<Vec<(JValue, JValue, Value)>, minijinja::Error> {
+    use std::cmp::Ordering;
+    let len = entries.len();
+    if len <= 1 {
+        return Ok(entries);
+    }
+    let right_half = entries.split_off(len / 2);
+    let left = stable_merge_sort(entries, case_sensitive, reverse)?;
+    let right = stable_merge_sort(right_half, case_sensitive, reverse)?;
+    let mut out = Vec::with_capacity(len);
+    let mut li = left.into_iter().peekable();
+    let mut ri = right.into_iter().peekable();
+    while let (Some(l), Some(r)) = (li.peek(), ri.peek()) {
+        let ord = py_cmp_value(&l.2, &r.2, case_sensitive)?;
+        let take_left = if reverse { ord != Ordering::Less } else { ord != Ordering::Greater };
+        if take_left {
+            out.push(li.next().expect("peeked"));
+        } else {
+            out.push(ri.next().expect("peeked"));
+        }
+    }
+    out.extend(li);
+    out.extend(ri);
+    Ok(out)
 }
 
 /// The render options of ChatTemplate.render.
@@ -225,11 +505,12 @@ impl Default for RenderOptions {
     }
 }
 
-/// template.ChatTemplate (Flash-Next, Qwen4, and Hy4-flash).
+/// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, and Inkling 2).
 pub struct ChatTemplate {
     env: Environment<'static>,
     pub qwen4: bool,
     pub hy4: bool,
+    pub inkling2: bool,
     /// The *_token strings of the tokenizer config, passed to the template.
     pub special_tokens: Dict,
 }
@@ -246,42 +527,61 @@ impl ChatTemplate {
                 }
             }
         }
-        let mut t = Self::from_source(&source, family == "qwen4", special_tokens)?;
-        t.hy4 = family == "hy4";
-        Ok(t)
+        Self::from_source_for_family(&source, family, special_tokens)
     }
 
     pub fn from_source(source: &str, qwen4: bool, special_tokens: Dict) -> Result<ChatTemplate> {
+        Self::from_source_for_family(source, if qwen4 { "qwen4" } else { "other" }, special_tokens)
+    }
+
+    pub fn from_source_for_family(source: &str, family: &str, special_tokens: Dict) -> Result<ChatTemplate> {
         let mut env = environment();
         env.add_template_owned("chat", pass_generation(source)).map_err(|e| Error::Template(e.to_string()))?;
-        Ok(ChatTemplate { env, qwen4, hy4: false, special_tokens })
+        Ok(ChatTemplate {
+            env,
+            qwen4: family == "qwen4",
+            hy4: family == "hy4",
+            inkling2: family == "inkling2",
+            special_tokens,
+        })
     }
 
     /// ChatTemplate.render: messages are the normalized chat messages (api.chat_messages).
     pub fn render(&self, messages: &[Value], options: &RenderOptions) -> Result<String> {
         let (prepared, available) =
             prepare_chat_inputs(messages, &Value::List(options.tools.clone()), &options.tool_choice)?;
-        let reasoning_effort = if self.hy4 {
-            if !options.enable_thinking {
-                "no_think".to_string()
+        let prepared = if self.inkling2 { inkling2::canonicalize_messages(&prepared)? } else { prepared };
+        let reasoning_effort: Value = if self.inkling2 {
+            inkling2::map_reasoning_effort(
+                options.enable_thinking,
+                options.effort_word.as_deref(),
+                &options.reasoning_effort,
+            )?
+        } else if self.hy4 {
+            let word = if !options.enable_thinking {
+                "no_think"
             } else if matches!(options.effort_word.as_deref(), Some("xhigh" | "max")) {
-                "max".to_string()
+                "max"
             } else {
-                "high".to_string()
-            }
+                "high"
+            };
+            Value::str(word)
         } else if self.qwen4 {
             let word = options.effort_word.clone().map_or(Value::Null, Value::Str);
-            template_effort(&Value::Bool(options.enable_thinking), &word, &Value::str(&options.reasoning_effort))
-                .to_string()
+            Value::str(template_effort(
+                &Value::Bool(options.enable_thinking),
+                &word,
+                &Value::str(&options.reasoning_effort),
+            ))
         } else {
-            options.reasoning_effort.clone()
+            Value::Str(options.reasoning_effort.clone())
         };
         let mut context = Dict::new();
         context.insert("messages".into(), Value::List(prepared));
         context.insert("tools".into(), available);
         context.insert("add_generation_prompt".into(), Value::Bool(options.add_generation_prompt));
         context.insert("enable_thinking".into(), Value::Bool(options.enable_thinking));
-        context.insert("reasoning_effort".into(), Value::Str(reasoning_effort));
+        context.insert("reasoning_effort".into(), reasoning_effort);
         if let Some(preserve) = options.preserve_thinking {
             let key = if self.hy4 { "preserved_thinking" } else { "preserve_thinking" };
             context.insert(key.into(), Value::Bool(preserve));

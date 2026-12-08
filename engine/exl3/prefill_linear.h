@@ -126,14 +126,14 @@ __global__ void __launch_bounds__(256) PrefillPackRowsKernel(const __half* src, 
 #endif  // !MODULAR_BUILD || MODULAR_PREFILL_LINEAR_TU
 
 #ifdef MODULAR_BUILD
-void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n);
+void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n, hipStream_t stream = nullptr);
 void LaunchPrefillLinInHalfModular(bool packed, const LinJob* jobs, const XfItem* items, int n, const __half* source);
 void LaunchPrefillLinInHalfJobsModular(const LinJob* jobs, int njobs, int n, const __half* source);
 void LaunchPrefillPackRowsModular(const __half* src, __half* dst, int R, int I);
 #endif
 #ifdef MODULAR_PREFILL_LINEAR_TU
-void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n) {
-  PrefillLinInPackedKernel<<<(n + 7) / 8, 256>>>(jobs, items, n);
+void LaunchPrefillLinInPackedModular(const LinJob* jobs, const XfItem* items, int n, hipStream_t stream) {
+  PrefillLinInPackedKernel<<<(n + 7) / 8, 256, 0, stream>>>(jobs, items, n);
 }
 void LaunchPrefillLinInHalfModular(bool packed, const LinJob* jobs, const XfItem* items, int n, const __half* source) {
   if (packed) PrefillLinInHalfKernel<true><<<(n + 7) / 8, 256>>>(jobs, items, n, source);

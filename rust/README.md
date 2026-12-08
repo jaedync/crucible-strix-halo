@@ -6,8 +6,9 @@ The Rust side of the unified binary. The crates:
   the CPU fake engine (`engine/ffi/fake_backend.cc`) and the serve-line relay (`engine/ffi/serve_relay.cc`), which
   its build script compiles. `ServeLine` runs the batch-v1 loop of `crucible serve CKPT --streams N ...` in process.
 - `crucible-gen`: greedy generation through the C ABI, linked with the real `libcrucible_engine.a`.
-- `crucible-chat` (M1): the chat templates, tokenizers and output parsers of `server/`, byte-equal to Python.
-  See `crucible-chat/README.md` for its parity gate.
+- `crucible-chat` (M1): the chat templates, tokenizers and output parsers (originally ported from the retired Python server).
+  See `crucible-chat/README.md`.
+- `crucible-server` (M2–M3): the unified zero-Python HTTP server and CLI binary (`build/crucible`), loading per-family engine plugins (`libcrucible_qwen4.so`, `libcrucible_flashnext.so`) via `crucible_plugin_v1`.
 
 ## Tests on the fake engine
 
@@ -29,7 +30,7 @@ build fails the script.
 
 The serve line of the fake library runs the loop in a child process: `/bin/sh` runs the shell command in
 `FAKE_SERVE_COMMAND` with the arguments `serve CKPT ARGS...`. `tests/serve_relay.rs` sets
-`FAKE_SERVE_COMMAND="python3 -I server/tests/fake_batch_engine.py"` and the `FAKE_*` switches of that fake engine.
+`FAKE_SERVE_COMMAND="python3 -I tests/fake_batch_engine.py"` and the `FAKE_*` switches of that fake engine.
 The real library (`--features engine`) runs the loop in the host process and does not read `FAKE_SERVE_COMMAND`.
 
 ## The real engine
