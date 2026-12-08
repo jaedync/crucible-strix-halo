@@ -5,6 +5,8 @@
 #include "../../engine/ffi/inkling2_backend.h"
 #include "../../engine/model/inkling2/geometry.h"
 #include "../../engine/model/inkling2/tensors.h"
+#include "../../engine/runtime/sampling.h"
+#include "../../engine/runtime/sampling_penalty.h"
 
 #include <cmath>
 #include <cstdint>
@@ -13,7 +15,9 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <span>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -269,6 +273,11 @@ int main(int argc, char** argv) {
         {"--ctx", "32abc", "--streams", "2"},
         {"--streams", "9", "--ctx", "32"},
         {"--streams", "2", "--ctx"},
+        // R1-L1 regressions: --short-streams must be strictly below --streams, --short-ctx requires --short-streams > 0
+        // and must be strictly below --ctx.
+        {"--streams", "2", "--short-streams", "2", "--short-ctx", "16", "--ctx", "32"},
+        {"--streams", "2", "--short-streams", "0", "--short-ctx", "16", "--ctx", "32"},
+        {"--streams", "2", "--short-streams", "1", "--short-ctx", "32", "--ctx", "32"},
     };
     for (const auto& a : bad_args_cases) {
       crucible_serve_cfg_t scfg{};
@@ -325,6 +334,89 @@ int main(int argc, char** argv) {
     // Request 1 must still be alive and complete cleanly on Step({1}).
     auto ev_after = sess->Step({1});
     CHECK(ev_after.size() == 2 && ev_after[0].kind == CRUCIBLE_EVENT_TOKEN && ev_after[1].kind == CRUCIBLE_EVENT_DONE);
+  }
+
+  // R1-H2 + R1-M1 regressions: per-slot KV context sizing (short slots allocate slot_context, not full context)
+  // and mid-forward exception poisoning in Inkling2HostSession.
+  {
+    st::Checkpoint ck(tiny_s);
+    crucible::inkling2::Inkling2Weights w = crucible::inkling2::LoadDenseWeights(ck, kInkling2Tiny);
+    std::vector<float> logits_buf;
+    crucible::ffi::inkling2::Inkling2HostSession hs(w, /*slots=*/2, /*context=*/32, &logits_buf);
+
+    crucible::ffi::OpenRequest short_req;
+    short_req.ids = {3, 5, 7};
+    short_req.max_tokens = 2;
+    short_req.slot_context = 12;
+    auto opened = hs.Open(10, short_req);
+    CHECK(opened.size() == 1 && opened[0].slot_context == 12);
+    CHECK(hs.ActiveSlotMaxContext(10) == 12);
+    auto pref = hs.Prefill(10, {}, 0, {});
+    CHECK(pref.size() == 1 && pref[0].slot_context == 12);
+    auto done = hs.Step({10});
+    CHECK(done.size() == 2 && done[1].kind == CRUCIBLE_EVENT_DONE && done[1].slot_context == 12);
+
+    // Request exceeding its own short slot_context fails closed, as do out-of-range slot_context values.
+    for (int bad_sc : {-1, 33}) {
+      crucible::ffi::OpenRequest bad_req = short_req;
+      bad_req.slot_context = bad_sc;
+      bool threw = false;
+      try {
+        (void)hs.Open(11, bad_req);
+      } catch (const crucible::ffi::Failure& f) {
+        threw = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+      }
+      CHECK(threw);
+    }
+    crucible::ffi::OpenRequest too_long;
+    too_long.ids.assign(11, 3);
+    too_long.max_tokens = 3;  // need = 13 > slot_context 12
+    too_long.slot_context = 12;
+    bool saw_too_long = false;
+    try {
+      (void)hs.Open(12, too_long);
+    } catch (const crucible::ffi::Failure& f) {
+      saw_too_long = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+    }
+    CHECK(saw_too_long);
+    CHECK(!hs.Poisoned());
+
+    // R1-M1: exception thrown INSIDE ForwardTokens (before return) must poison the session on both Prefill and Step.
+    {
+      crucible::inkling2::Inkling2Weights broken_w = w;
+      crucible::ffi::inkling2::Inkling2HostSession broken_sess(broken_w, /*slots=*/1, /*context=*/32, &logits_buf);
+      crucible::ffi::OpenRequest r_fail;
+      r_fail.ids = {3, 5};
+      r_fail.max_tokens = 2;
+      (void)broken_sess.Open(20, r_fail);
+      broken_w.geom.hidden = 0;  // forces throw INSIDE ForwardTokens before it returns
+      bool saw_prefill_err = false;
+      try {
+        (void)broken_sess.Prefill(20, {}, 0, {});
+      } catch (const std::invalid_argument&) {
+        saw_prefill_err = true;
+      }
+      CHECK(saw_prefill_err);
+      CHECK(broken_sess.Poisoned());
+    }
+    {
+      crucible::inkling2::Inkling2Weights broken_w = w;
+      crucible::ffi::inkling2::Inkling2HostSession broken_sess(broken_w, /*slots=*/1, /*context=*/32, &logits_buf);
+      crucible::ffi::OpenRequest r_fail;
+      r_fail.ids = {3, 5};
+      r_fail.max_tokens = 3;
+      (void)broken_sess.Open(21, r_fail);
+      (void)broken_sess.Prefill(21, {}, 0, {});
+      broken_w.geom.hidden = 0;  // forces throw INSIDE ForwardTokens during Step
+      bool saw_step_err = false;
+      try {
+        (void)broken_sess.Step({21});
+      } catch (const std::invalid_argument&) {
+        saw_step_err = true;
+      }
+      CHECK(saw_step_err);
+      CHECK(broken_sess.Poisoned());
+    }
   }
 
   {
@@ -391,9 +483,139 @@ int main(int argc, char** argv) {
     CHECK(lines.size() == 2 && lines[1].find("\"event\":\"batch_end\"") != std::string::npos &&
           lines[1].find("\"op\":\"ping\"") != std::string::npos);
 
+    // Phase 3B: full batch-v1 streaming generation (open -> prefill -> step -> done) + oracle parity.
+    crucible::inkling2::Inkling2Weights tiny_w;
+    {
+      st::Checkpoint ck(tiny_s);
+      tiny_w = crucible::inkling2::LoadDenseWeights(ck, kInkling2Tiny);
+    }
+    crucible::inkling2::Inkling2State oracle_st(kInkling2Tiny, 32);
+    const std::vector<int> prompt = {3, 5, 7};
+    auto oracle_logits = crucible::inkling2::ForwardTokens(tiny_w, prompt, &oracle_st, false);
+    const int vocab = kInkling2Tiny.unpadded_vocab;
+    auto greedy_of = [&](const float* row) {
+      int best = 0;
+      float bv = -std::numeric_limits<float>::infinity();
+      for (int i = 0; i < vocab; ++i) {
+        if (row[i] > bv) {
+          bv = row[i];
+          best = i;
+        }
+      }
+      return best;
+    };
+    const int exp_t0 = greedy_of(oracle_logits.data() + 2 * size_t(vocab));
+    auto oracle_step1 = crucible::inkling2::ForwardTokens(tiny_w, std::vector<int>{exp_t0}, &oracle_st, false);
+    const int exp_t1 = greedy_of(oracle_step1.data());
+    auto oracle_step2 = crucible::inkling2::ForwardTokens(tiny_w, std::vector<int>{exp_t1}, &oracle_st, false);
+    const int exp_t2 = greedy_of(oracle_step2.data());
+
+    // Recoverable bad open must NOT poison the serve loop.
+    const size_t before_bad = lines.size();
+    const std::string bad_open =
+        R"({"op":"open","request_id":99,"request":{"ids":[3,5],"max_tokens":2,"spec":0,"temperature":-1.0}})";
+    CHECK(p.serve_command(srv, bad_open.data(), bad_open.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == before_bad + 2);
+    if (lines.size() >= before_bad + 2) {
+      CHECK(lines[before_bad].find("\"event\":\"error\"") != std::string::npos);
+      CHECK(lines[before_bad].find("\"recoverable\":true") != std::string::npos);
+      CHECK(lines[before_bad + 1].find("\"event\":\"batch_end\"") != std::string::npos);
+      CHECK(lines[before_bad + 1].find("\"op\":\"open\"") != std::string::npos);
+    }
+
+    // Valid open -> prefill -> step -> verify_step -> done (exact match with CPU oracle).
+    const size_t before_open = lines.size();
+    const std::string open1 =
+        R"({"op":"open","request_id":1,"request":{"ids":[3,5,7],"max_tokens":3,"spec":0,"stop_ids":[],"temperature":0,"top_k":0,"top_p":1,"min_p":0,"seed":42,"cache_control":"auto","cache_prefix_tokens":0,"draft_q":0.0,"draft_head":"none","mtp_prefix":0}})";
+    CHECK(p.serve_command(srv, open1.data(), open1.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == before_open + 2);
+    if (lines.size() >= before_open + 2) {
+      CHECK(lines[before_open].find("\"event\":\"opened\"") != std::string::npos);
+      CHECK(lines[before_open].find("\"request_id\":1") != std::string::npos);
+      CHECK(lines[before_open].find("\"slot_generation\":1") != std::string::npos);
+      CHECK(lines[before_open].find("\"slot_context\":32") != std::string::npos);
+      CHECK(lines[before_open + 1].find("\"event\":\"batch_end\"") != std::string::npos);
+    }
+
+    const size_t before_prefill = lines.size();
+    const std::string prefill1 = R"({"op":"prefill","request_id":1})";
+    CHECK(p.serve_command(srv, prefill1.data(), prefill1.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == before_prefill + 2);
+    if (lines.size() >= before_prefill + 2) {
+      CHECK(lines[before_prefill].find("\"event\":\"token\"") != std::string::npos);
+      CHECK(lines[before_prefill].find("\"id\":" + std::to_string(exp_t0)) != std::string::npos);
+      CHECK(lines[before_prefill + 1].find("\"cursor\":3") != std::string::npos);
+    }
+
+    const size_t before_step1 = lines.size();
+    const std::string step1 = R"({"op":"step","request_ids":[1]})";
+    CHECK(p.serve_command(srv, step1.data(), step1.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == before_step1 + 2);
+    if (lines.size() >= before_step1 + 2) {
+      CHECK(lines[before_step1].find("\"event\":\"token\"") != std::string::npos);
+      CHECK(lines[before_step1].find("\"id\":" + std::to_string(exp_t1)) != std::string::npos);
+    }
+
+    const size_t before_step2 = lines.size();
+    const std::string step2 = R"({"op":"verify_step","request_ids":[1]})";
+    CHECK(p.serve_command(srv, step2.data(), step2.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == before_step2 + 3);
+    if (lines.size() >= before_step2 + 3) {
+      CHECK(lines[before_step2].find("\"event\":\"token\"") != std::string::npos);
+      CHECK(lines[before_step2].find("\"id\":" + std::to_string(exp_t2)) != std::string::npos);
+      CHECK(lines[before_step2 + 1].find("\"event\":\"done\"") != std::string::npos);
+      CHECK(lines[before_step2 + 1].find("\"prompt_tokens\":3") != std::string::npos);
+      CHECK(lines[before_step2 + 1].find("\"completion_tokens\":3") != std::string::npos);
+      CHECK(lines[before_step2 + 1].find("\"finish_reason\":\"length\"") != std::string::npos);
+    }
+
+    // Open + close cancels cleanly and frees the slot.
+    const std::string open2 =
+        R"({"op":"open","request_id":2,"request":{"ids":[4,6],"max_tokens":2,"spec":0,"stop_ids":[],"temperature":0.8,"top_k":8,"top_p":0.95,"min_p":0.05,"seed":123}})";
+    CHECK(p.serve_command(srv, open2.data(), open2.size()) == CRUCIBLE_OK);
+    const size_t before_close = lines.size();
+    const std::string close2 = R"({"op":"close","request_id":2})";
+    CHECK(p.serve_command(srv, close2.data(), close2.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == before_close + 1 && lines[before_close].find("\"op\":\"close\"") != std::string::npos);
+
+    // Sampled determinism (temperature > 0, top_k, top_p, min_p, seed, penalties) matches crucible::sampling::Draw.
+    const size_t before_samp = lines.size();
+    const std::string open3 =
+        R"({"op":"open","request_id":3,"request":{"ids":[3,5,7],"max_tokens":2,"spec":0,"stop_ids":[],"temperature":1.2,"top_k":10,"top_p":0.9,"min_p":0.02,"seed":7777,"repetition_penalty":1.25,"frequency_penalty":0.3,"presence_penalty":0.2}})";
+    CHECK(p.serve_command(srv, open3.data(), open3.size()) == CRUCIBLE_OK);
+    CHECK(p.serve_command(srv, R"({"op":"prefill","request_id":3})", 31) == CRUCIBLE_OK);
+    CHECK(p.serve_command(srv, R"({"op":"spec_step","request_id":3})", 33) == CRUCIBLE_OK);
+
+    crucible::sampling::Options exp_opt;
+    exp_opt.temperature = 1.2;
+    exp_opt.top_k = 10;
+    exp_opt.top_p = 0.9;
+    exp_opt.min_p = 0.02;
+    exp_opt.seed = 7777;
+    exp_opt.repetition_penalty = 1.25;
+    exp_opt.frequency_penalty = 0.3;
+    exp_opt.presence_penalty = 0.2;
+    crucible::sampling::PenaltyHistory exp_pen = crucible::sampling::RequestPenalties(prompt, exp_opt, vocab);
+    crucible::inkling2::Inkling2State samp_st(kInkling2Tiny, 32);
+    auto samp_l0 = crucible::inkling2::ForwardTokens(tiny_w, prompt, &samp_st, false);
+    const int samp_t0 = crucible::sampling::Draw(
+        std::span<const float>(samp_l0.data() + 2 * size_t(vocab), size_t(vocab)), exp_opt, exp_pen, 3);
+    exp_pen.Add(samp_t0);
+    auto samp_l1 = crucible::inkling2::ForwardTokens(tiny_w, std::vector<int>{samp_t0}, &samp_st, false);
+    const int samp_t1 = crucible::sampling::Draw(
+        std::span<const float>(samp_l1.data(), size_t(vocab)), exp_opt, exp_pen, 4);
+    // Lines emitted for request 3: opened, batch_end, token(t0), batch_end, token(t1), done, batch_end.
+    CHECK(lines.size() == before_samp + 7);
+    if (lines.size() >= before_samp + 7) {
+      CHECK(lines[before_samp + 2].find("\"id\":" + std::to_string(samp_t0)) != std::string::npos);
+      CHECK(lines[before_samp + 4].find("\"id\":" + std::to_string(samp_t1)) != std::string::npos);
+      CHECK(lines[before_samp + 5].find("\"event\":\"done\"") != std::string::npos);
+    }
+
+    const size_t before_shut = lines.size();
     const std::string shut = R"({"op":"shutdown"})";
     CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
-    CHECK(lines.size() == 3 && lines[2].find("\"op\":\"shutdown\"") != std::string::npos);
+    CHECK(lines.size() == before_shut + 1 && lines[before_shut].find("\"op\":\"shutdown\"") != std::string::npos);
 
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);

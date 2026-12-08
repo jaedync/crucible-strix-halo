@@ -61,6 +61,8 @@ struct OpenRequest {
   double top_p = 1, min_p = 0;
   uint64_t seed = 0;
   double presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1;
+  int penalty_prompt = -1;
+  int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
 };
 
 struct Event {

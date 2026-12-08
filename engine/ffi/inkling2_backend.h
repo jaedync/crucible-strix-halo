@@ -1,13 +1,15 @@
 // Pure-host Inkling 2 Mini (inkling2_loop) backend for the Crucible C ABI (backend.h / crucible_plugin_v1.h).
 // Validates config.json (IsInkling2Checkpoint) and checkpoint tensors (ValidatePack) fail-closed.
 // Dense host checkpoints execute through cpu_forward.h so libcrucible_inkling2_host.so can be tested end-to-end
-// through dlopen and crucible_plugin_v1 on CPU-only hosts without ROCm or GPU access.
+// through dlopen, crucible_plugin_v1, and the full batch-v1 serve protocol on CPU-only hosts without ROCm.
 #pragma once
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -16,6 +18,7 @@
 #include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -29,6 +32,8 @@
 #include "../model/inkling2/pack_reader.h"
 #include "../model/inkling2/state.h"
 #include "../runtime/fatal.h"
+#include "../runtime/sampling.h"
+#include "../runtime/sampling_penalty.h"
 #include "backend.h"
 
 namespace crucible::ffi::inkling2 {
@@ -37,12 +42,57 @@ inline constexpr int kInkling2MaxServeStreams = 8;
 inline constexpr int kInkling2MaxPrefillRows = 4096;
 inline constexpr int kInkling2ServeLineBytes = 16 * 1024 * 1024;
 
+inline double SteadyNowSeconds() noexcept {
+  using Clock = std::chrono::steady_clock;
+  return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+inline std::string JsonQuoteServe(std::string_view value) {
+  std::string out = "\"";
+  out.reserve(value.size() + 2);
+  for (unsigned char c : value) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += char(c);
+    } else if (c < 32) {
+      char escaped[7];
+      std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+      out += escaped;
+    } else {
+      out += char(c);
+    }
+  }
+  out += '"';
+  return out;
+}
+
 inline int ReadConfigInt32(st::Scanner& s, const char* field) {
   const int64_t v = s.Int();
   if (v < int64_t(std::numeric_limits<int>::min()) || v > int64_t(std::numeric_limits<int>::max())) {
     throw Failure(CRUCIBLE_E_CONFIG, std::string("inkling2 plugin: ") + field + " exceeds 32-bit integer range");
   }
   return static_cast<int>(v);
+}
+
+inline int ReadServeInt32(st::Scanner& s, const char* field) {
+  const int64_t v = s.Int();
+  if (v < int64_t(std::numeric_limits<int>::min()) || v > int64_t(std::numeric_limits<int>::max())) {
+    throw std::runtime_error(std::string("inkling2 serve: ") + field + " exceeds 32-bit integer range");
+  }
+  return static_cast<int>(v);
+}
+
+inline std::vector<int> ReadServeIntArray(st::Scanner& s, const char* field) {
+  const auto wide = s.IntArray();
+  std::vector<int> out;
+  out.reserve(wide.size());
+  for (int64_t v : wide) {
+    if (v < int64_t(std::numeric_limits<int>::min()) || v > int64_t(std::numeric_limits<int>::max())) {
+      throw std::runtime_error(std::string("inkling2 serve: ") + field + " entry exceeds 32-bit integer range");
+    }
+    out.push_back(static_cast<int>(v));
+  }
+  return out;
 }
 
 inline int ParseStrictIntArg(std::string_view sv, int min_v, int max_v, const char* flag_name) {
@@ -57,32 +107,6 @@ inline int ParseStrictIntArg(std::string_view sv, int min_v, int max_v, const ch
                          std::to_string(min_v) + ".." + std::to_string(max_v) + ")");
   }
   return value;
-}
-
-inline std::string ParseCommandOp(std::string_view line) {
-  std::string op;
-  std::string cmd;
-  try {
-    st::Scanner s(line, "serve-cmd", /*recover=*/true);
-    s.Expect('{');
-    while (!s.Peek('}')) {
-      const std::string key = s.Str();
-      s.Expect(':');
-      if (key == "op") {
-        op = s.Str();
-      } else if (key == "cmd") {
-        cmd = s.Str();
-      } else {
-        s.Skip();
-      }
-      s.Separator('}');
-    }
-    s.Expect('}');
-    s.Finish();
-  } catch (const std::exception& e) {
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 1, std::string("inkling2 serve: malformed JSON command: ") + e.what());
-  }
-  return !op.empty() ? op : cmd;
 }
 
 // Reads hidden_size and num_hidden_layers from DIR/config.json (preferring text_config) and maps to the supported
@@ -170,28 +194,119 @@ inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::s
   return g;
 }
 
-inline int ArgMaxLogits(const float* logits, int vocab) noexcept {
-  int best = 0;
-  float best_val = -std::numeric_limits<float>::infinity();
-  for (int i = 0; i < vocab; ++i) {
-    if (logits[i] > best_val) {
-      best_val = logits[i];
-      best = i;
+inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest& req) {
+  crucible::sampling::Options o;
+  o.temperature = req.temperature;
+  o.top_k = req.top_k;
+  o.top_p = req.top_p;
+  o.min_p = req.min_p;
+  o.seed = req.seed;
+  o.presence_penalty = req.presence_penalty;
+  o.frequency_penalty = req.frequency_penalty;
+  o.repetition_penalty = req.repetition_penalty;
+  o.penalty_prompt = req.penalty_prompt;
+  return o;
+}
+
+inline int ResolveSlotContext(const OpenRequest& req, int session_context) {
+  if (req.slot_context == 0) return session_context;
+  if (req.slot_context < 0 || req.slot_context > session_context) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                  "inkling2 session: requested slot_context out of range");
+  }
+  return req.slot_context;
+}
+
+inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_context) {
+  if (slot_context <= 0 || vocab <= 0) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: invalid session geometry");
+  }
+  if (req.ids.empty()) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: prompt ids must be non-empty");
+  }
+  if (req.max_tokens < 0) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: max_tokens must be nonnegative");
+  }
+  const uint64_t prompt_len = uint64_t(req.ids.size());
+  const uint64_t need = req.max_tokens > 0 ? (prompt_len + uint64_t(req.max_tokens) - 1u) : prompt_len;
+  if (prompt_len > uint64_t(slot_context) || need > uint64_t(slot_context)) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: prompt and max_tokens exceed slot context");
+  }
+  for (int tok : req.ids) {
+    if (tok < 0 || tok >= vocab) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: prompt token id out of vocabulary range");
     }
   }
-  return best;
+  for (int tok : req.stop_ids) {
+    if (tok < 0 || tok >= vocab) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: stop token id out of vocabulary range");
+    }
+  }
+  const crucible::sampling::Options opts = SamplingOptionsFromRequest(req);
+  if (const std::string err = opts.Error(vocab); !err.empty()) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: " + err);
+  }
+  if (req.penalty_prompt > int64_t(req.ids.size())) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: penalty_prompt exceeds prompt length");
+  }
+}
+
+// Exact Crucible sampling draw matching engine/runtime/sampling.h and sampling_penalty.h.
+// Zero-allocation fast path for greedy unpenalized draws with identical NaN/+Inf rejection and lower-ID tie-break.
+inline int SampleInkling2Token(const float* row_logits, int vocab, const crucible::sampling::Options& opts,
+                               const crucible::sampling::PenaltyHistory& penalties, uint64_t position) {
+  if (!row_logits || vocab <= 0) {
+    throw std::invalid_argument("inkling2 sampling: empty logits row");
+  }
+  if (!opts.HostDraw()) {
+    bool found = false;
+    int best_tok = 0;
+    float best_val = 0.0f;
+    for (int i = 0; i < vocab; ++i) {
+      const float v = row_logits[i];
+      if (std::isnan(v) || v == std::numeric_limits<float>::infinity()) {
+        throw std::invalid_argument("nonfinite model logits");
+      }
+      if (!std::isfinite(v)) continue;
+      if (!found || v > best_val) {
+        found = true;
+        best_val = v;
+        best_tok = i;
+      }
+    }
+    if (!found) throw std::invalid_argument("model logits have no finite value");
+    return best_tok;
+  }
+  return crucible::sampling::Draw(std::span<const float>(row_logits, size_t(vocab)), opts, penalties, position);
+}
+
+inline int ArgMaxLogits(const float* logits, int vocab) {
+  crucible::sampling::Options greedy;
+  crucible::sampling::PenaltyHistory none;
+  return SampleInkling2Token(logits, vocab, greedy, none, 0);
 }
 
 struct Inkling2HostRequest {
   uint64_t id = 0;
+  uint64_t slot_generation = 0;
   OpenRequest req;
+  crucible::sampling::Options sampling_opts;
+  crucible::sampling::PenaltyHistory penalties;
   crucible::inkling2::Inkling2State state;
   int generated = 0;
   int last_token = 0;
   bool prefilled = false;
+  double prefill_seconds = 0.0;
+  double decode_seconds = 0.0;
 
-  Inkling2HostRequest(uint64_t req_id, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g, int ctx)
-      : id(req_id), req(std::move(r)), state(g, ctx) {}
+  Inkling2HostRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g,
+                      int ctx)
+      : id(req_id),
+        slot_generation(gen),
+        req(std::move(r)),
+        sampling_opts(SamplingOptionsFromRequest(req)),
+        penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts, g.unpadded_vocab)),
+        state(g, ctx) {}
 };
 
 class Inkling2HostSession final : public SessionBackend {
@@ -205,26 +320,36 @@ class Inkling2HostSession final : public SessionBackend {
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return poisoned_; }
 
+  int ActiveSlotMaxContext(uint64_t id) const {
+    auto it = requests_.find(id);
+    if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
+    return it->second.state.max_ctx;
+  }
+
   Events Open(uint64_t id, const OpenRequest& request) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
     if (int(requests_.size()) >= info_.slots) {
       throw Failure(CRUCIBLE_E_REFUSED, "inkling2 host session: all slots are busy");
     }
-    if (request.ids.empty() || int(request.ids.size()) >= info_.context) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: prompt length out of range");
-    }
-    const auto [it, inserted] = requests_.try_emplace(id, id, request, weights_.geom, info_.context);
-    if (!inserted) {
+    const int slot_ctx = ResolveSlotContext(request, info_.context);
+    ValidateOpenRequest(request, weights_.geom.unpadded_vocab, slot_ctx);
+    if (requests_.contains(id)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id");
     }
+    const uint64_t gen = next_generation_++;
+    requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx);
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
-    ev.slot_context = info_.context;
+    ev.slot_generation = gen;
+    ev.slot_context = slot_ctx;
+    ev.cached_tokens = 0;
     return {ev};
   }
 
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
                  const PartCallback& /*part*/) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
     if (!decoders.empty()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                     "inkling2 host session: interleaved prefill decoders are not supported");
@@ -235,15 +360,26 @@ class Inkling2HostSession final : public SessionBackend {
     if (r.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request already prefilled");
     }
-    const auto logits = crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false);
-    const int vocab = weights_.geom.unpadded_vocab;
-    const float* last_row = logits.data() + (r.req.ids.size() - 1) * size_t(vocab);
-    last_logits_->assign(last_row, last_row + vocab);
-    r.prefilled = true;
-    return EmitSampled(r, last_row, vocab);
+    const double t0 = SteadyNowSeconds();
+    bool mutated = false;
+    try {
+      mutated = true;
+      const auto logits = crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false);
+      r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
+      const int vocab = weights_.geom.unpadded_vocab;
+      const float* last_row = logits.data() + (r.req.ids.size() - 1) * size_t(vocab);
+      last_logits_->assign(last_row, last_row + vocab);
+      r.prefilled = true;
+      return EmitSampled(r, last_row, vocab);
+    } catch (...) {
+      if (mutated) poisoned_ = true;
+      throw;
+    }
   }
 
   Events Step(const std::vector<uint64_t>& ids) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
+    if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: empty step request_ids");
     std::set<uint64_t> seen;
     for (uint64_t id : ids) {
       if (!seen.insert(id).second) {
@@ -264,9 +400,11 @@ class Inkling2HostSession final : public SessionBackend {
       for (uint64_t id : ids) {
         auto it = requests_.find(id);
         Inkling2HostRequest& r = it->second;
+        const double t0 = SteadyNowSeconds();
+        mutated = true;
         const auto logits =
             crucible::inkling2::ForwardTokens(weights_, std::vector<int>{r.last_token}, &r.state, false);
-        mutated = true;
+        r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         Events step_events = EmitSampled(r, logits.data(), vocab);
         out.insert(out.end(), step_events.begin(), step_events.end());
@@ -292,15 +430,20 @@ class Inkling2HostSession final : public SessionBackend {
       Event done;
       done.kind = CRUCIBLE_EVENT_DONE;
       done.request_id = r.id;
+      done.slot_generation = r.slot_generation;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = 0;
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
+      done.prefill_seconds = r.prefill_seconds;
+      done.decode_seconds = r.decode_seconds;
       done.stopped = false;
       out.push_back(done);
       requests_.erase(r.id);
       return out;
     }
-    const int tok = ArgMaxLogits(row_logits, vocab);
+    const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
+    const int tok = SampleInkling2Token(row_logits, vocab, r.sampling_opts, r.penalties, draw_pos);
+    if (r.penalties.Active()) r.penalties.Add(tok);
     r.last_token = tok;
     ++r.generated;
     const bool hit_default_eos = r.req.default_stop && tok == weights_.geom.eos;
@@ -310,20 +453,24 @@ class Inkling2HostSession final : public SessionBackend {
     Event tok_ev;
     tok_ev.kind = CRUCIBLE_EVENT_TOKEN;
     tok_ev.request_id = r.id;
+    tok_ev.slot_generation = r.slot_generation;
     tok_ev.token = tok;
     tok_ev.prompt_tokens = r.req.ids.size();
     tok_ev.completion_tokens = uint64_t(r.generated);
-    tok_ev.slot_context = info_.context;
+    tok_ev.slot_context = r.state.max_ctx;
     out.push_back(tok_ev);
 
-    if (stopped || r.generated >= r.req.max_tokens || r.state.pos >= info_.context) {
+    if (stopped || r.generated >= r.req.max_tokens) {
       Event done;
       done.kind = CRUCIBLE_EVENT_DONE;
       done.request_id = r.id;
+      done.slot_generation = r.slot_generation;
       done.stopped = stopped;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = uint64_t(r.generated);
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
+      done.prefill_seconds = r.prefill_seconds;
+      done.decode_seconds = r.decode_seconds;
       out.push_back(done);
       requests_.erase(r.id);
     }
@@ -333,6 +480,7 @@ class Inkling2HostSession final : public SessionBackend {
   const crucible::inkling2::Inkling2Weights& weights_;
   SessionInfo info_;
   std::vector<float>* last_logits_ = nullptr;
+  uint64_t next_generation_ = 1;
   bool poisoned_ = false;
   std::map<uint64_t, Inkling2HostRequest> requests_;
 };
@@ -408,6 +556,244 @@ class Inkling2HostEngine final : public EngineBackend {
   std::vector<float> last_logits_;
 };
 
+// Parsed batch-v1 serve command for Inkling2HostServe.
+struct Inkling2ServeCommand {
+  std::string op;
+  uint64_t request_id = 0;
+  std::vector<uint64_t> request_ids;
+  int every = 0;
+  std::optional<OpenRequest> open_req;
+  std::optional<std::string> open_error;  // recoverable open refusal from request parsing
+};
+
+inline bool IsValidTenantHex64(std::string_view sv) noexcept {
+  if (sv.size() != 64) return false;
+  for (unsigned char c : sv) {
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!hex) return false;
+  }
+  return true;
+}
+
+inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int vocab) {
+  st::Scanner s(json_obj, "inkling2-request", /*recover=*/true);
+  OpenRequest req;
+  req.max_tokens = 32;
+  req.default_stop = true;
+  std::set<std::string> fields;
+  bool saw_tenant = false;
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    const std::string key = s.Str();
+    if (!fields.insert(key).second && key != "tenant") {
+      throw std::runtime_error("duplicate request field: " + key);
+    }
+    s.Expect(':');
+    if (key == "ids") {
+      req.ids = ReadServeIntArray(s, "ids");
+    } else if (key == "max_tokens") {
+      req.max_tokens = ReadServeInt32(s, "max_tokens");
+    } else if (key == "spec") {
+      req.spec = ReadServeInt32(s, "spec");
+      if (req.spec < 0 || req.spec > 16) throw std::runtime_error("spec must be in [0, 16]");
+    } else if (key == "stop_ids") {
+      req.default_stop = false;
+      req.stop_ids = ReadServeIntArray(s, "stop_ids");
+    } else if (key == "temperature") {
+      req.temperature = s.Real();
+    } else if (key == "top_k") {
+      req.top_k = ReadServeInt32(s, "top_k");
+    } else if (key == "top_p") {
+      req.top_p = s.Real();
+    } else if (key == "min_p") {
+      req.min_p = s.Real();
+    } else if (key == "seed") {
+      req.seed = s.Uint();
+    } else if (key == "presence_penalty") {
+      req.presence_penalty = s.Real();
+    } else if (key == "frequency_penalty") {
+      req.frequency_penalty = s.Real();
+    } else if (key == "repetition_penalty") {
+      req.repetition_penalty = s.Real();
+    } else if (key == "penalty_prompt") {
+      req.penalty_prompt = ReadServeInt32(s, "penalty_prompt");
+    } else if (key == "cache_control") {
+      const std::string v = s.Str();
+      if (v != "auto" && v != "bypass" && v != "refresh") {
+        throw std::runtime_error("cache_control must be auto, bypass, or refresh");
+      }
+    } else if (key == "cache_tail") {
+      const std::string v = s.Str();
+      if (v != "auto" && v != "guard") throw std::runtime_error("cache_tail must be auto or guard");
+    } else if (key == "cache_prefix_tokens" || key == "shared_prefix_tokens") {
+      const int v = ReadServeInt32(s, key.c_str());
+      if (v < 0) throw std::runtime_error(key + " must be nonnegative");
+    } else if (key == "draft_q") {
+      (void)s.Real();
+    } else if (key == "draft_head" || key == "rope") {
+      (void)s.Str();
+    } else if (key == "mtp_prefix" || key == "draft_adapt" || key == "lookup" || key == "lookup_min" ||
+               key == "draft_detail") {
+      (void)ReadServeInt32(s, key.c_str());
+    } else if (key == "tenant") {
+      if (saw_tenant || !s.Peek('"')) {
+        s.Skip();
+        throw std::runtime_error("tenant must be 64 hex characters");
+      }
+      saw_tenant = true;
+      const std::string t = s.Str();
+      if (!IsValidTenantHex64(t)) throw std::runtime_error("tenant must be 64 hex characters");
+    } else if (key == "images" || key == "constraint" || key == "constraint_from" || key == "output_sampling" ||
+               key == "think_end_id" || key == "in_thinking" || key == "top_logprobs" || key == "ablate" ||
+               key == "ablate_id" || key == "loop_passes" || key == "loop_id" || key == "lora_ids" ||
+               key == "steer_ids") {
+      s.Skip();
+      throw std::runtime_error("inkling2 serve: request feature \"" + key + "\" is not supported");
+    } else {
+      throw std::runtime_error("inkling2 serve: unknown request field \"" + key + "\"");
+    }
+    s.Separator('}');
+  }
+  s.Expect('}');
+  s.Finish();
+  if (req.max_tokens <= 0) {
+    throw std::runtime_error("inkling2 serve: max_tokens must be positive");
+  }
+  if (const std::string err = SamplingOptionsFromRequest(req).Error(vocab); !err.empty()) {
+    throw std::runtime_error(err);
+  }
+  if (req.penalty_prompt > int64_t(req.ids.size())) {
+    throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
+  }
+  return req;
+}
+
+inline Inkling2ServeCommand ParseInkling2BatchCommand(std::string_view line, int vocab) {
+  Inkling2ServeCommand cmd;
+  std::set<std::string> fields;
+  std::string raw_request;
+  bool has_request = false;
+  st::Scanner s(line, "batch-cmd", /*recover=*/true);
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    const std::string key = s.Str();
+    if (!fields.insert(key).second) throw std::runtime_error("duplicate batch command field");
+    s.Expect(':');
+    if (key == "op") {
+      cmd.op = s.Str();
+    } else if (key == "cmd") {
+      if (cmd.op.empty()) cmd.op = s.Str();
+      else (void)s.Str();
+    } else if (key == "request_id") {
+      cmd.request_id = s.Uint();
+    } else if (key == "every") {
+      const uint64_t ev = s.Uint();
+      if (ev < 1 || ev > 47) throw std::runtime_error("prefill interval must be 1 to 47 layers");
+      cmd.every = int(ev);
+    } else if (key == "request") {
+      const size_t start = s.pos();
+      s.Skip();
+      raw_request = std::string(line.substr(start, s.pos() - start));
+      has_request = true;
+    } else if (key == "request_ids") {
+      s.Expect('[');
+      while (!s.Peek(']')) {
+        if (cmd.request_ids.size() >= size_t(kInkling2MaxServeStreams)) {
+          throw std::runtime_error("batch command exceeds maximum streams");
+        }
+        cmd.request_ids.push_back(s.Uint());
+        s.Separator(']');
+      }
+      s.Expect(']');
+    } else {
+      throw std::runtime_error("unknown batch command field: " + key);
+    }
+    s.Separator('}');
+  }
+  s.Expect('}');
+  s.Finish();
+
+  if (cmd.op == "open") {
+    if (fields != std::set<std::string>{"op", "request_id", "request"} || cmd.request_id == 0 || !has_request) {
+      throw std::runtime_error("open requires a positive request_id and request object");
+    }
+    try {
+      cmd.open_req = ParseInkling2ServeRequest(raw_request, vocab);
+    } catch (const std::exception& e) {
+      cmd.open_error = e.what();
+    }
+  } else if (cmd.op == "step" || cmd.op == "verify_step") {
+    const auto& ids = cmd.request_ids;
+    if (fields != std::set<std::string>{"op", "request_ids"} || ids.empty() ||
+        std::set<uint64_t>(ids.begin(), ids.end()).size() != ids.size() ||
+        std::find(ids.begin(), ids.end(), 0) != ids.end()) {
+      throw std::runtime_error("step and verify_step require unique positive request_ids");
+    }
+  } else if (cmd.op == "prefill" && fields.contains("request_ids")) {
+    if (fields != std::set<std::string>{"op", "request_id", "request_ids", "every"} || cmd.request_id == 0 ||
+        cmd.request_ids.empty()) {
+      throw std::runtime_error("invalid interleaved prefill command");
+    }
+  } else if (cmd.op == "prefill" || cmd.op == "close" || cmd.op == "spec_step") {
+    if (fields != std::set<std::string>{"op", "request_id"} || cmd.request_id == 0) {
+      throw std::runtime_error(cmd.op + " requires a positive request_id");
+    }
+  } else if (cmd.op == "ping" || cmd.op == "shutdown") {
+    if (fields.size() != 1) throw std::runtime_error(cmd.op + " takes no extra fields");
+  } else {
+    throw std::runtime_error("inkling2 serve: unsupported batch op \"" + cmd.op + "\"");
+  }
+  return cmd;
+}
+
+inline std::string FormatBatchEventJson(const Event& ev, int slot_context_override) {
+  const auto id = static_cast<unsigned long long>(ev.request_id);
+  const auto gen = static_cast<unsigned long long>(ev.slot_generation);
+  const int ctx = slot_context_override > 0 ? slot_context_override : ev.slot_context;
+  char buf[512];
+  if (ev.kind == CRUCIBLE_EVENT_OPENED) {
+    std::snprintf(buf, sizeof(buf),
+                  "{\"event\":\"opened\",\"request_id\":%llu,\"slot_generation\":%llu,\"slot_context\":%d,"
+                  "\"cached_tokens\":%llu}",
+                  id, gen, ctx, static_cast<unsigned long long>(ev.cached_tokens));
+    return buf;
+  }
+  if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
+    std::snprintf(buf, sizeof(buf),
+                  "{\"event\":\"token\",\"request_id\":%llu,\"slot_generation\":%llu,\"id\":%d}",
+                  id, gen, ev.token);
+    return buf;
+  }
+  if (ev.kind == CRUCIBLE_EVENT_DONE) {
+    const unsigned long long pt = static_cast<unsigned long long>(ev.prompt_tokens);
+    const unsigned long long ct = static_cast<unsigned long long>(ev.completion_tokens);
+    const unsigned long long cached = static_cast<unsigned long long>(ev.cached_tokens);
+    const unsigned long long prefill_toks = pt >= cached ? (pt - cached) : 0ull;
+    std::snprintf(buf, sizeof(buf),
+                  "{\"event\":\"done\",\"request_id\":%llu,\"slot_generation\":%llu,"
+                  "\"prompt_tokens\":%llu,\"completion_tokens\":%llu,\"finish_reason\":\"%s\","
+                  "\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"cache_hit\":%s,\"cached_tokens\":%llu,"
+                  "\"prefill_tokens\":%llu,\"cache_bytes\":0,\"restore_seconds\":0.000000000,"
+                  "\"capture_seconds\":0.000000000,\"slot_context\":%d}",
+                  id, gen, pt, ct, ev.stopped ? "stop" : "length", ev.prefill_seconds, ev.decode_seconds,
+                  cached ? "true" : "false", cached, prefill_toks, ctx);
+    return buf;
+  }
+  return "{\"event\":\"error\",\"request_id\":" + std::to_string(id) + ",\"slot_generation\":" + std::to_string(gen) +
+         ",\"error\":" + JsonQuoteServe(ev.message) + ",\"recoverable\":true}";
+}
+
+inline std::string FormatBatchEndJson(const std::string& op, std::optional<size_t> cursor, double engine_s) {
+  char sec[64];
+  std::snprintf(sec, sizeof(sec), "%.6f", std::max(0.0, engine_s));
+  std::string out = "{\"event\":\"batch_end\",\"op\":" + JsonQuoteServe(op);
+  if (cursor) out += ",\"cursor\":" + std::to_string(*cursor);
+  out += ",\"engine_s\":";
+  out += sec;
+  out += "}";
+  return out;
+}
+
 class Inkling2HostServe final : public ServeBackend {
  public:
   using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&)>;
@@ -440,60 +826,185 @@ class Inkling2HostServe final : public ServeBackend {
             ParseStrictIntArg(require_val("--short-ctx"), 1, crucible::inkling2::kInkling2Mini.max_context, "--short-ctx");
       }
     }
-    if (short_streams > streams_) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-streams exceeds --streams");
+    if (short_streams > 0 && short_streams >= streams_) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "inkling2 serve: --short-streams must be strictly less than --streams");
+    }
+    if (short_streams == 0 && short_ctx > 0) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "inkling2 serve: --short-ctx requires --short-streams > 0");
     }
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Inkling2HostEngine>(lc);
+      SessionConfig sc;
+      sc.slots = streams_;
+      session_ = engine_->CreateSession(sc);
     } catch (const Failure& f) {
       throw ServeEnded(f.Status(), 2, f.what());
     }
-    const EngineInfo info = engine_->Info();
-    if (short_streams > 0 && (short_ctx <= 0 || short_ctx > info.context)) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-ctx out of range");
+    info_ = engine_->Info();
+    if (short_streams > 0 && (short_ctx <= 0 || short_ctx >= info_.context)) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-ctx must be below --ctx");
     }
     const int full_slots = streams_ - short_streams;
+    slot_contexts_.resize(size_t(streams_));
+    slot_busy_.assign(size_t(streams_), false);
     std::string slot_ctxs = "[";
     for (int s = 0; s < streams_; ++s) {
+      slot_contexts_[size_t(s)] = s < full_slots ? info_.context : short_ctx;
       if (s > 0) slot_ctxs += ",";
-      slot_ctxs += std::to_string(s < full_slots ? info.context : short_ctx);
+      slot_ctxs += std::to_string(slot_contexts_[size_t(s)]);
     }
     slot_ctxs += "]";
 
     std::string ready = "{\"event\":\"ready\",\"protocol\":\"batch-v1\",\"family\":\"inkling2\",\"vocab\":";
-    ready += std::to_string(info.vocab) + ",\"context\":" + std::to_string(info.context) +
-             ",\"eos\":" + std::to_string(info.eos) + ",\"layers\":" + std::to_string(info.layers) +
-             ",\"streams\":" + std::to_string(streams_) + ",\"prefill_rows\":" + std::to_string(info.prefill_rows) +
+    ready += std::to_string(info_.vocab) + ",\"context\":" + std::to_string(info_.context) +
+             ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" + std::to_string(info_.layers) +
+             ",\"streams\":" + std::to_string(streams_) + ",\"prefill_rows\":" + std::to_string(info_.prefill_rows) +
              ",\"slot_contexts\":" + slot_ctxs + ",\"ping\":true,\"cache_tail\":false,\"line_bytes\":" +
-             std::to_string(kInkling2ServeLineBytes) + "}";
+             std::to_string(kInkling2ServeLineBytes) + ",\"model\":{\"arch\":\"inkling2_loop\",\"vocab\":" +
+             std::to_string(info_.vocab) + ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" +
+             std::to_string(info_.layers) + ",\"hidden\":" + std::to_string(info_.hidden) + "}}";
     sink_(ready);
   }
 
   std::optional<int> Command(std::string_view line) override {
     if (ended_) return std::nullopt;
-    const std::string op = ParseCommandOp(line);
-    if (op == "ping") {
-      sink_("{\"event\":\"batch_end\",\"op\":\"ping\",\"engine_s\":0.0}");
-      return std::nullopt;
+    const double start_s = SteadyNowSeconds();
+    std::string op;
+    std::optional<size_t> cursor;
+    bool open_recoverable = false;
+    try {
+      if (line.size() > size_t(kInkling2ServeLineBytes)) {
+        throw std::runtime_error("request exceeds the serve JSON-line limit");
+      }
+      const Inkling2ServeCommand cmd = ParseInkling2BatchCommand(line, info_.vocab);
+      op = cmd.op;
+      if (op == "ping") {
+        sink_(FormatBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
+        return std::nullopt;
+      }
+      if (op == "shutdown") {
+        ended_ = true;
+        sink_(FormatBatchEndJson(op, std::nullopt, SteadyNowSeconds() - start_s));
+        return std::nullopt;
+      }
+
+      Events events;
+      if (op == "open") {
+        open_recoverable = true;
+        if (cmd.open_error) throw std::runtime_error(*cmd.open_error);
+        OpenRequest req = *cmd.open_req;
+        if (active_.contains(cmd.request_id)) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 serve: duplicate active request_id");
+        }
+        const uint64_t need = req.max_tokens > 0 ? (uint64_t(req.ids.size()) + uint64_t(req.max_tokens) - 1u)
+                                                 : uint64_t(req.ids.size());
+        const int slot_idx = FindSmallestFreeSlot(need);
+        if (slot_idx < 0) {
+          throw Failure(CRUCIBLE_E_REFUSED, "inkling2 serve: no free slot fits the requested prompt and max_tokens");
+        }
+        const int slot_ctx = slot_contexts_[size_t(slot_idx)];
+        req.slot_context = slot_ctx;
+        ValidateOpenRequest(req, info_.vocab, slot_ctx);
+        events = session_->Open(cmd.request_id, req);
+        slot_busy_[size_t(slot_idx)] = true;
+        active_[cmd.request_id] = ActiveSlot{slot_idx, slot_ctx, req.ids.size()};
+      } else if (op == "prefill") {
+        if (!cmd.request_ids.empty()) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 serve: interleaved prefill is not supported");
+        }
+        auto it = active_.find(cmd.request_id);
+        if (it == active_.end()) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 serve: unknown request_id for prefill");
+        }
+        const size_t prompt_len = it->second.prompt_len;
+        events = session_->Prefill(cmd.request_id, {}, 0, {});
+        cursor = prompt_len;
+      } else if (op == "step") {
+        events = session_->Step(cmd.request_ids);
+      } else if (op == "verify_step") {
+        events = session_->VerifyStep(cmd.request_ids);
+      } else if (op == "spec_step") {
+        events = session_->SpecStep(cmd.request_id);
+      } else if (op == "close") {
+        auto it = active_.find(cmd.request_id);
+        if (it == active_.end()) {
+          throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 serve: unknown request_id for close");
+        }
+        session_->Close(cmd.request_id);
+        ReleaseSlot(cmd.request_id);
+      }
+
+      for (const Event& ev : events) {
+        int slot_ctx = ev.slot_context;
+        if (auto it = active_.find(ev.request_id); it != active_.end()) {
+          slot_ctx = it->second.slot_ctx;
+        }
+        sink_(FormatBatchEventJson(ev, slot_ctx));
+        if (ev.kind == CRUCIBLE_EVENT_DONE || ev.kind == CRUCIBLE_EVENT_ERROR) {
+          ReleaseSlot(ev.request_id);
+        }
+      }
+    } catch (const crucible::FatalError&) {
+      throw;
+    } catch (const std::exception& err) {
+      const bool recoverable = open_recoverable && !session_->Poisoned();
+      sink_("{\"event\":\"error\",\"error\":" + JsonQuoteServe(err.what()) + ",\"recoverable\":" +
+            (recoverable ? "true" : "false") + "}");
     }
-    if (op == "shutdown") {
+    sink_(FormatBatchEndJson(op, cursor, SteadyNowSeconds() - start_s));
+    if (session_->Poisoned()) {
       ended_ = true;
-      sink_("{\"event\":\"batch_end\",\"op\":\"shutdown\",\"engine_s\":0.0}");
-      return std::nullopt;
+      return 1;
     }
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 1, "inkling2 serve: unsupported op \"" + op + "\" in Phase 3A");
+    return std::nullopt;
   }
 
   int Finish() override {
     ended_ = true;
-    return 0;
+    return session_ && session_->Poisoned() ? 1 : 0;
   }
 
  private:
+  struct ActiveSlot {
+    int slot_idx = -1;
+    int slot_ctx = 0;
+    size_t prompt_len = 0;
+  };
+
+  int FindSmallestFreeSlot(uint64_t need) const noexcept {
+    int best_idx = -1;
+    int best_ctx = std::numeric_limits<int>::max();
+    for (int s = 0; s < int(slot_contexts_.size()); ++s) {
+      if (slot_busy_[size_t(s)]) continue;
+      const int c = slot_contexts_[size_t(s)];
+      if (uint64_t(c) >= need && c < best_ctx) {
+        best_ctx = c;
+        best_idx = s;
+      }
+    }
+    return best_idx;
+  }
+
+  void ReleaseSlot(uint64_t id) noexcept {
+    auto it = active_.find(id);
+    if (it == active_.end()) return;
+    if (it->second.slot_idx >= 0 && size_t(it->second.slot_idx) < slot_busy_.size()) {
+      slot_busy_[size_t(it->second.slot_idx)] = false;
+    }
+    active_.erase(it);
+  }
+
   LineSink sink_;
   int streams_ = 1;
   bool ended_ = false;
+  EngineInfo info_;
   std::unique_ptr<EngineBackend> engine_;
+  std::unique_ptr<SessionBackend> session_;
+  std::vector<int> slot_contexts_;
+  std::vector<bool> slot_busy_;
+  std::map<uint64_t, ActiveSlot> active_;
 };
 
 }  // namespace crucible::ffi::inkling2

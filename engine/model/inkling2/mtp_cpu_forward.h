@@ -269,6 +269,9 @@ inline MtpProposal ProposeMtpBlock(
       ops::Linear(h.data(), lw.v_proj.data(), kv_dim, d, v_self[ju].data());
     }
 
+    // R2-L3 contract: local layers keep a fixed sliding_window context KV ring holding
+    // [max(0, anchor_pos - sliding_window), anchor_pos - 1]; all block queries attend bidirectionally
+    // over [context_ring, self_block] (matching gpu_mtp_kernels.h).
     const int ctx_start = g.IsLocalLayer(l) ? std::max(0, anchor_pos - g.sliding_window) : 0;
     const int ctx_len = anchor_pos - ctx_start;
     const int total_keys = ctx_len + b;

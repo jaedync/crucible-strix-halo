@@ -21,6 +21,7 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `mtp_geometry.h`: DSpark MTP drafter geometry (`kInkling2MiniMtp`, `kInkling2TinyMtp`), 1M KV sizing, and `config.json` `mtp_config` parser.
 - `mtp_pack.h`: fail-closed 54-tensor DSpark MTP validator (`kDenseBf16`, `kExl3Mul1`) and host FP32 loader.
 - `mtp_cpu_forward.h`: exact host FP32 DSpark MTP oracle (`WarmMtpContext`, `ProposeMtpBlock` with bidirectional GQA + Markov RNN head).
+- `gpu_mtp_kernels.h`: fused `gfx1151` wave32 DSpark MTP kernels, single-arena device weight uploader, KV state, workspace, and `WarmMtpContextGpu`/`ProposeMtpBlockGpu` orchestrators.
 
 ## Invariants
 

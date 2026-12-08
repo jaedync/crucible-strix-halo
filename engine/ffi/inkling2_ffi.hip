@@ -32,14 +32,25 @@ namespace {
 
 struct Inkling2GpuRequest {
   uint64_t id = 0;
+  uint64_t slot_generation = 0;
   OpenRequest req;
+  crucible::sampling::Options sampling_opts;
+  crucible::sampling::PenaltyHistory penalties;
   crucible::inkling2::Inkling2DeviceState state;
   int generated = 0;
   int last_token = 0;
   bool prefilled = false;
+  double prefill_seconds = 0.0;
+  double decode_seconds = 0.0;
 
-  Inkling2GpuRequest(uint64_t req_id, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g, int ctx)
-      : id(req_id), req(std::move(r)), state(g, ctx) {}
+  Inkling2GpuRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g,
+                     int ctx)
+      : id(req_id),
+        slot_generation(gen),
+        req(std::move(r)),
+        sampling_opts(inkling2::SamplingOptionsFromRequest(req)),
+        penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts, g.unpadded_vocab)),
+        state(g, ctx) {}
 };
 
 class Inkling2GpuSession final : public SessionBackend {
@@ -55,25 +66,29 @@ class Inkling2GpuSession final : public SessionBackend {
   bool Poisoned() const override { return poisoned_; }
 
   Events Open(uint64_t id, const OpenRequest& request) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 GPU session: session is poisoned");
     if (int(requests_.size()) >= info_.slots) {
       throw Failure(CRUCIBLE_E_REFUSED, "inkling2 GPU session: all slots are busy");
     }
-    if (request.ids.empty() || int(request.ids.size()) >= info_.context) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: prompt length out of range");
-    }
-    const auto [it, inserted] = requests_.try_emplace(id, id, request, dw_.geom, info_.context);
-    if (!inserted) {
+    const int slot_ctx = inkling2::ResolveSlotContext(request, info_.context);
+    inkling2::ValidateOpenRequest(request, dw_.geom.unpadded_vocab, slot_ctx);
+    if (requests_.contains(id)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: duplicate request id");
     }
+    const uint64_t gen = next_generation_++;
+    requests_.try_emplace(id, id, gen, request, dw_.geom, slot_ctx);
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
-    ev.slot_context = info_.context;
+    ev.slot_generation = gen;
+    ev.slot_context = slot_ctx;
+    ev.cached_tokens = 0;
     return {ev};
   }
 
   Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
                  const PartCallback& /*part*/) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 GPU session: session is poisoned");
     if (!decoders.empty()) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                     "inkling2 GPU session: interleaved prefill decoders are not supported");
@@ -84,6 +99,7 @@ class Inkling2GpuSession final : public SessionBackend {
     if (r.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: request already prefilled");
     }
+    const double t0 = inkling2::SteadyNowSeconds();
     const int vocab = dw_.geom.unpadded_vocab;
     const int chunk = std::max(1, info_.pass_rows);
     std::vector<float> logits;
@@ -92,21 +108,24 @@ class Inkling2GpuSession final : public SessionBackend {
       for (size_t off = 0; off < r.req.ids.size(); off += size_t(chunk)) {
         const size_t n = std::min(size_t(chunk), r.req.ids.size() - off);
         std::vector<int> slice(r.req.ids.begin() + std::ptrdiff_t(off), r.req.ids.begin() + std::ptrdiff_t(off + n));
-        logits = crucible::inkling2::RunInkling2ForwardTu(dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr);
         mutated = true;
+        logits = crucible::inkling2::RunInkling2ForwardTu(dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr);
       }
+      r.prefill_seconds = std::max(0.0, inkling2::SteadyNowSeconds() - t0);
+      const size_t rows = logits.size() / size_t(vocab);
+      const float* last_row = logits.data() + (rows - 1) * size_t(vocab);
+      last_logits_->assign(last_row, last_row + vocab);
+      r.prefilled = true;
+      return EmitSampled(r, last_row, vocab);
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
     }
-    const size_t rows = logits.size() / size_t(vocab);
-    const float* last_row = logits.data() + (rows - 1) * size_t(vocab);
-    last_logits_->assign(last_row, last_row + vocab);
-    r.prefilled = true;
-    return EmitSampled(r, last_row, vocab);
   }
 
   Events Step(const std::vector<uint64_t>& ids) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 GPU session: session is poisoned");
+    if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: empty step request_ids");
     std::set<uint64_t> seen;
     for (uint64_t id : ids) {
       if (!seen.insert(id).second) {
@@ -127,9 +146,11 @@ class Inkling2GpuSession final : public SessionBackend {
       for (uint64_t id : ids) {
         auto it = requests_.find(id);
         Inkling2GpuRequest& r = it->second;
+        const double t0 = inkling2::SteadyNowSeconds();
+        mutated = true;
         const auto logits =
             crucible::inkling2::RunInkling2ForwardTu(dw_, std::vector<int>{r.last_token}, r.state, ws_, true, nullptr);
-        mutated = true;
+        r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         Events step_events = EmitSampled(r, logits.data(), vocab);
         out.insert(out.end(), step_events.begin(), step_events.end());
@@ -154,13 +175,19 @@ class Inkling2GpuSession final : public SessionBackend {
       Event done;
       done.kind = CRUCIBLE_EVENT_DONE;
       done.request_id = r.id;
+      done.slot_generation = r.slot_generation;
       done.prompt_tokens = r.req.ids.size();
-      done.slot_context = info_.context;
+      done.completion_tokens = 0;
+      done.slot_context = r.state.max_ctx;
+      done.prefill_seconds = r.prefill_seconds;
+      done.decode_seconds = r.decode_seconds;
       out.push_back(done);
       requests_.erase(r.id);
       return out;
     }
-    const int tok = inkling2::ArgMaxLogits(row_logits, vocab);
+    const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
+    const int tok = inkling2::SampleInkling2Token(row_logits, vocab, r.sampling_opts, r.penalties, draw_pos);
+    if (r.penalties.Active()) r.penalties.Add(tok);
     r.last_token = tok;
     ++r.generated;
     const bool hit_eos = r.req.default_stop && tok == dw_.geom.eos;
@@ -170,20 +197,24 @@ class Inkling2GpuSession final : public SessionBackend {
     Event tok_ev;
     tok_ev.kind = CRUCIBLE_EVENT_TOKEN;
     tok_ev.request_id = r.id;
+    tok_ev.slot_generation = r.slot_generation;
     tok_ev.token = tok;
     tok_ev.prompt_tokens = r.req.ids.size();
     tok_ev.completion_tokens = uint64_t(r.generated);
-    tok_ev.slot_context = info_.context;
+    tok_ev.slot_context = r.state.max_ctx;
     out.push_back(tok_ev);
 
-    if (stopped || r.generated >= r.req.max_tokens || r.state.pos >= info_.context) {
+    if (stopped || r.generated >= r.req.max_tokens) {
       Event done;
       done.kind = CRUCIBLE_EVENT_DONE;
       done.request_id = r.id;
+      done.slot_generation = r.slot_generation;
       done.stopped = stopped;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = uint64_t(r.generated);
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
+      done.prefill_seconds = r.prefill_seconds;
+      done.decode_seconds = r.decode_seconds;
       out.push_back(done);
       requests_.erase(r.id);
     }
@@ -194,6 +225,7 @@ class Inkling2GpuSession final : public SessionBackend {
   crucible::inkling2::Inkling2DeviceWorkspace ws_;
   SessionInfo info_;
   std::vector<float>* last_logits_ = nullptr;
+  uint64_t next_generation_ = 1;
   bool poisoned_ = false;
   std::map<uint64_t, Inkling2GpuRequest> requests_;
 };
@@ -243,7 +275,7 @@ class Inkling2GpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     if (!device_weights_) {
       throw Failure(CRUCIBLE_E_CONFIG,
-                    "inkling2 GPU plugin: EXL3 checkpoint upload lands in Phase 3B (dense checkpoints are active)");
+                    "inkling2 GPU plugin: EXL3 checkpoint upload lands in Phase 4 (dense checkpoints are active)");
     }
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<Inkling2GpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,

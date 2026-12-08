@@ -5,7 +5,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const FFI_FILES: [&str; 9] = [
+const FFI_FILES: [&str; 11] = [
     "crucible_c_api.h",
     "crucible_c_api.cc",
     "crucible_plugin_v1.h",
@@ -15,6 +15,8 @@ const FFI_FILES: [&str; 9] = [
     "fake_backend.h",
     "fake_backend.cc",
     "serve_relay.cc",
+    "inkling2_backend.h",
+    "inkling2_backend.cc",
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
@@ -25,8 +27,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", ffi.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", manifest.join("tests/layout_probe.c").display());
-    // The fake includes the engine's start switch checks and runtime/fatal.h (and their headers).
-    for dir in ["runtime", "layers", "exl3", "model/flashnext", "switches.h"] {
+    // The fake and Inkling 2 host plugins include runtime/exl3/model headers.
+    for dir in ["runtime", "layers", "exl3", "model/flashnext", "model/inkling2", "switches.h"] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
     }
     for var in ["CRUCIBLE_ENGINE_BUILD_DIR", "ROCM_PATH", "CRUCIBLE_FFI_SANITIZE", "CXX", "CC", "AR"] {
@@ -115,6 +117,45 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     }
     run(&mut so_cmd);
     println!("cargo:rustc-env=CRUCIBLE_FAKE_PLUGIN_SO={}", plugin_so.display());
+
+    // Build pure-host libcrucible_inkling2_host.so (family="inkling2") for live Rust BatchedEngineBackend tests.
+    let inkling_plugin_obj = out.join("plugin_v1_inkling2.o");
+    run(Command::new(&cxx)
+        .arg("-std=c++20")
+        .args(&flags)
+        .arg("-fvisibility=hidden")
+        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"inkling2\"")
+        .arg("-c")
+        .arg(ffi.join("plugin_v1.cc"))
+        .arg("-o")
+        .arg(&inkling_plugin_obj));
+    let inkling_backend_obj = out.join("inkling2_backend.o");
+    run(Command::new(&cxx)
+        .arg("-std=c++20")
+        .args(&flags)
+        .arg("-fvisibility=hidden")
+        .arg("-c")
+        .arg(ffi.join("inkling2_backend.cc"))
+        .arg("-o")
+        .arg(&inkling_backend_obj));
+    let inkling_so = out.join("libcrucible_inkling2_host.so");
+    let _ = std::fs::remove_file(&inkling_so);
+    let mut inkling_cmd = Command::new(&cxx);
+    inkling_cmd
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
+        .arg(&objects[0]) // crucible_c_api.o
+        .arg(&inkling_backend_obj)
+        .arg(&inkling_plugin_obj)
+        .arg("-pthread")
+        .arg("-o")
+        .arg(&inkling_so);
+    if sanitize {
+        inkling_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
+    }
+    run(&mut inkling_cmd);
+    println!("cargo:rustc-env=CRUCIBLE_INKLING2_HOST_SO={}", inkling_so.display());
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=crucible_engine_fake");
