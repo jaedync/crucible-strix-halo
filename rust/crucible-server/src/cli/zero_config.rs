@@ -236,6 +236,7 @@ pub fn prepare_serve_with(
     if !flags.no_auto_fit && !flags.serial {
         let fp = uma_fit::measure_checkpoint(&ckpt);
         if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
+            let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
             if fp.is_inkling2
                 && (flags.has_streams
                     || flags.has_ctx
@@ -246,7 +247,7 @@ pub fn prepare_serve_with(
             {
                 if let (Some(budget), Some(ref cfg)) = (uma_fit::effective_budget_bytes(host), &fp.inkling2_config) {
                     let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
-                    let eff_ctx = flags.explicit_ctx.unwrap_or(rec.ctx);
+                    let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
                     let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
                     let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
                     let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
@@ -303,7 +304,7 @@ pub fn prepare_serve_with(
                 applied.push(format!("--streams {}", rec.streams));
             }
             // Do not lower --ctx below CTX_DEFAULT when the user explicitly passed --short-ctx.
-            if !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT) {
+            if inject_ctx {
                 injected.push("--ctx".into());
                 injected.push(rec.ctx.to_string());
                 applied.push(format!("--ctx {}", rec.ctx));

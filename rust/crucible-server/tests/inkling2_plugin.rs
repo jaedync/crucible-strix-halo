@@ -263,6 +263,24 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .collect();
     assert!(zero_config::prepare_serve_with(&argv_split, None, &host_96, &hf, &mtp).is_ok());
 
+    // R2-M1 regression: when --short-ctx is explicit without --ctx on a busy host (rec.ctx < CTX_DEFAULT),
+    // zero_config skips injecting --ctx so cli::run uses CTX_DEFAULT (262144); UMA pricing must also use 262144.
+    let argv_r2m1_bypass: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "3",
+        "--short-streams",
+        "1",
+        "--short-ctx",
+        "32768",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let err_r2m1 = zero_config::prepare_serve_with(&argv_r2m1_bypass, None, &host_96_busy, &hf, &mtp).unwrap_err();
+    assert!(err_r2m1.contains("UMA memory fit refused"), "expected R2-M1 UMA refusal, got: {err_r2m1}");
+
     // 4 x 1M is refused on 128 GB UMA unless --no-auto-fit is passed.
     let argv_4x1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "4", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();

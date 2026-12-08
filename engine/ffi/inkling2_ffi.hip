@@ -87,10 +87,17 @@ class Inkling2GpuSession final : public SessionBackend {
     const int vocab = dw_.geom.unpadded_vocab;
     const int chunk = std::max(1, info_.pass_rows);
     std::vector<float> logits;
-    for (size_t off = 0; off < r.req.ids.size(); off += size_t(chunk)) {
-      const size_t n = std::min(size_t(chunk), r.req.ids.size() - off);
-      std::vector<int> slice(r.req.ids.begin() + std::ptrdiff_t(off), r.req.ids.begin() + std::ptrdiff_t(off + n));
-      logits = crucible::inkling2::RunInkling2ForwardTu(dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr);
+    bool mutated = false;
+    try {
+      for (size_t off = 0; off < r.req.ids.size(); off += size_t(chunk)) {
+        const size_t n = std::min(size_t(chunk), r.req.ids.size() - off);
+        std::vector<int> slice(r.req.ids.begin() + std::ptrdiff_t(off), r.req.ids.begin() + std::ptrdiff_t(off + n));
+        logits = crucible::inkling2::RunInkling2ForwardTu(dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr);
+        mutated = true;
+      }
+    } catch (...) {
+      if (mutated) poisoned_ = true;
+      throw;
     }
     const size_t rows = logits.size() / size_t(vocab);
     const float* last_row = logits.data() + (rows - 1) * size_t(vocab);

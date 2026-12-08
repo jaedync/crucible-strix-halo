@@ -238,7 +238,7 @@ inline MtpProposal ProposeMtpBlock(
   // Step 1: initial draft block [anchor_embed, mask_embed, ..., mask_embed].
   std::vector<std::vector<float>> x(bu);
   x[0] = embed_fn(anchor_token_id);
-  if (int(x[0].size()) != d) throw std::runtime_error("inkling2 mtp: embed_fn returned wrong hidden size");
+  if (x[0].size() != du) throw std::runtime_error("inkling2 mtp: embed_fn returned wrong hidden size");
   for (int j = 1; j < b; ++j) x[static_cast<size_t>(j)] = w.mask_embed;
 
   // Step 2: 3 bidirectional GQA + SwiGLU transformer layers attending over warmed context + self-block.
