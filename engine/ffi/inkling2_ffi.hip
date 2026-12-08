@@ -70,17 +70,18 @@ class Inkling2GpuSession final : public SessionBackend {
     if (int(requests_.size()) >= info_.slots) {
       throw Failure(CRUCIBLE_E_REFUSED, "inkling2 GPU session: all slots are busy");
     }
-    inkling2::ValidateOpenRequest(request, dw_.geom.unpadded_vocab, info_.context);
+    const int slot_ctx = inkling2::ResolveSlotContext(request, info_.context);
+    inkling2::ValidateOpenRequest(request, dw_.geom.unpadded_vocab, slot_ctx);
     if (requests_.contains(id)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: duplicate request id");
     }
     const uint64_t gen = next_generation_++;
-    requests_.try_emplace(id, id, gen, request, dw_.geom, info_.context);
+    requests_.try_emplace(id, id, gen, request, dw_.geom, slot_ctx);
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
     ev.slot_generation = gen;
-    ev.slot_context = info_.context;
+    ev.slot_context = slot_ctx;
     ev.cached_tokens = 0;
     return {ev};
   }
@@ -107,8 +108,8 @@ class Inkling2GpuSession final : public SessionBackend {
       for (size_t off = 0; off < r.req.ids.size(); off += size_t(chunk)) {
         const size_t n = std::min(size_t(chunk), r.req.ids.size() - off);
         std::vector<int> slice(r.req.ids.begin() + std::ptrdiff_t(off), r.req.ids.begin() + std::ptrdiff_t(off + n));
-        logits = crucible::inkling2::RunInkling2ForwardTu(dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr);
         mutated = true;
+        logits = crucible::inkling2::RunInkling2ForwardTu(dw_, slice, r.state, ws_, /*bf16_act_rounding=*/true, nullptr);
       }
       r.prefill_seconds = std::max(0.0, inkling2::SteadyNowSeconds() - t0);
       const size_t rows = logits.size() / size_t(vocab);
@@ -146,9 +147,9 @@ class Inkling2GpuSession final : public SessionBackend {
         auto it = requests_.find(id);
         Inkling2GpuRequest& r = it->second;
         const double t0 = inkling2::SteadyNowSeconds();
+        mutated = true;
         const auto logits =
             crucible::inkling2::RunInkling2ForwardTu(dw_, std::vector<int>{r.last_token}, r.state, ws_, true, nullptr);
-        mutated = true;
         r.decode_seconds += std::max(0.0, inkling2::SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         Events step_events = EmitSampled(r, logits.data(), vocab);
@@ -177,7 +178,7 @@ class Inkling2GpuSession final : public SessionBackend {
       done.slot_generation = r.slot_generation;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = 0;
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
       done.prefill_seconds = r.prefill_seconds;
       done.decode_seconds = r.decode_seconds;
       out.push_back(done);
@@ -200,7 +201,7 @@ class Inkling2GpuSession final : public SessionBackend {
     tok_ev.token = tok;
     tok_ev.prompt_tokens = r.req.ids.size();
     tok_ev.completion_tokens = uint64_t(r.generated);
-    tok_ev.slot_context = info_.context;
+    tok_ev.slot_context = r.state.max_ctx;
     out.push_back(tok_ev);
 
     if (stopped || r.generated >= r.req.max_tokens) {
@@ -211,7 +212,7 @@ class Inkling2GpuSession final : public SessionBackend {
       done.stopped = stopped;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = uint64_t(r.generated);
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
       done.prefill_seconds = r.prefill_seconds;
       done.decode_seconds = r.decode_seconds;
       out.push_back(done);

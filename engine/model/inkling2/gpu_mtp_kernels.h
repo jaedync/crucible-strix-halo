@@ -166,7 +166,11 @@ struct Inkling2MtpDeviceWorkspace {
       : geom(g), max_warm_tokens(max_warm_tok) {
     if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp gpu workspace: invalid geometry");
     if (max_warm_tok <= 0) throw std::invalid_argument("inkling2 mtp gpu workspace: max_warm_tokens must be positive");
-    const size_t min_stride = std::max(size_t(g.unpadded_vocab), CheckedAlignUp(size_t(g.unpadded_vocab), 128));
+    if (unembed_stride < 0) {
+      throw std::invalid_argument("inkling2 mtp gpu workspace: unembed_stride must be nonnegative");
+    }
+    const size_t vocab_max = size_t(std::max(g.vocab, g.unpadded_vocab));
+    const size_t min_stride = std::max(vocab_max, CheckedAlignUp(vocab_max, 128));
     max_unembed_stride = unembed_stride > 0 ? std::max(unembed_stride, int(min_stride)) : int(min_stride);
 
     const size_t w = size_t(max_warm_tok);
@@ -712,6 +716,9 @@ __global__ void __launch_bounds__(256) InklingMtpArgmaxKernel(
 // ---------------------------------------------------------------------------
 inline void RunInkling2MtpLinear(const Inkling2LinearRef& lin, const float* x, int n_tokens, int out_stride,
                                  float* y, Inkling2DeviceWorkspace* exl3_ws, hipStream_t stream) {
+  if (lin.in_dim <= 0 || lin.out_dim <= 0 || out_stride < lin.out_dim) {
+    throw std::invalid_argument("inkling2 mtp gpu: invalid linear dimensions or out_stride < out_dim");
+  }
   if (lin.IsExl3()) {
     if (!exl3_ws) throw std::invalid_argument("inkling2 mtp gpu: EXL3 linear requires target workspace");
     LaunchInkling2Exl3Linear(lin, x, n_tokens, out_stride, y, *exl3_ws, stream);
@@ -819,7 +826,7 @@ inline MtpProposal ProposeMtpBlockGpu(
   if (st.pos < 0 || st.pos > st.max_ctx || g.block_size > st.max_ctx - st.pos) {
     throw std::out_of_range("inkling2 mtp gpu: draft block exceeds state max_ctx");
   }
-  const int unembed_stride = unembed_ref.IsExl3() ? unembed_ref.out_dim : g.unpadded_vocab;
+  const int unembed_stride = unembed_ref.out_dim;
   if (unembed_stride > ws.max_unembed_stride || unembed_ref.in_dim != g.hidden ||
       unembed_ref.out_dim < g.unpadded_vocab) {
     throw std::invalid_argument("inkling2 mtp gpu: unembed dimensions incompatible with workspace or geometry");
@@ -936,15 +943,29 @@ inline MtpProposal ProposeMtpBlockGpu(
     HIP_OK(hipGetLastError());
 
     int tok = 0;
-    HIP_OK(hipMemcpyAsync(&tok, ws.draft_tok, sizeof(int), hipMemcpyDeviceToHost, stream));
+    std::vector<float> step_row;
     if (capture_step_logits) {
-      std::vector<float> step_row(size_t(g.unpadded_vocab));
+      step_row.resize(size_t(g.unpadded_vocab));
+    }
+    bool pending_dma = false;
+    struct DmaDrainGuard {
+      bool& active;
+      hipStream_t st;
+      ~DmaDrainGuard() {
+        if (active) (void)hipStreamSynchronize(st);
+      }
+    } dma_guard{pending_dma, stream};
+
+    HIP_OK(hipMemcpyAsync(&tok, ws.draft_tok, sizeof(int), hipMemcpyDeviceToHost, stream));
+    pending_dma = true;
+    if (capture_step_logits) {
       HIP_OK(hipMemcpyAsync(step_row.data(), ws.logits, size_t(g.unpadded_vocab) * sizeof(float),
                             hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipStreamSynchronize(stream));
+    }
+    HIP_OK(hipStreamSynchronize(stream));
+    pending_dma = false;
+    if (capture_step_logits) {
       out.step_logits.push_back(std::move(step_row));
-    } else {
-      HIP_OK(hipStreamSynchronize(stream));
     }
     out.draft_tokens.push_back(tok);
   }

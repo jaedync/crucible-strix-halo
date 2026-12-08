@@ -187,6 +187,23 @@ int main() {
   assert(p_gpu_alt.draft_tokens == p_cpu_alt.draft_tokens);
   assert(MaxAbsDiff(p_gpu_alt.final_rnn_state, p_cpu_alt.final_rnn_state) <= 1e-4f);
 
+  // H1 + L1 regressions: padded dense unembed_ref out_dim > max_unembed_stride, out_stride < out_dim, and negative stride fail closed.
+  assert(gpu_ws.max_unembed_stride >= std::max(g.vocab, g.unpadded_vocab));
+  {
+    Inkling2LinearRef oversized = unembed_ref;
+    oversized.out_dim = gpu_ws.max_unembed_stride + 1;
+    AssertThrows<std::invalid_argument>([&]() {
+      (void)ProposeMtpBlockGpu(dw, gpu_bulk, 5, d_embed, oversized, softcap, gpu_ws);
+    });
+    AssertThrows<std::invalid_argument>([&]() {
+      RunInkling2MtpLinear(unembed_ref, gpu_ws.h_eff, 1, unembed_ref.out_dim - 1, gpu_ws.logits, nullptr, nullptr);
+    });
+    AssertThrows<std::invalid_argument>([&]() {
+      Inkling2MtpDeviceWorkspace bad_ws(g, 4, /*unembed_stride=*/-1);
+      (void)bad_ws;
+    });
+  }
+
   // Fail-closed bounds checks.
   AssertThrows<std::out_of_range>([&]() {
     (void)ProposeMtpBlockGpu(dw, gpu_bulk, -1, d_embed, unembed_ref, softcap, gpu_ws);

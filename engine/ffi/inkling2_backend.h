@@ -208,6 +208,15 @@ inline crucible::sampling::Options SamplingOptionsFromRequest(const OpenRequest&
   return o;
 }
 
+inline int ResolveSlotContext(const OpenRequest& req, int session_context) {
+  if (req.slot_context == 0) return session_context;
+  if (req.slot_context < 0 || req.slot_context > session_context) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                  "inkling2 session: requested slot_context out of range");
+  }
+  return req.slot_context;
+}
+
 inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_context) {
   if (slot_context <= 0 || vocab <= 0) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: invalid session geometry");
@@ -311,22 +320,29 @@ class Inkling2HostSession final : public SessionBackend {
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return poisoned_; }
 
+  int ActiveSlotMaxContext(uint64_t id) const {
+    auto it = requests_.find(id);
+    if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
+    return it->second.state.max_ctx;
+  }
+
   Events Open(uint64_t id, const OpenRequest& request) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
     if (int(requests_.size()) >= info_.slots) {
       throw Failure(CRUCIBLE_E_REFUSED, "inkling2 host session: all slots are busy");
     }
-    ValidateOpenRequest(request, weights_.geom.unpadded_vocab, info_.context);
+    const int slot_ctx = ResolveSlotContext(request, info_.context);
+    ValidateOpenRequest(request, weights_.geom.unpadded_vocab, slot_ctx);
     if (requests_.contains(id)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id");
     }
     const uint64_t gen = next_generation_++;
-    requests_.try_emplace(id, id, gen, request, weights_.geom, info_.context);
+    requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx);
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
     ev.slot_generation = gen;
-    ev.slot_context = info_.context;
+    ev.slot_context = slot_ctx;
     ev.cached_tokens = 0;
     return {ev};
   }
@@ -347,8 +363,8 @@ class Inkling2HostSession final : public SessionBackend {
     const double t0 = SteadyNowSeconds();
     bool mutated = false;
     try {
-      const auto logits = crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false);
       mutated = true;
+      const auto logits = crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false);
       r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       const int vocab = weights_.geom.unpadded_vocab;
       const float* last_row = logits.data() + (r.req.ids.size() - 1) * size_t(vocab);
@@ -385,9 +401,9 @@ class Inkling2HostSession final : public SessionBackend {
         auto it = requests_.find(id);
         Inkling2HostRequest& r = it->second;
         const double t0 = SteadyNowSeconds();
+        mutated = true;
         const auto logits =
             crucible::inkling2::ForwardTokens(weights_, std::vector<int>{r.last_token}, &r.state, false);
-        mutated = true;
         r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         Events step_events = EmitSampled(r, logits.data(), vocab);
@@ -417,7 +433,7 @@ class Inkling2HostSession final : public SessionBackend {
       done.slot_generation = r.slot_generation;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = 0;
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
       done.prefill_seconds = r.prefill_seconds;
       done.decode_seconds = r.decode_seconds;
       done.stopped = false;
@@ -441,7 +457,7 @@ class Inkling2HostSession final : public SessionBackend {
     tok_ev.token = tok;
     tok_ev.prompt_tokens = r.req.ids.size();
     tok_ev.completion_tokens = uint64_t(r.generated);
-    tok_ev.slot_context = info_.context;
+    tok_ev.slot_context = r.state.max_ctx;
     out.push_back(tok_ev);
 
     if (stopped || r.generated >= r.req.max_tokens) {
@@ -452,7 +468,7 @@ class Inkling2HostSession final : public SessionBackend {
       done.stopped = stopped;
       done.prompt_tokens = r.req.ids.size();
       done.completion_tokens = uint64_t(r.generated);
-      done.slot_context = info_.context;
+      done.slot_context = r.state.max_ctx;
       done.prefill_seconds = r.prefill_seconds;
       done.decode_seconds = r.decode_seconds;
       out.push_back(done);
@@ -810,8 +826,13 @@ class Inkling2HostServe final : public ServeBackend {
             ParseStrictIntArg(require_val("--short-ctx"), 1, crucible::inkling2::kInkling2Mini.max_context, "--short-ctx");
       }
     }
-    if (short_streams > streams_) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-streams exceeds --streams");
+    if (short_streams > 0 && short_streams >= streams_) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "inkling2 serve: --short-streams must be strictly less than --streams");
+    }
+    if (short_streams == 0 && short_ctx > 0) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                       "inkling2 serve: --short-ctx requires --short-streams > 0");
     }
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Inkling2HostEngine>(lc);
@@ -822,8 +843,8 @@ class Inkling2HostServe final : public ServeBackend {
       throw ServeEnded(f.Status(), 2, f.what());
     }
     info_ = engine_->Info();
-    if (short_streams > 0 && (short_ctx <= 0 || short_ctx > info_.context)) {
-      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-ctx out of range");
+    if (short_streams > 0 && (short_ctx <= 0 || short_ctx >= info_.context)) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-ctx must be below --ctx");
     }
     const int full_slots = streams_ - short_streams;
     slot_contexts_.resize(size_t(streams_));
@@ -873,7 +894,7 @@ class Inkling2HostServe final : public ServeBackend {
       if (op == "open") {
         open_recoverable = true;
         if (cmd.open_error) throw std::runtime_error(*cmd.open_error);
-        const OpenRequest& req = *cmd.open_req;
+        OpenRequest req = *cmd.open_req;
         if (active_.contains(cmd.request_id)) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 serve: duplicate active request_id");
         }
@@ -884,6 +905,7 @@ class Inkling2HostServe final : public ServeBackend {
           throw Failure(CRUCIBLE_E_REFUSED, "inkling2 serve: no free slot fits the requested prompt and max_tokens");
         }
         const int slot_ctx = slot_contexts_[size_t(slot_idx)];
+        req.slot_context = slot_ctx;
         ValidateOpenRequest(req, info_.vocab, slot_ctx);
         events = session_->Open(cmd.request_id, req);
         slot_busy_[size_t(slot_idx)] = true;

@@ -273,6 +273,11 @@ int main(int argc, char** argv) {
         {"--ctx", "32abc", "--streams", "2"},
         {"--streams", "9", "--ctx", "32"},
         {"--streams", "2", "--ctx"},
+        // R1-L1 regressions: --short-streams must be strictly below --streams, --short-ctx requires --short-streams > 0
+        // and must be strictly below --ctx.
+        {"--streams", "2", "--short-streams", "2", "--short-ctx", "16", "--ctx", "32"},
+        {"--streams", "2", "--short-streams", "0", "--short-ctx", "16", "--ctx", "32"},
+        {"--streams", "2", "--short-streams", "1", "--short-ctx", "32", "--ctx", "32"},
     };
     for (const auto& a : bad_args_cases) {
       crucible_serve_cfg_t scfg{};
@@ -329,6 +334,89 @@ int main(int argc, char** argv) {
     // Request 1 must still be alive and complete cleanly on Step({1}).
     auto ev_after = sess->Step({1});
     CHECK(ev_after.size() == 2 && ev_after[0].kind == CRUCIBLE_EVENT_TOKEN && ev_after[1].kind == CRUCIBLE_EVENT_DONE);
+  }
+
+  // R1-H2 + R1-M1 regressions: per-slot KV context sizing (short slots allocate slot_context, not full context)
+  // and mid-forward exception poisoning in Inkling2HostSession.
+  {
+    st::Checkpoint ck(tiny_s);
+    crucible::inkling2::Inkling2Weights w = crucible::inkling2::LoadDenseWeights(ck, kInkling2Tiny);
+    std::vector<float> logits_buf;
+    crucible::ffi::inkling2::Inkling2HostSession hs(w, /*slots=*/2, /*context=*/32, &logits_buf);
+
+    crucible::ffi::OpenRequest short_req;
+    short_req.ids = {3, 5, 7};
+    short_req.max_tokens = 2;
+    short_req.slot_context = 12;
+    auto opened = hs.Open(10, short_req);
+    CHECK(opened.size() == 1 && opened[0].slot_context == 12);
+    CHECK(hs.ActiveSlotMaxContext(10) == 12);
+    auto pref = hs.Prefill(10, {}, 0, {});
+    CHECK(pref.size() == 1 && pref[0].slot_context == 12);
+    auto done = hs.Step({10});
+    CHECK(done.size() == 2 && done[1].kind == CRUCIBLE_EVENT_DONE && done[1].slot_context == 12);
+
+    // Request exceeding its own short slot_context fails closed, as do out-of-range slot_context values.
+    for (int bad_sc : {-1, 33}) {
+      crucible::ffi::OpenRequest bad_req = short_req;
+      bad_req.slot_context = bad_sc;
+      bool threw = false;
+      try {
+        (void)hs.Open(11, bad_req);
+      } catch (const crucible::ffi::Failure& f) {
+        threw = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+      }
+      CHECK(threw);
+    }
+    crucible::ffi::OpenRequest too_long;
+    too_long.ids.assign(11, 3);
+    too_long.max_tokens = 3;  // need = 13 > slot_context 12
+    too_long.slot_context = 12;
+    bool saw_too_long = false;
+    try {
+      (void)hs.Open(12, too_long);
+    } catch (const crucible::ffi::Failure& f) {
+      saw_too_long = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+    }
+    CHECK(saw_too_long);
+    CHECK(!hs.Poisoned());
+
+    // R1-M1: exception thrown INSIDE ForwardTokens (before return) must poison the session on both Prefill and Step.
+    {
+      crucible::inkling2::Inkling2Weights broken_w = w;
+      crucible::ffi::inkling2::Inkling2HostSession broken_sess(broken_w, /*slots=*/1, /*context=*/32, &logits_buf);
+      crucible::ffi::OpenRequest r_fail;
+      r_fail.ids = {3, 5};
+      r_fail.max_tokens = 2;
+      (void)broken_sess.Open(20, r_fail);
+      broken_w.geom.hidden = 0;  // forces throw INSIDE ForwardTokens before it returns
+      bool saw_prefill_err = false;
+      try {
+        (void)broken_sess.Prefill(20, {}, 0, {});
+      } catch (const std::invalid_argument&) {
+        saw_prefill_err = true;
+      }
+      CHECK(saw_prefill_err);
+      CHECK(broken_sess.Poisoned());
+    }
+    {
+      crucible::inkling2::Inkling2Weights broken_w = w;
+      crucible::ffi::inkling2::Inkling2HostSession broken_sess(broken_w, /*slots=*/1, /*context=*/32, &logits_buf);
+      crucible::ffi::OpenRequest r_fail;
+      r_fail.ids = {3, 5};
+      r_fail.max_tokens = 3;
+      (void)broken_sess.Open(21, r_fail);
+      (void)broken_sess.Prefill(21, {}, 0, {});
+      broken_w.geom.hidden = 0;  // forces throw INSIDE ForwardTokens during Step
+      bool saw_step_err = false;
+      try {
+        (void)broken_sess.Step({21});
+      } catch (const std::invalid_argument&) {
+        saw_step_err = true;
+      }
+      CHECK(saw_step_err);
+      CHECK(broken_sess.Poisoned());
+    }
   }
 
   {
