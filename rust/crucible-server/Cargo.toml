@@ -3,6 +3,7 @@ name = "crucible-server"
 version = "0.1.0"
 description = "The Crucible HTTP server in Rust (Pillar 2 M2): the routes, checks and replies of server/, byte for byte"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
