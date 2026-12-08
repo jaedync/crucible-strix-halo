@@ -97,3 +97,10 @@ Do not infer commercial permission from this short summary.
 
 Download the complete model repository, including its LICENSE file.
 Do not redistribute checkpoint shards under the engine's eventual license.
+
+### Inkling 2 Mini
+
+Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, revision `fcd43a4241eb71e9f56f5f4d4bb125438cc613d9`,
+Thinking Machines Lab, Inc.) is released under **Apache-2.0**. The chat template test fixture at
+[inkling2_chat_template.jinja](../rust/crucible-chat/tests/fixtures/inkling2_chat_template.jinja) is copied from
+that upstream revision for parity testing.
