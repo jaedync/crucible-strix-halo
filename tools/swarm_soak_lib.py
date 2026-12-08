@@ -325,7 +325,7 @@ def _read_sse(resp, start, result, progress_cb):
     last_chunk_t = None
     saw_done = False
     saw_finish = False
-    has_tool_calls = False
+    tc_by_idx = {}
     while True:
         raw = resp.readline()
         if not raw:
@@ -351,10 +351,28 @@ def _read_sse(resp, start, result, progress_cb):
         for choice in chunk.get("choices") or ():
             if choice.get("finish_reason"):
                 saw_finish = True
+                result["finish_reason"] = choice["finish_reason"]
             delta = choice.get("delta") or {}
-            if delta.get("tool_calls"):
-                has_tool_calls = True
-            if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+            delta_tcs = delta.get("tool_calls") or ()
+            if delta_tcs:
+                for tc in delta_tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    idx = tc.get("index", 0)
+                    entry = tc_by_idx.setdefault(
+                        idx, dict(id="", type="function", function=dict(name="", arguments=""))
+                    )
+                    if tc.get("id"):
+                        entry["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        entry["type"] = str(tc["type"])
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            entry["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += str(fn["arguments"])
+            if delta.get("content") or delta.get("reasoning_content") or delta_tcs:
                 if result["ttft_s"] is None:
                     result["ttft_s"] = now - start
                 elif last_chunk_t is not None:
@@ -362,10 +380,11 @@ def _read_sse(resp, start, result, progress_cb):
                 last_chunk_t = now
             result["content"] += delta.get("content") or ""
             result["reasoning"] += delta.get("reasoning_content") or ""
+    result["tool_calls"] = [tc_by_idx[i] for i in sorted(tc_by_idx)]
     if not result["error"]:
         if not saw_done and not saw_finish:
             result["error"] = "truncated SSE stream (missing [DONE])"
-        elif not (result["content"] or result["reasoning"] or has_tool_calls):
+        elif not (result["content"] or result["reasoning"] or result["tool_calls"]):
             result["error"] = "empty SSE completion"
 
 
@@ -376,8 +395,9 @@ def post_chat_stream(url, body, timeout=300.0, progress_cb=None):
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     start = time.monotonic()
     result = dict(
-        status=0, content="", reasoning="", prompt_tokens=None, cached_tokens=None,
-        completion_tokens=None, ttft_s=None, itls_ms=[], error=None, seconds=0.0,
+        status=0, content="", reasoning="", tool_calls=[], finish_reason=None,
+        prompt_tokens=None, cached_tokens=None, completion_tokens=None,
+        ttft_s=None, itls_ms=[], error=None, seconds=0.0,
     )
     try:
         conn.request("POST", "/v1/chat/completions", body=payload,
@@ -390,9 +410,12 @@ def post_chat_stream(url, body, timeout=300.0, progress_cb=None):
         if not body.get("stream", False):
             data = json.loads(resp.read().decode("utf-8"))
             usage = data.get("usage") or {}
-            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            choice0 = (data.get("choices") or [{}])[0]
+            msg = choice0.get("message") or {}
             result["content"] = msg.get("content") or ""
             result["reasoning"] = msg.get("reasoning_content") or ""
+            result["tool_calls"] = list(msg.get("tool_calls") or ())
+            result["finish_reason"] = choice0.get("finish_reason")
             result["prompt_tokens"] = usage.get("prompt_tokens")
             result["completion_tokens"] = usage.get("completion_tokens")
             result["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get(
