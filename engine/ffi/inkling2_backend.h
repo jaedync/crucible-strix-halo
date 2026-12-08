@@ -5,13 +5,17 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -24,9 +28,62 @@
 #include "../model/inkling2/geometry.h"
 #include "../model/inkling2/pack_reader.h"
 #include "../model/inkling2/state.h"
+#include "../runtime/fatal.h"
 #include "backend.h"
 
 namespace crucible::ffi::inkling2 {
+
+inline constexpr int kInkling2MaxServeStreams = 8;
+inline constexpr int kInkling2MaxPrefillRows = 4096;
+inline constexpr int kInkling2ServeLineBytes = 16 * 1024 * 1024;
+
+inline int ReadConfigInt32(st::Scanner& s, const char* field) {
+  const int64_t v = s.Int();
+  if (v < int64_t(std::numeric_limits<int>::min()) || v > int64_t(std::numeric_limits<int>::max())) {
+    throw Failure(CRUCIBLE_E_CONFIG, std::string("inkling2 plugin: ") + field + " exceeds 32-bit integer range");
+  }
+  return static_cast<int>(v);
+}
+
+inline int ParseStrictIntArg(std::string_view sv, int min_v, int max_v, const char* flag_name) {
+  if (sv.empty()) {
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("inkling2 serve: empty value for ") + flag_name);
+  }
+  int value = 0;
+  const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+  if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || value < min_v || value > max_v) {
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
+                     std::string("inkling2 serve: invalid ") + flag_name + " value (expected " +
+                         std::to_string(min_v) + ".." + std::to_string(max_v) + ")");
+  }
+  return value;
+}
+
+inline std::string ParseCommandOp(std::string_view line) {
+  std::string op;
+  std::string cmd;
+  try {
+    st::Scanner s(line, "serve-cmd", /*recover=*/true);
+    s.Expect('{');
+    while (!s.Peek('}')) {
+      const std::string key = s.Str();
+      s.Expect(':');
+      if (key == "op") {
+        op = s.Str();
+      } else if (key == "cmd") {
+        cmd = s.Str();
+      } else {
+        s.Skip();
+      }
+      s.Separator('}');
+    }
+    s.Expect('}');
+    s.Finish();
+  } catch (const std::exception& e) {
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 1, std::string("inkling2 serve: malformed JSON command: ") + e.what());
+  }
+  return !op.empty() ? op : cmd;
+}
 
 // Reads hidden_size and num_hidden_layers from DIR/config.json (preferring text_config) and maps to the supported
 // compile-time Inkling 2 geometry (kInkling2Mini or kInkling2Tiny). Fails closed on unsupported geometries.
@@ -49,13 +106,13 @@ inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::s
       const std::string key = s.Str();
       s.Expect(':');
       if (key == "hidden_size") {
-        const int v = int(s.Int());
+        const int v = ReadConfigInt32(s, "hidden_size");
         if (allow_override || hidden < 0) hidden = v;
       } else if (key == "num_hidden_layers") {
-        const int v = int(s.Int());
+        const int v = ReadConfigInt32(s, "num_hidden_layers");
         if (allow_override || layers < 0) layers = v;
       } else if (key == "model_max_length") {
-        const int v = int(s.Int());
+        const int v = ReadConfigInt32(s, "model_max_length");
         if (allow_override || max_ctx < 0) max_ctx = v;
       } else {
         s.Skip();
@@ -74,13 +131,13 @@ inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::s
       if (key == "text_config" && s.Peek('{')) {
         parse_dims(s, /*allow_override=*/true);
       } else if (key == "hidden_size") {
-        const int v = int(s.Int());
+        const int v = ReadConfigInt32(s, "hidden_size");
         if (hidden < 0) hidden = v;
       } else if (key == "num_hidden_layers") {
-        const int v = int(s.Int());
+        const int v = ReadConfigInt32(s, "num_hidden_layers");
         if (layers < 0) layers = v;
       } else if (key == "model_max_length") {
-        const int v = int(s.Int());
+        const int v = ReadConfigInt32(s, "model_max_length");
         if (max_ctx < 0) max_ctx = v;
       } else {
         s.Skip();
@@ -89,6 +146,8 @@ inline crucible::inkling2::Inkling2Geometry ResolveInkling2Geometry(const std::s
     }
     s.Expect('}');
     s.Finish();
+  } catch (const Failure&) {
+    throw;
   } catch (const std::exception& e) {
     throw Failure(CRUCIBLE_E_CONFIG, std::string("inkling2 plugin: malformed config.json: ") + e.what());
   }
@@ -164,8 +223,12 @@ class Inkling2HostSession final : public SessionBackend {
     return {ev};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& /*decoders*/, int /*every*/,
+  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
                  const PartCallback& /*part*/) override {
+    if (!decoders.empty()) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "inkling2 host session: interleaved prefill decoders are not supported");
+    }
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
     Inkling2HostRequest& r = it->second;
@@ -181,22 +244,38 @@ class Inkling2HostSession final : public SessionBackend {
   }
 
   Events Step(const std::vector<uint64_t>& ids) override {
-    Events out;
-    const int vocab = weights_.geom.unpadded_vocab;
-    last_logits_->clear();
+    std::set<uint64_t> seen;
     for (uint64_t id : ids) {
+      if (!seen.insert(id).second) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id in step");
+      }
       auto it = requests_.find(id);
       if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
-      Inkling2HostRequest& r = it->second;
-      if (!r.prefilled) {
+      if (!it->second.prefilled) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
       }
-      const auto logits =
-          crucible::inkling2::ForwardTokens(weights_, std::vector<int>{r.last_token}, &r.state, false);
-      last_logits_->insert(last_logits_->end(), logits.begin(), logits.end());
-      Events step_events = EmitSampled(r, logits.data(), vocab);
-      out.insert(out.end(), step_events.begin(), step_events.end());
     }
+    Events out;
+    const int vocab = weights_.geom.unpadded_vocab;
+    std::vector<float> step_logits;
+    step_logits.reserve(ids.size() * size_t(vocab));
+    bool mutated = false;
+    try {
+      for (uint64_t id : ids) {
+        auto it = requests_.find(id);
+        Inkling2HostRequest& r = it->second;
+        const auto logits =
+            crucible::inkling2::ForwardTokens(weights_, std::vector<int>{r.last_token}, &r.state, false);
+        mutated = true;
+        step_logits.insert(step_logits.end(), logits.begin(), logits.end());
+        Events step_events = EmitSampled(r, logits.data(), vocab);
+        out.insert(out.end(), step_events.begin(), step_events.end());
+      }
+    } catch (...) {
+      if (mutated) poisoned_ = true;
+      throw;
+    }
+    *last_logits_ = std::move(step_logits);
     return out;
   }
 
@@ -262,6 +341,10 @@ class Inkling2HostEngine final : public EngineBackend {
  public:
   explicit Inkling2HostEngine(const LoadConfig& config) {
     geom_ = ResolveInkling2Geometry(config.checkpoint);
+    if (config.context < 0) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "inkling2 plugin: requested context must be positive, got " + std::to_string(config.context));
+    }
     const int ctx = config.context > 0 ? config.context : geom_.max_context;
     if (ctx <= 0 || ctx > geom_.max_context) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -277,12 +360,16 @@ class Inkling2HostEngine final : public EngineBackend {
       }
     } catch (const Failure&) {
       throw;
+    } catch (const crucible::FatalError&) {
+      throw;
+    } catch (const std::bad_alloc&) {
+      throw;
     } catch (const std::exception& e) {
       throw Failure(CRUCIBLE_E_ENGINE, e.what());
     }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : 256;
+    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : 256;
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;
@@ -329,47 +416,72 @@ class Inkling2HostServe final : public ServeBackend {
       : sink_(std::move(sink)) {
     LoadConfig lc;
     lc.checkpoint = config.checkpoint;
-    for (size_t i = 0; i + 1 < config.args.size(); ++i) {
-      if (config.args[i] == "--ctx") {
-        try {
-          lc.context = std::stoi(config.args[i + 1]);
-        } catch (...) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: bad --ctx value");
+    lc.prefill_rows = -1;
+    int short_streams = 0;
+    int short_ctx = 0;
+    for (size_t i = 0; i < config.args.size(); ++i) {
+      const std::string& flag = config.args[i];
+      auto require_val = [&](const char* name) -> std::string_view {
+        if (i + 1 >= config.args.size()) {
+          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, std::string("inkling2 serve: missing value for ") + name);
         }
-      } else if (config.args[i] == "--streams") {
-        try {
-          streams_ = std::stoi(config.args[i + 1]);
-        } catch (...) {
-          throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: bad --streams value");
-        }
+        return config.args[++i];
+      };
+      if (flag == "--ctx") {
+        lc.context = ParseStrictIntArg(require_val("--ctx"), 1, crucible::inkling2::kInkling2Mini.max_context, "--ctx");
+      } else if (flag == "--streams") {
+        streams_ = ParseStrictIntArg(require_val("--streams"), 1, kInkling2MaxServeStreams, "--streams");
+      } else if (flag == "--prefill") {
+        lc.prefill_rows = ParseStrictIntArg(require_val("--prefill"), 0, kInkling2MaxPrefillRows, "--prefill");
+      } else if (flag == "--short-streams") {
+        short_streams = ParseStrictIntArg(require_val("--short-streams"), 0, kInkling2MaxServeStreams, "--short-streams");
+      } else if (flag == "--short-ctx") {
+        short_ctx =
+            ParseStrictIntArg(require_val("--short-ctx"), 1, crucible::inkling2::kInkling2Mini.max_context, "--short-ctx");
       }
     }
-    if (streams_ <= 0) throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --streams must be positive");
+    if (short_streams > streams_) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-streams exceeds --streams");
+    }
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Inkling2HostEngine>(lc);
     } catch (const Failure& f) {
       throw ServeEnded(f.Status(), 2, f.what());
     }
     const EngineInfo info = engine_->Info();
+    if (short_streams > 0 && (short_ctx <= 0 || short_ctx > info.context)) {
+      throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2 serve: --short-ctx out of range");
+    }
+    const int full_slots = streams_ - short_streams;
+    std::string slot_ctxs = "[";
+    for (int s = 0; s < streams_; ++s) {
+      if (s > 0) slot_ctxs += ",";
+      slot_ctxs += std::to_string(s < full_slots ? info.context : short_ctx);
+    }
+    slot_ctxs += "]";
+
     std::string ready = "{\"event\":\"ready\",\"protocol\":\"batch-v1\",\"family\":\"inkling2\",\"vocab\":";
     ready += std::to_string(info.vocab) + ",\"context\":" + std::to_string(info.context) +
              ",\"eos\":" + std::to_string(info.eos) + ",\"layers\":" + std::to_string(info.layers) +
-             ",\"streams\":" + std::to_string(streams_) + "}";
+             ",\"streams\":" + std::to_string(streams_) + ",\"prefill_rows\":" + std::to_string(info.prefill_rows) +
+             ",\"slot_contexts\":" + slot_ctxs + ",\"ping\":true,\"cache_tail\":false,\"line_bytes\":" +
+             std::to_string(kInkling2ServeLineBytes) + "}";
     sink_(ready);
   }
 
   std::optional<int> Command(std::string_view line) override {
     if (ended_) return std::nullopt;
-    if (line.find("\"ping\"") != std::string_view::npos) {
-      sink_("{\"event\":\"pong\"}");
+    const std::string op = ParseCommandOp(line);
+    if (op == "ping") {
+      sink_("{\"event\":\"batch_end\",\"op\":\"ping\",\"engine_s\":0.0}");
       return std::nullopt;
     }
-    if (line.find("\"shutdown\"") != std::string_view::npos) {
+    if (op == "shutdown") {
       ended_ = true;
-      sink_("{\"event\":\"shutdown\"}");
+      sink_("{\"event\":\"batch_end\",\"op\":\"shutdown\",\"engine_s\":0.0}");
       return std::nullopt;
     }
-    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 1, "inkling2 host serve: unsupported command in host-only build");
+    throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 1, "inkling2 serve: unsupported op \"" + op + "\" in Phase 3A");
   }
 
   int Finish() override {

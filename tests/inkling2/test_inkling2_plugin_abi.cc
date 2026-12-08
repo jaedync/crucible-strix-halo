@@ -2,6 +2,7 @@
 // Verifies symbol table handshake, fail-closed family checks, dense kInkling2Tiny engine/session lifecycle,
 // and batch-v1 serve ready/ping/shutdown lines without any GPU or ROCm dependency.
 #include "engine/ffi/crucible_plugin_v1.h"
+#include "engine/ffi/inkling2_backend.h"
 #include "engine/model/inkling2/geometry.h"
 #include "engine/model/inkling2/tensors.h"
 
@@ -237,10 +238,94 @@ int main(int argc, char** argv) {
     CHECK(p.last_error(err, sizeof(err)) > 0);
   }
 
-  // Valid dense kInkling2Tiny checkpoint loads, reports EngineInfo, creates a session, and serves ping/shutdown.
+  // H4 regression: out-of-int32 JSON integers in config.json fail closed with CRUCIBLE_E_CONFIG.
+  const fs::path trunc_dir = tmp / "trunc_cfg";
+  fs::create_directories(trunc_dir);
+  {
+    std::ofstream f(trunc_dir / "config.json");
+    f << R"({"model_type":"inkling2_loop","text_config":{"hidden_size":4294967328,"num_hidden_layers":8}})";
+  }
+  {
+    crucible_load_cfg_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    const std::string s = trunc_dir.string();
+    cfg.checkpoint = s.c_str();
+    cfg.context = 32;
+    crucible_engine_t* eng = nullptr;
+    CHECK(p.engine_load(&cfg, &eng) == CRUCIBLE_E_CONFIG);
+    CHECK(eng == nullptr);
+  }
+
+  // Valid dense kInkling2Tiny checkpoint loads, reports EngineInfo, creates a session, and serves batch-v1.
   const fs::path tiny_dir = tmp / "inkling2_tiny";
   WriteSyntheticTinyCheckpoint(tiny_dir);
   const std::string tiny_s = tiny_dir.string();
+
+  // H2 + M2 regressions: negative --ctx, trailing garbage, missing flag value, and --streams > 8 fail closed.
+  {
+    const std::vector<std::vector<const char*>> bad_args_cases = {
+        {"--ctx", "-5", "--streams", "2"},
+        {"--ctx", "0", "--streams", "2"},
+        {"--ctx", "32abc", "--streams", "2"},
+        {"--streams", "9", "--ctx", "32"},
+        {"--streams", "2", "--ctx"},
+    };
+    for (const auto& a : bad_args_cases) {
+      crucible_serve_cfg_t scfg{};
+      scfg.struct_size = sizeof(scfg);
+      scfg.checkpoint = tiny_s.c_str();
+      scfg.args = a.data();
+      scfg.n_args = a.size();
+      std::vector<std::string> lines;
+      crucible_serve_t* srv = nullptr;
+      int32_t exit_code = 0;
+      CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_E_INVALID_ARGUMENT);
+      CHECK(srv == nullptr);
+      CHECK(exit_code == 2);
+    }
+  }
+
+  // H5 + M2 regressions: atomic Step() and fail-closed interleaved Prefill on Inkling2HostSession.
+  {
+    crucible::ffi::LoadConfig lc;
+    lc.checkpoint = tiny_s;
+    lc.context = 32;
+    crucible::ffi::inkling2::Inkling2HostEngine eng(lc);
+    crucible::ffi::SessionConfig sc;
+    sc.slots = 2;
+    auto sess = eng.CreateSession(sc);
+    crucible::ffi::OpenRequest r1;
+    r1.ids = {3, 5, 7};
+    r1.max_tokens = 2;
+    crucible::ffi::OpenRequest r2;
+    r2.ids = {4, 6};
+    r2.max_tokens = 2;
+    sess->Open(1, r1);
+    sess->Open(2, r2);
+    // M2: non-empty decoders in Prefill must fail closed.
+    bool saw_interleave_err = false;
+    try {
+      sess->Prefill(1, {2}, 1, {});
+    } catch (const crucible::ffi::Failure& f) {
+      saw_interleave_err = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+    }
+    CHECK(saw_interleave_err);
+    // Prefill request 1 cleanly, leaving request 2 unprefilled.
+    auto ev1 = sess->Prefill(1, {}, 0, {});
+    CHECK(!ev1.empty() && ev1[0].kind == CRUCIBLE_EVENT_TOKEN);
+    // H5: Step({1, 2}) must fail atomically WITHOUT advancing or erasing request 1!
+    bool saw_step_err = false;
+    try {
+      sess->Step({1, 2});
+    } catch (const crucible::ffi::Failure& f) {
+      saw_step_err = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+    }
+    CHECK(saw_step_err);
+    CHECK(!sess->Poisoned());
+    // Request 1 must still be alive and complete cleanly on Step({1}).
+    auto ev_after = sess->Step({1});
+    CHECK(ev_after.size() == 2 && ev_after[0].kind == CRUCIBLE_EVENT_TOKEN && ev_after[1].kind == CRUCIBLE_EVENT_DONE);
+  }
 
   {
     crucible_load_cfg_t cfg{};
@@ -278,29 +363,37 @@ int main(int argc, char** argv) {
     CHECK(p.engine_free(eng) == CRUCIBLE_OK);
   }
 
-  // Serve line: ready -> ping -> pong -> shutdown -> stop.
+  // Serve line (H2 batch-v1 compliance): ready with prefill_rows/slot_contexts/ping -> {"op":"ping"} -> batch_end.
   {
-    const char* args[] = {"--ctx", "32", "--streams", "2"};
+    const char* args[] = {"--ctx", "32", "--streams", "2", "--prefill", "128"};
     crucible_serve_cfg_t scfg{};
     scfg.struct_size = sizeof(scfg);
     scfg.checkpoint = tiny_s.c_str();
     scfg.args = args;
-    scfg.n_args = 4;
+    scfg.n_args = 6;
     std::vector<std::string> lines;
     crucible_serve_t* srv = nullptr;
     int32_t exit_code = -1;
     CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
     CHECK(srv != nullptr);
     CHECK(exit_code == 0);
-    CHECK(!lines.empty() && lines[0].find("\"family\":\"inkling2\"") != std::string::npos);
+    CHECK(!lines.empty());
+    if (!lines.empty()) {
+      CHECK(lines[0].find("\"family\":\"inkling2\"") != std::string::npos);
+      CHECK(lines[0].find("\"prefill_rows\":128") != std::string::npos);
+      CHECK(lines[0].find("\"slot_contexts\":[32,32]") != std::string::npos);
+      CHECK(lines[0].find("\"ping\":true") != std::string::npos);
+      CHECK(lines[0].find("\"line_bytes\":") != std::string::npos);
+    }
 
-    const std::string ping = R"({"cmd":"ping"})";
+    const std::string ping = R"({"op":"ping"})";
     CHECK(p.serve_command(srv, ping.data(), ping.size()) == CRUCIBLE_OK);
-    CHECK(lines.size() == 2 && lines[1].find("\"pong\"") != std::string::npos);
+    CHECK(lines.size() == 2 && lines[1].find("\"event\":\"batch_end\"") != std::string::npos &&
+          lines[1].find("\"op\":\"ping\"") != std::string::npos);
 
-    const std::string shut = R"({"cmd":"shutdown"})";
+    const std::string shut = R"({"op":"shutdown"})";
     CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
-    CHECK(lines.size() == 3 && lines[2].find("\"shutdown\"") != std::string::npos);
+    CHECK(lines.size() == 3 && lines[2].find("\"op\":\"shutdown\"") != std::string::npos);
 
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);

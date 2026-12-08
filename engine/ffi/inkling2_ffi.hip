@@ -21,6 +21,8 @@ std::vector<float> RunInkling2ForwardTu(
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <new>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,7 +47,7 @@ class Inkling2GpuSession final : public SessionBackend {
   Inkling2GpuSession(const crucible::inkling2::Inkling2DeviceWeights& dw, int slots, int context, int prefill_rows,
                      std::vector<float>* last_logits)
       : dw_(dw),
-        ws_(dw.geom, prefill_rows),
+        ws_(dw.geom, std::max(1, prefill_rows)),
         info_{slots, context, prefill_rows},
         last_logits_(last_logits) {}
 
@@ -70,8 +72,12 @@ class Inkling2GpuSession final : public SessionBackend {
     return {ev};
   }
 
-  Events Prefill(uint64_t id, const std::vector<uint64_t>& /*decoders*/, int /*every*/,
+  Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int /*every*/,
                  const PartCallback& /*part*/) override {
+    if (!decoders.empty()) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "inkling2 GPU session: interleaved prefill decoders are not supported");
+    }
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: unknown request");
     Inkling2GpuRequest& r = it->second;
@@ -94,22 +100,38 @@ class Inkling2GpuSession final : public SessionBackend {
   }
 
   Events Step(const std::vector<uint64_t>& ids) override {
-    Events out;
-    const int vocab = dw_.geom.unpadded_vocab;
-    last_logits_->clear();
+    std::set<uint64_t> seen;
     for (uint64_t id : ids) {
+      if (!seen.insert(id).second) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: duplicate request id in step");
+      }
       auto it = requests_.find(id);
       if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: unknown request");
-      Inkling2GpuRequest& r = it->second;
-      if (!r.prefilled) {
+      if (!it->second.prefilled) {
         throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: request not prefilled");
       }
-      const auto logits =
-          crucible::inkling2::RunInkling2ForwardTu(dw_, std::vector<int>{r.last_token}, r.state, ws_, true, nullptr);
-      last_logits_->insert(last_logits_->end(), logits.begin(), logits.end());
-      Events step_events = EmitSampled(r, logits.data(), vocab);
-      out.insert(out.end(), step_events.begin(), step_events.end());
     }
+    Events out;
+    const int vocab = dw_.geom.unpadded_vocab;
+    std::vector<float> step_logits;
+    step_logits.reserve(ids.size() * size_t(vocab));
+    bool mutated = false;
+    try {
+      for (uint64_t id : ids) {
+        auto it = requests_.find(id);
+        Inkling2GpuRequest& r = it->second;
+        const auto logits =
+            crucible::inkling2::RunInkling2ForwardTu(dw_, std::vector<int>{r.last_token}, r.state, ws_, true, nullptr);
+        mutated = true;
+        step_logits.insert(step_logits.end(), logits.begin(), logits.end());
+        Events step_events = EmitSampled(r, logits.data(), vocab);
+        out.insert(out.end(), step_events.begin(), step_events.end());
+      }
+    } catch (...) {
+      if (mutated) poisoned_ = true;
+      throw;
+    }
+    *last_logits_ = std::move(step_logits);
     return out;
   }
 
@@ -173,6 +195,10 @@ class Inkling2GpuEngine final : public EngineBackend {
  public:
   explicit Inkling2GpuEngine(const LoadConfig& config) {
     geom_ = inkling2::ResolveInkling2Geometry(config.checkpoint);
+    if (config.context < 0) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
+                    "inkling2 plugin: requested context must be positive, got " + std::to_string(config.context));
+    }
     const int ctx = config.context > 0 ? config.context : geom_.max_context;
     if (ctx <= 0 || ctx > geom_.max_context) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
@@ -189,12 +215,16 @@ class Inkling2GpuEngine final : public EngineBackend {
       }
     } catch (const Failure&) {
       throw;
+    } catch (const crucible::FatalError&) {
+      throw;
+    } catch (const std::bad_alloc&) {
+      throw;
     } catch (const std::exception& e) {
       throw Failure(CRUCIBLE_E_ENGINE, e.what());
     }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows > 0 ? config.prefill_rows : 256;
+    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : 256;
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;

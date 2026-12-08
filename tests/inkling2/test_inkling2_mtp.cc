@@ -213,13 +213,31 @@ static void TestMtpGeometryAndSizing() {
   CHECK(kInkling2MiniMtp.RnnProjOutDim() == 768);
   CHECK(MtpFixedSwaKvBytes(kInkling2MiniMtp) == (8ULL << 20));
   CHECK(MtpTokenFullKvBytes(kInkling2MiniMtp) == 4096ULL);
+  // M1 regression: ctx < sliding_window clamps SWA capacity to ctx.
+  CHECK(MtpTotalStreamBytes(kInkling2MiniMtp, 512) == (4ULL << 20) + (2ULL << 20));
   CHECK(MtpTotalStreamBytes(kInkling2MiniMtp, 32768) == (8ULL << 20) + (128ULL << 20));
   CHECK(MtpTotalStreamBytes(kInkling2MiniMtp, 1048576) == (8ULL << 20) + (4ULL << 30));
   CHECK(ValidateMtpAgainstTarget(kInkling2MiniMtp, kInkling2Mini));
   CHECK(ValidateMtpAgainstTarget(kInkling2TinyMtp, kInkling2Tiny));
 
+  // H4 regression: extreme valid dimensions saturate instead of wrapping uint64_t to 0.
+  Inkling2MtpGeometry huge = kInkling2MiniMtp;
+  huge.layers = 8;
+  huge.num_local_layers = 4;
+  huge.local_layer_ids = {0, 1, 2, 3, 0, 0, 0, 0};
+  huge.q_heads = 1 << 29;
+  huge.kv_heads = 1 << 29;
+  huge.head_dim = 2;
+  huge.sliding_window = 1 << 30;
+  CHECK(huge.IsValid());
+  CHECK(MtpFixedSwaKvBytes(huge) == std::numeric_limits<uint64_t>::max());
+  CHECK(MtpTotalStreamBytes(huge, 1 << 30) == std::numeric_limits<uint64_t>::max());
+
   auto bad = kInkling2MiniMtp;
   bad.block_size = 1;
+  CHECK(!bad.IsValid());
+  bad = kInkling2MiniMtp;
+  bad.block_size = 65;
   CHECK(!bad.IsValid());
   bad = kInkling2MiniMtp;
   bad.head_dim = 127;
@@ -274,6 +292,34 @@ static void TestParseMtpConfigJson(const fs::path& tmp) {
     out << R"({"model_type":"inkling2_loop"})";
   }
   CHECK_THROWS(ParseMtpConfigJson(missing.string()));
+
+  // H4 regression: out-of-int32 JSON integers must fail closed rather than silently wrap modulo 2^32.
+  const fs::path trunc = tmp / "trunc_mtp.json";
+  {
+    std::ofstream out(trunc);
+    out << R"({
+      "model_type": "inkling2_loop",
+      "text_config": {"vocab_size": 201024, "unpadded_vocab_size": 200058},
+      "mtp_config": {
+        "hidden_size": 4294969600,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 9216,
+        "max_position_embeddings": 1048576,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "local_layer_ids": [4294967296, 2],
+        "sliding_window_size": 1024,
+        "block_size": 4294967304,
+        "markov_rank": 256,
+        "markov_head_type": "rnn_hidden",
+        "target_layer_ids": [4294967301, 23, 41, 48]
+      }
+    })";
+  }
+  CHECK_THROWS(ParseMtpConfigJson(trunc.string()));
 }
 
 static void TestValidateMtpPack(const fs::path& tmp) {
@@ -425,11 +471,27 @@ static void TestMtpOracleBulkVsIncrementalAndMath(const fs::path& tmp) {
   }
   CHECK(state_diff > 1e-5f);
 
-  // Fail-closed bounds checks.
+  // Fail-closed bounds checks and H3 regressions (no signed int overflow UB, no unchecked OOB deref).
   CHECK_THROWS(ProposeMtpBlock(w, bulk_st, /*anchor_token_id=*/-1, embed_fn, unembed_fn));
   CHECK_THROWS(ProposeMtpBlock(w, bulk_st, /*anchor_token_id=*/g.vocab, embed_fn, unembed_fn));
   Inkling2MtpState tiny_ctx(g, /*max_ctx=*/4);
   CHECK_THROWS(WarmMtpContext(w, taps.data(), 5, &tiny_ctx));
+  // H3.1: WarmMtpContext with n_tokens = INT_MAX must throw cleanly without signed overflow UB.
+  WarmMtpContext(w, taps.data(), 1, &tiny_ctx);
+  CHECK_THROWS(WarmMtpContext(w, taps.data(), std::numeric_limits<int>::max(), &tiny_ctx));
+  // H3.2: ProposeMtpBlock checks state.max_ctx (not just g.max_context).
+  CHECK_THROWS(ProposeMtpBlock(w, tiny_ctx, /*anchor_token_id=*/5, embed_fn, unembed_fn));
+  // H3.3: Uninitialized weights and corrupted state pos fail closed before any pointer dereference.
+  Inkling2MtpWeights empty_w;
+  empty_w.geom = g;
+  CHECK_THROWS(WarmMtpContext(empty_w, taps.data(), 1, &tiny_ctx));
+  CHECK_THROWS(ProposeMtpBlock(empty_w, bulk_st, 5, embed_fn, unembed_fn));
+  Inkling2MtpState bad_pos = bulk_st;
+  bad_pos.pos = bad_pos.max_ctx + 1;
+  CHECK_THROWS(ProposeMtpBlock(w, bad_pos, 5, embed_fn, unembed_fn));
+  // H3.4: unembed_fn returning wrong vocab length (e.g., padded vocab > unpadded_vocab) fails closed.
+  auto bad_unembed = [&](const std::vector<float>&) { return std::vector<float>(size_t(g.vocab + 8), 1.0f); };
+  CHECK_THROWS(ProposeMtpBlock(w, bulk_st, 5, embed_fn, bad_unembed));
 }
 
 int main() {

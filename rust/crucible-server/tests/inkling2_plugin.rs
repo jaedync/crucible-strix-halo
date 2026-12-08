@@ -12,6 +12,8 @@ use crucible_server::cli::run;
 use crucible_server::cli::startup::Flow;
 use crucible_server::cli::uma_fit::{self, CheckpointFootprint, HostMemory, MemoryClass};
 use crucible_server::cli::zero_config;
+use crucible_server::sched::backend::EngineConfig;
+use crucible_server::sched::batch_backend::ReadyCheck;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -86,12 +88,16 @@ fn formats_detects_and_validates_inkling2_loop_config() {
     assert_eq!(cfg.mtp_sliding_layers, 2);
     assert_eq!(cfg.mtp_block_size, 8);
 
-    // Fail-closed on invalid loop bounds, out-of-range local_layer_ids, and oversized context.
+    // Fail-closed on invalid loop bounds, duplicate/out-of-range local_layer_ids, unbounded mtp layers (H6/L1).
     for bad in [
         r#"{"model_type":"inkling2_loop","text_config":{"model_max_length":2000000}}"#,
         r#"{"model_type":"inkling2_loop","text_config":{"num_hidden_layers":24,"loop_config":{"core_start":18,"core_end":6,"num_passes":3}}}"#,
+        r#"{"model_type":"inkling2_loop","text_config":{"num_hidden_layers":8}}"#,
         r#"{"model_type":"inkling2_loop","text_config":{"num_hidden_layers":24,"local_layer_ids":[24]}}"#,
+        r#"{"model_type":"inkling2_loop","text_config":{"num_hidden_layers":24,"local_layer_ids":[0,0]}}"#,
         r#"{"model_type":"inkling2_loop","mtp_config":{"block_size":1}}"#,
+        r#"{"model_type":"inkling2_loop","mtp_config":{"num_hidden_layers":9999999,"local_layer_ids":[0]}}"#,
+        r#"{"model_type":"inkling2_loop","mtp_config":{"num_hidden_layers":3,"local_layer_ids":[0,0]}}"#,
         r#"{"model_type":"qwen4"}"#,
     ] {
         let d = scratch("bad");
@@ -134,21 +140,33 @@ fn memory_fit_exact_inkling2_1m_kv_and_conv_math() {
     let cfg_no_mtp = Inkling2Config::mini(false);
     let cfg_mtp = Inkling2Config::mini(true);
 
-    // Exact byte check matching engine/model/inkling2/state.h and Phase 0 audit §4.1:
-    // Fixed SWA (ctx >= 1024): 40 * 1024 * 2 * 8 * 128 * 2 = 160 MiB = 167,772,160 B.
-    // Full KV: 8 * ctx * 2 * 8 * 128 * 2 = 32 KiB/tok (32 GiB at 1M).
     // FP32 short-conv: 48 * (2*1024 + 2*2304) * 4 * 4 = 5,111,808 B.
-    let fixed_swa: u64 = 160 * MIB;
     let fixed_conv: u64 = 48 * (2 * 1024 + 2 * 2304) * 4 * 4;
     assert_eq!(fixed_conv, 5_111_808);
-    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 32_768, false), fixed_swa + GIB + fixed_conv);
-    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 1_048_576, false), fixed_swa + 32 * GIB + fixed_conv);
 
-    // With DSpark MTP: +8 MiB fixed SWA + 4 KiB/tok full KV (+4 GiB at 1M).
-    let mtp_1m = 8 * MIB + 4 * GIB;
+    // H6: Live GPU allocator (gpu_state.h) uses FP32 KV (4 B/elem = 320 MiB SWA + 64 GiB full at 1M).
+    let fixed_swa_fp32: u64 = 320 * MIB;
+    assert_eq!(memory_fit::INKLING2_GPU_KV_ELEM_BYTES, 4);
+    assert_eq!(memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 32_768, false), fixed_swa_fp32 + 2 * GIB + fixed_conv);
+    assert_eq!(
+        memory_fit::inkling2_stream_bytes(&cfg_no_mtp, 1_048_576, false),
+        fixed_swa_fp32 + 64 * GIB + fixed_conv
+    );
+    let mtp_1m_fp32 = 16 * MIB + 8 * GIB;
     assert_eq!(
         memory_fit::inkling2_stream_bytes(&cfg_mtp, 1_048_576, true),
-        fixed_swa + 32 * GIB + fixed_conv + mtp_1m
+        fixed_swa_fp32 + 64 * GIB + fixed_conv + mtp_1m_fp32
+    );
+
+    // BF16 KV formula (2 B/elem = 160 MiB SWA + 32 GiB full + 8 MiB/4 GiB MTP at 1M) matches state.h.
+    let fixed_swa_bf16: u64 = 160 * MIB;
+    assert_eq!(
+        memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_no_mtp, 1_048_576, false, 2),
+        fixed_swa_bf16 + 32 * GIB + fixed_conv
+    );
+    assert_eq!(
+        memory_fit::inkling2_stream_bytes_with_kv_bytes(&cfg_mtp, 1_048_576, true, 2),
+        fixed_swa_bf16 + 32 * GIB + fixed_conv + 8 * MIB + 4 * GIB
     );
 }
 
@@ -180,12 +198,13 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     assert_eq!(d128.ctx, 262_144);
     assert_eq!(d128.conversation_cache_mib, 9700);
 
+    // H6: With FP32 GPU KV (~18.33 GiB/stream at 256K + MTP), 96 GiB UMA selects 3 x 256K (not 4 x 256K OOM!).
     let d96 = uma_fit::recommend_defaults(&host_96, &fp, false).unwrap();
-    assert_eq!(d96.streams, 4);
+    assert_eq!(d96.streams, 3);
     assert_eq!(d96.ctx, 262_144);
     assert_eq!(d96.conversation_cache_mib, 4096);
 
-    // Tighter 96 GB host (e.g., 55 GiB available) steps down cleanly instead of OOMing.
+    // Tighter 96 GB host (e.g., 50 GiB available) steps down cleanly instead of OOMing.
     let host_96_busy = HostMemory {
         mem_total_kb: Some(93 * KIB_PER_GIB),
         mem_available_kb: Some(50 * KIB_PER_GIB),
@@ -193,7 +212,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         class: MemoryClass::Mid96G,
     };
     let d96_busy = uma_fit::recommend_defaults(&host_96_busy, &fp, false).unwrap();
-    assert!(d96_busy.streams <= 3);
+    assert!(d96_busy.streams <= 2);
 
     // End-to-end zero_config::prepare_serve_with checks on 1M native context.
     let dir = scratch("zerocfg");
@@ -202,15 +221,49 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let hf = HfOptions { offline: true, ..HfOptions::default() };
     let mtp = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
 
-    // 1 x 1M native context fits on both 96 GB and 128 GB UMA.
+    // 1 x 1M native FP32 KV (~72.33 GiB) + 14 GiB weights + 8 GiB reserve + 9.7 GiB cache = 104 GiB: fits 128 GB UMA.
     let argv_1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "1", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
-    let ok_96 = zero_config::prepare_serve_with(&argv_1m, None, &host_96, &hf, &mtp).unwrap();
-    assert!(!ok_96.set_ple_host);
     let ok_128 = zero_config::prepare_serve_with(&argv_1m, None, &host_128, &hf, &mtp).unwrap();
     assert!(!ok_128.set_ple_host);
+    // On 96 GB UMA (92 GiB effective budget), 1 x 1M FP32 KV + 14 GiB weights + 12 GiB reserve exceeds budget.
+    let err_96_1m = zero_config::prepare_serve_with(&argv_1m, None, &host_96, &hf, &mtp).unwrap_err();
+    assert!(err_96_1m.contains("UMA memory fit refused"), "unexpected error: {err_96_1m}");
 
-    // 4 x 1M (~145 GiB KV alone) is refused on 128 GB UMA unless --no-auto-fit is passed.
+    // H6 regression: explicit oversized --conversation-cache-mib WITHOUT --streams/--ctx must be refused!
+    let argv_cache_bypass: Vec<String> =
+        ["crucible-server", &ckpt_s, "--conversation-cache-mib", "90000"].iter().map(|s| s.to_string()).collect();
+    let err_cache = zero_config::prepare_serve_with(&argv_cache_bypass, None, &host_96, &hf, &mtp).unwrap_err();
+    assert!(err_cache.contains("UMA memory fit refused"), "expected cache refusal, got: {err_cache}");
+
+    // M3 regression: explicit --host-reserve-mib is enforced, and --short-streams/--short-ctx are priced accurately.
+    let argv_big_reserve: Vec<String> =
+        ["crucible-server", &ckpt_s, "--streams", "3", "--ctx", "262144", "--host-reserve-mib", "40000"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    let err_res = zero_config::prepare_serve_with(&argv_big_reserve, None, &host_96, &hf, &mtp).unwrap_err();
+    assert!(err_res.contains("UMA memory fit refused"), "expected reserve refusal, got: {err_res}");
+
+    // 4 streams = 2 full (256K) + 2 short (32K) fits on 96 GB UMA (whereas 4 full x 256K is refused).
+    let argv_split: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "4",
+        "--ctx",
+        "262144",
+        "--short-streams",
+        "2",
+        "--short-ctx",
+        "32768",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert!(zero_config::prepare_serve_with(&argv_split, None, &host_96, &hf, &mtp).is_ok());
+
+    // 4 x 1M is refused on 128 GB UMA unless --no-auto-fit is passed.
     let argv_4x1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "4", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
     let err = zero_config::prepare_serve_with(&argv_4x1m, None, &host_128, &hf, &mtp).unwrap_err();
@@ -230,4 +283,30 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     assert_eq!(run::main(&mut s), Flow::Exit(2));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
+    // H2 regression: verifies exact batch-v1 ready JSON emitted by Inkling2HostServe passes ReadyCheck::validate.
+    let ready_json = r#"{"event":"ready","protocol":"batch-v1","family":"inkling2","vocab":40,"context":32,"eos":2,"layers":8,"streams":2,"prefill_rows":128,"slot_contexts":[32,32],"ping":true,"cache_tail":false,"line_bytes":16777216}"#;
+    let ready = crucible_chat::pyjson::loads(ready_json).unwrap();
+    let mut cfg = EngineConfig { context: 32, ..EngineConfig::default() };
+    let mut check = ReadyCheck {
+        streams: 2,
+        requested_prefill: Some(128),
+        expected_contexts: vec![32, 32],
+        free_contexts: vec![],
+        requested_state_dir: None,
+        state_disk: false,
+        stage_job: false,
+        prefill_rows: None,
+        requested_layout: (2, 32, 0),
+        short_streams: 0,
+        short_ctx: 0,
+        memory_fit: None,
+    };
+    check.validate(&mut cfg, &ready).unwrap();
+    assert_eq!(check.prefill_rows, Some(128));
+    assert!(cfg.ping_op);
+    assert_eq!(cfg.engine_line_bytes, Some(16_777_216));
 }

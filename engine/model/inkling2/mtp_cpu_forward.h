@@ -105,16 +105,70 @@ inline void ApplyNeoXRoPE(float* x, int heads, int head_dim, int pos, float rope
 
 }  // namespace mtp_ops
 
+// Validates all weight and state vector sizes and runtime bounds before any pointer indexing.
+inline void ValidateMtpWeightsAndState(const Inkling2MtpWeights& w, const Inkling2MtpState& state) {
+  const auto& g = w.geom;
+  if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp: invalid weights geometry");
+  if (!(state.geom == g)) throw std::invalid_argument("inkling2 mtp: state geometry mismatch");
+  if (state.max_ctx <= 0 || state.max_ctx > g.max_context) {
+    throw std::invalid_argument("inkling2 mtp: state max_ctx out of range");
+  }
+  if (state.pos < 0 || state.pos > state.max_ctx) {
+    throw std::out_of_range("inkling2 mtp: state pos out of range");
+  }
+  const size_t d = static_cast<size_t>(g.hidden);
+  const size_t q_dim = static_cast<size_t>(g.q_heads) * static_cast<size_t>(g.head_dim);
+  const size_t kv_dim = static_cast<size_t>(g.kv_heads) * static_cast<size_t>(g.head_dim);
+  const size_t inter = static_cast<size_t>(g.intermediate);
+  const size_t r = static_cast<size_t>(g.markov_rank);
+
+  if (state.kv.size() != static_cast<size_t>(g.layers) || state.f_rnn.size() != d) {
+    throw std::invalid_argument("inkling2 mtp: state buffer sizes mismatch geometry");
+  }
+  for (int l = 0; l < g.layers; ++l) {
+    const auto& slot = state.kv[static_cast<size_t>(l)];
+    const bool local = g.IsLocalLayer(l);
+    const int min_cap = local ? std::min(state.max_ctx, g.sliding_window) : state.max_ctx;
+    if (slot.is_sliding != local || slot.kv_dim != int(kv_dim) || slot.capacity < min_cap) {
+      throw std::invalid_argument("inkling2 mtp: state KV slot descriptor mismatch");
+    }
+    const size_t need = static_cast<size_t>(slot.capacity) * kv_dim;
+    if (slot.k.size() != need || slot.v.size() != need) {
+      throw std::invalid_argument("inkling2 mtp: state KV buffer size mismatch");
+    }
+  }
+
+  if (w.fuse_weight.size() != static_cast<size_t>(g.layers + 1) * static_cast<size_t>(g.num_taps) ||
+      w.mask_embed.size() != d || w.final_norm.size() != d || w.markov_dflare_norm.size() != d ||
+      w.markov_w1.size() != static_cast<size_t>(g.vocab) * r ||
+      w.rnn_proj_w.size() != static_cast<size_t>(g.RnnProjOutDim()) * static_cast<size_t>(g.RnnProjInDim()) ||
+      w.rnn_proj_b.size() != static_cast<size_t>(g.RnnProjOutDim()) || w.hidden_out_w.size() != d * r ||
+      w.hidden_out_b.size() != d || w.layers.size() != static_cast<size_t>(g.layers)) {
+    throw std::invalid_argument("inkling2 mtp: weight buffer sizes mismatch geometry");
+  }
+  for (int l = 0; l < g.layers; ++l) {
+    const auto& lw = w.layers[static_cast<size_t>(l)];
+    if (lw.input_layernorm.size() != d || lw.dflare_norm.size() != d || lw.post_attention_layernorm.size() != d ||
+        lw.q_norm.size() != static_cast<size_t>(g.head_dim) || lw.k_norm.size() != static_cast<size_t>(g.head_dim) ||
+        lw.k_norm_ctx.size() != static_cast<size_t>(g.head_dim) || lw.q_proj.size() != q_dim * d ||
+        lw.k_proj.size() != kv_dim * d || lw.v_proj.size() != kv_dim * d || lw.o_proj.size() != d * q_dim ||
+        lw.k_proj_ctx.size() != kv_dim * d || lw.v_proj_ctx.size() != kv_dim * d || lw.gate_proj.size() != inter * d ||
+        lw.up_proj.size() != inter * d || lw.down_proj.size() != d * inter) {
+      throw std::invalid_argument("inkling2 mtp: layer weight buffer sizes mismatch geometry");
+    }
+  }
+}
+
 // Warms MTP context KV caches and Markov RNN feature from target taps [n_tokens, num_taps, hidden].
 inline void WarmMtpContext(const Inkling2MtpWeights& w, const float* target_taps, int n_tokens,
                            Inkling2MtpState* state) {
+  if (!state) throw std::invalid_argument("inkling2 mtp: null state pointer");
+  ValidateMtpWeightsAndState(w, *state);
   const auto& g = w.geom;
-  if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp: invalid weights geometry");
-  if (!state || !(state->geom == g)) throw std::invalid_argument("inkling2 mtp: invalid or mismatched state");
   if (n_tokens < 0) throw std::invalid_argument("inkling2 mtp: negative token count");
   if (n_tokens == 0) return;
   if (!target_taps) throw std::invalid_argument("inkling2 mtp: null target_taps pointer");
-  if (state->pos < 0 || state->pos + n_tokens > state->max_ctx) {
+  if (n_tokens > state->max_ctx - state->pos) {
     throw std::out_of_range("inkling2 mtp: WarmMtpContext exceeds state max_ctx");
   }
 
@@ -158,15 +212,14 @@ inline MtpProposal ProposeMtpBlock(
     const Inkling2MtpWeights& w, const Inkling2MtpState& state, int anchor_token_id,
     const std::function<std::vector<float>(int)>& embed_fn,
     const std::function<std::vector<float>(const std::vector<float>&)>& unembed_fn) {
+  ValidateMtpWeightsAndState(w, state);
   const auto& g = w.geom;
-  if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp: invalid weights geometry");
-  if (!(state.geom == g)) throw std::invalid_argument("inkling2 mtp: state geometry mismatch");
   if (anchor_token_id < 0 || anchor_token_id >= g.vocab) {
     throw std::out_of_range("inkling2 mtp: anchor_token_id out of vocab");
   }
   if (!embed_fn || !unembed_fn) throw std::invalid_argument("inkling2 mtp: embed/unembed callbacks required");
-  if (state.pos < 0 || state.pos + g.block_size > g.max_context) {
-    throw std::out_of_range("inkling2 mtp: draft block exceeds max_context");
+  if (g.block_size > state.max_ctx - state.pos) {
+    throw std::out_of_range("inkling2 mtp: draft block exceeds state max_ctx");
   }
 
   const int b = g.block_size;
@@ -323,13 +376,15 @@ inline MtpProposal ProposeMtpBlock(
     }
 
     std::vector<float> logits = unembed_fn(h_eff);
-    if (logits.empty()) throw std::runtime_error("inkling2 mtp: unembed_fn returned empty logits");
+    if (logits.size() != static_cast<size_t>(g.unpadded_vocab)) {
+      throw std::runtime_error("inkling2 mtp: unembed_fn returned wrong vocab size");
+    }
     int best_tok = 0;
     float best_val = -std::numeric_limits<float>::infinity();
-    for (size_t v = 0; v < logits.size(); ++v) {
-      if (logits[v] > best_val) {
-        best_val = logits[v];
-        best_tok = int(v);
+    for (int v = 0; v < g.unpadded_vocab; ++v) {
+      if (logits[static_cast<size_t>(v)] > best_val) {
+        best_val = logits[static_cast<size_t>(v)];
+        best_tok = v;
       }
     }
     prev_tok = best_tok;

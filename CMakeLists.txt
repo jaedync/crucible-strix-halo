@@ -17,6 +17,7 @@ option(QWEN4_MODEL_TARGET "Compile engine TUs with Qwen4-35B-A3B geometry and na
 option(CRUCIBLE_EMBED_RPATH "Embed ROCM_PATH/lib as RUNPATH in linked modular binaries" ON)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
+enable_testing()
 
 # Strip build-host absolute paths from __FILE__ and debug info so release binaries carry no private worktree paths.
 set(CRUCIBLE_PREFIX_MAP_FLAGS
@@ -81,14 +82,18 @@ target_compile_options(qwen4_dflash2_test PRIVATE -O2 -UNDEBUG)
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_pack_reader_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_pack_reader_test COMMAND inkling2_pack_reader_test)
 
 add_executable(inkling2_arena_plan_test tests/inkling2/test_inkling2_arena_plan.cc)
 target_link_libraries(inkling2_arena_plan_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_arena_plan_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_arena_plan_test COMMAND inkling2_arena_plan_test)
 
 add_executable(inkling2_mtp_test tests/inkling2/test_inkling2_mtp.cc)
+target_include_directories(inkling2_mtp_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(inkling2_mtp_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_mtp_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_mtp_test COMMAND inkling2_mtp_test)
 
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)

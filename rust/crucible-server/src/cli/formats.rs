@@ -521,7 +521,10 @@ pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
     }
 
     let (core_start, core_end, num_passes) = match text_cfg.get("loop_config") {
-        None | Some(Value::Null) => (6, 18.min(num_layers), if num_layers >= 18 { 3 } else { 1 }),
+        None | Some(Value::Null) if num_layers == INKLING2_NUM_LAYERS => (6, 18, 3),
+        None | Some(Value::Null) => {
+            return Err(format!("inkling2 requires explicit loop_config when num_hidden_layers ({num_layers}) != 24"));
+        }
         Some(Value::Dict(lc)) => (
             require_inkling2_int(lc, "core_start", 6)?,
             require_inkling2_int(lc, "core_end", 18)?,
@@ -544,11 +547,14 @@ pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
         }
         Some(Value::List(ids)) => {
             for entry in ids {
-                let Some(Value::Int(idx)) = Some(entry) else {
+                let Value::Int(idx) = entry else {
                     return Err("inkling2 local_layer_ids entries must be integers".into());
                 };
                 if *idx < 0 || *idx >= num_layers {
                     return Err(format!("inkling2 local_layer_ids index out of range: {idx}"));
+                }
+                if is_local[*idx as usize] {
+                    return Err(format!("inkling2 duplicate local_layer_ids entry: {idx}"));
                 }
                 is_local[*idx as usize] = true;
             }
@@ -582,8 +588,11 @@ pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
                 let mhd = require_inkling2_int(mc, "head_dim", head_dim)?;
                 let mwin = require_inkling2_int(mc, "sliding_window_size", sliding_window)?;
                 let mbs = require_inkling2_int(mc, "block_size", INKLING2_MTP_BLOCK_SIZE)?;
-                if ml <= 0 || mkv <= 0 || mhd <= 0 || mwin <= 0 || mbs < 2 {
-                    return Err("inkling2 mtp_config dimensions must be positive (block_size >= 2)".into());
+                if !(1..=8).contains(&ml) || mkv <= 0 || mhd <= 0 || mwin <= 0 || !(2..=64).contains(&mbs) {
+                    return Err(
+                        "inkling2 mtp_config requires num_hidden_layers in 1..=8, positive dims, and block_size in 2..=64"
+                            .into(),
+                    );
                 }
                 let m_local = match mc.get("local_layer_ids") {
                     None | Some(Value::Null) => (ml - 1).max(0),
@@ -595,6 +604,9 @@ pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
                             };
                             if *idx < 0 || *idx >= ml {
                                 return Err(format!("inkling2 mtp_config local_layer_ids out of range: {idx}"));
+                            }
+                            if seen[*idx as usize] {
+                                return Err(format!("inkling2 mtp_config duplicate local_layer_ids entry: {idx}"));
                             }
                             seen[*idx as usize] = true;
                         }
