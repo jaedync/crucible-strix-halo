@@ -61,6 +61,7 @@ struct OpenRequest {
   double top_p = 1, min_p = 0;
   uint64_t seed = 0;
   double presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1;
+  int penalty_prompt = -1;
 };
 
 struct Event {

@@ -1,5 +1,6 @@
 //! Phase 3A integration tests for Inkling 2 Mini (`inkling2_loop`) discovery, plugin resolution,
 //! 96 GiB / 128 GiB UMA 1M memory fit, and zero-config CLI startup in `crucible-server`.
+use crucible_chat::{Dict, Value};
 use crucible_server::cli::formats::{
     self, Inkling2Config, INKLING2_ENGINE_NAME, INKLING2_MAX_POSITION_EMBEDDINGS, INKLING2_MODEL_NAME,
 };
@@ -7,15 +8,20 @@ use crucible_server::cli::hf_hub::HfOptions;
 use crucible_server::cli::memory_fit;
 use crucible_server::cli::mtp_fetch::MtpFetchOptions;
 use crucible_server::cli::native::NativeStartup;
-use crucible_server::cli::plugin_link;
+use crucible_server::cli::plugin_link::{self, PluginServeLineLink};
 use crucible_server::cli::run;
 use crucible_server::cli::startup::Flow;
 use crucible_server::cli::uma_fit::{self, CheckpointFootprint, HostMemory, MemoryClass};
 use crucible_server::cli::zero_config;
-use crucible_server::sched::backend::EngineConfig;
-use crucible_server::sched::batch_backend::ReadyCheck;
+use crucible_server::request::Request;
+use crucible_server::sched::backend::{os_environ, EngineConfig, Shared};
+use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend, ReadyCheck};
+use crucible_server::sched::lines::CaptureSink;
+use crucible_server::traits::Backend;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const KIB_PER_GIB: u64 = 1024 * 1024;
 const GIB: u64 = 1 << 30;
@@ -283,6 +289,46 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let err_r2m1 = zero_config::prepare_serve_with(&argv_r2m1_bypass, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(err_r2m1.contains("UMA memory fit refused"), "expected R2-M1 UMA refusal, got: {err_r2m1}");
 
+    // R2-M1 companion checks: when --short-ctx is explicit without --ctx on host_96_busy (rec.ctx = 131072 < 262144),
+    // cli::run defaults --ctx to 262144. Thus --short-ctx 163840 (> 131072) must fit and pass, and --short-ctx 196608
+    // must be priced against 262144 (UMA refusal), NOT falsely rejected as "must be in 1..=131072".
+    let argv_r2m1_fits: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "2",
+        "--short-streams",
+        "1",
+        "--short-ctx",
+        "163840",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &host_96_busy, &hf, &mtp);
+    assert!(
+        r2m1_fit.is_ok(),
+        "expected --short-ctx 163840 (> rec.ctx=131072) without --ctx to fit at CTX_DEFAULT=262144, got: {r2m1_fit:?}"
+    );
+    let argv_r2m1_196k: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "2",
+        "--short-streams",
+        "1",
+        "--short-ctx",
+        "196608",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let r2m1_196k_err = zero_config::prepare_serve_with(&argv_r2m1_196k, None, &host_96_busy, &hf, &mtp).unwrap_err();
+    assert!(
+        r2m1_196k_err.contains("1 full x 262144 ctx + 1 short x 196608 ctx"),
+        "expected --short-ctx 196608 priced against 262144 (not falsely rejected against 131072), got: {r2m1_196k_err}"
+    );
+
     // 4 x 1M is refused on 128 GB UMA unless --no-auto-fit is passed.
     let argv_4x1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "4", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
@@ -308,9 +354,9 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
 #[test]
 fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
     // H2 regression: verifies exact batch-v1 ready JSON emitted by Inkling2HostServe passes ReadyCheck::validate.
-    let ready_json = r#"{"event":"ready","protocol":"batch-v1","family":"inkling2","vocab":40,"context":32,"eos":2,"layers":8,"streams":2,"prefill_rows":128,"slot_contexts":[32,32],"ping":true,"cache_tail":false,"line_bytes":16777216}"#;
+    let ready_json = r#"{"event":"ready","protocol":"batch-v1","family":"inkling2","vocab":40,"context":32,"eos":2,"layers":8,"streams":2,"prefill_rows":128,"slot_contexts":[32,32],"ping":true,"cache_tail":false,"line_bytes":16777216,"model":{"arch":"inkling2_loop","vocab":40,"eos":2,"layers":8,"hidden":32}}"#;
     let ready = crucible_chat::pyjson::loads(ready_json).unwrap();
-    let mut cfg = EngineConfig { context: 32, ..EngineConfig::default() };
+    let mut cfg = EngineConfig { context: 32, stop_ids: vec![2], ..EngineConfig::default() };
     let mut check = ReadyCheck {
         streams: 2,
         requested_prefill: Some(128),
@@ -329,4 +375,277 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
     assert_eq!(check.prefill_rows, Some(128));
     assert!(cfg.ping_op);
     assert_eq!(cfg.engine_line_bytes, Some(16_777_216));
+}
+
+fn find_inkling2_host_so() -> PathBuf {
+    if let Ok(explicit) = std::env::var("CRUCIBLE_INKLING2_HOST_SO") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let build_dir = exe
+        .ancestors()
+        .find_map(|p| {
+            if p.file_name().and_then(|n| n.to_str()) == Some("build") && p.is_dir() {
+                Some(p.to_path_buf())
+            } else if p.join("build").is_dir() {
+                Some(p.join("build"))
+            } else {
+                None
+            }
+        })
+        .expect("locate target build dir");
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&build_dir).expect("read target build dir").flatten() {
+        let p = entry.path();
+        if p.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with("crucible-ffi") {
+            let direct = p.join("out/libcrucible_inkling2_host.so");
+            if direct.is_file() {
+                found.push(direct);
+            }
+            if let Ok(sub) = fs::read_dir(&p) {
+                for s in sub.flatten() {
+                    let nested = s.path().join("out/libcrucible_inkling2_host.so");
+                    if nested.is_file() {
+                        found.push(nested);
+                    }
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+        .unwrap_or_else(|| panic!("libcrucible_inkling2_host.so not found under {}", build_dir.display()))
+}
+
+fn write_synthetic_tiny_dense_ckpt(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let cfg = r#"{
+      "model_type": "inkling2_loop",
+      "eos_token_id": 2,
+      "text_config": {
+        "model_type": "inkling2_loop_text",
+        "hidden_size": 32,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "intermediate_size": 16,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "vocab_size": 48,
+        "unpadded_vocab_size": 40,
+        "model_max_length": 64,
+        "sliding_window_size": 6,
+        "sconv_kernel_size": 4,
+        "local_layer_ids": [0, 1, 2, 4, 5, 6],
+        "loop_config": {"core_start": 2, "core_end": 6, "num_passes": 3, "gate_rank": 8}
+      }
+    }"#;
+    fs::write(dir.join("config.json"), cfg).unwrap();
+
+    // Deterministic synthetic BF16/F32 tensors matching kInkling2Tiny (hidden=32, layers=8).
+    let mut seed: u32 = 20261208;
+    let mut next_f = || -> f32 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let u = ((seed >> 8) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 0.2
+    };
+    let mut tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut add_tensor = |dtype: &'static str, name: String, shape: Vec<usize>, const_val: Option<f32>| {
+        let n: usize = shape.iter().product();
+        let elem = if dtype == "BF16" { 2 } else { 4 };
+        let mut bytes = Vec::with_capacity(n * elem);
+        for _ in 0..n {
+            let f = const_val.unwrap_or_else(&mut next_f);
+            if dtype == "BF16" {
+                let bits = (f.to_bits() >> 16) as u16;
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        tensors.insert(name, (dtype, shape, bytes));
+    };
+
+    let d = 32usize;
+    let qd = 32usize;
+    let kvd = 16usize;
+    let rd = 16usize;
+    let sck = 4usize;
+    let e = 4usize;
+    let inter = 16usize;
+    let r = 8usize;
+
+    add_tensor("BF16", "model.llm.embed.weight".into(), vec![48, d], None);
+    add_tensor("BF16", "model.llm.embed_norm.weight".into(), vec![d], Some(1.0));
+    add_tensor("BF16", "model.llm.norm.weight".into(), vec![d], Some(1.0));
+    add_tensor("BF16", "model.llm.unembed.weight".into(), vec![40, d], None);
+    add_tensor("BF16", "model.llm.attn_res.output_query".into(), vec![d], Some(0.05));
+    add_tensor("BF16", "model.llm.middle_cycle_cross_pass_queries".into(), vec![8, d], Some(0.05));
+    add_tensor("BF16", "model.llm.middle_cycle_cross_pass_kv_queries".into(), vec![8, d], Some(0.05));
+
+    for l in 0..8usize {
+        let p = format!("model.llm.layers.{l}.");
+        let is_full = l % 2 == 1;
+        let is_loop = (2..6).contains(&l);
+        let rel_ext = if is_full { 8 } else { 6 };
+        add_tensor("BF16", format!("model.llm.attn_res.mlp_queries.{l}"), vec![d], Some(0.05));
+        if l > 0 {
+            let qn = format!("model.llm.attn_res.attn_queries.{}", l - 1);
+            if is_full {
+                add_tensor("BF16", qn, vec![3, d], Some(0.05));
+            } else {
+                add_tensor("BF16", qn, vec![d], Some(0.05));
+            }
+        }
+        add_tensor("BF16", format!("{p}attn.wq_du.weight"), vec![qd, d], None);
+        add_tensor("BF16", format!("{p}attn.wk_dv.weight"), vec![kvd, d], None);
+        add_tensor("BF16", format!("{p}attn.wv_dv.weight"), vec![kvd, d], None);
+        add_tensor("BF16", format!("{p}attn.wo_ud.weight"), vec![d, qd], None);
+        add_tensor("BF16", format!("{p}attn.gate_attn.weight"), vec![qd, d], None);
+        add_tensor("BF16", format!("{p}attn.wr_du.weight"), vec![rd, d], None);
+        add_tensor("BF16", format!("{p}attn.attn_sink_proj.weight"), vec![4, d], None);
+        add_tensor("BF16", format!("{p}attn.q_l2_clip.scale"), vec![4, 8], Some(1.0));
+        add_tensor("BF16", format!("{p}attn.rel_l2_clip.scale"), vec![4, 4], Some(1.0));
+        add_tensor("BF16", format!("{p}attn.rel_logits_proj.proj"), vec![4, rel_ext], None);
+        if is_full {
+            add_tensor("BF16", format!("{p}attn.k_sconv.static_w"), vec![sck, kvd], Some(0.1));
+            add_tensor("BF16", format!("{p}attn.k_sconv.weight_proj"), vec![2 * sck, d], Some(0.0));
+            add_tensor("BF16", format!("{p}attn.v_sconv.static_w"), vec![sck, kvd], Some(0.1));
+            add_tensor("BF16", format!("{p}attn.v_sconv.weight_proj"), vec![2 * sck, d], Some(0.0));
+            add_tensor("BF16", format!("{p}q_input_norm.weight"), vec![d], Some(1.0));
+            add_tensor("BF16", format!("{p}k_input_norm.weight"), vec![d], Some(1.0));
+            add_tensor("BF16", format!("{p}v_input_norm.weight"), vec![d], Some(1.0));
+        } else {
+            add_tensor("BF16", format!("{p}attn.k_sconv.weight"), vec![kvd, 1, sck], Some(0.1));
+            add_tensor("BF16", format!("{p}attn.v_sconv.weight"), vec![kvd, 1, sck], Some(0.1));
+            add_tensor("BF16", format!("{p}attn_norm.weight"), vec![d], Some(1.0));
+        }
+        add_tensor("BF16", format!("{p}attn_sconv.weight"), vec![d, 1, sck], Some(0.1));
+        add_tensor("BF16", format!("{p}mlp_norm.weight"), vec![d], Some(1.0));
+        add_tensor("BF16", format!("{p}mlp_sconv.weight"), vec![d, 1, sck], Some(0.1));
+        add_tensor("BF16", format!("{p}mlp.gate.weight"), vec![e, d], None);
+        add_tensor("BF16", format!("{p}mlp.gate.bias"), vec![e], Some(0.0));
+        add_tensor("BF16", format!("{p}mlp.experts.w13_weight"), vec![e, 2 * inter, d], None);
+        add_tensor("BF16", format!("{p}mlp.experts.w2_weight"), vec![e, d, inter], None);
+        if is_loop {
+            for c in ["attn", "k", "v", "mlp"] {
+                add_tensor("BF16", format!("{p}controllers.{c}.down_weight"), vec![r, 2 * d], Some(0.0));
+                add_tensor("BF16", format!("{p}controllers.{c}.gain_weight"), vec![d, r], Some(0.0));
+                add_tensor("BF16", format!("{p}controllers.{c}.forget_weight"), vec![d, r], Some(0.0));
+            }
+        }
+    }
+
+    let mut hdr = String::from("{");
+    let mut wmap = String::from("{\"weight_map\":{");
+    let mut off = 0usize;
+    for (idx, (name, (dtype, shape, bytes))) in tensors.iter().enumerate() {
+        if idx > 0 {
+            hdr.push(',');
+            wmap.push(',');
+        }
+        let end = off + bytes.len();
+        let shape_s: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+        hdr.push_str(&format!(
+            "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+            shape_s.join(",")
+        ));
+        wmap.push_str(&format!("\"{name}\":\"model.safetensors\""));
+        off = end;
+    }
+    hdr.push('}');
+    wmap.push_str("}}");
+
+    let mut sf = Vec::with_capacity(8 + hdr.len() + off);
+    sf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    sf.extend_from_slice(hdr.as_bytes());
+    for (_, (_, _, bytes)) in &tensors {
+        sf.extend_from_slice(bytes);
+    }
+    fs::write(dir.join("model.safetensors"), sf).unwrap();
+    fs::write(dir.join("model.safetensors.index.json"), wmap).unwrap();
+}
+
+#[test]
+fn live_batched_engine_backend_streams_tokens_through_inkling2_host_plugin() {
+    let dir = scratch("live-stream");
+    write_synthetic_tiny_dense_ckpt(&dir);
+    let so = find_inkling2_host_so();
+
+    let mut opts = BatchOptions {
+        executable: so.to_string_lossy().into_owned(),
+        checkpoint: dir.to_string_lossy().into_owned(),
+        context: 32,
+        streams: 2,
+        short_streams: 1,
+        short_ctx: 16,
+        prefill: Some(16),
+        sink: Some(Arc::new(CaptureSink::default())),
+        environ: Some(os_environ()),
+        ..BatchOptions::default()
+    };
+    opts.lookup = 0;
+
+    let so_start = so.clone();
+    let backend = BatchedEngineBackend::start_with_link(opts, move |argv, _env, shared: Arc<Shared>| {
+        Ok(PluginServeLineLink::start(&so_start, Some("inkling2"), argv, shared)?)
+    })
+    .expect("start BatchedEngineBackend over libcrucible_inkling2_host.so");
+
+    // Submit two concurrent requests: a short-slot greedy turn (need=6 <= 16) and a full-slot sampled turn (need=20 > 16).
+    let mut req_greedy = Request::new("completions", "inkling2", 4, 0);
+    req_greedy.temperature = 0.0;
+    let mut req_sampled = Request::new("completions", "inkling2", 4, 0);
+    req_sampled.temperature = 0.9;
+    req_sampled.top_k = 8;
+    req_sampled.top_p = 0.9;
+    req_sampled.min_p = 0.05;
+    req_sampled.seed = 2026;
+    req_sampled.repetition_penalty = 1.2;
+    let short_prompt = [3i64, 5, 7];
+    let long_prompt: Vec<i64> = (0..17).map(|i| (i % 30) + 3).collect();
+
+    let job_a = backend.submit(&short_prompt, &req_greedy, &Dict::new()).expect("submit greedy");
+    let job_b = backend.submit(&long_prompt, &req_sampled, &Dict::new()).expect("submit sampled");
+
+    let val_i64 = |v: Option<&Value>| -> Option<i64> {
+        match v {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        }
+    };
+    let collect = |job: &crucible_server::traits::JobRef| -> (Vec<i64>, Value) {
+        let mut toks = Vec::new();
+        loop {
+            let ev = job.next_event(15.0).expect("stream next_event").expect("stream event");
+            match ev.get("event").and_then(Value::as_str) {
+                Some("token") => toks.push(val_i64(ev.get("id")).expect("token id")),
+                Some("done") => return (toks, ev),
+                other => panic!("unexpected stream event {other:?}: {ev:?}"),
+            }
+        }
+    };
+
+    let (toks_a, done_a) = collect(&job_a);
+    let (toks_b, done_b) = collect(&job_b);
+
+    assert!(!toks_a.is_empty() && toks_a.len() <= 4, "toks_a={toks_a:?}");
+    assert!(!toks_b.is_empty() && toks_b.len() <= 4, "toks_b={toks_b:?}");
+    assert_eq!(val_i64(done_a.get("slot_context")), Some(16));
+    assert_eq!(val_i64(done_b.get("slot_context")), Some(32));
+    assert_eq!(val_i64(done_a.get("prompt_tokens")), Some(3));
+    assert_eq!(val_i64(done_b.get("prompt_tokens")), Some(17));
+
+    // Re-run sampled request with identical seed and verify bit-exact deterministic token match.
+    let job_b2 = backend.submit(&long_prompt, &req_sampled, &Dict::new()).expect("submit sampled repeat");
+    let (toks_b2, _) = collect(&job_b2);
+    assert_eq!(toks_b, toks_b2, "keyed sampling must be deterministic across repeated runs");
+
+    backend.close().expect("close Inkling 2 backend");
+    let _ = fs::remove_dir_all(&dir);
 }
