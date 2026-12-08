@@ -234,22 +234,16 @@ inline std::vector<Candidate> TopCandidates(std::span<const float> logits, std::
   return heap;
 }
 
-// Filter order: temperature, top-k, top-p, min-p, then final normalization.
-// top-p keeps the crossing token. Ties use the lower global token ID.
-inline Distribution FromLogits(std::span<const float> logits, const Options& options,
-                               std::span<const int> mapping = {}) {
-  if (logits.empty() || (!mapping.empty() && mapping.size() != logits.size()))
-    throw std::invalid_argument("empty logits or mismatched token mapping");
-  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
-    throw std::invalid_argument(error);
-  const bool fast_top_k = options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size();
-  std::vector<Candidate> candidates = fast_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
-                                                 : AllCandidates(logits, mapping);
+// Builds the filtered sampling distribution from finite candidates. Precondition: caller validated
+// options.Error(...) (for example via FromLogits or MaskedKeyedDraw). When pre_sorted_top_k is true, candidates
+// must already hold the exact top-k finite entries sorted by Higher.
+inline Distribution FromCandidates(std::vector<Candidate> candidates, const Options& options,
+                                   bool pre_sorted_top_k = false) {
   if (candidates.empty()) throw std::invalid_argument("model logits have no finite value");
-  const Candidate best = fast_top_k ? candidates.front()
-                                    : *std::min_element(candidates.begin(), candidates.end(), Higher);
+  const Candidate best = pre_sorted_top_k ? candidates.front()
+                                          : *std::min_element(candidates.begin(), candidates.end(), Higher);
   if (options.temperature == 0) return Distribution::Point(best.token);
-  if (options.top_k > 0 && size_t(options.top_k) < candidates.size()) {
+  if (!pre_sorted_top_k && options.top_k > 0 && size_t(options.top_k) < candidates.size()) {
     std::nth_element(candidates.begin(), candidates.begin() + options.top_k, candidates.end(), Higher);
     candidates.resize(options.top_k);
   }
@@ -270,6 +264,20 @@ inline Distribution FromLogits(std::span<const float> logits, const Options& opt
   ids.reserve(kept.size()); weights.reserve(kept.size());
   for (const Candidate& item : kept) { ids.push_back(item.token); weights.push_back(item.value); }
   return Distribution(std::move(ids), std::move(weights));
+}
+
+// Filter order: temperature, top-k, top-p, min-p, then final normalization.
+// top-p keeps the crossing token. Ties use the lower global token ID.
+inline Distribution FromLogits(std::span<const float> logits, const Options& options,
+                               std::span<const int> mapping = {}) {
+  if (logits.empty() || (!mapping.empty() && mapping.size() != logits.size()))
+    throw std::invalid_argument("empty logits or mismatched token mapping");
+  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
+    throw std::invalid_argument(error);
+  const bool fast_top_k = options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size();
+  std::vector<Candidate> candidates = fast_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
+                                                 : AllCandidates(logits, mapping);
+  return FromCandidates(std::move(candidates), options, fast_top_k);
 }
 
 inline Distribution Residual(const Distribution& p, const Distribution& q) {
