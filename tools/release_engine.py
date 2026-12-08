@@ -346,16 +346,28 @@ def cmd_release(args):
     check_build_info(args.binary, args.build_info or _info_path(args.binary), args.commit)
     data = needs(args.binary, args.rocm_path, args.libdir, args.allow_incomplete)
     qwen4_bin = getattr(args, "qwen4_binary", None)
-    if qwen4_bin is not None:
-        q4_data = needs(qwen4_bin, args.rocm_path, args.libdir, args.allow_incomplete)
+    server_bin = getattr(args, "server_binary", None)
+    fn_plugin = getattr(args, "flashnext_plugin", None)
+    q4_plugin = getattr(args, "qwen4_plugin", None)
+    extra_bins = [
+        (qwen4_bin, f"crucible-qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.gz", "qwen4_binary_sha256"),
+        (server_bin, f"crucible-{args.tag}-linux-x86_64.gz", "server_binary_sha256"),
+        (fn_plugin, f"libcrucible_flashnext-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "flashnext_plugin_sha256"),
+        (q4_plugin, f"libcrucible_qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "qwen4_plugin_sha256"),
+    ]
+    for extra_path, _, _ in extra_bins:
+        if extra_path is None:
+            continue
+        extra_data = needs(extra_path, args.rocm_path, args.libdir, args.allow_incomplete)
         for key in ("external", "rocm_external"):
-            for lib, parents in q4_data[key].items():
+            for lib, parents in extra_data[key].items():
                 data[key][lib] = sorted(set(data[key].get(lib, [])) | set(parents))
         for key in ("glibc_min", "glibcxx_min"):
-            vals = [v for v in (data[key], q4_data[key]) if v]
+            vals = [v for v in (data[key], extra_data[key]) if v]
             data[key] = max(vals, key=_vkey) if vals else ""
+    for lib in data["external"]:
+        data["rocm_external"].pop(lib, None)
     stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64"
-    qwen4_stem = f"crucible-qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64"
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".release-", dir=out.parent))
     try:
@@ -365,12 +377,14 @@ def cmd_release(args):
         lines = ["format %d" % FORMAT, f"tag {args.tag}", f"commit {args.commit}", f"arch {ARCH}", f"rocm {ROCM_SERIES}",
                  f"binary_sha256 {_sha256(args.binary)}", f"glibc_min {data['glibc_min']}", f"glibcxx_min {data['glibcxx_min']}"]
         asset_names = [gz.name, f"{stem}.needs"]
-        if qwen4_bin is not None:
-            q4_gz = work / f"{qwen4_stem}.gz"
-            with open(qwen4_bin, "rb") as src, open(q4_gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
+        for extra_path, gz_name, man_key in extra_bins:
+            if extra_path is None:
+                continue
+            extra_gz = work / gz_name
+            with open(extra_path, "rb") as src, open(extra_gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
-            lines.append(f"qwen4_binary_sha256 {_sha256(qwen4_bin)}")
-            asset_names.append(q4_gz.name)
+            lines.append(f"{man_key} {_sha256(extra_path)}")
+            asset_names.append(extra_gz.name)
         lines += [f"need {n}" for n in sorted(data["external"])]
         lines += [f"rocm_external {n}" for n in sorted(data["rocm_external"])]
         (work / f"{stem}.needs").write_text("\n".join(lines) + "\n")
@@ -387,7 +401,7 @@ def cmd_release(args):
     print(f"Libraries the engine needs besides ROCm and the base system: {', '.join(data['external']) or 'none'}")
     print(f"Libraries that ROCm of this build host needs (information only): {', '.join(data['rocm_external']) or 'none'}")
     print(f"Lowest glibc {data['glibc_min']}, lowest GLIBCXX {data['glibcxx_min']}")
-    print("Next: upload the three files to the release of the tag. Users can pin this hash with CRUCIBLE_SUMS_SHA256:")
+    print(f"Next: upload the {len(asset_names) + 1} files to the release of the tag. Users can pin this hash with CRUCIBLE_SUMS_SHA256:")
     print(f"  sha256sum {out}/SHA256SUMS")
     return 0
 
@@ -414,6 +428,9 @@ def parser():
     r.add_argument("--install-sh", type=Path, default=ROOT / "install.sh")
     r.add_argument("--build-info", type=Path, help="default: ENGINE.build-info")
     r.add_argument("--qwen4-binary", type=Path, help="optional Qwen4 engine binary to ship alongside crucible")
+    r.add_argument("--server-binary", type=Path, help="optional unified zero-Python Rust crucible binary (build/crucible)")
+    r.add_argument("--flashnext-plugin", type=Path, help="optional libcrucible_flashnext.so plugin")
+    r.add_argument("--qwen4-plugin", type=Path, help="optional libcrucible_qwen4.so plugin")
     st = sub.add_parser("stamp", help="write the build-info of an engine build (the Makefile calls this)")
     st.add_argument("phase", choices=("begin", "end"))
     st.add_argument("--binary", required=True, type=Path)

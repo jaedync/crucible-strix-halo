@@ -246,7 +246,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.42.13 or newer
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.43.0 or newer
 ```
 
 ## Step 5: download the 4.05 pack
@@ -467,7 +467,7 @@ KL divergence in our test. Decode speed changed between -1.3% (4 sessions) and +
 | Problem | What to do |
 |---|---|
 | `hipcc: not found` or no `gfx1151` in `rocminfo` | Step 1 is not complete. Check that `/opt/rocm/bin` exists, and that `groups` shows `render` and `video` (log in again after `usermod`). |
-| `make` stops with `argument facts drift` | Run `make SPLIT=0`. |
+| `make` stops with `argument facts drift` | Run `make SPLIT=0 && make crucible`. |
 | The server stops at start with an out-of-memory message | Do the check of step 2. Close other programs that use memory. Try `--streams 2` or `--ctx 131072`. |
 | The download stops | Run the same `hf download` command again. |
 | `Address already in use` | Another server uses port 8790. Stop it, or add `--port 8791`. |

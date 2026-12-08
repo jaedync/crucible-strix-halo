@@ -20,7 +20,7 @@ Without `./crucible`, make a file by hand and start the server with `--api-key-f
 ```sh
 mkdir -p -m 700 ~/.config/crucible
 ( umask 077; python3 -c 'import secrets; print("crucible-" + secrets.token_urlsafe(32))' > ~/.config/crucible/api-key )
-python -m server "$CKPT" --engine build/engine/crucible --api-key-file ~/.config/crucible/api-key
+build/crucible serve "$CKPT" --engine build/engine/crucible --api-key-file ~/.config/crucible/api-key
 ```
 
 The path must be absolute. The server stops with exit code 78 if the file is a link, is not yours, can be read by other
@@ -89,7 +89,7 @@ list, and restart the server:
 
 Give `--allowed-host` more than once for more names. A name can have a port (`ai.example.org:8443`). The names that you
 give replace the names of an earlier `setup`, so give all of them each time. The list does not hold the name
-of a server that you start by hand with `python -m server`. That server accepts any `Host` name until you give
+of a server that you start by hand with `build/crucible serve`. That server accepts any `Host` name until you give
 `--allowed-host` or set `CRUCIBLE_ALLOWED_HOSTS`.
 
 As an alternative, set the `Host` header in the proxy to `127.0.0.1:8790` (`proxy_set_header Host 127.0.0.1:8790;` in

@@ -22,13 +22,14 @@ It has two parts:
 
 The request path, from HTTP to the kernels and back:
 
-1. A client sends a chat request to `server/` on `127.0.0.1`.
+1. A client sends a chat request to `build/crucible serve` (`rust/crucible-server`) on `127.0.0.1`.
    A reverse proxy in front of the server is optional. The server itself has no authentication.
-2. `server/api.py` checks the request. `template.py` renders the chat template.
-   `tokenization.py`, `tool_requests.py` and `vision.py` make the prompt IDs.
-3. A backend puts the request in a queue: `BatchedEngineBackend` (the default, `--streams N`)
-   or `EngineBackend` (`--serial`).
-4. The backend writes JSON lines to the engine process `crucible serve CKPT`.
+2. `rust/crucible-server/src/` (`api.rs`, `messages_api.rs`, `responses_api.rs`) checks the request. `rust/crucible-chat` renders the chat template,
+   tokenizes the prompt, and prepares tool requests. `rust/crucible-server/src/vision/` encodes image inputs.
+3. The Rust scheduler (`rust/crucible-server/src/sched/`) queues the request on the batched backend (the default,
+   `--streams N`) or serial backend (`--serial`).
+4. The backend writes JSON lines into the in-process engine plugin (`libcrucible_qwen4.so` or `libcrucible_flashnext.so`
+   via `crucible_plugin_v1`) or an explicit `--engine` subprocess (`crucible serve CKPT`).
 5. `main` (`engine/cli/gen_cli.h`) starts `BatchedServe` or `Serve` (`engine/serve/`).
 6. The serve loop calls the runtime: prefill, decode, MTP drafts, verification and sampling.
 7. The runtime calls the layer operators and the EXL3 linear operation. They start the HIP kernels.
@@ -66,11 +67,11 @@ kernels (layers/kernels, exl3/kernels): include only kernel headers,
 gfx1151 and the leaves. Never host engine code.
 ```
 
-The Python side is outside the ranks:
+The Rust server and Python tooling are outside the engine ranks:
 
 ```text
-client -> server/ (api, template, tokenization, tool_*, backend, batch_backend)
-       -> JSON lines -> engine binary (serve) -> the ranked modules above
+client -> rust/crucible-server (api, crucible-chat, vision, sched)
+       -> crucible_plugin_v1 / JSON lines -> engine plugin or binary (serve) -> the ranked modules above
 tools/ (gates, layout rules, measurement tools)
 ```
 
@@ -151,7 +152,7 @@ batch contracts and state caches.
 
 ### serve (rank 5)
 
-The JSON-line protocol between the Python server and the engine process.
+The JSON-line protocol between the Rust server (`crucible serve`) and the engine (`crucible_plugin_v1` in-process or `--engine` subprocess).
 `BatchedServe` (`batched_serve.h`) is the default. `Serve` (`serve.h`) is the serial stack.
 All request checks run before a state reset or device work. Stdout carries protocol messages only.
 
@@ -169,9 +170,9 @@ A CLI mode adds no forward path. It calls the runtime.
 
 Bench-only kernel variants in `bench/kernels/`. Engine code never includes them.
 
-### server (Python)
+### crucible-server (Rust)
 
-The local HTTP API, the chat template, tokenization and the tool-call checks.
+The zero-Python local HTTP API (`rust/crucible-server`), chat templates and tokenization (`rust/crucible-chat`), and engine FFI/plugin loader (`rust/crucible-ffi`).
 The server binds to `127.0.0.1` by default (`--host` selects another address and prints a warning). It passes only the allowed switches to the engine
 (`ENGINE_KEEP_SWITCHES` in `rust/crucible-server/src/sched/backend.rs`). See the [server guide](SERVER.md).
 
@@ -179,10 +180,10 @@ The server binds to `127.0.0.1` by default (`--host` selects another address and
 
 Both stacks use the same HTTP frontend, the same template and the same JSON-line protocol.
 
-| Stack | Select | Python | Engine | State |
+| Stack | Select | Rust server | Engine | State |
 |---|---|---|---|---|
-| Batched (default) | no flag, or `--streams N` (1 to 8) | `BatchedEngineBackend`, `batch_scheduler.py` | `BatchedServe` | Up to N sessions in one engine |
-| Serial | `--serial` | `EngineBackend` | `Serve` | One request at a time |
+| Batched (default) | no flag, or `--streams N` (1 to 8) | `rust/crucible-server/src/sched/` | `BatchedServe` | Up to N sessions in one engine |
+| Serial | `--serial` | `rust/crucible-server/src/sched/backend.rs` | `Serve` | One request at a time |
 
 In the batched stack:
 
@@ -270,7 +271,7 @@ tools. They do not replace the GPU gates.
 - A name that is not in the registry stops the build.
 - Each row gives the name, the kind, the default, the module and a note.
 - `tests/test_switch_registry.py` and `tests/test_switch_lists.py` compare the registry with the engine
-  reads and with the lists in `tools/gates.py`, `tools/batch_gate_report.py` and `server/backend.py`.
+  reads and with the lists in `tools/gates.py`, `tools/batch_gate_report.py` and `rust/crucible-server/src/sched/backend.rs`.
 - `SWITCH_CEILING` in `tests/test_switch_ratchet.py` is the number of switch names. It can only go down.
   A new switch needs the removal of an old one.
 

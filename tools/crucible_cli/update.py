@@ -99,6 +99,14 @@ def qwen4_asset_stem(tag, series=ROCM_SERIES):
     return f"crucible-qwen4-{tag}-{ARCH}-rocm{series}-linux-x86_64"
 
 
+def server_asset_name(tag):
+    return f"crucible-{tag}-linux-x86_64.gz"
+
+
+def plugin_asset_name(family, tag, series=ROCM_SERIES):
+    return f"libcrucible_{family}-{tag}-{ARCH}-rocm{series}-linux-x86_64.so.gz"
+
+
 def sums_has(text, name):
     for line in text.splitlines():
         parts = line.split()
@@ -473,18 +481,27 @@ class Update:
             stem = asset_stem(tag, series)
             gz, needs = f"{stem}.gz", f"{stem}.needs"
             qwen4_gz = f"{qwen4_asset_stem(tag, series)}.gz"
-            has_qwen4 = sums_has(sums_text, qwen4_gz)
+            server_gz = server_asset_name(tag)
+            fn_plugin_gz = plugin_asset_name("flashnext", tag, series)
+            q4_plugin_gz = plugin_asset_name("qwen4", tag, series)
+            optional_specs = (
+                ("qwen4", qwen4_gz, "qwen4_binary_sha256", "engine-qwen4", "qwen4 engine"),
+                ("server", server_gz, "server_binary_sha256", "crucible-server", "unified crucible binary"),
+                ("flashnext_plugin", fn_plugin_gz, "flashnext_plugin_sha256", "libcrucible_flashnext.so", "flashnext plugin"),
+                ("qwen4_plugin", q4_plugin_gz, "qwen4_plugin_sha256", "libcrucible_qwen4.so", "qwen4 plugin"),
+            )
+            present_optional = [spec for spec in optional_specs if sums_has(sums_text, spec[1])]
             fetch(f"{base}/{needs}", dl / needs, MAX_SMALL_BYTES, self.box)
             fetch(f"{base}/{gz}", dl / gz, MAX_DOWNLOAD_BYTES, self.box)
-            if has_qwen4:
-                fetch(f"{base}/{qwen4_gz}", dl / qwen4_gz, MAX_DOWNLOAD_BYTES, self.box)
+            for _, opt_gz, _, _, _ in present_optional:
+                fetch(f"{base}/{opt_gz}", dl / opt_gz, MAX_DOWNLOAD_BYTES, self.box)
         except CheckFailed as exc:
             raise CheckFailed(f"{exc} To build the engine from source instead, run: ./crucible update --source-build") from None
         sums = dl / "SHA256SUMS"
         if self.sums_pin and sha256_file(sums) != self.sums_pin:
             raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
         text = sums.read_text(errors="replace")
-        check_names = (gz, needs, qwen4_gz) if has_qwen4 else (gz, needs)
+        check_names = (gz, needs, *(spec[1] for spec in present_optional))
         for name in check_names:
             want, have = sums_hash(text, name), sha256_file(dl / name)
             if want != have:
@@ -494,15 +511,21 @@ class Update:
         manifest = self.read_manifest(dl / needs, tag, series)
         if manifest["commit"] != pinned:
             raise CheckFailed(f"The commit in the release manifest ({manifest['commit']}) is not the commit of tag {tag} ({pinned}).")
+        present_keys = {spec[0] for spec in present_optional}
+        for key, opt_gz, man_key, _, _ in optional_specs:
+            if man_key in manifest and key not in present_keys:
+                raise CheckFailed(f"The release manifest declares {man_key} but SHA256SUMS omits {opt_gz}.")
+            if key in ("server", "flashnext_plugin", "qwen4_plugin") and key in present_keys and man_key not in manifest:
+                raise CheckFailed(f"SHA256SUMS lists {opt_gz} but the release manifest omits {man_key}.")
         engine = self.unpack(dl / gz, dl / "engine", manifest["binary_sha256"])
         say("  engine sha256 ok after unpacking")
         result = {"path": engine, "manifest": manifest, "asset": gz, "series": series}
-        if has_qwen4:
-            qwen4_want = manifest.get("qwen4_binary_sha256")
-            qwen4_engine = self.unpack(dl / qwen4_gz, dl / "engine-qwen4", qwen4_want)
-            qwen4_sha = qwen4_want or sha256_file(qwen4_engine)
-            say("  qwen4 engine sha256 ok after unpacking")
-            result.update({"qwen4_path": qwen4_engine, "qwen4_asset": qwen4_gz, "qwen4_sha256": qwen4_sha})
+        for key, opt_gz, man_key, out_name, label in present_optional:
+            want_sha = manifest.get(man_key)
+            unpacked = self.unpack(dl / opt_gz, dl / out_name, want_sha)
+            actual_sha = want_sha or sha256_file(unpacked)
+            say(f"  {label} sha256 ok after unpacking")
+            result.update({f"{key}_path": unpacked, f"{key}_asset": opt_gz, f"{key}_sha256": actual_sha})
         self.check_target(manifest)
         return result
 
@@ -526,8 +549,14 @@ class Update:
             raise CheckFailed("The release manifest has a bad commit.")
         if not HEX64.match(keys.get("binary_sha256", "")):
             raise CheckFailed("The release manifest has a bad engine hash.")
-        if "qwen4_binary_sha256" in keys and not HEX64.match(keys["qwen4_binary_sha256"]):
-            raise CheckFailed("The release manifest has a bad qwen4 engine hash.")
+        for sha_key, label in (
+            ("qwen4_binary_sha256", "qwen4 engine"),
+            ("server_binary_sha256", "server binary"),
+            ("flashnext_plugin_sha256", "flashnext plugin"),
+            ("qwen4_plugin_sha256", "qwen4 plugin"),
+        ):
+            if sha_key in keys and not HEX64.match(keys[sha_key]):
+                raise CheckFailed(f"The release manifest has a bad {label} hash.")
         for key in ("glibc_min", "glibcxx_min"):
             if not VERSION_RE.match(keys.get(key, "")):
                 raise CheckFailed(f"The release manifest has a bad {key}.")
@@ -634,7 +663,7 @@ class Update:
 
     def place_engine(self, stage, engine, tag):
         eng = stage / "build/engine"
-        eng.mkdir(parents=True, exist_ok=True)
+        self.box.mkdir(eng)
         self.box.copyfile(engine["path"], eng / "crucible.tmp")
         self.box.chmod(eng / "crucible.tmp", 0o755)
         self.box.replace(eng / "crucible.tmp", eng / "crucible")
@@ -642,19 +671,28 @@ class Update:
         record = {"format": 1, "tag": tag, "commit": m["commit"], "engine_sha256": m["binary_sha256"], "arch": ARCH,
                   "rocm": engine.get("series", ROCM_SERIES), "asset": engine["asset"], "glibc_min": m.get("glibc_min", ""),
                   "glibcxx_min": m.get("glibcxx_min", "")}
-        if engine.get("qwen4_path"):
-            self.box.copyfile(engine["qwen4_path"], eng / "crucible-qwen4.tmp")
-            self.box.chmod(eng / "crucible-qwen4.tmp", 0o755)
-            self.box.replace(eng / "crucible-qwen4.tmp", eng / "crucible-qwen4")
-            record["qwen4_asset"] = engine["qwen4_asset"]
-            record["qwen4_sha256"] = engine["qwen4_sha256"]
+        optional_targets = (
+            ("qwen4", eng / "crucible-qwen4"),
+            ("server", stage / "build/crucible"),
+            ("flashnext_plugin", stage / "build/lib/libcrucible_flashnext.so"),
+            ("qwen4_plugin", stage / "build/lib/libcrucible_qwen4.so"),
+        )
+        for key, dst in optional_targets:
+            if engine.get(f"{key}_path"):
+                self.box.mkdir(dst.parent)
+                tmp = dst.with_name(dst.name + ".tmp")
+                self.box.copyfile(engine[f"{key}_path"], tmp)
+                self.box.chmod(tmp, 0o755)
+                self.box.replace(tmp, dst)
+                record[f"{key}_asset"] = engine[f"{key}_asset"]
+                record[f"{key}_sha256"] = engine[f"{key}_sha256"]
         self.box.write_text(eng / "release.json", json.dumps(record) + "\n")
 
     def build(self, stage, work):
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""
         h, say = self.host, self.say
         make = h.env.get("CRUCIBLE_MAKE") or h.which("make") or "make"
-        argv = [make, f"-j{self.s.jobs}"]
+        argv = [make, f"-j{self.s.jobs}", "engine", "crucible"]
         if h.which("nice"):
             argv = ["nice", "-n", "19", *argv]
         if h.which("systemd-run") and service.manager_ok(h):
@@ -667,7 +705,13 @@ class Update:
             if res.rc != 0 and "argument facts drift" in res.out:
                 say("The build stopped with 'argument facts drift'. Building again with SPLIT=0 (slower).")
                 res = h.runner.run(argv + ["SPLIT=0"], cwd=str(stage), env=env, log=log)
-        if res.rc != 0 or not (stage / "build/engine/crucible").is_file():
+        eng_bin = stage / "build/engine/crucible"
+        srv_bin = stage / "build/crucible"
+        if (
+            res.rc != 0
+            or eng_bin.is_symlink() or not eng_bin.is_file()
+            or srv_bin.is_symlink() or not srv_bin.is_file()
+        ):
             raise CheckFailed("The build of the new release failed. " + res.out[-300:].strip())
 
     def python_change(self, stage):

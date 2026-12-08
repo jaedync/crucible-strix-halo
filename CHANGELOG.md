@@ -3,6 +3,31 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.43.0 (2026-12-07)
+
+Release v0.43.0 ships the unified zero-Python Rust `crucible` server binary (`build/crucible`) with runtime per-family engine plugins (`libcrucible_qwen4.so` and `libcrucible_flashnext.so`), retires the Python `server/` package, adds Qwen4-27B dense gfx1151 kernels and Inkling 2 Mini Phase 1/2/chat support, fixes swarm soak thinking answer room and streamed `tool_calls` replay, and pins the Qwen4 MTP BF16 sidecar fetch to pre-1207 Hugging Face commit `4d35041fcd017a5608bd83bb65388757919d029c` with fail-closed SHA-256 verification.
+
+### Unified zero-Python binary and retired Python server
+
+- Replaced the Python `server/` package with the unified zero-Python Rust binary (`rust/crucible-server`, `rust/crucible-chat`, `rust/crucible-ffi`; PR #30, PR #32). One portable Debian 12 (`glibc <= 2.36`) binary with statically linked image codecs (`CRUCIBLE_STATIC_CODECS=1`, 4 `NEEDED` libraries, zero `libpython`, zero `libssl`, zero `RPATH`) serves OpenAI Chat Completions, Responses, and Anthropic Messages APIs.
+- Added the `crucible_plugin_v1` C ABI (`engine/ffi/crucible_plugin_v1.h`, `engine/ffi/plugin_v1.cc`) and CMake `crucible_plugin` targets for `libcrucible_qwen4.so` and `libcrucible_flashnext.so`. `build/crucible serve` selects the plugin automatically from `config.json` and runs the engine in-process with `dlopen(..., RTLD_NOW | RTLD_LOCAL)`.
+- Added native zero-config subcommands: `crucible serve <org>/<repo>[@rev]`, `crucible pull`, `crucible fetch-mtp`, and `crucible setup [--check]` with automatic `CRUCIBLE_PLE_HOST=1` for standalone `ngram_embedding.safetensors` checkpoints, 96 GB / 128 GB UMA auto-fit, and pinned ROCm 10.1 runtime bootstrap.
+- Pinned Qwen4 `mtp_fc_hidden_bf16.safetensors` fetches in both `rust/crucible-server/src/cli/mtp_fetch.rs` and `tools/fetch_qwen4_mtp_bf16.py` to `Qwen/Qwen4-35B-A3B-FP8` commit `4d35041fcd017a5608bd83bb65388757919d029c` with fail-closed SHA-256 verification (`ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef`).
+- Added verified unified binary (`crucible-v0.43.0-linux-x86_64.gz` -> `build/crucible`) and per-family `.so` plugin (`libcrucible_{flashnext,qwen4}-v0.43.0-gfx1151-rocm7.2-linux-x86_64.so.gz` -> `build/lib/`) release packaging across `tools/release_engine.py`, `install.sh`, `tools/crucible_cli/update.py`, `tools/version_gate.py`, `tools/build_release_plugins.sh`, and the zero-Python multi-stage `Dockerfile`.
+
+### Model, kernel, and soak updates
+
+- Added Qwen4-27B dense config validation, CPU math ops, and gfx1151 kernels (QSA, GDN gate, SwiGLU; PR #27, PR #34).
+- Added Inkling 2 Mini Phase 1 host CPU oracle, pack reader, and `QuantEmbedding` (PR #29), Phase 2 gfx1151 kernels, 3-arena allocator, and GPU parity suite (PR #31), and Inkling 2 Mini chat template and streaming parser in `rust/crucible-chat` (PR #36).
+- Fixed multi-agent swarm soak (`tools/swarm_soak.py`, PR #35) to align `max_tokens` with thinking answer room and replay streamed `tool_calls`.
+
+### Upgrading from v0.42.13 (or earlier)
+
+Because older `./crucible update` (`v0.42.13` and earlier) downloads only `build/engine/crucible` and `build/engine/crucible-qwen4`, complete a one-time cutover inside your install folder (see `docs/UPDATES.md`):
+
+- Release binary install: `git fetch --tags && git checkout v0.43.0 && ./install.sh engine && ./crucible service install`
+- Source build install (requires Rust 1.88+): `git fetch --tags && git checkout v0.43.0 && make -j8 engine crucible && ./crucible service install`
+
 ## v0.42.13 (2026-12-06)
 
 Release v0.42.13 fixes LLVM tail-merge double rounding in Qwen4 `GdnVerifyKernel`, adds native phase-dependent

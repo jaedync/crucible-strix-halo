@@ -47,8 +47,7 @@ they show costs as well as the effect.
      --revision da2b870f01da36c6601557bc386d0d45c51b36fc --local-dir ~/models/exl3/ablation/andrevp-heretic-da2b870
    ```
 
-2. Set the environment variable for `crucible gen`, `crucible serve` or
-   `python -m server`:
+2. Set the environment variable for `build/engine/crucible gen` or `build/crucible serve`:
 
    ```sh
    CRUCIBLE_ABLATE=~/models/exl3/ablation/andrevp-heretic-da2b870/abliteration.safetensors

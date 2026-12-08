@@ -6,13 +6,13 @@ Rank 5 (serve).
 
 - Serial JSON-line serve (`serve.h`, `serve_protocol.h`,
   `serve_settings.h`). The parity check at `--streams 1` passed. The
-  server (`python -m server`) now defaults to `--streams 1`; `--serial` keeps
+  server (`build/crucible serve`) now defaults to `--streams 1`; `--serial` keeps
   this path for one train. It is deleted in train 20.
 - Batched serve (`batched_serve*.h`, `batch_session.h`): one caller owns the
   engine; the frontend selects ready requests.
 - Batched caches: `batch_conversation_cache.h`, `batch_state_disk.h`,
   `batch_mtp_history.h`, `cache_status.h`.
-- The Python frontend is `server/` (see its README).
+- The HTTP frontend is the Rust server in `rust/crucible-server/` (see `docs/SERVER.md`).
 
 ## Invariants
 

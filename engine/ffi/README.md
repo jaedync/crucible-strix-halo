@@ -19,7 +19,7 @@ Rank 7 (the same rank as `engine.hip`, because the real backend includes it).
 - `fake_backend.h`, `fake_backend.cc`: a deterministic CPU fake backend for the C ABI tests and the Rust tests.
 - `serve_relay.cc` (fake library only): the serve line relays the loop to a child process. `/bin/sh` runs the shell
   command in `FAKE_SERVE_COMMAND` with the arguments `serve CKPT ARGS...` (for example
-  `FAKE_SERVE_COMMAND="python3 server/tests/fake_batch_engine.py"`). The shell reads the variable, so
+  `FAKE_SERVE_COMMAND="python3 tests/fake_batch_engine.py"`). The shell reads the variable, so
   `engine/switches.h` stays the only environment reader of the engine. The product library does not contain it and
   needs no Python.
 
