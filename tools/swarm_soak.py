@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -34,15 +35,18 @@ import time
 from swarm_soak_lib import (
     CHARS_PER_TOKEN, FAULT_CLASSES, chaos_schedule, child_pids, evaluate_soak,
     fetch_json, gpu_memory_mib, host_header, http_target, in_blocked_day_window, make_png_data_url,
-    memavailable_mib, oversized_tool_spec, percentile, post_chat_stream,
+    memavailable_mib, memtotal_mib, oversized_tool_spec, percentile, post_chat_stream,
     rss_slope_mib_per_hour, strict_json_schema, synthetic_lines, tool_specs, tree_rss_mib,
     validate_target_port,
 )
 
 PORT = 8794
+MAX_CONVERSATION_CACHE_MIB = 131072
+DEFAULT_CONVERSATION_CACHE_MIB_128G = 24576
+DEFAULT_CONVERSATION_CACHE_MIB_SMALL = 4096
 SWARM_SERVER_ARGS = (
     "--streams 3 --ctx 131072 --short-streams 2 --short-ctx 16384 --prefill 4096 "
-    "--conversation-cache-mib 24576 --state-dir /tmp/soak-state --state-disk-gib 8 "
+    "--state-dir /tmp/soak-state --state-disk-gib 8 "
     "--state-disk-write-gib-per-day 24 --default-thinking on --thinking-answer-room 1024 "
     "--clamp-max-tokens --max-body-mib 16 --vision"
 )
@@ -80,6 +84,7 @@ class SwarmConfig:
     restart_at_s: tuple[float, ...] = ()
     mem_floor_mib: float = 16384.0
     max_rss_slope: float = 2.0
+    min_replay_hit_rate: float = 0.95
     rss_slope_start_s: float = 7200.0
     seed: int = 20261206
     scale: float = 1.0
@@ -87,16 +92,58 @@ class SwarmConfig:
     oversized_schema_nodes: int = 16500
 
 
-def _apply_conversation_cache_mib(server_args: str, cache_mib: int | None) -> list[str]:
-    """Split server_args and cleanly override --conversation-cache-mib when cache_mib is set."""
+def default_conversation_cache_mib(total_mib: float | None = None) -> int:
+    """Return a safe default --conversation-cache-mib sized for host RAM (24 GiB on 128 GiB, 4 GiB on <=96 GiB)."""
+    mem = memtotal_mib() if total_mib is None else total_mib
+    if mem is not None and mem >= 120 * 1024:
+        return DEFAULT_CONVERSATION_CACHE_MIB_128G
+    return DEFAULT_CONVERSATION_CACHE_MIB_SMALL
+
+
+def _validate_cache_mib(cache_mib: int) -> int:
+    if isinstance(cache_mib, bool) or not isinstance(cache_mib, int):
+        raise ValueError(f"--conversation-cache-mib must be an integer, got {cache_mib!r}")
+    if cache_mib < 1 or cache_mib > MAX_CONVERSATION_CACHE_MIB:
+        raise ValueError(f"--conversation-cache-mib must be between 1 and {MAX_CONVERSATION_CACHE_MIB}, got {cache_mib}")
+    return cache_mib
+
+
+def _parse_flag_int(tokens: list[str], flag: str) -> int | None:
+    prefix = flag + "="
+    val = None
+    for i, tok in enumerate(tokens):
+        if tok == "--":
+            break
+        if tok == flag and i + 1 < len(tokens):
+            val = tokens[i + 1]
+        elif tok.startswith(prefix):
+            val = tok.split("=", 1)[1]
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return None
+
+
+def _apply_conversation_cache_mib(server_args: str, cache_mib: int | None,
+                                  total_mib: float | None = None) -> list[str]:
+    """Split server_args and apply --conversation-cache-mib before any '--' without duplicating flags."""
     tokens = shlex.split(server_args or "")
+    if "--" in tokens:
+        cut = tokens.index("--")
+        opts, rest = tokens[:cut], tokens[cut:]
+    else:
+        opts, rest = tokens, []
     if cache_mib is None:
-        return tokens
-    if cache_mib <= 0:
-        raise ValueError(f"--conversation-cache-mib must be positive, got {cache_mib}")
+        has_flag = any(t == "--conversation-cache-mib" or t.startswith("--conversation-cache-mib=") for t in opts)
+        if opts and not has_flag:
+            opts = opts + ["--conversation-cache-mib", str(default_conversation_cache_mib(total_mib))]
+        return opts + rest
+    _validate_cache_mib(cache_mib)
     out = []
     skip_next = False
-    for tok in tokens:
+    for tok in opts:
         if skip_next:
             skip_next = False
             continue
@@ -107,7 +154,22 @@ def _apply_conversation_cache_mib(server_args: str, cache_mib: int | None) -> li
             continue
         out.append(tok)
     out.extend(["--conversation-cache-mib", str(cache_mib)])
-    return out
+    return out + rest
+
+
+def _eviction_burst_count(cfg: SwarmConfig, total_mib: float | None = None) -> int:
+    """Scale cache_eviction burst count (~700 MiB per 24K prompt) to exceed configured cache budget on round 1."""
+    if cfg.scale < 0.5:
+        return 4
+    cache_mib = cfg.conversation_cache_mib
+    if cache_mib is None:
+        try:
+            cache_mib = _parse_flag_int(shlex.split(cfg.server_args or ""), "--conversation-cache-mib")
+        except ValueError:
+            cache_mib = None
+    if cache_mib is None:
+        cache_mib = default_conversation_cache_mib(total_mib)
+    return min(40, max(16, int(cache_mib // 700) + 4))
 
 
 class _ServerManager:
@@ -219,6 +281,8 @@ class _SwarmStats:
         self.http_counts = {"200": 0, "400": 0, "500": 0, "other": 0}
         self.healthy_turns = self.healthy_errors = self.chaos_events = self.chaos_failures = 0
         self.cache_hits = self.cache_misses = self.zero_cache_failures = 0
+        self.replay_hits = self.replay_misses = 0
+        self.replay_by_kind = {"long": {"hits": 0, "misses": 0}, "short": {"hits": 0, "misses": 0}}
         self.ttfts_s, self.itls_ms = deque(maxlen=4096), deque(maxlen=4096)
         self.inflight, self.chaos_log = {}, []
         self.stuck_slots = self.canary_probes = self.canary_drifts = 0
@@ -281,33 +345,71 @@ class _SwarmStats:
             return stuck
 
 
+def _validate_positive_timeout(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return float(value)
+
+
+def _recv_interruptible(sock, nbytes: int, deadline: float, stop_ev: threading.Event | None) -> bytes | None:
+    """Receive up to nbytes before deadline, waking every 0.5s to honor stop_ev (returns None on stop)."""
+    while True:
+        if stop_ev is not None and stop_ev.is_set():
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        slice_s = min(remaining, 0.5) if stop_ev is not None else remaining
+        sock.settimeout(slice_s)
+        try:
+            return sock.recv(nbytes)
+        except TimeoutError:
+            if stop_ev is not None and stop_ev.is_set():
+                return None
+            if time.monotonic() >= deadline:
+                raise
+
+
 def _raw_post_and_abort(host, port, body, delay_s, read_chunks=0,
-                        first_chunk_timeout_s=60.0, chunk_timeout_s=15.0):
+                        first_chunk_timeout_s=60.0, chunk_timeout_s=15.0,
+                        stop_ev: threading.Event | None = None):
+    if read_chunks > 0:
+        first_chunk_timeout_s = _validate_positive_timeout(first_chunk_timeout_s, "first_chunk_timeout_s")
+        chunk_timeout_s = _validate_positive_timeout(chunk_timeout_s, "chunk_timeout_s")
+    if stop_ev is not None and stop_ev.is_set():
+        return
     payload = json.dumps(body).encode("utf-8")
     req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host_header(host, port)}\r\n"
            f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
            "Connection: close\r\n\r\n").encode("ascii") + payload
-    sock = socket.create_connection((host, port), timeout=10.0)
+    connect_timeout = min(10.0, first_chunk_timeout_s) if read_chunks > 0 else 10.0
+    sock = socket.create_connection((host, port), timeout=connect_timeout)
     try:
         sock.sendall(req)
         if read_chunks > 0:
-            first_deadline = time.monotonic() + first_chunk_timeout_s
-            saw_first_chunk = False
-            buf = b""
-            while buf.count(b"data: ") < read_chunks:
-                if not saw_first_chunk:
-                    remaining = first_deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("timed out")
-                    sock.settimeout(remaining)
-                else:
-                    sock.settimeout(chunk_timeout_s)
-                data = sock.recv(512)
-                if not data:
+            marker = b"data: "
+            overlap = len(marker) - 1
+            now = time.monotonic()
+            first_deadline = now + first_chunk_timeout_s
+            overall_deadline = first_deadline + chunk_timeout_s * read_chunks
+            progress_deadline = first_deadline
+            chunks_seen = 0
+            tail = b""
+            while chunks_seen < read_chunks:
+                data = _recv_interruptible(sock, 512, min(progress_deadline, overall_deadline), stop_ev)
+                if data is None or data == b"":
                     break
-                buf += data
-                if not saw_first_chunk and b"data: " in buf:
-                    saw_first_chunk = True
+                window = tail + data
+                count = window.count(marker)
+                if count > 0:
+                    chunks_seen += count
+                    after_last = window[window.rfind(marker) + len(marker):]
+                    tail = after_last[-overlap:]
+                    progress_deadline = min(overall_deadline, time.monotonic() + chunk_timeout_s)
+                else:
+                    tail = window[-overlap:]
+        elif stop_ev is not None:
+            stop_ev.wait(delay_s)
         else:
             time.sleep(delay_s)
     finally:
@@ -360,11 +462,13 @@ def _fault_grammar_contention(cfg, model, stats):
     return len(results) == 4 and all(s == 200 for s in results), f"statuses={results}"
 
 
-def _fault_cache_eviction(cfg, model, rng, stats):
+def _fault_cache_eviction(cfg, model, rng, stats, stop_ev: threading.Event | None = None):
     prefix_tokens = max(48, int(24000 * cfg.scale))
-    count = 16 if cfg.scale >= 0.5 else 4
+    count = _eviction_burst_count(cfg)
     statuses = []
     for i in range(count):
+        if stop_ev is not None and stop_ev.is_set():
+            return True, f"stopped_after={len(statuses)}"
         body = dict(model=model, max_tokens=8, temperature=0, stream=False,
                     messages=[dict(role="user",
                                    content=f"evict_{i}\n" + synthetic_lines(rng, prefix_tokens * CHARS_PER_TOKEN))])
@@ -374,21 +478,60 @@ def _fault_cache_eviction(cfg, model, rng, stats):
     return all(s == 200 for s in statuses), f"evictions={count}"
 
 
-def _fault_slow_reader(host, port, model, cfg, stats):
-    conn = http.client.HTTPConnection(host, port, timeout=max(60.0, cfg.request_timeout_s, cfg.slow_pause_s + 15.0))
+def _fault_slow_reader(host, port, model, cfg, stats, stop_ev: threading.Event | None = None):
+    if stop_ev is not None and stop_ev.is_set():
+        return True, "stopped"
+    timeout_s = max(60.0, cfg.request_timeout_s, cfg.slow_pause_s + 15.0)
+    deadline = time.monotonic() + timeout_s
+    payload = json.dumps(dict(
+        model=model, max_tokens=24, temperature=0, stream=True,
+        messages=[dict(role="user", content="List ten short module names.")],
+    )).encode("utf-8")
+    req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host_header(host, port)}\r\n"
+           f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+           "Connection: close\r\n\r\n").encode("ascii") + payload
+    sock = socket.create_connection((host, port), timeout=min(10.0, timeout_s))
     try:
-        body = dict(model=model, max_tokens=24, temperature=0, stream=True,
-                    messages=[dict(role="user", content="List ten short module names.")])
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode("utf-8"),
-                     headers={"Content-Type": "application/json", "Connection": "close"})
-        resp = conn.getresponse()
-        stats.record_status(resp.status)
-        resp.readline()
-        time.sleep(cfg.slow_pause_s)
-        resp.read()
-        return resp.status == 200, f"status={resp.status}"
+        sock.sendall(req)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = _recv_interruptible(sock, 1024, deadline, stop_ev)
+            if chunk is None:
+                return True, "stopped"
+            if chunk == b"":
+                return False, "status=eof"
+            head += chunk
+            if len(head) > 65536:
+                return False, "status=header_too_large"
+        hdr_bytes, body_buf = head.split(b"\r\n\r\n", 1)
+        status_line = hdr_bytes.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        parts = status_line.split()
+        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        stats.record_status(status)
+        while b"\n" not in body_buf:
+            chunk = _recv_interruptible(sock, 512, deadline, stop_ev)
+            if chunk is None:
+                return True, "stopped"
+            if chunk == b"":
+                break
+            body_buf += chunk
+            if len(body_buf) > 65536:
+                break
+        if stop_ev is not None:
+            if stop_ev.wait(cfg.slow_pause_s):
+                return True, "stopped"
+        else:
+            time.sleep(cfg.slow_pause_s)
+        while True:
+            chunk = _recv_interruptible(sock, 4096, deadline, stop_ev)
+            if chunk is None:
+                return True, "stopped"
+            if chunk == b"":
+                break
+        return status == 200, f"status={status}"
     finally:
-        conn.close()
+        with contextlib.suppress(OSError):
+            sock.close()
 
 
 def inject_fault(fault_name, cfg: SwarmConfig, model: str, rng: random.Random,
@@ -401,7 +544,9 @@ def inject_fault(fault_name, cfg: SwarmConfig, model: str, rng: random.Random,
                     messages=[dict(role="user",
                                    content=synthetic_lines(rng, max(64, int(32000 * cfg.scale)) * CHARS_PER_TOKEN))])
         delay = rng.uniform(0.05, 0.30) * min(1.0, max(0.2, cfg.scale * 10))
-        _raw_post_and_abort(host, port, body, delay_s=delay)
+        _raw_post_and_abort(host, port, body, delay_s=delay, stop_ev=stop_ev)
+        if stop_ev is not None and stop_ev.is_set():
+            return dict(fault=fault_name, ok=True, detail="stopped")
         record["ok"] = fetch_json(cfg.url, "/health", timeout=5.0)[0] == 200
     elif fault_name == "decode_disconnect":
         body = dict(model=model, max_tokens=32, temperature=0, stream=True,
@@ -410,11 +555,15 @@ def inject_fault(fault_name, cfg: SwarmConfig, model: str, rng: random.Random,
         chunk_timeout = min(15.0, max(5.0, cfg.request_timeout_s))
         _raw_post_and_abort(
             host, port, body, delay_s=0.0, read_chunks=rng.randint(2, 5),
-            first_chunk_timeout_s=first_timeout, chunk_timeout_s=chunk_timeout,
+            first_chunk_timeout_s=first_timeout, chunk_timeout_s=chunk_timeout, stop_ev=stop_ev,
         )
+        if stop_ev is not None and stop_ev.is_set():
+            return dict(fault=fault_name, ok=True, detail="stopped")
         record["ok"] = fetch_json(cfg.url, "/health", timeout=5.0)[0] == 200
     elif fault_name == "slow_reader":
-        record["ok"], record["detail"] = _fault_slow_reader(host, port, model, cfg, stats)
+        record["ok"], record["detail"] = _fault_slow_reader(host, port, model, cfg, stats, stop_ev=stop_ev)
+        if stop_ev is not None and stop_ev.is_set():
+            return dict(fault=fault_name, ok=True, detail="stopped")
     elif fault_name == "malformed_requests":
         record["ok"], record["detail"] = _fault_malformed(host, port, model, cfg, stats)
     elif fault_name == "grammar_contention":
@@ -422,13 +571,17 @@ def inject_fault(fault_name, cfg: SwarmConfig, model: str, rng: random.Random,
     elif fault_name == "cache_eviction":
         stats.begin_eviction()
         try:
-            record["ok"], record["detail"] = _fault_cache_eviction(cfg, model, rng, stats)
+            record["ok"], record["detail"] = _fault_cache_eviction(cfg, model, rng, stats, stop_ev=stop_ev)
         finally:
             stats.end_eviction()
+        if stop_ev is not None and stop_ev.is_set():
+            return dict(fault=fault_name, ok=True, detail="stopped")
     elif fault_name == "planned_restart" and manager is not None:
         record["ok"] = manager.planned_restart(stats=stats, stop_ev=stop_ev)
     else:
         record["ok"], record["detail"] = False, f"unsupported fault class: {fault_name}"
+    if stop_ev is not None and stop_ev.is_set() and not record["ok"]:
+        return dict(fault=fault_name, ok=True, detail="stopped")
     with stats.lock:
         stats.chaos_events += 1
         if not record["ok"]:
@@ -595,8 +748,8 @@ def _append_assistant_reply(turn_messages, res):
             for c in calls
         ]
         return turn_messages + [asst] + tool_msgs, True
-    if not content:
-        # Synthetic "ok" (or unclosed thinking) diverges from the engine's saved tail.
+    if not content.strip():
+        # Synthetic "ok" (or whitespace-only / unclosed thinking) diverges from the engine's saved tail.
         asst = dict(role="assistant", content="ok")
         if reasoning:
             asst["reasoning_content"] = reasoning
@@ -669,11 +822,20 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
                 pt, ct = res["prompt_tokens"], res["cached_tokens"]
                 if prev_prompt_tokens > 0 and not evicted and kind != "vision" and isinstance(pt, int) and isinstance(ct, int):
                     if pt > prev_prompt_tokens:
+                        bucket = stats.replay_by_kind.setdefault(kind, {"hits": 0, "misses": 0})
                         if ct > 0:
                             stats.cache_hits += 1
+                            if ct >= prev_prompt_tokens:
+                                stats.replay_hits += 1
+                                bucket["hits"] += 1
+                            else:
+                                stats.replay_misses += 1
+                                bucket["misses"] += 1
                         else:
                             stats.cache_misses += 1
                             stats.zero_cache_failures += 1
+                            stats.replay_misses += 1
+                            bucket["misses"] += 1
                 if isinstance(pt, int):
                     prev_prompt_tokens = 0 if evicted else pt
         if res["status"] == 200 and not res["error"]:
@@ -721,12 +883,17 @@ def _telemetry_record(elapsed_s, cfg: SwarmConfig, stats: _SwarmStats, manager: 
 def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_path,
                   stopped_by_day_window=False, stopped_by_signal=False):
     mem_vals = [s["mem_available_mib"] for s in samples if s.get("mem_available_mib") is not None]
+    replay_total = stats.replay_hits + stats.replay_misses
+    replay_rate = round(stats.replay_hits / replay_total, 4) if replay_total > 0 else None
+    replay_by_kind = {k: dict(v) for k, v in stats.replay_by_kind.items() if v["hits"] + v["misses"] > 0}
     summary = dict(
         elapsed_s=round(time.monotonic() - started, 2),
         healthy_turns=stats.healthy_turns, healthy_errors=stats.healthy_errors,
         chaos_events=stats.chaos_events, chaos_failures=stats.chaos_failures,
         cache_hits=stats.cache_hits, cache_misses=stats.cache_misses,
         zero_cache_failures=stats.zero_cache_failures,
+        replay_hits=stats.replay_hits, replay_misses=stats.replay_misses,
+        replay_hit_rate=replay_rate, replay_by_kind=replay_by_kind,
         http_status_counts=dict(stats.http_counts), http_500_count=stats.http_counts["500"],
         ttft_p50_s=percentile(list(stats.ttfts_s), 50), ttft_p99_s=percentile(list(stats.ttfts_s), 99),
         itl_p50_ms=percentile(list(stats.itls_ms), 50), itl_p99_ms=percentile(list(stats.itls_ms), 99),
@@ -739,7 +906,8 @@ def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_p
         min_mem_available_mib=min(mem_vals) if mem_vals else None,
         telemetry_samples=len(samples),
     )
-    verdict = evaluate_soak(summary, mem_floor_mib=cfg.mem_floor_mib, max_rss_slope=cfg.max_rss_slope)
+    verdict = evaluate_soak(summary, mem_floor_mib=cfg.mem_floor_mib, max_rss_slope=cfg.max_rss_slope,
+                            min_replay_hit_rate=cfg.min_replay_hit_rate)
     return dict(verdict=verdict["verdict"], failures=verdict["failures"], summary=summary,
                 chaos_log=stats.chaos_log, model=model, url=url,
                 telemetry_path=str(telemetry_path), seed=cfg.seed,
@@ -806,12 +974,16 @@ def run_swarm(cfg: SwarmConfig):
                 try:
                     inject_fault(fault, cfg, model, rng, stats, manager, stop_ev=stop_ev)
                 except OSError as exc:
+                    if stop_ev.is_set():
+                        break
                     if manager is None or not manager.restarting.is_set():
                         with stats.lock:
                             stats.chaos_events += 1
                             stats.chaos_failures += 1
                             stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
                 except Exception as exc:
+                    if stop_ev.is_set():
+                        break
                     with stats.lock:
                         stats.chaos_events += 1
                         stats.chaos_failures += 1
@@ -888,7 +1060,7 @@ def parse_args(argv=None):
     p.add_argument("--port", type=int, default=PORT, help="Isolated soak port (default 8794, never 8790)")
     p.add_argument("--server-args", default=SWARM_SERVER_ARGS, help="Server flags when managing --tree")
     p.add_argument("--conversation-cache-mib", type=int, default=None,
-                   help="Override --conversation-cache-mib for managed --tree server (default 24576 in server-args)")
+                   help="Override --conversation-cache-mib for managed --tree server (1..=131072; auto-sized by MemTotal when omitted)")
     p.add_argument("--duration-hours", type=float, default=None, help="Soak duration in hours (default 24.0)")
     p.add_argument("--duration-seconds", type=float, default=None, help="Soak duration in seconds (overrides hours)")
     p.add_argument("--long-workers", type=int, default=3)
@@ -908,8 +1080,11 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if bool(args.url) == bool(args.tree) or (args.tree and not (args.engine and args.checkpoint)):
         p.error("Provide --url, or --tree together with --engine and --checkpoint.")
-    if args.conversation_cache_mib is not None and args.conversation_cache_mib <= 0:
-        p.error("--conversation-cache-mib must be positive.")
+    if args.conversation_cache_mib is not None:
+        if args.url:
+            p.error("--conversation-cache-mib can only be used with --tree, not --url.")
+        if args.conversation_cache_mib < 1 or args.conversation_cache_mib > MAX_CONVERSATION_CACHE_MIB:
+            p.error(f"--conversation-cache-mib must be between 1 and {MAX_CONVERSATION_CACHE_MIB}.")
     try:
         validate_target_port(url=args.url, port=args.port)
     except ValueError as exc:
