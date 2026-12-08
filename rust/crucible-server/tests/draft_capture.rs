@@ -5,7 +5,7 @@ use crucible_chat::{Dict, Value};
 use crucible_server::cli::native::NativeStartup;
 use crucible_server::cli::run;
 use crucible_server::cli::startup::{Call, Flow, Startup, A};
-use crucible_server::draft_capture::canary::{canary, canary_bytes, format_utc_day, day_start_epoch};
+use crucible_server::draft_capture::canary::{canary, canary_bytes, day_start_epoch, format_utc_day, git_root_of};
 use crucible_server::draft_capture::stats::{parse_detail, read_doc, ROWS_MAX};
 use crucible_server::draft_capture::{
     read_spool, spool_header, valid_counts, without_canary, DraftCapture, BLOCKS, RECORD_HEADER_SIZE, SPOOL_MAGIC,
@@ -613,5 +613,83 @@ fn drop_after_close_does_not_overwrite_newer_writer() {
         ),
         Some(3)
     );
+}
+
+#[test]
+fn r1_symlink_dotdot_escapes_git_tree_refusal() {
+    let s = Scratch::new("r1-dotdot");
+    let repo = s.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    symlink(repo.join("sub"), s.0.join("link")).unwrap();
+    let arg = PathBuf::from(format!("{}/link/../cap", s.0.display()));
+    assert!(git_root_of(&arg).is_some(), "git_root_of must resolve symlinks before ..");
+    assert!(DraftCapture::with_clock(arg, "counts", 8 << 30, false, fixed_clock(DAY)).is_err());
+    assert!(!repo.join("cap").exists(), "capture dir must not be created inside git work tree");
+}
+
+#[test]
+fn r3_record_after_close_writes_without_lock() {
+    let s = Scratch::new("r3-after-close");
+    let dir = s.0.join("cap");
+    let cap = DraftCapture::with_clock(dir.clone(), "tokens", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    cap.close().unwrap();
+    let other = DraftCapture::with_clock(dir.clone(), "tokens", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    assert!(!dir.join("draft-tokens-2025-10-14.bin").exists());
+    other.close().unwrap();
+
+    let s2 = Scratch::new("r3-stats-after-close");
+    let dir2 = s2.0.join("cap");
+    let cap2 = DraftCapture::with_clock(dir2.clone(), "counts", 8 << 30, true, fixed_clock(DAY)).unwrap();
+    cap2.close().unwrap();
+    let other2 = DraftCapture::with_clock(dir2.clone(), "counts", 8 << 30, true, fixed_clock(DAY)).unwrap();
+    cap2.record_draft_events(false, false, &[make_event(&[[70, 1, 1, 1]], &[], 40, 0, 0)]).unwrap();
+    cap2.flush_stats().unwrap();
+    assert!(!dir2.join("draft-stats-2025-10-14.json").exists());
+    other2.close().unwrap();
+}
+
+#[test]
+fn symlinks_refused_migrate_keeps_mtime_and_lock_cloexec() {
+    let s = Scratch::new("f5-sec");
+    let dir = s.0.join("cap");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Migration adds canary and keeps nanosecond mtime and 0600 mode.
+    let old = dir.join("draft-counts-2020-01-01.json");
+    fs::write(&old, "{\"a\":1}").unwrap();
+    let t = libc::timespec { tv_sec: 1_000_000_000, tv_nsec: 123 };
+    let cp = std::ffi::CString::new(old.to_str().unwrap()).unwrap();
+    // SAFETY: valid NUL-terminated path and two-element timespec array.
+    unsafe { libc::utimensat(libc::AT_FDCWD, cp.as_ptr(), [t, t].as_ptr(), 0) };
+    let cap = DraftCapture::with_clock(dir.clone(), "tokens", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    cap.close().unwrap();
+    let m = fs::metadata(&old).unwrap();
+    assert_eq!((m.mtime(), m.mtime_nsec()), (1_000_000_000, 123));
+    assert_eq!(m.mode() & 0o777, 0o600);
+    assert!(fs::read_to_string(&old).unwrap().contains(canary()));
+
+    // Symlinked spool, .gitignore, and .lock are refused without modifying target.
+    let victim = s.0.join("victim");
+    fs::write(&victim, b"keep").unwrap();
+    symlink(&victim, dir.join("draft-tokens-2025-10-14.bin")).unwrap();
+    let cap = DraftCapture::with_clock(dir.clone(), "tokens", 8 << 30, false, fixed_clock(DAY)).unwrap();
+    assert!(cap.record_turn(false, false, &[1], &[2]).is_err());
+    cap.close().unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    fs::remove_file(dir.join("draft-tokens-2025-10-14.bin")).unwrap();
+
+    fs::remove_file(dir.join(".gitignore")).unwrap();
+    symlink(&victim, dir.join(".gitignore")).unwrap();
+    assert!(DraftCapture::with_clock(dir.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
+
+    fs::remove_file(dir.join(".gitignore")).unwrap();
+    fs::remove_file(dir.join(".lock")).unwrap();
+    symlink(&victim, dir.join(".lock")).unwrap();
+    assert!(DraftCapture::with_clock(dir.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
 }
 

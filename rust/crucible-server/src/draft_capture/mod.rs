@@ -322,6 +322,7 @@ impl DraftCapture {
         let mode = CaptureMode::parse(mode)?;
         refuse_inside_git_tree(&dir, "private capture text data")?;
         check_private_dir(&dir, expected_uid)?;
+        refuse_inside_git_tree(&dir, "private capture text data")?;
         shield_folder(&dir)?;
 
         let lock_path = dir.join(".lock");
@@ -544,6 +545,9 @@ impl DraftCapture {
             check_ids(prompt_ids)?;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.lock_fd.is_none() {
+            return Ok(());
+        }
         let now = (self.clock)();
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
@@ -573,6 +577,9 @@ impl DraftCapture {
             return Ok(());
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.lock_fd.is_none() {
+            return Ok(());
+        }
         let now = (self.clock)();
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
@@ -584,6 +591,9 @@ impl DraftCapture {
 
     pub fn flush_stats(&self) -> Result<(), CaptureErr> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.lock_fd.is_none() {
+            return Ok(());
+        }
         let now = (self.clock)();
         if let Some(s) = st.stats.as_mut() {
             s.flush(&self.dir, now)?;

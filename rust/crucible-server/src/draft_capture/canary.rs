@@ -66,26 +66,56 @@ pub fn abspath_lexical(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolve symlinks as far as the path exists (matching Python `os.path.realpath` on non-existent leaves).
+/// Resolve symlinks component-by-component before collapsing `..` (matching Python `os.path.realpath`
+/// on both existing paths and paths with non-existent tails).
 pub fn realpath_best_effort(path: &Path) -> PathBuf {
-    let abs = abspath_lexical(path);
-    if let Ok(canon) = fs::canonicalize(&abs) {
-        return canon;
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else { break };
-        cur = parent;
-        if let Ok(mut canon) = fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                canon.push(part);
+    const MAX_SYMLINKS: usize = 40;
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let push_components = |p: &Path, dst: &mut Vec<std::ffi::OsString>| {
+        let comps: Vec<std::ffi::OsString> = p
+            .components()
+            .filter_map(|c| match c {
+                Component::RootDir => Some(std::ffi::OsString::from("/")),
+                Component::CurDir => None,
+                Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                Component::Normal(s) => Some(s.to_os_string()),
+                Component::Prefix(pre) => Some(pre.as_os_str().to_os_string()),
+            })
+            .collect();
+        for item in comps.into_iter().rev() {
+            dst.push(item);
+        }
+    };
+    push_components(&joined, &mut stack);
+
+    let mut resolved = PathBuf::from("/");
+    let mut symlinks = 0usize;
+    while let Some(part) = stack.pop() {
+        if part == "/" {
+            resolved = PathBuf::from("/");
+        } else if part == ".." {
+            resolved.pop();
+        } else {
+            let candidate = resolved.join(&part);
+            if symlinks < MAX_SYMLINKS {
+                if let Ok(target) = fs::read_link(&candidate) {
+                    symlinks += 1;
+                    if target.is_absolute() {
+                        resolved = PathBuf::from("/");
+                    }
+                    push_components(&target, &mut stack);
+                    continue;
+                }
             }
-            return canon;
+            resolved = candidate;
         }
     }
-    abs
+    resolved
 }
 
 fn is_inside(path: &Path, root: &Path) -> bool {
