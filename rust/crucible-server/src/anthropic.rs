@@ -10,7 +10,7 @@ use crucible_chat::{Dict, Value};
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
 /// send its generation body as it is. Any other field is refused, because it could change the prompt.
-pub const IGNORED: [&str; 11] = [
+pub const IGNORED: [&str; 14] = [
     "max_tokens",
     "stream",
     "temperature",
@@ -22,6 +22,9 @@ pub const IGNORED: [&str; 11] = [
     "context_management",
     "cache_control",
     "container",
+    "crucible_ablate",
+    "crucible_loop",
+    "crucible_loop_passes",
 ];
 /// The fields of FIELDS that this module converts (FIELDS = IGNORED | these).
 pub const CONVERTED: [&str; 7] = ["model", "messages", "system", "tools", "tool_choice", "thinking", "output_config"];

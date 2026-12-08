@@ -635,9 +635,11 @@ void Engine::BeginPrefillJoin(int R, int pos0) {
       const int pass = 1 + (state_id - crucible::kLoopStateBase) / loop_cfg_.CoreLen();
       if (pass < loop_active_passes_) continue;
       if (is_qsa) {
+        if (!sequence_->qc.contains(state_id)) continue;
         skipped.push_back(sequence_->qc.at(state_id).ik_raw);
         if (const void* pool = PrefillCutPool(state_id, pos0)) skipped.push_back(pool);
       } else {
+        if (!sequence_->gstate.contains(state_id)) continue;
         skipped.push_back(sequence_->gstate.at(state_id));
         skipped.push_back(sequence_->ghist.at(state_id));
         skipped.push_back(sequence_->gpend.at(state_id));
@@ -702,7 +704,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   InPrefillScope prefill_scope(in_prefill_, true);
   SettlePleSide();
   EnsureGdnFp32(*sequence_);
-  if (!ContextRowsFit((int)Length(),R,sequence_->capacity,pf_room_rows_)) std::abort();
+  if (!ContextRowsFit((int)Length(),R,sequence_->EffectiveCapacity(ActivePassLoop()),pf_room_rows_)) std::abort();
   CheckRopeRows(sequence_->hist.size(),R,sequence_->rope_mode);
   if (!ValidTokenIds(std::span<const int>(tokens,R),kVocab)) std::abort();
   // Prefill commits every row, so the retained ledger advances like Forward(R,0,R).

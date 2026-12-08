@@ -11,6 +11,7 @@
 #include "retained_prefix.h"
 #include "spec_span.h"
 #include "../model/flashnext/fixed_state.h"
+#include "addon_pipeline.h"
 #include "rope_mode.h"
 
 namespace crucible {
@@ -23,6 +24,10 @@ struct SequenceState {
   RetainedPrefix retained;
   std::map<int, QsaCache> qc;
   std::map<int, float*> gstate, ghist, gpend;
+  // Extra loop layer IDs currently borrowed from Engine::loop_banks_ (non-owning; never hipFree'd here).
+  std::vector<int> borrowed_qsa_layers;
+  std::vector<int> borrowed_gdn_layers;
+  int borrowed_loop_ctx = 0;
   // a bulk prefill or a restore may have left a GDN state in the lazy form (S and a per-head scale, see
   // engine/layers/kernels/prefill_gdn.h). The first small-row forward makes it S_true (Engine::MaterializeGdn).
   bool gdn_lazy = false;
@@ -79,7 +84,7 @@ struct SequenceState {
     const int ctx = capacity;
     std::vector<DeviceSpan> spans;
     for (const auto& [l, c] : qc) {
-      const int rows = l == kLayers ? mtp_capacity : ctx;
+      const int rows = l == kLayers ? mtp_capacity : (l >= kAddonLoopStateBase && borrowed_loop_ctx > 0 ? borrowed_loop_ctx : ctx);
       spans.push_back({c.k, (size_t)rows * 512 * sizeof(__half)});
       spans.push_back({c.v, (size_t)rows * 512 * sizeof(__half)});
       spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : rows) * 128 * sizeof(float)});
@@ -161,7 +166,33 @@ struct SequenceState {
   SequenceState(const SequenceState&) = delete;
   SequenceState& operator=(const SequenceState&) = delete;
 
+  int EffectiveCapacity(int loop_passes) const noexcept {
+    return (loop_passes >= 2 && borrowed_loop_ctx > 0) ? std::min(capacity, borrowed_loop_ctx) : capacity;
+  }
+  void AttachBorrowedQsa(int state_id, const QsaCache& cache, int bank_ctx = 0) {
+    qc[state_id] = cache;
+    borrowed_qsa_layers.push_back(state_id);
+    if (bank_ctx > 0) borrowed_loop_ctx = bank_ctx;
+  }
+  void AttachBorrowedGdn(int state_id, float* gs, float* gh, float* gp) {
+    gstate[state_id] = gs;
+    ghist[state_id] = gh;
+    gpend[state_id] = gp;
+    borrowed_gdn_layers.push_back(state_id);
+  }
+  void DetachBorrowedLayers() {
+    for (int id : borrowed_qsa_layers) qc.erase(id);
+    for (int id : borrowed_gdn_layers) {
+      gstate.erase(id);
+      ghist.erase(id);
+      gpend.erase(id);
+    }
+    borrowed_qsa_layers.clear();
+    borrowed_gdn_layers.clear();
+    borrowed_loop_ctx = 0;
+  }
   ~SequenceState() {
+    DetachBorrowedLayers();
     for (const auto& [l, c] : qc)
       for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool}) HIP_OK_CLEANUP(hipFree(p));
     for (const auto* group : {&gstate, &ghist, &gpend})

@@ -256,6 +256,10 @@ pub struct EngineConfig {
     pub cache_tail: bool,
     pub engine_line_bytes: Option<i64>,
     pub ablate_request: bool,
+    pub loop_request: bool,
+    pub loop_max_passes: i64,
+    pub loop_pass_banks: i64,
+    pub loop_ctx: i64,
     pub constraint_ready: bool,
     pub output_sampling_ready: bool,
     pub model: ModelInfo,
@@ -279,6 +283,10 @@ impl Default for EngineConfig {
             cache_tail: false,
             engine_line_bytes: None,
             ablate_request: false,
+            loop_request: false,
+            loop_max_passes: 0,
+            loop_pass_banks: 0,
+            loop_ctx: 0,
             constraint_ready: false,
             output_sampling_ready: false,
             model: legacy_model(),
@@ -308,6 +316,38 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     }
     config.ablate_request =
         ready.get(crate::ablation::READY_FIELD).is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
+    config.loop_request =
+        ready.get(crate::looped::READY_FIELD).is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
+    config.loop_max_passes = if config.loop_request {
+        match int_of(ready.get(crate::looped::READY_MAX_PASSES_FIELD)) {
+            Some(v) if (crate::looped::DEFAULT_LOOP_PASSES..=crate::looped::MAX_LOOP_PASSES).contains(&v) => v,
+            _ => return Err(SchedError::protocol("The engine did not return a valid loop_max_passes value.")),
+        }
+    } else {
+        0
+    };
+    config.loop_pass_banks = if config.loop_request {
+        match ready.get(crate::looped::READY_PASS_BANKS_FIELD) {
+            None => 0,
+            Some(v) => match int_of(Some(v)) {
+                Some(n) if (1..=crate::looped::MAX_LOOP_PASS_BANKS).contains(&n) => n,
+                _ => return Err(SchedError::protocol("The engine did not return a valid loop_pass_banks value.")),
+            },
+        }
+    } else {
+        0
+    };
+    config.loop_ctx = if config.loop_request {
+        match ready.get(crate::looped::READY_CTX_FIELD) {
+            None => 0,
+            Some(v) => match int_of(Some(v)) {
+                Some(n) if (crate::looped::MIN_LOOP_CTX..=crate::looped::MAX_LOOP_CTX).contains(&n) => n,
+                _ => return Err(SchedError::protocol("The engine did not return a valid loop_ctx value.")),
+            },
+        }
+    } else {
+        0
+    };
     config.constraint_ready = ready.get("constraint").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
     config.output_sampling_ready =
         ready.get("output_sampling").is_some_and(|v| crucible_chat::value::py_eq(v, &Value::Int(1)));
@@ -699,8 +739,13 @@ pub fn build_job(
 ) -> SchedResult<Arc<SchedJob>> {
     let config = shared.config();
     let config = &*config;
+    let effective_context = if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES && config.loop_ctx > 0 {
+        config.context.min(config.loop_ctx)
+    } else {
+        config.context
+    };
     let counts = Value::Dict(crate::dict! {"prompt_tokens" => ids.len(), "max_tokens" => request.max_tokens,
-    "context" => config.context});
+    "context" => effective_context});
     let context_error = |message: String| {
         let mut e = ApiError::param(message, "max_tokens").with_code("context_length");
         e.counts = Some(counts.clone());
@@ -709,13 +754,43 @@ pub fn build_job(
     if ids.is_empty() {
         return Err(context_error("The prompt and requested output must fit the configured context.".into()));
     }
-    if ids.len() as i64 + request.max_tokens - 1 > config.context {
+    if ids.len() as i64 + request.max_tokens - 1 > effective_context {
         return Err(context_error(format!(
             "The prompt ({} tokens) plus max_tokens ({}) exceeds the context window of {} tokens.",
             ids.len(),
             request.max_tokens,
-            config.context
+            effective_context
         )));
+    }
+    if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES {
+        if !config.loop_request {
+            return Err(SchedError::Api(ApiError::param(
+                crate::looped::NO_REQUEST_MODE,
+                crate::looped::PASSES_FIELD,
+            )));
+        }
+        if config.loop_max_passes > 0 && request.loop_passes > config.loop_max_passes {
+            return Err(SchedError::Api(ApiError::param(
+                format!(
+                    "{} exceeds the engine limit of {} passes.",
+                    crate::looped::PASSES_FIELD,
+                    config.loop_max_passes
+                ),
+                crate::looped::PASSES_FIELD,
+            )));
+        }
+        let need_banks = crate::looped::passes_to_banks(request.loop_passes);
+        if config.loop_pass_banks > 0 && need_banks > config.loop_pass_banks {
+            return Err(SchedError::Api(ApiError::param(
+                format!(
+                    "{} requires {} loop pass banks, exceeding the configured pool of {}.",
+                    crate::looped::PASSES_FIELD,
+                    need_banks,
+                    config.loop_pass_banks
+                ),
+                crate::looped::PASSES_FIELD,
+            )));
+        }
     }
     let speculates = request.spec != 0 && request.max_tokens > 1;
     let mut policy = crate::dict! {"draft_q" => request.draft_q, "draft_head" => &request.draft_head,
@@ -738,6 +813,9 @@ pub fn build_job(
     }
     if request.ablate {
         policy.insert(crate::ablation::ENGINE_FIELD.into(), Value::Int(1));
+    }
+    for (k, v) in crate::looped::engine_fields(request.loop_passes) {
+        policy.insert(k, v);
     }
     if request.enable_thinking && config.cache_tail {
         policy.insert("cache_tail".into(), Value::str("guard"));

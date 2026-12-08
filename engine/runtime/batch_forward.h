@@ -16,6 +16,8 @@
       const auto added_spans = sequences_.back()->Spans();
       spans.insert(spans.end(), added_spans.begin(), added_spans.end());
     }
+    const auto pool_spans = EnsureLoopBankPool();
+    spans.insert(spans.end(), pool_spans.begin(), pool_spans.end());
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
     if (!spans.empty() && (!warmup || std::string(warmup) != "0")) WarmDeviceBuffers(spans);
   }
@@ -103,7 +105,7 @@
     HIP_OK(hipMemGetInfo(&free, &total));
     // The measured R=1..8 plan sweep adds about 437 MB after engine construction.
     constexpr size_t kPlanReserveBytes = 512ull << 20;
-    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()))) {
+    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa()))) {
       std::fprintf(stderr, "not enough device memory for stream state; reduce --streams or --ctx\n");
       std::exit(2);
     }
@@ -213,7 +215,7 @@
     std::vector<int> contexts;
     for (int slot = 0; slot < count; ++slot) contexts.push_back(SlotContext(slot, count, short_count, short_ctx));
     for (int slot = 0; slot < count; ++slot) {
-      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
+      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa());
       slots_state += bytes;
       if (slot < int(sequences_.size())) {
         // An existing compact slot may still lack its MTP cache, so it holds less than its whole state.
@@ -227,6 +229,10 @@
         added += bytes;
       }
     }
+    const uint64_t loop_pool_bytes = LoopPoolBytes(ctx_);
+    slots_state += loop_pool_bytes;
+    if (loop_banks_.empty()) added += loop_pool_bytes;
+    else allocated += loop_pool_bytes;
     added += VisionReserveBytes(contexts);  // zero without --vision
     AdmissionMemory memory;
     memory.host_free = *host_available;
@@ -255,11 +261,14 @@
       for (int slot = 0; slot < streams; ++slot)
         slot_contexts.push_back(slot < streams - short_count ? context : short_ctx + kMaxRows);
       for (const int slot_context : slot_contexts)
-        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
-      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa()) -
+        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa());
+      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa()) -
           MissingMtpCacheBytes(SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
       for (size_t slot = 1; slot < slot_contexts.size(); ++slot)
-        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, LoopExtraGdn(), LoopExtraQsa());
+        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa());
+      const uint64_t loop_pool_bytes = LoopPoolBytes(context);
+      charge.states_bytes += loop_pool_bytes;
+      charge.new_states_bytes += loop_pool_bytes;
       charge.new_states_bytes += MissingMtpCacheBytes(
           SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
       charge.new_states_bytes += VisionReserveBytes(slot_contexts);
@@ -269,9 +278,9 @@
   void CheckBatch(const std::vector<int>& tokens, const std::vector<int>& streams) const {
     std::vector<size_t> lengths;
     std::vector<int> capacities;
-    for (const auto& s : sequences_) {
-      lengths.push_back(s->hist.size());
-      capacities.push_back(s->capacity);
+    for (size_t s = 0; s < sequences_.size(); ++s) {
+      lengths.push_back(sequences_[s]->hist.size());
+      capacities.push_back(sequences_[s]->EffectiveCapacity(StreamLoop(int(s))));
     }
     const std::string error = BatchError(streams, tokens, lengths, capacities, kMaxRows, kVocab);
     if (!error.empty()) {

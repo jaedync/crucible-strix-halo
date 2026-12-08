@@ -39,7 +39,7 @@ const HINTS: [&str; 7] = [
     "stream_options",
 ];
 /// responses_api.FIELDS without the HINTS.
-const FIELDS: [&str; 24] = [
+const FIELDS: [&str; 27] = [
     "model",
     "input",
     "instructions",
@@ -64,6 +64,9 @@ const FIELDS: [&str; 24] = [
     "top_k",
     "min_p",
     "seed",
+    "crucible_ablate",
+    "crucible_loop",
+    "crucible_loop_passes",
 ];
 /// responses_api.STATE: fields that need server-side state; they must be absent or null.
 const STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
@@ -512,7 +515,18 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     };
     check_fields(body)?;
     let mut result = dict! {"messages" => chat_messages(body)?};
-    for name in ["model", "temperature", "top_p", "top_k", "min_p", "seed", "parallel_tool_calls"] {
+    for name in [
+        "model",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "seed",
+        "parallel_tool_calls",
+        "crucible_ablate",
+        "crucible_loop",
+        "crucible_loop_passes",
+    ] {
         if let Some(v) = body.get(name).filter(|v| !v.is_null()) {
             result.insert(name.into(), v.clone());
         }

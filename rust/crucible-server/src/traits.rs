@@ -65,6 +65,22 @@ pub trait Backend: Send + Sync {
     fn ablate_request(&self) -> bool {
         false
     }
+    /// getattr(backend, "loop_request", False) is True
+    fn loop_request(&self) -> bool {
+        false
+    }
+    /// getattr(backend, "loop_max_passes", 0)
+    fn loop_max_passes(&self) -> i64 {
+        0
+    }
+    /// getattr(backend, "loop_pass_banks", 0)
+    fn loop_pass_banks(&self) -> i64 {
+        0
+    }
+    /// getattr(backend, "loop_ctx", 0)
+    fn loop_ctx(&self) -> i64 {
+        0
+    }
     /// getattr(backend, "constraint_ready", False) is True
     fn constraint_ready(&self) -> bool {
         false

@@ -18,7 +18,8 @@
           if (StreamLoop(spans[i].stream) != mode0) { mixed = true; break; }
         if (mixed) {
           std::vector<SpecPrefix> prefixes;
-          for (const auto& state : sequences_) prefixes.push_back({state->hist.size(), state->capacity, state->retained});
+          for (size_t s = 0; s < sequences_.size(); ++s)
+            prefixes.push_back({sequences_[s]->hist.size(), sequences_[s]->EffectiveCapacity(StreamLoop(int(s))), sequences_[s]->retained});
           size_t total_rows = 0;
           std::vector<size_t> span_off(spans.size(), 0);
           for (size_t i = 0; i < spans.size(); ++i) { span_off[i] = total_rows; total_rows += spans[i].tokens.size(); }
@@ -54,7 +55,8 @@
       }
     }
     std::vector<SpecPrefix> prefixes;
-    for (const auto& state:sequences_) prefixes.push_back({state->hist.size(),state->capacity,state->retained});
+    for (size_t s=0;s<sequences_.size();++s)
+      prefixes.push_back({sequences_[s]->hist.size(),sequences_[s]->EffectiveCapacity(StreamLoop(int(s))),sequences_[s]->retained});
     // Only a pass above kMaxRows rows asks MaxPassRows (it may build the 16-row plans).
     size_t total=0;
     for (const auto& span:spans) total+=span.tokens.size();
