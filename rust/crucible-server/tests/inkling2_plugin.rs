@@ -1,5 +1,6 @@
-//! Phase 3A integration tests for Inkling 2 Mini (`inkling2_loop`) discovery, plugin resolution,
-//! 96 GiB / 128 GiB UMA 1M memory fit, and zero-config CLI startup in `crucible-server`.
+//! Phase 3A/3B integration tests for Inkling 2 Mini (`inkling2_loop`) discovery, plugin resolution,
+//! 96 GiB / 128 GiB UMA 1M memory fit, zero-config CLI startup, and live `BatchedEngineBackend` streaming.
+#![allow(clippy::result_large_err)]
 use crucible_chat::{Dict, Value};
 use crucible_server::cli::formats::{
     self, Inkling2Config, INKLING2_ENGINE_NAME, INKLING2_MAX_POSITION_EMBEDDINGS, INKLING2_MODEL_NAME,
@@ -564,7 +565,7 @@ fn write_synthetic_tiny_dense_ckpt(dir: &Path) {
     let mut sf = Vec::with_capacity(8 + hdr.len() + off);
     sf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
     sf.extend_from_slice(hdr.as_bytes());
-    for (_, (_, _, bytes)) in &tensors {
+    for (_, _, bytes) in tensors.values() {
         sf.extend_from_slice(bytes);
     }
     fs::write(dir.join("model.safetensors"), sf).unwrap();
