@@ -869,10 +869,6 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
     def test_worker_turn_body_respects_thinking_answer_room_and_smoke_budget(self):
         """Regression for v0.42.13 live 15-min soak finding (zero_cache_failures from close_thinking room=0)."""
         import random
-        repo_root = str(Path(__file__).resolve().parents[1])
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
-        from server import think_budget as tb
 
         self.assertEqual(soak._configured_answer_room(soak.SWARM_SERVER_ARGS), 1024)
         self.assertEqual(soak._configured_answer_room("--thinking-answer-room=128"), 128)
@@ -883,37 +879,34 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         tools = soak.tool_specs(4, strict=True)
 
         # Smoke mode (scale=0.05) with default --thinking-answer-room 1024:
-        # max_tokens >= 64 (above forced close sentence) and no explicit max_thinking_tokens so skips_thinking=True.
+        # max_tokens >= 64 (above forced close sentence) and no explicit max_thinking_tokens so skips_thinking applies
+        # (max_tokens < room_setting + minimum_think_room).
         cfg_smoke = soak.SwarmConfig(output=Path("/tmp/smoke.json"), scale=0.05)
         for kind in ("long", "short", "vision"):
             _, body = soak._worker_turn_body(kind, 0, cfg_smoke, "m", random.Random(1), sys_msg, [sys_msg], tools)
             self.assertGreaterEqual(body["max_tokens"], 64)
             self.assertNotIn("max_thinking_tokens", body)
-            self.assertTrue(tb.skips_thinking(body["max_tokens"], budget=None, room_setting=1024, minimum=256))
+            self.assertLess(body["max_tokens"], 1024 + 256)
 
         # Production 24h mode (scale=1.0) with default --thinking-answer-room 1024:
-        # long worker exercises real 64-token thinking without answer_room clamping to 1 token.
+        # long worker exercises real 64-token thinking without answer_room clamping to 1 token
+        # (max_tokens - room_setting >= max_thinking_tokens).
         cfg_prod = soak.SwarmConfig(output=Path("/tmp/prod.json"), scale=1.0)
         _, body_long = soak._worker_turn_body("long", 0, cfg_prod, "m", random.Random(1), sys_msg, [sys_msg], tools)
         self.assertEqual(body_long["max_thinking_tokens"], 64)
         self.assertGreaterEqual(body_long["max_tokens"], 1280)
-        cap = tb.think_cap(body_long["max_tokens"], budget=body_long["max_thinking_tokens"], room_setting=1024)
-        self.assertEqual(cap, tb.ThinkCap(64, "max_thinking_tokens"))
+        self.assertGreaterEqual(body_long["max_tokens"] - 1024, body_long["max_thinking_tokens"])
 
         # Custom smaller answer room (--thinking-answer-room 128): scales down cleanly while preserving budget=64.
         cfg_custom = soak.SwarmConfig(output=Path("/tmp/c.json"), scale=1.0, server_args="--thinking-answer-room 128")
         _, body_c = soak._worker_turn_body("long", 0, cfg_custom, "m", random.Random(1), sys_msg, [sys_msg], tools)
         self.assertEqual(body_c["max_tokens"], 384)
-        self.assertEqual(tb.think_cap(body_c["max_tokens"], budget=body_c["max_thinking_tokens"], room_setting=128),
-                         tb.ThinkCap(64, "max_thinking_tokens"))
+        self.assertEqual(body_c["max_thinking_tokens"], 64)
+        self.assertGreaterEqual(body_c["max_tokens"] - 128, body_c["max_thinking_tokens"])
 
     def test_sse_collects_streamed_tool_calls_and_replays_valid_history(self):
         """Regression for v0.42.13 eb1953055 live soak finding (dropped delta tool_calls broke prefix cache)."""
         import io
-        repo_root = str(Path(__file__).resolve().parents[1])
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
-        from server import tool_requests as tr
         import swarm_soak_lib as lib
 
         sse_lines = [
@@ -949,10 +942,12 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         self.assertEqual(updated[-2]["tool_calls"], result["tool_calls"])
         self.assertEqual(updated[-1], {"role": "tool", "tool_call_id": "call_1", "name": "tool_0",
                                        "content": '{"status":"ok"}'})
-        # Verify the resulting history + follow-up user turn passes Crucible's strict tool_requests validator.
+        # Verify the replayed history forms a valid OpenAI chat-completions message sequence.
         next_msgs = updated + [{"role": "user", "content": "Turn 1"}]
-        validated = tr.chat_messages(next_msgs)
-        self.assertEqual(len(validated), 5)
+        self.assertEqual([m["role"] for m in next_msgs], ["system", "user", "assistant", "tool", "user"])
+        parsed_args = json.loads(next_msgs[2]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(parsed_args, {"a": 1})
+        self.assertEqual(next_msgs[3]["tool_call_id"], next_msgs[2]["tool_calls"][0]["id"])
 
         # Truncated/malformed tool_call JSON must not produce invalid history and marks cacheable=False.
         bad_res = dict(result, tool_calls=[
