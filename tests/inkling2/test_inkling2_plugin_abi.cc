@@ -1,0 +1,411 @@
+// End-to-end host dlopen ABI verification for libcrucible_inkling2_host.so (crucible_plugin_v1).
+// Verifies symbol table handshake, fail-closed family checks, dense kInkling2Tiny engine/session lifecycle,
+// and batch-v1 serve ready/ping/shutdown lines without any GPU or ROCm dependency.
+#include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/ffi/inkling2_backend.h"
+#include "../../engine/model/inkling2/geometry.h"
+#include "../../engine/model/inkling2/tensors.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::inkling2;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                        \
+  do {                                                                                     \
+    if (!(cond)) {                                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                 \
+      ++g_failures;                                                                        \
+    }                                                                                      \
+  } while (0)
+
+struct TensorBlob {
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+static uint16_t F32ToBf16(float x) {
+  uint32_t u = 0;
+  std::memcpy(&u, &x, sizeof(u));
+  uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7FFFu + lsb;
+  return uint16_t(u >> 16);
+}
+
+static TensorBlob MakeBf16Blob(const std::vector<int64_t>& shape, uint32_t seed, float scale = 0.05f) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= size_t(d);
+  TensorBlob b{"BF16", shape, std::vector<uint8_t>(n * 2)};
+  uint32_t s = seed ? seed : 1u;
+  for (size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const float v = (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * scale;
+    const uint16_t bf = F32ToBf16(v);
+    std::memcpy(b.bytes.data() + i * 2, &bf, 2);
+  }
+  return b;
+}
+
+static TensorBlob MakeConstBf16(const std::vector<int64_t>& shape, float val) {
+  size_t n = 1;
+  for (int64_t d : shape) n *= size_t(d);
+  TensorBlob b{"BF16", shape, std::vector<uint8_t>(n * 2)};
+  const uint16_t bf = F32ToBf16(val);
+  for (size_t i = 0; i < n; ++i) std::memcpy(b.bytes.data() + i * 2, &bf, 2);
+  return b;
+}
+
+static void WriteSyntheticTinyCheckpoint(const fs::path& dir) {
+  fs::create_directories(dir);
+  const auto& g = kInkling2Tiny;
+  const int d = g.hidden;
+  const int qd = g.q_heads * g.head_dim;
+  const int kvd = g.kv_heads * g.head_dim;
+  const int rd = g.q_heads * g.d_rel;
+
+  {
+    std::ofstream cfg(dir / "config.json");
+    cfg << R"({
+      "model_type": "inkling2_loop",
+      "text_config": {
+        "model_type": "inkling2_loop",
+        "hidden_size": 32,
+        "num_hidden_layers": 8,
+        "model_max_length": 64
+      }
+    })";
+  }
+
+  std::map<std::string, TensorBlob> t;
+  t["model.llm.embed.weight"] = MakeBf16Blob({g.vocab, d}, 1, 0.1f);
+  t["model.llm.embed_norm.weight"] = MakeConstBf16({d}, 1.0f);
+  t["model.llm.norm.weight"] = MakeConstBf16({d}, 1.0f);
+  t["model.llm.unembed.weight"] = MakeBf16Blob({g.unpadded_vocab, d}, 2, 0.1f);
+  t["model.llm.attn_res.output_query"] = MakeBf16Blob({d}, 3, 0.05f);
+  t["model.llm.middle_cycle_cross_pass_queries"] = MakeBf16Blob({2 * g.LoopLen(), d}, 4, 0.05f);
+  t["model.llm.middle_cycle_cross_pass_kv_queries"] = MakeBf16Blob({2 * g.LoopLen(), d}, 5, 0.05f);
+
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string lp = "model.llm.layers." + std::to_string(l) + ".";
+    const uint32_t seed = uint32_t(100 + l * 41);
+    t["model.llm.attn_res.mlp_queries." + std::to_string(l)] = MakeBf16Blob({d}, seed + 1);
+    if (l > 0) {
+      const std::string qn = "model.llm.attn_res.attn_queries." + std::to_string(AttnQueryIndexForLayer(l));
+      t[qn] = g.IsFullAttn(l) ? MakeBf16Blob({3, d}, seed + 2) : MakeBf16Blob({d}, seed + 2);
+    }
+    t[lp + "attn.wq_du.weight"] = MakeBf16Blob({qd, d}, seed + 3);
+    t[lp + "attn.wk_dv.weight"] = MakeBf16Blob({kvd, d}, seed + 4);
+    t[lp + "attn.wv_dv.weight"] = MakeBf16Blob({kvd, d}, seed + 5);
+    t[lp + "attn.wo_ud.weight"] = MakeBf16Blob({d, qd}, seed + 6);
+    t[lp + "attn.gate_attn.weight"] = MakeBf16Blob({qd, d}, seed + 7);
+    t[lp + "attn.wr_du.weight"] = MakeBf16Blob({rd, d}, seed + 8);
+    t[lp + "attn.attn_sink_proj.weight"] = MakeBf16Blob({g.q_heads, d}, seed + 9);
+    t[lp + "attn.q_l2_clip.scale"] = MakeConstBf16({g.q_heads, g.head_dim}, 1.0f);
+    t[lp + "attn.rel_l2_clip.scale"] = MakeConstBf16({g.q_heads, g.d_rel}, 1.0f);
+    const int rel_ext = g.IsFullAttn(l) ? g.rel_extent : g.sliding_window;
+    t[lp + "attn.rel_logits_proj.proj"] = MakeBf16Blob({g.d_rel, rel_ext}, seed + 10);
+    if (g.IsFullAttn(l)) {
+      t[lp + "attn.k_sconv.static_w"] = MakeBf16Blob({g.sconv_kernel, kvd}, seed + 11);
+      t[lp + "attn.k_sconv.weight_proj"] = MakeBf16Blob({g.kv_heads * g.sconv_kernel, d}, seed + 12);
+      t[lp + "attn.v_sconv.static_w"] = MakeBf16Blob({g.sconv_kernel, kvd}, seed + 13);
+      t[lp + "attn.v_sconv.weight_proj"] = MakeBf16Blob({g.kv_heads * g.sconv_kernel, d}, seed + 14);
+      t[lp + "q_input_norm.weight"] = MakeConstBf16({d}, 1.0f);
+      t[lp + "k_input_norm.weight"] = MakeConstBf16({d}, 1.0f);
+      t[lp + "v_input_norm.weight"] = MakeConstBf16({d}, 1.0f);
+    } else {
+      t[lp + "attn.k_sconv.weight"] = MakeBf16Blob({kvd, 1, g.sconv_kernel}, seed + 11);
+      t[lp + "attn.v_sconv.weight"] = MakeBf16Blob({kvd, 1, g.sconv_kernel}, seed + 12);
+      t[lp + "attn_norm.weight"] = MakeConstBf16({d}, 1.0f);
+    }
+    t[lp + "attn_sconv.weight"] = MakeBf16Blob({d, 1, g.sconv_kernel}, seed + 15);
+    t[lp + "mlp_norm.weight"] = MakeConstBf16({d}, 1.0f);
+    t[lp + "mlp_sconv.weight"] = MakeBf16Blob({d, 1, g.sconv_kernel}, seed + 16);
+    t[lp + "mlp.gate.weight"] = MakeBf16Blob({g.n_experts, d}, seed + 17);
+    t[lp + "mlp.gate.bias"] = MakeBf16Blob({g.n_experts}, seed + 18);
+    t[lp + "mlp.experts.w13_weight"] = MakeBf16Blob({g.n_experts, 2 * g.moe_inter, d}, seed + 19);
+    t[lp + "mlp.experts.w2_weight"] = MakeBf16Blob({g.n_experts, d, g.moe_inter}, seed + 20);
+    if (g.IsLoopLayer(l)) {
+      for (const char* tag : {"attn", "k", "v", "mlp"}) {
+        const std::string cp = lp + "controllers." + tag + ".";
+        t[cp + "down_weight"] = MakeBf16Blob({g.loop_gate_rank, 2 * d}, seed + 21);
+        t[cp + "gain_weight"] = MakeBf16Blob({d, g.loop_gate_rank}, seed + 22);
+        t[cp + "forget_weight"] = MakeBf16Blob({d, g.loop_gate_rank}, seed + 23);
+      }
+    }
+  }
+
+  std::string hdr = "{";
+  std::string wmap = "{\"weight_map\":{";
+  size_t offset = 0;
+  bool first = true;
+  for (const auto& [name, blob] : t) {
+    if (!first) {
+      hdr += ",";
+      wmap += ",";
+    }
+    first = false;
+    const size_t end = offset + blob.bytes.size();
+    hdr += "\"" + name + "\":{\"dtype\":\"" + blob.dtype + "\",\"shape\":[";
+    for (size_t i = 0; i < blob.shape.size(); ++i) {
+      if (i) hdr += ",";
+      hdr += std::to_string(blob.shape[i]);
+    }
+    hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(end) + "]}";
+    wmap += "\"" + name + "\":\"model.safetensors\"";
+    offset = end;
+  }
+  hdr += "}";
+  wmap += "}}";
+
+  std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+  const uint64_t hdr_len = uint64_t(hdr.size());
+  sf.write(reinterpret_cast<const char*>(&hdr_len), 8);
+  sf.write(hdr.data(), std::streamsize(hdr.size()));
+  for (const auto& [_, blob] : t) {
+    sf.write(reinterpret_cast<const char*>(blob.bytes.data()), std::streamsize(blob.bytes.size()));
+  }
+  std::ofstream idx(dir / "model.safetensors.index.json", std::ios::binary);
+  idx << wmap;
+}
+
+static void CollectLine(const char* line, size_t len, void* ud) {
+  auto* lines = static_cast<std::vector<std::string>*>(ud);
+  lines->emplace_back(line, len);
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: %s /path/to/libcrucible_inkling2_host.so\n", argv[0]);
+    return 2;
+  }
+  void* handle = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    std::fprintf(stderr, "dlopen failed: %s\n", ::dlerror());
+    return 1;
+  }
+  auto entry = reinterpret_cast<crucible_plugin_v1_fn>(::dlsym(handle, CRUCIBLE_PLUGIN_ENTRY_SYMBOL));
+  CHECK(entry != nullptr);
+  if (!entry) return 1;
+
+  // Fail-closed ABI checks.
+  CHECK(entry(nullptr) == CRUCIBLE_E_INVALID_ARGUMENT);
+  crucible_plugin_v1_t bad{};
+  bad.struct_size = sizeof(crucible_plugin_v1_t) - 8;
+  CHECK(entry(&bad) == CRUCIBLE_E_ABI);
+
+  crucible_plugin_v1_t p{};
+  p.struct_size = sizeof(crucible_plugin_v1_t);
+  CHECK(entry(&p) == CRUCIBLE_OK);
+  CHECK(p.abi_version == CRUCIBLE_PLUGIN_ABI_VERSION);
+  CHECK(p.family_name != nullptr && std::strcmp(p.family_name, CRUCIBLE_PLUGIN_FAMILY_INKLING2) == 0);
+  CHECK(p.c_abi_version != nullptr && p.c_abi_version() == CRUCIBLE_ABI_VERSION);
+  CHECK(p.last_error != nullptr && p.engine_load != nullptr && p.serve_start != nullptr);
+
+  const fs::path tmp = fs::temp_directory_path() / ("crucible_inkling2_plugin_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  // Non-Inkling2 checkpoint fails closed with CRUCIBLE_E_CONFIG.
+  const fs::path wrong_dir = tmp / "not_inkling2";
+  fs::create_directories(wrong_dir);
+  {
+    std::ofstream f(wrong_dir / "config.json");
+    f << R"({"model_type": "qwen3_next"})";
+  }
+  {
+    crucible_load_cfg_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    const std::string wrong_s = wrong_dir.string();
+    cfg.checkpoint = wrong_s.c_str();
+    cfg.context = 32;
+    crucible_engine_t* eng = nullptr;
+    CHECK(p.engine_load(&cfg, &eng) == CRUCIBLE_E_CONFIG);
+    CHECK(eng == nullptr);
+    char err[256] = {};
+    CHECK(p.last_error(err, sizeof(err)) > 0);
+  }
+
+  // H4 regression: out-of-int32 JSON integers in config.json fail closed with CRUCIBLE_E_CONFIG.
+  const fs::path trunc_dir = tmp / "trunc_cfg";
+  fs::create_directories(trunc_dir);
+  {
+    std::ofstream f(trunc_dir / "config.json");
+    f << R"({"model_type":"inkling2_loop","text_config":{"hidden_size":4294967328,"num_hidden_layers":8}})";
+  }
+  {
+    crucible_load_cfg_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    const std::string s = trunc_dir.string();
+    cfg.checkpoint = s.c_str();
+    cfg.context = 32;
+    crucible_engine_t* eng = nullptr;
+    CHECK(p.engine_load(&cfg, &eng) == CRUCIBLE_E_CONFIG);
+    CHECK(eng == nullptr);
+  }
+
+  // Valid dense kInkling2Tiny checkpoint loads, reports EngineInfo, creates a session, and serves batch-v1.
+  const fs::path tiny_dir = tmp / "inkling2_tiny";
+  WriteSyntheticTinyCheckpoint(tiny_dir);
+  const std::string tiny_s = tiny_dir.string();
+
+  // H2 + M2 regressions: negative --ctx, trailing garbage, missing flag value, and --streams > 8 fail closed.
+  {
+    const std::vector<std::vector<const char*>> bad_args_cases = {
+        {"--ctx", "-5", "--streams", "2"},
+        {"--ctx", "0", "--streams", "2"},
+        {"--ctx", "32abc", "--streams", "2"},
+        {"--streams", "9", "--ctx", "32"},
+        {"--streams", "2", "--ctx"},
+    };
+    for (const auto& a : bad_args_cases) {
+      crucible_serve_cfg_t scfg{};
+      scfg.struct_size = sizeof(scfg);
+      scfg.checkpoint = tiny_s.c_str();
+      scfg.args = a.data();
+      scfg.n_args = a.size();
+      std::vector<std::string> lines;
+      crucible_serve_t* srv = nullptr;
+      int32_t exit_code = 0;
+      CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_E_INVALID_ARGUMENT);
+      CHECK(srv == nullptr);
+      CHECK(exit_code == 2);
+    }
+  }
+
+  // H5 + M2 regressions: atomic Step() and fail-closed interleaved Prefill on Inkling2HostSession.
+  {
+    crucible::ffi::LoadConfig lc;
+    lc.checkpoint = tiny_s;
+    lc.context = 32;
+    crucible::ffi::inkling2::Inkling2HostEngine eng(lc);
+    crucible::ffi::SessionConfig sc;
+    sc.slots = 2;
+    auto sess = eng.CreateSession(sc);
+    crucible::ffi::OpenRequest r1;
+    r1.ids = {3, 5, 7};
+    r1.max_tokens = 2;
+    crucible::ffi::OpenRequest r2;
+    r2.ids = {4, 6};
+    r2.max_tokens = 2;
+    sess->Open(1, r1);
+    sess->Open(2, r2);
+    // M2: non-empty decoders in Prefill must fail closed.
+    bool saw_interleave_err = false;
+    try {
+      sess->Prefill(1, {2}, 1, {});
+    } catch (const crucible::ffi::Failure& f) {
+      saw_interleave_err = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+    }
+    CHECK(saw_interleave_err);
+    // Prefill request 1 cleanly, leaving request 2 unprefilled.
+    auto ev1 = sess->Prefill(1, {}, 0, {});
+    CHECK(!ev1.empty() && ev1[0].kind == CRUCIBLE_EVENT_TOKEN);
+    // H5: Step({1, 2}) must fail atomically WITHOUT advancing or erasing request 1!
+    bool saw_step_err = false;
+    try {
+      sess->Step({1, 2});
+    } catch (const crucible::ffi::Failure& f) {
+      saw_step_err = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+    }
+    CHECK(saw_step_err);
+    CHECK(!sess->Poisoned());
+    // Request 1 must still be alive and complete cleanly on Step({1}).
+    auto ev_after = sess->Step({1});
+    CHECK(ev_after.size() == 2 && ev_after[0].kind == CRUCIBLE_EVENT_TOKEN && ev_after[1].kind == CRUCIBLE_EVENT_DONE);
+  }
+
+  {
+    crucible_load_cfg_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.checkpoint = tiny_s.c_str();
+    cfg.context = 32;
+    crucible_engine_t* eng = nullptr;
+    CHECK(p.engine_load(&cfg, &eng) == CRUCIBLE_OK);
+    CHECK(eng != nullptr);
+
+    crucible_engine_info_t info{};
+    info.struct_size = sizeof(info);
+    CHECK(p.engine_get_info(eng, &info) == CRUCIBLE_OK);
+    CHECK(info.vocab == kInkling2Tiny.unpadded_vocab);
+    CHECK(info.context == 32);
+    CHECK(info.layers == kInkling2Tiny.layers);
+    CHECK(info.hidden == kInkling2Tiny.hidden);
+    CHECK(info.eos == kInkling2Tiny.eos);
+    CHECK(info.is_fake == 0);
+
+    crucible_session_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.slots = 2;
+    crucible_session_t* sess = nullptr;
+    CHECK(p.session_create(eng, &scfg, &sess) == CRUCIBLE_OK);
+    CHECK(sess != nullptr);
+
+    crucible_session_info_t sinfo{};
+    sinfo.struct_size = sizeof(sinfo);
+    CHECK(p.session_get_info(sess, &sinfo) == CRUCIBLE_OK);
+    CHECK(sinfo.slots == 2);
+    CHECK(sinfo.context == 32);
+
+    CHECK(p.session_free(sess) == CRUCIBLE_OK);
+    CHECK(p.engine_free(eng) == CRUCIBLE_OK);
+  }
+
+  // Serve line (H2 batch-v1 compliance): ready with prefill_rows/slot_contexts/ping -> {"op":"ping"} -> batch_end.
+  {
+    const char* args[] = {"--ctx", "32", "--streams", "2", "--prefill", "128"};
+    crucible_serve_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.checkpoint = tiny_s.c_str();
+    scfg.args = args;
+    scfg.n_args = 6;
+    std::vector<std::string> lines;
+    crucible_serve_t* srv = nullptr;
+    int32_t exit_code = -1;
+    CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
+    CHECK(srv != nullptr);
+    CHECK(exit_code == 0);
+    CHECK(!lines.empty());
+    if (!lines.empty()) {
+      CHECK(lines[0].find("\"family\":\"inkling2\"") != std::string::npos);
+      CHECK(lines[0].find("\"prefill_rows\":128") != std::string::npos);
+      CHECK(lines[0].find("\"slot_contexts\":[32,32]") != std::string::npos);
+      CHECK(lines[0].find("\"ping\":true") != std::string::npos);
+      CHECK(lines[0].find("\"line_bytes\":") != std::string::npos);
+    }
+
+    const std::string ping = R"({"op":"ping"})";
+    CHECK(p.serve_command(srv, ping.data(), ping.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 2 && lines[1].find("\"event\":\"batch_end\"") != std::string::npos &&
+          lines[1].find("\"op\":\"ping\"") != std::string::npos);
+
+    const std::string shut = R"({"op":"shutdown"})";
+    CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 3 && lines[2].find("\"op\":\"shutdown\"") != std::string::npos);
+
+    int32_t stop_code = -1;
+    CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
+    CHECK(stop_code == 0);
+  }
+
+  fs::remove_all(tmp);
+  ::dlclose(handle);
+  if (g_failures != 0) {
+    std::fprintf(stderr, "FAILED: %d assertions\n", g_failures);
+    return 1;
+  }
+  std::printf("PASS: test_inkling2_plugin_abi\n");
+  return 0;
+}

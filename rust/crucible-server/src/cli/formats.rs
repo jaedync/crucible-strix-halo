@@ -20,6 +20,69 @@ pub const GENERATION_SAMPLING: [&str; 4] = ["temperature", "top_k", "top_p", "mi
 pub const GENERATION_OTHER: [&str; 6] =
     ["bos_token_id", "eos_token_id", "pad_token_id", "do_sample", "transformers_version", "_from_model_config"];
 
+// ---- inkling2_format ----
+pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
+pub const INKLING2_TEXT_MODEL_TYPE: &str = "inkling2_loop_text";
+pub const INKLING2_ENGINE_NAME: &str = "crucible-inkling2";
+pub const INKLING2_MODEL_NAME: &str = "inkling2-mini";
+pub const INKLING2_HIDDEN_SIZE: i64 = 2304;
+pub const INKLING2_NUM_LAYERS: i64 = 24;
+pub const INKLING2_KV_HEADS: i64 = 8;
+pub const INKLING2_HEAD_DIM: i64 = 128;
+pub const INKLING2_SLIDING_WINDOW: i64 = 1024;
+pub const INKLING2_SCONV_KERNEL: i64 = 4;
+pub const INKLING2_MAX_POSITION_EMBEDDINGS: i64 = 1_048_576;
+pub const INKLING2_MTP_SLIDING_LAYERS: i64 = 2;
+pub const INKLING2_MTP_FULL_LAYERS: i64 = 1;
+pub const INKLING2_MTP_BLOCK_SIZE: i64 = 8;
+
+/// Validated Inkling 2 Mini (`inkling2_loop`) config.json fields used by CLI discovery and 1M UMA memory fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inkling2Config {
+    pub hidden_size: i64,
+    pub num_hidden_layers: i64,
+    pub logical_apps: i64,
+    pub total_full_apps: i64,
+    pub total_sliding_apps: i64,
+    pub kv_heads: i64,
+    pub head_dim: i64,
+    pub sliding_window: i64,
+    pub sconv_kernel: i64,
+    pub max_position_embeddings: i64,
+    pub has_mtp: bool,
+    pub mtp_full_layers: i64,
+    pub mtp_sliding_layers: i64,
+    pub mtp_sliding_window: i64,
+    pub mtp_kv_heads: i64,
+    pub mtp_head_dim: i64,
+    pub mtp_block_size: i64,
+}
+
+impl Inkling2Config {
+    /// Canonical Inkling 2 Mini geometry (`thinkingmachines/Inkling-2-Mini`).
+    pub fn mini(has_mtp: bool) -> Self {
+        Inkling2Config {
+            hidden_size: INKLING2_HIDDEN_SIZE,
+            num_hidden_layers: INKLING2_NUM_LAYERS,
+            logical_apps: 48,
+            total_full_apps: 8,
+            total_sliding_apps: 40,
+            kv_heads: INKLING2_KV_HEADS,
+            head_dim: INKLING2_HEAD_DIM,
+            sliding_window: INKLING2_SLIDING_WINDOW,
+            sconv_kernel: INKLING2_SCONV_KERNEL,
+            max_position_embeddings: INKLING2_MAX_POSITION_EMBEDDINGS,
+            has_mtp,
+            mtp_full_layers: INKLING2_MTP_FULL_LAYERS,
+            mtp_sliding_layers: INKLING2_MTP_SLIDING_LAYERS,
+            mtp_sliding_window: INKLING2_SLIDING_WINDOW,
+            mtp_kv_heads: INKLING2_KV_HEADS,
+            mtp_head_dim: INKLING2_HEAD_DIM,
+            mtp_block_size: INKLING2_MTP_BLOCK_SIZE,
+        }
+    }
+}
+
 // ---- qwen4_format ----
 pub const QWEN4_ENGINE_NAME: &str = "crucible-qwen4";
 pub const QWEN4_MODEL_NAME: &str = "qwen4-35b-a3b";
@@ -542,6 +605,175 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
 /// is_qwen4: config.json identifies a Qwen4 MoE (35B-A3B) or Qwen4 dense (27B) model.
 pub fn is_qwen4(checkpoint: &Path) -> bool {
     is_qwen4_moe(checkpoint) || is_qwen4_dense(checkpoint)
+}
+
+/// is_inkling2: config.json names top-level model_type `"inkling2_loop"`.
+pub fn is_inkling2(checkpoint: &Path) -> bool {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
+    config.get("model_type").and_then(Value::as_str) == Some(INKLING2_MODEL_TYPE)
+}
+
+fn require_inkling2_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Result<i64, String> {
+    let Some(val) = cfg.get(key) else { return Ok(default) };
+    match val {
+        Value::Int(i) if (0..=MAX_DENSE_INT).contains(i) => Ok(*i),
+        Value::Int(i) => Err(format!("inkling2 field {key} out of range: {i}")),
+        Value::Big(s) => Err(format!("inkling2 field {key} out of range: {s}")),
+        other => Err(format!("inkling2 field {key} must be an integer, got {}", value_type_name(other))),
+    }
+}
+
+/// Parse and fail-closed validate an Inkling 2 (`inkling2_loop`) config.json for CLI startup and 1M UMA memory fit.
+pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else {
+        return Err(format!("checkpoint {} is not an inkling2_loop model", checkpoint.display()));
+    };
+    if config.get("model_type").and_then(Value::as_str) != Some(INKLING2_MODEL_TYPE) {
+        return Err(format!("checkpoint {} is not an inkling2_loop model", checkpoint.display()));
+    }
+    let text_cfg = match config.get("text_config") {
+        None | Some(Value::Null) => &config,
+        Some(Value::Dict(t)) => t,
+        Some(_) => return Err("inkling2 text_config must be an object or null".into()),
+    };
+    match text_cfg.get("model_type") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == INKLING2_TEXT_MODEL_TYPE || s == INKLING2_MODEL_TYPE => {}
+        Some(other) => return Err(format!("unsupported inkling2 text model_type: {other:?}")),
+    }
+
+    let hidden_size = require_inkling2_int(text_cfg, "hidden_size", INKLING2_HIDDEN_SIZE)?;
+    let num_layers = require_inkling2_int(text_cfg, "num_hidden_layers", INKLING2_NUM_LAYERS)?;
+    let kv_heads = require_inkling2_int(text_cfg, "num_key_value_heads", INKLING2_KV_HEADS)?;
+    let head_dim = require_inkling2_int(text_cfg, "head_dim", INKLING2_HEAD_DIM)?;
+    let sliding_window = require_inkling2_int(text_cfg, "sliding_window_size", INKLING2_SLIDING_WINDOW)?;
+    let sconv_kernel = require_inkling2_int(text_cfg, "sconv_kernel_size", INKLING2_SCONV_KERNEL)?;
+    let max_pos = require_inkling2_int(text_cfg, "model_max_length", INKLING2_MAX_POSITION_EMBEDDINGS)?;
+    if hidden_size <= 0 || !(1..=1024).contains(&num_layers) || kv_heads <= 0 || head_dim <= 0 {
+        return Err("inkling2 text_config dimensions must be positive".into());
+    }
+    if sliding_window <= 0 || sconv_kernel <= 0 || max_pos <= 0 || max_pos > INKLING2_MAX_POSITION_EMBEDDINGS {
+        return Err(format!("inkling2 requires sliding_window/sconv > 0 and model_max_length in [1, 1048576], got {max_pos}"));
+    }
+
+    let (core_start, core_end, num_passes) = match text_cfg.get("loop_config") {
+        None | Some(Value::Null) if num_layers == INKLING2_NUM_LAYERS => (6, 18, 3),
+        None | Some(Value::Null) => {
+            return Err(format!("inkling2 requires explicit loop_config when num_hidden_layers ({num_layers}) != 24"));
+        }
+        Some(Value::Dict(lc)) => (
+            require_inkling2_int(lc, "core_start", 6)?,
+            require_inkling2_int(lc, "core_end", 18)?,
+            require_inkling2_int(lc, "num_passes", 3)?,
+        ),
+        Some(_) => return Err("inkling2 loop_config must be an object or null".into()),
+    };
+    if num_passes < 1 || core_start <= 0 || core_start >= core_end || core_end > num_layers {
+        return Err(format!("inkling2 invalid loop_config: core=[{core_start}, {core_end}), passes={num_passes}, layers={num_layers}"));
+    }
+    let loop_len = core_end - core_start;
+    let logical_apps = num_layers + (num_passes - 1) * loop_len;
+
+    let mut is_local = vec![false; num_layers as usize];
+    match text_cfg.get("local_layer_ids") {
+        None | Some(Value::Null) => {
+            for (l, flag) in is_local.iter_mut().enumerate() {
+                *flag = (l + 1) % 6 != 0;
+            }
+        }
+        Some(Value::List(ids)) => {
+            for entry in ids {
+                let Value::Int(idx) = entry else {
+                    return Err("inkling2 local_layer_ids entries must be integers".into());
+                };
+                if *idx < 0 || *idx >= num_layers {
+                    return Err(format!("inkling2 local_layer_ids index out of range: {idx}"));
+                }
+                if is_local[*idx as usize] {
+                    return Err(format!("inkling2 duplicate local_layer_ids entry: {idx}"));
+                }
+                is_local[*idx as usize] = true;
+            }
+        }
+        Some(_) => return Err("inkling2 local_layer_ids must be a list of integers".into()),
+    }
+    let mut total_full_apps: i64 = 0;
+    for (l, &local) in is_local.iter().enumerate() {
+        if !local {
+            let in_loop = (l as i64) >= core_start && (l as i64) < core_end;
+            total_full_apps += if in_loop { num_passes } else { 1 };
+        }
+    }
+    let total_sliding_apps = logical_apps - total_full_apps;
+
+    let mtp_file_present = checkpoint.join("mtp.safetensors").is_file();
+    let (has_mtp, mtp_full_layers, mtp_sliding_layers, mtp_sliding_window, mtp_kv_heads, mtp_head_dim, mtp_block_size) =
+        match config.get("mtp_config") {
+            None | Some(Value::Null) => (
+                mtp_file_present,
+                INKLING2_MTP_FULL_LAYERS,
+                INKLING2_MTP_SLIDING_LAYERS,
+                sliding_window,
+                kv_heads,
+                head_dim,
+                INKLING2_MTP_BLOCK_SIZE,
+            ),
+            Some(Value::Dict(mc)) => {
+                let ml = require_inkling2_int(mc, "num_hidden_layers", 3)?;
+                let mkv = require_inkling2_int(mc, "num_key_value_heads", kv_heads)?;
+                let mhd = require_inkling2_int(mc, "head_dim", head_dim)?;
+                let mwin = require_inkling2_int(mc, "sliding_window_size", sliding_window)?;
+                let mbs = require_inkling2_int(mc, "block_size", INKLING2_MTP_BLOCK_SIZE)?;
+                if !(1..=8).contains(&ml) || mkv <= 0 || mhd <= 0 || mwin <= 0 || !(2..=64).contains(&mbs) {
+                    return Err(
+                        "inkling2 mtp_config requires num_hidden_layers in 1..=8, positive dims, and block_size in 2..=64"
+                            .into(),
+                    );
+                }
+                let m_local = match mc.get("local_layer_ids") {
+                    None | Some(Value::Null) => (ml - 1).max(0),
+                    Some(Value::List(ids)) => {
+                        let mut seen = vec![false; ml as usize];
+                        for entry in ids {
+                            let Value::Int(idx) = entry else {
+                                return Err("inkling2 mtp_config local_layer_ids must be integers".into());
+                            };
+                            if *idx < 0 || *idx >= ml {
+                                return Err(format!("inkling2 mtp_config local_layer_ids out of range: {idx}"));
+                            }
+                            if seen[*idx as usize] {
+                                return Err(format!("inkling2 mtp_config duplicate local_layer_ids entry: {idx}"));
+                            }
+                            seen[*idx as usize] = true;
+                        }
+                        seen.into_iter().filter(|&b| b).count() as i64
+                    }
+                    Some(_) => return Err("inkling2 mtp_config local_layer_ids must be a list".into()),
+                };
+                (true, ml - m_local, m_local, mwin, mkv, mhd, mbs)
+            }
+            Some(_) => return Err("inkling2 mtp_config must be an object or null".into()),
+        };
+
+    Ok(Inkling2Config {
+        hidden_size,
+        num_hidden_layers: num_layers,
+        logical_apps,
+        total_full_apps,
+        total_sliding_apps,
+        kv_heads,
+        head_dim,
+        sliding_window,
+        sconv_kernel,
+        max_position_embeddings: max_pos,
+        has_mtp,
+        mtp_full_layers,
+        mtp_sliding_layers,
+        mtp_sliding_window,
+        mtp_kv_heads,
+        mtp_head_dim,
+        mtp_block_size,
+    })
 }
 
 /// generation_defaults: the server sampling defaults of generation_config.json. No file gives []. A bad file gives

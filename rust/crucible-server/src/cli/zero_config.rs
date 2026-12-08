@@ -7,6 +7,7 @@
 use super::argparse::Kind;
 use super::formats;
 use super::hf_hub::{self, HfOptions};
+use super::memory_fit;
 use super::mtp_fetch::{self, MtpFetchOptions};
 use super::options;
 use super::plugin_link;
@@ -43,11 +44,17 @@ pub struct PreFlightFlags {
     pub help_or_version: bool,
     pub serial: bool,
     pub has_streams: bool,
+    pub explicit_streams: Option<i64>,
     pub has_ctx: bool,
+    pub explicit_ctx: Option<i64>,
     pub has_short_streams: bool,
+    pub explicit_short_streams: Option<i64>,
     pub has_short_ctx: bool,
+    pub explicit_short_ctx: Option<i64>,
     pub has_cache_mib: bool,
+    pub explicit_cache_mib: Option<i64>,
     pub has_host_reserve: bool,
+    pub explicit_host_reserve_mib: Option<i64>,
     pub has_dflash: bool,
 }
 
@@ -107,12 +114,33 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                 }
                 "-h" | "--help" | "--version" => flags.help_or_version = true,
                 "--serial" => flags.serial = true,
-                "--streams" => flags.has_streams = true,
-                "--ctx" => flags.has_ctx = true,
-                "--short-streams" => flags.has_short_streams = true,
-                "--short-ctx" => flags.has_short_ctx = true,
-                "--conversation-cache-mib" => flags.has_cache_mib = true,
-                "--host-reserve-mib" => flags.has_host_reserve = true,
+                "--streams" => {
+                    flags.has_streams = true;
+                    flags.explicit_streams = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--ctx" => {
+                    flags.has_ctx = true;
+                    flags.explicit_ctx = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--short-streams" => {
+                    flags.has_short_streams = true;
+                    flags.explicit_short_streams =
+                        inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--short-ctx" => {
+                    flags.has_short_ctx = true;
+                    flags.explicit_short_ctx =
+                        inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--conversation-cache-mib" => {
+                    flags.has_cache_mib = true;
+                    flags.explicit_cache_mib = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--host-reserve-mib" => {
+                    flags.has_host_reserve = true;
+                    flags.explicit_host_reserve_mib =
+                        inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
                 "--dflash" => flags.has_dflash = true,
                 _ => {}
             }
@@ -189,8 +217,10 @@ pub fn prepare_serve_with(
     }
     let ple_host_active = set_ple_host || existing_ple_env == Some("1");
 
-    // 3. Native Rust mtp_fc_hidden_bf16.safetensors fetch (unless --no-auto-mtp or --dflash)
-    if !flags.no_auto_mtp && !flags.has_dflash {
+    let is_inkling2 = formats::is_inkling2(&ckpt);
+
+    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2 DSpark)
+    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
         if let Some(sha) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
@@ -206,6 +236,66 @@ pub fn prepare_serve_with(
     if !flags.no_auto_fit && !flags.serial {
         let fp = uma_fit::measure_checkpoint(&ckpt);
         if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
+            let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
+            if fp.is_inkling2
+                && (flags.has_streams
+                    || flags.has_ctx
+                    || flags.has_cache_mib
+                    || flags.has_host_reserve
+                    || flags.has_short_streams
+                    || flags.has_short_ctx)
+            {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::effective_budget_bytes(host), &fp.inkling2_config) {
+                    let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                    let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
+                    let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
+                    let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
+                    let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+                    let eff_reserve_mib = flags.explicit_host_reserve_mib.unwrap_or(rec.host_reserve_mib);
+                    let reserve_bytes = (eff_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
+                    if eff_ctx > cfg.max_position_embeddings {
+                        return Err(format!(
+                            "Inkling 2 requested --ctx {eff_ctx} exceeds model_max_length {}",
+                            cfg.max_position_embeddings
+                        ));
+                    }
+                    if eff_short_streams < 0 || eff_short_streams > eff_streams {
+                        return Err(format!(
+                            "Inkling 2 --short-streams {eff_short_streams} out of range for --streams {eff_streams}"
+                        ));
+                    }
+                    if eff_short_streams > 0 && (eff_short_ctx <= 0 || eff_short_ctx > eff_ctx) {
+                        return Err(format!(
+                            "Inkling 2 --short-ctx {eff_short_ctx} must be in 1..={eff_ctx} when --short-streams > 0"
+                        ));
+                    }
+                    if fp.weights_bytes > 0 {
+                        let full_streams = eff_streams - eff_short_streams;
+                        if let Err(need) = memory_fit::inkling2_layout_fits_uma(
+                            budget,
+                            fp.weights_bytes,
+                            reserve_bytes,
+                            cfg,
+                            full_streams,
+                            eff_ctx,
+                            eff_short_streams,
+                            eff_short_ctx,
+                            eff_cache,
+                            cfg.has_mtp,
+                        ) {
+                            return Err(format!(
+                                "Inkling 2 UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
+                                 {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
+                                 {eff_reserve_mib} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                                 Lower --streams/--ctx/--conversation-cache-mib or pass --no-auto-fit.",
+                                need as f64 / (1u64 << 30) as f64,
+                                budget as f64 / (1u64 << 30) as f64,
+                                host.class.label()
+                            ));
+                        }
+                    }
+                }
+            }
             let mut injected: Vec<String> = Vec::new();
             let mut applied = Vec::new();
             if !flags.has_streams {
@@ -214,7 +304,7 @@ pub fn prepare_serve_with(
                 applied.push(format!("--streams {}", rec.streams));
             }
             // Do not lower --ctx below CTX_DEFAULT when the user explicitly passed --short-ctx.
-            if !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT) {
+            if inject_ctx {
                 injected.push("--ctx".into());
                 injected.push(rec.ctx.to_string());
                 applied.push(format!("--ctx {}", rec.ctx));
