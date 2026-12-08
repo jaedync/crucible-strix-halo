@@ -88,9 +88,12 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
     """Verify the release .needs manifest commit matches refs/tags/<tag>^{commit} in the public repo."""
     plain_version(tag)
     stem = f"crucible-engine-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64"
-    needs = assets / f"{stem}.needs" if assets.is_dir() else assets
+    expected_needs_name = f"{stem}.needs"
+    needs = assets / expected_needs_name if assets.is_dir() else assets
     if needs.is_symlink():
         return [f"manifest: must not be a symlink: {needs}"]
+    if needs.name != expected_needs_name:
+        return [f"manifest: file name {needs.name!r} does not match expected {expected_needs_name!r}"]
     try:
         raw = needs.read_bytes()
     except OSError:

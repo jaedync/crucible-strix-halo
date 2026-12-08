@@ -403,11 +403,18 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             needs_no_srv.write_text(saved_needs)
             (dist / "SHA256SUMS").write_text(sums)
 
-            # H1 regression 1B: symlinked .needs must be rejected, and missing SHA256SUMS must fail in .needs mode too.
+            # H1 regression 1B: symlinked .needs must be rejected, and wrong .needs filename must be rejected (L1-R2).
             sym_needs = dist / "sym.needs"
             sym_needs.symlink_to(needs)
             self.assertTrue(any("symlink" in p for p in version_gate.check_manifest("v0.43.0", repo, sym_needs)))
             sym_needs.unlink()
+
+            wrong_needs = dist / "wrong-name.needs"
+            wrong_needs.write_text(needs.read_text())
+            self.assertTrue(
+                any("does not match expected" in p for p in version_gate.check_manifest("v0.43.0", repo, wrong_needs))
+            )
+            wrong_needs.unlink()
 
             # High 1 regression: path traversal and symlink entries in SHA256SUMS must be refused.
             escape = root / "outside.txt"

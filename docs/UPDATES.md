@@ -11,16 +11,16 @@ Release `v0.43.0` retires the Python `server/` package and replaces it with the 
 
 The updater in `v0.42.13` and earlier downloads only `build/engine/crucible` and `build/engine/crucible-qwen4`. If you run `./crucible update` from `v0.42.13`, `build/crucible` is absent at restart, so the updater rolls back safely to `v0.42.13` and holds `v0.43.0`. Complete this one-time cutover with one of the commands below (later `v0.43.x` updates work automatically with `./crucible update`):
 
-- **Release binary install:** run the installer once to fetch the unified `build/crucible` binary and plugins:
+- **Release binary install:** inside your install folder (default `~/crucible`), check out `v0.43.0`, fetch the verified binaries and plugins, and refresh the service:
 
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
+  git fetch --tags && git checkout v0.43.0 && ./install.sh engine && ./crucible service install
   ```
 
 - **Source build install** (requires Rust `cargo` 1.88 or newer):
 
   ```sh
-  ./crucible update --source-build --tag v0.43.0
+  git fetch --tags && git checkout v0.43.0 && make -j8 engine crucible && ./crucible service install
   ```
 
 **Watch for releases.** On GitHub, select Watch, then Custom, then Releases. GitHub sends you a message for each
