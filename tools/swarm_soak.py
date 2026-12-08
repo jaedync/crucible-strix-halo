@@ -80,6 +80,7 @@ class SwarmConfig:
     canary_interval_s: float = 3600.0
     stuck_threshold_s: float = 120.0
     request_timeout_s: float = 300.0
+    eviction_burst_max_s: float = 600.0
     slow_pause_s: float = 10.0
     restart_at_s: tuple[float, ...] = ()
     mem_floor_mib: float = 16384.0
@@ -157,10 +158,13 @@ def _apply_conversation_cache_mib(server_args: str, cache_mib: int | None,
     return out + rest
 
 
-def _eviction_burst_count(cfg: SwarmConfig, total_mib: float | None = None) -> int:
-    """Scale cache_eviction burst count (~700 MiB per 24K prompt) to exceed configured cache budget on round 1."""
+def _eviction_burst_plan(cfg: SwarmConfig, total_mib: float | None = None) -> tuple[int, int]:
+    """Return (count, prefix_tokens) for cache_eviction: bounded <=16 prompts; scale prompt size for large managed caches."""
     if cfg.scale < 0.5:
-        return 4
+        return 4, max(48, int(24000 * cfg.scale))
+    # In --url mode, do not guess remote server cache size from local driver MemTotal.
+    if cfg.tree is None:
+        return 16, max(48, int(24000 * cfg.scale))
     cache_mib = cfg.conversation_cache_mib
     if cache_mib is None:
         try:
@@ -169,7 +173,9 @@ def _eviction_burst_count(cfg: SwarmConfig, total_mib: float | None = None) -> i
             cache_mib = None
     if cache_mib is None:
         cache_mib = default_conversation_cache_mib(total_mib)
-    return min(40, max(16, int(cache_mib // 700) + 4))
+    # 16 x 48K prompts (~1.45 GiB each = ~23.2 GiB + active workers > 24 GiB) avoids 39x queue waits.
+    base_tokens = 48000 if cache_mib >= 16384 else 24000
+    return 16, max(48, int(base_tokens * cfg.scale))
 
 
 class _ServerManager:
@@ -462,20 +468,78 @@ def _fault_grammar_contention(cfg, model, stats):
     return len(results) == 4 and all(s == 200 for s in results), f"statuses={results}"
 
 
+def _post_json_status_interruptible(host: str, port: int, body: dict, timeout_s: float,
+                                    stop_ev: threading.Event | None = None) -> int | None:
+    """POST /v1/chat/completions with <=0.5s stop_ev slices; return HTTP status or None if stopped."""
+    timeout_s = _validate_positive_timeout(timeout_s, "timeout_s")
+    if stop_ev is not None and stop_ev.is_set():
+        return None
+    deadline = time.monotonic() + timeout_s
+    payload = json.dumps(body).encode("utf-8")
+    req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host_header(host, port)}\r\n"
+           f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+           "Connection: close\r\n\r\n").encode("ascii") + payload
+    sock = socket.create_connection((host, port), timeout=min(10.0, timeout_s))
+    try:
+        sock.sendall(req)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = _recv_interruptible(sock, 1024, deadline, stop_ev)
+            if chunk is None:
+                return None
+            if chunk == b"":
+                return 0
+            head += chunk
+            if len(head) > 65536:
+                return 0
+        hdr_bytes, body_buf = head.split(b"\r\n\r\n", 1)
+        hdr_lines = hdr_bytes.decode("latin-1", errors="replace").split("\r\n")
+        parts = hdr_lines[0].split()
+        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        content_length = None
+        for line in hdr_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip().lower() == "content-length":
+                    val = v.strip()
+                    if val.isdigit():
+                        content_length = int(val)
+        received = len(body_buf)
+        while content_length is None or received < content_length:
+            chunk = _recv_interruptible(sock, 4096, deadline, stop_ev)
+            if chunk is None:
+                return None
+            if chunk == b"":
+                break
+            received += len(chunk)
+        return status
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
+
+
 def _fault_cache_eviction(cfg, model, rng, stats, stop_ev: threading.Event | None = None):
-    prefix_tokens = max(48, int(24000 * cfg.scale))
-    count = _eviction_burst_count(cfg)
+    host, port = http_target(cfg.url)
+    count, prefix_tokens = _eviction_burst_plan(cfg)
+    burst_deadline = time.monotonic() + cfg.eviction_burst_max_s
     statuses = []
+    capped = False
     for i in range(count):
         if stop_ev is not None and stop_ev.is_set():
             return True, f"stopped_after={len(statuses)}"
+        if statuses and time.monotonic() >= burst_deadline:
+            capped = True
+            break
         body = dict(model=model, max_tokens=8, temperature=0, stream=False,
                     messages=[dict(role="user",
                                    content=f"evict_{i}\n" + synthetic_lines(rng, prefix_tokens * CHARS_PER_TOKEN))])
-        r = post_chat_stream(cfg.url, body, timeout=cfg.request_timeout_s)
-        stats.record_status(r["status"])
-        statuses.append(r["status"])
-    return all(s == 200 for s in statuses), f"evictions={count}"
+        status = _post_json_status_interruptible(host, port, body, timeout_s=cfg.request_timeout_s, stop_ev=stop_ev)
+        if status is None:
+            return True, f"stopped_after={len(statuses)}"
+        stats.record_status(status)
+        statuses.append(status)
+    detail = f"evictions={len(statuses)}/{count} (capped)" if capped else f"evictions={len(statuses)}"
+    return bool(statuses) and all(s == 200 for s in statuses), detail
 
 
 def _fault_slow_reader(host, port, model, cfg, stats, stop_ev: threading.Event | None = None):
@@ -1021,15 +1085,23 @@ def run_swarm(cfg: SwarmConfig):
         for t in workers + [chaos_thread]:
             t.join(timeout=15.0)
         if manager is None or not manager.stopped_for_shutdown:
+            # Allow a brief drain window for the server to process TCP FIN on sockets closed at stop_ev.
+            drain_deadline = time.monotonic() + 3.0
             try:
-                st, data = fetch_json(cfg.url, "/health", timeout=5.0)
-                if st != 200:
-                    stats.record_status(st)
-                    with stats.lock:
-                        stats.fatal_errors += 1
-                elif data.get("busy_sessions", 0) != 0:
-                    with stats.lock:
-                        stats.lease_mismatches += 1
+                while True:
+                    st, data = fetch_json(cfg.url, "/health", timeout=5.0)
+                    if st != 200:
+                        stats.record_status(st)
+                        with stats.lock:
+                            stats.fatal_errors += 1
+                        break
+                    if data.get("busy_sessions", 0) == 0:
+                        break
+                    if time.monotonic() >= drain_deadline:
+                        with stats.lock:
+                            stats.lease_mismatches += 1
+                        break
+                    time.sleep(0.1)
             except (OSError, ValueError, http.client.HTTPException):
                 with stats.lock:
                     stats.fatal_errors += 1

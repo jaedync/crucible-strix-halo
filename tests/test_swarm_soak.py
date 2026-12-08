@@ -1438,7 +1438,7 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
             t.join(timeout=5)
 
     def test_r1_l1_whitespace_only_content_and_eviction_burst_scaling(self):
-        """Regression for R1-L1: whitespace-only content is non-cacheable and eviction burst scales for 24 GiB cache."""
+        """Regression for R1-L1 & R2-H1/R2-L1: whitespace-only content and bounded eviction burst plan."""
         turn_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Turn 0"}]
         for ws in ("   ", "\n\t\n"):
             msgs, cacheable = soak._append_assistant_reply(
@@ -1448,11 +1448,153 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
             self.assertEqual(msgs[-1]["content"], "ok")
 
         cfg_smoke = soak.SwarmConfig(output=Path("/tmp/s.json"), scale=0.01)
-        self.assertEqual(soak._eviction_burst_count(cfg_smoke), 4)
-        cfg_10g = soak.SwarmConfig(output=Path("/tmp/a.json"), scale=1.0, conversation_cache_mib=10240)
-        self.assertGreaterEqual(soak._eviction_burst_count(cfg_10g), 16)
-        cfg_24g = soak.SwarmConfig(output=Path("/tmp/b.json"), scale=1.0, conversation_cache_mib=24576)
-        self.assertGreaterEqual(soak._eviction_burst_count(cfg_24g), 36)
+        self.assertEqual(soak._eviction_burst_plan(cfg_smoke), (4, 240))
+        cfg_10g = soak.SwarmConfig(output=Path("/tmp/a.json"), tree=Path("/tmp/t"), scale=1.0,
+                                   conversation_cache_mib=10240)
+        self.assertEqual(soak._eviction_burst_plan(cfg_10g), (16, 24000))
+        cfg_24g = soak.SwarmConfig(output=Path("/tmp/b.json"), tree=Path("/tmp/t"), scale=1.0,
+                                   conversation_cache_mib=24576)
+        count_24g, tokens_24g = soak._eviction_burst_plan(cfg_24g)
+        self.assertLessEqual(count_24g, 16)
+        self.assertEqual((count_24g, tokens_24g), (16, 48000))
+        # In --url mode, burst plan must NOT depend on local host MemTotal.
+        cfg_url = soak.SwarmConfig(output=Path("/tmp/u.json"), url="http://127.0.0.1:8794", scale=1.0)
+        self.assertEqual(soak._eviction_burst_plan(cfg_url, total_mib=32 * 1024), (16, 24000))
+        self.assertEqual(soak._eviction_burst_plan(cfg_url, total_mib=128 * 1024), (16, 24000))
+
+    def test_r2_h1_shutdown_interrupts_queued_cache_eviction_and_caps_burst(self):
+        """Regression for R2-H1: queued cache_eviction must abort on stop_ev inside join timeout and honor burst cap."""
+        class SlowEvictionHandler(_FakeSwarmHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                msgs = body.get("messages") or []
+                if any("evict_" in str(m.get("content", "")) for m in msgs):
+                    with self.server.state["lock"]:
+                        self.server.state["busy"] += 1
+                    try:
+                        delay = self.server.state.get("evict_delay_s", 20.0)
+                        self.connection.settimeout(0.2)
+                        end = time.monotonic() + delay
+                        while time.monotonic() < end:
+                            try:
+                                peek = self.connection.recv(1)
+                                if peek == b"":
+                                    return
+                            except TimeoutError:
+                                continue
+                            except OSError:
+                                return
+                        self._send_json(200, {
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "evicted"},
+                                         "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 64, "completion_tokens": 4,
+                                      "prompt_tokens_details": {"cached_tokens": 0}},
+                        })
+                    finally:
+                        with self.server.state["lock"]:
+                            self.server.state["busy"] -= 1
+                    return
+                import io
+                self.rfile = io.BytesIO(raw)
+                super().do_POST()
+
+        # Part 1: 20s queued eviction request must abort cleanly when run_swarm stops at 0.45s.
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), SlowEvictionHandler)
+        srv.state = dict(lock=threading.Lock(), busy=0, requests=0, disconnects=0,
+                         prefix_cache={}, canary_calls=0, canary_drift_after=None, evict_delay_s=20.0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = soak.SwarmConfig(
+                    url=f"http://127.0.0.1:{port}",
+                    output=Path(tmp) / "evict_stop.json",
+                    telemetry_path=Path(tmp) / "evict_stop.jsonl",
+                    duration_s=0.45,
+                    long_workers=0,
+                    short_workers=1,
+                    vision_workers=0,
+                    chaos_interval_s=0.08,
+                    telemetry_interval_s=0.2,
+                    canary_interval_s=10.0,
+                    request_timeout_s=300.0,
+                    scale=0.01,
+                    mem_floor_mib=0.0,
+                    allow_day_window=True,
+                )
+                orig_sched = soak.chaos_schedule
+                soak.chaos_schedule = lambda seed, count, allow_restart=False: ["cache_eviction"] * count
+                t0 = time.monotonic()
+                try:
+                    report = soak.run_swarm(cfg)
+                finally:
+                    soak.chaos_schedule = orig_sched
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 5.0, f"cache_eviction shutdown hung for {elapsed:.2f}s")
+                self.assertEqual(report["summary"]["lease_mismatches"], 0, report)
+                self.assertEqual(report["summary"]["chaos_failures"], 0, report)
+                self.assertEqual(report["verdict"], "PASS", report)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+        # Part 2: eviction_burst_max_s caps burst duration before exhausting all prompts.
+        srv2 = _ThreadingHTTPServer(("127.0.0.1", 0), SlowEvictionHandler)
+        srv2.state = dict(lock=threading.Lock(), busy=0, requests=0, disconnects=0,
+                          prefix_cache={}, canary_calls=0, canary_drift_after=None, evict_delay_s=0.08)
+        port2 = srv2.server_address[1]
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            import random
+            cfg_cap = soak.SwarmConfig(
+                output=Path("/tmp/cap.json"), url=f"http://127.0.0.1:{port2}",
+                scale=0.01, eviction_burst_max_s=0.12, allow_day_window=True,
+            )
+            stats = soak._SwarmStats()
+            ok, detail = soak._fault_cache_eviction(cfg_cap, "m", random.Random(1), stats)
+            self.assertTrue(ok, detail)
+            self.assertIn("capped", detail)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            t2.join(timeout=5)
+
+    def test_r2_l1_evaluate_soak_rejects_bool_and_missing_replay_counters(self):
+        """Regression for R2-L1: reject bool replay counters and fail closed when cache_hits > 0 lacks replay counts."""
+        base = dict(
+            fatal_errors=0, unexpected_restarts=0, stuck_slots=0, lease_mismatches=0,
+            http_500_count=0, healthy_errors=0, chaos_failures=0, zero_cache_failures=0,
+            rss_slope_mib_per_hour=0.2, min_mem_available_mib=32768.0, canary_drifts=0,
+            shutdown_failures=0, worker_exceptions=0, healthy_turns=20,
+            telemetry_samples=5, canary_probes=2, cache_hits=10,
+        )
+        # Missing / None replay counters when cache_hits > 0 must FAIL closed.
+        res_missing = soak.evaluate_soak(dict(base))
+        self.assertEqual(res_missing["verdict"], "FAIL")
+        self.assertTrue(any(f["metric"] == "replay_hit_rate" for f in res_missing["failures"]))
+
+        res_none = soak.evaluate_soak(dict(base, replay_hits=None, replay_misses=None))
+        self.assertEqual(res_none["verdict"], "FAIL")
+
+        # Bool replay counters must be rejected.
+        res_bool = soak.evaluate_soak(dict(base, replay_hits=True, replay_misses=False))
+        self.assertEqual(res_bool["verdict"], "FAIL")
+
+        res_kind_bool = soak.evaluate_soak(dict(
+            base, replay_hits=10, replay_misses=0, replay_by_kind={"long": {"hits": True, "misses": 0}},
+        ))
+        self.assertEqual(res_kind_bool["verdict"], "FAIL")
+
+        # Valid integer replay counters meeting threshold must PASS.
+        res_ok = soak.evaluate_soak(dict(
+            base, replay_hits=10, replay_misses=0, replay_by_kind={"long": {"hits": 10, "misses": 0}},
+        ))
+        self.assertEqual(res_ok["verdict"], "PASS", res_ok)
 
 
 if __name__ == "__main__":

@@ -285,7 +285,25 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
     if min_replay_hit_rate > 0:
         r_hits = summary.get("replay_hits")
         r_misses = summary.get("replay_misses")
-        if isinstance(r_hits, int) and isinstance(r_misses, int) and (r_hits + r_misses) > 0:
+        has_valid_replay = (
+            isinstance(r_hits, int) and not isinstance(r_hits, bool) and r_hits >= 0
+            and isinstance(r_misses, int) and not isinstance(r_misses, bool) and r_misses >= 0
+        )
+        cache_hits_val = summary.get("cache_hits")
+        has_cache_hits = (
+            isinstance(cache_hits_val, int) and not isinstance(cache_hits_val, bool) and cache_hits_val > 0
+        )
+        if (r_hits is not None or r_misses is not None) and not has_valid_replay:
+            failures.append(dict(
+                metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                reason="invalid replay_hits/replay_misses counter",
+            ))
+        elif has_cache_hits and not has_valid_replay:
+            failures.append(dict(
+                metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                reason="missing replay_hits/replay_misses while cache_hits > 0",
+            ))
+        elif has_valid_replay and (r_hits + r_misses) > 0:
             rate = r_hits / (r_hits + r_misses)
             if rate < min_replay_hit_rate:
                 failures.append(dict(
@@ -296,6 +314,13 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
         for kind, counts in sorted(by_kind.items()):
             kh = counts.get("hits", 0)
             km = counts.get("misses", 0)
+            if (isinstance(kh, bool) or isinstance(km, bool)
+                    or not isinstance(kh, int) or not isinstance(km, int) or kh < 0 or km < 0):
+                failures.append(dict(
+                    metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
+                    reason=f"invalid {kind}-worker replay counters",
+                ))
+                continue
             ktotal = kh + km
             if ktotal > 0 and (ktotal >= 10 or kh == 0):
                 krate = kh / ktotal
