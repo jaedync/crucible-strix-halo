@@ -32,10 +32,20 @@ struct SlotCheckpointIO {
   // Upper bound including dynamically borrowed pooled loop layers that may attach after startup.
   static size_t MaxBytes(const SequenceState& state, int extra_gdn, int extra_qsa) {
     size_t bytes = Bytes(state);
-    if (extra_gdn > 0)
-      bytes += size_t(extra_gdn) * (kGdnStateBytes + kGdnHistBytes + SequenceState::PendBytes());
+    if (extra_gdn > 0) {
+      const size_t pend = [](const auto& s) -> size_t {
+        using S = std::decay_t<decltype(s)>;
+        if constexpr (requires { S::PendBytes(); }) return S::PendBytes();
+        return sizeof(float) * 48 * 8 * 258;
+      }(state);
+      bytes += size_t(extra_gdn) * (kGdnStateBytes + kGdnHistBytes + pend);
+    }
     if (extra_qsa > 0) {
-      const size_t raw = state.compact_state ? size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float) : 0;
+      const bool compact = [](const auto& s) -> bool {
+        if constexpr (requires { s.compact_state; }) return s.compact_state;
+        return false;
+      }(state);
+      const size_t raw = compact ? size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float) : 0;
       bytes += size_t(extra_qsa) * (raw + kQsaPoolTileBytes);
     }
     return bytes;
