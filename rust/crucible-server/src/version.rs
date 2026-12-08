@@ -20,15 +20,22 @@ pub fn embedded_version() -> &'static str {
     }
 }
 
-/// Version for standalone binary output (`crucible --version`): reads `<root>/VERSION` if present, else falls back to
-/// the compile-time embedded `VERSION` so a relocated binary never prints `unknown`.
-pub fn binary_version() -> String {
-    let v = read_version(&root());
+/// Version for standalone binary output (`crucible --version`, `/v1/models`, `/version`, startup line):
+/// reads `<root>/VERSION` if present, else falls back to the compile-time embedded `VERSION` so a relocated binary
+/// never reports `unknown`.
+pub fn binary_version_from(root: &std::path::Path) -> String {
+    let v = read_version(root);
     if v != UNKNOWN {
         v
     } else {
         embedded_version().to_string()
     }
+}
+
+/// Version for standalone binary output (`crucible --version`): reads `<root>/VERSION` if present, else falls back to
+/// the compile-time embedded `VERSION` so a relocated binary never prints `unknown`.
+pub fn binary_version() -> String {
+    binary_version_from(&root())
 }
 
 /// The normalized compile-time repository root (without reading the process environment).
@@ -84,7 +91,7 @@ pub fn git_commit(root: &std::path::Path) -> Option<String> {
 
 pub fn server_version() -> String {
     static V: OnceLock<String> = OnceLock::new();
-    V.get_or_init(|| read_version(&root())).clone()
+    V.get_or_init(binary_version).clone()
 }
 
 pub fn server_commit() -> Value {
