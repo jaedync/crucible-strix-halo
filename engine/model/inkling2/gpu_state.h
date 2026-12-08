@@ -16,6 +16,12 @@
 
 namespace crucible::inkling2 {
 
+enum class ForwardLogitsMode {
+  kAllRows,      // Compute and copy [tokens.size(), unpadded_vocab] logits.
+  kLastRowOnly,  // Compute and copy only the final token row [1, unpadded_vocab].
+  kSkipLogits,   // Skip final head, unembed, softcap, and D2H logits transfer (return empty).
+};
+
 struct DeviceKvSlot {
   bool is_sliding = false;
   int capacity = 0;

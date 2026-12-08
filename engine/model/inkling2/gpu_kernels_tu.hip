@@ -17,8 +17,11 @@ namespace crucible::inkling2 {
 std::vector<float> RunInkling2ForwardTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding, hipStream_t stream) {
-  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream);
+    bool bf16_act_rounding, hipStream_t stream,
+    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
+    const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
+    uint64_t on_app_mask = ~0ULL) {
+  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, on_app, stream, logits_mode, on_app_mask);
 }
 
 void RunInkling2MtpWarmTu(

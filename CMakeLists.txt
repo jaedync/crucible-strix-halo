@@ -95,6 +95,12 @@ target_link_libraries(inkling2_mtp_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_mtp_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_mtp_test COMMAND inkling2_mtp_test)
 
+add_executable(inkling2_spec_verify_test tests/inkling2/test_inkling2_spec_verify.cc)
+target_include_directories(inkling2_spec_verify_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(inkling2_spec_verify_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_spec_verify_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_spec_verify_test COMMAND inkling2_spec_verify_test)
+
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
