@@ -108,8 +108,15 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
     HostMemory { mem_total_kb, mem_available_kb, kfd_gfx, class }
 }
 
-/// Compute checkpoint weight footprint and n-gram PLE table size on disk.
+/// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
+/// environment setting (engine default: `0`, i.e., `compact_state = false`).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
+    let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() == Some("1");
+    measure_checkpoint_with(checkpoint, compact_state)
+}
+
+/// Same as [`measure_checkpoint`], with explicit `compact_state` for deterministic tests and callers.
+pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> CheckpointFootprint {
     let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
     let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
@@ -120,21 +127,18 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
     } else {
         0
     };
-    let slot_256k_bytes = if is_qwen4_dense {
-        formats::qwen4_dense_config(checkpoint)
-            .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, true))
-            .unwrap_or(FULL_SLOT_256K_BYTES)
-    } else {
-        FULL_SLOT_256K_BYTES
-    };
 
     let mut weights_bytes: u64 = 0;
+    let mut has_mtp = false;
     let index_path = checkpoint.join("model.safetensors.index.json");
     if let Ok(text) = fs::read_to_string(&index_path) {
         if let Ok(doc) = pyjson::loads(&text) {
             if let Some(Value::Dict(wm)) = doc.get("weight_map") {
                 let mut shards = BTreeSet::new();
-                for v in wm.values() {
+                for (k, v) in wm {
+                    if k.starts_with("mtp.") {
+                        has_mtp = true;
+                    }
                     if let Some(name) = v.as_str() {
                         if !name.contains("..") && !name.contains('/') {
                             shards.insert(name.to_string());
@@ -156,6 +160,14 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
             }
         }
     }
+    let slot_256k_bytes = if is_qwen4_dense {
+        let mtp_rows = if has_mtp { CTX_DEFAULT } else { 0 };
+        formats::qwen4_dense_config(checkpoint)
+            .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, compact_state, mtp_rows))
+            .unwrap_or(FULL_SLOT_256K_BYTES)
+    } else {
+        FULL_SLOT_256K_BYTES
+    };
     if weights_bytes == 0 {
         if let Ok(entries) = fs::read_dir(checkpoint) {
             for entry in entries.flatten() {

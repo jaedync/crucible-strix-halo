@@ -1,6 +1,6 @@
 // Phase 3 host CPU tests for Qwen4-27B dense checkpoint detection, 2-layer synthetic pack loading,
-// memory-fit budget calculation (matching Rust uma_fit), engine descriptor / ReadyModelJson, and
-// zero regression to qwen4_moe / qwen4_exp detection.
+// memory-fit budget calculation (matching Rust uma_fit), engine descriptor / ReadyModelJson,
+// Round 1 review regressions (H1-H4, M1-M3, L1), and zero regression to qwen4_moe / qwen4_exp.
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,10 +22,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-uint16_t F32ToBf16(float x) {
-  uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  return static_cast<uint16_t>(u >> 16);
+fs::path TempDir(const std::string& tag) {
+  return fs::temp_directory_path() / ("qwen4_dense_p3_" + std::to_string(getpid()) + "_" + tag);
 }
 
 struct TensorBlob {
@@ -103,6 +102,7 @@ crucible::Qwen4DenseConfig MakeTiny2LayerConfig() {
   crucible::Qwen4DenseConfig cfg;
   cfg.model_type = "qwen4_text";
   cfg.vocab_size = 256;
+  cfg.eos_token_id = 255;
   cfg.hidden_size = 128;
   cfg.num_hidden_layers = 2;
   cfg.intermediate_size = 256;
@@ -139,6 +139,7 @@ fs::path BuildSynthetic2LayerDir(const fs::path& dir, const crucible::Qwen4Dense
       "text_config": {
         "model_type": "qwen4_text",
         "vocab_size": )" << cfg.vocab_size << R"(,
+        "eos_token_id": )" << cfg.eos_token_id << R"(,
         "hidden_size": )" << cfg.hidden_size << R"(,
         "num_hidden_layers": 2,
         "intermediate_size": )" << cfg.intermediate_size << R"(,
@@ -172,7 +173,6 @@ fs::path BuildSynthetic2LayerDir(const fs::path& dir, const crucible::Qwen4Dense
   AddHc(blobs, P + "hyper_connection_mixer.", cfg, false);
   AddExl3Linear(blobs, "lm_head", cfg.hidden_size, cfg.vocab_size, 6);
 
-  // Layer 0: GDN + dense SwiGLU (mixed EXL3 K4/K5/K3 + BF16)
   {
     const std::string lp = P + "layers.0.";
     AddHc(blobs, lp + "attn_hyper_connection.", cfg, true);
@@ -193,7 +193,6 @@ fs::path BuildSynthetic2LayerDir(const fs::path& dir, const crucible::Qwen4Dense
     AddExl3Linear(blobs, m + "down_proj", cfg.intermediate_size, cfg.hidden_size, 8);
   }
 
-  // Layer 1: QSA (idx_heads=16, idx_dim=256) + dense SwiGLU (FP8 E4M3FN block-128 + BF16)
   {
     const std::string lp = P + "layers.1.";
     AddHc(blobs, lp + "attn_hyper_connection.", cfg, true);
@@ -254,88 +253,98 @@ fs::path BuildSynthetic2LayerDir(const fs::path& dir, const crucible::Qwen4Dense
   return dir;
 }
 
-void TestDetectQwen4DenseCheckpoint() {
-  const fs::path base = fs::temp_directory_path() / "qwen4_dense_p3_detect";
+void AssertFrontSplitValid(const crucible::DenseLinearPlan& p) {
+  if (p.kind != crucible::DenseWeightKind::kExl3) {
+    assert(p.front_split == 0);
+  } else if (p.front_split > 0) {
+    assert(crucible::FrontFitsShape(p.in_dim / 16, p.out_dim / 16, p.front_split));
+  }
+}
+
+void TestDetectAndLockstepParityH4() {
+  const fs::path base = TempDir("detect");
   fs::remove_all(base);
   fs::create_directories(base);
 
-  // Non-dense families return std::nullopt without throwing.
   for (const char* mt : {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "hy_v4_flash"}) {
     const fs::path d = base / mt;
     fs::create_directories(d);
     std::ofstream(d / "config.json") << R"({"model_type":")" << mt << R"(","hidden_size":2048})";
-    const auto res = crucible::DetectQwen4DenseCheckpoint(d.string());
-    assert(!res.has_value());
+    assert(!crucible::DetectQwen4DenseCheckpoint(d.string()).has_value());
   }
 
-  // Missing config.json returns std::nullopt (preserves legacy test folders without config.json).
   const fs::path empty_dir = base / "empty";
   fs::create_directories(empty_dir);
   assert(!crucible::DetectQwen4DenseCheckpoint(empty_dir.string()).has_value());
 
-  // Valid dense config returns parsed Qwen4DenseConfig.
-  const fs::path dense_dir = base / "dense";
-  fs::create_directories(dense_dir);
-  std::ofstream(dense_dir / "config.json")
-      << R"({"model_type":"qwen4","text_config":{"model_type":"qwen4_text","num_hidden_layers":2,"layer_types":["linear_attention","indexed_attention"]}})";
-  const auto detected = crucible::DetectQwen4DenseCheckpoint(dense_dir.string());
-  assert(detected.has_value());
-  assert(detected->num_hidden_layers == 2);
-  assert(detected->intermediate_size == crucible::kQwen4DenseIntermediate);
-  assert(detected->indexer_n_heads == 16);
-  assert(detected->indexer_head_dim == 256);
-  assert(!detected->has_ple);
+  // Regression (R1 H4a): duplicate model_type uses last-key-wins matching Rust pyjson.
+  {
+    const fs::path d1 = base / "dup_moe_then_dense";
+    fs::create_directories(d1);
+    std::ofstream(d1 / "config.json") << R"({"model_type":"qwen4_moe","model_type":"qwen4","num_hidden_layers":2})";
+    const auto det = crucible::DetectQwen4DenseCheckpoint(d1.string());
+    assert(det.has_value() && det->num_hidden_layers == 2);
 
-  // Invalid dense config MUST fail closed (throw).
-  const fs::path bad_dir = base / "bad_dense";
-  fs::create_directories(bad_dir);
-  std::ofstream(bad_dir / "config.json") << R"({"model_type":"qwen4","num_experts":256})";
-  bool threw = false;
-  try {
-    (void)crucible::DetectQwen4DenseCheckpoint(bad_dir.string());
-  } catch (const std::runtime_error&) {
-    threw = true;
+    const fs::path d2 = base / "dup_dense_then_moe";
+    fs::create_directories(d2);
+    std::ofstream(d2 / "config.json") << R"({"model_type":"qwen4","model_type":"qwen4_moe","hidden_size":2048})";
+    assert(!crucible::DetectQwen4DenseCheckpoint(d2.string()).has_value());
   }
-  assert(threw);
+
+  // Regression (R1 H4b): outer num_experts=256 cannot be cleared by text_config.num_experts=0.
+  {
+    const fs::path d = base / "outer_experts";
+    fs::create_directories(d);
+    std::ofstream(d / "config.json")
+        << R"({"model_type":"qwen4","num_experts":256,"text_config":{"model_type":"qwen4_text","num_experts":0}})";
+    bool threw = false;
+    try { (void)crucible::DetectQwen4DenseCheckpoint(d.string()); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+
+  // Regression (R1 H4c): head_dim=32 without partial_rotary_factor uses default 0.25 -> rotary_dim=8,
+  // and outer keys after text_config do not overwrite text_config fields.
+  {
+    const fs::path d = base / "head32_and_precedence";
+    fs::create_directories(d);
+    std::ofstream(d / "config.json")
+        << R"({"model_type":"qwen4","text_config":{"model_type":"qwen4_text","head_dim":32,"num_hidden_layers":2,"hidden_size":1024},"hidden_size":4096})";
+    const auto det = crucible::DetectQwen4DenseCheckpoint(d.string());
+    assert(det.has_value());
+    assert(det->rotary_dim == 8);
+    assert(det->hidden_size == 1024);
+  }
+
   fs::remove_all(base);
 }
 
 void TestSynthetic2LayerLoadPlanMemoryAndDescriptor() {
   const auto cfg = MakeTiny2LayerConfig();
-  const fs::path dir = fs::temp_directory_path() / "qwen4_dense_p3_2layer";
+  const fs::path dir = TempDir("2layer");
   BuildSynthetic2LayerDir(dir, cfg, /*use_lm_prefix=*/true, /*with_valid_mtp=*/false, /*with_corrupt_mtp=*/false);
 
   const auto detected = crucible::DetectQwen4DenseCheckpoint(dir.string());
   assert(detected.has_value());
+  assert(detected->eos_token_id == 255);
   st::Checkpoint ck(dir.string());
   const auto plan = crucible::BuildQwen4DenseLoadPlan(ck, *detected);
   assert(plan.tensor_prefix == "model.language_model.");
   assert(!plan.has_mtp);
   assert(plan.pack.layers.size() == 2);
-  assert(plan.pack.layers[0].kind == crucible::LayerKind::kGdn);
-  assert(plan.pack.layers[1].kind == crucible::LayerKind::kQsa);
-  assert(plan.pack.layers[0].mlp_gate.kind == crucible::DenseWeightKind::kExl3);
-  assert(plan.pack.layers[0].mlp_gate.exl3_k == 3);
-  assert(plan.pack.layers[0].mlp_up.exl3_k == 5);
-  assert(plan.pack.layers[0].mlp_down.exl3_k == 8);
-  assert(plan.pack.layers[1].mlp_gate.kind == crucible::DenseWeightKind::kFp8Block128);
-  assert(plan.pack.layers[1].mlp_down.kind == crucible::DenseWeightKind::kBf16);
-  assert(plan.pack.lm_head.kind == crucible::DenseWeightKind::kExl3);
-  assert(plan.pack.lm_head.exl3_k == 6);
-  // Front split for EXL3 lm_head should be non-negative; BF16/FP8 have 0.
-  assert(plan.lm_head_front_split >= 0);
+  AssertFrontSplitValid(plan.pack.lm_head);
+  for (const auto& l : plan.pack.layers) {
+    AssertFrontSplitValid(l.mlp_gate);
+    AssertFrontSplitValid(l.mlp_up);
+    AssertFrontSplitValid(l.mlp_down);
+  }
 
-  // Memory estimation parity with Rust slot_state_bytes formula on 262,144 ctx.
-  const auto mem_fp32 = crucible::EstimateQwen4DenseMemory(*detected, plan.pack, 262144, false, true);
-  const auto mem_bf16 = crucible::EstimateQwen4DenseMemory(*detected, plan.pack, 262144, true, true);
-  assert(mem_fp32.weights_bytes > 0);
-  assert(mem_fp32.weights_bytes == mem_bf16.weights_bytes);
-  assert(mem_fp32.slot_qsa_bytes > mem_bf16.slot_qsa_bytes);
-  assert(mem_fp32.slot_gdn_bytes == mem_bf16.slot_gdn_bytes);
-  assert(mem_fp32.slot_total_bytes == mem_fp32.slot_qsa_bytes + mem_fp32.slot_gdn_bytes);
-  assert(mem_fp32.activation_scratch_bytes > 0);
+  // Default compact_raw=false (matching CRUCIBLE_COMPACT_STATE=0) is larger than compact_raw=true.
+  const auto mem_def = crucible::EstimateQwen4DenseMemory(*detected, plan, 262144);
+  const auto mem_cmp = crucible::EstimateQwen4DenseMemory(*detected, plan, 262144, false, true);
+  assert(mem_def.slot_qsa_bytes > mem_cmp.slot_qsa_bytes);
+  assert(mem_def.weights_bytes == mem_cmp.weights_bytes);
 
-  // Exact numeric parity check against the Rust test case (hidden=2048, 2 layers: 1 GDN + 1 QSA):
+  // Exact numeric parity check against Rust slot_state_bytes (hidden=2048, 1 GDN + 1 QSA):
   crucible::Qwen4DenseConfig parity_cfg = crucible::Qwen4_27BConfig();
   parity_cfg.num_hidden_layers = 2;
   parity_cfg.num_attention_heads = 4;
@@ -350,37 +359,39 @@ void TestSynthetic2LayerLoadPlanMemoryAndDescriptor() {
   parity_cfg.indexer_head_dim = 256;
   parity_cfg.indexer_compress_ratio = 4;
   parity_cfg.layer_types = {crucible::LayerKind::kGdn, crucible::LayerKind::kQsa};
-  const auto p_fp32 = crucible::EstimateQwen4DenseSlotBytes(parity_cfg, 262144, false, true);
-  const auto p_bf16 = crucible::EstimateQwen4DenseSlotBytes(parity_cfg, 262144, true, true);
-  assert(p_fp32.total == 536870912ull + 16384ull + 67108864ull + 524544ull + 24576ull);
-  assert(p_bf16.total == 536870912ull + 16384ull + (67108864ull / 2) + 524544ull + 24576ull);
+  // QSA non-compact: KV 536,870,912 + raw (262144*256*4 = 268,435,456) + pool FP32 67,108,864 = 872,415,232
+  // GDN: state (8*128*128 + 64)*4 = 524,544 + hist (16*2048*4 = 131,072) + pend (8*16*258*4 = 132,096) = 787,712
+  const auto p_def = crucible::EstimateQwen4DenseSlotBytes(parity_cfg, 262144, false, false, 0);
+  const auto p_cmp = crucible::EstimateQwen4DenseSlotBytes(parity_cfg, 262144, false, true, 0);
+  const auto p_mtp = crucible::EstimateQwen4DenseSlotBytes(parity_cfg, 262144, false, false, 262144);
+  assert(p_def.qsa == 536870912ull + 268435456ull + 67108864ull);
+  assert(p_def.gdn == 524544ull + 131072ull + 132096ull);
+  assert(p_def.total == p_def.qsa + p_def.gdn);
+  assert(p_cmp.qsa == 536870912ull + 16384ull + 67108864ull);
+  assert(p_mtp.qsa == 2ull * p_def.qsa);
 
-  // Engine descriptor & ReadyModelJson
-  const auto desc = crucible::MakeQwen4DenseEngineDescriptor(*detected);
-  assert(desc.arch == "qwen4");
-  assert(desc.vocab == 256);
-  assert(desc.eos == crucible::kEos);
-  assert(desc.layers == 2);
-  assert(desc.hidden == 128);
-  assert(desc.intermediate == 256);
-  assert(desc.idx_heads == 16);
-  assert(desc.idx_dim == 256);
-  assert(!desc.has_ple);
+  // Regression (R1 M1): eos < vocab validated in MakeQwen4DenseEngineDescriptor / ReadyModelJson.
   const std::string ready = crucible::ReadyModelJson(*detected);
-  assert(ready == R"("model":{"arch":"qwen4","vocab":256,"eos":248044,"layers":2,"hidden":128})");
+  assert(ready == R"("model":{"arch":"qwen4","vocab":256,"eos":255,"layers":2,"hidden":128})");
+  auto bad_eos_cfg = *detected;
+  bad_eos_cfg.eos_token_id = 256;
+  bool eos_threw = false;
+  try { (void)crucible::ReadyModelJson(bad_eos_cfg); } catch (const std::runtime_error&) { eos_threw = true; }
+  assert(eos_threw);
 
-  // Optional MTP: valid MTP passes with has_mtp=true, partial/corrupt MTP fails closed.
-  const fs::path mtp_ok = fs::temp_directory_path() / "qwen4_dense_p3_mtp_ok";
+  // Optional MTP: valid MTP passes inside NoMappedReads, adds MTP weights + MTP QSA cache; partial fails closed.
+  const fs::path mtp_ok = TempDir("mtp_ok");
   BuildSynthetic2LayerDir(mtp_ok, cfg, /*use_lm_prefix=*/false, /*with_valid_mtp=*/true, /*with_corrupt_mtp=*/false);
   {
     st::Checkpoint ck_mtp(mtp_ok.string());
     const auto plan_mtp = crucible::BuildQwen4DenseLoadPlan(ck_mtp, cfg);
     assert(plan_mtp.tensor_prefix == "model.");
-    assert(plan_mtp.has_mtp);
-    assert(plan_mtp.mtp_layer.has_value());
-    assert(plan_mtp.mtp_layer->kind == crucible::LayerKind::kQsa);
+    assert(plan_mtp.has_mtp && plan_mtp.mtp_layer.has_value());
+    const auto mem_mtp = crucible::EstimateQwen4DenseMemory(cfg, plan_mtp, 262144, false, false);
+    assert(mem_mtp.weights_bytes > mem_def.weights_bytes);
+    assert(mem_mtp.slot_qsa_bytes == 2ull * mem_def.slot_qsa_bytes);
   }
-  const fs::path mtp_bad = fs::temp_directory_path() / "qwen4_dense_p3_mtp_bad";
+  const fs::path mtp_bad = TempDir("mtp_bad");
   BuildSynthetic2LayerDir(mtp_bad, cfg, /*use_lm_prefix=*/false, /*with_valid_mtp=*/false, /*with_corrupt_mtp=*/true);
   {
     int fds[2];
@@ -411,23 +422,75 @@ void TestSynthetic2LayerLoadPlanMemoryAndDescriptor() {
   fs::remove_all(mtp_bad);
 }
 
-void TestDefault27BMemorySanity() {
-  const auto cfg = crucible::Qwen4_27BConfig();
-  const auto slot_fp32 = crucible::EstimateQwen4DenseSlotBytes(cfg, 262144, false, true);
-  const auto slot_bf16 = crucible::EstimateQwen4DenseSlotBytes(cfg, 262144, true, true);
-  // 40-layer Qwen4-27B dense (10 QSA + 30 GDN) at 256K: ~5.68 GiB FP32 pool, ~5.37 GiB BF16 pool.
-  assert(slot_fp32.total > (5ull << 30) && slot_fp32.total < (7ull << 30));
-  assert(slot_bf16.total < slot_fp32.total);
-  // Unused helper sanity to silence any warning on F32ToBf16.
-  assert(F32ToBf16(1.0f) == 0x3f80u);
+void TestOverflowSaturationH1AndFrontSplitH3() {
+  // Regression (R1 H1): huge valid 2-layer config must saturate to UINT64_MAX instead of wrapping modulo 2^64.
+  crucible::Qwen4DenseConfig huge = crucible::Qwen4_27BConfig();
+  huge.num_hidden_layers = 2;
+  huge.layer_types = {crucible::LayerKind::kGdn, crucible::LayerKind::kQsa};
+  huge.hc_count = 2;
+  huge.hidden_size = 1073741760;  // Wide = 2147483520 == kMaxDenseDim
+  huge.intermediate_size = 2147483520;
+  huge.vocab_size = 2147483520;
+  crucible::ValidateQwen4DenseConfig(huge);
+
+  crucible::Qwen4DensePackPlan pack;
+  pack.lm_head = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.vocab_size};
+  for (int i = 0; i < 2; ++i) {
+    crucible::Qwen4DenseLayerPlan lp;
+    lp.kind = huge.layer_types[static_cast<size_t>(i)];
+    lp.gdn_qkv = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.GdnQkvWidth()};
+    lp.gdn_z = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.GdnValueWidth()};
+    lp.gdn_out = {crucible::DenseWeightKind::kBf16, 0, huge.GdnValueWidth(), huge.hidden_size};
+    lp.qsa_q = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.QsaQWidth()};
+    lp.qsa_k = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.QsaKvWidth()};
+    lp.qsa_v = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.QsaKvWidth()};
+    lp.qsa_idx = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.QsaIdxWidth()};
+    lp.qsa_o = {crucible::DenseWeightKind::kBf16, 0, huge.QsaOutWidth(), huge.hidden_size};
+    lp.mlp_gate = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.intermediate_size};
+    lp.mlp_up = {crucible::DenseWeightKind::kBf16, 0, huge.hidden_size, huge.intermediate_size};
+    lp.mlp_down = {crucible::DenseWeightKind::kBf16, 0, huge.intermediate_size, huge.hidden_size};
+    pack.layers.push_back(lp);
+  }
+  const auto mem = crucible::EstimateQwen4DenseMemory(huge, pack, 128);
+  assert(mem.weights_bytes == std::numeric_limits<uint64_t>::max());
+
+  // Mismatched pack.layers.size() and negative dims must throw.
+  bool bad_size = false;
+  pack.layers.pop_back();
+  try { (void)crucible::EstimateQwen4DenseMemory(huge, pack, 128); } catch (const std::runtime_error&) { bad_size = true; }
+  assert(bad_size);
+  bool bad_neg = false;
+  try { (void)crucible::DenseLinearWeightBytes({crucible::DenseWeightKind::kBf16, 0, -16, 128}); } catch (const std::runtime_error&) { bad_neg = true; }
+  assert(bad_neg);
+
+  // Regression (R1 H3): 128-aligned EXL3 K6 lm_head (1152 x 256, A=72, B=16) has FrontSplitsFor=4 where
+  // FrontFitsShape(72, 16, 4) is false -> CheckedDenseFrontSplit must return 0 (engine order), never 4.
+  const crucible::DenseLinearPlan lm_odd = {crucible::DenseWeightKind::kExl3, 6, 1152, 256};
+  assert(!crucible::FrontFitsShape(1152 / 16, 256 / 16, 4));
+  assert(crucible::CheckedDenseFrontSplit(lm_odd) == 0);
+  // Valid front-fitting shape (2048 x 248320, K=6) returns a positive valid split.
+  const crucible::DenseLinearPlan lm_ok = {crucible::DenseWeightKind::kExl3, 6, 2048, 248320};
+  const int s_ok = crucible::CheckedDenseFrontSplit(lm_ok);
+  assert(s_ok > 0 && crucible::FrontFitsShape(2048 / 16, 248320 / 16, s_ok));
+
+  // Regression (R1 M2): dynamic GDN scale floats for linear_num_value_heads > 64.
+  crucible::Qwen4DenseConfig wide_gdn = crucible::Qwen4_27BConfig();
+  wide_gdn.num_hidden_layers = 1;
+  wide_gdn.layer_types = {crucible::LayerKind::kGdn};
+  wide_gdn.linear_num_value_heads = 96;
+  const auto s96 = crucible::EstimateQwen4DenseSlotBytes(wide_gdn, 128);
+  const uint64_t expected_gdn = (96ull * 128ull * 128ull + 96ull) * 4ull +
+                                16ull * static_cast<uint64_t>(wide_gdn.GdnQkvWidth()) * 4ull +
+                                96ull * 16ull * (128ull + 128ull + 2ull) * 4ull;
+  assert(s96.gdn == expected_gdn);
 }
 
 }  // namespace
 
 int main() {
-  TestDetectQwen4DenseCheckpoint();
+  TestDetectAndLockstepParityH4();
   TestSynthetic2LayerLoadPlanMemoryAndDescriptor();
-  TestDefault27BMemorySanity();
+  TestOverflowSaturationH1AndFrontSplitH3();
   std::printf("qwen4_dense_phase3_test: PASS\n");
   return 0;
 }

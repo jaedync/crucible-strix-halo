@@ -281,16 +281,30 @@ fn qwen4_dense_full_geometry_and_exact_slot_bytes_match_cpp() {
     assert_eq!(info.qsa_layer_count(), 1);
     assert_eq!(info.gdn_layer_count(), 1);
 
-    // Exact per-slot math at ctx = 262144 for this 2-layer pack (1 QSA + 1 GDN):
+    // Exact per-slot math at ctx = 262144 for this 2-layer pack (1 QSA + 1 GDN), matching C++ EstimateQwen4DenseSlotBytes:
     // QSA K+V: 2 * 262144 * (2*256) * 2 = 536,870,912 B
-    // QSA raw (compact=16): 16 * 256 * 4 = 16,384 B
-    // QSA pool (FP32, compress=4): ceil(262144/128) * 32 * 256 * 4 = 2048 * 32768 = 67,108,864 B
+    // QSA raw (non-compact default CRUCIBLE_COMPACT_STATE=0): 262144 * 256 * 4 = 268,435,456 B (compact=16: 16,384 B)
+    // QSA pool (FP32, compress=4): ceil(262144/128) * 32 * 256 * 4 = 67,108,864 B
     // GDN state+scale: (8*128*128 + 64) * 4 = 524,544 B
-    // GDN conv: (2*4*128 + 8*128) * 3 * 4 = 2048 * 12 = 24,576 B
-    let expected_fp32 = 536_870_912u64 + 16_384 + 67_108_864 + 524_544 + 24_576;
-    assert_eq!(info.slot_state_bytes(262_144, false, true), expected_fp32);
-    let expected_bf16 = 536_870_912u64 + 16_384 + (67_108_864 / 2) + 524_544 + 24_576;
-    assert_eq!(info.slot_state_bytes(262_144, true, true), expected_bf16);
+    // GDN hist (16 rows): 16 * 2048 * 4 = 131,072 B
+    // GDN pend (8 * 16 * 258 * 4): 132,096 B
+    let qsa_default = 536_870_912u64 + 268_435_456 + 67_108_864;
+    let qsa_compact = 536_870_912u64 + 16_384 + 67_108_864;
+    let gdn = 524_544u64 + 131_072 + 132_096;
+    assert_eq!(info.slot_state_bytes(262_144, false, false, 0), qsa_default + gdn);
+    assert_eq!(info.slot_state_bytes(262_144, false, true, 0), qsa_compact + gdn);
+    assert_eq!(info.slot_state_bytes(262_144, false, false, 262_144), 2 * qsa_default + gdn);
+    let expected_bf16 = 536_870_912u64 + 16_384 + (67_108_864 / 2) + gdn;
+    assert_eq!(info.slot_state_bytes(262_144, true, true, 0), expected_bf16);
+
+    // Regression (R1 L2): non-FP8 fields accept up to INT32_MAX (2147483647), matching C++ ReadInt32.
+    let l2_dir = scratch_dir("l2-int32");
+    write_config(
+        &l2_dir,
+        r#"{"model_type":"qwen4_text","hidden_size":2048,"num_hidden_layers":2,"intermediate_size":12288,"max_position_embeddings":2147483647}"#,
+    );
+    assert_eq!(qwen4_dense_config(&l2_dir).unwrap().max_position_embeddings, 2_147_483_647);
+    let _ = fs::remove_dir_all(&l2_dir);
 
     // Invalid attention / linear geometry must fail closed.
     let bad_geom = scratch_dir("bad-geom");
@@ -300,6 +314,7 @@ fn qwen4_dense_full_geometry_and_exact_slot_bytes_match_cpp() {
         (r#""hc_lowrank": 0"#, "hc_lowrank"),
         (r#""vocab_size": 0"#, "vocab_size"),
         (r#""linear_conv_kernel_dim": 0"#, "linear_conv_kernel_dim"),
+        (r#""hidden_size": 2147483647"#, "hidden_size"),
     ] {
         let c = bad_geom.join(needle);
         write_config(
@@ -320,7 +335,7 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     use crucible_server::cli::hf_hub::HfOptions;
     use crucible_server::cli::mtp_fetch::MtpFetchOptions;
     use crucible_server::cli::plugin_link::{checkpoint_family, resolve_plugin};
-    use crucible_server::cli::uma_fit::{measure_checkpoint, recommend_defaults, HostMemory, MemoryClass};
+    use crucible_server::cli::uma_fit::{measure_checkpoint_with, recommend_defaults, HostMemory, MemoryClass};
     use crucible_server::cli::zero_config::prepare_serve_with;
 
     let dir = scratch_dir("e2e-dense");
@@ -328,13 +343,13 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     // Even if a stray ngram_embedding.safetensors is placed in a dense dir, dense ignores PLE bytes.
     fs::write(dir.join("ngram_embedding.safetensors"), vec![0u8; 4096]).unwrap();
 
-    let fp = measure_checkpoint(&dir);
+    let fp = measure_checkpoint_with(&dir, false);
     assert!(fp.is_qwen4);
     assert!(fp.is_qwen4_dense);
     assert!(!fp.is_hy4);
     assert_eq!(fp.ple_bytes, 0, "dense checkpoint must never charge PLE bytes");
     assert_eq!(fp.weights_bytes, 16_106_127_360);
-    assert!(fp.slot_256k_bytes > 0 && fp.slot_256k_bytes < 1_000_000_000);
+    assert!(fp.slot_256k_bytes > 800_000_000 && fp.slot_256k_bytes < 1_000_000_000);
 
     // 96 GB Strix Halo with a 15 GiB dense pack (no 20 GB PLE) fits 4 full 256K streams comfortably.
     let host_96 = HostMemory {
@@ -348,6 +363,47 @@ fn qwen4_dense_uma_fit_zero_config_and_plugin_routing_end_to_end() {
     assert_eq!(rec96.ctx, 262_144);
     assert_eq!(rec96.short_streams, 0);
     assert_eq!(rec96.conversation_cache_mib, 4096);
+
+    // Regression (R1 H2): 40-layer 27B dense with default CRUCIBLE_COMPACT_STATE=0 must NOT overcommit 96G (54 GiB BF16)
+    // or 128G (78 GiB) hosts, and must charge +2.50 GiB/slot vs compact_state=true plus MTP cache when mtp.* exists.
+    let d40 = scratch_dir("h2-40layer");
+    write_config(&d40, r#"{"model_type":"qwen4_text"}"#);
+    fs::write(
+        d40.join("model.safetensors.index.json"),
+        r#"{"metadata":{"total_size":57982058496},"weight_map":{"model.embed_tokens.weight":"s.safetensors"}}"#,
+    )
+    .unwrap();
+    let fp_def = measure_checkpoint_with(&d40, false);
+    let fp_cmp = measure_checkpoint_with(&d40, true);
+    assert!(fp_def.slot_256k_bytes > fp_cmp.slot_256k_bytes + 2_500_000_000);
+    // 54 GiB BF16 on 96 GiB host (budget=92 GiB, reserve=8 GiB -> headroom=30 GiB): must NOT pick 4 full 256K streams!
+    let rec_bf16_96 = recommend_defaults(&host_96, &fp_def, false).expect("96G BF16 dense");
+    assert!(rec_bf16_96.streams < 4, "54 GiB BF16 dense must not overcommit 96G host: {rec_bf16_96:?}");
+
+    // 78 GiB dense pack on 128 GiB host (budget=124 GiB, reserve=11 GiB -> headroom=35 GiB): must NOT pick 4 full 256K!
+    let host_128 = HostMemory {
+        mem_total_kb: Some(125 * 1024 * 1024),
+        mem_available_kb: Some(120 * 1024 * 1024),
+        kfd_gfx: vec!["gfx1151".into()],
+        class: MemoryClass::Full128G,
+    };
+    let mut fp_78 = fp_def.clone();
+    fp_78.weights_bytes = 78 * (1u64 << 30);
+    let rec_78_128 = recommend_defaults(&host_128, &fp_78, false).expect("128G 78G dense");
+    assert!(
+        rec_78_128.short_streams > 0 || rec_78_128.streams < 4,
+        "78 GiB dense must not pick 4 full 256K streams on 128G host: {rec_78_128:?}"
+    );
+
+    // MTP tensors in weight_map add one QSA layer cache to slot_256k_bytes.
+    fs::write(
+        d40.join("model.safetensors.index.json"),
+        r#"{"metadata":{"total_size":57982058496},"weight_map":{"mtp.fc_hidden.weight":"s.safetensors"}}"#,
+    )
+    .unwrap();
+    let fp_mtp = measure_checkpoint_with(&d40, false);
+    assert!(fp_mtp.slot_256k_bytes > fp_def.slot_256k_bytes + 800_000_000);
+    let _ = fs::remove_dir_all(&d40);
 
     // Zero-config prepare_serve_with injects auto-fit flags, skips PLE and MTP fetch cleanly.
     let argv: Vec<String> = ["crucible", dir.to_str().unwrap()].iter().map(|s| s.to_string()).collect();

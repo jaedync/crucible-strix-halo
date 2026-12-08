@@ -30,8 +30,9 @@ pub const QWEN4_MODEL_TYPES: [&str; 4] = ["qwen4_moe", "qwen4_moe_text", "qwen4"
 pub const QWEN4_HIDDEN_SIZE: i64 = 2048;
 pub const QWEN4_DENSE_INTERMEDIATE_SIZE: i64 = 12288;
 pub const QWEN4_MAX_POSITION_EMBEDDINGS: i64 = 1048576;
-// Match C++ kMaxDenseDim (INT32_MAX - 128 + 1) and IEEE-754 float32 max.
+// Match C++ kMaxDenseDim (INT32_MAX - 128 + 1), INT32 range, and IEEE-754 float32 max.
 const MAX_DENSE_INT: i64 = 2_147_483_520;
+const MAX_INT32: i64 = 2_147_483_647;
 const MIN_INT32: i64 = -2_147_483_648;
 const MAX_FLOAT32: f64 = 3.4028234663852886e38;
 
@@ -192,38 +193,57 @@ impl Qwen4DenseConfig {
         self.layer_types.len().saturating_sub(self.qsa_layer_count())
     }
 
-    /// Exact per-slot KV, QSA indexer raw/pool, and GDN recurrent+conv state bytes (matches C++ EstimateQwen4DenseSlotBytes).
-    pub fn slot_state_bytes(&self, ctx: i64, qsa_pool_bf16: bool, compact_raw: bool) -> u64 {
+    fn qsa_layer_slot_bytes(&self, rows: i64, qsa_pool_bf16: bool, compact_raw: bool) -> u64 {
+        const RAW_SLOTS: u64 = 16;
+        let rows_u = rows as u64;
+        let qsa_kv_width = (self.num_key_value_heads as u64).saturating_mul(self.head_dim as u64);
+        let kv = 2u64.saturating_mul(rows_u).saturating_mul(qsa_kv_width).saturating_mul(2);
+        let raw_rows = if compact_raw { RAW_SLOTS } else { rows_u };
+        let raw = raw_rows.saturating_mul(self.indexer_head_dim as u64).saturating_mul(4);
+        let pool_grain = 32u64.saturating_mul(self.indexer_compress_ratio as u64).max(1);
+        let pool_tiles = rows_u.saturating_add(pool_grain - 1) / pool_grain;
+        let pool_elem = if qsa_pool_bf16 { 2u64 } else { 4u64 };
+        let pool =
+            pool_tiles.saturating_mul(32).saturating_mul(self.indexer_head_dim as u64).saturating_mul(pool_elem);
+        kv.saturating_add(raw).saturating_add(pool)
+    }
+
+    /// Exact per-slot KV, QSA indexer raw/pool (plus optional MTP QSA cache), and GDN state/ghist/gpend bytes
+    /// (matches C++ EstimateQwen4DenseSlotBytes).
+    pub fn slot_state_bytes(&self, ctx: i64, qsa_pool_bf16: bool, compact_raw: bool, mtp_rows: i64) -> u64 {
         if ctx <= 0 {
             return 0;
         }
-        const RAW_SLOTS: u64 = 16;
-        const GDN_SCALE_FLOATS: u64 = 64;
-        let ctx_u = ctx as u64;
-        let qsa_kv_width = (self.num_key_value_heads as u64).saturating_mul(self.head_dim as u64);
-        let kv_per_qsa = 2u64.saturating_mul(ctx_u).saturating_mul(qsa_kv_width).saturating_mul(2);
-        let raw_rows = if compact_raw { RAW_SLOTS } else { ctx_u };
-        let raw_per_qsa = raw_rows.saturating_mul(self.indexer_head_dim as u64).saturating_mul(4);
-        let pool_grain = 32u64.saturating_mul(self.indexer_compress_ratio as u64).max(1);
-        let pool_tiles = ctx_u.saturating_add(pool_grain - 1) / pool_grain;
-        let pool_elem = if qsa_pool_bf16 { 2u64 } else { 4u64 };
-        let pool_per_qsa =
-            pool_tiles.saturating_mul(32).saturating_mul(self.indexer_head_dim as u64).saturating_mul(pool_elem);
-        let qsa_total =
-            (self.qsa_layer_count() as u64).saturating_mul(kv_per_qsa.saturating_add(raw_per_qsa).saturating_add(pool_per_qsa));
+        const GDN_SCALE_MIN_FLOATS: u64 = 64;
+        const GDN_HIST_ROWS: u64 = 16;
+        const GDN_PEND_ROWS: u64 = 16;
+        let mut qsa_total = (self.qsa_layer_count() as u64)
+            .saturating_mul(self.qsa_layer_slot_bytes(ctx, qsa_pool_bf16, compact_raw));
+        if mtp_rows > 0 {
+            let eff_mtp = ctx.min(mtp_rows);
+            qsa_total = qsa_total.saturating_add(self.qsa_layer_slot_bytes(eff_mtp, qsa_pool_bf16, compact_raw));
+        }
 
+        let scale_floats = GDN_SCALE_MIN_FLOATS.max(self.linear_num_value_heads as u64);
         let gdn_state_elems = (self.linear_num_value_heads as u64)
             .saturating_mul(self.linear_key_head_dim as u64)
             .saturating_mul(self.linear_value_head_dim as u64)
-            .saturating_add(GDN_SCALE_FLOATS);
-        let gdn_state_per_layer = gdn_state_elems.saturating_mul(4);
+            .saturating_add(scale_floats);
+        let gdn_state = gdn_state_elems.saturating_mul(4);
         let gdn_qkv_width = 2u64
             .saturating_mul(self.linear_num_key_heads as u64)
             .saturating_mul(self.linear_key_head_dim as u64)
             .saturating_add((self.linear_num_value_heads as u64).saturating_mul(self.linear_value_head_dim as u64));
-        let conv_hist = (self.linear_conv_kernel_dim.saturating_sub(1)).max(0) as u64;
-        let gdn_conv_per_layer = gdn_qkv_width.saturating_mul(conv_hist).saturating_mul(4);
-        let gdn_total = (self.gdn_layer_count() as u64).saturating_mul(gdn_state_per_layer.saturating_add(gdn_conv_per_layer));
+        let gdn_hist = GDN_HIST_ROWS.saturating_mul(gdn_qkv_width).saturating_mul(4);
+        let pend_cols = (self.linear_key_head_dim as u64)
+            .saturating_add(self.linear_value_head_dim as u64)
+            .saturating_add(2);
+        let gdn_pend = (self.linear_num_value_heads as u64)
+            .saturating_mul(GDN_PEND_ROWS)
+            .saturating_mul(pend_cols)
+            .saturating_mul(4);
+        let gdn_total = (self.gdn_layer_count() as u64)
+            .saturating_mul(gdn_state.saturating_add(gdn_hist).saturating_add(gdn_pend));
         qsa_total.saturating_add(gdn_total)
     }
 }
@@ -239,7 +259,7 @@ fn require_dense_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Resu
     let Some(val) = cfg.get(key) else { return Ok(default) };
     match val {
         Value::Int(i) => {
-            if !(MIN_INT32..=MAX_DENSE_INT).contains(i) {
+            if !(MIN_INT32..=MAX_INT32).contains(i) {
                 return Err(format!("qwen4 dense field {key} out of int32 range: {i}"));
             }
             Ok(*i)
@@ -334,23 +354,23 @@ pub fn qwen4_dense_config(checkpoint: &Path) -> Result<Qwen4DenseConfig, String>
     let linear_value_head_dim = require_dense_int(text_cfg, "linear_value_head_dim", 128)?;
     let linear_conv_kernel_dim = require_dense_int(text_cfg, "linear_conv_kernel_dim", 4)?;
     let max_pos = require_dense_int(text_cfg, "max_position_embeddings", QWEN4_MAX_POSITION_EMBEDDINGS)?;
-    if vocab_size <= 0 {
-        return Err(format!("qwen4 dense requires vocab_size > 0, got {vocab_size}"));
+    if vocab_size <= 0 || vocab_size > MAX_DENSE_INT {
+        return Err(format!("qwen4 dense requires vocab_size in [1, {MAX_DENSE_INT}], got {vocab_size}"));
     }
-    if hidden_size <= 0 {
-        return Err(format!("qwen4 dense requires hidden_size > 0, got {hidden_size}"));
+    if hidden_size <= 0 || hidden_size > MAX_DENSE_INT {
+        return Err(format!("qwen4 dense requires hidden_size in [1, {MAX_DENSE_INT}], got {hidden_size}"));
     }
     if !(1..=1024).contains(&num_layers) {
         return Err(format!("qwen4 dense requires num_hidden_layers in [1, 1024], got {num_layers}"));
     }
-    if intermediate_size <= 0 {
-        return Err(format!("qwen4 dense requires intermediate_size > 0, got {intermediate_size}"));
+    if intermediate_size <= 0 || intermediate_size > MAX_DENSE_INT {
+        return Err(format!("qwen4 dense requires intermediate_size in [1, {MAX_DENSE_INT}], got {intermediate_size}"));
     }
     if hc_count <= 1 {
         return Err(format!("qwen4 dense requires hc_count > 1, got {hc_count}"));
     }
-    if hc_lowrank <= 0 {
-        return Err(format!("qwen4 dense requires hc_lowrank > 0, got {hc_lowrank}"));
+    if hc_lowrank <= 0 || hc_lowrank > MAX_DENSE_INT {
+        return Err(format!("qwen4 dense requires hc_lowrank in [1, {MAX_DENSE_INT}], got {hc_lowrank}"));
     }
     if num_attention_heads <= 0 || num_key_value_heads <= 0 || num_attention_heads % num_key_value_heads != 0 {
         return Err(format!(
