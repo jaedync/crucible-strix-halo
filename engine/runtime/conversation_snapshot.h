@@ -96,7 +96,12 @@ struct ConversationStateIO {
     const bool owned = std::any_of(e.sequences_.begin(), e.sequences_.end(),
                                   [&](const auto& s) { return s.get() == &state; });
     if (!owned || !stk || !carry) throw std::runtime_error("snapshot needs an owned stream and request stacks");
-    const int max_rows = state.borrowed_loop_ctx > 0 ? std::min(state.capacity, state.borrowed_loop_ctx) : state.capacity;
+    const int max_rows = [](const auto& s) {
+      if constexpr (requires { s.borrowed_loop_ctx; }) {
+        if (s.borrowed_loop_ctx > 0) return std::min(s.capacity, s.borrowed_loop_ctx);
+      }
+      return s.capacity;
+    }(state);
     if (r.length != length || length > size_t(max_rows) || r.mpos < 0 || r.mpos > state.mtp_capacity)
       throw std::runtime_error("invalid conversation snapshot position");
     if (require_mtp && r.mpos > 0 && !state.qc.contains(kLayers))

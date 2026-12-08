@@ -192,7 +192,12 @@ struct SlotCheckpointIO {
     if (!length || buffer.position != length || donor.hist.size() < length ||
         !std::equal(point.hist.begin(), point.hist.end(), donor.hist.begin()))
       throw std::logic_error("header point rows are no longer on the donor slot");
-    const int target_rows = target.borrowed_loop_ctx > 0 ? std::min(target.capacity, target.borrowed_loop_ctx) : target.capacity;
+    const int target_rows = [](const auto& s) {
+      if constexpr (requires { s.borrowed_loop_ctx; }) {
+        if (s.borrowed_loop_ctx > 0) return std::min(s.capacity, s.borrowed_loop_ctx);
+      }
+      return s.capacity;
+    }(target);
     if (length > size_t(target_rows)) throw std::runtime_error("header point copy target has too few rows");
     if (ConversationStateIO::Layout(donor, false) != ConversationStateIO::Layout(target, false))
       throw std::runtime_error("snapshot cache layout changed");
