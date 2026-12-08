@@ -59,7 +59,9 @@ pub struct CheckpointFootprint {
     pub weights_bytes: u64,
     pub ple_bytes: u64,
     pub is_qwen4: bool,
+    pub is_qwen4_dense: bool,
     pub is_hy4: bool,
+    pub slot_256k_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,24 +108,37 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
     HostMemory { mem_total_kb, mem_available_kb, kfd_gfx, class }
 }
 
-/// Compute checkpoint weight footprint and n-gram PLE table size on disk.
+/// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
+/// environment setting (engine default: `0`, i.e., `compact_state = false`).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
-    let is_qwen4 = formats::is_qwen4(checkpoint);
+    let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() == Some("1");
+    measure_checkpoint_with(checkpoint, compact_state)
+}
+
+/// Same as [`measure_checkpoint`], with explicit `compact_state` for deterministic tests and callers.
+pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> CheckpointFootprint {
+    let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
+    let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
     let ple_path = checkpoint.join("ngram_embedding.safetensors");
-    let ple_bytes = if ple_path.is_file() {
+    // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
+    let ple_bytes = if !is_qwen4_dense && ple_path.is_file() {
         fs::metadata(&ple_path).map(|m| m.len()).unwrap_or(QWEN4_PLE_FALLBACK_BYTES)
     } else {
         0
     };
 
     let mut weights_bytes: u64 = 0;
+    let mut has_mtp = false;
     let index_path = checkpoint.join("model.safetensors.index.json");
     if let Ok(text) = fs::read_to_string(&index_path) {
         if let Ok(doc) = pyjson::loads(&text) {
             if let Some(Value::Dict(wm)) = doc.get("weight_map") {
                 let mut shards = BTreeSet::new();
-                for v in wm.values() {
+                for (k, v) in wm {
+                    if k.starts_with("mtp.") {
+                        has_mtp = true;
+                    }
                     if let Some(name) = v.as_str() {
                         if !name.contains("..") && !name.contains('/') {
                             shards.insert(name.to_string());
@@ -145,6 +160,14 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
             }
         }
     }
+    let slot_256k_bytes = if is_qwen4_dense {
+        let mtp_rows = if has_mtp { CTX_DEFAULT } else { 0 };
+        formats::qwen4_dense_config(checkpoint)
+            .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, compact_state, mtp_rows))
+            .unwrap_or(FULL_SLOT_256K_BYTES)
+    } else {
+        FULL_SLOT_256K_BYTES
+    };
     if weights_bytes == 0 {
         if let Ok(entries) = fs::read_dir(checkpoint) {
             for entry in entries.flatten() {
@@ -159,7 +182,7 @@ pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
             }
         }
     }
-    CheckpointFootprint { weights_bytes, ple_bytes, is_qwen4, is_hy4 }
+    CheckpointFootprint { weights_bytes, ple_bytes, is_qwen4, is_qwen4_dense, is_hy4, slot_256k_bytes }
 }
 
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
@@ -183,20 +206,21 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
         MemoryClass::Mid96G => 8192,
         MemoryClass::Small => 6144,
     };
-    let ple_overhead = if ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
+    let ple_overhead = if !ckpt.is_qwen4_dense && ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
     let fixed_bytes = ckpt
         .weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
+    let slot_bytes = if ckpt.slot_256k_bytes > 0 { ckpt.slot_256k_bytes } else { FULL_SLOT_256K_BYTES };
 
     match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => {
             // 128 GB Strix Halo default: 4 x 262,144 + 9,700 MiB cache when headroom fits comfortably.
             let cache_bytes = (CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB;
-            if ckpt.weights_bytes == 0 || headroom >= 4 * FULL_SLOT_256K_BYTES + cache_bytes {
+            if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
                 Some(full_128g_defaults(host.class))
-            } else if headroom >= 2 * FULL_SLOT_256K_BYTES + (CACHE_96G_MIB as u64) * BYTES_PER_MIB {
+            } else if headroom >= slot_bytes.saturating_mul(2).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
                 // Tighter headroom on 128 GB (e.g. 80-95 GB pack with background memory pressure): 2 full + 2 short.
                 Some(UmaDefaults {
                     class: host.class,
@@ -220,10 +244,20 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
             }
         }
         MemoryClass::Mid96G => {
-            // 96 GB Strix Halo: matches machine.py (2 x 262,144 + 4,096 MiB cache) for large packs, and allows
-            // 3 streams (2 full + 1 short) for smaller ~30 GB Qwen4 EXL3 packs when headroom permits.
+            // 96 GB Strix Halo: dense ~14-18 GB packs (no PLE table) can fit 4 full 256K streams; MoE ~30 GB packs
+            // fit 3 streams (2 full + 1 short); larger Flash-Next packs use 2 streams.
             let cache_bytes = (CACHE_96G_MIB as u64) * BYTES_PER_MIB;
-            if ckpt.is_qwen4 && ckpt.weights_bytes > 0 && headroom >= 3 * FULL_SLOT_256K_BYTES + cache_bytes {
+            if ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 && headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
+                Some(UmaDefaults {
+                    class: host.class,
+                    streams: 4,
+                    ctx: CTX_DEFAULT,
+                    short_streams: 0,
+                    short_ctx: 0,
+                    conversation_cache_mib: CACHE_96G_MIB,
+                    host_reserve_mib: reserve_mib,
+                })
+            } else if ckpt.is_qwen4 && ckpt.weights_bytes > 0 && headroom >= slot_bytes.saturating_mul(3).saturating_add(cache_bytes) {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 3,
@@ -233,7 +267,7 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
                     conversation_cache_mib: CACHE_96G_MIB,
                     host_reserve_mib: reserve_mib,
                 })
-            } else if headroom >= 2 * FULL_SLOT_256K_BYTES + cache_bytes || ckpt.weights_bytes == 0 {
+            } else if headroom >= slot_bytes.saturating_mul(2).saturating_add(cache_bytes) || ckpt.weights_bytes == 0 {
                 Some(UmaDefaults {
                     class: host.class,
                     streams: 2,
@@ -311,15 +345,26 @@ mod tests {
             weights_bytes: 20 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
             is_qwen4: true,
+            is_qwen4_dense: false,
             is_hy4: false,
+            slot_256k_bytes: FULL_SLOT_256K_BYTES,
         };
         let fn_305 = CheckpointFootprint {
             weights_bytes: 70 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
             is_qwen4: false,
+            is_qwen4_dense: false,
             is_hy4: false,
+            slot_256k_bytes: FULL_SLOT_256K_BYTES,
         };
-        let hy4 = CheckpointFootprint { weights_bytes: 20 * BYTES_PER_GIB, ple_bytes: 0, is_qwen4: false, is_hy4: true };
+        let hy4 = CheckpointFootprint {
+            weights_bytes: 20 * BYTES_PER_GIB,
+            ple_bytes: 0,
+            is_qwen4: false,
+            is_qwen4_dense: false,
+            is_hy4: true,
+            slot_256k_bytes: FULL_SLOT_256K_BYTES,
+        };
 
         let d128_q4 = recommend_defaults(&host_128, &q4_408, true).unwrap();
         assert_eq!(d128_q4.streams, 4);
