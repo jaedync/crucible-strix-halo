@@ -80,7 +80,8 @@ class SwarmConfig:
     canary_interval_s: float = 3600.0
     stuck_threshold_s: float = 120.0
     request_timeout_s: float = 300.0
-    eviction_burst_max_s: float = 600.0
+    eviction_burst_max_s: float = 360.0
+    eviction_cooldown_s: float = 3600.0
     slow_pause_s: float = 10.0
     restart_at_s: tuple[float, ...] = ()
     mem_floor_mib: float = 16384.0
@@ -519,26 +520,63 @@ def _post_json_status_interruptible(host: str, port: int, body: dict, timeout_s:
 
 
 def _fault_cache_eviction(cfg, model, rng, stats, stop_ev: threading.Event | None = None):
+    burst_max_s = _validate_positive_timeout(cfg.eviction_burst_max_s, "eviction_burst_max_s")
     host, port = http_target(cfg.url)
     count, prefix_tokens = _eviction_burst_plan(cfg)
-    burst_deadline = time.monotonic() + cfg.eviction_burst_max_s
+    burst_deadline = time.monotonic() + burst_max_s
+    concurrency = 2 if cfg.scale >= 0.5 else 1
+    lock = threading.Lock()
+    state = {"next_idx": 0, "capped": False, "stopped": False, "err": None}
     statuses = []
-    capped = False
-    for i in range(count):
-        if stop_ev is not None and stop_ev.is_set():
-            return True, f"stopped_after={len(statuses)}"
-        if statuses and time.monotonic() >= burst_deadline:
-            capped = True
-            break
-        body = dict(model=model, max_tokens=8, temperature=0, stream=False,
-                    messages=[dict(role="user",
-                                   content=f"evict_{i}\n" + synthetic_lines(rng, prefix_tokens * CHARS_PER_TOKEN))])
-        status = _post_json_status_interruptible(host, port, body, timeout_s=cfg.request_timeout_s, stop_ev=stop_ev)
-        if status is None:
-            return True, f"stopped_after={len(statuses)}"
-        stats.record_status(status)
-        statuses.append(status)
-    detail = f"evictions={len(statuses)}/{count} (capped)" if capped else f"evictions={len(statuses)}"
+
+    def worker():
+        while True:
+            if stop_ev is not None and stop_ev.is_set():
+                with lock:
+                    state["stopped"] = True
+                return
+            with lock:
+                if state["err"] is not None or state["stopped"]:
+                    return
+                idx = state["next_idx"]
+                if idx >= count:
+                    return
+                if statuses and time.monotonic() >= burst_deadline:
+                    state["capped"] = True
+                    return
+                state["next_idx"] = idx + 1
+                prompt_text = f"evict_{idx}\n" + synthetic_lines(rng, prefix_tokens * CHARS_PER_TOKEN)
+            body = dict(model=model, max_tokens=8, temperature=0, stream=False,
+                        messages=[dict(role="user", content=prompt_text)])
+            try:
+                status = _post_json_status_interruptible(host, port, body, timeout_s=cfg.request_timeout_s,
+                                                         stop_ev=stop_ev)
+            except Exception as exc:
+                with lock:
+                    if state["err"] is None:
+                        state["err"] = exc
+                return
+            if status is None:
+                with lock:
+                    state["stopped"] = True
+                return
+            stats.record_status(status)
+            with lock:
+                statuses.append(status)
+
+    if concurrency == 1:
+        worker()
+    else:
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(concurrency)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    if state["err"] is not None and not (stop_ev is not None and stop_ev.is_set()):
+        raise state["err"]
+    if state["stopped"]:
+        return True, f"stopped_after={len(statuses)}"
+    detail = f"evictions={len(statuses)}/{count} (capped)" if state["capped"] else f"evictions={len(statuses)}"
     return bool(statuses) and all(s == 200 for s in statuses), detail
 
 
@@ -1018,8 +1056,11 @@ def run_swarm(cfg: SwarmConfig):
         fault_plan = chaos_schedule(cfg.seed, max(12, int(cfg.duration_s / max(0.1, cfg.chaos_interval_s)) + 6))
         restarts = sorted(cfg.restart_at_s)
 
+        non_eviction_faults = tuple(f for f in FAULT_CLASSES if f not in ("cache_eviction", "planned_restart"))
+
         def chaos_loop():
-            rng, idx = random.Random(cfg.seed ^ 0x5A5A), 0
+            rng, idx, sub_idx = random.Random(cfg.seed ^ 0x5A5A), 0, 0
+            last_eviction_at = None
             while not stop_ev.wait(cfg.chaos_interval_s):
                 if manager is not None and restarts and time.monotonic() - started >= restarts[0]:
                     restarts.pop(0)
@@ -1035,6 +1076,13 @@ def run_swarm(cfg: SwarmConfig):
                     continue
                 fault = fault_plan[idx % len(fault_plan)]
                 idx += 1
+                if (fault == "cache_eviction" and cfg.eviction_cooldown_s > 0
+                        and last_eviction_at is not None
+                        and (time.monotonic() - last_eviction_at) < cfg.eviction_cooldown_s):
+                    fault = non_eviction_faults[sub_idx % len(non_eviction_faults)]
+                    sub_idx += 1
+                if fault == "cache_eviction":
+                    last_eviction_at = time.monotonic()
                 try:
                     inject_fault(fault, cfg, model, rng, stats, manager, stop_ev=stop_ev)
                 except OSError as exc:
@@ -1053,6 +1101,8 @@ def run_swarm(cfg: SwarmConfig):
                         stats.chaos_failures += 1
                         stats.worker_exceptions += 1
                         stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
+                if fault == "cache_eviction":
+                    last_eviction_at = time.monotonic()
 
         chaos_thread = threading.Thread(target=chaos_loop, daemon=True)
         for t in workers + [chaos_thread]:

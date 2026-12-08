@@ -298,10 +298,10 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
                 metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
                 reason="invalid replay_hits/replay_misses counter",
             ))
-        elif has_cache_hits and not has_valid_replay:
+        elif has_cache_hits and (not has_valid_replay or (r_hits + r_misses) == 0):
             failures.append(dict(
                 metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
-                reason="missing replay_hits/replay_misses while cache_hits > 0",
+                reason="missing or zero replay_hits/replay_misses while cache_hits > 0",
             ))
         elif has_valid_replay and (r_hits + r_misses) > 0:
             rate = r_hits / (r_hits + r_misses)
@@ -310,25 +310,38 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
                     metric="replay_hit_rate", value=round(rate, 4), limit=min_replay_hit_rate,
                     reason="multi-turn session_replay hit rate below threshold",
                 ))
-        by_kind = summary.get("replay_by_kind") or {}
-        for kind, counts in sorted(by_kind.items()):
-            kh = counts.get("hits", 0)
-            km = counts.get("misses", 0)
-            if (isinstance(kh, bool) or isinstance(km, bool)
-                    or not isinstance(kh, int) or not isinstance(km, int) or kh < 0 or km < 0):
+        by_kind = summary.get("replay_by_kind")
+        if by_kind is not None:
+            if not isinstance(by_kind, dict):
                 failures.append(dict(
-                    metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
-                    reason=f"invalid {kind}-worker replay counters",
+                    metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                    reason="invalid replay_by_kind mapping",
                 ))
-                continue
-            ktotal = kh + km
-            if ktotal > 0 and (ktotal >= 10 or kh == 0):
-                krate = kh / ktotal
-                if krate < min_replay_hit_rate:
-                    failures.append(dict(
-                        metric=f"replay_hit_rate_{kind}", value=round(krate, 4), limit=min_replay_hit_rate,
-                        reason=f"{kind}-worker multi-turn session_replay hit rate below threshold",
-                    ))
+            else:
+                for kind, counts in sorted(by_kind.items()):
+                    if not isinstance(counts, dict):
+                        failures.append(dict(
+                            metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
+                            reason=f"invalid {kind}-worker replay counters",
+                        ))
+                        continue
+                    kh = counts.get("hits", 0)
+                    km = counts.get("misses", 0)
+                    if (isinstance(kh, bool) or isinstance(km, bool)
+                            or not isinstance(kh, int) or not isinstance(km, int) or kh < 0 or km < 0):
+                        failures.append(dict(
+                            metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
+                            reason=f"invalid {kind}-worker replay counters",
+                        ))
+                        continue
+                    ktotal = kh + km
+                    if ktotal > 0 and (ktotal >= 10 or kh == 0):
+                        krate = kh / ktotal
+                        if krate < min_replay_hit_rate:
+                            failures.append(dict(
+                                metric=f"replay_hit_rate_{kind}", value=round(krate, 4), limit=min_replay_hit_rate,
+                                reason=f"{kind}-worker multi-turn session_replay hit rate below threshold",
+                            ))
     slope = summary.get("rss_slope_mib_per_hour")
     if slope is not None and slope > max_rss_slope:
         failures.append(dict(metric="rss_slope_mib_per_hour", value=slope, limit=max_rss_slope,
