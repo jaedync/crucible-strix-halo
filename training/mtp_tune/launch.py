@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-from server.leak_canary import refuse_inside_git_tree, shield_folder  # noqa: E402
+from tools.leak_canary import refuse_inside_git_tree, shield_folder  # noqa: E402
 
 ENV_ALLOW = (
     "PATH", "HOME", "USER", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "LD_PRELOAD", "TRITON_CACHE_DIR",

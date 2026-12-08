@@ -1,4 +1,4 @@
-"""CPU checks of tools/state_equality_gate.py with a fake server (a Python process that mimics `python -m server`).
+"""CPU checks of tools/state_equality_gate.py with a fake server (a stand-in for `crucible serve`).
 
 The real gate runs on the test machine inside a GPU lease (the state-equality night unit). These tests run its whole
 flow on the CPU: start servers, turn 1, stop, compare the saved states, restore, compare with a cold turn.
@@ -100,9 +100,10 @@ class World(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.tree = self.root / 'tree'
-        (self.tree / 'server').mkdir(parents=True)
-        (self.tree / 'server/__init__.py').write_text('')
-        (self.tree / 'server/__main__.py').write_text(FAKE_SERVER % {'tests': str(ROOT / 'tests')})
+        (self.tree / 'build').mkdir(parents=True)
+        fake_bin = self.tree / 'build' / 'crucible'
+        fake_bin.write_text(f'#!{sys.executable}\n' + FAKE_SERVER % {'tests': str(ROOT / 'tests')})
+        fake_bin.chmod(0o755)
         self.out = self.root / 'out'
 
     def engine(self, name, **knobs):

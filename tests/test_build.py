@@ -61,9 +61,8 @@ class BuildTests(unittest.TestCase):
         self.assertNotIn("engine/engine.hip", commands)
         self.assertRegex(commands, r"CXX=.*pytest.*tests\b")
         self.assertIn("discover -s bench/suite", commands)
-        # serve-tests 44850fd runs the server suite with pytest (parametrized cases).
-        # -n runs the files in parallel (pytest-xdist; make test-cpu and test-server).
-        self.assertRegex(commands, r"pytest -q -n \d+ server/tests")
+        # Rust server suite replaces retired Python server/tests.
+        self.assertIn("rust/test_sanitized.sh", commands)
         self.assertIn("tests/data/draft/blocks65536.txt", commands)
 
     def test_every_binary_has_a_build_target(self):

@@ -1,0 +1,296 @@
+//! server/backend.py: EngineBackend, the serial worker (serve --serial): one request at a time over the JSON-line
+//! protocol of the engine's plain serve mode. The shared parts (Job build, ownership, delivery, close, the reader and
+//! _next) are in backend.rs and link.rs.
+use super::backend::{
+    build_job, engine_environment, enqueue, error_event, family_markers, family_stop_ids, os_environ, repo_root,
+    validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions, LOOKUP_DEPTH,
+    QUEUED_SECONDS,
+};
+use super::batch_backend::Closer;
+use super::clock::{Clock, SystemClock};
+use super::engine_messages::ENGINE_REJECTED;
+use super::error::{SchedError, SchedResult};
+use super::job::SchedJob;
+use super::lines::{self, LineSink, StderrSink};
+use super::link::{EngineLink, SubprocessLink};
+use super::sync::{lock, Event};
+use crate::error::Res;
+use crate::request::Request;
+use crate::traits::{Backend, JobRef};
+use crucible_chat::{Dict, Value};
+use std::path::Path;
+use std::sync::Arc;
+
+/// The fatal text of a failed serial request (EngineBackend._work).
+pub const SERIAL_FAILED: &str = "The engine request failed. Restart the test server and check its stderr log.";
+
+/// The arguments of EngineBackend(executable, checkpoint, context, conversation_cache_mib, prefill, engine_options,
+/// lookup), with the start hooks of the Rust port.
+#[derive(Clone)]
+pub struct SerialOptions {
+    pub executable: String,
+    pub checkpoint: String,
+    pub context: i64,
+    pub conversation_cache_mib: i64,
+    pub prefill: Option<i64>,
+    pub engine_options: Vec<String>,
+    pub lookup: i64,
+    pub environ: Option<Environ>,
+    pub launcher: Option<Vec<String>>,
+    pub clock: Option<Arc<dyn Clock>>,
+    pub sink: Option<Arc<dyn LineSink>>,
+    pub pixels: Option<Arc<dyn PixelStore>>,
+}
+
+impl Default for SerialOptions {
+    fn default() -> Self {
+        SerialOptions {
+            executable: "unused".into(),
+            checkpoint: "unused".into(),
+            context: 32768,
+            conversation_cache_mib: 0,
+            prefill: None,
+            engine_options: vec![],
+            lookup: LOOKUP_DEPTH,
+            environ: None,
+            launcher: None,
+            clock: None,
+            sink: None,
+            pixels: None,
+        }
+    }
+}
+
+/// The engine command line of EngineBackend.__init__.
+pub fn serial_arguments(o: &SerialOptions) -> Vec<String> {
+    let mut arguments =
+        vec![o.executable.clone(), "serve".into(), o.checkpoint.clone(), "--ctx".into(), o.context.to_string()];
+    if o.conversation_cache_mib != 0 {
+        arguments.extend(["--conversation-cache-mib".to_string(), o.conversation_cache_mib.to_string()]);
+    }
+    if let Some(prefill) = o.prefill {
+        arguments.extend(["--prefill".to_string(), prefill.to_string()]);
+    }
+    arguments.extend(o.engine_options.iter().cloned());
+    arguments
+}
+
+/// server/backend.py: EngineBackend
+pub struct EngineBackend {
+    pub shared: Arc<Shared>,
+    pub link: Arc<dyn EngineLink>,
+    /// backend.process
+    pub process: Arc<SubprocessLink>,
+    closer: Arc<Closer>,
+    pub engine_arguments: Vec<String>,
+    pub worker_done: Arc<Event>,
+}
+
+impl EngineBackend {
+    /// EngineBackend(...): the engine process, the ready event and the worker thread. A failed start stops the engine.
+    pub fn start(options: SerialOptions) -> SchedResult<Arc<EngineBackend>> {
+        let environ = options.environ.clone().unwrap_or_else(os_environ);
+        let checkpoint = Path::new(&options.checkpoint);
+        let clock = options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
+        let sink = options.sink.clone().unwrap_or_else(|| Arc::new(StderrSink));
+        let config = EngineConfig {
+            context: options.context,
+            stop_ids: family_stop_ids(checkpoint),
+            markers: family_markers(checkpoint),
+            engine_id: lines::file_id(Path::new(&options.executable)),
+            lookup: super::backend::check_lookup(options.lookup)?,
+            bounds_think_cap: true,
+            counts_stall: false,
+            ..EngineConfig::default()
+        };
+        let mut shared = Shared::new(config, clock, sink);
+        if let Some(pixels) = &options.pixels {
+            shared.pixels = pixels.clone();
+        }
+        let shared = Arc::new(shared);
+        let arguments = serial_arguments(&options);
+        let (environment, removed) = engine_environment(&environ, Some(checkpoint));
+        let environment = with_private_runtime(&environment, &repo_root(&environ));
+        if !removed.is_empty() {
+            // The names only: a value can be a path that names a user.
+            eprintln!(
+                "crucible: serve ignores {} (not on the serve allow-list of engine switches)",
+                removed.join(", ")
+            );
+        }
+        let argv: Vec<String> = match &options.launcher {
+            Some(prefix) => prefix.iter().cloned().chain(arguments.iter().skip(1).cloned()).collect(),
+            None => arguments.clone(),
+        };
+        let process = SubprocessLink::spawn(&argv, &environment, shared.clone())?;
+        let link: Arc<dyn EngineLink> = process.clone();
+        let closer = Arc::new(Closer::new(shared.clone(), link.clone()));
+        let ready =
+            shared.next_event(link.as_ref()).and_then(|ready| validate_ready_base(&mut shared.config_mut(), &ready));
+        if let Err(error) = ready {
+            let _ = closer.close();
+            return Err(error);
+        }
+        lock(&shared.watch).measure_gaps = true;
+        let worker_done = Arc::new(Event::new());
+        let backend = Arc::new(EngineBackend {
+            shared: shared.clone(),
+            link: link.clone(),
+            process,
+            closer: closer.clone(),
+            engine_arguments: arguments,
+            worker_done: worker_done.clone(),
+        });
+        let handle = std::thread::Builder::new().name("serial-worker".into()).spawn(move || {
+            serial_work(&shared, link.as_ref());
+            worker_done.set();
+        })?;
+        *lock(&closer.worker) = Some(handle);
+        Ok(backend)
+    }
+
+    /// server/backend.py: EngineBackend.submit
+    pub fn submit_job(&self, ids: &[i64], request: &Request, options: &SubmitOptions) -> SchedResult<Arc<SchedJob>> {
+        serial_submit(&self.shared, ids, request, options)
+    }
+
+    /// server/backend.py: continue_job. The serial worker runs jobs in order.
+    pub fn continue_with(
+        &self,
+        job: &Arc<SchedJob>,
+        ids: &[i64],
+        request: &Request,
+        options: &SubmitOptions,
+    ) -> SchedResult<Arc<SchedJob>> {
+        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
+        let follow = self.submit_job(ids, request, &options)?;
+        job.cancel_job();
+        Ok(follow)
+    }
+
+    /// session_counts(): the serial worker serves one request at a time.
+    pub fn counts(&self) -> (i64, i64) {
+        (if lock(&self.shared.owned).is_empty() { 0 } else { 1 }, 1)
+    }
+
+    pub fn close(&self) -> SchedResult<()> {
+        self.closer.close()
+    }
+
+    pub fn fatal_text(&self) -> Option<String> {
+        self.shared.fatal()
+    }
+}
+
+/// server/backend.py: EngineBackend.submit on the shared state: the Job, then the queue (503 when full or stopped).
+pub fn serial_submit(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+) -> SchedResult<Arc<SchedJob>> {
+    let job = build_job(shared, ids, request, options)?;
+    enqueue(shared, &job)?;
+    Ok(job)
+}
+
+/// server/backend.py: EngineBackend._work. One job at a time: the payload line, then the events to done or error.
+pub fn serial_work(shared: &Shared, link: &dyn EngineLink) {
+    while !shared.closed.is_set() {
+        let Some(job) = shared.jobs.get_timeout(0.1) else { continue };
+        if job.is_cancelled() {
+            shared.forget_job(&job);
+            continue;
+        }
+        if let Err(error) = serial_run(shared, link, &job) {
+            shared.emit(&lines::worker_error_line(&error));
+            shared.set_fatal(SERIAL_FAILED);
+            shared.deliver_waiting(&job, error_event(SERIAL_FAILED));
+        }
+        shared.forget_job(&job);
+    }
+}
+
+fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> SchedResult<()> {
+    if let Some(fatal) = shared.fatal() {
+        return Err(SchedError::Protocol(fatal));
+    }
+    let now = shared.clock.now();
+    job.with_turn(|turn| {
+        turn.insert("t_admit".into(), Value::Float(now));
+        turn.insert("t_first_gpu".into(), Value::Float(now));
+        let submit = match turn.get("t_submit") {
+            Some(Value::Float(f)) => *f,
+            Some(Value::Int(i)) => *i as f64,
+            _ => now,
+        };
+        turn.insert("queued".into(), Value::Bool(now - submit > QUEUED_SECONDS));
+    });
+    // json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python.
+    let line = super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
+        .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })?;
+    link.send(&line)?;
+    loop {
+        let mut event = shared.next_event(link)?;
+        let kind = event.get("event").and_then(Value::as_str).map(String::from);
+        if !matches!(event, Value::Dict(_)) || !matches!(kind.as_deref(), Some("token" | "done" | "error")) {
+            return Err(SchedError::protocol("The engine returned an unexpected event."));
+        }
+        if kind.as_deref() == Some("error") {
+            // RA-13: the engine text names internal limits; it goes to the server log only.
+            let request_id = job.turn_get("request_id").unwrap_or(Value::Null);
+            shared.emit(&lines::engine_error_line_now(&request_id, "generate", event.get("error"), true));
+            event = error_event(ENGINE_REJECTED);
+        }
+        let stamped = shared.stamp(job, event);
+        shared.deliver_waiting(job, stamped);
+        if kind.as_deref() != Some("token") {
+            return Ok(());
+        }
+    }
+}
+
+impl Backend for EngineBackend {
+    fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
+        Ok(job)
+    }
+    fn has_continue_job(&self) -> bool {
+        true
+    }
+    fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let first = self.shared.find_job(first).ok_or_else(|| {
+            crate::error::Fail::unexpected("AttributeError", "backend.continue_job: not a job of this backend")
+        })?;
+        let job = self.continue_with(&first, ids, request, &SubmitOptions::from_dict(options))?;
+        Ok(job)
+    }
+    fn context(&self) -> Value {
+        Value::Int(self.shared.config().context)
+    }
+    fn session_counts(&self) -> Option<Value> {
+        let (busy, total) = self.counts();
+        Some(Value::List(vec![Value::Int(busy), Value::Int(total)]))
+    }
+    fn fatal(&self) -> Value {
+        self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
+    }
+    fn trace_since(&self, since: f64) -> Res<Value> {
+        Ok(Value::List(self.shared.trace.since(since).iter().map(|e| Value::Dict(e.to_dict())).collect()))
+    }
+    fn ablate_request(&self) -> bool {
+        self.shared.config().ablate_request
+    }
+    fn constraint_ready(&self) -> bool {
+        self.shared.config().constraint_ready
+    }
+    fn output_sampling_ready(&self) -> bool {
+        self.shared.config().output_sampling_ready
+    }
+    fn model_vocab(&self) -> Res<i64> {
+        Ok(self.shared.config().model.vocab)
+    }
+    fn model_info_vocab(&self) -> i64 {
+        self.shared.config().model.vocab
+    }
+}

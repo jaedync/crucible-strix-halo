@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <stdexcept>
 #include <string_view>
@@ -167,9 +168,22 @@ class CacheBufferTransaction {
   const std::array<void*, 4>& Pointers() const { return pointers_; }
   void Commit() { committed_ = true; }
  private:
+  // Every buffer is released before the first release failure is thrown again, so one failure does not leak the
+  // rest. The engine's release uses HIP_OK_CLEANUP and does not throw: the destructor calls Clear().
   void Clear() {
-    if (!committed_) for (void* p : pointers_) if (p) release_(p);
+    const std::array<void*, 4> pointers = pointers_;
     pointers_ = {};
+    if (committed_) return;
+    std::exception_ptr first;
+    for (void* p : pointers) {
+      if (!p) continue;
+      try {
+        release_(p);
+      } catch (...) {
+        if (!first) first = std::current_exception();
+      }
+    }
+    if (first) std::rethrow_exception(first);
   }
   std::array<void*, 4> pointers_{};
   std::function<void(void*)> release_;

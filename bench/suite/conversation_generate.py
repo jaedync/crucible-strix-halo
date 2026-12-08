@@ -76,13 +76,21 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent / "conversations")
     args = parser.parse_args()
-    from server.template import ChatTemplate
+    import jinja2
     from tokenizers import Tokenizer
-    template = ChatTemplate(args.checkpoint)
+    tok_cfg = json.loads((args.checkpoint / "tokenizer_config.json").read_text(encoding="utf-8")) if (args.checkpoint / "tokenizer_config.json").is_file() else {}
+    raw = args.checkpoint / "chat_template.jinja"
+    src = raw.read_text(encoding="utf-8") if raw.is_file() else tok_cfg["chat_template"]
+    special_tokens = {
+        k: v["content"] if isinstance(v, dict) else v
+        for k, v in tok_cfg.items()
+        if k.endswith("_token") and (isinstance(v, str) or (isinstance(v, dict) and isinstance(v.get("content"), str)))
+    }
+    tmpl = jinja2.Environment(trim_blocks=True, lstrip_blocks=True).from_string(src)
     tokenizer = Tokenizer.from_file(str(args.checkpoint / "tokenizer.json"))
     def render(messages, generation=True):
-        return template.template.render(messages=messages, tools=TOOLS, add_generation_prompt=generation,
-                                        enable_thinking=False, reasoning_effort="xhigh", **template.special_tokens)
+        return tmpl.render(messages=messages, tools=TOOLS, add_generation_prompt=generation,
+                                        enable_thinking=False, reasoning_effort="xhigh", **special_tokens)
     def encode(messages):
         return tokenizer.encode(render(messages), add_special_tokens=False).ids
     scenarios = []

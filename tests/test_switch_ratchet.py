@@ -9,9 +9,12 @@ fails, and a removed name fails until the ceiling is lowered to the new count.
 from collections import Counter
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import switch_registry as reg  # noqa: E402
 REGISTRY = 'engine/switches.h'
 # A raw read: getenv (also std::getenv and secure_getenv) or the environ array.
 RAW_READ = re.compile(r'\b(?:secure_)?getenv\s*\(\s*([^()]*?)\s*\)|\b(environ)\b')
@@ -99,7 +102,7 @@ def raw_reads(directories=('engine', 'kernels'), suffixes=None):
 
 
 def switch_names():
-    return {name for _, text in sources() for name in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)}
+    return {name for _, text in sources() for name in re.findall(r'CRUCIBLE_[A-Z0-9_]+', text)} - reg.abi_names()
 
 
 class SwitchRatchetTests(unittest.TestCase):

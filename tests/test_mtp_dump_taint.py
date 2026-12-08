@@ -14,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from server.leak_canary import CANARY, CANARY_BYTES  # noqa: E402
+from tools.leak_canary import CANARY, CANARY_BYTES  # noqa: E402
 from training.mtp_tune import taint  # noqa: E402
 
 

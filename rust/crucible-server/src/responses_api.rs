@@ -1,0 +1,1688 @@
+//! server/responses_api.py: POST /v1/responses (OpenAI Responses API) on the chat path, with no server-side state.
+//!
+//! The request maps to a chat request body, so validate_request, the prompt and the tokens are those of
+//! /v1/chat/completions: instructions and leading system or developer items -> one system message, message items ->
+//! chat messages, reasoning items -> the next assistant message's reasoning_content (or a reasoning-only assistant
+//! turn), function_call items -> its tool_calls, function_call_output items -> tool messages. The reply maps back to
+//! reasoning, message and function_call output items. Crucible keeps no conversation store, so previous_response_id,
+//! conversation, store true and background are refused.
+use crate::dict;
+use crate::error::{ApiError, Res};
+use crate::pyval::{dumps_ascii, uuid4_hex, wall_time};
+use crate::request::Request;
+use crate::wire::{Adapter, OutView, Sink, Wire};
+use crucible_chat::value::py_eq;
+use crucible_chat::{Dict, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+/// responses_api.PATH
+pub const PATH: &str = "/v1/responses";
+/// responses_api.FORMAT_FIELD: text.format maps to the chat field response_format; its errors name this place.
+pub const FORMAT_FIELD: &str = "text.format";
+/// responses_api.RENDER_STRICT: on an engine with no structured output, the template renders a function tool's strict
+/// flag, as chat does.
+pub const RENDER_STRICT: bool = true;
+/// structured.STRICT_DEFAULT: the strict of a json_schema answer with none.
+const STRICT_DEFAULT: bool = true;
+const FORMAT_TYPES: &str = "text, json_schema, or json_object";
+const SCHEMA_KEYS: [&str; 4] = ["name", "schema", "description", "strict"];
+/// responses_api.HINTS: hints with no effect on the reply (account, cache and routing hints of the hosted API).
+const HINTS: [&str; 7] = [
+    "metadata",
+    "user",
+    "safety_identifier",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "service_tier",
+    "stream_options",
+];
+/// responses_api.FIELDS without the HINTS.
+const FIELDS: [&str; 24] = [
+    "model",
+    "input",
+    "instructions",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "stream",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "text",
+    "store",
+    "previous_response_id",
+    "conversation",
+    "background",
+    "include",
+    "truncation",
+    "top_logprobs",
+    "max_tool_calls",
+    "prompt",
+    "top_k",
+    "min_p",
+    "seed",
+];
+/// responses_api.STATE: fields that need server-side state; they must be absent or null.
+const STATE: [&str; 3] = ["previous_response_id", "conversation", "prompt"];
+/// responses_api.INCLUDE: Crucible returns no encrypted reasoning; asking for it changes nothing.
+const INCLUDE: &str = "reasoning.encrypted_content";
+const SYSTEM_ROLES: [&str; 2] = ["system", "developer"];
+
+/// responses_api.fail
+fn fail(message: impl Into<String>, param: &str) -> ApiError {
+    ApiError::param(message, param)
+}
+
+/// body.get(key) is None: the key is missing or null.
+fn absent(value: Option<&Value>) -> bool {
+    matches!(value, None | Some(Value::Null))
+}
+
+/// A Python value or None (a missing key) as a Value.
+fn or_null(value: Option<&Value>) -> Value {
+    value.cloned().unwrap_or(Value::Null)
+}
+
+/// The keys of a dict, in insertion order.
+fn keys_within(d: &Dict, allowed: &[&str]) -> bool {
+    d.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
+/// responses_api.check_fields
+fn check_fields(body: &Dict) -> Result<(), ApiError> {
+    let mut unknown: Vec<&String> =
+        body.keys().filter(|key| !HINTS.contains(&key.as_str()) && !FIELDS.contains(&key.as_str())).collect();
+    unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
+    if let Some(first) = unknown.first() {
+        return Err(fail(format!("{first} is not supported by /v1/responses."), first));
+    }
+    for field in STATE {
+        if !absent(body.get(field)) {
+            return Err(fail(
+                format!("{field} is not supported: Crucible keeps no conversation state. Send the whole input."),
+                field,
+            ));
+        }
+    }
+    for field in ["store", "background"] {
+        // body.get(field) not in (None, False): 0 and 0.0 equal False in Python.
+        let value = body.get(field);
+        if !absent(value) && !value.is_some_and(|v| py_eq(v, &Value::Bool(false))) {
+            return Err(fail(format!("{field} must be false: Crucible keeps no conversation state."), field));
+        }
+    }
+    match body.get("include") {
+        None | Some(Value::Null) => {}
+        Some(Value::List(values)) if values.iter().all(|v| v.as_str() == Some(INCLUDE)) => {}
+        Some(_) => return Err(fail("include supports reasoning.encrypted_content only.", "include")),
+    }
+    let truncation = body.get("truncation");
+    if !absent(truncation) && truncation.and_then(Value::as_str) != Some("disabled") {
+        return Err(fail("truncation must be disabled.", "truncation"));
+    }
+    let top = body.get("top_logprobs");
+    if !absent(top) && !top.is_some_and(|v| py_eq(v, &Value::Int(0))) {
+        return Err(fail("top_logprobs is not supported by /v1/responses.", "top_logprobs"));
+    }
+    if !absent(body.get("max_tool_calls")) {
+        return Err(fail("max_tool_calls is not supported.", "max_tool_calls"));
+    }
+    match body.get("text") {
+        None | Some(Value::Null) => {}
+        Some(Value::Dict(text)) => {
+            let verbosity = text.get("verbosity");
+            let verbosity_ok = absent(verbosity) || verbosity.and_then(Value::as_str) == Some("medium");
+            if !keys_within(text, &["format", "verbosity"]) || !verbosity_ok {
+                return Err(fail("text supports format and verbosity medium only.", "text"));
+            }
+        }
+        Some(_) => return Err(fail("text supports format and verbosity medium only.", "text")),
+    }
+    Ok(())
+}
+
+/// responses_api.text_format: text.format -> the chat response_format, or None for text. The chat path checks the
+/// values and the schema (server/structured.py response_format).
+fn text_format(value: Option<&Value>) -> Result<Option<Value>, ApiError> {
+    let format = value.and_then(Value::as_dict);
+    let kind = format.and_then(|d| d.get("type")).and_then(Value::as_str);
+    let only_type = format.is_some_and(|d| d.len() == 1 && d.contains_key("type"));
+    if absent(value) || (kind == Some("text") && only_type) {
+        return Ok(None);
+    }
+    if kind == Some("json_object") && only_type {
+        return Ok(Some(Value::Dict(dict! {"type" => "json_object"})));
+    }
+    let (Some(format), Some(kind @ ("text" | "json_schema" | "json_object"))) = (format, kind) else {
+        return Err(fail(format!("{FORMAT_FIELD} type must be {FORMAT_TYPES}."), FORMAT_FIELD));
+    };
+    if kind != "json_schema" {
+        return Err(fail(format!("{FORMAT_FIELD} {kind} takes no other field."), FORMAT_FIELD));
+    }
+    if !format.keys().all(|key| key == "type" || SCHEMA_KEYS.contains(&key.as_str())) {
+        return Err(fail(
+            format!("{FORMAT_FIELD} json_schema supports name, schema, description, and strict only."),
+            FORMAT_FIELD,
+        ));
+    }
+    // A null description or strict counts as absent, as for a function tool (chat_tools).
+    let mut spec = Dict::new();
+    for key in SCHEMA_KEYS {
+        if let Some(v) = format.get(key) {
+            if key == "name" || !v.is_null() {
+                spec.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Ok(Some(Value::Dict(dict! {"type" => "json_schema", "json_schema" => spec})))
+}
+
+/// responses_api.echo_format: the reply's text.format, with strict at the value that the server applied.
+fn echo_format(body: &Dict) -> Value {
+    let value = match body.get("text") {
+        Some(Value::Dict(text)) => text.get("format"),
+        _ => None,
+    };
+    let Some(Value::Dict(format)) = value else {
+        return Value::Dict(dict! {"type" => "text"});
+    };
+    match format.get("type").and_then(Value::as_str) {
+        Some("json_object") => Value::Dict(dict! {"type" => "json_object"}),
+        Some("json_schema") => {
+            let mut echo = Dict::new();
+            for key in ["type", "name", "schema", "description", "strict"] {
+                if let Some(v) = format.get(key).filter(|v| !v.is_null()) {
+                    echo.insert(key.into(), v.clone());
+                }
+            }
+            let strict = match format.get("strict") {
+                Some(Value::Bool(b)) => *b,
+                _ => STRICT_DEFAULT,
+            };
+            echo.insert("strict".into(), Value::Bool(strict));
+            Value::Dict(echo)
+        }
+        _ => Value::Dict(dict! {"type" => "text"}),
+    }
+}
+
+/// responses_api.echo_tools: the reply's tools, with strict at the value that the server applied (OpenAI shows
+/// strict false when a tool with no strict falls back to non-strict).
+fn echo_tools(body: &Dict, request: &Request) -> Value {
+    let tools = match body.get("tools") {
+        Some(v) if v.truthy() => v.clone(),
+        _ => Value::List(vec![]),
+    };
+    let Value::List(items) = &tools else {
+        return tools;
+    };
+    if items.len() != request.tools.len() {
+        return tools;
+    }
+    let mut echo = Vec::with_capacity(items.len());
+    for (tool, chat) in items.iter().zip(&request.tools) {
+        let strict = matches!(chat.get("function").and_then(|f| f.get("strict")), Some(Value::Bool(true)));
+        let mut tool = tool.as_dict().cloned().unwrap_or_default();
+        tool.insert("strict".into(), Value::Bool(strict));
+        echo.push(Value::Dict(tool));
+    }
+    Value::List(echo)
+}
+
+/// responses_api.text_parts: a string, or a part list of the given text kinds (and input_image) -> chat content.
+/// place: the place of the content (input[0].content). An error names the place and the supported types, never the
+/// client's value.
+fn text_parts(content: Option<&Value>, place: &str, kinds: &[&str]) -> Result<Value, ApiError> {
+    let parts = match content {
+        Some(Value::Str(s)) => return Ok(Value::Str(s.clone())),
+        Some(Value::List(parts)) => parts,
+        _ => return Err(fail(format!("{place} must be text or a list of parts."), place)),
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for (j, part) in parts.iter().enumerate() {
+        let kind = part.get("type").and_then(Value::as_str);
+        let Some(kind) = kind.filter(|k| kinds.contains(k)) else {
+            let at = format!("{place}[{j}].type");
+            return Err(fail(format!("{at} must be {}.", kinds.join(" or ")), &at));
+        };
+        if kind == "input_image" {
+            let Some(Value::Str(url)) = part.get("image_url") else {
+                return Err(fail(
+                    format!("{place}[{j}]: an input_image part needs an image_url string."),
+                    &format!("{place}[{j}].image_url"),
+                ));
+            };
+            out.push(Value::Dict(dict! {"type" => "image_url", "image_url" => dict! {"url" => url}}));
+        } else {
+            let Some(Value::Str(text)) = part.get("text") else {
+                return Err(fail(
+                    format!("{place}[{j}]: a {kind} part needs a text string."),
+                    &format!("{place}[{j}].text"),
+                ));
+            };
+            out.push(Value::Dict(dict! {"type" => "text", "text" => text}));
+        }
+    }
+    Ok(Value::List(out))
+}
+
+/// responses_api.joined: the text of chat content (text parts only).
+fn joined(content: &Value) -> String {
+    match content {
+        Value::Str(s) => s.clone(),
+        Value::List(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect(),
+        _ => String::new(),
+    }
+}
+
+/// responses_api.reasoning_text: summary and encrypted_content do not reach the prompt.
+fn reasoning_text(item: &Dict, place: &str) -> Result<String, ApiError> {
+    let refused = || fail(format!("{place}: reasoning content must be reasoning_text parts."), "input");
+    let parts = match item.get("content") {
+        Some(v) if v.truthy() => match v {
+            Value::List(parts) => parts.as_slice(),
+            _ => return Err(refused()),
+        },
+        _ => &[],
+    };
+    let mut text = String::new();
+    for part in parts {
+        let is_reasoning = part.get("type").and_then(Value::as_str) == Some("reasoning_text");
+        match part.get("text") {
+            Some(Value::Str(s)) if is_reasoning => text.push_str(s),
+            _ => return Err(refused()),
+        }
+    }
+    Ok(text)
+}
+
+/// responses_api.History: Responses input items -> chat messages, in order. A reasoning item waits for the assistant
+/// message or the function_call after it. A user, system or developer item, or the end of the input, first ends the
+/// waiting reasoning as its own assistant turn with an empty content: the message of a reasoning-only chat reply.
+#[derive(Default)]
+struct History {
+    messages: Vec<Dict>,
+    reasoning: String,
+}
+
+impl History {
+    /// History.assistant: the assistant message that the next function_call joins: the last message, if it is an
+    /// assistant one and no reasoning waits. Reasoning after a message starts a new assistant turn.
+    fn assistant(&mut self) -> &mut Dict {
+        let reuse = self.reasoning.is_empty()
+            && self.messages.last().is_some_and(|m| m.get("role").and_then(Value::as_str) == Some("assistant"));
+        if !reuse {
+            let mut message = dict! {"role" => "assistant", "content" => Value::Null};
+            self.take_reasoning(&mut message);
+            self.messages.push(message);
+        }
+        let last = self.messages.len() - 1;
+        &mut self.messages[last]
+    }
+
+    /// History.take_reasoning
+    fn take_reasoning(&mut self, message: &mut Dict) {
+        if !self.reasoning.is_empty() {
+            message.insert("reasoning_content".into(), Value::Str(std::mem::take(&mut self.reasoning)));
+        }
+    }
+
+    /// History.end_reasoning: waiting reasoning with no assistant message or function_call after it -> a
+    /// reasoning-only assistant turn.
+    fn end_reasoning(&mut self) {
+        if !self.reasoning.is_empty() {
+            let reasoning = std::mem::take(&mut self.reasoning);
+            self.messages.push(dict! {"role" => "assistant", "content" => "", "reasoning_content" => reasoning});
+        }
+    }
+
+    /// History.add
+    fn add(&mut self, item: &Value, i: usize, system: &mut Vec<String>) -> Result<(), ApiError> {
+        let place = format!("input[{i}]");
+        let Value::Dict(item) = item else {
+            return Err(fail(format!("{place} must be an object."), "input"));
+        };
+        let kind = match item.get("type") {
+            None => Some("message"),
+            Some(v) => v.as_str(),
+        };
+        match kind {
+            Some("message") => {
+                let role = item.get("role").and_then(Value::as_str);
+                let system_role = role.filter(|r| SYSTEM_ROLES.contains(r));
+                if system_role.is_some() || role == Some("user") {
+                    self.end_reasoning();
+                }
+                if let Some(role) = system_role {
+                    if !self.messages.is_empty() {
+                        return Err(fail(
+                            format!("{place}: a {role} message must come before the conversation."),
+                            "input",
+                        ));
+                    }
+                    let content = text_parts(item.get("content"), &format!("{place}.content"), &["input_text"])?;
+                    system.push(joined(&content));
+                } else if role == Some("user") {
+                    let content =
+                        text_parts(item.get("content"), &format!("{place}.content"), &["input_text", "input_image"])?;
+                    self.messages.push(dict! {"role" => "user", "content" => content});
+                } else if role == Some("assistant") {
+                    let content = text_parts(item.get("content"), &format!("{place}.content"), &["output_text"])?;
+                    let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
+                    self.take_reasoning(&mut message);
+                    self.messages.push(message);
+                } else {
+                    return Err(fail(format!("{place}: role must be user, assistant, system, or developer."), "input"));
+                }
+            }
+            Some("reasoning") => {
+                let text = reasoning_text(item, &place)?;
+                self.reasoning.push_str(&text);
+            }
+            Some("function_call") => {
+                let field = |key: &str| item.get(key).and_then(Value::as_str);
+                let (Some(call_id), Some(name), Some(arguments)) =
+                    (field("call_id"), field("name"), field("arguments"))
+                else {
+                    return Err(fail(format!("{place}: a function_call needs call_id, name, and arguments."), "input"));
+                };
+                let call = dict! {
+                    "id" => call_id,
+                    "type" => "function",
+                    "function" => dict! {"name" => name, "arguments" => arguments},
+                };
+                let message = self.assistant();
+                let calls = message.entry("tool_calls".to_string()).or_insert_with(|| Value::List(vec![]));
+                if let Value::List(calls) = calls {
+                    calls.push(Value::Dict(call));
+                }
+            }
+            Some("function_call_output") => {
+                let Some(Value::Str(call_id)) = item.get("call_id") else {
+                    return Err(fail(format!("{place}: a function_call_output needs a call_id."), "input"));
+                };
+                if !self.reasoning.is_empty() {
+                    return Err(fail(
+                        format!(
+                            "{place}: a function_call_output cannot follow a reasoning item. Put the reasoning item \
+                             before its function_call."
+                        ),
+                        "input",
+                    ));
+                }
+                let output =
+                    text_parts(item.get("output"), &format!("{place}.output"), &["input_text", "input_image"])?;
+                self.messages.push(dict! {"role" => "tool", "tool_call_id" => call_id, "content" => output});
+            }
+            _ => {
+                return Err(fail(
+                    format!("{place}.type must be message, reasoning, function_call, or function_call_output."),
+                    &format!("{place}.type"),
+                ))
+            }
+        }
+        Ok(())
+    }
+}
+
+/// responses_api.chat_messages
+fn chat_messages(body: &Dict) -> Result<Vec<Value>, ApiError> {
+    let mut system = vec![];
+    match body.get("instructions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) => system.push(s.clone()),
+        Some(_) => return Err(fail("instructions must be text.", "instructions")),
+    }
+    let single;
+    let items = match body.get("input") {
+        Some(Value::Str(s)) => {
+            single = [Value::Dict(dict! {"role" => "user", "content" => s})];
+            &single[..]
+        }
+        Some(Value::List(items)) if !items.is_empty() => items.as_slice(),
+        _ => return Err(fail("input must be text or a nonempty list of items.", "input")),
+    };
+    let mut history = History::default();
+    for (i, item) in items.iter().enumerate() {
+        history.add(item, i, &mut system)?;
+    }
+    history.end_reasoning();
+    let mut messages = vec![];
+    if !system.is_empty() {
+        messages.push(Value::Dict(dict! {"role" => "system", "content" => system.join("\n\n")}));
+    }
+    messages.extend(history.messages.into_iter().map(Value::Dict));
+    Ok(messages)
+}
+
+/// responses_api.chat_tools: the chat tools of a Responses tools list. A tool with no strict (absent or null) has no
+/// strict key here: strict_default sets it (server/responses_strict.py).
+fn chat_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
+    let Value::List(items) = value else {
+        return Err(fail("tools must be a list.", "tools"));
+    };
+    let mut tools = Vec::with_capacity(items.len());
+    for (i, tool) in items.iter().enumerate() {
+        let tool = match tool {
+            Value::Dict(t) if t.get("type").and_then(Value::as_str) == Some("function") => t,
+            _ => {
+                let at = format!("tools[{i}].type");
+                return Err(fail(format!("{at} must be function: Crucible supports function tools only."), &at));
+            }
+        };
+        let mut function = Dict::new();
+        for key in ["name", "description", "parameters", "strict"] {
+            if let Some(v) = tool.get(key) {
+                if !(matches!(key, "strict" | "description") && v.is_null()) {
+                    function.insert(key.into(), v.clone());
+                }
+            }
+        }
+        if !keys_within(tool, &["type", "name", "description", "parameters", "strict"]) {
+            return Err(fail(
+                format!("tools[{i}]: a function tool supports name, description, parameters, and strict only."),
+                "tools",
+            ));
+        }
+        tools.push(Value::Dict(dict! {"type" => "function", "function" => function}));
+    }
+    Ok(tools)
+}
+
+/// responses_api.chat_choice
+fn chat_choice(value: &Value) -> Result<Value, ApiError> {
+    match value {
+        Value::Str(s) if matches!(s.as_str(), "auto" | "none" | "required") => Ok(value.clone()),
+        Value::Dict(d)
+            if d.len() == 2 && d.contains_key("name") && d.get("type").and_then(Value::as_str) == Some("function") =>
+        {
+            Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => or_null(d.get("name"))}}))
+        }
+        _ => Err(fail("tool_choice must be auto, none, required, or a function by name.", "tool_choice")),
+    }
+}
+
+/// responses_api.chat_body: the chat request body for one Responses body. validate_request checks the result.
+pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
+    let Value::Dict(body) = body else {
+        return Err(ApiError::new("The request must be a JSON object."));
+    };
+    check_fields(body)?;
+    let mut result = dict! {"messages" => chat_messages(body)?};
+    for name in ["model", "temperature", "top_p", "top_k", "min_p", "seed", "parallel_tool_calls"] {
+        if let Some(v) = body.get(name).filter(|v| !v.is_null()) {
+            result.insert(name.into(), v.clone());
+        }
+    }
+    if let Some(v) = body.get("max_output_tokens").filter(|v| !v.is_null()) {
+        result.insert("max_tokens".into(), v.clone());
+    }
+    if let Some(v) = body.get("tools").filter(|v| !v.is_null()) {
+        result.insert("tools".into(), Value::List(chat_tools(v)?));
+    }
+    if let Some(v) = body.get("tool_choice").filter(|v| !v.is_null()) {
+        result.insert("tool_choice".into(), chat_choice(v)?);
+    }
+    // (body.get("text") or {}).get("format"): check_fields let only a dict or None through.
+    let format = body.get("text").and_then(|t| t.get("format"));
+    if let Some(answer) = text_format(format)? {
+        result.insert("response_format".into(), answer);
+    }
+    match body.get("reasoning") {
+        None | Some(Value::Null) => {}
+        Some(Value::Dict(reasoning)) if keys_within(reasoning, &["effort", "summary", "generate_summary"]) => {
+            if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
+                // validate_request maps it (server/api.py EFFORTS).
+                result.insert("reasoning_effort".into(), effort.clone());
+            }
+        }
+        Some(_) => return Err(fail("reasoning supports effort and summary only.", "reasoning")),
+    }
+    if let Some(stream) = body.get("stream").filter(|v| !v.is_null()) {
+        result.insert("stream".into(), stream.clone());
+        if matches!(stream, Value::Bool(true)) {
+            // The counts of the final event.
+            result.insert("stream_options".into(), Value::Dict(dict! {"include_usage" => true}));
+        }
+    }
+    Ok(Value::Dict(result))
+}
+
+/// responses_api.error_body
+pub fn error_body(error: &ApiError) -> Value {
+    let kind = error
+        .kind
+        .clone()
+        .unwrap_or_else(|| if error.status < 500 { "invalid_request_error" } else { "server_error" }.to_string());
+    Value::Dict(dict! {
+        "error" => dict! {
+            "message" => error.message.as_str(),
+            "type" => kind,
+            "param" => error.param.clone(),
+            "code" => Value::Null,
+        },
+    })
+}
+
+/// a + b of two JSON numbers (Python int or float addition).
+fn add(a: &Value, b: &Value) -> Value {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => match x.checked_add(*y) {
+            Some(sum) => Value::Int(sum),
+            None => Value::Big((*x as i128 + *y as i128).to_string()),
+        },
+        _ => match (crate::pyval::as_f64(Some(a)), crate::pyval::as_f64(Some(b))) {
+            (Some(x), Some(y)) => Value::Float(x + y),
+            _ => Value::Null,
+        },
+    }
+}
+
+/// responses_api.usage
+fn usage(chat_usage: &Value) -> Value {
+    let get = |v: &Value, key: &str| v.get(key).cloned().unwrap_or(Value::Int(0));
+    let details = |key: &str| chat_usage.get(key).filter(|v| v.truthy()).cloned().unwrap_or(Value::Dict(Dict::new()));
+    let prompt = get(chat_usage, "prompt_tokens");
+    let completion = get(chat_usage, "completion_tokens");
+    let cached = get(&details("prompt_tokens_details"), "cached_tokens");
+    let reasoning = get(&details("completion_tokens_details"), "reasoning_tokens");
+    let total = add(&prompt, &completion);
+    Value::Dict(dict! {
+        "input_tokens" => prompt,
+        "input_tokens_details" => dict! {"cached_tokens" => cached},
+        "output_tokens" => completion,
+        "output_tokens_details" => dict! {"reasoning_tokens" => reasoning},
+        "total_tokens" => total,
+    })
+}
+
+/// responses_api.new_id
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}{}", uuid4_hex())
+}
+
+/// responses_api.reasoning_item
+fn reasoning_item(text: Option<&str>, status: &str, item_id: Option<&Value>) -> Dict {
+    let content = match text {
+        Some(text) => vec![Value::Dict(dict! {"type" => "reasoning_text", "text" => text})],
+        None => vec![],
+    };
+    dict! {
+        "type" => "reasoning",
+        "id" => item_id.cloned().unwrap_or_else(|| Value::Str(new_id("rs_"))),
+        "summary" => Value::List(vec![]),
+        "content" => content,
+        "status" => status,
+    }
+}
+
+/// responses_api.message_item
+fn message_item(text: Option<&str>, status: &str, item_id: Option<&Value>) -> Dict {
+    let content = match text {
+        Some(text) => vec![Value::Dict(dict! {
+            "type" => "output_text",
+            "text" => text,
+            "annotations" => Value::List(vec![]),
+            "logprobs" => Value::List(vec![]),
+        })],
+        None => vec![],
+    };
+    dict! {
+        "type" => "message",
+        "id" => item_id.cloned().unwrap_or_else(|| Value::Str(new_id("msg_"))),
+        "status" => status,
+        "role" => "assistant",
+        "content" => content,
+    }
+}
+
+/// responses_api.call_item
+fn call_item(call_id: Value, name: Value, arguments: Value, status: &str, item_id: Option<&Value>) -> Dict {
+    dict! {
+        "type" => "function_call",
+        "id" => item_id.cloned().unwrap_or_else(|| Value::Str(new_id("fc_"))),
+        "call_id" => call_id,
+        "name" => name,
+        "arguments" => arguments,
+        "status" => status,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Reasoning,
+    Message,
+    FunctionCall,
+}
+
+/// One open output item of the stream (the dict(kind, index, item, text) of ResponsesSink.open).
+struct State {
+    kind: Kind,
+    index: usize,
+    item: Dict,
+    text: String,
+}
+
+/// responses_api.ResponsesSink: the Responses shapes of the chat chunks and the chat reply.
+pub struct ResponsesSink {
+    request: Request,
+    body: Dict,
+    id: String,
+    created: i64,
+    /// The sequence number of the next event; shared with the adapter for stream_error.
+    sequence: Arc<AtomicI64>,
+    items: Vec<Value>,
+    /// Every state that the stream opened; open and calls index it (Python shares the dicts).
+    states: Vec<State>,
+    open: Option<usize>,
+    calls: HashMap<String, usize>,
+    reason: Value,
+    counts: Value,
+    started: bool,
+}
+
+impl ResponsesSink {
+    pub fn new(request: &Request, body: &Value, sequence: Arc<AtomicI64>) -> ResponsesSink {
+        ResponsesSink {
+            request: request.clone(),
+            body: body.as_dict().cloned().unwrap_or_default(),
+            id: new_id("resp_"),
+            created: wall_time() as i64,
+            sequence,
+            items: vec![],
+            states: vec![],
+            open: None,
+            calls: HashMap::new(),
+            reason: Value::Null,
+            counts: Value::Dict(Dict::new()),
+            started: false,
+        }
+    }
+
+    /// ResponsesSink.response
+    fn response(&self, status: &str, output: Vec<Value>, counts: Option<&Value>, reason: &Value) -> Value {
+        let (request, body) = (&self.request, &self.body);
+        let incomplete = if reason.as_str() == Some("length") {
+            Value::Dict(dict! {"reason" => "max_output_tokens"})
+        } else {
+            Value::Null
+        };
+        let effort = body.get("reasoning").and_then(|r| r.get("effort")).cloned().unwrap_or(Value::Null);
+        let metadata = body.get("metadata").filter(|v| v.truthy()).cloned().unwrap_or(Value::Dict(Dict::new()));
+        Value::Dict(dict! {
+            "id" => self.id.as_str(),
+            "object" => "response",
+            "created_at" => self.created,
+            "status" => status,
+            "model" => request.model.as_str(),
+            "output" => output,
+            "error" => Value::Null,
+            "incomplete_details" => incomplete,
+            "instructions" => or_null(body.get("instructions")),
+            "max_output_tokens" => or_null(body.get("max_output_tokens")),
+            "parallel_tool_calls" => request.parallel_tool_calls,
+            "temperature" => request.temperature,
+            "top_p" => request.top_p,
+            "tool_choice" => body.get("tool_choice").cloned().unwrap_or_else(|| Value::str("auto")),
+            "tools" => echo_tools(body, request),
+            "reasoning" => dict! {"effort" => effort, "summary" => Value::Null},
+            "text" => dict! {"format" => echo_format(body)},
+            "store" => false,
+            "previous_response_id" => Value::Null,
+            "truncation" => "disabled",
+            "metadata" => metadata,
+            "usage" => counts.map(usage).unwrap_or(Value::Null),
+        })
+    }
+
+    /// ResponsesSink.emit
+    fn emit(&mut self, wire: &mut Wire, event_type: &str, fields: Dict) -> Res<()> {
+        let mut data = dict! {"type" => event_type, "sequence_number" => self.sequence.load(Ordering::SeqCst)};
+        data.extend(fields);
+        wire.event(event_type, &Value::Dict(data))?;
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// ResponsesSink.start
+    fn start(&mut self, wire: &mut Wire) -> Res<()> {
+        if self.started {
+            return Ok(());
+        }
+        self.started = true;
+        let created = self.response("in_progress", vec![], None, &Value::Null);
+        self.emit(wire, "response.created", dict! {"response" => created})?;
+        let progress = self.response("in_progress", vec![], None, &Value::Null);
+        self.emit(wire, "response.in_progress", dict! {"response" => progress})
+    }
+
+    /// ResponsesSink.open_item: the index of the new state.
+    fn open_item(&mut self, wire: &mut Wire, kind: Kind, item: Dict) -> Res<usize> {
+        self.close_item(wire)?;
+        let index = self.items.len();
+        let item_id = or_null(item.get("id"));
+        self.items.push(Value::Dict(item.clone()));
+        self.states.push(State { kind, index, item: item.clone(), text: String::new() });
+        let state = self.states.len() - 1;
+        self.open = Some(state);
+        self.emit(wire, "response.output_item.added", dict! {"output_index" => index, "item" => item})?;
+        let part = match kind {
+            Kind::Reasoning => Some(dict! {"type" => "reasoning_text", "text" => ""}),
+            Kind::Message => Some(dict! {"type" => "output_text", "text" => "", "annotations" => Value::List(vec![])}),
+            Kind::FunctionCall => None,
+        };
+        if let Some(part) = part {
+            self.emit(
+                wire,
+                "response.content_part.added",
+                dict! {"item_id" => item_id, "output_index" => index, "content_index" => 0, "part" => part},
+            )?;
+        }
+        Ok(state)
+    }
+
+    /// ResponsesSink.close_item
+    fn close_item(&mut self, wire: &mut Wire) -> Res<()> {
+        let Some(state) = self.open.take() else {
+            return Ok(());
+        };
+        let State { kind, index, ref item, ref text } = self.states[state];
+        let (item, text) = (item.clone(), text.clone());
+        let item_id = or_null(item.get("id"));
+        let first_part = |done: &Dict| done.get("content").and_then(|c| c.as_list()?.first().cloned());
+        let done = match kind {
+            Kind::Reasoning => {
+                let done = reasoning_item(Some(&text), "completed", Some(&item_id));
+                self.emit(
+                    wire,
+                    "response.reasoning_text.done",
+                    dict! {"item_id" => item_id.clone(), "output_index" => index, "content_index" => 0, "text" => text},
+                )?;
+                let part = first_part(&done).unwrap_or(Value::Null);
+                self.emit(
+                    wire,
+                    "response.content_part.done",
+                    dict! {"item_id" => item_id, "output_index" => index, "content_index" => 0, "part" => part},
+                )?;
+                done
+            }
+            Kind::Message => {
+                let done = message_item(Some(&text), "completed", Some(&item_id));
+                self.emit(
+                    wire,
+                    "response.output_text.done",
+                    dict! {
+                        "item_id" => item_id.clone(),
+                        "output_index" => index,
+                        "content_index" => 0,
+                        "text" => text,
+                        "logprobs" => Value::List(vec![]),
+                    },
+                )?;
+                let part = first_part(&done).unwrap_or(Value::Null);
+                self.emit(
+                    wire,
+                    "response.content_part.done",
+                    dict! {"item_id" => item_id, "output_index" => index, "content_index" => 0, "part" => part},
+                )?;
+                done
+            }
+            Kind::FunctionCall => {
+                let name = or_null(item.get("name"));
+                let done = call_item(
+                    or_null(item.get("call_id")),
+                    name.clone(),
+                    Value::Str(text.clone()),
+                    "completed",
+                    Some(&item_id),
+                );
+                self.emit(
+                    wire,
+                    "response.function_call_arguments.done",
+                    dict! {"item_id" => item_id, "output_index" => index, "name" => name, "arguments" => text},
+                )?;
+                done
+            }
+        };
+        self.items[index] = Value::Dict(done.clone());
+        self.emit(wire, "response.output_item.done", dict! {"output_index" => index, "item" => done})
+    }
+
+    /// ResponsesSink.current: the open state of this kind, or a new one.
+    fn current(&mut self, wire: &mut Wire, kind: Kind, make: impl FnOnce() -> Dict) -> Res<usize> {
+        match self.open {
+            Some(state) if self.states[state].kind == kind => Ok(state),
+            _ => self.open_item(wire, kind, make()),
+        }
+    }
+
+    /// Add a delta to a state's text and emit its delta event.
+    fn delta(&mut self, wire: &mut Wire, state: usize, event: &str, delta: &str, logprobs: bool) -> Res<()> {
+        self.states[state].text.push_str(delta);
+        let s = &self.states[state];
+        let mut fields = dict! {"item_id" => or_null(s.item.get("id")), "output_index" => s.index};
+        if s.kind != Kind::FunctionCall {
+            fields.insert("content_index".into(), Value::Int(0));
+        }
+        fields.insert("delta".into(), Value::str(delta));
+        if logprobs {
+            fields.insert("logprobs".into(), Value::List(vec![]));
+        }
+        self.emit(wire, event, fields)
+    }
+}
+
+/// A non-empty str of a delta (delta.get(key) is truthy; the chat chunks hold text there).
+fn text_of<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
+    d.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+impl Sink for ResponsesSink {
+    /// ResponsesSink.chunk
+    fn chunk(&mut self, wire: &mut Wire, body: &Dict, _out: &OutView) -> Res<()> {
+        self.start(wire)?;
+        let choice = match body.get("choices") {
+            Some(Value::List(choices)) if !choices.is_empty() => &choices[0],
+            _ => {
+                if let Some(counts) = body.get("usage").filter(|v| v.truthy()) {
+                    self.counts = counts.clone();
+                }
+                return Ok(());
+            }
+        };
+        let empty = Value::Dict(Dict::new());
+        let delta = choice.get("delta").filter(|v| v.truthy()).unwrap_or(&empty);
+        if let Some(text) = text_of(delta, "reasoning_content") {
+            let state = self.current(wire, Kind::Reasoning, || reasoning_item(None, "in_progress", None))?;
+            self.delta(wire, state, "response.reasoning_text.delta", text, false)?;
+        }
+        if let Some(text) = text_of(delta, "content") {
+            let state = self.current(wire, Kind::Message, || message_item(None, "in_progress", None))?;
+            self.delta(wire, state, "response.output_text.delta", text, true)?;
+        }
+        if let Some(Value::List(calls)) = delta.get("tool_calls") {
+            for call in calls {
+                let function = call.get("function").filter(|v| v.truthy()).unwrap_or(&empty);
+                let key = dumps_ascii(&or_null(call.get("index")));
+                if let Some(call_id) = call.get("id") {
+                    let item =
+                        call_item(call_id.clone(), or_null(function.get("name")), Value::str(""), "in_progress", None);
+                    let state = self.open_item(wire, Kind::FunctionCall, item)?;
+                    self.calls.insert(key.clone(), state);
+                }
+                if let (Some(arguments), Some(&state)) = (text_of(function, "arguments"), self.calls.get(&key)) {
+                    self.delta(wire, state, "response.function_call_arguments.delta", arguments, false)?;
+                }
+            }
+        }
+        if let Some(reason) = choice.get("finish_reason").filter(|v| v.truthy()) {
+            self.reason = reason.clone();
+        }
+        Ok(())
+    }
+
+    /// ResponsesSink.done
+    fn done(&mut self, wire: &mut Wire, _out: &OutView) -> Res<()> {
+        self.start(wire)?;
+        self.close_item(wire)?;
+        let incomplete = self.reason.as_str() == Some("length");
+        let (status, event) =
+            if incomplete { ("incomplete", "response.incomplete") } else { ("completed", "response.completed") };
+        let response = self.response(status, self.items.clone(), Some(&self.counts), &self.reason);
+        self.emit(wire, event, dict! {"response" => response})
+    }
+
+    /// ResponsesSink.reply
+    fn reply(&mut self, body: &Value, _out: &OutView) -> Value {
+        let choice = or_null(body.get("choices").and_then(Value::as_list).and_then(|c| c.first()));
+        let message = or_null(choice.get("message"));
+        let mut output = vec![];
+        if let Some(text) = text_of(&message, "reasoning_content") {
+            output.push(Value::Dict(reasoning_item(Some(text), "completed", None)));
+        }
+        if let Some(text) = text_of(&message, "content") {
+            output.push(Value::Dict(message_item(Some(text), "completed", None)));
+        }
+        if let Some(Value::List(calls)) = message.get("tool_calls") {
+            for call in calls {
+                let function = call.get("function");
+                output.push(Value::Dict(call_item(
+                    or_null(call.get("id")),
+                    or_null(function.and_then(|f| f.get("name"))),
+                    or_null(function.and_then(|f| f.get("arguments"))),
+                    "completed",
+                    None,
+                )));
+            }
+        }
+        let reason = or_null(choice.get("finish_reason"));
+        let status = if reason.as_str() == Some("length") { "incomplete" } else { "completed" };
+        self.response(status, output, Some(&or_null(body.get("usage"))), &reason)
+    }
+}
+
+/// responses_api.stream_error: an error event after the stream started, at the sink's sequence number.
+fn stream_error(wire: &mut Wire, error: &ApiError, sequence: i64) -> Res<()> {
+    let code = if error.status >= 500 { "server_error" } else { "invalid_request" };
+    let data = dict! {
+        "type" => "error",
+        "code" => code,
+        "message" => error.message.as_str(),
+        "param" => error.param.clone(),
+        "sequence_number" => sequence,
+    };
+    wire.event("error", &Value::Dict(data))
+}
+
+/// The responses_api module as the handler's adapter (http.py ADAPTERS). One adapter serves one request: it shares
+/// the sequence number of its sink, as stream_error reads handler.output.handler.sequence.
+struct Responses {
+    sequence: Arc<AtomicI64>,
+}
+
+impl Adapter for Responses {
+    fn format_field(&self) -> &'static str {
+        FORMAT_FIELD
+    }
+    fn render_strict(&self) -> bool {
+        RENDER_STRICT
+    }
+    fn chat_body(&self, body: &Value) -> Result<Value, ApiError> {
+        chat_body(body)
+    }
+    fn strict_default(&self, body: &mut Value, structured: bool) -> Result<bool, ApiError> {
+        crate::responses_strict::strict_default(body, structured);
+        Ok(true)
+    }
+    fn prompt_request(&self, request: Request, api_body: &Value) -> Result<Request, ApiError> {
+        Ok(crate::responses_strict::prompt_request(request, api_body))
+    }
+    fn sink(&self, request: &Request, api_body: &Value) -> Box<dyn Sink> {
+        Box::new(ResponsesSink::new(request, api_body, self.sequence.clone()))
+    }
+    fn error_body(&self, error: &ApiError) -> Value {
+        error_body(error)
+    }
+    fn stream_error(&self, wire: &mut Wire, error: &ApiError) -> Res<()> {
+        stream_error(wire, error, self.sequence.load(Ordering::SeqCst))
+    }
+}
+
+/// The adapter of one /v1/responses request.
+pub fn adapter() -> Arc<dyn Adapter> {
+    Arc::new(Responses { sequence: Arc::new(AtomicI64::new(0)) })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Mirrors server/tests/test_responses_api.py (the scenarios that test this module directly).
+    use super::*;
+    use crate::conn::Conn;
+    use crate::error::Fail;
+    use crate::service::Log;
+    use std::sync::Mutex;
+
+    fn json(text: &str) -> Value {
+        crucible_chat::pyjson::loads(text).expect("test JSON")
+    }
+
+    fn dumps(value: &Value) -> String {
+        dumps_ascii(value)
+    }
+
+    /// body(**options) of the Python tests.
+    fn body(extra: &str) -> Value {
+        let mut base = json(r#"{"model": "crucible", "input": "hello", "max_output_tokens": 16}"#);
+        if let (Value::Dict(base), Value::Dict(extra)) = (&mut base, json(extra)) {
+            base.extend(extra);
+        }
+        base
+    }
+
+    fn refused(extra: &str) -> ApiError {
+        chat_body(&body(extra)).expect_err("a 400")
+    }
+
+    struct MemConn(Arc<Mutex<Vec<u8>>>);
+
+    impl Conn for MemConn {
+        fn send_response(&mut self, _code: u16) {}
+        fn send_header(&mut self, _name: &str, _value: &str) {}
+        fn end_headers(&mut self) -> Result<(), Fail> {
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> Result<(), Fail> {
+            self.0.lock().expect("test lock").extend_from_slice(data);
+            Ok(())
+        }
+        fn client_gone(&mut self) -> bool {
+            false
+        }
+        fn read_body(&mut self, _n: usize) -> Result<Vec<u8>, Fail> {
+            Ok(vec![])
+        }
+        fn client_address(&self) -> Option<String> {
+            None
+        }
+        fn log(&self, _text: &str) {}
+        fn local_port(&self) -> u16 {
+            0
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            Box::new(())
+        }
+    }
+
+    struct NoLog;
+
+    impl Log for NoLog {
+        fn emit(&self, _line: &str) {}
+        fn stderr(&self, _text: &str) {}
+    }
+
+    fn wire() -> (Wire, Arc<Mutex<Vec<u8>>>) {
+        let out = Arc::new(Mutex::new(vec![]));
+        let wire = Wire {
+            conn: Box::new(MemConn(out.clone())),
+            response_started: false,
+            close_connection: false,
+            last_write: 0.0,
+            jobs: vec![],
+            client_request_id: None,
+            log: Arc::new(NoLog),
+            canary: false,
+        };
+        (wire, out)
+    }
+
+    fn view() -> OutView {
+        OutView { prompt_count: 1, matched: None }
+    }
+
+    fn request(tools: &[Value]) -> Request {
+        let mut request = Request::new("chat", "crucible", 16, 7);
+        request.tools = tools.to_vec();
+        request
+    }
+
+    /// The (event name, data) pairs of a stream (test_messages_api.events).
+    fn events(out: &Arc<Mutex<Vec<u8>>>) -> Vec<(String, Value)> {
+        let text = String::from_utf8(out.lock().expect("test lock").clone()).expect("UTF-8");
+        text.split("\n\n")
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let (event, data) = part.split_once('\n').expect("two lines");
+                let name = event.strip_prefix("event: ").expect("event line").to_string();
+                (name, json(data.strip_prefix("data: ").expect("data line")))
+            })
+            .collect()
+    }
+
+    fn chunk(text: &str) -> Dict {
+        json(text).as_dict().cloned().expect("a dict")
+    }
+
+    fn usage_chunk(prompt: i64, completion: i64, reasoning: i64) -> Dict {
+        chunk(&format!(
+            r#"{{"choices": [], "usage": {{"prompt_tokens": {prompt}, "completion_tokens": {completion},
+               "completion_tokens_details": {{"reasoning_tokens": {reasoning}}}}}}}"#
+        ))
+    }
+
+    fn reply_of(message: &str, reason: &str, tools: &[Value], api_body: &Value) -> Value {
+        let mut sink = ResponsesSink::new(&request(tools), api_body, Arc::new(AtomicI64::new(0)));
+        let chat = json(&format!(
+            r#"{{"choices": [{{"index": 0, "message": {message}, "finish_reason": "{reason}"}}],
+               "usage": {{"prompt_tokens": 1, "completion_tokens": 3, "total_tokens": 4,
+                          "completion_tokens_details": {{"reasoning_tokens": 2}}}}}}"#
+        ));
+        sink.reply(&chat, &view())
+    }
+
+    #[test]
+    fn test_text_reply() {
+        let result = reply_of(r#"{"role": "assistant", "content": "Hello there"}"#, "stop", &[], &body("{}"));
+        assert_eq!(result.get("object").and_then(Value::as_str), Some("response"));
+        assert!(result.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("resp_")));
+        assert_eq!(result.get("status").and_then(Value::as_str), Some("completed"));
+        let output = result.get("output").and_then(Value::as_list).expect("output");
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].get("type").and_then(Value::as_str), Some("message"));
+        assert_eq!(
+            dumps(output[0].get("content").expect("content")),
+            r#"[{"type": "output_text", "text": "Hello there", "annotations": [], "logprobs": []}]"#
+        );
+        assert_eq!(
+            dumps(result.get("usage").expect("usage")),
+            r#"{"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 3, "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 4}"#
+        );
+        assert!(result.get("incomplete_details").is_some_and(Value::is_null));
+        assert!(matches!(result.get("store"), Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn test_reply_key_order_and_echo() {
+        let api = body(
+            r#"{"instructions": "Be brief.", "metadata": {"k": "v"}, "reasoning": {"effort": "high"},
+                          "tool_choice": "auto", "text": {"format": {"type": "json_object"}}}"#,
+        );
+        let result = reply_of(r#"{"role": "assistant", "content": "x"}"#, "stop", &[], &api);
+        let keys: Vec<&str> = result.as_dict().expect("dict").keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "id",
+                "object",
+                "created_at",
+                "status",
+                "model",
+                "output",
+                "error",
+                "incomplete_details",
+                "instructions",
+                "max_output_tokens",
+                "parallel_tool_calls",
+                "temperature",
+                "top_p",
+                "tool_choice",
+                "tools",
+                "reasoning",
+                "text",
+                "store",
+                "previous_response_id",
+                "truncation",
+                "metadata",
+                "usage"
+            ]
+        );
+        assert_eq!(dumps(result.get("reasoning").expect("reasoning")), r#"{"effort": "high", "summary": null}"#);
+        assert_eq!(dumps(result.get("text").expect("text")), r#"{"format": {"type": "json_object"}}"#);
+        assert_eq!(dumps(result.get("metadata").expect("metadata")), r#"{"k": "v"}"#);
+        assert_eq!(dumps(result.get("temperature").expect("temperature")), "0.0");
+    }
+
+    #[test]
+    fn test_echo_format_sets_the_applied_strict() {
+        let api = body(r#"{"text": {"format": {"type": "json_schema", "schema": {}, "name": "a", "strict": null}}}"#);
+        let echo = echo_format(api.as_dict().expect("dict"));
+        assert_eq!(dumps(&echo), r#"{"type": "json_schema", "name": "a", "schema": {}, "strict": true}"#);
+    }
+
+    #[test]
+    fn test_length_is_incomplete() {
+        let result = reply_of(r#"{"role": "assistant", "content": "ab"}"#, "length", &[], &body("{}"));
+        assert_eq!(result.get("status").and_then(Value::as_str), Some("incomplete"));
+        assert_eq!(dumps(result.get("incomplete_details").expect("details")), r#"{"reason": "max_output_tokens"}"#);
+    }
+
+    #[test]
+    fn test_reasoning_item_and_effort() {
+        let api = body(r#"{"reasoning": {"effort": "high", "summary": "auto"}}"#);
+        let chat = chat_body(&api).expect("a chat body");
+        assert_eq!(chat.get("reasoning_effort").and_then(Value::as_str), Some("high"));
+        let message = r#"{"role": "assistant", "content": "4", "reasoning_content": "Add."}"#;
+        let result = reply_of(message, "stop", &[], &api);
+        let output = result.get("output").and_then(Value::as_list).expect("output");
+        let kinds: Vec<_> = output.iter().map(|item| item.get("type").and_then(Value::as_str)).collect();
+        assert_eq!(kinds, [Some("reasoning"), Some("message")]);
+        assert_eq!(
+            dumps(output[0].get("content").expect("content")),
+            r#"[{"type": "reasoning_text", "text": "Add."}]"#
+        );
+        assert_eq!(dumps(output[0].get("summary").expect("summary")), "[]");
+    }
+
+    #[test]
+    fn test_function_call_reply() {
+        let message = r#"{"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+                          "function": {"name": "add", "arguments": "{\"a\": 17, \"b\": 25}"}}]}"#;
+        let result = reply_of(message, "tool_calls", &[], &body("{}"));
+        let output = result.get("output").and_then(Value::as_list).expect("output");
+        assert_eq!(output.len(), 1);
+        let call = output[0].as_dict().expect("dict");
+        let keys: Vec<&str> = call.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["type", "id", "call_id", "name", "arguments", "status"]);
+        assert!(call.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("fc_")));
+        assert_eq!(call.get("call_id").and_then(Value::as_str), Some("call_1"));
+        assert_eq!(call.get("status").and_then(Value::as_str), Some("completed"));
+    }
+
+    #[test]
+    fn test_stream_text_events() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in ["Hel", "lo"] {
+            let delta =
+                format!(r#"{{"choices": [{{"index": 0, "delta": {{"content": "{text}"}}, "finish_reason": null}}]}}"#);
+            sink.chunk(&mut wire, &chunk(&delta), &view()).expect("chunk");
+        }
+        sink.chunk(&mut wire, &chunk(r#"{"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}"#), &view())
+            .expect("chunk");
+        sink.chunk(&mut wire, &usage_chunk(1, 3, 0), &view()).expect("usage");
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        let names: Vec<&str> = pairs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed"
+            ]
+        );
+        for (i, (name, data)) in pairs.iter().enumerate() {
+            assert_eq!(data.get("type").and_then(Value::as_str), Some(name.as_str()));
+            assert!(matches!(data.get("sequence_number"), Some(Value::Int(n)) if *n == i as i64));
+        }
+        let first = pairs[0].1.get("response").expect("response");
+        assert_eq!(first.get("status").and_then(Value::as_str), Some("in_progress"));
+        assert_eq!(pairs[6].1.get("text").and_then(Value::as_str), Some("Hello"));
+        let delta = pairs[4].1.as_dict().expect("dict");
+        let keys: Vec<&str> = delta.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["type", "sequence_number", "item_id", "output_index", "content_index", "delta", "logprobs"]);
+        let last = pairs[9].1.get("response").expect("response");
+        let text = last
+            .get("output")
+            .and_then(|o| o.as_list()?.first()?.get("content")?.as_list()?.first()?.get("text").cloned());
+        assert_eq!(text.as_ref().and_then(Value::as_str), Some("Hello"));
+        assert!(matches!(last.get("usage").and_then(|u| u.get("output_tokens")), Some(Value::Int(3))));
+    }
+
+    #[test]
+    fn test_stream_reasoning_then_call() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        let chunks = [
+            r#"{"choices": [{"index": 0, "delta": {"reasoning_content": "Plan."}, "finish_reason": null}]}"#,
+            r#"{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                "function": {"name": "add", "arguments": ""}}]}, "finish_reason": null}]}"#,
+            r#"{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"a\": 17"}}]},
+                "finish_reason": null}]}"#,
+            r#"{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ", \"b\": 25}"}}]},
+                "finish_reason": "tool_calls"}]}"#,
+        ];
+        for text in chunks {
+            sink.chunk(&mut wire, &chunk(text), &view()).expect("chunk");
+        }
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        let added: Vec<_> = pairs
+            .iter()
+            .filter(|(name, _)| name == "response.output_item.added")
+            .map(|(_, data)| data.get("item").and_then(|i| i.get("type")).and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(added, [Some("reasoning".to_string()), Some("function_call".to_string())]);
+        let arguments: String = pairs
+            .iter()
+            .filter(|(name, _)| name == "response.function_call_arguments.delta")
+            .filter_map(|(_, data)| data.get("delta").and_then(Value::as_str))
+            .collect();
+        assert_eq!(arguments, r#"{"a": 17, "b": 25}"#);
+        let done = pairs.iter().find(|(name, _)| name == "response.function_call_arguments.done").expect("done");
+        assert_eq!(done.1.get("arguments").and_then(Value::as_str), Some(r#"{"a": 17, "b": 25}"#));
+        let (name, last) = pairs.last().expect("events");
+        assert_eq!(name, "response.completed");
+        let kinds: Vec<_> = last
+            .get("response")
+            .and_then(|r| r.get("output"))
+            .and_then(Value::as_list)
+            .expect("output")
+            .iter()
+            .map(|item| item.get("type").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(kinds, [Some("reasoning".to_string()), Some("function_call".to_string())]);
+    }
+
+    #[test]
+    fn test_stream_incomplete() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        sink.chunk(
+            &mut wire,
+            &chunk(r#"{"choices": [{"index": 0, "delta": {"content": "ab"}, "finish_reason": "length"}]}"#),
+            &view(),
+        )
+        .expect("chunk");
+        sink.done(&mut wire, &view()).expect("done");
+        let pairs = events(&out);
+        let (name, data) = pairs.last().expect("events");
+        assert_eq!(name, "response.incomplete");
+        let details = data.get("response").and_then(|r| r.get("incomplete_details")).expect("details");
+        assert_eq!(dumps(details), r#"{"reason": "max_output_tokens"}"#);
+    }
+
+    #[test]
+    fn test_stream_error_after_start() {
+        let adapter = adapter();
+        let (mut wire, out) = wire();
+        let mut sink = adapter.sink(&request(&[]), &body(r#"{"stream": true}"#));
+        sink.chunk(
+            &mut wire,
+            &chunk(r#"{"choices": [{"index": 0, "delta": {"content": "a"}, "finish_reason": null}]}"#),
+            &view(),
+        )
+        .expect("chunk");
+        let error = ApiError::status("The engine request failed.", 503);
+        adapter.stream_error(&mut wire, &error).expect("error event");
+        let pairs = events(&out);
+        let (name, data) = pairs.last().expect("events");
+        assert_eq!(name, "error");
+        assert_eq!(
+            dumps(data),
+            r#"{"type": "error", "code": "server_error", "message": "The engine request failed.", "param": null, "sequence_number": 5}"#
+        );
+    }
+
+    #[test]
+    fn test_state_fields_are_refused_by_name() {
+        for (field, value) in [
+            ("previous_response_id", r#""resp_1""#),
+            ("store", "true"),
+            ("conversation", r#""conv_1""#),
+            ("background", "true"),
+        ] {
+            let error = refused(&format!(r#"{{"{field}": {value}}}"#));
+            assert_eq!(error.param.as_deref(), Some(field));
+            assert!(error.message.contains(field));
+        }
+    }
+
+    #[test]
+    fn test_accepted_fields() {
+        for extra in [
+            r#"{"store": false}"#,
+            r#"{"store": 0}"#,
+            r#"{"previous_response_id": null}"#,
+            r#"{"metadata": {"k": "v"}}"#,
+            r#"{"user": "u"}"#,
+            r#"{"safety_identifier": "s"}"#,
+            r#"{"prompt_cache_key": "k"}"#,
+            r#"{"service_tier": "auto"}"#,
+            r#"{"truncation": "disabled"}"#,
+            r#"{"include": ["reasoning.encrypted_content"]}"#,
+            r#"{"text": {"format": {"type": "text"}}}"#,
+            r#"{"stream_options": {"include_obfuscation": false}}"#,
+            r#"{"parallel_tool_calls": true}"#,
+            r#"{"top_logprobs": 0.0}"#,
+        ] {
+            assert!(chat_body(&body(extra)).is_ok(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn test_unsupported_fields_are_refused_by_name() {
+        for (extra, param) in [
+            (r#"{"text": {"format": {"type": "grammar"}}}"#, "text.format"),
+            (r#"{"text": {"verbosity": "high"}}"#, "text"),
+            (r#"{"truncation": "auto"}"#, "truncation"),
+            (r#"{"include": ["message.output_text.logprobs"]}"#, "include"),
+            (r#"{"top_logprobs": 3}"#, "top_logprobs"),
+            (r#"{"tools": [{"type": "web_search"}]}"#, "tools[0].type"),
+            (r#"{"max_tool_calls": 2}"#, "max_tool_calls"),
+            (r#"{"prompt": {"id": "p"}}"#, "prompt"),
+            (r#"{"frequency": 1}"#, "frequency"),
+        ] {
+            let error = refused(extra);
+            assert_eq!(error.param.as_deref(), Some(param), "{extra}");
+            assert!(error.message.contains(param), "{extra}");
+        }
+        assert_eq!(refused(r#"{"zeta": 1, "alpha": 2}"#).message, "alpha is not supported by /v1/responses.");
+    }
+
+    #[test]
+    fn test_unsupported_items_are_refused_by_place() {
+        for (item, place, kind) in [
+            (r#"{"type": "item_reference", "id": "x"}"#, "input[0].type", "item_reference"),
+            (r#"{"type": "web_search_call", "id": "x"}"#, "input[0].type", "web_search_call"),
+            (
+                r#"{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}"#,
+                "input[0].content[0].type",
+                "input_file",
+            ),
+        ] {
+            let error = refused(&format!(r#"{{"input": [{item}, {{"role": "user", "content": "hi"}}]}}"#));
+            assert_eq!(error.param.as_deref(), Some(place));
+            assert!(error.message.contains(place) && !error.message.contains(kind));
+        }
+    }
+
+    #[test]
+    fn test_malformed_discriminators_are_a_400() {
+        for value in ["[]", "{}", "1"] {
+            for (extra, param) in [
+                (format!(r#"{{"include": [{value}]}}"#), "include"),
+                (format!(r#"{{"include": ["reasoning.encrypted_content", {value}]}}"#), "include"),
+                (format!(r#"{{"input": [{{"type": {value}}}]}}"#), "input[0].type"),
+                (
+                    format!(r#"{{"input": [{{"role": "user", "content": [{{"type": {value}, "text": "x"}}]}}]}}"#),
+                    "input[0].content[0].type",
+                ),
+                (
+                    format!(
+                        r#"{{"input": [{{"type": "function_call_output", "call_id": "c", "output": [{{"type": {value}}}]}}]}}"#
+                    ),
+                    "input[0].output[0].type",
+                ),
+                (format!(r#"{{"tools": [{{"type": {value}}}]}}"#), "tools[0].type"),
+            ] {
+                let error = refused(&extra);
+                assert_eq!(
+                    (error.param.as_deref(), error.status, error.kind.is_none()),
+                    (Some(param), 400, true),
+                    "{extra}"
+                );
+                assert!(dumps(&error_body(&error)).contains(r#""type": "invalid_request_error""#));
+            }
+        }
+    }
+
+    #[test]
+    fn test_errors_name_the_place_and_never_echo_the_value() {
+        let canary = "canary_request_content";
+        for (extra, place) in [
+            (format!(r#"{{"input": [{{"type": "{canary}"}}]}}"#), "input[0].type"),
+            (format!(r#"{{"input": [{{"type": "{}"}}]}}"#, canary.to_uppercase()), "input[0].type"),
+            (
+                format!(r#"{{"input": [{{"role": "user", "content": [{{"type": "{canary}", "text": "x"}}]}}]}}"#),
+                "input[0].content[0].type",
+            ),
+            (
+                format!(
+                    r#"{{"input": [{{"type": "function_call_output", "call_id": "c", "output": [{{"type": "{canary}"}}]}}]}}"#
+                ),
+                "input[0].output[0].type",
+            ),
+            (
+                format!(
+                    r#"{{"input": [{{"role": "user", "content": "Q"}}, {{"type": "message", "role": "assistant", "content": [{{"type": "{canary}"}}]}}]}}"#
+                ),
+                "input[1].content[0].type",
+            ),
+            (format!(r#"{{"tools": [{{"type": "{canary}"}}]}}"#), "tools[0].type"),
+            (format!(r#"{{"include": ["{canary}"]}}"#), "include"),
+        ] {
+            let error = refused(&extra);
+            let text = dumps(&error_body(&error)).to_lowercase();
+            assert!(error.message.contains(place) && !text.contains(canary), "{extra}");
+        }
+    }
+
+    #[test]
+    fn test_error_body_keeps_the_openai_form_for_an_auth_error() {
+        let mut error = ApiError::status("A valid API key is required.", 401);
+        error.kind = Some("authentication_error".into());
+        assert_eq!(
+            dumps(&error_body(&error)),
+            r#"{"error": {"message": "A valid API key is required.", "type": "authentication_error", "param": null, "code": null}}"#
+        );
+        let failure = ApiError::status("The server could not process the request.", 500);
+        assert!(dumps(&error_body(&failure)).contains(r#""type": "server_error""#));
+    }
+
+    fn messages(responses: &str) -> String {
+        let chat = chat_body(&json(responses)).expect("a chat body");
+        dumps(&chat)
+    }
+
+    /// test_the_prompt_and_request_equal_the_chat_path: the chat body of each corpus case.
+    #[test]
+    fn test_corpus_maps_to_the_chat_body() {
+        let add = r#"{"type": "function", "name": "add", "description": "Add.", "parameters": {"type": "object"}}"#;
+        let add_chat = r#"{"type": "function", "function": {"name": "add", "description": "Add.", "parameters": {"type": "object"}}}"#;
+        let call = r#"{"id": "call_1", "type": "function", "function": {"name": "add", "arguments": "{}"}}"#;
+        let think = |text: &str| {
+            format!(
+                r#"{{"type": "reasoning", "summary": [], "content": [{{"type": "reasoning_text", "text": "{text}"}}]}}"#
+            )
+        };
+        let cases: Vec<(String, String)> = vec![
+            (r#"{"input": "Hi"}"#.into(), r#"{"messages": [{"role": "user", "content": "Hi"}]}"#.into()),
+            (
+                r#"{"instructions": "A.", "input": [{"role": "developer", "content": "B."},
+                   {"role": "system", "content": [{"type": "input_text", "text": "C."}]}, {"role": "user", "content": "Hi"}]}"#
+                    .into(),
+                r#"{"messages": [{"role": "system", "content": "A.\n\nB.\n\nC."}, {"role": "user", "content": "Hi"}]}"#.into(),
+            ),
+            (
+                r#"{"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "One. "},
+                   {"type": "input_image", "image_url": "data:x"}]}]}"#
+                    .into(),
+                r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "One. "}, {"type": "image_url", "image_url": {"url": "data:x"}}]}]}"#
+                    .into(),
+            ),
+            (
+                format!(
+                    r#"{{"tools": [{add}], "input": [{{"role": "user", "content": "Add"}}, {},
+                       {{"type": "message", "role": "assistant", "content": [{{"type": "output_text", "text": "Calling."}}]}},
+                       {{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "add", "arguments": "{{}}"}},
+                       {{"type": "function_call_output", "call_id": "call_1", "output": "3"}}]}}"#,
+                    think("Use add.")
+                ),
+                format!(
+                    r#"{{"messages": [{{"role": "user", "content": "Add"}}, {{"role": "assistant", "content": "Calling.", "reasoning_content": "Use add.", "tool_calls": [{call}]}}, {{"role": "tool", "tool_call_id": "call_1", "content": "3"}}], "tools": [{add_chat}]}}"#
+                ),
+            ),
+            (
+                format!(
+                    r#"{{"tools": [{add}], "input": [{{"role": "user", "content": "Add"}},
+                       {{"type": "function_call", "call_id": "call_1", "name": "add", "arguments": "{{}}"}},
+                       {{"type": "function_call_output", "call_id": "call_1", "output": [{{"type": "input_text", "text": "3"}}]}}]}}"#
+                ),
+                format!(
+                    r#"{{"messages": [{{"role": "user", "content": "Add"}}, {{"role": "assistant", "content": null, "tool_calls": [{call}]}}, {{"role": "tool", "tool_call_id": "call_1", "content": [{{"type": "text", "text": "3"}}]}}], "tools": [{add_chat}]}}"#
+                ),
+            ),
+            (
+                format!(r#"{{"tools": [{add}], "tool_choice": {{"type": "function", "name": "add"}}, "parallel_tool_calls": false, "input": "Hi"}}"#),
+                format!(
+                    r#"{{"messages": [{{"role": "user", "content": "Hi"}}], "parallel_tool_calls": false, "tools": [{add_chat}], "tool_choice": {{"type": "function", "function": {{"name": "add"}}}}}}"#
+                ),
+            ),
+            (
+                r#"{"reasoning": {"effort": "none"}, "input": "Hi", "stream": true}"#.into(),
+                r#"{"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "none", "stream": true, "stream_options": {"include_usage": true}}"#
+                    .into(),
+            ),
+            (
+                format!(r#"{{"input": [{{"role": "user", "content": "Q"}}, {}, {{"role": "user", "content": "Continue"}}]}}"#, think("Think.")),
+                r#"{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "reasoning_content": "Think."}, {"role": "user", "content": "Continue"}]}"#
+                    .into(),
+            ),
+            (
+                format!(
+                    r#"{{"input": [{{"role": "user", "content": "Q"}}, {}, {{"role": "user", "content": "Q2"}}, {},
+                       {{"type": "message", "role": "assistant", "content": [{{"type": "output_text", "text": "A"}}]}}]}}"#,
+                    think("R1"),
+                    think("R2")
+                ),
+                r#"{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "reasoning_content": "R1"}, {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A", "reasoning_content": "R2"}]}"#
+                    .into(),
+            ),
+            (
+                format!(r#"{{"input": [{{"role": "user", "content": "Q"}}, {}]}}"#, think("Think.")),
+                r#"{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "reasoning_content": "Think."}]}"#
+                    .into(),
+            ),
+            (
+                format!(
+                    r#"{{"input": [{{"role": "user", "content": "Add"}},
+                       {{"type": "message", "role": "assistant", "content": [{{"type": "output_text", "text": "Calling."}}]}}, {},
+                       {{"type": "function_call", "call_id": "call_1", "name": "add", "arguments": "{{}}"}}]}}"#,
+                    think("Use add.")
+                ),
+                format!(
+                    r#"{{"messages": [{{"role": "user", "content": "Add"}}, {{"role": "assistant", "content": "Calling."}}, {{"role": "assistant", "content": null, "reasoning_content": "Use add.", "tool_calls": [{call}]}}]}}"#
+                ),
+            ),
+        ];
+        for (responses, chat) in cases {
+            assert_eq!(messages(&responses), chat, "{responses}");
+        }
+    }
+
+    #[test]
+    fn test_reasoning_before_a_tool_result_is_refused() {
+        let error = refused(
+            r#"{"input": [{"role": "user", "content": "Add"},
+                {"type": "function_call", "call_id": "c", "name": "add", "arguments": "{}"},
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Wait."}]},
+                {"type": "function_call_output", "call_id": "c", "output": "3"}]}"#,
+        );
+        assert_eq!(
+            error.message,
+            "input[3]: a function_call_output cannot follow a reasoning item. Put the reasoning item before its function_call."
+        );
+    }
+
+    #[test]
+    fn test_text_verbosity_is_medium_only() {
+        assert!(chat_body(&body(r#"{"text": {"verbosity": null}}"#)).is_ok());
+        assert!(chat_body(&body(r#"{"text": {"verbosity": "medium"}}"#)).is_ok());
+        for verbosity in ["low", "high"] {
+            let error = refused(&format!(r#"{{"text": {{"verbosity": "{verbosity}"}}}}"#));
+            assert_eq!(error.param.as_deref(), Some("text"));
+        }
+    }
+
+    #[test]
+    fn test_a_late_system_message_is_refused() {
+        let error = refused(r#"{"input": [{"role": "user", "content": "Hi"}, {"role": "developer", "content": "X"}]}"#);
+        assert_eq!(error.message, "input[1]: a developer message must come before the conversation.");
+    }
+
+    #[test]
+    fn test_text_format_maps_to_response_format() {
+        let chat = chat_body(&body(
+            r#"{"text": {"format": {"type": "json_schema", "strict": null, "name": "a", "description": null, "schema": {}}}}"#,
+        ))
+        .expect("a chat body");
+        assert_eq!(
+            dumps(chat.get("response_format").expect("format")),
+            r#"{"type": "json_schema", "json_schema": {"name": "a", "schema": {}}}"#
+        );
+        assert_eq!(
+            refused(r#"{"text": {"format": {"type": "text", "x": 1}}}"#).message,
+            "text.format text takes no other field."
+        );
+        assert_eq!(
+            refused(r#"{"text": {"format": 5}}"#).message,
+            "text.format type must be text, json_schema, or json_object."
+        );
+    }
+
+    #[test]
+    fn test_the_module_names_the_path() {
+        assert_eq!(PATH, "/v1/responses");
+        assert_eq!(crate::handler::adapter_for(PATH).map(|a| a.format_field()), Some(FORMAT_FIELD));
+    }
+}

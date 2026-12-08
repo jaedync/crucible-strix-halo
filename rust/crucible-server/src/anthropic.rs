@@ -1,0 +1,741 @@
+//! server/anthropic.py: an Anthropic Messages request -> the server's chat request body, for POST
+//! /v1/messages/count_tokens (and the request side of POST /v1/messages, server/messages_api.py).
+//!
+//! The result goes through validate_request and the chat path's prompt-ID function, so the count is the number of IDs
+//! that /v1/chat/completions prefills for the same conversation with the same server flags.
+use crate::dict;
+use crate::error::ApiError;
+use crucible_chat::pyjson::{self, DumpOptions};
+use crucible_chat::{Dict, Value};
+
+/// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
+/// send its generation body as it is. Any other field is refused, because it could change the prompt.
+pub const IGNORED: [&str; 11] = [
+    "max_tokens",
+    "stream",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "metadata",
+    "service_tier",
+    "context_management",
+    "cache_control",
+    "container",
+];
+/// The fields of FIELDS that this module converts (FIELDS = IGNORED | these).
+pub const CONVERTED: [&str; 7] = ["model", "messages", "system", "tools", "tool_choice", "thinking", "output_config"];
+/// BLOCK_HINTS: cache_control and citations are client hints with no prompt text.
+const BLOCK_HINTS: [&str; 2] = ["cache_control", "citations"];
+/// FORMAT_FIELD: output_config.format maps to the chat field response_format (server/structured.py); its errors
+/// name this place.
+pub const FORMAT_FIELD: &str = "output_config.format";
+/// RENDER_STRICT: the template never renders a tool's strict flag (api.validate_request render_strict), also on an
+/// engine with no structured output: an Anthropic tool never had the flag in its prompt.
+pub const RENDER_STRICT: bool = false;
+
+type R<T> = Result<T, ApiError>;
+
+/// key in FIELDS
+pub fn is_field(key: &str) -> bool {
+    IGNORED.contains(&key) || CONVERTED.contains(&key)
+}
+
+/// fail(message, param="messages")
+fn fail<T>(message: &str) -> R<T> {
+    fail_at(message, "messages")
+}
+
+/// fail(message, param)
+fn fail_at<T>(message: impl Into<String>, param: &str) -> R<T> {
+    Err(ApiError::param(message, param))
+}
+
+/// value == text for a str value (Python == of a JSON value and a str).
+fn str_is(value: Option<&Value>, text: &str) -> bool {
+    matches!(value, Some(Value::Str(s)) if s == text)
+}
+
+/// (block.get("type") if isinstance(block, dict) else None) == kind
+fn kind_is(block: &Value, kind: &str) -> bool {
+    str_is(block.get("type"), kind)
+}
+
+/// set(d) <= allowed
+fn keys_within(d: &Dict, allowed: &[&str]) -> bool {
+    d.keys().all(|k| allowed.contains(&k.as_str()))
+}
+
+/// dict(type="text", text=text)
+fn text_part(text: impl Into<String>) -> Value {
+    Value::Dict(dict! {"type" => "text", "text" => Value::Str(text.into())})
+}
+
+/// block_fields(block, allowed)
+fn block_fields(block: &Value, allowed: &[&str]) -> R<()> {
+    let ok = match block {
+        Value::Dict(d) => {
+            d.keys().all(|k| allowed.contains(&k.as_str()) || BLOCK_HINTS.contains(&k.as_str()) || k == "type")
+        }
+        _ => false,
+    };
+    if !ok {
+        return fail("A content block has unsupported fields."); // a fixed text: the block type is client data
+    }
+    Ok(())
+}
+
+/// text_of(block)
+fn text_of(block: &Value) -> R<String> {
+    if !kind_is(block, "text") {
+        return fail("This content supports text blocks only.");
+    }
+    block_fields(block, &["text"])?;
+    match block.get("text") {
+        Some(Value::Str(s)) => Ok(s.clone()),
+        _ => fail("A text block needs text."),
+    }
+}
+
+/// image_part(block): an image block -> an OpenAI image_url part. The chat validation decodes it, or refuses it
+/// without --vision.
+fn image_part(block: &Value) -> R<Value> {
+    block_fields(block, &["source"])?;
+    let Some(Value::Dict(source)) = block.get("source") else {
+        return fail("An image block needs a source.");
+    };
+    let image_url = |url: String| Value::Dict(dict! {"type" => "image_url", "image_url" => dict! {"url" => url}});
+    if str_is(source.get("type"), "base64") && keys_within(source, &["type", "media_type", "data"]) {
+        let (Some(Value::Str(media_type)), Some(Value::Str(data))) = (source.get("media_type"), source.get("data"))
+        else {
+            return fail("A base64 image source needs media_type and data.");
+        };
+        return Ok(image_url(format!("data:{media_type};base64,{data}")));
+    }
+    if str_is(source.get("type"), "url") && source.len() == 2 && source.contains_key("url") {
+        if let Some(Value::Str(url)) = source.get("url") {
+            return Ok(image_url(url.clone()));
+        }
+    }
+    fail("An image source must be base64 or url.")
+}
+
+/// blocks(content): string content -> one text block, so every role reads blocks.
+fn blocks(content: &Value) -> R<Vec<Value>> {
+    match content {
+        Value::Str(s) => Ok(vec![text_part(s.as_str())]),
+        Value::List(l) => Ok(l.clone()),
+        _ => fail("Message content must be text or a list of content blocks."),
+    }
+}
+
+/// tool_result(block)
+fn tool_result(block: &Value) -> R<Value> {
+    block_fields(block, &["tool_use_id", "content", "is_error"])?;
+    let id = match block.get("tool_use_id") {
+        Some(Value::Str(s)) if !s.is_empty() => s.clone(),
+        _ => return fail("A tool_result block needs a tool_use_id."),
+    };
+    let is_error = block.get("is_error");
+    if is_error.is_some_and(|v| !matches!(v, Value::Bool(_))) {
+        return fail("tool_result is_error must be true or false.");
+    }
+    let content = block.get("content").cloned().unwrap_or_else(|| Value::str(""));
+    let mut parts = vec![];
+    for item in blocks(&content)? {
+        if kind_is(&item, "text") {
+            parts.push(text_part(text_of(&item)?));
+        } else if kind_is(&item, "image") {
+            parts.push(image_part(&item)?);
+        } else {
+            return fail("tool_result content supports text and image blocks.");
+        }
+    }
+    if is_error.is_some_and(Value::truthy) {
+        // The chat template has no error field, so the flag is kept as text.
+        parts.insert(0, text_part("Error: "));
+    }
+    let images = parts.iter().any(|part| kind_is(part, "image_url"));
+    let content = if images {
+        Value::List(parts)
+    } else {
+        Value::Str(parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str)).collect())
+    };
+    Ok(Value::Dict(dict! {"role" => "tool", "tool_call_id" => id, "content" => content}))
+}
+
+/// user_messages(content): tool results become tool messages, in order, before the user's own text and images.
+fn user_messages(content: &Value) -> R<Vec<Value>> {
+    let (mut results, mut parts) = (vec![], vec![]);
+    for block in blocks(content)? {
+        if kind_is(&block, "tool_result") {
+            results.push(tool_result(&block)?);
+        } else if kind_is(&block, "text") {
+            parts.push(text_part(text_of(&block)?));
+        } else if kind_is(&block, "image") {
+            parts.push(image_part(&block)?);
+        } else {
+            return fail("User content supports text, image, and tool_result blocks.");
+        }
+    }
+    if !parts.is_empty() {
+        results.push(Value::Dict(dict! {"role" => "user", "content" => parts}));
+    }
+    Ok(results)
+}
+
+/// assistant_message(content)
+fn assistant_message(content: &Value) -> R<Value> {
+    let (mut text, mut reasoning, mut calls) = (String::new(), String::new(), vec![]);
+    let (mut any_text, mut any_reasoning) = (false, false);
+    for block in blocks(content)? {
+        if kind_is(&block, "text") {
+            text.push_str(&text_of(&block)?);
+            any_text = true;
+        } else if kind_is(&block, "thinking") {
+            block_fields(&block, &["thinking", "signature"])?;
+            let Some(Value::Str(thinking)) = block.get("thinking") else {
+                return fail("A thinking block needs thinking text.");
+            };
+            reasoning.push_str(thinking);
+            any_reasoning = true;
+        } else if kind_is(&block, "redacted_thinking") {
+            block_fields(&block, &["data"])?; // encrypted text that this model cannot read
+        } else if kind_is(&block, "tool_use") {
+            block_fields(&block, &["id", "name", "input"])?;
+            let (Some(Value::Str(id)), Some(input @ Value::Dict(_))) = (block.get("id"), block.get("input")) else {
+                return fail("A tool_use block needs an id, a name, and an input object.");
+            };
+            let options = DumpOptions { allow_nan: false, ..DumpOptions::python(false) };
+            // The request JSON has no NaN or Infinity (api.parse_body refuses them), so this dump cannot fail. Python
+            // would raise ValueError there, which the handler's last resort answers with a 500.
+            let arguments = pyjson::dumps_with(input, &options)
+                .map_err(|_| ApiError::status("The server could not process the request.", 500))?;
+            let name = block.get("name").cloned().unwrap_or(Value::Null);
+            calls.push(Value::Dict(dict! {"id" => id, "type" => "function",
+            "function" => dict! {"name" => name, "arguments" => arguments}}));
+        } else {
+            return fail("Assistant content supports text, thinking, and tool_use blocks.");
+        }
+    }
+    let content = if any_text || calls.is_empty() { Value::Str(text) } else { Value::Null };
+    let mut message = dict! {"role" => "assistant", "content" => content};
+    if any_reasoning {
+        message.insert("reasoning_content".into(), Value::Str(reasoning));
+    }
+    if !calls.is_empty() {
+        message.insert("tool_calls".into(), Value::List(calls));
+    }
+    Ok(Value::Dict(message))
+}
+
+/// The system content: a str as it is, else a list of text blocks.
+fn system_content(content: &Value) -> R<Value> {
+    if let Value::Str(_) = content {
+        return Ok(content.clone());
+    }
+    let parts: R<Vec<Value>> = blocks(content)?.iter().map(|block| text_of(block).map(text_part)).collect();
+    Ok(Value::List(parts?))
+}
+
+/// chat_messages(body)
+fn chat_messages(body: &Dict) -> R<Vec<Value>> {
+    let mut messages = vec![];
+    if let Some(system) = body.get("system") {
+        messages.push(Value::Dict(dict! {"role" => "system", "content" => system_content(system)?}));
+    }
+    let list = match body.get("messages") {
+        Some(Value::List(l)) if !l.is_empty() => l,
+        _ => return fail("messages must be a nonempty list."),
+    };
+    for message in list {
+        let message = match message {
+            Value::Dict(m) if keys_within(m, &["role", "content"]) && m.contains_key("content") => m,
+            _ => return fail("Each message needs role and content only."),
+        };
+        let role = message.get("role");
+        let content = &message["content"];
+        if str_is(role, "system") {
+            messages.push(Value::Dict(dict! {"role" => "system", "content" => system_content(content)?}));
+        } else if str_is(role, "user") {
+            messages.extend(user_messages(content)?);
+        } else if str_is(role, "assistant") {
+            messages.push(assistant_message(content)?);
+        } else {
+            return fail("Message roles must be system, user, or assistant.");
+        }
+    }
+    Ok(messages)
+}
+
+/// chat_tools(value)
+fn chat_tools(value: &Value) -> R<Vec<Value>> {
+    let Value::List(list) = value else {
+        return fail_at("tools must be a list.", "tools");
+    };
+    let mut tools = vec![];
+    for tool in list {
+        let tool = match tool {
+            Value::Dict(t)
+                if keys_within(t, &["name", "description", "input_schema", "type", "cache_control", "strict"])
+                    && t.get("type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
+            {
+                t
+            }
+            _ => {
+                return fail_at(
+                    "Each tool needs name, description, and input_schema. Server tools are not supported.",
+                    "tools",
+                )
+            }
+        };
+        // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
+        // parameters.
+        let mut function = dict! {"name" => tool.get("name").cloned().unwrap_or(Value::Null)};
+        if let Some(description) = tool.get("description") {
+            function.insert("description".into(), description.clone());
+        }
+        let parameters = tool
+            .get("input_schema")
+            .cloned()
+            .unwrap_or_else(|| Value::Dict(dict! {"type" => "object", "properties" => Dict::new()}));
+        function.insert("parameters".into(), parameters);
+        // strict: true is the strict call grammar of a chat function tool (server/structured.py); null is absent.
+        // The template never renders the flag (RENDER_STRICT, Request.render_tools).
+        match tool.get("strict") {
+            None | Some(Value::Null) => {}
+            Some(strict @ Value::Bool(_)) => {
+                function.insert("strict".into(), strict.clone());
+            }
+            Some(_) => return fail_at("A tool's strict must be true or false.", "tools"),
+        }
+        tools.push(Value::Dict(dict! {"type" => "function", "function" => function}));
+    }
+    Ok(tools)
+}
+
+/// chat_choice(value, body): the chat tool_choice; disable_parallel_tool_use sets body["parallel_tool_calls"].
+fn chat_choice(value: &Value, body: &mut Dict) -> R<Value> {
+    let choice = match value {
+        Value::Dict(v) if keys_within(v, &["type", "name", "disable_parallel_tool_use"]) => v,
+        _ => return fail_at("tool_choice must be an object with a type.", "tool_choice"),
+    };
+    if let Some(disable) = choice.get("disable_parallel_tool_use") {
+        let Value::Bool(disable) = disable else {
+            return fail_at("disable_parallel_tool_use must be true or false.", "tool_choice");
+        };
+        body.insert("parallel_tool_calls".into(), Value::Bool(!disable));
+    }
+    let kind = choice.get("type");
+    let named = choice.contains_key("name");
+    for word in ["auto", "none"] {
+        if str_is(kind, word) && !named {
+            return Ok(Value::str(word));
+        }
+    }
+    if str_is(kind, "any") && !named {
+        return Ok(Value::str("required"));
+    }
+    if str_is(kind, "tool") {
+        let name = choice.get("name").cloned().unwrap_or(Value::Null);
+        return Ok(Value::Dict(dict! {"type" => "function", "function" => dict! {"name" => name}}));
+    }
+    fail_at("tool_choice type must be auto, none, any, or tool.", "tool_choice")
+}
+
+/// thinking_switch(value, body)
+fn thinking_switch(value: &Value, body: &mut Dict) -> R<()> {
+    let thinking = match value {
+        Value::Dict(v) if ["enabled", "disabled", "adaptive"].iter().any(|w| str_is(v.get("type"), w)) => v,
+        _ => return fail_at("thinking type must be enabled, disabled, or adaptive.", "thinking"),
+    };
+    let enabled = str_is(thinking.get("type"), "enabled");
+    if !keys_within(thinking, &["type", "budget_tokens"]) || (thinking.contains_key("budget_tokens") && !enabled) {
+        return fail_at("thinking supports type and, when enabled, budget_tokens.", "thinking");
+    }
+    // the budget limits output, not the prompt
+    body.insert("enable_thinking".into(), Value::Bool(!str_is(thinking.get("type"), "disabled")));
+    Ok(())
+}
+
+/// The fields of a dict that FIELDS does not hold, sorted (sorted(set(body) - FIELDS)).
+pub fn unknown_fields(body: &Dict, known: impl Fn(&str) -> bool) -> Vec<&String> {
+    let mut unknown: Vec<&String> = body.keys().filter(|k| !known(k)).collect();
+    unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
+    unknown
+}
+
+/// chat_body(body): the server's chat request body for one Anthropic Messages body. validate_request checks the
+/// result.
+pub fn chat_body(body: &Value) -> R<Value> {
+    let Value::Dict(body) = body else {
+        return Err(ApiError::new("The request must be a JSON object."));
+    };
+    chat_dict(body).map(Value::Dict)
+}
+
+/// chat_body(body) after its JSON object check: the chat body as a dict, for server/messages_api.py chat_body.
+pub fn chat_dict(body: &Dict) -> R<Dict> {
+    if let Some(first) = unknown_fields(body, is_field).first() {
+        return fail_at(format!("{first} is not supported by count_tokens."), first);
+    }
+    let mut result = dict! {"messages" => chat_messages(body)?};
+    if let Some(model) = body.get("model") {
+        result.insert("model".into(), model.clone());
+    }
+    if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
+        result.insert("tools".into(), Value::List(chat_tools(tools)?));
+    }
+    if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
+        let choice = chat_choice(choice, &mut result)?;
+        result.insert("tool_choice".into(), choice);
+    }
+    if let Some(thinking) = body.get("thinking").filter(|v| !v.is_null()) {
+        thinking_switch(thinking, &mut result)?;
+    }
+    if let Some(config) = body.get("output_config").filter(|v| !v.is_null()) {
+        let config = match config {
+            Value::Dict(c) if keys_within(c, &["effort", "format"]) => c,
+            _ => return fail_at("output_config supports effort and format only.", "output_config"),
+        };
+        if let Some(effort) = config.get("effort") {
+            // validate_request maps the level (server/api.py EFFORTS)
+            result.insert("reasoning_effort".into(), effort.clone());
+        }
+        if let Some(format) = config.get("format").filter(|v| !v.is_null()) {
+            result.insert("response_format".into(), output_format(format)?);
+        }
+    }
+    Ok(result)
+}
+
+/// output_format(value): output_config.format -> the chat response_format. The chat path checks the schema
+/// (server/structured.py response_format), so the grammar, the refused keywords and the limits are the same.
+fn output_format(value: &Value) -> R<Value> {
+    if !kind_is(value, "json_schema") {
+        return fail_at(format!("{FORMAT_FIELD} type must be json_schema."), FORMAT_FIELD);
+    }
+    let Some(schema @ Value::Dict(_)) = value.get("schema") else {
+        return fail_at(format!("{FORMAT_FIELD} json_schema needs a schema object."), FORMAT_FIELD);
+    };
+    if value.as_dict().is_none_or(|v| v.len() != 2) {
+        return fail_at(format!("{FORMAT_FIELD} json_schema supports type and schema only."), FORMAT_FIELD);
+    }
+    Ok(Value::Dict(dict! {"type" => "json_schema", "json_schema" => dict! {"schema" => schema.clone()}}))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The scenarios of server/tests/test_count_tokens.py (the corpus and the refused bodies) and the converter parts
+    //! of test_messages_api.py and test_structured_anthropic_strict.py, on the converter alone.
+    use super::*;
+    use crucible_chat::value::py_eq;
+
+    fn j(text: &str) -> Value {
+        pyjson::loads(text).expect("test JSON")
+    }
+
+    fn convert(text: &str) -> Value {
+        chat_body(&j(text)).expect("a chat body")
+    }
+
+    fn refused(text: &str) -> (String, Option<String>) {
+        let error = chat_body(&j(text)).expect_err("an ApiError");
+        assert_eq!(error.status, 400);
+        (error.message, error.param)
+    }
+
+    trait At {
+        fn k(&self, key: &str) -> &Value;
+        fn n(&self, index: usize) -> &Value;
+    }
+
+    impl At for Value {
+        fn k(&self, key: &str) -> &Value {
+            self.get(key).unwrap_or_else(|| panic!("no key {key}"))
+        }
+        fn n(&self, index: usize) -> &Value {
+            &self.as_list().expect("a list")[index]
+        }
+    }
+
+    const USER: &str = r#"[{"role": "user", "content": "Hello"}]"#;
+
+    #[test]
+    fn string_content_and_system_forms() {
+        let body = convert(&format!(r#"{{"messages": {USER}}}"#));
+        assert_eq!(
+            pyjson::dumps(&body),
+            r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]}"#
+        );
+        let body = convert(&format!(r#"{{"system": "Be brief.", "messages": {USER}}}"#));
+        assert!(py_eq(body.k("messages").n(0), &j(r#"{"role": "system", "content": "Be brief."}"#)));
+        let body = convert(&format!(
+            r#"{{"system": [{{"type": "text", "text": "A. "}}, {{"type": "text", "text": "B.", "cache_control": {{"type": "ephemeral"}}}}], "messages": {USER}}}"#
+        ));
+        let expected =
+            j(r#"{"role": "system", "content": [{"type": "text", "text": "A. "}, {"type": "text", "text": "B."}]}"#);
+        assert!(py_eq(body.k("messages").n(0), &expected));
+        let body =
+            convert(r#"{"messages": [{"role": "system", "content": "Rules."}, {"role": "user", "content": "x"}]}"#);
+        assert!(py_eq(body.k("messages").n(0), &j(r#"{"role": "system", "content": "Rules."}"#)));
+    }
+
+    #[test]
+    fn tools_keep_the_openai_key_order_and_a_default_schema() {
+        let body = convert(&format!(
+            r#"{{"messages": {USER}, "tools": [{{"input_schema": {{"type": "object"}}, "description": "Read.", "name": "read", "cache_control": {{}}}}, {{"name": "bash"}}]}}"#
+        ));
+        assert_eq!(
+            pyjson::dumps(body.k("tools")),
+            r#"[{"type": "function", "function": {"name": "read", "description": "Read.", "parameters": {"type": "object"}}}, {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}]"#
+        );
+    }
+
+    #[test]
+    fn a_tool_round_maps_to_tool_messages_before_the_user_text() {
+        let body = convert(
+            r#"{"messages": [{"role": "user", "content": "Read a.py."},
+            {"role": "assistant", "content": [{"type": "text", "text": "I will read it."},
+              {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.py"}},
+              {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {"command": "ls -la"}}]},
+            {"role": "user", "content": [
+              {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "line 1\n"}, {"type": "text", "text": "line 2"}]},
+              {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true, "content": [{"type": "text", "text": "not found"}], "cache_control": {"type": "ephemeral"}},
+              {"type": "text", "text": "Explain it."}]}]}"#,
+        );
+        let expected = j(r#"[{"role": "user", "content": [{"type": "text", "text": "Read a.py."}]},
+            {"role": "assistant", "content": "I will read it.", "tool_calls": [
+              {"id": "toolu_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a.py\"}"}},
+              {"id": "toolu_2", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"ls -la\"}"}}]},
+            {"role": "tool", "tool_call_id": "toolu_1", "content": "line 1\nline 2"},
+            {"role": "tool", "tool_call_id": "toolu_2", "content": "Error: not found"},
+            {"role": "user", "content": [{"type": "text", "text": "Explain it."}]}]"#);
+        assert!(py_eq(body.k("messages"), &expected), "{}", pyjson::dumps(&body));
+    }
+
+    #[test]
+    fn tool_use_arguments_keep_non_ascii_text() {
+        let body = convert(
+            r#"{"messages": [{"role": "assistant", "content": [{"type": "tool_use", "id": "a", "input": {"x": "\u00e9"}}]}]}"#,
+        );
+        let call = body.k("messages").n(0).k("tool_calls").n(0);
+        assert_eq!(call.k("function").k("arguments").as_str(), Some("{\"x\": \"\u{e9}\"}"));
+        assert!(call.k("function").k("name").is_null() && body.k("messages").n(0).k("content").is_null());
+    }
+
+    #[test]
+    fn thinking_history_and_switches() {
+        let body = convert(
+            r#"{"messages": [{"role": "user", "content": "Q"}, {"role": "assistant", "content": [
+              {"type": "thinking", "thinking": "Add them.", "signature": "sig"}, {"type": "redacted_thinking", "data": "zz"},
+              {"type": "text", "text": "4"}]}], "thinking": {"type": "disabled"}}"#,
+        );
+        assert!(py_eq(
+            body.k("messages").n(1),
+            &j(r#"{"role": "assistant", "content": "4", "reasoning_content": "Add them."}"#)
+        ));
+        assert!(matches!(body.k("enable_thinking"), Value::Bool(false)));
+        let body =
+            convert(&format!(r#"{{"messages": {USER}, "thinking": {{"type": "enabled", "budget_tokens": 2048}}}}"#));
+        assert!(matches!(body.k("enable_thinking"), Value::Bool(true)));
+        let body = convert(&format!(r#"{{"messages": {USER}, "thinking": {{"type": "adaptive"}}}}"#));
+        assert!(matches!(body.k("enable_thinking"), Value::Bool(true)));
+    }
+
+    #[test]
+    fn a_thinking_only_assistant_turn_has_empty_content() {
+        let body =
+            convert(r#"{"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "T."}]}]}"#);
+        assert!(py_eq(
+            body.k("messages").n(0),
+            &j(r#"{"role": "assistant", "content": "", "reasoning_content": "T."}"#)
+        ));
+    }
+
+    #[test]
+    fn tool_choice_forms_and_parallel_flag() {
+        for (choice, expected) in [
+            (r#"{"type": "auto"}"#, r#""auto""#),
+            (r#"{"type": "none"}"#, r#""none""#),
+            (r#"{"type": "any"}"#, r#""required""#),
+            (r#"{"type": "tool", "name": "bash"}"#, r#"{"type": "function", "function": {"name": "bash"}}"#),
+        ] {
+            let body = convert(&format!(r#"{{"messages": {USER}, "tool_choice": {choice}}}"#));
+            assert!(py_eq(body.k("tool_choice"), &j(expected)), "{choice}");
+        }
+        let body = convert(&format!(
+            r#"{{"messages": {USER}, "tool_choice": {{"type": "auto", "disable_parallel_tool_use": true}}}}"#
+        ));
+        let keys: Vec<&String> = body.as_dict().expect("dict").keys().collect();
+        assert_eq!(keys, ["messages", "parallel_tool_calls", "tool_choice"]);
+        assert!(matches!(body.k("parallel_tool_calls"), Value::Bool(false)));
+    }
+
+    #[test]
+    fn effort_and_ignored_fields() {
+        let body = convert(&format!(
+            r#"{{"messages": {USER}, "output_config": {{"effort": "max"}}, "max_tokens": 4096, "stream": false, "temperature": 0.7, "top_p": 0.9, "metadata": {{"user_id": "u"}}, "container": "c", "context_management": {{}}}}"#
+        ));
+        assert_eq!(
+            pyjson::dumps(&body),
+            r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], "reasoning_effort": "max"}"#
+        );
+    }
+
+    #[test]
+    fn strict_maps_to_the_function_and_null_is_absent() {
+        let body = convert(&format!(r#"{{"messages": {USER}, "tools": [{{"name": "add", "strict": true}}]}}"#));
+        assert!(matches!(body.k("tools").n(0).k("function").k("strict"), Value::Bool(true)));
+        let body = convert(&format!(r#"{{"messages": {USER}, "tools": [{{"name": "add", "strict": null}}]}}"#));
+        assert!(body.k("tools").n(0).k("function").get("strict").is_none());
+        for value in [r#""secret""#, "1", "[true]"] {
+            let (message, param) =
+                refused(&format!(r#"{{"messages": {USER}, "tools": [{{"name": "add", "strict": {value}}}]}}"#));
+            assert_eq!((message.as_str(), param.as_deref()), ("A tool's strict must be true or false.", Some("tools")));
+        }
+    }
+
+    #[test]
+    fn output_format_maps_to_response_format() {
+        let body = convert(&format!(
+            r#"{{"messages": {USER}, "output_config": {{"format": {{"type": "json_schema", "schema": {{"type": "object"}}}}}}}}"#
+        ));
+        assert_eq!(
+            pyjson::dumps(body.k("response_format")),
+            r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}"#
+        );
+    }
+
+    #[test]
+    fn images_map_to_image_url_parts() {
+        let body = convert(
+            r#"{"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+              {"type": "image", "source": {"type": "url", "url": "http://x/a.png"}}]}]}"#,
+        );
+        let expected = j(r#"[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "image_url", "image_url": {"url": "http://x/a.png"}}]"#);
+        assert!(py_eq(body.k("messages").n(0).k("content"), &expected));
+        let body = convert(
+            r#"{"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": [
+              {"type": "image", "source": {"type": "url", "url": "u"}}]}]}]}"#,
+        );
+        let expected = j(r#"[{"type": "text", "text": "Error: "}, {"type": "image_url", "image_url": {"url": "u"}}]"#);
+        assert!(py_eq(body.k("messages").n(0).k("content"), &expected));
+    }
+
+    /// test_count_refuses_bad_requests_with_the_server_error_object and
+    /// test_system_blocks_need_type_text_and_errors_echo_no_block_type, at the converter.
+    #[test]
+    fn refused_bodies_name_the_field_and_never_the_client_value() {
+        let cases: [(&str, &str, Option<&str>); 22] = [
+            (r#"{"messages": []}"#, "messages must be a nonempty list.", Some("messages")),
+            (
+                r#"{"messages": [{"role": "tool", "content": "x"}]}"#,
+                "Message roles must be system, user, or assistant.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": [{"type": "document", "source": {}}]}]}"#,
+                "User content supports text, image, and tool_result blocks.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "hi"}], "unknown_field": 1, "a_field": 2}"#,
+                "a_field is not supported by count_tokens.",
+                Some("a_field"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "web_search_20250305", "name": "w"}]}"#,
+                "Each tool needs name, description, and input_schema. Server tools are not supported.",
+                Some("tools"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "maybe"}}"#,
+                "thinking type must be enabled, disabled, or adaptive.",
+                Some("thinking"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled", "budget_tokens": 1}}"#,
+                "thinking supports type and, when enabled, budget_tokens.",
+                Some("thinking"),
+            ),
+            ("[]", "The request must be a JSON object.", None),
+            (
+                r#"{"system": [{"type": "image", "text": "hi"}], "messages": [{"role": "user", "content": "hi"}]}"#,
+                "This content supports text blocks only.",
+                Some("messages"),
+            ),
+            (
+                r#"{"system": [{"text": "hi"}], "messages": [{"role": "user", "content": "hi"}]}"#,
+                "This content supports text blocks only.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "x", "extra": 1}]}]}"#,
+                "A content block has unsupported fields.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "assistant", "content": [{"type": "COUNTCANARY", "text": "hi"}]}]}"#,
+                "Assistant content supports text, thinking, and tool_use blocks.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": 5}]}"#,
+                "Message content must be text or a list of content blocks.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": ""}]}]}"#,
+                "A tool_result block needs a tool_use_id.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": 1}]}]}"#,
+                "tool_result is_error must be true or false.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "A"}}]}]}"#,
+                "A base64 image source needs media_type and data.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": 5}}]}]}"#,
+                "An image source must be base64 or url.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "x", "name": "n"}]}"#,
+                "Each message needs role and content only.",
+                Some("messages"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "x"}], "tool_choice": {"type": "auto", "name": "n"}}"#,
+                "tool_choice type must be auto, none, any, or tool.",
+                Some("tool_choice"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "x"}], "tool_choice": {"type": "auto", "disable_parallel_tool_use": 0}}"#,
+                "disable_parallel_tool_use must be true or false.",
+                Some("tool_choice"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "low", "x": 1}}"#,
+                "output_config supports effort and format only.",
+                Some("output_config"),
+            ),
+            (
+                r#"{"messages": [{"role": "user", "content": "x"}], "output_config": {"format": {"type": "json_schema", "schema": {}, "name": "n"}}}"#,
+                "output_config.format json_schema supports type and schema only.",
+                Some("output_config.format"),
+            ),
+        ];
+        for (body, message, param) in cases {
+            let (got, got_param) = refused(body);
+            assert_eq!((got.as_str(), got_param.as_deref()), (message, param), "{body}");
+            assert!(!got.contains("COUNTCANARY"));
+        }
+    }
+}

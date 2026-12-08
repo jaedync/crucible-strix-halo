@@ -16,7 +16,7 @@ template<class T> struct PinnedAllocator {
     if (hipHostMalloc(&data, count * sizeof(T)) != 0) throw std::bad_alloc();
     return data;
   }
-  void deallocate(T* data, size_t) noexcept { HIP_OK(hipHostFree(data)); }
+  void deallocate(T* data, size_t) noexcept { HIP_OK_CLEANUP(hipHostFree(data)); }  // noexcept: no throw
   template<class U> bool operator==(const PinnedAllocator<U>&) const noexcept { return true; }
 };
 template<class T> using PinnedVector = std::vector<T, PinnedAllocator<T>>;

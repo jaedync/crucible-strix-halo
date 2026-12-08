@@ -122,7 +122,7 @@ class CommandTest(Base):
         i = argv.index("--streams")
         self.assertEqual(argv[i:i + 10], ["--streams", "2", "--ctx", "262144", "--prefill", "4096",
                                           "--conversation-cache-mib", "4096", "--host-reserve-mib", "11264"])
-        self.assertIn("Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5", argv[3])
+        self.assertIn("Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5", argv[2])
         self.assertIn("--vision", argv)
 
 

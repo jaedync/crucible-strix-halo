@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static AST import-graph selector for pure-Python PR diffs.
 
-Reads changed files against --base (or --changed FILE...), walks Python imports across server/, tests/, tools/,
+Reads changed files against --base (or --changed FILE...), walks Python imports across tests/, tools/,
 ref/, and bench/suite/, and prints the exact pytest test files reachable from the changed Python modules.
 Fails closed by printing FULL when any changed file is outside the Python graph, has no reachable tests,
 or cannot be parsed safely.
@@ -14,8 +14,8 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCAN_DIRS = ("server", "tests", "tools", "ref", "bench/suite")
-TEST_ROOTS = ("tests", "server/tests", "tools/tests", "tools/ngram16", "ref", "bench/suite")
+SCAN_DIRS = ("tests", "tools", "ref", "bench/suite")
+TEST_ROOTS = ("tests", "tools/tests", "tools/ngram16", "ref", "bench/suite")
 
 
 def is_test_file(rel):
@@ -111,10 +111,6 @@ def build_reverse_graph(root):
             if len(parts) >= 2 and parts[0] in ("tests", "tools"):
                 short = ".".join(parts[1:])
                 if parts[1] not in stdlib:
-                    short_to_files[short].add(rel)
-            if len(parts) >= 3 and parts[:2] == ["server", "tests"]:
-                short = ".".join(parts[2:])
-                if parts[2] not in stdlib:
                     short_to_files[short].add(rel)
 
     rev = defaultdict(set)

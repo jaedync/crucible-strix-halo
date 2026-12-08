@@ -57,7 +57,6 @@ class CiWorkflowTests(unittest.TestCase):
     def test_pytest_shard_unions_cover_all_test_files(self):
         for folder, timings_name, count in (
             ("tests", "timings-tests.json", 3),
-            ("server/tests", "timings-server.json", 2),
         ):
             files = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / folder).glob("test_*.py"))
             r = subprocess.run(
@@ -71,23 +70,23 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertEqual(len(packed), len(set(packed)))
             self.assertEqual(set(packed), set(files))
 
-    def test_select_py_tracks_server_imports_and_fails_closed(self):
+    def test_select_py_tracks_imports_and_fails_closed(self):
         # Single test file edit selects only itself (fast narrow PR feedback).
         r0 = subprocess.run(
-            [sys.executable, str(CI_DIR / "select_py.py"), "--changed", "server/tests/test_qwen4_format.py"],
+            [sys.executable, str(CI_DIR / "select_py.py"), "--changed", "tests/test_version.py"],
             cwd=ROOT, capture_output=True, text=True, check=True,
         )
         self.assertEqual([ln.strip() for ln in r0.stdout.splitlines() if ln.strip()],
-                         ["server/tests/test_qwen4_format.py"])
+                         ["tests/test_version.py"])
 
-        # Editing server/qwen4_format.py reaches server/tests/test_qwen4_format.py without pulling unrelated install tests.
+        # Editing tools/crucible_cli/measured.py reaches tests/test_service_config.py without pulling unrelated tests.
         r = subprocess.run(
-            [sys.executable, str(CI_DIR / "select_py.py"), "--changed", "server/qwen4_format.py"],
+            [sys.executable, str(CI_DIR / "select_py.py"), "--changed", "tools/crucible_cli/measured.py"],
             cwd=ROOT, capture_output=True, text=True, check=True,
         )
         selected = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-        self.assertIn("server/tests/test_qwen4_format.py", selected)
-        self.assertNotIn("tests/test_install_sh.py", selected)
+        self.assertIn("tests/test_service_config.py", selected)
+        self.assertNotIn("tests/test_version.py", selected)
 
         # Non-Python or unreferenced file fails closed to FULL.
         r2 = subprocess.run(
@@ -110,24 +109,24 @@ class CiWorkflowTests(unittest.TestCase):
             git("init", "-q", "-b", "main")
             (repo / ".ci").mkdir()
             (repo / ".ci/full-run.txt").write_text((CI_DIR / "full-run.txt").read_text())
-            for rel in ("install.sh", "Makefile", "tests/data/sample.txt", "server/qwen4_detector.py", "engine/x.h"):
+            for rel in ("install.sh", "Makefile", "tests/data/sample.txt", "tests/test_version.py", "engine/x.h", "rust/crucible-server/src/lib.rs"):
                 p = repo / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("v1\n")
             git("add", "-A")
             git("commit", "-q", "-m", "base")
 
-            # 1. Pure Python server module change -> affected.
+            # 1. Pure Python test module change -> affected.
             git("checkout", "-q", "-b", "pr-py")
-            (repo / "server/qwen4_detector.py").write_text("v2\n")
+            (repo / "tests/test_version.py").write_text("v2\n")
             git("commit", "-qam", "edit py")
             r = subprocess.run(["node", str(CI_DIR / "ci.mjs"), "select", "--base", "main",
                                 "--triggers", ".ci/full-run.txt"],
                                cwd=repo, capture_output=True, text=True, check=True)
             self.assertEqual(r.stdout.strip(), "affected", r.stderr)
 
-            # 2. Canary: non-import fixture / script / engine edits MUST trigger full.
-            for canary in ("install.sh", "Makefile", "tests/data/sample.txt", "engine/x.h"):
+            # 2. Canary: non-import fixture / script / engine / Rust edits MUST trigger full.
+            for canary in ("install.sh", "Makefile", "tests/data/sample.txt", "engine/x.h", "rust/crucible-server/src/lib.rs"):
                 git("checkout", "-q", "main")
                 git("checkout", "-q", "-B", "pr-canary")
                 (repo / canary).write_text("broken-canary\n")

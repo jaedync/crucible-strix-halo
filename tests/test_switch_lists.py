@@ -1,5 +1,5 @@
-"""The hand-kept switch lists in tools/ and server/ match the registry engine/switches.h."""
-import ast
+"""The hand-kept switch lists in tools/ and rust/ match the registry engine/switches.h."""
+import re
 from pathlib import Path
 import sys
 import unittest
@@ -20,12 +20,11 @@ UNRECORDED_KNOBS = set()
 
 
 def engine_keep_switches():
-    # Parse server/backend.py instead of importing it: the server imports optional packages.
-    tree = ast.parse((ROOT / 'server' / 'backend.py').read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == 'ENGINE_KEEP_SWITCHES' for t in node.targets):
-            return set(ast.literal_eval(node.value.args[0]))
-    raise AssertionError('server/backend.py has no ENGINE_KEEP_SWITCHES')
+    text = (ROOT / 'rust' / 'crucible-server' / 'src' / 'sched' / 'backend.rs').read_text()
+    match = re.search(r'pub const ENGINE_KEEP_SWITCHES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];', text, re.S)
+    if not match:
+        raise AssertionError('rust/crucible-server/src/sched/backend.rs has no ENGINE_KEEP_SWITCHES')
+    return set(re.findall(r'"(CRUCIBLE_[A-Z0-9_]+)"', match.group(1)))
 
 
 class SwitchListTests(unittest.TestCase):

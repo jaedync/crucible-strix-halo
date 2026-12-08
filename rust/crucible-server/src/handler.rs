@@ -1,0 +1,1135 @@
+//! server/http.py handler_for(service).Handler: the routes, the request checks, the reply loop with its think cap
+//! and end-of-turn guard, and the error replies.
+use crate::conn::Headers;
+use crate::dict;
+use crate::error::{ApiError, Fail, Res};
+use crate::metrics;
+use crate::pyval::{ints, monotonic};
+use crate::request::Request;
+use crate::response::{CompletionResponse, KEPT_REASONING, KEPT_TOOL_CALL};
+use crate::service::Service;
+use crate::traits::JobRef;
+use crate::wire::{Adapter, Wire};
+use crucible_chat::thinking::ThinkCap;
+use crucible_chat::{Dict, Value};
+use std::sync::Arc;
+
+pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
+pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
+pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MESSAGES_PATH: &str = "/v1/messages";
+pub const RESPONSES_PATH: &str = "/v1/responses";
+pub const LOGGED_PATHS: [&str; 12] = [
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/models",
+    "/v1/crucible/trace",
+    "/v1/crucible/version",
+    COUNT_TOKENS_PATH,
+    "/tokenize",
+    "/v1/tokenize",
+    "/apply-template",
+    "/health",
+    MESSAGES_PATH,
+    RESPONSES_PATH,
+];
+pub const REFUSED_HOST: &str = crate::hosts::REFUSED;
+
+/// The fixed client texts of the protocol errors (PROTOCOL_ERRORS).
+pub fn protocol_error_text(code: u16) -> &'static str {
+    match code {
+        400 => "The request line or headers are malformed.",
+        414 => "The request line is too long.",
+        431 => "The request headers are too large or too many.",
+        501 => "This method is not supported. Use GET or POST.",
+        505 => "Use HTTP/1.1.",
+        _ => "The request could not be processed.",
+    }
+}
+
+/// http.error_body: the OpenAI error object (with the Anthropic envelope for an AuthError).
+pub fn error_body(error: &ApiError) -> Value {
+    let kind = error.kind.clone();
+    let t = kind.clone().unwrap_or_else(|| {
+        if error.status < 500 {
+            "invalid_request_error".into()
+        } else {
+            "server_error".into()
+        }
+    });
+    let inner = dict! {
+        "message" => error.message.as_str(),
+        "type" => t,
+        "param" => error.param.clone().map(Value::Str).unwrap_or(Value::Null),
+        "code" => Value::Null,
+    };
+    if kind.is_some() {
+        Value::Dict(dict! {"type" => "error", "error" => Value::Dict(inner)})
+    } else {
+        Value::Dict(dict! {"error" => Value::Dict(inner)})
+    }
+}
+
+/// http.declared_length
+pub fn declared_length(headers: Option<&Headers>) -> Option<u64> {
+    let headers = headers?;
+    let lengths = headers.get_all("Content-Length");
+    if headers.get("Transfer-Encoding").is_some_and(|v| !v.is_empty()) || lengths.len() != 1 {
+        return None;
+    }
+    let l = lengths[0];
+    if !l.is_ascii() || l.is_empty() || !l.bytes().all(|b| b.is_ascii_digit()) || l.len() > 10 {
+        return None;
+    }
+    l.parse().ok()
+}
+
+/// http.trace_since
+pub fn trace_since(query: &str) -> Result<f64, ApiError> {
+    let mut since = "0".to_string();
+    for pair in query.split(['&', ';']) {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k) == "since" {
+            since = percent_decode(v);
+        }
+    }
+    let value = crate::api::py_float(&since)
+        .ok_or_else(|| ApiError::param("since must be a number of server monotonic seconds.", "since"))?;
+    if !value.is_finite() {
+        return Err(ApiError::param("since must be finite.", "since"));
+    }
+    Ok(value)
+}
+
+/// urllib.parse.unquote_plus as parse_qs applies it (+ is a space).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.replace('+', " ").into_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        // unquote takes exactly two hex digits; from_str_radix alone would also take a sign.
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(b) = hex {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The request as the handler sees it.
+pub struct Incoming {
+    pub command: String,
+    pub path: String,
+    pub headers: Option<Headers>,
+}
+
+/// http.continuation_request
+pub fn continuation_request(request: &Request, room: i64, prompt_ids: &[i64], in_thinking: Option<bool>) -> Request {
+    let mut follow = request.clone();
+    follow.max_tokens = room;
+    let penalized = request.presence_penalty != 0.0
+        || request.frequency_penalty != 0.0
+        || request.repetition_penalty != 1.0
+        || request.output_sampling.as_ref().is_some_and(|o| o.penalized());
+    if penalized {
+        follow.penalty_prompt = Some(prompt_ids.len() as i64);
+    }
+    if request.output_sampling.is_some() {
+        if let Some(thinking) = in_thinking {
+            follow.in_thinking = Some(thinking);
+        }
+    }
+    follow
+}
+
+/// http.constraint_start
+fn constraint_start(request: &Request, prompt_ids: &[i64], options: &mut Dict) {
+    if request.constraint.is_some() {
+        options.insert("constraint_from".into(), Value::Int(prompt_ids.len() as i64));
+    }
+}
+
+fn concat(a: &[i64], b: &[i64]) -> Vec<i64> {
+    let mut v = a.to_vec();
+    v.extend_from_slice(b);
+    v
+}
+
+/// What the request's adapter is.
+pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
+    match route {
+        MESSAGES_PATH => Some(crate::messages_api::adapter()),
+        RESPONSES_PATH => Some(crate::responses_api::adapter()),
+        _ => None,
+    }
+}
+
+/// Service.next_event (a static method in Python): the job's next event. idle() runs between polls while none comes;
+/// it may fail to end the wait.
+pub fn next_event(job: &dyn crate::traits::Job, timeout: f64, idle: Option<&mut dyn FnMut() -> Res<()>>) -> Res<Dict> {
+    let event = match idle {
+        None => job.next_event(timeout)?,
+        Some(idle) => {
+            let deadline = monotonic() + timeout;
+            loop {
+                let remaining = deadline - monotonic();
+                if remaining <= 0.0 {
+                    break None;
+                }
+                match job.next_event(crate::tunables::get().poll_seconds.min(remaining))? {
+                    Some(e) => break Some(e),
+                    None => idle()?,
+                }
+            }
+        }
+    };
+    let Some(event) = event else {
+        return Err(ApiError::status("The queued request timed out. Try again later.", 503).into());
+    };
+    let Value::Dict(event) = event else {
+        return Err(Fail::unexpected("AttributeError", "http.py:next_event"));
+    };
+    if event.get("event").and_then(Value::as_str) == Some("error") {
+        let message = match event.get("error") {
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => crate::api::py_str(other),
+            None => "The engine request failed.".into(),
+        };
+        // event.get("status") == 400: an int, a float or a big int of that value.
+        let status = if event.get("status").and_then(|v| crate::pyval::as_f64(Some(v))) == Some(400.0)
+            && !matches!(event.get("status"), Some(Value::Bool(_)))
+        {
+            400
+        } else {
+            503
+        };
+        return Err(ApiError::status(message, status).into());
+    }
+    Ok(event)
+}
+
+pub struct Handler<'s> {
+    pub service: &'s Service,
+    pub wire: Wire,
+    pub req: Incoming,
+    pub output: Option<CompletionResponse>,
+    pub adapter: Option<Arc<dyn Adapter>>,
+    pub body_read: bool,
+    pub api_body: Value,
+    /// The unkeyed pool: the key check passed (Handler.authorize calls unkeyed.keyed).
+    pub on_keyed: Option<Box<dyn FnMut() + 's>>,
+    /// The read deadline: the head and body are in (Handler.request_read).
+    pub on_read: Option<Box<dyn FnMut() + 's>>,
+}
+
+enum Outcome {
+    Ended,
+    Continued,
+}
+
+impl<'s> Handler<'s> {
+    pub fn new(service: &'s Service, wire: Wire, req: Incoming) -> Handler<'s> {
+        Handler {
+            service,
+            wire,
+            req,
+            output: None,
+            adapter: None,
+            body_read: false,
+            api_body: Value::Null,
+            on_keyed: None,
+            on_read: None,
+        }
+    }
+
+    fn headers(&self) -> Headers {
+        self.req.headers.clone().unwrap_or_default()
+    }
+
+    /// Handler.client_request_id
+    pub fn client_request_id(&self) -> Option<String> {
+        let headers = self.req.headers.as_ref()?;
+        metrics::client_request_id(headers.get(&self.service.opt.client_request_id_header)).map(str::to_string)
+    }
+
+    fn request_read(&mut self) {
+        if let Some(f) = self.on_read.as_mut() {
+            f();
+        }
+    }
+
+    /// send_error of a protocol error before a method handler runs.
+    pub fn send_error(&mut self, code: u16) {
+        let error = ApiError::status(protocol_error_text(code), code);
+        let crid = self.client_request_id();
+        self.service.emit(&metrics::client_error_line(&Value::Null, code, &error, false, crid.as_deref()));
+        let _ = self.wire.send_json(code, &error_body(&error), &[]);
+    }
+
+    /// handle_one_request after the parse: the method, and the last resort for an unexpected failure.
+    pub fn dispatch(&mut self) {
+        // The block of the lone surrogates of this request's body (crucible_chat::surrogates) ends with it.
+        let _surrogates = crucible_chat::surrogates::Scope::request();
+        self.wire.client_request_id = self.client_request_id();
+        let result = match self.req.command.as_str() {
+            "GET" => self.do_get(),
+            "POST" => self.do_post(),
+            _ => {
+                self.send_error(501);
+                Ok(())
+            }
+        };
+        if let Err(fail) = result {
+            self.last_resort(fail);
+        }
+        self.output = None;
+        self.wire.jobs.clear();
+    }
+
+    /// The method alone, as an invoke() test calls do_POST: an unexpected failure goes to the caller.
+    pub fn dispatch_raising(&mut self) -> Res<()> {
+        let _surrogates = crucible_chat::surrogates::Scope::request();
+        self.wire.client_request_id = self.client_request_id();
+        let result = match self.req.command.as_str() {
+            "GET" => self.do_get(),
+            "POST" => self.do_post(),
+            _ => Err(Fail::unexpected("AttributeError", "no such method")),
+        };
+        self.output = None;
+        self.wire.jobs.clear();
+        result
+    }
+
+    fn last_resort(&mut self, fail: Fail) {
+        self.wire.close_connection = true;
+        let message = match &fail {
+            Fail::Unexpected { kind, at, .. } if at.is_empty() => format!("unexpected {kind}"),
+            Fail::Unexpected { kind, at, .. } => format!("unexpected {kind} at {at}"),
+            Fail::Api(e) => format!("unexpected ApiError at {}", e.message),
+            Fail::Gone(kind) => format!("unexpected {kind}"),
+        };
+        let request_id = self.wire.request_id();
+        let crid = self.wire.client_request_id.clone();
+        self.service.emit(&metrics::error_line(
+            &request_id,
+            500,
+            &message,
+            self.wire.response_started,
+            crid.as_deref(),
+        ));
+        let failure = ApiError::status("The server could not process the request.", 500);
+        if !self.wire.response_started {
+            let body = self.error_body(&failure);
+            let _ = self.wire.send_json(500, &body, &[]);
+        } else if self.output.as_ref().is_some_and(|o| o.headers_sent) {
+            let _ = self.stream_error(&failure);
+        }
+    }
+
+    fn local_host(&self) -> Result<(), ApiError> {
+        let headers = self.headers();
+        if self.service.opt.allowed_hosts.is_some() && headers.get_all("Host").len() > 1 {
+            return Err(ApiError::status("Send one Host header.", 400));
+        }
+        if !crate::hosts::host_allowed(headers.get("Host"), self.service.opt.allowed_hosts.as_deref()) {
+            return Err(ApiError::status(REFUSED_HOST, 403));
+        }
+        Ok(())
+    }
+
+    fn authorize(&mut self) -> Result<(), ApiError> {
+        if let Some(gate) = &self.service.api_key {
+            gate.check(&self.headers())?;
+            if let Some(f) = self.on_keyed.as_mut() {
+                f();
+            }
+        }
+        Ok(())
+    }
+
+    fn error_body(&self, error: &ApiError) -> Value {
+        match &self.adapter {
+            Some(a) => a.error_body(error),
+            None => error_body(error),
+        }
+    }
+
+    fn stream_error(&mut self, error: &ApiError) -> Res<()> {
+        if let Some(a) = self.adapter.clone() {
+            return a.stream_error(&mut self.wire, error);
+        }
+        self.wire.sse(&error_body(error))?;
+        self.wire.sse(&Value::str("[DONE]"))
+    }
+
+    fn send_api_error(&mut self, error: ApiError, started: bool) {
+        let request_id = self.wire.request_id();
+        let crid = self.wire.client_request_id.clone();
+        if error.status < 500 {
+            self.service.emit(&metrics::client_error_line(&request_id, error.status, &error, started, crid.as_deref()));
+        } else {
+            self.service.emit(&metrics::error_line(
+                &request_id,
+                error.status,
+                &error.message,
+                started,
+                crid.as_deref(),
+            ));
+        }
+        let result = if started {
+            self.stream_error(&error)
+        } else {
+            let body = self.error_body(&error);
+            let r = self.wire.send_json(error.status, &body, &error.headers);
+            if r.is_ok() {
+                self.discard_body();
+            }
+            r
+        };
+        // Error output has the same disconnect semantics as successful output.
+        let _ = result;
+        self.wire.close_connection = true;
+    }
+
+    fn do_get(&mut self) -> Res<()> {
+        self.request_read();
+        match self.get_route() {
+            Ok(()) => Ok(()),
+            Err(Fail::Api(e)) => {
+                self.send_api_error(e, false);
+                Ok(())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn get_route(&mut self) -> Res<()> {
+        self.local_host()?;
+        let full = self.req.path.clone();
+        let (path, query) = full.split_once('?').unwrap_or((full.as_str(), ""));
+        if path != "/health" {
+            self.authorize()?;
+        }
+        let service = self.service;
+        if path == "/v1/crucible/trace" {
+            let since = trace_since(query)?;
+            let data = service.backend.trace_since(since)?;
+            return self.wire.send_json(200, &Value::Dict(dict! {"object" => "crucible.trace", "data" => data}), &[]);
+        }
+        if path == "/v1/crucible/version" {
+            let body = dict! {"object" => "crucible.version", "version" => crate::version::server_version(),
+            "commit" => crate::version::server_commit()};
+            return self.wire.send_json(200, &Value::Dict(body), &[]);
+        }
+        if path == "/health" {
+            if service.backend.fatal().truthy() {
+                return Err(ApiError::status("The engine stopped.", 503).into());
+            }
+            let mut body = dict! {"status" => "ok"};
+            body.extend(health_counts(service));
+            return self.wire.send_json(200, &Value::Dict(body), &[]);
+        }
+        if self.req.path != "/v1/models" {
+            return Err(ApiError::status("This endpoint is not supported.", 404).into());
+        }
+        let mut names = vec![service.opt.model.clone()];
+        if service.ablate_available() {
+            names.extend(service.ablated_names.iter().cloned());
+        }
+        let version = crate::version::server_version();
+        let data: Vec<Value> = names
+            .into_iter()
+            .map(|name| {
+                Value::Dict(dict! {"id" => name, "object" => "model", "created" => 0i64, "owned_by" => "crucible",
+                "crucible_version" => version.as_str()})
+            })
+            .collect();
+        let body = dict! {"object" => "list", "crucible_version" => version.as_str(), "data" => data};
+        self.wire.send_json(200, &Value::Dict(body), &[])
+    }
+
+    /// SH-2: read the rest of a refused body before the close.
+    fn discard_body(&mut self) {
+        if self.body_read {
+            return;
+        }
+        self.body_read = true;
+        let Some(mut length) = declared_length(self.req.headers.as_ref()) else { return };
+        if length > DRAIN_LIMIT_BYTES {
+            return;
+        }
+        while length > 0 {
+            match self.wire.conn.read_body(length.min(1 << 16) as usize) {
+                Ok(chunk) if !chunk.is_empty() => length -= chunk.len() as u64,
+                _ => return,
+            }
+        }
+    }
+
+    fn read_body(&mut self) -> Res<Value> {
+        self.local_host()?;
+        self.authorize()?;
+        let headers = self.headers();
+        if headers.get("Transfer-Encoding").is_some_and(|v| !v.is_empty()) {
+            return Err(ApiError::new("Use Content-Length. Chunked request bodies are not supported.").into());
+        }
+        let lengths = headers.get_all("Content-Length");
+        if lengths.len() != 1 || !lengths[0].is_ascii() || !crate::api::py_isdecimal(lengths[0]) {
+            return Err(ApiError::status("A valid ASCII Content-Length is required.", 411).into());
+        }
+        let limit = format!("The request body must fit the {} MiB limit.", self.service.opt.max_body_mib);
+        if lengths[0].len() > 10 {
+            return Err(ApiError::status(limit, 413).into());
+        }
+        let length: u64 = lengths[0].parse().unwrap_or(0);
+        if length == 0 {
+            return Err(ApiError::new("The request body is empty. Send a JSON object.").into());
+        }
+        if length > (self.service.opt.max_body_mib as u64) * 1024 * 1024 {
+            return Err(ApiError::status(limit, 413).into());
+        }
+        if headers.content_type() != "application/json" {
+            return Err(ApiError::status("Use Content-Type: application/json.", 415).into());
+        }
+        let raw = self.wire.conn.read_body(length as usize)?;
+        self.body_read = true;
+        self.request_read();
+        if raw.len() as u64 != length {
+            return Err(ApiError::new("The request body is incomplete.").into());
+        }
+        crate::api::parse_body(&raw).map_err(Fail::Api)
+    }
+
+    fn idle(&mut self) -> Res<()> {
+        if self.wire.conn.client_gone() {
+            return Err(Fail::Gone("ConnectionResetError"));
+        }
+        if self.output.as_ref().is_some_and(|o| o.headers_sent)
+            && monotonic() - self.wire.last_write >= crate::tunables::get().keepalive_seconds
+        {
+            self.wire.write(b": keepalive\n\n")?;
+            self.wire.last_write = monotonic();
+        }
+        Ok(())
+    }
+
+    /// Service.next_event with idle polls.
+    fn wait_event(&mut self, job: &JobRef, first: bool) -> Res<Dict> {
+        let t = crate::tunables::get();
+        let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
+        let mut idle = || self.idle();
+        next_event(job.as_ref(), timeout, Some(&mut idle))
+    }
+
+    /// Service.validate_event
+    /// Service.validate_event
+    fn validate_event(
+        &self,
+        event: &Dict,
+        ids: &[i64],
+        prompt_count: usize,
+        request: &Request,
+        first_id: usize,
+    ) -> Res<Option<i64>> {
+        self.service.validate_event(event, ids.len(), prompt_count, request, first_id)
+    }
+
+    fn count_tokens(&mut self) -> Res<()> {
+        let body = self.read_body()?;
+        let chat = crate::anthropic::chat_body(&body)?;
+        let request = self.chat_request(chat, Some(crate::anthropic::FORMAT_FIELD), crate::anthropic::RENDER_STRICT)?;
+        let (ids, _) = self.service.prompt_ids(&request)?;
+        self.wire.send_json(200, &Value::Dict(dict! {"input_tokens" => ids.len()}), &[])
+    }
+
+    fn chat_request(&mut self, body: Value, format_field: Option<&str>, render_strict: bool) -> Res<Request> {
+        let crid = self.client_request_id();
+        let body = crate::lenient::request_body(self.service, body, crid.as_deref())?;
+        let options = self.validate_options(format_field, render_strict)?;
+        Ok(crate::api::validate_request(&body, "chat", &options)?)
+    }
+
+    fn validate_options(&self, format_field: Option<&str>, render_strict: bool) -> Res<crate::api::ValidateOptions> {
+        let s = self.service;
+        Ok(crate::api::ValidateOptions {
+            model: s.opt.model.clone(),
+            default_thinking: s.default_thinking(),
+            vision: s.opt.vision.clone(),
+            vocab: s.vocab()?,
+            default_mtp_prefix: s.opt.default_mtp_prefix,
+            defaults: s.opt.defaults.clone(),
+            ablated_names: Some(s.ablated_names.clone()),
+            ablate_available: s.ablate_available(),
+            structured: s.structured(),
+            format_field: format_field.unwrap_or("response_format").to_string(),
+            render_strict,
+            call_form: if s.call_form_hy4() { Some("hy4".into()) } else { None },
+        })
+    }
+
+    fn tokenize(&mut self) -> Res<()> {
+        let body = self.read_body()?;
+        let Value::Dict(mut d) = body else {
+            return Err(ApiError::new("The request must be a JSON object.").into());
+        };
+        if d.get("with_pieces").is_some_and(|v| v.truthy()) {
+            return Err(ApiError::param("with_pieces is not supported.", "with_pieces").into());
+        }
+        for name in ["add_special", "parse_special", "with_pieces"] {
+            if let Some(v) = d.get(name) {
+                if !matches!(v, Value::Bool(_)) {
+                    return Err(ApiError::param(format!("{name} must be true or false."), name).into());
+                }
+            }
+        }
+        d.retain(|k, _| !["add_special", "parse_special", "with_pieces"].contains(&k.as_str()));
+        if d.contains_key("messages") && d.contains_key("content") {
+            return Err(ApiError::param("Send content or messages, not both.", "content").into());
+        }
+        let ids: Vec<i64>;
+        if d.contains_key("messages") {
+            let request = self.chat_request(Value::Dict(d), None, true)?;
+            ids = self.service.plan(&request)?.1;
+        } else if d.contains_key("content") && d.keys().any(|k| k != "content" && k != "model") {
+            let mut extra: Vec<&String> = d.keys().filter(|k| *k != "content" && *k != "model").collect();
+            extra.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
+            let field = extra[0].clone();
+            return Err(ApiError::param(format!("{field} is not supported with content."), &field).into());
+        } else if matches!(d.get("content"), Some(Value::Str(s)) if s.is_empty()) {
+            ids = vec![];
+        } else if let Some(content) = d.get("content") {
+            if !matches!(content, Value::Str(_) | Value::List(_)) {
+                return Err(ApiError::param("content must be text or a list of token IDs.", "content").into());
+            }
+            let mut body = dict! {"prompt" => content.clone()};
+            if let Some(m) = d.get("model") {
+                body.insert("model".into(), m.clone());
+            }
+            let mut options = self.validate_options(None, true)?;
+            options.default_thinking = false;
+            options.vision = None;
+            options.default_mtp_prefix = crate::request::MTP_WINDOW;
+            options.defaults = crate::api::ServerDefaults::default();
+            options.call_form = None;
+            let request = crate::api::validate_request(&Value::Dict(body), "completion", &options)?;
+            ids = self.service.prompt_ids(&request)?.0;
+        } else {
+            return Err(ApiError::param("Send content (text or token IDs) or messages.", "content").into());
+        }
+        self.wire.send_json(200, &Value::Dict(dict! {"tokens" => ints(&ids)}), &[])
+    }
+
+    fn apply_template(&mut self) -> Res<()> {
+        let body = self.read_body()?;
+        if let Value::Dict(d) = &body {
+            if !d.contains_key("messages") {
+                return Err(ApiError::param("messages must be a nonempty list.", "messages").into());
+            }
+        }
+        let request = self.chat_request(body, None, true)?;
+        let (request, _, _) = self.service.plan(&request)?;
+        let text = self.service.prompt_text(&request)?;
+        self.wire.send_json(200, &Value::Dict(dict! {"prompt" => text}), &[])
+    }
+
+    fn do_post(&mut self) -> Res<()> {
+        self.wire.jobs.clear();
+        self.output = None;
+        self.body_read = false;
+        self.wire.last_write = monotonic();
+        let address = self.wire.conn.client_address();
+        let route = self.req.path.split('?').next().unwrap_or("").to_string();
+        self.adapter = adapter_for(&route);
+        let mut admitted = false;
+        let mut started = false;
+        let mut finished: Option<(Request, Vec<i64>)> = None;
+        let result = self.post_body(&address, &route, &mut admitted, &mut started, &mut finished);
+        let outcome = match result {
+            Ok(()) => Ok(()),
+            Err(Fail::Api(error)) => {
+                let started = started || self.output.as_ref().is_some_and(|o| o.headers_sent);
+                self.send_api_error(error, started);
+                Ok(())
+            }
+            Err(Fail::Gone(_)) => {
+                self.wire.close_connection = true;
+                if !self.wire.jobs.is_empty() {
+                    let request_id = self.wire.request_id();
+                    let count = self.output.as_ref().map(|o| o.ids.len()).unwrap_or(0);
+                    let crid = self.wire.client_request_id.clone();
+                    self.service.emit(&metrics::cancel_line(&request_id, count as i64, started, crid.as_deref()));
+                }
+                Ok(())
+            }
+            Err(other) => Err(other),
+        };
+        for job in &self.wire.jobs {
+            job.cancel();
+        }
+        if admitted {
+            self.service.release_client(&address);
+        }
+        if let Some((request, prompt_ids)) = finished {
+            self.capture(&request, &prompt_ids);
+        }
+        outcome
+    }
+
+    fn capture(&mut self, request: &Request, prompt_ids: &[i64]) {
+        let service = self.service;
+        let output_ids = self.output.as_ref().map(|o| o.ids.clone()).unwrap_or_default();
+        let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
+        service.capture_turn(tools, thinking, prompt_ids, &output_ids);
+        let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
+        service.capture_draft(tools, thinking, &turns);
+        if service.opt.extend_tool_tails {
+            if let Some(message) = self.output.as_ref().and_then(|o| o.message.clone()) {
+                if message.truthy() {
+                    crate::tool_tail::extend(service, request, prompt_ids, &output_ids, &message);
+                }
+            }
+        }
+    }
+
+    fn post_body(
+        &mut self,
+        address: &Option<String>,
+        route: &str,
+        admitted: &mut bool,
+        started: &mut bool,
+        finished: &mut Option<(Request, Vec<i64>)>,
+    ) -> Res<()> {
+        let service = self.service;
+        if service.api_key.is_some() {
+            self.local_host()?;
+            self.authorize()?;
+        }
+        match route {
+            COUNT_TOKENS_PATH => return self.count_tokens(),
+            "/tokenize" | "/v1/tokenize" => return self.tokenize(),
+            "/apply-template" => return self.apply_template(),
+            _ => {}
+        }
+        let (kind, body, format_field, render_strict) = if let Some(adapter) = self.adapter.clone() {
+            self.api_body = self.read_body()?;
+            let mut body = adapter.chat_body(&self.api_body)?;
+            adapter.strict_default(&mut body, service.structured())?;
+            ("chat", body, Some(adapter.format_field()), adapter.render_strict())
+        } else if self.req.path == "/v1/chat/completions" || self.req.path == "/v1/completions" {
+            let kind = if self.req.path == "/v1/chat/completions" { "chat" } else { "completion" };
+            let raw = self.read_body()?;
+            let crid = self.client_request_id();
+            (kind, crate::lenient::request_body(service, raw, crid.as_deref())?, None, true)
+        } else {
+            return Err(ApiError::status("This endpoint is not supported.", 404).into());
+        };
+        let options = self.validate_options(format_field, render_strict)?;
+        let mut request = crate::api::validate_request(&body, kind, &options)?;
+        if let Some(adapter) = self.adapter.clone() {
+            request = adapter.prompt_request(request, &self.api_body)?;
+        }
+        *admitted = service.admit_client(address)?;
+        let (request, prompt_ids, offsets) = service.plan(&request)?;
+        let mut options = Dict::new();
+        if let Some(crid) = self.client_request_id() {
+            options.insert("client_request_id".into(), Value::Str(crid));
+        }
+        let cap = service.think_cap(&request);
+        if cap.is_some() {
+            options.insert("log_turn".into(), Value::Bool(false));
+        }
+        if !offsets.is_empty() {
+            options.insert("image_offsets".into(), ints(&offsets));
+        }
+        if request.output_sampling.is_some() && service.tokenizer.has("think_end_id") {
+            options.insert("think_end_id".into(), service.tokenizer.think_end_id());
+        }
+        if service.tokenizer.has("cache_prefix_tokens") {
+            let prefix = service.tokenizer.cache_prefix_tokens(&request, &prompt_ids)?;
+            let shared = if service.tokenizer.has("shared_prefix_tokens") {
+                service.tokenizer.shared_prefix_tokens(&request, &prompt_ids)?
+            } else {
+                Value::Int(0)
+            };
+            options.insert("cache_prefix_tokens".into(), prefix);
+            if shared.truthy() {
+                options.insert("shared_prefix_tokens".into(), shared.clone());
+            }
+            if service.tokenizer.has("prefix_marks") {
+                let marks = service.tokenizer.prefix_marks(&request, &prompt_ids, &shared)?;
+                if marks.truthy() {
+                    options.insert("prefix_marks".into(), marks);
+                }
+            }
+        }
+        if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &prompt_ids)? {
+            let tails = service.tail_extensions.clone();
+            crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
+        }
+        let mut first_options = options.clone();
+        if let Some(c) = &cap {
+            first_options.insert("think_cap".into(), Value::Int(c.tokens));
+        }
+        let job = service.backend.submit(&prompt_ids, &request, &first_options)?;
+        self.wire.jobs.push(job);
+        let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
+        self.output = Some(CompletionResponse::new(service, &request, &prompt_ids, sink)?);
+        if request.constraint.is_none() {
+            let mut output = self.output.take().unwrap();
+            let r = output.headers(&mut self.wire);
+            self.output = Some(output);
+            r?;
+        }
+        *started = request.stream && self.output.as_ref().unwrap().headers_sent;
+        self.wire.last_write = monotonic();
+        let job = self.wire.jobs.last().unwrap().clone();
+        let first = self.wait_event(&job, true)?;
+        self.complete(&request, &prompt_ids, first, &options, cap)?;
+        *finished = Some((request, prompt_ids));
+        Ok(())
+    }
+
+    fn with_output<T>(&mut self, f: impl FnOnce(&mut CompletionResponse, &mut Wire, &Service) -> Res<T>) -> Res<T> {
+        let mut output = self.output.take().expect("an output");
+        let r = f(&mut output, &mut self.wire, self.service);
+        self.output = Some(output);
+        r
+    }
+
+    fn out(&self) -> &CompletionResponse {
+        self.output.as_ref().expect("an output")
+    }
+
+    fn complete(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        first: Dict,
+        options: &Dict,
+        cap: Option<ThinkCap>,
+    ) -> Res<()> {
+        self.with_output(|o, w, _| o.start(w))?;
+        let mut job = self.wire.jobs.last().unwrap().clone();
+        let mut job_prompt = prompt_ids.to_vec();
+        let mut first_id = 0usize;
+        let mut event = first;
+        loop {
+            let ids_now = self.out().ids.clone();
+            let token = self.validate_event(&event, &ids_now, job_prompt.len(), request, first_id)?;
+            let Some(token) = token else {
+                let resumed = self.resume_bounded(request, prompt_ids, &job, first_id, &event, options)?;
+                match resumed {
+                    None => break,
+                    Some(prompt) => {
+                        job = self.wire.jobs.last().unwrap().clone();
+                        job_prompt = prompt;
+                        first_id = self.out().ids.len();
+                        event = self.wait_event(&job, true)?;
+                        continue;
+                    }
+                }
+            };
+            let stop_ids = self.service.tokenizer.stop_ids()?;
+            let outcome = if stop_ids.contains(&token) {
+                self.keep_end_of_turn(request, prompt_ids, &job_prompt, &job, token, first_id, options, cap.as_ref())?
+            } else {
+                None
+            };
+            match outcome {
+                Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), prompt_ids),
+                Some(Outcome::Continued) => {
+                    job = self.wire.jobs.last().unwrap().clone();
+                    job_prompt = concat(prompt_ids, &self.out().ids);
+                    first_id = self.out().ids.len();
+                    event = self.wait_event(&job, true)?;
+                    continue;
+                }
+                None => {}
+            }
+            let crucible_t = event.get("crucible_t").cloned().unwrap_or(Value::Null);
+            self.with_output(|o, w, s| o.token(w, s, token, crucible_t))?;
+            if request.top_logprobs != 0 {
+                if let Some(lp) = event.get("logprobs") {
+                    self.output.as_mut().unwrap().scores = Some(lp.clone());
+                }
+            }
+            if cap.is_some() && !self.out().think.thinking && !job.think_cap().is_null() {
+                job.clear_think_cap();
+            }
+            if self.out().stop_filter.stopped {
+                return self.end_stopped(cap.as_ref(), prompt_ids);
+            }
+            if let Some(c) = &cap {
+                if self.out().think.thinking && self.out().ids.len() as i64 == c.tokens {
+                    match self.close_thinking(request, prompt_ids, c, options)? {
+                        None => {
+                            self.log_turn(cap.as_ref(), prompt_ids, &dict! {"finish_reason" => "length"});
+                            let ev = self.opened_count(dict! {"finish_reason" => "length"}, prompt_ids);
+                            return self.with_output(|o, w, s| o.finish(w, s, &ev));
+                        }
+                        Some(prompt) => {
+                            job_prompt = prompt;
+                            job = self.wire.jobs.last().unwrap().clone();
+                            first_id = self.out().ids.len();
+                        }
+                    }
+                }
+            }
+            let first_wait = first_id != 0 && self.out().ids.len() == first_id;
+            event = self.wait_event(&job, first_wait)?;
+        }
+        self.log_turn(cap.as_ref(), prompt_ids, &event);
+        if first_id != 0 {
+            event = self.opened_count(event, prompt_ids);
+        }
+        self.with_output(|o, w, s| o.finish(w, s, &event))
+    }
+
+    fn resume_bounded(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        job: &JobRef,
+        first_id: usize,
+        event: &Dict,
+        options: &Dict,
+    ) -> Res<Option<Vec<i64>>> {
+        let n = self.out().ids.len() as i64;
+        let room = request.max_tokens - n;
+        let bounded = match job.bounded_at() {
+            Value::Int(b) => Some(b),
+            _ => None,
+        };
+        let Some(bounded) = bounded else { return Ok(None) };
+        if first_id as i64 + bounded != n
+            || room < 1
+            || self.out().think.thinking
+            || event.get("finish_reason").and_then(Value::as_str) != Some("length")
+        {
+            return Ok(None);
+        }
+        let continuation = concat(prompt_ids, &self.out().ids);
+        let mut opts = options.clone();
+        constraint_start(request, prompt_ids, &mut opts);
+        let next = self.service.backend.submit(
+            &continuation,
+            &continuation_request(request, room, prompt_ids, Some(false)),
+            &opts,
+        )?;
+        self.wire.jobs.push(next);
+        Ok(Some(continuation))
+    }
+
+    fn end_stopped(&mut self, cap: Option<&ThinkCap>, prompt_ids: &[i64]) -> Res<()> {
+        self.log_turn(cap, prompt_ids, &dict! {"finish_reason" => "stop"});
+        let ev = self.opened_count(dict! {"finish_reason" => "stop"}, prompt_ids);
+        self.with_output(|o, w, s| o.finish(w, s, &ev))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn keep_end_of_turn(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        job_prompt: &[i64],
+        job: &JobRef,
+        token: i64,
+        first_id: usize,
+        options: &Dict,
+        cap: Option<&ThinkCap>,
+    ) -> Res<Option<Outcome>> {
+        let service = self.service;
+        if !service.opt.end_of_turn_guard || request.kind != "chat" {
+            return Ok(None);
+        }
+        let has_text_ids = service.tokenizer.has("end_of_turn_text_ids");
+        let where_ = if self.out().think.thinking {
+            Some(KEPT_REASONING)
+        } else if self.out().tools.is_some() && self.out().open_call()? {
+            Some(KEPT_TOOL_CALL)
+        } else {
+            None
+        };
+        if where_ != Some(KEPT_TOOL_CALL) {
+            let calls = self.output.as_mut().unwrap().calls_from_reasoning()?;
+            if calls {
+                return Ok(None);
+            }
+        }
+        let Some(w) = where_ else { return Ok(None) };
+        if !has_text_ids || self.out().end_of_turn_kept[w] >= END_OF_TURN_KEPT[w] {
+            return Ok(None);
+        }
+        if self.out().end_of_turn_at == Some(self.out().ids.len()) {
+            return Ok(None);
+        }
+        let Some(text) = service.tokenizer.end_of_turn_text_ids(token)? else { return Ok(None) };
+        let n = self.out().ids.len() as i64;
+        let room = request.max_tokens - n - text.len() as i64;
+        let thinking = self.out().think.thinking;
+        if room < 1 || (cap.is_some() && thinking && n + text.len() as i64 >= cap.unwrap().tokens) {
+            return Ok(None);
+        }
+        let done = self.wait_event(job, false)?;
+        let mut with_token = self.out().ids.clone();
+        with_token.push(token);
+        if self.validate_event(&done, &with_token, job_prompt.len(), request, first_id)?.is_some() {
+            return Err(ApiError::status("The engine returned a token after an end-of-turn token.", 500).into());
+        }
+        for piece in &text {
+            let piece = *piece;
+            self.with_output(|o, wi, s| o.token(wi, s, piece, Value::Null))?;
+        }
+        let output = self.output.as_mut().unwrap();
+        output.end_of_turn_kept[w] += 1;
+        output.end_of_turn_at = Some(output.ids.len());
+        let kept = output.end_of_turn_kept[w];
+        let count = output.ids.len() as i64;
+        let stopped = output.stop_filter.stopped;
+        let thinking_now = output.think.thinking;
+        let where_name = if w == KEPT_REASONING { "reasoning" } else { "tool_call" };
+        let request_id = self.wire.request_id();
+        service.emit(&metrics::end_of_turn_kept_line(&request_id, where_name, count, kept));
+        if stopped {
+            return Ok(Some(Outcome::Ended));
+        }
+        let follow = continuation_request(request, room, prompt_ids, Some(thinking_now));
+        let left = match cap {
+            Some(c) if thinking_now => c.tokens - count,
+            _ => 0,
+        };
+        let mut opts = options.clone();
+        if left > 0 {
+            opts.insert("think_cap".into(), Value::Int(left));
+        }
+        constraint_start(request, prompt_ids, &mut opts);
+        let ids = concat(prompt_ids, &self.out().ids);
+        let next = service.backend.submit(&ids, &follow, &opts)?;
+        self.wire.jobs.push(next);
+        Ok(Some(Outcome::Continued))
+    }
+
+    fn opened_count(&self, mut event: Dict, prompt_ids: &[i64]) -> Dict {
+        event.shift_remove("cached_tokens");
+        if let Value::Dict(turn) = self.wire.first_turn() {
+            if let Some(Value::Int(opened)) = turn.get("opened_cached") {
+                if (0..=prompt_ids.len() as i64).contains(opened) {
+                    event.insert("cached_tokens".into(), Value::Int(*opened));
+                }
+            }
+        }
+        event
+    }
+
+    fn log_turn(&self, cap: Option<&ThinkCap>, prompt_ids: &[i64], event: &Dict) {
+        let Some(_) = cap else { return };
+        let service = self.service;
+        // getattr(job, "turn", None) or metrics.new_turn(): an empty turn is falsy too.
+        let (first, own_turn) = match self.wire.first_turn() {
+            Value::Dict(d) if !d.is_empty() => (d, true),
+            _ => (metrics::new_turn(), false),
+        };
+        let n = self.out().ids.len() as i64;
+        let counts = dict! {"prompt_tokens" => prompt_ids.len(), "completion_tokens" => n,
+        "finish_reason" => event.get("finish_reason").cloned().unwrap_or(Value::Null)};
+        let line = if self.wire.jobs.len() == 1 {
+            let done = if event.get("event").and_then(Value::as_str) == Some("done") { event } else { &counts };
+            metrics::request_line(&first, done, None, None, None)
+        } else if self.out().closed.is_none() {
+            metrics::request_line(&first, &counts, None, None, None)
+        } else {
+            let cont = match self.wire.jobs.last().map(|j| j.turn()) {
+                Some(Value::Dict(d)) if !d.is_empty() => d,
+                _ => metrics::new_turn(),
+            };
+            let closed = self.out().closed.clone().or(cap.cloned());
+            metrics::request_line(&first, &counts, closed.as_ref(), Some(&cont), Some(event))
+        };
+        let decode = metrics::final_decode_line(&line, &first);
+        if let Some(decode) = decode {
+            // emit_turn: owner["decode_final"] = True on the first job's turn (a new_turn stand-in is not kept).
+            if let Some(job) = self.wire.jobs.first().filter(|_| own_turn) {
+                job.set_turn("decode_final", Value::Bool(true));
+            }
+            service.emit(&decode);
+        }
+        service.emit(&line);
+    }
+
+    fn close_thinking(
+        &mut self,
+        request: &Request,
+        prompt_ids: &[i64],
+        cap: &ThinkCap,
+        options: &Dict,
+    ) -> Res<Option<Vec<i64>>> {
+        let service = self.service;
+        let first = self.wire.jobs.last().unwrap().clone();
+        let close = service.tokenizer.think_close_ids()?;
+        let n = self.out().ids.len() as i64;
+        let keep = (request.max_tokens - n).max(0) as usize;
+        let written: Vec<i64> = close.iter().take(keep).copied().collect();
+        for token in &written {
+            let t = *token;
+            self.with_output(|o, w, s| o.token(w, s, t, Value::Null))?;
+        }
+        if written.len() == close.len() {
+            self.output.as_mut().unwrap().closed = Some(cap.clone());
+        }
+        let n = self.out().ids.len() as i64;
+        let room = request.max_tokens - n;
+        if first.turn().as_dict().is_some() {
+            first.set_turn("closed_count", Value::Int(n));
+        }
+        if room < 1 {
+            first.cancel();
+            return Ok(None);
+        }
+        let mut continuation = concat(prompt_ids, &self.out().ids);
+        if self.out().closed.is_some() && service.tokenizer.has("closed_think_ids") {
+            let reasoning = self.out().think.reasoning.clone();
+            let ids = self.out().ids.clone();
+            if let Some(canonical) = service.tokenizer.closed_think_ids(&reasoning, &ids)? {
+                let rendered = concat(prompt_ids, &canonical);
+                if rendered.len() <= continuation.len() {
+                    continuation = rendered;
+                }
+            }
+        }
+        let follow = continuation_request(request, room, prompt_ids, Some(false));
+        let mut opts = options.clone();
+        constraint_start(request, prompt_ids, &mut opts);
+        let next = if service.backend.has_continue_job() {
+            service.backend.continue_job(&first, &continuation, &follow, &opts)?
+        } else {
+            first.cancel();
+            service.backend.submit(&continuation, &follow, &opts)?
+        };
+        self.wire.jobs.push(next);
+        Ok(Some(continuation))
+    }
+}
+
+/// http.health_counts
+pub fn health_counts(service: &Service) -> Dict {
+    let Some(counts) = service.backend.session_counts() else { return Dict::new() };
+    let Value::Int(context) = service.backend.context() else { return Dict::new() };
+    let sessions = counts.as_list().and_then(|l| l.get(1)).cloned();
+    match sessions {
+        Some(Value::Int(s)) => dict! {"sessions" => s, "context" => context},
+        _ => Dict::new(),
+    }
+}

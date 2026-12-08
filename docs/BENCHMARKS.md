@@ -64,7 +64,7 @@ CRUCIBLE_ROPE_MODE=yarn:2 build/engine/crucible gen ~/models/Qwen3.8-Flash-Next-
 
 ### Qwen4-35B-A3B (4K to 1M summary, greedy)
 
-Full per-context tables and `MTP + lookup` vs `DFlash2` comparisons live in [QWEN4.md](QWEN4.md). Summary at `4K`
+Full per-context tables, `MTP + lookup` vs `DFlash2` comparisons, and the reproducible `v0.42.13` head-to-head comparison against `Gufo v0.40.0` and `llama.cpp` (Vulkan and ROCm) live in [QWEN4.md](QWEN4.md). Summary at `4K`
 (`3,584` prompt tokens) and `1M` (`1,048,064` prompt tokens, native 1M context, `CRUCIBLE_PLE_HOST=1`, greedy
 `temperature 0`, `--spec 7 --lookup 7`, performance profile, Radeon 8060S, ROCm 7.2.4, Dec 4, 2026, `v0.42.6`):
 

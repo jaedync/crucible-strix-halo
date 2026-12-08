@@ -184,7 +184,8 @@ class SnapshotChunkPool {
         }
         if (stop) blocked_ = true;
       }
-      if (chunk) HIP_OK(hipHostFree(chunk->host));  // the pool could not keep it
+      // HIP_OK_CLEANUP: ~PinnedChunk calls Give, and a destructor must not throw (a failure is counted).
+      if (chunk) HIP_OK_CLEANUP(hipHostFree(chunk->host));  // the pool could not keep it
       Free(excess);
     }
   }
@@ -200,8 +201,10 @@ class SnapshotChunkPool {
   }
   // Outside the lock: hipHostFree synchronizes the device, so a disk writer that frees hundreds of chunks must not
   // stop the device worker's Take, Give and IdleBytes.
+  // HIP_OK_CLEANUP: Give (from ~PinnedChunk) calls it; a failed free is counted, and a C ABI call returns
+  // CRUCIBLE_E_DEVICE for it.
   static void Free(const std::vector<SnapshotChunk>& chunks) {
-    for (const auto& chunk : chunks) HIP_OK(hipHostFree(chunk.host));
+    for (const auto& chunk : chunks) HIP_OK_CLEANUP(hipHostFree(chunk.host));
   }
   mutable std::mutex mutex_;
   std::vector<SnapshotChunk> idle_;

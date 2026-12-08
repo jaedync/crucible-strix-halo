@@ -136,15 +136,18 @@ class LookaheadRunner {
   LookaheadRunner& operator=(const LookaheadRunner&) = delete;
   ~LookaheadRunner() {
     if (!state_) return;
-    Stop();
+    if (running_) {  // Stop() with the destructor form: a destructor must not throw (HIP_OK_CLEANUP)
+      LookaheadStopKernel<<<1,1>>>(state_);
+      HIP_OK_CLEANUP(hipStreamSynchronize(stream_)); running_=false;
+    }
     LookaheadInitKernel<<<1,1>>>(nullptr);
 #ifdef MODULAR_BUILD
     for (int i=0;i<num_hooks_;++i) hooks_[i](nullptr);
 #endif
-    HIP_OK(hipStreamSynchronize(0));
-    HIP_OK(hipStreamDestroy(stream_));
-    HIP_OK(hipEventDestroy(ready_));
-    HIP_OK(hipFree(state_));
+    HIP_OK_CLEANUP(hipStreamSynchronize(0));
+    HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+    HIP_OK_CLEANUP(hipEventDestroy(ready_));
+    HIP_OK_CLEANUP(hipFree(state_));
   }
 #ifdef MODULAR_BUILD
   void AddHook(void (*fn)(LookaheadState*)) {

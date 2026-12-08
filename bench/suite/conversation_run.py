@@ -8,10 +8,54 @@ import subprocess
 import sys
 import time
 
+import threading
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT))
-from server.backend import EngineBackend, Job
+
+
+class Job:
+    def __init__(self, request):
+        self.request = request
+        self.events = queue.Queue()
+
+
+class EngineBackend:
+    """Minimal JSON-line serial serve client for conversation TTFT benchmarks."""
+
+    def __init__(self, engine, checkpoint, context):
+        self.jobs = queue.Queue()
+        self._proc = subprocess.Popen(
+            [str(engine), "serve", str(checkpoint), "--ctx", str(context)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+        )
+        ready = json.loads(self._proc.stdout.readline())
+        if ready.get("event") != "ready":
+            raise RuntimeError(f"unexpected serve ready event: {ready}")
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            self._proc.stdin.write(json.dumps(job.request) + "\n")
+            self._proc.stdin.flush()
+            for line in self._proc.stdout:
+                event = json.loads(line)
+                job.events.put(event)
+                if event.get("event") in ("done", "error"):
+                    break
+
+    def close(self):
+        self.jobs.put(None)
+        if self._proc.stdin:
+            self._proc.stdin.close()
+        self._proc.wait(timeout=30)
+        self._thread.join(timeout=5)
+        if self._proc.stdout:
+            self._proc.stdout.close()
 
 
 def digest(path):
@@ -146,8 +190,7 @@ def launch(args):
               "checkpoint_metadata": {name: digest(args.checkpoint / name)
                                       for name in ("config.json", "quantization_config.json")},
               "tokenizer_sha256": corpus["tokenizer_sha256"],
-              "runner_sha256": digest(HERE / "conversation_run.py"),
-              "backend_sha256": digest(ROOT / "server/backend.py")}
+              "runner_sha256": digest(HERE / "conversation_run.py")}
     (out / "request.json").write_text(json.dumps(config, indent=2) + "\n")
     command = [str(args.gpu_run), "-p", "3", "-w", str(args.gpu_wait), "--", "timeout", "-k", "10", "300",
                sys.executable, str(HERE / "conversation_run.py"), str(out / "request.json")]

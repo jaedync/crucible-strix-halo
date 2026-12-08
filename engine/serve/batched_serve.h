@@ -1,6 +1,7 @@
 // Opt-in protocol. Each command completes before the frontend sends another command.
 #pragma once
 #include "batch_session.h"
+#include "batch_serve_loop.h"
 #include "batched_serve_protocol.h"
 #include "batched_serve_settings.h"
 #include "serve_line.h"
@@ -22,47 +23,6 @@
 #include "../runtime/constraint_vocab.h"
 #include <numeric>
 #include <tuple>
-
-inline void PrintBatchEvent(const crucible::BatchEvent& event) {
-  const auto id = static_cast<unsigned long long>(event.request_id);
-  const auto generation = static_cast<unsigned long long>(event.slot_generation);
-  if (event.error) {
-    // Only this request ends; the session continues (an image file failed its check after the open).
-    std::printf("{\"event\":\"error\",\"request_id\":%llu,\"slot_generation\":%llu,\"error\":%s,\"recoverable\":true}\n",
-                id, generation, JsonQuote(*event.error).c_str());
-  } else if (event.token) {
-    std::string scores;  // only a scoring request adds this field, so other token lines stay byte-identical
-    for (size_t i = 0; i < event.logprobs.size(); ++i) {
-      char value[32];
-      std::snprintf(value, sizeof value, "%.9g", double(event.logprobs[i].logprob));
-      scores += (i ? "," : ",\"logprobs\":[") + ("[" + std::to_string(event.logprobs[i].id) + "," + value + "]");
-    }
-    if (!scores.empty()) scores += "]";
-    std::printf("{\"event\":\"token\",\"request_id\":%llu,\"slot_generation\":%llu,\"id\":%d%s%s}\n",
-                id, generation, *event.token, crucible::BatchStepDraftFields(event).c_str(), scores.c_str());
-  } else if (event.done) {
-    std::printf("{\"event\":\"done\",\"request_id\":%llu,\"slot_generation\":%llu,"
-                "\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"finish_reason\":\"%s\","
-                "\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"cache_hit\":%s,\"cached_tokens\":%zu,"
-                "\"prefill_tokens\":%zu,\"cache_bytes\":%zu,\"restore_seconds\":%.9f,\"capture_seconds\":%.9f,"
-                "\"slot_context\":%d%s%s%s%s%s}\n",
-                id, generation, event.prompt_tokens, event.completion_tokens, event.stopped ? "stop" : "length",
-                event.prefill_seconds, event.decode_seconds, event.cached_tokens ? "true" : "false",
-                event.cached_tokens, event.prompt_tokens - event.cached_tokens, event.cache_bytes,
-                event.restore_seconds, event.capture_seconds, event.slot_context,
-                !event.cached_tokens ? "" : event.cache_tail ? ",\"cache_class\":\"replay\",\"session_replay\":true"
-                : event.cache_shared ? ",\"cache_class\":\"shared\"" : ",\"cache_class\":\"session\"",
-                event.cached_tokens && event.cache_tail ? (",\"replay_rows\":" + std::to_string(event.tail_replay)).c_str() : "",
-                crucible::BatchCacheFields(event).c_str(),
-                (crucible::BatchDraftFields(event) + crucible::BatchConstraintFields(event)).c_str(),
-                crucible::BatchRopeFields(event).c_str());
-  } else {
-    // Only image requests add the slice count, so text opened lines stay byte-identical.
-    std::printf("{\"event\":\"opened\",\"request_id\":%llu,\"slot_generation\":%llu,\"slot_context\":%d,"
-                "\"cached_tokens\":%zu%s}\n", id, generation, event.slot_context, event.cached_tokens,
-                event.vision_slices ? (",\"vision_slices\":" + std::to_string(*event.vision_slices)).c_str() : "");
-  }
-}
 
 // The MTP side of full-window snapshots (BatchSpecDecoder). For each slot: its MTP
 // pair buffers, and the MTP history that the slot's MTP cache and carry hold (batch_mtp_history.h).
@@ -2009,15 +1969,76 @@ inline std::string BatchFitJson(const crucible::FitLayout& layout, int streams, 
          "}";
 }
 
-inline int BatchedServe(const std::string& checkpoint, int context, int streams, int prefill_rows=kPrefillAuto,
-                        int cache_mib=0, int short_streams=0, int short_ctx=0, bool session_replay=false,
-                        bool slot_resume=true, bool slot_checkpoints=true, bool vision=false,
-                        int host_reserve_mib=crucible::kServeHostReserveMib, const std::string& state_dir="",
-                        int state_disk_gib=64, bool cache_probation=true, int state_write_gib_per_day=300,
-                        int cache_idle_minutes=30, int mtp_window=crucible::kDefaultMtpPrefix,
-                        const std::vector<int>& draft_blocks={}, int state_write_delay_ms=0,
-                        bool state_disk_ladder=false, bool state_disk_fork=false, bool fit=true) {
-  // each slot's MTP cache holds the positions that the server's default window needs, not the context.
+// The batched serve loop (batch-v1 over BatchSession<Engine>) in three parts, so that the CLI and an in-process host
+// (the serve-line functions of the C ABI, engine/ffi/engine_ffi.hip) run the same code:
+// - Start: the settings, the engine, the session and its hooks, and the ready event.
+// - Handle: one command line in, its event lines out (crucible::BatchCommandLoop, batch_serve_loop.h).
+// - Finish: at the end of input, the states that the next start of this binary can use go to the disk.
+// The event lines go to a crucible::BatchServeOutput. Exceptions leave the parts as before; the caller maps them with
+// crucible::BatchedServeGuard (the CLI: TryBatchedServeCommand).
+class BatchedServeLoop {
+ public:
+  // args: the CLI arguments after "serve CKPT". cli: the CLI's process rules (KeepRunningOnTerm with a state disk:
+  // SIGTERM and SIGINT do not end the process). Returns 0 and sets loop after the ready event, or the exit status of a
+  // start failure whose text is on stderr.
+  static int Start(const std::string& checkpoint, std::span<const std::string_view> args, crucible::BatchServeOutput& out,
+                   bool cli, std::unique_ptr<BatchedServeLoop>& loop) {
+    static_assert(kMaxRows==crucible::kServeBatchSlots);
+    const auto settings=crucible::ParseBatchedServeSettings(args);
+    // Read and check the head file before the model loads, so a bad file costs no load time.
+    std::vector<int> draft_blocks;
+    if (!settings.draft_blocks.empty())
+      draft_blocks=crucible::ReadServeDraftBlocks(settings.draft_blocks,crucible::kVocab/128);
+    // --admission-reserve-mib, before the admission check runs.
+    if (settings.admission_reserve_mib > 0)
+      SetAdmissionReserveBytes(AdmissionReserveFromMib(uint64_t(settings.admission_reserve_mib)));
+    std::unique_ptr<BatchedServeLoop> self(new BatchedServeLoop(out));
+    if (const int status = self->Setup(checkpoint,settings.ctx,settings.streams,settings.prefill_rows,settings.cache_mib,
+                        settings.short_streams,settings.short_ctx,settings.session_replay,settings.slot_resume,
+                        settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
+                        settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
+                        settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
+                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli))
+      return status;
+    loop = std::move(self);
+    return 0;
+  }
+
+  // One command line (oversized: it passed LineLimit()). Returns false when the session is poisoned: the engine stops,
+  // and Finish must not run (the CLI exits 1).
+  bool Handle(const std::string& line, bool oversized) { return commands_->Handle(line, oversized); }
+
+  // End of input: the server stops this engine. Write the states that the next start of this binary can use.
+  void Finish() {
+    if (cache_) cache_->FlushToDisk(kStateFlushSeconds, session_->FrontierPoints());
+  }
+
+  // The serve line limit ("line_bytes" of the ready event): crucible::ServeLineBytes(Context()).
+  size_t LineLimit() const { return line_limit_; }
+  // The largest slot context after the memory fit (the "context" of the ready event).
+  int Context() const { return context_; }
+
+  ~BatchedServeLoop() {
+    // The order of the old function's locals at its return: the hooks of the session point into spec_ and cache_.
+    commands_.reset();
+    spec_.reset();
+    cache_.reset();
+    session_.reset();
+    engine_.reset();
+  }
+  BatchedServeLoop(const BatchedServeLoop&) = delete;
+  BatchedServeLoop& operator=(const BatchedServeLoop&) = delete;
+
+ private:
+  explicit BatchedServeLoop(crucible::BatchServeOutput& out) : out_(out) {}
+
+  int Setup(const std::string& checkpoint, int context, int streams, int prefill_rows, int cache_mib,
+            int short_streams, int short_ctx, bool session_replay, bool slot_resume, bool slot_checkpoints,
+            bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
+            bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
+            const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
+            bool state_disk_fork, bool fit, bool cli) {
+  // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
   // A vision tower of plain HF tensors cannot run: say so before the model loads, not after.
   if (vision)
@@ -2025,7 +2046,8 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
       std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
       return 2;
     }
-  Engine engine(checkpoint, context, prefill_rows, mtp_rows);
+  engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows);
+  Engine& engine = *engine_;
   if (vision) engine.EnableVision(checkpoint);
   size_t cache_budget = size_t(cache_mib) << 20;
   // The reserve that the memory fit and the admission check use (--admission-reserve-mib), also without a cache.
@@ -2051,22 +2073,23 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
       cache_budget = layout.cache_budget;
     }
   }
-  crucible::BatchSession<Engine> session(engine, streams, cache_budget, short_streams, short_ctx);
+  session_ = std::make_unique<crucible::BatchSession<Engine>>(engine, streams, cache_budget, short_streams, short_ctx);
+  crucible::BatchSession<Engine>& session = *session_;
   // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
   session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxRows, true});
   engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
-  std::unique_ptr<BatchPrefixCache> cache;
   if (cache_budget) {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
                                    state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder);
-    cache = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
-                                               slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),
-                                               cache_probation, cache_idle_minutes);
-    cache->SetForkPoints(state_disk_fork && cache->DiskOn());
-    session.SetCacheHooks(cache->Hooks());
+    cache_ = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
+                                                slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),
+                                                cache_probation, cache_idle_minutes);
+    cache_->SetForkPoints(state_disk_fork && cache_->DiskOn());
+    session.SetCacheHooks(cache_->Hooks());
   }
+  BatchPrefixCache* const cache = cache_.get();
   // Re-send fix A (End points keep the prompt outputs) and fix B (the Pre point) need slot checkpoints: the session
   // asks the checkpoint hooks. The line shows whether they run; there is no switch.
   const bool points = cache && cache->CheckpointsOn();
@@ -2093,7 +2116,8 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
   if (twin_text && *twin_text) std::fprintf(stderr, "slot_checkpoint twin=%d\n", int(twin));
   std::fprintf(stderr, "slot_checkpoint end_resume=%d pre_end=%d pre_end_min=%zu exact_resume=%d\n", int(points), int(points),
                points ? crucible::kPreEndMinTokens : size_t(0), int(exact_resume));
-  BatchSpecDecoder spec(engine, draft_blocks);
+  spec_ = std::make_unique<BatchSpecDecoder>(engine, draft_blocks);
+  BatchSpecDecoder& spec = *spec_;
   session.SetSpecHooks(spec.Hooks());
   // Structured output (struct-guard.md): the compile never runs on this loop. The
   // service's worker loads the vocabulary from the checkpoint's tokenizer.json at the first constrained request (a
@@ -2120,136 +2144,59 @@ inline int BatchedServe(const std::string& checkpoint, int context, int streams,
   std::string contexts;
   for (const int slot_context : session.SlotContexts()) contexts += (contexts.empty() ? "" : ",") + std::to_string(slot_context);
   const bool disk = cache && cache->DiskOn();
-  if (disk) KeepRunningOnTerm();
+  // An in-process host owns its signals: it stops the loop with Finish (the C ABI's crucible_serve_stop).
+  if (disk && cli) KeepRunningOnTerm();
   // "state_disk": the engine takes stage commands (the server sends them only then).
-  // the line limit follows the largest slot context (serve_line.h); the server reads it from "line_bytes".
-  crucible::ServeLineReader reader(0, crucible::ServeLineBytes(context));
-  const std::string loop_ready = engine.LoopRequests()
+  // The line limit follows the largest slot context (serve_line.h); the server reads it from "line_bytes".
+  context_ = context;
+  line_limit_ = crucible::ServeLineBytes(context);
+  crucible::BatchReadyFields ready;
+  ready.context = context;
+  ready.streams = streams;
+  ready.prefill_rows = engine.PrefillRows();
+  ready.slot_contexts = contexts;
+  ready.line_bytes = line_limit_;
+  ready.model = crucible::ReadyModelJson();
+  ready.state_disk = disk;
+  ready.ablate_request = engine.AblateRequests();
+  ready.loop = engine.LoopRequests()
       ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses())) : "";
-  std::printf("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-              "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s}\n", context, streams,
-              engine.PrefillRows(), contexts.c_str(), reader.Limit(), crucible::ReadyModelJson().c_str(),
-              disk ? ",\"state_disk\":true,\"stage_job\":true" : "", engine.AblateRequests() ? ",\"ablate_request\":1" : "",
-              loop_ready.c_str(), crucible::BatchReadyConstraintField().c_str(),
-              crucible::BatchReadyOutputSamplingField().c_str(),
-              fit_json.empty() ? "" : (",\"fit\":" + fit_json).c_str());
-  std::fflush(stdout);
-  std::string line;
-  bool oversized;
-  const int profile_every = crucible::SwitchText("CRUCIBLE_SERVE_PROFILE") ? std::atoi(crucible::SwitchText("CRUCIBLE_SERVE_PROFILE")) : 0;
-  int profiled = 0;
-  while (reader.Next(line, oversized)) {
-    std::string op;
-    std::optional<size_t> cursor;
-    size_t restored = 0;  // rows that a prefill command copied from another slot (BatchSession::PrefillRestored)
-    const double command_start = crucible::GenerationNow();
-    try {
-      if (oversized) throw std::runtime_error("request exceeds the serve JSON-line limit");
-      const auto command = crucible::ParseBatchCommand(line, context);
-      op = command.op;
-      std::vector<crucible::BatchEvent> events;
-      // W1: a bad tenant field refuses only this open (recoverable, the fixed message). A stage reads nothing.
-      if (command.refusal && op == "open") throw crucible::RecoverableOpenError(*command.refusal);
-      if (command.refusal && op == "stage") std::printf("{\"event\":\"staged\",\"state\":\"none\",\"tokens\":0}\n");
-      else if (op == "open") events = session.Open(command.request_id, *command.request, true);
-      else if (op == "prefill" && !command.request_ids.empty()) {
-        // Each verify pass inside the chunk publishes at once, then marks its end, so tokens reach clients during
-        // the chunk. The command's own events follow the last part.
-        events = session.Prefill(command.request_id, command.request_ids, command.every,
-                                 [](std::vector<crucible::BatchEvent> part) {
-                                   for (const auto& event : part) PrintBatchEvent(event);
-                                   std::printf("{\"event\":\"batch_part\",\"op\":\"verify_step\"}\n");
-                                   std::fflush(stdout);
-                                 });
-        cursor = session.PrefillCursor();
-        restored = session.PrefillRestored();
-      }
-      else if (op == "prefill") {
-        events = session.Prefill(command.request_id);
-        cursor = session.PrefillCursor();
-        restored = session.PrefillRestored();
-      }
-      else if (op == "step") events = session.Step(command.request_ids);
-      else if (op == "spec_step") events = session.SpecStep(command.request_id);
-      else if (op == "verify_step") {
-        events = session.VerifyStep(command.request_ids);
-        // CRUCIBLE_SERVE_PROFILE=N: per-stage GPU time of packed passes, reported every N passes (marks add time).
-        if (profile_every > 0 && ++profiled == 1) engine.EnableProfile(true);
-        if (profile_every > 0 && profiled > profile_every) {
-          std::fprintf(stderr, "serve profile: %d verify_step commands, %zu requests in the last\n", profile_every,
-                       command.request_ids.size());
-          engine.Report(profile_every);
-          engine.EnableProfile(true);
-          profiled = 1;
-        }
-      }
-      else if (op == "stage") {
-        // Counts only: the read state and the length of the disk state.
-        const auto staged = session.Stage(*command.request, command.position, command.read, command.job);
-        std::printf("{\"event\":\"staged\",\"state\":\"%s\",\"tokens\":%zu,\"reason\":%s,\"tag\":%llu,\"best\":%zu,"
-                    "\"wait\":%s}\n", staged.state.c_str(), staged.tokens,
-                    JsonQuote(staged.reason.empty() ? "-" : staged.reason).c_str(), static_cast<unsigned long long>(staged.tag),
-                    staged.best_tokens, JsonQuote(staged.wait_cause).c_str());
-      }
-      else if (op == "ping") {}  // the watchdog's liveness check: no state change, the batch_end below is the reply
-      else session.Close(command.request_id);
-      for (const auto& event : events) PrintBatchEvent(event);
-    } catch (const std::exception& error) {
-      std::printf("{\"event\":\"error\",\"error\":%s,\"recoverable\":%s}\n", JsonQuote(error.what()).c_str(),
-                  crucible::IsRecoverableBatchError(error, op, session.Poisoned()) ? "true" : "false");
-    }
-    // engine_s: from the parsed line to this event, so the server can tell its own overhead from engine time.
-    // restored: the server counts those rows as progress with no prefill time (server/batch_backend.py _copied_rows).
-    std::printf("{\"event\":\"batch_end\",\"op\":%s%s%s,\"engine_s\":%.6f}\n", JsonQuote(op).c_str(),
-                cursor ? (",\"cursor\":" + std::to_string(*cursor)).c_str() : "",
-                restored ? (",\"restored\":" + std::to_string(restored)).c_str() : "", crucible::GenerationNow() - command_start);
-    std::fflush(stdout);
-    // A first token is out: its prompt end (MTP warm-up, End checkpoint) runs while the server reads it.
-    // A failure poisons the session, and the engine stops below, as after a failed command. Its error event comes
-    // after the boundary, so the server reads it with the next command and fails the requests (a fatal error).
-    if (const auto failed = session.TrySettlePrompt()) {
-      std::fprintf(stderr, "prompt end failed: %s\n", failed->c_str());
-      std::printf("{\"event\":\"error\",\"error\":%s,\"recoverable\":false}\n", JsonQuote("prompt end failed: " + *failed).c_str());
-      std::fflush(stdout);
-    }
-    // Sampler or allocation failures can follow a state write. No retry is safe.
-    if (session.Poisoned()) return 1;
-  }
-  // End of input: the server stops this engine. Write the states that the next start of this binary can use.
-  if (cache) cache->FlushToDisk(kStateFlushSeconds, session.FrontierPoints());
+  ready.constraint = crucible::BatchReadyConstraintField();
+  ready.output_sampling = crucible::BatchReadyOutputSamplingField();
+  ready.fit = fit_json;
+  out_.Line(crucible::BatchReadyLine(ready));
+  out_.Flush();
+  commands_ = std::make_unique<crucible::BatchCommandLoop<Engine>>(engine, session, context, out_);
   return 0;
-}
+  }
 
+  crucible::BatchServeOutput& out_;
+  std::unique_ptr<Engine> engine_;
+  std::unique_ptr<crucible::BatchSession<Engine>> session_;
+  std::unique_ptr<BatchPrefixCache> cache_;
+  std::unique_ptr<BatchSpecDecoder> spec_;
+  std::unique_ptr<crucible::BatchCommandLoop<Engine>> commands_;
+  int context_ = 0;
+  size_t line_limit_ = 0;
+};
+
+// The CLI: crucible serve CKPT --streams N ... reads one command per stdin line and writes the events to stdout.
 inline std::optional<int> TryBatchedServeCommand(int argc, char** argv) {
   bool requested = false;
   for (int index = 3; index < argc; ++index) requested |= std::string(argv[index]) == "--streams";
   if (!requested) return std::nullopt;
-  try {
-    static_assert(kMaxRows==crucible::kServeBatchSlots);
+  crucible::StdoutServeOutput out;
+  return crucible::BatchedServeGuard(out, [&] {
     std::vector<std::string_view> args;
     for (int index=3;index<argc;++index) args.emplace_back(argv[index]);
-    const auto settings=crucible::ParseBatchedServeSettings(args);
-    // Read and check the head file before the model loads, so a bad file costs no load time.
-    std::vector<int> draft_blocks;
-    if (!settings.draft_blocks.empty())
-      draft_blocks=crucible::ReadServeDraftBlocks(settings.draft_blocks,crucible::kVocab/128);
-    // --admission-reserve-mib, before the admission check runs.
-    if (settings.admission_reserve_mib > 0)
-      SetAdmissionReserveBytes(AdmissionReserveFromMib(uint64_t(settings.admission_reserve_mib)));
-    return BatchedServe(argv[2],settings.ctx,settings.streams,settings.prefill_rows,settings.cache_mib,
-                        settings.short_streams,settings.short_ctx,settings.session_replay,settings.slot_resume,
-                        settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
-                        settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
-                        settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
-                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit);
-  } catch (const crucible::AdmissionRefused& error) {
-    std::fprintf(stderr, "%s\n", error.what());
-    std::printf("{\"event\":\"admission_refused\",\"error\":%s}\n", JsonQuote(error.what()).c_str());
-    std::fflush(stdout);
-    return 4;
-  } catch (const std::exception& error) {
-    // A memory refusal is a block of lines (engine/runtime/batch_admission.h): keep the options on their own line.
-    std::fprintf(stderr, "batched serve error: %s\n  options: serve CKPT --streams 1..8 [--ctx 1..262144] [--prefill 0..4096] [--conversation-cache-mib 0..131072] [--host-reserve-mib 1024..131072] [--admission-reserve-mib 1024..1048576] [--short-streams N --short-ctx T] [--cache-probation 0|1] [--cache-idle-minutes 1..10080] [--mtp-window 0..262144] [--draft-blocks FILE] [--state-dir DIR [--state-disk-gib 1..65536] [--state-disk-write-gib-per-day 0..65536] [--state-disk-write-delay-ms 0..60000] [--state-disk-ladder 0|1] [--state-disk-fork 0|1]]\n", error.what());
-    return 2;
-  }
+    std::unique_ptr<BatchedServeLoop> loop;
+    if (const int status = BatchedServeLoop::Start(argv[2], args, out, true, loop)) return status;
+    // yarn-line: the line limit follows the largest slot context (serve_line.h), as the ready event reports it.
+    const int context = loop->Context();
+    crucible::ServeLineReader reader(0, crucible::ServeLineBytes(context));
+    // Sampler or allocation failures can follow a state write. No retry is safe.
+    if (!crucible::RunServeLines(reader, *loop)) return 1;
+    loop->Finish();
+    return 0;
+  });
 }

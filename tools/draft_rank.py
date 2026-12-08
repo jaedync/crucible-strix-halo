@@ -17,9 +17,51 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from server.draft_capture import BLOCK  # noqa: E402
-from server.leak_canary import CANARY  # noqa: E402
-from server.draft_stats import K, read_doc  # noqa: E402
+from tools.leak_canary import CANARY  # noqa: E402
+
+VERSION = 1
+VOCAB, BLOCK, K = 248320, 128, 7
+CLASSES = ("chat", "chat+think", "tool", "tool+think")
+TOKEN_IDS_MAX, MISS_PAIRS_MAX = 65536, 262144
+LISTS = (("proposed", K), ("tested", K), ("accepted", K))
+
+
+def _count(v):
+    return type(v) is int and v >= 0
+
+
+def _counts(values, size):
+    return type(values) is list and len(values) == size and all(_count(v) for v in values)
+
+
+def _valid_class(entry):
+    if not (isinstance(entry, dict) and set(entry) == {"turns", "rounds", "lookup_rounds", "tokens", "pos", "len_hist",
+                                                       "tok", "miss", "overflow", "detail_cut"}):
+        return False
+    pos = entry["pos"]
+    return (all(_count(entry[k]) for k in ("turns", "rounds", "lookup_rounds", "tokens", "detail_cut")) and
+            isinstance(pos, dict) and set(pos) == {name for name, _ in LISTS} and
+            all(_counts(pos[name], size) for name, size in LISTS) and _counts(entry["len_hist"], K + 1) and
+            _counts(entry["overflow"], K) and isinstance(entry["tok"], dict) and len(entry["tok"]) <= TOKEN_IDS_MAX and
+            all(type(d) is str and d.isdigit() and int(d) < VOCAB and _counts(v, 2 * K) for d, v in entry["tok"].items()) and
+            type(entry["miss"]) is list and len(entry["miss"]) <= MISS_PAIRS_MAX and
+            all(type(r) is list and len(r) == 2 + K and all(_count(v) for v in r) and r[0] < VOCAB and r[1] < VOCAB
+                for r in entry["miss"]))
+
+
+def read_doc(text, day):
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(doc, dict):
+        doc.pop("canary", None)
+    if not (isinstance(doc, dict) and set(doc) == {"version", "day", "vocab", "block", "k", "classes"} and
+            (doc["version"], doc["day"], doc["vocab"], doc["block"], doc["k"]) == (VERSION, day, VOCAB, BLOCK, K) and
+            isinstance(doc["classes"], dict) and all(n in CLASSES and _valid_class(e) for n, e in doc["classes"].items())):
+        return None
+    return {name: dict(entry, tok=dict(entry["tok"]), miss={(r[0], r[1]): r[2:] for r in entry["miss"]})
+            for name, entry in doc["classes"].items()}
 
 DEFAULT_VOCAB = ROOT / "tests" / "data" / "draft" / "blocks65536.txt"
 MIN_DAYS, MIN_TURNS = 7, 20

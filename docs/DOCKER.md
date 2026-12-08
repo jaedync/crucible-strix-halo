@@ -22,9 +22,10 @@ Other kernels and ROCm versions are not tested.
 docker build -t crucible:v0.42.13 .
 ```
 
-The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and builds two engines for gfx1151: the Flash-Next
-engine with `make engine`, and the [Qwen4](QWEN4.md) engine with the CMake/Ninja modular build, matching the release
-binary. The server selects the engine from the `config.json` of the mounted model.
+The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION`, builds the unified zero-Python Rust binary (`crucible`)
+and two per-family engine plugins for gfx1151 with CMake/Ninja (`libcrucible_flashnext.so` and the [Qwen4](QWEN4.md)
+plugin `libcrucible_qwen4.so`), and installs no Python in the runtime stage. The server selects the plugin from the
+`config.json` of the mounted model.
 These build arguments change the defaults:
 
 | Argument | Default | Content |
@@ -60,7 +61,7 @@ docker run --rm --name crucible \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
 
-- The image runs `python -m server`, not `./crucible start`. The `-e` words and the options after the image name are the ones
+- The image runs `crucible serve`, not `./crucible start`. The `-e` words and the options after the image name are the ones
   that `./crucible start` sets. The service also sets `--default-thinking on` and a state folder; add them if you want them.
   `--clamp-max-tokens` is on by default (`--no-clamp-max-tokens` turns it off).
 - The line is the layout of the speed table: the 4.05 pack, 4 sessions of 262,144 tokens, images on. For less memory, lower `--streams` or `--ctx` and keep the other words.
@@ -75,12 +76,12 @@ docker run --rm --name crucible \
 - `--security-opt seccomp=unconfined` is the setting that we tested. The ROCm container documentation uses it.
 - With `--vision`, the server writes the pixels of each request to `/dev/shm`: 11.1 MB for each 2560x1440 image. The
   default 64 MB holds 4 such images and `--shm-size=1g` holds 95; a larger request uses the temp folder of the container.
-- The arguments after the image name go to `python -m server`. The first argument is the pack directory in the container.
+- The arguments after the image name go to `crucible serve`. The first argument is the pack directory in the container.
 - `--host 0.0.0.0` is necessary in the container, because Docker forwards the port to the container address.
 - `-p 127.0.0.1:8790:8790` publishes the port to your own machine only. Keep this form.
 - `--name crucible` gives the container a name for the stop command (see [Stop](#stop)).
 
-Without Docker, run the server from the install folder with `.venv/bin/python -m server`.
+Without Docker, run the server from the install folder with `build/crucible serve`.
 Pass the model folder, `--engine build/engine/crucible`, and the server options to that command, not to the engine.
 Set `CRUCIBLE_PLE_HOST=1` first to keep the n-gram table on the host.
 Or use the launcher: `./crucible setup --bind 0.0.0.0`.
@@ -152,8 +153,8 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 ## Qwen4
 
 The same image serves `Qwen/Qwen4-35B-A3B-FP8` and the Qwen4 EXL3 checkpoint (see [Qwen4](QWEN4.md)). Mount the
-checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, runs
-`build/engine/crucible-qwen4` and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
+checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, loads
+`libcrucible_qwen4.so` in-process, and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
 n-gram table stays on the host.
 
 ```sh

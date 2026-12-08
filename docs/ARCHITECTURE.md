@@ -1,7 +1,7 @@
 # Architecture
 
 This page gives an overview of the Crucible source tree.
-Each module has a charter: `engine/*/README.md`, `engine/*/kernels/README.md`, `server/README.md`
+Each module has a charter: `engine/*/README.md`, `engine/*/kernels/README.md`, `rust/README.md`, `docs/SERVER.md`
 and `tools/README.md`. When a charter and this page do not agree, the charter is correct.
 The [forward specification](FLASHNEXT_FORWARD.md) gives the equations and the shapes.
 The [EXL3 specification](EXL3_FORMAT.md) gives the storage and rounding rules.
@@ -17,8 +17,8 @@ It runs two model families: Qwen3.8-Flash-Next (EXL3 weight packs, exact specula
 Qwen4-35B-A3B (EXL3 and FP8 checkpoints; see [Qwen4 batch exactness](QWEN4.md#batch-exactness)).
 It has two parts:
 
-- The engine: two C++20 and HIP programs, `build/engine/crucible` (Flash-Next) and `build/engine/crucible-qwen4` (Qwen4-35B-A3B).
-- The server: a Python HTTP frontend in `server/`. It speaks the OpenAI Chat Completions API on `127.0.0.1`.
+- The engine plugins: C++20 and HIP shared libraries `libcrucible_qwen4.so` and `libcrucible_flashnext.so` loaded in-process through `crucible_plugin_v1`.
+- The unified binary: a zero-Python Rust binary (`rust/crucible-server`, `crucible serve`) speaking the OpenAI Chat Completions, Responses, and Anthropic Messages APIs on `127.0.0.1`.
 
 The request path, from HTTP to the kernels and back:
 
@@ -89,10 +89,12 @@ Each module has one row in the table.
 | `engine/layers/` | layers | 2 | `engine/layers/README.md` | GDN, QSA, HC, MoE route, PLE operators |
 | `engine/layers/kernels/` | layers/kernels | 2 | `engine/layers/kernels/README.md` | Prefill GDN, QSA, HC, MoE, vision device code |
 | `engine/model/flashnext/` | model/flashnext | 3 | `engine/model/flashnext/README.md` | Config, weights, tensor names, state layout |
+| `engine/model/inkling2/` | model/inkling2 | 3 | `engine/model/inkling2/README.md` | Inkling 2 Mini geometry, pack validation, CPU oracle, state layout |
 | `engine/runtime/` | runtime | 4 | `engine/runtime/README.md` | `Engine` parts, decode, sampling, drafts, caches |
 | `engine/serve/` | serve | 5 | `engine/serve/README.md` | Serve protocols and batched sessions |
 | `engine/cli/` | cli | 6 | `engine/cli/README.md` | `gen` and bench modes |
 | `engine/` | engine | 7 | `engine/README.md` | `engine.hip`, the one translation unit |
+| `engine/ffi/` | ffi | 7 | `engine/ffi/README.md` | Engine C ABI for in-process hosts, real and CPU fake backends |
 | `bench/kernels/` | bench | 8 | `bench/README.md` | Bench-only kernel headers; engine code never includes them |
 
 The include check has a baseline of known violations (`BASELINE` in `tests/test_layering.py`).
@@ -171,7 +173,7 @@ Bench-only kernel variants in `bench/kernels/`. Engine code never includes them.
 
 The local HTTP API, the chat template, tokenization and the tool-call checks.
 The server binds to `127.0.0.1` by default (`--host` selects another address and prints a warning). It passes only the allowed switches to the engine
-(`ENGINE_KEEP_SWITCHES` in `server/backend.py`). See the [server guide](../server/README.md).
+(`ENGINE_KEEP_SWITCHES` in `rust/crucible-server/src/sched/backend.rs`). See the [server guide](SERVER.md).
 
 ## Serving
 

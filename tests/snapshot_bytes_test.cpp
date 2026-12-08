@@ -51,6 +51,7 @@ int hipMemcpy(void* out, const void* in, size_t n, int direction) {
 }
 int hipStreamSynchronize(int stream) { assert(stream == 0); ++fences; return 0; }
 #define HIP_OK(expr) assert((expr) == 0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 #include "../engine/runtime/snapshot_bytes.h"
 using namespace crucible;
 

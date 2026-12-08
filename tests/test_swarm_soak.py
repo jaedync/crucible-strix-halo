@@ -555,14 +555,14 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "managed.pid"
             fake_tree = Path(tmp) / "tree"
-            (fake_tree / "server").mkdir(parents=True)
-            (fake_tree / "server" / "__init__.py").write_text("")
-            (fake_tree / "server" / "__main__.py").write_text(
+            (fake_tree / "build").mkdir(parents=True)
+            fake_bin = fake_tree / "build" / "crucible"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
                 "import http.server, json, os, signal, sys\n"
                 "from pathlib import Path\n"
                 f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
-                "class ThreadingHTTPServer(http.server.ThreadingHTTPServer):\n"
-                "  pass\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
                 "  def log_message(self, *a): pass\n"
                 "  def do_GET(self):\n"
@@ -572,11 +572,11 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
                 "    self.rfile.read(int(self.headers.get('Content-Length','0')))\n"
                 "    b = json.dumps({'choices':[{'message':{'content':'OK'}}],'usage':{'prompt_tokens':10,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':0}}}).encode()\n"
                 "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
-                "def main():\n"
-                "  srv = ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
-                "  signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
-                "  srv.serve_forever()\n"
+                "srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                "srv.serve_forever()\n"
             )
+            fake_bin.chmod(0o755)
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
@@ -685,10 +685,12 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         import socket
         with tempfile.TemporaryDirectory() as tmp:
             fake_tree = Path(tmp) / "tree"
-            (fake_tree / "server").mkdir(parents=True)
-            (fake_tree / "server" / "__init__.py").write_text("")
-            (fake_tree / "server" / "__main__.py").write_text(
+            (fake_tree / "build").mkdir(parents=True)
+            fake_bin = fake_tree / "build" / "crucible"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
                 "import http.server, json, signal, socketserver, sys, time\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
                 "class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):\n"
                 "  daemon_threads = True\n"
                 "  allow_reuse_address = True\n"
@@ -715,11 +717,11 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
                 "      self.wfile.write(('data: ' + json.dumps(end) + '\\n\\ndata: [DONE]\\n\\n').encode()); self.wfile.flush()\n"
                 "    except OSError:\n"
                 "      pass\n"
-                "def main():\n"
-                "  srv = ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
-                "  signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
-                "  srv.serve_forever()\n"
+                "srv = ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+                "srv.serve_forever()\n"
             )
+            fake_bin.chmod(0o755)
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]

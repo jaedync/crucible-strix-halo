@@ -1,0 +1,832 @@
+//! server/api.py: validate the supported OpenAI request subset before any engine work.
+use crate::ablation;
+use crate::error::ApiError;
+use crate::request::{OutputSampling, Request, MTP_WINDOW};
+use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::{Dict, Value};
+
+pub const STOP_IDS: [i64; 2] = [248046, 248044];
+pub const MAX_MTP_WINDOW: i64 = 262144;
+pub const MAX_COUNT: i64 = 262144;
+pub const VOCAB: i64 = 248320;
+pub const SAMPLING_DEFAULT_FIELDS: [&str; 5] = ["temperature", "top_k", "top_p", "min_p", "presence_penalty"];
+pub const OUTPUT_SAMPLING_PRESETS: [&str; 2] = ["none", "vendor-non-thinking"];
+pub const OUTPUT_SAMPLING_FIELDS: [&str; 7] = [
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+];
+pub const BUDGET_FIELDS: [&str; 4] =
+    ["max_thinking_tokens", "thinking_budget_tokens", "thinking_budget", "thinking_token_budget"];
+pub const PENALTY_FIELDS: [(&str, f64); 3] =
+    [("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("repetition_penalty", 1.0)];
+pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// REQUEST_FIELDS: the top-level fields of a chat or completion body.
+pub const REQUEST_FIELDS: [&str; 45] = [
+    "model",
+    "messages",
+    "prompt",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "n",
+    "stream",
+    "stream_options",
+    "spec",
+    "enable_thinking",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "max_thinking_tokens",
+    "thinking_budget_tokens",
+    "thinking_budget",
+    "thinking_token_budget",
+    "return_token_ids",
+    "logprobs",
+    "top_logprobs",
+    "top_k",
+    "top_p",
+    "min_p",
+    "seed",
+    "draft_q",
+    "draft_head",
+    "mtp_prefix",
+    "draft_adapt",
+    "cache_control",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "stop",
+    "crucible_metrics",
+    "response_format",
+    "output_sampling",
+    "presence_penalty",
+    "frequency_penalty",
+    "repetition_penalty",
+    "crucible_ablate",
+    "",
+    "",
+    "",
+    "",
+    "",
+];
+
+pub fn is_request_field(name: &str) -> bool {
+    !name.is_empty() && REQUEST_FIELDS.contains(&name)
+}
+
+/// MaxTokens default: a count or "max".
+#[derive(Clone, Debug, PartialEq)]
+pub enum MaxDefault {
+    Count(i64),
+    All,
+}
+
+/// api.ServerDefaults
+#[derive(Clone, Debug)]
+pub struct ServerDefaults {
+    pub temperature: f64,
+    pub top_k: i64,
+    pub top_p: f64,
+    pub min_p: f64,
+    pub max_tokens: MaxDefault,
+    pub spec: i64,
+    pub max_spec: i64,
+    pub presence_penalty: f64,
+    pub non_thinking: Option<Box<ServerDefaults>>,
+    pub output_sampling_preset: String,
+}
+
+impl Default for ServerDefaults {
+    fn default() -> Self {
+        ServerDefaults {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            max_tokens: MaxDefault::Count(128),
+            spec: 7,
+            max_spec: 7,
+            presence_penalty: 0.0,
+            non_thinking: None,
+            output_sampling_preset: "none".into(),
+        }
+    }
+}
+
+impl ServerDefaults {
+    pub fn for_mode(&self, thinking: bool) -> &ServerDefaults {
+        match (&self.non_thinking, thinking) {
+            (Some(nt), false) => nt,
+            _ => self,
+        }
+    }
+}
+
+/// The keyword arguments of validate_request.
+#[derive(Clone, Debug)]
+pub struct ValidateOptions {
+    pub model: String,
+    pub default_thinking: bool,
+    pub vision: Option<Value>,
+    pub vocab: i64,
+    pub default_mtp_prefix: i64,
+    pub defaults: ServerDefaults,
+    pub ablated_names: Option<Vec<String>>,
+    pub ablate_available: bool,
+    pub structured: bool,
+    pub format_field: String,
+    pub render_strict: bool,
+    pub call_form: Option<String>,
+}
+
+impl ValidateOptions {
+    pub fn new(model: &str) -> ValidateOptions {
+        ValidateOptions {
+            model: model.into(),
+            default_thinking: false,
+            vision: None,
+            vocab: VOCAB,
+            default_mtp_prefix: MTP_WINDOW,
+            defaults: ServerDefaults::default(),
+            ablated_names: None,
+            ablate_available: false,
+            structured: true,
+            format_field: "response_format".into(),
+            render_strict: true,
+            call_form: None,
+        }
+    }
+}
+
+/// Python str.isspace for one character.
+pub fn py_isspace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// str.strip()
+pub fn py_strip(s: &str) -> &str {
+    s.trim_matches(py_isspace)
+}
+
+/// str.isdecimal() for header text. Headers decode as latin-1, and latin-1 has no Nd digit outside ASCII, so the
+/// ASCII check gives the Python result for every header value.
+pub fn py_isdecimal(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+}
+
+/// float(text) for the forms that Python accepts (decimal, exponent, inf, nan, underscores between digits).
+pub fn py_float(text: &str) -> Option<f64> {
+    let t = py_strip(text);
+    let lower = t.to_lowercase();
+    let unsigned = lower.trim_start_matches(['+', '-']);
+    if ["inf", "infinity", "nan"].contains(&unsigned) {
+        let neg = lower.starts_with('-');
+        let v = if unsigned == "nan" { f64::NAN } else { f64::INFINITY };
+        return Some(if neg { -v } else { v });
+    }
+    if t.contains("__") || t.starts_with('_') || t.ends_with('_') {
+        return None;
+    }
+    let cleaned: String = t.chars().filter(|&c| c != '_').collect();
+    if !cleaned.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c)) {
+        return None;
+    }
+    cleaned.parse::<f64>().ok()
+}
+
+/// str(value) of a JSON-like value.
+pub fn py_str(v: &Value) -> String {
+    crucible_chat::qwen4::py_str(v)
+}
+
+/// Text that holds a lone surrogate of the request body (crucible_chat::surrogates): Python's .encode("utf-8") raises.
+pub fn tainted_text(s: &str) -> bool {
+    crucible_chat::surrogates::has_surrogate(s)
+}
+
+/// The request body: json.loads with duplicate keys refused and no NaN or Infinity. A body that can hold a lone
+/// surrogate takes the slower path of surrogate_body.rs.
+pub fn parse_body(raw: &[u8]) -> Result<Value, ApiError> {
+    let bad = || ApiError::new("The request body must contain valid UTF-8 JSON.");
+    let options = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
+    match decode_json_bytes(raw) {
+        Some(text) if !crucible_chat::surrogates::may_hold_escape(&text) => {
+            pyjson::loads_with(&text, options).map_err(|_| bad())
+        }
+        _ => crate::surrogate_body::parse(raw, options).ok_or_else(bad),
+    }
+}
+
+/// json.detect_encoding and the decode of json.loads(bytes).
+fn decode_json_bytes(b: &[u8]) -> Option<String> {
+    if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8(b[3..].to_vec()).ok();
+    }
+    let utf16 = |data: &[u8], le: bool| -> Option<String> {
+        if !data.len().is_multiple_of(2) {
+            return None;
+        }
+        let units: Vec<u16> = data
+            .chunks(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    let utf32 = |data: &[u8], le: bool| -> Option<String> {
+        if !data.len().is_multiple_of(4) {
+            return None;
+        }
+        data.chunks(4)
+            .map(|c| {
+                let n = if le {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                char::from_u32(n)
+            })
+            .collect()
+    };
+    if b.starts_with(&[0xFF, 0xFE, 0, 0]) || b.starts_with(&[0, 0, 0xFE, 0xFF]) {
+        return utf32(&b[4..], b[0] == 0xFF);
+    }
+    if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
+        return utf16(&b[2..], b[0] == 0xFF);
+    }
+    if b.len() >= 4 {
+        if b[0] == 0 {
+            return if b[1] == 0 { utf32(b, false) } else { utf16(b, false) };
+        }
+        if b[1] == 0 {
+            return if b[2] == 0 && b[3] == 0 { utf32(b, true) } else { utf16(b, true) };
+        }
+    } else if b.len() == 2 {
+        if b[0] == 0 {
+            return utf16(b, false);
+        }
+        if b[1] == 0 {
+            return utf16(b, true);
+        }
+    }
+    String::from_utf8(b.to_vec()).ok()
+}
+
+pub fn integer(value: Option<&Value>, field: &str, low: i64, high: i64) -> Result<i64, ApiError> {
+    match value {
+        Some(Value::Int(i)) if (low..=high).contains(i) => Ok(*i),
+        _ => Err(ApiError::param(format!("{field} must be an integer in [{low},{high}]."), field)),
+    }
+}
+
+/// integer() for the seed range [0, 2**64 - 1].
+fn seed_integer(value: &Value) -> Result<u64, ApiError> {
+    let err = || ApiError::param(format!("seed must be an integer in [0,{}].", u64::MAX), "seed");
+    match value {
+        Value::Int(i) if *i >= 0 => Ok(*i as u64),
+        Value::Big(b) => b.parse::<u64>().map_err(|_| err()),
+        _ => Err(err()),
+    }
+}
+
+/// number(): a finite number in [low, high] as a float. low and high print as Python prints them.
+pub fn number(value: Option<&Value>, field: &str, low: &str, high: &str) -> Result<f64, ApiError> {
+    let err = || ApiError::param(format!("{field} must be a finite number in [{low},{high}]."), field);
+    let lo: f64 = low.parse().unwrap();
+    let hi: f64 = high.parse().unwrap();
+    let v = match value {
+        Some(Value::Int(i)) => *i as f64,
+        Some(Value::Float(f)) => *f,
+        Some(Value::Big(_)) => return Err(err()),
+        _ => return Err(err()),
+    };
+    if !(lo <= v && v <= hi) || !v.is_finite() {
+        return Err(err());
+    }
+    Ok(v)
+}
+
+pub fn boolean(value: Option<&Value>, field: &str) -> Result<bool, ApiError> {
+    match value {
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(ApiError::param(format!("{field} must be true or false."), field)),
+    }
+}
+
+/// penalty(body, field, param): the float value, the neutral value for null or a missing field.
+fn penalty(body: &Dict, field: &str, param: &str, neutral: f64) -> Result<f64, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(neutral),
+        v if field == "repetition_penalty" => number(v, param, "0.01", "2"),
+        v => Ok(number(v, param, "-2", "2")? + 0.0),
+    }
+}
+
+/// Validate an output_sampling object and inherit any omitted fields from `base`.
+fn validate_output_sampling(raw: Option<&Value>, base: &OutputSampling, vocab: i64) -> Result<Option<OutputSampling>, ApiError> {
+    let Some(raw) = raw else { return Ok(None) };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Value::Dict(raw) = raw else {
+        return Err(ApiError::param("output_sampling must be a JSON object.", "output_sampling"));
+    };
+    let mut unknown: Vec<&String> = raw.keys().filter(|k| !OUTPUT_SAMPLING_FIELDS.contains(&k.as_str())).collect();
+    if !unknown.is_empty() {
+        unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b));
+        let name = unknown[0];
+        return Err(ApiError::param(format!("output_sampling.{name} is not supported."), "output_sampling"));
+    }
+    let temperature = if raw.contains_key("temperature") {
+        number(raw.get("temperature"), "output_sampling.temperature", "0", "2")?
+    } else {
+        base.temperature
+    };
+    let top_k = if raw.contains_key("top_k") {
+        integer(raw.get("top_k"), "output_sampling.top_k", 0, vocab)?
+    } else {
+        base.top_k
+    };
+    let top_p = if raw.contains_key("top_p") {
+        number(raw.get("top_p"), "output_sampling.top_p", "0", "1")?
+    } else {
+        base.top_p
+    };
+    let min_p = if raw.contains_key("min_p") {
+        number(raw.get("min_p"), "output_sampling.min_p", "0", "1")?
+    } else {
+        base.min_p
+    };
+    let presence_penalty = if raw.contains_key("presence_penalty") {
+        penalty(raw, "presence_penalty", "output_sampling.presence_penalty", 0.0)?
+    } else {
+        base.presence_penalty
+    };
+    let frequency_penalty = if raw.contains_key("frequency_penalty") {
+        penalty(raw, "frequency_penalty", "output_sampling.frequency_penalty", 0.0)?
+    } else {
+        base.frequency_penalty
+    };
+    let repetition_penalty = if raw.contains_key("repetition_penalty") {
+        penalty(raw, "repetition_penalty", "output_sampling.repetition_penalty", 1.0)?
+    } else {
+        base.repetition_penalty
+    };
+    Ok(Some(OutputSampling {
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
+    }))
+}
+
+/// EFFORTS: the client word -> the template level (None: thinking off).
+fn effort_level(word: &str) -> Option<Option<&'static str>> {
+    Some(match word {
+        "off" | "none" => None,
+        "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("xhigh"),
+        _ => return None,
+    })
+}
+
+/// thinking_controls: (enable_thinking, reasoning_effort, preserve_thinking, effort word).
+pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Option<bool>, Option<String>), ApiError> {
+    let empty = Dict::new();
+    let kwargs = match body.get("chat_template_kwargs") {
+        None => &empty,
+        Some(Value::Dict(d)) => d,
+        Some(_) => return Err(kwargs_error()),
+    };
+    if kwargs.keys().any(|k| !["enable_thinking", "preserve_thinking", "reasoning_effort"].contains(&k.as_str())) {
+        return Err(kwargs_error());
+    }
+    let mut switches = vec![];
+    for source in [body, kwargs] {
+        if source.contains_key("enable_thinking") {
+            switches.push(boolean(source.get("enable_thinking"), "enable_thinking")?);
+        }
+    }
+    if switches.len() == 2 && switches[0] != switches[1] {
+        return Err(ApiError::param(
+            "enable_thinking and chat_template_kwargs.enable_thinking disagree.",
+            "enable_thinking",
+        ));
+    }
+    let mut efforts: Vec<String> = vec![];
+    for source in [body, kwargs] {
+        match source.get("reasoning_effort") {
+            None | Some(Value::Null) => {}
+            Some(Value::Str(s)) if effort_level(s).is_some() => efforts.push(s.clone()),
+            Some(_) => {
+                return Err(ApiError::param(
+                    "reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.",
+                    "reasoning_effort",
+                ))
+            }
+        }
+    }
+    let mut levels: Vec<Option<&str>> = efforts.iter().map(|e| effort_level(e).unwrap()).collect();
+    levels.dedup();
+    if levels.len() > 1 {
+        return Err(ApiError::param(
+            "reasoning_effort and chat_template_kwargs.reasoning_effort disagree.",
+            "reasoning_effort",
+        ));
+    }
+    let level = levels.first().copied().unwrap_or(Some("xhigh"));
+    let thinking = if let Some(s) = switches.first() {
+        *s
+    } else if !efforts.is_empty() {
+        level.is_some()
+    } else {
+        default
+    };
+    let preserve = if kwargs.contains_key("preserve_thinking") {
+        Some(boolean(kwargs.get("preserve_thinking"), "preserve_thinking")?)
+    } else {
+        None
+    };
+    let word = efforts.iter().max_by_key(|e| EFFORT_WORDS.iter().position(|w| w == e)).cloned();
+    Ok((thinking, level.unwrap_or("xhigh").to_string(), preserve, word))
+}
+
+fn kwargs_error() -> ApiError {
+    ApiError::param(
+        "chat_template_kwargs supports enable_thinking, preserve_thinking, and reasoning_effort only.",
+        "chat_template_kwargs",
+    )
+}
+
+pub fn thinking_budget(body: &Dict) -> Result<Option<i64>, ApiError> {
+    let mut values: Vec<(&str, i64)> = vec![];
+    for name in BUDGET_FIELDS {
+        match body.get(name) {
+            None | Some(Value::Null) => {}
+            v => values.push((name, integer(v, name, 1, 262144)?)),
+        }
+    }
+    let mut distinct: Vec<i64> = values.iter().map(|(_, v)| *v).collect();
+    distinct.sort();
+    distinct.dedup();
+    if distinct.len() > 1 {
+        let mut names: Vec<&str> = values.iter().map(|(n, _)| *n).collect();
+        names.sort();
+        return Err(ApiError::param("The thinking budget fields disagree.", names[0]));
+    }
+    Ok(values.first().map(|(_, v)| *v))
+}
+
+/// text_content
+pub fn text_content(content: Option<&Value>) -> Result<String, ApiError> {
+    match content {
+        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(Value::List(items)) => {
+            let mut out = String::new();
+            for item in items {
+                let ok = match item {
+                    Value::Dict(d) => {
+                        d.keys().all(|k| k == "type" || k == "text")
+                            && d.get("type").and_then(Value::as_str) == Some("text")
+                            && matches!(d.get("text"), Some(Value::Str(_)))
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(ApiError::param(
+                        "Only text message content is supported. Images and video are not supported.",
+                        "messages",
+                    ));
+                }
+                out.push_str(item.get("text").and_then(Value::as_str).unwrap());
+            }
+            Ok(out)
+        }
+        _ => Err(ApiError::param("Message content must be text or a list of text blocks.", "messages")),
+    }
+}
+
+fn asks_scores(body: &Dict) -> bool {
+    !(matches!(body.get("logprobs"), None | Some(Value::Null) | Some(Value::Bool(false)))
+        && body.get("top_logprobs").is_none_or(Value::is_null))
+}
+
+fn scoring_count(body: &Dict, kind: &str, count: i64, temperature: f64, stream: bool) -> Result<i64, ApiError> {
+    if !asks_scores(body) {
+        return Ok(0);
+    }
+    if kind != "completion" || count != 1 || temperature != 0.0 || stream {
+        return Err(ApiError::param(
+            "logprobs needs a completion with max_tokens 1, temperature 0, and no stream.",
+            "logprobs",
+        ));
+    }
+    let top = body.get("top_logprobs");
+    match top {
+        None | Some(Value::Null) => Ok(integer(Some(&Value::Int(0)), "top_logprobs", 0, 20)?.max(1)),
+        Some(Value::Int(_)) => Ok(integer(top, "top_logprobs", 0, 20)?.max(1)),
+        _ => Err(ApiError::param("top_logprobs must be an integer in [0,20].", "top_logprobs")),
+    }
+}
+
+/// The value as Python prints a ServerDefaults number in an error (repr of int or float).
+fn get_or<'a>(body: &'a Dict, name: &str, default: &'a Value) -> &'a Value {
+    body.get(name).unwrap_or(default)
+}
+
+/// rendered_tools: the tools without each function's strict key, or None when none has one.
+pub fn rendered_tools(tools: &[Value]) -> Option<Vec<Value>> {
+    if !tools.iter().any(|t| t.get("function").and_then(Value::as_dict).is_some_and(|f| f.contains_key("strict"))) {
+        return None;
+    }
+    Some(
+        tools
+            .iter()
+            .map(|tool| {
+                let mut t = tool.as_dict().cloned().unwrap_or_default();
+                if let Some(Value::Dict(f)) = t.get("function") {
+                    let f: Dict =
+                        f.iter().filter(|(k, _)| k.as_str() != "strict").map(|(k, v)| (k.clone(), v.clone())).collect();
+                    t.insert("function".into(), Value::Dict(f));
+                }
+                Value::Dict(t)
+            })
+            .collect(),
+    )
+}
+
+/// validate_request
+pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result<Request, ApiError> {
+    let Value::Dict(body) = body else {
+        return Err(ApiError::new("The request must be a JSON object."));
+    };
+    let mut unknown: Vec<&String> = body.keys().filter(|k| !is_request_field(k)).collect();
+    if !unknown.is_empty() {
+        unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
+        let field = unknown[0].clone();
+        return Err(ApiError::param(
+            format!("{field} is not supported. Use temperature, top_k, top_p, min_p, and seed for sampling."),
+            &field,
+        ));
+    }
+    let mut penalties = [0.0; 3];
+    for (i, (field, neutral)) in PENALTY_FIELDS.iter().enumerate() {
+        penalties[i] = penalty(body, field, field, *neutral)?;
+    }
+    let stop = crate::stop::validate_stop(body.get("stop"))?;
+    let names = match &o.ablated_names {
+        Some(n) => n.clone(),
+        None => ablation::ablated_names(&o.model, ""),
+    };
+    let model_value = Value::Str(o.model.clone());
+    let requested = body.get("model").unwrap_or(&model_value);
+    let requested_name = requested.as_str();
+    let is_model = requested_name == Some(o.model.as_str());
+    if !is_model && !requested_name.is_some_and(|n| names.iter().any(|x| x == n)) {
+        return Err(ApiError { status: 404, ..ApiError::param(format!("The loaded model is {}.", o.model), "model") });
+    }
+    let requested_name = requested_name.unwrap().to_string();
+    let mut ablate = !is_model;
+    if body.contains_key(ablation::REQUEST_FIELD) {
+        let ablated = boolean(body.get(ablation::REQUEST_FIELD), ablation::REQUEST_FIELD)?;
+        if ablate && !ablated {
+            return Err(ApiError::param(
+                format!("{} false and the ablated model name disagree. Use one mode.", ablation::REQUEST_FIELD),
+                ablation::REQUEST_FIELD,
+            ));
+        }
+        ablate = ablate || ablated;
+    }
+    if ablate && !o.ablate_available {
+        return Err(ApiError::param(ablation::NO_REQUEST_MODE, "model"));
+    }
+    let (thinking, effort, preserve, effort_word) = thinking_controls(body, o.default_thinking)?;
+    let output_preset = o.defaults.output_sampling_preset.as_str();
+    let defaults = o.defaults.for_mode(thinking);
+    let supplied: Vec<String> = SAMPLING_DEFAULT_FIELDS
+        .iter()
+        .filter(|name| {
+            if **name == "presence_penalty" {
+                body.get(**name).is_some_and(|v| !v.is_null())
+            } else {
+                body.contains_key(**name)
+            }
+        })
+        .map(|s| s.to_string())
+        .collect();
+    if body.get("presence_penalty").is_none_or(Value::is_null) && !asks_scores(body) {
+        penalties[0] = defaults.presence_penalty;
+    }
+    let temp_default = if asks_scores(body) { Value::Int(0) } else { Value::Float(defaults.temperature) };
+    let temperature = number(Some(get_or(body, "temperature", &temp_default)), "temperature", "0", "2")?;
+    let topk_default = Value::Int(defaults.top_k.min(o.vocab));
+    let top_k = integer(Some(get_or(body, "top_k", &topk_default)), "top_k", 0, o.vocab)?;
+    let top_p = number(Some(get_or(body, "top_p", &Value::Float(defaults.top_p))), "top_p", "0", "1")?;
+    let min_p = number(Some(get_or(body, "min_p", &Value::Float(defaults.min_p))), "min_p", "0", "1")?;
+    let seed = match body.get("seed") {
+        None | Some(Value::Null) => crate::pyval::randbits64(),
+        Some(v) => seed_integer(v)?,
+    };
+    let crucible_metrics = boolean(Some(get_or(body, "crucible_metrics", &Value::Bool(false))), "crucible_metrics")?;
+    let cache_control = match body.get("cache_control") {
+        None => "auto".to_string(),
+        Some(Value::Str(s)) if ["auto", "bypass", "refresh"].contains(&s.as_str()) => s.clone(),
+        Some(_) => return Err(ApiError::param("cache_control must be auto, bypass, or refresh.", "cache_control")),
+    };
+    integer(Some(get_or(body, "n", &Value::Int(1))), "n", 1, 1)?;
+    if body.contains_key("max_tokens") && body.contains_key("max_completion_tokens") {
+        return Err(ApiError::param("Use max_tokens or max_completion_tokens, not both.", "max_tokens"));
+    }
+    let count_field = if body.contains_key("max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" };
+    let fill = !body.contains_key(count_field) && defaults.max_tokens == MaxDefault::All;
+    let count_default = match defaults.max_tokens {
+        MaxDefault::Count(c) => Value::Int(c),
+        MaxDefault::All => Value::str("max"),
+    };
+    let count = if fill {
+        MAX_COUNT
+    } else {
+        integer(Some(get_or(body, count_field, &count_default)), count_field, 1, MAX_COUNT)?
+    };
+    let spec_default = Value::Int(defaults.spec);
+    let spec_value = get_or(body, "spec", &spec_default);
+    if defaults.max_spec == 0 && matches!(spec_value, Value::Int(s) if *s > 0) {
+        return Err(ApiError::param("spec: this model has no draft head. Send spec 0 or no spec.", "spec"));
+    }
+    let spec = integer(Some(spec_value), "spec", 0, defaults.max_spec)?;
+    let draft_q = number(Some(get_or(body, "draft_q", &Value::Float(0.3))), "draft_q", "0", "1")?;
+    let draft_head = match body.get("draft_head") {
+        None => "64k".to_string(),
+        Some(Value::Str(s)) if s == "full" || s == "64k" => s.clone(),
+        Some(_) => return Err(ApiError::param("draft_head must be full or 64k.", "draft_head")),
+    };
+    let mtp_prefix =
+        integer(Some(get_or(body, "mtp_prefix", &Value::Int(o.default_mtp_prefix))), "mtp_prefix", 0, MAX_MTP_WINDOW)?;
+    let draft_adapt = if body.contains_key("draft_adapt") {
+        Some(integer(body.get("draft_adapt"), "draft_adapt", 0, 1)?)
+    } else {
+        None
+    };
+    if draft_adapt == Some(1) && draft_head != "64k" {
+        return Err(ApiError::param("draft_adapt 1 requires the 64k head.", "draft_adapt"));
+    }
+    let stream = boolean(Some(get_or(body, "stream", &Value::Bool(false))), "stream")?;
+    let budget = thinking_budget(body)?;
+    let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
+    let empty = Value::Dict(Dict::new());
+    let options = get_or(body, "stream_options", &empty);
+    let Value::Dict(options) = options else {
+        return Err(ApiError::param("stream_options supports include_usage only.", "stream_options"));
+    };
+    if options.keys().any(|k| k != "include_usage") {
+        return Err(ApiError::param("stream_options supports include_usage only.", "stream_options"));
+    }
+    let usage = boolean(Some(options.get("include_usage").unwrap_or(&Value::Bool(false))), "include_usage")?;
+    let mut messages = vec![];
+    let mut prompt = Value::Null;
+    let mut tools = vec![];
+    let mut choice = Value::str("auto");
+    let mut parallel = true;
+    let mut images: Vec<crate::vision::VisionImage> = vec![];
+    if kind == "chat" {
+        let tools_value = body.get("tools").filter(|v| !v.is_null()).cloned().unwrap_or(Value::List(vec![]));
+        tools = crate::tool_requests::validate_tools(&tools_value)?;
+        let choice_value = body.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or(Value::str("auto"));
+        choice = crate::tool_requests::validate_choice(&choice_value, &tools)?;
+        parallel = boolean(Some(get_or(body, "parallel_tool_calls", &Value::Bool(true))), "parallel_tool_calls")?;
+        if body.contains_key("prompt") {
+            return Err(ApiError::param("Use messages for chat requests.", "prompt"));
+        }
+        messages = crate::tool_requests::chat_messages(body.get("messages"), o.vision.as_ref(), &mut images)?;
+    } else {
+        if ["tools", "tool_choice", "parallel_tool_calls"].iter().any(|f| body.contains_key(*f)) {
+            return Err(ApiError::param("Tool fields are supported by chat completions only.", "tools"));
+        }
+        if body.contains_key("messages") {
+            return Err(ApiError::param("Use prompt for completion requests.", "messages"));
+        }
+        match body.get("prompt") {
+            Some(Value::List(items)) if !items.is_empty() => {
+                let mut ids = vec![];
+                for item in items {
+                    ids.push(Value::Int(integer(Some(item), "prompt", 0, o.vocab - 1)?));
+                }
+                prompt = Value::List(ids);
+            }
+            Some(Value::Str(s)) if !s.is_empty() => prompt = Value::Str(s.clone()),
+            _ => {
+                return Err(ApiError::param(
+                    "prompt must be nonempty text or one token-ID list. Batches are not supported.",
+                    "prompt",
+                ))
+            }
+        }
+    }
+    let top = scoring_count(body, kind, count, temperature, stream)?;
+    let mut constraint =
+        crate::structured::constraint(body, kind, &tools, &choice, parallel, &o.format_field, o.call_form.as_deref())?;
+    if constraint.is_some() && !o.structured {
+        let format_type = match body.get("response_format") {
+            None | Some(Value::Null) => "text".to_string(),
+            Some(v) if !v.truthy() => "text".to_string(),
+            Some(Value::Dict(d)) => match d.get("type") {
+                None => "text".to_string(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(_) => "?".into(),
+            },
+            Some(_) => "?".into(),
+        };
+        if format_type != "text" {
+            return Err(ApiError::param("This engine has no structured output.", &o.format_field)
+                .with_code("constraint_unsupported"));
+        }
+        constraint = None;
+    }
+    if kind != "chat" && body.get("output_sampling").is_some_and(|v| !v.is_null()) {
+        return Err(ApiError::param("output_sampling is supported by chat completions only.", "output_sampling"));
+    }
+    let base_sampling = OutputSampling {
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        presence_penalty: penalties[0],
+        frequency_penalty: penalties[1],
+        repetition_penalty: penalties[2],
+    };
+    let mut output_sampling = validate_output_sampling(body.get("output_sampling"), &base_sampling, o.vocab)?;
+    let supplied_output_sampling = output_sampling.is_some();
+    let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| {
+        if PENALTY_FIELDS.iter().any(|(pf, _)| pf == name) {
+            body.get(*name).is_some_and(|v| !v.is_null())
+        } else {
+            body.contains_key(*name)
+        }
+    });
+    if output_sampling.is_none()
+        && !client_set_sampling
+        && kind == "chat"
+        && thinking
+        && output_preset == "vendor-non-thinking"
+    {
+        output_sampling = Some(OutputSampling {
+            temperature: 0.7,
+            top_k: 20_i64.min(o.vocab),
+            top_p: 0.8,
+            min_p: 0.0,
+            presence_penalty: 1.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+        });
+    }
+    if constraint.is_some() && top != 0 {
+        return Err(ApiError::param("logprobs is not supported with structured output.", "logprobs"));
+    }
+    let mut r = Request::new(kind, &requested_name, count, spec);
+    r.stream = stream;
+    r.include_usage = usage;
+    r.enable_thinking = thinking;
+    r.reasoning_effort = effort;
+    r.return_token_ids = token_ids;
+    r.prompt = prompt;
+    r.messages = messages;
+    r.temperature = temperature;
+    r.top_k = top_k;
+    r.top_p = top_p;
+    r.min_p = min_p;
+    r.seed = seed;
+    r.cache_control = cache_control;
+    r.draft_q = draft_q;
+    r.draft_head = draft_head;
+    r.mtp_prefix = mtp_prefix;
+    r.draft_adapt = draft_adapt;
+    r.render_tools = if o.structured || !o.render_strict { rendered_tools(&tools) } else { None };
+    r.tools = tools;
+    r.tool_choice = choice;
+    r.parallel_tool_calls = parallel;
+    r.stop = stop;
+    r.crucible_metrics = crucible_metrics;
+    r.preserve_thinking = preserve;
+    r.effort_word = effort_word;
+    r.thinking_budget = budget;
+    r.images = images;
+    r.top_logprobs = top;
+    r.max_tokens_all = fill;
+    r.ablate = ablate;
+    r.constraint = constraint;
+    r.supplied_sampling = supplied;
+    r.output_sampling = output_sampling;
+    r.supplied_output_sampling = supplied_output_sampling;
+    r.presence_penalty = penalties[0];
+    r.frequency_penalty = penalties[1];
+    r.repetition_penalty = penalties[2];
+    Ok(r)
+}

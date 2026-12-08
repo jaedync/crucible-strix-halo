@@ -1,0 +1,638 @@
+//! Zero-config orchestration for the unified `crucible` CLI (Pillar 2 M3b):
+//! - `crucible serve`: HF repo resolution, automatic `CRUCIBLE_PLE_HOST=1`, native `mtp_fc_hidden_bf16.safetensors`
+//!   fetch with SHA-256 verification (`--offline` opt-out), and 96 GB / 128 GB Strix Halo UMA auto-fit.
+//! - `crucible setup`: machine/ROCm/plugin inspection (`--check`) and pinned ROCm runtime bootstrap.
+//! - `crucible pull`: native Hugging Face Hub checkpoint download.
+//! - `crucible fetch-mtp`: standalone native Qwen4 BF16 MTP sidecar fetch or `--from-local` extraction.
+use super::argparse::Kind;
+use super::formats;
+use super::hf_hub::{self, HfOptions};
+use super::mtp_fetch::{self, MtpFetchOptions};
+use super::options;
+use super::plugin_link;
+use super::rocm_setup;
+use super::run::CTX_DEFAULT;
+use super::uma_fit::{self, HostMemory};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Zero-argument flags derived directly from `cli::options::parser(...)` (so `scan_serve_argv` can never drift from
+/// `cli::run`'s real argparse table) plus the `crucible`-only pre-flight flags.
+fn zero_arg_flags() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set: HashSet<String> = options::parser("crucible", "", 80)
+            .actions
+            .into_iter()
+            .filter(|a| !matches!(a.kind, Kind::Store | Kind::Append))
+            .flat_map(|a| a.option_strings)
+            .collect();
+        for extra in ["--offline", "--no-auto-fit", "--no-auto-mtp"] {
+            set.insert(extra.to_string());
+        }
+        set
+    })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PreFlightFlags {
+    pub offline: bool,
+    pub no_auto_fit: bool,
+    pub no_auto_mtp: bool,
+    pub help_or_version: bool,
+    pub serial: bool,
+    pub has_streams: bool,
+    pub has_ctx: bool,
+    pub has_short_streams: bool,
+    pub has_short_ctx: bool,
+    pub has_cache_mib: bool,
+    pub has_host_reserve: bool,
+    pub has_dflash: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedServe {
+    pub argv: Vec<String>,
+    pub set_ple_host: bool,
+    pub notes: Vec<String>,
+}
+
+fn flag_name(arg: &str) -> &str {
+    arg.split_once('=').map(|(k, _)| k).unwrap_or(arg)
+}
+
+fn flag_inline_val(arg: &str) -> Option<&str> {
+    arg.split_once('=').map(|(_, v)| v)
+}
+
+/// Strip `crucible`-only zero-config flags (`--offline`, `--no-auto-fit`, `--no-auto-mtp`) from `serve` argv (where
+/// `argv[0]` is program name and `argv[1..]` are `serve` args), returning `(filtered_argv, checkpoint_index, flags)`.
+pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFlightFlags) {
+    let bool_flags = zero_arg_flags();
+    let mut out = Vec::with_capacity(argv.len());
+    let mut flags = PreFlightFlags::default();
+    let mut ckpt_idx: Option<usize> = None;
+    if let Some(prog) = argv.first() {
+        out.push(prog.clone());
+    }
+    let mut i = 1;
+    let mut after_double_dash = false;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            let name = flag_name(arg);
+            let inline = flag_inline_val(arg);
+            match name {
+                "--offline" => {
+                    flags.offline = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-auto-fit" => {
+                    flags.no_auto_fit = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-auto-mtp" => {
+                    flags.no_auto_mtp = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" | "--version" => flags.help_or_version = true,
+                "--serial" => flags.serial = true,
+                "--streams" => flags.has_streams = true,
+                "--ctx" => flags.has_ctx = true,
+                "--short-streams" => flags.has_short_streams = true,
+                "--short-ctx" => flags.has_short_ctx = true,
+                "--conversation-cache-mib" => flags.has_cache_mib = true,
+                "--host-reserve-mib" => flags.has_host_reserve = true,
+                "--dflash" => flags.has_dflash = true,
+                _ => {}
+            }
+            out.push(arg.clone());
+            // Advance over the separate value token if this flag takes an argument and did not use `--flag=value`.
+            if inline.is_none() && !bool_flags.contains(name) {
+                if let Some(next) = argv.get(i + 1) {
+                    out.push(next.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ckpt_idx.is_none() {
+            ckpt_idx = Some(out.len());
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    (out, ckpt_idx, flags)
+}
+
+/// True when Qwen4 automatic `CRUCIBLE_PLE_HOST=1` should activate (checkpoint is Qwen4 with
+/// `ngram_embedding.safetensors` and the user did not explicitly set `CRUCIBLE_PLE_HOST`).
+pub fn should_auto_ple_host(checkpoint: &Path, existing_ple_env: Option<&str>) -> bool {
+    if existing_ple_env.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    formats::is_qwen4_moe(checkpoint) && checkpoint.join("ngram_embedding.safetensors").is_file()
+}
+
+/// Run the M3b zero-config pre-flight on `serve` argv using injectable host memory, env, and fetch options.
+/// Does NOT mutate process environment itself; returns `set_ple_host: true` so the caller sets `CRUCIBLE_PLE_HOST=1`
+/// on the single-threaded startup path before `NativeStartup::new`.
+pub fn prepare_serve_with(
+    argv: &[String],
+    existing_ple_env: Option<&str>,
+    host: &HostMemory,
+    hf_opts: &HfOptions,
+    mtp_opts: &MtpFetchOptions,
+) -> Result<PreparedServe, String> {
+    let (mut out, ckpt_idx, flags) = scan_serve_argv(argv);
+    if flags.help_or_version {
+        return Ok(PreparedServe { argv: out, set_ple_host: false, notes: vec![] });
+    }
+    let Some(idx) = ckpt_idx else {
+        return Ok(PreparedServe { argv: out, set_ple_host: false, notes: vec![] });
+    };
+    let mut notes = Vec::new();
+
+    // 1. Native Hugging Face repo resolution (<org>/<repo>[@<rev>])
+    if let Some(spec) = hf_hub::parse_repo_spec(&out[idx]) {
+        let mut opts = hf_opts.clone();
+        opts.offline = opts.offline || flags.offline;
+        let snap = hf_hub::resolve_or_pull(&spec, &opts, &mut |line| notes.push(line.to_string()))?;
+        out[idx] = snap.to_string_lossy().into_owned();
+    }
+
+    let ckpt = PathBuf::from(&out[idx]);
+    if !ckpt.is_dir() {
+        return Ok(PreparedServe { argv: out, set_ple_host: false, notes });
+    }
+
+    // 2. Automatic CRUCIBLE_PLE_HOST=1 for Qwen4 checkpoints with ngram_embedding.safetensors
+    let set_ple_host = should_auto_ple_host(&ckpt, existing_ple_env);
+    if set_ple_host {
+        notes.push(
+            "crucible: Qwen4 n-gram table detected; using host PLE residency (CRUCIBLE_PLE_HOST=1). \
+             Set CRUCIBLE_PLE_HOST=0 to override."
+                .into(),
+        );
+    }
+    let ple_host_active = set_ple_host || existing_ple_env == Some("1");
+
+    // 3. Native Rust mtp_fc_hidden_bf16.safetensors fetch (unless --no-auto-mtp or --dflash)
+    if !flags.no_auto_mtp && !flags.has_dflash {
+        let mut m_opts = mtp_opts.clone();
+        m_opts.offline = m_opts.offline || flags.offline;
+        if let Some(sha) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
+            notes.push(format!(
+                "crucible: fetched {} (SHA-256 {}... verified)",
+                mtp_fetch::OUTPUT_NAME,
+                &sha[..16]
+            ));
+        }
+    }
+
+    // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
+    if !flags.no_auto_fit && !flags.serial {
+        let fp = uma_fit::measure_checkpoint(&ckpt);
+        if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
+            let mut injected: Vec<String> = Vec::new();
+            let mut applied = Vec::new();
+            if !flags.has_streams {
+                injected.push("--streams".into());
+                injected.push(rec.streams.to_string());
+                applied.push(format!("--streams {}", rec.streams));
+            }
+            // Do not lower --ctx below CTX_DEFAULT when the user explicitly passed --short-ctx.
+            if !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT) {
+                injected.push("--ctx".into());
+                injected.push(rec.ctx.to_string());
+                applied.push(format!("--ctx {}", rec.ctx));
+            }
+            // Only inject short-streams when the user did not override streams/ctx/short-streams/short-ctx.
+            if rec.short_streams > 0
+                && !flags.has_streams
+                && !flags.has_ctx
+                && !flags.has_short_streams
+                && !flags.has_short_ctx
+            {
+                injected.push("--short-streams".into());
+                injected.push(rec.short_streams.to_string());
+                injected.push("--short-ctx".into());
+                injected.push(rec.short_ctx.to_string());
+                applied.push(format!("--short-streams {} --short-ctx {}", rec.short_streams, rec.short_ctx));
+            }
+            if !flags.has_cache_mib && !flags.has_dflash {
+                injected.push("--conversation-cache-mib".into());
+                injected.push(rec.conversation_cache_mib.to_string());
+                applied.push(format!("--conversation-cache-mib {}", rec.conversation_cache_mib));
+                if !flags.has_host_reserve && rec.conversation_cache_mib > 0 {
+                    injected.push("--host-reserve-mib".into());
+                    injected.push(rec.host_reserve_mib.to_string());
+                    applied.push(format!("--host-reserve-mib {}", rec.host_reserve_mib));
+                }
+            }
+            if !injected.is_empty() {
+                let insert_pos = usize::from(!out.is_empty());
+                out.splice(insert_pos..insert_pos, injected);
+                let wt_gb = fp.weights_bytes as f64 / 1e9;
+                notes.push(format!(
+                    "crucible: auto-fit ({}, weights {:.1} GB): {}",
+                    rec.class.label(),
+                    wt_gb,
+                    applied.join(" ")
+                ));
+            }
+        }
+    }
+
+    Ok(PreparedServe { argv: out, set_ple_host, notes })
+}
+
+/// Entrypoint for `crucible serve`: runs zero-config pre-flight and enters `cli::native::serve`.
+pub fn run_serve(argv: Vec<String>) -> i32 {
+    let existing_ple = std::env::var("CRUCIBLE_PLE_HOST").ok();
+    let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
+    let hf_opts = HfOptions::default();
+    let mtp_opts = MtpFetchOptions::default();
+    let prepared = match prepare_serve_with(&argv, existing_ple.as_deref(), &host, &hf_opts, &mtp_opts) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("crucible: error: {err}");
+            return 1;
+        }
+    };
+    for note in &prepared.notes {
+        eprintln!("{note}");
+    }
+    if prepared.set_ple_host {
+        // Precondition: still single-threaded prior to NativeStartup::new and plugin dlopen.
+        std::env::set_var("CRUCIBLE_PLE_HOST", "1");
+    }
+    super::native::serve(prepared.argv)
+}
+
+/// Entrypoint for `crucible setup [--check] [--dry-run] [--offline] [--dest DIR] [--pin-file PATH]`.
+pub fn run_setup(args: &[String]) -> i32 {
+    let mut check_only = false;
+    let mut dry_run = false;
+    let mut offline = false;
+    let mut allow_insecure_local = false;
+    let mut dest: Option<PathBuf> = None;
+    let mut pin_file: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "usage: crucible setup [--check] [--dry-run] [--offline] [--dest DIR] [--pin-file PATH]\n\
+                     \n\
+                     Check host GPU, memory tier, engine plugins, and install the pinned ROCm runtime when needed."
+                );
+                return 0;
+            }
+            "--check" => check_only = true,
+            "--dry-run" => dry_run = true,
+            "--offline" => offline = true,
+            "--allow-insecure-local" => allow_insecure_local = true,
+            "--dest" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("crucible setup: --dest requires a directory path");
+                    return 2;
+                };
+                dest = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--pin-file" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("crucible setup: --pin-file requires a path");
+                    return 2;
+                };
+                pin_file = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other => {
+                eprintln!("crucible setup: unknown option {other:?}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let pin_json = match &pin_file {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("crucible setup: cannot read {}: {e}", path.display());
+                return 1;
+            }
+        },
+        None => rocm_setup::EMBEDDED_RUNTIME_PIN_JSON.to_string(),
+    };
+    let pin = match rocm_setup::parse_pin_with_local(&pin_json, allow_insecure_local) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crucible setup: {e}");
+            return 1;
+        }
+    };
+
+    let dest_base = dest.or_else(rocm_setup::default_user_runtime_dir);
+    let repo_root = crate::version::root();
+    let exe_path = std::env::current_exe().ok();
+    let mut private_bases = Vec::new();
+    if let Some(ref db) = dest_base {
+        private_bases.push(db.clone());
+    }
+    private_bases.push(repo_root.join(".crucible").join(rocm_setup::PRIVATE_DIR_NAME));
+    if let Some(parent) = exe_path.as_deref().and_then(Path::parent).and_then(Path::parent) {
+        private_bases.push(parent.join("share/crucible").join(rocm_setup::PRIVATE_DIR_NAME));
+    }
+    let ld_env = std::env::var_os("LD_LIBRARY_PATH");
+    let rt = rocm_setup::detect_rocm_os(Path::new("/opt/rocm"), ld_env.as_deref(), &private_bases);
+    let host = uma_fit::probe_host(Path::new("/proc"), Path::new("/sys"));
+    let plugin_env = std::env::var("CRUCIBLE_PLUGIN_DIR").ok();
+
+    println!("Crucible {}", crate::version::binary_version());
+    println!(
+        "Host memory: {} (MemTotal {} GiB, MemAvailable {} GiB)",
+        host.class.label(),
+        host.mem_total_kb.map(|k| format!("{:.1}", k as f64 / 1048576.0)).unwrap_or_else(|| "unknown".into()),
+        host.mem_available_kb.map(|k| format!("{:.1}", k as f64 / 1048576.0)).unwrap_or_else(|| "unknown".into()),
+    );
+    println!("KFD GPU targets: {}", if host.kfd_gfx.is_empty() { "none detected".into() } else { host.kfd_gfx.join(", ") });
+    println!(
+        "ROCm runtime: {} (state={}, version={}, lib={})",
+        rt.source,
+        rt.state,
+        rt.version.as_deref().unwrap_or("unknown"),
+        rt.lib.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
+    );
+    println!("Pinned fallback runtime: ROCm {} (HIP {}, {} files)", pin.rocm, pin.hip, pin.members.len());
+    for fam in ["qwen4", "flashnext", "hy4", "inkling2"] {
+        if let Some(p) = plugin_link::find_plugin(fam, plugin_env.as_deref(), exe_path.as_deref()) {
+            println!("Plugin {fam}: {}", p.display());
+        }
+    }
+
+    if check_only {
+        return 0;
+    }
+    if matches!(rt.state, "current" | "tested") && rt.source == "system" {
+        println!("System ROCm {} is supported; no private runtime download needed.", rt.version.as_deref().unwrap_or(""));
+        return 0;
+    }
+    let Some(dest_base) = dest_base else {
+        eprintln!("crucible setup: cannot determine install folder (set HOME, XDG_DATA_HOME, or pass --dest DIR)");
+        return 1;
+    };
+    if rocm_setup::installed_ok(&dest_base, &pin) {
+        println!("Private ROCm {} runtime is already installed in {}.", pin.rocm, dest_base.display());
+        return 0;
+    }
+    if dry_run {
+        println!(
+            "Dry run: would download ROCm {} ({:.1} MiB) into {}.",
+            pin.rocm,
+            pin.download_bytes as f64 / (1u64 << 20) as f64,
+            dest_base.display()
+        );
+        return 0;
+    }
+    if offline {
+        eprintln!(
+            "crucible setup: no supported ROCm runtime is installed and --offline is set (target {}).",
+            dest_base.display()
+        );
+        return 1;
+    }
+    let url_override = std::env::var(rocm_setup::RUNTIME_URL_ENV).ok();
+    match rocm_setup::install_pinned_runtime(
+        &dest_base,
+        &pin,
+        url_override.as_deref(),
+        allow_insecure_local,
+        &mut |line| println!("{line}"),
+    ) {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(err) => {
+            eprintln!("crucible setup: error: {err}");
+            1
+        }
+    }
+}
+
+/// Entrypoint for `crucible pull <org>/<repo>[@<rev>] [--offline]`.
+pub fn run_pull(args: &[String]) -> i32 {
+    let mut offline = false;
+    let mut spec_arg: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("usage: crucible pull <org>/<repo>[@<rev>] [--offline]");
+                return 0;
+            }
+            "--offline" => offline = true,
+            s if s.starts_with('-') => {
+                eprintln!("crucible pull: unknown option {s:?}");
+                return 2;
+            }
+            s => {
+                if spec_arg.is_some() {
+                    eprintln!("crucible pull: unexpected extra argument {s:?}");
+                    return 2;
+                }
+                spec_arg = Some(s.to_string());
+            }
+        }
+    }
+    let Some(raw) = spec_arg else {
+        eprintln!("usage: crucible pull <org>/<repo>[@<rev>] [--offline]");
+        return 2;
+    };
+    let Some(spec) = hf_hub::parse_repo_spec(&raw) else {
+        eprintln!("crucible pull: invalid Hugging Face repo spec {raw:?} (expected <org>/<repo>[@<rev>])");
+        return 2;
+    };
+    let opts = HfOptions { offline, ..HfOptions::default() };
+    match hf_hub::resolve_or_pull(&spec, &opts, &mut |line| eprintln!("{line}")) {
+        Ok(path) => {
+            println!("{}", path.display());
+            0
+        }
+        Err(err) => {
+            eprintln!("crucible pull: error: {err}");
+            1
+        }
+    }
+}
+
+/// Entrypoint for `crucible fetch-mtp TARGET_DIR [--from-local DIR] [--force] [--offline]`.
+pub fn run_fetch_mtp(args: &[String]) -> i32 {
+    let mut opts = MtpFetchOptions::default();
+    let mut from_local: Option<PathBuf> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "usage: crucible fetch-mtp TARGET_DIR [--from-local DIR] [--base-url URL] [--force] [--offline]"
+                );
+                return 0;
+            }
+            "--force" => opts.force = true,
+            "--offline" => opts.offline = true,
+            "--allow-insecure-local" => opts.allow_insecure_local = true,
+            "--from-local" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("crucible fetch-mtp: --from-local requires a directory");
+                    return 2;
+                };
+                from_local = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--base-url" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("crucible fetch-mtp: --base-url requires a URL");
+                    return 2;
+                };
+                opts.base_url = v.clone();
+                i += 1;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("crucible fetch-mtp: unknown option {s:?}");
+                return 2;
+            }
+            s => {
+                if target.is_some() {
+                    eprintln!("crucible fetch-mtp: unexpected extra argument {s:?}");
+                    return 2;
+                }
+                target = Some(PathBuf::from(s));
+            }
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        eprintln!("usage: crucible fetch-mtp TARGET_DIR [--from-local DIR] [--force] [--offline]");
+        return 2;
+    };
+    match mtp_fetch::fetch_or_extract(&target, from_local.as_deref(), &opts) {
+        Ok(sha) => {
+            println!("Wrote {} (SHA-256 {})", target.join(mtp_fetch::OUTPUT_NAME).display(), sha);
+            0
+        }
+        Err(err) => {
+            eprintln!("crucible fetch-mtp: error: {err}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::uma_fit::MemoryClass;
+
+    #[test]
+    fn scan_serve_argv_matches_options_parser_and_handles_value_and_bool_flags() {
+        let a1: Vec<String> = ["crucible", "--vision", "Qwen/Qwen4-35B-A3B-FP8"].iter().map(|s| s.to_string()).collect();
+        let (f1, idx1, _) = scan_serve_argv(&a1);
+        assert_eq!(idx1, Some(2));
+        assert_eq!(f1[2], "Qwen/Qwen4-35B-A3B-FP8");
+
+        let a2: Vec<String> =
+            ["crucible", "--systemd", "--streams", "2", "/models/q4"].iter().map(|s| s.to_string()).collect();
+        let (_, idx2, fl2) = scan_serve_argv(&a2);
+        assert!(fl2.has_streams);
+        assert_eq!(idx2, Some(4));
+
+        // --lenient-fields and --extend-tool-tails take a value token; must not treat value as checkpoint.
+        let a3: Vec<String> =
+            ["crucible", "--lenient-fields", "off", "--extend-tool-tails", "0", "/models/q4"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let (f3, idx3, _) = scan_serve_argv(&a3);
+        assert_eq!(idx3, Some(5));
+        assert_eq!(f3[5], "/models/q4");
+
+        let a4: Vec<String> = ["crucible", "--version"].iter().map(|s| s.to_string()).collect();
+        let (_, _, fl4) = scan_serve_argv(&a4);
+        assert!(fl4.help_or_version);
+    }
+
+    #[test]
+    fn prepare_serve_inserts_before_double_dash_and_respects_short_ctx_and_mtp_window_zero() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        std::fs::write(dir.join("ngram_embedding.safetensors"), vec![0u8; 64]).unwrap();
+
+        let host_128 = HostMemory {
+            mem_total_kb: Some(125 * 1024 * 1024),
+            mem_available_kb: Some(120 * 1024 * 1024),
+            kfd_gfx: vec!["gfx1151".into()],
+            class: MemoryClass::Full128G,
+        };
+        let argv: Vec<String> = ["crucible", "--", dir.to_str().unwrap()].iter().map(|s| s.to_string()).collect();
+        let prep = prepare_serve_with(&argv, None, &host_128, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+        assert!(prep.set_ple_host);
+        let dd_pos = prep.argv.iter().position(|a| a == "--").unwrap();
+        let st_pos = prep.argv.iter().position(|a| a == "--streams").unwrap();
+        assert!(st_pos < dd_pos, "injected flags must come before '--': {:?}", prep.argv);
+
+        // On a small/tight host with explicit --short-ctx 131072, auto-fit must not inject a smaller --ctx.
+        let host_small = HostMemory {
+            mem_total_kb: Some(64 * 1024 * 1024),
+            mem_available_kb: Some(60 * 1024 * 1024),
+            kfd_gfx: vec![],
+            class: MemoryClass::Small,
+        };
+        let argv_sc: Vec<String> = [
+            "crucible",
+            dir.to_str().unwrap(),
+            "--streams",
+            "2",
+            "--short-streams",
+            "1",
+            "--short-ctx",
+            "131072",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let prep_sc =
+            prepare_serve_with(&argv_sc, Some("0"), &host_small, &HfOptions::default(), &MtpFetchOptions::default())
+                .unwrap();
+        assert!(!prep_sc.argv.iter().any(|a| a == "--ctx"), "must not lower --ctx below --short-ctx: {:?}", prep_sc.argv);
+
+        // --mtp-window 0 warms full prompt and does NOT disable MTP auto-fetch!
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.fc_hidden.trellis":"s1.safetensors"}}"#,
+        )
+        .unwrap();
+        let argv_mtp0: Vec<String> =
+            ["crucible", "--offline", dir.to_str().unwrap(), "--mtp-window", "0"].iter().map(|s| s.to_string()).collect();
+        let err = prepare_serve_with(&argv_mtp0, Some("1"), &host_128, &HfOptions::default(), &MtpFetchOptions::default())
+            .unwrap_err();
+        assert!(err.contains("--offline"), "expected --mtp-window 0 to still require MTP patch, got {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

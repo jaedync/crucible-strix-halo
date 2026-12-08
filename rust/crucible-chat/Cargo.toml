@@ -1,0 +1,21 @@
+[package]
+name = "crucible-chat"
+version = "0.1.0"
+description = "Chat templates, tokenizers and output parsers of the Crucible server (Pillar 2 M1), byte-equal to server/"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+fancy-regex = "0.14"
+indexmap = "2"
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "std_collections", "preserve_order", "loop_controls"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
+regex = "1"
+sha2 = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+proptest = "1"

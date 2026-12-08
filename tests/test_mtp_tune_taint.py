@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from server.leak_canary import CANARY  # noqa: E402
+from tools.leak_canary import CANARY  # noqa: E402
 from training.mtp_tune import taint  # noqa: E402
 
 
@@ -95,7 +95,7 @@ def test_every_writer_of_the_training_code_goes_through_the_taint_helpers():
 
 
 def test_one_helper_refuses_every_output_folder_inside_a_git_tree(tmp_path):
-    from server.leak_canary import refuse_inside_git_tree
+    from tools.leak_canary import refuse_inside_git_tree
 
     (tmp_path / "repo" / ".git").mkdir(parents=True)
     with pytest.raises(ValueError, match="outside every git work tree"):

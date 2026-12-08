@@ -23,6 +23,7 @@ using namespace crucible;
 using hipEvent_t = int;
 constexpr int hipMemcpyDeviceToDevice = 0;
 #define HIP_OK(value) do { (void)(value); } while (0)
+#define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
 struct DeviceSpan { const void* pointer; size_t bytes; };
 int hipMemset(void* pointer, int value, size_t bytes) { std::memset(pointer, value, bytes); return 0; }
 int hipEventCreate(int* value) { *value = 1; return 0; }

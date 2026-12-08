@@ -171,7 +171,10 @@ def one_arm(args, name, binary, words, index):
     os.makedirs(d, exist_ok=True)
     serve_log = os.path.join(d, "serve.log")
     port = args.port + index
-    argv = [args.python, "-m", "server", args.ckpt, "--engine", binary, "--host", "127.0.0.1", "--port", str(port),
+    crucible_bin = os.path.join(args.tree, "build", "crucible")
+    if not os.path.isfile(crucible_bin):
+        crucible_bin = "crucible"
+    argv = [crucible_bin, "serve", args.ckpt, "--engine", binary, "--host", "127.0.0.1", "--port", str(port),
             "--no-update-check", *SERVER_ARGS]
     say(f"ENDLOG NOTE arm={name} server={binary} port={port}")
     with open(serve_log, "wb") as log:
@@ -242,7 +245,7 @@ def main(argv):
     go = sub.add_parser("run", help="start one server per arm and send the request list")
     go.add_argument("--arm", action="append", required=True, help="name=engine binary (repeat)")
     go.add_argument("--ckpt", required=True)
-    go.add_argument("--tree", required=True, help="the server tree (cwd of python -m server)")
+    go.add_argument("--tree", required=True, help="the server tree (cwd of crucible serve)")
     go.add_argument("--out", required=True)
     go.add_argument("--port", type=int, default=8846, help="first port (each arm adds 1)")
     go.add_argument("--python", default=sys.executable)

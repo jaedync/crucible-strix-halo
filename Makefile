@@ -30,9 +30,15 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
 
-.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
+.PHONY: FORCE update rollback qwen4-engine crucible isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-rust test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
 all: engine
 engine: build/engine/crucible
+CRUCIBLE_STATIC_CODECS ?= 0
+crucible: build/crucible
+build/crucible: FORCE
+	@mkdir -p $(@D)
+	CRUCIBLE_STATIC_CODECS=$(CRUCIBLE_STATIC_CODECS) cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible
+	cp "$${CARGO_TARGET_DIR:-rust/target}/release/crucible" $@
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
 benchmarks: $(filter build/bench/%,$(HIP_BINARIES) $(CPU_BINARIES))
 cpu-tests: $(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)
@@ -140,6 +146,14 @@ $(filter build/tests/%,$(CPU_BINARIES)): LDLIBS += $(ADDON_LIB)
 $(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: $(ADDON_LIB)
 $(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(ADDON_LDLIBS)
 endif
+# The engine C ABI (engine/ffi/crucible_c_api.h, Pillar 2) on the CPU fake backend: the C layer, the fake engine and
+# the serve-line relay, as plain objects for its unit tests. The Rust crate rust/crucible-ffi builds the same files itself.
+FFI_FAKE_OBJECTS := build/engine/ffi/crucible_c_api.o build/engine/ffi/fake_backend.o build/engine/ffi/serve_relay.o
+DEPFILES += $(FFI_FAKE_OBJECTS:.o=.d)
+build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: $(FFI_FAKE_OBJECTS)
+build/tests/crucible_c_api_test build/tests/crucible_serve_line_test: LDLIBS += $(FFI_FAKE_OBJECTS)
+# The serve-line test relays to tests/fake_batch_engine.py by its absolute path (the test can run from any folder).
+build/tests/crucible_serve_line_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
 # A host-linker option, not the archive path or a plain -l: hipcc compiles every input file after its -x hip as
 # device source, and it unbundles a -l archive for the device link (tools/devsplit.py does not run that step).
 CONSTRAINT_LDLIBS := -Wl,-L$(dir $(CONSTRAINT_LIB)),-lcrucible_constraint
@@ -278,22 +292,21 @@ release-engine: engine
 test: test-cpu
 
 # The edit loop: the C++ unit tests (incremental build, run in parallel) and the tests/ Python suite on 8 workers.
-# server/tests (make test-server) is the slow part; run it when server/ changes. make test-cpu runs everything.
+# Run `make test-rust` when rust/ changes; `make test-cpu` runs everything.
 TEST_JOBS ?= 8
-# The server tests that are cheap (under a second) and check a documented line: part of test-fast. The rest is make test-server.
-SERVER_FAST_TESTS = server/tests/test_docker_hosts.py
 # The public CI's shellcheck (ubuntu-24.04 apt 0.9.0) flags notes that newer versions do not. When the pinned release binary
 # is installed (koalaman v0.9.0 linux.x86_64, tarball sha256 700324c6...), tests/test_install_sh.py must run it, not skip.
 SHELLCHECK_CI ?= $(wildcard $(HOME)/.local/share/shellcheck-0.9.0/shellcheck)
-test-fast:
+test-fast: build/crucible
 	$(MAKE) -j$(TEST_JOBS) cpu-tests
 	tools/run_cpu_tests.sh $(TEST_JOBS) $(CPU_TESTS)
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) tests $(SERVER_FAST_TESTS)
+	CRUCIBLE_SHELLCHECK_CI="$(SHELLCHECK_CI)" CXX="$(CXX)" $(PYTHON) -m pytest -q -rs -p no:cacheprovider -n $(TEST_JOBS) tests
 
 
-test-server:
-	$(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) server/tests
+test-rust:
+	cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+	bash rust/test_sanitized.sh
 
 # The service tests need a systemd user manager (systemd-run --user), so a sandboxed build worker skips them: run this target on a
 # normal user session. tests/service holds the fault tests F1 to F12 (CRUCIBLE_SERVICE_TESTS=1 turns them on). The last line is the
@@ -303,11 +316,11 @@ test-service:
 	$(if $(wildcard tests/service),CRUCIBLE_SERVICE_TESTS=1 $(PYTHON) -m pytest -q -p no:cacheprovider tests/service)
 	$(PYTHON) tools/service_faulttest.py --fake
 
-test-cpu: cpu-tests
+test-cpu: cpu-tests build/crucible
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
 	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
-	$(PYTHON) -m pytest -q -n $(TEST_JOBS) server/tests
+	bash rust/test_sanitized.sh
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
 	# Own run: the ngram16 tools import their sibling modules (common, codec) by plain name.
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/ngram16
@@ -324,6 +337,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-server: server/tests on 8 workers' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

@@ -16,7 +16,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from server.template import ChatTemplate  # noqa: E402
+def _load_template(ckpt):
+    import jinja2
+    raw = ckpt / "chat_template.jinja"
+    if raw.is_file():
+        src = raw.read_text(encoding="utf-8")
+    else:
+        src = json.loads((ckpt / "tokenizer_config.json").read_text(encoding="utf-8"))["chat_template"]
+    env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+    tmpl = env.from_string(src)
+    class _Wrap:
+        def render(self, messages, enable_thinking=False, tools=()):
+            return tmpl.render(messages=messages, tools=list(tools or ()), add_generation_prompt=True, enable_thinking=enable_thinking)
+    return _Wrap()
+
+
+ChatTemplate = _load_template
 
 CODE_TASKS = [
     "a function that merges overlapping intervals", "a token bucket rate limiter class",

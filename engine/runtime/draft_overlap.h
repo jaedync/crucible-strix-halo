@@ -16,12 +16,12 @@ class AsyncHead {
   }
 
   ~AsyncHead() {
-    HIP_OK(hipStreamDestroy(stream_));
-    HIP_OK(hipEventDestroy(ready_));
-    for (const auto& [r, group] : groups_) HIP_OK(hipFree(group.d_jobs));
-    for (auto* p : {x_, stacks_, logits_, partial_}) HIP_OK(hipFree(p));
-    HIP_OK(hipFree(xh_));
-    HIP_OK(hipFree(ids_));
+    HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+    HIP_OK_CLEANUP(hipEventDestroy(ready_));
+    for (const auto& [r, group] : groups_) HIP_OK_CLEANUP(hipFree(group.d_jobs));
+    for (auto* p : {x_, stacks_, logits_, partial_}) HIP_OK_CLEANUP(hipFree(p));
+    HIP_OK_CLEANUP(hipFree(xh_));
+    HIP_OK_CLEANUP(hipFree(ids_));
   }
 
   void Begin(const Group& source, const float* x, const float* stacks, int R) {

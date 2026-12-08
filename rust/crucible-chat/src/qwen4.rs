@@ -1,0 +1,692 @@
+//! The Qwen4 chat encoder (server/qwen4_format.py Qwen4ChatEncoder, prepare_chat_inputs, template_effort): the
+//! conversation becomes an ordered list of segments; a data segment is client text (plain BPE), a control segment
+//! holds the protocol's control tokens. Inputs are [Value]s as json.loads made them, so every type rule of the
+//! Python original (what is skipped, what is an error) holds here too.
+use crate::pyjson;
+use crate::pystr;
+use crate::tokenizer::SegmentTokenizer;
+use crate::value::{Dict, Value};
+use crate::{Error, Result};
+use std::fmt::Write as _;
+
+pub const IM_START: &str = "<|im_start|>";
+pub const IM_END: &str = "<|im_end|>";
+pub const THINK_OPEN: &str = "<think>";
+pub const THINK_CLOSE: &str = "</think>";
+pub const TOOL_CALL_OPEN: &str = "<tool_call>";
+pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
+pub const IGNORE_INDEX: i64 = -100;
+pub const SUPPORTED_ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
+pub const SUPPORTED_REASONING_EFFORTS: [&str; 4] = ["xhigh", "high", "low", "off"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub text: String,
+    pub allow_special: bool,
+    pub trainable: bool,
+    pub tag: String,
+}
+
+/// The keyword arguments of Qwen4ChatEncoder.encode. Value::Null stands for Python None.
+#[derive(Clone, Debug)]
+pub struct EncodeOptions {
+    pub add_generation_prompt: bool,
+    pub enable_thinking: Value,
+    pub reasoning_effort: Value,
+    pub preserve_thinking: Value,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        EncodeOptions {
+            add_generation_prompt: false,
+            enable_thinking: Value::Null,
+            reasoning_effort: Value::Null,
+            preserve_thinking: Value::Bool(true),
+        }
+    }
+}
+
+fn type_err<T>(what: impl Into<String>) -> Result<T> {
+    Err(Error::Type(what.into()))
+}
+
+fn value_err<T>(what: impl Into<String>) -> Result<T> {
+    Err(Error::Value(what.into()))
+}
+
+/// Python str(value): the text of a scalar; containers as repr (only compared with each other, see
+/// _tool_call_id_index).
+pub fn py_str(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        _ => py_repr(v),
+    }
+}
+
+/// Python repr of a JSON-like value (str repr: single quotes unless the text holds one and no double quote).
+pub fn py_repr(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Int(i) => i.to_string(),
+        Value::Big(s) => s.clone(),
+        Value::Float(f) => pyjson::float_repr(*f),
+        Value::Str(s) => {
+            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+            let mut out = String::new();
+            out.push(quote);
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c == quote => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
+                        let _ = write!(out, "\\x{:02x}", c as u32);
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push(quote);
+            out
+        }
+        Value::List(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Dict(d) => format!(
+            "{{{}}}",
+            d.iter()
+                .map(|(k, v)| format!("{}: {}", py_repr(&Value::Str(k.clone())), py_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// template_effort: Crucible's thinking switch and the client's effort word to Qwen4's word.
+pub fn template_effort(thinking: &Value, word: &Value, level: &Value) -> &'static str {
+    if !thinking.truthy() {
+        return "off";
+    }
+    match word.as_str() {
+        Some("xhigh" | "max") => "xhigh",
+        Some("low" | "minimal") => "low",
+        _ if word.is_null() && level.as_str() == Some("low") => "low",
+        _ => "high",
+    }
+}
+
+/// prepare_chat_inputs: tool_choice's prompt instruction, and the tools that the prompt advertises.
+pub fn prepare_chat_inputs(messages: &[Value], tools: &Value, tool_choice: &Value) -> Result<(Vec<Value>, Value)> {
+    let mut prepared = messages.to_vec();
+    let instruction = if tool_choice.as_str() == Some("required") {
+        Some("Call one of the available tools. Do not give a text-only answer.".to_string())
+    } else if let Some(choice) = tool_choice.as_dict() {
+        let Some(function) = choice.get("function") else { return type_err("KeyError: 'function'") };
+        let Some(function) = function.as_dict() else { return type_err("tool_choice function is not a dict") };
+        let Some(name) = function.get("name") else { return type_err("KeyError: 'name'") };
+        let Some(name) = name.as_str() else { return type_err("can only concatenate str (not a name)") };
+        Some(format!("Call the function {name}. Do not call another function."))
+    } else {
+        None
+    };
+    if let Some(instruction) = instruction {
+        let first_is_system = match prepared.first() {
+            None => false,
+            Some(Value::Dict(m)) => match m.get("role") {
+                Some(role) => role.as_str() == Some("system"),
+                None => return type_err("KeyError: 'role'"),
+            },
+            Some(_) => return type_err("messages[0] is not a dict"),
+        };
+        if first_is_system {
+            let Value::Dict(first) = &prepared[0] else { unreachable!("checked above") };
+            let Some(content) = first.get("content") else { return type_err("KeyError: 'content'") };
+            let Some(content) = content.as_str() else {
+                return type_err("can only concatenate str (not the content) to str");
+            };
+            let mut merged = first.clone();
+            merged.insert("content".into(), Value::Str(format!("{content}\n\n{instruction}")));
+            prepared[0] = Value::Dict(merged);
+        } else {
+            let mut system = Dict::new();
+            system.insert("role".into(), Value::str("system"));
+            system.insert("content".into(), Value::Str(instruction));
+            prepared.insert(0, Value::Dict(system));
+        }
+    }
+    let available = if tool_choice.as_str() == Some("none") { Value::List(Vec::new()) } else { tools.clone() };
+    Ok((prepared, available))
+}
+
+pub struct Qwen4ChatEncoder {
+    pub strict_arguments: bool,
+    pub reorder_tool_results: bool,
+}
+
+impl Default for Qwen4ChatEncoder {
+    fn default() -> Self {
+        Qwen4ChatEncoder { strict_arguments: true, reorder_tool_results: true }
+    }
+}
+
+/// THINKING_MAPPING after the checks: None for a conflict.
+fn thinking_mapping(enable: Option<bool>, effort: Option<&str>) -> Option<&'static str> {
+    match (enable, effort) {
+        (None | Some(true), None) => Some("high"),
+        (None, Some("off")) | (Some(false), None | Some("off")) => Some("off"),
+        (None | Some(true), Some("low")) => Some("low"),
+        (None | Some(true), Some("high")) => Some("high"),
+        (None | Some(true), Some("xhigh")) => Some("xhigh"),
+        _ => None,
+    }
+}
+
+impl Qwen4ChatEncoder {
+    pub fn normalize_thinking_controls(enable_thinking: &Value, reasoning_effort: &Value) -> Result<&'static str> {
+        let enable = match enable_thinking {
+            Value::Null => None,
+            Value::Bool(b) => Some(*b),
+            other => {
+                return value_err(format!(
+                    "unsupported enable_thinking value: {}, expected True, False, or None",
+                    py_repr(other)
+                ))
+            }
+        };
+        let effort = match reasoning_effort {
+            Value::Null => None,
+            Value::Str(s) if s == "none" => Some("off"),
+            Value::Str(s) if SUPPORTED_REASONING_EFFORTS.contains(&s.as_str()) => Some(s.as_str()),
+            other => {
+                return value_err(format!(
+                    "unsupported reasoning_effort value: {}, expected one of ('xhigh', 'high', 'low', 'off')",
+                    py_repr(other)
+                ))
+            }
+        };
+        thinking_mapping(enable, effort).ok_or_else(|| {
+            Error::Value(format!(
+                "conflict thinking settings: enable_thinking={} reasoning_effort={}",
+                py_repr(enable_thinking),
+                // After the "none" to "off" mapping, as the original prints its local variable.
+                effort.map_or_else(|| "None".to_string(), |e| py_repr(&Value::str(e)))
+            ))
+        })
+    }
+
+    /// normalize_messages: roles, the reasoning alias, preserve_thinking and the tool result order.
+    pub fn normalize_messages(&self, messages: &[Value], preserve_thinking: &Value) -> Result<Vec<Dict>> {
+        let preserve = match preserve_thinking {
+            Value::Null => true,
+            Value::Bool(b) => *b,
+            other => {
+                return value_err(format!(
+                    "unsupported preserve_thinking value: {}, expected True, False, or None",
+                    py_repr(other)
+                ))
+            }
+        };
+        let mut msgs = Vec::with_capacity(messages.len());
+        for m in messages {
+            let Some(m) = m.as_dict() else { return type_err("a message is not a dict ('get')") };
+            let mut m = m.clone();
+            if m.get("role").and_then(Value::as_str) == Some("developer") {
+                m.insert("role".into(), Value::str("system"));
+            }
+            let role = m.get("role").and_then(Value::as_str);
+            if !role.is_some_and(|r| SUPPORTED_ROLES.contains(&r)) {
+                return value_err(format!(
+                    "unsupported message role: {}, expected ('system', 'user', 'assistant', 'tool')",
+                    py_repr(m.get("role").unwrap_or(&Value::Null))
+                ));
+            }
+            if !m.contains_key("reasoning_content") {
+                if let Some(reasoning) = m.shift_remove("reasoning") {
+                    m.insert("reasoning_content".into(), reasoning);
+                }
+            }
+            msgs.push(m);
+        }
+        if !preserve {
+            let last_user = msgs.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+            if let Some(last_user) = last_user {
+                for m in msgs.iter_mut().take(last_user) {
+                    if m.get("role").and_then(Value::as_str) == Some("assistant") {
+                        m.insert("reasoning_content".into(), Value::List(Vec::new()));
+                    }
+                }
+            }
+        }
+        if self.reorder_tool_results {
+            msgs = reorder_tool_results(msgs);
+        }
+        Ok(msgs)
+    }
+
+    /// encode: the ordered segments of a conversation.
+    pub fn encode(&self, messages: &[Value], tools: &Value, options: &EncodeOptions) -> Result<Vec<Segment>> {
+        let effort = Self::normalize_thinking_controls(&options.enable_thinking, &options.reasoning_effort)?;
+        let mut msgs = self.normalize_messages(messages, &options.preserve_thinking)?;
+        let mut segs = Vec::new();
+        let tools_norm = normalize_tools(tools)?;
+        let mut system = Dict::new();
+        system.insert("role".into(), Value::str("system"));
+        system.insert("content".into(), Value::Str(format!("Reasoning effort is set to {effort}.")));
+        msgs.insert(0, system);
+        // The effort line is always the first system message, so the tools block always goes into it.
+        let tools_target = if tools_norm.is_empty() { None } else { Some(0) };
+        for (i, m) in msgs.iter().enumerate() {
+            match m.get("role").and_then(Value::as_str) {
+                Some("system") => {
+                    let tools = if tools_target == Some(i) { Some(tools_norm.as_slice()) } else { None };
+                    self.render_system(&mut segs, m, tools)?;
+                }
+                Some("user") => render_turn(&mut segs, m, "user", &format!("{IM_END}\n"))?,
+                Some("assistant") => self.render_assistant(&mut segs, m, effort == "off")?,
+                Some("tool") => render_turn(&mut segs, m, "tool", &format!("\n{IM_END}\n"))?,
+                _ => return value_err("unsupported message role"),
+            }
+        }
+        if options.add_generation_prompt {
+            sp(&mut segs, &format!("{IM_START}assistant\n"), "gen", false);
+            sp(&mut segs, THINK_OPEN, "gen", false);
+            if effort == "off" {
+                sp(&mut segs, THINK_CLOSE, "gen", false);
+            }
+        }
+        Ok(segs)
+    }
+
+    pub fn render_string(&self, messages: &[Value], tools: &Value, options: &EncodeOptions) -> Result<String> {
+        Ok(self.encode(messages, tools, options)?.iter().map(|s| s.text.as_str()).collect())
+    }
+
+    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Value]>) -> Result<()> {
+        sp(segs, &format!("{IM_START}system\n"), "sys/role", false);
+        let mut content = Vec::new();
+        render_content(&mut content, m.get("content"), "sys/content", false)?;
+        let has_text = !content.is_empty();
+        segs.extend(content);
+        if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+            if has_text {
+                sp(segs, "\n\n", "sys/sep", false);
+            }
+            render_tools_block(segs, tools);
+        }
+        sp(segs, &format!("{IM_END}\n"), "sys/role", false);
+        Ok(())
+    }
+
+    fn render_assistant(&self, segs: &mut Vec<Segment>, m: &Dict, thinking_off: bool) -> Result<()> {
+        sp(segs, &format!("{IM_START}assistant\n"), "asst/role", false);
+        let mut block = Vec::new();
+        render_content(&mut block, m.get("content"), "asst/content", true)?;
+        for seg in block.iter_mut() {
+            if seg.text.is_empty() {
+                continue;
+            }
+            if seg.allow_special {
+                break;
+            }
+            seg.text = pystr::lstrip(&seg.text).to_string();
+            if !seg.text.is_empty() {
+                break;
+            }
+        }
+        for seg in block.iter_mut().rev() {
+            if seg.text.is_empty() {
+                continue;
+            }
+            if seg.allow_special {
+                break;
+            }
+            seg.text = pystr::rstrip(&seg.text).to_string();
+            if !seg.text.is_empty() {
+                break;
+            }
+        }
+        let reasoning = reasoning_to_text(m.get("reasoning_content"))?;
+        let reasoning = pystr::strip(&reasoning);
+        sp(segs, THINK_OPEN, "asst/think", false);
+        dt(segs, reasoning, "asst/think", true);
+        sp(segs, THINK_CLOSE, "asst/think", !(thinking_off && reasoning.is_empty()));
+        segs.extend(block);
+        match m.get("tool_calls") {
+            Some(Value::List(calls)) => {
+                for tc in calls {
+                    segs.extend(self.tool_call_segments(tc)?);
+                }
+            }
+            Some(v) if v.truthy() => return type_err("tool_calls must be a list of dicts"),
+            _ => {}
+        }
+        sp(segs, IM_END, "asst/role", true);
+        sp(segs, "\n", "asst/role", false);
+        Ok(())
+    }
+
+    fn tool_call_segments(&self, tc: &Value) -> Result<Vec<Segment>> {
+        let Some(tc) = tc.as_dict() else { return type_err("a tool call is not a dict") };
+        let (name, arguments) = match tc.get("function") {
+            Some(Value::Dict(f)) => (f.get("name"), f.get("arguments")),
+            _ => (tc.get("name"), tc.get("arguments")),
+        };
+        let name = match name {
+            None => "",
+            Some(Value::Str(s)) => s.as_str(),
+            Some(_) => return type_err("sequence item 1: expected str instance"),
+        };
+        let pairs = self.normalize_arguments(arguments.unwrap_or(&Value::Null))?;
+        let mut body = format!("<function={name}>\n");
+        for (k, v) in &pairs {
+            let _ = write!(body, "<parameter={k}>\n{}\n</parameter>\n", as_text(v));
+        }
+        body.push_str("</function>\n");
+        Ok(vec![
+            Segment {
+                text: format!("{TOOL_CALL_OPEN}\n"),
+                allow_special: true,
+                trainable: true,
+                tag: "tc/open".into(),
+            },
+            Segment { text: body, allow_special: false, trainable: true, tag: "tc/body".into() },
+            Segment { text: TOOL_CALL_CLOSE.into(), allow_special: true, trainable: true, tag: "tc/close".into() },
+        ])
+    }
+
+    fn normalize_arguments(&self, arguments: &Value) -> Result<Vec<(String, Value)>> {
+        let parsed;
+        let arguments = match arguments {
+            Value::Null => return Ok(Vec::new()),
+            Value::Str(s) => {
+                let s = pystr::strip(s);
+                if s.is_empty() {
+                    return Ok(Vec::new());
+                }
+                match pyjson::loads(s) {
+                    Ok(v) => {
+                        parsed = v;
+                        &parsed
+                    }
+                    Err(_) if self.strict_arguments => {
+                        return value_err(format!("tool arguments not valid JSON: {}", py_repr(arguments)))
+                    }
+                    Err(_) => return Ok(vec![(String::new(), arguments.clone())]),
+                }
+            }
+            other => other,
+        };
+        match arguments {
+            Value::Dict(d) => Ok(d.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+            Value::List(items) => {
+                let mut pairs = Vec::new();
+                for item in items {
+                    match item {
+                        Value::Dict(d) => pairs.extend(d.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                        _ if self.strict_arguments => {
+                            return value_err(format!("list argument element must be dict, got {}", py_repr(item)))
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(pairs)
+            }
+            _ if self.strict_arguments => {
+                value_err(format!("unsupported arguments type: <class '{}'>", arguments.type_name()))
+            }
+            other => Ok(vec![(String::new(), other.clone())]),
+        }
+    }
+
+    pub fn to_tokens(&self, tok: &SegmentTokenizer, segments: &[Segment]) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        for s in segments {
+            ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
+        }
+        Ok(ids)
+    }
+
+    pub fn to_tokens_and_labels(&self, tok: &SegmentTokenizer, segments: &[Segment]) -> Result<(Vec<u32>, Vec<i64>)> {
+        let mut ids = Vec::new();
+        let mut labels = Vec::new();
+        for s in segments {
+            let t = tok.tokenize_segment(&s.text, s.allow_special)?;
+            if s.trainable {
+                labels.extend(t.iter().map(|&x| i64::from(x)));
+            } else {
+                labels.extend(std::iter::repeat_n(IGNORE_INDEX, t.len()));
+            }
+            ids.extend(t);
+        }
+        Ok((ids, labels))
+    }
+}
+
+fn sp(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
+    if !text.is_empty() {
+        segs.push(Segment { text: text.into(), allow_special: true, trainable, tag: tag.into() });
+    }
+}
+
+fn dt(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
+    if !text.is_empty() {
+        segs.push(Segment { text: text.into(), allow_special: false, trainable, tag: tag.into() });
+    }
+}
+
+/// _as_text: a str as it is, anything else as json.dumps(ensure_ascii=False).
+pub fn as_text(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        other => pyjson::dumps(other),
+    }
+}
+
+fn render_turn(segs: &mut Vec<Segment>, m: &Dict, role: &str, end: &str) -> Result<()> {
+    sp(segs, &format!("{IM_START}{role}\n"), &format!("{role}/role"), false);
+    render_content(segs, m.get("content"), &format!("{role}/content"), false)?;
+    sp(segs, end, &format!("{role}/role"), false);
+    Ok(())
+}
+
+/// _render_content. A part's "text" that is not a str: a falsy value is skipped (the empty check), any other one
+/// fails later in Python (the join), so it is an error here.
+fn render_content(segs: &mut Vec<Segment>, content: Option<&Value>, tag: &str, trainable: bool) -> Result<()> {
+    match content {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Str(s)) => {
+            dt(segs, s, tag, trainable);
+            Ok(())
+        }
+        Some(Value::List(parts)) => {
+            for part in parts {
+                if let Value::Str(s) = part {
+                    dt(segs, s, tag, trainable);
+                    continue;
+                }
+                let Some(part) = part.as_dict() else { return type_err("a content part has no attribute 'get'") };
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => match part.get("text") {
+                        None => {}
+                        Some(Value::Str(s)) => dt(segs, s, tag, trainable),
+                        Some(v) if !v.truthy() => {}
+                        Some(_) => return type_err("a text part's text is not a str"),
+                    },
+                    Some("image" | "image_url") => {
+                        sp(segs, "<|vision_start|><|image_pad|><|vision_end|>", &format!("{tag}/image"), false)
+                    }
+                    Some("video" | "video_url") => {
+                        sp(segs, "<|vision_start|><|video_pad|><|vision_end|>", &format!("{tag}/video"), false)
+                    }
+                    Some("audio" | "audio_url") => {
+                        sp(segs, "<|audio_start|><|audio_pad|><|audio_end|>", &format!("{tag}/audio"), false)
+                    }
+                    _ => {
+                        return value_err(format!(
+                            "unsupported content part type: {}",
+                            py_repr(part.get("type").unwrap_or(&Value::Null))
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(other) => {
+            dt(segs, &as_text(other), tag, trainable);
+            Ok(())
+        }
+    }
+}
+
+/// _reasoning_to_text.
+fn reasoning_to_text(reasoning: Option<&Value>) -> Result<String> {
+    match reasoning {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::Str(s)) => Ok(s.clone()),
+        Some(Value::List(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    Value::Str(s) => out.push_str(s),
+                    Value::Dict(d)
+                        if matches!(d.get("type"), None | Some(Value::Null))
+                            || d.get("type").and_then(Value::as_str) == Some("text") =>
+                    {
+                        match d.get("text") {
+                            None => {}
+                            Some(Value::Str(s)) => out.push_str(s),
+                            Some(_) => return type_err("sequence item: expected str instance"),
+                        }
+                    }
+                    other => out.push_str(&as_text(other)),
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Ok(as_text(other)),
+    }
+}
+
+/// _normalize_tools.
+fn normalize_tools(tools: &Value) -> Result<Vec<Value>> {
+    if !tools.truthy() {
+        return Ok(Vec::new());
+    }
+    let Value::List(items) = tools else {
+        return match tools {
+            Value::Dict(_) | Value::Str(_) => value_err("unsupported tool spec"),
+            _ => type_err("tools is not iterable"),
+        };
+    };
+    let mut out = Vec::new();
+    for t in items {
+        let Some(d) = t.as_dict() else { return value_err(format!("unsupported tool spec: {}", py_repr(t))) };
+        if d.get("type").and_then(Value::as_str) == Some("function") && d.contains_key("function") {
+            out.push(t.clone());
+        } else {
+            let function = d.get("function").cloned().unwrap_or_else(|| t.clone());
+            let mut wrapped = Dict::new();
+            wrapped.insert("type".into(), Value::str("function"));
+            wrapped.insert("function".into(), function);
+            out.push(Value::Dict(wrapped));
+        }
+    }
+    Ok(out)
+}
+
+fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Value]) {
+    sp(
+        segs,
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
+         signatures within <tools></tools> XML tags:\n<tools>\n",
+        "tools/prose",
+        false,
+    );
+    for t in tools {
+        dt(segs, &pyjson::dumps(t), "tools/schema", false);
+        sp(segs, "\n", "tools/sep", false);
+    }
+    sp(segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", "tools/prose2", false);
+    sp(segs, &format!("{TOOL_CALL_OPEN}\n"), "tools/ex", false);
+    dt(
+        segs,
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+        "tools/ex",
+        false,
+    );
+    sp(segs, TOOL_CALL_CLOSE, "tools/ex", false);
+}
+
+/// _tool_call_id_index: str(id) to (1-based position, name); the first call with an id wins.
+fn tool_call_id_index(tool_calls: Option<&Value>) -> indexmap::IndexMap<String, (usize, Value)> {
+    let mut index = indexmap::IndexMap::new();
+    let Some(Value::List(calls)) = tool_calls else { return index };
+    for (position, call) in calls.iter().enumerate() {
+        let Some(call) = call.as_dict() else { continue };
+        let Some(id) = call.get("id").filter(|v| !v.is_null()) else { continue };
+        let key = py_str(id);
+        if index.contains_key(&key) {
+            continue;
+        }
+        let name = match call.get("function") {
+            Some(Value::Dict(f)) => f.get("name").cloned().unwrap_or(Value::Null),
+            _ => call.get("name").cloned().unwrap_or(Value::Null),
+        };
+        index.insert(key, (position + 1, name));
+    }
+    index
+}
+
+/// _reorder_tool_results: a run of tool messages goes in the order of the calls they answer, when every message
+/// of the run names a call of the assistant message before it.
+fn reorder_tool_results(messages: Vec<Dict>) -> Vec<Dict> {
+    let role = |m: &Dict| m.get("role").and_then(Value::as_str).map(str::to_string);
+    let mut out = Vec::with_capacity(messages.len());
+    let mut id_index = indexmap::IndexMap::new();
+    let mut i = 0;
+    let n = messages.len();
+    while i < n {
+        let m = &messages[i];
+        match role(m).as_deref() {
+            Some("assistant") => {
+                id_index = tool_call_id_index(m.get("tool_calls"));
+                out.push(m.clone());
+                i += 1;
+                continue;
+            }
+            Some("tool") => {}
+            _ => {
+                out.push(m.clone());
+                i += 1;
+                continue;
+            }
+        }
+        let mut run: Vec<(Option<usize>, usize, Dict)> = Vec::new();
+        let mut unresolved = false;
+        let mut off = 0;
+        while i < n && role(&messages[i]).as_deref() == Some("tool") {
+            let tm = &messages[i];
+            let cid = tm.get("tool_call_id").or_else(|| tm.get("id")).filter(|v| !v.is_null());
+            let matched = cid.and_then(|c| id_index.get(&py_str(c)));
+            match matched {
+                None => {
+                    unresolved = true;
+                    run.push((None, off, tm.clone()));
+                }
+                Some((pos, _)) => run.push((Some(*pos), off, tm.clone())),
+            }
+            off += 1;
+            i += 1;
+        }
+        if !unresolved {
+            run.sort_by_key(|(pos, off, _)| (*pos, *off));
+        }
+        out.extend(run.into_iter().map(|(_, _, m)| m));
+    }
+    out
+}

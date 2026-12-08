@@ -60,7 +60,7 @@ Read more: [setup guide](docs/QUICKSTART.md) · [service](docs/QUICKSTART.md#run
 ## What you need
 
 - **Machine:** Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB memory (96 GB for 3.05 or Qwen4).
-- **System:** Linux, Python 3.12+, tested on Arch Linux.
+- **System:** Linux x86_64, zero Python to serve.
 - **ROCm:** built with ROCm 7.2.4; runs on ROCm 10.1 (recommended) and 7.2.4.
 - **GPU memory:** two kernel parameters expose system memory to the GPU. Setup asks `yes` first.
 - **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
@@ -133,7 +133,7 @@ The 4-session row uses warm prompts and the all-4 window. 4 sessions, one new 32
 
 ## Read more
 
-- [Qwen4-35B-A3B](docs/QWEN4.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [server guide](server/README.md) and [all documents](docs/README.md).
+- [Qwen4-35B-A3B](docs/QWEN4.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [server guide](docs/SERVER.md) and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): the changes and the known limits of each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` with no key
   and no TLS. A key is required for a public address, except in the Docker image.

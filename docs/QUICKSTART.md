@@ -40,8 +40,7 @@ What the one command checks for steps 1 and 2:
 
 - The installer checks the tools (`git`, `curl`, `python3`, `gzip`, `sha256sum`) and the libraries of the engine.
   It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
-- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, Python 3.12 or
-  newer, the ROCm version (10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
+- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
   render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
   (`mem_info_gtt_total` is 130 GB or more, the check of step 2). They also cover free GPU memory, disk space, the state
   folder and the port.
@@ -224,14 +223,15 @@ and `. .venv/bin/activate` again.
 **Check:**
 
 ```sh
-python -m server --version    # expect: crucible 0.42.13 or newer
 hf version
 ```
 
-## Step 4: build the engine
+## Step 4: build the engine and unified binary
+
+Building from source requires Rust (`cargo` 1.88 or newer) and the C++20/ROCm toolchain.
 
 ```sh
-make
+make && make crucible
 ```
 
 The build uses one compile job and takes about 16 minutes with the ROCm 7.2.4 compiler. More jobs (`make -j2`) need more
@@ -240,13 +240,13 @@ memory; see [BUILD](BUILD.md).
 With a ROCm 10 compiler, `make` builds with plain `hipcc`. With ROCm 10.1 that engine is about 1.5% slower at a 32K
 prefill than a build with the ROCm 7.2.4 compiler. `ALLOW_ROCM10=1` is still accepted and has no effect.
 
-Fallback: if `make` stops with `argument facts drift` (another ROCm build), run `make SPLIT=0`. It builds with plain
+Fallback: if `make` stops with `argument facts drift` (another ROCm build), run `make SPLIT=0 && make crucible`. It builds with plain
 `hipcc`, which takes longer. Please report the drift as an issue.
 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && echo ok   # expect: ok
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.42.13 or newer
 ```
 
 ## Step 5: download the 4.05 pack
@@ -285,7 +285,7 @@ du -sh --apparent-size "$CKPT"    # expect: 100G
 mkdir -p ~/.cache/crucible/states
 CRUCIBLE_PLE_HOST=1 CRUCIBLE_COMPACT_STATE=1 CRUCIBLE_PLE_FETCH=1 \
 CRUCIBLE_DRAFT_HEAD=q2 CRUCIBLE_DRAFT_CHAIN=hc8,lead CRUCIBLE_PF_LAUNCH_ROWS=16384+128 \
-nohup python -m server "$CKPT" --engine build/engine/crucible \
+nohup build/crucible serve "$CKPT" --engine build/engine/crucible \
   --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 \
   --state-dir ~/.cache/crucible/states --state-disk-gib 200 \
@@ -295,7 +295,7 @@ nohup python -m server "$CKPT" --engine build/engine/crucible \
 
 The server is ready when `server.log` shows `Crucible is ready at http://127.0.0.1:8790`. The first start loads the
 weights and can take a few minutes. To stop the server, run `kill %1` in the same terminal. From another terminal, find its process ID with
-`pgrep -af 'python -m server'` and stop it with `kill`.
+`pgrep -af 'crucible serve'` and stop it with `kill`.
 
 What each part does:
 
@@ -306,7 +306,7 @@ What each part does:
 | `CRUCIBLE_DRAFT_HEAD=q2` `CRUCIBLE_DRAFT_CHAIN=hc8,lead` | Faster drafts. They change the drafts only; the verify pass checks every draft. |
 | `CRUCIBLE_PF_LAUNCH_ROWS=16384+128` | Prefill launches of 16,384 rows. This is the engine default; it is named here to match the speed table. |
 | `--streams 4 --ctx 262144` | 4 sessions at the same time, each up to 262,144 tokens. |
-| `--conversation-cache-mib 9700` | Memory for the states of earlier turns, so a later turn pays only for its new tokens. Without it (the default of `python -m server` is 0) every turn prefills the whole conversation again. |
+| `--conversation-cache-mib 9700` | Memory for the states of earlier turns, so a later turn pays only for its new tokens. With `--conversation-cache-mib 0`, every turn prefills the whole conversation again. |
 | `--state-dir ... --state-disk-gib 200` | States that leave the memory cache go to the SSD (at most 200 GiB), also at a stop. The folder can be on any disk and holds only the states (rules: docs/CONVERSATION_CACHE.md, "Where the state folder can be"). A guard limits the writes to 300 GiB per day. |
 | `--vision` | Accepts images in requests. |
 | `--clamp-max-tokens` | Lowers `max_tokens` to the room that is left instead of refusing the request. |

@@ -1,0 +1,619 @@
+//! Native Hugging Face Hub repo resolution and download (`<org>/<repo>[@<rev>]`) in pure Rust (`ureq` + `rustls`),
+//! reusing the standard `~/.cache/huggingface/hub` layout (`models--<org>--<repo>/blobs/` + `snapshots/<commit>/` +
+//! `refs/<rev>`) without Python `huggingface_hub`.
+use super::http_fetch::{
+    self, build_agent, build_metadata_agent, get_bytes, hex_digest, percent_encode_segment, stream_resumable,
+    url_matches_hf_host, ResumeStatus,
+};
+use crucible_chat::pyjson;
+use crucible_chat::Value;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+const MAX_API_BYTES: u64 = 16 << 20;
+const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
+const HASH_CHUNK_BYTES: usize = 1 << 20;
+
+/// Parsed Hugging Face model repository specification (`<org>/<repo>[@<rev>]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoSpec {
+    pub org: String,
+    pub repo: String,
+    pub revision: String,
+}
+
+impl RepoSpec {
+    pub fn repo_id(&self) -> String {
+        format!("{}/{}", self.org, self.repo)
+    }
+    pub fn cache_folder_name(&self) -> String {
+        format!("models--{}--{}", self.org, self.repo)
+    }
+}
+
+/// Options for resolving or downloading a Hugging Face model repository.
+#[derive(Clone, Debug)]
+pub struct HfOptions {
+    pub endpoint: String,
+    pub cache_dir: PathBuf,
+    pub offline: bool,
+    pub allow_insecure_local: bool,
+    pub token: Option<String>,
+}
+
+impl Default for HfOptions {
+    fn default() -> Self {
+        Self {
+            endpoint: std::env::var("HF_ENDPOINT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.into()),
+            cache_dir: default_hub_cache(),
+            offline: false,
+            allow_insecure_local: false,
+            token: std::env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+/// Resolve the standard Hugging Face Hub cache directory (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
+/// `$HOME/.cache/huggingface/hub`).
+pub fn default_hub_cache() -> PathBuf {
+    if let Ok(v) = std::env::var("HF_HUB_CACHE") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(v) = std::env::var("HF_HOME") {
+        if !v.is_empty() {
+            return PathBuf::from(v).join("hub");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".cache/huggingface/hub")
+}
+
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_revision(s: &str) -> bool {
+    !s.is_empty() && s.split('/').all(valid_segment)
+}
+
+fn is_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse `<org>/<repo>` or `<org>/<repo>@<rev>` when `raw` is not an existing local path and not explicitly path-like
+/// (`/`, `./`, `../`, `~`).
+pub fn parse_repo_spec(raw: &str) -> Option<RepoSpec> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with('~')
+        || Path::new(raw).exists()
+    {
+        return None;
+    }
+    let (repo_part, rev) = match raw.split_once('@') {
+        Some((left, right)) => (left, right),
+        None => (raw, "main"),
+    };
+    let mut parts = repo_part.split('/');
+    let org = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !valid_segment(org) || !valid_segment(repo) || !valid_revision(rev) {
+        return None;
+    }
+    Some(RepoSpec { org: org.to_string(), repo: repo.to_string(), revision: rev.to_string() })
+}
+
+/// True when `snapshot_dir` has `config.json` (or `config.k8.json`) and every shard named in
+/// `model.safetensors.index.json` (if an index file exists).
+pub fn snapshot_complete(snapshot_dir: &Path) -> bool {
+    if !snapshot_dir.is_dir() {
+        return false;
+    }
+    if !snapshot_dir.join("config.json").is_file() && !snapshot_dir.join("config.k8.json").is_file() {
+        return false;
+    }
+    let index = snapshot_dir.join("model.safetensors.index.json");
+    if index.is_file() {
+        let Ok(text) = fs::read_to_string(&index) else { return false };
+        let Ok(doc) = pyjson::loads(&text) else { return false };
+        let Some(Value::Dict(wm)) = doc.get("weight_map") else { return false };
+        for shard in wm.values() {
+            let Some(name) = shard.as_str() else { return false };
+            if safe_rel_path(name).is_err() || !snapshot_dir.join(name).is_file() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Look up an already-cached complete snapshot for `spec` inside `cache_dir`.
+pub fn cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
+    let model_dir = cache_dir.join(spec.cache_folder_name());
+    let commit = if is_commit_sha(&spec.revision) {
+        spec.revision.clone()
+    } else {
+        let ref_path = model_dir.join("refs").join(&spec.revision);
+        fs::read_to_string(ref_path).ok()?.trim().to_string()
+    };
+    if !valid_segment(&commit) {
+        return None;
+    }
+    let snap = model_dir.join("snapshots").join(commit);
+    snapshot_complete(&snap).then_some(snap)
+}
+
+#[derive(Debug)]
+struct RemoteFile {
+    path: String,
+    size: u64,
+    oid: String,
+    lfs_sha256: Option<String>,
+}
+
+fn safe_rel_path(p: &str) -> Result<(), String> {
+    if p.is_empty() || p.starts_with('/') || p.contains('\\') || p.contains('\0') {
+        return Err(format!("unsafe file path: {p:?}"));
+    }
+    for comp in p.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(format!("unsafe path component: {p:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn encode_rel_path(p: &str) -> String {
+    p.split('/').map(percent_encode_segment).collect::<Vec<_>>().join("/")
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {} failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex_digest(&h.finalize()))
+}
+
+fn parse_tree(bytes: &[u8]) -> Result<Vec<RemoteFile>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("HF tree response is not UTF-8: {e}"))?;
+    let val = pyjson::loads(text).map_err(|e| format!("invalid HF tree JSON: {e}"))?;
+    let Value::List(items) = val else { return Err("HF tree response was not a JSON array".into()) };
+    let mut files = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("file") {
+            continue;
+        }
+        let path = item.get("path").and_then(Value::as_str).ok_or("HF tree item missing path")?.to_string();
+        safe_rel_path(&path)?;
+        let size = item
+            .get("size")
+            .and_then(|v| match v {
+                Value::Int(i) if *i >= 0 => Some(*i as u64),
+                _ => None,
+            })
+            .ok_or_else(|| format!("HF tree item {path} missing valid size"))?;
+        if size > MAX_SINGLE_FILE_BYTES {
+            return Err(format!("HF tree item {path} size {size} exceeds limit {MAX_SINGLE_FILE_BYTES}"));
+        }
+        let lfs_sha256 = item
+            .get("lfs")
+            .and_then(|l| l.get("oid"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string);
+        let oid = lfs_sha256
+            .clone()
+            .or_else(|| item.get("oid").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| hex_digest(&Sha256::digest(path.as_bytes())));
+        if !valid_segment(&oid) {
+            return Err(format!("unsafe blob oid {oid:?} for {path}"));
+        }
+        files.push(RemoteFile { path, size, oid, lfs_sha256 });
+    }
+    Ok(files)
+}
+
+fn resolve_commit_sha(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    spec: &RepoSpec,
+    token: Option<&str>,
+    opts: &HfOptions,
+) -> Result<String, String> {
+    if is_commit_sha(&spec.revision) {
+        return Ok(spec.revision.clone());
+    }
+    let rev_enc = percent_encode_segment(&spec.revision);
+    let url = format!("{endpoint}/api/models/{}/revision/{rev_enc}", spec.repo_id());
+    let raw = get_bytes(agent, &url, MAX_API_BYTES, None, token, opts.allow_insecure_local)?;
+    let text = std::str::from_utf8(&raw).map_err(|e| format!("HF revision JSON not UTF-8: {e}"))?;
+    let doc = pyjson::loads(text).map_err(|e| format!("invalid HF revision JSON: {e}"))?;
+    let sha = doc.get("sha").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !is_commit_sha(&sha) {
+        return Err(format!("HF revision API returned invalid commit sha {sha:?}"));
+    }
+    Ok(sha)
+}
+
+struct PullCtx<'a> {
+    agent: &'a ureq::Agent,
+    endpoint: &'a str,
+    spec: &'a RepoSpec,
+    commit: &'a str,
+    blobs_dir: &'a Path,
+    token: Option<&'a str>,
+    allow_insecure_local: bool,
+}
+
+fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile) -> Result<(), String> {
+    let blob_path = ctx.blobs_dir.join(&file.oid);
+    if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
+        if let Some(want) = &file.lfs_sha256 {
+            if sha256_file(&blob_path)? == *want {
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    let url = format!("{}/{}/resolve/{}/{}", ctx.endpoint, ctx.spec.repo_id(), ctx.commit, encode_rel_path(&file.path));
+    // Deterministic `<oid>.incomplete` path so interrupted pulls resume cleanly across runs.
+    let tmp = ctx.blobs_dir.join(format!("{}.incomplete", file.oid));
+    let mut existing_len = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if existing_len > file.size {
+        let _ = fs::remove_file(&tmp);
+        existing_len = 0;
+    }
+
+    if file.size == 0 {
+        File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
+    } else if existing_len < file.size {
+        stream_resumable(
+            ctx.agent,
+            &url,
+            file.size,
+            existing_len,
+            ctx.token,
+            ctx.allow_insecure_local,
+            |status| match status {
+                ResumeStatus::Partial206 => OpenOptions::new()
+                    .append(true)
+                    .open(&tmp)
+                    .map_err(|e| format!("open {} for resume failed: {e}", tmp.display())),
+                ResumeStatus::Full200 => {
+                    File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))
+                }
+            },
+        )?;
+    }
+
+    let got_size = fs::metadata(&tmp).map_err(|e| format!("stat {} failed: {e}", tmp.display()))?.len();
+    if got_size > file.size {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: size overflow (got {got_size}, expected {})", file.path, file.size));
+    }
+    if got_size < file.size {
+        // Keep `<oid>.incomplete` on disk so a retry resumes from `got_size`.
+        return Err(format!("{}: incomplete download ({got_size} of {} bytes); re-run to resume", file.path, file.size));
+    }
+    if let Some(want) = &file.lfs_sha256 {
+        let got = sha256_file(&tmp)?;
+        if got != *want {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: SHA-256 mismatch (expected {want}, got {got})", file.path));
+        }
+    }
+    fs::rename(&tmp, &blob_path).map_err(|e| format!("rename {} failed: {e}", blob_path.display()))?;
+    Ok(())
+}
+
+fn link_snapshot_file(blob_path: &Path, snap_file: &Path, rel_path: &str) -> Result<(), String> {
+    if let Some(parent) = snap_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+    }
+    if snap_file.exists() || snap_file.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(snap_file);
+    }
+    let depth = rel_path.matches('/').count() + 2;
+    let mut target = PathBuf::new();
+    for _ in 0..depth {
+        target.push("..");
+    }
+    target.push("blobs");
+    target.push(blob_path.file_name().ok_or("blob missing filename")?);
+    std::os::unix::fs::symlink(&target, snap_file)
+        .map_err(|e| format!("symlink {} -> {} failed: {e}", snap_file.display(), target.display()))
+}
+
+/// Resolve `spec` from the local Hugging Face cache or download it into `opts.cache_dir` (standard HF hub layout).
+pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
+    if let Some(existing) = cached_snapshot(spec, &opts.cache_dir) {
+        log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
+        return Ok(existing);
+    }
+    if opts.offline {
+        return Err(format!(
+            "model {}@{} is not in the local Hugging Face cache ({}) and --offline is set.",
+            spec.repo_id(),
+            spec.revision,
+            opts.cache_dir.display()
+        ));
+    }
+    let endpoint = opts.endpoint.trim_end_matches('/');
+    http_fetch::validate_url(endpoint, opts.allow_insecure_local)?;
+    let meta_agent = build_metadata_agent(opts.allow_insecure_local);
+    let dl_agent = build_agent(opts.allow_insecure_local);
+    let token = if url_matches_hf_host(endpoint, Some(endpoint)) { opts.token.as_deref() } else { None };
+
+    let commit = resolve_commit_sha(&meta_agent, endpoint, spec, token, opts)?;
+    let tree_url = format!("{endpoint}/api/models/{}/tree/{commit}?recursive=1", spec.repo_id());
+    let tree_bytes = get_bytes(&meta_agent, &tree_url, MAX_API_BYTES, None, token, opts.allow_insecure_local)?;
+    let files = parse_tree(&tree_bytes)?;
+    if files.is_empty() {
+        return Err(format!("HF repository {}@{} has no downloadable files", spec.repo_id(), spec.revision));
+    }
+    let total_bytes: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+    log(&format!(
+        "crucible: pulling {}@{} ({} files, {:.2} GB) -> {}",
+        spec.repo_id(),
+        &commit[..12],
+        files.len(),
+        total_bytes as f64 / 1e9,
+        opts.cache_dir.display()
+    ));
+
+    let model_dir = opts.cache_dir.join(spec.cache_folder_name());
+    let blobs_dir = model_dir.join("blobs");
+    let snaps_dir = model_dir.join("snapshots");
+    let snap_dir = snaps_dir.join(&commit);
+    let refs_dir = model_dir.join("refs");
+    fs::create_dir_all(&blobs_dir).map_err(|e| format!("mkdir {} failed: {e}", blobs_dir.display()))?;
+    fs::create_dir_all(&snaps_dir).map_err(|e| format!("mkdir {} failed: {e}", snaps_dir.display()))?;
+    fs::create_dir_all(&refs_dir).map_err(|e| format!("mkdir {} failed: {e}", refs_dir.display()))?;
+
+    // Download and verify ALL blobs before exposing snapshots/<commit> (prevents partial commit-SHA snapshots).
+    let ctx = PullCtx {
+        agent: &dl_agent,
+        endpoint,
+        spec,
+        commit: &commit,
+        blobs_dir: &blobs_dir,
+        token,
+        allow_insecure_local: opts.allow_insecure_local,
+    };
+    for (idx, file) in files.iter().enumerate() {
+        download_blob(&ctx, file)?;
+        log(&format!("  [{}/{}] {} ({} bytes)", idx + 1, files.len(), file.path, file.size));
+    }
+
+    let snap_stage = snaps_dir.join(format!(".{commit}.tmp.{}", std::process::id()));
+    let snap_old = snaps_dir.join(format!(".{commit}.old.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&snap_stage);
+    fs::create_dir_all(&snap_stage).map_err(|e| format!("mkdir {} failed: {e}", snap_stage.display()))?;
+    let stage_res = (|| -> Result<(), String> {
+        for file in &files {
+            let blob_path = blobs_dir.join(&file.oid);
+            link_snapshot_file(&blob_path, &snap_stage.join(&file.path), &file.path)?;
+        }
+        let _ = fs::remove_dir_all(&snap_old);
+        if snap_dir.exists() || snap_dir.symlink_metadata().is_ok() {
+            fs::rename(&snap_dir, &snap_old).map_err(|e| format!("backup {} failed: {e}", snap_dir.display()))?;
+        }
+        if let Err(e) = fs::rename(&snap_stage, &snap_dir) {
+            if snap_old.exists() {
+                let _ = fs::rename(&snap_old, &snap_dir);
+            }
+            return Err(format!("activate {} failed: {e}", snap_dir.display()));
+        }
+        let _ = fs::remove_dir_all(&snap_old);
+        Ok(())
+    })();
+    if stage_res.is_err() {
+        let _ = fs::remove_dir_all(&snap_stage);
+    }
+    stage_res?;
+
+    if !is_commit_sha(&spec.revision) {
+        let ref_file = refs_dir.join(&spec.revision);
+        if let Some(parent) = ref_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+        }
+        fs::write(&ref_file, &commit).map_err(|e| format!("write {} failed: {e}", ref_file.display()))?;
+    }
+    Ok(snap_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    #[test]
+    fn parse_repo_spec_distinguishes_hf_ids_from_local_paths() {
+        assert_eq!(
+            parse_repo_spec("Qwen/Qwen4-35B-A3B-FP8"),
+            Some(RepoSpec { org: "Qwen".into(), repo: "Qwen4-35B-A3B-FP8".into(), revision: "main".into() })
+        );
+        assert_eq!(
+            parse_repo_spec("turboderp/Qwen3.8-Flash-Next-exl3@3.05bpw_h5_ng5"),
+            Some(RepoSpec {
+                org: "turboderp".into(),
+                repo: "Qwen3.8-Flash-Next-exl3".into(),
+                revision: "3.05bpw_h5_ng5".into()
+            })
+        );
+        assert!(parse_repo_spec("org/repo@refs/pr/1").is_some());
+        assert_eq!(parse_repo_spec("org/repo@."), None);
+        assert_eq!(parse_repo_spec("org/repo@a//b"), None);
+        assert_eq!(parse_repo_spec("/tmp/local-model"), None);
+        assert_eq!(parse_repo_spec("./local/model"), None);
+        assert_eq!(parse_repo_spec("../local/model"), None);
+        assert_eq!(parse_repo_spec("~/models/q4"), None);
+        assert_eq!(parse_repo_spec("only-one-part"), None);
+        assert_eq!(parse_repo_spec("a/b/c"), None);
+    }
+
+    fn spawn_mock_hf(
+        routes: HashMap<String, Vec<u8>>,
+        max_reqs: usize,
+        honors_range: bool,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_reqs {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut range: Option<(usize, usize)> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        if let Some((a, b)) = v.trim().split_once('-') {
+                            if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                                range = Some((s, e));
+                            }
+                        }
+                    }
+                }
+                if let Some(body) = routes.get(&path) {
+                    if let (true, Some((s, e))) = (honors_range, range) {
+                        let end = e.min(body.len() - 1);
+                        let slice = &body[s..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[test]
+    fn resolve_or_pull_downloads_resumes_verifies_lfs_and_reuses_cache_offline() {
+        let dir = std::env::temp_dir().join(format!("crucible-hf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let commit = "a".repeat(40);
+        let cfg = br#"{"model_type":"qwen4_moe","hidden_size":2048}"#.to_vec();
+        let weight = b"FAKE_SAFETENSORS_BYTES_RESUMED_END".to_vec();
+        let weight_sha = hex_digest(&Sha256::digest(&weight));
+        let index = br#"{"weight_map":{"w":"model.safetensors"}}"#.to_vec();
+
+        let tree_json = format!(
+            r#"[
+              {{"type":"file","path":"config.json","size":{},"oid":"cfgblob"}},
+              {{"type":"file","path":".gitkeep","size":0,"oid":"emptyblob"}},
+              {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"idxblob"}},
+              {{"type":"file","path":"model.safetensors","size":{},"oid":"gitoid","lfs":{{"oid":"{weight_sha}","size":{}}}}}
+            ]"#,
+            cfg.len(),
+            index.len(),
+            weight.len(),
+            weight.len()
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert("/api/models/org/demo/revision/refs%2Fpr%2F1".into(), format!(r#"{{"sha":"{commit}"}}"#).into_bytes());
+        routes.insert(format!("/api/models/org/demo/tree/{commit}?recursive=1"), tree_json.into_bytes());
+        routes.insert(format!("/org/demo/resolve/{commit}/config.json"), cfg.clone());
+        routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors.index.json"), index.clone());
+        routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors"), weight.clone());
+
+        let spec = parse_repo_spec("org/demo@refs/pr/1").unwrap();
+
+        // Pre-seed a partial `<oid>.incomplete` to verify cross-run HTTP 206 resume with Content-Range verification.
+        let blobs_dir = dir.join(spec.cache_folder_name()).join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::write(blobs_dir.join(format!("{weight_sha}.incomplete")), &weight[..10]).unwrap();
+
+        let mut logs = Vec::new();
+        let offline_opts = HfOptions {
+            endpoint: "https://huggingface.co".into(),
+            cache_dir: dir.clone(),
+            offline: true,
+            allow_insecure_local: false,
+            token: None,
+        };
+        let err = resolve_or_pull(&spec, &offline_opts, &mut |s| logs.push(s.to_string())).unwrap_err();
+        assert!(err.contains("--offline"), "err={err}");
+
+        // Online pull resumes the weight blob via HTTP 206, populates snapshots/<commit>/, and writes refs/refs/pr/1.
+        let (endpoint, handle) = spawn_mock_hf(routes, 5, true);
+        let opts = HfOptions {
+            endpoint,
+            cache_dir: dir.clone(),
+            offline: false,
+            allow_insecure_local: true,
+            token: None,
+        };
+        let snap = resolve_or_pull(&spec, &opts, &mut |s| logs.push(s.to_string())).unwrap();
+        let _ = handle.join();
+        assert!(snap.ends_with(format!("snapshots/{commit}")));
+        assert_eq!(fs::read(snap.join("config.json")).unwrap(), cfg);
+        assert_eq!(fs::read(snap.join(".gitkeep")).unwrap(), b"");
+        assert_eq!(fs::read(snap.join("model.safetensors")).unwrap(), weight);
+
+        // Subsequent offline call resolves directly from the cache with zero network access.
+        let snap2 = resolve_or_pull(&spec, &offline_opts, &mut |s| logs.push(s.to_string())).unwrap();
+        assert_eq!(snap2, snap);
+
+        // snapshot_complete rejects leading '/' shard paths in index.json.
+        let bad = dir.join("bad-snap");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("config.json"), b"{}").unwrap();
+        fs::write(bad.join("model.safetensors.index.json"), r#"{"weight_map":{"w":"/etc/passwd"}}"#).unwrap();
+        assert!(!snapshot_complete(&bad));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
