@@ -126,7 +126,7 @@ pub fn py_g(x: f64) -> String {
 
 /// version.build_label and startup_line
 pub fn build_label(root: &Path) -> String {
-    let version = crate::version::read_version(root);
+    let version = crate::version::binary_version_from(root);
     let commit = crate::version::git_commit(root);
     match commit {
         None => format!("v{version}"),
@@ -348,7 +348,7 @@ fn fields_of(sampling: &[(String, Num)], count: &Field) -> Vec<(String, Field)> 
 
 /// main(): what the process does, as the Python main() returns or raises.
 pub fn main<S: Startup>(s: &mut S) -> Flow {
-    let version = crate::version::read_version(&s.root());
+    let version = crate::version::binary_version_from(&s.root());
     let parser = options::parser(&s.prog(), &version, s.columns());
     let argv = s.argv();
     let parsed = parser.parse_args(argv.get(1..).unwrap_or(&[]));
@@ -1196,7 +1196,7 @@ fn serve<S: Startup>(
         m.say(&format!("Request defaults: {described}"));
     }
     let root = m.s.root();
-    m.s.update_check(&crate::version::read_version(&root), &build_label(&root), p.no_update_check)?;
+    m.s.update_check(&crate::version::binary_version_from(&root), &build_label(&root), p.no_update_check)?;
     let target = m.s.watch_target(&backend, &server);
     let watchdog = Watchdog::new(notifier.clone(), target, WatchdogOptions::new(p.stall as f64, m.s.log()));
     held.watchdog = Some(watchdog.clone());

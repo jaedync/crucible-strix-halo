@@ -84,7 +84,15 @@ CONTAINER_SCRIPT=$(cat <<'EOS'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends cmake ninja-build python3 g++-12 >/dev/null
+# Ubuntu 22.04 ships CMake 3.22 whose Ninja depfile parser fails on hipcc -MMD -MP depfiles; fetch pinned CMake 3.31.6.
+apt-get install -y -qq --no-install-recommends curl ca-certificates ninja-build python3 g++-12 patchelf >/dev/null
+CMAKE_VER="3.31.6"
+CMAKE_TGZ="/tmp/cmake-${CMAKE_VER}-linux-x86_64.tar.gz"
+CMAKE_SHA256="5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf"
+curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VER}/cmake-${CMAKE_VER}-linux-x86_64.tar.gz" -o "$CMAKE_TGZ"
+echo "${CMAKE_SHA256}  ${CMAKE_TGZ}" | sha256sum -c - >/dev/null
+tar -xzf "$CMAKE_TGZ" --strip-components=1 -C /usr/local
+rm -f -- "$CMAKE_TGZ"
 export CXX=/usr/bin/g++-12
 export CC=/usr/bin/gcc-12
 
@@ -108,6 +116,9 @@ for family in qwen4 flashnext; do
   ninja -C "$bdir" -j "$JOBS" crucible_plugin
   rm -f -- "$tmp"
   cp -- "${bdir}/lib/${so_name}" "$tmp"
+  # hipcc --hip-link injects RUNPATH=/opt/rocm/lib even with -DCRUCIBLE_EMBED_RPATH=OFF; strip it so runtime resolution
+  # respects private .crucible/rocm-runtime/lib and LD_LIBRARY_PATH and passes tools/m3c_link_gate.sh.
+  patchelf --remove-rpath "$tmp"
   chmod 755 "$tmp"
   if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" = 0 ] \
      && awk '$1 == 0 && $2 == 0 { ok = 1 } END { exit !ok }' /proc/self/uid_map 2>/dev/null; then

@@ -1,6 +1,8 @@
 //! E1 mirror tests of server/version.py (rust/crucible-server/src/version.rs). Python original: tests/test_version.py
 //! (the repository-level tests). The fixture folders live under CARGO_TARGET_TMPDIR.
-use crucible_server::version::{git_commit, read_version, root, server_version, UNKNOWN};
+use crucible_server::version::{
+    binary_version_from, embedded_version, git_commit, read_version, root, server_version, UNKNOWN,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,6 +41,16 @@ fn version_read_version_without_a_valid_file_is_unknown() {
     assert_eq!(read_version(&dir), UNKNOWN);
     std::fs::write(dir.join("VERSION"), "v0.22.2 beta\n").unwrap();
     assert_eq!(read_version(&dir), "unknown");
+}
+
+#[test]
+fn version_binary_version_from_falls_back_to_embedded_when_file_missing() {
+    let dir = tmp_path("relocated");
+    assert_eq!(read_version(&dir), UNKNOWN);
+    assert_ne!(embedded_version(), UNKNOWN);
+    assert_eq!(binary_version_from(&dir), embedded_version());
+    std::fs::write(dir.join("VERSION"), "0.99.1\n").unwrap();
+    assert_eq!(binary_version_from(&dir), "0.99.1");
 }
 
 /// tests/test_version.py::test_git_commit_of_a_checkout
