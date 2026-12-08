@@ -78,7 +78,7 @@ __global__ void __launch_bounds__(256) InklingMtpFuseRmsNormKernel(
 // ---------------------------------------------------------------------------
 // Kernel M2: Per-head RMSNorm + half-split NeoX RoPE (pairs (i, i + head_dim/2))
 // ---------------------------------------------------------------------------
-// Grid: (heads, n_tokens), Block: 256. Supports head_dim <= 256, even.
+// Grid: (heads, n_tokens), Block: 256. Supports head_dim <= 128 (kMaxMtpHeadDim), even.
 __global__ void __launch_bounds__(256) InklingMtpHeadRmsNormNeoXRoPEKernel(
     float* __restrict__ x, const float* __restrict__ norm_w,
     int n_tokens, int heads, int head_dim, int pos0, float eps, float rope_theta) {
