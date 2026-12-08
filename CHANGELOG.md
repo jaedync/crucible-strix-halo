@@ -3,6 +3,21 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.43.1 (2026-12-08)
+
+Release v0.43.1 eliminates per-token mask copy overhead in constrained sampling (Issue #23), adds the pooled loop pass-bank allocator and Rust server looped support, completes Inkling 2 Mini Phase 3A/3B plugin ABI, batch-v1 streaming, and DSpark MTP gfx1151 GPU kernels, adds Qwen4-27B dense Phase 3 host loader and UMA CLI support, and fixes swarm soak Segment 1 replay, timeout, and cache eviction issues.
+
+### Constrained sampling and engine updates
+
+- Eliminated per-token 256K vocabulary mask copies in `MaskedKeyedDraw` and `ChooseKeyed` (`engine/runtime/constraint.h`, `engine/runtime/sampling.h`; Issue #23, PR #41), with capped `top_k` fast path and linear fallback for `top_k >= vocab`. Verified in live gfx1151 ABBA against `v0.43.0` on Flash-Next 4.05: `struct_fallback_ms` dropped by `89.2%` (`324.80 ms` to `35.10 ms`) on `4k_json_constrained` (`+2.79%` decode, `63.72` to `65.50 tok/s`) and by `96.5%` (`295.75 ms` to `10.23 ms`) on `4k_strict_tool` (`+2.71%` decode, `58.40` to `59.98 tok/s`).
+- Added the pooled loop pass-bank allocator (`engine/runtime/loop_pass_pool.h`) and Rust server looped request support across OpenAI Chat Completions, Responses, and Anthropic Messages APIs (`rust/crucible-server/src/looped.rs`; PR #33).
+- Added Qwen4-27B dense Phase 3 host loader plan, UMA memory fit, and CLI wiring (`engine/model/flashnext/qwen4_dense.h`, `rust/crucible-server/src/cli/`; PR #40).
+
+### Inkling 2 Mini and swarm soak updates
+
+- Added Inkling 2 Mini Phase 3A/3B plugin ABI (`libcrucible_inkling2.so` source-build target exporting only `crucible_plugin_v1`; not yet included in prebuilt release assets), 1M UMA CLI fit, live `batch-v1` token streaming with `crucible::sampling`, and DSpark MTP CPU oracle and `gfx1151` GPU kernels (`engine/model/inkling2/gpu_mtp_kernels.h`, `engine/ffi/inkling2_ffi.hip`, `tests/inkling2/test_inkling2_mtp_gpu.hip`; PR #42, PR #45). Verified on live `gfx1151` (`MTP GPU parity: bulk_logit=4.768e-07`, `libcrucible_inkling2.so` link gate and Rust streaming test pass).
+- Fixed swarm soak driver findings from v0.43.0 Segment 1 (`tools/swarm_soak.py`, `tools/swarm_soak_lib.py`, `tests/test_swarm_soak.py`; PR #46): preserved `reasoning_content` replay for Qwen4 thinking turns, aligned `decode_disconnect` socket timeout with queued TTFT, and scaled `--conversation-cache-mib` safely against `MemTotal`.
+
 ## v0.43.0 (2026-12-07)
 
 Release v0.43.0 ships the unified zero-Python Rust `crucible` server binary (`build/crucible`) with runtime per-family engine plugins (`libcrucible_qwen4.so` and `libcrucible_flashnext.so`), retires the Python `server/` package, adds Qwen4-27B dense gfx1151 kernels and Inkling 2 Mini Phase 1/2/chat support, fixes swarm soak thinking answer room and streamed `tool_calls` replay, and pins the Qwen4 MTP BF16 sidecar fetch to pre-1207 Hugging Face commit `4d35041fcd017a5608bd83bb65388757919d029c` with fail-closed SHA-256 verification.
