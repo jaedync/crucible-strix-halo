@@ -511,6 +511,12 @@ class Update:
         manifest = self.read_manifest(dl / needs, tag, series)
         if manifest["commit"] != pinned:
             raise CheckFailed(f"The commit in the release manifest ({manifest['commit']}) is not the commit of tag {tag} ({pinned}).")
+        present_keys = {spec[0] for spec in present_optional}
+        for key, opt_gz, man_key, _, _ in optional_specs:
+            if man_key in manifest and key not in present_keys:
+                raise CheckFailed(f"The release manifest declares {man_key} but SHA256SUMS omits {opt_gz}.")
+            if key in ("server", "flashnext_plugin", "qwen4_plugin") and key in present_keys and man_key not in manifest:
+                raise CheckFailed(f"SHA256SUMS lists {opt_gz} but the release manifest omits {man_key}.")
         engine = self.unpack(dl / gz, dl / "engine", manifest["binary_sha256"])
         say("  engine sha256 ok after unpacking")
         result = {"path": engine, "manifest": manifest, "asset": gz, "series": series}
@@ -686,7 +692,7 @@ class Update:
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""
         h, say = self.host, self.say
         make = h.env.get("CRUCIBLE_MAKE") or h.which("make") or "make"
-        argv = [make, f"-j{self.s.jobs}"]
+        argv = [make, f"-j{self.s.jobs}", "engine", "crucible"]
         if h.which("nice"):
             argv = ["nice", "-n", "19", *argv]
         if h.which("systemd-run") and service.manager_ok(h):
@@ -699,7 +705,13 @@ class Update:
             if res.rc != 0 and "argument facts drift" in res.out:
                 say("The build stopped with 'argument facts drift'. Building again with SPLIT=0 (slower).")
                 res = h.runner.run(argv + ["SPLIT=0"], cwd=str(stage), env=env, log=log)
-        if res.rc != 0 or not (stage / "build/engine/crucible").is_file():
+        eng_bin = stage / "build/engine/crucible"
+        srv_bin = stage / "build/crucible"
+        if (
+            res.rc != 0
+            or eng_bin.is_symlink() or not eng_bin.is_file()
+            or srv_bin.is_symlink() or not srv_bin.is_file()
+        ):
             raise CheckFailed("The build of the new release failed. " + res.out[-300:].strip())
 
     def python_change(self, stage):

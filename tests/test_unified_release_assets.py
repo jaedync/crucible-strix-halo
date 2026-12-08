@@ -158,6 +158,40 @@ class InstallShUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertFalse(self.w.dir.exists())
 
+    def test_h2_refuses_manifest_declared_server_omitted_from_sha256sums(self):
+        assets = add_unified_to_install_release(self.w)
+        # Keep server_binary_sha256 in .needs, but strip server gz from SHA256SUMS.
+        sums_path = self.w.release / "SHA256SUMS"
+        kept = [ln for ln in sums_path.read_text().splitlines() if assets["server"][0] not in ln]
+        sums_path.write_text("\n".join(kept) + "\n")
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(self.w.dir.exists())
+
+    def test_h2_refuses_sha256sums_server_omitted_from_manifest(self):
+        add_unified_to_install_release(self.w)
+        needs_path = self.w.release / f"{ish.STEM}.needs"
+        kept = [ln for ln in needs_path.read_text().splitlines() if not ln.startswith("server_binary_sha256 ")]
+        needs_path.write_text("\n".join(kept) + "\n")
+        # Refresh SHA256SUMS for the edited .needs file.
+        names = sorted(p.name for p in self.w.release.iterdir() if p.name != "SHA256SUMS")
+        (self.w.release / "SHA256SUMS").write_text(
+            "\n".join(f"{ish.sha256(self.w.release / n)}  {n}" for n in names) + "\n"
+        )
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(self.w.dir.exists())
+
+    def test_l1_rejects_symlinked_release_json(self):
+        add_unified_to_install_release(self.w)
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rec = self.w.dir / "build/engine/release.json"
+        real_copy = self.w.dir / "build/engine/release-real.json"
+        rec.rename(real_copy)
+        rec.symlink_to(real_copy)
+        self.assertIsNone(release.engine_release(self.w.dir))
+
 
 class UpdateUnifiedAssetsTest(unittest.TestCase):
     def cli(self, w, *args):
@@ -195,6 +229,40 @@ class UpdateUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(rc, 1, self.out)
         self.assertFalse((w.dir / "build/crucible").exists())
         self.assertEqual((w.dir / "VERSION").read_text().strip(), "0.1.0")
+
+    def test_h2_update_refuses_manifest_declared_server_omitted_from_sha256sums(self):
+        w = World(self)
+        assets = add_unified_to_update_release(w)
+        sums_path = w.release / "SHA256SUMS"
+        kept = [ln for ln in sums_path.read_text().splitlines() if assets["server"][0] not in ln]
+        sums_path.write_text("\n".join(kept) + "\n")
+        rc = self.cli(w, "update", "--yes")
+        self.assertEqual(rc, 1, self.out)
+        self.assertFalse((w.dir / "build/crucible").exists())
+        self.assertEqual((w.dir / "VERSION").read_text().strip(), "0.1.0")
+
+    def test_h2_update_refuses_sha256sums_server_omitted_from_manifest(self):
+        w = World(self)
+        add_unified_to_update_release(w)
+        needs_path = w.asset("needs", NEW)
+        kept = [ln for ln in needs_path.read_text().splitlines() if not ln.startswith("server_binary_sha256 ")]
+        needs_path.write_text("\n".join(kept) + "\n")
+        w.write_sums(NEW)
+        rc = self.cli(w, "update", "--yes")
+        self.assertEqual(rc, 1, self.out)
+        self.assertFalse((w.dir / "build/crucible").exists())
+        self.assertEqual((w.dir / "VERSION").read_text().strip(), "0.1.0")
+
+    def test_h3_source_build_update_builds_both_engine_and_crucible(self):
+        w = World(self, release_engine=False)
+        rc = self.cli(w, "update", "--yes", "--source-build")
+        self.assertEqual(rc, 0, self.out)
+        self.assertEqual(len(w.machine.make_calls), 1)
+        argv, _ = w.machine.make_calls[0]
+        self.assertIn("engine", argv)
+        self.assertIn("crucible", argv)
+        self.assertTrue((w.dir / "build/engine/crucible").is_file())
+        self.assertTrue((w.dir / "build/crucible").is_file())
 
 
 @unittest.skipUnless(tre.CC and tre.READELF, "needs a C compiler and readelf")
@@ -275,11 +343,11 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             dist.mkdir()
             stem = "crucible-engine-v0.43.0-gfx1151-rocm7.2-linux-x86_64"
             srv = dist / "crucible-v0.43.0-linux-x86_64.gz"
-            srv.write_bytes(b"server-bytes")
+            srv_raw_sha = _write_gz(srv, b"server-bytes")
             needs = dist / f"{stem}.needs"
             needs.write_text(
                 f"format 1\ntag v0.43.0\ncommit {commit}\narch gfx1151\nrocm 7.2\n"
-                f"server_binary_sha256 {'a' * 64}\n"
+                f"server_binary_sha256 {srv_raw_sha}\n"
             )
             sums = "\n".join(
                 f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
@@ -287,11 +355,59 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             ) + "\n"
             (dist / "SHA256SUMS").write_text(sums)
             self.assertEqual(version_gate.check_manifest("v0.43.0", repo, dist), [])
+            self.assertEqual(version_gate.check_manifest("v0.43.0", repo, needs), [])
 
-            # Corrupt server asset must fail version_gate.
+            # H1 regression 1A: corrupt gzip or mismatched unpacked SHA-256 must fail even if compressed SHA256SUMS matches.
+            srv.write_bytes(b"not-valid-gzip")
+            (dist / "SHA256SUMS").write_text(
+                "\n".join(
+                    f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+                    for p in sorted((needs, srv), key=lambda x: x.name)
+                ) + "\n"
+            )
+            corrupt_gz = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("decompress" in p or "gzip" in p for p in corrupt_gz), corrupt_gz)
+
+            _write_gz(srv, b"wrong-unpacked-bytes")
+            (dist / "SHA256SUMS").write_text(
+                "\n".join(
+                    f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+                    for p in sorted((needs, srv), key=lambda x: x.name)
+                ) + "\n"
+            )
+            wrong_unpacked = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("unpacked SHA-256" in p for p in wrong_unpacked), wrong_unpacked)
+
+            # Restore valid gzip payload before continuing.
+            _write_gz(srv, b"server-bytes")
+            (dist / "SHA256SUMS").write_text(sums)
+
+            # H1 regression 1B2: --assets FILE.needs must still detect tampered sibling .gz on disk.
             srv.write_bytes(b"corrupted")
-            problems = version_gate.check_manifest("v0.43.0", repo, dist)
-            self.assertTrue(any(srv.name in p for p in problems), problems)
+            self.assertTrue(any(srv.name in p for p in version_gate.check_manifest("v0.43.0", repo, dist)))
+            self.assertTrue(any(srv.name in p for p in version_gate.check_manifest("v0.43.0", repo, needs)))
+
+            # H1 regression 1C: SHA256SUMS listing server .gz when .needs omits server_binary_sha256 must fail.
+            _write_gz(srv, b"server-bytes")
+            needs_no_srv = dist / f"{stem}.needs"
+            saved_needs = needs_no_srv.read_text()
+            needs_no_srv.write_text(f"format 1\ntag v0.43.0\ncommit {commit}\narch gfx1151\nrocm 7.2\n")
+            (dist / "SHA256SUMS").write_text(
+                "\n".join(
+                    f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+                    for p in sorted((needs_no_srv, srv), key=lambda x: x.name)
+                ) + "\n"
+            )
+            rev_omit = version_gate.check_manifest("v0.43.0", repo, dist)
+            self.assertTrue(any("server_binary_sha256" in p for p in rev_omit), rev_omit)
+            needs_no_srv.write_text(saved_needs)
+            (dist / "SHA256SUMS").write_text(sums)
+
+            # H1 regression 1B: symlinked .needs must be rejected, and missing SHA256SUMS must fail in .needs mode too.
+            sym_needs = dist / "sym.needs"
+            sym_needs.symlink_to(needs)
+            self.assertTrue(any("symlink" in p for p in version_gate.check_manifest("v0.43.0", repo, sym_needs)))
+            sym_needs.unlink()
 
             # High 1 regression: path traversal and symlink entries in SHA256SUMS must be refused.
             escape = root / "outside.txt"
@@ -332,16 +448,16 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             nul_problems = version_gate.check_manifest("v0.43.0", repo, dist)
             self.assertTrue(any("malformed" in p for p in nul_problems), nul_problems)
 
-            # R2 H1 regression: missing or symlinked SHA256SUMS in an assets directory must fail.
+            # R2 H1 regression: missing or symlinked SHA256SUMS must fail in BOTH dir and .needs modes.
             (dist / "SHA256SUMS").unlink()
-            missing_sums = version_gate.check_manifest("v0.43.0", repo, dist)
-            self.assertTrue(any("SHA256SUMS is missing" in p for p in missing_sums), missing_sums)
+            self.assertTrue(any("SHA256SUMS is missing" in p for p in version_gate.check_manifest("v0.43.0", repo, dist)))
+            self.assertTrue(any("SHA256SUMS is missing" in p for p in version_gate.check_manifest("v0.43.0", repo, needs)))
 
             (dist / "SHA256SUMS").symlink_to(escape)
             sym_sums = version_gate.check_manifest("v0.43.0", repo, dist)
             self.assertTrue(any("must not be a symlink" in p for p in sym_sums), sym_sums)
 
-    def test_build_release_plugins_rejects_missing_flag_value_and_dry_run_creates_nothing(self):
+    def test_build_release_plugins_rejects_bad_args_and_gpu_arch_and_dry_run_creates_nothing(self):
         import subprocess
         import tempfile
         r = subprocess.run(
@@ -353,6 +469,14 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "should-not-exist"
+            r_arch = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman", "GPU_ARCH": "gfx1151 -evil"},
+            )
+            self.assertEqual(r_arch.returncode, 2, r_arch.stdout + r_arch.stderr)
+            self.assertIn("GPU_ARCH", r_arch.stderr)
+
             r2 = subprocess.run(
                 ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target), "--dry-run"],
                 capture_output=True, text=True, check=False,

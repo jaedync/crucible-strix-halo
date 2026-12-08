@@ -25,9 +25,12 @@ def engine_release(repo):
     None when there is no record, the record is not valid, or the engine file is not the file that the record names
     (for example a build from source replaced it). A symbolic link is never accepted."""
     repo = Path(repo)
+    rec_path = repo / RECORD
     engine = repo / ENGINE
     try:
-        record = json.loads((repo / RECORD).read_text())
+        if rec_path.is_symlink() or not rec_path.is_file():
+            return None
+        record = json.loads(rec_path.read_text())
         if engine.is_symlink() or not engine.is_file():
             return None
     except (OSError, ValueError):

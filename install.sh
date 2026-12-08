@@ -823,7 +823,7 @@ engine_record_ok() {
   local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible" q4="$DIR/build/engine/crucible-qwen4"
   local srv="$DIR/build/crucible" fn_so="$DIR/build/lib/libcrucible_flashnext.so" q4_so="$DIR/build/lib/libcrucible_qwen4.so"
   local sha
-  [ -f "$rec" ] && [ -f "$eng" ] && [ ! -L "$eng" ] || return 1
+  [ -f "$rec" ] && [ ! -L "$rec" ] && [ -f "$eng" ] && [ ! -L "$eng" ] || return 1
   [ "$(json_get "$rec" tag)" = "$TAG" ] || return 1
   [ "$(json_get "$rec" engine_sha256)" = "$(file_sha256 "$eng")" ] || return 1
   sha=$(json_get "$rec" qwen4_sha256)
@@ -935,27 +935,30 @@ unpack_engine() {
   fi
   SERVER_SHA=""
   if [ "${HAS_SERVER:-0}" = 1 ]; then
+    [ -n "$MAN_SERVER_SHA" ] || die 4 "SHA256SUMS lists $SERVER_GZ but server_binary_sha256 is missing from the manifest. Nothing was installed."
     gzip -dc "$WORK/$SERVER_GZ" >"$WORK/crucible-server" 2>>"${LOG:-/dev/null}" || die 4 "The unified crucible binary could not be unpacked. Nothing was installed."
     SERVER_SHA=$(file_sha256 "$WORK/crucible-server")
-    if [ -n "$MAN_SERVER_SHA" ] && [ "$SERVER_SHA" != "$MAN_SERVER_SHA" ]; then
+    if [ "$SERVER_SHA" != "$MAN_SERVER_SHA" ]; then
       die 4 "The unpacked crucible binary does not match the sha256 in the manifest. Nothing was installed."
     fi
     chmod 700 "$WORK/crucible-server"
   fi
   FN_PLUGIN_SHA=""
   if [ "${HAS_FN_PLUGIN:-0}" = 1 ]; then
+    [ -n "$MAN_FN_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $FN_PLUGIN_GZ but flashnext_plugin_sha256 is missing from the manifest. Nothing was installed."
     gzip -dc "$WORK/$FN_PLUGIN_GZ" >"$WORK/libcrucible_flashnext.so" 2>>"${LOG:-/dev/null}" || die 4 "The flashnext plugin could not be unpacked. Nothing was installed."
     FN_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_flashnext.so")
-    if [ -n "$MAN_FN_PLUGIN_SHA" ] && [ "$FN_PLUGIN_SHA" != "$MAN_FN_PLUGIN_SHA" ]; then
+    if [ "$FN_PLUGIN_SHA" != "$MAN_FN_PLUGIN_SHA" ]; then
       die 4 "The unpacked flashnext plugin does not match the sha256 in the manifest. Nothing was installed."
     fi
     chmod 700 "$WORK/libcrucible_flashnext.so"
   fi
   Q4_PLUGIN_SHA=""
   if [ "${HAS_Q4_PLUGIN:-0}" = 1 ]; then
+    [ -n "$MAN_Q4_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $Q4_PLUGIN_GZ but qwen4_plugin_sha256 is missing from the manifest. Nothing was installed."
     gzip -dc "$WORK/$Q4_PLUGIN_GZ" >"$WORK/libcrucible_qwen4.so" 2>>"${LOG:-/dev/null}" || die 4 "The qwen4 plugin could not be unpacked. Nothing was installed."
     Q4_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_qwen4.so")
-    if [ -n "$MAN_Q4_PLUGIN_SHA" ] && [ "$Q4_PLUGIN_SHA" != "$MAN_Q4_PLUGIN_SHA" ]; then
+    if [ "$Q4_PLUGIN_SHA" != "$MAN_Q4_PLUGIN_SHA" ]; then
       die 4 "The unpacked qwen4 plugin does not match the sha256 in the manifest. Nothing was installed."
     fi
     chmod 700 "$WORK/libcrucible_qwen4.so"
@@ -1145,6 +1148,13 @@ get_engine() {
   if [ "$HAS_FN_PLUGIN" = 1 ]; then verify_download "$FN_PLUGIN_GZ"; fi
   if [ "$HAS_Q4_PLUGIN" = 1 ]; then verify_download "$Q4_PLUGIN_GZ"; fi
   check_manifest
+  [ -z "$MAN_QWEN4_SHA" ] || [ "$HAS_QWEN4" = 1 ] || die 4 "The manifest declares qwen4_binary_sha256 but SHA256SUMS omits $QWEN4_GZ. Nothing was installed."
+  [ -z "$MAN_SERVER_SHA" ] || [ "$HAS_SERVER" = 1 ] || die 4 "The manifest declares server_binary_sha256 but SHA256SUMS omits $SERVER_GZ. Nothing was installed."
+  [ -z "$MAN_FN_PLUGIN_SHA" ] || [ "$HAS_FN_PLUGIN" = 1 ] || die 4 "The manifest declares flashnext_plugin_sha256 but SHA256SUMS omits $FN_PLUGIN_GZ. Nothing was installed."
+  [ -z "$MAN_Q4_PLUGIN_SHA" ] || [ "$HAS_Q4_PLUGIN" = 1 ] || die 4 "The manifest declares qwen4_plugin_sha256 but SHA256SUMS omits $Q4_PLUGIN_GZ. Nothing was installed."
+  [ "$HAS_SERVER" = 0 ] || [ -n "$MAN_SERVER_SHA" ] || die 4 "SHA256SUMS lists $SERVER_GZ but the manifest omits server_binary_sha256. Nothing was installed."
+  [ "$HAS_FN_PLUGIN" = 0 ] || [ -n "$MAN_FN_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $FN_PLUGIN_GZ but the manifest omits flashnext_plugin_sha256. Nothing was installed."
+  [ "$HAS_Q4_PLUGIN" = 0 ] || [ -n "$MAN_Q4_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $Q4_PLUGIN_GZ but the manifest omits qwen4_plugin_sha256. Nothing was installed."
   if [ ${#PENDING_PKGS[@]} -gt 0 ]; then
     # A tool is missing (gzip, for the unpack). Ask one question for the tool and for the libraries of the manifest.
     check_target pre

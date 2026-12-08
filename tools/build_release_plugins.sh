@@ -42,6 +42,7 @@ done
 
 [ -n "$OUT_DIR" ] || { echo "error: --out OUT_DIR is required" >&2; usage >&2; exit 2; }
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "error: --jobs must be a positive integer (got $JOBS)" >&2; exit 2; }
+[[ "$GPU_ARCH" =~ ^gfx[0-9a-f]+$ ]] || { echo "error: GPU_ARCH must match ^gfx[0-9a-f]+$ (got $GPU_ARCH)" >&2; exit 2; }
 if [ -n "$CRUCIBLE_BIN" ] && [ ! -f "$CRUCIBLE_BIN" ]; then
   echo "error: --crucible-bin not found: $CRUCIBLE_BIN" >&2
   exit 2
@@ -72,6 +73,12 @@ fi
 
 mkdir -p -- "$OUT_DIR"
 OUT_ABS="$(cd -- "$OUT_DIR" && pwd -P)"
+case "$OUT_ABS" in
+  / | "$HOME" | /tmp | /usr | /etc | /var | /opt)
+    echo "error: refusing unsafe --out directory: $OUT_ABS" >&2
+    exit 2
+    ;;
+esac
 
 CONTAINER_SCRIPT=$(cat <<'EOS'
 set -euo pipefail
@@ -89,6 +96,9 @@ for family in qwen4 flashnext; do
     qflag="OFF"
     so_name="libcrucible_flashnext.so"
   fi
+  dst="/out/${so_name}"
+  tmp="/out/${so_name}.tmp"
+  [ ! -L "$dst" ] || { echo "error: refusing symlink target $dst" >&2; exit 1; }
   bdir="/tmp/crucible-plugin-${family}"
   cmake -S /src -B "$bdir" -G Ninja \
     -DCMAKE_CXX_COMPILER="$CXX" \
@@ -96,20 +106,22 @@ for family in qwen4 flashnext; do
     -DQWEN4_MODEL_TARGET="$qflag" \
     -DCRUCIBLE_EMBED_RPATH=OFF
   ninja -C "$bdir" -j "$JOBS" crucible_plugin
-  cp -f -- "${bdir}/lib/${so_name}" "/out/${so_name}"
-  chmod 755 "/out/${so_name}"
+  rm -f -- "$tmp"
+  cp -- "${bdir}/lib/${so_name}" "$tmp"
+  chmod 755 "$tmp"
   if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ "$(id -u)" = 0 ] \
      && awk '$1 == 0 && $2 == 0 { ok = 1 } END { exit !ok }' /proc/self/uid_map 2>/dev/null; then
-    chown "${HOST_UID}:${HOST_GID}" "/out/${so_name}" 2>/dev/null || true
+    chown "${HOST_UID}:${HOST_GID}" "$tmp" 2>/dev/null || true
   fi
+  mv -f -- "$tmp" "$dst"
   rm -rf -- "$bdir"
 done
 EOS
 )
 
 "$RUNTIME" run --rm \
-  -v "${ROOT}:/src:ro" \
-  -v "${OUT_ABS}:/out:Z" \
+  -v "${ROOT}:/src:ro,z" \
+  -v "${OUT_ABS}:/out:z" \
   -e "GPU_ARCH=${GPU_ARCH}" \
   -e "JOBS=${JOBS}" \
   -e "HOST_UID=$(id -u)" \
