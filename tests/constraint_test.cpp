@@ -451,6 +451,7 @@ class CountingMaskGrammar final : public GrammarState {
  public:
   explicit CountingMaskGrammar(std::vector<uint32_t> mask) : mask_(std::move(mask)) {}
   bool Accept(int token) override {
+    ++accept_calls;
     if (!MaskAllows(mask_, token)) return false;
     ++accepted_;
     return true;
@@ -462,6 +463,7 @@ class CountingMaskGrammar final : public GrammarState {
   }
   bool Terminated() const override { return false; }
   int fill_mask_calls = 0;
+  int accept_calls = 0;
 
  private:
   std::vector<uint32_t> mask_;
@@ -517,6 +519,45 @@ void MaskedKeyedDrawBitExactProperty() {
     const int got = ChooseKeyed(c, logits, opt, 99, 7);
     const int want = ReferenceMaskedKeyedDraw(logits, opt, mask, 99, 7);
     assert(got == want && got != 2 && raw->fill_mask_calls == 1);
+  }
+
+  // 2b. Large top_k (> kFastTopKMax) must bypass the per-candidate Allows fast path and use FillMask directly,
+  //     avoiding O(k^2) probe stalls while staying bit-identical (H1 regression test).
+  {
+    const int vocab = 256;
+    std::vector<uint32_t> mask(size_t(vocab / 32), ~0u);
+    std::vector<float> tied(size_t(vocab), 1.0f);
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 128;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, vocab - 1, false);
+    const int got = ChooseKeyed(c, tied, opt, 42, 3);
+    const int want = ReferenceMaskedKeyedDraw(tied, opt, mask, 42, 3);
+    assert(got == want);
+    assert(raw->fill_mask_calls == 1);
+    assert(raw->accept_calls == 1);  // only the final chosen token commit; zero Allows() probes
+  }
+
+  // 2c. Full 248,320-vocab tied logits with top_k=100000 must stay bit-exact and skip per-candidate Allows probes.
+  {
+    const int vocab = 248320;
+    std::vector<uint32_t> mask(size_t(vocab / 32), ~0u);
+    std::vector<float> tied(size_t(vocab), 1.0f);
+    sampling::Options opt;
+    opt.temperature = 0.7;
+    opt.top_p = 0.8;
+    opt.top_k = 100000;
+    auto g = std::make_unique<CountingMaskGrammar>(mask);
+    auto* raw = g.get();
+    Constraint c(std::move(g), vocab, 248046, false);
+    const int got = ChooseKeyed(c, tied, opt, 7, 1);
+    const int want = MaskedKeyedDraw(tied, opt, mask, 7, 1);
+    assert(got == want);
+    assert(raw->fill_mask_calls == 1);
+    assert(raw->accept_calls == 1);
   }
 
   // 3. Adversarial edge cases: ties at top_k boundary, legal_count == top_k - 1 / top_k / top_k + 1,

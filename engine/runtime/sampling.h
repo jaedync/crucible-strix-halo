@@ -234,8 +234,9 @@ inline std::vector<Candidate> TopCandidates(std::span<const float> logits, std::
   return heap;
 }
 
-// Builds the filtered sampling distribution from finite candidates. When pre_sorted_top_k is true, candidates must
-// already hold the exact top-k finite entries sorted by Higher.
+// Builds the filtered sampling distribution from finite candidates. Precondition: caller validated
+// options.Error(...) (for example via FromLogits or MaskedKeyedDraw). When pre_sorted_top_k is true, candidates
+// must already hold the exact top-k finite entries sorted by Higher.
 inline Distribution FromCandidates(std::vector<Candidate> candidates, const Options& options,
                                    bool pre_sorted_top_k = false) {
   if (candidates.empty()) throw std::invalid_argument("model logits have no finite value");

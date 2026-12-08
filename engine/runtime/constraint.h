@@ -5,6 +5,7 @@
 #pragma once
 #include "sampling.h"
 #include "sampling_penalty.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -300,6 +301,10 @@ inline std::vector<sampling::Candidate> MaskedAllCandidates(std::span<const floa
   return candidates;
 }
 
+// Upper bound for the unmasked per-candidate Allows() fast path in ChooseKeyed: above 64, FillMask plus
+// MaskedTopCandidates is faster and avoids O(k) grammar probes and O(k^2) membership scans on large top_k.
+inline constexpr int kFastTopKMax = 64;
+
 // Proves legal_count > top_k by finding one finite legal token outside `top` within a bounded probe.
 inline bool HasExtraLegalFinite(Constraint& c, std::span<const float> logits,
                                 std::span<const sampling::Candidate> top) {
@@ -342,7 +347,7 @@ inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Option
     }
     return best;
   }
-  if (options.top_k > 0) {
+  if (options.top_k > 0 && size_t(options.top_k) < logits.size()) {
     bool more_than_k = false;
     auto candidates = constraint_detail::MaskedTopCandidates(logits, mask, size_t(options.top_k), more_than_k);
     if (candidates.empty()) return -1;
@@ -371,7 +376,8 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
     c.counts.fallback_us += constraint_detail::Since(start);
     return target;
   }
-  if (options.temperature > 0 && options.top_k > 0 && size_t(options.top_k) < logits.size()) {
+  if (options.temperature > 0 && options.top_k > 0 && options.top_k <= constraint_detail::kFastTopKMax &&
+      size_t(options.top_k) < logits.size()) {
     if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
       throw std::invalid_argument(error);
     auto top = sampling::TopCandidates(logits, {}, size_t(options.top_k));
