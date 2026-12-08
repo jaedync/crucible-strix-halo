@@ -156,6 +156,17 @@ def memavailable_mib(path="/proc/meminfo"):
     return None
 
 
+def memtotal_mib(path="/proc/meminfo"):
+    try:
+        with open(path) as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) / 1024.0, 2)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def child_pids(root_pid):
     if root_pid is None:
         return []
@@ -244,7 +255,7 @@ def percentile(values, p):
     return round(ordered[idx], 4)
 
 
-def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0):
+def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_hit_rate=0.95):
     """Evaluate all Track 3B pass/fail criteria (fail-closed on missing metrics or zero work; review S-H1)."""
     failures = []
     zero_rules = (
@@ -271,6 +282,66 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0):
         val = summary.get(key)
         if val is None or val < 1:
             failures.append(dict(metric=key, value=val, limit=1, reason=reason))
+    if min_replay_hit_rate > 0:
+        r_hits = summary.get("replay_hits")
+        r_misses = summary.get("replay_misses")
+        has_valid_replay = (
+            isinstance(r_hits, int) and not isinstance(r_hits, bool) and r_hits >= 0
+            and isinstance(r_misses, int) and not isinstance(r_misses, bool) and r_misses >= 0
+        )
+        cache_hits_val = summary.get("cache_hits")
+        has_cache_hits = (
+            isinstance(cache_hits_val, int) and not isinstance(cache_hits_val, bool) and cache_hits_val > 0
+        )
+        if (r_hits is not None or r_misses is not None) and not has_valid_replay:
+            failures.append(dict(
+                metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                reason="invalid replay_hits/replay_misses counter",
+            ))
+        elif has_cache_hits and (not has_valid_replay or (r_hits + r_misses) == 0):
+            failures.append(dict(
+                metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                reason="missing or zero replay_hits/replay_misses while cache_hits > 0",
+            ))
+        elif has_valid_replay and (r_hits + r_misses) > 0:
+            rate = r_hits / (r_hits + r_misses)
+            if rate < min_replay_hit_rate:
+                failures.append(dict(
+                    metric="replay_hit_rate", value=round(rate, 4), limit=min_replay_hit_rate,
+                    reason="multi-turn session_replay hit rate below threshold",
+                ))
+        by_kind = summary.get("replay_by_kind")
+        if by_kind is not None:
+            if not isinstance(by_kind, dict):
+                failures.append(dict(
+                    metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                    reason="invalid replay_by_kind mapping",
+                ))
+            else:
+                for kind, counts in sorted(by_kind.items()):
+                    if not isinstance(counts, dict):
+                        failures.append(dict(
+                            metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
+                            reason=f"invalid {kind}-worker replay counters",
+                        ))
+                        continue
+                    kh = counts.get("hits", 0)
+                    km = counts.get("misses", 0)
+                    if (isinstance(kh, bool) or isinstance(km, bool)
+                            or not isinstance(kh, int) or not isinstance(km, int) or kh < 0 or km < 0):
+                        failures.append(dict(
+                            metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
+                            reason=f"invalid {kind}-worker replay counters",
+                        ))
+                        continue
+                    ktotal = kh + km
+                    if ktotal > 0 and (ktotal >= 10 or kh == 0):
+                        krate = kh / ktotal
+                        if krate < min_replay_hit_rate:
+                            failures.append(dict(
+                                metric=f"replay_hit_rate_{kind}", value=round(krate, 4), limit=min_replay_hit_rate,
+                                reason=f"{kind}-worker multi-turn session_replay hit rate below threshold",
+                            ))
     slope = summary.get("rss_slope_mib_per_hour")
     if slope is not None and slope > max_rss_slope:
         failures.append(dict(metric="rss_slope_mib_per_hour", value=slope, limit=max_rss_slope,
