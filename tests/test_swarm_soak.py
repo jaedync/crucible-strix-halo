@@ -963,6 +963,261 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         self.assertFalse(cacheable_empty)
         self.assertEqual(empty_msgs[-1]["content"], "ok")
 
+    def test_append_assistant_reply_preserves_reasoning_content_and_hits_strict_cache(self):
+        """Regression for v0.43.0 Seg 1 (dropped reasoning_content broke Qwen4 preserve_thinking replay)."""
+        turn_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Turn 0"}]
+
+        # Plain reply with reasoning_content preserves reasoning_content verbatim.
+        plain_res = dict(content="Answer.", reasoning="Step 1: check logs.", tool_calls=[], finish_reason="stop")
+        updated, cacheable = soak._append_assistant_reply(turn_msgs, plain_res)
+        self.assertTrue(cacheable)
+        self.assertEqual(updated[-1], {
+            "role": "assistant",
+            "content": "Answer.",
+            "reasoning_content": "Step 1: check logs.",
+        })
+
+        # Tool-call reply with reasoning_content preserves both reasoning_content and tool_calls.
+        tc_res = dict(
+            content="Calling tool.",
+            reasoning="Need tool_0.",
+            tool_calls=[{"id": "call_r1", "type": "function", "function": {"name": "tool_0", "arguments": '{"a": 1}'}}],
+            finish_reason="tool_calls",
+        )
+        updated_tc, cacheable_tc = soak._append_assistant_reply(turn_msgs, tc_res)
+        self.assertTrue(cacheable_tc)
+        self.assertEqual(updated_tc[-2]["reasoning_content"], "Need tool_0.")
+        self.assertEqual(updated_tc[-2]["tool_calls"], tc_res["tool_calls"])
+
+        # Empty-content reply with reasoning (unclosed think) keeps reasoning_content and marks cacheable=False.
+        empty_r = dict(content="", reasoning="Still thinking...", tool_calls=[], finish_reason="length")
+        updated_er, cacheable_er = soak._append_assistant_reply(turn_msgs, empty_r)
+        self.assertFalse(cacheable_er)
+        self.assertEqual(updated_er[-1]["reasoning_content"], "Still thinking...")
+
+        # Reply without reasoning does not add an empty reasoning_content field.
+        no_r = dict(content="Direct answer.", reasoning="", tool_calls=[], finish_reason="stop")
+        updated_nr, cacheable_nr = soak._append_assistant_reply(turn_msgs, no_r)
+        self.assertTrue(cacheable_nr)
+        self.assertNotIn("reasoning_content", updated_nr[-1])
+
+        # End-to-end check against a fake server that enforces Qwen4 preserve_thinking replay matching.
+        class StrictThinkingCacheHandler(_FakeSwarmHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                msgs = body.get("messages") or []
+                is_canary = any("CANARY_PROBE" in str(m.get("content", "")) for m in msgs)
+                if not body.get("stream", False):
+                    self._send_json(200, {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "CANARY_OK_42"},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 32, "completion_tokens": 4,
+                                  "prompt_tokens_details": {"cached_tokens": 0}},
+                    })
+                    return
+                prompt_tokens = max(32, len(json.dumps(msgs, sort_keys=True)) // 4)
+                cached_tokens = 0
+                if not is_canary and len(msgs) > 2:
+                    assts = [m for m in msgs if m.get("role") == "assistant"]
+                    if assts and all(m.get("reasoning_content") == "thinking step " for m in assts):
+                        cached_tokens = prompt_tokens - 8
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                chunks = [
+                    {"choices": [{"delta": {"reasoning_content": "thinking step "}}]},
+                    {"choices": [{"delta": {"content": "Verified reply."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 6,
+                                              "prompt_tokens_details": {"cached_tokens": cached_tokens}}},
+                ]
+                for chunk in chunks:
+                    self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), StrictThinkingCacheHandler)
+        srv.state = dict(lock=threading.Lock(), busy=0, requests=0, disconnects=0,
+                         prefix_cache={}, canary_calls=0, canary_drift_after=None)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = soak.SwarmConfig(
+                    url=f"http://127.0.0.1:{port}",
+                    output=Path(tmp) / "think_replay.json",
+                    telemetry_path=Path(tmp) / "think_replay.jsonl",
+                    duration_s=0.8,
+                    long_workers=1,
+                    short_workers=0,
+                    vision_workers=0,
+                    chaos_interval_s=10.0,
+                    telemetry_interval_s=0.2,
+                    canary_interval_s=10.0,
+                    scale=0.01,
+                    mem_floor_mib=0.0,
+                    allow_day_window=True,
+                )
+                report = soak.run_swarm(cfg)
+                self.assertGreater(report["summary"]["cache_hits"], 0, report)
+                self.assertEqual(report["summary"]["zero_cache_failures"], 0, report)
+                self.assertEqual(report["verdict"], "PASS", report)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+    def test_short_worker_system_prompt_exceeds_prefill_frontier_grid(self):
+        """Regression for v0.43.0 Seg 1 short-worker reply_differs (prompts < 4096 had no shared frontier fallback)."""
+        self.assertEqual(soak._worker_sys_tokens("long", 1.0), 9000)
+        self.assertGreaterEqual(soak._worker_sys_tokens("short", 1.0), 4200)
+        self.assertLess(soak._worker_sys_tokens("short", 1.0), 6000)
+        self.assertEqual(soak._worker_sys_tokens("vision", 1.0), 1000)
+        for kind in ("long", "short", "vision"):
+            self.assertGreaterEqual(soak._worker_sys_tokens(kind, 0.01), 32)
+
+    def test_raw_post_and_abort_separates_first_chunk_and_inter_chunk_timeouts(self):
+        """Regression for v0.43.0 Seg 1 (hardcoded 5s timeout caused 14/16 decode_disconnect failures under queued TTFT)."""
+        import socket as sock_mod
+
+        class DelayedSSEHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                b = json.dumps({"status": "ok", "busy_sessions": 0}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                mode = body.get("mode", "slow_ttft")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    if mode == "slow_ttft":
+                        # Send keepalive before first data chunk; wait > chunk_timeout_s but < first_chunk_timeout_s.
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        time.sleep(0.30)
+                        for i in range(4):
+                            self.wfile.write(f'data: {{"i":{i}}}\n\n'.encode())
+                            self.wfile.flush()
+                            time.sleep(0.02)
+                    elif mode == "stall_after_first":
+                        self.wfile.write(b'data: {"i":0}\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.50)
+                    elif mode == "infinite_keepalive":
+                        for _ in range(10):
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                except OSError:
+                    pass
+
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), DelayedSSEHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Slow TTFT (0.30s > chunk_timeout_s=0.12s) must succeed using first_chunk_timeout_s=1.5s.
+            soak._raw_post_and_abort(
+                "127.0.0.1", port, {"mode": "slow_ttft"}, delay_s=0.0, read_chunks=3,
+                first_chunk_timeout_s=1.5, chunk_timeout_s=0.12,
+            )
+            # Stall AFTER first data chunk must fail promptly at chunk_timeout_s=0.12s.
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, sock_mod.timeout)):
+                soak._raw_post_and_abort(
+                    "127.0.0.1", port, {"mode": "stall_after_first"}, delay_s=0.0, read_chunks=3,
+                    first_chunk_timeout_s=1.5, chunk_timeout_s=0.12,
+                )
+            self.assertLess(time.monotonic() - t0, 0.45)
+            # Keepalive comments without any data chunk must still honor first_chunk_timeout_s wall-clock deadline.
+            t1 = time.monotonic()
+            with self.assertRaises((TimeoutError, sock_mod.timeout)):
+                soak._raw_post_and_abort(
+                    "127.0.0.1", port, {"mode": "infinite_keepalive"}, delay_s=0.0, read_chunks=2,
+                    first_chunk_timeout_s=0.22, chunk_timeout_s=0.12,
+                )
+            self.assertLess(time.monotonic() - t1, 0.48)
+            # inject_fault("decode_disconnect") must succeed against a delayed-TTFT server and pass >= 60s first timeout.
+            import random
+            stats = soak._SwarmStats()
+            cfg = soak.SwarmConfig(output=Path("/tmp/dd.json"), url=f"http://127.0.0.1:{port}",
+                                   request_timeout_s=120.0, allow_day_window=True)
+            seen_timeouts = []
+            orig_raw = soak._raw_post_and_abort
+
+            def spy_raw(*args, **kwargs):
+                seen_timeouts.append((kwargs.get("first_chunk_timeout_s"), kwargs.get("chunk_timeout_s")))
+                return orig_raw(*args, **kwargs)
+
+            soak._raw_post_and_abort = spy_raw
+            try:
+                rec = soak.inject_fault("decode_disconnect", cfg, "m", random.Random(3), stats, None)
+            finally:
+                soak._raw_post_and_abort = orig_raw
+            self.assertTrue(rec["ok"], rec)
+            self.assertEqual(seen_timeouts, [(120.0, 15.0)])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5)
+
+    def test_conversation_cache_mib_default_cli_and_deduplication(self):
+        """Regression for v0.43.0 Seg 1 (10 GiB default cache caused 8,656 evictions with 69.6 GiB free RAM)."""
+        self.assertIn("--conversation-cache-mib 24576", soak.SWARM_SERVER_ARGS)
+
+        cfg = soak.parse_args([
+            "out.json", "--tree", "/tmp/tree", "--engine", "/tmp/eng", "--checkpoint", "/tmp/ckpt",
+            "--conversation-cache-mib", "32768", "--allow-day-window",
+        ])
+        self.assertEqual(cfg.conversation_cache_mib, 32768)
+
+        for bad in ("0", "-1024"):
+            with self.assertRaises(SystemExit):
+                soak.parse_args([
+                    "out.json", "--url", "http://127.0.0.1:8794",
+                    "--conversation-cache-mib", bad, "--allow-day-window",
+                ])
+
+        # Override replaces space-separated or equals-separated flags without duplicating them.
+        args_replaced = soak._apply_conversation_cache_mib(soak.SWARM_SERVER_ARGS, 16384)
+        self.assertEqual(args_replaced.count("--conversation-cache-mib"), 1)
+        self.assertEqual(args_replaced[args_replaced.index("--conversation-cache-mib") + 1], "16384")
+
+        args_eq = soak._apply_conversation_cache_mib("--streams 3 --conversation-cache-mib=8192 --vision", 20480)
+        self.assertFalse(any(tok.startswith("--conversation-cache-mib=") for tok in args_eq))
+        self.assertEqual(args_eq.count("--conversation-cache-mib"), 1)
+        self.assertEqual(args_eq[args_eq.index("--conversation-cache-mib") + 1], "20480")
+
+        args_added = soak._apply_conversation_cache_mib("--streams 3 --vision", 24576)
+        self.assertEqual(args_added[-2:], ["--conversation-cache-mib", "24576"])
+
+        args_untouched = soak._apply_conversation_cache_mib("--streams 3 --conversation-cache-mib 10240", None)
+        self.assertEqual(args_untouched, ["--streams", "3", "--conversation-cache-mib", "10240"])
+
+        # Negative/zero override in SwarmConfig is also rejected in _apply_conversation_cache_mib.
+        with self.assertRaises(ValueError):
+            soak._apply_conversation_cache_mib(soak.SWARM_SERVER_ARGS, 0)
+        with self.assertRaises(ValueError):
+            soak._apply_conversation_cache_mib(soak.SWARM_SERVER_ARGS, -128)
+
 
 if __name__ == "__main__":
     unittest.main()

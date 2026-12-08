@@ -42,7 +42,7 @@ from swarm_soak_lib import (
 PORT = 8794
 SWARM_SERVER_ARGS = (
     "--streams 3 --ctx 131072 --short-streams 2 --short-ctx 16384 --prefill 4096 "
-    "--conversation-cache-mib 10240 --state-dir /tmp/soak-state --state-disk-gib 8 "
+    "--conversation-cache-mib 24576 --state-dir /tmp/soak-state --state-disk-gib 8 "
     "--state-disk-write-gib-per-day 24 --default-thinking on --thinking-answer-room 1024 "
     "--clamp-max-tokens --max-body-mib 16 --vision"
 )
@@ -65,6 +65,7 @@ class SwarmConfig:
     python: str = sys.executable
     port: int = PORT
     server_args: str = SWARM_SERVER_ARGS
+    conversation_cache_mib: int | None = None
     ready_timeout_s: float = 300.0
     duration_s: float = 24.0 * 3600.0
     long_workers: int = 3
@@ -86,6 +87,29 @@ class SwarmConfig:
     oversized_schema_nodes: int = 16500
 
 
+def _apply_conversation_cache_mib(server_args: str, cache_mib: int | None) -> list[str]:
+    """Split server_args and cleanly override --conversation-cache-mib when cache_mib is set."""
+    tokens = shlex.split(server_args or "")
+    if cache_mib is None:
+        return tokens
+    if cache_mib <= 0:
+        raise ValueError(f"--conversation-cache-mib must be positive, got {cache_mib}")
+    out = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--conversation-cache-mib":
+            skip_next = True
+            continue
+        if tok.startswith("--conversation-cache-mib="):
+            continue
+        out.append(tok)
+    out.extend(["--conversation-cache-mib", str(cache_mib)])
+    return out
+
+
 class _ServerManager:
     """Starts, restarts, and cleanly stops a managed Crucible server (--tree mode)."""
 
@@ -103,9 +127,10 @@ class _ServerManager:
 
     def start(self, stop_ev=None):
         self.stopped_for_shutdown = False
+        cmd = ([_crucible_bin(self.cfg.tree), "serve", str(self.cfg.checkpoint), "--host", "127.0.0.1",
+                "--port", str(self.cfg.port), "--engine", str(self.cfg.engine)] +
+               _apply_conversation_cache_mib(self.cfg.server_args, self.cfg.conversation_cache_mib))
         self.log_handle = open(self.log_path, "a", encoding="utf-8")
-        cmd = [_crucible_bin(self.cfg.tree), "serve", str(self.cfg.checkpoint), "--host", "127.0.0.1",
-               "--port", str(self.cfg.port), "--engine", str(self.cfg.engine)] + shlex.split(self.cfg.server_args)
         proc = subprocess.Popen(cmd, cwd=self.cfg.tree, stdout=self.log_handle, stderr=subprocess.STDOUT,
                                 start_new_session=True)
         self.process = proc
@@ -256,7 +281,8 @@ class _SwarmStats:
             return stuck
 
 
-def _raw_post_and_abort(host, port, body, delay_s, read_chunks=0):
+def _raw_post_and_abort(host, port, body, delay_s, read_chunks=0,
+                        first_chunk_timeout_s=60.0, chunk_timeout_s=15.0):
     payload = json.dumps(body).encode("utf-8")
     req = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host_header(host, port)}\r\n"
            f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
@@ -265,13 +291,23 @@ def _raw_post_and_abort(host, port, body, delay_s, read_chunks=0):
     try:
         sock.sendall(req)
         if read_chunks > 0:
-            sock.settimeout(5.0)
+            first_deadline = time.monotonic() + first_chunk_timeout_s
+            saw_first_chunk = False
             buf = b""
             while buf.count(b"data: ") < read_chunks:
+                if not saw_first_chunk:
+                    remaining = first_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("timed out")
+                    sock.settimeout(remaining)
+                else:
+                    sock.settimeout(chunk_timeout_s)
                 data = sock.recv(512)
                 if not data:
                     break
                 buf += data
+                if not saw_first_chunk and b"data: " in buf:
+                    saw_first_chunk = True
         else:
             time.sleep(delay_s)
     finally:
@@ -339,7 +375,7 @@ def _fault_cache_eviction(cfg, model, rng, stats):
 
 
 def _fault_slow_reader(host, port, model, cfg, stats):
-    conn = http.client.HTTPConnection(host, port, timeout=max(30.0, cfg.slow_pause_s + 15.0))
+    conn = http.client.HTTPConnection(host, port, timeout=max(60.0, cfg.request_timeout_s, cfg.slow_pause_s + 15.0))
     try:
         body = dict(model=model, max_tokens=24, temperature=0, stream=True,
                     messages=[dict(role="user", content="List ten short module names.")])
@@ -370,7 +406,12 @@ def inject_fault(fault_name, cfg: SwarmConfig, model: str, rng: random.Random,
     elif fault_name == "decode_disconnect":
         body = dict(model=model, max_tokens=32, temperature=0, stream=True,
                     messages=[dict(role="user", content="Write a step-by-step trace of a parser.")])
-        _raw_post_and_abort(host, port, body, delay_s=0.0, read_chunks=rng.randint(2, 5))
+        first_timeout = max(60.0, cfg.request_timeout_s)
+        chunk_timeout = min(15.0, max(5.0, cfg.request_timeout_s))
+        _raw_post_and_abort(
+            host, port, body, delay_s=0.0, read_chunks=rng.randint(2, 5),
+            first_chunk_timeout_s=first_timeout, chunk_timeout_s=chunk_timeout,
+        )
         record["ok"] = fetch_json(cfg.url, "/health", timeout=5.0)[0] == 200
     elif fault_name == "slow_reader":
         record["ok"], record["detail"] = _fault_slow_reader(host, port, model, cfg, stats)
@@ -525,32 +566,52 @@ def _valid_replay_tool_calls(tool_calls, existing_messages):
     return normalized
 
 
+def _worker_sys_tokens(kind: str, scale: float) -> int:
+    # Keep short-worker system prompts above the 4096-token prefill frontier grid at full scale so Turn 0
+    # captures a 4096 Shared frontier fallback if rare Qwen4 whitespace/BPE drift rejects the tail, while
+    # staying well within short_ctx=16384 (~4.8K..8.8K across 6 turns). Vision keeps 1000 (<4096).
+    base = 9000 if kind == "long" else (4200 if kind == "short" else 1000)
+    return max(32, int(base * scale))
+
+
 def _append_assistant_reply(turn_messages, res):
-    """Append assistant reply (preserving tool_calls + role=tool results) and report whether prefix stays cacheable."""
+    """Append assistant reply (preserving reasoning_content and tool_calls) and report cacheability."""
     raw_calls = res.get("tool_calls") or []
     content = res.get("content") or ""
+    reasoning = res.get("reasoning") or ""
     if raw_calls:
         calls = _valid_replay_tool_calls(raw_calls, turn_messages)
         if calls is None:
             # Truncated or malformed tool call cannot be replayed verbatim; preserve text and skip next cache assert.
-            return turn_messages + [dict(role="assistant", content=content or "ok")], False
+            asst = dict(role="assistant", content=content or "ok")
+            if reasoning:
+                asst["reasoning_content"] = reasoning
+            return turn_messages + [asst], False
         asst = dict(role="assistant", content=content or None, tool_calls=calls)
+        if reasoning:
+            asst["reasoning_content"] = reasoning
         tool_msgs = [
             dict(role="tool", tool_call_id=c["id"], name=c["function"]["name"], content='{"status":"ok"}')
             for c in calls
         ]
         return turn_messages + [asst] + tool_msgs, True
     if not content:
-        # Synthetic "ok" diverges from the engine's saved empty-content tail.
-        return turn_messages + [dict(role="assistant", content="ok")], False
-    return turn_messages + [dict(role="assistant", content=content)], True
+        # Synthetic "ok" (or unclosed thinking) diverges from the engine's saved tail.
+        asst = dict(role="assistant", content="ok")
+        if reasoning:
+            asst["reasoning_content"] = reasoning
+        return turn_messages + [asst], False
+    asst = dict(role="assistant", content=content)
+    if reasoning:
+        asst["reasoning_content"] = reasoning
+    return turn_messages + [asst], True
 
 
 def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Event,
                  stats: _SwarmStats, manager: _ServerManager | None):
     rng = random.Random(cfg.seed + sum(ord(c) for c in name) * 31)
     tools = tool_specs(23, strict=(kind == "long"))
-    sys_tokens = max(32, int((9000 if kind == "long" else 1000) * cfg.scale))
+    sys_tokens = _worker_sys_tokens(kind, cfg.scale)
     sys_msg = dict(role="system", content=f"[{name}] " + synthetic_lines(rng, sys_tokens * CHARS_PER_TOKEN))
     messages, prev_prompt_tokens, turn_idx = [sys_msg], 0, 0
     seen_epoch, _ = stats.cache_state()
@@ -826,6 +887,8 @@ def parse_args(argv=None):
     p.add_argument("--checkpoint", type=Path, default=None, help="Model checkpoint directory (with --tree)")
     p.add_argument("--port", type=int, default=PORT, help="Isolated soak port (default 8794, never 8790)")
     p.add_argument("--server-args", default=SWARM_SERVER_ARGS, help="Server flags when managing --tree")
+    p.add_argument("--conversation-cache-mib", type=int, default=None,
+                   help="Override --conversation-cache-mib for managed --tree server (default 24576 in server-args)")
     p.add_argument("--duration-hours", type=float, default=None, help="Soak duration in hours (default 24.0)")
     p.add_argument("--duration-seconds", type=float, default=None, help="Soak duration in seconds (overrides hours)")
     p.add_argument("--long-workers", type=int, default=3)
@@ -845,6 +908,8 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if bool(args.url) == bool(args.tree) or (args.tree and not (args.engine and args.checkpoint)):
         p.error("Provide --url, or --tree together with --engine and --checkpoint.")
+    if args.conversation_cache_mib is not None and args.conversation_cache_mib <= 0:
+        p.error("--conversation-cache-mib must be positive.")
     try:
         validate_target_port(url=args.url, port=args.port)
     except ValueError as exc:
@@ -854,7 +919,8 @@ def parse_args(argv=None):
     return SwarmConfig(
         output=args.output, telemetry_path=args.telemetry, url=args.url, model=args.model,
         tree=args.tree, engine=args.engine, checkpoint=args.checkpoint, port=args.port,
-        server_args=args.server_args, duration_s=duration_s, long_workers=args.long_workers,
+        server_args=args.server_args, conversation_cache_mib=args.conversation_cache_mib,
+        duration_s=duration_s, long_workers=args.long_workers,
         short_workers=args.short_workers, vision_workers=args.vision_workers,
         chaos_interval_s=args.chaos_interval_s, telemetry_interval_s=args.telemetry_interval_s,
         canary_interval_s=args.canary_interval_s, stuck_threshold_s=args.stuck_threshold_s,
