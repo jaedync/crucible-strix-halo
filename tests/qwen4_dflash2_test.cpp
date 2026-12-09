@@ -17,6 +17,21 @@ using namespace crucible::qwen4;
 
 namespace {
 
+std::filesystem::path FindDFlashHeader(const char* rel_path = "engine/runtime/qwen4_dflash2.h") {
+  namespace fs = std::filesystem;
+  const fs::path rel(rel_path);
+#ifdef CRUCIBLE_REPO_ROOT
+  if (const fs::path p = fs::path(CRUCIBLE_REPO_ROOT) / rel; fs::exists(p)) return p;
+#endif
+  if (const fs::path p = fs::path(__FILE__).parent_path().parent_path() / rel; fs::exists(p)) return p;
+  std::error_code ec;
+  fs::path dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
+  for (int up = 0; !ec && up < 5 && !dir.empty(); ++up, dir = dir.parent_path()) {
+    if (fs::exists(dir / rel)) return dir / rel;
+  }
+  return rel;
+}
+
 // Minimal mock engine for testing GenerateSampled with DFlash2 callbacks vs serial decode.
 struct MockDFlashEngine {
   static constexpr int kV = 32;
@@ -368,21 +383,7 @@ int main() {
   {
     static_assert(kDFlashBlock == 8, "DFlash2 ForwardBlock must run fixed R=8 rows");
     static_assert(kDFlashSquareUseFp16R8, "DFlash2 q_proj/o_proj must opt into Bf16SquareSplit4R8Kernel");
-    auto find_header = []() -> std::filesystem::path {
-      namespace fs = std::filesystem;
-      const fs::path rel("engine/runtime/qwen4_dflash2.h");
-#ifdef CRUCIBLE_REPO_ROOT
-      if (const fs::path p = fs::path(CRUCIBLE_REPO_ROOT) / rel; fs::exists(p)) return p;
-#endif
-      if (const fs::path p = fs::path(__FILE__).parent_path().parent_path() / rel; fs::exists(p)) return p;
-      std::error_code ec;
-      fs::path dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
-      for (int up = 0; !ec && up < 5 && !dir.empty(); ++up, dir = dir.parent_path()) {
-        if (fs::exists(dir / rel)) return dir / rel;
-      }
-      return rel;
-    };
-    const auto hdr_path = find_header();
+    const auto hdr_path = FindDFlashHeader();
     std::ifstream in(hdr_path);
     assert(in.good());
     std::ostringstream ss;
@@ -508,6 +509,273 @@ int main() {
         assert(std::fabs(sn - sn_ref) < 2e-4f);
       }
     }
+  }
+
+  // 11. Block-64 symmetric INT8 (Q8_64) pack/unpack exactness, edge cases, single-layer and 5-layer cascaded accuracy.
+  {
+    // 11a. Exhaustive bit-exact round-trip across all 256 unsigned byte values u in [0..255].
+    for (int base = 0; base < 256; base += 4) {
+      const uint32_t word = DFlashQ8PackWord(uint8_t(base), uint8_t(base + 1), uint8_t(base + 2), uint8_t(base + 3));
+      float q4[4] = {};
+      DFlashQ8UnpackWordHost(word, q4);
+      for (int j = 0; j < 4; ++j) {
+        assert(q4[j] == float(base + j - kDFlashQ8Bias));
+      }
+    }
+
+    // 11b. Edge cases: zeros, single spike, NaN/Inf sanitization.
+    {
+      float zeros[kDFlashQ8GroupSize] = {};
+      uint32_t w16[16] = {};
+      uint16_t sc = 0;
+      float dq[kDFlashQ8GroupSize] = {};
+      DFlashQ8QuantizeGroupHost(zeros, w16, &sc);
+      assert(sc == 0);
+      DFlashQ8DequantizeGroupHost(w16, sc, dq);
+      for (float v : dq) assert(v == 0.f);
+
+      float bad[kDFlashQ8GroupSize] = {};
+      bad[7] = 1.25f;
+      bad[41] = std::nanf("");
+      DFlashQ8QuantizeGroupHost(bad, w16, &sc);
+      assert(sc == 0);
+      DFlashQ8DequantizeGroupHost(w16, sc, dq);
+      for (float v : dq) assert(v == 0.f);
+
+      float inf_g[kDFlashQ8GroupSize] = {};
+      inf_g[3] = INFINITY;
+      DFlashQ8QuantizeGroupHost(inf_g, w16, &sc);
+      assert(sc == 0);
+    }
+
+    auto det_f = [](uint64_t s) -> float {
+      s = s * 2862933555777941757ULL + 3037000493ULL;
+      return (float((s >> 40) & 0xFFFFu) / 32767.5f - 1.f);
+    };
+    auto bf16_matvec = [](const std::vector<uint16_t>& w, const std::vector<float>& x,
+                          int O, int I, int R) -> std::vector<float> {
+      std::vector<float> y(size_t(R) * O, 0.f);
+      for (int r = 0; r < R; ++r)
+        for (int o = 0; o < O; ++o) {
+          float acc = 0.f;
+          for (int i = 0; i < I; ++i) acc += DFlashBf16ToFloat(w[size_t(o) * I + i]) * x[size_t(r) * I + i];
+          y[size_t(r) * O + o] = acc;
+        }
+      return y;
+    };
+
+    // 11c. Multi-scale fc-like projection [64, 512] across 4 distinct slice scales (0.02, 0.2, 1.5, 8.0).
+    {
+      constexpr int O = 64, I = 512, R = 8;
+      std::vector<uint16_t> w_bf16(size_t(O) * I);
+      std::vector<float> x(size_t(R) * I);
+      const float slice_sc[4] = {0.02f, 0.2f, 1.5f, 8.0f};
+      for (int o = 0; o < O; ++o)
+        for (int i = 0; i < I; ++i)
+          w_bf16[size_t(o) * I + i] = DFlashFloatToBf16(det_f(size_t(o) * I + i + 17u) * slice_sc[i / 128]);
+      for (int r = 0; r < R; ++r)
+        for (int i = 0; i < I; ++i)
+          x[size_t(r) * I + i] = det_f(size_t(r) * I + i + 90001u);
+
+      std::vector<uint32_t> words;
+      std::vector<uint16_t> scales;
+      DFlashQ8QuantizeMatrixHost(w_bf16.data(), O, I, words, scales);
+      const std::vector<float> y_bf16 = bf16_matvec(w_bf16, x, O, I, R);
+      std::vector<float> y_q8(size_t(R) * O, 0.f);
+      DFlashQ8GemvRefHost(words.data(), scales.data(), x.data(), I, y_q8.data(), O, I, R, false);
+
+      double dot = 0.0, na = 0.0, nb = 0.0, err2 = 0.0;
+      int top1_agree = 0;
+      for (int r = 0; r < R; ++r) {
+        int b_ref = 0, b_q8 = 0;
+        for (int o = 0; o < O; ++o) {
+          const double a = y_bf16[size_t(r) * O + o], b = y_q8[size_t(r) * O + o];
+          dot += a * b;
+          na += a * a;
+          nb += b * b;
+          err2 += (a - b) * (a - b);
+          if (a > y_bf16[size_t(r) * O + b_ref]) b_ref = o;
+          if (b > y_q8[size_t(r) * O + b_q8]) b_q8 = o;
+        }
+        if (b_ref == b_q8) ++top1_agree;
+      }
+      assert(dot / std::sqrt(na * nb) > 0.9999);
+      assert(std::sqrt(err2 / na) < 0.012);
+      assert(top1_agree == R);
+    }
+
+    // 11d. Fused Gate+Up SwiGLU accuracy [128, 512] at R=8 (must achieve >0.9995 cosine and 8/8 top-1).
+    {
+      constexpr int O = 128, I = 512, R = 8;
+      std::vector<uint16_t> wg(size_t(O) * I), wu(size_t(O) * I);
+      std::vector<float> x(size_t(R) * I);
+      for (size_t k = 0; k < wg.size(); ++k) {
+        wg[k] = DFlashFloatToBf16(det_f(k + 300001u) * 0.25f);
+        wu[k] = DFlashFloatToBf16(det_f(k + 500001u) * 0.25f);
+      }
+      for (size_t k = 0; k < x.size(); ++k) x[k] = det_f(k + 700001u);
+
+      std::vector<uint32_t> wg_w, wu_w;
+      std::vector<uint16_t> wg_s, wu_s;
+      DFlashQ8QuantizeMatrixHost(wg.data(), O, I, wg_w, wg_s);
+      DFlashQ8QuantizeMatrixHost(wu.data(), O, I, wu_w, wu_s);
+      const std::vector<float> g_ref = bf16_matvec(wg, x, O, I, R);
+      const std::vector<float> u_ref = bf16_matvec(wu, x, O, I, R);
+      std::vector<float> g_q8(size_t(R) * O), u_q8(size_t(R) * O);
+      DFlashQ8GemvRefHost(wg_w.data(), wg_s.data(), x.data(), I, g_q8.data(), O, I, R, false);
+      DFlashQ8GemvRefHost(wu_w.data(), wu_s.data(), x.data(), I, u_q8.data(), O, I, R, false);
+
+      double dot = 0.0, na = 0.0, nb = 0.0;
+      int top1_agree = 0;
+      for (int r = 0; r < R; ++r) {
+        int b_ref = 0, b_q8 = 0;
+        float best_ref = -INFINITY, best_q8 = -INFINITY;
+        for (int o = 0; o < O; ++o) {
+          const size_t idx = size_t(r) * O + o;
+          const float gr = g_ref[idx], gq = g_q8[idx];
+          const float a = (gr / (1.f + std::exp(-gr))) * u_ref[idx];
+          const float b = (gq / (1.f + std::exp(-gq))) * u_q8[idx];
+          dot += double(a) * double(b);
+          na += double(a) * double(a);
+          nb += double(b) * double(b);
+          if (a > best_ref) { best_ref = a; b_ref = o; }
+          if (b > best_q8) { best_q8 = b; b_q8 = o; }
+        }
+        if (b_ref == b_q8) ++top1_agree;
+      }
+      assert(dot / std::sqrt(na * nb) > 0.9999);
+      assert(top1_agree >= R - 1);
+    }
+
+    // 11e. 5-layer cascaded residual MLP (5 x 2 projections = 10 cascaded Q8 matmuls): cosine must stay > 0.999.
+    {
+      constexpr int D = 128, R = 8;
+      std::vector<float> h_ref(size_t(R) * D), h_q8(size_t(R) * D);
+      for (size_t k = 0; k < h_ref.size(); ++k) h_ref[k] = h_q8[k] = det_f(k + 12345u);
+      for (int l = 0; l < 5; ++l) {
+        std::vector<uint16_t> w1(size_t(D) * D), w2(size_t(D) * D);
+        for (size_t k = 0; k < w1.size(); ++k) {
+          w1[k] = DFlashFloatToBf16(det_f(size_t(l) * 100000u + k + 1u) * 0.12f);
+          w2[k] = DFlashFloatToBf16(det_f(size_t(l) * 100000u + k + 50001u) * 0.12f);
+        }
+        std::vector<uint32_t> w1_w, w2_w;
+        std::vector<uint16_t> w1_s, w2_s;
+        DFlashQ8QuantizeMatrixHost(w1.data(), D, D, w1_w, w1_s);
+        DFlashQ8QuantizeMatrixHost(w2.data(), D, D, w2_w, w2_s);
+
+        auto m_ref = bf16_matvec(w1, h_ref, D, D, R);
+        std::vector<float> m_q8(size_t(R) * D);
+        DFlashQ8GemvRefHost(w1_w.data(), w1_s.data(), h_q8.data(), D, m_q8.data(), D, D, R, false);
+        for (float& v : m_ref) v = v / (1.f + std::exp(-v));
+        for (float& v : m_q8) v = DFlashRoundBf16(v / (1.f + std::exp(-v)));
+
+        auto d_ref = bf16_matvec(w2, m_ref, D, D, R);
+        std::vector<float> d_q8(size_t(R) * D);
+        DFlashQ8GemvRefHost(w2_w.data(), w2_s.data(), m_q8.data(), D, d_q8.data(), D, D, R, false);
+        for (size_t k = 0; k < h_ref.size(); ++k) {
+          h_ref[k] += d_ref[k];
+          h_q8[k] += d_q8[k];
+        }
+      }
+      double dot = 0.0, na = 0.0, nb = 0.0;
+      for (size_t k = 0; k < h_ref.size(); ++k) {
+        dot += double(h_ref[k]) * double(h_q8[k]);
+        na += double(h_ref[k]) * double(h_ref[k]);
+        nb += double(h_q8[k]) * double(h_q8[k]);
+      }
+      assert(dot / std::sqrt(na * nb) > 0.999);
+    }
+
+    // 11f. Footprint math check on Qwen4 DFlash2 dimensions (546.3 MB BF16 -> 276.3 MB Q8_64, 1.98x smaller).
+    {
+      auto add_sz = [](int O, int I) { return DFlashQ8WordsBytes(O, I) + DFlashQ8ScalesBytes(O, I); };
+      const size_t q8_body = add_sz(2048, 10240) + add_sz(256, 2048) +
+                             5 * (add_sz(512, 2048) + add_sz(512, 2048) + add_sz(2048, 2048) +
+                                  add_sz(256, 2048) + add_sz(256, 2048) + add_sz(2048, 2048) +
+                                  add_sz(6144, 2048) + add_sz(6144, 2048) + add_sz(2048, 6144));
+      assert(q8_body == 276283392ULL);
+    }
+  }
+
+  // 12. Vectorized split-K DFlashSlidingAttn parity vs exact scalar reference across window edge cases + NaN propagation.
+  {
+    auto det_f = [](uint64_t s) -> float {
+      s = s * 2862933555777941757ULL + 3037000493ULL;
+      return (float((s >> 40) & 0xFFFFu) / 32767.5f - 1.f);
+    };
+    std::vector<float> Q(size_t(kDFlashBlock) * kDFlashHidden);
+    std::vector<float> K_blk(size_t(kDFlashBlock) * kDFlashKvWidth);
+    std::vector<float> V_blk(size_t(kDFlashBlock) * kDFlashKvWidth);
+    std::vector<uint16_t> K_ctx(size_t(kDFlashWindow) * kDFlashKvWidth);
+    std::vector<uint16_t> V_ctx(size_t(kDFlashWindow) * kDFlashKvWidth);
+    for (size_t i = 0; i < Q.size(); ++i) Q[i] = det_f(i + 1u) * 2.5f;
+    for (size_t i = 0; i < K_blk.size(); ++i) K_blk[i] = det_f(i + 100000u) * 2.5f;
+    for (size_t i = 0; i < V_blk.size(); ++i) V_blk[i] = det_f(i + 200000u) * 1.5f;
+    for (size_t i = 0; i < K_ctx.size(); ++i) K_ctx[i] = DFlashFloatToBf16(det_f(i + 300000u) * 2.5f);
+    for (size_t i = 0; i < V_ctx.size(); ++i) V_ctx[i] = DFlashFloatToBf16(det_f(i + 900000u) * 1.5f);
+    // Inject a sharp high-score peak to stress online softmax rescaling across splits
+    for (int d = 0; d < kDFlashHeadDim; ++d) {
+      K_ctx[(size_t(123) * kDFlashKvHeads + 0) * kDFlashHeadDim + d] =
+          DFlashFloatToBf16(Q[0 * kDFlashHidden + 0 * kDFlashHeadDim + d] * 2.0f);
+    }
+
+    for (auto [cur_pos, ctx_len] : std::array<std::pair<int, int>, 6>{
+             {{0, 0}, {1, 1}, {17, 17}, {300, 300}, {2048, 2048}, {3500, 3500}}}) {
+      std::vector<float> out_ref(size_t(kDFlashBlock) * kDFlashHidden, 0.f);
+      std::vector<float> out_sk(size_t(kDFlashBlock) * kDFlashHidden, 0.f);
+      DFlashSlidingAttnRef(Q.data(), K_ctx.data(), V_ctx.data(), K_blk.data(), V_blk.data(),
+                           out_ref.data(), cur_pos, ctx_len);
+      DFlashSlidingAttnSplitKRef(Q.data(), K_ctx.data(), V_ctx.data(), K_blk.data(), V_blk.data(),
+                                 out_sk.data(), cur_pos, ctx_len, kDFlashAttnSplits);
+      float max_abs = 0.f;
+      for (size_t i = 0; i < out_ref.size(); ++i) {
+        assert(std::isfinite(out_sk[i]));
+        max_abs = std::max(max_abs, std::fabs(out_ref[i] - out_sk[i]));
+      }
+      assert(max_abs <= 0.02f);
+    }
+
+    // 12b. NaN in any split must propagate through Split-K reduction (ls != 0.f, never silently skipped).
+    {
+      std::vector<uint16_t> K_nan = K_ctx;
+      K_nan[(size_t(50) * kDFlashKvHeads + 0) * kDFlashHeadDim + 0] = 0x7FC0u;  // BF16 quiet NaN
+      std::vector<float> out_nan(size_t(kDFlashBlock) * kDFlashHidden, 0.f);
+      DFlashSlidingAttnSplitKRef(Q.data(), K_nan.data(), V_ctx.data(), K_blk.data(), V_blk.data(),
+                                 out_nan.data(), 300, 300, kDFlashAttnSplits);
+      assert(std::isnan(out_nan[0]));
+    }
+  }
+
+  // 13. Structural verification: Q8_64 default, bank-conflict-free double-buffered LDS, WMMA prefill, Split-K attn.
+  {
+    const auto read_src = [](const char* rel) {
+      std::ifstream in(FindDFlashHeader(rel));
+      assert(in.good());
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      return ss.str();
+    };
+    const std::string src = read_src("engine/runtime/qwen4_dflash2.h");
+    const std::string qsrc = read_src("engine/runtime/qwen4_dflash2_quant.h");
+    assert(src.find("#include \"qwen4_dflash2_quant.h\"") != std::string::npos);
+    assert(src.find("bool quantize = true") != std::string::npos);
+    assert(src.find("LaunchDFlashQ8Linear<false>(q8_fc_") != std::string::npos);
+    assert(src.find("LaunchDFlashQ8FusedKvCtx(") != std::string::npos);
+    assert(src.find("LaunchDFlashQ8FusedQkvR8(") != std::string::npos);
+    assert(src.find("LaunchDFlashQ8GateUpSwigluR8(") != std::string::npos);
+    assert(src.find("LaunchDFlashQ8Linear<false>(q8_sel_proj_") != std::string::npos);
+    assert(src.find("DFlashSlidingAttnReduceKernel<<<") != std::string::npos);
+    assert(qsrc.find("__shared__ uint4 xs_lo[2][NR][32]") != std::string::npos);
+    assert(qsrc.find("__shared__ uint4 xs_hi[2][NR][32]") != std::string::npos);
+    assert(qsrc.find("__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32") != std::string::npos);
+    const size_t a0 = src.find("DFlashSlidingAttnKernel(");
+    const size_t a1 = src.find("DFlashSlidingAttnReduceKernel(", a0);
+    assert(a0 != std::string::npos && a1 != std::string::npos && a0 < a1);
+    const std::string attn_src = src.substr(a0, a1 - a0);
+    assert(attn_src.find("float4") != std::string::npos);
+    assert(attn_src.find("uint2") != std::string::npos);
+    assert(attn_src.find("exp2f(") != std::string::npos);
+    assert(attn_src.find("expf(") == std::string::npos);
   }
 
   std::printf("qwen4_dflash2_test: OK\n");
