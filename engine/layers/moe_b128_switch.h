@@ -39,12 +39,15 @@ inline constexpr bool MoeSgCtlNeeded(int mode) { return mode == kMoeB128Stream |
 // The research shapes of moe-r35 and moe-r35b (modes 4 to 11 and 13 to 24 of those branches) are bench variants
 // (bench/moe_sg_engine.hip BenchShape).
 struct MoeSgShape {
-  int depth, np, waves = 0, opt = 0, grid = 0;
+  int depth, np, waves = 0, opt = 0, grid = 0, cbd = 1, packed_grid = 0;
 };
 inline constexpr MoeSgShape MoeSgModeShape(int mode) {
 #ifdef QWEN4_MODEL_TARGET
   // Qwen4 has kHidden=2048 (steps=32) and kMoeInter=512 (steps=8): D=4 divides both 32 and 8 (D=5 traps).
-  return mode == kMoeB128Hold ? MoeSgShape{4, 3, 6, 16 << 8 | 27, 50} : MoeSgShape{2, 1};
+  // NP=2 adds compact 2-row and 4-row K4 bodies so 2..4-row routed experts at R=8..16 avoid the 8-row body;
+  // cbd=2 merges 2 down column blocks (8 KB, 16 steps) to halve down-unit atomics and fences;
+  // packed_grid=60 caps R=9..16 persistent blocks below 2/CU (80) to curb global atomic and L2 contention.
+  return mode == kMoeB128Hold ? MoeSgShape{4, 2, 6, 16 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
 #else
   return mode == kMoeB128Hold ? MoeSgShape{5, 3, 6, 20 << 8 | 27, 50} : MoeSgShape{2, 1};
 #endif
@@ -55,10 +58,11 @@ inline constexpr bool MoeSgHoldsLookahead(int mode) {
   return MoeSgCtlNeeded(mode) && (MoeSgModeShape(mode).opt & 8) != 0;
 }
 
-// The grid cap of a mode for a pass (0: none). The cap is for the verify passes (2..8 rows); the packed passes
-// (9..16 rows, R = 8) keep the full grid, where the cap did not help (bench R 12 and 16).
+// The grid cap of a mode for a pass (0: none). Verify passes (2..8 rows) use `grid`; packed passes (9..16 rows)
+// use `packed_grid` (0 = full grid on Flash-Next, 60 blocks on Qwen4).
 inline constexpr int MoeSgGridCap(int mode, int pass_rows) {
-  return pass_rows <= 8 ? MoeSgModeShape(mode).grid : 0;
+  const MoeSgShape s = MoeSgModeShape(mode);
+  return pass_rows <= 8 ? s.grid : s.packed_grid;
 }
 
 // The grid of the stream-grid launch (moe_sg.h): `cap` persistent blocks, or fewer if not all are resident (`per`
