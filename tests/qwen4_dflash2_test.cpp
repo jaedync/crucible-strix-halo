@@ -165,6 +165,38 @@ void TestSampledDFlashParity() {
   assert(commit_calls == calls - empty_calls);
   assert(r_cut.ids == r_serial.ids);
   assert(cut_emitted == ref_emitted);
+
+  // 4. Adaptive confidence trimming (variable depth 1..7) preserves exact sampled token stream and reduces verified rows.
+  MockDFlashEngine adap_eng;
+  NoopMetrics m3;
+  std::vector<int> adap_emitted;
+  int adap_committed = int(prompt.size());
+  long fixed_attempted = 0, adap_attempted = 0;
+  SampledGenerationOptions adap_opt = df_opt;
+  adap_opt.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+    auto full = df_opt.dflash_draft(anchor, cur_pos, limit);
+    fixed_attempted += int(full.size());
+    std::array<int, kDFlashProposals> toks{};
+    std::array<float, kDFlashProposals> margins{};
+    for (int i = 0; i < kDFlashProposals; ++i) {
+      toks[size_t(i)] = i < int(full.size()) ? full[size_t(i)] : -1;
+      margins[size_t(i)] = (i < 3) ? 4.5f : 0.4f;  // high confidence on first 3, low confidence on tail
+    }
+    const int keep = std::min(limit, DFlashAdaptiveProposalCount(toks.data(), margins.data(), kDFlashProposals, 0.30f));
+    adap_attempted += keep;
+    return std::vector<int>(toks.begin(), toks.begin() + keep);
+  };
+  adap_opt.dflash_commit = [&](int pos0, int count) {
+    assert(pos0 == adap_committed);
+    assert(count >= 1);
+    adap_committed = pos0 + count;
+  };
+  auto r_adap = GenerateSampled(adap_eng, prompt, adap_opt, stk.data(), carry.data(), copy,
+                                [&](int t) { adap_emitted.push_back(t); }, m3);
+  assert(r_adap.ids == r_serial.ids);
+  assert(adap_emitted == ref_emitted);
+  assert(adap_committed == int(adap_eng.Length()));
+  assert(adap_attempted < fixed_attempted);
 }
 
 void TestServeDFlashSettings() {
@@ -365,6 +397,99 @@ int main() {
     };
     assert(has_opt_in("L.q_proj"));
     assert(has_opt_in("L.o_proj"));
+
+    // 8. Overhead removal structural checks:
+    //    (a) Last layer writes directly to proposal_hidden_out (no 56 KB D2D hipMemcpyAsync).
+    assert(src.find("hipMemcpyAsync(proposal_hidden_out") == std::string::npos);
+    //    (b) DFlashCtxKvWriteKernel / DFlashBlockQkNormRopeKernel use precomputed rope_inv_freq + cosf/sinf, not FP64 pow/cos/sin.
+    const size_t kv_pos = src.find("DFlashCtxKvWriteKernel(");
+    const size_t attn_pos = src.find("DFlashSlidingAttnKernel(");
+    assert(kv_pos != std::string::npos && attn_pos != std::string::npos && kv_pos < attn_pos);
+    const std::string rope_kernels = src.substr(kv_pos, attn_pos - kv_pos);
+    assert(rope_kernels.find("pow(") == std::string::npos);
+    assert(rope_kernels.find("cos(ang)") == std::string::npos);
+    assert(rope_kernels.find("sin(ang)") == std::string::npos);
+    assert(rope_kernels.find("DFlashRopeCosSin(") != std::string::npos);
+    //    (c) DFlashDraft passes nullptr for choice to skip unused DraftQChoiceKernel / Bf16DraftQChoiceKernel.
+    const auto engine_path = hdr_path.parent_path().parent_path() / "engine.hip";
+    std::ifstream ein(engine_path);
+    assert(ein.good());
+    std::ostringstream ess;
+    ess << ein.rdbuf();
+    const std::string esrc = ess.str();
+    const size_t df_pos = esrc.find("DFlashDraft(");
+    assert(df_pos != std::string::npos);
+    const size_t df_end = esrc.find("Mark(\"dflash_head\")", df_pos);
+    assert(df_end != std::string::npos);
+    const std::string df_body = esrc.substr(df_pos, df_end - df_pos);
+    assert(df_body.find("bf16_draft_q_->Score(x_, xh_, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr)") !=
+           std::string::npos);
+    assert(df_body.find("draft_q_->Score(hg.jobs[0].xh, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr)") !=
+           std::string::npos);
+  }
+
+  // 9. Selector per-slot margins and adaptive verify depth trimming (lossless for greedy & sampled).
+  {
+    int out_m[P] = {};
+    float margins_m[P] = {};
+    DFlashSelectorGreedyWalkRef(cand_ids, unary, hproj, pred_cb.data(), succ_cb.data(), 1, P, K, R, out_m, margins_m);
+    assert(out_m[0] == 3 && out_m[1] == 6);
+    // Slot 0: scores are cand 2 -> 1.0, cand 3 -> 2.9, cand 4 -> 0.5 => margin = 2.9 - 1.0 = 1.9
+    assert(std::fabs(margins_m[0] - 1.9f) < 1e-5f);
+    // Slot 1: scores are cand 5 -> 1.0, cand 6 -> 3.8, cand 7 -> 0.2 => margin = 3.8 - 1.0 = 2.8
+    assert(std::fabs(margins_m[1] - 2.8f) < 1e-5f);
+
+    // Single valid candidate gives INFINITY margin; NaN candidate alongside valid gives 0 margin.
+    int one_id[1 * K] = {3, -1, -1};
+    float one_u[1 * K] = {1.0f, -INFINITY, -INFINITY};
+    int one_out[1] = {};
+    float one_m[1] = {};
+    DFlashSelectorGreedyWalkRef(one_id, one_u, hproj, pred_cb.data(), succ_cb.data(), 1, 1, K, R, one_out, one_m);
+    assert(one_out[0] == 3 && std::isinf(one_m[0]) && one_m[0] > 0.f);
+    int nan_cid[1 * K] = {3, 4, -1};
+    float nan_u[1 * K] = {1.0f, std::nanf(""), -INFINITY};
+    DFlashSelectorGreedyWalkRef(nan_cid, nan_u, hproj, pred_cb.data(), succ_cb.data(), 1, 1, K, R, one_out, one_m);
+    assert(one_out[0] == 3 && one_m[0] == 0.f);
+
+    const std::array<int, kDFlashProposals> toks{10, 11, 12, 13, 14, 15, 16};
+    const std::array<float, kDFlashProposals> hi_m{9.f, 9.f, 9.f, 9.f, 9.f, 9.f, 9.f};
+    const std::array<float, kDFlashProposals> med_m{3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f};
+    const std::array<float, kDFlashProposals> lo_m{0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    // Explicit 0 disables cutoff (baseline R=8).
+    assert(DFlashAdaptiveProposalCount(toks.data(), lo_m.data(), kDFlashProposals, 0.f, 0.f) == 7);
+    // High confidence keeps all 7 at draft_q=0.30.
+    assert(DFlashAdaptiveProposalCount(toks.data(), hi_m.data(), kDFlashProposals, 0.30f, 0.f) == 7);
+    // Medium confidence (p=0.75): 0.75^4=0.316 >= 0.30, 0.75^5=0.237 < 0.30 -> trims to 4.
+    assert(DFlashAdaptiveProposalCount(toks.data(), med_m.data(), kDFlashProposals, 0.30f, 0.f) == 4);
+    // Low confidence (p=0.35): keeps slot 0 only (R=2 instead of R=8).
+    assert(DFlashAdaptiveProposalCount(toks.data(), lo_m.data(), kDFlashProposals, 0.30f, 0.f) == 1);
+    // Explicit margin threshold trims at first tail slot below threshold, and NaN margin fails closed.
+    const std::array<float, kDFlashProposals> mix_m{5.f, 4.f, 3.f, 1.5f, 5.f, 5.f, 5.f};
+    assert(DFlashAdaptiveProposalCount(toks.data(), mix_m.data(), kDFlashProposals, 0.f, 2.0f) == 3);
+    const std::array<float, kDFlashProposals> nan_m{5.f, 4.f, std::nanf(""), 5.f, 5.f, 5.f, 5.f};
+    assert(DFlashAdaptiveProposalCount(toks.data(), nan_m.data(), kDFlashProposals, 0.f, 2.0f) == 2);
+    assert(DFlashAdaptiveProposalCount(toks.data(), nan_m.data(), kDFlashProposals, 0.01f, 0.f) == 2);
+    // NaN row (token[0] == -1) always returns 0.
+    const std::array<int, kDFlashProposals> empty_t{-1, -1, -1, -1, -1, -1, -1};
+    assert(DFlashAdaptiveProposalCount(empty_t.data(), hi_m.data(), kDFlashProposals, 0.30f, 0.f) == 0);
+  }
+
+  // 10. Precomputed DFlash2 RoPE inverse-frequency table parity against FP64 reference.
+  {
+    float rope_inv[kDFlashRopePairs] = {};
+    DFlashFillRopeInvFreqHost(rope_inv);
+    for (int pos : {0, 1, 17, 512, 2047, 4096}) {
+      for (int i = 0; i < kDFlashRopePairs; ++i) {
+        float cs = 0.f, sn = 0.f;
+        DFlashRopeCosSin(rope_inv, pos, i, cs, sn);
+        const double inv_ref = std::pow(kDFlashRopeTheta, -2.0 * double(i) / double(kDFlashHeadDim));
+        const double ang_ref = double(pos) * inv_ref;
+        const float cs_ref = static_cast<float>(std::cos(ang_ref));
+        const float sn_ref = static_cast<float>(std::sin(ang_ref));
+        assert(std::fabs(cs - cs_ref) < 2e-4f);
+        assert(std::fabs(sn - sn_ref) < 2e-4f);
+      }
+    }
   }
 
   std::printf("qwen4_dflash2_test: OK\n");

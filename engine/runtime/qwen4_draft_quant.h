@@ -285,7 +285,7 @@ class Bf16DraftQuantHead {
     Bf16DraftQTopKKernel<<<n, 32, 0, stream>>>(maxima_, blocks_, chosen_);
     Bf16DraftQRescoreKernel<<<dim3(16, kDraftQBlocks, n), 256, 0, stream>>>(W_bf16_, xh_scratch, ids, chosen_, V,
                                                                             logits, rescored_);
-    Bf16DraftQChoiceKernel<<<n, 256, 0, stream>>>(rescored_, chosen_, ids, choice);
+    if (choice) Bf16DraftQChoiceKernel<<<n, 256, 0, stream>>>(rescored_, chosen_, ids, choice);
   }
 
   int Bits() const { return bits_; }

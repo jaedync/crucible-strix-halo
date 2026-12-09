@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "draft_accept.h"
 #include "draft_policy.h"
 #include "draft_stop.h"
 
@@ -49,10 +50,37 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
       const bool full_head = (o.draft_head == "full");
       const auto props = eng.DFlashDraft(gen.back(), static_cast<int>(base), full_head);
       st.End(StepsT::kMtpFirst, dflash_block);
-      // Cut at the first negative id (NaN drafter row): zero drafts run a plain one-row verify step.
-      int usable = 0;
-      while (usable < static_cast<int>(props.size()) && props[usable] >= 0) ++usable;
-      drafts.assign(props.begin(), props.begin() + std::min(max_df, usable));
+      // Cut at the first negative id (NaN drafter row) and trim low-confidence tail proposals when
+      // draft_q / draft_margin is active: zero drafts run a plain one-row verify step.
+      if constexpr (requires { props.tokens; props.margins; }) {
+        float dq = 0.f, dm = 0.f;
+        if constexpr (requires { o.draft_q; }) dq = static_cast<float>(o.draft_q);
+        if constexpr (requires { o.draft_margin; }) dm = static_cast<float>(o.draft_margin);
+        int usable = 0;
+        while (usable < static_cast<int>(props.tokens.size()) && props.tokens[size_t(usable)] >= 0) ++usable;
+        int keep = usable;
+        if (usable > 0 && (dq > 0.f || dm > 0.f)) {
+          keep = 0;
+          float q = 1.f;
+          for (int e = 0; e < usable; ++e) {
+            const float m = props.margins[size_t(e)];
+            if (dq > 0.f) {
+              q *= (m >= 0.f) ? ::DraftAcceptProb(m) : 0.f;
+              if (e > 0 && q < dq) break;
+            } else if (dm > 0.f) {
+              if (e > 0 && !(m >= dm)) break;
+            }
+            ++keep;
+          }
+        }
+        const int kept = std::min(max_df, keep);
+        for (int e = 0; e < kept; ++e) st.Margin(e, props.margins[size_t(e)]);
+        drafts.assign(props.tokens.begin(), props.tokens.begin() + kept);
+      } else {
+        int usable = 0;
+        while (usable < static_cast<int>(props.size()) && props[usable] >= 0) ++usable;
+        drafts.assign(props.begin(), props.begin() + std::min(max_df, usable));
+      }
     }
     TrimDrafts(drafts, o.stop_ids, room);
     const int depth = static_cast<int>(drafts.size());

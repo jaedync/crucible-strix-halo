@@ -216,11 +216,15 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (eng.HasDFlash2()) {
     const bool full_head = (o.draft_head == "full");
-    options.dflash_draft = [&eng, full_head](int anchor, int cur_pos, int limit) {
+    const float draft_q = o.draft_q;
+    const float draft_margin = o.draft_margin;
+    options.dflash_draft = [&eng, full_head, draft_q, draft_margin](int anchor, int cur_pos, int limit) {
       const auto props = eng.DFlashDraft(anchor, cur_pos, full_head);
-      // Cut at the first negative id (NaN drafter row): zero drafts make Step run a plain verify step.
-      const int k = std::min(limit, crucible::qwen4::DFlashProposalCount(props.data(), int(props.size())));
-      return std::vector<int>(props.begin(), props.begin() + k);
+      // Cut at the first negative id (NaN drafter row) and apply adaptive verify depth when draft_q/draft_margin > 0.
+      const int k = std::min(limit, crucible::qwen4::DFlashAdaptiveProposalCount(
+                                        props.tokens.data(), props.margins.data(), int(props.tokens.size()),
+                                        draft_q, draft_margin));
+      return std::vector<int>(props.tokens.begin(), props.tokens.begin() + k);
     };
     options.dflash_commit = [&eng](int pos0, int count) { eng.DFlashCommit(pos0, count, 0); };
   }

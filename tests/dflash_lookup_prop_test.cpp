@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -463,6 +464,110 @@ void RunSampledProperty(int cases) {
               cases, lookup_steps, lookup_acc, df_calls);
 }
 
+// Adaptive greedy DFlashSelection property test: verifies RunGreedyDFlashLookupLoop with per-slot
+// selector margins trims low-confidence tail proposals while staying 100% bit-exact to serial oracle.
+struct AdaptiveGreedyOpts {
+  std::vector<int> stop_ids;
+  std::string draft_head = "full";
+  int n = 0;
+  float draft_q = 0.f;
+  float draft_margin = 0.f;
+};
+struct AdaptiveSelection {
+  std::array<int, 7> tokens{};
+  std::array<float, 7> margins{};
+};
+struct AdaptiveGreedyEngine : GreedyFakeEngine {
+  long verified_rows = 0;
+  int max_verify_R = 0;
+  bool force_nan_margin = false;
+  std::vector<int> Forward(const int* toks, int R, int replay, int commit) {
+    if (decoding) {
+      verified_rows += R;
+      if (R > max_verify_R) max_verify_R = R;
+    }
+    return GreedyFakeEngine::Forward(toks, R, replay, commit);
+  }
+  AdaptiveSelection DFlashDraft(int anchor, int cur_pos, bool full_head) {
+    AdaptiveSelection sel{};
+    sel.tokens = GreedyFakeEngine::DFlashDraft(anchor, cur_pos, full_head);
+    for (int k = 0; k < 7; ++k) {
+      if (force_nan_margin) {
+        sel.margins[size_t(k)] = std::numeric_limits<float>::quiet_NaN();
+        continue;
+      }
+      const size_t at = size_t(cur_pos) + 1 + k;
+      const bool matches = sel.tokens[size_t(k)] >= 0 && at < oracle->size() &&
+                           sel.tokens[size_t(k)] == (*oracle)[at];
+      sel.margins[size_t(k)] = matches ? 7.0f : 0.4f;
+    }
+    return sel;
+  }
+};
+void RunAdaptiveGreedyProperty(int cases) {
+  long total_fixed_rows = 0, total_adap_rows = 0;
+  for (int c = 0; c < cases; ++c) {
+    g_seed = 0xD5A50000ull + uint64_t(c);
+    std::mt19937_64 rng_base(g_seed);
+    const int prompt_len = 8 + int(rng_base() % 24);
+    const int gen_n = 16 + int(rng_base() % 32);
+    const int ctx = prompt_len + gen_n + 16;
+    std::vector<int> prompt(prompt_len);
+    for (int& t : prompt) t = int(rng_base() % kGreedyV);
+    std::vector<int> seq = prompt, ref;
+    for (int i = 0; i < gen_n; ++i) {
+      const int p = int(seq.size()) - 1;
+      const int t = GreedyTarget(p ? seq[p - 1] : -1, seq[p], p);
+      ref.push_back(t);
+      seq.push_back(t);
+    }
+    std::vector<int> oracle = prompt;
+    oracle.insert(oracle.end(), ref.begin(), ref.end());
+
+    auto run_one = [&](float dq, float dmargin, bool nan_margins, uint64_t seed) {
+      std::mt19937_64 r(seed);
+      AdaptiveGreedyEngine eng;
+      eng.context = ctx;
+      eng.prompt_len = prompt.size();
+      eng.n_limit = gen_n;
+      eng.oracle = &oracle;
+      eng.rng = &r;
+      eng.force_nan_margin = nan_margins;
+      const auto last = eng.Forward(prompt.data(), int(prompt.size()), 0, int(prompt.size()));
+      eng.decoding = true;
+      AdaptiveGreedyOpts opts;
+      opts.n = gen_n;
+      opts.draft_q = dq;
+      opts.draft_margin = dmargin;
+      GreedyRes res;
+      res.gen = {last.back()};
+      StubSteps st;
+      LookupIndex hist(8);
+      long fwds = 0, acc = 0;
+      RunGreedyDFlashLookupLoop(eng, opts, res, st, hist, ctx, 7, 0, 7, 8, fwds, acc,
+                                [](const AdaptiveGreedyOpts&, GreedyRes&, size_t) { return false; });
+      eng.CheckDrafter();
+      PROP_CHECK(res.gen == ref);
+      return std::pair<long, int>(eng.verified_rows, eng.max_verify_R);
+    };
+    const auto [fixed_r, fixed_max] = run_one(0.f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
+    const auto [adap_r, adap_max] = run_one(0.30f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
+    (void)fixed_max;
+    (void)adap_max;
+    if (c < 10) {
+      // NaN margins under active draft_q (even tiny 0.01) must fail closed to 1 proposal (R <= 2) and stay exact.
+      const auto [nan_r, nan_max] = run_one(0.01f, 0.f, true, 0xCAFE0000ull + uint64_t(c));
+      (void)nan_r;
+      PROP_CHECK(nan_max <= 2);
+    }
+    total_fixed_rows += fixed_r;
+    total_adap_rows += adap_r;
+  }
+  PROP_CHECK(total_adap_rows < total_fixed_rows);
+  std::printf("dflash_lookup_prop_test adaptive greedy: %d cases PASS (fixed_rows=%ld, adap_rows=%ld)\n",
+              cases, total_fixed_rows, total_adap_rows);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -470,5 +575,6 @@ int main(int argc, char** argv) {
   const int sampled_cases = argc > 2 ? std::atoi(argv[2]) : 1000;
   RunGreedyProperty(greedy_cases);
   RunSampledProperty(sampled_cases);
+  RunAdaptiveGreedyProperty(400);
   return 0;
 }
