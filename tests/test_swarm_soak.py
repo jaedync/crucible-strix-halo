@@ -1729,6 +1729,110 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         self.assertEqual(res_bad_map["verdict"], "FAIL", res_bad_map)
         self.assertTrue(any(f["metric"] == "replay_hit_rate" for f in res_bad_map["failures"]))
 
+    def test_tree_rss_breakdown_and_rss_anon_slope_per_segment_ignores_mmap_and_restart(self):
+        """Regression for v0.43.1 Seg 2: gate on RssAnon per post-warmup segment, never bridging planned_restart."""
+        import os
+        import swarm_soak_lib as lib
+
+        self.assertEqual(
+            lib.tree_rss_breakdown_mib(None),
+            {"rss_mib": None, "rss_anon_mib": None, "rss_file_mib": None},
+        )
+        cur = lib.tree_rss_breakdown_mib(os.getpid())
+        self.assertIsNotNone(cur["rss_mib"])
+        self.assertIsNotNone(cur["rss_anon_mib"])
+        self.assertIsNotNone(cur["rss_file_mib"])
+        self.assertGreater(cur["rss_mib"], 0.0)
+        self.assertGreater(cur["rss_anon_mib"], 0.0)
+
+        # Simulate Seg 2: 8h soak with planned_restart at 4.0h; VmRSS/RssFile climbs +250 MiB/h from
+        # CRUCIBLE_PLE_HOST=1 mmap page-ins while RssAnon stays flat (~450 MiB) in both segments.
+        samples = []
+        for m in range(0, 240, 5):  # seg 0: 0h..3.92h
+            h = m / 60.0
+            file_mib = 1000.0 + 2400.0 * h
+            anon_mib = 450.0 + 0.1 * h
+            samples.append(dict(
+                elapsed_s=m * 60.0, restart_epoch=0, server_pid=1001,
+                rss_mib=round(anon_mib + file_mib, 2), rss_anon_mib=round(anon_mib, 2),
+                rss_file_mib=round(file_mib, 2),
+            ))
+        for m in range(245, 485, 5):  # seg 1: 4.08h..8.00h (restart drop + warm page-cache ramp)
+            h = (m - 245) / 60.0
+            file_mib = 9500.0 + 400.0 * h
+            anon_mib = 440.0 + 0.2 * h
+            samples.append(dict(
+                elapsed_s=m * 60.0, restart_epoch=1, server_pid=1002,
+                rss_mib=round(anon_mib + file_mib, 2), rss_anon_mib=round(anon_mib, 2),
+                rss_file_mib=round(file_mib, 2),
+            ))
+        anon_slope = soak.rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0)
+        total_slope = soak.rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0, metric_key="rss_mib")
+        self.assertIsNotNone(anon_slope)
+        self.assertLessEqual(anon_slope, 0.5)
+        self.assertGreater(total_slope, 100.0)
+
+        # A real +5.0 MiB/h RssAnon leak in seg 1 must NOT be masked by a -500 MiB drop across planned_restart!
+        leaking = []
+        for m in range(0, 240, 5):
+            leaking.append(dict(elapsed_s=m * 60.0, restart_epoch=0, server_pid=2001,
+                                rss_anon_mib=950.0, rss_mib=950.0))
+        for m in range(245, 485, 5):
+            h = (m - 245) / 60.0
+            leaking.append(dict(elapsed_s=m * 60.0, restart_epoch=1, server_pid=2002,
+                                rss_anon_mib=round(450.0 + 5.0 * h, 2), rss_mib=round(450.0 + 5.0 * h, 2)))
+        leak_slope = soak.rss_slope_mib_per_hour(leaking, start_elapsed_s=7200.0)
+        self.assertIsNotNone(leak_slope)
+        self.assertAlmostEqual(leak_slope, 5.0, places=2)
+
+        # evaluate_soak gates on rss_anon_slope_mib_per_hour when present (ignores high VmRSS mmap slope).
+        base = dict(
+            fatal_errors=0, unexpected_restarts=0, stuck_slots=0, lease_mismatches=0,
+            http_500_count=0, healthy_errors=0, chaos_failures=0, zero_cache_failures=0,
+            rss_slope_mib_per_hour=0.2, rss_anon_slope_mib_per_hour=0.2,
+            rss_total_slope_mib_per_hour=230.0,
+            min_mem_available_mib=32768.0, canary_drifts=0,
+            shutdown_failures=0, worker_exceptions=0, healthy_turns=20,
+            telemetry_samples=5, canary_probes=2, cache_hits=10, replay_hits=10, replay_misses=0,
+        )
+        self.assertEqual(soak.evaluate_soak(base)["verdict"], "PASS")
+        bad_anon = soak.evaluate_soak(dict(base, rss_anon_slope_mib_per_hour=5.0))
+        self.assertEqual(bad_anon["verdict"], "FAIL")
+        bad_bool = soak.evaluate_soak(dict(base, rss_anon_slope_mib_per_hour=True))
+        self.assertEqual(bad_bool["verdict"], "FAIL")
+
+    def test_append_assistant_reply_marks_outer_whitespace_and_utf8_cut_non_cacheable(self):
+        """Regression for v0.43.1 Seg 2 (3 short-worker misses from Qwen4 lstrip/rstrip or UTF-8 cut on finish=length)."""
+        turn_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Turn 0"}]
+        # Leading whitespace (Qwen4 lstrip), trailing whitespace (Qwen4 rstrip), and UTF-8 replacement char.
+        for bad_content in (" Answer.", "\nAnswer.", "Answer. ", "Answer.\n", "Partial\ufffd"):
+            msgs, cacheable = soak._append_assistant_reply(
+                turn_msgs, dict(content=bad_content, reasoning="", tool_calls=[], finish_reason="length"),
+            )
+            self.assertFalse(cacheable, f"expected cacheable=False for {bad_content!r}")
+            self.assertEqual(msgs[-1]["content"], bad_content)
+
+        # Tool-call reply with outer whitespace in content is also non-cacheable, while empty/trimmed content is cacheable.
+        tc = [{"id": "call_ws1", "type": "function", "function": {"name": "tool_0", "arguments": '{"a": 1}'}}]
+        msgs_tc_ws, cacheable_tc_ws = soak._append_assistant_reply(
+            turn_msgs, dict(content=" Checking.", reasoning="Plan.", tool_calls=tc, finish_reason="tool_calls"),
+        )
+        self.assertFalse(cacheable_tc_ws)
+        self.assertEqual(msgs_tc_ws[-2]["tool_calls"], tc)
+        self.assertEqual(msgs_tc_ws[-2]["reasoning_content"], "Plan.")
+
+        msgs_tc_ok, cacheable_tc_ok = soak._append_assistant_reply(
+            turn_msgs, dict(content="", reasoning="Plan.", tool_calls=tc, finish_reason="tool_calls"),
+        )
+        self.assertTrue(cacheable_tc_ok)
+
+        # Clean content with reasoning remains cacheable.
+        msgs_ok, cacheable_ok = soak._append_assistant_reply(
+            turn_msgs, dict(content="Answer.", reasoning="Step 1.", tool_calls=[], finish_reason="stop"),
+        )
+        self.assertTrue(cacheable_ok)
+        self.assertEqual(msgs_ok[-1]["reasoning_content"], "Step 1.")
+
 
 if __name__ == "__main__":
     unittest.main()

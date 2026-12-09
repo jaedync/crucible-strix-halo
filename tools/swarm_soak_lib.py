@@ -3,6 +3,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -194,22 +195,38 @@ def child_pids(root_pid):
     return seen
 
 
-def tree_rss_mib(root_pid):
-    """Total VmRSS (MiB) of root_pid and its live descendants, or None if unavailable."""
+def tree_rss_breakdown_mib(root_pid):
+    """Return dict(rss_mib, rss_anon_mib, rss_file_mib) summed across root_pid and live descendants."""
+    empty = dict(rss_mib=None, rss_anon_mib=None, rss_file_mib=None)
     if root_pid is None:
-        return None
-    total_kb, found = 0, False
+        return empty
+    totals = {"VmRSS:": 0, "RssAnon:": 0, "RssFile:": 0}
+    found = {"VmRSS:": False, "RssAnon:": False, "RssFile:": False}
     for pid in child_pids(root_pid):
         try:
             with open(f"/proc/{pid}/status") as handle:
+                seen_in_pid = 0
                 for line in handle:
-                    if line.startswith("VmRSS:"):
-                        total_kb += int(line.split()[1])
-                        found = True
+                    for prefix in totals:
+                        if line.startswith(prefix):
+                            totals[prefix] += int(line.split()[1])
+                            found[prefix] = True
+                            seen_in_pid += 1
+                            break
+                    if seen_in_pid == len(totals):
                         break
         except (OSError, ValueError, IndexError):
             continue
-    return round(total_kb / 1024.0, 2) if found else None
+    return dict(
+        rss_mib=round(totals["VmRSS:"] / 1024.0, 2) if found["VmRSS:"] else None,
+        rss_anon_mib=round(totals["RssAnon:"] / 1024.0, 2) if found["RssAnon:"] else None,
+        rss_file_mib=round(totals["RssFile:"] / 1024.0, 2) if found["RssFile:"] else None,
+    )
+
+
+def tree_rss_mib(root_pid):
+    """Total VmRSS (MiB) of root_pid and its live descendants, or None if unavailable."""
+    return tree_rss_breakdown_mib(root_pid)["rss_mib"]
 
 
 def gpu_memory_mib():
@@ -229,13 +246,7 @@ def gpu_memory_mib():
     return None, None
 
 
-def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0):
-    """Ordinary least squares slope (MiB/hour) of rss_mib for samples with elapsed_s >= start_elapsed_s, or None."""
-    pts = [
-        (s["elapsed_s"] / 3600.0, float(s["rss_mib"]))
-        for s in samples
-        if s.get("rss_mib") is not None and s.get("elapsed_s", 0.0) >= start_elapsed_s
-    ]
+def _ols_slope(pts):
     if len(pts) < 2:
         return None
     n = len(pts)
@@ -244,7 +255,42 @@ def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0):
     denom = sum((x - mean_x) ** 2 for x, _ in pts)
     if denom <= 0.0:
         return None
-    return round(sum((x - mean_x) * (y - mean_y) for x, y in pts) / denom, 4)
+    return sum((x - mean_x) * (y - mean_y) for x, y in pts) / denom
+
+
+def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0, metric_key=None):
+    """Worst-case per-segment post-warmup OLS slope (MiB/hour), preferring RssAnon and never bridging restarts."""
+    if metric_key is None:
+        key = "rss_anon_mib" if any(s.get("rss_anon_mib") is not None for s in samples) else "rss_mib"
+    else:
+        key = metric_key
+    segments = []
+    cur_seg_id = object()
+    for s in samples:
+        val = s.get(key)
+        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            continue
+        has_seg = ("restart_epoch" in s) or ("server_pid" in s)
+        seg_id = (s.get("restart_epoch"), s.get("server_pid")) if has_seg else None
+        if not segments or seg_id != cur_seg_id:
+            cur_seg_id = seg_id
+            segments.append((s.get("restart_epoch"), float(s.get("elapsed_s", 0.0)), []))
+        segments[-1][2].append((float(s.get("elapsed_s", 0.0)), float(val)))
+    min_span_s = 60.0 if start_elapsed_s >= 60.0 else 0.0
+    slopes = []
+    for seg_idx, (epoch, seg_start, raw_pts) in enumerate(segments):
+        is_restarted = seg_idx > 0 or (isinstance(epoch, int) and not isinstance(epoch, bool) and epoch > 0)
+        cutoff = (seg_start + start_elapsed_s) if is_restarted else start_elapsed_s
+        post = [(t / 3600.0, y) for t, y in raw_pts if t >= cutoff]
+        if len(post) < 2:
+            continue
+        span_s = (max(x for x, _ in post) - min(x for x, _ in post)) * 3600.0
+        if span_s < min_span_s:
+            continue
+        slope = _ols_slope(post)
+        if slope is not None:
+            slopes.append(slope)
+    return round(max(slopes), 4) if slopes else None
 
 
 def percentile(values, p):
@@ -342,10 +388,19 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
                                 metric=f"replay_hit_rate_{kind}", value=round(krate, 4), limit=min_replay_hit_rate,
                                 reason=f"{kind}-worker multi-turn session_replay hit rate below threshold",
                             ))
-    slope = summary.get("rss_slope_mib_per_hour")
-    if slope is not None and slope > max_rss_slope:
-        failures.append(dict(metric="rss_slope_mib_per_hour", value=slope, limit=max_rss_slope,
-                             reason="RSS growth slope exceeded limit"))
+    if summary.get("rss_anon_slope_mib_per_hour") is not None:
+        slope_key = "rss_anon_slope_mib_per_hour"
+        slope = summary["rss_anon_slope_mib_per_hour"]
+    else:
+        slope_key = "rss_slope_mib_per_hour"
+        slope = summary.get("rss_slope_mib_per_hour")
+    if slope is not None:
+        if isinstance(slope, bool) or not isinstance(slope, (int, float)) or not math.isfinite(slope):
+            failures.append(dict(metric=slope_key, value=slope, limit=max_rss_slope,
+                                 reason="invalid RSS growth slope"))
+        elif slope > max_rss_slope:
+            failures.append(dict(metric=slope_key, value=slope, limit=max_rss_slope,
+                                 reason="RSS growth slope exceeded limit"))
     if mem_floor_mib > 0:
         min_mem = summary.get("min_mem_available_mib")
         if min_mem is None:
