@@ -211,16 +211,7 @@ class Arena {
 class Loader {
  public:
   explicit Loader(const std::string& dir, bool vision = false) : dir_(dir), ck_(dir) {
-    if (std::filesystem::exists(std::filesystem::path(dir) / "ngram_embedding.safetensors"))
-      ck_.AddFile("ngram_embedding.safetensors");
-    // The 4.05 pack keeps its 6-bit tower outside the index; 3.05 keeps it in a shard.
-    if (vision && std::filesystem::exists(std::filesystem::path(dir) / "vision_k6.safetensors"))
-      ck_.AddFile("vision_k6.safetensors", /*wins=*/true);
-    if (!ck_.Has("mtp.hyper_connection_mixer.hc_norm.weight") &&
-        std::filesystem::exists(std::filesystem::path(dir) / "mtp_hyper_connection_mixer_patch.safetensors"))
-      ck_.AddFile("mtp_hyper_connection_mixer_patch.safetensors");
-    if (std::filesystem::exists(std::filesystem::path(dir) / "mtp_fc_hidden_bf16.safetensors")) {
-      ck_.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true);
+    if (AttachCheckpointSidecars(ck_, dir, vision)) {
       std::fprintf(stderr, "mtp patch: loaded mtp_fc_hidden_bf16.safetensors\n");
     }
     // A tuned MTP head changes only drafts; verification keeps the trunk exact.

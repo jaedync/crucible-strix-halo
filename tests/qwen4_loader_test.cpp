@@ -504,6 +504,145 @@ void TestSyntheticQwen4Exl3Validation() {
     fs::remove_all(edir);
   }
 
+  // Verify mtp4.safetensors overrides a stale model.safetensors.index.json (turboderp 4.17bpw e13beea67c layout),
+  // and coexists cleanly with mtp_fc_hidden_bf16.safetensors when mtp.fc_hidden is EXL3-quantized.
+  {
+    const fs::path mdir = dir.parent_path() / (dir.filename().string() + "_mtp4_stale_idx");
+    fs::remove_all(mdir);
+    fs::create_directories(mdir);
+    auto write_subset_sf = [&](const fs::path& path, const std::vector<Spec>& subset) {
+      std::ostringstream hdr;
+      hdr << "{";
+      uint64_t off = 0;
+      for (size_t i = 0; i < subset.size(); ++i) {
+        const auto& sp = subset[i];
+        uint64_t n = 1;
+        for (int64_t d : sp.shape) n *= static_cast<uint64_t>(d);
+        const uint64_t bytes = n * elem_bytes(sp.dtype);
+        if (i) hdr << ",";
+        hdr << "\"" << sp.name << "\":{\"dtype\":\"" << sp.dtype << "\",\"shape\":[";
+        for (size_t j = 0; j < sp.shape.size(); ++j) hdr << (j ? "," : "") << sp.shape[j];
+        hdr << "],\"data_offsets\":[" << off << "," << (off + bytes) << "]}";
+        off += bytes;
+      }
+      hdr << "}";
+      const std::string h = hdr.str();
+      const uint64_t hlen = h.size();
+      const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+      assert(fd >= 0);
+      assert(::write(fd, &hlen, 8) == 8);
+      assert(::write(fd, h.data(), h.size()) == ssize_t(h.size()));
+      assert(::ftruncate(fd, static_cast<off_t>(8 + hlen + off)) == 0);
+      const uint32_t mul1_magic = 0x83DCD12D;
+      uint64_t cur = 0;
+      for (const auto& sp : subset) {
+        uint64_t n = 1;
+        for (int64_t d : sp.shape) n *= static_cast<uint64_t>(d);
+        const uint64_t bytes = n * elem_bytes(sp.dtype);
+        if (sp.name.size() >= 5 && sp.name.compare(sp.name.size() - 5, 5, ".mul1") == 0) {
+          assert(::pwrite(fd, &mul1_magic, 4, static_cast<off_t>(8 + hlen + cur)) == 4);
+        } else if (sp.name == ple + ".ple_embedding.ngram_heads_vocab_sizes") {
+          int64_t vs[kPleHeads];
+          for (int i = 0; i < kPleHeads; ++i) vs[i] = 128;
+          assert(::pwrite(fd, vs, sizeof(vs), static_cast<off_t>(8 + hlen + cur)) == sizeof(vs));
+        } else if (sp.name == ple + ".ple_embedding.ngram_heads_offsets") {
+          int64_t offs[kPleHeads];
+          for (int i = 0; i < kPleHeads; ++i) offs[i] = i * 128;
+          assert(::pwrite(fd, offs, sizeof(offs), static_cast<off_t>(8 + hlen + cur)) == sizeof(offs));
+        }
+        cur += bytes;
+      }
+      ::close(fd);
+    };
+    std::vector<Spec> main_specs, mtp_specs;
+    for (const auto& sp : specs) {
+      if (sp.name.rfind("mtp.", 0) == 0) mtp_specs.push_back(sp);
+      else main_specs.push_back(sp);
+    }
+    write_subset_sf(mdir / "model.safetensors", main_specs);
+    write_subset_sf(mdir / "mtp4.safetensors", mtp_specs);
+    // Stale index points every tensor (including mtp.*) to model.safetensors, which has 0 mtp.* tensors.
+    {
+      std::ofstream idx(mdir / "model.safetensors.index.json");
+      idx << "{\"weight_map\":{";
+      for (size_t i = 0; i < specs.size(); ++i) {
+        if (i) idx << ",";
+        idx << "\"" << specs[i].name << "\":\"model.safetensors\"";
+      }
+      idx << "}}";
+    }
+    st::Checkpoint mck(mdir.string());
+    assert(!AttachCheckpointSidecars(mck, mdir.string(), /*vision=*/false));
+    assert(!CheckpointIsNativeFp8Bf16(mck));
+    ValidateCheckpoint(mck);
+    assert(ExpectedStaticBytes(mck, kLayers, false, false) == sb_f16);
+
+    // Coexistence with mtp_fc_hidden_bf16.safetensors when mtp4.safetensors quantizes mtp.fc_hidden.
+    const uint64_t bf16_bytes = uint64_t(kHidden) * uint64_t(kHidden) * 2;
+    const std::string phdr = "{\"mtp.fc_hidden.weight\":{\"dtype\":\"BF16\",\"shape\":[" +
+                             std::to_string(kHidden) + "," + std::to_string(kHidden) +
+                             "],\"data_offsets\":[0," + std::to_string(bf16_bytes) + "]}}";
+    const uint64_t phlen = phdr.size();
+    const int pfd = ::open((mdir / "mtp_fc_hidden_bf16.safetensors").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    assert(pfd >= 0);
+    assert(::write(pfd, &phlen, 8) == 8);
+    assert(::write(pfd, phdr.data(), phdr.size()) == ssize_t(phdr.size()));
+    assert(::ftruncate(pfd, static_cast<off_t>(8 + phlen + bf16_bytes)) == 0);
+    ::close(pfd);
+    st::Checkpoint mck_patched(mdir.string());
+    assert(AttachCheckpointSidecars(mck_patched, mdir.string(), /*vision=*/false));
+    ValidateCheckpoint(mck_patched);
+    assert(mck_patched.Info("mtp.fc_hidden.weight").file == "mtp_fc_hidden_bf16.safetensors");
+    assert(mck_patched.Info("mtp.pre_fc_norm_embedding.weight").file == "mtp4.safetensors");
+
+    // H1 direction 1 + M1: Stale index lists EXL3 mtp.fc_hidden.{trellis,suh,svh,mul1} in model.safetensors
+    // (which has 0 mtp.* tensors), while mtp4.safetensors replaces mtp.fc_hidden with native BF16 .weight (no .mul1).
+    // AttachCheckpointSidecars must prune stale mtp.fc_hidden.* so Prefetch(".mul1") succeeds, AND skip any stray
+    // mtp_fc_hidden_bf16.safetensors (returning false so model.h does not emit a misleading patch log).
+    {
+      std::vector<Spec> mtp_bf16_specs;
+      for (const auto& sp : mtp_specs) {
+        if (sp.name.rfind("mtp.fc_hidden.", 0) == 0) continue;
+        mtp_bf16_specs.push_back(sp);
+      }
+      mtp_bf16_specs.push_back({"mtp.fc_hidden.weight", "BF16", {kHidden, kHidden}, 0, 0});
+      write_subset_sf(mdir / "mtp4.safetensors", mtp_bf16_specs);
+
+      // Keep the stray mtp_fc_hidden_bf16.safetensors in mdir to test M1 precedence and return value.
+      st::Checkpoint mck_bf16(mdir.string());
+      assert(!AttachCheckpointSidecars(mck_bf16, mdir.string(), /*vision=*/false));
+      assert(!mck_bf16.Has("mtp.fc_hidden.mul1"));
+      assert(!mck_bf16.Has("mtp.fc_hidden.trellis"));
+      ValidateCheckpoint(mck_bf16);
+      assert(mck_bf16.Info("mtp.fc_hidden.weight").file == "mtp4.safetensors");
+    }
+
+    // H1 direction 2 (symmetric): Stale index lists BF16 mtp.fc_hidden.weight in model.safetensors (missing),
+    // while mtp4.safetensors ships EXL3 mtp.fc_hidden.{trellis,suh,svh,mul1} (no .weight).
+    {
+      fs::remove(mdir / "mtp_fc_hidden_bf16.safetensors");
+      write_subset_sf(mdir / "mtp4.safetensors", mtp_specs);
+      std::ofstream idx(mdir / "model.safetensors.index.json");
+      idx << "{\"weight_map\":{";
+      bool comma = false;
+      for (const auto& sp : specs) {
+        if (sp.name.rfind("mtp.fc_hidden.", 0) == 0) continue;
+        if (comma) idx << ",";
+        comma = true;
+        idx << "\"" << sp.name << "\":\"model.safetensors\"";
+      }
+      idx << ",\"mtp.fc_hidden.weight\":\"model.safetensors\"}}";
+      idx.close();
+
+      st::Checkpoint mck_sym(mdir.string());
+      assert(!AttachCheckpointSidecars(mck_sym, mdir.string(), /*vision=*/false));
+      assert(!mck_sym.Has("mtp.fc_hidden.weight"));
+      ValidateCheckpoint(mck_sym);
+      assert(mck_sym.Info("mtp.fc_hidden.trellis").file == "mtp4.safetensors");
+    }
+    fs::remove_all(mdir);
+  }
+
   fs::remove_all(dir);
 }
 

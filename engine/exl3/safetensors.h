@@ -278,6 +278,23 @@ class Checkpoint {
     if (wins) wins_.insert(file);
     for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
   }
+  // Replaces every index entry under `prefix` with the tensors of `file` (for example, mtp4.safetensors
+  // replacing stale EXL3 or BF16 mtp.* index entries). Call before any indexed shard header loads.
+  void ReplacePrefixWithFile(const std::string& file, std::string_view prefix) {
+    CheckFile(file);
+    LoadHeader(file, /*index_shard=*/false);
+    wins_.insert(file);
+    replaced_prefixes_.emplace_back(prefix);
+    for (auto it = shard_of_.begin(); it != shard_of_.end();) {
+      if (it->first.starts_with(prefix)) it = shard_of_.erase(it);
+      else ++it;
+    }
+    for (auto it = tensors_.begin(); it != tensors_.end();) {
+      if (it->second.file != file && it->first.starts_with(prefix)) it = tensors_.erase(it);
+      else ++it;
+    }
+    for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
+  }
   bool Has(const std::string& name) const { return shard_of_.count(name) != 0; }
   const std::unordered_map<std::string, std::string>& IndexMap() const { return shard_of_; }
   // The index holds "crucible_mixed_pack": an index shard may hold copies of names that the index puts in another
@@ -455,6 +472,13 @@ class Checkpoint {
   void LoadHeader(const std::string& file, bool index_shard = true) {
     if (maps_.count(file)) return;
     for (auto& [name, ti] : ParseHeader(file, dir_ + "/" + file)) {
+      if (index_shard) {
+        bool replaced = false;
+        for (const auto& prefix : replaced_prefixes_) {
+          if (name.starts_with(prefix)) { replaced = true; break; }
+        }
+        if (replaced) continue;
+      }
       // A mixed index is the only source of names: a shard gives only the names that the index maps to it. A name
       // that the index does not list could not be read anyway (Info needs the index), so its copies are skipped too
       // (two source packs both hold the vision tower in their shards).
@@ -543,6 +567,7 @@ class Checkpoint {
   std::unordered_map<std::string, TensorInfo> tensors_;
   std::map<std::string, Map> maps_;
   std::unordered_set<std::string> wins_;
+  std::vector<std::string> replaced_prefixes_;
   bool mixed_ = false;
   size_t shadowed_ = 0;
   bool no_mapped_reads_ = false;

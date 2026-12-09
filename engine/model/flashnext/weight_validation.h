@@ -416,4 +416,29 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
   else ValidateLinear(ck, "lm_head", kHidden, kVocab);
   ValidatePle(ck, p + kPleTensor);
 }
+
+// Attach optional sidecar safetensors files in `dir` onto `ck` before any indexed shard header loads.
+// Returns true when `mtp_fc_hidden_bf16.safetensors` was attached.
+inline bool AttachCheckpointSidecars(st::Checkpoint& ck, const std::string& dir, bool vision = false) {
+  const std::filesystem::path root(dir);
+  if (std::filesystem::exists(root / "ngram_embedding.safetensors"))
+    ck.AddFile("ngram_embedding.safetensors");
+  // The 4.05 pack keeps its 6-bit tower outside the index; 3.05 keeps it in a shard.
+  if (vision && std::filesystem::exists(root / "vision_k6.safetensors"))
+    ck.AddFile("vision_k6.safetensors", /*wins=*/true);
+  // Some Qwen4 EXL3 packs ship updated MTP weights in mtp4.safetensors alongside an older index.json.
+  // Replace the full mtp.* prefix so stale EXL3 (.mul1/.trellis) or BF16 (.weight) index entries are pruned.
+  if (std::filesystem::exists(root / "mtp4.safetensors"))
+    ck.ReplacePrefixWithFile("mtp4.safetensors", "mtp.");
+  if (!ck.Has("mtp.hyper_connection_mixer.hc_norm.weight") &&
+      std::filesystem::exists(root / "mtp_hyper_connection_mixer_patch.safetensors"))
+    ck.AddFile("mtp_hyper_connection_mixer_patch.safetensors");
+  // Skip mtp_fc_hidden_bf16.safetensors when mtp4.safetensors or the checkpoint already ships mtp.fc_hidden.weight.
+  if (!ck.Has("mtp.fc_hidden.weight") &&
+      std::filesystem::exists(root / "mtp_fc_hidden_bf16.safetensors")) {
+    ck.AddFile("mtp_fc_hidden_bf16.safetensors", /*wins=*/true);
+    return true;
+  }
+  return false;
+}
 }  // namespace crucible
