@@ -53,6 +53,7 @@ inline constexpr int kDFlashProposals = kDFlashBlock - 1;  // 7
 // single-pass 8-row fp16-staged square kernel (identical to v0.42.9) rather than two 4-row float launches.
 inline constexpr bool kDFlashSquareUseFp16R8 = true;
 inline constexpr int kDFlashWindow = 2048;
+static_assert((kDFlashWindow & (kDFlashWindow - 1)) == 0);
 inline constexpr int kDFlashTaps = 2;
 inline constexpr int kDFlashConvGroupSize = 16;
 inline constexpr int kDFlashConvGroups = kDFlashHidden / kDFlashConvGroupSize;  // 128
@@ -1162,9 +1163,11 @@ class DFlash2Drafter {
         qi.dst->O = qi.O;
         qi.dst->I = qi.I;
       }
+      HIP_OK(hipGetLastError());
       HIP_OK(hipDeviceSynchronize());
-      HIP_OK(hipFree(stage.ptr));
+      uint16_t* p = stage.ptr;
       stage.ptr = nullptr;
+      HIP_OK(hipFree(p));
     }
     weight_bytes_ = total_bytes + q8_bytes_;
 

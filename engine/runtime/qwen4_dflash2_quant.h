@@ -3,8 +3,8 @@
 // CommitContext, and vectorized split-K sliding-window attention helpers for DFlash2.
 //
 // Why block-64 symmetric INT8 (Q8_64) instead of Q4:
-//   - Cuts DFlash2 body + fc.weight + sel_proj DRAM footprint by 1.94x (546.3 MB BF16 -> 281.7 MB Q8,
-//     saving ~264.6 MB permanent GPU memory) while keeping >0.99998 per-matrix cosine (>0.999 after 5
+//   - Cuts DFlash2 body + fc.weight + sel_proj DRAM footprint by 1.94x (535.8 MB BF16 -> 276.3 MB Q8,
+//     saving ~259.5 MB permanent GPU memory) while keeping >0.99998 per-matrix cosine (>0.999 after 5
 //     cascaded diffusion layers), preventing the acceptance-rate drop seen with Q4.
 //   - Contiguous 64-element groups keep each scale strictly inside one 2048-wide target layer slice
 //     (critical for fc.weight [2048, 10240] concatenating 5 distinct target layers {19, 23, 27, 31, 35}).
@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -944,6 +945,8 @@ __global__ void __launch_bounds__(256) DFlashQ8FusedKvPrefillGemmKernel(
 template <bool kRoundOut = false>
 inline void LaunchDFlashQ8Linear(const DFlashQ8Matrix& W, const float* x_fp32, int ldx,
                                  float* out, int R, hipStream_t stream = nullptr) {
+  if (R <= 0) return;
+  assert(W.I % kDFlashQ8TileK == 0);
   if (R > 8) {
     const dim3 grid((W.O + 63) / 64, (R + 63) / 64);
     DFlashQ8PrefillGemmKernel<kRoundOut><<<grid, 256, 0, stream>>>(W.words, W.scales, x_fp32, ldx, W.O, W.I, R, out);
@@ -974,6 +977,7 @@ inline void LaunchDFlashQ8FusedQkvR8(const DFlashQ8Matrix& Wq, const DFlashQ8Mat
 inline void LaunchDFlashQ8FusedKvCtx(const DFlashQ8Matrix& Wk, const DFlashQ8Matrix& Wv,
                                      const float* x_fp32, float* yk, float* yv, int R,
                                      hipStream_t stream = nullptr) {
+  if (R <= 0) return;
   if (R > 8) {
     const dim3 grid(512 / 64, (R + 63) / 64);
     DFlashQ8FusedKvPrefillGemmKernel<<<grid, 256, 0, stream>>>(
