@@ -259,9 +259,21 @@ Glm5NextMtpDraftResult RunGlm5NextMtpDraftTu(const Glm5NextDeviceWeights& dw, Gl
   return Glm5NextProposeMtpDraftGpu(dw, st, anchor_token, ws, stream);
 }
 
+std::vector<int> RunGlm5NextMtpDraftChainTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                            int anchor_token, int max_drafts, Glm5NextDeviceWorkspace& ws,
+                                            hipStream_t stream) {
+  return Glm5NextProposeMtpDraftChainGpu(dw, st, anchor_token, max_drafts, ws, stream);
+}
+
 void RunGlm5NextWarmAcceptedMtpTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int accepted_tok,
                                   int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
   Glm5NextWarmAcceptedMtpGpu(dw, st, accepted_tok, mtp_pos, ws, stream);
+}
+
+void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                       const int* accepted_toks, int count, int mtp_pos0,
+                                       Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
+  Glm5NextWarmAcceptedMtpBatchGpu(dw, st, accepted_toks, count, mtp_pos0, ws, stream);
 }
 
 // Kernel-table anchor referenced by glm5next_ffi.hip so the linker retains every glm5next gfx1151 kernel
@@ -300,7 +312,9 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&RunGlm5NextBatchedDecodeTu),
       reinterpret_cast<const void*>(&RunGlm5NextVisionTu),
       reinterpret_cast<const void*>(&RunGlm5NextMtpDraftTu),
+      reinterpret_cast<const void*>(&RunGlm5NextMtpDraftChainTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpTu),
+      reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpBatchTu),
   };
   return kTable;
 }

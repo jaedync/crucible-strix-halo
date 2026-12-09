@@ -48,8 +48,16 @@ std::vector<float> RunGlm5NextVisionTu(const Glm5NextDeviceWeights& dw, const fl
 Glm5NextMtpDraftResult RunGlm5NextMtpDraftTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                             int anchor_token, Glm5NextDeviceWorkspace& ws, hipStream_t stream);
 
+std::vector<int> RunGlm5NextMtpDraftChainTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                            int anchor_token, int max_drafts, Glm5NextDeviceWorkspace& ws,
+                                            hipStream_t stream);
+
 void RunGlm5NextWarmAcceptedMtpTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int accepted_tok,
                                   int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream);
+
+void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                       const int* accepted_toks, int count, int mtp_pos0,
+                                       Glm5NextDeviceWorkspace& ws, hipStream_t stream);
 
 const void* Glm5NextKernelTableAnchor() noexcept;
 
@@ -91,8 +99,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, std::vector<float>* last_logits)
       : dw_(dw),
-        ws_(dw.cfg, std::max({2, prefill_rows, std::min(slots, 8)}), context, dw.max_kda_rank,
-            std::max(2, std::min(slots, 8))),
+        ws_(dw.cfg, std::max({4, prefill_rows, std::min(slots, 8)}), context, dw.max_kda_rank,
+            std::max(4, std::min(slots, 8))),
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
         last_logits_(last_logits) {
@@ -310,64 +318,96 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     };
 
     const int vocab = dw_.cfg.geom.vocab_size;
+    const int k_max = std::min({r.req.spec, 3, remaining - 1, room_ctx - 1, ws_.max_r - 1, ws_.max_logit_rows - 1});
+    if (k_max <= 0) return Step({id});
+
     const double t0 = glm5next::SteadyNowSeconds();
     bool mutated = false;
     try {
-      const auto prop = crucible::glm5next::RunGlm5NextMtpDraftTu(dw_, r.state, r.last_token, ws_, nullptr);
-      const int draft = prop.draft_token;
-      if (draft < 0 || draft >= vocab || is_stop(draft)) {
-        return Step({id});
-      }
-
       const int saved_pos = r.state.pos;
       rollback_->Capture(r.state, nullptr);
       mutated = true;
+
+      const std::vector<int> raw_drafts =
+          crucible::glm5next::RunGlm5NextMtpDraftChainTu(dw_, r.state, r.last_token, k_max, ws_, nullptr);
+      std::vector<int> drafts;
+      drafts.reserve(raw_drafts.size());
+      for (int d : raw_drafts) {
+        if (d < 0 || d >= vocab || is_stop(d)) break;
+        drafts.push_back(d);
+      }
+      if (drafts.empty()) {
+        rollback_->Restore(r.state, nullptr);
+        mutated = false;
+        return Step({id});
+      }
+
+      const int k = static_cast<int>(drafts.size());
+      std::vector<int> verify_toks;
+      verify_toks.reserve(static_cast<size_t>(k + 1));
+      verify_toks.push_back(r.last_token);
+      verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
+
       const std::vector<float> vlogits = crucible::glm5next::RunGlm5NextForwardTu(
-          dw_, std::vector<int>{r.last_token, draft}, nullptr, nullptr, r.state, ws_, /*last_row_only=*/false,
-          /*warm_mtp=*/false, nullptr);
+          dw_, verify_toks, nullptr, nullptr, r.state, ws_, /*last_row_only=*/false, /*warm_mtp=*/false, nullptr);
 
       const uint64_t base_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
-      const int t0_tok = glm5next::SampleGlm5NextToken(vlogits.data(), vocab, r.sampling_opts, r.penalties, base_pos);
-      const bool t0_stop = is_stop(t0_tok);
-
       std::vector<int> emitted;
-      bool accepted = false;
-      bool stopped = t0_stop;
-      bool done = t0_stop || (remaining <= 1);
-      emitted.push_back(t0_tok);
+      emitted.reserve(static_cast<size_t>(k + 1));
+      int n_accepted = 0;
+      bool stopped = false;
+      bool done = false;
 
-      if (!done && t0_tok == draft && remaining >= 2) {
-        accepted = true;
-        if (r.penalties.Active()) r.penalties.Add(t0_tok);
-        const int t1_tok = glm5next::SampleGlm5NextToken(vlogits.data() + size_t(vocab), vocab, r.sampling_opts,
-                                                         r.penalties, base_pos + 1u);
-        if (r.penalties.Active()) r.penalties.Remove(t0_tok);
-        emitted.push_back(t1_tok);
-        stopped = is_stop(t1_tok);
-        done = stopped || (remaining <= 2);
-        if (!done) {
-          // Warm MTP Layer-45 at saved_pos using ws.mtp_trunk_h[0] (trunk hidden for r.last_token) + accepted draft.
-          crucible::glm5next::RunGlm5NextWarmAcceptedMtpTu(dw_, r.state, t0_tok, saved_pos, ws_, nullptr);
+      for (int j = 0; j <= k; ++j) {
+        const float* row = vlogits.data() + static_cast<size_t>(j) * static_cast<size_t>(vocab);
+        const int tok_j = glm5next::SampleGlm5NextToken(row, vocab, r.sampling_opts, r.penalties, base_pos + uint64_t(j));
+        emitted.push_back(tok_j);
+        if (r.penalties.Active()) r.penalties.Add(tok_j);
+        stopped = is_stop(tok_j);
+        done = stopped || (int(emitted.size()) >= remaining);
+        if (done) {
+          if (j < k && tok_j == drafts[static_cast<size_t>(j)]) ++n_accepted;
+          break;
         }
-      } else if (!done) {
-        rollback_->Restore(r.state, nullptr);
-        (void)crucible::glm5next::RunGlm5NextForwardTu(dw_, std::vector<int>{r.last_token}, nullptr, nullptr, r.state,
-                                                       ws_, /*last_row_only=*/true, /*warm_mtp=*/false, nullptr);
+        if (j < k) {
+          if (tok_j == drafts[static_cast<size_t>(j)]) {
+            ++n_accepted;
+          } else {
+            break;
+          }
+        }
+      }
+
+      if (!done) {
+        if (n_accepted == k) {
+          // ALL k drafts accepted! Trunk state is already at saved_pos + k + 1 with exact ws_.mtp_trunk_h[0..k-1].
+          // Overwrite st.mtp_mla[0] at [saved_pos .. saved_pos + k - 1] with exact trunk hidden states in 1 KV-only batch.
+          crucible::glm5next::RunGlm5NextWarmAcceptedMtpBatchTu(dw_, r.state, emitted.data(), k, saved_pos, ws_, nullptr);
+        } else {
+          // Partial rejection at draft n_accepted: restore 2-block kpool/KDA/MTP snapshot and replay exact accepted prefix.
+          rollback_->Restore(r.state, nullptr);
+          std::vector<int> replay_toks;
+          replay_toks.reserve(static_cast<size_t>(n_accepted + 1));
+          replay_toks.push_back(r.last_token);
+          for (int a = 0; a < n_accepted; ++a) replay_toks.push_back(emitted[static_cast<size_t>(a)]);
+          (void)crucible::glm5next::RunGlm5NextForwardTu(dw_, replay_toks, nullptr, nullptr, r.state, ws_,
+                                                         /*last_row_only=*/true, /*warm_mtp=*/true, nullptr);
+        }
       }
 
       r.decode_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
-      const float* tail_row = accepted ? (vlogits.data() + size_t(vocab)) : vlogits.data();
+      const size_t tail_idx = emitted.size() - 1u;
+      const float* tail_row = vlogits.data() + tail_idx * static_cast<size_t>(vocab);
       last_logits_->assign(tail_row, tail_row + vocab);
 
       r.has_draft = true;
-      r.draft_proposed += 1;
-      if (accepted) r.draft_accepted += 1;
+      r.draft_proposed += k;
+      r.draft_accepted += n_accepted;
       r.draft_steps += 1;
 
       Events out;
       out.reserve(emitted.size() + (done ? 1 : 0));
       for (int tok : emitted) {
-        if (r.penalties.Active()) r.penalties.Add(tok);
         r.last_token = tok;
         ++r.generated;
         Event ev;

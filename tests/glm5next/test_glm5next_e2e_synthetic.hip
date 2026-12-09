@@ -1154,7 +1154,7 @@ int main(int argc, char** argv) {
       p.struct_size = sizeof(p);
       CHECK(entry(&p) == CRUCIBLE_OK);
 
-      const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "8", "--vision", "1"};
+      const char* args[] = {"--ctx", "64", "--streams", "3", "--prefill", "8", "--vision", "1"};
       const std::string ckpt_s = ckpt_dir.string();
       crucible_serve_cfg_t scfg{};
       scfg.struct_size = sizeof(scfg);
@@ -1184,6 +1184,48 @@ int main(int argc, char** argv) {
       CHECK(p.serve_command(srv, vs_cmd.data(), vs_cmd.size()) == CRUCIBLE_OK);
       const std::string st_cmd = R"({"op":"step","request_ids":[2]})";
       CHECK(p.serve_command(srv, st_cmd.data(), st_cmd.size()) == CRUCIBLE_OK);
+
+      // Multi-step MTP spec=3 vs pure AR spec=0 bit-exactness check (spans kpool=4 block boundary!).
+      auto run_seq = [&](int req_id, int spec_depth) -> std::vector<int> {
+        const std::string op_open =
+            std::string(R"({"op":"open","request_id":)") + std::to_string(req_id) +
+            R"(,"request":{"ids":[5,13,19,23,29],"max_tokens":8,"spec":)" + std::to_string(spec_depth) +
+            R"(,"temperature":0.0}})";
+        const size_t before = lines.size();
+        CHECK(p.serve_command(srv, op_open.data(), op_open.size()) == CRUCIBLE_OK);
+        const std::string op_pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(req_id) + "}";
+        CHECK(p.serve_command(srv, op_pf.data(), op_pf.size()) == CRUCIBLE_OK);
+        std::vector<int> toks;
+        bool finished = false;
+        auto drain = [&](size_t from) {
+          for (size_t idx = from; idx < lines.size(); ++idx) {
+            const auto& ln = lines[idx];
+            if (ln.find("\"event\":\"token\"") != std::string::npos) {
+              const size_t pos_id = ln.find("\"id\":");
+              if (pos_id != std::string::npos) toks.push_back(std::atoi(ln.c_str() + pos_id + 5));
+            } else if (ln.find("\"event\":\"done\"") != std::string::npos) {
+              finished = true;
+            }
+          }
+        };
+        drain(before);
+        for (int iter = 0; !finished && iter < 16; ++iter) {
+          const size_t mark = lines.size();
+          const std::string op_step = (spec_depth > 0)
+                                          ? (std::string(R"({"op":"verify_step","request_ids":[)") +
+                                             std::to_string(req_id) + "]}")
+                                          : (std::string(R"({"op":"step","request_ids":[)") +
+                                             std::to_string(req_id) + "]}");
+          CHECK(p.serve_command(srv, op_step.data(), op_step.size()) == CRUCIBLE_OK);
+          drain(mark);
+        }
+        CHECK(finished);
+        return toks;
+      };
+      const std::vector<int> ar_toks = run_seq(10, 0);
+      const std::vector<int> spec3_toks = run_seq(11, 3);
+      CHECK(ar_toks.size() == 8u && ar_toks == spec3_toks);
+
       const std::string shut = R"({"op":"shutdown"})";
       CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
 

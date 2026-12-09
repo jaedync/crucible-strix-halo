@@ -228,8 +228,8 @@ struct Glm5NextDeviceState {
   }
 };
 
-// Exact device-side snapshot of KDA conv + BF16 recurrent states, DSA rolling tail blocks, and last_hidden
-// for bit-exact MTP speculative rollback.
+// Exact device-side snapshot of KDA conv + BF16 recurrent states, DSA rolling tail blocks + 2 consecutive
+// kpool rows (trunk + unshared MTP) for bit-exact multi-step (spec <= 3, T <= 4) MTP speculative rollback.
 struct Glm5NextKdaRollbackBuffer {
   uint8_t* base = nullptr;
   size_t total_bytes = 0;
@@ -243,6 +243,10 @@ struct Glm5NextKdaRollbackBuffer {
   int saved_pos = 0;
   int saved_mtp_warmed_pos = 0;
   int saved_tail_block = 0;
+  int saved_tail_block_next = 0;
+  bool save_mtp_idx = false;
+  int saved_mtp_block = 0;
+  int saved_mtp_block_next = 0;
   std::vector<size_t> kda_layers;
   std::vector<size_t> mla_layers;
 
@@ -262,11 +266,13 @@ struct Glm5NextKdaRollbackBuffer {
       if (cfg.layer_types[l] == LayerKind::kLinearKda) kda_layers.push_back(l);
       else mla_layers.push_back(l);
     }
+    save_mtp_idx = (g.num_nextn_predict_layers > 0) && !(g.index_share_for_mtp_iteration && !mla_layers.empty());
     const size_t per_kda = CheckedAddBytes(Align256(conv_bytes), Align256(state_bytes));
     const size_t per_mla = CheckedAddBytes(CheckedAddBytes(Align256(tail_bytes), Align256(tail_bytes)),
-                                           Align256(pool_row_bytes));
+                                           CheckedMulBytes(2u, Align256(pool_row_bytes)));
+    const size_t mla_cnt = mla_layers.size() + (save_mtp_idx ? 1u : 0u);
     total_bytes = CheckedAddBytes(
-        CheckedAddBytes(CheckedMulBytes(kda_layers.size(), per_kda), CheckedMulBytes(mla_layers.size(), per_mla)),
+        CheckedAddBytes(CheckedMulBytes(kda_layers.size(), per_kda), CheckedMulBytes(mla_cnt, per_mla)),
         Align256(hidden_bytes));
     if (total_bytes > 0) HIP_OK(hipMalloc(&base, total_bytes));
   }
@@ -277,9 +283,13 @@ struct Glm5NextKdaRollbackBuffer {
   Glm5NextKdaRollbackBuffer& operator=(const Glm5NextKdaRollbackBuffer&) = delete;
 
   void Capture(const Glm5NextDeviceState& st, hipStream_t stream = nullptr) {
+    const int max_blocks = std::max(1, (st.max_ctx + kpool - 1) / kpool);
     saved_pos = st.pos;
     saved_mtp_warmed_pos = st.mtp_warmed_pos;
     saved_tail_block = (st.pos > 0) ? ((st.pos - 1) / kpool) : 0;
+    saved_tail_block_next = std::min(saved_tail_block + 1, max_blocks - 1);
+    saved_mtp_block = (st.mtp_warmed_pos > 0) ? ((st.mtp_warmed_pos - 1) / kpool) : 0;
+    saved_mtp_block_next = std::min(saved_mtp_block + 1, max_blocks - 1);
     size_t off = 0;
     for (size_t l : kda_layers) {
       if (conv_bytes > 0) {
@@ -289,15 +299,21 @@ struct Glm5NextKdaRollbackBuffer {
       HIP_OK(hipMemcpyAsync(base + off, st.kda[l].recurrent_state_bf16, state_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(state_bytes);
     }
-    for (size_t l : mla_layers) {
-      HIP_OK(hipMemcpyAsync(base + off, st.mla[l].idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
+    auto cap_mla = [&](const Glm5NextMlaSlotState& m, int b0, int b1) {
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
-      HIP_OK(hipMemcpyAsync(base + off, st.mla[l].idx_tail_gate, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_gate, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
-      HIP_OK(hipMemcpyAsync(base + off,
-                            st.mla[l].idx_kpool_bf16 + static_cast<size_t>(saved_tail_block) * static_cast<size_t>(idx_dim),
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_kpool_bf16 + static_cast<size_t>(b0) * static_cast<size_t>(idx_dim),
                             pool_row_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(pool_row_bytes);
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_kpool_bf16 + static_cast<size_t>(b1) * static_cast<size_t>(idx_dim),
+                            pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(pool_row_bytes);
+    };
+    for (size_t l : mla_layers) cap_mla(st.mla[l], saved_tail_block, saved_tail_block_next);
+    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
+      cap_mla(st.mtp_mla[0], saved_mtp_block, saved_mtp_block_next);
     }
     HIP_OK(hipMemcpyAsync(base + off, st.last_hidden, hidden_bytes, hipMemcpyDeviceToDevice, stream));
   }
@@ -314,14 +330,21 @@ struct Glm5NextKdaRollbackBuffer {
       HIP_OK(hipMemcpyAsync(st.kda[l].recurrent_state_bf16, base + off, state_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(state_bytes);
     }
-    for (size_t l : mla_layers) {
-      HIP_OK(hipMemcpyAsync(st.mla[l].idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
+    auto rst_mla = [&](Glm5NextMlaSlotState& m, int b0, int b1) {
+      HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
-      HIP_OK(hipMemcpyAsync(st.mla[l].idx_tail_gate, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(m.idx_tail_gate, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(tail_bytes);
-      HIP_OK(hipMemcpyAsync(st.mla[l].idx_kpool_bf16 + static_cast<size_t>(saved_tail_block) * static_cast<size_t>(idx_dim),
-                            base + off, pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(b0) * static_cast<size_t>(idx_dim), base + off,
+                            pool_row_bytes, hipMemcpyDeviceToDevice, stream));
       off += Align256(pool_row_bytes);
+      HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(b1) * static_cast<size_t>(idx_dim), base + off,
+                            pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(pool_row_bytes);
+    };
+    for (size_t l : mla_layers) rst_mla(st.mla[l], saved_tail_block, saved_tail_block_next);
+    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
+      rst_mla(st.mtp_mla[0], saved_mtp_block, saved_mtp_block_next);
     }
     HIP_OK(hipMemcpyAsync(st.last_hidden, base + off, hidden_bytes, hipMemcpyDeviceToDevice, stream));
   }
@@ -348,6 +371,7 @@ struct Glm5NextDeviceWorkspace {
   float* sub_out = nullptr;           // [max_r, H]
   float* prev_last_hidden = nullptr;  // [max_logit_rows, H] pre-allocated batched MTP prev-hidden staging (zero hipMalloc/step!)
   float* mtp_trunk_h = nullptr;       // [max_r, H] saved collapsed trunk hidden states for MTP warming
+  float* mtp_draft_h = nullptr;       // [H] chained Layer-45 post-shared_head_norm hidden for multi-step spec=2..3
 
   // KDA scratch.
   float* kda_qkv = nullptr;           // [max_r, 3 * kw]
@@ -463,6 +487,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_sout = bump(R * H * sizeof(float));
     const size_t o_plh = bump(static_cast<size_t>(max_logit_rows) * H * sizeof(float));
     const size_t o_mtph = bump(R * H * sizeof(float));
+    const size_t o_mtpdh = bump(H * sizeof(float));
 
     const size_t o_kqkv = bump(R * 3 * kw * sizeof(float));
     const size_t o_kqkv_c = bump(R * 3 * kw * sizeof(float));
@@ -545,6 +570,7 @@ struct Glm5NextDeviceWorkspace {
     sub_out = reinterpret_cast<float*>(base + o_sout);
     prev_last_hidden = reinterpret_cast<float*>(base + o_plh);
     mtp_trunk_h = reinterpret_cast<float*>(base + o_mtph);
+    mtp_draft_h = reinterpret_cast<float*>(base + o_mtpdh);
 
     kda_qkv = reinterpret_cast<float*>(base + o_kqkv);
     kda_qkv_conv = reinterpret_cast<float*>(base + o_kqkv_c);

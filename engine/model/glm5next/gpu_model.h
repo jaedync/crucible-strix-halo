@@ -25,7 +25,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -202,17 +201,13 @@ inline void CopyHostToDeviceSync(T* dst, const T* src, size_t count, hipStream_t
   HIP_OK(hipStreamSynchronize(stream));
 }
 
-// Opt-in hipEvent profiler enabled ONLY when CRUCIBLE_GLM5NEXT_PROFILE=1 (zero overhead when unset).
-inline bool Glm5NextProfileEnabled() noexcept {
-  static const bool on = []() {
-    const char* v = std::getenv("CRUCIBLE_GLM5NEXT_PROFILE");
-    return v && v[0] == '1';
-  }();
-  return on;
-}
-
+// Opt-in hipEvent profiler enabled ONLY when compiled with -DGLM5NEXT_HIP_PROFILE=1 (zero overhead & zero env switches).
 struct Glm5NextStepProfiler {
+#ifdef GLM5NEXT_HIP_PROFILE
+  bool on = true;
+#else
   bool on = false;
+#endif
   hipStream_t stream = nullptr;
   hipEvent_t e0 = nullptr;
   hipEvent_t e1 = nullptr;
@@ -224,7 +219,7 @@ struct Glm5NextStepProfiler {
   double head_ms = 0.0;
   double mtp_ms = 0.0;
 
-  explicit Glm5NextStepProfiler(hipStream_t s) : on(Glm5NextProfileEnabled()), stream(s) {
+  explicit Glm5NextStepProfiler(hipStream_t s) : stream(s) {
     if (on) {
       (void)hipEventCreate(&e0);
       (void)hipEventCreate(&e1);
@@ -1473,10 +1468,24 @@ inline void Glm5NextWarmAcceptedMtpGpu(const Glm5NextDeviceWeights& dw, Glm5Next
                                        int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream = nullptr) {
   if (dw.mtp_layers.empty() || st.mtp_mla.empty() || mtp_pos < 0 || mtp_pos >= st.max_ctx) return;
   if (st.mtp_warmed_pos <= mtp_pos) {
-    detail::RunMtpStepCoreGpu(dw, st, ws.mtp_trunk_h, accepted_tok, mtp_pos, /*compute_logits=*/false, ws, stream);
+    detail::RunMtpWarmBatchGpu(dw, st, ws.mtp_trunk_h, &accepted_tok, 1, mtp_pos, ws, stream);
     HIP_OK(hipStreamSynchronize(stream));
     st.mtp_warmed_pos = mtp_pos + 1;
   }
+}
+
+// Overwrites st.mtp_mla[0] at [mtp_pos0 .. mtp_pos0 + count - 1] with exact trunk hidden states ws.mtp_trunk_h[0..count-1]
+// paired with accepted tokens (used after multi-step spec=2..3 all-accepted verify to keep Layer-45 KV 100% bit-exact!).
+inline void Glm5NextWarmAcceptedMtpBatchGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                            const int* accepted_toks, int count, int mtp_pos0,
+                                            Glm5NextDeviceWorkspace& ws, hipStream_t stream = nullptr) {
+  if (dw.mtp_layers.empty() || st.mtp_mla.empty() || !accepted_toks || count <= 0 || mtp_pos0 < 0 ||
+      mtp_pos0 + count > st.max_ctx) {
+    return;
+  }
+  detail::RunMtpWarmBatchGpu(dw, st, ws.mtp_trunk_h, accepted_toks, count, mtp_pos0, ws, stream);
+  HIP_OK(hipStreamSynchronize(stream));
+  st.mtp_warmed_pos = std::max(st.mtp_warmed_pos, mtp_pos0 + count);
 }
 
 inline Glm5NextMtpDraftResult Glm5NextProposeMtpDraftGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
@@ -1505,6 +1514,53 @@ inline Glm5NextMtpDraftResult Glm5NextProposeMtpDraftGpu(const Glm5NextDeviceWei
   }
   res.draft_token = best;
   return res;
+}
+
+// Multi-step MTP draft chain (spec = 1..3): chains Layer-45 post-shared_head_norm hidden state across steps j=0..k-1
+// (matching exllamav3 glm5_next_mtp.py default_draft_size=3). Caller verifies with ONE batched T=k+1 trunk pass.
+inline std::vector<int> Glm5NextProposeMtpDraftChainGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                                        int anchor_token, int max_drafts, Glm5NextDeviceWorkspace& ws,
+                                                        hipStream_t stream = nullptr) {
+  const auto& g = dw.cfg.geom;
+  if (dw.mtp_layers.empty() || st.mtp_mla.empty()) {
+    throw std::runtime_error("glm5_next mtp gpu: checkpoint has no MTP layer");
+  }
+  const int steps = std::min(std::max(1, max_drafts), 3);
+  const int H = g.hidden_size;
+  std::vector<int> drafts;
+  drafts.reserve(static_cast<size_t>(steps));
+  std::vector<float> h_logits(static_cast<size_t>(g.vocab_size));
+
+  int cur_tok = anchor_token;
+  const float* cur_h = st.last_hidden;
+  const int base_mtp_pos = std::max(0, st.pos - 1);
+
+  for (int j = 0; j < steps; ++j) {
+    const int mtp_pos = base_mtp_pos + j;
+    if (mtp_pos >= st.max_ctx) break;
+    detail::RunMtpStepCoreGpu(dw, st, cur_h, cur_tok, mtp_pos, /*compute_logits=*/true, ws, stream);
+    // Preserve Layer-45's post-shared_head_norm hidden state (in ws.sub_norm) for next chained draft step!
+    if (j + 1 < steps) {
+      HIP_OK(hipMemcpyAsync(ws.mtp_draft_h, ws.sub_norm, static_cast<size_t>(H) * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream));
+    }
+    HIP_OK(hipMemcpyAsync(h_logits.data(), ws.logits, h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    st.mtp_warmed_pos = std::max(st.mtp_warmed_pos, mtp_pos + 1);
+
+    int best = 0;
+    float best_v = h_logits[0];
+    for (int i = 1; i < g.vocab_size; ++i) {
+      if (h_logits[static_cast<size_t>(i)] > best_v) {
+        best_v = h_logits[static_cast<size_t>(i)];
+        best = i;
+      }
+    }
+    drafts.push_back(best);
+    cur_tok = best;
+    cur_h = ws.mtp_draft_h;
+  }
+  return drafts;
 }
 
 }  // namespace crucible::glm5next
