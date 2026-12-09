@@ -18,9 +18,17 @@ template<class Experts> inline bool PrefillMoePairKSet(bool k6, int sg, int su, 
 constexpr bool PrefillMoeTileKmax(int kmax) {
   return kmax==5 || kmax==6 || kmax==7 || kmax==8 || kmax==kPrefillMoeK7Half || kmax==kPrefillMoeK6Low;
 }
-// prefill-rows: the fewest launch rows of the tile path. At 4,096 rows (about 80 rows per expert) the 192-row items
-// have no decode advantage and the bench is slower (prefill-moe.md 14). Not a switch: SWITCH_CEILING allows no new
-// name (tests/test_switch_ratchet.py).
+// prefill-rows: the fewest launch rows of the tile path. On Flash-Next (512 experts, top-10), 4,096 rows gives
+// ~80 rows/expert so the 192-row items start at 8,192 (prefill-moe.md 14). On Qwen4 (256 experts, top-8), 3,072
+// rows already gives 96 rows/expert (128 at 4,096), so the 192-row tile/PC kernels start at 3,072 rows and avoid
+// both 2x weight decodes and unfused pg/pu fallbacks on 5.05/h6_ng8 packs.
+// Not a switch: SWITCH_CEILING allows no new name (tests/test_switch_ratchet.py).
+#ifdef QWEN4_MODEL_TARGET
+constexpr int kPrefillMoeTileRows = 3072;
+constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6 || kmax == 7 || kmax == 8; }
+#else
 constexpr int kPrefillMoeTileRows = 8192;
+constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
+#endif
 constexpr bool PrefillMoeTileLaunch(int rows) { return rows >= kPrefillMoeTileRows; }
 }  // namespace crucible

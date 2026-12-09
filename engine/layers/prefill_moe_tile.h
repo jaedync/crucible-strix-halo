@@ -21,7 +21,6 @@ inline bool PrefillMoeTileShape(PrefillGemmShape g, bool half_pd, int kmax) {
   return g.packed && g.rm == 6 && half_pd && PrefillMoeTileKmax(kmax);
 }
 constexpr bool kPrefillMoePc = true;
-constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
 constexpr bool PrefillMoePcOn(int kmax) { return kPrefillMoePc && PrefillMoePcKmax(kmax); }
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_MOE_TILE_TU) && !defined(MODULAR_MOE_TILE_PAIR_LO_TU) && !defined(MODULAR_MOE_TILE_PAIR_HI_TU) && !defined(MODULAR_MOE_TILE_PAIR_K75_TU)
@@ -1814,6 +1813,10 @@ inline void LaunchPrefillMoePcPair(int kmax, const PrefillMoe& a, int lead) {
   switch (kmax) {
     case 5: PrefillMoePcPairKernel<5, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
     case 6: PrefillMoePcPairKernel<6, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcPairKernel<7, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
+    case 8: PrefillMoePcPairKernel<8, MUT, XD, D, PRIO><<<512, 32 * kPcPairWaves>>>(a, lead); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
@@ -1822,6 +1825,10 @@ inline void LaunchPrefillMoePcDown(int kmax, const Exl3GemmJob* jobs, const Exl3
   switch (kmax) {
     case 5: PrefillMoePcDownKernel<5, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
     case 6: PrefillMoePcDownKernel<6, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcDownKernel<7, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
+    case 8: PrefillMoePcDownKernel<8, MUT, D, PRIO><<<1024, 32 * kPcDownWaves>>>(jobs, items, count); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
@@ -1831,6 +1838,10 @@ inline void LaunchPrefillMoePcFatPair(int kmax, const PrefillMoe& a, int lead) {
   switch (kmax) {
     case 5: PrefillMoePcFatPairKernel<5, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
     case 6: PrefillMoePcFatPairKernel<6, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcFatPairKernel<7, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
+    case 8: PrefillMoePcFatPairKernel<8, MUT, XD, D, PRIO><<<512, 32 * kFatPairWaves>>>(a, lead); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }
@@ -1839,6 +1850,10 @@ inline void LaunchPrefillMoePcFatDown(int kmax, const Exl3GemmJob* jobs, const E
   switch (kmax) {
     case 5: PrefillMoePcFatDownKernel<5, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
     case 6: PrefillMoePcFatDownKernel<6, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+#ifdef QWEN4_MODEL_TARGET
+    case 7: PrefillMoePcFatDownKernel<7, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+    case 8: PrefillMoePcFatDownKernel<8, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+#endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
 }

@@ -64,6 +64,10 @@ void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, in
   else if (K == 4) go(std::integral_constant<int, 4>{});
   else if (K == 5) go(std::integral_constant<int, 5>{});
   else if (K == 6) go(std::integral_constant<int, 6>{});
+#ifdef QWEN4_MODEL_TARGET
+  else if (K == 7) go(std::integral_constant<int, 7>{});
+  else if (K == 8) go(std::integral_constant<int, 8>{});
+#endif
   else { std::fprintf(stderr, "internal error: half prefill GEMM copy with K%d\n", K); std::abort(); }
 }
 #endif  // MODULAR_BUILD / MODULAR_SKIP_SHARED_GLOBALS
@@ -86,7 +90,7 @@ constexpr int kHalfKC = 1;
 // output projections (bench: out 7.5 ms with 8, 8.2 ms with 16).
 inline int HalfGroupFor(int columns) { return columns > 4096 ? 16 : 8; }
 // Smaller launches keep the EXL3 kernels: the copy costs a fixed decode pass per launch.
-constexpr int kHalfMinRows = 2048;
+constexpr int kHalfMinRows = kPrefillHalfMinRows;
 
 // Main loop and epilogue options (prefill-dense; bench
 // bench/prefill_dense_gemm.hip, 8,192 rows at the 100 W limit, against the trunk kernel: GDN input

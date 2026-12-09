@@ -57,7 +57,8 @@ std::vector<int> RunPrompt(Engine& eng, std::span<const int> ids, int chunk, boo
       const int launch = eng.PrefillLaunchRows();
       if (prefill > 0 && !head && launch > step && !(conversation && conversation->save)) {
         const size_t limit = schedule_boundary > i && schedule_boundary < ids.size() ? schedule_boundary : ids.size();
-        R = PrefillLaunchRows(i, limit, step, launch, mtp_on ? mtp_start : SIZE_MAX);
+        const size_t stop = mtp_on ? PrefillWarmupStop(mtp_prefix, step, mtp_start) : SIZE_MAX;
+        R = PrefillLaunchRows(i, limit, step, launch, stop);
       }
     }
     const bool final = i + R == ids.size();

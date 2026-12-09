@@ -1,0 +1,330 @@
+// Host unit tests for Qwen4 Prefill Sprint 1 (compiled both with and without -DQWEN4_MODEL_TARGET).
+#include "../engine/exl3/prefill_items.h"
+#include "../engine/layers/prefill_moe_kset.h"
+#include "../engine/model/flashnext/prefill_launch.h"
+#include "../engine/runtime/draft_warmup.h"
+#include "../engine/runtime/prompt.h"
+#include "../engine/runtime/stage_plan.h"
+#include "batch_mock_engine.h"
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace crucible;
+
+void TestMoeTileAndPcThresholds() {
+#ifdef QWEN4_MODEL_TARGET
+  static_assert(kPrefillMoeTileRows == 3072);
+  static_assert(!PrefillMoeTileLaunch(3071));
+  static_assert(PrefillMoeTileLaunch(3072));
+  static_assert(PrefillMoeTileLaunch(3669));
+  static_assert(PrefillMoeTileLaunch(4096));
+  static_assert(PrefillMoeTileLaunch(5079));
+  static_assert(PrefillMoeTileLaunch(16384));
+  static_assert(PrefillMoePcKmax(5));
+  static_assert(PrefillMoePcKmax(6));
+  static_assert(PrefillMoePcKmax(7));
+  static_assert(PrefillMoePcKmax(8));
+  static_assert(!PrefillMoePcKmax(0) && !PrefillMoePcKmax(4) && !PrefillMoePcKmax(9));
+  static_assert(!PrefillMoePcKmax(kPrefillMoeK7Half) && !PrefillMoePcKmax(kPrefillMoeK6Low));
+#else
+  static_assert(kPrefillMoeTileRows == 8192);
+  static_assert(!PrefillMoeTileLaunch(4096));
+  static_assert(!PrefillMoeTileLaunch(8191));
+  static_assert(PrefillMoeTileLaunch(8192));
+  static_assert(PrefillMoePcKmax(5));
+  static_assert(PrefillMoePcKmax(6));
+  static_assert(!PrefillMoePcKmax(7) && !PrefillMoePcKmax(8));
+#endif
+}
+
+void TestHalfPathAndMoeRowTiles() {
+#ifdef QWEN4_MODEL_TARGET
+  static_assert(kPrefillHalfMinRows == 1024);
+  for (int k : {3, 4, 5, 6, 7, 8}) assert(PrefillHalfWidthSupported(k));
+  for (int k : {0, 1, 2, 9, 25, 35}) assert(!PrefillHalfWidthSupported(k));
+  assert(PrefillHalfGroupAllowed(true, true, 0));
+  assert(PrefillHalfGroupAllowed(true, true, 7));
+  assert(PrefillHalfGroupAllowed(true, true, 8));
+  assert(!PrefillHalfGroupAllowed(false, true, 7));
+  assert(!PrefillHalfGroupAllowed(true, false, 7));
+  assert(!PrefillHalfGroupAllowed(true, true, -1));
+  assert(PrefillMoeRowTiles(8) == 2);
+  assert(PrefillMoeRowTiles(511) == 2);
+  assert(PrefillMoeRowTiles(512) == 4);
+  assert(PrefillMoeRowTiles(983) == 4);
+  assert(PrefillMoeRowTiles(1023) == 4);
+  assert(PrefillMoeRowTiles(1024) == 6);
+  assert(PrefillMoeRowTiles(4096) == 6);
+#else
+  static_assert(kPrefillHalfMinRows == 2048);
+  for (int k : {3, 4, 5, 6}) assert(PrefillHalfWidthSupported(k));
+  for (int k : {0, 1, 2, 7, 8, 9}) assert(!PrefillHalfWidthSupported(k));
+  assert(PrefillHalfGroupAllowed(true, true, 0));
+  assert(!PrefillHalfGroupAllowed(true, true, 7));
+  assert(!PrefillHalfGroupAllowed(true, true, 8));
+  assert(PrefillMoeRowTiles(512) == 2);
+  assert(PrefillMoeRowTiles(983) == 2);
+  assert(PrefillMoeRowTiles(1024) == 6);
+#endif
+}
+
+void TestStagePlanFitsNewPlainThreshold() {
+  StageInputs in;
+  in.capacity = in.launch = 16512;
+  in.bulk = true;
+  in.wcopy_halves = size_t(kHidden) * (kGdnQkvWidth + kGdnValueWidth);
+  in.decode_partial = size_t(16) << 20;
+  in.moe_all_tile = true;
+  const AttentionPlan a = PlanAttention(in);
+  const MoePlan m = PlanMoe(in);
+  assert(a.wcopy + in.wcopy_halves * kStageHalfBytes <= a.bytes);
+  assert(m.plain_slots == size_t(kPrefillMoeTileRows - 1) * kSlots);
+  // Tile gate/up: xd, xg, xu disjoint.
+  assert(m.xd + m.slots * kMoeInter * kStageHalfBytes <= m.xg);
+  assert(m.xg + m.slots * kHidden * kStageHalfBytes <= m.xu);
+  assert(m.xu + m.slots * kHidden * kStageHalfBytes <= m.bytes);
+  // Plain gate/up (up to plain_slots): xg, xu, pg, pu disjoint.
+  assert(m.pg >= m.xu + StageAlignUp(m.plain_slots * kHidden * kStageHalfBytes));
+  assert(m.pu >= m.pg + StageAlignUp(m.plain_slots * kMoeInter * sizeof(float)));
+  assert(m.bytes >= m.pu + StageAlignUp(m.plain_slots * kMoeInter * sizeof(float)));
+}
+
+void TestBatchSessionMerges5079AndRespectsCacheFrontiers() {
+  // 1. No conversation cache, join_rows = 0, step = 4096, launch = 16384, mtp_prefix = 256:
+  //    5,079-token speculative prompt must merge into ONE 5,079-row launch (not 4,096 + 983).
+  {
+    MockEngine engine;
+    engine.prefill_rows = 4096;
+    engine.launch_rows = 16384;
+    engine.join_rows = 0;
+    engine.context = 32768;
+    BatchSession<MockEngine> session(engine, 1);
+    std::vector<std::pair<size_t, int>> spec_chunks;
+    BatchSpecHooks spec;
+    spec.check = [](const ServeRequest&) { return std::string(); };
+    spec.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+    spec.chunk = [&](uint64_t, size_t start, int rows, bool) { spec_chunks.emplace_back(start, rows); };
+    spec.stacks = [](uint64_t, size_t start, int rows) { return DraftWarmupRow(start, rows, 5079 - 256); };
+    spec.first = [](uint64_t, int) {};
+    spec.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last + 1}; };
+    spec.close = [](uint64_t) {};
+    session.SetSpecHooks(spec);
+    ServeRequest req = Request(1, 4);
+    req.spec = 7;
+    req.mtp_prefix = 256;
+    req.ids.resize(5079);
+    std::iota(req.ids.begin(), req.ids.end(), 1);
+    session.Open(1, req, true);
+    while (session.Prefill(1).empty()) {}
+    session.Close(1);
+    assert((engine.chunks == std::vector<int>{-5079}));
+    assert((spec_chunks == std::vector<std::pair<size_t, int>>{{0, 5079}}));
+  }
+
+  // 2. With cache capture frontier at 4,096 and no cut buffer: must still stop at 4,096 to save the frontier.
+  {
+    MockEngine engine;
+    engine.prefill_rows = 4096;
+    engine.launch_rows = 16384;
+    engine.join_rows = 0;
+    engine.context = 32768;
+    BatchSession<MockEngine> session(engine, 1);
+    std::vector<size_t> captured;
+    BatchCacheHooks cache;
+    cache.restore = [](const ServeRequest&) { return BatchRestore{}; };
+    cache.bytes = [] { return size_t(0); };
+    cache.capture = [&](const ServeRequest&, size_t cursor) { captured.push_back(cursor); };
+    cache.next_capture = [](const ServeRequest& r, size_t cursor) {
+      const size_t own = r.ids.size() / 4096 * 4096;
+      return cursor < own ? own : SIZE_MAX;
+    };
+    session.SetCacheHooks(cache);
+    BatchSpecHooks spec;
+    spec.check = [](const ServeRequest&) { return std::string(); };
+    spec.open = [](uint64_t, int, const ServeRequest&, size_t) {};
+    spec.chunk = [](uint64_t, size_t, int, bool) {};
+    spec.stacks = [](uint64_t, size_t start, int rows) { return DraftWarmupRow(start, rows, 5079 - 256); };
+    spec.first = [](uint64_t, int) {};
+    spec.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last + 1}; };
+    spec.close = [](uint64_t) {};
+    session.SetSpecHooks(spec);
+    ServeRequest req = Request(1, 4);
+    req.spec = 7;
+    req.mtp_prefix = 256;
+    req.ids.resize(5079);
+    std::iota(req.ids.begin(), req.ids.end(), 1);
+    session.Open(2, req, true);
+    while (session.Prefill(2).empty()) {}
+    session.Close(2);
+    assert((engine.chunks == std::vector<int>{-4096, -983}));
+    assert((captured == std::vector<size_t>{4096}));
+  }
+}
+
+void TestWarmupStopAndChunkMergeBoundaries() {
+  constexpr int kStep = 4096, kLaunch = 16384;
+  // Window fits one grid chunk (256 <= 4096): lifts warm-up stop so final partial chunk merges.
+  assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == SIZE_MAX);
+  assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == SIZE_MAX);
+  // Full-prompt warm-up (0) or window > step keeps DraftWarmupStart stop so PromptStacks never overflows.
+  assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == 0);
+  assert(PrefillWarmupStop(4097, kStep, DraftWarmupStart(5079, 4097)) == 5079 - 4097);
+
+  auto plan_for = [&](size_t prompt, int mtp_prefix) {
+    std::vector<int> chunks;
+    const size_t warm = DraftWarmupStart(prompt, mtp_prefix);
+    const size_t stop = PrefillWarmupStop(mtp_prefix, kStep, warm);
+    for (size_t at = 0; at < prompt;) {
+      const int r = PrefillLaunchRows(at, prompt, kStep, kLaunch, stop);
+      assert(r > 0);
+      chunks.push_back(r);
+      at += size_t(r);
+    }
+    return chunks;
+  };
+
+  assert((plan_for(256, 256) == std::vector<int>{256}));
+  assert((plan_for(4096, 256) == std::vector<int>{4096}));
+  // Key Sprint 1 win: 5,079 runs as one single launch instead of 4,096 + 983.
+  assert((plan_for(5079, 256) == std::vector<int>{5079}));
+  // F3 small-row tail (<= 8 rows) still stays a separate small-row launch.
+  assert((plan_for(4101, 256) == std::vector<int>{4096, 5}));
+  // Multi-chunk 16,384 + 983 splits cleanly at launch cap 16,384.
+  assert((plan_for(16384 + 983, 256) == std::vector<int>{16384, 983}));
+  // Full-window MTP (mtp_prefix = 0) never merges past step so PromptStacks stays bounded.
+  assert((plan_for(5079, 0) == std::vector<int>{4096, 983}));
+}
+
+struct MockPrefillEngine {
+  int prefill_rows = 4096;
+  int launch_rows = 16384;
+  int last_rows = 0;
+  std::vector<float> stacks_buf;
+  std::vector<float> h_buf;
+  std::vector<int> prefill_calls;
+  std::vector<int> keep_calls;
+  std::vector<std::pair<int, int>> copy_calls;
+  std::vector<int> mtp_warm_counts;
+  std::vector<int> mtp_warm_first_tokens;
+
+  MockPrefillEngine() : stacks_buf(size_t(4096) * kWide, 0.f), h_buf(size_t(16) * kWide, 0.f) {}
+  int PrefillRows() const { return prefill_rows; }
+  int PrefillLaunchRows() const { return launch_rows; }
+  float* PromptStacks() { return stacks_buf.data(); }
+  float* H() { return h_buf.data(); }
+  std::vector<int> Prefill(const int* tokens, int R, const std::string&, bool, const void* = nullptr, int keep = 0) {
+    assert(R > 0 && R <= launch_rows);
+    last_rows = R;
+    prefill_calls.push_back(R);
+    keep_calls.push_back(keep);
+    return {tokens[R - 1] + 1};
+  }
+  std::vector<int> Forward(const int* tokens, int R, int, int, const std::string& = "") {
+    return {tokens[R - 1] + 1};
+  }
+  void CopyPrefillStacks(float* dst, int first, int rows) {
+    assert(dst == stacks_buf.data());
+    assert(first >= 0 && rows >= 1 && first + rows <= last_rows);
+    assert(rows <= prefill_rows);  // PromptStacks() capacity invariant
+    copy_calls.emplace_back(first, rows);
+  }
+  bool MtpWarm(const float*, const float*, const int* tokens, int count, int) {
+    mtp_warm_counts.push_back(count);
+    mtp_warm_first_tokens.push_back(tokens[0]);
+    return true;
+  }
+};
+
+void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
+  std::vector<float> stk(size_t(kMaxRows) * kWide, 0.f), carry(size_t(kWide), 0.f);
+  const auto noop_copy = [](float*, const float*, size_t) {};
+  const auto fail_mtp = [](float*, const int*, int, int) { assert(false); };
+  const auto noop_final = [](int) {};
+
+  // 1. 5,079-token prompt with MTP (mtp_prefix = 256): single 5,079-row launch, CopyPrefillStacks strictly [4823, 256).
+  {
+    MockPrefillEngine eng;
+    std::vector<int> ids(5079);
+    std::iota(ids.begin(), ids.end(), 10);
+    int mpos = 0;
+    const auto out = RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
+    assert(out.size() == 1 && out[0] == ids.back() + 1);
+    assert((eng.prefill_calls == std::vector<int>{5079}));
+    assert((eng.keep_calls == std::vector<int>{4823}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{4823, 256}}));
+    assert((eng.mtp_warm_counts == std::vector<int>{255}));
+    assert(eng.mtp_warm_first_tokens[0] == ids[4824]);
+    assert(mpos == 255);
+  }
+
+  // 2. 16,384 + 100 = 16,484-token prompt with MTP (mtp_prefix = 256): splits 16,384 + 100, warms 155 + 100 = 255 pairs.
+  {
+    MockPrefillEngine eng;
+    std::vector<int> ids(16484);
+    std::iota(ids.begin(), ids.end(), 100);
+    int mpos = 0;
+    RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
+    assert((eng.prefill_calls == std::vector<int>{16384, 100}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{16228, 156}, {0, 100}}));
+    assert((eng.mtp_warm_counts == std::vector<int>{155, 100}));
+    assert(eng.mtp_warm_first_tokens[0] == ids[16229]);
+    assert(eng.mtp_warm_first_tokens[1] == ids[16384]);
+    assert(mpos == 255);
+  }
+
+  // 3. 16,384 + 983 = 17,367-token prompt with MTP (mtp_prefix = 256): 16,384 + 983, only tail warms 255 pairs.
+  {
+    MockPrefillEngine eng;
+    std::vector<int> ids(16384 + 983);
+    std::iota(ids.begin(), ids.end(), 1);
+    int mpos = 0;
+    RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
+    assert((eng.prefill_calls == std::vector<int>{16384, 983}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{727, 256}}));
+    assert((eng.mtp_warm_counts == std::vector<int>{255}));
+    assert(mpos == 255);
+  }
+
+  // 4. Full-window MTP (mtp_prefix = 0) on 5,079: must NOT merge past 4,096 so CopyPrefillStacks stays <= 4,096.
+  {
+    MockPrefillEngine eng;
+    std::vector<int> ids(5079);
+    std::iota(ids.begin(), ids.end(), 1);
+    int mpos = 0;
+    RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 0);
+    assert((eng.prefill_calls == std::vector<int>{4096, 983}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{0, 4096}, {0, 983}}));
+    assert(mpos == 5078);
+  }
+
+  // 5. DFlash2 (mtp_on = false) on 5,079: single 5,079-row launch, zero MTP warm-up.
+  {
+    MockPrefillEngine eng;
+    std::vector<int> ids(5079);
+    std::iota(ids.begin(), ids.end(), 1);
+    int mpos = 0;
+    RunPrompt(eng, ids, 8, false, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
+    assert((eng.prefill_calls == std::vector<int>{5079}));
+    assert(eng.copy_calls.empty());
+    assert(eng.mtp_warm_counts.empty());
+    assert(mpos == 0);
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestMoeTileAndPcThresholds();
+  TestHalfPathAndMoeRowTiles();
+  TestStagePlanFitsNewPlainThreshold();
+  TestWarmupStopAndChunkMergeBoundaries();
+  TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants();
+  TestBatchSessionMerges5079AndRespectsCacheFrontiers();
+  std::printf("qwen4_prefill_fast_test: ok\n");
+  return 0;
+}
