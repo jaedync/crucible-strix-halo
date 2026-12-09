@@ -136,6 +136,11 @@ class Engine {
                                  "hc mix: fp16 high half of t only (CRUCIBLE_HC_MIX_HI default on, every HC read; =0 turns it off)");
     const bool streaming = explicit_policy.blocks != 0 || RowPolicyInt("CRUCIBLE_TUNE_ROWS", 1, 0, 1) != 0;
     Loader(dir).Load(m_, streaming);
+    try {
+      qsa_pool_bf16_ = QsaPoolBf16FromEnv(m_.native_fp8_bf16);
+    } catch (const std::invalid_argument& e) {
+      crucible::SwitchFatal(e.what());
+    }
     rope_tables_ = Scratch<float>((size_t)kRopeModes * kRopeTableFloats);
     FillRopeTables(rope_tables_);
     if (rope_.start != RopeMode::Plain || rope_.allow != RopeMode::Plain) {
@@ -676,15 +681,24 @@ class Engine {
       HcRead(m_.final_hc, R, false);
       Mark("hc_mix");
       lookahead_.Stop();
+      struct OverlapScope {
+        bool& active;
+        explicit OverlapScope(bool& flag) : active(flag) { active = true; }
+        ~OverlapScope() { active = false; }
+      };
+      std::vector<int> ids;
+      {
+        OverlapScope overlap_guard(overlap_active_);
 #ifdef QWEN4_MODEL_TARGET
-      if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R);
-      else
+        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R);
+        else
 #endif
-      overlap_->Begin(P.head, x_, H_, R);
-      // Pair each known next token with its exact trunk stack. On rejection,
-      // later calls overwrite the unused suffix of the MTP cache.
-      Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
-      auto ids = overlap_->Finish(H_, R);
+        overlap_->Begin(P.head, x_, H_, R);
+        // Pair each known next token with its exact trunk stack. On rejection,
+        // later calls overwrite the unused suffix of the MTP cache.
+        Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
+        ids = overlap_->Finish(H_, R);
+      }
       FinishPleGather();
       return ids;
     }
@@ -2571,8 +2585,9 @@ class Engine {
       // Every decode and verify row count (packed verify passes reach 16 rows) keeps the R = 1 arithmetic: the
       // fp16 WMMA read below gives other bits, so a row would depend on its peers.
       if (hc.q8.fn && R <= kPackedRows) {
-        const int lookahead_blocks = m_.native_fp8_bf16 ? 0 : PlansFor(1).policy.blocks;
-        if (crucible::persistent_decode::PersistentHcQ8Eligible(use_pdecode_, R, true, lookahead_blocks)) {
+        const int lookahead_blocks = lookahead_.ActiveBlocks();
+        if (crucible::persistent_decode::PersistentHcQ8Eligible(
+                use_pdecode_, R, true, lookahead_blocks, 40, overlap_active_)) {
           if (!pdecode_bar_) pdecode_bar_ = Zeros<uint32_t>(3);
           const crucible::persistent_decode::PersistentGridBarrier bar{
               pdecode_bar_, pdecode_bar_ + 1, pdecode_bar_ + 2,
@@ -3138,10 +3153,17 @@ class Engine {
   uint32_t *pgdn_bar_ = nullptr, *pgdn_error_ = nullptr;
   uint32_t* pdecode_bar_ = nullptr;
   uint32_t pdecode_gen_ = 0;
+  bool overlap_active_ = false;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
   // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).
-  const bool use_pdecode_ = crucible::PersistentDecodeSwitchOn();
+  const bool use_pdecode_ = [] {
+    try {
+      return crucible::PersistentDecodeSwitchOn();
+    } catch (const std::invalid_argument& e) {
+      crucible::SwitchFatal(e.what());
+    }
+  }();
   // The R=1 ring keeps strided chain ranges: balanced ranges put concurrent
   // blocks on distant front chunks and cost 12.7 points of DRAM rate (dense
   // R=1, fwd v3); an earlier change deleted them.
@@ -3170,9 +3192,9 @@ class Engine {
     }
     return on;
   }();
-  // CRUCIBLE_QSA_POOL_BF16 (layers/cache_storage.h): auto enables BF16 ik_pool on EXL3 checkpoints while keeping
-  // FP32 on FP8 checkpoints (preserving FP8's BF16-gold KL gate). Dispatched once per kernel launch (zero branch).
-  const bool qsa_pool_bf16_ = QsaPoolBf16FromEnv(m_.native_fp8_bf16);
+  // CRUCIBLE_QSA_POOL_BF16 (layers/cache_storage.h): resolved after Loader(dir).Load(m_, streaming) sets
+  // m_.native_fp8_bf16. Auto enables BF16 ik_pool on EXL3 checkpoints while keeping FP32 on FP8 checkpoints.
+  bool qsa_pool_bf16_ = false;
   // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
   // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
   const int span_rows_ = [] {

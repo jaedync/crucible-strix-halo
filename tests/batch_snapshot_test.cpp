@@ -43,10 +43,11 @@ inline int hipMemcpy(void* out, const void* in, size_t n, int direction) {
 }
 #define HIP_OK(expr) assert((expr) == 0)
 #define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
-struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
+struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; bool pool_bf16 = false; };
 struct SequenceState {
   const int capacity, mtp_capacity;
   bool compact_state = false;
+  bool qsa_pool_bf16 = false;
   std::vector<int> hist;
   RetainedPrefix retained;
   std::map<int, float*> gstate, ghist, gpend;
@@ -291,6 +292,31 @@ int main() {
     bool lost = false;
     try { lazy->bytes.Copy(); } catch (const SnapshotLost&) { lost = true; }
     assert(lost);
+    e.sequences_.pop_back();
+  }
+  // Regression M3: ConversationStateIO::Restore and SharedSpans must refuse qsa_pool_bf16 mismatch.
+  {
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    SequenceState& bf16_s = *e.sequences_[e.sequences_.size() - 2];
+    SequenceState& fp32_s = *e.sequences_.back();
+    bf16_s.qsa_pool_bf16 = true;
+    bf16_s.qc[3].pool_bf16 = true;
+    bf16_s.qc[kLayers].pool_bf16 = true;
+    bf16_s.hist.assign(128, 11);
+    fp32_s.qsa_pool_bf16 = false;
+    fp32_s.hist.assign(128, 11);
+    fp32_s.g[0] = 99.f;
+    std::vector<float> mstk((kMaxRows + 1) * kWide, 1), mcarry(kWide, 2);
+    ConversationResume mr{128, 0, 0, 5, false, {}, {}};
+    const auto bf16_snap = ConversationStateIO::Save(e, bf16_s, mr, mstk.data(), mcarry.data());
+    assert(bf16_snap->qsa_pool_bf16 == true);
+    Reject([&] { ConversationStateIO::Restore(e, fp32_s, *bf16_snap, mstk.data(), mcarry.data()); });
+    assert(fp32_s.g[0] == 99.f);  // untouched after refusal
+    // SharedSpans must return empty when base snapshot pool precision differs from live state.
+    assert(ConversationStateIO::SharedSpans(fp32_s, 128, {bf16_snap, 128}).empty());
+    assert(!ConversationStateIO::SharedSpans(bf16_s, 128, {bf16_snap, 128}).empty());
+    e.sequences_.pop_back();
     e.sequences_.pop_back();
   }
 }

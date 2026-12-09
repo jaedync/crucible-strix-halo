@@ -56,21 +56,22 @@ int hipMemcpyAsync(void* output, const void* input, size_t bytes, int direction,
 }
 #define HIP_OK(expression) assert((expression) == 0)
 #define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
-struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; };
+struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; bool pool_bf16 = false; };
 struct Layer {
   std::vector<__half> k, v;
   std::vector<float> raw, pool;
-  QsaCache Allocate(int capacity, bool compact) {
+  QsaCache Allocate(int capacity, bool compact, bool pool_bf16 = false) {
     k.resize(size_t(capacity) * 512); v.resize(k.size());
     raw.resize(size_t(compact ? kQsaRawSlots : capacity) * 128);
     pool.resize(QsaPoolFloats(capacity));
-    return {k.data(), v.data(), raw.data(), pool.data(), compact ? kQsaRawSlots : 0};
+    return {k.data(), v.data(), raw.data(), pool.data(), compact ? kQsaRawSlots : 0, pool_bf16};
   }
 };
 struct SequenceState {
   const int capacity;
   const int mtp_capacity = capacity;
   const bool compact_state;
+  bool qsa_pool_bf16 = false;
   std::vector<int> hist;
   RetainedPrefix retained;
   std::map<int, float*> gstate, ghist, gpend;
@@ -591,6 +592,27 @@ void CopyPointRefuses() {
   refuses(s, target, longer, std::logic_error(""));  // the buffer holds another position
   refuses(s, small, point, std::runtime_error(""));
   refuses(s, compact, point, std::runtime_error(""));
+  // Regression H4/M3: CopyPointTo and Restore refuse pool_bf16 and buffer size mismatches cleanly.
+  target.qsa_pool_bf16 = true;
+  refuses(s, target, point, std::runtime_error(""));
+  target.qsa_pool_bf16 = false;
+  target.qc.begin()->second.pool_bf16 = true;
+  refuses(s, target, point, std::runtime_error(""));
+  target.qc.begin()->second.pool_bf16 = false;
+  {
+    const SlotBytes before(s);
+    s.qsa_pool_bf16 = true;
+    bool threw = false;
+    try { SlotCheckpointIO::Restore(s, buffer, point); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw && SlotBytes(s) == before);
+    s.qsa_pool_bf16 = false;
+    const size_t real_saved = buffer.saved_bytes;
+    buffer.saved_bytes = real_saved - 8;
+    threw = false;
+    try { SlotCheckpointIO::Restore(s, buffer, point); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw && SlotBytes(s) == before);
+    buffer.saved_bytes = real_saved;
+  }
   SlotCheckpointIO::CopyPointTo(s, buffer, point, target);  // the good copy still runs
   assert(target.hist == point.hist);
 }

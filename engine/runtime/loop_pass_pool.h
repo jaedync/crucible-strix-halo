@@ -46,11 +46,12 @@ inline size_t LoopBankBytes(int bank_ctx, bool compact, size_t pend_bytes,
 
 inline size_t LoopBankBytes(int bank_ctx, bool compact,
                             int core_start = kAddonDefaultCoreStart,
-                            int core_end = kAddonDefaultCoreEnd) {
+                            int core_end = kAddonDefaultCoreEnd,
+                            bool pool_bf16 = kQsaPoolBf16) {
   // Pending GDN row width kPend == 258 floats per (head, row) in engine/layers/ops.h (pinned in fixed_state_bytes_test.cpp).
   constexpr size_t kHostPendWidth = 258;
   const size_t pend_bytes = sizeof(float) * kGdnHeads * SpecPendRows(SpecSpanRows()) * kHostPendWidth;
-  return LoopBankBytes(bank_ctx, compact, pend_bytes, core_start, core_end);
+  return LoopBankBytes(bank_ctx, compact, pend_bytes, core_start, core_end, pool_bf16);
 }
 
 // Two-tier (active-pinned vs idle-resident LRU-reclaimable) lease manager over a fixed bank pool.

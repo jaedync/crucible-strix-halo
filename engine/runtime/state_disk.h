@@ -1795,6 +1795,12 @@ class StateDisk {
       reason = "header";
       return nullptr;
     }
+    if constexpr (requires { snapshot->qsa_pool_bf16; }) {
+      if (snapshot->qsa_pool_bf16 != options_.qsa_pool_bf16) {
+        reason = "header";
+        return nullptr;
+      }
+    }
     snapshot->resume = std::move(header.resume);
     snapshot->qsa_layout = std::move(header.layout);
     snapshot->bytes = SnapshotBytes(size_t(meta.payload));

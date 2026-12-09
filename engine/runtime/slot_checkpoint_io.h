@@ -61,6 +61,8 @@ struct SlotCheckpointIO {
     uint8_t* device = nullptr;
     size_t bytes = 0, position = 0;  // the spans' layout depends on the position
     size_t tail = 0;                 // bytes after the spans that Save never writes (fix A: the MTP carry)
+    size_t saved_bytes = 0;          // total bytes written by Save for Restore bounds validation
+    bool pool_bf16 = kQsaPoolBf16;   // QSA ik_pool precision saved into this buffer
     crucible::RetainedPrefix retained;
     explicit Buffer(size_t size, size_t tail_bytes = 0) : bytes(size), tail(tail_bytes) {
       if (tail > size) throw std::invalid_argument("slot checkpoint tail is larger than its buffer");
@@ -82,6 +84,8 @@ struct SlotCheckpointIO {
     }
     buffer.retained = state.retained;
     buffer.position = state.hist.size();
+    buffer.saved_bytes = offset;
+    buffer.pool_bf16 = ConversationStateIO::StatePoolBf16(state);
   }
   // The stream must still hold every row below the checkpoint: the session drops a slot's checkpoints when a reset
   // or a host restore writes the slot (SlotCheckpoints::Keep).
@@ -90,8 +94,15 @@ struct SlotCheckpointIO {
     if (buffer.position != length || state.hist.size() < length ||
         !std::equal(point.hist.begin(), point.hist.end(), state.hist.begin()))
       throw std::logic_error("slot checkpoint rows are no longer on the slot");
+    if (buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(state))
+      throw std::runtime_error("snapshot cache layout changed");
+    const auto spans = Spans(state, length);
+    size_t total = 0;
+    for (const auto& span : spans) total += span.bytes;
+    if (total != buffer.saved_bytes || total > buffer.bytes - buffer.tail)
+      throw std::runtime_error("snapshot state layout changed");
     size_t offset = 0;
-    for (const auto& span : Spans(state, length)) {
+    for (const auto& span : spans) {
       HIP_OK(hipMemcpyAsync(const_cast<void*>(span.pointer), buffer.device + offset, span.bytes,
                             hipMemcpyDeviceToDevice, 0));
       offset += span.bytes;
@@ -159,6 +170,9 @@ struct SlotCheckpointIO {
     auto spans = ConversationStateIO::Spans(donor, length, r.mpos, stk, carry);
     ConversationStateIO::UseSources(spans, sources);
     // Restore's layout rules, with the donor's layout as the snapshot's.
+    if (ConversationStateIO::StatePoolBf16(donor) != ConversationStateIO::StatePoolBf16(target) ||
+        buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(target))
+      throw std::runtime_error("snapshot cache layout changed");
     const auto layout = ConversationStateIO::Layout(donor);
     const bool mtp = donor.qc.contains(kLayers);
     auto trunk = layout;
@@ -217,12 +231,18 @@ struct SlotCheckpointIO {
     if (length > size_t(target_rows)) throw std::runtime_error("header point copy target has too few rows");
     if (ConversationStateIO::Layout(donor, false) != ConversationStateIO::Layout(target, false))
       throw std::runtime_error("snapshot cache layout changed");
+    if (ConversationStateIO::StatePoolBf16(donor) != ConversationStateIO::StatePoolBf16(target) ||
+        buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(target))
+      throw std::runtime_error("snapshot cache layout changed");
     std::vector<std::pair<const void*, void*>> rows;
     std::vector<size_t> sizes;
     for (const auto& [layer, cache] : donor.qc) {
       if (layer == kLayers) continue;
       const auto& other = target.qc.at(layer);
-      const auto spans = QsaSnapshotSpans(0, cache.raw_slots, length, ConversationStateIO::CachePoolBf16(cache));
+      const bool donor_bf16 = ConversationStateIO::CachePoolBf16(cache);
+      if (donor_bf16 != ConversationStateIO::CachePoolBf16(other))
+        throw std::runtime_error("snapshot cache layout changed");
+      const auto spans = QsaSnapshotSpans(0, cache.raw_slots, length, donor_bf16);
       const std::array<std::pair<const void*, void*>, 4> pairs{{{cache.k, other.k}, {cache.v, other.v},
                                                                    {cache.ik_raw, other.ik_raw}, {cache.ik_pool, other.ik_pool}}};
       for (size_t i = 0; i < 4; ++i)

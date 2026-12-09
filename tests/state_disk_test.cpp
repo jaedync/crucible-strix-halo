@@ -1518,6 +1518,71 @@ void DigestIgnoresIdentity() {
   assert(run(a, Root() / "nothing") == 2);
 }
 
+// Regression C2/M3: StateDisk compiles with the exact 6-field ConversationSnapshot shape (including qsa_pool_bf16),
+// persists and restores qsa_pool_bf16 through BuildStateHeader/ParseStateHeader/Read, and rejects precision mismatch.
+struct PoolBf16Snapshot {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  ConversationResume resume;
+  SnapshotBytes bytes;
+  std::vector<std::pair<int, int>> qsa_layout;
+  bool qsa_pool_bf16 = false;
+};
+void PoolBf16StateDiskRoundTrip() {
+  Logs logs;
+  const auto key = Tokens(40, 17);
+  const auto prompt = Tokens(50, 17);
+  const auto policy = Policy();
+  auto snap = std::make_shared<PoolBf16Snapshot>();
+  snap->hist = key;
+  RetainedPrefix::FromFields({key.size(), key.size() - 1, key.size() - 2, 1}, snap->retained);
+  snap->resume.length = key.size();
+  snap->resume.prompt_only = true;
+  snap->resume.next_id = -1;
+  snap->resume.prompt_boundary = 3;
+  snap->qsa_layout = {{3, 16}};
+  snap->qsa_pool_bf16 = true;
+  snap->bytes = SnapshotBytes(4096);
+  snap->bytes.ForEachPiece(0, 4096, [](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+    for (size_t i = 0; i < count; ++i) chunk.host[inside + i] = uint8_t((at + i) * 37 + 5);
+  });
+  auto stage_wait = [](StateDisk<PoolBf16Snapshot>& d, const StateMeta& meta) {
+    for (int i = 0; i < 2000; ++i) {
+      const auto st = d.Stage(meta, UINT64_MAX);
+      if (st.state != StageState::Reading) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(false);
+    return StageStatus{};
+  };
+  {
+    auto opts = Options("p", logs, "pool-bf16-rt");
+    opts.qsa_pool_bf16 = true;
+    StateDisk<PoolBf16Snapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, snap, *snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->qsa_pool_bf16 == true);
+    assert(ready.snapshot->bytes == snap->bytes);
+  }
+  // Reopening with qsa_pool_bf16 = false must refuse to restore a qsa_pool_bf16 = true state.
+  {
+    auto opts = Options("p", logs, "pool-bf16-rt");
+    opts.qsa_pool_bf16 = false;
+    StateDisk<PoolBf16Snapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
@@ -1562,6 +1627,7 @@ int main(int argc, char** argv) {
   SupersededMarks();
   EvictionFreesSpace();
   StopEndsAWrite();
+  PoolBf16StateDiskRoundTrip();
   fs::remove_all(Root().parent_path());
   std::puts("state_disk_test passed");
 }

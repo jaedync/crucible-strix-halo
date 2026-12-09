@@ -71,7 +71,7 @@ inline void CaptureQsa(const QsaArgs& a, int layer, bool q_normed = true) {
   }
   QsaWriteCapture(prefix+".q.f32",a.q,(size_t)a.R*kQsaQWidth);
   QsaWriteCapture(prefix+".idx.f32",a.idx,(size_t)a.R*kQsaIdxWidth);
-  QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n);
+  QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n,a.c.pool_bf16);
   QsaWriteCapture(prefix+".k.f16",a.c.k,(size_t)n*512);
   QsaWriteCapture(prefix+".v.f16",a.c.v,(size_t)n*512);
   QsaWriteCapture(prefix+".sel.i32",a.sel,(size_t)a.R*512);

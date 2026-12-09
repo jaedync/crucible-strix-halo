@@ -51,10 +51,11 @@ inline bool PersistentDecodeSwitchOn() {
 }
 
 // Deadlock-free eligibility guard for fusing R=1 Qwen4 int8 HC dots+mix into one resident persistent grid.
-// Requires every workgroup plus any concurrent lookahead blocks to co-reside on the GPU's CUs.
+// Requires every workgroup plus any concurrent lookahead blocks to co-reside on the GPU's CUs, and forbids
+// launch while AsyncHead overlap is active on a non-blocking stream.
 constexpr bool PersistentHcQ8Eligible(bool enabled, int R, bool has_q8, int lookahead_blocks,
-                                      int max_resident_wgs = 40) {
-  return enabled && R == 1 && has_q8 && lookahead_blocks >= 0 && kPersistentMaxWorkgroups > 0 &&
+                                      int max_resident_wgs = 40, bool overlap_active = false) {
+  return enabled && !overlap_active && R == 1 && has_q8 && lookahead_blocks >= 0 && kPersistentMaxWorkgroups > 0 &&
          kPersistentMaxWorkgroups <= max_resident_wgs &&
          (kPersistentMaxWorkgroups + lookahead_blocks) <= max_resident_wgs;
 }
@@ -156,20 +157,19 @@ struct PersistentGridBarrier {
 #ifdef __HIPCC__
   // Synchronizes all `expected_wgs` workgroups across the GPU and invalidates
   // GL0 vector caches so every wave observes global writes published before the
-  // barrier. Returns false if gridDim violates the deadlock-free resident bound.
+  // barrier. Traps on invalid gridDim or timeout so a broken persistent grid
+  // cannot corrupt outputs or leave count stuck for subsequent launches.
   __device__ __forceinline__ bool Sync(uint32_t target_gen) const {
     if (gridDim.x > static_cast<unsigned>(kPersistentMaxWorkgroups) ||
         gridDim.x != expected_wgs) {
       if (blockIdx.x == 0 && threadIdx.x == 0 && error != nullptr) {
         __hip_atomic_store(error, 0xDEAD0001u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       }
-      return false;
+      __builtin_trap();
     }
-    __shared__ uint32_t timed_out;
     __syncthreads();
     __threadfence();
     if (threadIdx.x == 0) {
-      timed_out = 0u;
       const uint32_t arrived =
           __hip_atomic_fetch_add(count, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
       if (arrived == expected_wgs) {
@@ -185,20 +185,21 @@ struct PersistentGridBarrier {
               __hip_atomic_store(error, target_gen ? target_gen : 0xDEAD0002u, __ATOMIC_RELAXED,
                                  __HIP_MEMORY_SCOPE_AGENT);
             }
-            timed_out = 1u;
-            break;
+            __builtin_trap();
           }
         }
       }
     }
-    // Invalidate CU GL0 vector cache and drain prior memory operations so all
-    // 8 waves of this workgroup see fresh L2/MALL values written by peer WGs.
+    __syncthreads();
+    // Invalidate CU GL0 vector cache and acquire agent-scope writes AFTER all
+    // waves exit the workgroup barrier so waves 1..7 observe peer WG stores.
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
-#endif
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    __syncthreads();
-    return timed_out == 0u;
+#endif
+    return true;
   }
 #endif  // __HIPCC__
 };

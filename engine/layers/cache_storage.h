@@ -128,13 +128,12 @@ inline bool EngineCompactState(const char* value) {
   return CompactStateFlag(value);
 }
 // Runtime policy for CRUCIBLE_QSA_POOL_BF16:
-//   - CRUCIBLE_EXACT=1 forces FP32 (false) unconditionally.
+//   - CRUCIBLE_EXACT=1 forces FP32 (false) unconditionally (after validating value).
 //   - "0" forces FP32; "1" forces BF16.
 //   - unset, "", or "auto" enables BF16 on EXL3 checkpoints (!native_fp8_bf16) and keeps FP32 on FP8
 //     checkpoints (preserving FP8's BF16-gold KL gate while capturing EXL3's -0.01048 dKL and 1M decode gain).
 //   - Any other value throws std::invalid_argument.
-inline bool ResolveQsaPoolBf16(const char* value, bool exact_mode, bool native_fp8_bf16,
-                               bool build_default = kQsaPoolBf16) {
+inline bool ResolveQsaPoolBf16(const char* value, bool exact_mode, bool native_fp8_bf16) {
   const std::string_view v = value ? std::string_view(value) : std::string_view{};
   const bool is_auto = v.empty() || v == "auto";
   if (!is_auto && v != "0" && v != "1") {
@@ -143,7 +142,7 @@ inline bool ResolveQsaPoolBf16(const char* value, bool exact_mode, bool native_f
   if (exact_mode) return false;
   if (v == "0") return false;
   if (v == "1") return true;
-  return build_default || !native_fp8_bf16;
+  return !native_fp8_bf16;
 }
 
 inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded, bool pool_bf16 = kQsaPoolBf16) {

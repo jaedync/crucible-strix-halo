@@ -298,7 +298,7 @@ int main() {
     }
     unsetenv("CRUCIBLE_PERSISTENT_DECODE");
 
-    // Eligibility guard: requires enabled, R==1, q8 weights, and WGs + lookahead_blocks <= max_resident_wgs.
+    // Eligibility guard: requires enabled, !overlap_active, R==1, q8 weights, and WGs + lookahead_blocks <= max_resident_wgs.
     assert(!PersistentHcQ8Eligible(false, 1, true, 0, 40));
     assert(!PersistentHcQ8Eligible(true, 0, true, 0, 40));
     assert(!PersistentHcQ8Eligible(true, 2, true, 0, 40));
@@ -306,8 +306,9 @@ int main() {
     assert(!PersistentHcQ8Eligible(true, 1, false, 0, 40));
     assert(!PersistentHcQ8Eligible(true, 1, true, -1, 40));
     assert(!PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups + 1, 40));
-    assert(PersistentHcQ8Eligible(true, 1, true, 0, 40));
-    assert(PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups, 40));
+    assert(!PersistentHcQ8Eligible(true, 1, true, 0, 40, /*overlap_active=*/true));
+    assert(PersistentHcQ8Eligible(true, 1, true, 0, 40, /*overlap_active=*/false));
+    assert(PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups, 40, /*overlap_active=*/false));
     checks += 2;
   }
 

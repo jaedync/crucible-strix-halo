@@ -170,6 +170,7 @@ class LookaheadRunner {
   }
   void Start(RowPolicy policy) {
     running_=state_ && policy.blocks!=0;
+    active_blocks_=running_ ? policy.blocks : 0;
     if (!running_) return;
     LookaheadResetKernel<<<1,1>>>(state_,size_t(policy.mib)<<20);
     HIP_OK(hipEventRecord(ready_,0));
@@ -183,12 +184,16 @@ class LookaheadRunner {
     if (!running_) return;
     LookaheadStopKernel<<<1,1>>>(state_);
     running_=false;
+    active_blocks_=0;
   }
   void Stop() {
     if (!running_) return;
     LookaheadStopKernel<<<1,1>>>(state_);
-    HIP_OK(hipStreamSynchronize(stream_)); running_=false;
+    HIP_OK(hipStreamSynchronize(stream_));
+    running_=false;
+    active_blocks_=0;
   }
+  int ActiveBlocks() const { return running_ ? active_blocks_ : 0; }
   LookaheadState* State() const { return state_; }
  private:
   LookaheadState* state_=nullptr;
@@ -196,6 +201,7 @@ class LookaheadRunner {
   hipEvent_t ready_=nullptr;
   bool running_=false;
   bool hold_=false;
+  int active_blocks_=0;
 #ifdef MODULAR_BUILD
   void (*hooks_[16])(LookaheadState*) = {};
   int num_hooks_ = 0;

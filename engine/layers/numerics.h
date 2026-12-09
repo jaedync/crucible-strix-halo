@@ -48,8 +48,13 @@ inline bool NumericsOn(SwitchName name) {
 // reads it. Each entry point calls it before it builds an engine.
 inline void ValidateNumericsSwitches() {
   for (const SwitchInfo& info : kSwitches) {
-    if (info.kind != SwitchKind::kNumerics || std::string(info.default_value) != "off") continue;
+    if (info.kind != SwitchKind::kNumerics) continue;
     const char* v = SwitchText(info);
+    if (std::string_view(info.default_value) == "auto") {
+      (void)ResolveQsaPoolBf16(v, false, false);
+      continue;
+    }
+    if (std::string_view(info.default_value) != "off") continue;
     if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
     throw std::invalid_argument(std::string(info.name) + " needs 0 or 1");
   }
@@ -74,8 +79,10 @@ inline const char* NumericsModeText() {
 }
 
 // Runtime CRUCIBLE_QSA_POOL_BF16 resolution: "auto"/unset enables BF16 on EXL3 checkpoints and keeps FP32
-// on FP8 checkpoints; "0" forces FP32; "1" forces BF16; CRUCIBLE_EXACT=1 forces FP32 unconditionally.
+// on FP8 checkpoints; "0" forces FP32; "1" forces BF16; CRUCIBLE_EXACT=1 forces FP32 unconditionally
+// while still rejecting invalid values.
 inline bool QsaPoolBf16FromEnv(bool native_fp8_bf16) {
+  ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_QSA_POOL_BF16");
   return ResolveQsaPoolBf16(raw, NumericsExact(), native_fp8_bf16);
 }
