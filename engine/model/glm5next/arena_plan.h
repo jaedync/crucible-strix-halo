@@ -1,0 +1,312 @@
+// Pure-host 128 GB UMA slot memory planner and multi-arena weight layout estimator for glm5_next.
+// Calculates exact byte budgets for:
+//   - 34 KDA linear_attention recurrent states (64 x 128 x 128) + conv4 rings (~71 MB/slot in BF16)
+//   - 11 MLA/DSA FP8 E4M3FN latent KV caches (512 rank + per-token FP32 scale, ~5.5 KiB/tok)
+//   - kpool=4 compressed DSA Lightning Indexer keys + raw tail ring
+//   - optional 1-layer MTP state (sharing indexer when index_share_for_mtp_iteration=true)
+#pragma once
+
+#include "../../exl3/decode_support.h"
+#include "config.h"
+#include "geometry.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace crucible::glm5next {
+
+inline constexpr size_t kGpuWeightAlign = 256;
+// Default tight-headroom element widths for 128 GB UMA serving of GLM-5.3-Flash (~101.3 GiB EXL3 sc_2.60bpw):
+// - KDA recurrent state S[64, 128, 128] stored as BF16 (2 B -> 71.3 MB / 68.0 MiB across 34 layers).
+// - MLA latent c_kv[512] stored as FP8 E4M3FN (1 B -> 5.5 KiB/tok across 11 layers) + 4 B per-token FP32 scale.
+// - Compressed kpool=4 DSA indexer keys stored as BF16 (2 B -> 176 MiB at 256K across 11 layers).
+inline constexpr size_t kDefaultKdaStateElemBytes = 2;
+inline constexpr size_t kDefaultMlaKvElemBytes = 1;
+inline constexpr size_t kDefaultIndexerKeyElemBytes = 2;
+
+inline size_t CheckedAddBytes(size_t a, size_t b) {
+  if (b > std::numeric_limits<size_t>::max() - a) {
+    throw std::overflow_error("glm5next: byte size addition overflow");
+  }
+  return a + b;
+}
+
+inline size_t CheckedMulBytes(size_t a, size_t b) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::overflow_error("glm5next: byte size multiplication overflow");
+  }
+  return a * b;
+}
+
+inline size_t CheckedMul3(size_t a, size_t b, size_t c) {
+  return CheckedMulBytes(CheckedMulBytes(a, b), c);
+}
+
+inline size_t CheckedMul4(size_t a, size_t b, size_t c, size_t d) {
+  return CheckedMulBytes(CheckedMul3(a, b, c), d);
+}
+
+inline size_t CheckedAlignUp(size_t n, size_t align) {
+  if (align == 0 || (align & (align - 1)) != 0) {
+    throw std::invalid_argument("glm5next: alignment must be a power of two");
+  }
+  return CheckedAddBytes(n, align - 1) & ~(align - 1);
+}
+
+inline size_t Align256(size_t n) { return CheckedAlignUp(n, kGpuWeightAlign); }
+
+inline size_t CeilDiv(size_t num, size_t den) {
+  if (den == 0) throw std::invalid_argument("glm5next: division by zero");
+  return num == 0 ? 0 : (1 + (num - 1) / den);
+}
+
+struct Glm5NextSlotStorageOptions {
+  size_t kda_state_elem_bytes = kDefaultKdaStateElemBytes;  // 2 (BF16, ~71 MB/slot) or 4 (FP32 exact, ~143 MB/slot)
+  size_t mla_kv_elem_bytes = kDefaultMlaKvElemBytes;        // 1 (FP8 E4M3FN + FP32 scale) or 2 (BF16)
+  size_t indexer_elem_bytes = kDefaultIndexerKeyElemBytes;  // 1 (FP8) or 2 (BF16) or 4 (FP32)
+  bool include_mtp = true;
+};
+
+struct Glm5NextSlotMemoryBreakdown {
+  size_t kda_recurrent_bytes = 0;  // num_kda * kda_heads * d * d * kda_state_elem_bytes
+  size_t kda_conv_bytes = 0;       // num_kda * 3 * (kda_heads * d) * (conv_k - 1) * sizeof(float)
+  size_t mla_latent_kv_bytes = 0;  // num_mla * ctx * (kv_lora_rank * mla_kv_elem_bytes + fp8_scale_bytes)
+  size_t dsa_indexer_bytes = 0;    // num_mla * (ceil(ctx/kpool) * idx_dim * indexer_elem + kpool * idx_dim * 4)
+  size_t mtp_state_bytes = 0;      // 1-layer NextN state (shares DSA indexer when index_share_for_mtp_iteration)
+
+  size_t TotalBytes() const {
+    return CheckedAddBytes(
+        CheckedAddBytes(kda_recurrent_bytes, kda_conv_bytes),
+        CheckedAddBytes(CheckedAddBytes(mla_latent_kv_bytes, dsa_indexer_bytes), mtp_state_bytes));
+  }
+};
+
+// Computes exact per-slot runtime state bytes for a GLM-5.3-Flash stream at `ctx` tokens.
+inline Glm5NextSlotMemoryBreakdown PlanGlm5NextSlotBytes(const Glm5NextConfig& cfg, int ctx,
+                                                         const Glm5NextSlotStorageOptions& opts = {}) {
+  const auto& g = cfg.geom;
+  if (!g.IsValid()) throw std::invalid_argument("glm5next: invalid geometry");
+  if (ctx <= 0 || ctx > g.max_position_embeddings) {
+    throw std::invalid_argument("glm5next: context must be in [1, max_position_embeddings]");
+  }
+  if (opts.kda_state_elem_bytes != 2 && opts.kda_state_elem_bytes != 4) {
+    throw std::invalid_argument("glm5next: kda_state_elem_bytes must be 2 (BF16) or 4 (FP32)");
+  }
+  if (opts.mla_kv_elem_bytes != 1 && opts.mla_kv_elem_bytes != 2 && opts.mla_kv_elem_bytes != 4) {
+    throw std::invalid_argument("glm5next: mla_kv_elem_bytes must be 1 (FP8), 2 (BF16), or 4 (FP32)");
+  }
+  if (opts.indexer_elem_bytes != 1 && opts.indexer_elem_bytes != 2 && opts.indexer_elem_bytes != 4) {
+    throw std::invalid_argument("glm5next: indexer_elem_bytes must be 1 (FP8), 2 (BF16), or 4 (FP32)");
+  }
+
+  const size_t n_kda = size_t(cfg.NumKdaLayers());
+  const size_t n_mla = size_t(cfg.NumMlaLayers());
+  const size_t ctx_u = size_t(ctx);
+
+  Glm5NextSlotMemoryBreakdown out;
+  // 1. KDA recurrent state S[H, D, D] + rolling conv4 ring for Q, K, V (3 * H * D * conv_k * FP32).
+  const size_t kda_one_state = CheckedMul4(size_t(g.kda_num_heads), size_t(g.kda_head_dim),
+                                           size_t(g.kda_head_dim), opts.kda_state_elem_bytes);
+  out.kda_recurrent_bytes = CheckedMulBytes(n_kda, kda_one_state);
+
+  const size_t kda_width = CheckedMulBytes(size_t(g.kda_num_heads), size_t(g.kda_head_dim));
+  const size_t kda_one_conv = CheckedMul4(3u, kda_width, size_t(g.kda_short_conv_kernel), sizeof(float));
+  out.kda_conv_bytes = CheckedMulBytes(n_kda, kda_one_conv);
+
+  // 2. MLA latent KV cache (NoPE: only kv_lora_rank latent per token, zero separate RoPE key cache!).
+  // When mla_kv_elem_bytes == 1 (FP8 E4M3FN), charge 4 bytes per token for the dynamic FP32 absmax scale.
+  const size_t scale_per_tok = (opts.mla_kv_elem_bytes == 1) ? sizeof(float) : 0u;
+  const size_t mla_per_tok_layer =
+      CheckedAddBytes(CheckedMulBytes(size_t(g.kv_lora_rank), opts.mla_kv_elem_bytes), scale_per_tok);
+  out.mla_latent_kv_bytes = CheckedMul3(n_mla, ctx_u, mla_per_tok_layer);
+
+  // 3. DSA pooled Lightning Indexer keys: ceil(ctx / kpool) compressed vectors + kpool raw tail vectors.
+  const size_t kpool = size_t(g.index_kpool);
+  const size_t pool_blocks = g.index_kpool_compress ? CeilDiv(ctx_u, kpool) : ctx_u;
+  const size_t idx_scale = (opts.indexer_elem_bytes == 1) ? sizeof(float) : 0u;
+  const size_t idx_vec_bytes =
+      CheckedAddBytes(CheckedMulBytes(size_t(g.index_head_dim), opts.indexer_elem_bytes), idx_scale);
+  const size_t idx_pool_layer = CheckedMulBytes(pool_blocks, idx_vec_bytes);
+  const size_t idx_tail_layer = CheckedMul3(kpool, size_t(g.index_head_dim), sizeof(float));
+  out.dsa_indexer_bytes = CheckedMulBytes(n_mla, CheckedAddBytes(idx_pool_layer, idx_tail_layer));
+
+  // 4. Optional MTP NextN layer state: shares DSA indexer keys when index_share_for_mtp_iteration is true.
+  if (opts.include_mtp && g.num_nextn_predict_layers > 0) {
+    const size_t mtp_layers = size_t(g.num_nextn_predict_layers);
+    const size_t mtp_mla = CheckedMulBytes(ctx_u, mla_per_tok_layer);
+    const size_t mtp_idx = g.index_share_for_mtp_iteration ? 0u : CheckedAddBytes(idx_pool_layer, idx_tail_layer);
+    out.mtp_state_bytes = CheckedMulBytes(mtp_layers, CheckedAddBytes(mtp_mla, mtp_idx));
+  }
+  return out;
+}
+
+struct Glm5NextMemoryPlan {
+  size_t weights_bytes = 0;
+  size_t workspace_bytes = 0;
+  size_t vision_workspace_bytes = 0;
+  size_t per_slot_bytes = 0;
+  size_t slots_total_bytes = 0;
+  size_t conversation_cache_bytes = 0;
+  size_t reserve_bytes = 0;
+  size_t total_need_bytes = 0;
+  Glm5NextSlotMemoryBreakdown slot_breakdown;
+
+  bool FitsBudget(size_t budget_bytes) const noexcept { return total_need_bytes <= budget_bytes; }
+};
+
+// Computes total UMA memory requirement (weights + activation/vision scratch + N slots + cache + host reserve).
+inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, size_t weights_bytes,
+                                                  size_t reserve_bytes, int streams, int ctx, int cache_mib,
+                                                  int max_prefill_rows = 512,
+                                                  const Glm5NextSlotStorageOptions& opts = {}) {
+  if (streams <= 0) throw std::invalid_argument("glm5next: streams must be positive");
+  if (cache_mib < 0) throw std::invalid_argument("glm5next: cache_mib must be non-negative");
+  if (max_prefill_rows <= 0) throw std::invalid_argument("glm5next: max_prefill_rows must be positive");
+
+  const auto& g = cfg.geom;
+  Glm5NextMemoryPlan plan;
+  plan.weights_bytes = weights_bytes;
+  plan.reserve_bytes = reserve_bytes;
+  plan.slot_breakdown = PlanGlm5NextSlotBytes(cfg, ctx, opts);
+  plan.per_slot_bytes = plan.slot_breakdown.TotalBytes();
+  plan.slots_total_bytes = CheckedMulBytes(size_t(streams), plan.per_slot_bytes);
+  plan.conversation_cache_bytes = CheckedMulBytes(size_t(cache_mib), size_t(1u) << 20);
+
+  // Runtime activation workspace for max_prefill_rows:
+  // - 4-stream mHC hidden [R, hc_mult, hidden] FP32
+  // - attention Q/K/V/O staging [R, max(MlaQWidth, KdaProjWidth) * 3] FP32
+  // - MoE intermediate + router staging [R, max(intermediate_size, top_k * moe_inter * 2)] FP32
+  // - logits row buffer [vocab_size] FP32
+  const size_t r = size_t(max_prefill_rows);
+  const size_t mhc_ws = CheckedMul4(r, size_t(g.hc_mult), size_t(g.hidden_size), sizeof(float));
+  const size_t attn_w = size_t(std::max(g.MlaQWidth(), g.KdaProjWidth()));
+  const size_t attn_ws = CheckedMul4(r, attn_w, 3u, sizeof(float));
+  const size_t moe_w = size_t(std::max(g.intermediate_size, g.num_experts_per_tok * g.moe_intermediate_size * 2));
+  const size_t ffn_ws = CheckedMul3(r, moe_w, sizeof(float));
+  const size_t logits_ws = CheckedMulBytes(size_t(g.vocab_size), sizeof(float));
+  plan.workspace_bytes = Align256(CheckedAddBytes(CheckedAddBytes(mhc_ws, attn_ws), CheckedAddBytes(ffn_ws, logits_ws)));
+
+  if (cfg.has_vision) {
+    const auto& v = cfg.vision;
+    const size_t side = size_t(v.GridPatchesPerSide());
+    const size_t n_patches = CheckedMulBytes(side, side);
+    // Double-buffered vision hidden + QKV + MLP + merged output tokens in FP32.
+    const size_t v_hid = CheckedMul3(n_patches, size_t(v.hidden_size), 6u * sizeof(float));
+    const size_t v_mlp = CheckedMul3(n_patches, size_t(v.intermediate_size), 2u * sizeof(float));
+    const size_t v_out = CheckedMul3(n_patches, size_t(v.out_hidden_size), sizeof(float));
+    plan.vision_workspace_bytes = Align256(CheckedAddBytes(CheckedAddBytes(v_hid, v_mlp), v_out));
+  }
+
+  size_t total = CheckedAddBytes(plan.weights_bytes, plan.workspace_bytes);
+  total = CheckedAddBytes(total, plan.vision_workspace_bytes);
+  total = CheckedAddBytes(total, plan.slots_total_bytes);
+  total = CheckedAddBytes(total, plan.conversation_cache_bytes);
+  total = CheckedAddBytes(total, plan.reserve_bytes);
+  plan.total_need_bytes = total;
+  return plan;
+}
+
+// EXL3 matrix byte size (trellis + suh + svh, 256-byte aligned). Mirrors Inkling 2 / engine/exl3.
+inline size_t Exl3MatrixBytes(int in_dim, int out_dim, int k) {
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0) {
+    throw std::invalid_argument("glm5next: EXL3 dimensions must be positive multiples of 128");
+  }
+  if (!crucible::LoadableDecodeK(k)) {
+    throw std::invalid_argument("glm5next: unsupported EXL3 K (expected 2..8)");
+  }
+  const size_t tiles_n = CheckedMulBytes(size_t(in_dim / 16), size_t(out_dim / 16));
+  const size_t tile_bytes = CheckedMulBytes(size_t(8 * k), sizeof(uint32_t));
+  const size_t trellis_b = Align256(CheckedMulBytes(tiles_n, tile_bytes));
+  const size_t suh_b = Align256(CheckedMulBytes(size_t(in_dim), sizeof(uint16_t)));
+  const size_t svh_b = Align256(CheckedMulBytes(size_t(out_dim), sizeof(uint16_t)));
+  return CheckedAddBytes(trellis_b, CheckedAddBytes(suh_b, svh_b));
+}
+
+struct Glm5NextWeightArenaPlan {
+  std::vector<size_t> arena0_ffn_layers;  // one contiguous allocation per layer (dense MLP or 288 MoE + shared)
+  size_t arena1_attn_head = 0;            // KDA + MLA/DSA linears + lm_head
+  size_t arena2_embed_vision_mtp = 0;     // embed_tokens + mHC/norms/indexer FP32/BF16 + vision + MTP
+
+  size_t AllocationCount() const noexcept { return arena0_ffn_layers.size() + 2; }
+  size_t TotalBytes() const {
+    size_t total = CheckedAddBytes(arena1_attn_head, arena2_embed_vision_mtp);
+    for (size_t b : arena0_ffn_layers) total = CheckedAddBytes(total, b);
+    return total;
+  }
+};
+
+// Estimates the 3-arena GPU weight allocation layout for Phase 1B EXL3 weight upload.
+inline Glm5NextWeightArenaPlan PlanGlm5NextWeightArenas(const Glm5NextConfig& cfg, int moe_k = 3, int attn_k = 4,
+                                                        int head_k = 6) {
+  const auto& g = cfg.geom;
+  if (!g.IsValid()) throw std::invalid_argument("glm5next: invalid geometry");
+  Glm5NextWeightArenaPlan plan;
+  plan.arena0_ffn_layers.resize(size_t(g.num_hidden_layers), 0);
+
+  auto lin_bytes = [&](int in_d, int out_d, int k) -> size_t {
+    if ((in_d % 128) == 0 && (out_d % 128) == 0 && crucible::LoadableDecodeK(k)) {
+      return Exl3MatrixBytes(in_d, out_d, k);
+    }
+    return Align256(CheckedMul3(size_t(in_d), size_t(out_d), sizeof(uint16_t)));
+  };
+
+  for (int l = 0; l < g.num_hidden_layers; ++l) {
+    if (cfg.mlp_layer_types[size_t(l)] == MlpKind::kDense) {
+      const size_t gu = CheckedMulBytes(2u, lin_bytes(g.hidden_size, g.intermediate_size, attn_k));
+      const size_t dn = lin_bytes(g.intermediate_size, g.hidden_size, attn_k);
+      plan.arena0_ffn_layers[size_t(l)] = CheckedAddBytes(gu, dn);
+    } else {
+      const size_t one_exp = CheckedAddBytes(
+          CheckedMulBytes(2u, lin_bytes(g.hidden_size, g.moe_intermediate_size, moe_k)),
+          lin_bytes(g.moe_intermediate_size, g.hidden_size, moe_k));
+      const size_t routed = CheckedMulBytes(size_t(g.n_routed_experts), one_exp);
+      const size_t shared = CheckedMulBytes(
+          size_t(g.n_shared_experts),
+          CheckedAddBytes(CheckedMulBytes(2u, lin_bytes(g.hidden_size, g.moe_intermediate_size, attn_k)),
+                          lin_bytes(g.moe_intermediate_size, g.hidden_size, attn_k)));
+      const size_t gate = Align256(CheckedMul3(size_t(g.n_routed_experts), size_t(g.hidden_size), sizeof(float)));
+      plan.arena0_ffn_layers[size_t(l)] = CheckedAddBytes(CheckedAddBytes(routed, shared), gate);
+    }
+
+    if (cfg.layer_types[size_t(l)] == LayerKind::kLinearKda) {
+      const int kw = g.KdaProjWidth();
+      size_t layer_attn = CheckedMulBytes(3u, lin_bytes(g.hidden_size, kw, attn_k));  // Q, K, V
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(kw, g.hidden_size, attn_k));  // O
+      plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head, layer_attn);
+    } else {
+      size_t layer_attn = lin_bytes(g.hidden_size, g.q_lora_rank, attn_k);
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.q_lora_rank, g.MlaQWidth(), attn_k));
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.hidden_size, g.kv_lora_rank, attn_k));
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.kv_lora_rank, g.MlaQWidth() + g.MlaVWidth(), attn_k));
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.MlaVWidth(), g.hidden_size, attn_k));
+      plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head, layer_attn);
+    }
+  }
+  plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head, lin_bytes(g.hidden_size, g.vocab_size, head_k));
+
+  // Arena 2: embeddings (BF16) + mHC/norms + vision tower + MTP block.
+  size_t a2 = Align256(CheckedMul3(size_t(g.vocab_size), size_t(g.hidden_size), sizeof(uint16_t)));
+  const size_t mhc_per_layer =
+      Align256(CheckedMul4(2u, size_t(g.hc_mult * g.hidden_size), size_t(g.hc_mult * g.hc_mult + 2 * g.hc_mult),
+                           sizeof(float)));
+  a2 = CheckedAddBytes(a2, CheckedMulBytes(size_t(g.num_hidden_layers), mhc_per_layer));
+  if (cfg.has_vision) {
+    const auto& v = cfg.vision;
+    const size_t v_block = CheckedAddBytes(
+        CheckedAddBytes(lin_bytes(v.hidden_size, 3 * v.hidden_size, 6), lin_bytes(v.hidden_size, v.hidden_size, 6)),
+        CheckedAddBytes(CheckedMulBytes(2u, lin_bytes(v.hidden_size, v.intermediate_size, 6)),
+                        lin_bytes(v.intermediate_size, v.hidden_size, 6)));
+    const size_t v_proj = CheckedAddBytes(
+        CheckedMulBytes(2u, lin_bytes(v.out_hidden_size, v.projection_intermediate_size, 6)),
+        lin_bytes(v.projection_intermediate_size, v.out_hidden_size, 6));
+    a2 = CheckedAddBytes(a2, CheckedAddBytes(CheckedMulBytes(size_t(v.depth), v_block), v_proj));
+  }
+  plan.arena2_embed_vision_mtp = a2;
+  return plan;
+}
+
+}  // namespace crucible::glm5next

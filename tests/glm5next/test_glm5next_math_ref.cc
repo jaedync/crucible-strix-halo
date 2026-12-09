@@ -1,0 +1,374 @@
+// Pure-host CPU reference math unit tests for GLM-5.3-Flash (glm5_next):
+//   1. 4-stream mHC Sinkhorn-Knopp doubly-stochastic convergence (< 1e-5) + dynamic pre/post-residual mixing
+//   2. KDA causal conv4 + gate_lower_bound=-5.0 + exact equivalence of step-by-step vs WY chunkwise recurrence
+//   3. OCP FP8 E4M3FN codec edge cases and per-token latent KV quantize/dequantize round-trip
+//   4. NoPE MLA absorbed decode == decompressed prefill exactness (< 1e-5) on full & sparse DSA token sets
+//   5. DSA pooled Lightning Indexer (interleaved RoPE, kpool=4 compression, always_select_tail, top-K selection)
+//   6. MoE sigmoid + noaux_tc + norm_topk_prob + routed_scaling_factor=2.5 + swiglu_limit=10.0 + ungated shared expert + MTP
+#include "../../engine/model/glm5next/cpu_ref.h"
+#include "../../engine/model/glm5next/geometry.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <vector>
+
+using namespace crucible::glm5next;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);               \
+      ++g_failures;                                                                      \
+    }                                                                                    \
+  } while (0)
+
+static std::vector<float> MakeRand(size_t n, uint32_t seed, float scale = 0.5f) {
+  std::vector<float> v(n);
+  uint32_t s = seed ? seed : 1u;
+  for (size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    v[i] = (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * scale;
+  }
+  return v;
+}
+
+static float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+  return m;
+}
+
+static void TestMhcSinkhornAndMixing() {
+  const int m = 4;
+  const int iters = 20;
+  const float eps = 1e-6f;
+
+  // Test across realistic mHC logits: 20 Sinkhorn iterations reach doubly-stochastic < 1e-5.
+  const std::vector<std::vector<float>> cases = {
+      {2.0f, -1.0f, 0.5f, 0.1f, -0.4f, 3.0f, -0.2f, 0.7f, 0.3f, 0.2f, 1.5f, -0.8f, -1.2f, 0.4f, 0.9f, 2.5f},
+      {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+      {1.5f, -0.5f, 0.2f, -0.1f, -0.3f, 1.8f, 0.4f, -0.6f, 0.1f, -0.2f, 1.6f, 0.3f, -0.4f, 0.5f, -0.7f, 1.9f},
+  };
+  for (const auto& logits : cases) {
+    std::vector<float> p(m * m);
+    SinkhornKnopp(logits.data(), m, iters, eps, p.data());
+    for (int r = 0; r < m; ++r) {
+      float rs = 0.0f;
+      for (int c = 0; c < m; ++c) {
+        CHECK(p[size_t(r * m + c)] > 0.0f);
+        rs += p[size_t(r * m + c)];
+      }
+      CHECK(std::fabs(rs - 1.0f) < 1e-5f);
+    }
+    for (int c = 0; c < m; ++c) {
+      float cs = 0.0f;
+      for (int r = 0; r < m; ++r) cs += p[size_t(r * m + c)];
+      CHECK(std::fabs(cs - 1.0f) < 1e-5f);
+    }
+  }
+
+  // Extreme dynamic range (exp(6.2) ~ 493) converges monotonically and hits < 1e-5 with enough iterations.
+  const std::vector<float> skewed = {4.0f, -2.0f, -1.0f, 0.0f, -1.0f, 3.5f, 0.5f, -2.0f,
+                                     0.2f, -0.8f, 3.0f, 0.1f, -0.5f, 0.3f, -1.5f, 4.2f};
+  std::vector<float> p_20(m * m), p_hi(m * m);
+  SinkhornKnopp(skewed.data(), m, 20, eps, p_20.data());
+  SinkhornKnopp(skewed.data(), m, 150, eps, p_hi.data());
+  float max_err_20 = 0.0f, max_err_hi = 0.0f;
+  for (int r = 0; r < m; ++r) {
+    float rs20 = 0.0f, rshi = 0.0f;
+    for (int c = 0; c < m; ++c) {
+      rs20 += p_20[size_t(r * m + c)];
+      rshi += p_hi[size_t(r * m + c)];
+    }
+    max_err_20 = std::max(max_err_20, std::fabs(rs20 - 1.0f));
+    max_err_hi = std::max(max_err_hi, std::fabs(rshi - 1.0f));
+  }
+  CHECK(max_err_hi < max_err_20);
+  CHECK(max_err_hi < 1e-5f);
+
+  // Dynamic mHC invariant: if all 4 streams are identical x and sublayer output is 0,
+  // doubly-stochastic H_res preserves every stream to x!
+  const int d = 16;
+  const std::vector<float> x_single = MakeRand(d, 77, 1.0f);
+  std::vector<float> streams(size_t(m * d));
+  for (int s = 0; s < m; ++s) {
+    std::copy(x_single.begin(), x_single.end(), streams.begin() + s * d);
+  }
+  const std::vector<float> hc_fn = MakeRand(size_t((2 * m + m * m) * m * d), 78, 0.2f);
+  const float hc_scale[3] = {0.1f, 0.1f, 0.1f};
+  const std::vector<float> hc_base = MakeRand(size_t(2 * m + m * m), 79, 0.5f);
+  const MhcCoeffs c = MhcComputeDynamicCoeffs(streams.data(), m, d, hc_fn.data(), hc_scale, hc_base.data(), 20, 1e-6f, 1e-5f);
+  std::vector<float> zero_sub(size_t(d), 0.0f);
+  std::vector<float> out_streams(size_t(m * d));
+  MhcPostResUpdate(streams.data(), zero_sub.data(), c.h_res.data(), c.h_post.data(), m, d, out_streams.data());
+  CHECK(MaxAbsDiff(streams, out_streams) < 1e-4f);
+
+  std::vector<float> pre(static_cast<size_t>(d));
+  MhcPreMix(streams.data(), c.h_pre.data(), m, d, pre.data());
+  const float sum_pre = std::accumulate(c.h_pre.begin(), c.h_pre.end(), 0.0f);
+  for (int i = 0; i < d; ++i) {
+    CHECK(std::fabs(pre[size_t(i)] - sum_pre * x_single[size_t(i)]) < 1e-5f);
+  }
+}
+
+static void TestKdaStepEqualsChunkwise() {
+  // 1. Verify gate_lower_bound = -5.0 clamping.
+  CHECK(std::fabs(KdaLogDecay(100.0f, 2.0f, 0.0f, -5.0f) - (-5.0f)) < 1e-6f);
+  CHECK(KdaLogDecay(-10.0f, 0.0f, 0.0f, -5.0f) <= 0.0f);
+  CHECK(KdaLogDecay(-10.0f, 0.0f, 0.0f, -5.0f) > -5.0f);
+
+  // 2. Verify causal conv4 streaming matches manual sliding window.
+  const int C = 8;
+  const int K = 4;
+  const int T_conv = 10;
+  const auto x_seq = MakeRand(size_t(T_conv * C), 101, 0.8f);
+  const auto w_conv = MakeRand(size_t(C * K), 102, 0.4f);
+  const auto b_conv = MakeRand(size_t(C), 103, 0.1f);
+  std::vector<float> conv_state(size_t((K - 1) * C), 0.0f);
+  for (int t = 0; t < T_conv; ++t) {
+    std::vector<float> out_step(static_cast<size_t>(C));
+    CausalShortConv1dStep(x_seq.data() + size_t(t * C), w_conv.data(), b_conv.data(), C, K, /*apply_silu=*/true,
+                          conv_state.data(), out_step.data());
+    for (int ch = 0; ch < C; ++ch) {
+      double acc = b_conv[size_t(ch)];
+      for (int k = 0; k < K; ++k) {
+        const int src_t = t - (K - 1 - k);
+        const double xv = src_t >= 0 ? double(x_seq[size_t(src_t * C + ch)]) : 0.0;
+        acc += double(w_conv[size_t(ch * K + k)]) * xv;
+      }
+      CHECK(std::fabs(out_step[size_t(ch)] - Silu(float(acc))) < 1e-6f);
+    }
+  }
+
+  // 3. Exact equivalence: step-by-step KdaRecurrentStep == WY KdaChunkwiseForward across arbitrary T and chunk sizes!
+  const int T = 37;  // non-multiple of chunk sizes 8 and 16
+  const int D = 16;
+  const float scale = 1.0f / std::sqrt(float(D));
+  auto Q = MakeRand(size_t(T * D), 201, 0.5f);
+  auto K_mat = MakeRand(size_t(T * D), 202, 0.5f);
+  auto V = MakeRand(size_t(T * D), 203, 0.5f);
+  for (int t = 0; t < T; ++t) {
+    L2Norm(Q.data() + size_t(t * D), D, 1e-6f, Q.data() + size_t(t * D));
+    L2Norm(K_mat.data() + size_t(t * D), D, 1e-6f, K_mat.data() + size_t(t * D));
+  }
+  const auto f_raw = MakeRand(size_t(T * D), 204, 2.0f);
+  std::vector<float> LogDecay(size_t(T * D));
+  for (size_t i = 0; i < LogDecay.size(); ++i) {
+    LogDecay[i] = KdaLogDecay(f_raw[i], -0.5f, 0.2f, -5.0f);
+  }
+  const auto b_raw = MakeRand(size_t(T), 205, 1.5f);
+  std::vector<float> Beta(static_cast<size_t>(T));
+  for (int t = 0; t < T; ++t) Beta[size_t(t)] = Sigmoid(b_raw[size_t(t)]);
+
+  const auto S0 = MakeRand(size_t(D * D), 206, 0.25f);
+  std::vector<float> S_step = S0;
+  std::vector<float> Out_step(size_t(T * D));
+  for (int t = 0; t < T; ++t) {
+    KdaRecurrentStep(Q.data() + size_t(t * D), K_mat.data() + size_t(t * D), V.data() + size_t(t * D),
+                     LogDecay.data() + size_t(t * D), Beta[size_t(t)], D, scale, S_step.data(),
+                     Out_step.data() + size_t(t * D));
+  }
+
+  for (int chunk_size : {4, 8, 16, 37}) {
+    std::vector<float> S_chunk = S0;
+    std::vector<float> Out_chunk(size_t(T * D));
+    KdaChunkwiseForward(Q.data(), K_mat.data(), V.data(), LogDecay.data(), Beta.data(), T, D, chunk_size, scale,
+                        S_chunk.data(), Out_chunk.data());
+    CHECK(MaxAbsDiff(Out_step, Out_chunk) < 1e-5f);
+    CHECK(MaxAbsDiff(S_step, S_chunk) < 1e-5f);
+  }
+}
+
+static void TestFp8LatentKvRoundTrip() {
+  // Exact edge cases.
+  CHECK(F32ToE4m3Fn(0.0f) == 0x00u);
+  CHECK(F32ToE4m3Fn(-0.0f) == 0x80u);
+  CHECK(E4m3FnToF32(0x7eu) == 448.0f);
+  CHECK(E4m3FnToF32(0xfeu) == -448.0f);
+  CHECK(F32ToE4m3Fn(1000.0f) == 0x7eu);
+  CHECK(F32ToE4m3Fn(-1000.0f) == 0xfeu);
+  CHECK(std::isnan(E4m3FnToF32(0x7fu)));
+  CHECK(std::isnan(E4m3FnToF32(0xffu)));
+  // Every non-NaN code round-trips bit-identically through F32 -> E4M3FN!
+  for (int c = 0; c < 256; ++c) {
+    if ((c & 0x7f) == 0x7f) continue;
+    const float v = E4m3FnToF32(uint8_t(c));
+    CHECK(F32ToE4m3Fn(v) == uint8_t(c));
+  }
+
+  // Dynamic latent KV round-trip at rank = 512.
+  const int rank = 512;
+  const auto latent = MakeRand(size_t(rank), 301, 2.5f);
+  std::vector<uint8_t> codes(static_cast<size_t>(rank));
+  float scale = 0.0f;
+  QuantizeLatentKvFp8(latent.data(), rank, codes.data(), &scale);
+  std::vector<float> restored(static_cast<size_t>(rank));
+  DequantizeLatentKvFp8(codes.data(), scale, rank, restored.data());
+
+  double dot = 0.0, na = 0.0, nb = 0.0, mse = 0.0;
+  for (int i = 0; i < rank; ++i) {
+    dot += double(latent[size_t(i)]) * double(restored[size_t(i)]);
+    na += double(latent[size_t(i)]) * double(latent[size_t(i)]);
+    nb += double(restored[size_t(i)]) * double(restored[size_t(i)]);
+    const double d = double(latent[size_t(i)]) - double(restored[size_t(i)]);
+    mse += d * d;
+  }
+  const double cos_sim = dot / std::sqrt(na * nb);
+  const double rel_rmse = std::sqrt(mse / na);
+  CHECK(cos_sim > 0.999);
+  CHECK(rel_rmse < 0.03);
+}
+
+static void TestMlaAbsorbedEqualsDecompressedAndDsaIndexer() {
+  const int n_heads = 4;
+  const int qk_dim = 16;
+  const int v_dim = 16;
+  const int kv_rank = 32;
+  const int seq_len = 29;
+
+  const auto q = MakeRand(size_t(n_heads * qk_dim), 401, 0.5f);
+  const auto c_kv = MakeRand(size_t(seq_len * kv_rank), 402, 0.5f);
+  const auto w_uk = MakeRand(size_t(n_heads * qk_dim * kv_rank), 403, 0.2f);
+  const auto w_uv = MakeRand(size_t(n_heads * v_dim * kv_rank), 404, 0.2f);
+
+  // Full causal sequence parity.
+  std::vector<int> all_idx(static_cast<size_t>(seq_len));
+  std::iota(all_idx.begin(), all_idx.end(), 0);
+  std::vector<float> out_decomp(size_t(n_heads * v_dim));
+  std::vector<float> out_absorb(size_t(n_heads * v_dim));
+  MlaDecompressedAttention(q.data(), c_kv.data(), w_uk.data(), w_uv.data(), n_heads, qk_dim, v_dim, kv_rank, all_idx,
+                           out_decomp.data());
+  MlaAbsorbedDecode(q.data(), c_kv.data(), w_uk.data(), w_uv.data(), n_heads, qk_dim, v_dim, kv_rank, all_idx,
+                    out_absorb.data());
+  CHECK(MaxAbsDiff(out_decomp, out_absorb) < 1e-5f);
+
+  // Interleaved RoPE norm preservation and adjacent pair rotation check.
+  std::vector<float> r_in = MakeRand(16, 405, 1.0f);
+  std::vector<float> r_rot = r_in;
+  ApplyInterleavedRope(r_rot.data(), 16, /*pos=*/7, 10000.0f);
+  for (int i = 0; i < 16; i += 2) {
+    const float n0 = r_in[size_t(i)] * r_in[size_t(i)] + r_in[size_t(i + 1)] * r_in[size_t(i + 1)];
+    const float n1 = r_rot[size_t(i)] * r_rot[size_t(i)] + r_rot[size_t(i + 1)] * r_rot[size_t(i + 1)];
+    CHECK(std::fabs(n0 - n1) < 1e-5f);
+  }
+
+  // DSA pooled Lightning Indexer (kpool=4, always_select_tail=true).
+  const int idx_heads = 4;
+  const int idx_dim = 16;
+  const int kpool = 4;
+  const int n_blocks = (seq_len + kpool - 1) / kpool;  // 8 blocks; tail block 7 holds token 28 only
+  const auto raw_k = MakeRand(size_t(seq_len * idx_dim), 406, 0.5f);
+  const auto ape = MakeRand(size_t(kpool * idx_dim), 407, 0.05f);
+  const auto gate = MakeRand(size_t(kpool), 408, 0.5f);
+  std::vector<float> k_pool(size_t(n_blocks * idx_dim));
+  for (int b = 0; b < n_blocks; ++b) {
+    const int t0 = b * kpool;
+    const int cnt = std::min(kpool, seq_len - t0);
+    DsaIndexerCompressBlock(raw_k.data() + size_t(t0 * idx_dim), ape.data(), gate.data(), cnt, idx_dim,
+                            k_pool.data() + size_t(b * idx_dim));
+  }
+  // Force tail block (block 7) to have strongly negative dot product so only always_select_tail keeps it.
+  std::vector<float> q_idx(size_t(idx_heads * idx_dim), 1.0f);
+  std::vector<float> w_proj(size_t(idx_heads), 1.0f);
+  std::fill(k_pool.begin() + (n_blocks - 1) * idx_dim, k_pool.end(), -5.0f);
+  // Make block 2 highest scoring.
+  std::fill(k_pool.begin() + 2 * idx_dim, k_pool.begin() + 3 * idx_dim, 5.0f);
+
+  const auto selected = DsaIndexerSelectTopK(q_idx.data(), w_proj.data(), k_pool.data(), idx_heads, idx_dim,
+                                             /*query_pos=*/seq_len - 1, kpool, /*index_topk=*/8,
+                                             /*always_select_tail=*/true);
+  // Expect tail token 28 AND block 2 tokens {8, 9, 10, 11}, sorted, unique, all <= 28.
+  CHECK(std::find(selected.begin(), selected.end(), 28) != selected.end());
+  CHECK(std::find(selected.begin(), selected.end(), 8) != selected.end());
+  CHECK(std::find(selected.begin(), selected.end(), 11) != selected.end());
+  CHECK(std::is_sorted(selected.begin(), selected.end()));
+  CHECK(selected.back() == 28);
+
+  // Sparse DSA-selected MLA absorbed == decompressed parity!
+  MlaDecompressedAttention(q.data(), c_kv.data(), w_uk.data(), w_uv.data(), n_heads, qk_dim, v_dim, kv_rank, selected,
+                           out_decomp.data());
+  MlaAbsorbedDecode(q.data(), c_kv.data(), w_uk.data(), w_uv.data(), n_heads, qk_dim, v_dim, kv_rank, selected,
+                    out_absorb.data());
+  CHECK(MaxAbsDiff(out_decomp, out_absorb) < 1e-5f);
+}
+
+static void TestMoeRoutingClampedSwiGluSharedAndMtp() {
+  // 1. ClampedSwiGlu limit=10.0 check.
+  const float lim = 10.0f;
+  CHECK(std::fabs(ClampedSwiGlu(1000.0f, 1000.0f, lim) - Silu(10.0f) * 10.0f) < 1e-5f);
+  CHECK(std::fabs(ClampedSwiGlu(2.0f, -1000.0f, lim) - Silu(2.0f) * (-10.0f)) < 1e-5f);
+  CHECK(std::fabs(ClampedSwiGlu(-100.0f, 5.0f, lim)) < 1e-6f);
+
+  // 2. Sigmoid + noaux_tc + norm_topk_prob + routed_scaling_factor = 2.5.
+  // Verify e_score_correction_bias changes selection while final weight uses UNBIASED sigmoid(logits).
+  const std::vector<float> logits = {2.0f, 1.5f, 0.0f, -1.0f, 0.5f, -0.5f, 1.0f, -2.0f};
+  const std::vector<float> bias = {0.0f, 0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f};  // pushes expert 3 to top!
+  const auto route = RouteMoeSigmoidNoAuxTc(logits.data(), bias.data(), 8, /*top_k=*/2, /*n_group=*/1,
+                                            /*topk_group=*/1, /*norm_topk_prob=*/true, /*routed_scaling_factor=*/2.5f);
+  CHECK(route.expert_ids.size() == 2);
+  CHECK(route.expert_ids[0] == 3 && route.expert_ids[1] == 0);
+  const float r3 = Sigmoid(-1.0f);
+  const float r0 = Sigmoid(2.0f);
+  const float exp_w0 = (r3 / (r3 + r0)) * 2.5f;
+  const float exp_w1 = (r0 / (r3 + r0)) * 2.5f;
+  CHECK(std::fabs(route.expert_weights[0] - exp_w0) < 1e-6f);
+  CHECK(std::fabs(route.expert_weights[1] - exp_w1) < 1e-6f);
+  CHECK(std::fabs((route.expert_weights[0] + route.expert_weights[1]) - 2.5f) < 1e-5f);
+
+  // 3. Full SparseMoeForward: verify ungated shared expert adds with weight 1.0.
+  const int H = 16, I = 12, E = 8, K = 2;
+  const auto x = MakeRand(H, 501, 0.5f);
+  const auto rw = MakeRand(E * H, 502, 0.3f);
+  const auto rb = MakeRand(E, 503, 0.1f);
+  const auto eg = MakeRand(E * I * H, 504, 0.2f);
+  const auto eu = MakeRand(E * I * H, 505, 0.2f);
+  const auto ed = MakeRand(E * H * I, 506, 0.2f);
+  const auto sg = MakeRand(I * H, 507, 0.2f);
+  const auto su = MakeRand(I * H, 508, 0.2f);
+  const auto sd = MakeRand(H * I, 509, 0.2f);
+
+  SparseMoeWeightsRef w_no_shared{rw.data(), rb.data(), eg.data(), eu.data(), ed.data(), nullptr, nullptr, nullptr};
+  SparseMoeWeightsRef w_with_shared{rw.data(), rb.data(), eg.data(), eu.data(), ed.data(), sg.data(), su.data(), sd.data()};
+  std::vector<float> y_routed(H), y_both(H), y_shared(H);
+  SparseMoeForward(x.data(), w_no_shared, H, I, E, K, 1, 1, true, 2.5f, 10.0f, y_routed.data());
+  SparseMoeForward(x.data(), w_with_shared, H, I, E, K, 1, 1, true, 2.5f, 10.0f, y_both.data());
+  DenseSwiGluMlp(x.data(), sg.data(), su.data(), sd.data(), H, I, 10.0f, y_shared.data());
+  for (int i = 0; i < H; ++i) {
+    CHECK(std::fabs(y_both[size_t(i)] - (y_routed[size_t(i)] + y_shared[size_t(i)])) < 1e-5f);
+  }
+
+  // 4. 1-layer NextN MTP block.
+  const int V = 32;
+  const auto emb = MakeRand(H, 601, 0.5f);
+  const auto prev_h = MakeRand(H, 602, 0.5f);
+  const std::vector<float> ones(H, 1.0f);
+  const auto eh_proj = MakeRand(H * 2 * H, 603, 0.2f);
+  const auto mg = MakeRand(I * H, 604, 0.2f);
+  const auto mu = MakeRand(I * H, 605, 0.2f);
+  const auto md = MakeRand(H * I, 606, 0.2f);
+  const auto lm = MakeRand(V * H, 607, 0.2f);
+  MtpBlockWeightsRef mw{ones.data(), ones.data(), eh_proj.data(), ones.data(),
+                        mg.data(),   mu.data(),   md.data(),      ones.data(), lm.data()};
+  std::vector<float> mtp_h(H), mtp_logits(V);
+  MtpBlockForward(emb.data(), prev_h.data(), mw, H, I, V, 1e-5f, 10.0f, mtp_h.data(), mtp_logits.data());
+  for (float v : mtp_logits) CHECK(std::isfinite(v));
+}
+
+int main() {
+  TestMhcSinkhornAndMixing();
+  TestKdaStepEqualsChunkwise();
+  TestFp8LatentKvRoundTrip();
+  TestMlaAbsorbedEqualsDecompressedAndDsaIndexer();
+  TestMoeRoutingClampedSwiGluSharedAndMtp();
+  if (g_failures != 0) {
+    std::fprintf(stderr, "glm5next_math_ref_test: %d failures\n", g_failures);
+    return 1;
+  }
+  std::printf("glm5next_math_ref_test: PASS (mHC + KDA step==chunk + FP8 E4M3 + MLA absorbed==decomp + DSA + MoE + MTP)\n");
+  return 0;
+}

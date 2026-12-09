@@ -185,6 +185,140 @@ pub fn inkling2_fits_uma(
     inkling2_layout_fits_uma(budget_bytes, weights_bytes, reserve_bytes, cfg, streams, ctx, 0, 0, cache_mib, include_mtp)
 }
 
+/// Default GLM-5.3-Flash tight-headroom element widths for 128 GB UMA serving (matches `engine/model/glm5next/arena_plan.h`):
+/// - KDA recurrent state `S[64, 128, 128]`: BF16 (`2` bytes -> ~71.3 MB / 68.0 MiB across 34 layers).
+/// - MLA latent `c_kv[512]`: FP8 E4M3FN (`1` byte -> 5.5 KiB/tok across 11 layers) + 4 B per-token FP32 scale.
+/// - Compressed `kpool=4` DSA indexer keys: BF16 (`2` bytes -> ~176 MiB at 256K across 11 layers).
+pub const GLM5NEXT_KDA_STATE_ELEM_BYTES: u64 = 2;
+pub const GLM5NEXT_MLA_KV_ELEM_BYTES: u64 = 1;
+pub const GLM5NEXT_INDEXER_KEY_ELEM_BYTES: u64 = 2;
+
+/// Exact per-slot runtime state byte footprint for GLM-5.3-Flash (`glm5_next`) at `ctx` tokens.
+/// Mirrors `engine/model/glm5next/arena_plan.h::PlanGlm5NextSlotBytes` byte-for-byte.
+pub fn glm5next_stream_bytes_with_widths(
+    cfg: &super::formats::Glm5NextConfig,
+    ctx: i64,
+    include_mtp: bool,
+    kda_state_elem_bytes: u64,
+    mla_kv_elem_bytes: u64,
+    indexer_elem_bytes: u64,
+) -> u64 {
+    if ctx <= 0 || kda_state_elem_bytes == 0 || mla_kv_elem_bytes == 0 || indexer_elem_bytes == 0 {
+        return 0;
+    }
+    let ctx_u = ctx as u64;
+    let n_kda = cfg.num_kda_layers.max(0) as u64;
+    let n_mla = cfg.num_mla_layers.max(0) as u64;
+
+    // 1. KDA recurrent state [H, D, D] + rolling conv4 ring for Q, K, V (FP32).
+    let kda_h = cfg.kda_num_heads.max(0) as u64;
+    let kda_d = cfg.kda_head_dim.max(0) as u64;
+    let kda_conv_k = cfg.kda_short_conv_kernel.max(0) as u64;
+    let kda_state = n_kda
+        .saturating_mul(kda_h)
+        .saturating_mul(kda_d)
+        .saturating_mul(kda_d)
+        .saturating_mul(kda_state_elem_bytes);
+    let kda_conv = n_kda
+        .saturating_mul(3)
+        .saturating_mul(kda_h)
+        .saturating_mul(kda_d)
+        .saturating_mul(kda_conv_k)
+        .saturating_mul(4);
+
+    // 2. MLA latent KV cache (NoPE: kv_lora_rank + per-token FP32 scale when FP8).
+    let scale_per_tok = if mla_kv_elem_bytes == 1 { 4u64 } else { 0u64 };
+    let mla_per_tok_layer = (cfg.kv_lora_rank.max(0) as u64)
+        .saturating_mul(mla_kv_elem_bytes)
+        .saturating_add(scale_per_tok);
+    let mla_kv = n_mla.saturating_mul(ctx_u).saturating_mul(mla_per_tok_layer);
+
+    // 3. DSA kpool=4 compressed Lightning Indexer keys + raw tail ring.
+    let kpool = (cfg.index_kpool.max(1)) as u64;
+    let idx_dim = cfg.index_head_dim.max(0) as u64;
+    let pool_blocks = if cfg.index_kpool_compress { ctx_u.div_ceil(kpool) } else { ctx_u };
+    let idx_scale = if indexer_elem_bytes == 1 { 4u64 } else { 0u64 };
+    let idx_vec_bytes = idx_dim.saturating_mul(indexer_elem_bytes).saturating_add(idx_scale);
+    let idx_layer = pool_blocks
+        .saturating_mul(idx_vec_bytes)
+        .saturating_add(kpool.saturating_mul(idx_dim).saturating_mul(4));
+    let dsa_indexer = n_mla.saturating_mul(idx_layer);
+
+    // 4. Optional 1-layer NextN MTP state (shares DSA indexer when index_share_for_mtp_iteration=true).
+    let mtp_bytes = if include_mtp && cfg.num_nextn_predict_layers > 0 {
+        let mtp_layers = cfg.num_nextn_predict_layers as u64;
+        let mtp_mla = ctx_u.saturating_mul(mla_per_tok_layer);
+        let mtp_idx = if cfg.index_share_for_mtp_iteration { 0 } else { idx_layer };
+        mtp_layers.saturating_mul(mtp_mla.saturating_add(mtp_idx))
+    } else {
+        0
+    };
+
+    kda_state
+        .saturating_add(kda_conv)
+        .saturating_add(mla_kv)
+        .saturating_add(dsa_indexer)
+        .saturating_add(mtp_bytes)
+}
+
+/// Exact per-slot byte footprint for GLM-5.3-Flash using default 128 GB UMA tight-headroom storage widths.
+pub fn glm5next_stream_bytes(cfg: &super::formats::Glm5NextConfig, ctx: i64, include_mtp: bool) -> u64 {
+    glm5next_stream_bytes_with_widths(
+        cfg,
+        ctx,
+        include_mtp,
+        GLM5NEXT_KDA_STATE_ELEM_BYTES,
+        GLM5NEXT_MLA_KV_ELEM_BYTES,
+        GLM5NEXT_INDEXER_KEY_ELEM_BYTES,
+    )
+}
+
+/// Check whether a GLM-5.3-Flash serving layout with optional split full/short slots fits within `budget_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm5next_layout_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::Glm5NextConfig,
+    full_streams: i64,
+    full_ctx: i64,
+    short_streams: i64,
+    short_ctx: i64,
+    cache_mib: i64,
+    include_mtp: bool,
+) -> Result<u64, u64> {
+    let full_bytes =
+        (full_streams.max(0) as u64).saturating_mul(glm5next_stream_bytes(cfg, full_ctx, include_mtp));
+    let short_bytes =
+        (short_streams.max(0) as u64).saturating_mul(glm5next_stream_bytes(cfg, short_ctx, include_mtp));
+    let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
+    let need = weights_bytes
+        .saturating_add(reserve_bytes)
+        .saturating_add(full_bytes)
+        .saturating_add(short_bytes)
+        .saturating_add(cache_bytes);
+    if need <= budget_bytes {
+        Ok(need)
+    } else {
+        Err(need)
+    }
+}
+
+/// Check whether a uniform GLM-5.3-Flash serving layout (`streams`, `ctx`, `cache_mib`) fits within `budget_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm5next_fits_uma(
+    budget_bytes: u64,
+    weights_bytes: u64,
+    reserve_bytes: u64,
+    cfg: &super::formats::Glm5NextConfig,
+    streams: i64,
+    ctx: i64,
+    cache_mib: i64,
+    include_mtp: bool,
+) -> Result<u64, u64> {
+    glm5next_layout_fits_uma(budget_bytes, weights_bytes, reserve_bytes, cfg, streams, ctx, 0, 0, cache_mib, include_mtp)
+}
+
 /// _fields of a "name: value" file.
 fn fields(path: &std::path::Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else { return vec![] };

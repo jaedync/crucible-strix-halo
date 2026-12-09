@@ -2,6 +2,7 @@
 //! as the Python server sets up jinja2: trim_blocks, lstrip_blocks, the {% generation %} tag as a pass-through,
 //! raise_exception, and a tojson that is json.dumps(value, ensure_ascii=False). Output and the trim and string
 //! filters follow Python's str() and str.strip().
+use crate::glm5next;
 use crate::inkling2;
 use crate::pyjson::{self, DumpOptions};
 use crate::pystr;
@@ -59,6 +60,9 @@ pub fn model_family(root: &Path) -> &'static str {
         return "other";
     };
     let model_type = config.get("model_type").and_then(Value::as_str);
+    if glm5next::is_model_type(model_type) {
+        return "glm5next";
+    }
     if model_type == Some(inkling2::MODEL_TYPE) {
         return "inkling2";
     }
@@ -505,12 +509,13 @@ impl Default for RenderOptions {
     }
 }
 
-/// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, and Inkling 2).
+/// template.ChatTemplate (Flash-Next, Qwen4, Hy4-flash, Inkling 2, and GLM-5.3-Flash).
 pub struct ChatTemplate {
     env: Environment<'static>,
     pub qwen4: bool,
     pub hy4: bool,
     pub inkling2: bool,
+    pub glm5next: bool,
     /// The *_token strings of the tokenizer config, passed to the template.
     pub special_tokens: Dict,
 }
@@ -542,6 +547,7 @@ impl ChatTemplate {
             qwen4: family == "qwen4",
             hy4: family == "hy4",
             inkling2: family == "inkling2",
+            glm5next: family == "glm5next",
             special_tokens,
         })
     }

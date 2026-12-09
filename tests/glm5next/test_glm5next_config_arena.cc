@@ -1,0 +1,272 @@
+// Unit tests for Glm5NextGeometry, Glm5NextConfig fail-closed JSON parser, and 128 GB UMA arena/slot planner.
+#include "../../engine/model/glm5next/arena_plan.h"
+#include "../../engine/model/glm5next/config.h"
+#include "../../engine/model/glm5next/geometry.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::glm5next;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);               \
+      ++g_failures;                                                                      \
+    }                                                                                    \
+  } while (0)
+
+static std::string MakeRealGlm53FlashConfigJson() {
+  return R"({
+    "architectures": ["Glm5NextForConditionalGeneration"],
+    "model_type": "glm5_next",
+    "tie_word_embeddings": false,
+    "image_token_id": 154854,
+    "video_token_id": 154855,
+    "image_start_token_id": 154830,
+    "image_end_token_id": 154831,
+    "video_start_token_id": 154832,
+    "video_end_token_id": 154833,
+    "text_config": {
+      "model_type": "glm5_next_text",
+      "dtype": "bfloat16",
+      "eos_token_id": [154820, 154827, 154829],
+      "pad_token_id": 154820,
+      "first_k_dense_replace": 3,
+      "hc_eps": 1e-06,
+      "hc_mult": 4,
+      "hc_sinkhorn_iters": 20,
+      "head_dim": 0,
+      "hidden_act": "silu",
+      "hidden_size": 4096,
+      "index_head_dim": 128,
+      "index_kpool": 4,
+      "index_kpool_always_select_tail": true,
+      "index_kpool_compress": true,
+      "index_n_heads": 32,
+      "index_topk": 2048,
+      "index_share_for_mtp_iteration": true,
+      "indexer_rope_interleave": true,
+      "intermediate_size": 12288,
+      "kv_lora_rank": 512,
+      "layer_types": [
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention","linear_attention","linear_attention","deepseek_sparse_attention",
+        "linear_attention"
+      ],
+      "linear_attn_config": {
+        "num_heads": 64,
+        "gate_lower_bound": -5.0,
+        "head_dim": 128,
+        "short_conv_kernel_size": 4,
+        "kda_layers": [0,1,2,4,5,6,8,9,10,12,13,14,16,17,18,20,21,22,24,25,26,28,29,30,32,33,34,36,37,38,40,41,42,44],
+        "full_attn_layers": [3,7,11,15,19,23,27,31,35,39,43]
+      },
+      "max_position_embeddings": 1048576,
+      "mhc": true,
+      "mla_use_nope": true,
+      "mlp_layer_types": [
+        "dense","dense","dense",
+        "sparse","sparse","sparse","sparse","sparse","sparse","sparse",
+        "sparse","sparse","sparse","sparse","sparse","sparse","sparse",
+        "sparse","sparse","sparse","sparse","sparse","sparse","sparse",
+        "sparse","sparse","sparse","sparse","sparse","sparse","sparse",
+        "sparse","sparse","sparse","sparse","sparse","sparse","sparse",
+        "sparse","sparse","sparse","sparse","sparse","sparse","sparse"
+      ],
+      "moe_intermediate_size": 2048,
+      "moe_router_dtype": "float32",
+      "n_group": 1,
+      "n_routed_experts": 288,
+      "n_shared_experts": 1,
+      "norm_topk_prob": true,
+      "num_attention_heads": 64,
+      "num_experts_per_tok": 8,
+      "num_hidden_layers": 45,
+      "num_key_value_heads": 64,
+      "num_nextn_predict_layers": 1,
+      "q_lora_rank": 1536,
+      "qk_head_dim": 256,
+      "qk_nope_head_dim": 256,
+      "qk_rope_head_dim": 0,
+      "rms_norm_eps": 1e-05,
+      "routed_scaling_factor": 2.5,
+      "scoring_func": "sigmoid",
+      "swiglu_limit": 10.0,
+      "tie_word_embeddings": false,
+      "topk_group": 1,
+      "topk_method": "noaux_tc",
+      "v_head_dim": 256,
+      "vocab_size": 154880
+    },
+    "vision_config": {
+      "attention_bias": true,
+      "depth": 24,
+      "hidden_act": "silu",
+      "hidden_size": 1024,
+      "image_size": 448,
+      "in_channels": 3,
+      "intermediate_size": 4096,
+      "model_type": "glm5_next_vision",
+      "num_heads": 16,
+      "out_hidden_size": 4096,
+      "patch_size": 14,
+      "projection_intermediate_size": 10240,
+      "rms_norm_eps": 1e-05,
+      "spatial_merge_size": 2,
+      "swiglu_limit": 10.0,
+      "temporal_patch_size": 2
+    },
+    "quantization_config": {
+      "quant_method": "exl3",
+      "version": "1.6.1",
+      "bits": 2.6,
+      "head_bits": 6,
+      "vision_bits": 6,
+      "mtp_bits": 4,
+      "out_scales": "auto",
+      "codebook": "mul1"
+    }
+  })";
+}
+
+static bool ExpectParseFails(const std::string& json) {
+  try {
+    (void)ParseGlm5NextConfigJson(json);
+    return false;
+  } catch (const std::exception&) {
+    return true;
+  }
+}
+
+int main() {
+  // 1. Static preset validity.
+  CHECK(kGlm5NextFlash.IsValid());
+  CHECK(kGlm5NextVision.IsValid());
+  CHECK(kGlm5NextTiny.IsValid());
+  CHECK(kGlm5NextVisionTiny.IsValid());
+  CHECK(kGlm5NextFlash.DefaultNumKdaLayers() == 34);
+  CHECK(kGlm5NextFlash.DefaultNumMlaLayers() == 11);
+  CHECK(kGlm5NextVision.HeadDim() == 64);
+  CHECK(kGlm5NextVision.GridPatchesPerSide() == 32);
+  CHECK(kGlm5NextVision.MergedWidth() == 4096);
+
+  // 2. Parse verbatim GLM-5.3-Flash EXL3 sc_2.60bpw config.json.
+  const Glm5NextConfig cfg = ParseGlm5NextConfigJson(MakeRealGlm53FlashConfigJson());
+  CHECK(cfg.model_type == "glm5_next");
+  CHECK(cfg.text_model_type == "glm5_next_text");
+  CHECK(cfg.vision_model_type == "glm5_next_vision");
+  CHECK(cfg.architectures.size() == 1 && cfg.architectures[0] == "Glm5NextForConditionalGeneration");
+  CHECK(cfg.geom == kGlm5NextFlash);
+  CHECK(cfg.has_vision);
+  CHECK(cfg.vision == kGlm5NextVision);
+  CHECK(cfg.NumKdaLayers() == 34);
+  CHECK(cfg.NumMlaLayers() == 11);
+  CHECK(cfg.NumDenseMlpLayers() == 3);
+  CHECK(cfg.NumSparseMoeLayers() == 42);
+  CHECK(cfg.eos_token_ids.size() == 3 && cfg.eos_token_ids[0] == 154820 && cfg.eos_token_ids[2] == 154829);
+  CHECK(cfg.quant.quant_method == "exl3");
+  CHECK(std::fabs(cfg.quant.bits - 2.6) < 1e-6);
+  CHECK(cfg.quant.head_bits == 6 && cfg.quant.vision_bits == 6 && cfg.quant.mtp_bits == 4);
+  CHECK(cfg.quant.codebook == "mul1");
+
+  // 3. Directory detection and LoadGlm5NextConfig.
+  const fs::path tmp = fs::temp_directory_path() / ("crucible_glm5next_cfg_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+  {
+    std::ofstream f(tmp / "config.json");
+    f << MakeRealGlm53FlashConfigJson();
+  }
+  CHECK(IsGlm5NextCheckpoint(tmp.string()));
+  const Glm5NextConfig loaded = LoadGlm5NextConfig(tmp.string());
+  CHECK(loaded.geom == kGlm5NextFlash);
+  CHECK(loaded.has_vision && loaded.vision == kGlm5NextVision);
+  fs::remove_all(tmp);
+
+  // 4. Fail-closed validation cases.
+  CHECK(ExpectParseFails(R"({"model_type":"qwen4_moe"})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"hidden_size":4294967328}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"scoring_func":"softmax"}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"topk_method":"greedy"}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"hidden_act":"gelu"}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"mla_use_nope":true,"qk_rope_head_dim":64,"qk_head_dim":320}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"layer_types":["linear_attention"]}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"num_hidden_layers":2,"first_k_dense_replace":1,"layer_types":["linear_attention","deepseek_sparse_attention"],"linear_attn_config":{"kda_layers":[1],"full_attn_layers":[0]}}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"num_hidden_layers":2,"first_k_dense_replace":1,"layer_types":["linear_attention","deepseek_sparse_attention"],"mlp_layer_types":["sparse","dense"]}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","vision_config":{"out_hidden_size":2048}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","quantization_config":{"quant_method":"exl3","codebook":"unknown"}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","quantization_config":{"quant_method":"awq"}})"));
+  CHECK(ExpectParseFails("{not json"));
+
+  // 5. 128 GB UMA slot and total memory planner verification (101.3 GiB weights).
+  const size_t gib = size_t(1u) << 30;
+  const size_t weights_101_3g = size_t(101.3 * double(gib));
+  const size_t uma_128g_usable = 125u * gib;
+  const size_t reserve_10g = 10u * gib;
+
+  const auto slot_256k = PlanGlm5NextSlotBytes(cfg, 262144);
+  // 34 * 64 * 128 * 128 * 2 = 71,303,168 B (~71.3 MB / 68.0 MiB)
+  CHECK(slot_256k.kda_recurrent_bytes == size_t(34) * 64 * 128 * 128 * 2);
+  // 11 * 262144 * (512 + 4) = 1,487,929,344 B (~1.39 GiB; latent alone is 11*512 = 5.5 KiB/tok)
+  CHECK(slot_256k.mla_latent_kv_bytes == size_t(11) * 262144 * 516);
+  // kpool=4 compressed indexer keys: 11 * (65536 * 128 * 2 + 4 * 128 * 4)
+  CHECK(slot_256k.dsa_indexer_bytes == size_t(11) * (size_t(65536) * 128 * 2 + size_t(4) * 128 * 4));
+  // 1-layer MTP shares DSA indexer keys -> only 1 * 262144 * 516 bytes (~129 MiB).
+  CHECK(slot_256k.mtp_state_bytes == size_t(262144) * 516);
+  CHECK(slot_256k.TotalBytes() < 2u * gib);  // ~1.76 GiB per 256K slot!
+
+  // Prove 1..4 slots at 256K and 1..2 slots at 524K fit cleanly inside 128 GB UMA with 101.3 GiB weights!
+  const auto plan_4x256k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048);
+  CHECK(plan_4x256k.FitsBudget(uma_128g_usable));
+
+  const auto plan_2x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/2, 524288, /*cache_mib=*/2048);
+  CHECK(plan_2x524k.FitsBudget(uma_128g_usable));
+
+  const auto plan_1x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 524288, /*cache_mib=*/4096);
+  CHECK(plan_1x524k.FitsBudget(uma_128g_usable));
+
+  const auto plan_1x1m = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 1048576, /*cache_mib=*/2048);
+  CHECK(plan_1x1m.FitsBudget(uma_128g_usable));
+
+  // FP32 KDA state option doubles KDA recurrent bytes cleanly.
+  Glm5NextSlotStorageOptions fp32_kda;
+  fp32_kda.kda_state_elem_bytes = 4;
+  const auto slot_256k_fp32 = PlanGlm5NextSlotBytes(cfg, 262144, fp32_kda);
+  CHECK(slot_256k_fp32.kda_recurrent_bytes == 2 * slot_256k.kda_recurrent_bytes);
+
+  // 6. 3-arena weight layout estimator sanity check.
+  const auto arenas = PlanGlm5NextWeightArenas(cfg, /*moe_k=*/3, /*attn_k=*/4, /*head_k=*/6);
+  CHECK(arenas.arena0_ffn_layers.size() == 45);
+  CHECK(arenas.AllocationCount() == 47);
+  CHECK(arenas.TotalBytes() > 90u * gib && arenas.TotalBytes() < 140u * gib);
+
+  if (g_failures != 0) {
+    std::fprintf(stderr, "glm5next_config_arena_test: %d failures\n", g_failures);
+    return 1;
+  }
+  std::printf("glm5next_config_arena_test: PASS (256K slot=%.2f GiB, 4x256K=%.2f GiB, 2x524K=%.2f GiB, 1x1M=%.2f GiB)\n",
+              double(slot_256k.TotalBytes()) / double(gib),
+              double(plan_4x256k.total_need_bytes) / double(gib),
+              double(plan_2x524k.total_need_bytes) / double(gib),
+              double(plan_1x1m.total_need_bytes) / double(gib));
+  return 0;
+}

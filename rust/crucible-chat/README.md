@@ -10,6 +10,7 @@ The docs keep the Python names, so you can find the original.
 | --- | --- |
 | `qwen4`, `tiktoken` | `server/qwen4_format.py` (chat encoding with the tiktoken or the HF tokenizer) |
 | `inkling2` | Inkling 2 Mini (`inkling2_loop`) effort mapping, tool-call canonicalizer, and streaming output parser |
+| `glm5next` | GLM-5.3-Flash (`glm5_next`) model-type detection and multimodal special token IDs |
 | `template` | the Jinja chat template of a Flash-Next, Qwen4, Hy4-flash, or Inkling 2 checkpoint (minijinja with pycompat, Python `tojson` and `dictsort`) |
 | `content` | `ContentEncoder` (special-token escape and the generated strings) |
 | `tools` | `ToolOutput`, `ToolCallStream`, `Qwen4ToolOutput`, `Qwen4ToolParser` (the XML tool-call parsers) |

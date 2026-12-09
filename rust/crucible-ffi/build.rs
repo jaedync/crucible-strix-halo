@@ -5,7 +5,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const FFI_FILES: [&str; 11] = [
+const FFI_FILES: [&str; 13] = [
     "crucible_c_api.h",
     "crucible_c_api.cc",
     "crucible_plugin_v1.h",
@@ -17,6 +17,8 @@ const FFI_FILES: [&str; 11] = [
     "serve_relay.cc",
     "inkling2_backend.h",
     "inkling2_backend.cc",
+    "glm5next_backend.h",
+    "glm5next_backend.cc",
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
@@ -27,8 +29,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", ffi.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", manifest.join("tests/layout_probe.c").display());
-    // The fake and Inkling 2 host plugins include runtime/exl3/model headers.
-    for dir in ["runtime", "layers", "exl3", "model/flashnext", "model/inkling2", "switches.h"] {
+    // The fake, Inkling 2, and GLM-5.3-Flash host plugins include runtime/exl3/model headers.
+    for dir in ["runtime", "layers", "exl3", "model/flashnext", "model/inkling2", "model/glm5next", "switches.h"] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
     }
     for var in ["CRUCIBLE_ENGINE_BUILD_DIR", "ROCM_PATH", "CRUCIBLE_FFI_SANITIZE", "CXX", "CC", "AR"] {
@@ -156,6 +158,45 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     }
     run(&mut inkling_cmd);
     println!("cargo:rustc-env=CRUCIBLE_INKLING2_HOST_SO={}", inkling_so.display());
+
+    // Build pure-host libcrucible_glm5next_host.so (family="glm5next") for live Rust plugin tests.
+    let glm5_plugin_obj = out.join("plugin_v1_glm5next.o");
+    run(Command::new(&cxx)
+        .arg("-std=c++20")
+        .args(&flags)
+        .arg("-fvisibility=hidden")
+        .arg("-DCRUCIBLE_PLUGIN_FAMILY=\"glm5next\"")
+        .arg("-c")
+        .arg(ffi.join("plugin_v1.cc"))
+        .arg("-o")
+        .arg(&glm5_plugin_obj));
+    let glm5_backend_obj = out.join("glm5next_backend.o");
+    run(Command::new(&cxx)
+        .arg("-std=c++20")
+        .args(&flags)
+        .arg("-fvisibility=hidden")
+        .arg("-c")
+        .arg(ffi.join("glm5next_backend.cc"))
+        .arg("-o")
+        .arg(&glm5_backend_obj));
+    let glm5_so = out.join("libcrucible_glm5next_host.so");
+    let _ = std::fs::remove_file(&glm5_so);
+    let mut glm5_cmd = Command::new(&cxx);
+    glm5_cmd
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
+        .arg(&objects[0]) // crucible_c_api.o
+        .arg(&glm5_backend_obj)
+        .arg(&glm5_plugin_obj)
+        .arg("-pthread")
+        .arg("-o")
+        .arg(&glm5_so);
+    if sanitize {
+        glm5_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
+    }
+    run(&mut glm5_cmd);
+    println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=crucible_engine_fake");

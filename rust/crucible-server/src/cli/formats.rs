@@ -83,6 +83,117 @@ impl Inkling2Config {
     }
 }
 
+// ---- glm5next_format ----
+pub const GLM5NEXT_MODEL_TYPE: &str = "glm5_next";
+pub const GLM5NEXT_TEXT_MODEL_TYPE: &str = "glm5_next_text";
+pub const GLM5NEXT_VISION_MODEL_TYPE: &str = "glm5_next_vision";
+pub const GLM5NEXT_ENGINE_NAME: &str = "crucible-glm5next";
+pub const GLM5NEXT_MODEL_NAME: &str = "glm-5.3-flash";
+pub const GLM5NEXT_HIDDEN_SIZE: i64 = 4096;
+pub const GLM5NEXT_NUM_LAYERS: i64 = 45;
+pub const GLM5NEXT_KDA_LAYERS: i64 = 34;
+pub const GLM5NEXT_MLA_LAYERS: i64 = 11;
+pub const GLM5NEXT_KDA_HEADS: i64 = 64;
+pub const GLM5NEXT_KDA_HEAD_DIM: i64 = 128;
+pub const GLM5NEXT_KDA_CONV_KERNEL: i64 = 4;
+pub const GLM5NEXT_KV_LORA_RANK: i64 = 512;
+pub const GLM5NEXT_INDEX_HEAD_DIM: i64 = 128;
+pub const GLM5NEXT_INDEX_KPOOL: i64 = 4;
+pub const GLM5NEXT_MAX_POSITION_EMBEDDINGS: i64 = 1_048_576;
+
+/// Validated `glm5_next_vision` vision tower geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Glm5NextVisionConfig {
+    pub depth: i64,
+    pub hidden_size: i64,
+    pub intermediate_size: i64,
+    pub num_heads: i64,
+    pub image_size: i64,
+    pub patch_size: i64,
+    pub temporal_patch_size: i64,
+    pub spatial_merge_size: i64,
+    pub out_hidden_size: i64,
+    pub projection_intermediate_size: i64,
+}
+
+/// Validated GLM-5.3-Flash (`glm5_next`) config.json fields used by CLI discovery and 128 GB UMA memory fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Glm5NextConfig {
+    pub hidden_size: i64,
+    pub num_hidden_layers: i64,
+    pub num_kda_layers: i64,
+    pub num_mla_layers: i64,
+    pub first_k_dense_replace: i64,
+    pub kda_num_heads: i64,
+    pub kda_head_dim: i64,
+    pub kda_short_conv_kernel: i64,
+    pub kv_lora_rank: i64,
+    pub q_lora_rank: i64,
+    pub index_n_heads: i64,
+    pub index_head_dim: i64,
+    pub index_kpool: i64,
+    pub index_kpool_compress: bool,
+    pub index_kpool_always_select_tail: bool,
+    pub index_topk: i64,
+    pub index_share_for_mtp_iteration: bool,
+    pub hc_mult: i64,
+    pub hc_sinkhorn_iters: i64,
+    pub n_routed_experts: i64,
+    pub num_experts_per_tok: i64,
+    pub n_shared_experts: i64,
+    pub num_nextn_predict_layers: i64,
+    pub max_position_embeddings: i64,
+    pub vocab_size: i64,
+    pub eos_token_ids: Vec<i64>,
+    pub vision: Option<Glm5NextVisionConfig>,
+}
+
+impl Glm5NextConfig {
+    /// Canonical GLM-5.3-Flash geometry (`turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`).
+    pub fn flash_53(with_vision: bool) -> Self {
+        Glm5NextConfig {
+            hidden_size: GLM5NEXT_HIDDEN_SIZE,
+            num_hidden_layers: GLM5NEXT_NUM_LAYERS,
+            num_kda_layers: GLM5NEXT_KDA_LAYERS,
+            num_mla_layers: GLM5NEXT_MLA_LAYERS,
+            first_k_dense_replace: 3,
+            kda_num_heads: GLM5NEXT_KDA_HEADS,
+            kda_head_dim: GLM5NEXT_KDA_HEAD_DIM,
+            kda_short_conv_kernel: GLM5NEXT_KDA_CONV_KERNEL,
+            kv_lora_rank: GLM5NEXT_KV_LORA_RANK,
+            q_lora_rank: 1536,
+            index_n_heads: 32,
+            index_head_dim: GLM5NEXT_INDEX_HEAD_DIM,
+            index_kpool: GLM5NEXT_INDEX_KPOOL,
+            index_kpool_compress: true,
+            index_kpool_always_select_tail: true,
+            index_topk: 2048,
+            index_share_for_mtp_iteration: true,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            n_routed_experts: 288,
+            num_experts_per_tok: 8,
+            n_shared_experts: 1,
+            num_nextn_predict_layers: 1,
+            max_position_embeddings: GLM5NEXT_MAX_POSITION_EMBEDDINGS,
+            vocab_size: 154_880,
+            eos_token_ids: vec![154_820, 154_827, 154_829],
+            vision: with_vision.then_some(Glm5NextVisionConfig {
+                depth: 24,
+                hidden_size: 1024,
+                intermediate_size: 4096,
+                num_heads: 16,
+                image_size: 448,
+                patch_size: 14,
+                temporal_patch_size: 2,
+                spatial_merge_size: 2,
+                out_hidden_size: 4096,
+                projection_intermediate_size: 10240,
+            }),
+        }
+    }
+}
+
 // ---- qwen4_format ----
 pub const QWEN4_ENGINE_NAME: &str = "crucible-qwen4";
 pub const QWEN4_MODEL_NAME: &str = "qwen4-35b-a3b";
@@ -773,6 +884,256 @@ pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
         mtp_kv_heads,
         mtp_head_dim,
         mtp_block_size,
+    })
+}
+
+/// is_glm5next: config.json names top-level model_type `"glm5_next"` or `"glm5_next_text"`.
+pub fn is_glm5next(checkpoint: &Path) -> bool {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
+    matches!(config.get("model_type").and_then(Value::as_str), Some(GLM5NEXT_MODEL_TYPE | GLM5NEXT_TEXT_MODEL_TYPE))
+}
+
+fn require_glm5next_int(cfg: &crucible_chat::Dict, key: &str, default: i64) -> Result<i64, String> {
+    let Some(val) = cfg.get(key) else { return Ok(default) };
+    match val {
+        Value::Int(i) if (0..=MAX_DENSE_INT).contains(i) => Ok(*i),
+        Value::Int(i) => Err(format!("glm5_next field {key} out of range: {i}")),
+        Value::Big(s) => Err(format!("glm5_next field {key} out of range: {s}")),
+        other => Err(format!("glm5_next field {key} must be an integer, got {}", value_type_name(other))),
+    }
+}
+
+fn require_glm5next_bool(cfg: &crucible_chat::Dict, key: &str, default: bool) -> Result<bool, String> {
+    let Some(val) = cfg.get(key) else { return Ok(default) };
+    match val {
+        Value::Bool(b) => Ok(*b),
+        other => Err(format!("glm5_next field {key} must be a bool, got {}", value_type_name(other))),
+    }
+}
+
+/// Parse and fail-closed validate a GLM-5.3-Flash (`glm5_next`) config.json for CLI startup and 128 GB UMA memory fit.
+pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else {
+        return Err(format!("checkpoint {} is not a glm5_next model", checkpoint.display()));
+    };
+    let Some(outer_type) = config.get("model_type").and_then(Value::as_str) else {
+        return Err(format!("checkpoint {} is not a glm5_next model", checkpoint.display()));
+    };
+    if outer_type != GLM5NEXT_MODEL_TYPE && outer_type != GLM5NEXT_TEXT_MODEL_TYPE {
+        return Err(format!("checkpoint {} is not a glm5_next model", checkpoint.display()));
+    }
+    let text_cfg = match config.get("text_config") {
+        None | Some(Value::Null) => &config,
+        Some(Value::Dict(t)) => t,
+        Some(_) => return Err("glm5_next text_config must be an object or null".into()),
+    };
+    match text_cfg.get("model_type") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == GLM5NEXT_TEXT_MODEL_TYPE || s == GLM5NEXT_MODEL_TYPE => {}
+        Some(other) => return Err(format!("unsupported glm5_next text model_type: {other:?}")),
+    }
+
+    let hidden_size = require_glm5next_int(text_cfg, "hidden_size", GLM5NEXT_HIDDEN_SIZE)?;
+    let num_layers = require_glm5next_int(text_cfg, "num_hidden_layers", GLM5NEXT_NUM_LAYERS)?;
+    let first_k_dense_replace = require_glm5next_int(text_cfg, "first_k_dense_replace", 3)?;
+    let kv_lora_rank = require_glm5next_int(text_cfg, "kv_lora_rank", GLM5NEXT_KV_LORA_RANK)?;
+    let q_lora_rank = require_glm5next_int(text_cfg, "q_lora_rank", 1536)?;
+    let qk_head_dim = require_glm5next_int(text_cfg, "qk_head_dim", 256)?;
+    let qk_nope_head_dim = require_glm5next_int(text_cfg, "qk_nope_head_dim", 256)?;
+    let qk_rope_head_dim = require_glm5next_int(text_cfg, "qk_rope_head_dim", 0)?;
+    let mla_use_nope = require_glm5next_bool(text_cfg, "mla_use_nope", true)?;
+    let index_n_heads = require_glm5next_int(text_cfg, "index_n_heads", 32)?;
+    let index_head_dim = require_glm5next_int(text_cfg, "index_head_dim", GLM5NEXT_INDEX_HEAD_DIM)?;
+    let index_kpool = require_glm5next_int(text_cfg, "index_kpool", GLM5NEXT_INDEX_KPOOL)?;
+    let index_kpool_compress = require_glm5next_bool(text_cfg, "index_kpool_compress", true)?;
+    let index_kpool_always_select_tail = require_glm5next_bool(text_cfg, "index_kpool_always_select_tail", true)?;
+    let index_topk = require_glm5next_int(text_cfg, "index_topk", 2048)?;
+    let index_share_for_mtp_iteration = require_glm5next_bool(text_cfg, "index_share_for_mtp_iteration", true)?;
+    let mhc = require_glm5next_bool(text_cfg, "mhc", true)?;
+    let hc_mult = require_glm5next_int(text_cfg, "hc_mult", if mhc { 4 } else { 1 })?;
+    let hc_sinkhorn_iters = require_glm5next_int(text_cfg, "hc_sinkhorn_iters", 20)?;
+    let n_routed_experts = require_glm5next_int(text_cfg, "n_routed_experts", 288)?;
+    let num_experts_per_tok = require_glm5next_int(text_cfg, "num_experts_per_tok", 8)?;
+    let n_shared_experts = require_glm5next_int(text_cfg, "n_shared_experts", 1)?;
+    let num_nextn_predict_layers = require_glm5next_int(text_cfg, "num_nextn_predict_layers", 1)?;
+    let max_pos = require_glm5next_int(text_cfg, "max_position_embeddings", GLM5NEXT_MAX_POSITION_EMBEDDINGS)?;
+    let vocab_size = require_glm5next_int(text_cfg, "vocab_size", 154_880)?;
+
+    if hidden_size <= 0 || !(1..=1024).contains(&num_layers) || vocab_size <= 0 {
+        return Err("glm5_next text_config core dimensions must be positive".into());
+    }
+    if first_k_dense_replace < 0 || first_k_dense_replace > num_layers {
+        return Err(format!("glm5_next first_k_dense_replace ({first_k_dense_replace}) out of range for {num_layers} layers"));
+    }
+    if kv_lora_rank <= 0 || q_lora_rank <= 0 || qk_head_dim <= 0 || qk_nope_head_dim + qk_rope_head_dim != qk_head_dim {
+        return Err("glm5_next invalid MLA dimensions".into());
+    }
+    if mla_use_nope && qk_rope_head_dim != 0 {
+        return Err(format!("glm5_next mla_use_nope=true forbids qk_rope_head_dim={qk_rope_head_dim}"));
+    }
+    if index_n_heads <= 0 || index_head_dim <= 0 || index_head_dim % 2 != 0 || !(1..=64).contains(&index_kpool) || index_topk <= 0 {
+        return Err("glm5_next invalid DSA indexer dimensions".into());
+    }
+    if mhc && (!(2..=16).contains(&hc_mult) || !(1..=256).contains(&hc_sinkhorn_iters)) {
+        return Err("glm5_next invalid mHC configuration".into());
+    }
+    if max_pos <= 0 || max_pos > GLM5NEXT_MAX_POSITION_EMBEDDINGS {
+        return Err(format!("glm5_next max_position_embeddings must be in [1, {GLM5NEXT_MAX_POSITION_EMBEDDINGS}], got {max_pos}"));
+    }
+    if !(0..=8).contains(&num_nextn_predict_layers) {
+        return Err(format!("glm5_next num_nextn_predict_layers out of range: {num_nextn_predict_layers}"));
+    }
+    if first_k_dense_replace < num_layers
+        && (n_routed_experts <= 0 || num_experts_per_tok <= 0 || num_experts_per_tok > n_routed_experts)
+    {
+        return Err("glm5_next invalid MoE expert counts".into());
+    }
+    if let Some(sf) = text_cfg.get("scoring_func").and_then(Value::as_str) {
+        if sf != "sigmoid" {
+            return Err(format!("glm5_next unsupported scoring_func: {sf}"));
+        }
+    }
+    if let Some(tm) = text_cfg.get("topk_method").and_then(Value::as_str) {
+        if tm != "noaux_tc" {
+            return Err(format!("glm5_next unsupported topk_method: {tm}"));
+        }
+    }
+
+    let (kda_num_heads, kda_head_dim, kda_short_conv_kernel) = match text_cfg.get("linear_attn_config") {
+        None | Some(Value::Null) => (GLM5NEXT_KDA_HEADS, GLM5NEXT_KDA_HEAD_DIM, GLM5NEXT_KDA_CONV_KERNEL),
+        Some(Value::Dict(lac)) => (
+            require_glm5next_int(lac, "num_heads", GLM5NEXT_KDA_HEADS)?,
+            require_glm5next_int(lac, "head_dim", GLM5NEXT_KDA_HEAD_DIM)?,
+            require_glm5next_int(lac, "short_conv_kernel_size", GLM5NEXT_KDA_CONV_KERNEL)?,
+        ),
+        Some(_) => return Err("glm5_next linear_attn_config must be an object or null".into()),
+    };
+    if kda_num_heads <= 0 || kda_head_dim <= 0 || !(1..=32).contains(&kda_short_conv_kernel) {
+        return Err("glm5_next invalid linear_attn_config dimensions".into());
+    }
+
+    let (num_kda_layers, num_mla_layers) = match text_cfg.get("layer_types") {
+        None | Some(Value::Null) => {
+            let mla = (0..num_layers).filter(|i| (i + 1) % 4 == 0).count() as i64;
+            (num_layers - mla, mla)
+        }
+        Some(Value::List(list)) if list.len() == num_layers as usize => {
+            let mut kda = 0i64;
+            let mut mla = 0i64;
+            for entry in list {
+                match entry.as_str() {
+                    Some("linear_attention") => kda += 1,
+                    Some("deepseek_sparse_attention") => mla += 1,
+                    _ => return Err(format!("glm5_next unsupported layer_types entry: {entry:?}")),
+                }
+            }
+            (kda, mla)
+        }
+        Some(_) => return Err("glm5_next layer_types must be a list of length num_hidden_layers".into()),
+    };
+
+    let eos_val = text_cfg.get("eos_token_id").or_else(|| config.get("eos_token_id"));
+    let eos_token_ids = match eos_val {
+        None | Some(Value::Null) => vec![154_820, 154_827, 154_829],
+        Some(Value::Int(i)) if *i >= 0 && *i < vocab_size => vec![*i],
+        Some(Value::List(arr)) if !arr.is_empty() => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Value::Int(id) = v else {
+                    return Err("glm5_next eos_token_id list must contain integers".into());
+                };
+                if *id < 0 || *id >= vocab_size {
+                    return Err(format!("glm5_next eos_token_id {id} out of vocab range"));
+                }
+                ids.push(*id);
+            }
+            ids
+        }
+        Some(other) => return Err(format!("glm5_next invalid eos_token_id: {other:?}")),
+    };
+
+    let vision = match config.get("vision_config") {
+        None | Some(Value::Null) => None,
+        Some(Value::Dict(vc)) => {
+            if let Some(vt) = vc.get("model_type").and_then(Value::as_str) {
+                if vt != GLM5NEXT_VISION_MODEL_TYPE {
+                    return Err(format!("glm5_next unsupported vision_config.model_type: {vt}"));
+                }
+            }
+            let depth = require_glm5next_int(vc, "depth", 24)?;
+            let v_hidden = require_glm5next_int(vc, "hidden_size", 1024)?;
+            let v_inter = require_glm5next_int(vc, "intermediate_size", 4096)?;
+            let v_heads = require_glm5next_int(vc, "num_heads", 16)?;
+            let image_size = require_glm5next_int(vc, "image_size", 448)?;
+            let patch_size = require_glm5next_int(vc, "patch_size", 14)?;
+            let temporal_patch_size = require_glm5next_int(vc, "temporal_patch_size", 2)?;
+            let spatial_merge_size = require_glm5next_int(vc, "spatial_merge_size", 2)?;
+            let out_hidden_size = require_glm5next_int(vc, "out_hidden_size", hidden_size)?;
+            let projection_intermediate_size = require_glm5next_int(vc, "projection_intermediate_size", 10240)?;
+            if depth <= 0
+                || v_hidden <= 0
+                || v_inter <= 0
+                || v_heads <= 0
+                || v_hidden % v_heads != 0
+                || image_size <= 0
+                || patch_size <= 0
+                || image_size % patch_size != 0
+                || temporal_patch_size <= 0
+                || spatial_merge_size <= 0
+                || (image_size / patch_size) % spatial_merge_size != 0
+                || projection_intermediate_size <= 0
+            {
+                return Err("glm5_next invalid vision_config geometry".into());
+            }
+            if out_hidden_size != hidden_size {
+                return Err(format!(
+                    "glm5_next vision_config.out_hidden_size ({out_hidden_size}) must match hidden_size ({hidden_size})"
+                ));
+            }
+            Some(Glm5NextVisionConfig {
+                depth,
+                hidden_size: v_hidden,
+                intermediate_size: v_inter,
+                num_heads: v_heads,
+                image_size,
+                patch_size,
+                temporal_patch_size,
+                spatial_merge_size,
+                out_hidden_size,
+                projection_intermediate_size,
+            })
+        }
+        Some(_) => return Err("glm5_next vision_config must be an object or null".into()),
+    };
+
+    Ok(Glm5NextConfig {
+        hidden_size,
+        num_hidden_layers: num_layers,
+        num_kda_layers,
+        num_mla_layers,
+        first_k_dense_replace,
+        kda_num_heads,
+        kda_head_dim,
+        kda_short_conv_kernel,
+        kv_lora_rank,
+        q_lora_rank,
+        index_n_heads,
+        index_head_dim,
+        index_kpool,
+        index_kpool_compress,
+        index_kpool_always_select_tail,
+        index_topk,
+        index_share_for_mtp_iteration,
+        hc_mult,
+        hc_sinkhorn_iters,
+        n_routed_experts,
+        num_experts_per_tok,
+        n_shared_experts,
+        num_nextn_predict_layers,
+        max_position_embeddings: max_pos,
+        vocab_size,
+        eos_token_ids,
+        vision,
     })
 }
 

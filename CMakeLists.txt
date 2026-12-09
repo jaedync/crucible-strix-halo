@@ -116,6 +116,25 @@ target_link_libraries(inkling2_spec_verify_test PRIVATE crucible_host Threads::T
 target_compile_options(inkling2_spec_verify_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_spec_verify_test COMMAND inkling2_spec_verify_test)
 
+# GLM-5.3-Flash (glm5_next) pure-host C++20 unit tests (config/arena planner, CPU text ref, vision ref).
+add_executable(glm5next_config_arena_test tests/glm5next/test_glm5next_config_arena.cc)
+target_include_directories(glm5next_config_arena_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_config_arena_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_config_arena_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_config_arena_test COMMAND glm5next_config_arena_test)
+
+add_executable(glm5next_math_ref_test tests/glm5next/test_glm5next_math_ref.cc)
+target_include_directories(glm5next_math_ref_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_math_ref_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_math_ref_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_math_ref_test COMMAND glm5next_math_ref_test)
+
+add_executable(glm5next_vision_ref_test tests/glm5next/test_glm5next_vision_ref.cc)
+target_include_directories(glm5next_vision_ref_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_vision_ref_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_vision_ref_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_vision_ref_test COMMAND glm5next_vision_ref_test)
+
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
@@ -492,3 +511,36 @@ add_custom_command(
   COMMAND_EXPAND_LISTS
 )
 add_custom_target(crucible_plugin_inkling2 DEPENDS "${CRUCIBLE_PLUGIN_INKLING2_SO}")
+
+# ---------------------------------------------------------------------------
+# 7. GLM-5.3-Flash (glm5_next) per-family dynamic engine plugin (Phase 1A):
+#    - crucible_plugin_glm5next_host: lib/libcrucible_glm5next_host.so (pure host C++20 for CPU CI dlopen tests)
+#    (Phase 1B adds lib/libcrucible_glm5next.so HIP gfx1151 plugin independent of engine.hip.)
+# ---------------------------------------------------------------------------
+add_library(crucible_plugin_v1_glm5next_obj OBJECT engine/ffi/plugin_v1.cc)
+target_compile_options(crucible_plugin_v1_glm5next_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_compile_definitions(crucible_plugin_v1_glm5next_obj PRIVATE
+  CRUCIBLE_PLUGIN_FAMILY="glm5next"
+)
+
+add_library(crucible_plugin_glm5next_host SHARED
+  $<TARGET_OBJECTS:crucible_plugin_v1_glm5next_obj>
+  $<TARGET_OBJECTS:crucible_c_api>
+  engine/ffi/glm5next_backend.cc
+)
+target_compile_options(crucible_plugin_glm5next_host PRIVATE -O2 -g -fPIC -fvisibility=hidden)
+target_link_libraries(crucible_plugin_glm5next_host PRIVATE crucible_host Threads::Threads)
+target_link_options(crucible_plugin_glm5next_host PRIVATE
+  "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+set_target_properties(crucible_plugin_glm5next_host PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  OUTPUT_NAME "crucible_glm5next_host"
+  LINK_DEPENDS "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+)
+
+add_executable(glm5next_plugin_abi_test tests/glm5next/test_glm5next_plugin_abi.cc)
+target_include_directories(glm5next_plugin_abi_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
+add_test(NAME glm5next_plugin_abi_test
+         COMMAND glm5next_plugin_abi_test "$<TARGET_FILE:crucible_plugin_glm5next_host>")

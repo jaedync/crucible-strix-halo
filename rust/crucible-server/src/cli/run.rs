@@ -235,6 +235,7 @@ struct Family {
     qwen4: bool,
     qwen4_dense: bool,
     inkling2: bool,
+    glm5next: bool,
 }
 
 fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
@@ -247,6 +248,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         qwen4: false,
         qwen4_dense: false,
         inkling2: false,
+        glm5next: false,
     };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
     let ckpt = m.fs(&checkpoint);
@@ -260,6 +262,21 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     }
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if !formats::is_hy4(&ckpt) {
+        if formats::is_glm5next(&ckpt) {
+            let info = formats::glm5next_config(&ckpt).map_err(|msg| m.error(&msg))?;
+            if args.get("dflash").str().is_some() {
+                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            }
+            if args.get("engine").is_none() {
+                args.set("engine", Arg::Str(path_text(build.join(formats::GLM5NEXT_ENGINE_NAME))));
+            }
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::GLM5NEXT_MODEL_NAME.into()));
+            }
+            family.native_positions = info.max_position_embeddings;
+            family.glm5next = true;
+            return Ok(family);
+        }
         if formats::is_inkling2(&ckpt) {
             let info = formats::inkling2_config(&ckpt).map_err(|msg| m.error(&msg))?;
             if args.get("dflash").str().is_some() {
@@ -403,9 +420,10 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let family = hy4_start(m, args)?;
     let hy4 = family.hy4.clone();
     // Qwen4: thinking on by default (the Qwen card; template effort high).
-    let default_thinking =
-        args.str("default_thinking").unwrap_or_else(|| if family.qwen4 || family.inkling2 { "on" } else { "off" }.into())
-            == "on";
+    let default_thinking = args
+        .str("default_thinking")
+        .unwrap_or_else(|| if family.qwen4 || family.inkling2 || family.glm5next { "on" } else { "off" }.into())
+        == "on";
     // The three service names leave the environment here, so that no later child process inherits them.
     let pid = m.s.pid();
     let log = m.s.log();

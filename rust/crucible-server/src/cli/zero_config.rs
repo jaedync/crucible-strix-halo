@@ -218,9 +218,10 @@ pub fn prepare_serve_with(
     let ple_host_active = set_ple_host || existing_ple_env == Some("1");
 
     let is_inkling2 = formats::is_inkling2(&ckpt);
+    let is_glm5next = formats::is_glm5next(&ckpt);
 
-    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2 DSpark)
-    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 {
+    // 3. Native Rust Qwen4 mtp_fc_hidden_bf16.safetensors fetch (not applicable to Inkling 2 or GLM-5.3-Flash)
+    if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 && !is_glm5next {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
         if let Some(applied) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
@@ -257,6 +258,65 @@ pub fn prepare_serve_with(
         let fp = uma_fit::measure_checkpoint(&ckpt);
         if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
+            if fp.is_glm5next
+                && (flags.has_streams
+                    || flags.has_ctx
+                    || flags.has_cache_mib
+                    || flags.has_host_reserve
+                    || flags.has_short_streams
+                    || flags.has_short_ctx)
+            {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::effective_budget_bytes(host), &fp.glm5next_config) {
+                    let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
+                    let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
+                    let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
+                    let eff_short_ctx = flags.explicit_short_ctx.unwrap_or(rec.short_ctx);
+                    let eff_cache = flags.explicit_cache_mib.unwrap_or(rec.conversation_cache_mib);
+                    let eff_reserve_mib = flags.explicit_host_reserve_mib.unwrap_or(rec.host_reserve_mib);
+                    let reserve_bytes = (eff_reserve_mib.max(0) as u64).saturating_mul(1u64 << 20);
+                    if eff_ctx > cfg.max_position_embeddings {
+                        return Err(format!(
+                            "GLM-5.3-Flash requested --ctx {eff_ctx} exceeds max_position_embeddings {}",
+                            cfg.max_position_embeddings
+                        ));
+                    }
+                    if eff_short_streams < 0 || eff_short_streams > eff_streams {
+                        return Err(format!(
+                            "GLM-5.3-Flash --short-streams {eff_short_streams} out of range for --streams {eff_streams}"
+                        ));
+                    }
+                    if eff_short_streams > 0 && (eff_short_ctx <= 0 || eff_short_ctx > eff_ctx) {
+                        return Err(format!(
+                            "GLM-5.3-Flash --short-ctx {eff_short_ctx} must be in 1..={eff_ctx} when --short-streams > 0"
+                        ));
+                    }
+                    if fp.weights_bytes > 0 {
+                        let full_streams = eff_streams - eff_short_streams;
+                        if let Err(need) = memory_fit::glm5next_layout_fits_uma(
+                            budget,
+                            fp.weights_bytes,
+                            reserve_bytes,
+                            cfg,
+                            full_streams,
+                            eff_ctx,
+                            eff_short_streams,
+                            eff_short_ctx,
+                            eff_cache,
+                            cfg.num_nextn_predict_layers > 0,
+                        ) {
+                            return Err(format!(
+                                "GLM-5.3-Flash UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
+                                 {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
+                                 {eff_reserve_mib} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
+                                 Lower --streams/--ctx/--conversation-cache-mib or pass --no-auto-fit.",
+                                need as f64 / (1u64 << 30) as f64,
+                                budget as f64 / (1u64 << 30) as f64,
+                                host.class.label()
+                            ));
+                        }
+                    }
+                }
+            }
             if fp.is_inkling2
                 && (flags.has_streams
                     || flags.has_ctx

@@ -1,0 +1,242 @@
+// End-to-end host dlopen ABI verification for libcrucible_glm5next_host.so (crucible_plugin_v1).
+#include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/model/glm5next/geometry.h"
+
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::glm5next;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);               \
+      ++g_failures;                                                                      \
+    }                                                                                    \
+  } while (0)
+
+static void CollectLine(const char* line, size_t len, void* ud) {
+  auto* lines = static_cast<std::vector<std::string>*>(ud);
+  lines->emplace_back(line, len);
+}
+
+static void WriteTinyGlm5NextConfig(const fs::path& dir) {
+  fs::create_directories(dir);
+  std::ofstream cfg(dir / "config.json");
+  cfg << R"({
+    "architectures": ["Glm5NextForConditionalGeneration"],
+    "model_type": "glm5_next",
+    "text_config": {
+      "model_type": "glm5_next_text",
+      "hidden_size": 32,
+      "num_hidden_layers": 4,
+      "first_k_dense_replace": 1,
+      "intermediate_size": 64,
+      "vocab_size": 64,
+      "max_position_embeddings": 128,
+      "eos_token_id": [1, 2, 3],
+      "pad_token_id": 0,
+      "mhc": true,
+      "hc_mult": 4,
+      "hc_sinkhorn_iters": 20,
+      "hc_eps": 1e-6,
+      "layer_types": ["linear_attention","linear_attention","linear_attention","deepseek_sparse_attention"],
+      "mlp_layer_types": ["dense","sparse","sparse","sparse"],
+      "linear_attn_config": {
+        "num_heads": 4,
+        "head_dim": 8,
+        "short_conv_kernel_size": 4,
+        "gate_lower_bound": -5.0,
+        "kda_layers": [0, 1, 2],
+        "full_attn_layers": [3]
+      },
+      "num_attention_heads": 4,
+      "num_key_value_heads": 4,
+      "q_lora_rank": 16,
+      "kv_lora_rank": 12,
+      "qk_head_dim": 8,
+      "qk_nope_head_dim": 8,
+      "qk_rope_head_dim": 0,
+      "v_head_dim": 8,
+      "mla_use_nope": true,
+      "index_n_heads": 2,
+      "index_head_dim": 8,
+      "index_kpool": 4,
+      "index_kpool_compress": true,
+      "index_kpool_always_select_tail": true,
+      "index_topk": 16,
+      "indexer_rope_interleave": true,
+      "index_share_for_mtp_iteration": true,
+      "n_routed_experts": 8,
+      "num_experts_per_tok": 2,
+      "n_shared_experts": 1,
+      "moe_intermediate_size": 24,
+      "n_group": 1,
+      "topk_group": 1,
+      "norm_topk_prob": true,
+      "routed_scaling_factor": 2.5,
+      "scoring_func": "sigmoid",
+      "topk_method": "noaux_tc",
+      "swiglu_limit": 10.0,
+      "num_nextn_predict_layers": 1
+    },
+    "vision_config": {
+      "model_type": "glm5_next_vision",
+      "depth": 2,
+      "hidden_size": 16,
+      "intermediate_size": 32,
+      "num_heads": 2,
+      "image_size": 16,
+      "in_channels": 3,
+      "patch_size": 4,
+      "temporal_patch_size": 2,
+      "spatial_merge_size": 2,
+      "out_hidden_size": 32,
+      "projection_intermediate_size": 48,
+      "swiglu_limit": 10.0,
+      "attention_bias": true,
+      "rms_norm_eps": 1e-5
+    }
+  })";
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: %s /path/to/libcrucible_glm5next_host.so\n", argv[0]);
+    return 2;
+  }
+  void* handle = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    std::fprintf(stderr, "dlopen failed: %s\n", ::dlerror());
+    return 1;
+  }
+  auto entry = reinterpret_cast<crucible_plugin_v1_fn>(::dlsym(handle, CRUCIBLE_PLUGIN_ENTRY_SYMBOL));
+  CHECK(entry != nullptr);
+  if (!entry) return 1;
+
+  // Fail-closed ABI checks.
+  CHECK(entry(nullptr) == CRUCIBLE_E_INVALID_ARGUMENT);
+  crucible_plugin_v1_t bad{};
+  bad.struct_size = sizeof(crucible_plugin_v1_t) - 8;
+  CHECK(entry(&bad) == CRUCIBLE_E_ABI);
+
+  crucible_plugin_v1_t p{};
+  p.struct_size = sizeof(crucible_plugin_v1_t);
+  CHECK(entry(&p) == CRUCIBLE_OK);
+  CHECK(p.abi_version == CRUCIBLE_PLUGIN_ABI_VERSION);
+  CHECK(p.family_name != nullptr && std::strcmp(p.family_name, CRUCIBLE_PLUGIN_FAMILY_GLM5NEXT) == 0);
+  CHECK(p.c_abi_version != nullptr && p.c_abi_version() == CRUCIBLE_ABI_VERSION);
+
+  const fs::path tmp = fs::temp_directory_path() / ("crucible_glm5next_plugin_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  fs::create_directories(tmp);
+
+  // Wrong model_type fails closed.
+  const fs::path wrong_dir = tmp / "wrong";
+  fs::create_directories(wrong_dir);
+  {
+    std::ofstream f(wrong_dir / "config.json");
+    f << R"({"model_type":"qwen4_moe"})";
+  }
+  {
+    crucible_load_cfg_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    const std::string s = wrong_dir.string();
+    cfg.checkpoint = s.c_str();
+    cfg.context = 64;
+    crucible_engine_t* eng = nullptr;
+    CHECK(p.engine_load(&cfg, &eng) == CRUCIBLE_E_CONFIG);
+    CHECK(eng == nullptr);
+  }
+
+  // Valid tiny glm5_next checkpoint loads and reports exact EngineInfo.
+  const fs::path tiny_dir = tmp / "glm5next_tiny";
+  WriteTinyGlm5NextConfig(tiny_dir);
+  const std::string tiny_s = tiny_dir.string();
+  {
+    crucible_load_cfg_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.checkpoint = tiny_s.c_str();
+    cfg.context = 64;
+    crucible_engine_t* eng = nullptr;
+    CHECK(p.engine_load(&cfg, &eng) == CRUCIBLE_OK);
+    CHECK(eng != nullptr);
+
+    crucible_engine_info_t info{};
+    info.struct_size = sizeof(info);
+    CHECK(p.engine_get_info(eng, &info) == CRUCIBLE_OK);
+    CHECK(info.vocab == kGlm5NextTiny.vocab_size);
+    CHECK(info.context == 64);
+    CHECK(info.layers == kGlm5NextTiny.num_hidden_layers);
+    CHECK(info.hidden == kGlm5NextTiny.hidden_size);
+    CHECK(info.eos == 1);
+    CHECK(info.is_fake == 0);
+
+    crucible_session_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.slots = 2;
+    crucible_session_t* sess = nullptr;
+    CHECK(p.session_create(eng, &scfg, &sess) == CRUCIBLE_OK);
+    CHECK(sess != nullptr);
+
+    crucible_session_info_t sinfo{};
+    sinfo.struct_size = sizeof(sinfo);
+    CHECK(p.session_get_info(sess, &sinfo) == CRUCIBLE_OK);
+    CHECK(sinfo.slots == 2 && sinfo.context == 64);
+
+    CHECK(p.session_free(sess) == CRUCIBLE_OK);
+    CHECK(p.engine_free(eng) == CRUCIBLE_OK);
+  }
+
+  // Batch-v1 serve handshake: ready -> ping -> shutdown -> stop.
+  {
+    const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "32"};
+    crucible_serve_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.checkpoint = tiny_s.c_str();
+    scfg.args = args;
+    scfg.n_args = 6;
+    std::vector<std::string> lines;
+    crucible_serve_t* srv = nullptr;
+    int32_t exit_code = -1;
+    CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
+    CHECK(srv != nullptr && exit_code == 0 && !lines.empty());
+    if (!lines.empty()) {
+      CHECK(lines[0].find("\"family\":\"glm5next\"") != std::string::npos);
+      CHECK(lines[0].find("\"has_vision\":true") != std::string::npos);
+      CHECK(lines[0].find("\"slot_contexts\":[64,64]") != std::string::npos);
+      CHECK(lines[0].find("\"ping\":true") != std::string::npos);
+    }
+
+    const std::string ping = R"({"op":"ping"})";
+    CHECK(p.serve_command(srv, ping.data(), ping.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 2 && lines[1].find("\"op\":\"ping\"") != std::string::npos);
+
+    const std::string shut = R"({"op":"shutdown"})";
+    CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 3 && lines[2].find("\"op\":\"shutdown\"") != std::string::npos);
+
+    int32_t stop_code = -1;
+    CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
+    CHECK(stop_code == 0);
+  }
+
+  fs::remove_all(tmp);
+  ::dlclose(handle);
+
+  if (g_failures != 0) {
+    std::fprintf(stderr, "glm5next_plugin_abi_test: %d failures\n", g_failures);
+    return 1;
+  }
+  std::printf("glm5next_plugin_abi_test: PASS (dlopen + crucible_plugin_v1 family=glm5next + batch-v1 serve)\n");
+  return 0;
+}

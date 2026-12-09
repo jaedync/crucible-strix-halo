@@ -1,5 +1,5 @@
 /* Crucible engine plugin ABI v1: one exported symbol per per-family shared library
- * (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_inkling2.so, libcrucible_fake.so).
+ * (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_inkling2.so, libcrucible_glm5next.so, libcrucible_fake.so).
  *
  * Rules:
  * - Every plugin library compiles with -fvisibility=hidden and a linker version script that exports ONLY
@@ -30,6 +30,7 @@ extern "C" {
 #define CRUCIBLE_PLUGIN_FAMILY_QWEN4 "qwen4"
 #define CRUCIBLE_PLUGIN_FAMILY_HY4 "hy4"
 #define CRUCIBLE_PLUGIN_FAMILY_INKLING2 "inkling2"
+#define CRUCIBLE_PLUGIN_FAMILY_GLM5NEXT "glm5next"
 
 #ifndef CRUCIBLE_PLUGIN_FAMILY
 #define CRUCIBLE_PLUGIN_FAMILY "unknown"

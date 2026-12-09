@@ -38,6 +38,8 @@ pub const STOP_IDS: [i64; 2] = [248046, 248044];
 pub const HY4_STOP_IDS: [i64; 1] = [120025];
 /// Inkling 2 Mini default EOS stop token ID (kInkling2Mini.eos = 200006).
 pub const INKLING2_STOP_IDS: [i64; 1] = [200006];
+/// GLM-5.3-Flash default EOS stop token IDs (`turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw/config.json`).
+pub const GLM5NEXT_STOP_IDS: [i64; 3] = [154820, 154827, 154829];
 /// server/hy4_format.py: MARKER_IDS
 pub const HY4_MARKER_IDS: [i64; 3] = [120030, 120035, 120036];
 /// server/hy4_format.py: ALLOCATOR_ENV
@@ -182,6 +184,13 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
 pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
     if is_hy4(checkpoint) {
         HY4_STOP_IDS.to_vec()
+    } else if crate::cli::formats::is_glm5next(checkpoint) {
+        if let Ok(cfg) = crate::cli::formats::glm5next_config(checkpoint) {
+            if !cfg.eos_token_ids.is_empty() {
+                return cfg.eos_token_ids;
+            }
+        }
+        GLM5NEXT_STOP_IDS.to_vec()
     } else if crate::cli::formats::is_inkling2(checkpoint) {
         if let Ok(text) = std::fs::read_to_string(checkpoint.join("config.json")) {
             if let Ok(Value::Dict(doc)) = crucible_chat::pyjson::loads(&text) {

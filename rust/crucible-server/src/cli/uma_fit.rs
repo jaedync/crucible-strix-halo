@@ -92,6 +92,8 @@ pub struct CheckpointFootprint {
     pub is_hy4: bool,
     pub is_inkling2: bool,
     pub inkling2_config: Option<formats::Inkling2Config>,
+    pub is_glm5next: bool,
+    pub glm5next_config: Option<formats::Glm5NextConfig>,
     pub slot_256k_bytes: u64,
 }
 
@@ -153,6 +155,8 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
     let is_hy4 = formats::is_hy4(checkpoint);
     let is_inkling2 = formats::is_inkling2(checkpoint);
     let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
+    let is_glm5next = formats::is_glm5next(checkpoint);
+    let glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
     let ple_path = checkpoint.join("ngram_embedding.safetensors");
     // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
     let ple_bytes = if !is_qwen4_dense && ple_path.is_file() {
@@ -200,7 +204,15 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
             }
         }
     }
-    let slot_256k_bytes = if is_qwen4_dense {
+    let slot_256k_bytes = if is_glm5next {
+        glm5next_config
+            .as_ref()
+            .map(|cfg| memory_fit::glm5next_stream_bytes(cfg, CTX_DEFAULT, cfg.num_nextn_predict_layers > 0))
+            .unwrap_or_else(|| {
+                let d = formats::Glm5NextConfig::flash_53(true);
+                memory_fit::glm5next_stream_bytes(&d, CTX_DEFAULT, true)
+            })
+    } else if is_qwen4_dense {
         let mtp_rows = if has_mtp { CTX_DEFAULT } else { 0 };
         formats::qwen4_dense_config(checkpoint)
             .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, compact_state, mtp_rows))
@@ -245,6 +257,8 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
         is_hy4,
         is_inkling2,
         inkling2_config,
+        is_glm5next,
+        glm5next_config,
         slot_256k_bytes,
     }
 }
@@ -333,6 +347,74 @@ fn recommend_inkling2_defaults(
     }
 }
 
+fn recommend_glm5next_defaults(
+    host: &HostMemory,
+    ckpt: &CheckpointFootprint,
+    budget_bytes: u64,
+    reserve_mib: i64,
+) -> UmaDefaults {
+    let cfg = ckpt.glm5next_config.clone().unwrap_or_else(|| formats::Glm5NextConfig::flash_53(true));
+    let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
+    let include_mtp = cfg.num_nextn_predict_layers > 0;
+    let cap = |c: i64| c.min(cfg.max_position_embeddings);
+    // Tight-headroom ladder for 101.3 GiB EXL3 sc_2.60bpw on 128 GB UMA (each 256K slot is ~1.76 GiB).
+    let candidates: &[(i64, i64, i64)] = match host.class {
+        MemoryClass::Full128G | MemoryClass::Unknown => &[
+            (4, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
+            (2, cap(524_288), CACHE_TIGHT_MIB),
+            (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
+            (1, cap(524_288), 1024),
+            (1, cap(CTX_DEFAULT), 1024),
+            (1, cap(131_072), 0),
+            (1, cap(65_536), 0),
+        ],
+        MemoryClass::Mid96G => &[
+            (2, cap(CTX_DEFAULT), CACHE_TIGHT_MIB),
+            (1, cap(CTX_DEFAULT), 1024),
+            (1, cap(131_072), 0),
+            (1, cap(65_536), 0),
+        ],
+        MemoryClass::Small => &[
+            (1, cap(65_536), 0),
+            (1, cap(32_768), 0),
+        ],
+    };
+    for &(streams, ctx, cache_mib) in candidates {
+        if ckpt.weights_bytes == 0
+            || memory_fit::glm5next_fits_uma(
+                budget_bytes,
+                ckpt.weights_bytes,
+                reserve_bytes,
+                &cfg,
+                streams,
+                ctx,
+                cache_mib,
+                include_mtp,
+            )
+            .is_ok()
+        {
+            return UmaDefaults {
+                class: host.class,
+                streams,
+                ctx,
+                short_streams: 0,
+                short_ctx: 0,
+                conversation_cache_mib: cache_mib,
+                host_reserve_mib: reserve_mib,
+            };
+        }
+    }
+    UmaDefaults {
+        class: host.class,
+        streams: 1,
+        ctx: cap(32_768),
+        short_streams: 0,
+        short_ctx: 0,
+        conversation_cache_mib: 0,
+        host_reserve_mib: reserve_mib,
+    }
+}
+
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
@@ -343,6 +425,9 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
         return Some(full_128g_defaults(host.class));
     };
     let reserve_mib = reserve_mib_for_class(host.class);
+    if ckpt.is_glm5next {
+        return Some(recommend_glm5next_defaults(host, ckpt, budget_bytes, reserve_mib));
+    }
     if ckpt.is_inkling2 {
         return Some(recommend_inkling2_defaults(host, ckpt, budget_bytes, reserve_mib));
     }
@@ -536,6 +621,8 @@ mod tests {
             is_hy4: false,
             is_inkling2: false,
             inkling2_config: None,
+            is_glm5next: false,
+            glm5next_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
         let fn_305 = CheckpointFootprint {
@@ -546,6 +633,8 @@ mod tests {
             is_hy4: false,
             is_inkling2: false,
             inkling2_config: None,
+            is_glm5next: false,
+            glm5next_config: None,
             slot_256k_bytes: flashnext_slot_256k_bytes(true),
         };
         let hy4 = CheckpointFootprint {
@@ -556,6 +645,8 @@ mod tests {
             is_hy4: true,
             is_inkling2: false,
             inkling2_config: None,
+            is_glm5next: false,
+            glm5next_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
 
@@ -574,6 +665,8 @@ mod tests {
             is_hy4: false,
             is_inkling2: false,
             inkling2_config: None,
+            is_glm5next: false,
+            glm5next_config: None,
             slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
         assert!(q4_fp8_ple20.slot_256k_bytes < 6_000_000_000, "compact Qwen4 MoE slot must be ~5.45 GiB, not 7 GiB");

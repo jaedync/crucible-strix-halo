@@ -1,0 +1,337 @@
+//! Phase 1A integration tests for GLM-5.3-Flash (`glm5_next` / `Glm5NextForConditionalGeneration`):
+//! config parsing & fail-closed validation, plugin discovery, 128 GB UMA tight-headroom slot fit
+//! (101.3 GiB weights + 1..4 slots at 256K..524K), zero-config startup, and live `dlopen` of
+//! `libcrucible_glm5next_host.so` through `PluginServeLineLink`.
+#![allow(clippy::result_large_err)]
+use crucible_chat::Value;
+use crucible_server::cli::formats::{
+    self, Glm5NextConfig, GLM5NEXT_ENGINE_NAME, GLM5NEXT_MAX_POSITION_EMBEDDINGS, GLM5NEXT_MODEL_NAME,
+};
+use crucible_server::cli::hf_hub::HfOptions;
+use crucible_server::cli::memory_fit;
+use crucible_server::cli::mtp_fetch::MtpFetchOptions;
+use crucible_server::cli::plugin_link::{self, PluginServeLineLink};
+use crucible_server::cli::uma_fit::{self, CheckpointFootprint, HostMemory, MemoryClass};
+use crucible_server::cli::zero_config;
+use crucible_server::sched::backend::{family_stop_ids, EngineConfig, Shared};
+use crucible_server::sched::clock::SystemClock;
+use crucible_server::sched::lines::CaptureSink;
+use crucible_server::sched::link::EngineLink;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const KIB_PER_GIB: u64 = 1024 * 1024;
+const GIB: u64 = 1 << 30;
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crucible-glm5next-p1a-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn glm53_flash_config_json() -> &'static str {
+    r#"{
+      "architectures": ["Glm5NextForConditionalGeneration"],
+      "model_type": "glm5_next",
+      "image_token_id": 154854,
+      "video_token_id": 154855,
+      "image_start_token_id": 154830,
+      "image_end_token_id": 154831,
+      "video_start_token_id": 154832,
+      "video_end_token_id": 154833,
+      "text_config": {
+        "model_type": "glm5_next_text",
+        "eos_token_id": [154820, 154827, 154829],
+        "pad_token_id": 154820,
+        "first_k_dense_replace": 3,
+        "hc_eps": 1e-06,
+        "hc_mult": 4,
+        "hc_sinkhorn_iters": 20,
+        "hidden_act": "silu",
+        "hidden_size": 4096,
+        "index_head_dim": 128,
+        "index_kpool": 4,
+        "index_kpool_always_select_tail": true,
+        "index_kpool_compress": true,
+        "index_n_heads": 32,
+        "index_topk": 2048,
+        "index_share_for_mtp_iteration": true,
+        "indexer_rope_interleave": true,
+        "intermediate_size": 12288,
+        "kv_lora_rank": 512,
+        "linear_attn_config": {
+          "num_heads": 64,
+          "gate_lower_bound": -5.0,
+          "head_dim": 128,
+          "short_conv_kernel_size": 4
+        },
+        "max_position_embeddings": 1048576,
+        "mhc": true,
+        "mla_use_nope": true,
+        "moe_intermediate_size": 2048,
+        "n_group": 1,
+        "n_routed_experts": 288,
+        "n_shared_experts": 1,
+        "norm_topk_prob": true,
+        "num_attention_heads": 64,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 45,
+        "num_key_value_heads": 64,
+        "num_nextn_predict_layers": 1,
+        "q_lora_rank": 1536,
+        "qk_head_dim": 256,
+        "qk_nope_head_dim": 256,
+        "qk_rope_head_dim": 0,
+        "rms_norm_eps": 1e-05,
+        "routed_scaling_factor": 2.5,
+        "scoring_func": "sigmoid",
+        "swiglu_limit": 10.0,
+        "topk_group": 1,
+        "topk_method": "noaux_tc",
+        "v_head_dim": 256,
+        "vocab_size": 154880
+      },
+      "vision_config": {
+        "attention_bias": true,
+        "depth": 24,
+        "hidden_act": "silu",
+        "hidden_size": 1024,
+        "image_size": 448,
+        "in_channels": 3,
+        "intermediate_size": 4096,
+        "model_type": "glm5_next_vision",
+        "num_heads": 16,
+        "out_hidden_size": 4096,
+        "patch_size": 14,
+        "projection_intermediate_size": 10240,
+        "rms_norm_eps": 1e-05,
+        "spatial_merge_size": 2,
+        "swiglu_limit": 10.0,
+        "temporal_patch_size": 2
+      }
+    }"#
+}
+
+fn write_glm53_ckpt(dir: &Path, weights_bytes: u64) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("config.json"), glm53_flash_config_json()).unwrap();
+    if weights_bytes > 0 {
+        let index = format!(
+            r#"{{"metadata":{{"total_size":{weights_bytes}}},"weight_map":{{"model.embed_tokens.weight":"missing.safetensors"}}}}"#
+        );
+        fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+    }
+}
+
+#[test]
+fn formats_detects_and_validates_glm5next_config() {
+    let dir = scratch("formats");
+    write_glm53_ckpt(&dir, 0);
+    assert!(formats::is_glm5next(&dir));
+    assert!(!formats::is_inkling2(&dir));
+    assert!(!formats::is_qwen4(&dir));
+    assert!(!formats::is_hy4(&dir));
+    assert_eq!(crucible_chat::template::model_family(&dir), "glm5next");
+    assert_eq!(family_stop_ids(&dir), vec![154_820, 154_827, 154_829]);
+
+    let cfg = formats::glm5next_config(&dir).unwrap();
+    assert_eq!(cfg, Glm5NextConfig::flash_53(true));
+    assert_eq!(cfg.num_kda_layers, 34);
+    assert_eq!(cfg.num_mla_layers, 11);
+    assert_eq!(cfg.max_position_embeddings, GLM5NEXT_MAX_POSITION_EMBEDDINGS);
+    assert!(cfg.vision.is_some());
+
+    // Fail-closed rejections.
+    for bad in [
+        r#"{"model_type":"glm5_next","text_config":{"max_position_embeddings":2000000}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"mla_use_nope":true,"qk_rope_head_dim":64,"qk_head_dim":320}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"scoring_func":"softmax"}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"topk_method":"greedy"}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"layer_types":["linear_attention"]}}"#,
+        r#"{"model_type":"glm5_next","vision_config":{"out_hidden_size":2048}}"#,
+        r#"{"model_type":"qwen4_moe"}"#,
+    ] {
+        let d = scratch("bad");
+        fs::write(d.join("config.json"), bad).unwrap();
+        assert!(formats::glm5next_config(&d).is_err(), "expected failure for {bad}");
+        let _ = fs::remove_dir_all(&d);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_link_discovers_glm5next_plugin_for_default_engine_target() {
+    let root = scratch("plugin");
+    let ckpt = root.join("ckpt");
+    let plug_dir = root.join("plugins");
+    write_glm53_ckpt(&ckpt, 0);
+    fs::create_dir_all(&plug_dir).unwrap();
+    let so = plug_dir.join("libcrucible_glm5next.so");
+    fs::write(&so, b"").unwrap();
+
+    assert_eq!(plugin_link::checkpoint_family(&ckpt), "glm5next");
+    let default_bin = root.join("build/engine").join(GLM5NEXT_ENGINE_NAME);
+    assert!(plugin_link::is_default_engine_target(default_bin.to_str().unwrap(), &root));
+    assert_eq!(GLM5NEXT_MODEL_NAME, "glm-5.3-flash");
+
+    let resolved = plugin_link::resolve_plugin(
+        default_bin.to_str().unwrap(),
+        &ckpt,
+        &root,
+        Some(plug_dir.to_str().unwrap()),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(resolved, Some((so, false)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
+    let cfg = Glm5NextConfig::flash_53(true);
+    let weights_101_3g = (101.3 * (GIB as f64)) as u64;
+    let slot_256k = memory_fit::glm5next_stream_bytes(&cfg, 262_144, true);
+    let slot_524k = memory_fit::glm5next_stream_bytes(&cfg, 524_288, true);
+
+    // Exact match to C++ PlanGlm5NextSlotBytes (~1.76 GiB at 256K, ~3.44 GiB at 524K).
+    assert!(slot_256k > (1.7 * GIB as f64) as u64 && slot_256k < (1.85 * GIB as f64) as u64);
+    assert!(slot_524k > (3.35 * GIB as f64) as u64 && slot_524k < (3.55 * GIB as f64) as u64);
+
+    let host_128 = HostMemory {
+        mem_total_kb: Some(125 * KIB_PER_GIB),
+        mem_available_kb: Some(122 * KIB_PER_GIB),
+        kfd_gfx: vec!["gfx1151".into()],
+        class: MemoryClass::Full128G,
+    };
+    let budget_128 = uma_fit::effective_budget_bytes(&host_128).unwrap();
+    let reserve_11g = 11_264 * (1u64 << 20);
+    // 4 x 256K + 2 GiB cache and 2 x 524K + 2 GiB cache BOTH fit cleanly in 128 GB UMA!
+    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_ok());
+    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_ok());
+    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_ok());
+    // 8 x 524K must be refused (exceeds 128 GB UMA!).
+    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_err());
+
+    let fp = CheckpointFootprint {
+        weights_bytes: weights_101_3g,
+        ple_bytes: 0,
+        is_qwen4: false,
+        is_qwen4_dense: false,
+        is_hy4: false,
+        is_inkling2: false,
+        inkling2_config: None,
+        is_glm5next: true,
+        glm5next_config: Some(cfg),
+        slot_256k_bytes: slot_256k,
+    };
+    let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
+    assert_eq!(rec.streams, 4);
+    assert_eq!(rec.ctx, 262_144);
+    assert_eq!(rec.conversation_cache_mib, 2048);
+
+    // Zero-config accepts 4 x 256K and 2 x 524K on 128 GB UMA and refuses 8 x 524K OOM fail-closed.
+    let ckpt = scratch("zcfg");
+    write_glm53_ckpt(&ckpt, weights_101_3g);
+    let ckpt_s = ckpt.to_string_lossy().into_owned();
+    let hf = HfOptions { offline: true, ..HfOptions::default() };
+    let mtp = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
+    let argv_ok: Vec<String> = ["crucible-server", &ckpt_s, "--streams", "2", "--ctx", "524288"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert!(zero_config::prepare_serve_with(&argv_ok, None, &host_128, &hf, &mtp).is_ok());
+
+    let argv_oom: Vec<String> = ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "524288"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let err = zero_config::prepare_serve_with(&argv_oom, None, &host_128, &hf, &mtp).unwrap_err();
+    assert!(err.contains("GLM-5.3-Flash UMA memory fit refused"), "unexpected error: {err}");
+    let _ = fs::remove_dir_all(&ckpt);
+}
+
+fn find_glm5next_host_so() -> PathBuf {
+    if let Ok(explicit) = std::env::var("CRUCIBLE_GLM5NEXT_HOST_SO") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    let build_dir = exe
+        .ancestors()
+        .find_map(|p| {
+            if p.file_name().and_then(|n| n.to_str()) == Some("build") && p.is_dir() {
+                Some(p.to_path_buf())
+            } else if p.join("build").is_dir() {
+                Some(p.join("build"))
+            } else {
+                None
+            }
+        })
+        .expect("locate target build dir");
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&build_dir).expect("read target build dir").flatten() {
+        let p = entry.path();
+        if p.file_name().and_then(|n| n.to_str()).unwrap_or("").starts_with("crucible-ffi") {
+            let direct = p.join("out/libcrucible_glm5next_host.so");
+            if direct.is_file() {
+                found.push(direct);
+            }
+            if let Ok(sub) = fs::read_dir(&p) {
+                for s in sub.flatten() {
+                    let nested = s.path().join("out/libcrucible_glm5next_host.so");
+                    if nested.is_file() {
+                        found.push(nested);
+                    }
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+        .unwrap_or_else(|| panic!("libcrucible_glm5next_host.so not found under {}", build_dir.display()))
+}
+
+#[test]
+fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
+    let so_path = find_glm5next_host_so();
+    assert!(so_path.is_file(), "missing built host plugin at {}", so_path.display());
+
+    let ckpt = scratch("live");
+    write_glm53_ckpt(&ckpt, 0);
+    let argv = vec![
+        "crucible".to_string(),
+        "serve".to_string(),
+        ckpt.to_string_lossy().into_owned(),
+        "--ctx".to_string(),
+        "262144".to_string(),
+        "--streams".to_string(),
+        "2".to_string(),
+    ];
+    let observer = Arc::new(Shared::new(
+        EngineConfig::default(),
+        Arc::new(SystemClock),
+        Arc::new(CaptureSink::default()),
+    ));
+    let link = PluginServeLineLink::start(&so_path, Some("glm5next"), &argv, observer).unwrap();
+
+    let ready = link.recv(5.0).expect("expected ready event");
+    assert_eq!(ready.get("event").and_then(|v| v.as_str()), Some("ready"));
+    assert_eq!(ready.get("family").and_then(|v| v.as_str()), Some("glm5next"));
+    assert!(matches!(ready.get("has_vision"), Some(Value::Bool(true))));
+
+    link.send(r#"{"op":"ping"}"#).unwrap();
+    let pong = link.recv(5.0).expect("expected ping batch_end");
+    assert_eq!(pong.get("op").and_then(|v| v.as_str()), Some("ping"));
+
+    link.send(r#"{"op":"shutdown"}"#).unwrap();
+    let shut = link.recv(5.0).expect("expected shutdown batch_end");
+    assert_eq!(shut.get("op").and_then(|v| v.as_str()), Some("shutdown"));
+
+    let _ = fs::remove_dir_all(&ckpt);
+}

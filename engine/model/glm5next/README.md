@@ -1,0 +1,18 @@
+# engine/model/glm5next: charter
+
+Geometry, configuration parser, 128 GB UMA arena and slot-memory planner, and pure-host CPU reference math for the `glm5_next` multimodal family (`Glm5NextForConditionalGeneration`, targeting GLM-5.3-Flash EXL3 `sc_2.60bpw`).
+
+## Files
+
+- `geometry.h` (leaf; standard library only): compile-time `kGlm5NextFlash`, `kGlm5NextVision`, `kGlm5NextTiny`, and `kGlm5NextVisionTiny` descriptors, 3:1 hybrid layer schedule, and dimension validation.
+- `config.h`: pre-HIP checkpoint family detector (`IsGlm5NextCheckpoint`) and fail-closed `config.json` parser (`ParseGlm5NextConfigJson`, `LoadGlm5NextConfig`) covering `text_config`, `vision_config`, `linear_attn_config`, and `quantization_config`.
+- `arena_plan.h`: pure-host checked byte planner (`PlanGlm5NextSlotBytes`, `PlanGlm5NextMemoryBytes`, `PlanGlm5NextWeightArenas`) for 128 GB UMA tight-headroom sizing (`101.3 GiB` weights, 34-layer KDA state, 11-layer FP8 E4M3 MLA latent KV cache, `kpool=4` compressed DSA indexer, and 1-layer MTP).
+- `cpu_ref.h`: exact host FP32 reference implementations for 4-stream mHC Sinkhorn normalization, KDA step-by-step and chunkwise linear attention, NoPE MLA decompressed prefill and absorbed decode, FP8 E4M3FN latent KV quantize/dequantize, DSA pooled Lightning Indexer with interleaved RoPE, `sigmoid` + `noaux_tc` MoE with clamped SwiGLU and ungated shared expert, dense MLP, and 1-layer MTP block.
+- `vision_ref.h`: exact host FP32 reference implementation for `glm5_next_vision` (3D patch embed, 24-layer ViT with 2D RoPE and biased QKV/MLP, `2x2` spatial downsample/merge, and clamped-SwiGLU projector to text hidden width).
+
+## Invariants
+
+- Every header in `engine/model/glm5next/` stays pure host C++20 with zero HIP dependency in Phase 1A.
+- `geometry.h` is a leaf and includes only C++ standard library headers.
+- Includes stay within `model/glm5next/` and lower ranks (`gfx1151/`, `exl3/`).
+- No cross-family includes into `model/flashnext/` or `model/inkling2/`, and zero edits to `engine/engine.hip`.
