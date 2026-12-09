@@ -91,6 +91,25 @@ static void TestMhcSinkhornAndMixing() {
   CHECK(max_err_hi < max_err_20);
   CHECK(max_err_hi < 1e-5f);
 
+  // Review H4 regression: extreme inter-row offset ([800, 0, 0, 0] vs [0, 0, 0, 0]) must NOT underflow
+  // the non-extreme rows to 0.0 via global max subtraction; per-row max shift keeps every entry finite & positive!
+  const std::vector<float> huge_row = {
+      800.0f, 800.0f, 800.0f, 800.0f,
+      0.0f,   0.0f,   0.0f,   0.0f,
+      -500.0f,-500.0f,-500.0f,-500.0f,
+      100.0f, 100.0f, 100.0f, 100.0f,
+  };
+  std::vector<float> p_huge(m * m);
+  SinkhornKnopp(huge_row.data(), m, 20, eps, p_huge.data());
+  for (int r = 0; r < m; ++r) {
+    float rs = 0.0f;
+    for (int c = 0; c < m; ++c) {
+      CHECK(std::isfinite(p_huge[size_t(r * m + c)]) && p_huge[size_t(r * m + c)] > 0.2f);
+      rs += p_huge[size_t(r * m + c)];
+    }
+    CHECK(std::fabs(rs - 1.0f) < 1e-5f);
+  }
+
   // Dynamic mHC invariant: if all 4 streams are identical x and sublayer output is 0,
   // doubly-stochastic H_res preserves every stream to x!
   const int d = 16;
@@ -289,6 +308,19 @@ static void TestMlaAbsorbedEqualsDecompressedAndDsaIndexer() {
   CHECK(std::is_sorted(selected.begin(), selected.end()));
   CHECK(selected.back() == 28);
 
+  // Review M8 regression: non-multiple-of-kpool index_topk (e.g. 6 with kpool=4) caps tokens at index_topk
+  // while still unconditionally preserving the causal tail token!
+  const auto selected_non_mult = DsaIndexerSelectTopK(q_idx.data(), w_proj.data(), k_pool.data(), idx_heads, idx_dim,
+                                                      /*query_pos=*/27, kpool, /*index_topk=*/6,
+                                                      /*always_select_tail=*/true);
+  CHECK(selected_non_mult.size() == 6);
+  CHECK(std::is_sorted(selected_non_mult.begin(), selected_non_mult.end()));
+  CHECK(selected_non_mult.back() == 27);
+  // All 4 tail-block tokens (24, 25, 26, 27) must be preserved.
+  for (int tail_t = 24; tail_t <= 27; ++tail_t) {
+    CHECK(std::find(selected_non_mult.begin(), selected_non_mult.end(), tail_t) != selected_non_mult.end());
+  }
+
   // Sparse DSA-selected MLA absorbed == decompressed parity!
   MlaDecompressedAttention(q.data(), c_kv.data(), w_uk.data(), w_uv.data(), n_heads, qk_dim, v_dim, kv_rank, selected,
                            out_decomp.data());
@@ -319,6 +351,18 @@ static void TestMoeRoutingClampedSwiGluSharedAndMtp() {
   CHECK(std::fabs(route.expert_weights[0] - exp_w0) < 1e-6f);
   CHECK(std::fabs(route.expert_weights[1] - exp_w1) < 1e-6f);
   CHECK(std::fabs((route.expert_weights[0] + route.expert_weights[1]) - 2.5f) < 1e-5f);
+
+  // Review H3 regression: top_k > (n_experts / n_group) * topk_group must throw std::invalid_argument (never OOB!).
+  {
+    bool threw = false;
+    try {
+      (void)RouteMoeSigmoidNoAuxTc(logits.data(), bias.data(), 8, /*top_k=*/5, /*n_group=*/4,
+                                   /*topk_group=*/2, /*norm_topk_prob=*/true, 2.5f);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
 
   // 3. Full SparseMoeForward: verify ungated shared expert adds with weight 1.0.
   const int H = 16, I = 12, E = 8, K = 2;

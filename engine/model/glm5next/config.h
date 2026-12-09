@@ -255,6 +255,8 @@ struct TextParseScratch {
   bool has_layer_types = false;
   std::vector<std::string> raw_mlp_types;
   bool has_mlp_types = false;
+  std::vector<std::string> raw_indexer_types;
+  bool has_indexer_types = false;
   std::vector<int> kda_layers;
   bool has_kda_layers = false;
   std::vector<int> full_layers;
@@ -368,7 +370,13 @@ inline void ParseTextFields(st::Scanner& s, Glm5NextConfig& cfg, TextParseScratc
     } else if (key == "mlp_layer_types") {
       sc.has_mlp_types = true;
       sc.raw_mlp_types = ReadStringArray(s);
-    } else if (key == "linear_attn_config" && s.Peek('{')) {
+    } else if (key == "indexer_types") {
+      sc.has_indexer_types = true;
+      sc.raw_indexer_types = ReadStringArray(s);
+    } else if (key == "linear_attn_config") {
+      if (!s.Peek('{')) {
+        throw std::runtime_error("glm5_next config: linear_attn_config must be a JSON object");
+      }
       ParseLinearAttnConfig(s, g, sc.kda_layers, sc.has_kda_layers, sc.full_layers, sc.has_full_layers);
     } else {
       s.Skip();
@@ -523,6 +531,18 @@ inline Glm5NextConfig ParseGlm5NextConfigJson(std::string_view json_text, std::s
     }
     if (sc.has_full_layers && int(full_set.size()) != cfg.NumMlaLayers()) {
       throw std::runtime_error("glm5_next config: full_attn_layers count disagrees with layer_types");
+    }
+  }
+
+  // Validate indexer_types when present (GLM-5.3-Flash uses "full" for every layer).
+  if (sc.has_indexer_types) {
+    if (int(sc.raw_indexer_types.size()) != cfg.geom.num_hidden_layers) {
+      throw std::runtime_error("glm5_next config: indexer_types length must equal num_hidden_layers");
+    }
+    for (const std::string& it : sc.raw_indexer_types) {
+      if (it != "full") {
+        throw std::runtime_error("glm5_next config: unsupported indexer_types entry \"" + it + "\"");
+      }
     }
   }
 

@@ -73,7 +73,7 @@ struct Glm5NextSlotStorageOptions {
 
 struct Glm5NextSlotMemoryBreakdown {
   size_t kda_recurrent_bytes = 0;  // num_kda * kda_heads * d * d * kda_state_elem_bytes
-  size_t kda_conv_bytes = 0;       // num_kda * 3 * (kda_heads * d) * (conv_k - 1) * sizeof(float)
+  size_t kda_conv_bytes = 0;       // num_kda * 3 * (kda_heads * d) * conv_k * sizeof(float)
   size_t mla_latent_kv_bytes = 0;  // num_mla * ctx * (kv_lora_rank * mla_kv_elem_bytes + fp8_scale_bytes)
   size_t dsa_indexer_bytes = 0;    // num_mla * (ceil(ctx/kpool) * idx_dim * indexer_elem + kpool * idx_dim * 4)
   size_t mtp_state_bytes = 0;      // 1-layer NextN state (shares DSA indexer when index_share_for_mtp_iteration)
@@ -90,6 +90,10 @@ inline Glm5NextSlotMemoryBreakdown PlanGlm5NextSlotBytes(const Glm5NextConfig& c
                                                          const Glm5NextSlotStorageOptions& opts = {}) {
   const auto& g = cfg.geom;
   if (!g.IsValid()) throw std::invalid_argument("glm5next: invalid geometry");
+  if (cfg.layer_types.size() != size_t(g.num_hidden_layers) ||
+      cfg.mlp_layer_types.size() != size_t(g.num_hidden_layers)) {
+    throw std::invalid_argument("glm5next: layer_types and mlp_layer_types must match num_hidden_layers");
+  }
   if (ctx <= 0 || ctx > g.max_position_embeddings) {
     throw std::invalid_argument("glm5next: context must be in [1, max_position_embeddings]");
   }
@@ -185,7 +189,8 @@ inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, siz
   const size_t mhc_ws = CheckedMul4(r, size_t(g.hc_mult), size_t(g.hidden_size), sizeof(float));
   const size_t attn_w = size_t(std::max(g.MlaQWidth(), g.KdaProjWidth()));
   const size_t attn_ws = CheckedMul4(r, attn_w, 3u, sizeof(float));
-  const size_t moe_w = size_t(std::max(g.intermediate_size, g.num_experts_per_tok * g.moe_intermediate_size * 2));
+  const size_t moe_w = std::max(size_t(g.intermediate_size),
+                                CheckedMul3(size_t(g.num_experts_per_tok), size_t(g.moe_intermediate_size), 2u));
   const size_t ffn_ws = CheckedMul3(r, moe_w, sizeof(float));
   const size_t logits_ws = CheckedMulBytes(size_t(g.vocab_size), sizeof(float));
   plan.workspace_bytes = Align256(CheckedAddBytes(CheckedAddBytes(mhc_ws, attn_ws), CheckedAddBytes(ffn_ws, logits_ws)));
@@ -244,65 +249,76 @@ inline Glm5NextWeightArenaPlan PlanGlm5NextWeightArenas(const Glm5NextConfig& cf
                                                         int head_k = 6) {
   const auto& g = cfg.geom;
   if (!g.IsValid()) throw std::invalid_argument("glm5next: invalid geometry");
+  if (cfg.layer_types.size() != size_t(g.num_hidden_layers) ||
+      cfg.mlp_layer_types.size() != size_t(g.num_hidden_layers)) {
+    throw std::invalid_argument("glm5next: layer_types and mlp_layer_types must match num_hidden_layers");
+  }
   Glm5NextWeightArenaPlan plan;
   plan.arena0_ffn_layers.resize(size_t(g.num_hidden_layers), 0);
 
-  auto lin_bytes = [&](int in_d, int out_d, int k) -> size_t {
-    if ((in_d % 128) == 0 && (out_d % 128) == 0 && crucible::LoadableDecodeK(k)) {
-      return Exl3MatrixBytes(in_d, out_d, k);
+  auto lin_bytes = [&](size_t in_d, size_t out_d, int k) -> size_t {
+    constexpr size_t kMaxInt = size_t(std::numeric_limits<int>::max());
+    if (in_d > 0 && out_d > 0 && in_d <= kMaxInt && out_d <= kMaxInt &&
+        (in_d % 128u) == 0 && (out_d % 128u) == 0 && crucible::LoadableDecodeK(k)) {
+      return Exl3MatrixBytes(int(in_d), int(out_d), k);
     }
-    return Align256(CheckedMul3(size_t(in_d), size_t(out_d), sizeof(uint16_t)));
+    return Align256(CheckedMul3(in_d, out_d, sizeof(uint16_t)));
   };
 
   for (int l = 0; l < g.num_hidden_layers; ++l) {
     if (cfg.mlp_layer_types[size_t(l)] == MlpKind::kDense) {
-      const size_t gu = CheckedMulBytes(2u, lin_bytes(g.hidden_size, g.intermediate_size, attn_k));
-      const size_t dn = lin_bytes(g.intermediate_size, g.hidden_size, attn_k);
+      const size_t gu = CheckedMulBytes(2u, lin_bytes(size_t(g.hidden_size), size_t(g.intermediate_size), attn_k));
+      const size_t dn = lin_bytes(size_t(g.intermediate_size), size_t(g.hidden_size), attn_k);
       plan.arena0_ffn_layers[size_t(l)] = CheckedAddBytes(gu, dn);
     } else {
       const size_t one_exp = CheckedAddBytes(
-          CheckedMulBytes(2u, lin_bytes(g.hidden_size, g.moe_intermediate_size, moe_k)),
-          lin_bytes(g.moe_intermediate_size, g.hidden_size, moe_k));
+          CheckedMulBytes(2u, lin_bytes(size_t(g.hidden_size), size_t(g.moe_intermediate_size), moe_k)),
+          lin_bytes(size_t(g.moe_intermediate_size), size_t(g.hidden_size), moe_k));
       const size_t routed = CheckedMulBytes(size_t(g.n_routed_experts), one_exp);
       const size_t shared = CheckedMulBytes(
           size_t(g.n_shared_experts),
-          CheckedAddBytes(CheckedMulBytes(2u, lin_bytes(g.hidden_size, g.moe_intermediate_size, attn_k)),
-                          lin_bytes(g.moe_intermediate_size, g.hidden_size, attn_k)));
+          CheckedAddBytes(CheckedMulBytes(2u, lin_bytes(size_t(g.hidden_size), size_t(g.moe_intermediate_size), attn_k)),
+                          lin_bytes(size_t(g.moe_intermediate_size), size_t(g.hidden_size), attn_k)));
       const size_t gate = Align256(CheckedMul3(size_t(g.n_routed_experts), size_t(g.hidden_size), sizeof(float)));
       plan.arena0_ffn_layers[size_t(l)] = CheckedAddBytes(CheckedAddBytes(routed, shared), gate);
     }
 
     if (cfg.layer_types[size_t(l)] == LayerKind::kLinearKda) {
-      const int kw = g.KdaProjWidth();
-      size_t layer_attn = CheckedMulBytes(3u, lin_bytes(g.hidden_size, kw, attn_k));  // Q, K, V
-      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(kw, g.hidden_size, attn_k));  // O
+      const size_t kw = size_t(g.KdaProjWidth());
+      size_t layer_attn = CheckedMulBytes(3u, lin_bytes(size_t(g.hidden_size), kw, attn_k));  // Q, K, V
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(kw, size_t(g.hidden_size), attn_k));  // O
       plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head, layer_attn);
     } else {
-      size_t layer_attn = lin_bytes(g.hidden_size, g.q_lora_rank, attn_k);
-      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.q_lora_rank, g.MlaQWidth(), attn_k));
-      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.hidden_size, g.kv_lora_rank, attn_k));
-      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.kv_lora_rank, g.MlaQWidth() + g.MlaVWidth(), attn_k));
-      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(g.MlaVWidth(), g.hidden_size, attn_k));
+      const size_t mla_kv_out = CheckedAddBytes(size_t(g.MlaQWidth()), size_t(g.MlaVWidth()));
+      size_t layer_attn = lin_bytes(size_t(g.hidden_size), size_t(g.q_lora_rank), attn_k);
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(size_t(g.q_lora_rank), size_t(g.MlaQWidth()), attn_k));
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(size_t(g.hidden_size), size_t(g.kv_lora_rank), attn_k));
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(size_t(g.kv_lora_rank), mla_kv_out, attn_k));
+      layer_attn = CheckedAddBytes(layer_attn, lin_bytes(size_t(g.MlaVWidth()), size_t(g.hidden_size), attn_k));
       plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head, layer_attn);
     }
   }
-  plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head, lin_bytes(g.hidden_size, g.vocab_size, head_k));
+  plan.arena1_attn_head = CheckedAddBytes(plan.arena1_attn_head,
+                                          lin_bytes(size_t(g.hidden_size), size_t(g.vocab_size), head_k));
 
   // Arena 2: embeddings (BF16) + mHC/norms + vision tower + MTP block.
   size_t a2 = Align256(CheckedMul3(size_t(g.vocab_size), size_t(g.hidden_size), sizeof(uint16_t)));
-  const size_t mhc_per_layer =
-      Align256(CheckedMul4(2u, size_t(g.hc_mult * g.hidden_size), size_t(g.hc_mult * g.hc_mult + 2 * g.hc_mult),
-                           sizeof(float)));
+  const size_t mhc_in = CheckedMulBytes(size_t(g.hc_mult), size_t(g.hidden_size));
+  const size_t mhc_out = CheckedAddBytes(CheckedMulBytes(size_t(g.hc_mult), size_t(g.hc_mult)),
+                                         CheckedMulBytes(2u, size_t(g.hc_mult)));
+  const size_t mhc_per_layer = Align256(CheckedMul4(2u, mhc_in, mhc_out, sizeof(float)));
   a2 = CheckedAddBytes(a2, CheckedMulBytes(size_t(g.num_hidden_layers), mhc_per_layer));
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
+    const size_t v_qkv_out = CheckedMulBytes(3u, size_t(v.hidden_size));
     const size_t v_block = CheckedAddBytes(
-        CheckedAddBytes(lin_bytes(v.hidden_size, 3 * v.hidden_size, 6), lin_bytes(v.hidden_size, v.hidden_size, 6)),
-        CheckedAddBytes(CheckedMulBytes(2u, lin_bytes(v.hidden_size, v.intermediate_size, 6)),
-                        lin_bytes(v.intermediate_size, v.hidden_size, 6)));
+        CheckedAddBytes(lin_bytes(size_t(v.hidden_size), v_qkv_out, 6),
+                        lin_bytes(size_t(v.hidden_size), size_t(v.hidden_size), 6)),
+        CheckedAddBytes(CheckedMulBytes(2u, lin_bytes(size_t(v.hidden_size), size_t(v.intermediate_size), 6)),
+                        lin_bytes(size_t(v.intermediate_size), size_t(v.hidden_size), 6)));
     const size_t v_proj = CheckedAddBytes(
-        CheckedMulBytes(2u, lin_bytes(v.out_hidden_size, v.projection_intermediate_size, 6)),
-        lin_bytes(v.projection_intermediate_size, v.out_hidden_size, 6));
+        CheckedMulBytes(2u, lin_bytes(size_t(v.out_hidden_size), size_t(v.projection_intermediate_size), 6)),
+        lin_bytes(size_t(v.projection_intermediate_size), size_t(v.out_hidden_size), 6));
     a2 = CheckedAddBytes(a2, CheckedAddBytes(CheckedMulBytes(size_t(v.depth), v_block), v_proj));
   }
   plan.arena2_embed_vision_mtp = a2;

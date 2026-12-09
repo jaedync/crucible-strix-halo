@@ -197,14 +197,14 @@ int main(int argc, char** argv) {
     CHECK(p.engine_free(eng) == CRUCIBLE_OK);
   }
 
-  // Batch-v1 serve handshake: ready -> ping -> shutdown -> stop.
+  // Batch-v1 serve handshake: ready -> ping -> shutdown -> stop (including --vision and --session-replay flags).
   {
-    const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "32"};
+    const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "32", "--vision", "--session-replay", "0"};
     crucible_serve_cfg_t scfg{};
     scfg.struct_size = sizeof(scfg);
     scfg.checkpoint = tiny_s.c_str();
     scfg.args = args;
-    scfg.n_args = 6;
+    scfg.n_args = 9;
     std::vector<std::string> lines;
     crucible_serve_t* srv = nullptr;
     int32_t exit_code = -1;
@@ -213,6 +213,10 @@ int main(int argc, char** argv) {
     if (!lines.empty()) {
       CHECK(lines[0].find("\"family\":\"glm5next\"") != std::string::npos);
       CHECK(lines[0].find("\"has_vision\":true") != std::string::npos);
+      CHECK(lines[0].find("\"eos\":1") != std::string::npos);
+      CHECK(lines[0].find("\"layers\":4") != std::string::npos);
+      CHECK(lines[0].find("\"cache_tail\":false") != std::string::npos);
+      CHECK(lines[0].find("\"model\":{\"arch\":\"glm5_next\"") != std::string::npos);
       CHECK(lines[0].find("\"slot_contexts\":[64,64]") != std::string::npos);
       CHECK(lines[0].find("\"ping\":true") != std::string::npos);
     }

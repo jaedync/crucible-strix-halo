@@ -280,14 +280,14 @@ pub fn prepare_serve_with(
                             cfg.max_position_embeddings
                         ));
                     }
-                    if eff_short_streams < 0 || eff_short_streams > eff_streams {
+                    if eff_short_streams < 0 || (eff_short_streams > 0 && eff_short_streams >= eff_streams) {
                         return Err(format!(
-                            "GLM-5.3-Flash --short-streams {eff_short_streams} out of range for --streams {eff_streams}"
+                            "GLM-5.3-Flash --short-streams {eff_short_streams} must be in 0..{eff_streams}"
                         ));
                     }
-                    if eff_short_streams > 0 && (eff_short_ctx <= 0 || eff_short_ctx > eff_ctx) {
+                    if eff_short_streams > 0 && (eff_short_ctx <= 0 || eff_short_ctx >= eff_ctx) {
                         return Err(format!(
-                            "GLM-5.3-Flash --short-ctx {eff_short_ctx} must be in 1..={eff_ctx} when --short-streams > 0"
+                            "GLM-5.3-Flash --short-ctx {eff_short_ctx} must be in 1..{eff_ctx} when --short-streams > 0"
                         ));
                     }
                     if fp.weights_bytes > 0 {

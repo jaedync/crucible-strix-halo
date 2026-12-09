@@ -14,6 +14,7 @@ use crucible_server::cli::plugin_link::{self, PluginServeLineLink};
 use crucible_server::cli::uma_fit::{self, CheckpointFootprint, HostMemory, MemoryClass};
 use crucible_server::cli::zero_config;
 use crucible_server::sched::backend::{family_stop_ids, EngineConfig, Shared};
+use crucible_server::sched::batch_backend::ReadyCheck;
 use crucible_server::sched::clock::SystemClock;
 use crucible_server::sched::lines::CaptureSink;
 use crucible_server::sched::link::EngineLink;
@@ -143,14 +144,29 @@ fn formats_detects_and_validates_glm5next_config() {
     assert_eq!(cfg.max_position_embeddings, GLM5NEXT_MAX_POSITION_EMBEDDINGS);
     assert!(cfg.vision.is_some());
 
-    // Fail-closed rejections.
+    // Fail-closed rejections (including review H2 + M5 parity gaps vs C++ config.h).
     for bad in [
         r#"{"model_type":"glm5_next","text_config":{"max_position_embeddings":2000000}}"#,
         r#"{"model_type":"glm5_next","text_config":{"mla_use_nope":true,"qk_rope_head_dim":64,"qk_head_dim":320}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"mla_use_nope":false,"qk_nope_head_dim":192,"qk_rope_head_dim":64,"qk_head_dim":256}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"mhc":false,"hc_mult":4}}"#,
         r#"{"model_type":"glm5_next","text_config":{"scoring_func":"softmax"}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"scoring_func":123}}"#,
         r#"{"model_type":"glm5_next","text_config":{"topk_method":"greedy"}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"topk_method":false}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"hidden_act":"gelu"}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"hidden_act":42}}"#,
         r#"{"model_type":"glm5_next","text_config":{"layer_types":["linear_attention"]}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"indexer_types":["full"]}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"num_hidden_layers":2,"first_k_dense_replace":1,"layer_types":["linear_attention","deepseek_sparse_attention"],"indexer_types":["full","sliding"]}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"num_hidden_layers":2,"first_k_dense_replace":1,"layer_types":["linear_attention","deepseek_sparse_attention"],"mlp_layer_types":["sparse","dense"]}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"num_hidden_layers":2,"first_k_dense_replace":1,"layer_types":["linear_attention","deepseek_sparse_attention"],"linear_attn_config":{"kda_layers":[1],"full_attn_layers":[0]}}}"#,
+        r#"{"model_type":"glm5_next","text_config":{"index_topk":2050,"index_kpool":4}}"#,
         r#"{"model_type":"glm5_next","vision_config":{"out_hidden_size":2048}}"#,
+        r#"{"model_type":"glm5_next","vision_config":{"model_type":123}}"#,
+        r#"{"model_type":"glm5_next","vision_config":{"hidden_size":192,"num_heads":32,"out_hidden_size":4096}}"#,
+        r#"{"model_type":"glm5_next","quantization_config":{"quant_method":"awq"}}"#,
+        r#"{"model_type":"glm5_next","quantization_config":{"quant_method":"exl3","codebook":"bad"}}"#,
         r#"{"model_type":"qwen4_moe"}"#,
     ] {
         let d = scratch("bad");
@@ -250,6 +266,42 @@ fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
         .collect();
     let err = zero_config::prepare_serve_with(&argv_oom, None, &host_128, &hf, &mtp).unwrap_err();
     assert!(err.contains("GLM-5.3-Flash UMA memory fit refused"), "unexpected error: {err}");
+
+    // Review L8 regression: --short-streams == --streams and --short-ctx == --ctx must fail closed (strict <).
+    let argv_eq_streams: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "2",
+        "--ctx",
+        "262144",
+        "--short-streams",
+        "2",
+        "--short-ctx",
+        "65536",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert!(zero_config::prepare_serve_with(&argv_eq_streams, None, &host_128, &hf, &mtp).is_err());
+
+    let argv_eq_ctx: Vec<String> = [
+        "crucible-server",
+        &ckpt_s,
+        "--streams",
+        "2",
+        "--ctx",
+        "262144",
+        "--short-streams",
+        "1",
+        "--short-ctx",
+        "262144",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert!(zero_config::prepare_serve_with(&argv_eq_ctx, None, &host_128, &hf, &mtp).is_err());
+
     let _ = fs::remove_dir_all(&ckpt);
 }
 
@@ -312,6 +364,11 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         "262144".to_string(),
         "--streams".to_string(),
         "2".to_string(),
+        "--prefill".to_string(),
+        "512".to_string(),
+        "--vision".to_string(),
+        "--session-replay".to_string(),
+        "0".to_string(),
     ];
     let observer = Arc::new(Shared::new(
         EngineConfig::default(),
@@ -324,6 +381,27 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     assert_eq!(ready.get("event").and_then(|v| v.as_str()), Some("ready"));
     assert_eq!(ready.get("family").and_then(|v| v.as_str()), Some("glm5next"));
     assert!(matches!(ready.get("has_vision"), Some(Value::Bool(true))));
+
+    // Review M6 regression: verify the live "ready" event emitted by Glm5NextHostServe passes ReadyCheck::validate!
+    let mut cfg = EngineConfig { context: 262_144, stop_ids: vec![154_820, 154_827, 154_829], ..EngineConfig::default() };
+    let mut check = ReadyCheck {
+        streams: 2,
+        requested_prefill: Some(512),
+        expected_contexts: vec![262_144, 262_144],
+        free_contexts: vec![],
+        requested_state_dir: None,
+        state_disk: false,
+        stage_job: false,
+        prefill_rows: None,
+        requested_layout: (2, 262_144, 0),
+        short_streams: 0,
+        short_ctx: 0,
+        memory_fit: None,
+    };
+    check.validate(&mut cfg, &ready).expect("ReadyCheck::validate must accept live glm5next ready event");
+    assert_eq!(check.prefill_rows, Some(512));
+    assert!(cfg.ping_op);
+    assert_eq!(cfg.engine_line_bytes, Some(16_777_216));
 
     link.send(r#"{"op":"ping"}"#).unwrap();
     let pong = link.recv(5.0).expect("expected ping batch_end");

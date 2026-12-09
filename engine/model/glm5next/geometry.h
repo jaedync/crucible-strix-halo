@@ -52,7 +52,7 @@ struct Glm5NextVisionGeometry {
     if (hidden_size <= 0 || intermediate_size <= 0 || num_heads <= 0) return false;
     if ((hidden_size % num_heads) != 0) return false;
     const int hd = HeadDim();
-    if (hd <= 0 || (hd % 2) != 0) return false;
+    if (hd <= 0 || (hd % 4) != 0) return false;
     if (image_size <= 0 || in_channels <= 0 || patch_size <= 0 || temporal_patch_size <= 0) return false;
     if ((image_size % patch_size) != 0) return false;
     if (spatial_merge_size <= 0 || (GridPatchesPerSide() % spatial_merge_size) != 0) return false;
@@ -212,12 +212,12 @@ struct Glm5NextGeometry {
     if (q_lora_rank <= 0 || kv_lora_rank <= 0) return false;
     if (qk_head_dim <= 0 || qk_nope_head_dim <= 0 || qk_rope_head_dim < 0 || v_head_dim <= 0) return false;
     if (qk_nope_head_dim + qk_rope_head_dim != qk_head_dim) return false;
-    if (mla_use_nope && qk_rope_head_dim != 0) return false;
+    if (!mla_use_nope || qk_rope_head_dim != 0) return false;
     if (int64_t(num_attention_heads) * int64_t(qk_head_dim) > kMaxInt) return false;
     if (int64_t(num_attention_heads) * int64_t(v_head_dim) > kMaxInt) return false;
 
     if (index_n_heads <= 0 || index_head_dim <= 0 || (index_head_dim % 2) != 0) return false;
-    if (index_kpool <= 0 || index_kpool > 64 || index_topk <= 0) return false;
+    if (index_kpool <= 0 || index_kpool > 64 || index_topk <= 0 || (index_topk % index_kpool) != 0) return false;
     if (!IsFinite(indexer_rope_theta) || !(indexer_rope_theta > 0.0f)) return false;
     if (int64_t(index_n_heads) * int64_t(index_head_dim) > kMaxInt) return false;
 

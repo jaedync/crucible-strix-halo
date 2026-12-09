@@ -187,13 +187,17 @@ inline void DequantizeLatentKvFp8(const uint8_t* codes, float scale, int rank, f
 // ---------------------------------------------------------------------------
 
 // Projects an unconstrained [m, m] matrix onto the Birkhoff polytope (doubly stochastic) via Sinkhorn-Knopp.
+// Subtracts each row's maximum in double before exponentiation (exact row-shift invariance: avoids underflow
+// across rows when one row has extreme logits and another row is near zero).
 inline void SinkhornKnopp(const float* logits_mxm, int m, int iters, float eps, float* out_mxm) {
   if (m <= 0 || iters <= 0) throw std::invalid_argument("glm5next: invalid Sinkhorn dimensions");
-  float max_v = logits_mxm[0];
-  for (int i = 1; i < m * m; ++i) max_v = std::max(max_v, logits_mxm[i]);
   std::vector<double> p(size_t(m * m));
-  for (int i = 0; i < m * m; ++i) {
-    p[size_t(i)] = std::exp(double(logits_mxm[i] - max_v));
+  for (int r = 0; r < m; ++r) {
+    double row_max = double(logits_mxm[r * m]);
+    for (int c = 1; c < m; ++c) row_max = std::max(row_max, double(logits_mxm[r * m + c]));
+    for (int c = 0; c < m; ++c) {
+      p[size_t(r * m + c)] = std::exp(double(logits_mxm[r * m + c]) - row_max);
+    }
   }
   for (int it = 0; it < iters; ++it) {
     // Row normalization
@@ -655,31 +659,33 @@ inline std::vector<int> DsaIndexerSelectTopK(const float* q_idx_hxd, const float
     scored.push_back({b, s});
   }
 
-  std::vector<int> chosen_blocks;
-  chosen_blocks.reserve(size_t(k_blocks));
+  std::vector<int> tokens;
+  tokens.reserve(size_t(index_topk));
+  auto append_block = [&](int b) {
+    const int t0 = b * kpool;
+    const int t1 = std::min(seq_len, t0 + kpool);
+    for (int t = t0; t < t1 && int(tokens.size()) < index_topk; ++t) {
+      tokens.push_back(t);
+    }
+  };
   if (always_select_tail) {
-    chosen_blocks.push_back(tail_block);
+    // Always preserve the causal tail block first so non-multiple-of-kpool budgets never drop tail tokens.
+    append_block(tail_block);
     scored.erase(scored.begin() + tail_block);
   }
-  const int remain = std::max(0, k_blocks - int(chosen_blocks.size()));
-  if (remain > 0 && !scored.empty()) {
-    const int take = std::min(remain, int(scored.size()));
+  const int remain_blocks = std::max(0, k_blocks - (always_select_tail ? 1 : 0));
+  if (remain_blocks > 0 && !scored.empty() && int(tokens.size()) < index_topk) {
+    const int take = std::min(remain_blocks, int(scored.size()));
     std::partial_sort(scored.begin(), scored.begin() + take, scored.end(),
                       [](const BlockScore& a, const BlockScore& b) {
                         if (a.score != b.score) return a.score > b.score;
                         return a.block < b.block;
                       });
-    for (int i = 0; i < take; ++i) chosen_blocks.push_back(scored[size_t(i)].block);
+    for (int i = 0; i < take && int(tokens.size()) < index_topk; ++i) {
+      append_block(scored[size_t(i)].block);
+    }
   }
-  std::sort(chosen_blocks.begin(), chosen_blocks.end());
-
-  std::vector<int> tokens;
-  tokens.reserve(size_t(k_blocks * kpool));
-  for (int b : chosen_blocks) {
-    const int t0 = b * kpool;
-    const int t1 = std::min(seq_len, t0 + kpool);
-    for (int t = t0; t < t1; ++t) tokens.push_back(t);
-  }
+  std::sort(tokens.begin(), tokens.end());
   return tokens;
 }
 
@@ -701,7 +707,7 @@ inline MoeRouteResult RouteMoeSigmoidNoAuxTc(const float* logits, const float* c
                                              int top_k, int n_group, int topk_group, bool norm_topk_prob,
                                              float routed_scaling_factor) {
   if (n_experts <= 0 || top_k <= 0 || top_k > n_experts || n_group <= 0 || topk_group <= 0 ||
-      topk_group > n_group || (n_experts % n_group) != 0) {
+      topk_group > n_group || (n_experts % n_group) != 0 || top_k > (n_experts / n_group) * topk_group) {
     throw std::invalid_argument("glm5next: invalid MoE router dimensions");
   }
   std::vector<double> raw(static_cast<size_t>(n_experts));

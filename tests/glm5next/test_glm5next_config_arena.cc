@@ -56,6 +56,13 @@ static std::string MakeRealGlm53FlashConfigJson() {
       "index_topk": 2048,
       "index_share_for_mtp_iteration": true,
       "indexer_rope_interleave": true,
+      "indexer_types": [
+        "full","full","full","full","full","full","full","full","full",
+        "full","full","full","full","full","full","full","full","full",
+        "full","full","full","full","full","full","full","full","full",
+        "full","full","full","full","full","full","full","full","full",
+        "full","full","full","full","full","full","full","full","full"
+      ],
       "intermediate_size": 12288,
       "kv_lora_rank": 512,
       "layer_types": [
@@ -216,6 +223,82 @@ int main() {
   CHECK(ExpectParseFails(R"({"model_type":"glm5_next","quantization_config":{"quant_method":"exl3","codebook":"unknown"}})"));
   CHECK(ExpectParseFails(R"({"model_type":"glm5_next","quantization_config":{"quant_method":"awq"}})"));
   CHECK(ExpectParseFails("{not json"));
+
+  // Review H2 + M5 regressions: indexer_types, non-object linear_attn_config, mla_use_nope=false / RoPE MLA,
+  // vision head_dim not divisible by 4, and index_topk % index_kpool != 0 all fail closed.
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"indexer_types":["full"]}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"num_hidden_layers":2,"first_k_dense_replace":1,"layer_types":["linear_attention","deepseek_sparse_attention"],"indexer_types":["full","sliding"]}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"indexer_types":"full"}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"linear_attn_config":123}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"linear_attn_config":null}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"mla_use_nope":false,"qk_nope_head_dim":192,"qk_rope_head_dim":64,"qk_head_dim":256}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"mla_use_nope":false,"qk_nope_head_dim":256,"qk_rope_head_dim":0,"qk_head_dim":256}})"));
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","text_config":{"index_topk":2050,"index_kpool":4}})"));
+  {
+    Glm5NextVisionGeometry bad_v = kGlm5NextVision;
+    bad_v.hidden_size = 32 * 6;  // num_heads=32 -> head_dim=6 (even, NOT multiple of 4)
+    bad_v.num_heads = 32;
+    CHECK(!bad_v.IsValid());
+  }
+  CHECK(ExpectParseFails(R"({"model_type":"glm5_next","vision_config":{"hidden_size":192,"num_heads":32,"out_hidden_size":4096}})"));
+
+  // Review H1 regression: default-constructed Glm5NextConfig{} (empty layer_types/mlp_layer_types)
+  // must throw std::invalid_argument instead of reading OOB or returning 0 bytes!
+  {
+    Glm5NextConfig empty_cfg;
+    bool slot_threw = false;
+    try {
+      (void)PlanGlm5NextSlotBytes(empty_cfg, 1024);
+    } catch (const std::invalid_argument&) {
+      slot_threw = true;
+    }
+    CHECK(slot_threw);
+
+    bool arena_threw = false;
+    try {
+      (void)PlanGlm5NextWeightArenas(empty_cfg);
+    } catch (const std::invalid_argument&) {
+      arena_threw = true;
+    }
+    CHECK(arena_threw);
+  }
+
+  // Review H1 regression: huge dimensions that would overflow signed 32-bit int must stay UB-free under UBSan!
+  {
+    Glm5NextConfig big_cfg = cfg;
+    big_cfg.geom.num_hidden_layers = 2;
+    big_cfg.geom.first_k_dense_replace = 1;
+    big_cfg.layer_types = {LayerKind::kLinearKda, LayerKind::kMlaDsa};
+    big_cfg.mlp_layer_types = {MlpKind::kDense, MlpKind::kSparseMoe};
+    // MlaQWidth() + MlaVWidth() > INT32_MAX (each is 64 * 20_000_000 = 1.28e9 < INT32_MAX, sum = 2.56e9 > INT32_MAX),
+    // and num_experts_per_tok * moe_intermediate_size * 2 > INT32_MAX, and 3 * vision.hidden_size > INT32_MAX.
+    big_cfg.geom.qk_head_dim = 20000000;
+    big_cfg.geom.qk_nope_head_dim = 20000000;
+    big_cfg.geom.v_head_dim = 20000000;
+    big_cfg.geom.n_routed_experts = 16;
+    big_cfg.geom.num_experts_per_tok = 8;
+    big_cfg.geom.moe_intermediate_size = 200000000;
+    big_cfg.vision.depth = 1;
+    big_cfg.vision.hidden_size = 800000000;
+    big_cfg.vision.num_heads = 16;
+    big_cfg.vision.spatial_merge_size = 1;
+    CHECK(big_cfg.geom.IsValid());
+    CHECK(big_cfg.vision.IsValid());
+    const auto big_plan = PlanGlm5NextMemoryBytes(big_cfg, 0, 0, 1, 64, 0, 1);
+    CHECK(big_plan.workspace_bytes > 0);
+    const auto big_arenas = PlanGlm5NextWeightArenas(big_cfg);
+    CHECK(big_arenas.TotalBytes() > 0);
+
+    // Extreme depth=24 with 800M vision width cleanly throws std::overflow_error on 64-bit size_t overflow.
+    big_cfg.vision.depth = 24;
+    bool overflow_threw = false;
+    try {
+      (void)PlanGlm5NextWeightArenas(big_cfg);
+    } catch (const std::overflow_error&) {
+      overflow_threw = true;
+    }
+    CHECK(overflow_threw);
+  }
 
   // 5. 128 GB UMA slot and total memory planner verification (101.3 GiB weights).
   const size_t gib = size_t(1u) << 30;

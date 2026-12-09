@@ -229,9 +229,9 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--prefill") {
         prefill_rows = ParseStrictIntArg(need_val("--prefill"), 1, kGlm5NextMaxPrefillRows, "--prefill");
       } else if (a == "--conversation-cache-mib" || a == "--host-reserve-mib" || a == "--mtp-window" ||
-                 a == "--state-dir" || a == "--fit") {
+                 a == "--state-dir" || a == "--fit" || a == "--session-replay") {
         (void)need_val(a.c_str());
-      } else if (a == "--batched" || a == "--no-mtp") {
+      } else if (a == "--batched" || a == "--no-mtp" || a == "--vision") {
         continue;
       } else {
         throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "glm5next serve: unsupported flag " + a);
@@ -257,13 +257,18 @@ class Glm5NextHostServe final : public ServeBackend {
     slot_ctxs += ']';
 
     const auto slot_bytes = crucible::glm5next::PlanGlm5NextSlotBytes(cfg_, ctx).TotalBytes();
+    const int primary_eos = cfg_.PrimaryEos();
     const std::string ready =
         std::string(R"({"event":"ready","protocol":"batch-v1","family":"glm5next","vocab":)") +
-        std::to_string(cfg_.geom.vocab_size) + R"(,"context":)" + std::to_string(ctx) + R"(,"streams":)" +
-        std::to_string(streams) + R"(,"prefill_rows":)" + std::to_string(prefill_rows) + R"(,"slot_contexts":)" +
-        slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) + R"(,"has_vision":)" +
-        (cfg_.has_vision ? "true" : "false") + R"(,"ping":true,"line_bytes":)" +
-        std::to_string(kGlm5NextServeLineBytes) + "}";
+        std::to_string(cfg_.geom.vocab_size) + R"(,"context":)" + std::to_string(ctx) + R"(,"eos":)" +
+        std::to_string(primary_eos) + R"(,"layers":)" + std::to_string(cfg_.geom.num_hidden_layers) +
+        R"(,"streams":)" + std::to_string(streams) + R"(,"prefill_rows":)" + std::to_string(prefill_rows) +
+        R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
+        R"(,"has_vision":)" + (cfg_.has_vision ? "true" : "false") +
+        R"(,"ping":true,"cache_tail":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
+        R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(cfg_.geom.vocab_size) + R"(,"eos":)" +
+        std::to_string(primary_eos) + R"(,"layers":)" + std::to_string(cfg_.geom.num_hidden_layers) +
+        R"(,"hidden":)" + std::to_string(cfg_.geom.hidden_size) + "}}";
     Emit(ready);
   }
 

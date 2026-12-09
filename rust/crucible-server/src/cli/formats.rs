@@ -968,14 +968,26 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
     if kv_lora_rank <= 0 || q_lora_rank <= 0 || qk_head_dim <= 0 || qk_nope_head_dim + qk_rope_head_dim != qk_head_dim {
         return Err("glm5_next invalid MLA dimensions".into());
     }
-    if mla_use_nope && qk_rope_head_dim != 0 {
-        return Err(format!("glm5_next mla_use_nope=true forbids qk_rope_head_dim={qk_rope_head_dim}"));
+    if !mla_use_nope || qk_rope_head_dim != 0 {
+        return Err(format!(
+            "glm5_next requires mla_use_nope=true and qk_rope_head_dim=0, got mla_use_nope={mla_use_nope} qk_rope_head_dim={qk_rope_head_dim}"
+        ));
     }
-    if index_n_heads <= 0 || index_head_dim <= 0 || index_head_dim % 2 != 0 || !(1..=64).contains(&index_kpool) || index_topk <= 0 {
+    if index_n_heads <= 0
+        || index_head_dim <= 0
+        || index_head_dim % 2 != 0
+        || !(1..=64).contains(&index_kpool)
+        || index_topk <= 0
+        || index_topk % index_kpool != 0
+    {
         return Err("glm5_next invalid DSA indexer dimensions".into());
     }
-    if mhc && (!(2..=16).contains(&hc_mult) || !(1..=256).contains(&hc_sinkhorn_iters)) {
-        return Err("glm5_next invalid mHC configuration".into());
+    if mhc {
+        if !(2..=16).contains(&hc_mult) || !(1..=256).contains(&hc_sinkhorn_iters) {
+            return Err("glm5_next invalid mHC configuration".into());
+        }
+    } else if hc_mult != 1 {
+        return Err(format!("glm5_next requires hc_mult=1 when mhc=false, got {hc_mult}"));
     }
     if max_pos <= 0 || max_pos > GLM5NEXT_MAX_POSITION_EMBEDDINGS {
         return Err(format!("glm5_next max_position_embeddings must be in [1, {GLM5NEXT_MAX_POSITION_EMBEDDINGS}], got {max_pos}"));
@@ -988,49 +1000,118 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
     {
         return Err("glm5_next invalid MoE expert counts".into());
     }
-    if let Some(sf) = text_cfg.get("scoring_func").and_then(Value::as_str) {
-        if sf != "sigmoid" {
-            return Err(format!("glm5_next unsupported scoring_func: {sf}"));
-        }
+    match text_cfg.get("hidden_act") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == "silu" => {}
+        Some(other) => return Err(format!("glm5_next unsupported hidden_act: {other:?}")),
     }
-    if let Some(tm) = text_cfg.get("topk_method").and_then(Value::as_str) {
-        if tm != "noaux_tc" {
-            return Err(format!("glm5_next unsupported topk_method: {tm}"));
-        }
+    match text_cfg.get("scoring_func") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == "sigmoid" => {}
+        Some(other) => return Err(format!("glm5_next unsupported scoring_func: {other:?}")),
+    }
+    match text_cfg.get("topk_method") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(s)) if s == "noaux_tc" => {}
+        Some(other) => return Err(format!("glm5_next unsupported topk_method: {other:?}")),
     }
 
-    let (kda_num_heads, kda_head_dim, kda_short_conv_kernel) = match text_cfg.get("linear_attn_config") {
-        None | Some(Value::Null) => (GLM5NEXT_KDA_HEADS, GLM5NEXT_KDA_HEAD_DIM, GLM5NEXT_KDA_CONV_KERNEL),
-        Some(Value::Dict(lac)) => (
+    let lac_dict = match text_cfg.get("linear_attn_config") {
+        None | Some(Value::Null) => None,
+        Some(Value::Dict(lac)) => Some(lac),
+        Some(_) => return Err("glm5_next linear_attn_config must be an object or null".into()),
+    };
+    let (kda_num_heads, kda_head_dim, kda_short_conv_kernel) = match lac_dict {
+        None => (GLM5NEXT_KDA_HEADS, GLM5NEXT_KDA_HEAD_DIM, GLM5NEXT_KDA_CONV_KERNEL),
+        Some(lac) => (
             require_glm5next_int(lac, "num_heads", GLM5NEXT_KDA_HEADS)?,
             require_glm5next_int(lac, "head_dim", GLM5NEXT_KDA_HEAD_DIM)?,
             require_glm5next_int(lac, "short_conv_kernel_size", GLM5NEXT_KDA_CONV_KERNEL)?,
         ),
-        Some(_) => return Err("glm5_next linear_attn_config must be an object or null".into()),
     };
     if kda_num_heads <= 0 || kda_head_dim <= 0 || !(1..=32).contains(&kda_short_conv_kernel) {
         return Err("glm5_next invalid linear_attn_config dimensions".into());
     }
 
-    let (num_kda_layers, num_mla_layers) = match text_cfg.get("layer_types") {
-        None | Some(Value::Null) => {
-            let mla = (0..num_layers).filter(|i| (i + 1) % 4 == 0).count() as i64;
-            (num_layers - mla, mla)
-        }
+    // Track per-layer kind (true = MLA/DSA, false = KDA) so kda_layers/full_attn_layers can be cross-checked.
+    let layer_is_mla: Vec<bool> = match text_cfg.get("layer_types") {
+        None | Some(Value::Null) => (0..num_layers).map(|i| (i + 1) % 4 == 0).collect(),
         Some(Value::List(list)) if list.len() == num_layers as usize => {
-            let mut kda = 0i64;
-            let mut mla = 0i64;
+            let mut flags = Vec::with_capacity(list.len());
             for entry in list {
                 match entry.as_str() {
-                    Some("linear_attention") => kda += 1,
-                    Some("deepseek_sparse_attention") => mla += 1,
+                    Some("linear_attention") => flags.push(false),
+                    Some("deepseek_sparse_attention") => flags.push(true),
                     _ => return Err(format!("glm5_next unsupported layer_types entry: {entry:?}")),
                 }
             }
-            (kda, mla)
+            flags
         }
         Some(_) => return Err("glm5_next layer_types must be a list of length num_hidden_layers".into()),
     };
+    let num_mla_layers = layer_is_mla.iter().filter(|&&b| b).count() as i64;
+    let num_kda_layers = num_layers - num_mla_layers;
+
+    if let Some(lac) = lac_dict {
+        let check_layer_list = |key: &str, expect_mla: bool, expect_count: i64| -> Result<(), String> {
+            let Some(raw) = lac.get(key) else { return Ok(()) };
+            let Value::List(items) = raw else {
+                return Err(format!("glm5_next linear_attn_config.{key} must be a list"));
+            };
+            let mut seen = vec![false; num_layers as usize];
+            for entry in items {
+                let Value::Int(idx) = entry else {
+                    return Err(format!("glm5_next linear_attn_config.{key} entries must be integers"));
+                };
+                if *idx < 0 || *idx >= num_layers {
+                    return Err(format!("glm5_next linear_attn_config.{key} index out of range: {idx}"));
+                }
+                if seen[*idx as usize] {
+                    return Err(format!("glm5_next linear_attn_config.{key} duplicate index: {idx}"));
+                }
+                seen[*idx as usize] = true;
+                if layer_is_mla[*idx as usize] != expect_mla {
+                    return Err(format!("glm5_next linear_attn_config.{key} disagrees with layer_types at {idx}"));
+                }
+            }
+            if items.len() as i64 != expect_count {
+                return Err(format!("glm5_next linear_attn_config.{key} count disagrees with layer_types"));
+            }
+            Ok(())
+        };
+        check_layer_list("kda_layers", false, num_kda_layers)?;
+        check_layer_list("full_attn_layers", true, num_mla_layers)?;
+    }
+
+    match text_cfg.get("indexer_types") {
+        None | Some(Value::Null) => {}
+        Some(Value::List(list)) if list.len() == num_layers as usize => {
+            for entry in list {
+                match entry.as_str() {
+                    Some("full") => {}
+                    _ => return Err(format!("glm5_next unsupported indexer_types entry: {entry:?}")),
+                }
+            }
+        }
+        Some(_) => return Err("glm5_next indexer_types must be a list of length num_hidden_layers".into()),
+    }
+
+    match text_cfg.get("mlp_layer_types") {
+        None | Some(Value::Null) => {}
+        Some(Value::List(list)) if list.len() == num_layers as usize => {
+            for (i, entry) in list.iter().enumerate() {
+                let is_dense = match entry.as_str() {
+                    Some("dense") => true,
+                    Some("sparse") => false,
+                    _ => return Err(format!("glm5_next unsupported mlp_layer_types entry: {entry:?}")),
+                };
+                if is_dense != ((i as i64) < first_k_dense_replace) {
+                    return Err("glm5_next mlp_layer_types disagrees with first_k_dense_replace".into());
+                }
+            }
+        }
+        Some(_) => return Err("glm5_next mlp_layer_types must be a list of length num_hidden_layers".into()),
+    }
 
     let eos_val = text_cfg.get("eos_token_id").or_else(|| config.get("eos_token_id"));
     let eos_token_ids = match eos_val {
@@ -1052,13 +1133,43 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
         Some(other) => return Err(format!("glm5_next invalid eos_token_id: {other:?}")),
     };
 
+    match config.get("quantization_config") {
+        None | Some(Value::Null) => {}
+        Some(Value::Dict(qc)) => {
+            match qc.get("quant_method") {
+                None | Some(Value::Null) => {}
+                Some(Value::Str(m)) if m == "exl3" => {
+                    match qc.get("codebook") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Str(cb)) if cb == "mul1" => {}
+                        Some(other) => return Err(format!("glm5_next unsupported EXL3 codebook: {other:?}")),
+                    }
+                    for key in ["head_bits", "vision_bits", "mtp_bits"] {
+                        let bits = require_glm5next_int(qc, key, 0)?;
+                        if !(0..=8).contains(&bits) {
+                            return Err(format!("glm5_next quantization_config.{key} out of range: {bits}"));
+                        }
+                    }
+                }
+                Some(Value::Str(m)) if m == "fp8" => {}
+                Some(other) => return Err(format!("glm5_next unsupported quant_method: {other:?}")),
+            }
+        }
+        Some(_) => return Err("glm5_next quantization_config must be an object or null".into()),
+    }
+
     let vision = match config.get("vision_config") {
         None | Some(Value::Null) => None,
         Some(Value::Dict(vc)) => {
-            if let Some(vt) = vc.get("model_type").and_then(Value::as_str) {
-                if vt != GLM5NEXT_VISION_MODEL_TYPE {
-                    return Err(format!("glm5_next unsupported vision_config.model_type: {vt}"));
-                }
+            match vc.get("model_type") {
+                None | Some(Value::Null) => {}
+                Some(Value::Str(vt)) if vt == GLM5NEXT_VISION_MODEL_TYPE => {}
+                Some(other) => return Err(format!("glm5_next unsupported vision_config.model_type: {other:?}")),
+            }
+            match vc.get("hidden_act") {
+                None | Some(Value::Null) => {}
+                Some(Value::Str(act)) if act == "silu" => {}
+                Some(other) => return Err(format!("glm5_next unsupported vision_config.hidden_act: {other:?}")),
             }
             let depth = require_glm5next_int(vc, "depth", 24)?;
             let v_hidden = require_glm5next_int(vc, "hidden_size", 1024)?;
@@ -1075,6 +1186,7 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
                 || v_inter <= 0
                 || v_heads <= 0
                 || v_hidden % v_heads != 0
+                || (v_hidden / v_heads) % 4 != 0
                 || image_size <= 0
                 || patch_size <= 0
                 || image_size % patch_size != 0
