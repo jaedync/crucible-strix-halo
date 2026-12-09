@@ -549,7 +549,7 @@ pub fn run_setup(args: &[String]) -> i32 {
         rt.lib.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
     );
     println!("Pinned fallback runtime: ROCm {} (HIP {}, {} files)", pin.rocm, pin.hip, pin.members.len());
-    for fam in ["qwen4", "flashnext", "hy4", "inkling2"] {
+    for fam in ["qwen4", "flashnext", "hy4", "inkling2", "glm5next"] {
         if let Some(p) = plugin_link::find_plugin(fam, plugin_env.as_deref(), exe_path.as_deref()) {
             println!("Plugin {fam}: {}", p.display());
         }

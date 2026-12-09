@@ -554,11 +554,33 @@ impl ChatTemplate {
 
     /// ChatTemplate.render: messages are the normalized chat messages (api.chat_messages).
     pub fn render(&self, messages: &[Value], options: &RenderOptions) -> Result<String> {
+        self.render_with_vision(messages, options, false)
+    }
+
+    /// Render a chat prompt, optionally preserving multimodal image/video placeholders for `glm5_next`.
+    pub fn render_with_vision(
+        &self,
+        messages: &[Value],
+        options: &RenderOptions,
+        vision_enabled: bool,
+    ) -> Result<String> {
         let (prepared, available) =
             prepare_chat_inputs(messages, &Value::List(options.tools.clone()), &options.tool_choice)?;
-        let prepared = if self.inkling2 { inkling2::canonicalize_messages(&prepared)? } else { prepared };
+        let prepared = if self.inkling2 {
+            inkling2::canonicalize_messages(&prepared)?
+        } else if self.glm5next {
+            glm5next::canonicalize_messages(&prepared, vision_enabled)?
+        } else {
+            prepared
+        };
         let reasoning_effort: Value = if self.inkling2 {
             inkling2::map_reasoning_effort(
+                options.enable_thinking,
+                options.effort_word.as_deref(),
+                &options.reasoning_effort,
+            )?
+        } else if self.glm5next {
+            glm5next::map_reasoning_effort(
                 options.enable_thinking,
                 options.effort_word.as_deref(),
                 &options.reasoning_effort,
@@ -589,8 +611,12 @@ impl ChatTemplate {
         context.insert("enable_thinking".into(), Value::Bool(options.enable_thinking));
         context.insert("reasoning_effort".into(), reasoning_effort);
         if let Some(preserve) = options.preserve_thinking {
-            let key = if self.hy4 { "preserved_thinking" } else { "preserve_thinking" };
-            context.insert(key.into(), Value::Bool(preserve));
+            if self.glm5next {
+                context.insert("clear_thinking".into(), Value::Bool(!preserve));
+            } else {
+                let key = if self.hy4 { "preserved_thinking" } else { "preserve_thinking" };
+                context.insert(key.into(), Value::Bool(preserve));
+            }
         }
         for (k, v) in &self.special_tokens {
             context.insert(k.clone(), v.clone());

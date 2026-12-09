@@ -99,9 +99,10 @@ impl ToolCallStream {
         }
         loop {
             let step = match self.state {
-                // The Hy4 stream has its own states; the flavor matches of the states below read Hy4 as Checkpoint
-                // only to stay exhaustive.
+                // The Hy4 and Glm5Next streams have their own state steps; the flavor matches of the states below
+                // read them as Checkpoint only to stay exhaustive.
                 _ if self.flavor == Flavor::Hy4 => self.hy4_step(text, &mut deltas),
+                _ if self.flavor == Flavor::Glm5Next => self.glm5next_step(text, &mut deltas),
                 State::Open | State::Key | State::Done => unreachable!("only the Hy4 stream has these states"),
                 State::Between => self.between(text),
                 State::Function => self.function(text, &mut deltas),
@@ -304,7 +305,9 @@ impl ToolCallStream {
             None => {
                 let mut ready = &raw[..raw.len() - held_suffix(raw, &[PARAMETER_CLOSE, END])];
                 match self.flavor {
-                    Flavor::Checkpoint | Flavor::Hy4 => ready = ready.strip_suffix('\n').unwrap_or(ready),
+                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
+                        ready = ready.strip_suffix('\n').unwrap_or(ready)
+                    }
                     Flavor::Qwen4 => {
                         ready = match ready.strip_suffix("\r\n") {
                             Some(cut) => cut,
@@ -316,13 +319,13 @@ impl ToolCallStream {
                     return Ok(false);
                 }
                 let ready = match self.flavor {
-                    Flavor::Checkpoint | Flavor::Hy4 => ready.to_string(),
+                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => ready.to_string(),
                     Flavor::Qwen4 => ready.replace("\r\n", "\n"),
                 };
                 ready.strip_prefix('\n').map(str::to_string).unwrap_or(ready)
             }
             Some(close) => match self.flavor {
-                Flavor::Checkpoint | Flavor::Hy4 => {
+                Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
                     let value = &raw[..close];
                     let value = value.strip_prefix('\n').unwrap_or(value);
                     value.strip_suffix('\n').unwrap_or(value).to_string()
@@ -353,7 +356,7 @@ impl ToolCallStream {
         let mut soft = Vec::new();
         let soft = if self.strict { None } else { Some(&mut soft) };
         let parsed = match self.flavor {
-            Flavor::Checkpoint | Flavor::Hy4 => {
+            Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
                 argument_value(&raw[..close], property, schema, &mut self.budget, soft, self.whole)?
             }
             Flavor::Qwen4 => {
@@ -384,7 +387,7 @@ impl ToolCallStream {
         let definitions = self.definitions.clone();
         let mut soft = Vec::new();
         let call = match self.flavor {
-            Flavor::Checkpoint | Flavor::Hy4 => {
+            Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next => {
                 parse_function(block, &definitions, &mut self.budget, Some(&mut soft), &CHECKPOINT, self.whole)?
             }
             Flavor::Qwen4 => {
@@ -402,6 +405,95 @@ impl ToolCallStream {
         self.pos += end + END.len();
         self.state = State::Between;
         Ok(true)
+    }
+
+    fn glm5next_step(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        match self.state {
+            State::Between => {
+                let rest = &text[self.pos..];
+                let stripped = pystr::lstrip(rest);
+                if stripped.is_empty() {
+                    return Ok(false);
+                }
+                self.pos += rest.len() - stripped.len();
+                let rest = &text[self.pos..];
+                if rest.starts_with(START) {
+                    self.pos += START.len();
+                    self.call_start = self.pos;
+                    self.state = State::Function;
+                    return Ok(true);
+                }
+                if START.starts_with(rest) {
+                    return Ok(false);
+                }
+                Err(ToolError::Stopped)
+            }
+            State::Function => {
+                let rest = &text[self.pos..];
+                let key_pos = rest.find(crate::glm5next::ARG_KEY_START);
+                let end_pos = rest.find(END);
+                let boundary = match (key_pos, end_pos) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let Some(rel) = boundary else { return Ok(false) };
+                let name = pystr::strip(&rest[..rel]);
+                if name.is_empty()
+                    || !self.definitions.contains_key(name)
+                    || (!self.request.parallel_tool_calls && !self.calls.is_empty())
+                    || self.calls.len() >= 128
+                {
+                    return Err(ToolError::Stopped);
+                }
+                if let Some(chosen) = self.request.choice_name() {
+                    if name != chosen {
+                        return Err(ToolError::Stopped);
+                    }
+                }
+                let id = new_call_id();
+                let index = self.calls.len() as i64;
+                self.name = name.to_string();
+                self.calls.push(SentCall { id: id.clone(), name: name.to_string(), sent: String::new() });
+                let mut func = Dict::new();
+                func.insert("name".into(), Value::Str(name.to_string()));
+                func.insert("arguments".into(), Value::str(""));
+                let mut item = Dict::new();
+                item.insert("index".into(), Value::Int(index));
+                item.insert("id".into(), Value::Str(id));
+                item.insert("type".into(), Value::str("function"));
+                item.insert("function".into(), Value::Dict(func));
+                deltas.push(tool_calls_delta(item));
+                self.pos += rel;
+                self.state = State::CallEnd;
+                Ok(true)
+            }
+            State::CallEnd => {
+                let rest = &text[self.call_start..];
+                let Some(rel) = rest.find(END) else { return Ok(false) };
+                let block = &rest[..rel];
+                let definitions = self.definitions.clone();
+                let mut soft = Vec::new();
+                let call = crate::glm5next::parse_glm5next_function(
+                    block,
+                    &definitions,
+                    &mut self.budget,
+                    Some(&mut soft),
+                    self.whole,
+                )?;
+                let arguments = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .expect("a parsed call has arguments text");
+                self.send(deltas, arguments);
+                self.pos = self.call_start + rel + END.len();
+                self.state = State::Between;
+                Ok(true)
+            }
+            _ => Err(ToolError::Stopped),
+        }
     }
 
     fn send(&mut self, deltas: &mut Vec<Value>, piece: &str) {

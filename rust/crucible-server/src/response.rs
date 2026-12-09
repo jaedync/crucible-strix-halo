@@ -89,12 +89,17 @@ pub struct CompletionResponse {
 pub const KEPT_REASONING: usize = 0;
 pub const KEPT_TOOL_CALL: usize = 1;
 
-/// The tool-call parser and think end tag of the tokenizer's family (CompletionResponse.__init__): Hy4-flash and Qwen4
-/// use their own parsers (server/hy4_format.py, server/qwen4_format.py); Hy4-flash closes its reasoning with
-/// hy4_format.THINK_END. hy4 and qwen4: the tokenizer's attribute is True.
+/// The tool-call parser and think end tag of the tokenizer's family (CompletionResponse.__init__): Hy4-flash, Qwen4,
+/// and GLM-5.3-Flash use their own parsers; Hy4-flash closes its reasoning with hy4_format.THINK_END.
 pub fn family_parsers(hy4: bool, qwen4: bool) -> (Flavor, &'static str) {
+    family_parsers_for(hy4, qwen4, false)
+}
+
+pub fn family_parsers_for(hy4: bool, qwen4: bool, glm5next: bool) -> (Flavor, &'static str) {
     if hy4 {
         (Flavor::Hy4, HY4_THINK_END)
+    } else if glm5next {
+        (Flavor::Glm5Next, THINK_END)
     } else if qwen4 {
         (Flavor::Qwen4, THINK_END)
     } else {
@@ -128,7 +133,11 @@ impl CompletionResponse {
         let stream = service.tokenizer.stream()?;
         let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
         let stream_calls = request.stream && service.opt.stream_tool_calls;
-        let (flavor, think_end) = family_parsers(service.tokenizer.flag("hy4"), service.tokenizer.flag("qwen4"));
+        let (flavor, think_end) = family_parsers_for(
+            service.tokenizer.flag("hy4"),
+            service.tokenizer.flag("qwen4"),
+            service.tokenizer.flag("glm5next"),
+        );
         let whole = service.opt.extend_tool_tails;
         let tools = if chat && !request.tools.is_empty() {
             Some(ToolOutput::new(flavor, tool_request(request), stream_calls, whole).map_err(tool_fail)?)

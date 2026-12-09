@@ -25,6 +25,8 @@ pub enum Flavor {
     /// Hy4-flash: the "<tool_calls:opensource>" tag form (hy4_format.Hy4ToolOutput, tools/hy4.rs). Its feed,
     /// open_call and parse_calls and its stream states are its own; the other methods are shared.
     Hy4,
+    /// GLM-5.3-Flash: `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value></tool_call>`.
+    Glm5Next,
 }
 
 /// The fields of api.Request that the tool output reads.
@@ -331,7 +333,7 @@ impl ToolOutput {
     fn held(&self, text: &str) -> usize {
         match self.flavor {
             Flavor::Checkpoint => held_suffix(text, &[START, INVOKE_START]),
-            Flavor::Qwen4 => held_suffix(text, &[START]),
+            Flavor::Qwen4 | Flavor::Glm5Next => held_suffix(text, &[START]),
             Flavor::Hy4 => super::hy4::held(text),
         }
     }
@@ -339,7 +341,7 @@ impl ToolOutput {
     fn first_call(&self, text: &str, start: usize) -> Option<usize> {
         match self.flavor {
             Flavor::Checkpoint => first_start(text, start),
-            Flavor::Qwen4 => text[start..].find(START).map(|i| start + i),
+            Flavor::Qwen4 | Flavor::Glm5Next => text[start..].find(START).map(|i| start + i),
             Flavor::Hy4 => text[start..].find(super::hy4::CALLS).map(|i| start + i),
         }
     }
@@ -357,6 +359,16 @@ impl ToolOutput {
                 return Ok(false);
             }
             if text[pos..].starts_with(START) {
+                if self.flavor == Flavor::Glm5Next {
+                    match text[pos + START.len()..].find(END) {
+                        Some(rel) => {
+                            pos += START.len() + rel + END.len();
+                            free = false;
+                            continue;
+                        }
+                        None => return Ok(true),
+                    }
+                }
                 match call_end(text, pos, &self.definitions, &mut WorkBudget::new())? {
                     Scan::At(end) => {
                         pos = end + END.len();
@@ -402,7 +414,7 @@ impl ToolOutput {
 
     /// tool_output.ToolOutput.prose_start: text starts with a "<tool_call>" that cannot open a call.
     pub fn prose_start(&self, text: &str) -> bool {
-        if self.request.constraint || !text.starts_with(START) {
+        if self.flavor == Flavor::Glm5Next || self.request.constraint || !text.starts_with(START) {
             return false;
         }
         let pos = space_end(text, START.len());
@@ -422,7 +434,7 @@ impl ToolOutput {
                     // The stream read only the start tag and white space (feed releases before advance): no delta.
                     self.stream = Some(self.new_stream());
                 }
-            } else if self.flavor == Flavor::Qwen4 || !text.starts_with(INVOKE_START) {
+            } else if matches!(self.flavor, Flavor::Qwen4 | Flavor::Glm5Next) || !text.starts_with(INVOKE_START) {
                 break;
             } else {
                 let chars = text.chars().count();
@@ -620,8 +632,16 @@ impl ToolOutput {
             remaining = pystr::lstrip(remaining);
             if remaining.starts_with(START) {
                 self.free_text = false;
-                let Scan::At(end) = call_end(remaining, 0, &self.definitions, &mut b)? else {
-                    return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
+                let end = if self.flavor == Flavor::Glm5Next {
+                    let Some(rel) = remaining[START.len()..].find(END) else {
+                        return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
+                    };
+                    START.len() + rel
+                } else {
+                    let Scan::At(end) = call_end(remaining, 0, &self.definitions, &mut b)? else {
+                        return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
+                    };
+                    end
                 };
                 let block = &remaining[START.len()..end];
                 calls.push(match self.flavor {
@@ -634,6 +654,13 @@ impl ToolOutput {
                         self.whole,
                     )?,
                     Flavor::Qwen4 => super::qwen4::parse_qwen4_function(
+                        block,
+                        &self.definitions,
+                        &mut b,
+                        Some(&mut self.unchecked),
+                        self.whole,
+                    )?,
+                    Flavor::Glm5Next => crate::glm5next::parse_glm5next_function(
                         block,
                         &self.definitions,
                         &mut b,

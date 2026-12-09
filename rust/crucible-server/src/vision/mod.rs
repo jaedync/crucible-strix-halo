@@ -51,6 +51,16 @@ pub const HY4_VISION: VisionFamily = VisionFamily {
     max_pixels: 2048 * 2048,
     row_end: true,
 };
+/// GLM-5.3-Flash (`glm5_next_vision`): patch 14, merge 2, 448 x 448 native grid, `<|begin_of_image|>` (154830),
+/// image pad (154854), `<|end_of_image|>` (154831).
+pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
+    start: crucible_chat::glm5next::IMAGE_START_TOKEN_ID as i64,
+    pad: crucible_chat::glm5next::IMAGE_TOKEN_ID as i64,
+    end: crucible_chat::glm5next::IMAGE_END_TOKEN_ID as i64,
+    min_pixels: 224 * 224,
+    max_pixels: 1792 * 1792,
+    row_end: false,
+};
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
 pub const MAX_ASPECT: i64 = 200;
 /// Decoding cost is bounded before the resize, as Halogen does.

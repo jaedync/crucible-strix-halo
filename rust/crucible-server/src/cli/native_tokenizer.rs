@@ -7,7 +7,7 @@ use crate::error::{ApiError, Fail, Res};
 use crate::request::Request;
 use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
-use crate::vision::{expand_pads, VisionFamily, HY4_VISION, QWEN_VISION};
+use crate::vision::{expand_pads, VisionFamily, GLM5NEXT_VISION, HY4_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
@@ -23,9 +23,11 @@ const SHARED_SENTINEL: &str = "\u{2063}crucible-shared-prefix\u{2063}";
 const FLASH_STOP_IDS: [i64; 2] = [248046, 248044];
 const QWEN4_STOP_IDS: [i64; 2] = [248046, 248044];
 const HY4_STOP_IDS: [i64; 1] = [120025];
+const GLM5NEXT_STOP_IDS: [i64; 3] = [154820, 154827, 154829];
 const QWEN4_THINK_CLOSE_ID: i64 = 248069;
 const QWEN4_IM_START: &str = "<|im_start|>";
 const HY4_TURN_START: &str = "<\u{ff5c}hy_start:opensource\u{ff5c}>";
+const GLM5NEXT_TURN_START: &str = "<|user|>";
 const THINK_END_TAG: &str = "</think>";
 const HY4_THINK_END_TAG: &str = "</think:opensource>";
 
@@ -98,6 +100,7 @@ pub struct NativeTokenizer {
     kind: Kind,
     qwen4: bool,
     hy4: bool,
+    glm5next: bool,
     stop_ids: Vec<i64>,
     think_end_id: Option<i64>,
     turn_start: &'static str,
@@ -178,6 +181,7 @@ impl NativeTokenizer {
                 kind: Kind::Qwen4 { segment: Box::new(segment), encoder: Qwen4ChatEncoder::default() },
                 qwen4: true,
                 hy4: false,
+                glm5next: false,
                 stop_ids: QWEN4_STOP_IDS.to_vec(),
                 think_end_id: Some(QWEN4_THINK_CLOSE_ID),
                 turn_start: QWEN4_IM_START,
@@ -194,7 +198,14 @@ impl NativeTokenizer {
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
         let hy4 = family == "hy4";
-        let stop_ids = if hy4 { HY4_STOP_IDS.to_vec() } else { FLASH_STOP_IDS.to_vec() };
+        let glm5next = family == "glm5next";
+        let stop_ids = if hy4 {
+            HY4_STOP_IDS.to_vec()
+        } else if glm5next {
+            GLM5NEXT_STOP_IDS.to_vec()
+        } else {
+            FLASH_STOP_IDS.to_vec()
+        };
         let think_end_tag = if hy4 { HY4_THINK_END_TAG } else { THINK_END_TAG };
         let think_end_id = tokenizer.token_to_id(think_end_tag).map(i64::from);
         let content = if content_special_tokens == "text" {
@@ -206,7 +217,13 @@ impl NativeTokenizer {
         } else {
             None
         };
-        let required: &[(&str, u32)] = if hy4 { &HY4_REQUIRED } else { &FLASH_REQUIRED };
+        let required: &[(&str, u32)] = if hy4 {
+            &HY4_REQUIRED
+        } else if glm5next {
+            &[]
+        } else {
+            &FLASH_REQUIRED
+        };
         for &(token, expected) in required {
             if tokenizer.token_to_id(token) != Some(expected) {
                 return Err(Raised::native(
@@ -225,10 +242,23 @@ impl NativeTokenizer {
             },
             qwen4: false,
             hy4,
+            glm5next,
             stop_ids,
             think_end_id,
-            turn_start: if hy4 { HY4_TURN_START } else { QWEN4_IM_START },
-            vision: if hy4 { HY4_VISION } else { QWEN_VISION },
+            turn_start: if hy4 {
+                HY4_TURN_START
+            } else if glm5next {
+                GLM5NEXT_TURN_START
+            } else {
+                QWEN4_IM_START
+            },
+            vision: if hy4 {
+                HY4_VISION
+            } else if glm5next {
+                GLM5NEXT_VISION
+            } else {
+                QWEN_VISION
+            },
             think_close: OnceLock::new(),
             end_of_turn_cache: Mutex::new(HashMap::new()),
             prefix_marks_state: PrefixMarks::new(),
@@ -294,7 +324,9 @@ impl NativeTokenizer {
             preserve_thinking: request.preserve_thinking,
             effort_word: request.effort_word.clone(),
         };
-        let text = template.render(&msgs_owned, &opts).map_err(|e| map_chat_err(e, request))?;
+        let text = template
+            .render_with_vision(&msgs_owned, &opts, self.glm5next && !request.images.is_empty())
+            .map_err(|e| map_chat_err(e, request))?;
         Ok((text, restore))
     }
 
@@ -416,6 +448,7 @@ impl Tokenizer for NativeTokenizer {
         match name {
             "qwen4" => self.qwen4,
             "hy4" => self.hy4,
+            "glm5next" => self.glm5next,
             _ => false,
         }
     }
