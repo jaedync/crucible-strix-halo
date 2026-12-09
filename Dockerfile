@@ -2,7 +2,7 @@
 # The image holds no model: mount an EXL3 pack or a Qwen4 checkpoint as a volume (docs/DOCKER.md).
 ARG CRUCIBLE_VERSION=v0.43.2
 ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:7.2.4
-ARG RUST_IMAGE=docker.io/library/rust:1.88-slim-bookworm
+ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
 
 FROM ${ROCM_IMAGE} AS engine-build
 ARG CRUCIBLE_VERSION

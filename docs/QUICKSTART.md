@@ -228,7 +228,7 @@ hf version
 
 ## Step 4: build the engine and unified binary
 
-Building from source requires Rust (`cargo` 1.88 or newer) and the C++20/ROCm toolchain.
+Building from source requires Rust (`cargo` 1.91 or newer) and the C++20/ROCm toolchain.
 
 ```sh
 make && make crucible
