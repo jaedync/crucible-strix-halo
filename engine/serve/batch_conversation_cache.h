@@ -152,7 +152,7 @@ class BatchConversationCache {
   // its branch (a hit, a slot resume, a trusted tail, or a save that extends a used state). One-time requests (a Pi
   // compaction summary: one long prompt that never continues) then cannot push out live sessions. Speed only.
   explicit BatchConversationCache(size_t budget = 0, std::shared_ptr<SnapshotMemoryLedger> ledger = {},
-                                  size_t live = kMaxRows, uint64_t host_reserve = kDefaultHostReserve,
+                                  size_t live = kMaxStreams, uint64_t host_reserve = kDefaultHostReserve,
                                   bool probation = true, double idle_seconds = kDefaultIdleSeconds)
       : ledger_(std::move(ledger)), cache_(budget), live_(std::max<size_t>(live, 1)), host_reserve_(host_reserve),
         probation_(probation), idle_seconds_(idle_seconds) {

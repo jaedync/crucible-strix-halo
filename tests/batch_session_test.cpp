@@ -1439,13 +1439,14 @@ int main() {
   assert((crucible::PackedRowsOption(nullptr) == Setting{crucible::kPackedRows, crucible::kWideDecoders}));
   assert((crucible::PackedRowsOption("") == Setting{crucible::kPackedRows, crucible::kWideDecoders}));
   assert((crucible::PackedRowsOption("8") == Setting{8, 0}) && (crucible::PackedRowsOption("16") == Setting{16, 0}) &&
-         (crucible::PackedRowsOption("12") == Setting{12, 0}));
+         (crucible::PackedRowsOption("12") == Setting{12, 0}) && (crucible::PackedRowsOption("32") == Setting{32, 0}));
   assert(crucible::kWideDecoders == 4);
   // Serve's stderr stays byte-identical at the default (automatic) and at 8 rows; a fixed wider cap prints it.
   assert(crucible::PackedRowsNotice(crucible::PackedRowsOption(nullptr)).empty());
   assert(crucible::PackedRowsNotice(Setting{8, 0}).empty());
   assert(crucible::PackedRowsNotice(Setting{16, 0}) == "serve: packed verify passes of up to 16 rows\n");
-  for (const char* bad : {"7", "17", "0", "-16", "16x", "x", " 16"})
+  assert(crucible::PackedRowsNotice(Setting{32, 0}) == "serve: packed verify passes of up to 32 rows\n");
+  for (const char* bad : {"7", "33", "0", "-16", "16x", "x", " 16"})
     try { crucible::PackedRowsOption(bad); assert(false); } catch (const std::invalid_argument&) {}
 
   // Packed verification: speculative requests propose rows within their caps, plain requests take one row,
@@ -1570,12 +1571,12 @@ int main() {
     for (const int width : sixteen_widths) assert(width <= crucible::kPackedRows);
     MockEngine small; small.max_pass_rows = crucible::kMaxRows;
     crucible::BatchSession<MockEngine> session(small, 4);
-    for (const int rows : {16, 9, 7, 17})
+    for (const int rows : {32, 16, 9, 7, 33})
       try { session.SetPassRows(rows); assert(false); } catch (const std::invalid_argument&) {}
     session.SetPassRows(8);
     assert(session.PassRows() == 8);
     // Automatic rows fall back to 8 on such an engine, and on a session with fewer slots than kWideDecoders
-    // (there it does not ask the engine, whose first MaxPassRows call builds the 16-row plans).
+    // (there it does not ask the engine, whose first MaxPassRows call builds the wide plans).
     session.SetPassRows(crucible::kPackedRows, crucible::kWideDecoders);
     assert(session.PassRows() == 8 && session.WideFrom() == 0);
     MockEngine wide;
@@ -1584,8 +1585,56 @@ int main() {
     assert(three.PassRows() == 8 && three.WideFrom() == 0 && wide.max_pass_rows_calls == 0);
     crucible::BatchSession<MockEngine> four(wide, 4);
     four.SetPassRows(crucible::kPackedRows, crucible::kWideDecoders);
-    assert(four.PassRows() == 16 && four.WideFrom() == 4);
-    try { four.SetPassRows(17, crucible::kWideDecoders); assert(false); } catch (const std::invalid_argument&) {}
+    assert(four.PassRows() == 32 && four.WideFrom() == 4);
+    try { four.SetPassRows(33, crucible::kWideDecoders); assert(false); } catch (const std::invalid_argument&) {}
+  }
+
+  // 12- and 16-stream concurrency with 32-row packed verify passes: every stream matches solo generation.
+  for (const int n_streams : {12, 16}) {
+    MockEngine engine; engine.prefill_rows = 4;
+    crucible::BatchSession<MockEngine> session(engine, n_streams);
+    crucible::BatchSpecHooks hooks;
+    hooks.check = [](const crucible::ServeRequest&) { return std::string(); };
+    hooks.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+    hooks.chunk = [](uint64_t, size_t, int, bool) {};
+    hooks.first = [](uint64_t, int) {};
+    hooks.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+    hooks.close = [](uint64_t) {};
+    hooks.propose = [](uint64_t, int last, size_t, uint64_t, int cap) {
+      std::vector<int> rows{last};
+      for (int k = 0; k < cap; ++k) rows.push_back((rows.back() + 1) % 16);
+      return crucible::VerifySpan{-1, rows, 0, 1};
+    };
+    hooks.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+    hooks.settle = [] {};
+    session.SetSpecHooks(hooks);
+    session.SetPassRows(crucible::kPackedRows, crucible::kWideDecoders);
+    assert(session.PassRows() == 32);
+    std::map<uint64_t, std::vector<int>> tokens;
+    std::vector<uint64_t> ids;
+    for (int i = 0; i < n_streams; ++i) {
+      const uint64_t id = uint64_t(i + 1);
+      auto r = Request((i * 5 + 1) % 16, 18);
+      r.spec = 7;
+      for (const auto& event : session.Open(id, r)) if (event.token) tokens[id].push_back(*event.token);
+      ids.push_back(id);
+    }
+    while (!ids.empty()) {
+      for (const auto& event : session.VerifyStep(ids))
+        if (event.token) tokens[event.request_id].push_back(*event.token);
+      std::erase_if(ids, [&](uint64_t id) { return tokens[id].size() >= 18; });
+    }
+    assert(!engine.pass_widths.empty() && engine.pass_widths.front() == 32);
+    for (int i = 0; i < n_streams; ++i) {
+      const uint64_t id = uint64_t(i + 1);
+      const auto& got = tokens[id];
+      assert(got.size() == 18);
+      int cur = (i * 5 + 1) % 16;
+      for (int tok : got) {
+        cur = (cur + 1) % 16;
+        assert(tok == cur);
+      }
+    }
   }
 
   // Automatic pass rows: the row cap follows the decoder count of each pass (16 rows from 4 decoders, 8 below),
@@ -1638,7 +1687,7 @@ int main() {
     assert(fixed8 == fixed16 && fixed8 == automatic);
     bool wide = false, narrow_after = false;
     for (const auto& [decoders, rows] : passes_auto) {
-      assert(rows <= (decoders >= 4 ? 16 : 8));
+      assert(rows <= (decoders >= 4 ? crucible::kPackedRows : 8));
       if (decoders >= 4) wide |= rows > 8;
       else if (wide) narrow_after = true;
     }

@@ -39,13 +39,14 @@
 
 #include "moe_b128.h"
 #include "moe_b128_switch.h"
+#include "moe_chunk_map.h"
 
 namespace crucible {
 
 // Control words: [0] claim counter, [1] exit counter, then 8 per job: [0..4] gate/up units done per 128-column
 // block, [5] mid blocks done.
 constexpr int kSgJobWords = 8;
-constexpr int kSgCtlWords = 2 + kSgJobWords * (kPackedRows * kTopK + 2);
+constexpr int kSgCtlWords = 2 + kSgJobWords * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows));
 constexpr int kSgGuUnits = 2 * (kMoeInter / 16);  // 80
 constexpr int kSgDnUnits = kHidden / 16;          // 160
 // Engine launch shape: K4 steps (512 B per wave) in flight, K6 steps in flight, column blocks per gate/up and
@@ -451,7 +452,7 @@ __device__ __forceinline__ void MoeSgMid(const LinJob* gu, const LinJob& d, int 
 // kSgCtlWords. Words: [0] total units, [1] gate/up units, [2] jobs; per claim c at kSgTrUnit + 6 c: meta (wave id |
 // is_gu << 16 | job << 20 | k << 32), t claim known, t mid wait done, t body done, t mid done; per wave id g at
 // kSgTrWave + 2 g: entry and exit. Times: wall_clock64 (100 MHz).
-constexpr int kSgTrUnit = 8, kSgTrMaxUnits = (kPackedRows * kTopK + 2) * (kSgGuUnits + kSgDnUnits);
+constexpr int kSgTrUnit = 8, kSgTrMaxUnits = (kPackedRows * kTopK + MoeSharedChunks(kPackedRows)) * (kSgGuUnits + kSgDnUnits);
 constexpr int kSgTrWave = kSgTrUnit + 6 * kSgTrMaxUnits, kSgTrWords = kSgTrWave + 2 * 8 * 1024;
 
 // MoeSgMid with the loads of all rows first (moe-r35b, MoeSgKernel OPT bit 1): MoeSgMid issues each row's partial

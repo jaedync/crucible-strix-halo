@@ -46,7 +46,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_ABLATE", K::kProfile, "unset", "model", 0, 0, SR, "abliterated profile: direction file (read only)"},
   {"CRUCIBLE_ABLATE_ANY_CHECKPOINT", K::kDiagnostic, "off", "model", 0, 0, R, "measurement-only bypass of the ablation geometry check"},
   {"CRUCIBLE_ABLATE_MODE", K::kProfile, "unset", "model", 0, 0, SR, "request: one process serves stock and ablated requests, selected per request; unset: the CRUCIBLE_ABLATE file applies to every request"},
-  {"CRUCIBLE_COMPACT_STATE", K::kLayout, "0", "runtime", 0, 20, SR, "1: compact sequence storage"},
+  {"CRUCIBLE_COMPACT_STATE", K::kLayout, "1", "runtime", 0, 20, SR, "1: compact sequence storage (default on; 0: full)"},
   {"CRUCIBLE_DEBUG_NONFINITE", K::kBuild, "unset", "runtime", 116, 0, N, "compile-time mask (debug build): 1 non-finite probes, 2 NaN poison of scratch, 4 inject probe, 8 FLIP control, 16 NaN poison of the KV tail"},
   {"CRUCIBLE_DECODE_RING", K::kExactSpeed, "front", "exl3", 0, 20, SR, "decode ring order: 0 off, 1 on"},
   {"CRUCIBLE_DRAFT_CHAIN", K::kExactSpeed, "unset", "runtime", 0, 20, SR, "MTP draft calls (draft_chain_switch.h): a comma list of hc8 (int8 HC for the MTP sites), lead (the next round's first MTP pass runs during the server's step handling) and stop=NN (the serve greedy chain's prior before a call is NN/100, default 0.75); drafts only, the verify pass keeps the output"},

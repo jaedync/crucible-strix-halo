@@ -82,11 +82,10 @@ void LifetimeTest() {
 }
 
 int main() {
-  assert(!CompactStateFlag(nullptr) && !CompactStateFlag("0") && CompactStateFlag("1"));
+  assert(CompactStateFlag(nullptr) && !CompactStateFlag("0") && CompactStateFlag("1"));
   Reject([] { CompactStateFlag("yes"); });
-  // Compact state passed its matched device checks.
-  // It stays opt-in: unset and 0 keep full storage, and malformed values still fail.
-  assert(!EngineCompactState(nullptr) && !EngineCompactState("0") && EngineCompactState("1"));
+  // Compact state is default on (unset or 1); 0 opts out to full storage, and malformed values still fail.
+  assert(EngineCompactState(nullptr) && !EngineCompactState("0") && EngineCompactState("1"));
   Reject([] { EngineCompactState("yes"); });
   Reject([] { EngineCompactState(""); });
   assert(!CacheAllocationFits(9, 1, 9));

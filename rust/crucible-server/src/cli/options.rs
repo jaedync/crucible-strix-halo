@@ -266,7 +266,9 @@ fn actions() -> Vec<Action> {
             dest: "streams".into(),
             kind: Kind::Store,
             convert: Some(to_int),
-            choices: Some(strings(&["1", "2", "3", "4", "5", "6", "7", "8"])),
+            choices: Some(strings(&[
+                "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+            ])),
             default: Arg::None,
             default_is_str: false,
             metavar: None,

@@ -110,8 +110,9 @@ static_assert(kQsaOutWidth == kMixerOutWidth);
 static_assert(kQHeads % kKvHeads == 0);
 
 // ---- Engine limits (not model geometry) ----------------------------------------------------
-constexpr int kMaxRows = 8;     // rows of one forward, one verify span and one expert job
-constexpr int kPackedRows = 16;  // rows of one packed multi-session verify pass
+constexpr int kMaxRows = 8;      // rows of one forward, one verify span and one expert job
+constexpr int kMaxStreams = 16;  // concurrent serve slots / batch streams (decoupled from kMaxRows)
+constexpr int kPackedRows = 32;  // rows of one packed multi-session verify pass
 constexpr float kHadNorm = 0.088388347648f;  // 1/sqrt(128), ExLlamaV3's constant
 
 // ---- Qwen4 dense (qwen4 / qwen4_text, transformers#51678 defaults) -------------------------

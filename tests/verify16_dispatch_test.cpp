@@ -25,7 +25,7 @@ void TestExactRowCountsNoCliffAtR9() {
     assert(VerifyDenseRows(R) != kPackedRows);
   }
   // Out-of-range row counts are rejected.
-  for (int bad : {-4, -1, 0, kPackedRows + 1, 32}) {
+  for (int bad : {-4, -1, 0, kPackedRows + 1, 64}) {
     assert(VerifyStaticRows(bad) == -1);
     assert(VerifyDenseRows(bad) == -1);
   }
@@ -59,9 +59,10 @@ void TestSingleStreamFastPathR1To16() {
 }
 
 void TestMultiStreamPackedRouting() {
-  // Multi-stream packed passes (D4: 4 streams x 13 rows, D5: 8 streams x 16 rows, 2 streams x 9..16 rows)
-  // route to kPackedMultiSpan with exact static_rows and dense_rows (eliminating dead scratch rows in D4 too).
-  for (int streams : {2, 3, 4, 8}) {
+  // Multi-stream packed passes (including 12 and 16 concurrent streams up to kPackedRows = 32)
+  // route to kPackedMultiSpan with exact static_rows and dense_rows.
+  static_assert(kMaxRows == 8 && kMaxStreams == 16 && kPackedRows == 32);
+  for (int streams : {2, 3, 4, 8, 12, 16}) {
     for (int total = streams; total <= kPackedRows; ++total) {
       const VerifyPassPlan plan = PlanVerifyPass(streams, total, kSpecSpanMax, kPackedRows);
       assert(plan.route == VerifyRoute::kPackedMultiSpan);
@@ -71,14 +72,16 @@ void TestMultiStreamPackedRouting() {
     }
   }
   // Exceeding max_pass_rows or invalid stream counts must be rejected.
-  assert(PlanVerifyPass(2, 17, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
+  assert(PlanVerifyPass(2, kPackedRows + 1, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
   assert(PlanVerifyPass(2, 9, kSpecSpanMax, kMaxRows).route == VerifyRoute::kRejected);
   assert(PlanVerifyPass(0, 4, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
-  assert(PlanVerifyPass(4, 3, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);  // total < spans
-  assert(PlanVerifyPass(9, 16, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);  // > kMaxRows streams
+  assert(PlanVerifyPass(4, 3, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);           // total < spans
+  assert(PlanVerifyPass(kMaxStreams + 1, kPackedRows, kSpecSpanMax, kPackedRows).route == VerifyRoute::kRejected);
 }
 
 void TestScratchBufferCapacityBoundsR16() {
+  static_assert(kHcWRowsMax == 16);
+  static_assert(MoeSharedChunks(32) == 4);
   for (int R = 1; R <= kPackedRows; ++R) {
     assert(VerifyScratchFits(R));
     const VerifyScratchDemand d = VerifyScratchFor(R);
@@ -89,12 +92,31 @@ void TestScratchBufferCapacityBoundsR16() {
     assert(d.moe_jobs <= MoeExpertJobs(kPackedRows));
     assert(d.moe_gu_halves <= MoeGateUpHalves(kPackedRows));
     assert(d.moe_dn_halves <= MoeDownHalves(kPackedRows));
-    assert(d.sg_ctl_words <= 2 + 8 * (kPackedRows * kTopK + 2));
+    assert(d.sg_ctl_words <= 2 + 8 * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows)));
   }
   assert(!VerifyScratchFits(0));
   assert(!VerifyScratchFits(-1));
   assert(!VerifyScratchFits(kPackedRows + 1));
   assert(!VerifyScratchFor(kPackedRows + 1).valid);
+}
+
+void TestBf16DecodeBitExactGuardR17To32() {
+  // Decode/verify passes (exact_decode = true, or any R <= kPackedRows = 32) MUST stay on <=16-row GEMV loops
+  // and never switch to 64x64/64x128 WMMA prefill GEMM (which breaks 32/32 bit-exactness).
+  for (int R = 1; R <= 16; ++R) {
+    assert(SelectBf16LinearPath(R, kHidden, false, true) == Bf16LinearPath::kGemvExact);
+    assert(SelectBf16LinearPath(R, kHidden, true, false) == Bf16LinearPath::kGemvExact);
+  }
+  for (int R = 17; R <= kPackedRows; ++R) {
+    assert(SelectBf16LinearPath(R, kHidden, false, true) == Bf16LinearPath::kGemvChunked16);
+    assert(SelectBf16LinearPath(R, kHidden, false, false) == Bf16LinearPath::kGemvChunked16);
+    assert(SelectBf16LinearPath(R, kMixerOutWidth, true, false) == Bf16LinearPath::kGemvChunked16);
+  }
+  // Bulk prefill (exact_decode = false) above kPackedRows uses WMMA; exact_decode = true stays on chunked GEMV.
+  assert(SelectBf16LinearPath(kPackedRows + 1, kHidden, false, false) == Bf16LinearPath::kWmma64);
+  assert(SelectBf16LinearPath(64, kHidden, false, false) == Bf16LinearPath::kWmma128);
+  assert(SelectBf16LinearPath(64, kHidden, true, false) == Bf16LinearPath::kWmma64);
+  assert(SelectBf16LinearPath(64, kHidden, false, true) == Bf16LinearPath::kGemvChunked16);
 }
 
 void TestPrefillVsDecodeKernelSelection() {
@@ -143,6 +165,7 @@ int main() {
   TestSingleStreamFastPathR1To16();
   TestMultiStreamPackedRouting();
   TestScratchBufferCapacityBoundsR16();
+  TestBf16DecodeBitExactGuardR17To32();
   TestPrefillVsDecodeKernelSelection();
   TestOverlappingMtpWindowRejectsAboveMaxRows();
   std::cout << "verify16_dispatch_test: ok\n";

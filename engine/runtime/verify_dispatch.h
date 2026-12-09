@@ -10,6 +10,7 @@
 
 #include <cstddef>
 
+#include "../layers/bf16_dispatch.h"
 #include "../layers/moe_chunk_map.h"
 #include "../model/flashnext/geometry.h"
 #include "bounds.h"
@@ -17,15 +18,15 @@
 
 namespace crucible {
 
-inline constexpr int kHcWRowsMax = kPackedRows;
+// One HC WMMA tile width (decoupled from kPackedRows = 32; HcRead chunks R > 16 into <=16-row passes).
+inline constexpr int kHcWRowsMax = 16;
 
-// Exact row count for static dense projections (LinRingRowsKernel<R>) across R = 1..16.
-// Eliminates the R = 9 -> 16 cliff that previously computed 7 dead scratch rows at R = 9.
+// Exact row count for static dense projections (LinRingRowsKernel) across R = 1..kPackedRows.
 constexpr int VerifyStaticRows(int R) {
   return R >= 1 && R <= kPackedRows ? R : -1;
 }
 
-// Exact row count for dense fp16 matvecs (router, PLE kv: DenseRowsKernel<R, 1>) across R = 1..16.
+// Exact row count for dense fp16 matvecs (router, PLE kv: DenseRowsKernel) across R = 1..kPackedRows.
 constexpr int VerifyDenseRows(int R) {
   return R >= 1 && R <= kPackedRows ? R : -1;
 }
@@ -41,9 +42,9 @@ struct VerifyPassPlan {
 
 // Plans a verify pass for `spans` streams totaling `total_rows`.
 // Single-stream passes up to `span_limit` stay on kSingleStreamFast (Engine::Forward);
-// multi-stream packed passes route to kPackedMultiSpan (Engine::ForwardVerifySpans).
+// multi-stream packed passes (up to kMaxStreams = 16 streams, kPackedRows = 32 rows) route to kPackedMultiSpan.
 constexpr VerifyPassPlan PlanVerifyPass(int spans, int total_rows, int span_limit, int max_pass_rows) {
-  if (spans < 1 || spans > kMaxRows || max_pass_rows < 1 || max_pass_rows > kPackedRows) return {};
+  if (spans < 1 || spans > kMaxStreams || max_pass_rows < 1 || max_pass_rows > kPackedRows) return {};
   if (total_rows < spans || total_rows > max_pass_rows) return {};
   if (spans == 1) {
     if (span_limit < 1 || total_rows > span_limit) return {};
@@ -69,10 +70,11 @@ constexpr VerifyScratchDemand VerifyScratchFor(int R) {
   const size_t gu_halves = MoeGateUpHalves(R);
   const size_t dn_halves = MoeDownHalves(R);
   const int ctl_words = 2 + 8 * jobs;
-  const bool fits = R <= kPackedRows && R <= kHcWRowsMax && jobs <= MoeExpertJobs(kPackedRows) &&
+  const int hc_rows = R < kHcWRowsMax ? R : kHcWRowsMax;
+  const bool fits = R <= kPackedRows && hc_rows <= kHcWRowsMax && jobs <= MoeExpertJobs(kPackedRows) &&
                     gu_halves <= MoeGateUpHalves(kPackedRows) && dn_halves <= MoeDownHalves(kPackedRows) &&
-                    ctl_words <= 2 + 8 * (kPackedRows * kTopK + 2);
-  return {fits, R, R, jobs, gu_halves, dn_halves, ctl_words};
+                    ctl_words <= 2 + 8 * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows));
+  return {fits, R, hc_rows, jobs, gu_halves, dn_halves, ctl_words};
 }
 
 constexpr bool VerifyScratchFits(int R) { return VerifyScratchFor(R).valid; }

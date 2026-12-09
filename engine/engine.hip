@@ -1891,7 +1891,7 @@ class Engine {
     // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
     const bool stage = MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
 #ifdef QWEN4_MODEL_TARGET
-    if (R <= 16)
+    if (R <= kPackedRows)
       qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
     else
 #endif
@@ -2500,7 +2500,64 @@ class Engine {
       LaunchLinGemvModular(g.R, g.wide, g.has_k6, front, jobs, g.d_items, g.nitems, g.lds);
     }
 #else
-    switch (g.R) {
+    if (g.R > ring_rows::kRingChunkRows) {
+      if (!PackedFits(g)) {
+        std::fprintf(stderr, "internal error: a %d-row pass reached a group that MaxPassRows rejects\n", g.R);
+        std::abort();
+      }
+      if (fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+      const bool front = ReadsFront(g);
+      const LinJob* jobs = front ? g.d_front : g.d_jobs;
+      const int grid = std::min(kRingBlocks, g.nitems);
+      auto launch_chunk = [&]<bool F>(int n, int row_off) {
+#ifdef QWEN4_MODEL_TARGET
+        if (g.wide) {
+          switch (n) {
+            case 1: LinRingRowsWideKernel<1, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 2: LinRingRowsWideKernel<2, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 3: LinRingRowsWideKernel<3, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 4: LinRingRowsWideKernel<4, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 5: LinRingRowsWideKernel<5, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 6: LinRingRowsWideKernel<6, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 7: LinRingRowsWideKernel<7, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 8: LinRingRowsWideKernel<8, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 9: LinRingRowsWideKernel<9, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 10: LinRingRowsWideKernel<10, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 11: LinRingRowsWideKernel<11, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 12: LinRingRowsWideKernel<12, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 13: LinRingRowsWideKernel<13, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 14: LinRingRowsWideKernel<14, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            case 15: LinRingRowsWideKernel<15, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+            default: LinRingRowsWideKernel<16, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          }
+          return;
+        }
+#endif
+        switch (n) {
+          case 1: LinRingRowsKernel<1, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 2: LinRingRowsKernel<2, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 3: LinRingRowsKernel<3, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 4: LinRingRowsKernel<4, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 5: LinRingRowsKernel<5, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 6: LinRingRowsKernel<6, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 7: LinRingRowsKernel<7, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 8: LinRingRowsKernel<8, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 9: LinRingRowsKernel<9, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 10: LinRingRowsKernel<10, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 11: LinRingRowsKernel<11, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 12: LinRingRowsKernel<12, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 13: LinRingRowsKernel<13, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 14: LinRingRowsKernel<14, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          case 15: LinRingRowsKernel<15, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+          default: LinRingRowsKernel<16, F><<<grid, 320>>>(jobs, g.d_items, g.nitems, fo, row_off); break;
+        }
+      };
+      for (int row_off = 0; row_off < g.R; row_off += ring_rows::kRingChunkRows) {
+        const int n = std::min(ring_rows::kRingChunkRows, g.R - row_off);
+        if (front) launch_chunk.template operator()<true>(n, row_off);
+        else launch_chunk.template operator()<false>(n, row_off);
+      }
+    } else switch (g.R) {
       case 1: GemvR<1>(g, fi, fo); break;
       case 2: GemvR<2>(g, fi, fo); break;
       case 3: GemvR<3>(g, fi, fo); break;
@@ -2516,7 +2573,7 @@ class Engine {
       case 13: GemvR<13>(g, fi, fo); break;
       case 14: GemvR<14>(g, fi, fo); break;
       case 15: GemvR<15>(g, fi, fo); break;
-      default: GemvR<kPackedRows>(g, fi, fo); break;
+      default: GemvR<16>(g, fi, fo); break;
     }
 #endif
     if (out && !fo) LinOutKernel<<<(g.nout + 7) / 8, 256>>>(g.d_jobs, g.d_out, g.nout);
@@ -2624,23 +2681,29 @@ class Engine {
       return;
     }
     if (VerifyDenseRows(R) < 0) std::abort();
-    switch (R) {
-      case 1: DenseR<1>(W, O, I, x, ldx, y, ldy); break;
-      case 2: DenseR<2>(W, O, I, x, ldx, y, ldy); break;
-      case 3: DenseR<3>(W, O, I, x, ldx, y, ldy); break;
-      case 4: DenseR<4>(W, O, I, x, ldx, y, ldy); break;
-      case 5: DenseR<5>(W, O, I, x, ldx, y, ldy); break;
-      case 6: DenseR<6>(W, O, I, x, ldx, y, ldy); break;
-      case 7: DenseR<7>(W, O, I, x, ldx, y, ldy); break;
-      case 8: DenseR<8>(W, O, I, x, ldx, y, ldy); break;
-      case 9: DenseR<9>(W, O, I, x, ldx, y, ldy); break;
-      case 10: DenseR<10>(W, O, I, x, ldx, y, ldy); break;
-      case 11: DenseR<11>(W, O, I, x, ldx, y, ldy); break;
-      case 12: DenseR<12>(W, O, I, x, ldx, y, ldy); break;
-      case 13: DenseR<13>(W, O, I, x, ldx, y, ldy); break;
-      case 14: DenseR<14>(W, O, I, x, ldx, y, ldy); break;
-      case 15: DenseR<15>(W, O, I, x, ldx, y, ldy); break;
-      default: DenseR<kPackedRows>(W, O, I, x, ldx, y, ldy); break;
+    // Chunk R > 16 into <=16-row bit-exact passes (0 VGPR spill, 0 new DenseR instantiations).
+    for (int r0 = 0; r0 < R; r0 += kHcWRowsMax) {
+      const int n = std::min(kHcWRowsMax, R - r0);
+      const float* xr = x + (size_t)r0 * ldx;
+      float* yr = y + (size_t)r0 * ldy;
+      switch (n) {
+        case 1: DenseR<1>(W, O, I, xr, ldx, yr, ldy); break;
+        case 2: DenseR<2>(W, O, I, xr, ldx, yr, ldy); break;
+        case 3: DenseR<3>(W, O, I, xr, ldx, yr, ldy); break;
+        case 4: DenseR<4>(W, O, I, xr, ldx, yr, ldy); break;
+        case 5: DenseR<5>(W, O, I, xr, ldx, yr, ldy); break;
+        case 6: DenseR<6>(W, O, I, xr, ldx, yr, ldy); break;
+        case 7: DenseR<7>(W, O, I, xr, ldx, yr, ldy); break;
+        case 8: DenseR<8>(W, O, I, xr, ldx, yr, ldy); break;
+        case 9: DenseR<9>(W, O, I, xr, ldx, yr, ldy); break;
+        case 10: DenseR<10>(W, O, I, xr, ldx, yr, ldy); break;
+        case 11: DenseR<11>(W, O, I, xr, ldx, yr, ldy); break;
+        case 12: DenseR<12>(W, O, I, xr, ldx, yr, ldy); break;
+        case 13: DenseR<13>(W, O, I, xr, ldx, yr, ldy); break;
+        case 14: DenseR<14>(W, O, I, xr, ldx, yr, ldy); break;
+        case 15: DenseR<15>(W, O, I, xr, ldx, yr, ldy); break;
+        default: DenseR<16>(W, O, I, xr, ldx, yr, ldy); break;
+      }
     }
   }
 

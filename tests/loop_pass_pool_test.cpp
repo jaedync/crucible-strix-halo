@@ -62,7 +62,8 @@ void TestSwitchParsing() {
   expect_throw("/tmp/loop.safetensors,mode=all,banks=2");
   expect_throw("/tmp/loop.safetensors,mode=request,banks=0");
   expect_throw("/tmp/loop.safetensors,mode=request,banks=-1");
-  expect_throw("/tmp/loop.safetensors,mode=request,banks=57");
+  expect_throw("/tmp/loop.safetensors,mode=request,banks=113");
+  assert(ParseLoopAdapterSwitch("/tmp/loop.safetensors,mode=request,banks=112").pool_banks == 112);
   expect_throw("/tmp/loop.safetensors,mode=request,banks=2,banks=3");
   expect_throw("/tmp/loop.safetensors,mode=all,loop_ctx=65536");
   expect_throw("/tmp/loop.safetensors,mode=request,loop_ctx=100");

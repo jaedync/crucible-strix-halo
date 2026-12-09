@@ -23,10 +23,36 @@ pub const FULL_MIN_KB: u64 = 120 * KIB_PER_GIB;
 pub const MID_MIN_KB: u64 = 88 * KIB_PER_GIB;
 /// Default Qwen4 host PLE headroom when `ngram_embedding.safetensors` is present and size cannot be read.
 const QWEN4_PLE_FALLBACK_BYTES: u64 = 10_737_418_240; // ~10.0 GiB
-/// Approximate per-slot KV + recurrent state bytes at 262,144 context (~7 GiB per full slot on Flash-Next/Qwen4).
-const FULL_SLOT_256K_BYTES: u64 = 7 * BYTES_PER_GIB;
+/// Default MTP window rows charged per slot (matches `crate::request::MTP_WINDOW` + alignment).
+const DEFAULT_MTP_SLOT_ROWS: u64 = 33_280;
+/// Runtime scratch and demand-paged working-set cushion required when auto-fitting above 4 concurrent streams.
+const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
+
+/// Exact QSA cache bytes for one layer at `ctx` positions (`engine/layers/cache_storage.h::QsaCacheBytes`).
+const fn qsa_layer_bytes(ctx: u64, compact: bool) -> u64 {
+    let kv = ctx * 2048; // K + V: 2 * 512 * sizeof(f16)
+    let raw = (if compact { 16 } else { ctx }) * 128 * 4;
+    let pool = ctx.div_ceil(128) * 4096 * 4;
+    kv + raw + pool
+}
+
+/// Exact Qwen4-35B-A3B per-slot state bytes at 262,144 context (10 trunk QSA + 1 MTP QSA + 30 GDN + PLE ring).
+pub const fn qwen4_moe_slot_256k_bytes(compact: bool) -> u64 {
+    let qsa = 10 * qsa_layer_bytes(CTX_DEFAULT as u64, compact) + qsa_layer_bytes(DEFAULT_MTP_SLOT_ROWS, compact);
+    let gdn_per_layer = (32 * 128 * 128 + 3 * 8192 + 32 * 8 * 258) * 4;
+    let ple_ring = 16 * 8192 * 4;
+    qsa + 30 * gdn_per_layer + ple_ring
+}
+
+/// Exact Flash-Next per-slot state bytes at 262,144 context (12 trunk QSA + 1 MTP QSA + 36 GDN + PLE ring).
+pub const fn flashnext_slot_256k_bytes(compact: bool) -> u64 {
+    let qsa = 12 * qsa_layer_bytes(CTX_DEFAULT as u64, compact) + qsa_layer_bytes(DEFAULT_MTP_SLOT_ROWS, compact);
+    let gdn_per_layer = (48 * 128 * 128 + 3 * 10240 + 48 * 8 * 258) * 4;
+    let ple_ring = 16 * 10240 * 4;
+    qsa + 36 * gdn_per_layer + ple_ring
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryClass {
@@ -112,9 +138,9 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
 }
 
 /// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
-/// environment setting (engine default: `0`, i.e., `compact_state = false`).
+/// environment setting (engine default: `1`, i.e., `compact_state = true`; `=0` opts out).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
-    let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() == Some("1");
+    let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     measure_checkpoint_with(checkpoint, compact_state)
 }
 
@@ -173,9 +199,11 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
         let mtp_rows = if has_mtp { CTX_DEFAULT } else { 0 };
         formats::qwen4_dense_config(checkpoint)
             .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, compact_state, mtp_rows))
-            .unwrap_or(FULL_SLOT_256K_BYTES)
+            .unwrap_or_else(|_| qwen4_moe_slot_256k_bytes(compact_state))
+    } else if is_qwen4 {
+        qwen4_moe_slot_256k_bytes(compact_state)
     } else {
-        FULL_SLOT_256K_BYTES
+        flashnext_slot_256k_bytes(compact_state)
     };
     if weights_bytes == 0 {
         if let Ok(entries) = fs::read_dir(checkpoint) {
@@ -305,18 +333,48 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
     if ckpt.is_inkling2 {
         return Some(recommend_inkling2_defaults(host, ckpt, budget_bytes, reserve_mib));
     }
-    let ple_overhead = if !ckpt.is_qwen4_dense && ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
+    // Under CRUCIBLE_PLE_HOST=1, ngram_embedding.safetensors is demand-paged from disk in the OS page cache
+    // (reclaimable, already reflected in MemAvailable), not pinned GPU VRAM. Only charge ple_bytes when the
+    // table is GPU-resident (ple_host == false).
+    let ple_overhead = if !ckpt.is_qwen4_dense && !ple_host && ckpt.ple_bytes > 0 { ckpt.ple_bytes } else { 0 };
     let fixed_bytes = ckpt
         .weights_bytes
         .saturating_add(ple_overhead)
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
-    let slot_bytes = if ckpt.slot_256k_bytes > 0 { ckpt.slot_256k_bytes } else { FULL_SLOT_256K_BYTES };
+    let slot_bytes = if ckpt.slot_256k_bytes > 0 {
+        ckpt.slot_256k_bytes
+    } else if ckpt.is_qwen4 {
+        qwen4_moe_slot_256k_bytes(true)
+    } else {
+        flashnext_slot_256k_bytes(true)
+    };
 
     match host.class {
         MemoryClass::Full128G | MemoryClass::Unknown => {
-            // 128 GB Strix Halo default: 4 x 262,144 + 9,700 MiB cache when headroom fits comfortably.
+            // 128 GB Strix Halo: auto-fit up to 12 full 256K streams when RAM comfortably permits
+            // (with a 4 GiB runtime scratch/working-set cushion above 4 streams), keeping 4 streams as the floor
+            // whenever headroom fits 4 full slots + 9,700 MiB conversation cache.
             let cache_bytes = (CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB;
+            if ckpt.weights_bytes > 0 {
+                for &streams in &[12i64, 8, 6] {
+                    let need = slot_bytes
+                        .saturating_mul(streams as u64)
+                        .saturating_add(cache_bytes)
+                        .saturating_add(WIDE_STREAM_SCRATCH_CUSHION_BYTES);
+                    if headroom >= need {
+                        return Some(UmaDefaults {
+                            class: host.class,
+                            streams,
+                            ctx: CTX_DEFAULT,
+                            short_streams: 0,
+                            short_ctx: 0,
+                            conversation_cache_mib: CONVERSATION_CACHE_MIB_DEFAULT,
+                            host_reserve_mib: reserve_mib,
+                        });
+                    }
+                }
+            }
             if ckpt.weights_bytes == 0 || headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
                 Some(full_128g_defaults(host.class))
             } else if headroom >= slot_bytes.saturating_mul(2).saturating_add((CACHE_96G_MIB as u64) * BYTES_PER_MIB) {
@@ -343,9 +401,26 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
             }
         }
         MemoryClass::Mid96G => {
-            // 96 GB Strix Halo: dense ~14-18 GB packs (no PLE table) can fit 4 full 256K streams; MoE ~30 GB packs
-            // fit 3 streams (2 full + 1 short); larger Flash-Next packs use 2 streams.
+            // 96 GB Strix Halo: compact Qwen4 MoE packs (~20-26 GB weights, demand-paged PLE) can fit 6-8 full
+            // 256K streams; dense ~14-18 GB packs fit 4 full 256K streams; larger packs step down smoothly.
             let cache_bytes = (CACHE_96G_MIB as u64) * BYTES_PER_MIB;
+            if ckpt.is_qwen4 && !ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 {
+                for &streams in &[8i64, 6, 4] {
+                    let cushion = if streams > 4 { WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 };
+                    let need = slot_bytes.saturating_mul(streams as u64).saturating_add(cache_bytes).saturating_add(cushion);
+                    if headroom >= need {
+                        return Some(UmaDefaults {
+                            class: host.class,
+                            streams,
+                            ctx: CTX_DEFAULT,
+                            short_streams: 0,
+                            short_ctx: 0,
+                            conversation_cache_mib: CACHE_96G_MIB,
+                            host_reserve_mib: reserve_mib,
+                        });
+                    }
+                }
+            }
             if ckpt.is_qwen4_dense && ckpt.weights_bytes > 0 && headroom >= slot_bytes.saturating_mul(4).saturating_add(cache_bytes) {
                 Some(UmaDefaults {
                     class: host.class,
@@ -448,7 +523,7 @@ mod tests {
             is_hy4: false,
             is_inkling2: false,
             inkling2_config: None,
-            slot_256k_bytes: FULL_SLOT_256K_BYTES,
+            slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
         let fn_305 = CheckpointFootprint {
             weights_bytes: 70 * BYTES_PER_GIB,
@@ -458,7 +533,7 @@ mod tests {
             is_hy4: false,
             is_inkling2: false,
             inkling2_config: None,
-            slot_256k_bytes: FULL_SLOT_256K_BYTES,
+            slot_256k_bytes: flashnext_slot_256k_bytes(true),
         };
         let hy4 = CheckpointFootprint {
             weights_bytes: 20 * BYTES_PER_GIB,
@@ -468,17 +543,37 @@ mod tests {
             is_hy4: true,
             is_inkling2: false,
             inkling2_config: None,
-            slot_256k_bytes: FULL_SLOT_256K_BYTES,
+            slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
         };
 
         let d128_q4 = recommend_defaults(&host_128, &q4_408, true).unwrap();
-        assert_eq!(d128_q4.streams, 4);
+        assert_eq!(d128_q4.streams, 12);
         assert_eq!(d128_q4.ctx, 262144);
         assert_eq!(d128_q4.conversation_cache_mib, 9700);
 
+        // Under CRUCIBLE_PLE_HOST=1, demand-paged PLE (20 GiB) is not double-charged against UMA headroom;
+        // with ple_host=false (GPU-resident PLE), ple_bytes IS charged and reduces auto-fitted streams.
+        let q4_fp8_ple20 = CheckpointFootprint {
+            weights_bytes: 37 * BYTES_PER_GIB,
+            ple_bytes: 20 * BYTES_PER_GIB,
+            is_qwen4: true,
+            is_qwen4_dense: false,
+            is_hy4: false,
+            is_inkling2: false,
+            inkling2_config: None,
+            slot_256k_bytes: qwen4_moe_slot_256k_bytes(true),
+        };
+        assert!(q4_fp8_ple20.slot_256k_bytes < 6_000_000_000, "compact Qwen4 MoE slot must be ~5.45 GiB, not 7 GiB");
+        let d128_ple_host = recommend_defaults(&host_128, &q4_fp8_ple20, true).unwrap();
+        let d128_ple_gpu = recommend_defaults(&host_128, &q4_fp8_ple20, false).unwrap();
+        assert!(d128_ple_host.streams >= 8, "ple_host=true should fit >=8 streams: {d128_ple_host:?}");
+        assert!(
+            d128_ple_gpu.streams < d128_ple_host.streams,
+            "ple_host=false must charge GPU PLE and fit fewer streams: gpu={d128_ple_gpu:?} host={d128_ple_host:?}"
+        );
+
         let d96_q4 = recommend_defaults(&host_96, &q4_408, true).unwrap();
-        assert_eq!(d96_q4.streams, 3);
-        assert_eq!(d96_q4.short_streams, 1);
+        assert!(d96_q4.streams >= 6, "96 GB with 20 GiB Qwen4 EXL3 + ple_host=true fits >=6 streams: {d96_q4:?}");
         assert_eq!(d96_q4.conversation_cache_mib, 4096);
 
         let d96_fn = recommend_defaults(&host_96, &fn_305, true).unwrap();

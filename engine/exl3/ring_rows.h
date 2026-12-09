@@ -21,7 +21,8 @@ constexpr int kRowWords = kChunk * 8;  // one row's activations for one chunk
 // 21.5 KB), 16 for a packed pass. A wide copy span (copy-e, R 17..kRingRowsMax) stages R rounded up to 8 rows: the
 // engine does not launch it yet; bench/copy_rows.hip measures it. R <= 16 keeps its code.
 constexpr int kRingRowsMax = 32;
-constexpr int StageRows(int R) { return R <= kMaxRows ? kMaxRows : R <= kPackedRows ? kPackedRows : (R + 7) / 8 * 8; }
+constexpr int kRingChunkRows = 16;
+constexpr int StageRows(int R) { return R <= kMaxRows ? kMaxRows : R <= kRingChunkRows ? kRingChunkRows : (R + 7) / 8 * 8; }
 constexpr int SlotWordsRows(int R) { return kSlotWords + StageRows(R) * kRowWords; }
 // Activation vectors (uint4) per loader lane: 8 per row, 64 loader lanes.
 constexpr int XVecsPerLane(int R) { return StageRows(R) * 8 / (32 * kLoaders); }
@@ -30,7 +31,7 @@ constexpr int XVecsPerLane(int R) { return StageRows(R) * 8 / (32 * kLoaders); }
 // address forms). The slot layout is the same for both.
 template <int K, int R, bool Front = true>
 __device__ __forceinline__ void Load(const LinJob& job, const GemvItem& item, uint32_t* payload,
-                                     lin_ring::Control& control, uint32_t base_seq) {
+                                     lin_ring::Control& control, uint32_t base_seq, int row_off = 0) {
   constexpr int T = 8 * K, ColVectors = kChunk * T / 4;
   constexpr int VectorsPerLane = kConsumers * ColVectors / (32 * kLoaders);
   constexpr int SW = SlotWordsRows(R), XV = XVecsPerLane(R);
@@ -44,7 +45,7 @@ __device__ __forceinline__ void Load(const LinJob& job, const GemvItem& item, ui
   // Activation vector v: row v / 8, words (v % 8) * 4 .. + 3 of the chunk.
   // Lane vector k is v = xv + 64 k.
   const int xv = loader * 32 + lane, xo = (xv & 7) * 4;
-  const uint32_t xbytes = (uint32_t)R * A * 8 * 4;
+  const uint32_t xbytes = (uint32_t)job.R * A * 8 * 4;
   const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(job.xh), xbytes);
   auto ld = [&](int seq, int v) -> uint4 {
     const int vi = v * 64 + loader * 32 + lane;
@@ -62,8 +63,8 @@ __device__ __forceinline__ void Load(const LinJob& job, const GemvItem& item, ui
     return *reinterpret_cast<const uint4*>(&raw);
   };
   auto ldx = [&](int seq, int k) -> uint4 {
-    const int xr = (xv + 64 * k) >> 3;
-    const int vo = xr < R ? (xr * A * 8 + (a0 + seq * kChunk) * 8 + xo) * 4 : (int)xbytes;
+    const int lr = (xv + 64 * k) >> 3;
+    const int vo = lr < R ? ((row_off + lr) * A * 8 + (a0 + seq * kChunk) * 8 + xo) * 4 : (int)xbytes;
     const auto raw = __builtin_amdgcn_raw_buffer_load_b128(xrs, vo, 0, 0);
     return *reinterpret_cast<const uint4*>(&raw);
   };
@@ -110,7 +111,7 @@ __device__ __forceinline__ void Load(const LinJob& job, const GemvItem& item, ui
 
 template <int K, int R>
 __device__ __forceinline__ void Compute(const LinJob& job, const GemvItem& item, const uint32_t* payload,
-                                        lin_ring::Control& control, uint32_t base_seq) {
+                                        lin_ring::Control& control, uint32_t base_seq, int row_off = 0) {
   constexpr int T = 8 * K;
   const int lane = threadIdx.x & 31, cw = __builtin_amdgcn_readfirstlane((threadIdx.x >> 5) - kLoaders);
   const int span = job.I / 16 / job.S, q = lane & 3;
@@ -157,11 +158,11 @@ __device__ __forceinline__ void Compute(const LinJob& job, const GemvItem& item,
     }
     if (q == 0) {
       const int col = 16 * (item.b0 + cw) + lane / 4;
-      float* out = job.partial + (size_t)item.s * R * job.O;
+      float* out = job.partial + (size_t)item.s * job.R * job.O;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        out[r * job.O + col] = acc[r][0];
-        out[r * job.O + col + 8] = acc[r][1];
+        out[(row_off + r) * job.O + col] = acc[r][0];
+        out[(row_off + r) * job.O + col + 8] = acc[r][1];
       }
     }
   }
@@ -169,16 +170,17 @@ __device__ __forceinline__ void Compute(const LinJob& job, const GemvItem& item,
 
 template <int R, bool Front, size_t N = 0>
 __device__ __forceinline__ void LoadAny(int K, const LinJob& job, const GemvItem& item, uint32_t* payload,
-                                       lin_ring::Control& control, uint32_t seq) {
-  if (K == kSupportedDecodeK[N]) Load<kSupportedDecodeK[N], R, Front>(job, item, payload, control, seq);
-  else if constexpr (N + 1 < kSupportedDecodeK.size()) LoadAny<R, Front, N + 1>(K, job, item, payload, control, seq);
+                                       lin_ring::Control& control, uint32_t seq, int row_off = 0) {
+  if (K == kSupportedDecodeK[N]) Load<kSupportedDecodeK[N], R, Front>(job, item, payload, control, seq, row_off);
+  else if constexpr (N + 1 < kSupportedDecodeK.size()) LoadAny<R, Front, N + 1>(K, job, item, payload, control, seq, row_off);
 }
 
 template <int R, size_t N = 0>
 __device__ __forceinline__ void ComputeAny(int K, const LinJob& job, const GemvItem& item,
-                                          const uint32_t* payload, lin_ring::Control& control, uint32_t seq) {
-  if (K == kSupportedDecodeK[N]) Compute<kSupportedDecodeK[N], R>(job, item, payload, control, seq);
-  else if constexpr (N + 1 < kSupportedDecodeK.size()) ComputeAny<R, N + 1>(K, job, item, payload, control, seq);
+                                          const uint32_t* payload, lin_ring::Control& control, uint32_t seq,
+                                          int row_off = 0) {
+  if (K == kSupportedDecodeK[N]) Compute<kSupportedDecodeK[N], R>(job, item, payload, control, seq, row_off);
+  else if constexpr (N + 1 < kSupportedDecodeK.size()) ComputeAny<R, N + 1>(K, job, item, payload, control, seq, row_off);
 }
 
 #ifdef QWEN4_MODEL_TARGET
@@ -188,7 +190,7 @@ constexpr int SlotWordsRowsWide(int R) { return kWideWeightWords + StageRows(R) 
 
 template <int K, int R, bool Front = true>
 __device__ __forceinline__ void LoadWide(const LinJob& job, const GemvItem& item, uint32_t* payload,
-                                         lin_ring::Control& control, uint32_t base_seq) {
+                                         lin_ring::Control& control, uint32_t base_seq, int row_off = 0) {
   constexpr int T = 8 * K, ColVectors = kChunk * T / 4;
   constexpr int VectorsPerLane = kConsumers * ColVectors / (32 * kLoaders);
   constexpr int SW = SlotWordsRowsWide(R), XV = XVecsPerLane(R);
@@ -201,7 +203,7 @@ __device__ __forceinline__ void LoadWide(const LinJob& job, const GemvItem& item
   const auto rs = StreamRsrc(job.tiles, bytes);
   const int items = job.S * (job.O / 128), idx = item.s * (job.O / 128) + item.b0 / 8;
   const int xv = loader * 32 + lane, xo = (xv & 7) * 4;
-  const uint32_t xbytes = (uint32_t)R * A * 8 * 4;
+  const uint32_t xbytes = (uint32_t)job.R * A * 8 * 4;
   const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(job.xh), xbytes);
   auto ld = [&](int seq, int v) -> uint4 {
     const int vi = v * 64 + loader * 32 + lane;
@@ -219,8 +221,8 @@ __device__ __forceinline__ void LoadWide(const LinJob& job, const GemvItem& item
     return *reinterpret_cast<const uint4*>(&raw);
   };
   auto ldx = [&](int seq, int k) -> uint4 {
-    const int xr = (xv + 64 * k) >> 3;
-    const int vo = xr < R ? (xr * A * 8 + (a0 + seq * kChunk) * 8 + xo) * 4 : (int)xbytes;
+    const int lr = (xv + 64 * k) >> 3;
+    const int vo = lr < R ? ((row_off + lr) * A * 8 + (a0 + seq * kChunk) * 8 + xo) * 4 : (int)xbytes;
     const auto raw = __builtin_amdgcn_raw_buffer_load_b128(xrs, vo, 0, 0);
     return *reinterpret_cast<const uint4*>(&raw);
   };
@@ -272,7 +274,7 @@ __device__ __forceinline__ void LoadWide(const LinJob& job, const GemvItem& item
 
 template <int K, int R>
 __device__ __forceinline__ void ComputeWide(const LinJob& job, const GemvItem& item, const uint32_t* payload,
-                                            lin_ring::Control& control, uint32_t base_seq) {
+                                            lin_ring::Control& control, uint32_t base_seq, int row_off = 0) {
   constexpr int T = 8 * K;
   const int lane = threadIdx.x & 31, cw = __builtin_amdgcn_readfirstlane((threadIdx.x >> 5) - kLoaders);
   const int span = job.I / 16 / job.S, q = lane & 3;
@@ -319,11 +321,11 @@ __device__ __forceinline__ void ComputeWide(const LinJob& job, const GemvItem& i
     }
     if (q == 0) {
       const int col = 16 * (item.b0 + cw) + lane / 4;
-      float* out = job.partial + (size_t)item.s * R * job.O;
+      float* out = job.partial + (size_t)item.s * job.R * job.O;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        out[r * job.O + col] = acc[r][0];
-        out[r * job.O + col + 8] = acc[r][1];
+        out[(row_off + r) * job.O + col] = acc[r][0];
+        out[(row_off + r) * job.O + col + 8] = acc[r][1];
       }
     }
   }
@@ -331,26 +333,27 @@ __device__ __forceinline__ void ComputeWide(const LinJob& job, const GemvItem& i
 
 template <int R, bool Front, size_t N = 0>
 __device__ __forceinline__ void LoadAnyWide(int K, const LinJob& job, const GemvItem& item, uint32_t* payload,
-                                           lin_ring::Control& control, uint32_t seq) {
+                                           lin_ring::Control& control, uint32_t seq, int row_off = 0) {
   if constexpr (N == 0) {
-    if (K == 7) { LoadWide<7, R, Front>(job, item, payload, control, seq); return; }
-    if (K == 8) { LoadWide<8, R, Front>(job, item, payload, control, seq); return; }
+    if (K == 7) { LoadWide<7, R, Front>(job, item, payload, control, seq, row_off); return; }
+    if (K == 8) { LoadWide<8, R, Front>(job, item, payload, control, seq, row_off); return; }
   }
-  if (K == kSupportedDecodeK[N]) LoadWide<kSupportedDecodeK[N], R, Front>(job, item, payload, control, seq);
+  if (K == kSupportedDecodeK[N]) LoadWide<kSupportedDecodeK[N], R, Front>(job, item, payload, control, seq, row_off);
   else if constexpr (N + 1 < kSupportedDecodeK.size())
-    LoadAnyWide<R, Front, N + 1>(K, job, item, payload, control, seq);
+    LoadAnyWide<R, Front, N + 1>(K, job, item, payload, control, seq, row_off);
 }
 
 template <int R, size_t N = 0>
 __device__ __forceinline__ void ComputeAnyWide(int K, const LinJob& job, const GemvItem& item,
-                                              const uint32_t* payload, lin_ring::Control& control, uint32_t seq) {
+                                              const uint32_t* payload, lin_ring::Control& control, uint32_t seq,
+                                              int row_off = 0) {
   if constexpr (N == 0) {
-    if (K == 7) { ComputeWide<7, R>(job, item, payload, control, seq); return; }
-    if (K == 8) { ComputeWide<8, R>(job, item, payload, control, seq); return; }
+    if (K == 7) { ComputeWide<7, R>(job, item, payload, control, seq, row_off); return; }
+    if (K == 8) { ComputeWide<8, R>(job, item, payload, control, seq, row_off); return; }
   }
-  if (K == kSupportedDecodeK[N]) ComputeWide<kSupportedDecodeK[N], R>(job, item, payload, control, seq);
+  if (K == kSupportedDecodeK[N]) ComputeWide<kSupportedDecodeK[N], R>(job, item, payload, control, seq, row_off);
   else if constexpr (N + 1 < kSupportedDecodeK.size())
-    ComputeAnyWide<R, N + 1>(K, job, item, payload, control, seq);
+    ComputeAnyWide<R, N + 1>(K, job, item, payload, control, seq, row_off);
 }
 #endif  // QWEN4_MODEL_TARGET
 
@@ -364,7 +367,8 @@ __device__ __forceinline__ void ComputeAnyWide(int K, const LinJob& job, const G
 // stay in engine order); every span must be a multiple of kChunk.
 template <int R, bool Front = true>
 __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restrict__ jobs,
-                                                        const GemvItem* __restrict__ items, int n, bool out) {
+                                                        const GemvItem* __restrict__ items, int n, bool out,
+                                                        int row_off = 0) {
   static_assert(R >= 1 && R <= ring_rows::kRingRowsMax);
   __shared__ lin_ring::Control control;
   __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRows(R)];
@@ -380,7 +384,7 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
     for (int it = blockIdx.x; it < n; it += gridDim.x) {
       const GemvItem item = items[it];
       const LinJob& job = jobs[item.job];
-      ring_rows::LoadAny<R, Front>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq);
+      ring_rows::LoadAny<R, Front>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
       seq += lin_ring::Chunks(job);
     }
     return;
@@ -390,7 +394,7 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
   for (int it = blockIdx.x; it < n; it += gridDim.x) {
     const GemvItem item = items[it];
     const LinJob& job = jobs[item.job];
-    ring_rows::ComputeAny<R>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq);
+    ring_rows::ComputeAny<R>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
     seq += lin_ring::Chunks(job);
     if (!out) continue;
     // Arrival order selects the writer, never the reduction order.
@@ -409,7 +413,7 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
     lin_ring::ConsumerBarrier(&arrived, ++round, lane);
     if (last && cw < R) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-      for (int r = cw; r < R; r += lin_ring::kConsumers) LinWriteBlock(job, r, item.b0 / 8);
+      for (int r = cw; r < R; r += lin_ring::kConsumers) LinWriteBlock(job, row_off + r, item.b0 / 8);
     }
   }
 }
@@ -418,7 +422,8 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
 // Wide (K7/K8) R-row ring kernel: Qwen4-only symbol so Flash-Next and narrow K <= 6 ISA stay identical to the v0.42.9 narrow ring.
 template <int R, bool Front = true>
 __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __restrict__ jobs,
-                                                            const GemvItem* __restrict__ items, int n, bool out) {
+                                                            const GemvItem* __restrict__ items, int n, bool out,
+                                                            int row_off = 0) {
   static_assert(R >= 1 && R <= ring_rows::kRingRowsMax);
   __shared__ lin_ring::Control control;
   __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRowsWide(R)];
@@ -434,7 +439,7 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
     for (int it = blockIdx.x; it < n; it += gridDim.x) {
       const GemvItem item = items[it];
       const LinJob& job = jobs[item.job];
-      ring_rows::LoadAnyWide<R, Front>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq);
+      ring_rows::LoadAnyWide<R, Front>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
       seq += lin_ring::Chunks(job);
     }
     return;
@@ -444,7 +449,7 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
   for (int it = blockIdx.x; it < n; it += gridDim.x) {
     const GemvItem item = items[it];
     const LinJob& job = jobs[item.job];
-    ring_rows::ComputeAnyWide<R>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq);
+    ring_rows::ComputeAnyWide<R>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
     seq += lin_ring::Chunks(job);
     if (!out) continue;
     __threadfence();
@@ -461,7 +466,7 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
     lin_ring::ConsumerBarrier(&arrived, ++round, lane);
     if (last && cw < R) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-      for (int r = cw; r < R; r += lin_ring::kConsumers) LinWriteBlock(job, r, item.b0 / 8);
+      for (int r = cw; r < R; r += lin_ring::kConsumers) LinWriteBlock(job, row_off + r, item.b0 / 8);
     }
   }
 }

@@ -68,6 +68,7 @@ engine/generation.h	engine/runtime/generation.h	runtime	Greedy decode and verifi
 engine/geometry.h	engine/model/flashnext/geometry.h	model/flashnext	Model config leaf (named geometry). Every layer may include it.	Config leaf exception: any module may include it; it includes nothing.
 engine/hc_wmma.h	engine/layers/hc_wmma.h	layers	Decode HC read on WMMA.	
 engine/hc_int8.h	engine/layers/hc_int8.h	layers	Int8 HC weights: layout and host quantizer (CRUCIBLE_HC_WMMA=2).	
+engine/layers/bf16_dispatch.h	engine/layers/bf16_dispatch.h	layers	Pure-host BF16 linear decode/prefill dispatch rule (keeps R<=kPackedRows on bit-exact <=16-row GEMV).	
 engine/layers/hc_wmma2.h	engine/layers/hc_wmma2.h	layers	Decode HC read on WMMA, exact rewrite (column groups, fragment order).	
 engine/layers/hc_mix_hi.h	engine/layers/hc_mix_hi.h	layers	CRUCIBLE_HC_MIX_HI switch (HC mix with the fp16 high half of t only): read, row blocks, the VALU-read refusal.	
 engine/layers/prefill_hc_hi.h	engine/layers/prefill_hc_hi.h	layers	Bulk prefill HC mid and mix launchers, and the high-half mix kernel (CRUCIBLE_HC_MIX_HI).	

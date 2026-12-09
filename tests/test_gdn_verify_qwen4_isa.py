@@ -86,8 +86,8 @@ def _compile_gdn_verify_asm(tmp_path: Path, qwen4: bool) -> str:
         + '#include "engine/layers/gdn_verify.h"\n'
         + "namespace crucible {\n"
         + "template __global__ void GdnVerifyKernel<4, false, GdnArgs, 0, 2, float>(GdnArgs);\n"
-        + "template __global__ void GdnVerifyKernel<4, false, PackedStateArgs<GdnArgs, kMaxRows>, 0, 2, float>("
-        + "PackedStateArgs<GdnArgs, kMaxRows>);\n"
+        + "template __global__ void GdnVerifyKernel<4, false, PackedStateArgs<GdnArgs, kMaxStreams>, 0, 2, float>("
+        + "PackedStateArgs<GdnArgs, kMaxStreams>);\n"
         + "template __global__ void GdnVerifyKernel<4, false, GdnArgs, 0, 2, uint16_t>(GdnArgs);\n"
         + "}\n"
     )

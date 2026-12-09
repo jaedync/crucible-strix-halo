@@ -667,12 +667,12 @@ inline Qwen4DenseSlotBytes EstimateQwen4DenseSlotBytes(const Qwen4DenseConfig& c
                   static_cast<uint64_t>(cfg.linear_value_head_dim)),
       scale_floats);
   const uint64_t gdn_state = DenseSatMul(gdn_state_elems, sizeof(float));
-  // Match fixed_state.h kGdnHistBytes (16 rows) and SequenceState::PendBytes (kPackedRows * (kdim+vdim+2)).
+  // Match fixed_state.h kGdnHistBytes (16 rows) and SequenceState::PendBytes (2*kMaxRows * (kdim+vdim+2)).
   const uint64_t gdn_hist = DenseSatMul(DenseSatMul(16ull, static_cast<uint64_t>(cfg.GdnQkvWidth())), sizeof(float));
   const uint64_t pend_cols = DenseSatAdd(
       DenseSatAdd(static_cast<uint64_t>(cfg.linear_key_head_dim), static_cast<uint64_t>(cfg.linear_value_head_dim)), 2ull);
   const uint64_t gdn_pend = DenseSatMul(
-      DenseSatMul(static_cast<uint64_t>(cfg.linear_num_value_heads), static_cast<uint64_t>(kPackedRows)),
+      DenseSatMul(static_cast<uint64_t>(cfg.linear_num_value_heads), static_cast<uint64_t>(2 * kMaxRows)),
       DenseSatMul(pend_cols, sizeof(float)));
 
   uint64_t qsa_total = DenseSatMul(qsa_layers, DenseQsaLayerSlotBytes(cfg, ctx, qsa_pool_bf16, compact_raw));

@@ -28,6 +28,8 @@ int main() {
   }
   assert(parse({"--streams","2"}).prefill_rows==kServePrefillAuto);
   assert(parse({"--streams","8","--prefill","4096"}).prefill_rows==4096);
+  assert(parse({"--streams","12","--prefill","4096"}).streams==12);
+  assert(parse({"--streams","16","--prefill","4096"}).streams==16);
   assert(parse({"--streams","1","--prefill","1024"}).prefill_rows==1024);
   assert(parse({"--streams","1","--prefill","0"}).prefill_rows==0);
   assert(parse({"--streams","1","--prefill","-1"}).prefill_rows==kServePrefillAuto);
@@ -109,7 +111,7 @@ int main() {
   assert(!parse({"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x"}).state_disk_fork);
   assert(parse({"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","/x",
                 "--state-disk-fork","1"}).state_disk_fork);
-  for (const auto args:std::vector<std::vector<std::string_view>>{
+  for (const auto& args:std::vector<std::vector<std::string_view>>{
       {"--streams","4","--state-dir","/x"},
       {"--streams","4","--conversation-cache-mib","64","--state-dir","/x"},
       {"--streams","4","--conversation-cache-mib","64","--session-replay","1","--state-dir","x"},
@@ -140,7 +142,7 @@ int main() {
     bool rejected=false;try {parse({"--streams","1","--prefill",value});}catch(const std::exception&){rejected=true;}
     assert(rejected);
   }
-  for (const auto args:std::vector<std::vector<std::string_view>>{{"--streams","0"},{"--streams","9"},{"--streams","1","--prefill"},{"--streams","1","--prefill","0","--prefill","1024"},{"--streams","1","--conversation-cache-mib","-1"},{"--streams","1","--conversation-cache-mib","131073"},{"--streams","1","--conversation-cache-mib","0","--conversation-cache-mib","0"},
+  for (const auto& args:std::vector<std::vector<std::string_view>>{{"--streams","0"},{"--streams","17"},{"--streams","1","--prefill"},{"--streams","1","--prefill","0","--prefill","1024"},{"--streams","1","--conversation-cache-mib","-1"},{"--streams","1","--conversation-cache-mib","131073"},{"--streams","1","--conversation-cache-mib","0","--conversation-cache-mib","0"},
       {"--streams","2","--short-streams","2","--short-ctx","64"},{"--streams","2","--short-streams","1"},
       {"--streams","2","--short-streams","1","--short-ctx","32768"},{"--streams","2","--short-ctx","64"},
       {"--streams","2","--short-streams","-1","--short-ctx","64"},{"--streams","2","--short-streams","1","--short-ctx","0"},

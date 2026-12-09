@@ -20,6 +20,7 @@
 
 namespace crucible {
 inline constexpr int kSpecSpanMax = 13;
+inline constexpr int kSpecSpanPendRows = 2 * kMaxRows;  // 16 pending GDN rows per head for solo verify spans
 inline constexpr int kPleSideRows = kSpecSpanMax - kMaxRows;  // span rows past the PLE ring's safe 8
 
 // nullptr, "" and "8": kMaxRows (off). "9".."13": that span. Anything else: -1 (the caller stops).
@@ -31,7 +32,7 @@ inline int ResolveSpecSpan(const char* v) {
   return -1;
 }
 // Pending GDN rows per head (the stride of SequenceState::gpend). The trunk stride is kMaxRows.
-inline constexpr int SpecPendRows(int span) { return span > kMaxRows ? kPackedRows : kMaxRows; }
+inline constexpr int SpecPendRows(int span) { return span > kMaxRows ? kSpecSpanPendRows : kMaxRows; }
 // The draft depth of a request: the API maximum (7) means "as deep as the span allows".
 inline constexpr int SpanDraftDepth(int spec, int span) { return span > kMaxRows && spec == kMaxRows - 1 ? span - 1 : spec; }
 // One verify pass: a lone span may hold `span` rows; spans of a packed pass keep kMaxRows each.

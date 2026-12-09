@@ -239,7 +239,7 @@
     // GDN spans share one launch, one grid row per span. Each block reads
     // only its span's arguments, so the arithmetic equals the per-span launches.
     if (!L.attn && verify_spans_.size()>1) {
-      PackedStateArgs<GdnArgs,kMaxRows> args{};
+      PackedStateArgs<GdnArgs,kMaxStreams> args{};
       for (size_t i=0;i<verify_spans_.size();++i) {
         const auto& span=verify_spans_[i];
         args.rows[i]=GdnRow(li,L,G,span.rows,span.pos,span.replay,span.commit,*sequences_[span.stream],span.row);
@@ -249,9 +249,9 @@
       if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,G.state_cache,0,gdn_state_bf16_);
       else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,G.state_cache,0,gdn_state_bf16_);
       else if (gdn_state_bf16_) {
-        if (G.state_cache==6) GdnKernel<4,true,PackedStateArgs<GdnArgs,kMaxRows>,uint16_t><<<grid,256>>>(args);
-        else if (G.state_cache==4) GdnKernel<4,false,PackedStateArgs<GdnArgs,kMaxRows>,uint16_t><<<grid,256>>>(args);
-        else GdnKernel<0,false,PackedStateArgs<GdnArgs,kMaxRows>,uint16_t><<<grid,256>>>(args);
+        if (G.state_cache==6) GdnKernel<4,true,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);
+        else if (G.state_cache==4) GdnKernel<4,false,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);
+        else GdnKernel<0,false,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);
       } else if (G.state_cache==6) GdnKernel<4,true><<<grid,256>>>(args);
       else if (G.state_cache==4) GdnKernel<4><<<grid,256>>>(args);
       else GdnKernel<0><<<grid,256>>>(args);
@@ -310,6 +310,7 @@
     PackedQsaArgs p{},top{},pass{};
     std::vector<QsaArgs> scratch_top;
     const unsigned spans=verify_spans_.size();
+    if (spans>unsigned(kMaxStreams)) throw std::logic_error("packed QSA exceeds kMaxStreams spans");
     int rows=0,blocks=0,ntop=0,npass=0;
     for (unsigned i=0;i<spans;++i) {
       const auto& span=verify_spans_[i];

@@ -10,6 +10,8 @@ int main() {
   assert((ParseBatchCommand(R"({"op":"verify_step","request_ids":[4,2]})", 32).request_ids == std::vector<uint64_t>{4, 2}));
   const auto step = ParseBatchCommand(R"({"request_ids":[2,1],"op":"step"})", 32);
   assert(step.request_ids == std::vector<uint64_t>({2,1}));
+  const auto step16 = ParseBatchCommand(R"({"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]})", 32);
+  assert(step16.request_ids.size() == 16);
   const auto close = ParseBatchCommand(R"({"op":"close","request_id":2})", 32);
   assert(close.request_id == 2);
   const auto plain = ParseBatchCommand(R"({"op":"prefill","request_id":5})", 32);
@@ -72,7 +74,7 @@ int main() {
     R"({"op":"spec_step","request_ids":[1]})",
     R"({"op":"open","request_id":1,"request":{"ids":[1]}})",
     R"({"op":"open","request_id":-1,"request":{"ids":[1],"spec":0}})",
-    R"({"op":"step","request_ids":[1,2,3,4,5,6,7,8,9]})",
+    R"({"op":"step","request_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]})",
     R"({"op":"close","request_id":1} [])"
   }) {
     try { ParseBatchCommand(bad, 32); assert(false); } catch (const std::runtime_error&) {}

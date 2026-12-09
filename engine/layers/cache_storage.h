@@ -105,12 +105,11 @@ static_assert(QsaPoolElemsDim<128>(256) == QsaPoolElems(256));
 #undef CACHE_STORAGE_HD
 
 inline bool CompactStateFlag(const char* value) {
-  if (!value || std::string_view(value) == "0") return false;
-  if (std::string_view(value) == "1") return true;
+  if (!value || std::string_view(value) == "1") return true;
+  if (std::string_view(value) == "0") return false;
   throw std::invalid_argument("CRUCIBLE_COMPACT_STATE must be 0 or 1");
 }
-// The engine's view of the flag. The train 3 failure came from mismatched check
-// commands; matched checks pass. It stays opt-in.
+// Compact storage is default on (saves 1.25 GiB/slot on Qwen4-35B-A3B at 256K); CRUCIBLE_COMPACT_STATE=0 opts out.
 inline bool EngineCompactState(const char* value) {
   return CompactStateFlag(value);
 }
