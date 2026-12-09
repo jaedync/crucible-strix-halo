@@ -228,10 +228,14 @@ class Glm5NextHostServe final : public ServeBackend {
         short_ctx = ParseStrictIntArg(need_val("--short-ctx"), 1, cfg_.geom.max_position_embeddings, "--short-ctx");
       } else if (a == "--prefill") {
         prefill_rows = ParseStrictIntArg(need_val("--prefill"), 1, kGlm5NextMaxPrefillRows, "--prefill");
+      } else if (a == "--vision") {
+        (void)ParseStrictIntArg(need_val("--vision"), 0, 1, "--vision");
+      } else if (a == "--session-replay") {
+        (void)ParseStrictIntArg(need_val("--session-replay"), 0, 1, "--session-replay");
       } else if (a == "--conversation-cache-mib" || a == "--host-reserve-mib" || a == "--mtp-window" ||
-                 a == "--state-dir" || a == "--fit" || a == "--session-replay") {
+                 a == "--state-dir" || a == "--fit") {
         (void)need_val(a.c_str());
-      } else if (a == "--batched" || a == "--no-mtp" || a == "--vision") {
+      } else if (a == "--batched" || a == "--no-mtp") {
         continue;
       } else {
         throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "glm5next serve: unsupported flag " + a);

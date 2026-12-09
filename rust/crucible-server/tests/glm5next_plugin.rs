@@ -367,6 +367,7 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         "--prefill".to_string(),
         "512".to_string(),
         "--vision".to_string(),
+        "1".to_string(),
         "--session-replay".to_string(),
         "0".to_string(),
     ];

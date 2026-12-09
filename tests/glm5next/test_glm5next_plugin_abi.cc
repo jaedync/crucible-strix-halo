@@ -197,14 +197,14 @@ int main(int argc, char** argv) {
     CHECK(p.engine_free(eng) == CRUCIBLE_OK);
   }
 
-  // Batch-v1 serve handshake: ready -> ping -> shutdown -> stop (including --vision and --session-replay flags).
+  // Batch-v1 serve handshake: ready -> ping -> shutdown -> stop (including --vision 1 and --session-replay 0).
   {
-    const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "32", "--vision", "--session-replay", "0"};
+    const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "32", "--vision", "1", "--session-replay", "0"};
     crucible_serve_cfg_t scfg{};
     scfg.struct_size = sizeof(scfg);
     scfg.checkpoint = tiny_s.c_str();
     scfg.args = args;
-    scfg.n_args = 9;
+    scfg.n_args = 10;
     std::vector<std::string> lines;
     crucible_serve_t* srv = nullptr;
     int32_t exit_code = -1;
@@ -232,6 +232,27 @@ int main(int argc, char** argv) {
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
     CHECK(stop_code == 0);
+  }
+
+  // Review R2-H1 regression: --vision takes an integer 0|1; reject "--vision 2" and bare "--vision".
+  {
+    const std::vector<std::vector<const char*>> bad_vision = {
+        {"--ctx", "64", "--streams", "1", "--vision", "2"},
+        {"--ctx", "64", "--streams", "1", "--vision"},
+    };
+    for (const auto& a : bad_vision) {
+      crucible_serve_cfg_t scfg{};
+      scfg.struct_size = sizeof(scfg);
+      scfg.checkpoint = tiny_s.c_str();
+      scfg.args = a.data();
+      scfg.n_args = a.size();
+      std::vector<std::string> lines;
+      crucible_serve_t* srv = nullptr;
+      int32_t exit_code = 0;
+      CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_E_INVALID_ARGUMENT);
+      CHECK(srv == nullptr);
+      CHECK(exit_code == 2);
+    }
   }
 
   fs::remove_all(tmp);
