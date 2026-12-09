@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.43.1` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.43.2` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -75,12 +75,16 @@ lower `--ctx` automatically), and `--clamp-max-tokens` enabled (use `--no-clamp-
 allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
 draft head instead of the larger `exl3` draft head.
 
-`build/crucible fetch-mtp` and `tools/fetch_qwen4_mtp_bf16.py` use HTTP Range requests against the pinned
-`Qwen/Qwen4-35B-A3B-FP8` commit `4d35041fcd017a5608bd83bb65388757919d029c` to fetch only the 8.4 MB BF16
-`mtp.fc_hidden.weight` tensor (verified by SHA-256 `ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef`)
-into `mtp_fc_hidden_bf16.safetensors` (or extract it offline with `--from-local DIR`).
-`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` quantizes `mtp.fc_hidden` to 5-bit EXL3, which lowers MTP acceptance; adding
-this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s greedy decode.
+`build/crucible fetch-mtp` and `tools/fetch_qwen4_mtp_bf16.py` probe the checkpoint's MTP revision (`pre-1207` vs
+Dec 7 `1207`) before fetching the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor into `mtp_fc_hidden_bf16.safetensors`
+(using pinned Hugging Face commits and fail-closed SHA-256 verification, or `--from-local DIR` offline), so `1207`
+packs are never overwritten with pre-1207 weights. You can also place an official Dec 7 (`1207`) BF16/FP8
+`mtp4.safetensors` sidecar directly inside a Qwen4 EXL3 checkpoint folder; Crucible detects revision `1207`, skips
+`mtp_fc_hidden_bf16.safetensors`, prunes stale `mtp.*` index entries, and loads the mixed-format MTP layer cleanly.
+From `v0.43.2`, `CRUCIBLE_COMPACT_STATE=1` and `CRUCIBLE_QSA_POOL_BF16=auto` (BF16 `ik_pool` on EXL3, FP32 preserved on
+FP8) are enabled by default, `--dflash` uses block-64 Q8 weights with calibrated `--draft-q 0.15` (`--draft-q 0`
+disables trimming), and default-flag `build/crucible serve` auto-fits up to `12 x 262,144` sessions on a 128 GB UMA host
+with `EXL3 4.08bpw`.
 
 ### Batch exactness
 

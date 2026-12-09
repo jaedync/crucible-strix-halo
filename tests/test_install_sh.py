@@ -906,7 +906,7 @@ class MachineCheckTest(InstallTestCase):
         self.no_download(r)
 
     def test_bad_setup_options_stop_before_any_download(self):
-        for args, word in ((("--pack", "9.99"), "--pack"), (("--streams", "9"), "--streams"), (("--port", "x"), "--port"),
+        for args, word in ((("--pack", "9.99"), "--pack"), (("--streams", "17"), "--streams"), (("--port", "x"), "--port"),
                            (("--no-such-flag",), "--no-such-flag"), (("--service",), "--service"),
                            (("--service=maybe",), "--service"), (("--smoke=1",), "--smoke")):
             for mode in ((), ("--dry-run",)):
@@ -955,7 +955,7 @@ class MachineCheckTest(InstallTestCase):
                     self.no_download(r)
 
     def test_a_ranged_number_too_large_for_the_shell_gets_the_range_message(self):
-        for args, text in ((("--streams", "99999999999999999999"), "--streams must be from 1 to 8, not 99999999999999999999."),
+        for args, text in ((("--streams", "99999999999999999999"), "--streams must be from 1 to 16, not 99999999999999999999."),
                            (("--state-write-gib-day=9223372036854775808",),
                             "--state-write-gib-day must be from 0 to 65536, not 9223372036854775808.")):
             with self.subTest(args=args):

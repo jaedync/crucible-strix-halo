@@ -15,7 +15,7 @@ TOOL = ROOT / "tools/setup_options.py"
 class TableTest(unittest.TestCase):
     def test_the_table_names_each_option_of_setup_with_its_kind(self):
         options = setup_options.table()
-        for name, kind in (("--pack", "choice:3.05,4.05,4.18"), ("--streams", "int:1-8"), ("--yes", "flag"), ("-y", "flag"),
+        for name, kind in (("--pack", "choice:3.05,4.05,4.18"), ("--streams", "int:1-16"), ("--yes", "flag"), ("-y", "flag"),
                            ("--port", "int"), ("--bind", "value"), ("--state-write-gib-day", "int:0-65536")):
             self.assertEqual(options[name], kind, name)
 
