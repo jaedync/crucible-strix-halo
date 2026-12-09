@@ -34,7 +34,7 @@ __device__ __forceinline__ float DevE4m3FnToF32(uint8_t b) {
   const int exp = (b >> 3) & 0x0Fu;
   const int mant = b & 0x07u;
   if (exp == 0) return sign * ldexpf(static_cast<float>(mant), -9);
-  if (exp == 15 && mant == 7) return 0.0f;
+  if (exp == 15 && mant == 7) return nanf("");
   return sign * ldexpf(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
 }
 
@@ -137,7 +137,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
     int n_heads, int qk_dim, int v_dim, int kv_lora_rank,
     float* __restrict__ out_hxv) {
   const int h = static_cast<int>(blockIdx.x);
-  if (h >= n_heads || n_sel <= 0 || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) return;
+  if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || v_dim <= 0 || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) {
+    return;
+  }
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -236,7 +238,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaDecompressedKernel(
     int n_heads, int qk_dim, int v_dim, int kv_lora_rank,
     float* __restrict__ out_hxv) {
   const int h = static_cast<int>(blockIdx.x);
-  if (h >= n_heads || n_sel <= 0 || qk_dim > kMlaMaxHeadDim || v_dim > kMlaMaxHeadDim) return;
+  if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || v_dim <= 0 || kv_lora_rank <= 0 ||
+      qk_dim > kMlaMaxHeadDim || v_dim > kMlaMaxHeadDim) {
+    return;
+  }
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -332,14 +337,16 @@ __global__ void __launch_bounds__(128) Glm5NextDsaInterleavedRopeKernel(
 }
 
 // DSA kpool=4 block compression: compresses [n_blocks] groups of up to kpool indexer keys using learned APE + gate.
+// Note (Phase 2 real-weight parity): real sc_2.60bpw stores index_kpool_compress_gate as F16 [index_head_dim, hidden_size].
 // Grid: n_blocks blocks, Block: 128 threads.
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
     const float* __restrict__ k_lxd, const float* __restrict__ ape_pxd,
     const float* __restrict__ gate_p, int seq_len, int kpool, int dim,
     float* __restrict__ out_pool_bxd) {
+  if (seq_len <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int b = static_cast<int>(blockIdx.x);
   const int n_blocks = (seq_len + kpool - 1) / kpool;
-  if (b >= n_blocks || kpool <= 0 || kpool > kDsaMaxKpool) return;
+  if (b >= n_blocks) return;
 
   const int t0 = b * kpool;
   const int count = ((t0 + kpool) <= seq_len) ? kpool : (seq_len - t0);

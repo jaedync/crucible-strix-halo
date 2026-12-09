@@ -369,6 +369,26 @@ void TestMoeAndMtpParity(std::mt19937& rng) {
   CheckParity("MoE 288->8 router ID mismatches", float(id_diff), 0.0f);
   CheckParity("MoE 288->8 router weights", MaxAbsDiff(cpu_r.expert_weights, d_rw.ToHost()), 1e-6f);
 
+  // Regression (HIGH-5): malformed router preconditions must early-return without touching outputs or trapping.
+  {
+    DevBuf<int> d_sentinel_ids(std::vector<int>(static_cast<size_t>(K), -99));
+    DevBuf<float> d_sentinel_w(std::vector<float>(static_cast<size_t>(K), -99.0f));
+    // n_group > n_experts, non-divisible n_experts % n_group, and top_k > per_group * topk_group.
+    hipLaunchKernelGGL(Glm5NextMoeRouterNoAuxTcKernel, dim3(1), dim3(256), 0, nullptr,
+                       d_logits.ptr, d_cbias.ptr, 1, 4, 2, 8, 1, 1, 2.5f, d_sentinel_ids.ptr, d_sentinel_w.ptr);
+    hipLaunchKernelGGL(Glm5NextMoeRouterNoAuxTcKernel, dim3(1), dim3(256), 0, nullptr,
+                       d_logits.ptr, d_cbias.ptr, 1, 7, 2, 2, 1, 1, 2.5f, d_sentinel_ids.ptr, d_sentinel_w.ptr);
+    hipLaunchKernelGGL(Glm5NextMoeRouterNoAuxTcKernel, dim3(1), dim3(256), 0, nullptr,
+                       d_logits.ptr, d_cbias.ptr, 1, 8, 5, 4, 2, 1, 2.5f, d_sentinel_ids.ptr, d_sentinel_w.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto got_ids = d_sentinel_ids.ToHost();
+    int touched = 0;
+    for (int v : got_ids) {
+      if (v != -99) ++touched;
+    }
+    CheckParity("MoE invalid-precondition guard", float(touched), 0.0f);
+  }
+
   // Tiny sparse MoE + ungated shared expert + clamped SwiGLU + MTP layer-45 fusion parity.
   const int H = 32;
   const int I = 24;

@@ -200,7 +200,7 @@ void AddMlaTensors(std::vector<TensorSpec>& out, const std::string& lp, const Gl
   out.push_back(MakeZeroTensor(ap + "indexer.k_norm.bias", "F32", {g.index_head_dim}));
   out.push_back(MakeZeroTensor(ap + "indexer.weights_proj.weight", "F32", {g.index_n_heads, g.hidden_size}));
   out.push_back(MakeZeroTensor(ap + "indexer.index_kpool_compress_ape", "F32", {g.index_kpool, g.index_head_dim}));
-  out.push_back(MakeZeroTensor(ap + "indexer.index_kpool_compress_gate", "F32", {g.index_kpool, g.index_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "indexer.index_kpool_compress_gate", "F16", {g.index_head_dim, g.hidden_size}));
 }
 
 void AddMoeTensors(std::vector<TensorSpec>& out, const std::string& lp, const Glm5NextGeometry& g, bool exl3) {
@@ -372,7 +372,8 @@ void TestSyntheticExl3AndDensePacks() {
     Expect(sum.num_vision_blocks_validated == cfg.vision.depth, "all vision blocks validated");
     Expect(sum.vision_exl3_split_blocks == cfg.vision.depth, "vision EXL3 split QKV detected");
     Expect(sum.vision_qkv_fallback_blocks == cfg.vision.depth, "vision redundant QKV validated");
-    Expect(sum.fp16_to_fp32_upcasts == 1, "F16 strict-FP32 upcast counted");
+    // Expect F16 strict-FP32 upcasts: 1 from layer 0 hc_attn_scale + 1 per MLA layer (layer 3 + MTP layer 4) gate.
+    Expect(sum.fp16_to_fp32_upcasts == 3, "F16 strict-FP32 upcasts counted");
     Expect(sum.total_tensors_validated == tensors.size(), "exact tensor count validated");
 
     const auto loaded = LoadTensorF32(ck, "model.language_model.norm.weight",
@@ -444,6 +445,70 @@ void TestSyntheticExl3AndDensePacks() {
     WriteSafetensorsCheckpoint(dir, tensors);
     st::Checkpoint ck(dir.string());
     ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "KDA f_a/f_b inner rank mismatch");
+  }
+
+  // 7. Regression (CRITICAL-1): half-integer EXL3 widths K2.5 (40 words) and K3.5 (56 words)
+  //    must pass on routed experts and fail closed on non-expert matrices and unsupported half widths.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    for (auto& t : tensors) {
+      if (t.name == "model.language_model.layers.3.mlp.experts.0.gate_proj.trellis") {
+        t = MakeZeroTensor(t.name, "I16", {cfg.geom.hidden_size / 16, cfg.geom.moe_intermediate_size / 16, 40});
+      } else if (t.name == "model.language_model.layers.3.mlp.experts.1.up_proj.trellis") {
+        t = MakeZeroTensor(t.name, "I16", {cfg.geom.hidden_size / 16, cfg.geom.moe_intermediate_size / 16, 56});
+      }
+    }
+    const auto dir = tmp_root / "exl3_half_width_experts_ok";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
+    bool saw_k25 = false;
+    bool saw_k35 = false;
+    for (const auto& lin : sum.linears) {
+      if (lin.prefix == "model.language_model.layers.3.mlp.experts.0.gate_proj" && lin.k == 25) saw_k25 = true;
+      if (lin.prefix == "model.language_model.layers.3.mlp.experts.1.up_proj" && lin.k == 35) saw_k35 = true;
+    }
+    Expect(saw_k25 && saw_k35, "routed experts accept K2.5 (40 words) and K3.5 (56 words)");
+  }
+
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    for (auto& t : tensors) {
+      if (t.name == "lm_head.trellis") {
+        t = MakeZeroTensor(t.name, "I16", {cfg.geom.hidden_size / 16, cfg.geom.vocab_size / 16, 40});
+      }
+    }
+    const auto dir = tmp_root / "exl3_half_width_non_expert_bad";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "half-integer K2.5 rejected on non-expert lm_head");
+  }
+
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    for (auto& t : tensors) {
+      if (t.name == "model.language_model.layers.3.mlp.experts.0.gate_proj.trellis") {
+        t = MakeZeroTensor(t.name, "I16", {cfg.geom.hidden_size / 16, cfg.geom.moe_intermediate_size / 16, 24});
+      }
+    }
+    const auto dir = tmp_root / "exl3_half_width_unsupported_bad";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "unsupported half-integer K1.5 (24 words) rejected");
+  }
+
+  // 8. Regression (CRITICAL-2): wrong index_kpool_compress_gate shape fails closed.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    for (auto& t : tensors) {
+      if (t.name == "model.language_model.layers.3.self_attn.indexer.index_kpool_compress_gate") {
+        t = MakeZeroTensor(t.name, "F32", {cfg.geom.index_kpool, cfg.geom.index_head_dim});
+      }
+    }
+    const auto dir = tmp_root / "exl3_bad_kpool_gate_shape";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "wrong index_kpool_compress_gate shape rejected");
   }
 
   std::filesystem::remove_all(tmp_root);

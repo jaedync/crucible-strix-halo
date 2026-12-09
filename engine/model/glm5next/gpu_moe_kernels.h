@@ -117,7 +117,11 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
     int norm_topk_prob, float routed_scaling_factor,
     int* __restrict__ out_ids_txk, float* __restrict__ out_weights_txk) {
   const int t = static_cast<int>(blockIdx.x);
-  if (t >= T || n_experts <= 0 || n_experts > kMoeMaxExperts || n_group <= 0 || n_group > kMoeMaxGroups) return;
+  if (t >= T || n_experts <= 0 || n_experts > kMoeMaxExperts || top_k <= 0 || top_k > n_experts ||
+      n_group <= 0 || n_group > kMoeMaxGroups || topk_group <= 0 || topk_group > n_group ||
+      (n_experts % n_group) != 0 || top_k > (n_experts / n_group) * topk_group) {
+    return;
+  }
 
   const int tid = static_cast<int>(threadIdx.x);
   const float* logits = logits_txe + static_cast<size_t>(t) * static_cast<size_t>(n_experts);
@@ -182,6 +186,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
           best_s = v;
         }
       }
+      if (best_e < 0) break;
       s_taken[best_e] = 1u;
       dst_ids[k] = best_e;
       denom += s_raw[best_e];

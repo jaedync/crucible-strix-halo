@@ -599,6 +599,8 @@ inline void ApplyInterleavedRope(float* x, int dim, int pos, float theta) {
 
 // Compresses a group of `count` (1..kpool) indexer key vectors [count, dim] using learned APE [kpool, dim]
 // and per-slot gate weights [kpool] (softmax-normalized over the `count` valid slots).
+// Note (Phase 2 real-weight parity): real sc_2.60bpw stores index_kpool_compress_gate as F16 [index_head_dim, hidden_size],
+// so Phase 2 projects token hidden states via index_kpool_compress_gate before block reduction.
 inline void DsaIndexerCompressBlock(const float* k_block_cxd, const float* ape_pxd, const float* gate_p,
                                     int count, int dim, float* out_d) {
   if (count <= 0) throw std::invalid_argument("glm5next: DsaIndexerCompressBlock count must be positive");

@@ -119,8 +119,38 @@ inline st::TensorInfo RequireFloatElemCount(st::Checkpoint& ck, const std::strin
   return ti;
 }
 
+inline int64_t CheckedMulInt64(int64_t a, int64_t b, const char* label) {
+  if (a < 0 || b < 0 || (a > 0 && b > std::numeric_limits<int64_t>::max() / a)) {
+    throw std::runtime_error(std::string("glm5_next pack: integer overflow computing ") + label);
+  }
+  return a * b;
+}
+
+inline int64_t CheckedAddInt64(int64_t a, int64_t b, const char* label) {
+  if (a < 0 || b < 0 || a > std::numeric_limits<int64_t>::max() - b) {
+    throw std::runtime_error(std::string("glm5_next pack: integer overflow computing ") + label);
+  }
+  return a + b;
+}
+
+// Width code of an EXL3 trellis with `words` int16 words per 16x16 tile (0 = unsupported).
+// Integer widths K=2..8 have 16*K words; half-integer widths K2.5 (code 25, 40 words) and
+// K3.5 (code 35, 56 words) are permitted on routed experts only (matching exl3/decode_support.h).
+inline int Glm5NextTrellisK(int64_t words, bool allow_half_width) noexcept {
+  if (words > 0 && words <= 8 * 13 && (words % 16) == 8) {
+    if (!allow_half_width) return 0;
+    const int code = static_cast<int>((words / 8 - 1) / 2) * 10 + 5;
+    return crucible::HalfDecodeK(code) ? code : 0;
+  }
+  if (words <= 0 || (words % 16) != 0) return 0;
+  const int64_t k = words / 16;
+  if (k > std::numeric_limits<int>::max()) return 0;
+  return crucible::LoadableDecodeK(static_cast<int>(k)) ? static_cast<int>(k) : 0;
+}
+
 inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
-                                         bool require_bias, bool allow_optional_bias, Glm5NextPackSummary& out) {
+                                         bool require_bias, bool allow_optional_bias, bool allow_half_width,
+                                         Glm5NextPackSummary& out) {
   if (in_dim <= 0 || out_dim <= 0 || (in_dim % 16) != 0 || (out_dim % 16) != 0) {
     throw std::runtime_error("glm5_next pack: unaligned EXL3 dimensions on " + prefix);
   }
@@ -145,12 +175,9 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
   if (tr.shape[1] != out_dim / 16) {
     throw std::runtime_error("glm5_next pack: trellis out-tile count mismatch on " + prefix);
   }
-  if (tr.shape[2] <= 0 || (tr.shape[2] % 16) != 0) {
-    throw std::runtime_error("glm5_next pack: trellis K dimension not multiple of 16 on " + prefix);
-  }
-  const int64_t k = tr.shape[2] / 16;
-  if (k < 1 || k > crucible::kMaxWideDecodeK) {
-    throw std::runtime_error("glm5_next pack: trellis K out of supported range [1,8] on " + prefix);
+  const int k = Glm5NextTrellisK(tr.shape[2], allow_half_width);
+  if (k == 0) {
+    throw std::runtime_error("glm5_next pack: unsupported trellis K width on " + prefix);
   }
   if (suh.dtype != "F16" || suh.shape != std::vector<int64_t>{in_dim}) {
     throw std::runtime_error("glm5_next pack: bad suh on " + prefix);
@@ -173,13 +200,15 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
     RequireFloatShape(ck, prefix + ".bias", {out_dim}, out);
     has_bias = true;
   }
-  return Exl3LinearMeta{prefix, in_dim, out_dim, static_cast<int>(k), marker, has_bias};
+  return Exl3LinearMeta{prefix, in_dim, out_dim, k, marker, has_bias};
 }
 
 inline void ValidateLinear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim, bool exl3,
-                           bool require_bias, bool allow_optional_bias, Glm5NextPackSummary& out) {
+                           bool require_bias, bool allow_optional_bias, Glm5NextPackSummary& out,
+                           bool allow_half_width = false) {
   if (exl3) {
-    out.linears.push_back(ValidateExl3Linear(ck, prefix, in_dim, out_dim, require_bias, allow_optional_bias, out));
+    out.linears.push_back(
+        ValidateExl3Linear(ck, prefix, in_dim, out_dim, require_bias, allow_optional_bias, allow_half_width, out));
   } else {
     RequireFloatShape(ck, prefix + ".weight", {out_dim, in_dim}, out);
     if (require_bias || (allow_optional_bias && ck.Has(prefix + ".bias"))) {
@@ -191,24 +220,28 @@ inline void ValidateLinear(st::Checkpoint& ck, const std::string& prefix, int in
 inline void ValidateMhcTensors(st::Checkpoint& ck, const std::string& lp, const Glm5NextGeometry& g,
                                Glm5NextPackSummary& out) {
   if (!g.mhc) return;
-  const size_t n = static_cast<size_t>(g.hc_mult);
-  const size_t h = static_cast<size_t>(g.hidden_size);
-  const size_t base_elems = n * (n + 2);
-  const size_t fn_elems = base_elems * n * h;
+  const int64_t n = g.hc_mult;
+  const int64_t h = g.hidden_size;
+  const int64_t base_elems = CheckedMulInt64(n, CheckedAddInt64(n, 2, "hc_mult+2"), "hc_base");
+  const int64_t fn_elems = CheckedMulInt64(base_elems, CheckedMulInt64(n, h, "hc_mult*hidden"), "hc_fn");
   for (const char* tag : {"hc_attn_", "hc_ffn_"}) {
     // Allow 1D or 2D storage layouts for base/fn/scale while enforcing exact total element counts.
-    RequireFloatElemCount(ck, lp + tag + "base", base_elems, base_elems, out);
-    RequireFloatElemCount(ck, lp + tag + "fn", fn_elems, fn_elems, out);
-    RequireFloatElemCount(ck, lp + tag + "scale", 3, n + 2, out);
+    RequireFloatElemCount(ck, lp + tag + "base", static_cast<size_t>(base_elems), static_cast<size_t>(base_elems), out);
+    RequireFloatElemCount(ck, lp + tag + "fn", static_cast<size_t>(fn_elems), static_cast<size_t>(fn_elems), out);
+    RequireFloatElemCount(ck, lp + tag + "scale", 3, static_cast<size_t>(n + 2), out);
   }
 }
 
 inline void ValidateKdaAttn(st::Checkpoint& ck, const std::string& lp, const Glm5NextGeometry& g, bool exl3,
                             Glm5NextPackSummary& out) {
   const std::string ap = lp + "self_attn.";
-  const int kw = g.KdaProjWidth();
-  ValidateLinear(ck, ap + "qkv_proj", g.hidden_size, 3 * kw, exl3, false, false, out);
-  ValidateLinear(ck, ap + "o_proj", kw, g.hidden_size, exl3, false, false, out);
+  const int64_t kw = g.KdaProjWidth();
+  const int64_t qkv_out = CheckedMulInt64(3, kw, "3*KdaProjWidth");
+  if (qkv_out > std::numeric_limits<int>::max()) {
+    throw std::runtime_error("glm5_next pack: KDA qkv_proj width exceeds int32");
+  }
+  ValidateLinear(ck, ap + "qkv_proj", g.hidden_size, static_cast<int>(qkv_out), exl3, false, false, out);
+  ValidateLinear(ck, ap + "o_proj", static_cast<int>(kw), g.hidden_size, exl3, false, false, out);
   RequireFloatAnyShape(ck, ap + "o_norm.weight", {{g.kda_head_dim}, {kw}}, out);
 
   // Low-rank decay (f) and output-gate (g) bottleneck projections: enforce exact inner-rank match.
@@ -234,7 +267,7 @@ inline void ValidateKdaAttn(st::Checkpoint& ck, const std::string& lp, const Glm
                         static_cast<size_t>(g.kda_num_heads), out);
   RequireFloatShape(ck, ap + "b_proj.weight", {g.kda_num_heads, g.hidden_size}, out);
   RequireFloatAnyShape(ck, ap + "conv1d.weight",
-                       {{3 * kw, 1, g.kda_short_conv_kernel}, {3 * kw, g.kda_short_conv_kernel}}, out);
+                       {{qkv_out, 1, g.kda_short_conv_kernel}, {qkv_out, g.kda_short_conv_kernel}}, out);
   RequireFloatAnyShape(ck, ap + "dt_bias", {{kw}, {g.kda_num_heads}}, out);
 }
 
@@ -247,22 +280,20 @@ inline void ValidateMlaDsaAttn(st::Checkpoint& ck, const std::string& lp, const 
   ValidateLinear(ck, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank + g.qk_rope_head_dim, exl3, false,
                  false, out);
   RequireFloatShape(ck, ap + "kv_a_layernorm.weight", {g.kv_lora_rank}, out);
-  RequireFloatShape(ck, ap + "kv_b_proj.weight",
-                    {g.num_attention_heads * (g.qk_nope_head_dim + g.v_head_dim), g.kv_lora_rank}, out);
+  const int64_t kv_b_rows = CheckedMulInt64(
+      g.num_attention_heads, CheckedAddInt64(g.qk_nope_head_dim, g.v_head_dim, "qk_nope+v_dim"), "kv_b_proj rows");
+  RequireFloatShape(ck, ap + "kv_b_proj.weight", {kv_b_rows, g.kv_lora_rank}, out);
   ValidateLinear(ck, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, false, false, out);
 
-  // DSA pooled Lightning Indexer.
+  // DSA pooled Lightning Indexer (verified against real sc_2.60bpw headers: ape is F32 [4, 128],
+  // gate is F16 [128, 4096] = [index_head_dim, hidden_size]).
   ValidateLinear(ck, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false, out);
   RequireFloatShape(ck, ap + "indexer.wk.weight", {g.index_head_dim, g.hidden_size}, out);
   RequireFloatShape(ck, ap + "indexer.k_norm.weight", {g.index_head_dim}, out);
   RequireFloatShape(ck, ap + "indexer.k_norm.bias", {g.index_head_dim}, out);
   RequireFloatShape(ck, ap + "indexer.weights_proj.weight", {g.index_n_heads, g.hidden_size}, out);
-  RequireFloatElemCount(ck, ap + "indexer.index_kpool_compress_ape", static_cast<size_t>(g.index_kpool),
-                        static_cast<size_t>(g.index_kpool) * static_cast<size_t>(g.index_head_dim), out);
-  RequireFloatElemCount(ck, ap + "indexer.index_kpool_compress_gate", static_cast<size_t>(g.index_kpool),
-                        static_cast<size_t>(g.index_kpool) * static_cast<size_t>(g.index_head_dim) *
-                            static_cast<size_t>(g.index_head_dim),
-                        out);
+  RequireFloatShape(ck, ap + "indexer.index_kpool_compress_ape", {g.index_kpool, g.index_head_dim}, out);
+  RequireFloatShape(ck, ap + "indexer.index_kpool_compress_gate", {g.index_head_dim, g.hidden_size}, out);
 }
 
 inline void ValidateDenseMlp(st::Checkpoint& ck, const std::string& lp, const Glm5NextGeometry& g, bool exl3,
@@ -279,21 +310,30 @@ inline void ValidateMoeMlp(st::Checkpoint& ck, const std::string& lp, const Glm5
   RequireFloatShape(ck, mp + "gate.weight", {g.n_routed_experts, g.hidden_size}, out);
   RequireFloatShape(ck, mp + "gate.e_score_correction_bias", {g.n_routed_experts}, out);
   if (g.n_shared_experts > 0) {
-    const int sw = g.n_shared_experts * g.moe_intermediate_size;
+    const int64_t sw64 = CheckedMulInt64(g.n_shared_experts, g.moe_intermediate_size, "shared_experts width");
+    if (sw64 > std::numeric_limits<int>::max()) {
+      throw std::runtime_error("glm5_next pack: shared_experts width exceeds int32");
+    }
+    const int sw = static_cast<int>(sw64);
     ValidateLinear(ck, mp + "shared_experts.gate_proj", g.hidden_size, sw, exl3, false, false, out);
     ValidateLinear(ck, mp + "shared_experts.up_proj", g.hidden_size, sw, exl3, false, false, out);
     ValidateLinear(ck, mp + "shared_experts.down_proj", sw, g.hidden_size, exl3, false, false, out);
   }
   for (int e = 0; e < g.n_routed_experts; ++e) {
     const std::string ep = mp + "experts." + std::to_string(e) + ".";
-    ValidateLinear(ck, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, false, false, out);
-    ValidateLinear(ck, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, false, false, out);
-    ValidateLinear(ck, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, false, false, out);
+    // Routed experts may carry half-integer EXL3 widths (K2.5 = 40 words, K3.5 = 56 words).
+    ValidateLinear(ck, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, false, false, out,
+                   /*allow_half_width=*/true);
+    ValidateLinear(ck, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, false, false, out,
+                   /*allow_half_width=*/true);
+    ValidateLinear(ck, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, false, false, out,
+                   /*allow_half_width=*/true);
   }
 }
 
 inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry& v, bool exl3,
                                 Glm5NextPackSummary& out) {
+  const int64_t qkv_rows = CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
   RequireFloatShape(ck, "model.visual.patch_embed.proj.weight",
                     {v.hidden_size, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size}, out);
   RequireFloatShape(ck, "model.visual.patch_embed.proj.bias", {v.hidden_size}, out);
@@ -313,15 +353,15 @@ inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry
       ++out.vision_exl3_split_blocks;
       // Real sc_2.60bpw also retains unquantized attn.qkv.{weight,bias}; validate if present.
       if (ck.Has(bp + "attn.qkv.weight")) {
-        RequireFloatShape(ck, bp + "attn.qkv.weight", {3 * v.hidden_size, v.hidden_size}, out);
+        RequireFloatShape(ck, bp + "attn.qkv.weight", {qkv_rows, v.hidden_size}, out);
         if (v.attention_bias && ck.Has(bp + "attn.qkv.bias")) {
-          RequireFloatShape(ck, bp + "attn.qkv.bias", {3 * v.hidden_size}, out);
+          RequireFloatShape(ck, bp + "attn.qkv.bias", {qkv_rows}, out);
         }
         ++out.vision_qkv_fallback_blocks;
       }
     } else if (ck.Has(bp + "attn.qkv.weight")) {
-      RequireFloatShape(ck, bp + "attn.qkv.weight", {3 * v.hidden_size, v.hidden_size}, out);
-      if (v.attention_bias) RequireFloatShape(ck, bp + "attn.qkv.bias", {3 * v.hidden_size}, out);
+      RequireFloatShape(ck, bp + "attn.qkv.weight", {qkv_rows, v.hidden_size}, out);
+      if (v.attention_bias) RequireFloatShape(ck, bp + "attn.qkv.bias", {qkv_rows}, out);
       ++out.vision_qkv_fallback_blocks;
     } else {
       throw std::runtime_error("glm5_next pack: missing vision QKV tensors at " + bp);
@@ -413,7 +453,11 @@ inline Glm5NextPackSummary ValidateGlm5NextPack(st::Checkpoint& ck, const Glm5Ne
     const std::string lp = LayerPrefix(g.num_hidden_layers + m);
     detail::RequireFloatShape(ck, lp + "enorm.weight", {g.hidden_size}, out);
     detail::RequireFloatShape(ck, lp + "hnorm.weight", {g.hidden_size}, out);
-    detail::ValidateLinear(ck, lp + "eh_proj", 2 * g.hidden_size, g.hidden_size, exl3, false, false, out);
+    const int64_t eh_in64 = detail::CheckedMulInt64(2, g.hidden_size, "2*hidden_size");
+    if (eh_in64 > std::numeric_limits<int>::max()) {
+      throw std::runtime_error("glm5_next pack: MTP eh_proj input width exceeds int32");
+    }
+    detail::ValidateLinear(ck, lp + "eh_proj", static_cast<int>(eh_in64), g.hidden_size, exl3, false, false, out);
     detail::RequireFloatShape(ck, lp + "shared_head.norm.weight", {g.hidden_size}, out);
     detail::RequireFloatShape(ck, lp + "input_layernorm.weight", {g.hidden_size}, out);
     detail::RequireFloatShape(ck, lp + "post_attention_layernorm.weight", {g.hidden_size}, out);

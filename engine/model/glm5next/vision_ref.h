@@ -212,13 +212,14 @@ inline std::vector<float> VisionSpatialMergeAndProject(const Glm5NextVisionGeome
 
   for (int mh = 0; mh < out_h; ++mh) {
     for (int mw = 0; mw < out_w; ++mw) {
-      int k = 0;
-      for (int dh = 0; dh < m; ++dh) {
-        for (int dw = 0; dw < m; ++dw) {
-          const int tok = (mh * m + dh) * grid_w + (mw * m + dw);
-          const float* src = normed.data() + size_t(tok) * size_t(H);
-          std::memcpy(patch_cat.data() + size_t(k), src, size_t(H) * sizeof(float));
-          k += H;
+      // Channel-major [d, dh, dw] layout matching PyTorch Conv2d downsample.weight [O, C, dh, dw].
+      for (int d = 0; d < H; ++d) {
+        for (int dh = 0; dh < m; ++dh) {
+          for (int dw = 0; dw < m; ++dw) {
+            const int tok = (mh * m + dh) * grid_w + (mw * m + dw);
+            const size_t dst_idx = (size_t(d) * size_t(m) + size_t(dh)) * size_t(m) + size_t(dw);
+            patch_cat[dst_idx] = normed[size_t(tok) * size_t(H) + size_t(d)];
+          }
         }
       }
       MatVecBias(w.downsample_w, w.downsample_b, patch_cat.data(), D_out, merged_w, ds.data());

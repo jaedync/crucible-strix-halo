@@ -50,6 +50,14 @@ const HY4_REQUIRED: [(&str, u32); 13] = [
     ("</arg_value:opensource>", 120043),
 ];
 
+const GLM5NEXT_REQUIRED: [(&str, u32); 5] = [
+    (crucible_chat::glm5next::ENDOFTEXT_TOKEN, crucible_chat::glm5next::PAD_TOKEN_ID),
+    (crucible_chat::glm5next::USER_TOKEN, 154_827),
+    (crucible_chat::glm5next::OBSERVATION_TOKEN, 154_829),
+    (crucible_chat::glm5next::BEGIN_OF_IMAGE, crucible_chat::glm5next::IMAGE_START_TOKEN_ID),
+    (crucible_chat::glm5next::END_OF_IMAGE, crucible_chat::glm5next::IMAGE_END_TOKEN_ID),
+];
+
 enum Kind {
     Qwen4 {
         segment: Box<SegmentTokenizer>,
@@ -220,7 +228,7 @@ impl NativeTokenizer {
         let required: &[(&str, u32)] = if hy4 {
             &HY4_REQUIRED
         } else if glm5next {
-            &[]
+            &GLM5NEXT_REQUIRED
         } else {
             &FLASH_REQUIRED
         };
@@ -231,6 +239,15 @@ impl NativeTokenizer {
                     format!("The checkpoint has an unexpected special-token ID for {token}."),
                 ));
             }
+        }
+        if glm5next && tokenizer.id_to_token(crucible_chat::glm5next::IMAGE_TOKEN_ID).is_none() {
+            return Err(Raised::native(
+                "ValueError",
+                format!(
+                    "The checkpoint tokenizer is missing image token ID {}.",
+                    crucible_chat::glm5next::IMAGE_TOKEN_ID
+                ),
+            ));
         }
         Ok(NativeTokenizer {
             kind: Kind::Hf {

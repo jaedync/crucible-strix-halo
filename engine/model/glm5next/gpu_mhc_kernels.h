@@ -9,8 +9,8 @@
 
 namespace crucible::glm5next {
 
-inline constexpr int kMhcMaxMult = 8;
-inline constexpr int kMhcMaxOut = 2 * kMhcMaxMult + kMhcMaxMult * kMhcMaxMult;  // 80
+inline constexpr int kMhcMaxMult = 16;
+inline constexpr int kMhcMaxOut = 2 * kMhcMaxMult + kMhcMaxMult * kMhcMaxMult;  // 288
 
 __device__ __forceinline__ double MhcWarpReduceSumD(double v) {
   for (int offset = 16; offset > 0; offset >>= 1) {

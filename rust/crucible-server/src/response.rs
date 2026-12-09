@@ -107,6 +107,13 @@ pub fn family_parsers_for(hy4: bool, qwen4: bool, glm5next: bool) -> (Flavor, &'
     }
 }
 
+/// Whether `CompletionResponse` must arm `ThinkSplitter`. GLM-5.3-Flash's `chat_template.jinja`
+/// unconditionally appends `<|assistant|><think>` even when `enable_thinking == false` (mapped to
+/// `Reasoning Effort: Low`), so `ThinkSplitter` stays armed on chat requests for `glm5next`.
+pub fn should_split_thinking(chat: bool, enable_thinking: bool, glm5next: bool) -> bool {
+    chat && (enable_thinking || glm5next)
+}
+
 fn tool_request(request: &Request) -> ToolRequest {
     ToolRequest {
         tools: request.tools.clone(),
@@ -133,10 +140,11 @@ impl CompletionResponse {
         let stream = service.tokenizer.stream()?;
         let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
         let stream_calls = request.stream && service.opt.stream_tool_calls;
+        let glm5next = service.tokenizer.flag("glm5next");
         let (flavor, think_end) = family_parsers_for(
             service.tokenizer.flag("hy4"),
             service.tokenizer.flag("qwen4"),
-            service.tokenizer.flag("glm5next"),
+            glm5next,
         );
         let whole = service.opt.extend_tool_tails;
         let tools = if chat && !request.tools.is_empty() {
@@ -148,7 +156,7 @@ impl CompletionResponse {
             Value::Int(i) if i >= 0 => Some(i as u32),
             _ => None,
         };
-        let think = ThinkSplitter::new(chat && request.enable_thinking, think_end, end_id);
+        let think = ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
@@ -567,5 +575,19 @@ mod tests {
     fn another_tokenizer_keeps_the_checkpoint_parsers() {
         assert_eq!(family_parsers(false, false), (Flavor::Checkpoint, THINK_END));
         assert_eq!(family_parsers(false, true), (Flavor::Qwen4, THINK_END));
+    }
+
+    #[test]
+    fn glm5next_arms_think_splitter_even_when_enable_thinking_is_false() {
+        assert_eq!(family_parsers_for(false, false, true), (Flavor::Glm5Next, THINK_END));
+        assert!(should_split_thinking(true, false, true));
+        assert!(!should_split_thinking(true, false, false));
+        assert!(!should_split_thinking(false, false, true));
+
+        let mut split = ThinkSplitter::new(should_split_thinking(true, false, true), THINK_END, None);
+        let (r1, c1) = split.feed("brief thought</think>Final answer.", None);
+        let (r2, c2) = split.flush();
+        assert_eq!(format!("{r1}{r2}"), "brief thought");
+        assert_eq!(format!("{c1}{c2}"), "Final answer.");
     }
 }

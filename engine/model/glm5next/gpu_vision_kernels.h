@@ -241,11 +241,13 @@ __global__ void __launch_bounds__(128) Glm5NextVisionBidirectionalAttnKernel(
   }
 }
 
-// 2x2 spatial patch merge: gathers [grid_h * grid_w, H] into [(grid_h/m)*(grid_w/m), H * m * m].
+// 2x2 spatial patch merge: gathers [grid_h * grid_w, H] into [(grid_h/m)*(grid_w/m), H * m * m]
+// in channel-major [d, dh, dw] order matching PyTorch Conv2d downsample.weight [O, C, dh, dw].
 // Grid: (out_h * out_w) blocks, Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextVisionSpatialGatherKernel(
     const float* __restrict__ normed_nxh, int grid_h, int grid_w, int merge_size, int hidden,
     float* __restrict__ out_merged) {
+  if (grid_h <= 0 || grid_w <= 0 || merge_size <= 0 || hidden <= 0) return;
   const int out_h = grid_h / merge_size;
   const int out_w = grid_w / merge_size;
   const int mtok = static_cast<int>(blockIdx.x);
@@ -253,12 +255,13 @@ __global__ void __launch_bounds__(256) Glm5NextVisionSpatialGatherKernel(
 
   const int mh = mtok / out_w;
   const int mw = mtok % out_w;
-  const int merged_w = hidden * merge_size * merge_size;
+  const int m2 = merge_size * merge_size;
+  const int merged_w = hidden * m2;
   float* dst = out_merged + static_cast<size_t>(mtok) * static_cast<size_t>(merged_w);
 
   for (int idx = static_cast<int>(threadIdx.x); idx < merged_w; idx += 256) {
-    const int slot = idx / hidden;
-    const int d = idx % hidden;
+    const int d = idx / m2;
+    const int slot = idx % m2;
     const int dh = slot / merge_size;
     const int dw = slot % merge_size;
     const int tok = (mh * merge_size + dh) * grid_w + (mw * merge_size + dw);

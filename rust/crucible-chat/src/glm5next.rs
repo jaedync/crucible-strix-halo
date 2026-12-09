@@ -13,7 +13,7 @@
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::tools::frame::Definitions;
-use crate::tools::output::{argument_value, call_value, pass_name, tool_calls_delta, Soft};
+use crate::tools::output::{argument_value, call_value, pass_name, tool_calls_delta, unchecked, Soft};
 use crate::tools::schema::{matches, resolve, WorkBudget};
 use crate::tools::{dict_get, held_suffix, malformed, new_call_id, ToolResult, EMPTY_DICT};
 use crate::value::{Dict, Value};
@@ -194,7 +194,7 @@ fn canonicalize_tool_call(tc: &Value) -> Result<Value> {
         return Ok(tc.clone());
     };
     let parsed_args = match raw_args {
-        Value::Null => return Ok(tc.clone()),
+        Value::Null => Value::Dict(Dict::new()),
         Value::Dict(_) => {
             check_finite_json(raw_args).map_err(Error::Value)?;
             return Ok(tc.clone());
@@ -272,34 +272,43 @@ pub fn parse_glm5next_function(
     block: &str,
     definitions: &Definitions,
     b: &mut WorkBudget,
-    mut soft: Soft<'_>,
+    soft: Soft<'_>,
     whole: bool,
 ) -> ToolResult<Value> {
     let (name, pairs) = split_tool_call_body(block).map_err(|msg| malformed(&msg, "parameter_tag"))?;
-    if !pass_name(name) {
-        return Err(malformed("invalid function name in <tool_call>.", "unknown_tool"));
+    let definition = definitions.get(name);
+    let strict = definition.is_some_and(|d| matches!(d.get("strict"), Some(Value::Bool(true))));
+    let mut soft = if strict { None } else { soft };
+    if definition.is_none() {
+        if pass_name(name) {
+            unchecked(&mut soft, "unknown_function", "the function is not advertised.")?;
+        } else {
+            unchecked(&mut None, "unknown_function", "the function is not advertised.")?;
+        }
     }
-    let Some(definition) = definitions.get(name) else {
-        return Err(malformed(&format!("tool {name:?} is not defined."), "unknown_tool"));
+    let root = match definition {
+        Some(d) => dict_get(d, "parameters", &EMPTY_DICT)?,
+        None => &EMPTY_DICT,
     };
-    let root = definition.get("parameters").unwrap_or(&EMPTY_DICT);
-    let strict = definition.get("strict").is_some_and(Value::truthy);
-    let params = resolve(root, root, 0, b)?;
-    let properties = dict_get(params, "properties", &EMPTY_DICT)?;
+    let resolved = resolve(root, root, 0, b)?;
+    let properties = match resolved {
+        Value::Dict(_) => dict_get(resolved, "properties", &EMPTY_DICT)?,
+        _ => &EMPTY_DICT,
+    };
+    let first = soft.as_ref().map_or(0, |s| s.len());
     let mut args = Dict::new();
     for (key, raw) in pairs {
         if args.contains_key(key) {
             return Err(malformed(&format!("duplicate argument {key:?}."), "duplicate_parameter"));
         }
-        let schema = properties.get(key).unwrap_or(&EMPTY_DICT);
-        let value = argument_value(raw, schema, root, b, soft.as_deref_mut(), whole)?;
+        let schema = dict_get(properties, key, &EMPTY_DICT)?;
+        // argument_value strips one framing newline at each end (Qwen form); wrap GLM-5 values so
+        // intentional leading or trailing newlines inside <arg_value>...</arg_value> are preserved verbatim.
+        let value = argument_value(&format!("\n{raw}\n"), schema, root, b, soft.as_deref_mut(), whole)?;
         args.insert(key.to_string(), value);
     }
-    if strict {
-        let args_val = Value::Dict(args.clone());
-        if !matches(&args_val, root, root, b)? {
-            return Err(malformed(&format!("arguments for {name:?} do not match the schema."), "schema_mismatch"));
-        }
+    if !matches(&Value::Dict(args.clone()), root, root, b)? && soft.as_ref().is_none_or(|s| s.len() == first) {
+        unchecked(&mut soft, "schema_mismatch", "arguments do not match the advertised object schema.")?;
     }
     call_value(new_call_id(), name, &args)
 }
@@ -424,21 +433,20 @@ impl Glm5NextStreamParser {
         let tail_tool_calls = Vec::new();
         if self.finish_reason.is_none() {
             let remaining = std::mem::take(&mut self.buf);
-            if !remaining.is_empty() {
-                match self.state {
-                    ParserState::Thinking => {
-                        self.reasoning_content.push_str(&remaining);
-                        tail_reasoning.push_str(&remaining);
-                    }
-                    ParserState::Content => {
-                        self.content.push_str(&remaining);
-                        tail_content.push_str(&remaining);
-                    }
-                    ParserState::ToolCall => {
-                        self.malformed.push("unterminated <tool_call> block at end of generation".into());
-                    }
-                    ParserState::Stopped => {}
+            match self.state {
+                ParserState::Thinking if !remaining.is_empty() => {
+                    self.reasoning_content.push_str(&remaining);
+                    tail_reasoning.push_str(&remaining);
                 }
+                ParserState::Content if !remaining.is_empty() => {
+                    self.content.push_str(&remaining);
+                    tail_content.push_str(&remaining);
+                }
+                ParserState::ToolCall => {
+                    // Always diagnose an open <tool_call> at EOF even when zero body bytes followed it.
+                    self.malformed.push("unterminated <tool_call> block at end of generation".into());
+                }
+                ParserState::Thinking | ParserState::Content | ParserState::Stopped => {}
             }
             self.state = ParserState::Stopped;
             let reason = if !self.tool_calls.is_empty() && matches!(upstream_reason, "stop" | "eos" | "") {

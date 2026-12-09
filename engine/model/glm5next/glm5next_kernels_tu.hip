@@ -58,8 +58,8 @@ void LaunchGlm5NextKdaShortConvStep(const float* x, const float* conv_w, const f
 void LaunchGlm5NextKdaLogDecay(const float* f, const float* a_log, const float* dt_bias,
                                int T, int n_heads, int head_dim, bool dt_bias_per_head,
                                float gate_lower_bound, float* out_log_decay, hipStream_t stream) {
+  if (T <= 0 || n_heads <= 0 || head_dim <= 0) return;
   const size_t total = static_cast<size_t>(T) * static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim);
-  if (total == 0) return;
   const unsigned grid = static_cast<unsigned>((total + 255u) / 256u);
   hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(grid), dim3(256), 0, stream,
                      f, a_log, dt_bias, T, n_heads, head_dim, dt_bias_per_head ? 1 : 0, gate_lower_bound,

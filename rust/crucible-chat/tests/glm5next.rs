@@ -8,7 +8,7 @@ use crucible_chat::template::{ChatTemplate, RenderOptions};
 use crucible_chat::tools::output::{Flavor, ToolOutput, ToolRequest};
 use crucible_chat::{Dict, Error, Value};
 
-/// Verbatim structure of GLM-5.3-Flash `chat_template.jinja` (`turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`).
+/// Full verbatim 210-line GLM-5.3-Flash `chat_template.jinja` (`turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`).
 const GLM5NEXT_TEMPLATE: &str = r#"[gMASK]<sop>
 {%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}
 {%- if effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}
@@ -24,6 +24,20 @@ const GLM5NEXT_TEMPLATE: &str = r#"[gMASK]<sop>
         {%- endif -%}
     {%- endfor -%}
     {{- '}' -}}
+{%- endmacro -%}
+{%- macro tool_references_to_response(refs) -%}
+    {{- '<tool_response><tools>\n' -}}
+    {%- for tr in refs -%}
+        {%- for tool in tools -%}
+            {%- if 'function' in tool -%}
+                {%- set tool = tool['function'] -%}
+            {%- endif -%}
+            {%- if tool.name == tr.name -%}
+                {{- tool_to_json(tool) + '\n' -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endfor -%}
+    {{- '</tools></tool_response>' -}}
 {%- endmacro -%}
 <|system|>
 # Tools
@@ -65,12 +79,32 @@ For each function call, output the function name and arguments within the follow
 {%- macro tool_response(text) -%}
 {{- '<tool_response>' + text + '</tool_response>' -}}
 {%- endmacro -%}
+{%- macro render_tool_response(m) -%}
+{%- if m.content is string -%}
+    {{- tool_response(m.content) -}}
+{%- elif m.content and m.content is not mapping and m.content.0.type == "tool_reference" -%}
+    {{- tool_references_to_response(m.content) -}}
+{%- elif is_list_of_outputs(m) -%}
+    {%- for tr in m.content -%}
+        {%- if tr.output is iterable and tr.output is not string and tr.output is not mapping and tr.output and tr.output.0.type == "tool_reference" -%}
+            {{- tool_references_to_response(tr.output) -}}
+        {%- else -%}
+            {{- tool_response(visible_text(tr.output)) -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- else -%}
+    {{- tool_response(visible_text(m.content)) -}}
+{%- endif -%}
+{%- endmacro -%}
 {%- macro id_of(obj) -%}
     {%- if obj.tool_call_id -%}
         {{- obj.tool_call_id -}}
     {%- elif obj.id -%}
         {{- obj.id -}}
     {%- endif -%}
+{%- endmacro -%}
+{%- macro is_list_of_outputs(m) -%}
+    {%- if m.content and m.content.0.output is defined -%}1{%- endif -%}
 {%- endmacro -%}
 {%- set ns = namespace(last_user_index=-1) -%}
 {%- for m in messages %}
@@ -126,12 +160,24 @@ For each function call, output the function name and arguments within the follow
         {%- set ns_chk.can_sort = false -%}
     {%- else -%}
         {%- for k in range(block_start, ns_blk.end + 1) -%}
-            {%- if not id_of(messages[k]) -%}
-                {%- set ns_chk.can_sort = false -%}
+            {%- set m = messages[k] -%}
+            {%- if is_list_of_outputs(m) -%}
+                {%- for entry in m.content -%}
+                    {%- set eid = id_of(entry) -%}
+                    {%- if not eid -%}
+                        {%- set ns_chk.can_sort = false -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- else -%}
+                {%- set tk_id = id_of(m) -%}
+                {%- if not tk_id -%}
+                    {%- set ns_chk.can_sort = false -%}
+                {%- endif -%}
             {%- endif -%}
         {%- endfor -%}
         {%- for tc in ns_a.tool_calls -%}
-            {%- if not id_of(tc) -%}
+            {%- set tc_id = id_of(tc) -%}
+            {%- if not tc_id -%}
                 {%- set ns_chk.can_sort = false -%}
             {%- endif -%}
         {%- endfor -%}
@@ -140,14 +186,29 @@ For each function call, output the function name and arguments within the follow
         {%- for tc in ns_a.tool_calls -%}
             {%- set tc_id = id_of(tc) -%}
             {%- for k in range(block_start, ns_blk.end + 1) -%}
-                {%- if id_of(messages[k]) == tc_id -%}
-                    {{- tool_response(visible_text(messages[k].content)) -}}
+                {%- set m = messages[k] -%}
+                {%- if is_list_of_outputs(m) -%}
+                    {%- for entry in m.content -%}
+                        {%- set eid = id_of(entry) -%}
+                        {%- if eid == tc_id -%}
+                            {%- if entry.output is iterable and entry.output is not string and entry.output is not mapping and entry.output and entry.output.0.type == "tool_reference" -%}
+                                {{- tool_references_to_response(entry.output) -}}
+                            {%- else -%}
+                                {{- tool_response(visible_text(entry.output)) -}}
+                            {%- endif -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- else -%}
+                    {%- set tk_id = id_of(m) -%}
+                    {%- if tk_id == tc_id -%}
+                        {{- render_tool_response(m) -}}
+                    {%- endif -%}
                 {%- endif -%}
             {%- endfor -%}
         {%- endfor -%}
     {%- else -%}
         {%- for k in range(block_start, ns_blk.end + 1) -%}
-            {{- tool_response(visible_text(messages[k].content)) -}}
+            {{- render_tool_response(messages[k]) -}}
         {%- endfor -%}
     {%- endif -%}
 {% endif -%}
@@ -209,7 +270,10 @@ fn renders_effort_levels_and_rejects_unknown_effort() {
 fn renders_tools_canonicalizes_arguments_sorts_tool_responses_and_respects_preserve_thinking() {
     let t = tmpl();
     let tools = json_list(
-        r#"[{"type":"function","function":{"name":"weather","description":"Get weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]"#,
+        r#"[
+            {"type":"function","function":{"name":"weather","description":"Get weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}},
+            {"type":"function","function":{"name":"ping","description":"Ping","defer_loading":true,"parameters":{"type":"object","properties":{}}}}
+        ]"#,
     );
     let msgs = json_list(
         r#"[
@@ -220,11 +284,13 @@ fn renders_tools_canonicalizes_arguments_sorts_tool_responses_and_respects_prese
                 "content":"",
                 "tool_calls":[
                     {"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Austin\",\"days\":3}"}},
-                    {"id":"call_2","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Tokyo\",\"days\":1}"}}
+                    {"id":"call_2","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Tokyo\",\"days\":1}"}},
+                    {"id":"call_3","type":"function","function":{"name":"ping","arguments":null}}
                 ]
             },
             {"role":"tool","tool_call_id":"call_2","content":"Tokyo 18C"},
             {"role":"tool","tool_call_id":"call_1","content":"Austin 27C"},
+            {"role":"tool","tool_call_id":"call_3","content":[{"type":"tool_reference","name":"ping"}]},
             {"role":"user","content":"Summarize."}
         ]"#,
     );
@@ -248,8 +314,12 @@ fn renders_tools_canonicalizes_arguments_sorts_tool_responses_and_respects_prese
     assert!(cleared.contains(
         "<tool_call>weather<arg_key>city</arg_key><arg_value>Austin</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>"
     ));
-    // Tool responses must be re-ordered by assistant tool_call ID order (call_1 then call_2).
-    assert!(cleared.contains("<|observation|><tool_response>Austin 27C</tool_response><tool_response>Tokyo 18C</tool_response>"));
+    // Value::Null arguments normalized to {} so _args.items() renders cleanly.
+    assert!(cleared.contains("<tool_call>ping</tool_call>"));
+    // Tool responses re-ordered by assistant tool_call ID order (call_1, call_2, call_3 tool_reference).
+    assert!(cleared.contains(
+        "<|observation|><tool_response>Austin 27C</tool_response><tool_response>Tokyo 18C</tool_response><tool_response><tools>\n{\"name\": \"ping\""
+    ));
 
     // preserve_thinking = true -> clear_thinking = false -> historical reasoning kept!
     let preserved = t
@@ -312,7 +382,6 @@ fn stream_parser_is_chunk_split_invariant_across_think_content_and_parallel_tool
     assert_eq!(fin_whole.tool_calls.len(), 2);
     assert_eq!(d0.tool_calls.len(), 2);
 
-    // Verify exact parsed JSON arguments.
     let call0_fn = fin_whole.tool_calls[0].get("function").unwrap();
     assert_eq!(call0_fn.get("name").and_then(Value::as_str), Some("get_weather"));
     let args0 = pyjson::loads(call0_fn.get("arguments").and_then(Value::as_str).unwrap()).unwrap();
@@ -352,7 +421,7 @@ fn stream_parser_is_chunk_split_invariant_across_think_content_and_parallel_tool
 }
 
 #[test]
-fn stream_parser_handles_malformed_calls_and_eos_token_ids() {
+fn stream_parser_handles_malformed_calls_empty_open_tool_call_and_eos_token_ids() {
     let mut p = Glm5NextStreamParser::new(true);
     p.feed("reasoning</think>ok <tool_call>broken<arg_key>k</arg_key>");
     let fin = p.finish("stop");
@@ -361,6 +430,15 @@ fn stream_parser_handles_malformed_calls_and_eos_token_ids() {
     assert!(fin.tool_calls.is_empty());
     assert_eq!(fin.malformed.len(), 1);
     assert_eq!(fin.finish_reason, "stop");
+
+    // Regression (HIGH-6): bare open <tool_call> at EOF with empty remaining buffer must still record malformed!
+    let mut bare = Glm5NextStreamParser::new(true);
+    bare.feed("reason</think>hi <tool_call>");
+    let fin_bare = bare.finish("stop");
+    assert_eq!(fin_bare.reasoning_content, "reason");
+    assert_eq!(fin_bare.content, "hi ");
+    assert!(fin_bare.tool_calls.is_empty());
+    assert_eq!(fin_bare.malformed.len(), 1, "bare <tool_call> at EOF must be diagnosed as unterminated");
 
     // Token-ID stop on any of [154820, 154827, 154829].
     for &eos in &EOS_TOKEN_IDS {
@@ -374,14 +452,20 @@ fn stream_parser_handles_malformed_calls_and_eos_token_ids() {
 }
 
 #[test]
-fn tool_output_glm5next_flavor_validates_schema_and_streams() {
+fn tool_output_glm5next_flavor_validates_schema_preserves_newlines_and_enforces_tool_choice_none() {
     let tools = json_list(
-        r#"[{"type":"function","function":{"name":"add","strict":true,"parameters":{"type":"object","required":["a","b"],"properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"additionalProperties":false}}}]"#,
+        r#"[{"type":"function","function":{"name":"write_note","strict":true,"parameters":{"type":"object","required":["body","count"],"properties":{"body":{"type":"string"},"count":{"type":"integer"}},"additionalProperties":false}}}]"#,
     );
-    let req = ToolRequest { tools, tool_choice: Value::str("auto"), parallel_tool_calls: true, constraint: false };
+    let req = ToolRequest {
+        tools: tools.clone(),
+        tool_choice: Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
     let mut out = ToolOutput::new(Flavor::Glm5Next, req, true, false).unwrap();
 
-    let text = "Sure! <tool_call>add<arg_key>a</arg_key><arg_value>17</arg_value><arg_key>b</arg_key><arg_value>25</arg_value></tool_call>";
+    // Intentional leading and trailing newlines inside <arg_value> must be preserved verbatim (MEDIUM-8).
+    let text = "Sure! <tool_call>write_note<arg_key>body</arg_key><arg_value>\nline1\nline2\n</arg_value><arg_key>count</arg_key><arg_value>42</arg_value></tool_call>";
     let mut visible = String::new();
     let mut deltas = Vec::new();
     for ch in text.chars() {
@@ -401,12 +485,43 @@ fn tool_output_glm5next_flavor_validates_schema_and_streams() {
     };
     assert_eq!(calls.len(), 1);
     let f = calls[0].get("function").unwrap();
-    assert_eq!(f.get("name").and_then(Value::as_str), Some("add"));
+    assert_eq!(f.get("name").and_then(Value::as_str), Some("write_note"));
     let parsed = pyjson::loads(f.get("arguments").and_then(Value::as_str).unwrap()).unwrap();
-    assert!(matches!(parsed.get("a"), Some(Value::Int(17))));
-    assert!(matches!(parsed.get("b"), Some(Value::Int(25))));
+    assert_eq!(parsed.get("body").and_then(Value::as_str), Some("\nline1\nline2\n"));
+    assert!(matches!(parsed.get("count"), Some(Value::Int(42))));
+
+    // Regression (HIGH-3): tool_choice == "none" must leak ZERO tool_calls deltas during streaming feed()!
+    let none_req = ToolRequest {
+        tools: tools.clone(),
+        tool_choice: Value::str("none"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
+    let mut none_out = ToolOutput::new(Flavor::Glm5Next, none_req, true, false).unwrap();
+    for ch in text.chars() {
+        let mut b = [0u8; 4];
+        let _ = none_out.feed(ch.encode_utf8(&mut b)).unwrap();
+        assert!(none_out.take_deltas().is_empty(), "tool_choice=none must never emit streaming tool_calls deltas");
+    }
+
+    // Regression (MEDIUM-8): non-strict tool schema mismatch passes unchecked instead of aborting,
+    // while strict tool schema mismatch fails closed.
+    let loose_tools = json_list(
+        r#"[{"type":"function","function":{"name":"write_note","strict":false,"parameters":{"type":"object","required":["body","count"],"properties":{"body":{"type":"string"},"count":{"type":"integer"}}}}}]"#,
+    );
+    let loose_req = ToolRequest {
+        tools: loose_tools,
+        tool_choice: Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: false,
+    };
+    let mut loose_out = ToolOutput::new(Flavor::Glm5Next, loose_req, false, false).unwrap();
+    let missing_req_arg = "<tool_call>write_note<arg_key>body</arg_key><arg_value>only body</arg_value></tool_call>";
+    let _ = loose_out.feed(missing_req_arg).unwrap();
+    let (_, _, loose_reason) = loose_out.finish("stop").unwrap();
+    assert_eq!(loose_reason, "tool_calls");
 
     // Verify canonicalize_messages rejects non-object JSON string arguments.
-    let bad_msgs = json_list(r#"[{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"add","arguments":"[1,2]"}}]}]"#);
+    let bad_msgs = json_list(r#"[{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"write_note","arguments":"[1,2]"}}]}]"#);
     assert!(glm5next::canonicalize_messages(&bad_msgs, false).is_err());
 }

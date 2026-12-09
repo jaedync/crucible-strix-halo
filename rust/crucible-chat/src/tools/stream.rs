@@ -440,18 +440,10 @@ impl ToolCallStream {
                 };
                 let Some(rel) = boundary else { return Ok(false) };
                 let name = pystr::strip(&rest[..rel]);
-                if name.is_empty()
-                    || !self.definitions.contains_key(name)
-                    || (!self.request.parallel_tool_calls && !self.calls.is_empty())
-                    || self.calls.len() >= 128
-                {
+                if name.is_empty() {
                     return Err(ToolError::Stopped);
                 }
-                if let Some(chosen) = self.request.choice_name() {
-                    if name != chosen {
-                        return Err(ToolError::Stopped);
-                    }
-                }
+                self.check_policy(name)?;
                 let id = new_call_id();
                 let index = self.calls.len() as i64;
                 self.name = name.to_string();
