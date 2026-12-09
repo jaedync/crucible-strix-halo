@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include <utility>
 
 #include "moe_b128.h"
@@ -393,11 +394,19 @@ __device__ __forceinline__ void MoeSgRowsP2(int K, int rows, const LinJob& j, in
 template <int R, int NP, int D, int DS, int CACHE, int MUT, int CB, bool LATE = false, class H = SgLate>
 __device__ __forceinline__ void MoeSgRowsSet(int K, int rows, const LinJob& j, int cb, uint32_t* xw, H lt = {}) {
   static_assert(NP >= 2 && NP <= 5);
-  static_assert(!LATE || CB == 1, "late claim: one column block per K6 unit");
+  static_assert(!LATE || CB == 1 || std::is_same_v<H, SgLate>, "deferred completion needs CB == 1 for K6");
   constexpr bool b1 = NP != 5 && R > 1, b2 = (NP == 2 || NP == 4) && R > 2, b4 = NP == 2 && R > 4;
   if (K == 6) {
     if (rows != R) __builtin_trap();
-    for (int b = 0; b < CB; ++b) MoeSgUnitK6<R, DS, CACHE, LATE, H>(j, cb + b, xw, lt);
+#pragma unroll
+    for (int b = 0; b < CB; ++b) {
+      if constexpr (LATE && CB > 1) {
+        if (b + 1 == CB) MoeSgUnitK6<R, DS, CACHE, true, H>(j, cb + b, xw, lt);
+        else MoeSgUnitK6<R, DS, CACHE, false>(j, cb + b, xw);
+      } else {
+        MoeSgUnitK6<R, DS, CACHE, LATE, H>(j, cb + b, xw, lt);
+      }
+    }
   } else if (K != 4) {
     __builtin_trap();
   } else if (b1 && rows <= (MUT == 23 ? 2 : 1)) {
@@ -514,6 +523,33 @@ __device__ __forceinline__ void MoeSgMidRows(const LinJob* gu, const LinJob& d, 
   }
 }
 
+#ifdef QWEN4_MODEL_TARGET
+// Compact mid row dispatch on Qwen4 so 1..4-row routed experts avoid loading 8 rows of partials.
+// Bitwise identical to MoeSgMidRows<R> for all r < rows.
+template <int R>
+__device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+  if (rows <= 1) {
+    MoeSgMidRows<1>(gu, d, u, blk, rows);
+  } else if constexpr (R > 2) {
+    if (rows <= 2) {
+      MoeSgMidRows<2>(gu, d, u, blk, rows);
+    } else if constexpr (R > 4) {
+      if (rows <= 4) MoeSgMidRows<4>(gu, d, u, blk, rows);
+      else MoeSgMidRows<R>(gu, d, u, blk, rows);
+    } else {
+      MoeSgMidRows<R>(gu, d, u, blk, rows);
+    }
+  } else {
+    MoeSgMidRows<R>(gu, d, u, blk, rows);
+  }
+}
+#else
+template <int R>
+__device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+  MoeSgMidRows<R>(gu, d, u, blk, rows);
+}
+#endif
+
 __device__ __forceinline__ unsigned SgClaim(unsigned* ctl, int lane) {
   unsigned c = 0;
   if (lane == 0) c = atomicAdd(ctl, 1u);
@@ -593,7 +629,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE)))
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
       const int drows = __builtin_amdgcn_readfirstlane(dn[pu].R);
       const int mu = MUT == 21 ? (pu + 1) % J : pu, mrows = MUT == 22 ? pnr + 1 : pnr < drows ? pnr : drows;
-      if constexpr (kFastMid) MoeSgMidRows<R>(gu, dn[pu], mu, pblk, mrows);
+      if constexpr (kFastMid) MoeSgMidRowsDispatch<R>(gu, dn[pu], mu, pblk, mrows);
       else MoeSgMid(gu, dn[pu], mu, pblk, mrows);
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
       if (lane == 0)
@@ -647,10 +683,19 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE)))
     const int K = __builtin_amdgcn_readfirstlane(j.K);
     const int rows = __builtin_amdgcn_readfirstlane(j.R);
     if constexpr (NP >= 2) {
-      static_assert(CBG == CBD, "one call site needs one unit length");
-      if constexpr (kDefer) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, hd);
-      else if constexpr (kLate) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, lt);
-      else MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG>(K, rows, j, cb, xw);
+      if constexpr (CBG == CBD) {
+        if constexpr (kDefer) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, hd);
+        else if constexpr (kLate) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, lt);
+        else MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG>(K, rows, j, cb, xw);
+      } else if (is_gu) {
+        if constexpr (kDefer) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, hd);
+        else if constexpr (kLate) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, lt);
+        else MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBG>(K, rows, j, cb, xw);
+      } else {
+        if constexpr (kDefer) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD, true>(K, rows, j, cb, xw, hd);
+        else if constexpr (kLate) MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD, true>(K, rows, j, cb, xw, lt);
+        else MoeSgRowsSet<R, NP, D, DS, CACHE, MUT, CBD>(K, rows, j, cb, xw);
+      }
     } else if constexpr (NP == 1 && kDefer) {
       if (is_gu) MoeSgRowsP2<R, D, DS, CACHE, MUT, CBG, true>(K, rows, j, cb, xw, hd);
       else MoeSgRowsP2<R, D, DS, CACHE, MUT, CBD, true>(K, rows, j, cb, xw, hd);
@@ -684,7 +729,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE)))
         // The down job has the same rows (MoeRowsUniqueBody); the min keeps the mid inside its xh rows.
         const int drows = __builtin_amdgcn_readfirstlane(dn[u].R);
         const int mu = MUT == 21 ? (u + 1) % J : u, mrows = MUT == 22 ? rows + 1 : rows < drows ? rows : drows;
-        if constexpr (kFastMid) MoeSgMidRows<R>(gu, dn[u], mu, blk, mrows);
+        if constexpr (kFastMid) MoeSgMidRowsDispatch<R>(gu, dn[u], mu, blk, mrows);
         else MoeSgMid(gu, dn[u], mu, blk, mrows);
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         if (lane == 0) __hip_atomic_fetch_add(jc + 5, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -733,11 +778,13 @@ constexpr int kSgBlocks = 120;
 // of t29). A grid under 1 stops the process (review L2 of moe-sg). The launch applies its grid cap after this grid.
 // DS, OPT, CB (moe-r35b): K6 steps in flight, MoeSgKernel's OPT, column blocks per unit (CBG = CBD = CB; bench).
 template <int R, int MUT = 0, int D = kSgDepth, int WPE = kSgWaves, int NP = kSgNp, int DS = kSgDepthK6, int OPT = 0,
-          int CB = 0>
+          int CB = 0, int CBD_ = 0>
 int MoeSgGrid() {
   static_assert(NP >= 0 && NP < 16);
   static const int grid = [] {
-    const auto kernel = MoeSgKernel<R, D, DS, 4, MUT, WPE, CB ? CB : kSgCbg, CB ? CB : kSgCbd, NP | OPT << 4>;
+    constexpr int kCbg = CB ? CB : kSgCbg;
+    constexpr int kCbd = CBD_ ? CBD_ : (CB ? CB : kSgCbd);
+    const auto kernel = MoeSgKernel<R, D, DS, 4, MUT, WPE, kCbg, kCbd, NP | OPT << 4>;
     int per = 0, dev = 0;
     HIP_OK(hipGetDevice(&dev));
     hipDeviceProp_t p{};
@@ -754,10 +801,12 @@ int MoeSgGrid() {
 }
 
 template <int R, int MUT = 0, int D = kSgDepth, int WPE = kSgWaves, int NP = kSgNp, int DS = kSgDepthK6, int OPT = 0,
-          int CB = 0>
+          int CB = 0, int CBD_ = 0>
 void MoeSgEngineLaunch(const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0) {
-  const auto kernel = MoeSgKernel<R, D, DS, 4, MUT, WPE, CB ? CB : kSgCbg, CB ? CB : kSgCbd, NP | OPT << 4>;
-  const int grid = MoeSgGrid<R, MUT, D, WPE, NP, DS, OPT, CB>();
+  constexpr int kCbg = CB ? CB : kSgCbg;
+  constexpr int kCbd = CBD_ ? CBD_ : (CB ? CB : kSgCbd);
+  const auto kernel = MoeSgKernel<R, D, DS, 4, MUT, WPE, kCbg, kCbd, NP | OPT << 4>;
+  const int grid = MoeSgGrid<R, MUT, D, WPE, NP, DS, OPT, CB, CBD_>();
   hipLaunchKernelGGL(kernel, dim3(grid_cap > 0 ? std::min(grid, grid_cap) : grid), dim3(256), 0, 0, gu, dn, ctl,
                      pass_rows);
 }
@@ -768,17 +817,20 @@ constexpr MoeSgShape kSgModeShape12 = MoeSgModeShape(kMoeB128Hold);
 static_assert(kSgModeShape12.waves > 0 && (kSgModeShape12.opt & 8) != 0);
 static_assert((kHidden / 64) % kSgModeShape12.depth == 0 && (kMoeInter / 64) % kSgModeShape12.depth == 0,
               "MoeSgModeShape(12).depth must divide both kHidden/64 and kMoeInter/64");
+static_assert(kSgModeShape12.cbd >= 1 && kSgDnUnits % kSgModeShape12.cbd == 0,
+              "MoeSgModeShape(12).cbd must divide kSgDnUnits");
 static_assert(MoeSgModeShape(kMoeB128Stream).depth == kSgDepth && MoeSgModeShape(kMoeB128Stream).np == kSgNp &&
-              MoeSgModeShape(kMoeB128Stream).waves == 0 && MoeSgModeShape(kMoeB128Stream).opt == 0);
+              MoeSgModeShape(kMoeB128Stream).waves == 0 && MoeSgModeShape(kMoeB128Stream).opt == 0 &&
+              MoeSgModeShape(kMoeB128Stream).cbd == kSgCbd);
 
 // CRUCIBLE_MOE_B128 = 3 and 12 (Engine::MoeSgLaunch; bench/moe_sg_engine.hip variants 170 and 260): 12 runs the
-// shape of MoeSgModeShape(12) with its grid cap at 2..8 rows, any other mode the default shape (3). MUT: the bench
+// shape of MoeSgModeShape(12) with its grid cap, any other mode the default shape (3). MUT: the bench
 // mutants. grid_cap > 0 (bench) replaces the mode's cap.
 template <int R, int MUT = 0>
 void MoeSgModeLaunch(int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0) {
   constexpr MoeSgShape s = kSgModeShape12;
   if (mode == kMoeB128Hold)
-    MoeSgEngineLaunch<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt>(
+    MoeSgEngineLaunch<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, 0, s.cbd>(
         gu, dn, ctl, pass_rows, grid_cap > 0 ? grid_cap : MoeSgGridCap(mode, pass_rows));
   else
     MoeSgEngineLaunch<R, MUT>(gu, dn, ctl, pass_rows, grid_cap);
@@ -788,7 +840,8 @@ void MoeSgModeLaunch(int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl
 template <int R, int MUT = 0>
 int MoeSgModeGrid(int mode) {
   constexpr MoeSgShape s = kSgModeShape12;
-  return mode == kMoeB128Hold ? MoeSgGrid<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt>() : MoeSgGrid<R, MUT>();
+  return mode == kMoeB128Hold ? MoeSgGrid<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, 0, s.cbd>()
+                              : MoeSgGrid<R, MUT>();
 }
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_DECODE_MOE_SG_TU)

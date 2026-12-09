@@ -40,19 +40,24 @@ int main() {
   assert(!MoeSgCtlNeeded(0) && !MoeSgCtlNeeded(1) && !MoeSgCtlNeeded(2) && !MoeSgCtlNeeded(7));
   // 3: D2, bodies 1, 2, 4 and R at two call sites, all resident blocks, no OPT, no hold.
   static_assert(MoeSgModeShape(3).depth == 2 && MoeSgModeShape(3).np == 1 && MoeSgModeShape(3).waves == 0);
-  static_assert(MoeSgModeShape(3).opt == 0 && MoeSgModeShape(3).grid == 0 && !MoeSgHoldsLookahead(3));
-  // 12: D5, bodies 1 and R at one call site, 6 waves per SIMD, OPT 20 << 8 | 27 (the shared downs last, the mid loads
-  // first, the hold between the ramp and the tail, late claim lead 20), at most 50 blocks for the passes of 2..8 rows;
-  // the packed passes (9..16 rows) keep the full grid.
+  static_assert(MoeSgModeShape(3).opt == 0 && MoeSgModeShape(3).grid == 0 && MoeSgModeShape(3).cbd == 1 &&
+                MoeSgModeShape(3).packed_grid == 0 && !MoeSgHoldsLookahead(3));
+  // 12: Flash-Next keeps D5, NP=3, CBD=1, packed_grid=0 (full grid for 9..16) unchanged;
+  // Qwen4 uses D4, NP=2 (compact 1/2/4/R bodies), CBD=2 (8 KB down units), packed_grid=60 for 9..16.
 #ifdef QWEN4_MODEL_TARGET
-  static_assert(MoeSgModeShape(12).depth == 4 && MoeSgModeShape(12).np == 3 && MoeSgModeShape(12).waves == 6);
+  static_assert(MoeSgModeShape(12).depth == 4 && MoeSgModeShape(12).np == 2 && MoeSgModeShape(12).waves == 6);
   static_assert(MoeSgModeShape(12).opt == (16 << 8 | 27) && MoeSgModeShape(12).grid == 50);
+  static_assert(MoeSgModeShape(12).cbd == 2 && MoeSgModeShape(12).packed_grid == 60);
+  static_assert(MoeSgGridCap(12, 2) == 50 && MoeSgGridCap(12, 8) == 50 && MoeSgGridCap(12, 9) == 60);
+  static_assert(MoeSgGridCap(12, 12) == 60 && MoeSgGridCap(12, 16) == 60 && MoeSgGridCap(3, 4) == 0 &&
+                MoeSgGridCap(3, 12) == 0);
 #else
   static_assert(MoeSgModeShape(12).depth == 5 && MoeSgModeShape(12).np == 3 && MoeSgModeShape(12).waves == 6);
   static_assert(MoeSgModeShape(12).opt == (20 << 8 | 27) && MoeSgModeShape(12).grid == 50);
-#endif
+  static_assert(MoeSgModeShape(12).cbd == 1 && MoeSgModeShape(12).packed_grid == 0);
   static_assert(MoeSgGridCap(12, 2) == 50 && MoeSgGridCap(12, 8) == 50 && MoeSgGridCap(12, 9) == 0);
   static_assert(MoeSgGridCap(12, 16) == 0 && MoeSgGridCap(3, 4) == 0);
+#endif
   // Only mode 12 starts the helper's hold kernel (LookaheadHoldKernel).
   static_assert(MoeSgHoldsLookahead(12) && !MoeSgHoldsLookahead(0) && !MoeSgHoldsLookahead(2));
   // The registry's default text (engine/switches.h) is the resolved default.
