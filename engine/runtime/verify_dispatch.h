@@ -102,4 +102,52 @@ inline bool OverlappingMtpWindowFits(int mtp_pos, int R, int mtp_capacity) {
   return R <= kMaxRows && ContextRowsFit(mtp_pos, R - 1, mtp_capacity, kMaxRows);
 }
 
+// Upper-bound device bytes allocated by Engine::WarmPlans(max_rows) across r = 1..max_rows for EXL3 checkpoints.
+// Mirrors Build() descriptor tables (LinJob=96B, GemvItem=16B, XfItem=12B) for dense attention, LM head, and MoE.
+// Skipping unused XfItem tables on MoE fixedS expert groups (include_moe_xf = false) keeps r = 1..32 well within
+// kAdmissionPlanReserve (512 MiB) for both Qwen4-35B-A3B and Flash-Next.
+constexpr size_t EstimateWarmPlanDeviceBytes(int max_rows, bool include_moe_xf = false) {
+  if (max_rows < 1 || max_rows > kPackedRows) return 0;
+  constexpr size_t kLinJobBytes = 96;
+  constexpr size_t kGemvItemBytes = 16;
+  constexpr size_t kXfItemBytes = 12;
+  constexpr int kQsaLayers = kLayers / kQsaPeriod;
+  constexpr int kGdnLayers = kLayers - kQsaLayers;
+  size_t total = 0;
+  for (int R = 1; R <= max_rows; ++R) {
+    const int N = VerifyStaticRows(R);
+    const int expert_rows = R < kMaxRows ? R : kMaxRows;
+    const size_t moe_jobs = size_t(MoeExpertJobs(R));
+    const size_t layers_in_plan = size_t(kLayers + (R <= kMaxRows ? 1 : 0));
+    // MoE G.gu (2 * moe_jobs) + G.dn (moe_jobs), fixedS=1, item_blocks=16 (gu_items=2, dn_items=kHidden/256).
+    const size_t gu_jobs = 2 * moe_jobs;
+    const size_t dn_jobs = moe_jobs;
+    const size_t gu_items = gu_jobs * size_t((kMoeInter / 16 + 15) / 16);
+    const size_t dn_items = dn_jobs * size_t((kHidden / 16 + 15) / 16);
+    size_t moe_layer = (gu_jobs + dn_jobs) * kLinJobBytes + (gu_items + dn_items) * kGemvItemBytes;
+    if (R == 1) moe_layer += gu_jobs * size_t((kMoeInter / 16 + 7) / 8) * kGemvItemBytes;  // d_gu8
+    if (include_moe_xf) {
+      const size_t gu_xf = gu_jobs * size_t(expert_rows) * size_t(kHidden / 128 + kMoeInter / 128);
+      const size_t dn_xf = dn_jobs * size_t(expert_rows) * size_t(kMoeInter / 128 + kHidden / 128);
+      moe_layer += (gu_xf + dn_xf) * kXfItemBytes;
+    }
+    total += layers_in_plan * moe_layer;
+    // Dense attention projections (a_in + a_out, upper-bound S=4, item_blocks=8) + LM head (S=1).
+    const size_t qsa_o = size_t(kQsaQWidth + 2 * kQsaKvWidth + kQsaIdxWidth);
+    const size_t gdn_o = size_t(kGdnQkvWidth + kGdnValueWidth);
+    const size_t qsa_attn = 5 * kLinJobBytes +
+                            (4 * (qsa_o / 128) + 4 * (size_t(kHidden) / 128)) * kGemvItemBytes +
+                            size_t(N) * (4 * (size_t(kHidden) / 128) + qsa_o / 128 +
+                                         size_t(kQsaOutWidth) / 128 + size_t(kHidden) / 128) * kXfItemBytes;
+    const size_t gdn_attn = 3 * kLinJobBytes +
+                            (4 * (gdn_o / 128) + 4 * (size_t(kHidden) / 128)) * kGemvItemBytes +
+                            size_t(N) * (2 * (size_t(kHidden) / 128) + gdn_o / 128 +
+                                         size_t(kGdnValueWidth) / 128 + size_t(kHidden) / 128) * kXfItemBytes;
+    const size_t head = kLinJobBytes + (size_t(kVocab) / 128) * kGemvItemBytes +
+                        size_t(N) * (size_t(kHidden) / 128 + size_t(kVocab) / 128) * kXfItemBytes;
+    total += size_t(kQsaLayers + (R <= kMaxRows ? 1 : 0)) * qsa_attn + size_t(kGdnLayers) * gdn_attn + head;
+  }
+  return total;
+}
+
 }  // namespace crucible

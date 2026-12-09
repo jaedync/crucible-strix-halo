@@ -2144,7 +2144,7 @@ class BatchedServeLoop {
   }
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
   if (cache) cache->SetMtp(&spec);
-  engine.WarmPlans();
+  engine.WarmPlans(session.PassRows());
   HIP_OK(hipDeviceSynchronize());
   // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
   Engine::ReportMemory("serve");

@@ -659,6 +659,8 @@ struct PackedQsaArgs {
   QsaArgs rows[kMaxStreams]{};
   int base[kMaxStreams]{};
 };
+static_assert(sizeof(PackedStateArgs<GdnArgs, kMaxStreams>) <= 4096, "packed GDN kernarg must stay within 4 KB");
+static_assert(sizeof(PackedQsaArgs) <= 4096, "packed QSA kernarg must stay within 4 KB");
 template <class Args> inline constexpr bool kPackedQsa = false;
 template <> inline constexpr bool kPackedQsa<PackedQsaArgs> = true;
 __device__ __forceinline__ QsaArgs QsaSpanArgs(const QsaArgs& a, unsigned) { return a; }

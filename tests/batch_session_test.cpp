@@ -1635,6 +1635,21 @@ int main() {
         assert(tok == cur);
       }
     }
+    // Regression C1: reopen/close all 12 and 16 slots across multiple waves to exercise slot_used_[8..15] and
+    // generations_[8..15] without corrupting verify_turn_, pass_rows_, wide_from_, or active_ (-D_GLIBCXX_ASSERTIONS).
+    assert(session.PassRows() == crucible::kPackedRows);
+    for (int wave = 1; wave <= 2; ++wave) {
+      std::vector<uint64_t> wave_ids;
+      for (int i = 0; i < n_streams; ++i) {
+        const uint64_t id = uint64_t(wave * 100 + i + 1);
+        auto r = Request((i + wave) % 16, 4);
+        for (const auto& event : session.Open(id, r)) (void)event;
+        wave_ids.push_back(id);
+      }
+      for (const auto& event : session.Step(wave_ids)) (void)event;
+      for (uint64_t id : wave_ids) session.Close(id);
+    }
+    assert(session.PassRows() == crucible::kPackedRows);
   }
 
   // Automatic pass rows: the row cap follows the decoder count of each pass (16 rows from 4 decoders, 8 below),

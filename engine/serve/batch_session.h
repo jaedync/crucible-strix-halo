@@ -2545,7 +2545,7 @@ class BatchSession {
   std::vector<AddonSet> slot_addons_;
   std::optional<LoopPassPool> loop_pool_;
   static constexpr bool kDefaultMaskedAblateWithStock = requires(E& e) { e.SetStreamAblate(0, true); };
-  BucketPlannerOptions addon_bucket_options_{kMaxRows, kDefaultMaskedAblateWithStock};
+  BucketPlannerOptions addon_bucket_options_{kMaxStreams, kDefaultMaskedAblateWithStock};
   BatchRopeCounters rope_counters_;
   bool poisoned_ = false;
   std::optional<size_t> prefill_cursor_;
@@ -2559,8 +2559,8 @@ class BatchSession {
   std::vector<std::optional<Resident>> resident_;
   SlotCheckpoints checkpoints_;
   uint64_t resident_tick_ = 0;
-  std::array<uint64_t, kMaxRows> slot_used_{};  // per slot: when its last request ended (Affinity)
-  std::array<uint64_t, kMaxRows> generations_{};
+  std::array<uint64_t, kMaxStreams> slot_used_{};  // per slot: when its last request ended (Affinity)
+  std::array<uint64_t, kMaxStreams> generations_{};
   uint64_t verify_turn_ = 0;
   size_t pre_end_min_ = 0;    // SetPreEnd (0: off)
   int core_rows_ = kPrefillLaunchCoreRows;

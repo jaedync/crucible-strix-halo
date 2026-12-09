@@ -585,7 +585,7 @@ class Engine {
     s.profile_entries = ptime_.size();
     s.profile_marks = marks_.size();
     s.expert_counting = ecount_ != nullptr;
-    s.expert_counts_zero = !ecbuf_ || DeviceSpansZero({{ecbuf_, sizeof(unsigned long long) * 4 * (kMaxRows + 1)}});
+    s.expert_counts_zero = !ecbuf_ || DeviceSpansZero({{ecbuf_, sizeof(unsigned long long) * 4 * (kPackedRows + 1)}});
     return s;
   }
 
@@ -847,13 +847,15 @@ class Engine {
   }
 
   // Builds the plans before the ready report, so the first packed step does
-  // not allocate and the startup memory report holds the 9..16-row plans.
-  void WarmPlans() {
+  // not allocate and the startup memory report holds the packed-row plans.
+  // max_rows > 0 caps warmed packed plans to session.PassRows() (bounded by kPackedRows).
+  void WarmPlans(int max_rows = 0) {
     for (int r = 1; r <= kMaxRows; ++r) PlansFor(r);
+    const int cap = max_rows > 0 ? std::min(max_rows, kPackedRows) : kPackedRows;
     if (sequences_.size() > 1 && MaxPassRows() > kMaxRows)
-      for (int r = kMaxRows + 1; r <= kPackedRows; ++r) PlansFor(r);
+      for (int r = kMaxRows + 1; r <= cap; ++r) PlansFor(r);
     else if (span_rows_ > kMaxRows && MaxPassRows() > kMaxRows)
-      for (int r = kMaxRows + 1; r <= span_rows_; ++r) PlansFor(r);
+      for (int r = kMaxRows + 1; r <= std::min(span_rows_, cap); ++r) PlansFor(r);
   }
   // Rows of one lone verify span (CRUCIBLE_SPEC_SPAN): span_rows_ where the engine runs passes of that many rows
   // (MaxPassRows), else kMaxRows. The first call with a span builds the 16-row plans.
@@ -1388,6 +1390,10 @@ class Engine {
     size_t poff = poff0, xoff = xoff0;
     int maxspan = 0;
     std::vector<GemvItem> items;
+    // MoE expert groups (fixedS with dst == nullptr: G.gu and G.dn) use MoeRowsInSlotsKernel /
+    // MoeFusedKernel / MoeSgKernel / MoeRowsCombineKernel and never read d_in/d_out XfItem tables.
+    // Skipping their unused XfItem allocations cuts WarmPlans(32) device memory by >90%.
+    const bool need_xf = !fixedS || (!jobs.empty() && jobs[0].dst != nullptr);
     std::vector<XfItem> in, out;
     for (size_t ji = 0; ji < jobs.size(); ++ji) {
       LinJob& j = jobs[ji];
@@ -1405,9 +1411,11 @@ class Engine {
       for (int s = 0; s < j.S; ++s)
         for (int b0 = 0; b0 < j.O / 16; b0 += item_blocks)
           items.push_back({(int)ji, s, b0, std::min(item_blocks, j.O / 16 - b0)});
-      for (int r = 0; r < j.R; ++r) {
-        for (int b = 0; b < j.I / 128; ++b) in.push_back({(int)ji, r, b});
-        for (int b = 0; b < j.O / 128; ++b) out.push_back({(int)ji, r, b});
+      if (need_xf) {
+        for (int r = 0; r < j.R; ++r) {
+          for (int b = 0; b < j.I / 128; ++b) in.push_back({(int)ji, r, b});
+          for (int b = 0; b < j.O / 128; ++b) out.push_back({(int)ji, r, b});
+        }
       }
     }
     if (poff > partial_capacity_ || xoff > xh_capacity_) {
@@ -1426,8 +1434,8 @@ class Engine {
       }
     if (loaded_front) g.d_front = g.d_jobs;
     g.d_items = shared_job<0?Upload(items):Upload(MoeSharedFirstItems(items,shared_job));
-    g.d_in = Upload(in);
-    g.d_out = Upload(out);
+    g.d_in = need_xf ? Upload(in) : nullptr;
+    g.d_out = need_xf ? Upload(out) : nullptr;
     g.nitems = (int)items.size();
     g.nin = (int)in.size();
     g.nout = (int)out.size();

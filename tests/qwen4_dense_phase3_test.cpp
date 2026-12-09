@@ -338,10 +338,12 @@ void TestSynthetic2LayerLoadPlanMemoryAndDescriptor() {
     AssertFrontSplitValid(l.mlp_down);
   }
 
-  // Default compact_raw=false (matching CRUCIBLE_COMPACT_STATE=0) is larger than compact_raw=true.
+  // Default compact_raw=true (matching CRUCIBLE_COMPACT_STATE=1) equals compact_raw=true and is smaller than full.
   const auto mem_def = crucible::EstimateQwen4DenseMemory(*detected, plan, 262144);
   const auto mem_cmp = crucible::EstimateQwen4DenseMemory(*detected, plan, 262144, false, true);
-  assert(mem_def.slot_qsa_bytes > mem_cmp.slot_qsa_bytes);
+  const auto mem_full = crucible::EstimateQwen4DenseMemory(*detected, plan, 262144, false, false);
+  assert(mem_def.slot_qsa_bytes == mem_cmp.slot_qsa_bytes);
+  assert(mem_full.slot_qsa_bytes > mem_def.slot_qsa_bytes);
   assert(mem_def.weights_bytes == mem_cmp.weights_bytes);
 
   // Exact numeric parity check against Rust slot_state_bytes (hidden=2048, 1 GDN + 1 QSA):
@@ -389,7 +391,7 @@ void TestSynthetic2LayerLoadPlanMemoryAndDescriptor() {
     assert(plan_mtp.has_mtp && plan_mtp.mtp_layer.has_value());
     const auto mem_mtp = crucible::EstimateQwen4DenseMemory(cfg, plan_mtp, 262144, false, false);
     assert(mem_mtp.weights_bytes > mem_def.weights_bytes);
-    assert(mem_mtp.slot_qsa_bytes == 2ull * mem_def.slot_qsa_bytes);
+    assert(mem_mtp.slot_qsa_bytes == 2ull * mem_full.slot_qsa_bytes);
   }
   const fs::path mtp_bad = TempDir("mtp_bad");
   BuildSynthetic2LayerDir(mtp_bad, cfg, /*use_lm_prefix=*/false, /*with_valid_mtp=*/false, /*with_corrupt_mtp=*/true);

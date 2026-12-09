@@ -158,6 +158,20 @@ void TestOverlappingMtpWindowRejectsAboveMaxRows() {
   assert(!OverlappingMtpWindowFits(-1, 4, 1024));
 }
 
+void TestWarmPlanDeviceBytesFitAdmissionReserve() {
+  // Skipping unused XfItem tables on MoE fixedS expert groups keeps r=1..32 EXL3 plans
+  // cleanly within kAdmissionPlanReserve (512 MiB) on both Qwen4-35B-A3B and Flash-Next.
+  constexpr size_t kAdmissionPlanReserve = size_t(512) << 20;
+  const size_t with_xf = EstimateWarmPlanDeviceBytes(kPackedRows, /*include_moe_xf=*/true);
+  const size_t without_xf = EstimateWarmPlanDeviceBytes(kPackedRows, /*include_moe_xf=*/false);
+  assert(with_xf > kAdmissionPlanReserve);
+  assert(without_xf > 0 && without_xf < kAdmissionPlanReserve);
+  assert(without_xf * 6 < with_xf);  // >83% reduction from skipping unused MoE XfItem tables
+  assert(EstimateWarmPlanDeviceBytes(kMaxRows, false) < without_xf);
+  assert(EstimateWarmPlanDeviceBytes(0, false) == 0);
+  assert(EstimateWarmPlanDeviceBytes(kPackedRows + 1, false) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +182,7 @@ int main() {
   TestBf16DecodeBitExactGuardR17To32();
   TestPrefillVsDecodeKernelSelection();
   TestOverlappingMtpWindowRejectsAboveMaxRows();
+  TestWarmPlanDeviceBytesFitAdmissionReserve();
   std::cout << "verify16_dispatch_test: ok\n";
   return 0;
 }

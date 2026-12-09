@@ -226,7 +226,7 @@ void TestInfoAndSessionLifetime() {
   crucible_session_t* session = nullptr;
   cfg.slots = 0;
   CHECK_RC(crucible_session_create(engine, &cfg, &session), CRUCIBLE_E_INVALID_ARGUMENT);
-  cfg.slots = 9;
+  cfg.slots = 17;
   CHECK_RC(crucible_session_create(engine, &cfg, &session), CRUCIBLE_E_INVALID_ARGUMENT);
   cfg.slots = 2;
   cfg.cache_mib = 16;
@@ -379,10 +379,11 @@ void TestStepArguments() {
   const auto req = Request(ids, 5);
   CHECK_RC(crucible_session_open(s, 1, &req, Collector::Callback, &c), CRUCIBLE_OK);
   while (c.Tokens(1).empty()) CHECK_RC(crucible_session_prefill(s, 1, nullptr, 0, 0, Collector::Callback, &c), CRUCIBLE_OK);
-  const uint64_t one = 1, zero = 0, dup[2] = {1, 1}, nine[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const uint64_t one = 1, zero = 0, dup[2] = {1, 1},
+                 seventeen[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
   CHECK_RC(crucible_session_step(s, nullptr, 1, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
   CHECK_RC(crucible_session_step(s, &one, 0, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
-  CHECK_RC(crucible_session_step(s, nine, 9, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
+  CHECK_RC(crucible_session_step(s, seventeen, 17, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
   CHECK_RC(crucible_session_step(s, dup, 2, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
   CHECK_RC(crucible_session_step(s, &zero, 1, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
   CHECK_RC(crucible_session_step(s, &one, 1, nullptr, nullptr), CRUCIBLE_E_INVALID_ARGUMENT);
@@ -394,6 +395,29 @@ void TestStepArguments() {
   CHECK(c.Tokens(1).size() == 2);
   CHECK_RC(crucible_session_free(s), CRUCIBLE_OK);
   CHECK_RC(crucible_engine_free(engine), CRUCIBLE_OK);
+  // Regression H2: 12- and 16-slot sessions open, prefill, step, and close cleanly through C ABI.
+  for (int nslots : {12, 16}) {
+    crucible_engine_t* e16 = Load();
+    crucible_session_t* s16 = Session(e16, nslots);
+    Collector c16;
+    std::vector<uint64_t> active_ids;
+    for (int i = 1; i <= nslots; ++i) {
+      const std::vector<int> p{i + 1, i + 2, i + 3};
+      const auto r = Request(p, 4);
+      CHECK_RC(crucible_session_open(s16, uint64_t(i), &r, Collector::Callback, &c16), CRUCIBLE_OK);
+      while (c16.Tokens(uint64_t(i)).empty())
+        CHECK_RC(crucible_session_prefill(s16, uint64_t(i), nullptr, 0, 0, Collector::Callback, &c16), CRUCIBLE_OK);
+      active_ids.push_back(uint64_t(i));
+    }
+    CHECK_RC(crucible_session_step(s16, active_ids.data(), active_ids.size(), Collector::Callback, &c16), CRUCIBLE_OK);
+    for (uint64_t id : active_ids) {
+      CHECK(c16.Tokens(id).size() == 2);
+      CHECK_RC(crucible_session_close(s16, id), CRUCIBLE_OK);
+    }
+    CHECK_RC(crucible_session_free(s16), CRUCIBLE_OK);
+    CHECK_RC(crucible_engine_free(e16), CRUCIBLE_OK);
+  }
+  return;
 }
 
 void TestInterleavedPrefill() {

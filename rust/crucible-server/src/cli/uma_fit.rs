@@ -39,17 +39,19 @@ const fn qsa_layer_bytes(ctx: u64, compact: bool) -> u64 {
 }
 
 /// Exact Qwen4-35B-A3B per-slot state bytes at 262,144 context (10 trunk QSA + 1 MTP QSA + 30 GDN + PLE ring).
+/// Matches `engine/model/flashnext/fixed_state.h` (kGdnStateFloats + kGdnScaleFloats=64, 16-row GDN conv history).
 pub const fn qwen4_moe_slot_256k_bytes(compact: bool) -> u64 {
     let qsa = 10 * qsa_layer_bytes(CTX_DEFAULT as u64, compact) + qsa_layer_bytes(DEFAULT_MTP_SLOT_ROWS, compact);
-    let gdn_per_layer = (32 * 128 * 128 + 3 * 8192 + 32 * 8 * 258) * 4;
+    let gdn_per_layer = (32 * 128 * 128 + 64 + 16 * 8192 + 32 * 8 * 258) * 4;
     let ple_ring = 16 * 8192 * 4;
     qsa + 30 * gdn_per_layer + ple_ring
 }
 
 /// Exact Flash-Next per-slot state bytes at 262,144 context (12 trunk QSA + 1 MTP QSA + 36 GDN + PLE ring).
+/// Matches `engine/model/flashnext/fixed_state.h` (kGdnStateFloats + kGdnScaleFloats=64, 16-row GDN conv history).
 pub const fn flashnext_slot_256k_bytes(compact: bool) -> u64 {
     let qsa = 12 * qsa_layer_bytes(CTX_DEFAULT as u64, compact) + qsa_layer_bytes(DEFAULT_MTP_SLOT_ROWS, compact);
-    let gdn_per_layer = (48 * 128 * 128 + 3 * 10240 + 48 * 8 * 258) * 4;
+    let gdn_per_layer = (48 * 128 * 128 + 64 + 16 * 10240 + 48 * 8 * 258) * 4;
     let ple_ring = 16 * 10240 * 4;
     qsa + 36 * gdn_per_layer + ple_ring
 }

@@ -113,14 +113,14 @@ class RealSession final : public SessionBackend {
       }
     }
     session_ = std::make_unique<crucible::BatchSession<Engine>>(engine, streams, 0, 0, 0);
-    session_->SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxRows, true});
+    session_->SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxStreams, true});
     engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
     spec_ = std::make_unique<BatchSpecDecoder>(engine, std::vector<int>{});
     session_->SetSpecHooks(spec_->Hooks());
     const crucible::PackedRowsSetting pass_rows =
         crucible::PackedRowsOption(crucible::SwitchText("CRUCIBLE_PACKED_ROWS"));
     session_->SetPassRows(pass_rows.rows, pass_rows.wide_from);
-    engine.WarmPlans();
+    engine.WarmPlans(session_->PassRows());
     HIP_OK(hipDeviceSynchronize());
     info_ = {streams, context, session_->PassRows()};
   }

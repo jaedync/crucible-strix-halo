@@ -648,9 +648,9 @@ inline uint64_t DenseQsaLayerSlotBytes(const Qwen4DenseConfig& cfg, int rows, bo
 }
 
 // Per-slot KV, QSA indexer raw/pool (plus optional MTP QSA cache), and GDN state/ghist/gpend bytes.
-// Defaults compact_raw=false to match engine default CRUCIBLE_COMPACT_STATE=0.
+// Defaults compact_raw=true to match engine default CRUCIBLE_COMPACT_STATE=1.
 inline Qwen4DenseSlotBytes EstimateQwen4DenseSlotBytes(const Qwen4DenseConfig& cfg, int ctx,
-                                                       bool qsa_pool_bf16 = false, bool compact_raw = false,
+                                                       bool qsa_pool_bf16 = false, bool compact_raw = true,
                                                        int mtp_rows = 0) {
   ValidateQwen4DenseConfig(cfg);
   if (ctx <= 0) throw std::runtime_error("qwen4 dense context length must be positive");
@@ -746,7 +746,7 @@ inline uint64_t DenseLayerWeightBytes(const Qwen4DenseConfig& cfg, const Qwen4De
 }
 
 inline Qwen4DenseMemoryBudget EstimateQwen4DenseMemory(const Qwen4DenseConfig& cfg, const Qwen4DensePackPlan& pack,
-                                                       int ctx, bool qsa_pool_bf16 = false, bool compact_raw = false,
+                                                       int ctx, bool qsa_pool_bf16 = false, bool compact_raw = true,
                                                        int mtp_rows = 0) {
   const Qwen4DenseSlotBytes slots = EstimateQwen4DenseSlotBytes(cfg, ctx, qsa_pool_bf16, compact_raw, mtp_rows);
   if (pack.layers.size() != static_cast<size_t>(cfg.num_hidden_layers)) {
@@ -772,7 +772,7 @@ inline Qwen4DenseMemoryBudget EstimateQwen4DenseMemory(const Qwen4DenseConfig& c
 }
 
 inline Qwen4DenseMemoryBudget EstimateQwen4DenseMemory(const Qwen4DenseConfig& cfg, const Qwen4DenseLoadPlan& plan,
-                                                       int ctx, bool qsa_pool_bf16 = false, bool compact_raw = false,
+                                                       int ctx, bool qsa_pool_bf16 = false, bool compact_raw = true,
                                                        int mtp_rows = 0) {
   const int eff_mtp = plan.has_mtp ? (mtp_rows > 0 ? mtp_rows : ctx) : 0;
   Qwen4DenseMemoryBudget out = EstimateQwen4DenseMemory(cfg, plan.pack, ctx, qsa_pool_bf16, compact_raw, eff_mtp);

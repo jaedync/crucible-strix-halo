@@ -159,9 +159,15 @@ fn info_and_one_session_per_engine() {
     let mut config = SessionConfig::new(1);
     config.cache_mib = 8;
     assert_eq!(engine.session(&config).err().unwrap().status, Status::InvalidArgument);
-    assert_eq!(engine.session(&SessionConfig::new(9)).err().unwrap().status, Status::InvalidArgument);
+    assert_eq!(engine.session(&SessionConfig::new(17)).err().unwrap().status, Status::InvalidArgument);
     // The serve slots are set up once per load.
-    assert_eq!(engine.session(&SessionConfig::new(8)).err().unwrap().status, Status::Busy);
+    assert_eq!(engine.session(&SessionConfig::new(16)).err().unwrap().status, Status::Busy);
+    // A fresh engine accepts 12 and 16 slots cleanly (review H2).
+    for slots in [12, 16] {
+        let e16 = load("fake", 2048);
+        let s16 = e16.session(&SessionConfig::new(slots)).unwrap();
+        assert_eq!(s16.info().unwrap().slots, slots);
+    }
 }
 
 #[test]
@@ -224,7 +230,7 @@ fn bad_arguments_leave_the_session_usable() {
     assert_eq!(session.open(1, &bad).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.open(0, &good).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.step(&[]).err().unwrap().status, Status::InvalidArgument);
-    assert_eq!(session.step(&[1; 9]).err().unwrap().status, Status::InvalidArgument);
+    assert_eq!(session.step(&[1; 17]).err().unwrap().status, Status::InvalidArgument);
     assert_eq!(session.step(&[1, 1]).err().unwrap().status, Status::InvalidArgument);
     session.open(1, &good).unwrap();
     assert_eq!(session.open(2, &good).err().unwrap().status, Status::InvalidArgument);
