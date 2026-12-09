@@ -245,12 +245,12 @@ fn unified_crucible_binary_reports_version_and_help() {
         r#"{"weight_map":{"mtp.fc_hidden.trellis":"s1.safetensors"}}"#,
     )
     .unwrap();
-    let serve_off = Command::new(bin)
-        .args(["serve", "--offline", q4.to_str().unwrap()])
+    let fetch_off = Command::new(bin)
+        .args(["fetch-mtp", "--offline", "--revision", "1207", q4.to_str().unwrap()])
         .output()
-        .expect("run crucible serve --offline");
-    assert!(!serve_off.status.success());
-    let serr = String::from_utf8_lossy(&serve_off.stderr);
-    assert!(serr.contains("--offline") && serr.contains("fetch-mtp"), "stderr={serr}");
+        .expect("run crucible fetch-mtp --offline");
+    assert!(!fetch_off.status.success());
+    let ferr = String::from_utf8_lossy(&fetch_off.stderr);
+    assert!(ferr.contains("--offline"), "stderr={ferr}");
     let _ = std::fs::remove_dir_all(&dir);
 }

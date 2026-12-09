@@ -108,6 +108,19 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
             rust_src,
             r'pub const EXPECTED_TENSOR_SHA256:\s*&str\s*=\s*"' + re.escape(mod.EXPECTED_TENSOR_SHA256) + r'";',
         )
+        # Pinned 1207 constants and cryptographic norm fingerprints must match Rust mtp_fetch.rs.
+        self.assertNotIn("/resolve/main", mod.MTP_1207_BASE_URL)
+        m1207 = re.search(r"/resolve/([0-9a-f]{40})$", mod.MTP_1207_BASE_URL)
+        self.assertIsNotNone(m1207, f"MTP_1207_BASE_URL must end in 40-hex commit SHA: {mod.MTP_1207_BASE_URL}")
+        self.assertNotEqual(mod.MTP_1207_BASE_URL, mod.DEFAULT_BASE_URL)
+        self.assertNotEqual(mod.MTP_1207_TENSOR_SHA256, mod.EXPECTED_TENSOR_SHA256)
+        self.assertNotEqual(mod.MTP_1207_NORM_SHA256, mod.PRE_1207_NORM_SHA256)
+        for const_name in ("MTP_1207_BASE_URL", "MTP_1207_TENSOR_SHA256", "PRE_1207_NORM_SHA256", "MTP_1207_NORM_SHA256"):
+            val = getattr(mod, const_name)
+            self.assertRegex(
+                rust_src,
+                r'pub const ' + const_name + r':\s*&str\s*=\s*"' + re.escape(val) + r'";',
+            )
 
     def test_extracts_from_local_checkpoint(self):
         r = subprocess.run(
@@ -217,6 +230,88 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
+
+    def test_revision_detection_and_1207_selection(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fetch_qwen4_mtp_bf16", TOOL)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Synthetic 2048-element BF16 norm vectors for pre-1207, 1207, and unknown packs.
+        norm_pre = bytes((i * 7 + 1) & 0xFF for i in range(2048 * 2))
+        norm_1207 = bytes((i * 13 + 3) & 0xFF for i in range(2048 * 2))
+        norm_unk = bytes((i * 17 + 5) & 0xFF for i in range(2048 * 2))
+        # Ensure normal BF16 values (exponent 0x3F = ~1.0) so F16/F32 round-trip cleanly.
+        norm_pre = b"".join(bytes([i & 0x7F, 0x3F]) for i in range(2048))
+        norm_1207 = b"".join(bytes([(i * 3 + 1) & 0x7F, 0x3F]) for i in range(2048))
+        norm_unk = b"".join(bytes([(i * 5 + 2) & 0x7F, 0x3F]) for i in range(2048))
+        norm_map = {
+            hashlib.sha256(norm_pre).hexdigest(): "pre-1207",
+            hashlib.sha256(norm_1207).hexdigest(): "1207",
+        }
+
+        # Case 1: Indexed pre-1207 pack.
+        d_pre = self.t / "ckpt-pre"
+        d_pre.mkdir()
+        (d_pre / "shard-1.safetensors").write_bytes(
+            make_safetensors({mod.MTP_NORM_TENSOR_NAME: ("BF16", [2048], norm_pre)})
+        )
+        (d_pre / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {mod.MTP_NORM_TENSOR_NAME: "shard-1.safetensors"}})
+        )
+        self.assertEqual(mod.probe_mtp_revision(d_pre, norm_map), "pre-1207")
+
+        # Case 2: 1207 pack with stale index.json pointing to shard without mtp.*, overridden by mtp4.safetensors.
+        d_1207 = self.t / "ckpt-1207-stale"
+        d_1207.mkdir()
+        (d_1207 / "model-00003.safetensors").write_bytes(make_safetensors({"other.weight": ("BF16", [4], b"\x00" * 8)}))
+        (d_1207 / "mtp4.safetensors").write_bytes(
+            make_safetensors({mod.MTP_NORM_TENSOR_NAME: ("BF16", [2048], norm_1207)})
+        )
+        (d_1207 / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {mod.MTP_NORM_TENSOR_NAME: "model-00003.safetensors"}})
+        )
+        self.assertEqual(mod.probe_mtp_revision(d_1207, norm_map), "1207")
+
+        # Case 3: F16-encoded norm tensor normalizes to BF16 and still matches 1207.
+        d_f16 = self.t / "ckpt-1207-f16"
+        d_f16.mkdir()
+        f16_bytes = b"".join(
+            struct.pack("<e", struct.unpack("<f", b"\x00\x00" + norm_1207[i:i + 2])[0])
+            for i in range(0, len(norm_1207), 2)
+        )
+        (d_f16 / "mtp4.safetensors").write_bytes(
+            make_safetensors({mod.MTP_NORM_TENSOR_NAME: ("F16", [2048], f16_bytes)})
+        )
+        self.assertEqual(mod.probe_mtp_revision(d_f16, norm_map), "1207")
+
+        # Case 4: Unrecognized MTP norm tensor returns "unknown" and CLI refuses auto-guessing.
+        d_unk = self.t / "ckpt-unk"
+        d_unk.mkdir()
+        (d_unk / "shard-1.safetensors").write_bytes(
+            make_safetensors({mod.MTP_NORM_TENSOR_NAME: ("BF16", [2048], norm_unk)})
+        )
+        (d_unk / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {mod.MTP_NORM_TENSOR_NAME: "shard-1.safetensors"}})
+        )
+        self.assertEqual(mod.probe_mtp_revision(d_unk, norm_map), "unknown")
+
+        r_unk = subprocess.run(
+            [sys.executable, str(TOOL), str(d_unk), "--from-local", str(self.src)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r_unk.returncode, 0)
+        self.assertIn("unrecognized", r_unk.stderr.lower())
+        self.assertFalse((d_unk / "mtp_fc_hidden_bf16.safetensors").exists())
+
+        # Explicit --revision 1207 enforces MTP_1207_TENSOR_SHA256 (not pre-1207).
+        r_rev = subprocess.run(
+            [sys.executable, str(TOOL), str(self.dst), "--from-local", str(self.src), "--revision", "1207"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r_rev.returncode, 0)
+        self.assertIn(mod.MTP_1207_TENSOR_SHA256, r_rev.stderr)
         self.assertFalse((self.dst / "mtp_fc_hidden_bf16.safetensors").exists())
 
 

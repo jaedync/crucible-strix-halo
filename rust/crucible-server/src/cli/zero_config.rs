@@ -223,11 +223,31 @@ pub fn prepare_serve_with(
     if !flags.no_auto_mtp && !flags.has_dflash && !is_inkling2 {
         let mut m_opts = mtp_opts.clone();
         m_opts.offline = m_opts.offline || flags.offline;
-        if let Some(sha) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
+        if let Some(applied) = mtp_fetch::ensure_mtp_patch(&ckpt, &m_opts)? {
+            if let Some(old_rev) = applied.replaced_revision {
+                notes.push(format!(
+                    "crucible: replaced mismatched {} {} with {} (SHA-256 {}... verified)",
+                    old_rev.label(),
+                    mtp_fetch::OUTPUT_NAME,
+                    applied.revision.label(),
+                    &applied.sha256[..16]
+                ));
+            } else {
+                notes.push(format!(
+                    "crucible: fetched {} ({}, SHA-256 {}... verified)",
+                    mtp_fetch::OUTPUT_NAME,
+                    applied.revision.label(),
+                    &applied.sha256[..16]
+                ));
+            }
+        } else if formats::is_qwen4_moe(&ckpt)
+            && !ckpt.join(mtp_fetch::OUTPUT_NAME).is_file()
+            && mtp_fetch::has_quantized_mtp_fc_hidden(&ckpt)
+            && matches!(mtp_fetch::probe_mtp_revision(&ckpt), mtp_fetch::MtpRevisionProbe::Unknown)
+        {
             notes.push(format!(
-                "crucible: fetched {} (SHA-256 {}... verified)",
-                mtp_fetch::OUTPUT_NAME,
-                &sha[..16]
+                "crucible: unrecognized Qwen4 MTP weights; skipping automatic {} fetch.",
+                mtp_fetch::OUTPUT_NAME
             ));
         }
     }
@@ -570,7 +590,7 @@ pub fn run_pull(args: &[String]) -> i32 {
     }
 }
 
-/// Entrypoint for `crucible fetch-mtp TARGET_DIR [--from-local DIR] [--force] [--offline]`.
+/// Entrypoint for `crucible fetch-mtp TARGET_DIR [--revision pre-1207|1207] [--from-local DIR] [--force] [--offline]`.
 pub fn run_fetch_mtp(args: &[String]) -> i32 {
     let mut opts = MtpFetchOptions::default();
     let mut from_local: Option<PathBuf> = None;
@@ -580,13 +600,25 @@ pub fn run_fetch_mtp(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "usage: crucible fetch-mtp TARGET_DIR [--from-local DIR] [--base-url URL] [--force] [--offline]"
+                    "usage: crucible fetch-mtp TARGET_DIR [--revision pre-1207|1207] [--from-local DIR] [--base-url URL] [--force] [--offline]"
                 );
                 return 0;
             }
             "--force" => opts.force = true,
             "--offline" => opts.offline = true,
             "--allow-insecure-local" => opts.allow_insecure_local = true,
+            "--revision" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("crucible fetch-mtp: --revision requires pre-1207 or 1207");
+                    return 2;
+                };
+                let Some(rev) = mtp_fetch::MtpRevision::parse(v) else {
+                    eprintln!("crucible fetch-mtp: unknown --revision {v:?} (expected pre-1207 or 1207)");
+                    return 2;
+                };
+                opts.revision = Some(rev);
+                i += 1;
+            }
             "--from-local" => {
                 let Some(v) = args.get(i + 1) else {
                     eprintln!("crucible fetch-mtp: --from-local requires a directory");
@@ -712,17 +744,34 @@ mod tests {
                 .unwrap();
         assert!(!prep_sc.argv.iter().any(|a| a == "--ctx"), "must not lower --ctx below --short-ctx: {:?}", prep_sc.argv);
 
-        // --mtp-window 0 warms full prompt and does NOT disable MTP auto-fetch!
+        // --mtp-window 0 warms full prompt and does NOT disable MTP auto-fetch; unrecognized MTP weights skip safely.
+        let unk_norm: Vec<u8> = vec![0x42; mtp_fetch::MTP_NORM_DIM * 2];
+        let norm_hdr = format!(
+            "{{\"{}\":{{\"dtype\":\"BF16\",\"shape\":[{}],\"data_offsets\":[0,{}]}}}}",
+            mtp_fetch::MTP_NORM_TENSOR_NAME,
+            mtp_fetch::MTP_NORM_DIM,
+            unk_norm.len()
+        );
+        let mut norm_blob = Vec::new();
+        norm_blob.extend_from_slice(&(norm_hdr.len() as u64).to_le_bytes());
+        norm_blob.extend_from_slice(norm_hdr.as_bytes());
+        norm_blob.extend_from_slice(&unk_norm);
+        std::fs::write(dir.join("s1.safetensors"), norm_blob).unwrap();
         std::fs::write(
             dir.join("model.safetensors.index.json"),
-            r#"{"weight_map":{"mtp.fc_hidden.trellis":"s1.safetensors"}}"#,
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"s1.safetensors","mtp.fc_hidden.trellis":"s1.safetensors"}}"#,
         )
         .unwrap();
         let argv_mtp0: Vec<String> =
             ["crucible", "--offline", dir.to_str().unwrap(), "--mtp-window", "0"].iter().map(|s| s.to_string()).collect();
-        let err = prepare_serve_with(&argv_mtp0, Some("1"), &host_128, &HfOptions::default(), &MtpFetchOptions::default())
-            .unwrap_err();
-        assert!(err.contains("--offline"), "expected --mtp-window 0 to still require MTP patch, got {err}");
+        let prep_unk =
+            prepare_serve_with(&argv_mtp0, Some("1"), &host_128, &HfOptions::default(), &MtpFetchOptions::default())
+                .unwrap();
+        assert!(
+            prep_unk.notes.iter().any(|n| n.contains("unrecognized Qwen4 MTP weights")),
+            "expected skip note for unrecognized MTP pack, got {:?}",
+            prep_unk.notes
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

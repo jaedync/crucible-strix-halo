@@ -23,12 +23,27 @@ from pathlib import Path
 # Pinned pre-1207 revision of Qwen/Qwen4-35B-A3B-FP8 matching EXPECTED_TENSOR_SHA256.
 # Never use /resolve/main: upstream HF updates can change mtp.* weights and mismatch existing EXL3 packs.
 DEFAULT_BASE_URL = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/4d35041fcd017a5608bd83bb65388757919d029c"
+MTP_1207_BASE_URL = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/96ea0a8503cae69ab63ba4710bce595e50d2998e"
 TENSOR_NAME = "mtp.fc_hidden.weight"
+MTP_NORM_TENSOR_NAME = "mtp.pre_fc_norm_embedding.weight"
+MTP_SIDECAR_SHARD_NAME = "mtp4.safetensors"
 OUTPUT_NAME = "mtp_fc_hidden_bf16.safetensors"
 EXPECTED_DTYPE = "BF16"
 EXPECTED_SHAPE = [2048, 2048]
 EXPECTED_BYTES = EXPECTED_SHAPE[0] * EXPECTED_SHAPE[1] * 2
+MTP_NORM_DIM = 2048
 EXPECTED_TENSOR_SHA256 = "ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef"
+MTP_1207_TENSOR_SHA256 = "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e"
+PRE_1207_NORM_SHA256 = "e7c52316fffec91d620987adaf10916646ff87b3a520473053646e3fa80afbad"
+MTP_1207_NORM_SHA256 = "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5"
+REVISION_SPECS = {
+    "pre-1207": (DEFAULT_BASE_URL, EXPECTED_TENSOR_SHA256),
+    "1207": (MTP_1207_BASE_URL, MTP_1207_TENSOR_SHA256),
+}
+NORM_SHA_TO_REVISION = {
+    PRE_1207_NORM_SHA256: "pre-1207",
+    MTP_1207_NORM_SHA256: "1207",
+}
 MAX_INDEX_BYTES = 8 << 20
 MAX_HEADER_BYTES = 16 << 20
 
@@ -209,16 +224,93 @@ def verify_sha256(raw_bytes, expected_sha256):
     return digest
 
 
+def _f32_to_bf16_rne(value):
+    bits = struct.unpack("<I", struct.pack("<f", value))[0]
+    if (bits & 0x7FFFFFFF) > 0x7F800000:
+        return struct.pack("<H", (bits >> 16) | 0x0040)
+    lsb = (bits >> 16) & 1
+    rounded = (bits + 0x7FFF + lsb) & 0xFFFFFFFF
+    return struct.pack("<H", rounded >> 16)
+
+
+def _read_norm_tensor_bf16(shard_path):
+    """Read `mtp.pre_fc_norm_embedding.weight` from `shard_path` normalized to BF16 bytes, or None."""
+    try:
+        with open(shard_path, "rb") as f:
+            hdr_len_raw = f.read(8)
+            if len(hdr_len_raw) != 8:
+                return None
+            hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
+            if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
+                return None
+            header = json.loads(f.read(hdr_len).decode("utf-8"))
+            info = header.get(MTP_NORM_TENSOR_NAME)
+            if not isinstance(info, dict):
+                return None
+            dtype = info.get("dtype")
+            shape = info.get("shape")
+            offsets = info.get("data_offsets")
+            if shape != [MTP_NORM_DIM] or not (
+                isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) and x >= 0 for x in offsets)
+            ):
+                return None
+            start, end = offsets
+            nbytes = end - start
+            expected = MTP_NORM_DIM * (4 if dtype == "F32" else 2 if dtype in ("BF16", "F16") else 0)
+            if expected == 0 or nbytes != expected:
+                return None
+            f.seek(8 + hdr_len + start)
+            raw = f.read(nbytes)
+            if len(raw) != nbytes:
+                return None
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        return None
+    if dtype == "BF16":
+        return raw
+    if dtype == "F16":
+        return b"".join(_f32_to_bf16_rne(struct.unpack("<e", raw[i:i + 2])[0]) for i in range(0, len(raw), 2))
+    return b"".join(_f32_to_bf16_rne(struct.unpack("<f", raw[i:i + 4])[0]) for i in range(0, len(raw), 4))
+
+
+def probe_mtp_revision(checkpoint_dir, norm_map=None):
+    """Return 'pre-1207', '1207', 'unknown' (norm found but unrecognized), or None (missing)."""
+    ckpt = Path(checkpoint_dir)
+    if norm_map is None:
+        norm_map = NORM_SHA_TO_REVISION
+    raw = None
+    sidecar = ckpt / MTP_SIDECAR_SHARD_NAME
+    if sidecar.is_file():
+        raw = _read_norm_tensor_bf16(sidecar)
+    if raw is None:
+        index_path = ckpt / "model.safetensors.index.json"
+        if index_path.is_file():
+            try:
+                doc = json.loads(index_path.read_text(encoding="utf-8"))
+                shard = doc.get("weight_map", {}).get(MTP_NORM_TENSOR_NAME)
+            except (OSError, ValueError, AttributeError):
+                shard = None
+            if isinstance(shard, str) and "/" not in shard and "\\" not in shard and shard not in ("", ".", ".."):
+                shard_path = ckpt / shard
+                if shard_path.is_file():
+                    raw = _read_norm_tensor_bf16(shard_path)
+    if raw is None:
+        return None
+    digest = hashlib.sha256(raw).hexdigest()
+    return norm_map.get(digest, "unknown")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("target_dir", type=Path, help="Qwen4-35B-A3B EXL3 checkpoint folder to patch")
     ap.add_argument("--from-local", type=Path, default=None,
                     help="extract from a local Qwen4-35B-A3B FP8/BF16 checkpoint folder instead of downloading")
-    ap.add_argument("--base-url", default=DEFAULT_BASE_URL,
-                    help=f"source Hugging Face resolve URL (default: {DEFAULT_BASE_URL})")
+    ap.add_argument("--revision", choices=("auto", "pre-1207", "1207"), default="auto",
+                    help="MTP weight revision to fetch/verify (default: auto-detect from target_dir)")
+    ap.add_argument("--base-url", default=None,
+                    help=f"source Hugging Face resolve URL (default: auto-selected; pre-1207={DEFAULT_BASE_URL})")
     sha_group = ap.add_mutually_exclusive_group()
     sha_group.add_argument("--expected-sha256", default=None,
-                           help=f"expected SHA-256 of the raw BF16 tensor (default: {EXPECTED_TENSOR_SHA256})")
+                           help="expected SHA-256 of the raw BF16 tensor (default: pinned for detected revision)")
     sha_group.add_argument("--no-verify-sha256", action="store_true",
                            help="skip SHA-256 verification (unsafe; for custom checkpoints only)")
     ap.add_argument("--allow-insecure-local", action="store_true", help=argparse.SUPPRESS)
@@ -232,20 +324,39 @@ def main(argv=None):
         print(f"Already exists: {out_path} (pass --force to overwrite).")
         return 0
     try:
+        if args.revision != "auto":
+            resolved_rev = args.revision
+        else:
+            probe = probe_mtp_revision(args.target_dir)
+            if probe == "unknown":
+                if args.expected_sha256 is None and not args.no_verify_sha256:
+                    raise FetchError(
+                        f"{args.target_dir} has unrecognized {MTP_NORM_TENSOR_NAME} weights "
+                        "(matches neither pre-1207 nor 1207). Refusing to guess a revision; "
+                        "pass --revision pre-1207|1207 or --expected-sha256."
+                    )
+                resolved_rev = "pre-1207"
+            elif probe is not None:
+                resolved_rev = probe
+            else:
+                src_probe = probe_mtp_revision(args.from_local) if args.from_local is not None else None
+                resolved_rev = src_probe if src_probe in REVISION_SPECS else "pre-1207"
+        default_url, default_sha = REVISION_SPECS[resolved_rev]
+        base_url = default_url if args.base_url is None else args.base_url
         if args.no_verify_sha256:
             expected = None
         else:
-            raw_expected = EXPECTED_TENSOR_SHA256 if args.expected_sha256 is None else args.expected_sha256
+            raw_expected = default_sha if args.expected_sha256 is None else args.expected_sha256
             expected = normalize_expected_sha256(raw_expected)
         raw = extract_from_local(args.from_local) if args.from_local is not None else fetch_from_http(
-            args.base_url, allow_insecure_local=args.allow_insecure_local
+            base_url, allow_insecure_local=args.allow_insecure_local
         )
         digest = verify_sha256(raw, expected)
         write_patch_safetensors(out_path, raw)
     except (FetchError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"Wrote {out_path} ({len(raw):,} bytes BF16 {EXPECTED_SHAPE}, tensor sha256={digest[:16]}...)")
+    print(f"Wrote {out_path} ({len(raw):,} bytes BF16 {EXPECTED_SHAPE}, rev={resolved_rev}, tensor sha256={digest[:16]}...)")
     return 0
 
 

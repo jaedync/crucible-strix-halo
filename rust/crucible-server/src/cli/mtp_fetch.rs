@@ -15,23 +15,146 @@ use std::path::Path;
 /// Never use `/resolve/main`: upstream HF updates can change `mtp.*` weights and break pre-1207 EXL3 packs.
 pub const DEFAULT_BASE_URL: &str =
     "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/4d35041fcd017a5608bd83bb65388757919d029c";
+/// Pinned Dec 7 (`1207`) revision of `Qwen/Qwen4-35B-A3B-FP8` whose `mtp.fc_hidden.weight` matches `MTP_1207_TENSOR_SHA256`.
+pub const MTP_1207_BASE_URL: &str =
+    "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/96ea0a8503cae69ab63ba4710bce595e50d2998e";
 pub const TENSOR_NAME: &str = "mtp.fc_hidden.weight";
 pub const EXL3_TRELLIS_NAME: &str = "mtp.fc_hidden.trellis";
+pub const MTP_NORM_TENSOR_NAME: &str = "mtp.pre_fc_norm_embedding.weight";
+pub const MTP_SIDECAR_SHARD_NAME: &str = "mtp4.safetensors";
 pub const OUTPUT_NAME: &str = "mtp_fc_hidden_bf16.safetensors";
 pub const EXPECTED_DTYPE: &str = "BF16";
 pub const EXPECTED_DIM: i64 = 2048;
+pub const MTP_NORM_DIM: usize = 2048;
 pub const EXPECTED_BYTES: usize = (EXPECTED_DIM as usize) * (EXPECTED_DIM as usize) * 2;
-/// Pinned SHA-256 of the raw 8,388,608-byte BF16 `mtp.fc_hidden.weight` tensor from `Qwen/Qwen4-35B-A3B-FP8`.
+/// Pinned SHA-256 of the raw 8,388,608-byte BF16 `mtp.fc_hidden.weight` tensor from pre-1207 `Qwen/Qwen4-35B-A3B-FP8`.
 pub const EXPECTED_TENSOR_SHA256: &str = "ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef";
+/// Pinned SHA-256 of the raw 8,388,608-byte BF16 `mtp.fc_hidden.weight` tensor from `1207` `Qwen/Qwen4-35B-A3B-FP8`.
+pub const MTP_1207_TENSOR_SHA256: &str = "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e";
+/// Pinned SHA-256 of the raw 4,096-byte BF16 `mtp.pre_fc_norm_embedding.weight` tensor from pre-1207 `Qwen/Qwen4-35B-A3B-FP8`.
+pub const PRE_1207_NORM_SHA256: &str = "e7c52316fffec91d620987adaf10916646ff87b3a520473053646e3fa80afbad";
+/// Pinned SHA-256 of the raw 4,096-byte BF16 `mtp.pre_fc_norm_embedding.weight` tensor from `1207` `Qwen/Qwen4-35B-A3B-FP8`.
+pub const MTP_1207_NORM_SHA256: &str = "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5";
 
 const MAX_INDEX_BYTES: u64 = 8 << 20;
 const MAX_HEADER_BYTES: u64 = 16 << 20;
+
+/// Known upstream Qwen4-35B-A3B MTP head weight generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpRevision {
+    /// Original release (`Qwen/Qwen4-35B-A3B-FP8` @ `4d35041fcd017a5608bd83bb65388757919d029c`).
+    Pre1207,
+    /// Dec 7 (`1207`) update (`Qwen/Qwen4-35B-A3B-FP8` @ `96ea0a8503cae69ab63ba4710bce595e50d2998e`).
+    Rev1207,
+}
+
+impl MtpRevision {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pre1207 => "pre-1207",
+            Self::Rev1207 => "1207",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pre-1207" | "pre1207" => Some(Self::Pre1207),
+            "1207" | "rev1207" => Some(Self::Rev1207),
+            _ => None,
+        }
+    }
+}
+
+/// Result of inspecting a checkpoint's `mtp.pre_fc_norm_embedding.weight` fingerprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpRevisionProbe {
+    Known(MtpRevision),
+    Unknown,
+    Missing,
+}
+
+/// Pinned URL and SHA-256 table for known Qwen4-35B-A3B MTP revisions (injectable in unit tests).
+#[derive(Clone, Debug)]
+pub struct MtpRevisionTable {
+    pub pre_1207_norm_sha256: String,
+    pub rev_1207_norm_sha256: String,
+    pub pre_1207_fc_sha256: String,
+    pub rev_1207_fc_sha256: String,
+    pub pre_1207_base_url: String,
+    pub rev_1207_base_url: String,
+}
+
+impl Default for MtpRevisionTable {
+    fn default() -> Self {
+        Self {
+            pre_1207_norm_sha256: PRE_1207_NORM_SHA256.into(),
+            rev_1207_norm_sha256: MTP_1207_NORM_SHA256.into(),
+            pre_1207_fc_sha256: EXPECTED_TENSOR_SHA256.into(),
+            rev_1207_fc_sha256: MTP_1207_TENSOR_SHA256.into(),
+            pre_1207_base_url: DEFAULT_BASE_URL.into(),
+            rev_1207_base_url: MTP_1207_BASE_URL.into(),
+        }
+    }
+}
+
+impl MtpRevisionTable {
+    pub fn base_url(&self, rev: MtpRevision) -> &str {
+        match rev {
+            MtpRevision::Pre1207 => &self.pre_1207_base_url,
+            MtpRevision::Rev1207 => &self.rev_1207_base_url,
+        }
+    }
+
+    pub fn fc_sha256(&self, rev: MtpRevision) -> &str {
+        match rev {
+            MtpRevision::Pre1207 => &self.pre_1207_fc_sha256,
+            MtpRevision::Rev1207 => &self.rev_1207_fc_sha256,
+        }
+    }
+
+    pub fn match_norm_sha(&self, digest: &str) -> Option<MtpRevision> {
+        if digest == self.pre_1207_norm_sha256 {
+            Some(MtpRevision::Pre1207)
+        } else if digest == self.rev_1207_norm_sha256 {
+            Some(MtpRevision::Rev1207)
+        } else {
+            None
+        }
+    }
+
+    pub fn match_fc_sha(&self, digest: &str) -> Option<MtpRevision> {
+        if digest == self.pre_1207_fc_sha256 {
+            Some(MtpRevision::Pre1207)
+        } else if digest == self.rev_1207_fc_sha256 {
+            Some(MtpRevision::Rev1207)
+        } else {
+            None
+        }
+    }
+}
+
+/// Classification of what `crucible serve` should do for `<checkpoint>/mtp_fc_hidden_bf16.safetensors`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpPatchAction {
+    NotNeeded,
+    Fetch(MtpRevision),
+    ReplaceMismatch { expected: MtpRevision, found: MtpRevision, quantized_base: bool },
+}
+
+/// Outcome returned when `ensure_mtp_patch` writes or replaces `mtp_fc_hidden_bf16.safetensors`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MtpPatchApplied {
+    pub revision: MtpRevision,
+    pub sha256: String,
+    pub replaced_revision: Option<MtpRevision>,
+}
 
 /// Options controlling `mtp_fc_hidden_bf16.safetensors` auto-fetch or manual fetch.
 #[derive(Clone, Debug)]
 pub struct MtpFetchOptions {
     pub base_url: String,
     pub expected_sha256: Option<String>,
+    pub revision: Option<MtpRevision>,
     pub allow_insecure_local: bool,
     pub offline: bool,
     pub force: bool,
@@ -42,6 +165,7 @@ impl Default for MtpFetchOptions {
         Self {
             base_url: DEFAULT_BASE_URL.into(),
             expected_sha256: Some(EXPECTED_TENSOR_SHA256.into()),
+            revision: None,
             allow_insecure_local: false,
             offline: false,
             force: false,
@@ -49,15 +173,172 @@ impl Default for MtpFetchOptions {
     }
 }
 
-/// True when `checkpoint` is a Qwen4 EXL3 pack whose `model.safetensors.index.json` quantizes `mtp.fc_hidden`
-/// (`mtp.fc_hidden.trellis` present without BF16 `mtp.fc_hidden.weight`) and `mtp_fc_hidden_bf16.safetensors` is
-/// not yet present.
-pub fn needs_mtp_patch(checkpoint: &Path) -> bool {
-    if !formats::is_qwen4_moe(checkpoint) {
-        return false;
+fn is_plain_shard_name(shard: &str) -> bool {
+    !shard.is_empty() && shard != "." && shard != ".." && !shard.contains('/') && !shard.contains('\\')
+}
+
+fn read_safetensors_header(path: &Path) -> Option<(u64, Value)> {
+    let mut f = File::open(path).ok()?;
+    let mut len_buf = [0u8; 8];
+    f.read_exact(&mut len_buf).ok()?;
+    let hdr_len = parse_header_len(&len_buf).ok()?;
+    let mut hdr_buf = vec![0u8; hdr_len as usize];
+    f.read_exact(&mut hdr_buf).ok()?;
+    let hdr_str = std::str::from_utf8(&hdr_buf).ok()?;
+    let header = pyjson::loads(hdr_str).ok()?;
+    Some((hdr_len, header))
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = ((bits as u32) >> 10) & 0x1f;
+    let frac = (bits as u32) & 0x03ff;
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
     }
-    if checkpoint.join(OUTPUT_NAME).is_file() {
-        return false;
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+fn read_norm_tensor_bf16(path: &Path) -> Option<Vec<u8>> {
+    let (hdr_len, header) = read_safetensors_header(path)?;
+    let info = header.get(MTP_NORM_TENSOR_NAME)?;
+    let dtype = info.get("dtype").and_then(Value::as_str)?;
+    let shape_ok = match info.get("shape") {
+        Some(Value::List(items)) if items.len() == 1 => matches!(items[0], Value::Int(d) if d == MTP_NORM_DIM as i64),
+        _ => false,
+    };
+    if !shape_ok {
+        return None;
+    }
+    let (start, end) = match info.get("data_offsets") {
+        Some(Value::List(items)) if items.len() == 2 => match (&items[0], &items[1]) {
+            (Value::Int(s), Value::Int(e)) if *s >= 0 && *e >= *s => (*s as u64, *e as u64),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let expected_bytes = match dtype {
+        "BF16" | "F16" => (MTP_NORM_DIM * 2) as u64,
+        "F32" => (MTP_NORM_DIM * 4) as u64,
+        _ => return None,
+    };
+    if end - start != expected_bytes {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let offset = 8u64.checked_add(hdr_len)?.checked_add(start)?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut raw = vec![0u8; expected_bytes as usize];
+    f.read_exact(&mut raw).ok()?;
+    match dtype {
+        "BF16" => Some(raw),
+        "F16" => {
+            let mut out = Vec::with_capacity(MTP_NORM_DIM * 2);
+            for &[lo, hi] in raw.as_chunks::<2>().0 {
+                let bf = f32_to_bf16_rne(f16_to_f32(u16::from_le_bytes([lo, hi])));
+                out.extend_from_slice(&bf.to_le_bytes());
+            }
+            Some(out)
+        }
+        "F32" => {
+            let mut out = Vec::with_capacity(MTP_NORM_DIM * 2);
+            for &chunk in raw.as_chunks::<4>().0 {
+                let bf = f32_to_bf16_rne(f32::from_le_bytes(chunk));
+                out.extend_from_slice(&bf.to_le_bytes());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn read_existing_patch_sha256(path: &Path) -> Option<String> {
+    let (hdr_len, header) = read_safetensors_header(path)?;
+    let (start, _end) = validate_tensor_meta(&header).ok()?;
+    let mut f = File::open(path).ok()?;
+    let offset = 8u64.checked_add(hdr_len)?.checked_add(start)?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut raw = vec![0u8; EXPECTED_BYTES];
+    f.read_exact(&mut raw).ok()?;
+    Some(hex_digest(&Sha256::digest(&raw)))
+}
+
+/// Probe `checkpoint` (`mtp4.safetensors` first, then `model.safetensors.index.json`) to classify its
+/// `mtp.pre_fc_norm_embedding.weight` fingerprint against `table`.
+pub fn probe_mtp_revision_with(checkpoint: &Path, table: &MtpRevisionTable) -> MtpRevisionProbe {
+    let sidecar = checkpoint.join(MTP_SIDECAR_SHARD_NAME);
+    let mut norm_bytes = if sidecar.is_file() { read_norm_tensor_bf16(&sidecar) } else { None };
+    if norm_bytes.is_none() {
+        if let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) {
+            if let Ok(doc) = pyjson::loads(&text) {
+                if let Some(shard) = doc
+                    .get("weight_map")
+                    .and_then(|w| w.get(MTP_NORM_TENSOR_NAME))
+                    .and_then(Value::as_str)
+                    .filter(|s| is_plain_shard_name(s))
+                {
+                    let shard_path = checkpoint.join(shard);
+                    if shard_path.is_file() {
+                        norm_bytes = read_norm_tensor_bf16(&shard_path);
+                    }
+                }
+            }
+        }
+    }
+    let Some(bytes) = norm_bytes else {
+        return MtpRevisionProbe::Missing;
+    };
+    let digest = hex_digest(&Sha256::digest(&bytes));
+    match table.match_norm_sha(&digest) {
+        Some(rev) => MtpRevisionProbe::Known(rev),
+        None => MtpRevisionProbe::Unknown,
+    }
+}
+
+pub fn probe_mtp_revision(checkpoint: &Path) -> MtpRevisionProbe {
+    probe_mtp_revision_with(checkpoint, &MtpRevisionTable::default())
+}
+
+/// True when the checkpoint's effective `mtp.fc_hidden` (`mtp4.safetensors` winning over `index.json`)
+/// is EXL3-quantized (`mtp.fc_hidden.trellis` present without BF16 `mtp.fc_hidden.weight`).
+pub fn has_quantized_mtp_fc_hidden(checkpoint: &Path) -> bool {
+    let sidecar = checkpoint.join(MTP_SIDECAR_SHARD_NAME);
+    if sidecar.is_file() {
+        if let Some((_, header)) = read_safetensors_header(&sidecar) {
+            let has_weight = header.get(TENSOR_NAME).is_some();
+            let has_trellis = header.get(EXL3_TRELLIS_NAME).is_some();
+            if has_weight {
+                return false;
+            }
+            if has_trellis {
+                return true;
+            }
+        }
     }
     let Ok(text) = fs::read_to_string(checkpoint.join("model.safetensors.index.json")) else {
         return false;
@@ -69,6 +350,40 @@ pub fn needs_mtp_patch(checkpoint: &Path) -> bool {
         return false;
     };
     wm.contains_key(EXL3_TRELLIS_NAME) && !wm.contains_key(TENSOR_NAME)
+}
+
+/// Classify whether `checkpoint` needs a generation-matched `mtp_fc_hidden_bf16.safetensors` fetch or replacement.
+/// Fail-safe: returns `NotNeeded` whenever the checkpoint's MTP revision cannot be cryptographically identified.
+pub fn classify_mtp_patch_with(checkpoint: &Path, table: &MtpRevisionTable) -> MtpPatchAction {
+    if !formats::is_qwen4_moe(checkpoint) {
+        return MtpPatchAction::NotNeeded;
+    }
+    let MtpRevisionProbe::Known(rev) = probe_mtp_revision_with(checkpoint, table) else {
+        return MtpPatchAction::NotNeeded;
+    };
+    let quantized_base = has_quantized_mtp_fc_hidden(checkpoint);
+    let out_path = checkpoint.join(OUTPUT_NAME);
+    if out_path.is_file() {
+        if let Some(existing_sha) = read_existing_patch_sha256(&out_path) {
+            if let Some(found) = table.match_fc_sha(&existing_sha) {
+                if found != rev {
+                    return MtpPatchAction::ReplaceMismatch { expected: rev, found, quantized_base };
+                }
+            }
+        }
+        return MtpPatchAction::NotNeeded;
+    }
+    if quantized_base { MtpPatchAction::Fetch(rev) } else { MtpPatchAction::NotNeeded }
+}
+
+pub fn classify_mtp_patch(checkpoint: &Path) -> MtpPatchAction {
+    classify_mtp_patch_with(checkpoint, &MtpRevisionTable::default())
+}
+
+/// True when `checkpoint` is a recognized Qwen4 EXL3 pack that needs `mtp_fc_hidden_bf16.safetensors` fetched
+/// or replaced due to a revision mismatch (`pre-1207` vs `1207`).
+pub fn needs_mtp_patch(checkpoint: &Path) -> bool {
+    !matches!(classify_mtp_patch(checkpoint), MtpPatchAction::NotNeeded)
 }
 
 fn shard_name_from_index(index_bytes: &[u8]) -> Result<String, String> {
@@ -227,31 +542,110 @@ pub fn write_patch_safetensors(out_path: &Path, raw: &[u8]) -> Result<(), String
     write_res
 }
 
-/// Ensure `mtp_fc_hidden_bf16.safetensors` is present in `checkpoint` when `needs_mtp_patch(checkpoint)` is true.
-/// Returns `Ok(Some(digest))` if fetched and written, `Ok(None)` if not needed, or `Err(msg)` if `--offline` or fetch failed.
-pub fn ensure_mtp_patch(checkpoint: &Path, opts: &MtpFetchOptions) -> Result<Option<String>, String> {
+fn resolve_fetch_source<'a>(
+    opts: &'a MtpFetchOptions,
+    rev: MtpRevision,
+    table: &'a MtpRevisionTable,
+) -> (&'a str, Option<&'a str>) {
+    let base_url = if opts.base_url == DEFAULT_BASE_URL { table.base_url(rev) } else { opts.base_url.as_str() };
+    let expected_sha = match opts.expected_sha256.as_deref() {
+        Some(s) if s == EXPECTED_TENSOR_SHA256 => Some(table.fc_sha256(rev)),
+        other => other,
+    };
+    (base_url, expected_sha)
+}
+
+/// Ensure a generation-matched `mtp_fc_hidden_bf16.safetensors` is present in `checkpoint` when needed.
+/// Never auto-fetches for unidentified/custom MTP checkpoints, and catches mismatched `pre-1207` vs `1207`
+/// sidecars left on disk.
+pub fn ensure_mtp_patch_with(
+    checkpoint: &Path,
+    opts: &MtpFetchOptions,
+    table: &MtpRevisionTable,
+) -> Result<Option<MtpPatchApplied>, String> {
     let out_path = checkpoint.join(OUTPUT_NAME);
-    if !opts.force && !needs_mtp_patch(checkpoint) {
-        return Ok(None);
-    }
+    let (target_rev, replaced_revision) = match classify_mtp_patch_with(checkpoint, table) {
+        MtpPatchAction::NotNeeded => {
+            if !opts.force {
+                return Ok(None);
+            }
+            let rev = match opts.revision {
+                Some(r) => r,
+                None => match probe_mtp_revision_with(checkpoint, table) {
+                    MtpRevisionProbe::Known(r) => r,
+                    MtpRevisionProbe::Unknown => {
+                        return Err(format!(
+                            "{} has unrecognized {MTP_NORM_TENSOR_NAME} weights; pass --revision pre-1207|1207 or --expected-sha256.",
+                            checkpoint.display()
+                        ));
+                    }
+                    MtpRevisionProbe::Missing => MtpRevision::Pre1207,
+                },
+            };
+            (rev, None)
+        }
+        MtpPatchAction::Fetch(rev) => (opts.revision.unwrap_or(rev), None),
+        MtpPatchAction::ReplaceMismatch { expected, found, quantized_base } => {
+            let expected = opts.revision.unwrap_or(expected);
+            if !quantized_base {
+                return Err(format!(
+                    "{} contains {} weights, but {} already ships BF16 {} {TENSOR_NAME}. \
+                     Remove {} so the stale {} patch does not override the checkpoint's MTP weights.",
+                    out_path.display(),
+                    found.label(),
+                    checkpoint.display(),
+                    expected.label(),
+                    out_path.display(),
+                    found.label()
+                ));
+            }
+            if opts.offline {
+                return Err(format!(
+                    "{} contains mismatched {} weights for this {} Qwen4 checkpoint, and --offline is set. \
+                     Remove {} or refresh it with `crucible fetch-mtp --force --revision {} --from-local <fp8-dir> {}`.",
+                    out_path.display(),
+                    found.label(),
+                    expected.label(),
+                    out_path.display(),
+                    expected.label(),
+                    checkpoint.display()
+                ));
+            }
+            (expected, Some(found))
+        }
+    };
     if opts.offline {
         return Err(format!(
-            "{} is a Qwen4 EXL3 checkpoint without {OUTPUT_NAME}, and --offline is set. \
-             Copy {OUTPUT_NAME} into the checkpoint folder, extract it from a local FP8/BF16 checkpoint with \
-             `crucible fetch-mtp --from-local <fp8-dir> {}`, or start with `--no-auto-mtp`.",
+            "{} is a {} Qwen4 EXL3 checkpoint without {OUTPUT_NAME}, and --offline is set. \
+             Copy {OUTPUT_NAME} into the checkpoint folder, extract it from a local {} FP8/BF16 checkpoint with \
+             `crucible fetch-mtp --revision {} --from-local <fp8-dir> {}`, or start with `--no-auto-mtp`.",
             checkpoint.display(),
+            target_rev.label(),
+            target_rev.label(),
+            target_rev.label(),
             checkpoint.display()
         ));
     }
-    http_fetch::validate_url(&opts.base_url, opts.allow_insecure_local)?;
-    let raw = fetch_from_http(&opts.base_url, opts.allow_insecure_local)?;
-    let digest = verify_sha256(&raw, opts.expected_sha256.as_deref())?;
+    let (base_url, expected_sha) = resolve_fetch_source(opts, target_rev, table);
+    http_fetch::validate_url(base_url, opts.allow_insecure_local)?;
+    let raw = fetch_from_http(base_url, opts.allow_insecure_local)?;
+    let digest = verify_sha256(&raw, expected_sha)?;
     write_patch_safetensors(&out_path, &raw)?;
-    Ok(Some(digest))
+    Ok(Some(MtpPatchApplied { revision: target_rev, sha256: digest, replaced_revision }))
+}
+
+/// Ensure `mtp_fc_hidden_bf16.safetensors` is present in `checkpoint` when needed.
+pub fn ensure_mtp_patch(checkpoint: &Path, opts: &MtpFetchOptions) -> Result<Option<MtpPatchApplied>, String> {
+    ensure_mtp_patch_with(checkpoint, opts, &MtpRevisionTable::default())
 }
 
 /// Extract from `from_local` (or download over HTTP when `from_local` is `None`), verify SHA-256, and write to `target_dir`.
-pub fn fetch_or_extract(target_dir: &Path, from_local: Option<&Path>, opts: &MtpFetchOptions) -> Result<String, String> {
+pub fn fetch_or_extract_with(
+    target_dir: &Path,
+    from_local: Option<&Path>,
+    opts: &MtpFetchOptions,
+    table: &MtpRevisionTable,
+) -> Result<String, String> {
     if !target_dir.is_dir() {
         return Err(format!("target directory does not exist: {}", target_dir.display()));
     }
@@ -259,18 +653,44 @@ pub fn fetch_or_extract(target_dir: &Path, from_local: Option<&Path>, opts: &Mtp
     if out_path.exists() && !opts.force {
         return Err(format!("already exists: {} (pass --force to overwrite)", out_path.display()));
     }
+    let resolved_rev = match opts.revision {
+        Some(r) => r,
+        None => match probe_mtp_revision_with(target_dir, table) {
+            MtpRevisionProbe::Known(r) => r,
+            MtpRevisionProbe::Unknown => {
+                if opts.expected_sha256.as_deref() == Some(EXPECTED_TENSOR_SHA256) {
+                    return Err(format!(
+                        "{} has unrecognized {MTP_NORM_TENSOR_NAME} weights (matches neither pre-1207 nor 1207). \
+                         Refusing to guess a revision; pass --revision pre-1207|1207.",
+                        target_dir.display()
+                    ));
+                }
+                MtpRevision::Pre1207
+            }
+            MtpRevisionProbe::Missing => match from_local.map(|src| probe_mtp_revision_with(src, table)) {
+                Some(MtpRevisionProbe::Known(r)) => r,
+                _ => MtpRevision::Pre1207,
+            },
+        },
+    };
+    let (base_url, expected_sha) = resolve_fetch_source(opts, resolved_rev, table);
     let raw = match from_local {
         Some(src) => extract_from_local(src)?,
         None => {
             if opts.offline {
                 return Err("--offline is set and --from-local was not provided".into());
             }
-            fetch_from_http(&opts.base_url, opts.allow_insecure_local)?
+            http_fetch::validate_url(base_url, opts.allow_insecure_local)?;
+            fetch_from_http(base_url, opts.allow_insecure_local)?
         }
     };
-    let digest = verify_sha256(&raw, opts.expected_sha256.as_deref())?;
+    let digest = verify_sha256(&raw, expected_sha)?;
     write_patch_safetensors(&out_path, &raw)?;
     Ok(digest)
+}
+
+pub fn fetch_or_extract(target_dir: &Path, from_local: Option<&Path>, opts: &MtpFetchOptions) -> Result<String, String> {
+    fetch_or_extract_with(target_dir, from_local, opts, &MtpRevisionTable::default())
 }
 
 #[cfg(test)]
@@ -366,25 +786,47 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+
+        // Index-only synthetic checkpoint without a recognized norm tensor must fail safe (never auto-fetch).
         fs::write(
             dir.join("model.safetensors.index.json"),
             r#"{"weight_map":{"mtp.fc_hidden.trellis":"shard-1.safetensors"}}"#,
         )
         .unwrap();
-        assert!(needs_mtp_patch(&dir));
+        assert!(!needs_mtp_patch(&dir));
+
+        // With a recognized pre-1207 norm fingerprint, offline mode fails closed with actionable guidance.
+        let norm_pre: Vec<u8> = (0..MTP_NORM_DIM).flat_map(|i| [(i as u8) & 0x7f, 0x3f]).collect();
+        let norm_sha = hex_digest(&Sha256::digest(&norm_pre));
+        let table = MtpRevisionTable { pre_1207_norm_sha256: norm_sha, ..MtpRevisionTable::default() };
+        let hdr = format!(
+            "{{\"{MTP_NORM_TENSOR_NAME}\":{{\"dtype\":\"BF16\",\"shape\":[{MTP_NORM_DIM}],\"data_offsets\":[0,{}]}}}}",
+            norm_pre.len()
+        );
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        blob.extend_from_slice(hdr.as_bytes());
+        blob.extend_from_slice(&norm_pre);
+        fs::write(dir.join("shard-1.safetensors"), blob).unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"shard-1.safetensors","mtp.fc_hidden.trellis":"shard-1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_mtp_patch_with(&dir, &table), MtpPatchAction::Fetch(MtpRevision::Pre1207));
 
         let opts = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
-        let err = ensure_mtp_patch(&dir, &opts).unwrap_err();
+        let err = ensure_mtp_patch_with(&dir, &opts, &table).unwrap_err();
         assert!(err.contains("--offline") && err.contains("fetch-mtp"), "err={err}");
         assert!(!dir.join(OUTPUT_NAME).exists());
 
         // FP8 checkpoint that already has BF16 mtp.fc_hidden.weight does NOT need patching.
         fs::write(
             dir.join("model.safetensors.index.json"),
-            r#"{"weight_map":{"mtp.fc_hidden.weight":"shard-32.safetensors"}}"#,
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"shard-1.safetensors","mtp.fc_hidden.weight":"shard-32.safetensors"}}"#,
         )
         .unwrap();
-        assert!(!needs_mtp_patch(&dir));
+        assert_eq!(classify_mtp_patch_with(&dir, &table), MtpPatchAction::NotNeeded);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -394,9 +836,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let norm_pre: Vec<u8> = (0..MTP_NORM_DIM).flat_map(|i| [((i * 3) as u8) & 0x7f, 0x3f]).collect();
+        let table = MtpRevisionTable {
+            pre_1207_norm_sha256: hex_digest(&Sha256::digest(&norm_pre)),
+            ..MtpRevisionTable::default()
+        };
+        let norm_hdr = format!(
+            "{{\"{MTP_NORM_TENSOR_NAME}\":{{\"dtype\":\"BF16\",\"shape\":[{MTP_NORM_DIM}],\"data_offsets\":[0,{}]}}}}",
+            norm_pre.len()
+        );
+        let mut norm_blob = Vec::new();
+        norm_blob.extend_from_slice(&(norm_hdr.len() as u64).to_le_bytes());
+        norm_blob.extend_from_slice(norm_hdr.as_bytes());
+        norm_blob.extend_from_slice(&norm_pre);
+        fs::write(dir.join("shard-1.safetensors"), norm_blob).unwrap();
         fs::write(
             dir.join("model.safetensors.index.json"),
-            r#"{"weight_map":{"mtp.fc_hidden.trellis":"shard-1.safetensors"}}"#,
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"shard-1.safetensors","mtp.fc_hidden.trellis":"shard-1.safetensors"}}"#,
         )
         .unwrap();
 
@@ -412,7 +868,7 @@ mod tests {
             allow_insecure_local: true,
             ..MtpFetchOptions::default()
         };
-        let err = ensure_mtp_patch(&dir, &bad_opts).unwrap_err();
+        let err = ensure_mtp_patch_with(&dir, &bad_opts, &table).unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "err={err}");
         assert!(!dir.join(OUTPUT_NAME).exists());
         let _ = h1.join();
@@ -422,7 +878,7 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
         fs::write(src_dir.join("model.safetensors.index.json"), &index).unwrap();
         fs::write(src_dir.join("shard-32.safetensors"), &shard).unwrap();
-        let err_local = fetch_or_extract(&dir, Some(&src_dir), &MtpFetchOptions::default()).unwrap_err();
+        let err_local = fetch_or_extract_with(&dir, Some(&src_dir), &MtpFetchOptions::default(), &table).unwrap_err();
         assert!(err_local.contains("SHA-256 mismatch"), "err={err_local}");
         assert!(!dir.join(OUTPUT_NAME).exists());
 
@@ -431,20 +887,241 @@ mod tests {
         let ok_opts = MtpFetchOptions {
             base_url: url_ok,
             expected_sha256: Some(good_sha.clone()),
+            revision: None,
             allow_insecure_local: true,
             offline: false,
             force: false,
         };
-        let got = ensure_mtp_patch(&dir, &ok_opts).unwrap();
-        assert_eq!(got.as_deref(), Some(good_sha.as_str()));
+        let got = ensure_mtp_patch_with(&dir, &ok_opts, &table).unwrap().expect("patch applied");
+        assert_eq!(got.sha256, good_sha);
+        assert_eq!(got.revision, MtpRevision::Pre1207);
+        assert_eq!(got.replaced_revision, None);
         assert!(dir.join(OUTPUT_NAME).is_file());
-        assert!(!needs_mtp_patch(&dir));
+        assert_eq!(classify_mtp_patch_with(&dir, &table), MtpPatchAction::NotNeeded);
         let _ = h2.join();
 
         // Local extraction round-trip reads back the exact tensor.
         let out_bytes = fs::read(dir.join(OUTPUT_NAME)).unwrap();
         let hdr_len = u64::from_le_bytes(out_bytes[..8].try_into().unwrap()) as usize;
         assert_eq!(&out_bytes[8 + hdr_len..], raw.as_slice());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_1207_constants_and_generation_aware_patching() {
+        assert!(!MTP_1207_BASE_URL.contains("/resolve/main"));
+        assert!(MTP_1207_BASE_URL.ends_with("/resolve/96ea0a8503cae69ab63ba4710bce595e50d2998e"));
+        assert_ne!(MTP_1207_TENSOR_SHA256, EXPECTED_TENSOR_SHA256);
+        assert_ne!(MTP_1207_NORM_SHA256, PRE_1207_NORM_SHA256);
+
+        let dir = std::env::temp_dir().join(format!("crucible-mtp-1207-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_norm_bf16 = |seed: u8| -> Vec<u8> {
+            let mut out = Vec::with_capacity(MTP_NORM_DIM * 2);
+            for i in 0..MTP_NORM_DIM {
+                out.push(((i as u8).wrapping_mul(seed).wrapping_add(seed)) & 0x7f);
+                out.push(0x3f);
+            }
+            out
+        };
+        let norm_pre = make_norm_bf16(3);
+        let norm_1207 = make_norm_bf16(7);
+        let norm_unk = make_norm_bf16(11);
+        let raw_pre: Vec<u8> = vec![0x11; EXPECTED_BYTES];
+        let raw_1207: Vec<u8> = vec![0x22; EXPECTED_BYTES];
+
+        let table = MtpRevisionTable {
+            pre_1207_norm_sha256: hex_digest(&Sha256::digest(&norm_pre)),
+            rev_1207_norm_sha256: hex_digest(&Sha256::digest(&norm_1207)),
+            pre_1207_fc_sha256: hex_digest(&Sha256::digest(&raw_pre)),
+            rev_1207_fc_sha256: hex_digest(&Sha256::digest(&raw_1207)),
+            pre_1207_base_url: DEFAULT_BASE_URL.into(),
+            rev_1207_base_url: MTP_1207_BASE_URL.into(),
+        };
+
+        let write_st = |path: &Path, entries: &[(&str, &str, &[usize], &[u8])]| {
+            let mut hdr = String::from("{");
+            let mut body = Vec::new();
+            for (idx, (name, dtype, shape, bytes)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    hdr.push(',');
+                }
+                let start = body.len();
+                body.extend_from_slice(bytes);
+                let end = body.len();
+                let shape_s = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+                hdr.push_str(&format!(
+                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}"
+                ));
+            }
+            hdr.push('}');
+            let mut blob = Vec::with_capacity(8 + hdr.len() + body.len());
+            blob.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            blob.extend_from_slice(hdr.as_bytes());
+            blob.extend_from_slice(&body);
+            fs::write(path, blob).unwrap();
+        };
+
+        // 1. Pre-1207 quantized pack -> Fetch(Pre1207).
+        let d_pre = dir.join("pre1207");
+        fs::create_dir_all(&d_pre).unwrap();
+        fs::write(d_pre.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        write_st(
+            &d_pre.join("shard-1.safetensors"),
+            &[(MTP_NORM_TENSOR_NAME, "BF16", &[MTP_NORM_DIM], &norm_pre)],
+        );
+        fs::write(
+            d_pre.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"shard-1.safetensors","mtp.fc_hidden.trellis":"shard-1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_mtp_patch_with(&d_pre, &table), MtpPatchAction::Fetch(MtpRevision::Pre1207));
+
+        // 2. 1207 pack with mtp4.safetensors overriding stale index.json -> Fetch(Rev1207) (NEVER Pre1207).
+        let d_1207 = dir.join("rev1207-stale");
+        fs::create_dir_all(&d_1207).unwrap();
+        fs::write(d_1207.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        write_st(&d_1207.join("model-00003.safetensors"), &[("other.weight", "BF16", &[2], &[0, 0, 0, 0])]);
+        write_st(
+            &d_1207.join("mtp4.safetensors"),
+            &[
+                (MTP_NORM_TENSOR_NAME, "BF16", &[MTP_NORM_DIM], &norm_1207),
+                (EXL3_TRELLIS_NAME, "I16", &[1, 1, 96], &[0u8; 192]),
+            ],
+        );
+        fs::write(
+            d_1207.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"model-00003.safetensors","mtp.fc_hidden.trellis":"model-00003.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_mtp_patch_with(&d_1207, &table), MtpPatchAction::Fetch(MtpRevision::Rev1207));
+
+        // 3. Stale pre-1207 mtp_fc_hidden_bf16.safetensors sitting in a 1207 pack -> ReplaceMismatch!
+        write_patch_safetensors(&d_1207.join(OUTPUT_NAME), &raw_pre).unwrap();
+        assert_eq!(
+            classify_mtp_patch_with(&d_1207, &table),
+            MtpPatchAction::ReplaceMismatch {
+                expected: MtpRevision::Rev1207,
+                found: MtpRevision::Pre1207,
+                quantized_base: true,
+            }
+        );
+
+        // Online replacement installs 1207 sidecar and clears mismatch.
+        let shard_1207 = make_mock_shard(&raw_1207);
+        let idx_1207 = br#"{"weight_map":{"mtp.fc_hidden.weight":"shard-32.safetensors"}}"#.to_vec();
+        let (url_1207, h_1207) = spawn_range_server(idx_1207, shard_1207);
+        let mut table_http = table.clone();
+        table_http.rev_1207_base_url = url_1207;
+        let applied = ensure_mtp_patch_with(
+            &d_1207,
+            &MtpFetchOptions { allow_insecure_local: true, ..MtpFetchOptions::default() },
+            &table_http,
+        )
+        .unwrap()
+        .expect("should replace mismatched pre-1207 sidecar with 1207");
+        assert_eq!(applied.revision, MtpRevision::Rev1207);
+        assert_eq!(applied.replaced_revision, Some(MtpRevision::Pre1207));
+        assert_eq!(applied.sha256, table_http.rev_1207_fc_sha256);
+        assert_eq!(classify_mtp_patch_with(&d_1207, &table_http), MtpPatchAction::NotNeeded);
+        let _ = h_1207.join();
+
+        // 4. 1207 pack with BF16 mtp.fc_hidden.weight in mtp4.safetensors (even with stale trellis in index) -> NotNeeded.
+        let d_bf16 = dir.join("rev1207-bf16");
+        fs::create_dir_all(&d_bf16).unwrap();
+        fs::write(d_bf16.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        write_st(
+            &d_bf16.join("mtp4.safetensors"),
+            &[
+                (MTP_NORM_TENSOR_NAME, "BF16", &[MTP_NORM_DIM], &norm_1207),
+                (TENSOR_NAME, "BF16", &[2, 2], &[0u8; 8]),
+            ],
+        );
+        fs::write(
+            d_bf16.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.fc_hidden.trellis":"model-00003.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_mtp_patch_with(&d_bf16, &table), MtpPatchAction::NotNeeded);
+
+        // 5. Unknown MTP norm tensor -> NotNeeded (fail-safe: never auto-fetches pre-1207).
+        let d_unk = dir.join("unknown-mtp");
+        fs::create_dir_all(&d_unk).unwrap();
+        fs::write(d_unk.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        write_st(
+            &d_unk.join("shard-1.safetensors"),
+            &[(MTP_NORM_TENSOR_NAME, "BF16", &[MTP_NORM_DIM], &norm_unk)],
+        );
+        fs::write(
+            d_unk.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"shard-1.safetensors","mtp.fc_hidden.trellis":"shard-1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_mtp_patch_with(&d_unk, &table), MtpPatchAction::NotNeeded);
+
+        // 6. Offline ReplaceMismatch fails closed (both quantized and BF16-base packs).
+        write_patch_safetensors(&d_1207.join(OUTPUT_NAME), &raw_pre).unwrap();
+        let err_off = ensure_mtp_patch_with(
+            &d_1207,
+            &MtpFetchOptions { offline: true, ..MtpFetchOptions::default() },
+            &table,
+        )
+        .unwrap_err();
+        assert!(err_off.contains("mismatched pre-1207") && err_off.contains("1207") && err_off.contains("--offline"), "err={err_off}");
+
+        write_patch_safetensors(&d_bf16.join(OUTPUT_NAME), &raw_pre).unwrap();
+        let err_bf16 = ensure_mtp_patch_with(&d_bf16, &MtpFetchOptions::default(), &table).unwrap_err();
+        assert!(err_bf16.contains("already ships BF16 1207") && err_bf16.contains("Remove"), "err={err_bf16}");
+
+        // 7. F16 and F32 encodings of mtp.pre_fc_norm_embedding.weight normalize to BF16 and match 1207.
+        let bf16_to_f32 = |lo: u8, hi: u8| f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16);
+        let f32_bytes: Vec<u8> = norm_1207
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[lo, hi]| bf16_to_f32(lo, hi).to_le_bytes())
+            .collect();
+        let f32_to_f16 = |v: f32| -> u16 {
+            let b = v.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = (((b >> 23) & 0xff) as i32) - 127 + 15;
+            let frac = ((b >> 13) & 0x03ff) as u16;
+            sign | ((exp as u16) << 10) | frac
+        };
+        let f16_bytes: Vec<u8> = norm_1207
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[lo, hi]| f32_to_f16(bf16_to_f32(lo, hi)).to_le_bytes())
+            .collect();
+        let d_f32 = dir.join("rev1207-f32");
+        fs::create_dir_all(&d_f32).unwrap();
+        write_st(&d_f32.join("mtp4.safetensors"), &[(MTP_NORM_TENSOR_NAME, "F32", &[MTP_NORM_DIM], &f32_bytes)]);
+        assert_eq!(probe_mtp_revision_with(&d_f32, &table), MtpRevisionProbe::Known(MtpRevision::Rev1207));
+
+        let d_f16 = dir.join("rev1207-f16");
+        fs::create_dir_all(&d_f16).unwrap();
+        write_st(&d_f16.join("mtp4.safetensors"), &[(MTP_NORM_TENSOR_NAME, "F16", &[MTP_NORM_DIM], &f16_bytes)]);
+        assert_eq!(probe_mtp_revision_with(&d_f16, &table), MtpRevisionProbe::Known(MtpRevision::Rev1207));
+
+        // 8. fetch_or_extract refuses unknown target revision unless --revision is explicit.
+        let src_1207 = dir.join("src-1207");
+        fs::create_dir_all(&src_1207).unwrap();
+        fs::write(src_1207.join("model.safetensors.index.json"), r#"{"weight_map":{"mtp.fc_hidden.weight":"s.safetensors"}}"#).unwrap();
+        fs::write(src_1207.join("s.safetensors"), make_mock_shard(&raw_1207)).unwrap();
+        let err_unk = fetch_or_extract_with(&d_unk, Some(&src_1207), &MtpFetchOptions::default(), &table).unwrap_err();
+        assert!(err_unk.contains("unrecognized"), "err={err_unk}");
+        let ok_rev = fetch_or_extract_with(
+            &d_unk,
+            Some(&src_1207),
+            &MtpFetchOptions { revision: Some(MtpRevision::Rev1207), ..MtpFetchOptions::default() },
+            &table,
+        )
+        .unwrap();
+        assert_eq!(ok_rev, table.rev_1207_fc_sha256);
 
         let _ = fs::remove_dir_all(&dir);
     }
