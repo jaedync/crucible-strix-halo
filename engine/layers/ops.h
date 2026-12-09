@@ -310,7 +310,7 @@ constexpr int kPend = 258;
 // column j = t % 128, rows [64 hf, 64 hf + 64) with hf = t / 128, so the
 // column half stays in 64 registers without spilling.
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnArgs a, unsigned) { return a; }
-template <int N>
+template <size_t N>
 __device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, N> a, unsigned row) {
   return a.rows[row];
 }
