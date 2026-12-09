@@ -1125,4 +1125,39 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn f16_and_f32_to_bf16_rne_edge_vectors() {
+        // Positive and negative zero.
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0x0000_0000);
+        assert_eq!(f16_to_f32(0x8000).to_bits(), 0x8000_0000);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0x0000)), 0x0000);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0x8000)), 0x8000);
+
+        // Smallest positive/negative F16 subnormal (2^-24 = 0x3380_0000 in F32 -> 0x3380 in BF16).
+        assert_eq!(f16_to_f32(0x0001).to_bits(), 0x3380_0000);
+        assert_eq!(f16_to_f32(0x8001).to_bits(), 0xb380_0000);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0x0001)), 0x3380);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0x8001)), 0xb380);
+
+        // Largest F16 subnormal (1023 * 2^-24 = 0x387f_c000 in F32 -> rounds up to 0x3880 in BF16).
+        assert_eq!(f16_to_f32(0x03ff).to_bits(), 0x387f_c000);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0x03ff)), 0x3880);
+
+        // RNE ties: halfway rounds to even LSB; strictly above halfway rounds up.
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3f80_8000)), 0x3f80); // even tie -> down
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3f81_8000)), 0x3f82); // odd tie -> up
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3f80_8001)), 0x3f81); // > halfway -> up
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0xbf81_8000)), 0xbf82); // negative odd tie -> away
+
+        // +Inf, -Inf, quiet NaN, and signaling NaN (quieted with bit 0x0040).
+        assert_eq!(f16_to_f32(0x7c00).to_bits(), 0x7f80_0000);
+        assert_eq!(f16_to_f32(0xfc00).to_bits(), 0xff80_0000);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0x7c00)), 0x7f80);
+        assert_eq!(f32_to_bf16_rne(f16_to_f32(0xfc00)), 0xff80);
+        let qnan_from_f16 = f32_to_bf16_rne(f16_to_f32(0x7e00));
+        assert_eq!(qnan_from_f16 & 0x7fc0, 0x7fc0);
+        let qnan_from_snan = f32_to_bf16_rne(f32::from_bits(0x7f80_0001));
+        assert_eq!(qnan_from_snan & 0x7fc0, 0x7fc0);
+    }
 }

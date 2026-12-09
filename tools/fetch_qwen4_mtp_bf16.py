@@ -44,6 +44,10 @@ NORM_SHA_TO_REVISION = {
     PRE_1207_NORM_SHA256: "pre-1207",
     MTP_1207_NORM_SHA256: "1207",
 }
+FC_SHA_TO_REVISION = {
+    EXPECTED_TENSOR_SHA256: "pre-1207",
+    MTP_1207_TENSOR_SHA256: "1207",
+}
 MAX_INDEX_BYTES = 8 << 20
 MAX_HEADER_BYTES = 16 << 20
 
@@ -106,6 +110,8 @@ def _http_get(url, max_bytes, byte_range=None, *, allow_insecure_local=False, ti
 
 
 def _validate_tensor_meta(header):
+    if not isinstance(header, dict):
+        raise FetchError("Invalid safetensors header: expected JSON object.")
     if TENSOR_NAME not in header or not isinstance(header[TENSOR_NAME], dict):
         raise FetchError(f"Tensor {TENSOR_NAME!r} not found in safetensors header.")
     info = header[TENSOR_NAME]
@@ -244,6 +250,8 @@ def _read_norm_tensor_bf16(shard_path):
             if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
                 return None
             header = json.loads(f.read(hdr_len).decode("utf-8"))
+            if not isinstance(header, dict):
+                return None
             info = header.get(MTP_NORM_TENSOR_NAME)
             if not isinstance(info, dict):
                 return None
@@ -286,8 +294,9 @@ def probe_mtp_revision(checkpoint_dir, norm_map=None):
         if index_path.is_file():
             try:
                 doc = json.loads(index_path.read_text(encoding="utf-8"))
-                shard = doc.get("weight_map", {}).get(MTP_NORM_TENSOR_NAME)
-            except (OSError, ValueError, AttributeError):
+                wm = doc.get("weight_map") if isinstance(doc, dict) else None
+                shard = wm.get(MTP_NORM_TENSOR_NAME) if isinstance(wm, dict) else None
+            except (OSError, ValueError):
                 shard = None
             if isinstance(shard, str) and "/" not in shard and "\\" not in shard and shard not in ("", ".", ".."):
                 shard_path = ckpt / shard
@@ -297,6 +306,60 @@ def probe_mtp_revision(checkpoint_dir, norm_map=None):
         return None
     digest = hashlib.sha256(raw).hexdigest()
     return norm_map.get(digest, "unknown")
+
+
+def _read_existing_patch_sha256(patch_path):
+    """Return SHA-256 hex digest of `mtp.fc_hidden.weight` inside `patch_path`, or None."""
+    try:
+        with open(patch_path, "rb") as f:
+            hdr_len_raw = f.read(8)
+            if len(hdr_len_raw) != 8:
+                return None
+            hdr_len = struct.unpack("<Q", hdr_len_raw)[0]
+            if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
+                return None
+            header = json.loads(f.read(hdr_len).decode("utf-8"))
+            start, end = _validate_tensor_meta(header)
+            f.seek(8 + hdr_len + start)
+            raw = f.read(end - start)
+            if len(raw) != EXPECTED_BYTES:
+                return None
+    except (FetchError, OSError, ValueError, UnicodeDecodeError, TypeError):
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _check_existing_sidecar(out_path, args):
+    """Verify an existing sidecar when --force is not set; raise FetchError on revision/SHA mismatch."""
+    if args.no_verify_sha256:
+        return
+    if args.expected_sha256 is not None:
+        expected_sha = normalize_expected_sha256(args.expected_sha256)
+        existing_sha = _read_existing_patch_sha256(out_path)
+        if existing_sha != expected_sha:
+            raise FetchError(
+                f"{out_path} does not match --expected-sha256 {expected_sha} (pass --force to overwrite)."
+            )
+        return
+    if args.revision != "auto":
+        target_rev = args.revision
+    else:
+        probe = probe_mtp_revision(args.target_dir)
+        target_rev = probe if probe in REVISION_SPECS else None
+    if target_rev is None:
+        return
+    expected_sha = REVISION_SPECS[target_rev][1]
+    existing_sha = _read_existing_patch_sha256(out_path)
+    if existing_sha != expected_sha:
+        found_rev = FC_SHA_TO_REVISION.get(existing_sha)
+        if found_rev is not None:
+            raise FetchError(
+                f"{out_path} contains {found_rev} weights, which mismatch this {target_rev} checkpoint "
+                "(pass --force to overwrite)."
+            )
+        raise FetchError(
+            f"{out_path} does not match expected {target_rev} SHA-256 {expected_sha} (pass --force to overwrite)."
+        )
 
 
 def main(argv=None):
@@ -321,6 +384,11 @@ def main(argv=None):
         return 2
     out_path = args.target_dir / OUTPUT_NAME
     if out_path.exists() and not args.force:
+        try:
+            _check_existing_sidecar(out_path, args)
+        except (FetchError, OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         print(f"Already exists: {out_path} (pass --force to overwrite).")
         return 0
     try:
