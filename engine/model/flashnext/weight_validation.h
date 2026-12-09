@@ -96,6 +96,19 @@ inline bool CheckpointIsNativeFp8Bf16(const st::Checkpoint& ck) {
          ck.Has("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
 }
 
+// True when mtp.layers.0 uses native BF16 dense + FP8 128x128 MoE weights (either a native FP8
+// checkpoint or a mixed Qwen4 EXL3 checkpoint paired with an official BF16/FP8 mtp4.safetensors).
+inline bool MtpLayerIsNativeFp8Bf16(const st::Checkpoint& ck) {
+  if (CheckpointIsNativeFp8Bf16(ck)) return true;
+#ifdef QWEN4_MODEL_TARGET
+  return !ck.Has("mtp.layers.0.self_attn.q_proj.trellis") &&
+         (ck.Has("mtp.layers.0.self_attn.q_proj.weight") ||
+          ck.Has("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
+#else
+  return false;
+#endif
+}
+
 inline void ValidateBf16Linear(st::Checkpoint& ck, const std::string& p, int I, int O) {
   ck.Require(p + ".weight", {"BF16"}, {O, I});
 }
@@ -399,17 +412,18 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
   }
   for (int l = 0; l < kLayers; ++l)
     ValidateLayer(ck, p + "layers." + std::to_string(l) + ".", IsQsa(l), native_fp8_bf16);
-  if (native_fp8_bf16 || (ck.Has("mtp.fc_embedding.weight") && ck.Info("mtp.fc_embedding.weight").dtype == "BF16"))
+  const bool mtp_native_fp8 = MtpLayerIsNativeFp8Bf16(ck);
+  if (mtp_native_fp8 || (ck.Has("mtp.fc_embedding.weight") && ck.Info("mtp.fc_embedding.weight").dtype == "BF16"))
     ValidateBf16Linear(ck, "mtp.fc_embedding", kHidden, kHidden);
   else
     ValidateLinear(ck, "mtp.fc_embedding", kHidden, kHidden);
-  if (native_fp8_bf16 || (ck.Has("mtp.fc_hidden.weight") && ck.Info("mtp.fc_hidden.weight").dtype == "BF16"))
+  if (mtp_native_fp8 || (ck.Has("mtp.fc_hidden.weight") && ck.Info("mtp.fc_hidden.weight").dtype == "BF16"))
     ValidateBf16Linear(ck, "mtp.fc_hidden", kHidden, kHidden);
   else
     ValidateLinear(ck, "mtp.fc_hidden", kHidden, kHidden);
   ck.Require("mtp.pre_fc_norm_embedding.weight", {"F16", "BF16"}, {kHidden});
   ck.Require("mtp.pre_fc_norm_hidden.weight", {"F16", "BF16"}, {kWide});
-  ValidateLayer(ck, "mtp.layers.0.", IsQsa(kMtpLayer), native_fp8_bf16);
+  ValidateLayer(ck, "mtp.layers.0.", IsQsa(kMtpLayer), mtp_native_fp8);
   ValidateHc(ck, "mtp.hyper_connection_mixer.", false);
   ValidateHc(ck, p + "hyper_connection_mixer.", false);
   if (native_fp8_bf16) ValidateBf16Linear(ck, "lm_head", kHidden, kVocab);

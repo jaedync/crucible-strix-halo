@@ -163,6 +163,7 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
 
     let mut weights_bytes: u64 = 0;
     let mut counted_mtp = false;
+    let mut counted_mtp4 = false;
     let mut has_mtp = false;
     let index_path = checkpoint.join("model.safetensors.index.json");
     if let Ok(text) = fs::read_to_string(&index_path) {
@@ -177,6 +178,8 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
                         if !name.contains("..") && !name.contains('/') {
                             if name == "mtp.safetensors" {
                                 counted_mtp = true;
+                            } else if name == "mtp4.safetensors" {
+                                counted_mtp4 = true;
                             }
                             shards.insert(name.to_string());
                         }
@@ -220,10 +223,18 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
                 }
             }
         }
-    } else if !counted_mtp {
-        // Standalone mtp.safetensors (DSpark drafter, ~606 MiB) sits outside model.safetensors.index.json.
-        if let Ok(meta) = fs::metadata(checkpoint.join("mtp.safetensors")) {
-            weights_bytes = weights_bytes.saturating_add(meta.len());
+    } else {
+        if !counted_mtp {
+            // Standalone mtp.safetensors (DSpark drafter, ~606 MiB) sits outside model.safetensors.index.json.
+            if let Ok(meta) = fs::metadata(checkpoint.join("mtp.safetensors")) {
+                weights_bytes = weights_bytes.saturating_add(meta.len());
+            }
+        }
+        if !counted_mtp4 {
+            // Standalone mtp4.safetensors (official Dec 7 1207 BF16/FP8 MTP sidecar, ~912 MiB) sits outside index.json.
+            if let Ok(meta) = fs::metadata(checkpoint.join("mtp4.safetensors")) {
+                weights_bytes = weights_bytes.saturating_add(meta.len());
+            }
         }
     }
     CheckpointFootprint {
@@ -583,5 +594,27 @@ mod tests {
         assert_eq!(d96_fn.conversation_cache_mib, 2048);
 
         assert_eq!(recommend_defaults(&host_128, &hy4, true), None);
+    }
+
+    #[test]
+    fn measure_checkpoint_counts_standalone_mtp4_sidecar() {
+        let dir = std::env::temp_dir().join(format!("crucible-uma-mtp4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        fs::write(dir.join("model-00001.safetensors"), vec![0u8; 4096]).unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.language_model.layers.0.linear_attn.in_proj_qkv.trellis":"model-00001.safetensors"}}"#,
+        )
+        .unwrap();
+        let before = measure_checkpoint_with(&dir, true);
+        assert_eq!(before.weights_bytes, 4096);
+
+        // Dropping an unindexed 1207 mtp4.safetensors sidecar must add its bytes to weights_bytes.
+        fs::write(dir.join("mtp4.safetensors"), vec![0u8; 2048]).unwrap();
+        let after = measure_checkpoint_with(&dir, true);
+        assert_eq!(after.weights_bytes, 4096 + 2048);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -145,7 +145,8 @@ struct Model {
   Hc final_hc;
   Lin head;
   Ple ple;
-  bool native_fp8_bf16 = false;  // true: Qwen4-35B-A3B-FP8 (BF16 dense + FP8 128x128 MoE)
+  bool native_fp8_bf16 = false;      // true: Qwen4-35B-A3B-FP8 (BF16 dense + FP8 128x128 MoE)
+  bool mtp_native_fp8_bf16 = false;  // true: mtp.layers.0 uses native BF16 dense + FP8 128x128 MoE (e.g. 1207 mtp4 sidecar)
   size_t bytes = 0;
   std::vector<DeviceSpan> buffers;
   uint8_t* static_base = nullptr;
@@ -234,6 +235,7 @@ class Loader {
     // Fixed-size kernels cannot safely consume arbitrary checkpoint geometry.
     // Validate every source before the first allocation or conversion task.
     native_fp8_bf16_ = CheckpointIsNativeFp8Bf16(ck_);
+    mtp_native_fp8_bf16_ = MtpLayerIsNativeFp8Bf16(ck_);
     ValidateCheckpoint(ck_);
     // Validation has read every shard header, so the count is complete; a run log shows that a mix loaded.
     if (ck_.mixed()) std::fprintf(stderr, "mixed pack: the index picks each tensor; %zu copies in other shards skipped\n", ck_.shadowed());
@@ -241,8 +243,8 @@ class Loader {
 
   // Dense attention and head tiles load in front order (exact, no extra
   // memory). Each group's split follows the decode plan (DecodeSplits).
-  std::vector<int> FrontSplits(const std::vector<std::string>& prefixes) {
-    if (native_fp8_bf16_) return std::vector<int>(prefixes.size(), 0);
+  std::vector<int> FrontSplits(const std::vector<std::string>& prefixes, bool native_fp8 = false) {
+    if (native_fp8_bf16_ || native_fp8) return std::vector<int>(prefixes.size(), 0);
     std::vector<std::vector<int64_t>> trellis;
     for (const auto& p : prefixes) trellis.push_back(ck_.Info(p + ".trellis").shape);
     front_total_ += prefixes.size();
@@ -252,45 +254,46 @@ class Loader {
     return front.splits;
   }
 
-  void LayerW(const std::string& L, Layer& y, bool attn) {
+  void LayerW(const std::string& L, Layer& y, bool attn, bool native_fp8 = false) {
+    const bool use_fp8_bf16 = native_fp8_bf16_ || native_fp8;
     y.hca = HcW(L + "attn_hyper_connection.", true);
     if (!streaming_) y.hcm = HcW(L + "mlp_hyper_connection.", true);
     y.attn = attn;
     if (y.attn) {
       const std::string A = L + "self_attn.";
-      const auto in = FrontSplits({A + "q_proj", A + "k_proj", A + "v_proj", A + "indexer.index_qk_proj"});
-      const int os = FrontSplits({A + "o_proj"})[0];
-      y.qsa.q = LinW(A + "q_proj", in[0]);
-      y.qsa.k = LinW(A + "k_proj", in[1]);
-      y.qsa.v = LinW(A + "v_proj", in[2]);
-      y.qsa.idx = LinW(A + "indexer.index_qk_proj", in[3]);
-      if (!streaming_) y.qsa.o = LinW(A + "o_proj", os);
+      const auto in = FrontSplits({A + "q_proj", A + "k_proj", A + "v_proj", A + "indexer.index_qk_proj"}, use_fp8_bf16);
+      const int os = FrontSplits({A + "o_proj"}, use_fp8_bf16)[0];
+      y.qsa.q = LinW(A + "q_proj", in[0], use_fp8_bf16);
+      y.qsa.k = LinW(A + "k_proj", in[1], use_fp8_bf16);
+      y.qsa.v = LinW(A + "v_proj", in[2], use_fp8_bf16);
+      y.qsa.idx = LinW(A + "indexer.index_qk_proj", in[3], use_fp8_bf16);
+      if (!streaming_) y.qsa.o = LinW(A + "o_proj", os, use_fp8_bf16);
       y.qsa.q_norm1 = F32(A + "q_norm.weight", 1.f);
       y.qsa.k_norm1 = F32(A + "k_norm.weight", 1.f);
       y.qsa.iq_norm1 = F32(A + "indexer.q_layernorm.weight", 1.f);
       y.qsa.ik_norm1 = F32(A + "indexer.k_layernorm.weight", 1.f);
-      if (streaming_) y.qsa.o = LinW(A + "o_proj", os);
+      if (streaming_) y.qsa.o = LinW(A + "o_proj", os, use_fp8_bf16);
     } else {
       const std::string G = L + "linear_attn.";
-      const auto in = FrontSplits({G + "in_proj_qkv", G + "in_proj_z"});
-      const int os = FrontSplits({G + "out_proj"})[0];
-      y.gdn.qkv = LinW(G + "in_proj_qkv", in[0]);
-      y.gdn.z = LinW(G + "in_proj_z", in[1]);
-      if (!streaming_) y.gdn.out = LinW(G + "out_proj", os);
+      const auto in = FrontSplits({G + "in_proj_qkv", G + "in_proj_z"}, use_fp8_bf16);
+      const int os = FrontSplits({G + "out_proj"}, use_fp8_bf16)[0];
+      y.gdn.qkv = LinW(G + "in_proj_qkv", in[0], use_fp8_bf16);
+      y.gdn.z = LinW(G + "in_proj_z", in[1], use_fp8_bf16);
+      if (!streaming_) y.gdn.out = LinW(G + "out_proj", os, use_fp8_bf16);
       y.gdn.ab = Concat16({G + "in_proj_a.weight", G + "in_proj_b.weight"});
       y.gdn.conv = F32(G + "conv1d.weight", 0.f);
       y.gdn.A_log = F32(G + "A_log", 0.f);
       y.gdn.dt_bias = F32(G + "dt_bias", 0.f);
       y.gdn.gamma = F32(G + "norm.weight", 0.f);
-      if (streaming_) y.gdn.out = LinW(G + "out_proj", os);
+      if (streaming_) y.gdn.out = LinW(G + "out_proj", os, use_fp8_bf16);
     }
     if (streaming_) y.hcm = HcW(L + "mlp_hyper_connection.", true);
     const std::string M = L + "mlp.";
     y.moe.router = Concat16({M + "gate.weight", M + "shared_expert_gate.weight"});
-    y.moe.sg = LinW(M + "shared_expert.gate_proj");
-    y.moe.su = LinW(M + "shared_expert.up_proj");
-    y.moe.sd = LinW(M + "shared_expert.down_proj");
-    if (native_fp8_bf16_) {
+    y.moe.sg = LinW(M + "shared_expert.gate_proj", 0, use_fp8_bf16);
+    y.moe.su = LinW(M + "shared_expert.up_proj", 0, use_fp8_bf16);
+    y.moe.sd = LinW(M + "shared_expert.down_proj", 0, use_fp8_bf16);
+    if (use_fp8_bf16) {
       y.moe.is_fp8 = true;
       y.moe.fp8_experts.resize(kExperts);
       for (int e = 0; e < kExperts; ++e)
@@ -356,6 +359,7 @@ class Loader {
 
   void Load(Model& m, bool streaming = false) {
     m.native_fp8_bf16 = native_fp8_bf16_;
+    m.mtp_native_fp8_bf16 = mtp_native_fp8_bf16_;
     // EXL3 static-arena streaming lookahead applies to EXL3 packs only.
     if (native_fp8_bf16_) streaming = false;
     streaming_ = streaming;
@@ -376,13 +380,13 @@ class Loader {
       m.final_hc = HcW(P + "hyper_connection_mixer.", false);
       m.head = LinW("lm_head", FrontSplits({"lm_head"})[0]);
     }
-    m.mtp.fe = LinW("mtp.fc_embedding");
-    m.mtp.fh = LinW("mtp.fc_hidden");
+    m.mtp.fe = LinW("mtp.fc_embedding", 0, mtp_native_fp8_bf16_);
+    m.mtp.fh = LinW("mtp.fc_hidden", 0, mtp_native_fp8_bf16_);
     m.mtp.ne1 = F32("mtp.pre_fc_norm_embedding.weight", 1.f);
     m.mtp.nh1 = F32("mtp.pre_fc_norm_hidden.weight", 1.f);
     // CRUCIBLE_DRAFT_CHAIN hc8: int8 HC for the MTP layer and its mixer only (drafts only; the trunk keeps fp16).
     hc8_site_ = hc8_ || mtp_hc8_;
-    LayerW("mtp.layers.0.", m.mtp.L, IsQsa(kMtpLayer));
+    LayerW("mtp.layers.0.", m.mtp.L, IsQsa(kMtpLayer), mtp_native_fp8_bf16_);
     m.mtp.mixer = HcW("mtp.hyper_connection_mixer.", false);
     hc8_site_ = hc8_;
     if (!streaming) {
@@ -445,6 +449,7 @@ class Loader {
     std::set<int> routed, shared, dense;
     for (int l = 0; l <= kLayers; ++l) {
       const Layer& y = l < kLayers ? m.L[l] : m.mtp.L;
+      if (y.moe.is_fp8) continue;
       for (const ExpertPtrs& e : y.moe.experts)
         for (const int k : e.K) routed.insert(k);
       shared.insert(y.moe.sg.K);
@@ -455,9 +460,10 @@ class Loader {
     const std::string fe_w = m.mtp.fe.IsBf16() ? "BF16" : "K" + std::to_string(m.mtp.fe.K);
     const std::string fh_w = m.mtp.fh.IsBf16() ? "BF16" : "K" + std::to_string(m.mtp.fh.K);
     const std::string mtp_fc = fe_w == fh_w ? fe_w : (fe_w + "/" + fh_w);
-    std::fprintf(stderr, "EXL3 widths: routed %s, shared %s, dense %s, head K%d, mtp fc %s, PLE rows %s\n",
+    const char* mtp_layer_tag = m.mtp.L.moe.is_fp8 ? ", mtp layer FP8+BF16" : "";
+    std::fprintf(stderr, "EXL3 widths: routed %s, shared %s, dense %s, head K%d, mtp fc %s%s, PLE rows %s\n",
                  list(routed).c_str(), list(shared).c_str(), list(dense).c_str(), m.head.K, mtp_fc.c_str(),
-                 ple.c_str());
+                 mtp_layer_tag, ple.c_str());
   }
 
  private:
@@ -666,11 +672,11 @@ class Loader {
                       }});
   }
 
-  Lin LinW(const std::string& p, int front_s = 0) {
+  Lin LinW(const std::string& p, int front_s = 0, bool force_bf16 = false) {
     Lin L;
     const bool bf16_mtp_fc = (p == "mtp.fc_hidden" || p == "mtp.fc_embedding") &&
                              ck_.Has(p + ".weight") && ck_.Info(p + ".weight").dtype == "BF16";
-    if (native_fp8_bf16_ || bf16_mtp_fc) {
+    if (native_fp8_bf16_ || force_bf16 || bf16_mtp_fc) {
       const std::string wn = p + ".weight";
       const auto& ti = Info(wn);
       if (ti.dtype != "BF16" || ti.shape.size() != 2) ck_.Error(wn, "expected 2D BF16 weight");
@@ -1136,6 +1142,7 @@ class Loader {
   int front_count_ = 0, front_total_ = 0;
   bool streaming_ = false;
   bool native_fp8_bf16_ = false;
+  bool mtp_native_fp8_bf16_ = false;
   const bool hc8_ = HcInt8();
   const bool mtp_hc8_ = !hc8_ && MtpHc8();
   bool hc8_site_ = hc8_;

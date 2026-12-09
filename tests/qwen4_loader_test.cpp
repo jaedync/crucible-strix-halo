@@ -637,8 +637,149 @@ void TestSyntheticQwen4Exl3Validation() {
       st::Checkpoint mck_sym(mdir.string());
       assert(!AttachCheckpointSidecars(mck_sym, mdir.string(), /*vision=*/false));
       assert(!mck_sym.Has("mtp.fc_hidden.weight"));
+      assert(!MtpLayerIsNativeFp8Bf16(mck_sym));
       ValidateCheckpoint(mck_sym);
       assert(mck_sym.Info("mtp.fc_hidden.trellis").file == "mtp4.safetensors");
+    }
+
+    // Mixed EXL3 main checkpoint + official Dec 7 (1207) BF16/FP8 mtp4.safetensors sidecar.
+    // Qwen4 accepts and sizes it cleanly; Flash-Next rejects it; missing required FP8/BF16 tensors fail closed.
+    {
+      auto build_fp8_mtp_specs = [&](bool drop_scale_inv, bool drop_q_proj, bool drop_fc_hidden) {
+        std::vector<Spec> out;
+        auto add_s = [&](const std::string& name, const std::string& dtype, std::vector<int64_t> shape) {
+          out.push_back({name, dtype, std::move(shape), 0, 0});
+        };
+        auto add_bf16 = [&](const std::string& p, int I, int O) { add_s(p + ".weight", "BF16", {O, I}); };
+        auto add_fp8 = [&](const std::string& p, int I, int O, bool omit_scale) {
+          add_s(p + ".weight", "F8_E4M3", {O, I});
+          if (!omit_scale) add_s(p + ".weight_scale_inv", "F32", {(O + 127) / 128, (I + 127) / 128});
+        };
+        auto add_hc_s = [&](const std::string& p, bool inject) {
+          add_s(p + "hc_norm.weight", "BF16", {kWide});
+          add_s(p + "input_mix_weight_down.weight", "BF16", {kRank, kWide});
+          add_s(p + "input_mix_weight_up.weight", "BF16", {kWide, kRank});
+          if (inject) add_s(p + "block_inject_weight.weight", "BF16", {kStreams, kWide});
+        };
+        add_bf16("mtp.fc_embedding", kHidden, kHidden);
+        if (!drop_fc_hidden) add_bf16("mtp.fc_hidden", kHidden, kHidden);
+        add_s("mtp.pre_fc_norm_embedding.weight", "BF16", {kHidden});
+        add_s("mtp.pre_fc_norm_hidden.weight", "BF16", {kWide});
+        const std::string mp = "mtp.layers.0.";
+        add_hc_s(mp + "attn_hyper_connection.", true);
+        add_hc_s(mp + "mlp_hyper_connection.", true);
+        const std::string a = mp + "self_attn.";
+        if (!drop_q_proj) add_bf16(a + "q_proj", kHidden, kQsaQWidth);
+        add_bf16(a + "k_proj", kHidden, kQsaKvWidth);
+        add_bf16(a + "v_proj", kHidden, kQsaKvWidth);
+        add_bf16(a + "indexer.index_qk_proj", kHidden, kQsaIdxWidth);
+        add_bf16(a + "o_proj", kQsaOutWidth, kHidden);
+        add_s(a + "q_norm.weight", "BF16", {kHeadDim});
+        add_s(a + "k_norm.weight", "BF16", {kHeadDim});
+        add_s(a + "indexer.q_layernorm.weight", "BF16", {kIdxDim});
+        add_s(a + "indexer.k_layernorm.weight", "BF16", {kIdxDim});
+        const std::string m = mp + "mlp.";
+        add_s(m + "gate.weight", "BF16", {kExperts, kHidden});
+        add_s(m + "shared_expert_gate.weight", "BF16", {1, kHidden});
+        add_bf16(m + "shared_expert.gate_proj", kHidden, kMoeInter);
+        add_bf16(m + "shared_expert.up_proj", kHidden, kMoeInter);
+        add_bf16(m + "shared_expert.down_proj", kMoeInter, kHidden);
+        for (int e = 0; e < kExperts; ++e) {
+          const std::string ep = m + "experts." + std::to_string(e) + ".";
+          add_fp8(ep + "gate_proj", kHidden, kMoeInter, drop_scale_inv && e == 0);
+          add_fp8(ep + "up_proj", kHidden, kMoeInter, false);
+          add_fp8(ep + "down_proj", kMoeInter, kHidden, false);
+        }
+        add_hc_s("mtp.hyper_connection_mixer.", false);
+        return out;
+      };
+
+      // Reset index to full EXL3 (with stale mtp.* entries pointing to model.safetensors).
+      {
+        std::ofstream idx(mdir / "model.safetensors.index.json");
+        idx << "{\"weight_map\":{";
+        for (size_t i = 0; i < specs.size(); ++i) {
+          if (i) idx << ",";
+          idx << "\"" << specs[i].name << "\":\"model.safetensors\"";
+        }
+        idx << "}}";
+      }
+      // Place a stray mtp_fc_hidden_bf16.safetensors alongside official BF16/FP8 mtp4.safetensors:
+      // AttachCheckpointSidecars must skip it because mtp4.safetensors already ships mtp.fc_hidden.weight.
+      {
+        const uint64_t bf16_bytes = uint64_t(kHidden) * uint64_t(kHidden) * 2;
+        const std::string phdr = "{\"mtp.fc_hidden.weight\":{\"dtype\":\"BF16\",\"shape\":[" +
+                                 std::to_string(kHidden) + "," + std::to_string(kHidden) +
+                                 "],\"data_offsets\":[0," + std::to_string(bf16_bytes) + "]}}";
+        const uint64_t phlen = phdr.size();
+        const int pfd = ::open((mdir / "mtp_fc_hidden_bf16.safetensors").c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        assert(pfd >= 0);
+        assert(::write(pfd, &phlen, 8) == 8);
+        assert(::write(pfd, phdr.data(), phdr.size()) == ssize_t(phdr.size()));
+        assert(::ftruncate(pfd, static_cast<off_t>(8 + phlen + bf16_bytes)) == 0);
+        ::close(pfd);
+      }
+      write_subset_sf(mdir / "mtp4.safetensors", build_fp8_mtp_specs(false, false, false));
+
+      st::Checkpoint mck_fp8(mdir.string());
+      assert(!AttachCheckpointSidecars(mck_fp8, mdir.string(), /*vision=*/false));
+      assert(!CheckpointIsNativeFp8Bf16(mck_fp8));
+      assert(!mck_fp8.Has("mtp.layers.0.self_attn.q_proj.trellis"));
+      assert(!mck_fp8.Has("mtp.layers.0.self_attn.q_proj.mul1"));
+      assert(mck_fp8.Info("mtp.fc_hidden.weight").file == "mtp4.safetensors");
+#ifdef QWEN4_MODEL_TARGET
+      assert(MtpLayerIsNativeFp8Bf16(mck_fp8));
+      ValidateCheckpoint(mck_fp8);
+      // Verify ExpectedStaticBytes matches the exact analytical delta from replacing EXL3 MTP static linears
+      // (fe, fh, q/k/v/idx/o, sg/su/sd) with BF16 .weight tensors (routed experts stay in the dynamic arena).
+      auto exl3_lin_static = [](int I, int O, int K) {
+        const size_t t = size_t(I / 16) * (O / 16) * (16 * K) * 2;
+        return AlignWeightBytes(t) + AlignWeightBytes(size_t(I) * 2) + AlignWeightBytes(size_t(O) * 2);
+      };
+      auto bf16_lin_static = [](int I, int O) { return AlignWeightBytes(size_t(I) * size_t(O) * 2); };
+      size_t exl3_mtp_static = 0, bf16_mtp_static = 0;
+      auto swap_lin = [&](int I, int O, int K) {
+        exl3_mtp_static += exl3_lin_static(I, O, K);
+        bf16_mtp_static += bf16_lin_static(I, O);
+      };
+      swap_lin(kHidden, kHidden, 5);      // mtp.fc_embedding
+      swap_lin(kHidden, kHidden, 5);      // mtp.fc_hidden
+      swap_lin(kHidden, kQsaQWidth, 6);   // q_proj
+      swap_lin(kHidden, kQsaKvWidth, 6);  // k_proj
+      swap_lin(kHidden, kQsaKvWidth, 6);  // v_proj
+      swap_lin(kHidden, kQsaIdxWidth, 4); // index_qk_proj
+      swap_lin(kQsaOutWidth, kHidden, 6); // o_proj
+      swap_lin(kHidden, kMoeInter, 6);    // shared gate_proj
+      swap_lin(kHidden, kMoeInter, 6);    // shared up_proj
+      swap_lin(kMoeInter, kHidden, 6);    // shared down_proj
+      const size_t sb_mixed_f16 = ExpectedStaticBytes(mck_fp8, kLayers, false, false);
+      const size_t sb_mixed_hc8 = ExpectedStaticBytes(mck_fp8, kLayers, true, false);
+      assert(sb_mixed_f16 == sb_f16 - exl3_mtp_static + bf16_mtp_static);
+      assert(sb_mixed_hc8 == sb_hc8 - exl3_mtp_static + bf16_mtp_static);
+#else
+      assert(!MtpLayerIsNativeFp8Bf16(mck_fp8));
+#endif
+
+      // Negative fail-closed tests: missing weight_scale_inv, missing q_proj.weight, or missing mtp.fc_hidden.weight.
+      fs::remove(mdir / "mtp_fc_hidden_bf16.safetensors");
+      auto expect_validate_fail = [&](bool drop_scale, bool drop_q, bool drop_fh) {
+        write_subset_sf(mdir / "mtp4.safetensors", build_fp8_mtp_specs(drop_scale, drop_q, drop_fh));
+        const pid_t pid = ::fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+          std::freopen("/dev/null", "w", stderr);
+          st::Checkpoint bad(mdir.string());
+          AttachCheckpointSidecars(bad, mdir.string(), /*vision=*/false);
+          ValidateCheckpoint(bad);
+          ::_exit(0);
+        }
+        int status = 0;
+        assert(::waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+      };
+      expect_validate_fail(true, false, false);   // missing experts.0.gate_proj.weight_scale_inv
+      expect_validate_fail(false, true, false);   // missing q_proj.weight
+      expect_validate_fail(false, false, true);   // missing mtp.fc_hidden.weight
     }
     fs::remove_all(mdir);
   }

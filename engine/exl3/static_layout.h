@@ -48,9 +48,10 @@ template<class Checkpoint> class StaticLayout {
     for (const auto& n : names) b = CheckedBytesAdd(b, Payload(n));
     Add(b);
   }
-  void Lin(const std::string& p) {
-    if ((p == "mtp.fc_hidden" || p == "mtp.fc_embedding") && ck_.Has(p + ".weight") &&
-        ck_.Info(p + ".weight").dtype == "BF16") {
+  void Lin(const std::string& p, bool native_fp8 = false) {
+    if (native_fp8 ||
+        ((p == "mtp.fc_hidden" || p == "mtp.fc_embedding") && ck_.Has(p + ".weight") &&
+         ck_.Info(p + ".weight").dtype == "BF16")) {
       Raw(p + ".weight");
       return;
     }
@@ -72,25 +73,25 @@ template<class Checkpoint> class StaticLayout {
     Add(size_t(kWide) * kRank * 2);
     Add(size_t(kRank + (inject ? kStreams : 0) + 15) / 16 * 16 * kWide * 2);
   }
-  void Layer(const std::string& p, bool attn) {
+  void Layer(const std::string& p, bool attn, bool native_fp8 = false) {
     Hc(p + "attn_hyper_connection.", true);
     Hc(p + "mlp_hyper_connection.", true);
     if (attn) {
       const std::string a = p + "self_attn.";
       for (const std::string n : {"q_proj", "k_proj", "v_proj", "indexer.index_qk_proj", "o_proj"})
-        Lin(a + n);
+        Lin(a + n, native_fp8);
       for (const std::string n : {"q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"})
         F32(a + n + ".weight");
     } else {
       const std::string g = p + "linear_attn.";
-      for (const std::string n : {"in_proj_qkv", "in_proj_z", "out_proj"}) Lin(g + n);
+      for (const std::string n : {"in_proj_qkv", "in_proj_z", "out_proj"}) Lin(g + n, native_fp8);
       Concat({g + "in_proj_a.weight", g + "in_proj_b.weight"});
       F32(g + "conv1d.weight");
       for (const std::string n : {"A_log", "dt_bias", "norm.weight"}) F32(g + n, true);
     }
     const std::string m = p + "mlp.";
     Concat({m + "gate.weight", m + "shared_expert_gate.weight"});
-    for (const std::string n : {"gate_proj", "up_proj", "down_proj"}) Lin(m + "shared_expert." + n);
+    for (const std::string n : {"gate_proj", "up_proj", "down_proj"}) Lin(m + "shared_expert." + n, native_fp8);
   }
   void Ple(const std::string& p) {
     Concat({p + "key_proj.weight", p + "value_proj.weight"});
@@ -122,11 +123,19 @@ size_t ExpectedStaticBytes(Checkpoint& ck, int layers, bool hc8 = false, bool mt
   for (int l = 0; l < layers; ++l)
     layout.Layer(p + "layers." + std::to_string(l) + ".", IsQsa(l));
   layout.Ple(p + kPleTensor);
+#ifdef QWEN4_MODEL_TARGET
+  const bool mtp_native_fp8 =
+      !ck.Has("mtp.layers.0.self_attn.q_proj.trellis") &&
+      (ck.Has("mtp.layers.0.self_attn.q_proj.weight") ||
+       ck.Has("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"));
+#else
+  const bool mtp_native_fp8 = false;
+#endif
   layout.F32("mtp.pre_fc_norm_embedding.weight");
   layout.F32("mtp.pre_fc_norm_hidden.weight");
-  layout.Lin("mtp.fc_embedding"); layout.Lin("mtp.fc_hidden");
+  layout.Lin("mtp.fc_embedding", mtp_native_fp8); layout.Lin("mtp.fc_hidden", mtp_native_fp8);
   layout.SetHc8(hc8 || mtp_hc8);
-  layout.Layer("mtp.layers.0.", IsQsa(kMtpLayer));
+  layout.Layer("mtp.layers.0.", IsQsa(kMtpLayer), mtp_native_fp8);
   layout.Hc("mtp.hyper_connection_mixer.", false);
   layout.SetHc8(hc8);
   layout.Hc(p + "hyper_connection_mixer.", false);

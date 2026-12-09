@@ -244,17 +244,18 @@ class Engine {
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
     }
 #ifdef QWEN4_MODEL_TARGET
-    if (m_.native_fp8_bf16) {
+    if (m_.native_fp8_bf16 || m_.mtp.L.moe.is_fp8) {
+      const int fp8_rows = m_.native_fp8_bf16 ? kPackedRows : kMaxRows;
       fp8_u_exp_ = Zeros<int>(kExperts);
       fp8_u_off_ = Zeros<int>(kExperts + 1);
-      fp8_u_rows_ = Zeros<int>(kPackedRows * kTopK);
-      fp8_slot_map_ = Zeros<int>(kPackedRows * kTopK);
+      fp8_u_rows_ = Zeros<int>(fp8_rows * kTopK);
+      fp8_slot_map_ = Zeros<int>(fp8_rows * kTopK);
       fp8_num_unique_ = Zeros<int>(1);
-      fp8_moe_mid_ = Scratch<float>((size_t)kPackedRows * kTopK * kMoeInter);
-      fp8_moe_dn_ = Scratch<float>((size_t)kPackedRows * kTopK * kHidden);
-      fp8_sh_g_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
-      fp8_sh_u_ = Scratch<float>((size_t)kPackedRows * kMoeInter);
-      fp8_sh_dn_ = Scratch<float>((size_t)kPackedRows * kHidden);
+      fp8_moe_mid_ = Scratch<float>((size_t)fp8_rows * kTopK * kMoeInter);
+      fp8_moe_dn_ = Scratch<float>((size_t)fp8_rows * kTopK * kHidden);
+      fp8_sh_g_ = Scratch<float>((size_t)fp8_rows * kMoeInter);
+      fp8_sh_u_ = Scratch<float>((size_t)fp8_rows * kMoeInter);
+      fp8_sh_dn_ = Scratch<float>((size_t)fp8_rows * kHidden);
     }
 #endif
     moe_sync_ = Zeros<unsigned>(kMoeStageWords);
@@ -1847,7 +1848,8 @@ class Engine {
     HcRead(L.hca, R, true);
     Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
-    if (m_.native_fp8_bf16) {
+    const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
+    if (bf16_attn) {
       if (L.attn) {
         qwen4::LaunchBf16FusedProj4(L.qsa.q.bf16, kQsaQWidth, q_, L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16,
                                     kQsaKvWidth, v_, L.qsa.idx.bf16, kQsaIdxWidth, idx_, x_, kHidden, R);
@@ -1886,7 +1888,7 @@ class Engine {
     loop_ab_delta_active_ = false;
     Mark(L.attn ? "qsa_core" : "gdn_core");
 #ifdef QWEN4_MODEL_TARGET
-    if (m_.native_fp8_bf16) {
+    if (bf16_attn) {
       const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
       if (abl_attn)
         qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, G.a_out.jobs[0].xh, olin.I, abl_y_, kHidden, nullptr, R,
@@ -1949,6 +1951,8 @@ class Engine {
   void MoeRows(int li, const Layer& L, const LayerGroups& G, int R, bool sh_lora = false, bool route_fused = false) {
 #ifdef QWEN4_MODEL_TARGET
     if (L.moe.is_fp8) {
+      // Mixed EXL3+FP8-MTP allocates FP8 decode scratch for kMaxRows (MTP passes never exceed kMaxRows).
+      if (!m_.native_fp8_bf16 && R > kMaxRows) std::abort();
       if (!route_fused) {
         qwen4::Fp8MoeUniqueKernel<<<1, kExperts>>>(sel_moe_, R, fp8_u_exp_, fp8_u_off_, fp8_u_rows_, fp8_slot_map_,
                                                    fp8_num_unique_);
@@ -2041,7 +2045,9 @@ class Engine {
 #if CRUCIBLE_DEBUG_NONFINITE & 1
     return false;  // the probes sit in MoeRouteKernel
 #endif
-    return !m_.native_fp8_bf16 && R == 1 && !route_dump_ && !ecount_ && !AblMlp(li) && loop_active_passes_ == 0;
+    const bool layer_fp8 = li == kLayers ? m_.mtp.L.moe.is_fp8 : m_.L[li].moe.is_fp8;
+    return !m_.native_fp8_bf16 && !layer_fp8 && R == 1 && !route_dump_ && !ecount_ && !AblMlp(li) &&
+           loop_active_passes_ == 0;
   }
 
   // 8-block gate/up items (G.d_gu8). Only the cache policy of the tuned row policy (4) has instances; another
@@ -2359,7 +2365,14 @@ class Engine {
       plans_[R] = std::move(P);
       return *plans_[R];
     }
-    if (R <= kMaxRows) BuildLayer(P->L[kLayers], m_.mtp.L, R, kLayers);
+    if (R <= kMaxRows) {
+      if (m_.mtp.L.moe.is_fp8) {
+        P->L[kLayers].a_out.jobs.resize(1);
+        P->L[kLayers].a_out.jobs[0].xh = xh_;
+      } else {
+        BuildLayer(P->L[kLayers], m_.mtp.L, R, kLayers);
+      }
+    }
     const int N = StaticRows(R);
     Build(P->head, {Job(m_.head, x_, kHidden, logits_, kVocab, kEpiStore, nullptr, N)}, N, false, 0,
           {m_.head.front_s});

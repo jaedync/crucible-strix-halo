@@ -298,11 +298,12 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool half_x=R>8;
   HcRead(L.hca,R,true,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R)); Mark("hc_mix");
   const auto lin=[&](const char* n) { Mark(n); };
+  const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
   // GDN q/k prep in the input GEMM epilogue, on the vscan path (not micro, not eager).
-  const bool gdn_epi=!m_.native_fp8_bf16 && !L.attn && !cache_only && !pf_gdn_micro_ && !prefill::GdnEager() &&
+  const bool gdn_epi=!bf16_attn && !L.attn && !cache_only && !pf_gdn_micro_ && !prefill::GdnEager() &&
                      P.input.fused && !loop_qkv_lora;
 #ifdef QWEN4_MODEL_TARGET
-  if (m_.native_fp8_bf16) {
+  if (bf16_attn) {
     const void* xin = half_x ? static_cast<const void*>(pf_x_) : static_cast<const void*>(x_);
     if (L.attn) {
       qwen4::LaunchBf16Linear(L.qsa.q.bf16,kQsaQWidth,kHidden,xin,kHidden,q_,kQsaQWidth,nullptr,R,half_x,false);
@@ -436,7 +437,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     Mark("gdn_core");
   }
 #ifdef QWEN4_MODEL_TARGET
-  if (m_.native_fp8_bf16) {
+  if (bf16_attn) {
     const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
     if (abl_attn)
       qwen4::LaunchBf16Linear(olin.bf16,kHidden,olin.I,out,olin.I,abl_y_,kHidden,nullptr,R,true,false);
@@ -475,6 +476,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   if (route_dump_ && li<kLayers) DumpRoutes(li,R);
 #ifdef QWEN4_MODEL_TARGET
   if (L.moe.is_fp8) {
+    // Mixed EXL3+FP8-MTP only enters PrefillBlock via MtpWarm with cache_only=true; fail closed if MoE runs without tiles.
+    if (!fp8_pf_gu_tiles_ || !fp8_pf_dn_tiles_ || !fp8_pf_counts_) std::abort();
     auto a=pf_moe_;
     a.dispatch.rows=R;
     prefill::LaunchMoeDispatch(a.dispatch);
@@ -832,10 +835,12 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
     p->fuse.emplace_back();
     p->fuse.back().Build(built,pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,fs);
   }
-  p->layer.input.Build({Job(qsa.q,x_,kHidden,q_,kQsaQWidth,kEpiStore,nullptr,R),Job(qsa.k,x_,kHidden,k_,kQsaKvWidth,kEpiStore,nullptr,R),
-                        Job(qsa.v,x_,kHidden,v_,kQsaKvWidth,kEpiStore,nullptr,R),Job(qsa.idx,x_,kHidden,idx_,kQsaIdxWidth,kEpiStore,nullptr,R)},
-                       pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,
-                       {qsa.q.front_s,qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s});
+  if (!qsa.q.IsBf16()) {
+    p->layer.input.Build({Job(qsa.q,x_,kHidden,q_,kQsaQWidth,kEpiStore,nullptr,R),Job(qsa.k,x_,kHidden,k_,kQsaKvWidth,kEpiStore,nullptr,R),
+                          Job(qsa.v,x_,kHidden,v_,kQsaKvWidth,kEpiStore,nullptr,R),Job(qsa.idx,x_,kHidden,idx_,kQsaIdxWidth,kEpiStore,nullptr,R)},
+                         pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,
+                         {qsa.q.front_s,qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s});
+  }
   slot=std::move(p);
   return slot.get();
 }
@@ -852,7 +857,8 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   }
   EnsureMtpCache(*sequence_,mpos);
   const MtpPrefillPlan* plan=nullptr;
-  if (!m_.native_fp8_bf16) {
+  const bool need_mtp_plan = !m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16() || !m_.mtp.L.qsa.q.IsBf16();
+  if (need_mtp_plan) {
     plan=MtpPrefillPlanFor(count);
     if (!plan) return false;
   }
@@ -877,7 +883,7 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   Mark("mtp_in");
   PrefillLayer dummy{};
   // Only the MTP cache rows matter here: the layer's output rows are dead (cache-only, as a pruned last layer).
-  PrefillBlock(kLayers,m_.mtp.L,m_.native_fp8_bf16 ? dummy : plan->layer,count,mpos,true,0);
+  PrefillBlock(kLayers,m_.mtp.L,m_.mtp.L.qsa.q.IsBf16() ? dummy : plan->layer,count,mpos,true,0);
   Collect();
   return true;
 }

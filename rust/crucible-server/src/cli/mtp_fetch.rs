@@ -1160,4 +1160,69 @@ mod tests {
         let qnan_from_snan = f32_to_bf16_rne(f32::from_bits(0x7f80_0001));
         assert_eq!(qnan_from_snan & 0x7fc0, 0x7fc0);
     }
+
+    #[test]
+    fn mixed_exl3_with_bf16_fp8_1207_mtp4_sidecar_skips_fc_hidden_patch() {
+        let dir = std::env::temp_dir().join(format!("crucible-mtp-mixed-1207-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+
+        let norm_pre: Vec<u8> = (0..MTP_NORM_DIM * 2).map(|i| ((i * 7) & 0xff) as u8).collect();
+        let norm_1207: Vec<u8> = (0..MTP_NORM_DIM * 2).map(|i| ((i * 11 + 3) & 0xff) as u8).collect();
+        let table = MtpRevisionTable {
+            pre_1207_norm_sha256: hex_digest(&Sha256::digest(&norm_pre)),
+            rev_1207_norm_sha256: hex_digest(&Sha256::digest(&norm_1207)),
+            pre_1207_fc_sha256: "00".repeat(32),
+            rev_1207_fc_sha256: "11".repeat(32),
+            pre_1207_base_url: "http://127.0.0.1:1/pre".to_string(),
+            rev_1207_base_url: "http://127.0.0.1:1/1207".to_string(),
+        };
+        let write_st = |path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]| {
+            let mut entries = Vec::new();
+            let mut off = 0usize;
+            for &(name, dtype, shape, data) in tensors {
+                let end = off + data.len();
+                let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+                entries.push(format!(
+                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+                    dims.join(",")
+                ));
+                off = end;
+            }
+            let hdr = format!("{{{}}}", entries.join(","));
+            let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(hdr.as_bytes());
+            for &(_, _, _, data) in tensors {
+                out.extend_from_slice(data);
+            }
+            fs::write(path, out).unwrap();
+        };
+
+        // Pre-1207 EXL3 main pack (index still lists EXL3 mtp.* in shard-3) + dropped-in official 1207 BF16/FP8 mtp4.safetensors.
+        write_st(
+            &dir.join("model-00003.safetensors"),
+            &[(MTP_NORM_TENSOR_NAME, "BF16", &[MTP_NORM_DIM], &norm_pre)],
+        );
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"model-00003.safetensors","mtp.fc_hidden.trellis":"model-00003.safetensors","mtp.layers.0.self_attn.q_proj.trellis":"model-00003.safetensors"}}"#,
+        )
+        .unwrap();
+        write_st(
+            &dir.join("mtp4.safetensors"),
+            &[
+                (MTP_NORM_TENSOR_NAME, "BF16", &[MTP_NORM_DIM], &norm_1207),
+                (TENSOR_NAME, "BF16", &[2, 2], &[0u8; 8]),
+                ("mtp.layers.0.self_attn.q_proj.weight", "BF16", &[2, 2], &[0u8; 8]),
+                ("mtp.layers.0.mlp.experts.0.gate_proj.weight_scale_inv", "F32", &[1, 1], &[0u8; 4]),
+            ],
+        );
+
+        assert_eq!(probe_mtp_revision_with(&dir, &table), MtpRevisionProbe::Known(MtpRevision::Rev1207));
+        assert!(!has_quantized_mtp_fc_hidden(&dir));
+        assert_eq!(classify_mtp_patch_with(&dir, &table), MtpPatchAction::NotNeeded);
+        assert_eq!(ensure_mtp_patch_with(&dir, &MtpFetchOptions::default(), &table).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
