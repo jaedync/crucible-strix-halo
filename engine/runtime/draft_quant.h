@@ -196,6 +196,8 @@ __global__ void __launch_bounds__(256) DraftQRescoreKernel(LinJob base, const fl
 // One workgroup per row r, one wave per rescored block: LinOutBlock's arithmetic (fixed split order, Wht128,
 // kHadNorm * svh), the logits into logits[r * V + block * 128 + c], and DraftChoiceKernel's top-2 rule over the
 // recomputed logits. svh: the block head's (head block order); ids: vocabulary block ID of each head block.
+// When kNeedChoice=false (DFlash2), writes rescored logits and exits before the unused top-2 reduction.
+template <bool kNeedChoice = true>
 __global__ void __launch_bounds__(256) DraftQChoiceKernel(const float* __restrict__ partial, const int* __restrict__ chosen,
                                                           const __half* __restrict__ svh, const int* __restrict__ ids,
                                                           int V, float* __restrict__ logits, DraftChoice* out) {
@@ -221,16 +223,19 @@ __global__ void __launch_bounds__(256) DraftQChoiceKernel(const float* __restric
     for (int i = 0; i < 4; ++i) {
       const int c = block * 128 + lane * 4 + i;
       logits[(size_t)r * V + c] = v[i];
-      const int token = ids[block] * 128 + lane * 4 + i;
-      if (v[i] > b || (v[i] == b && token < id)) {
-        s = b;
-        b = v[i];
-        id = token;
-      } else {
-        s = fmaxf(s, v[i]);
+      if constexpr (kNeedChoice) {
+        const int token = ids[block] * 128 + lane * 4 + i;
+        if (v[i] > b || (v[i] == b && token < id)) {
+          s = b;
+          b = v[i];
+          id = token;
+        } else {
+          s = fmaxf(s, v[i]);
+        }
       }
     }
   }
+  if constexpr (!kNeedChoice) return;
 #pragma unroll
   for (int k = 1; k < 32; k <<= 1) {
     const float ob = __shfl_xor(b, k), os = __shfl_xor(s, k);
@@ -346,7 +351,8 @@ class DraftQuantHead {
     else std::abort();
   }
   void Choose(int n, float* logits, const int* ids, DraftChoice* choice) const {
-    DraftQChoiceKernel<<<n, 256>>>(partial_, chosen_, svh_, ids, V_, logits, choice);
+    if (choice) DraftQChoiceKernel<true><<<n, 256>>>(partial_, chosen_, svh_, ids, V_, logits, choice);
+    else DraftQChoiceKernel<false><<<n, 256>>>(partial_, chosen_, svh_, ids, V_, logits, nullptr);
   }
   // The coarse pass alone (DraftQGemvKernel): logits and block maxima of n rows.
   void Coarse(const __half* xh, int n, float* logits) const {

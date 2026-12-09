@@ -20,7 +20,8 @@ struct SampledGenerationOptions {
   ConversationHooks* conversation = nullptr;
   std::function<void(std::span<const float>)> target_trace;
   // Optional DFlash2 parallel block-diffusion drafter callbacks (null for standard MTP).
-  std::function<std::vector<int>(int anchor, int cur_pos, int limit)> dflash_draft;
+  int dflash_block = 8;
+  std::function<std::vector<int>(int anchor, int cur_pos, int limit, std::vector<float>* margins)> dflash_draft;
   std::function<void(int pos0, int count)> dflash_commit;
 };
 
@@ -274,10 +275,13 @@ class SampledGeneration {
         }
       }
       if (const int df = std::min(o_.spec, limit); df > 0) {
+        std::vector<float> margins;
         metrics_.Begin();
-        p.ids = o_.dflash_draft(result_.ids.back(), int(base), df);
-        metrics_.End(Metrics::kMtpFirst, int(p.ids.size()) + 1);
+        p.ids = o_.dflash_draft(result_.ids.back(), int(base), df, &margins);
+        metrics_.End(Metrics::kMtpFirst, o_.dflash_block);
         TrimDrafts(p.ids, o_.stop_ids, limit);
+        const int kept_m = std::min(int(p.ids.size()), int(margins.size()));
+        for (int e = 0; e < kept_m; ++e) metrics_.Margin(e, margins[size_t(e)]);
       }
       return p;
     }();

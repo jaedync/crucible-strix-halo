@@ -55,6 +55,25 @@ int main() {
     copied = copied || rows.size() == 3;
   }
   assert(copied);
+  // Adaptive DFlash2 trimming is opt-in: --dflash defaults draft_q to 0 unless --draft-q is explicitly passed,
+  // while standard MTP keeps kDefaultDraftQ (0.3).
+  {
+    auto parse = [](std::initializer_list<const char*> args) {
+      std::vector<std::string> owned{"gen", "ckpt"};
+      for (const char* a : args) owned.emplace_back(a);
+      std::vector<char*> argv;
+      for (auto& s : owned) argv.push_back(s.data());
+      GenOptions o = CliGenOptions();
+      assert(ParseGenOptions(int(argv.size()), argv.data(), 2, o));
+      return o;
+    };
+    const auto mtp_def = parse({"--ids", "1,2"});
+    assert(!mtp_def.draft_q_set && mtp_def.draft_q == crucible::kDefaultDraftQ);
+    const auto df_def = parse({"--ids", "1,2", "--dflash", "/tmp/dflash"});
+    assert(!df_def.draft_q_set && df_def.draft_q == 0.f);
+    const auto df_opt = parse({"--ids", "1,2", "--dflash", "/tmp/dflash", "--draft-q", "0.2"});
+    assert(df_opt.draft_q_set && std::fabs(df_opt.draft_q - 0.2f) < 1e-6f);
+  }
   // Token limit: a step never carries more rows than the tokens still allowed.
   for (int n : {2, 3, 4, 5, 9}) {
     size_t committed = 1;

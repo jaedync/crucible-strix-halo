@@ -453,7 +453,7 @@ class Engine {
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
     if (dflash2_) dflash2_->CommitContext(pos0, count, row_offset);
   }
-  std::array<int, qwen4::kDFlashProposals> DFlashDraft(int anchor_tok, int cur_pos, bool full_head) {
+  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head) {
     profile_scope_ = "dflash2:";
     Mark("start");
     dflash2_->ForwardBlock(m_.embed, nullptr, true, anchor_tok, cur_pos, x_);
@@ -465,7 +465,7 @@ class Engine {
     const int* b_ids = nullptr;
     if (m_.head.IsBf16()) {
       if (bf16_q_head) {
-        bf16_draft_q_->Score(x_, xh_, qwen4::kDFlashProposals, logits_, draft_blocks_, choice_);
+        bf16_draft_q_->Score(x_, xh_, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr);
         stride = draft_head_.O;
         V = draft_head_.O;
         b_ids = draft_blocks_;
@@ -476,7 +476,7 @@ class Engine {
     } else if (exl3_q_head) {
       const Group& hg = PlansFor(qwen4::kDFlashProposals).head;
       LinInKernel<<<(hg.nin + 7) / 8, 256>>>(hg.d_jobs, hg.d_in, hg.nin);
-      draft_q_->Score(hg.jobs[0].xh, qwen4::kDFlashProposals, logits_, draft_blocks_, choice_);
+      draft_q_->Score(hg.jobs[0].xh, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr);
       stride = draft_head_.O;
       V = draft_head_.O;
       b_ids = draft_blocks_;

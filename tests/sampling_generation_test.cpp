@@ -442,11 +442,14 @@ int main() {
       auto make_opts = [&](int lu, int& call_count) {
         SampledGenerationOptions o = base_o;
         o.spec = 7; o.lookup = lu; o.lookup_min = 2;
-        o.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+        o.dflash_draft = [&](int anchor, int cur_pos, int limit, std::vector<float>* margins) {
           assert(cur_pos == int(engine.dflash_committed));
           ++call_count;
           std::vector<int> out;
-          for (int k = 0; k < limit; ++k) out.push_back((anchor + k + 1) % 3);
+          for (int k = 0; k < limit; ++k) {
+            out.push_back((anchor + k + 1) % 3);
+            if (margins) margins->push_back(4.5f - 0.5f * float(k));
+          }
           return out;
         };
         o.dflash_commit = [&](int pos0, int count) {
@@ -457,9 +460,28 @@ int main() {
         return o;
       };
 
+      struct DFlashStepMetrics {
+        enum Kind { kVerify, kMtpFirst, kMtpChain };
+        int draft_calls = 0, margin_calls = 0;
+        void Begin() {}
+        void End(Kind kind, int rows) {
+          if (kind == kMtpFirst) {
+            assert(rows == 8);
+            ++draft_calls;
+          }
+        }
+        void Margin(int k, float m) {
+          assert(k >= 0 && m >= 0.f);
+          ++margin_calls;
+        }
+        void Accepted(int, int) {}
+        void StepDone() {}
+      };
+      DFlashStepMetrics df_metrics;
       const auto df_only = GenerateSampled(engine, rep_prompt, make_opts(0, dflash_calls_no_lu),
-                                           stacks.data(), carry.data(), copy, [](int) {}, metrics);
+                                           stacks.data(), carry.data(), copy, [](int) {}, df_metrics);
       assert(df_only.ids == ref.ids && df_only.lookup_steps == 0 && dflash_calls_no_lu > 0);
+      assert(df_metrics.draft_calls == dflash_calls_no_lu && df_metrics.margin_calls > 0);
 
       const auto df_lu = GenerateSampled(engine, rep_prompt, make_opts(7, dflash_calls_lu),
                                          stacks.data(), carry.data(), copy, [](int) {}, metrics);

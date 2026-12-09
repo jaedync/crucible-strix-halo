@@ -35,8 +35,14 @@ int main() {
   Rejected({"--conversation-cache-mib", "64", "--host-reserve-mib", "131073"});
   const auto serial = Settings({"--spec", "0", "--draft-q", "0", "--draft-head", "full", "--mtp-prefix", "0",
                                "--draft-adapt", "0", "--ctx", "32"});
-  assert(serial.ctx == 32 && serial.policy.spec == 0 && serial.policy.draft_q == 0);
+  assert(serial.ctx == 32 && serial.policy.spec == 0 && serial.policy.draft_q == 0 && serial.draft_q_set);
   assert(serial.policy.draft_head == "full" && serial.policy.mtp_prefix == 0 && serial.policy.draft_adapt == 0);
+  // Adaptive DFlash2 trimming is opt-in: --dflash defaults draft_q to 0 unless --draft-q is explicitly passed.
+  const auto df_default = Settings({"--dflash", "/tmp/dflash"});
+  assert(df_default.dflash == "/tmp/dflash" && !df_default.draft_q_set && df_default.policy.draft_q == 0.0);
+  const auto df_opt_in = Settings({"--dflash", "/tmp/dflash", "--draft-q", "0.2"});
+  assert(df_opt_in.draft_q_set && df_opt_in.policy.draft_q == 0.2);
+  assert(!defaults.draft_q_set && defaults.policy.draft_q == 0.3f);
   const auto request = ParseServeRequest(R"({"ids":[1],"max_tokens":1})", 32);
   assert(request.spec == 7 && request.draft_q == 0.3f && request.draft_head == "64k" && request.mtp_prefix == 256);
   const auto inherited = ParseServeRequest(R"({"ids":[1],"max_tokens":1})", 32, serial.policy);

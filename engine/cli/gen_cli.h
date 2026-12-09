@@ -59,7 +59,7 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
       o.draft_blocks = v; o.draft_dense = true; ++o.selection_options;
     }
     else if (k == "--draft-margin") o.draft_margin = std::stof(v);
-    else if (k == "--draft-q") o.draft_q = std::stof(v);
+    else if (k == "--draft-q") { o.draft_q = std::stof(v); o.draft_q_set = true; }
     else if (k == "--draft-adapt") { o.adapt = GenNumber<int>(v); o.adapt_set = true; }
     else if (k == "--draft-head-auto") o.head_auto = GenNumber<int>(v);
     else if (k == "--mtp-prefix") o.mtp_prefix = GenNumber<int>(v);
@@ -92,6 +92,8 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
   }
   } catch (const std::exception&) { return false; }
   if (o.prefill_rows == kPrefillAuto && o.chunk_set) o.prefill_rows = 0;
+  // Adaptive DFlash2 trimming is opt-in until selector margins are calibrated on GPU.
+  if (!o.dflash.empty() && !o.draft_q_set) o.draft_q = 0.f;
   return true;
 }
 
@@ -216,11 +218,18 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (eng.HasDFlash2()) {
     const bool full_head = (o.draft_head == "full");
-    options.dflash_draft = [&eng, full_head](int anchor, int cur_pos, int limit) {
+    const float draft_q = o.draft_q_set ? o.draft_q : 0.f;
+    const float draft_margin = o.draft_margin;
+    options.dflash_block = crucible::qwen4::kDFlashBlock;
+    options.dflash_draft = [&eng, full_head, draft_q, draft_margin](
+                               int anchor, int cur_pos, int limit, std::vector<float>* margins) {
       const auto props = eng.DFlashDraft(anchor, cur_pos, full_head);
-      // Cut at the first negative id (NaN drafter row): zero drafts make Step run a plain verify step.
-      const int k = std::min(limit, crucible::qwen4::DFlashProposalCount(props.data(), int(props.size())));
-      return std::vector<int>(props.begin(), props.begin() + k);
+      // Cut at the first negative id (NaN drafter row) and apply adaptive verify depth only when opted in.
+      const int k = std::min(limit, crucible::DFlashAdaptiveProposalCount(
+                                        props.tokens.data(), props.margins.data(), int(props.tokens.size()),
+                                        draft_q, draft_margin));
+      if (margins) margins->assign(props.margins.begin(), props.margins.begin() + k);
+      return std::vector<int>(props.tokens.begin(), props.tokens.begin() + k);
     };
     options.dflash_commit = [&eng](int pos0, int count) { eng.DFlashCommit(pos0, count, 0); };
   }

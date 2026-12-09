@@ -92,7 +92,11 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       GenOptions options = CliGenOptions();
       options.ids = request.ids; options.n = request.max_tokens; options.ctx = ctx;
       options.spec = request.spec; options.stop_ids = request.stop_ids; options.sampling = request.sampling;
-      options.draft_q = request.draft_q; options.draft_head = request.draft_head; options.mtp_prefix = request.mtp_prefix;
+      options.dflash = settings.dflash;
+      options.draft_q_set = settings.draft_q_set;
+      // Adaptive DFlash2 trimming stays off unless serve was explicitly started with --draft-q.
+      options.draft_q = (!settings.dflash.empty() && !settings.draft_q_set) ? 0.f : static_cast<float>(request.draft_q);
+      options.draft_head = request.draft_head; options.mtp_prefix = request.mtp_prefix;
       options.lookup = request.lookup; options.lookup_min = request.lookup_min;
       options.adapt_set = request.draft_adapt >= 0;
       options.adapt = std::max(0, request.draft_adapt);

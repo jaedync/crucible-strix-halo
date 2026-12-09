@@ -20,7 +20,7 @@ struct GenOptions {
 #endif
   int prefill_rows = kPrefillAuto;
   bool chunk_set = false;
-  bool draft_dense = false, adapt_set = false;
+  bool draft_dense = false, adapt_set = false, draft_q_set = false;
   int adapt = 0, head_auto = 0, mtp_prefix = 0;
   float draft_margin = 0.f, draft_q = 0.f;
   int lookup = 0, lookup_min = 8, last_head = 1, overlap = 0, selection_options = 0;

@@ -26,8 +26,9 @@ struct ServeSettings {
   bool exact_retry = false;
   // G15 (opt-in A/B): a later turn resumes from the previous turn's decode-time state when its prompt extends it.
   bool session_replay = false;
-  bool vision = false;  // load the vision tower and accept request images
-  std::string dflash;   // optional Qwen4 DFlash2 drafter directory
+  bool vision = false;       // load the vision tower and accept request images
+  bool draft_q_set = false;  // true when --draft-q was explicitly passed on the CLI
+  std::string dflash;        // optional Qwen4 DFlash2 drafter directory
 };
 
 template <class T> inline T ServeNumber(std::string_view value) {
@@ -76,6 +77,9 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
       settings.dflash = std::string(value);
     } else throw std::runtime_error("unknown serve option");
   }
+  settings.draft_q_set = seen.count("--draft-q") != 0;
+  // Adaptive DFlash2 trimming is opt-in until selector margins are calibrated on GPU.
+  if (!settings.dflash.empty() && !settings.draft_q_set) settings.policy.draft_q = 0.0;
   CheckRopeContext(settings.ctx, RopeSettingFromEnv(), "serve context");
   if (settings.cache_mib < 0 || settings.cache_mib > kServeMaxCacheMib ||
       settings.prefill_rows < kServePrefillAuto || settings.prefill_rows > kServeMaxPrefillRows)
