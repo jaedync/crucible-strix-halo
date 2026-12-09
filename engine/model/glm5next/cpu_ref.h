@@ -597,30 +597,47 @@ inline void ApplyInterleavedRope(float* x, int dim, int pos, float theta) {
   }
 }
 
-// Compresses a group of `count` (1..kpool) indexer key vectors [count, dim] using learned APE [kpool, dim]
-// and per-slot gate weights [kpool] (softmax-normalized over the `count` valid slots).
-// Note (Phase 2 real-weight parity): real sc_2.60bpw stores index_kpool_compress_gate as F16 [index_head_dim, hidden_size],
-// so Phase 2 projects token hidden states via index_kpool_compress_gate before block reduction.
-inline void DsaIndexerCompressBlock(const float* k_block_cxd, const float* ape_pxd, const float* gate_p,
+// Compresses a group of `count` (1..kpool) indexer key vectors k_block[count, dim] using real sc_2.60bpw
+// index_kpool_compress_gate [dim, hidden] (pre-projected to gate_scores[count, dim] = hidden @ gate^T)
+// and learned APE [kpool, dim]:
+//   logits[p, d] = (k_block[p, d] * gate_scores[p, d] + ape[p, d]) * (dim ** -0.5)
+//   probs[:, d]  = nan_to_num(softmax(logits[:, d], dim=p))
+//   out[d]       = sum_p probs[p, d] * k_block[p, d]
+inline void DsaIndexerCompressBlock(const float* k_block_cxd, const float* gate_scores_cxd, const float* ape_pxd,
                                     int count, int dim, float* out_d) {
-  if (count <= 0) throw std::invalid_argument("glm5next: DsaIndexerCompressBlock count must be positive");
-  double max_g = double(gate_p[0]);
-  for (int p = 1; p < count; ++p) max_g = std::max(max_g, double(gate_p[p]));
-  std::vector<double> w(static_cast<size_t>(count));
-  double sum_w = 0.0;
-  for (int p = 0; p < count; ++p) {
-    w[size_t(p)] = std::exp(double(gate_p[p]) - max_g);
-    sum_w += w[size_t(p)];
-  }
-  const double inv = 1.0 / sum_w;
-  std::fill(out_d, out_d + dim, 0.0f);
-  for (int p = 0; p < count; ++p) {
-    const double wp = w[size_t(p)] * inv;
-    const float* kp = k_block_cxd + size_t(p) * size_t(dim);
-    const float* ap = ape_pxd ? (ape_pxd + size_t(p) * size_t(dim)) : nullptr;
-    for (int d = 0; d < dim; ++d) {
-      out_d[d] += float(wp * (double(kp[d]) + (ap ? double(ap[d]) : 0.0)));
+  if (count <= 0 || dim <= 0) throw std::invalid_argument("glm5next: DsaIndexerCompressBlock invalid dims");
+  const double inv_sqrt_d = 1.0 / std::sqrt(double(dim));
+  for (int d = 0; d < dim; ++d) {
+    double max_l = -std::numeric_limits<double>::infinity();
+    for (int p = 0; p < count; ++p) {
+      const double kv = double(k_block_cxd[size_t(p) * size_t(dim) + size_t(d)]);
+      const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 1.0;
+      const double av = ape_pxd ? double(ape_pxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
+      const double lg = (kv * gv + av) * inv_sqrt_d;
+      if (lg > max_l) max_l = lg;
     }
+    double sum_e = 0.0;
+    for (int p = 0; p < count; ++p) {
+      const double kv = double(k_block_cxd[size_t(p) * size_t(dim) + size_t(d)]);
+      const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 1.0;
+      const double av = ape_pxd ? double(ape_pxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
+      const double lg = (kv * gv + av) * inv_sqrt_d;
+      const double e = std::exp(lg - max_l);
+      if (std::isfinite(e)) sum_e += e;
+    }
+    double acc = 0.0;
+    if (sum_e > 0.0 && std::isfinite(sum_e)) {
+      const double inv_sum = 1.0 / sum_e;
+      for (int p = 0; p < count; ++p) {
+        const double kv = double(k_block_cxd[size_t(p) * size_t(dim) + size_t(d)]);
+        const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 1.0;
+        const double av = ape_pxd ? double(ape_pxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
+        const double lg = (kv * gv + av) * inv_sqrt_d;
+        const double prob = std::exp(lg - max_l) * inv_sum;
+        if (std::isfinite(prob)) acc += prob * kv;
+      }
+    }
+    out_d[d] = float(acc);
   }
 }
 

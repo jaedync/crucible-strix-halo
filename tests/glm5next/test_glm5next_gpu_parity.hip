@@ -315,19 +315,20 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
   CheckParity("DSA Interleaved RoPE", MaxAbsDiff(k_idx_cpu, d_kidx.ToHost()), 1e-5f);
 
   const auto ape = RandVec(rng, static_cast<size_t>(kpool * idx_d));
-  const auto gate = RandVec(rng, static_cast<size_t>(kpool), -1.0f, 1.0f);
+  const auto gate_scores = RandVec(rng, static_cast<size_t>(L * idx_d), -1.0f, 1.0f);
   std::vector<float> cpu_pool(static_cast<size_t>(n_blocks * idx_d));
   for (int b = 0; b < n_blocks; ++b) {
     const int t0 = b * kpool;
     const int cnt = std::min(kpool, L - t0);
-    DsaIndexerCompressBlock(k_idx_cpu.data() + static_cast<size_t>(t0 * idx_d), ape.data(), gate.data(), cnt, idx_d,
+    DsaIndexerCompressBlock(k_idx_cpu.data() + static_cast<size_t>(t0 * idx_d),
+                            gate_scores.data() + static_cast<size_t>(t0 * idx_d), ape.data(), cnt, idx_d,
                             cpu_pool.data() + static_cast<size_t>(b * idx_d));
   }
-  DevBuf<float> d_ape(ape), d_gate(gate), d_pool(static_cast<size_t>(n_blocks * idx_d));
+  DevBuf<float> d_ape(ape), d_gate(gate_scores), d_pool(static_cast<size_t>(n_blocks * idx_d));
   hipLaunchKernelGGL(Glm5NextDsaCompressBlocksKernel, dim3(n_blocks), dim3(128), 0, nullptr,
-                     d_kidx.ptr, d_ape.ptr, d_gate.ptr, L, kpool, idx_d, d_pool.ptr);
+                     d_kidx.ptr, d_gate.ptr, d_ape.ptr, L, kpool, idx_d, d_pool.ptr);
   HIP_CHECK(hipDeviceSynchronize());
-  CheckParity("DSA kpool=4 compression", MaxAbsDiff(cpu_pool, d_pool.ToHost()), 1e-5f);
+  CheckParity("DSA kpool=4 gate compression", MaxAbsDiff(cpu_pool, d_pool.ToHost()), 1e-5f);
 
   const auto q_idx = RandVec(rng, static_cast<size_t>(idx_h * idx_d));
   const auto w_proj = RandVec(rng, static_cast<size_t>(idx_h), 0.1f, 1.0f);

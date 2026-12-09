@@ -514,11 +514,50 @@ void TestSyntheticExl3AndDensePacks() {
   std::filesystem::remove_all(tmp_root);
 }
 
+void TestExl3RepackAndHostMul1MatVec() {
+  const int I = 128;
+  const int O = 128;
+  const uint16_t one_f16 = 0x3C00u;
+  std::vector<uint16_t> suh(static_cast<size_t>(I), one_f16);
+  std::vector<uint16_t> svh(static_cast<size_t>(O), one_f16);
+  std::vector<float> x(static_cast<size_t>(I)), x2(static_cast<size_t>(I));
+  for (int i = 0; i < I; ++i) {
+    x[static_cast<size_t>(i)] = 0.01f * float((i % 13) - 6);
+    x2[static_cast<size_t>(i)] = 2.0f * x[static_cast<size_t>(i)];
+  }
+  for (int k : {2, 4, 6, 25, 35}) {
+    const size_t t_dwords = static_cast<size_t>(crucible::TileDwords(k));
+    const size_t n_tiles = static_cast<size_t>((I / 16) * (O / 16));
+    std::vector<uint32_t> raw(n_tiles * t_dwords);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint32_t>((i * 2654435761u) ^ 0xA5A55A5Au);
+    std::vector<uint32_t> repacked(n_tiles * t_dwords, 0);
+    RepackExl3TrellisToCrucible(reinterpret_cast<const uint8_t*>(raw.data()), I, O, k, repacked.data());
+    std::vector<float> y1(static_cast<size_t>(O)), y2(static_cast<size_t>(O));
+    HostExl3Mul1MatVec(repacked.data(), suh.data(), svh.data(), nullptr, x.data(), I, O, k, y1.data());
+    HostExl3Mul1MatVec(repacked.data(), suh.data(), svh.data(), nullptr, x2.data(), I, O, k, y2.data());
+    double max_err = 0.0;
+    double norm = 0.0;
+    for (int i = 0; i < O; ++i) {
+      Expect(std::isfinite(y1[static_cast<size_t>(i)]), "EXL3 host output finite");
+      max_err = std::max(max_err, std::fabs(double(y2[static_cast<size_t>(i)]) - 2.0 * double(y1[static_cast<size_t>(i)])));
+      norm += double(y1[static_cast<size_t>(i)]) * double(y1[static_cast<size_t>(i)]);
+    }
+    Expect(norm > 1e-4, "EXL3 host matvec produces non-trivial output");
+    Expect(max_err < 1e-4, "EXL3 host matvec is linear in x");
+  }
+  std::vector<uint32_t> dummy(64, 0);
+  ExpectThrows([&] { RepackExl3TrellisToCrucible(reinterpret_cast<const uint8_t*>(dummy.data()), 64, 128, 4, dummy.data()); },
+               "unaligned 64-dim repack rejected");
+  ExpectThrows([&] { RepackExl3TrellisToCrucible(reinterpret_cast<const uint8_t*>(dummy.data()), 128, 128, 15, dummy.data()); },
+               "unsupported K1.5 repack rejected");
+}
+
 }  // namespace
 
 int main() {
   TestExact151554Inventory();
   TestSyntheticExl3AndDensePacks();
-  std::cout << "test_glm5next_pack_reader: PASS (151,554 inventory exact + EXL3/dense fail-closed validated)\n";
+  TestExl3RepackAndHostMul1MatVec();
+  std::cout << "test_glm5next_pack_reader: PASS (151,554 inventory exact + EXL3/dense fail-closed + mul1 repack/matvec)\n";
   return 0;
 }

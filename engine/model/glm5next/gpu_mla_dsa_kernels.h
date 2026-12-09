@@ -336,12 +336,15 @@ __global__ void __launch_bounds__(128) Glm5NextDsaInterleavedRopeKernel(
   }
 }
 
-// DSA kpool=4 block compression: compresses [n_blocks] groups of up to kpool indexer keys using learned APE + gate.
-// Note (Phase 2 real-weight parity): real sc_2.60bpw stores index_kpool_compress_gate as F16 [index_head_dim, hidden_size].
-// Grid: n_blocks blocks, Block: 128 threads.
+// DSA kpool=4 block compression matching real sc_2.60bpw index_kpool_compress_gate [dim, hidden]
+// (pre-projected to gate_scores[seq_len, dim] = hidden @ gate^T) and ape[kpool, dim]:
+//   logits[p, d] = (k[t0+p, d] * gate_scores[t0+p, d] + ape[p, d]) * (dim ** -0.5)
+//   probs[:, d]  = nan_to_num(softmax_over_p(logits[:, d]))
+//   out_pool[b, d] = sum_p probs[p, d] * k[t0+p, d]
+// Grid: n_blocks blocks, Block: 128 threads (zero register arrays, SCRATCH=0).
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
-    const float* __restrict__ k_lxd, const float* __restrict__ ape_pxd,
-    const float* __restrict__ gate_p, int seq_len, int kpool, int dim,
+    const float* __restrict__ k_lxd, const float* __restrict__ gate_scores_lxd,
+    const float* __restrict__ ape_pxd, int seq_len, int kpool, int dim,
     float* __restrict__ out_pool_bxd) {
   if (seq_len <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int b = static_cast<int>(blockIdx.x);
@@ -351,31 +354,39 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
   const int t0 = b * kpool;
   const int count = ((t0 + kpool) <= seq_len) ? kpool : (seq_len - t0);
   const int tid = static_cast<int>(threadIdx.x);
-
-  __shared__ double s_w[kDsaMaxKpool];
-  if (tid == 0) {
-    double max_g = static_cast<double>(gate_p[0]);
-    for (int p = 1; p < count; ++p) {
-      const double g = static_cast<double>(gate_p[p]);
-      if (g > max_g) max_g = g;
-    }
-    double sum_w = 0.0;
-    for (int p = 0; p < count; ++p) {
-      s_w[p] = exp(static_cast<double>(gate_p[p]) - max_g);
-      sum_w += s_w[p];
-    }
-    const double inv = 1.0 / sum_w;
-    for (int p = 0; p < count; ++p) s_w[p] *= inv;
-  }
-  __syncthreads();
-
+  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
   float* dst = out_pool_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
+
   for (int d = tid; d < dim; d += 128) {
-    double acc = 0.0;
+    double max_l = -1e300;
     for (int p = 0; p < count; ++p) {
-      const double kv = static_cast<double>(k_lxd[static_cast<size_t>(t0 + p) * dim + d]);
+      const size_t idx = static_cast<size_t>(t0 + p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+      const double kv = static_cast<double>(k_lxd[idx]);
+      const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 1.0;
       const double av = ape_pxd ? static_cast<double>(ape_pxd[static_cast<size_t>(p) * dim + d]) : 0.0;
-      acc += s_w[p] * (kv + av);
+      const double lg = (kv * gv + av) * inv_sqrt_d;
+      if (lg > max_l) max_l = lg;
+    }
+    double sum_e = 0.0;
+    for (int p = 0; p < count; ++p) {
+      const size_t idx = static_cast<size_t>(t0 + p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+      const double kv = static_cast<double>(k_lxd[idx]);
+      const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 1.0;
+      const double av = ape_pxd ? static_cast<double>(ape_pxd[static_cast<size_t>(p) * dim + d]) : 0.0;
+      const double e = exp(((kv * gv + av) * inv_sqrt_d) - max_l);
+      if (isfinite(e)) sum_e += e;
+    }
+    double acc = 0.0;
+    if (sum_e > 0.0 && isfinite(sum_e)) {
+      const double inv_sum = 1.0 / sum_e;
+      for (int p = 0; p < count; ++p) {
+        const size_t idx = static_cast<size_t>(t0 + p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+        const double kv = static_cast<double>(k_lxd[idx]);
+        const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 1.0;
+        const double av = ape_pxd ? static_cast<double>(ape_pxd[static_cast<size_t>(p) * dim + d]) : 0.0;
+        const double prob = exp(((kv * gv + av) * inv_sqrt_d) - max_l) * inv_sum;
+        if (isfinite(prob)) acc += prob * kv;
+      }
     }
     dst[d] = static_cast<float>(acc);
   }

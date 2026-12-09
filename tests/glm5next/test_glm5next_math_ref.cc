@@ -276,20 +276,27 @@ static void TestMlaAbsorbedEqualsDecompressedAndDsaIndexer() {
     CHECK(std::fabs(n0 - n1) < 1e-5f);
   }
 
-  // DSA pooled Lightning Indexer (kpool=4, always_select_tail=true).
+  // DSA pooled Lightning Indexer (kpool=4, always_select_tail=true, real sc_2.60bpw gate_scores [L, idx_dim]).
   const int idx_heads = 4;
   const int idx_dim = 16;
+  const int hidden = 32;
   const int kpool = 4;
   const int n_blocks = (seq_len + kpool - 1) / kpool;  // 8 blocks; tail block 7 holds token 28 only
   const auto raw_k = MakeRand(size_t(seq_len * idx_dim), 406, 0.5f);
+  const auto hidden_states = MakeRand(size_t(seq_len * hidden), 409, 0.5f);
+  const auto compress_gate = MakeRand(size_t(idx_dim * hidden), 410, 0.25f);
   const auto ape = MakeRand(size_t(kpool * idx_dim), 407, 0.05f);
-  const auto gate = MakeRand(size_t(kpool), 408, 0.5f);
+  std::vector<float> gate_scores(size_t(seq_len * idx_dim));
+  for (int t = 0; t < seq_len; ++t) {
+    MatVec(compress_gate.data(), hidden_states.data() + size_t(t * hidden), idx_dim, hidden,
+           gate_scores.data() + size_t(t * idx_dim));
+  }
   std::vector<float> k_pool(size_t(n_blocks * idx_dim));
   for (int b = 0; b < n_blocks; ++b) {
     const int t0 = b * kpool;
     const int cnt = std::min(kpool, seq_len - t0);
-    DsaIndexerCompressBlock(raw_k.data() + size_t(t0 * idx_dim), ape.data(), gate.data(), cnt, idx_dim,
-                            k_pool.data() + size_t(b * idx_dim));
+    DsaIndexerCompressBlock(raw_k.data() + size_t(t0 * idx_dim), gate_scores.data() + size_t(t0 * idx_dim),
+                            ape.data(), cnt, idx_dim, k_pool.data() + size_t(b * idx_dim));
   }
   // Force tail block (block 7) to have strongly negative dot product so only always_select_tail keeps it.
   std::vector<float> q_idx(size_t(idx_heads * idx_dim), 1.0f);

@@ -123,12 +123,12 @@ void LaunchGlm5NextDsaInterleavedRope(float* x, const int* positions, int B, int
                      x, positions, B, dim, theta);
 }
 
-void LaunchGlm5NextDsaCompressBlocks(const float* k, const float* ape, const float* gate,
+void LaunchGlm5NextDsaCompressBlocks(const float* k, const float* gate_scores, const float* ape,
                                      int seq_len, int kpool, int dim, float* out_pool, hipStream_t stream) {
-  if (seq_len <= 0 || kpool <= 0) return;
+  if (seq_len <= 0 || kpool <= 0 || dim <= 0) return;
   const int n_blocks = (seq_len + kpool - 1) / kpool;
   hipLaunchKernelGGL(Glm5NextDsaCompressBlocksKernel, dim3(static_cast<unsigned>(n_blocks)), dim3(128), 0, stream,
-                     k, ape, gate, seq_len, kpool, dim, out_pool);
+                     k, gate_scores, ape, seq_len, kpool, dim, out_pool);
 }
 
 void LaunchGlm5NextDsaScoreBlocks(const float* q_idx, const float* weights_proj, const float* k_pool,

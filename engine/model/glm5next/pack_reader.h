@@ -5,6 +5,7 @@
 
 #include "../../exl3/decode_support.h"
 #include "../../exl3/embed_trellis.h"
+#include "../../exl3/kernels/lane_window.h"
 #include "../../exl3/safetensors.h"
 #include "config.h"
 #include "tensors.h"
@@ -500,6 +501,130 @@ inline std::vector<float> LoadTensorF32(st::Checkpoint& ck, const std::string& n
     throw std::runtime_error("glm5_next pack: cannot widen dtype " + ti.dtype + " on " + name);
   }
   return out;
+}
+
+// Repacks row-major EXL3 safetensors trellis [A=I/16, B=O/16, words] I16 into Crucible
+// column-block-major order [B, A, TileDwords(k)] U32 consumed by engine/exl3/ kernels.
+// Supports both integer K=2..8 and half-integer routed-expert K2.5 (code 25, 20 dwords) / K3.5 (code 35, 28 dwords).
+inline void RepackExl3TrellisToCrucible(const uint8_t* src_bytes, int in_dim, int out_dim, int k,
+                                        uint32_t* dst_tiles) {
+  if (!src_bytes || !dst_tiles) {
+    throw std::invalid_argument("glm5_next pack: null pointer in RepackExl3TrellisToCrucible");
+  }
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0 || !crucible::LoadableExpertK(k)) {
+    throw std::invalid_argument("glm5_next pack: invalid EXL3 geometry or K for tile repack");
+  }
+  const int a_blocks = in_dim / 16;
+  const int b_blocks = out_dim / 16;
+  const size_t t_dwords = static_cast<size_t>(crucible::TileDwords(k));
+  const size_t t_bytes = t_dwords * sizeof(uint32_t);
+  for (int b = 0; b < b_blocks; ++b) {
+    for (int a = 0; a < a_blocks; ++a) {
+      const size_t src_tile = static_cast<size_t>(a) * static_cast<size_t>(b_blocks) + static_cast<size_t>(b);
+      const size_t dst_tile = static_cast<size_t>(b) * static_cast<size_t>(a_blocks) + static_cast<size_t>(a);
+      std::memcpy(dst_tiles + dst_tile * t_dwords, src_bytes + src_tile * t_bytes, t_bytes);
+    }
+  }
+}
+
+// Pure-host Mul1 codebook decode matching engine/exl3/kernels/exl3_gemv.h (Mul1Product + Mul1Pair).
+inline float DecodeExl3Mul1State(uint32_t state16) noexcept {
+  const uint32_t p = (state16 & 0xFFFFu) * kExl3Mul1Marker;
+  const uint32_t bsum = (p & 0xFFu) + ((p >> 8) & 0xFFu) + ((p >> 16) & 0xFFu) + ((p >> 24) & 0xFFu);
+  const float base = crucible::EmbedF16ToF32(static_cast<uint16_t>(0x6400u + bsum));
+  const float inv = crucible::EmbedF16ToF32(0x1EEEu);
+  const float bias = crucible::EmbedF16ToF32(0xC931u);
+  return std::fma(base, inv, bias);
+}
+
+// Pure-host orthonormal 128-point Walsh-Hadamard transform (matching engine/gfx1151/common.h Wht128 * kHadNorm).
+inline void HostWht128Norm(float* x) noexcept {
+  for (int len = 1; len < 128; len <<= 1) {
+    for (int i = 0; i < 128; i += (len << 1)) {
+      for (int j = 0; j < len; ++j) {
+        const float u = x[i + j];
+        const float v = x[i + j + len];
+        x[i + j] = u + v;
+        x[i + j + len] = u - v;
+      }
+    }
+  }
+  constexpr float kNorm = 0.08838834764831844f;  // 1 / sqrt(128)
+  for (int i = 0; i < 128; ++i) x[i] *= kNorm;
+}
+
+// Pure-host exact EXL3 mul1 linear forward y[O] = (H_O(W_hat^T H_I(x * suh))) * svh + bias
+// matching engine/exl3/exl3.h for both integer K=2..8 and half-integer K2.5 (25) / K3.5 (35).
+inline void HostExl3Mul1MatVec(const uint32_t* crucible_tiles, const uint16_t* suh_f16, const uint16_t* svh_f16,
+                               const float* bias, const float* x_in, int in_dim, int out_dim, int k, float* y_out) {
+  if (!crucible_tiles || !suh_f16 || !svh_f16 || !x_in || !y_out) {
+    throw std::invalid_argument("glm5_next pack: null pointer in HostExl3Mul1MatVec");
+  }
+  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 || (out_dim % 128) != 0 || !crucible::LoadableExpertK(k)) {
+    throw std::invalid_argument("glm5_next pack: invalid dims or K in HostExl3Mul1MatVec");
+  }
+  std::vector<float> xh(static_cast<size_t>(in_dim));
+  for (int blk = 0; blk < in_dim; blk += 128) {
+    for (int i = 0; i < 128; ++i) {
+      xh[static_cast<size_t>(blk + i)] = x_in[blk + i] * crucible::EmbedF16ToF32(suh_f16[blk + i]);
+    }
+    HostWht128Norm(xh.data() + blk);
+  }
+
+  const int A = in_dim / 16;
+  const int B = out_dim / 16;
+  const int T = crucible::TileDwords(k);
+  std::vector<float> partial(static_cast<size_t>(out_dim), 0.0f);
+
+  auto run_k = [&]<int KCode>() {
+    for (int b = 0; b < B; ++b) {
+      double col_acc[16] = {};
+      for (int a = 0; a < A; ++a) {
+        const uint32_t* tile = crucible_tiles + (static_cast<size_t>(b) * A + a) * static_cast<size_t>(T);
+        for (int lane = 0; lane < 32; ++lane) {
+          const crucible::LaneWindow<KCode> win(lane);
+          const uint32_t w0 = tile[win.d0];
+          const uint32_t w1 = tile[(win.d0 + 1) % T];
+          const uint32_t w2 = tile[(win.d0 + 2) % T];
+          uint32_t st[8];
+          crucible::LaneStates<KCode>(w0, w1, w2, win.shift, st);
+          const int r0 = 2 * (lane & 3);
+          const int c0 = lane >> 2;
+          const int rows[4] = {r0, r0 + 1, r0 + 8, r0 + 9};
+          for (int e = 0; e < 4; ++e) {
+            col_acc[c0] += double(DecodeExl3Mul1State(st[e])) * double(xh[static_cast<size_t>(a * 16 + rows[e])]);
+            col_acc[c0 + 8] +=
+                double(DecodeExl3Mul1State(st[e + 4])) * double(xh[static_cast<size_t>(a * 16 + rows[e])]);
+          }
+        }
+      }
+      for (int c = 0; c < 16; ++c) partial[static_cast<size_t>(b * 16 + c)] = static_cast<float>(col_acc[c]);
+    }
+  };
+
+  switch (k) {
+    case 2: run_k.template operator()<2>(); break;
+    case 3: run_k.template operator()<3>(); break;
+    case 4: run_k.template operator()<4>(); break;
+    case 5: run_k.template operator()<5>(); break;
+    case 6: run_k.template operator()<6>(); break;
+    case 7: run_k.template operator()<7>(); break;
+    case 8: run_k.template operator()<8>(); break;
+    case 25: run_k.template operator()<25>(); break;
+    case 35: run_k.template operator()<35>(); break;
+    default: throw std::invalid_argument("glm5_next pack: unsupported EXL3 K");
+  }
+
+  for (int blk = 0; blk < out_dim; blk += 128) {
+    float buf[128];
+    std::memcpy(buf, partial.data() + blk, 128 * sizeof(float));
+    HostWht128Norm(buf);
+    for (int i = 0; i < 128; ++i) {
+      float v = buf[i] * crucible::EmbedF16ToF32(svh_f16[blk + i]);
+      if (bias) v += bias[blk + i];
+      y_out[blk + i] = v;
+    }
+  }
 }
 
 }  // namespace crucible::glm5next
