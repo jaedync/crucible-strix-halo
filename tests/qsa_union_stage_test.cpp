@@ -8,6 +8,10 @@
 
 #include "../engine/layers/kernels/qsa_union_lds.h"
 
+#ifndef CRUCIBLE_REPO_ROOT
+#define CRUCIBLE_REPO_ROOT "."
+#endif
+
 namespace {
 using namespace crucible::prefill;
 

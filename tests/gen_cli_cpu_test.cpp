@@ -55,7 +55,7 @@ int main() {
     copied = copied || rows.size() == 3;
   }
   assert(copied);
-  // Adaptive DFlash2 trimming is opt-in: --dflash defaults draft_q to 0 unless --draft-q is explicitly passed,
+  // Calibrated DFlash2 default: --dflash defaults draft_q to kDFlashDefaultDraftQ (0.15) with --draft-q 0 opt-out,
   // while standard MTP keeps kDefaultDraftQ (0.3).
   {
     auto parse = [](std::initializer_list<const char*> args) {
@@ -70,7 +70,9 @@ int main() {
     const auto mtp_def = parse({"--ids", "1,2"});
     assert(!mtp_def.draft_q_set && mtp_def.draft_q == crucible::kDefaultDraftQ);
     const auto df_def = parse({"--ids", "1,2", "--dflash", "/tmp/dflash"});
-    assert(!df_def.draft_q_set && df_def.draft_q == 0.f);
+    assert(!df_def.draft_q_set && std::fabs(df_def.draft_q - crucible::kDFlashDefaultDraftQ) < 1e-6f);
+    const auto df_zero = parse({"--ids", "1,2", "--dflash", "/tmp/dflash", "--draft-q", "0"});
+    assert(df_zero.draft_q_set && df_zero.draft_q == 0.f);
     const auto df_opt = parse({"--ids", "1,2", "--dflash", "/tmp/dflash", "--draft-q", "0.2"});
     assert(df_opt.draft_q_set && std::fabs(df_opt.draft_q - 0.2f) < 1e-6f);
   }
