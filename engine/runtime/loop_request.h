@@ -30,7 +30,7 @@ inline int LoopStateLayer(int physical_layer, int pass, int core_start = kAddonD
   return kLoopStateBase + (pass - 1) * core_len + (physical_layer - core_start);
 }
 
-inline constexpr int kMaxLoopPoolBanks = kMaxRows * (kAddonMaxLoopPasses - 1);
+inline constexpr int kMaxLoopPoolBanks = kMaxStreams * (kAddonMaxLoopPasses - 1);
 inline constexpr int kMinLoopCtx = 128;
 inline constexpr int kMaxLoopCtx = 1048576;
 
@@ -100,11 +100,11 @@ inline LoopAdapterSwitch ParseLoopAdapterSwitch(const char* raw) {
       } else if (tok.rfind("banks=", 0) == 0) {
         if (saw_banks) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER duplicate banks option");
         const std::string val_str(tok.substr(6));
-        if (val_str.empty()) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks must be in [1, 56]");
+        if (val_str.empty()) throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks must be in [1, 112]");
         char* end = nullptr;
         const long val = std::strtol(val_str.c_str(), &end, 10);
         if (end == val_str.c_str() || *end != '\0' || val < 1 || val > kMaxLoopPoolBanks)
-          throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks must be an integer in [1, 56]");
+          throw std::invalid_argument("CRUCIBLE_LOOP_ADAPTER banks must be an integer in [1, 112]");
         cfg.pool_banks = int(val);
         saw_banks = true;
       } else if (tok.rfind("loop_ctx=", 0) == 0) {

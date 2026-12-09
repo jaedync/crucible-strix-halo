@@ -9,10 +9,10 @@
 
 using namespace crucible;
 int main() {
-  static_assert(kPackedRows == 16 && kMaxRows == 8);
-  static_assert(MoeSharedChunks(1) == 1 && MoeSharedChunks(8) == 1 && MoeSharedChunks(9) == 2);
-  static_assert(MoeExpertJobs(8) == 81 && MoeExpertJobs(16) == 162);
-  static_assert(MoeGateUpHalves(8) == 3317760 && MoeGateUpHalves(16) == 6635520);
+  static_assert(kPackedRows == 32 && kMaxRows == 8);
+  static_assert(MoeSharedChunks(1) == 1 && MoeSharedChunks(8) == 1 && MoeSharedChunks(9) == 2 && MoeSharedChunks(32) == 4);
+  static_assert(MoeExpertJobs(8) == 81 && MoeExpertJobs(16) == 162 && MoeExpertJobs(32) == 324);
+  static_assert(MoeGateUpHalves(8) == 3317760 && MoeGateUpHalves(16) == 6635520 && MoeGateUpHalves(32) == 13271040);
   for (int R = 1; R <= kPackedRows; ++R)
     for (int pattern = 0; pattern < 4; ++pattern) {
       std::array<int, kPackedRows * kTopK> sel{}, map{}, mapj{}, list{}, count{};
@@ -22,7 +22,7 @@ int main() {
       rows.fill(-1);
       for (int r = 0; r < R; ++r)
         for (int k = 0; k < kTopK; ++k)
-          sel[r * kTopK + k] = pattern == 0 ? k : pattern == 1 ? r * kTopK + k
+          sel[r * kTopK + k] = pattern == 0 ? k : pattern == 1 ? (r * kTopK + k) % kExperts
                              : pattern == 2 ? (r + k) % 32 : (r * 17 + k * 41) % kExperts;
       const int n = BuildMoeChunkMap(sel.data(), R, seen.data(), list.data(), count.data(), rows.data(),
                                      map.data(), mapj.data());

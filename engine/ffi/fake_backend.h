@@ -34,7 +34,7 @@ constexpr int kLayers = 4;
 constexpr int kHidden = 8;
 constexpr int kPrefillChunk = 4;  // prompt tokens per prefill command
 constexpr int kLogitRows = 16;
-constexpr int kMaxSlots = 8;
+constexpr int kMaxSlots = 16;
 
 // FNV-1a over the prompt IDs.
 inline uint64_t PromptHash(const std::vector<int>& ids) {

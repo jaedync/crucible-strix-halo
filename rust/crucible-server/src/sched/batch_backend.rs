@@ -128,8 +128,8 @@ fn binary(value: Option<i64>) -> bool {
 /// The checks and the option list of BatchedEngineBackend.__init__, in the Python order (ValueError texts).
 pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     let bad = |text: &str| Err(SchedError::value(text));
-    if !(1..=8).contains(&o.streams) || !(o.output_timeout > 0.0 && o.output_timeout <= 300.0) {
-        return bad("Use one to eight batch streams and an output timeout within 300 seconds.");
+    if !(1..=16).contains(&o.streams) || !(o.output_timeout > 0.0 && o.output_timeout <= 300.0) {
+        return bad("Use one to sixteen batch streams and an output timeout within 300 seconds.");
     }
     if o.prefill.is_some_and(|p| !(0..=4096).contains(&p)) {
         return bad("Use prefill rows within 0..4096.");
@@ -688,5 +688,23 @@ impl Backend for BatchedEngineBackend {
     }
     fn model_info_vocab(&self) -> i64 {
         self.shared.config().model.vocab
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_accepts_up_to_16_streams_and_rejects_17() {
+        for streams in [1, 4, 8, 12, 16] {
+            let opts = BatchOptions { streams, ..BatchOptions::default() };
+            let planned = plan(&opts).unwrap_or_else(|e| panic!("streams={streams} should plan: {e:?}"));
+            assert_eq!(planned.expected_contexts.len(), streams as usize);
+        }
+        for bad in [0, 17] {
+            let opts = BatchOptions { streams: bad, ..BatchOptions::default() };
+            assert!(plan(&opts).is_err(), "streams={bad} must be rejected");
+        }
     }
 }

@@ -332,7 +332,7 @@ class FakeEngine final : public EngineBackend {
   }
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
-    if (config.slots < 1 || config.slots > fake::kMaxSlots) throw std::invalid_argument("slots must be in [1, 8]");
+    if (config.slots < 1 || config.slots > fake::kMaxSlots) throw std::invalid_argument("slots must be in [1, 16]");
     // As the real engine: its serve slots are configured once per load.
     if (session_made_) throw Failure(CRUCIBLE_E_BUSY, "ABI version 1 allows one session per engine load");
     if (device_.options.hip_fail_session)

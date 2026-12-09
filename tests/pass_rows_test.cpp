@@ -6,7 +6,7 @@
 
 using namespace crucible;
 int main() {
-  static_assert(kPackedRows == 16 && kMaxRows == 8);
+  static_assert(kPackedRows == 32 && kMaxRows == 8);
   // Front order or a chunk-aligned engine order through the ring; expert
   // groups (no destination) never run the dense ring.
   static_assert(PackedGroupFits({true, true, false}));

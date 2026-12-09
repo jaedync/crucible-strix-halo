@@ -96,8 +96,8 @@
   }
 
   void ConfigureStreams(int count) {
-    if (count < 1 || count > kMaxRows) {
-      std::fprintf(stderr, "stream count must be in [1, %d]\n", kMaxRows);
+    if (count < 1 || count > kMaxStreams) {
+      std::fprintf(stderr, "stream count must be in [1, %d]\n", kMaxStreams);
       std::exit(2);
     }
     const size_t extra = count > (int)sequences_.size() ? count - sequences_.size() : 0;
@@ -201,7 +201,7 @@
  private:
   std::string serve_fit_note_;
   void CheckServeStreams(int count, int short_count, int short_ctx) const {
-    if (count < 1 || count > kMaxRows) throw std::invalid_argument("batch streams must be in [1,8]");
+    if (count < 1 || count > kMaxStreams) throw std::invalid_argument("batch streams must be in [1,16]");
     if (short_count < 0 || short_count >= count || (short_count && (short_ctx < 1 || short_ctx >= ctx_)))
       throw std::invalid_argument("short streams need 1..streams-1 slots and a short context below --ctx");
   }
@@ -282,7 +282,7 @@
       lengths.push_back(sequences_[s]->hist.size());
       capacities.push_back(sequences_[s]->EffectiveCapacity(StreamLoop(int(s))));
     }
-    const std::string error = BatchError(streams, tokens, lengths, capacities, kMaxRows, kVocab);
+    const std::string error = BatchError(streams, tokens, lengths, capacities, kMaxStreams, kVocab);
     if (!error.empty()) {
       std::fprintf(stderr, "%s\n", error.c_str());
       std::exit(2);

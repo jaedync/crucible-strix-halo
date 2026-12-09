@@ -86,7 +86,7 @@ def _common(p):
     p.add_argument("--allowed-host", action="append", type=_host_name, default=None, metavar="NAME",
                    help="a Host name that the server accepts besides localhost, 127.0.0.1, [::1] and the bind address "
                         "(for a reverse proxy; repeat the flag for more). The names replace the saved list")
-    p.add_argument("--streams", type=int, choices=range(1, 9), default=None, help="sessions at the same time (default 4; 2 on a 96 GB machine)")
+    p.add_argument("--streams", type=int, choices=range(1, 17), default=None, help="sessions at the same time (default 4; 2 on a 96 GB machine)")
     p.add_argument("--ctx", type=int, default=None, help="tokens per session (default 262144)")
     p.add_argument("--layout", choices=tuple(measured.LAYOUTS), default=None,
                    help="named sessions. On a 128 GB machine: default (4 x 262,144), long (1 x 524,288 and 2 x 262,144), "

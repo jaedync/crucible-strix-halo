@@ -14,7 +14,7 @@ namespace crucible {
 // Args: GdnSpanArgs (one sequence, grid 48) or GdnSpanPackedArgs (one grid row per span).
 template <class Args>
 inline void LaunchGdnSpan(const Args& a, dim3 grid, int state_cache, hipStream_t stream = 0, bool state_bf16 = false) {
-  static_assert(kGdnPendRows<Args> == kPackedRows);
+  static_assert(kGdnPendRows<Args> == 2 * kMaxRows);
   if (state_bf16) {
     if (state_cache == 6) GdnKernel<4, true, Args, uint16_t><<<grid, 256, 0, stream>>>(a);
     else if (state_cache == 4) GdnKernel<4, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a);

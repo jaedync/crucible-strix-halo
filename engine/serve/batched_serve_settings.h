@@ -1,10 +1,11 @@
 // Keep startup validation independent from device allocation.
 #pragma once
 #include "serve_settings.h"
+#include "../model/flashnext/geometry.h"
 #include <algorithm>
 #include <string>
 namespace crucible {
-inline constexpr int kServeBatchSlots = 8;
+inline constexpr int kServeBatchSlots = kMaxStreams;
 struct BatchedServeSettings {
   int ctx=32768, streams=0, prefill_rows=kServePrefillAuto, cache_mib=0;
   int host_reserve_mib=kServeHostReserveMib;  // MemAvailable that each cache save keeps free

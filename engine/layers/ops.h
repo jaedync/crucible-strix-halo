@@ -310,26 +310,27 @@ constexpr int kPend = 258;
 // column j = t % 128, rows [64 hf, 64 hf + 64) with hf = t / 128, so the
 // column half stays in 64 registers without spilling.
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnArgs a, unsigned) { return a; }
-__device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, kMaxRows> a, unsigned row) {
+template <int N>
+__device__ __forceinline__ GdnArgs GdnRowArgs(PackedStateArgs<GdnArgs, N> a, unsigned row) {
   return a.rows[row];
 }
 
 // The arguments of GdnKernel for the sequences of an engine with a verify span (CRUCIBLE_SPEC_SPAN,
-// runtime/spec_span.h): the same fields, but a.pend holds kPackedRows pending rows per head. A type of its own keeps
+// runtime/spec_span.h): the same fields, but a.pend holds 16 pending rows per head. A type of its own keeps
 // the names and the code of the default GdnKernel instances (kMaxRows pending rows) those of trunk.
 struct GdnSpanArgs { GdnArgs a; };
-struct GdnSpanPackedArgs { PackedStateArgs<GdnArgs, kMaxRows> p; };
+struct GdnSpanPackedArgs { PackedStateArgs<GdnArgs, kMaxStreams> p; };
 // Wrapper arg types for SiLU output gate (Qwen4-27B dense when output_gate_type is "silu").
 // Separate wrapper types keep GdnKernel's default symbols and ISA unchanged for Flash-Next and Qwen4-35B-A3B.
 struct GdnSiluArgs { GdnArgs a; };
-struct GdnSiluPackedArgs { PackedStateArgs<GdnArgs, kMaxRows> p; };
+struct GdnSiluPackedArgs { PackedStateArgs<GdnArgs, kMaxStreams> p; };
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSpanArgs a, unsigned) { return a.a; }
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSpanPackedArgs a, unsigned row) { return a.p.rows[row]; }
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluArgs a, unsigned) { return a.a; }
 __device__ __forceinline__ GdnArgs GdnRowArgs(GdnSiluPackedArgs a, unsigned row) { return a.p.rows[row]; }
 template <class Args> inline constexpr int kGdnPendRows = kMaxRows;
-template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = kPackedRows;
-template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = kPackedRows;
+template <> inline constexpr int kGdnPendRows<GdnSpanArgs> = 2 * kMaxRows;
+template <> inline constexpr int kGdnPendRows<GdnSpanPackedArgs> = 2 * kMaxRows;
 template <class Args> inline constexpr bool kGdnSiluGate = false;
 template <> inline constexpr bool kGdnSiluGate<GdnSiluArgs> = true;
 template <> inline constexpr bool kGdnSiluGate<GdnSiluPackedArgs> = true;
@@ -676,9 +677,11 @@ struct QsaArgs {
 // each block reads only its span's arguments, so the arithmetic equals one launch per span. base is the span's
 // first row in the pass, for scratch laid out by row. Blocks past a span's rows exit at once.
 struct PackedQsaArgs {
-  QsaArgs rows[kMaxRows]{};
-  int base[kMaxRows]{};
+  QsaArgs rows[kMaxStreams]{};
+  int base[kMaxStreams]{};
 };
+static_assert(sizeof(PackedStateArgs<GdnArgs, kMaxStreams>) <= 4096, "packed GDN kernarg must stay within 4 KB");
+static_assert(sizeof(PackedQsaArgs) <= 4096, "packed QSA kernarg must stay within 4 KB");
 template <class Args> inline constexpr bool kPackedQsa = false;
 template <> inline constexpr bool kPackedQsa<PackedQsaArgs> = true;
 __device__ __forceinline__ QsaArgs QsaSpanArgs(const QsaArgs& a, unsigned) { return a; }

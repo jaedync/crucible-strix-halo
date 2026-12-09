@@ -14,6 +14,7 @@
 #include "../gfx1151/common.h"
 #include "../gfx1151/prefill_wmma.h"
 #include "../model/flashnext/geometry.h"
+#include "bf16_dispatch.h"
 #include "kernels/prefill_moe.h"
 #include "persistent_decode.h"
 #include "qwen4_math.h"
@@ -1371,16 +1372,18 @@ inline constexpr bool Bf16SquareShouldUseFp16R8(int O, int I, int R, bool half_x
 
 inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr, int ldx,
                              float* y, int ldy, const float* post, int R, bool half_x, bool residual,
-                             hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false) {
+                             hipStream_t stream = nullptr, bool allow_square_fp16_r8 = false,
+                             bool exact_decode = false) {
   if (R <= 0) return;
-  if (!residual && R >= 64 && I > 0 && (I % 32) == 0) {
+  const ::crucible::Bf16LinearPath path = ::crucible::SelectBf16LinearPath(R, I, residual, exact_decode);
+  if (path == ::crucible::Bf16LinearPath::kWmma128) {
     // M-major grid: blockIdx.x = M-tile, blockIdx.y = N-tile (keeps 128-col W strip hot in L2).
     const dim3 grid((R + 63) / 64, (O + 127) / 128);
     if (half_x) Bf16PrefillGemm128Kernel<true, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
     else Bf16PrefillGemm128Kernel<false, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
     return;
   }
-  if (R > 16) {
+  if (path == ::crucible::Bf16LinearPath::kWmma64) {
     const dim3 grid((O + 63) / 64, (R + 63) / 64);
     if (half_x) {
       if (residual) Bf16PrefillGemmKernel<true, true><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, post, R);
@@ -1388,6 +1391,18 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
     } else {
       if (residual) Bf16PrefillGemmKernel<false, true><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, post, R);
       else Bf16PrefillGemmKernel<false, false><<<grid, 256, 0, stream>>>(W, O, I, x_ptr, ldx, y, ldy, nullptr, R);
+    }
+    return;
+  }
+  if (path == ::crucible::Bf16LinearPath::kGemvChunked16) {
+    // Keep decode/verify R = 17..kPackedRows (and exact_decode callers) on bit-exact <=16-row GEMV passes.
+    const size_t x_elem = half_x ? sizeof(__half) : sizeof(float);
+    for (int r0 = 0; r0 < R; r0 += 16) {
+      const int n = (R - r0 < 16) ? (R - r0) : 16;
+      const void* xr = static_cast<const uint8_t*>(x_ptr) + (size_t)r0 * ldx * x_elem;
+      float* yr = y + (size_t)r0 * ldy;
+      const float* pr = post ? post + (size_t)r0 * kStreams : nullptr;
+      LaunchBf16Linear(W, O, I, xr, ldx, yr, ldy, pr, n, half_x, residual, stream, allow_square_fp16_r8, true);
     }
     return;
   }
@@ -1505,14 +1520,23 @@ inline void LaunchBf16Linear(const uint16_t* W, int O, int I, const void* x_ptr,
   }
 }
 
-// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z, or shared sg + su). 1x DRAM pass for R=1..16.
+// Host launcher for 2-output fused BF16 decode projection (GDN qkv + z, or shared sg + su).
+// Chunks R > 16 into <=16-row GEMV passes so packed verify R = 17..32 stays bit-exact.
 inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
                                  const uint16_t* W1, int O1, float* y1,
                                  const float* x, int ldx, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  if (R > 16) {
+  if (R > ::crucible::kPackedRows) {
     LaunchBf16Linear(W0, O0, kHidden, x, ldx, y0, O0, nullptr, R, false, false, stream);
     LaunchBf16Linear(W1, O1, kHidden, x, ldx, y1, O1, nullptr, R, false, false, stream);
+    return;
+  }
+  if (R > 16) {
+    for (int r0 = 0; r0 < R; r0 += 16) {
+      const int n = (R - r0 < 16) ? (R - r0) : 16;
+      LaunchBf16FusedProj2(W0, O0, y0 + (size_t)r0 * O0, W1, O1, y1 + (size_t)r0 * O1,
+                           x + (size_t)r0 * ldx, ldx, n, stream);
+    }
     return;
   }
   const int total_o = O0 + O1;
@@ -1529,30 +1553,43 @@ inline void LaunchBf16FusedProj2(const uint16_t* W0, int O0, float* y0,
   else Bf16FusedProjKernel<4, 2><<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
 }
 
-// Host launcher for 2-output fused BF16 decode projection with exact 4-quarter sum order (shared sg + su, R=9..16).
+// Host launcher for 2-output fused BF16 decode projection with exact 4-quarter sum order (shared sg + su, R > 8).
+// Chunks R > 16 into <=16-row passes so packed verify R = 17..32 stays bit-exact without aborting.
 inline void LaunchBf16FusedProj2Split4(const uint16_t* W0, int O0, float* y0,
                                        const uint16_t* W1, int O1, float* y1,
                                        const float* x, int ldx, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  if (R > 16) std::abort();
   const int total_o = O0 + O1;
   const int blocks = (total_o + 7) / 8;
-  Bf16ProjSpec<2> spec{{W0, W1}, {y0, y1}, {O0, O1}, {O0, total_o}};
-  Bf16FusedProj2Split4Chunked16Kernel<<<blocks, 256, 0, stream>>>(spec, x, ldx, R);
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int n = (R - r0 < 16) ? (R - r0) : 16;
+    Bf16ProjSpec<2> spec{{W0, W1}, {y0 + (size_t)r0 * O0, y1 + (size_t)r0 * O1}, {O0, O1}, {O0, total_o}};
+    Bf16FusedProj2Split4Chunked16Kernel<<<blocks, 256, 0, stream>>>(spec, x + (size_t)r0 * ldx, ldx, n);
+  }
 }
 
-// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx). 1x DRAM pass for R=1..16.
+// Host launcher for 4-output fused BF16 decode projection (QSA q + k + v + idx).
+// Chunks R > 16 into <=16-row GEMV passes so packed verify R = 17..32 stays bit-exact.
 inline void LaunchBf16FusedProj4(const uint16_t* W0, int O0, float* y0,
                                  const uint16_t* W1, int O1, float* y1,
                                  const uint16_t* W2, int O2, float* y2,
                                  const uint16_t* W3, int O3, float* y3,
                                  const float* x, int ldx, int R, hipStream_t stream = nullptr) {
   if (R <= 0) return;
-  if (R > 16) {
+  if (R > ::crucible::kPackedRows) {
     LaunchBf16Linear(W0, O0, kHidden, x, ldx, y0, O0, nullptr, R, false, false, stream);
     LaunchBf16Linear(W1, O1, kHidden, x, ldx, y1, O1, nullptr, R, false, false, stream);
     LaunchBf16Linear(W2, O2, kHidden, x, ldx, y2, O2, nullptr, R, false, false, stream);
     LaunchBf16Linear(W3, O3, kHidden, x, ldx, y3, O3, nullptr, R, false, false, stream);
+    return;
+  }
+  if (R > 16) {
+    for (int r0 = 0; r0 < R; r0 += 16) {
+      const int n = (R - r0 < 16) ? (R - r0) : 16;
+      LaunchBf16FusedProj4(W0, O0, y0 + (size_t)r0 * O0, W1, O1, y1 + (size_t)r0 * O1,
+                           W2, O2, y2 + (size_t)r0 * O2, W3, O3, y3 + (size_t)r0 * O3,
+                           x + (size_t)r0 * ldx, ldx, n, stream);
+    }
     return;
   }
   const int c0 = O0, c1 = c0 + O1, c2 = c1 + O2, total_o = c2 + O3;

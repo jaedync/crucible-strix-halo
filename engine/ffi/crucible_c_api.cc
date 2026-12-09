@@ -57,12 +57,12 @@ namespace {
 // Limits of the arguments that this layer checks before the backend sees them.
 constexpr size_t kMaxPromptIds = size_t(1) << 20;  // the largest slot context (crucible_load_cfg_t.context)
 constexpr size_t kMaxStopIds = 1024;
-constexpr size_t kMaxStepIds = 8;                  // kMaxRows of the engine
+constexpr size_t kMaxStepIds = 16;                 // kMaxStreams of the engine
 constexpr int kMaxContext = 1 << 20;
 constexpr int kMaxPrefillRows = 4096;
 constexpr int kMaxEvery = 47;                      // the layer interval limit of an interleaved prefill
 constexpr int kMaxMtpWindow = 262144;
-constexpr int kMaxSlots = 8;
+constexpr int kMaxSlots = 16;
 
 thread_local std::string last_error;
 
@@ -214,9 +214,9 @@ void Deliver(crucible_session* session, const Events& events, crucible_event_cb 
   }
 }
 
-// The request IDs of a step: 1..8, unique, positive.
+// The request IDs of a step: 1..16, unique, positive.
 int32_t CheckIds(const uint64_t* ids, size_t n, std::vector<uint64_t>& out) {
-  if (!ids || n == 0 || n > kMaxStepIds) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "a step takes 1 to 8 request IDs");
+  if (!ids || n == 0 || n > kMaxStepIds) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "a step takes 1 to 16 request IDs");
   out.assign(ids, ids + n);
   const std::set<uint64_t> unique(out.begin(), out.end());
   if (unique.size() != n || unique.contains(0))
@@ -518,7 +518,7 @@ int32_t crucible_session_create(crucible_engine_t* engine, const crucible_sessio
       return Fail(CRUCIBLE_E_ABI, "crucible_session_cfg_t.struct_size does not match this library");
     if (engine->has_session) return Fail(CRUCIBLE_E_BUSY, "the engine already has a session");
     if (engine->poisoned) return Fail(CRUCIBLE_E_POISONED, "the engine had a device failure; free it and load again");
-    if (cfg->slots < 1 || cfg->slots > kMaxSlots) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "slots must be in [1, 8]");
+    if (cfg->slots < 1 || cfg->slots > kMaxSlots) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "slots must be in [1, 16]");
     if (cfg->cache_mib != 0)
       return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "the conversation cache is not in ABI version 1; set cache_mib to 0");
     if (cfg->fit != 0 && cfg->fit != 1) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "fit must be 0 or 1");

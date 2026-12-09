@@ -262,7 +262,7 @@ class BatchPrefixCache {
         std::fprintf(stderr, "state_disk flush slot=%d frontier=1 result=refused reason=memory\n", slot);
       }
     }
-    for (int slot = 0; slot < kMaxRows && left() > 0; ++slot) {
+    for (int slot = 0; slot < kMaxStreams && left() > 0; ++slot) {
       const auto& held = held_.at(size_t(slot));
       if (!held || cache_.HoldsTail(held->key, Policy(held->tenant), held->state.replay)) continue;
       engine_.SelectStream(slot);
@@ -303,7 +303,7 @@ class BatchPrefixCache {
                                        crucible::GenerationNow() - start, lineage).c_str(), stderr);
     };
     for (const auto& [slot, index, point] : frontiers) stopped("stop_frontier", slot, point.key, point.tenant, point.hist.size());
-    for (int slot = 0; slot < kMaxRows; ++slot)
+    for (int slot = 0; slot < kMaxStreams; ++slot)
       if (const auto& held = held_.at(size_t(slot))) stopped("stop_tail", slot, held->key, held->tenant, held->state.length);
     disk_->NoteStop(cache_);
     disk_->SaveLedger(cache_);
@@ -1147,12 +1147,12 @@ class BatchPrefixCache {
   const size_t cut_bytes_;  // x4-tail: the cut buffer, 0 without joins
   std::vector<std::unique_ptr<SlotCheckpointIO::Buffer>> buffers_;
   std::unique_ptr<SlotCheckpointIO::Buffer> cut_;
-  std::array<std::optional<Held>, kMaxRows> held_;
-  std::array<size_t, kMaxRows> expected_{};  // per slot: the bytes of the tail that its request may save (Expect)
-  crucible::SlotBases<ConversationSnapshot, kMaxRows> bases_;  // an earlier change
+  std::array<std::optional<Held>, kMaxStreams> held_;
+  std::array<size_t, kMaxStreams> expected_{};  // per slot: the bytes of the tail that its request may save (Expect)
+  crucible::SlotBases<ConversationSnapshot, kMaxStreams> bases_;  // an earlier change
   // CRUCIBLE_LAZY_SHADOW=1 (a soak check): a lazy spill keeps the eager copy and the writer compares its pieces with it.
   const bool lazy_shadow_ = [] { const char* on = crucible::SwitchText("CRUCIBLE_LAZY_SHADOW"); return on && on[0] == '1'; }();
-  std::array<std::vector<std::weak_ptr<crucible::LazySource>>, kMaxRows> lazy_;  // (LazyTrack)
+  std::array<std::vector<std::weak_ptr<crucible::LazySource>>, kMaxStreams> lazy_;  // (LazyTrack)
   crucible::BatchConversationCache<ConversationSnapshot> cache_;
   // Declared after cache_: it is destroyed first, so no writer job outlives the entries that it holds.
   std::unique_ptr<crucible::BatchDiskTier<ConversationSnapshot>> disk_;
@@ -1175,7 +1175,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
  public:
   // blocks: the serve --draft-blocks selection; empty keeps the built-in 64K selection.
   explicit BatchSpecDecoder(Engine& engine, const std::vector<int>& blocks = {}) : engine_(engine) {
-    for (int slot = 0; slot < kMaxRows; ++slot) {
+    for (int slot = 0; slot < kMaxStreams; ++slot) {
       stk_[slot] = Zeros<float>(size_t(stk_rows_) * kWide);
       carry_[slot] = Zeros<float>(kCarryFloats);
     }
@@ -1720,7 +1720,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       // No chain call follows a stop ID.
       if (!p.lookup && !c.drafts.empty() && crucible::IsStopToken(s.stops, c.drafts.front())) c.open = false;
     }
-    // Chain levels: one pass per level over the requests whose chain continues.
+    // Chain levels: chunk into <= kMaxRows (8) MtpSpans batches so >8 active streams stay within kMaxRows / kDraftQMaxRows.
     for (int k = 1;; ++k) {
       std::vector<Chain*> level;
       std::vector<Engine::MtpSpan> spans;
@@ -1731,31 +1731,36 @@ class BatchSpecDecoder : public BatchMtpSlots {
                            c.s->mpos + k - 1, true});
         }
       if (level.empty()) break;
-      const auto choices = TimedShared(level, [&] { return engine_.MtpSpans(spans); });
-      for (size_t j = 0; j < level.size(); ++j) {
-        Chain& c = *level[j];
-        State& s = *c.s;
-        CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
-        const int next = choices[j].token;
-        const float margin = choices[j].margin;
-        bool keep;
-        if (s.value) {
-          const int bucket = crucible::DraftMarginBucket(margin);
-          const float pk = s.greedy_cal.P(bucket);
-          keep = c.value.Keep(costs_, pk);
-          if (keep) {
-            c.value.Add(pk);
-            s.buckets.push_back(bucket);
+      for (size_t base = 0; base < level.size(); base += size_t(kMaxRows)) {
+        const size_t end = std::min(level.size(), base + size_t(kMaxRows));
+        std::vector<Chain*> chunk_level(level.begin() + ptrdiff_t(base), level.begin() + ptrdiff_t(end));
+        std::vector<Engine::MtpSpan> chunk_spans(spans.begin() + ptrdiff_t(base), spans.begin() + ptrdiff_t(end));
+        const auto choices = TimedShared(chunk_level, [&] { return engine_.MtpSpans(chunk_spans); });
+        for (size_t j = 0; j < chunk_level.size(); ++j) {
+          Chain& c = *chunk_level[j];
+          State& s = *c.s;
+          CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
+          const int next = choices[j].token;
+          const float margin = choices[j].margin;
+          bool keep;
+          if (s.value) {
+            const int bucket = crucible::DraftMarginBucket(margin);
+            const float pk = s.greedy_cal.P(bucket);
+            keep = c.value.Keep(costs_, pk);
+            if (keep) {
+              c.value.Add(pk);
+              s.buckets.push_back(bucket);
+            }
+            c.open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
+          } else {
+            c.q *= DraftAcceptProb(margin);
+            keep = c.q >= s.draft_q;
+            c.open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
           }
-          c.open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
-        } else {
-          c.q *= DraftAcceptProb(margin);
-          keep = c.q >= s.draft_q;
-          c.open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
+          if (keep) c.drafts.push_back(next);
+          else c.open = false;
+          if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
         }
-        if (keep) c.drafts.push_back(next);
-        else c.open = false;
-        if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
       }
     }
     for (Chain& c : chains) {
@@ -1931,12 +1936,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // Pending pairs a slot may hold (Pending), and the rows of its stacks: kMaxRows pairs and the chain row on the
   // trunk path. With a verify span (CRUCIBLE_SPEC_SPAN) one solo step leaves up to span pairs, and a packed pass
   // adds one more before Flush, so the stacks hold kPackedRows pairs and the chain row.
-  const int pend_cap_ = crucible::SpecSpanOn() ? kPackedRows : kMaxRows;
+  const int pend_cap_ = crucible::SpecSpanOn() ? crucible::kSpecSpanPendRows : kMaxRows;
   const int stk_rows_ = pend_cap_ + 1;
-  std::array<float*, kMaxRows> stk_{}, carry_{};
+  std::array<float*, kMaxStreams> stk_{}, carry_{};
   // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.
-  std::array<std::optional<crucible::MtpHeld>, kMaxRows> held_{};
-  std::array<std::optional<Closed>, kMaxRows> closed_{};
+  std::array<std::optional<crucible::MtpHeld>, kMaxStreams> held_{};
+  std::array<std::optional<Closed>, kMaxStreams> closed_{};
   std::map<uint64_t, State> states_;
   std::vector<uint64_t> settle_;
 };
@@ -1992,7 +1997,7 @@ class BatchedServeLoop {
   // start failure whose text is on stderr.
   static int Start(const std::string& checkpoint, std::span<const std::string_view> args, crucible::BatchServeOutput& out,
                    bool cli, std::unique_ptr<BatchedServeLoop>& loop) {
-    static_assert(kMaxRows==crucible::kServeBatchSlots);
+    static_assert(kMaxStreams==crucible::kServeBatchSlots);
     const auto settings=crucible::ParseBatchedServeSettings(args);
     // Read and check the head file before the model loads, so a bad file costs no load time.
     std::vector<int> draft_blocks;
@@ -2085,7 +2090,7 @@ class BatchedServeLoop {
   session_ = std::make_unique<crucible::BatchSession<Engine>>(engine, streams, cache_budget, short_streams, short_ctx);
   crucible::BatchSession<Engine>& session = *session_;
   // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
-  session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxRows, true});
+  session.SetAddonBucketOptions(crucible::BucketPlannerOptions{crucible::kMaxStreams, true});
   engine.EnsureServeMtpCaches(crucible::MtpCacheCaller::kBatchedServe);
   if (cache_budget) {
     std::optional<crucible::StateDiskOptions> disk;
@@ -2146,7 +2151,7 @@ class BatchedServeLoop {
   }
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
   if (cache) cache->SetMtp(&spec);
-  engine.WarmPlans();
+  engine.WarmPlans(session.PassRows());
   HIP_OK(hipDeviceSynchronize());
   // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
   Engine::ReportMemory("serve");

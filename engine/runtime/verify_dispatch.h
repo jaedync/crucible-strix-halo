@@ -10,6 +10,7 @@
 
 #include <cstddef>
 
+#include "../layers/bf16_dispatch.h"
 #include "../layers/moe_chunk_map.h"
 #include "../model/flashnext/geometry.h"
 #include "bounds.h"
@@ -17,15 +18,15 @@
 
 namespace crucible {
 
-inline constexpr int kHcWRowsMax = kPackedRows;
+// One HC WMMA tile width (decoupled from kPackedRows = 32; HcRead chunks R > 16 into <=16-row passes).
+inline constexpr int kHcWRowsMax = 16;
 
-// Exact row count for static dense projections (LinRingRowsKernel<R>) across R = 1..16.
-// Eliminates the R = 9 -> 16 cliff that previously computed 7 dead scratch rows at R = 9.
+// Exact row count for static dense projections (LinRingRowsKernel) across R = 1..kPackedRows.
 constexpr int VerifyStaticRows(int R) {
   return R >= 1 && R <= kPackedRows ? R : -1;
 }
 
-// Exact row count for dense fp16 matvecs (router, PLE kv: DenseRowsKernel<R, 1>) across R = 1..16.
+// Exact row count for dense fp16 matvecs (router, PLE kv: DenseRowsKernel) across R = 1..kPackedRows.
 constexpr int VerifyDenseRows(int R) {
   return R >= 1 && R <= kPackedRows ? R : -1;
 }
@@ -41,9 +42,9 @@ struct VerifyPassPlan {
 
 // Plans a verify pass for `spans` streams totaling `total_rows`.
 // Single-stream passes up to `span_limit` stay on kSingleStreamFast (Engine::Forward);
-// multi-stream packed passes route to kPackedMultiSpan (Engine::ForwardVerifySpans).
+// multi-stream packed passes (up to kMaxStreams = 16 streams, kPackedRows = 32 rows) route to kPackedMultiSpan.
 constexpr VerifyPassPlan PlanVerifyPass(int spans, int total_rows, int span_limit, int max_pass_rows) {
-  if (spans < 1 || spans > kMaxRows || max_pass_rows < 1 || max_pass_rows > kPackedRows) return {};
+  if (spans < 1 || spans > kMaxStreams || max_pass_rows < 1 || max_pass_rows > kPackedRows) return {};
   if (total_rows < spans || total_rows > max_pass_rows) return {};
   if (spans == 1) {
     if (span_limit < 1 || total_rows > span_limit) return {};
@@ -69,10 +70,11 @@ constexpr VerifyScratchDemand VerifyScratchFor(int R) {
   const size_t gu_halves = MoeGateUpHalves(R);
   const size_t dn_halves = MoeDownHalves(R);
   const int ctl_words = 2 + 8 * jobs;
-  const bool fits = R <= kPackedRows && R <= kHcWRowsMax && jobs <= MoeExpertJobs(kPackedRows) &&
+  const int hc_rows = R < kHcWRowsMax ? R : kHcWRowsMax;
+  const bool fits = R <= kPackedRows && hc_rows <= kHcWRowsMax && jobs <= MoeExpertJobs(kPackedRows) &&
                     gu_halves <= MoeGateUpHalves(kPackedRows) && dn_halves <= MoeDownHalves(kPackedRows) &&
-                    ctl_words <= 2 + 8 * (kPackedRows * kTopK + 2);
-  return {fits, R, R, jobs, gu_halves, dn_halves, ctl_words};
+                    ctl_words <= 2 + 8 * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows));
+  return {fits, R, hc_rows, jobs, gu_halves, dn_halves, ctl_words};
 }
 
 constexpr bool VerifyScratchFits(int R) { return VerifyScratchFor(R).valid; }
@@ -98,6 +100,54 @@ constexpr bool PleUsesSpanSide(bool in_prefill, int batch_streams, int R) {
 // Overlapping MTP head (AsyncHead) allocates kMaxRows (8) row buffers; reject R > kMaxRows whenever mtp_pos >= 0.
 inline bool OverlappingMtpWindowFits(int mtp_pos, int R, int mtp_capacity) {
   return R <= kMaxRows && ContextRowsFit(mtp_pos, R - 1, mtp_capacity, kMaxRows);
+}
+
+// Upper-bound device bytes allocated by Engine::WarmPlans(max_rows) across r = 1..max_rows for EXL3 checkpoints.
+// Mirrors Build() descriptor tables (LinJob=96B, GemvItem=16B, XfItem=12B) for dense attention, LM head, and MoE.
+// Skipping unused XfItem tables on MoE fixedS expert groups (include_moe_xf = false) keeps r = 1..32 well within
+// kAdmissionPlanReserve (512 MiB) for both Qwen4-35B-A3B and Flash-Next.
+constexpr size_t EstimateWarmPlanDeviceBytes(int max_rows, bool include_moe_xf = false) {
+  if (max_rows < 1 || max_rows > kPackedRows) return 0;
+  constexpr size_t kLinJobBytes = 96;
+  constexpr size_t kGemvItemBytes = 16;
+  constexpr size_t kXfItemBytes = 12;
+  constexpr int kQsaLayers = kLayers / kQsaPeriod;
+  constexpr int kGdnLayers = kLayers - kQsaLayers;
+  size_t total = 0;
+  for (int R = 1; R <= max_rows; ++R) {
+    const int N = VerifyStaticRows(R);
+    const int expert_rows = R < kMaxRows ? R : kMaxRows;
+    const size_t moe_jobs = size_t(MoeExpertJobs(R));
+    const size_t layers_in_plan = size_t(kLayers + (R <= kMaxRows ? 1 : 0));
+    // MoE G.gu (2 * moe_jobs) + G.dn (moe_jobs), fixedS=1, item_blocks=16 (gu_items=2, dn_items=kHidden/256).
+    const size_t gu_jobs = 2 * moe_jobs;
+    const size_t dn_jobs = moe_jobs;
+    const size_t gu_items = gu_jobs * size_t((kMoeInter / 16 + 15) / 16);
+    const size_t dn_items = dn_jobs * size_t((kHidden / 16 + 15) / 16);
+    size_t moe_layer = (gu_jobs + dn_jobs) * kLinJobBytes + (gu_items + dn_items) * kGemvItemBytes;
+    if (R == 1) moe_layer += gu_jobs * size_t((kMoeInter / 16 + 7) / 8) * kGemvItemBytes;  // d_gu8
+    if (include_moe_xf) {
+      const size_t gu_xf = gu_jobs * size_t(expert_rows) * size_t(kHidden / 128 + kMoeInter / 128);
+      const size_t dn_xf = dn_jobs * size_t(expert_rows) * size_t(kMoeInter / 128 + kHidden / 128);
+      moe_layer += (gu_xf + dn_xf) * kXfItemBytes;
+    }
+    total += layers_in_plan * moe_layer;
+    // Dense attention projections (a_in + a_out, upper-bound S=4, item_blocks=8) + LM head (S=1).
+    const size_t qsa_o = size_t(kQsaQWidth + 2 * kQsaKvWidth + kQsaIdxWidth);
+    const size_t gdn_o = size_t(kGdnQkvWidth + kGdnValueWidth);
+    const size_t qsa_attn = 5 * kLinJobBytes +
+                            (4 * (qsa_o / 128) + 4 * (size_t(kHidden) / 128)) * kGemvItemBytes +
+                            size_t(N) * (4 * (size_t(kHidden) / 128) + qsa_o / 128 +
+                                         size_t(kQsaOutWidth) / 128 + size_t(kHidden) / 128) * kXfItemBytes;
+    const size_t gdn_attn = 3 * kLinJobBytes +
+                            (4 * (gdn_o / 128) + 4 * (size_t(kHidden) / 128)) * kGemvItemBytes +
+                            size_t(N) * (2 * (size_t(kHidden) / 128) + gdn_o / 128 +
+                                         size_t(kGdnValueWidth) / 128 + size_t(kHidden) / 128) * kXfItemBytes;
+    const size_t head = kLinJobBytes + (size_t(kVocab) / 128) * kGemvItemBytes +
+                        size_t(N) * (size_t(kHidden) / 128 + size_t(kVocab) / 128) * kXfItemBytes;
+    total += size_t(kQsaLayers + (R <= kMaxRows ? 1 : 0)) * qsa_attn + size_t(kGdnLayers) * gdn_attn + head;
+  }
+  return total;
 }
 
 }  // namespace crucible

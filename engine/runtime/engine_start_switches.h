@@ -18,7 +18,7 @@ namespace crucible {
 struct EngineStartSwitches {
   RowPolicy explicit_policy;
   bool hc_mix_hi = false;
-  bool compact_state = false;
+  bool compact_state = true;
   RopeSetting rope;
 };
 

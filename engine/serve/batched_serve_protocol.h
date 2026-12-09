@@ -59,7 +59,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     } else if (key == "request_ids") {
       scanner.Expect('[');
       while (!scanner.Peek(']')) {
-        if (command.request_ids.size() >= kMaxRows) throw std::runtime_error("batch command exceeds eight rows");
+        if (command.request_ids.size() >= kMaxStreams) throw std::runtime_error("batch command exceeds sixteen rows");
         command.request_ids.push_back(scanner.Uint());
         scanner.Separator(']');
       }

@@ -507,7 +507,7 @@ class BatchSession {
  public:
   BatchSession(E& engine, int slots, uint64_t cache_budget = 0, int short_slots = 0, int short_ctx = 0)
       : engine_(engine), slots_(slots) {
-    if (slots < 1 || slots > kMaxRows) throw std::invalid_argument("batch slots must be in [1,8]");
+    if (slots < 1 || slots > kMaxStreams) throw std::invalid_argument("batch slots must be in [1,16]");
     if (short_slots < 0 || short_slots >= slots || (short_slots && (short_ctx < 1 || short_ctx >= engine.Context())))
       throw std::invalid_argument("short slots need 1..slots-1 slots and a context below the full context");
     // Live states and the whole cache budget share one admission check.
@@ -1208,7 +1208,7 @@ class BatchSession {
     SettlePrompt();
     RequireHealthy();
     if (ids.empty() || ids.size() > size_t(slots_))
-      throw std::invalid_argument("batch step must contain one to eight active requests");
+      throw std::invalid_argument("batch step must contain one to sixteen active requests");
     std::set<uint64_t> unique;
     for (uint64_t id : ids) {
       if (!unique.insert(id).second || !active_.contains(id) || active_.at(id)->last < 0)
@@ -1292,8 +1292,8 @@ class BatchSession {
   // (fewer slots than wide_from: then the engine is not asked, because its first MaxPassRows call builds the
   // 16-row plans). Speed only: the rows never change a request's output.
   void SetPassRows(int rows, int wide_from = 0) {
-    static_assert(kMaxRows == 8 && kPackedRows == 16, "the messages name the limits");
-    if (rows < kMaxRows || rows > kPackedRows || wide_from < 0) throw std::invalid_argument("packed verify rows must be 8 to 16");
+    static_assert(kMaxRows == 8 && kPackedRows == 32, "the messages name the limits");
+    if (rows < kMaxRows || rows > kPackedRows || wide_from < 0) throw std::invalid_argument("packed verify rows must be 8 to 32");
     if (wide_from && rows > kMaxRows && (slots_ < wide_from || engine_.MaxPassRows() < rows)) rows = kMaxRows;
     else if (!wide_from && rows > kMaxRows && rows > engine_.MaxPassRows())
       throw std::invalid_argument("this engine runs packed verify passes of at most 8 rows");
@@ -1315,7 +1315,7 @@ class BatchSession {
   std::vector<bool> CheckVerify(const std::vector<uint64_t>& ids) const {
     RequireHealthy();
     if (ids.empty() || ids.size() > size_t(slots_))
-      throw std::invalid_argument("verify step must contain one to eight active requests");
+      throw std::invalid_argument("verify step must contain one to sixteen active requests");
     std::set<uint64_t> unique;
     std::vector<bool> speculative;
     for (uint64_t id : ids) {
@@ -2545,7 +2545,7 @@ class BatchSession {
   std::vector<AddonSet> slot_addons_;
   std::optional<LoopPassPool> loop_pool_;
   static constexpr bool kDefaultMaskedAblateWithStock = requires(E& e) { e.SetStreamAblate(0, true); };
-  BucketPlannerOptions addon_bucket_options_{kMaxRows, kDefaultMaskedAblateWithStock};
+  BucketPlannerOptions addon_bucket_options_{kMaxStreams, kDefaultMaskedAblateWithStock};
   BatchRopeCounters rope_counters_;
   bool poisoned_ = false;
   std::optional<size_t> prefill_cursor_;
@@ -2559,8 +2559,8 @@ class BatchSession {
   std::vector<std::optional<Resident>> resident_;
   SlotCheckpoints checkpoints_;
   uint64_t resident_tick_ = 0;
-  std::array<uint64_t, kMaxRows> slot_used_{};  // per slot: when its last request ended (Affinity)
-  std::array<uint64_t, kMaxRows> generations_{};
+  std::array<uint64_t, kMaxStreams> slot_used_{};  // per slot: when its last request ended (Affinity)
+  std::array<uint64_t, kMaxStreams> generations_{};
   uint64_t verify_turn_ = 0;
   size_t pre_end_min_ = 0;    // SetPreEnd (0: off)
   int core_rows_ = kPrefillLaunchCoreRows;
