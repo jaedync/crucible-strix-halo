@@ -2022,7 +2022,7 @@ class BatchSession {
              cache_.cut_ready(request);
     // The warm-up start stops a launch unless one grid chunk holds the window: then the MTP warms per grid chunk of
     // the launch (BatchSpecHooks::chunk), the calls of the plan without joins.
-    in.warm = warm;
+    in.warm = request.mtp_prefix > 0 && request.mtp_prefix <= step ? SIZE_MAX : raw_warm;
     const auto plan = PrefillJoinPlan(in);
     JoinedLaunch out;
     out.rows = plan.rows;

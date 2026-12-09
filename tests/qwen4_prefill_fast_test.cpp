@@ -122,8 +122,13 @@ void TestBatchSessionMerges5079AndRespectsCacheFrontiers() {
     session.Open(1, req, true);
     while (session.Prefill(1).empty()) {}
     session.Close(1);
+#ifdef QWEN4_MODEL_TARGET
     assert((engine.chunks == std::vector<int>{-5079}));
     assert((spec_chunks == std::vector<std::pair<size_t, int>>{{0, 5079}}));
+#else
+    assert((engine.chunks == std::vector<int>{-4096, -983}));
+    assert((spec_chunks == std::vector<std::pair<size_t, int>>{{0, 4096}, {4096, 983}}));
+#endif
   }
 
   // 2. With cache capture frontier at 4,096 and no cut buffer: must still stop at 4,096 to save the frontier.
@@ -168,13 +173,6 @@ void TestBatchSessionMerges5079AndRespectsCacheFrontiers() {
 
 void TestWarmupStopAndChunkMergeBoundaries() {
   constexpr int kStep = 4096, kLaunch = 16384;
-  // Window fits one grid chunk (256 <= 4096): lifts warm-up stop so final partial chunk merges.
-  assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == SIZE_MAX);
-  assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == SIZE_MAX);
-  // Full-prompt warm-up (0) or window > step keeps DraftWarmupStart stop so PromptStacks never overflows.
-  assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == 0);
-  assert(PrefillWarmupStop(4097, kStep, DraftWarmupStart(5079, 4097)) == 5079 - 4097);
-
   auto plan_for = [&](size_t prompt, int mtp_prefix) {
     std::vector<int> chunks;
     const size_t warm = DraftWarmupStart(prompt, mtp_prefix);
@@ -188,6 +186,14 @@ void TestWarmupStopAndChunkMergeBoundaries() {
     return chunks;
   };
 
+#ifdef QWEN4_MODEL_TARGET
+  // Qwen4: window fits one grid chunk (<= 4096) lifts warm-up stop so final partial chunk merges.
+  assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == SIZE_MAX);
+  assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == SIZE_MAX);
+  // Full-prompt warm-up (0) or window > step keeps DraftWarmupStart stop so PromptStacks never overflows.
+  assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == 0);
+  assert(PrefillWarmupStop(4097, kStep, DraftWarmupStart(5079, 4097)) == 5079 - 4097);
+
   assert((plan_for(256, 256) == std::vector<int>{256}));
   assert((plan_for(4096, 256) == std::vector<int>{4096}));
   // Key Sprint 1 win: 5,079 runs as one single launch instead of 4,096 + 983.
@@ -198,6 +204,20 @@ void TestWarmupStopAndChunkMergeBoundaries() {
   assert((plan_for(16384 + 983, 256) == std::vector<int>{16384, 983}));
   // Full-window MTP (mtp_prefix = 0) never merges past step so PromptStacks stays bounded.
   assert((plan_for(5079, 0) == std::vector<int>{4096, 983}));
+#else
+  // Flash-Next: PrefillWarmupStop keeps warm_start unchanged, preserving existing launch plans and cut_window.
+  assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == 5079 - 256);
+  assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == 5079 - 4096);
+  assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == 0);
+  assert((plan_for(256, 256) == std::vector<int>{256}));
+  assert((plan_for(4096, 256) == std::vector<int>{4096}));
+  assert((plan_for(5079, 256) == std::vector<int>{4096, 983}));
+  // Verify Flash-Next JoinLaunch cut_window stays 28,672 on the 32,848-token release prompt at launch=8192.
+  const size_t end = 32848, raw_warm = DraftWarmupStart(end, 256);
+  const size_t warm = PrefillWarmupStop(256, kStep, raw_warm);
+  const auto stop = [&](size_t at) { return std::min(at < 32768 ? size_t(32768) : SIZE_MAX, warm); };
+  assert(PrefillPlainStart(24576, 32768, end, kStep, 8192, stop) == 28672);
+#endif
 }
 
 struct MockPrefillEngine {
@@ -246,7 +266,7 @@ void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
   const auto fail_mtp = [](float*, const int*, int, int) { assert(false); };
   const auto noop_final = [](int) {};
 
-  // 1. 5,079-token prompt with MTP (mtp_prefix = 256): single 5,079-row launch, CopyPrefillStacks strictly [4823, 256).
+  // 1. 5,079-token prompt with MTP (mtp_prefix = 256): Qwen4 merges to one 5,079-row launch; Flash-Next keeps 4096+983.
   {
     MockPrefillEngine eng;
     std::vector<int> ids(5079);
@@ -254,23 +274,35 @@ void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
     int mpos = 0;
     const auto out = RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
     assert(out.size() == 1 && out[0] == ids.back() + 1);
+#ifdef QWEN4_MODEL_TARGET
     assert((eng.prefill_calls == std::vector<int>{5079}));
     assert((eng.keep_calls == std::vector<int>{4823}));
     assert((eng.copy_calls == std::vector<std::pair<int, int>>{{4823, 256}}));
+#else
+    assert((eng.prefill_calls == std::vector<int>{4096, 983}));
+    assert((eng.keep_calls == std::vector<int>{4096, 727}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{727, 256}}));
+#endif
     assert((eng.mtp_warm_counts == std::vector<int>{255}));
     assert(eng.mtp_warm_first_tokens[0] == ids[4824]);
     assert(mpos == 255);
   }
 
-  // 2. 16,384 + 100 = 16,484-token prompt with MTP (mtp_prefix = 256): splits 16,384 + 100, warms 155 + 100 = 255 pairs.
+  // 2. 16,384 + 100 = 16,484-token prompt with MTP (mtp_prefix = 256):
+  //    Qwen4 runs 16,384 + 100 (155 + 100 = 255 pairs); Flash-Next stops before warm_start (12,288 + 4,096 + 100).
   {
     MockPrefillEngine eng;
     std::vector<int> ids(16484);
     std::iota(ids.begin(), ids.end(), 100);
     int mpos = 0;
     RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 256);
+#ifdef QWEN4_MODEL_TARGET
     assert((eng.prefill_calls == std::vector<int>{16384, 100}));
     assert((eng.copy_calls == std::vector<std::pair<int, int>>{{16228, 156}, {0, 100}}));
+#else
+    assert((eng.prefill_calls == std::vector<int>{12288, 4096, 100}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{3940, 156}, {0, 100}}));
+#endif
     assert((eng.mtp_warm_counts == std::vector<int>{155, 100}));
     assert(eng.mtp_warm_first_tokens[0] == ids[16229]);
     assert(eng.mtp_warm_first_tokens[1] == ids[16384]);

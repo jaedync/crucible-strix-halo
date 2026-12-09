@@ -48,7 +48,7 @@ __global__ void __launch_bounds__(256) GemmDecodeCopyKernel(const uint32_t* __re
 #if defined(MODULAR_BUILD) && !defined(MODULAR_PREFILL_LINEAR_TU)
 void LaunchHalfCopy(int K, int S, const uint32_t* tiles, __half* copy, int I, int O);
 #elif !defined(MODULAR_SKIP_SHARED_GLOBALS) || defined(MODULAR_PREFILL_LINEAR_TU)
-// One matrix of a group: K3..6, front split S (0: engine order).
+// One matrix of a group: K3..6 (K3..8 on Qwen4), front split S (0: engine order).
 #ifndef MODULAR_BUILD
 inline
 #endif
