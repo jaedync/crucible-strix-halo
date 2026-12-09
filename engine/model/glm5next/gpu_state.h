@@ -39,12 +39,15 @@ struct Glm5NextLinearRef {
 
 struct Glm5NextExl3Scratch {
   size_t max_io = 0;
+  size_t max_in_io = 0;
   size_t partial_elems = 0;
   int exl3_r = 0;
   __half* xh = nullptr;
   float* partial = nullptr;
   unsigned* done = nullptr;
 };
+
+struct Glm5NextDsaRadixScratch;
 
 struct Glm5NextDeviceExpert {
   Glm5NextLinearRef gate;
@@ -331,7 +334,7 @@ struct Glm5NextDeviceWorkspace {
   float* sub_in = nullptr;            // [max_r, H]
   float* sub_norm = nullptr;          // [max_r, H]
   float* sub_out = nullptr;           // [max_r, H]
-  float* prev_last_hidden = nullptr;  // [H] saved prior st.last_hidden during MTP warming
+  float* prev_last_hidden = nullptr;  // [max_logit_rows, H] pre-allocated batched MTP prev-hidden staging (zero hipMalloc/step!)
   float* mtp_trunk_h = nullptr;       // [max_r, H] saved collapsed trunk hidden states for MTP warming
 
   // KDA scratch.
@@ -355,9 +358,9 @@ struct Glm5NextDeviceWorkspace {
   float* dsa_k_tmp = nullptr;         // [max_r, index_head_dim]
   float* dsa_gate_tmp = nullptr;      // [max_r, index_head_dim]
   float* dsa_tail_override = nullptr; // [index_head_dim]
-  float* dsa_block_scores = nullptr;  // [max_blocks]
-  uint8_t* dsa_block_used = nullptr;  // [max_blocks] device top-K selection bitset
-  int* dsa_sel_indices = nullptr;     // [max(max_ctx, index_n_heads)]
+  float* dsa_block_scores = nullptr;       // [max_blocks]
+  Glm5NextDsaRadixScratch* dsa_radix = nullptr;  // ~6 KiB multi-CU O(N) radix top-K scratch
+  int* dsa_sel_indices = nullptr;          // [max(max_ctx, index_n_heads)]
   int* dsa_n_sel = nullptr;           // [1] device top-K output count
   int* d_positions = nullptr;         // [max_r]
   int* d_qpos = nullptr;              // [max_r * index_n_heads] device RoPE query positions
@@ -435,7 +438,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_sin = bump(R * H * sizeof(float));
     const size_t o_snorm = bump(R * H * sizeof(float));
     const size_t o_sout = bump(R * H * sizeof(float));
-    const size_t o_plh = bump(H * sizeof(float));
+    const size_t o_plh = bump(static_cast<size_t>(max_logit_rows) * H * sizeof(float));
     const size_t o_mtph = bump(R * H * sizeof(float));
 
     const size_t o_kqkv = bump(R * 3 * kw * sizeof(float));
@@ -458,7 +461,8 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_dg = bump(R * static_cast<size_t>(g.index_head_dim) * sizeof(float));
     const size_t o_dto = bump(static_cast<size_t>(g.index_head_dim) * sizeof(float));
     const size_t o_dbs = bump(max_blocks * sizeof(float));
-    const size_t o_dbu = bump(max_blocks * sizeof(uint8_t));
+    // Reserve 4 KiB (>= sizeof(Glm5NextDsaRadixScratch) = 3,088 B) without pulling kernel headers into gpu_state.h.
+    const size_t o_drad = bump(4096u);
     const size_t o_dsel = bump(static_cast<size_t>(std::max(max_ctx, g.index_n_heads)) * sizeof(int));
     const size_t o_dns = bump(sizeof(int));
     const size_t o_pos = bump(R * sizeof(int));
@@ -529,7 +533,7 @@ struct Glm5NextDeviceWorkspace {
     dsa_gate_tmp = reinterpret_cast<float*>(base + o_dg);
     dsa_tail_override = reinterpret_cast<float*>(base + o_dto);
     dsa_block_scores = reinterpret_cast<float*>(base + o_dbs);
-    dsa_block_used = base + o_dbu;
+    dsa_radix = reinterpret_cast<Glm5NextDsaRadixScratch*>(base + o_drad);
     dsa_sel_indices = reinterpret_cast<int*>(base + o_dsel);
     dsa_n_sel = reinterpret_cast<int*>(base + o_dns);
     d_positions = reinterpret_cast<int*>(base + o_pos);
@@ -552,6 +556,7 @@ struct Glm5NextDeviceWorkspace {
     logits = reinterpret_cast<float*>(base + o_log);
 
     exl3.max_io = max_io;
+    exl3.max_in_io = max_non_vocab_io;
     exl3.partial_elems = exl3_partial_elems;
     exl3.exl3_r = exl3_r;
     exl3.xh = reinterpret_cast<__half*>(base + o_exh);

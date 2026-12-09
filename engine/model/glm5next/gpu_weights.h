@@ -356,9 +356,16 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     throw std::invalid_argument("glm5_next gpu: MLA head_dim exceeds kernel limit 256");
   }
   if (g.index_kpool > 16) throw std::invalid_argument("glm5_next gpu: index_kpool exceeds kernel limit 16");
+  if ((g.index_topk + g.index_kpool - 1) / g.index_kpool > 512) {
+    throw std::invalid_argument("glm5_next gpu: ceil(index_topk/index_kpool) exceeds kernel limit 512");
+  }
   if (g.kda_head_dim > 256) throw std::invalid_argument("glm5_next gpu: kda_head_dim exceeds kernel limit 256");
   if (g.n_routed_experts > 512) throw std::invalid_argument("glm5_next gpu: n_routed_experts exceeds kernel limit 512");
   if (g.n_group > 32) throw std::invalid_argument("glm5_next gpu: n_group exceeds kernel limit 32");
+  if (static_cast<size_t>(g.hidden_size) * sizeof(uint16_t) > 65536u ||
+      static_cast<size_t>(g.moe_intermediate_size) * sizeof(uint16_t) > 65536u) {
+    throw std::invalid_argument("glm5_next gpu: hidden_size or moe_intermediate_size exceeds 64 KiB MoE GEMV LDS");
+  }
   if (cfg.has_vision && cfg.vision.HeadDim() > 128) {
     throw std::invalid_argument("glm5_next gpu: vision head_dim exceeds kernel limit 128");
   }

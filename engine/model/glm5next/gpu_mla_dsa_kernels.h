@@ -531,13 +531,101 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
   }
 }
 
-// Device-side causal DSA top-K block selection (eliminates 11 D2H+H2D syncs/token; bit-exact with DsaIndexerSelectTopK).
-// Writes sorted token indices into out_sel_indices[0..*out_n_sel-1].
+// Order-preserving IEEE-754 float -> uint32_t radix key (handles -0.0 == +0.0 and maps NaN lowest).
+__device__ __forceinline__ uint32_t DsaFloatToOrderKey(float f) {
+  if (isnan(f)) return 0u;
+  uint32_t u = __float_as_uint(f);
+  if ((u & 0x7FFFFFFFu) == 0u) u = 0u;  // canonicalize -0.0f to +0.0f
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// Persistent device scratch for O(N) multi-CU 4-pass radix DSA top-K selection (~6 KiB).
+struct Glm5NextDsaRadixScratch {
+  uint32_t hist[256];
+  uint32_t prefix_key;
+  int rem_k;
+  int gt_count;
+  int eq_needed;
+  int cand_blocks[kDsaMaxSelectedBlocks];
+};
+
+// Multi-CU pass A: accumulates 8-bit radix histogram at bit shift `shift` over non-excluded blocks matching prefix.
+// Grid: min(64, ceil(n_blocks / 256)) blocks, Block: 256 threads (SCRATCH=0).
+__global__ void __launch_bounds__(256) Glm5NextDsaRadixHistKernel(
+    const float* __restrict__ block_scores_b, int n_blocks, int exclude_block, int shift, uint32_t prefix_mask,
+    Glm5NextDsaRadixScratch* __restrict__ scratch) {
+  __shared__ uint32_t s_hist[256];
+  const int tid = static_cast<int>(threadIdx.x);
+  s_hist[tid] = 0u;
+  __syncthreads();
+
+  const uint32_t prefix = (prefix_mask == 0u) ? 0u : scratch->prefix_key;
+  const int stride = static_cast<int>(gridDim.x) * 256;
+  for (int b = static_cast<int>(blockIdx.x) * 256 + tid; b < n_blocks; b += stride) {
+    if (b == exclude_block) continue;
+    const uint32_t key = DsaFloatToOrderKey(block_scores_b[b]);
+    if ((key & prefix_mask) == prefix) {
+      atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+    }
+  }
+  __syncthreads();
+  const uint32_t cnt = s_hist[tid];
+  if (cnt > 0u) atomicAdd(&scratch->hist[tid], cnt);
+}
+
+// Single-block pass B: walks 256-bin histogram descending to narrow prefix_key and rem_k, then clears hist.
 // Grid: 1 block, Block: 256 threads (SCRATCH=0).
-__global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectKernel(
-    const float* __restrict__ block_scores_b, int seq_len, int kpool, int index_topk,
-    int always_select_tail, uint8_t* __restrict__ block_used_b,
-    int* __restrict__ out_sel_indices, int* __restrict__ out_n_sel) {
+__global__ void __launch_bounds__(256) Glm5NextDsaRadixStepKernel(
+    int shift, int init_rem_k, Glm5NextDsaRadixScratch* __restrict__ scratch) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    if (shift == 24) {
+      scratch->prefix_key = 0u;
+      scratch->rem_k = init_rem_k;
+      scratch->gt_count = 0;
+      scratch->eq_needed = 0;
+    }
+    int rem = scratch->rem_k;
+    uint32_t chosen_bin = 0u;
+    for (int bin = 255; bin >= 0; --bin) {
+      const int c = static_cast<int>(scratch->hist[bin]);
+      if (rem <= c) {
+        chosen_bin = static_cast<uint32_t>(bin);
+        break;
+      }
+      rem -= c;
+    }
+    scratch->prefix_key |= (chosen_bin << shift);
+    scratch->rem_k = rem;
+    if (shift == 0) scratch->eq_needed = rem;
+  }
+  __syncthreads();
+  scratch->hist[tid] = 0u;
+}
+
+// Multi-CU pass C: gathers all blocks with key > threshold_key into scratch->cand_blocks (guaranteed <= rem_blocks).
+// Grid: min(64, ceil(n_blocks / 256)) blocks, Block: 256 threads (SCRATCH=0).
+__global__ void __launch_bounds__(256) Glm5NextDsaRadixGatherGtKernel(
+    const float* __restrict__ block_scores_b, int n_blocks, int exclude_block, int max_cand,
+    Glm5NextDsaRadixScratch* __restrict__ scratch) {
+  const uint32_t thresh = scratch->prefix_key;
+  const int stride = static_cast<int>(gridDim.x) * 256;
+  for (int b = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x); b < n_blocks; b += stride) {
+    if (b == exclude_block) continue;
+    if (DsaFloatToOrderKey(block_scores_b[b]) > thresh) {
+      const int pos = atomicAdd(&scratch->gt_count, 1);
+      if (pos < max_cand) scratch->cand_blocks[pos] = b;
+    }
+  }
+}
+
+// Single-block pass D: handles seq_len <= index_topk fast path OR finishes equal-threshold smallest-ID tie-break,
+// reserves causal tail tokens first (exact even when index_topk % kpool != 0), sorts blocks ascending, and expands
+// token indices into out_sel_indices[0..*out_n_sel-1].
+// Grid: 1 block, Block: 256 threads (SCRATCH=0).
+__global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
+    const float* __restrict__ block_scores_b, int seq_len, int kpool, int index_topk, int always_select_tail,
+    Glm5NextDsaRadixScratch* __restrict__ scratch, int* __restrict__ out_sel_indices, int* __restrict__ out_n_sel) {
   const int tid = static_cast<int>(threadIdx.x);
   if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) {
     if (tid == 0 && out_n_sel) *out_n_sel = 0;
@@ -554,92 +642,145 @@ __global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectKernel(
   if (k_blocks > n_blocks) k_blocks = n_blocks;
   if (k_blocks > kDsaMaxSelectedBlocks) k_blocks = kDsaMaxSelectedBlocks;
 
-  for (int b = tid; b < n_blocks; b += 256) block_used_b[b] = 0u;
+  const int tail_block = n_blocks - 1;
+  const int exclude_block = always_select_tail ? tail_block : -1;
+  const int rem_blocks = k_blocks - (always_select_tail ? 1 : 0);
+
+  __shared__ int s_blocks[kDsaMaxSelectedBlocks];
+  __shared__ uint32_t s_keys[kDsaMaxSelectedBlocks];
+  __shared__ int s_ord_b[kDsaMaxSelectedBlocks];
+  __shared__ int s_ord_c[kDsaMaxSelectedBlocks];
+  __shared__ int s_sorted_b[kDsaMaxSelectedBlocks];
+  __shared__ int s_sorted_c[kDsaMaxSelectedBlocks];
+  __shared__ int s_eq_hits[256];
+  __shared__ int s_total_non_tail;
+
+  const int gt_n = (scratch->gt_count < rem_blocks) ? scratch->gt_count : rem_blocks;
+  for (int i = tid; i < gt_n; i += 256) s_blocks[i] = scratch->cand_blocks[i];
+  if (tid == 0) s_total_non_tail = gt_n;
   __syncthreads();
 
-  __shared__ int s_chosen[kDsaMaxSelectedBlocks];
-  __shared__ int s_sorted[kDsaMaxSelectedBlocks];
-  __shared__ float s_wmax[8];
-  __shared__ int s_widx[8];
-
-  int chosen = 0;
-  if (always_select_tail) {
-    const int tail = n_blocks - 1;
-    if (tid == 0) {
-      s_chosen[0] = tail;
-      block_used_b[tail] = 1u;
-    }
-    chosen = 1;
-    __syncthreads();
-  }
-
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
-  for (int step = chosen; step < k_blocks; ++step) {
-    float best_s = -3.402823466e+38f;
-    int best_b = -1;
-    for (int b = tid; b < n_blocks; b += 256) {
-      if (block_used_b[b] != 0u) continue;
-      const float sc = block_scores_b[b];
-      if (best_b < 0 || sc > best_s || (sc == best_s && b < best_b)) {
-        best_s = sc;
-        best_b = b;
-      }
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-      const float os = __shfl_xor(best_s, off, 32);
-      const int ob = __shfl_xor(best_b, off, 32);
-      if (ob >= 0 && (best_b < 0 || os > best_s || (os == best_s && ob < best_b))) {
-        best_s = os;
-        best_b = ob;
-      }
-    }
-    if (lane == 0) {
-      s_wmax[warp] = best_s;
-      s_widx[warp] = best_b;
-    }
+  // Pick exact smallest-index `eq_need` blocks with key == threshold (in chunks of 256, stops early!).
+  const uint32_t thresh = scratch->prefix_key;
+  int eq_need = rem_blocks - gt_n;
+  for (int base = 0; base < n_blocks && eq_need > 0; base += 256) {
+    const int b = base + tid;
+    int hit = 0;
+    if (b < n_blocks && b != exclude_block && DsaFloatToOrderKey(block_scores_b[b]) == thresh) hit = 1;
+    s_eq_hits[tid] = hit;
     __syncthreads();
     if (tid == 0) {
-      float gs = -3.402823466e+38f;
-      int gb = -1;
-      for (int w = 0; w < 8; ++w) {
-        const int wb = s_widx[w];
-        const float ws_v = s_wmax[w];
-        if (wb >= 0 && (gb < 0 || ws_v > gs || (ws_v == gs && wb < gb))) {
-          gs = ws_v;
-          gb = wb;
+      for (int i = 0; i < 256 && eq_need > 0; ++i) {
+        if (s_eq_hits[i]) {
+          const int cur = s_total_non_tail;
+          s_blocks[cur] = base + i;
+          s_total_non_tail = cur + 1;
+          --eq_need;
         }
       }
-      s_chosen[step] = gb;
-      if (gb >= 0) block_used_b[gb] = 1u;
     }
     __syncthreads();
   }
 
-  for (int i = tid; i < k_blocks; i += 256) {
-    const int bi = s_chosen[i];
+  // Exact per-block emitted token count in (score desc, block_id asc) order (100% bit-exact with DsaIndexerSelectTopK
+  // for every seq_len, kpool, index_topk, partial tail block, and always_select_tail setting!).
+  const int non_tail_n = s_total_non_tail;
+  for (int i = tid; i < non_tail_n; i += 256) {
+    s_keys[i] = DsaFloatToOrderKey(block_scores_b[s_blocks[i]]);
+  }
+  __syncthreads();
+
+  for (int i = tid; i < non_tail_n; i += 256) {
+    const uint32_t ki = s_keys[i];
+    const int bi = s_blocks[i];
     int rank = 0;
-    for (int j = 0; j < k_blocks; ++j) {
-      const int bj = s_chosen[j];
+    for (int j = 0; j < non_tail_n; ++j) {
+      const uint32_t kj = s_keys[j];
+      const int bj = s_blocks[j];
+      if (kj > ki || (kj == ki && bj < bi)) ++rank;
+    }
+    s_ord_b[rank] = bi;
+  }
+  __syncthreads();
+
+  const int total_sel = non_tail_n + (always_select_tail ? 1 : 0);
+  if (tid == 0) {
+    int budget = index_topk;
+    if (always_select_tail) {
+      const int tail_avail = seq_len - tail_block * kpool;
+      const int tail_take = (tail_avail < budget) ? tail_avail : budget;
+      s_ord_b[non_tail_n] = tail_block;
+      s_ord_c[non_tail_n] = tail_take;
+      budget -= tail_take;
+    }
+    for (int i = 0; i < non_tail_n; ++i) {
+      const int b = s_ord_b[i];
+      const int avail = ((b * kpool + kpool) <= seq_len) ? kpool : (seq_len - b * kpool);
+      const int take = (avail < budget) ? avail : budget;
+      s_ord_c[i] = take;
+      budget -= take;
+    }
+  }
+  __syncthreads();
+
+  // Parallel rank sort of chosen blocks by ascending block_id.
+  for (int i = tid; i < total_sel; i += 256) {
+    const int bi = s_ord_b[i];
+    int rank = 0;
+    for (int j = 0; j < total_sel; ++j) {
+      const int bj = s_ord_b[j];
       if (bj < bi || (bj == bi && j < i)) ++rank;
     }
-    s_sorted[rank] = bi;
+    s_sorted_b[rank] = bi;
+    s_sorted_c[rank] = s_ord_c[i];
   }
   __syncthreads();
 
   if (tid == 0) {
     int n_out = 0;
-    for (int i = 0; i < k_blocks && n_out < index_topk; ++i) {
-      const int b = s_sorted[i];
-      if (b < 0) continue;
-      const int t0 = b * kpool;
-      const int t1 = (t0 + kpool <= seq_len) ? (t0 + kpool) : seq_len;
-      for (int idx = t0; idx < t1 && n_out < index_topk; ++idx) {
-        out_sel_indices[n_out++] = idx;
+    for (int i = 0; i < total_sel && n_out < index_topk; ++i) {
+      const int t0 = s_sorted_b[i] * kpool;
+      const int cnt = s_sorted_c[i];
+      for (int p = 0; p < cnt && n_out < index_topk; ++p) {
+        out_sel_indices[n_out++] = t0 + p;
       }
     }
     if (out_n_sel) *out_n_sel = n_out;
   }
+}
+
+// Host helper launching the O(N) multi-CU radix DSA top-K pipeline (zero host syncs!).
+inline void LaunchGlm5NextDsaTopKSelectImpl(const float* block_scores_b, int seq_len, int kpool, int index_topk,
+                                            bool always_select_tail, Glm5NextDsaRadixScratch* scratch,
+                                            int* out_sel_indices, int* out_n_sel, hipStream_t stream) {
+  if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) return;
+  if (seq_len <= index_topk) {
+    hipLaunchKernelGGL(Glm5NextDsaRadixFinalizeKernel, dim3(1), dim3(256), 0, stream, block_scores_b, seq_len, kpool,
+                       index_topk, always_select_tail ? 1 : 0, scratch, out_sel_indices, out_n_sel);
+    return;
+  }
+  const int n_blocks = (seq_len + kpool - 1) / kpool;
+  int k_blocks = std::min(n_blocks, (index_topk + kpool - 1) / kpool);
+  k_blocks = std::min(k_blocks, kDsaMaxSelectedBlocks);
+  const int exclude = always_select_tail ? (n_blocks - 1) : -1;
+  const int rem_blocks = k_blocks - (always_select_tail ? 1 : 0);
+  const unsigned grid = static_cast<unsigned>(std::min(64, (n_blocks + 255) / 256));
+
+  if (rem_blocks > 0) {
+    const uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
+    const int shifts[4] = {24, 16, 8, 0};
+    for (int pass = 0; pass < 4; ++pass) {
+      hipLaunchKernelGGL(Glm5NextDsaRadixHistKernel, dim3(grid), dim3(256), 0, stream, block_scores_b, n_blocks,
+                         exclude, shifts[pass], masks[pass], scratch);
+      hipLaunchKernelGGL(Glm5NextDsaRadixStepKernel, dim3(1), dim3(256), 0, stream, shifts[pass], rem_blocks, scratch);
+    }
+    hipLaunchKernelGGL(Glm5NextDsaRadixGatherGtKernel, dim3(grid), dim3(256), 0, stream, block_scores_b, n_blocks,
+                       exclude, rem_blocks, scratch);
+  } else {
+    hipLaunchKernelGGL(Glm5NextDsaRadixStepKernel, dim3(1), dim3(256), 0, stream, 24, 0, scratch);
+  }
+  hipLaunchKernelGGL(Glm5NextDsaRadixFinalizeKernel, dim3(1), dim3(256), 0, stream, block_scores_b, seq_len, kpool,
+                     index_topk, always_select_tail ? 1 : 0, scratch, out_sel_indices, out_n_sel);
 }
 
 }  // namespace crucible::glm5next

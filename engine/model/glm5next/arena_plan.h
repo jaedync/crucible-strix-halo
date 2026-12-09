@@ -138,11 +138,12 @@ inline Glm5NextSlotMemoryBreakdown PlanGlm5NextSlotBytes(const Glm5NextConfig& c
   const size_t idx_tail_layer = CheckedMul3(kpool, size_t(g.index_head_dim), sizeof(float));
   out.dsa_indexer_bytes = CheckedMulBytes(n_mla, CheckedAddBytes(idx_pool_layer, idx_tail_layer));
 
-  // 4. Optional MTP NextN layer state: shares DSA indexer keys when index_share_for_mtp_iteration is true.
+  // 4. Optional MTP NextN layer state: shares DSA indexer keys when index_share_for_mtp_iteration is true and MLA exists.
   if (opts.include_mtp && g.num_nextn_predict_layers > 0) {
     const size_t mtp_layers = size_t(g.num_nextn_predict_layers);
     const size_t mtp_mla = CheckedMulBytes(ctx_u, mla_per_tok_layer);
-    const size_t mtp_idx = g.index_share_for_mtp_iteration ? 0u : CheckedAddBytes(idx_pool_layer, idx_tail_layer);
+    const size_t mtp_idx =
+        (g.index_share_for_mtp_iteration && n_mla > 0) ? 0u : CheckedAddBytes(idx_pool_layer, idx_tail_layer);
     out.mtp_state_bytes = CheckedMulBytes(mtp_layers, CheckedAddBytes(mtp_mla, mtp_idx));
   }
   return out;

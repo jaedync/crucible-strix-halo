@@ -241,8 +241,8 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
       "index_topk": 4,
       "indexer_rope_interleave": true,
       "index_share_for_mtp_iteration": true,
-      "n_routed_experts": 2,
-      "num_experts_per_tok": 2,
+      "n_routed_experts": 3,
+      "num_experts_per_tok": 3,
       "n_shared_experts": 1,
       "moe_intermediate_size": 128,
       "n_group": 1,
@@ -319,18 +319,21 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
 
   auto add_moe = [&](const std::string& lp) {
     const std::string mp = lp + "mlp.";
-    w.AddF32(mp + "gate.weight", {2, 128}, vec(2 * 128, 0.1f));
-    w.AddF32(mp + "gate.e_score_correction_bias", {2}, {0.02f, -0.02f});
+    w.AddF32(mp + "gate.weight", {3, 128}, vec(3 * 128, 0.1f));
+    w.AddF32(mp + "gate.e_score_correction_bias", {3}, {0.02f, -0.02f, 0.01f});
     w.AddExl3Linear(mp + "shared_experts.gate_proj", 128, 128, 4, ++seed);
     w.AddExl3Linear(mp + "shared_experts.up_proj", 128, 128, 4, ++seed);
     w.AddExl3Linear(mp + "shared_experts.down_proj", 128, 128, 4, ++seed);
-    // Expert 0 uses half-integer K=2.5 (40 words), Expert 1 uses half-integer K=3.5 (56 words)!
+    // Expert 0 uses half-integer K=2.5 (40 words), Expert 1 uses K=3.5 (56 words), Expert 2 uses integer K=4!
     w.AddExl3Linear(mp + "experts.0.gate_proj", 128, 128, 25, ++seed);
     w.AddExl3Linear(mp + "experts.0.up_proj", 128, 128, 25, ++seed);
     w.AddExl3Linear(mp + "experts.0.down_proj", 128, 128, 25, ++seed);
     w.AddExl3Linear(mp + "experts.1.gate_proj", 128, 128, 35, ++seed);
     w.AddExl3Linear(mp + "experts.1.up_proj", 128, 128, 35, ++seed);
     w.AddExl3Linear(mp + "experts.1.down_proj", 128, 128, 35, ++seed);
+    w.AddExl3Linear(mp + "experts.2.gate_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(mp + "experts.2.up_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(mp + "experts.2.down_proj", 128, 128, 4, ++seed);
   };
 
   // Layer 0: KDA + Dense MLP.
@@ -939,15 +942,76 @@ int main(int argc, char** argv) {
   CHECK(dw.AllocationCount() == 4);  // 2 MoE arenas (layer 1 + MTP layer 2) + arena1 + arena2
   CHECK(dw.layers[1].moe.experts[0].gate.k == 25);  // K=2.5 half-integer!
   CHECK(dw.layers[1].moe.experts[1].gate.k == 35);  // K=3.5 half-integer!
+  CHECK(dw.layers[1].moe.experts[2].gate.k == 4);   // K=4 integer!
   CHECK(dw.lm_head.k == 6);
   CHECK(dw.vision.loaded && dw.vision.blocks[0].split_qkv);
 
-  Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/16, /*max_ctx=*/64, dw.max_kda_rank);
+  Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/20, /*max_ctx=*/64, dw.max_kda_rank, /*max_logit_r=*/8);
   Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
   // Review P2A-C2: actual device state bytes must match ComputeGlm5NextDeviceStateAllocBytes <= PlanGlm5NextSlotBytes!
   CHECK(gpu_st.total_bytes == ComputeGlm5NextDeviceStateAllocBytes(cfg, 64));
   CHECK(gpu_st.total_bytes <= PlanGlm5NextSlotBytes(cfg, 64).TotalBytes());
-  CHECK(dw.layers[1].moe.all_experts_exl3 && dw.layers[1].moe.has_half_experts && dw.layers[1].moe.d_experts != nullptr);
+  CHECK(dw.layers[1].moe.all_experts_exl3 && dw.layers[1].moe.has_half_experts && dw.layers[1].moe.has_int_experts &&
+        dw.layers[1].moe.d_experts != nullptr);
+
+  // 1b. Review P2B-M3: Verify Glm5NextExl3PrefillGemmWideKernel (K=7, 8, 25, 35 at T=10) AND R=2 GEMV (T=2, 3)!
+  {
+    const int kIn = 128, kOut = 128;
+    std::vector<float> x10(10u * kIn);
+    for (size_t i = 0; i < x10.size(); ++i) x10[i] = DeterministicVal(9001u, i, 0.25f);
+    float *d_x = nullptr, *d_y = nullptr;
+    HIP_OK(hipMalloc(&d_x, x10.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_y, 10u * kOut * sizeof(float)));
+    HIP_OK(hipMemcpy(d_x, x10.data(), x10.size() * sizeof(float), hipMemcpyHostToDevice));
+    uint64_t ks = 7700u;
+    for (int k : {7, 8, 25, 35, 4}) {
+      const int td = crucible::TileDwords(k);
+      const size_t n_tiles = (kIn / 16u) * (kOut / 16u);
+      std::vector<uint32_t> tiles(n_tiles * static_cast<size_t>(td));
+      for (size_t i = 0; i < tiles.size(); ++i) tiles[i] = static_cast<uint32_t>((i * 2654435761u + (++ks)) & 0xFFFFFFFFu);
+      std::vector<uint16_t> suh(kIn), svh(kOut);
+      for (int i = 0; i < kIn; ++i) suh[i] = F32ToF16((i & 1) ? 0.5f : -0.5f);
+      for (int i = 0; i < kOut; ++i) svh[i] = F32ToF16((i & 1) ? 0.25f : -0.25f);
+
+      uint32_t* d_t = nullptr;
+      uint16_t *d_su = nullptr, *d_sv = nullptr;
+      HIP_OK(hipMalloc(&d_t, tiles.size() * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&d_su, suh.size() * sizeof(uint16_t)));
+      HIP_OK(hipMalloc(&d_sv, svh.size() * sizeof(uint16_t)));
+      HIP_OK(hipMemcpy(d_t, tiles.data(), tiles.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_su, suh.data(), suh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_sv, svh.data(), svh.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+      Glm5NextLinearRef ref{};
+      ref.in_dim = kIn;
+      ref.out_dim = kOut;
+      ref.k = k;
+      ref.tiles = d_t;
+      ref.suh = reinterpret_cast<const __half*>(d_su);
+      ref.svh = reinterpret_cast<const __half*>(d_sv);
+      for (int rows : {2, 3, 10}) {
+        LaunchGlm5NextLinear(ref, d_x, rows, kOut, d_y, ws.exl3, nullptr);
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> gy(static_cast<size_t>(rows) * kOut);
+        HIP_OK(hipMemcpy(gy.data(), d_y, gy.size() * sizeof(float), hipMemcpyDeviceToHost));
+        float max_e = 0.0f;
+        std::vector<float> cy(kOut);
+        for (int r = 0; r < rows; ++r) {
+          HostExl3Mul1MatVec(tiles.data(), suh.data(), svh.data(), nullptr, x10.data() + static_cast<size_t>(r) * kIn,
+                             kIn, kOut, k, cy.data());
+          for (int c = 0; c < kOut; ++c) {
+            max_e = std::max(max_e, std::fabs(cy[static_cast<size_t>(c)] - gy[static_cast<size_t>(r) * kOut + c]));
+          }
+        }
+        CHECK(max_e < 2e-2f);
+      }
+      HIP_OK(hipFree(d_t));
+      HIP_OK(hipFree(d_su));
+      HIP_OK(hipFree(d_sv));
+    }
+    HIP_OK(hipFree(d_x));
+    HIP_OK(hipFree(d_y));
+  }
 
   // 2. Vision parity: 8x8 RGB image (grid 2x2 -> 1 merged vision token).
   std::vector<uint8_t> rgb(8 * 8 * 3);
@@ -969,8 +1033,8 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < vis_cpu.size(); ++i) vis_err = std::max(vis_err, std::fabs(vis_cpu[i] - vis_gpu[i]));
   CHECK(vis_err < 1.5e-2f);
 
-  // 3. Multimodal text prefill (T=10 >= 8 => exercises WMMA prefill GEMM + device DSA top-K + fused MoE EXL3!)
-  //    + decode parity (CPU ref vs GPU, explicit image_slot_map for M3).
+  // 3. Multimodal text prefill (T=18 > kGlm5NextMoeChunkTokens=16 => exercises multi-chunk MoE, mixed half+int
+  //    experts K=25/35/4, WMMA prefill GEMM, and O(N) radix DSA top-K!) + decode parity!
   HostState cpu_st;
   cpu_st.kda_conv.assign(3 * 3 * 128, 0.0f);
   cpu_st.kda_s.assign(2 * 64 * 64, 0.0f);
@@ -981,8 +1045,8 @@ int main(int argc, char** argv) {
   cpu_st.mtp_mla_fp8.assign(64 * 128, 0);
   cpu_st.mtp_mla_sc.assign(64, 0.0f);
 
-  const std::vector<int> prompt = {3, 7, 125, 11, 17, 23, 29, 31, 37, 41};
-  const std::vector<int> img_slots = {-1, -1, 0, -1, -1, -1, -1, -1, -1, -1};
+  const std::vector<int> prompt = {3, 7, 125, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73};
+  const std::vector<int> img_slots = {-1, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
   const auto pf_cpu = HostTextForward(ck, cfg, prompt, &vis_cpu, cpu_st);
   const auto pf_gpu = Glm5NextForwardTokensGpu(dw, prompt, &vis_gpu, &img_slots, gpu_st, ws, /*last_row_only=*/true,
                                                /*warm_mtp=*/true);
@@ -1010,7 +1074,7 @@ int main(int argc, char** argv) {
   CHECK(dec_top_cpu == dec_top_gpu);
 
   // 4. Review P2A-H3: warmed MTP Layer-45 draft logits vs warmed CPU reference + bit-exact KDA+DSA rollback!
-  CHECK(gpu_st.mtp_warmed_pos == 10);
+  CHECK(gpu_st.mtp_warmed_pos == 18);
   const auto mtp_cpu = HostMtpStep(ck, cfg, cpu_st.last_h.data(), dec_top_cpu, cpu_st.pos - 1, true, cpu_st);
   const auto mtp_prop = Glm5NextProposeMtpDraftGpu(dw, gpu_st, dec_top_gpu, ws);
   float mtp_err = 0.0f;
@@ -1018,21 +1082,35 @@ int main(int argc, char** argv) {
   CHECK(mtp_err < 3.5e-2f);
   CHECK(mtp_prop.draft_token >= 0 && mtp_prop.draft_token < 128);
 
-  // 4b. Phase 2B: Batched multi-slot concurrent decode (B=2) vs independent single-slot decode parity!
-  Glm5NextDeviceState slot_a1(cfg, 64), slot_b1(cfg, 64), slot_a2(cfg, 64), slot_b2(cfg, 64);
+  // 4b. Phase 2B (M1 + H2 + L3): Batched multi-slot concurrent decode (B=3 => R=2 + R=1 weight sharing, zero
+  //     per-step hipMalloc!) vs independent single-slot decode parity + duplicate-slot pointer rejection!
+  Glm5NextDeviceState slot_a1(cfg, 64), slot_b1(cfg, 64), slot_c1(cfg, 64);
+  Glm5NextDeviceState slot_a2(cfg, 64), slot_b2(cfg, 64), slot_c2(cfg, 64);
   (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, slot_a1, ws, true, true);
   (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, slot_b1, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {2, 17, 29, 31, 37}, nullptr, nullptr, slot_c1, ws, true, true);
   (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, slot_a2, ws, true, true);
   (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, slot_b2, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {2, 17, 29, 31, 37}, nullptr, nullptr, slot_c2, ws, true, true);
   const auto single_a = Glm5NextForwardTokensGpu(dw, {41}, nullptr, nullptr, slot_a1, ws, true, true);
   const auto single_b = Glm5NextForwardTokensGpu(dw, {43}, nullptr, nullptr, slot_b1, ws, true, true);
-  const auto batch_ab = Glm5NextForwardBatchedDecodeGpu(dw, {&slot_a2, &slot_b2}, {41, 43}, ws, true);
+  const auto single_c = Glm5NextForwardTokensGpu(dw, {47}, nullptr, nullptr, slot_c1, ws, true, true);
+  const auto batch_abc = Glm5NextForwardBatchedDecodeGpu(dw, {&slot_a2, &slot_b2, &slot_c2}, {41, 43, 47}, ws, true);
   float batch_err = 0.0f;
   for (int i = 0; i < 128; ++i) {
-    batch_err = std::max(batch_err, std::fabs(single_a[i] - batch_ab[i]));
-    batch_err = std::max(batch_err, std::fabs(single_b[i] - batch_ab[128 + i]));
+    batch_err = std::max(batch_err, std::fabs(single_a[i] - batch_abc[i]));
+    batch_err = std::max(batch_err, std::fabs(single_b[i] - batch_abc[128 + i]));
+    batch_err = std::max(batch_err, std::fabs(single_c[i] - batch_abc[256 + i]));
   }
   CHECK(batch_err < 1e-4f);
+
+  bool dup_rejected = false;
+  try {
+    (void)Glm5NextForwardBatchedDecodeGpu(dw, {&slot_a2, &slot_a2}, {41, 43}, ws, false);
+  } catch (const std::invalid_argument&) {
+    dup_rejected = true;
+  }
+  CHECK(dup_rejected);
 
   Glm5NextKdaRollbackBuffer rb(cfg);
   rb.Capture(gpu_st);
@@ -1079,7 +1157,7 @@ int main(int argc, char** argv) {
       CHECK(srv != nullptr && !lines.empty() && lines[0].find("\"event\":\"ready\"") != std::string::npos);
 
       const std::string open_cmd =
-          std::string(R"({"op":"open","request_id":1,"request":{"ids":[3,7,125,11,17,23,29,31,37,41],"max_tokens":4,"spec":1,"temperature":0.0,"images":[{"offset":2,"height":8,"width":8,"digest":")") +
+          std::string(R"({"op":"open","request_id":1,"request":{"ids":[3,7,125,11,17,23,29,31,37,41,43,47,53,59,61,67,71,73],"max_tokens":4,"spec":1,"temperature":0.0,"images":[{"offset":2,"height":8,"width":8,"digest":")") +
           digest + R"(","path":")" + img_path.string() + R"("}]}})";
       CHECK(p.serve_command(srv, open_cmd.data(), open_cmd.size()) == CRUCIBLE_OK);
       const std::string open2 = R"({"op":"open","request_id":2,"request":{"ids":[5,13,19,23],"max_tokens":3,"temperature":0.0}})";

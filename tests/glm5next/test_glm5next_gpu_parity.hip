@@ -348,16 +348,17 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
   HIP_CHECK(hipDeviceSynchronize());
   CheckParity("DSA Lightning Indexer block scores", MaxAbsDiff(cpu_scores, d_scores.ToHost()), 1e-5f);
 
-  // 4. Phase 2B: Device-side DSA top-K block selection bit-exact parity (both always_select_tail=true and false).
+  // 4. Phase 2B (H1 + M3): O(N) multi-CU radix DSA top-K selection bit-exact parity across all edge cases & 256K scale!
+  DevBuf<Glm5NextDsaRadixScratch> d_rad(1);
+  HIP_CHECK(hipMemset(d_rad.ptr, 0, sizeof(Glm5NextDsaRadixScratch)));
   for (bool tail_on : {true, false}) {
     const int topk = 8;
     const auto cpu_sel =
         DsaIndexerSelectTopK(q_idx.data(), w_proj.data(), cpu_pool.data(), idx_h, idx_d, L - 1, kpool, topk, tail_on);
-    DevBuf<uint8_t> d_used(static_cast<size_t>(n_blocks));
     DevBuf<int> d_sel_out(static_cast<size_t>(L));
     DevBuf<int> d_nsel(1);
-    hipLaunchKernelGGL(Glm5NextDsaTopKSelectKernel, dim3(1), dim3(256), 0, nullptr, d_scores.ptr, L, kpool, topk,
-                       tail_on ? 1 : 0, d_used.ptr, d_sel_out.ptr, d_nsel.ptr);
+    LaunchGlm5NextDsaTopKSelectImpl(d_scores.ptr, L, kpool, topk, tail_on, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr,
+                                    nullptr);
     HIP_CHECK(hipDeviceSynchronize());
     const int gpu_n = d_nsel.ToHost()[0];
     const auto gpu_sel = d_sel_out.ToHost();
@@ -365,8 +366,104 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
     for (size_t i = 0; i < cpu_sel.size() && int(i) < gpu_n; ++i) {
       if (gpu_sel[i] != cpu_sel[i]) ++mismatches;
     }
-    CheckParity(tail_on ? "DSA Device TopK (always_select_tail=true)" : "DSA Device TopK (always_select_tail=false)",
+    CheckParity(tail_on ? "DSA Radix TopK (always_select_tail=true)" : "DSA Radix TopK (always_select_tail=false)",
                 float(mismatches), 0.0f);
+  }
+
+  // Case B (H1 regression): index_topk % kpool != 0 with always_select_tail=true -> exact [0, 12, 13, 14, 15].
+  {
+    const std::vector<float> sc = {10.0f, 5.0f, 3.0f, 1.0f};
+    const std::vector<int> expect = {0, 12, 13, 14, 15};
+    DevBuf<float> d_sc(sc);
+    DevBuf<int> d_sel_out(16), d_nsel(1);
+    LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr, 16, 4, 5, true, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const int gn = d_nsel.ToHost()[0];
+    const auto gs = d_sel_out.ToHost();
+    int mm = (gn == int(expect.size())) ? 0 : 1000;
+    for (size_t i = 0; i < expect.size() && int(i) < gn; ++i) {
+      if (gs[i] != expect[i]) ++mm;
+    }
+    CheckParity("DSA Radix TopK (topk=5, kpool=4, tail=true -> [0,12,13,14,15])", float(mm), 0.0f);
+  }
+
+  // Case C: index_topk % kpool != 0 with partial tail block highest & always_select_tail=false -> [4, 5, 6, 7, 16].
+  {
+    const std::vector<float> sc = {1.0f, 8.0f, 2.0f, 3.0f, 10.0f};
+    const std::vector<int> expect = {4, 5, 6, 7, 16};
+    DevBuf<float> d_sc(sc);
+    DevBuf<int> d_sel_out(17), d_nsel(1);
+    LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr, 17, 4, 5, false, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const int gn = d_nsel.ToHost()[0];
+    const auto gs = d_sel_out.ToHost();
+    int mm = (gn == int(expect.size())) ? 0 : 1000;
+    for (size_t i = 0; i < expect.size() && int(i) < gn; ++i) {
+      if (gs[i] != expect[i]) ++mm;
+    }
+    CheckParity("DSA Radix TopK (seq=17, topk=5, partial tail, tail=false)", float(mm), 0.0f);
+  }
+
+  // Case D: All-tied scores across 256 blocks -> deterministic smallest-ID tie-break + tail preservation.
+  {
+    const std::vector<float> sc(256, 0.0f);
+    DevBuf<float> d_sc(sc);
+    DevBuf<int> d_sel_out(1024), d_nsel(1);
+    LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr, 1024, 4, 64, true, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const int gn = d_nsel.ToHost()[0];
+    const auto gs = d_sel_out.ToHost();
+    int mm = (gn == 64) ? 0 : 1000;
+    for (int i = 0; i < 60 && i < gn; ++i) {
+      if (gs[static_cast<size_t>(i)] != i) ++mm;
+    }
+    for (int i = 0; i < 4 && (60 + i) < gn; ++i) {
+      if (gs[static_cast<size_t>(60 + i)] != 1020 + i) ++mm;
+    }
+    CheckParity("DSA Radix TopK (256 all-tied blocks)", float(mm), 0.0f);
+  }
+
+  // Case E (256K scale): n_blocks=65536, seq_len=262144, kpool=4, index_topk=2048, always_select_tail=true!
+  {
+    const int n_blk = 65536;
+    const int seq256k = n_blk * 4;
+    const int topk256k = 2048;
+    std::vector<float> sc(static_cast<size_t>(n_blk));
+    for (int b = 0; b < n_blk; ++b) {
+      // Deterministic mix of negative, -0.0f, +0.0f, positive, and intentional ties at the threshold!
+      const int bucket = (b * 1103515245 + 12345) & 0x1FFF;
+      sc[static_cast<size_t>(b)] = (bucket == 4096) ? -0.0f : (static_cast<float>(bucket - 4096) * 0.01f);
+    }
+    // Reference matching DsaIndexerSelectTopK tie-break (score desc, block_id asc).
+    std::vector<int> idx(static_cast<size_t>(n_blk - 1));
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + 511, idx.end(), [&](int a, int b) {
+      if (sc[static_cast<size_t>(a)] != sc[static_cast<size_t>(b)]) {
+        return sc[static_cast<size_t>(a)] > sc[static_cast<size_t>(b)];
+      }
+      return a < b;
+    });
+    std::vector<int> chosen(idx.begin(), idx.begin() + 511);
+    chosen.push_back(n_blk - 1);
+    std::sort(chosen.begin(), chosen.end());
+    std::vector<int> cpu_256k;
+    cpu_256k.reserve(static_cast<size_t>(topk256k));
+    for (int b : chosen) {
+      for (int p = 0; p < 4; ++p) cpu_256k.push_back(b * 4 + p);
+    }
+
+    DevBuf<float> d_sc(sc);
+    DevBuf<int> d_sel_out(static_cast<size_t>(topk256k)), d_nsel(1);
+    LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr, seq256k, 4, topk256k, true, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr,
+                                    nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const int gn = d_nsel.ToHost()[0];
+    const auto gs = d_sel_out.ToHost();
+    int mm = (gn == topk256k) ? 0 : 10000;
+    for (int i = 0; i < topk256k && i < gn; ++i) {
+      if (gs[static_cast<size_t>(i)] != cpu_256k[static_cast<size_t>(i)]) ++mm;
+    }
+    CheckParity("DSA Radix TopK (256K scale: 65536 blocks -> 2048 tokens)", float(mm), 0.0f);
   }
 }
 

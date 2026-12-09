@@ -30,6 +30,8 @@
 
 namespace crucible::glm5next {
 
+static_assert(sizeof(Glm5NextDsaRadixScratch) <= 4096u, "Glm5NextDsaRadixScratch exceeds workspace reservation");
+
 // ---------------------------------------------------------------------------
 // Auxiliary Wave32 runtime kernels (all SCRATCH=0)
 // ---------------------------------------------------------------------------
@@ -231,6 +233,9 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   if (moe.all_experts_exl3 && moe.d_experts && (H % 128) == 0 && (I % 128) == 0) {
     const size_t lds_h = CheckedMulBytes(static_cast<size_t>(H / 16) * 8u, sizeof(uint32_t));
     const size_t lds_i = CheckedMulBytes(static_cast<size_t>(I / 16) * 8u, sizeof(uint32_t));
+    if (lds_h > 65536u || lds_i > 65536u) {
+      throw std::invalid_argument("glm5_next moe: EXL3 GEMV input LDS exceeds 64 KiB");
+    }
     const int chunk_cap = std::max(1, ws.moe_chunk_tokens);
     for (int t0 = 0; t0 < T; t0 += chunk_cap) {
       const int tc = std::min(chunk_cap, T - t0);
@@ -396,9 +401,9 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
                          ws.dsa_weights + static_cast<size_t>(t) * static_cast<size_t>(idx_h), active_kpool, nullptr,
                          -1, n_blocks, idx_h, idx_d, ws.dsa_block_scores);
     }
-    hipLaunchKernelGGL(Glm5NextDsaTopKSelectKernel, dim3(1), dim3(256), 0, stream, ws.dsa_block_scores, seq_len, kpool,
-                       g.index_topk, g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_block_used, ws.dsa_sel_indices,
-                       ws.dsa_n_sel);
+    LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
+                                    g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices, ws.dsa_n_sel,
+                                    stream);
     hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeKernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
                        ws.mla_q + static_cast<size_t>(t) * static_cast<size_t>(g.MlaQWidth()), nullptr,
                        slot.latent_kv_fp8, slot.latent_kv_scale, mla.w_uk, mla.w_uv, ws.dsa_sel_indices, 0, nh, Dq, Dv,
@@ -811,30 +816,25 @@ inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWe
     if (!states[static_cast<size_t>(b)] || states[static_cast<size_t>(b)]->pos + 1 > states[static_cast<size_t>(b)]->max_ctx) {
       throw std::runtime_error("glm5_next batched decode: invalid slot or context limit exceeded");
     }
+    for (int prev = 0; prev < b; ++prev) {
+      if (states[static_cast<size_t>(prev)] == states[static_cast<size_t>(b)]) {
+        throw std::invalid_argument("glm5_next batched decode: duplicate slot state pointer");
+      }
+    }
   }
 
   const int H = g.hidden_size;
   const int M = g.mhc ? g.hc_mult : 1;
   const size_t b_h = static_cast<size_t>(B) * static_cast<size_t>(H);
 
-  // Save each slot's prior last_hidden for MTP warming after the batched trunk pass.
-  std::vector<float*> saved_prev_h;
+  // Save each slot's prior last_hidden into pre-allocated ws.prev_last_hidden [B, H] (ZERO per-step hipMalloc!).
   if (warm_mtp && !dw.mtp_layers.empty()) {
-    saved_prev_h.resize(static_cast<size_t>(B), nullptr);
     for (int b = 0; b < B; ++b) {
-      HIP_OK(hipMalloc(&saved_prev_h[static_cast<size_t>(b)], static_cast<size_t>(H) * sizeof(float)));
-      HIP_OK(hipMemcpyAsync(saved_prev_h[static_cast<size_t>(b)], states[static_cast<size_t>(b)]->last_hidden,
+      HIP_OK(hipMemcpyAsync(ws.prev_last_hidden + static_cast<size_t>(b) * static_cast<size_t>(H),
+                            states[static_cast<size_t>(b)]->last_hidden,
                             static_cast<size_t>(H) * sizeof(float), hipMemcpyDeviceToDevice, stream));
     }
   }
-  struct PrevHGuard {
-    std::vector<float*>& v;
-    ~PrevHGuard() {
-      for (float* p : v) {
-        if (p) (void)hipFree(p);
-      }
-    }
-  } prev_guard{saved_prev_h};
 
   detail::CopyHostToDeviceSync(ws.d_tokens, tokens.data(), tokens.size(), stream);
   hipLaunchKernelGGL(Glm5NextEmbedBroadcastKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream,
@@ -965,9 +965,9 @@ inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWe
                              ws.dsa_weights + static_cast<size_t>(b) * idx_h, st_mla.idx_kpool_bf16, nullptr, -1,
                              n_blocks, idx_h, idx_d, ws.dsa_block_scores);
         }
-        hipLaunchKernelGGL(Glm5NextDsaTopKSelectKernel, dim3(1), dim3(256), 0, stream, ws.dsa_block_scores, seq_len,
-                           kpool, g.index_topk, g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_block_used,
-                           ws.dsa_sel_indices, ws.dsa_n_sel);
+        LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
+                                        g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices,
+                                        ws.dsa_n_sel, stream);
         hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeKernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
                            ws.mla_q + static_cast<size_t>(b) * static_cast<size_t>(g.MlaQWidth()), nullptr,
                            st_mla.latent_kv_fp8, st_mla.latent_kv_scale, mla.w_uk, mla.w_uv, ws.dsa_sel_indices, 0, nh,
@@ -1050,8 +1050,8 @@ inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWe
     for (int b = 0; b < B; ++b) {
       auto& st = *states[static_cast<size_t>(b)];
       if (!st.mtp_mla.empty() && st.pos > 0 && st.mtp_warmed_pos <= st.pos - 1) {
-        detail::RunMtpStepCoreGpu(dw, st, saved_prev_h[static_cast<size_t>(b)], tokens[static_cast<size_t>(b)],
-                                  st.pos - 1, /*compute_logits=*/false, ws, stream);
+        detail::RunMtpStepCoreGpu(dw, st, ws.prev_last_hidden + static_cast<size_t>(b) * static_cast<size_t>(H),
+                                  tokens[static_cast<size_t>(b)], st.pos - 1, /*compute_logits=*/false, ws, stream);
         st.mtp_warmed_pos = st.pos;
       }
     }

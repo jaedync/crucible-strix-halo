@@ -91,7 +91,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, std::vector<float>* last_logits)
       : dw_(dw),
-        ws_(dw.cfg, std::max(2, prefill_rows), context, dw.max_kda_rank, std::max(2, std::min(prefill_rows, 8))),
+        ws_(dw.cfg, std::max({2, prefill_rows, std::min(slots, 8)}), context, dw.max_kda_rank,
+            std::max(2, std::min(slots, 8))),
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
         last_logits_(last_logits) {

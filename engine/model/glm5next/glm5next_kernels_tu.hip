@@ -135,11 +135,10 @@ void LaunchGlm5NextDsaScoreBlocks(const float* q_idx, const float* weights_proj,
 }
 
 void LaunchGlm5NextDsaTopKSelect(const float* block_scores, int seq_len, int kpool, int index_topk,
-                                 bool always_select_tail, uint8_t* block_used, int* out_sel_indices, int* out_n_sel,
-                                 hipStream_t stream) {
-  if (seq_len <= 0) return;
-  hipLaunchKernelGGL(Glm5NextDsaTopKSelectKernel, dim3(1), dim3(256), 0, stream, block_scores, seq_len, kpool,
-                     index_topk, always_select_tail ? 1 : 0, block_used, out_sel_indices, out_n_sel);
+                                 bool always_select_tail, Glm5NextDsaRadixScratch* scratch, int* out_sel_indices,
+                                 int* out_n_sel, hipStream_t stream) {
+  LaunchGlm5NextDsaTopKSelectImpl(block_scores, seq_len, kpool, index_topk, always_select_tail, scratch,
+                                  out_sel_indices, out_n_sel, stream);
 }
 
 void LaunchGlm5NextRmsNorm(const float* x, const float* w, int T, int dim, float eps, float* out, hipStream_t stream) {

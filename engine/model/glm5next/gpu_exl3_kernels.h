@@ -476,7 +476,8 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
   if ((lin.in_dim % 128) != 0 || (lin.out_dim % 128) != 0) {
     throw std::invalid_argument("glm5_next: EXL3 linear requires I and O multiples of 128");
   }
-  if (static_cast<size_t>(lin.in_dim) > sc.max_io || static_cast<size_t>(lin.out_dim) > sc.max_io || sc.exl3_r < 1) {
+  if (static_cast<size_t>(lin.in_dim) > sc.max_in_io || static_cast<size_t>(lin.out_dim) > sc.max_io ||
+      sc.partial_elems < static_cast<size_t>(lin.out_dim) || sc.exl3_r < 1) {
     throw std::invalid_argument("glm5_next: EXL3 linear exceeds scratch capacity");
   }
 
@@ -488,6 +489,8 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
   const bool wmma_k_wide = (lin.k == 7 || lin.k == 8 || lin.k == 25 || lin.k == 35);
   const int max_partial_rows = std::max(1, static_cast<int>(sc.partial_elems / static_cast<size_t>(lin.out_dim)));
   const int max_chunk = std::min(sc.exl3_r, max_partial_rows);
+  const size_t lds_4 = CheckedMulBytes(static_cast<size_t>(4) * static_cast<size_t>(lin.in_dim), sizeof(__half));
+  const size_t lds_2 = CheckedMulBytes(static_cast<size_t>(2) * static_cast<size_t>(lin.in_dim), sizeof(__half));
 
   // All chunks execute strictly in-order on the same HIP stream with ZERO host synchronization!
   for (int r0 = 0; r0 < n_tokens;) {
@@ -495,7 +498,14 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
     const float* src_r = d_src + static_cast<size_t>(r0) * static_cast<size_t>(lin.in_dim);
     float* dst_r = d_dst + static_cast<size_t>(r0) * static_cast<size_t>(out_stride);
 
-    if (rem >= 8 && max_chunk >= 8 && (wmma_k_std || wmma_k_wide)) {
+    // Use Wave32 WMMA prefill/GEMM for:
+    //   (a) T >= 8 prefill chunks (full 16x16x16 tensor-core throughput), OR
+    //   (b) B = 2..7 concurrent decode whenever direct GEMV input LDS would exceed 48 KiB (e.g. in_dim=16384 mla.o_proj)
+    //       so concurrent decode slots ALWAYS share EXL3 weight reads!
+    const bool use_wmma_prefill = (rem >= 8 && max_chunk >= 8 && (wmma_k_std || wmma_k_wide));
+    const bool use_wmma_wide_decode =
+        (rem >= 2 && max_chunk >= 2 && lds_2 > 49152 && (wmma_k_std || wmma_k_wide));
+    if (use_wmma_prefill || use_wmma_wide_decode) {
       const int chunk = std::min(rem, max_chunk);
       const int in_waves = chunk * n_in_blocks;
       hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
@@ -518,8 +528,12 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
       continue;
     }
 
-    const size_t lds_4 = CheckedMulBytes(static_cast<size_t>(4) * static_cast<size_t>(lin.in_dim), sizeof(__half));
-    const int chunk = (rem >= 4 && max_chunk >= 4 && lds_4 <= 49152) ? 4 : 1;
+    int chunk = 1;
+    if (rem >= 4 && max_chunk >= 4 && lds_4 <= 49152) {
+      chunk = 4;
+    } else if (rem >= 2 && max_chunk >= 2 && lds_2 <= 49152) {
+      chunk = 2;
+    }
     const size_t lds_bytes =
         CheckedMulBytes(static_cast<size_t>(chunk) * static_cast<size_t>(a_blocks) * 8u, sizeof(uint32_t));
     if (lds_bytes > 65536) {
@@ -533,6 +547,9 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
       if (chunk == 4) {
         hipLaunchKernelGGL(Glm5NextExl3HalfGemvDirectKernel<4>, dim3(static_cast<unsigned>(n_out_groups)), dim3(256),
                            lds_bytes, stream, lin.tiles, sc.xh, sc.partial, lin.in_dim, lin.out_dim, lin.k);
+      } else if (chunk == 2) {
+        hipLaunchKernelGGL(Glm5NextExl3HalfGemvDirectKernel<2>, dim3(static_cast<unsigned>(n_out_groups)), dim3(256),
+                           lds_bytes, stream, lin.tiles, sc.xh, sc.partial, lin.in_dim, lin.out_dim, lin.k);
       } else {
         hipLaunchKernelGGL(Glm5NextExl3HalfGemvDirectKernel<1>, dim3(static_cast<unsigned>(n_out_groups)), dim3(256),
                            lds_bytes, stream, lin.tiles, sc.xh, sc.partial, lin.in_dim, lin.out_dim, lin.k);
@@ -540,6 +557,9 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
     } else {
       if (chunk == 4) {
         hipLaunchKernelGGL(Glm5NextExl3GemvDirectKernel<4>, dim3(static_cast<unsigned>(n_out_groups)), dim3(256),
+                           lds_bytes, stream, lin.tiles, sc.xh, sc.partial, lin.in_dim, lin.out_dim, lin.k);
+      } else if (chunk == 2) {
+        hipLaunchKernelGGL(Glm5NextExl3GemvDirectKernel<2>, dim3(static_cast<unsigned>(n_out_groups)), dim3(256),
                            lds_bytes, stream, lin.tiles, sc.xh, sc.partial, lin.in_dim, lin.out_dim, lin.k);
       } else {
         hipLaunchKernelGGL(Glm5NextExl3GemvDirectKernel<1>, dim3(static_cast<unsigned>(n_out_groups)), dim3(256),
