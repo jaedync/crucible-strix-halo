@@ -1,0 +1,958 @@
+// End-to-end synthetic EXL3 mul1 multimodal checkpoint verification for GLM-5.3-Flash (libcrucible_glm5next.so):
+//   1. Writes a real 128-aligned EXL3 mul1 checkpoint on disk (K=2.5 & K=3.5 half-integer routed experts,
+//      K=4 attention/dense/shared/MTP/split-vision, K=6 lm_head, real [index_head_dim, hidden_size] compress gate,
+//      and channel-major [O, C, 2, 2] vision downsample).
+//   2. Verifies GPU forward == pure-host CPU reference (HostExl3Mul1MatVec + cpu_ref.h + vision_ref.h) for:
+//      - Vision tower encoding (glm5_next_vision)
+//      - Multimodal text prefill (image_token_id splice) + decode logits
+//      - 1-layer MTP draft proposal + KDA rollback exactness
+//   3. Verifies live dlopen("libcrucible_glm5next.so") batch-v1 token streaming (ready -> open with image ->
+//      prefill -> verify_step -> step -> done -> ping -> shutdown).
+#ifndef MODULAR_BUILD
+#define MODULAR_BUILD 1
+#endif
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
+#define MODULAR_SKIP_SHARED_GLOBALS 1
+#endif
+
+#include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/model/glm5next/config.h"
+#include "../../engine/model/glm5next/cpu_ref.h"
+#include "../../engine/model/glm5next/gpu_model.h"
+#include "../../engine/model/glm5next/pack_reader.h"
+#include "../../engine/model/glm5next/vision_ref.h"
+#include "../../engine/runtime/sha256.h"
+
+#include <dlfcn.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace crucible::glm5next;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                      \
+  do {                                                                                   \
+    if (!(cond)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);               \
+      ++g_failures;                                                                      \
+    }                                                                                    \
+  } while (0)
+
+namespace {
+
+uint16_t F32ToBf16(float x) {
+  uint32_t u = 0;
+  std::memcpy(&u, &x, 4);
+  return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+uint16_t F32ToF16(float x) {
+  const __half h = __float2half(x);
+  uint16_t u = 0;
+  std::memcpy(&u, &h, 2);
+  return u;
+}
+
+float DeterministicVal(uint64_t seed, size_t idx, float scale) {
+  uint64_t x = seed * 6364136223846793005ull + idx * 1442695040888963407ull + 1ull;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdull;
+  x ^= x >> 33;
+  const int32_t s = static_cast<int32_t>(x & 0xFFFFu) - 32768;
+  return (static_cast<float>(s) / 32768.0f) * scale;
+}
+
+struct TensorEntry {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+struct SafetensorsWriter {
+  std::vector<TensorEntry> entries;
+
+  void AddF32(const std::string& name, const std::vector<int64_t>& shape, const std::vector<float>& data) {
+    TensorEntry e{name, "F32", shape, std::vector<uint8_t>(data.size() * 4)};
+    std::memcpy(e.bytes.data(), data.data(), e.bytes.size());
+    entries.push_back(std::move(e));
+  }
+
+  void AddF16(const std::string& name, const std::vector<int64_t>& shape, const std::vector<float>& data) {
+    TensorEntry e{name, "F16", shape, std::vector<uint8_t>(data.size() * 2)};
+    auto* p = reinterpret_cast<uint16_t*>(e.bytes.data());
+    for (size_t i = 0; i < data.size(); ++i) p[i] = F32ToF16(data[i]);
+    entries.push_back(std::move(e));
+  }
+
+  void AddBf16(const std::string& name, const std::vector<int64_t>& shape, const std::vector<float>& data) {
+    TensorEntry e{name, "BF16", shape, std::vector<uint8_t>(data.size() * 2)};
+    auto* p = reinterpret_cast<uint16_t*>(e.bytes.data());
+    for (size_t i = 0; i < data.size(); ++i) p[i] = F32ToBf16(data[i]);
+    entries.push_back(std::move(e));
+  }
+
+  void AddExl3Linear(const std::string& prefix, int in_dim, int out_dim, int k, uint64_t seed, bool with_bias = false) {
+    const int words = (k == 25) ? 40 : (k == 35 ? 56 : 16 * k);
+    const int64_t ti = in_dim / 16;
+    const int64_t to = out_dim / 16;
+    const size_t n_u16 = static_cast<size_t>(ti) * static_cast<size_t>(to) * static_cast<size_t>(words);
+
+    TensorEntry tr{prefix + ".trellis", "I16", {ti, to, words}, std::vector<uint8_t>(n_u16 * 2)};
+    auto* tp = reinterpret_cast<uint16_t*>(tr.bytes.data());
+    uint64_t st = seed * 0x9e3779b97f4a7c15ull + 17ull;
+    for (size_t i = 0; i < n_u16; ++i) {
+      st = st * 6364136223846793005ull + 1442695040888963407ull;
+      tp[i] = static_cast<uint16_t>(st >> 48);
+    }
+    entries.push_back(std::move(tr));
+
+    std::vector<float> suh(static_cast<size_t>(in_dim));
+    std::vector<float> svh(static_cast<size_t>(out_dim));
+    for (int i = 0; i < in_dim; ++i) suh[static_cast<size_t>(i)] = 0.08f + DeterministicVal(seed + 1, i, 0.04f);
+    for (int o = 0; o < out_dim; ++o) svh[static_cast<size_t>(o)] = 0.08f + DeterministicVal(seed + 2, o, 0.04f);
+    AddF16(prefix + ".suh", {in_dim}, suh);
+    AddF16(prefix + ".svh", {out_dim}, svh);
+    AddF32(prefix + ".mul1", {1}, {1.0f});
+    if (with_bias) {
+      std::vector<float> b(static_cast<size_t>(out_dim));
+      for (int o = 0; o < out_dim; ++o) b[static_cast<size_t>(o)] = DeterministicVal(seed + 3, o, 0.02f);
+      AddF32(prefix + ".bias", {out_dim}, b);
+    }
+  }
+
+  void WriteTo(const fs::path& path) const {
+    std::ostringstream hdr;
+    hdr << "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const auto& e = entries[i];
+      if (i > 0) hdr << ",";
+      hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+      for (size_t s = 0; s < e.shape.size(); ++s) {
+        if (s > 0) hdr << ",";
+        hdr << e.shape[s];
+      }
+      hdr << "],\"data_offsets\":[" << offset << "," << (offset + e.bytes.size()) << "]}";
+      offset += e.bytes.size();
+    }
+    hdr << "}";
+    const std::string h = hdr.str();
+    const uint64_t hlen = h.size();
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    out.write(h.data(), static_cast<std::streamsize>(h.size()));
+    for (const auto& e : entries) {
+      out.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+  }
+};
+
+std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
+  fs::create_directories(dir);
+  const std::string cfg_json = R"({
+    "architectures": ["Glm5NextForConditionalGeneration"],
+    "model_type": "glm5_next",
+    "image_token_id": 125,
+    "video_token_id": 126,
+    "image_start_token_id": 123,
+    "image_end_token_id": 124,
+    "quantization_config": {
+      "quant_method": "exl3",
+      "bits": 2.6,
+      "head_bits": 6,
+      "out_scales": "auto",
+      "codebook": "mul1"
+    },
+    "text_config": {
+      "model_type": "glm5_next_text",
+      "hidden_size": 128,
+      "num_hidden_layers": 2,
+      "first_k_dense_replace": 1,
+      "intermediate_size": 128,
+      "vocab_size": 128,
+      "max_position_embeddings": 64,
+      "eos_token_id": [120, 121, 122],
+      "pad_token_id": 0,
+      "mhc": true,
+      "hc_mult": 4,
+      "hc_sinkhorn_iters": 20,
+      "hc_eps": 1e-6,
+      "rms_norm_eps": 1e-5,
+      "layer_types": ["linear_attention", "deepseek_sparse_attention"],
+      "indexer_types": ["full", "full"],
+      "mlp_layer_types": ["dense", "sparse"],
+      "linear_attn_config": {
+        "num_heads": 2,
+        "head_dim": 64,
+        "short_conv_kernel_size": 4,
+        "gate_lower_bound": -5.0,
+        "kda_layers": [0],
+        "full_attn_layers": [1]
+      },
+      "num_attention_heads": 2,
+      "num_key_value_heads": 2,
+      "q_lora_rank": 128,
+      "kv_lora_rank": 128,
+      "qk_head_dim": 64,
+      "qk_nope_head_dim": 64,
+      "qk_rope_head_dim": 0,
+      "v_head_dim": 64,
+      "mla_use_nope": true,
+      "index_n_heads": 2,
+      "index_head_dim": 64,
+      "index_kpool": 4,
+      "index_kpool_compress": true,
+      "index_kpool_always_select_tail": true,
+      "index_topk": 4,
+      "indexer_rope_interleave": true,
+      "index_share_for_mtp_iteration": true,
+      "n_routed_experts": 2,
+      "num_experts_per_tok": 2,
+      "n_shared_experts": 1,
+      "moe_intermediate_size": 128,
+      "n_group": 1,
+      "topk_group": 1,
+      "norm_topk_prob": true,
+      "routed_scaling_factor": 2.5,
+      "scoring_func": "sigmoid",
+      "topk_method": "noaux_tc",
+      "swiglu_limit": 10.0,
+      "num_nextn_predict_layers": 1
+    },
+    "vision_config": {
+      "model_type": "glm5_next_vision",
+      "depth": 1,
+      "hidden_size": 128,
+      "intermediate_size": 128,
+      "num_heads": 2,
+      "image_size": 8,
+      "in_channels": 3,
+      "patch_size": 4,
+      "temporal_patch_size": 2,
+      "spatial_merge_size": 2,
+      "out_hidden_size": 128,
+      "projection_intermediate_size": 128,
+      "swiglu_limit": 10.0,
+      "attention_bias": true,
+      "rms_norm_eps": 1e-5
+    }
+  })";
+  {
+    std::ofstream f(dir / "config.json");
+    f << cfg_json;
+  }
+
+  SafetensorsWriter w;
+  uint64_t seed = 100;
+  auto vec = [&](size_t n, float scale, float bias = 0.0f) {
+    std::vector<float> v(n);
+    ++seed;
+    for (size_t i = 0; i < n; ++i) v[i] = bias + DeterministicVal(seed, i, scale);
+    return v;
+  };
+
+  // Embeddings, final norm, and 6-bit EXL3 lm_head.
+  w.AddBf16("model.language_model.embed_tokens.weight", {128, 128}, vec(128 * 128, 0.2f));
+  w.AddF32("model.language_model.norm.weight", {128}, vec(128, 0.05f, 1.0f));
+  w.AddExl3Linear("lm_head", 128, 128, 6, ++seed);
+
+  auto add_mhc = [&](const std::string& lp) {
+    for (const char* tag : {"hc_attn_", "hc_ffn_"}) {
+      w.AddF32(lp + tag + "base", {24}, vec(24, 0.05f));
+      w.AddF32(lp + tag + "fn", {24, 512}, vec(24 * 512, 0.02f));
+      w.AddF32(lp + tag + "scale", {3}, {0.1f, 0.1f, 0.1f});
+    }
+  };
+
+  auto add_mla = [&](const std::string& lp) {
+    const std::string ap = lp + "self_attn.";
+    w.AddExl3Linear(ap + "q_a_proj", 128, 128, 4, ++seed);
+    w.AddF32(ap + "q_a_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddExl3Linear(ap + "q_b_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(ap + "kv_a_proj_with_mqa", 128, 128, 4, ++seed);
+    w.AddF32(ap + "kv_a_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddBf16(ap + "kv_b_proj.weight", {256, 128}, vec(256 * 128, 0.05f));
+    w.AddExl3Linear(ap + "o_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(ap + "indexer.wq_b", 128, 128, 4, ++seed);
+    w.AddBf16(ap + "indexer.wk.weight", {64, 128}, vec(64 * 128, 0.05f));
+    w.AddF32(ap + "indexer.k_norm.weight", {64}, vec(64, 0.05f, 1.0f));
+    w.AddF32(ap + "indexer.k_norm.bias", {64}, vec(64, 0.02f));
+    w.AddF32(ap + "indexer.weights_proj.weight", {2, 128}, vec(2 * 128, 0.05f));
+    w.AddF32(ap + "indexer.index_kpool_compress_ape", {4, 64}, vec(4 * 64, 0.05f));
+    w.AddF16(ap + "indexer.index_kpool_compress_gate", {64, 128}, vec(64 * 128, 0.05f));
+  };
+
+  auto add_moe = [&](const std::string& lp) {
+    const std::string mp = lp + "mlp.";
+    w.AddF32(mp + "gate.weight", {2, 128}, vec(2 * 128, 0.1f));
+    w.AddF32(mp + "gate.e_score_correction_bias", {2}, {0.02f, -0.02f});
+    w.AddExl3Linear(mp + "shared_experts.gate_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(mp + "shared_experts.up_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(mp + "shared_experts.down_proj", 128, 128, 4, ++seed);
+    // Expert 0 uses half-integer K=2.5 (40 words), Expert 1 uses half-integer K=3.5 (56 words)!
+    w.AddExl3Linear(mp + "experts.0.gate_proj", 128, 128, 25, ++seed);
+    w.AddExl3Linear(mp + "experts.0.up_proj", 128, 128, 25, ++seed);
+    w.AddExl3Linear(mp + "experts.0.down_proj", 128, 128, 25, ++seed);
+    w.AddExl3Linear(mp + "experts.1.gate_proj", 128, 128, 35, ++seed);
+    w.AddExl3Linear(mp + "experts.1.up_proj", 128, 128, 35, ++seed);
+    w.AddExl3Linear(mp + "experts.1.down_proj", 128, 128, 35, ++seed);
+  };
+
+  // Layer 0: KDA + Dense MLP.
+  {
+    const std::string lp = LayerPrefix(0);
+    add_mhc(lp);
+    w.AddF32(lp + "input_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(lp + "post_attention_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    const std::string ap = lp + "self_attn.";
+    w.AddExl3Linear(ap + "qkv_proj", 128, 384, 4, ++seed);
+    w.AddExl3Linear(ap + "o_proj", 128, 128, 4, ++seed);
+    w.AddF32(ap + "o_norm.weight", {64}, vec(64, 0.05f, 1.0f));
+    w.AddBf16(ap + "f_a_proj.weight", {32, 128}, vec(32 * 128, 0.05f));
+    w.AddBf16(ap + "f_b_proj.weight", {128, 32}, vec(128 * 32, 0.05f));
+    w.AddBf16(ap + "g_a_proj.weight", {32, 128}, vec(32 * 128, 0.05f));
+    w.AddBf16(ap + "g_b_proj.weight", {128, 32}, vec(128 * 32, 0.05f));
+    w.AddF32(ap + "A_log", {2}, {-0.5f, -0.3f});
+    w.AddBf16(ap + "b_proj.weight", {2, 128}, vec(2 * 128, 0.05f));
+    w.AddF32(ap + "conv1d.weight", {384, 1, 4}, vec(384 * 4, 0.1f));
+    w.AddF32(ap + "dt_bias", {128}, vec(128, 0.05f));
+    w.AddExl3Linear(lp + "mlp.gate_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(lp + "mlp.up_proj", 128, 128, 4, ++seed);
+    w.AddExl3Linear(lp + "mlp.down_proj", 128, 128, 4, ++seed);
+  }
+
+  // Layer 1: MLA + DSA + MoE (K2.5 & K3.5 experts).
+  {
+    const std::string lp = LayerPrefix(1);
+    add_mhc(lp);
+    w.AddF32(lp + "input_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(lp + "post_attention_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    add_mla(lp);
+    add_moe(lp);
+  }
+
+  // Layer 2: MTP Layer (eh_proj + MLA/DSA + MoE + shared_head.norm).
+  {
+    const std::string lp = LayerPrefix(2);
+    w.AddF32(lp + "enorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(lp + "hnorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddExl3Linear(lp + "eh_proj", 256, 128, 4, ++seed);
+    w.AddF32(lp + "shared_head.norm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(lp + "input_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(lp + "post_attention_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    add_mla(lp);
+    add_moe(lp);
+  }
+
+  // Vision tower (split EXL3 q/k/v_proj + biases + channel-major downsample + merger).
+  {
+    w.AddBf16("model.visual.patch_embed.proj.weight", {128, 3, 2, 4, 4}, vec(128 * 3 * 2 * 4 * 4, 0.04f));
+    w.AddF32("model.visual.patch_embed.proj.bias", {128}, vec(128, 0.02f));
+    const std::string bp = VisionBlockPrefix(0);
+    w.AddF32(bp + "norm1.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(bp + "norm2.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32(bp + "attn.q_norm.weight", {64}, vec(64, 0.05f, 1.0f));
+    w.AddF32(bp + "attn.k_norm.weight", {64}, vec(64, 0.05f, 1.0f));
+    w.AddExl3Linear(bp + "attn.q_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear(bp + "attn.k_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear(bp + "attn.v_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear(bp + "attn.proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear(bp + "mlp.gate_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear(bp + "mlp.up_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear(bp + "mlp.down_proj", 128, 128, 4, ++seed, true);
+    w.AddF32("model.visual.post_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddBf16("model.visual.downsample.weight", {128, 128, 2, 2}, vec(128 * 128 * 4, 0.03f));
+    w.AddF32("model.visual.downsample.bias", {128}, vec(128, 0.02f));
+    w.AddExl3Linear("model.visual.merger.proj", 128, 128, 4, ++seed, true);
+    w.AddF32("model.visual.merger.post_projection_norm.weight", {128}, vec(128, 0.05f, 1.0f));
+    w.AddF32("model.visual.merger.post_projection_norm.bias", {128}, vec(128, 0.02f));
+    w.AddExl3Linear("model.visual.merger.gate_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear("model.visual.merger.up_proj", 128, 128, 4, ++seed, true);
+    w.AddExl3Linear("model.visual.merger.down_proj", 128, 128, 4, ++seed, true);
+  }
+
+  w.WriteTo(dir / "model.safetensors");
+  return cfg_json;
+}
+
+// Pure-host EXL3 linear helper matching GPU LaunchGlm5NextLinear (for exact CPU reference parity).
+std::vector<float> HostExl3Linear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
+                                  bool allow_half, bool check_bias, const float* x_txi, int T) {
+  const st::TensorInfo tr = ck.Info(prefix + ".trellis");
+  const int k = detail::Glm5NextTrellisK(tr.shape[2], allow_half);
+  const size_t n_tiles = static_cast<size_t>(in_dim / 16) * static_cast<size_t>(out_dim / 16);
+  std::vector<uint32_t> repacked(n_tiles * static_cast<size_t>(crucible::TileDwords(k)));
+  RepackExl3TrellisToCrucible(ck.Data(prefix + ".trellis"), in_dim, out_dim, k, repacked.data());
+  const auto* suh = reinterpret_cast<const uint16_t*>(ck.Data(prefix + ".suh"));
+  const auto* svh = reinterpret_cast<const uint16_t*>(ck.Data(prefix + ".svh"));
+  std::vector<float> bias;
+  if (check_bias && ck.Has(prefix + ".bias")) bias = LoadTensorF32(ck, prefix + ".bias", static_cast<size_t>(out_dim));
+
+  std::vector<float> out(static_cast<size_t>(T) * static_cast<size_t>(out_dim));
+  for (int t = 0; t < T; ++t) {
+    HostExl3Mul1MatVec(repacked.data(), suh, svh, bias.empty() ? nullptr : bias.data(),
+                       x_txi + static_cast<size_t>(t) * in_dim, in_dim, out_dim, k,
+                       out.data() + static_cast<size_t>(t) * out_dim);
+  }
+  return out;
+}
+
+void ClampedSwiGluVec(const float* g, const float* u, size_t n, float lim, float* out) {
+  for (size_t i = 0; i < n; ++i) out[i] = ClampedSwiGlu(g[i], u[i], lim);
+}
+
+std::vector<float> HostVisionForward(st::Checkpoint& ck, const Glm5NextConfig& cfg, const std::vector<float>& cthw,
+                                     int grid_h, int grid_w) {
+  const auto& v = cfg.vision;
+  const int N = grid_h * grid_w;
+  const int H = v.hidden_size;
+  const int I = v.intermediate_size;
+  const int D = v.out_hidden_size;
+  const int Pi = v.projection_intermediate_size;
+  const int n_merged = (grid_h / v.spatial_merge_size) * (grid_w / v.spatial_merge_size);
+
+  const auto pe_w = LoadTensorF32(ck, "model.visual.patch_embed.proj.weight",
+                                  static_cast<size_t>(H * v.in_channels * v.temporal_patch_size * v.patch_size * v.patch_size));
+  const auto pe_b = LoadTensorF32(ck, "model.visual.patch_embed.proj.bias", static_cast<size_t>(H));
+  std::vector<float> x = VisionPatchEmbed3D(v, cthw.data(), grid_h, grid_w, pe_w.data(), pe_b.data());
+
+  for (int b = 0; b < v.depth; ++b) {
+    const std::string bp = VisionBlockPrefix(b);
+    const auto n1 = LoadTensorF32(ck, bp + "norm1.weight", static_cast<size_t>(H));
+    const auto n2 = LoadTensorF32(ck, bp + "norm2.weight", static_cast<size_t>(H));
+    const auto qn = LoadTensorF32(ck, bp + "attn.q_norm.weight", static_cast<size_t>(v.HeadDim()));
+    const auto kn = LoadTensorF32(ck, bp + "attn.k_norm.weight", static_cast<size_t>(v.HeadDim()));
+
+    std::vector<float> xn(static_cast<size_t>(N * H));
+    for (int t = 0; t < N; ++t) RmsNorm(x.data() + t * H, n1.data(), H, v.rms_norm_eps, xn.data() + t * H);
+    const auto q = HostExl3Linear(ck, bp + "attn.q_proj", H, H, false, true, xn.data(), N);
+    const auto k = HostExl3Linear(ck, bp + "attn.k_proj", H, H, false, true, xn.data(), N);
+    const auto vv = HostExl3Linear(ck, bp + "attn.v_proj", H, H, false, true, xn.data(), N);
+    std::vector<float> qn_b = q, kn_b = k;
+    for (int p = 0; p < N; ++p) {
+      const int row = p / grid_w, col = p % grid_w;
+      for (int h = 0; h < v.num_heads; ++h) {
+        float* qh = qn_b.data() + (p * v.num_heads + h) * v.HeadDim();
+        float* kh = kn_b.data() + (p * v.num_heads + h) * v.HeadDim();
+        RmsNorm(qh, qn.data(), v.HeadDim(), v.rms_norm_eps, qh);
+        RmsNorm(kh, kn.data(), v.HeadDim(), v.rms_norm_eps, kh);
+        ApplyVision2DRope(qh, v.HeadDim(), row, col, 10000.0f);
+        ApplyVision2DRope(kh, v.HeadDim(), row, col, 10000.0f);
+      }
+    }
+    std::vector<float> attn(static_cast<size_t>(N * H));
+    const float sc = 1.0f / std::sqrt(static_cast<float>(v.HeadDim()));
+    for (int h = 0; h < v.num_heads; ++h) {
+      for (int i = 0; i < N; ++i) {
+        std::vector<double> scores(static_cast<size_t>(N));
+        double mx = -1e300;
+        for (int j = 0; j < N; ++j) {
+          double dot = 0.0;
+          for (int d = 0; d < v.HeadDim(); ++d) {
+            dot += double(qn_b[(i * v.num_heads + h) * v.HeadDim() + d]) *
+                   double(kn_b[(j * v.num_heads + h) * v.HeadDim() + d]);
+          }
+          scores[static_cast<size_t>(j)] = dot * sc;
+          mx = std::max(mx, scores[static_cast<size_t>(j)]);
+        }
+        double denom = 0.0;
+        for (double& s : scores) { s = std::exp(s - mx); denom += s; }
+        for (int d = 0; d < v.HeadDim(); ++d) {
+          double acc = 0.0;
+          for (int j = 0; j < N; ++j) acc += (scores[static_cast<size_t>(j)] / denom) * double(vv[(j * v.num_heads + h) * v.HeadDim() + d]);
+          attn[(i * v.num_heads + h) * v.HeadDim() + d] = static_cast<float>(acc);
+        }
+      }
+    }
+    const auto proj = HostExl3Linear(ck, bp + "attn.proj", H, H, false, true, attn.data(), N);
+    for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
+
+    for (int t = 0; t < N; ++t) RmsNorm(x.data() + t * H, n2.data(), H, v.rms_norm_eps, xn.data() + t * H);
+    const auto mg = HostExl3Linear(ck, bp + "mlp.gate_proj", H, I, false, true, xn.data(), N);
+    const auto mu = HostExl3Linear(ck, bp + "mlp.up_proj", H, I, false, true, xn.data(), N);
+    std::vector<float> mid(static_cast<size_t>(N * I));
+    ClampedSwiGluVec(mg.data(), mu.data(), mid.size(), v.swiglu_limit, mid.data());
+    const auto md = HostExl3Linear(ck, bp + "mlp.down_proj", I, H, false, true, mid.data(), N);
+    for (size_t i = 0; i < x.size(); ++i) x[i] += md[i];
+  }
+
+  const auto post_n = LoadTensorF32(ck, "model.visual.post_layernorm.weight", static_cast<size_t>(H));
+  std::vector<float> normed(static_cast<size_t>(N * H));
+  for (int t = 0; t < N; ++t) RmsNorm(x.data() + t * H, post_n.data(), H, v.rms_norm_eps, normed.data() + t * H);
+
+  const int mw = v.MergedWidth();
+  std::vector<float> merged(static_cast<size_t>(n_merged * mw));
+  int idx = 0;
+  for (int br = 0; br < grid_h; br += v.spatial_merge_size) {
+    for (int bc = 0; bc < grid_w; bc += v.spatial_merge_size) {
+      float* dst = merged.data() + static_cast<size_t>(idx++) * mw;
+      for (int d = 0; d < H; ++d) {
+        int s = 0;
+        for (int dr = 0; dr < v.spatial_merge_size; ++dr) {
+          for (int dc = 0; dc < v.spatial_merge_size; ++dc) {
+            dst[d * (v.spatial_merge_size * v.spatial_merge_size) + s++] = normed[((br + dr) * grid_w + (bc + dc)) * H + d];
+          }
+        }
+      }
+    }
+  }
+  const auto ds_w = LoadTensorF32(ck, "model.visual.downsample.weight", static_cast<size_t>(D * mw));
+  const auto ds_b = LoadTensorF32(ck, "model.visual.downsample.bias", static_cast<size_t>(D));
+  std::vector<float> ds(static_cast<size_t>(n_merged * D));
+  for (int m = 0; m < n_merged; ++m) MatVecBias(ds_w.data(), ds_b.data(), merged.data() + m * mw, D, mw, ds.data() + m * D);
+  const auto mp = HostExl3Linear(ck, "model.visual.merger.proj", D, D, false, true, ds.data(), n_merged);
+  const auto pn_w = LoadTensorF32(ck, "model.visual.merger.post_projection_norm.weight", static_cast<size_t>(D));
+  const auto pn_b = LoadTensorF32(ck, "model.visual.merger.post_projection_norm.bias", static_cast<size_t>(D));
+  std::vector<float> pn(static_cast<size_t>(n_merged * D));
+  for (int m = 0; m < n_merged; ++m) LayerNorm(mp.data() + m * D, pn_w.data(), pn_b.data(), D, v.rms_norm_eps, pn.data() + m * D);
+  const auto mg = HostExl3Linear(ck, "model.visual.merger.gate_proj", D, Pi, false, true, pn.data(), n_merged);
+  const auto mu = HostExl3Linear(ck, "model.visual.merger.up_proj", D, Pi, false, true, pn.data(), n_merged);
+  std::vector<float> mid(static_cast<size_t>(n_merged * Pi));
+  ClampedSwiGluVec(mg.data(), mu.data(), mid.size(), v.swiglu_limit, mid.data());
+  return HostExl3Linear(ck, "model.visual.merger.down_proj", Pi, D, false, true, mid.data(), n_merged);
+}
+
+struct HostState {
+  std::vector<float> kda_conv;
+  std::vector<float> kda_s;
+  std::vector<uint8_t> mla_fp8;
+  std::vector<float> mla_sc;
+  std::vector<float> idx_k;
+  std::vector<float> idx_g;
+  std::vector<float> last_h;
+  int pos = 0;
+};
+
+std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg, const std::vector<int>& tokens,
+                                   const std::vector<float>* img_emb, HostState& st) {
+  const auto& g = cfg.geom;
+  const int T = static_cast<int>(tokens.size());
+  const int H = g.hidden_size;
+  const int M = g.hc_mult;
+  const auto emb = LoadTensorF32(ck, "model.language_model.embed_tokens.weight", static_cast<size_t>(g.vocab_size * H));
+
+  std::vector<float> streams(static_cast<size_t>(T * M * H));
+  int img_i = 0;
+  for (int t = 0; t < T; ++t) {
+    const float* src = (img_emb && tokens[static_cast<size_t>(t)] == g.image_token_id)
+                           ? (img_emb->data() + static_cast<size_t>(img_i++) * H)
+                           : (emb.data() + static_cast<size_t>(tokens[static_cast<size_t>(t)]) * H);
+    for (int s = 0; s < M; ++s) {
+      std::memcpy(streams.data() + (t * M + s) * H, src, static_cast<size_t>(H) * sizeof(float));
+    }
+  }
+
+  auto mhc_pre = [&](const std::string& lp, const char* tag, std::vector<float>& h_pre_all,
+                     std::vector<float>& h_post_all, std::vector<float>& h_res_all, std::vector<float>& sub_in) {
+    const auto base = LoadTensorF32(ck, lp + tag + "base", static_cast<size_t>(2 * M + M * M));
+    const auto fn = LoadTensorF32(ck, lp + tag + "fn", static_cast<size_t>((2 * M + M * M) * M * H));
+    const auto sc = LoadTensorF32(ck, lp + tag + "scale", 3);
+    h_pre_all.resize(static_cast<size_t>(T * M));
+    h_post_all.resize(static_cast<size_t>(T * M));
+    h_res_all.resize(static_cast<size_t>(T * M * M));
+    sub_in.resize(static_cast<size_t>(T * H));
+    for (int t = 0; t < T; ++t) {
+      const MhcCoeffs c = MhcComputeDynamicCoeffs(streams.data() + t * M * H, M, H, fn.data(), sc.data(), base.data(),
+                                                  g.hc_sinkhorn_iters, g.hc_eps, g.rms_norm_eps);
+      std::memcpy(h_pre_all.data() + t * M, c.h_pre.data(), size_t(M) * 4);
+      std::memcpy(h_post_all.data() + t * M, c.h_post.data(), size_t(M) * 4);
+      std::memcpy(h_res_all.data() + t * M * M, c.h_res.data(), size_t(M * M) * 4);
+      MhcPreMix(streams.data() + t * M * H, h_pre_all.data() + t * M, M, H, sub_in.data() + t * H);
+    }
+  };
+
+  auto mhc_post = [&](const std::vector<float>& sub_out, const std::vector<float>& h_res_all,
+                      const std::vector<float>& h_post_all) {
+    std::vector<float> next(streams.size());
+    for (int t = 0; t < T; ++t) {
+      MhcPostResUpdate(streams.data() + t * M * H, sub_out.data() + t * H, h_res_all.data() + t * M * M,
+                       h_post_all.data() + t * M, M, H, next.data() + t * M * H);
+    }
+    streams = std::move(next);
+  };
+
+  // Layer 0: KDA + Dense MLP.
+  {
+    const std::string lp = LayerPrefix(0);
+    std::vector<float> hp, hpo, hr, sin, sn(static_cast<size_t>(T * H));
+    mhc_pre(lp, "hc_attn_", hp, hpo, hr, sin);
+    const auto in_n = LoadTensorF32(ck, lp + "input_layernorm.weight", static_cast<size_t>(H));
+    for (int t = 0; t < T; ++t) RmsNorm(sin.data() + t * H, in_n.data(), H, g.rms_norm_eps, sn.data() + t * H);
+
+    const std::string ap = lp + "self_attn.";
+    const int kw = g.KdaProjWidth(), nh = g.kda_num_heads, hd = g.kda_head_dim;
+    const auto qkv = HostExl3Linear(ck, ap + "qkv_proj", H, 3 * kw, false, false, sn.data(), T);
+    const auto conv_w = LoadTensorF32(ck, ap + "conv1d.weight", static_cast<size_t>(3 * kw * 4));
+    const auto b_w = LoadTensorF32(ck, ap + "b_proj.weight", static_cast<size_t>(nh * H));
+    const auto fa_w = LoadTensorF32(ck, ap + "f_a_proj.weight", static_cast<size_t>(32 * H));
+    const auto fb_w = LoadTensorF32(ck, ap + "f_b_proj.weight", static_cast<size_t>(kw * 32));
+    const auto ga_w = LoadTensorF32(ck, ap + "g_a_proj.weight", static_cast<size_t>(32 * H));
+    const auto gb_w = LoadTensorF32(ck, ap + "g_b_proj.weight", static_cast<size_t>(kw * 32));
+    const auto alog = LoadTensorF32(ck, ap + "A_log", static_cast<size_t>(nh));
+    const auto dtb = LoadTensorF32(ck, ap + "dt_bias", static_cast<size_t>(kw));
+    const auto on = LoadTensorF32(ck, ap + "o_norm.weight", static_cast<size_t>(hd));
+
+    std::vector<float> attn_out(static_cast<size_t>(T * kw));
+    for (int t = 0; t < T; ++t) {
+      std::vector<float> qc(static_cast<size_t>(3 * kw));
+      CausalShortConv1dStep(qkv.data() + t * 3 * kw, conv_w.data(), nullptr, 3 * kw, 4, true, st.kda_conv.data(),
+                            qc.data());
+      std::vector<float> q(kw), k(kw), v(kw), beta(nh);
+      MatVecBias(b_w.data(), nullptr, sn.data() + t * H, nh, H, beta.data());
+      for (int h = 0; h < nh; ++h) {
+        beta[h] = 1.0f / (1.0f + std::exp(-beta[h]));
+        double sq = 0.0, sk = 0.0;
+        for (int d = 0; d < hd; ++d) {
+          sq += double(qc[h * hd + d]) * double(qc[h * hd + d]);
+          sk += double(qc[kw + h * hd + d]) * double(qc[kw + h * hd + d]);
+        }
+        const double iq = 1.0 / std::sqrt(sq + 1e-6), ik = 1.0 / std::sqrt(sk + 1e-6);
+        for (int d = 0; d < hd; ++d) {
+          q[h * hd + d] = static_cast<float>(qc[h * hd + d] * iq);
+          k[h * hd + d] = static_cast<float>(qc[kw + h * hd + d] * ik);
+          v[h * hd + d] = qc[2 * kw + h * hd + d];
+        }
+      }
+      std::vector<float> fa(32), f(kw), ga(32), gv(kw), ld(kw);
+      MatVecBias(fa_w.data(), nullptr, sn.data() + t * H, 32, H, fa.data());
+      MatVecBias(fb_w.data(), nullptr, fa.data(), kw, 32, f.data());
+      for (int h = 0; h < nh; ++h) {
+        for (int d = 0; d < hd; ++d) {
+          ld[h * hd + d] = KdaLogDecay(f[h * hd + d], alog[h], dtb[h * hd + d], g.kda_gate_lower_bound);
+        }
+      }
+      MatVecBias(ga_w.data(), nullptr, sn.data() + t * H, 32, H, ga.data());
+      MatVecBias(gb_w.data(), nullptr, ga.data(), kw, 32, gv.data());
+      for (int h = 0; h < nh; ++h) {
+        KdaRecurrentStep(q.data() + h * hd, k.data() + h * hd, v.data() + h * hd, ld.data() + h * hd, beta[h], hd,
+                         1.0f / std::sqrt(float(hd)), st.kda_s.data() + h * hd * hd, attn_out.data() + t * kw + h * hd);
+      }
+      for (int h = 0; h < nh; ++h) {
+        float* row = attn_out.data() + t * kw + h * hd;
+        RmsNorm(row, on.data(), hd, g.rms_norm_eps, row);
+        for (int d = 0; d < hd; ++d) row[d] *= gv[h * hd + d] / (1.0f + std::exp(-gv[h * hd + d]));
+      }
+    }
+    const auto aout = HostExl3Linear(ck, ap + "o_proj", kw, H, false, false, attn_out.data(), T);
+    mhc_post(aout, hr, hpo);
+
+    mhc_pre(lp, "hc_ffn_", hp, hpo, hr, sin);
+    const auto pn = LoadTensorF32(ck, lp + "post_attention_layernorm.weight", static_cast<size_t>(H));
+    for (int t = 0; t < T; ++t) RmsNorm(sin.data() + t * H, pn.data(), H, g.rms_norm_eps, sn.data() + t * H);
+    const auto mg = HostExl3Linear(ck, lp + "mlp.gate_proj", H, g.intermediate_size, false, false, sn.data(), T);
+    const auto mu = HostExl3Linear(ck, lp + "mlp.up_proj", H, g.intermediate_size, false, false, sn.data(), T);
+    std::vector<float> mid(static_cast<size_t>(T * g.intermediate_size));
+    ClampedSwiGluVec(mg.data(), mu.data(), mid.size(), g.swiglu_limit, mid.data());
+    const auto md = HostExl3Linear(ck, lp + "mlp.down_proj", g.intermediate_size, H, false, false, mid.data(), T);
+    mhc_post(md, hr, hpo);
+  }
+
+  // Layer 1: MLA + DSA + MoE (K2.5 & K3.5).
+  {
+    const std::string lp = LayerPrefix(1);
+    std::vector<float> hp, hpo, hr, sin, sn(static_cast<size_t>(T * H));
+    mhc_pre(lp, "hc_attn_", hp, hpo, hr, sin);
+    const auto in_n = LoadTensorF32(ck, lp + "input_layernorm.weight", static_cast<size_t>(H));
+    for (int t = 0; t < T; ++t) RmsNorm(sin.data() + t * H, in_n.data(), H, g.rms_norm_eps, sn.data() + t * H);
+
+    const std::string ap = lp + "self_attn.";
+    const int R = g.kv_lora_rank, nh = g.num_attention_heads, Dk = g.qk_nope_head_dim, Dv = g.v_head_dim;
+    const int ih = g.index_n_heads, id = g.index_head_dim;
+    auto q_lo = HostExl3Linear(ck, ap + "q_a_proj", H, g.q_lora_rank, false, false, sn.data(), T);
+    const auto qan = LoadTensorF32(ck, ap + "q_a_layernorm.weight", static_cast<size_t>(g.q_lora_rank));
+    for (int t = 0; t < T; ++t) RmsNorm(q_lo.data() + t * g.q_lora_rank, qan.data(), g.q_lora_rank, g.rms_norm_eps, q_lo.data() + t * g.q_lora_rank);
+    const auto q = HostExl3Linear(ck, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), false, false, q_lo.data(), T);
+    auto ckv = HostExl3Linear(ck, ap + "kv_a_proj_with_mqa", H, R, false, false, sn.data(), T);
+    const auto kvan = LoadTensorF32(ck, ap + "kv_a_layernorm.weight", static_cast<size_t>(R));
+    for (int t = 0; t < T; ++t) {
+      RmsNorm(ckv.data() + t * R, kvan.data(), R, g.rms_norm_eps, ckv.data() + t * R);
+      QuantizeLatentKvFp8(ckv.data() + t * R, R, st.mla_fp8.data() + (st.pos + t) * R, &st.mla_sc[st.pos + t]);
+    }
+    const auto kvb = LoadTensorF32(ck, ap + "kv_b_proj.weight", static_cast<size_t>(nh * (Dk + Dv) * R));
+    std::vector<float> uk(static_cast<size_t>(nh * Dk * R)), uv(static_cast<size_t>(nh * Dv * R));
+    for (int h = 0; h < nh; ++h) {
+      std::memcpy(uk.data() + h * Dk * R, kvb.data() + h * (Dk + Dv) * R, size_t(Dk * R) * 4);
+      std::memcpy(uv.data() + h * Dv * R, kvb.data() + (h * (Dk + Dv) + Dk) * R, size_t(Dv * R) * 4);
+    }
+
+    auto q_idx = HostExl3Linear(ck, ap + "indexer.wq_b", g.q_lora_rank, ih * id, false, false, q_lo.data(), T);
+    const auto wp = LoadTensorF32(ck, ap + "indexer.weights_proj.weight", static_cast<size_t>(ih * H));
+    const auto wk = LoadTensorF32(ck, ap + "indexer.wk.weight", static_cast<size_t>(id * H));
+    const auto knw = LoadTensorF32(ck, ap + "indexer.k_norm.weight", static_cast<size_t>(id));
+    const auto knb = LoadTensorF32(ck, ap + "indexer.k_norm.bias", static_cast<size_t>(id));
+    const auto ape = LoadTensorF32(ck, ap + "indexer.index_kpool_compress_ape", static_cast<size_t>(g.index_kpool * id));
+    const auto cg = LoadTensorF32(ck, ap + "indexer.index_kpool_compress_gate", static_cast<size_t>(id * H));
+
+    for (int t = 0; t < T; ++t) {
+      float* kp = st.idx_k.data() + (st.pos + t) * id;
+      MatVecBias(wk.data(), nullptr, sn.data() + t * H, id, H, kp);
+      LayerNorm(kp, knw.data(), knb.data(), id, g.rms_norm_eps, kp);
+      ApplyInterleavedRope(kp, id, st.pos + t, g.indexer_rope_theta);
+      MatVecBias(cg.data(), nullptr, sn.data() + t * H, id, H, st.idx_g.data() + (st.pos + t) * id);
+      for (int h = 0; h < ih; ++h) {
+        ApplyInterleavedRope(q_idx.data() + (t * ih + h) * id, id, st.pos + t, g.indexer_rope_theta);
+      }
+    }
+
+    std::vector<float> mla_out(static_cast<size_t>(T * nh * Dv));
+    for (int t = 0; t < T; ++t) {
+      const int seq = st.pos + t + 1;
+      const int n_blocks = (seq + g.index_kpool - 1) / g.index_kpool;
+      std::vector<float> kpool(static_cast<size_t>(n_blocks * id));
+      for (int b = 0; b < n_blocks; ++b) {
+        const int b0 = b * g.index_kpool;
+        const int cnt = std::min(g.index_kpool, seq - b0);
+        DsaIndexerCompressBlock(st.idx_k.data() + b0 * id, st.idx_g.data() + b0 * id, ape.data(), cnt, id,
+                                kpool.data() + b * id);
+      }
+      std::vector<float> iw(ih);
+      MatVecBias(wp.data(), nullptr, sn.data() + t * H, ih, H, iw.data());
+      const auto sel = DsaIndexerSelectTopK(q_idx.data() + t * ih * id, iw.data(), kpool.data(), ih, id, seq - 1,
+                                            g.index_kpool, g.index_topk, g.index_kpool_always_select_tail);
+      std::vector<float> ckv_deq(static_cast<size_t>(seq * R));
+      for (int p = 0; p < seq; ++p) DequantizeLatentKvFp8(st.mla_fp8.data() + p * R, st.mla_sc[p], R, ckv_deq.data() + p * R);
+      MlaAbsorbedDecode(q.data() + t * nh * Dk, ckv_deq.data(), uk.data(), uv.data(), nh, Dk, Dv, R, sel,
+                        mla_out.data() + t * nh * Dv);
+    }
+    const auto aout = HostExl3Linear(ck, ap + "o_proj", nh * Dv, H, false, false, mla_out.data(), T);
+    mhc_post(aout, hr, hpo);
+
+    mhc_pre(lp, "hc_ffn_", hp, hpo, hr, sin);
+    const auto pn = LoadTensorF32(ck, lp + "post_attention_layernorm.weight", static_cast<size_t>(H));
+    for (int t = 0; t < T; ++t) RmsNorm(sin.data() + t * H, pn.data(), H, g.rms_norm_eps, sn.data() + t * H);
+
+    const std::string mp = lp + "mlp.";
+    const auto rw = LoadTensorF32(ck, mp + "gate.weight", static_cast<size_t>(g.n_routed_experts * H));
+    const auto cb = LoadTensorF32(ck, mp + "gate.e_score_correction_bias", static_cast<size_t>(g.n_routed_experts));
+    const auto sg = HostExl3Linear(ck, mp + "shared_experts.gate_proj", H, g.moe_intermediate_size, false, false, sn.data(), T);
+    const auto su = HostExl3Linear(ck, mp + "shared_experts.up_proj", H, g.moe_intermediate_size, false, false, sn.data(), T);
+    std::vector<float> smid(sg.size());
+    ClampedSwiGluVec(sg.data(), su.data(), smid.size(), g.swiglu_limit, smid.data());
+    const auto sout = HostExl3Linear(ck, mp + "shared_experts.down_proj", g.moe_intermediate_size, H, false, false, smid.data(), T);
+
+    std::vector<float> moe_out(static_cast<size_t>(T * H), 0.0f);
+    for (int t = 0; t < T; ++t) {
+      std::vector<float> rlog(g.n_routed_experts);
+      MatVecBias(rw.data(), nullptr, sn.data() + t * H, g.n_routed_experts, H, rlog.data());
+      const auto rr = RouteMoeSigmoidNoAuxTc(rlog.data(), cb.data(), g.n_routed_experts, g.num_experts_per_tok,
+                                             g.n_group, g.topk_group, g.norm_topk_prob, g.routed_scaling_factor);
+      for (int i = 0; i < H; ++i) moe_out[t * H + i] = sout[t * H + i];
+      for (size_t k = 0; k < rr.expert_ids.size(); ++k) {
+        const std::string ep = mp + "experts." + std::to_string(rr.expert_ids[k]) + ".";
+        const auto eg = HostExl3Linear(ck, ep + "gate_proj", H, g.moe_intermediate_size, true, false, sn.data() + t * H, 1);
+        const auto eu = HostExl3Linear(ck, ep + "up_proj", H, g.moe_intermediate_size, true, false, sn.data() + t * H, 1);
+        std::vector<float> emid(g.moe_intermediate_size);
+        ClampedSwiGluVec(eg.data(), eu.data(), emid.size(), g.swiglu_limit, emid.data());
+        const auto ed = HostExl3Linear(ck, ep + "down_proj", g.moe_intermediate_size, H, true, false, emid.data(), 1);
+        for (int i = 0; i < H; ++i) moe_out[t * H + i] += rr.expert_weights[k] * ed[i];
+      }
+    }
+    mhc_post(moe_out, hr, hpo);
+  }
+
+  std::vector<float> collapsed(static_cast<size_t>(T * H));
+  std::vector<float> cw(M, 1.0f / static_cast<float>(M));
+  for (int t = 0; t < T; ++t) MhcPreMix(streams.data() + t * M * H, cw.data(), M, H, collapsed.data() + t * H);
+  st.last_h.assign(collapsed.end() - H, collapsed.end());
+  st.pos += T;
+
+  const auto fn = LoadTensorF32(ck, "model.language_model.norm.weight", static_cast<size_t>(H));
+  std::vector<float> last_norm(H);
+  RmsNorm(st.last_h.data(), fn.data(), H, g.rms_norm_eps, last_norm.data());
+  return HostExl3Linear(ck, "lm_head", H, g.vocab_size, false, false, last_norm.data(), 1);
+}
+
+void CollectLine(const char* line, size_t len, void* ud) {
+  static_cast<std::vector<std::string>*>(ud)->emplace_back(line, len);
+}
+
+std::string Sha256Image(int h, int w, const std::vector<uint8_t>& rgb) {
+  uint8_t shape[8];
+  for (int i = 0; i < 4; ++i) {
+    shape[i] = uint8_t(uint32_t(h) >> (8 * i));
+    shape[4 + i] = uint8_t(uint32_t(w) >> (8 * i));
+  }
+  crucible::Sha256 hash;
+  hash.Update(shape, sizeof(shape));
+  hash.Update(rgb.data(), rgb.size());
+  return hash.HexDigest();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const fs::path tmp = fs::temp_directory_path() / ("crucible_glm5next_e2e_" + std::to_string(::getpid()));
+  fs::remove_all(tmp);
+  const fs::path ckpt_dir = tmp / "ckpt";
+  WriteSyntheticExl3Checkpoint(ckpt_dir);
+
+  const Glm5NextConfig cfg = LoadGlm5NextConfig(ckpt_dir.string());
+  st::Checkpoint ck(ckpt_dir.string());
+
+  // 1. Load real EXL3 mul1 GPU weights into 3 contiguous arenas.
+  const Glm5NextDeviceWeights dw = LoadGlm5NextGpuWeightsFromCheckpoint(ckpt_dir.string(), cfg);
+  CHECK(dw.format == PackFormat::kExl3Mul1);
+  CHECK(dw.AllocationCount() == 4);  // 2 MoE arenas (layer 1 + MTP layer 2) + arena1 + arena2
+  CHECK(dw.layers[1].moe.experts[0].gate.k == 25);  // K=2.5 half-integer!
+  CHECK(dw.layers[1].moe.experts[1].gate.k == 35);  // K=3.5 half-integer!
+  CHECK(dw.lm_head.k == 6);
+  CHECK(dw.vision.loaded && dw.vision.blocks[0].split_qkv);
+
+  Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/8, /*max_ctx=*/64, dw.max_kda_rank);
+  Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
+
+  // 2. Vision parity: 8x8 RGB image (grid 2x2 -> 1 merged vision token).
+  std::vector<uint8_t> rgb(8 * 8 * 3);
+  for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+  constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+  constexpr float kStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  std::vector<float> cthw(3 * 2 * 8 * 8);
+  for (int c = 0; c < 3; ++c) {
+    for (int t = 0; t < 2; ++t) {
+      for (int px = 0; px < 64; ++px) {
+        cthw[(c * 2 + t) * 64 + px] = (float(rgb[px * 3 + c]) / 255.0f - kMean[c]) / kStd[c];
+      }
+    }
+  }
+  const auto vis_cpu = HostVisionForward(ck, cfg, cthw, 2, 2);
+  const auto vis_gpu = Glm5NextEncodeVisionGpu(dw, cthw.data(), 2, 2, ws);
+  CHECK(vis_cpu.size() == vis_gpu.size() && vis_gpu.size() == 128);
+  float vis_err = 0.0f;
+  for (size_t i = 0; i < vis_cpu.size(); ++i) vis_err = std::max(vis_err, std::fabs(vis_cpu[i] - vis_gpu[i]));
+  CHECK(vis_err < 1.5e-2f);
+
+  // 3. Multimodal text prefill + decode parity (CPU ref vs GPU).
+  HostState cpu_st;
+  cpu_st.kda_conv.assign(3 * 3 * 128, 0.0f);
+  cpu_st.kda_s.assign(2 * 64 * 64, 0.0f);
+  cpu_st.mla_fp8.assign(64 * 128, 0);
+  cpu_st.mla_sc.assign(64, 0.0f);
+  cpu_st.idx_k.assign(64 * 64, 0.0f);
+  cpu_st.idx_g.assign(64 * 64, 0.0f);
+
+  const std::vector<int> prompt = {3, 7, 125, 11, 17};
+  const auto pf_cpu = HostTextForward(ck, cfg, prompt, &vis_cpu, cpu_st);
+  const auto pf_gpu = Glm5NextForwardTokensGpu(dw, prompt, &vis_gpu, gpu_st, ws, /*last_row_only=*/true);
+  float pf_err = 0.0f;
+  int top_cpu = 0, top_gpu = 0;
+  for (int i = 0; i < 128; ++i) {
+    pf_err = std::max(pf_err, std::fabs(pf_cpu[i] - pf_gpu[i]));
+    if (pf_cpu[i] > pf_cpu[top_cpu]) top_cpu = i;
+    if (pf_gpu[i] > pf_gpu[top_gpu]) top_gpu = i;
+  }
+  CHECK(pf_err < 2e-2f);
+  CHECK(top_cpu == top_gpu);
+
+  const auto dec_cpu = HostTextForward(ck, cfg, {top_cpu}, nullptr, cpu_st);
+  const auto dec_gpu = Glm5NextForwardTokensGpu(dw, {top_gpu}, nullptr, gpu_st, ws, /*last_row_only=*/true);
+  float dec_err = 0.0f;
+  int dec_top_cpu = 0, dec_top_gpu = 0;
+  for (int i = 0; i < 128; ++i) {
+    dec_err = std::max(dec_err, std::fabs(dec_cpu[i] - dec_gpu[i]));
+    if (dec_cpu[i] > dec_cpu[dec_top_cpu]) dec_top_cpu = i;
+    if (dec_gpu[i] > dec_gpu[dec_top_gpu]) dec_top_gpu = i;
+  }
+  CHECK(dec_err < 2e-2f);
+  CHECK(dec_top_cpu == dec_top_gpu);
+
+  // 4. MTP draft proposal + exact KDA rollback check.
+  const auto mtp_prop = Glm5NextProposeMtpDraftGpu(dw, gpu_st, dec_top_gpu, ws);
+  CHECK(mtp_prop.draft_token >= 0 && mtp_prop.draft_token < 128);
+  CHECK(std::isfinite(mtp_prop.logits[mtp_prop.draft_token]));
+
+  Glm5NextKdaRollbackBuffer rb(cfg);
+  rb.Capture(gpu_st);
+  const auto direct_step = Glm5NextForwardTokensGpu(dw, {dec_top_gpu}, nullptr, gpu_st, ws, true);
+  rb.Restore(gpu_st);
+  (void)Glm5NextForwardTokensGpu(dw, {dec_top_gpu, mtp_prop.draft_token}, nullptr, gpu_st, ws, false);
+  rb.Restore(gpu_st);
+  const auto replayed_step = Glm5NextForwardTokensGpu(dw, {dec_top_gpu}, nullptr, gpu_st, ws, true);
+  float rb_err = 0.0f;
+  for (size_t i = 0; i < direct_step.size(); ++i) rb_err = std::max(rb_err, std::fabs(direct_step[i] - replayed_step[i]));
+  CHECK(rb_err == 0.0f);
+
+  // 5. Optional live dlopen(libcrucible_glm5next.so) batch-v1 streaming check (when plugin .so path passed as argv[1]).
+  if (argc >= 2) {
+    const fs::path img_path = tmp / "sample_8x8.rgb";
+    {
+      std::ofstream f(img_path, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+    }
+    const std::string digest = Sha256Image(8, 8, rgb);
+
+    void* handle = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    CHECK(handle != nullptr);
+    if (handle) {
+      auto entry = reinterpret_cast<crucible_plugin_v1_fn>(::dlsym(handle, CRUCIBLE_PLUGIN_ENTRY_SYMBOL));
+      CHECK(entry != nullptr);
+      crucible_plugin_v1_t p{};
+      p.struct_size = sizeof(p);
+      CHECK(entry(&p) == CRUCIBLE_OK);
+
+      const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "8", "--vision", "1"};
+      const std::string ckpt_s = ckpt_dir.string();
+      crucible_serve_cfg_t scfg{};
+      scfg.struct_size = sizeof(scfg);
+      scfg.checkpoint = ckpt_s.c_str();
+      scfg.args = args;
+      scfg.n_args = 8;
+      std::vector<std::string> lines;
+      crucible_serve_t* srv = nullptr;
+      int32_t exit_code = -1;
+      CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
+      CHECK(srv != nullptr && !lines.empty() && lines[0].find("\"event\":\"ready\"") != std::string::npos);
+
+      const std::string open_cmd =
+          std::string(R"({"op":"open","request_id":1,"request":{"ids":[3,7,125,11,17],"max_tokens":4,"spec":1,"temperature":0.0,"images":[{"offset":2,"height":8,"width":8,"digest":")") +
+          digest + R"(","path":")" + img_path.string() + R"("}]}})";
+      CHECK(p.serve_command(srv, open_cmd.data(), open_cmd.size()) == CRUCIBLE_OK);
+      const std::string pf_cmd = R"({"op":"prefill","request_id":1})";
+      CHECK(p.serve_command(srv, pf_cmd.data(), pf_cmd.size()) == CRUCIBLE_OK);
+      const std::string vs_cmd = R"({"op":"verify_step","request_ids":[1]})";
+      CHECK(p.serve_command(srv, vs_cmd.data(), vs_cmd.size()) == CRUCIBLE_OK);
+      const std::string st_cmd = R"({"op":"step","request_ids":[1]})";
+      CHECK(p.serve_command(srv, st_cmd.data(), st_cmd.size()) == CRUCIBLE_OK);
+      const std::string shut = R"({"op":"shutdown"})";
+      CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
+
+      bool saw_opened = false, saw_pf_tok = false, saw_done = false;
+      const std::string expect_tok = "\"id\":" + std::to_string(top_gpu);
+      for (const auto& l : lines) {
+        if (l.find("\"event\":\"opened\"") != std::string::npos) saw_opened = true;
+        if (l.find("\"event\":\"token\"") != std::string::npos && l.find(expect_tok) != std::string::npos) saw_pf_tok = true;
+        if (l.find("\"event\":\"done\"") != std::string::npos) saw_done = true;
+      }
+      CHECK(saw_opened && saw_pf_tok && saw_done);
+
+      int32_t stop_code = -1;
+      CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK && stop_code == 0);
+      ::dlclose(handle);
+    }
+  }
+
+  fs::remove_all(tmp);
+  if (g_failures != 0) {
+    std::fprintf(stderr, "test_glm5next_e2e_synthetic: %d failures (vis=%.5f pf=%.5f dec=%.5f rb=%.5f)\n",
+                 g_failures, vis_err, pf_err, dec_err, rb_err);
+    return 1;
+  }
+  std::printf("test_glm5next_e2e_synthetic: PASS (vis_err=%.6f pf_err=%.6f dec_err=%.6f rb_err=%.6f)\n",
+              vis_err, pf_err, dec_err, rb_err);
+  return 0;
+}

@@ -408,6 +408,19 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     let pong = link.recv(5.0).expect("expected ping batch_end");
     assert_eq!(pong.get("op").and_then(|v| v.as_str()), Some("ping"));
 
+    // Phase 2A batch-v1 open + close round-trip through PluginServeLineLink.
+    link.send(r#"{"op":"open","request_id":1,"request":{"ids":[10,20,30],"max_tokens":8}}"#).unwrap();
+    let opened = link.recv(5.0).expect("expected opened event");
+    assert_eq!(opened.get("event").and_then(|v| v.as_str()), Some("opened"));
+    assert!(matches!(opened.get("request_id"), Some(Value::Int(1))));
+    assert!(matches!(opened.get("slot_context"), Some(Value::Int(262_144))));
+    let open_end = link.recv(5.0).expect("expected open batch_end");
+    assert_eq!(open_end.get("op").and_then(|v| v.as_str()), Some("open"));
+
+    link.send(r#"{"op":"close","request_id":1}"#).unwrap();
+    let close_end = link.recv(5.0).expect("expected close batch_end");
+    assert_eq!(close_end.get("op").and_then(|v| v.as_str()), Some("close"));
+
     link.send(r#"{"op":"shutdown"}"#).unwrap();
     let shut = link.recv(5.0).expect("expected shutdown batch_end");
     assert_eq!(shut.get("op").and_then(|v| v.as_str()), Some("shutdown"));

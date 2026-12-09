@@ -225,13 +225,45 @@ int main(int argc, char** argv) {
     CHECK(p.serve_command(srv, ping.data(), ping.size()) == CRUCIBLE_OK);
     CHECK(lines.size() == 2 && lines[1].find("\"op\":\"ping\"") != std::string::npos);
 
+    // Phase 2A batch-v1 open + close + recoverable image error validation on host plugin.
+    const std::string open_ok = R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":4}})";
+    CHECK(p.serve_command(srv, open_ok.data(), open_ok.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 4 && lines[2].find("\"event\":\"opened\"") != std::string::npos &&
+          lines[3].find("\"op\":\"open\"") != std::string::npos);
+
+    const std::string close_ok = R"({"op":"close","request_id":1})";
+    CHECK(p.serve_command(srv, close_ok.data(), close_ok.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 5 && lines[4].find("\"op\":\"close\"") != std::string::npos);
+
     const std::string shut = R"({"op":"shutdown"})";
     CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
-    CHECK(lines.size() == 3 && lines[2].find("\"op\":\"shutdown\"") != std::string::npos);
+    CHECK(lines.size() == 6 && lines[5].find("\"op\":\"shutdown\"") != std::string::npos);
 
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
     CHECK(stop_code == 0);
+  }
+
+  // Phase 2A regression: --vision 0 must refuse image open requests with a recoverable error.
+  {
+    const char* args[] = {"--ctx", "64", "--streams", "1", "--vision", "0"};
+    crucible_serve_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.checkpoint = tiny_s.c_str();
+    scfg.args = args;
+    scfg.n_args = 6;
+    std::vector<std::string> lines;
+    crucible_serve_t* srv = nullptr;
+    int32_t exit_code = -1;
+    CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
+    CHECK(srv != nullptr);
+    const std::string bad_img_open =
+        R"({"op":"open","request_id":7,"request":{"ids":[1,2],"max_tokens":2,"images":[{"offset":0,"height":8,"width":8,"digest":"0000000000000000000000000000000000000000000000000000000000000000","path":"/nonexistent.rgb"}]}})";
+    CHECK(p.serve_command(srv, bad_img_open.data(), bad_img_open.size()) == CRUCIBLE_OK);
+    CHECK(lines.size() == 3 && lines[1].find("\"event\":\"error\"") != std::string::npos &&
+          lines[1].find("\"recoverable\":true") != std::string::npos);
+    int32_t stop_code = -1;
+    CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK && stop_code == 0);
   }
 
   // Review R2-H1 regression: --vision takes an integer 0|1; reject "--vision 2" and bare "--vision".
