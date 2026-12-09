@@ -78,6 +78,12 @@ target_compile_definitions(qwen4_dflash2_test PRIVATE
 )
 target_compile_options(qwen4_dflash2_test PRIVATE -O2 -UNDEBUG)
 
+add_executable(qwen4_prefill_fast_test tests/qwen4_prefill_fast_test.cpp)
+target_link_libraries(qwen4_prefill_fast_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(qwen4_prefill_fast_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_options(qwen4_prefill_fast_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME qwen4_prefill_fast_test COMMAND qwen4_prefill_fast_test)
+
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)

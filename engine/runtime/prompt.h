@@ -52,12 +52,13 @@ std::vector<int> RunPrompt(Engine& eng, std::span<const int> ids, int chunk, boo
     const bool head = replay || (conversation && conversation->continue_tail && i == resume.length);
     int R = ConversationRows(i, ids.size(), head ? std::min(step, kMaxRows) : step, schedule_boundary);
     if constexpr (requires { eng.PrefillLaunchRows(); }) {
-      // Whole grid chunks merge into one bulk launch when no snapshot can fall between them and the launch ends
-      // before the MTP warm-up rows, so the row results and the warm-up pairs stay those of the grid schedule.
+      // Whole grid chunks merge into one bulk launch when no snapshot can fall between them and the launch stops
+      // at PrefillWarmupStop (on Qwen4, a <= step MTP window merges the final chunk and copies only warm_rows <= step).
       const int launch = eng.PrefillLaunchRows();
       if (prefill > 0 && !head && launch > step && !(conversation && conversation->save)) {
         const size_t limit = schedule_boundary > i && schedule_boundary < ids.size() ? schedule_boundary : ids.size();
-        R = PrefillLaunchRows(i, limit, step, launch, mtp_on ? mtp_start : SIZE_MAX);
+        const size_t stop = mtp_on ? PrefillWarmupStop(mtp_prefix, step, mtp_start) : SIZE_MAX;
+        R = PrefillLaunchRows(i, limit, step, launch, stop);
       }
     }
     const bool final = i + R == ids.size();

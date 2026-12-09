@@ -1019,7 +1019,10 @@ class BatchSession {
       if (bulk && !state.from_tail && decoders.empty() && EngineLaunchRows(engine_) > step &&
           (!cache_.capture || cache_.next_capture)) {
         size_t stop = cache_.capture ? cache_.next_capture(state.options, state.cursor) : SIZE_MAX;
-        if (state.spec) stop = std::min(stop, DraftWarmupStart(ids.size(), state.options.mtp_prefix));
+        if (state.spec) {
+          const size_t warm = DraftWarmupStart(ids.size(), state.options.mtp_prefix);
+          stop = std::min(stop, PrefillWarmupStop(state.options.mtp_prefix, step, warm));
+        }
         if (point && point > state.cursor) stop = std::min(stop, point);
         planned = PrefillLaunchRows(state.cursor, ids.size(), step, EngineLaunchRows(engine_), stop);
         // x4-tail: with join rows the prompt's last partial chunk joins the launch before it, and a launch may pass
@@ -1873,7 +1876,9 @@ class BatchSession {
     // The same branch as the merge in Prefill (decoders are none here: PreCutReady).
     if (state.from_tail || EngineLaunchRows(engine_) <= step || (cache_.capture && !cache_.next_capture))
       return state.cursor;
-    const size_t warm = state.spec ? DraftWarmupStart(request.ids.size(), request.mtp_prefix) : SIZE_MAX;
+    const size_t warm = state.spec
+        ? PrefillWarmupStop(request.mtp_prefix, step, DraftWarmupStart(request.ids.size(), request.mtp_prefix))
+        : SIZE_MAX;
     const auto stop = [&](size_t at) {
       return std::min({cache_.capture ? cache_.next_capture(request, at) : SIZE_MAX, warm, pre});
     };
@@ -2000,7 +2005,8 @@ class BatchSession {
     const ServeRequest& request = state.options;
     const size_t end = request.ids.size();
     const int launch = EngineLaunchRows(engine_);
-    const size_t warm = state.spec ? DraftWarmupStart(end, request.mtp_prefix) : SIZE_MAX;
+    const size_t raw_warm = state.spec ? DraftWarmupStart(end, request.mtp_prefix) : SIZE_MAX;
+    const size_t warm = state.spec ? PrefillWarmupStop(request.mtp_prefix, step, raw_warm) : SIZE_MAX;
     const auto next = [&](size_t at) { return cache_.capture ? cache_.next_capture(request, at) : SIZE_MAX; };
     // The stop of the plan without joins (above).
     const auto plain = [&](size_t at) { return std::min(next(at), warm); };
@@ -2016,7 +2022,7 @@ class BatchSession {
              cache_.cut_ready(request);
     // The warm-up start stops a launch unless one grid chunk holds the window: then the MTP warms per grid chunk of
     // the launch (BatchSpecHooks::chunk), the calls of the plan without joins.
-    in.warm = request.mtp_prefix > 0 && request.mtp_prefix <= step ? SIZE_MAX : warm;
+    in.warm = request.mtp_prefix > 0 && request.mtp_prefix <= step ? SIZE_MAX : raw_warm;
     const auto plan = PrefillJoinPlan(in);
     JoinedLaunch out;
     out.rows = plan.rows;

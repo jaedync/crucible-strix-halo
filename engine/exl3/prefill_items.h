@@ -63,4 +63,20 @@ inline std::vector<PrefillHalfItem> PrefillHalfItemsOf(const int* M, const int* 
         for (int m = g0; m < std::min(g0 + 128 * G, M[j]); m += 128) v.push_back({j, m, b});
   return v;
 }
+
+// Half-path row floor and supported EXL3 widths (prefill_half.h / PrefillLinear::BuildHalf).
+// Qwen4 dense matrices are 36% smaller than Flash-Next (hidden 2048 vs 2560), so decode-once FP16 GEMM wins
+// from 1,024 rows and also covers K7/K8 dense projections (5.05 / h6_ng8 packs). Flash-Next stays unchanged.
+#ifdef QWEN4_MODEL_TARGET
+constexpr int kPrefillHalfMinRows = 1024;
+constexpr bool PrefillHalfWidthSupported(int K) { return K >= 3 && K <= 8; }
+constexpr int PrefillMoeRowTiles(int R) { return R >= 1024 ? 6 : (R >= 512 ? 4 : 2); }
+#else
+constexpr int kPrefillHalfMinRows = 2048;
+constexpr bool PrefillHalfWidthSupported(int K) { return K >= 3 && K <= 6; }
+constexpr int PrefillMoeRowTiles(int R) { return R >= 1024 ? 6 : 2; }
+#endif
+constexpr bool PrefillHalfGroupAllowed(bool has_dst, bool fused, int wide) {
+  return has_dst && fused && (wide == 0 || PrefillHalfWidthSupported(wide));
+}
 }  // namespace crucible

@@ -39,6 +39,20 @@ constexpr int kDefaultPrefillLaunchGrid = 4096;
 // with a ready decoder, as it is for a request that resumes from a cached 4,096 k point.
 constexpr int kPrefillJoinSmallRows = 8;
 
+// MTP warm-up stop for bulk launch merging: on Qwen4, when the warm-up window fits inside one grid chunk
+// (0 < mtp_prefix <= step), CopyPrefillStacks / PromptStacks() holds all warm-up rows (<= step)
+// even when a launch merges the final partial chunk past DraftWarmupStart (e.g. 5,079 = 4,096 + 983).
+// Full-prompt warm-up (mtp_prefix == 0), windows larger than step, and Flash-Next keep warm_start.
+constexpr size_t PrefillWarmupStop(int mtp_prefix, int step, size_t warm_start) {
+#ifdef QWEN4_MODEL_TARGET
+  return step > 0 && mtp_prefix > 0 && mtp_prefix <= step ? SIZE_MAX : warm_start;
+#else
+  (void)mtp_prefix;
+  (void)step;
+  return warm_start;
+#endif
+}
+
 // Rows of the bulk launch at prompt position `at` (prompt end `end`). The grid
 // schedule takes min(step, end - at) rows a chunk. A launch merges whole grid
 // chunks while it stays within `launch` rows and its end stays at or before

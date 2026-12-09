@@ -576,7 +576,7 @@ struct PrefillTiles {
   // probably the experts with the most rows, which need several RM2 or RM4 row tiles, cause not measured).
   static constexpr int kPrefillMoeRm6Rows = 1024;
   PrefillGemmShape Moe(int R) const {
-    return fixed ? moe : PrefillGemmShape{R >= kPrefillMoeRm6Rows ? 6 : 2, true};
+    return fixed ? moe : PrefillGemmShape{PrefillMoeRowTiles(R), true};
   }
   // With the fused output transform, RM16 items run about 2x slower than RM8
   // in the engine at 4K (8-wave blocks; cause not found yet), so dense groups
@@ -705,15 +705,16 @@ struct PrefillLinear {
     count=gi.size(); nout=out.size();
     BuildHalf(gj, front_s, wcopy_dst, wcopy_cap);
   }
-  // The half path takes fused K3..6 groups of at least kHalfMinRows rows whose decode copy fits.
+  // The half path takes fused groups of supported widths (K3..8 on Qwen4, K3..6 on Flash-Next)
+  // with at least kHalfMinRows rows whose decode copy fits.
   void BuildHalf(const std::vector<Exl3GemmJob>& gj, const std::vector<int>& front_s, __half* dst, size_t cap) {
     half = false;
-    if (!dst || !fused || wide) return;
+    if (!PrefillHalfGroupAllowed(dst != nullptr, fused, wide)) return;
     size_t need = 0;
     std::vector<HalfGemmJob> hj;
     for (size_t j = 0; j < gj.size(); ++j) {
       const Exl3GemmJob& e = gj[j];
-      if (e.M < kHalfMinRows || (e.I / 16) % kHalfKC) return;
+      if (!PrefillHalfWidthSupported(e.K) || e.M < kHalfMinRows || (e.I / 16) % kHalfKC) return;
       hj.push_back({e.x, dst + need, e.I, e.O, e.M, e.Xrows});
       need += (size_t)e.I * e.O;
     }
