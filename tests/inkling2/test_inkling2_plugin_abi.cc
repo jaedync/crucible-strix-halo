@@ -4,6 +4,7 @@
 #include "../../engine/ffi/crucible_plugin_v1.h"
 #include "../../engine/ffi/inkling2_backend.h"
 #include "../../engine/model/inkling2/geometry.h"
+#include "../../engine/model/inkling2/mtp_geometry.h"
 #include "../../engine/model/inkling2/tensors.h"
 #include "../../engine/runtime/sampling.h"
 #include "../../engine/runtime/sampling_penalty.h"
@@ -183,6 +184,103 @@ static void WriteSyntheticTinyCheckpoint(const fs::path& dir) {
   }
   std::ofstream idx(dir / "model.safetensors.index.json", std::ios::binary);
   idx << wmap;
+}
+
+static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false) {
+  const auto& mg = kInkling2TinyMtp;
+  {
+    std::ofstream cfg(dir / "config.json");
+    cfg << R"({
+      "model_type": "inkling2_loop",
+      "text_config": {
+        "model_type": "inkling2_loop",
+        "hidden_size": 32,
+        "num_hidden_layers": 8,
+        "model_max_length": 64,
+        "vocab_size": 48,
+        "unpadded_vocab_size": 40
+      },
+      "mtp_config": {
+        "hidden_size": )"
+        << (corrupt_config ? 64 : mg.hidden) << R"(,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "intermediate_size": 64,
+        "block_size": 4,
+        "target_layer_ids": [2, 6, 10, 16],
+        "local_layer_ids": [0, 2],
+        "sliding_window_size": 6,
+        "markov_rank": 16,
+        "markov_head_type": "rnn_hidden",
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 64
+      }
+    })";
+  }
+
+  std::map<std::string, TensorBlob> t;
+  const int d = mg.hidden;
+  const int qd = mg.q_heads * mg.head_dim;
+  const int kvd = mg.kv_heads * mg.head_dim;
+  const int inter = mg.intermediate;
+  const int r = mg.markov_rank;
+
+  t["fuse_weight"] = MakeBf16Blob({mg.layers + 1, mg.num_taps}, 711, 0.2f);
+  t["mask_embed"] = MakeBf16Blob({d}, 712, 0.1f);
+  t["norm.weight"] = MakeConstBf16({d}, 1.0f);
+  for (int l = 0; l < mg.layers; ++l) {
+    const std::string lp = "layers." + std::to_string(l) + ".";
+    const uint32_t seed = uint32_t(800 + l * 31);
+    t[lp + "input_layernorm.weight"] = MakeConstBf16({d}, 1.0f);
+    t[lp + "dflare_norm.weight"] = MakeConstBf16({d}, 1.0f);
+    t[lp + "post_attention_layernorm.weight"] = MakeConstBf16({d}, 1.0f);
+    t[lp + "self_attn.q_norm.weight"] = MakeConstBf16({mg.head_dim}, 1.0f);
+    t[lp + "self_attn.k_norm.weight"] = MakeConstBf16({mg.head_dim}, 1.0f);
+    t[lp + "self_attn.k_norm_ctx.weight"] = MakeConstBf16({mg.head_dim}, 1.0f);
+    t[lp + "self_attn.q_proj.weight"] = MakeBf16Blob({qd, d}, seed + 1);
+    t[lp + "self_attn.k_proj.weight"] = MakeBf16Blob({kvd, d}, seed + 2);
+    t[lp + "self_attn.v_proj.weight"] = MakeBf16Blob({kvd, d}, seed + 3);
+    t[lp + "self_attn.o_proj.weight"] = MakeBf16Blob({d, qd}, seed + 4);
+    t[lp + "self_attn.k_proj_ctx.weight"] = MakeBf16Blob({kvd, d}, seed + 5);
+    t[lp + "self_attn.v_proj_ctx.weight"] = MakeBf16Blob({kvd, d}, seed + 6);
+    t[lp + "mlp.gate_proj.weight"] = MakeBf16Blob({inter, d}, seed + 7);
+    t[lp + "mlp.up_proj.weight"] = MakeBf16Blob({inter, d}, seed + 8);
+    t[lp + "mlp.down_proj.weight"] = MakeBf16Blob({d, inter}, seed + 9);
+  }
+  t["markov_head.dflare_norm.weight"] = MakeConstBf16({d}, 1.0f);
+  t["markov_head.markov_w1.weight"] = MakeBf16Blob({mg.vocab, r}, 901, 0.1f);
+  t["markov_head.rnn_proj.weight"] = MakeBf16Blob({mg.RnnProjOutDim(), mg.RnnProjInDim()}, 902, 0.05f);
+  t["markov_head.rnn_proj.bias"] = MakeBf16Blob({mg.RnnProjOutDim()}, 903, 0.02f);
+  t["markov_head.hidden_out.weight"] = MakeBf16Blob({d, r}, 904, 0.05f);
+  t["markov_head.hidden_out.bias"] = MakeBf16Blob({d}, 905, 0.02f);
+
+  std::string hdr = "{";
+  size_t offset = 0;
+  bool first = true;
+  for (const auto& [name, blob] : t) {
+    if (!first) hdr += ",";
+    first = false;
+    const size_t end = offset + blob.bytes.size();
+    hdr += "\"" + name + "\":{\"dtype\":\"" + blob.dtype + "\",\"shape\":[";
+    for (size_t i = 0; i < blob.shape.size(); ++i) {
+      if (i) hdr += ",";
+      hdr += std::to_string(blob.shape[i]);
+    }
+    hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(end) + "]}";
+    offset = end;
+  }
+  hdr += "}";
+
+  std::ofstream sf(dir / "mtp.safetensors", std::ios::binary);
+  const uint64_t hdr_len = uint64_t(hdr.size());
+  sf.write(reinterpret_cast<const char*>(&hdr_len), 8);
+  sf.write(hdr.data(), std::streamsize(hdr.size()));
+  for (const auto& [_, blob] : t) {
+    sf.write(reinterpret_cast<const char*>(blob.bytes.data()), std::streamsize(blob.bytes.size()));
+  }
 }
 
 static void CollectLine(const char* line, size_t len, void* ud) {
@@ -620,6 +718,198 @@ int main(int argc, char** argv) {
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
     CHECK(stop_code == 0);
+  }
+
+  // Phase 4A: end-to-end speculative batch-v1 serve with DSpark MTP sidecar (mtp.safetensors + mtp_config)
+  // proves 100% bit-exact token parity between spec=0 and spec=3 for both greedy and seeded sampled generation,
+  // and emits draft_proposed/draft_accepted/spec_steps on done.
+  {
+    const fs::path mtp_dir = tmp / "inkling2_tiny_mtp";
+    WriteSyntheticTinyCheckpoint(mtp_dir);
+    WriteSyntheticTinyMtpSidecar(mtp_dir, /*corrupt_config=*/false);
+    const std::string mtp_s = mtp_dir.string();
+
+    const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "16"};
+    crucible_serve_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.checkpoint = mtp_s.c_str();
+    scfg.args = args;
+    scfg.n_args = 6;
+    std::vector<std::string> lines;
+    crucible_serve_t* srv = nullptr;
+    int32_t exit_code = -1;
+    CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
+    CHECK(srv != nullptr);
+
+    auto run_serve_req = [&](int req_id, int spec, double temp, uint64_t seed, double rep_pen,
+                             std::string* done_line_out) -> std::vector<int> {
+      std::vector<int> toks;
+      const std::string open_cmd =
+          std::string(R"({"op":"open","request_id":)") + std::to_string(req_id) +
+          R"(,"request":{"ids":[3,5,7,9],"max_tokens":10,"spec":)" + std::to_string(spec) +
+          R"(,"stop_ids":[],"temperature":)" + std::to_string(temp) +
+          R"(,"top_k":10,"top_p":0.9,"min_p":0.02,"seed":)" + std::to_string(seed) +
+          R"(,"repetition_penalty":)" + std::to_string(rep_pen) + R"(}})";
+      CHECK(p.serve_command(srv, open_cmd.data(), open_cmd.size()) == CRUCIBLE_OK);
+
+      size_t cursor = lines.size();
+      const std::string pref_cmd = std::string(R"({"op":"prefill","request_id":)") + std::to_string(req_id) + "}";
+      CHECK(p.serve_command(srv, pref_cmd.data(), pref_cmd.size()) == CRUCIBLE_OK);
+      bool finished = false;
+      auto harvest = [&]() {
+        for (; cursor < lines.size(); ++cursor) {
+          const std::string& ln = lines[cursor];
+          if (ln.find("\"event\":\"token\"") != std::string::npos) {
+            const size_t pos = ln.find("\"id\":");
+            if (pos != std::string::npos) toks.push_back(std::stoi(ln.substr(pos + 5)));
+          } else if (ln.find("\"event\":\"done\"") != std::string::npos) {
+            finished = true;
+            if (done_line_out) *done_line_out = ln;
+          }
+        }
+      };
+      harvest();
+      int guard = 0;
+      while (!finished && ++guard < 32) {
+        const std::string step_cmd =
+            spec > 0 ? (std::string(R"({"op":"verify_step","request_ids":[)") + std::to_string(req_id) + "]}")
+                     : (std::string(R"({"op":"step","request_ids":[)") + std::to_string(req_id) + "]}");
+        CHECK(p.serve_command(srv, step_cmd.data(), step_cmd.size()) == CRUCIBLE_OK);
+        harvest();
+      }
+      CHECK(finished);
+      return toks;
+    };
+
+    std::string done_g0, done_g3, done_s0, done_s3;
+    const std::vector<int> g0 = run_serve_req(101, 0, 0.0, 42, 1.0, &done_g0);
+    const std::vector<int> g3 = run_serve_req(102, 3, 0.0, 42, 1.0, &done_g3);
+    CHECK(g0.size() == 10 && g0 == g3);
+    CHECK(done_g3.find("\"draft_proposed\":") != std::string::npos);
+    CHECK(done_g3.find("\"draft_accepted\":") != std::string::npos);
+    CHECK(done_g3.find("\"spec_steps\":") != std::string::npos);
+
+    const std::vector<int> s0 = run_serve_req(103, 0, 1.1, 777, 1.25, &done_s0);
+    const std::vector<int> s3 = run_serve_req(104, 3, 1.1, 777, 1.25, &done_s3);
+    CHECK(s0.size() == 10 && s0 == s3);
+    CHECK(done_s3.find("\"draft_proposed\":") != std::string::npos);
+
+    // Phase 4A R1-H1 regression: out-of-range OpenRequest::spec (-1 or > kInkling2MaxSpecDrafts) must fail closed
+    // as a recoverable error on Open without poisoning active co-tenant streams!
+    {
+      const std::string open_good =
+          R"({"op":"open","request_id":201,"request":{"ids":[3,5,7],"max_tokens":2,"spec":0}})";
+      CHECK(p.serve_command(srv, open_good.data(), open_good.size()) == CRUCIBLE_OK);
+      const std::string pref_201 = R"({"op":"prefill","request_id":201})";
+      CHECK(p.serve_command(srv, pref_201.data(), pref_201.size()) == CRUCIBLE_OK);
+
+      for (int bad_spec : {-1, crucible::inkling2::kInkling2MaxSpecDrafts + 1}) {
+        const size_t before_bad = lines.size();
+        const std::string open_bad =
+            std::string(R"({"op":"open","request_id":202,"request":{"ids":[3,5],"max_tokens":3,"spec":)") +
+            std::to_string(bad_spec) + "}}";
+        CHECK(p.serve_command(srv, open_bad.data(), open_bad.size()) == CRUCIBLE_OK);
+        CHECK(lines.size() == before_bad + 2);
+        if (lines.size() >= before_bad + 2) {
+          CHECK(lines[before_bad].find("\"event\":\"error\"") != std::string::npos);
+          CHECK(lines[before_bad].find("\"recoverable\":true") != std::string::npos);
+        }
+      }
+      // Co-tenant stream 201 must still complete cleanly (session NOT poisoned!).
+      const size_t before_finish = lines.size();
+      const std::string step_201 = R"({"op":"step","request_ids":[201]})";
+      CHECK(p.serve_command(srv, step_201.data(), step_201.size()) == CRUCIBLE_OK);
+      bool saw_done_201 = false;
+      for (size_t i = before_finish; i < lines.size(); ++i) {
+        if (lines[i].find("\"event\":\"done\"") != std::string::npos &&
+            lines[i].find("\"request_id\":201") != std::string::npos) {
+          saw_done_201 = true;
+        }
+      }
+      CHECK(saw_done_201);
+    }
+
+    int32_t stop_code = -1;
+    CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);
+    CHECK(stop_code == 0);
+
+    // Phase 4A R1-H1 + R1-H2 direct C++ session/engine regressions (co-tenant survival + CopyLogits INT_MAX overflow).
+    {
+      crucible::ffi::LoadConfig lc;
+      lc.checkpoint = mtp_s;
+      lc.context = 64;
+      crucible::ffi::inkling2::Inkling2HostEngine eng(lc);
+      crucible::ffi::SessionConfig sc;
+      sc.slots = 2;
+      auto sess = eng.CreateSession(sc);
+
+      crucible::ffi::OpenRequest r_ok;
+      r_ok.ids = {3, 5, 7};
+      r_ok.max_tokens = 2;
+      r_ok.spec = 0;
+      (void)sess->Open(1, r_ok);
+      (void)sess->Prefill(1, {}, 0, {});
+
+      for (int bad_spec : {-1, crucible::inkling2::kInkling2MaxSpecDrafts + 1}) {
+        crucible::ffi::OpenRequest r_bad = r_ok;
+        r_bad.spec = bad_spec;
+        bool saw_invalid = false;
+        try {
+          (void)sess->Open(2, r_bad);
+        } catch (const crucible::ffi::Failure& f) {
+          saw_invalid = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+        }
+        CHECK(saw_invalid);
+      }
+      CHECK(!sess->Poisoned());
+      auto ev_ok = sess->Step({1});
+      CHECK(ev_ok.size() == 2 && ev_ok[1].kind == CRUCIBLE_EVENT_DONE);
+
+      // R1-H2: CopyLogits(INT_MAX, 1, ...) must fail closed without signed overflow UB.
+      float dummy = 0.0f;
+      bool saw_oob = false;
+      try {
+        eng.CopyLogits(std::numeric_limits<int>::max(), 1, &dummy);
+      } catch (const crucible::ffi::Failure& f) {
+        saw_oob = (f.Status() == CRUCIBLE_E_INVALID_ARGUMENT);
+      }
+      CHECK(saw_oob);
+    }
+
+    // Phase 4A R1-M3 regression: FormatBatchEventJson must never truncate large 64-bit done + draft JSON lines.
+    {
+      crucible::ffi::Event big_done;
+      big_done.kind = CRUCIBLE_EVENT_DONE;
+      big_done.request_id = std::numeric_limits<uint64_t>::max();
+      big_done.slot_generation = std::numeric_limits<uint64_t>::max();
+      big_done.prompt_tokens = std::numeric_limits<uint64_t>::max();
+      big_done.completion_tokens = std::numeric_limits<uint64_t>::max();
+      big_done.cached_tokens = std::numeric_limits<uint64_t>::max() - 100u;
+      big_done.slot_context = 1048576;
+      big_done.prefill_seconds = 123456789.123456789;
+      big_done.decode_seconds = 987654321.987654321;
+      big_done.has_draft = true;
+      big_done.draft_proposed = std::numeric_limits<int64_t>::max();
+      big_done.draft_accepted = std::numeric_limits<int64_t>::max() - 1;
+      big_done.draft_steps = std::numeric_limits<int64_t>::max();
+      const std::string json = crucible::ffi::inkling2::FormatBatchEventJson(big_done, 0);
+      CHECK(json.size() > 512);
+      CHECK(!json.empty() && json.back() == '}');
+      CHECK(json.find("\"spec_steps\":9223372036854775807}") != std::string::npos);
+    }
+
+    // Corrupt/incompatible mtp_config alongside mtp.safetensors fails closed with CRUCIBLE_E_CONFIG.
+    const fs::path bad_mtp_dir = tmp / "inkling2_tiny_bad_mtp";
+    WriteSyntheticTinyCheckpoint(bad_mtp_dir);
+    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, /*corrupt_config=*/true);
+    const std::string bad_mtp_s = bad_mtp_dir.string();
+    crucible_load_cfg_t bad_cfg{};
+    bad_cfg.struct_size = sizeof(bad_cfg);
+    bad_cfg.checkpoint = bad_mtp_s.c_str();
+    bad_cfg.context = 32;
+    crucible_engine_t* bad_eng = nullptr;
+    CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
+    CHECK(bad_eng == nullptr);
   }
 
   fs::remove_all(tmp);

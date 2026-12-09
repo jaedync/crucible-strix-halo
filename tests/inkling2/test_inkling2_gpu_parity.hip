@@ -565,11 +565,57 @@ static void TestEdgeGeometriesGpuParity() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Phase 4A prefill ForwardLogitsMode::kSkipLogits + kLastRowOnly parity
+// ---------------------------------------------------------------------------
+static void TestPrefillSkipLogitsAndLastRowOnlyParity() {
+  const auto& g = kInkling2Tiny;
+  const Inkling2Weights hw = MakeSyntheticWeights(g, 20261208u);
+  const Inkling2DeviceWeights dw = UploadInkling2DenseWeights(hw);
+  const std::vector<int> toks = {3, 7, 11, 2, 15, 5, 9, 13, 4, 8, 12, 6};
+
+  Inkling2DeviceState st_all(g, 32);
+  Inkling2DeviceWorkspace ws(g, int(toks.size()));
+  const std::vector<float> all_logits =
+      ForwardTokensGpu(dw, toks, st_all, ws, /*bf16_act_rounding=*/false, nullptr, nullptr, ForwardLogitsMode::kAllRows);
+  assert(all_logits.size() == toks.size() * size_t(g.unpadded_vocab));
+  const std::vector<float> ref_last(all_logits.end() - std::ptrdiff_t(g.unpadded_vocab), all_logits.end());
+
+  // Multi-chunk prefill with compact ws_prefill (max_logit_rows = 1, R1-M2):
+  // chunk 0 uses kSkipLogits (returns empty, skips unembed/D2H),
+  // chunk 1 uses kLastRowOnly (returns only [1, unpadded_vocab]).
+  Inkling2DeviceState st_opt(g, 32);
+  Inkling2DeviceWorkspace ws_compact(g, int(toks.size()), /*max_logit_r=*/1);
+  assert(ws_compact.max_logit_rows == 1);
+  const std::vector<int> c0(toks.begin(), toks.begin() + 7);
+  const std::vector<int> c1(toks.begin() + 7, toks.end());
+  bool saw_k_all_reject = false;
+  try {
+    (void)ForwardTokensGpu(dw, c0, st_opt, ws_compact, false, nullptr, nullptr, ForwardLogitsMode::kAllRows);
+  } catch (const std::out_of_range&) {
+    saw_k_all_reject = true;
+  }
+  assert(saw_k_all_reject);
+  const std::vector<float> r0 =
+      ForwardTokensGpu(dw, c0, st_opt, ws_compact, false, nullptr, nullptr, ForwardLogitsMode::kSkipLogits);
+  assert(r0.empty());
+  assert(st_opt.pos == 7);
+  const std::vector<float> r1 =
+      ForwardTokensGpu(dw, c1, st_opt, ws_compact, false, nullptr, nullptr, ForwardLogitsMode::kLastRowOnly);
+  assert(r1.size() == size_t(g.unpadded_vocab));
+  assert(st_opt.pos == int(toks.size()));
+
+  const float diff = MaxAbsDiff(r1, ref_last);
+  std::printf("PASS: TestPrefillSkipLogitsAndLastRowOnlyParity max_abs=%.3e\n", diff);
+  assert(diff <= 1e-5f);
+}
+
 int main() {
   TestQuantEmbeddingParity();
   TestExl3Mul1Reuse();
   TestInkling2TinyGpuParity();
   TestEdgeGeometriesGpuParity();
+  TestPrefillSkipLogitsAndLastRowOnlyParity();
   std::printf("ALL INKLING2 GPU PARITY TESTS PASSED\n");
   return 0;
 }

@@ -2,6 +2,7 @@
 // Standard library headers only: may be included by any module rank.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>

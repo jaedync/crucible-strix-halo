@@ -16,6 +16,12 @@
 
 namespace crucible::inkling2 {
 
+enum class ForwardLogitsMode {
+  kAllRows,      // Compute and copy [tokens.size(), unpadded_vocab] logits.
+  kLastRowOnly,  // Compute and copy only the final token row [1, unpadded_vocab].
+  kSkipLogits,   // Skip final head, unembed, softcap, and D2H logits transfer (return empty).
+};
+
 struct DeviceKvSlot {
   bool is_sliding = false;
   int capacity = 0;
@@ -141,6 +147,7 @@ struct InklingAttnPrepParams {
 struct Inkling2DeviceWorkspace {
   Inkling2Geometry geom;
   int max_tokens = 0;
+  int max_logit_rows = 0;
   size_t max_vocab_pad = 0;
   size_t max_io = 0;
   int exl3_r = 0;
@@ -179,7 +186,7 @@ struct Inkling2DeviceWorkspace {
   float* expert_gu = nullptr;   // [R, top_k, 2 * moe_inter]
   float* expert_act = nullptr;  // [R, top_k, moe_inter]
   float* expert_out = nullptr;  // [R, top_k, D]
-  float* logits = nullptr;      // [R, max_vocab_pad]
+  float* logits = nullptr;      // [max_logit_rows, max_vocab_pad]
 
   // EXL3 mul1 scratch buffers for reusing engine/exl3/exl3.h directly.
   __half* exl3_xh = nullptr;
@@ -192,13 +199,15 @@ struct Inkling2DeviceWorkspace {
   InklingAttnPrepParams* attn_prep_params = nullptr;  // [LogicalApps()] per-app slots
   std::vector<InklingAttnPrepParams> h_prep_slots;    // host backing alive for full ForwardTokensGpu stream
 
-  Inkling2DeviceWorkspace(const Inkling2Geometry& g, int max_r) : geom(g), max_tokens(max_r) {
+  Inkling2DeviceWorkspace(const Inkling2Geometry& g, int max_r, int max_logit_r = 0)
+      : geom(g), max_tokens(max_r) {
     const Inkling2WorkspacePlan plan = PlanInkling2WorkspaceBytes(
         g, max_r, sizeof(crucible::LinJob), sizeof(crucible::GemvItem), sizeof(crucible::XfItem),
-        sizeof(InklingAttnPrepParams));
+        sizeof(InklingAttnPrepParams), max_logit_r);
     max_vocab_pad = plan.max_vocab_pad;
     max_io = plan.max_io;
     exl3_r = int(plan.exl3_r);
+    max_logit_rows = int(plan.max_logit_rows);
     pool_bytes = plan.pool_bytes;
     pool_arena = DeviceArena(pool_bytes);
     h_prep_slots.resize(size_t(g.LogicalApps()));
@@ -249,7 +258,7 @@ struct Inkling2DeviceWorkspace {
     expert_gu = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float))));
     expert_act = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float))));
     expert_out = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), d, sizeof(float))));
-    logits = reinterpret_cast<float*>(alloc(CheckedMul3(r, max_vocab_pad, sizeof(float))));
+    logits = reinterpret_cast<float*>(alloc(CheckedMul3(size_t(max_logit_rows), max_vocab_pad, sizeof(float))));
 
     exl3_xh = reinterpret_cast<__half*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(__half))));
     exl3_partial = reinterpret_cast<float*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(float))));

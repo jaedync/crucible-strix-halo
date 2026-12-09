@@ -21,10 +21,12 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `mtp_geometry.h`: DSpark MTP drafter geometry (`kInkling2MiniMtp`, `kInkling2TinyMtp`), 1M KV sizing, and `config.json` `mtp_config` parser.
 - `mtp_pack.h`: fail-closed 54-tensor DSpark MTP validator (`kDenseBf16`, `kExl3Mul1`) and host FP32 loader.
 - `mtp_cpu_forward.h`: exact host FP32 DSpark MTP oracle (`WarmMtpContext`, `ProposeMtpBlock` with bidirectional GQA + Markov RNN head).
-- `gpu_mtp_kernels.h`: fused `gfx1151` wave32 DSpark MTP kernels, single-arena device weight uploader, KV state, workspace, and `WarmMtpContextGpu`/`ProposeMtpBlockGpu` orchestrators.
+- `gpu_mtp_state.h`: pure host+HIP-runtime DSpark MTP device weights, KV state, workspace, dense uploader, and speculative rollback buffer (zero `__global__` kernels).
+- `gpu_mtp_kernels.h`: fused `gfx1151` wave32 DSpark MTP kernels and `WarmMtpContextGpu`/`ProposeMtpBlockGpu` orchestrators.
+- `spec_verify.h`: pure-host DSpark MTP tap collector, bit-exact KV/ShortConv rollback journal, and exact keyed-match speculative verify (`VerifyDraftRows`, `SpeculativeStepCpu`).
 
 ## Invariants
 
-- Host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`, `mtp_geometry.h`, `mtp_pack.h`, `mtp_cpu_forward.h`) stay pure host C++20 with zero HIP dependency.
+- Host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`, `mtp_geometry.h`, `mtp_pack.h`, `mtp_cpu_forward.h`, `spec_verify.h`) stay pure host C++20 with zero HIP dependency.
 - Includes stay within `model/inkling2/` and lower ranks (`gfx1151/`, `exl3/`).
 - No cross-family includes into `model/flashnext/`, and zero changes to `engine/engine.hip` or FlashNext/Qwen4 kernel binaries.

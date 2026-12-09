@@ -29,7 +29,11 @@
 #include "../model/inkling2/cpu_forward.h"
 #include "../model/inkling2/family.h"
 #include "../model/inkling2/geometry.h"
+#include "../model/inkling2/mtp_cpu_forward.h"
+#include "../model/inkling2/mtp_geometry.h"
+#include "../model/inkling2/mtp_pack.h"
 #include "../model/inkling2/pack_reader.h"
+#include "../model/inkling2/spec_verify.h"
 #include "../model/inkling2/state.h"
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
@@ -227,6 +231,9 @@ inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_cont
   if (req.max_tokens < 0) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: max_tokens must be nonnegative");
   }
+  if (req.spec < 0 || req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 session: spec depth out of range");
+  }
   const uint64_t prompt_len = uint64_t(req.ids.size());
   const uint64_t need = req.max_tokens > 0 ? (prompt_len + uint64_t(req.max_tokens) - 1u) : prompt_len;
   if (prompt_len > uint64_t(slot_context) || need > uint64_t(slot_context)) {
@@ -286,6 +293,37 @@ inline int ArgMaxLogits(const float* logits, int vocab) {
   return SampleInkling2Token(logits, vocab, greedy, none, 0);
 }
 
+// Loads optional dense DSpark MTP sidecar (DIR/mtp.safetensors + config.json mtp_config) when present.
+// Returns nullptr cleanly when mtp.safetensors is absent; fails closed on malformed or incompatible MTP packs.
+inline std::unique_ptr<crucible::inkling2::Inkling2MtpWeights> TryLoadInkling2DenseMtp(
+    const std::string& checkpoint_dir, const crucible::inkling2::Inkling2Geometry& target_geom) {
+  std::ifstream probe(checkpoint_dir + "/mtp.safetensors", std::ios::binary);
+  if (!probe) return nullptr;
+  probe.close();
+
+  crucible::inkling2::Inkling2MtpGeometry mg;
+  try {
+    mg = crucible::inkling2::ParseMtpConfigJson(checkpoint_dir + "/config.json");
+  } catch (const std::exception& e) {
+    throw Failure(CRUCIBLE_E_CONFIG, e.what());
+  }
+  if (!crucible::inkling2::ValidateMtpAgainstTarget(mg, target_geom)) {
+    throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: mtp_config is incompatible with target geometry");
+  }
+  st::Checkpoint ck(checkpoint_dir);
+  ck.AddFile("mtp.safetensors");
+  crucible::inkling2::MtpPackSummary sum;
+  try {
+    sum = crucible::inkling2::ValidateMtpPack(ck, mg);
+  } catch (const std::exception& e) {
+    throw Failure(CRUCIBLE_E_CONFIG, e.what());
+  }
+  if (sum.format != crucible::inkling2::PackFormat::kDenseBf16) {
+    return nullptr;
+  }
+  return std::make_unique<crucible::inkling2::Inkling2MtpWeights>(crucible::inkling2::LoadDenseMtpWeights(ck, mg));
+}
+
 struct Inkling2HostRequest {
   uint64_t id = 0;
   uint64_t slot_generation = 0;
@@ -293,27 +331,38 @@ struct Inkling2HostRequest {
   crucible::sampling::Options sampling_opts;
   crucible::sampling::PenaltyHistory penalties;
   crucible::inkling2::Inkling2State state;
+  std::optional<crucible::inkling2::Inkling2MtpState> mtp_state;
   int generated = 0;
   int last_token = 0;
   bool prefilled = false;
   double prefill_seconds = 0.0;
   double decode_seconds = 0.0;
+  bool has_draft = false;
+  int64_t draft_proposed = 0;
+  int64_t draft_accepted = 0;
+  int64_t draft_steps = 0;
 
   Inkling2HostRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g,
-                      int ctx)
+                      int ctx, const crucible::inkling2::Inkling2MtpWeights* mtp_w)
       : id(req_id),
         slot_generation(gen),
         req(std::move(r)),
         sampling_opts(SamplingOptionsFromRequest(req)),
         penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts, g.unpadded_vocab)),
-        state(g, ctx) {}
+        state(g, ctx) {
+    if (mtp_w && req.spec > 0 && ctx <= mtp_w->geom.max_context) {
+      mtp_state.emplace(mtp_w->geom, ctx);
+    }
+  }
 };
 
 class Inkling2HostSession final : public SessionBackend {
  public:
   Inkling2HostSession(const crucible::inkling2::Inkling2Weights& weights, int slots, int context,
-                      std::vector<float>* last_logits)
+                      std::vector<float>* last_logits,
+                      const crucible::inkling2::Inkling2MtpWeights* mtp_weights = nullptr)
       : weights_(weights),
+        mtp_weights_(mtp_weights),
         info_{slots, context, /*pass_rows=*/1},
         last_logits_(last_logits) {}
 
@@ -337,7 +386,7 @@ class Inkling2HostSession final : public SessionBackend {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id");
     }
     const uint64_t gen = next_generation_++;
-    requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx);
+    requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx, mtp_weights_);
     Event ev;
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
@@ -364,7 +413,19 @@ class Inkling2HostSession final : public SessionBackend {
     bool mutated = false;
     try {
       mutated = true;
-      const auto logits = crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false);
+      std::optional<crucible::inkling2::Inkling2TapCollector> taps;
+      std::function<void(int, const std::vector<float>&)> on_app_cb;
+      if (mtp_weights_ && r.mtp_state) {
+        taps.emplace(mtp_weights_->geom, int(r.req.ids.size()));
+        on_app_cb = [&](int app_idx, const std::vector<float>& h) {
+          taps->RecordApp(app_idx, h, 0, int(r.req.ids.size()));
+        };
+      }
+      const auto logits =
+          crucible::inkling2::ForwardTokens(weights_, r.req.ids, &r.state, /*bf16_act_rounding=*/false, on_app_cb);
+      if (mtp_weights_ && r.mtp_state && taps) {
+        crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), int(r.req.ids.size()), &(*r.mtp_state));
+      }
       r.prefill_seconds = std::max(0.0, SteadyNowSeconds() - t0);
       const int vocab = weights_.geom.unpadded_vocab;
       const float* last_row = logits.data() + (r.req.ids.size() - 1) * size_t(vocab);
@@ -379,18 +440,7 @@ class Inkling2HostSession final : public SessionBackend {
 
   Events Step(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
-    if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: empty step request_ids");
-    std::set<uint64_t> seen;
-    for (uint64_t id : ids) {
-      if (!seen.insert(id).second) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id in step");
-      }
-      auto it = requests_.find(id);
-      if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
-      if (!it->second.prefilled) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
-      }
-    }
+    ValidateStepIds(ids);
     Events out;
     const int vocab = weights_.geom.unpadded_vocab;
     std::vector<float> step_logits;
@@ -402,8 +452,17 @@ class Inkling2HostSession final : public SessionBackend {
         Inkling2HostRequest& r = it->second;
         const double t0 = SteadyNowSeconds();
         mutated = true;
+        std::optional<crucible::inkling2::Inkling2TapCollector> taps;
+        std::function<void(int, const std::vector<float>&)> on_app_cb;
+        if (mtp_weights_ && r.mtp_state) {
+          taps.emplace(mtp_weights_->geom, 1);
+          on_app_cb = [&](int app_idx, const std::vector<float>& h) { taps->RecordApp(app_idx, h, 0, 1); };
+        }
         const auto logits =
-            crucible::inkling2::ForwardTokens(weights_, std::vector<int>{r.last_token}, &r.state, false);
+            crucible::inkling2::ForwardTokens(weights_, std::vector<int>{r.last_token}, &r.state, false, on_app_cb);
+        if (mtp_weights_ && r.mtp_state && taps) {
+          crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), 1, &(*r.mtp_state));
+        }
         r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         Events step_events = EmitSampled(r, logits.data(), vocab);
@@ -417,13 +476,147 @@ class Inkling2HostSession final : public SessionBackend {
     return out;
   }
 
-  Events VerifyStep(const std::vector<uint64_t>& ids) override { return Step(ids); }
-  Events SpecStep(uint64_t id) override { return Step({id}); }
+  Events VerifyStep(const std::vector<uint64_t>& ids) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
+    ValidateStepIds(ids);
+    if (!mtp_weights_) return Step(ids);
+    bool any_spec = false;
+    for (uint64_t id : ids) {
+      const auto& r = requests_.at(id);
+      if (r.mtp_state && r.req.spec > 0) {
+        any_spec = true;
+        break;
+      }
+    }
+    if (!any_spec) return Step(ids);
+    Events out;
+    std::vector<float> agg_logits;
+    agg_logits.reserve(ids.size() * size_t(weights_.geom.unpadded_vocab));
+    for (uint64_t id : ids) {
+      auto it = requests_.find(id);
+      if (it == requests_.end()) continue;
+      Events sub = (it->second.mtp_state && it->second.req.spec > 0) ? SpecStep(id) : Step({id});
+      agg_logits.insert(agg_logits.end(), last_logits_->begin(), last_logits_->end());
+      out.insert(out.end(), sub.begin(), sub.end());
+    }
+    *last_logits_ = std::move(agg_logits);
+    return out;
+  }
+
+  Events SpecStep(uint64_t id) override {
+    if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
+    auto it = requests_.find(id);
+    if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
+    Inkling2HostRequest& r = it->second;
+    if (!r.prefilled) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
+    }
+    if (!mtp_weights_ || !r.mtp_state || r.req.spec <= 0) {
+      return Step({id});
+    }
+    if (r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: spec depth out of range");
+    }
+    const int remaining = r.req.max_tokens - r.generated;
+    const int room_ctx = r.state.max_ctx - r.state.pos;
+    if (remaining <= 1 || room_ctx <= 1 || mtp_weights_->geom.block_size > r.mtp_state->max_ctx - r.mtp_state->pos) {
+      return Step({id});
+    }
+
+    const double t0 = SteadyNowSeconds();
+    bool mutated = false;
+    try {
+      mutated = true;
+      const uint64_t base_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
+      auto draw_row = [&](size_t row, const float* row_logits, int vocab) -> int {
+        return SampleInkling2Token(row_logits, vocab, r.sampling_opts, r.penalties, base_pos + uint64_t(row));
+      };
+      auto add_prov = [&](int tok) {
+        if (r.penalties.Active()) r.penalties.Add(tok);
+      };
+      auto rem_prov = [&](int tok) {
+        if (r.penalties.Active()) r.penalties.Remove(tok);
+      };
+      auto is_stop = [&](int tok) -> bool {
+        const bool hit_eos = r.req.default_stop && tok == weights_.geom.eos;
+        const bool hit_id = std::find(r.req.stop_ids.begin(), r.req.stop_ids.end(), tok) != r.req.stop_ids.end();
+        return hit_eos || hit_id;
+      };
+      std::vector<float> tail_logits;
+      const crucible::inkling2::SpecVerifyResult res = crucible::inkling2::SpeculativeStepCpu(
+          weights_, mtp_weights_, r.state, &(*r.mtp_state), r.last_token, r.req.spec, remaining,
+          /*bf16_act_rounding=*/false, draw_row, add_prov, rem_prov, is_stop, &tail_logits);
+      r.decode_seconds += std::max(0.0, SteadyNowSeconds() - t0);
+      *last_logits_ = std::move(tail_logits);
+
+      if (res.proposed > 0) {
+        r.has_draft = true;
+        r.draft_proposed += res.proposed;
+        r.draft_accepted += res.accepted_drafts;
+        r.draft_steps += 1;
+      }
+
+      Events out;
+      out.reserve(res.verified_tokens.size() + (res.done ? 1 : 0));
+      for (int tok : res.verified_tokens) {
+        if (r.penalties.Active()) r.penalties.Add(tok);
+        r.last_token = tok;
+        ++r.generated;
+        Event tok_ev;
+        tok_ev.kind = CRUCIBLE_EVENT_TOKEN;
+        tok_ev.request_id = r.id;
+        tok_ev.slot_generation = r.slot_generation;
+        tok_ev.token = tok;
+        tok_ev.prompt_tokens = r.req.ids.size();
+        tok_ev.completion_tokens = uint64_t(r.generated);
+        tok_ev.slot_context = r.state.max_ctx;
+        out.push_back(tok_ev);
+      }
+      if (res.done) {
+        Event done;
+        done.kind = CRUCIBLE_EVENT_DONE;
+        done.request_id = r.id;
+        done.slot_generation = r.slot_generation;
+        done.stopped = res.stopped;
+        done.prompt_tokens = r.req.ids.size();
+        done.completion_tokens = uint64_t(r.generated);
+        done.slot_context = r.state.max_ctx;
+        done.prefill_seconds = r.prefill_seconds;
+        done.decode_seconds = r.decode_seconds;
+        done.has_draft = r.has_draft;
+        done.draft_proposed = r.draft_proposed;
+        done.draft_accepted = r.draft_accepted;
+        done.draft_steps = r.draft_steps;
+        out.push_back(done);
+        requests_.erase(r.id);
+      }
+      return out;
+    } catch (...) {
+      if (mutated) poisoned_ = true;
+      throw;
+    }
+  }
+
   void Settle() override {}
 
   void Close(uint64_t id) override { requests_.erase(id); }
 
  private:
+  void ValidateStepIds(const std::vector<uint64_t>& ids) const {
+    if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: empty step request_ids");
+    std::set<uint64_t> seen;
+    for (uint64_t id : ids) {
+      if (!seen.insert(id).second) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id in step");
+      }
+      auto it = requests_.find(id);
+      if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
+      if (!it->second.prefilled) {
+        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
+      }
+    }
+  }
+
   Events EmitSampled(Inkling2HostRequest& r, const float* row_logits, int vocab) {
     Events out;
     if (r.req.max_tokens <= 0) {
@@ -471,6 +664,10 @@ class Inkling2HostSession final : public SessionBackend {
       done.slot_context = r.state.max_ctx;
       done.prefill_seconds = r.prefill_seconds;
       done.decode_seconds = r.decode_seconds;
+      done.has_draft = r.has_draft;
+      done.draft_proposed = r.draft_proposed;
+      done.draft_accepted = r.draft_accepted;
+      done.draft_steps = r.draft_steps;
       out.push_back(done);
       requests_.erase(r.id);
     }
@@ -478,6 +675,7 @@ class Inkling2HostSession final : public SessionBackend {
   }
 
   const crucible::inkling2::Inkling2Weights& weights_;
+  const crucible::inkling2::Inkling2MtpWeights* mtp_weights_ = nullptr;
   SessionInfo info_;
   std::vector<float>* last_logits_ = nullptr;
   uint64_t next_generation_ = 1;
@@ -505,6 +703,7 @@ class Inkling2HostEngine final : public EngineBackend {
       if (summary_.format == crucible::inkling2::PackFormat::kDenseBf16) {
         dense_weights_ = std::make_unique<crucible::inkling2::Inkling2Weights>(
             crucible::inkling2::LoadDenseWeights(ck, geom_));
+        mtp_weights_ = TryLoadInkling2DenseMtp(config.checkpoint, geom_);
       }
     } catch (const Failure&) {
       throw;
@@ -532,12 +731,13 @@ class Inkling2HostEngine final : public EngineBackend {
                     "inkling2 host plugin: EXL3/block-FP checkpoints require the HIP GPU build of libcrucible_inkling2.so");
     }
     const int slots = config.slots > 0 ? config.slots : 1;
-    return std::make_unique<Inkling2HostSession>(*dense_weights_, slots, info_.context, &last_logits_);
+    return std::make_unique<Inkling2HostSession>(*dense_weights_, slots, info_.context, &last_logits_,
+                                                 mtp_weights_.get());
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
     const int avail = LogitRows();
-    if (first_row < 0 || rows < 0 || first_row + rows > avail) {
+    if (first_row < 0 || rows < 0 || first_row > avail || rows > avail - first_row || (rows > 0 && !dst)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host plugin: CopyLogits row range out of bounds");
     }
     const size_t vocab = size_t(info_.vocab);
@@ -552,6 +752,7 @@ class Inkling2HostEngine final : public EngineBackend {
   crucible::inkling2::Inkling2Geometry geom_;
   crucible::inkling2::PackSummary summary_;
   std::unique_ptr<crucible::inkling2::Inkling2Weights> dense_weights_;
+  std::unique_ptr<crucible::inkling2::Inkling2MtpWeights> mtp_weights_;
   EngineInfo info_;
   std::vector<float> last_logits_;
 };
@@ -750,34 +951,58 @@ inline std::string FormatBatchEventJson(const Event& ev, int slot_context_overri
   const auto id = static_cast<unsigned long long>(ev.request_id);
   const auto gen = static_cast<unsigned long long>(ev.slot_generation);
   const int ctx = slot_context_override > 0 ? slot_context_override : ev.slot_context;
-  char buf[512];
   if (ev.kind == CRUCIBLE_EVENT_OPENED) {
-    std::snprintf(buf, sizeof(buf),
-                  "{\"event\":\"opened\",\"request_id\":%llu,\"slot_generation\":%llu,\"slot_context\":%d,"
-                  "\"cached_tokens\":%llu}",
-                  id, gen, ctx, static_cast<unsigned long long>(ev.cached_tokens));
-    return buf;
+    return "{\"event\":\"opened\",\"request_id\":" + std::to_string(id) +
+           ",\"slot_generation\":" + std::to_string(gen) + ",\"slot_context\":" + std::to_string(ctx) +
+           ",\"cached_tokens\":" + std::to_string(static_cast<unsigned long long>(ev.cached_tokens)) + "}";
   }
   if (ev.kind == CRUCIBLE_EVENT_TOKEN) {
-    std::snprintf(buf, sizeof(buf),
-                  "{\"event\":\"token\",\"request_id\":%llu,\"slot_generation\":%llu,\"id\":%d}",
-                  id, gen, ev.token);
-    return buf;
+    return "{\"event\":\"token\",\"request_id\":" + std::to_string(id) +
+           ",\"slot_generation\":" + std::to_string(gen) + ",\"id\":" + std::to_string(ev.token) + "}";
   }
   if (ev.kind == CRUCIBLE_EVENT_DONE) {
     const unsigned long long pt = static_cast<unsigned long long>(ev.prompt_tokens);
     const unsigned long long ct = static_cast<unsigned long long>(ev.completion_tokens);
     const unsigned long long cached = static_cast<unsigned long long>(ev.cached_tokens);
     const unsigned long long prefill_toks = pt >= cached ? (pt - cached) : 0ull;
-    std::snprintf(buf, sizeof(buf),
-                  "{\"event\":\"done\",\"request_id\":%llu,\"slot_generation\":%llu,"
-                  "\"prompt_tokens\":%llu,\"completion_tokens\":%llu,\"finish_reason\":\"%s\","
-                  "\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"cache_hit\":%s,\"cached_tokens\":%llu,"
-                  "\"prefill_tokens\":%llu,\"cache_bytes\":0,\"restore_seconds\":0.000000000,"
-                  "\"capture_seconds\":0.000000000,\"slot_context\":%d}",
-                  id, gen, pt, ct, ev.stopped ? "stop" : "length", ev.prefill_seconds, ev.decode_seconds,
-                  cached ? "true" : "false", cached, prefill_toks, ctx);
-    return buf;
+    char pf_s[64];
+    char dc_s[64];
+    std::snprintf(pf_s, sizeof(pf_s), "%.9f", std::isfinite(ev.prefill_seconds) ? std::max(0.0, ev.prefill_seconds) : 0.0);
+    std::snprintf(dc_s, sizeof(dc_s), "%.9f", std::isfinite(ev.decode_seconds) ? std::max(0.0, ev.decode_seconds) : 0.0);
+    std::string out;
+    out.reserve(512);
+    out += "{\"event\":\"done\",\"request_id\":";
+    out += std::to_string(id);
+    out += ",\"slot_generation\":";
+    out += std::to_string(gen);
+    out += ",\"prompt_tokens\":";
+    out += std::to_string(pt);
+    out += ",\"completion_tokens\":";
+    out += std::to_string(ct);
+    out += ",\"finish_reason\":\"";
+    out += (ev.stopped ? "stop" : "length");
+    out += "\",\"prefill_seconds\":";
+    out += pf_s;
+    out += ",\"decode_seconds\":";
+    out += dc_s;
+    out += ",\"cache_hit\":";
+    out += (cached ? "true" : "false");
+    out += ",\"cached_tokens\":";
+    out += std::to_string(cached);
+    out += ",\"prefill_tokens\":";
+    out += std::to_string(prefill_toks);
+    out += ",\"cache_bytes\":0,\"restore_seconds\":0.000000000,\"capture_seconds\":0.000000000,\"slot_context\":";
+    out += std::to_string(ctx);
+    if (ev.has_draft) {
+      out += ",\"draft_proposed\":";
+      out += std::to_string(ev.draft_proposed);
+      out += ",\"draft_accepted\":";
+      out += std::to_string(ev.draft_accepted);
+      out += ",\"spec_steps\":";
+      out += std::to_string(ev.draft_steps);
+    }
+    out += "}";
+    return out;
   }
   return "{\"event\":\"error\",\"request_id\":" + std::to_string(id) + ",\"slot_generation\":" + std::to_string(gen) +
          ",\"error\":" + JsonQuoteServe(ev.message) + ",\"recoverable\":true}";

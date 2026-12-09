@@ -35,14 +35,16 @@ inline void RunInkling2Linear(
 }
 
 // Runs a sequence of tokens through the full looped inkling2_loop trunk on GPU.
-// Returns flattened logits [tokens.size(), unpadded_vocab] after final_logit_softcap.
+// Returns flattened logits according to `logits_mode` after final_logit_softcap.
 // Optional `on_app` callback receives (app_idx, [tokens.size() * hidden]) after each logical app.
 inline std::vector<float> ForwardTokensGpu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding = false,
     const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
-    hipStream_t stream = nullptr) {
+    hipStream_t stream = nullptr,
+    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
+    uint64_t on_app_mask = ~0ULL) {
   const auto& g = dw.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid GPU weights geometry");
   if (g.MaxBlockStates() >= kMaxAttnResBlocks || g.n_experts > kMaxMoeExperts ||
@@ -94,7 +96,13 @@ inline std::vector<float> ForwardTokensGpu(
   const int n_tokens = int(tokens.size());
   if (n_tokens == 0) return {};
   if (n_tokens > ws.max_tokens) throw std::out_of_range("inkling2: token batch exceeds workspace max_tokens");
-  if (st.pos < 0 || st.pos + n_tokens > st.max_ctx) {
+  if (logits_mode == ForwardLogitsMode::kAllRows && n_tokens > ws.max_logit_rows) {
+    throw std::out_of_range("inkling2: kAllRows token batch exceeds workspace max_logit_rows");
+  }
+  if (logits_mode == ForwardLogitsMode::kLastRowOnly && ws.max_logit_rows < 1) {
+    throw std::out_of_range("inkling2: workspace max_logit_rows must be positive");
+  }
+  if (st.pos < 0 || st.pos > st.max_ctx || n_tokens > st.max_ctx - st.pos) {
     throw std::out_of_range("inkling2: sequence exceeds GPU state max_ctx");
   }
   for (int tok : tokens) {
@@ -318,7 +326,7 @@ inline std::vector<float> ForwardTokensGpu(
     HIP_OK(hipGetLastError());
 
     std::swap(ws.h_cur, ws.h_next);
-    if (on_app) {
+    if (on_app && (step.app >= 64 || ((on_app_mask >> step.app) & 1ULL))) {
       std::vector<float> h_host(size_t(n_tokens) * size_t(d));
       HIP_OK(hipMemcpyAsync(h_host.data(), ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
@@ -327,28 +335,38 @@ inline std::vector<float> ForwardTokensGpu(
   }
 
   // 10. Final AttnRes + final_norm + unembed + logit softcap 30.0.
-  InklingFinalAttnResNormKernel<<<n_tokens, 256, final_smem, stream>>>(
+  if (logits_mode == ForwardLogitsMode::kSkipLogits) {
+    // Synchronize before returning so the caller's `tokens` host buffer is safe after async H2D copy.
+    HIP_OK(hipStreamSynchronize(stream));
+    st.pos = pos0 + n_tokens;
+    return {};
+  }
+
+  const int logit_rows = (logits_mode == ForwardLogitsMode::kLastRowOnly) ? 1 : n_tokens;
+  const int row_offset = (logits_mode == ForwardLogitsMode::kLastRowOnly) ? (n_tokens - 1) : 0;
+
+  InklingFinalAttnResNormKernel<<<logit_rows, 256, final_smem, stream>>>(
       ws.h_cur, ws.blocks, n_blocks, dw.output_query, dw.final_norm,
-      n_tokens, d, g.rms_norm_eps, bf16_act_rounding, ws.h_next);
+      n_tokens, d, g.rms_norm_eps, bf16_act_rounding, ws.h_next, row_offset);
   HIP_OK(hipGetLastError());
 
   const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
-  RunInkling2Linear(dw.unembed, ws.h_next, n_tokens, unembed_stride, ws.logits, ws, stream);
-  InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, n_tokens), 256, 0, stream>>>(
-      ws.logits, n_tokens, g.unpadded_vocab, unembed_stride, g.final_logit_softcap);
+  RunInkling2Linear(dw.unembed, ws.h_next, logit_rows, unembed_stride, ws.logits, ws, stream);
+  InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, logit_rows), 256, 0, stream>>>(
+      ws.logits, logit_rows, g.unpadded_vocab, unembed_stride, g.final_logit_softcap);
   HIP_OK(hipGetLastError());
 
-  std::vector<float> out_logits(size_t(n_tokens) * size_t(g.unpadded_vocab));
+  std::vector<float> out_logits(size_t(logit_rows) * size_t(g.unpadded_vocab));
   if (unembed_stride == g.unpadded_vocab) {
     HIP_OK(hipMemcpyAsync(out_logits.data(), ws.logits, out_logits.size() * sizeof(float),
                           hipMemcpyDeviceToHost, stream));
     HIP_OK(hipStreamSynchronize(stream));
   } else {
-    std::vector<float> padded(size_t(n_tokens) * size_t(unembed_stride));
+    std::vector<float> padded(size_t(logit_rows) * size_t(unembed_stride));
     HIP_OK(hipMemcpyAsync(padded.data(), ws.logits, padded.size() * sizeof(float),
                           hipMemcpyDeviceToHost, stream));
     HIP_OK(hipStreamSynchronize(stream));
-    for (int t = 0; t < n_tokens; ++t) {
+    for (int t = 0; t < logit_rows; ++t) {
       std::copy_n(padded.data() + size_t(t) * size_t(unembed_stride), size_t(g.unpadded_vocab),
                   out_logits.data() + size_t(t) * size_t(g.unpadded_vocab));
     }
