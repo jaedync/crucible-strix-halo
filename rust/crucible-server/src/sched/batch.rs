@@ -25,7 +25,7 @@ pub const SMALL_ROW_CHUNK: i64 = 8;
 pub const SPEC_SPAN_MAX: usize = 13;
 /// server/batch_backend.py: PASS_ROWS, PACKED_ROWS, WIDE_DECODERS (engine/runtime/packed_rows_option.h)
 pub const PASS_ROWS: i64 = 8;
-pub const PACKED_ROWS: i64 = 16;
+pub const PACKED_ROWS: i64 = 32;
 pub const WIDE_DECODERS: i64 = 4;
 /// server/batch_backend.py: KEEP_SECONDS
 pub const KEEP_SECONDS: f64 = 2.0;
