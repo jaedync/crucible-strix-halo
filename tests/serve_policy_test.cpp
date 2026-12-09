@@ -37,9 +37,12 @@ int main() {
                                "--draft-adapt", "0", "--ctx", "32"});
   assert(serial.ctx == 32 && serial.policy.spec == 0 && serial.policy.draft_q == 0 && serial.draft_q_set);
   assert(serial.policy.draft_head == "full" && serial.policy.mtp_prefix == 0 && serial.policy.draft_adapt == 0);
-  // Adaptive DFlash2 trimming is opt-in: --dflash defaults draft_q to 0 unless --draft-q is explicitly passed.
+  // Adaptive DFlash2 trimming uses the calibrated default (0.15) unless --draft-q is explicitly passed.
   const auto df_default = Settings({"--dflash", "/tmp/dflash"});
-  assert(df_default.dflash == "/tmp/dflash" && !df_default.draft_q_set && df_default.policy.draft_q == 0.0);
+  assert(df_default.dflash == "/tmp/dflash" && !df_default.draft_q_set &&
+         df_default.policy.draft_q == kDFlashDefaultDraftQ);
+  const auto df_opt_out = Settings({"--dflash", "/tmp/dflash", "--draft-q", "0"});
+  assert(df_opt_out.draft_q_set && df_opt_out.policy.draft_q == 0.0);
   const auto df_opt_in = Settings({"--dflash", "/tmp/dflash", "--draft-q", "0.2"});
   assert(df_opt_in.draft_q_set && df_opt_in.policy.draft_q == 0.2);
   assert(!defaults.draft_q_set && defaults.policy.draft_q == 0.3f);
