@@ -466,11 +466,12 @@ QsaUnionHalfQKernel(QsaPrefill a, QsaUnion u) {
 
 // QsaUnionStageKernel: the arithmetic of QsaUnionHalfQKernel (same steps,
 // chains, softmax, P V and gate), with the key and value loads off the
-// critical path. Waves 6 and 7 load the K and V
-// rows of later steps into registers (16 b128 loads per lane in flight, one
-// step ahead) and write them to LDS; waves 0..5 each run one full 16-chunk QK
-// chain (M tile wave / 2, key tile wave % 2) with all of q in VGPRs and K from
-// LDS. The fp32 C operand of a full chain equals the half chains with the LDS
+// critical path. The upper kStageLoaders waves (waves 6..7 on Flash-Next with
+// 16 b128 loads per lane; waves 4..7 on Qwen4 with 8 b128 loads per lane) load
+// K and V rows of later steps into registers one step ahead and write them to
+// LDS; the lower 2 * kUnionMTiles waves (0..5 on Flash-Next, 0..3 on Qwen4)
+// each run one full 16-chunk QK chain (M tile wave / 2, key tile wave % 2) with
+// all of q in VGPRs and K from LDS. The fp32 C operand of a full chain equals the half chains with the LDS
 // round trip. Three barriers a step instead of five. WGP mode: the barriers
 // wait for LDS only (StageBarrier), so the loads stay in flight across them.
 // Map picks the lanes of the loads (StageLoad); 1 is the default, 0 is the
@@ -482,7 +483,12 @@ constexpr int kStageKPad = 264;  // halves per staged key row: 528 B puts 16 key
 constexpr int kStageKBytes = kUnionKeys * kStageKPad * 2;
 constexpr int kStageListBytes = kUnionCap * (int)sizeof(int);
 constexpr int kStageLoopBytes = kUnionLoopBytes + kStageKBytes;
-constexpr int kStageWaves = 8, kStageLoaders = 2;
+constexpr int kStageWaves = kQsaStageWaves;
+constexpr int kStageLoaders = QsaStageLoadersForMTiles(kUnionMTiles);
+constexpr int kStageLoaderDims = QsaStageLoaderDims(kStageLoaders);
+constexpr int kStageLoaderVecs = QsaStageLoaderVecs(kStageLoaders);
+static_assert(kStageLoaders == 2 || kStageLoaders == 4);
+static_assert(2 * kUnionMTiles + kStageLoaders == kStageWaves);
 
 __device__ __forceinline__ void StageBarrier() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -506,17 +512,21 @@ typedef unsigned StageU4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t StageRsrc(const __half* cache, int end) {
   return StreamRsrc(reinterpret_cast<const uint32_t*>(cache), (uint32_t)end * 1024);
 }
-// Map 0: load i of a lane reads dims [8 i, 8 i + 8) of the half row of key `lane` (pa). Map 1: load i reads key
-// lo + 16 (i >> 3) (pa for i < 8, pb after) at chunk 2 (i & 7) + hi (lo = lane & 15, hi = lane >> 4), so the
-// two lane halves read neighbouring 16-byte chunks of the same 16 rows: 16 cache lines per load, not 32.
-template <int Map>
-__device__ __forceinline__ void StageLoad(StageU4 (&r)[16], __amdgpu_buffer_rsrc_t rs, int end, int pa, int pb,
-                                          int g, int half, int hi) {
-  const int base = g * 512 + half * 256 + (Map == 1 ? hi * 16 : 0), out = end * 1024;
+// Map 0: load i of a lane reads dims [8 i, 8 i + 8) of the slice of key `lane` (pa). Map 1: load i reads key
+// lo + 16 (i / (Vecs/2)) (pa for i < Vecs/2, pb after) at chunk 2 (i & (Vecs/2 - 1)) + hi (lo = lane & 15,
+// hi = lane >> 4), so the two lane halves read neighbouring 16-byte chunks of the same 16 rows: 16 cache
+// lines per load, not 32.
+template <int Map, int Vecs = kStageLoaderVecs>
+__device__ __forceinline__ void StageLoad(StageU4 (&r)[Vecs], __amdgpu_buffer_rsrc_t rs, int end, int pa, int pb,
+                                          int g, int slice, int hi) {
+  constexpr int kHalfVecs = Vecs >> 1;
+  constexpr int kSliceBytes = Vecs * 16;  // kStageLoaderDims * 2 bytes
+  const int base = g * 512 + slice * kSliceBytes + (Map == 1 ? hi * 16 : 0), out = end * 1024;
   const int va = pa >= 0 ? pa * 1024 + base : out, vb = pb >= 0 ? pb * 1024 + base : out;
 #pragma unroll
-  for (int i = 0; i < 16; ++i)
-    r[i] = __builtin_amdgcn_raw_buffer_load_b128(rs, Map == 0 || i < 8 ? va : vb, Map == 0 ? i * 16 : (i & 7) * 32, 0);
+  for (int i = 0; i < Vecs; ++i)
+    r[i] = __builtin_amdgcn_raw_buffer_load_b128(
+        rs, Map == 0 || i < kHalfVecs ? va : vb, Map == 0 ? i * 16 : (i & (kHalfVecs - 1)) * 32, 0);
 }
 
 template <bool Gate = true, int Mut = 0, int Map = 1>
@@ -564,15 +574,15 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
     }
   };
   if (wave >= kStageWaves - kStageLoaders) {
-    // Loaders: wave 6 + half holds dims [128 half, 128 half + 128) of the 32 keys (StageLoad maps the lanes).
-    const int half = wave - (kStageWaves - kStageLoaders), lo = lane & 15, hi = lane >> 4;
+    // Loaders: wave (2 * kUnionMTiles) + slice holds dims [slice * kStageLoaderDims, +kStageLoaderDims) of the 32 keys.
+    const int slice = wave - (kStageWaves - kStageLoaders), lo = lane & 15, hi = lane >> 4;
     const auto krs = StageRsrc(q.c.k, end), vrs = StageRsrc(q.c.v, end);
-    auto key_of = [&](int i) { return Map == 0 ? lane : lo + 16 * (i >> 3); };
-    auto chunk_of = [&](int i) { return Map == 0 ? i : 2 * (i & 7) + hi; };
-    StageU4 kr[16], vr[16];
+    auto key_of = [&](int i) { return QsaStageKeyOf(Map, lane, i, kStageLoaderVecs); };
+    auto chunk_of = [&](int i) { return QsaStageChunkOf(Map, lane, i, kStageLoaderVecs); };
+    StageU4 kr[kStageLoaderVecs], vr[kStageLoaderVecs];
     int ka, kb;  // the StageLoad positions of kr
     auto publish = [&](int j, int pos, int mask) {
-      if (half == 0) {
+      if (slice == 0) {
         keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
         int km = mask;
 #pragma unroll
@@ -590,50 +600,48 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
     };
     auto store_k = [&] {
 #pragma unroll
-      for (int i = 0; i < 16; ++i)
-        *reinterpret_cast<StageU4*>(&kst[key_of(i)][half * 128 + chunk_of(i) * 8]) = kr[i];
+      for (int i = 0; i < kStageLoaderVecs; ++i)
+        *reinterpret_cast<StageU4*>(&kst[key_of(i)][slice * kStageLoaderDims + chunk_of(i) * 8]) = kr[i];
     };
     auto store_v = [&] {
 #pragma unroll
-      for (int i = 0; i < 16; ++i)
+      for (int i = 0; i < kStageLoaderVecs; ++i)
 #pragma unroll
         for (int k = 0; k < 8; ++k)
-          reinterpret_cast<unsigned short(*)[kUnionPad]>(vt)[half * 128 + chunk_of(i) * 8 + k][key_of(i)] =
+          reinterpret_cast<unsigned short(*)[kUnionPad]>(vt)[slice * kStageLoaderDims + chunk_of(i) * 8 + k][key_of(i)] =
               (unsigned short)(vr[i][k >> 1] >> (16 * (k & 1)));
     };
     StageBarrier();  // slist
     int a0, b0, a1, b1;
     keys(0, a0, b0);
     keys(1, a1, b1);
-    StageLoad<Map>(kr, krs, end, a0, b0, g, half, hi);
+    StageLoad<Map>(kr, krs, end, a0, b0, g, slice, hi);
     store_k();
-    StageLoad<Map>(vr, vrs, end, a0, b0, g, half, hi);
-    StageLoad<Map>(kr, krs, end, ka = a1, kb = b1, g, half, hi);
+    StageLoad<Map>(vr, vrs, end, a0, b0, g, slice, hi);
+    StageLoad<Map>(kr, krs, end, ka = a1, kb = b1, g, slice, hi);
     StageBarrier();
     for (int s = 0; s < steps; ++s) {
       // QK phase: V(s) to LDS, V(s + 1) loads (the positions of K(s + 1)), keys of step s + 2.
       store_v();
       int a2, b2;
       keys(s + 2, a2, b2);
-      StageLoad<Map>(vr, vrs, end, ka, kb, g, half, hi);
+      StageLoad<Map>(vr, vrs, end, ka, kb, g, slice, hi);
       StageBarrier();
       // Softmax phase: K(s + 1) to LDS, K(s + 2) loads.
       store_k();
-      StageLoad<Map>(kr, krs, end, ka = a2, kb = b2, g, half, hi);
+      StageLoad<Map>(kr, krs, end, ka = a2, kb = b2, g, slice, hi);
       StageBarrier();
       pv(s);
       StageBarrier();
     }
   } else {
-    const bool active_qk = wave < 2 * kUnionMTiles;
-    const int mt = min(wave >> 1, kUnionMTiles - 1), nt = wave & 1;
+    // Every compute wave (0 .. 2 * kUnionMTiles - 1) owns one QK tile and one softmax slice: zero idle waves.
+    const int mt = wave >> 1, nt = wave & 1;
     const int qm = mt * 16 + (lane & 15), qrow = qm / kQsaGqa, qhead = qm % kQsaGqa;
     const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * kQHeads + g * kQsaGqa + qhead) * 256;
     H16 qf[16];
-    if (active_qk) {
 #pragma unroll
-      for (int c = 0; c < 16; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
-    }
+    for (int c = 0; c < 16; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
     unsigned rowpack = 0;
 #pragma unroll
     for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / kQsaGqa) << (4 * z);
@@ -641,7 +649,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
     StageBarrier();
     for (int s = 0; s < steps; ++s) {
       const int slot = s & 3, sm = stepmask[slot];
-      if (active_qk && Mut != 4 && (sm & QsaUnionTileMask(mt))) {
+      if (Mut != 4 && (sm & QsaUnionTileMask(mt))) {
         const int key = nt * 16 + (lane & 15);
         const _Float16* kp = kst[key];
         H16 kb[4];

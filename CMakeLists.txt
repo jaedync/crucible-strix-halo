@@ -84,6 +84,15 @@ target_compile_definitions(qwen4_prefill_fast_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(qwen4_prefill_fast_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME qwen4_prefill_fast_test COMMAND qwen4_prefill_fast_test)
 
+add_executable(qsa_union_stage_test tests/qsa_union_stage_test.cpp)
+target_link_libraries(qsa_union_stage_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(qsa_union_stage_test PRIVATE
+  QWEN4_MODEL_TARGET=1
+  CRUCIBLE_REPO_ROOT="${CMAKE_SOURCE_DIR}"
+)
+target_compile_options(qsa_union_stage_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME qsa_union_stage_test COMMAND qsa_union_stage_test)
+
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
