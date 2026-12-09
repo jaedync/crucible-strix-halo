@@ -12,6 +12,10 @@ Geometry, configuration parser, 128 GB UMA arena and slot-memory planner, and pu
 - `tensors.h`: canonical 151,554-tensor inventory (`ExpectedGlm5NextTensorNames`) and strict-FP32 precision table (`IsStrictFp32Tensor`) matching `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`.
 - `pack_reader.h`: fail-closed EXL3 `mul1` and dense BF16/F16/F32 checkpoint validator (`ValidateGlm5NextPack`) and host FP32 tensor loader (`LoadTensorF32`).
 - `gpu_mhc_kernels.h`, `gpu_kda_kernels.h`, `gpu_mla_dsa_kernels.h`, `gpu_moe_kernels.h`, `gpu_vision_kernels.h`: standalone Wave32 `gfx1151` HIP kernels for all five GLM-5.3-Flash blocks (`SCRATCH=0`).
+- `gpu_exl3_kernels.h`: Wave32 `gfx1151` EXL3 `mul1` linear dispatch reusing `engine/exl3/` (`K=2..8` and half-integer `K2.5`/`K3.5` routed experts).
+- `gpu_state.h`: contiguous per-slot device state (KDA conv+recurrent, FP8 E4M3FN MLA latent KV, `kpool=4` DSA indexer), MTP KDA rollback buffer, and shared activation/EXL3 scratch workspace.
+- `gpu_weights.h`: 3-arena device weight allocator and validated safetensors loader (EXL3 `mul1` + dense BF16/F16/F32, split EXL3 vision `q/k/v_proj` + unquantized `qkv` fallback).
+- `gpu_model.h`: full GPU forward orchestrator (text trunk + multimodal `image_token_id` splice, 1-layer MTP speculative draft, and `glm5_next_vision` encoder).
 - `glm5next_kernels_tu.hip`: standalone `gfx1151` translation unit launching all `glm5_next` kernels for `libcrucible_glm5next.so`.
 
 ## Invariants

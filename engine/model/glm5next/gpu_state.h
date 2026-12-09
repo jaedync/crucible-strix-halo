@@ -1,0 +1,475 @@
+// HIP device per-slot KV/KDA state (FP8 E4M3FN latent MLA KV + kpool=4 DSA indexer + KDA recurrent state)
+// and shared activation/EXL3 scratch workspace for GLM-5.3-Flash (glm5_next).
+#pragma once
+
+#include "../../exl3/exl3.h"
+#include "../../gfx1151/common.h"
+#include "arena_plan.h"
+#include "config.h"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace crucible::glm5next {
+
+// Unified linear weight reference (POD, no __global__ kernels so FFI and kernel TUs share it cleanly):
+//   k == 0         => dense FP32 [out_dim, in_dim] (+ optional bias [out_dim])
+//   k in 2..8      => EXL3 mul1 integer width (8*k dwords/tile)
+//   k in {25, 35}  => EXL3 mul1 half-integer width (K2.5 = 20 dwords/tile, K3.5 = 28 dwords/tile)
+struct Glm5NextLinearRef {
+  int in_dim = 0;
+  int out_dim = 0;
+  int k = 0;
+  const uint32_t* tiles = nullptr;
+  const __half* suh = nullptr;
+  const __half* svh = nullptr;
+  const float* dense_w = nullptr;
+  const float* bias = nullptr;
+
+  bool IsExl3() const noexcept { return k > 0 && tiles != nullptr; }
+  bool IsValid() const noexcept { return in_dim > 0 && out_dim > 0 && (IsExl3() || dense_w != nullptr); }
+};
+
+struct Glm5NextExl3Scratch {
+  size_t max_io = 0;
+  int exl3_r = 0;
+  __half* xh = nullptr;
+  float* partial = nullptr;
+  unsigned* done = nullptr;
+  crucible::LinJob* jobs = nullptr;
+  crucible::GemvItem* items = nullptr;
+  crucible::XfItem* in_xf = nullptr;
+  crucible::XfItem* out_xf = nullptr;
+};
+
+struct Glm5NextKdaSlotState {
+  float* conv_state = nullptr;       // [kda_short_conv_kernel - 1, 3 * KdaProjWidth()]
+  float* recurrent_state = nullptr;  // [kda_num_heads, kda_head_dim, kda_head_dim]
+};
+
+struct Glm5NextMlaSlotState {
+  uint8_t* latent_kv_fp8 = nullptr;  // [max_ctx, kv_lora_rank]
+  float* latent_kv_scale = nullptr;  // [max_ctx]
+  float* idx_k = nullptr;            // [max_ctx, index_head_dim]
+  float* idx_gate_scores = nullptr;  // [max_ctx, index_head_dim]
+  float* idx_kpool = nullptr;        // [ceil(max_ctx / index_kpool), index_head_dim]
+};
+
+// One contiguous GPU allocation holding all recurrent KDA + FP8 MLA/DSA states for one serving slot.
+struct Glm5NextDeviceState {
+  Glm5NextConfig cfg;
+  int max_ctx = 0;
+  int pos = 0;
+  uint8_t* base = nullptr;
+  size_t total_bytes = 0;
+
+  // Indexed by dense layer index [0..num_hidden_layers - 1]; unused slots stay null.
+  std::vector<Glm5NextKdaSlotState> kda;
+  std::vector<Glm5NextMlaSlotState> mla;
+  // MTP layer(s) MLA+DSA state (indexed 0..num_nextn_predict_layers - 1).
+  std::vector<Glm5NextMlaSlotState> mtp_mla;
+  // Last pre-norm hidden vector [hidden_size] saved for MTP layer-45 speculative proposal.
+  float* last_hidden = nullptr;
+
+  Glm5NextDeviceState() = default;
+  Glm5NextDeviceState(const Glm5NextConfig& c, int max_context) : cfg(c), max_ctx(max_context), pos(0) {
+    const auto& g = cfg.geom;
+    if (!g.IsValid() || max_ctx <= 0) {
+      throw std::invalid_argument("glm5_next state: invalid config or max_context");
+    }
+    const size_t conv_elems =
+        CheckedMulBytes(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),
+                        CheckedMulBytes(3u, static_cast<size_t>(g.KdaProjWidth())));
+    const size_t kda_s_elems = CheckedMul3(static_cast<size_t>(g.kda_num_heads), static_cast<size_t>(g.kda_head_dim),
+                                           static_cast<size_t>(g.kda_head_dim));
+    const size_t kv_fp8_bytes = CheckedMulBytes(static_cast<size_t>(max_ctx), static_cast<size_t>(g.kv_lora_rank));
+    const size_t kv_sc_bytes = CheckedMulBytes(static_cast<size_t>(max_ctx), sizeof(float));
+    const size_t idx_k_bytes =
+        CheckedMul3(static_cast<size_t>(max_ctx), static_cast<size_t>(g.index_head_dim), sizeof(float));
+    const size_t n_blocks = static_cast<size_t>((max_ctx + g.index_kpool - 1) / g.index_kpool);
+    const size_t pool_bytes = CheckedMul3(n_blocks, static_cast<size_t>(g.index_head_dim), sizeof(float));
+
+    size_t off = 0;
+    auto bump = [&](size_t b) -> size_t {
+      const size_t cur = off;
+      off = CheckedAddBytes(off, Align256(b));
+      return cur;
+    };
+
+    const size_t num_layers = static_cast<size_t>(g.num_hidden_layers);
+    const size_t num_mtp = static_cast<size_t>(g.num_nextn_predict_layers);
+    std::vector<size_t> kda_conv_off(num_layers, 0), kda_s_off(num_layers, 0);
+    std::vector<size_t> mla_fp8_off(num_layers, 0), mla_sc_off(num_layers, 0), mla_ik_off(num_layers, 0),
+        mla_ig_off(num_layers, 0), mla_ip_off(num_layers, 0);
+    std::vector<size_t> mtp_fp8_off(num_mtp, 0), mtp_sc_off(num_mtp, 0), mtp_ik_off(num_mtp, 0),
+        mtp_ig_off(num_mtp, 0), mtp_ip_off(num_mtp, 0);
+
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (cfg.layer_types[l] == LayerKind::kLinearKda) {
+        kda_conv_off[l] = bump(CheckedMulBytes(conv_elems, sizeof(float)));
+        kda_s_off[l] = bump(CheckedMulBytes(kda_s_elems, sizeof(float)));
+      } else {
+        mla_fp8_off[l] = bump(kv_fp8_bytes);
+        mla_sc_off[l] = bump(kv_sc_bytes);
+        mla_ik_off[l] = bump(idx_k_bytes);
+        mla_ig_off[l] = bump(idx_k_bytes);
+        mla_ip_off[l] = bump(pool_bytes);
+      }
+    }
+    for (size_t m = 0; m < num_mtp; ++m) {
+      mtp_fp8_off[m] = bump(kv_fp8_bytes);
+      mtp_sc_off[m] = bump(kv_sc_bytes);
+      mtp_ik_off[m] = bump(idx_k_bytes);
+      mtp_ig_off[m] = bump(idx_k_bytes);
+      mtp_ip_off[m] = bump(pool_bytes);
+    }
+    const size_t last_h_off = bump(CheckedMulBytes(static_cast<size_t>(g.hidden_size), sizeof(float)));
+    total_bytes = off;
+    HIP_OK(hipMalloc(&base, total_bytes));
+    HIP_OK(hipMemset(base, 0, total_bytes));
+
+    kda.resize(num_layers);
+    mla.resize(num_layers);
+    for (size_t l = 0; l < num_layers; ++l) {
+      if (cfg.layer_types[l] == LayerKind::kLinearKda) {
+        kda[l].conv_state = reinterpret_cast<float*>(base + kda_conv_off[l]);
+        kda[l].recurrent_state = reinterpret_cast<float*>(base + kda_s_off[l]);
+      } else {
+        mla[l].latent_kv_fp8 = base + mla_fp8_off[l];
+        mla[l].latent_kv_scale = reinterpret_cast<float*>(base + mla_sc_off[l]);
+        mla[l].idx_k = reinterpret_cast<float*>(base + mla_ik_off[l]);
+        mla[l].idx_gate_scores = reinterpret_cast<float*>(base + mla_ig_off[l]);
+        mla[l].idx_kpool = reinterpret_cast<float*>(base + mla_ip_off[l]);
+      }
+    }
+    mtp_mla.resize(num_mtp);
+    for (size_t m = 0; m < num_mtp; ++m) {
+      mtp_mla[m].latent_kv_fp8 = base + mtp_fp8_off[m];
+      mtp_mla[m].latent_kv_scale = reinterpret_cast<float*>(base + mtp_sc_off[m]);
+      mtp_mla[m].idx_k = reinterpret_cast<float*>(base + mtp_ik_off[m]);
+      mtp_mla[m].idx_gate_scores = reinterpret_cast<float*>(base + mtp_ig_off[m]);
+      mtp_mla[m].idx_kpool = reinterpret_cast<float*>(base + mtp_ip_off[m]);
+    }
+    last_hidden = reinterpret_cast<float*>(base + last_h_off);
+  }
+
+  ~Glm5NextDeviceState() { Release(); }
+  Glm5NextDeviceState(const Glm5NextDeviceState&) = delete;
+  Glm5NextDeviceState& operator=(const Glm5NextDeviceState&) = delete;
+  Glm5NextDeviceState(Glm5NextDeviceState&& o) noexcept
+      : cfg(std::move(o.cfg)),
+        max_ctx(o.max_ctx),
+        pos(o.pos),
+        base(o.base),
+        total_bytes(o.total_bytes),
+        kda(std::move(o.kda)),
+        mla(std::move(o.mla)),
+        mtp_mla(std::move(o.mtp_mla)),
+        last_hidden(o.last_hidden) {
+    o.base = nullptr;
+    o.total_bytes = 0;
+    o.last_hidden = nullptr;
+  }
+
+  void Reset(hipStream_t stream = nullptr) {
+    if (base && total_bytes > 0) HIP_OK(hipMemsetAsync(base, 0, total_bytes, stream));
+    pos = 0;
+  }
+
+  void Release() noexcept {
+    if (base) {
+      (void)hipFree(base);
+      base = nullptr;
+    }
+    total_bytes = 0;
+    last_hidden = nullptr;
+  }
+};
+
+// Exact device-side snapshot of KDA conv + recurrent states and last_hidden for MTP speculative rollback.
+struct Glm5NextKdaRollbackBuffer {
+  uint8_t* base = nullptr;
+  size_t total_bytes = 0;
+  size_t conv_bytes = 0;
+  size_t state_bytes = 0;
+  size_t hidden_bytes = 0;
+  int saved_pos = 0;
+  std::vector<size_t> kda_layers;
+
+  Glm5NextKdaRollbackBuffer() = default;
+  explicit Glm5NextKdaRollbackBuffer(const Glm5NextConfig& cfg) {
+    const auto& g = cfg.geom;
+    const size_t conv_elems =
+        CheckedMulBytes(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),
+                        CheckedMulBytes(3u, static_cast<size_t>(g.KdaProjWidth())));
+    const size_t s_elems = CheckedMul3(static_cast<size_t>(g.kda_num_heads), static_cast<size_t>(g.kda_head_dim),
+                                       static_cast<size_t>(g.kda_head_dim));
+    conv_bytes = CheckedMulBytes(conv_elems, sizeof(float));
+    state_bytes = CheckedMulBytes(s_elems, sizeof(float));
+    hidden_bytes = CheckedMulBytes(static_cast<size_t>(g.hidden_size), sizeof(float));
+    for (size_t l = 0; l < cfg.layer_types.size(); ++l) {
+      if (cfg.layer_types[l] == LayerKind::kLinearKda) kda_layers.push_back(l);
+    }
+    const size_t per_layer = CheckedAddBytes(Align256(conv_bytes), Align256(state_bytes));
+    total_bytes = CheckedAddBytes(CheckedMulBytes(kda_layers.size(), per_layer), Align256(hidden_bytes));
+    if (total_bytes > 0) HIP_OK(hipMalloc(&base, total_bytes));
+  }
+  ~Glm5NextKdaRollbackBuffer() {
+    if (base) (void)hipFree(base);
+  }
+  Glm5NextKdaRollbackBuffer(const Glm5NextKdaRollbackBuffer&) = delete;
+  Glm5NextKdaRollbackBuffer& operator=(const Glm5NextKdaRollbackBuffer&) = delete;
+
+  void Capture(const Glm5NextDeviceState& st, hipStream_t stream = nullptr) {
+    saved_pos = st.pos;
+    size_t off = 0;
+    for (size_t l : kda_layers) {
+      if (conv_bytes > 0) {
+        HIP_OK(hipMemcpyAsync(base + off, st.kda[l].conv_state, conv_bytes, hipMemcpyDeviceToDevice, stream));
+      }
+      off += Align256(conv_bytes);
+      HIP_OK(hipMemcpyAsync(base + off, st.kda[l].recurrent_state, state_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(state_bytes);
+    }
+    HIP_OK(hipMemcpyAsync(base + off, st.last_hidden, hidden_bytes, hipMemcpyDeviceToDevice, stream));
+  }
+
+  void Restore(Glm5NextDeviceState& st, hipStream_t stream = nullptr) const {
+    st.pos = saved_pos;
+    size_t off = 0;
+    for (size_t l : kda_layers) {
+      if (conv_bytes > 0) {
+        HIP_OK(hipMemcpyAsync(st.kda[l].conv_state, base + off, conv_bytes, hipMemcpyDeviceToDevice, stream));
+      }
+      off += Align256(conv_bytes);
+      HIP_OK(hipMemcpyAsync(st.kda[l].recurrent_state, base + off, state_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(state_bytes);
+    }
+    HIP_OK(hipMemcpyAsync(st.last_hidden, base + off, hidden_bytes, hipMemcpyDeviceToDevice, stream));
+  }
+};
+
+// Shared activation + EXL3 workspace for Glm5NextGpuModel prefill/decode/MTP passes.
+struct Glm5NextDeviceWorkspace {
+  Glm5NextConfig cfg;
+  int max_r = 0;
+  int max_logit_rows = 0;
+  uint8_t* base = nullptr;
+  size_t total_bytes = 0;
+
+  int* d_tokens = nullptr;            // [max_r]
+  float* streams_a = nullptr;         // [max_r, hc_mult, H]
+  float* streams_b = nullptr;         // [max_r, hc_mult, H]
+  float* h_pre = nullptr;             // [max_r, hc_mult]
+  float* h_post = nullptr;            // [max_r, hc_mult]
+  float* h_res = nullptr;             // [max_r, hc_mult * hc_mult]
+  float* sub_in = nullptr;            // [max_r, H]
+  float* sub_norm = nullptr;          // [max_r, H]
+  float* sub_out = nullptr;           // [max_r, H]
+
+  // KDA scratch.
+  float* kda_qkv = nullptr;           // [max_r, 3 * kw]
+  float* kda_qkv_conv = nullptr;      // [max_r, 3 * kw]
+  float* kda_fa = nullptr;            // [max_r, max_kda_rank]
+  float* kda_f = nullptr;             // [max_r, kw]
+  float* kda_ga = nullptr;            // [max_r, max_kda_rank]
+  float* kda_g = nullptr;             // [max_r, kw]
+  float* kda_beta = nullptr;          // [max_r, kda_num_heads]
+  float* kda_log_decay = nullptr;     // [max_r, kw]
+  float* kda_attn_out = nullptr;      // [max_r, kw]
+
+  // MLA + DSA scratch.
+  float* mla_q_lora = nullptr;        // [max_r, q_lora_rank]
+  float* mla_q = nullptr;             // [max_r, MlaQWidth()]
+  float* mla_c_kv = nullptr;          // [max_r, kv_lora_rank]
+  float* mla_attn_out = nullptr;      // [max_r, MlaVWidth()]
+  float* dsa_q_idx = nullptr;         // [max_r, IndexerQWidth()]
+  float* dsa_weights = nullptr;       // [max_r, index_n_heads]
+  float* dsa_k_tmp = nullptr;         // [max_r, index_head_dim]
+  float* dsa_gate_tmp = nullptr;      // [max_r, index_head_dim]
+  float* dsa_block_scores = nullptr;  // [max_blocks]
+  int* dsa_sel_indices = nullptr;     // [max_ctx_sel]
+  int* d_positions = nullptr;         // [max_r]
+
+  // MLP / MoE / MTP / Logits scratch.
+  float* router_logits = nullptr;     // [max_r, n_routed_experts]
+  int* topk_ids = nullptr;            // [max_r, top_k]
+  float* topk_weights = nullptr;      // [max_r, top_k]
+  float* mlp_g = nullptr;             // [max_r, max_inter]
+  float* mlp_u = nullptr;             // [max_r, max_inter]
+  float* mlp_mid = nullptr;           // [max_r, max_inter]
+  float* moe_routed_out = nullptr;    // [max_r, top_k, H]
+  float* moe_shared_out = nullptr;    // [max_r, H]
+  float* mtp_cat = nullptr;           // [max_r, 2 * H]
+  float* collapse_w = nullptr;        // [hc_mult] = 1 / hc_mult
+  float* logits = nullptr;            // [max_r, vocab]
+
+  Glm5NextExl3Scratch exl3;
+
+  Glm5NextDeviceWorkspace() = default;
+  Glm5NextDeviceWorkspace(const Glm5NextConfig& c, int max_rows, int max_ctx, int max_kda_rank = 256,
+                          int max_logit_r = 0)
+      : cfg(c), max_r(std::max(1, max_rows)),
+        max_logit_rows(max_logit_r > 0 ? std::min(std::max(1, max_rows), max_logit_r) : std::max(1, max_rows)) {
+    const auto& g = cfg.geom;
+    if (!g.IsValid() || max_ctx <= 0) throw std::invalid_argument("glm5_next ws: invalid config or max_ctx");
+    const size_t R = static_cast<size_t>(max_r);
+    const size_t H = static_cast<size_t>(g.hidden_size);
+    const size_t M = static_cast<size_t>(g.mhc ? g.hc_mult : 1);
+    const size_t kw = static_cast<size_t>(g.KdaProjWidth());
+    const size_t max_inter = static_cast<size_t>(
+        std::max({g.intermediate_size, g.moe_intermediate_size, std::max(1, g.n_shared_experts) * g.moe_intermediate_size}));
+    const size_t max_blocks = static_cast<size_t>((max_ctx + g.index_kpool - 1) / g.index_kpool);
+    size_t max_io = std::max({H, 3u * kw, static_cast<size_t>(g.MlaQWidth()), static_cast<size_t>(g.MlaVWidth()),
+                              static_cast<size_t>(g.IndexerQWidth()), max_inter, static_cast<size_t>(g.vocab_size),
+                              2u * H});
+    if (cfg.has_vision) {
+      const auto& v = cfg.vision;
+      max_io = std::max({max_io, static_cast<size_t>(v.hidden_size), static_cast<size_t>(3 * v.hidden_size),
+                         static_cast<size_t>(v.intermediate_size), static_cast<size_t>(v.out_hidden_size),
+                         static_cast<size_t>(v.projection_intermediate_size)});
+    }
+    const size_t io_blocks = Align256(max_io) / 128 + 2;
+    const int exl3_r = std::min(max_r, 4);
+
+    size_t off = 0;
+    auto bump = [&](size_t bytes) -> size_t {
+      const size_t cur = off;
+      off = CheckedAddBytes(off, Align256(bytes));
+      return cur;
+    };
+
+    const size_t o_tok = bump(R * sizeof(int));
+    const size_t o_sa = bump(R * M * H * sizeof(float));
+    const size_t o_sb = bump(R * M * H * sizeof(float));
+    const size_t o_hpre = bump(R * M * sizeof(float));
+    const size_t o_hpost = bump(R * M * sizeof(float));
+    const size_t o_hres = bump(R * M * M * sizeof(float));
+    const size_t o_sin = bump(R * H * sizeof(float));
+    const size_t o_snorm = bump(R * H * sizeof(float));
+    const size_t o_sout = bump(R * H * sizeof(float));
+
+    const size_t o_kqkv = bump(R * 3 * kw * sizeof(float));
+    const size_t o_kqkv_c = bump(R * 3 * kw * sizeof(float));
+    const size_t o_kfa = bump(R * static_cast<size_t>(max_kda_rank) * sizeof(float));
+    const size_t o_kf = bump(R * kw * sizeof(float));
+    const size_t o_kga = bump(R * static_cast<size_t>(max_kda_rank) * sizeof(float));
+    const size_t o_kg = bump(R * kw * sizeof(float));
+    const size_t o_kb = bump(R * static_cast<size_t>(g.kda_num_heads) * sizeof(float));
+    const size_t o_kld = bump(R * kw * sizeof(float));
+    const size_t o_kout = bump(R * kw * sizeof(float));
+
+    const size_t o_mq_lo = bump(R * static_cast<size_t>(g.q_lora_rank) * sizeof(float));
+    const size_t o_mq = bump(R * static_cast<size_t>(g.MlaQWidth()) * sizeof(float));
+    const size_t o_mckv = bump(R * static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
+    const size_t o_mout = bump(R * static_cast<size_t>(g.MlaVWidth()) * sizeof(float));
+    const size_t o_dq = bump(R * static_cast<size_t>(g.IndexerQWidth()) * sizeof(float));
+    const size_t o_dw = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(float));
+    const size_t o_dk = bump(R * static_cast<size_t>(g.index_head_dim) * sizeof(float));
+    const size_t o_dg = bump(R * static_cast<size_t>(g.index_head_dim) * sizeof(float));
+    const size_t o_dbs = bump(max_blocks * sizeof(float));
+    const size_t o_dsel = bump(static_cast<size_t>(std::max(max_ctx, g.index_n_heads)) * sizeof(int));
+    const size_t o_pos = bump(R * sizeof(int));
+
+    const size_t o_rlog = bump(R * static_cast<size_t>(std::max(1, g.n_routed_experts)) * sizeof(float));
+    const size_t o_tkid = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * sizeof(int));
+    const size_t o_tkw = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * sizeof(float));
+    const size_t o_mg = bump(R * max_inter * sizeof(float));
+    const size_t o_mu = bump(R * max_inter * sizeof(float));
+    const size_t o_mmid = bump(R * max_inter * sizeof(float));
+    const size_t o_mrout = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * H * sizeof(float));
+    const size_t o_msh = bump(R * H * sizeof(float));
+    const size_t o_mcat = bump(R * 2 * H * sizeof(float));
+    const size_t o_cw = bump(M * sizeof(float));
+    const size_t o_log = bump(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(g.vocab_size) * sizeof(float));
+
+    const size_t o_exh = bump(static_cast<size_t>(exl3_r) * max_io * sizeof(__half));
+    const size_t o_epart = bump(static_cast<size_t>(exl3_r) * max_io * sizeof(float));
+    const size_t o_edone = bump(io_blocks * sizeof(unsigned));
+    const size_t o_ejob = bump(sizeof(crucible::LinJob));
+    const size_t o_eitem = bump(io_blocks * sizeof(crucible::GemvItem));
+    const size_t o_ein = bump(static_cast<size_t>(exl3_r) * io_blocks * sizeof(crucible::XfItem));
+    const size_t o_eout = bump(static_cast<size_t>(exl3_r) * io_blocks * sizeof(crucible::XfItem));
+
+    total_bytes = off;
+    HIP_OK(hipMalloc(&base, total_bytes));
+    HIP_OK(hipMemset(base, 0, total_bytes));
+
+    d_tokens = reinterpret_cast<int*>(base + o_tok);
+    streams_a = reinterpret_cast<float*>(base + o_sa);
+    streams_b = reinterpret_cast<float*>(base + o_sb);
+    h_pre = reinterpret_cast<float*>(base + o_hpre);
+    h_post = reinterpret_cast<float*>(base + o_hpost);
+    h_res = reinterpret_cast<float*>(base + o_hres);
+    sub_in = reinterpret_cast<float*>(base + o_sin);
+    sub_norm = reinterpret_cast<float*>(base + o_snorm);
+    sub_out = reinterpret_cast<float*>(base + o_sout);
+
+    kda_qkv = reinterpret_cast<float*>(base + o_kqkv);
+    kda_qkv_conv = reinterpret_cast<float*>(base + o_kqkv_c);
+    kda_fa = reinterpret_cast<float*>(base + o_kfa);
+    kda_f = reinterpret_cast<float*>(base + o_kf);
+    kda_ga = reinterpret_cast<float*>(base + o_kga);
+    kda_g = reinterpret_cast<float*>(base + o_kg);
+    kda_beta = reinterpret_cast<float*>(base + o_kb);
+    kda_log_decay = reinterpret_cast<float*>(base + o_kld);
+    kda_attn_out = reinterpret_cast<float*>(base + o_kout);
+
+    mla_q_lora = reinterpret_cast<float*>(base + o_mq_lo);
+    mla_q = reinterpret_cast<float*>(base + o_mq);
+    mla_c_kv = reinterpret_cast<float*>(base + o_mckv);
+    mla_attn_out = reinterpret_cast<float*>(base + o_mout);
+    dsa_q_idx = reinterpret_cast<float*>(base + o_dq);
+    dsa_weights = reinterpret_cast<float*>(base + o_dw);
+    dsa_k_tmp = reinterpret_cast<float*>(base + o_dk);
+    dsa_gate_tmp = reinterpret_cast<float*>(base + o_dg);
+    dsa_block_scores = reinterpret_cast<float*>(base + o_dbs);
+    dsa_sel_indices = reinterpret_cast<int*>(base + o_dsel);
+    d_positions = reinterpret_cast<int*>(base + o_pos);
+
+    router_logits = reinterpret_cast<float*>(base + o_rlog);
+    topk_ids = reinterpret_cast<int*>(base + o_tkid);
+    topk_weights = reinterpret_cast<float*>(base + o_tkw);
+    mlp_g = reinterpret_cast<float*>(base + o_mg);
+    mlp_u = reinterpret_cast<float*>(base + o_mu);
+    mlp_mid = reinterpret_cast<float*>(base + o_mmid);
+    moe_routed_out = reinterpret_cast<float*>(base + o_mrout);
+    moe_shared_out = reinterpret_cast<float*>(base + o_msh);
+    mtp_cat = reinterpret_cast<float*>(base + o_mcat);
+    collapse_w = reinterpret_cast<float*>(base + o_cw);
+    logits = reinterpret_cast<float*>(base + o_log);
+
+    std::vector<float> cw_host(M, 1.0f / static_cast<float>(M));
+    HIP_OK(hipMemcpy(collapse_w, cw_host.data(), M * sizeof(float), hipMemcpyHostToDevice));
+
+    exl3.max_io = max_io;
+    exl3.exl3_r = exl3_r;
+    exl3.xh = reinterpret_cast<__half*>(base + o_exh);
+    exl3.partial = reinterpret_cast<float*>(base + o_epart);
+    exl3.done = reinterpret_cast<unsigned*>(base + o_edone);
+    exl3.jobs = reinterpret_cast<crucible::LinJob*>(base + o_ejob);
+    exl3.items = reinterpret_cast<crucible::GemvItem*>(base + o_eitem);
+    exl3.in_xf = reinterpret_cast<crucible::XfItem*>(base + o_ein);
+    exl3.out_xf = reinterpret_cast<crucible::XfItem*>(base + o_eout);
+  }
+
+  ~Glm5NextDeviceWorkspace() { Release(); }
+  Glm5NextDeviceWorkspace(const Glm5NextDeviceWorkspace&) = delete;
+  Glm5NextDeviceWorkspace& operator=(const Glm5NextDeviceWorkspace&) = delete;
+
+  void Release() noexcept {
+    if (base) {
+      (void)hipFree(base);
+      base = nullptr;
+    }
+    total_bytes = 0;
+  }
+};
+
+}  // namespace crucible::glm5next

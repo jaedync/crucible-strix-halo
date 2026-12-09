@@ -7,11 +7,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
-#include "gpu_kda_kernels.h"
-#include "gpu_mhc_kernels.h"
-#include "gpu_mla_dsa_kernels.h"
-#include "gpu_moe_kernels.h"
-#include "gpu_vision_kernels.h"
+#include "gpu_model.h"
 
 namespace crucible::glm5next {
 
@@ -232,6 +228,23 @@ void LaunchGlm5NextAddInplace(float* dst, const float* src, size_t n, hipStream_
   hipLaunchKernelGGL(Glm5NextAddInplaceKernel, dim3(grid), dim3(256), 0, stream, dst, src, n);
 }
 
+std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const std::vector<int>& tokens,
+                                        const std::vector<float>* image_embeds, Glm5NextDeviceState& st,
+                                        Glm5NextDeviceWorkspace& ws, bool last_row_only, hipStream_t stream,
+                                        int* image_embed_cursor) {
+  return Glm5NextForwardTokensGpu(dw, tokens, image_embeds, st, ws, last_row_only, stream, image_embed_cursor);
+}
+
+std::vector<float> RunGlm5NextVisionTu(const Glm5NextDeviceWeights& dw, const float* h_pixels_cthw, int grid_h,
+                                       int grid_w, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
+  return Glm5NextEncodeVisionGpu(dw, h_pixels_cthw, grid_h, grid_w, ws, stream);
+}
+
+Glm5NextMtpDraftResult RunGlm5NextMtpDraftTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                            int anchor_token, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
+  return Glm5NextProposeMtpDraftGpu(dw, st, anchor_token, ws, stream);
+}
+
 // Kernel-table anchor referenced by glm5next_ffi.hip so the linker retains every glm5next gfx1151 kernel
 // inside libcrucible_glm5next.so for kernel_regs.py zero-spill verification and runtime dispatch.
 const void* Glm5NextKernelTableAnchor() noexcept {
@@ -263,6 +276,9 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&LaunchGlm5NextVisionSpatialGather),
       reinterpret_cast<const void*>(&LaunchGlm5NextLayerNorm),
       reinterpret_cast<const void*>(&LaunchGlm5NextAddInplace),
+      reinterpret_cast<const void*>(&RunGlm5NextForwardTu),
+      reinterpret_cast<const void*>(&RunGlm5NextVisionTu),
+      reinterpret_cast<const void*>(&RunGlm5NextMtpDraftTu),
   };
   return kTable;
 }
