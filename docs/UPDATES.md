@@ -17,7 +17,7 @@ The updater in `v0.42.13` and earlier downloads only `build/engine/crucible` and
   git fetch --tags && git checkout v0.43.0 && ./install.sh engine && ./crucible service install
   ```
 
-- **Source build install** (requires Rust `cargo` 1.88 or newer):
+- **Source build install** (requires Rust `cargo` 1.91 or newer):
 
   ```sh
   git fetch --tags && git checkout v0.43.0 && make -j8 engine crucible && ./crucible service install

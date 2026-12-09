@@ -3,6 +3,7 @@ name = "crucible-ffi"
 version = "0.1.0"
 description = "Safe Rust wrappers over the Crucible engine C ABI (engine/ffi/crucible_c_api.h)"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 build = "build.rs"

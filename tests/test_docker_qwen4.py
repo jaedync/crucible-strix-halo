@@ -1,4 +1,4 @@
-"""The zero-Python Docker image builds the unified Rust crucible binary (with a Rust >= 1.88 toolchain
+"""The zero-Python Docker image builds the unified Rust crucible binary (with a Rust >= 1.91 toolchain, the workspace rust-version
 and static image codecs) plus per-family engine plugins (libcrucible_qwen4.so and libcrucible_flashnext.so)
 with CMake/Ninja, and ships no Python in its runtime stage."""
 import re
@@ -17,7 +17,9 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert re.search(r"apt-get install [^\n]*\bcmake\b", dockerfile)
     assert re.search(r"apt-get install [^\n]*\bninja-build\b", dockerfile)
-    assert re.search(r"ARG RUST_IMAGE=docker\.io/library/rust:1\.(?:8[89]|9\d|\d{3})", dockerfile)
+    # crucible-chat uses str::floor_char_boundary (stable in 1.91); keep the image at or above the
+    # workspace rust-version.
+    assert re.search(r"ARG RUST_IMAGE=docker\.io/library/rust:1\.(?:9[1-9]|\d{3})", dockerfile)
     assert "libjpeg62-turbo-dev" in dockerfile
     assert "zlib1g-dev" in dockerfile
     assert "libwebp-dev" in dockerfile

@@ -7,6 +7,8 @@ default-members = ["crucible-ffi", "crucible-chat", "crucible-server"]
 
 [workspace.package]
 edition = "2021"
+# crucible-chat uses str::floor_char_boundary (stable in 1.91).
+rust-version = "1.91"
 license = "Apache-2.0"
 publish = false
 
