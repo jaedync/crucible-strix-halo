@@ -11,10 +11,12 @@ Geometry, configuration parser, 128 GB UMA arena and slot-memory planner, and pu
 - `vision_ref.h`: exact host FP32 reference implementation for `glm5_next_vision` (3D patch embed, 24-layer ViT with 2D RoPE and biased QKV/MLP, `2x2` spatial downsample/merge, and clamped-SwiGLU projector to text hidden width).
 - `tensors.h`: canonical 151,554-tensor inventory (`ExpectedGlm5NextTensorNames`) and strict-FP32 precision table (`IsStrictFp32Tensor`) matching `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`.
 - `pack_reader.h`: fail-closed EXL3 `mul1` and dense BF16/F16/F32 checkpoint validator (`ValidateGlm5NextPack`) and host FP32 tensor loader (`LoadTensorF32`).
+- `gpu_mhc_kernels.h`, `gpu_kda_kernels.h`, `gpu_mla_dsa_kernels.h`, `gpu_moe_kernels.h`, `gpu_vision_kernels.h`: standalone Wave32 `gfx1151` HIP kernels for all five GLM-5.3-Flash blocks (`SCRATCH=0`).
+- `glm5next_kernels_tu.hip`: standalone `gfx1151` translation unit launching all `glm5_next` kernels for `libcrucible_glm5next.so`.
 
 ## Invariants
 
-- Every header in `engine/model/glm5next/` stays pure host C++20 with zero HIP dependency in Phase 1A.
+- Pure-host headers (`geometry.h`, `config.h`, `arena_plan.h`, `cpu_ref.h`, `vision_ref.h`, `tensors.h`, `pack_reader.h`) carry zero HIP dependency and compile on CPU-only hosts under ASan+UBSan.
 - `geometry.h` is a leaf and includes only C++ standard library headers.
 - Includes stay within `model/glm5next/` and lower ranks (`gfx1151/`, `exl3/`).
 - No cross-family includes into `model/flashnext/` or `model/inkling2/`, and zero edits to `engine/engine.hip`.

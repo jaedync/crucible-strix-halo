@@ -519,9 +519,9 @@ add_custom_command(
 add_custom_target(crucible_plugin_inkling2 DEPENDS "${CRUCIBLE_PLUGIN_INKLING2_SO}")
 
 # ---------------------------------------------------------------------------
-# 7. GLM-5.3-Flash (glm5_next) per-family dynamic engine plugin (Phase 1A):
+# 7. GLM-5.3-Flash (glm5_next) per-family dynamic engine plugin (Phase 1A/1B):
+#    - crucible_plugin_glm5next: lib/libcrucible_glm5next.so (HIP gfx1151, independent of engine.hip)
 #    - crucible_plugin_glm5next_host: lib/libcrucible_glm5next_host.so (pure host C++20 for CPU CI dlopen tests)
-#    (Phase 1B adds lib/libcrucible_glm5next.so HIP gfx1151 plugin independent of engine.hip.)
 # ---------------------------------------------------------------------------
 add_library(crucible_plugin_v1_glm5next_obj OBJECT engine/ffi/plugin_v1.cc)
 target_compile_options(crucible_plugin_v1_glm5next_obj PRIVATE -O2 -g -fPIC -fvisibility=hidden)
@@ -550,3 +550,30 @@ target_include_directories(glm5next_plugin_abi_test PRIVATE "${CMAKE_SOURCE_DIR}
 target_link_libraries(glm5next_plugin_abi_test PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME glm5next_plugin_abi_test
          COMMAND glm5next_plugin_abi_test "$<TARGET_FILE:crucible_plugin_glm5next_host>")
+
+add_hip_tu(crucible_glm5next_kernels engine/model/glm5next/glm5next_kernels_tu.hip GLM5NEXT_KERNELS_OBJ)
+add_hip_tu(crucible_glm5next_ffi     engine/ffi/glm5next_ffi.hip              GLM5NEXT_FFI_OBJ)
+
+set(CRUCIBLE_PLUGIN_GLM5NEXT_SO "${CMAKE_BINARY_DIR}/lib/libcrucible_glm5next.so")
+add_custom_command(
+  OUTPUT "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
+  COMMAND "${HIPCC}" -shared -fPIC --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          $<TARGET_OBJECTS:crucible_plugin_v1_glm5next_obj>
+          $<TARGET_OBJECTS:crucible_c_api>
+          "${GLM5NEXT_FFI_OBJ}"
+          "${GLM5NEXT_KERNELS_OBJ}"
+          -Wl,--start-group
+          "$<TARGET_FILE:crucible_host>"
+          -Wl,--end-group
+          "-Wl,--version-script=${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}"
+  DEPENDS crucible_plugin_v1_glm5next_obj crucible_c_api crucible_glm5next_ffi crucible_glm5next_kernels crucible_host
+          "${GLM5NEXT_FFI_OBJ}" "${GLM5NEXT_KERNELS_OBJ}"
+          "${CMAKE_SOURCE_DIR}/engine/ffi/plugin_v1.map"
+          $<TARGET_OBJECTS:crucible_plugin_v1_glm5next_obj> $<TARGET_OBJECTS:crucible_c_api>
+  COMMENT "LINK ${CRUCIBLE_PLUGIN_GLM5NEXT_SO} (crucible_plugin_v1 family=glm5next)"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(crucible_plugin_glm5next DEPENDS "${CRUCIBLE_PLUGIN_GLM5NEXT_SO}")
