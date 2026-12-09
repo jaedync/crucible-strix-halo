@@ -105,16 +105,16 @@ struct Glm5NextDeviceKdaWeights {
   Glm5NextLinearRef o_proj;     // kw -> H
   const float* o_norm = nullptr;
   bool o_norm_per_head = true;
-  const float* f_a_w = nullptr;  // [f_rank, H]
-  const float* f_b_w = nullptr;  // [kw, f_rank]
+  const __half* f_a_w_f16 = nullptr;  // [f_rank, H] F16
+  const __half* f_b_w_f16 = nullptr;  // [kw, f_rank] F16
   int f_rank = 0;
-  const float* g_a_w = nullptr;  // [g_rank, H]
-  const float* g_b_w = nullptr;  // [kw, g_rank]
+  const __half* g_a_w_f16 = nullptr;  // [g_rank, H] F16
+  const __half* g_b_w_f16 = nullptr;  // [kw, g_rank] F16
   int g_rank = 0;
-  const float* a_log = nullptr;    // [kda_num_heads]
-  const float* b_proj = nullptr;   // [kda_num_heads, H]
-  const float* conv1d = nullptr;   // [3 * kw, kernel_size]
-  const float* dt_bias = nullptr;  // [kw] or [kda_num_heads]
+  const float* a_log = nullptr;       // [kda_num_heads]
+  const __half* b_proj_f16 = nullptr; // [kda_num_heads, H] F16
+  const float* conv1d = nullptr;      // [3 * kw, kernel_size]
+  const float* dt_bias = nullptr;     // [kw] or [kda_num_heads]
   bool dt_bias_per_head = false;
 };
 
@@ -124,21 +124,21 @@ struct Glm5NextDeviceMlaWeights {
   Glm5NextLinearRef q_b_proj;            // q_lora_rank -> num_heads * qk_dim
   Glm5NextLinearRef kv_a_proj;           // H -> kv_lora_rank
   const float* kv_a_norm = nullptr;      // [kv_lora_rank]
-  const float* w_uk = nullptr;           // [num_heads, qk_nope_head_dim, kv_lora_rank]
-  const float* w_uv = nullptr;           // [num_heads, v_head_dim, kv_lora_rank]
+  const __half* w_uk_f16 = nullptr;      // [num_heads, qk_nope_head_dim, kv_lora_rank] F16 (native sc_2.60bpw!)
+  const __half* w_uv_f16 = nullptr;      // [num_heads, v_head_dim, kv_lora_rank] F16
   Glm5NextLinearRef o_proj;              // num_heads * v_dim -> H
   // DSA pooled Lightning Indexer.
   Glm5NextLinearRef idx_wq_b;            // q_lora_rank -> index_n_heads * index_head_dim
-  const float* idx_wk = nullptr;         // [index_head_dim, H]
-  const float* idx_k_norm_w = nullptr;   // [index_head_dim]
-  const float* idx_k_norm_b = nullptr;   // [index_head_dim]
-  const float* idx_weights_proj = nullptr;  // [index_n_heads, H]
-  const float* idx_compress_ape = nullptr;  // [index_kpool, index_head_dim]
-  const float* idx_compress_gate = nullptr; // [index_head_dim, H]
+  const __half* idx_wk_f16 = nullptr;         // [index_head_dim, H] F16
+  const float* idx_k_norm_w = nullptr;        // [index_head_dim]
+  const float* idx_k_norm_b = nullptr;        // [index_head_dim]
+  const __half* idx_weights_proj_f16 = nullptr;  // [index_n_heads, H] F16
+  const float* idx_compress_ape = nullptr;       // [index_kpool, index_head_dim]
+  const __half* idx_compress_gate_f16 = nullptr; // [index_head_dim, H] F16
 };
 
 struct Glm5NextDeviceMoeWeights {
-  const float* router_w = nullptr;         // [n_routed_experts, H]
+  const __half* router_w_f16 = nullptr;    // [n_routed_experts, H] F16
   const float* correction_bias = nullptr;  // [n_routed_experts]
   bool has_shared = false;
   bool all_experts_exl3 = false;
@@ -266,6 +266,50 @@ inline size_t TensorBf16Bytes(st::Checkpoint& ck, const std::string& name) {
   return Align256(CheckedMulBytes(TensorElemCount(ti, name), sizeof(uint16_t)));
 }
 
+inline size_t TensorF16Bytes(st::Checkpoint& ck, const std::string& name) {
+  const st::TensorInfo ti = ck.Info(name);
+  return Align256(CheckedMulBytes(TensorElemCount(ti, name), sizeof(uint16_t)));
+}
+
+inline uint16_t HostF32ToF16Bits(float f) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  const uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+  }
+  const int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  if (e <= 0) {
+    if (e < -10) return sign;
+    const uint32_t m = mant | 0x800000u;
+    const int shift = 14 - e;
+    const uint32_t half_bit = 1u << (shift - 1);
+    const uint32_t rounded = (m + half_bit - 1u + ((m >> shift) & 1u)) >> shift;
+    return static_cast<uint16_t>(sign | rounded);
+  }
+  const uint32_t rounded = mant + 0x0FFFu + ((mant >> 13) & 1u);
+  if (rounded & 0x800000u) {
+    if (e + 1 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e + 1) << 10));
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (rounded >> 13));
+}
+
+inline const __half* UploadTensorF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
+  const st::TensorInfo ti = ck.Info(name);
+  const size_t elems = TensorElemCount(ti, name);
+  if (ti.dtype == "F16") {
+    return reinterpret_cast<const __half*>(arena.UploadRaw(ck.Data(name), CheckedMulBytes(elems, sizeof(uint16_t))));
+  }
+  const auto f32 = LoadTensorF32(ck, name, elems);
+  std::vector<uint16_t> f16(elems);
+  for (size_t i = 0; i < elems; ++i) f16[i] = HostF32ToF16Bits(f32[i]);
+  return reinterpret_cast<const __half*>(arena.UploadVector(f16));
+}
+
 inline const uint16_t* UploadTensorBf16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
   const st::TensorInfo ti = ck.Info(name);
   const size_t elems = TensorElemCount(ti, name);
@@ -322,27 +366,40 @@ inline Glm5NextLinearRef UploadLinear(st::Checkpoint& ck, Glm5NextDeviceArena& a
   return ref;
 }
 
-inline void UploadSplitKvB(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
-                           const Glm5NextGeometry& g, const float*& out_w_uk, const float*& out_w_uv) {
+inline void UploadSplitKvBF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
+                              const Glm5NextGeometry& g, const __half*& out_w_uk, const __half*& out_w_uv) {
   const int H = g.num_attention_heads;
   const int Dk = g.qk_nope_head_dim;
   const int Dv = g.v_head_dim;
   const int R = g.kv_lora_rank;
   const size_t total = CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dk + Dv), static_cast<size_t>(R));
-  const auto full = LoadTensorF32(ck, name, total);
+  const st::TensorInfo ti = ck.Info(name);
 
-  std::vector<float> uk(CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dk), static_cast<size_t>(R)));
-  std::vector<float> uv(CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dv), static_cast<size_t>(R)));
-  for (int h = 0; h < H; ++h) {
-    const float* src = full.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
-    std::memcpy(uk.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk) * static_cast<size_t>(R), src,
-                static_cast<size_t>(Dk) * static_cast<size_t>(R) * sizeof(float));
-    std::memcpy(uv.data() + static_cast<size_t>(h) * static_cast<size_t>(Dv) * static_cast<size_t>(R),
-                src + static_cast<size_t>(Dk) * static_cast<size_t>(R),
-                static_cast<size_t>(Dv) * static_cast<size_t>(R) * sizeof(float));
+  std::vector<uint16_t> uk(CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dk), static_cast<size_t>(R)));
+  std::vector<uint16_t> uv(CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dv), static_cast<size_t>(R)));
+  if (ti.dtype == "F16") {
+    const auto* raw = reinterpret_cast<const uint16_t*>(ck.Data(name));
+    for (int h = 0; h < H; ++h) {
+      const uint16_t* src = raw + static_cast<size_t>(h) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
+      std::memcpy(uk.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk) * static_cast<size_t>(R), src,
+                  static_cast<size_t>(Dk) * static_cast<size_t>(R) * sizeof(uint16_t));
+      std::memcpy(uv.data() + static_cast<size_t>(h) * static_cast<size_t>(Dv) * static_cast<size_t>(R),
+                  src + static_cast<size_t>(Dk) * static_cast<size_t>(R),
+                  static_cast<size_t>(Dv) * static_cast<size_t>(R) * sizeof(uint16_t));
+    }
+  } else {
+    const auto full = LoadTensorF32(ck, name, total);
+    for (int h = 0; h < H; ++h) {
+      const float* src = full.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
+      uint16_t* duk = uk.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk) * static_cast<size_t>(R);
+      uint16_t* duv = uv.data() + static_cast<size_t>(h) * static_cast<size_t>(Dv) * static_cast<size_t>(R);
+      for (size_t i = 0; i < static_cast<size_t>(Dk) * static_cast<size_t>(R); ++i) duk[i] = HostF32ToF16Bits(src[i]);
+      const float* src_v = src + static_cast<size_t>(Dk) * static_cast<size_t>(R);
+      for (size_t i = 0; i < static_cast<size_t>(Dv) * static_cast<size_t>(R); ++i) duv[i] = HostF32ToF16Bits(src_v[i]);
+    }
   }
-  out_w_uk = arena.UploadVector(uk);
-  out_w_uv = arena.UploadVector(uv);
+  out_w_uk = reinterpret_cast<const __half*>(arena.UploadVector(uk));
+  out_w_uv = reinterpret_cast<const __half*>(arena.UploadVector(uv));
 }
 
 }  // namespace detail
@@ -400,21 +457,21 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), exl3, false, false));
     a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank, exl3, false, false));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "kv_a_layernorm.weight"));
-    a2_bytes = CheckedAddBytes(a2_bytes, Align256(CheckedMul4(static_cast<size_t>(g.num_attention_heads), static_cast<size_t>(g.qk_nope_head_dim), static_cast<size_t>(g.kv_lora_rank), sizeof(float))));
-    a2_bytes = CheckedAddBytes(a2_bytes, Align256(CheckedMul4(static_cast<size_t>(g.num_attention_heads), static_cast<size_t>(g.v_head_dim), static_cast<size_t>(g.kv_lora_rank), sizeof(float))));
+    a2_bytes = CheckedAddBytes(a2_bytes, Align256(CheckedMul4(static_cast<size_t>(g.num_attention_heads), static_cast<size_t>(g.qk_nope_head_dim), static_cast<size_t>(g.kv_lora_rank), sizeof(uint16_t))));
+    a2_bytes = CheckedAddBytes(a2_bytes, Align256(CheckedMul4(static_cast<size_t>(g.num_attention_heads), static_cast<size_t>(g.v_head_dim), static_cast<size_t>(g.kv_lora_rank), sizeof(uint16_t))));
     a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, false, false));
     a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false));
-    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "indexer.wk.weight"));
+    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF16Bytes(ck, ap + "indexer.wk.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "indexer.k_norm.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "indexer.k_norm.bias"));
-    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "indexer.weights_proj.weight"));
+    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF16Bytes(ck, ap + "indexer.weights_proj.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "indexer.index_kpool_compress_ape"));
-    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + "indexer.index_kpool_compress_gate"));
+    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF16Bytes(ck, ap + "indexer.index_kpool_compress_gate"));
   };
 
   auto size_moe = [&](const std::string& lp) -> size_t {
     const std::string mp = lp + "mlp.";
-    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, mp + "gate.weight"));
+    a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF16Bytes(ck, mp + "gate.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, mp + "gate.e_score_correction_bias"));
     a2_bytes = CheckedAddBytes(
         a2_bytes, Align256(CheckedMulBytes(static_cast<size_t>(g.n_routed_experts), sizeof(Glm5NextDeviceExpert))));
@@ -451,9 +508,11 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
       const int kw = g.KdaProjWidth();
       a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, ap + "qkv_proj", g.hidden_size, 3 * kw, exl3, false, false));
       a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, ap + "o_proj", kw, g.hidden_size, exl3, false, false));
-      for (const char* t : {"o_norm.weight", "f_a_proj.weight", "f_b_proj.weight", "g_a_proj.weight",
-                            "g_b_proj.weight", "A_log", "b_proj.weight", "conv1d.weight", "dt_bias"}) {
+      for (const char* t : {"o_norm.weight", "A_log", "conv1d.weight", "dt_bias"}) {
         a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, ap + t));
+      }
+      for (const char* t : {"f_a_proj.weight", "f_b_proj.weight", "g_a_proj.weight", "g_b_proj.weight", "b_proj.weight"}) {
+        a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF16Bytes(ck, ap + t));
       }
       const int fr = static_cast<int>(ck.Info(ap + "f_a_proj.weight").shape[0]);
       const int gr = static_cast<int>(ck.Info(ap + "g_a_proj.weight").shape[0]);
@@ -542,22 +601,22 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     out.q_b_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), exl3, false, false);
     out.kv_a_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank, exl3, false, false);
     out.kv_a_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "kv_a_layernorm.weight");
-    detail::UploadSplitKvB(ck, dw.arena2_small_embed, ap + "kv_b_proj.weight", g, out.w_uk, out.w_uv);
+    detail::UploadSplitKvBF16(ck, dw.arena2_small_embed, ap + "kv_b_proj.weight", g, out.w_uk_f16, out.w_uv_f16);
     out.o_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, false, false);
     out.idx_wq_b = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false);
-    out.idx_wk = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.wk.weight");
+    out.idx_wk_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.wk.weight");
     out.idx_k_norm_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.k_norm.weight");
     out.idx_k_norm_b = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.k_norm.bias");
-    out.idx_weights_proj = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.weights_proj.weight");
+    out.idx_weights_proj_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.weights_proj.weight");
     out.idx_compress_ape = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_ape");
-    out.idx_compress_gate = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_gate");
+    out.idx_compress_gate_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_gate");
   };
 
   size_t moe_arena_idx = 0;
   auto upload_moe = [&](const std::string& lp, Glm5NextDeviceMoeWeights& out) {
     const std::string mp = lp + "mlp.";
     Glm5NextDeviceArena& ma = dw.arena0_moe_layers[moe_arena_idx++];
-    out.router_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, mp + "gate.weight");
+    out.router_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, mp + "gate.weight");
     out.correction_bias = detail::UploadTensorF32(ck, dw.arena2_small_embed, mp + "gate.e_score_correction_bias");
     out.has_shared = (g.n_shared_experts > 0);
     if (out.has_shared) {
@@ -611,13 +670,13 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
       dst.kda.o_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "o_norm.weight");
       dst.kda.o_norm_per_head = (ck.Info(ap + "o_norm.weight").shape[0] == g.kda_head_dim);
       dst.kda.f_rank = static_cast<int>(ck.Info(ap + "f_a_proj.weight").shape[0]);
-      dst.kda.f_a_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "f_a_proj.weight");
-      dst.kda.f_b_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "f_b_proj.weight");
+      dst.kda.f_a_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "f_a_proj.weight");
+      dst.kda.f_b_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "f_b_proj.weight");
       dst.kda.g_rank = static_cast<int>(ck.Info(ap + "g_a_proj.weight").shape[0]);
-      dst.kda.g_a_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "g_a_proj.weight");
-      dst.kda.g_b_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "g_b_proj.weight");
+      dst.kda.g_a_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "g_a_proj.weight");
+      dst.kda.g_b_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "g_b_proj.weight");
       dst.kda.a_log = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "A_log");
-      dst.kda.b_proj = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "b_proj.weight");
+      dst.kda.b_proj_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "b_proj.weight");
       dst.kda.conv1d = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "conv1d.weight");
       dst.kda.dt_bias = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "dt_bias");
       dst.kda.dt_bias_per_head = (ck.Info(ap + "dt_bias").shape[0] == g.kda_num_heads);

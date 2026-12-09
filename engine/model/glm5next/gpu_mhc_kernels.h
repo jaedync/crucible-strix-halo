@@ -12,7 +12,7 @@ namespace crucible::glm5next {
 inline constexpr int kMhcMaxMult = 16;
 inline constexpr int kMhcMaxOut = 2 * kMhcMaxMult + kMhcMaxMult * kMhcMaxMult;  // 288
 
-__device__ __forceinline__ double MhcWarpReduceSumD(double v) {
+__device__ __forceinline__ float MhcWarpReduceSumF(float v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
   }
@@ -46,44 +46,69 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsKernel(
   const int out_d = 2 * m + m * m;
   const float* x = streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(flat_d);
 
-  __shared__ double s_red[8];
+  __shared__ float s_red[8];
   __shared__ float s_raw[kMhcMaxOut];
   __shared__ double s_p[kMhcMaxMult * kMhcMaxMult];
 
-  // 1. Compute inverse RMS of flattened [m * d] stream vector in double precision.
-  double sq = 0.0;
-  for (int i = tid; i < flat_d; i += 256) {
-    const double v = static_cast<double>(x[i]);
-    sq += v * v;
+  // 1. Compute inverse RMS of flattened [m * d] stream vector in float with float4 vectorized loads.
+  float sq = 0.0f;
+  if ((flat_d & 3) == 0) {
+    const int n4 = flat_d >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int i = tid; i < n4; i += 256) {
+      const float4 v = x4[i];
+      sq = fmaf(v.x, v.x, sq);
+      sq = fmaf(v.y, v.y, sq);
+      sq = fmaf(v.z, v.z, sq);
+      sq = fmaf(v.w, v.w, sq);
+    }
+  } else {
+    for (int i = tid; i < flat_d; i += 256) {
+      const float v = x[i];
+      sq = fmaf(v, v, sq);
+    }
   }
-  sq = MhcWarpReduceSumD(sq);
+  sq = MhcWarpReduceSumF(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
-    double total = 0.0;
+    float total = 0.0f;
     for (int w = 0; w < 8; ++w) total += s_red[w];
-    s_red[0] = 1.0 / sqrt(total / static_cast<double>(flat_d) + static_cast<double>(rms_eps));
+    s_red[0] = rsqrtf(total / static_cast<float>(flat_d) + rms_eps);
   }
   __syncthreads();
-  const double inv_rms = s_red[0];
+  const float inv_rms = s_red[0];
 
-  // 2. Project raw[o] = dot(hc_fn[o], x * inv_rms) using all 256 threads per output row.
-  for (int o = 0; o < out_d; ++o) {
-    const float* row = hc_fn + static_cast<size_t>(o) * static_cast<size_t>(flat_d);
-    double acc = 0.0;
-    for (int i = tid; i < flat_d; i += 256) {
-      acc += static_cast<double>(row[i]) * (static_cast<double>(x[i]) * inv_rms);
+  // 2. Project raw[o] = dot(hc_fn[o], x) * inv_rms with all 8 warps computing rows in parallel (0 inner syncs!).
+  if ((flat_d & 3) == 0) {
+    const int n4 = flat_d >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int o = warp; o < out_d; o += 8) {
+      const float4* r4 = reinterpret_cast<const float4*>(hc_fn + static_cast<size_t>(o) * static_cast<size_t>(flat_d));
+      float acc = 0.0f;
+      for (int i = lane; i < n4; i += 32) {
+        const float4 rv = r4[i];
+        const float4 xv = x4[i];
+        acc = fmaf(rv.x, xv.x, acc);
+        acc = fmaf(rv.y, xv.y, acc);
+        acc = fmaf(rv.z, xv.z, acc);
+        acc = fmaf(rv.w, xv.w, acc);
+      }
+      acc = MhcWarpReduceSumF(acc);
+      if (lane == 0) s_raw[o] = acc * inv_rms;
     }
-    acc = MhcWarpReduceSumD(acc);
-    if (lane == 0) s_red[warp] = acc;
-    __syncthreads();
-    if (tid == 0) {
-      double sum = 0.0;
-      for (int w = 0; w < 8; ++w) sum += s_red[w];
-      s_raw[o] = static_cast<float>(sum);
+  } else {
+    for (int o = warp; o < out_d; o += 8) {
+      const float* row = hc_fn + static_cast<size_t>(o) * static_cast<size_t>(flat_d);
+      float acc = 0.0f;
+      for (int i = lane; i < flat_d; i += 32) {
+        acc = fmaf(row[i], x[i], acc);
+      }
+      acc = MhcWarpReduceSumF(acc);
+      if (lane == 0) s_raw[o] = acc * inv_rms;
     }
-    __syncthreads();
   }
+  __syncthreads();
 
   // 3. Emit h_pre, h_post, and run per-row double max-stabilized Sinkhorn-Knopp in LDS.
   if (tid == 0) {
@@ -231,17 +256,16 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
   const float* st = streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d);
   const float* sub = sublayer_txd + static_cast<size_t>(t) * static_cast<size_t>(d);
   const float* hr_mat = h_res_txmxm + static_cast<size_t>(t) * static_cast<size_t>(m * m);
-  const double post_w = static_cast<double>(h_post_txm[static_cast<size_t>(t) * static_cast<size_t>(m) + r]);
+  const float post_w = h_post_txm[static_cast<size_t>(t) * static_cast<size_t>(m) + r];
   float* dst = out_streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d) +
                static_cast<size_t>(r) * static_cast<size_t>(d);
 
   for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
-    double acc = post_w * static_cast<double>(sub[i]);
+    float acc = post_w * sub[i];
     for (int c = 0; c < m; ++c) {
-      acc += static_cast<double>(hr_mat[c * m + r]) *
-             static_cast<double>(st[static_cast<size_t>(c) * static_cast<size_t>(d) + static_cast<size_t>(i)]);
+      acc = fmaf(hr_mat[c * m + r], st[static_cast<size_t>(c) * static_cast<size_t>(d) + static_cast<size_t>(i)], acc);
     }
-    dst[i] = static_cast<float>(acc);
+    dst[i] = acc;
   }
 }
 

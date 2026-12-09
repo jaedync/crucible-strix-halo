@@ -33,14 +33,12 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
 
   const int hist = kernel_size - 1;
   const float* w = conv_weight_cxk + static_cast<size_t>(c) * static_cast<size_t>(kernel_size);
-  double acc = conv_bias_c ? static_cast<double>(conv_bias_c[c]) : 0.0;
+  float acc = conv_bias_c ? conv_bias_c[c] : 0.0f;
   for (int k = 0; k < hist; ++k) {
-    acc += static_cast<double>(w[k]) *
-           static_cast<double>(conv_state_k1xc[static_cast<size_t>(k) * static_cast<size_t>(channels) + c]);
+    acc = fmaf(w[k], conv_state_k1xc[static_cast<size_t>(k) * static_cast<size_t>(channels) + c], acc);
   }
   const float x_val = x_c[c];
-  acc += static_cast<double>(w[hist]) * static_cast<double>(x_val);
-  const float y = static_cast<float>(acc);
+  const float y = fmaf(w[hist], x_val, acc);
   out_c[c] = apply_silu ? KdaSiluF(y) : y;
 
   if (hist > 0) {
@@ -107,26 +105,26 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepKernel(
   }
   __syncthreads();
 
-  const double beta = static_cast<double>(beta_h[h]);
+  const float beta = beta_h[h];
   float* S = state_hxdxd + s_off;
 
   for (int j = tid; j < head_dim; j += 128) {
-    double v_pred = 0.0;
+    float v_pred = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
       const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float decayed = static_cast<float>(static_cast<double>(s_decay[i]) * static_cast<double>(S[pos]));
+      const float decayed = s_decay[i] * S[pos];
       S[pos] = decayed;
-      v_pred += static_cast<double>(s_k[i]) * static_cast<double>(decayed);
+      v_pred = fmaf(s_k[i], decayed, v_pred);
     }
-    const double delta = beta * (static_cast<double>(v_hxd[h_off + j]) - v_pred);
-    double out_acc = 0.0;
+    const float delta = beta * (v_hxd[h_off + j] - v_pred);
+    float out_acc = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
       const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const float updated = static_cast<float>(static_cast<double>(S[pos]) + static_cast<double>(s_k[i]) * delta);
+      const float updated = fmaf(s_k[i], delta, S[pos]);
       S[pos] = updated;
-      out_acc += static_cast<double>(s_q[i]) * static_cast<double>(updated);
+      out_acc = fmaf(s_q[i], updated, out_acc);
     }
-    out_hxd[h_off + j] = static_cast<float>(static_cast<double>(scale) * out_acc);
+    out_hxd[h_off + j] = scale * out_acc;
   }
 }
 
@@ -160,24 +158,24 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillKernel(
     }
     __syncthreads();
 
-    const double beta = static_cast<double>(beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h]);
+    const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
     for (int j = tid; j < head_dim; j += 128) {
-      double v_pred = 0.0;
+      float v_pred = 0.0f;
       for (int i = 0; i < head_dim; ++i) {
         const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-        const float decayed = static_cast<float>(static_cast<double>(s_decay[i]) * static_cast<double>(S[pos]));
+        const float decayed = s_decay[i] * S[pos];
         S[pos] = decayed;
-        v_pred += static_cast<double>(s_k[i]) * static_cast<double>(decayed);
+        v_pred = fmaf(s_k[i], decayed, v_pred);
       }
-      const double delta = beta * (static_cast<double>(v_txhxd[row_off + j]) - v_pred);
-      double out_acc = 0.0;
+      const float delta = beta * (v_txhxd[row_off + j] - v_pred);
+      float out_acc = 0.0f;
       for (int i = 0; i < head_dim; ++i) {
         const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-        const float updated = static_cast<float>(static_cast<double>(S[pos]) + static_cast<double>(s_k[i]) * delta);
+        const float updated = fmaf(s_k[i], delta, S[pos]);
         S[pos] = updated;
-        out_acc += static_cast<double>(s_q[i]) * static_cast<double>(updated);
+        out_acc = fmaf(s_q[i], updated, out_acc);
       }
-      out_txhxd[row_off + j] = static_cast<float>(static_cast<double>(scale) * out_acc);
+      out_txhxd[row_off + j] = scale * out_acc;
     }
     __syncthreads();
   }
@@ -196,6 +194,7 @@ __device__ __forceinline__ uint16_t KdaF32ToBf16(float f) {
 }
 
 // BF16-backed single-step KDA decode recurrence (halves KDA state footprint to 68 MiB/slot; SCRATCH=0).
+// Uses 32 KiB LDS-resident BF16 state when head_dim <= 128 so S is read ONCE and written ONCE from DRAM!
 // Grid: n_heads blocks, Block: 128 threads.
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
     const float* __restrict__ q_hxd, const float* __restrict__ k_hxd,
@@ -212,6 +211,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
   __shared__ float s_q[kKdaMaxHeadDim];
   __shared__ float s_k[kKdaMaxHeadDim];
   __shared__ float s_decay[kKdaMaxHeadDim];
+  __shared__ uint16_t s_S[128 * 128];
 
   for (int i = tid; i < head_dim; i += 128) {
     s_q[i] = q_hxd[h_off + i];
@@ -220,30 +220,56 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
   }
   __syncthreads();
 
-  const double beta = static_cast<double>(beta_h[h]);
+  const float beta = beta_h[h];
   uint16_t* S = state_bf16_hxdxd + s_off;
 
+  if (head_dim <= 128) {
+    if (tid < head_dim) {
+      float v_pred = 0.0f;
+      for (int i = 0; i < head_dim; ++i) {
+        const int pos = i * head_dim + tid;
+        const uint16_t raw = S[pos];
+        s_S[pos] = raw;
+        const float decayed = s_decay[i] * KdaBf16ToF32(raw);
+        v_pred = fmaf(s_k[i], decayed, v_pred);
+      }
+      const float delta = beta * (v_hxd[h_off + tid] - v_pred);
+      float out_acc = 0.0f;
+      for (int i = 0; i < head_dim; ++i) {
+        const int pos = i * head_dim + tid;
+        const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
+        const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+        S[pos] = upd_b;
+        out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
+      }
+      out_hxd[h_off + tid] = scale * out_acc;
+    }
+    return;
+  }
+
   for (int j = tid; j < head_dim; j += 128) {
-    double v_pred = 0.0;
+    float v_pred = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
       const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
-      v_pred += static_cast<double>(s_k[i]) * decayed;
+      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
+      v_pred = fmaf(s_k[i], decayed, v_pred);
     }
-    const double delta = beta * (static_cast<double>(v_hxd[h_off + j]) - v_pred);
-    double out_acc = 0.0;
+    const float delta = beta * (v_hxd[h_off + j] - v_pred);
+    float out_acc = 0.0f;
     for (int i = 0; i < head_dim; ++i) {
       const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-      const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
-      const float updated = static_cast<float>(decayed + static_cast<double>(s_k[i]) * delta);
-      S[pos] = KdaF32ToBf16(updated);
-      out_acc += static_cast<double>(s_q[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+      const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
+      const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+      S[pos] = upd_b;
+      out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
     }
-    out_hxd[h_off + j] = static_cast<float>(static_cast<double>(scale) * out_acc);
+    out_hxd[h_off + j] = scale * out_acc;
   }
 }
 
 // BF16-backed multi-token KDA prefill recurrence (SCRATCH=0).
+// When head_dim <= 128, keeps the entire [head_dim, head_dim] BF16 state resident in 32 KiB LDS across ALL T tokens
+// (1 DRAM read at t=0 + 1 DRAM write at t=T-1 instead of 3*T DRAM passes!).
 // Grid: n_heads blocks, Block: 128 threads.
 __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
@@ -260,6 +286,53 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
   __shared__ float s_q[kKdaMaxHeadDim];
   __shared__ float s_k[kKdaMaxHeadDim];
   __shared__ float s_decay[kKdaMaxHeadDim];
+  __shared__ uint16_t s_S[128 * 128];
+
+  if (head_dim <= 128) {
+    if (tid < head_dim) {
+      for (int i = 0; i < head_dim; ++i) {
+        s_S[i * head_dim + tid] = S[i * head_dim + tid];
+      }
+    }
+    for (int t = 0; t < T; ++t) {
+      const size_t row_off =
+          (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+          static_cast<size_t>(head_dim);
+      if (tid < head_dim) {
+        s_q[tid] = q_txhxd[row_off + tid];
+        s_k[tid] = k_txhxd[row_off + tid];
+        s_decay[tid] = expf(log_decay_txhxd[row_off + tid]);
+      }
+      __syncthreads();
+
+      const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
+      if (tid < head_dim) {
+        float v_pred = 0.0f;
+        for (int i = 0; i < head_dim; ++i) {
+          const int pos = i * head_dim + tid;
+          const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
+          v_pred = fmaf(s_k[i], decayed, v_pred);
+        }
+        const float delta = beta * (v_txhxd[row_off + tid] - v_pred);
+        float out_acc = 0.0f;
+        for (int i = 0; i < head_dim; ++i) {
+          const int pos = i * head_dim + tid;
+          const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
+          const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+          s_S[pos] = upd_b;
+          out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
+        }
+        out_txhxd[row_off + tid] = scale * out_acc;
+      }
+      __syncthreads();
+    }
+    if (tid < head_dim) {
+      for (int i = 0; i < head_dim; ++i) {
+        S[i * head_dim + tid] = s_S[i * head_dim + tid];
+      }
+    }
+    return;
+  }
 
   for (int t = 0; t < T; ++t) {
     const size_t row_off =
@@ -272,24 +345,24 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
     }
     __syncthreads();
 
-    const double beta = static_cast<double>(beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h]);
+    const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
     for (int j = tid; j < head_dim; j += 128) {
-      double v_pred = 0.0;
+      float v_pred = 0.0f;
       for (int i = 0; i < head_dim; ++i) {
         const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-        const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
-        v_pred += static_cast<double>(s_k[i]) * decayed;
+        const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
+        v_pred = fmaf(s_k[i], decayed, v_pred);
       }
-      const double delta = beta * (static_cast<double>(v_txhxd[row_off + j]) - v_pred);
-      double out_acc = 0.0;
+      const float delta = beta * (v_txhxd[row_off + j] - v_pred);
+      float out_acc = 0.0f;
       for (int i = 0; i < head_dim; ++i) {
         const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
-        const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
-        const float updated = static_cast<float>(decayed + static_cast<double>(s_k[i]) * delta);
-        S[pos] = KdaF32ToBf16(updated);
-        out_acc += static_cast<double>(s_q[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+        const float decayed = s_decay[i] * KdaBf16ToF32(S[pos]);
+        const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+        S[pos] = upd_b;
+        out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
       }
-      out_txhxd[row_off + j] = static_cast<float>(static_cast<double>(scale) * out_acc);
+      out_txhxd[row_off + j] = scale * out_acc;
     }
     __syncthreads();
   }

@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -91,15 +93,15 @@ __global__ void __launch_bounds__(128) Glm5NextKdaL2NormBetaKernel(
   const float* sk = base + kw + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
   const float* sv = base + 2u * kw + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
 
-  __shared__ double s_rq[4];
-  __shared__ double s_rk[4];
-  double acc_q = 0.0;
-  double acc_k = 0.0;
+  __shared__ float s_rq[4];
+  __shared__ float s_rk[4];
+  float acc_q = 0.0f;
+  float acc_k = 0.0f;
   for (int d = tid; d < head_dim; d += 128) {
-    const double qv = static_cast<double>(sq[d]);
-    const double kv = static_cast<double>(sk[d]);
-    acc_q += qv * qv;
-    acc_k += kv * kv;
+    const float qv = sq[d];
+    const float kv = sk[d];
+    acc_q = fmaf(qv, qv, acc_q);
+    acc_k = fmaf(kv, kv, acc_k);
   }
   for (int off = 16; off > 0; off >>= 1) {
     acc_q += __shfl_xor(acc_q, off, 32);
@@ -111,21 +113,21 @@ __global__ void __launch_bounds__(128) Glm5NextKdaL2NormBetaKernel(
   }
   __syncthreads();
   if (tid == 0) {
-    const double tq = s_rq[0] + s_rq[1] + s_rq[2] + s_rq[3];
-    const double tk = s_rk[0] + s_rk[1] + s_rk[2] + s_rk[3];
-    s_rq[0] = 1.0 / sqrt(tq + static_cast<double>(eps));
-    s_rk[0] = 1.0 / sqrt(tk + static_cast<double>(eps));
+    const float tq = s_rq[0] + s_rq[1] + s_rq[2] + s_rq[3];
+    const float tk = s_rk[0] + s_rk[1] + s_rk[2] + s_rk[3];
+    s_rq[0] = rsqrtf(tq + eps);
+    s_rk[0] = rsqrtf(tk + eps);
     const size_t bh = static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h);
     out_beta_txh[bh] = 1.0f / (1.0f + expf(-beta_raw_txh[bh]));
   }
   __syncthreads();
-  const double iq = s_rq[0];
-  const double ik = s_rk[0];
+  const float iq = s_rq[0];
+  const float ik = s_rk[0];
   const size_t dst = (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
                      static_cast<size_t>(head_dim);
   for (int d = tid; d < head_dim; d += 128) {
-    out_q_txhxd[dst + d] = static_cast<float>(static_cast<double>(sq[d]) * iq);
-    out_k_txhxd[dst + d] = static_cast<float>(static_cast<double>(sk[d]) * ik);
+    out_q_txhxd[dst + d] = sq[d] * iq;
+    out_k_txhxd[dst + d] = sk[d] * ik;
     out_v_txhxd[dst + d] = sv[d];
   }
 }
@@ -149,26 +151,25 @@ __global__ void __launch_bounds__(128) Glm5NextKdaGateNormKernel(
   float* row = attn_txhxd + off;
   const float* grow = g_txhxd + off;
 
-  __shared__ double s_red[4];
-  double sq = 0.0;
+  __shared__ float s_red[4];
+  float sq = 0.0f;
   for (int d = tid; d < head_dim; d += 128) {
-    const double v = static_cast<double>(row[d]);
-    sq += v * v;
+    const float v = row[d];
+    sq = fmaf(v, v, sq);
   }
   for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
-    const double tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
-    s_red[0] = 1.0 / sqrt(tot / static_cast<double>(head_dim) + static_cast<double>(eps));
+    const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    s_red[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
   }
   __syncthreads();
-  const double inv = s_red[0];
+  const float inv = s_red[0];
   for (int d = tid; d < head_dim; d += 128) {
     const float w = o_norm ? (o_norm_per_head ? o_norm[d] : o_norm[static_cast<size_t>(h) * head_dim + d]) : 1.0f;
-    const float gv = grow[d];
-    const float sig = 1.0f / (1.0f + expf(-gv));
-    row[d] = static_cast<float>(static_cast<double>(row[d]) * inv * static_cast<double>(w)) * sig;
+    const float sig = 1.0f / (1.0f + expf(-grow[d]));
+    row[d] = (row[d] * inv * w) * sig;
   }
 }
 
@@ -201,6 +202,58 @@ inline void CopyHostToDeviceSync(T* dst, const T* src, size_t count, hipStream_t
   HIP_OK(hipStreamSynchronize(stream));
 }
 
+// Opt-in hipEvent profiler enabled ONLY when CRUCIBLE_GLM5NEXT_PROFILE=1 (zero overhead when unset).
+inline bool Glm5NextProfileEnabled() noexcept {
+  static const bool on = []() {
+    const char* v = std::getenv("CRUCIBLE_GLM5NEXT_PROFILE");
+    return v && v[0] == '1';
+  }();
+  return on;
+}
+
+struct Glm5NextStepProfiler {
+  bool on = false;
+  hipStream_t stream = nullptr;
+  hipEvent_t e0 = nullptr;
+  hipEvent_t e1 = nullptr;
+  double mhc_ms = 0.0;
+  double kda_ms = 0.0;
+  double mla_ms = 0.0;
+  double dense_ms = 0.0;
+  double moe_ms = 0.0;
+  double head_ms = 0.0;
+  double mtp_ms = 0.0;
+
+  explicit Glm5NextStepProfiler(hipStream_t s) : on(Glm5NextProfileEnabled()), stream(s) {
+    if (on) {
+      (void)hipEventCreate(&e0);
+      (void)hipEventCreate(&e1);
+    }
+  }
+  ~Glm5NextStepProfiler() {
+    if (e0) (void)hipEventDestroy(e0);
+    if (e1) (void)hipEventDestroy(e1);
+  }
+  void Start() {
+    if (on) (void)hipEventRecord(e0, stream);
+  }
+  void Stop(double& bucket) {
+    if (!on) return;
+    (void)hipEventRecord(e1, stream);
+    (void)hipEventSynchronize(e1);
+    float ms = 0.0f;
+    (void)hipEventElapsedTime(&ms, e0, e1);
+    bucket += static_cast<double>(ms);
+  }
+  void Print(const char* tag, int T, int pos0) const {
+    if (!on) return;
+    const double tot = mhc_ms + kda_ms + mla_ms + dense_ms + moe_ms + head_ms + mtp_ms;
+    std::fprintf(stderr,
+                 "[glm5next-prof] %s T=%d pos=%d total=%.2fms | mHC=%.2f KDA=%.2f MLA=%.2f Dense=%.2f MoE=%.2f Head=%.2f MTP=%.2f\n",
+                 tag, T, pos0, tot, mhc_ms, kda_ms, mla_ms, dense_ms, moe_ms, head_ms, mtp_ms);
+  }
+};
+
 // Zero-sync device-routed fused MoE sublayer (handles K=2.5, K=3.5, K=2..8 EXL3 + dense fallback).
 inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoeWeights& moe, const float* d_in_txh,
                               int T, float* d_out_txh, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
@@ -209,9 +262,10 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   const int E = g.n_routed_experts;
   const int K = g.num_experts_per_tok;
 
-  // 1. Router logits + sigmoid noaux_tc top-K selection (device-only, zero sync).
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((E + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, moe.router_w, nullptr, d_in_txh, T, E, H, ws.router_logits);
+  // 1. Router logits + sigmoid noaux_tc top-K selection (device-only, zero sync, 4-token-tiled F16).
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((E + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, moe.router_w_f16, nullptr, d_in_txh, T, E, H, ws.router_logits);
   hipLaunchKernelGGL(Glm5NextMoeRouterNoAuxTcKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                      ws.router_logits, moe.correction_bias, T, E, K, g.n_group, g.topk_group,
                      g.norm_topk_prob ? 1 : 0, g.routed_scaling_factor, ws.topk_ids, ws.topk_weights);
@@ -351,16 +405,20 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
 
   // 2. DSA Lightning Indexer projections (NoPE per modeling_glm5_next.py:378-380: NO RoPE when qk_rope_head_dim == 0).
   LaunchGlm5NextLinear(mla.idx_wq_b, ws.mla_q_lora, T, g.IndexerQWidth(), ws.dsa_q_idx, ws.exl3, stream);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((idx_h + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, mla.idx_weights_proj, nullptr, d_in_txh, T, idx_h, H, ws.dsa_weights);
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((idx_h + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, mla.idx_weights_proj_f16, nullptr, d_in_txh, T, idx_h, H, ws.dsa_weights);
 
   if (!shared_idx_slot) {
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>(T)),
-                       dim3(256), 0, stream, mla.idx_wk, nullptr, d_in_txh, T, idx_d, H, ws.dsa_k_tmp);
+    hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                       dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                       dim3(256), 0, stream, mla.idx_wk_f16, nullptr, d_in_txh, T, idx_d, H, ws.dsa_k_tmp);
     hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                        ws.dsa_k_tmp, mla.idx_k_norm_w, mla.idx_k_norm_b, T, idx_d, 1e-6f, ws.dsa_k_tmp);
-    hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>(T)),
-                       dim3(256), 0, stream, mla.idx_compress_gate, nullptr, d_in_txh, T, idx_d, H, ws.dsa_gate_tmp);
+    hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                       dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                       dim3(256), 0, stream, mla.idx_compress_gate_f16, nullptr, d_in_txh, T, idx_d, H,
+                       ws.dsa_gate_tmp);
   }
   if (g.qk_rope_head_dim > 0) {
     const int total_q_heads = T * idx_h;
@@ -407,10 +465,11 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
     LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
                                     g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices, ws.dsa_n_sel,
                                     stream);
-    hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeKernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
+    hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeF16Kernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
                        ws.mla_q + static_cast<size_t>(t) * static_cast<size_t>(g.MlaQWidth()), nullptr,
-                       slot.latent_kv_fp8, slot.latent_kv_scale, mla.w_uk, mla.w_uv, ws.dsa_sel_indices, 0, nh, Dq, Dv,
-                       R, ws.mla_attn_out + static_cast<size_t>(t) * static_cast<size_t>(g.MlaVWidth()), ws.dsa_n_sel);
+                       slot.latent_kv_fp8, slot.latent_kv_scale, mla.w_uk_f16, mla.w_uv_f16, ws.dsa_sel_indices, 0, nh,
+                       Dq, Dv, R, ws.mla_attn_out + static_cast<size_t>(t) * static_cast<size_t>(g.MlaVWidth()),
+                       ws.dsa_n_sel);
   }
   HIP_OK(hipGetLastError());
 
@@ -433,8 +492,9 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
                        3 * kw, g.kda_short_conv_kernel, 1, slot.conv_state,
                        ws.kda_qkv_conv + static_cast<size_t>(t) * (3u * static_cast<size_t>(kw)));
   }
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((nh + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, kda.b_proj, nullptr, d_in_txh, T, nh, H, ws.kda_beta);
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((nh + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, kda.b_proj_f16, nullptr, d_in_txh, T, nh, H, ws.kda_beta);
 
   float* d_q = ws.kda_qkv;
   float* d_k = ws.kda_qkv + static_cast<size_t>(T) * static_cast<size_t>(kw);
@@ -442,19 +502,23 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
   hipLaunchKernelGGL(Glm5NextKdaL2NormBetaKernel, dim3(static_cast<unsigned>(T * nh)), dim3(128), 0, stream,
                      ws.kda_qkv_conv, ws.kda_beta, T, nh, hd, 1e-6f, d_q, d_k, d_v, ws.kda_beta);
 
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kda.f_rank + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, kda.f_a_w, nullptr, d_in_txh, T, kda.f_rank, H, ws.kda_fa);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, kda.f_b_w, nullptr, ws.kda_fa, T, kw, kda.f_rank, ws.kda_f);
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((kda.f_rank + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, kda.f_a_w_f16, nullptr, d_in_txh, T, kda.f_rank, H, ws.kda_fa);
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, kda.f_b_w_f16, nullptr, ws.kda_fa, T, kw, kda.f_rank, ws.kda_f);
   const size_t t_kw = static_cast<size_t>(T) * static_cast<size_t>(kw);
   hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(static_cast<unsigned>((t_kw + 255u) / 256u)), dim3(256), 0, stream,
                      ws.kda_f, kda.a_log, kda.dt_bias, T, nh, hd, kda.dt_bias_per_head ? 1 : 0, g.kda_gate_lower_bound,
                      ws.kda_log_decay);
 
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kda.g_rank + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, kda.g_a_w, nullptr, d_in_txh, T, kda.g_rank, H, ws.kda_ga);
-  hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>(T)),
-                     dim3(256), 0, stream, kda.g_b_w, nullptr, ws.kda_ga, T, kw, kda.g_rank, ws.kda_g);
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((kda.g_rank + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, kda.g_a_w_f16, nullptr, d_in_txh, T, kda.g_rank, H, ws.kda_ga);
+  hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                     dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>((T + 3) / 4)),
+                     dim3(256), 0, stream, kda.g_b_w_f16, nullptr, ws.kda_ga, T, kw, kda.g_rank, ws.kda_g);
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
   if (T == 1) {
@@ -689,10 +753,12 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
   float* cur_streams = ws.streams_a;
   float* nxt_streams = ws.streams_b;
   const size_t t_h = static_cast<size_t>(T) * static_cast<size_t>(H);
+  detail::Glm5NextStepProfiler prof(stream);
 
   for (int l = 0; l < g.num_hidden_layers; ++l) {
     const auto& lw = dw.layers[static_cast<size_t>(l)];
 
+    prof.Start();
     if (g.mhc) {
       hipLaunchKernelGGL(Glm5NextMhcDynamicCoeffsKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                          cur_streams, lw.hc_attn.fn, lw.hc_attn.scale, lw.hc_attn.base, T, M, H, g.hc_sinkhorn_iters,
@@ -704,14 +770,19 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
     }
     hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream, ws.sub_in,
                        lw.input_norm, T, H, g.rms_norm_eps, ws.sub_norm);
+    prof.Stop(prof.mhc_ms);
 
+    prof.Start();
     if (lw.attn_kind == LayerKind::kLinearKda) {
       detail::RunKdaSublayerGpu(g, lw.kda, st.kda[static_cast<size_t>(l)], ws.sub_norm, T, ws.sub_out, ws, stream);
+      prof.Stop(prof.kda_ms);
     } else {
       detail::RunMlaDsaSublayerGpu(g, lw.mla, st.mla[static_cast<size_t>(l)], nullptr, pos0, ws.sub_norm, T, ws.sub_out,
                                    ws, stream);
+      prof.Stop(prof.mla_ms);
     }
 
+    prof.Start();
     if (g.mhc) {
       hipLaunchKernelGGL(Glm5NextMhcPostResUpdateKernel, dim3(static_cast<unsigned>(T * M)), dim3(256), 0, stream,
                          cur_streams, ws.sub_out, ws.h_res, ws.h_post, T, M, H, nxt_streams);
@@ -732,7 +803,9 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
     }
     hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream, ws.sub_in,
                        lw.post_attn_norm, T, H, g.rms_norm_eps, ws.sub_norm);
+    prof.Stop(prof.mhc_ms);
 
+    prof.Start();
     if (lw.mlp_kind == MlpKind::kDense) {
       const int I = g.intermediate_size;
       const size_t t_i = static_cast<size_t>(T) * static_cast<size_t>(I);
@@ -741,10 +814,13 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
       hipLaunchKernelGGL(Glm5NextClampedSwiGluKernel, dim3(static_cast<unsigned>((t_i + 255u) / 256u)), dim3(256), 0,
                          stream, ws.mlp_g, ws.mlp_u, t_i, g.swiglu_limit, ws.mlp_mid);
       LaunchGlm5NextLinear(lw.dense_mlp.down, ws.mlp_mid, T, H, ws.sub_out, ws.exl3, stream);
+      prof.Stop(prof.dense_ms);
     } else {
       detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T, ws.sub_out, ws, stream);
+      prof.Stop(prof.moe_ms);
     }
 
+    prof.Start();
     if (g.mhc) {
       hipLaunchKernelGGL(Glm5NextMhcPostResUpdateKernel, dim3(static_cast<unsigned>(T * M)), dim3(256), 0, stream,
                          cur_streams, ws.sub_out, ws.h_res, ws.h_post, T, M, H, nxt_streams);
@@ -753,8 +829,10 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
       hipLaunchKernelGGL(Glm5NextAddInplaceKernel, dim3(static_cast<unsigned>((t_h + 255u) / 256u)), dim3(256), 0,
                          stream, cur_streams, ws.sub_out, t_h);
     }
+    prof.Stop(prof.mhc_ms);
   }
 
+  prof.Start();
   if (g.mhc) {
     for (int t = 0; t < T; ++t) {
       HIP_OK(hipMemcpyAsync(ws.h_pre + static_cast<size_t>(t) * static_cast<size_t>(M), ws.collapse_w,
@@ -786,6 +864,7 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
                           stream));
     LaunchGlm5NextLinear(dw.lm_head, ws.sub_norm, 1, g.vocab_size, ws.logits, ws.exl3, stream);
   }
+  prof.Stop(prof.head_ms);
 
   const int logit_rows = last_row_only ? 1 : T;
   std::vector<float> host_logits(CheckedMulBytes(static_cast<size_t>(logit_rows), static_cast<size_t>(g.vocab_size)));
@@ -793,6 +872,7 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
                         stream));
 
   if (warm_mtp && !dw.mtp_layers.empty() && !st.mtp_mla.empty()) {
+    prof.Start();
     if (pos0 > 0 && st.mtp_warmed_pos <= pos0 - 1) {
       detail::RunMtpStepCoreGpu(dw, st, ws.prev_last_hidden, tokens[0], pos0 - 1, /*compute_logits=*/false, ws, stream);
       st.mtp_warmed_pos = pos0;
@@ -805,9 +885,11 @@ inline std::vector<float> Glm5NextForwardTokensGpu(const Glm5NextDeviceWeights& 
         st.mtp_warmed_pos = mp + 1;
       }
     }
+    prof.Stop(prof.mtp_ms);
   }
 
   HIP_OK(hipStreamSynchronize(stream));
+  prof.Print("Forward", T, pos0);
   st.pos += T;
   return host_logits;
 }
@@ -889,26 +971,31 @@ inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWe
                            nullptr, 3 * kw, g.kda_short_conv_kernel, 1, st_kda.conv_state,
                            ws.kda_qkv_conv + static_cast<size_t>(b) * (3u * static_cast<size_t>(kw)));
       }
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((nh + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, kda.b_proj, nullptr, ws.sub_norm, B, nh, H, ws.kda_beta);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((nh + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, kda.b_proj_f16, nullptr, ws.sub_norm, B, nh, H, ws.kda_beta);
       float* d_q = ws.kda_qkv;
       float* d_k = ws.kda_qkv + static_cast<size_t>(B) * static_cast<size_t>(kw);
       float* d_v = ws.kda_qkv + 2u * static_cast<size_t>(B) * static_cast<size_t>(kw);
       hipLaunchKernelGGL(Glm5NextKdaL2NormBetaKernel, dim3(static_cast<unsigned>(B * nh)), dim3(128), 0, stream,
                          ws.kda_qkv_conv, ws.kda_beta, B, nh, hd, 1e-6f, d_q, d_k, d_v, ws.kda_beta);
 
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kda.f_rank + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, kda.f_a_w, nullptr, ws.sub_norm, B, kda.f_rank, H, ws.kda_fa);
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, kda.f_b_w, nullptr, ws.kda_fa, B, kw, kda.f_rank, ws.kda_f);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((kda.f_rank + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, kda.f_a_w_f16, nullptr, ws.sub_norm, B, kda.f_rank, H, ws.kda_fa);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, kda.f_b_w_f16, nullptr, ws.kda_fa, B, kw, kda.f_rank, ws.kda_f);
       const size_t b_kw = static_cast<size_t>(B) * static_cast<size_t>(kw);
       hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(static_cast<unsigned>((b_kw + 255u) / 256u)), dim3(256), 0,
                          stream, ws.kda_f, kda.a_log, kda.dt_bias, B, nh, hd, kda.dt_bias_per_head ? 1 : 0,
                          g.kda_gate_lower_bound, ws.kda_log_decay);
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kda.g_rank + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, kda.g_a_w, nullptr, ws.sub_norm, B, kda.g_rank, H, ws.kda_ga);
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, kda.g_b_w, nullptr, ws.kda_ga, B, kw, kda.g_rank, ws.kda_g);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((kda.g_rank + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, kda.g_a_w_f16, nullptr, ws.sub_norm, B, kda.g_rank, H, ws.kda_ga);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((kw + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, kda.g_b_w_f16, nullptr, ws.kda_ga, B, kw, kda.g_rank, ws.kda_g);
 
       const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
       for (int b = 0; b < B; ++b) {
@@ -937,14 +1024,19 @@ inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWe
       hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream, ws.mla_c_kv,
                          mla.kv_a_norm, B, R, g.rms_norm_eps, ws.mla_c_kv);
       LaunchGlm5NextLinear(mla.idx_wq_b, ws.mla_q_lora, B, g.IndexerQWidth(), ws.dsa_q_idx, ws.exl3, stream);
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((idx_h + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, mla.idx_weights_proj, nullptr, ws.sub_norm, B, idx_h, H, ws.dsa_weights);
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, mla.idx_wk, nullptr, ws.sub_norm, B, idx_d, H, ws.dsa_k_tmp);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((idx_h + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, mla.idx_weights_proj_f16, nullptr, ws.sub_norm, B, idx_h, H,
+                         ws.dsa_weights);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, mla.idx_wk_f16, nullptr, ws.sub_norm, B, idx_d, H, ws.dsa_k_tmp);
       hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream, ws.dsa_k_tmp,
                          mla.idx_k_norm_w, mla.idx_k_norm_b, B, idx_d, 1e-6f, ws.dsa_k_tmp);
-      hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>(B)),
-                         dim3(256), 0, stream, mla.idx_compress_gate, nullptr, ws.sub_norm, B, idx_d, H, ws.dsa_gate_tmp);
+      hipLaunchKernelGGL(Glm5NextLinearBiasF16Kernel,
+                         dim3(static_cast<unsigned>((idx_d + 7) / 8), static_cast<unsigned>((B + 3) / 4)),
+                         dim3(256), 0, stream, mla.idx_compress_gate_f16, nullptr, ws.sub_norm, B, idx_d, H,
+                         ws.dsa_gate_tmp);
 
       // Per-slot FP8 KV append + incremental kpool + device top-K + absorbed MLA (NoPE when qk_rope_head_dim == 0).
       for (int b = 0; b < B; ++b) {
@@ -988,10 +1080,10 @@ inline std::vector<float> Glm5NextForwardBatchedDecodeGpu(const Glm5NextDeviceWe
         LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
                                         g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices,
                                         ws.dsa_n_sel, stream);
-        hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeKernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
+        hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeF16Kernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
                            ws.mla_q + static_cast<size_t>(b) * static_cast<size_t>(g.MlaQWidth()), nullptr,
-                           st_mla.latent_kv_fp8, st_mla.latent_kv_scale, mla.w_uk, mla.w_uv, ws.dsa_sel_indices, 0, nh,
-                           Dq, Dv, R, ws.mla_attn_out + static_cast<size_t>(b) * static_cast<size_t>(g.MlaVWidth()),
+                           st_mla.latent_kv_fp8, st_mla.latent_kv_scale, mla.w_uk_f16, mla.w_uv_f16, ws.dsa_sel_indices,
+                           0, nh, Dq, Dv, R, ws.mla_attn_out + static_cast<size_t>(b) * static_cast<size_t>(g.MlaVWidth()),
                            ws.dsa_n_sel);
       }
       LaunchGlm5NextLinear(mla.o_proj, ws.mla_attn_out, B, H, ws.sub_out, ws.exl3, stream);

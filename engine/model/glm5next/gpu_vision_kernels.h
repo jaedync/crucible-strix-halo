@@ -14,6 +14,13 @@ namespace crucible::glm5next {
 
 inline constexpr int kVisionMaxHeadDim = 128;
 
+__device__ __forceinline__ float VisWarpReduceSumF(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor(v, offset, 32);
+  }
+  return v;
+}
+
 __device__ __forceinline__ double VisWarpReduceSumD(double v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
@@ -296,40 +303,40 @@ __global__ void __launch_bounds__(256) Glm5NextLayerNormKernel(
   const float* src = x_txd + static_cast<size_t>(t) * static_cast<size_t>(dim);
   float* dst = out_txd + static_cast<size_t>(t) * static_cast<size_t>(dim);
 
-  __shared__ double s_red[8];
-  double sum = 0.0;
-  for (int i = tid; i < dim; i += 256) sum += static_cast<double>(src[i]);
-  sum = VisWarpReduceSumD(sum);
+  __shared__ float s_red[8];
+  float sum = 0.0f;
+  for (int i = tid; i < dim; i += 256) sum += src[i];
+  sum = VisWarpReduceSumF(sum);
   if (lane == 0) s_red[warp] = sum;
   __syncthreads();
   if (tid == 0) {
-    double s = 0.0;
+    float s = 0.0f;
     for (int w = 0; w < 8; ++w) s += s_red[w];
-    s_red[0] = s / static_cast<double>(dim);
+    s_red[0] = s / static_cast<float>(dim);
   }
   __syncthreads();
-  const double mean = s_red[0];
+  const float mean = s_red[0];
 
-  double var = 0.0;
+  float var = 0.0f;
   for (int i = tid; i < dim; i += 256) {
-    const double diff = static_cast<double>(src[i]) - mean;
-    var += diff * diff;
+    const float diff = src[i] - mean;
+    var = fmaf(diff, diff, var);
   }
-  var = VisWarpReduceSumD(var);
+  var = VisWarpReduceSumF(var);
   if (lane == 0) s_red[warp] = var;
   __syncthreads();
   if (tid == 0) {
-    double v = 0.0;
+    float v = 0.0f;
     for (int w = 0; w < 8; ++w) v += s_red[w];
-    s_red[0] = 1.0 / sqrt(v / static_cast<double>(dim) + static_cast<double>(eps));
+    s_red[0] = rsqrtf(v / static_cast<float>(dim) + eps);
   }
   __syncthreads();
-  const double inv = s_red[0];
+  const float inv = s_red[0];
   for (int i = tid; i < dim; i += 256) {
-    double y = (static_cast<double>(src[i]) - mean) * inv;
-    if (w_d) y *= static_cast<double>(w_d[i]);
-    if (b_d) y += static_cast<double>(b_d[i]);
-    dst[i] = static_cast<float>(y);
+    float y = (src[i] - mean) * inv;
+    if (w_d) y *= w_d[i];
+    if (b_d) y += b_d[i];
+    dst[i] = y;
   }
 }
 

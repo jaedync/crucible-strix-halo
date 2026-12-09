@@ -2,6 +2,7 @@
 // Engineered for SCRATCH=0: all latent accumulators and reductions live in LDS.
 #pragma once
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -13,6 +14,13 @@ inline constexpr int kMlaMaxLoraRank = 512;
 inline constexpr int kMlaMaxHeadDim = 256;
 inline constexpr int kDsaMaxKpool = 16;
 inline constexpr int kDsaMaxSelectedBlocks = 512;  // 512 * kpool=4 => index_topk up to 2048
+
+__device__ __forceinline__ float MlaWarpReduceSumF(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor(v, offset, 32);
+  }
+  return v;
+}
 
 __device__ __forceinline__ double MlaWarpReduceSumD(double v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -124,11 +132,10 @@ __global__ void __launch_bounds__(256) Glm5NextFp8LatentDequantKernel(
   }
 }
 
-// Absorbed NoPE MLA decode kernel (SCRATCH=0):
+// Absorbed NoPE MLA decode kernel (FP32 W_uk/W_uv, float ALU + coalesced 1-warp-per-dv Step 3, SCRATCH=0):
 //   q_abs[r] = sum_d q[h, d] * W_uk[h, d, r]
 //   o_lat[r] = sum_{s in sel} softmax_s(dot(q_abs, c_kv[sel[s]]) / sqrt(qk_dim)) * c_kv[sel[s], r]
 //   out[h, dv] = sum_r o_lat[r] * W_uv[h, dv, r]
-// Supports either FP32 latent cache (c_kv_f32 != nullptr) or native FP8 E4M3FN latent cache (c_kv_fp8 != nullptr).
 // Grid: n_heads blocks, Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
     const float* __restrict__ q_hxd, const float* __restrict__ c_kv_f32,
@@ -139,95 +146,235 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
     float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr) {
   const int h = static_cast<int>(blockIdx.x);
   const int n_sel = d_n_sel ? *d_n_sel : n_sel_scalar;
-  if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || v_dim <= 0 || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) {
+  if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0 ||
+      kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) {
     return;
   }
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const double scale = 1.0 / sqrt(static_cast<double>(qk_dim));
+  const float scale = rsqrtf(static_cast<float>(qk_dim));
 
-  __shared__ float s_qabs[kMlaMaxLoraRank];
+  __shared__ float s_q[kMlaMaxHeadDim];
   __shared__ float s_olat[kMlaMaxLoraRank];
-  __shared__ double s_red[8];
-  __shared__ double s_m_prev;
-  __shared__ double s_l_prev;
-  __shared__ double s_alpha;
-  __shared__ double s_prob;
+  __shared__ float s_red[8];
+  __shared__ float s_m_prev;
+  __shared__ float s_l_prev;
+  __shared__ float s_alpha;
+  __shared__ float s_prob;
 
   const float* qh = q_hxd + static_cast<size_t>(h) * static_cast<size_t>(qk_dim);
   const float* wuk = w_uk_hxDxR + static_cast<size_t>(h) * static_cast<size_t>(qk_dim) * static_cast<size_t>(kv_lora_rank);
   const float* wuv = w_uv_hxVxR + static_cast<size_t>(h) * static_cast<size_t>(v_dim) * static_cast<size_t>(kv_lora_rank);
 
-  // 1. Absorb W_uk into query: q_abs[r] = sum_d qh[d] * wuk[d, r].
-  for (int r = tid; r < kv_lora_rank; r += 256) {
-    double acc = 0.0;
-    for (int d = 0; d < qk_dim; ++d) {
-      acc += static_cast<double>(qh[d]) * static_cast<double>(wuk[static_cast<size_t>(d) * kv_lora_rank + r]);
-    }
-    s_qabs[r] = static_cast<float>(acc);
-    s_olat[r] = 0.0f;
-  }
+  if (tid < qk_dim) s_q[tid] = qh[tid];
   if (tid == 0) {
-    s_m_prev = -1e300;
-    s_l_prev = 0.0;
+    s_m_prev = -1e30f;
+    s_l_prev = 0.0f;
   }
   __syncthreads();
 
-  // 2. Online numerically stable softmax over selected latent KV indices.
+  // 1. Absorb W_uk into query (2 elements/thread in registers for kv_lora_rank <= 512).
+  const bool has0 = (tid < kv_lora_rank);
+  const bool has1 = ((tid + 256) < kv_lora_rank);
+  float qa0 = 0.0f, qa1 = 0.0f;
+  if (has0) {
+    for (int d = 0; d < qk_dim; ++d) {
+      const size_t row = static_cast<size_t>(d) * static_cast<size_t>(kv_lora_rank);
+      const float qv = s_q[d];
+      qa0 = fmaf(qv, wuk[row + tid], qa0);
+      if (has1) qa1 = fmaf(qv, wuk[row + tid + 256], qa1);
+    }
+  }
+
+  // 2. Online numerically stable softmax over selected latent KV indices (register-resident olat, single FP8 load/s!).
+  float ol0 = 0.0f, ol1 = 0.0f;
   for (int s = 0; s < n_sel; ++s) {
     const int tok = selected_indices[s];
     const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
     const float sc = c_kv_f32 ? 1.0f : c_kv_scales[tok];
-
-    double dot = 0.0;
-    for (int r = tid; r < kv_lora_rank; r += 256) {
-      const float cv = c_kv_f32 ? c_kv_f32[base + r] : (DevE4m3FnToF32(c_kv_fp8[base + r]) * sc);
-      dot += static_cast<double>(s_qabs[r]) * static_cast<double>(cv);
+    float cv0 = 0.0f, cv1 = 0.0f;
+    float dot = 0.0f;
+    if (has0) {
+      cv0 = c_kv_f32 ? c_kv_f32[base + tid] : (DevE4m3FnToF32(c_kv_fp8[base + tid]) * sc);
+      dot = fmaf(qa0, cv0, dot);
     }
-    dot = MlaWarpReduceSumD(dot);
+    if (has1) {
+      cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(c_kv_fp8[base + tid + 256]) * sc);
+      dot = fmaf(qa1, cv1, dot);
+    }
+    dot = MlaWarpReduceSumF(dot);
     if (lane == 0) s_red[warp] = dot;
     __syncthreads();
 
     if (tid == 0) {
-      double sum = 0.0;
+      float sum = 0.0f;
       for (int w = 0; w < 8; ++w) sum += s_red[w];
-      const double score = sum * scale;
-      const double m_new = (score > s_m_prev) ? score : s_m_prev;
-      const double alpha = (s_l_prev > 0.0) ? exp(s_m_prev - m_new) : 0.0;
-      const double p = exp(score - m_new);
+      const float score = sum * scale;
+      const float m_new = fmaxf(score, s_m_prev);
+      const float alpha = (s_l_prev > 0.0f) ? expf(s_m_prev - m_new) : 0.0f;
+      const float p = expf(score - m_new);
       s_alpha = alpha;
       s_prob = p;
       s_m_prev = m_new;
-      s_l_prev = s_l_prev * alpha + p;
+      s_l_prev = fmaf(s_l_prev, alpha, p);
     }
     __syncthreads();
 
-    const double alpha = s_alpha;
-    const double p = s_prob;
-    for (int r = tid; r < kv_lora_rank; r += 256) {
-      const float cv = c_kv_f32 ? c_kv_f32[base + r] : (DevE4m3FnToF32(c_kv_fp8[base + r]) * sc);
-      s_olat[r] = static_cast<float>(static_cast<double>(s_olat[r]) * alpha + p * static_cast<double>(cv));
-    }
-    __syncthreads();
+    const float alpha = s_alpha;
+    const float p = s_prob;
+    if (has0) ol0 = fmaf(p, cv0, ol0 * alpha);
+    if (has1) ol1 = fmaf(p, cv1, ol1 * alpha);
   }
 
-  const double inv_l = 1.0 / s_l_prev;
-  for (int r = tid; r < kv_lora_rank; r += 256) {
-    s_olat[r] = static_cast<float>(static_cast<double>(s_olat[r]) * inv_l);
+  const float inv_l = 1.0f / s_l_prev;
+  if (has0) s_olat[tid] = ol0 * inv_l;
+  if (has1) s_olat[tid + 256] = ol1 * inv_l;
+  __syncthreads();
+
+  // 3. Coalesced 1-warp-per-dv projection through W_uv: out[h, dv] = sum_r o_lat[r] * wuv[dv, r].
+  float* oh = out_hxv + static_cast<size_t>(h) * static_cast<size_t>(v_dim);
+  for (int dv = warp; dv < v_dim; dv += 8) {
+    const float* row = wuv + static_cast<size_t>(dv) * static_cast<size_t>(kv_lora_rank);
+    float acc = 0.0f;
+    for (int r = lane; r < kv_lora_rank; r += 32) {
+      acc = fmaf(s_olat[r], row[r], acc);
+    }
+    acc = MlaWarpReduceSumF(acc);
+    if (lane == 0) oh[dv] = acc;
+  }
+}
+
+// Fast FP16-weight Absorbed NoPE MLA decode kernel (native F16 W_uk/W_uv, coalesced __half2 Step 3, SCRATCH=0).
+// Grid: n_heads blocks, Block: 256 threads.
+__global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
+    const float* __restrict__ q_hxd, const float* __restrict__ c_kv_f32,
+    const uint8_t* __restrict__ c_kv_fp8, const float* __restrict__ c_kv_scales,
+    const __half* __restrict__ w_uk_hxDxR, const __half* __restrict__ w_uv_hxVxR,
+    const int* __restrict__ selected_indices, int n_sel_scalar,
+    int n_heads, int qk_dim, int v_dim, int kv_lora_rank,
+    float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int n_sel = d_n_sel ? *d_n_sel : n_sel_scalar;
+  if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0 ||
+      kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) {
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float scale = rsqrtf(static_cast<float>(qk_dim));
+
+  __shared__ float s_q[kMlaMaxHeadDim];
+  __shared__ float s_olat[kMlaMaxLoraRank];
+  __shared__ float s_red[8];
+  __shared__ float s_m_prev;
+  __shared__ float s_l_prev;
+  __shared__ float s_alpha;
+  __shared__ float s_prob;
+
+  const float* qh = q_hxd + static_cast<size_t>(h) * static_cast<size_t>(qk_dim);
+  const __half* wuk = w_uk_hxDxR + static_cast<size_t>(h) * static_cast<size_t>(qk_dim) * static_cast<size_t>(kv_lora_rank);
+  const __half* wuv = w_uv_hxVxR + static_cast<size_t>(h) * static_cast<size_t>(v_dim) * static_cast<size_t>(kv_lora_rank);
+
+  if (tid < qk_dim) s_q[tid] = qh[tid];
+  if (tid == 0) {
+    s_m_prev = -1e30f;
+    s_l_prev = 0.0f;
   }
   __syncthreads();
 
-  // 3. Project absorbed latent output through W_uv: out[h, dv] = sum_r o_lat[r] * wuv[dv, r].
-  float* oh = out_hxv + static_cast<size_t>(h) * static_cast<size_t>(v_dim);
-  for (int dv = tid; dv < v_dim; dv += 256) {
-    const float* row = wuv + static_cast<size_t>(dv) * static_cast<size_t>(kv_lora_rank);
-    double acc = 0.0;
-    for (int r = 0; r < kv_lora_rank; ++r) {
-      acc += static_cast<double>(s_olat[r]) * static_cast<double>(row[r]);
+  // 1. Absorb F16 W_uk into query (coalesced across tid).
+  const bool has0 = (tid < kv_lora_rank);
+  const bool has1 = ((tid + 256) < kv_lora_rank);
+  float qa0 = 0.0f, qa1 = 0.0f;
+  if (has0) {
+    for (int d = 0; d < qk_dim; ++d) {
+      const size_t row = static_cast<size_t>(d) * static_cast<size_t>(kv_lora_rank);
+      const float qv = s_q[d];
+      qa0 = fmaf(qv, __half2float(wuk[row + tid]), qa0);
+      if (has1) qa1 = fmaf(qv, __half2float(wuk[row + tid + 256]), qa1);
     }
-    oh[dv] = static_cast<float>(acc);
+  }
+
+  // 2. Online numerically stable softmax in float (register-resident olat, single FP8 load per token).
+  float ol0 = 0.0f, ol1 = 0.0f;
+  for (int s = 0; s < n_sel; ++s) {
+    const int tok = selected_indices[s];
+    const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(kv_lora_rank);
+    const float sc = c_kv_f32 ? 1.0f : c_kv_scales[tok];
+    float cv0 = 0.0f, cv1 = 0.0f;
+    float dot = 0.0f;
+    if (has0) {
+      cv0 = c_kv_f32 ? c_kv_f32[base + tid] : (DevE4m3FnToF32(c_kv_fp8[base + tid]) * sc);
+      dot = fmaf(qa0, cv0, dot);
+    }
+    if (has1) {
+      cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(c_kv_fp8[base + tid + 256]) * sc);
+      dot = fmaf(qa1, cv1, dot);
+    }
+    dot = MlaWarpReduceSumF(dot);
+    if (lane == 0) s_red[warp] = dot;
+    __syncthreads();
+
+    if (tid == 0) {
+      float sum = 0.0f;
+      for (int w = 0; w < 8; ++w) sum += s_red[w];
+      const float score = sum * scale;
+      const float m_new = fmaxf(score, s_m_prev);
+      const float alpha = (s_l_prev > 0.0f) ? expf(s_m_prev - m_new) : 0.0f;
+      const float p = expf(score - m_new);
+      s_alpha = alpha;
+      s_prob = p;
+      s_m_prev = m_new;
+      s_l_prev = fmaf(s_l_prev, alpha, p);
+    }
+    __syncthreads();
+
+    const float alpha = s_alpha;
+    const float p = s_prob;
+    if (has0) ol0 = fmaf(p, cv0, ol0 * alpha);
+    if (has1) ol1 = fmaf(p, cv1, ol1 * alpha);
+  }
+
+  const float inv_l = 1.0f / s_l_prev;
+  if (has0) s_olat[tid] = ol0 * inv_l;
+  if (has1) s_olat[tid + 256] = ol1 * inv_l;
+  __syncthreads();
+
+  // 3. Coalesced 1-warp-per-dv projection through F16 W_uv using uint2 (4 halfs/load) when R % 4 == 0.
+  float* oh = out_hxv + static_cast<size_t>(h) * static_cast<size_t>(v_dim);
+  if ((kv_lora_rank & 3) == 0) {
+    const int n4 = kv_lora_rank >> 2;
+    const float4* o4 = reinterpret_cast<const float4*>(s_olat);
+    for (int dv = warp; dv < v_dim; dv += 8) {
+      const uint2* r4 = reinterpret_cast<const uint2*>(wuv + static_cast<size_t>(dv) * static_cast<size_t>(kv_lora_rank));
+      float acc = 0.0f;
+      for (int k = lane; k < n4; k += 32) {
+        const uint2 rw = r4[k];
+        const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+        const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+        const float4 ov = o4[k];
+        acc = fmaf(ov.x, w01.x, acc);
+        acc = fmaf(ov.y, w01.y, acc);
+        acc = fmaf(ov.z, w23.x, acc);
+        acc = fmaf(ov.w, w23.y, acc);
+      }
+      acc = MlaWarpReduceSumF(acc);
+      if (lane == 0) oh[dv] = acc;
+    }
+  } else {
+    for (int dv = warp; dv < v_dim; dv += 8) {
+      const __half* row = wuv + static_cast<size_t>(dv) * static_cast<size_t>(kv_lora_rank);
+      float acc = 0.0f;
+      for (int r = lane; r < kv_lora_rank; r += 32) {
+        acc = fmaf(s_olat[r], __half2float(row[r]), acc);
+      }
+      acc = MlaWarpReduceSumF(acc);
+      if (lane == 0) oh[dv] = acc;
+    }
   }
 }
 
@@ -394,42 +541,46 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
 
 // DSA Lightning Indexer block scoring matching modeling_glm5_next.py:397-402:
 //   score[b] = sum_h (weights_proj[h] * n_heads^-0.5) * ReLU(dot(q_idx[h], k_pool[b]) * dim^-0.5).
-// Grid: n_blocks blocks, Block: 256 threads (SCRATCH=0).
+// All 8 warps compute heads in parallel with zero inner barriers (SCRATCH=0).
+// Grid: n_blocks blocks, Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksKernel(
     const float* __restrict__ q_idx_hxd, const float* __restrict__ weights_proj_h,
     const float* __restrict__ k_pool_bxd, int n_blocks, int n_heads, int dim,
     float* __restrict__ out_scores_b) {
   const int b = static_cast<int>(blockIdx.x);
-  if (b >= n_blocks) return;
+  if (b >= n_blocks || dim <= 0 || dim > kMlaMaxHeadDim) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const float* kb = k_pool_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
-  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
-  const double inv_sqrt_h = 1.0 / sqrt(static_cast<double>(n_heads));
+  const float inv_sqrt_d = rsqrtf(static_cast<float>(dim));
+  const float inv_sqrt_h = rsqrtf(static_cast<float>(n_heads));
 
-  __shared__ double s_red[8];
-  double total_s = 0.0;
-  for (int h = 0; h < n_heads; ++h) {
+  __shared__ float s_k[kMlaMaxHeadDim];
+  __shared__ float s_red[8];
+  for (int d = tid; d < dim; d += 256) s_k[d] = kb[d];
+  __syncthreads();
+
+  float warp_sum = 0.0f;
+  for (int h = warp; h < n_heads; h += 8) {
     const float* qh = q_idx_hxd + static_cast<size_t>(h) * static_cast<size_t>(dim);
-    double dot = 0.0;
-    for (int d = tid; d < dim; d += 256) {
-      dot += static_cast<double>(qh[d]) * static_cast<double>(kb[d]);
+    float dot = 0.0f;
+    for (int d = lane; d < dim; d += 32) {
+      dot = fmaf(qh[d], s_k[d], dot);
     }
-    dot = MlaWarpReduceSumD(dot);
-    if (lane == 0) s_red[warp] = dot;
-    __syncthreads();
-    if (tid == 0) {
-      double hdot = 0.0;
-      for (int w = 0; w < 8; ++w) hdot += s_red[w];
-      const double scaled = hdot * inv_sqrt_d;
-      if (scaled > 0.0) total_s += (static_cast<double>(weights_proj_h[h]) * inv_sqrt_h) * scaled;
+    dot = MlaWarpReduceSumF(dot);
+    if (lane == 0) {
+      const float scaled = dot * inv_sqrt_d;
+      if (scaled > 0.0f) warp_sum = fmaf(weights_proj_h[h] * inv_sqrt_h, scaled, warp_sum);
     }
-    __syncthreads();
   }
+  if (lane == 0) s_red[warp] = warp_sum;
+  __syncthreads();
   if (tid == 0) {
-    out_scores_b[b] = static_cast<float>(total_s);
+    float total = 0.0f;
+    for (int w = 0; w < 8; ++w) total += s_red[w];
+    out_scores_b[b] = total;
   }
 }
 
@@ -456,79 +607,83 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
   const int tid = static_cast<int>(threadIdx.x);
 
   for (int d = tid; d < dim; d += 128) {
-    double max_l = -1e300;
+    float max_l = -1e30f;
     for (int p = 0; p < count; ++p) {
       const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 0.0;
-      const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
-      const double lg = gv + av;
+      const float gv = gate_cxd ? gate_cxd[idx] : 0.0f;
+      const float av = ape_pxd ? ape_pxd[idx] : 0.0f;
+      const float lg = gv + av;
       if (lg > max_l) max_l = lg;
     }
-    double sum_e = 0.0;
+    float sum_e = 0.0f;
     for (int p = 0; p < count; ++p) {
       const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 0.0;
-      const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
-      const double e = exp((gv + av) - max_l);
+      const float gv = gate_cxd ? gate_cxd[idx] : 0.0f;
+      const float av = ape_pxd ? ape_pxd[idx] : 0.0f;
+      const float e = expf((gv + av) - max_l);
       if (isfinite(e)) sum_e += e;
     }
-    double acc = 0.0;
-    if (sum_e > 0.0 && isfinite(sum_e)) {
-      const double inv_sum = 1.0 / sum_e;
+    float acc = 0.0f;
+    if (sum_e > 0.0f && isfinite(sum_e)) {
+      const float inv_sum = 1.0f / sum_e;
       for (int p = 0; p < count; ++p) {
         const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-        const double kv = static_cast<double>(k_cxd[idx]);
-        const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 0.0;
-        const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
-        const double prob = exp((gv + av) - max_l) * inv_sum;
-        if (isfinite(prob)) acc += prob * kv;
+        const float kv = k_cxd[idx];
+        const float gv = gate_cxd ? gate_cxd[idx] : 0.0f;
+        const float av = ape_pxd ? ape_pxd[idx] : 0.0f;
+        const float prob = expf((gv + av) - max_l) * inv_sum;
+        if (isfinite(prob)) acc = fmaf(prob, kv, acc);
       }
     }
-    const float val = static_cast<float>(acc);
-    if (out_bf16_d) out_bf16_d[d] = DsaF32ToBf16(val);
-    if (out_f32_d) out_f32_d[d] = val;
+    if (out_bf16_d) out_bf16_d[d] = DsaF32ToBf16(acc);
+    if (out_f32_d) out_f32_d[d] = acc;
   }
 }
 
 // BF16 DSA Lightning Indexer block scoring with optional causal partial-tail override row (SCRATCH=0).
+// All 8 warps compute heads in parallel with zero inner barriers.
 // Grid: n_blocks blocks, Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
     const float* __restrict__ q_idx_hxd, const float* __restrict__ weights_proj_h,
     const uint16_t* __restrict__ k_pool_bf16_bxd, const float* __restrict__ tail_override_f32_d,
     int tail_block_idx, int n_blocks, int n_heads, int dim, float* __restrict__ out_scores_b) {
   const int b = static_cast<int>(blockIdx.x);
-  if (b >= n_blocks) return;
+  if (b >= n_blocks || dim <= 0 || dim > kMlaMaxHeadDim) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const bool use_override = (tail_override_f32_d != nullptr && b == tail_block_idx);
   const uint16_t* kb = k_pool_bf16_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
-  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
-  const double inv_sqrt_h = 1.0 / sqrt(static_cast<double>(n_heads));
+  const float inv_sqrt_d = rsqrtf(static_cast<float>(dim));
+  const float inv_sqrt_h = rsqrtf(static_cast<float>(n_heads));
 
-  __shared__ double s_red[8];
-  double total_s = 0.0;
-  for (int h = 0; h < n_heads; ++h) {
-    const float* qh = q_idx_hxd + static_cast<size_t>(h) * static_cast<size_t>(dim);
-    double dot = 0.0;
-    for (int d = tid; d < dim; d += 256) {
-      const float kv = use_override ? tail_override_f32_d[d] : DsaBf16ToF32(kb[d]);
-      dot += static_cast<double>(qh[d]) * static_cast<double>(kv);
-    }
-    dot = MlaWarpReduceSumD(dot);
-    if (lane == 0) s_red[warp] = dot;
-    __syncthreads();
-    if (tid == 0) {
-      double hdot = 0.0;
-      for (int w = 0; w < 8; ++w) hdot += s_red[w];
-      const double scaled = hdot * inv_sqrt_d;
-      if (scaled > 0.0) total_s += (static_cast<double>(weights_proj_h[h]) * inv_sqrt_h) * scaled;
-    }
-    __syncthreads();
+  __shared__ float s_k[kMlaMaxHeadDim];
+  __shared__ float s_red[8];
+  for (int d = tid; d < dim; d += 256) {
+    s_k[d] = use_override ? tail_override_f32_d[d] : DsaBf16ToF32(kb[d]);
   }
+  __syncthreads();
+
+  float warp_sum = 0.0f;
+  for (int h = warp; h < n_heads; h += 8) {
+    const float* qh = q_idx_hxd + static_cast<size_t>(h) * static_cast<size_t>(dim);
+    float dot = 0.0f;
+    for (int d = lane; d < dim; d += 32) {
+      dot = fmaf(qh[d], s_k[d], dot);
+    }
+    dot = MlaWarpReduceSumF(dot);
+    if (lane == 0) {
+      const float scaled = dot * inv_sqrt_d;
+      if (scaled > 0.0f) warp_sum = fmaf(weights_proj_h[h] * inv_sqrt_h, scaled, warp_sum);
+    }
+  }
+  if (lane == 0) s_red[warp] = warp_sum;
+  __syncthreads();
   if (tid == 0) {
-    out_scores_b[b] = static_cast<float>(total_s);
+    float total = 0.0f;
+    for (int w = 0; w < 8; ++w) total += s_red[w];
+    out_scores_b[b] = total;
   }
 }
 

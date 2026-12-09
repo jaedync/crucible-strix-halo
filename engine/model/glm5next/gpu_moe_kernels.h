@@ -3,6 +3,7 @@
 // Engineered for SCRATCH=0.
 #pragma once
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -13,7 +14,7 @@ namespace crucible::glm5next {
 inline constexpr int kMoeMaxExperts = 512;
 inline constexpr int kMoeMaxGroups = 32;
 
-__device__ __forceinline__ double MoeWarpReduceSumD(double v) {
+__device__ __forceinline__ float MoeWarpReduceSumF(float v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
   }
@@ -40,29 +41,41 @@ __global__ void __launch_bounds__(256) Glm5NextRmsNormKernel(
   const float* src = x_txd + static_cast<size_t>(t) * static_cast<size_t>(dim);
   float* dst = out_txd + static_cast<size_t>(t) * static_cast<size_t>(dim);
 
-  __shared__ double s_red[8];
-  double sq = 0.0;
-  for (int i = tid; i < dim; i += 256) {
-    const double v = static_cast<double>(src[i]);
-    sq += v * v;
+  __shared__ float s_red[8];
+  float sq = 0.0f;
+  if ((dim & 3) == 0) {
+    const int n4 = dim >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    for (int i = tid; i < n4; i += 256) {
+      const float4 v = s4[i];
+      sq = fmaf(v.x, v.x, sq);
+      sq = fmaf(v.y, v.y, sq);
+      sq = fmaf(v.z, v.z, sq);
+      sq = fmaf(v.w, v.w, sq);
+    }
+  } else {
+    for (int i = tid; i < dim; i += 256) {
+      const float v = src[i];
+      sq = fmaf(v, v, sq);
+    }
   }
-  sq = MoeWarpReduceSumD(sq);
+  sq = MoeWarpReduceSumF(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
-    double total = 0.0;
+    float total = 0.0f;
     for (int w = 0; w < 8; ++w) total += s_red[w];
-    s_red[0] = 1.0 / sqrt(total / static_cast<double>(dim) + static_cast<double>(eps));
+    s_red[0] = rsqrtf(total / static_cast<float>(dim) + eps);
   }
   __syncthreads();
-  const double inv = s_red[0];
+  const float inv = s_red[0];
   for (int i = tid; i < dim; i += 256) {
-    const double scaled = static_cast<double>(src[i]) * inv;
-    dst[i] = static_cast<float>(w_d ? (scaled * static_cast<double>(w_d[i])) : scaled);
+    const float scaled = src[i] * inv;
+    dst[i] = w_d ? (scaled * w_d[i]) : scaled;
   }
 }
 
-// Wave32 row-parallel linear projection y[t, o] = dot(W[o], x[t]) + bias[o].
+// Wave32 row-parallel linear projection y[t, o] = dot(W[o], x[t]) + bias[o] (float + float4 vectorized).
 // Grid: (ceil(out_dim / 8), T), Block: 256 threads (8 waves, 1 wave per output row).
 __global__ void __launch_bounds__(256) Glm5NextLinearBiasKernel(
     const float* __restrict__ w_oxk, const float* __restrict__ bias_o,
@@ -76,14 +89,108 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasKernel(
 
   const float* row = w_oxk + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
   const float* x = x_txk + static_cast<size_t>(t) * static_cast<size_t>(in_dim);
-  double acc = 0.0;
-  for (int k = lane; k < in_dim; k += 32) {
-    acc += static_cast<double>(row[k]) * static_cast<double>(x[k]);
+  float acc = 0.0f;
+  if ((in_dim & 3) == 0) {
+    const int n4 = in_dim >> 2;
+    const float4* r4 = reinterpret_cast<const float4*>(row);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int k = lane; k < n4; k += 32) {
+      const float4 rv = r4[k];
+      const float4 xv = x4[k];
+      acc = fmaf(rv.x, xv.x, acc);
+      acc = fmaf(rv.y, xv.y, acc);
+      acc = fmaf(rv.z, xv.z, acc);
+      acc = fmaf(rv.w, xv.w, acc);
+    }
+  } else {
+    for (int k = lane; k < in_dim; k += 32) {
+      acc = fmaf(row[k], x[k], acc);
+    }
   }
-  acc = MoeWarpReduceSumD(acc);
+  acc = MoeWarpReduceSumF(acc);
   if (lane == 0) {
-    if (bias_o) acc += static_cast<double>(bias_o[o]);
-    out_txo[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = static_cast<float>(acc);
+    if (bias_o) acc += bias_o[o];
+    out_txo[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = acc;
+  }
+}
+
+// 4-token-tiled FP16-weight Wave32 linear projection (halves decode DRAM bandwidth & 8x prefill bandwidth, SCRATCH=0).
+// Grid: (ceil(out_dim / 8), ceil(T / 4)), Block: 256 threads (8 waves, 1 wave per output row).
+__global__ void __launch_bounds__(256) Glm5NextLinearBiasF16Kernel(
+    const __half* __restrict__ w_oxk, const float* __restrict__ bias_o,
+    const float* __restrict__ x_txk, int T, int out_dim, int in_dim,
+    float* __restrict__ out_txo) {
+  const int t0 = static_cast<int>(blockIdx.y) * 4;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int o = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (t0 >= T || o >= out_dim) return;
+
+  const int nt = ((t0 + 4) <= T) ? 4 : (T - t0);
+  const __half* row = w_oxk + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+  const float* x0 = x_txk + static_cast<size_t>(t0) * static_cast<size_t>(in_dim);
+  const float* x1 = (nt > 1) ? (x0 + static_cast<size_t>(in_dim)) : x0;
+  const float* x2 = (nt > 2) ? (x0 + 2u * static_cast<size_t>(in_dim)) : x0;
+  const float* x3 = (nt > 3) ? (x0 + 3u * static_cast<size_t>(in_dim)) : x0;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  if ((in_dim & 3) == 0) {
+    const int n4 = in_dim >> 2;
+    const uint2* r4 = reinterpret_cast<const uint2*>(row);
+    const float4* p0 = reinterpret_cast<const float4*>(x0);
+    const float4* p1 = reinterpret_cast<const float4*>(x1);
+    const float4* p2 = reinterpret_cast<const float4*>(x2);
+    const float4* p3 = reinterpret_cast<const float4*>(x3);
+    for (int k = lane; k < n4; k += 32) {
+      const uint2 rw = r4[k];
+      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+      const float4 v0 = p0[k];
+      a0 = fmaf(w01.x, v0.x, a0);
+      a0 = fmaf(w01.y, v0.y, a0);
+      a0 = fmaf(w23.x, v0.z, a0);
+      a0 = fmaf(w23.y, v0.w, a0);
+      if (nt > 1) {
+        const float4 v1 = p1[k];
+        a1 = fmaf(w01.x, v1.x, a1);
+        a1 = fmaf(w01.y, v1.y, a1);
+        a1 = fmaf(w23.x, v1.z, a1);
+        a1 = fmaf(w23.y, v1.w, a1);
+      }
+      if (nt > 2) {
+        const float4 v2 = p2[k];
+        a2 = fmaf(w01.x, v2.x, a2);
+        a2 = fmaf(w01.y, v2.y, a2);
+        a2 = fmaf(w23.x, v2.z, a2);
+        a2 = fmaf(w23.y, v2.w, a2);
+      }
+      if (nt > 3) {
+        const float4 v3 = p3[k];
+        a3 = fmaf(w01.x, v3.x, a3);
+        a3 = fmaf(w01.y, v3.y, a3);
+        a3 = fmaf(w23.x, v3.z, a3);
+        a3 = fmaf(w23.y, v3.w, a3);
+      }
+    }
+  } else {
+    for (int k = lane; k < in_dim; k += 32) {
+      const float wv = __half2float(row[k]);
+      a0 = fmaf(wv, x0[k], a0);
+      if (nt > 1) a1 = fmaf(wv, x1[k], a1);
+      if (nt > 2) a2 = fmaf(wv, x2[k], a2);
+      if (nt > 3) a3 = fmaf(wv, x3[k], a3);
+    }
+  }
+  a0 = MoeWarpReduceSumF(a0);
+  if (nt > 1) a1 = MoeWarpReduceSumF(a1);
+  if (nt > 2) a2 = MoeWarpReduceSumF(a2);
+  if (nt > 3) a3 = MoeWarpReduceSumF(a3);
+  if (lane == 0) {
+    const float b = bias_o ? bias_o[o] : 0.0f;
+    out_txo[static_cast<size_t>(t0) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a0 + b;
+    if (nt > 1) out_txo[static_cast<size_t>(t0 + 1) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a1 + b;
+    if (nt > 2) out_txo[static_cast<size_t>(t0 + 2) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a2 + b;
+    if (nt > 3) out_txo[static_cast<size_t>(t0 + 3) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a3 + b;
   }
 }
 
@@ -214,15 +321,15 @@ __global__ void __launch_bounds__(256) Glm5NextMoeCombineKernel(
   float* dst = out_txd + static_cast<size_t>(t) * static_cast<size_t>(hidden);
 
   for (int i = static_cast<int>(threadIdx.x); i < hidden; i += 256) {
-    double acc = sh ? static_cast<double>(sh[i]) : 0.0;
+    float acc = sh ? sh[i] : 0.0f;
     for (int k = 0; k < top_k; ++k) {
       const size_t idx =
           (static_cast<size_t>(t) * static_cast<size_t>(top_k) + static_cast<size_t>(k)) *
               static_cast<size_t>(hidden) +
           static_cast<size_t>(i);
-      acc += static_cast<double>(w[k]) * static_cast<double>(routed_out_txkxd[idx]);
+      acc = fmaf(w[k], routed_out_txkxd[idx], acc);
     }
-    dst[i] = static_cast<float>(acc);
+    dst[i] = acc;
   }
 }
 
@@ -242,41 +349,41 @@ __global__ void __launch_bounds__(256) Glm5NextMtpConcatNormKernel(
   const float* hp = h_prev_txd + static_cast<size_t>(t) * static_cast<size_t>(hidden);
   float* dst = out_cat_tx2d + static_cast<size_t>(t) * static_cast<size_t>(2 * hidden);
 
-  __shared__ double s_red_e[8];
-  __shared__ double s_red_h[8];
-  double sq_e = 0.0;
-  double sq_h = 0.0;
+  __shared__ float s_red_e[8];
+  __shared__ float s_red_h[8];
+  float sq_e = 0.0f;
+  float sq_h = 0.0f;
   for (int i = tid; i < hidden; i += 256) {
-    const double ve = static_cast<double>(en[i]);
-    const double vh = static_cast<double>(hp[i]);
-    sq_e += ve * ve;
-    sq_h += vh * vh;
+    const float ve = en[i];
+    const float vh = hp[i];
+    sq_e = fmaf(ve, ve, sq_e);
+    sq_h = fmaf(vh, vh, sq_h);
   }
-  sq_e = MoeWarpReduceSumD(sq_e);
-  sq_h = MoeWarpReduceSumD(sq_h);
+  sq_e = MoeWarpReduceSumF(sq_e);
+  sq_h = MoeWarpReduceSumF(sq_h);
   if (lane == 0) {
     s_red_e[warp] = sq_e;
     s_red_h[warp] = sq_h;
   }
   __syncthreads();
   if (tid == 0) {
-    double te = 0.0;
-    double th = 0.0;
+    float te = 0.0f;
+    float th = 0.0f;
     for (int w = 0; w < 8; ++w) {
       te += s_red_e[w];
       th += s_red_h[w];
     }
-    s_red_e[0] = 1.0 / sqrt(te / static_cast<double>(hidden) + static_cast<double>(eps));
-    s_red_h[0] = 1.0 / sqrt(th / static_cast<double>(hidden) + static_cast<double>(eps));
+    s_red_e[0] = rsqrtf(te / static_cast<float>(hidden) + eps);
+    s_red_h[0] = rsqrtf(th / static_cast<float>(hidden) + eps);
   }
   __syncthreads();
-  const double inv_e = s_red_e[0];
-  const double inv_h = s_red_h[0];
+  const float inv_e = s_red_e[0];
+  const float inv_h = s_red_h[0];
   for (int i = tid; i < hidden; i += 256) {
-    const double ne = static_cast<double>(en[i]) * inv_e * (enorm_d ? static_cast<double>(enorm_d[i]) : 1.0);
-    const double nh = static_cast<double>(hp[i]) * inv_h * (hnorm_d ? static_cast<double>(hnorm_d[i]) : 1.0);
-    dst[i] = static_cast<float>(ne);
-    dst[hidden + i] = static_cast<float>(nh);
+    const float ne = en[i] * inv_e * (enorm_d ? enorm_d[i] : 1.0f);
+    const float nh = hp[i] * inv_h * (hnorm_d ? hnorm_d[i] : 1.0f);
+    dst[i] = ne;
+    dst[hidden + i] = nh;
   }
 }
 
