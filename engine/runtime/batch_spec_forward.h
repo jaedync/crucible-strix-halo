@@ -326,8 +326,13 @@
       else top.rows[ntop++]=a;
     }
     QsaPrepKernel<<<dim3(kQsaPrepUnits,rows,spans),256>>>(p);
-    QsaPoolKernel<<<dim3(1,1,spans),256>>>(p);
-    if (blocks) QsaScoreKernel<<<dim3((blocks+255)/256,rows,spans),256>>>(p);
+    if (qsa_pool_bf16_) {
+      QsaPoolKernel<PackedQsaArgs, true><<<dim3(1,1,spans),256>>>(p);
+      if (blocks) QsaScoreKernel<PackedQsaArgs, true><<<dim3((blocks+255)/256,rows,spans),256>>>(p);
+    } else {
+      QsaPoolKernel<PackedQsaArgs, false><<<dim3(1,1,spans),256>>>(p);
+      if (blocks) QsaScoreKernel<PackedQsaArgs, false><<<dim3((blocks+255)/256,rows,spans),256>>>(p);
+    }
     if (ntop) QsaTopKernel<<<dim3(rows,1,ntop),1024>>>(top);
     if (npass) QsaTopPassKernel<0><<<dim3(rows,1,npass),1024>>>(pass,nullptr,nullptr);
     for (const auto& a:scratch_top) LaunchQsaTop(a,qsa_scratch_);

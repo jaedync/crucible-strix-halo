@@ -579,6 +579,7 @@ class BatchPrefixCache {
     // The block plan's geometry: the snapshot bytes around the QSA layers.
     options.block_head_bytes = ConversationStateIO::HeadBytes(engine_.ActiveSequence());
     options.block_tail_bytes = ConversationStateIO::kTailBytes;
+    options.qsa_pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
     auto disk = std::make_unique<crucible::BatchDiskTier<ConversationSnapshot>>(std::move(options),
                                                                                 engine_.ActiveSequence().compact_state);
     if (!disk->Enabled()) return;

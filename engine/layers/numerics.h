@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include "../exl3/row_policy.h"
+#include "cache_storage.h"
 
 namespace crucible {
 inline bool NumericsExact() {
@@ -70,5 +71,12 @@ inline int NumericsDefaultInt(SwitchName name, int fallback, int exact, int low,
 inline const char* NumericsModeText() {
   return NumericsExact() ? "A (CRUCIBLE_EXACT=1: numerics switches ignored, bitwise to the baseline)"
                          : "B (numerics switches and approved non-bitwise defaults apply)";
+}
+
+// Runtime CRUCIBLE_QSA_POOL_BF16 resolution: "auto"/unset enables BF16 on EXL3 checkpoints and keeps FP32
+// on FP8 checkpoints; "0" forces FP32; "1" forces BF16; CRUCIBLE_EXACT=1 forces FP32 unconditionally.
+inline bool QsaPoolBf16FromEnv(bool native_fp8_bf16) {
+  const char* raw = NumericsEnv("CRUCIBLE_QSA_POOL_BF16");
+  return ResolveQsaPoolBf16(raw, NumericsExact(), native_fp8_bf16);
 }
 }  // namespace crucible

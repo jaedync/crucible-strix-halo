@@ -31,13 +31,14 @@ inline constexpr int LoopPassesToBanks(int loop_passes) noexcept {
 // Mirrors SequenceState::ServeBytes delta for one extra pass so admission accounting stays exact.
 inline size_t LoopBankBytes(int bank_ctx, bool compact, size_t pend_bytes,
                             int core_start = kAddonDefaultCoreStart,
-                            int core_end = kAddonDefaultCoreEnd) {
+                            int core_end = kAddonDefaultCoreEnd,
+                            bool pool_bf16 = kQsaPoolBf16) {
   if (core_start < 0 || core_end <= core_start || core_end > kLayers)
     throw std::invalid_argument("LoopBankBytes: core bounds out of range");
   int qsa_layers = 0;
   int gdn_layers = 0;
   for (int l = core_start; l < core_end; ++l) (IsQsa(l) ? qsa_layers : gdn_layers)++;
-  const auto qsa = QsaCacheBytes(bank_ctx, compact);
+  const auto qsa = QsaCacheBytes(bank_ctx, compact, pool_bf16);
   const size_t qsa_layer_bytes = qsa[0] + qsa[1] + qsa[2] + qsa[3];
   const size_t gdn_layer_bytes = kGdnStateBytes + kGdnHistBytes + pend_bytes;
   return size_t(qsa_layers) * qsa_layer_bytes + size_t(gdn_layers) * gdn_layer_bytes;

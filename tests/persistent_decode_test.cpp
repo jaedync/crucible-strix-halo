@@ -84,7 +84,7 @@ int main() {
   {
     const PersistentDecodeConfig cfg{};
     assert(cfg.num_workgroups == kPersistentMaxWorkgroups);
-    assert(cfg.num_workgroups == 40);
+    assert(cfg.num_workgroups == kHidden / 64);
     assert(cfg.threads_per_wg == kPersistentThreadsPerWg);
     assert(cfg.threads_per_wg == 256);
     assert(cfg.hidden == kHidden);
@@ -105,7 +105,7 @@ int main() {
     assert(bad_threads.Validate() == PersistentDecodeStatus::kInvalidThreadsPerWg);
 
     PersistentDecodeConfig bad_div = cfg;
-    bad_div.num_workgroups = 37;
+    bad_div.num_workgroups = kPersistentMaxWorkgroups - 3;
     assert(bad_div.Validate() == PersistentDecodeStatus::kHiddenNotDivisible);
 
     PersistentDecodeConfig bad_layers = cfg;
@@ -119,7 +119,7 @@ int main() {
     // W12-H1 regression: reject sub-40 workgroup counts and non-kHidden widths
     // that would undersize scratch relative to the 40-WG kHidden kernel geometry.
     PersistentDecodeConfig bad_wgs_20 = cfg;
-    bad_wgs_20.num_workgroups = 20;
+    bad_wgs_20.num_workgroups = kPersistentMaxWorkgroups / 2;
     assert(bad_wgs_20.Validate() == PersistentDecodeStatus::kInvalidWorkgroups);
     assert(PersistentDecodeScratchBytes(bad_wgs_20) == 0);
 
@@ -165,7 +165,7 @@ int main() {
     const PersistentDecodeScratchViews sv =
         BindPersistentDecodeScratch(reinterpret_cast<void*>(aligned_addr), cfg);
     assert(sv.barrier.count != nullptr && sv.barrier.gen != nullptr && sv.barrier.error != nullptr);
-    assert(sv.barrier.expected_wgs == 40u);
+    assert(sv.barrier.expected_wgs == static_cast<uint32_t>(kPersistentMaxWorkgroups));
     assert((reinterpret_cast<uintptr_t>(sv.partial_ss) % 256) == 0);
     assert((reinterpret_cast<uintptr_t>(sv.hc_mixed) % 256) == 0);
     assert((reinterpret_cast<uintptr_t>(sv.partial_rms) % 256) == 0);
@@ -276,6 +276,83 @@ int main() {
       }
       assert(std::memcmp(H_fused.data(), H_unfused.data(), size_t(kWide) * sizeof(float)) == 0);
       assert(std::memcmp(norm_fused.data(), norm_unfused.data(), size_t(kHidden) * sizeof(float)) == 0);
+      ++checks;
+    }
+  }
+
+  // 6. CRUCIBLE_PERSISTENT_DECODE switch parsing and deadlock-free eligibility fallback rules.
+  {
+    unsetenv("CRUCIBLE_PERSISTENT_DECODE");
+    assert(!PersistentDecodeSwitchOn());
+    setenv("CRUCIBLE_PERSISTENT_DECODE", "", 1);
+    assert(!PersistentDecodeSwitchOn());
+    setenv("CRUCIBLE_PERSISTENT_DECODE", "0", 1);
+    assert(!PersistentDecodeSwitchOn());
+    setenv("CRUCIBLE_PERSISTENT_DECODE", "1", 1);
+    assert(PersistentDecodeSwitchOn());
+    for (const char* bad : {"2", "true", "yes", "on", " 1"}) {
+      setenv("CRUCIBLE_PERSISTENT_DECODE", bad, 1);
+      bool threw = false;
+      try { (void)PersistentDecodeSwitchOn(); } catch (const std::invalid_argument&) { threw = true; }
+      assert(threw);
+    }
+    unsetenv("CRUCIBLE_PERSISTENT_DECODE");
+
+    // Eligibility guard: requires enabled, R==1, q8 weights, and WGs + lookahead_blocks <= max_resident_wgs.
+    assert(!PersistentHcQ8Eligible(false, 1, true, 0, 40));
+    assert(!PersistentHcQ8Eligible(true, 0, true, 0, 40));
+    assert(!PersistentHcQ8Eligible(true, 2, true, 0, 40));
+    assert(!PersistentHcQ8Eligible(true, 8, true, 0, 40));
+    assert(!PersistentHcQ8Eligible(true, 1, false, 0, 40));
+    assert(!PersistentHcQ8Eligible(true, 1, true, -1, 40));
+    assert(!PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups + 1, 40));
+    assert(PersistentHcQ8Eligible(true, 1, true, 0, 40));
+    assert(PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups, 40));
+    checks += 2;
+  }
+
+  // 7. Bit-exact CPU equivalence between unfused HcQ8Dots + HcQ8Mix and fused PersistentHcQ8 (with & without post).
+  if constexpr (kHidden == 2048) {
+    TestRng rng;
+    std::vector<float> H(kWide);
+    for (float& v : H) v = rng.Uniform(-1.5f, 1.5f);
+    std::vector<float> w1(kWide);
+    for (float& v : w1) v = rng.Uniform(0.75f, 1.25f);
+
+    for (int M : {kRank, kRank + kStreams}) {
+      const bool has_post = (M > kRank);
+      const size_t fn_bytes = Hc8Bytes(M, kWide, kHc8FnGroup);
+      const size_t up_bytes = Hc8Bytes(kWide, kRank, kHc8UpGroup);
+      std::vector<uint8_t> fnq(fn_bytes, 0), upq(up_bytes, 0);
+      for (size_t i = 0; i < Hc8ScaleOffset(M, kWide); ++i)
+        fnq[i] = static_cast<uint8_t>(rng.NextU64() & 0xffu);
+      for (size_t i = 0; i < Hc8ScaleOffset(kWide, kRank); ++i)
+        upq[i] = static_cast<uint8_t>(rng.NextU64() & 0xffu);
+      auto* fn_sc = reinterpret_cast<_Float16*>(fnq.data() + Hc8ScaleOffset(M, kWide));
+      for (size_t i = 0; i < Hc8Tiles(M) * 16 * (kWide / kHc8FnGroup); ++i)
+        fn_sc[i] = static_cast<_Float16>(rng.Uniform(0.0005f, 0.002f));
+      auto* up_sc = reinterpret_cast<_Float16*>(upq.data() + Hc8ScaleOffset(kWide, kRank));
+      for (size_t i = 0; i < size_t(kWide) * (kRank / kHc8UpGroup); ++i)
+        up_sc[i] = static_cast<_Float16>(rng.Uniform(0.001f, 0.005f));
+
+      std::vector<float> x_unfused(kHidden, 0.0f), post_unfused(kStreams, 0.0f);
+      std::vector<float> x_fused(kHidden, 0.0f), post_fused(kStreams, 0.0f);
+      std::vector<float> part(size_t(4 * kStreams * kPersistentHcQ8Rows) * kPersistentHcQ8Pad, 0.0f);
+      std::vector<float> pss(size_t(4 * kStreams * kPersistentHcQ8Rows), 0.0f);
+
+      HcQ8DotsR1CpuRef(fnq.data(), M, H.data(), part.data(), pss.data());
+      HcQ8MixR1CpuRef(upq.data(), w1.data(), part.data(), pss.data(), M, H.data(), x_unfused.data(),
+                      has_post ? post_unfused.data() : nullptr);
+
+      PersistentHcQ8R1CpuRef(fnq.data(), upq.data(), w1.data(), M, H.data(), x_fused.data(),
+                             has_post ? post_fused.data() : nullptr);
+
+      for (float v : x_fused) assert(std::isfinite(v));
+      assert(std::memcmp(x_fused.data(), x_unfused.data(), size_t(kHidden) * sizeof(float)) == 0);
+      if (has_post) {
+        for (float v : post_fused) assert(std::isfinite(v) && v > 0.0f && v < 2.0f);
+        assert(std::memcmp(post_fused.data(), post_unfused.data(), size_t(kStreams) * sizeof(float)) == 0);
+      }
       ++checks;
     }
   }

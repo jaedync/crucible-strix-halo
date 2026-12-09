@@ -151,9 +151,7 @@ __device__ __forceinline__ void PersistentHcMix(ComputeContext& ct, int task, co
 }
 
 __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnArgs a) {
-#if CRUCIBLE_PERSISTENT_GDN_SERIAL
   a.R = 1; a.replay = 0; a.commit = 1;
-#endif
 
   constexpr int CACHE = 0;
   constexpr bool STREAM_STORE = false;

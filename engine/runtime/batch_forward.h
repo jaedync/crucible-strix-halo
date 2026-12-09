@@ -105,7 +105,7 @@
     HIP_OK(hipMemGetInfo(&free, &total));
     // The measured R=1..8 plan sweep adds about 437 MB after engine construction.
     constexpr size_t kPlanReserveBytes = 512ull << 20;
-    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa()))) {
+    if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_))) {
       std::fprintf(stderr, "not enough device memory for stream state; reduce --streams or --ctx\n");
       std::exit(2);
     }
@@ -215,13 +215,13 @@
     std::vector<int> contexts;
     for (int slot = 0; slot < count; ++slot) contexts.push_back(SlotContext(slot, count, short_count, short_ctx));
     for (int slot = 0; slot < count; ++slot) {
-      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa());
+      const uint64_t bytes = SequenceState::ServeBytes(contexts[size_t(slot)], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_);
       slots_state += bytes;
       if (slot < int(sequences_.size())) {
         // An existing compact slot may still lack its MTP cache, so it holds less than its whole state.
         const auto& state = *sequences_[size_t(slot)];
         const uint64_t missing =
-            MissingMtpCacheBytes(state.mtp_capacity, state.compact_state, state.qc.contains(kLayers));
+            MissingMtpCacheBytes(state.mtp_capacity, state.compact_state, state.qc.contains(kLayers), qsa_pool_bf16_);
         allocated += bytes - missing;
         first_slot = bytes - missing;  // every existing slot is slot 0 here: ConfigureServeStreams runs once
         added += missing;
@@ -261,16 +261,16 @@
       for (int slot = 0; slot < streams; ++slot)
         slot_contexts.push_back(slot < streams - short_count ? context : short_ctx + kMaxRows);
       for (const int slot_context : slot_contexts)
-        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa());
-      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa()) -
-          MissingMtpCacheBytes(SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
+        charge.states_bytes += SequenceState::ServeBytes(slot_context, compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_);
+      charge.first_slot_bytes = SequenceState::ServeBytes(slot_contexts[0], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_) -
+          MissingMtpCacheBytes(SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false, qsa_pool_bf16_);
       for (size_t slot = 1; slot < slot_contexts.size(); ++slot)
-        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa());
+        charge.new_states_bytes += SequenceState::ServeBytes(slot_contexts[slot], compact_state_, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_);
       const uint64_t loop_pool_bytes = LoopPoolBytes(context);
       charge.states_bytes += loop_pool_bytes;
       charge.new_states_bytes += loop_pool_bytes;
       charge.new_states_bytes += MissingMtpCacheBytes(
-          SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false);
+          SequenceState::MtpCapacity(slot_contexts[0], mtp_rows_), compact_state_, false, qsa_pool_bf16_);
       charge.new_states_bytes += VisionReserveBytes(slot_contexts);
       return charge;
     };
@@ -356,10 +356,12 @@
       // merges in its own launch (QsaAttnTailKernel).
       const bool tail = R == 1;
       if (tail) {
-        QsaPrepKernel<QsaArgs, 0, true><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+        if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+        else QsaPrepKernel<QsaArgs, 0, true, true, false><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
       } else {
         QsaPrepKernel<<<dim3(kQsaPrepUnits, R), 256>>>(a);
-        QsaPoolKernel<<<1, 256>>>(a);
+        if (a.c.pool_bf16) QsaPoolKernel<QsaArgs, true><<<1, 256>>>(a);
+        else QsaPoolKernel<QsaArgs, false><<<1, 256>>>(a);
       }
       LaunchQsaRetainRaw(a);
 #ifdef CRUCIBLE_QSA_TRACE

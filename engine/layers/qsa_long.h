@@ -7,7 +7,7 @@ namespace crucible {
 
 // Preserve serial dimension-order FMAs. Parallel reduction or fp16 WMMA can
 // change a marginal top-512 decision even when their dot error is tiny.
-template <class Args = QsaArgs>
+template <class Args = QsaArgs, bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
@@ -25,31 +25,31 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
   constexpr int PF = CRUCIBLE_QSA_PREFETCH;
   static_assert(PF == 16 || PF == 32 || PF == 64 || PF == 128);
   for (int tile = 0; tile < 128; tile += PF) {
-#if CRUCIBLE_QSA_POOL_BF16
-    // One word holds dims tile+j and tile+j+1 (DW = 2); the FMA order is the FP32 one.
-    constexpr int DW = kQsaPoolDimsPerWord;
-    QsaPoolWord keys[PF/DW];
+    if constexpr (PoolBf16) {
+      // One word holds dims tile+j and tile+j+1 (DW = 2); the FMA order is the FP32 one.
+      constexpr int DW = kQsaPoolDimsPerWordOf<true>;
+      QsaPoolWordOf<true> keys[PF/DW];
 #pragma unroll
-    for (int j = 0; j < PF/DW; ++j) keys[j] = QsaPoolLoadWord(a.c.ik_pool,b,tile+j*DW);
+      for (int j = 0; j < PF/DW; ++j) keys[j] = QsaPoolLoadWordOf<true>(a.c.ik_pool,b,tile+j*DW);
 #pragma unroll
-    for (int j = 0; j < PF; ++j) {
-      const int i = tile+j; const float k = QsaPoolWordDim(keys[j/DW],j%DW);
-      d0 = fmaf(iq[i], k, d0); d1 = fmaf(iq[128+i], k, d1);
-      d2 = fmaf(iq[256+i], k, d2); d3 = fmaf(iq[384+i], k, d3);
+      for (int j = 0; j < PF; ++j) {
+        const int i = tile+j; const float k = QsaPoolWordDimOf<true>(keys[j/DW],j%DW);
+        d0 = fmaf(iq[i], k, d0); d1 = fmaf(iq[128+i], k, d1);
+        d2 = fmaf(iq[256+i], k, d2); d3 = fmaf(iq[384+i], k, d3);
+      }
+    } else {
+      // Keep the direct float array load in the FP32 specialization so its ISA stays untouched.
+      const float* pool_f32 = reinterpret_cast<const float*>(a.c.ik_pool);
+      float keys[PF];
+#pragma unroll
+      for (int j = 0; j < PF; ++j) keys[j] = pool_f32[QsaPoolOffsetOf<false>(b,tile+j)];
+#pragma unroll
+      for (int j = 0; j < PF; ++j) {
+        const int i = tile+j; const float k = keys[j];
+        d0 = fmaf(iq[i], k, d0); d1 = fmaf(iq[128+i], k, d1);
+        d2 = fmaf(iq[256+i], k, d2); d3 = fmaf(iq[384+i], k, d3);
+      }
     }
-#else
-    // The FP32 build keeps the text of the base kernel: the shared word form gave other machine code for this
-    // kernel on ROCm 7.2.4 (bf16pool review, 494 against 497 instructions), and the FP32 ISA must not change.
-    float keys[PF];
-#pragma unroll
-    for (int j = 0; j < PF; ++j) keys[j] = a.c.ik_pool[QsaPoolOffset(b,tile+j)];
-#pragma unroll
-    for (int j = 0; j < PF; ++j) {
-      const int i = tile+j; const float k = keys[j];
-      d0 = fmaf(iq[i], k, d0); d1 = fmaf(iq[128+i], k, d1);
-      d2 = fmaf(iq[256+i], k, d2); d3 = fmaf(iq[384+i], k, d3);
-    }
-#endif
   }
 #if CRUCIBLE_DEBUG_NONFINITE & 1
   if (Nonfinite(d0) || Nonfinite(d1) || Nonfinite(d2) || Nonfinite(d3)) FlagNonfinite(kNfQsaScore);
@@ -64,9 +64,9 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
 // t+1 are issued before the FMAs of tile t. Each (row, head) keeps the serial
 // dimension-order FMA chain of QsaScoreKernel, so the scores are bitwise equal
 // (bench/decode_long/score_rows.hip).
-template<int R>
+template<int R, bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
-  constexpr int PF = 32, DW = kQsaPoolDimsPerWord;
+  constexpr int PF = 32, DW = kQsaPoolDimsPerWordOf<PoolBf16>;
   // R = 8 (rocm10-retune): a sched_barrier after every 4 keys keeps the scheduler from hoisting the LDS reads of
   // later keys (249 VGPR on 7.2.4; 10.1 spilled 24 B). Now 229 VGPR, no scratch on both; the FMA chains are unchanged.
   // bench/retune/rk.hip (5 rotated reps): ctx 32K 0.999 (7.2.4) and 0.834 (10.1) of the old kernel, ctx 128K 1.004 and
@@ -85,18 +85,18 @@ __global__ void __launch_bounds__(256) QsaScoreRowsKernel(QsaArgs a) {
   __syncthreads();
   if (b >= nb_max) return;
   float d[R][4] = {};
-  QsaPoolWord cur[PF/DW], nxt[PF/DW];
+  QsaPoolWordOf<PoolBf16> cur[PF/DW], nxt[PF/DW];
 #pragma unroll
-  for (int j = 0; j < PF/DW; ++j) cur[j] = QsaPoolLoadWord(a.c.ik_pool,b,j*DW);
+  for (int j = 0; j < PF/DW; ++j) cur[j] = QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,j*DW);
 #pragma unroll 1
   for (int tile = 0; tile < 128; tile += PF) {
     if (tile + PF < 128) {
 #pragma unroll
-      for (int j = 0; j < PF/DW; ++j) nxt[j] = QsaPoolLoadWord(a.c.ik_pool,b,tile+PF+j*DW);
+      for (int j = 0; j < PF/DW; ++j) nxt[j] = QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,tile+PF+j*DW);
     }
 #pragma unroll
     for (int j = 0; j < PF; ++j) {
-      const int i = tile+j; const float k = QsaPoolWordDim(cur[j/DW],j%DW);
+      const int i = tile+j; const float k = QsaPoolWordDimOf<PoolBf16>(cur[j/DW],j%DW);
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         d[r][0] = fmaf(iq[r][i], k, d[r][0]); d[r][1] = fmaf(iq[r][128+i], k, d[r][1]);
@@ -128,17 +128,21 @@ inline
 #endif
 void LaunchQsaScore(QsaArgs a, hipStream_t stream = nullptr) {
   const int nb = (a.pos0+a.R)/4, grid = (nb+255)/256;
-  switch (a.R) {
-    case 1: QsaScoreRowsKernel<1><<<grid,256,0,stream>>>(a); break;
-    case 2: QsaScoreRowsKernel<2><<<grid,256,0,stream>>>(a); break;
-    case 3: QsaScoreRowsKernel<3><<<grid,256,0,stream>>>(a); break;
-    case 4: QsaScoreRowsKernel<4><<<grid,256,0,stream>>>(a); break;
-    case 5: QsaScoreRowsKernel<5><<<grid,256,0,stream>>>(a); break;
-    case 6: QsaScoreRowsKernel<6><<<grid,256,0,stream>>>(a); break;
-    case 7: QsaScoreRowsKernel<7><<<grid,256,0,stream>>>(a); break;
-    case 8: QsaScoreRowsKernel<8><<<grid,256,0,stream>>>(a); break;
-    default: QsaScoreKernel<<<dim3(grid,a.R),256,0,stream>>>(a);
-  }
+  auto launch = [&]<bool PoolBf16>() {
+    switch (a.R) {
+      case 1: QsaScoreRowsKernel<1, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 2: QsaScoreRowsKernel<2, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 3: QsaScoreRowsKernel<3, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 4: QsaScoreRowsKernel<4, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 5: QsaScoreRowsKernel<5, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 6: QsaScoreRowsKernel<6, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 7: QsaScoreRowsKernel<7, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      case 8: QsaScoreRowsKernel<8, PoolBf16><<<grid,256,0,stream>>>(a); break;
+      default: QsaScoreKernel<QsaArgs, PoolBf16><<<dim3(grid,a.R),256,0,stream>>>(a);
+    }
+  };
+  if (a.c.pool_bf16) launch.template operator()<true>();
+  else launch.template operator()<false>();
 }
 #endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 

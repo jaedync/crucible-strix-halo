@@ -1,9 +1,6 @@
 // Persistent R=1 attention-side prototype. MoE remains a separate opaque stage.
 #pragma once
 // Serial decode only: R=1, no replay, commit 1. The launch checks the contract.
-#ifndef CRUCIBLE_PERSISTENT_GDN_SERIAL
-#define CRUCIBLE_PERSISTENT_GDN_SERIAL 1
-#endif
 #include "../model/flashnext/model.h"
 #include "../exl3/plans.h"
 #include "../exl3/exl3_ring.h"
@@ -252,12 +249,10 @@ inline int PersistentGdnBlocks(size_t dynamic_lds) {
 // that is not co-resident never passes its first grid barrier.
 inline void LaunchPersistentGdn(PersistentGdnArgs a, size_t dynamic_lds, int blocks, bool front,
                                  hipStream_t stream = nullptr) {
-#if CRUCIBLE_PERSISTENT_GDN_SERIAL
   if (a.gdn.R != 1 || a.gdn.replay != 0 || a.gdn.commit != 1) {
     std::fprintf(stderr, "serial persistent GDN needs R=1, replay=0, commit=1\n");
     std::exit(2);
   }
-#endif
   const size_t lds = PersistentGdnLds(dynamic_lds);
   if (front) PersistentGdnKernel<true><<<blocks, 320, lds, stream>>>(a);
   else PersistentGdnKernel<false><<<blocks, 320, lds, stream>>>(a);

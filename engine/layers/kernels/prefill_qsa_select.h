@@ -9,10 +9,11 @@ namespace crucible::prefill {
 
 // The two-pass contract needs at most 16*512 candidates per row. Keeping
 // 4096 keys per tile preserves the existing scratch allocation bound.
-template<int MR = 2, int PF = 8, bool CaptureScores = false, bool BufferLoads = false>
+template<int MR = 2, int PF = 8, bool CaptureScores = false, bool BufferLoads = false, bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(1024) QsaPrefillScoreTopKernel(QsaArgs a, float* scores, int* ids) {
   static_assert(MR == 1 || MR == 2);
-  constexpr int NK = 4, Threads = 1024, DW = kQsaPoolDimsPerWord;
+  constexpr int NK = 4, Threads = 1024, DW = kQsaPoolDimsPerWordOf<PoolBf16>;
+  constexpr size_t kElemBytes = PoolBf16 ? 2 : 4;
   static_assert(PF % DW == 0);
   __shared__ float iq[MR][512], cached[MR][kQsaTopTile];
   __shared__ unsigned hist[16][256], prefix_gt[32], prefix_eq[32], threshold, remaining;
@@ -26,13 +27,13 @@ __global__ void __launch_bounds__(1024) QsaPrefillScoreTopKernel(QsaArgs a, floa
   __syncthreads();
   const int lane = t&31, wave = __builtin_amdgcn_readfirstlane(t/32);
   const auto pool = StreamRsrc(reinterpret_cast<const uint32_t*>(a.c.ik_pool),
-      (uint32_t)QsaPoolElems(a.pos0+a.R)*sizeof(QsaPoolElem));
+      (uint32_t)(QsaPoolElems(a.pos0+a.R)*kElemBytes));
   // The OOB check may skip soffset, so dead tiles must stay inside the pool.
   const int last_tile = (int)(QsaPoolElems(a.pos0+a.R)/4096)-1;
   float dots[MR][4][NK] = {};
 #pragma clang loop unroll(disable)
   for (int dim = 0; dim < 128; dim += PF) {
-    QsaPoolWord keys[PF/DW][NK];
+    QsaPoolWordOf<PoolBf16> keys[PF/DW][NK];
 #pragma unroll
     for (int j = 0; j < PF/DW; ++j)
 #pragma unroll
@@ -40,10 +41,10 @@ __global__ void __launch_bounds__(1024) QsaPrefillScoreTopKernel(QsaArgs a, floa
         const int b = base+t+n*Threads;
         if constexpr (BufferLoads) {
           const int tile = min(last_tile,(int)blockIdx.x*(kQsaTopTile/32)+wave+n*(Threads/32));
-          const int scalar = tile*4096*sizeof(QsaPoolElem)+(dim/DW+j)*32*sizeof(uint32_t);
+          const int scalar = tile*4096*(int)kElemBytes+(dim/DW+j)*32*(int)sizeof(uint32_t);
           const uint32_t bits = __builtin_amdgcn_raw_buffer_load_b32(pool,lane*sizeof(float),scalar,0);
-          keys[j][n] = QsaPoolWordFromBits(bits);
-        } else keys[j][n] = b < total ? QsaPoolLoadWord(a.c.ik_pool,b,dim+j*DW) : QsaPoolWord{};
+          keys[j][n] = QsaPoolWordFromBitsOf<PoolBf16>(bits);
+        } else keys[j][n] = b < total ? QsaPoolLoadWordOf<PoolBf16>(a.c.ik_pool,b,dim+j*DW) : QsaPoolWordOf<PoolBf16>{};
       }
 #pragma unroll
     for (int j = 0; j < PF; ++j)
@@ -53,7 +54,7 @@ __global__ void __launch_bounds__(1024) QsaPrefillScoreTopKernel(QsaArgs a, floa
         for (int h = 0; h < 4; ++h) {
           const float q = iq[r][h*128+dim+j];
 #pragma unroll
-          for (int n = 0; n < NK; ++n) dots[r][h][n] = fmaf(q,QsaPoolWordDim(keys[j/DW][n],j%DW),dots[r][h][n]);
+          for (int n = 0; n < NK; ++n) dots[r][h][n] = fmaf(q,QsaPoolWordDimOf<PoolBf16>(keys[j/DW][n],j%DW),dots[r][h][n]);
         }
   }
 #pragma unroll
@@ -108,7 +109,9 @@ inline void LaunchQsaPrefillScoreTop(QsaArgs a, float* scratch, hipStream_t stre
     LaunchQsaPrefillScores(a,stream); LaunchQsaTop(a,scratch,stream); return;
   }
   int* ids = reinterpret_cast<int*>(scratch+(size_t)a.R*kQsaCandidates);
-  QsaPrefillScoreTopKernel<MR,PF,CaptureScores,BufferLoads><<<dim3((nb+kQsaTopTile-1)/kQsaTopTile,(a.R+MR-1)/MR),1024,0,stream>>>(a,scratch,ids);
+  const dim3 grid((nb+kQsaTopTile-1)/kQsaTopTile,(a.R+MR-1)/MR);
+  if (a.c.pool_bf16) QsaPrefillScoreTopKernel<MR,PF,CaptureScores,BufferLoads,true><<<grid,1024,0,stream>>>(a,scratch,ids);
+  else QsaPrefillScoreTopKernel<MR,PF,CaptureScores,BufferLoads,false><<<grid,1024,0,stream>>>(a,scratch,ids);
   QsaTopPassKernel<2><<<a.R,1024,0,stream>>>(a,scratch,ids);
 }
 

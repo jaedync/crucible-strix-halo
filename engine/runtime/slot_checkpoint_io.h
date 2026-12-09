@@ -18,8 +18,10 @@ struct SlotCheckpointIO {
     for (const auto& [layer, cache] : state.qc) {
       if (layer == kLayers) continue;
       if (cache.raw_slots) spans.push_back({cache.ik_raw, size_t(cache.raw_slots) * kQsaRawDim * sizeof(float)});
-      if (position % 128)
-        spans.push_back({cache.ik_pool + position / 128 * kPoolBlockElems, kQsaPoolTileBytes});
+      if (position % 128) {
+        const bool bf16 = ConversationStateIO::CachePoolBf16(cache);
+        spans.push_back({QsaPoolTilePtr(cache.ik_pool, position / 128, bf16), QsaPoolTileBytes(bf16)});
+      }
     }
     return spans;
   }
@@ -45,8 +47,12 @@ struct SlotCheckpointIO {
         if constexpr (requires { s.compact_state; }) return s.compact_state;
         return false;
       }(state);
+      const bool pool_bf16 = [](const auto& s) -> bool {
+        if constexpr (requires { s.qsa_pool_bf16; }) return s.qsa_pool_bf16;
+        return kQsaPoolBf16;
+      }(state);
       const size_t raw = compact ? size_t(kQsaRawSlots) * kQsaRawDim * sizeof(float) : 0;
-      bytes += size_t(extra_qsa) * (raw + kQsaPoolTileBytes);
+      bytes += size_t(extra_qsa) * (raw + QsaPoolTileBytes(pool_bf16));
     }
     return bytes;
   }
@@ -216,7 +222,7 @@ struct SlotCheckpointIO {
     for (const auto& [layer, cache] : donor.qc) {
       if (layer == kLayers) continue;
       const auto& other = target.qc.at(layer);
-      const auto spans = QsaSnapshotSpans(0, cache.raw_slots, length);
+      const auto spans = QsaSnapshotSpans(0, cache.raw_slots, length, ConversationStateIO::CachePoolBf16(cache));
       const std::array<std::pair<const void*, void*>, 4> pairs{{{cache.k, other.k}, {cache.v, other.v},
                                                                    {cache.ik_raw, other.ik_raw}, {cache.ik_pool, other.ik_pool}}};
       for (size_t i = 0; i < 4; ++i)

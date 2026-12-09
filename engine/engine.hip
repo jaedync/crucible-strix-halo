@@ -62,6 +62,7 @@
 #include "runtime/verify_dispatch.h"
 
 #include "layers/gdn_rows.h"
+#include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
 #include "layers/loop_adapter_device.h"
@@ -261,11 +262,11 @@ class Engine {
     std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
     if (compact_state_)
       std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_), SequenceState::FixedBytes());
+                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_), SequenceState::FixedBytes());
     if (loop_loaded_)
       std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
-                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa()),
+                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_),
                    SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
@@ -551,10 +552,10 @@ class Engine {
       void* at;
       if (p.kind == "hidden") at = H + (size_t)r * ldh;
       else if (p.kind == "kv") at = s.qc.at(p.layer).k + (size_t)p.pos * 512;
-      else if (p.kind == "index") at = s.qc.at(p.layer).ik_pool + QsaPoolOffset(p.pos / 4, 0);
+      else if (p.kind == "index") at = QsaPoolElemPtr(s.qc.at(p.layer).ik_pool, p.pos / 4, 0, s.qc.at(p.layer).pool_bf16);
       else at = s.gstate.at(p.layer);
       if (p.kind == "kv") HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7e00, 1, 0));
-      else if (p.kind == "index" && crucible::kQsaPoolBf16)  // a BF16 quiet NaN in dim 0 of the block
+      else if (p.kind == "index" && s.qc.at(p.layer).pool_bf16)  // a BF16 quiet NaN in dim 0 of the block
         HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7fc0, 1, 0));
       else HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7fc00000, 1, 0));
       p.done = true;
@@ -1056,7 +1057,7 @@ class Engine {
   }
   void ResetMtp() {
     ResetQsaCache(sequence_->qc, kLayers, sequence_->mtp_capacity,
-                  [](void* pointer, size_t bytes) { HIP_OK(hipMemset(pointer, 0, bytes)); });
+                  [](void* pointer, size_t bytes) { HIP_OK(hipMemset(pointer, 0, bytes)); }, qsa_pool_bf16_);
   }
   int Vocabulary() const { return kVocab; }
   void Synchronize() const { HIP_OK(hipStreamSynchronize(0)); }
@@ -1192,7 +1193,7 @@ class Engine {
     if (state.qc.contains(kLayers)) return;
     if (position != 0)
       throw std::runtime_error("MTP cache is absent; restart prompt warmup before a nonzero MTP position");
-    const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state);
+    const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state, state.qsa_pool_bf16);
     const size_t needed = bytes[0] + bytes[1] + bytes[2] + bytes[3];
     size_t free, total;
     HIP_OK(hipMemGetInfo(&free, &total));
@@ -1214,7 +1215,8 @@ class Engine {
   void AddSequence(int capacity = 0) {
     static const std::vector<std::pair<int, bool>> kNoExtra;
     const auto& extra = loop_pool_banks_ > 0 ? kNoExtra : loop_extra_layers_;
-    auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_, extra);
+    auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_, extra,
+                                                 qsa_pool_bf16_);
     state->rope_mode = rope_.start;
     const auto spans = state->Spans();
     buffers_.insert(buffers_.end(), spans.begin(), spans.end());
@@ -2569,6 +2571,15 @@ class Engine {
       // Every decode and verify row count (packed verify passes reach 16 rows) keeps the R = 1 arithmetic: the
       // fp16 WMMA read below gives other bits, so a row would depend on its peers.
       if (hc.q8.fn && R <= kPackedRows) {
+        const int lookahead_blocks = m_.native_fp8_bf16 ? 0 : PlansFor(1).policy.blocks;
+        if (crucible::persistent_decode::PersistentHcQ8Eligible(use_pdecode_, R, true, lookahead_blocks)) {
+          if (!pdecode_bar_) pdecode_bar_ = Zeros<uint32_t>(3);
+          const crucible::persistent_decode::PersistentGridBarrier bar{
+              pdecode_bar_, pdecode_bar_ + 1, pdecode_bar_ + 2,
+              static_cast<uint32_t>(crucible::persistent_decode::kPersistentMaxWorkgroups)};
+          qwen4::LaunchPersistentHcQ8(hc.q8, hc.M, hc.w1, H_, x_, inject ? post_ : nullptr, hcw_, bar, ++pdecode_gen_);
+          return;
+        }
         qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_);
         return;
       }
@@ -3049,7 +3060,7 @@ class Engine {
         spans.push_back({c.k, size_t(bank_ctx) * 512 * sizeof(__half)});
         spans.push_back({c.v, size_t(bank_ctx) * 512 * sizeof(__half)});
         spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : bank_ctx) * 128 * sizeof(float)});
-        spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx)});
+        spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx, c.pool_bf16)});
       }
       const size_t pend_bytes = SequenceState::PendBytes();
       for (const auto& g : gdn) {
@@ -3125,8 +3136,12 @@ class Engine {
   std::map<int, std::unique_ptr<Plans>> plans_;
   std::map<int, std::array<BalancedItems, 2>> pgdn_items_;
   uint32_t *pgdn_bar_ = nullptr, *pgdn_error_ = nullptr;
+  uint32_t* pdecode_bar_ = nullptr;
+  uint32_t pdecode_gen_ = 0;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
+  // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).
+  const bool use_pdecode_ = crucible::PersistentDecodeSwitchOn();
   // The R=1 ring keeps strided chain ranges: balanced ranges put concurrent
   // blocks on distant front chunks and cost 12.7 points of DRAM rate (dense
   // R=1, fwd v3); an earlier change deleted them.
@@ -3155,6 +3170,9 @@ class Engine {
     }
     return on;
   }();
+  // CRUCIBLE_QSA_POOL_BF16 (layers/cache_storage.h): auto enables BF16 ik_pool on EXL3 checkpoints while keeping
+  // FP32 on FP8 checkpoints (preserving FP8's BF16-gold KL gate). Dispatched once per kernel launch (zero branch).
+  const bool qsa_pool_bf16_ = QsaPoolBf16FromEnv(m_.native_fp8_bf16);
   // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
   // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
   const int span_rows_ = [] {
@@ -3254,7 +3272,7 @@ class Engine {
     if (!loop_loaded_ || loop_pool_banks_ <= 0) return 0;
     return uint64_t(loop_pool_banks_) *
            crucible::LoopBankBytes(LoopBankContext(context), compact_state_, SequenceState::PendBytes(),
-                                   loop_cfg_.core_start, loop_cfg_.core_end);
+                                   loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_);
   }
   std::vector<DeviceSpan> EnsureLoopBankPool() {
     std::vector<DeviceSpan> added;
@@ -3271,7 +3289,8 @@ class Engine {
           c.v = crucible::Zeros<__half>(size_t(bctx) * 512);
           c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
           c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
-          c.ik_pool = crucible::Zeros<QsaPoolElem>(QsaPoolElems(bctx));
+          c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));
+          c.pool_bf16 = qsa_pool_bf16_;
           bank.qsa.push_back(c);
         } else {
           LoopPassBankStorage::GdnBuffers g{};

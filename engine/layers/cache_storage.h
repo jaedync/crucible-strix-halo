@@ -69,7 +69,20 @@ CACHE_STORAGE_HD constexpr size_t QsaPoolWordOffset(int b, int d) { return QsaPo
 // Elements (both layouts) and bytes of the pool of ctx positions.
 constexpr size_t QsaPoolElems(int ctx) { return (size_t)((ctx+127)/128)*4096; }
 template <bool Bf16> constexpr size_t QsaPoolBytesOf(int ctx) { return QsaPoolElems(ctx) * (Bf16 ? 2 : 4); }
-constexpr size_t QsaPoolBytes(int ctx) { return QsaPoolElems(ctx) * sizeof(QsaPoolElem); }
+constexpr size_t QsaPoolTileBytes(bool bf16) { return kQsaPoolTileElems * (bf16 ? size_t(2) : size_t(4)); }
+constexpr size_t QsaPoolBytes(int ctx, bool bf16 = kQsaPoolBf16) {
+  return QsaPoolElems(ctx) * (bf16 ? size_t(2) : size_t(4));
+}
+inline void* QsaPoolTilePtr(void* pool, size_t tile_idx, bool bf16) {
+  return static_cast<uint8_t*>(pool) + tile_idx * QsaPoolTileBytes(bf16);
+}
+inline const void* QsaPoolTilePtr(const void* pool, size_t tile_idx, bool bf16) {
+  return static_cast<const uint8_t*>(pool) + tile_idx * QsaPoolTileBytes(bf16);
+}
+inline void* QsaPoolElemPtr(void* pool, int b, int d, bool bf16) {
+  const size_t off = bf16 ? QsaPoolOffsetOf<true>(b, d) * size_t(2) : QsaPoolOffsetOf<false>(b, d) * size_t(4);
+  return static_cast<uint8_t*>(pool) + off;
+}
 static_assert(QsaPoolBytes(128) == QsaPoolBytesOf<kQsaPoolBf16>(128) && kQsaPoolTileBytes == QsaPoolBytes(128));
 // Parameterized QSA indexer pool offsets for arbitrary IdxDim (e.g. 128 or 256 for Qwen4-27B dense).
 // Reduces identically to QsaPoolOffsetOf / QsaPoolWordOffsetOf at IdxDim == 128.
@@ -114,39 +127,60 @@ inline bool CompactStateFlag(const char* value) {
 inline bool EngineCompactState(const char* value) {
   return CompactStateFlag(value);
 }
-inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded) {
+// Runtime policy for CRUCIBLE_QSA_POOL_BF16:
+//   - CRUCIBLE_EXACT=1 forces FP32 (false) unconditionally.
+//   - "0" forces FP32; "1" forces BF16.
+//   - unset, "", or "auto" enables BF16 on EXL3 checkpoints (!native_fp8_bf16) and keeps FP32 on FP8
+//     checkpoints (preserving FP8's BF16-gold KL gate while capturing EXL3's -0.01048 dKL and 1M decode gain).
+//   - Any other value throws std::invalid_argument.
+inline bool ResolveQsaPoolBf16(const char* value, bool exact_mode, bool native_fp8_bf16,
+                               bool build_default = kQsaPoolBf16) {
+  const std::string_view v = value ? std::string_view(value) : std::string_view{};
+  const bool is_auto = v.empty() || v == "auto";
+  if (!is_auto && v != "0" && v != "1") {
+    throw std::invalid_argument("CRUCIBLE_QSA_POOL_BF16 must be 0, 1, or auto");
+  }
+  if (exact_mode) return false;
+  if (v == "0") return false;
+  if (v == "1") return true;
+  return build_default || !native_fp8_bf16;
+}
+
+inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded, bool pool_bf16 = kQsaPoolBf16) {
   // 1,048,576 = kRopeMaxPositions (engine/runtime/rope_mode.h): the RoPE mode sets the real cap (CheckRopeContext).
   if (context < 1 || context > 1048576) throw std::invalid_argument("QSA cache context is out of range");
   return {size_t(context) * 1024, size_t(context) * 1024,
           size_t(bounded ? kQsaRawSlots : context) * kQsaRawDim * sizeof(float),
-          QsaPoolBytes(context)};
+          QsaPoolBytes(context, pool_bf16)};
 }
 inline bool CacheAllocationFits(size_t free, size_t needed, size_t reserve) {
   return free > reserve && needed <= free - reserve;
 }
 // mtp_rows: the positions of the MTP cache.
-inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp, int mtp_rows, int extra_qsa = 0) {
+inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp, int mtp_rows, int extra_qsa = 0,
+                                    bool pool_bf16 = kQsaPoolBf16) {
   if (mtp_rows < 1 || mtp_rows > context) throw std::invalid_argument("MTP cache rows are out of range");
-  const auto bytes = QsaCacheBytes(context, compact), own = QsaCacheBytes(mtp_rows, compact);
+  const auto bytes = QsaCacheBytes(context, compact, pool_bf16), own = QsaCacheBytes(mtp_rows, compact, pool_bf16);
   return (size_t(kLayers / kQsaPeriod) + size_t(extra_qsa > 0 ? extra_qsa : 0)) *
              (bytes[0] + bytes[1] + bytes[2] + bytes[3]) +
          (compact && !mtp ? 0 : own[0] + own[1] + own[2] + own[3]);
 }
 inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp) {
-  return QsaSequenceCacheBytes(context, compact, mtp, context, 0);
+  return QsaSequenceCacheBytes(context, compact, mtp, context, 0, kQsaPoolBf16);
 }
 // Serve admission charges the lazy MTP cache. A speculative request promotes it later;
 // a promotion that fails after admission would make that request depend on server load.
-inline size_t ServeQsaCacheBytes(int context, bool compact, int mtp_rows, int extra_qsa = 0) {
-  return QsaSequenceCacheBytes(context, compact, true, mtp_rows, extra_qsa);
+inline size_t ServeQsaCacheBytes(int context, bool compact, int mtp_rows, int extra_qsa = 0,
+                                 bool pool_bf16 = kQsaPoolBf16) {
+  return QsaSequenceCacheBytes(context, compact, true, mtp_rows, extra_qsa, pool_bf16);
 }
 inline size_t ServeQsaCacheBytes(int context, bool compact) {
-  return ServeQsaCacheBytes(context, compact, context, 0);
+  return ServeQsaCacheBytes(context, compact, context, 0, kQsaPoolBf16);
 }
 // Full storage always holds its MTP cache; a compact slot may not have one yet.
-inline size_t MissingMtpCacheBytes(int mtp_rows, bool compact, bool has_mtp) {
+inline size_t MissingMtpCacheBytes(int mtp_rows, bool compact, bool has_mtp, bool pool_bf16 = kQsaPoolBf16) {
   if (!compact || has_mtp) return 0;
-  const auto bytes = QsaCacheBytes(mtp_rows, true);
+  const auto bytes = QsaCacheBytes(mtp_rows, true, pool_bf16);
   return bytes[0] + bytes[1] + bytes[2] + bytes[3];
 }
 inline size_t QsaRawSnapshotBytes(int slots, size_t length) {
@@ -163,8 +197,9 @@ inline size_t KvqPositionBytes(int kvl) {
 struct QsaSnapshotSpan { size_t bytes, unit_rows, unit_bytes; };
 // The four spans of one QSA layer with `rows` positions, in Save order: K, V, raw keys, pool. ConversationStateIO::Spans
 // and the block plan of the NVMe tier (state_blocks.h) both use it, so they cannot disagree.
-inline std::array<QsaSnapshotSpan, 4> QsaSnapshotSpans(int kvl, int raw_slots, size_t rows) {
-  const size_t kv = KvqPositionBytes(kvl), pool = kQsaPoolTileBytes;
+inline std::array<QsaSnapshotSpan, 4> QsaSnapshotSpans(int kvl, int raw_slots, size_t rows,
+                                                       bool pool_bf16 = kQsaPoolBf16) {
+  const size_t kv = KvqPositionBytes(kvl), pool = QsaPoolTileBytes(pool_bf16);
   const size_t raw_unit = raw_slots ? 0 : kQsaRawDim * sizeof(float);
   return {{{rows * kv, 1, kv},
            {rows * kv, 1, kv},
@@ -173,13 +208,13 @@ inline std::array<QsaSnapshotSpan, 4> QsaSnapshotSpans(int kvl, int raw_slots, s
 }
 
 template<class Caches, class Clear>
-bool ResetQsaCache(const Caches& caches, int layer, int context, Clear clear) {
+bool ResetQsaCache(const Caches& caches, int layer, int context, Clear clear, bool pool_bf16 = kQsaPoolBf16) {
   const auto found = caches.find(layer);
   if (found == caches.end()) return false;
   const auto& cache = found->second;
   if (cache.raw_slots != 0 && cache.raw_slots != kQsaRawSlots)
     throw std::invalid_argument("unsupported raw cache layout");
-  const auto bytes = QsaCacheBytes(context, cache.raw_slots != 0);
+  const auto bytes = QsaCacheBytes(context, cache.raw_slots != 0, pool_bf16);
   const std::array<void*, 4> pointers{cache.k, cache.v, cache.ik_raw, cache.ik_pool};
   for (size_t i = 0; i < pointers.size(); ++i) clear(pointers[i], bytes[i]);
   return true;

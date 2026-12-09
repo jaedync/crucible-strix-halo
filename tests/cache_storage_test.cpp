@@ -133,5 +133,37 @@ int main() {
   // YaRN contexts: the storage formula holds to 1,048,576; the mode decides the cap.
   assert(QsaCacheBytes(524288, true)[0] == size_t(524288) * 1024 && QsaCacheBytes(1048576, false)[2] == size_t(1048576) * 512);
   Reject([] { QsaCacheBytes(1048577, true); });
+
+  // Runtime per-checkpoint BF16 ik_pool policy (EXL3 auto-enabled, FP8 strictly FP32, CRUCIBLE_EXACT=1 forces FP32).
+  assert(ResolveQsaPoolBf16(nullptr, false, false, false) == true);   // EXL3 + unset -> BF16
+  assert(ResolveQsaPoolBf16("", false, false, false) == true);        // EXL3 + empty -> BF16
+  assert(ResolveQsaPoolBf16("auto", false, false, false) == true);    // EXL3 + auto -> BF16
+  assert(ResolveQsaPoolBf16(nullptr, false, true, false) == false);   // FP8 + unset -> FP32
+  assert(ResolveQsaPoolBf16("auto", false, true, false) == false);    // FP8 + auto -> FP32
+  assert(ResolveQsaPoolBf16("0", false, false, false) == false);      // EXL3 + 0 -> FP32 rollback
+  assert(ResolveQsaPoolBf16("0", false, false, true) == false);       // 0 overrides build default
+  assert(ResolveQsaPoolBf16("1", false, true, false) == true);        // FP8 + 1 -> BF16 opt-in
+  assert(ResolveQsaPoolBf16("1", true, false, true) == false);        // CRUCIBLE_EXACT=1 forces FP32
+  assert(ResolveQsaPoolBf16("auto", true, false, true) == false);     // CRUCIBLE_EXACT=1 forces FP32
+  for (const char* bad : {"2", "yes", "true", " 1", "on", "fp32"}) {
+    Reject([&] { ResolveQsaPoolBf16(bad, false, false, false); });
+    Reject([&] { ResolveQsaPoolBf16(bad, true, false, false); });
+  }
+
+  // Runtime BF16 vs FP32 pool sizing & tile byte offsets inside one binary.
+  assert(QsaPoolTileBytes(false) == 16384 && QsaPoolTileBytes(true) == 8192);
+  assert(QsaPoolBytes(262144, false) == 2048ull * 16384 && QsaPoolBytes(262144, true) == 2048ull * 8192);
+  assert(QsaCacheBytes(262144, true, true)[3] == QsaCacheBytes(262144, true, false)[3] / 2);
+  assert(QsaSnapshotSpans(0, 16, 256, true)[3].bytes == 2 * 8192);
+  assert(QsaSnapshotSpans(0, 16, 256, false)[3].bytes == 2 * 16384);
+  assert(QsaSequenceCacheBytes(262144, true, true, 262144, 0, true) <
+         QsaSequenceCacheBytes(262144, true, true, 262144, 0, false));
+  assert(ServeQsaCacheBytes(262144, true, 262144, 0, false) -
+             ServeQsaCacheBytes(262144, true, 262144, 0, true) ==
+         13ull * (QsaPoolBytes(262144, false) - QsaPoolBytes(262144, true)));
+  uint8_t dummy[32768] = {};
+  assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, true)) == dummy + 2 * 8192);
+  assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, false)) == dummy + 2 * 16384);
+
   AllocationTest(); ReleaseFailureTest(); LifetimeTest();
 }
