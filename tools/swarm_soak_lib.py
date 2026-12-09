@@ -195,13 +195,21 @@ def child_pids(root_pid):
     return seen
 
 
+def _is_finite_number(val):
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _is_nonneg_int(val):
+    return not isinstance(val, bool) and isinstance(val, int) and val >= 0
+
+
 def tree_rss_breakdown_mib(root_pid):
-    """Return dict(rss_mib, rss_anon_mib, rss_file_mib) summed across root_pid and live descendants."""
-    empty = dict(rss_mib=None, rss_anon_mib=None, rss_file_mib=None)
-    if root_pid is None:
+    """Return dict(rss_mib, rss_anon_mib, rss_file_mib, rss_shmem_mib, rss_heap_mib) for process tree."""
+    empty = dict(rss_mib=None, rss_anon_mib=None, rss_file_mib=None, rss_shmem_mib=None, rss_heap_mib=None)
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
         return empty
-    totals = {"VmRSS:": 0, "RssAnon:": 0, "RssFile:": 0}
-    found = {"VmRSS:": False, "RssAnon:": False, "RssFile:": False}
+    totals = {"VmRSS:": 0, "RssAnon:": 0, "RssFile:": 0, "RssShmem:": 0}
+    found = {"VmRSS:": False, "RssAnon:": False, "RssFile:": False, "RssShmem:": False}
     for pid in child_pids(root_pid):
         try:
             with open(f"/proc/{pid}/status") as handle:
@@ -217,10 +225,14 @@ def tree_rss_breakdown_mib(root_pid):
                         break
         except (OSError, ValueError, IndexError):
             continue
+    anon_kb = totals["RssAnon:"]
+    shmem_kb = totals["RssShmem:"] if found["RssShmem:"] else 0
     return dict(
         rss_mib=round(totals["VmRSS:"] / 1024.0, 2) if found["VmRSS:"] else None,
-        rss_anon_mib=round(totals["RssAnon:"] / 1024.0, 2) if found["RssAnon:"] else None,
+        rss_anon_mib=round(anon_kb / 1024.0, 2) if found["RssAnon:"] else None,
         rss_file_mib=round(totals["RssFile:"] / 1024.0, 2) if found["RssFile:"] else None,
+        rss_shmem_mib=round(totals["RssShmem:"] / 1024.0, 2) if found["RssShmem:"] else None,
+        rss_heap_mib=round((anon_kb + shmem_kb) / 1024.0, 2) if found["RssAnon:"] else None,
     )
 
 
@@ -253,29 +265,28 @@ def _ols_slope(pts):
     mean_x = sum(x for x, _ in pts) / n
     mean_y = sum(y for _, y in pts) / n
     denom = sum((x - mean_x) ** 2 for x, _ in pts)
-    if denom <= 0.0:
+    if not math.isfinite(denom) or denom <= 0.0:
         return None
-    return sum((x - mean_x) * (y - mean_y) for x, y in pts) / denom
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in pts) / denom
+    return slope if math.isfinite(slope) else None
 
 
-def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0, metric_key=None):
-    """Worst-case per-segment post-warmup OLS slope (MiB/hour), preferring RssAnon and never bridging restarts."""
-    if metric_key is None:
-        key = "rss_anon_mib" if any(s.get("rss_anon_mib") is not None for s in samples) else "rss_mib"
-    else:
-        key = metric_key
+def _segment_rss_slope(samples, start_elapsed_s, key):
     segments = []
     cur_seg_id = object()
     for s in samples:
+        if not isinstance(s, dict):
+            continue
+        raw_t = s.get("elapsed_s", 0.0)
         val = s.get(key)
-        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        if not _is_finite_number(raw_t) or not _is_finite_number(val):
             continue
         has_seg = ("restart_epoch" in s) or ("server_pid" in s)
         seg_id = (s.get("restart_epoch"), s.get("server_pid")) if has_seg else None
         if not segments or seg_id != cur_seg_id:
             cur_seg_id = seg_id
-            segments.append((s.get("restart_epoch"), float(s.get("elapsed_s", 0.0)), []))
-        segments[-1][2].append((float(s.get("elapsed_s", 0.0)), float(val)))
+            segments.append((s.get("restart_epoch"), float(raw_t), []))
+        segments[-1][2].append((float(raw_t), float(val)))
     min_span_s = 60.0 if start_elapsed_s >= 60.0 else 0.0
     slopes = []
     for seg_idx, (epoch, seg_start, raw_pts) in enumerate(segments):
@@ -285,12 +296,23 @@ def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0, metric_key=None):
         if len(post) < 2:
             continue
         span_s = (max(x for x, _ in post) - min(x for x, _ in post)) * 3600.0
-        if span_s < min_span_s:
+        if not math.isfinite(span_s) or span_s < min_span_s:
             continue
         slope = _ols_slope(post)
-        if slope is not None:
+        if slope is not None and math.isfinite(slope):
             slopes.append(slope)
     return round(max(slopes), 4) if slopes else None
+
+
+def rss_slope_mib_per_hour(samples, start_elapsed_s=7200.0, metric_key=None):
+    """Worst-case per-segment post-warmup OLS slope (MiB/hour), preferring non-file RSS and never bridging restarts."""
+    if metric_key is not None:
+        return _segment_rss_slope(samples, start_elapsed_s, metric_key)
+    for key in ("rss_heap_mib", "rss_anon_mib", "rss_mib"):
+        slope = _segment_rss_slope(samples, start_elapsed_s, key)
+        if slope is not None:
+            return slope
+    return None
 
 
 def percentile(values, p):
@@ -301,7 +323,8 @@ def percentile(values, p):
     return round(ordered[idx], 4)
 
 
-def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_hit_rate=0.95):
+def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_hit_rate=0.95,
+                  max_non_cacheable_rate=0.05):
     """Evaluate all Track 3B pass/fail criteria (fail-closed on missing metrics or zero work; review S-H1)."""
     failures = []
     zero_rules = (
@@ -331,14 +354,9 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
     if min_replay_hit_rate > 0:
         r_hits = summary.get("replay_hits")
         r_misses = summary.get("replay_misses")
-        has_valid_replay = (
-            isinstance(r_hits, int) and not isinstance(r_hits, bool) and r_hits >= 0
-            and isinstance(r_misses, int) and not isinstance(r_misses, bool) and r_misses >= 0
-        )
+        has_valid_replay = _is_nonneg_int(r_hits) and _is_nonneg_int(r_misses)
         cache_hits_val = summary.get("cache_hits")
-        has_cache_hits = (
-            isinstance(cache_hits_val, int) and not isinstance(cache_hits_val, bool) and cache_hits_val > 0
-        )
+        has_cache_hits = _is_nonneg_int(cache_hits_val) and cache_hits_val > 0
         if (r_hits is not None or r_misses is not None) and not has_valid_replay:
             failures.append(dict(
                 metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
@@ -373,8 +391,7 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
                         continue
                     kh = counts.get("hits", 0)
                     km = counts.get("misses", 0)
-                    if (isinstance(kh, bool) or isinstance(km, bool)
-                            or not isinstance(kh, int) or not isinstance(km, int) or kh < 0 or km < 0):
+                    if not _is_nonneg_int(kh) or not _is_nonneg_int(km):
                         failures.append(dict(
                             metric=f"replay_hit_rate_{kind}", value=None, limit=min_replay_hit_rate,
                             reason=f"invalid {kind}-worker replay counters",
@@ -388,19 +405,84 @@ def evaluate_soak(summary, mem_floor_mib=16384.0, max_rss_slope=2.0, min_replay_
                                 metric=f"replay_hit_rate_{kind}", value=round(krate, 4), limit=min_replay_hit_rate,
                                 reason=f"{kind}-worker multi-turn session_replay hit rate below threshold",
                             ))
-    if summary.get("rss_anon_slope_mib_per_hour") is not None:
+        # R1-H1: fail closed if outer-whitespace / non-cacheable skips suppress replay checks or exceed ceiling.
+        nv_turns = summary.get("non_vision_turns_by_kind")
+        nc_total = summary.get("non_cacheable_replies")
+        nc_by_kind = summary.get("non_cacheable_by_kind")
+        if nc_total is not None and not _is_nonneg_int(nc_total):
+            failures.append(dict(metric="non_cacheable_rate", value=None, limit=max_non_cacheable_rate,
+                                 reason="invalid non_cacheable_replies counter"))
+        if nc_by_kind is not None and not isinstance(nc_by_kind, dict):
+            failures.append(dict(metric="non_cacheable_rate", value=None, limit=max_non_cacheable_rate,
+                                 reason="invalid non_cacheable_by_kind mapping"))
+        if nv_turns is not None:
+            if not isinstance(nv_turns, dict):
+                failures.append(dict(metric="non_cacheable_rate", value=None, limit=max_non_cacheable_rate,
+                                     reason="invalid non_vision_turns_by_kind mapping"))
+            else:
+                total_nv = 0
+                for kind, kturns in sorted(nv_turns.items()):
+                    if not _is_nonneg_int(kturns):
+                        failures.append(dict(metric=f"non_cacheable_rate_{kind}", value=None,
+                                             limit=max_non_cacheable_rate,
+                                             reason=f"invalid {kind}-worker turn counter"))
+                        continue
+                    total_nv += kturns
+                    if kturns >= 20:
+                        k_counts = by_kind.get(kind) if isinstance(by_kind, dict) else None
+                        k_checks = 0
+                        if isinstance(k_counts, dict):
+                            kh_v, km_v = k_counts.get("hits", 0), k_counts.get("misses", 0)
+                            if _is_nonneg_int(kh_v) and _is_nonneg_int(km_v):
+                                k_checks = kh_v + km_v
+                        if k_checks == 0:
+                            failures.append(dict(
+                                metric=f"replay_checks_{kind}", value=0, limit=1,
+                                reason=f"zero replay checks for active {kind} worker despite {kturns} turns",
+                            ))
+                        if isinstance(nc_by_kind, dict):
+                            k_nc = nc_by_kind.get(kind, 0)
+                            if not _is_nonneg_int(k_nc):
+                                failures.append(dict(metric=f"non_cacheable_rate_{kind}", value=None,
+                                                     limit=max_non_cacheable_rate,
+                                                     reason=f"invalid {kind}-worker non_cacheable counter"))
+                            elif k_nc / kturns > max_non_cacheable_rate:
+                                failures.append(dict(
+                                    metric=f"non_cacheable_rate_{kind}", value=round(k_nc / kturns, 4),
+                                    limit=max_non_cacheable_rate,
+                                    reason=f"{kind}-worker non-cacheable reply rate exceeded ceiling",
+                                ))
+                if total_nv >= 20:
+                    if has_valid_replay and (r_hits + r_misses) == 0:
+                        failures.append(dict(
+                            metric="replay_hit_rate", value=None, limit=min_replay_hit_rate,
+                            reason=f"zero replay checks despite {total_nv} non-vision turns",
+                        ))
+                    if _is_nonneg_int(nc_total) and (nc_total / total_nv) > max_non_cacheable_rate:
+                        failures.append(dict(
+                            metric="non_cacheable_rate", value=round(nc_total / total_nv, 4),
+                            limit=max_non_cacheable_rate,
+                            reason="non-cacheable reply rate exceeded ceiling",
+                        ))
+    if summary.get("rss_heap_slope_mib_per_hour") is not None:
+        slope_key = "rss_heap_slope_mib_per_hour"
+        slope = summary["rss_heap_slope_mib_per_hour"]
+    elif summary.get("rss_anon_slope_mib_per_hour") is not None:
         slope_key = "rss_anon_slope_mib_per_hour"
         slope = summary["rss_anon_slope_mib_per_hour"]
     else:
         slope_key = "rss_slope_mib_per_hour"
         slope = summary.get("rss_slope_mib_per_hour")
     if slope is not None:
-        if isinstance(slope, bool) or not isinstance(slope, (int, float)) or not math.isfinite(slope):
+        if not _is_finite_number(slope):
             failures.append(dict(metric=slope_key, value=slope, limit=max_rss_slope,
                                  reason="invalid RSS growth slope"))
         elif slope > max_rss_slope:
             failures.append(dict(metric=slope_key, value=slope, limit=max_rss_slope,
                                  reason="RSS growth slope exceeded limit"))
+    elif summary.get("rss_slope_required") is True:
+        failures.append(dict(metric="rss_slope_mib_per_hour", value=None, limit=max_rss_slope,
+                             reason="missing steady-state RSS slope on managed run exceeding warmup"))
     if mem_floor_mib > 0:
         min_mem = summary.get("min_mem_available_mib")
         if min_mem is None:

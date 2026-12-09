@@ -1736,12 +1736,22 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
 
         self.assertEqual(
             lib.tree_rss_breakdown_mib(None),
-            {"rss_mib": None, "rss_anon_mib": None, "rss_file_mib": None},
+            {"rss_mib": None, "rss_anon_mib": None, "rss_file_mib": None,
+             "rss_shmem_mib": None, "rss_heap_mib": None},
         )
+        # R1-L1: bool and non-positive PIDs must be rejected (never read PID 1).
+        for bad_pid in (True, False, 0, -1, "1"):
+            self.assertEqual(
+                lib.tree_rss_breakdown_mib(bad_pid),
+                {"rss_mib": None, "rss_anon_mib": None, "rss_file_mib": None,
+                 "rss_shmem_mib": None, "rss_heap_mib": None},
+            )
         cur = lib.tree_rss_breakdown_mib(os.getpid())
         self.assertIsNotNone(cur["rss_mib"])
         self.assertIsNotNone(cur["rss_anon_mib"])
         self.assertIsNotNone(cur["rss_file_mib"])
+        self.assertIsNotNone(cur["rss_shmem_mib"])
+        self.assertIsNotNone(cur["rss_heap_mib"])
         self.assertGreater(cur["rss_mib"], 0.0)
         self.assertGreater(cur["rss_anon_mib"], 0.0)
 
@@ -1826,12 +1836,152 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         )
         self.assertTrue(cacheable_tc_ok)
 
-        # Clean content with reasoning remains cacheable.
+        # Clean content with reasoning remains cacheable; truncated UTF-8 in reasoning is non-cacheable.
         msgs_ok, cacheable_ok = soak._append_assistant_reply(
             turn_msgs, dict(content="Answer.", reasoning="Step 1.", tool_calls=[], finish_reason="stop"),
         )
         self.assertTrue(cacheable_ok)
         self.assertEqual(msgs_ok[-1]["reasoning_content"], "Step 1.")
+        _, cacheable_r_utf8 = soak._append_assistant_reply(
+            turn_msgs, dict(content="Answer.", reasoning="Step\ufffd", tool_calls=[], finish_reason="stop"),
+        )
+        self.assertFalse(cacheable_r_utf8)
+
+    def test_seg2_r1_h1_global_and_long_only_whitespace_regression_fails_soak(self):
+        """Regression for Seg 2 R1-H1: unbounded outer-whitespace skips must never mask broken cache."""
+        class LeadingNewlineCacheBrokenHandler(_FakeSwarmHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                msgs = body.get("messages") or []
+                is_canary = any("CANARY_PROBE" in str(m.get("content", "")) for m in msgs)
+                if not body.get("stream", False):
+                    self._send_json(200, {
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "CANARY_OK_42"},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 32, "completion_tokens": 4,
+                                  "prompt_tokens_details": {"cached_tokens": 0}},
+                    })
+                    return
+                mode = self.server.state["ws_mode"]
+                is_long = bool(body.get("tools"))
+                prompt_tokens = max(48, sum(len(str(m.get("content", ""))) for m in msgs) // 4)
+                if mode == "global" or (mode == "long_only" and is_long):
+                    content = "\nBroken leading newline answer."
+                    cached_tokens = 0
+                else:
+                    content = "Clean short answer."
+                    cached_tokens = prompt_tokens - 8 if (not is_canary and len(msgs) > 2) else 0
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                chunks = [
+                    {"choices": [{"delta": {"content": content}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    {"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 6,
+                                              "prompt_tokens_details": {"cached_tokens": cached_tokens}}},
+                ]
+                for chunk in chunks:
+                    self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        for mode in ("global", "long_only"):
+            srv = _ThreadingHTTPServer(("127.0.0.1", 0), LeadingNewlineCacheBrokenHandler)
+            srv.state = dict(lock=threading.Lock(), busy=0, requests=0, disconnects=0,
+                             prefix_cache={}, canary_calls=0, canary_drift_after=None, ws_mode=mode)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    cfg = soak.SwarmConfig(
+                        url=f"http://127.0.0.1:{port}",
+                        output=Path(tmp) / f"r1_h1_{mode}.json",
+                        telemetry_path=Path(tmp) / f"r1_h1_{mode}.jsonl",
+                        duration_s=0.7,
+                        long_workers=1,
+                        short_workers=1,
+                        vision_workers=0,
+                        chaos_interval_s=10.0,
+                        telemetry_interval_s=0.2,
+                        canary_interval_s=10.0,
+                        scale=0.01,
+                        mem_floor_mib=0.0,
+                        allow_day_window=True,
+                    )
+                    report = soak.run_swarm(cfg)
+                    self.assertGreaterEqual(report["summary"]["non_cacheable_replies"], 20, report)
+                    self.assertEqual(report["verdict"], "FAIL", f"{mode} whitespace regression passed: {report}")
+                    self.assertTrue(
+                        any("non_cacheable" in f["metric"] or "replay" in f["metric"] for f in report["failures"]),
+                        report["failures"],
+                    )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
+
+    def test_seg2_r1_h2_h3_m1_corrupt_rss_timestamps_fallback_and_managed_fail_closed(self):
+        """Regressions for Seg 2 R1-H2, R1-H3, and R1-M1."""
+        # R1-H2: one pre-warmup or NaN/bool rss_anon_mib must NOT disable fallback to a +50 MiB/h rss_mib leak.
+        partial_anon = [
+            dict(elapsed_s=60.0, rss_anon_mib=450.0, rss_mib=1000.0),
+            dict(elapsed_s=7200.0, rss_anon_mib=None, rss_mib=1000.0),
+            dict(elapsed_s=10800.0, rss_anon_mib=None, rss_mib=1050.0),
+            dict(elapsed_s=14400.0, rss_anon_mib=None, rss_mib=1100.0),
+        ]
+        self.assertAlmostEqual(soak.rss_slope_mib_per_hour(partial_anon, start_elapsed_s=7200.0), 50.0, places=2)
+
+        nan_anon = [
+            dict(elapsed_s=7200.0, rss_anon_mib=float("nan"), rss_mib=1000.0),
+            dict(elapsed_s=10800.0, rss_anon_mib=True, rss_mib=1050.0),
+            dict(elapsed_s=14400.0, rss_anon_mib=None, rss_mib=1100.0),
+        ]
+        self.assertAlmostEqual(soak.rss_slope_mib_per_hour(nan_anon, start_elapsed_s=7200.0), 50.0, places=2)
+
+        # R1-H3: NaN/inf/None/bool elapsed_s must be skipped cleanly and never hide a +50 MiB/h seg1 leak.
+        corrupt_ts = [
+            dict(elapsed_s=0.0, restart_epoch=0, server_pid=10, rss_anon_mib=400.0),
+            dict(elapsed_s=7200.0, restart_epoch=0, server_pid=10, rss_anon_mib=400.0),
+            dict(elapsed_s=10800.0, restart_epoch=0, server_pid=10, rss_anon_mib=400.0),
+            # Seg 1 starts with NaN, None, bool, inf elapsed_s before valid leaking points.
+            dict(elapsed_s=float("nan"), restart_epoch=1, server_pid=20, rss_anon_mib=400.0),
+            dict(elapsed_s=None, restart_epoch=1, server_pid=20, rss_anon_mib=400.0),
+            dict(elapsed_s=True, restart_epoch=1, server_pid=20, rss_anon_mib=400.0),
+            dict(elapsed_s=float("inf"), restart_epoch=1, server_pid=20, rss_anon_mib=400.0),
+            dict(elapsed_s=14400.0, restart_epoch=1, server_pid=20, rss_anon_mib=400.0),
+            dict(elapsed_s=21600.0, restart_epoch=1, server_pid=20, rss_anon_mib=500.0),
+            dict(elapsed_s=25200.0, restart_epoch=1, server_pid=20, rss_anon_mib=550.0),
+            dict(elapsed_s=28800.0, restart_epoch=1, server_pid=20, rss_anon_mib=600.0),
+        ]
+        self.assertAlmostEqual(soak.rss_slope_mib_per_hour(corrupt_ts, start_elapsed_s=7200.0), 50.0, places=2)
+
+        # R1-M1: managed long soak with slope=None (rss_slope_required=True) must FAIL closed.
+        base = dict(
+            fatal_errors=0, unexpected_restarts=0, stuck_slots=0, lease_mismatches=0,
+            http_500_count=0, healthy_errors=0, chaos_failures=0, zero_cache_failures=0,
+            rss_slope_mib_per_hour=None, rss_anon_slope_mib_per_hour=None,
+            rss_heap_slope_mib_per_hour=None, rss_slope_required=True,
+            min_mem_available_mib=32768.0, canary_drifts=0,
+            shutdown_failures=0, worker_exceptions=0, healthy_turns=20,
+            telemetry_samples=5, canary_probes=2, cache_hits=10, replay_hits=10, replay_misses=0,
+        )
+        res_missing_slope = soak.evaluate_soak(base)
+        self.assertEqual(res_missing_slope["verdict"], "FAIL", res_missing_slope)
+        self.assertTrue(any("rss" in f["metric"] for f in res_missing_slope["failures"]))
+
+        # R1-M1: RssShmem leak (captured in rss_heap_mib = RssAnon + RssShmem) is caught even if RssAnon is flat.
+        shmem_leak = [
+            dict(elapsed_s=0.0, rss_anon_mib=400.0, rss_shmem_mib=0.0, rss_heap_mib=400.0, rss_mib=400.0),
+            dict(elapsed_s=7200.0, rss_anon_mib=400.0, rss_shmem_mib=0.0, rss_heap_mib=400.0, rss_mib=400.0),
+            dict(elapsed_s=10800.0, rss_anon_mib=400.0, rss_shmem_mib=10.0, rss_heap_mib=410.0, rss_mib=410.0),
+            dict(elapsed_s=14400.0, rss_anon_mib=400.0, rss_shmem_mib=20.0, rss_heap_mib=420.0, rss_mib=420.0),
+        ]
+        self.assertAlmostEqual(soak.rss_slope_mib_per_hour(shmem_leak, start_elapsed_s=7200.0), 10.0, places=2)
 
 
 if __name__ == "__main__":
