@@ -332,13 +332,16 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
 
   const auto q_idx = RandVec(rng, static_cast<size_t>(idx_h * idx_d));
   const auto w_proj = RandVec(rng, static_cast<size_t>(idx_h), 0.1f, 1.0f);
+  const double inv_sqrt_d = 1.0 / std::sqrt(double(idx_d));
+  const double inv_sqrt_h = 1.0 / std::sqrt(double(idx_h));
   std::vector<float> cpu_scores(static_cast<size_t>(n_blocks));
   for (int b = 0; b < n_blocks; ++b) {
     double s = 0.0;
     for (int h = 0; h < idx_h; ++h) {
       double dot = 0.0;
       for (int d = 0; d < idx_d; ++d) dot += double(q_idx[static_cast<size_t>(h * idx_d + d)]) * double(cpu_pool[static_cast<size_t>(b * idx_d + d)]);
-      if (dot > 0.0) s += double(w_proj[static_cast<size_t>(h)]) * dot;
+      const double scaled = dot * inv_sqrt_d;
+      if (scaled > 0.0) s += (double(w_proj[static_cast<size_t>(h)]) * inv_sqrt_h) * scaled;
     }
     cpu_scores[static_cast<size_t>(b)] = float(s);
   }
@@ -735,6 +738,8 @@ void TestVisionTowerEndToEndParity(std::mt19937& rng) {
                      d_mpw.ptr, nullptr, d_ds.ptr, n_merged, D_out, D_out, d_mp.ptr);
   hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(n_merged), dim3(256), 0, nullptr,
                      d_mp.ptr, d_mpnw.ptr, d_mpnb.ptr, n_merged, D_out, vg.rms_norm_eps, d_pn.ptr);
+  hipLaunchKernelGGL(Glm5NextGeluInplaceKernel, dim3((n_merged * D_out + 255) / 256), dim3(256), 0, nullptr,
+                     d_pn.ptr, static_cast<size_t>(n_merged * D_out));
   hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((P_inter + 7) / 8, n_merged), dim3(256), 0, nullptr,
                      d_mgw.ptr, nullptr, d_pn.ptr, n_merged, P_inter, D_out, d_mg.ptr);
   hipLaunchKernelGGL(Glm5NextLinearBiasKernel, dim3((P_inter + 7) / 8, n_merged), dim3(256), 0, nullptr,

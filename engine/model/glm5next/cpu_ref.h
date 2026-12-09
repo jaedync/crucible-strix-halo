@@ -186,30 +186,43 @@ inline void DequantizeLatentKvFp8(const uint8_t* codes, float scale, int rank, f
 // 3. 4-stream mHC (Manifold-Constrained Hyper-Connections)
 // ---------------------------------------------------------------------------
 
-// Projects an unconstrained [m, m] matrix onto the Birkhoff polytope (doubly stochastic) via Sinkhorn-Knopp.
-// Subtracts each row's maximum in double before exponentiation (exact row-shift invariance: avoids underflow
-// across rows when one row has extreme logits and another row is near zero).
+// Projects an unconstrained [m, m] matrix onto the Birkhoff polytope (doubly stochastic) via Sinkhorn-Knopp
+// matching HuggingFace Glm5NextTextHyperConnection (modeling_glm5_next.py:318-325):
+//   comb = softmax(logits, dim=-1) + eps; comb /= (col_sum + eps); repeat (iters - 1): row_norm, col_norm.
 inline void SinkhornKnopp(const float* logits_mxm, int m, int iters, float eps, float* out_mxm) {
   if (m <= 0 || iters <= 0) throw std::invalid_argument("glm5next: invalid Sinkhorn dimensions");
   std::vector<double> p(size_t(m * m));
+  const double deps = double(eps);
   for (int r = 0; r < m; ++r) {
     double row_max = double(logits_mxm[r * m]);
     for (int c = 1; c < m; ++c) row_max = std::max(row_max, double(logits_mxm[r * m + c]));
+    double row_sum = 0.0;
     for (int c = 0; c < m; ++c) {
-      p[size_t(r * m + c)] = std::exp(double(logits_mxm[r * m + c]) - row_max);
+      const double e = std::exp(double(logits_mxm[r * m + c]) - row_max);
+      p[size_t(r * m + c)] = e;
+      row_sum += e;
     }
+    const double inv = 1.0 / row_sum;
+    for (int c = 0; c < m; ++c) p[size_t(r * m + c)] = p[size_t(r * m + c)] * inv + deps;
   }
-  for (int it = 0; it < iters; ++it) {
+  // Initial column normalization after row softmax + eps.
+  for (int c = 0; c < m; ++c) {
+    double s = deps;
+    for (int r = 0; r < m; ++r) s += p[size_t(r * m + c)];
+    const double inv = 1.0 / s;
+    for (int r = 0; r < m; ++r) p[size_t(r * m + c)] *= inv;
+  }
+  for (int it = 0; it < iters - 1; ++it) {
     // Row normalization
     for (int r = 0; r < m; ++r) {
-      double s = double(eps);
+      double s = deps;
       for (int c = 0; c < m; ++c) s += p[size_t(r * m + c)];
       const double inv = 1.0 / s;
       for (int c = 0; c < m; ++c) p[size_t(r * m + c)] *= inv;
     }
     // Column normalization
     for (int c = 0; c < m; ++c) {
-      double s = double(eps);
+      double s = deps;
       for (int r = 0; r < m; ++r) s += p[size_t(r * m + c)];
       const double inv = 1.0 / s;
       for (int r = 0; r < m; ++r) p[size_t(r * m + c)] *= inv;
@@ -249,7 +262,7 @@ inline MhcCoeffs MhcComputeDynamicCoeffs(const float* streams_mxd, int m, int d,
   c.h_res.resize(size_t(m * m));
 
   for (int i = 0; i < m; ++i) {
-    c.h_pre[size_t(i)] = Sigmoid(hc_scale[0] * raw[size_t(i)] + hc_base[size_t(i)]);
+    c.h_pre[size_t(i)] = Sigmoid(hc_scale[0] * raw[size_t(i)] + hc_base[size_t(i)]) + hc_eps;
   }
   for (int i = 0; i < m; ++i) {
     c.h_post[size_t(i)] = 2.0f * Sigmoid(hc_scale[1] * raw[size_t(m + i)] + hc_base[size_t(m + i)]);
@@ -271,6 +284,8 @@ inline void MhcPreMix(const float* streams_mxd, const float* h_pre_m, int m, int
   }
 }
 
+// Residual + branch update matching modeling_glm5_next.py:652-654:
+//   out[r] = post[r] * sublayer + sum_c comb[c, r] * residual[c]  (comb.T @ residual).
 inline void MhcPostResUpdate(const float* streams_mxd, const float* sublayer_d, const float* h_res_mxm,
                              const float* h_post_m, int m, int d, float* out_streams_mxd) {
   for (int r = 0; r < m; ++r) {
@@ -279,7 +294,7 @@ inline void MhcPostResUpdate(const float* streams_mxd, const float* sublayer_d, 
     for (int i = 0; i < d; ++i) {
       double acc = double(post_w) * double(sublayer_d[i]);
       for (int c = 0; c < m; ++c) {
-        acc += double(h_res_mxm[r * m + c]) * double(streams_mxd[size_t(c) * size_t(d) + size_t(i)]);
+        acc += double(h_res_mxm[c * m + r]) * double(streams_mxd[size_t(c) * size_t(d) + size_t(i)]);
       }
       dst[i] = float(acc);
     }
@@ -318,9 +333,16 @@ inline void CausalShortConv1dStep(const float* x_c, const float* conv_weight_cxk
   }
 }
 
+// KDA forget gate matching modeling_glm5_next.py:359-369:
+//   when gate_lower_bound < 0 (GLM-5.3-Flash: -5.0): gate_lower_bound * sigmoid(exp(A_log) * (f + dt_bias))
+//   otherwise: -exp(A_log) * softplus(f + dt_bias).
 inline float KdaLogDecay(float f_val, float a_log, float dt_bias, float gate_lower_bound) noexcept {
-  const float log_g = -std::exp(a_log) * Softplus(f_val + dt_bias);
-  return std::max(log_g, gate_lower_bound);
+  const float decay_rate = std::exp(a_log);
+  const float g = f_val + dt_bias;
+  if (gate_lower_bound < 0.0f) {
+    return gate_lower_bound * Sigmoid(decay_rate * g);
+  }
+  return -decay_rate * Softplus(g);
 }
 
 // Single-head KDA recurrent step:
@@ -597,32 +619,26 @@ inline void ApplyInterleavedRope(float* x, int dim, int pos, float theta) {
   }
 }
 
-// Compresses a group of `count` (1..kpool) indexer key vectors k_block[count, dim] using real sc_2.60bpw
-// index_kpool_compress_gate [dim, hidden] (pre-projected to gate_scores[count, dim] = hidden @ gate^T)
-// and learned APE [kpool, dim]:
-//   logits[p, d] = (k_block[p, d] * gate_scores[p, d] + ape[p, d]) * (dim ** -0.5)
-//   probs[:, d]  = nan_to_num(softmax(logits[:, d], dim=p))
-//   out[d]       = sum_p probs[p, d] * k_block[p, d]
+// Compresses a group of `count` (1..kpool) indexer key vectors k_block[count, dim] matching
+// Glm5NextTextIndexer (modeling_glm5_next.py:388-389):
+//   weights[:, d] = softmax(gate_scores[:, d] + ape[:, d], dim=p)
+//   out[d]        = sum_p weights[p, d] * k_block[p, d]
 inline void DsaIndexerCompressBlock(const float* k_block_cxd, const float* gate_scores_cxd, const float* ape_pxd,
                                     int count, int dim, float* out_d) {
   if (count <= 0 || dim <= 0) throw std::invalid_argument("glm5next: DsaIndexerCompressBlock invalid dims");
-  const double inv_sqrt_d = 1.0 / std::sqrt(double(dim));
   for (int d = 0; d < dim; ++d) {
     double max_l = -std::numeric_limits<double>::infinity();
     for (int p = 0; p < count; ++p) {
-      const double kv = double(k_block_cxd[size_t(p) * size_t(dim) + size_t(d)]);
-      const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 1.0;
+      const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
       const double av = ape_pxd ? double(ape_pxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
-      const double lg = (kv * gv + av) * inv_sqrt_d;
+      const double lg = gv + av;
       if (lg > max_l) max_l = lg;
     }
     double sum_e = 0.0;
     for (int p = 0; p < count; ++p) {
-      const double kv = double(k_block_cxd[size_t(p) * size_t(dim) + size_t(d)]);
-      const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 1.0;
+      const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
       const double av = ape_pxd ? double(ape_pxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
-      const double lg = (kv * gv + av) * inv_sqrt_d;
-      const double e = std::exp(lg - max_l);
+      const double e = std::exp((gv + av) - max_l);
       if (std::isfinite(e)) sum_e += e;
     }
     double acc = 0.0;
@@ -630,10 +646,9 @@ inline void DsaIndexerCompressBlock(const float* k_block_cxd, const float* gate_
       const double inv_sum = 1.0 / sum_e;
       for (int p = 0; p < count; ++p) {
         const double kv = double(k_block_cxd[size_t(p) * size_t(dim) + size_t(d)]);
-        const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 1.0;
+        const double gv = gate_scores_cxd ? double(gate_scores_cxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
         const double av = ape_pxd ? double(ape_pxd[size_t(p) * size_t(dim) + size_t(d)]) : 0.0;
-        const double lg = (kv * gv + av) * inv_sqrt_d;
-        const double prob = std::exp(lg - max_l) * inv_sum;
+        const double prob = std::exp((gv + av) - max_l) * inv_sum;
         if (std::isfinite(prob)) acc += prob * kv;
       }
     }
@@ -666,6 +681,8 @@ inline std::vector<int> DsaIndexerSelectTopK(const float* q_idx_hxd, const float
   };
   std::vector<BlockScore> scored;
   scored.reserve(size_t(n_blocks));
+  const double inv_sqrt_d = 1.0 / std::sqrt(double(dim));
+  const double inv_sqrt_h = 1.0 / std::sqrt(double(n_heads));
   for (int b = 0; b < n_blocks; ++b) {
     const float* kb = k_pool_bxd + size_t(b) * size_t(dim);
     double s = 0.0;
@@ -673,7 +690,8 @@ inline std::vector<int> DsaIndexerSelectTopK(const float* q_idx_hxd, const float
       const float* qh = q_idx_hxd + size_t(h) * size_t(dim);
       double dot = 0.0;
       for (int d = 0; d < dim; ++d) dot += double(qh[d]) * double(kb[d]);
-      if (dot > 0.0) s += double(weights_proj_h[h]) * dot;
+      const double scaled = dot * inv_sqrt_d;
+      if (scaled > 0.0) s += (double(weights_proj_h[h]) * inv_sqrt_h) * scaled;
     }
     scored.push_back({b, s});
   }

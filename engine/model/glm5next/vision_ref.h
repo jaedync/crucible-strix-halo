@@ -49,12 +49,27 @@ struct VisionTowerWeightsRef {
   const float* merger_down_w = nullptr;              // [out_hidden, proj_inter]
 };
 
-// 2D rotary position embedding on vision head vector [head_dim] split into (h_pos on first half, w_pos on second half).
+// 2D axial RoPE matching Glm5NextVisionRotaryEmbedding + apply_rotary_pos_emb_vision (modeling_glm5_next.py:185-203, 365-398):
+//   freqs = concat([h_pos * inv_freq, w_pos * inv_freq]) where inv_freq[k] = 1 / theta^(2k / (head_dim/2))
+//   cos = concat([freqs, freqs]), sin = concat([freqs, freqs]), rotate_half((-x2, x1)).
 inline void ApplyVision2DRope(float* vec, int head_dim, int h_pos, int w_pos, float theta = 10000.0f) {
   if ((head_dim % 4) != 0) throw std::invalid_argument("glm5next vision: head_dim must be a multiple of 4 for 2D RoPE");
   const int half = head_dim / 2;
-  ApplyInterleavedRope(vec, half, h_pos, theta);
-  ApplyInterleavedRope(vec + half, half, w_pos, theta);
+  const int quarter = head_dim / 4;
+  for (int k = 0; k < quarter; ++k) {
+    const double inv_freq = 1.0 / std::pow(double(theta), double(2 * k) / double(half));
+    const double ah = double(h_pos) * inv_freq;
+    const double ch = std::cos(ah), sh = std::sin(ah);
+    const double xh0 = double(vec[k]), xh1 = double(vec[k + half]);
+    vec[k] = float(xh0 * ch - xh1 * sh);
+    vec[k + half] = float(xh1 * ch + xh0 * sh);
+
+    const double aw = double(w_pos) * inv_freq;
+    const double cw = std::cos(aw), sw = std::sin(aw);
+    const double xw0 = double(vec[quarter + k]), xw1 = double(vec[quarter + k + half]);
+    vec[quarter + k] = float(xw0 * cw - xw1 * sw);
+    vec[quarter + k + half] = float(xw1 * cw + xw0 * sw);
+  }
 }
 
 // Extracts (grid_h * grid_w) 3D patches from [in_channels, temporal_patch_size, H_px, W_px] and projects to [N, hidden].
@@ -225,6 +240,11 @@ inline std::vector<float> VisionSpatialMergeAndProject(const Glm5NextVisionGeome
       MatVecBias(w.downsample_w, w.downsample_b, patch_cat.data(), D_out, merged_w, ds.data());
       MatVec(w.merger_proj_w, ds.data(), D_out, D_out, proj.data());
       LayerNorm(proj.data(), w.merger_post_norm_w, w.merger_post_norm_b, D_out, vg.rms_norm_eps, pn.data());
+      // Glm5NextVisionPatchMerger applies nn.GELU() after post_projection_norm (modeling_glm5_next.py:860).
+      for (int i = 0; i < D_out; ++i) {
+        const double x = double(pn[size_t(i)]);
+        pn[size_t(i)] = float(0.5 * x * (1.0 + std::erf(x * 0.70710678118654752440)));
+      }
       DenseSwiGluMlp(pn.data(), w.merger_gate_w, w.merger_up_w, w.merger_down_w, D_out, P_inter, vg.swiglu_limit,
                      mlp.data());
       std::memcpy(out.data() + size_t(mh * out_w + mw) * size_t(D_out), mlp.data(), size_t(D_out) * sizeof(float));

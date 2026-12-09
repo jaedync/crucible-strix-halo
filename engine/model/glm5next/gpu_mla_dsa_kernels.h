@@ -356,26 +356,24 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
   const int t0 = b * kpool;
   const int count = ((t0 + kpool) <= seq_len) ? kpool : (seq_len - t0);
   const int tid = static_cast<int>(threadIdx.x);
-  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
   float* dst = out_pool_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
 
+  // Exact Glm5NextTextIndexer (modeling_glm5_next.py:388-389): weights = softmax(gates + ape, dim=kpool).
   for (int d = tid; d < dim; d += 128) {
     double max_l = -1e300;
     for (int p = 0; p < count; ++p) {
       const size_t idx = static_cast<size_t>(t0 + p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-      const double kv = static_cast<double>(k_lxd[idx]);
-      const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 1.0;
+      const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 0.0;
       const double av = ape_pxd ? static_cast<double>(ape_pxd[static_cast<size_t>(p) * dim + d]) : 0.0;
-      const double lg = (kv * gv + av) * inv_sqrt_d;
+      const double lg = gv + av;
       if (lg > max_l) max_l = lg;
     }
     double sum_e = 0.0;
     for (int p = 0; p < count; ++p) {
       const size_t idx = static_cast<size_t>(t0 + p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-      const double kv = static_cast<double>(k_lxd[idx]);
-      const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 1.0;
+      const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 0.0;
       const double av = ape_pxd ? static_cast<double>(ape_pxd[static_cast<size_t>(p) * dim + d]) : 0.0;
-      const double e = exp(((kv * gv + av) * inv_sqrt_d) - max_l);
+      const double e = exp((gv + av) - max_l);
       if (isfinite(e)) sum_e += e;
     }
     double acc = 0.0;
@@ -384,9 +382,9 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
       for (int p = 0; p < count; ++p) {
         const size_t idx = static_cast<size_t>(t0 + p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
         const double kv = static_cast<double>(k_lxd[idx]);
-        const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 1.0;
+        const double gv = gate_scores_lxd ? static_cast<double>(gate_scores_lxd[idx]) : 0.0;
         const double av = ape_pxd ? static_cast<double>(ape_pxd[static_cast<size_t>(p) * dim + d]) : 0.0;
-        const double prob = exp(((kv * gv + av) * inv_sqrt_d) - max_l) * inv_sum;
+        const double prob = exp((gv + av) - max_l) * inv_sum;
         if (isfinite(prob)) acc += prob * kv;
       }
     }
@@ -394,8 +392,8 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressBlocksKernel(
   }
 }
 
-// DSA Lightning Indexer block scoring:
-//   score[b] = sum_h weights_proj[h] * ReLU(dot(q_idx[h], k_pool[b])).
+// DSA Lightning Indexer block scoring matching modeling_glm5_next.py:397-402:
+//   score[b] = sum_h (weights_proj[h] * n_heads^-0.5) * ReLU(dot(q_idx[h], k_pool[b]) * dim^-0.5).
 // Grid: n_blocks blocks, Block: 256 threads (SCRATCH=0).
 __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksKernel(
     const float* __restrict__ q_idx_hxd, const float* __restrict__ weights_proj_h,
@@ -408,6 +406,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksKernel(
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const float* kb = k_pool_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
+  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
+  const double inv_sqrt_h = 1.0 / sqrt(static_cast<double>(n_heads));
 
   __shared__ double s_red[8];
   double total_s = 0.0;
@@ -423,7 +423,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksKernel(
     if (tid == 0) {
       double hdot = 0.0;
       for (int w = 0; w < 8; ++w) hdot += s_red[w];
-      if (hdot > 0.0) total_s += static_cast<double>(weights_proj_h[h]) * hdot;
+      const double scaled = hdot * inv_sqrt_d;
+      if (scaled > 0.0) total_s += (static_cast<double>(weights_proj_h[h]) * inv_sqrt_h) * scaled;
     }
     __syncthreads();
   }
@@ -453,25 +454,22 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
     uint16_t* __restrict__ out_bf16_d, float* __restrict__ out_f32_d) {
   if (count <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool || count > kpool) return;
   const int tid = static_cast<int>(threadIdx.x);
-  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
 
   for (int d = tid; d < dim; d += 128) {
     double max_l = -1e300;
     for (int p = 0; p < count; ++p) {
       const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-      const double kv = static_cast<double>(k_cxd[idx]);
-      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 1.0;
+      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 0.0;
       const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
-      const double lg = (kv * gv + av) * inv_sqrt_d;
+      const double lg = gv + av;
       if (lg > max_l) max_l = lg;
     }
     double sum_e = 0.0;
     for (int p = 0; p < count; ++p) {
       const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
-      const double kv = static_cast<double>(k_cxd[idx]);
-      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 1.0;
+      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 0.0;
       const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
-      const double e = exp(((kv * gv + av) * inv_sqrt_d) - max_l);
+      const double e = exp((gv + av) - max_l);
       if (isfinite(e)) sum_e += e;
     }
     double acc = 0.0;
@@ -480,9 +478,9 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
       for (int p = 0; p < count; ++p) {
         const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
         const double kv = static_cast<double>(k_cxd[idx]);
-        const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 1.0;
+        const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 0.0;
         const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
-        const double prob = exp(((kv * gv + av) * inv_sqrt_d) - max_l) * inv_sum;
+        const double prob = exp((gv + av) - max_l) * inv_sum;
         if (isfinite(prob)) acc += prob * kv;
       }
     }
@@ -506,6 +504,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
   const int warp = tid >> 5;
   const bool use_override = (tail_override_f32_d != nullptr && b == tail_block_idx);
   const uint16_t* kb = k_pool_bf16_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
+  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
+  const double inv_sqrt_h = 1.0 / sqrt(static_cast<double>(n_heads));
 
   __shared__ double s_red[8];
   double total_s = 0.0;
@@ -522,7 +522,8 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
     if (tid == 0) {
       double hdot = 0.0;
       for (int w = 0; w < 8; ++w) hdot += s_red[w];
-      if (hdot > 0.0) total_s += static_cast<double>(weights_proj_h[h]) * hdot;
+      const double scaled = hdot * inv_sqrt_d;
+      if (scaled > 0.0) total_s += (static_cast<double>(weights_proj_h[h]) * inv_sqrt_h) * scaled;
     }
     __syncthreads();
   }

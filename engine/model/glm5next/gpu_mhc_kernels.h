@@ -94,25 +94,37 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsKernel(
     const float sc_pre = hc_scale[0];
     const float sc_post = hc_scale[1];
     const float sc_res = hc_scale[2];
+    const double deps = static_cast<double>(hc_eps);
     for (int i = 0; i < m; ++i) {
-      dst_pre[i] = MhcSigmoidF(sc_pre * s_raw[i] + hc_base[i]);
+      dst_pre[i] = MhcSigmoidF(sc_pre * s_raw[i] + hc_base[i]) + hc_eps;
       dst_post[i] = 2.0f * MhcSigmoidF(sc_post * s_raw[m + i] + hc_base[m + i]);
     }
 
+    // Exact modeling_glm5_next.py:318-325: row softmax + hc_eps -> col norm -> (iters-1) x (row norm, col norm).
     for (int r = 0; r < m; ++r) {
       double row_max = static_cast<double>(sc_res * s_raw[2 * m + r * m] + hc_base[2 * m + r * m]);
       for (int c = 1; c < m; ++c) {
         const double v = static_cast<double>(sc_res * s_raw[2 * m + r * m + c] + hc_base[2 * m + r * m + c]);
         if (v > row_max) row_max = v;
       }
+      double row_sum = 0.0;
       for (int c = 0; c < m; ++c) {
         const double v = static_cast<double>(sc_res * s_raw[2 * m + r * m + c] + hc_base[2 * m + r * m + c]);
-        s_p[r * m + c] = exp(v - row_max);
+        const double e = exp(v - row_max);
+        s_p[r * m + c] = e;
+        row_sum += e;
       }
+      const double inv_r = 1.0 / row_sum;
+      for (int c = 0; c < m; ++c) s_p[r * m + c] = s_p[r * m + c] * inv_r + deps;
     }
 
-    const double deps = static_cast<double>(hc_eps);
-    for (int it = 0; it < sinkhorn_iters; ++it) {
+    for (int c = 0; c < m; ++c) {
+      double s = deps;
+      for (int r = 0; r < m; ++r) s += s_p[r * m + c];
+      const double inv = 1.0 / s;
+      for (int r = 0; r < m; ++r) s_p[r * m + c] *= inv;
+    }
+    for (int it = 0; it < sinkhorn_iters - 1; ++it) {
       for (int r = 0; r < m; ++r) {
         double s = deps;
         for (int c = 0; c < m; ++c) s += s_p[r * m + c];
@@ -145,18 +157,29 @@ __global__ void __launch_bounds__(32) Glm5NextSinkhornKernel(
   const float* src = logits_bxmxm + static_cast<size_t>(b) * static_cast<size_t>(m * m);
   float* dst = out_bxmxm + static_cast<size_t>(b) * static_cast<size_t>(m * m);
 
+  const double deps = static_cast<double>(eps);
   for (int r = 0; r < m; ++r) {
     double row_max = static_cast<double>(src[r * m]);
     for (int c = 1; c < m; ++c) {
       const double v = static_cast<double>(src[r * m + c]);
       if (v > row_max) row_max = v;
     }
+    double row_sum = 0.0;
     for (int c = 0; c < m; ++c) {
-      s_p[r * m + c] = exp(static_cast<double>(src[r * m + c]) - row_max);
+      const double e = exp(static_cast<double>(src[r * m + c]) - row_max);
+      s_p[r * m + c] = e;
+      row_sum += e;
     }
+    const double inv_r = 1.0 / row_sum;
+    for (int c = 0; c < m; ++c) s_p[r * m + c] = s_p[r * m + c] * inv_r + deps;
   }
-  const double deps = static_cast<double>(eps);
-  for (int it = 0; it < iters; ++it) {
+  for (int c = 0; c < m; ++c) {
+    double s = deps;
+    for (int r = 0; r < m; ++r) s += s_p[r * m + c];
+    const double inv = 1.0 / s;
+    for (int r = 0; r < m; ++r) s_p[r * m + c] *= inv;
+  }
+  for (int it = 0; it < iters - 1; ++it) {
     for (int r = 0; r < m; ++r) {
       double s = deps;
       for (int c = 0; c < m; ++c) s += s_p[r * m + c];
@@ -193,8 +216,8 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPreMixKernel(
   }
 }
 
-// Residual + branch update across m streams:
-//   out_streams[t, r, i] = h_post[t, r] * sublayer[t, i] + sum_c h_res[t, r, c] * streams[t, c, i].
+// Residual + branch update across m streams (matching modeling_glm5_next.py:652-654 comb.T @ residual):
+//   out_streams[t, r, i] = h_post[t, r] * sublayer[t, i] + sum_c h_res[t, c, r] * streams[t, c, i].
 // Grid: (T * m) blocks, Block: 256 threads.
 __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
     const float* __restrict__ streams_txmxd, const float* __restrict__ sublayer_txd,
@@ -207,7 +230,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
 
   const float* st = streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d);
   const float* sub = sublayer_txd + static_cast<size_t>(t) * static_cast<size_t>(d);
-  const float* hr = h_res_txmxm + static_cast<size_t>(t) * static_cast<size_t>(m * m) + static_cast<size_t>(r * m);
+  const float* hr_mat = h_res_txmxm + static_cast<size_t>(t) * static_cast<size_t>(m * m);
   const double post_w = static_cast<double>(h_post_txm[static_cast<size_t>(t) * static_cast<size_t>(m) + r]);
   float* dst = out_streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d) +
                static_cast<size_t>(r) * static_cast<size_t>(d);
@@ -215,7 +238,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
   for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
     double acc = post_w * static_cast<double>(sub[i]);
     for (int c = 0; c < m; ++c) {
-      acc += static_cast<double>(hr[c]) *
+      acc += static_cast<double>(hr_mat[c * m + r]) *
              static_cast<double>(st[static_cast<size_t>(c) * static_cast<size_t>(d) + static_cast<size_t>(i)]);
     }
     dst[i] = static_cast<float>(acc);

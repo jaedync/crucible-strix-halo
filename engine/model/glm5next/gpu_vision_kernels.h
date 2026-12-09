@@ -143,29 +143,40 @@ __global__ void __launch_bounds__(64) Glm5NextVisionQkvNorm2DRopeKernel(
   }
   __syncthreads();
 
-  // 2D interleaved RoPE: first half uses gh, second half uses gw.
+  // 2D axial RoPE matching Glm5NextVisionRotaryEmbedding + apply_rotary_pos_emb_vision (rotate_half):
+  //   k in [0..quarter): rotate (k, k+half) by gh*inv_freq[k], and (quarter+k, quarter+k+half) by gw*inv_freq[k].
   const int half = head_dim >> 1;
-  const int pairs = head_dim >> 1;
-  for (int pair = tid; pair < pairs; pair += 64) {
-    const int i = pair << 1;
-    const bool second = (i >= half);
-    const int local_i = second ? (i - half) : i;
-    const int pos = second ? gw : gh;
-    const double freq = 1.0 / pow(static_cast<double>(rope_theta), static_cast<double>(local_i) / static_cast<double>(half));
+  const int quarter = head_dim >> 2;
+  for (int pair = tid; pair < half; pair += 64) {
+    const bool is_w = (pair >= quarter);
+    const int k = is_w ? (pair - quarter) : pair;
+    const int pos = is_w ? gw : gh;
+    const double freq = 1.0 / pow(static_cast<double>(rope_theta), static_cast<double>(2 * k) / static_cast<double>(half));
     const double angle = static_cast<double>(pos) * freq;
     const double c = cos(angle);
     const double s = sin(angle);
 
-    const double q0 = static_cast<double>(s_q[i]);
-    const double q1 = static_cast<double>(s_q[i + 1]);
-    out_q_nxhxd[dst_off + i] = static_cast<float>(q0 * c - q1 * s);
-    out_q_nxhxd[dst_off + i + 1] = static_cast<float>(q0 * s + q1 * c);
+    const int i0 = pair;
+    const int i1 = pair + half;
+    const double q0 = static_cast<double>(s_q[i0]);
+    const double q1 = static_cast<double>(s_q[i1]);
+    out_q_nxhxd[dst_off + i0] = static_cast<float>(q0 * c - q1 * s);
+    out_q_nxhxd[dst_off + i1] = static_cast<float>(q1 * c + q0 * s);
 
-    const double k0 = static_cast<double>(s_k[i]);
-    const double k1 = static_cast<double>(s_k[i + 1]);
-    out_k_nxhxd[dst_off + i] = static_cast<float>(k0 * c - k1 * s);
-    out_k_nxhxd[dst_off + i + 1] = static_cast<float>(k0 * s + k1 * c);
+    const double k0 = static_cast<double>(s_k[i0]);
+    const double k1 = static_cast<double>(s_k[i1]);
+    out_k_nxhxd[dst_off + i0] = static_cast<float>(k0 * c - k1 * s);
+    out_k_nxhxd[dst_off + i1] = static_cast<float>(k1 * c + k0 * s);
   }
+}
+
+// Exact GELU in-place kernel for Glm5NextVisionPatchMerger (modeling_glm5_next.py:860).
+// Grid: ceil(N / 256), Block: 256 threads (SCRATCH=0).
+__global__ void __launch_bounds__(256) Glm5NextGeluInplaceKernel(float* __restrict__ data, size_t n) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+  if (i >= n) return;
+  const double x = static_cast<double>(data[i]);
+  data[i] = static_cast<float>(0.5 * x * (1.0 + erf(x * 0.70710678118654752440)));
 }
 
 // Bidirectional multi-head self-attention for vision patches [N, num_heads, head_dim] (SCRATCH=0).

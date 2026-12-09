@@ -542,7 +542,13 @@ std::vector<float> HostVisionForward(st::Checkpoint& ck, const Glm5NextConfig& c
   const auto pn_w = LoadTensorF32(ck, "model.visual.merger.post_projection_norm.weight", static_cast<size_t>(D));
   const auto pn_b = LoadTensorF32(ck, "model.visual.merger.post_projection_norm.bias", static_cast<size_t>(D));
   std::vector<float> pn(static_cast<size_t>(n_merged * D));
-  for (int m = 0; m < n_merged; ++m) LayerNorm(mp.data() + m * D, pn_w.data(), pn_b.data(), D, v.rms_norm_eps, pn.data() + m * D);
+  for (int m = 0; m < n_merged; ++m) {
+    LayerNorm(mp.data() + m * D, pn_w.data(), pn_b.data(), D, v.rms_norm_eps, pn.data() + m * D);
+    for (int i = 0; i < D; ++i) {
+      const double xv = double(pn[m * D + i]);
+      pn[m * D + i] = float(0.5 * xv * (1.0 + std::erf(xv * 0.70710678118654752440)));
+    }
+  }
   const auto mg = HostExl3Linear(ck, "model.visual.merger.gate_proj", D, Pi, false, true, pn.data(), n_merged);
   const auto mu = HostExl3Linear(ck, "model.visual.merger.up_proj", D, Pi, false, true, pn.data(), n_merged);
   std::vector<float> mid(static_cast<size_t>(n_merged * Pi));
@@ -602,7 +608,9 @@ std::vector<float> HostMtpStep(st::Checkpoint& ck, const Glm5NextConfig& cfg, co
     std::memcpy(uv.data() + h * Dv * R, kvb.data() + (h * (Dk + Dv) + Dk) * R, size_t(Dv * R) * 4);
   }
   auto q_idx = HostExl3Linear(ck, ap + "indexer.wq_b", g.q_lora_rank, ih * id, false, false, q_lo.data(), 1);
-  for (int h = 0; h < ih; ++h) ApplyInterleavedRope(q_idx.data() + h * id, id, mtp_pos, g.indexer_rope_theta);
+  if (g.qk_rope_head_dim > 0) {
+    for (int h = 0; h < ih; ++h) ApplyInterleavedRope(q_idx.data() + h * id, id, mtp_pos, g.indexer_rope_theta);
+  }
   const auto wp = LoadTensorF32(ck, ap + "indexer.weights_proj.weight", static_cast<size_t>(ih * H));
   const auto ape = LoadTensorF32(ck, LayerPrefix(1) + "self_attn.indexer.index_kpool_compress_ape",
                                  static_cast<size_t>(g.index_kpool * id));
@@ -766,7 +774,7 @@ std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg
       for (int h = 0; h < nh; ++h) {
         float* row = attn_out.data() + t * kw + h * hd;
         RmsNorm(row, on.data(), hd, g.rms_norm_eps, row);
-        for (int d = 0; d < hd; ++d) row[d] *= gv[h * hd + d] / (1.0f + std::exp(-gv[h * hd + d]));
+        for (int d = 0; d < hd; ++d) row[d] *= 1.0f / (1.0f + std::exp(-gv[h * hd + d]));
       }
     }
     const auto aout = HostExl3Linear(ck, ap + "o_proj", kw, H, false, false, attn_out.data(), T);
@@ -822,11 +830,13 @@ std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg
     for (int t = 0; t < T; ++t) {
       float* kp = st.idx_k.data() + (st.pos + t) * id;
       MatVecBias(wk.data(), nullptr, sn.data() + t * H, id, H, kp);
-      LayerNorm(kp, knw.data(), knb.data(), id, g.rms_norm_eps, kp);
-      ApplyInterleavedRope(kp, id, st.pos + t, g.indexer_rope_theta);
+      LayerNorm(kp, knw.data(), knb.data(), id, 1e-6f, kp);
+      if (g.qk_rope_head_dim > 0) ApplyInterleavedRope(kp, id, st.pos + t, g.indexer_rope_theta);
       MatVecBias(cg.data(), nullptr, sn.data() + t * H, id, H, st.idx_g.data() + (st.pos + t) * id);
-      for (int h = 0; h < ih; ++h) {
-        ApplyInterleavedRope(q_idx.data() + (t * ih + h) * id, id, st.pos + t, g.indexer_rope_theta);
+      if (g.qk_rope_head_dim > 0) {
+        for (int h = 0; h < ih; ++h) {
+          ApplyInterleavedRope(q_idx.data() + (t * ih + h) * id, id, st.pos + t, g.indexer_rope_theta);
+        }
       }
     }
 
@@ -886,9 +896,13 @@ std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg
     mhc_post(moe_out, hr, hpo);
   }
 
+  const auto fn = LoadTensorF32(ck, "model.language_model.norm.weight", static_cast<size_t>(H));
   std::vector<float> collapsed(static_cast<size_t>(T * H));
   std::vector<float> cw(M, 1.0f / static_cast<float>(M));
-  for (int t = 0; t < T; ++t) MhcPreMix(streams.data() + t * M * H, cw.data(), M, H, collapsed.data() + t * H);
+  for (int t = 0; t < T; ++t) {
+    MhcPreMix(streams.data() + t * M * H, cw.data(), M, H, collapsed.data() + t * H);
+    RmsNorm(collapsed.data() + t * H, fn.data(), H, g.rms_norm_eps, collapsed.data() + t * H);
+  }
   const int pos0 = st.pos;
   const std::vector<float> prev_h = st.last_h;
   for (int t = 0; t < T; ++t) {
@@ -897,16 +911,13 @@ std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg
   st.last_h.assign(collapsed.end() - H, collapsed.end());
   st.pos += T;
 
-  // Warm host MTP Layer-45 KV cache on committed pairs matching GPU H3 fix.
+  // Warm host MTP Layer-45 KV cache on committed pairs using post-final-norm hidden states.
   if (pos0 > 0) (void)HostMtpStep(ck, cfg, prev_h.data(), tokens[0], pos0 - 1, false, st);
   for (int t = 1; t < T; ++t) {
     (void)HostMtpStep(ck, cfg, collapsed.data() + (t - 1) * H, tokens[static_cast<size_t>(t)], pos0 + t - 1, false, st);
   }
 
-  const auto fn = LoadTensorF32(ck, "model.language_model.norm.weight", static_cast<size_t>(H));
-  std::vector<float> last_norm(H);
-  RmsNorm(st.last_h.data(), fn.data(), H, g.rms_norm_eps, last_norm.data());
-  return HostExl3Linear(ck, "lm_head", H, g.vocab_size, false, false, last_norm.data(), 1);
+  return HostExl3Linear(ck, "lm_head", H, g.vocab_size, false, false, st.last_h.data(), 1);
 }
 
 void CollectLine(const char* line, size_t len, void* ud) {

@@ -52,8 +52,9 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
   }
 }
 
-// Elementwise KDA log-decay with floor:
-//   log_decay[t, h, d] = max(-exp(A_log[h]) * softplus(f[t, h, d] + dt_bias[h, d]), gate_lower_bound).
+// Elementwise KDA log-decay matching modeling_glm5_next.py:359-369:
+//   when gate_lower_bound < 0 (GLM-5.3-Flash: -5.0): gate_lower_bound * sigmoid(exp(A_log[h]) * (f + dt_bias))
+//   otherwise: -exp(A_log[h]) * softplus(f + dt_bias).
 // Grid: ceil(T * n_heads * head_dim / 256), Block: 256.
 __global__ void __launch_bounds__(256) Glm5NextKdaLogDecayKernel(
     const float* __restrict__ f_txhxd, const float* __restrict__ a_log_h,
@@ -68,8 +69,12 @@ __global__ void __launch_bounds__(256) Glm5NextKdaLogDecayKernel(
   const int h = static_cast<int>((idx / static_cast<size_t>(hd)) % static_cast<size_t>(n_heads));
   const float a = expf(a_log_h[h]);
   const float bias = dt_bias_per_head ? dt_bias_hxd[h] : dt_bias_hxd[static_cast<size_t>(h) * hd + d];
-  const float log_g = -a * KdaSoftplusF(f_txhxd[idx] + bias);
-  out_log_decay_txhxd[idx] = (log_g < gate_lower_bound) ? gate_lower_bound : log_g;
+  const float g = f_txhxd[idx] + bias;
+  if (gate_lower_bound < 0.0f) {
+    out_log_decay_txhxd[idx] = gate_lower_bound / (1.0f + expf(-(a * g)));
+  } else {
+    out_log_decay_txhxd[idx] = -a * KdaSoftplusF(g);
+  }
 }
 
 // Multi-head KDA single-step decode recurrence (zero register arrays, SCRATCH=0):
