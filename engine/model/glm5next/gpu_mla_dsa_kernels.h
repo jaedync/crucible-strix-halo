@@ -430,4 +430,103 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksKernel(
   }
 }
 
+__device__ __forceinline__ float DsaBf16ToF32(uint16_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  return __uint_as_float(u);
+}
+
+__device__ __forceinline__ uint16_t DsaF32ToBf16(float f) {
+  const uint32_t u = __float_as_uint(f);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  const uint32_t rounded = u + 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(rounded >> 16);
+}
+
+// Incremental single-block DSA kpool compression into BF16 (or optional FP32 override row for causal partial blocks).
+// Compresses count (1..kpool) rows from k_cxd + gate_cxd -> out_bf16_d and/or out_f32_d.
+// Grid: 1 block, Block: 128 threads (SCRATCH=0).
+__global__ void __launch_bounds__(128) Glm5NextDsaCompressOneBlockBf16Kernel(
+    const float* __restrict__ k_cxd, const float* __restrict__ gate_cxd,
+    const float* __restrict__ ape_pxd, int count, int kpool, int dim,
+    uint16_t* __restrict__ out_bf16_d, float* __restrict__ out_f32_d) {
+  if (count <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool || count > kpool) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const double inv_sqrt_d = 1.0 / sqrt(static_cast<double>(dim));
+
+  for (int d = tid; d < dim; d += 128) {
+    double max_l = -1e300;
+    for (int p = 0; p < count; ++p) {
+      const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+      const double kv = static_cast<double>(k_cxd[idx]);
+      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 1.0;
+      const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
+      const double lg = (kv * gv + av) * inv_sqrt_d;
+      if (lg > max_l) max_l = lg;
+    }
+    double sum_e = 0.0;
+    for (int p = 0; p < count; ++p) {
+      const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+      const double kv = static_cast<double>(k_cxd[idx]);
+      const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 1.0;
+      const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
+      const double e = exp(((kv * gv + av) * inv_sqrt_d) - max_l);
+      if (isfinite(e)) sum_e += e;
+    }
+    double acc = 0.0;
+    if (sum_e > 0.0 && isfinite(sum_e)) {
+      const double inv_sum = 1.0 / sum_e;
+      for (int p = 0; p < count; ++p) {
+        const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+        const double kv = static_cast<double>(k_cxd[idx]);
+        const double gv = gate_cxd ? static_cast<double>(gate_cxd[idx]) : 1.0;
+        const double av = ape_pxd ? static_cast<double>(ape_pxd[idx]) : 0.0;
+        const double prob = exp(((kv * gv + av) * inv_sqrt_d) - max_l) * inv_sum;
+        if (isfinite(prob)) acc += prob * kv;
+      }
+    }
+    const float val = static_cast<float>(acc);
+    if (out_bf16_d) out_bf16_d[d] = DsaF32ToBf16(val);
+    if (out_f32_d) out_f32_d[d] = val;
+  }
+}
+
+// BF16 DSA Lightning Indexer block scoring with optional causal partial-tail override row (SCRATCH=0).
+// Grid: n_blocks blocks, Block: 256 threads.
+__global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
+    const float* __restrict__ q_idx_hxd, const float* __restrict__ weights_proj_h,
+    const uint16_t* __restrict__ k_pool_bf16_bxd, const float* __restrict__ tail_override_f32_d,
+    int tail_block_idx, int n_blocks, int n_heads, int dim, float* __restrict__ out_scores_b) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= n_blocks) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const bool use_override = (tail_override_f32_d != nullptr && b == tail_block_idx);
+  const uint16_t* kb = k_pool_bf16_bxd + static_cast<size_t>(b) * static_cast<size_t>(dim);
+
+  __shared__ double s_red[8];
+  double total_s = 0.0;
+  for (int h = 0; h < n_heads; ++h) {
+    const float* qh = q_idx_hxd + static_cast<size_t>(h) * static_cast<size_t>(dim);
+    double dot = 0.0;
+    for (int d = tid; d < dim; d += 256) {
+      const float kv = use_override ? tail_override_f32_d[d] : DsaBf16ToF32(kb[d]);
+      dot += static_cast<double>(qh[d]) * static_cast<double>(kv);
+    }
+    dot = MlaWarpReduceSumD(dot);
+    if (lane == 0) s_red[warp] = dot;
+    __syncthreads();
+    if (tid == 0) {
+      double hdot = 0.0;
+      for (int w = 0; w < 8; ++w) hdot += s_red[w];
+      if (hdot > 0.0) total_s += static_cast<double>(weights_proj_h[h]) * hdot;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_scores_b[b] = static_cast<float>(total_s);
+  }
+}
+
 }  // namespace crucible::glm5next

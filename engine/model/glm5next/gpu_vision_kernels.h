@@ -75,7 +75,8 @@ __global__ void __launch_bounds__(64) Glm5NextVisionQkvNorm2DRopeKernel(
     const float* __restrict__ qkv_nx3h, const float* __restrict__ q_norm_hd,
     const float* __restrict__ k_norm_hd, int grid_h, int grid_w, int num_heads, int head_dim,
     float rms_eps, float rope_theta,
-    float* __restrict__ out_q_nxhxd, float* __restrict__ out_k_nxhxd, float* __restrict__ out_v_nxhxd) {
+    float* __restrict__ out_q_nxhxd, float* __restrict__ out_k_nxhxd, float* __restrict__ out_v_nxhxd,
+    int q_norm_per_head = 1, int k_norm_per_head = 1) {
   const int blk = static_cast<int>(blockIdx.x);
   const int N = grid_h * grid_w;
   const int t = blk / num_heads;
@@ -128,14 +129,16 @@ __global__ void __launch_bounds__(64) Glm5NextVisionQkvNorm2DRopeKernel(
 
   if (q_norm_hd) {
     const double inv_q = s_red_q[0];
+    const float* qnw = q_norm_per_head ? q_norm_hd : (q_norm_hd + static_cast<size_t>(h) * static_cast<size_t>(head_dim));
     for (int d = tid; d < head_dim; d += 64) {
-      s_q[d] = static_cast<float>(static_cast<double>(s_q[d]) * inv_q * static_cast<double>(q_norm_hd[d]));
+      s_q[d] = static_cast<float>(static_cast<double>(s_q[d]) * inv_q * static_cast<double>(qnw[d]));
     }
   }
   if (k_norm_hd) {
     const double inv_k = s_red_k[0];
+    const float* knw = k_norm_per_head ? k_norm_hd : (k_norm_hd + static_cast<size_t>(h) * static_cast<size_t>(head_dim));
     for (int d = tid; d < head_dim; d += 64) {
-      s_k[d] = static_cast<float>(static_cast<double>(s_k[d]) * inv_k * static_cast<double>(k_norm_hd[d]));
+      s_k[d] = static_cast<float>(static_cast<double>(s_k[d]) * inv_k * static_cast<double>(knw[d]));
     }
   }
   __syncthreads();

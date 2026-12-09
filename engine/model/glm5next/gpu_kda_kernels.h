@@ -178,4 +178,116 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillKernel(
   }
 }
 
+__device__ __forceinline__ float KdaBf16ToF32(uint16_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  return __uint_as_float(u);
+}
+
+__device__ __forceinline__ uint16_t KdaF32ToBf16(float f) {
+  const uint32_t u = __float_as_uint(f);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  const uint32_t rounded = u + 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(rounded >> 16);
+}
+
+// BF16-backed single-step KDA decode recurrence (halves KDA state footprint to 68 MiB/slot; SCRATCH=0).
+// Grid: n_heads blocks, Block: 128 threads.
+__global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
+    const float* __restrict__ q_hxd, const float* __restrict__ k_hxd,
+    const float* __restrict__ v_hxd, const float* __restrict__ log_decay_hxd,
+    const float* __restrict__ beta_h, int n_heads, int head_dim, float scale,
+    uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_hxd) {
+  const int h = static_cast<int>(blockIdx.x);
+  if (h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
+
+  __shared__ float s_q[kKdaMaxHeadDim];
+  __shared__ float s_k[kKdaMaxHeadDim];
+  __shared__ float s_decay[kKdaMaxHeadDim];
+
+  for (int i = tid; i < head_dim; i += 128) {
+    s_q[i] = q_hxd[h_off + i];
+    s_k[i] = k_hxd[h_off + i];
+    s_decay[i] = expf(log_decay_hxd[h_off + i]);
+  }
+  __syncthreads();
+
+  const double beta = static_cast<double>(beta_h[h]);
+  uint16_t* S = state_bf16_hxdxd + s_off;
+
+  for (int j = tid; j < head_dim; j += 128) {
+    double v_pred = 0.0;
+    for (int i = 0; i < head_dim; ++i) {
+      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+      const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+      v_pred += static_cast<double>(s_k[i]) * decayed;
+    }
+    const double delta = beta * (static_cast<double>(v_hxd[h_off + j]) - v_pred);
+    double out_acc = 0.0;
+    for (int i = 0; i < head_dim; ++i) {
+      const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+      const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+      const float updated = static_cast<float>(decayed + static_cast<double>(s_k[i]) * delta);
+      S[pos] = KdaF32ToBf16(updated);
+      out_acc += static_cast<double>(s_q[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+    }
+    out_hxd[h_off + j] = static_cast<float>(static_cast<double>(scale) * out_acc);
+  }
+}
+
+// BF16-backed multi-token KDA prefill recurrence (SCRATCH=0).
+// Grid: n_heads blocks, Block: 128 threads.
+__global__ void __launch_bounds__(128) Glm5NextKdaPrefillBf16Kernel(
+    const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
+    const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
+    const float* __restrict__ beta_txh, int T, int n_heads, int head_dim, float scale,
+    uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd) {
+  const int h = static_cast<int>(blockIdx.x);
+  if (h >= n_heads || head_dim <= 0 || head_dim > kKdaMaxHeadDim || T <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
+  uint16_t* S = state_bf16_hxdxd + s_off;
+
+  __shared__ float s_q[kKdaMaxHeadDim];
+  __shared__ float s_k[kKdaMaxHeadDim];
+  __shared__ float s_decay[kKdaMaxHeadDim];
+
+  for (int t = 0; t < T; ++t) {
+    const size_t row_off =
+        (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+        static_cast<size_t>(head_dim);
+    for (int i = tid; i < head_dim; i += 128) {
+      s_q[i] = q_txhxd[row_off + i];
+      s_k[i] = k_txhxd[row_off + i];
+      s_decay[i] = expf(log_decay_txhxd[row_off + i]);
+    }
+    __syncthreads();
+
+    const double beta = static_cast<double>(beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h]);
+    for (int j = tid; j < head_dim; j += 128) {
+      double v_pred = 0.0;
+      for (int i = 0; i < head_dim; ++i) {
+        const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+        const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+        v_pred += static_cast<double>(s_k[i]) * decayed;
+      }
+      const double delta = beta * (static_cast<double>(v_txhxd[row_off + j]) - v_pred);
+      double out_acc = 0.0;
+      for (int i = 0; i < head_dim; ++i) {
+        const size_t pos = static_cast<size_t>(i) * static_cast<size_t>(head_dim) + static_cast<size_t>(j);
+        const double decayed = static_cast<double>(s_decay[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+        const float updated = static_cast<float>(decayed + static_cast<double>(s_k[i]) * delta);
+        S[pos] = KdaF32ToBf16(updated);
+        out_acc += static_cast<double>(s_q[i]) * static_cast<double>(KdaBf16ToF32(S[pos]));
+      }
+      out_txhxd[row_off + j] = static_cast<float>(static_cast<double>(scale) * out_acc);
+    }
+    __syncthreads();
+  }
+}
+
 }  // namespace crucible::glm5next

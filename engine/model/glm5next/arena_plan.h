@@ -148,6 +148,54 @@ inline Glm5NextSlotMemoryBreakdown PlanGlm5NextSlotBytes(const Glm5NextConfig& c
   return out;
 }
 
+// Exact 256B-aligned device allocation size of Glm5NextDeviceState (matching gpu_state.h byte-for-byte).
+// Pure-host so CPU tests verify Glm5NextDeviceState stays <= PlanGlm5NextSlotBytes at 256K/524K/1M.
+inline size_t ComputeGlm5NextDeviceStateAllocBytes(const Glm5NextConfig& cfg, int max_ctx) {
+  const auto& g = cfg.geom;
+  if (!g.IsValid() || max_ctx <= 0) {
+    throw std::invalid_argument("glm5next: invalid config or max_ctx for device state layout");
+  }
+  if (cfg.layer_types.size() != size_t(g.num_hidden_layers)) {
+    throw std::invalid_argument("glm5next: layer_types length must match num_hidden_layers");
+  }
+  const size_t conv_bytes = CheckedMul3(size_t(std::max(0, g.kda_short_conv_kernel - 1)),
+                                        CheckedMulBytes(3u, size_t(g.KdaProjWidth())), sizeof(float));
+  const size_t kda_s_bytes = CheckedMul4(size_t(g.kda_num_heads), size_t(g.kda_head_dim), size_t(g.kda_head_dim),
+                                         sizeof(uint16_t));
+  const size_t kv_fp8_bytes = CheckedMulBytes(size_t(max_ctx), size_t(g.kv_lora_rank));
+  const size_t kv_sc_bytes = CheckedMulBytes(size_t(max_ctx), sizeof(float));
+  const size_t n_blocks = CeilDiv(size_t(max_ctx), size_t(g.index_kpool));
+  const size_t pool_bf16_bytes = CheckedMul3(n_blocks, size_t(g.index_head_dim), sizeof(uint16_t));
+  const size_t tail_f32_bytes = CheckedMul3(size_t(g.index_kpool), size_t(g.index_head_dim), sizeof(float));
+
+  size_t off = 0;
+  auto bump = [&](size_t b) { off = CheckedAddBytes(off, Align256(b)); };
+
+  for (size_t l = 0; l < size_t(g.num_hidden_layers); ++l) {
+    if (cfg.layer_types[l] == LayerKind::kLinearKda) {
+      bump(conv_bytes);
+      bump(kda_s_bytes);
+    } else {
+      bump(kv_fp8_bytes);
+      bump(kv_sc_bytes);
+      bump(pool_bf16_bytes);
+      bump(tail_f32_bytes);
+      bump(tail_f32_bytes);
+    }
+  }
+  for (int m = 0; m < g.num_nextn_predict_layers; ++m) {
+    bump(kv_fp8_bytes);
+    bump(kv_sc_bytes);
+    if (!g.index_share_for_mtp_iteration) {
+      bump(pool_bf16_bytes);
+      bump(tail_f32_bytes);
+      bump(tail_f32_bytes);
+    }
+  }
+  bump(CheckedMulBytes(size_t(g.hidden_size), sizeof(float)));
+  return off;
+}
+
 struct Glm5NextMemoryPlan {
   size_t weights_bytes = 0;
   size_t workspace_bytes = 0;

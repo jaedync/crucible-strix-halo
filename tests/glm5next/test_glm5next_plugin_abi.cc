@@ -244,19 +244,27 @@ int main(int argc, char** argv) {
     CHECK(stop_code == 0);
   }
 
-  // Phase 2A regression: --vision 0 must refuse image open requests with a recoverable error.
+  // Phase 2A regression: --vision 0 must report has_vision:false and refuse image open requests with a recoverable error,
+  // while accepting standard crucible-server flags (--prefill 0, --no-mtp, --slot-resume, --state-disk-*, etc.).
   {
-    const char* args[] = {"--ctx", "64", "--streams", "1", "--vision", "0"};
+    const char* args[] = {
+        "--ctx", "64", "--streams", "1", "--prefill", "0", "--vision", "0", "--no-mtp",
+        "--slot-resume", "0", "--slot-checkpoints", "0", "--cache-probation", "0",
+        "--cache-idle-minutes", "60", "--state-disk-gib", "8",
+        "--state-disk-write-gib-per-day", "10", "--state-disk-write-delay-ms", "100"};
     crucible_serve_cfg_t scfg{};
     scfg.struct_size = sizeof(scfg);
     scfg.checkpoint = tiny_s.c_str();
     scfg.args = args;
-    scfg.n_args = 6;
+    scfg.n_args = sizeof(args) / sizeof(args[0]);
     std::vector<std::string> lines;
     crucible_serve_t* srv = nullptr;
     int32_t exit_code = -1;
     CHECK(p.serve_start(&scfg, &CollectLine, &lines, &srv, &exit_code) == CRUCIBLE_OK);
-    CHECK(srv != nullptr);
+    CHECK(srv != nullptr && !lines.empty());
+    if (!lines.empty()) {
+      CHECK(lines[0].find("\"has_vision\":false") != std::string::npos);
+    }
     const std::string bad_img_open =
         R"({"op":"open","request_id":7,"request":{"ids":[1,2],"max_tokens":2,"images":[{"offset":0,"height":8,"width":8,"digest":"0000000000000000000000000000000000000000000000000000000000000000","path":"/nonexistent.rgb"}]}})";
     CHECK(p.serve_command(srv, bad_img_open.data(), bad_img_open.size()) == CRUCIBLE_OK);

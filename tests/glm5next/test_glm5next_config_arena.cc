@@ -330,6 +330,15 @@ int main() {
   const auto plan_1x1m = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 1048576, /*cache_mib=*/2048);
   CHECK(plan_1x1m.FitsBudget(uma_128g_usable));
 
+  // Review P2A-C2 regression: actual GPU Glm5NextDeviceState allocated bytes MUST stay <= PlanGlm5NextSlotBytes
+  // at 256K (<= 1.7625 GiB), 524K, and 1M so 4x256K, 2x524K, and 1x1M fit inside 128 GB UMA!
+  for (int ctx_len : {262144, 524288, 1048576}) {
+    const size_t planned = PlanGlm5NextSlotBytes(cfg, ctx_len).TotalBytes();
+    const size_t actual = ComputeGlm5NextDeviceStateAllocBytes(cfg, ctx_len);
+    CHECK(actual > 0 && actual <= planned);
+  }
+  CHECK(ComputeGlm5NextDeviceStateAllocBytes(cfg, 262144) <= size_t(1.7625 * double(gib)));
+
   // FP32 KDA state option doubles KDA recurrent bytes cleanly.
   Glm5NextSlotStorageOptions fp32_kda;
   fp32_kda.kda_state_elem_bytes = 4;

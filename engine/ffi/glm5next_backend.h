@@ -272,7 +272,10 @@ inline std::vector<uint8_t> ReadGlm5NextImageRgb(const Glm5NextImageInput& img) 
     at += size_t(got);
   }
   if (at != rgb.size()) throw std::runtime_error("glm5next serve: an image file is shorter than expected");
-  if (Glm5NextImageDigest(img.height, img.width, rgb.data(), rgb.size()) != img.digest) {
+  std::string expected_digest = img.digest;
+  std::transform(expected_digest.begin(), expected_digest.end(), expected_digest.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (Glm5NextImageDigest(img.height, img.width, rgb.data(), rgb.size()) != expected_digest) {
     throw std::runtime_error("glm5next serve: an image file does not match its digest");
   }
   return rgb;
@@ -773,6 +776,7 @@ class Glm5NextHostServe final : public ServeBackend {
     int short_streams = 0;
     int short_ctx = 0;
     int prefill_rows = 512;
+    int mtp_window = -1;
 
     for (size_t i = 0; i < config.args.size(); ++i) {
       const std::string& a = config.args[i];
@@ -791,15 +795,33 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--short-ctx") {
         short_ctx = ParseStrictIntArg(need_val("--short-ctx"), 1, cfg_.geom.max_position_embeddings, "--short-ctx");
       } else if (a == "--prefill") {
-        prefill_rows = ParseStrictIntArg(need_val("--prefill"), 1, kGlm5NextMaxPrefillRows, "--prefill");
+        const int pv = ParseStrictIntArg(need_val("--prefill"), 0, kGlm5NextMaxPrefillRows, "--prefill");
+        prefill_rows = pv > 0 ? pv : 512;
       } else if (a == "--vision") {
         vision_enabled_ = ParseStrictIntArg(need_val("--vision"), 0, 1, "--vision") == 1;
       } else if (a == "--session-replay") {
         (void)ParseStrictIntArg(need_val("--session-replay"), 0, 1, "--session-replay");
-      } else if (a == "--conversation-cache-mib" || a == "--host-reserve-mib" || a == "--mtp-window" ||
-                 a == "--state-dir" || a == "--fit") {
+      } else if (a == "--slot-resume") {
+        (void)ParseStrictIntArg(need_val("--slot-resume"), 0, 1, "--slot-resume");
+      } else if (a == "--slot-checkpoints") {
+        (void)ParseStrictIntArg(need_val("--slot-checkpoints"), 0, 1, "--slot-checkpoints");
+      } else if (a == "--cache-probation") {
+        (void)ParseStrictIntArg(need_val("--cache-probation"), 0, 1, "--cache-probation");
+      } else if (a == "--cache-idle-minutes") {
+        (void)ParseStrictIntArg(need_val("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
+      } else if (a == "--state-disk-gib") {
+        (void)ParseStrictIntArg(need_val("--state-disk-gib"), 1, 65536, "--state-disk-gib");
+      } else if (a == "--state-disk-write-gib-per-day") {
+        (void)ParseStrictIntArg(need_val("--state-disk-write-gib-per-day"), 0, 65536, "--state-disk-write-gib-per-day");
+      } else if (a == "--state-disk-write-delay-ms") {
+        (void)ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
+      } else if (a == "--mtp-window") {
+        mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, cfg_.geom.max_position_embeddings, "--mtp-window");
+      } else if (a == "--conversation-cache-mib" || a == "--host-reserve-mib" || a == "--state-dir" || a == "--fit") {
         (void)need_val(a.c_str());
-      } else if (a == "--batched" || a == "--no-mtp") {
+      } else if (a == "--no-mtp") {
+        mtp_window = 0;
+      } else if (a == "--batched") {
         continue;
       } else {
         throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "glm5next serve: unsupported flag " + a);
@@ -820,6 +842,7 @@ class Glm5NextHostServe final : public ServeBackend {
     lc.checkpoint = config.checkpoint;
     lc.context = ctx;
     lc.prefill_rows = prefill_rows;
+    lc.mtp_window = mtp_window;
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Glm5NextHostEngine>(lc);
       SessionConfig sc;
@@ -842,13 +865,14 @@ class Glm5NextHostServe final : public ServeBackend {
     slot_ctxs += ']';
 
     const auto slot_bytes = crucible::glm5next::PlanGlm5NextSlotBytes(cfg_, info_.context).TotalBytes();
+    const bool ready_vision = cfg_.has_vision && vision_enabled_;
     const std::string ready =
         std::string(R"({"event":"ready","protocol":"batch-v1","family":"glm5next","vocab":)") +
         std::to_string(info_.vocab) + R"(,"context":)" + std::to_string(info_.context) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"streams":)" +
         std::to_string(streams_) + R"(,"prefill_rows":)" + std::to_string(info_.prefill_rows) +
         R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
-        R"(,"has_vision":)" + (cfg_.has_vision ? "true" : "false") +
+        R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
         R"(,"ping":true,"cache_tail":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +

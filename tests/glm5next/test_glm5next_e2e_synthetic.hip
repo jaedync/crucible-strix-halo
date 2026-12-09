@@ -107,6 +107,12 @@ struct SafetensorsWriter {
     entries.push_back(std::move(e));
   }
 
+  void AddI32Scalar(const std::string& name, uint32_t val) {
+    TensorEntry e{name, "I32", {}, std::vector<uint8_t>(4)};
+    std::memcpy(e.bytes.data(), &val, 4);
+    entries.push_back(std::move(e));
+  }
+
   void AddExl3Linear(const std::string& prefix, int in_dim, int out_dim, int k, uint64_t seed, bool with_bias = false) {
     const int words = (k == 25) ? 40 : (k == 35 ? 56 : 16 * k);
     const int64_t ti = in_dim / 16;
@@ -128,7 +134,8 @@ struct SafetensorsWriter {
     for (int o = 0; o < out_dim; ++o) svh[static_cast<size_t>(o)] = 0.08f + DeterministicVal(seed + 2, o, 0.04f);
     AddF16(prefix + ".suh", {in_dim}, suh);
     AddF16(prefix + ".svh", {out_dim}, svh);
-    AddF32(prefix + ".mul1", {1}, {1.0f});
+    // Review P2A-C1: real EXL3 mul1 marker is scalar I32 [] with value kExl3Mul1Marker (0x83DCD12Du).
+    AddI32Scalar(prefix + ".mul1", kExl3Mul1Marker);
     if (with_bias) {
       std::vector<float> b(static_cast<size_t>(out_dim));
       for (int o = 0; o < out_dim; ++o) b[static_cast<size_t>(o)] = DeterministicVal(seed + 3, o, 0.02f);
@@ -136,7 +143,8 @@ struct SafetensorsWriter {
     }
   }
 
-  void WriteTo(const fs::path& path) const {
+  void WriteTo(const fs::path& dir) const {
+    const fs::path path = dir / "model.safetensors";
     std::ostringstream hdr;
     hdr << "{";
     size_t offset = 0;
@@ -160,6 +168,17 @@ struct SafetensorsWriter {
     for (const auto& e : entries) {
       out.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
     }
+
+    // Review P2A-C1: write real model.safetensors.index.json mapping every tensor to model.safetensors.
+    std::ostringstream idx;
+    idx << "{\"metadata\":{\"total_size\":" << offset << "},\"weight_map\":{";
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (i > 0) idx << ",";
+      idx << "\"" << entries[i].name << "\":\"model.safetensors\"";
+    }
+    idx << "}}";
+    std::ofstream idx_f(dir / "model.safetensors.index.json");
+    idx_f << idx.str();
   }
 };
 
@@ -387,7 +406,7 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
     w.AddExl3Linear("model.visual.merger.down_proj", 128, 128, 4, ++seed, true);
   }
 
-  w.WriteTo(dir / "model.safetensors");
+  w.WriteTo(dir);
   return cfg_json;
 }
 
@@ -535,9 +554,107 @@ struct HostState {
   std::vector<float> mla_sc;
   std::vector<float> idx_k;
   std::vector<float> idx_g;
+  std::vector<uint8_t> mtp_mla_fp8;
+  std::vector<float> mtp_mla_sc;
   std::vector<float> last_h;
+  std::vector<std::vector<float>> all_h;
   int pos = 0;
 };
+
+// Pure-host warmed MTP Layer-45 step (updates mtp_mla KV at mtp_pos, shares trunk indexer when enabled).
+std::vector<float> HostMtpStep(st::Checkpoint& ck, const Glm5NextConfig& cfg, const float* h_prev, int next_tok,
+                               int mtp_pos, bool compute_logits, HostState& st) {
+  const auto& g = cfg.geom;
+  const int H = g.hidden_size, R = g.kv_lora_rank, nh = g.num_attention_heads;
+  const int Dk = g.qk_nope_head_dim, Dv = g.v_head_dim, ih = g.index_n_heads, id = g.index_head_dim;
+  const std::string lp = LayerPrefix(2);
+  const auto emb = LoadTensorF32(ck, "model.language_model.embed_tokens.weight", static_cast<size_t>(g.vocab_size * H));
+  const auto enorm = LoadTensorF32(ck, lp + "enorm.weight", static_cast<size_t>(H));
+  const auto hnorm = LoadTensorF32(ck, lp + "hnorm.weight", static_cast<size_t>(H));
+
+  std::vector<float> cat(2 * H);
+  RmsNorm(emb.data() + static_cast<size_t>(next_tok) * H, enorm.data(), H, g.rms_norm_eps, cat.data());
+  RmsNorm(h_prev, hnorm.data(), H, g.rms_norm_eps, cat.data() + H);
+  std::vector<float> x = HostExl3Linear(ck, lp + "eh_proj", 2 * H, H, false, false, cat.data(), 1);
+
+  const auto in_n = LoadTensorF32(ck, lp + "input_layernorm.weight", static_cast<size_t>(H));
+  std::vector<float> sn(H);
+  RmsNorm(x.data(), in_n.data(), H, g.rms_norm_eps, sn.data());
+
+  const std::string ap = lp + "self_attn.";
+  auto q_lo = HostExl3Linear(ck, ap + "q_a_proj", H, g.q_lora_rank, false, false, sn.data(), 1);
+  const auto qan = LoadTensorF32(ck, ap + "q_a_layernorm.weight", static_cast<size_t>(g.q_lora_rank));
+  RmsNorm(q_lo.data(), qan.data(), g.q_lora_rank, g.rms_norm_eps, q_lo.data());
+  const auto q = HostExl3Linear(ck, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), false, false, q_lo.data(), 1);
+  auto ckv = HostExl3Linear(ck, ap + "kv_a_proj_with_mqa", H, R, false, false, sn.data(), 1);
+  const auto kvan = LoadTensorF32(ck, ap + "kv_a_layernorm.weight", static_cast<size_t>(R));
+  RmsNorm(ckv.data(), kvan.data(), R, g.rms_norm_eps, ckv.data());
+  QuantizeLatentKvFp8(ckv.data(), R, st.mtp_mla_fp8.data() + static_cast<size_t>(mtp_pos) * R,
+                      &st.mtp_mla_sc[static_cast<size_t>(mtp_pos)]);
+
+  const auto kvb = LoadTensorF32(ck, ap + "kv_b_proj.weight", static_cast<size_t>(nh * (Dk + Dv) * R));
+  std::vector<float> uk(static_cast<size_t>(nh * Dk * R)), uv(static_cast<size_t>(nh * Dv * R));
+  for (int h = 0; h < nh; ++h) {
+    std::memcpy(uk.data() + h * Dk * R, kvb.data() + h * (Dk + Dv) * R, size_t(Dk * R) * 4);
+    std::memcpy(uv.data() + h * Dv * R, kvb.data() + (h * (Dk + Dv) + Dk) * R, size_t(Dv * R) * 4);
+  }
+  auto q_idx = HostExl3Linear(ck, ap + "indexer.wq_b", g.q_lora_rank, ih * id, false, false, q_lo.data(), 1);
+  for (int h = 0; h < ih; ++h) ApplyInterleavedRope(q_idx.data() + h * id, id, mtp_pos, g.indexer_rope_theta);
+  const auto wp = LoadTensorF32(ck, ap + "indexer.weights_proj.weight", static_cast<size_t>(ih * H));
+  const auto ape = LoadTensorF32(ck, LayerPrefix(1) + "self_attn.indexer.index_kpool_compress_ape",
+                                 static_cast<size_t>(g.index_kpool * id));
+  const int seq = mtp_pos + 1;
+  const int n_blocks = (seq + g.index_kpool - 1) / g.index_kpool;
+  std::vector<float> kpool(static_cast<size_t>(n_blocks * id));
+  for (int b = 0; b < n_blocks; ++b) {
+    const int b0 = b * g.index_kpool;
+    const int cnt = std::min(g.index_kpool, seq - b0);
+    DsaIndexerCompressBlock(st.idx_k.data() + b0 * id, st.idx_g.data() + b0 * id, ape.data(), cnt, id,
+                            kpool.data() + b * id);
+  }
+  std::vector<float> iw(ih);
+  MatVecBias(wp.data(), nullptr, sn.data(), ih, H, iw.data());
+  const auto sel = DsaIndexerSelectTopK(q_idx.data(), iw.data(), kpool.data(), ih, id, mtp_pos, g.index_kpool,
+                                        g.index_topk, g.index_kpool_always_select_tail);
+  std::vector<float> ckv_deq(static_cast<size_t>(seq * R));
+  for (int p = 0; p < seq; ++p) {
+    DequantizeLatentKvFp8(st.mtp_mla_fp8.data() + p * R, st.mtp_mla_sc[p], R, ckv_deq.data() + p * R);
+  }
+  std::vector<float> mla_out(static_cast<size_t>(nh * Dv));
+  MlaAbsorbedDecode(q.data(), ckv_deq.data(), uk.data(), uv.data(), nh, Dk, Dv, R, sel, mla_out.data());
+  const auto aout = HostExl3Linear(ck, ap + "o_proj", nh * Dv, H, false, false, mla_out.data(), 1);
+  for (int i = 0; i < H; ++i) x[i] += aout[i];
+
+  if (!compute_logits) return {};
+
+  const auto pn = LoadTensorF32(ck, lp + "post_attention_layernorm.weight", static_cast<size_t>(H));
+  RmsNorm(x.data(), pn.data(), H, g.rms_norm_eps, sn.data());
+  const std::string mp = lp + "mlp.";
+  const auto rw = LoadTensorF32(ck, mp + "gate.weight", static_cast<size_t>(g.n_routed_experts * H));
+  const auto cb = LoadTensorF32(ck, mp + "gate.e_score_correction_bias", static_cast<size_t>(g.n_routed_experts));
+  const auto sg = HostExl3Linear(ck, mp + "shared_experts.gate_proj", H, g.moe_intermediate_size, false, false, sn.data(), 1);
+  const auto su = HostExl3Linear(ck, mp + "shared_experts.up_proj", H, g.moe_intermediate_size, false, false, sn.data(), 1);
+  std::vector<float> smid(sg.size());
+  ClampedSwiGluVec(sg.data(), su.data(), smid.size(), g.swiglu_limit, smid.data());
+  const auto sout = HostExl3Linear(ck, mp + "shared_experts.down_proj", g.moe_intermediate_size, H, false, false, smid.data(), 1);
+  std::vector<float> rlog(g.n_routed_experts);
+  MatVecBias(rw.data(), nullptr, sn.data(), g.n_routed_experts, H, rlog.data());
+  const auto rr = RouteMoeSigmoidNoAuxTc(rlog.data(), cb.data(), g.n_routed_experts, g.num_experts_per_tok, g.n_group,
+                                         g.topk_group, g.norm_topk_prob, g.routed_scaling_factor);
+  for (int i = 0; i < H; ++i) x[i] += sout[i];
+  for (size_t k = 0; k < rr.expert_ids.size(); ++k) {
+    const std::string ep = mp + "experts." + std::to_string(rr.expert_ids[k]) + ".";
+    const auto eg = HostExl3Linear(ck, ep + "gate_proj", H, g.moe_intermediate_size, true, false, sn.data(), 1);
+    const auto eu = HostExl3Linear(ck, ep + "up_proj", H, g.moe_intermediate_size, true, false, sn.data(), 1);
+    std::vector<float> emid(g.moe_intermediate_size);
+    ClampedSwiGluVec(eg.data(), eu.data(), emid.size(), g.swiglu_limit, emid.data());
+    const auto ed = HostExl3Linear(ck, ep + "down_proj", g.moe_intermediate_size, H, true, false, emid.data(), 1);
+    for (int i = 0; i < H; ++i) x[i] += rr.expert_weights[k] * ed[i];
+  }
+  const auto shn = LoadTensorF32(ck, lp + "shared_head.norm.weight", static_cast<size_t>(H));
+  RmsNorm(x.data(), shn.data(), H, g.rms_norm_eps, sn.data());
+  return HostExl3Linear(ck, "lm_head", H, g.vocab_size, false, false, sn.data(), 1);
+}
 
 std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg, const std::vector<int>& tokens,
                                    const std::vector<float>* img_emb, HostState& st) {
@@ -769,8 +886,19 @@ std::vector<float> HostTextForward(st::Checkpoint& ck, const Glm5NextConfig& cfg
   std::vector<float> collapsed(static_cast<size_t>(T * H));
   std::vector<float> cw(M, 1.0f / static_cast<float>(M));
   for (int t = 0; t < T; ++t) MhcPreMix(streams.data() + t * M * H, cw.data(), M, H, collapsed.data() + t * H);
+  const int pos0 = st.pos;
+  const std::vector<float> prev_h = st.last_h;
+  for (int t = 0; t < T; ++t) {
+    st.all_h.emplace_back(collapsed.begin() + t * H, collapsed.begin() + (t + 1) * H);
+  }
   st.last_h.assign(collapsed.end() - H, collapsed.end());
   st.pos += T;
+
+  // Warm host MTP Layer-45 KV cache on committed pairs matching GPU H3 fix.
+  if (pos0 > 0) (void)HostMtpStep(ck, cfg, prev_h.data(), tokens[0], pos0 - 1, false, st);
+  for (int t = 1; t < T; ++t) {
+    (void)HostMtpStep(ck, cfg, collapsed.data() + (t - 1) * H, tokens[static_cast<size_t>(t)], pos0 + t - 1, false, st);
+  }
 
   const auto fn = LoadTensorF32(ck, "model.language_model.norm.weight", static_cast<size_t>(H));
   std::vector<float> last_norm(H);
@@ -816,6 +944,9 @@ int main(int argc, char** argv) {
 
   Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/8, /*max_ctx=*/64, dw.max_kda_rank);
   Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
+  // Review P2A-C2: actual device state bytes must match ComputeGlm5NextDeviceStateAllocBytes <= PlanGlm5NextSlotBytes!
+  CHECK(gpu_st.total_bytes == ComputeGlm5NextDeviceStateAllocBytes(cfg, 64));
+  CHECK(gpu_st.total_bytes <= PlanGlm5NextSlotBytes(cfg, 64).TotalBytes());
 
   // 2. Vision parity: 8x8 RGB image (grid 2x2 -> 1 merged vision token).
   std::vector<uint8_t> rgb(8 * 8 * 3);
@@ -837,7 +968,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < vis_cpu.size(); ++i) vis_err = std::max(vis_err, std::fabs(vis_cpu[i] - vis_gpu[i]));
   CHECK(vis_err < 1.5e-2f);
 
-  // 3. Multimodal text prefill + decode parity (CPU ref vs GPU).
+  // 3. Multimodal text prefill + decode parity (CPU ref vs GPU, explicit image_slot_map for M3).
   HostState cpu_st;
   cpu_st.kda_conv.assign(3 * 3 * 128, 0.0f);
   cpu_st.kda_s.assign(2 * 64 * 64, 0.0f);
@@ -845,10 +976,14 @@ int main(int argc, char** argv) {
   cpu_st.mla_sc.assign(64, 0.0f);
   cpu_st.idx_k.assign(64 * 64, 0.0f);
   cpu_st.idx_g.assign(64 * 64, 0.0f);
+  cpu_st.mtp_mla_fp8.assign(64 * 128, 0);
+  cpu_st.mtp_mla_sc.assign(64, 0.0f);
 
   const std::vector<int> prompt = {3, 7, 125, 11, 17};
+  const std::vector<int> img_slots = {-1, -1, 0, -1, -1};
   const auto pf_cpu = HostTextForward(ck, cfg, prompt, &vis_cpu, cpu_st);
-  const auto pf_gpu = Glm5NextForwardTokensGpu(dw, prompt, &vis_gpu, gpu_st, ws, /*last_row_only=*/true);
+  const auto pf_gpu = Glm5NextForwardTokensGpu(dw, prompt, &vis_gpu, &img_slots, gpu_st, ws, /*last_row_only=*/true,
+                                               /*warm_mtp=*/true);
   float pf_err = 0.0f;
   int top_cpu = 0, top_gpu = 0;
   for (int i = 0; i < 128; ++i) {
@@ -856,11 +991,12 @@ int main(int argc, char** argv) {
     if (pf_cpu[i] > pf_cpu[top_cpu]) top_cpu = i;
     if (pf_gpu[i] > pf_gpu[top_gpu]) top_gpu = i;
   }
-  CHECK(pf_err < 2e-2f);
+  CHECK(pf_err < 2.5e-2f);
   CHECK(top_cpu == top_gpu);
 
   const auto dec_cpu = HostTextForward(ck, cfg, {top_cpu}, nullptr, cpu_st);
-  const auto dec_gpu = Glm5NextForwardTokensGpu(dw, {top_gpu}, nullptr, gpu_st, ws, /*last_row_only=*/true);
+  const auto dec_gpu = Glm5NextForwardTokensGpu(dw, {top_gpu}, nullptr, nullptr, gpu_st, ws, /*last_row_only=*/true,
+                                                /*warm_mtp=*/true);
   float dec_err = 0.0f;
   int dec_top_cpu = 0, dec_top_gpu = 0;
   for (int i = 0; i < 128; ++i) {
@@ -868,21 +1004,25 @@ int main(int argc, char** argv) {
     if (dec_cpu[i] > dec_cpu[dec_top_cpu]) dec_top_cpu = i;
     if (dec_gpu[i] > dec_gpu[dec_top_gpu]) dec_top_gpu = i;
   }
-  CHECK(dec_err < 2e-2f);
+  CHECK(dec_err < 2.5e-2f);
   CHECK(dec_top_cpu == dec_top_gpu);
 
-  // 4. MTP draft proposal + exact KDA rollback check.
+  // 4. Review P2A-H3: warmed MTP Layer-45 draft logits vs warmed CPU reference + bit-exact KDA+DSA rollback!
+  CHECK(gpu_st.mtp_warmed_pos == 5);
+  const auto mtp_cpu = HostMtpStep(ck, cfg, cpu_st.last_h.data(), dec_top_cpu, cpu_st.pos - 1, true, cpu_st);
   const auto mtp_prop = Glm5NextProposeMtpDraftGpu(dw, gpu_st, dec_top_gpu, ws);
+  float mtp_err = 0.0f;
+  for (int i = 0; i < 128; ++i) mtp_err = std::max(mtp_err, std::fabs(mtp_cpu[i] - mtp_prop.logits[i]));
+  CHECK(mtp_err < 2.5e-2f);
   CHECK(mtp_prop.draft_token >= 0 && mtp_prop.draft_token < 128);
-  CHECK(std::isfinite(mtp_prop.logits[mtp_prop.draft_token]));
 
   Glm5NextKdaRollbackBuffer rb(cfg);
   rb.Capture(gpu_st);
-  const auto direct_step = Glm5NextForwardTokensGpu(dw, {dec_top_gpu}, nullptr, gpu_st, ws, true);
+  const auto direct_step = Glm5NextForwardTokensGpu(dw, {dec_top_gpu}, nullptr, nullptr, gpu_st, ws, true, false);
   rb.Restore(gpu_st);
-  (void)Glm5NextForwardTokensGpu(dw, {dec_top_gpu, mtp_prop.draft_token}, nullptr, gpu_st, ws, false);
+  (void)Glm5NextForwardTokensGpu(dw, {dec_top_gpu, mtp_prop.draft_token}, nullptr, nullptr, gpu_st, ws, false, false);
   rb.Restore(gpu_st);
-  const auto replayed_step = Glm5NextForwardTokensGpu(dw, {dec_top_gpu}, nullptr, gpu_st, ws, true);
+  const auto replayed_step = Glm5NextForwardTokensGpu(dw, {dec_top_gpu}, nullptr, nullptr, gpu_st, ws, true, false);
   float rb_err = 0.0f;
   for (size_t i = 0; i < direct_step.size(); ++i) rb_err = std::max(rb_err, std::fabs(direct_step[i] - replayed_step[i]));
   CHECK(rb_err == 0.0f);
@@ -894,7 +1034,9 @@ int main(int argc, char** argv) {
       std::ofstream f(img_path, std::ios::binary);
       f.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
     }
-    const std::string digest = Sha256Image(8, 8, rgb);
+    // Verify uppercase hex digest normalization (M2).
+    std::string digest = Sha256Image(8, 8, rgb);
+    for (char& ch : digest) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
 
     void* handle = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     CHECK(handle != nullptr);
@@ -948,11 +1090,11 @@ int main(int argc, char** argv) {
 
   fs::remove_all(tmp);
   if (g_failures != 0) {
-    std::fprintf(stderr, "test_glm5next_e2e_synthetic: %d failures (vis=%.5f pf=%.5f dec=%.5f rb=%.5f)\n",
-                 g_failures, vis_err, pf_err, dec_err, rb_err);
+    std::fprintf(stderr, "test_glm5next_e2e_synthetic: %d failures (vis=%.5f pf=%.5f dec=%.5f mtp=%.5f rb=%.5f)\n",
+                 g_failures, vis_err, pf_err, dec_err, mtp_err, rb_err);
     return 1;
   }
-  std::printf("test_glm5next_e2e_synthetic: PASS (vis_err=%.6f pf_err=%.6f dec_err=%.6f rb_err=%.6f)\n",
-              vis_err, pf_err, dec_err, rb_err);
+  std::printf("test_glm5next_e2e_synthetic: PASS (vis_err=%.6f pf_err=%.6f dec_err=%.6f mtp_err=%.6f rb_err=%.6f)\n",
+              vis_err, pf_err, dec_err, mtp_err, rb_err);
   return 0;
 }

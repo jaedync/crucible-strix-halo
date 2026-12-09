@@ -180,6 +180,8 @@ struct Glm5NextDeviceVisionBlock {
   const float* norm2 = nullptr;
   const float* q_norm = nullptr;
   const float* k_norm = nullptr;
+  bool q_norm_per_head = true;
+  bool k_norm_per_head = true;
   bool split_qkv = false;
   Glm5NextLinearRef q_proj, k_proj, v_proj;  // split EXL3 (or dense)
   Glm5NextLinearRef qkv_fused;               // unquantized fallback [3*H, H]
@@ -215,9 +217,9 @@ struct Glm5NextDeviceWeights {
   Glm5NextDeviceArena arena1_attn_head_vision;
   Glm5NextDeviceArena arena2_small_embed;
 
-  const float* embed_tokens = nullptr;  // [vocab_size, hidden_size]
-  const float* final_norm = nullptr;    // [hidden_size]
-  Glm5NextLinearRef lm_head;            // hidden_size -> vocab_size
+  const uint16_t* embed_tokens_bf16 = nullptr;  // [vocab_size, hidden_size] BF16 (saves 1.27 GiB on 154880 x 4096)
+  const float* final_norm = nullptr;            // [hidden_size]
+  Glm5NextLinearRef lm_head;                    // hidden_size -> vocab_size
 
   std::vector<Glm5NextDeviceLayerWeights> layers;
   std::vector<Glm5NextDeviceMtpWeights> mtp_layers;
@@ -235,6 +237,9 @@ inline size_t LinearUploadBytes(st::Checkpoint& ck, const std::string& prefix, i
                                 bool allow_half_width, bool check_bias) {
   size_t total = 0;
   if (exl3 && ck.Has(prefix + ".trellis")) {
+    if ((in_dim % 128) != 0 || (out_dim % 128) != 0) {
+      throw std::invalid_argument("glm5_next gpu_weights: EXL3 matrix dims must be multiples of 128 on " + prefix);
+    }
     const st::TensorInfo tr = ck.Info(prefix + ".trellis");
     const int k = Glm5NextTrellisK(tr.shape[2], allow_half_width);
     if (k == 0) throw std::runtime_error("glm5_next gpu_weights: unsupported EXL3 K on " + prefix);
@@ -256,6 +261,27 @@ inline size_t LinearUploadBytes(st::Checkpoint& ck, const std::string& prefix, i
 inline size_t TensorF32Bytes(st::Checkpoint& ck, const std::string& name) {
   const st::TensorInfo ti = ck.Info(name);
   return Align256(CheckedMulBytes(TensorElemCount(ti, name), sizeof(float)));
+}
+
+inline size_t TensorBf16Bytes(st::Checkpoint& ck, const std::string& name) {
+  const st::TensorInfo ti = ck.Info(name);
+  return Align256(CheckedMulBytes(TensorElemCount(ti, name), sizeof(uint16_t)));
+}
+
+inline const uint16_t* UploadTensorBf16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
+  const st::TensorInfo ti = ck.Info(name);
+  const size_t elems = TensorElemCount(ti, name);
+  if (ti.dtype == "BF16") {
+    return reinterpret_cast<const uint16_t*>(arena.UploadRaw(ck.Data(name), CheckedMulBytes(elems, sizeof(uint16_t))));
+  }
+  const auto f32 = LoadTensorF32(ck, name, elems);
+  std::vector<uint16_t> bf16(elems);
+  for (size_t i = 0; i < elems; ++i) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f32[i], 4);
+    bf16[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+  }
+  return arena.UploadVector(bf16);
 }
 
 inline const float* UploadTensorF32(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
@@ -321,24 +347,39 @@ inline void UploadSplitKvB(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const
 
 // Validates checkpoint on disk via ValidateGlm5NextPack and uploads all text, MTP, and vision weights into 3 GPU arenas.
 inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::string& dir, const Glm5NextConfig& cfg) {
+  const auto& g = cfg.geom;
+  // Fail closed on any geometry exceeding compile-time gfx1151 kernel LDS limits (M4).
+  if (g.kv_lora_rank > 512) throw std::invalid_argument("glm5_next gpu: kv_lora_rank exceeds kernel limit 512");
+  if (g.qk_nope_head_dim > 256 || g.v_head_dim > 256) {
+    throw std::invalid_argument("glm5_next gpu: MLA head_dim exceeds kernel limit 256");
+  }
+  if (g.index_kpool > 16) throw std::invalid_argument("glm5_next gpu: index_kpool exceeds kernel limit 16");
+  if (g.kda_head_dim > 256) throw std::invalid_argument("glm5_next gpu: kda_head_dim exceeds kernel limit 256");
+  if (g.n_routed_experts > 512) throw std::invalid_argument("glm5_next gpu: n_routed_experts exceeds kernel limit 512");
+  if (g.n_group > 32) throw std::invalid_argument("glm5_next gpu: n_group exceeds kernel limit 32");
+  if (cfg.has_vision && cfg.vision.HeadDim() > 128) {
+    throw std::invalid_argument("glm5_next gpu: vision head_dim exceeds kernel limit 128");
+  }
+
   st::Checkpoint ck(dir);
   const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
   const bool exl3 = (sum.format == PackFormat::kExl3Mul1);
-  const auto& g = cfg.geom;
 
   Glm5NextDeviceWeights dw;
   dw.cfg = cfg;
   dw.format = sum.format;
 
   // Pass 1: exact byte sizing for Arena 0 (per MoE layer), Arena 1 (attention/head/dense/vision linears),
-  //         and Arena 2 (embeddings, norms, mHC, KDA/MLA unquantized weights).
+  //         and Arena 2 (BF16 embed_tokens, norms, mHC, KDA/MLA unquantized weights).
   size_t a1_bytes = 0;
   size_t a2_bytes = 0;
   std::vector<size_t> moe_arena_bytes;
 
-  a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, "model.language_model.embed_tokens.weight"));
+  a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorBf16Bytes(ck, "model.language_model.embed_tokens.weight"));
   a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, "model.language_model.norm.weight"));
-  if (!g.tie_word_embeddings) {
+  if (g.tie_word_embeddings) {
+    a1_bytes = CheckedAddBytes(a1_bytes, detail::TensorF32Bytes(ck, "model.language_model.embed_tokens.weight"));
+  } else {
     a1_bytes = CheckedAddBytes(a1_bytes,
                                detail::LinearUploadBytes(ck, "lm_head", g.hidden_size, g.vocab_size, exl3, false, false));
   }
@@ -471,10 +512,13 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
   dw.arena1_attn_head_vision = Glm5NextDeviceArena(a1_bytes);
   dw.arena2_small_embed = Glm5NextDeviceArena(a2_bytes);
 
-  dw.embed_tokens = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.language_model.embed_tokens.weight");
+  dw.embed_tokens_bf16 =
+      detail::UploadTensorBf16(ck, dw.arena2_small_embed, "model.language_model.embed_tokens.weight");
   dw.final_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.language_model.norm.weight");
   if (g.tie_word_embeddings) {
-    dw.lm_head = {g.hidden_size, g.vocab_size, 0, nullptr, nullptr, nullptr, dw.embed_tokens, nullptr};
+    const float* lm_f32 =
+        detail::UploadTensorF32(ck, dw.arena1_attn_head_vision, "model.language_model.embed_tokens.weight");
+    dw.lm_head = {g.hidden_size, g.vocab_size, 0, nullptr, nullptr, nullptr, lm_f32, nullptr};
   } else {
     dw.lm_head = detail::UploadLinear(ck, dw.arena1_attn_head_vision, "lm_head", g.hidden_size, g.vocab_size, exl3,
                                       false, false);
@@ -598,6 +642,8 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
       blk.norm2 = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "norm2.weight");
       blk.q_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "attn.q_norm.weight");
       blk.k_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "attn.k_norm.weight");
+      blk.q_norm_per_head = (ck.Info(bp + "attn.q_norm.weight").shape[0] == v.HeadDim());
+      blk.k_norm_per_head = (ck.Info(bp + "attn.k_norm.weight").shape[0] == v.HeadDim());
       if (exl3 && ck.Has(bp + "attn.q_proj.trellis")) {
         blk.split_qkv = true;
         blk.q_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "attn.q_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias);
