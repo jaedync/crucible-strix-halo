@@ -12,3 +12,39 @@ inline float DraftAcceptProb(float margin) {
   return p[b];
 }
 constexpr float kDraftNextPrior = 0.75f;  // typical acceptance of a draft not yet computed
+
+namespace crucible {
+
+inline int DFlashProposalCount(const int* tokens, int n) {
+  int k = 0;
+  while (k < n && tokens[k] >= 0) ++k;
+  return k;
+}
+
+// Adaptive DFlash2 verify depth: trims low-confidence tail proposals using the selector's per-slot
+// unary+bigram score margins before target Forward. Keeps at least 1 proposal whenever usable >= 1
+// (draft block forward is already paid), and keeps all usable proposals when draft_q <= 0 && draft_margin <= 0.
+// Non-finite (NaN, -INFINITY) and negative margins fail closed to 0; single-candidate +INFINITY maps to 0.99f.
+// Lossless for both greedy and sampled verification because target Forward verifies only the kept prefix.
+inline int DFlashAdaptiveProposalCount(const int* tokens, const float* margins, int n,
+                                       float draft_q, float draft_margin = 0.f) {
+  const int usable = DFlashProposalCount(tokens, n);
+  if (usable <= 0) return 0;
+  if (!margins || (draft_q <= 0.f && draft_margin <= 0.f)) return usable;
+  int keep = 0;
+  float q = 1.f;
+  for (int e = 0; e < usable; ++e) {
+    const float m = margins[e];
+    if (draft_q > 0.f) {
+      // NaN, -INFINITY, and negative margins fail closed to 0; single-candidate +INFINITY maps to 0.99f.
+      q *= (m >= 0.f) ? ::DraftAcceptProb(m) : 0.f;
+      if (e > 0 && q < draft_q) break;
+    } else if (draft_margin > 0.f) {
+      if (e > 0 && !(m >= draft_margin)) break;
+    }
+    ++keep;
+  }
+  return keep;
+}
+
+}  // namespace crucible

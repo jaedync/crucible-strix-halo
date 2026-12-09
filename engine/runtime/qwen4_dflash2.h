@@ -286,38 +286,10 @@ inline void DFlashSelectorGreedyWalkRef(const int* cand_ids, const float* unary_
   }
 }
 
-// Number of usable proposals: the walk output up to (not including) the first negative id.
-// A NaN drafter row gives no candidates, so the walk writes -1 from that slot on.
-inline int DFlashProposalCount(const int* tokens, int n) {
-  int k = 0;
-  while (k < n && tokens[k] >= 0) ++k;
-  return k;
-}
-
-// Adaptive DFlash2 verify depth: trims low-confidence tail proposals using the selector's per-slot
-// unary+bigram score margins before target Forward. Keeps at least 1 proposal whenever usable >= 1
-// (draft block forward is already paid), and keeps all usable proposals when draft_q <= 0 && draft_margin <= 0.
-// Lossless for both greedy and sampled verification because target Forward verifies only the kept prefix.
-inline int DFlashAdaptiveProposalCount(const int* tokens, const float* margins, int n,
-                                       float draft_q, float draft_margin = 0.f) {
-  const int usable = DFlashProposalCount(tokens, n);
-  if (usable <= 0) return 0;
-  if (!margins || (draft_q <= 0.f && draft_margin <= 0.f)) return usable;
-  int keep = 0;
-  float q = 1.f;
-  for (int e = 0; e < usable; ++e) {
-    const float m = margins[e];
-    if (draft_q > 0.f) {
-      // Non-finite or negative margin fails closed to zero acceptance probability.
-      q *= (m >= 0.f) ? ::DraftAcceptProb(m) : 0.f;
-      if (e > 0 && q < draft_q) break;
-    } else if (draft_margin > 0.f) {
-      if (e > 0 && !(m >= draft_margin)) break;
-    }
-    ++keep;
-  }
-  return keep;
-}
+// Shared DFlash2 proposal count and adaptive depth helpers (defined in draft_accept.h so greedy and
+// sampled loops share one implementation).
+using ::crucible::DFlashAdaptiveProposalCount;
+using ::crucible::DFlashProposalCount;
 
 #ifdef __HIPCC__
 

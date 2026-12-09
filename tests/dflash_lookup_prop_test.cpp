@@ -430,7 +430,7 @@ void RunSampledProperty(int cases) {
     o.spec = 1 + int(rng() % 7);
     o.lookup = int(rng() % 8);
     o.lookup_min = 1 + int(rng() % 4);
-    o.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+    o.dflash_draft = [&](int anchor, int cur_pos, int limit, std::vector<float>* margins) {
       PROP_CHECK(cur_pos == int(eng.history.size()));
       eng.CheckDrafter();
       ++df_calls;
@@ -440,6 +440,7 @@ void RunSampledProperty(int cases) {
       for (int j = 0; j < kk; ++j) {
         const size_t at = size_t(cur_pos) + 1 + j;
         out.push_back(j < bad && at < oracle.size() ? oracle[at] : int(rng() % kSampledV));
+        if (margins) margins->push_back(j < bad ? 6.0f : 0.5f);
       }
       return out;
     };
@@ -470,6 +471,7 @@ struct AdaptiveGreedyOpts {
   std::vector<int> stop_ids;
   std::string draft_head = "full";
   int n = 0;
+  bool draft_q_set = false;
   float draft_q = 0.f;
   float draft_margin = 0.f;
 };
@@ -524,7 +526,7 @@ void RunAdaptiveGreedyProperty(int cases) {
     std::vector<int> oracle = prompt;
     oracle.insert(oracle.end(), ref.begin(), ref.end());
 
-    auto run_one = [&](float dq, float dmargin, bool nan_margins, uint64_t seed) {
+    auto run_one = [&](bool dq_set, float dq, float dmargin, bool nan_margins, uint64_t seed) {
       std::mt19937_64 r(seed);
       AdaptiveGreedyEngine eng;
       eng.context = ctx;
@@ -537,6 +539,7 @@ void RunAdaptiveGreedyProperty(int cases) {
       eng.decoding = true;
       AdaptiveGreedyOpts opts;
       opts.n = gen_n;
+      opts.draft_q_set = dq_set;
       opts.draft_q = dq;
       opts.draft_margin = dmargin;
       GreedyRes res;
@@ -550,15 +553,21 @@ void RunAdaptiveGreedyProperty(int cases) {
       PROP_CHECK(res.gen == ref);
       return std::pair<long, int>(eng.verified_rows, eng.max_verify_R);
     };
-    const auto [fixed_r, fixed_max] = run_one(0.f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
-    const auto [adap_r, adap_max] = run_one(0.30f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
-    (void)fixed_max;
+    // Opt-in guard: draft_q=0.30 with draft_q_set=false must behave identically to fixed R=8 baseline.
+    const auto [fixed_r, fixed_max] = run_one(false, 0.f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
+    const auto [optout_r, optout_max] = run_one(false, 0.30f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
+    PROP_CHECK(optout_r == fixed_r && optout_max == fixed_max);
+    const auto [adap_r, adap_max] = run_one(true, 0.30f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
     (void)adap_max;
     if (c < 10) {
-      // NaN margins under active draft_q (even tiny 0.01) must fail closed to 1 proposal (R <= 2) and stay exact.
-      const auto [nan_r, nan_max] = run_one(0.01f, 0.f, true, 0xCAFE0000ull + uint64_t(c));
+      // NaN margins under explicit draft_q (even tiny 0.01) must fail closed to 1 proposal (R <= 2) and stay exact.
+      const auto [nan_r, nan_max] = run_one(true, 0.01f, 0.f, true, 0xCAFE0000ull + uint64_t(c));
       (void)nan_r;
       PROP_CHECK(nan_max <= 2);
+      // Explicit draft_margin trims without requiring draft_q_set.
+      const auto [m_r, m_max] = run_one(false, 0.30f, 3.0f, false, 0xCAFE0000ull + uint64_t(c));
+      (void)m_max;
+      PROP_CHECK(m_r <= fixed_r);
     }
     total_fixed_rows += fixed_r;
     total_adap_rows += adap_r;

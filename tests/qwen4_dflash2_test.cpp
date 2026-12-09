@@ -106,7 +106,7 @@ void TestSampledDFlashParity() {
   int committed_end = int(prompt.size());
   SampledGenerationOptions df_opt = base;
   df_opt.spec = 7;
-  df_opt.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+  df_opt.dflash_draft = [&](int anchor, int cur_pos, int limit, std::vector<float>* margins) {
     // Propose up to 7 tokens (deliberately match some positions from ref_emitted to exercise partial & full accept)
     std::vector<int> out;
     const int k = std::min(limit, 7);
@@ -116,6 +116,7 @@ void TestSampledDFlashParity() {
         out.push_back(ref_emitted[size_t(gen_idx + 1 + i)]);
       else
         out.push_back((anchor + i + 1) % MockDFlashEngine::kV);
+      if (margins) margins->push_back(i < 3 ? 4.5f : 0.4f);
     }
     return out;
   };
@@ -140,13 +141,13 @@ void TestSampledDFlashParity() {
   std::vector<int> cut_emitted;
   int calls = 0, empty_calls = 0, commit_calls = 0, last_draft_depth = -1;
   SampledGenerationOptions cut_opt = df_opt;
-  cut_opt.dflash_draft = [&](int anchor, int cur_pos, int limit) {
+  cut_opt.dflash_draft = [&](int anchor, int cur_pos, int limit, std::vector<float>* margins) {
     if (++calls % 2 == 0) {
       ++empty_calls;
       last_draft_depth = 0;
       return std::vector<int>{};
     }
-    auto out = df_opt.dflash_draft(anchor, cur_pos, limit);
+    auto out = df_opt.dflash_draft(anchor, cur_pos, limit, margins);
     last_draft_depth = int(out.size());
     return out;
   };
@@ -173,8 +174,8 @@ void TestSampledDFlashParity() {
   int adap_committed = int(prompt.size());
   long fixed_attempted = 0, adap_attempted = 0;
   SampledGenerationOptions adap_opt = df_opt;
-  adap_opt.dflash_draft = [&](int anchor, int cur_pos, int limit) {
-    auto full = df_opt.dflash_draft(anchor, cur_pos, limit);
+  adap_opt.dflash_draft = [&](int anchor, int cur_pos, int limit, std::vector<float>* out_margins) {
+    auto full = df_opt.dflash_draft(anchor, cur_pos, limit, nullptr);
     fixed_attempted += int(full.size());
     std::array<int, kDFlashProposals> toks{};
     std::array<float, kDFlashProposals> margins{};
@@ -184,6 +185,7 @@ void TestSampledDFlashParity() {
     }
     const int keep = std::min(limit, DFlashAdaptiveProposalCount(toks.data(), margins.data(), kDFlashProposals, 0.30f));
     adap_attempted += keep;
+    if (out_margins) out_margins->assign(margins.begin(), margins.begin() + keep);
     return std::vector<int>(toks.begin(), toks.begin() + keep);
   };
   adap_opt.dflash_commit = [&](int pos0, int count) {
@@ -439,11 +441,19 @@ int main() {
     // Slot 1: scores are cand 5 -> 1.0, cand 6 -> 3.8, cand 7 -> 0.2 => margin = 3.8 - 1.0 = 2.8
     assert(std::fabs(margins_m[1] - 2.8f) < 1e-5f);
 
-    // Single valid candidate gives INFINITY margin; NaN candidate alongside valid gives 0 margin.
-    int one_id[1 * K] = {3, -1, -1};
-    float one_u[1 * K] = {1.0f, -INFINITY, -INFINITY};
+    // Tie (best == second) gives 0.f margin; single valid candidate gives +INF; NaN candidate gives 0.f.
+    int tie_id[1 * K] = {2, 4, -1};
+    float tie_u[1 * K] = {2.0f, 2.0f, -INFINITY};
     int one_out[1] = {};
     float one_m[1] = {};
+    DFlashSelectorGreedyWalkRef(tie_id, tie_u, hproj, pred_cb.data(), succ_cb.data(), 1, 1, K, R, one_out, one_m);
+    assert(one_out[0] == 2 && one_m[0] == 0.f);
+    assert(DFlashComputeMargin(3.0f, 3.0f) == 0.f);
+    assert(std::isinf(DFlashComputeMargin(3.0f, -INFINITY)) && DFlashComputeMargin(3.0f, -INFINITY) > 0.f);
+    assert(DFlashComputeMargin(-INFINITY, -INFINITY) == 0.f);
+
+    int one_id[1 * K] = {3, -1, -1};
+    float one_u[1 * K] = {1.0f, -INFINITY, -INFINITY};
     DFlashSelectorGreedyWalkRef(one_id, one_u, hproj, pred_cb.data(), succ_cb.data(), 1, 1, K, R, one_out, one_m);
     assert(one_out[0] == 3 && std::isinf(one_m[0]) && one_m[0] > 0.f);
     int nan_cid[1 * K] = {3, 4, -1};
@@ -453,19 +463,27 @@ int main() {
 
     const std::array<int, kDFlashProposals> toks{10, 11, 12, 13, 14, 15, 16};
     const std::array<float, kDFlashProposals> hi_m{9.f, 9.f, 9.f, 9.f, 9.f, 9.f, 9.f};
+    const std::array<float, kDFlashProposals> inf_m{INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY};
+    const std::array<float, kDFlashProposals> ninf_m{5.f, 4.f, -INFINITY, 5.f, 5.f, 5.f, 5.f};
     const std::array<float, kDFlashProposals> med_m{3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f};
     const std::array<float, kDFlashProposals> lo_m{0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
     // Explicit 0 disables cutoff (baseline R=8).
     assert(DFlashAdaptiveProposalCount(toks.data(), lo_m.data(), kDFlashProposals, 0.f, 0.f) == 7);
-    // High confidence keeps all 7 at draft_q=0.30.
+    // High confidence and +INFINITY (0.99f bucket) keep all 7 at draft_q=0.30.
     assert(DFlashAdaptiveProposalCount(toks.data(), hi_m.data(), kDFlashProposals, 0.30f, 0.f) == 7);
+    assert(DFlashAdaptiveProposalCount(toks.data(), inf_m.data(), kDFlashProposals, 0.30f, 0.f) == 7);
+    // -INFINITY fails closed under both draft_q and draft_margin.
+    assert(DFlashAdaptiveProposalCount(toks.data(), ninf_m.data(), kDFlashProposals, 0.01f, 0.f) == 2);
+    assert(DFlashAdaptiveProposalCount(toks.data(), ninf_m.data(), kDFlashProposals, 0.f, 2.0f) == 2);
     // Medium confidence (p=0.75): 0.75^4=0.316 >= 0.30, 0.75^5=0.237 < 0.30 -> trims to 4.
     assert(DFlashAdaptiveProposalCount(toks.data(), med_m.data(), kDFlashProposals, 0.30f, 0.f) == 4);
     // Low confidence (p=0.35): keeps slot 0 only (R=2 instead of R=8).
     assert(DFlashAdaptiveProposalCount(toks.data(), lo_m.data(), kDFlashProposals, 0.30f, 0.f) == 1);
-    // Explicit margin threshold trims at first tail slot below threshold, and NaN margin fails closed.
+    // Explicit margin threshold trims at first tail slot below threshold, keeps all when above, and NaN fails closed.
     const std::array<float, kDFlashProposals> mix_m{5.f, 4.f, 3.f, 1.5f, 5.f, 5.f, 5.f};
     assert(DFlashAdaptiveProposalCount(toks.data(), mix_m.data(), kDFlashProposals, 0.f, 2.0f) == 3);
+    assert(DFlashAdaptiveProposalCount(toks.data(), mix_m.data(), kDFlashProposals, 0.f, 1.0f) == 7);
+    assert(DFlashAdaptiveProposalCount(toks.data(), mix_m.data(), kDFlashProposals, 0.f, 4.5f) == 1);
     const std::array<float, kDFlashProposals> nan_m{5.f, 4.f, std::nanf(""), 5.f, 5.f, 5.f, 5.f};
     assert(DFlashAdaptiveProposalCount(toks.data(), nan_m.data(), kDFlashProposals, 0.f, 2.0f) == 2);
     assert(DFlashAdaptiveProposalCount(toks.data(), nan_m.data(), kDFlashProposals, 0.01f, 0.f) == 2);
