@@ -12,6 +12,7 @@ namespace crucible::glm5next {
 inline constexpr int kMlaMaxLoraRank = 512;
 inline constexpr int kMlaMaxHeadDim = 256;
 inline constexpr int kDsaMaxKpool = 16;
+inline constexpr int kDsaMaxSelectedBlocks = 512;  // 512 * kpool=4 => index_topk up to 2048
 
 __device__ __forceinline__ double MlaWarpReduceSumD(double v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -133,10 +134,11 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
     const float* __restrict__ q_hxd, const float* __restrict__ c_kv_f32,
     const uint8_t* __restrict__ c_kv_fp8, const float* __restrict__ c_kv_scales,
     const float* __restrict__ w_uk_hxDxR, const float* __restrict__ w_uv_hxVxR,
-    const int* __restrict__ selected_indices, int n_sel,
+    const int* __restrict__ selected_indices, int n_sel_scalar,
     int n_heads, int qk_dim, int v_dim, int kv_lora_rank,
-    float* __restrict__ out_hxv) {
+    float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr) {
   const int h = static_cast<int>(blockIdx.x);
+  const int n_sel = d_n_sel ? *d_n_sel : n_sel_scalar;
   if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || v_dim <= 0 || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) {
     return;
   }
@@ -526,6 +528,117 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
   }
   if (tid == 0) {
     out_scores_b[b] = static_cast<float>(total_s);
+  }
+}
+
+// Device-side causal DSA top-K block selection (eliminates 11 D2H+H2D syncs/token; bit-exact with DsaIndexerSelectTopK).
+// Writes sorted token indices into out_sel_indices[0..*out_n_sel-1].
+// Grid: 1 block, Block: 256 threads (SCRATCH=0).
+__global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectKernel(
+    const float* __restrict__ block_scores_b, int seq_len, int kpool, int index_topk,
+    int always_select_tail, uint8_t* __restrict__ block_used_b,
+    int* __restrict__ out_sel_indices, int* __restrict__ out_n_sel) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) {
+    if (tid == 0 && out_n_sel) *out_n_sel = 0;
+    return;
+  }
+  if (seq_len <= index_topk) {
+    for (int i = tid; i < seq_len; i += 256) out_sel_indices[i] = i;
+    if (tid == 0 && out_n_sel) *out_n_sel = seq_len;
+    return;
+  }
+
+  const int n_blocks = (seq_len + kpool - 1) / kpool;
+  int k_blocks = (index_topk + kpool - 1) / kpool;
+  if (k_blocks > n_blocks) k_blocks = n_blocks;
+  if (k_blocks > kDsaMaxSelectedBlocks) k_blocks = kDsaMaxSelectedBlocks;
+
+  for (int b = tid; b < n_blocks; b += 256) block_used_b[b] = 0u;
+  __syncthreads();
+
+  __shared__ int s_chosen[kDsaMaxSelectedBlocks];
+  __shared__ int s_sorted[kDsaMaxSelectedBlocks];
+  __shared__ float s_wmax[8];
+  __shared__ int s_widx[8];
+
+  int chosen = 0;
+  if (always_select_tail) {
+    const int tail = n_blocks - 1;
+    if (tid == 0) {
+      s_chosen[0] = tail;
+      block_used_b[tail] = 1u;
+    }
+    chosen = 1;
+    __syncthreads();
+  }
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  for (int step = chosen; step < k_blocks; ++step) {
+    float best_s = -3.402823466e+38f;
+    int best_b = -1;
+    for (int b = tid; b < n_blocks; b += 256) {
+      if (block_used_b[b] != 0u) continue;
+      const float sc = block_scores_b[b];
+      if (best_b < 0 || sc > best_s || (sc == best_s && b < best_b)) {
+        best_s = sc;
+        best_b = b;
+      }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float os = __shfl_xor(best_s, off, 32);
+      const int ob = __shfl_xor(best_b, off, 32);
+      if (ob >= 0 && (best_b < 0 || os > best_s || (os == best_s && ob < best_b))) {
+        best_s = os;
+        best_b = ob;
+      }
+    }
+    if (lane == 0) {
+      s_wmax[warp] = best_s;
+      s_widx[warp] = best_b;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float gs = -3.402823466e+38f;
+      int gb = -1;
+      for (int w = 0; w < 8; ++w) {
+        const int wb = s_widx[w];
+        const float ws_v = s_wmax[w];
+        if (wb >= 0 && (gb < 0 || ws_v > gs || (ws_v == gs && wb < gb))) {
+          gs = ws_v;
+          gb = wb;
+        }
+      }
+      s_chosen[step] = gb;
+      if (gb >= 0) block_used_b[gb] = 1u;
+    }
+    __syncthreads();
+  }
+
+  for (int i = tid; i < k_blocks; i += 256) {
+    const int bi = s_chosen[i];
+    int rank = 0;
+    for (int j = 0; j < k_blocks; ++j) {
+      const int bj = s_chosen[j];
+      if (bj < bi || (bj == bi && j < i)) ++rank;
+    }
+    s_sorted[rank] = bi;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int n_out = 0;
+    for (int i = 0; i < k_blocks && n_out < index_topk; ++i) {
+      const int b = s_sorted[i];
+      if (b < 0) continue;
+      const int t0 = b * kpool;
+      const int t1 = (t0 + kpool <= seq_len) ? (t0 + kpool) : seq_len;
+      for (int idx = t0; idx < t1 && n_out < index_topk; ++idx) {
+        out_sel_indices[n_out++] = idx;
+      }
+    }
+    if (out_n_sel) *out_n_sel = n_out;
   }
 }
 

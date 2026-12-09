@@ -37,6 +37,11 @@ std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const s
                                         Glm5NextDeviceState& st, Glm5NextDeviceWorkspace& ws, bool last_row_only,
                                         bool warm_mtp, hipStream_t stream);
 
+std::vector<float> RunGlm5NextBatchedDecodeTu(const Glm5NextDeviceWeights& dw,
+                                              const std::vector<Glm5NextDeviceState*>& states,
+                                              const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
+                                              bool warm_mtp, hipStream_t stream);
+
 std::vector<float> RunGlm5NextVisionTu(const Glm5NextDeviceWeights& dw, const float* h_pixels_cthw, int grid_h,
                                        int grid_w, Glm5NextDeviceWorkspace& ws, hipStream_t stream);
 
@@ -215,10 +220,36 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     ValidateStepIds(ids);
     Events out;
     const int vocab = dw_.cfg.geom.vocab_size;
-    std::vector<float> step_logits;
-    step_logits.reserve(ids.size() * size_t(vocab));
     bool mutated = false;
     try {
+      if (ids.size() >= 2 && int(ids.size()) <= ws_.max_logit_rows && int(ids.size()) <= ws_.max_r) {
+        // Batched multi-slot decode: share all 101.3 GiB weight reads across active streams in one GPU pass!
+        std::vector<crucible::glm5next::Glm5NextDeviceState*> states;
+        std::vector<int> toks;
+        states.reserve(ids.size());
+        toks.reserve(ids.size());
+        for (uint64_t id : ids) {
+          Glm5NextGpuRequest& r = requests_.at(id);
+          states.push_back(&r.state);
+          toks.push_back(r.last_token);
+        }
+        const double t0 = glm5next::SteadyNowSeconds();
+        mutated = true;
+        const std::vector<float> batch_logits =
+            crucible::glm5next::RunGlm5NextBatchedDecodeTu(dw_, states, toks, ws_, /*warm_mtp=*/mtp_enabled_, nullptr);
+        const double dt = std::max(0.0, glm5next::SteadyNowSeconds() - t0);
+        for (size_t i = 0; i < ids.size(); ++i) {
+          Glm5NextGpuRequest& r = requests_.at(ids[i]);
+          r.decode_seconds += dt;
+          Events evs = EmitSampled(r, batch_logits.data() + i * size_t(vocab), vocab);
+          out.insert(out.end(), evs.begin(), evs.end());
+        }
+        *last_logits_ = batch_logits;
+        return out;
+      }
+
+      std::vector<float> step_logits;
+      step_logits.reserve(ids.size() * size_t(vocab));
       for (uint64_t id : ids) {
         Glm5NextGpuRequest& r = requests_.at(id);
         const double t0 = glm5next::SteadyNowSeconds();
@@ -231,12 +262,12 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         Events evs = EmitSampled(r, logits.data(), vocab);
         out.insert(out.end(), evs.begin(), evs.end());
       }
+      *last_logits_ = std::move(step_logits);
+      return out;
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
     }
-    *last_logits_ = std::move(step_logits);
-    return out;
   }
 
   Events VerifyStep(const std::vector<uint64_t>& ids) override {

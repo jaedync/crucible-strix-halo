@@ -134,6 +134,14 @@ void LaunchGlm5NextDsaScoreBlocks(const float* q_idx, const float* weights_proj,
                      q_idx, weights_proj, k_pool, n_blocks, n_heads, dim, out_scores);
 }
 
+void LaunchGlm5NextDsaTopKSelect(const float* block_scores, int seq_len, int kpool, int index_topk,
+                                 bool always_select_tail, uint8_t* block_used, int* out_sel_indices, int* out_n_sel,
+                                 hipStream_t stream) {
+  if (seq_len <= 0) return;
+  hipLaunchKernelGGL(Glm5NextDsaTopKSelectKernel, dim3(1), dim3(256), 0, stream, block_scores, seq_len, kpool,
+                     index_topk, always_select_tail ? 1 : 0, block_used, out_sel_indices, out_n_sel);
+}
+
 void LaunchGlm5NextRmsNorm(const float* x, const float* w, int T, int dim, float eps, float* out, hipStream_t stream) {
   if (T <= 0) return;
   hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
@@ -235,6 +243,13 @@ std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const s
   return Glm5NextForwardTokensGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp, stream);
 }
 
+std::vector<float> RunGlm5NextBatchedDecodeTu(const Glm5NextDeviceWeights& dw,
+                                              const std::vector<Glm5NextDeviceState*>& states,
+                                              const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
+                                              bool warm_mtp, hipStream_t stream) {
+  return Glm5NextForwardBatchedDecodeGpu(dw, states, tokens, ws, warm_mtp, stream);
+}
+
 std::vector<float> RunGlm5NextVisionTu(const Glm5NextDeviceWeights& dw, const float* h_pixels_cthw, int grid_h,
                                        int grid_w, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
   return Glm5NextEncodeVisionGpu(dw, h_pixels_cthw, grid_h, grid_w, ws, stream);
@@ -269,6 +284,7 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&LaunchGlm5NextDsaInterleavedRope),
       reinterpret_cast<const void*>(&LaunchGlm5NextDsaCompressBlocks),
       reinterpret_cast<const void*>(&LaunchGlm5NextDsaScoreBlocks),
+      reinterpret_cast<const void*>(&LaunchGlm5NextDsaTopKSelect),
       reinterpret_cast<const void*>(&LaunchGlm5NextRmsNorm),
       reinterpret_cast<const void*>(&LaunchGlm5NextLinearBias),
       reinterpret_cast<const void*>(&LaunchGlm5NextClampedSwiGlu),
@@ -282,6 +298,7 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&LaunchGlm5NextLayerNorm),
       reinterpret_cast<const void*>(&LaunchGlm5NextAddInplace),
       reinterpret_cast<const void*>(&RunGlm5NextForwardTu),
+      reinterpret_cast<const void*>(&RunGlm5NextBatchedDecodeTu),
       reinterpret_cast<const void*>(&RunGlm5NextVisionTu),
       reinterpret_cast<const void*>(&RunGlm5NextMtpDraftTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpTu),

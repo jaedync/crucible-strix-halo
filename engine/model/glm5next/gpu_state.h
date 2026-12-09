@@ -39,15 +39,20 @@ struct Glm5NextLinearRef {
 
 struct Glm5NextExl3Scratch {
   size_t max_io = 0;
+  size_t partial_elems = 0;
   int exl3_r = 0;
   __half* xh = nullptr;
   float* partial = nullptr;
   unsigned* done = nullptr;
-  crucible::LinJob* jobs = nullptr;
-  crucible::GemvItem* items = nullptr;
-  crucible::XfItem* in_xf = nullptr;
-  crucible::XfItem* out_xf = nullptr;
 };
+
+struct Glm5NextDeviceExpert {
+  Glm5NextLinearRef gate;
+  Glm5NextLinearRef up;
+  Glm5NextLinearRef down;
+};
+
+inline constexpr int kGlm5NextMoeChunkTokens = 16;
 
 struct Glm5NextKdaSlotState {
   float* conv_state = nullptr;            // [kda_short_conv_kernel - 1, 3 * KdaProjWidth()] FP32
@@ -126,10 +131,11 @@ struct Glm5NextDeviceState {
         mla_tg_off[l] = bump(tail_f32_bytes);
       }
     }
+    const bool share_mtp_idx = g.index_share_for_mtp_iteration && (last_mla_layer >= 0);
     for (size_t m = 0; m < num_mtp; ++m) {
       mtp_fp8_off[m] = bump(kv_fp8_bytes);
       mtp_sc_off[m] = bump(kv_sc_bytes);
-      if (!g.index_share_for_mtp_iteration) {
+      if (!share_mtp_idx) {
         mtp_ip_off[m] = bump(pool_bf16_bytes);
         mtp_tk_off[m] = bump(tail_f32_bytes);
         mtp_tg_off[m] = bump(tail_f32_bytes);
@@ -164,7 +170,7 @@ struct Glm5NextDeviceState {
     for (size_t m = 0; m < num_mtp; ++m) {
       mtp_mla[m].latent_kv_fp8 = base + mtp_fp8_off[m];
       mtp_mla[m].latent_kv_scale = reinterpret_cast<float*>(base + mtp_sc_off[m]);
-      if (!g.index_share_for_mtp_iteration) {
+      if (!share_mtp_idx) {
         mtp_mla[m].idx_kpool_bf16 = reinterpret_cast<uint16_t*>(base + mtp_ip_off[m]);
         mtp_mla[m].idx_tail_k = reinterpret_cast<float*>(base + mtp_tk_off[m]);
         mtp_mla[m].idx_tail_gate = reinterpret_cast<float*>(base + mtp_tg_off[m]);
@@ -350,8 +356,11 @@ struct Glm5NextDeviceWorkspace {
   float* dsa_gate_tmp = nullptr;      // [max_r, index_head_dim]
   float* dsa_tail_override = nullptr; // [index_head_dim]
   float* dsa_block_scores = nullptr;  // [max_blocks]
+  uint8_t* dsa_block_used = nullptr;  // [max_blocks] device top-K selection bitset
   int* dsa_sel_indices = nullptr;     // [max(max_ctx, index_n_heads)]
+  int* dsa_n_sel = nullptr;           // [1] device top-K output count
   int* d_positions = nullptr;         // [max_r]
+  int* d_qpos = nullptr;              // [max_r * index_n_heads] device RoPE query positions
 
   // MLP / MoE / MTP / Logits scratch.
   float* router_logits = nullptr;     // [max_r, n_routed_experts]
@@ -360,7 +369,14 @@ struct Glm5NextDeviceWorkspace {
   float* mlp_g = nullptr;             // [max_r, max_inter]
   float* mlp_u = nullptr;             // [max_r, max_inter]
   float* mlp_mid = nullptr;           // [max_r, max_inter]
-  float* moe_routed_out = nullptr;    // [max_r, top_k, H]
+  // Fused device-routed MoE scratch (chunked to kGlm5NextMoeChunkTokens => <= 6.5 MiB total).
+  int moe_chunk_tokens = 1;
+  __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
+  __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
+  float* moe_part_g = nullptr;        // [moe_chunk * top_k, moe_inter]
+  float* moe_part_u = nullptr;        // [moe_chunk * top_k, moe_inter]
+  __half* moe_xh_d = nullptr;         // [moe_chunk * top_k, moe_inter]
+  float* moe_part_d = nullptr;        // [moe_chunk * top_k, H]
   float* moe_shared_out = nullptr;    // [max_r, H]
   float* mtp_cat = nullptr;           // [max_r, 2 * H]
   float* collapse_w = nullptr;        // [hc_mult] = 1 / hc_mult
@@ -383,17 +399,25 @@ struct Glm5NextDeviceWorkspace {
     const size_t max_inter = static_cast<size_t>(
         std::max({g.intermediate_size, g.moe_intermediate_size, std::max(1, g.n_shared_experts) * g.moe_intermediate_size}));
     const size_t max_blocks = static_cast<size_t>((max_ctx + g.index_kpool - 1) / g.index_kpool);
-    size_t max_io = std::max({H, 3u * kw, static_cast<size_t>(g.MlaQWidth()), static_cast<size_t>(g.MlaVWidth()),
-                              static_cast<size_t>(g.IndexerQWidth()), max_inter, static_cast<size_t>(g.vocab_size),
-                              2u * H});
+    size_t max_non_vocab_io = std::max({H, 3u * kw, static_cast<size_t>(g.MlaQWidth()),
+                                        static_cast<size_t>(g.MlaVWidth()), static_cast<size_t>(g.IndexerQWidth()),
+                                        max_inter, 2u * H});
     if (cfg.has_vision) {
       const auto& v = cfg.vision;
-      max_io = std::max({max_io, static_cast<size_t>(v.hidden_size), static_cast<size_t>(3 * v.hidden_size),
-                         static_cast<size_t>(v.MergedWidth()), static_cast<size_t>(v.intermediate_size),
-                         static_cast<size_t>(v.out_hidden_size), static_cast<size_t>(v.projection_intermediate_size)});
+      max_non_vocab_io = std::max({max_non_vocab_io, static_cast<size_t>(v.hidden_size),
+                                   static_cast<size_t>(3 * v.hidden_size), static_cast<size_t>(v.MergedWidth()),
+                                   static_cast<size_t>(v.intermediate_size), static_cast<size_t>(v.out_hidden_size),
+                                   static_cast<size_t>(v.projection_intermediate_size)});
     }
+    const size_t max_io = std::max(max_non_vocab_io, static_cast<size_t>(g.vocab_size));
     const size_t io_blocks = Align256(max_io) / 128 + 2;
-    const int exl3_r = std::min(max_r, 4);
+    const int exl3_r = std::min(max_r, 64);
+    const size_t exl3_partial_elems = std::max(
+        CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
+        CheckedMulBytes(static_cast<size_t>(max_logit_rows), static_cast<size_t>(g.vocab_size)));
+    moe_chunk_tokens = std::min(max_r, kGlm5NextMoeChunkTokens);
+    const size_t moe_tk = static_cast<size_t>(moe_chunk_tokens) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
+    const size_t moe_i = static_cast<size_t>(std::max(1, g.moe_intermediate_size));
 
     size_t off = 0;
     auto bump = [&](size_t bytes) -> size_t {
@@ -434,8 +458,11 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_dg = bump(R * static_cast<size_t>(g.index_head_dim) * sizeof(float));
     const size_t o_dto = bump(static_cast<size_t>(g.index_head_dim) * sizeof(float));
     const size_t o_dbs = bump(max_blocks * sizeof(float));
+    const size_t o_dbu = bump(max_blocks * sizeof(uint8_t));
     const size_t o_dsel = bump(static_cast<size_t>(std::max(max_ctx, g.index_n_heads)) * sizeof(int));
+    const size_t o_dns = bump(sizeof(int));
     const size_t o_pos = bump(R * sizeof(int));
+    const size_t o_qpos = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(int));
 
     const size_t o_rlog = bump(R * static_cast<size_t>(std::max(1, g.n_routed_experts)) * sizeof(float));
     const size_t o_tkid = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * sizeof(int));
@@ -443,19 +470,20 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mg = bump(R * max_inter * sizeof(float));
     const size_t o_mu = bump(R * max_inter * sizeof(float));
     const size_t o_mmid = bump(R * max_inter * sizeof(float));
-    const size_t o_mrout = bump(R * static_cast<size_t>(std::max(1, g.num_experts_per_tok)) * H * sizeof(float));
+    const size_t o_mxhg = bump(moe_tk * H * sizeof(__half));
+    const size_t o_mxhu = bump(moe_tk * H * sizeof(__half));
+    const size_t o_mpartg = bump(moe_tk * moe_i * sizeof(float));
+    const size_t o_mpartu = bump(moe_tk * moe_i * sizeof(float));
+    const size_t o_mxhd = bump(moe_tk * moe_i * sizeof(__half));
+    const size_t o_mpartd = bump(moe_tk * H * sizeof(float));
     const size_t o_msh = bump(R * H * sizeof(float));
     const size_t o_mcat = bump(R * 2 * H * sizeof(float));
     const size_t o_cw = bump(M * sizeof(float));
     const size_t o_log = bump(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(g.vocab_size) * sizeof(float));
 
-    const size_t o_exh = bump(static_cast<size_t>(exl3_r) * max_io * sizeof(__half));
-    const size_t o_epart = bump(static_cast<size_t>(exl3_r) * max_io * sizeof(float));
+    const size_t o_exh = bump(static_cast<size_t>(exl3_r) * max_non_vocab_io * sizeof(__half));
+    const size_t o_epart = bump(exl3_partial_elems * sizeof(float));
     const size_t o_edone = bump(io_blocks * sizeof(unsigned));
-    const size_t o_ejob = bump(sizeof(crucible::LinJob));
-    const size_t o_eitem = bump(io_blocks * sizeof(crucible::GemvItem));
-    const size_t o_ein = bump(static_cast<size_t>(exl3_r) * io_blocks * sizeof(crucible::XfItem));
-    const size_t o_eout = bump(static_cast<size_t>(exl3_r) * io_blocks * sizeof(crucible::XfItem));
 
     total_bytes = off;
     try {
@@ -501,8 +529,11 @@ struct Glm5NextDeviceWorkspace {
     dsa_gate_tmp = reinterpret_cast<float*>(base + o_dg);
     dsa_tail_override = reinterpret_cast<float*>(base + o_dto);
     dsa_block_scores = reinterpret_cast<float*>(base + o_dbs);
+    dsa_block_used = base + o_dbu;
     dsa_sel_indices = reinterpret_cast<int*>(base + o_dsel);
+    dsa_n_sel = reinterpret_cast<int*>(base + o_dns);
     d_positions = reinterpret_cast<int*>(base + o_pos);
+    d_qpos = reinterpret_cast<int*>(base + o_qpos);
 
     router_logits = reinterpret_cast<float*>(base + o_rlog);
     topk_ids = reinterpret_cast<int*>(base + o_tkid);
@@ -510,20 +541,22 @@ struct Glm5NextDeviceWorkspace {
     mlp_g = reinterpret_cast<float*>(base + o_mg);
     mlp_u = reinterpret_cast<float*>(base + o_mu);
     mlp_mid = reinterpret_cast<float*>(base + o_mmid);
-    moe_routed_out = reinterpret_cast<float*>(base + o_mrout);
+    moe_xh_g = reinterpret_cast<__half*>(base + o_mxhg);
+    moe_xh_u = reinterpret_cast<__half*>(base + o_mxhu);
+    moe_part_g = reinterpret_cast<float*>(base + o_mpartg);
+    moe_part_u = reinterpret_cast<float*>(base + o_mpartu);
+    moe_xh_d = reinterpret_cast<__half*>(base + o_mxhd);
+    moe_part_d = reinterpret_cast<float*>(base + o_mpartd);
     moe_shared_out = reinterpret_cast<float*>(base + o_msh);
     mtp_cat = reinterpret_cast<float*>(base + o_mcat);
     logits = reinterpret_cast<float*>(base + o_log);
 
     exl3.max_io = max_io;
+    exl3.partial_elems = exl3_partial_elems;
     exl3.exl3_r = exl3_r;
     exl3.xh = reinterpret_cast<__half*>(base + o_exh);
     exl3.partial = reinterpret_cast<float*>(base + o_epart);
     exl3.done = reinterpret_cast<unsigned*>(base + o_edone);
-    exl3.jobs = reinterpret_cast<crucible::LinJob*>(base + o_ejob);
-    exl3.items = reinterpret_cast<crucible::GemvItem*>(base + o_eitem);
-    exl3.in_xf = reinterpret_cast<crucible::XfItem*>(base + o_ein);
-    exl3.out_xf = reinterpret_cast<crucible::XfItem*>(base + o_eout);
   }
 
   ~Glm5NextDeviceWorkspace() { Release(); }

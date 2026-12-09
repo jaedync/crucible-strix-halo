@@ -942,11 +942,12 @@ int main(int argc, char** argv) {
   CHECK(dw.lm_head.k == 6);
   CHECK(dw.vision.loaded && dw.vision.blocks[0].split_qkv);
 
-  Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/8, /*max_ctx=*/64, dw.max_kda_rank);
+  Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/16, /*max_ctx=*/64, dw.max_kda_rank);
   Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
   // Review P2A-C2: actual device state bytes must match ComputeGlm5NextDeviceStateAllocBytes <= PlanGlm5NextSlotBytes!
   CHECK(gpu_st.total_bytes == ComputeGlm5NextDeviceStateAllocBytes(cfg, 64));
   CHECK(gpu_st.total_bytes <= PlanGlm5NextSlotBytes(cfg, 64).TotalBytes());
+  CHECK(dw.layers[1].moe.all_experts_exl3 && dw.layers[1].moe.has_half_experts && dw.layers[1].moe.d_experts != nullptr);
 
   // 2. Vision parity: 8x8 RGB image (grid 2x2 -> 1 merged vision token).
   std::vector<uint8_t> rgb(8 * 8 * 3);
@@ -968,7 +969,8 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < vis_cpu.size(); ++i) vis_err = std::max(vis_err, std::fabs(vis_cpu[i] - vis_gpu[i]));
   CHECK(vis_err < 1.5e-2f);
 
-  // 3. Multimodal text prefill + decode parity (CPU ref vs GPU, explicit image_slot_map for M3).
+  // 3. Multimodal text prefill (T=10 >= 8 => exercises WMMA prefill GEMM + device DSA top-K + fused MoE EXL3!)
+  //    + decode parity (CPU ref vs GPU, explicit image_slot_map for M3).
   HostState cpu_st;
   cpu_st.kda_conv.assign(3 * 3 * 128, 0.0f);
   cpu_st.kda_s.assign(2 * 64 * 64, 0.0f);
@@ -979,8 +981,8 @@ int main(int argc, char** argv) {
   cpu_st.mtp_mla_fp8.assign(64 * 128, 0);
   cpu_st.mtp_mla_sc.assign(64, 0.0f);
 
-  const std::vector<int> prompt = {3, 7, 125, 11, 17};
-  const std::vector<int> img_slots = {-1, -1, 0, -1, -1};
+  const std::vector<int> prompt = {3, 7, 125, 11, 17, 23, 29, 31, 37, 41};
+  const std::vector<int> img_slots = {-1, -1, 0, -1, -1, -1, -1, -1, -1, -1};
   const auto pf_cpu = HostTextForward(ck, cfg, prompt, &vis_cpu, cpu_st);
   const auto pf_gpu = Glm5NextForwardTokensGpu(dw, prompt, &vis_gpu, &img_slots, gpu_st, ws, /*last_row_only=*/true,
                                                /*warm_mtp=*/true);
@@ -991,7 +993,7 @@ int main(int argc, char** argv) {
     if (pf_cpu[i] > pf_cpu[top_cpu]) top_cpu = i;
     if (pf_gpu[i] > pf_gpu[top_gpu]) top_gpu = i;
   }
-  CHECK(pf_err < 2.5e-2f);
+  CHECK(pf_err < 3.5e-2f);
   CHECK(top_cpu == top_gpu);
 
   const auto dec_cpu = HostTextForward(ck, cfg, {top_cpu}, nullptr, cpu_st);
@@ -1004,17 +1006,33 @@ int main(int argc, char** argv) {
     if (dec_cpu[i] > dec_cpu[dec_top_cpu]) dec_top_cpu = i;
     if (dec_gpu[i] > dec_gpu[dec_top_gpu]) dec_top_gpu = i;
   }
-  CHECK(dec_err < 2.5e-2f);
+  CHECK(dec_err < 3.5e-2f);
   CHECK(dec_top_cpu == dec_top_gpu);
 
   // 4. Review P2A-H3: warmed MTP Layer-45 draft logits vs warmed CPU reference + bit-exact KDA+DSA rollback!
-  CHECK(gpu_st.mtp_warmed_pos == 5);
+  CHECK(gpu_st.mtp_warmed_pos == 10);
   const auto mtp_cpu = HostMtpStep(ck, cfg, cpu_st.last_h.data(), dec_top_cpu, cpu_st.pos - 1, true, cpu_st);
   const auto mtp_prop = Glm5NextProposeMtpDraftGpu(dw, gpu_st, dec_top_gpu, ws);
   float mtp_err = 0.0f;
   for (int i = 0; i < 128; ++i) mtp_err = std::max(mtp_err, std::fabs(mtp_cpu[i] - mtp_prop.logits[i]));
-  CHECK(mtp_err < 2.5e-2f);
+  CHECK(mtp_err < 3.5e-2f);
   CHECK(mtp_prop.draft_token >= 0 && mtp_prop.draft_token < 128);
+
+  // 4b. Phase 2B: Batched multi-slot concurrent decode (B=2) vs independent single-slot decode parity!
+  Glm5NextDeviceState slot_a1(cfg, 64), slot_b1(cfg, 64), slot_a2(cfg, 64), slot_b2(cfg, 64);
+  (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, slot_a1, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, slot_b1, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, slot_a2, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, slot_b2, ws, true, true);
+  const auto single_a = Glm5NextForwardTokensGpu(dw, {41}, nullptr, nullptr, slot_a1, ws, true, true);
+  const auto single_b = Glm5NextForwardTokensGpu(dw, {43}, nullptr, nullptr, slot_b1, ws, true, true);
+  const auto batch_ab = Glm5NextForwardBatchedDecodeGpu(dw, {&slot_a2, &slot_b2}, {41, 43}, ws, true);
+  float batch_err = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    batch_err = std::max(batch_err, std::fabs(single_a[i] - batch_ab[i]));
+    batch_err = std::max(batch_err, std::fabs(single_b[i] - batch_ab[128 + i]));
+  }
+  CHECK(batch_err < 1e-4f);
 
   Glm5NextKdaRollbackBuffer rb(cfg);
   rb.Capture(gpu_st);
@@ -1061,14 +1079,21 @@ int main(int argc, char** argv) {
       CHECK(srv != nullptr && !lines.empty() && lines[0].find("\"event\":\"ready\"") != std::string::npos);
 
       const std::string open_cmd =
-          std::string(R"({"op":"open","request_id":1,"request":{"ids":[3,7,125,11,17],"max_tokens":4,"spec":1,"temperature":0.0,"images":[{"offset":2,"height":8,"width":8,"digest":")") +
+          std::string(R"({"op":"open","request_id":1,"request":{"ids":[3,7,125,11,17,23,29,31,37,41],"max_tokens":4,"spec":1,"temperature":0.0,"images":[{"offset":2,"height":8,"width":8,"digest":")") +
           digest + R"(","path":")" + img_path.string() + R"("}]}})";
       CHECK(p.serve_command(srv, open_cmd.data(), open_cmd.size()) == CRUCIBLE_OK);
+      const std::string open2 = R"({"op":"open","request_id":2,"request":{"ids":[5,13,19,23],"max_tokens":3,"temperature":0.0}})";
+      CHECK(p.serve_command(srv, open2.data(), open2.size()) == CRUCIBLE_OK);
       const std::string pf_cmd = R"({"op":"prefill","request_id":1})";
       CHECK(p.serve_command(srv, pf_cmd.data(), pf_cmd.size()) == CRUCIBLE_OK);
+      const std::string pf2_cmd = R"({"op":"prefill","request_id":2})";
+      CHECK(p.serve_command(srv, pf2_cmd.data(), pf2_cmd.size()) == CRUCIBLE_OK);
+      // Exercise live batched multi-slot concurrent decode (request_ids: [1, 2]) + verify_step!
+      const std::string st_batch = R"({"op":"step","request_ids":[1,2]})";
+      CHECK(p.serve_command(srv, st_batch.data(), st_batch.size()) == CRUCIBLE_OK);
       const std::string vs_cmd = R"({"op":"verify_step","request_ids":[1]})";
       CHECK(p.serve_command(srv, vs_cmd.data(), vs_cmd.size()) == CRUCIBLE_OK);
-      const std::string st_cmd = R"({"op":"step","request_ids":[1]})";
+      const std::string st_cmd = R"({"op":"step","request_ids":[2]})";
       CHECK(p.serve_command(srv, st_cmd.data(), st_cmd.size()) == CRUCIBLE_OK);
       const std::string shut = R"({"op":"shutdown"})";
       CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);

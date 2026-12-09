@@ -347,6 +347,27 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
                      d_qidx.ptr, d_wp.ptr, d_pool.ptr, n_blocks, idx_h, idx_d, d_scores.ptr);
   HIP_CHECK(hipDeviceSynchronize());
   CheckParity("DSA Lightning Indexer block scores", MaxAbsDiff(cpu_scores, d_scores.ToHost()), 1e-5f);
+
+  // 4. Phase 2B: Device-side DSA top-K block selection bit-exact parity (both always_select_tail=true and false).
+  for (bool tail_on : {true, false}) {
+    const int topk = 8;
+    const auto cpu_sel =
+        DsaIndexerSelectTopK(q_idx.data(), w_proj.data(), cpu_pool.data(), idx_h, idx_d, L - 1, kpool, topk, tail_on);
+    DevBuf<uint8_t> d_used(static_cast<size_t>(n_blocks));
+    DevBuf<int> d_sel_out(static_cast<size_t>(L));
+    DevBuf<int> d_nsel(1);
+    hipLaunchKernelGGL(Glm5NextDsaTopKSelectKernel, dim3(1), dim3(256), 0, nullptr, d_scores.ptr, L, kpool, topk,
+                       tail_on ? 1 : 0, d_used.ptr, d_sel_out.ptr, d_nsel.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const int gpu_n = d_nsel.ToHost()[0];
+    const auto gpu_sel = d_sel_out.ToHost();
+    int mismatches = (gpu_n == int(cpu_sel.size())) ? 0 : 1000;
+    for (size_t i = 0; i < cpu_sel.size() && int(i) < gpu_n; ++i) {
+      if (gpu_sel[i] != cpu_sel[i]) ++mismatches;
+    }
+    CheckParity(tail_on ? "DSA Device TopK (always_select_tail=true)" : "DSA Device TopK (always_select_tail=false)",
+                float(mismatches), 0.0f);
+  }
 }
 
 void TestMoeAndMtpParity(std::mt19937& rng) {

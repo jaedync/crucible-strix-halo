@@ -137,18 +137,16 @@ struct Glm5NextDeviceMlaWeights {
   const float* idx_compress_gate = nullptr; // [index_head_dim, H]
 };
 
-struct Glm5NextDeviceExpert {
-  Glm5NextLinearRef gate;
-  Glm5NextLinearRef up;
-  Glm5NextLinearRef down;
-};
-
 struct Glm5NextDeviceMoeWeights {
   const float* router_w = nullptr;         // [n_routed_experts, H]
   const float* correction_bias = nullptr;  // [n_routed_experts]
   bool has_shared = false;
+  bool all_experts_exl3 = false;
+  bool has_half_experts = false;
+  bool has_int_experts = false;
   Glm5NextDeviceExpert shared;
   std::vector<Glm5NextDeviceExpert> experts;
+  const Glm5NextDeviceExpert* d_experts = nullptr;  // device-resident table [n_routed_experts] for zero-sync routing
 };
 
 struct Glm5NextDeviceLayerWeights {
@@ -279,7 +277,11 @@ inline const uint16_t* UploadTensorBf16(st::Checkpoint& ck, Glm5NextDeviceArena&
   for (size_t i = 0; i < elems; ++i) {
     uint32_t u = 0;
     std::memcpy(&u, &f32[i], 4);
-    bf16[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+      bf16[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+    } else {
+      bf16[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
   }
   return arena.UploadVector(bf16);
 }
@@ -407,6 +409,8 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     const std::string mp = lp + "mlp.";
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, mp + "gate.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, mp + "gate.e_score_correction_bias"));
+    a2_bytes = CheckedAddBytes(
+        a2_bytes, Align256(CheckedMulBytes(static_cast<size_t>(g.n_routed_experts), sizeof(Glm5NextDeviceExpert))));
     size_t mb = 0;
     if (g.n_shared_experts > 0) {
       const int sw = g.n_shared_experts * g.moe_intermediate_size;
@@ -556,15 +560,23 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
       out.shared.down = detail::UploadLinear(ck, ma, mp + "shared_experts.down_proj", sw, g.hidden_size, exl3, false, false);
     }
     out.experts.resize(static_cast<size_t>(g.n_routed_experts));
+    out.all_experts_exl3 = (g.n_routed_experts > 0);
+    out.has_half_experts = false;
+    out.has_int_experts = false;
     for (int e = 0; e < g.n_routed_experts; ++e) {
       const std::string ep = mp + "experts." + std::to_string(e) + ".";
-      out.experts[static_cast<size_t>(e)].gate =
-          detail::UploadLinear(ck, ma, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false);
-      out.experts[static_cast<size_t>(e)].up =
-          detail::UploadLinear(ck, ma, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false);
-      out.experts[static_cast<size_t>(e)].down =
-          detail::UploadLinear(ck, ma, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, true, false);
+      auto& ex = out.experts[static_cast<size_t>(e)];
+      ex.gate = detail::UploadLinear(ck, ma, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false);
+      ex.up = detail::UploadLinear(ck, ma, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false);
+      ex.down = detail::UploadLinear(ck, ma, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, true, false);
+      const bool all_q = ex.gate.IsExl3() && ex.up.IsExl3() && ex.down.IsExl3();
+      out.all_experts_exl3 = out.all_experts_exl3 && all_q;
+      for (int k : {ex.gate.k, ex.up.k, ex.down.k}) {
+        if (crucible::HalfDecodeK(k)) out.has_half_experts = true;
+        else if (k >= 2 && k <= 8) out.has_int_experts = true;
+      }
     }
+    out.d_experts = dw.arena2_small_embed.UploadVector(out.experts);
   };
 
   dw.layers.resize(static_cast<size_t>(g.num_hidden_layers));

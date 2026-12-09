@@ -171,11 +171,13 @@ inline size_t ComputeGlm5NextDeviceStateAllocBytes(const Glm5NextConfig& cfg, in
   size_t off = 0;
   auto bump = [&](size_t b) { off = CheckedAddBytes(off, Align256(b)); };
 
+  bool has_mla_layer = false;
   for (size_t l = 0; l < size_t(g.num_hidden_layers); ++l) {
     if (cfg.layer_types[l] == LayerKind::kLinearKda) {
       bump(conv_bytes);
       bump(kda_s_bytes);
     } else {
+      has_mla_layer = true;
       bump(kv_fp8_bytes);
       bump(kv_sc_bytes);
       bump(pool_bf16_bytes);
@@ -183,10 +185,11 @@ inline size_t ComputeGlm5NextDeviceStateAllocBytes(const Glm5NextConfig& cfg, in
       bump(tail_f32_bytes);
     }
   }
+  const bool share_mtp_idx = g.index_share_for_mtp_iteration && has_mla_layer;
   for (int m = 0; m < g.num_nextn_predict_layers; ++m) {
     bump(kv_fp8_bytes);
     bump(kv_sc_bytes);
-    if (!g.index_share_for_mtp_iteration) {
+    if (!share_mtp_idx) {
       bump(pool_bf16_bytes);
       bump(tail_f32_bytes);
       bump(tail_f32_bytes);
