@@ -57,7 +57,7 @@ void RunGlm5NextWarmAcceptedMtpTu(const Glm5NextDeviceWeights& dw, Glm5NextDevic
 
 void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                        const int* accepted_toks, int count, int mtp_pos0,
-                                       Glm5NextDeviceWorkspace& ws, hipStream_t stream);
+                                       Glm5NextDeviceWorkspace& ws, hipStream_t stream, int anchor_tok);
 
 const void* Glm5NextKernelTableAnchor() noexcept;
 
@@ -381,8 +381,15 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       if (!done) {
         if (n_accepted == k) {
           // ALL k drafts accepted! Trunk state is already at saved_pos + k + 1 with exact ws_.mtp_trunk_h[0..k-1].
-          // Overwrite st.mtp_mla[0] at [saved_pos .. saved_pos + k - 1] with exact trunk hidden states in 1 KV-only batch.
-          crucible::glm5next::RunGlm5NextWarmAcceptedMtpBatchTu(dw_, r.state, emitted.data(), k, saved_pos, ws_, nullptr);
+          // When MTP has its own unshared indexer (!share_mtp_idx), restore pre-draft tail/kpool + rebuild saved_pos-1
+          // first so speculative draft j>=1 tokens never contaminate rolling tail/kpool rows across block boundaries!
+          int anchor_rebuild = -1;
+          if (rollback_->save_mtp_idx) {
+            rollback_->RestoreMtpIdxAndPrevHidden(r.state, ws_.prev_last_hidden, nullptr);
+            anchor_rebuild = r.last_token;
+          }
+          crucible::glm5next::RunGlm5NextWarmAcceptedMtpBatchTu(dw_, r.state, emitted.data(), k, saved_pos, ws_,
+                                                                nullptr, anchor_rebuild);
         } else {
           // Partial rejection at draft n_accepted: restore 2-block kpool/KDA/MTP snapshot and replay exact accepted prefix.
           rollback_->Restore(r.state, nullptr);

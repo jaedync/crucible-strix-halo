@@ -1229,22 +1229,21 @@ __global__ void __launch_bounds__(256) Glm5NextMlaSparseLatentOneKernel(
   if (has1) out_olat_nhxr[row_off + tid + 256] = ol1 * inv_l;
 }
 
-// 16-token register-tiled batched F16 W_uv unabsorb: out[T, nh, Dv] = o_lat[T, nh, R] @ W_uv[nh, Dv, R]^T.
-// Coalesced 1-warp-per-dv uint2 reads (16x less W_uv DRAM traffic during prefill, SCRATCH=0).
-// Grid: (ceil(Dv / 8), ceil(T / 16), nh), Block: 256 threads (8 warps).
+// 8-token register-tiled batched F16 W_uv unabsorb: out[T, nh, Dv] = o_lat[T, nh, R] @ W_uv[nh, Dv, R]^T.
+// Stages o_lat[nt, R] in full FP32 (alignas(16), 16 KiB LDS -> zero FP16 truncation & coalesced float4 loads, SCRATCH=0).
+// Grid: (ceil(Dv / 8), ceil(T / 8), nh), Block: 256 threads (8 warps).
 __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVBatchF16Kernel(
     const float* __restrict__ olat_txnhxr, const __half* __restrict__ w_uv_nhxdvxr,
     int T, int n_heads, int v_dim, int kv_lora_rank, float* __restrict__ out_txnhxdv) {
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int dv = static_cast<int>(blockIdx.x) * 8 + warp;
-  const int t0 = static_cast<int>(blockIdx.y) * 16;
+  const int t0 = static_cast<int>(blockIdx.y) * 8;
   const int h = static_cast<int>(blockIdx.z);
   if (t0 >= T || h >= n_heads || kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) return;
 
-  const int nt = ((t0 + 16) <= T) ? 16 : (T - t0);
-  // Stage o_lat[nt, R] as FP16 in 16 KiB LDS so 2 WGs/CU fit cleanly while reading W_uv ONCE across 16 tokens!
-  __shared__ __half s_o[16 * kMlaMaxLoraRank];
+  const int nt = ((t0 + 8) <= T) ? 8 : (T - t0);
+  alignas(16) __shared__ float s_o[8 * kMlaMaxLoraRank];
   const int tid = static_cast<int>(threadIdx.x);
   for (int i = tid; i < nt * kv_lora_rank; i += 256) {
     const int lt = i / kv_lora_rank;
@@ -1253,7 +1252,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVBatchF16Kernel(
         (static_cast<size_t>(t0 + lt) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
             static_cast<size_t>(kv_lora_rank) +
         static_cast<size_t>(r);
-    s_o[lt * kv_lora_rank + r] = __float2half(olat_txnhxr[src_off]);
+    s_o[lt * kv_lora_rank + r] = olat_txnhxr[src_off];
   }
   __syncthreads();
 
@@ -1261,9 +1260,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVBatchF16Kernel(
   const __half* wrow = w_uv_nhxdvxr +
                        (static_cast<size_t>(h) * static_cast<size_t>(v_dim) + static_cast<size_t>(dv)) *
                            static_cast<size_t>(kv_lora_rank);
-  float acc[16];
+  float acc[8];
 #pragma unroll
-  for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+  for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
 
   if ((kv_lora_rank & 3) == 0) {
     const int n4 = kv_lora_rank >> 2;
@@ -1273,12 +1272,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVBatchF16Kernel(
       const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
       const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
 #pragma unroll
-      for (int i = 0; i < 16; ++i) {
+      for (int i = 0; i < 8; ++i) {
         if (i < nt) {
-          const uint2 ov = reinterpret_cast<const uint2*>(s_o + i * kv_lora_rank)[k];
-          const float2 o01 = __half22float2(*reinterpret_cast<const __half2*>(&ov.x));
-          const float2 o23 = __half22float2(*reinterpret_cast<const __half2*>(&ov.y));
-          acc[i] = fmaf(o01.x, w01.x, fmaf(o01.y, w01.y, fmaf(o23.x, w23.x, fmaf(o23.y, w23.y, acc[i]))));
+          const float4 ov = reinterpret_cast<const float4*>(s_o + i * kv_lora_rank)[k];
+          acc[i] = fmaf(ov.x, w01.x, fmaf(ov.y, w01.y, fmaf(ov.z, w23.x, fmaf(ov.w, w23.y, acc[i]))));
         }
       }
     }
@@ -1286,8 +1283,8 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVBatchF16Kernel(
     for (int r = lane; r < kv_lora_rank; r += 32) {
       const float wv = __half2float(wrow[r]);
 #pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        if (i < nt) acc[i] = fmaf(__half2float(s_o[i * kv_lora_rank + r]), wv, acc[i]);
+      for (int i = 0; i < 8; ++i) {
+        if (i < nt) acc[i] = fmaf(s_o[i * kv_lora_rank + r], wv, acc[i]);
       }
     }
   }

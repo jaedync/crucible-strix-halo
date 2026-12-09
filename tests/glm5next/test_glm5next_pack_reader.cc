@@ -1,5 +1,5 @@
 // Pure-host C++20 unit tests for GLM-5.3-Flash (glm5_next) 151,554-tensor schema and fail-closed EXL3 pack reader.
-#include "engine/model/glm5next/pack_reader.h"
+#include "../../engine/model/glm5next/pack_reader.h"
 
 #include <cmath>
 #include <cstdint>

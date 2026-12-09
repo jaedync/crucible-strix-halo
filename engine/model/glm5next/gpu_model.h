@@ -590,9 +590,9 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
 
   const uint16_t* active_kpool = shared_idx_slot ? shared_idx_slot->idx_kpool_bf16 : slot.idx_kpool_bf16;
 
-  // 3. Batched chunked MLA/DSA prefill (T >= 4, reads F16 W_uk/W_uv 16x fewer times & compresses kpool in 1 launch!).
+  // 3. Batched chunked MLA/DSA prefill (T >= 8, matching WMMA threshold so spec=3 T=4 verify uses exact decode kernel!).
   const bool can_batch_mla =
-      (T >= 4 && (pos0 + T <= g.index_topk || g.index_kpool_always_select_tail || shared_idx_slot != nullptr));
+      (T >= 8 && (pos0 + T <= g.index_topk || g.index_kpool_always_select_tail || shared_idx_slot != nullptr));
   if (can_batch_mla) {
     if (!shared_idx_slot) {
       const int first_blk = pos0 / kpool;
@@ -650,8 +650,8 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         }
       }
 
-      // Step 3c: 16-token-tiled F16 W_uv unabsorb -> out_c [tc, nh, Dv].
-      const dim3 unabs_grid(static_cast<unsigned>((Dv + 7) / 8), static_cast<unsigned>((tc + 15) / 16),
+      // Step 3c: 8-token-tiled FP32-LDS F16 W_uv unabsorb -> out_c [tc, nh, Dv].
+      const dim3 unabs_grid(static_cast<unsigned>((Dv + 7) / 8), static_cast<unsigned>((tc + 7) / 8),
                             static_cast<unsigned>(nh));
       hipLaunchKernelGGL(Glm5NextMlaUnabsorbVBatchF16Kernel, unabs_grid, dim3(256), 0, stream, ws.mla_o_lat,
                          mla.w_uv_f16, tc, nh, Dv, R, out_c);
@@ -1476,16 +1476,22 @@ inline void Glm5NextWarmAcceptedMtpGpu(const Glm5NextDeviceWeights& dw, Glm5Next
 
 // Overwrites st.mtp_mla[0] at [mtp_pos0 .. mtp_pos0 + count - 1] with exact trunk hidden states ws.mtp_trunk_h[0..count-1]
 // paired with accepted tokens (used after multi-step spec=2..3 all-accepted verify to keep Layer-45 KV 100% bit-exact!).
+// When anchor_tok >= 0 && mtp_pos0 > 0 (unshared MTP indexer rebuild), first rebuilds mtp_pos0 - 1 from ws.prev_last_hidden.
 inline void Glm5NextWarmAcceptedMtpBatchGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                             const int* accepted_toks, int count, int mtp_pos0,
-                                            Glm5NextDeviceWorkspace& ws, hipStream_t stream = nullptr) {
+                                            Glm5NextDeviceWorkspace& ws, hipStream_t stream = nullptr,
+                                            int anchor_tok = -1) {
   if (dw.mtp_layers.empty() || st.mtp_mla.empty() || !accepted_toks || count <= 0 || mtp_pos0 < 0 ||
       mtp_pos0 + count > st.max_ctx) {
     return;
   }
+  if (anchor_tok >= 0 && mtp_pos0 > 0) {
+    detail::RunMtpWarmBatchGpu(dw, st, ws.prev_last_hidden, &anchor_tok, 1, mtp_pos0 - 1, ws, stream);
+  }
   detail::RunMtpWarmBatchGpu(dw, st, ws.mtp_trunk_h, accepted_toks, count, mtp_pos0, ws, stream);
   HIP_OK(hipStreamSynchronize(stream));
-  st.mtp_warmed_pos = std::max(st.mtp_warmed_pos, mtp_pos0 + count);
+  // Set exact watermark (never std::max) so EOS-truncated spec=3 draft chains do not leave stale draft KV marked warmed!
+  st.mtp_warmed_pos = mtp_pos0 + count;
 }
 
 inline Glm5NextMtpDraftResult Glm5NextProposeMtpDraftGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,

@@ -1134,6 +1134,29 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < direct_step.size(); ++i) rb_err = std::max(rb_err, std::fabs(direct_step[i] - replayed_step[i]));
   CHECK(rb_err == 0.0f);
 
+  // H1 + H2 regression: EOS-truncated spec=3 draft chain (k=1 accepted out of 3 proposed) must reset mtp_warmed_pos
+  // to saved_pos + 1 (not stale saved_pos + 2) so the subsequent Step warms saved_pos + 1 cleanly!
+  {
+    const int saved_pos = gpu_st.pos;
+    rb.Capture(gpu_st);
+    const std::vector<int> chain = Glm5NextProposeMtpDraftChainGpu(dw, gpu_st, dec_top_gpu, 3, ws);
+    CHECK(chain.size() == 3u);
+    CHECK(gpu_st.mtp_warmed_pos == saved_pos + 2);
+    // Simulate EOS-truncated k=1 verify + all-accept warm.
+    (void)Glm5NextForwardTokensGpu(dw, {dec_top_gpu, chain[0]}, nullptr, nullptr, gpu_st, ws, false, false);
+    int anchor = -1;
+    if (rb.save_mtp_idx) {
+      rb.RestoreMtpIdxAndPrevHidden(gpu_st, ws.prev_last_hidden);
+      anchor = dec_top_gpu;
+    }
+    Glm5NextWarmAcceptedMtpBatchGpu(dw, gpu_st, &chain[0], 1, saved_pos, ws, nullptr, anchor);
+    CHECK(gpu_st.mtp_warmed_pos == saved_pos + 1);
+    // Subsequent Step at pos = saved_pos + 2 must warm MTP position saved_pos + 1.
+    (void)Glm5NextForwardTokensGpu(dw, {chain[1]}, nullptr, nullptr, gpu_st, ws, true, true);
+    CHECK(gpu_st.mtp_warmed_pos == saved_pos + 2);
+    rb.Restore(gpu_st);
+  }
+
   // 5. Optional live dlopen(libcrucible_glm5next.so) batch-v1 streaming check (when plugin .so path passed as argv[1]).
   if (argc >= 2) {
     const fs::path img_path = tmp / "sample_8x8.rgb";

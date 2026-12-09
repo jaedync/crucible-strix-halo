@@ -366,8 +366,8 @@ inline Glm5NextLinearRef UploadLinear(st::Checkpoint& ck, Glm5NextDeviceArena& a
   return ref;
 }
 
-inline void UploadSplitKvBF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
-                              const Glm5NextGeometry& g, const __half*& out_w_uk, const __half*& out_w_uv) {
+inline void UploadSplitKvF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
+                             const Glm5NextGeometry& g, const __half*& out_w_uk, const __half*& out_w_uv) {
   const int H = g.num_attention_heads;
   const int Dk = g.qk_nope_head_dim;
   const int Dv = g.v_head_dim;
@@ -413,6 +413,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     throw std::invalid_argument("glm5_next gpu: MLA head_dim exceeds kernel limit 256");
   }
   if (g.index_kpool > 16) throw std::invalid_argument("glm5_next gpu: index_kpool exceeds kernel limit 16");
+  if (g.index_head_dim > 256) throw std::invalid_argument("glm5_next gpu: index_head_dim exceeds kernel limit 256");
   if ((g.index_topk + g.index_kpool - 1) / g.index_kpool > 512) {
     throw std::invalid_argument("glm5_next gpu: ceil(index_topk/index_kpool) exceeds kernel limit 512");
   }
@@ -601,7 +602,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     out.q_b_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), exl3, false, false);
     out.kv_a_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank, exl3, false, false);
     out.kv_a_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "kv_a_layernorm.weight");
-    detail::UploadSplitKvBF16(ck, dw.arena2_small_embed, ap + "kv_b_proj.weight", g, out.w_uk_f16, out.w_uv_f16);
+    detail::UploadSplitKvF16(ck, dw.arena2_small_embed, ap + "kv_b_proj.weight", g, out.w_uk_f16, out.w_uv_f16);
     out.o_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, false, false);
     out.idx_wq_b = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false);
     out.idx_wk_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.wk.weight");

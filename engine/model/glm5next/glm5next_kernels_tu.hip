@@ -272,8 +272,8 @@ void RunGlm5NextWarmAcceptedMtpTu(const Glm5NextDeviceWeights& dw, Glm5NextDevic
 
 void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                        const int* accepted_toks, int count, int mtp_pos0,
-                                       Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
-  Glm5NextWarmAcceptedMtpBatchGpu(dw, st, accepted_toks, count, mtp_pos0, ws, stream);
+                                       Glm5NextDeviceWorkspace& ws, hipStream_t stream, int anchor_tok) {
+  Glm5NextWarmAcceptedMtpBatchGpu(dw, st, accepted_toks, count, mtp_pos0, ws, stream, anchor_tok);
 }
 
 // Kernel-table anchor referenced by glm5next_ffi.hip so the linker retains every glm5next gfx1151 kernel

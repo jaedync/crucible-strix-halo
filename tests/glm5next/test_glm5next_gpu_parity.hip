@@ -1,13 +1,13 @@
 // Live gfx1151 GPU parity test for GLM-5.3-Flash (glm5_next) Wave32 kernels + tiny end-to-end forward pass
 // (mHC, KDA decode + prefill, NoPE MLA absorbed + decompressed, FP8 E4M3FN latent KV, DSA indexer,
 //  sigmoid noaux_tc MoE + ungated shared expert, MTP layer-45 fusion, and glm5_next_vision tower).
-#include "engine/model/glm5next/cpu_ref.h"
-#include "engine/model/glm5next/gpu_kda_kernels.h"
-#include "engine/model/glm5next/gpu_mhc_kernels.h"
-#include "engine/model/glm5next/gpu_mla_dsa_kernels.h"
-#include "engine/model/glm5next/gpu_moe_kernels.h"
-#include "engine/model/glm5next/gpu_vision_kernels.h"
-#include "engine/model/glm5next/vision_ref.h"
+#include "../../engine/model/glm5next/cpu_ref.h"
+#include "../../engine/model/glm5next/gpu_kda_kernels.h"
+#include "../../engine/model/glm5next/gpu_mhc_kernels.h"
+#include "../../engine/model/glm5next/gpu_mla_dsa_kernels.h"
+#include "../../engine/model/glm5next/gpu_moe_kernels.h"
+#include "../../engine/model/glm5next/gpu_vision_kernels.h"
+#include "../../engine/model/glm5next/vision_ref.h"
 
 #include <hip/hip_runtime.h>
 
