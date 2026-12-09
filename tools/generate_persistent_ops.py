@@ -64,7 +64,7 @@ def scheduled_body(source, name):
     if name == 'GdnKernel':
         # The reference template's default cache policy: plain state loads and stores.
         result = '\n  constexpr int CACHE = 0;\n  constexpr bool STREAM_STORE = false;\n  using Args = GdnArgs;\n  using StateT = float;' + result
-        result = '\n#if CRUCIBLE_PERSISTENT_GDN_SERIAL\n  a.R = 1; a.replay = 0; a.commit = 1;\n#endif\n' + result
+        result = '\n  a.R = 1; a.replay = 0; a.commit = 1;\n' + result
         for term in ('ii', 'i'):
             result = result.replace(f'mem += S[{term}] * kq[{term}];',
                                     f'mem += S[{term}] * PersistentCoefficient(kq + {term}, mem);')

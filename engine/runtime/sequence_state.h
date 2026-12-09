@@ -20,6 +20,7 @@ struct SequenceState {
   // Positions of the MTP cache (qc[kLayers]). A batch slot may hold fewer than `capacity` (MtpSlotRows).
   const int mtp_capacity;
   const bool compact_state;
+  const bool qsa_pool_bf16;
   std::vector<int> hist;
   RetainedPrefix retained;
   std::map<int, QsaCache> qc;
@@ -71,11 +72,14 @@ struct SequenceState {
     return spans;
   }
   static size_t Bytes(int ctx, bool compact = false, bool mtp = false, int mtp_rows = 0,
-                      int extra_gdn = 0, int extra_qsa = 0) {
-    return FixedBytesWithExtra(extra_gdn) + QsaSequenceCacheBytes(ctx, compact, mtp, MtpCapacity(ctx, mtp_rows), extra_qsa);
+                      int extra_gdn = 0, int extra_qsa = 0, bool pool_bf16 = kQsaPoolBf16) {
+    return FixedBytesWithExtra(extra_gdn) +
+           QsaSequenceCacheBytes(ctx, compact, mtp, MtpCapacity(ctx, mtp_rows), extra_qsa, pool_bf16);
   }
-  static size_t ServeBytes(int ctx, bool compact, int mtp_rows = 0, int extra_gdn = 0, int extra_qsa = 0) {
-    return FixedBytesWithExtra(extra_gdn) + ServeQsaCacheBytes(ctx, compact, MtpCapacity(ctx, mtp_rows), extra_qsa);
+  static size_t ServeBytes(int ctx, bool compact, int mtp_rows = 0, int extra_gdn = 0, int extra_qsa = 0,
+                           bool pool_bf16 = kQsaPoolBf16) {
+    return FixedBytesWithExtra(extra_gdn) +
+           ServeQsaCacheBytes(ctx, compact, MtpCapacity(ctx, mtp_rows), extra_qsa, pool_bf16);
   }
   // mtp_rows 0: the MTP cache holds the whole context.
   static int MtpCapacity(int ctx, int mtp_rows) { return mtp_rows > 0 ? std::min(ctx, mtp_rows) : ctx; }
@@ -88,15 +92,16 @@ struct SequenceState {
       spans.push_back({c.k, (size_t)rows * 512 * sizeof(__half)});
       spans.push_back({c.v, (size_t)rows * 512 * sizeof(__half)});
       spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : rows) * 128 * sizeof(float)});
-      spans.push_back({c.ik_pool, QsaPoolBytes(rows)});
+      spans.push_back({c.ik_pool, QsaPoolBytes(rows, c.pool_bf16)});
     }
     for (const auto& span : FixedSpans()) spans.push_back(span);
     return spans;
   }
 
   SequenceState(const Model& model, int ctx, bool compact = false, int mtp_rows = 0,
-                const std::vector<std::pair<int, bool>>& extra_layers = {})
-      : capacity(ctx), mtp_capacity(MtpCapacity(ctx, mtp_rows)), compact_state(compact) {
+                const std::vector<std::pair<int, bool>>& extra_layers = {},
+                bool pool_bf16 = kQsaPoolBf16)
+      : capacity(ctx), mtp_capacity(MtpCapacity(ctx, mtp_rows)), compact_state(compact), qsa_pool_bf16(pool_bf16) {
     for (int l = 0; l <= kLayers; ++l) {
       if (l == kLayers && compact) continue;
       if (l == kLayers || model.L[l].attn) {
@@ -106,7 +111,8 @@ struct SequenceState {
         c.v = Zeros<__half>((size_t)rows * 512);
         c.raw_slots = compact ? kQsaRawSlots : 0;
         c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : rows) * 128);
-        c.ik_pool = Zeros<QsaPoolElem>(QsaPoolElems(rows));
+        c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(rows, pool_bf16)));
+        c.pool_bf16 = pool_bf16;
       } else {
         gstate[l] = Zeros<float>(kGdnStateBytes / sizeof(float));
         ghist[l] = Zeros<float>(kGdnHistBytes / sizeof(float));
@@ -121,7 +127,8 @@ struct SequenceState {
         c.v = Zeros<__half>((size_t)ctx * 512);
         c.raw_slots = compact ? kQsaRawSlots : 0;
         c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : ctx) * 128);
-        c.ik_pool = Zeros<QsaPoolElem>(QsaPoolElems(ctx));
+        c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(ctx, pool_bf16)));
+        c.pool_bf16 = pool_bf16;
       } else {
         gstate[state_id] = Zeros<float>(kGdnStateBytes / sizeof(float));
         ghist[state_id] = Zeros<float>(kGdnHistBytes / sizeof(float));
@@ -142,7 +149,7 @@ struct SequenceState {
   }
   void AllocateMtpCache() {
     if (qc.contains(kLayers)) return;
-    const auto bytes = QsaCacheBytes(mtp_capacity, compact_state);
+    const auto bytes = QsaCacheBytes(mtp_capacity, compact_state, qsa_pool_bf16);
     CacheBufferTransaction pending(bytes, [](size_t count) -> void* {
       void* pointer = nullptr;
       const hipError_t error = hipMalloc(&pointer, count);
@@ -160,7 +167,7 @@ struct SequenceState {
     }
     qc.emplace(kLayers, QsaCache{static_cast<__half*>(pointers[0]), static_cast<__half*>(pointers[1]),
                                static_cast<float*>(pointers[2]), static_cast<QsaPoolElem*>(pointers[3]),
-                               compact_state ? kQsaRawSlots : 0});
+                               compact_state ? kQsaRawSlots : 0, qsa_pool_bf16});
     pending.Commit();
   }
   SequenceState(const SequenceState&) = delete;

@@ -33,6 +33,7 @@ inline void LaunchQsaPrefill(QsaPrefill a, hipStream_t stream = nullptr) {
 }
 #else
 // Completion interval includes a block that started in an earlier chunk.
+template <bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(256) QsaPrefillPoolKernel(QsaArgs a) {
   __shared__ float x[256], red[8];
   const int b = a.pos0 / 4 + blockIdx.x, j = threadIdx.x;
@@ -46,7 +47,7 @@ __global__ void __launch_bounds__(256) QsaPrefillPoolKernel(QsaArgs a) {
   __syncthreads();
   CNormLds(x, 128, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, b * 4);
-  if (j < 128) QsaPoolStore(a.c.ik_pool, b, j, x[j]);
+  if (j < 128) QsaPoolStoreOf<PoolBf16>(a.c.ik_pool, b, j, x[j]);
 }
 
 __device__ __forceinline__ int QsaPosition(QsaArgs a, int r, int index) {
@@ -264,7 +265,10 @@ void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool 
   if (cache_units) QsaPrepKernel<QsaArgs, kQHeads, false, false><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
   else QsaPrepKernel<QsaArgs, 0, false, false><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
   const int completed = (q.pos0 + q.R) / 4 - q.pos0 / 4;
-  if (completed) QsaPrefillPoolKernel<<<completed, 256, 0, stream>>>(q);
+  if (completed) {
+    if (q.c.pool_bf16) QsaPrefillPoolKernel<true><<<completed, 256, 0, stream>>>(q);
+    else QsaPrefillPoolKernel<false><<<completed, 256, 0, stream>>>(q);
+  }
   LaunchQsaRetainRaw(q, stream);
 }
 

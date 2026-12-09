@@ -9,6 +9,7 @@
 #include "../layers/cache_storage.h"
 #include "../layers/hc_mix_hi.h"
 #include "../layers/numerics.h"
+#include "../layers/persistent_decode.h"
 #include "fatal.h"
 #include "rope_mode.h"
 
@@ -37,6 +38,16 @@ inline EngineStartSwitches ReadEngineStartSwitches(bool hc_wmma, int context) {
   if (const char* conflict = HcMixHiConflict(s.hc_mix_hi, hc_wmma)) SwitchFatal(conflict);
   try {
     s.compact_state = EngineCompactState(SwitchText("CRUCIBLE_COMPACT_STATE"));
+  } catch (const std::invalid_argument& error) {
+    SwitchFatal(error.what());
+  }
+  try {
+    (void)PersistentDecodeSwitchOn();
+  } catch (const std::invalid_argument& error) {
+    SwitchFatal(error.what());
+  }
+  try {
+    (void)QsaPoolBf16FromEnv(false);
   } catch (const std::invalid_argument& error) {
     SwitchFatal(error.what());
   }

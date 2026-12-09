@@ -581,49 +581,70 @@ struct QsaCache {
   float* ik_raw;    // [ctx][128], or a retained raw ring
   QsaPoolElem* ik_pool;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
   int raw_slots = 0;  // zero keeps the full-prefix layout
+  bool pool_bf16 = kQsaPoolBf16;  // runtime pool element format (cache_storage.h)
 };
 
 // The unit of a pool load in the score kernels: one FP32 dim, or one word of two BF16 dims (CRUCIBLE_QSA_POOL_BF16).
-// A kernel loads kQsaPoolDimsPerWord dims at a time and keeps the serial dimension-order FMA chain of each dot.
-using QsaPoolWord = std::conditional_t<kQsaPoolBf16, uint32_t, float>;
-// The element types differ per layout, so each helper has one body per build (#if, not if constexpr).
-#if CRUCIBLE_QSA_POOL_BF16
-// The word that holds dim d (a multiple of kQsaPoolDimsPerWord) of block b.
-__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
-  return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffset(b, d)];
+// Parameterized on PoolBf16 so host launch sites dispatch FP32 vs BF16 once per kernel with zero hot-loop branch.
+template <bool PoolBf16>
+using QsaPoolWordOf = std::conditional_t<PoolBf16, uint32_t, float>;
+using QsaPoolWord = QsaPoolWordOf<kQsaPoolBf16>;
+
+template <bool PoolBf16>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolLoadWordOf(const void* pool, int b, int d) {
+  if constexpr (PoolBf16) {
+    return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffsetOf<true>(b, d)];
+  } else {
+    return reinterpret_cast<const float*>(pool)[QsaPoolOffsetOf<false>(b, d)];
+  }
 }
-// A word from a raw 32-bit buffer load.
-__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return bits; }
-// Dim e (below kQsaPoolDimsPerWord) of a word, as FP32: exact for both layouts.
-__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int e) { return Bf16ToFloat(uint16_t(e ? w >> 16 : w)); }
-// The pool kernels' store of dim d of block b: BF16 rounds to nearest even.
+template <bool PoolBf16>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolWordFromBitsOf(uint32_t bits) {
+  if constexpr (PoolBf16) return bits;
+  else return __uint_as_float(bits);
+}
+template <bool PoolBf16>
+__device__ __forceinline__ float QsaPoolWordDimOf(QsaPoolWordOf<PoolBf16> w, int e) {
+  if constexpr (PoolBf16) return Bf16ToFloat(uint16_t(e ? w >> 16 : w));
+  else return w;
+}
+template <bool PoolBf16>
+__device__ __forceinline__ void QsaPoolStoreOf(void* pool, int b, int d, float x) {
+  if constexpr (PoolBf16) {
+    reinterpret_cast<QsaPoolBf16*>(pool)[QsaPoolOffsetOf<true>(b, d)].bits = FloatToBf16Rne(x);
+  } else {
+    reinterpret_cast<float*>(pool)[QsaPoolOffsetOf<false>(b, d)] = x;
+  }
+}
+
+__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
+  return QsaPoolLoadWordOf<kQsaPoolBf16>(pool, b, d);
+}
+__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) {
+  return QsaPoolWordFromBitsOf<kQsaPoolBf16>(bits);
+}
+__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int e) {
+  return QsaPoolWordDimOf<kQsaPoolBf16>(w, e);
+}
 __device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) {
-  pool[QsaPoolOffset(b, d)].bits = FloatToBf16Rne(x);
+  QsaPoolStoreOf<kQsaPoolBf16>(pool, b, d, x);
 }
-template <int IdxDim>
-__device__ __forceinline__ QsaPoolWord QsaPoolLoadWordDim(const QsaPoolElem* pool, int b, int d) {
-  return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffsetDim<IdxDim>(b, d)];
+template <int IdxDim, bool PoolBf16 = kQsaPoolBf16>
+__device__ __forceinline__ QsaPoolWordOf<PoolBf16> QsaPoolLoadWordDim(const QsaPoolElem* pool, int b, int d) {
+  if constexpr (PoolBf16) {
+    return reinterpret_cast<const uint32_t*>(pool)[QsaPoolWordOffsetDimOf<true, IdxDim>(b, d)];
+  } else {
+    return reinterpret_cast<const float*>(pool)[QsaPoolOffsetDimOf<false, IdxDim>(b, d)];
+  }
 }
-template <int IdxDim>
+template <int IdxDim, bool PoolBf16 = kQsaPoolBf16>
 __device__ __forceinline__ void QsaPoolStoreDim(QsaPoolElem* pool, int b, int d, float x) {
-  pool[QsaPoolOffsetDim<IdxDim>(b, d)].bits = FloatToBf16Rne(x);
+  if constexpr (PoolBf16) {
+    reinterpret_cast<QsaPoolBf16*>(pool)[QsaPoolOffsetDimOf<true, IdxDim>(b, d)].bits = FloatToBf16Rne(x);
+  } else {
+    reinterpret_cast<float*>(pool)[QsaPoolOffsetDimOf<false, IdxDim>(b, d)] = x;
+  }
 }
-#else
-__device__ __forceinline__ QsaPoolWord QsaPoolLoadWord(const QsaPoolElem* pool, int b, int d) {
-  return pool[QsaPoolOffset(b, d)];
-}
-__device__ __forceinline__ QsaPoolWord QsaPoolWordFromBits(uint32_t bits) { return __uint_as_float(bits); }
-__device__ __forceinline__ float QsaPoolWordDim(QsaPoolWord w, int) { return w; }
-__device__ __forceinline__ void QsaPoolStore(QsaPoolElem* pool, int b, int d, float x) { pool[QsaPoolOffset(b, d)] = x; }
-template <int IdxDim>
-__device__ __forceinline__ QsaPoolWord QsaPoolLoadWordDim(const QsaPoolElem* pool, int b, int d) {
-  return pool[QsaPoolOffsetDim<IdxDim>(b, d)];
-}
-template <int IdxDim>
-__device__ __forceinline__ void QsaPoolStoreDim(QsaPoolElem* pool, int b, int d, float x) {
-  pool[QsaPoolOffsetDim<IdxDim>(b, d)] = x;
-}
-#endif
 
 struct QsaArgs {
   float* q;          // [R][24][512] q_proj output: per head [q 256 | gate 256]; q normed in place
@@ -758,7 +779,7 @@ __device__ __forceinline__ void CNormLds(float* x, int n, const float* w1, float
 }
 
 __device__ __forceinline__ float QsaRawValue(const QsaArgs& a, int position, int dimension);
-template <int R>
+template <int R, bool PoolBf16 = kQsaPoolBf16>
 __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* x, float* red);
 
 // Blocks (unit, r): units 0..23 query heads, 24..25 key heads, 26..27 value
@@ -766,7 +787,7 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
 // cache units only (grid x 9), for the prefill query kernel.
 // Tail (R = 1 decode): unit 32 also runs QsaPoolKernel and,
 // at short context, QsaTopKernel's result, so neither is launched.
-template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true>
+template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true, bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
@@ -802,7 +823,7 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     // QsaRawUsesChunk is false at R = 1 (kQsaRawDecodeRows), so the raw key always goes to the cache.
     const float own = j < kIdxDim ? a.idx[kIdxHeads * kIdxDim + j] : 0.f;
     if (j < kIdxDim) a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = own;
-    QsaPoolTail<1>(a, own, x, red);
+    QsaPoolTail<1, PoolBf16>(a, own, x, red);
   } else if (j < kIdxDim && !QsaRawUsesChunk(a.c.raw_slots, a.R)) {
     a.c.ik_raw[QsaRawOffset(a.c.raw_slots, p, j)] = a.idx[(size_t)r * kQsaIdxWidth + kIdxHeads * kIdxDim + j];
   }
@@ -836,7 +857,7 @@ void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream = nullptr) {
 #endif
 
 // Pools every 4-token block completed by this forward's rows. One block.
-template <class Args = QsaArgs>
+template <class Args = QsaArgs, bool PoolBf16 = kQsaPoolBf16>
 __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   __shared__ float x[256], red[8];
@@ -854,7 +875,7 @@ __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
     __syncthreads();
     CNormLds(x, kIdxDim, a.ik_norm1, red);
     RopeAt(x, a.rope, a.mrope, blk * 4);
-    if (j < kIdxDim) QsaPoolStore(a.c.ik_pool, blk, j, x[j]);
+    if (j < kIdxDim) QsaPoolStoreOf<PoolBf16>(a.c.ik_pool, blk, j, x[j]);
     __syncthreads();
   }
 }
@@ -862,7 +883,7 @@ __global__ void __launch_bounds__(256) QsaPoolKernel(Args args) {
 // QsaPoolKernel's row and QsaTopKernel's short-context result for a one-row
 // forward, in Prep's unit-32 block. own: this thread's raw key value at pos0,
 // which the pool reads from the cache in QsaPoolKernel (the same float).
-template <int R>
+template <int R, bool PoolBf16>
 __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* x, float* red) {
   static_assert(R == 1, "rows of other blocks are not visible here");
   const int j = threadIdx.x, p = a.pos0;
@@ -880,7 +901,7 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
   __syncthreads();
   CNormLds(x, kIdxDim, a.ik_norm1, red);
   RopeAt(x, a.rope, a.mrope, blk * 4);
-  if (j < kIdxDim) QsaPoolStore(a.c.ik_pool, blk, j, x[j]);
+  if (j < kIdxDim) QsaPoolStoreOf<PoolBf16>(a.c.ik_pool, blk, j, x[j]);
 }
 
 // ---- MoE ------------------------------------------------------------------------

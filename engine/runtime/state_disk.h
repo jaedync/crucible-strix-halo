@@ -160,6 +160,7 @@ struct StateDiskOptions {
   // (BatchDiskTier sets the engine's sizes; another size gives `plan=whole`).
   size_t block_rows = kStateBlockRows;
   uint64_t block_head_bytes = 0, block_tail_bytes = 0;
+  bool qsa_pool_bf16 = kQsaPoolBf16;
   size_t max_states = 1024;    // state files on disk (each holds a key and logits in the index and on disk)
   size_t keep_superseded = 2;  // older states of one branch that a new state keeps (a rewind restores them)
   // The branch ladder: Prune also keeps, as rungs, the longest older state of each
@@ -747,6 +748,7 @@ class StateDisk {
     geometry.head = options_.block_head_bytes;
     geometry.tail = options_.block_tail_bytes;
     geometry.total = snapshot.bytes.size();
+    geometry.qsa_pool_bf16 = options_.qsa_pool_bf16;
     return PlanBlocks(geometry, options_.block_rows);
   }
   // The state file header before it exists: the fixed part and the fields of BuildStateHeader, with room to spare.
@@ -1792,6 +1794,12 @@ class StateDisk {
     if (!RetainedPrefix::FromFields(header.retained, snapshot->retained) || !SetSnapshotKvFields(header.kv, *snapshot)) {
       reason = "header";
       return nullptr;
+    }
+    if constexpr (requires { snapshot->qsa_pool_bf16; }) {
+      if (snapshot->qsa_pool_bf16 != options_.qsa_pool_bf16) {
+        reason = "header";
+        return nullptr;
+      }
     }
     snapshot->resume = std::move(header.resume);
     snapshot->qsa_layout = std::move(header.layout);

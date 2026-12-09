@@ -90,6 +90,13 @@ void TestByteAccounting() {
   // Capped loop_ctx=65536 cuts per-bank memory by >3x vs 262144.
   const size_t bank_64k = LoopBankBytes(65536, /*compact=*/true, 16, 32);
   assert(bank_64k * 3 < bank_256k);
+
+  // 5-arg LoopBankBytes forwards pool_bf16 without hardcoding compile-time kQsaPoolBf16 (review M2).
+  const size_t bank_bf16 = LoopBankBytes(262144, /*compact=*/true, 16, 32, /*pool_bf16=*/true);
+  const size_t bank_fp32 = LoopBankBytes(262144, /*compact=*/true, 16, 32, /*pool_bf16=*/false);
+  assert(bank_bf16 == LoopBankBytes(262144, /*compact=*/true, pend_bytes, 16, 32, /*pool_bf16=*/true));
+  assert(bank_fp32 == LoopBankBytes(262144, /*compact=*/true, pend_bytes, 16, 32, /*pool_bf16=*/false));
+  assert(bank_fp32 - bank_bf16 == 4ull * (crucible::QsaPoolBytes(262144, false) - crucible::QsaPoolBytes(262144, true)));
 }
 
 void TestBasicLeaseResumeAndLruReclaim() {

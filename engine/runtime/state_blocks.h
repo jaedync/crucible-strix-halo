@@ -53,6 +53,7 @@ struct SnapshotGeometry {
   size_t rows = 0, mpos = 0;
   uint64_t head = 0, tail = 0, total = 0;
   int mtp_layer = kLayers;
+  bool qsa_pool_bf16 = kQsaPoolBf16;
 };
 // Adds `range` to `ranges`, merged with the last one when they touch (fewer ranges, the same bytes).
 inline void AppendRange(std::vector<StreamRange>& ranges, uint64_t offset, uint64_t bytes) {
@@ -82,7 +83,7 @@ inline BlockPlan PlanBlocks(const SnapshotGeometry& g, size_t block_rows) {
       const size_t rows = lane ? g.mpos : g.rows, full = rows / block_rows;
       auto& blocks = lanes[lane];
       while (blocks.size() < full) blocks.push_back({lane, blocks.size(), {}});
-      for (const auto& span : QsaSnapshotSpans(g.kvl, raw_slots, rows)) {
+      for (const auto& span : QsaSnapshotSpans(g.kvl, raw_slots, rows, g.qsa_pool_bf16)) {
         if (!span.unit_rows) { AppendRange(plan.rest, offset, span.bytes); offset += span.bytes; continue; }
         const uint64_t step = block_rows / span.unit_rows * span.unit_bytes;
         for (size_t b = 0; b < full; ++b) AppendRange(blocks[b].ranges, offset + b * step, step);

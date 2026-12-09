@@ -93,6 +93,23 @@ int main() {
   unsetenv("CRUCIBLE_TEST_INT");
   assert(NumericsDefaultInt(Fixture("CRUCIBLE_TEST_INT"),2,1,0,2)==1);
   unsetenv("CRUCIBLE_EXACT");
+  // Runtime CRUCIBLE_QSA_POOL_BF16: auto enables BF16 on EXL3 only, keeps FP32 on FP8, and CRUCIBLE_EXACT=1 forces FP32.
+  unsetenv("CRUCIBLE_QSA_POOL_BF16");
+  assert(QsaPoolBf16FromEnv(/*native_fp8_bf16=*/false) == true);
+  assert(QsaPoolBf16FromEnv(/*native_fp8_bf16=*/true) == false);
+  setenv("CRUCIBLE_QSA_POOL_BF16", "0", 1);
+  assert(QsaPoolBf16FromEnv(false) == false);
+  assert(QsaPoolBf16FromEnv(true) == false);
+  setenv("CRUCIBLE_QSA_POOL_BF16", "1", 1);
+  assert(QsaPoolBf16FromEnv(false) == true);
+  assert(QsaPoolBf16FromEnv(true) == true);
+  setenv("CRUCIBLE_EXACT", "1", 1);
+  assert(QsaPoolBf16FromEnv(false) == false);
+  assert(QsaPoolBf16FromEnv(true) == false);
+  unsetenv("CRUCIBLE_EXACT");
+  setenv("CRUCIBLE_QSA_POOL_BF16", "bogus", 1);
+  Reject([] { QsaPoolBf16FromEnv(false); });
+  unsetenv("CRUCIBLE_QSA_POOL_BF16");
   ValidateNumericsSwitches();
   return 0;
 }

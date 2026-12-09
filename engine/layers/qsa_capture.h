@@ -21,25 +21,24 @@ inline void QsaWriteCapture(const std::string& name, const T* device, size_t cou
   }
 }
 
-// The pool of n positions as FP32 in the FP32 tiled layout ([n/128][128 dims][32 blocks]), whatever the build stores:
+// The pool of n positions as FP32 in the FP32 tiled layout ([n/128][128 dims][32 blocks]), whatever the pool stores:
 // capture readers (tools, benches) keep one format. A BF16 pool gives its exact BF16 values.
-inline void QsaWritePoolCapture(const std::string& name, const QsaPoolElem* device, int n) {
-#if !CRUCIBLE_QSA_POOL_BF16
-  QsaWriteCapture(name, device, QsaPoolElems(n));
-#else
-  {
-    std::vector<QsaPoolElem> host(QsaPoolElems(n));
-    HIP_OK(hipMemcpy(host.data(), device, host.size() * sizeof(QsaPoolElem), hipMemcpyDeviceToHost));
-    std::vector<float> out(host.size());
-    for (int b = 0; b < int(host.size() / 128); ++b)
-      for (int d = 0; d < 128; ++d) out[QsaPoolOffsetOf<false>(b, d)] = Bf16ToFloat(host[QsaPoolOffset(b, d)].bits);
-    std::ofstream file(name, std::ios::binary);
-    if (!file.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float))) {
-      std::fprintf(stderr, "cannot write QSA capture: %s\n", name.c_str());
-      std::exit(1);
-    }
+inline void QsaWritePoolCapture(const std::string& name, const QsaPoolElem* device, int n,
+                                bool pool_bf16 = kQsaPoolBf16) {
+  if (!pool_bf16) {
+    QsaWriteCapture(name, reinterpret_cast<const float*>(device), QsaPoolElems(n));
+    return;
   }
-#endif
+  std::vector<QsaPoolBf16> host(QsaPoolElems(n));
+  HIP_OK(hipMemcpy(host.data(), device, host.size() * sizeof(QsaPoolBf16), hipMemcpyDeviceToHost));
+  std::vector<float> out(host.size());
+  for (int b = 0; b < int(host.size() / 128); ++b)
+    for (int d = 0; d < 128; ++d) out[QsaPoolOffsetOf<false>(b, d)] = Bf16ToFloat(host[QsaPoolOffsetOf<true>(b, d)].bits);
+  std::ofstream file(name, std::ios::binary);
+  if (!file.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float))) {
+    std::fprintf(stderr, "cannot write QSA capture: %s\n", name.c_str());
+    std::exit(1);
+  }
 }
 
 // q_normed: a.q holds the normalized query (false in prefill).
@@ -65,14 +64,14 @@ inline void CaptureQsa(const QsaArgs& a, int layer, bool q_normed = true) {
       std::exit(1);
     }
     QsaWriteCapture(prefix+".idx.f32",a.idx,(size_t)a.R*kQsaIdxWidth);
-    QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n);
+    QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n,a.c.pool_bf16);
     QsaWriteCapture(prefix+".sel.i32",a.sel,(size_t)a.R*512);
     QsaWriteCapture(prefix+".nsel.i32",a.nsel,a.R);
     return;
   }
   QsaWriteCapture(prefix+".q.f32",a.q,(size_t)a.R*kQsaQWidth);
   QsaWriteCapture(prefix+".idx.f32",a.idx,(size_t)a.R*kQsaIdxWidth);
-  QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n);
+  QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n,a.c.pool_bf16);
   QsaWriteCapture(prefix+".k.f16",a.c.k,(size_t)n*512);
   QsaWriteCapture(prefix+".v.f16",a.c.v,(size_t)n*512);
   QsaWriteCapture(prefix+".sel.i32",a.sel,(size_t)a.R*512);

@@ -104,17 +104,20 @@ constexpr size_t StateFieldCount() {
 }
 // Optional members of a later train. Stored when present.
 template<class T> constexpr size_t StateKvFields() {
-  return size_t(requires(T t) { t.kv_quant; }) + size_t(requires(T t) { t.kv_layout; });
+  return size_t(requires(T t) { t.kv_quant; }) + size_t(requires(T t) { t.kv_layout; }) +
+         size_t(requires(T t) { t.qsa_pool_bf16; });
 }
 template<class T> void WriteKvFields(StateBytesOut& out, const T& t) {
   if constexpr (requires { t.kv_quant; }) out.U64(uint64_t(t.kv_quant));
   if constexpr (requires { t.kv_layout; }) out.U64(uint64_t(t.kv_layout));
+  if constexpr (requires { t.qsa_pool_bf16; }) out.U64(uint64_t(t.qsa_pool_bf16 ? 1u : 0u));
 }
 // The snapshot's own KV format fields, in order (a fake-quant state never restores into real storage).
 template<class T> std::vector<uint64_t> SnapshotKvFields(const T& t) {
   std::vector<uint64_t> fields;
   if constexpr (requires { t.kv_quant; }) fields.push_back(uint64_t(t.kv_quant));
   if constexpr (requires { t.kv_layout; }) fields.push_back(uint64_t(t.kv_layout));
+  if constexpr (requires { t.qsa_pool_bf16; }) fields.push_back(uint64_t(t.qsa_pool_bf16 ? 1u : 0u));
   return fields;
 }
 template<class T> bool SetSnapshotKvFields(const std::vector<uint64_t>& fields, T& t) {
@@ -122,11 +125,20 @@ template<class T> bool SetSnapshotKvFields(const std::vector<uint64_t>& fields, 
   size_t at = 0;
   if constexpr (requires { t.kv_quant; }) t.kv_quant = decltype(t.kv_quant)(fields[at++]);
   if constexpr (requires { t.kv_layout; }) t.kv_layout = decltype(t.kv_layout)(fields[at++]);
+  if constexpr (requires { t.qsa_pool_bf16; }) {
+    if (fields[at] > 1u) return false;
+    t.qsa_pool_bf16 = fields[at++] != 0u;
+  }
   return true;
 }
 template<class T> void ReadKvFields(StateBytesIn& in, T& t) {
   if constexpr (requires { t.kv_quant; }) t.kv_quant = decltype(t.kv_quant)(in.U64());
   if constexpr (requires { t.kv_layout; }) t.kv_layout = decltype(t.kv_layout)(in.U64());
+  if constexpr (requires { t.qsa_pool_bf16; }) {
+    const uint64_t v = in.U64();
+    if (v > 1u) throw std::runtime_error("state header bounds");
+    t.qsa_pool_bf16 = v != 0u;
+  }
 }
 static_assert(StateFieldCount<ConversationPolicy>() == 16 + StateKvFields<ConversationPolicy>(),
               "a ConversationPolicy member changed: store it in WritePolicy and ReadPolicy (state_disk.h)");

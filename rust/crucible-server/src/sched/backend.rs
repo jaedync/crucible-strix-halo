@@ -46,7 +46,7 @@ pub const HY4_ALLOCATOR_ENV: [(&str, &str); 1] = [("HSA_DISABLE_FRAGMENT_ALLOCAT
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 46] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 48] = [
     "CRUCIBLE_ABLATE",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
@@ -67,6 +67,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 46] = [
     "CRUCIBLE_MOE_B128",
     "CRUCIBLE_MTP_SIDECAR",
     "CRUCIBLE_PACKED_ROWS",
+    "CRUCIBLE_PERSISTENT_DECODE",
     "CRUCIBLE_PERSISTENT_GDN",
     "CRUCIBLE_PF_EXACT_SPLIT",
     "CRUCIBLE_PF_GDN_EAGER",
@@ -82,6 +83,7 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 46] = [
     "CRUCIBLE_PLE_HOST",
     "CRUCIBLE_PLE_TRACE",
     "CRUCIBLE_PROFILE",
+    "CRUCIBLE_QSA_POOL_BF16",
     "CRUCIBLE_ROPE_MODE",
     "CRUCIBLE_SERVE_PROFILE",
     "CRUCIBLE_SPEC_SPAN",

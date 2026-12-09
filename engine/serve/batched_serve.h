@@ -519,16 +519,22 @@ class BatchPrefixCache {
     if (!crucible::RetainedPrefix::FromFields({position, position, window_start, 0}, cut_->retained))
       throw std::logic_error("prefill cut needs a position after its window start");
     cut_->position = position;
+    cut_->saved_bytes = offset;
+    cut_->pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
     return copies;
   }
   // x4-tail: a slot frontier from the cut buffer, the bytes that checkpoint_save would copy at the cut.
   void CutSave(SlotCheckpointIO::Buffer& buffer) {
     size_t used = 0;
     for (const auto& span : SlotCheckpointIO::Spans(engine_.ActiveSequence(), cut_->position)) used += span.bytes;
-    if (used > buffer.bytes) throw std::logic_error("slot checkpoint buffer is too small");
+    if (used != cut_->saved_bytes || cut_->pool_bf16 != ConversationStateIO::StatePoolBf16(engine_.ActiveSequence()))
+      throw std::runtime_error("snapshot state layout changed");
+    if (used > buffer.bytes - buffer.tail) throw std::logic_error("slot checkpoint buffer is too small");
     HIP_OK(hipMemcpyAsync(buffer.device, cut_->device, used, hipMemcpyDeviceToDevice, 0));
     buffer.position = cut_->position;
     buffer.retained = cut_->retained;
+    buffer.saved_bytes = used;
+    buffer.pool_bf16 = cut_->pool_bf16;
   }
   // Fix A: the MTP carry of a point's last row sits after the spans (SlotCheckpointIO::Bytes is their largest size).
   static constexpr size_t kCarryBytes = BatchMtpSlots::kCarryFloats * sizeof(float);
@@ -579,6 +585,7 @@ class BatchPrefixCache {
     // The block plan's geometry: the snapshot bytes around the QSA layers.
     options.block_head_bytes = ConversationStateIO::HeadBytes(engine_.ActiveSequence());
     options.block_tail_bytes = ConversationStateIO::kTailBytes;
+    options.qsa_pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
     auto disk = std::make_unique<crucible::BatchDiskTier<ConversationSnapshot>>(std::move(options),
                                                                                 engine_.ActiveSequence().compact_state);
     if (!disk->Enabled()) return;
