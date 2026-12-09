@@ -539,7 +539,9 @@ __device__ __forceinline__ uint32_t DsaFloatToOrderKey(float f) {
   return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-// Persistent device scratch for O(N) multi-CU 4-pass radix DSA top-K selection (~6 KiB).
+// Persistent device scratch for O(N) multi-CU 4-pass radix DSA top-K selection: 3,088 B (4 KiB reserved).
+// Callers must zero-initialize scratch->hist[256] once before the first call; Glm5NextDsaRadixStepKernel
+// clears hist[256] after every pass so subsequent calls need no host memset.
 struct Glm5NextDsaRadixScratch {
   uint32_t hist[256];
   uint32_t prefix_key;
@@ -660,22 +662,20 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
   if (tid == 0) s_total_non_tail = gt_n;
   __syncthreads();
 
-  // Pick exact smallest-index `eq_need` blocks with key == threshold (in chunks of 256, stops early!).
+  // Pick exact smallest-index equal-threshold blocks (all 256 threads observe synchronized s_total_non_tail < rem_blocks).
   const uint32_t thresh = scratch->prefix_key;
-  int eq_need = rem_blocks - gt_n;
-  for (int base = 0; base < n_blocks && eq_need > 0; base += 256) {
+  for (int base = 0; base < n_blocks && s_total_non_tail < rem_blocks; base += 256) {
     const int b = base + tid;
     int hit = 0;
     if (b < n_blocks && b != exclude_block && DsaFloatToOrderKey(block_scores_b[b]) == thresh) hit = 1;
     s_eq_hits[tid] = hit;
     __syncthreads();
     if (tid == 0) {
-      for (int i = 0; i < 256 && eq_need > 0; ++i) {
+      for (int i = 0; i < 256 && s_total_non_tail < rem_blocks; ++i) {
         if (s_eq_hits[i]) {
           const int cur = s_total_non_tail;
           s_blocks[cur] = base + i;
           s_total_non_tail = cur + 1;
-          --eq_need;
         }
       }
     }

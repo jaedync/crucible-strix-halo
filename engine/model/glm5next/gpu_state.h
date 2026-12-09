@@ -359,7 +359,7 @@ struct Glm5NextDeviceWorkspace {
   float* dsa_gate_tmp = nullptr;      // [max_r, index_head_dim]
   float* dsa_tail_override = nullptr; // [index_head_dim]
   float* dsa_block_scores = nullptr;       // [max_blocks]
-  Glm5NextDsaRadixScratch* dsa_radix = nullptr;  // ~6 KiB multi-CU O(N) radix top-K scratch
+  Glm5NextDsaRadixScratch* dsa_radix = nullptr;  // 3,088 B (4 KiB reserved, zero-init once) multi-CU radix top-K scratch
   int* dsa_sel_indices = nullptr;          // [max(max_ctx, index_n_heads)]
   int* dsa_n_sel = nullptr;           // [1] device top-K output count
   int* d_positions = nullptr;         // [max_r]
