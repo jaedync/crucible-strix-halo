@@ -9,6 +9,8 @@ Geometry, configuration parser, 128 GB UMA arena and slot-memory planner, and pu
 - `arena_plan.h`: pure-host checked byte planner (`PlanGlm5NextSlotBytes`, `PlanGlm5NextMemoryBytes`, `PlanGlm5NextWeightArenas`) for 128 GB UMA tight-headroom sizing (`101.3 GiB` weights, 34-layer KDA state, 11-layer FP8 E4M3 MLA latent KV cache, `kpool=4` compressed DSA indexer, and 1-layer MTP).
 - `cpu_ref.h`: exact host FP32 reference implementations for 4-stream mHC Sinkhorn normalization, KDA step-by-step and chunkwise linear attention, NoPE MLA decompressed prefill and absorbed decode, FP8 E4M3FN latent KV quantize/dequantize, DSA pooled Lightning Indexer with interleaved RoPE, `sigmoid` + `noaux_tc` MoE with clamped SwiGLU and ungated shared expert, dense MLP, and 1-layer MTP block.
 - `vision_ref.h`: exact host FP32 reference implementation for `glm5_next_vision` (3D patch embed, 24-layer ViT with 2D RoPE and biased QKV/MLP, `2x2` spatial downsample/merge, and clamped-SwiGLU projector to text hidden width).
+- `tensors.h`: canonical 151,554-tensor inventory (`ExpectedGlm5NextTensorNames`) and strict-FP32 precision table (`IsStrictFp32Tensor`) matching `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`.
+- `pack_reader.h`: fail-closed EXL3 `mul1` and dense BF16/F16/F32 checkpoint validator (`ValidateGlm5NextPack`) and host FP32 tensor loader (`LoadTensorF32`).
 
 ## Invariants
 

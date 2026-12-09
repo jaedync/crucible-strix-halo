@@ -1,0 +1,459 @@
+// Pure-host C++20 unit tests for GLM-5.3-Flash (glm5_next) 151,554-tensor schema and fail-closed EXL3 pack reader.
+#include "engine/model/glm5next/pack_reader.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using namespace crucible::glm5next;
+
+void Expect(bool cond, const char* msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+
+template <class Fn>
+void ExpectThrows(Fn&& fn, const char* label) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return;
+  }
+  std::cerr << "FAIL: expected exception for " << label << "\n";
+  std::exit(1);
+}
+
+struct TensorSpec {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> data;
+};
+
+size_t DtypeWidth(const std::string& dt) {
+  if (dt == "F32" || dt == "I32") return 4;
+  if (dt == "F16" || dt == "BF16" || dt == "I16") return 2;
+  if (dt == "U8" || dt == "F8_E4M3") return 1;
+  throw std::runtime_error("unsupported test dtype " + dt);
+}
+
+TensorSpec MakeZeroTensor(std::string name, std::string dtype, std::vector<int64_t> shape) {
+  size_t elems = 1;
+  for (int64_t d : shape) elems *= static_cast<size_t>(d);
+  TensorSpec ts;
+  ts.name = std::move(name);
+  ts.dtype = std::move(dtype);
+  ts.shape = std::move(shape);
+  ts.data.assign(elems * DtypeWidth(ts.dtype), 0);
+  return ts;
+}
+
+TensorSpec MakeMul1Marker(std::string name, uint32_t marker = kExl3Mul1Marker) {
+  TensorSpec ts;
+  ts.name = std::move(name);
+  ts.dtype = "I32";
+  ts.shape = {};
+  ts.data.resize(4);
+  std::memcpy(ts.data.data(), &marker, 4);
+  return ts;
+}
+
+void WriteSafetensorsCheckpoint(const std::filesystem::path& dir, const std::vector<TensorSpec>& tensors) {
+  std::filesystem::create_directories(dir);
+  const std::string shard = "model-00001-of-00001.safetensors";
+
+  std::ostringstream hdr;
+  hdr << "{";
+  uint64_t offset = 0;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const auto& t = tensors[i];
+    if (i > 0) hdr << ",";
+    const uint64_t end = offset + t.data.size();
+    hdr << "\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
+    for (size_t j = 0; j < t.shape.size(); ++j) {
+      if (j > 0) hdr << ",";
+      hdr << t.shape[j];
+    }
+    hdr << "],\"data_offsets\":[" << offset << "," << end << "]}";
+    offset = end;
+  }
+  hdr << "}";
+  const std::string hdr_str = hdr.str();
+  const uint64_t hlen = hdr_str.size();
+
+  {
+    std::ofstream sf(dir / shard, std::ios::binary);
+    uint8_t le[8];
+    for (int b = 0; b < 8; ++b) le[b] = static_cast<uint8_t>((hlen >> (8 * b)) & 0xFFu);
+    sf.write(reinterpret_cast<const char*>(le), 8);
+    sf.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    for (const auto& t : tensors) {
+      if (!t.data.empty()) {
+        sf.write(reinterpret_cast<const char*>(t.data.data()), static_cast<std::streamsize>(t.data.size()));
+      }
+    }
+  }
+
+  {
+    std::ofstream idx(dir / "model.safetensors.index.json");
+    idx << "{\"metadata\":{\"total_size\":" << offset << "},\"weight_map\":{";
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      if (i > 0) idx << ",";
+      idx << "\"" << tensors[i].name << "\":\"" << shard << "\"";
+    }
+    idx << "}}\n";
+  }
+}
+
+Glm5NextConfig MakeExl3TinyConfig() {
+  Glm5NextConfig cfg;
+  cfg.geom = kGlm5NextTiny;
+  // Align every EXL3 dimension to multiples of 16 for synthetic EXL3 testing.
+  cfg.geom.hidden_size = 32;
+  cfg.geom.intermediate_size = 64;
+  cfg.geom.vocab_size = 64;
+  cfg.geom.kda_num_heads = 2;
+  cfg.geom.kda_head_dim = 16;
+  cfg.geom.num_attention_heads = 2;
+  cfg.geom.num_key_value_heads = 2;
+  cfg.geom.q_lora_rank = 16;
+  cfg.geom.kv_lora_rank = 16;
+  cfg.geom.qk_head_dim = 16;
+  cfg.geom.qk_nope_head_dim = 16;
+  cfg.geom.qk_rope_head_dim = 0;
+  cfg.geom.v_head_dim = 16;
+  cfg.geom.index_n_heads = 2;
+  cfg.geom.index_head_dim = 16;
+  cfg.geom.n_routed_experts = 4;
+  cfg.geom.num_experts_per_tok = 2;
+  cfg.geom.n_shared_experts = 1;
+  cfg.geom.moe_intermediate_size = 32;
+  cfg.layer_types = cfg.geom.DefaultLayerTypes();
+  cfg.mlp_layer_types = cfg.geom.DefaultMlpTypes();
+  cfg.has_vision = true;
+  cfg.vision = kGlm5NextVisionTiny;
+  cfg.vision.hidden_size = 16;
+  cfg.vision.intermediate_size = 32;
+  cfg.vision.num_heads = 2;
+  cfg.vision.out_hidden_size = 32;
+  cfg.vision.projection_intermediate_size = 48;
+  return cfg;
+}
+
+void AddLinear(std::vector<TensorSpec>& out, const std::string& prefix, int in_dim, int out_dim, bool exl3,
+               int exl3_k, bool with_bias) {
+  if (exl3) {
+    out.push_back(MakeZeroTensor(prefix + ".trellis", "I16", {in_dim / 16, out_dim / 16, exl3_k * 16}));
+    out.push_back(MakeZeroTensor(prefix + ".suh", "F16", {in_dim}));
+    out.push_back(MakeZeroTensor(prefix + ".svh", "F16", {out_dim}));
+    out.push_back(MakeMul1Marker(prefix + ".mul1"));
+    if (with_bias) out.push_back(MakeZeroTensor(prefix + ".bias", "BF16", {out_dim}));
+  } else {
+    out.push_back(MakeZeroTensor(prefix + ".weight", "BF16", {out_dim, in_dim}));
+    if (with_bias) out.push_back(MakeZeroTensor(prefix + ".bias", "BF16", {out_dim}));
+  }
+}
+
+void AddKdaTensors(std::vector<TensorSpec>& out, const std::string& lp, const Glm5NextGeometry& g, bool exl3) {
+  const std::string ap = lp + "self_attn.";
+  const int kw = g.KdaProjWidth();
+  AddLinear(out, ap + "qkv_proj", g.hidden_size, 3 * kw, exl3, 4, false);
+  AddLinear(out, ap + "o_proj", kw, g.hidden_size, exl3, 4, false);
+  out.push_back(MakeZeroTensor(ap + "o_norm.weight", "F32", {g.kda_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "f_a_proj.weight", "BF16", {g.kda_head_dim, g.hidden_size}));
+  out.push_back(MakeZeroTensor(ap + "f_b_proj.weight", "BF16", {kw, g.kda_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "g_a_proj.weight", "BF16", {g.kda_head_dim, g.hidden_size}));
+  out.push_back(MakeZeroTensor(ap + "g_b_proj.weight", "BF16", {kw, g.kda_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "A_log", "F32", {g.kda_num_heads}));
+  out.push_back(MakeZeroTensor(ap + "b_proj.weight", "BF16", {g.kda_num_heads, g.hidden_size}));
+  out.push_back(MakeZeroTensor(ap + "conv1d.weight", "BF16", {3 * kw, 1, g.kda_short_conv_kernel}));
+  out.push_back(MakeZeroTensor(ap + "dt_bias", "F32", {kw}));
+}
+
+void AddMlaTensors(std::vector<TensorSpec>& out, const std::string& lp, const Glm5NextGeometry& g, bool exl3) {
+  const std::string ap = lp + "self_attn.";
+  AddLinear(out, ap + "q_a_proj", g.hidden_size, g.q_lora_rank, exl3, 4, false);
+  out.push_back(MakeZeroTensor(ap + "q_a_layernorm.weight", "F32", {g.q_lora_rank}));
+  AddLinear(out, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), exl3, 4, false);
+  AddLinear(out, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank, exl3, 4, false);
+  out.push_back(MakeZeroTensor(ap + "kv_a_layernorm.weight", "F32", {g.kv_lora_rank}));
+  out.push_back(MakeZeroTensor(ap + "kv_b_proj.weight", "BF16",
+                               {g.num_attention_heads * (g.qk_nope_head_dim + g.v_head_dim), g.kv_lora_rank}));
+  AddLinear(out, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, 4, false);
+  AddLinear(out, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, 4, false);
+  out.push_back(MakeZeroTensor(ap + "indexer.wk.weight", "BF16", {g.index_head_dim, g.hidden_size}));
+  out.push_back(MakeZeroTensor(ap + "indexer.k_norm.weight", "F32", {g.index_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "indexer.k_norm.bias", "F32", {g.index_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "indexer.weights_proj.weight", "F32", {g.index_n_heads, g.hidden_size}));
+  out.push_back(MakeZeroTensor(ap + "indexer.index_kpool_compress_ape", "F32", {g.index_kpool, g.index_head_dim}));
+  out.push_back(MakeZeroTensor(ap + "indexer.index_kpool_compress_gate", "F32", {g.index_kpool, g.index_head_dim}));
+}
+
+void AddMoeTensors(std::vector<TensorSpec>& out, const std::string& lp, const Glm5NextGeometry& g, bool exl3) {
+  const std::string mp = lp + "mlp.";
+  out.push_back(MakeZeroTensor(mp + "gate.weight", "F32", {g.n_routed_experts, g.hidden_size}));
+  out.push_back(MakeZeroTensor(mp + "gate.e_score_correction_bias", "F32", {g.n_routed_experts}));
+  const int sw = g.n_shared_experts * g.moe_intermediate_size;
+  AddLinear(out, mp + "shared_experts.gate_proj", g.hidden_size, sw, exl3, 4, false);
+  AddLinear(out, mp + "shared_experts.up_proj", g.hidden_size, sw, exl3, 4, false);
+  AddLinear(out, mp + "shared_experts.down_proj", sw, g.hidden_size, exl3, 4, false);
+  for (int e = 0; e < g.n_routed_experts; ++e) {
+    const std::string ep = mp + "experts." + std::to_string(e) + ".";
+    AddLinear(out, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, 3, false);
+    AddLinear(out, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, 3, false);
+    AddLinear(out, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, 3, false);
+  }
+}
+
+std::vector<TensorSpec> BuildSyntheticPack(const Glm5NextConfig& cfg, bool exl3, bool include_qkv_fallback) {
+  const auto& g = cfg.geom;
+  std::vector<TensorSpec> out;
+  out.push_back(MakeZeroTensor("model.language_model.embed_tokens.weight", "BF16", {g.vocab_size, g.hidden_size}));
+  out.push_back(MakeZeroTensor("model.language_model.norm.weight", "F32", {g.hidden_size}));
+  AddLinear(out, "lm_head", g.hidden_size, g.vocab_size, exl3, 6, false);
+
+  for (int l = 0; l < g.num_hidden_layers; ++l) {
+    const std::string lp = LayerPrefix(l);
+    if (g.mhc) {
+      const int64_t n = g.hc_mult;
+      for (const char* tag : {"hc_attn_", "hc_ffn_"}) {
+        out.push_back(MakeZeroTensor(lp + tag + "base", "F32", {n, n + 2}));
+        out.push_back(MakeZeroTensor(lp + tag + "fn", "F32", {n * (n + 2), n * g.hidden_size}));
+        out.push_back(MakeZeroTensor(lp + tag + "scale", "F32", {3}));
+      }
+    }
+    out.push_back(MakeZeroTensor(lp + "input_layernorm.weight", "F32", {g.hidden_size}));
+    out.push_back(MakeZeroTensor(lp + "post_attention_layernorm.weight", "F32", {g.hidden_size}));
+    if (cfg.layer_types[static_cast<size_t>(l)] == LayerKind::kLinearKda) {
+      AddKdaTensors(out, lp, g, exl3);
+    } else {
+      AddMlaTensors(out, lp, g, exl3);
+    }
+    if (cfg.mlp_layer_types[static_cast<size_t>(l)] == MlpKind::kDense) {
+      AddLinear(out, lp + "mlp.gate_proj", g.hidden_size, g.intermediate_size, exl3, 4, false);
+      AddLinear(out, lp + "mlp.up_proj", g.hidden_size, g.intermediate_size, exl3, 4, false);
+      AddLinear(out, lp + "mlp.down_proj", g.intermediate_size, g.hidden_size, exl3, 4, false);
+    } else {
+      AddMoeTensors(out, lp, g, exl3);
+    }
+  }
+
+  for (int m = 0; m < g.num_nextn_predict_layers; ++m) {
+    const std::string lp = LayerPrefix(g.num_hidden_layers + m);
+    out.push_back(MakeZeroTensor(lp + "enorm.weight", "F32", {g.hidden_size}));
+    out.push_back(MakeZeroTensor(lp + "hnorm.weight", "F32", {g.hidden_size}));
+    AddLinear(out, lp + "eh_proj", 2 * g.hidden_size, g.hidden_size, exl3, 4, false);
+    out.push_back(MakeZeroTensor(lp + "shared_head.norm.weight", "F32", {g.hidden_size}));
+    out.push_back(MakeZeroTensor(lp + "input_layernorm.weight", "F32", {g.hidden_size}));
+    out.push_back(MakeZeroTensor(lp + "post_attention_layernorm.weight", "F32", {g.hidden_size}));
+    AddMlaTensors(out, lp, g, exl3);
+    AddMoeTensors(out, lp, g, exl3);
+  }
+
+  if (cfg.has_vision) {
+    const auto& v = cfg.vision;
+    out.push_back(MakeZeroTensor("model.visual.patch_embed.proj.weight", "BF16",
+                                 {v.hidden_size, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size}));
+    out.push_back(MakeZeroTensor("model.visual.patch_embed.proj.bias", "BF16", {v.hidden_size}));
+    for (int b = 0; b < v.depth; ++b) {
+      const std::string bp = VisionBlockPrefix(b);
+      out.push_back(MakeZeroTensor(bp + "norm1.weight", "F32", {v.hidden_size}));
+      out.push_back(MakeZeroTensor(bp + "norm2.weight", "F32", {v.hidden_size}));
+      out.push_back(MakeZeroTensor(bp + "attn.q_norm.weight", "F32", {v.HeadDim()}));
+      out.push_back(MakeZeroTensor(bp + "attn.k_norm.weight", "F32", {v.HeadDim()}));
+      if (exl3) {
+        AddLinear(out, bp + "attn.q_proj", v.hidden_size, v.hidden_size, true, 4, v.attention_bias);
+        AddLinear(out, bp + "attn.k_proj", v.hidden_size, v.hidden_size, true, 4, v.attention_bias);
+        AddLinear(out, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, 4, v.attention_bias);
+        if (include_qkv_fallback) {
+          out.push_back(MakeZeroTensor(bp + "attn.qkv.weight", "BF16", {3 * v.hidden_size, v.hidden_size}));
+          if (v.attention_bias) out.push_back(MakeZeroTensor(bp + "attn.qkv.bias", "BF16", {3 * v.hidden_size}));
+        }
+      } else {
+        out.push_back(MakeZeroTensor(bp + "attn.qkv.weight", "BF16", {3 * v.hidden_size, v.hidden_size}));
+        if (v.attention_bias) out.push_back(MakeZeroTensor(bp + "attn.qkv.bias", "BF16", {3 * v.hidden_size}));
+      }
+      AddLinear(out, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, 4, v.attention_bias);
+      AddLinear(out, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, 4, v.attention_bias);
+      AddLinear(out, bp + "mlp.up_proj", v.hidden_size, v.intermediate_size, exl3, 4, v.attention_bias);
+      AddLinear(out, bp + "mlp.down_proj", v.intermediate_size, v.hidden_size, exl3, 4, v.attention_bias);
+    }
+    out.push_back(MakeZeroTensor("model.visual.post_layernorm.weight", "F32", {v.hidden_size}));
+    out.push_back(MakeZeroTensor("model.visual.downsample.weight", "BF16",
+                                 {v.out_hidden_size, v.hidden_size, v.spatial_merge_size, v.spatial_merge_size}));
+    out.push_back(MakeZeroTensor("model.visual.downsample.bias", "BF16", {v.out_hidden_size}));
+    AddLinear(out, "model.visual.merger.proj", v.out_hidden_size, v.out_hidden_size, exl3, 4, false);
+    out.push_back(MakeZeroTensor("model.visual.merger.post_projection_norm.weight", "F32", {v.out_hidden_size}));
+    out.push_back(MakeZeroTensor("model.visual.merger.post_projection_norm.bias", "F32", {v.out_hidden_size}));
+    AddLinear(out, "model.visual.merger.gate_proj", v.out_hidden_size, v.projection_intermediate_size, exl3, 4, false);
+    AddLinear(out, "model.visual.merger.up_proj", v.out_hidden_size, v.projection_intermediate_size, exl3, 4, false);
+    AddLinear(out, "model.visual.merger.down_proj", v.projection_intermediate_size, v.out_hidden_size, exl3, 4, false);
+  }
+  return out;
+}
+
+void TestExact151554Inventory() {
+  Glm5NextConfig full;
+  full.geom = kGlm5NextFlash;
+  full.has_vision = true;
+  full.vision = kGlm5NextVision;
+  full.layer_types = full.geom.DefaultLayerTypes();
+  full.mlp_layer_types = full.geom.DefaultMlpTypes();
+
+  const auto names = ExpectedGlm5NextTensorNames(full, /*exl3_pack=*/true, /*include_vision_qkv_fallback=*/true);
+  Expect(names.size() == 151554, "full EXL3 multimodal inventory must match exact 151,554 checkpoint tensors");
+  std::unordered_set<std::string> uniq(names.begin(), names.end());
+  Expect(uniq.size() == 151554, "every tensor name in the 151,554 inventory must be unique");
+
+  // Spot-check key names across non-layer, KDA, MLA+DSA, dense MLP, MoE, MTP layer 45, and vision.
+  Expect(uniq.count("lm_head.mul1") == 1, "lm_head.mul1 present");
+  Expect(uniq.count("model.language_model.embed_tokens.weight") == 1, "embed_tokens present");
+  Expect(uniq.count("model.language_model.layers.0.hc_attn_base") == 1, "layer 0 hc_attn_base present");
+  Expect(uniq.count("model.language_model.layers.0.self_attn.qkv_proj.trellis") == 1, "layer 0 KDA qkv_proj");
+  Expect(uniq.count("model.language_model.layers.0.mlp.gate_proj.trellis") == 1, "layer 0 dense MLP");
+  Expect(uniq.count("model.language_model.layers.3.self_attn.indexer.wq_b.trellis") == 1, "layer 3 DSA indexer");
+  Expect(uniq.count("model.language_model.layers.3.mlp.experts.287.down_proj.trellis") == 1, "layer 3 expert 287");
+  Expect(uniq.count("model.language_model.layers.45.eh_proj.trellis") == 1, "layer 45 MTP eh_proj");
+  Expect(uniq.count("model.language_model.layers.45.hc_attn_base") == 0, "layer 45 MTP has no hc_attn_base");
+  Expect(uniq.count("model.visual.blocks.23.attn.q_proj.trellis") == 1, "vision block 23 EXL3 q_proj");
+  Expect(uniq.count("model.visual.blocks.23.attn.qkv.weight") == 1, "vision block 23 fallback qkv.weight");
+  Expect(uniq.count("model.visual.merger.post_projection_norm.bias") == 1, "vision merger norm bias");
+
+  Expect(IsStrictFp32Tensor("model.language_model.layers.0.hc_attn_fn"), "hc_attn_fn strict FP32");
+  Expect(IsStrictFp32Tensor("model.language_model.layers.0.self_attn.A_log"), "A_log strict FP32");
+  Expect(IsStrictFp32Tensor("model.language_model.layers.3.mlp.gate.e_score_correction_bias"), "router bias FP32");
+  Expect(IsStrictFp32Tensor("model.language_model.layers.3.self_attn.indexer.index_kpool_compress_gate"),
+         "indexer compress gate FP32");
+  Expect(!IsStrictFp32Tensor("model.language_model.layers.0.mlp.gate_proj.trellis"), "EXL3 trellis not strict FP32");
+}
+
+void TestSyntheticExl3AndDensePacks() {
+  const Glm5NextConfig cfg = MakeExl3TinyConfig();
+  const auto tmp_root = std::filesystem::temp_directory_path() / "crucible_glm5next_pack_test";
+  std::filesystem::remove_all(tmp_root);
+
+  // 1. Valid EXL3 pack with redundant vision attn.qkv.{weight,bias}.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/true);
+    // Write known float values into norm.weight and test LoadTensorF32.
+    for (auto& t : tensors) {
+      if (t.name == "model.language_model.norm.weight") {
+        std::vector<float> vals(static_cast<size_t>(cfg.geom.hidden_size));
+        for (size_t i = 0; i < vals.size(); ++i) vals[i] = 1.0f + 0.01f * float(i);
+        std::memcpy(t.data.data(), vals.data(), vals.size() * sizeof(float));
+      }
+      if (t.name == "model.language_model.layers.0.hc_attn_scale") {
+        // Test F16 upcast tracking on a strict-FP32 tensor.
+        t.dtype = "F16";
+        t.data.assign(3 * 2, 0);
+      }
+    }
+    const auto dir = tmp_root / "exl3_valid";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
+    Expect(sum.format == PackFormat::kExl3Mul1, "detected EXL3 mul1 format");
+    Expect(sum.num_layers_validated == cfg.geom.num_hidden_layers, "all trunk layers validated");
+    Expect(sum.num_mtp_layers_validated == 1, "MTP layer validated");
+    Expect(sum.num_vision_blocks_validated == cfg.vision.depth, "all vision blocks validated");
+    Expect(sum.vision_exl3_split_blocks == cfg.vision.depth, "vision EXL3 split QKV detected");
+    Expect(sum.vision_qkv_fallback_blocks == cfg.vision.depth, "vision redundant QKV validated");
+    Expect(sum.fp16_to_fp32_upcasts == 1, "F16 strict-FP32 upcast counted");
+    Expect(sum.total_tensors_validated == tensors.size(), "exact tensor count validated");
+
+    const auto loaded = LoadTensorF32(ck, "model.language_model.norm.weight",
+                                      static_cast<size_t>(cfg.geom.hidden_size));
+    Expect(std::fabs(loaded[5] - 1.05f) < 1e-6f, "LoadTensorF32 round-trip exact");
+  }
+
+  // 2. Valid dense BF16 pack.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/false, /*include_qkv_fallback=*/false);
+    const auto dir = tmp_root / "dense_valid";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
+    Expect(sum.format == PackFormat::kDenseBf16, "detected dense BF16 format");
+    Expect(sum.linears.empty(), "dense pack has no EXL3 linears");
+    Expect(sum.vision_qkv_fallback_blocks == cfg.vision.depth, "dense vision QKV validated");
+    Expect(sum.total_tensors_validated == tensors.size(), "all dense tensors validated");
+  }
+
+  // 3. Fail closed on missing required tensor.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [](const TensorSpec& t) {
+                                   return t.name == "model.language_model.layers.3.self_attn.indexer.wq_b.trellis";
+                                 }),
+                  tensors.end());
+    const auto dir = tmp_root / "exl3_missing";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "missing DSA indexer.wq_b.trellis");
+  }
+
+  // 4. Fail closed on bad mul1 codebook marker.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    for (auto& t : tensors) {
+      if (t.name == "lm_head.mul1") {
+        const uint32_t bad = 0xDEADBEEFu;
+        std::memcpy(t.data.data(), &bad, 4);
+      }
+    }
+    const auto dir = tmp_root / "exl3_bad_mul1";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "bad mul1 marker");
+  }
+
+  // 5. Fail closed on unsupported .out_scales tensor.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    tensors.push_back(MakeZeroTensor("lm_head.out_scales", "F16", {cfg.geom.vocab_size}));
+    const auto dir = tmp_root / "exl3_out_scales";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "unsupported unfused out_scales");
+  }
+
+  // 6. Fail closed on KDA f_a_proj / f_b_proj inner-rank mismatch.
+  {
+    auto tensors = BuildSyntheticPack(cfg, /*exl3=*/true, /*include_qkv_fallback=*/false);
+    for (auto& t : tensors) {
+      if (t.name == "model.language_model.layers.0.self_attn.f_b_proj.weight") {
+        t = MakeZeroTensor(t.name, "BF16", {cfg.geom.KdaProjWidth(), cfg.geom.kda_head_dim - 2});
+      }
+    }
+    const auto dir = tmp_root / "exl3_kda_rank_mismatch";
+    WriteSafetensorsCheckpoint(dir, tensors);
+    st::Checkpoint ck(dir.string());
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, cfg); }, "KDA f_a/f_b inner rank mismatch");
+  }
+
+  std::filesystem::remove_all(tmp_root);
+}
+
+}  // namespace
+
+int main() {
+  TestExact151554Inventory();
+  TestSyntheticExl3AndDensePacks();
+  std::cout << "test_glm5next_pack_reader: PASS (151,554 inventory exact + EXL3/dense fail-closed validated)\n";
+  return 0;
+}
