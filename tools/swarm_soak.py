@@ -36,8 +36,8 @@ from swarm_soak_lib import (
     CHARS_PER_TOKEN, FAULT_CLASSES, chaos_schedule, child_pids, evaluate_soak,
     fetch_json, gpu_memory_mib, host_header, http_target, in_blocked_day_window, make_png_data_url,
     memavailable_mib, memtotal_mib, oversized_tool_spec, percentile, post_chat_stream,
-    rss_slope_mib_per_hour, strict_json_schema, synthetic_lines, tool_specs, tree_rss_mib,
-    validate_target_port,
+    rss_slope_mib_per_hour, strict_json_schema, synthetic_lines, tool_specs,
+    tree_rss_breakdown_mib, tree_rss_mib, validate_target_port,
 )
 
 PORT = 8794
@@ -290,6 +290,9 @@ class _SwarmStats:
         self.cache_hits = self.cache_misses = self.zero_cache_failures = 0
         self.replay_hits = self.replay_misses = 0
         self.replay_by_kind = {"long": {"hits": 0, "misses": 0}, "short": {"hits": 0, "misses": 0}}
+        self.non_cacheable_replies = 0
+        self.non_cacheable_by_kind = {"long": 0, "short": 0}
+        self.turns_by_kind = {"long": 0, "short": 0}
         self.ttfts_s, self.itls_ms = deque(maxlen=4096), deque(maxlen=4096)
         self.inflight, self.chaos_log = {}, []
         self.stuck_slots = self.canary_probes = self.canary_drifts = 0
@@ -829,6 +832,11 @@ def _worker_sys_tokens(kind: str, scale: float) -> int:
     return max(32, int(base * scale))
 
 
+def _content_is_replay_exact(content: str) -> bool:
+    """True when content survives Qwen4 lstrip/rstrip and has no truncated-UTF-8 replacement char."""
+    return content == content.strip() and "\ufffd" not in content
+
+
 def _append_assistant_reply(turn_messages, res):
     """Append assistant reply (preserving reasoning_content and tool_calls) and report cacheability."""
     raw_calls = res.get("tool_calls") or []
@@ -849,7 +857,8 @@ def _append_assistant_reply(turn_messages, res):
             dict(role="tool", tool_call_id=c["id"], name=c["function"]["name"], content='{"status":"ok"}')
             for c in calls
         ]
-        return turn_messages + [asst] + tool_msgs, True
+        cacheable = ((not content) or _content_is_replay_exact(content)) and ("\ufffd" not in reasoning)
+        return turn_messages + [asst] + tool_msgs, cacheable
     if not content.strip():
         # Synthetic "ok" (or whitespace-only / unclosed thinking) diverges from the engine's saved tail.
         asst = dict(role="assistant", content="ok")
@@ -859,7 +868,7 @@ def _append_assistant_reply(turn_messages, res):
     asst = dict(role="assistant", content=content)
     if reasoning:
         asst["reasoning_content"] = reasoning
-    return turn_messages + [asst], True
+    return turn_messages + [asst], _content_is_replay_exact(content) and ("\ufffd" not in reasoning)
 
 
 def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Event,
@@ -918,6 +927,8 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
                 stats.healthy_errors += 1
             else:
                 stats.healthy_turns += 1
+                if kind != "vision":
+                    stats.turns_by_kind[kind] = stats.turns_by_kind.get(kind, 0) + 1
                 if res["ttft_s"] is not None:
                     stats.ttfts_s.append(res["ttft_s"])
                 stats.itls_ms.extend(res["itls_ms"])
@@ -944,6 +955,10 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
             messages, cacheable = _append_assistant_reply(turn_messages, res)
             if not cacheable:
                 prev_prompt_tokens = 0
+                if kind != "vision":
+                    with stats.lock:
+                        stats.non_cacheable_replies += 1
+                        stats.non_cacheable_by_kind[kind] = stats.non_cacheable_by_kind.get(kind, 0) + 1
             if len(messages) >= 13:
                 messages, prev_prompt_tokens = [sys_msg], 0
         turn_idx += 1
@@ -970,10 +985,24 @@ def _telemetry_record(elapsed_s, cfg: SwarmConfig, stats: _SwarmStats, manager: 
             chaos_events=stats.chaos_events, cache_hits=stats.cache_hits,
             cache_misses=stats.cache_misses, canary_drifts=stats.canary_drifts,
         )
+    restart_epoch, restarting_count = stats.restart_state()
+    empty_rss = dict(rss_mib=None, rss_anon_mib=None, rss_file_mib=None, rss_shmem_mib=None, rss_heap_mib=None)
+    if manager is not None and not manager.restarting.is_set() and restarting_count == 0:
+        srv_pid = manager.pid
+        rss = tree_rss_breakdown_mib(srv_pid)
+        end_epoch, end_restarting = stats.restart_state()
+        if end_epoch != restart_epoch or end_restarting > 0 or manager.restarting.is_set():
+            srv_pid = None
+            rss = empty_rss
+    else:
+        srv_pid = None
+        rss = empty_rss
     # Compute percentiles outside stats.lock and avoid measuring driver PID RSS in --url mode (review S-M1).
     return dict(
         ts_utc=datetime.now(timezone.utc).isoformat(), elapsed_s=round(elapsed_s, 2),
-        rss_mib=tree_rss_mib(manager.pid) if manager is not None else None,
+        rss_mib=rss["rss_mib"], rss_anon_mib=rss["rss_anon_mib"], rss_file_mib=rss["rss_file_mib"],
+        rss_shmem_mib=rss["rss_shmem_mib"], rss_heap_mib=rss["rss_heap_mib"],
+        server_pid=srv_pid, restart_epoch=restart_epoch,
         mem_available_mib=memavailable_mib(), gpu_vram_mib=vram_mib, gpu_gtt_mib=gtt_mib,
         health=health, http_status_counts=counts,
         ttft_p50_s=percentile(ttfts_copy, 50), ttft_p99_s=percentile(ttfts_copy, 99),
@@ -984,18 +1013,33 @@ def _telemetry_record(elapsed_s, cfg: SwarmConfig, stats: _SwarmStats, manager: 
 
 def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_path,
                   stopped_by_day_window=False, stopped_by_signal=False):
+    elapsed_s = round(time.monotonic() - started, 2)
     mem_vals = [s["mem_available_mib"] for s in samples if s.get("mem_available_mib") is not None]
     replay_total = stats.replay_hits + stats.replay_misses
     replay_rate = round(stats.replay_hits / replay_total, 4) if replay_total > 0 else None
     replay_by_kind = {k: dict(v) for k, v in stats.replay_by_kind.items() if v["hits"] + v["misses"] > 0}
+    nv_turns_by_kind = {k: v for k, v in stats.turns_by_kind.items() if v > 0}
+    nc_by_kind = {k: v for k, v in stats.non_cacheable_by_kind.items()
+                  if stats.turns_by_kind.get(k, 0) > 0 or v > 0}
+    rss_heap_slope = rss_slope_mib_per_hour(samples, start_elapsed_s=cfg.rss_slope_start_s, metric_key="rss_heap_mib")
+    rss_anon_slope = rss_slope_mib_per_hour(samples, start_elapsed_s=cfg.rss_slope_start_s, metric_key="rss_anon_mib")
+    rss_total_slope = rss_slope_mib_per_hour(samples, start_elapsed_s=cfg.rss_slope_start_s, metric_key="rss_mib")
+    rss_slope = (
+        rss_heap_slope if rss_heap_slope is not None
+        else (rss_anon_slope if rss_anon_slope is not None else rss_total_slope)
+    )
+    rss_slope_required = manager is not None and elapsed_s >= (cfg.rss_slope_start_s + 60.0)
     summary = dict(
-        elapsed_s=round(time.monotonic() - started, 2),
+        elapsed_s=elapsed_s,
         healthy_turns=stats.healthy_turns, healthy_errors=stats.healthy_errors,
         chaos_events=stats.chaos_events, chaos_failures=stats.chaos_failures,
         cache_hits=stats.cache_hits, cache_misses=stats.cache_misses,
         zero_cache_failures=stats.zero_cache_failures,
         replay_hits=stats.replay_hits, replay_misses=stats.replay_misses,
         replay_hit_rate=replay_rate, replay_by_kind=replay_by_kind,
+        non_cacheable_replies=stats.non_cacheable_replies,
+        non_cacheable_by_kind=nc_by_kind,
+        non_vision_turns_by_kind=nv_turns_by_kind,
         http_status_counts=dict(stats.http_counts), http_500_count=stats.http_counts["500"],
         ttft_p50_s=percentile(list(stats.ttfts_s), 50), ttft_p99_s=percentile(list(stats.ttfts_s), 99),
         itl_p50_ms=percentile(list(stats.itls_ms), 50), itl_p99_ms=percentile(list(stats.itls_ms), 99),
@@ -1004,7 +1048,11 @@ def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_p
         fatal_errors=stats.fatal_errors, unexpected_restarts=stats.unexpected_restarts,
         lease_mismatches=stats.lease_mismatches, worker_exceptions=stats.worker_exceptions,
         shutdown_failures=manager.shutdown_failures if manager is not None else 0,
-        rss_slope_mib_per_hour=rss_slope_mib_per_hour(samples, start_elapsed_s=cfg.rss_slope_start_s),
+        rss_slope_mib_per_hour=rss_slope,
+        rss_heap_slope_mib_per_hour=rss_heap_slope,
+        rss_anon_slope_mib_per_hour=rss_anon_slope,
+        rss_total_slope_mib_per_hour=rss_total_slope,
+        rss_slope_required=rss_slope_required,
         min_mem_available_mib=min(mem_vals) if mem_vals else None,
         telemetry_samples=len(samples),
     )
