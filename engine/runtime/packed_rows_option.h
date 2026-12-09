@@ -8,9 +8,12 @@ static_assert(crucible::kMaxRows == 8 && crucible::kPackedRows == 32, "the messa
 
 namespace crucible {
 
-// Decoders from which an automatic pass may use up to kPackedRows rows. A sweep on
+// Decoders from which an automatic pass may use up to kDefaultPackedRows rows. A sweep on
 // 2026-10-09 measured wide passes at -2 to -3% with 2 or 3 sessions and +4 to +26% with 4 to 8 sessions.
+// 2026-12-09 12x256K silicon ABAB measured 16 rows (+10.7% over 32 rows) because R > 16 splits dense GEMVs;
+// keep automatic default at 16 while allowing explicit CRUCIBLE_PACKED_ROWS=8..32 up to kPackedRows.
 constexpr int kWideDecoders = 4;
+constexpr int kDefaultPackedRows = 16;
 
 // rows: the row cap of a pass. wide_from: 0 for a fixed cap; else passes with fewer decoders use kMaxRows.
 struct PackedRowsSetting {
@@ -18,12 +21,12 @@ struct PackedRowsSetting {
   bool operator==(const PackedRowsSetting&) const = default;
 };
 
-// Unset or empty: automatic (kPackedRows from kWideDecoders decoders, else kMaxRows; BatchSession::SetPassRows
+// Unset or empty: automatic (kDefaultPackedRows from kWideDecoders decoders, else kMaxRows; BatchSession::SetPassRows
 // falls back to kMaxRows where wide passes cannot run). Otherwise a plain decimal from kMaxRows to kPackedRows:
 // a fixed cap, which needs an engine that runs it (Engine::MaxPassRows). The rows change only how many drafts
 // each request proposes, never a request's output.
 inline PackedRowsSetting PackedRowsOption(const char* value) {
-  if (!value || !*value) return {kPackedRows, kWideDecoders};
+  if (!value || !*value) return {kDefaultPackedRows, kWideDecoders};
   const std::string text(value);
   int rows = 0;
   for (const char c : text) {

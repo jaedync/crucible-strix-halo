@@ -92,8 +92,8 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
   }
   } catch (const std::exception&) { return false; }
   if (o.prefill_rows == kPrefillAuto && o.chunk_set) o.prefill_rows = 0;
-  // Adaptive DFlash2 trimming is opt-in until selector margins are calibrated on GPU.
-  if (!o.dflash.empty() && !o.draft_q_set) o.draft_q = 0.f;
+  // Calibrated default adaptive DFlash2 verify depth (0.15f); explicit --draft-q 0 disables trimming.
+  if (!o.dflash.empty() && !o.draft_q_set) o.draft_q = crucible::kDFlashDefaultDraftQ;
   return true;
 }
 
@@ -218,13 +218,13 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (eng.HasDFlash2()) {
     const bool full_head = (o.draft_head == "full");
-    const float draft_q = o.draft_q_set ? o.draft_q : 0.f;
+    const float draft_q = o.draft_q_set ? o.draft_q : crucible::kDFlashDefaultDraftQ;
     const float draft_margin = o.draft_margin;
     options.dflash_block = crucible::qwen4::kDFlashBlock;
     options.dflash_draft = [&eng, full_head, draft_q, draft_margin](
                                int anchor, int cur_pos, int limit, std::vector<float>* margins) {
       const auto props = eng.DFlashDraft(anchor, cur_pos, full_head);
-      // Cut at the first negative id (NaN drafter row) and apply adaptive verify depth only when opted in.
+      // Cut at the first negative id (NaN drafter row) and apply calibrated adaptive verify depth.
       const int k = std::min(limit, crucible::DFlashAdaptiveProposalCount(
                                         props.tokens.data(), props.margins.data(), int(props.tokens.size()),
                                         draft_q, draft_margin));

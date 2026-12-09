@@ -456,9 +456,9 @@ fn test_a_payload_without_spec_still_counts_one_row_each() {
 }
 
 #[test]
-fn test_the_default_pass_is_32_rows_from_4_decoders() {
-    // CRUCIBLE_PACKED_ROWS unset: engine/runtime/packed_rows_option.h, 32 rows from 4 decoders, else 8.
-    assert_eq!(pass_rows("verify_step", &[7, 7, 7, 7], "", 8), (vec![32], vec![4]));
+fn test_the_default_pass_is_16_rows_from_4_decoders() {
+    // CRUCIBLE_PACKED_ROWS unset: engine/runtime/packed_rows_option.h, 16 rows from 4 decoders, else 8.
+    assert_eq!(pass_rows("verify_step", &[7, 7, 7, 7], "", 8), (vec![16], vec![4]));
     assert_eq!(pass_rows("verify_step", &[7, 7, 7], "", 8), (vec![8], vec![3]));
     assert_eq!(pass_rows("verify_step", &[0, 0, 0, 0], "", 8), (vec![4], vec![4]));
     assert_eq!(pass_rows("verify_step", &[7, 7, 7, 7], "", 3), (vec![8], vec![4]));

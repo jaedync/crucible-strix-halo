@@ -50,12 +50,12 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
       const bool full_head = (o.draft_head == "full");
       const auto props = eng.DFlashDraft(gen.back(), static_cast<int>(base), full_head);
       st.End(StepsT::kMtpFirst, dflash_block);
-      // Cut at the first negative id (NaN drafter row) and trim low-confidence tail proposals only when
-      // draft_q (explicitly opted in on --dflash) or draft_margin is active: zero drafts run a plain verify step.
+      // Cut at the first negative id (NaN drafter row) and apply calibrated adaptive verify depth
+      // (default kDFlashDefaultDraftQ = 0.15f; explicit --draft-q 0 disables trimming).
       if constexpr (requires { props.tokens; props.margins; }) {
         float dq = 0.f, dm = 0.f;
         if constexpr (requires { o.draft_q_set; o.draft_q; })
-          dq = o.draft_q_set ? static_cast<float>(o.draft_q) : 0.f;
+          dq = o.draft_q_set ? static_cast<float>(o.draft_q) : kDFlashDefaultDraftQ;
         else if constexpr (requires { o.draft_q; })
           dq = static_cast<float>(o.draft_q);
         if constexpr (requires { o.draft_margin; }) dm = static_cast<float>(o.draft_margin);

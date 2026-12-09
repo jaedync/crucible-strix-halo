@@ -1,6 +1,7 @@
 // Parse resident startup switches before the model allocates device memory.
 #pragma once
 #include "serve_protocol.h"
+#include "../runtime/draft_accept.h"
 #include "../runtime/rope_mode.h"
 #include <charconv>
 #include <span>
@@ -78,8 +79,9 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
     } else throw std::runtime_error("unknown serve option");
   }
   settings.draft_q_set = seen.count("--draft-q") != 0;
-  // Adaptive DFlash2 trimming is opt-in until selector margins are calibrated on GPU.
-  if (!settings.dflash.empty() && !settings.draft_q_set) settings.policy.draft_q = 0.0;
+  // Calibrated default adaptive DFlash2 verify depth (0.15); explicit --draft-q 0 disables trimming.
+  if (!settings.dflash.empty() && !settings.draft_q_set)
+    settings.policy.draft_q = static_cast<double>(kDFlashDefaultDraftQ);
   CheckRopeContext(settings.ctx, RopeSettingFromEnv(), "serve context");
   if (settings.cache_mib < 0 || settings.cache_mib > kServeMaxCacheMib ||
       settings.prefill_rows < kServePrefillAuto || settings.prefill_rows > kServeMaxPrefillRows)

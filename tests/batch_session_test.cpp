@@ -1434,10 +1434,10 @@ int main() {
         assert(total <= std::max(rows, n));
       }
   // Pass rows (CRUCIBLE_PACKED_ROWS): unset or empty is automatic (16 rows from 4 decoders, else 8); a value
-  // 8..16 is a fixed cap, as before; 9..16 only when the engine can run such passes.
+  // 8..32 is a fixed cap; 9..32 only when the engine can run such passes.
   using Setting = crucible::PackedRowsSetting;
-  assert((crucible::PackedRowsOption(nullptr) == Setting{crucible::kPackedRows, crucible::kWideDecoders}));
-  assert((crucible::PackedRowsOption("") == Setting{crucible::kPackedRows, crucible::kWideDecoders}));
+  assert((crucible::PackedRowsOption(nullptr) == Setting{crucible::kDefaultPackedRows, crucible::kWideDecoders}));
+  assert((crucible::PackedRowsOption("") == Setting{crucible::kDefaultPackedRows, crucible::kWideDecoders}));
   assert((crucible::PackedRowsOption("8") == Setting{8, 0}) && (crucible::PackedRowsOption("16") == Setting{16, 0}) &&
          (crucible::PackedRowsOption("12") == Setting{12, 0}) && (crucible::PackedRowsOption("32") == Setting{32, 0}));
   assert(crucible::kWideDecoders == 4);

@@ -206,6 +206,21 @@ void TestServeDFlashSettings() {
   std::vector<std::string_view> ok_args{"--dflash", "/tmp/dflash2"};
   auto s = ParseServeSettings(ok_args);
   assert(s.dflash == "/tmp/dflash2");
+  assert(!s.draft_q_set);
+  assert(std::fabs(s.policy.draft_q - static_cast<double>(kDFlashDefaultDraftQ)) < 1e-6);
+
+  // Explicit --draft-q 0 disables DFlash2 adaptive trimming.
+  std::vector<std::string_view> opt_out{"--dflash", "/tmp/dflash2", "--draft-q", "0"};
+  auto s0 = ParseServeSettings(opt_out);
+  assert(s0.draft_q_set);
+  assert(s0.policy.draft_q == 0.0);
+
+  // Non-DFlash2 MTP keeps its existing 0.30 default.
+  std::vector<std::string_view> mtp_args{};
+  auto sm = ParseServeSettings(mtp_args);
+  assert(sm.dflash.empty());
+  assert(!sm.draft_q_set);
+  assert(std::fabs(sm.policy.draft_q - 0.30) < 1e-6);
 
   bool threw_cache = false;
   try {

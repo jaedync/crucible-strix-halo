@@ -23,8 +23,9 @@ use std::sync::Arc;
 pub const SMALL_ROW_CHUNK: i64 = 8;
 /// server/batch_backend.py: SPEC_SPAN_MAX (kSpecSpanMax of engine/runtime/spec_span.h)
 pub const SPEC_SPAN_MAX: usize = 13;
-/// server/batch_backend.py: PASS_ROWS, PACKED_ROWS, WIDE_DECODERS (engine/runtime/packed_rows_option.h)
+/// server/batch_backend.py: PASS_ROWS, DEFAULT_PACKED_ROWS, PACKED_ROWS, WIDE_DECODERS (engine/runtime/packed_rows_option.h)
 pub const PASS_ROWS: i64 = 8;
+pub const DEFAULT_PACKED_ROWS: i64 = 16;
 pub const PACKED_ROWS: i64 = 32;
 pub const WIDE_DECODERS: i64 = 4;
 /// server/batch_backend.py: KEEP_SECONDS
@@ -65,7 +66,7 @@ pub fn spec_span_rows(setting: &str) -> usize {
 /// server/batch_backend.py: pass_row_cap. The most rows that a pass of this many decoders holds.
 pub fn pass_row_cap(setting: &str, decoders: i64, slots: i64) -> i64 {
     if setting.is_empty() {
-        return if decoders >= WIDE_DECODERS && slots >= WIDE_DECODERS { PACKED_ROWS } else { PASS_ROWS };
+        return if decoders >= WIDE_DECODERS && slots >= WIDE_DECODERS { DEFAULT_PACKED_ROWS } else { PASS_ROWS };
     }
     if setting.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(n) = setting.parse::<i64>() {

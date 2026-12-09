@@ -15,6 +15,10 @@ constexpr float kDraftNextPrior = 0.75f;  // typical acceptance of a draft not y
 
 namespace crucible {
 
+// Calibrated default draft_q for --dflash (2026-12-09 silicon sweep: +8.0% code greedy, +26.3% prose greedy,
+// +15.1%/+22.2% sampled at 100% parity; explicit --draft-q 0 disables trimming). Non-DFlash2 MTP stays at 0.30.
+inline constexpr float kDFlashDefaultDraftQ = 0.15f;
+
 inline int DFlashProposalCount(const int* tokens, int n) {
   int k = 0;
   while (k < n && tokens[k] >= 0) ++k;
