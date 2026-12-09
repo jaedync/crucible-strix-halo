@@ -55,7 +55,17 @@ struct Glm5NextDeviceExpert {
   Glm5NextLinearRef down;
 };
 
-inline constexpr int kGlm5NextMoeChunkTokens = 16;
+struct Glm5NextMoeWmmaTask {
+  int e;
+  int row0;
+  int count;
+  int m0;
+  int b0;
+};
+
+inline constexpr int kGlm5NextMoeChunkTokens = 256;
+inline constexpr int kGlm5NextMlaPrefillChunk = 128;
+inline constexpr int kGlm5NextMaxMoeTasks = 32768;
 
 struct Glm5NextKdaSlotState {
   float* conv_state = nullptr;            // [kda_short_conv_kernel - 1, 3 * KdaProjWidth()] FP32
@@ -331,6 +341,8 @@ struct Glm5NextDeviceWorkspace {
   float* h_pre = nullptr;             // [max_r, hc_mult]
   float* h_post = nullptr;            // [max_r, hc_mult]
   float* h_res = nullptr;             // [max_r, hc_mult * hc_mult]
+  float* mhc_raw_part = nullptr;      // [2, max_r, 2*M + M*M] multi-CU K-split dot partials
+  float* mhc_inv_rms = nullptr;       // [max_r]
   float* sub_in = nullptr;            // [max_r, H]
   float* sub_norm = nullptr;          // [max_r, H]
   float* sub_out = nullptr;           // [max_r, H]
@@ -352,7 +364,10 @@ struct Glm5NextDeviceWorkspace {
   float* mla_q_lora = nullptr;        // [max_r, q_lora_rank]
   float* mla_q = nullptr;             // [max_r, MlaQWidth()]
   float* mla_c_kv = nullptr;          // [max_r, kv_lora_rank]
+  float* mla_q_abs = nullptr;         // [mla_chunk, num_heads, kv_lora_rank] batched prefill absorbed Q
+  float* mla_o_lat = nullptr;         // [mla_chunk, num_heads, kv_lora_rank] batched prefill latent O
   float* mla_attn_out = nullptr;      // [max_r, MlaVWidth()]
+  int mla_prefill_chunk = 1;
   float* dsa_q_idx = nullptr;         // [max_r, IndexerQWidth()]
   float* dsa_weights = nullptr;       // [max_r, index_n_heads]
   float* dsa_k_tmp = nullptr;         // [max_r, index_head_dim]
@@ -372,7 +387,7 @@ struct Glm5NextDeviceWorkspace {
   float* mlp_g = nullptr;             // [max_r, max_inter]
   float* mlp_u = nullptr;             // [max_r, max_inter]
   float* mlp_mid = nullptr;           // [max_r, max_inter]
-  // Fused device-routed MoE scratch (chunked to kGlm5NextMoeChunkTokens => <= 6.5 MiB total).
+  // Fused device-routed + token-grouped WMMA MoE scratch (chunked to kGlm5NextMoeChunkTokens).
   int moe_chunk_tokens = 1;
   __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
   __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
@@ -380,6 +395,10 @@ struct Glm5NextDeviceWorkspace {
   float* moe_part_u = nullptr;        // [moe_chunk * top_k, moe_inter]
   __half* moe_xh_d = nullptr;         // [moe_chunk * top_k, moe_inter]
   float* moe_part_d = nullptr;        // [moe_chunk * top_k, H]
+  int* moe_tok_of_row = nullptr;      // [moe_chunk * top_k]
+  int* moe_exp_of_row = nullptr;      // [moe_chunk * top_k]
+  int* moe_row_of_tk = nullptr;       // [moe_chunk * top_k]
+  Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks]
   float* moe_shared_out = nullptr;    // [max_r, H]
   float* mtp_cat = nullptr;           // [max_r, 2 * H]
   float* collapse_w = nullptr;        // [hc_mult] = 1 / hc_mult
@@ -419,8 +438,10 @@ struct Glm5NextDeviceWorkspace {
         CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
         CheckedMulBytes(static_cast<size_t>(max_logit_rows), static_cast<size_t>(g.vocab_size)));
     moe_chunk_tokens = std::min(max_r, kGlm5NextMoeChunkTokens);
+    mla_prefill_chunk = std::min(max_r, kGlm5NextMlaPrefillChunk);
     const size_t moe_tk = static_cast<size_t>(moe_chunk_tokens) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
     const size_t moe_i = static_cast<size_t>(std::max(1, g.moe_intermediate_size));
+    const size_t mhc_out = 2u * M + M * M;
 
     size_t off = 0;
     auto bump = [&](size_t bytes) -> size_t {
@@ -435,6 +456,8 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_hpre = bump(R * M * sizeof(float));
     const size_t o_hpost = bump(R * M * sizeof(float));
     const size_t o_hres = bump(R * M * M * sizeof(float));
+    const size_t o_mhc_p = bump(2u * R * mhc_out * sizeof(float));
+    const size_t o_mhc_r = bump(R * sizeof(float));
     const size_t o_sin = bump(R * H * sizeof(float));
     const size_t o_snorm = bump(R * H * sizeof(float));
     const size_t o_sout = bump(R * H * sizeof(float));
@@ -454,6 +477,10 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mq_lo = bump(R * static_cast<size_t>(g.q_lora_rank) * sizeof(float));
     const size_t o_mq = bump(R * static_cast<size_t>(g.MlaQWidth()) * sizeof(float));
     const size_t o_mckv = bump(R * static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
+    const size_t o_mqabs = bump(static_cast<size_t>(mla_prefill_chunk) * static_cast<size_t>(g.num_attention_heads) *
+                                static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
+    const size_t o_molat = bump(static_cast<size_t>(mla_prefill_chunk) * static_cast<size_t>(g.num_attention_heads) *
+                                static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
     const size_t o_mout = bump(R * static_cast<size_t>(g.MlaVWidth()) * sizeof(float));
     const size_t o_dq = bump(R * static_cast<size_t>(g.IndexerQWidth()) * sizeof(float));
     const size_t o_dw = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(float));
@@ -480,6 +507,10 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mpartu = bump(moe_tk * moe_i * sizeof(float));
     const size_t o_mxhd = bump(moe_tk * moe_i * sizeof(__half));
     const size_t o_mpartd = bump(moe_tk * H * sizeof(float));
+    const size_t o_mtor = bump(moe_tk * sizeof(int));
+    const size_t o_meor = bump(moe_tk * sizeof(int));
+    const size_t o_mrot = bump(moe_tk * sizeof(int));
+    const size_t o_mtasks = bump(static_cast<size_t>(kGlm5NextMaxMoeTasks) * sizeof(Glm5NextMoeWmmaTask));
     const size_t o_msh = bump(R * H * sizeof(float));
     const size_t o_mcat = bump(R * 2 * H * sizeof(float));
     const size_t o_cw = bump(M * sizeof(float));
@@ -507,6 +538,8 @@ struct Glm5NextDeviceWorkspace {
     h_pre = reinterpret_cast<float*>(base + o_hpre);
     h_post = reinterpret_cast<float*>(base + o_hpost);
     h_res = reinterpret_cast<float*>(base + o_hres);
+    mhc_raw_part = reinterpret_cast<float*>(base + o_mhc_p);
+    mhc_inv_rms = reinterpret_cast<float*>(base + o_mhc_r);
     sub_in = reinterpret_cast<float*>(base + o_sin);
     sub_norm = reinterpret_cast<float*>(base + o_snorm);
     sub_out = reinterpret_cast<float*>(base + o_sout);
@@ -526,6 +559,8 @@ struct Glm5NextDeviceWorkspace {
     mla_q_lora = reinterpret_cast<float*>(base + o_mq_lo);
     mla_q = reinterpret_cast<float*>(base + o_mq);
     mla_c_kv = reinterpret_cast<float*>(base + o_mckv);
+    mla_q_abs = reinterpret_cast<float*>(base + o_mqabs);
+    mla_o_lat = reinterpret_cast<float*>(base + o_molat);
     mla_attn_out = reinterpret_cast<float*>(base + o_mout);
     dsa_q_idx = reinterpret_cast<float*>(base + o_dq);
     dsa_weights = reinterpret_cast<float*>(base + o_dw);
@@ -551,6 +586,10 @@ struct Glm5NextDeviceWorkspace {
     moe_part_u = reinterpret_cast<float*>(base + o_mpartu);
     moe_xh_d = reinterpret_cast<__half*>(base + o_mxhd);
     moe_part_d = reinterpret_cast<float*>(base + o_mpartd);
+    moe_tok_of_row = reinterpret_cast<int*>(base + o_mtor);
+    moe_exp_of_row = reinterpret_cast<int*>(base + o_meor);
+    moe_row_of_tk = reinterpret_cast<int*>(base + o_mrot);
+    moe_tasks = reinterpret_cast<Glm5NextMoeWmmaTask*>(base + o_mtasks);
     moe_shared_out = reinterpret_cast<float*>(base + o_msh);
     mtp_cat = reinterpret_cast<float*>(base + o_mcat);
     logits = reinterpret_cast<float*>(base + o_log);

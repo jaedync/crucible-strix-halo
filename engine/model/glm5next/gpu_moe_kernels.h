@@ -233,15 +233,15 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
   const int tid = static_cast<int>(threadIdx.x);
   const float* logits = logits_txe + static_cast<size_t>(t) * static_cast<size_t>(n_experts);
 
-  __shared__ double s_raw[kMoeMaxExperts];
-  __shared__ double s_biased[kMoeMaxExperts];
+  __shared__ float s_raw[kMoeMaxExperts];
+  __shared__ float s_biased[kMoeMaxExperts];
   __shared__ uint8_t s_group_ok[kMoeMaxGroups];
   __shared__ uint8_t s_taken[kMoeMaxExperts];
 
   for (int e = tid; e < n_experts; e += 256) {
-    const double r = static_cast<double>(MoeSigmoidF(logits[e]));
+    const float r = MoeSigmoidF(logits[e]);
     s_raw[e] = r;
-    s_biased[e] = r + (correction_bias_e ? static_cast<double>(correction_bias_e[e]) : 0.0);
+    s_biased[e] = r + (correction_bias_e ? correction_bias_e[e] : 0.0f);
     s_taken[e] = 0u;
   }
   for (int g = tid; g < n_group; g += 256) s_group_ok[g] = 0u;
@@ -254,14 +254,14 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
     } else {
       for (int pick = 0; pick < topk_group; ++pick) {
         int best_g = -1;
-        double best_s = -1e300;
+        float best_s = -1e30f;
         for (int g = 0; g < n_group; ++g) {
           if (s_group_ok[g]) continue;
-          double top1 = -1e300;
-          double top2 = -1e300;
+          float top1 = -1e30f;
+          float top2 = -1e30f;
           const int base = g * per_group;
           for (int j = 0; j < per_group; ++j) {
-            const double v = s_biased[base + j];
+            const float v = s_biased[base + j];
             if (v > top1) {
               top2 = top1;
               top1 = v;
@@ -269,7 +269,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
               top2 = v;
             }
           }
-          const double gs = (per_group >= 2) ? (top1 + top2) : top1;
+          const float gs = (per_group >= 2) ? (top1 + top2) : top1;
           if (best_g < 0 || gs > best_s) {
             best_g = g;
             best_s = gs;
@@ -281,13 +281,13 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
 
     int* dst_ids = out_ids_txk + static_cast<size_t>(t) * static_cast<size_t>(top_k);
     float* dst_w = out_weights_txk + static_cast<size_t>(t) * static_cast<size_t>(top_k);
-    double denom = 0.0;
+    float denom = 0.0f;
     for (int k = 0; k < top_k; ++k) {
       int best_e = -1;
-      double best_s = -1e300;
+      float best_s = -1e30f;
       for (int e = 0; e < n_experts; ++e) {
         if (s_taken[e] || !s_group_ok[e / per_group]) continue;
-        const double v = s_biased[e];
+        const float v = s_biased[e];
         if (best_e < 0 || v > best_s) {
           best_e = e;
           best_s = v;
@@ -298,11 +298,9 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
       dst_ids[k] = best_e;
       denom += s_raw[best_e];
     }
+    const float inv_denom = norm_topk_prob ? (routed_scaling_factor / (denom + 1e-20f)) : routed_scaling_factor;
     for (int k = 0; k < top_k; ++k) {
-      double w = s_raw[dst_ids[k]];
-      if (norm_topk_prob) w /= (denom + 1e-20);
-      w *= static_cast<double>(routed_scaling_factor);
-      dst_w[k] = static_cast<float>(w);
+      dst_w[k] = s_raw[dst_ids[k]] * inv_denom;
     }
   }
 }

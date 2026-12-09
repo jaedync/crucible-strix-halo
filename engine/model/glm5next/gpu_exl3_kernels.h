@@ -58,42 +58,57 @@ __device__ __forceinline__ void Glm5NextExl3HalfGemvBody(const crucible::LinJob&
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r][0] = acc[r][1] = 0.0f;
 
-    // 2-step prefetch ring matching crucible::LinGemvBody (hides LPDDR5X latency; StreamRsrc OOB returns 0).
-    constexpr int PF = 2;
-    uint32_t ring[PF][3];
+    auto do_dots = [&](int a, const __half2 (&P)[4]) {
 #pragma unroll
-    for (int f = 0; f < PF; ++f) {
-      const int so = f * T * 4;
-      ring[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 0);
-      ring[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 0);
-      ring[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 0);
-    }
-    for (int base = 0; base < span; base += PF) {
+      for (int r = 0; r < R; ++r) {
+        const uint32_t* xr = xs + (r * span + a) * 8;
+        const uint32_t xa = xr[q];
+        const uint32_t xb = xr[4 + q];
+        const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
+        const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
+        acc[r][0] = crucible::Dot2(P[0], ha, acc[r][0]);
+        acc[r][0] = crucible::Dot2(P[1], hb, acc[r][0]);
+        acc[r][1] = crucible::Dot2(P[2], ha, acc[r][1]);
+        acc[r][1] = crucible::Dot2(P[3], hb, acc[r][1]);
+      }
+    };
+
+    // High-bandwidth 8-tile streaming prefetch ring (CACHE=4 + sched_barrier matching crucible::LinGemvBody<Sched=true>).
+    if ((span & 7) == 0) {
+      constexpr int PF = 8;
+      constexpr int CACHE = 4;
+      uint32_t ring[PF][3];
 #pragma unroll
       for (int f = 0; f < PF; ++f) {
-        const int a = base + f;
-        if (a >= span) break;
-        const uint32_t w0 = ring[f][0];
-        const uint32_t w1 = ring[f][1];
-        const uint32_t w2 = ring[f][2];
-        const int so_next = (a + PF) * T * 4;
-        ring[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so_next, 0);
-        ring[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so_next, 0);
-        ring[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so_next, 0);
+        const int so = f * T * 4;
+        ring[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, CACHE);
+        ring[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, CACHE);
+        ring[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, CACHE);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      for (int base = 0; base < span; base += PF) {
+#pragma unroll
+        for (int f = 0; f < PF; ++f) {
+          __half2 P[4];
+          crucible::DecodeLane<K, crucible::kMulMode, crucible::kCbMul1>(ring[f][0], ring[f][1], ring[f][2],
+                                                                         win.shift, P);
+          const int so_next = (base + f + PF) * T * 4;
+          ring[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so_next, CACHE);
+          ring[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so_next, CACHE);
+          ring[f][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so_next, CACHE);
+          __builtin_amdgcn_sched_barrier(0);
+          do_dots(base + f, P);
+        }
+      }
+    } else {
+      for (int a = 0; a < span; ++a) {
+        const int so = a * T * 4;
+        const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
+        const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
+        const uint32_t w2 = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, 4);
         __half2 P[4];
         crucible::DecodeLane<K, crucible::kMulMode, crucible::kCbMul1>(w0, w1, w2, win.shift, P);
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-          const uint32_t* xr = xs + (r * span + a) * 8;
-          const uint32_t xa = xr[q];
-          const uint32_t xb = xr[4 + q];
-          const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
-          const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
-          acc[r][0] = crucible::Dot2(P[0], ha, acc[r][0]);
-          acc[r][0] = crucible::Dot2(P[1], hb, acc[r][0]);
-          acc[r][1] = crucible::Dot2(P[2], ha, acc[r][1]);
-          acc[r][1] = crucible::Dot2(P[3], hb, acc[r][1]);
-        }
+        do_dots(a, P);
       }
     }
 
@@ -164,8 +179,14 @@ __global__ void __launch_bounds__(256) Glm5NextExl3GemvDirectKernel(
   job.K = K;
   job.S = S;
   job.R = R;
+  job.cache_policy = 4;
   const crucible::GemvItem item{0, s, g * 8, 8};
-  crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(K, job, item, xs);
+  const int span = (in_dim >> 4) / S;
+  if ((span & 7) == 0) {
+    crucible::DispatchLinGemv<R, 0, crucible::kMaxWideDecodeK, false, true>(K, job, item, xs, false);
+  } else {
+    crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(K, job, item, xs);
+  }
 }
 
 // Direct half-integer EXL3 GEMV (K=25 or 35, R=1, 2, or 4) with K-splitting S. Grid: (out_dim/128, S), Block: 256.
@@ -452,6 +473,205 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDownOutCombineKernel(
     crucible::LinJob jd{};
     jd.svh = experts[e].down.svh;
     jd.partial = const_cast<float*>(part_down + static_cast<size_t>(tk) * static_cast<size_t>(H));
+    jd.O = H;
+    jd.S = 1;
+    jd.R = 1;
+    float vd[4];
+    crucible::LinOutBlock(jd, 0, blk, vd);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = fmaf(wt, vd[i], acc[i]);
+  }
+  float* dst = out_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) dst[i] = acc[i];
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Token-grouped WMMA MoE prefill kernels (reads each active expert ONCE per chunk! SCRATCH=0)
+// ---------------------------------------------------------------------------
+
+// Gathers token inputs into expert-grouped compact rows and applies gate.suh + up.suh WHT128.
+// Grid: ceil((n_rows * H/128) / 8), Block: 256.
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedInKernel(
+    const float* __restrict__ x_txh, const Glm5NextDeviceExpert* __restrict__ experts,
+    const int* __restrict__ tok_of_row, const int* __restrict__ exp_of_row, int n_rows, int H,
+    __half* __restrict__ out_xh_gate, __half* __restrict__ out_xh_up) {
+  const int blocks_per_row = H >> 7;
+  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  if (w >= n_rows * blocks_per_row) return;
+  const int row = w / blocks_per_row;
+  const int blk = w - row * blocks_per_row;
+  const int t = tok_of_row[row];
+  const int e = exp_of_row[row];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int c0 = blk * 128 + lane * 4;
+
+  const float* src = x_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0;
+  __half sg[4], su[4];
+  crucible::LinScaleLane(experts[e].gate.suh, c0, sg);
+  crucible::LinScaleLane(experts[e].up.suh, c0, su);
+  float vg[4], vu[4];
+  crucible::LinInLane(src, sg, vg);
+  crucible::LinInLane(src, su, vu);
+
+  const size_t dst_off = static_cast<size_t>(row) * static_cast<size_t>(H) + c0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out_xh_gate[dst_off + i] = __float2half(vg[i] * crucible::kHadNorm);
+    out_xh_up[dst_off + i] = __float2half(vu[i] * crucible::kHadNorm);
+  }
+}
+
+// Grouped WMMA EXL3 GEMM for half-integer routed experts (K=25, K=35): gate+up (z=0/1) or down (is_down=1).
+// Grid: (n_tasks, is_down ? 1 : 2), Block: 128 (4 waves). SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaHalfKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks, int n_tasks,
+    const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
+    float* __restrict__ part_a, float* __restrict__ part_b,
+    int in_dim, int out_dim, int is_down) {
+  __shared__ uint32_t ws[crucible::kGemmWeightWords];
+  const int tidx = static_cast<int>(blockIdx.x);
+  if (tidx >= n_tasks) return;
+  const int z = static_cast<int>(blockIdx.y);
+  const Glm5NextMoeWmmaTask tk = tasks[tidx];
+  const Glm5NextLinearRef lin = is_down ? experts[tk.e].down : (z == 0 ? experts[tk.e].gate : experts[tk.e].up);
+  if (lin.k != 25 && lin.k != 35) return;
+
+  crucible::Exl3GemmJob j{};
+  j.tiles = lin.tiles;
+  j.x = (z == 0 ? xh_a : xh_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(in_dim);
+  j.partial = (z == 0 ? part_a : part_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(out_dim);
+  j.row_ids = nullptr;
+  j.I = in_dim;
+  j.O = out_dim;
+  j.M = tk.count;
+  j.S = 1;
+  j.K = lin.k;
+  j.Xrows = tk.count;
+  j.front_s = 0;
+  const crucible::Exl3GemmItem it{0, 0, tk.m0, tk.b0};
+  if (lin.k == 25) crucible::Exl3GemmBody<25, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  else crucible::Exl3GemmBody<35, 2, true, false, 1, false, false, true, false>(j, it, ws);
+}
+
+// Grouped WMMA EXL3 GEMM for integer routed experts (K=3..8): gate+up (z=0/1) or down (is_down=1). SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaIntKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks, int n_tasks,
+    const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
+    float* __restrict__ part_a, float* __restrict__ part_b,
+    int in_dim, int out_dim, int is_down) {
+  __shared__ uint32_t ws[crucible::kGemmWeightWords];
+  const int tidx = static_cast<int>(blockIdx.x);
+  if (tidx >= n_tasks) return;
+  const int z = static_cast<int>(blockIdx.y);
+  const Glm5NextMoeWmmaTask tk = tasks[tidx];
+  const Glm5NextLinearRef lin = is_down ? experts[tk.e].down : (z == 0 ? experts[tk.e].gate : experts[tk.e].up);
+  if (lin.k < 3 || lin.k > 8) return;
+
+  crucible::Exl3GemmJob j{};
+  j.tiles = lin.tiles;
+  j.x = (z == 0 ? xh_a : xh_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(in_dim);
+  j.partial = (z == 0 ? part_a : part_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(out_dim);
+  j.row_ids = nullptr;
+  j.I = in_dim;
+  j.O = out_dim;
+  j.M = tk.count;
+  j.S = 1;
+  j.K = lin.k;
+  j.Xrows = tk.count;
+  j.front_s = 0;
+  const crucible::Exl3GemmItem it{0, 0, tk.m0, tk.b0};
+  if (lin.k == 3) crucible::Exl3GemmBody<3, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  else if (lin.k == 4) crucible::Exl3GemmBody<4, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  else if (lin.k == 5) crucible::Exl3GemmBody<5, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  else if (lin.k == 6) crucible::Exl3GemmBody<6, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  else if (lin.k == 7) crucible::Exl3GemmBody<7, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  else if (lin.k == 8) crucible::Exl3GemmBody<8, 2, true, false, 1, false, false, true, false>(j, it, ws);
+}
+
+// Fused gate_out + up_out + ClampedSwiGlu + down_in on expert-grouped compact rows. SCRATCH=0.
+// Grid: ceil((n_rows * I/128) / 8), Block: 256.
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedMidKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const int* __restrict__ exp_of_row,
+    const float* __restrict__ part_gate, const float* __restrict__ part_up,
+    int n_rows, int I, float swiglu_limit, __half* __restrict__ out_xh_down) {
+  const int blocks_per_row = I >> 7;
+  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  if (w >= n_rows * blocks_per_row) return;
+  const int row = w / blocks_per_row;
+  const int blk = w - row * blocks_per_row;
+  const int e = exp_of_row[row];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int c0 = blk * 128 + lane * 4;
+
+  crucible::LinJob jg{};
+  jg.svh = experts[e].gate.svh;
+  jg.partial = const_cast<float*>(part_gate + static_cast<size_t>(row) * static_cast<size_t>(I));
+  jg.O = I;
+  jg.S = 1;
+  jg.R = 1;
+  float vg[4];
+  crucible::LinOutBlock(jg, 0, blk, vg);
+
+  crucible::LinJob ju{};
+  ju.svh = experts[e].up.svh;
+  ju.partial = const_cast<float*>(part_up + static_cast<size_t>(row) * static_cast<size_t>(I));
+  ju.O = I;
+  ju.S = 1;
+  ju.R = 1;
+  float vu[4];
+  crucible::LinOutBlock(ju, 0, blk, vu);
+
+  __half sd[4];
+  crucible::LinScaleLane(experts[e].down.suh, c0, sd);
+  float vm[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float g = vg[i];
+    float u = vu[i];
+    if (swiglu_limit > 0.0f) {
+      g = fminf(g, swiglu_limit);
+      u = fmaxf(-swiglu_limit, fminf(swiglu_limit, u));
+    }
+    const float mid = (g / (1.0f + expf(-g))) * u;
+    vm[i] = crucible::RoundH(crucible::RoundH(mid) * __half2float(sd[i]));
+  }
+  crucible::Wht128(vm);
+
+  __half* dst = out_xh_down + static_cast<size_t>(row) * static_cast<size_t>(I) + c0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) dst[i] = __float2half(vm[i] * crucible::kHadNorm);
+}
+
+// Deterministic grouped down_out + weighted accumulate + shared_out -> out_txh (via row_of_tk, ZERO atomics). SCRATCH=0.
+// Grid: ceil((T * H/128) / 8), Block: 256.
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const int* __restrict__ topk_ids_txk,
+    const float* __restrict__ topk_weights_txk, const int* __restrict__ row_of_tk,
+    const float* __restrict__ part_down, const float* __restrict__ shared_out_txh,
+    int T, int top_k, int H, float* __restrict__ out_txh) {
+  const int blocks_per_row = H >> 7;
+  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  if (w >= T * blocks_per_row) return;
+  const int t = w / blocks_per_row;
+  const int blk = w - t * blocks_per_row;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int c0 = blk * 128 + lane * 4;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (shared_out_txh) {
+    const float* sh = shared_out_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = sh[i];
+  }
+  for (int k = 0; k < top_k; ++k) {
+    const int tk = t * top_k + k;
+    const int row = row_of_tk[tk];
+    const int e = topk_ids_txk[tk];
+    const float wt = topk_weights_txk[tk];
+    crucible::LinJob jd{};
+    jd.svh = experts[e].down.svh;
+    jd.partial = const_cast<float*>(part_down + static_cast<size_t>(row) * static_cast<size_t>(H));
     jd.O = H;
     jd.S = 1;
     jd.R = 1;

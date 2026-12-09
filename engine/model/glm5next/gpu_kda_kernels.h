@@ -50,6 +50,59 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvStepKernel(
   }
 }
 
+// Batched causal depthwise short conv1d prefill (conv4 + optional SiLU) across T tokens in ONE kernel launch!
+// Keeps the (kernel_size - 1) sliding history in registers per channel (zero global conv_state round-trips per t).
+// Grid: ceil(channels / 256) blocks, Block: 256 threads (SCRATCH=0).
+__global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
+    const float* __restrict__ x_txc, const float* __restrict__ conv_weight_cxk,
+    const float* __restrict__ conv_bias_c, int T, int channels, int kernel_size, int apply_silu,
+    float* __restrict__ conv_state_k1xc, float* __restrict__ out_txc) {
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= channels || T <= 0 || kernel_size <= 0) return;
+
+  const int hist = kernel_size - 1;
+  const float* w = conv_weight_cxk + static_cast<size_t>(c) * static_cast<size_t>(kernel_size);
+  const float bias = conv_bias_c ? conv_bias_c[c] : 0.0f;
+
+  if (kernel_size == 4) {
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float h0 = conv_state_k1xc[c];
+    float h1 = conv_state_k1xc[static_cast<size_t>(channels) + c];
+    float h2 = conv_state_k1xc[2u * static_cast<size_t>(channels) + c];
+    for (int t = 0; t < T; ++t) {
+      const size_t off = static_cast<size_t>(t) * static_cast<size_t>(channels) + static_cast<size_t>(c);
+      const float xv = x_txc[off];
+      const float y = fmaf(w3, xv, fmaf(w2, h2, fmaf(w1, h1, fmaf(w0, h0, bias))));
+      out_txc[off] = apply_silu ? KdaSiluF(y) : y;
+      h0 = h1;
+      h1 = h2;
+      h2 = xv;
+    }
+    conv_state_k1xc[c] = h0;
+    conv_state_k1xc[static_cast<size_t>(channels) + c] = h1;
+    conv_state_k1xc[2u * static_cast<size_t>(channels) + c] = h2;
+    return;
+  }
+
+  for (int t = 0; t < T; ++t) {
+    const size_t off = static_cast<size_t>(t) * static_cast<size_t>(channels) + static_cast<size_t>(c);
+    float acc = bias;
+    for (int k = 0; k < hist; ++k) {
+      acc = fmaf(w[k], conv_state_k1xc[static_cast<size_t>(k) * static_cast<size_t>(channels) + c], acc);
+    }
+    const float xv = x_txc[off];
+    const float y = fmaf(w[hist], xv, acc);
+    out_txc[off] = apply_silu ? KdaSiluF(y) : y;
+    if (hist > 0) {
+      for (int k = 0; k + 1 < hist; ++k) {
+        conv_state_k1xc[static_cast<size_t>(k) * static_cast<size_t>(channels) + c] =
+            conv_state_k1xc[static_cast<size_t>(k + 1) * static_cast<size_t>(channels) + c];
+      }
+      conv_state_k1xc[static_cast<size_t>(hist - 1) * static_cast<size_t>(channels) + c] = xv;
+    }
+  }
+}
+
 // Elementwise KDA log-decay matching modeling_glm5_next.py:359-369:
 //   when gate_lower_bound < 0 (GLM-5.3-Flash: -5.0): gate_lower_bound * sigmoid(exp(A_log[h]) * (f + dt_bias))
 //   otherwise: -exp(A_log[h]) * softplus(f + dt_bias).
@@ -194,7 +247,7 @@ __device__ __forceinline__ uint16_t KdaF32ToBf16(float f) {
 }
 
 // BF16-backed single-step KDA decode recurrence (halves KDA state footprint to 68 MiB/slot; SCRATCH=0).
-// Uses 32 KiB LDS-resident BF16 state when head_dim <= 128 so S is read ONCE and written ONCE from DRAM!
+// Keeps LDS tiny (3 KiB) so 8 WGs/CU (32 waves/CU) hide DRAM latency while RDNA3.5 32 KiB L1 caches S between passes.
 // Grid: n_heads blocks, Block: 128 threads.
 __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
     const float* __restrict__ q_hxd, const float* __restrict__ k_hxd,
@@ -211,7 +264,6 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
   __shared__ float s_q[kKdaMaxHeadDim];
   __shared__ float s_k[kKdaMaxHeadDim];
   __shared__ float s_decay[kKdaMaxHeadDim];
-  __shared__ uint16_t s_S[128 * 128];
 
   for (int i = tid; i < head_dim; i += 128) {
     s_q[i] = q_hxd[h_off + i];
@@ -222,30 +274,6 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeStepBf16Kernel(
 
   const float beta = beta_h[h];
   uint16_t* S = state_bf16_hxdxd + s_off;
-
-  if (head_dim <= 128) {
-    if (tid < head_dim) {
-      float v_pred = 0.0f;
-      for (int i = 0; i < head_dim; ++i) {
-        const int pos = i * head_dim + tid;
-        const uint16_t raw = S[pos];
-        s_S[pos] = raw;
-        const float decayed = s_decay[i] * KdaBf16ToF32(raw);
-        v_pred = fmaf(s_k[i], decayed, v_pred);
-      }
-      const float delta = beta * (v_hxd[h_off + tid] - v_pred);
-      float out_acc = 0.0f;
-      for (int i = 0; i < head_dim; ++i) {
-        const int pos = i * head_dim + tid;
-        const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
-        const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
-        S[pos] = upd_b;
-        out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
-      }
-      out_hxd[h_off + tid] = scale * out_acc;
-    }
-    return;
-  }
 
   for (int j = tid; j < head_dim; j += 128) {
     float v_pred = 0.0f;
