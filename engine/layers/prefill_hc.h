@@ -10,7 +10,14 @@
 
 namespace crucible {
 constexpr int kHcRows=32, kHcStep=64;
+#ifdef QWEN4_MODEL_TARGET
+// Qwen4 has M <= kRank + kStreams = 260 (17 tiles): 6 compute waves (18 tiles, 256 threads = 8 waves/block =
+// 2 waves/SIMD on gfx1151) instead of Flash-Next's 7 compute waves (21 tiles, 288 threads = 9 waves/block).
+constexpr int kHcWsCompute=6, kHcWsTiles=3*kHcWsCompute;
+#else
 constexpr int kHcWsCompute=7, kHcWsTiles=3*kHcWsCompute;
+#endif
+static_assert(kRank+kStreams<=kHcWsTiles*16);
 constexpr int kBigStep=32, kBigPad=kBigStep+8;
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_HC_TU)

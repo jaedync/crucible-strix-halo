@@ -108,18 +108,24 @@ void Engine::InitPrefill() {
   // The fp16 loader makes them for every site in the static arena, where decode reads them
   // too (model.h HcW, hc_wmma2.h). Only the int8 HC load (CRUCIBLE_HC_WMMA=2) still needs this buffer of W' copies.
   if (m_.L[0].hca.fnf) std::fprintf(stderr,"prefill HC: fragment-order fn and up from the loader\n");
-  else {
+  {
     const size_t fnh=(size_t)(kRank+kStreams+15)/16*16*kWide,uph=(size_t)kWide*kRank;
-    __half* p=Zeros<__half>((fnh+uph)*kLayers*2);
+    std::vector<Hc*> need;
     for (Layer& L : m_.L)
-      for (Hc* hc : {&L.hca,&L.hcm}) {
+      for (Hc* hc : {&L.hca,&L.hcm})
+        if (hc->fn && !hc->fnf) need.push_back(hc);
+    if (m_.mtp.L.hca.fn && !m_.mtp.L.hca.fnf) need.push_back(&m_.mtp.L.hca);
+    if (!need.empty()) {
+      __half* p=Zeros<__half>((fnh+uph)*need.size());
+      for (Hc* hc : need) {
         if ((size_t)(hc->M+15)/16*16*kWide>fnh) std::abort();
         hc->fnf=p; hc->upf=p+fnh; p+=fnh+uph;
         LaunchHcFragFn(hc->fn,hc->M,hc->fnf);
         LaunchHcFragUp(hc->up,hc->upf);
       }
-    HIP_OK(hipGetLastError()); HIP_OK(hipDeviceSynchronize());
-    std::fprintf(stderr,"prefill HC: fragment-order fn and up copies\n");
+      HIP_OK(hipGetLastError()); HIP_OK(hipDeviceSynchronize());
+      std::fprintf(stderr,"prefill HC: fragment-order fn and up copies (%zu sites)\n",need.size());
+    }
   }
   pf_thi_=Scratch<__half>((size_t)pf_room_rows_*kRank);
   pf_tlo_=Scratch<__half>((size_t)pf_room_rows_*kRank);
@@ -1015,15 +1021,15 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
     front.push_back(mtp.fe.front_s);
   }
   if (!mtp.fh.IsBf16()) {
-    for (int st=0; st<kStreams; ++st) {
-      jobs.push_back(Job(mtp.fh,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,kEpiStore,nullptr,R));
-      front.push_back(mtp.fh.front_s);
-    }
+    // qkv_ and kv_ store [R][kStreams][kHidden] contiguously: one (kStreams * R) x kHidden GEMM
+    // reads and decodes mtp.fh once instead of 4x with kWide strides.
+    jobs.push_back(Job(mtp.fh,qkv_,kHidden,kv_,kHidden,kEpiStore,nullptr,kStreams*R));
+    front.push_back(mtp.fh.front_s);
   }
   for (size_t j=0; j<jobs.size(); ++j) jobs[j].S=front[j];  // carried through PackJobs, reset by Build
   const auto groups=jobs.empty() ? std::vector<std::vector<LinJob>>{} :
       crucible::PackJobs(jobs,xh_capacity_,partial_plan_floats_,
-                         [](const LinJob& a,const LinJob& b) { return (a.S>0)==(b.S>0); });
+                         [](const LinJob& a,const LinJob& b) { return a.R==b.R && (a.S>0)==(b.S>0); });
   if (!jobs.empty() && groups.empty()) return nullptr;
   auto p=std::make_unique<MtpPrefillPlan>();
   for (const auto& group : groups) {
@@ -1032,13 +1038,14 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
     std::vector<LinJob> built=group;
     for (LinJob& job : built) job.S=1;
     p->fuse.emplace_back();
-    p->fuse.back().Build(built,pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,fs);
+    p->fuse.back().Build(built,pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,fs,
+                         pf_wcopy_,pf_wcopy_cap_);
   }
   if (!qsa.q.IsBf16()) {
     p->layer.input.Build({Job(qsa.q,x_,kHidden,q_,kQsaQWidth,kEpiStore,nullptr,R),Job(qsa.k,x_,kHidden,k_,kQsaKvWidth,kEpiStore,nullptr,R),
                           Job(qsa.v,x_,kHidden,v_,kQsaKvWidth,kEpiStore,nullptr,R),Job(qsa.idx,x_,kHidden,idx_,kQsaIdxWidth,kEpiStore,nullptr,R)},
                          pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,
-                         {qsa.q.front_s,qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s});
+                         {qsa.q.front_s,qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s},pf_wcopy_,pf_wcopy_cap_);
   }
   slot=std::move(p);
   return slot.get();
@@ -1070,9 +1077,9 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   if (m_.mtp.fe.IsBf16())
     qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,eple_,kHidden,z_,kHidden,nullptr,count,false,false);
   if (m_.mtp.fh.IsBf16())
-    for (int st=0; st<kStreams; ++st)
-      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,qkv_+st*kHidden,kWide,kv_+st*kHidden,kWide,nullptr,count,
-                              false,false);
+    // qkv_ and kv_ store [count][kStreams][kHidden] contiguously: read m_.mtp.fh.bf16 once for all streams.
+    qwen4::LaunchBf16Linear(m_.mtp.fh.bf16,kHidden,kHidden,qkv_,kHidden,kv_,kHidden,nullptr,kStreams*count,
+                            false,false);
 #endif
   if (plan && !plan->fuse.empty()) {
     const auto lin=[&](const char* n) { Mark(n); };
