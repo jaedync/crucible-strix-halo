@@ -143,7 +143,7 @@ struct ScopedFd {
 };
 
 inline std::vector<uint8_t> ReadRegularFileAt(int dir_fd, const char* name, size_t min_bytes, size_t max_bytes) {
-  ScopedFd file_fd(::openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  ScopedFd file_fd(::openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (file_fd.fd < 0) {
     if (errno == ELOOP) Reject(std::string(name) + " must not be a symlink");
     if (errno == ENOENT) Reject(std::string("missing required file ") + name);
@@ -366,6 +366,8 @@ inline LmHeadLoraConfig ParseLmHeadLoraConfig(std::string_view json_text) {
   if (!std::isfinite(scale) || scale <= 0.0 || scale > static_cast<double>(std::numeric_limits<float>::max()))
     lm_head_lora_detail::Reject("computed LoRA scale is not finite or out of range");
   cfg.scale = static_cast<float>(scale);
+  if (!std::isfinite(cfg.scale) || cfg.scale <= 0.f)
+    lm_head_lora_detail::Reject("computed LoRA scale underflows float32");
   return cfg;
 }
 
@@ -573,7 +575,16 @@ inline LmHeadLoraHost ParseLmHeadLoraSafetensors(const uint8_t* bytes, size_t si
 inline LmHeadLoraHost LoadLmHeadLora(const std::string& dir_path, int expected_hidden, int expected_vocab) {
   lm_head_lora_detail::ValidatePathSyntax(dir_path);
   std::string open_path = dir_path;
-  while (open_path.size() > 1 && open_path.back() == '/') open_path.pop_back();
+  while (open_path.size() > 1) {
+    if (open_path.back() == '/') {
+      open_path.pop_back();
+    } else if (open_path.size() >= 2 && open_path.compare(open_path.size() - 2, 2, "/.") == 0) {
+      open_path.resize(open_path.size() - 2);
+      if (open_path.empty()) open_path = "/";
+    } else {
+      break;
+    }
+  }
 
   lm_head_lora_detail::ScopedFd root_fd(::open(open_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
   if (root_fd.fd < 0) {

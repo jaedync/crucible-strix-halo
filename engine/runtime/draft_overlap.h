@@ -107,7 +107,11 @@ class AsyncHead {
 
   void EnsureLoraMid(int rank) {
     if (rank <= lora_mid_rank_) return;
-    if (lora_mid_) HIP_OK(hipFree(lora_mid_));
+    if (lora_mid_) {
+      HIP_OK(hipFree(lora_mid_));
+      lora_mid_ = nullptr;
+      lora_mid_rank_ = 0;
+    }
     lora_mid_ = Scratch<float>(static_cast<size_t>(kMaxRows) * static_cast<size_t>(rank));
     lora_mid_rank_ = rank;
   }

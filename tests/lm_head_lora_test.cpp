@@ -227,6 +227,9 @@ void TestConfigParsingAndValidation() {
     crucible::ParseLmHeadLoraConfig(R"({"peft_type":"LORA","target_modules":["lm_head"],"r":8,"lora_alpha":-4})");
   }, "lora_alpha");
   ExpectReject([] {
+    crucible::ParseLmHeadLoraConfig(R"({"peft_type":"LORA","target_modules":["lm_head"],"r":8,"lora_alpha":1e-100})");
+  }, "underflows");
+  ExpectReject([] {
     crucible::ParseLmHeadLoraConfig(R"({"peft_type":"LORA","target_modules":["lm_head"],"r":8,"lora_alpha":8,"bias":"all"})");
   }, "bias");
   ExpectReject([] {
@@ -433,12 +436,21 @@ void TestDirectoryLoadingAndSecurity() {
     crucible::LoadLmHeadLora(d_root.path.string() + "/../" + d_root.path.filename().string(), H, V);
   }, "traversal");
 
-  // 4. Reject symlink directory (both with and without trailing slash).
+  // 4. Reject symlink directory (plain, trailing '/', trailing '/.', and trailing '/./').
   TempDir d_link_parent("symlink_dir");
   const fs::path link_dir = d_link_parent.path / "link_adapter";
   fs::create_directory_symlink(d_root.path, link_dir);
   ExpectReject([&] { crucible::LoadLmHeadLora(link_dir.string(), H, V); }, "symlink");
   ExpectReject([&] { crucible::LoadLmHeadLora(link_dir.string() + "/", H, V); }, "symlink");
+  ExpectReject([&] { crucible::LoadLmHeadLora(link_dir.string() + "/.", H, V); }, "symlink");
+  ExpectReject([&] { crucible::LoadLmHeadLora(link_dir.string() + "/./", H, V); }, "symlink");
+
+  // 4b. Reject FIFO (named pipe) without blocking.
+  TempDir d_fifo("fifo");
+  const fs::path fifo_cfg = d_fifo.path / "adapter_config.json";
+  assert(::mkfifo(fifo_cfg.c_str(), 0600) == 0);
+  WriteBytes(d_fifo.path / "adapter_model.safetensors", st_bytes);
+  ExpectReject([&] { crucible::LoadLmHeadLora(d_fifo.path.string(), H, V); }, "regular file");
 
   // 5. Reject symlink adapter_config.json and adapter_model.safetensors.
   TempDir d_link_cfg("symlink_cfg");

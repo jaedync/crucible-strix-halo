@@ -915,7 +915,7 @@ fn actions() -> Vec<Action> {
             option_strings: vec!["--lora".into()],
             dest: "lora".into(),
             kind: Kind::Store,
-            convert: Some(to_path),
+            convert: None,
             choices: None,
             default: Arg::None,
             default_is_str: false,

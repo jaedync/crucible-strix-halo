@@ -83,6 +83,20 @@ fn cli_rejects_bad_lora_paths_and_unsupported_families() {
     fs::create_dir_all(&flash_ckpt).unwrap();
     fs::write(flash_ckpt.join("config.json"), r#"{"model_type":"qwen4_exp"}"#).unwrap();
 
+    // Empty --lora "" must fail with exit 2 even though $PWD exists.
+    let argv_empty: Vec<String> = [
+        "crucible-server",
+        flash_ckpt.to_str().unwrap(),
+        "--no-update-check",
+        "--lora",
+        "",
+    ]
+    .iter()
+    .map(|x| x.to_string())
+    .collect();
+    let mut st_empty = NativeStartup::new(argv_empty);
+    assert_eq!(run::main(&mut st_empty), Flow::Exit(2));
+
     // Missing directory -> exit 2.
     let missing = s.0.join("does_not_exist");
     let argv: Vec<String> = [

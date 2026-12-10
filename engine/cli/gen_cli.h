@@ -574,9 +574,19 @@ inline int GenJobsCommand(int argc, char** argv) {
     return 2;
   }
   const GenOptions& load = jobs.front().options;
+  std::optional<crucible::LmHeadLoraHost> lora_host;
+  if (!load.lora.empty()) {
+    try {
+      lora_host = crucible::LoadLmHeadLora(load.lora, kHidden, kVocab);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "gen jobs error: --lora: %s\n", error.what());
+      return 2;
+    }
+  }
   std::fprintf(stderr, "gen jobs: %zu jobs after one load (--ctx %d --prefill %s)\n", jobs.size(), load.ctx,
                PrefillText(load.prefill_rows).c_str());
   Engine eng(argv[2], load.ctx, load.prefill_rows);
+  if (lora_host) eng.LoadLmHeadLora(*lora_host);
   try {
     RunGenJobs(eng, jobs, FinishGen);
   } catch (const std::runtime_error& error) {

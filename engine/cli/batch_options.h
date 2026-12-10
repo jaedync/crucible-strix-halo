@@ -109,7 +109,10 @@ inline std::string ParseBatchOptions(int argc, char** argv, BatchOptions& out) {
       else if (key == "--streams") next.streams = BatchInteger(value);
       else if (key == "--prefill") next.prefill_rows = BatchInteger(value);
       else if (key == "--dump") next.dump = value;
-      else if (key == "--lora") next.lora = value;
+      else if (key == "--lora") {
+        if (value.empty()) throw std::invalid_argument("lora requires a directory path");
+        next.lora = value;
+      }
 #if CRUCIBLE_DEBUG_NONFINITE & 4
       else if (key == "--inject") next.inject = value;
 #endif
