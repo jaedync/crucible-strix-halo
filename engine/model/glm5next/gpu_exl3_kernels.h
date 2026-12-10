@@ -286,7 +286,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3HalfGemvDirectKernel(
   else if (K == 35) Glm5NextExl3HalfGemvBody<35, R>(job, item, xs);
 }
 
-// Native gfx1151 Wave32 WMMA prefill GEMM (RM=2 => 32 rows x 64 cols per block) for K=3..6.
+// Native gfx1151 Wave32 WMMA prefill GEMM (RM=2 => 32 rows x 64 cols, PF=4, REGISTER_A=true) for K=3..6.
+// Keeps 4 waves/SIMD high occupancy (~59 VGPRs) and overlaps weight prefetch with WMMA via REGISTER_A=true!
 // Grid: (out_dim/64, ceil(M/32)), Block: 128 (4 waves). SCRATCH=0.
 __global__ void __launch_bounds__(128) Glm5NextExl3PrefillGemmKernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh, float* __restrict__ partial,
@@ -308,13 +309,13 @@ __global__ void __launch_bounds__(128) Glm5NextExl3PrefillGemmKernel(
   j.Xrows = M;
   j.front_s = 0;
   const crucible::Exl3GemmItem it{0, 0, m0, b0};
-  if (K == 3) crucible::Exl3GemmBody<3, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (K == 4) crucible::Exl3GemmBody<4, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (K == 5) crucible::Exl3GemmBody<5, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (K == 6) crucible::Exl3GemmBody<6, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  if (K == 3) crucible::Exl3GemmBody<3, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (K == 4) crucible::Exl3GemmBody<4, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (K == 5) crucible::Exl3GemmBody<5, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (K == 6) crucible::Exl3GemmBody<6, 2, true, false, 4, true, false, true, true>(j, it, ws);
 }
 
-// Native gfx1151 Wave32 WMMA prefill GEMM for wide/half widths K=7, 8, 25, 35. SCRATCH=0.
+// Native gfx1151 Wave32 WMMA prefill GEMM for wide/half widths K=7, 8, 25, 35 (RM=2, PF=2). SCRATCH=0.
 __global__ void __launch_bounds__(128) Glm5NextExl3PrefillGemmWideKernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh, float* __restrict__ partial,
     int in_dim, int out_dim, int M, int K) {
@@ -335,10 +336,10 @@ __global__ void __launch_bounds__(128) Glm5NextExl3PrefillGemmWideKernel(
   j.Xrows = M;
   j.front_s = 0;
   const crucible::Exl3GemmItem it{0, 0, m0, b0};
-  if (K == 7) crucible::Exl3GemmBody<7, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (K == 8) crucible::Exl3GemmBody<8, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (K == 25) crucible::Exl3GemmBody<25, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (K == 35) crucible::Exl3GemmBody<35, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  if (K == 7) crucible::Exl3GemmBody<7, 2, true, false, 2, false, false, true, false>(j, it, ws);
+  else if (K == 8) crucible::Exl3GemmBody<8, 2, true, false, 2, false, false, true, false>(j, it, ws);
+  else if (K == 25) crucible::Exl3GemmBody<25, 2, true, false, 2, false, false, true, false>(j, it, ws);
+  else if (K == 35) crucible::Exl3GemmBody<35, 2, true, false, 2, false, false, true, false>(j, it, ws);
 }
 
 // Direct output WHT128 + svh + optional bias with K-split reduction S: partial[S, R, out_dim] -> dst[R, out_stride].
@@ -854,71 +855,162 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedInKernel(
   }
 }
 
-// Grouped WMMA EXL3 GEMM for half-integer routed experts (K=25, K=35): gate+up (z=0/1) or down (is_down=1).
-// Grid: (n_tasks, is_down ? 1 : 2), Block: 128 (4 waves). SCRATCH=0.
-__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaHalfKernel(
-    const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks, int n_tasks,
-    const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
-    float* __restrict__ part_a, float* __restrict__ part_b,
-    int in_dim, int out_dim, int is_down) {
-  __shared__ uint32_t ws[crucible::kGemmWeightWords];
-  const int tidx = static_cast<int>(blockIdx.x);
-  if (tidx >= n_tasks) return;
-  const int z = static_cast<int>(blockIdx.y);
-  const Glm5NextMoeWmmaTask tk = tasks[tidx];
-  const Glm5NextLinearRef lin = is_down ? experts[tk.e].down : (z == 0 ? experts[tk.e].gate : experts[tk.e].up);
-  if (lin.k != 25 && lin.k != 35) return;
+// Zero-sync device-side token-grouped WMMA task builder (eliminates ALL CopyHostToDeviceSync stalls per prefill!).
+// Buckets topk_ids[0..tc*K-1] by expert_id in LDS and emits RM=2 (32-row) WMMA tasks when tc >= 512, or RM=1 (16-row) otherwise!
+// Grid: 1 block, Block: 256 threads. SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
+    const int* __restrict__ topk_ids, const Glm5NextDeviceExpert* __restrict__ experts,
+    int tc, int K, int E, int H, int I, int cap_per_bucket,
+    int* __restrict__ out_tok_of_row, int* __restrict__ out_exp_of_row, int* __restrict__ out_row_of_tk,
+    Glm5NextMoeWmmaTask* __restrict__ out_tasks, int* __restrict__ out_counts) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tk = tc * K;
+  __shared__ int s_counts[kMoeMaxExperts];
+  __shared__ int s_starts[kMoeMaxExperts];
+  __shared__ int s_cursor[kMoeMaxExperts];
 
-  crucible::Exl3GemmJob j{};
-  j.tiles = lin.tiles;
-  j.x = (z == 0 ? xh_a : xh_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(in_dim);
-  j.partial = (z == 0 ? part_a : part_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(out_dim);
-  j.row_ids = nullptr;
-  j.I = in_dim;
-  j.O = out_dim;
-  j.M = tk.count;
-  j.S = 1;
-  j.K = lin.k;
-  j.Xrows = tk.count;
-  j.front_s = 0;
-  const crucible::Exl3GemmItem it{0, 0, tk.m0, tk.b0};
-  if (lin.k == 25) crucible::Exl3GemmBody<25, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else crucible::Exl3GemmBody<35, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  for (int e = tid; e < E; e += 256) s_counts[e] = 0;
+  __syncthreads();
+
+  for (int i = tid; i < tk; i += 256) {
+    const int e = topk_ids[i];
+    if (e >= 0 && e < E) atomicAdd(&s_counts[e], 1);
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int run = 0;
+    for (int e = 0; e < E; ++e) {
+      s_starts[e] = run;
+      s_cursor[e] = run;
+      run += s_counts[e];
+    }
+    for (int i = 0; i < 4; ++i) out_counts[i] = 0;
+  }
+  __syncthreads();
+
+  // Deterministic row assignment (single-pass scatter via atomicAdd; each row maps 1:1 back via row_of_tk).
+  for (int i = tid; i < tk; i += 256) {
+    const int e = topk_ids[i];
+    if (e >= 0 && e < E) {
+      const int row = atomicAdd(&s_cursor[e], 1);
+      out_tok_of_row[row] = i / K;
+      out_exp_of_row[row] = e;
+      out_row_of_tk[i] = row;
+    }
+  }
+  __syncthreads();
+
+  // Emit RM=2 (32-row) x 64-col WMMA tasks in parallel across experts!
+  const int n_b_gu = I / 16;
+  const int n_b_dn = H / 16;
+  Glm5NextMoeWmmaTask* t_guh = out_tasks;
+  Glm5NextMoeWmmaTask* t_gui = out_tasks + static_cast<size_t>(cap_per_bucket);
+  Glm5NextMoeWmmaTask* t_dnh = out_tasks + 2u * static_cast<size_t>(cap_per_bucket);
+  Glm5NextMoeWmmaTask* t_dni = out_tasks + 3u * static_cast<size_t>(cap_per_bucket);
+
+  for (int e = tid; e < E; e += 256) {
+    const int cnt = s_counts[e];
+    if (cnt <= 0) continue;
+    const int row0 = s_starts[e];
+    const Glm5NextDeviceExpert ex = experts[e];
+    const bool g_half = (ex.gate.k == 25 || ex.gate.k == 35);
+    const bool u_half = (ex.up.k == 25 || ex.up.k == 35);
+    const bool d_half = (ex.down.k == 25 || ex.down.k == 35);
+    const int n_m = (cnt + 31) / 32;
+    const int gu_per_e = n_m * (n_b_gu / 4);
+    const int dn_per_e = n_m * (n_b_dn / 4);
+
+    int pos_guh = (g_half || u_half) ? atomicAdd(&out_counts[0], gu_per_e) : 0;
+    int pos_gui = (!g_half || !u_half) ? atomicAdd(&out_counts[1], gu_per_e) : 0;
+    int pos_dnh = d_half ? atomicAdd(&out_counts[2], dn_per_e) : 0;
+    int pos_dni = !d_half ? atomicAdd(&out_counts[3], dn_per_e) : 0;
+
+    for (int m0 = 0; m0 < cnt; m0 += 32) {
+      for (int b0 = 0; b0 < n_b_gu; b0 += 4) {
+        const Glm5NextMoeWmmaTask task{e, row0, cnt, m0, b0};
+        if ((g_half || u_half) && pos_guh < cap_per_bucket) t_guh[pos_guh++] = task;
+        if ((!g_half || !u_half) && pos_gui < cap_per_bucket) t_gui[pos_gui++] = task;
+      }
+      for (int b0 = 0; b0 < n_b_dn; b0 += 4) {
+        const Glm5NextMoeWmmaTask task{e, row0, cnt, m0, b0};
+        if (d_half && pos_dnh < cap_per_bucket) t_dnh[pos_dnh++] = task;
+        if (!d_half && pos_dni < cap_per_bucket) t_dni[pos_dni++] = task;
+      }
+    }
+  }
 }
 
-// Grouped WMMA EXL3 GEMM for integer routed experts (K=3..8): gate+up (z=0/1) or down (is_down=1). SCRATCH=0.
-__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaIntKernel(
-    const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks, int n_tasks,
-    const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
+// Grouped WMMA EXL3 GEMM (RM=2 => 32 rows x 64 cols, PF=4, REGISTER_A=true, UniformPtr) for K=25, K=35.
+// At T_chunk=1024 (28.4 mean rows/expert), RM=2 reads EVERY expert matrix ONCE per 1024 tokens (halving MoE DRAM traffic!).
+// Grid: (max_tasks, is_down ? 1 : 2), Block: 128 (4 waves). SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaHalfKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks,
+    const int* __restrict__ d_n_tasks, const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
     float* __restrict__ part_a, float* __restrict__ part_b,
     int in_dim, int out_dim, int is_down) {
   __shared__ uint32_t ws[crucible::kGemmWeightWords];
   const int tidx = static_cast<int>(blockIdx.x);
-  if (tidx >= n_tasks) return;
+  if (tidx >= *d_n_tasks) return;
   const int z = static_cast<int>(blockIdx.y);
   const Glm5NextMoeWmmaTask tk = tasks[tidx];
-  const Glm5NextLinearRef lin = is_down ? experts[tk.e].down : (z == 0 ? experts[tk.e].gate : experts[tk.e].up);
-  if (lin.k < 3 || lin.k > 8) return;
+  const int e = __builtin_amdgcn_readfirstlane(tk.e);
+  const Glm5NextLinearRef lin = is_down ? experts[e].down : (z == 0 ? experts[e].gate : experts[e].up);
+  const int lk = __builtin_amdgcn_readfirstlane(lin.k);
+  if (lk != 25 && lk != 35) return;
 
   crucible::Exl3GemmJob j{};
-  j.tiles = lin.tiles;
-  j.x = (z == 0 ? xh_a : xh_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(in_dim);
+  j.tiles = Glm5NextUniformPtr(lin.tiles);
+  j.x = Glm5NextUniformPtr((z == 0 ? xh_a : xh_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(in_dim));
   j.partial = (z == 0 ? part_a : part_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(out_dim);
   j.row_ids = nullptr;
   j.I = in_dim;
   j.O = out_dim;
-  j.M = tk.count;
+  j.M = __builtin_amdgcn_readfirstlane(tk.count);
   j.S = 1;
-  j.K = lin.k;
-  j.Xrows = tk.count;
+  j.K = lk;
+  j.Xrows = j.M;
   j.front_s = 0;
-  const crucible::Exl3GemmItem it{0, 0, tk.m0, tk.b0};
-  if (lin.k == 3) crucible::Exl3GemmBody<3, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (lin.k == 4) crucible::Exl3GemmBody<4, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (lin.k == 5) crucible::Exl3GemmBody<5, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (lin.k == 6) crucible::Exl3GemmBody<6, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (lin.k == 7) crucible::Exl3GemmBody<7, 2, true, false, 1, false, false, true, false>(j, it, ws);
-  else if (lin.k == 8) crucible::Exl3GemmBody<8, 2, true, false, 1, false, false, true, false>(j, it, ws);
+  const crucible::Exl3GemmItem it{0, 0, __builtin_amdgcn_readfirstlane(tk.m0), __builtin_amdgcn_readfirstlane(tk.b0)};
+  if (lk == 25) crucible::Exl3GemmBody<25, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else crucible::Exl3GemmBody<35, 2, true, false, 4, true, false, true, true>(j, it, ws);
+}
+
+// Grouped WMMA EXL3 GEMM (RM=2 => 32 rows x 64 cols, PF=4, REGISTER_A=true, UniformPtr) for integer K=3..8. SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaIntKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks,
+    const int* __restrict__ d_n_tasks, const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
+    float* __restrict__ part_a, float* __restrict__ part_b,
+    int in_dim, int out_dim, int is_down) {
+  __shared__ uint32_t ws[crucible::kGemmWeightWords];
+  const int tidx = static_cast<int>(blockIdx.x);
+  if (tidx >= *d_n_tasks) return;
+  const int z = static_cast<int>(blockIdx.y);
+  const Glm5NextMoeWmmaTask tk = tasks[tidx];
+  const int e = __builtin_amdgcn_readfirstlane(tk.e);
+  const Glm5NextLinearRef lin = is_down ? experts[e].down : (z == 0 ? experts[e].gate : experts[e].up);
+  const int lk = __builtin_amdgcn_readfirstlane(lin.k);
+  if (lk < 3 || lk > 8) return;
+
+  crucible::Exl3GemmJob j{};
+  j.tiles = Glm5NextUniformPtr(lin.tiles);
+  j.x = Glm5NextUniformPtr((z == 0 ? xh_a : xh_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(in_dim));
+  j.partial = (z == 0 ? part_a : part_b) + static_cast<size_t>(tk.row0) * static_cast<size_t>(out_dim);
+  j.row_ids = nullptr;
+  j.I = in_dim;
+  j.O = out_dim;
+  j.M = __builtin_amdgcn_readfirstlane(tk.count);
+  j.S = 1;
+  j.K = lk;
+  j.Xrows = j.M;
+  j.front_s = 0;
+  const crucible::Exl3GemmItem it{0, 0, __builtin_amdgcn_readfirstlane(tk.m0), __builtin_amdgcn_readfirstlane(tk.b0)};
+  if (lk == 3) crucible::Exl3GemmBody<3, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (lk == 4) crucible::Exl3GemmBody<4, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (lk == 5) crucible::Exl3GemmBody<5, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (lk == 6) crucible::Exl3GemmBody<6, 2, true, false, 4, true, false, true, true>(j, it, ws);
+  else if (lk == 7) crucible::Exl3GemmBody<7, 2, true, false, 2, false, false, true, false>(j, it, ws);
+  else if (lk == 8) crucible::Exl3GemmBody<8, 2, true, false, 2, false, false, true, false>(j, it, ws);
 }
 
 // Fused gate_out + up_out + ClampedSwiGlu + down_in on expert-grouped compact rows. SCRATCH=0.

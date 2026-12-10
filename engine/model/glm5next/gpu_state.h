@@ -73,9 +73,11 @@ struct Glm5NextMoeDedupBucket {
 
 inline constexpr int kGlm5NextMoeDedupMaxTokens = 8;
 inline constexpr int kGlm5NextMoeDedupMaxBuckets = 64;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
-inline constexpr int kGlm5NextMoeChunkTokens = 256;
+inline constexpr int kGlm5NextMoeChunkTokens = 1024;
 inline constexpr int kGlm5NextMlaPrefillChunk = 128;
-inline constexpr int kGlm5NextMaxMoeTasks = 32768;
+inline constexpr int kGlm5NextDsaScoreBatch = 16;
+inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
+inline constexpr int kGlm5NextMaxMoeTasks = 4 * kGlm5NextMaxMoeTasksPerBucket;
 
 struct Glm5NextKdaSlotState {
   float* conv_state = nullptr;            // [kda_short_conv_kernel - 1, 3 * KdaProjWidth()] FP32
@@ -524,11 +526,14 @@ struct Glm5NextDeviceWorkspace {
   float* dsa_k_tmp = nullptr;         // [max_r, index_head_dim]
   float* dsa_gate_tmp = nullptr;      // [max_r, index_head_dim]
   float* dsa_tail_override = nullptr; // [index_head_dim]
-  float* dsa_block_scores = nullptr;       // [max_blocks]
+  float* dsa_block_scores = nullptr;       // [kGlm5NextDsaScoreBatch * max_blocks]
+  size_t dsa_score_stride = 0;             // max_blocks
   Glm5NextDsaRadixScratch* dsa_radix = nullptr;  // 3,088 B (4 KiB reserved, zero-init once) multi-CU radix top-K scratch
   int* dsa_sel_indices = nullptr;          // [max(max_ctx, index_n_heads)]
-  int* dsa_n_sel = nullptr;           // [1] device top-K output count
-  int* d_positions = nullptr;         // [max_r]
+  int* dsa_n_sel = nullptr;                // [1] device top-K output count
+  int* dsa_sel_indices_batch = nullptr;    // [kGlm5NextDsaScoreBatch * index_topk]
+  int* dsa_n_sel_batch = nullptr;          // [kGlm5NextDsaScoreBatch]
+  int* d_positions = nullptr;              // [max_r]
   int* d_qpos = nullptr;              // [max_r * index_n_heads] device RoPE query positions
 
   // MLP / MoE / MTP / Logits scratch.
@@ -549,7 +554,8 @@ struct Glm5NextDeviceWorkspace {
   int* moe_tok_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_exp_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_row_of_tk = nullptr;       // [moe_chunk * top_k]
-  Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks]
+  Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks] (4 slices of kGlm5NextMaxMoeTasksPerBucket)
+  int* moe_task_counts = nullptr;            // [4]: n_gu_half, n_gu_int, n_dn_half, n_dn_int
   Glm5NextMoeDedupBucket* moe_dedup_buckets = nullptr;  // [kGlm5NextMoeDedupMaxBuckets]
   int* moe_dedup_count = nullptr;                       // [1]
   float* moe_shared_out = nullptr;    // [max_r, H]
@@ -641,11 +647,14 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_dk = bump(R * static_cast<size_t>(g.index_head_dim) * sizeof(float));
     const size_t o_dg = bump(R * static_cast<size_t>(g.index_head_dim) * sizeof(float));
     const size_t o_dto = bump(static_cast<size_t>(g.index_head_dim) * sizeof(float));
-    const size_t o_dbs = bump(max_blocks * sizeof(float));
+    const size_t o_dbs = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) * max_blocks * sizeof(float));
     // Reserve 4 KiB (>= sizeof(Glm5NextDsaRadixScratch) = 3,088 B) without pulling kernel headers into gpu_state.h.
     const size_t o_drad = bump(4096u);
     const size_t o_dsel = bump(static_cast<size_t>(std::max(max_ctx, g.index_n_heads)) * sizeof(int));
     const size_t o_dns = bump(sizeof(int));
+    const size_t o_dselb = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) *
+                                static_cast<size_t>(std::max(1, g.index_topk)) * sizeof(int));
+    const size_t o_dnsb = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) * sizeof(int));
     const size_t o_pos = bump(R * sizeof(int));
     const size_t o_qpos = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(int));
 
@@ -665,6 +674,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_meor = bump(moe_tk * sizeof(int));
     const size_t o_mrot = bump(moe_tk * sizeof(int));
     const size_t o_mtasks = bump(static_cast<size_t>(kGlm5NextMaxMoeTasks) * sizeof(Glm5NextMoeWmmaTask));
+    const size_t o_mtcnts = bump(4u * sizeof(int));
     const size_t o_mdedup_b = bump(static_cast<size_t>(kGlm5NextMoeDedupMaxBuckets) * sizeof(Glm5NextMoeDedupBucket));
     const size_t o_mdedup_n = bump(sizeof(int));
     const size_t o_msh = bump(R * H * sizeof(float));
@@ -725,9 +735,12 @@ struct Glm5NextDeviceWorkspace {
     dsa_gate_tmp = reinterpret_cast<float*>(base + o_dg);
     dsa_tail_override = reinterpret_cast<float*>(base + o_dto);
     dsa_block_scores = reinterpret_cast<float*>(base + o_dbs);
+    dsa_score_stride = max_blocks;
     dsa_radix = reinterpret_cast<Glm5NextDsaRadixScratch*>(base + o_drad);
     dsa_sel_indices = reinterpret_cast<int*>(base + o_dsel);
     dsa_n_sel = reinterpret_cast<int*>(base + o_dns);
+    dsa_sel_indices_batch = reinterpret_cast<int*>(base + o_dselb);
+    dsa_n_sel_batch = reinterpret_cast<int*>(base + o_dnsb);
     d_positions = reinterpret_cast<int*>(base + o_pos);
     d_qpos = reinterpret_cast<int*>(base + o_qpos);
 
@@ -747,6 +760,7 @@ struct Glm5NextDeviceWorkspace {
     moe_exp_of_row = reinterpret_cast<int*>(base + o_meor);
     moe_row_of_tk = reinterpret_cast<int*>(base + o_mrot);
     moe_tasks = reinterpret_cast<Glm5NextMoeWmmaTask*>(base + o_mtasks);
+    moe_task_counts = reinterpret_cast<int*>(base + o_mtcnts);
     moe_dedup_buckets = reinterpret_cast<Glm5NextMoeDedupBucket*>(base + o_mdedup_b);
     moe_dedup_count = reinterpret_cast<int*>(base + o_mdedup_n);
     moe_shared_out = reinterpret_cast<float*>(base + o_msh);

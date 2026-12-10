@@ -829,6 +829,170 @@ void TestTextAndMtpEndToEndChain(std::mt19937& rng) {
   CheckParity("Text+mHC+MTP Layer-45 output", MaxAbsDiff(cpu_mtp, d_mtp.ToHost()), 1e-5f);
 }
 
+void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
+  auto f32_to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(r >> 16);
+  };
+  auto bf16_to_f32 = [](uint16_t b) -> float {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto f32_to_f16 = [](float f) -> __half { return __float2half(f); };
+
+  // 1. Chunkwise WY BF16 WMMA KDA prefill (T=70 = 2 full BT=32 chunks + 6-token tail, nh=4, D=128) vs CPU WY!
+  {
+    const int T = 70, nh = 4, D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const auto Q = RandVec(rng, size_t(T * nh * D), -0.3f, 0.3f);
+    const auto K = RandVec(rng, size_t(T * nh * D), -0.3f, 0.3f);
+    const auto V = RandVec(rng, size_t(T * nh * D), -0.3f, 0.3f);
+    const auto LD = RandVec(rng, size_t(T * nh * D), -5.0f, -0.05f);
+    const auto Beta = RandVec(rng, size_t(T * nh), 0.05f, 0.6f);
+    const auto S0 = RandVec(rng, size_t(nh * D * D), -0.1f, 0.1f);
+    std::vector<uint16_t> S0_bf16(S0.size());
+    std::vector<float> S_cpu(S0.size());
+    for (size_t i = 0; i < S0.size(); ++i) {
+      S0_bf16[i] = f32_to_bf16(S0[i]);
+      S_cpu[i] = bf16_to_f32(S0_bf16[i]);
+    }
+    std::vector<float> O_cpu(size_t(T * nh * D), 0.0f);
+    for (int h = 0; h < nh; ++h) {
+      std::vector<float> qh(size_t(T * D)), kh(size_t(T * D)), vh(size_t(T * D)), ldh(size_t(T * D)),
+          bh(static_cast<size_t>(T)), oh(size_t(T * D));
+      for (int t = 0; t < T; ++t) {
+        const size_t off = (size_t(t) * nh + h) * D;
+        std::copy_n(Q.data() + off, D, qh.data() + size_t(t) * D);
+        std::copy_n(K.data() + off, D, kh.data() + size_t(t) * D);
+        std::copy_n(V.data() + off, D, vh.data() + size_t(t) * D);
+        std::copy_n(LD.data() + off, D, ldh.data() + size_t(t) * D);
+        bh[size_t(t)] = Beta[size_t(t) * nh + h];
+      }
+      KdaChunkwiseForward(qh.data(), kh.data(), vh.data(), ldh.data(), bh.data(), T, D, 32, scale,
+                          S_cpu.data() + size_t(h) * D * D, oh.data());
+      for (int t = 0; t < T; ++t) {
+        std::copy_n(oh.data() + size_t(t) * D, D, O_cpu.data() + (size_t(t) * nh + h) * D);
+      }
+    }
+
+    DevBuf<float> d_q(Q), d_k(K), d_v(V), d_ld(LD), d_b(Beta), d_lg(Q.size()), d_o(O_cpu.size());
+    DevBuf<uint16_t> d_s(S0_bf16);
+    hipLaunchKernelGGL(Glm5NextKdaPrefillWyWmmaBf16Kernel, dim3(nh), dim3(256), 0, nullptr, d_q.ptr, d_k.ptr, d_v.ptr,
+                       d_ld.ptr, d_b.ptr, T, nh, scale, d_lg.ptr, d_s.ptr, d_o.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto O_gpu = d_o.ToHost();
+    const auto S_gpu_bf16 = d_s.ToHost();
+    std::vector<float> S_gpu(S_gpu_bf16.size());
+    for (size_t i = 0; i < S_gpu.size(); ++i) S_gpu[i] = bf16_to_f32(S_gpu_bf16[i]);
+    // BF16 WMMA has ~1/128 mantissa precision (~5e-3 max error over 70 steps).
+    CheckParity("KDA WY BF16 WMMA Prefill out (T=70)", MaxAbsDiff(O_cpu, O_gpu), 1.5e-2f);
+    CheckParity("KDA WY BF16 WMMA Prefill state (T=70)", MaxAbsDiff(S_cpu, S_gpu), 1.5e-2f);
+  }
+
+  // 2. FlashMLA BF16 WMMA causal + sparse + FP16 WMMA absorb/unabsorb (T=40, nh=16, Dq=64, Dv=64, R=512).
+  {
+    const int T = 40, nh = 16, Dq = 64, Dv = 64, R = 512, kpool = 4, idx_h = 8, idx_d = 32, topk = 16;
+    const auto Q = RandVec(rng, size_t(T * nh * Dq), -0.3f, 0.3f);
+    const auto Ckv_raw = RandVec(rng, size_t(T * R), -0.4f, 0.4f);
+    const auto Wuk_f32 = RandVec(rng, size_t(nh * Dq * R), -0.15f, 0.15f);
+    const auto Wuv_f32 = RandVec(rng, size_t(nh * Dv * R), -0.15f, 0.15f);
+    std::vector<__half> Wuk_h(Wuk_f32.size()), Wuv_h(Wuv_f32.size());
+    for (size_t i = 0; i < Wuk_f32.size(); ++i) Wuk_h[i] = f32_to_f16(Wuk_f32[i]);
+    for (size_t i = 0; i < Wuv_f32.size(); ++i) Wuv_h[i] = f32_to_f16(Wuv_f32[i]);
+
+    // Quantize Ckv to FP8 E4M3FN and dequantize for CPU reference.
+    std::vector<uint8_t> kv_fp8(size_t(T * R));
+    std::vector<float> kv_sc(static_cast<size_t>(T)), kv_deq(size_t(T * R));
+    for (int t = 0; t < T; ++t) {
+      QuantizeLatentKvFp8(Ckv_raw.data() + size_t(t) * R, R, kv_fp8.data() + size_t(t) * R, &kv_sc[size_t(t)]);
+      DequantizeLatentKvFp8(kv_fp8.data() + size_t(t) * R, kv_sc[size_t(t)], R, kv_deq.data() + size_t(t) * R);
+    }
+
+    // CPU causal reference using exact Wuk/Wuv FP16 values.
+    std::vector<float> Wuk_q(Wuk_f32.size()), Wuv_q(Wuv_f32.size());
+    for (size_t i = 0; i < Wuk_q.size(); ++i) Wuk_q[i] = __half2float(Wuk_h[i]);
+    for (size_t i = 0; i < Wuv_q.size(); ++i) Wuv_q[i] = __half2float(Wuv_h[i]);
+    std::vector<float> cpu_causal(size_t(T * nh * Dv), 0.0f);
+    for (int t = 0; t < T; ++t) {
+      std::vector<int> idx(size_t(t + 1));
+      std::iota(idx.begin(), idx.end(), 0);
+      MlaAbsorbedDecode(Q.data() + size_t(t) * nh * Dq, kv_deq.data(), Wuk_q.data(), Wuv_q.data(), nh, Dq, Dv, R, idx,
+                        cpu_causal.data() + size_t(t) * nh * Dv);
+    }
+
+    DevBuf<float> d_q(Q), d_qabs(size_t(T * nh * R)), d_olat(size_t(T * nh * R)), d_out(size_t(T * nh * Dv));
+    DevBuf<__half> d_wuk(Wuk_h), d_wuv(Wuv_h);
+    DevBuf<uint8_t> d_kv(kv_fp8);
+    DevBuf<float> d_ksc(kv_sc);
+
+    hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaKernel, dim3(R / 64, (T + 31) / 32, nh), dim3(128), 0, nullptr, d_q.ptr,
+                       d_wuk.ptr, T, nh, Dq, R, d_qabs.ptr);
+    hipLaunchKernelGGL(Glm5NextMlaFlashCausalWmmaKernel, dim3(nh, (T + 15) / 16), dim3(256), 0, nullptr, d_qabs.ptr,
+                       d_kv.ptr, d_ksc.ptr, 0, T, nh, Dq, d_olat.ptr);
+    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (T + 31) / 32, nh), dim3(128), 0, nullptr,
+                       d_olat.ptr, d_wuv.ptr, T, nh, Dv, R, d_out.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    CheckParity("FlashMLA Causal WMMA end-to-end (T=40, R=512)", MaxAbsDiff(cpu_causal, d_out.ToHost()), 2.0e-2f);
+
+    // 3. Batched DSA score + batched radix top-K + FlashMLA Sparse WMMA (16 heads sharing 1 FP8 KV decode!).
+    const int qb = 4, bpos0 = 36, n_blocks = (T + kpool - 1) / kpool;
+    const auto q_idx = RandVec(rng, size_t(qb * idx_h * idx_d), -0.5f, 0.5f);
+    const auto w_idx = RandVec(rng, size_t(qb * idx_h), 0.1f, 1.0f);
+    const auto kpool_f32 = RandVec(rng, size_t(n_blocks * idx_d), -0.5f, 0.5f);
+    std::vector<uint16_t> kpool_bf16(kpool_f32.size());
+    std::vector<float> kpool_q(kpool_f32.size());
+    for (size_t i = 0; i < kpool_f32.size(); ++i) {
+      kpool_bf16[i] = f32_to_bf16(kpool_f32[i]);
+      kpool_q[i] = bf16_to_f32(kpool_bf16[i]);
+    }
+    std::vector<float> cpu_sparse(size_t(qb * nh * Dv), 0.0f);
+    std::vector<int> cpu_sel_all(size_t(qb * topk), -1);
+    std::vector<int> cpu_nsel(static_cast<size_t>(qb), 0);
+    for (int q = 0; q < qb; ++q) {
+      const auto sel = DsaIndexerSelectTopK(q_idx.data() + size_t(q) * idx_h * idx_d, w_idx.data() + size_t(q) * idx_h,
+                                            kpool_q.data(), idx_h, idx_d, bpos0 + q, kpool, topk, true);
+      cpu_nsel[static_cast<size_t>(q)] = static_cast<int>(sel.size());
+      for (size_t i = 0; i < sel.size(); ++i) cpu_sel_all[size_t(q) * topk + i] = sel[i];
+      MlaAbsorbedDecode(Q.data() + size_t(bpos0 + q) * nh * Dq, kv_deq.data(), Wuk_q.data(), Wuv_q.data(), nh, Dq, Dv,
+                        R, sel, cpu_sparse.data() + size_t(q) * nh * Dv);
+    }
+
+    DevBuf<float> d_qi(q_idx), d_wi(w_idx), d_bsc(size_t(qb * n_blocks));
+    DevBuf<uint16_t> d_kp(kpool_bf16);
+    DevBuf<int> d_selb(size_t(qb * topk)), d_nselb(static_cast<size_t>(qb));
+    DevBuf<float> d_sp_olat(size_t(qb * nh * R)), d_sp_out(size_t(qb * nh * Dv));
+    hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(n_blocks), dim3(256), 0, nullptr, d_qi.ptr, d_wi.ptr,
+                       d_kp.ptr, qb, bpos0, kpool, n_blocks, size_t(n_blocks), idx_h, idx_d, d_bsc.ptr);
+    hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(qb), dim3(256), 0, nullptr, d_bsc.ptr, size_t(n_blocks),
+                       qb, bpos0, kpool, topk, 1, d_selb.ptr, d_nselb.ptr);
+    hipLaunchKernelGGL(Glm5NextMlaFlashSparseWmmaKernel, dim3(nh / 16, qb), dim3(256), 0, nullptr,
+                       d_qabs.ptr + size_t(bpos0) * nh * R, d_kv.ptr, d_ksc.ptr, d_selb.ptr, d_nselb.ptr, qb, nh, Dq,
+                       topk, d_sp_olat.ptr);
+    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (qb + 31) / 32, nh), dim3(128), 0, nullptr,
+                       d_sp_olat.ptr, d_wuv.ptr, qb, nh, Dv, R, d_sp_out.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    const auto gpu_sel = d_selb.ToHost();
+    const auto gpu_nsel = d_nselb.ToHost();
+    int sel_mismatch = 0;
+    for (int q = 0; q < qb; ++q) {
+      if (gpu_nsel[static_cast<size_t>(q)] != cpu_nsel[static_cast<size_t>(q)]) {
+        ++sel_mismatch;
+        continue;
+      }
+      for (int i = 0; i < cpu_nsel[static_cast<size_t>(q)]; ++i) {
+        if (gpu_sel[size_t(q) * topk + i] != cpu_sel_all[size_t(q) * topk + i]) ++sel_mismatch;
+      }
+    }
+    CheckParity("Batched DSA Radix TopK mismatches", static_cast<float>(sel_mismatch), 0.0f);
+    CheckParity("FlashMLA Sparse WMMA end-to-end (qb=4, 16-head)", MaxAbsDiff(cpu_sparse, d_sp_out.ToHost()), 2.0e-2f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -843,6 +1007,7 @@ int main() {
   TestMoeAndMtpParity(rng);
   TestTextAndMtpEndToEndChain(rng);
   TestVisionTowerEndToEndParity(rng);
+  TestSprint4BWmmaPrefillParity(rng);
 
   std::printf("test_glm5next_gpu_parity: ALL PASS\n");
   return 0;
