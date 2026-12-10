@@ -359,7 +359,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         const int per_slot_ws = std::max(0, (std::min(ws_.max_r, ws_.max_logit_rows) / B) - 1);
         const int k_max = std::min({r.req.spec, 3, remaining - 1, room_ctx - 1, per_slot_ws});
         if (r.req.spec > 0 && k_max > 0) {
-          get_rb(b)->Capture(r.state, nullptr);
+          get_rb(b)->CaptureMtpOnly(r.state, nullptr);
           mutated = true;
           spec_k_cap[static_cast<size_t>(b)] = k_max;
           draft_slots.push_back(b);
@@ -392,7 +392,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           drafts.push_back(d);
         }
         if (drafts.empty()) {
-          get_rb(b)->Restore(r.state, nullptr);
+          get_rb(b)->RestoreMtpOnly(r.state, nullptr);
           tokens_per_slot[static_cast<size_t>(b)] = {r.last_token};
         } else {
           tokens_per_slot[static_cast<size_t>(b)].reserve(drafts.size() + 1u);
@@ -581,7 +581,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     bool mutated = false;
     try {
       const int saved_pos = r.state.pos;
-      rollback_->Capture(r.state, nullptr);
+      rollback_->CaptureMtpOnly(r.state, nullptr);
       mutated = true;
 
       const std::vector<int> raw_drafts =
@@ -593,7 +593,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         drafts.push_back(d);
       }
       if (drafts.empty()) {
-        rollback_->Restore(r.state, nullptr);
+        rollback_->RestoreMtpOnly(r.state, nullptr);
         mutated = false;
         return Step({id});
       }

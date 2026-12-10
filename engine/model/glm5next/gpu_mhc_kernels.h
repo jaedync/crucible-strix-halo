@@ -843,6 +843,39 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
   }
 }
 
+// Direct mHC stream collapse (1/m mean across streams -> out[T, d]) in ONE launch (eliminates T tiny memcpys!).
+// Grid: T blocks, Block: 256 threads. SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextMhcCollapseMeanKernel(
+    const float* __restrict__ streams_txmxd, int T, int m, int d, float* __restrict__ out_txd) {
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= T || m <= 0 || d <= 0) return;
+  const float w = 1.0f / static_cast<float>(m);
+  const float* st = streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d);
+  float* dst = out_txd + static_cast<size_t>(t) * static_cast<size_t>(d);
+  if (m == 4 && (d & 3) == 0) {
+    const int n4 = d >> 2;
+    const size_t du = static_cast<size_t>(d);
+    const float4* s0 = reinterpret_cast<const float4*>(st);
+    const float4* s1 = reinterpret_cast<const float4*>(st + du);
+    const float4* s2 = reinterpret_cast<const float4*>(st + 2u * du);
+    const float4* s3 = reinterpret_cast<const float4*>(st + 3u * du);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+      const float4 v0 = s0[i], v1 = s1[i], v2 = s2[i], v3 = s3[i];
+      d4[i] = make_float4((v0.x + v1.x + v2.x + v3.x) * w, (v0.y + v1.y + v2.y + v3.y) * w,
+                          (v0.z + v1.z + v2.z + v3.z) * w, (v0.w + v1.w + v2.w + v3.w) * w);
+    }
+    return;
+  }
+  for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
+    float acc = 0.0f;
+    for (int s = 0; s < m; ++s) {
+      acc += w * st[static_cast<size_t>(s) * static_cast<size_t>(d) + static_cast<size_t>(i)];
+    }
+    dst[i] = acc;
+  }
+}
+
 // Native gfx1151 8-wave Wave32 FP16 WMMA dense F16 linear (64x128 tile, 1 float4 + 1 uint4/thread -> 2x fewer input
 // reads vs 64x64!). Computes out[T, out_dim] = x[T, in_dim] @ w_f16[out_dim, in_dim]^T.
 // Requires (in_dim % 16) == 0. Grid: (ceil(out_dim / 128), ceil(T / 64)), Block: 256 threads (8 waves). SCRATCH=0.
