@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 311] = [
+pub const KNOWN: [&str; 312] = [
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -179,6 +179,7 @@ pub const KNOWN: [&str; 311] = [
     "loop_passes must be in [0, 8]",
     "loop_passes value is not supported by this engine",
     "looped prompt and max_tokens exceed the configured loop_ctx limit",
+    "lora requires a directory path",
     "max_rows_per_bucket must be >= 0",
     "min_p must be in [0, 1]",
     "model logits have no finite value",
@@ -375,7 +376,7 @@ mod tests {
 
     #[test]
     fn test_known_matches_the_python_list() {
-        assert_eq!(KNOWN.len(), 311);
+        assert_eq!(KNOWN.len(), 312);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

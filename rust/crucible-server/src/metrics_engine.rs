@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 304] = [
+pub const KNOWN: [&str; 305] = [
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -177,6 +177,7 @@ pub const KNOWN: [&str; 304] = [
     "loop_passes must be in [0, 8]",
     "loop_passes value is not supported by this engine",
     "looped prompt and max_tokens exceed the configured loop_ctx limit",
+    "lora requires a directory path",
     "max_rows_per_bucket must be >= 0",
     "min_p must be in [0, 1]",
     "model logits have no finite value",

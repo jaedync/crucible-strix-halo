@@ -51,6 +51,10 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
     else if (k == "--spec") o.spec = std::stoi(v);
     else if (k == "--draft-head") { o.draft_head = v; ++o.selection_options; }
     else if (k == "--dflash") o.dflash = v;
+    else if (k == "--lora") {
+      if (v.empty()) return false;
+      o.lora = v;
+    }
     else if (k == "--draft-blocks") {
       if (v.empty()) return false;
       o.draft_blocks = v; ++o.selection_options;
@@ -663,7 +667,17 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
     return 2;
   }
   if (const int rc = CheckGenOptions(o, blocks)) return rc;
+  std::optional<crucible::LmHeadLoraHost> lora_host;
+  if (!o.lora.empty()) {
+    try {
+      lora_host = crucible::LoadLmHeadLora(o.lora, kHidden, kVocab);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "gen error: --lora: %s\n", error.what());
+      return 2;
+    }
+  }
   Engine eng(argv[2], o.ctx, o.prefill_rows);
+  if (lora_host) eng.LoadLmHeadLora(*lora_host);
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (!o.dflash.empty()) eng.LoadDFlash2(o.dflash);
 #endif

@@ -65,6 +65,7 @@
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
+#include "layers/lm_head_lora_device.h"
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
 #include "runtime/loop_pass_pool.h"
@@ -446,6 +447,17 @@ class Engine {
     if (dflash2_) dflash2_->Reset();
 #endif
   }
+
+  void LoadLmHeadLora(const crucible::LmHeadLoraHost& host) {
+    lm_head_lora_.Load(host);
+    std::fprintf(stderr, "lm_head lora: r=%d alpha=%.6g scale=%.6g dtype=%s sha256=%.16s\n",
+                 host.cfg.r, host.cfg.lora_alpha, host.cfg.scale, host.dtype.c_str(), host.sha256.c_str());
+  }
+  void LoadLmHeadLora(const std::string& dir) {
+    LoadLmHeadLora(crucible::LoadLmHeadLora(dir, kHidden, kVocab));
+  }
+  bool HasLmHeadLora() const { return lm_head_lora_.dev.Valid(); }
+  const std::string& LmHeadLoraSha256() const { return lm_head_lora_.sha256; }
 #ifdef QWEN4_MODEL_TARGET
   void LoadDFlash2(const std::string& dir) {
     dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir);
@@ -473,6 +485,9 @@ class Engine {
       } else {
         qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
                                 qwen4::kDFlashProposals, false, false);
+        if (lm_head_lora_.dev.Valid())
+          crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
+                                        qwen4::kDFlashProposals, 0);
       }
     } else if (exl3_q_head) {
       const Group& hg = PlansFor(qwen4::kDFlashProposals).head;
@@ -486,6 +501,9 @@ class Engine {
       lookahead_.Start(P7.policy);
       RunGroup(P7.head, true, true);
       lookahead_.Stop();
+      if (lm_head_lora_.dev.Valid())
+        crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
+                                      qwen4::kDFlashProposals, 0);
     }
     Mark("dflash_head");
     auto out = dflash2_->SelectProposals(x_, logits_, stride, V, b_ids, anchor_tok);
@@ -690,11 +708,12 @@ class Engine {
       std::vector<int> ids;
       {
         OverlapScope overlap_guard(overlap_active_);
+        const crucible::LmHeadLoraDev* const lora_dev = lm_head_lora_.dev.Valid() ? &lm_head_lora_.dev : nullptr;
 #ifdef QWEN4_MODEL_TARGET
-        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R);
+        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R, lora_dev);
         else
 #endif
-        overlap_->Begin(P.head, x_, H_, R);
+        overlap_->Begin(P.head, x_, H_, R, lora_dev);
         // Pair each known next token with its exact trunk stack. On rejection,
         // later calls overwrite the unused suffix of the MTP cache.
         Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
@@ -815,6 +834,8 @@ class Engine {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
     } else RunGroup(head, true, true);
+    if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
+      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
     if (!q_head)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
@@ -2210,6 +2231,8 @@ class Engine {
     else
 #endif
     RunGroup(P.head, true, true);
+    if (lm_head_lora_.dev.Valid())
+      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
     ArgmaxKernel<<<R, 1024>>>(logits_, kVocab, ids_);
     Mark("head");
     lookahead_.Stop();
@@ -3771,6 +3794,49 @@ class Engine {
   std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
 #endif
+  struct LmHeadLoraGpuStorage {
+    crucible::LmHeadLoraDev dev;
+    float* a = nullptr;
+    uint16_t* b_bf16_t = nullptr;
+    float* b_f32_t = nullptr;
+    float* mid = nullptr;
+    std::string sha256;
+
+    ~LmHeadLoraGpuStorage() { Free(); }
+    void Free() {
+      if (a) { HIP_OK_CLEANUP(hipFree(a)); a = nullptr; }
+      if (b_bf16_t) { HIP_OK_CLEANUP(hipFree(b_bf16_t)); b_bf16_t = nullptr; }
+      if (b_f32_t) { HIP_OK_CLEANUP(hipFree(b_f32_t)); b_f32_t = nullptr; }
+      if (mid) { HIP_OK_CLEANUP(hipFree(mid)); mid = nullptr; }
+      dev = {};
+      sha256.clear();
+    }
+    void Load(const crucible::LmHeadLoraHost& host) {
+      Free();
+      if (!host.Valid()) return;
+      HIP_OK(hipMalloc(&a, host.a.size() * sizeof(float)));
+      HIP_OK(hipMemcpy(a, host.a.data(), host.a.size() * sizeof(float), hipMemcpyHostToDevice));
+      if (host.b_is_bf16) {
+        HIP_OK(hipMalloc(&b_bf16_t, host.b_bf16_t.size() * sizeof(uint16_t)));
+        HIP_OK(hipMemcpy(b_bf16_t, host.b_bf16_t.data(), host.b_bf16_t.size() * sizeof(uint16_t),
+                         hipMemcpyHostToDevice));
+      } else {
+        HIP_OK(hipMalloc(&b_f32_t, host.b_f32_t.size() * sizeof(float)));
+        HIP_OK(hipMemcpy(b_f32_t, host.b_f32_t.data(), host.b_f32_t.size() * sizeof(float),
+                         hipMemcpyHostToDevice));
+      }
+      HIP_OK(hipMalloc(&mid, static_cast<size_t>(kPackedRows) * static_cast<size_t>(host.cfg.r) * sizeof(float)));
+      dev.a = a;
+      dev.b_bf16_t = b_bf16_t;
+      dev.b_f32_t = b_f32_t;
+      dev.hidden = host.hidden;
+      dev.vocab = host.vocab;
+      dev.rank = host.cfg.r;
+      dev.scale = host.cfg.scale;
+      sha256 = host.sha256;
+    }
+  };
+  LmHeadLoraGpuStorage lm_head_lora_;
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between
   // PleRowsUploaded and Ple() leaves a gather that still writes there.

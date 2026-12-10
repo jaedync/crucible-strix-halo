@@ -774,6 +774,8 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   else
 #endif
   RunGroup(pf_head_,true,true);
+  if (lm_head_lora_.dev.Valid())
+    crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
   ArgmaxKernel<<<1,1024>>>(logits_,kVocab,ids_); Mark("head"); SleepForDevice(); Collect();
   CheckChunk(pos0,R,true);
   int result; HIP_OK(hipMemcpy(&result,ids_,sizeof(int),hipMemcpyDeviceToHost));

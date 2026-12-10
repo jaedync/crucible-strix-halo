@@ -912,6 +912,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--lora".into()],
+            dest: "lora".into(),
+            kind: Kind::Store,
+            convert: Some(to_path),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("DIR".into()),
+            help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--draft-stats".into()],
             dest: "draft_stats".into(),
             kind: Kind::StoreTrue,

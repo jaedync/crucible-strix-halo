@@ -284,6 +284,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("dflash").str().is_some() {
                 return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
             }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::GLM5NEXT_ENGINE_NAME))));
             }
@@ -299,6 +302,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("dflash").str().is_some() {
                 return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
             }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::INKLING2_ENGINE_NAME))));
             }
@@ -313,6 +319,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
             if args.get("dflash").str().is_some() {
                 return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
@@ -370,6 +379,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         ("--draft-blocks", set("draft_blocks")),
         ("--draft-capture", set("draft_capture")),
         ("--dflash", set("dflash")),
+        ("--lora", set("lora")),
         ("--mtp-window", args.int("mtp_window") != Some(MTP_WINDOW)),
         ("--state-dir", set("state_dir")),
     ];
@@ -610,6 +620,28 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             return Err(m.error("--dflash must be an existing directory"));
         }
     }
+    if let Some(lora_raw) = args.str("lora") {
+        if lora_raw.is_empty()
+            || lora_raw.len() > 4096
+            || lora_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || lora_raw.split('/').any(|c| c == "..")
+        {
+            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
+        }
+        let expanded = m.expanduser(&lora_raw).map_err(Flow::Raise)?;
+        if expanded.split('/').any(|c| c == "..") {
+            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
+        }
+        let absolute = if expanded.starts_with('/') {
+            normalize_path(&expanded)
+        } else {
+            normalize_path(&format!("{}/{expanded}", m.s.cwd().to_string_lossy()))
+        };
+        if !m.fs(&absolute).is_dir() {
+            return Err(m.error("--lora must be an existing directory"));
+        }
+        args.set("lora", Arg::Str(absolute));
+    }
     let min_thinking = args.int("min_thinking_tokens").unwrap_or(0);
     if !(0..=262144).contains(&min_thinking) {
         return Err(m.error("--min-thinking-tokens must be in [0,262144]"));
@@ -776,6 +808,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(d) = args.str("dflash") {
         engine_options.extend(["--dflash".into(), d]);
+    }
+    if let Some(l) = args.str("lora") {
+        engine_options.extend(["--lora".into(), l]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
     let flags = match args.get("allowed_host") {

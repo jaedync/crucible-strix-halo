@@ -1950,7 +1950,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
 // The disk tier's options: the directory names the state epoch, the checkpoint and every state-changing setting.
 inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& checkpoint, const std::string& dir, int gib,
                                                         int prefill_rows, bool vision, int write_gib_per_day,
-                                                        int mtp_rows, int write_delay_ms = 0, bool ladder = false) {
+                                                        int mtp_rows, int write_delay_ms = 0, bool ladder = false,
+                                                        const std::string& lora_sha256 = {}) {
   // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
   const std::string binary = crucible::FileSha256("/proc/self/exe");
   if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
@@ -1960,6 +1961,7 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
                                                    crucible::SwitchEnvironment());
   // The same-second proof's states have their own folder; the default identity does not change.
   if (write_delay_ms) settings.push_back("write_delay_ms=" + std::to_string(write_delay_ms));
+  if (!lora_sha256.empty()) settings.push_back("lm_head_lora=" + lora_sha256);
   const auto identity = crucible::StateDiskIdentityFor(epoch, crucible::CheckpointSha256(checkpoint), settings);
   std::fprintf(stderr, "state_disk epoch source=%s epoch=%s\n", stamped ? "stamped" : "binary", epoch.substr(0, 16).c_str());
   crucible::StateDiskOptions options;
@@ -2003,6 +2005,16 @@ class BatchedServeLoop {
     std::vector<int> draft_blocks;
     if (!settings.draft_blocks.empty())
       draft_blocks=crucible::ReadServeDraftBlocks(settings.draft_blocks,crucible::kVocab/128);
+    // Validate and load --lora on host before allocating GPU model weights so bad adapters fail immediately.
+    std::optional<crucible::LmHeadLoraHost> lora_host;
+    if (!settings.lora.empty()) {
+      try {
+        lora_host = crucible::LoadLmHeadLora(settings.lora, kHidden, kVocab);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "serve error: --lora: %s\n", error.what());
+        return 2;
+      }
+    }
     // --admission-reserve-mib, before the admission check runs.
     if (settings.admission_reserve_mib > 0)
       SetAdmissionReserveBytes(AdmissionReserveFromMib(uint64_t(settings.admission_reserve_mib)));
@@ -2012,7 +2024,8 @@ class BatchedServeLoop {
                         settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
                         settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
-                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli))
+                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
+                        lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
     return 0;
@@ -2051,7 +2064,7 @@ class BatchedServeLoop {
             bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
             bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
-            bool state_disk_fork, bool fit, bool cli) {
+            bool state_disk_fork, bool fit, bool cli, const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
   // A vision tower of plain HF tensors cannot run: say so before the model loads, not after.
@@ -2062,6 +2075,7 @@ class BatchedServeLoop {
     }
   engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows);
   Engine& engine = *engine_;
+  if (lora_host) engine.LoadLmHeadLora(*lora_host);
   if (vision) engine.EnableVision(checkpoint);
   size_t cache_budget = size_t(cache_mib) << 20;
   // The reserve that the memory fit and the admission check use (--admission-reserve-mib), also without a cache.
@@ -2096,7 +2110,8 @@ class BatchedServeLoop {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
-                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder);
+                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder,
+                                   engine.LmHeadLoraSha256());
     cache_ = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
                                                 slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),
                                                 cache_probation, cache_idle_minutes);
