@@ -584,17 +584,20 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                          x_c, moe.d_experts, ids_c, tc, K, H, ws.moe_xh_g, ws.moe_xh_u);
 
       // Device-side expert deduplication for T in 2..16 (MTP1, MTP3, CONC_2, CONC_4, CONC_4+MTP3):
-      // uses identical K-split s_gu/s_dn as T=1 -> 100% bit-exact AR == M1 == M3 AND 8 KiB LDS (4 WGs/CU)!
+      // uses identical K-split s_gu/s_dn as T=1 -> 100% bit-exact AR == M1 == M3.
+      // Glm5NextMoeDedupHalfGemvKernel reserves 22,528 B static LDS (s_wt + s_xs), leaving <= 43,008 B dynamic LDS
+      // when (span & 15) != 0 (0 B dynamic LDS when (span & 15) == 0); cap dynamic LDS at 40 KiB for half experts.
       const int max_r_dedup = (tc >= 3) ? 4 : tc;
       const size_t lds_h_dedup =
           CheckedMulBytes(static_cast<size_t>(max_r_dedup) * static_cast<size_t>((H / 16) / s_gu) * 8u, sizeof(uint32_t));
       const size_t lds_i_dedup =
           CheckedMulBytes(static_cast<size_t>(max_r_dedup) * static_cast<size_t>((I / 16) / s_dn) * 8u, sizeof(uint32_t));
-      const bool use_dedup = (tc >= 2 && tc <= kGlm5NextMoeDedupMaxTokens && tk <= kGlm5NextMoeDedupMaxBuckets &&
-                              lds_h_dedup <= 49152u && lds_i_dedup <= 49152u);
-
       const size_t lds_h_dedup_half = ((((H / 16) / s_gu) & 15) == 0) ? 0u : lds_h_dedup;
       const size_t lds_i_dedup_half = ((((I / 16) / s_dn) & 15) == 0) ? 0u : lds_i_dedup;
+      const bool use_dedup =
+          (tc >= 2 && tc <= kGlm5NextMoeDedupMaxTokens && tk <= kGlm5NextMoeDedupMaxBuckets &&
+           (!moe.has_int_experts || (lds_h_dedup <= 49152u && lds_i_dedup <= 49152u)) &&
+           (!moe.has_half_experts || (lds_h_dedup_half <= 40960u && lds_i_dedup_half <= 40960u)));
 
       if (use_dedup) {
         hipLaunchKernelGGL(Glm5NextMoeDedupSmallBatchKernel, dim3(1), dim3(64), 0, stream, ids_c, tk,

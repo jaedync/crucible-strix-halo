@@ -285,6 +285,7 @@ struct Glm5NextKdaRollbackBuffer {
   int saved_max_blocks = 1;
   bool save_mtp_idx = false;
   int saved_mtp_block = 0;
+  bool has_full_capture = false;
   std::vector<size_t> kda_layers;
   std::vector<size_t> mla_layers;
   std::vector<int> layer_to_kda_idx;
@@ -420,6 +421,7 @@ struct Glm5NextKdaRollbackBuffer {
   // skipping the 71.3 MiB KDA/trunk copy because draft_chain never mutates trunk state and partial rejection uses
   // verify_snap_offset captured inside the verify pass!
   void CaptureMtpOnly(const Glm5NextDeviceState& st, hipStream_t stream = nullptr) {
+    has_full_capture = false;
     saved_max_blocks = std::max(1, (st.max_ctx + kpool - 1) / kpool);
     saved_pos = st.pos;
     saved_mtp_warmed_pos = st.mtp_warmed_pos;
@@ -463,6 +465,7 @@ struct Glm5NextKdaRollbackBuffer {
   }
 
   void Capture(const Glm5NextDeviceState& st, hipStream_t stream = nullptr) {
+    has_full_capture = true;
     saved_max_blocks = std::max(1, (st.max_ctx + kpool - 1) / kpool);
     saved_pos = st.pos;
     saved_mtp_warmed_pos = st.mtp_warmed_pos;
@@ -519,6 +522,9 @@ struct Glm5NextKdaRollbackBuffer {
   }
 
   void Restore(Glm5NextDeviceState& st, hipStream_t stream = nullptr) const {
+    if (!has_full_capture) {
+      throw std::logic_error("glm5_next rollback: Restore called without full Capture");
+    }
     st.pos = saved_pos;
     st.mtp_warmed_pos = saved_mtp_warmed_pos;
     size_t off = 0;
