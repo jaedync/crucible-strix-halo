@@ -78,11 +78,14 @@ extern "C" int closedir(DIR* dir) {
 #include "../engine/runtime/state_disk.h"
 #include "support/disk_test_dir.h"
 #include <chrono>
+#include <climits>
+#include <csignal>
 #include <fstream>
 #include <future>
 #include <thread>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 
@@ -213,6 +216,122 @@ mode_t Mode(const fs::path& path) {
   assert(::stat(path.c_str(), &info) == 0);
   return info.st_mode & 0777;
 }
+
+namespace {
+#ifdef PATH_MAX
+constexpr size_t kChmodPathMax = PATH_MAX;
+#else
+constexpr size_t kChmodPathMax = 4096;
+#endif
+constexpr size_t kMaxChmodGuards = 16;
+
+struct ChmodGuardSlot {
+  // 0 = free, 1 = writing, 2 = active, 3 = claimed by signal handler
+  std::atomic<int> state{0};
+  mode_t restore_mode = 0700;
+  char path[kChmodPathMax]{};
+};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+ChmodGuardSlot g_chmod_slots[kMaxChmodGuards];
+
+void RestoreActiveChmodsAsyncSafe() noexcept {
+  int claimed[kMaxChmodGuards];
+  size_t count = 0;
+  for (size_t i = 0; i < kMaxChmodGuards; ++i) {
+    int expected = 2;
+    if (g_chmod_slots[i].state.compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) {
+      claimed[count++] = static_cast<int>(i);
+    }
+  }
+  // Repeat up to `count` passes so nested guards recover even when an unsearchable parent sits in a later slot.
+  for (size_t pass = 0; pass < count; ++pass) {
+    bool any_failed = false;
+    for (size_t k = 0; k < count; ++k) {
+      const int idx = claimed[k];
+      if (idx < 0) continue;
+      if (::chmod(g_chmod_slots[idx].path, g_chmod_slots[idx].restore_mode) == 0) {
+        claimed[k] = -1;
+      } else {
+        any_failed = true;
+      }
+    }
+    if (!any_failed) break;
+  }
+}
+
+void ChmodCleanupSignalHandler(int sig) noexcept {
+  RestoreActiveChmodsAsyncSafe();
+  struct sigaction dfl{};
+  dfl.sa_handler = SIG_DFL;
+  ::sigemptyset(&dfl.sa_mask);
+  ::sigaction(sig, &dfl, nullptr);
+  sigset_t unblock;
+  ::sigemptyset(&unblock);
+  ::sigaddset(&unblock, sig);
+  ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+  ::raise(sig);
+  ::_exit(128 + sig);
+}
+
+void InstallChmodSignalHandlers() {
+  static std::once_flag installed;
+  std::call_once(installed, [] {
+    struct sigaction sa{};
+    sa.sa_handler = ChmodCleanupSignalHandler;
+    ::sigemptyset(&sa.sa_mask);
+    for (int s : {SIGABRT, SIGTERM, SIGINT}) ::sigaddset(&sa.sa_mask, s);
+    sa.sa_flags = SA_RESETHAND;
+    for (int sig : {SIGABRT, SIGTERM, SIGINT}) {
+      assert(::sigaction(sig, &sa, nullptr) == 0);
+    }
+  });
+}
+}  // namespace
+
+// Restores a temporarily restricted mode on normal exit, exception unwind, assertion abort (SIGABRT),
+// or termination signal (SIGTERM, SIGINT), so failed runs never leave mode-0500/0311 directories behind.
+class ScopedChmod {
+ public:
+  ScopedChmod(const fs::path& path, mode_t restricted_mode, mode_t restore_mode = 0700) {
+    InstallChmodSignalHandlers();
+    const std::string s = path.string();
+    assert(!s.empty() && s.size() < kChmodPathMax);
+    for (size_t i = 0; i < kMaxChmodGuards; ++i) {
+      int expected = 0;
+      if (g_chmod_slots[i].state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        slot_ = static_cast<int>(i);
+        break;
+      }
+    }
+    assert(slot_ >= 0);
+    std::memcpy(g_chmod_slots[slot_].path, s.c_str(), s.size() + 1);
+    g_chmod_slots[slot_].restore_mode = restore_mode;
+    // Publish before restricting permissions so a signal right after chmod still restores this slot.
+    g_chmod_slots[slot_].state.store(2, std::memory_order_release);
+    if (::chmod(g_chmod_slots[slot_].path, restricted_mode) != 0) {
+      int expected = 2;
+      g_chmod_slots[slot_].state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+      slot_ = -1;
+      assert(false);
+    }
+  }
+
+  ScopedChmod(const ScopedChmod&) = delete;
+  ScopedChmod& operator=(const ScopedChmod&) = delete;
+
+  ~ScopedChmod() {
+    if (slot_ < 0) return;
+    // Restore while the slot is still active (state == 2) so path/restore_mode remain immutable if a signal races.
+    ::chmod(g_chmod_slots[slot_].path, g_chmod_slots[slot_].restore_mode);
+    int expected = 2;
+    g_chmod_slots[slot_].state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+    slot_ = -1;
+  }
+
+ private:
+  int slot_ = -1;
+};
 
 void RoundTripAndRebuild() {
   Logs logs;
@@ -882,12 +1001,11 @@ void DirectoryModes() {
   // 0711) does not stop the start. Trunk needed only the search bit of a parent.
   auto xonly = Options("o", logs, "xonly/states");
   fs::create_directories(xonly.root.parent_path());
-  ::chmod(xonly.root.parent_path().c_str(), 0311);
   {
+    ScopedChmod guard(xonly.root.parent_path(), 0311);
     Disk searched(xonly);
     assert(searched.Enabled() && Mode(xonly.root) == 0700 && Mode(searched.Directory()) == 0700);
   }
-  ::chmod(xonly.root.parent_path().c_str(), 0700);
   // A root that holds other files (for example --state-dir ~/.cache) is not the tier's own folder: refused, and its
   // mode stays.
   auto shared = Options("o", logs, "shared");
@@ -1168,12 +1286,13 @@ void IoErrorsNameErrno() {
   // an I/O error: the state stays. (As root the open does not fail.)
   fault = 0;
   const fs::path path = disk.Directory() / meta->name;
-  fs::permissions(path, fs::perms::none);
-  if (geteuid() != 0) {
-    assert(StageWait(disk, *meta).state == StageState::Failed);
-    assert(logs.Has("result=failed reason=io errno=13") && disk.Entries() == 1 && fs::exists(path));
+  {
+    ScopedChmod guard(path, 0000, 0600);
+    if (geteuid() != 0) {
+      assert(StageWait(disk, *meta).state == StageState::Failed);
+      assert(logs.Has("result=failed reason=io errno=13") && disk.Entries() == 1 && fs::exists(path));
+    }
   }
-  fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
   assert(StageWait(disk, *meta).state == StageState::Ready);
 }
 
@@ -1456,7 +1575,8 @@ void UnremovableFoldersLogOnce() {
   { std::ofstream(noted / "notes.txt") << "keep"; }
   Age(noted, 3 * kDay);
   const bool modes = ::geteuid() != 0;  // root can unlink in a folder of mode 0500
-  if (modes) assert(::chmod(stuck.c_str(), 0500) == 0);
+  std::optional<ScopedChmod> stuck_guard;
+  if (modes) stuck_guard.emplace(stuck, 0500);
   const auto lines_of = [&](char id) {
     std::lock_guard lock(logs.mutex);
     std::vector<std::string> found;
@@ -1484,8 +1604,155 @@ void UnremovableFoldersLogOnce() {
       assert(disk.Bytes() + file <= options.budget);  // the stuck bytes still count
     }
   }
-  ::chmod(stuck.c_str(), 0700);
+  stuck_guard.reset();
   fs::remove_all(root);
+}
+
+// Regression: failing assertions (SIGABRT) and termination signals (SIGTERM) skip C++ destructors.
+// ScopedChmod must still restore restricted directories (0500 / 0311) to 0700 so later cleanup succeeds.
+void ScopedChmodRestoresOnAbort() {
+  const fs::path base = Root() / ".cache" / "chmod-guard-regression";
+  fs::remove_all(base);
+  fs::create_directories(base);
+
+  // Normal RAII exit and exception unwind.
+  {
+    const fs::path normal_dir = base / "normal";
+    fs::create_directories(normal_dir);
+    {
+      ScopedChmod guard(normal_dir, 0500);
+      assert(Mode(normal_dir) == 0500);
+    }
+    assert(Mode(normal_dir) == 0700);
+
+    const fs::path unwind_dir = base / "unwind";
+    fs::create_directories(unwind_dir);
+    bool caught = false;
+    try {
+      ScopedChmod guard(unwind_dir, 0311);
+      assert(Mode(unwind_dir) == 0311);
+      throw std::runtime_error("forced unwind");
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    assert(caught && Mode(unwind_dir) == 0700);
+    fs::remove_all(normal_dir);
+    fs::remove_all(unwind_dir);
+  }
+
+  auto wait_child = [](pid_t pid) {
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) assert(errno == EINTR);
+    return status;
+  };
+  auto disable_core_and_stderr = [] {
+    const struct rlimit zero{0, 0};
+    ::setrlimit(RLIMIT_CORE, &zero);
+    const int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+  };
+
+  // Case 1: mode 0500 directory with a child file (UnremovableFoldersLogOnce shape) aborted via assert(false).
+  {
+    const fs::path case_root = base / "abort-0500";
+    const fs::path stuck = case_root / "stuck";
+    fs::create_directories(stuck);
+    { std::ofstream(stuck / "entry.state") << "payload"; }
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      ScopedChmod guard(stuck, 0500);
+      assert(Mode(stuck) == 0500);
+      disable_core_and_stderr();
+      volatile bool fail = false;
+      assert(fail);
+      ::_exit(99);
+    }
+    const int status = wait_child(pid);
+    const mode_t after = Mode(stuck);
+    std::error_code rm_err;
+    fs::remove_all(case_root, rm_err);
+    if (rm_err) {
+      ::chmod(stuck.c_str(), 0700);
+      fs::remove_all(case_root);
+    }
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    assert(after == 0700);
+    assert(!rm_err);
+  }
+
+  // Case 2: mode 0311 parent directory (DirectoryModes shape) aborted via assert(false).
+  {
+    const fs::path case_root = base / "abort-0311";
+    const fs::path xonly = case_root / "xonly";
+    fs::create_directories(xonly / "states");
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      ScopedChmod guard(xonly, 0311);
+      assert(Mode(xonly) == 0311);
+      disable_core_and_stderr();
+      volatile bool fail = false;
+      assert(fail);
+      ::_exit(99);
+    }
+    const int status = wait_child(pid);
+    const mode_t after = Mode(xonly);
+    std::error_code rm_err;
+    fs::remove_all(case_root, rm_err);
+    if (rm_err) {
+      ::chmod(xonly.c_str(), 0700);
+      fs::remove_all(case_root);
+    }
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    assert(after == 0700);
+    assert(!rm_err);
+  }
+
+  // Case 3: SIGTERM and SIGINT while holding nested guards (inner registered before an unsearchable 0000 parent, plus 0600 file).
+  for (int sig : {SIGTERM, SIGINT}) {
+    const fs::path case_root = base / ("sig-" + std::to_string(sig) + "-nested");
+    const fs::path outer = case_root / "outer";
+    const fs::path inner = outer / "inner";
+    const fs::path leaf = inner / "state.bin";
+    fs::create_directories(inner);
+    { std::ofstream(leaf) << "data"; }
+    std::fflush(nullptr);
+    const pid_t pid = ::fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      ScopedChmod leaf_guard(leaf, 0000, 0600);
+      ScopedChmod inner_guard(inner, 0500, 0700);
+      ScopedChmod outer_guard(outer, 0000, 0700);
+      assert(Mode(outer) == 0000);
+      ::raise(sig);
+      ::_exit(99);
+    }
+    const int status = wait_child(pid);
+    const mode_t outer_after = Mode(outer);
+    const bool outer_restored = (outer_after == 0700);
+    if (!outer_restored) ::chmod(outer.c_str(), 0700);
+    const mode_t inner_after = Mode(inner);
+    const mode_t leaf_after = Mode(leaf);
+    std::error_code rm_err;
+    fs::remove_all(case_root, rm_err);
+    if (rm_err) {
+      ::chmod(outer.c_str(), 0700);
+      ::chmod(inner.c_str(), 0700);
+      ::chmod(leaf.c_str(), 0600);
+      fs::remove_all(case_root);
+    }
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+    assert(outer_restored && inner_after == 0700 && leaf_after == 0600);
+    assert(!rm_err);
+  }
+
+  fs::remove_all(base);
 }
 
 // tools/state_digest.py reads the real files of this writer: two identities that spill the same state give equal digests,
@@ -1589,11 +1856,13 @@ int main(int argc, char** argv) {
     const std::string name = argv[1];
     if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
     else if (name == "UnremovableFoldersLogOnce") UnremovableFoldersLogOnce();
+    else if (name == "ScopedChmodRestoresOnAbort") ScopedChmodRestoresOnAbort();
     else return 2;
     fs::remove_all(Root().parent_path());
     std::printf("%s passed\n", name.c_str());
     return 0;
   }
+  ScopedChmodRestoresOnAbort();
   DigestIgnoresIdentity();
   OtherIdentitiesStay();
   OtherIdentitiesCountAgainstCap();
