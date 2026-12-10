@@ -775,7 +775,7 @@ class Glm5NextHostServe final : public ServeBackend {
     int ctx = std::min(262144, cfg_.geom.max_position_embeddings);
     int short_streams = 0;
     int short_ctx = 0;
-    int prefill_rows = 512;
+    int prefill_rows = 0;
     int mtp_window = -1;
 
     for (size_t i = 0; i < config.args.size(); ++i) {
@@ -795,8 +795,7 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--short-ctx") {
         short_ctx = ParseStrictIntArg(need_val("--short-ctx"), 1, cfg_.geom.max_position_embeddings, "--short-ctx");
       } else if (a == "--prefill") {
-        const int pv = ParseStrictIntArg(need_val("--prefill"), 0, kGlm5NextMaxPrefillRows, "--prefill");
-        prefill_rows = pv > 0 ? pv : 512;
+        prefill_rows = ParseStrictIntArg(need_val("--prefill"), 0, kGlm5NextMaxPrefillRows, "--prefill");
       } else if (a == "--vision") {
         vision_enabled_ = ParseStrictIntArg(need_val("--vision"), 0, 1, "--vision") == 1;
       } else if (a == "--session-replay") {
@@ -837,6 +836,8 @@ class Glm5NextHostServe final : public ServeBackend {
     if (short_streams > 0 && (short_ctx <= 0 || short_ctx >= ctx)) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "glm5next serve: --short-ctx must be in 1..ctx-1");
     }
+
+    if (prefill_rows <= 0) prefill_rows = std::min(2048, std::max(1, ctx));
 
     LoadConfig lc;
     lc.checkpoint = config.checkpoint;

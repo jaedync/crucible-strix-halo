@@ -619,8 +619,8 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
   const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(D * D);
   uint16_t* S_glb = state_bf16_hxdxd + s_off;
 
-  __shared__ uint16_t s_S[D * D];       // 32 KiB: BF16 state [128, 128]
-  __shared__ uint16_t s_mat[BT * D];    //  8 KiB: BF16 K_dec / Q_dec / K_end [32, 128]
+  alignas(16) __shared__ uint16_t s_S[D * D];    // 32 KiB: BF16 state [128, 128]
+  alignas(16) __shared__ uint16_t s_mat[BT * D]; //  8 KiB: BF16 K_dec/Q_dec/K_end or ds=32 FP32 lg2 + FP16 k/q
   __shared__ float s_U[BT * D];         // 16 KiB: FP32 W -> U [32, 128]
   __shared__ float s_LA[BT * BT];       //  4 KiB: FP32 L / A [32, 32]
   __shared__ float s_beta[BT];          // 128 B
@@ -694,28 +694,38 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
       }
     }
 
-    // 4. Strictly lower-triangular L[32, 32] with 1-cycle hardware exp2f().
+    // 4. Strictly lower-triangular L[32, 32] using LDS-tiled ds=32 slices in the existing 8 KiB s_mat buffer:
+    //    s_lg2_s[32, 32] (FP32, 4 KiB) + s_k_s[32, 32] (FP16, 2 KiB) -> cuts global reads 32x with ZERO extra LDS!
     for (int idx = tid; idx < BT * BT; idx += 256) s_LA[idx] = 0.0f;
     __syncthreads();
-    const int n_l_pairs = (C * (C - 1)) >> 1;
-    for (int p = warp; p < n_l_pairs; p += 8) {
-      int c = static_cast<int>(floorf(0.5f * (1.0f + sqrtf(1.0f + 8.0f * static_cast<float>(p)))));
-      while (((c * (c - 1)) >> 1) > p) --c;
-      while ((((c + 1) * c) >> 1) <= p) ++c;
-      const int s = p - ((c * (c - 1)) >> 1);
-      const size_t off_c = tok_off(t0 + c);
-      const size_t off_s = tok_off(t0 + s);
-      float dot = 0.0f;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int d = lane + u * 32;
-        const float rel = exp2f(ws_lg_txhxd[off_c + d] - ws_lg_txhxd[off_s + d]);
-        dot = fmaf(k_txhxd[off_c + d] * rel, k_txhxd[off_s + d], dot);
+    {
+      float* s_lg2_s = reinterpret_cast<float*>(s_mat);
+      __half* s_k_s = reinterpret_cast<__half*>(s_mat + 2048);
+      const int n_l_pairs = (C * (C - 1)) >> 1;
+      for (int d0 = 0; d0 < D; d0 += 32) {
+        for (int idx = tid; idx < C * 32; idx += 256) {
+          const int c = idx >> 5;
+          const int dl = idx & 31;
+          const size_t off = tok_off(t0 + c) + static_cast<size_t>(d0 + dl);
+          s_lg2_s[idx] = ws_lg_txhxd[off];
+          s_k_s[idx] = __float2half(k_txhxd[off]);
+        }
+        __syncthreads();
+        for (int p = warp; p < n_l_pairs; p += 8) {
+          int c = static_cast<int>(floorf(0.5f * (1.0f + sqrtf(1.0f + 8.0f * static_cast<float>(p)))));
+          while (((c * (c - 1)) >> 1) > p) --c;
+          while ((((c + 1) * c) >> 1) <= p) ++c;
+          const int s = p - ((c * (c - 1)) >> 1);
+          const int ic = (c << 5) + lane;
+          const int is = (s << 5) + lane;
+          const float rel = exp2f(s_lg2_s[ic] - s_lg2_s[is]);
+          float dot = (__half2float(s_k_s[ic]) * rel) * __half2float(s_k_s[is]);
+          for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
+          if (lane == 0) s_LA[c * BT + s] += s_beta[c] * dot;
+        }
+        __syncthreads();
       }
-      for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
-      if (lane == 0) s_LA[c * BT + s] = s_beta[c] * dot;
     }
-    __syncthreads();
 
     // 5. In-place forward substitution (I + L) U = W across 128 columns in parallel!
     if (tid < D) {
@@ -729,26 +739,39 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
     }
     __syncthreads();
 
-    // 6. Causal A[32, 32] with 1-cycle hardware exp2f() + stage Q_dec in BF16 s_mat[32, 128].
+    // 6. Causal A[32, 32] using LDS-tiled ds=32 slices in the existing 8 KiB s_mat buffer:
+    //    s_lg2_s[32, 32] (FP32, 4 KiB) + s_k_s[32, 32] (FP16, 2 KiB) + s_q_s[32, 32] (FP16, 2 KiB) = 8 KiB exact!
     for (int idx = tid; idx < BT * BT; idx += 256) s_LA[idx] = 0.0f;
     __syncthreads();
-    const int n_a_pairs = (C * (C + 1)) >> 1;
-    for (int p = warp; p < n_a_pairs; p += 8) {
-      int c = static_cast<int>(floorf(0.5f * (-1.0f + sqrtf(1.0f + 8.0f * static_cast<float>(p)))));
-      while (((c * (c + 1)) >> 1) > p) --c;
-      while ((((c + 1) * (c + 2)) >> 1) <= p) ++c;
-      const int s = p - ((c * (c + 1)) >> 1);
-      const size_t off_c = tok_off(t0 + c);
-      const size_t off_s = tok_off(t0 + s);
-      float dot = 0.0f;
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int d = lane + u * 32;
-        const float rel = exp2f(ws_lg_txhxd[off_c + d] - ws_lg_txhxd[off_s + d]);
-        dot = fmaf(q_txhxd[off_c + d] * rel, k_txhxd[off_s + d], dot);
+    {
+      float* s_lg2_s = reinterpret_cast<float*>(s_mat);
+      __half* s_k_s = reinterpret_cast<__half*>(s_mat + 2048);
+      __half* s_q_s = reinterpret_cast<__half*>(s_mat + 3072);
+      const int n_a_pairs = (C * (C + 1)) >> 1;
+      for (int d0 = 0; d0 < D; d0 += 32) {
+        for (int idx = tid; idx < C * 32; idx += 256) {
+          const int c = idx >> 5;
+          const int dl = idx & 31;
+          const size_t off = tok_off(t0 + c) + static_cast<size_t>(d0 + dl);
+          s_lg2_s[idx] = ws_lg_txhxd[off];
+          s_k_s[idx] = __float2half(k_txhxd[off]);
+          s_q_s[idx] = __float2half(q_txhxd[off]);
+        }
+        __syncthreads();
+        for (int p = warp; p < n_a_pairs; p += 8) {
+          int c = static_cast<int>(floorf(0.5f * (-1.0f + sqrtf(1.0f + 8.0f * static_cast<float>(p)))));
+          while (((c * (c + 1)) >> 1) > p) --c;
+          while ((((c + 1) * (c + 2)) >> 1) <= p) ++c;
+          const int s = p - ((c * (c + 1)) >> 1);
+          const int ic = (c << 5) + lane;
+          const int is = (s << 5) + lane;
+          const float rel = exp2f(s_lg2_s[ic] - s_lg2_s[is]);
+          float dot = (__half2float(s_q_s[ic]) * rel) * __half2float(s_k_s[is]);
+          for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
+          if (lane == 0) s_LA[c * BT + s] += dot;
+        }
+        __syncthreads();
       }
-      for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
-      if (lane == 0) s_LA[c * BT + s] = dot;
     }
 
     for (int idx = tid; idx < BT * D; idx += 256) {

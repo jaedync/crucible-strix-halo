@@ -114,7 +114,7 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasKernel(
   }
 }
 
-// 4-token-tiled FP16-weight Wave32 linear projection (halves decode DRAM bandwidth & 8x prefill bandwidth, SCRATCH=0).
+// 4-token-tiled FP16-weight Wave32 linear projection with uint4 (8-half) vector loads (SCRATCH=0).
 // Grid: (ceil(out_dim / 8), ceil(T / 4)), Block: 256 threads (8 waves, 1 wave per output row).
 __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16Kernel(
     const __half* __restrict__ w_oxk, const float* __restrict__ bias_o,
@@ -134,7 +134,42 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16Kernel(
   const float* x3 = (nt > 3) ? (x0 + 3u * static_cast<size_t>(in_dim)) : x0;
 
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  if ((in_dim & 3) == 0) {
+  if ((in_dim & 7) == 0) {
+    const int n8 = in_dim >> 3;
+    const uint4* r8 = reinterpret_cast<const uint4*>(row);
+    const float4* p0 = reinterpret_cast<const float4*>(x0);
+    const float4* p1 = reinterpret_cast<const float4*>(x1);
+    const float4* p2 = reinterpret_cast<const float4*>(x2);
+    const float4* p3 = reinterpret_cast<const float4*>(x3);
+    for (int k = lane; k < n8; k += 32) {
+      const uint4 rw = r8[k];
+      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+      const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
+      const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
+      const int k2 = k << 1;
+      {
+        const float4 u0 = p0[k2], u1 = p0[k2 + 1];
+        a0 = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, a0))));
+        a0 = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, a0))));
+      }
+      if (nt > 1) {
+        const float4 u0 = p1[k2], u1 = p1[k2 + 1];
+        a1 = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, a1))));
+        a1 = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, a1))));
+      }
+      if (nt > 2) {
+        const float4 u0 = p2[k2], u1 = p2[k2 + 1];
+        a2 = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, a2))));
+        a2 = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, a2))));
+      }
+      if (nt > 3) {
+        const float4 u0 = p3[k2], u1 = p3[k2 + 1];
+        a3 = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, a3))));
+        a3 = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, a3))));
+      }
+    }
+  } else if ((in_dim & 3) == 0) {
     const int n4 = in_dim >> 2;
     const uint2* r4 = reinterpret_cast<const uint2*>(row);
     const float4* p0 = reinterpret_cast<const float4*>(x0);
@@ -146,30 +181,18 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16Kernel(
       const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
       const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
       const float4 v0 = p0[k];
-      a0 = fmaf(w01.x, v0.x, a0);
-      a0 = fmaf(w01.y, v0.y, a0);
-      a0 = fmaf(w23.x, v0.z, a0);
-      a0 = fmaf(w23.y, v0.w, a0);
+      a0 = fmaf(w01.x, v0.x, fmaf(w01.y, v0.y, fmaf(w23.x, v0.z, fmaf(w23.y, v0.w, a0))));
       if (nt > 1) {
         const float4 v1 = p1[k];
-        a1 = fmaf(w01.x, v1.x, a1);
-        a1 = fmaf(w01.y, v1.y, a1);
-        a1 = fmaf(w23.x, v1.z, a1);
-        a1 = fmaf(w23.y, v1.w, a1);
+        a1 = fmaf(w01.x, v1.x, fmaf(w01.y, v1.y, fmaf(w23.x, v1.z, fmaf(w23.y, v1.w, a1))));
       }
       if (nt > 2) {
         const float4 v2 = p2[k];
-        a2 = fmaf(w01.x, v2.x, a2);
-        a2 = fmaf(w01.y, v2.y, a2);
-        a2 = fmaf(w23.x, v2.z, a2);
-        a2 = fmaf(w23.y, v2.w, a2);
+        a2 = fmaf(w01.x, v2.x, fmaf(w01.y, v2.y, fmaf(w23.x, v2.z, fmaf(w23.y, v2.w, a2))));
       }
       if (nt > 3) {
         const float4 v3 = p3[k];
-        a3 = fmaf(w01.x, v3.x, a3);
-        a3 = fmaf(w01.y, v3.y, a3);
-        a3 = fmaf(w23.x, v3.z, a3);
-        a3 = fmaf(w23.y, v3.w, a3);
+        a3 = fmaf(w01.x, v3.x, fmaf(w01.y, v3.y, fmaf(w23.x, v3.z, fmaf(w23.y, v3.w, a3))));
       }
     }
   } else {
@@ -191,6 +214,59 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16Kernel(
     if (nt > 1) out_txo[static_cast<size_t>(t0 + 1) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a1 + b;
     if (nt > 2) out_txo[static_cast<size_t>(t0 + 2) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a2 + b;
     if (nt > 3) out_txo[static_cast<size_t>(t0 + 3) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a3 + b;
+  }
+}
+
+// 16-token-tiled FP32-exact F16-weight prefill linear projection (cuts MoE router reads 4x at T >= 16 with
+// bit-identical FP32 accumulation and ZERO expert-ID drift vs decode! SCRATCH=0).
+// Grid: (ceil(out_dim / 8), ceil(T / 16)), Block: 256 threads (8 waves, 1 wave per output row).
+__global__ void __launch_bounds__(256) Glm5NextLinearBiasF16PrefillKernel(
+    const __half* __restrict__ w_oxk, const float* __restrict__ bias_o,
+    const float* __restrict__ x_txk, int T, int out_dim, int in_dim,
+    float* __restrict__ out_txo) {
+  const int t0 = static_cast<int>(blockIdx.y) * 16;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int o = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (t0 >= T || o >= out_dim) return;
+
+  const int nt = ((t0 + 16) <= T) ? 16 : (T - t0);
+  const __half* row = w_oxk + static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+  float acc[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+
+  if ((in_dim & 7) == 0) {
+    const int n8 = in_dim >> 3;
+    const uint4* r8 = reinterpret_cast<const uint4*>(row);
+    for (int k = lane; k < n8; k += 32) {
+      const uint4 rw = r8[k];
+      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+      const float2 w45 = __half22float2(*reinterpret_cast<const __half2*>(&rw.z));
+      const float2 w67 = __half22float2(*reinterpret_cast<const __half2*>(&rw.w));
+      const size_t col = static_cast<size_t>(k) << 3;
+      for (int i = 0; i < nt; ++i) {
+        const float4* px = reinterpret_cast<const float4*>(x_txk + static_cast<size_t>(t0 + i) * in_dim + col);
+        const float4 u0 = px[0], u1 = px[1];
+        acc[i] = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, fmaf(w23.y, u0.w, acc[i]))));
+        acc[i] = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, acc[i]))));
+      }
+    }
+  } else {
+    for (int k = lane; k < in_dim; k += 32) {
+      const float wv = __half2float(row[k]);
+      for (int i = 0; i < nt; ++i) {
+        acc[i] = fmaf(wv, x_txk[static_cast<size_t>(t0 + i) * in_dim + k], acc[i]);
+      }
+    }
+  }
+  const float b = bias_o ? bias_o[o] : 0.0f;
+  for (int i = 0; i < nt; ++i) {
+    const float s = MoeWarpReduceSumF(acc[i]);
+    if (lane == 0) {
+      out_txo[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = s + b;
+    }
   }
 }
 

@@ -43,6 +43,7 @@ struct Glm5NextExl3Scratch {
   size_t partial_elems = 0;
   int exl3_r = 0;
   __half* xh = nullptr;
+  __half* xh_packed = nullptr;
   float* partial = nullptr;
   unsigned* done = nullptr;
 };
@@ -73,7 +74,7 @@ struct Glm5NextMoeDedupBucket {
 
 inline constexpr int kGlm5NextMoeDedupMaxTokens = 8;
 inline constexpr int kGlm5NextMoeDedupMaxBuckets = 64;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
-inline constexpr int kGlm5NextMoeChunkTokens = 1024;
+inline constexpr int kGlm5NextMoeChunkTokens = 2048;
 inline constexpr int kGlm5NextMlaPrefillChunk = 128;
 inline constexpr int kGlm5NextDsaScoreBatch = 16;
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
@@ -543,10 +544,11 @@ struct Glm5NextDeviceWorkspace {
   float* mlp_g = nullptr;             // [max_r, max_inter]
   float* mlp_u = nullptr;             // [max_r, max_inter]
   float* mlp_mid = nullptr;           // [max_r, max_inter]
-  // Fused device-routed + token-grouped WMMA MoE scratch (chunked to kGlm5NextMoeChunkTokens).
+  // Grouped MoE prefill buffers (chunked to kGlm5NextMoeChunkTokens = 2048).
   int moe_chunk_tokens = 1;
   __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
   __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
+  __half* moe_xh_p = nullptr;         // [moe_chunk * top_k, H] reusable packed [I/16][cnt][16] staging for PACKED_X WMMA
   float* moe_part_g = nullptr;        // [moe_chunk * top_k, moe_inter]
   float* moe_part_u = nullptr;        // [moe_chunk * top_k, moe_inter]
   __half* moe_xh_d = nullptr;         // [moe_chunk * top_k, moe_inter]
@@ -592,7 +594,7 @@ struct Glm5NextDeviceWorkspace {
     }
     const size_t max_io = std::max(max_non_vocab_io, static_cast<size_t>(g.vocab_size));
     const size_t io_blocks = Align256(max_io) / 128 + 2;
-    const int exl3_r = std::min(max_r, 64);
+    const int exl3_r = std::min(max_r, 384);
     const size_t exl3_partial_elems = std::max(
         CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
         CheckedMulBytes(static_cast<size_t>(max_logit_rows), static_cast<size_t>(g.vocab_size)));
@@ -666,6 +668,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mmid = bump(R * max_inter * sizeof(float));
     const size_t o_mxhg = bump(moe_tk * H * sizeof(__half));
     const size_t o_mxhu = bump(moe_tk * H * sizeof(__half));
+    const size_t o_mxhp = bump(moe_tk * H * sizeof(__half));
     const size_t o_mpartg = bump(moe_tk * moe_i * sizeof(float));
     const size_t o_mpartu = bump(moe_tk * moe_i * sizeof(float));
     const size_t o_mxhd = bump(moe_tk * moe_i * sizeof(__half));
@@ -674,7 +677,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_meor = bump(moe_tk * sizeof(int));
     const size_t o_mrot = bump(moe_tk * sizeof(int));
     const size_t o_mtasks = bump(static_cast<size_t>(kGlm5NextMaxMoeTasks) * sizeof(Glm5NextMoeWmmaTask));
-    const size_t o_mtcnts = bump(4u * sizeof(int));
+    const size_t o_mtcnts = bump((4u + 2u * 512u) * sizeof(int));
     const size_t o_mdedup_b = bump(static_cast<size_t>(kGlm5NextMoeDedupMaxBuckets) * sizeof(Glm5NextMoeDedupBucket));
     const size_t o_mdedup_n = bump(sizeof(int));
     const size_t o_msh = bump(R * H * sizeof(float));
@@ -683,6 +686,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_log = bump(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(g.vocab_size) * sizeof(float));
 
     const size_t o_exh = bump(static_cast<size_t>(exl3_r) * max_non_vocab_io * sizeof(__half));
+    const size_t o_exhp = bump(static_cast<size_t>(exl3_r) * max_non_vocab_io * sizeof(__half));
     const size_t o_epart = bump(exl3_partial_elems * sizeof(float));
     const size_t o_edone = bump(io_blocks * sizeof(unsigned));
 
@@ -752,6 +756,7 @@ struct Glm5NextDeviceWorkspace {
     mlp_mid = reinterpret_cast<float*>(base + o_mmid);
     moe_xh_g = reinterpret_cast<__half*>(base + o_mxhg);
     moe_xh_u = reinterpret_cast<__half*>(base + o_mxhu);
+    moe_xh_p = reinterpret_cast<__half*>(base + o_mxhp);
     moe_part_g = reinterpret_cast<float*>(base + o_mpartg);
     moe_part_u = reinterpret_cast<float*>(base + o_mpartu);
     moe_xh_d = reinterpret_cast<__half*>(base + o_mxhd);
@@ -772,6 +777,7 @@ struct Glm5NextDeviceWorkspace {
     exl3.partial_elems = exl3_partial_elems;
     exl3.exl3_r = exl3_r;
     exl3.xh = reinterpret_cast<__half*>(base + o_exh);
+    exl3.xh_packed = reinterpret_cast<__half*>(base + o_exhp);
     exl3.partial = reinterpret_cast<float*>(base + o_epart);
     exl3.done = reinterpret_cast<unsigned*>(base + o_edone);
   }

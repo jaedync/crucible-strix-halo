@@ -990,6 +990,51 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
     }
     CheckParity("Batched DSA Radix TopK mismatches", static_cast<float>(sel_mismatch), 0.0f);
     CheckParity("FlashMLA Sparse WMMA end-to-end (qb=4, 16-head)", MaxAbsDiff(cpu_sparse, d_sp_out.ToHost()), 2.0e-2f);
+
+    // 4. Phase 5A: 8-warp zero-barrier batched FP8 MLA decode (B=1 vs B=4 bit-exact, dense causal AND sparse!).
+    {
+      Glm5NextMlaDecodeBatchArgs b4_dense{}, b4_sparse{};
+      for (int q = 0; q < 4; ++q) {
+        b4_dense.kv_fp8[q] = d_kv.ptr;
+        b4_dense.kv_scale[q] = d_ksc.ptr;
+        b4_dense.sel[q] = nullptr;
+        b4_dense.n_sel_dev[q] = nullptr;
+        b4_dense.fixed_n_sel[q] = bpos0 + q + 1;
+
+        b4_sparse.kv_fp8[q] = d_kv.ptr;
+        b4_sparse.kv_scale[q] = d_ksc.ptr;
+        b4_sparse.sel[q] = d_selb.ptr + size_t(q) * topk;
+        b4_sparse.n_sel_dev[q] = d_nselb.ptr + q;
+        b4_sparse.fixed_n_sel[q] = 0;
+      }
+      DevBuf<float> d_fast_dense(size_t(4 * nh * Dv)), d_fast_sparse(size_t(4 * nh * Dv)),
+          d_fast_b1(size_t(4 * nh * Dv));
+      hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeFastKernel<4>, dim3(nh), dim3(256), 0, nullptr,
+                         d_q.ptr + size_t(bpos0) * nh * Dq, d_wuk.ptr, d_wuv.ptr, b4_dense, nh, Dq, Dv,
+                         d_fast_dense.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeFastKernel<4>, dim3(nh), dim3(256), 0, nullptr,
+                         d_q.ptr + size_t(bpos0) * nh * Dq, d_wuk.ptr, d_wuv.ptr, b4_sparse, nh, Dq, Dv,
+                         d_fast_sparse.ptr);
+      for (int q = 0; q < 4; ++q) {
+        Glm5NextMlaDecodeBatchArgs b1{};
+        b1.kv_fp8[0] = d_kv.ptr;
+        b1.kv_scale[0] = d_ksc.ptr;
+        b1.sel[0] = nullptr;
+        b1.n_sel_dev[0] = nullptr;
+        b1.fixed_n_sel[0] = bpos0 + q + 1;
+        hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeFastKernel<1>, dim3(nh), dim3(256), 0, nullptr,
+                           d_q.ptr + size_t(bpos0 + q) * nh * Dq, d_wuk.ptr, d_wuv.ptr, b1, nh, Dq, Dv,
+                           d_fast_b1.ptr + size_t(q) * nh * Dv);
+      }
+      HIP_CHECK(hipDeviceSynchronize());
+      std::vector<float> cpu_causal_tail(cpu_causal.begin() + size_t(bpos0) * nh * Dv, cpu_causal.end());
+      const auto gpu_fd = d_fast_dense.ToHost();
+      const auto gpu_fs = d_fast_sparse.ToHost();
+      const auto gpu_b1 = d_fast_b1.ToHost();
+      CheckParity("MLA Fast 8-warp Decode B=4 dense vs CPU", MaxAbsDiff(cpu_causal_tail, gpu_fd), 1.0e-5f);
+      CheckParity("MLA Fast 8-warp Decode B=4 sparse vs CPU", MaxAbsDiff(cpu_sparse, gpu_fs), 1.0e-5f);
+      CheckParity("MLA Fast 8-warp Decode B=4 == B=1 bit-exact", MaxAbsDiff(gpu_b1, gpu_fd), 0.0f);
+    }
   }
 }
 
