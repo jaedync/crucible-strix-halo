@@ -304,7 +304,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   const int E = g.n_routed_experts;
   const int K = g.num_experts_per_tok;
 
-  // 1. Router logits + sigmoid noaux_tc top-K selection (64x64 WMMA for T >= 32 prefill, exact F16 for decode!).
+  // 1. Router logits + sigmoid noaux_tc top-K selection (64x128 WMMA for T >= 32 prefill, exact F16 for decode!).
   if (!exact_decode && T >= 32 && (H & 15) == 0) {
     LaunchLinearF16Fast(moe.router_w_f16, d_in_txh, T, E, H, ws.router_logits, stream);
   } else if (!exact_decode && T >= 16) {
@@ -367,7 +367,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
     shared_ptr = ws.moe_shared_out;
   }
 
-  // 3a. Zero-Sync Token-Grouped WMMA MoE Prefill (!exact_decode && T >= 16, T_chunk = 2048, RM = 6 (96 rows), FP16 partials!):
+  // 3a. Zero-Sync Token-Grouped WMMA MoE Prefill (!exact_decode && T >= 16, T_chunk = 2048, RM = 8 (128 rows), FP16 partials!):
   //     Buckets tokens by expert ON DEVICE (ZERO D2H/H2D syncs across all 42 MoE layers!) and reads almost EVERY active
   //     expert's EXL3 matrix ONCE per 2048-token chunk via RDNA3.5 Wave32 WMMA tensor cores!
   auto wmma_ok_k = [](int k) noexcept { return (k >= 3 && k <= 8) || k == 25 || k == 35; };
@@ -508,7 +508,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       hipLaunchKernelGGL(Glm5NextMoeExl3InKernel, dim3(static_cast<unsigned>((in_w + 7) / 8)), dim3(256), 0, stream,
                          x_c, moe.d_experts, ids_c, tc, K, H, ws.moe_xh_g, ws.moe_xh_u);
 
-      // Device-side expert deduplication for T in 2..8 (MTP1, MTP3, CONC_2, CONC_4, CONC_8):
+      // Device-side expert deduplication for T in 2..16 (MTP1, MTP3, CONC_2, CONC_4, CONC_4+MTP3):
       // uses identical K-split s_gu/s_dn as T=1 -> 100% bit-exact AR == M1 == M3 AND 8 KiB LDS (4 WGs/CU)!
       const int max_r_dedup = (tc >= 3) ? 4 : tc;
       const size_t lds_h_dedup =

@@ -388,7 +388,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StreamGemvKernel(
   __shared__ bool s_last;
   const int g = static_cast<int>(blockIdx.x);
   const int s = static_cast<int>(blockIdx.y);
-  if (g * 128 >= out_dim || s >= S || n_valid <= 0) return;
+  if (g * 128 >= out_dim || s >= S || n_valid <= 0 || n_valid > R) return;
 
   if (K == 6) {
     Glm5NextExl3StreamGemvBody<6, R>(tiles, xh, partial, in_dim, out_dim, g, s, S, n_valid, xs);
@@ -980,7 +980,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeExl3IntGemvKernel(
 }
 
 // ---------------------------------------------------------------------------
-// 3a. Device-side deduplicated small-batch MoE EXL3 GEMV (T in 2..8: MTP1/MTP3/CONC_2/CONC_4/CONC_8!)
+// 3a. Device-side deduplicated small-batch MoE EXL3 GEMV (T in 2..16: MTP1/MTP3/CONC_2/CONC_4/CONC_4+MTP3!)
 //     Zero host sync! Reads each unique active expert's EXL3 weights ONCE across all tokens in the batch.
 // ---------------------------------------------------------------------------
 
@@ -1002,6 +1002,7 @@ __global__ void __launch_bounds__(64) Glm5NextMoeDedupSmallBatchKernel(
       }
     }
     if (found < 0) {
+      if (n_uniq >= kGlm5NextMoeDedupMaxBuckets) continue;
       found = n_uniq++;
       s_e[found] = e;
       s_cnt[found] = 0;
@@ -1137,7 +1138,7 @@ __device__ __forceinline__ void Glm5NextMoeDedupExl3Body(
   __syncthreads();
 }
 
-// Deduplicated half-integer MoE EXL3 GEMV (K=25, K=35) with K-splitting S for T in 2..8.
+// Deduplicated half-integer MoE EXL3 GEMV (K=25, K=35) with K-splitting S for T in 2..16.
 // Keeps bucket in SGPRs (0 B static LDS!) so S=1 at T=4 (32.000 KiB exact) fits 2 WGs/CU (16 waves/CU)! SCRATCH=0.
 // Grid: (out_dim/128, max_buckets * S, is_down ? 1 : 2), Block: 256. Dynamic LDS: max_r*(in_dim/(16*S))*32 B.
 __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
@@ -1185,7 +1186,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
   }
 }
 
-// Deduplicated integer MoE EXL3 GEMV (K=2..8) with K-splitting S for T in 2..8 (0 B static LDS!). SCRATCH=0.
+// Deduplicated integer MoE EXL3 GEMV (K=2..8) with K-splitting S for T in 2..16 (0 B static LDS!). SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextMoeDedupIntGemvKernel(
     const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeDedupBucket* __restrict__ buckets,
     const int* __restrict__ d_n_uniq, const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
@@ -1390,7 +1391,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedInKernel(
 
 // Zero-sync device-side token-grouped WMMA task builder (eliminates ALL CopyHostToDeviceSync stalls per prefill!).
 // Buckets topk_ids[0..tc*K-1] by expert_id in LDS, saves per-expert starts/counts into out_counts[4..4+2*E-1] for
-// direct-packed GroupedIn/GroupedMid, and emits RM=4 (64-row) x NB=2 (128-col) WMMA tasks into 4 fixed slices.
+// direct-packed GroupedIn/GroupedMid, and emits 8-wave RM=8 (128-row) x NB=1 (128-col) WMMA tasks into 4 fixed slices.
 // Grid: 1 block, Block: 256 threads. SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     const int* __restrict__ topk_ids, const Glm5NextDeviceExpert* __restrict__ experts,
@@ -1571,7 +1572,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedWmmaHalfKernel(
 }
 
 // Grouped PACKED_X NB=2 (128-col) WMMA EXL3 GEMM + fused WHT128 + svh + FP16 output for integer K=3..8
-// (handles 96-row task as up to three 32-row RM=2 passes to keep VGPR <= 76 and SCRATCH=0 across K=3..8!).
+// (handles 128-row task as up to four 32-row RM=2 passes to keep VGPR <= 76 and SCRATCH=0 across K=3..8!).
 __global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaIntKernel(
     const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks,
     const int* __restrict__ d_n_tasks, const __half* __restrict__ xh_packed, __half* __restrict__ out_dst,

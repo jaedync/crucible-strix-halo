@@ -1010,7 +1010,7 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbLogDecayWmmaKernel(
   const int col = o0 + warp * 16 + col16;
   if (col < kw) {
     const int h = col / head_dim;
-    const float neg_a = -expf(a_log_nh[h]);
+    const float a = expf(a_log_nh[h]);
     const float bias_v = dt_bias ? (dt_bias_per_head ? dt_bias[h] : dt_bias[col]) : 0.0f;
 #pragma unroll
     for (int rm = 0; rm < 4; ++rm) {
@@ -1018,11 +1018,15 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbLogDecayWmmaKernel(
       for (int z = 0; z < 8; ++z) {
         const int r = t0 + rm * 16 + row0 + 2 * z;
         if (r < T) {
-          const float x = acc[rm][z] + bias_v;
-          const float sp = (x > 20.0f) ? x : ((x < -20.0f) ? expf(x) : log1pf(expf(x)));
-          const float lg = neg_a * sp;
-          out_log_decay_txkw[static_cast<size_t>(r) * static_cast<size_t>(kw) + static_cast<size_t>(col)] =
-              (lower_bound < 0.0f) ? fmaxf(lower_bound, lg) : lg;
+          const float g = acc[rm][z] + bias_v;
+          float lg;
+          if (lower_bound < 0.0f) {
+            lg = lower_bound / (1.0f + expf(-(a * g)));
+          } else {
+            const float sp = (g > 20.0f) ? g : ((g < -20.0f) ? expf(g) : log1pf(expf(g)));
+            lg = -a * sp;
+          }
+          out_log_decay_txkw[static_cast<size_t>(r) * static_cast<size_t>(kw) + static_cast<size_t>(col)] = lg;
         }
       }
     }
