@@ -97,7 +97,8 @@
   // One MTP pass over several requests' rows (grouped drafting). Each span is Mtp(stacks, tokens, R, mpos, score)
   // on its own stream: the shared projections run over all rows, attention per span on its stream's MTP cache.
   // Each scored span's last row gets its own HC read (as Mtp) and one draft-head pass scores all of them.
-  // Leaves span i's rows in H() from row Offset(i). Returns one choice per span ({-1, 0} when not scored).
+  // Leaves each scored span's last row (and all rows when not compacting catch-up MoE) in H() at Offset(i).
+  // Returns one choice per span ({-1, 0} when not scored).
   struct MtpSpan { int stream; const float* stacks; std::vector<int> tokens; int mpos; bool score; };
   // The greedy chain's prior for a draft not yet computed (CRUCIBLE_DRAFT_CHAIN stop=NN; default kDraftNextPrior).
   float DraftPrior() const { return draft_chain_.Prior(kDraftNextPrior); }
@@ -133,7 +134,17 @@
       verify_spans_.push_back({span.stream,offset,span.mpos,count,0,count});
       offset+=count;
     }
+    std::vector<int> scored;
+    for (size_t i=0;i<spans.size();++i) if (spans[i].score) scored.push_back(int(i));
+    std::vector<DraftChoice> out(spans.size(),DraftChoice{-1,0.f});
+    const int n=int(scored.size());
+    // When catching up multi-row spans where every span is scored, only each span's last row is consumed after QSA
+    // attention. Packing those n rows before BlockMoe skips dead catch-up MoE work while preserving each scored last
+    // row in H(). Resolve both MtpPlansFor(rows) and MtpPlansFor(n) before lookahead_.Start so lazy plan builds
+    // never run hipMalloc/hipMemcpy while LookaheadHoldKernel is active.
+    const bool compact_last_moe = scored.size() == spans.size() && n < rows;
     const Plans& P=MtpPlansFor(rows);
+    const Plans& P_moe=compact_last_moe ? MtpPlansFor(n) : P;
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_,tokens.data(),rows);
     profile_scope_="mtp_spans:";
@@ -152,13 +163,6 @@
 #endif
     MtpFuseKernel<<<dim3(kWide/256,rows),256>>>(mhp_,mep_,H_);
     Mark("mtp_in");
-    std::vector<int> scored;
-    for (size_t i=0;i<spans.size();++i) if (spans[i].score) scored.push_back(int(i));
-    std::vector<DraftChoice> out(spans.size(),DraftChoice{-1,0.f});
-    const int n=int(scored.size());
-    // When catching up multi-row spans for scoring, only each scored span's last row is consumed after QSA attention.
-    // Packing those n rows before BlockMoe skips dead catch-up MoE work while preserving every scored span's H() row.
-    const bool compact_last_moe = !scored.empty() && n < rows;
     if (compact_last_moe) {
       BlockAttention(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
       for (int k=0;k<n;++k) {
@@ -167,7 +171,7 @@
                               sizeof(float)*kWide,hipMemcpyDeviceToDevice,0));
       }
       HIP_OK(hipMemcpyAsync(H_,mtp_stacks_,sizeof(float)*n*kWide,hipMemcpyDeviceToDevice,0));
-      BlockMoe(kLayers,m_.mtp.L,MtpPlansFor(n).L[kLayers],n);
+      BlockMoe(kLayers,m_.mtp.L,P_moe.L[kLayers],n);
     } else {
       Block(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
     }

@@ -120,7 +120,8 @@ class RealSession final : public SessionBackend {
     const crucible::PackedRowsSetting pass_rows =
         crucible::PackedRowsOption(crucible::SwitchText("CRUCIBLE_PACKED_ROWS"));
     session_->SetPassRows(pass_rows.rows, pass_rows.wide_from);
-    engine.WarmPlans(session_->PassRows());
+    engine.WarmPlans(std::max(session_->PassRows(),
+                              crucible::PackedPassRowCap(session_->PassRows(), session_->WideFrom(), streams)));
     HIP_OK(hipDeviceSynchronize());
     info_ = {streams, context, session_->PassRows()};
   }

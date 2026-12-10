@@ -2302,7 +2302,7 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
   // True when an EXL3 dense group at R > 16 fits the fused packed WMMA path (PrefillGemmOutKernel<2, 2>).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-    if (jobs.empty() || jobs[0].R <= ring_rows::kRingChunkRows) return false;
+    if (NumericsExact() || jobs.empty() || jobs[0].R <= ring_rows::kRingChunkRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
     bool front = false;
@@ -2800,7 +2800,7 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
       // R <= 16 decode/verify passes keep LaunchHcQ8Rows (exact R = 1 VALU arithmetic, 100% bit-exact for C1..C8).
       // Above 16 rows (packed verify R = 17..32), HcW2Launch (16-row int8 WMMA) avoids the RDNA 3.5 VALU ceiling.
-      if (hc.q8.fn && R <= kHcWRowsMax) {
+      if (hc.q8.fn && (R <= kHcWRowsMax || NumericsExact())) {
         const int lookahead_blocks = lookahead_.ActiveBlocks();
         if (crucible::persistent_decode::PersistentHcQ8Eligible(
                 use_pdecode_, R, true, lookahead_blocks, 40, overlap_active_)) {
