@@ -4,6 +4,10 @@
 
 /// server/batch_scheduler.py: DECODE_MAX_SECONDS
 pub const DECODE_MAX_SECONDS: f64 = 0.25;
+/// Maximum time a fresh burst of short prefills may drain before yielding to decode.
+pub const BURST_DRAIN_MAX_SECONDS: f64 = 1.5;
+/// Prompt length ceiling (tokens) eligible for short-prefill burst draining and multi-slot prefill batching.
+pub const BURST_SHORT_ROWS: i64 = 1024;
 /// server/batch_scheduler.py: AGING_FACTOR
 pub const AGING_FACTOR: f64 = 2.0;
 /// server/batch_scheduler.py: AGING_FLOOR_SECONDS
@@ -81,11 +85,24 @@ pub struct ChooseOptions {
     pub decode_max: f64,
     pub aging: f64,
     pub aging_floor: f64,
+    /// Upper bound on burst draining when all ready decoders are fresh (no decode step yet) and short prefills wait.
+    pub burst_drain_max: f64,
+    /// Maximum remaining tokens of a single-chunk short prefill eligible for burst draining (0 disables).
+    pub burst_short_rows: i64,
+    /// True when every ready decoder has just completed prefill in the current burst (no established stream waiting).
+    pub burst_fresh: bool,
 }
 
 impl Default for ChooseOptions {
     fn default() -> Self {
-        ChooseOptions { decode_max: DECODE_MAX_SECONDS, aging: AGING_FACTOR, aging_floor: AGING_FLOOR_SECONDS }
+        ChooseOptions {
+            decode_max: DECODE_MAX_SECONDS,
+            aging: AGING_FACTOR,
+            aging_floor: AGING_FLOOR_SECONDS,
+            burst_drain_max: BURST_DRAIN_MAX_SECONDS,
+            burst_short_rows: BURST_SHORT_ROWS,
+            burst_fresh: false,
+        }
     }
 }
 
@@ -95,7 +112,9 @@ pub fn choose(now: f64, ready: &[u64], pending: &[PendingPrefill], last_step: f6
 }
 
 /// server/batch_scheduler.py: choose. Waiting turns go first because TTFT is the primary metric; decoders still get
-/// one step whenever decode_max has passed since their last step.
+/// one step whenever decode_max has passed since their last step. When every ready decoder is fresh from the current
+/// burst and short pending prefills remain, extend the decode bound to burst_drain_max so the burst drains before
+/// entering decode together without stalling pre-existing interactive streams.
 pub fn choose_with(
     now: f64,
     ready: &[u64],
@@ -107,7 +126,12 @@ pub fn choose_with(
     if pending.is_empty() {
         return if ready.is_empty() { None } else { Some(Action::Step(ready.to_vec())) };
     }
-    if !ready.is_empty() && now - last_step >= options.decode_max {
+    let has_short_burst = options.burst_fresh
+        && options.burst_short_rows > 0
+        && pending.iter().any(|item| !item.continuation && item.remaining <= options.burst_short_rows);
+    let decode_bound =
+        if has_short_burst { options.burst_drain_max.max(options.decode_max) } else { options.decode_max };
+    if !ready.is_empty() && now - last_step >= decode_bound {
         return Some(Action::Step(ready.to_vec()));
     }
     Some(Action::Prefill(next_prefill(now, pending, rate, options.aging, options.aging_floor)))
@@ -256,5 +280,17 @@ mod tests {
     #[test]
     fn py_round_is_half_even() {
         assert_eq!((py_round(0.5), py_round(1.5), py_round(2.5), py_round(2.6)), (0, 2, 2, 3));
+    }
+
+    #[test]
+    fn test_burst_drain_drains_short_prefills_for_fresh_decoders_only() {
+        let short_pending = [pp(5, 480, 9.0), pp(6, 480, 9.01)];
+        let fresh = ChooseOptions { burst_fresh: true, ..Default::default() };
+        assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, fresh), Some(Action::Prefill(5)));
+        assert_eq!(choose_with(11.2, &[1, 2], &short_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
+        let established = ChooseOptions { burst_fresh: false, ..Default::default() };
+        assert_eq!(choose_with(10.0, &[1, 2], &short_pending, 9.6, 1000.0, established), Some(Action::Step(vec![1, 2])));
+        let long_pending = [pp(5, 4096, 9.0)];
+        assert_eq!(choose_with(10.0, &[1, 2], &long_pending, 9.6, 1000.0, fresh), Some(Action::Step(vec![1, 2])));
     }
 }

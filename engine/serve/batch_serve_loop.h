@@ -109,7 +109,8 @@ struct BatchReadyFields {
   std::string slot_contexts;  // comma-separated
   size_t line_bytes = 0;
   std::string model;          // ReadyModelJson()
-  bool state_disk = false, ablate_request = false;
+  bool state_disk = false, ablate_request = false, prefill_batch = false;
+  int prefill_batch_rows = 0;
   std::string loop;           // the loop request fields, or empty
   std::string constraint;     // BatchReadyConstraintField()
   std::string output_sampling;  // BatchReadyOutputSamplingField()
@@ -117,10 +118,16 @@ struct BatchReadyFields {
 };
 
 inline std::string BatchReadyLine(const BatchReadyFields& f) {
+  const std::string prefill_batch_fields = f.prefill_batch
+      ? (f.prefill_batch_rows > 0
+             ? (",\"prefill_batch\":true,\"prefill_batch_rows\":" + std::to_string(f.prefill_batch_rows))
+             : std::string(",\"prefill_batch\":true"))
+      : std::string();
   return ServeText("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-                   "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s}", f.context, f.streams,
+                   "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s}", f.context, f.streams,
                    f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
+                   prefill_batch_fields.c_str(),
                    f.loop.c_str(), f.constraint.c_str(), f.output_sampling.c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }
@@ -193,6 +200,9 @@ class BatchCommandLoop {
         events = session_.Prefill(command.request_id);
         cursor = session_.PrefillCursor();
         restored = session_.PrefillRestored();
+      }
+      else if (op == "prefill_batch") {
+        events = session_.PrefillBatch(command.request_ids);
       }
       else if (op == "step") events = session_.Step(command.request_ids);
       else if (op == "spec_step") events = session_.SpecStep(command.request_id);

@@ -1059,3 +1059,121 @@ fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
     }
 }
 
+#[test]
+fn test_prefill_batch_packs_short_cold_prompts_up_to_launch_rows() {
+    let items: Vec<(u64, i64, i64)> = (1..=12).map(|i| (i, 384, 100)).collect();
+    let mut s = backend_with(&items);
+    s.batch.streams = 12;
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_batch_op = true;
+    // With prefill_batch_rows unset, caps at prefill_rows.min(4096): 10 * 384 = 3840 <= 4096.
+    for i in 1..=12 {
+        open_scripted(&mut s, i, 0);
+    }
+    let pending = s.batch.pending_prefills();
+    let batch_4k = s.batch.prefill_batch_candidates(1, &pending).expect("candidates 4k");
+    assert_eq!(batch_4k.len(), 10);
+    // With prefill_batch_rows = 16384 (>= 8192), all 12 x 384 = 4,608 pack in 1 single pass.
+    s.batch.prefill_batch_rows = Some(16384);
+    let batch_16k = s.batch.prefill_batch_candidates(1, &pending).expect("candidates 16k");
+    assert_eq!(batch_16k, (1..=12).collect::<Vec<u64>>());
+    // Without engine capability advertised, falls back cleanly to single-slot prefill.
+    s.batch.prefill_batch_op = false;
+    assert!(s.batch.prefill_batch_candidates(1, &pending).expect("off").is_empty());
+    // Restored or long prompts are excluded from multi-slot cold prefill batching.
+    s.batch.prefill_batch_op = true;
+    s.batch.active.get_mut(&2).expect("2").restored = true;
+    let batch2 = s.batch.prefill_batch_candidates(1, &pending).expect("skip restored");
+    assert!(!batch2.contains(&2));
+    assert_eq!(batch2.len(), 11);
+}
+
+#[test]
+fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
+    let mut s = backend_with(&[(1, 384, 100), (2, 384, 100)]);
+    s.batch.streams = 4;
+    s.batch.prefill_rows = Some(4096);
+    s.batch.prefill_batch_op = true;
+    open_scripted(&mut s, 1, 0);
+    open_scripted(&mut s, 2, 0);
+    s.link.push([
+        token(1, 1, 5),
+        token(2, 2, 6),
+        v(r#"{"event": "batch_end", "op": "prefill_batch", "engine_s": 0.2}"#),
+    ]);
+    s.clock.set(3.0);
+    assert!(s.batch.schedule().expect("schedule"));
+    assert_eq!(v(lock(&s.link.sent).last().expect("sent")).get("op").and_then(Value::as_str), Some("prefill_batch"));
+    for id in [1u64, 2] {
+        let entry = &s.batch.active[&id];
+        assert!(entry.ready);
+        assert_eq!(entry.prefilled, 384);
+        assert_eq!(entry.last_step, Some(3.0));
+        assert!(!entry.stepped);
+        let turn = lock(&entry.job.turn).clone();
+        assert_eq!(int_of(turn.get("chunk_count")), Some(1));
+        assert!(turn.get("t_prefill_end").is_some_and(|v| !v.is_null()));
+    }
+    let mut s2 = backend_with(&[(1, 384, 100), (2, 384, 100)]);
+    s2.batch.streams = 4;
+    s2.batch.prefill_rows = Some(4096);
+    s2.batch.prefill_batch_op = true;
+    open_scripted(&mut s2, 1, 0);
+    open_scripted(&mut s2, 2, 0);
+    s2.link.push([token(1, 1, 5), v(r#"{"event": "batch_end", "op": "prefill_batch", "engine_s": 0.2}"#)]);
+    assert!(matches!(s2.batch.schedule(), Err(SchedError::Protocol(_))));
+}
+
+#[test]
+fn test_burst_drain_does_not_starve_established_decoder() {
+    let mut s = backend_with(&[(1, 384, 100), (2, 384, 100)]);
+    s.batch.streams = 4;
+    s.batch.prefill_rows = Some(4096);
+    open_scripted(&mut s, 1, 0);
+    open_scripted(&mut s, 2, 0);
+    {
+        let e1 = s.batch.active.get_mut(&1).expect("1");
+        e1.ready = true;
+        e1.count = 1;
+        e1.last_step = Some(1.0);
+        e1.stepped = false;
+    }
+    s.link.push([token(2, 2, 7), v(r#"{"event": "batch_end", "op": "prefill", "cursor": 384, "engine_s": 0.1}"#)]);
+    s.clock.set(1.4);
+    assert!(s.batch.schedule().expect("drain"));
+    assert_eq!(v(lock(&s.link.sent).last().expect("sent")).get("op").and_then(Value::as_str), Some("prefill"));
+    let mut s2 = backend_with(&[(1, 384, 100), (2, 384, 100)]);
+    s2.batch.streams = 4;
+    s2.batch.prefill_rows = Some(4096);
+    open_scripted(&mut s2, 1, 0);
+    open_scripted(&mut s2, 2, 0);
+    {
+        let e1 = s2.batch.active.get_mut(&1).expect("1");
+        e1.ready = true;
+        e1.count = 2;
+        e1.last_step = Some(1.0);
+        e1.stepped = true;
+    }
+    s2.link.push([token(1, 1, 9), v(r#"{"event": "batch_end", "op": "step", "engine_s": 0.02}"#)]);
+    s2.clock.set(1.4);
+    assert!(s2.batch.schedule().expect("step established"));
+    assert_eq!(v(lock(&s2.link.sent).last().expect("sent")).get("op").and_then(Value::as_str), Some("step"));
+}
+
+#[test]
+fn test_pass_row_cap_switches_to_pure_ar_at_8_plus() {
+    for c in 1..=3 {
+        assert_eq!(super::batch::pass_row_cap("", c, 12), 8);
+    }
+    for c in 4..=7 {
+        assert_eq!(super::batch::pass_row_cap("", c, 12), 16);
+    }
+    for c in 8..=16 {
+        assert_eq!(super::batch::pass_row_cap("", c, 16), c);
+    }
+    assert_eq!(super::batch::pass_row_cap("16", 12, 12), 16);
+    assert_eq!(super::batch::pass_row_cap("32", 12, 12), 32);
+}
+
+#[allow(dead_code)] // a type check of the test seam
+fn _uses(_: LiveRequest, _: SubmitOptions) {}

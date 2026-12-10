@@ -932,6 +932,21 @@ class Engine {
   // without predict and without kept rows skips the last layer's output (PrefillPrunes).
   std::vector<int> Prefill(const int* tokens, int R, const std::string& dump = "", bool predict = true,
                            const PrefillBetween* between = nullptr, int keep = 0);
+  struct PrefillSpan {
+    int stream = 0;
+    const int* tokens = nullptr;
+    int rows = 0;
+  };
+  bool CanPrefillBatch() const {
+    if (prefill_rows_ < 64 || ActivePassLoop() > 0 || abl_request_ || route_dump_ || interleave_check_ ||
+        crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
+      return false;
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) return false;
+#endif
+    return true;
+  }
+  std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans);
   // Bulk MTP warm-up (mtp_bulk.h): writes the MTP cache rows of `count` pairs at MTP positions mpos.. with the
   // prefill kernels and returns true, or returns false (nothing written) when the 8-row path must run. Pair j pairs
   // stack j with tokens[j]: stack 0 is `first` when set, and the others are consecutive rows of `rows` (kWide floats
@@ -3114,6 +3129,11 @@ class Engine {
   void FreePrefillPlans(bool oldest_only);
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
+  void PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x);
+  void PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets, const std::vector<int>& pos0s,
+                int R, float* H, int ldh);
+  void PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
+                         const std::vector<int>& offsets, const std::vector<int>& pos0s, int R);
   bool PrefillPrunes(int R, bool predict, int keep, const std::string& dump) const;
   int PrefillFirstRow(int R, bool predict, int keep, const std::string& dump) const;
   void CheckChunk(int pos0, int R, bool predict);

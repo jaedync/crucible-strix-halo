@@ -89,6 +89,15 @@ class SessionBackend {
   virtual bool Poisoned() const = 0;
   virtual Events Open(uint64_t id, const OpenRequest& request) = 0;
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
+  // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
+  virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {
+    Events all;
+    for (const uint64_t id : ids) {
+      auto ev = Prefill(id, {}, 0, {});
+      all.insert(all.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+    }
+    return all;
+  }
   virtual Events Step(const std::vector<uint64_t>& ids) = 0;
   virtual Events VerifyStep(const std::vector<uint64_t>& ids) = 0;
   virtual Events SpecStep(uint64_t id) = 0;

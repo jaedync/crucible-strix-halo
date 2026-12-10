@@ -453,6 +453,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   }
   if (abl_attn) AblateWriteAttn(li,abl_attn,P.output.jobs[0].xh,PrefillH(R),PrefillHStride(R),R);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
+  PrefillMoeHalf(li, L, P, R, first, half_x);
+}
+
+void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x) {
   // The MoE half keeps the shapes and numerics of all R rows; it runs on rows [first, R) only.
   const PrefillGemmShape moe=pf_tiles_.Moe(R);
   const bool half_pd=!pf_split_ && PrefillMoeHalfOut(moe);
@@ -785,6 +789,196 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
 #endif
   sampling::RequireFiniteHeadIds(std::span(&result,1));
   return {result};
+}
+
+void Engine::PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets,
+                      const std::vector<int>& pos0s, int R, float* H, int ldh) {
+#ifdef QWEN4_MODEL_TARGET
+  if (m_.ple.is_fp8) {
+    if (m_.ple.host)
+      qwen4::PleFp8GatherKernel<true><<<dim3(kPleHeads, R), kPleRowDim>>>(
+          reinterpret_cast<const uint8_t*>(GatherPle(R)), rows_, m_.ple.fp8_scale, eple_);
+    else
+      qwen4::PleFp8GatherKernel<false><<<dim3(kPleHeads, R), kPleRowDim>>>(
+          m_.ple.fp8_table, rows_, m_.ple.fp8_scale, eple_);
+  } else if (m_.ple.bf16 && !m_.ple.host) {
+    qwen4::PleBf16ResidentGatherKernel<<<dim3(kPleHeads, R), kPleRowDim>>>(m_.ple.bf16_table, rows_, eple_);
+  } else
+#endif
+  if (m_.ple.bf16) PleBf16GatherKernel<<<dim3(kPleHeads, R), kPleRowDim>>>(GatherPle(R), eple_);
+  else if (m_.ple.K == 4) LaunchPleGather<4>(R);
+  else if (m_.ple.K == 5) LaunchPleGather<5>(R);
+  else if (m_.ple.K == 8) LaunchPleGather<8>(R);
+  else LaunchPleGather<6>(R);
+  if (uma_ple_active_) {
+    uma_ple_ring_->RecordConsumed(uma_ple_slot_, 0);
+    uma_ple_active_ = false;
+  }
+  LaunchDense(m_.ple.kv, kPleKvWidth, kHidden, eple_, kHidden, kv_, kPleKvWidth, R);
+  for (size_t i = 0; i < spans.size(); ++i) {
+    SelectStream(spans[i].stream);
+    PleArgs a{kv_ + (size_t)offsets[i] * kPleKvWidth, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv,
+              sequence_->ple_ring, H + (size_t)offsets[i] * ldh, pos0s[i], spans[i].rows, ldh};
+    LaunchPrefillPle(a, pf_plenv_, pf_plegate_);
+  }
+}
+
+void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
+                               const std::vector<int>& offsets, const std::vector<int>& pos0s, int R) {
+  const int sli = StateLayer(li);
+  abl_now_ = {};
+  const bool half_x = true;
+  HcRead(L.hca, R, true, pf_x_, true, PrefillH(R), PrefillHStride(R));
+  Mark("hc_mix");
+  const auto lin = [&](const char* n) { Mark(n); };
+  const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
+#ifdef QWEN4_MODEL_TARGET
+  if (bf16_attn) {
+    if (L.attn) {
+      qwen4::LaunchBf16Linear(L.qsa.q.bf16, kQsaQWidth, kHidden, pf_x_, kHidden, q_, kQsaQWidth, nullptr, R, true, false);
+      qwen4::LaunchBf16Linear(L.qsa.k.bf16, kQsaKvWidth, kHidden, pf_x_, kHidden, k_, kQsaKvWidth, nullptr, R, true, false);
+      qwen4::LaunchBf16Linear(L.qsa.v.bf16, kQsaKvWidth, kHidden, pf_x_, kHidden, v_, kQsaKvWidth, nullptr, R, true, false);
+      qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, pf_x_, kHidden, idx_, kQsaIdxWidth, nullptr, R, true, false);
+    } else {
+      qwen4::LaunchBf16Linear(L.gdn.qkv.bf16, kGdnQkvWidth, kHidden, pf_x_, kHidden, qkv_, kGdnQkvWidth, nullptr, R, true, false);
+      qwen4::LaunchBf16Linear(L.gdn.z.bf16, kGdnValueWidth, kHidden, pf_x_, kHidden, z_, kGdnValueWidth, nullptr, R, true, false);
+    }
+  } else
+#endif
+  // gdn_epi is disabled in multi-slot prefill so GDN depthwise conv never crosses span boundaries (bit-exact).
+  P.input.Run(true, true, lin, false, pf_x_);
+  Mark(L.attn ? "qsa_proj" : "gdn_proj");
+  const bool direct = P.output.repack && !pf_gdn_micro_;
+  __half* const out = direct ? P.output.repack : P.output.jobs[0].xh;
+  if (L.attn) {
+    const auto mark = [&](const char* n) { Mark(n); };
+    for (size_t i = 0; i < spans.size(); ++i) {
+      SelectStream(spans[i].stream);
+      const int o = offsets[i], n = spans[i].rows;
+      auto a = QArgs(L.qsa, sequence_->qc.at(sli), direct ? out : out + (size_t)o * kQsaOutWidth, n, pos0s[i], *sequence_);
+      if (direct) { a.pack_rows = R; a.pack_off = o; }
+      a.q += (size_t)o * kQsaQWidth;
+      a.k += (size_t)o * kQsaKvWidth;
+      a.v += (size_t)o * kQsaKvWidth;
+      a.idx += (size_t)o * kQsaIdxWidth;
+      const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_};
+      if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, 0);
+      else prefill::LaunchQsaPrefill(qp, mark, nullptr, 0);
+    }
+    Mark("qsa_gate");
+  } else {
+    LaunchDenseHalf(L.gdn.ab, 2 * kGdnHeads, pf_x_, pf_ab_, 2 * kGdnHeads, R);
+    Mark("gdn_ab");
+    const bool lazy = !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor > 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+      SelectStream(spans[i].stream);
+      const int o = offsets[i], n = spans[i].rows, p0 = pos0s[i];
+      if (!lazy && sequence_->gdn_lazy) prefill::LaunchGdnMaterialize({sequence_->gstate.at(sli)});
+      if (lazy && (p0 + n) % pf_gdn_.anchor) sequence_->gdn_lazy = true;
+      auto a = pf_gdn_;
+      a.input = {qkv_ + (size_t)o * kGdnQkvWidth, z_ + (size_t)o * kGdnValueWidth, nullptr, L.gdn.ab, L.gdn.conv,
+                 L.gdn.A_log, L.gdn.dt_bias, L.gdn.gamma, sequence_->ghist.at(sli), sequence_->gstate.at(sli),
+                 L.gdn.out.suh, direct ? out : out + (size_t)o * kGdnValueWidth, sequence_->gpend.at(sli), p0, n, 0, n};
+      if (direct) { a.input.pack_rows = R; a.input.pack_off = o; }
+      a.ab_logits = pf_ab_ + (size_t)o * (2 * kGdnHeads);
+      a.chunks = (n + 63) / 64;
+      if (pf_gdn_micro_) prefill::LaunchGdnMicro(a, pf_y_);
+      else if (pf_gdn_prog_) prefill::LaunchGdnScanGate(a, pf_gdn_prog_, ++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_, nullptr, 0);
+      else prefill::LaunchGdnLanes(a, nullptr, true, 0);
+    }
+    Mark("gdn_core");
+  }
+#ifdef QWEN4_MODEL_TARGET
+  if (bf16_attn) {
+    const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
+    qwen4::LaunchBf16Linear(olin.bf16, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true);
+  } else
+#endif
+  P.output.Run(false, true, lin, direct);
+  Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
+  PrefillMoeHalf(li, L, P, R, 0, half_x);
+}
+
+std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
+  if (!CanPrefillBatch() || spans.size() < 2 || spans.size() > size_t(kPackedRows)) std::abort();
+  InPrefillScope prefill_scope(in_prefill_, true);
+  SettlePleSide();
+  std::vector<int> offsets(spans.size()), pos0s(spans.size());
+  int R = 0;
+  for (size_t i = 0; i < spans.size(); ++i) {
+    if (spans[i].rows <= kMaxRows || spans[i].rows > kPrefillCoreRows) std::abort();
+    offsets[i] = R;
+    R += spans[i].rows;
+  }
+  // Allow packing up to pf_launch_rows_ (>= 8192 on 4096-grid) so 12 x 384 = 4,608 runs in one single pass.
+  if (R > pf_launch_rows_) std::abort();
+  for (size_t i = 0; i < spans.size(); ++i) {
+    SelectStream(spans[i].stream);
+    EnsureGdnFp32(*sequence_);
+    if (!ContextRowsFit((int)Length(), spans[i].rows, sequence_->EffectiveCapacity(0), pf_room_rows_)) std::abort();
+    CheckRopeRows(sequence_->hist.size(), spans[i].rows, sequence_->rope_mode);
+    if (!ValidTokenIds(std::span<const int>(spans[i].tokens, spans[i].rows), kVocab)) std::abort();
+    const std::string state_error = sequence_->retained.Forward(spans[i].rows, 0, spans[i].rows);
+    if (!state_error.empty()) {
+      std::fprintf(stderr, "prefill_batch state error: %s; use Reset() to start a new sequence\n", state_error.c_str());
+      std::exit(1);
+    }
+    pos0s[i] = int(sequence_->hist.size());
+    sequence_->hist.insert(sequence_->hist.end(), spans[i].tokens, spans[i].tokens + spans[i].rows);
+  }
+  const auto& plans = PrefillPlansFor(R);
+  if (!pf_host_tokens_) pf_host_tokens_ = std::make_unique<PinnedInputBuffer<int, kMaxPrefillLaunchRows>>();
+  if (!pf_host_rows_) pf_host_rows_ = std::make_unique<PinnedInputBuffer<int64_t, kMaxPrefillLaunchRows * 16>>();
+  std::vector<int> flat_tokens(static_cast<size_t>(R));
+  for (size_t i = 0; i < spans.size(); ++i)
+    std::copy_n(spans[i].tokens, spans[i].rows, flat_tokens.data() + offsets[i]);
+  pf_host_tokens_->CopyTo(tok_, flat_tokens.data(), R);
+  pf_host_rows_->FillTo(rows_, R * 16, [&](int64_t* rows) {
+    for (size_t i = 0; i < spans.size(); ++i) {
+      SelectStream(spans[i].stream);
+      PleRows(pos0s[i], spans[i].rows, rows + (size_t)offsets[i] * 16);
+    }
+  });
+  PleRowsUploaded(pf_host_rows_->data(), R * 16);
+  float* const bulk_H = PrefillH(R);
+  const int ldh = PrefillHStride(R);
+  Mark("start");
+  EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, bulk_H, ldh);
+  Mark("embed");
+  loop_pass_ = 0;
+  RunTrunk([&](int) { PleBatch(spans, offsets, pos0s, R, bulk_H, ldh); Mark("ple"); },
+           [&](int l) { PrefillBlockBatch(l, m_.L[l], plans.layers[l], spans, offsets, pos0s, R); },
+           [&](int) {});
+  last_prefill_rows_ = R;
+  // Run final head from last span down to 0 so logits_[0..kVocab) stays intact when copied to slot i > 0.
+  for (int i = int(spans.size()) - 1; i >= 0; --i) {
+    const int last_row = offsets[i] + spans[i].rows - 1;
+    HcReadR<1>(m_.final_hc, false, last_row, bulk_H + (size_t)last_row * ldh);
+    if (last_row > 0)
+      HIP_OK(hipMemcpyAsync(x_, x_ + (size_t)last_row * kHidden, kHidden * sizeof(float), hipMemcpyDeviceToDevice, 0));
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.head.IsBf16())
+      qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
+    else
+#endif
+    RunGroup(pf_head_, true, true);
+    ArgmaxKernel<<<1, 1024>>>(logits_, kVocab, ids_ + i);
+    if (i > 0)
+      HIP_OK(hipMemcpyAsync(logits_ + (size_t)i * kVocab, logits_, kVocab * sizeof(float), hipMemcpyDeviceToDevice, 0));
+  }
+  Mark("head");
+  SleepForDevice();
+  Collect();
+  HIP_OK(hipDeviceSynchronize());
+  std::vector<int> results(spans.size());
+  HIP_OK(hipMemcpy(results.data(), ids_, spans.size() * sizeof(int), hipMemcpyDeviceToHost));
+  FinishPleGather();
+#if CRUCIBLE_DEBUG_NONFINITE & 1
+  RequireNoNonfiniteSites();
+#endif
+  sampling::RequireFiniteHeadIds(std::span<const int>(results));
+  SelectStream(spans.back().stream);
+  return results;
 }
 
 // The plans of the bulk MTP warm-up for R rows, or null when a weight has no prefill GEMM (EXL3 K3..6) or a job does

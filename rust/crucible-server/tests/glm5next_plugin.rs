@@ -394,6 +394,8 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         state_disk: false,
         stage_job: false,
         prefill_rows: None,
+        prefill_batch: false,
+        prefill_batch_rows: None,
         requested_layout: (2, 262_144, 0),
         short_streams: 0,
         short_ctx: 0,

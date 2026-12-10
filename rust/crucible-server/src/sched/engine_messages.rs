@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 312] = [
+pub const KNOWN: [&str; 315] = [
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -56,7 +56,7 @@ pub const KNOWN: [&str; 312] = [
     "batch list has too many streams",
     "batch list is empty",
     "batch needs one token per stream and a supported row count",
-    "batch op must be open, prefill, step, verify_step, spec_step, stage, ping, or close",
+    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, or close",
     "batch options need a value after each switch",
     "batch options need values",
     "batch prefill rows exceed the supported range",
@@ -142,6 +142,7 @@ pub const KNOWN: [&str; 312] = [
     "engine returned no prompt prediction",
     "engine returned the wrong batch width",
     "engine returned the wrong verify width",
+    "engine returned wrong prefill_batch width",
     "every image token must be the image pad ID",
     "fit must be auto or off",
     "forward length overflow",
@@ -207,6 +208,8 @@ pub const KNOWN: [&str; 312] = [
     "prefill cut buffer is too small",
     "prefill cut needs a position after its window start",
     "prefill interval must be 1 to 47 layers",
+    "prefill_batch contains a duplicate or non-prefilling request",
+    "prefill_batch must contain one to sixteen active requests",
     "prefix cache restored the whole prompt",
     "presence_penalty must be in [-2, 2]",
     "prompt and max_tokens exceed the RoPE mode limit of this engine",
@@ -272,7 +275,7 @@ pub const KNOWN: [&str; 312] = [
     "static layout geometry is invalid",
     "static layout is empty",
     "std::bad_alloc",
-    "step and verify_step require unique positive request IDs",
+    "step, verify_step, and prefill_batch require unique positive request IDs",
     "stop IDs must be in [0,248320)",
     "temperature must be finite and nonnegative",
     "tenant must be 64 hex characters",
@@ -376,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_known_matches_the_python_list() {
-        assert_eq!(KNOWN.len(), 312);
+        assert_eq!(KNOWN.len(), 315);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

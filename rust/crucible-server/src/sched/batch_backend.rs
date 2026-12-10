@@ -268,6 +268,8 @@ pub struct ReadyCheck {
     // Results:
     pub memory_fit: Option<MemoryFit>,
     pub prefill_rows: Option<i64>,
+    pub prefill_batch: bool,
+    pub prefill_batch_rows: Option<i64>,
     pub free_contexts: Vec<i64>,
     pub state_disk: bool,
     pub stage_job: bool,
@@ -322,6 +324,12 @@ impl ReadyCheck {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
         self.stage_job = self.state_disk && matches!(ready.get("stage_job"), Some(Value::Bool(true)));
+        self.prefill_batch = matches!(ready.get("prefill_batch"), Some(Value::Bool(true)));
+        self.prefill_batch_rows = if self.prefill_batch {
+            int_of(ready.get("prefill_batch_rows")).filter(|r| (64..=32768).contains(r))
+        } else {
+            None
+        };
         config.ping_op = matches!(ready.get("ping"), Some(Value::Bool(true)));
         Ok(())
     }
@@ -473,6 +481,8 @@ impl BatchedEngineBackend {
         batch.expected_contexts = check.expected_contexts.clone();
         batch.free_contexts = check.free_contexts.clone();
         batch.prefill_rows = check.prefill_rows;
+        batch.prefill_batch_op = check.prefill_batch;
+        batch.prefill_batch_rows = check.prefill_batch_rows;
         batch.streams = check.streams;
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();

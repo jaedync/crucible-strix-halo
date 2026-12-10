@@ -1608,7 +1608,7 @@ int main() {
     hooks.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
     hooks.settle = [] {};
     session.SetSpecHooks(hooks);
-    session.SetPassRows(crucible::kPackedRows, crucible::kWideDecoders);
+    session.SetPassRows(crucible::kPackedRows, 0);
     assert(session.PassRows() == 32);
     std::map<uint64_t, std::vector<int>> tokens;
     std::vector<uint64_t> ids;
@@ -2044,5 +2044,172 @@ int main() {
     assert(staged.back() == std::make_pair(next.ids.size(), size_t(12)));  // slot 0 holds the 12-token tail
     auto bypass = next; bypass.cache_control = "bypass";
     assert(session.Stage(bypass).state == "none" && staged.size() == 3);
+  }
+
+  // Adaptive C8+ pure AR throttle (PackedPassRowCap + BatchSession::VerifyStep):
+  // automatic mode keeps 8 rows for C1..C3, 16 rows for C4..C7, and pure AR (1 row/slot, 0 drafts, want skipped)
+  // for C8..C16 while keeping every request's output bit-identical to solo generation.
+  {
+    assert(crucible::kArDecoders == 8);
+    for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
+    for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
+    for (int c = 8; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
+    for (int c = 1; c <= 16; ++c) {
+      assert(crucible::PackedPassRowCap(16, 0, c) == 16);
+      assert(crucible::PackedPassRowCap(32, 0, c) == 32);
+    }
+
+    MockEngine engine; engine.prefill_rows = 4;
+    crucible::BatchSession<MockEngine> session(engine, 12);
+    int want_calls = 0;
+    std::vector<int> observed_caps;
+    crucible::BatchSpecHooks hooks;
+    hooks.check = [](const crucible::ServeRequest&) { return std::string(); };
+    hooks.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+    hooks.chunk = [](uint64_t, size_t, int, bool) {};
+    hooks.first = [](uint64_t, int) {};
+    hooks.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+    hooks.close = [](uint64_t) {};
+    hooks.want = [&](uint64_t, int) { ++want_calls; return 3; };
+    hooks.propose = [&](uint64_t, int last, size_t, uint64_t, int cap) {
+      observed_caps.push_back(cap);
+      std::vector<int> rows{last};
+      for (int k = 0; k < cap; ++k) rows.push_back((rows.back() + 1) % 16);
+      return crucible::VerifySpan{-1, rows, 0, 1};
+    };
+    hooks.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+    hooks.settle = [] {};
+    session.SetSpecHooks(hooks);
+    session.SetPassRows(crucible::kDefaultPackedRows, crucible::kWideDecoders);
+    assert(session.PassRows() == 16 && session.WideFrom() == 4);
+
+    std::map<uint64_t, std::vector<int>> tokens;
+    std::vector<uint64_t> ids;
+    const auto open_req = [&](uint64_t id, int max_tok, int spec) {
+      auto r = Request(int(id * 3 + 1) % 16, max_tok);
+      r.spec = spec;
+      for (const auto& event : session.Open(id, r)) if (event.token) tokens[id].push_back(*event.token);
+      ids.push_back(id);
+    };
+    for (uint64_t id = 1; id <= 12; ++id) open_req(id, id <= 4 ? 20 : (id <= 8 ? 6 : 4), 7);
+
+    observed_caps.clear();
+    want_calls = 0;
+    for (const auto& ev : session.VerifyStep(ids)) if (ev.token) tokens[ev.request_id].push_back(*ev.token);
+    assert(engine.pass_widths.back() == 12);
+    assert(want_calls == 0);
+    assert(observed_caps.size() == 12);
+    for (int cap : observed_caps) assert(cap == 0);
+
+    bool saw_c8_ar = false, saw_c4_spec = false;
+    while (!ids.empty()) {
+      std::erase_if(ids, [&](uint64_t id) {
+        const size_t lim = id <= 4 ? 20 : (id <= 8 ? 6 : 4);
+        return tokens[id].size() >= lim;
+      });
+      if (ids.empty()) break;
+      observed_caps.clear();
+      const int want_before = want_calls;
+      for (const auto& ev : session.VerifyStep(ids)) if (ev.token) tokens[ev.request_id].push_back(*ev.token);
+      const int width = engine.pass_widths.back();
+      if (ids.size() >= size_t(crucible::kArDecoders)) {
+        assert(width == int(ids.size()));
+        assert(want_calls == want_before);
+        for (int cap : observed_caps) assert(cap == 0);
+        if (ids.size() == 8) saw_c8_ar = true;
+      } else if (ids.size() >= size_t(crucible::kWideDecoders)) {
+        assert(width == 16);
+        assert(want_calls > want_before);
+        if (ids.size() == 4) saw_c4_spec = true;
+      } else {
+        assert(width <= 8);
+      }
+    }
+    assert(saw_c8_ar && saw_c4_spec);
+    for (uint64_t id = 1; id <= 12; ++id) {
+      const size_t lim = id <= 4 ? 20 : (id <= 8 ? 6 : 4);
+      const auto& got = tokens[id];
+      assert(got.size() == lim);
+      int cur = int(id * 3 + 1) % 16;
+      for (int tok : got) {
+        cur = (cur + 1) % 16;
+        assert(tok == cur);
+      }
+    }
+  }
+
+  // Multi-slot short-prefill batching (PrefillBatch): packs cold short prompts into one engine call up to
+  // PrefillLaunchRows (12 x 384 = 4,608 in 1 pass), preserves bit-exact parity vs single-slot Prefill,
+  // defers MTP warm-up to SettlePrompt with skip_warm at C8+, and falls back cleanly for ineligible prompts.
+  {
+    MockEngine batch_eng; batch_eng.context = 256; batch_eng.prefill_rows = 256;
+    crucible::BatchSession<MockEngine> batch_sess(batch_eng, 4);
+    MockEngine solo_eng; solo_eng.context = 256; solo_eng.prefill_rows = 256;
+    crucible::BatchSession<MockEngine> solo_sess(solo_eng, 4);
+
+    auto r1 = Request(1, 3); r1.ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    auto r2 = Request(2, 3); r2.ids = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    auto r3 = Request(3, 3); r3.ids = {2, 3, 4};  // <= kMaxRows (small-row fallback)
+
+    batch_sess.Open(1, r1, true);
+    batch_sess.Open(2, r2, true);
+    batch_sess.Open(3, r3, true);
+    const auto batched = batch_sess.PrefillBatch({1, 2, 3});
+    assert(batch_eng.prefill_batch_calls == 1);
+    assert(batch_eng.prefill_batch_widths == std::vector<int>{24});
+
+    solo_sess.Open(1, r1, true);
+    solo_sess.Open(2, r2, true);
+    solo_sess.Open(3, r3, true);
+    std::map<uint64_t, int> solo_first, batch_first;
+    for (uint64_t id : {1ULL, 2ULL, 3ULL}) {
+      const auto ev = solo_sess.Prefill(id);
+      for (const auto& e : ev) if (e.token) solo_first[id] = *e.token;
+    }
+    for (const auto& e : batched) if (e.token) batch_first[e.request_id] = *e.token;
+    assert(batch_first == solo_first);
+    assert(batch_eng.histories[0] == solo_eng.histories[0]);
+    assert(batch_eng.histories[1] == solo_eng.histories[1]);
+    assert(batch_eng.histories[2] == solo_eng.histories[2]);
+    // Rejects duplicate or already-ready requests.
+    try { batch_sess.PrefillBatch({1, 1}); assert(false); } catch (const std::invalid_argument&) {}
+    try { batch_sess.PrefillBatch({1}); assert(false); } catch (const std::invalid_argument&) {}
+
+    // 12 x 384 = 4,608 packs into ONE pass when PrefillLaunchRows() >= 8192 (even with prefill_rows = 4096),
+    // and defers MTP warm-up to SettlePrompt with skip_warm = true in automatic C8+ AR mode.
+    MockEngine wide_eng; wide_eng.context = 1024; wide_eng.prefill_rows = 4096; wide_eng.launch_rows = 16384;
+    crucible::BatchSession<MockEngine> wide_sess(wide_eng, 12);
+    int chunk_stacks_calls = 0, skip_warm_calls = 0;
+    crucible::BatchSpecHooks sh;
+    sh.check = [](const crucible::ServeRequest&) { return std::string(); };
+    sh.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+    sh.chunk = [](uint64_t, size_t, int, bool) {};
+    sh.chunk_stacks = [&](uint64_t, size_t, int, int, bool skip_warm) {
+      ++chunk_stacks_calls;
+      if (skip_warm) ++skip_warm_calls;
+    };
+    sh.first = [](uint64_t, int) {};
+    sh.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+    sh.close = [](uint64_t) {};
+    sh.propose = [](uint64_t, int last, size_t, uint64_t, int) { return crucible::VerifySpan{-1, {last}, 0, 1}; };
+    sh.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+    sh.settle = [] {};
+    wide_sess.SetSpecHooks(sh);
+    wide_sess.SetPassRows(crucible::kDefaultPackedRows, crucible::kWideDecoders);
+    std::vector<uint64_t> ids12;
+    for (uint64_t id = 1; id <= 12; ++id) {
+      auto req = Request(int(id % 16), 4);
+      req.spec = 7;
+      req.ids.assign(384, int(id % 16));
+      wide_sess.Open(id, req, true);
+      ids12.push_back(id);
+    }
+    const auto ev12 = wide_sess.PrefillBatch(ids12);
+    assert(ev12.size() == 12);
+    assert(wide_eng.prefill_batch_calls == 1);
+    assert(wide_eng.prefill_batch_widths == std::vector<int>{4608});
+    assert(chunk_stacks_calls == 0);  // deferred past TTFT until SettlePrompt
+    wide_sess.SettlePrompt();
+    assert(chunk_stacks_calls == 12 && skip_warm_calls == 12);
   }
 }

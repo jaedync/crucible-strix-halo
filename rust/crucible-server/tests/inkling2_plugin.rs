@@ -369,6 +369,8 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
         state_disk: false,
         stage_job: false,
         prefill_rows: None,
+        prefill_batch: false,
+        prefill_batch_rows: None,
         requested_layout: (2, 32, 0),
         short_streams: 0,
         short_ctx: 0,
@@ -376,6 +378,8 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
     };
     check.validate(&mut cfg, &ready).unwrap();
     assert_eq!(check.prefill_rows, Some(128));
+    assert!(!check.prefill_batch);
+    assert_eq!(check.prefill_batch_rows, None);
     assert!(cfg.ping_op);
     assert_eq!(cfg.engine_line_bytes, Some(16_777_216));
 }

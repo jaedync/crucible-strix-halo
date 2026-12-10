@@ -12,8 +12,24 @@ namespace crucible {
 // 2026-10-09 measured wide passes at -2 to -3% with 2 or 3 sessions and +4 to +26% with 4 to 8 sessions.
 // 2026-12-09 12x256K silicon ABAB measured 16 rows (+10.7% over 32 rows) because R > 16 splits dense GEMVs;
 // keep automatic default at 16 while allowing explicit CRUCIBLE_PACKED_ROWS=8..32 up to kPackedRows.
+// At kArDecoders (8+) decoders, automatic passes switch to pure AR (1 row per decoder, 0 drafts): silicon ABAB
+// measured +4.7% steady (+8.6% decode_agg, -30% TTFT) at C12 and +2.7% at C8 because wasted draft rows bloat
+// unique routed MoE expert DRAM reads.
 constexpr int kWideDecoders = 4;
+constexpr int kArDecoders = 8;
 constexpr int kDefaultPackedRows = 16;
+
+// Effective row cap for a packed verify pass of `decoders` active streams.
+// Automatic mode (wide_from > 0, CRUCIBLE_PACKED_ROWS unset):
+//   - decoders < wide_from (1..3): kMaxRows (8)
+//   - wide_from <= decoders < kArDecoders (4..7): pass_rows (16)
+//   - decoders >= kArDecoders (8..16): decoders (spare = 0 -> pure AR, 1 row/slot, 0 drafts)
+// Fixed mode (wide_from == 0, explicit CRUCIBLE_PACKED_ROWS=8..32): honor pass_rows.
+inline constexpr int PackedPassRowCap(int pass_rows, int wide_from, int decoders) {
+  if (wide_from <= 0) return pass_rows;
+  if (decoders >= kArDecoders) return decoders;
+  return decoders < wide_from ? kMaxRows : pass_rows;
+}
 
 // rows: the row cap of a pass. wide_from: 0 for a fixed cap; else passes with fewer decoders use kMaxRows.
 struct PackedRowsSetting {

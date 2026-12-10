@@ -619,6 +619,16 @@ int32_t crucible_session_prefill(crucible_session_t* session, uint64_t request_i
   });
 }
 
+int32_t crucible_session_prefill_batch(crucible_session_t* session, const uint64_t* request_ids, size_t n,
+                                       crucible_event_cb cb, void* user_data) {
+  return SessionCall(session, true, cb, [&]() -> int32_t {
+    std::vector<uint64_t> ids;
+    if (const int32_t rc = CheckIds(request_ids, n, ids)) return rc;
+    Deliver(session, session->backend->PrefillBatch(ids), cb, user_data);
+    return CRUCIBLE_OK;
+  });
+}
+
 int32_t crucible_session_step(crucible_session_t* session, const uint64_t* request_ids, size_t n,
                               crucible_event_cb cb, void* user_data) {
   return SessionCall(session, true, cb, [&]() -> int32_t {

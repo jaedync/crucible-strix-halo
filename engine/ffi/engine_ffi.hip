@@ -161,6 +161,7 @@ class RealSession final : public SessionBackend {
       part(Convert(events));
     }));
   }
+  Events PrefillBatch(const std::vector<uint64_t>& ids) override { return Convert(session_->PrefillBatch(ids)); }
 
   Events Step(const std::vector<uint64_t>& ids) override { return Convert(session_->Step(ids)); }
   Events VerifyStep(const std::vector<uint64_t>& ids) override { return Convert(session_->VerifyStep(ids)); }
