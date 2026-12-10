@@ -168,10 +168,23 @@ def memtotal_mib(path="/proc/meminfo"):
     return None
 
 
-def child_pids(root_pid):
-    if root_pid is None:
-        return []
-    kids = {}
+def pid_starttime(pid):
+    """Return Linux /proc/<pid>/stat starttime token for a live non-zombie process, else None."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            rest = handle.read().rsplit(")", 1)[1].split()
+        return None if rest[0] in ("Z", "X") else rest[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def live_descendants(root_pid):
+    """Return {pid: starttime} for root_pid and all live non-zombie descendants (PID-reuse safe)."""
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
+        return {}
+    kids, starts = {}, {}
     try:
         for name in os.listdir("/proc"):
             if not name.isdigit():
@@ -181,18 +194,37 @@ def child_pids(root_pid):
                 with open(f"/proc/{pid}/stat") as handle:
                     rest = handle.read().rsplit(")", 1)[1].split()
                 if rest[0] not in ("Z", "X"):
+                    starts[pid] = rest[19]
                     kids.setdefault(int(rest[1]), []).append(pid)
             except (OSError, IndexError, ValueError):
                 continue
     except OSError:
-        return [root_pid]
-    seen, stack = [], [root_pid]
+        st = pid_starttime(root_pid)
+        return {root_pid: st} if st is not None else {}
+    out, stack = {}, [root_pid]
     while stack:
         pid = stack.pop()
-        if pid not in seen:
-            seen.append(pid)
+        if pid not in out and pid in starts:
+            out[pid] = starts[pid]
             stack.extend(kids.get(pid, ()))
-    return seen
+    return out
+
+
+def signal_pid_map(pid_map, sig):
+    """Send sig to each pid in {pid: starttime} only if its starttime still matches (no PID-reuse kill)."""
+    for pid, expected_start in pid_map.items():
+        if pid_starttime(pid) == expected_start:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+
+def child_pids(root_pid):
+    if root_pid is None:
+        return []
+    desc = live_descendants(root_pid)
+    return list(desc.keys()) if desc else ([root_pid] if pid_starttime(root_pid) is not None else [])
 
 
 def _is_finite_number(val):

@@ -1983,6 +1983,259 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         ]
         self.assertAlmostEqual(soak.rss_slope_mib_per_hour(shmem_leak, start_elapsed_s=7200.0), 10.0, places=2)
 
+    def _write_fake_slow_managed_server(self, fake_tree: Path, pid_file: Path, helper_pid_file: Path,
+                                        slow_marker: Path, *, ignore_sigterm: bool = False):
+        (fake_tree / "build").mkdir(parents=True, exist_ok=True)
+        fake_bin = fake_tree / "build" / "crucible"
+        sig_setup = (
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            if ignore_sigterm else
+            "def _on_term(*_a):\n"
+            "  try:\n"
+            "    helper.terminate()\n"
+            "  except OSError:\n"
+            "    pass\n"
+            "  os._exit(0)\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+        )
+        helper_code = (
+            "import signal, time; "
+            + ("signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignore_sigterm else "")
+            + "time.sleep(60)"
+        )
+        fake_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import http.server, json, os, signal, subprocess, sys, threading, time\n"
+            "from pathlib import Path\n"
+            f"helper = subprocess.Popen([sys.executable, '-c', {helper_code!r}])\n"
+            f"Path({str(helper_pid_file)!r}).write_text(str(helper.pid))\n"
+            f"Path({str(pid_file)!r}).write_text(f'{{os.getpid()}} {{os.getpgid(0)}} {{os.getsid(0)}}')\n"
+            "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+            "post_count = 0\n"
+            "post_lock = threading.Lock()\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "  def log_message(self, *a): pass\n"
+            "  def do_GET(self):\n"
+            "    b = json.dumps({'status':'ok','busy_sessions':0,'data':[{'id':'m'}]}).encode()\n"
+            "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+            "  def do_POST(self):\n"
+            "    global post_count\n"
+            "    raw = self.rfile.read(int(self.headers.get('Content-Length','0')))\n"
+            "    req = json.loads(raw.decode('utf-8'))\n"
+            "    with post_lock:\n"
+            "      post_count += 1\n"
+            "      idx = post_count\n"
+            "    if req.get('stream'):\n"
+            f"      Path({str(slow_marker)!r}).write_text(str(idx))\n"
+            "      time.sleep(20.0)\n"
+            "    b = json.dumps({'choices':[{'message':{'content':'OK'}}],'usage':{'prompt_tokens':10,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':0}}}).encode()\n"
+            "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+            "class S(http.server.ThreadingHTTPServer):\n"
+            "  allow_reuse_address = True\n"
+            "srv = S(('127.0.0.1', port), H)\n"
+            + sig_setup +
+            "srv.serve_forever()\n"
+        )
+        fake_bin.chmod(0o755)
+        return fake_bin
+
+    @staticmethod
+    def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                state = stat.rsplit(")", 1)[1].split()[0]
+                if state in ("Z", "X"):
+                    return True
+            except OSError:
+                return True
+            time.sleep(0.03)
+        return False
+
+    def test_preemption_sigterm_sigterm_ignore_and_sigkill_pdeathsig_no_orphans(self):
+        # Seg 3 preemption regression: SIGTERM (graceful + SIGTERM-ignoring server) and instant SIGKILL
+        # (via Linux PR_SET_PDEATHSIG) must terminate the managed server and helper in < 3.0s with 0 orphans,
+        # even while active workers are blocked in slow 20s requests.
+        import os
+        import signal
+        import socket
+        import subprocess
+
+        scenarios = [
+            ("sigterm_graceful", False, signal.SIGTERM),
+            ("sigterm_ignores_escalates_sigkill", True, signal.SIGTERM),
+        ]
+        if sys.platform.startswith("linux"):
+            scenarios.append(("sigkill_pdeathsig", False, signal.SIGKILL))
+
+        for label, ignore_term, sig in scenarios:
+            with self.subTest(scenario=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                pid_file = tmp_p / "managed.pid"
+                helper_pid_file = tmp_p / "helper.pid"
+                slow_marker = tmp_p / "slow.started"
+                fake_tree = tmp_p / "tree"
+                self._write_fake_slow_managed_server(
+                    fake_tree, pid_file, helper_pid_file, slow_marker, ignore_sigterm=ignore_term,
+                )
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+                driver = subprocess.Popen(
+                    [sys.executable, str(Path(soak.__file__)), str(tmp_p / "out.json"),
+                     "--tree", str(fake_tree), "--engine", "/bin/true", "--checkpoint", str(tmp_p),
+                     "--port", str(port), "--server-args", "", "--duration-seconds", "60",
+                     "--long-workers", "1", "--short-workers", "1", "--vision-workers", "0",
+                     "--scale", "0.01", "--telemetry-interval-s", "0.5", "--allow-day-window"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                managed_pid = helper_pid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not slow_marker.is_file() and time.monotonic() < deadline:
+                        self.assertIsNone(driver.poll(), f"{label}: driver exited early")
+                        time.sleep(0.05)
+                    self.assertTrue(slow_marker.is_file(), f"{label}: slow worker request did not start")
+                    managed_pid, managed_pgid, managed_sid = map(int, pid_file.read_text().split())
+                    helper_pid = int(helper_pid_file.read_text().strip())
+                    driver_sid = os.getsid(driver.pid)
+                    # Managed server must have its own PGID (for killpg) while staying in driver's session (for gpu-run).
+                    self.assertEqual(managed_pgid, managed_pid, f"{label}: server should lead its own process group")
+                    self.assertEqual(managed_sid, driver_sid, f"{label}: server must stay in caller session")
+
+                    t0 = time.monotonic()
+                    driver.send_signal(sig)
+                    driver.wait(timeout=3.0)
+                    srv_dead = self._wait_pid_gone(managed_pid, max(0.05, 3.0 - (time.monotonic() - t0)))
+                    hlp_dead = self._wait_pid_gone(helper_pid, max(0.05, 3.0 - (time.monotonic() - t0)))
+                    elapsed = time.monotonic() - t0
+                    self.assertTrue(srv_dead, f"{label}: managed server pid={managed_pid} orphaned after {elapsed:.2f}s")
+                    self.assertTrue(hlp_dead, f"{label}: helper pid={helper_pid} orphaned after {elapsed:.2f}s")
+                    self.assertLess(elapsed, 3.0, f"{label}: preemption cleanup took {elapsed:.2f}s >= 3.0s")
+                finally:
+                    if driver.poll() is None:
+                        driver.kill()
+                        driver.wait(timeout=5)
+                    for p in (managed_pid, helper_pid):
+                        if p is not None:
+                            try:
+                                os.kill(p, signal.SIGKILL)
+                            except OSError:
+                                pass
+
+    def test_planned_restart_from_chaos_thread_survives_normal_exit_and_honors_pdeathsig(self):
+        # Linux PR_SET_PDEATHSIG fires when the spawning thread exits: spawning Server #2 on chaos_thread
+        # must NOT kill Server #2 when chaos_thread joins at normal end-of-soak, and SIGKILL after
+        # planned_restart must still kill Server #2 via PR_SET_PDEATHSIG.
+        import os
+        import signal
+        import socket
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            pids_log = tmp_p / "pids.log"
+            fake_tree = tmp_p / "tree"
+            (fake_tree / "build").mkdir(parents=True)
+            fake_bin = fake_tree / "build" / "crucible"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import http.server, json, os, signal, sys\n"
+                "from pathlib import Path\n"
+                f"with open({str(pids_log)!r}, 'a') as f: f.write(f'{{os.getpid()}}\\n')\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "  def log_message(self, *a): pass\n"
+                "  def do_GET(self):\n"
+                "    b = json.dumps({'status':'ok','busy_sessions':0,'data':[{'id':'m'}]}).encode()\n"
+                "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "  def do_POST(self):\n"
+                "    raw = self.rfile.read(int(self.headers.get('Content-Length','0')))\n"
+                "    try:\n"
+                "      req = json.loads(raw.decode('utf-8'))\n"
+                "    except ValueError:\n"
+                "      b = b'{\"error\":\"bad json\"}'\n"
+                "      self.send_response(400); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "      return\n"
+                "    if (not isinstance(req, dict) or not isinstance(req.get('messages'), list) or not req['messages'] or\n"
+                "        (isinstance(req.get('max_tokens'), int) and req['max_tokens'] <= 0) or\n"
+                "        b'\"[invalid\"' in raw or len(raw) > 20000):\n"
+                "      b = b'{\"error\":\"bad req\"}'\n"
+                "      self.send_response(400); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "      return\n"
+                "    pt = max(20, len(raw) // 4)\n"
+                "    if req.get('stream'):\n"
+                "      self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()\n"
+                "      c = {'choices':[{'index':0,'delta':{'content':'OK'},'finish_reason':'stop'}],'usage':{'prompt_tokens':pt,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':pt}}}\n"
+                "      self.wfile.write(('data: ' + json.dumps(c) + '\\n\\ndata: [DONE]\\n\\n').encode()); self.wfile.flush()\n"
+                "      return\n"
+                "    b = json.dumps({'choices':[{'message':{'content':'OK'}}],'usage':{'prompt_tokens':pt,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':0}}}).encode()\n"
+                "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "class S(http.server.ThreadingHTTPServer):\n"
+                "  allow_reuse_address = True\n"
+                "srv = S(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n"
+                "srv.serve_forever()\n"
+            )
+            fake_bin.chmod(0o755)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            # Part 1: Normal completion after planned_restart must PASS (Server #2 stays alive until manager.stop).
+            out_path = tmp_p / "out1.json"
+            cfg = soak.SwarmConfig(
+                output=out_path, tree=fake_tree, engine=Path("/bin/true"), checkpoint=tmp_p,
+                port=port, server_args="", duration_s=1.8, long_workers=1, short_workers=0,
+                vision_workers=0, chaos_interval_s=0.2, telemetry_interval_s=0.3,
+                canary_interval_s=60.0, restart_at_s=(0.4,), mem_floor_mib=0.0,
+                scale=0.01, allow_day_window=True,
+            )
+            rep = soak.run_swarm(cfg)
+            self.assertEqual(rep["summary"]["fatal_errors"], 0, rep)
+            self.assertEqual(rep["summary"]["shutdown_failures"], 0, rep)
+            self.assertEqual(rep["verdict"], "PASS", rep)
+            seen_pids = [int(x) for x in pids_log.read_text().splitlines() if x.strip()]
+            self.assertGreaterEqual(len(seen_pids), 2, "planned_restart must have spawned Server #2")
+
+            # Part 2: SIGKILL after planned_restart on Linux must still kill Server #2 via PR_SET_PDEATHSIG.
+            if sys.platform.startswith("linux"):
+                pids_log.write_text("")
+                driver = subprocess.Popen(
+                    [sys.executable, str(Path(soak.__file__)), str(tmp_p / "out2.json"),
+                     "--tree", str(fake_tree), "--engine", "/bin/true", "--checkpoint", str(tmp_p),
+                     "--port", str(port), "--server-args", "", "--duration-seconds", "30",
+                     "--long-workers", "1", "--short-workers", "0", "--vision-workers", "0",
+                     "--chaos-interval-s", "0.2", "--restart-at-hours", "0.0001",
+                     "--scale", "0.01", "--telemetry-interval-s", "0.3", "--allow-day-window"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                srv2_pid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        lines = [x for x in pids_log.read_text().splitlines() if x.strip()]
+                        if len(lines) >= 2:
+                            srv2_pid = int(lines[-1])
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(srv2_pid, "planned_restart did not spawn Server #2 in subprocess")
+                    t0 = time.monotonic()
+                    driver.kill()
+                    driver.wait(timeout=3.0)
+                    self.assertTrue(self._wait_pid_gone(srv2_pid, 3.0),
+                                    f"Server #2 pid={srv2_pid} survived driver SIGKILL after planned_restart")
+                    self.assertLess(time.monotonic() - t0, 3.0)
+                finally:
+                    if driver.poll() is None:
+                        driver.kill()
+                        driver.wait(timeout=5)
+                    if srv2_pid is not None:
+                        try:
+                            os.kill(srv2_pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+
 
 if __name__ == "__main__":
     unittest.main()
