@@ -1346,6 +1346,8 @@ class BatchSession {
     int active_decoders = 0;
     for (const auto& [id, req] : active_)
       if (req->last >= 0) ++active_decoders;
+    // Skip sequential per-stream MtpWarm at C >= kArDecoders: prompts < 1024 tokens fall back to 8-row Mtp() loops
+    // (~1.2 s stall across 12 streams); starting MTP fresh on step 1 eliminates the stall while keeping full batched drafting.
     const bool skip_batch_warm = wide_from_ > 0 && std::max(active_decoders, min_decoders) >= kArDecoders;
     for (const PromptEnd& end : ends) {
       if (!active_.contains(end.id)) continue;

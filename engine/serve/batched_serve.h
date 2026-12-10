@@ -1769,12 +1769,16 @@ class BatchSpecDecoder : public BatchMtpSlots {
       c.copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap[i], room});
       chains.push_back(std::move(c));
     }
-    // Catch-up rows, packed into passes of at most eight rows.
+    // Catch-up rows, packed into passes up to MtpMaxRows (all 12-16 streams in one pass when supported).
+    const int mtp_row_cap = [&]() {
+      if constexpr (requires { engine_.MtpMaxRows(); }) return std::max(kMaxRows, engine_.MtpMaxRows());
+      else return kMaxRows;
+    }();
     for (size_t begin = 0; begin < chains.size();) {
       std::vector<Engine::MtpSpan> spans;
       size_t end = begin;
       int rows = 0;
-      for (; end < chains.size() && rows + chains[end].rc <= kMaxRows; ++end) {
+      for (; end < chains.size() && spans.size() < size_t(kMaxStreams) && rows + chains[end].rc <= mtp_row_cap; ++end) {
         State& s = *chains[end].s;
         chains[end].offset = rows;
         rows += chains[end].rc;
@@ -1791,6 +1795,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
       begin = end;
     }
     // First draft: lookup, then the chain policy decides whether the chain continues.
+    // At high concurrency (C >= kArDecoders), a 2nd draft chain adds ~16% step time (R=24 -> R=32 verify + extra MTP
+    // pass); only open it when expected marginal yield exceeds that cost (code ~0.32 passes -> R=32, prose ~0.19 stays R=24).
+    const bool wide_batch = chains.size() >= size_t(crucible::kArDecoders);
+    constexpr float kWideChainMinYield = 0.22f;
     for (Chain& c : chains) {
       State& s = *c.s;
       auto copied = Lookup(s, c.copy_depth);
@@ -1807,16 +1815,21 @@ class BatchSpecDecoder : public BatchMtpSlots {
         else {
           c.value.Add(pk);
           s.buckets.push_back(bucket);
-          c.open = c.depth > 1 && c.value.Try(costs_, s.greedy_cal.Mean());
+          const float mean = s.greedy_cal.Mean();
+          const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
+          c.open = c.depth > 1 && wide_ok && c.value.Try(costs_, mean);
         }
       } else {
         c.q = DraftAcceptProb(c.margin);
-        c.open = c.depth > 1 && c.q * engine_.DraftPrior() >= s.draft_q;
+        const float next_q = c.q * engine_.DraftPrior();
+        const bool wide_ok = !wide_batch || next_q >= 0.50f;
+        c.open = c.depth > 1 && wide_ok && next_q >= s.draft_q;
       }
       // No chain call follows a stop ID.
       if (!p.lookup && !c.drafts.empty() && crucible::IsStopToken(s.stops, c.drafts.front())) c.open = false;
     }
-    // Chain levels: chunk into <= kMaxRows (8) MtpSpans batches so >8 active streams stay within kMaxRows / kDraftQMaxRows.
+    // Chain levels: pack up to min(mtp_row_cap, kMaxStreams) active streams into a single MtpSpans launch.
+    const size_t level_cap = size_t(std::min(mtp_row_cap, kMaxStreams));
     for (int k = 1;; ++k) {
       std::vector<Chain*> level;
       std::vector<Engine::MtpSpan> spans;
@@ -1827,8 +1840,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
                            c.s->mpos + k - 1, true});
         }
       if (level.empty()) break;
-      for (size_t base = 0; base < level.size(); base += size_t(kMaxRows)) {
-        const size_t end = std::min(level.size(), base + size_t(kMaxRows));
+      for (size_t base = 0; base < level.size(); base += level_cap) {
+        const size_t end = std::min(level.size(), base + level_cap);
         std::vector<Chain*> chunk_level(level.begin() + ptrdiff_t(base), level.begin() + ptrdiff_t(end));
         std::vector<Engine::MtpSpan> chunk_spans(spans.begin() + ptrdiff_t(base), spans.begin() + ptrdiff_t(end));
         const auto choices = TimedShared(chunk_level, [&] { return engine_.MtpSpans(chunk_spans); });
@@ -1847,11 +1860,15 @@ class BatchSpecDecoder : public BatchMtpSlots {
               c.value.Add(pk);
               s.buckets.push_back(bucket);
             }
-            c.open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
+            const float mean = s.greedy_cal.Mean();
+            const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
+            c.open = keep && k + 1 < c.depth && wide_ok && c.value.Try(costs_, mean);
           } else {
             c.q *= DraftAcceptProb(margin);
             keep = c.q >= s.draft_q;
-            c.open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
+            const float next_q = c.q * engine_.DraftPrior();
+            const bool wide_ok = !wide_batch || next_q >= 0.50f;
+            c.open = keep && k + 1 < c.depth && wide_ok && next_q >= s.draft_q;
           }
           if (keep) c.drafts.push_back(next);
           else c.open = false;
@@ -2273,7 +2290,8 @@ class BatchedServeLoop {
   }
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
   if (cache) cache->SetMtp(&spec);
-  engine.WarmPlans(session.PassRows());
+  engine.WarmPlans(std::max(session.PassRows(),
+                            crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), streams)));
   HIP_OK(hipDeviceSynchronize());
   // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
   Engine::ReportMemory("serve");

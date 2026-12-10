@@ -17,16 +17,23 @@ namespace crucible {
 // unique routed MoE expert DRAM reads.
 constexpr int kWideDecoders = 4;
 constexpr int kArDecoders = 8;
+constexpr int kBatchedMtpDecoders = 9;
 constexpr int kDefaultPackedRows = 16;
 
 // Effective row cap for a packed verify pass of `decoders` active streams.
 // Automatic mode (wide_from > 0, CRUCIBLE_PACKED_ROWS unset):
 //   - decoders < wide_from (1..3): kMaxRows (8)
 //   - wide_from <= decoders < kArDecoders (4..7): pass_rows (16)
-//   - decoders >= kArDecoders (8..16): decoders (spare = 0 -> pure AR, 1 row/slot, 0 drafts)
+//   - decoders == kArDecoders (8): decoders (pure AR, preserves 100% bit-exact C8 release gate)
+//   - decoders >= kBatchedMtpDecoders (9..16):
+//       * Qwen4: kPackedRows (32) when pass_rows > kMaxRows (Lever 1B batched MTP + R>16 WMMA + MoeSg)
+//       * Flash-Next: decoders (pure AR)
 // Fixed mode (wide_from == 0, explicit CRUCIBLE_PACKED_ROWS=8..32): honor pass_rows.
 inline constexpr int PackedPassRowCap(int pass_rows, int wide_from, int decoders) {
   if (wide_from <= 0) return pass_rows;
+#ifdef QWEN4_MODEL_TARGET
+  if (decoders >= kBatchedMtpDecoders && pass_rows > kMaxRows) return kPackedRows;
+#endif
   if (decoders >= kArDecoders) return decoders;
   return decoders < wide_from ? kMaxRows : pass_rows;
 }

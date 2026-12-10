@@ -276,16 +276,22 @@ class Bf16DraftQuantHead {
 
   void Score(const float* x, __half* xh_scratch, int n, float* logits, const int* ids, DraftChoice* choice,
              hipStream_t stream = nullptr) const {
-    if (n < 1 || n > kDraftQMaxRows) std::abort();
+    if (n < 1 || n > kMaxStreams) std::abort();
     const int V = blocks_ * 128;
-    const int pack_blocks = (n * (kHidden / 8) + 255) / 256;
-    Bf16DraftPackXKernel<<<pack_blocks, 256, 0, stream>>>(x, xh_scratch, n);
-    if (bits_ == 4) LaunchCoarse<4>(xh_scratch, n, V, logits, stream);
-    else LaunchCoarse<2>(xh_scratch, n, V, logits, stream);
-    Bf16DraftQTopKKernel<<<n, 32, 0, stream>>>(maxima_, blocks_, chosen_);
-    Bf16DraftQRescoreKernel<<<dim3(16, kDraftQBlocks, n), 256, 0, stream>>>(W_bf16_, xh_scratch, ids, chosen_, V,
-                                                                            logits, rescored_);
-    if (choice) Bf16DraftQChoiceKernel<<<n, 256, 0, stream>>>(rescored_, chosen_, ids, choice);
+    for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
+      const int chunk = std::min(kDraftQMaxRows, n - r0);
+      const float* x_c = x + (size_t)r0 * kHidden;
+      float* log_c = logits + (size_t)r0 * V;
+      DraftChoice* ch_c = choice ? choice + r0 : nullptr;
+      const int pack_blocks = (chunk * (kHidden / 8) + 255) / 256;
+      Bf16DraftPackXKernel<<<pack_blocks, 256, 0, stream>>>(x_c, xh_scratch, chunk);
+      if (bits_ == 4) LaunchCoarse<4>(xh_scratch, chunk, V, log_c, stream);
+      else LaunchCoarse<2>(xh_scratch, chunk, V, log_c, stream);
+      Bf16DraftQTopKKernel<<<chunk, 32, 0, stream>>>(maxima_, blocks_, chosen_);
+      Bf16DraftQRescoreKernel<<<dim3(16, kDraftQBlocks, chunk), 256, 0, stream>>>(W_bf16_, xh_scratch, ids, chosen_, V,
+                                                                                  log_c, rescored_);
+      if (ch_c) Bf16DraftQChoiceKernel<<<chunk, 256, 0, stream>>>(rescored_, chosen_, ids, ch_c);
+    }
   }
 
   int Bits() const { return bits_; }

@@ -2050,10 +2050,18 @@ int main() {
   // automatic mode keeps 8 rows for C1..C3, 16 rows for C4..C7, and pure AR (1 row/slot, 0 drafts, want skipped)
   // for C8..C16 while keeping every request's output bit-identical to solo generation.
   {
-    assert(crucible::kArDecoders == 8);
+    assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
     for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
     for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
-    for (int c = 8; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
+    assert(crucible::PackedPassRowCap(16, 4, 8) == 8);
+#ifdef QWEN4_MODEL_TARGET
+    for (int c = 9; c <= 16; ++c) {
+      assert(crucible::PackedPassRowCap(16, 4, c) == crucible::kPackedRows);
+      assert(crucible::PackedPassRowCap(8, 4, c) == c);
+    }
+#else
+    for (int c = 9; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
+#endif
     for (int c = 1; c <= 16; ++c) {
       assert(crucible::PackedPassRowCap(16, 0, c) == 16);
       assert(crucible::PackedPassRowCap(32, 0, c) == 32);
@@ -2091,32 +2099,46 @@ int main() {
       for (const auto& event : session.Open(id, r)) if (event.token) tokens[id].push_back(*event.token);
       ids.push_back(id);
     };
-    for (uint64_t id = 1; id <= 12; ++id) open_req(id, id <= 4 ? 20 : (id <= 8 ? 6 : 4), 7);
+    const auto lim_of = [](uint64_t id) -> size_t { return id <= 4 ? 32 : (id <= 8 ? 18 : 2); };
+    for (uint64_t id = 1; id <= 12; ++id) open_req(id, int(lim_of(id)), 7);
 
     observed_caps.clear();
     want_calls = 0;
     for (const auto& ev : session.VerifyStep(ids)) if (ev.token) tokens[ev.request_id].push_back(*ev.token);
+#ifdef QWEN4_MODEL_TARGET
+    assert(engine.pass_widths.back() == crucible::kPackedRows);
+    assert(want_calls == 12);
+    assert(observed_caps.size() == 12);
+    int cap_sum = 0;
+    for (int cap : observed_caps) {
+      assert(cap >= 0 && cap <= 3);
+      cap_sum += cap;
+    }
+    assert(cap_sum == crucible::kPackedRows - 12);
+#else
     assert(engine.pass_widths.back() == 12);
     assert(want_calls == 0);
     assert(observed_caps.size() == 12);
     for (int cap : observed_caps) assert(cap == 0);
+#endif
 
     bool saw_c8_ar = false, saw_c4_spec = false;
     while (!ids.empty()) {
-      std::erase_if(ids, [&](uint64_t id) {
-        const size_t lim = id <= 4 ? 20 : (id <= 8 ? 6 : 4);
-        return tokens[id].size() >= lim;
-      });
+      std::erase_if(ids, [&](uint64_t id) { return tokens[id].size() >= lim_of(id); });
       if (ids.empty()) break;
       observed_caps.clear();
       const int want_before = want_calls;
       for (const auto& ev : session.VerifyStep(ids)) if (ev.token) tokens[ev.request_id].push_back(*ev.token);
       const int width = engine.pass_widths.back();
-      if (ids.size() >= size_t(crucible::kArDecoders)) {
+      const int expected_cap = crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), int(ids.size()));
+      if (expected_cap <= int(ids.size())) {
         assert(width == int(ids.size()));
         assert(want_calls == want_before);
         for (int cap : observed_caps) assert(cap == 0);
         if (ids.size() == 8) saw_c8_ar = true;
+      } else if (ids.size() >= size_t(crucible::kBatchedMtpDecoders)) {
+        assert(width == crucible::kPackedRows);
+        assert(want_calls > want_before);
       } else if (ids.size() >= size_t(crucible::kWideDecoders)) {
         assert(width == 16);
         assert(want_calls > want_before);
@@ -2127,7 +2149,7 @@ int main() {
     }
     assert(saw_c8_ar && saw_c4_spec);
     for (uint64_t id = 1; id <= 12; ++id) {
-      const size_t lim = id <= 4 ? 20 : (id <= 8 ? 6 : 4);
+      const size_t lim = lim_of(id);
       const auto& got = tokens[id];
       assert(got.size() == lim);
       int cur = int(id * 3 + 1) % 16;

@@ -104,6 +104,8 @@
   std::vector<DraftChoice> MtpSpans(const std::vector<MtpSpan>& spans) {
     InPrefillScope decode_scope(in_prefill_, false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested MTP pass");
+    if (spans.empty() || spans.size() > size_t(kMaxStreams))
+      throw std::invalid_argument("an MTP pass holds one to sixteen spans");
     int rows=0;
     for (const auto& span:spans) {
       if (span.stream<0 || size_t(span.stream)>=sequences_.size() || span.tokens.empty())
@@ -112,7 +114,8 @@
           !ValidTokenIds(std::span(span.tokens),kVocab)) throw std::invalid_argument("MTP span outside its context");
       rows+=int(span.tokens.size());
     }
-    if (rows<1 || rows>kMaxRows) throw std::invalid_argument("an MTP pass holds one to eight rows");
+    const int mtp_cap = rows > kMaxRows ? MtpMaxRows() : kMaxRows;
+    if (rows<1 || rows>mtp_cap) throw std::invalid_argument("MTP pass row count exceeds MtpMaxRows");
     const bool scoring=std::any_of(spans.begin(),spans.end(),[](const MtpSpan& span) { return span.score; });
     const bool block_head=draft_last_only_ && draft_blocks_ && !draft_dense_;
     // Checked before any device work, so a refused call leaves no pass behind and no lookahead running.
@@ -130,7 +133,7 @@
       verify_spans_.push_back({span.stream,offset,span.mpos,count,0,count});
       offset+=count;
     }
-    const Plans& P=PlansFor(rows);
+    const Plans& P=MtpPlansFor(rows);
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_,tokens.data(),rows);
     profile_scope_="mtp_spans:";
@@ -149,35 +152,74 @@
 #endif
     MtpFuseKernel<<<dim3(kWide/256,rows),256>>>(mhp_,mep_,H_);
     Mark("mtp_in");
-    Block(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
     std::vector<int> scored;
     for (size_t i=0;i<spans.size();++i) if (spans[i].score) scored.push_back(int(i));
     std::vector<DraftChoice> out(spans.size(),DraftChoice{-1,0.f});
+    const int n=int(scored.size());
+    // When catching up multi-row spans for scoring, only each scored span's last row is consumed after QSA attention.
+    // Packing those n rows before BlockMoe skips dead catch-up MoE work while preserving every scored span's H() row.
+    const bool compact_last_moe = !scored.empty() && n < rows;
+    if (compact_last_moe) {
+      BlockAttention(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
+      for (int k=0;k<n;++k) {
+        const auto& span=verify_spans_[size_t(scored[k])];
+        HIP_OK(hipMemcpyAsync(mtp_stacks_+size_t(k)*kWide,H_+size_t(span.row+span.rows-1)*kWide,
+                              sizeof(float)*kWide,hipMemcpyDeviceToDevice,0));
+      }
+      HIP_OK(hipMemcpyAsync(H_,mtp_stacks_,sizeof(float)*n*kWide,hipMemcpyDeviceToDevice,0));
+      BlockMoe(kLayers,m_.mtp.L,MtpPlansFor(n).L[kLayers],n);
+    } else {
+      Block(kLayers,m_.mtp.L,P.L[kLayers],rows,0,0,rows);
+    }
     if (scored.empty()) {
       lookahead_.Stop();
       Collect();
       return out;
     }
     const Hc& hc=m_.mtp.mixer;
-    for (size_t k=0;k<scored.size();++k) {
-      const auto& span=verify_spans_[size_t(scored[k])];
-      const float* last=H_+size_t(span.row+span.rows-1)*kWide;
-      float* x=x_+k*kHidden;
-      if (hc_wmma_) HcW2Launch(hc.fn,hc.fnf,hc.M,hc.up,hc.upf,hc.w1,last,1,x,nullptr,hcw_,++hcw_epoch_,hc.q8);
-      else {
+    const bool contiguous_scored = compact_last_moe || (scored.size() == spans.size() && rows == n);
+    const float* hc_src = H_;
+    if (!contiguous_scored) {
+      for (int k=0;k<n;++k) {
+        const auto& span=verify_spans_[size_t(scored[k])];
+        HIP_OK(hipMemcpyAsync(mtp_stacks_+size_t(k)*kWide,H_+size_t(span.row+span.rows-1)*kWide,
+                              sizeof(float)*kWide,hipMemcpyDeviceToDevice,0));
+      }
+      hc_src = mtp_stacks_;
+    }
+    if (hc_wmma_) {
+#ifdef QWEN4_MODEL_TARGET
+      if (hc.q8.fn)
+        qwen4::LaunchHcQ8Rows(hc.q8,hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_);
+      else
+#endif
+      for (int o=0;o<n;o+=kHcWRows)
+        HcW2Launch(hc.fn,hc.fnf,hc.M,hc.up,hc.upf,hc.w1,hc_src+size_t(o)*kWide,std::min(kHcWRows,n-o),
+                   x_+size_t(o)*kHidden,nullptr,hcw_,++hcw_epoch_,hc.q8);
+    } else {
+      for (int k=0;k<n;++k) {
+        const float* last=hc_src+size_t(k)*kWide;
         HcDotsKernel<1><<<((hc.M+1)*kStreams+7)/8,256>>>(hc.fn,hc.M,last,dots_,ss_);
-        HcMixKernel<1><<<kHidden/16,256>>>(hc.up,hc.w1,dots_,hc.M,ss_,last,x,nullptr);
+        HcMixKernel<1><<<kHidden/16,256>>>(hc.up,hc.w1,dots_,hc.M,ss_,last,x_+size_t(k)*kHidden,nullptr);
+      }
+    }
+    // Restore each scored span's last row to H()[span.row + span.rows - 1] so callers read H() at Offset(i).
+    if (compact_last_moe) {
+      HIP_OK(hipMemcpyAsync(mtp_stacks_,H_,sizeof(float)*n*kWide,hipMemcpyDeviceToDevice,0));
+      for (int k=0;k<n;++k) {
+        const auto& span=verify_spans_[size_t(scored[k])];
+        HIP_OK(hipMemcpyAsync(H_+size_t(span.row+span.rows-1)*kWide,mtp_stacks_+size_t(k)*kWide,
+                              sizeof(float)*kWide,hipMemcpyDeviceToDevice,0));
       }
     }
     Mark("hc_mix");
-    const int n=int(scored.size());
 #ifdef QWEN4_MODEL_TARGET
     // Qwen4 (kHidden=2048): DraftQGemvKernel<2|4, 1|2|4|8> has 0 spills and reads 38 MB vs 101-268 MB full draft head.
-    if (draft_q_ && n <= kDraftQMaxRows) {
+    if (draft_q_ && n <= kMaxStreams) {
       const Group& head=DraftGroup(n);
       LinInKernel<<<(head.nin+7)/8,256>>>(head.d_jobs,head.d_in,head.nin);
       draft_q_->Score(head.jobs[0].xh,n,logits_,draft_blocks_,choice_);
-    } else if (m_.head.IsBf16() && bf16_draft_q_ && n <= kDraftQMaxRows) {
+    } else if (m_.head.IsBf16() && bf16_draft_q_ && n <= kMaxStreams) {
       bf16_draft_q_->Score(x_,xh_,n,logits_,draft_blocks_,choice_);
     } else {
 #else
@@ -219,7 +261,7 @@
     }
     return *group;
   }
-  std::array<std::unique_ptr<Group>,kMaxRows+1> draft_groups_;
+  std::array<std::unique_ptr<Group>,kMaxStreams+1> draft_groups_;
   float* mtp_stacks_=nullptr;
   void PrepareVerifySpans(const std::vector<VerifySpan>& spans,std::vector<int64_t>& rows) {
     struct Restore { SequenceState*& current; SequenceState* saved; ~Restore() { current=saved; } } restore{sequence_,sequence_};
