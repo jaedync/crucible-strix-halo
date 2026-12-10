@@ -26,10 +26,10 @@ hf download turboderp/GLM-5.3-Flash-exl3 --revision sc_2.60bpw \
 build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 ```
 
-`build/crucible serve` detects `glm5_next` from `config.json`, loads `build/lib/libcrucible_glm5next.so` in-process (`dlopen` with `RTLD_NOW | RTLD_LOCAL`), and auto-fits context slots in 128 GB unified memory (`4 x 256K`, `2 x 524K`, or `1 x 1M` using `~1.76 GiB` per 256K slot).
+`build/crucible serve` detects `glm5_next` from `config.json`, loads `build/lib/libcrucible_glm5next.so` in-process (`dlopen` with `RTLD_NOW | RTLD_LOCAL`), and auto-fits context slots in 128 GB unified memory (`4 x 256K` or `2 x 524K`, using `~1.76 GiB` per 256K slot; pass `--streams 1 --ctx 1048576` for `1 x 1M`).
 
 - Pass `--vision` to enable `glm5_next_vision` multimodal image inputs (`image_token_id = 154854`).
-- Pass `--no-mtp` to disable MTP speculative decoding and run pure autoregressive decode.
+- Pass `--mtp-window 0` to disable MTP speculative decoding at startup and run pure autoregressive decode (or pass `"spec": 0` per request).
 - GLM-5.3-Flash renders reasoning and `<tool_call>` tags through `crucible-chat` automatically; the server separates thinking content from assistant text even when `enable_thinking` is false.
 
 ## Measured v0.44.0 performance and gates
