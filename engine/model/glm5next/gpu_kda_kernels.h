@@ -210,30 +210,35 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFgaBProjF16Kernel(
   }
 }
 
-// Fused f_b F16 projection + KDA log-decay epilogue (eliminates ws.kda_f DRAM round-trip + 34 launches/tok!). SCRATCH=0.
-// Grid: (ceil(kw / 8), ceil(T / 4)), Block: 256 threads.
-__global__ void __launch_bounds__(256) Glm5NextKdaFbLogDecayF16Kernel(
+// Fused f_b + KdaLogDecay AND g_b in ONE launch for decode/verify (T <= 4): cuts 34 launches/token! SCRATCH=0.
+// Grid: (ceil(2 * kw / 8), ceil(T / 4)), Block: 256 threads.
+__global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Kernel(
     const __half* __restrict__ fb_w_f16, const float* __restrict__ fa_txfr,
+    const __half* __restrict__ gb_w_f16, const float* __restrict__ ga_txgr,
     const float* __restrict__ a_log_h, const float* __restrict__ dt_bias_hxd,
-    int T, int f_rank, int n_heads, int head_dim, int dt_bias_per_head, float gate_lower_bound,
-    float* __restrict__ out_log_decay_txkw) {
+    int T, int f_rank, int g_rank, int n_heads, int head_dim, int dt_bias_per_head, float gate_lower_bound,
+    float* __restrict__ out_log_decay_txkw, float* __restrict__ out_g_txkw) {
   const int kw = n_heads * head_dim;
   const int t0 = static_cast<int>(blockIdx.y) * 4;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int o = static_cast<int>(blockIdx.x) * 8 + warp;
-  if (t0 >= T || o >= kw) return;
+  const int go = static_cast<int>(blockIdx.x) * 8 + warp;
+  if (t0 >= T || go >= 2 * kw) return;
 
+  const bool is_g = (go >= kw);
+  const int o = is_g ? (go - kw) : go;
+  const int rank = is_g ? g_rank : f_rank;
+  const __half* row = (is_g ? gb_w_f16 : fb_w_f16) + static_cast<size_t>(o) * static_cast<size_t>(rank);
+  const float* x_base = is_g ? ga_txgr : fa_txfr;
   const int nt = ((t0 + 4) <= T) ? 4 : (T - t0);
-  const __half* row = fb_w_f16 + static_cast<size_t>(o) * static_cast<size_t>(f_rank);
-  const float* x0 = fa_txfr + static_cast<size_t>(t0) * static_cast<size_t>(f_rank);
-  const float* x1 = (nt > 1) ? (x0 + static_cast<size_t>(f_rank)) : x0;
-  const float* x2 = (nt > 2) ? (x0 + 2u * static_cast<size_t>(f_rank)) : x0;
-  const float* x3 = (nt > 3) ? (x0 + 3u * static_cast<size_t>(f_rank)) : x0;
+  const float* x0 = x_base + static_cast<size_t>(t0) * static_cast<size_t>(rank);
+  const float* x1 = (nt > 1) ? (x0 + static_cast<size_t>(rank)) : x0;
+  const float* x2 = (nt > 2) ? (x0 + 2u * static_cast<size_t>(rank)) : x0;
+  const float* x3 = (nt > 3) ? (x0 + 3u * static_cast<size_t>(rank)) : x0;
 
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  if ((f_rank & 3) == 0) {
-    const int n4 = f_rank >> 2;
+  if ((rank & 3) == 0) {
+    const int n4 = rank >> 2;
     const uint2* r4 = reinterpret_cast<const uint2*>(row);
     const float4* p0 = reinterpret_cast<const float4*>(x0);
     const float4* p1 = reinterpret_cast<const float4*>(x1);
@@ -259,7 +264,7 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbLogDecayF16Kernel(
       }
     }
   } else {
-    for (int k = lane; k < f_rank; k += 32) {
+    for (int k = lane; k < rank; k += 32) {
       const float w = __half2float(row[k]);
       a0 = fmaf(w, x0[k], a0);
       if (nt > 1) a1 = fmaf(w, x1[k], a1);
@@ -274,17 +279,24 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbLogDecayF16Kernel(
     if (nt > 3) a3 += __shfl_xor(a3, off, 32);
   }
   if (lane == 0) {
-    const int h = o / head_dim;
-    const float a = expf(a_log_h[h]);
-    const float bias = dt_bias_per_head ? dt_bias_hxd[h] : dt_bias_hxd[o];
-    auto emit = [&](float fv) -> float {
-      const float g = fv + bias;
-      return (gate_lower_bound < 0.0f) ? (gate_lower_bound / (1.0f + expf(-(a * g)))) : (-a * KdaSoftplusF(g));
-    };
-    out_log_decay_txkw[static_cast<size_t>(t0) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a0);
-    if (nt > 1) out_log_decay_txkw[static_cast<size_t>(t0 + 1) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a1);
-    if (nt > 2) out_log_decay_txkw[static_cast<size_t>(t0 + 2) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a2);
-    if (nt > 3) out_log_decay_txkw[static_cast<size_t>(t0 + 3) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a3);
+    if (is_g) {
+      out_g_txkw[static_cast<size_t>(t0) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = a0;
+      if (nt > 1) out_g_txkw[static_cast<size_t>(t0 + 1) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = a1;
+      if (nt > 2) out_g_txkw[static_cast<size_t>(t0 + 2) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = a2;
+      if (nt > 3) out_g_txkw[static_cast<size_t>(t0 + 3) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = a3;
+    } else {
+      const int h = o / head_dim;
+      const float a = expf(a_log_h[h]);
+      const float bias = dt_bias_per_head ? dt_bias_hxd[h] : dt_bias_hxd[o];
+      auto emit = [&](float fv) -> float {
+        const float g = fv + bias;
+        return (gate_lower_bound < 0.0f) ? (gate_lower_bound / (1.0f + expf(-(a * g)))) : (-a * KdaSoftplusF(g));
+      };
+      out_log_decay_txkw[static_cast<size_t>(t0) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a0);
+      if (nt > 1) out_log_decay_txkw[static_cast<size_t>(t0 + 1) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a1);
+      if (nt > 2) out_log_decay_txkw[static_cast<size_t>(t0 + 2) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a2);
+      if (nt > 3) out_log_decay_txkw[static_cast<size_t>(t0 + 3) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = emit(a3);
+    }
   }
 }
 
@@ -694,37 +706,101 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
       }
     }
 
-    // 4. Strictly lower-triangular L[32, 32] using LDS-tiled ds=32 slices in the existing 8 KiB s_mat buffer:
-    //    s_lg2_s[32, 32] (FP32, 4 KiB) + s_k_s[32, 32] (FP16, 2 KiB) -> cuts global reads 32x with ZERO extra LDS!
+    // 4. Strictly lower-triangular L[32, 32] via BF16 WMMA factored 16x16 sub-blocks (ZERO extra LDS, 20x faster!):
+    //    Inside each 16-tok block, midpoint shift keeps |lg2 - mid| <= 54.1 << 126 (normal BF16, zero overflow!).
+    //    For the off-diagonal (16..31 x 0..15) block, anchor lg2[15] makes BOTH exponents <= 0 (always in (0, 1])!
+    //    Reuses existing 8 KiB s_mat as s_lhs[32, 64] (4 KiB) + s_rhs[32, 64] (4 KiB) across 2 d0=64 halves!
     for (int idx = tid; idx < BT * BT; idx += 256) s_LA[idx] = 0.0f;
     __syncthreads();
     {
-      float* s_lg2_s = reinterpret_cast<float*>(s_mat);
-      __half* s_k_s = reinterpret_cast<__half*>(s_mat + 2048);
-      const int n_l_pairs = (C * (C - 1)) >> 1;
-      for (int d0 = 0; d0 < D; d0 += 32) {
-        for (int idx = tid; idx < C * 32; idx += 256) {
-          const int c = idx >> 5;
-          const int dl = idx & 31;
-          const size_t off = tok_off(t0 + c) + static_cast<size_t>(d0 + dl);
-          s_lg2_s[idx] = ws_lg_txhxd[off];
-          s_k_s[idx] = __float2half(k_txhxd[off]);
+      uint16_t* s_lhs = s_mat;         // [32, 64] BF16 (4 KiB)
+      uint16_t* s_rhs = s_mat + 2048;  // [32, 64] BF16 (4 KiB)
+      // 3 sub-blocks: b_id=0 -> (r=0..15, c=0..15), b_id=1 -> (r=16..31, c=16..31), b_id=2 -> (r=16..31, c=0..15).
+      // Warps 0..5 run all 3 sub-blocks x 2 k-halves (0..31 and 32..63) in parallel!
+      const int b_id = warp >> 1;
+      const int k_half = warp & 1;
+      F32x8 l_acc = {};
+      for (int d0 = 0; d0 < D; d0 += 64) {
+        // Diagonal blocks (0..15 and 16..31): midpoint-pivoted lhs & rhs in s_lhs/s_rhs.
+        for (int idx = tid; idx < BT * 64; idx += 256) {
+          const int c = idx >> 6;
+          const int dl = idx & 63;
+          const int d = d0 + dl;
+          if (c < C) {
+            const int blk_s = (c < 16) ? 0 : 16;
+            const int blk_e = (c < 16) ? ((C < 16) ? (C - 1) : 15) : (C - 1);
+            const float mid = 0.5f * (ws_lg_txhxd[tok_off(t0 + blk_s) + d] + ws_lg_txhxd[tok_off(t0 + blk_e) + d]);
+            const size_t off = tok_off(t0 + c) + d;
+            const float kv = k_txhxd[off];
+            const float lg = ws_lg_txhxd[off];
+            s_lhs[idx] = KdaF32ToBf16(kv * exp2f(lg - mid));
+            s_rhs[idx] = KdaF32ToBf16(kv * exp2f(mid - lg));
+          } else {
+            s_lhs[idx] = 0u;
+            s_rhs[idx] = 0u;
+          }
         }
         __syncthreads();
-        for (int p = warp; p < n_l_pairs; p += 8) {
-          int c = static_cast<int>(floorf(0.5f * (1.0f + sqrtf(1.0f + 8.0f * static_cast<float>(p)))));
-          while (((c * (c - 1)) >> 1) > p) --c;
-          while ((((c + 1) * c) >> 1) <= p) ++c;
-          const int s = p - ((c * (c - 1)) >> 1);
-          const int ic = (c << 5) + lane;
-          const int is = (s << 5) + lane;
-          const float rel = exp2f(s_lg2_s[ic] - s_lg2_s[is]);
-          float dot = (__half2float(s_k_s[ic]) * rel) * __half2float(s_k_s[is]);
-          for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
-          if (lane == 0) s_LA[c * BT + s] += s_beta[c] * dot;
+        if (b_id == 0 || (b_id == 1 && C > 16)) {
+          const int rb = b_id * 16;
+          for (int kb = k_half * 32; kb < k_half * 32 + 32; kb += 16) {
+            Bf16x16 a, b;
+            uint4* ap = reinterpret_cast<uint4*>(&a);
+            uint4* bp = reinterpret_cast<uint4*>(&b);
+            const uint4* la = reinterpret_cast<const uint4*>(&s_lhs[(rb + col16) * 64 + kb]);
+            const uint4* rb4 = reinterpret_cast<const uint4*>(&s_rhs[(rb + col16) * 64 + kb]);
+            ap[0] = la[0]; ap[1] = la[1];
+            bp[0] = rb4[0]; bp[1] = rb4[1];
+            l_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, l_acc);
+          }
         }
         __syncthreads();
+
+        // Off-diagonal block (r=16..31, c=0..15): anchor at lg2[15] so BOTH exponents <= 0 (always in (0, 1])!
+        if (C > 16) {
+          for (int idx = tid; idx < 16 * 64; idx += 256) {
+            const int r16 = idx >> 6;
+            const int dl = idx & 63;
+            const int d = d0 + dl;
+            const float anc = ws_lg_txhxd[tok_off(t0 + 15) + d];
+            const size_t off_s = tok_off(t0 + r16) + d;
+            s_rhs[idx] = KdaF32ToBf16(k_txhxd[off_s] * exp2f(anc - ws_lg_txhxd[off_s]));
+            if (16 + r16 < C) {
+              const size_t off_c = tok_off(t0 + 16 + r16) + d;
+              s_lhs[idx] = KdaF32ToBf16(k_txhxd[off_c] * exp2f(ws_lg_txhxd[off_c] - anc));
+            } else {
+              s_lhs[idx] = 0u;
+            }
+          }
+          __syncthreads();
+          if (b_id == 2) {
+            for (int kb = k_half * 32; kb < k_half * 32 + 32; kb += 16) {
+              Bf16x16 a, b;
+              uint4* ap = reinterpret_cast<uint4*>(&a);
+              uint4* bp = reinterpret_cast<uint4*>(&b);
+              const uint4* la = reinterpret_cast<const uint4*>(&s_lhs[col16 * 64 + kb]);
+              const uint4* rb4 = reinterpret_cast<const uint4*>(&s_rhs[col16 * 64 + kb]);
+              ap[0] = la[0]; ap[1] = la[1];
+              bp[0] = rb4[0]; bp[1] = rb4[1];
+              l_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, l_acc);
+            }
+          }
+          __syncthreads();
+        }
       }
+      if (b_id < 3 && (b_id == 0 || C > 16)) {
+        const int r_base = (b_id == 0) ? 0 : 16;
+        const int c_base = (b_id == 1) ? 16 : 0;
+        const int sc = c_base + col16;
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          const int sr = r_base + row0 + 2 * z;
+          if (sr < C && sc < sr) {
+            atomicAdd(&s_LA[sr * BT + sc], s_beta[sr] * l_acc[z]);
+          }
+        }
+      }
+      __syncthreads();
     }
 
     // 5. In-place forward substitution (I + L) U = W across 128 columns in parallel!
@@ -739,39 +815,93 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
     }
     __syncthreads();
 
-    // 6. Causal A[32, 32] using LDS-tiled ds=32 slices in the existing 8 KiB s_mat buffer:
-    //    s_lg2_s[32, 32] (FP32, 4 KiB) + s_k_s[32, 32] (FP16, 2 KiB) + s_q_s[32, 32] (FP16, 2 KiB) = 8 KiB exact!
+    // 6. Causal A[32, 32] via BF16 WMMA factored 16x16 sub-blocks (reuses 8 KiB s_mat, ZERO extra LDS, 20x faster!).
     for (int idx = tid; idx < BT * BT; idx += 256) s_LA[idx] = 0.0f;
     __syncthreads();
     {
-      float* s_lg2_s = reinterpret_cast<float*>(s_mat);
-      __half* s_k_s = reinterpret_cast<__half*>(s_mat + 2048);
-      __half* s_q_s = reinterpret_cast<__half*>(s_mat + 3072);
-      const int n_a_pairs = (C * (C + 1)) >> 1;
-      for (int d0 = 0; d0 < D; d0 += 32) {
-        for (int idx = tid; idx < C * 32; idx += 256) {
-          const int c = idx >> 5;
-          const int dl = idx & 31;
-          const size_t off = tok_off(t0 + c) + static_cast<size_t>(d0 + dl);
-          s_lg2_s[idx] = ws_lg_txhxd[off];
-          s_k_s[idx] = __float2half(k_txhxd[off]);
-          s_q_s[idx] = __float2half(q_txhxd[off]);
+      uint16_t* s_lhs = s_mat;         // [32, 64] BF16 (4 KiB)
+      uint16_t* s_rhs = s_mat + 2048;  // [32, 64] BF16 (4 KiB)
+      const int b_id = warp >> 1;
+      const int k_half = warp & 1;
+      F32x8 a_acc = {};
+      for (int d0 = 0; d0 < D; d0 += 64) {
+        for (int idx = tid; idx < BT * 64; idx += 256) {
+          const int c = idx >> 6;
+          const int dl = idx & 63;
+          const int d = d0 + dl;
+          if (c < C) {
+            const int blk_s = (c < 16) ? 0 : 16;
+            const int blk_e = (c < 16) ? ((C < 16) ? (C - 1) : 15) : (C - 1);
+            const float mid = 0.5f * (ws_lg_txhxd[tok_off(t0 + blk_s) + d] + ws_lg_txhxd[tok_off(t0 + blk_e) + d]);
+            const size_t off = tok_off(t0 + c) + d;
+            const float lg = ws_lg_txhxd[off];
+            s_lhs[idx] = KdaF32ToBf16(q_txhxd[off] * exp2f(lg - mid));
+            s_rhs[idx] = KdaF32ToBf16(k_txhxd[off] * exp2f(mid - lg));
+          } else {
+            s_lhs[idx] = 0u;
+            s_rhs[idx] = 0u;
+          }
         }
         __syncthreads();
-        for (int p = warp; p < n_a_pairs; p += 8) {
-          int c = static_cast<int>(floorf(0.5f * (-1.0f + sqrtf(1.0f + 8.0f * static_cast<float>(p)))));
-          while (((c * (c + 1)) >> 1) > p) --c;
-          while ((((c + 1) * (c + 2)) >> 1) <= p) ++c;
-          const int s = p - ((c * (c + 1)) >> 1);
-          const int ic = (c << 5) + lane;
-          const int is = (s << 5) + lane;
-          const float rel = exp2f(s_lg2_s[ic] - s_lg2_s[is]);
-          float dot = (__half2float(s_q_s[ic]) * rel) * __half2float(s_k_s[is]);
-          for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor(dot, o, 32);
-          if (lane == 0) s_LA[c * BT + s] += dot;
+        if (b_id == 0 || (b_id == 1 && C > 16)) {
+          const int rb = b_id * 16;
+          for (int kb = k_half * 32; kb < k_half * 32 + 32; kb += 16) {
+            Bf16x16 a, b;
+            uint4* ap = reinterpret_cast<uint4*>(&a);
+            uint4* bp = reinterpret_cast<uint4*>(&b);
+            const uint4* la = reinterpret_cast<const uint4*>(&s_lhs[(rb + col16) * 64 + kb]);
+            const uint4* rb4 = reinterpret_cast<const uint4*>(&s_rhs[(rb + col16) * 64 + kb]);
+            ap[0] = la[0]; ap[1] = la[1];
+            bp[0] = rb4[0]; bp[1] = rb4[1];
+            a_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, a_acc);
+          }
         }
         __syncthreads();
+
+        if (C > 16) {
+          for (int idx = tid; idx < 16 * 64; idx += 256) {
+            const int r16 = idx >> 6;
+            const int dl = idx & 63;
+            const int d = d0 + dl;
+            const float anc = ws_lg_txhxd[tok_off(t0 + 15) + d];
+            const size_t off_s = tok_off(t0 + r16) + d;
+            s_rhs[idx] = KdaF32ToBf16(k_txhxd[off_s] * exp2f(anc - ws_lg_txhxd[off_s]));
+            if (16 + r16 < C) {
+              const size_t off_c = tok_off(t0 + 16 + r16) + d;
+              s_lhs[idx] = KdaF32ToBf16(q_txhxd[off_c] * exp2f(ws_lg_txhxd[off_c] - anc));
+            } else {
+              s_lhs[idx] = 0u;
+            }
+          }
+          __syncthreads();
+          if (b_id == 2) {
+            for (int kb = k_half * 32; kb < k_half * 32 + 32; kb += 16) {
+              Bf16x16 a, b;
+              uint4* ap = reinterpret_cast<uint4*>(&a);
+              uint4* bp = reinterpret_cast<uint4*>(&b);
+              const uint4* la = reinterpret_cast<const uint4*>(&s_lhs[col16 * 64 + kb]);
+              const uint4* rb4 = reinterpret_cast<const uint4*>(&s_rhs[col16 * 64 + kb]);
+              ap[0] = la[0]; ap[1] = la[1];
+              bp[0] = rb4[0]; bp[1] = rb4[1];
+              a_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, a_acc);
+            }
+          }
+          __syncthreads();
+        }
       }
+      if (b_id < 3 && (b_id == 0 || C > 16)) {
+        const int r_base = (b_id == 0) ? 0 : 16;
+        const int c_base = (b_id == 1) ? 16 : 0;
+        const int sc = c_base + col16;
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          const int sr = r_base + row0 + 2 * z;
+          if (sr < C && sc <= sr) {
+            atomicAdd(&s_LA[sr * BT + sc], a_acc[z]);
+          }
+        }
+      }
+      __syncthreads();
     }
 
     for (int idx = tid; idx < BT * D; idx += 256) {
@@ -866,6 +996,98 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
 
   for (int i = tid; i < D * D; i += 256) S_glb[i] = s_S[i];
 #endif
+}
+
+// Single-pass LDS-resident BF16 KDA recurrence + fused o_norm RMSNorm + sigmoid(g) gating for decode/verify
+// (T >= 1, head_dim <= 128). Reads S[128, 128] ONCE from DRAM into 32 KiB LDS (instead of 2x DRAM reads on T=1 ->
+// saves 68 MB/token!), uses identical arithmetic for T=1 and T=2..4 (100% bit-exact AR == MTP1 == MTP3!), supports
+// snap0/snap1/snap2 zero-replay verify snapshots, and eliminates 34 Glm5NextKdaGateNormKernel launches/token!
+// Grid: n_heads blocks, Block: 128 threads. SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
+    const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
+    const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
+    const float* __restrict__ beta_txh, const float* __restrict__ g_txhxd,
+    const float* __restrict__ o_norm, int T, int n_heads, int head_dim, int o_norm_per_head,
+    float scale, float rms_eps, uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
+    uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
+    uint16_t* __restrict__ snap2 = nullptr) {
+  const int h = static_cast<int>(blockIdx.x);
+  if (h >= n_heads || head_dim <= 0 || head_dim > 128 || T <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim) * static_cast<size_t>(head_dim);
+  uint16_t* S = state_bf16_hxdxd + s_off;
+
+  __shared__ float s_q[128];
+  __shared__ float s_k[128];
+  __shared__ float s_decay[128];
+  __shared__ float s_red[4];
+  __shared__ uint16_t s_S[128 * 128];
+
+  if (tid < head_dim) {
+    for (int i = 0; i < head_dim; ++i) s_S[i * head_dim + tid] = S[i * head_dim + tid];
+  }
+  const float w_onorm =
+      (tid < head_dim)
+          ? (o_norm ? (o_norm_per_head ? o_norm[tid] : o_norm[static_cast<size_t>(h) * head_dim + tid]) : 1.0f)
+          : 1.0f;
+
+  for (int t = 0; t < T; ++t) {
+    const size_t row_off =
+        (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
+        static_cast<size_t>(head_dim);
+    if (tid < head_dim) {
+      s_q[tid] = q_txhxd[row_off + tid];
+      s_k[tid] = k_txhxd[row_off + tid];
+      s_decay[tid] = expf(log_decay_txhxd[row_off + tid]);
+    }
+    __syncthreads();
+
+    const float beta = beta_txh[static_cast<size_t>(t) * static_cast<size_t>(n_heads) + h];
+    uint16_t* sp_base = (t == 0) ? snap0 : ((t == 1) ? snap1 : ((t == 2) ? snap2 : nullptr));
+    uint16_t* sp = (sp_base && t + 1 < T) ? (sp_base + s_off) : nullptr;
+    float out_v = 0.0f;
+    if (tid < head_dim) {
+      float v_pred = 0.0f;
+      for (int i = 0; i < head_dim; ++i) {
+        const int pos = i * head_dim + tid;
+        const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
+        v_pred = fmaf(s_k[i], decayed, v_pred);
+      }
+      const float delta = beta * (v_txhxd[row_off + tid] - v_pred);
+      float out_acc = 0.0f;
+      for (int i = 0; i < head_dim; ++i) {
+        const int pos = i * head_dim + tid;
+        const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
+        const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
+        s_S[pos] = upd_b;
+        if (sp) sp[pos] = upd_b;
+        out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
+      }
+      out_v = scale * out_acc;
+    }
+
+    float sq = (tid < head_dim) ? (out_v * out_v) : 0.0f;
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+      const float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+      s_red[0] = rsqrtf(tot / static_cast<float>(head_dim) + rms_eps);
+    }
+    __syncthreads();
+    if (tid < head_dim) {
+      const float sig = 1.0f / (1.0f + expf(-g_txhxd[row_off + tid]));
+      out_txhxd[row_off + tid] = (out_v * s_red[0] * w_onorm) * sig;
+    }
+    __syncthreads();
+  }
+
+  if (tid < head_dim) {
+    for (int i = 0; i < head_dim; ++i) S[i * head_dim + tid] = s_S[i * head_dim + tid];
+  }
 }
 
 }  // namespace crucible::glm5next

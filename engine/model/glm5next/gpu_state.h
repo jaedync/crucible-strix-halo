@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -103,14 +104,21 @@ struct Glm5NextDeviceState {
   int last_mla_layer = -1;
   uint8_t* base = nullptr;
   size_t total_bytes = 0;
+  uint64_t state_uid = 0;
 
   std::vector<Glm5NextKdaSlotState> kda;
   std::vector<Glm5NextMlaSlotState> mla;
   std::vector<Glm5NextMlaSlotState> mtp_mla;
   float* last_hidden = nullptr;
 
+  static uint64_t NextStateUid() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+  }
+
   Glm5NextDeviceState() = default;
-  Glm5NextDeviceState(const Glm5NextConfig& c, int max_context) : cfg(c), max_ctx(max_context), pos(0) {
+  Glm5NextDeviceState(const Glm5NextConfig& c, int max_context)
+      : cfg(c), max_ctx(max_context), pos(0), state_uid(NextStateUid()) {
     const auto& g = cfg.geom;
     if (!g.IsValid() || max_ctx <= 0) {
       throw std::invalid_argument("glm5_next state: invalid config or max_context");
@@ -216,6 +224,7 @@ struct Glm5NextDeviceState {
         last_mla_layer(o.last_mla_layer),
         base(o.base),
         total_bytes(o.total_bytes),
+        state_uid(o.state_uid),
         kda(std::move(o.kda)),
         mla(std::move(o.mla)),
         mtp_mla(std::move(o.mtp_mla)),
@@ -261,6 +270,7 @@ struct Glm5NextKdaRollbackBuffer {
   size_t verify_snap_offset = 0;
   size_t verify_step_stride = 0;
   size_t verify_mla_rel_offset = 0;
+  int max_drafts_cap = kMaxDraftTokens;
   int kpool = 4;
   int n_saved_blocks = 2;  // 1 + ceil(kMaxDraftTokens / kpool): covers all blocks touched by T <= 4 for any kpool >= 1
   int idx_dim = 0;
@@ -276,10 +286,11 @@ struct Glm5NextKdaRollbackBuffer {
   std::vector<int> layer_to_mla_idx;
 
   Glm5NextKdaRollbackBuffer() = default;
-  explicit Glm5NextKdaRollbackBuffer(const Glm5NextConfig& cfg) {
+  explicit Glm5NextKdaRollbackBuffer(const Glm5NextConfig& cfg, int max_drafts = kMaxDraftTokens) {
     const auto& g = cfg.geom;
+    max_drafts_cap = std::clamp(max_drafts, 1, kMaxDraftTokens);
     kpool = std::max(1, g.index_kpool);
-    n_saved_blocks = 2 + (kMaxDraftTokens / kpool);
+    n_saved_blocks = 2 + (max_drafts_cap / kpool);
     idx_dim = g.index_head_dim;
     conv_bytes = CheckedMul3(static_cast<size_t>(std::max(0, g.kda_short_conv_kernel - 1)),
                              CheckedMulBytes(3u, static_cast<size_t>(g.KdaProjWidth())), sizeof(float));
@@ -311,7 +322,7 @@ struct Glm5NextKdaRollbackBuffer {
     verify_mla_rel_offset = kda_tot;
     verify_step_stride = CheckedAddBytes(kda_tot, trunk_mla_tot);
     total_bytes = CheckedAddBytes(verify_snap_offset,
-                                  CheckedMulBytes(static_cast<size_t>(kMaxDraftTokens), verify_step_stride));
+                                  CheckedMulBytes(static_cast<size_t>(max_drafts_cap), verify_step_stride));
     if (total_bytes > 0) HIP_OK(hipMalloc(&base, total_bytes));
   }
   ~Glm5NextKdaRollbackBuffer() {
@@ -321,7 +332,7 @@ struct Glm5NextKdaRollbackBuffer {
   Glm5NextKdaRollbackBuffer& operator=(const Glm5NextKdaRollbackBuffer&) = delete;
 
   float* VerifyKdaConvPtr(int step_idx, size_t layer_idx) const noexcept {
-    if (step_idx < 0 || step_idx >= kMaxDraftTokens || layer_idx >= layer_to_kda_idx.size()) return nullptr;
+    if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_kda_idx.size()) return nullptr;
     const int ki = layer_to_kda_idx[layer_idx];
     if (ki < 0 || conv_bytes == 0) return nullptr;
     const size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride +
@@ -330,7 +341,7 @@ struct Glm5NextKdaRollbackBuffer {
   }
 
   uint16_t* VerifyKdaStatePtr(int step_idx, size_t layer_idx) const noexcept {
-    if (step_idx < 0 || step_idx >= kMaxDraftTokens || layer_idx >= layer_to_kda_idx.size()) return nullptr;
+    if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_kda_idx.size()) return nullptr;
     const int ki = layer_to_kda_idx[layer_idx];
     if (ki < 0) return nullptr;
     const size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride +
@@ -338,9 +349,17 @@ struct Glm5NextKdaRollbackBuffer {
     return reinterpret_cast<uint16_t*>(base + off);
   }
 
+  uint8_t* VerifyMlaBasePtr(size_t layer_idx) const noexcept {
+    if (layer_idx >= layer_to_mla_idx.size()) return nullptr;
+    const int mi = layer_to_mla_idx[layer_idx];
+    if (mi < 0 || !base) return nullptr;
+    const size_t off = verify_snap_offset + verify_mla_rel_offset + static_cast<size_t>(mi) * per_mla_bytes;
+    return base + off;
+  }
+
   void CaptureVerifyMlaStep(int step_idx, size_t layer_idx, const Glm5NextMlaSlotState& m,
                             hipStream_t stream = nullptr) const {
-    if (step_idx < 0 || step_idx >= kMaxDraftTokens || layer_idx >= layer_to_mla_idx.size()) return;
+    if (step_idx < 0 || step_idx >= max_drafts_cap || layer_idx >= layer_to_mla_idx.size()) return;
     const int mi = layer_to_mla_idx[layer_idx];
     if (mi < 0) return;
     size_t off = verify_snap_offset + static_cast<size_t>(step_idx) * verify_step_stride + verify_mla_rel_offset +
@@ -548,16 +567,19 @@ struct Glm5NextDeviceWorkspace {
   int moe_chunk_tokens = 1;
   __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
   __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
-  __half* moe_xh_p = nullptr;         // [moe_chunk * top_k, H] reusable packed [I/16][cnt][16] staging for PACKED_X WMMA
-  float* moe_part_g = nullptr;        // [moe_chunk * top_k, moe_inter]
-  float* moe_part_u = nullptr;        // [moe_chunk * top_k, moe_inter]
+  __half* moe_xh_p = nullptr;         // [moe_chunk * top_k, max(H, moe_inter)] reusable packed staging
+  float* moe_part_g = nullptr;        // FP32 decode / aliased as __half* moe_part_g_h for FP16 grouped prefill
+  float* moe_part_u = nullptr;        // FP32 decode / aliased as __half* moe_part_u_h for FP16 grouped prefill
+  __half* moe_part_g_h = nullptr;     // [moe_chunk * top_k, moe_inter] FP16 grouped MoE gate output
+  __half* moe_part_u_h = nullptr;     // [moe_chunk * top_k, moe_inter] FP16 grouped MoE up output
   __half* moe_xh_d = nullptr;         // [moe_chunk * top_k, moe_inter]
-  float* moe_part_d = nullptr;        // [moe_chunk * top_k, H]
+  float* moe_part_d = nullptr;        // FP32 decode / aliased as __half* moe_part_d_h for FP16 grouped prefill
+  __half* moe_part_d_h = nullptr;     // [moe_chunk * top_k, H] FP16 grouped MoE down output
   int* moe_tok_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_exp_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_row_of_tk = nullptr;       // [moe_chunk * top_k]
   Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks] (4 slices of kGlm5NextMaxMoeTasksPerBucket)
-  int* moe_task_counts = nullptr;            // [4]: n_gu_half, n_gu_int, n_dn_half, n_dn_int
+  int* moe_task_counts = nullptr;            // [4 + 2 * 512]: 4 bucket counts + per-expert starts/counts
   Glm5NextMoeDedupBucket* moe_dedup_buckets = nullptr;  // [kGlm5NextMoeDedupMaxBuckets]
   int* moe_dedup_count = nullptr;                       // [1]
   float* moe_shared_out = nullptr;    // [max_r, H]
@@ -566,6 +588,54 @@ struct Glm5NextDeviceWorkspace {
   float* logits = nullptr;            // [max_logit_rows, vocab]
 
   Glm5NextExl3Scratch exl3;
+
+  struct DecodeGraphEntry {
+    uint64_t state_uid = 0;
+    const void* dw_ptr = nullptr;
+    const void* snap_ptr = nullptr;
+    int T = 0;
+    bool last_row_only = false;
+    hipGraphExec_t exec = nullptr;
+  };
+  static constexpr int kMaxDecodeGraphs = 6;
+  DecodeGraphEntry decode_graphs[kMaxDecodeGraphs]{};
+  int decode_graph_next = 0;
+  hipStream_t graph_stream = nullptr;
+
+  hipStream_t EnsureGraphStream() {
+    if (!graph_stream) HIP_OK(hipStreamCreate(&graph_stream));
+    return graph_stream;
+  }
+
+  void ClearDecodeGraphs() noexcept {
+    for (int i = 0; i < kMaxDecodeGraphs; ++i) {
+      if (decode_graphs[i].exec) {
+        (void)hipGraphExecDestroy(decode_graphs[i].exec);
+        decode_graphs[i] = DecodeGraphEntry{};
+      }
+    }
+    decode_graph_next = 0;
+  }
+
+  hipGraphExec_t FindDecodeGraph(uint64_t uid, const void* dw_p, const void* snap_p, int T,
+                                 bool last_row_only) const noexcept {
+    for (int i = 0; i < kMaxDecodeGraphs; ++i) {
+      const auto& e = decode_graphs[i];
+      if (e.exec && e.state_uid == uid && e.dw_ptr == dw_p && e.snap_ptr == snap_p && e.T == T &&
+          e.last_row_only == last_row_only) {
+        return e.exec;
+      }
+    }
+    return nullptr;
+  }
+
+  void StoreDecodeGraph(uint64_t uid, const void* dw_p, const void* snap_p, int T, bool last_row_only,
+                        hipGraphExec_t exec) noexcept {
+    const int idx = decode_graph_next;
+    decode_graph_next = (decode_graph_next + 1) % kMaxDecodeGraphs;
+    if (decode_graphs[idx].exec) (void)hipGraphExecDestroy(decode_graphs[idx].exec);
+    decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, T, last_row_only, exec};
+  }
 
   Glm5NextDeviceWorkspace() = default;
   Glm5NextDeviceWorkspace(const Glm5NextConfig& c, int max_rows, int max_ctx, int max_kda_rank = 256,
@@ -668,11 +738,12 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mmid = bump(R * max_inter * sizeof(float));
     const size_t o_mxhg = bump(moe_tk * H * sizeof(__half));
     const size_t o_mxhu = bump(moe_tk * H * sizeof(__half));
-    const size_t o_mxhp = bump(moe_tk * H * sizeof(__half));
-    const size_t o_mpartg = bump(moe_tk * moe_i * sizeof(float));
-    const size_t o_mpartu = bump(moe_tk * moe_i * sizeof(float));
+    const size_t o_mxhp = bump(moe_tk * std::max(H, moe_i) * sizeof(__half));
+    const size_t decode_tk = static_cast<size_t>(std::min(max_r, 16)) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
+    const size_t o_mpartg = bump(std::max(moe_tk * moe_i * sizeof(__half), decode_tk * 2u * moe_i * sizeof(float)));
+    const size_t o_mpartu = bump(std::max(moe_tk * moe_i * sizeof(__half), decode_tk * 2u * moe_i * sizeof(float)));
     const size_t o_mxhd = bump(moe_tk * moe_i * sizeof(__half));
-    const size_t o_mpartd = bump(moe_tk * H * sizeof(float));
+    const size_t o_mpartd = bump(std::max(moe_tk * H * sizeof(__half), decode_tk * 2u * H * sizeof(float)));
     const size_t o_mtor = bump(moe_tk * sizeof(int));
     const size_t o_meor = bump(moe_tk * sizeof(int));
     const size_t o_mrot = bump(moe_tk * sizeof(int));
@@ -759,8 +830,11 @@ struct Glm5NextDeviceWorkspace {
     moe_xh_p = reinterpret_cast<__half*>(base + o_mxhp);
     moe_part_g = reinterpret_cast<float*>(base + o_mpartg);
     moe_part_u = reinterpret_cast<float*>(base + o_mpartu);
+    moe_part_g_h = reinterpret_cast<__half*>(base + o_mpartg);
+    moe_part_u_h = reinterpret_cast<__half*>(base + o_mpartu);
     moe_xh_d = reinterpret_cast<__half*>(base + o_mxhd);
     moe_part_d = reinterpret_cast<float*>(base + o_mpartd);
+    moe_part_d_h = reinterpret_cast<__half*>(base + o_mpartd);
     moe_tok_of_row = reinterpret_cast<int*>(base + o_mtor);
     moe_exp_of_row = reinterpret_cast<int*>(base + o_meor);
     moe_row_of_tk = reinterpret_cast<int*>(base + o_mrot);
@@ -787,6 +861,11 @@ struct Glm5NextDeviceWorkspace {
   Glm5NextDeviceWorkspace& operator=(const Glm5NextDeviceWorkspace&) = delete;
 
   void Release() noexcept {
+    ClearDecodeGraphs();
+    if (graph_stream) {
+      (void)hipStreamDestroy(graph_stream);
+      graph_stream = nullptr;
+    }
     if (base) {
       (void)hipFree(base);
       base = nullptr;

@@ -1035,6 +1035,93 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
       CheckParity("MLA Fast 8-warp Decode B=4 sparse vs CPU", MaxAbsDiff(cpu_sparse, gpu_fs), 1.0e-5f);
       CheckParity("MLA Fast 8-warp Decode B=4 == B=1 bit-exact", MaxAbsDiff(gpu_b1, gpu_fd), 0.0f);
     }
+
+    // 5. Phase 6B: 64-head Shared-KV FlashMLA (Causal + Sparse) with BF16 q_abs + Single-Pass F16 mHC Prefill!
+    {
+      const int nh64 = 64, T64 = 18, Dq64 = 32, Dv64 = 64, R64 = 512, topk64 = 12;
+      const auto Q64 = RandVec(rng, size_t(T64 * nh64 * Dq64), -0.35f, 0.35f);
+      const auto Ckv64 = RandVec(rng, size_t(T64 * R64), -0.35f, 0.35f);
+      const auto Wuk64_f = RandVec(rng, size_t(nh64 * Dq64 * R64), -0.15f, 0.15f);
+      const auto Wuv64_f = RandVec(rng, size_t(nh64 * Dv64 * R64), -0.15f, 0.15f);
+      std::vector<__half> Wuk64_h(Wuk64_f.size()), Wuv64_h(Wuv64_f.size());
+      std::vector<float> Wuk64_q(Wuk64_f.size()), Wuv64_q(Wuv64_f.size());
+      for (size_t i = 0; i < Wuk64_f.size(); ++i) {
+        Wuk64_h[i] = __float2half(Wuk64_f[i]);
+        Wuk64_q[i] = __half2float(Wuk64_h[i]);
+      }
+      for (size_t i = 0; i < Wuv64_f.size(); ++i) {
+        Wuv64_h[i] = __float2half(Wuv64_f[i]);
+        Wuv64_q[i] = __half2float(Wuv64_h[i]);
+      }
+      std::vector<uint8_t> kv64_fp8(static_cast<size_t>(T64 * R64));
+      std::vector<float> kv64_sc(static_cast<size_t>(T64));
+      std::vector<float> kv64_deq(static_cast<size_t>(T64 * R64));
+      for (int t = 0; t < T64; ++t) {
+        QuantizeLatentKvFp8(Ckv64.data() + size_t(t) * R64, R64, kv64_fp8.data() + size_t(t) * R64,
+                            &kv64_sc[static_cast<size_t>(t)]);
+        DequantizeLatentKvFp8(kv64_fp8.data() + size_t(t) * R64, kv64_sc[static_cast<size_t>(t)], R64,
+                              kv64_deq.data() + size_t(t) * R64);
+      }
+      std::vector<float> cpu_c64(size_t(T64 * nh64 * Dv64), 0.0f);
+      for (int t = 0; t < T64; ++t) {
+        std::vector<int> sel(static_cast<size_t>(t + 1));
+        for (int i = 0; i <= t; ++i) sel[static_cast<size_t>(i)] = i;
+        MlaAbsorbedDecode(Q64.data() + size_t(t) * nh64 * Dq64, kv64_deq.data(), Wuk64_q.data(), Wuv64_q.data(), nh64,
+                          Dq64, Dv64, R64, sel, cpu_c64.data() + size_t(t) * nh64 * Dv64);
+      }
+      const int qb64 = 3, b0_64 = T64 - qb64;
+      std::vector<int> h_sel64(size_t(qb64 * topk64), 0), h_nsel64(static_cast<size_t>(qb64), topk64);
+      std::vector<float> cpu_s64(size_t(qb64 * nh64 * Dv64), 0.0f);
+      for (int q = 0; q < qb64; ++q) {
+        std::vector<int> sel;
+        for (int i = 0; i < topk64; ++i) {
+          int idx = (b0_64 + q - topk64 + 1) + i;
+          h_sel64[size_t(q) * topk64 + i] = idx;
+          sel.push_back(idx);
+        }
+        MlaAbsorbedDecode(Q64.data() + size_t(b0_64 + q) * nh64 * Dq64, kv64_deq.data(), Wuk64_q.data(), Wuv64_q.data(),
+                          nh64, Dq64, Dv64, R64, sel, cpu_s64.data() + size_t(q) * nh64 * Dv64);
+      }
+
+      DevBuf<float> dq64(Q64), dksc64(kv64_sc), dolat64(size_t(T64 * nh64 * R64)), dout64(size_t(T64 * nh64 * Dv64));
+      DevBuf<float> dsolat64(size_t(qb64 * nh64 * R64)), dsout64(size_t(qb64 * nh64 * Dv64));
+      DevBuf<__half> dwuk64(Wuk64_h), dwuv64(Wuv64_h);
+      DevBuf<uint8_t> dkv64(kv64_fp8);
+      DevBuf<uint16_t> dqabs64(size_t(T64 * nh64 * R64));
+      DevBuf<int> dsel64(h_sel64), dnsel64(h_nsel64);
+
+      hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, dim3(R64 / 64, (T64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+                         dq64.ptr, dwuk64.ptr, T64, nh64, Dq64, R64, dqabs64.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaKernel, dim3(T64), dim3(512), 0, nullptr, dqabs64.ptr, dkv64.ptr,
+                         dksc64.ptr, nullptr, nullptr, 0, T64, 0, Dq64, dolat64.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (T64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+                         dolat64.ptr, dwuv64.ptr, T64, nh64, Dv64, R64, dout64.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaKernel, dim3(qb64), dim3(512), 0, nullptr,
+                         dqabs64.ptr + size_t(b0_64) * nh64 * R64, dkv64.ptr, dksc64.ptr, dsel64.ptr, dnsel64.ptr,
+                         b0_64, qb64, topk64, Dq64, dsolat64.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (qb64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+                         dsolat64.ptr, dwuv64.ptr, qb64, nh64, Dv64, R64, dsout64.ptr);
+      HIP_CHECK(hipDeviceSynchronize());
+      CheckParity("FlashMLA 64-Head Shared-KV Causal (T=18, R=512)", MaxAbsDiff(cpu_c64, dout64.ToHost()), 2.0e-2f);
+      CheckParity("FlashMLA 64-Head Shared-KV Sparse (qb=3, R=512)", MaxAbsDiff(cpu_s64, dsout64.ToHost()), 2.0e-2f);
+
+      // Single-pass F16 mHC prefill vs multi-pass F16 mHC prefill parity.
+      const int Tm = 20, Mm = 4, Dm = 128, out_m = 2 * Mm + Mm * Mm;
+      const auto sm = RandVec(rng, size_t(Tm * Mm * Dm), -0.5f, 0.5f);
+      const auto wm = RandVec(rng, size_t(out_m * Mm * Dm), -0.2f, 0.2f);
+      std::vector<__half> wm_h(wm.size());
+      for (size_t i = 0; i < wm.size(); ++i) wm_h[i] = __float2half(wm[i]);
+      DevBuf<float> d_sm(sm), d_p1(static_cast<size_t>(Tm * out_m)), d_r1(static_cast<size_t>(Tm)),
+          d_p2(static_cast<size_t>(Tm * out_m)), d_r2(static_cast<size_t>(Tm));
+      DevBuf<__half> d_wm(wm_h);
+      hipLaunchKernelGGL(Glm5NextMhcProjectDotF16PrefillKernel, dim3(out_m + 1, (Tm + 15) / 16), dim3(256), 0, nullptr,
+                         d_sm.ptr, d_wm.ptr, Tm, Mm, Dm, 1e-6f, d_p1.ptr, d_r1.ptr);
+      hipLaunchKernelGGL(Glm5NextMhcDynamicCoeffsF16SinglePassKernel, dim3((Tm + 7) / 8), dim3(256), 0, nullptr, d_sm.ptr,
+                         d_wm.ptr, Tm, Mm, Dm, 1e-6f, d_p2.ptr, d_r2.ptr);
+      HIP_CHECK(hipDeviceSynchronize());
+      CheckParity("mHC F16 Single-Pass Prefill dot vs Ref", MaxAbsDiff(d_p1.ToHost(), d_p2.ToHost()), 1.0e-5f);
+      CheckParity("mHC F16 Single-Pass Prefill inv_rms vs Ref", MaxAbsDiff(d_r1.ToHost(), d_r2.ToHost()), 1.0e-6f);
+    }
   }
 }
 
