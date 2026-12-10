@@ -84,6 +84,10 @@ ALLOWED = {
     'engine/layers/prefill_moe.h': {'wht': 5, 'scale': 10},
     'engine/layers/qsa_long.h': {'wht': 1, 'scale': 1},
     'engine/model/flashnext/model.h': {'scale': 2, 'type': 1},
+    # Pillar-3 standalone plugin (libcrucible_glm5next.so, zero link/header coupling to engine/exl3/):
+    # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels and pack reader.
+    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 3, 'scale': 5},
+    'engine/model/glm5next/pack_reader.h': {'scale': 2},
     'engine/runtime/draft_dense.h': {'wht': 1, 'scale': 1},
     'bench/kernels/exl3_moe_mid_probe.h': {'wht': 3, 'scale': 3},
     # New (moe-d1, bench only): MoeFusedOwnKernel copies MoeFusedKernel's down prep (the mid) so its probe

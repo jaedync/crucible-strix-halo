@@ -21,8 +21,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 import layout  # noqa: E402
 SCANNED = ("engine", "kernels")
 SUFFIXES = {".h", ".hpp", ".hip", ".cu", ".inc", ".cc", ".cpp"}
-# The model config (tools/layout_map.tsv). Only this file may hold the values.
+# Per-family model geometry headers (tools/layout_map.tsv). Only these files may hold named geometry literals.
 CONFIG = "engine/model/flashnext/geometry.h"
+CONFIGS = (CONFIG, "engine/model/glm5next/geometry.h")
 # One pass over string literals, character literals and comments, so "//" inside a string is not a comment.
 LEXEMES = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
 # An integer suffix (2560u, 2560ull) still counts.
@@ -69,7 +70,7 @@ def scan(root=ROOT, tops=SCANNED):
     """Return {path: {token: count}} for every scanned file with at least one site."""
     found = {}
     for rel, path in source_files(root, tops):
-        if rel == CONFIG:
+        if rel in CONFIGS:
             continue
         code, bare = blank_lexemes(path.read_text())
         counts = collections.Counter(m.group(1) for m in LITERAL.finditer(bare))
@@ -199,10 +200,15 @@ class ModelGeometryRatchet(unittest.TestCase):
     def test_scan_skips_only_the_config_file(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, CONFIG).parent.mkdir(parents=True, exist_ok=True)
-            Path(tmp, CONFIG).write_text("constexpr int kHidden = 2560;\n")
+            for cfg in CONFIGS:
+                Path(tmp, cfg).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, cfg).write_text("constexpr int kHidden = 2560;\n")
             Path(tmp, "engine/model/flashnext/weight_validation.h").write_text("int x = 2560;\n")
-            self.assertEqual(scan(Path(tmp)), {"engine/model/flashnext/weight_validation.h": {"2560": 1}})
+            Path(tmp, "engine/model/glm5next/config.h").write_text("int y = 10240;\n")
+            self.assertEqual(scan(Path(tmp)), {
+                "engine/model/flashnext/weight_validation.h": {"2560": 1},
+                "engine/model/glm5next/config.h": {"10240": 1},
+            })
 
 
 if __name__ == "__main__":
