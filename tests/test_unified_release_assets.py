@@ -33,6 +33,7 @@ def add_unified_to_install_release(
     server_payload=b"#!/bin/sh\necho crucible-server\n",
     fn_plugin_payload=b"ELF-fake-flashnext-plugin",
     q4_plugin_payload=b"ELF-fake-qwen4-plugin",
+    g5_plugin_payload=b"ELF-fake-glm5next-plugin",
     manifest_overrides=None,
 ):
     overrides = manifest_overrides or {}
@@ -48,6 +49,11 @@ def add_unified_to_install_release(
             f"libcrucible_qwen4-{tag}-gfx1151-rocm7.2-linux-x86_64.so.gz",
             "qwen4_plugin_sha256",
             q4_plugin_payload,
+        ),
+        "g5_plugin": (
+            f"libcrucible_glm5next-{tag}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            "glm5next_plugin_sha256",
+            g5_plugin_payload,
         ),
     }
     needs_path = env.release / f"{ish.STEM}.needs"
@@ -73,6 +79,7 @@ def add_unified_to_update_release(
     server_payload=b"#!/bin/sh\necho crucible-server-new\n",
     fn_plugin_payload=b"ELF-fake-flashnext-new",
     q4_plugin_payload=b"ELF-fake-qwen4-new",
+    g5_plugin_payload=b"ELF-fake-glm5next-new",
     manifest_overrides=None,
 ):
     overrides = manifest_overrides or {}
@@ -87,6 +94,11 @@ def add_unified_to_update_release(
             f"libcrucible_qwen4-{NEW}-gfx1151-rocm7.2-linux-x86_64.so.gz",
             "qwen4_plugin_sha256",
             q4_plugin_payload,
+        ),
+        "g5_plugin": (
+            f"libcrucible_glm5next-{NEW}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            "glm5next_plugin_sha256",
+            g5_plugin_payload,
         ),
     }
     needs_path = world.asset("needs", NEW)
@@ -116,7 +128,8 @@ class InstallShUnifiedAssetsTest(unittest.TestCase):
         srv = self.w.dir / "build/crucible"
         fn = self.w.dir / "build/lib/libcrucible_flashnext.so"
         q4 = self.w.dir / "build/lib/libcrucible_qwen4.so"
-        for path, key in ((srv, "server"), (fn, "fn_plugin"), (q4, "q4_plugin")):
+        g5 = self.w.dir / "build/lib/libcrucible_glm5next.so"
+        for path, key in ((srv, "server"), (fn, "fn_plugin"), (q4, "q4_plugin"), (g5, "g5_plugin")):
             self.assertTrue(path.is_file() and not path.is_symlink(), f"missing {path}\n{out}")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
             self.assertEqual(ish.sha256(path), assets[key][1])
@@ -128,8 +141,15 @@ class InstallShUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(info["flashnext_plugin_sha256"], assets["fn_plugin"][1])
         self.assertEqual(info["qwen4_plugin_asset"], assets["q4_plugin"][0])
         self.assertEqual(info["qwen4_plugin_sha256"], assets["q4_plugin"][1])
+        self.assertEqual(info["glm5next_plugin_asset"], assets["g5_plugin"][0])
+        self.assertEqual(info["glm5next_plugin_sha256"], assets["g5_plugin"][1])
 
-        # engine_release verifies server_sha256 and rejects tampering.
+        # engine_release verifies server_sha256 and plugin sha256s and rejects tampering.
+        self.assertIsNotNone(release.engine_release(self.w.dir))
+        g5_orig = g5.read_bytes()
+        g5.write_bytes(b"tampered-g5")
+        self.assertIsNone(release.engine_release(self.w.dir))
+        g5.write_bytes(g5_orig)
         self.assertIsNotNone(release.engine_release(self.w.dir))
         srv.write_bytes(b"tampered")
         self.assertIsNone(release.engine_release(self.w.dir))
@@ -140,10 +160,12 @@ class InstallShUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         (self.w.dir / "build/crucible").unlink()
         (self.w.dir / "build/lib/libcrucible_qwen4.so").unlink()
+        (self.w.dir / "build/lib/libcrucible_glm5next.so").unlink()
         r2 = self.w.install("--yes")
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertEqual(ish.sha256(self.w.dir / "build/crucible"), assets["server"][1])
         self.assertEqual(ish.sha256(self.w.dir / "build/lib/libcrucible_qwen4.so"), assets["q4_plugin"][1])
+        self.assertEqual(ish.sha256(self.w.dir / "build/lib/libcrucible_glm5next.so"), assets["g5_plugin"][1])
 
     def test_refuses_corrupt_server_gz_and_installs_nothing(self):
         assets = add_unified_to_install_release(self.w)
@@ -154,6 +176,12 @@ class InstallShUnifiedAssetsTest(unittest.TestCase):
 
     def test_refuses_mismatched_plugin_manifest_sha_and_installs_nothing(self):
         add_unified_to_install_release(self.w, manifest_overrides={"qwen4_plugin_sha256": "0" * 64})
+        r = self.w.install("--yes")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(self.w.dir.exists())
+
+    def test_refuses_mismatched_glm5next_plugin_manifest_sha_and_installs_nothing(self):
+        add_unified_to_install_release(self.w, manifest_overrides={"glm5next_plugin_sha256": "0" * 64})
         r = self.w.install("--yes")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertFalse(self.w.dir.exists())
@@ -209,7 +237,8 @@ class UpdateUnifiedAssetsTest(unittest.TestCase):
         srv = w.dir / "build/crucible"
         fn = w.dir / "build/lib/libcrucible_flashnext.so"
         q4 = w.dir / "build/lib/libcrucible_qwen4.so"
-        for path, key in ((srv, "server"), (fn, "fn_plugin"), (q4, "q4_plugin")):
+        g5 = w.dir / "build/lib/libcrucible_glm5next.so"
+        for path, key in ((srv, "server"), (fn, "fn_plugin"), (q4, "q4_plugin"), (g5, "g5_plugin")):
             self.assertTrue(path.is_file() and not path.is_symlink(), f"missing {path}\n{self.out}")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
             self.assertEqual(sha256_file(path), assets[key][1])
@@ -221,6 +250,8 @@ class UpdateUnifiedAssetsTest(unittest.TestCase):
         self.assertEqual(info["flashnext_plugin_sha256"], assets["fn_plugin"][1])
         self.assertEqual(info["qwen4_plugin_asset"], assets["q4_plugin"][0])
         self.assertEqual(info["qwen4_plugin_sha256"], assets["q4_plugin"][1])
+        self.assertEqual(info["glm5next_plugin_asset"], assets["g5_plugin"][0])
+        self.assertEqual(info["glm5next_plugin_sha256"], assets["g5_plugin"][1])
 
     def test_update_refuses_bad_server_manifest_sha_before_any_change(self):
         w = World(self)
@@ -276,8 +307,10 @@ class ReleaseEngineUnifiedTest(tre.Fixture):
         helper.cc(server_bin, "int main(void){return 0;}", "-lm")
         fn_so = self.t / "libcrucible_flashnext.so"
         q4_so = self.t / "libcrucible_qwen4.so"
+        g5_so = self.t / "libcrucible_glm5next.so"
         helper.cc(fn_so, "int crucible_plugin_v1(void){return 1;}", "-shared", "-fPIC")
         helper.cc(q4_so, "int crucible_plugin_v1(void){return 2;}", "-shared", "-fPIC")
+        helper.cc(g5_so, "int crucible_plugin_v1(void){return 3;}", "-shared", "-fPIC")
 
         out = self.t / "dist"
         r = self.tool(
@@ -288,6 +321,7 @@ class ReleaseEngineUnifiedTest(tre.Fixture):
                 "--server-binary", str(server_bin),
                 "--flashnext-plugin", str(fn_so),
                 "--qwen4-plugin", str(q4_so),
+                "--glm5next-plugin", str(g5_so),
             )
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -295,7 +329,8 @@ class ReleaseEngineUnifiedTest(tre.Fixture):
         srv_gz = out / f"crucible-{tre.TAG}-linux-x86_64.gz"
         fn_gz = out / f"libcrucible_flashnext-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
         q4_gz = out / f"libcrucible_qwen4-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
-        for gz, raw in ((srv_gz, server_bin), (fn_gz, fn_so), (q4_gz, q4_so)):
+        g5_gz = out / f"libcrucible_glm5next-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
+        for gz, raw in ((srv_gz, server_bin), (fn_gz, fn_so), (q4_gz, q4_so), (g5_gz, g5_so)):
             self.assertTrue(gz.is_file(), f"missing {gz}")
             with gzip.open(gz, "rb") as f:
                 self.assertEqual(f.read(), raw.read_bytes())
@@ -304,9 +339,10 @@ class ReleaseEngineUnifiedTest(tre.Fixture):
         self.assertIn(f"server_binary_sha256 {tre.sha256_file(server_bin)}\n", needs_text)
         self.assertIn(f"flashnext_plugin_sha256 {tre.sha256_file(fn_so)}\n", needs_text)
         self.assertIn(f"qwen4_plugin_sha256 {tre.sha256_file(q4_so)}\n", needs_text)
+        self.assertIn(f"glm5next_plugin_sha256 {tre.sha256_file(g5_so)}\n", needs_text)
 
         sums_text = (out / "SHA256SUMS").read_text()
-        for gz in (srv_gz, fn_gz, q4_gz):
+        for gz in (srv_gz, fn_gz, q4_gz, g5_gz):
             self.assertIn(f"{tre.sha256_file(gz)}  {gz.name}\n", sums_text)
 
 
@@ -344,14 +380,17 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             stem = "crucible-engine-v0.43.0-gfx1151-rocm7.2-linux-x86_64"
             srv = dist / "crucible-v0.43.0-linux-x86_64.gz"
             srv_raw_sha = _write_gz(srv, b"server-bytes")
+            g5 = dist / "libcrucible_glm5next-v0.43.0-gfx1151-rocm7.2-linux-x86_64.so.gz"
+            g5_raw_sha = _write_gz(g5, b"glm5next-plugin-bytes")
             needs = dist / f"{stem}.needs"
             needs.write_text(
                 f"format 1\ntag v0.43.0\ncommit {commit}\narch gfx1151\nrocm 7.2\n"
                 f"server_binary_sha256 {srv_raw_sha}\n"
+                f"glm5next_plugin_sha256 {g5_raw_sha}\n"
             )
             sums = "\n".join(
                 f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
-                for p in sorted((needs, srv), key=lambda x: x.name)
+                for p in sorted((needs, srv, g5), key=lambda x: x.name)
             ) + "\n"
             (dist / "SHA256SUMS").write_text(sums)
             self.assertEqual(version_gate.check_manifest("v0.43.0", repo, dist), [])
@@ -362,7 +401,7 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             (dist / "SHA256SUMS").write_text(
                 "\n".join(
                     f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
-                    for p in sorted((needs, srv), key=lambda x: x.name)
+                    for p in sorted((needs, srv, g5), key=lambda x: x.name)
                 ) + "\n"
             )
             corrupt_gz = version_gate.check_manifest("v0.43.0", repo, dist)
@@ -372,7 +411,7 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             (dist / "SHA256SUMS").write_text(
                 "\n".join(
                     f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
-                    for p in sorted((needs, srv), key=lambda x: x.name)
+                    for p in sorted((needs, srv, g5), key=lambda x: x.name)
                 ) + "\n"
             )
             wrong_unpacked = version_gate.check_manifest("v0.43.0", repo, dist)
@@ -387,7 +426,7 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             self.assertTrue(any(srv.name in p for p in version_gate.check_manifest("v0.43.0", repo, dist)))
             self.assertTrue(any(srv.name in p for p in version_gate.check_manifest("v0.43.0", repo, needs)))
 
-            # H1 regression 1C: SHA256SUMS listing server .gz when .needs omits server_binary_sha256 must fail.
+            # H1 regression 1C: SHA256SUMS listing server or plugin .gz when .needs omits sha256 must fail.
             _write_gz(srv, b"server-bytes")
             needs_no_srv = dist / f"{stem}.needs"
             saved_needs = needs_no_srv.read_text()
@@ -395,11 +434,12 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
             (dist / "SHA256SUMS").write_text(
                 "\n".join(
                     f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
-                    for p in sorted((needs_no_srv, srv), key=lambda x: x.name)
+                    for p in sorted((needs_no_srv, srv, g5), key=lambda x: x.name)
                 ) + "\n"
             )
             rev_omit = version_gate.check_manifest("v0.43.0", repo, dist)
             self.assertTrue(any("server_binary_sha256" in p for p in rev_omit), rev_omit)
+            self.assertTrue(any("glm5next_plugin_sha256" in p for p in rev_omit), rev_omit)
             needs_no_srv.write_text(saved_needs)
             (dist / "SHA256SUMS").write_text(sums)
 

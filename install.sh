@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.43.2"
-PIN_SUMS_SHA256="36543c9dedbb5fd4485512aeaa0bed6c110ef2856805588a6b25229442b63606"
+PIN_TAG="v0.44.0"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -737,6 +737,7 @@ init_settings() {
   SERVER_GZ="crucible-${TAG}-linux-x86_64.gz"
   FN_PLUGIN_GZ="libcrucible_flashnext-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
   Q4_PLUGIN_GZ="libcrucible_qwen4-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
+  G5_PLUGIN_GZ="libcrucible_glm5next-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
   ROCM_DIR=${ROCM_PATH:-/opt/rocm}
   PROC_DIR=${CRUCIBLE_PROC:-/proc}
   SYS_DIR=${CRUCIBLE_SYS:-/sys}
@@ -821,7 +822,7 @@ file_sha256() {
 # 0 when DIR holds the release engine of TAG as installed by this script
 engine_record_ok() {
   local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible" q4="$DIR/build/engine/crucible-qwen4"
-  local srv="$DIR/build/crucible" fn_so="$DIR/build/lib/libcrucible_flashnext.so" q4_so="$DIR/build/lib/libcrucible_qwen4.so"
+  local srv="$DIR/build/crucible" fn_so="$DIR/build/lib/libcrucible_flashnext.so" q4_so="$DIR/build/lib/libcrucible_qwen4.so" g5_so="$DIR/build/lib/libcrucible_glm5next.so"
   local sha
   [ -f "$rec" ] && [ ! -L "$rec" ] && [ -f "$eng" ] && [ ! -L "$eng" ] || return 1
   [ "$(json_get "$rec" tag)" = "$TAG" ] || return 1
@@ -841,6 +842,10 @@ engine_record_ok() {
   sha=$(json_get "$rec" qwen4_plugin_sha256)
   if [ -n "$sha" ]; then
     [ -f "$q4_so" ] && [ ! -L "$q4_so" ] && [ "$sha" = "$(file_sha256 "$q4_so")" ] || return 1
+  fi
+  sha=$(json_get "$rec" glm5next_plugin_sha256)
+  if [ -n "$sha" ]; then
+    [ -f "$g5_so" ] && [ ! -L "$g5_so" ] && [ "$sha" = "$(file_sha256 "$g5_so")" ] || return 1
   fi
 }
 
@@ -894,6 +899,7 @@ check_manifest() {
   MAN_SERVER_SHA=$(man_get server_binary_sha256)
   MAN_FN_PLUGIN_SHA=$(man_get flashnext_plugin_sha256)
   MAN_Q4_PLUGIN_SHA=$(man_get qwen4_plugin_sha256)
+  MAN_G5_PLUGIN_SHA=$(man_get glm5next_plugin_sha256)
   GLIBC_MIN=$(man_get glibc_min)
   GLIBCXX_MIN=$(man_get glibcxx_min)
   [[ $MAN_COMMIT =~ ^[0-9a-f]{40}$ ]] || die 4 "The manifest has a bad commit. Nothing was installed."
@@ -909,6 +915,9 @@ check_manifest() {
   fi
   if [ -n "$MAN_Q4_PLUGIN_SHA" ]; then
     [[ $MAN_Q4_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad qwen4 plugin hash. Nothing was installed."
+  fi
+  if [ -n "$MAN_G5_PLUGIN_SHA" ]; then
+    [[ $MAN_G5_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad glm5next plugin hash. Nothing was installed."
   fi
   [[ $GLIBC_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad glibc version. Nothing was installed."
   [[ $GLIBCXX_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad libstdc++ version. Nothing was installed."
@@ -962,6 +971,16 @@ unpack_engine() {
       die 4 "The unpacked qwen4 plugin does not match the sha256 in the manifest. Nothing was installed."
     fi
     chmod 700 "$WORK/libcrucible_qwen4.so"
+  fi
+  G5_PLUGIN_SHA=""
+  if [ "${HAS_G5_PLUGIN:-0}" = 1 ]; then
+    [ -n "$MAN_G5_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $G5_PLUGIN_GZ but glm5next_plugin_sha256 is missing from the manifest. Nothing was installed."
+    gzip -dc "$WORK/$G5_PLUGIN_GZ" >"$WORK/libcrucible_glm5next.so" 2>>"${LOG:-/dev/null}" || die 4 "The glm5next plugin could not be unpacked. Nothing was installed."
+    G5_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_glm5next.so")
+    if [ "$G5_PLUGIN_SHA" != "$MAN_G5_PLUGIN_SHA" ]; then
+      die 4 "The unpacked glm5next plugin does not match the sha256 in the manifest. Nothing was installed."
+    fi
+    chmod 700 "$WORK/libcrucible_glm5next.so"
   fi
 }
 
@@ -1130,16 +1149,19 @@ get_engine() {
   HAS_SERVER=0
   HAS_FN_PLUGIN=0
   HAS_Q4_PLUGIN=0
+  HAS_G5_PLUGIN=0
   if sums_has "$QWEN4_GZ"; then HAS_QWEN4=1; fi
   if sums_has "$SERVER_GZ"; then HAS_SERVER=1; fi
   if sums_has "$FN_PLUGIN_GZ"; then HAS_FN_PLUGIN=1; fi
   if sums_has "$Q4_PLUGIN_GZ"; then HAS_Q4_PLUGIN=1; fi
+  if sums_has "$G5_PLUGIN_GZ"; then HAS_G5_PLUGIN=1; fi
   step 3 "Download the engine ($ASSET_GZ)"
   fetch "$ASSET_GZ"
   if [ "$HAS_QWEN4" = 1 ]; then fetch "$QWEN4_GZ"; fi
   if [ "$HAS_SERVER" = 1 ]; then fetch "$SERVER_GZ"; fi
   if [ "$HAS_FN_PLUGIN" = 1 ]; then fetch "$FN_PLUGIN_GZ"; fi
   if [ "$HAS_Q4_PLUGIN" = 1 ]; then fetch "$Q4_PLUGIN_GZ"; fi
+  if [ "$HAS_G5_PLUGIN" = 1 ]; then fetch "$G5_PLUGIN_GZ"; fi
   step 4 "Check the sha256 of every download"
   verify_download "$ASSET_GZ"
   verify_download "$ASSET_NEEDS"
@@ -1147,14 +1169,17 @@ get_engine() {
   if [ "$HAS_SERVER" = 1 ]; then verify_download "$SERVER_GZ"; fi
   if [ "$HAS_FN_PLUGIN" = 1 ]; then verify_download "$FN_PLUGIN_GZ"; fi
   if [ "$HAS_Q4_PLUGIN" = 1 ]; then verify_download "$Q4_PLUGIN_GZ"; fi
+  if [ "$HAS_G5_PLUGIN" = 1 ]; then verify_download "$G5_PLUGIN_GZ"; fi
   check_manifest
   [ -z "$MAN_QWEN4_SHA" ] || [ "$HAS_QWEN4" = 1 ] || die 4 "The manifest declares qwen4_binary_sha256 but SHA256SUMS omits $QWEN4_GZ. Nothing was installed."
   [ -z "$MAN_SERVER_SHA" ] || [ "$HAS_SERVER" = 1 ] || die 4 "The manifest declares server_binary_sha256 but SHA256SUMS omits $SERVER_GZ. Nothing was installed."
   [ -z "$MAN_FN_PLUGIN_SHA" ] || [ "$HAS_FN_PLUGIN" = 1 ] || die 4 "The manifest declares flashnext_plugin_sha256 but SHA256SUMS omits $FN_PLUGIN_GZ. Nothing was installed."
   [ -z "$MAN_Q4_PLUGIN_SHA" ] || [ "$HAS_Q4_PLUGIN" = 1 ] || die 4 "The manifest declares qwen4_plugin_sha256 but SHA256SUMS omits $Q4_PLUGIN_GZ. Nothing was installed."
+  [ -z "$MAN_G5_PLUGIN_SHA" ] || [ "$HAS_G5_PLUGIN" = 1 ] || die 4 "The manifest declares glm5next_plugin_sha256 but SHA256SUMS omits $G5_PLUGIN_GZ. Nothing was installed."
   [ "$HAS_SERVER" = 0 ] || [ -n "$MAN_SERVER_SHA" ] || die 4 "SHA256SUMS lists $SERVER_GZ but the manifest omits server_binary_sha256. Nothing was installed."
   [ "$HAS_FN_PLUGIN" = 0 ] || [ -n "$MAN_FN_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $FN_PLUGIN_GZ but the manifest omits flashnext_plugin_sha256. Nothing was installed."
   [ "$HAS_Q4_PLUGIN" = 0 ] || [ -n "$MAN_Q4_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $Q4_PLUGIN_GZ but the manifest omits qwen4_plugin_sha256. Nothing was installed."
+  [ "$HAS_G5_PLUGIN" = 0 ] || [ -n "$MAN_G5_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $G5_PLUGIN_GZ but the manifest omits glm5next_plugin_sha256. Nothing was installed."
   if [ ${#PENDING_PKGS[@]} -gt 0 ]; then
     # A tool is missing (gzip, for the unpack). Ask one question for the tool and for the libraries of the manifest.
     check_target pre
@@ -1220,6 +1245,11 @@ place_engine() {
     mkdir -p "$libdir" || die 4 "Could not make $libdir."
     place_atomic "$WORK/libcrucible_qwen4.so" "$libdir/libcrucible_qwen4.so" "the qwen4 plugin"
     extra+=", \"qwen4_plugin_asset\": \"$Q4_PLUGIN_GZ\", \"qwen4_plugin_sha256\": \"$Q4_PLUGIN_SHA\""
+  fi
+  if [ "${HAS_G5_PLUGIN:-0}" = 1 ]; then
+    mkdir -p "$libdir" || die 4 "Could not make $libdir."
+    place_atomic "$WORK/libcrucible_glm5next.so" "$libdir/libcrucible_glm5next.so" "the glm5next plugin"
+    extra+=", \"glm5next_plugin_asset\": \"$G5_PLUGIN_GZ\", \"glm5next_plugin_sha256\": \"$G5_PLUGIN_SHA\""
   fi
   rm -f -- "$eng/release.json.tmp"
   if ! printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"%s}\n' \

@@ -125,7 +125,7 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
                     "(install.sh refuses a mismatch)"
                 )
     for sha_key in ("binary_sha256", "qwen4_binary_sha256", "server_binary_sha256",
-                    "flashnext_plugin_sha256", "qwen4_plugin_sha256"):
+                    "flashnext_plugin_sha256", "qwen4_plugin_sha256", "glm5next_plugin_sha256"):
         if sha_key in fields and not re.fullmatch(r"[0-9a-f]{64}", fields[sha_key]):
             problems.append(f"{needs.name} {sha_key} is not a 64-hex SHA-256: {fields[sha_key]!r}")
     manifest_assets = {
@@ -134,6 +134,7 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
         "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
         "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
         "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+        "glm5next_plugin_sha256": f"libcrucible_glm5next-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
     }
     asset_to_key = {asset: key for key, asset in manifest_assets.items()}
     sums = needs.parent / "SHA256SUMS"

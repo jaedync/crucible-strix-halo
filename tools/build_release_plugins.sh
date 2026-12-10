@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build portable gfx1151 ROCm 7.2.4 per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so)
+# Build portable gfx1151 ROCm 7.2.4 per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so)
 # inside an Ubuntu 22.04 ROCm 7.2.4 container (glibc 2.35 <= 2.36, GCC 12 GLIBCXX <= 3.4.30, zero RPATH) and
 # verify them with tools/m3c_link_gate.sh.
 #
@@ -19,7 +19,7 @@ usage() {
   cat <<'EOF'
 Usage: tools/build_release_plugins.sh --out OUT_DIR [--crucible-bin PATH] [--jobs N] [--image IMAGE] [--dry-run]
 
-Builds portable libcrucible_qwen4.so and libcrucible_flashnext.so inside an Ubuntu 22.04 ROCm 7.2.4 container
+Builds portable libcrucible_qwen4.so, libcrucible_flashnext.so, and libcrucible_glm5next.so inside an Ubuntu 22.04 ROCm 7.2.4 container
 (glibc 2.35 <= 2.36, GLIBCXX <= 3.4.30, CXXABI <= 1.3.13, zero RPATH/RUNPATH) and runs tools/m3c_link_gate.sh.
 EOF
 }
@@ -64,9 +64,9 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "DRY RUN: runtime=$RUNTIME image=$ROCM_IMAGE gpu_arch=$GPU_ARCH jobs=$JOBS"
   echo "  src: $ROOT"
   echo "  out: $OUT_DIR"
-  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
+  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
   if [ -n "$CRUCIBLE_BIN" ]; then
-    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_DIR/libcrucible_qwen4.so $OUT_DIR/libcrucible_flashnext.so"
+    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_DIR/libcrucible_qwen4.so $OUT_DIR/libcrucible_flashnext.so $OUT_DIR/libcrucible_glm5next.so"
   fi
   exit 0
 fi
@@ -96,13 +96,19 @@ rm -f -- "$CMAKE_TGZ"
 export CXX=/usr/bin/g++-12
 export CC=/usr/bin/gcc-12
 
-for family in qwen4 flashnext; do
+for family in qwen4 flashnext glm5next; do
   if [ "$family" = "qwen4" ]; then
     qflag="ON"
+    target="crucible_plugin"
     so_name="libcrucible_qwen4.so"
+  elif [ "$family" = "flashnext" ]; then
+    qflag="OFF"
+    target="crucible_plugin"
+    so_name="libcrucible_flashnext.so"
   else
     qflag="OFF"
-    so_name="libcrucible_flashnext.so"
+    target="crucible_plugin_glm5next"
+    so_name="libcrucible_glm5next.so"
   fi
   dst="/out/${so_name}"
   tmp="/out/${so_name}.tmp"
@@ -113,7 +119,7 @@ for family in qwen4 flashnext; do
     -DGPU_ARCH="$GPU_ARCH" \
     -DQWEN4_MODEL_TARGET="$qflag" \
     -DCRUCIBLE_EMBED_RPATH=OFF
-  ninja -C "$bdir" -j "$JOBS" crucible_plugin
+  ninja -C "$bdir" -j "$JOBS" "$target"
   rm -f -- "$tmp"
   cp -- "${bdir}/lib/${so_name}" "$tmp"
   # hipcc --hip-link injects RUNPATH=/opt/rocm/lib even with -DCRUCIBLE_EMBED_RPATH=OFF; strip it so runtime resolution
@@ -144,7 +150,8 @@ if [ -n "$CRUCIBLE_BIN" ]; then
   bash "${ROOT}/tools/m3c_link_gate.sh" \
     "$CRUCIBLE_BIN" \
     "${OUT_ABS}/libcrucible_qwen4.so" \
-    "${OUT_ABS}/libcrucible_flashnext.so"
+    "${OUT_ABS}/libcrucible_flashnext.so" \
+    "${OUT_ABS}/libcrucible_glm5next.so"
 else
-  echo "Built ${OUT_ABS}/libcrucible_qwen4.so and ${OUT_ABS}/libcrucible_flashnext.so (pass --crucible-bin to run m3c_link_gate.sh)"
+  echo "Built ${OUT_ABS}/libcrucible_qwen4.so, ${OUT_ABS}/libcrucible_flashnext.so, and ${OUT_ABS}/libcrucible_glm5next.so (pass --crucible-bin to run m3c_link_gate.sh)"
 fi

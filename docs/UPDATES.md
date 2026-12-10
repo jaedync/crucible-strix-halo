@@ -7,7 +7,7 @@ checkout. The server shows it at start, in `GET /v1/crucible/version`, and in `G
 
 ## Upgrading from v0.42.13 (or earlier) to v0.43.0
 
-Release `v0.43.0` retires the Python `server/` package and replaces it with the unified zero-Python Rust binary (`build/crucible`) and per-family engine plugins (`build/lib/libcrucible_qwen4.so`, `build/lib/libcrucible_flashnext.so`).
+Release `v0.43.0` retires the Python `server/` package and replaces it with the unified zero-Python Rust binary (`build/crucible`) and per-family engine plugins (`build/lib/libcrucible_qwen4.so`, `build/lib/libcrucible_flashnext.so`; `v0.44.0` adds `build/lib/libcrucible_glm5next.so`).
 
 The updater in `v0.42.13` and earlier downloads only `build/engine/crucible` and `build/engine/crucible-qwen4`. If you run `./crucible update` from `v0.42.13`, `build/crucible` is absent at restart, so the updater rolls back safely to `v0.42.13` and holds `v0.43.0`. Complete this one-time cutover with one of the commands below (later `v0.43.x` updates work automatically with `./crucible update`):
 

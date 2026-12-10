@@ -19,22 +19,22 @@ Other kernels and ROCm versions are not tested.
 ## Build
 
 ```sh
-docker build -t crucible:v0.43.2 .
+docker build -t crucible:v0.44.0 .
 ```
 
 The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION`, builds the unified zero-Python Rust binary (`crucible`)
-and two per-family engine plugins for gfx1151 with CMake/Ninja (`libcrucible_flashnext.so` and the [Qwen4](QWEN4.md)
-plugin `libcrucible_qwen4.so`), and installs no Python in the runtime stage. The server selects the plugin from the
+and three per-family engine plugins for gfx1151 with CMake/Ninja (`libcrucible_flashnext.so`, the [Qwen4](QWEN4.md)
+plugin `libcrucible_qwen4.so`, and the [GLM-5.3-Flash](GLM5.md) plugin `libcrucible_glm5next.so`), and installs no Python in the runtime stage. The server selects the plugin from the
 `config.json` of the mounted model.
 These build arguments change the defaults:
 
 | Argument | Default | Content |
 |---|---|---|
-| `CRUCIBLE_VERSION` | `v0.43.2` | The release tag to build |
+| `CRUCIBLE_VERSION` | `v0.44.0` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
 | `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:7.2.4` | The base image of the build and the run |
 
-Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.43.2 .`
+Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.44.0 .`
 
 ## Model
 
@@ -56,7 +56,7 @@ docker run --rm --name crucible \
   -e CRUCIBLE_EXACT_RESUME=1 -e CRUCIBLE_TWIN=1 \
   -v "$CKPT":/models/pack:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.43.2 \
+  crucible:v0.44.0 \
   /models/pack --host 0.0.0.0 --port 8790 --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
@@ -132,7 +132,7 @@ docker run --rm \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
   --user "$(id -u):$(id -g)" \
   -p 8790:8790 \
-  crucible:v0.43.2 \
+  crucible:v0.44.0 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
@@ -165,7 +165,7 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.43.2 \
+  crucible:v0.44.0 \
   /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 

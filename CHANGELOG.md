@@ -3,6 +3,27 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.0 (2026-12-10)
+
+Release v0.44.0 adds full multimodal GLM-5.3-Flash (`Glm5NextForConditionalGeneration`) support via the standalone per-family plugin `libcrucible_glm5next.so` (text, `glm5_next_vision`, 4-stream mHC, 3:1 KDA + NoPE MLA/DSA hybrid attention, routed MoE with half-integer EXL3 `K=2.5`/`K=3.5` experts, MTP3 speculative decoding, concurrent batched MTP, `hipGraph` decode capture, and `4 x 256K` UMA auto-fit), wires `libcrucible_glm5next.so` into all release packaging, updater, installer, and Docker pipelines, and adds GLM-5.3-Flash chat template, reasoning effort, and XML tool-call parsing in `crucible-chat` and `crucible-server`.
+
+### GLM-5.3-Flash (`libcrucible_glm5next.so`)
+
+- Added the standalone Pillar-3 plugin `libcrucible_glm5next.so` (`engine/model/glm5next/`, `engine/ffi/glm5next_ffi.hip`, `engine/ffi/glm5next_backend.h`, CMake target `crucible_plugin_glm5next`, sole exported symbol `crucible_plugin_v1`, zero edits to `engine/engine.hip`).
+- Implemented exact EXL3 `mul1` pack loading across all 151,554 checkpoint tensors (including half-integer `K=2.5` and `K=3.5` routed experts), 4-stream mHC with Sinkhorn-Knopp stabilization, 34-layer KDA linear attention with chunkwise WY WMMA prefill and zero-replay speculative snapshots, 11-layer NoPE MLA with block-128 FP8 E4M3FN latent KV cache and `kpool=4` compressed DSA radix top-K selection, 288-expert top-8 sigmoid `noaux_tc` MoE with deduplicated decode and token-grouped WMMA prefill, 1-layer MTP speculative decoding (`spec=1..3`), concurrent batched MTP, `hipGraph` decode capture, and 24-block `glm5_next_vision` multimodal image encoding (`image_token_id = 154854`).
+- Added GLM-5.3-Flash pack detection, UMA memory-fit planning (`4 x 256K`, `2 x 524K`, `1 x 1M` on 128 GB UMA), `crucible-chat` verbatim template rendering, reasoning effort control, and `<tool_call>` streaming parser (`rust/crucible-chat/src/glm5next.rs`, `rust/crucible-server/src/cli/formats.rs`, `rust/crucible-server/src/cli/uma_fit.rs`, `rust/crucible-server/src/cli/plugin_link.rs`).
+- Measured on live `gfx1151` (`turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`, `101.437 GiB`, balanced power profile, greedy `T=0`, `4 x 256K` slots, `71.81 s` load, `10.57 GiB` RAM free):
+  - Single-stream decode (`80` tokens, bit-exact `MTP == AR`): code `15.07 tok/s` AR, `22.70 tok/s` MTP1 (`95.0%` acc), `28.29 tok/s` MTP3 (`78.6%` acc); prose `15.30 tok/s` AR, `22.75 tok/s` MTP1 (`90.2%` acc), `22.82 tok/s` MTP3 (`58.1%` acc).
+  - Concurrent 4-stream decode (all `0` mismatches vs single-stream AR): `42.01 tok/s` AR, `43.95 tok/s` MTP1 (`92.6%` acc), `31.75 tok/s` MTP3 (`67.3%` acc).
+  - Cold prefill: `344.6 tok/s` (`512`), `436.6 tok/s` (`2K`), `370.8 tok/s` (`8K`), `342.6 tok/s` (`16K`).
+  - Multimodal vision (`224x224` red square): `PASS` (`1.523 s`).
+- GPU register and isolation gates (`gfx1151`): `112/112` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`; `tests/glm5next/test_glm5next_gpu_parity` (`50/50`) and `tests/glm5next/test_glm5next_e2e_synthetic` pass live on `gfx1151`.
+
+### Release packaging and documentation
+
+- Wired `libcrucible_glm5next.so` into `tools/build_release_plugins.sh`, `tools/release_engine.py` (`--glm5next-plugin`), `tools/version_gate.py` (`glm5next_plugin_sha256`), `tools/crucible_cli/release.py`, `tools/crucible_cli/update.py`, `install.sh`, and `Dockerfile` (with unit tests in `tests/test_unified_release_assets.py` and `tests/test_docker_qwen4.py`).
+- Added the GLM-5.3-Flash user guide in [docs/GLM5.md](docs/GLM5.md).
+
 ## v0.43.2 (2026-12-09)
 
 Release v0.43.2 fixes Qwen4 Dec 7 (`1207`) MTP auto-fetch overrides (Issue #48), adds mixed-format official Dec 7 (`1207`) `mtp4.safetensors` sidecar loading on Qwen4 EXL3 checkpoints, accelerates Qwen4 EXL3 prefill (`K = 7/8` dense and MoE PC kernels, single-launch 5K prefill, 8-wave `QsaUnionStageKernel`), quantizes DFlash2 to block-64 Q8 with calibrated adaptive verify depth (`--draft-q 0.15`), widens batch concurrency to 16 streams with `12 x 256K` UMA auto-fit (`CRUCIBLE_COMPACT_STATE=1` default, runtime EXL3 `CRUCIBLE_QSA_POOL_BF16=auto`, opt-in `CRUCIBLE_PERSISTENT_DECODE=1`, and Qwen4 `MoeSg` C12 tuning), and ports native Rust `DraftCapture` and `DraftStats` into `crucible-server`.
@@ -20,6 +41,7 @@ Release v0.43.2 fixes Qwen4 Dec 7 (`1207`) MTP auto-fetch overrides (Issue #48),
 - Quantized the 5-layer DFlash2 drafter body to block-64 Q8 (`-259.5 MB` GPU weights, conflict-free decode GEMV and WMMA prefill kernels), removed redundant draft copy and FP64 RoPE overhead, and enabled calibrated default adaptive verify depth (`--draft-q 0.15` for `--dflash`; `--draft-q 0` disables trimming) (`engine/runtime/qwen4_dflash2.h`, `engine/runtime/dflash_lookup_greedy.h`, `engine/cli/gen_cli.h`). Measured on `EXL3 4.08bpw` (`128/128` bit-exact greedy and sampled): `code_512` `119.71 tok/s`, `code_4096` `109.22 tok/s`, `code_5079` `110.28 tok/s` (`1.64x` AR), `prose_3669` `96.89 tok/s`, `code_32768` `94.83 tok/s`.
 - Widened batch concurrency to 16 streams (`kMaxStreams = 16`, `--streams 1..16`, `CRUCIBLE_COMPACT_STATE=1` default, runtime `CRUCIBLE_QSA_POOL_BF16=auto` selecting BF16 `ik_pool` on EXL3 and FP32 on FP8, opt-in `CRUCIBLE_PERSISTENT_DECODE=1` 32-WG Qwen4 `R = 1` int8 HC fusion, and Qwen4 `MoeSg` compact 2/4-row bodies with `CBD = 2` down units). Default-flag `crucible serve` on a 128 GB host with `EXL3 4.08bpw + 1207` auto-fits `12 x 262,144` sessions (`92.52 GiB` GTT, `28.28 GiB` `MemAvailable`, zero `mtp_fc_hidden_bf16` fetch). Measured `C12` (`256` output tokens, `cached = 0`, `48/48` streams bit-exact vs `C1`): `211.60 tok/s` steady (`168.74` `decode_agg`) on `~384`-tok prompts and `221.83 tok/s` steady (`171.56` `decode_agg`) on `~475`-tok code prompts.
 - Ported native `DraftCapture` and `DraftStats` (`--draft-capture`, `--draft-stats`) into `rust/crucible-server` with symlink-safe git-tree checks and post-close lock guards.
+- Fixed the Rust 1.91 minimum supported version across the workspace and container build (`Dockerfile` `rust:1.91-slim-bookworm`, workspace `rust-version = "1.91"`, `tests/test_docker_qwen4.py`, `docs/QUICKSTART.md`, and `docs/UPDATES.md`; thanks to @ginkel (Thilo-Alexander Ginkel), PR #44).
 - GPU register and parity gates (`gfx1151`): `tools/kernel_regs.py compare --strict` reports `0` new scratch and `0` increased scratch across `1,085` Qwen4 kernels and `877` Flash-Next kernels; `qwen4_dflash2_test`, `qwen4_batch_rows_test` (`16/16`), `gdn_verify_qwen4_gpu_test` (`128/128`), and `qsa_union_flash_test` (`7/7`) pass; `72/72` generation runs (`128/128`) and `48/48` concurrent streams pass bit-exact parity (`0` mismatches across `21,504` output tokens).
 
 ## v0.43.1 (2026-12-08)

@@ -349,11 +349,13 @@ def cmd_release(args):
     server_bin = getattr(args, "server_binary", None)
     fn_plugin = getattr(args, "flashnext_plugin", None)
     q4_plugin = getattr(args, "qwen4_plugin", None)
+    g5_plugin = getattr(args, "glm5next_plugin", None)
     extra_bins = [
         (qwen4_bin, f"crucible-qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.gz", "qwen4_binary_sha256"),
         (server_bin, f"crucible-{args.tag}-linux-x86_64.gz", "server_binary_sha256"),
         (fn_plugin, f"libcrucible_flashnext-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "flashnext_plugin_sha256"),
         (q4_plugin, f"libcrucible_qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "qwen4_plugin_sha256"),
+        (g5_plugin, f"libcrucible_glm5next-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "glm5next_plugin_sha256"),
     ]
     for extra_path, _, _ in extra_bins:
         if extra_path is None:
@@ -431,6 +433,7 @@ def parser():
     r.add_argument("--server-binary", type=Path, help="optional unified zero-Python Rust crucible binary (build/crucible)")
     r.add_argument("--flashnext-plugin", type=Path, help="optional libcrucible_flashnext.so plugin")
     r.add_argument("--qwen4-plugin", type=Path, help="optional libcrucible_qwen4.so plugin")
+    r.add_argument("--glm5next-plugin", type=Path, help="optional libcrucible_glm5next.so plugin")
     st = sub.add_parser("stamp", help="write the build-info of an engine build (the Makefile calls this)")
     st.add_argument("phase", choices=("begin", "end"))
     st.add_argument("--binary", required=True, type=Path)

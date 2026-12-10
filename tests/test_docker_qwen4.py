@@ -26,8 +26,10 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     assert "-DQWEN4_MODEL_TARGET=ON" in dockerfile
     assert "-DQWEN4_MODEL_TARGET=OFF" in dockerfile
     assert "crucible_plugin" in dockerfile
+    assert "crucible_plugin_glm5next" in dockerfile
     assert "libcrucible_qwen4.so" in dockerfile
     assert "libcrucible_flashnext.so" in dockerfile
+    assert "libcrucible_glm5next.so" in dockerfile
     assert "CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible" in dockerfile
 
 
@@ -42,5 +44,7 @@ def test_the_docker_runtime_stage_has_no_python():
 def test_the_docker_guide_names_the_qwen4_engine():
     guide = (ROOT / "docs/DOCKER.md").read_text()
     assert "QWEN4.md" in guide
+    assert "GLM5.md" in guide
+    assert "libcrucible_glm5next.so" in guide
     assert "CMake" in guide
     assert "make engine qwen4-engine" not in guide

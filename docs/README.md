@@ -6,6 +6,7 @@ These documents are part of the public source tree.
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | From a new machine to a running server, step by step, with a check after each step |
 | [QWEN4.md](QWEN4.md) | Qwen4-35B-A3B build, EXL3 and FP8 checkpoints, and measured speeds on Radeon 8060S |
+| [GLM5.md](GLM5.md) | GLM-5.3-Flash multimodal plugin build, EXL3 checkpoint setup, and measured v0.44.0 speeds on Radeon 8060S |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |
