@@ -15,6 +15,56 @@ use std::time::Duration;
 
 const BUSY_BODY: &str =
     r#"{"error":{"message":"Too many connections. Try again later.","type":"server_error","param":null,"code":null}}"#;
+const LARGE_BODY_TRIM_BYTES: u64 = 64 * 1024;
+const TRIM_COOLDOWN_MS: u64 = 2000;
+static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Cap glibc per-thread malloc arenas for the HTTP server before worker threads start.
+///
+/// `Server::serve` spawns a thread per connection; glibc's default arena cap (`8 * nproc`)
+/// lets transient large request parses spread across dozens of arenas and retain dirty
+/// anonymous pages indefinitely. Honors an explicit `MALLOC_ARENA_MAX` override.
+pub fn configure_server_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a documented glibc allocator tuning call.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
+/// Return freed glibc heap pages to the OS at most once per `TRIM_COOLDOWN_MS` (unless `force` is true).
+pub fn maybe_trim_heap(force: bool) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let now_ms = ((monotonic().max(0.0) * 1000.0) as u64).max(1);
+        if force {
+            LAST_TRIM_MS.store(now_ms, Ordering::Relaxed);
+        } else {
+            let mut prev = LAST_TRIM_MS.load(Ordering::Relaxed);
+            loop {
+                if prev != 0 && now_ms.saturating_sub(prev) < TRIM_COOLDOWN_MS {
+                    return false;
+                }
+                match LAST_TRIM_MS.compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused top/mmap heap pages.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        true
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = (force, LARGE_BODY_TRIM_BYTES, TRIM_COOLDOWN_MS, &LAST_TRIM_MS);
+        false
+    }
+}
 
 fn busy() -> Vec<u8> {
     format!(
@@ -223,7 +273,11 @@ impl Server {
             }
             let Ok((stream, _)) = listener.accept() else { continue };
             let me = self.clone();
-            std::thread::spawn(move || me.connection(stream));
+            std::thread::spawn(move || {
+                me.connection(stream);
+                drop(me);
+                maybe_trim_heap(false);
+            });
         }
     }
 
@@ -308,6 +362,8 @@ impl Server {
                 log: self.service.log.clone(),
                 canary: self.service.canary_header,
             };
+            let large_body =
+                crate::handler::declared_length(incoming.headers.as_ref()).is_some_and(|n| n >= LARGE_BODY_TRIM_BYTES);
             let mut handler = Handler::new(&self.service, wire, incoming);
             let deadlines = self.deadlines.clone();
             handler.on_read = Some(Box::new(move || deadlines.done(id)));
@@ -327,7 +383,58 @@ impl Server {
                 tcp.shutdown();
                 return;
             }
+            if large_body || error.is_some() {
+                maybe_trim_heap(false);
+            }
             conn = Some(*tcp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rss_anon_kib() -> Option<i64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                return rest.split_whitespace().next()?.parse().ok();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn heap_trim_reclaims_transient_oversized_request_heap_and_throttles() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let mut props = String::with_capacity(16500 * 28);
+            for i in 0..16500 {
+                if i > 0 {
+                    props.push(',');
+                }
+                props.push_str(&format!(r#""f_{i}":{{"type":"string"}}"#));
+            }
+            let body = format!(
+                r#"{{"model":"qwen4","messages":[{{"role":"user","content":"hi"}}],"max_tokens":8,"tools":[{{"type":"function","function":{{"name":"huge_tool","parameters":{{"type":"object","properties":{{{props}}},"required":[]}}}}}}]}}"#
+            );
+            let opt = crate::api::ValidateOptions::new("qwen4");
+            let parsed = crate::api::parse_body(body.as_bytes()).expect("valid JSON");
+            let err = crate::api::validate_request(&parsed, "chat", &opt).expect_err("oversized refused");
+            assert_eq!(err.status, 400);
+            drop(parsed);
+
+            let before = rss_anon_kib().expect("RssAnon readable");
+            assert!(maybe_trim_heap(true), "forced heap trim must execute on Linux glibc");
+            let after = rss_anon_kib().expect("RssAnon readable");
+            assert!(
+                before - after >= 4 * 1024,
+                "expected >= 4 MiB reclaimed after oversized request drop, got before={before} KiB after={after} KiB"
+            );
+            // Cooldown suppresses an immediate back-to-back non-forced trim.
+            assert!(!maybe_trim_heap(false), "immediate non-forced trim should be throttled");
         }
     }
 }

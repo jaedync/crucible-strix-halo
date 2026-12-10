@@ -114,9 +114,16 @@ pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
         if function.get("strict").is_some_and(|d| !matches!(d, Value::Bool(_))) {
             return Err(ApiError::param("A tool strict flag must be true or false.", "tools"));
         }
-        let parameters = function.get("parameters").cloned().unwrap_or_else(default_parameters);
+        let default_params;
+        let parameters = match function.get("parameters") {
+            Some(p) => p,
+            None => {
+                default_params = default_parameters();
+                &default_params
+            }
+        };
         let object =
-            matches!(&parameters, Value::Dict(p) if p.get("type").is_none_or(|t| t.as_str() == Some("object")));
+            matches!(parameters, Value::Dict(p) if p.get("type").is_none_or(|t| t.as_str() == Some("object")));
         if !object {
             return Err(ApiError::param("Function parameters must describe a JSON object.", "tools"));
         }
@@ -165,11 +172,23 @@ fn default_parameters() -> Value {
     Value::Dict(d)
 }
 
-/// The try block of validate_tools: inspect the parameters, copy the tool (json_value) and check its schema.
-fn checked_tool(function: &Dict, parameters: Value, budget: &mut WorkBudget) -> ToolResult<Value> {
-    budget.inspect(&parameters)?;
-    let mut f = function.clone();
-    f.insert("parameters".into(), parameters);
+/// The try block of validate_tools: inspect the parameters before cloning, copy the tool (preserving key order)
+/// and check its schema.
+fn checked_tool(function: &Dict, parameters: &Value, budget: &mut WorkBudget) -> ToolResult<Value> {
+    budget.inspect(parameters)?;
+    let mut f = Dict::with_capacity(function.len() + 1);
+    let mut had_params = false;
+    for (k, v) in function {
+        if k == "parameters" {
+            f.insert(k.clone(), parameters.clone());
+            had_params = true;
+        } else {
+            f.insert(k.clone(), v.clone());
+        }
+    }
+    if !had_params {
+        f.insert("parameters".into(), parameters.clone());
+    }
     let mut tool = Dict::new();
     tool.insert("type".into(), Value::str("function"));
     tool.insert("function".into(), Value::Dict(f));
@@ -313,6 +332,22 @@ mod tests {
         }
         let schema = v(&format!(r#"{{"type": "object", "default": {deep}}}"#));
         assert_eq!(tools_error(&one(&schema)), TOOL_SCHEMA_INVALID);
+    }
+
+    #[test]
+    fn validate_tools_preserves_key_order_without_double_cloning() {
+        let input = v(
+            r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"string"}}},"strict":true}}]"#,
+        );
+        let out = validate_tools(&input).expect("valid tool");
+        let keys: Vec<&str> = out[0]
+            .get("function")
+            .and_then(Value::as_dict)
+            .expect("function dict")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["name", "parameters", "strict"]);
     }
 
     #[test]

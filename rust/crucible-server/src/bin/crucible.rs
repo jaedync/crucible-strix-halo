@@ -24,6 +24,7 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("serve") => {
             crucible_server::cli::plugin_link::maybe_reexec_private_runtime();
+            crucible_server::listener::configure_server_allocator();
             let mut argv = vec![args[0].clone()];
             argv.extend(args[2..].iter().cloned());
             std::process::exit(crucible_server::cli::zero_config::run_serve(argv));

@@ -2,12 +2,16 @@
 // A synthetic character vocabulary always runs. The real tokenizer runs when CRUCIBLE_TOKENIZER_JSON names it, or
 // from the test machine copy of the checkpoint folder; otherwise that part prints SKIP.
 #include "../engine/runtime/constraint_vocab.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace crucible;
@@ -739,6 +743,96 @@ void Hy4Real() {
   assert(!old->Allows(120035));
   std::puts("PASS: Hy4-flash tokenizer: call tags are text, </think:opensource> arms, <|hy_end|> stops");
 }
+
+long ReadRssAnonKiB(pid_t pid) {
+  std::ifstream in("/proc/" + std::to_string(pid) + "/status");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("RssAnon:", 0) == 0) {
+      long kb = -1;
+      if (std::sscanf(line.c_str(), "RssAnon: %ld", &kb) == 1) return kb;
+    }
+  }
+  return -1;
+}
+
+std::vector<pid_t> ListChildPids() {
+  std::vector<pid_t> pids;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
+    std::ifstream in(entry.path() / "children");
+    long pid = -1;
+    while (in >> pid) {
+      if (pid > 0) pids.push_back(pid_t(pid));
+    }
+  }
+  return pids;
+}
+
+pid_t FindSpawnedChildPid(const std::vector<pid_t>& before) {
+  for (const pid_t pid : ListChildPids()) {
+    if (std::find(before.begin(), before.end(), pid) == before.end()) return pid;
+  }
+  return -1;
+}
+
+std::string BigToolsSchema(int n_tools) {
+  std::ostringstream os;
+  os << R"({"type":"object","additionalProperties":false,"required":["calls"],"properties":{"calls":{"type":"array","items":{"anyOf":[)";
+  for (int i = 0; i < n_tools; ++i) {
+    if (i) os << ",";
+    os << R"({"type":"object","additionalProperties":false,"required":["name","arguments"],"properties":{"name":{"const":"tool_)"
+       << i
+       << R"("},"arguments":{"type":"object","additionalProperties":false,"required":["path","line"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"flag":{"type":"boolean"},"mode":{"type":"string","enum":["a","b","c","d"]}}}}})";
+  }
+  os << "]}}}}";
+  return os.str();
+}
+
+// Compiling a large grammar must release transient serialized buffers in both the helper and parent processes
+// rather than pinning tens of MiB of glibc high-water heap in RssAnon.
+void HelperAndParentHeapReclaimed() {
+  constexpr int kVocab = 248320;
+  std::vector<std::string> tokens(kVocab);
+  for (int i = 0; i < 128; ++i) tokens[i] = std::string(1, char(i));
+  for (int i = 128; i < kVocab; ++i) tokens[i] = "tok_" + std::to_string(i);
+  tokens[kVocab - 1] = "<|im_end|>";
+  auto vocab = MakeConstraintVocab(tokens, kVocab - 1);
+  tokens.clear();
+  tokens.shrink_to_fit();
+
+  const auto before_children = ListChildPids();
+  const char* small = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})";
+  auto c_small = MakeConstraint(*vocab, {"json_schema", small, false});
+  assert(c_small->Allows(int('{')));
+  const pid_t helper_pid = FindSpawnedChildPid(before_children);
+  assert(helper_pid > 0);
+  const long parent_before = ReadRssAnonKiB(getpid());
+  const long helper_before = ReadRssAnonKiB(helper_pid);
+
+  auto c_big = MakeConstraint(*vocab, {"json_schema", BigToolsSchema(23), false});
+  assert(c_big->Allows(int('{')) && !c_big->Allows(kVocab - 1));
+  const long parent_after = ReadRssAnonKiB(getpid());
+  const long helper_after = ReadRssAnonKiB(helper_pid);
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+  bool has_asan = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+  has_asan = true;
+#endif
+#endif
+  if (!has_asan && parent_before > 0 && helper_before > 0 && parent_after > 0 && helper_after > 0) {
+    const double parent_delta_mib = double(parent_after - parent_before) / 1024.0;
+    const double helper_delta_mib = double(helper_after - helper_before) / 1024.0;
+    if (helper_delta_mib >= 4.0 || parent_delta_mib >= 25.0) {
+      std::fprintf(stderr, "FAIL: heap retained after 23-tool compile: helper_delta=%.2f MiB, parent_delta=%.2f MiB\n",
+                   helper_delta_mib, parent_delta_mib);
+      std::abort();
+    }
+  }
+#endif
+  std::puts("PASS: helper and parent release transient grammar compile heap");
+}
 }  // namespace
 
 int main() {
@@ -764,5 +858,6 @@ int main() {
   MaskedKeyedDrawBitExactProperty();
   Real();
   Hy4Real();
+  HelperAndParentHeapReclaimed();
   std::puts("PASS: constraint");
 }
