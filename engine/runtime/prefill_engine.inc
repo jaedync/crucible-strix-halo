@@ -400,8 +400,14 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       }
     }
     Mark("gdn_ab");
-    // The micro and eager scans read and write S_true only.
-    const bool lazy=!pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor>0;
+    // The micro, eager, and WY WMMA scans read and write S_true only.
+    const bool use_wy_wmma =
+#ifdef QWEN4_MODEL_TARGET
+        !NumericsExact() && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_prog_ && prefill::GdnWyWmmaFits();
+#else
+        false;
+#endif
+    const bool lazy=!use_wy_wmma && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor>0;
     if (!lazy && sequence_->gdn_lazy) prefill::LaunchGdnMaterialize({sequence_->gstate.at(sli)});
     if (lazy && (pos0+R)%pf_gdn_.anchor) sequence_->gdn_lazy=true;
     const auto args=[&](int o,int n) {
@@ -433,7 +439,10 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
         }
       }
       if (pf_gdn_micro_) prefill::LaunchGdnMicro(a,pf_y_);
-      else {
+      else if (use_wy_wmma) {
+        a.anchor=0;
+        prefill::LaunchGdnWyWmma(a,pf_gdn_prog_,++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_,nullptr,halo);
+      } else {
         // A new tag for each launch, never 0 (the counters start at 0).
         if (pf_gdn_prog_) prefill::LaunchGdnScanGate(a,pf_gdn_prog_,++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_,nullptr,halo);
         else prefill::LaunchGdnLanes(a,nullptr,true,halo);
@@ -875,7 +884,13 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   } else {
     LaunchDenseHalf(L.gdn.ab, 2 * kGdnHeads, pf_x_, pf_ab_, 2 * kGdnHeads, R);
     Mark("gdn_ab");
-    const bool lazy = !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor > 0;
+    const bool use_wy_wmma =
+#ifdef QWEN4_MODEL_TARGET
+        !NumericsExact() && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_prog_ && prefill::GdnWyWmmaFits();
+#else
+        false;
+#endif
+    const bool lazy = !use_wy_wmma && !pf_gdn_micro_ && !prefill::GdnEager() && pf_gdn_.anchor > 0;
     for (size_t i = 0; i < spans.size(); ++i) {
       SelectStream(spans[i].stream);
       const int o = offsets[i], n = spans[i].rows, p0 = pos0s[i];
@@ -889,7 +904,10 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
       a.ab_logits = pf_ab_ + (size_t)o * (2 * kGdnHeads);
       a.chunks = (n + 63) / 64;
       if (pf_gdn_micro_) prefill::LaunchGdnMicro(a, pf_y_);
-      else if (pf_gdn_prog_) prefill::LaunchGdnScanGate(a, pf_gdn_prog_, ++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_, nullptr, 0);
+      else if (use_wy_wmma) {
+        a.anchor = 0;
+        prefill::LaunchGdnWyWmma(a, pf_gdn_prog_, ++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_, nullptr, 0);
+      } else if (pf_gdn_prog_) prefill::LaunchGdnScanGate(a, pf_gdn_prog_, ++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_, nullptr, 0);
       else prefill::LaunchGdnLanes(a, nullptr, true, 0);
     }
     Mark("gdn_core");
