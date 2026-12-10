@@ -42,9 +42,14 @@ struct Glm5NextExl3Scratch {
   size_t max_io = 0;
   size_t max_in_io = 0;
   size_t partial_elems = 0;
+  size_t xh_packed_elems = 0;
+  size_t half_copy_elems = 0;
   int exl3_r = 0;
+  int half_desc_max_items = 0;
   __half* xh = nullptr;
   __half* xh_packed = nullptr;
+  __half* half_copy = nullptr;
+  void* half_desc = nullptr;
   float* partial = nullptr;
   unsigned* done = nullptr;
 };
@@ -65,19 +70,19 @@ struct Glm5NextMoeWmmaTask {
   int b0;
 };
 
-// Device-built deduplicated expert bucket for small-batch MoE (T in 2..8: MTP1/MTP3/CONC_2/CONC_4/CONC_8).
-// Each token picks K distinct experts, so any expert appears at most T <= 8 times per batch.
+// Device-built deduplicated expert bucket for small-batch MoE (T in 2..16: MTP1/MTP3/CONC_2/CONC_4/CONC_4+MTP3).
+// Each token picks K distinct experts, so any expert appears at most T <= 16 times per batch.
 struct Glm5NextMoeDedupBucket {
   int e;
   int cnt;
-  int tk_idx[8];
+  int tk_idx[16];
 };
 
-inline constexpr int kGlm5NextMoeDedupMaxTokens = 8;
-inline constexpr int kGlm5NextMoeDedupMaxBuckets = 64;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
-inline constexpr int kGlm5NextMoeChunkTokens = 2048;
-inline constexpr int kGlm5NextMlaPrefillChunk = 128;
-inline constexpr int kGlm5NextDsaScoreBatch = 16;
+inline constexpr int kGlm5NextMoeDedupMaxTokens = 16;
+inline constexpr int kGlm5NextMoeDedupMaxBuckets = 128;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
+inline constexpr int kGlm5NextMoeChunkTokens = 4096;
+inline constexpr int kGlm5NextMlaPrefillChunk = 256;
+inline constexpr int kGlm5NextDsaScoreBatch = 64;
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
 inline constexpr int kGlm5NextMaxMoeTasks = 4 * kGlm5NextMaxMoeTasksPerBucket;
 
@@ -280,6 +285,7 @@ struct Glm5NextKdaRollbackBuffer {
   int saved_max_blocks = 1;
   bool save_mtp_idx = false;
   int saved_mtp_block = 0;
+  bool has_full_capture = false;
   std::vector<size_t> kda_layers;
   std::vector<size_t> mla_layers;
   std::vector<int> layer_to_kda_idx;
@@ -411,7 +417,55 @@ struct Glm5NextKdaRollbackBuffer {
     }
   }
 
+  // Lightweight pre-draft capture: records metadata + last_hidden (16 KiB) + optional unshared mtp_mla[0] (~4 KiB),
+  // skipping the 71.3 MiB KDA/trunk copy because draft_chain never mutates trunk state and partial rejection uses
+  // verify_snap_offset captured inside the verify pass!
+  void CaptureMtpOnly(const Glm5NextDeviceState& st, hipStream_t stream = nullptr) {
+    has_full_capture = false;
+    saved_max_blocks = std::max(1, (st.max_ctx + kpool - 1) / kpool);
+    saved_pos = st.pos;
+    saved_mtp_warmed_pos = st.mtp_warmed_pos;
+    saved_tail_block = (st.pos > 0) ? ((st.pos - 1) / kpool) : 0;
+    saved_mtp_block = (st.mtp_warmed_pos > 0) ? ((st.mtp_warmed_pos - 1) / kpool) : 0;
+    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
+      size_t off = mtp_idx_offset;
+      const auto& m = st.mtp_mla[0];
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_k, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      HIP_OK(hipMemcpyAsync(base + off, m.idx_tail_gate, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      for (int bi = 0; bi < n_saved_blocks; ++bi) {
+        const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
+        HIP_OK(hipMemcpyAsync(base + off, m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim),
+                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        off += Align256(pool_row_bytes);
+      }
+    }
+    HIP_OK(hipMemcpyAsync(base + hidden_offset, st.last_hidden, hidden_bytes, hipMemcpyDeviceToDevice, stream));
+  }
+
+  void RestoreMtpOnly(Glm5NextDeviceState& st, hipStream_t stream = nullptr) const {
+    st.pos = saved_pos;
+    st.mtp_warmed_pos = saved_mtp_warmed_pos;
+    if (save_mtp_idx && !st.mtp_mla.empty() && st.mtp_mla[0].idx_kpool_bf16) {
+      size_t off = mtp_idx_offset;
+      auto& m = st.mtp_mla[0];
+      HIP_OK(hipMemcpyAsync(m.idx_tail_k, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      HIP_OK(hipMemcpyAsync(m.idx_tail_gate, base + off, tail_bytes, hipMemcpyDeviceToDevice, stream));
+      off += Align256(tail_bytes);
+      for (int bi = 0; bi < n_saved_blocks; ++bi) {
+        const int blk = std::min(saved_mtp_block + bi, saved_max_blocks - 1);
+        HIP_OK(hipMemcpyAsync(m.idx_kpool_bf16 + static_cast<size_t>(blk) * static_cast<size_t>(idx_dim), base + off,
+                              pool_row_bytes, hipMemcpyDeviceToDevice, stream));
+        off += Align256(pool_row_bytes);
+      }
+    }
+    HIP_OK(hipMemcpyAsync(st.last_hidden, base + hidden_offset, hidden_bytes, hipMemcpyDeviceToDevice, stream));
+  }
+
   void Capture(const Glm5NextDeviceState& st, hipStream_t stream = nullptr) {
+    has_full_capture = true;
     saved_max_blocks = std::max(1, (st.max_ctx + kpool - 1) / kpool);
     saved_pos = st.pos;
     saved_mtp_warmed_pos = st.mtp_warmed_pos;
@@ -468,6 +522,9 @@ struct Glm5NextKdaRollbackBuffer {
   }
 
   void Restore(Glm5NextDeviceState& st, hipStream_t stream = nullptr) const {
+    if (!has_full_capture) {
+      throw std::logic_error("glm5_next rollback: Restore called without full Capture");
+    }
     st.pos = saved_pos;
     st.mtp_warmed_pos = saved_mtp_warmed_pos;
     size_t off = 0;
@@ -566,9 +623,8 @@ struct Glm5NextDeviceWorkspace {
   // Grouped MoE prefill buffers (chunked to kGlm5NextMoeChunkTokens = 2048).
   int moe_chunk_tokens = 1;
   size_t moe_fp32_part_tk_cap = 0;
-  __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
-  __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
-  __half* moe_xh_p = nullptr;         // [moe_chunk * top_k, max(H, moe_inter)] reusable packed staging
+  __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H] direct-packed EXL3 gate input
+  __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H] direct-packed EXL3 up input
   float* moe_part_g = nullptr;        // FP32 decode / aliased as __half* moe_part_g_h for FP16 grouped prefill
   float* moe_part_u = nullptr;        // FP32 decode / aliased as __half* moe_part_u_h for FP16 grouped prefill
   __half* moe_part_g_h = nullptr;     // [moe_chunk * top_k, moe_inter] FP16 grouped MoE gate output
@@ -739,7 +795,6 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mmid = bump(R * max_inter * sizeof(float));
     const size_t o_mxhg = bump(moe_tk * H * sizeof(__half));
     const size_t o_mxhu = bump(moe_tk * H * sizeof(__half));
-    const size_t o_mxhp = bump(moe_tk * std::max(H, moe_i) * sizeof(__half));
     const size_t decode_tk = static_cast<size_t>(std::min(max_r, 16)) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
     moe_fp32_part_tk_cap = std::max(moe_tk / 2u, decode_tk * 2u);
     const size_t o_mpartg = bump(std::max(moe_tk * moe_i * sizeof(__half), decode_tk * 2u * moe_i * sizeof(float)));
@@ -758,8 +813,22 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_cw = bump(M * sizeof(float));
     const size_t o_log = bump(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(g.vocab_size) * sizeof(float));
 
+    const size_t xh_packed_elems = std::max(
+        CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
+        CheckedMulBytes(R, std::max<size_t>(H, static_cast<size_t>(g.MlaVWidth()))));
+    const size_t half_copy_elems =
+        (max_r >= 512)
+            ? std::max({CheckedMulBytes(H, 3u * kw), CheckedMulBytes(static_cast<size_t>(g.MlaVWidth()), H),
+                        CheckedMulBytes(H, max_inter)})
+            : 0u;
+    const int half_desc_max_items = (half_copy_elems > 0u) ? 8192 : 0;
+    const size_t half_desc_bytes =
+        (half_desc_max_items > 0) ? (4096u + static_cast<size_t>(half_desc_max_items) * 32u) : 0u;
+
     const size_t o_exh = bump(static_cast<size_t>(exl3_r) * max_non_vocab_io * sizeof(__half));
-    const size_t o_exhp = bump(static_cast<size_t>(exl3_r) * max_non_vocab_io * sizeof(__half));
+    const size_t o_exhp = bump(xh_packed_elems * sizeof(__half));
+    const size_t o_ehc = (half_copy_elems > 0u) ? bump(half_copy_elems * sizeof(__half)) : 0u;
+    const size_t o_ehd = (half_desc_bytes > 0u) ? bump(half_desc_bytes) : 0u;
     const size_t o_epart = bump(exl3_partial_elems * sizeof(float));
     const size_t o_edone = bump(io_blocks * sizeof(unsigned));
 
@@ -829,7 +898,6 @@ struct Glm5NextDeviceWorkspace {
     mlp_mid = reinterpret_cast<float*>(base + o_mmid);
     moe_xh_g = reinterpret_cast<__half*>(base + o_mxhg);
     moe_xh_u = reinterpret_cast<__half*>(base + o_mxhu);
-    moe_xh_p = reinterpret_cast<__half*>(base + o_mxhp);
     moe_part_g = reinterpret_cast<float*>(base + o_mpartg);
     moe_part_u = reinterpret_cast<float*>(base + o_mpartu);
     moe_part_g_h = reinterpret_cast<__half*>(base + o_mpartg);
@@ -851,9 +919,14 @@ struct Glm5NextDeviceWorkspace {
     exl3.max_io = max_io;
     exl3.max_in_io = max_non_vocab_io;
     exl3.partial_elems = exl3_partial_elems;
+    exl3.xh_packed_elems = xh_packed_elems;
+    exl3.half_copy_elems = half_copy_elems;
     exl3.exl3_r = exl3_r;
+    exl3.half_desc_max_items = half_desc_max_items;
     exl3.xh = reinterpret_cast<__half*>(base + o_exh);
     exl3.xh_packed = reinterpret_cast<__half*>(base + o_exhp);
+    exl3.half_copy = (half_copy_elems > 0u) ? reinterpret_cast<__half*>(base + o_ehc) : nullptr;
+    exl3.half_desc = (half_desc_bytes > 0u) ? reinterpret_cast<void*>(base + o_ehd) : nullptr;
     exl3.partial = reinterpret_cast<float*>(base + o_epart);
     exl3.done = reinterpret_cast<unsigned*>(base + o_edone);
   }

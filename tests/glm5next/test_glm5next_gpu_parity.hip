@@ -1,10 +1,19 @@
 // Live gfx1151 GPU parity test for GLM-5.3-Flash (glm5_next) Wave32 kernels + tiny end-to-end forward pass
 // (mHC, KDA decode + prefill, NoPE MLA absorbed + decompressed, FP8 E4M3FN latent KV, DSA indexer,
 //  sigmoid noaux_tc MoE + ungated shared expert, MTP layer-45 fusion, and glm5_next_vision tower).
+#ifndef MODULAR_BUILD
+#define MODULAR_BUILD 1
+#endif
+#ifndef MODULAR_SKIP_SHARED_GLOBALS
+#define MODULAR_SKIP_SHARED_GLOBALS 1
+#endif
+
 #include "../../engine/model/glm5next/cpu_ref.h"
+#include "../../engine/model/glm5next/gpu_exl3_kernels.h"
 #include "../../engine/model/glm5next/gpu_kda_kernels.h"
 #include "../../engine/model/glm5next/gpu_mhc_kernels.h"
 #include "../../engine/model/glm5next/gpu_mla_dsa_kernels.h"
+#include "../../engine/model/glm5next/gpu_model.h"
 #include "../../engine/model/glm5next/gpu_moe_kernels.h"
 #include "../../engine/model/glm5next/gpu_vision_kernels.h"
 #include "../../engine/model/glm5next/vision_ref.h"
@@ -933,7 +942,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
                        d_wuk.ptr, T, nh, Dq, R, d_qabs.ptr);
     hipLaunchKernelGGL(Glm5NextMlaFlashCausalWmmaKernel, dim3(nh, (T + 15) / 16), dim3(256), 0, nullptr, d_qabs.ptr,
                        d_kv.ptr, d_ksc.ptr, 0, T, nh, Dq, d_olat.ptr);
-    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (T + 31) / 32, nh), dim3(128), 0, nullptr,
+    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (T + 63) / 64, nh), dim3(128), 0, nullptr,
                        d_olat.ptr, d_wuv.ptr, T, nh, Dv, R, d_out.ptr);
     HIP_CHECK(hipDeviceSynchronize());
     CheckParity("FlashMLA Causal WMMA end-to-end (T=40, R=512)", MaxAbsDiff(cpu_causal, d_out.ToHost()), 2.0e-2f);
@@ -972,7 +981,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
     hipLaunchKernelGGL(Glm5NextMlaFlashSparseWmmaKernel, dim3(nh / 16, qb), dim3(256), 0, nullptr,
                        d_qabs.ptr + size_t(bpos0) * nh * R, d_kv.ptr, d_ksc.ptr, d_selb.ptr, d_nselb.ptr, qb, nh, Dq,
                        topk, d_sp_olat.ptr);
-    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (qb + 31) / 32, nh), dim3(128), 0, nullptr,
+    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (qb + 63) / 64, nh), dim3(128), 0, nullptr,
                        d_sp_olat.ptr, d_wuv.ptr, qb, nh, Dv, R, d_sp_out.ptr);
     HIP_CHECK(hipDeviceSynchronize());
 
@@ -1038,7 +1047,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
 
     // 5. Phase 6B: 64-head Shared-KV FlashMLA (Causal + Sparse) with BF16 q_abs + Single-Pass F16 mHC Prefill!
     {
-      const int nh64 = 64, T64 = 18, Dq64 = 32, Dv64 = 64, R64 = 512, topk64 = 12;
+      const int nh64 = 64, T64 = 18, Dq64 = 32, Dv64 = 128, R64 = 512, topk64 = 12;
       const auto Q64 = RandVec(rng, size_t(T64 * nh64 * Dq64), -0.35f, 0.35f);
       const auto Ckv64 = RandVec(rng, size_t(T64 * R64), -0.35f, 0.35f);
       const auto Wuk64_f = RandVec(rng, size_t(nh64 * Dq64 * R64), -0.15f, 0.15f);
@@ -1090,20 +1099,504 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
       DevBuf<uint16_t> dqabs64(size_t(T64 * nh64 * R64));
       DevBuf<int> dsel64(h_sel64), dnsel64(h_nsel64);
 
-      hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, dim3(R64 / 64, (T64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, dim3(R64 / 128, (T64 + 63) / 64, nh64), dim3(256), 0, nullptr,
                          dq64.ptr, dwuk64.ptr, T64, nh64, Dq64, R64, dqabs64.ptr);
       hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaKernel, dim3(T64), dim3(512), 0, nullptr, dqabs64.ptr, dkv64.ptr,
                          dksc64.ptr, nullptr, nullptr, 0, T64, 0, Dq64, dolat64.ptr);
-      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (T64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (T64 + 63) / 64, nh64), dim3(128), 0, nullptr,
                          dolat64.ptr, dwuv64.ptr, T64, nh64, Dv64, R64, dout64.ptr);
       hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaKernel, dim3(qb64), dim3(512), 0, nullptr,
                          dqabs64.ptr + size_t(b0_64) * nh64 * R64, dkv64.ptr, dksc64.ptr, dsel64.ptr, dnsel64.ptr,
                          b0_64, qb64, topk64, Dq64, dsolat64.ptr);
-      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (qb64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (qb64 + 63) / 64, nh64), dim3(128), 0, nullptr,
                          dsolat64.ptr, dwuv64.ptr, qb64, nh64, Dv64, R64, dsout64.ptr);
+      // Direct FP16 o_lat + 64x128 UnabsorbVWmmaF16Kernel parity check (4x lower o_lat DRAM traffic).
+      DevBuf<__half> dolat64_h(size_t(T64 * nh64 * R64));
+      DevBuf<float> dout64_f16(size_t(T64 * nh64 * Dv64));
+      hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16Kernel, dim3(T64), dim3(512), 0, nullptr, dqabs64.ptr, dkv64.ptr,
+                         dksc64.ptr, nullptr, nullptr, 0, T64, 0, Dq64, dolat64_h.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaF16Kernel, dim3(Dv64 / 128, (T64 + 63) / 64, nh64), dim3(256), 0, nullptr,
+                         dolat64_h.ptr, dwuv64.ptr, T64, nh64, Dv64, R64, dout64_f16.ptr);
       HIP_CHECK(hipDeviceSynchronize());
       CheckParity("FlashMLA 64-Head Shared-KV Causal (T=18, R=512)", MaxAbsDiff(cpu_c64, dout64.ToHost()), 2.0e-2f);
+      CheckParity("FlashMLA 64-Head Shared-KV Causal F16-olat (T=18, R=512)", MaxAbsDiff(cpu_c64, dout64_f16.ToHost()),
+                  2.0e-2f);
       CheckParity("FlashMLA 64-Head Shared-KV Sparse (qb=3, R=512)", MaxAbsDiff(cpu_s64, dsout64.ToHost()), 2.0e-2f);
+
+      // Phase 7: BF16 WMMA DSA block scorer (32 heads x 128 dim) vs scalar batch reference.
+      {
+        const int qb_d = 4, kp_d = 4, pos0_d = 400, idx_h_d = 32, idx_d_d = 128;
+        const int max_nb = (pos0_d + qb_d + kp_d - 1) / kp_d;
+        const int stride_d = max_nb + 16;
+        const auto q_idx = RandVec(rng, size_t(qb_d * idx_h_d * idx_d_d), -0.5f, 0.5f);
+        const auto w_idx = RandVec(rng, size_t(qb_d * idx_h_d), -0.5f, 0.5f);
+        const auto kpool_f = RandVec(rng, size_t(max_nb * idx_d_d), -0.5f, 0.5f);
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+          uint32_t u = 0;
+          std::memcpy(&u, &f, 4);
+          return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+        std::vector<uint16_t> kpool_b(kpool_f.size());
+        for (size_t i = 0; i < kpool_f.size(); ++i) kpool_b[i] = f32_to_bf16(kpool_f[i]);
+        DevBuf<float> dq_i(q_idx), dw_i(w_idx), dsc_ref(size_t(qb_d * stride_d)), dsc_wmma(size_t(qb_d * stride_d));
+        DevBuf<uint16_t> dkp(kpool_b);
+        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(max_nb), dim3(256), 0, nullptr, dq_i.ptr, dw_i.ptr,
+                           dkp.ptr, qb_d, pos0_d, kp_d, max_nb, stride_d, idx_h_d, idx_d_d, dsc_ref.ptr);
+        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16Kernel, dim3((max_nb + 63) / 64, qb_d), dim3(256), 0, nullptr,
+                           dq_i.ptr, dw_i.ptr, dkp.ptr, qb_d, pos0_d, kp_d, max_nb, stride_d, dsc_wmma.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto href = dsc_ref.ToHost();
+        const auto hwmma = dsc_wmma.ToHost();
+        float max_d = 0.0f;
+        for (int q = 0; q < qb_d; ++q) {
+          const int nb_q = (pos0_d + q + 1 + kp_d - 1) / kp_d;
+          for (int b = 0; b < nb_q; ++b) {
+            max_d = std::max(max_d, std::fabs(href[size_t(q) * stride_d + b] - hwmma[size_t(q) * stride_d + b]));
+          }
+        }
+        CheckParity("Phase 7 DSA ScoreBlocks WMMA BF16 (32h x 128d)", max_d, 2.0e-2f);
+      }
+
+      // Phase 7 (C1 + M1): 8-wave 64x128 LinearF16Wmma (O=512, O=200, O=64) + Fused KdaFbLogDecayWmma
+      // checked directly against cpu_ref.h::KdaLogDecay AND unfused LinearF16Wmma + Glm5NextKdaLogDecayKernel
+      // across lower_bound=-5.0f, lower_bound=0.0f, and dt_bias_per_head=1!
+      {
+        const int T_f = 70, in_f = 64, nh_f = 4, hd_f = 128, kw_f = nh_f * hd_f;
+        const auto x_f = RandVec(rng, size_t(T_f * in_f), -0.4f, 0.4f);
+        const auto w_f = RandVec(rng, size_t(kw_f * in_f), -0.3f, 0.3f);
+        const auto alog_f = RandVec(rng, size_t(nh_f), -1.0f, 0.4f);
+        const auto dtb_f = RandVec(rng, size_t(kw_f), -0.8f, 0.8f);
+        const auto dtb_h = RandVec(rng, size_t(nh_f), -0.8f, 0.8f);
+        std::vector<__half> w_fh(w_f.size());
+        for (size_t i = 0; i < w_f.size(); ++i) w_fh[i] = __float2half(w_f[i]);
+        std::vector<float> cpu_lin(size_t(T_f * kw_f), 0.0f);
+        std::vector<float> cpu_lg_neg(size_t(T_f * kw_f), 0.0f), cpu_lg_zero(size_t(T_f * kw_f), 0.0f),
+            cpu_lg_ph(size_t(T_f * kw_f), 0.0f);
+        for (int t = 0; t < T_f; ++t) {
+          for (int o = 0; o < kw_f; ++o) {
+            float acc = 0.0f;
+            for (int k = 0; k < in_f; ++k) {
+              acc += __half2float(__float2half(x_f[size_t(t) * in_f + k])) * __half2float(w_fh[size_t(o) * in_f + k]);
+            }
+            const size_t idx = size_t(t) * kw_f + o;
+            const int h = o / hd_f;
+            cpu_lin[idx] = acc;
+            cpu_lg_neg[idx] = KdaLogDecay(acc, alog_f[h], dtb_f[o], -5.0f);
+            cpu_lg_zero[idx] = KdaLogDecay(acc, alog_f[h], dtb_f[o], 0.0f);
+            cpu_lg_ph[idx] = KdaLogDecay(acc, alog_f[h], dtb_h[h], -5.0f);
+          }
+        }
+        DevBuf<float> dx_f(x_f), dalog(alog_f), ddtb(dtb_f), ddtb_h(dtb_h), dlin(size_t(T_f * kw_f));
+        DevBuf<float> dlg_neg(size_t(T_f * kw_f)), dlg_zero(size_t(T_f * kw_f)), dlg_ph(size_t(T_f * kw_f));
+        DevBuf<float> dlg_unfused_neg(size_t(T_f * kw_f)), dlg_unfused_zero(size_t(T_f * kw_f)),
+            dlg_unfused_ph(size_t(T_f * kw_f));
+        DevBuf<__half> dw_f(w_fh);
+        const dim3 g_kw((kw_f + 127) / 128, (T_f + 63) / 64);
+        const unsigned lg_blks = static_cast<unsigned>((size_t(T_f) * size_t(kw_f) + 255u) / 256u);
+        hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, g_kw, dim3(256), 0, nullptr,
+                           dw_f.ptr, dx_f.ptr, T_f, kw_f, in_f, dlin.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaFbLogDecayWmmaKernel, g_kw, dim3(256), 0, nullptr,
+                           dw_f.ptr, dx_f.ptr, dalog.ptr, ddtb.ptr, T_f, in_f, nh_f, hd_f, 0, -5.0f, dlg_neg.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(lg_blks), dim3(256), 0, nullptr,
+                           dlin.ptr, dalog.ptr, ddtb.ptr, T_f, nh_f, hd_f, 0, -5.0f, dlg_unfused_neg.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaFbLogDecayWmmaKernel, g_kw, dim3(256), 0, nullptr,
+                           dw_f.ptr, dx_f.ptr, dalog.ptr, ddtb.ptr, T_f, in_f, nh_f, hd_f, 0, 0.0f, dlg_zero.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(lg_blks), dim3(256), 0, nullptr,
+                           dlin.ptr, dalog.ptr, ddtb.ptr, T_f, nh_f, hd_f, 0, 0.0f, dlg_unfused_zero.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaFbLogDecayWmmaKernel, g_kw, dim3(256), 0, nullptr,
+                           dw_f.ptr, dx_f.ptr, dalog.ptr, ddtb_h.ptr, T_f, in_f, nh_f, hd_f, 1, -5.0f, dlg_ph.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(lg_blks), dim3(256), 0, nullptr,
+                           dlin.ptr, dalog.ptr, ddtb_h.ptr, T_f, nh_f, hd_f, 1, -5.0f, dlg_unfused_ph.ptr);
+        // Non-128-multiple O=200 and sub-128 O=64 LinearF16Wmma boundary checks.
+        for (int O_b : {200, 64}) {
+          std::vector<float> cpu_ob(size_t(T_f * O_b), 0.0f);
+          for (int t = 0; t < T_f; ++t) {
+            for (int o = 0; o < O_b; ++o) cpu_ob[size_t(t) * O_b + o] = cpu_lin[size_t(t) * kw_f + o];
+          }
+          DevBuf<float> dob(size_t(T_f * O_b));
+          hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, dim3((O_b + 127) / 128, (T_f + 63) / 64), dim3(256), 0,
+                             nullptr, dw_f.ptr, dx_f.ptr, T_f, O_b, in_f, dob.ptr);
+          HIP_CHECK(hipDeviceSynchronize());
+          CheckParity(O_b == 200 ? "Phase 7 LinearF16Wmma 64x128 (T=70, O=200)"
+                                 : "Phase 7 LinearF16Wmma 64x128 (T=70, O=64)",
+                      MaxAbsDiff(cpu_ob, dob.ToHost()), 5.0e-3f);
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity("Phase 7 LinearF16Wmma 64x128 (T=70, O=512)", MaxAbsDiff(cpu_lin, dlin.ToHost()), 5.0e-3f);
+        CheckParity("C1 KdaFbLogDecayWmma (lb=-5) vs KdaLogDecay CPU", MaxAbsDiff(cpu_lg_neg, dlg_neg.ToHost()), 5.0e-3f);
+        CheckParity("C1 KdaFbLogDecayWmma (lb=-5) vs Unfused GPU", MaxAbsDiff(dlg_unfused_neg.ToHost(), dlg_neg.ToHost()),
+                    1.0e-5f);
+        CheckParity("C1 KdaFbLogDecayWmma (lb=0) vs KdaLogDecay CPU", MaxAbsDiff(cpu_lg_zero, dlg_zero.ToHost()), 5.0e-3f);
+        CheckParity("C1 KdaFbLogDecayWmma (lb=0) vs Unfused GPU", MaxAbsDiff(dlg_unfused_zero.ToHost(), dlg_zero.ToHost()),
+                    1.0e-5f);
+        CheckParity("C1 KdaFbLogDecayWmma (dt_bias_per_head=1) vs CPU", MaxAbsDiff(cpu_lg_ph, dlg_ph.ToHost()), 5.0e-3f);
+        CheckParity("C1 KdaFbLogDecayWmma (dt_bias_per_head=1) vs Unfused",
+                    MaxAbsDiff(dlg_unfused_ph.ToHost(), dlg_ph.ToHost()), 1.0e-5f);
+      }
+
+      // M1: AbsorbQWmmaBf16 + Flash64HeadWmmaF16 + UnabsorbVWmmaF16 crossing T=64 tile boundary (T=70)!
+      {
+        const int nh70 = 64, T70 = 70, Dq70 = 32, Dv70 = 128, R70 = 512;
+        const auto Q70 = RandVec(rng, size_t(T70 * nh70 * Dq70), -0.35f, 0.35f);
+        const auto Ckv70 = RandVec(rng, size_t(T70 * R70), -0.35f, 0.35f);
+        const auto Wuk70_f = RandVec(rng, size_t(nh70 * Dq70 * R70), -0.15f, 0.15f);
+        const auto Wuv70_f = RandVec(rng, size_t(nh70 * Dv70 * R70), -0.15f, 0.15f);
+        std::vector<__half> Wuk70_h(Wuk70_f.size()), Wuv70_h(Wuv70_f.size());
+        std::vector<float> Wuk70_q(Wuk70_f.size()), Wuv70_q(Wuv70_f.size());
+        for (size_t i = 0; i < Wuk70_f.size(); ++i) { Wuk70_h[i] = __float2half(Wuk70_f[i]); Wuk70_q[i] = __half2float(Wuk70_h[i]); }
+        for (size_t i = 0; i < Wuv70_f.size(); ++i) { Wuv70_h[i] = __float2half(Wuv70_f[i]); Wuv70_q[i] = __half2float(Wuv70_h[i]); }
+        std::vector<uint8_t> kv70_fp8(size_t(T70 * R70));
+        std::vector<float> kv70_sc(T70), kv70_deq(size_t(T70 * R70));
+        for (int t = 0; t < T70; ++t) {
+          QuantizeLatentKvFp8(Ckv70.data() + size_t(t) * R70, R70, kv70_fp8.data() + size_t(t) * R70, &kv70_sc[t]);
+          DequantizeLatentKvFp8(kv70_fp8.data() + size_t(t) * R70, kv70_sc[t], R70, kv70_deq.data() + size_t(t) * R70);
+        }
+        DevBuf<float> dq70(Q70), dksc70(kv70_sc), dout70(size_t(T70 * nh70 * Dv70));
+        DevBuf<__half> dwuk70(Wuk70_h), dwuv70(Wuv70_h), dolat70_h(size_t(T70 * nh70 * R70));
+        DevBuf<uint8_t> dkv70(kv70_fp8);
+        DevBuf<uint16_t> dqabs70(size_t(T70 * nh70 * R70));
+        hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, dim3(R70 / 128, (T70 + 63) / 64, nh70), dim3(256), 0, nullptr,
+                           dq70.ptr, dwuk70.ptr, T70, nh70, Dq70, R70, dqabs70.ptr);
+        hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16Kernel, dim3(T70), dim3(512), 0, nullptr, dqabs70.ptr, dkv70.ptr,
+                           dksc70.ptr, nullptr, nullptr, 0, T70, 0, Dq70, dolat70_h.ptr);
+        hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaF16Kernel, dim3(Dv70 / 128, (T70 + 63) / 64, nh70), dim3(256), 0, nullptr,
+                           dolat70_h.ptr, dwuv70.ptr, T70, nh70, Dv70, R70, dout70.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto h_out70 = dout70.ToHost();
+        float max_e70 = 0.0f;
+        for (int t : {0, 15, 63, 64, 69}) {
+          std::vector<int> sel(size_t(t + 1));
+          std::iota(sel.begin(), sel.end(), 0);
+          std::vector<float> cpu_row(size_t(nh70 * Dv70), 0.0f);
+          MlaAbsorbedDecode(Q70.data() + size_t(t) * nh70 * Dq70, kv70_deq.data(), Wuk70_q.data(), Wuv70_q.data(), nh70,
+                            Dq70, Dv70, R70, sel, cpu_row.data());
+          for (size_t i = 0; i < cpu_row.size(); ++i) {
+            max_e70 = std::max(max_e70, std::fabs(cpu_row[i] - h_out70[size_t(t) * nh70 * Dv70 + i]));
+          }
+        }
+        CheckParity("M1 AbsorbQ/Flash64F16/UnabsorbVF16 tile boundary (T=70)", max_e70, 2.0e-2f);
+      }
+
+      // M1: Multi-slot 1-launch KdaDecodeGateNormBatchBf16Kernel at B=8, unequal tc[b], non-null snap0/1/2 (uint4 @ hd=128)!
+      {
+        const int B_k = 8, nh_k = 2, hd_k = 128, kw_k = nh_k * hd_k;
+        const int tc_arr[8] = {1, 2, 3, 4, 1, 3, 2, 4};
+        int off_arr[8];
+        int T_k = 0;
+        for (int b = 0; b < B_k; ++b) { off_arr[b] = T_k; T_k += tc_arr[b]; }
+        const auto qk = RandVec(rng, size_t(T_k * kw_k), -0.3f, 0.3f);
+        const auto kk = RandVec(rng, size_t(T_k * kw_k), -0.3f, 0.3f);
+        const auto vk = RandVec(rng, size_t(T_k * kw_k), -0.3f, 0.3f);
+        const auto lgk = RandVec(rng, size_t(T_k * kw_k), -1.0f, -0.05f);
+        const auto bk = RandVec(rng, size_t(T_k * nh_k), 0.1f, 0.9f);
+        const auto gk = RandVec(rng, size_t(T_k * kw_k), -0.5f, 0.5f);
+        const auto onk = RandVec(rng, size_t(hd_k), 0.8f, 1.2f);
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+          uint32_t u = 0;
+          std::memcpy(&u, &f, 4);
+          return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+        const size_t s_elems = size_t(nh_k * hd_k * hd_k);
+        std::vector<uint16_t> s_init_all(size_t(B_k) * s_elems);
+        for (size_t i = 0; i < s_init_all.size(); ++i) s_init_all[i] = f32_to_bf16(0.01f * float((i % 23) - 11));
+        DevBuf<float> dqk(qk), dkk(kk), dvk(vk), dlgk(lgk), dbk(bk), dgk(gk), donk(onk);
+        DevBuf<float> dout_ref(size_t(T_k * kw_k)), dout_bat(size_t(T_k * kw_k));
+        DevBuf<uint16_t> ds_ref(s_init_all), ds_bat(s_init_all);
+        std::vector<uint16_t> z_snaps(size_t(B_k) * s_elems, 0u);
+        DevBuf<uint16_t> dsnap0_r(z_snaps), dsnap1_r(z_snaps), dsnap2_r(z_snaps);
+        DevBuf<uint16_t> dsnap0_b(z_snaps), dsnap1_b(z_snaps), dsnap2_b(z_snaps);
+        const float sc_k = 1.0f / std::sqrt(float(hd_k));
+        Glm5NextKdaBatchSlotArgs kargs{};
+        for (int b = 0; b < B_k; ++b) {
+          const int off_b = off_arr[b];
+          const int tc_b = tc_arr[b];
+          hipLaunchKernelGGL(Glm5NextKdaDecodeGateNormBf16Kernel, dim3(nh_k), dim3(128), 0, nullptr,
+                             dqk.ptr + size_t(off_b) * kw_k, dkk.ptr + size_t(off_b) * kw_k,
+                             dvk.ptr + size_t(off_b) * kw_k, dlgk.ptr + size_t(off_b) * kw_k,
+                             dbk.ptr + size_t(off_b) * nh_k, dgk.ptr + size_t(off_b) * kw_k, donk.ptr, tc_b, nh_k, hd_k,
+                             1, sc_k, 1e-6f, ds_ref.ptr + size_t(b) * s_elems, dout_ref.ptr + size_t(off_b) * kw_k,
+                             dsnap0_r.ptr + size_t(b) * s_elems, dsnap1_r.ptr + size_t(b) * s_elems,
+                             dsnap2_r.ptr + size_t(b) * s_elems);
+          kargs.state_bf16[b] = ds_bat.ptr + size_t(b) * s_elems;
+          kargs.snap0[b] = dsnap0_b.ptr + size_t(b) * s_elems;
+          kargs.snap1[b] = dsnap1_b.ptr + size_t(b) * s_elems;
+          kargs.snap2[b] = dsnap2_b.ptr + size_t(b) * s_elems;
+          kargs.off[b] = off_b;
+          kargs.tc[b] = tc_b;
+        }
+        hipLaunchKernelGGL(Glm5NextKdaDecodeGateNormBatchBf16Kernel, dim3(nh_k, B_k), dim3(128), 0, nullptr,
+                           dqk.ptr, dkk.ptr, dvk.ptr, dlgk.ptr, dbk.ptr, dgk.ptr, donk.ptr, kargs, B_k, nh_k, hd_k, 1,
+                           sc_k, 1e-6f, dout_bat.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity("M1 KdaDecodeGateNormBatch B=8 unequal tc bit-exact out",
+                    MaxAbsDiff(dout_ref.ToHost(), dout_bat.ToHost()), 0.0f);
+        auto max_u16_diff = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) -> float {
+          for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) return 1.0f;
+          return 0.0f;
+        };
+        CheckParity("M1 KdaDecodeGateNormBatch B=8 final state bit-exact",
+                    max_u16_diff(ds_ref.ToHost(), ds_bat.ToHost()), 0.0f);
+        CheckParity("M1 KdaDecodeGateNormBatch B=8 snap0/1/2 bit-exact",
+                    std::max({max_u16_diff(dsnap0_r.ToHost(), dsnap0_b.ToHost()),
+                              max_u16_diff(dsnap1_r.ToHost(), dsnap1_b.ToHost()),
+                              max_u16_diff(dsnap2_r.ToHost(), dsnap2_b.ToHost())}),
+                    0.0f);
+      }
+
+      // M1: Glm5NextExl3StreamGemvKernel<8>/<16> (S=2, S=4, K=6, bias!=null, out_stride>out_dim, rows=8,16,17) == R=1 bit-exact!
+      {
+        const int I_e = 512, O_e = 256, O_st = O_e + 32, K_e = 6;
+        const int A_e = I_e / 16, B_e = O_e / 16, T_e = 8 * K_e;
+        std::vector<uint32_t> h_tiles(size_t(B_e) * size_t(A_e) * size_t(T_e));
+        for (size_t i = 0; i < h_tiles.size(); ++i) h_tiles[i] = static_cast<uint32_t>(rng());
+        const auto h_suh_f = RandVec(rng, size_t(I_e), 0.7f, 1.3f);
+        const auto h_svh_f = RandVec(rng, size_t(O_e), 0.7f, 1.3f);
+        const auto h_bias = RandVec(rng, size_t(O_e), -0.25f, 0.25f);
+        std::vector<__half> h_suh(I_e), h_svh(O_e);
+        for (int i = 0; i < I_e; ++i) h_suh[i] = __float2half(h_suh_f[i]);
+        for (int i = 0; i < O_e; ++i) h_svh[i] = __float2half(h_svh_f[i]);
+        const auto h_x17 = RandVec(rng, size_t(17 * I_e), -0.4f, 0.4f);
+
+        DevBuf<uint32_t> d_tiles(h_tiles);
+        DevBuf<__half> d_suh(h_suh), d_svh(h_svh), d_xh(size_t(17 * I_e));
+        DevBuf<float> d_bias(h_bias), d_x17(h_x17);
+        DevBuf<float> d_part(size_t(17 * 4 * O_e));
+        std::vector<unsigned> z_done(size_t(O_e / 128), 0u);
+        DevBuf<unsigned> d_done(z_done);
+        Glm5NextLinearRef lin{I_e, O_e, K_e, d_tiles.ptr, d_suh.ptr, d_svh.ptr, nullptr, d_bias.ptr};
+        Glm5NextExl3Scratch sc{};
+        sc.xh = d_xh.ptr;
+        sc.partial = d_part.ptr;
+        sc.done = d_done.ptr;
+        sc.max_io = size_t(O_e);
+        sc.max_in_io = size_t(I_e);
+        sc.partial_elems = size_t(17 * 4 * O_e);
+        sc.exl3_r = 17;
+
+        // Direct S=2 and S=4 StreamGemvKernel<8> (rows=8) and <16> (rows=16) vs R=1 with identical S!
+        for (int S_t : {2, 4}) {
+          DevBuf<float> d_ref16(size_t(16 * O_st));
+          for (int r = 0; r < 16; ++r) {
+            hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3((I_e / 128 + 7) / 8), dim3(256), 0, nullptr,
+                               d_x17.ptr + size_t(r) * I_e, d_suh.ptr, d_xh.ptr, 1, I_e);
+            const size_t lds_1 = size_t((A_e / S_t) * 8) * sizeof(uint32_t);
+            hipLaunchKernelGGL((Glm5NextExl3FusedGemvKernel<1, false>), dim3(O_e / 128, S_t), dim3(256), lds_1, nullptr,
+                               d_tiles.ptr, d_suh.ptr, d_svh.ptr, d_bias.ptr, d_x17.ptr + size_t(r) * I_e, d_xh.ptr,
+                               d_part.ptr, d_done.ptr, d_ref16.ptr + size_t(r) * O_st, I_e, O_e, O_st, K_e, S_t);
+          }
+          HIP_CHECK(hipDeviceSynchronize());
+          const auto h_ref16 = d_ref16.ToHost();
+          for (int n_rows : {8, 16}) {
+            DevBuf<float> d_str(size_t(n_rows * O_st));
+            hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3((n_rows * (I_e / 128) + 7) / 8), dim3(256), 0, nullptr,
+                               d_x17.ptr, d_suh.ptr, d_xh.ptr, n_rows, I_e);
+            if (n_rows <= 8) {
+              hipLaunchKernelGGL(Glm5NextExl3StreamGemvKernel<8>, dim3(O_e / 128, S_t), dim3(256), 0, nullptr,
+                                 d_tiles.ptr, d_svh.ptr, d_bias.ptr, d_xh.ptr, d_part.ptr, d_done.ptr, d_str.ptr,
+                                 I_e, O_e, O_st, K_e, S_t, n_rows);
+            } else {
+              hipLaunchKernelGGL(Glm5NextExl3StreamGemvKernel<16>, dim3(O_e / 128, S_t), dim3(256), 0, nullptr,
+                                 d_tiles.ptr, d_svh.ptr, d_bias.ptr, d_xh.ptr, d_part.ptr, d_done.ptr, d_str.ptr,
+                                 I_e, O_e, O_st, K_e, S_t, n_rows);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            const auto h_str = d_str.ToHost();
+            float md = 0.0f;
+            for (int r = 0; r < n_rows; ++r) {
+              for (int c = 0; c < O_e; ++c) {
+                md = std::max(md, std::fabs(h_ref16[size_t(r) * O_st + c] - h_str[size_t(r) * O_st + c]));
+              }
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "M1 StreamGemv<%d> S=%d rows=%d K=6 bias+stride == R=1",
+                          n_rows <= 8 ? 8 : 16, S_t, n_rows);
+            CheckParity(lbl, md, 0.0f);
+          }
+        }
+        // Launcher check for rows=17 (16 + 1 split) with exact_decode=true vs R=1.
+        DevBuf<float> d_ref17(size_t(17 * O_st)), d_out17(size_t(17 * O_st));
+        for (int r = 0; r < 17; ++r) {
+          LaunchGlm5NextLinear(lin, d_x17.ptr + size_t(r) * I_e, 1, O_st, d_ref17.ptr + size_t(r) * O_st, sc, nullptr, true);
+        }
+        LaunchGlm5NextLinear(lin, d_x17.ptr, 17, O_st, d_out17.ptr, sc, nullptr, true);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto hr17 = d_ref17.ToHost(), ho17 = d_out17.ToHost();
+        float md17 = 0.0f;
+        for (int r = 0; r < 17; ++r) {
+          for (int c = 0; c < O_e; ++c) md17 = std::max(md17, std::fabs(hr17[size_t(r) * O_st + c] - ho17[size_t(r) * O_st + c]));
+        }
+        CheckParity("M1 LaunchGlm5NextLinear exact_decode rows=17 == R=1", md17, 0.0f);
+      }
+
+      // M1: Glm5NextMoeGroupedWmmaHalfKernel (RM=8) + GroupedIn + GroupedMid across live=2..8 AND cnt=145 (K=25 & K=35)
+      //     AND Glm5NextMoeDedupSmallBatchKernel + DedupHalfGemv at T=16 (n_tk=128, cnt in 9..16) == R=1 bit-exact!
+      {
+        const int H_m = 256, I_m = 128, E_m = 10;
+        const int A_h = H_m / 16, B_i = I_m / 16, A_i = I_m / 16, B_h = H_m / 16;
+        const int T25 = crucible::TileDwords(25), T35 = crucible::TileDwords(35);
+        std::vector<uint32_t> t_gu25(size_t(B_i) * A_h * T25), t_gu35(size_t(B_i) * A_h * T35);
+        std::vector<uint32_t> t_dn25(size_t(B_h) * A_i * T25), t_dn35(size_t(B_h) * A_i * T35);
+        for (auto& w : t_gu25) w = static_cast<uint32_t>(rng());
+        for (auto& w : t_gu35) w = static_cast<uint32_t>(rng());
+        for (auto& w : t_dn25) w = static_cast<uint32_t>(rng());
+        for (auto& w : t_dn35) w = static_cast<uint32_t>(rng());
+        std::vector<__half> sh_h(H_m), sh_i(I_m);
+        for (int i = 0; i < H_m; ++i) sh_h[i] = __float2half(0.12f + 0.04f * float(i & 7) / 7.0f);
+        for (int i = 0; i < I_m; ++i) sh_i[i] = __float2half(0.12f + 0.04f * float(i & 7) / 7.0f);
+        DevBuf<uint32_t> d_gu25(t_gu25), d_gu35(t_gu35), d_dn25(t_dn25), d_dn35(t_dn35);
+        DevBuf<__half> d_sh_h(sh_h), d_sh_i(sh_i);
+
+        // Even experts use K=25, odd experts use K=35 so both half-widths exercise live=2..8 AND cnt=145!
+        std::vector<Glm5NextDeviceExpert> h_exps(E_m);
+        for (int e = 0; e < E_m; ++e) {
+          const bool is35 = (e & 1) != 0;
+          const int lk = is35 ? 35 : 25;
+          h_exps[e].gate = Glm5NextLinearRef{H_m, I_m, lk, is35 ? d_gu35.ptr : d_gu25.ptr, d_sh_h.ptr, d_sh_i.ptr, nullptr, nullptr};
+          h_exps[e].up = h_exps[e].gate;
+          h_exps[e].down = Glm5NextLinearRef{I_m, H_m, lk, is35 ? d_dn35.ptr : d_dn25.ptr, d_sh_i.ptr, d_sh_h.ptr, nullptr, nullptr};
+        }
+        DevBuf<Glm5NextDeviceExpert> d_exps(h_exps);
+
+        // Build routing with counts: e0(K25)=20 (live=2), e1(K35)=36 (live=3), e2(K25)=52 (live=4), e3(K35)=68 (live=5),
+        // e4(K25)=84 (live=6), e5(K35)=100 (live=7), e6(K25)=120 (live=8), e7(K35)=145 (m0=0..128 + m0=128..145),
+        // e8(K25)=145 (m0=0..128 + m0=128..145), e9(K35)=22 (live=2) -> total tk = 792 = 99 tokens x K=8!
+        const int target_cnts[10] = {20, 36, 52, 68, 84, 100, 120, 145, 145, 22};
+        const int T_grp = 99, K_grp = 8, tk_grp = T_grp * K_grp;
+        std::vector<int> h_ids_grp;
+        h_ids_grp.reserve(tk_grp);
+        for (int e = 0; e < E_m; ++e) {
+          for (int c = 0; c < target_cnts[e]; ++c) h_ids_grp.push_back(e);
+        }
+        const auto h_wt_grp = RandVec(rng, size_t(tk_grp), 0.1f, 0.5f);
+        const auto h_x_grp = RandVec(rng, size_t(T_grp * H_m), -0.35f, 0.35f);
+        DevBuf<int> d_ids_grp(h_ids_grp), d_tok_row(tk_grp), d_exp_row(tk_grp), d_row_tk(tk_grp);
+        DevBuf<int> d_tcnts(4 + 2 * kMoeMaxExperts);
+        const int cap_b = 256;
+        DevBuf<Glm5NextMoeWmmaTask> d_tasks(4 * cap_b);
+        DevBuf<float> d_wt_grp(h_wt_grp), d_x_grp(h_x_grp), d_out_grp(size_t(T_grp * H_m)), d_out_ref(size_t(T_grp * H_m));
+        DevBuf<__half> d_xh_g(size_t(tk_grp * H_m)), d_xh_u(size_t(tk_grp * H_m)), d_xh_d(size_t(tk_grp * I_m));
+        DevBuf<__half> d_pg_h(size_t(tk_grp * I_m)), d_pu_h(size_t(tk_grp * I_m)), d_pd_h(size_t(tk_grp * H_m));
+        DevBuf<float> d_pg_f(size_t(tk_grp * I_m)), d_pu_f(size_t(tk_grp * I_m)), d_pd_f(size_t(tk_grp * H_m));
+
+        // Grouped RM=8 pipeline.
+        hipLaunchKernelGGL(Glm5NextMoeBuildGroupedTasksKernel, dim3(1), dim3(256), 0, nullptr, d_ids_grp.ptr, d_exps.ptr,
+                           T_grp, K_grp, E_m, H_m, I_m, cap_b, d_tok_row.ptr, d_exp_row.ptr, d_row_tk.ptr, d_tasks.ptr,
+                           d_tcnts.ptr);
+        const int* d_es = d_tcnts.ptr + 4;
+        const int* d_ec = d_tcnts.ptr + 4 + kMoeMaxExperts;
+        hipLaunchKernelGGL(Glm5NextMoeGroupedInKernel, dim3((tk_grp * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_x_grp.ptr, d_exps.ptr, d_tok_row.ptr, d_exp_row.ptr, d_es, d_ec, tk_grp, H_m, d_xh_g.ptr, d_xh_u.ptr);
+        const int max_m = E_m + tk_grp / 128;
+        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_m * (I_m / 128)), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_g.ptr, d_pg_h.ptr, H_m, I_m, 0);
+        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_m * (I_m / 128)), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_u.ptr, d_pu_h.ptr, H_m, I_m, 1);
+        hipLaunchKernelGGL(Glm5NextMoeGroupedMidKernel, dim3((tk_grp * (I_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_exp_row.ptr, d_es, d_ec, d_pg_h.ptr, d_pu_h.ptr, tk_grp, I_m, 10.0f, d_xh_d.ptr);
+        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_m * (H_m / 128)), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_tasks.ptr + 2 * cap_b, d_tcnts.ptr + 2, d_xh_d.ptr, d_pd_h.ptr, I_m, H_m, 2);
+        hipLaunchKernelGGL(Glm5NextMoeGroupedCombineKernel, dim3((T_grp * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_ids_grp.ptr, d_wt_grp.ptr, d_row_tk.ptr, d_pd_h.ptr, nullptr, T_grp, K_grp, H_m,
+                           d_out_grp.ptr);
+
+        // Reference single-row EXL3 GEMV MoE pipeline.
+        hipLaunchKernelGGL(Glm5NextMoeExl3InKernel, dim3((tk_grp * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_x_grp.ptr, d_exps.ptr, d_ids_grp.ptr, T_grp, K_grp, H_m, d_xh_g.ptr, d_xh_u.ptr);
+        hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dim3(I_m / 128, tk_grp, 2), dim3(256),
+                           size_t(A_h * 8) * sizeof(uint32_t), nullptr, d_exps.ptr, d_ids_grp.ptr, d_xh_g.ptr, d_xh_u.ptr,
+                           d_pg_f.ptr, d_pu_f.ptr, H_m, I_m, 0, 1);
+        hipLaunchKernelGGL(Glm5NextMoeOutSwiGluDownInKernel, dim3((tk_grp * (I_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_ids_grp.ptr, d_pg_f.ptr, d_pu_f.ptr, T_grp, K_grp, I_m, 10.0f, d_xh_d.ptr, 1);
+        hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dim3(H_m / 128, tk_grp, 1), dim3(256),
+                           size_t(A_i * 8) * sizeof(uint32_t), nullptr, d_exps.ptr, d_ids_grp.ptr, d_xh_d.ptr, d_xh_d.ptr,
+                           d_pd_f.ptr, d_pd_f.ptr, I_m, H_m, 1, 1);
+        hipLaunchKernelGGL(Glm5NextMoeDownOutCombineKernel, dim3((T_grp * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_exps.ptr, d_ids_grp.ptr, d_wt_grp.ptr, d_pd_f.ptr, nullptr, T_grp, K_grp, H_m, d_out_ref.ptr, 1);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto hr_m = d_out_ref.ToHost();
+        const auto hg_m = d_out_grp.ToHost();
+        CheckParity("M1 MoeGroupedWmmaHalf RM=8 (live=2..8 + cnt=145, K=25&35) vs R=1",
+                    MaxAbsDiff(hr_m, hg_m), 1.5e-2f);
+
+        // M1: Dedup T=16 (n_tk=128, cnt in 9..16) == R=1 bit-exact!
+        const int T_dd = 16, K_dd = 8, tk_dd = T_dd * K_dd;
+        std::vector<int> h_ids_dd(tk_dd);
+        // Counts across experts 0..9: {16, 15, 14, 13, 12, 11, 10, 9, 14, 14} = 128!
+        const int dd_cnts[10] = {16, 15, 14, 13, 12, 11, 10, 9, 14, 14};
+        int pos_dd = 0;
+        for (int e = 0; e < 10; ++e) {
+          for (int c = 0; c < dd_cnts[e]; ++c) h_ids_dd[pos_dd++] = e;
+        }
+        DevBuf<int> d_ids_dd(h_ids_dd), d_n_uniq(1);
+        DevBuf<Glm5NextMoeDedupBucket> d_bkts(kGlm5NextMoeDedupMaxBuckets);
+        DevBuf<float> d_pg_dd(size_t(tk_dd * I_m)), d_pu_dd(size_t(tk_dd * I_m));
+        DevBuf<float> d_pg_r1(size_t(tk_dd * I_m)), d_pu_r1(size_t(tk_dd * I_m));
+        hipLaunchKernelGGL(Glm5NextMoeExl3InKernel, dim3((tk_dd * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
+                           d_x_grp.ptr, d_exps.ptr, d_ids_dd.ptr, T_dd, K_dd, H_m, d_xh_g.ptr, d_xh_u.ptr);
+        hipLaunchKernelGGL(Glm5NextMoeDedupSmallBatchKernel, dim3(1), dim3(64), 0, nullptr,
+                           d_ids_dd.ptr, tk_dd, d_bkts.ptr, d_n_uniq.ptr);
+        hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel, dim3(I_m / 128, tk_dd, 2), dim3(256),
+                           ((A_h & 15) == 0) ? 0u : size_t(4 * A_h * 8) * sizeof(uint32_t), nullptr, d_exps.ptr,
+                           d_bkts.ptr, d_n_uniq.ptr, d_xh_g.ptr, d_xh_u.ptr, d_pg_dd.ptr, d_pu_dd.ptr, H_m, I_m, 0, 1);
+        hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dim3(I_m / 128, tk_dd, 2), dim3(256),
+                           size_t(A_h * 8) * sizeof(uint32_t), nullptr, d_exps.ptr, d_ids_dd.ptr, d_xh_g.ptr, d_xh_u.ptr,
+                           d_pg_r1.ptr, d_pu_r1.ptr, H_m, I_m, 0, 1);
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity("M1 MoeDedup T=16 (n_tk=128, cnt=9..16, dyn_lds=0) == R=1 bit-exact",
+                    std::max(MaxAbsDiff(d_pg_r1.ToHost(), d_pg_dd.ToHost()),
+                             MaxAbsDiff(d_pu_r1.ToHost(), d_pu_dd.ToHost())),
+                    0.0f);
+
+        // L2: Dedup Half dynamic-LDS fallback path when (span & 15) != 0 (H_odd=384 -> A_odd=24, 24 & 15 == 8).
+        {
+          const int H_odd = 384, I_odd = 128, A_odd = H_odd / 16, B_odd = I_odd / 16;
+          const int T_odd = 4, K_odd = 2, tk_odd = T_odd * K_odd;
+          std::vector<uint32_t> wg25(size_t(A_odd) * size_t(B_odd) * size_t(T25));
+          std::vector<uint32_t> wu25(size_t(A_odd) * size_t(B_odd) * size_t(T25));
+          std::vector<uint32_t> wg35(size_t(A_odd) * size_t(B_odd) * size_t(T35));
+          std::vector<uint32_t> wu35(size_t(A_odd) * size_t(B_odd) * size_t(T35));
+          for (auto& v : wg25) v = static_cast<uint32_t>(rng());
+          for (auto& v : wu25) v = static_cast<uint32_t>(rng());
+          for (auto& v : wg35) v = static_cast<uint32_t>(rng());
+          for (auto& v : wu35) v = static_cast<uint32_t>(rng());
+          auto mk_h = [&](int n) {
+            auto f = RandVec(rng, size_t(n), 0.7f, 1.3f);
+            std::vector<__half> hh(n);
+            for (int i = 0; i < n; ++i) hh[i] = __float2half(f[i]);
+            return hh;
+          };
+          DevBuf<uint32_t> d_wg25(wg25), d_wu25(wu25), d_wg35(wg35), d_wu35(wu35);
+          DevBuf<__half> d_su_o(mk_h(H_odd)), d_sv_o(mk_h(I_odd));
+          std::vector<Glm5NextDeviceExpert> h_exps_odd(2);
+          h_exps_odd[0].gate = Glm5NextLinearRef{H_odd, I_odd, 25, d_wg25.ptr, d_su_o.ptr, d_sv_o.ptr, nullptr, nullptr};
+          h_exps_odd[0].up = Glm5NextLinearRef{H_odd, I_odd, 25, d_wu25.ptr, d_su_o.ptr, d_sv_o.ptr, nullptr, nullptr};
+          h_exps_odd[1].gate = Glm5NextLinearRef{H_odd, I_odd, 35, d_wg35.ptr, d_su_o.ptr, d_sv_o.ptr, nullptr, nullptr};
+          h_exps_odd[1].up = Glm5NextLinearRef{H_odd, I_odd, 35, d_wu35.ptr, d_su_o.ptr, d_sv_o.ptr, nullptr, nullptr};
+          DevBuf<Glm5NextDeviceExpert> d_exps_odd(h_exps_odd);
+          const auto hx_odd = RandVec(rng, size_t(T_odd * H_odd), -0.35f, 0.35f);
+          std::vector<int> h_ids_odd = {0, 1, 0, 1, 0, 1, 0, 1};
+          DevBuf<float> d_x_odd(hx_odd), d_pg_od(size_t(tk_odd * I_odd)), d_pu_od(size_t(tk_odd * I_odd)),
+              d_pg_or(size_t(tk_odd * I_odd)), d_pu_or(size_t(tk_odd * I_odd));
+          DevBuf<__half> d_xhg_o(size_t(tk_odd * H_odd)), d_xhu_o(size_t(tk_odd * H_odd));
+          DevBuf<int> d_ids_odd(h_ids_odd), d_nu_odd(1);
+          DevBuf<Glm5NextMoeDedupBucket> d_bk_odd(kGlm5NextMoeDedupMaxBuckets);
+          hipLaunchKernelGGL(Glm5NextMoeExl3InKernel, dim3((tk_odd * (H_odd / 128) + 7) / 8), dim3(256), 0, nullptr,
+                             d_x_odd.ptr, d_exps_odd.ptr, d_ids_odd.ptr, T_odd, K_odd, H_odd, d_xhg_o.ptr, d_xhu_o.ptr);
+          hipLaunchKernelGGL(Glm5NextMoeDedupSmallBatchKernel, dim3(1), dim3(64), 0, nullptr,
+                             d_ids_odd.ptr, tk_odd, d_bk_odd.ptr, d_nu_odd.ptr);
+          hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel, dim3(I_odd / 128, tk_odd, 2), dim3(256),
+                             size_t(4 * A_odd * 8) * sizeof(uint32_t), nullptr, d_exps_odd.ptr, d_bk_odd.ptr,
+                             d_nu_odd.ptr, d_xhg_o.ptr, d_xhu_o.ptr, d_pg_od.ptr, d_pu_od.ptr, H_odd, I_odd, 0, 1);
+          hipLaunchKernelGGL(Glm5NextMoeExl3HalfGemvKernel, dim3(I_odd / 128, tk_odd, 2), dim3(256),
+                             size_t(A_odd * 8) * sizeof(uint32_t), nullptr, d_exps_odd.ptr, d_ids_odd.ptr,
+                             d_xhg_o.ptr, d_xhu_o.ptr, d_pg_or.ptr, d_pu_or.ptr, H_odd, I_odd, 0, 1);
+          HIP_CHECK(hipDeviceSynchronize());
+          CheckParity("L2 MoeDedupHalf (span=24, (span&15)!=0 dyn LDS) == R=1 bit-exact",
+                      std::max(MaxAbsDiff(d_pg_or.ToHost(), d_pg_od.ToHost()),
+                               MaxAbsDiff(d_pu_or.ToHost(), d_pu_od.ToHost())),
+                      0.0f);
+        }
+      }
 
       // Single-pass F16 mHC prefill vs multi-pass F16 mHC prefill parity.
       const int Tm = 20, Mm = 4, Dm = 128, out_m = 2 * Mm + Mm * Mm;
@@ -1152,6 +1645,310 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
         std::memcpy(&saved_b0, snap_h.data() + 2u * a_tail, sizeof(uint16_t));
         CheckParity("C1 DsaCompressAndSnapAtPos saved_tail_block=0",
                     saved_b0 == 0x3F80u ? 0.0f : 1.0f, 0.0f);
+      }
+
+      // Phase 8 parity tests:
+      // 1. HalfGemmOutKernel<1> + Glm5NextExl3InPackedKernel (T=512 & non-mult-of-128 tail T=530, K=6) vs R=1.
+      for (int Th : {512, 530}) {
+        const int Ih = 256, Oh = 256, Osh = 384;
+        const auto hx = RandVec(rng, size_t(Th * Ih), -0.35f, 0.35f);
+        const auto hsu = RandVec(rng, size_t(Ih), 0.7f, 1.3f);
+        const auto hsv = RandVec(rng, size_t(Oh), 0.7f, 1.3f);
+        std::vector<__half> hsu_h(Ih), hsv_h(Oh);
+        for (int i = 0; i < Ih; ++i) hsu_h[i] = __float2half(hsu[i]);
+        for (int i = 0; i < Oh; ++i) hsv_h[i] = __float2half(hsv[i]);
+        std::vector<uint32_t> htiles(size_t(Ih / 16) * size_t(Oh / 16) * 48u);
+        for (size_t i = 0; i < htiles.size(); ++i) htiles[i] = rng();
+        DevBuf<float> d_x(hx), d_out_h(size_t(Th * Osh)), d_out_r1(size_t(Th * Osh));
+        DevBuf<__half> d_su(hsu_h), d_sv(hsv_h), d_xh(size_t(Th * Ih)), d_xhp(size_t(Th * Ih));
+        DevBuf<__half> d_hcopy(size_t(Ih) * size_t(Oh));
+        DevBuf<uint32_t> d_tiles(htiles);
+        DevBuf<float> d_part(size_t(4) * size_t(Oh));
+        DevBuf<unsigned> d_done(size_t(Oh / 128 + 2));
+        HIP_CHECK(hipMemset(d_done.ptr, 0, size_t(Oh / 128 + 2) * sizeof(unsigned)));
+        DevBuf<uint8_t> d_hdesc(4096u + 256u * 32u);
+
+        Glm5NextLinearRef lin{};
+        lin.in_dim = Ih;
+        lin.out_dim = Oh;
+        lin.k = 6;
+        lin.tiles = d_tiles.ptr;
+        lin.suh = d_su.ptr;
+        lin.svh = d_sv.ptr;
+        Glm5NextExl3Scratch sc{};
+        sc.xh = d_xh.ptr;
+        sc.xh_packed = d_xhp.ptr;
+        sc.xh_packed_elems = size_t(Th * Ih);
+        sc.half_copy = d_hcopy.ptr;
+        sc.half_copy_elems = size_t(Ih) * size_t(Oh);
+        sc.half_desc = d_hdesc.ptr;
+        sc.half_desc_max_items = 256;
+        sc.partial = d_part.ptr;
+        sc.done = d_done.ptr;
+        sc.partial_elems = size_t(4) * size_t(Oh);
+        sc.max_io = size_t(Oh);
+        sc.max_in_io = size_t(Ih);
+        sc.exl3_r = Th;
+
+        HIP_CHECK(hipMemset(d_out_h.ptr, 0, size_t(Th * Osh) * sizeof(float)));
+        HIP_CHECK(hipMemset(d_out_r1.ptr, 0, size_t(Th * Osh) * sizeof(float)));
+        LaunchGlm5NextLinear(lin, d_x.ptr, Th, Osh, d_out_h.ptr, sc, nullptr, /*exact_decode=*/false);
+        for (int t = 0; t < Th; ++t) {
+          LaunchGlm5NextLinear(lin, d_x.ptr + size_t(t) * Ih, 1, Osh, d_out_r1.ptr + size_t(t) * Osh, sc, nullptr,
+                               /*exact_decode=*/true);
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity(Th == 512 ? "P8 HalfGemmOutKernel<1> + InPacked (T=512, K=6, stride=384) vs R=1"
+                              : "P8 HalfGemmOutKernel<1> + InPacked (T=530 tail, K=6, stride=384) vs R=1",
+                    MaxAbsDiff(d_out_r1.ToHost(), d_out_h.ToHost()), 2.5e-2f);
+      }
+
+      // 2. KDA 4-tok tiled ShortConv4 + L2Norm + Beta prefill + SaveState (T=1, T=2 ring-shift, T=19)
+      //    cross-checked directly against unfused Glm5NextKdaShortConvPrefillKernel + Glm5NextKdaL2NormBetaKernel.
+      for (int Tc : {1, 2, 19}) {
+        const int nhc = 4, hdc = 128, kwc = nhc * hdc, ch = 3 * kwc;
+        const auto h_qkv = RandVec(rng, size_t(Tc * ch), -0.5f, 0.5f);
+        const auto h_cw = RandVec(rng, size_t(ch * 4), -0.2f, 0.2f);
+        const auto h_st0 = RandVec(rng, size_t(ch * 3), -0.3f, 0.3f);
+        const auto h_beta = RandVec(rng, size_t(Tc * nhc), -1.0f, 1.0f);
+        DevBuf<float> d_qkv(h_qkv), d_cw(h_cw), d_st_f(h_st0), d_st_u(h_st0);
+        DevBuf<float> d_bf(h_beta), d_bu(h_beta), d_conv_u(size_t(Tc * ch));
+        DevBuf<float> d_qf(size_t(Tc * kwc)), d_kf(size_t(Tc * kwc)), d_vf(size_t(Tc * kwc));
+        DevBuf<float> d_qu(size_t(Tc * kwc)), d_ku(size_t(Tc * kwc)), d_vu(size_t(Tc * kwc));
+        hipLaunchKernelGGL(Glm5NextKdaShortConv4L2NormBetaPrefillKernel, dim3(nhc, (Tc + 3) / 4), dim3(128), 0, nullptr,
+                           d_qkv.ptr, d_cw.ptr, d_st_f.ptr, d_bf.ptr, Tc, nhc, hdc, 1e-6f, d_qf.ptr, d_kf.ptr,
+                           d_vf.ptr, d_bf.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaShortConv4SaveStateKernel, dim3((ch + 255) / 256), dim3(256), 0, nullptr,
+                           d_qkv.ptr, Tc, ch, d_st_f.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaShortConvPrefillKernel, dim3((ch + 255) / 256), dim3(256), 0, nullptr,
+                           d_qkv.ptr, d_cw.ptr, nullptr, Tc, ch, 4, 1, d_st_u.ptr, d_conv_u.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaL2NormBetaKernel, dim3(Tc * nhc), dim3(128), 0, nullptr,
+                           d_conv_u.ptr, d_bu.ptr, Tc, nhc, hdc, 1e-6f, d_qu.ptr, d_ku.ptr, d_vu.ptr, d_bu.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const float qkv_err = std::max({MaxAbsDiff(d_qu.ToHost(), d_qf.ToHost()),
+                                        MaxAbsDiff(d_ku.ToHost(), d_kf.ToHost()),
+                                        MaxAbsDiff(d_vu.ToHost(), d_vf.ToHost()),
+                                        MaxAbsDiff(d_bu.ToHost(), d_bf.ToHost())});
+        const char* lbl = (Tc == 1) ? "P8 KDA ShortConv4+L2Norm+Beta (T=1) vs GPU unfused"
+                        : (Tc == 2) ? "P8 KDA ShortConv4+L2Norm+Beta (T=2) vs GPU unfused"
+                                    : "P8 KDA ShortConv4+L2Norm+Beta (T=19) vs GPU unfused";
+        const char* slbl = (Tc == 1) ? "P8 KDA ShortConv4 SaveState (T=1 ring-shift) == unfused"
+                         : (Tc == 2) ? "P8 KDA ShortConv4 SaveState (T=2 ring-shift) == unfused"
+                                     : "P8 KDA ShortConv4 SaveState (T=19) == unfused";
+        CheckParity(lbl, qkv_err, 1.0e-5f);
+        CheckParity(slbl, MaxAbsDiff(d_st_u.ToHost(), d_st_f.ToHost()), 0.0f);
+      }
+
+      // 3. KDA WyWmma fused GateNorm + L2-resident lg_local (T=70, T=19 < BT; o_norm_per_head=1 & 0)
+      //    cross-checked directly against unfused WyWmma + Glm5NextKdaGateNormKernel.
+      for (int Twy : {70, 19}) {
+        for (int on_per_h : {1, 0}) {
+          const int nhw = 4, hdw = 128, kww = nhw * hdw;
+          const auto hq = RandVec(rng, size_t(Twy * kww), -0.3f, 0.3f);
+          const auto hk = RandVec(rng, size_t(Twy * kww), -0.3f, 0.3f);
+          const auto hv = RandVec(rng, size_t(Twy * kww), -0.3f, 0.3f);
+          const auto hld = RandVec(rng, size_t(Twy * kww), -1.5f, -0.05f);
+          const auto hbt = RandVec(rng, size_t(Twy * nhw), 0.05f, 0.3f);
+          const auto hg = RandVec(rng, size_t(Twy * kww), -0.5f, 0.5f);
+          const auto hon = RandVec(rng, size_t(on_per_h ? hdw : kww), 0.7f, 1.3f);
+          std::vector<uint16_t> hst0(size_t(nhw * hdw * hdw), 0u);
+          DevBuf<float> dq(hq), dk(hk), dv(hv), dld(hld), dbt(hbt), dg(hg), don(hon);
+          DevBuf<float> dwslg(size_t(Twy * kww)), dout_f(size_t(Twy * kww)), dout_u(size_t(Twy * kww));
+          DevBuf<uint16_t> dst_f(hst0), dst_u(hst0);
+          const float sc_wy = 1.0f / std::sqrt(float(hdw));
+          hipLaunchKernelGGL(Glm5NextKdaPrefillWyWmmaBf16Kernel, dim3(nhw), dim3(256), 0, nullptr,
+                             dq.ptr, dk.ptr, dv.ptr, dld.ptr, dbt.ptr, Twy, nhw, sc_wy, dwslg.ptr, dst_f.ptr,
+                             dout_f.ptr, dg.ptr, don.ptr, on_per_h, 1e-6f);
+          hipLaunchKernelGGL(Glm5NextKdaPrefillWyWmmaBf16Kernel, dim3(nhw), dim3(256), 0, nullptr,
+                             dq.ptr, dk.ptr, dv.ptr, dld.ptr, dbt.ptr, Twy, nhw, sc_wy, dwslg.ptr, dst_u.ptr,
+                             dout_u.ptr);
+          hipLaunchKernelGGL(Glm5NextKdaGateNormKernel, dim3(Twy * nhw), dim3(128), 0, nullptr,
+                             dout_u.ptr, dg.ptr, don.ptr, Twy, nhw, hdw, on_per_h, 1e-6f);
+          HIP_CHECK(hipDeviceSynchronize());
+          char gbuf[96];
+          std::snprintf(gbuf, sizeof(gbuf), "P8 KDA WyWmma fused GateNorm (T=%d, per_head=%d) vs GPU GateNorm",
+                        Twy, on_per_h);
+          CheckParity(gbuf, MaxAbsDiff(dout_u.ToHost(), dout_f.ToHost()), 1.0e-5f);
+          const auto sf = dst_f.ToHost(), su = dst_u.ToHost();
+          float st_diff = 0.0f;
+          for (size_t i = 0; i < sf.size(); ++i) {
+            if (sf[i] != su[i]) st_diff = 1.0f;
+          }
+          std::snprintf(gbuf, sizeof(gbuf), "P8 KDA WyWmma fused state bit-exact (T=%d, per_head=%d)",
+                        Twy, on_per_h);
+          CheckParity(gbuf, st_diff, 0.0f);
+        }
+      }
+
+      // 4. KDA FbGbLogDecayF16Batch16: both aligned (rank=64, dt_bias_per_head=0) and non-mult-of-4
+      //    (frb=18, grb=19, dt_bias_per_head=1), for lb=-5.0 & lb=0.0 == 4-tok bit-exact.
+      struct FbGbCase { int frb; int grb; int dt_per_head; };
+      for (const FbGbCase& c : std::vector<FbGbCase>{{64, 64, 0}, {18, 19, 1}}) {
+        for (float lb : {-5.0f, 0.0f}) {
+          const int Tb = 19, nhb = 4, hdb = 32, kwb = nhb * hdb;
+          const auto hfb = RandVec(rng, size_t(kwb * c.frb), -0.3f, 0.3f);
+          const auto hgb = RandVec(rng, size_t(kwb * c.grb), -0.3f, 0.3f);
+          std::vector<__half> hfb_h(hfb.size()), hgb_h(hgb.size());
+          for (size_t i = 0; i < hfb.size(); ++i) hfb_h[i] = __float2half(hfb[i]);
+          for (size_t i = 0; i < hgb.size(); ++i) hgb_h[i] = __float2half(hgb[i]);
+          const auto hfa = RandVec(rng, size_t(Tb * c.frb), -0.5f, 0.5f);
+          const auto hga = RandVec(rng, size_t(Tb * c.grb), -0.5f, 0.5f);
+          const auto hal = RandVec(rng, size_t(nhb), -1.0f, 0.5f);
+          const auto hdt = RandVec(rng, size_t(c.dt_per_head ? nhb : kwb), -0.5f, 0.5f);
+          DevBuf<__half> dfb(hfb_h), dgb(hgb_h);
+          DevBuf<float> dfa(hfa), dga(hga), dal(hal), ddt(hdt);
+          DevBuf<float> dld16(size_t(Tb * kwb)), dg16(size_t(Tb * kwb)), dld4(size_t(Tb * kwb)), dg4(size_t(Tb * kwb));
+          hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Batch16Kernel, dim3((2 * kwb + 7) / 8, (Tb + 15) / 16), dim3(256),
+                             0, nullptr, dfb.ptr, dfa.ptr, dgb.ptr, dga.ptr, dal.ptr, ddt.ptr, Tb, c.frb, c.grb, nhb, hdb,
+                             c.dt_per_head, lb, dld16.ptr, dg16.ptr);
+          hipLaunchKernelGGL(Glm5NextKdaFbGbLogDecayF16Kernel, dim3((2 * kwb + 7) / 8, (Tb + 3) / 4), dim3(256),
+                             0, nullptr, dfb.ptr, dfa.ptr, dgb.ptr, dga.ptr, dal.ptr, ddt.ptr, Tb, c.frb, c.grb, nhb, hdb,
+                             c.dt_per_head, lb, dld4.ptr, dg4.ptr);
+          HIP_CHECK(hipDeviceSynchronize());
+          char bbuf[112];
+          std::snprintf(bbuf, sizeof(bbuf),
+                        "P8 KDA FbGbLogDecay Batch16 (fr=%d, gr=%d, dth=%d, lb=%.0f) == 4-tok",
+                        c.frb, c.grb, c.dt_per_head, lb);
+          CheckParity(bbuf,
+                      std::max(MaxAbsDiff(dld4.ToHost(), dld16.ToHost()), MaxAbsDiff(dg4.ToHost(), dg16.ToHost())), 0.0f);
+        }
+      }
+
+      // 5. Glm5NextMhcCollapseMeanKernel (m=4, d=128, T=19) vs Glm5NextMhcPreMixKernel (1/4 weights).
+      {
+        const int Tc = 19, Mc = 4, Dc = 128;
+        const auto hs = RandVec(rng, size_t(Tc * Mc * Dc), -1.0f, 1.0f);
+        std::vector<float> hw(size_t(Tc * Mc), 0.25f);
+        DevBuf<float> ds(hs), dw(hw), do1(size_t(Tc * Dc)), do2(size_t(Tc * Dc));
+        hipLaunchKernelGGL(Glm5NextMhcCollapseMeanKernel, dim3(Tc), dim3(256), 0, nullptr, ds.ptr, Tc, Mc, Dc, do1.ptr);
+        hipLaunchKernelGGL(Glm5NextMhcPreMixKernel, dim3(Tc), dim3(256), 0, nullptr, ds.ptr, dw.ptr, Tc, Mc, Dc, do2.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity("P8 mHC CollapseMean (m=4, T=19) vs PreMix(1/4)", MaxAbsDiff(do2.ToHost(), do1.ToHost()), 1.0e-6f);
+      }
+
+      // 6. M1+L1: Dedicated CaptureMtpOnly / RestoreMtpOnly parity test (unshared MTP indexer + untouched trunk
+      //    KDA/MLA + Restore() defensive throw after CaptureMtpOnly()).
+      {
+        Glm5NextGeometry g = kGlm5NextFlash;
+        g.hidden_size = 128;
+        g.num_hidden_layers = 2;
+        g.first_k_dense_replace = 1;
+        g.intermediate_size = 256;
+        g.kda_num_heads = 2;
+        g.kda_head_dim = 32;
+        g.kda_short_conv_kernel = 4;
+        g.num_attention_heads = 4;
+        g.num_key_value_heads = 4;
+        g.q_lora_rank = 64;
+        g.kv_lora_rank = 64;
+        g.qk_head_dim = 32;
+        g.qk_nope_head_dim = 32;
+        g.qk_rope_head_dim = 0;
+        g.v_head_dim = 32;
+        g.index_n_heads = 2;
+        g.index_head_dim = 16;
+        g.index_kpool = 4;
+        g.index_topk = 8;
+        g.index_share_for_mtp_iteration = false;
+        g.num_nextn_predict_layers = 1;
+        Glm5NextConfig c_rb{};
+        c_rb.geom = g;
+        c_rb.layer_types = {LayerKind::kLinearKda, LayerKind::kMlaDsa};
+        c_rb.mlp_layer_types = {MlpKind::kDense, MlpKind::kSparseMoe};
+
+        Glm5NextDeviceState st_rb(c_rb, 16);
+        Glm5NextKdaRollbackBuffer rb(c_rb, 3);
+        st_rb.pos = 5;
+        st_rb.mtp_warmed_pos = 4;
+
+        const size_t n_conv = size_t(3 * 3 * g.KdaProjWidth());
+        const size_t n_kda_s = size_t(g.kda_num_heads * g.kda_head_dim * g.kda_head_dim);
+        const size_t n_tail = size_t(g.index_kpool * g.index_head_dim);
+        const size_t n_pool = size_t(4 * g.index_head_dim);
+        const size_t n_hid = size_t(g.hidden_size);
+
+        const auto conv_0 = RandVec(rng, n_conv, -1.0f, 1.0f);
+        const auto conv_1 = RandVec(rng, n_conv, 2.0f, 3.0f);
+        std::vector<uint16_t> s_0(n_kda_s, 0x3C00u), s_1(n_kda_s, 0x4200u);
+        const auto mla_tk0 = RandVec(rng, n_tail, -1.0f, 1.0f), mla_tk1 = RandVec(rng, n_tail, 2.0f, 3.0f);
+        const auto mla_tg0 = RandVec(rng, n_tail, -1.0f, 1.0f), mla_tg1 = RandVec(rng, n_tail, 2.0f, 3.0f);
+        std::vector<uint16_t> mla_p0(n_pool, 0x3F80u), mla_p1(n_pool, 0x4400u);
+        const auto mtp_tk0 = RandVec(rng, n_tail, -0.5f, 0.5f), mtp_tk1 = RandVec(rng, n_tail, 5.0f, 6.0f);
+        const auto mtp_tg0 = RandVec(rng, n_tail, -0.5f, 0.5f), mtp_tg1 = RandVec(rng, n_tail, 5.0f, 6.0f);
+        std::vector<uint16_t> mtp_p0(n_pool, 0x3E80u), mtp_p1(n_pool, 0x4600u);
+        const auto hid0 = RandVec(rng, n_hid, -0.8f, 0.8f), hid1 = RandVec(rng, n_hid, 4.0f, 5.0f);
+
+        HIP_CHECK(hipMemcpy(st_rb.kda[0].conv_state, conv_0.data(), n_conv * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.kda[0].recurrent_state_bf16, s_0.data(), n_kda_s * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mla[1].idx_tail_k, mla_tk0.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mla[1].idx_tail_gate, mla_tg0.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mla[1].idx_kpool_bf16, mla_p0.data(), n_pool * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mtp_mla[0].idx_tail_k, mtp_tk0.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mtp_mla[0].idx_tail_gate, mtp_tg0.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mtp_mla[0].idx_kpool_bf16, mtp_p0.data(), n_pool * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.last_hidden, hid0.data(), n_hid * sizeof(float), hipMemcpyHostToDevice));
+
+        rb.CaptureMtpOnly(st_rb);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        // L1: Restore() must throw std::logic_error when only CaptureMtpOnly() was called!
+        bool threw = false;
+        try {
+          rb.Restore(st_rb);
+        } catch (const std::logic_error&) {
+          threw = true;
+        }
+        CheckParity("L1 Rollback Restore() throws after CaptureMtpOnly()", threw ? 0.0f : 1.0f, 0.0f);
+
+        // Mutate trunk KDA, trunk MLA, MTP indexer, last_hidden, pos, and mtp_warmed_pos.
+        st_rb.pos = 9;
+        st_rb.mtp_warmed_pos = 8;
+        HIP_CHECK(hipMemcpy(st_rb.kda[0].conv_state, conv_1.data(), n_conv * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.kda[0].recurrent_state_bf16, s_1.data(), n_kda_s * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mla[1].idx_tail_k, mla_tk1.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mla[1].idx_tail_gate, mla_tg1.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mla[1].idx_kpool_bf16, mla_p1.data(), n_pool * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mtp_mla[0].idx_tail_k, mtp_tk1.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mtp_mla[0].idx_tail_gate, mtp_tg1.data(), n_tail * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.mtp_mla[0].idx_kpool_bf16, mtp_p1.data(), n_pool * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(st_rb.last_hidden, hid1.data(), n_hid * sizeof(float), hipMemcpyHostToDevice));
+
+        rb.RestoreMtpOnly(st_rb);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> got_conv(n_conv), got_mla_tk(n_tail), got_mla_tg(n_tail), got_mtp_tk(n_tail),
+            got_mtp_tg(n_tail), got_hid(n_hid);
+        std::vector<uint16_t> got_s(n_kda_s), got_mla_p(n_pool), got_mtp_p(n_pool);
+        HIP_CHECK(hipMemcpy(got_conv.data(), st_rb.kda[0].conv_state, n_conv * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_s.data(), st_rb.kda[0].recurrent_state_bf16, n_kda_s * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_mla_tk.data(), st_rb.mla[1].idx_tail_k, n_tail * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_mla_tg.data(), st_rb.mla[1].idx_tail_gate, n_tail * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_mla_p.data(), st_rb.mla[1].idx_kpool_bf16, n_pool * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_mtp_tk.data(), st_rb.mtp_mla[0].idx_tail_k, n_tail * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_mtp_tg.data(), st_rb.mtp_mla[0].idx_tail_gate, n_tail * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_mtp_p.data(), st_rb.mtp_mla[0].idx_kpool_bf16, n_pool * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(got_hid.data(), st_rb.last_hidden, n_hid * sizeof(float), hipMemcpyDeviceToHost));
+
+        // MTP state & metadata must be restored cleanly to pre-capture values.
+        const bool meta_ok = (st_rb.pos == 5 && st_rb.mtp_warmed_pos == 4);
+        bool mtp_pool_ok = true;
+        // Saved MTP blocks cover [saved_mtp_block .. saved_mtp_block + n_saved_blocks - 1] = [0 .. 1].
+        for (int i = 0; i < 2 * g.index_head_dim; ++i) {
+          if (got_mtp_p[i] != mtp_p0[i]) mtp_pool_ok = false;
+        }
+        const float mtp_err = std::max({MaxAbsDiff(mtp_tk0, got_mtp_tk),
+                                        MaxAbsDiff(mtp_tg0, got_mtp_tg),
+                                        MaxAbsDiff(hid0, got_hid),
+                                        (meta_ok && mtp_pool_ok) ? 0.0f : 1.0f});
+        CheckParity("M1 CaptureMtpOnly/RestoreMtpOnly restores MTP + metadata", mtp_err, 0.0f);
+
+        // Trunk KDA and trunk MLA must remain at their mutated values (100% untouched!).
+        bool trunk_bits_ok = (got_s == s_1 && got_mla_p == mla_p1);
+        const float trunk_err = std::max({MaxAbsDiff(conv_1, got_conv),
+                                          MaxAbsDiff(mla_tk1, got_mla_tk),
+                                          MaxAbsDiff(mla_tg1, got_mla_tg),
+                                          trunk_bits_ok ? 0.0f : 1.0f});
+        CheckParity("M1 CaptureMtpOnly/RestoreMtpOnly leaves trunk KDA/MLA untouched", trunk_err, 0.0f);
       }
     }
   }

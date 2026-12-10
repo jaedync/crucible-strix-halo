@@ -1385,7 +1385,7 @@ int main(int argc, char** argv) {
       HIP_OK(hipMemcpy(d_tasks, &task, sizeof(task), hipMemcpyHostToDevice));
       int one = 1;
       HIP_OK(hipMemcpy(d_cnt, &one, sizeof(int), hipMemcpyHostToDevice));
-      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(1), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(1), dim3(256), 0, nullptr,
                          d_exps, d_tasks, d_cnt, d_xh, d_out, I, O, 0);
       __half out0 = __float2half(0.0f);
       HIP_OK(hipMemcpy(&out0, d_out, sizeof(__half), hipMemcpyDeviceToHost));

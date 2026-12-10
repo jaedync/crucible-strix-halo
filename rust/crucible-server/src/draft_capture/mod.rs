@@ -195,6 +195,19 @@ fn check_private_dir(dir: &Path, expected_uid: u32) -> Result<(), CaptureErr> {
     Ok(())
 }
 
+fn release_lock_fd(fd: RawFd) {
+    // Explicitly unlock the open file description before closing so a concurrent fork()->execve()
+    // window in another thread (which temporarily holds a CLOEXEC duplicate fd to the same open
+    // file description) cannot keep the flock held after close(fd).
+    // SAFETY: owned open lock fd; EINTR is retried and close always runs.
+    unsafe {
+        while libc::flock(fd, libc::LOCK_UN) != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
+        libc::close(fd);
+    }
+}
+
 fn current_euid() -> u32 {
     // SAFETY: POSIX geteuid has no failure mode.
     unsafe { libc::geteuid() }
@@ -328,7 +341,14 @@ impl DraftCapture {
         let lock_path = dir.join(".lock");
         let lock_fd = open_nofollow(&lock_path, libc::O_RDWR | libc::O_CREAT, 0o600)?;
         // SAFETY: valid open fd.
-        if unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let lock_rc = loop {
+            let rc = unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+        if lock_rc != 0 {
             let err = io::Error::last_os_error();
             unsafe { libc::close(lock_fd) };
             if err.kind() == io::ErrorKind::WouldBlock {
@@ -366,7 +386,7 @@ impl DraftCapture {
             Ok(())
         })();
         if let Err(err) = write_lock_res {
-            unsafe { libc::close(lock_fd) };
+            release_lock_fd(lock_fd);
             return Err(err);
         }
 
@@ -617,8 +637,7 @@ impl DraftCapture {
         let counts_res = self.flush_counts(&mut st);
         st.doc = None;
         st.day = None;
-        // SAFETY: owned lock fd; closing releases the flock.
-        unsafe { libc::close(fd) };
+        release_lock_fd(fd);
         stats_res?;
         counts_res
     }

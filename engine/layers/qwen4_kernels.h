@@ -1260,9 +1260,16 @@ __global__ void __launch_bounds__(256) Bf16PrefillGemm128Kernel(const uint16_t* 
   const int lane = t & 31;
   const int wm = wave >> 2;  // 0..1 (32 rows = 2 M-tiles)
   const int wn = wave & 3;   // 0..3 (32 cols = 2 N-tiles)
-  // M-major block order: consecutive blocks share the exact same 128-col W strip in L2 cache.
-  const int m0 = blockIdx.x * BM;
-  const int n0 = blockIdx.y * BN;
+  // Supertile along M (groups of 8 M-blocks = 512 rows, <= 4 MB A) so consecutive blocks share each
+  // 128-col W strip in L2 while keeping A resident in the 32 MB MALL across all N-blocks.
+  constexpr int kMGroup = 8;
+  const int mb = gridDim.x, nb = gridDim.y;
+  const int linear = blockIdx.y * mb + blockIdx.x;
+  const int g = linear / (kMGroup * nb);
+  const int g_mb = min(kMGroup, mb - g * kMGroup);
+  const int rem = linear - g * kMGroup * nb;
+  const int m0 = (g * kMGroup + (rem % g_mb)) * BM;
+  const int n0 = (rem / g_mb) * BN;
 
   const int lr0 = t >> 2;       // 0..63
   const int lr1 = lr0 + 64;     // 64..127

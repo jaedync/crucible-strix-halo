@@ -3,6 +3,26 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.2 (2026-12-10)
+
+Release v0.44.2 accelerates GLM-5.3-Flash (`libcrucible_glm5next.so`, Phases 7 and 8) prefill and 4-stream concurrent MTP3 decode, speeds up Qwen4 prefill with HC/MtpWarm optimizations and a fused Chunk-64 FP16 WMMA WY/UT GDN kernel, and eliminates a draft-capture `flock` race across concurrent child spawns.
+
+### GLM-5.3-Flash prefill and concurrent MTP (`libcrucible_glm5next.so`, Phases 7 and 8)
+
+- Added 8-wave `128x128` half-integer MoE grouped WMMA (`-134 MiB` workspace RAM), BF16 WMMA DSA block scorer with bitonic top-K, `64x128` MLA absorb/unabsorb with FP16 `o_lat`, zero-bank-conflict KDA WY WMMA with fused `GateNorm` and L2-resident `lg_local`, 4-token tiled fused KDA short-conv + L2 norm + beta, `HalfGemmOutKernel<1>` for `K=6` prefill, double-buffered `Glm5NextExl3StreamGemvKernel<8>` / `<16>`, streaming `b64` `Glm5NextMoeDedupHalfGemvKernel`, and `CaptureMtpOnly` / `RestoreMtpOnly` rollback (`0` scratch/spills across all `124` kernels, `0` edits to `engine/engine.hip`).
+- Measured on `GLM-5.3-Flash-exl3-sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`):
+  - Cold prefill (`2K` / `8K` / `16K`): `500.4` / `479.9` / `470.2 tok/s` at `--prefill 2048` (`9.96 GiB` available) and `504.0` / `515.1` / `507.9 tok/s` at opt-in `--prefill 4096` (up from `436.6` / `370.8` / `342.6 tok/s` in `v0.44.0`).
+  - 4-stream concurrent MTP3 (`CONC_M3_4`): `41.68 tok/s` at `--prefill 2048` and `42.32 tok/s` at `--prefill 4096` (`+31.3%` / `+33.3%` over `v0.44.0` `31.75 tok/s`, `0` token mismatches).
+
+### Qwen4 prefill (HC/MtpWarm and Chunk-64 FP16 WMMA WY/UT GDN)
+
+- Raised Qwen4 `kHcWsCompute=6` (8 waves/block), added MTP HC fragment copies, switched `MtpWarm` `fh` to one contiguous GEMM, and added `Bf16PrefillGemm128Kernel` M-supertiling (`-41.3%` `mtp_bulk:lin_in`, `+43.6 tok/s` on `code_5079`, `128/128` bit-exact).
+- Added the fused 64-block FP16 WMMA WY/UT GDN prefill kernel (`GdnPrefillWyWmmaKernel<false>`, `0` scratch/spills, agent-scope release/acquire ring sync, `CRUCIBLE_EXACT=1` `0.000000` bit-exact): cuts `verify:gdn_core` by `12.8%` on `code_5079` (`110.5 -> 96.3 ms`) and `14.5%` on `code_43441` (`914.6 -> 782.2 ms`), adding another `+45.0` to `+64.4 tok/s` on `code_5079` (`3,552.6 tok/s`) and `+42.9 tok/s` on `code_43441` (`3,625.3 tok/s`) on `Qwen4-35B-A3B` `4.08bpw`.
+
+### Reliability fix
+
+- Explicitly unlock draft-capture `flock(LOCK_UN)` before closing the lock file descriptor so concurrent child spawns cannot retain the lock across the `fork()`/`execve()` window.
+
 ## v0.44.1 (2026-12-10)
 
 Release v0.44.1 unlocks Qwen4 batched MTP and high-concurrency prefill (`Lever 1A + 1B + 2`), defaults `GET /v1/models` to the detected model name across all 6 model families (Issue #43), adds fail-closed startup `--lora` support for `lm_head`-only PEFT LoRA adapters (Issue #50), and ships glibc arena heap reclamation, clean managed soak preemption shutdown, and async-signal-safe directory permission recovery in `state_disk_test`.
