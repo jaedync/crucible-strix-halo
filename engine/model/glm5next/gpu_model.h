@@ -316,9 +316,9 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
     shared_ptr = ws.moe_shared_out;
   }
 
-  // 3a. Zero-Sync Token-Grouped WMMA MoE Prefill (T >= 16, T_chunk = 512, RM = 1, PF = 4):
+  // 3a. Zero-Sync Token-Grouped WMMA MoE Prefill (T >= 16, T_chunk = 1024, RM = 2, PF = 4):
   //     Buckets tokens by expert ON DEVICE (ZERO D2H/H2D syncs across all 42 MoE layers!) and reads each active
-  //     expert's EXL3 matrix ONCE per 512-token chunk via RDNA3.5 Wave32 WMMA tensor cores!
+  //     expert's EXL3 matrix ONCE per 1024-token chunk via RDNA3.5 Wave32 WMMA tensor cores!
   auto wmma_ok_k = [](int k) noexcept { return (k >= 3 && k <= 8) || k == 25 || k == 35; };
   if (T >= 16 && moe.all_experts_exl3 && moe.d_experts && (H % 128) == 0 && (I % 128) == 0) {
     bool all_wmma = true;
@@ -421,7 +421,8 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
 
       // Device-side expert deduplication for T in 2..8 (MTP1, MTP3, CONC_2, CONC_4, CONC_8):
       // reads each unique active expert ONCE across all tokens in the batch (ZERO host sync, 100% bit-exact!).
-      const int max_r_dedup = std::min(4, tc);
+      // Note: cnt == 3 dispatches into Glm5NextMoeDedupExl3Body<K, 4>, so tc >= 3 must reserve 4 rows of dynamic LDS.
+      const int max_r_dedup = (tc >= 3) ? 4 : tc;
       const size_t lds_h_dedup = CheckedMulBytes(static_cast<size_t>(max_r_dedup) * static_cast<size_t>(H / 16) * 8u, sizeof(uint32_t));
       const size_t lds_i_dedup = CheckedMulBytes(static_cast<size_t>(max_r_dedup) * static_cast<size_t>(I / 16) * 8u, sizeof(uint32_t));
       const bool use_dedup = (tc >= 2 && tc <= kGlm5NextMoeDedupMaxTokens && tk <= kGlm5NextMoeDedupMaxBuckets &&
@@ -782,9 +783,10 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
 
   if (T >= 32 && (kda.f_rank & 15) == 0) {
     LaunchLinearF16Fast(kda.f_b_w_f16, ws.kda_fa, T, kw, kda.f_rank, ws.kda_f, stream);
-    hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(static_cast<unsigned>(T * nh)), dim3(128), 0, stream, ws.kda_f,
-                       kda.a_log, kda.dt_bias, T, nh, hd, kda.dt_bias_per_head ? 1 : 0, g.kda_gate_lower_bound,
-                       ws.kda_log_decay);
+    const size_t total_kda = static_cast<size_t>(T) * static_cast<size_t>(kw);
+    hipLaunchKernelGGL(Glm5NextKdaLogDecayKernel, dim3(static_cast<unsigned>((total_kda + 255u) / 256u)), dim3(256), 0,
+                       stream, ws.kda_f, kda.a_log, kda.dt_bias, T, nh, hd, kda.dt_bias_per_head ? 1 : 0,
+                       g.kda_gate_lower_bound, ws.kda_log_decay);
   } else {
     // Fused f_b + KdaLogDecay in ONE launch (eliminates ws.kda_f DRAM round-trip + 34 launches/token!).
     hipLaunchKernelGGL(Glm5NextKdaFbLogDecayF16Kernel,

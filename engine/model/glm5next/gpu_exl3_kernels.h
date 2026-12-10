@@ -856,13 +856,14 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedInKernel(
 }
 
 // Zero-sync device-side token-grouped WMMA task builder (eliminates ALL CopyHostToDeviceSync stalls per prefill!).
-// Buckets topk_ids[0..tc*K-1] by expert_id in LDS and emits RM=2 (32-row) WMMA tasks when tc >= 512, or RM=1 (16-row) otherwise!
+// Buckets topk_ids[0..tc*K-1] by expert_id in LDS and emits RM=2 (32-row) x 64-col WMMA tasks into 4 fixed slices.
 // Grid: 1 block, Block: 256 threads. SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     const int* __restrict__ topk_ids, const Glm5NextDeviceExpert* __restrict__ experts,
     int tc, int K, int E, int H, int I, int cap_per_bucket,
     int* __restrict__ out_tok_of_row, int* __restrict__ out_exp_of_row, int* __restrict__ out_row_of_tk,
     Glm5NextMoeWmmaTask* __restrict__ out_tasks, int* __restrict__ out_counts) {
+  if (E <= 0 || E > kMoeMaxExperts || tc <= 0 || K <= 0) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int tk = tc * K;
   __shared__ int s_counts[kMoeMaxExperts];

@@ -435,7 +435,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16PrefillKernel(
   }
 
   // Tile hc_fn_f16 row in chunks of 1024 halves (2 KiB LDS) shared across all 16 tokens in the block!
-  __shared__ __half s_w[1024];
+  alignas(8) __shared__ __half s_w[1024];
   const __half* row = hc_fn_f16 + static_cast<size_t>(o) * static_cast<size_t>(flat_d);
   const float* xa = (ta < nt) ? (streams_txmxd + static_cast<size_t>(t0 + ta) * static_cast<size_t>(flat_d)) : nullptr;
   const float* xb = (tb < nt) ? (streams_txmxd + static_cast<size_t>(t0 + tb) * static_cast<size_t>(flat_d)) : nullptr;
@@ -446,7 +446,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16PrefillKernel(
     for (int i = tid; i < chunk; i += 256) s_w[i] = row[base + i];
     __syncthreads();
     if (xa) {
-      if ((chunk & 3) == 0 && (base & 3) == 0) {
+      if ((flat_d & 3) == 0 && (chunk & 3) == 0 && (base & 3) == 0) {
         const int c4 = chunk >> 2;
         const uint2* sw4 = reinterpret_cast<const uint2*>(s_w);
         const float4* pa = reinterpret_cast<const float4*>(xa + base);
@@ -518,24 +518,28 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormKernel(
       float* dst_post = out_h_post_txm + static_cast<size_t>(t) * 4u;
       float* dst_res = out_h_res_txmxm + static_cast<size_t>(t) * 16u;
 
+      float raw_val = 0.0f;
       if (lane < 24) {
         float sum = 0.0f;
         for (int s = 0; s < S; ++s) {
           sum += part_sxtxo[(static_cast<size_t>(s) * static_cast<size_t>(T) + static_cast<size_t>(t)) * 24u +
                             static_cast<size_t>(lane)];
         }
-        s_raw[lane] = sum * inv_rms;
+        raw_val = sum * inv_rms;
       }
+      // Exchange lane-owned raw_val strictly via Wave32 VGPR shuffles (zero unsynchronized cross-lane LDS reads!).
+      const float raw_post = __shfl(raw_val, 4 + (lane & 3), 32);
+      const int idx16 = lane & 15;
+      const float raw_res = __shfl(raw_val, 8 + idx16, 32);
       if (lane < 4) {
-        const float hp = MhcSigmoidF(sc_pre * s_raw[lane] + hc_base[lane]) + hc_eps;
+        const float hp = MhcSigmoidF(sc_pre * raw_val + hc_base[lane]) + hc_eps;
         dst_pre[lane] = hp;
         s_hpre[lane] = hp;
-        dst_post[lane] = 2.0f * MhcSigmoidF(sc_post * s_raw[4 + lane] + hc_base[4 + lane]);
+        dst_post[lane] = 2.0f * MhcSigmoidF(sc_post * raw_post + hc_base[4 + lane]);
       }
 
       // Lanes 0..15 hold matrix element (r = lane >> 2, c = lane & 3); warp shuffles cover all 32 lanes safely.
-      const int idx16 = lane & 15;
-      float v = sc_res * s_raw[8 + idx16] + hc_base[8 + idx16];
+      float v = sc_res * raw_res + hc_base[8 + idx16];
       float rmax = fmaxf(v, __shfl_xor(v, 1, 32));
       rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
       float p = expf(v - rmax);

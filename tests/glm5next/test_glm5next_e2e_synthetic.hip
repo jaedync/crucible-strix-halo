@@ -1157,6 +1157,67 @@ int main(int argc, char** argv) {
     rb.Restore(gpu_st);
   }
 
+  // 4c. Phase 4 Review C1 + H2 regressions:
+  //     (a) C1: T=40 (>= 32) full end-to-end prefill exercises Glm5NextKdaLogDecayKernel across ALL KDA heads & tokens
+  //         plus LaunchLinearF16Fast WMMA, verified against HostTextForward logits & argmax!
+  //     (b) H2: B=3 identical-token batched decode guarantees cnt == 3 in every MoE dedup bucket (dispatches <K, 4>
+  //         requiring 4-row dynamic LDS) and matches single-slot decode bit-near-exactly!
+  {
+    Glm5NextDeviceWorkspace ws40(cfg, 48, 64, /*max_kda_rank=*/32, /*max_logit_r=*/4);
+    Glm5NextDeviceState st40(cfg, 64);
+    HostState cpu40;
+    cpu40.kda_conv.assign(3 * 384, 0.0f);
+    cpu40.kda_s.assign(2 * 64 * 64, 0.0f);
+    cpu40.mla_fp8.assign(64 * 128, 0);
+    cpu40.mla_sc.assign(64, 0.0f);
+    cpu40.idx_k.assign(64 * 64, 0.0f);
+    cpu40.idx_g.assign(64 * 64, 0.0f);
+    cpu40.mtp_mla_fp8.assign(64 * 128, 0);
+    cpu40.mtp_mla_sc.assign(64, 0.0f);
+    std::vector<int> prompt40(40);
+    for (int i = 0; i < 40; ++i) prompt40[static_cast<size_t>(i)] = 3 + ((i * 7) % 100);
+    const auto pf40_cpu = HostTextForward(ck, cfg, prompt40, nullptr, cpu40);
+    const auto pf40_gpu = Glm5NextForwardTokensGpu(dw, prompt40, nullptr, nullptr, st40, ws40, true, false);
+    float pf40_err = 0.0f;
+    int top40_cpu = 0, top40_gpu = 0;
+    for (int i = 0; i < 128; ++i) {
+      pf40_err = std::max(pf40_err, std::fabs(pf40_cpu[i] - pf40_gpu[i]));
+      if (pf40_cpu[i] > pf40_cpu[top40_cpu]) top40_cpu = i;
+      if (pf40_gpu[i] > pf40_gpu[top40_gpu]) top40_gpu = i;
+    }
+    CHECK(pf40_err < 3.5e-2f);
+    CHECK(top40_cpu == top40_gpu);
+
+    // Check KDA state parity across ALL heads (head 0 AND head 1!) after T=40 prefill.
+    std::vector<uint16_t> kda_s_bf16(2 * 64 * 64);
+    HIP_OK(hipMemcpy(kda_s_bf16.data(), st40.kda[0].recurrent_state_bf16, kda_s_bf16.size() * sizeof(uint16_t),
+                     hipMemcpyDeviceToHost));
+    float kda40_s_err = 0.0f;
+    for (size_t i = 0; i < kda_s_bf16.size(); ++i) {
+      const uint32_t u = static_cast<uint32_t>(kda_s_bf16[i]) << 16;
+      float f = 0.0f;
+      std::memcpy(&f, &u, sizeof(f));
+      kda40_s_err = std::max(kda40_s_err, std::fabs(f - cpu40.kda_s[i]));
+    }
+    CHECK(kda40_s_err < 2.5e-2f);
+
+    // H2: tc == 3 with all 3 tokens sharing identical experts (cnt == 3 -> <K, 4> dedup path).
+    Glm5NextDeviceState d_ref(cfg, 64), d0(cfg, 64), d1(cfg, 64), d2(cfg, 64);
+    (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, d_ref, ws40, true, false);
+    (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, d0, ws40, true, false);
+    (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, d1, ws40, true, false);
+    (void)Glm5NextForwardTokensGpu(dw, {3, 7, 11}, nullptr, nullptr, d2, ws40, true, false);
+    const auto ref1 = Glm5NextForwardTokensGpu(dw, {41}, nullptr, nullptr, d_ref, ws40, true, false);
+    const auto dup3 = Glm5NextForwardBatchedDecodeGpu(dw, {&d0, &d1, &d2}, {41, 41, 41}, ws40, false);
+    float dup3_err = 0.0f;
+    for (int s = 0; s < 3; ++s) {
+      for (int i = 0; i < 128; ++i) {
+        dup3_err = std::max(dup3_err, std::fabs(ref1[i] - dup3[static_cast<size_t>(s) * 128u + static_cast<size_t>(i)]));
+      }
+    }
+    CHECK(dup3_err < 1e-4f);
+  }
+
   // 5. Optional live dlopen(libcrucible_glm5next.so) batch-v1 streaming check (when plugin .so path passed as argv[1]).
   if (argc >= 2) {
     const fs::path img_path = tmp / "sample_8x8.rgb";
