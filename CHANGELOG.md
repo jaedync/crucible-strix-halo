@@ -3,6 +3,22 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.1 (2026-12-10)
+
+Release v0.44.1 unlocks Qwen4 batched MTP and high-concurrency prefill (`Lever 1A + 1B + 2`), defaults `GET /v1/models` to the detected model name across all 6 model families (Issue #43), adds fail-closed startup `--lora` support for `lm_head`-only PEFT LoRA adapters (Issue #50), and ships glibc arena heap reclamation, clean managed soak preemption shutdown, and async-signal-safe directory permission recovery in `state_disk_test`.
+
+### Qwen4 batched MTP and concurrency (`Lever 1A + 1B + 2`)
+
+- Raised the default MTP warm-up prefix window (`--mtp-prefix` / `--mtp-window`) to `4096` rows (`+7.0%` on `code_512`, `+4.3%` on `code_175533`).
+- Wired FFI `PrefillBatch` up to `16,384` launch rows and skipped unbatched MTP flush during `C >= 8` pure-AR passes (C12 `ttft_max`: `-72.3%` cold, `4.82 s` to `1.33 s`; `-72.9%` warm, `4.68 s` to `1.27 s`).
+- Widened `MtpSpans` to `16` slots and enabled `R=17..32` WMMA verification (`0` new scratch, `100%` bit-exact for `R <= 16` and `CRUCIBLE_EXACT=1`). Measured on `Qwen4-35B-A3B` `4.08bpw`: C12 Code `365.45 tok/s` `decode_agg` / `376.09 tok/s` `steady` (`+30.8%` / `+35.0%`), and C12 Prose `312.61 tok/s` `decode_agg` / `318.90 tok/s` `steady` (`+13.7%` / `+16.3%`).
+
+### Server model ID, `lm_head` LoRA, and stability fixes
+
+- **Default served model ID (Issue #43, reported by @ajaxdude):** `GET /v1/models` defaults to the detected model name across all 6 model families while keeping `"model": "crucible"` (and `-abliterated` / `-looped`) as backwards-compatible request aliases. `--model-id` continues to override the served ID.
+- **Startup `lm_head` PEFT LoRA adapter support (Issue #50, reported by @GergelyZsolt):** added fail-closed `--lora <dir>` startup loading for `lm_head`-only PEFT LoRA adapters. Verified on `gfx1151` against `LPFchan/Qwen3.8-Flash-Next-Multilingual-Fix-LoRA` (`r=37`, `BF16` `lm_head`, `<= 9.4e-7` parity, `0` scratch/spills).
+- **Stability and operations fixes:** reclaimed transient grammar and request heap across glibc arenas (`malloc_trim`), ensured managed soak servers exit cleanly within the preemption grace window with `PR_SET_PDEATHSIG`, and restored restricted directory permissions via async-signal-safe cleanup on abort in `state_disk_test`.
+
 ## v0.44.0 (2026-12-10)
 
 Release v0.44.0 adds full multimodal GLM-5.3-Flash (`Glm5NextForConditionalGeneration`) support via the standalone per-family plugin `libcrucible_glm5next.so` (text, `glm5_next_vision`, 4-stream mHC, 3:1 KDA + NoPE MLA/DSA hybrid attention, routed MoE with half-integer EXL3 `K=2.5`/`K=3.5` experts, MTP3 speculative decoding, concurrent batched MTP, `hipGraph` decode capture, and `4 x 256K` UMA auto-fit), wires `libcrucible_glm5next.so` into all release packaging, updater, installer, and Docker pipelines, and adds GLM-5.3-Flash chat template, reasoning effort, and XML tool-call parsing in `crucible-chat` and `crucible-server`.

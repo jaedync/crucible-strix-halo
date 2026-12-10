@@ -1196,6 +1196,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
     hooks.check = [](const crucible::ServeRequest& r) { return Check(r); };
     hooks.open = [this](uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached) { Open(id, slot, r, cached); };
     hooks.chunk = [this](uint64_t id, size_t start, int rows, bool bulk) { Chunk(states_.at(id), start, rows, bulk); };
+    hooks.chunk_stacks = [this](uint64_t id, size_t start, int rows, int offset, bool skip_warm) {
+      ChunkFromPromptStacks(states_.at(id), start, rows, offset, skip_warm);
+    };
     hooks.stacks = [this](uint64_t id, size_t start, int rows) {
       return DraftWarmupRow(start, rows, states_.at(id).mtp_start);
     };
@@ -1306,6 +1309,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
     bool have_carry = false;
     // Set when the draft depth bound reaches zero: later steps are plain rows, and packed rows skip the catch-up.
     bool mtp_off = false;
+    // Set when high-concurrency pure AR skipped MTP warm-up or Flush(); reset MTP cleanly before drafting resumes.
+    bool mtp_needs_reset = false;
+    bool ar_skip_flush = false;
     // Catch-up counters: rows appended by packed passes, MTP flushes, and drafts of the first solo steps after them.
     int packed_rows = 0, flushes = 0, resumed_steps = 0, resumed_proposed = 0, resumed_accepted = 0;
     long proposed = 0, accepted = 0;  // all drafts of this request (CRUCIBLE_SPEC_STATS)
@@ -1340,7 +1346,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     size_t lead_base = 0;
     std::vector<int> lead_ctoks;
     // The MTP cache holds the pairs of every row from row 0 on (batch_mtp_history.h).
-    bool Full() const { return origin == 0 && !mtp_off && mtp_restarts == 0; }
+    bool Full() const { return origin == 0 && !mtp_off && mtp_restarts == 0 && !mtp_needs_reset; }
     // Structured output: the request's grammar (shared with the session), null for a request without one.
     std::shared_ptr<crucible::Constraint> grammar;
   };
@@ -1428,6 +1434,46 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (bulk || pairs == 0) Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
     s.have_carry = true;
   }
+  // Multi-slot prefill batch variant: copies only this span's warm_rows (<= 1024 <= PrefillRows()) from PrefillH(R).
+  // When skip_warm is true (high-concurrency AR mode), copies only the final carry row and defers MTP reset until drafting resumes.
+  void ChunkFromPromptStacks(State& s, size_t start, int rows, int offset, bool skip_warm) {
+    if (skip_warm) {
+      engine_.CopyPrefillStacks(carry_[s.slot], offset + rows - 1, 1);
+      s.have_carry = true;
+      if (!s.mtp_needs_reset) {
+        s.mtp_needs_reset = true;
+        ++s.mtp_restarts;
+      }
+      return;
+    }
+    const int start_row = DraftWarmupRow(start, rows, s.mtp_start);
+    if (start_row >= rows) return;
+    float* stk = stk_[s.slot];
+    float* carry = carry_[s.slot];
+    const int warm_rows = rows - start_row;
+    if (warm_rows > engine_.PrefillRows()) std::abort();
+    engine_.CopyPrefillStacks(engine_.PromptStacks(), offset + start_row, warm_rows);
+    float* const source = engine_.PromptStacks();
+    const int pairs = warm_rows - 1 + int(s.have_carry);
+    if (pairs > 0) FitMtp(s, pairs, 1);
+    const bool warmed = pairs > 0 &&
+        engine_.MtpWarm(s.have_carry ? carry : nullptr, source, s.ids.data() + start + start_row + (s.have_carry ? 0 : 1),
+                        pairs, s.mpos);
+    if (warmed) s.mpos += pairs;
+    for (int p = 0; p < pairs && !warmed; p += kMaxRows) {
+      const int count = std::min(kMaxRows, pairs - p);
+      const int first = p == 0 && s.have_carry ? 1 : 0;
+      if (first) Copy(stk, carry, kWide);
+      const int source_row = p - int(s.have_carry) + first;
+      if (count > first) Copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
+      std::vector<int> tokens;
+      for (int j = 0; j < count; ++j) tokens.push_back(s.ids[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
+      engine_.Mtp(stk, tokens.data(), count, s.mpos, true);
+      s.mpos += count;
+    }
+    Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
+    s.have_carry = true;
+  }
   void First(State& s, int token) {
     Emit(s, std::span<const int>(&token, 1));
     // Pending trunk stacks pair with the exact tokens that follow them.
@@ -1481,18 +1527,37 @@ class BatchSpecDecoder : public BatchMtpSlots {
   }
   // Each packed row adds one pending pair. Nine pairs flush eight through the MTP, so the next solo step drafts
   // from a current MTP cache; the newest pair stays pending as the draft input.
+  void EnsureMtpReady(State& s) {
+    if (!s.mtp_needs_reset) return;
+    engine_.SelectStream(s.slot);
+    engine_.ResetMtp();
+    s.mpos = 0;
+    s.mtp_needs_reset = false;
+  }
   void Packed(const std::vector<uint64_t>& ids, const std::vector<int>& rows, const std::vector<int>& tokens) {
+    const bool skip_flush = ids.size() >= size_t(crucible::kArDecoders);
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
       if (s.mtp_off) { Emit(s, std::span<const int>(&tokens[i], 1)); continue; }
       Emit(s, std::span<const int>(&tokens[i], 1));
-      CopyRows(engine_, stk_[s.slot], int(s.ctoks.size()), rows[i], 1);
-      s.ctoks.push_back(tokens[i]);
+      if (skip_flush || s.mtp_needs_reset) {
+        CopyRows(engine_, stk_[s.slot], 0, rows[i], 1);
+        s.ctoks = {tokens[i]};
+        if (!s.mtp_needs_reset) {
+          s.mtp_needs_reset = true;
+          ++s.mtp_restarts;
+        }
+      } else {
+        CopyRows(engine_, stk_[s.slot], int(s.ctoks.size()), rows[i], 1);
+        s.ctoks.push_back(tokens[i]);
+      }
       ++s.packed_rows;
       s.resumed = true;
     }
-    // Flushes overwrite the residual rows, so they run after every row of the pass is copied.
-    for (const uint64_t id : ids) Flush(states_.at(id));
+    if (!skip_flush) {
+      // Flushes overwrite the residual rows, so they run after every row of the pass is copied.
+      for (const uint64_t id : ids) Flush(states_.at(id));
+    }
   }
   // Tokens the request emitted, in order. A stop inside a verified span only ends the request, so the extra
   // history entries are never read.
@@ -1510,6 +1575,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
   }
   void Flush(State& s) {
     if (s.mtp_off || s.ctoks.size() <= size_t(kMaxRows)) return;
+    if (s.mtp_needs_reset) {
+      // Avoid flushing into stale MTP KV that EnsureMtpReady will discard before drafting resumes.
+      Copy(stk_[s.slot], stk_[s.slot] + (s.ctoks.size() - 1) * kWide, kWide);
+      s.ctoks = {s.ctoks.back()};
+      return;
+    }
     // More than kMaxRows + 1 pairs only after a verify span past kMaxRows rows (CRUCIBLE_SPEC_SPAN).
     if (s.ctoks.size() > size_t(kMaxRows) + 1) return Trim(s, s.ctoks.size() - kMaxRows);
     FitMtp(s, kMaxRows, 1);
@@ -1544,8 +1615,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // the depth bound. The pass writes the MTP cache rows of the pending pairs, as the next Propose would; its choice
   // and its last stack (stk row kMaxRows) wait for GreedyDrafts. A step that never comes leaves only those rows.
   void Lead(State& s) {
-    if (s.mtp_off || s.spec <= 0 || s.ActiveSampling().HostDraw() || !s.proposal.consumed || s.ctoks.empty() ||
-        s.ctoks.size() > size_t(kMaxRows))
+    if (s.mtp_off || s.mtp_needs_reset || s.spec <= 0 || s.ActiveSampling().HostDraw() || !s.proposal.consumed ||
+        s.ctoks.empty() || s.ctoks.size() > size_t(kMaxRows))
       return;
     const int rc = int(s.ctoks.size());
     FitMtp(s, rc, std::max(s.spec, s.lookup));
@@ -1595,12 +1666,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // off) or SampledGeneration::Serial and Step (without lookup or snapshots).
   std::vector<int> Propose(State& s, int last, size_t remaining, uint64_t next, int cap) {
     Pending(s, last);
-    Trim(s, kMaxRows);
+    if (cap > 0) EnsureMtpReady(s);
+    if (!s.mtp_needs_reset) Trim(s, kMaxRows);
     s.buckets.clear();
     Proposal p;
     p.input = {last};
     p.base = engine_.Length();
     p.next = next;
+    s.ar_skip_flush = false;
     if (!s.mtp_off) {
       // A penalized greedy request drafts as a sampled one: its target token comes from the host's row.
       const bool sampled = s.ActiveSampling().HostDraw();
@@ -1639,6 +1712,27 @@ class BatchSpecDecoder : public BatchMtpSlots {
       std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value; bool open = true;
     };
     std::vector<crucible::VerifySpan> out(ids.size());
+    // High-concurrency pure AR pass (C >= kArDecoders with zero draft budget): skip MTP catch-up and Flush().
+    const bool pure_ar_skip = ids.size() >= size_t(crucible::kArDecoders) &&
+        std::all_of(cap.begin(), cap.end(), [](int c) { return c <= 0; });
+    if (pure_ar_skip) {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        State& s = states_.at(ids[i]);
+        engine_.SelectStream(s.slot);
+        Pending(s, last[i]);
+        s.buckets.clear();
+        Proposal p;
+        p.input = {last[i]};
+        p.base = engine_.Length();
+        p.next = position[i];
+        p.consumed = false;
+        s.proposal = p;
+        s.ar_skip_flush = true;
+        ++s.steps;
+        out[i] = {s.slot, p.input, s.replay, 1};
+      }
+      return out;
+    }
     std::vector<Chain> chains;
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
@@ -1648,7 +1742,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
         continue;
       }
       Pending(s, last[i]);
+      EnsureMtpReady(s);
       Trim(s, kMaxRows);
+      s.ar_skip_flush = false;
       s.buckets.clear();
       Proposal p;
       p.input = {last[i]};
@@ -1673,12 +1769,16 @@ class BatchSpecDecoder : public BatchMtpSlots {
       c.copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap[i], room});
       chains.push_back(std::move(c));
     }
-    // Catch-up rows, packed into passes of at most eight rows.
+    // Catch-up rows, packed into passes up to MtpMaxRows (all 12-16 streams in one pass when supported).
+    const int mtp_row_cap = [&]() {
+      if constexpr (requires { engine_.MtpMaxRows(); }) return std::max(kMaxRows, engine_.MtpMaxRows());
+      else return kMaxRows;
+    }();
     for (size_t begin = 0; begin < chains.size();) {
       std::vector<Engine::MtpSpan> spans;
       size_t end = begin;
       int rows = 0;
-      for (; end < chains.size() && rows + chains[end].rc <= kMaxRows; ++end) {
+      for (; end < chains.size() && spans.size() < size_t(kMaxStreams) && rows + chains[end].rc <= mtp_row_cap; ++end) {
         State& s = *chains[end].s;
         chains[end].offset = rows;
         rows += chains[end].rc;
@@ -1695,6 +1795,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
       begin = end;
     }
     // First draft: lookup, then the chain policy decides whether the chain continues.
+    // At high concurrency (C >= kArDecoders), a 2nd draft chain adds ~16% step time (R=24 -> R=32 verify + extra MTP
+    // pass); only open it when expected marginal yield exceeds that cost (code ~0.32 passes -> R=32, prose ~0.19 stays R=24).
+    const bool wide_batch = chains.size() >= size_t(crucible::kArDecoders);
+    constexpr float kWideChainMinYield = 0.22f;
     for (Chain& c : chains) {
       State& s = *c.s;
       auto copied = Lookup(s, c.copy_depth);
@@ -1711,16 +1815,21 @@ class BatchSpecDecoder : public BatchMtpSlots {
         else {
           c.value.Add(pk);
           s.buckets.push_back(bucket);
-          c.open = c.depth > 1 && c.value.Try(costs_, s.greedy_cal.Mean());
+          const float mean = s.greedy_cal.Mean();
+          const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
+          c.open = c.depth > 1 && wide_ok && c.value.Try(costs_, mean);
         }
       } else {
         c.q = DraftAcceptProb(c.margin);
-        c.open = c.depth > 1 && c.q * engine_.DraftPrior() >= s.draft_q;
+        const float next_q = c.q * engine_.DraftPrior();
+        const bool wide_ok = !wide_batch || next_q >= 0.50f;
+        c.open = c.depth > 1 && wide_ok && next_q >= s.draft_q;
       }
       // No chain call follows a stop ID.
       if (!p.lookup && !c.drafts.empty() && crucible::IsStopToken(s.stops, c.drafts.front())) c.open = false;
     }
-    // Chain levels: chunk into <= kMaxRows (8) MtpSpans batches so >8 active streams stay within kMaxRows / kDraftQMaxRows.
+    // Chain levels: pack up to min(mtp_row_cap, kMaxStreams) active streams into a single MtpSpans launch.
+    const size_t level_cap = size_t(std::min(mtp_row_cap, kMaxStreams));
     for (int k = 1;; ++k) {
       std::vector<Chain*> level;
       std::vector<Engine::MtpSpan> spans;
@@ -1731,8 +1840,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
                            c.s->mpos + k - 1, true});
         }
       if (level.empty()) break;
-      for (size_t base = 0; base < level.size(); base += size_t(kMaxRows)) {
-        const size_t end = std::min(level.size(), base + size_t(kMaxRows));
+      for (size_t base = 0; base < level.size(); base += level_cap) {
+        const size_t end = std::min(level.size(), base + level_cap);
         std::vector<Chain*> chunk_level(level.begin() + ptrdiff_t(base), level.begin() + ptrdiff_t(end));
         std::vector<Engine::MtpSpan> chunk_spans(spans.begin() + ptrdiff_t(base), spans.begin() + ptrdiff_t(end));
         const auto choices = TimedShared(chunk_level, [&] { return engine_.MtpSpans(chunk_spans); });
@@ -1751,11 +1860,15 @@ class BatchSpecDecoder : public BatchMtpSlots {
               c.value.Add(pk);
               s.buckets.push_back(bucket);
             }
-            c.open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
+            const float mean = s.greedy_cal.Mean();
+            const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
+            c.open = keep && k + 1 < c.depth && wide_ok && c.value.Try(costs_, mean);
           } else {
             c.q *= DraftAcceptProb(margin);
             keep = c.q >= s.draft_q;
-            c.open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
+            const float next_q = c.q * engine_.DraftPrior();
+            const bool wide_ok = !wide_batch || next_q >= 0.50f;
+            c.open = keep && k + 1 < c.depth && wide_ok && next_q >= s.draft_q;
           }
           if (keep) c.drafts.push_back(next);
           else c.open = false;
@@ -1923,6 +2036,17 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (p.consumed) {
       CopyRows(engine_, stk_[s.slot], 0, first, accepted + 1);
       s.ctoks = verified;
+    } else if (s.ar_skip_flush || s.mtp_needs_reset) {
+      // High-concurrency AR fallback (or stale MTP cache awaiting reset): keep only the latest trunk stack and skip Flush().
+      s.ar_skip_flush = false;
+      CopyRows(engine_, stk_[s.slot], 0, first, 1);
+      s.ctoks = {verified.front()};
+      if (!s.mtp_needs_reset) {
+        s.mtp_needs_reset = true;
+        ++s.mtp_restarts;
+      }
+      ++s.packed_rows;
+      s.resumed = true;
     } else {
       CopyRows(engine_, stk_[s.slot], int(s.ctoks.size()), first, 1);
       s.ctoks.push_back(verified.front());
@@ -1950,7 +2074,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
 // The disk tier's options: the directory names the state epoch, the checkpoint and every state-changing setting.
 inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& checkpoint, const std::string& dir, int gib,
                                                         int prefill_rows, bool vision, int write_gib_per_day,
-                                                        int mtp_rows, int write_delay_ms = 0, bool ladder = false) {
+                                                        int mtp_rows, int write_delay_ms = 0, bool ladder = false,
+                                                        const std::string& lora_sha256 = {}) {
   // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
   const std::string binary = crucible::FileSha256("/proc/self/exe");
   if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
@@ -1960,6 +2085,7 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
                                                    crucible::SwitchEnvironment());
   // The same-second proof's states have their own folder; the default identity does not change.
   if (write_delay_ms) settings.push_back("write_delay_ms=" + std::to_string(write_delay_ms));
+  if (!lora_sha256.empty()) settings.push_back("lm_head_lora=" + lora_sha256);
   const auto identity = crucible::StateDiskIdentityFor(epoch, crucible::CheckpointSha256(checkpoint), settings);
   std::fprintf(stderr, "state_disk epoch source=%s epoch=%s\n", stamped ? "stamped" : "binary", epoch.substr(0, 16).c_str());
   crucible::StateDiskOptions options;
@@ -2003,6 +2129,16 @@ class BatchedServeLoop {
     std::vector<int> draft_blocks;
     if (!settings.draft_blocks.empty())
       draft_blocks=crucible::ReadServeDraftBlocks(settings.draft_blocks,crucible::kVocab/128);
+    // Validate and load --lora on host before allocating GPU model weights so bad adapters fail immediately.
+    std::optional<crucible::LmHeadLoraHost> lora_host;
+    if (!settings.lora.empty()) {
+      try {
+        lora_host = crucible::LoadLmHeadLora(settings.lora, kHidden, kVocab);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "serve error: --lora: %s\n", error.what());
+        return 2;
+      }
+    }
     // --admission-reserve-mib, before the admission check runs.
     if (settings.admission_reserve_mib > 0)
       SetAdmissionReserveBytes(AdmissionReserveFromMib(uint64_t(settings.admission_reserve_mib)));
@@ -2012,7 +2148,8 @@ class BatchedServeLoop {
                         settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
                         settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
-                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli))
+                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
+                        lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
     return 0;
@@ -2051,7 +2188,7 @@ class BatchedServeLoop {
             bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
             bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
-            bool state_disk_fork, bool fit, bool cli) {
+            bool state_disk_fork, bool fit, bool cli, const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
   // A vision tower of plain HF tensors cannot run: say so before the model loads, not after.
@@ -2062,6 +2199,7 @@ class BatchedServeLoop {
     }
   engine_ = std::make_unique<Engine>(checkpoint, context, prefill_rows, mtp_rows);
   Engine& engine = *engine_;
+  if (lora_host) engine.LoadLmHeadLora(*lora_host);
   if (vision) engine.EnableVision(checkpoint);
   size_t cache_budget = size_t(cache_mib) << 20;
   // The reserve that the memory fit and the admission check use (--admission-reserve-mib), also without a cache.
@@ -2096,7 +2234,8 @@ class BatchedServeLoop {
     std::optional<crucible::StateDiskOptions> disk;
     if (!state_dir.empty())
       disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
-                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder);
+                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder,
+                                   engine.LmHeadLoraSha256());
     cache_ = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
                                                 slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),
                                                 cache_probation, cache_idle_minutes);
@@ -2151,7 +2290,8 @@ class BatchedServeLoop {
   }
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
   if (cache) cache->SetMtp(&spec);
-  engine.WarmPlans(session.PassRows());
+  engine.WarmPlans(std::max(session.PassRows(),
+                            crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), streams)));
   HIP_OK(hipDeviceSynchronize());
   // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
   Engine::ReportMemory("serve");
@@ -2173,6 +2313,8 @@ class BatchedServeLoop {
   ready.model = crucible::ReadyModelJson();
   ready.state_disk = disk;
   ready.ablate_request = engine.AblateRequests();
+  ready.prefill_batch = engine.CanPrefillBatch();
+  ready.prefill_batch_rows = ready.prefill_batch ? engine.PrefillLaunchRows() : 0;
   if (engine.LoopRequests()) {
     ready.loop = ",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses());
     if (engine.LoopPassBanks() > 0) ready.loop += ",\"loop_pass_banks\":" + std::to_string(engine.LoopPassBanks());

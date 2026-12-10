@@ -445,6 +445,16 @@ impl Startup for NativeStartup {
             ..ServiceOptions::default()
         };
         o.model_name = kw_str(&call, "model_name").unwrap_or_default();
+        o.model_aliases = match call.get("model_aliases") {
+            Some(A::Tuple(items)) => items
+                .iter()
+                .filter_map(|item| match item {
+                    A::V(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
         o.clamp_max_tokens = kw_bool(&call, "clamp_max_tokens");
         o.default_thinking = kw_bool(&call, "default_thinking");
         o.max_body_mib = kw_int(&call, "max_body_mib").unwrap_or(1);

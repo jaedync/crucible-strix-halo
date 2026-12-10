@@ -65,6 +65,7 @@
 #include "layers/persistent_decode.h"
 #include "layers/persistent_gdn.h"
 #include "layers/ablation_device.h"
+#include "layers/lm_head_lora_device.h"
 #include "layers/loop_adapter_device.h"
 #include "runtime/loop_request.h"
 #include "runtime/loop_pass_pool.h"
@@ -210,20 +211,20 @@ class Engine {
           (size_t)kPackedRows * kPleHeads * m_.ple.RowWords());
     }
     HIP_OK(hipEventCreateWithFlags(&host_wait_, hipEventDisableTiming));
-    choice_ = Zeros<DraftChoice>(kMaxRows);
+    choice_ = Zeros<DraftChoice>(kMaxStreams);
     if (draft_chain_.lead) {
       HIP_OK(hipHostMalloc(reinterpret_cast<void**>(&choice_lead_), sizeof(DraftChoice)));
       *choice_lead_ = DraftChoice{-1, 0.f};
       HIP_OK(hipEventCreateWithFlags(&lead_ready_, hipEventDisableTiming));
     }
-    mtp_stacks_ = Scratch<float>((size_t)kMaxRows * kWide);
+    mtp_stacks_ = Scratch<float>((size_t)kPackedRows * kWide);
     xh_capacity_ = std::max({kXh, (size_t)capacity * (size_t)std::max(kWide, kGdnQkvWidth),
                              MoeDownXhOffset() + MoeDownHalves(kPackedRows)});
     xh_ = Scratch<__half>(xh_capacity_);
-    mE_ = Scratch<float>(kMaxRows * kHidden);
-    mN_ = Scratch<float>(kMaxRows * kWide);
-    mhp_ = Scratch<float>(kMaxRows * kWide);
-    mep_ = Scratch<float>(kMaxRows * kHidden);
+    mE_ = Scratch<float>((size_t)kPackedRows * kHidden);
+    mN_ = Scratch<float>((size_t)kPackedRows * kWide);
+    mhp_ = Scratch<float>((size_t)kPackedRows * kWide);
+    mep_ = Scratch<float>((size_t)kPackedRows * kHidden);
     LoadLoopAdapter(capacity);
     AddSequence();
     sequence_ = sequences_[0].get();
@@ -446,6 +447,17 @@ class Engine {
     if (dflash2_) dflash2_->Reset();
 #endif
   }
+
+  void LoadLmHeadLora(const crucible::LmHeadLoraHost& host) {
+    lm_head_lora_.Load(host);
+    std::fprintf(stderr, "lm_head lora: r=%d alpha=%.6g scale=%.6g dtype=%s sha256=%.16s\n",
+                 host.cfg.r, host.cfg.lora_alpha, host.cfg.scale, host.dtype.c_str(), host.sha256.c_str());
+  }
+  void LoadLmHeadLora(const std::string& dir) {
+    LoadLmHeadLora(crucible::LoadLmHeadLora(dir, kHidden, kVocab));
+  }
+  bool HasLmHeadLora() const { return lm_head_lora_.dev.Valid(); }
+  const std::string& LmHeadLoraSha256() const { return lm_head_lora_.sha256; }
 #ifdef QWEN4_MODEL_TARGET
   void LoadDFlash2(const std::string& dir) {
     dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir);
@@ -473,6 +485,9 @@ class Engine {
       } else {
         qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
                                 qwen4::kDFlashProposals, false, false);
+        if (lm_head_lora_.dev.Valid())
+          crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
+                                        qwen4::kDFlashProposals, 0);
       }
     } else if (exl3_q_head) {
       const Group& hg = PlansFor(qwen4::kDFlashProposals).head;
@@ -486,6 +501,9 @@ class Engine {
       lookahead_.Start(P7.policy);
       RunGroup(P7.head, true, true);
       lookahead_.Stop();
+      if (lm_head_lora_.dev.Valid())
+        crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid,
+                                      qwen4::kDFlashProposals, 0);
     }
     Mark("dflash_head");
     auto out = dflash2_->SelectProposals(x_, logits_, stride, V, b_ids, anchor_tok);
@@ -690,11 +708,12 @@ class Engine {
       std::vector<int> ids;
       {
         OverlapScope overlap_guard(overlap_active_);
+        const crucible::LmHeadLoraDev* const lora_dev = lm_head_lora_.dev.Valid() ? &lm_head_lora_.dev : nullptr;
 #ifdef QWEN4_MODEL_TARGET
-        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R);
+        if (m_.head.IsBf16()) overlap_->BeginBf16(m_.head.bf16, x_, H_, R, lora_dev);
         else
 #endif
-        overlap_->Begin(P.head, x_, H_, R);
+        overlap_->Begin(P.head, x_, H_, R, lora_dev);
         // Pair each known next token with its exact trunk stack. On rejection,
         // later calls overwrite the unused suffix of the MTP cache.
         Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
@@ -815,6 +834,8 @@ class Engine {
       LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
       draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
     } else RunGroup(head, true, true);
+    if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
+      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
     if (!q_head)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
@@ -893,6 +914,24 @@ class Engine {
     max_pass_rows_ = crucible::MaxPassRows(fit);
     return max_pass_rows_;
   }
+  // Maximum total rows in one grouped MtpSpans pass (up to kPackedRows when the MTP block fits packed passes).
+  int MtpMaxRows() {
+    if (mtp_max_rows_) return mtp_max_rows_;
+    if (m_.mtp.L.moe.is_fp8 && !m_.native_fp8_bf16) {
+      mtp_max_rows_ = kMaxRows;
+      return mtp_max_rows_;
+    }
+    const int cap = MaxPassRows();
+    if (cap <= kMaxRows || m_.native_fp8_bf16) {
+      mtp_max_rows_ = cap;
+      return mtp_max_rows_;
+    }
+    const Plans& P = MtpPlansFor(cap);
+    bool fit = PackedFits(P.L[kLayers].a_in) && PackedFits(P.L[kLayers].a_out);
+    if (!P.mtp_in.jobs.empty()) fit = fit && PackedFits(P.mtp_in);
+    mtp_max_rows_ = fit ? cap : kMaxRows;
+    return mtp_max_rows_;
+  }
 
   static void ReportMemory(const char* phase) {
     size_t free, total;
@@ -911,6 +950,21 @@ class Engine {
   // without predict and without kept rows skips the last layer's output (PrefillPrunes).
   std::vector<int> Prefill(const int* tokens, int R, const std::string& dump = "", bool predict = true,
                            const PrefillBetween* between = nullptr, int keep = 0);
+  struct PrefillSpan {
+    int stream = 0;
+    const int* tokens = nullptr;
+    int rows = 0;
+  };
+  bool CanPrefillBatch() const {
+    if (prefill_rows_ < 64 || abl_request_ || route_dump_ || interleave_check_ ||
+        crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
+      return false;
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) return false;
+#endif
+    return true;
+  }
+  std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans);
   // Bulk MTP warm-up (mtp_bulk.h): writes the MTP cache rows of `count` pairs at MTP positions mpos.. with the
   // prefill kernels and returns true, or returns false (nothing written) when the 8-row path must run. Pair j pairs
   // stack j with tokens[j]: stack 0 is `first` when set, and the others are consecutive rows of `rows` (kWide floats
@@ -1334,6 +1388,10 @@ class Engine {
 
   struct LayerGroups {
     Group a_in, a_out, gu, dn;
+#ifdef QWEN4_MODEL_TARGET
+    // Spill-free fused WMMA plan for R > 16 dense attention input projections (0 new kernels/scratch).
+    PrefillLinear a_in_wmma;
+#endif
     // CRUCIBLE_ABLATE_MODE=request: the ablated output projection of an ablated layer (a_out is then the stock one).
     Group a_out_abl;
     // CRUCIBLE_LOOP_ADAPTER: standalone shared-expert groups for layers with shared_expert LoRAs.
@@ -1369,6 +1427,14 @@ class Engine {
   struct Plans {
     LayerGroups L[kLayers + 1];  // index kLayers: the MTP block
     Group head, mtp_in;
+#ifdef QWEN4_MODEL_TARGET
+    // Spill-free fused WMMA plan for R > 16 LM head projections (0 new kernels/scratch).
+    PrefillLinear head_wmma;
+    ~Plans() {
+      for (auto& layer : L) layer.a_in_wmma.Free();
+      head_wmma.Free();
+    }
+#endif
     RowPolicy policy;
   };
 
@@ -1857,6 +1923,8 @@ class Engine {
         qwen4::LaunchBf16FusedProj2(L.gdn.qkv.bf16, kGdnQkvWidth, qkv_, L.gdn.z.bf16, kGdnValueWidth, z_, x_, kHidden,
                                     R);
       }
+    } else if (G.a_in_wmma.fused) {
+      G.a_in_wmma.Run(true, true);
     } else
 #endif
     RunGroup(G.a_in, true, true);
@@ -2207,9 +2275,13 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16())
       qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false);
+    else if (P.head_wmma.fused)
+      P.head_wmma.Run(true, true);
     else
 #endif
     RunGroup(P.head, true, true);
+    if (lm_head_lora_.dev.Valid())
+      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
     ArgmaxKernel<<<R, 1024>>>(logits_, kVocab, ids_);
     Mark("head");
     lookahead_.Stop();
@@ -2226,6 +2298,28 @@ class Engine {
     else sampling::RequireFiniteHeadIds(ids);
     return ids;
   }
+
+#ifdef QWEN4_MODEL_TARGET
+  // True when an EXL3 dense group at R > 16 fits the fused packed WMMA path (PrefillGemmOutKernel<2, 2>).
+  static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
+    if (NumericsExact() || jobs.empty() || jobs[0].R <= ring_rows::kRingChunkRows) return false;
+    std::vector<int> widths;
+    widths.reserve(jobs.size());
+    bool front = false;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      const LinJob& j = jobs[i];
+      if (!j.tiles || !PrefillWidthSupported(j.K) || j.O % (16 * kFusedWaves) != 0) return false;
+      const int fs = i < front_s.size() ? front_s[i] : 0;
+      if (i > 0 && (fs > 0) != front) return false;
+      front = fs > 0;
+      if (front && !FrontFitsShape(j.I / 16, j.O / 16, fs)) return false;
+      widths.push_back(j.K);
+    }
+    const PrefillFusedClasses classes = PrefillFusedClassesOf(widths.data(), (int)widths.size(), true);
+    const int wide = PrefillWideKOf(widths.data(), (int)widths.size());
+    return classes.fused && wide >= 0;
+  }
+#endif
 
   // li == kLayers is the MTP block, which the ablation never changes.
   void BuildLayer(LayerGroups& G, const Layer& L, int R, int li) {
@@ -2246,22 +2340,34 @@ class Engine {
     // scratch that no later step reads.
     const int N = StaticRows(R);
     if (IsQsa(li)) {
-      Build(G.a_in,
-            {Job(L.qsa.q, x_, kHidden, q_, kQsaQWidth, kEpiStore, nullptr, N),
-             Job(L.qsa.k, x_, kHidden, k_, kQsaKvWidth, kEpiStore, nullptr, N),
-             Job(L.qsa.v, x_, kHidden, v_, kQsaKvWidth, kEpiStore, nullptr, N),
-             Job(L.qsa.idx, x_, kHidden, idx_, kQsaIdxWidth, kEpiStore, nullptr, N)},
-            N, false, 0, {L.qsa.q.front_s, L.qsa.k.front_s, L.qsa.v.front_s, L.qsa.idx.front_s});
+      std::vector<LinJob> a_in_jobs{
+          Job(L.qsa.q, x_, kHidden, q_, kQsaQWidth, kEpiStore, nullptr, N),
+          Job(L.qsa.k, x_, kHidden, k_, kQsaKvWidth, kEpiStore, nullptr, N),
+          Job(L.qsa.v, x_, kHidden, v_, kQsaKvWidth, kEpiStore, nullptr, N),
+          Job(L.qsa.idx, x_, kHidden, idx_, kQsaIdxWidth, kEpiStore, nullptr, N)};
+      const std::vector<int> a_in_front{L.qsa.q.front_s, L.qsa.k.front_s, L.qsa.v.front_s, L.qsa.idx.front_s};
+      Build(G.a_in, a_in_jobs, N, false, 0, a_in_front);
+#ifdef QWEN4_MODEL_TARGET
+      if (CanUseVerifyWmma(a_in_jobs, a_in_front))
+        G.a_in_wmma.Build(a_in_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_,
+                          xh_capacity_, a_in_front);
+#endif
       Build(G.a_out, {Job(L.qsa.o, nullptr, 0, out_dst, out_ld, out_epi, out_aux, N)}, N, false, 0,
             {L.qsa.o.front_s});
       if (split)
         Build(G.a_out_abl, {Job(L.qsa.o, nullptr, 0, abl_y_, kHidden, kEpiStore, nullptr, N)}, N, false, 0,
               {L.qsa.o.front_s});
     } else {
-      Build(G.a_in,
-            {Job(L.gdn.qkv, x_, kHidden, qkv_, kGdnQkvWidth, kEpiStore, nullptr, N),
-             Job(L.gdn.z, x_, kHidden, z_, kGdnValueWidth, kEpiStore, nullptr, N)},
-            N, false, 0, {L.gdn.qkv.front_s, L.gdn.z.front_s});
+      std::vector<LinJob> a_in_jobs{
+          Job(L.gdn.qkv, x_, kHidden, qkv_, kGdnQkvWidth, kEpiStore, nullptr, N),
+          Job(L.gdn.z, x_, kHidden, z_, kGdnValueWidth, kEpiStore, nullptr, N)};
+      const std::vector<int> a_in_front{L.gdn.qkv.front_s, L.gdn.z.front_s};
+      Build(G.a_in, a_in_jobs, N, false, 0, a_in_front);
+#ifdef QWEN4_MODEL_TARGET
+      if (CanUseVerifyWmma(a_in_jobs, a_in_front))
+        G.a_in_wmma.Build(a_in_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_,
+                          xh_capacity_, a_in_front);
+#endif
       Build(G.a_out, {Job(L.gdn.out, nullptr, 0, out_dst, out_ld, out_epi, out_aux, N)}, N, false, 0,
             {L.gdn.out.front_s});
       if (split)
@@ -2374,8 +2480,14 @@ class Engine {
       }
     }
     const int N = StaticRows(R);
-    Build(P->head, {Job(m_.head, x_, kHidden, logits_, kVocab, kEpiStore, nullptr, N)}, N, false, 0,
-          {m_.head.front_s});
+    std::vector<LinJob> head_jobs{Job(m_.head, x_, kHidden, logits_, kVocab, kEpiStore, nullptr, N)};
+    const std::vector<int> head_front{m_.head.front_s};
+    Build(P->head, head_jobs, N, false, 0, head_front);
+#ifdef QWEN4_MODEL_TARGET
+    if (CanUseVerifyWmma(head_jobs, head_front))
+      P->head_wmma.Build(head_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
+                         head_front);
+#endif
     // The MTP block runs at most kMaxRows rows.
     if (R > kMaxRows) {
       plans_[R] = std::move(P);
@@ -2391,6 +2503,32 @@ class Engine {
     if (!mi.empty()) Build(P->mtp_in, mi, R, false);
     plans_[R] = std::move(P);
     return *plans_[R];
+  }
+
+  // Ensures the MTP layer (L[kLayers]) and projection (mtp_in) plans exist for R (1..kPackedRows).
+  // R <= kMaxRows is already populated by PlansFor(R); R > kMaxRows builds lazily on first grouped MtpSpans call.
+  const Plans& MtpPlansFor(int R) {
+    PlansFor(R);
+    Plans& P = *plans_.at(R);
+    if (R <= kMaxRows || m_.native_fp8_bf16) return P;
+    if (P.L[kLayers].a_out.jobs.empty()) {
+      if (m_.mtp.L.moe.is_fp8) {
+        P.L[kLayers].a_out.jobs.resize(1);
+        P.L[kLayers].a_out.jobs[0].xh = xh_;
+      } else {
+        BuildLayer(P.L[kLayers], m_.mtp.L, R, kLayers);
+      }
+    }
+    if (P.mtp_in.jobs.empty() && (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())) {
+      std::vector<LinJob> mi;
+      if (!m_.mtp.fe.IsBf16()) mi.push_back(Job(m_.mtp.fe, mE_, kHidden, mep_, kHidden, kEpiStore, nullptr, R));
+      if (!m_.mtp.fh.IsBf16()) {
+        for (int st = 0; st < kStreams; ++st)
+          mi.push_back(Job(m_.mtp.fh, mN_ + st * kHidden, kWide, mhp_ + st * kHidden, kWide, kEpiStore, nullptr, R));
+      }
+      if (!mi.empty()) Build(P.mtp_in, mi, R, false);
+    }
+    return P;
   }
 
   template <int R>
@@ -2660,9 +2798,9 @@ class Engine {
     if (H != H_ || ldh != kWide) std::abort();
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
-      // Every decode and verify row count (packed verify passes reach 16 rows) keeps the R = 1 arithmetic: the
-      // fp16 WMMA read below gives other bits, so a row would depend on its peers.
-      if (hc.q8.fn && R <= kPackedRows) {
+      // R <= 16 decode/verify passes keep LaunchHcQ8Rows (exact R = 1 VALU arithmetic, 100% bit-exact for C1..C8).
+      // Above 16 rows (packed verify R = 17..32), HcW2Launch (16-row int8 WMMA) avoids the RDNA 3.5 VALU ceiling.
+      if (hc.q8.fn && (R <= kHcWRowsMax || NumericsExact())) {
         const int lookahead_blocks = lookahead_.ActiveBlocks();
         if (crucible::persistent_decode::PersistentHcQ8Eligible(
                 use_pdecode_, R, true, lookahead_blocks, 40, overlap_active_)) {
@@ -3091,6 +3229,11 @@ class Engine {
   void FreePrefillPlans(bool oldest_only);
   void PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, int pos0, bool cache_only = false,
                     int first = 0);
+  void PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R, int first, bool half_x);
+  void PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<int>& offsets, const std::vector<int>& pos0s,
+                int R, float* H, int ldh);
+  void PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, const std::vector<PrefillSpan>& spans,
+                         const std::vector<int>& offsets, const std::vector<int>& pos0s, int R);
   bool PrefillPrunes(int R, bool predict, int keep, const std::string& dump) const;
   int PrefillFirstRow(int R, bool predict, int keep, const std::string& dump) const;
   void CheckChunk(int pos0, int R, bool predict);
@@ -3252,6 +3395,7 @@ class Engine {
   // blocks on distant front chunks and cost 12.7 points of DRAM rate (dense
   // R=1, fwd v3); an earlier change deleted them.
   int max_pass_rows_ = 0;  // MaxPassRows, once known
+  int mtp_max_rows_ = 0;   // MtpMaxRows, once known
   // The R=1 ring reads front order at 84% of DRAM against 73% for LinGemv, but
   // engine order at 72% (fwd v3). CRUCIBLE_DECODE_RING=0 or 1 forces it.
   enum RingMode { kRingOff, kRingOn, kRingFront };
@@ -3778,6 +3922,49 @@ class Engine {
   int ple_host_count_ = 0;
   std::chrono::steady_clock::time_point ple_gather_start_;
   const bool ple_trace_ = crucible::SwitchText("CRUCIBLE_PLE_TRACE") != nullptr;
+  struct LmHeadLoraGpuStorage {
+    crucible::LmHeadLoraDev dev;
+    float* a = nullptr;
+    uint16_t* b_bf16_t = nullptr;
+    float* b_f32_t = nullptr;
+    float* mid = nullptr;
+    std::string sha256;
+
+    ~LmHeadLoraGpuStorage() { Free(); }
+    void Free() {
+      if (a) { HIP_OK_CLEANUP(hipFree(a)); a = nullptr; }
+      if (b_bf16_t) { HIP_OK_CLEANUP(hipFree(b_bf16_t)); b_bf16_t = nullptr; }
+      if (b_f32_t) { HIP_OK_CLEANUP(hipFree(b_f32_t)); b_f32_t = nullptr; }
+      if (mid) { HIP_OK_CLEANUP(hipFree(mid)); mid = nullptr; }
+      dev = {};
+      sha256.clear();
+    }
+    void Load(const crucible::LmHeadLoraHost& host) {
+      Free();
+      if (!host.Valid()) return;
+      HIP_OK(hipMalloc(&a, host.a.size() * sizeof(float)));
+      HIP_OK(hipMemcpy(a, host.a.data(), host.a.size() * sizeof(float), hipMemcpyHostToDevice));
+      if (host.b_is_bf16) {
+        HIP_OK(hipMalloc(&b_bf16_t, host.b_bf16_t.size() * sizeof(uint16_t)));
+        HIP_OK(hipMemcpy(b_bf16_t, host.b_bf16_t.data(), host.b_bf16_t.size() * sizeof(uint16_t),
+                         hipMemcpyHostToDevice));
+      } else {
+        HIP_OK(hipMalloc(&b_f32_t, host.b_f32_t.size() * sizeof(float)));
+        HIP_OK(hipMemcpy(b_f32_t, host.b_f32_t.data(), host.b_f32_t.size() * sizeof(float),
+                         hipMemcpyHostToDevice));
+      }
+      HIP_OK(hipMalloc(&mid, static_cast<size_t>(kPackedRows) * static_cast<size_t>(host.cfg.r) * sizeof(float)));
+      dev.a = a;
+      dev.b_bf16_t = b_bf16_t;
+      dev.b_f32_t = b_f32_t;
+      dev.hidden = host.hidden;
+      dev.vocab = host.vocab;
+      dev.rank = host.cfg.r;
+      dev.scale = host.cfg.scale;
+      sha256 = host.sha256;
+    }
+  };
+  LmHeadLoraGpuStorage lm_head_lora_;
 };
 
 #include "runtime/prefill_engine.inc"

@@ -8,6 +8,7 @@ int main() {
   assert(spec.request->spec == 7);
   assert(ParseBatchCommand(R"({"op":"spec_step","request_id":3})", 32).request_id == 3);
   assert((ParseBatchCommand(R"({"op":"verify_step","request_ids":[4,2]})", 32).request_ids == std::vector<uint64_t>{4, 2}));
+  assert((ParseBatchCommand(R"({"op":"prefill_batch","request_ids":[7,5,2]})", 32).request_ids == std::vector<uint64_t>{7, 5, 2}));
   const auto step = ParseBatchCommand(R"({"request_ids":[2,1],"op":"step"})", 32);
   assert(step.request_ids == std::vector<uint64_t>({2,1}));
   const auto step16 = ParseBatchCommand(R"({"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]})", 32);
@@ -65,6 +66,9 @@ int main() {
     R"({"op":"step","request_ids":[1,1]})",
     R"({"op":"verify_step","request_ids":[]})",
     R"({"op":"verify_step","request_id":3})",
+    R"({"op":"prefill_batch","request_ids":[]})",
+    R"({"op":"prefill_batch","request_ids":[3,3]})",
+    R"({"op":"prefill_batch","request_id":3})",
     R"({"op":"close","request_id":0})",
     R"({"op":"close","request_id":1,"op":"close"})",
     R"({"op":"close","request_id":1,"unknown":2})",

@@ -7,6 +7,7 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("serve") {
         crucible_server::cli::plugin_link::maybe_reexec_private_runtime();
+        crucible_server::listener::configure_server_allocator();
         // argv[0] stays the program; "serve" is part of prog ("crucible-server serve").
         let mut argv = vec![args[0].clone()];
         argv.extend(args[2..].iter().cloned());

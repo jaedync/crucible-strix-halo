@@ -9,8 +9,8 @@ use super::job::SchedJob;
 use super::lines::{self, int_of, TraceEntry};
 use super::link::EngineLink;
 use super::scheduler::{
-    choose, encoder_rows, interleave_passes, packed_mode, Action, PendingPrefill, ENCODER_SLICE_BAND,
-    ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER, PASS_EVENTS,
+    choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
+    BURST_SHORT_ROWS, ENCODER_SLICE_BAND, ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER, PASS_EVENTS,
 };
 use super::sync::lock;
 use crucible_chat::value::py_eq;
@@ -23,11 +23,12 @@ use std::sync::Arc;
 pub const SMALL_ROW_CHUNK: i64 = 8;
 /// server/batch_backend.py: SPEC_SPAN_MAX (kSpecSpanMax of engine/runtime/spec_span.h)
 pub const SPEC_SPAN_MAX: usize = 13;
-/// server/batch_backend.py: PASS_ROWS, DEFAULT_PACKED_ROWS, PACKED_ROWS, WIDE_DECODERS (engine/runtime/packed_rows_option.h)
+/// server/batch_backend.py: PASS_ROWS, DEFAULT_PACKED_ROWS, PACKED_ROWS, WIDE_DECODERS, AR_DECODERS (engine/runtime/packed_rows_option.h)
 pub const PASS_ROWS: i64 = 8;
 pub const DEFAULT_PACKED_ROWS: i64 = 16;
 pub const PACKED_ROWS: i64 = 32;
 pub const WIDE_DECODERS: i64 = 4;
+pub const AR_DECODERS: i64 = 8;
 /// server/batch_backend.py: KEEP_SECONDS
 pub const KEEP_SECONDS: f64 = 2.0;
 /// server/batch_backend.py: CAP_HOLD_SECONDS
@@ -64,8 +65,13 @@ pub fn spec_span_rows(setting: &str) -> usize {
 }
 
 /// server/batch_backend.py: pass_row_cap. The most rows that a pass of this many decoders holds.
+/// Automatic mode (setting empty): 8 rows below WIDE_DECODERS (4), 16 rows for 4..7 decoders,
+/// and pure AR (1 row per decoder) at AR_DECODERS (8+) decoders.
 pub fn pass_row_cap(setting: &str, decoders: i64, slots: i64) -> i64 {
     if setting.is_empty() {
+        if decoders >= AR_DECODERS && slots >= WIDE_DECODERS {
+            return decoders;
+        }
         return if decoders >= WIDE_DECODERS && slots >= WIDE_DECODERS { DEFAULT_PACKED_ROWS } else { PASS_ROWS };
     }
     if setting.bytes().all(|b| b.is_ascii_digit()) {
@@ -93,6 +99,7 @@ pub struct LiveRequest {
     pub restored: bool,
     pub vision_slices: i64,
     pub last_step: Option<f64>,
+    pub stepped: bool,
     pub capped_at: Option<f64>,
 }
 
@@ -110,6 +117,7 @@ impl LiveRequest {
             restored: false,
             vision_slices: 0,
             last_step: None,
+            stepped: false,
             capped_at: None,
         }
     }
@@ -203,6 +211,8 @@ pub struct Batch {
     pub detached: IndexMap<u64, LiveRequest>,
     pub next_id: u128,
     pub prefill_rows: Option<i64>,
+    pub prefill_batch_op: bool,
+    pub prefill_batch_rows: Option<i64>,
     pub prefill_rate: f64,
     pub prefill_cursor: Option<i64>,
     pub prefill_copied: i64,
@@ -263,6 +273,8 @@ impl Batch {
             detached: IndexMap::new(),
             next_id: 1,
             prefill_rows: None,
+            prefill_batch_op: false,
+            prefill_batch_rows: None,
             prefill_rate: 1000.0,
             prefill_cursor: None,
             prefill_copied: 0,
@@ -398,7 +410,7 @@ impl Batch {
         } else if kind == Some("token") {
             let token = int_of(event.get("id"));
             let seen = tokens.entry(id).or_default();
-            let invalid = !["step", "prefill", "spec_step", "verify_step"].contains(&op)
+            let invalid = !["step", "prefill", "prefill_batch", "spec_step", "verify_step"].contains(&op)
                 || (!seen.is_empty() && !["spec_step", "verify_step"].contains(&op))
                 || seen.len() >= SPEC_SPAN_MAX
                 || !token.is_some_and(|t| (0..self.model_vocab).contains(&t))
@@ -428,7 +440,7 @@ impl Batch {
 
     /// server/batch_backend.py: _dead_end. A grammar dead end in a command that publishes tokens.
     fn dead_end(event: &Value, op: &str) -> bool {
-        ["step", "spec_step", "verify_step", "prefill"].contains(&op)
+        ["step", "spec_step", "verify_step", "prefill", "prefill_batch"].contains(&op)
             && is_true(event.get("recoverable"))
             && str_of(event, "error") == Some(constraint::DEAD_END_TEXT)
     }
@@ -458,7 +470,7 @@ impl Batch {
         finished: &IndexSet<u64>,
         dead: &IndexSet<u64>,
     ) -> SchedResult<()> {
-        if STEP_OPS.contains(&op) {
+        if STEP_OPS.contains(&op) || op == "prefill_batch" {
             let mut covered: IndexSet<u64> = tokens.keys().copied().collect();
             covered.extend(dead.iter().copied());
             let wanted: IndexSet<u64> = selected.iter().copied().collect();
@@ -646,8 +658,11 @@ impl Batch {
                 .unwrap_or_default()
         };
         let request_id = as_id(payload.get("request_id"));
-        let selected: Vec<u64> =
-            if op == "step" || op == "verify_step" { list("request_ids") } else { request_id.into_iter().collect() };
+        let selected: Vec<u64> = if op == "step" || op == "verify_step" || op == "prefill_batch" {
+            list("request_ids")
+        } else {
+            request_id.into_iter().collect()
+        };
         let mut decoders: Vec<u64> = if op == "prefill" { list("request_ids") } else { vec![] };
         let start = self.now();
         self.send(&payload)?;
@@ -698,6 +713,7 @@ impl Batch {
                     let last_step = self.last_step;
                     if let Some(entry) = self.active.get_mut(id) {
                         entry.last_step = Some(last_step);
+                        entry.stepped = true;
                     }
                 }
                 decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id));
@@ -854,6 +870,19 @@ impl Batch {
                     turn.insert("t_prefill_end".into(), Value::Float(end));
                 }
             });
+        } else if op == "prefill_batch" {
+            for &id in &selected {
+                let (job, req_rows) = {
+                    let entry = self.entry(id)?;
+                    (entry.job.clone(), (entry.job.ids_len() - entry.prefilled).max(0))
+                };
+                job.with_turn(|turn| {
+                    lines::add_chunk(turn, start, end, Some(req_rows));
+                    if tokens.contains_key(&id) {
+                        turn.insert("t_prefill_end".into(), Value::Float(end));
+                    }
+                });
+            }
         }
         self.publish(&events, &finished, &dead)?;
         let mut ended = finished.clone();
@@ -1584,10 +1613,115 @@ impl Batch {
         Ok(decoders)
     }
 
+    fn prefill_batch_eligible(&self, entry: &LiveRequest) -> Option<i64> {
+        if entry.ready
+            || entry.job.is_cancelled()
+            || entry.prefilled != 0
+            || entry.restored
+            || entry.vision_slices != 0
+            || entry.job.after.is_some()
+            || entry.job.payload.get("images").is_some_and(Value::truthy)
+        {
+            return None;
+        }
+        let rem = entry.job.ids_len() - entry.prefilled;
+        (rem > SMALL_ROW_CHUNK && rem <= BURST_SHORT_ROWS).then_some(rem)
+    }
+
+    /// Packs short cold pending prefills starting with `target` into one engine prefill_batch command when at least
+    /// two fit inside the engine's prefill launch row budget and no decode interleave is due.
+    pub fn prefill_batch_candidates(&mut self, target: u64, pending: &[PendingPrefill]) -> SchedResult<Vec<u64>> {
+        if !self.prefill_batch_op {
+            return Ok(vec![]);
+        }
+        let Some(grid) = self.prefill_rows.filter(|g| *g >= 64) else { return Ok(vec![]) };
+        let Some(target_rows) = self.active.get(&target).and_then(|e| self.prefill_batch_eligible(e)) else {
+            return Ok(vec![]);
+        };
+        if !self.interleave_decoders(target, target_rows)?.is_empty() {
+            return Ok(vec![]);
+        }
+        let row_budget = self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096));
+        let slot_cap = (self.streams.max(1) as usize).min(32);
+        let mut others: Vec<(i64, f64, u64)> = pending
+            .iter()
+            .filter(|item| item.request_id != target && !item.continuation)
+            .filter_map(|item| {
+                let rem = self.active.get(&item.request_id).and_then(|e| self.prefill_batch_eligible(e))?;
+                Some((rem, item.admitted_at, item.request_id))
+            })
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        let mut ids = vec![target];
+        let mut total = target_rows;
+        for (rem, _, id) in others {
+            if ids.len() >= slot_cap {
+                break;
+            }
+            if total + rem <= row_budget {
+                ids.push(id);
+                total += rem;
+            }
+        }
+        if ids.len() < 2 { Ok(vec![]) } else { Ok(ids) }
+    }
+
+    /// Runs one multi-slot short-prefill batch command over `ids` (all single-chunk cold short prompts).
+    pub fn prefill_batch(&mut self, ids: &[u64]) -> SchedResult<()> {
+        self.detached.clear();
+        let mut planned: Vec<(u64, i64)> = Vec::with_capacity(ids.len());
+        let mut total_rows = 0i64;
+        for &id in ids {
+            let entry = self.entry(id)?;
+            let rows = (entry.job.ids_len() - entry.prefilled).max(0);
+            planned.push((id, rows));
+            total_rows += rows;
+        }
+        let waiting: Vec<Arc<SchedJob>> = self
+            .active
+            .iter()
+            .filter(|(other_id, other)| !ids.contains(other_id) && other.ready && !other.job.is_cancelled())
+            .map(|(_, other)| other.job.clone())
+            .collect();
+        let payload = crate::dict! {"op" => "prefill_batch", "request_ids" => ids_value(ids)};
+        let (start, end) = self.command(payload, Some(total_rows))?;
+        let elapsed = end - start;
+        for job in &waiting {
+            job.with_turn(|turn| {
+                let before = match turn.get("stall_s") {
+                    Some(Value::Float(f)) => *f,
+                    Some(Value::Int(i)) => *i as f64,
+                    _ => 0.0,
+                };
+                turn.insert("stall_s".into(), Value::Float(before + elapsed));
+            });
+        }
+        for (id, rows) in planned {
+            let alive = self.active.contains_key(&id);
+            let entry = self.any_entry_mut(id)?;
+            entry.prefilled += rows;
+            entry.restored = false;
+            let (job, done) = (entry.job.clone(), entry.prefilled);
+            if alive {
+                let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
+                let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
+                self.emit(&line);
+            }
+        }
+        if total_rows > 0 && elapsed > 0.0 {
+            self.prefill_rate = 0.7 * self.prefill_rate + 0.3 * (total_rows as f64 / elapsed).max(1.0);
+        }
+        Ok(())
+    }
+
     /// server/batch_backend.py: _schedule. One command: a prefill chunk or a decode step.
     pub fn schedule(&mut self) -> SchedResult<bool> {
         let mut ready = self.ready()?;
-        let action = choose(self.mono(), &ready, &self.pending_prefills(), self.step_clock(&ready), self.prefill_rate);
+        let pending = self.pending_prefills();
+        let burst_fresh = !ready.is_empty() && ready.iter().all(|id| !self.active[id].stepped);
+        let burst_short_rows = self.prefill_rows.filter(|g| *g >= 64).map_or(0, |g| g.min(BURST_SHORT_ROWS));
+        let options = ChooseOptions { burst_fresh, burst_short_rows, ..Default::default() };
+        let action = choose_with(self.mono(), &ready, &pending, self.step_clock(&ready), self.prefill_rate, options);
         let Some(mut action) = action else { return Ok(false) };
         if let Action::Prefill(target) = action {
             if self.entry(target)?.job.after.is_none() && self.awaiting_continuation() {
@@ -1600,12 +1734,21 @@ impl Batch {
             }
         }
         match action {
-            Action::Prefill(target) => self.prefill(target)?,
+            Action::Prefill(target) => {
+                let batch = self.prefill_batch_candidates(target, &pending)?;
+                if batch.len() >= 2 {
+                    self.prefill_batch(&batch)?;
+                } else {
+                    self.prefill(target)?;
+                }
+            }
             Action::Step(target) => {
                 self.last_step = self.mono();
                 for id in &target {
                     let last = self.last_step;
-                    self.entry_mut(*id)?.last_step = Some(last);
+                    let entry = self.entry_mut(*id)?;
+                    entry.last_step = Some(last);
+                    entry.stepped = true;
                 }
                 let decoders = self.active.values().filter(|e| e.ready && !e.job.is_cancelled()).count();
                 self.packed = packed_mode(self.packed, decoders, self.pack_enter);

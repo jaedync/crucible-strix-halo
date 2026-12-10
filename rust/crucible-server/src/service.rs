@@ -65,6 +65,10 @@ pub struct ServiceOptions {
     pub client_request_id_header: String,
     pub end_of_turn_guard: bool,
     pub model_name: String,
+    /// Backwards-compatible stock model aliases accepted on incoming requests (e.g. `"crucible"`
+    /// when `--model-id` was omitted and defaulted to the detected `model_name`). Not listed in
+    /// `GET /v1/models`.
+    pub model_aliases: Vec<String>,
     pub rope_reserve: Option<i64>,
     pub rope_word: Option<String>,
     pub lenient_fields: bool,
@@ -90,6 +94,7 @@ impl Default for ServiceOptions {
             client_request_id_header: DEFAULT_CLIENT_REQUEST_ID_HEADER.into(),
             end_of_turn_guard: true,
             model_name: String::new(),
+            model_aliases: vec![],
             rope_reserve: None,
             rope_word: None,
             lenient_fields: true,

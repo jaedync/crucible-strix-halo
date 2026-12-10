@@ -48,6 +48,8 @@ struct BatchedServeSettings {
   // serve --draft-blocks FILE: the block IDs of the served draft head; empty keeps the embedded 64K head.
   // The head changes only drafts, never an output.
   std::string draft_blocks;
+  // serve --lora DIR: optional startup lm_head-only PEFT LoRA adapter directory.
+  std::string lora;
   // Memory stage 2 (batch_admission.h FitServeLayout): a layout that does not fit the free memory at start becomes the
   // largest one that does. "--fit off" keeps the requested layout, which the start then refuses.
   bool fit=true;
@@ -140,6 +142,12 @@ inline BatchedServeSettings ParseBatchedServeSettings(std::span<const std::strin
           std::any_of(value.begin(),value.end(),[](char c){return static_cast<unsigned char>(c)<0x20 || c==0x7f;}))
         throw std::invalid_argument("draft-blocks must be an absolute file path");
       result.draft_blocks=std::string(value);
+    }
+    else if (key=="--lora") {
+      if (value.empty() || value.size()>4096 ||
+          std::any_of(value.begin(),value.end(),[](char c){return static_cast<unsigned char>(c)<0x20 || c==0x7f;}))
+        throw std::invalid_argument("lora requires a directory path");
+      result.lora=std::string(value);
     }
     else if (key=="--fit") {
       if (value!="auto" && value!="off") throw std::invalid_argument("fit must be auto or off");

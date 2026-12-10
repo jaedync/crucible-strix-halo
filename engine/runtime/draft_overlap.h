@@ -22,9 +22,11 @@ class AsyncHead {
     for (auto* p : {x_, stacks_, logits_, partial_}) HIP_OK_CLEANUP(hipFree(p));
     HIP_OK_CLEANUP(hipFree(xh_));
     HIP_OK_CLEANUP(hipFree(ids_));
+    if (lora_mid_) HIP_OK_CLEANUP(hipFree(lora_mid_));
   }
 
-  void Begin(const Group& source, const float* x, const float* stacks, int R) {
+  void Begin(const Group& source, const float* x, const float* stacks, int R,
+             const crucible::LmHeadLoraDev* lora = nullptr) {
     if (!groups_.count(R)) {
       Group g = source;
       if (g.jobs.size() != 1 || g.jobs[0].S != 1) std::abort();
@@ -54,17 +56,26 @@ class AsyncHead {
       default: Gemv<8>(g); break;
     }
     LinOutKernel<<<(g.nout + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_out, g.nout);
+    if (lora && lora->Valid()) {
+      EnsureLoraMid(lora->rank);
+      crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
+    }
     ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
   }
 
 #ifdef QWEN4_MODEL_TARGET
-  void BeginBf16(const uint16_t* head_bf16, const float* x, const float* stacks, int R) {
+  void BeginBf16(const uint16_t* head_bf16, const float* x, const float* stacks, int R,
+                 const crucible::LmHeadLoraDev* lora = nullptr) {
     HIP_OK(hipMemcpyAsync(x_, x, sizeof(float) * R * kHidden, hipMemcpyDeviceToDevice, 0));
     HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
     HIP_OK(hipEventRecord(ready_, 0));
     HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
     qwen4::LaunchBf16Linear(head_bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false,
                             stream_);
+    if (lora && lora->Valid()) {
+      EnsureLoraMid(lora->rank);
+      crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
+    }
     ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
   }
 #endif
@@ -94,8 +105,21 @@ class AsyncHead {
 #endif
   }
 
+  void EnsureLoraMid(int rank) {
+    if (rank <= lora_mid_rank_) return;
+    if (lora_mid_) {
+      HIP_OK(hipFree(lora_mid_));
+      lora_mid_ = nullptr;
+      lora_mid_rank_ = 0;
+    }
+    lora_mid_ = Scratch<float>(static_cast<size_t>(kMaxRows) * static_cast<size_t>(rank));
+    lora_mid_rank_ = rank;
+  }
+
   std::map<int, Group> groups_;
   float *x_, *stacks_, *logits_, *partial_;
+  float* lora_mid_ = nullptr;
+  int lora_mid_rank_ = 0;
   __half* xh_;
   int* ids_;
   hipStream_t stream_;

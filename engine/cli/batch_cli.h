@@ -73,7 +73,17 @@ inline int BatchCommand(int argc, char** argv) {
     return 2;
   }
   if (const int result = PrepareBatchDump(options)) return result;
+  std::optional<crucible::LmHeadLoraHost> lora_host;
+  if (!options.lora.empty()) {
+    try {
+      lora_host = crucible::LoadLmHeadLora(options.lora, kHidden, kVocab);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "batch error: --lora: %s\n", error.what());
+      return 2;
+    }
+  }
   Engine eng(argv[2], options.ctx, options.prefill_rows);
+  if (lora_host) eng.LoadLmHeadLora(*lora_host);
   eng.ConfigureStreams(options.streams);
   eng.WarmPlans();
   std::vector<int> streams(options.streams), tokens(options.streams);

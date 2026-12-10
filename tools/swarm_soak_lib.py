@@ -168,10 +168,23 @@ def memtotal_mib(path="/proc/meminfo"):
     return None
 
 
-def child_pids(root_pid):
-    if root_pid is None:
-        return []
-    kids = {}
+def pid_starttime(pid):
+    """Return Linux /proc/<pid>/stat starttime token for a live non-zombie process, else None."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            rest = handle.read().rsplit(")", 1)[1].split()
+        return None if rest[0] in ("Z", "X") else rest[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def live_descendants(root_pid):
+    """Return {pid: starttime} for root_pid and all live non-zombie descendants (PID-reuse safe)."""
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
+        return {}
+    kids, starts = {}, {}
     try:
         for name in os.listdir("/proc"):
             if not name.isdigit():
@@ -181,18 +194,115 @@ def child_pids(root_pid):
                 with open(f"/proc/{pid}/stat") as handle:
                     rest = handle.read().rsplit(")", 1)[1].split()
                 if rest[0] not in ("Z", "X"):
+                    starts[pid] = rest[19]
                     kids.setdefault(int(rest[1]), []).append(pid)
             except (OSError, IndexError, ValueError):
                 continue
     except OSError:
-        return [root_pid]
-    seen, stack = [], [root_pid]
+        st = pid_starttime(root_pid)
+        return {root_pid: st} if st is not None else {}
+    out, stack = {}, [root_pid]
     while stack:
         pid = stack.pop()
-        if pid not in seen:
-            seen.append(pid)
+        if pid not in out and pid in starts:
+            out[pid] = starts[pid]
             stack.extend(kids.get(pid, ()))
-    return seen
+    return out
+
+
+def live_pgrp_members(pgid, *, uid=None, sid=None, exclude_pid=None):
+    """Return {pid: starttime} for live non-zombie processes of `uid` in process group `pgid` and session `sid`."""
+    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
+        return {}
+    if uid is None:
+        uid = os.getuid()
+    if sid is None:
+        sid = os.getsid(0)
+    if exclude_pid is None:
+        exclude_pid = os.getpid()
+    out = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == exclude_pid:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/stat") as handle:
+                rest = handle.read().rsplit(")", 1)[1].split()
+            if rest[0] in ("Z", "X"):
+                continue
+            if int(rest[2]) == pgid and int(rest[3]) == sid:
+                out[pid] = rest[19]
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
+
+
+def live_marked_processes(mark, *, uid=None, exclude_pid=None):
+    """Return {pid: starttime} for live processes of `uid` carrying `mark=` in environ, plus their descendants."""
+    if not isinstance(mark, str) or not mark:
+        return {}
+    if uid is None:
+        uid = os.getuid()
+    if exclude_pid is None:
+        exclude_pid = os.getpid()
+    want = (mark + "=").encode("utf-8")
+    kids, starts, tops = {}, {}, []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == exclude_pid:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/stat") as handle:
+                rest = handle.read().rsplit(")", 1)[1].split()
+            if rest[0] in ("Z", "X"):
+                continue
+            starts[pid] = rest[19]
+            kids.setdefault(int(rest[1]), []).append(pid)
+            with open(f"/proc/{pid}/environ", "rb") as env_handle:
+                if any(entry.startswith(want) for entry in env_handle.read().split(b"\0")):
+                    tops.append(pid)
+        except (OSError, IndexError, ValueError):
+            continue
+    out, stack = {}, list(tops)
+    while stack:
+        pid = stack.pop()
+        if pid not in out and pid in starts:
+            out[pid] = starts[pid]
+            stack.extend(kids.get(pid, ()))
+    return out
+
+
+def signal_pid_map(pid_map, sig):
+    """Send sig to each pid in {pid: starttime} only if its starttime still matches (no PID-reuse kill)."""
+    for pid, expected_start in pid_map.items():
+        if pid_starttime(pid) == expected_start:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+
+def child_pids(root_pid):
+    if root_pid is None:
+        return []
+    desc = live_descendants(root_pid)
+    return list(desc.keys()) if desc else ([root_pid] if pid_starttime(root_pid) is not None else [])
 
 
 def _is_finite_number(val):

@@ -22,10 +22,17 @@ int main() {
   for (const char* bad : {"", "4", "5", "6", "7", "8", "9", "10", "11", "13", "20", "24", "25", "-1", "01", "012",
                           "on", "off", "3 ", " 3", "12 ", "30", "120"})
     assert(ResolveMoeB128(bad) == -1);
-  // The stream-grid kernel serves passes of 2..16 rows; R = 1 keeps MoeStageKernel (MoeStageOn) unless it is off.
-  for (int m : {3, 12})
+  // The stream-grid kernel serves passes of 2..16 rows (2..32 on Qwen4); R = 1 keeps MoeStageKernel (MoeStageOn).
+  for (int m : {3, 12}) {
+#ifdef QWEN4_MODEL_TARGET
+    assert(MoeB128UsesStreamGrid(m, 2) && MoeB128UsesStreamGrid(m, 8) && MoeB128UsesStreamGrid(m, 16) &&
+           MoeB128UsesStreamGrid(m, 24) && MoeB128UsesStreamGrid(m, 32) &&
+           !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 33) && MoeSgCtlNeeded(m));
+#else
     assert(MoeB128UsesStreamGrid(m, 2) && MoeB128UsesStreamGrid(m, 8) && MoeB128UsesStreamGrid(m, 16) &&
            !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 17) && MoeSgCtlNeeded(m));
+#endif
+  }
   assert(!MoeB128UsesStreamGrid(0, 2) && !MoeB128UsesStreamGrid(0, 16));
   assert(!MoeB128UsesStreamGrid(1, 4) && !MoeB128UsesStreamGrid(2, 4));
   // The stream-grid grid: all 120 blocks when they fit, fewer when not, 0 when the occupancy query gives 0 blocks.

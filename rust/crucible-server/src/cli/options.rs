@@ -207,10 +207,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: None,
             choices: None,
-            default: Arg::Str("crucible".into()),
-            default_is_str: true,
+            default: Arg::None,
+            default_is_str: false,
             metavar: None,
-            help: None,
+            help: Some("Model ID returned by GET /v1/models (default: the detected model name, or crucible when unknown).".into()),
             required: false,
         },
         Action {
@@ -845,10 +845,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: Some(to_int),
             choices: None,
-            default: Arg::Int(256),
+            default: Arg::Int(crate::request::MTP_WINDOW),
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 256; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
+            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 4096; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
             required: false,
         },
         Action {
@@ -909,6 +909,18 @@ fn actions() -> Vec<Action> {
             default_is_str: false,
             metavar: Some("DIR".into()),
             help: Some("Qwen4-35B-A3B serial mode (--serial): directory of a DFlash2 parallel drafter checkpoint. Lossless verification keeps exact target outputs.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--lora".into()],
+            dest: "lora".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("DIR".into()),
+            help: Some("Startup lm_head-only PEFT LoRA adapter directory (adapter_config.json and adapter_model.safetensors, or a peft/ subdirectory).".into()),
             required: false,
         },
         Action {
@@ -1020,5 +1032,12 @@ mod tests {
         {
             assert_eq!(normalize_path(t), v, "{t}");
         }
+    }
+
+    #[test]
+    fn mtp_window_default_matches_request_mtp_window() {
+        let p = parser("crucible-server", "0.44.0", 80);
+        let parsed = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("parse"));
+        assert_eq!(parsed.int("mtp_window"), Some(crate::request::MTP_WINDOW));
     }
 }

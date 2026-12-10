@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 304] = [
+pub const KNOWN: [&str; 308] = [
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -57,7 +57,7 @@ pub const KNOWN: [&str; 304] = [
     "batch list has too many streams",
     "batch list is empty",
     "batch needs one token per stream and a supported row count",
-    "batch op must be open, prefill, step, verify_step, spec_step, stage, ping, or close",
+    "batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, or close",
     "batch options need a value after each switch",
     "batch options need values",
     "batch prefill rows exceed the supported range",
@@ -142,6 +142,7 @@ pub const KNOWN: [&str; 304] = [
     "engine returned no prompt prediction",
     "engine returned the wrong batch width",
     "engine returned the wrong verify width",
+    "engine returned wrong prefill_batch width",
     "every image token must be the image pad ID",
     "fit must be auto or off",
     "forward length overflow",
@@ -177,6 +178,7 @@ pub const KNOWN: [&str; 304] = [
     "loop_passes must be in [0, 8]",
     "loop_passes value is not supported by this engine",
     "looped prompt and max_tokens exceed the configured loop_ctx limit",
+    "lora requires a directory path",
     "max_rows_per_bucket must be >= 0",
     "min_p must be in [0, 1]",
     "model logits have no finite value",
@@ -203,6 +205,8 @@ pub const KNOWN: [&str; 304] = [
     "prefill cut buffer is too small",
     "prefill cut needs a position after its window start",
     "prefill interval must be 1 to 47 layers",
+    "prefill_batch contains a duplicate or non-prefilling request",
+    "prefill_batch must contain one to sixteen active requests",
     "prefix cache restored the whole prompt",
     "presence_penalty must be in [-2, 2]",
     "prompt and max_tokens exceed the RoPE mode limit of this engine",
@@ -268,7 +272,7 @@ pub const KNOWN: [&str; 304] = [
     "static layout geometry is invalid",
     "static layout is empty",
     "std::bad_alloc",
-    "step and verify_step require unique positive request IDs",
+    "step, verify_step, and prefill_batch require unique positive request IDs",
     "stop IDs must be in [0,248320)",
     "temperature must be finite and nonnegative",
     "tenant must be 64 hex characters",
@@ -360,6 +364,14 @@ mod tests {
     fn loggable_keeps_fixed_texts_and_names() {
         assert_eq!(loggable(Some("vision is not enabled")), "vision is not enabled");
         assert_eq!(loggable(Some("duplicate request field: max_tokens")), "duplicate request field: max_tokens");
+        assert_eq!(
+            loggable(Some("prefill_batch must contain one to sixteen active requests")),
+            "prefill_batch must contain one to sixteen active requests"
+        );
+        assert_eq!(
+            loggable(Some("engine returned wrong prefill_batch width")),
+            "engine returned wrong prefill_batch width"
+        );
         let built = "context must be an integer in [1,524288] (a context above 262144 needs CRUCIBLE_ROPE_MODE=yarn:F or auto:F with 262144*F >= ctx)";
         assert_eq!(loggable(Some(built)), built);
         assert_eq!(loggable(Some("context must be an integer in [1,1048576] (a context above 262144 needs CRUCIBLE_ROPE_MODE=yarn:F or auto:F with 262144*F >= ctx)")), "other");

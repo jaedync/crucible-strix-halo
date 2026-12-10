@@ -569,6 +569,7 @@ impl<'s> Handler<'s> {
         let s = self.service;
         Ok(crate::api::ValidateOptions {
             model: s.opt.model.clone(),
+            model_aliases: s.opt.model_aliases.clone(),
             default_thinking: s.default_thinking(),
             vision: s.opt.vision.clone(),
             vocab: s.vocab()?,

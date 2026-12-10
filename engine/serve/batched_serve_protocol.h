@@ -73,12 +73,12 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
     if (fields != std::set<std::string>{"op", "request_id", "request"} || !command.request_id ||
         (!command.request && !command.refusal))
       throw std::runtime_error("open requires a positive request ID and an explicit spec request");
-  } else if (command.op == "step" || command.op == "verify_step") {
+  } else if (command.op == "step" || command.op == "verify_step" || command.op == "prefill_batch") {
     const auto& ids = command.request_ids;
     if (fields != std::set<std::string>{"op", "request_ids"} || ids.empty() ||
         std::set<uint64_t>(ids.begin(), ids.end()).size() != ids.size() ||
         std::find(ids.begin(), ids.end(), 0) != ids.end())
-      throw std::runtime_error("step and verify_step require unique positive request IDs");
+      throw std::runtime_error("step, verify_step, and prefill_batch require unique positive request IDs");
   } else if (command.op == "prefill" && fields.contains("request_ids")) {
     const auto& ids = command.request_ids;
     if (fields != std::set<std::string>{"op", "request_id", "request_ids", "every"} || !command.request_id ||
@@ -100,7 +100,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
   } else if (command.op == "close" || command.op == "prefill" || command.op == "spec_step") {
     if (fields != std::set<std::string>{"op", "request_id"} || !command.request_id)
       throw std::runtime_error("close and prefill require a positive request ID");
-  } else throw std::runtime_error("batch op must be open, prefill, step, verify_step, spec_step, stage, ping, or close");
+  } else throw std::runtime_error("batch op must be open, prefill, prefill_batch, step, verify_step, spec_step, stage, ping, or close");
   return command;
 }
 }  // namespace crucible

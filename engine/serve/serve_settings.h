@@ -3,6 +3,7 @@
 #include "serve_protocol.h"
 #include "../runtime/draft_accept.h"
 #include "../runtime/rope_mode.h"
+#include <algorithm>
 #include <charconv>
 #include <span>
 #include <string_view>
@@ -30,6 +31,7 @@ struct ServeSettings {
   bool vision = false;       // load the vision tower and accept request images
   bool draft_q_set = false;  // true when --draft-q was explicitly passed on the CLI
   std::string dflash;        // optional Qwen4 DFlash2 drafter directory
+  std::string lora;          // optional startup lm_head-only PEFT LoRA directory
 };
 
 template <class T> inline T ServeNumber(std::string_view value) {
@@ -76,6 +78,11 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
     } else if (key == "--dflash") {
       if (value.empty()) throw std::runtime_error("dflash requires a directory path");
       settings.dflash = std::string(value);
+    } else if (key == "--lora") {
+      if (value.empty() || value.size() > 4096 ||
+          std::any_of(value.begin(), value.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; }))
+        throw std::runtime_error("lora requires a directory path");
+      settings.lora = std::string(value);
     } else throw std::runtime_error("unknown serve option");
   }
   settings.draft_q_set = seen.count("--draft-q") != 0;

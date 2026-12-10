@@ -97,6 +97,18 @@ void CheckTests(const Dir& dir) {
   assert(Has(text, "--prefill auto"));
   // --chunk without --prefill means --prefill 0, as in one gen command.
   assert(issue(Line({"--ids", "1", "--chunk", "1", "--dump", a}) + Line(with({"--dump", b}))).empty());
+  // The load fixes --lora across all jobs; matching --lora is accepted, mismatched --lora is refused.
+  assert(issue(Line(with({"--dump", a, "--lora", "/tmp/lora-a"})) +
+               Line(with({"--dump", b, "--lora", "/tmp/lora-a"})))
+             .empty());
+  text = issue(Line(with({"--dump", a, "--lora", "/tmp/lora-a"})) + Line(with({"--dump", b})));
+  assert(Has(text, "job 1") && Has(text, "--lora"));
+  text = issue(Line(with({"--dump", a})) + Line(with({"--dump", b, "--lora", "/tmp/lora-b"})));
+  assert(Has(text, "job 1") && Has(text, "--lora"));
+  text = issue(Line(with({"--dump", a, "--lora", "/tmp/lora-a"})) +
+               Line(with({"--dump", b, "--lora", "/tmp/lora-b"})));
+  assert(Has(text, "job 1") && Has(text, "--lora"));
+  assert(Has(Thrown([] { ParseGenJobs(Line({"--ids", "1", "--lora", ""})); }), "gen options"));
   // Dumps append: two jobs cannot share an output, and a dump directory starts empty.
   text = issue(Line(with({"--dump", a})) + Line(with({"--dump", a + "/"})));
   assert(Has(text, "job 1") && Has(text, "job 0") && Has(text, a));

@@ -324,13 +324,20 @@ class DraftQuantHead {
     return true;
   }
 
-  // Scores n rows (1..kDraftQMaxRows) of the transformed input xh ([n][kHidden] fp16, the block head group's xh):
+  // Scores n rows (1..kMaxStreams) of the transformed input xh ([n][kHidden] fp16, the block head group's xh):
   // logits [n][Vocabulary()] (coarse, the rescored blocks exact) and one choice per row. ids: draft_blocks_.
+  // For n > kDraftQMaxRows (8), chunks on the same stream with zero host sync and zero extra kernel scratch.
   void Score(const __half* xh, int n, float* logits, const int* ids, DraftChoice* choice) const {
-    if (n < 1 || n > kDraftQMaxRows) std::abort();
-    Coarse(xh, n, logits);
-    Rescore(xh, n);
-    Choose(n, logits, ids, choice);
+    if (n < 1 || n > kMaxStreams) std::abort();
+    for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
+      const int chunk = std::min(kDraftQMaxRows, n - r0);
+      const __half* xh_c = xh + (size_t)r0 * kHidden;
+      float* log_c = logits + (size_t)r0 * V_;
+      DraftChoice* ch_c = choice ? choice + r0 : nullptr;
+      Coarse(xh_c, chunk, log_c);
+      Rescore(xh_c, chunk);
+      Choose(chunk, log_c, ids, ch_c);
+    }
   }
   // The three passes of Score, public for the stage times of tests/draft_quant_test.hip.
   void Rescore(const __half* xh, int n) const {

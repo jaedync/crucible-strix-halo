@@ -21,10 +21,14 @@ inline int ResolveMoeB128(const char* v) {
   return -1;
 }
 
-// The stream-grid kernel serves the passes of 2..16 rows. A pass of 1 row keeps MoeStageKernel (MoeStageOn) or,
-// when the stage is off (route dump, expert counts, ablation), the v0 body.
+// The stream-grid kernel serves passes of 2..16 rows on Flash-Next and 2..32 rows (kPackedRows) on Qwen4.
+// A pass of 1 row keeps MoeStageKernel (MoeStageOn) or, when the stage is off, the v0 body.
 inline constexpr bool MoeB128UsesStreamGrid(int mode, int pass_rows) {
+#ifdef QWEN4_MODEL_TARGET
+  return (mode == kMoeB128Stream || mode == kMoeB128Hold) && pass_rows >= 2 && pass_rows <= 32;
+#else
   return (mode == kMoeB128Stream || mode == kMoeB128Hold) && pass_rows >= 2 && pass_rows <= 16;
+#endif
 }
 
 // The modes that launch MoeSgKernel need its control words.

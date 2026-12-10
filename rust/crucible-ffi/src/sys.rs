@@ -253,6 +253,13 @@ extern "C" {
         cb: crucible_event_cb,
         user_data: *mut c_void,
     ) -> i32;
+    pub fn crucible_session_prefill_batch(
+        session: *mut crucible_session_t,
+        request_ids: *const u64,
+        n: usize,
+        cb: crucible_event_cb,
+        user_data: *mut c_void,
+    ) -> i32;
     pub fn crucible_session_step(
         session: *mut crucible_session_t,
         request_ids: *const u64,

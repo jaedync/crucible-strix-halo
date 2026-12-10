@@ -9,6 +9,7 @@
 #include "serve_line.h"
 #include "../runtime/conversation_admission.h"
 #include "../runtime/batch_admission.h"
+#include "../layers/lm_head_lora.h"
 #include "../switches.h"
 
 inline std::string VisionDoneFields(size_t images, double seconds) {
@@ -26,7 +27,18 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
       return 2;
     }
+  // Validate and load --lora on host before allocating GPU model weights so bad adapters fail immediately.
+  std::optional<crucible::LmHeadLoraHost> lora_host;
+  if (!settings.lora.empty()) {
+    try {
+      lora_host = crucible::LoadLmHeadLora(settings.lora, kHidden, kVocab);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "serve error: --lora: %s\n", error.what());
+      return 2;
+    }
+  }
   Engine eng(ckpt, ctx, settings.prefill_rows);
+  if (lora_host) eng.LoadLmHeadLora(*lora_host);
   // As in batch serve: a lazy compact MTP cache or loop pass-bank pool would fail on memory at a request, not at startup.
   try {
     eng.EnsureServeMtpCaches(crucible::MtpCacheCaller::kSerialServe);

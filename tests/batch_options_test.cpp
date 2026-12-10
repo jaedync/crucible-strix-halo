@@ -38,6 +38,7 @@ int main() {
   assert(good.prompts[3] == std::vector<int>({1, 2, 248044}));
   assert(Parse({"--streams", "2", "--ids", "1", "--prefill", "4096"}).prefill_rows == 4096);
   assert(Parse({"--streams", "2", "--ids", "1", "--prefill", "0"}).prefill_rows == 0);
+  assert(Parse({"--streams", "2", "--ids", "1", "--lora", "/tmp/my-lora"}).lora == "/tmp/my-lora");
   for (const auto& options : std::vector<std::vector<std::string>>{
            {"--streams", "0", "--ids", "1"}, {"--streams", "9", "--ids", "1"},
            {"--streams", "2", "--ids", "-1"}, {"--streams", "2", "--ids", "248320"},
@@ -55,7 +56,8 @@ int main() {
            {"--batch-list", "missing", "--streams", "2"},
            {"--streams", "2", "--ids", "1", "--ids", "2"},
            {"--batch-list", "/missing/crucible/batch-list"}, {"--streams", "2"},
-           {"--streams", "2", "--ids", "1", "--n"}}) {
+           {"--streams", "2", "--ids", "1", "--n"},
+           {"--streams", "2", "--ids", "1", "--lora", ""}}) {
     bool rejected = false;
     try { Parse(options); } catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);

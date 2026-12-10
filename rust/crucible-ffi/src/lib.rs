@@ -534,6 +534,16 @@ impl Session<'_> {
         })
     }
 
+    /// Multi-slot short-prefill batch over 1..16 unique active prefilling requests.
+    pub fn prefill_batch(&mut self, request_ids: &[u64]) -> Result<Vec<Event>> {
+        let raw = self.raw.as_ptr();
+        let ptr = if request_ids.is_empty() { ptr::null() } else { request_ids.as_ptr() };
+        // SAFETY: request_ids lives across the call; the sink pointer is valid during it.
+        Sink::call(|cb, user| unsafe {
+            sys::crucible_session_prefill_batch(raw, ptr, request_ids.len(), cb, user)
+        })
+    }
+
     /// One batched plain decode step.
     pub fn step(&mut self, request_ids: &[u64]) -> Result<Vec<Event>> {
         let raw = self.raw.as_ptr();

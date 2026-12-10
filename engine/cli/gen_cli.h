@@ -51,6 +51,10 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
     else if (k == "--spec") o.spec = std::stoi(v);
     else if (k == "--draft-head") { o.draft_head = v; ++o.selection_options; }
     else if (k == "--dflash") o.dflash = v;
+    else if (k == "--lora") {
+      if (v.empty()) return false;
+      o.lora = v;
+    }
     else if (k == "--draft-blocks") {
       if (v.empty()) return false;
       o.draft_blocks = v; ++o.selection_options;
@@ -570,9 +574,19 @@ inline int GenJobsCommand(int argc, char** argv) {
     return 2;
   }
   const GenOptions& load = jobs.front().options;
+  std::optional<crucible::LmHeadLoraHost> lora_host;
+  if (!load.lora.empty()) {
+    try {
+      lora_host = crucible::LoadLmHeadLora(load.lora, kHidden, kVocab);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "gen jobs error: --lora: %s\n", error.what());
+      return 2;
+    }
+  }
   std::fprintf(stderr, "gen jobs: %zu jobs after one load (--ctx %d --prefill %s)\n", jobs.size(), load.ctx,
                PrefillText(load.prefill_rows).c_str());
   Engine eng(argv[2], load.ctx, load.prefill_rows);
+  if (lora_host) eng.LoadLmHeadLora(*lora_host);
   try {
     RunGenJobs(eng, jobs, FinishGen);
   } catch (const std::runtime_error& error) {
@@ -640,7 +654,7 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
                  "[--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed S] "
                  "[--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] "
                  "[--draft-head-auto 0|1] [--draft-head full|64k] [--mtp-prefix N]\n"
-                 "       (default: --spec 7 --draft-q 0.3 --draft-head 64k --mtp-prefix 256;\n"
+                 "       (default: --spec 7 --draft-q 0.3 --draft-head 64k --mtp-prefix 4096;\n"
                  "       --spec 0 is serial, --draft-head full uses the full head, --mtp-prefix 0 is full warmup)\n"
                  "       [--prefill R|0] (default: automatic GEMM; --chunk C selects small rows)\n"
                  "       [--dump-state DIR] [--dump-logits FILE]\n"
@@ -663,7 +677,17 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
     return 2;
   }
   if (const int rc = CheckGenOptions(o, blocks)) return rc;
+  std::optional<crucible::LmHeadLoraHost> lora_host;
+  if (!o.lora.empty()) {
+    try {
+      lora_host = crucible::LoadLmHeadLora(o.lora, kHidden, kVocab);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "gen error: --lora: %s\n", error.what());
+      return 2;
+    }
+  }
   Engine eng(argv[2], o.ctx, o.prefill_rows);
+  if (lora_host) eng.LoadLmHeadLora(*lora_host);
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   if (!o.dflash.empty()) eng.LoadDFlash2(o.dflash);
 #endif

@@ -938,6 +938,24 @@ int main() {
   TestCountedHipFailureInLoad();
   TestSwitchErrorWithCountedHipFailurePoisonsTheEngine();
   TestCountedHipFailureInSessionCreate();
+  // crucible_session_prefill_batch: validates IDs and prefills multiple active requests in one call.
+  {
+    crucible_engine_t* engine = Load("fake");
+    crucible_session_t* s = Session(engine, 4);
+    Collector c;
+    const std::vector<int> p1{1, 2, 3}, p2{4, 5, 6};
+    const auto r1 = Request(p1, 2), r2 = Request(p2, 2);
+    CHECK_RC(crucible_session_open(s, 1, &r1, Collector::Callback, &c), CRUCIBLE_OK);
+    CHECK_RC(crucible_session_open(s, 2, &r2, Collector::Callback, &c), CRUCIBLE_OK);
+    CHECK_RC(crucible_session_prefill_batch(s, nullptr, 0, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
+    const uint64_t dup[2] = {1, 1};
+    CHECK_RC(crucible_session_prefill_batch(s, dup, 2, Collector::Callback, &c), CRUCIBLE_E_INVALID_ARGUMENT);
+    const uint64_t pair[2] = {1, 2};
+    CHECK_RC(crucible_session_prefill_batch(s, pair, 2, Collector::Callback, &c), CRUCIBLE_OK);
+    CHECK(c.Tokens(1).size() == 1 && c.Tokens(2).size() == 1);
+    CHECK_RC(crucible_session_free(s), CRUCIBLE_OK);
+    CHECK_RC(crucible_engine_free(engine), CRUCIBLE_OK);
+  }
   std::printf("crucible_c_api_test: PASS\n");
   return 0;
 }

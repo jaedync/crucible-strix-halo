@@ -110,6 +110,10 @@ inline std::string GenJobsIssue(std::vector<GenJob>& jobs) {
       return name + " needs --ctx " + std::to_string(o.ctx) + " --prefill " + PrefillText(o.prefill_rows) +
              ", but this process loads --ctx " + std::to_string(first.ctx) + " --prefill " +
              PrefillText(first.prefill_rows) + " (job 0); run it in a separate process";
+    if (o.lora != first.lora)
+      return name + " needs --lora " + (o.lora.empty() ? "none" : o.lora) +
+             ", but this process loads --lora " + (first.lora.empty() ? "none" : first.lora) +
+             " (job 0); run it in a separate process";
     for (const std::string* path : std::initializer_list<const std::string*>{
              &o.dump, &o.state_dump, &o.logits_dump, &job.stdout_path, &job.stderr_path}) {
       if (path->empty()) continue;

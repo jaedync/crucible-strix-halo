@@ -183,6 +183,9 @@ int32_t crucible_session_open(crucible_session_t* session, uint64_t request_id, 
  * the chunk; each pass's events end with a PART_END event. */
 int32_t crucible_session_prefill(crucible_session_t* session, uint64_t request_id, const uint64_t* decoders,
                                  size_t n_decoders, int32_t every, crucible_event_cb cb, void* user_data);
+/* Multi-slot short-prefill batch over 1..16 unique active prefilling requests (falls back per-request when ineligible). */
+int32_t crucible_session_prefill_batch(crucible_session_t* session, const uint64_t* request_ids, size_t n,
+                                       crucible_event_cb cb, void* user_data);
 /* One batched plain decode step over 1..8 unique active requests. */
 int32_t crucible_session_step(crucible_session_t* session, const uint64_t* request_ids, size_t n,
                               crucible_event_cb cb, void* user_data);

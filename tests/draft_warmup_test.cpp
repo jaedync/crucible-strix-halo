@@ -46,6 +46,7 @@ int main() {
   assert(crucible::MtpSlotRows(196608, 256) == 33280);
   assert(crucible::MtpSlotRows(106496, 256) == 33280);
   assert(crucible::MtpSlotRows(262144, 256) == 33280);
+  assert(crucible::MtpSlotRows(262144, 4096) == 37120);
   assert(crucible::MtpSlotRows(32768, 256) == 32768);
   assert(crucible::MtpSlotRows(33280, 256) == 33280);
   assert(crucible::MtpSlotRows(8, 256) == 8);

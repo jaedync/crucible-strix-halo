@@ -60,6 +60,19 @@ using HelperClock = std::chrono::steady_clock;
 
 [[noreturn]] void Refuse(HelperStatus status) { throw ConstraintError(HelperMessage(status)); }
 
+void TrimHeap() {
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+}
+
+void CapHelperArenas() {
+#if defined(__GLIBC__)
+  // The helper is spawned with an empty envp (HelperClient::Start) and handles one request at a time.
+  mallopt(M_ARENA_MAX, 2);
+#endif
+}
+
 // ---- The binary form of a compiled grammar ----
 constexpr uint32_t kGrammarMagic = 0x31475843;  // "CXG1"
 
@@ -403,7 +416,7 @@ uint64_t AddressSpaceBytes() {
   }
   rlimit cpu{rlim_t(kHelperCpuSeconds), rlim_t(kHelperCpuSeconds + 1)};
   setrlimit(RLIMIT_CPU, &cpu);
-  mallopt(M_ARENA_MAX, 2);  // few arenas, so the address-space limit measures memory, not reservations
+  CapHelperArenas();  // few arenas, so the address-space limit measures memory, not reservations
   rlimit memory{rlim_t(AddressSpaceBytes() + kHelperMemoryBytes), rlim_t(AddressSpaceBytes() + kHelperMemoryBytes)};
   setrlimit(RLIMIT_AS, &memory);
   uint32_t status = uint32_t(HelperStatus::kOk);
@@ -466,8 +479,12 @@ ReplyHeader RunChild(const xgrammar::TokenizerInfo& info, int rows, int stop, co
     CompileChild(info, rows, stop, special, kind, reasoning, spec, pipe_fds[1]);
   }
   close(pipe_fds[1]);
-  // The child's frame: status, length, payload. Read it all before the child ends (a pipe holds 64 KiB).
-  std::string frame;
+  // The child's frame: status, length, payload. Read the 12-byte header first, then stream the payload directly
+  // into `payload` so the helper never holds both a geometric-growth frame buffer and a duplicate copy.
+  char header[12];
+  size_t header_len = 0;
+  uint32_t child_status = uint32_t(HelperStatus::kCrash);
+  uint64_t declared_bytes = 0;
   bool timed_out = false, too_big = false;
   char buffer[1 << 16];
   for (;;) {
@@ -475,8 +492,26 @@ ReplyHeader RunChild(const xgrammar::TokenizerInfo& info, int rows, int stop, co
     const ssize_t got = read(pipe_fds[0], buffer, sizeof(buffer));
     if (got < 0 && errno == EINTR) continue;
     if (got <= 0) break;
-    frame.append(buffer, size_t(got));
-    if (frame.size() > kMaxGrammarBytes + 12) { too_big = true; break; }
+    size_t offset = 0;
+    const size_t n = size_t(got);
+    if (header_len < sizeof(header)) {
+      const size_t take = std::min(sizeof(header) - header_len, n);
+      std::memcpy(header + header_len, buffer, take);
+      header_len += take;
+      offset = take;
+      if (header_len == sizeof(header)) {
+        std::memcpy(&child_status, header, 4);
+        std::memcpy(&declared_bytes, header + 4, 8);
+        if (declared_bytes > kMaxGrammarBytes) { too_big = true; break; }
+        if (child_status == uint32_t(HelperStatus::kOk) && declared_bytes > 0)
+          payload.reserve(size_t(declared_bytes));
+      }
+    }
+    if (offset < n) {
+      const size_t rem = n - offset;
+      if (rem > kMaxGrammarBytes - payload.size()) { too_big = true; break; }
+      payload.append(buffer + offset, rem);
+    }
   }
   close(pipe_fds[0]);
   if (timed_out || too_big) kill(pid, SIGKILL);
@@ -492,16 +527,12 @@ ReplyHeader RunChild(const xgrammar::TokenizerInfo& info, int rows, int stop, co
     status = WTERMSIG(wait_status) == SIGXCPU || WTERMSIG(wait_status) == SIGKILL ? HelperStatus::kTime
                                                                                  : HelperStatus::kCrash;
   else if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == kExitMemory) status = HelperStatus::kMemory;
-  else if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0 && frame.size() >= 12) {
-    uint32_t child_status;
-    uint64_t bytes;
-    std::memcpy(&child_status, frame.data(), 4);
-    std::memcpy(&bytes, frame.data() + 4, 8);
-    if (bytes == frame.size() - 12 && child_status <= uint32_t(HelperStatus::kLoad)) {
+  else if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0 && header_len == sizeof(header)) {
+    if (declared_bytes == payload.size() && child_status <= uint32_t(HelperStatus::kLoad)) {
       status = HelperStatus(child_status);
-      if (status == HelperStatus::kOk) payload = frame.substr(12);
     }
   }
+  if (status != HelperStatus::kOk) std::string().swap(payload);
   if (status == HelperStatus::kCrash && usage.ru_maxrss > 0 &&
       uint64_t(usage.ru_maxrss) * 1024 > kHelperMemoryBytes - (kHelperMemoryBytes >> 4))
     status = HelperStatus::kMemory;  // an allocation failure on a worker thread ends in abort
@@ -643,6 +674,7 @@ int ConstraintHelperMain(int fd) {
   prctl(PR_SET_PDEATHSIG, SIGKILL);
   signal(SIGPIPE, SIG_IGN);
   close(3);  // the image
+  CapHelperArenas();
   uint32_t magic = 0, byte_level = 0;
   int32_t rows = 0, stop = 0;
   uint64_t count = 0;
@@ -669,6 +701,7 @@ int ConstraintHelperMain(int fd) {
   const auto special = SpecialRows(tokens, rows, stop);
   tokens.clear();
   tokens.shrink_to_fit();
+  TrimHeap();
   std::string spec, payload;
   for (;;) {
     uint32_t head[3];
@@ -678,7 +711,11 @@ int ConstraintHelperMain(int fd) {
     spec.resize(size_t(bytes));
     if (!ReadAll(fd, spec.data(), spec.size())) return 0;
     const ReplyHeader reply = RunChild(*info, rows, stop, special, fd, head[1], head[2] != 0, spec, payload);
-    if (!WriteAll(fd, &reply, sizeof(reply)) || !WriteAll(fd, payload.data(), payload.size())) return 0;
+    const bool sent = WriteAll(fd, &reply, sizeof(reply)) && WriteAll(fd, payload.data(), payload.size());
+    std::string().swap(spec);
+    std::string().swap(payload);
+    TrimHeap();
+    if (!sent) return 0;
   }
 }
 
@@ -741,12 +778,19 @@ struct ConstraintVocab {
         status = HelperStatus::kLoad;
       }
     }
+    std::string().swap(payload);
     {
       std::lock_guard lock(mutex);
       last = HelperRun{status, double(reply.wall_ms), reply.max_rss_kb};
     }
-    if (status != HelperStatus::kOk) Refuse(status);
+    if (status != HelperStatus::kOk) {
+      // DecodeGrammar may have allocated a transient picojson DOM before failing; return freed pages.
+      TrimHeap();
+      Refuse(status);
+    }
     Insert(Key{spec.kind, spec.spec, spec.reasoning}, *grammar);
+    // Return transient DecodeGrammar picojson DOM and any LRU-evicted grammar pages in one trim pass.
+    TrimHeap();
     return *grammar;
   }
   std::shared_ptr<Constraint> Open(const xgrammar::CompiledGrammar& grammar, const ConstraintSpec& spec, int think_end) {
@@ -782,36 +826,42 @@ std::shared_ptr<ConstraintVocab> LoadConstraintVocab(const std::string& path, in
 
 std::shared_ptr<ConstraintVocab> LoadConstraintVocab(const std::string& path, const ConstraintFamily& family) {
   const int rows = family.rows, stop = family.stop;
-  const std::string text = ReadFile(path);
-  picojson::value root;
-  const std::string error = picojson::parse(root, text);
-  if (!error.empty() || !root.is<picojson::object>()) throw ConstraintError("constraint_vocab: the tokenizer file is not JSON");
-  const auto& object = root.get<picojson::object>();
-  const auto model = object.find("model");
-  if (model == object.end() || !model->second.is<picojson::object>()) throw ConstraintError("constraint_vocab: no model vocabulary");
-  const auto& fields = model->second.get<picojson::object>();
-  const auto vocab = fields.find("vocab");
-  if (vocab == fields.end() || !vocab->second.is<picojson::object>()) throw ConstraintError("constraint_vocab: no model vocabulary");
   std::vector<std::string> tokens(static_cast<size_t>(rows));
-  for (const auto& [token, id] : vocab->second.get<picojson::object>()) {
-    if (!id.is<int64_t>() || id.get<int64_t>() < 0 || id.get<int64_t>() >= rows) throw ConstraintError("constraint_vocab: a token ID is out of range");
-    tokens[size_t(id.get<int64_t>())] = token;
-  }
-  // Added tokens: only the family's text tokens (the call tags) are text; the stop token keeps its content (the
-  // library marks it a stop).
-  if (const auto added = object.find("added_tokens"); added != object.end() && added->second.is<picojson::array>())
-    for (const auto& entry : added->second.get<picojson::array>()) {
-      if (!entry.is<picojson::object>()) continue;
-      const auto& fields = entry.get<picojson::object>();
-      const auto id = fields.find("id"), content = fields.find("content");
-      if (id == fields.end() || content == fields.end() || !id->second.is<int64_t>() || !content->second.is<std::string>()) continue;
-      const int64_t value = id->second.get<int64_t>();
-      if (value < 0 || value >= rows) throw ConstraintError("constraint_vocab: an added token ID is out of range");
-      const bool text_token = std::find(family.text_tokens.begin(), family.text_tokens.end(), value) !=
-                              family.text_tokens.end();
-      tokens[size_t(value)] = text_token || value == stop ? content->second.get<std::string>() : "";
+  {
+    const std::string text = ReadFile(path);
+    picojson::value root;
+    const std::string error = picojson::parse(root, text);
+    if (!error.empty() || !root.is<picojson::object>()) throw ConstraintError("constraint_vocab: the tokenizer file is not JSON");
+    const auto& object = root.get<picojson::object>();
+    const auto model = object.find("model");
+    if (model == object.end() || !model->second.is<picojson::object>()) throw ConstraintError("constraint_vocab: no model vocabulary");
+    const auto& fields = model->second.get<picojson::object>();
+    const auto vocab = fields.find("vocab");
+    if (vocab == fields.end() || !vocab->second.is<picojson::object>()) throw ConstraintError("constraint_vocab: no model vocabulary");
+    for (const auto& [token, id] : vocab->second.get<picojson::object>()) {
+      if (!id.is<int64_t>() || id.get<int64_t>() < 0 || id.get<int64_t>() >= rows) throw ConstraintError("constraint_vocab: a token ID is out of range");
+      tokens[size_t(id.get<int64_t>())] = token;
     }
-  return Build(tokens, rows, stop, true);
+    // Added tokens: only the family's text tokens (the call tags) are text; the stop token keeps its content (the
+    // library marks it a stop).
+    if (const auto added = object.find("added_tokens"); added != object.end() && added->second.is<picojson::array>())
+      for (const auto& entry : added->second.get<picojson::array>()) {
+        if (!entry.is<picojson::object>()) continue;
+        const auto& fields = entry.get<picojson::object>();
+        const auto id = fields.find("id"), content = fields.find("content");
+        if (id == fields.end() || content == fields.end() || !id->second.is<int64_t>() || !content->second.is<std::string>()) continue;
+        const int64_t value = id->second.get<int64_t>();
+        if (value < 0 || value >= rows) throw ConstraintError("constraint_vocab: an added token ID is out of range");
+        const bool text_token = std::find(family.text_tokens.begin(), family.text_tokens.end(), value) !=
+                                family.text_tokens.end();
+        tokens[size_t(value)] = text_token || value == stop ? content->second.get<std::string>() : "";
+      }
+  }
+  auto built = Build(tokens, rows, stop, true);
+  tokens.clear();
+  tokens.shrink_to_fit();
+  TrimHeap();
+  return built;
 }
 
 std::shared_ptr<ConstraintVocab> MakeConstraintVocab(const std::vector<std::string>& tokens, int stop) {

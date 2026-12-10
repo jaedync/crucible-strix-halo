@@ -150,7 +150,7 @@ grep -q "CRUCIBLE_PLE_HOST=1" "$SRV_LOG" || { echo "FAIL [$LABEL]: missing auto 
 # 6. GET /v1/models
 MODELS="$(http_call GET /v1/models)"
 grep -q "200 OK" <<< "$MODELS" || { echo "FAIL [$LABEL]: /v1/models not 200: $MODELS" >&2; exit 1; }
-grep -q "\"crucible\"" <<< "$MODELS" || { echo "FAIL [$LABEL]: /v1/models missing crucible: $MODELS" >&2; exit 1; }
+grep -q "\"qwen4-35b-a3b\"" <<< "$MODELS" || { echo "FAIL [$LABEL]: /v1/models missing qwen4-35b-a3b: $MODELS" >&2; exit 1; }
 
 # 7. POST /v1/chat/completions (non-stream)
 NS_BODY='\''{"model":"crucible","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0,"spec":0,"reasoning_effort":"none","stream":false}'\''

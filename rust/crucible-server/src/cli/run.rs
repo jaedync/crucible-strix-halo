@@ -36,8 +36,25 @@ pub const MAX_CONVERSATION_CACHE_MIB: i64 = 131072;
 pub const INTERLEAVE_MIN_ROWS: i64 = 300;
 /// api.MAX_ALL
 pub const MAX_ALL: &str = "max";
+/// Default served model ID when no model name is detected or passed, and backwards-compatible
+/// request alias when `--model-id` is omitted and defaults to the detected model name.
+pub const DEFAULT_MODEL_ID: &str = "crucible";
 /// request.MTP_WINDOW
 const MTP_WINDOW: i64 = crate::request::MTP_WINDOW;
+
+/// Resolve `(model_id, model_aliases)` from an optional explicit `--model-id` and `model_name`.
+/// When `--model-id` is omitted and a model name is known, serve that name and accept `"crucible"`
+/// as a backwards-compatible request alias.
+pub fn resolve_model_id(explicit: Option<&str>, model_name: &str) -> (String, Vec<String>) {
+    match explicit {
+        Some(id) => (id.to_string(), vec![]),
+        None if !model_name.is_empty() => {
+            let aliases = if model_name == DEFAULT_MODEL_ID { vec![] } else { vec![DEFAULT_MODEL_ID.into()] };
+            (model_name.to_string(), aliases)
+        }
+        None => (DEFAULT_MODEL_ID.to_string(), vec![]),
+    }
+}
 
 /// listen_url
 pub fn listen_url(host: Ip, port: i64) -> String {
@@ -267,6 +284,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("dflash").str().is_some() {
                 return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
             }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::GLM5NEXT_ENGINE_NAME))));
             }
@@ -282,6 +302,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("dflash").str().is_some() {
                 return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
             }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
+            }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::INKLING2_ENGINE_NAME))));
             }
@@ -296,6 +319,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             let info = formats::qwen4_dense_config(&ckpt).map_err(|msg| m.error(&msg))?;
             if args.get("dflash").str().is_some() {
                 return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            }
+            if args.get("lora").str().is_some() {
+                return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
@@ -325,6 +351,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         if args.get("engine").is_none() {
             args.set("engine", Arg::Str(path_text(build.join("crucible"))));
         }
+        if formats::is_flashnext(&ckpt) && args.str("model_name").unwrap_or_default().is_empty() {
+            args.set("model_name", Arg::Str(formats::FLASHNEXT_MODEL_NAME.into()));
+        }
         return Ok(family);
     }
     if k4mc {
@@ -350,6 +379,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         ("--draft-blocks", set("draft_blocks")),
         ("--draft-capture", set("draft_capture")),
         ("--dflash", set("dflash")),
+        ("--lora", set("lora")),
         ("--mtp-window", args.int("mtp_window") != Some(MTP_WINDOW)),
         ("--state-dir", set("state_dir")),
     ];
@@ -590,6 +620,30 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             return Err(m.error("--dflash must be an existing directory"));
         }
     }
+    if let Some(lora_raw) = args.str("lora") {
+        if lora_raw.is_empty() {
+            return Err(m.error("--lora requires a directory path"));
+        }
+        if lora_raw.len() > 4096
+            || lora_raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || lora_raw.split('/').any(|c| c == "..")
+        {
+            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
+        }
+        let expanded = m.expanduser(&lora_raw).map_err(Flow::Raise)?;
+        if expanded.split('/').any(|c| c == "..") {
+            return Err(m.error("--lora must be a valid directory path without '..' traversal components"));
+        }
+        let absolute = if expanded.starts_with('/') {
+            normalize_path(&expanded)
+        } else {
+            normalize_path(&format!("{}/{expanded}", m.s.cwd().to_string_lossy()))
+        };
+        if !m.fs(&absolute).is_dir() {
+            return Err(m.error("--lora must be an existing directory"));
+        }
+        args.set("lora", Arg::Str(absolute));
+    }
     let min_thinking = args.int("min_thinking_tokens").unwrap_or(0);
     if !(0..=262144).contains(&min_thinking) {
         return Err(m.error("--min-thinking-tokens must be in [0,262144]"));
@@ -757,6 +811,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(d) = args.str("dflash") {
         engine_options.extend(["--dflash".into(), d]);
     }
+    if let Some(l) = args.str("lora") {
+        engine_options.extend(["--lora".into(), l]);
+    }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
     let flags = match args.get("allowed_host") {
         Arg::List(l) => l.clone(),
@@ -783,13 +840,13 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if !(1024..=65535).contains(&port) {
         return Err(m.error("--port must be in [1024,65535]"));
     }
-    let model_id = args.str("model_id").unwrap_or_default();
-    if model_id.is_empty() || model_id.chars().count() > 200 {
-        return Err(m.error("--model-id must contain 1 to 200 characters"));
-    }
     let model_name = args.str("model_name").unwrap_or_default();
     if model_name.chars().count() > 200 {
         return Err(m.error("--model-name must contain at most 200 characters"));
+    }
+    let (model_id, model_aliases) = resolve_model_id(args.str("model_id").as_deref(), &model_name);
+    if model_id.is_empty() || model_id.chars().count() > 200 {
+        return Err(m.error("--model-id must contain 1 to 200 characters"));
     }
     let mut api_key_file = args.str("api_key_file");
     if let Some(p) = api_key_file.clone() {
@@ -912,6 +969,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         content_special_tokens: args.str("content_special_tokens").unwrap_or_default(),
         model_id,
         model_name,
+        model_aliases,
         clamp_max_tokens: args.flag("clamp_max_tokens"),
         default_thinking,
         max_body_mib,
@@ -1028,6 +1086,7 @@ struct Plan {
     content_special_tokens: String,
     model_id: String,
     model_name: String,
+    model_aliases: Vec<String>,
     clamp_max_tokens: bool,
     default_thinking: bool,
     max_body_mib: i64,
@@ -1148,7 +1207,7 @@ fn serve<S: Startup>(
                 .collect(),
         ),
     };
-    let call = Call::new(vec![A::Obj(backend.clone()), A::Obj(tokenizer), A::str(&p.model_id)])
+    let mut call = Call::new(vec![A::Obj(backend.clone()), A::Obj(tokenizer), A::str(&p.model_id)])
         .kw("model_name", A::str(&p.model_name))
         .kw("clamp_max_tokens", A::bool(p.clamp_max_tokens))
         .kw("default_thinking", A::bool(p.default_thinking))
@@ -1170,6 +1229,9 @@ fn serve<S: Startup>(
         .kw("api_key", obj(&api_gate))
         .kw("lenient_fields", A::bool(p.lenient_fields))
         .kw("extend_tool_tails", A::bool(p.extend_tool_tails));
+    if !p.model_aliases.is_empty() {
+        call = call.kw("model_aliases", A::strs(&p.model_aliases));
+    }
     let service = s.service(call)?;
     let handler = s.handler_for(&service)?;
     let server = s.bind_server(p.host, p.port, &handler)?;
@@ -1456,5 +1518,20 @@ mod tests {
         assert_eq!(family.native_positions, 524288);
         assert_eq!(args.str("model_name").as_deref(), Some(formats::QWEN4_DENSE_MODEL_NAME));
         assert!(args.str("engine").unwrap().ends_with(formats::QWEN4_ENGINE_NAME));
+    }
+
+    #[test]
+    fn hy4_start_accepts_omitted_mtp_window_default() {
+        let s = Scratch::new("hy4-mtp-default");
+        std::fs::write(s.0.join("config.json"), r#"{"model_type": "hy_v4_flash"}"#).unwrap();
+        std::fs::write(s.0.join("generation_config.json"), r#"{"temperature": 0.6, "top_p": 0.9, "top_k": 40}"#)
+            .unwrap();
+        let argv = vec!["crucible-server".into(), s.0.to_string_lossy().into_owned()];
+        let mut startup = super::super::native::NativeStartup::new(argv.clone());
+        let parser = super::super::options::parser("crucible-server", "0.44.0", 80);
+        let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
+        let mut m = Main { s: &mut startup, parser };
+        let family = hy4_start(&mut m, &mut args).expect("hy4_start must accept omitted --mtp-window");
+        assert!(family.hy4.is_some());
     }
 }

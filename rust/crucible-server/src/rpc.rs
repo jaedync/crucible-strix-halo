@@ -559,6 +559,13 @@ fn options_of(d: &Dict) -> Result<ServiceOptions, String> {
             "client_request_id_header" => o.client_request_id_header = v.as_str().ok_or("header")?.to_string(),
             "end_of_turn_guard" => o.end_of_turn_guard = v.truthy(),
             "model_name" => o.model_name = v.as_str().unwrap_or("").to_string(),
+            "model_aliases" => {
+                o.model_aliases = match v {
+                    Value::Null => vec![],
+                    Value::List(items) => items.iter().filter_map(|i| i.as_str().map(str::to_string)).collect(),
+                    _ => return Err("model_aliases: a list of str".into()),
+                }
+            }
             "rope_reserve" => o.rope_reserve = opt_int()?,
             "rope_word" => o.rope_word = v.as_str().map(str::to_string),
             "lenient_fields" => o.lenient_fields = boolean().or_else(|_| Ok::<bool, String>(v.truthy()))?,
