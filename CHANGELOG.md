@@ -10,7 +10,7 @@ Release v0.44.1 unlocks Qwen4 batched MTP and high-concurrency prefill (`Lever 1
 ### Qwen4 batched MTP and concurrency (`Lever 1A + 1B + 2`)
 
 - Raised the default MTP warm-up prefix window (`--mtp-prefix` / `--mtp-window`) to `4096` rows (`+7.0%` on `code_512`, `+4.3%` on `code_175533`).
-- Wired FFI `PrefillBatch` up to `16,384` launch rows and skipped unbatched MTP flush during `C >= 8` pure-AR passes (`-72.6%` C12 `ttft_max`, `4.82 s` to `1.27 s`).
+- Wired FFI `PrefillBatch` up to `16,384` launch rows and skipped unbatched MTP flush during `C >= 8` pure-AR passes (C12 `ttft_max`: `-72.3%` cold, `4.82 s` to `1.33 s`; `-72.9%` warm, `4.68 s` to `1.27 s`).
 - Widened `MtpSpans` to `16` slots and enabled `R=17..32` WMMA verification (`0` new scratch, `100%` bit-exact for `R <= 16` and `CRUCIBLE_EXACT=1`). Measured on `Qwen4-35B-A3B` `4.08bpw`: C12 Code `365.45 tok/s` `decode_agg` / `376.09 tok/s` `steady` (`+30.8%` / `+35.0%`), and C12 Prose `312.61 tok/s` `decode_agg` / `318.90 tok/s` `steady` (`+13.7%` / `+16.3%`).
 
 ### Server model ID, `lm_head` LoRA, and stability fixes

@@ -282,13 +282,13 @@ The server protects itself against a bad client:
   headroom (the full 1940 blocks: 397.8 MB or 477.3 MB, so 292.8 MB or 351.3 MB more). The engine prints
   `serve draft head: N blocks from --draft-blocks, X MB (the built-in head: 512 blocks, Y MB)` at startup.
 - `mtp_prefix`: auxiliary warmup limit from `0` through `262144`; `0` warms the full prompt. The default comes from
-  the server flag `--mtp-window N` (default `256`). Batched serve accepts `0` too. At an equal restore point, the
+  the server flag `--mtp-window N` (default `4096`). Batched serve accepts `0` too. At an equal restore point, the
   window changes only the drafts, not the output IDs. In batched serve, the server window also sets the MTP
   cache size of each slot: window `W` above 0 gives `W + 33024` positions (at most the slot context), and `0`
   gives the slot context. A request that needs more MTP positions restarts its MTP at position 0. This changes only
   the drafts.
   A profile that uses the full MTP history (`mtp_prefix 0` on its requests) must start the server with
-  `--mtp-window 0`. With the default window, such a request restarts its MTP above `256 + 33024` positions and saves
+  `--mtp-window 0`. With the default window, such a request restarts its MTP above `4096 + 33024` (`37120`) positions and saves
   no MTP snapshot, so its drafts lose the history.
 - Draft vocabulary data is a server setting, off by default. `--draft-capture DIR` (an absolute path; the
   server makes it 0700) writes `DIR/draft-counts-YYYY-MM-DD.json` (0600) every 10 minutes and at stop: for each UTC
