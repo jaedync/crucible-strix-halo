@@ -9,7 +9,7 @@
 #include <vector>
 
 #define QWEN4_MODEL_TARGET 1
-#include "engine/layers/kernels/prefill_gdn.h"
+#include "../engine/layers/kernels/prefill_gdn.h"
 
 #define CHECK_HIP(x)                                                                          \
   do {                                                                                        \
