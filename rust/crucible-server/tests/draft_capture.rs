@@ -693,3 +693,107 @@ fn symlinks_refused_migrate_keeps_mtime_and_lock_cloexec() {
     assert_eq!(fs::read(&victim).unwrap(), b"keep");
 }
 
+#[test]
+fn close_releases_flock_even_while_forked_child_holds_pre_exec_fd_copy() {
+    struct ForkChildGuard {
+        pid: libc::pid_t,
+        stop_write: libc::c_int,
+    }
+    impl Drop for ForkChildGuard {
+        fn drop(&mut self) {
+            // SAFETY: owned pipe fd and child pid from fork().
+            unsafe {
+                if self.stop_write >= 0 {
+                    libc::close(self.stop_write);
+                }
+                let mut status: libc::c_int = 0;
+                while libc::waitpid(self.pid, &mut status, 0) < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let s = Scratch::new("fork-flock");
+    let dir = s.0.join("cap");
+    let cap = DraftCapture::with_clock(dir.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).unwrap();
+
+    // Two CLOEXEC pipes synchronize a child paused before execve (the exact window where a
+    // concurrent Command::spawn() child still holds a duplicate fd to .lock's open file description).
+    let mut ready = [-1 as libc::c_int; 2];
+    let mut stop = [-1 as libc::c_int; 2];
+    // SAFETY: valid 2-element pipe arrays.
+    unsafe {
+        assert_eq!(libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        assert_eq!(libc::pipe2(stop.as_mut_ptr(), libc::O_CLOEXEC), 0);
+    }
+
+    // SAFETY: child executes strictly async-signal-safe syscalls (close, write, read, _exit).
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(stop[1]);
+            let b = 1u8;
+            let _ = libc::write(ready[1], (&b as *const u8).cast(), 1);
+            libc::close(ready[1]);
+            let mut buf = 0u8;
+            let _ = libc::read(stop[0], (&mut buf as *mut u8).cast(), 1);
+            libc::close(stop[0]);
+            libc::_exit(0);
+        }
+    }
+
+    // SAFETY: parent closes child ends and keeps guard to release/reap the child even on panic.
+    unsafe {
+        libc::close(ready[1]);
+        libc::close(stop[0]);
+    }
+    let child = ForkChildGuard { pid, stop_write: stop[1] };
+
+    // Wait until the child is alive and holding its inherited copy of lock_fd.
+    let mut ack = 0u8;
+    // SAFETY: valid open read end of ready pipe.
+    let n = unsafe {
+        let mut r;
+        loop {
+            r = libc::read(ready[0], (&mut ack as *mut u8).cast(), 1);
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break r;
+        }
+    };
+    unsafe { libc::close(ready[0]) };
+    assert_eq!(n, 1, "child did not signal readiness");
+
+    // Drop the lock in the parent while the forked child is still alive with the inherited fd copy.
+    drop(cap);
+
+    // Explicit flock(LOCK_UN) before close must release the lock immediately despite the live child.
+    let cap2 = DraftCapture::with_clock(dir, "counts", 8 << 30, false, fixed_clock(DAY))
+        .expect("lock must be released immediately even while a forked child still holds a pre-exec copy");
+    cap2.close().unwrap();
+    drop(child);
+}
+
+#[test]
+fn close_releases_flock_while_spawned_child_is_alive() {
+    let s = Scratch::new("spawn-flock");
+    let dir = s.0.join("cap");
+    let cap = DraftCapture::with_clock(dir.clone(), "counts", 8 << 30, false, fixed_clock(DAY)).unwrap();
+
+    // Spawn a short-lived child while holding the draft capture lock, drop the lock in the parent,
+    // and immediately re-acquire while the child is still alive.
+    let mut child = std::process::Command::new("sleep").arg("5").spawn().expect("spawn sleep");
+    drop(cap);
+    let reacquired = DraftCapture::with_clock(dir, "counts", 8 << 30, false, fixed_clock(DAY));
+    let _ = child.kill();
+    let _ = child.wait();
+    let cap2 = reacquired.expect("lock must be released while spawned child is alive");
+    cap2.close().unwrap();
+}
+
