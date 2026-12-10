@@ -380,7 +380,7 @@ struct Glm5NextKdaRollbackBuffer {
   // (st.pos = saved_pos + step_idx + 1) in < 1 ms without re-running the 45-layer trunk!
   void RestoreVerifyStep(int step_idx, Glm5NextDeviceState& st, const float* trunk_h_at_step,
                          hipStream_t stream = nullptr) const {
-    if (step_idx < 0 || step_idx >= kMaxDraftTokens) {
+    if (step_idx < 0 || step_idx >= max_drafts_cap) {
       throw std::invalid_argument("glm5_next rollback: verify step_idx out of range");
     }
     st.pos = saved_pos + step_idx + 1;
@@ -565,6 +565,7 @@ struct Glm5NextDeviceWorkspace {
   float* mlp_mid = nullptr;           // [max_r, max_inter]
   // Grouped MoE prefill buffers (chunked to kGlm5NextMoeChunkTokens = 2048).
   int moe_chunk_tokens = 1;
+  size_t moe_fp32_part_tk_cap = 0;
   __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
   __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
   __half* moe_xh_p = nullptr;         // [moe_chunk * top_k, max(H, moe_inter)] reusable packed staging
@@ -740,6 +741,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mxhu = bump(moe_tk * H * sizeof(__half));
     const size_t o_mxhp = bump(moe_tk * std::max(H, moe_i) * sizeof(__half));
     const size_t decode_tk = static_cast<size_t>(std::min(max_r, 16)) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
+    moe_fp32_part_tk_cap = std::max(moe_tk / 2u, decode_tk * 2u);
     const size_t o_mpartg = bump(std::max(moe_tk * moe_i * sizeof(__half), decode_tk * 2u * moe_i * sizeof(float)));
     const size_t o_mpartu = bump(std::max(moe_tk * moe_i * sizeof(__half), decode_tk * 2u * moe_i * sizeof(float)));
     const size_t o_mxhd = bump(moe_tk * moe_i * sizeof(__half));

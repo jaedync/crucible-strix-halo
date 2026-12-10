@@ -1121,6 +1121,38 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
       HIP_CHECK(hipDeviceSynchronize());
       CheckParity("mHC F16 Single-Pass Prefill dot vs Ref", MaxAbsDiff(d_p1.ToHost(), d_p2.ToHost()), 1.0e-5f);
       CheckParity("mHC F16 Single-Pass Prefill inv_rms vs Ref", MaxAbsDiff(d_r1.ToHost(), d_r2.ToHost()), 1.0e-6f);
+
+      // Phase 6 Review C1 regression: Glm5NextDsaCompressAndSnapAtPosBf16Kernel at pos0 = 4, kpool = 4 must save
+      // saved_tail_block = (pos0 - 1) / kpool = 0 (NOT pos0 / kpool = 1) to match Capture/RestoreVerifyStep!
+      {
+        const int kp = 4, idim = 16, max_b = 4;
+        std::vector<int> h_pos = {4, 5};
+        std::vector<float> h_k(2 * idim, 0.25f), h_g(2 * idim, 0.1f), h_ape(kp * idim, 0.0f);
+        std::vector<float> h_tk(kp * idim, 0.0f), h_tg(kp * idim, 0.0f);
+        std::vector<uint16_t> h_pool(max_b * idim, 0);
+        // Pre-populate finalized block 0 with sentinel 0x3F80 (1.0f in BF16) and block 1 with 0x4000 (2.0f).
+        for (int d = 0; d < idim; ++d) {
+          h_pool[0 * idim + d] = 0x3F80u;
+          h_pool[1 * idim + d] = 0x4000u;
+        }
+        const size_t a_tail = 256u;
+        const size_t a_pool = 256u;
+        const int n_sb = 2;
+        const size_t snap_stride = 2u * a_tail + static_cast<size_t>(n_sb) * a_pool;
+        DevBuf<int> d_pos(h_pos);
+        DevBuf<float> d_k(h_k), d_g(h_g), d_ape(h_ape), d_tk(h_tk), d_tg(h_tg);
+        DevBuf<uint16_t> d_pool(h_pool);
+        DevBuf<uint8_t> d_snap(snap_stride);
+        hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapAtPosBf16Kernel, dim3(1), dim3(128), 0, nullptr,
+                           d_pos.ptr, 2, kp, idim, max_b, d_k.ptr, d_g.ptr, d_ape.ptr, d_tk.ptr, d_tg.ptr,
+                           d_pool.ptr, d_snap.ptr, snap_stride, a_tail, a_pool, n_sb, 3);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto snap_h = d_snap.ToHost();
+        uint16_t saved_b0 = 0;
+        std::memcpy(&saved_b0, snap_h.data() + 2u * a_tail, sizeof(uint16_t));
+        CheckParity("C1 DsaCompressAndSnapAtPos saved_tail_block=0",
+                    saved_b0 == 0x3F80u ? 0.0f : 1.0f, 0.0f);
+      }
     }
   }
 }

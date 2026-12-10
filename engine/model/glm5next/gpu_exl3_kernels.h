@@ -593,7 +593,7 @@ __device__ __forceinline__ void Glm5NextStoreFused128(
         for (int i = 0; i < 4; ++i) {
           const float val = v[i] * crucible::kHadNorm * svh[i];
           const float bv = bias_ptr ? (val + bias_ptr[c + i]) : val;
-          out4[i] = fminf(65504.0f, fmaxf(-65504.0f, bv));
+          out4[i] = isnan(bv) ? bv : fminf(65504.0f, fmaxf(-65504.0f, bv));
         }
         const __half2 h01 = __floats2half2_rn(out4[0], out4[1]);
         const __half2 h23 = __floats2half2_rn(out4[2], out4[3]);
@@ -1243,7 +1243,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoePackExpertsKernel(
 
 // Zero-sync device-side token-grouped WMMA task builder (eliminates ALL CopyHostToDeviceSync stalls per prefill!).
 // Buckets topk_ids[0..tc*K-1] by expert_id in LDS, saves per-expert starts/counts into out_counts[4..4+2*E-1] for
-// Glm5NextMoePackExpertsKernel, and emits RM=4 (64-row) x NB=2 (128-col) WMMA tasks into 4 fixed slices.
+// Glm5NextMoePackExpertsKernel, and emits RM=6 (96-row) x NB=2 (128-col) WMMA tasks into 4 fixed slices.
 // Grid: 1 block, Block: 256 threads. SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     const int* __restrict__ topk_ids, const Glm5NextDeviceExpert* __restrict__ experts,
@@ -1296,7 +1296,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
   }
   __syncthreads();
 
-  // Emit RM=4 (64-row) x NB=2 (128-col) WMMA tasks in parallel across experts!
+  // Emit RM=6 (96-row) x NB=2 (128-col) WMMA tasks in parallel across experts!
   const int n_b_gu = I / 16;
   const int n_b_dn = H / 16;
   Glm5NextMoeWmmaTask* t_guh = out_tasks;
@@ -1552,7 +1552,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
 // ---------------------------------------------------------------------------
 
 inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_src, int n_tokens, int out_stride,
-                                 float* d_dst, Glm5NextExl3Scratch& sc, hipStream_t stream = nullptr) {
+                                 float* d_dst, Glm5NextExl3Scratch& sc, hipStream_t stream = nullptr,
+                                 bool exact_decode = false) {
   if (!lin.IsValid() || !d_src || !d_dst || n_tokens <= 0 || out_stride < lin.out_dim) {
     throw std::invalid_argument("glm5_next: invalid LaunchGlm5NextLinear arguments");
   }
@@ -1618,8 +1619,8 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
     const size_t lds_2s = CheckedMulBytes(static_cast<size_t>(2) * static_cast<size_t>(a_blocks / s2) * 8u, sizeof(uint32_t));
 
     // Dedicated K=6 packed NB=2 RM=4 fused Prefill GEMM + WHT128 + svh (zero partial DRAM round-trip!).
-    // Threshold rem >= 16 keeps T=1..12 concurrent decode/MTP1/MTP3 verify on exact R=4 GEMV (100% bit-exact!).
-    if (rem >= 16 && sc.exl3_r >= 16 && lin.k == 6 && sc.xh_packed != nullptr) {
+    // exact_decode keeps AR, MTP1/MTP3, and concurrent batched verify (up to B=4, spec=3 -> T_tot=16) on exact GEMV!
+    if (!exact_decode && rem >= 16 && sc.exl3_r >= 16 && lin.k == 6 && sc.xh_packed != nullptr) {
       const int k6_cap = std::max(
           sc.exl3_r, static_cast<int>((static_cast<size_t>(sc.exl3_r) * sc.max_in_io) / static_cast<size_t>(lin.in_dim)));
       const int chunk = std::min(rem, k6_cap);
@@ -1638,9 +1639,9 @@ inline void LaunchGlm5NextLinear(const Glm5NextLinearRef& lin, const float* d_sr
     }
 
     // Use Wave32 WMMA prefill/GEMM for:
-    //   (a) T >= 16 prefill chunks (full 16x16x16 tensor-core throughput), OR
-    //   (b) B = 2..15 concurrent decode whenever even K-split GEMV input LDS would exceed 48 KiB.
-    const bool use_wmma_prefill = (rem >= 16 && max_chunk >= 16 && (wmma_k_std || wmma_k_wide));
+    //   (a) T >= 16 prefill chunks when !exact_decode (full 16x16x16 tensor-core throughput), OR
+    //   (b) multi-row decode whenever even K-split GEMV input LDS would exceed 48 KiB.
+    const bool use_wmma_prefill = (!exact_decode && rem >= 16 && max_chunk >= 16 && (wmma_k_std || wmma_k_wide));
     const bool use_wmma_wide_decode =
         (rem >= 2 && max_chunk >= 2 && lds_2s > 49152 && (wmma_k_std || wmma_k_wide));
     if (use_wmma_prefill || use_wmma_wide_decode) {

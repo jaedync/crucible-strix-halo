@@ -293,6 +293,11 @@ void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5Next
   Glm5NextWarmAcceptedMtpBatchGpu(dw, st, accepted_toks, count, mtp_pos0, ws, stream, anchor_tok, trunk_row_offset);
 }
 
+void RunGlm5NextWarmMtpFromLastHiddenTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int next_tok,
+                                       int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
+  Glm5NextWarmMtpFromLastHiddenGpu(dw, st, next_tok, mtp_pos, ws, stream);
+}
+
 // Kernel-table anchor referenced by glm5next_ffi.hip so the linker retains every glm5next gfx1151 kernel
 // inside libcrucible_glm5next.so for kernel_regs.py zero-spill verification and runtime dispatch.
 const void* Glm5NextKernelTableAnchor() noexcept {
@@ -334,6 +339,7 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&RunGlm5NextMtpDraftBatchChainTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpBatchTu),
+      reinterpret_cast<const void*>(&RunGlm5NextWarmMtpFromLastHiddenTu),
   };
   return kTable;
 }

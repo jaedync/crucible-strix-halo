@@ -901,7 +901,7 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
   if (T <= 0 || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int pos0 = d_pos[0];
-  const int saved_tail_block = pos0 / kpool;
+  const int saved_tail_block = (pos0 > 0) ? ((pos0 - 1) / kpool) : 0;
 
   for (int t = 0; t < T; ++t) {
     const int qpos = pos0 + t;

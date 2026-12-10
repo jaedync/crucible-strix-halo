@@ -1216,6 +1216,183 @@ int main(int argc, char** argv) {
       }
     }
     CHECK(dup3_err < 1e-4f);
+
+    // Phase 6 Review M5 regression: Glm5NextProposeMtpDraftBatchChainGpu rejects B > ws.max_logit_rows cleanly!
+    {
+      Glm5NextDeviceState e0(cfg, 64), e1(cfg, 64), e2(cfg, 64), e3(cfg, 64), e4(cfg, 64);
+      bool b_rejected = false;
+      try {
+        (void)Glm5NextProposeMtpDraftBatchChainGpu(dw, {&e0, &e1, &e2, &e3, &e4}, {3, 3, 3, 3, 3}, 1, ws40);
+      } catch (const std::invalid_argument&) {
+        b_rejected = true;
+      }
+      CHECK(b_rejected);
+    }
+
+    // Phase 6 Review H4 regression: k == 2 EXL3 MoE expert with T = 40 >= 16 falls through path 3a into path 3b
+    // without overflowing FP32 ws.moe_part_g/u/d (max_r=64 -> moe_fp32_part_tk_cap = 32*K < 40*K)!
+    {
+      Glm5NextDeviceWorkspace ws_h4(cfg, 64, 64, /*max_kda_rank=*/32, /*max_logit_r=*/4);
+      // Create a k=2 EXL3 expert clone of layer 1's MoE (all_wmma == false -> forces path 3b for T = 40 >= 16!).
+      const int T_h4 = 40;
+      const int H = cfg.geom.hidden_size;
+      const int I = cfg.geom.moe_intermediate_size;
+      const int E = cfg.geom.n_routed_experts;
+      const size_t t_gu = static_cast<size_t>((I / 16) * (H / 16) * 16);  // K=2: 8*2 = 16 dwords/tile
+      const size_t t_dn = static_cast<size_t>((H / 16) * (I / 16) * 16);
+      std::vector<uint32_t> h_tgu(t_gu, 0x12345678u), h_tdn(t_dn, 0x87654321u);
+      std::vector<__half> h_su_h(H, __float2half(0.25f)), h_sv_i(I, __float2half(0.25f));
+      uint32_t* d_tgu = nullptr;
+      uint32_t* d_tdn = nullptr;
+      __half* d_suh = nullptr;
+      __half* d_svi = nullptr;
+      Glm5NextDeviceExpert* d_exps_k2 = nullptr;
+      float* d_in_h4 = nullptr;
+      float* d_out_h4_batch = nullptr;
+      float* d_out_h4_ref = nullptr;
+      HIP_OK(hipMalloc(&d_tgu, t_gu * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&d_tdn, t_dn * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&d_suh, size_t(H) * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_svi, size_t(I) * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_exps_k2, size_t(E) * sizeof(Glm5NextDeviceExpert)));
+      HIP_OK(hipMalloc(&d_in_h4, size_t(T_h4 * H) * sizeof(float)));
+      HIP_OK(hipMalloc(&d_out_h4_batch, size_t(T_h4 * H) * sizeof(float)));
+      HIP_OK(hipMalloc(&d_out_h4_ref, size_t(T_h4 * H) * sizeof(float)));
+      HIP_OK(hipMemcpy(d_tgu, h_tgu.data(), t_gu * sizeof(uint32_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_tdn, h_tdn.data(), t_dn * sizeof(uint32_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_suh, h_su_h.data(), size_t(H) * sizeof(__half), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_svi, h_sv_i.data(), size_t(I) * sizeof(__half), hipMemcpyHostToDevice));
+      std::vector<float> h_in(size_t(T_h4 * H));
+      for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = 0.05f * std::sin(float(i) * 0.13f);
+      HIP_OK(hipMemcpy(d_in_h4, h_in.data(), h_in.size() * sizeof(float), hipMemcpyHostToDevice));
+
+      Glm5NextDeviceMoeWeights moe_k2 = dw.layers[1].moe;
+      moe_k2.has_int_experts = true;
+      moe_k2.has_half_experts = false;
+      for (int e = 0; e < E; ++e) {
+        moe_k2.experts[static_cast<size_t>(e)].gate = Glm5NextLinearRef{H, I, 2, d_tgu, d_suh, d_svi, nullptr, nullptr};
+        moe_k2.experts[static_cast<size_t>(e)].up = Glm5NextLinearRef{H, I, 2, d_tgu, d_suh, d_svi, nullptr, nullptr};
+        moe_k2.experts[static_cast<size_t>(e)].down = Glm5NextLinearRef{I, H, 2, d_tdn, d_svi, d_suh, nullptr, nullptr};
+      }
+      HIP_OK(hipMemcpy(d_exps_k2, moe_k2.experts.data(), size_t(E) * sizeof(Glm5NextDeviceExpert), hipMemcpyHostToDevice));
+      moe_k2.d_experts = d_exps_k2;
+
+      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr);
+      for (int t = 0; t < T_h4; ++t) {
+        detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4 + size_t(t) * H, 1, d_out_h4_ref + size_t(t) * H, ws_h4, nullptr);
+      }
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> ob(size_t(T_h4 * H)), oref(size_t(T_h4 * H));
+      HIP_OK(hipMemcpy(ob.data(), d_out_h4_batch, ob.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(oref.data(), d_out_h4_ref, oref.size() * sizeof(float), hipMemcpyDeviceToHost));
+      float h4_err = 0.0f;
+      for (size_t i = 0; i < ob.size(); ++i) h4_err = std::max(h4_err, std::fabs(ob[i] - oref[i]));
+      CHECK(h4_err < 1e-4f);
+
+      (void)hipFree(d_tgu); (void)hipFree(d_tdn); (void)hipFree(d_suh); (void)hipFree(d_svi);
+      (void)hipFree(d_exps_k2); (void)hipFree(d_in_h4); (void)hipFree(d_out_h4_batch); (void)hipFree(d_out_h4_ref);
+    }
+
+    // Phase 6 Review C2 C++ regression: Glm5NextWarmMtpFromLastHiddenGpu warms mtp_mla[0] at saved_pos - 1 cleanly.
+    {
+      Glm5NextDeviceState s_warm(cfg, 32), s_ref(cfg, 32);
+      (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, s_warm, ws40, true, true);
+      (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, s_ref, ws40, true, true);
+      CHECK(s_warm.mtp_warmed_pos == 3 && s_ref.mtp_warmed_pos == 3);
+      // Warm position 3 from last_hidden + token 29 (matching k==0 VerifyStep pre-warm) vs Step({29}) with warm_mtp=true!
+      Glm5NextWarmMtpFromLastHiddenGpu(dw, s_warm, 29, 3, ws40, nullptr);
+      CHECK(s_warm.mtp_warmed_pos == 4);
+      (void)Glm5NextForwardTokensGpu(dw, {29}, nullptr, nullptr, s_warm, ws40, true, false);
+      (void)Glm5NextForwardTokensGpu(dw, {29}, nullptr, nullptr, s_ref, ws40, true, true);
+      CHECK(s_ref.mtp_warmed_pos == 4);
+      const auto d_warm = Glm5NextProposeMtpDraftGpu(dw, s_warm, 31, ws40);
+      const auto d_ref = Glm5NextProposeMtpDraftGpu(dw, s_ref, 31, ws40);
+      CHECK(d_warm.draft_token == d_ref.draft_token);
+      float w_err = 0.0f;
+      for (size_t i = 0; i < d_warm.logits.size(); ++i) w_err = std::max(w_err, std::fabs(d_warm.logits[i] - d_ref.logits[i]));
+      CHECK(w_err < 1e-5f);
+    }
+
+    // Phase 6 Review C1 end-to-end: pos0 = 4 (pos0 % kpool == 0), slot_ctx < ws_max_ctx, RestoreVerifyStep(0)
+    // must preserve idx_kpool_bf16[0] and idx_kpool_bf16[1] bit-for-bit!
+    {
+      Glm5NextDeviceState st_ar(cfg, 12), st_sp(cfg, 12);
+      Glm5NextKdaRollbackBuffer rb_c1(cfg);
+      const auto p4_ar = Glm5NextForwardTokensGpu(dw, {3, 7, 11, 13}, nullptr, nullptr, st_ar, ws40, true, true);
+      const auto p4_sp = Glm5NextForwardTokensGpu(dw, {3, 7, 11, 13}, nullptr, nullptr, st_sp, ws40, true, true);
+      CHECK(st_sp.pos == 4);
+      rb_c1.Capture(st_sp);
+      const auto s1_ar = Glm5NextForwardTokensGpu(dw, {17}, nullptr, nullptr, st_ar, ws40, true, true);
+      (void)Glm5NextForwardTokensGpu(dw, {17, 99, 100}, nullptr, nullptr, st_sp, ws40, false, false, nullptr, &rb_c1);
+      rb_c1.RestoreVerifyStep(0, st_sp, ws40.mtp_trunk_h, nullptr);
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<uint16_t> kp_ar(3 * 64), kp_sp(3 * 64);
+      HIP_OK(hipMemcpy(kp_ar.data(), st_ar.mla[1].idx_kpool_bf16, kp_ar.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(kp_sp.data(), st_sp.mla[1].idx_kpool_bf16, kp_sp.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+      CHECK(kp_ar == kp_sp);
+      const auto s2_ar = Glm5NextForwardTokensGpu(dw, {23}, nullptr, nullptr, st_ar, ws40, true, true);
+      const auto s2_sp = Glm5NextForwardTokensGpu(dw, {23}, nullptr, nullptr, st_sp, ws40, true, true);
+      CHECK(s2_ar == s2_sp);
+      (void)p4_ar; (void)p4_sp; (void)s1_ar;
+    }
+
+    // Phase 6 Review L7 regression: Glm5NextArgmaxRowsKernel must handle logits < -1e38f (-INFINITY sentinel).
+    {
+      const std::vector<float> h_log = {-3.0e38f, -2.0e38f, -3.4e38f, -2.5e38f};
+      float* d_log = nullptr;
+      int* d_out = nullptr;
+      HIP_OK(hipMalloc(&d_log, h_log.size() * sizeof(float)));
+      HIP_OK(hipMalloc(&d_out, sizeof(int)));
+      HIP_OK(hipMemcpy(d_log, h_log.data(), h_log.size() * sizeof(float), hipMemcpyHostToDevice));
+      hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(1), dim3(256), 0, nullptr, d_log, 1, 4, d_out);
+      int out_id = -1;
+      HIP_OK(hipMemcpy(&out_id, d_out, sizeof(int), hipMemcpyDeviceToHost));
+      CHECK(out_id == 1);
+      (void)hipFree(d_log);
+      (void)hipFree(d_out);
+    }
+
+    // Phase 6 Review L8 regression: Glm5NextStoreFused128<RM, true> must preserve NaN (not clamp to -65504).
+    {
+      const int I = 128, O = 128;
+      std::vector<uint32_t> tiles(static_cast<size_t>((O / 16) * (I / 16) * 20), 0u);
+      std::vector<__half> suh(I, __float2half(1.0f));
+      std::vector<__half> svh(O, __float2half(std::numeric_limits<float>::quiet_NaN()));
+      std::vector<__half> xh(static_cast<size_t>(16 * I), __float2half(1.0f));
+      uint32_t* d_tiles = nullptr;
+      __half *d_suh = nullptr, *d_svh = nullptr, *d_xh = nullptr, *d_out = nullptr;
+      Glm5NextDeviceExpert* d_exps = nullptr;
+      Glm5NextMoeWmmaTask* d_tasks = nullptr;
+      int* d_cnt = nullptr;
+      HIP_OK(hipMalloc(&d_tiles, tiles.size() * sizeof(uint32_t)));
+      HIP_OK(hipMalloc(&d_suh, suh.size() * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_svh, svh.size() * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_xh, xh.size() * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_out, size_t(16 * O) * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_exps, sizeof(Glm5NextDeviceExpert)));
+      HIP_OK(hipMalloc(&d_tasks, sizeof(Glm5NextMoeWmmaTask)));
+      HIP_OK(hipMalloc(&d_cnt, sizeof(int)));
+      HIP_OK(hipMemcpy(d_tiles, tiles.data(), tiles.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_suh, suh.data(), suh.size() * sizeof(__half), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_svh, svh.data(), svh.size() * sizeof(__half), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_xh, xh.data(), xh.size() * sizeof(__half), hipMemcpyHostToDevice));
+      Glm5NextDeviceExpert h_exp{};
+      h_exp.gate = Glm5NextLinearRef{I, O, 25, d_tiles, d_suh, d_svh, nullptr, nullptr};
+      h_exp.up = h_exp.gate;
+      h_exp.down = h_exp.gate;
+      HIP_OK(hipMemcpy(d_exps, &h_exp, sizeof(h_exp), hipMemcpyHostToDevice));
+      Glm5NextMoeWmmaTask task{0, 0, 16, 0, 0};
+      HIP_OK(hipMemcpy(d_tasks, &task, sizeof(task), hipMemcpyHostToDevice));
+      int one = 1;
+      HIP_OK(hipMemcpy(d_cnt, &one, sizeof(int), hipMemcpyHostToDevice));
+      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(1), dim3(128), 0, nullptr,
+                         d_exps, d_tasks, d_cnt, d_xh, d_out, I, O, 0);
+      __half out0 = __float2half(0.0f);
+      HIP_OK(hipMemcpy(&out0, d_out, sizeof(__half), hipMemcpyDeviceToHost));
+      CHECK(std::isnan(__half2float(out0)));
+      (void)hipFree(d_tiles); (void)hipFree(d_suh); (void)hipFree(d_svh); (void)hipFree(d_xh);
+      (void)hipFree(d_out); (void)hipFree(d_exps); (void)hipFree(d_tasks); (void)hipFree(d_cnt);
+    }
   }
 
   // 5. Optional live dlopen(libcrucible_glm5next.so) batch-v1 streaming check (when plugin .so path passed as argv[1]).
@@ -1238,7 +1415,7 @@ int main(int argc, char** argv) {
       p.struct_size = sizeof(p);
       CHECK(entry(&p) == CRUCIBLE_OK);
 
-      const char* args[] = {"--ctx", "64", "--streams", "3", "--prefill", "8", "--vision", "1"};
+      const char* args[] = {"--ctx", "64", "--streams", "4", "--prefill", "16", "--vision", "1"};
       const std::string ckpt_s = ckpt_dir.string();
       crucible_serve_cfg_t scfg{};
       scfg.struct_size = sizeof(scfg);
@@ -1268,6 +1445,8 @@ int main(int argc, char** argv) {
       CHECK(p.serve_command(srv, vs_cmd.data(), vs_cmd.size()) == CRUCIBLE_OK);
       const std::string st_cmd = R"({"op":"step","request_ids":[2]})";
       CHECK(p.serve_command(srv, st_cmd.data(), st_cmd.size()) == CRUCIBLE_OK);
+      const std::string cl1_cmd = R"({"op":"close","request_id":1})";
+      CHECK(p.serve_command(srv, cl1_cmd.data(), cl1_cmd.size()) == CRUCIBLE_OK);
 
       // Multi-step MTP spec=3 vs pure AR spec=0 bit-exactness check (spans kpool=4 block boundary!).
       auto run_seq = [&](int req_id, int spec_depth) -> std::vector<int> {
@@ -1310,6 +1489,122 @@ int main(int argc, char** argv) {
       const std::vector<int> spec3_toks = run_seq(11, 3);
       CHECK(ar_toks.size() == 8u && ar_toks == spec3_toks);
 
+      // Phase 6 Review C2 regression: mixed 2-slot VerifyStep where slot B has k == 0 (both spec=0 AND EOS-at-draft-0)
+      // must warm slot B's mtp_mla[0] at saved_pos - 1 and produce bit-exact tokens!
+      {
+        auto open_pf = [&](int rid, const char* req_json) -> std::vector<int> {
+          const size_t b0 = lines.size();
+          const std::string op = std::string(R"({"op":"open","request_id":)") + std::to_string(rid) +
+                                 R"(,"request":)" + req_json + "}";
+          CHECK(p.serve_command(srv, op.data(), op.size()) == CRUCIBLE_OK);
+          const std::string pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(rid) + "}";
+          CHECK(p.serve_command(srv, pf.data(), pf.size()) == CRUCIBLE_OK);
+          std::vector<int> t;
+          for (size_t i = b0; i < lines.size(); ++i) {
+            CHECK(lines[i].find("\"event\":\"error\"") == std::string::npos);
+            if (lines[i].find("\"event\":\"token\"") != std::string::npos) {
+              const size_t q = lines[i].find("\"id\":");
+              if (q != std::string::npos) t.push_back(std::atoi(lines[i].c_str() + q + 5));
+            }
+          }
+          return t;
+        };
+        auto step_ids = [&](const std::string& op_name, const std::vector<int>& rids,
+                            std::vector<std::vector<int>>& out_toks, std::vector<bool>& done_flags) {
+          const size_t b0 = lines.size();
+          std::string cmd = std::string(R"({"op":")") + op_name + R"(","request_ids":[)";
+          for (size_t i = 0; i < rids.size(); ++i) {
+            if (i) cmd += ",";
+            cmd += std::to_string(rids[i]);
+          }
+          cmd += "]}";
+          CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+          for (size_t i = b0; i < lines.size(); ++i) {
+            CHECK(lines[i].find("\"event\":\"error\"") == std::string::npos);
+            const size_t rp = lines[i].find("\"request_id\":");
+            if (rp == std::string::npos) continue;
+            const int rid = std::atoi(lines[i].c_str() + rp + 13);
+            int idx = -1;
+            for (size_t k = 0; k < rids.size(); ++k) {
+              if (rids[k] == rid) idx = static_cast<int>(k);
+            }
+            if (idx < 0) continue;
+            if (lines[i].find("\"event\":\"token\"") != std::string::npos) {
+              const size_t q = lines[i].find("\"id\":");
+              if (q != std::string::npos) out_toks[static_cast<size_t>(idx)].push_back(std::atoi(lines[i].c_str() + q + 5));
+            } else if (lines[i].find("\"event\":\"done\"") != std::string::npos) {
+              done_flags[static_cast<size_t>(idx)] = true;
+            }
+          }
+        };
+
+        // Case C2a: slot 20 (spec=2) + slot 21 (spec=0 -> k==0 inside VerifyStep).
+        std::vector<std::vector<int>> t2a(2);
+        std::vector<bool> d2a(2, false);
+        t2a[0] = open_pf(20, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":2,"temperature":0.0})");
+        t2a[1] = open_pf(21, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":0,"temperature":0.0})");
+        for (int it = 0; it < 16 && (!d2a[0] || !d2a[1]); ++it) {
+          std::vector<int> act;
+          if (!d2a[0]) act.push_back(20);
+          if (!d2a[1]) act.push_back(21);
+          std::vector<std::vector<int>> tmp_t(act.size());
+          std::vector<bool> tmp_d(act.size(), false);
+          step_ids("verify_step", act, tmp_t, tmp_d);
+          for (size_t k = 0; k < act.size(); ++k) {
+            const int slot = (act[k] == 20) ? 0 : 1;
+            t2a[slot].insert(t2a[slot].end(), tmp_t[k].begin(), tmp_t[k].end());
+            if (tmp_d[k]) d2a[slot] = true;
+          }
+        }
+        CHECK(d2a[0] && d2a[1] && t2a[0] == ar_toks && t2a[1] == ar_toks);
+
+        // Case C2b: slot 22 (spec=2) + slot 23 (spec=2 with stop_ids=[ar_toks[1]] forcing EOS-at-draft-0 -> k==0!).
+        // Even with stop_ids matching draft-0 (assuming draft-0 matches or forcing a known stop id), verify exactness!
+        std::vector<std::vector<int>> t2b(2);
+        std::vector<bool> d2b(2, false);
+        t2b[0] = open_pf(22, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":2,"temperature":0.0})");
+        const std::string stop_req =
+            std::string(R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":2,"temperature":0.0,"stop_ids":[)") +
+            std::to_string(mtp_prop.draft_token) + "]}";
+        t2b[1] = open_pf(23, stop_req.c_str());
+        for (int it = 0; it < 16 && (!d2b[0] || !d2b[1]); ++it) {
+          std::vector<int> act;
+          if (!d2b[0]) act.push_back(22);
+          if (!d2b[1]) act.push_back(23);
+          std::vector<std::vector<int>> tmp_t(act.size());
+          std::vector<bool> tmp_d(act.size(), false);
+          step_ids("verify_step", act, tmp_t, tmp_d);
+          for (size_t k = 0; k < act.size(); ++k) {
+            const int slot = (act[k] == 22) ? 0 : 1;
+            t2b[slot].insert(t2b[slot].end(), tmp_t[k].begin(), tmp_t[k].end());
+            if (tmp_d[k]) d2b[slot] = true;
+          }
+        }
+        CHECK(d2b[0] && d2b[1] && t2b[0] == ar_toks);
+        for (size_t i = 0; i < t2b[1].size(); ++i) CHECK(t2b[1][i] == ar_toks[i]);
+
+        // Phase 6 Review H3 regression: CONC_4 + MTP3 (B=4, spec=3 -> T_tot=16) must match single-stream AR 100% bit-exact!
+        std::vector<std::vector<int>> t4(4);
+        std::vector<bool> d4(4, false);
+        const int rids4[4] = {30, 31, 32, 33};
+        for (int b = 0; b < 4; ++b) {
+          t4[b] = open_pf(rids4[b], R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,"temperature":0.0})");
+        }
+        for (int it = 0; it < 16 && !(d4[0] && d4[1] && d4[2] && d4[3]); ++it) {
+          std::vector<int> act;
+          for (int b = 0; b < 4; ++b) if (!d4[b]) act.push_back(rids4[b]);
+          std::vector<std::vector<int>> tmp_t(act.size());
+          std::vector<bool> tmp_d(act.size(), false);
+          step_ids("verify_step", act, tmp_t, tmp_d);
+          for (size_t k = 0; k < act.size(); ++k) {
+            const int b = act[k] - 30;
+            t4[b].insert(t4[b].end(), tmp_t[k].begin(), tmp_t[k].end());
+            if (tmp_d[k]) d4[b] = true;
+          }
+        }
+        for (int b = 0; b < 4; ++b) CHECK(d4[b] && t4[b] == ar_toks);
+      }
+
       const std::string shut = R"({"op":"shutdown"})";
       CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
 
@@ -1324,6 +1619,34 @@ int main(int argc, char** argv) {
 
       int32_t stop_code = -1;
       CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK && stop_code == 0);
+
+      // Phase 6 Review M5 plugin regression: 8-stream VerifyStep (max supported streams) completes cleanly!
+      {
+        const char* args_m5[] = {"--ctx", "32", "--streams", "8", "--prefill", "8", "--vision", "0"};
+        crucible_serve_cfg_t scfg_m5{};
+        scfg_m5.struct_size = sizeof(scfg_m5);
+        scfg_m5.checkpoint = ckpt_s.c_str();
+        scfg_m5.args = args_m5;
+        scfg_m5.n_args = 8;
+        std::vector<std::string> lines_m5;
+        crucible_serve_t* srv_m5 = nullptr;
+        int32_t ec_m5 = -1;
+        CHECK(p.serve_start(&scfg_m5, &CollectLine, &lines_m5, &srv_m5, &ec_m5) == CRUCIBLE_OK);
+        for (int b = 1; b <= 8; ++b) {
+          const std::string op = std::string(R"({"op":"open","request_id":)") + std::to_string(b) +
+                                 R"(,"request":{"ids":[5,13,19,23,29],"max_tokens":4,"spec":1,"temperature":0.0}})";
+          CHECK(p.serve_command(srv_m5, op.data(), op.size()) == CRUCIBLE_OK);
+          const std::string pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(b) + "}";
+          CHECK(p.serve_command(srv_m5, pf.data(), pf.size()) == CRUCIBLE_OK);
+        }
+        const std::string vs8 = R"({"op":"verify_step","request_ids":[1,2,3,4,5,6,7,8]})";
+        CHECK(p.serve_command(srv_m5, vs8.data(), vs8.size()) == CRUCIBLE_OK);
+        const std::string shut_m5 = R"({"op":"shutdown"})";
+        CHECK(p.serve_command(srv_m5, shut_m5.data(), shut_m5.size()) == CRUCIBLE_OK);
+        int32_t sc_m5 = -1;
+        CHECK(p.serve_stop(srv_m5, &sc_m5) == CRUCIBLE_OK && sc_m5 == 0);
+      }
+
       ::dlclose(handle);
     }
   }

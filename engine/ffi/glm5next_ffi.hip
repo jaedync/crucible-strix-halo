@@ -71,6 +71,9 @@ void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5Next
                                        Glm5NextDeviceWorkspace& ws, hipStream_t stream, int anchor_tok,
                                        int trunk_row_offset = 0);
 
+void RunGlm5NextWarmMtpFromLastHiddenTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int next_tok,
+                                       int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream);
+
 const void* Glm5NextKernelTableAnchor() noexcept;
 
 }  // namespace crucible::glm5next
@@ -306,6 +309,22 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const int vocab = dw_.cfg.geom.vocab_size;
     const int H = dw_.cfg.geom.hidden_size;
 
+    // Safe per-slot fallback BEFORE any state mutation if B exceeds workspace bounds or unsupported config mode.
+    if (B > ws_.max_r || B > ws_.max_logit_rows || B > crucible::glm5next::kGlm5NextDsaScoreBatch ||
+        !dw_.cfg.geom.index_kpool_always_select_tail || dw_.cfg.geom.qk_rope_head_dim > 0) {
+      Events out;
+      std::vector<float> agg;
+      agg.reserve(static_cast<size_t>(B) * static_cast<size_t>(vocab));
+      for (uint64_t id : ids) {
+        auto it = requests_.find(id);
+        Events evs = (it != requests_.end() && it->second.req.spec > 0) ? SpecStep(id) : Step({id});
+        out.insert(out.end(), evs.begin(), evs.end());
+        agg.insert(agg.end(), last_logits_->begin(), last_logits_->end());
+      }
+      *last_logits_ = std::move(agg);
+      return out;
+    }
+
     // Ensure rollback buffers exist for each slot in the batch (lazily allocated on first concurrent VerifyStep).
     while (static_cast<int>(conc_rollbacks_.size()) + 1 < B) {
       conc_rollbacks_.push_back(std::make_unique<crucible::glm5next::Glm5NextKdaRollbackBuffer>(dw_.cfg));
@@ -385,9 +404,17 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         }
       }
       for (int b = 0; b < B; ++b) {
+        Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
         if (tokens_per_slot[static_cast<size_t>(b)].empty()) {
-          Glm5NextGpuRequest& r = requests_.at(ids[static_cast<size_t>(b)]);
           tokens_per_slot[static_cast<size_t>(b)] = {r.last_token};
+        }
+        // C2: Warm mtp_mla[0] at saved_pos[b] - 1 BEFORE batched verify overwrites r.state.last_hidden for any
+        // k == 0 slot (spec == 0, per_slot_ws == 0, or EOS drafted at j == 0 after rollback restore)!
+        if (drafts_per_slot[static_cast<size_t>(b)].empty() && !dw_.mtp_layers.empty() && !r.state.mtp_mla.empty() &&
+            saved_pos[static_cast<size_t>(b)] > 0 && r.state.mtp_warmed_pos <= saved_pos[static_cast<size_t>(b)] - 1) {
+          mutated = true;
+          crucible::glm5next::RunGlm5NextWarmMtpFromLastHiddenTu(dw_, r.state, r.last_token,
+                                                                 saved_pos[static_cast<size_t>(b)] - 1, ws_, nullptr);
         }
         row_off[static_cast<size_t>(b)] = total_rows;
         total_rows += static_cast<int>(tokens_per_slot[static_cast<size_t>(b)].size());
@@ -472,10 +499,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
               r.state.mtp_warmed_pos = saved_pos[static_cast<size_t>(b)];
             }
           }
-        } else if (!done && k == 0 && !dw_.mtp_layers.empty() && !r.state.mtp_mla.empty() &&
-                   saved_pos[static_cast<size_t>(b)] > 0 &&
-                   r.state.mtp_warmed_pos <= saved_pos[static_cast<size_t>(b)] - 1) {
-          // Non-speculative slot in mixed batch: advance watermark safely on next step.
         }
 
         r.decode_seconds += dt;
