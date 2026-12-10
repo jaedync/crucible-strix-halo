@@ -3915,6 +3915,13 @@ class Engine {
   std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
 #endif
+  std::vector<int64_t> ple_host_rows_;
+  // Destroyed before the rows and the stages: a forward that threw between
+  // PleRowsUploaded and Ple() leaves a gather that still writes there.
+  PleDrainGuard ple_drain_{&m_.ple.host};
+  int ple_host_count_ = 0;
+  std::chrono::steady_clock::time_point ple_gather_start_;
+  const bool ple_trace_ = crucible::SwitchText("CRUCIBLE_PLE_TRACE") != nullptr;
   struct LmHeadLoraGpuStorage {
     crucible::LmHeadLoraDev dev;
     float* a = nullptr;
@@ -3958,13 +3965,6 @@ class Engine {
     }
   };
   LmHeadLoraGpuStorage lm_head_lora_;
-  std::vector<int64_t> ple_host_rows_;
-  // Destroyed before the rows and the stages: a forward that threw between
-  // PleRowsUploaded and Ple() leaves a gather that still writes there.
-  PleDrainGuard ple_drain_{&m_.ple.host};
-  int ple_host_count_ = 0;
-  std::chrono::steady_clock::time_point ple_gather_start_;
-  const bool ple_trace_ = crucible::SwitchText("CRUCIBLE_PLE_TRACE") != nullptr;
 };
 
 #include "runtime/prefill_engine.inc"
