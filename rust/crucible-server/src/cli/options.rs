@@ -845,7 +845,7 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: Some(to_int),
             choices: None,
-            default: Arg::Int(256),
+            default: Arg::Int(crate::request::MTP_WINDOW),
             default_is_str: false,
             metavar: Some("0..262144".into()),
             help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 4096; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
@@ -1032,5 +1032,12 @@ mod tests {
         {
             assert_eq!(normalize_path(t), v, "{t}");
         }
+    }
+
+    #[test]
+    fn mtp_window_default_matches_request_mtp_window() {
+        let p = parser("crucible-server", "0.44.0", 80);
+        let parsed = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("parse"));
+        assert_eq!(parsed.int("mtp_window"), Some(crate::request::MTP_WINDOW));
     }
 }

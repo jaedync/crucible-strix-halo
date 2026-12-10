@@ -2211,5 +2211,115 @@ int main() {
     assert(chunk_stacks_calls == 0);  // deferred past TTFT until SettlePrompt
     wide_sess.SettlePrompt();
     assert(chunk_stacks_calls == 12 && skip_warm_calls == 12);
+
+    // Regression (CRITICAL-2): if a later span in PrefillBatch ends on token 0 (Ends == true) while an earlier
+    // span stays deferred (!Ends), calling chunk_stacks on the Ends span must NOT run before the earlier span
+    // reads its rows from PrefillH (otherwise MtpWarm aliasing PrefillH[0..pairs) clobbers earlier stacks).
+    {
+      MockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<MockEngine> s(e, 4);
+      // Simulated shared PrefillH buffer: rows [0..12) hold span 1 (marker 100+r), rows [12..28) hold span 2 (200+r).
+      std::vector<int> prefill_h(28);
+      for (int r = 0; r < 12; ++r) prefill_h[r] = 100 + r;
+      for (int r = 0; r < 16; ++r) prefill_h[12 + r] = 200 + r;
+      std::map<uint64_t, std::vector<int>> copied_rows;
+      std::vector<uint64_t> settle_order;
+      crucible::BatchSpecHooks h;
+      h.check = [](const crucible::ServeRequest&) { return std::string(); };
+      h.open = [](uint64_t, int, const crucible::ServeRequest&, size_t) {};
+      h.chunk = [](uint64_t, size_t, int, bool) {};
+      h.chunk_stacks = [&](uint64_t id, size_t, int rows, int offset, bool) {
+        settle_order.push_back(id);
+        std::vector<int> snap(prefill_h.begin() + offset, prefill_h.begin() + offset + rows);
+        copied_rows[id] = snap;
+        // Simulate MtpWarm writing into PrefillH[0..pairs) where pairs = rows - 1.
+        for (int p = 0; p < rows - 1 && p < int(prefill_h.size()); ++p) prefill_h[p] = -999;
+      };
+      h.first = [](uint64_t, int) {};
+      h.step = [](uint64_t, int last, size_t, uint64_t) { return std::vector<int>{last}; };
+      h.close = [](uint64_t) {};
+      h.propose = [](uint64_t, int last, size_t, uint64_t, int) { return crucible::VerifySpan{-1, {last}, 0, 1}; };
+      h.accept = [](uint64_t, int, std::span<const int> greedy) { return std::vector<int>(greedy.begin(), greedy.end()); };
+      h.settle = [] {};
+      s.SetSpecHooks(h);
+      auto req1 = Request(1, 4); req1.spec = 7; req1.ids.assign(12, 1);  // !Ends (predicts 2, max_tokens = 4)
+      auto req2 = Request(2, 4); req2.spec = 7; req2.ids.assign(16, 2); req2.stop_ids = {3};  // state.spec=true AND Ends on token 0 (predicts 3)
+      s.Open(1, req1, true);
+      s.Open(2, req2, true);
+      const auto evs = s.PrefillBatch({1, 2});
+      assert(evs.size() == 3);  // req1 first token + req2 first token + req2 done event
+      s.SettlePrompt();
+      assert((settle_order == std::vector<uint64_t>{1, 2}));
+      assert(copied_rows.at(1).size() == 12);
+      for (int r = 0; r < 12; ++r) assert(copied_rows.at(1)[r] == 100 + r);
+      assert(copied_rows.at(2).size() == 16);
+      for (int r = 0; r < 16; ++r) assert(copied_rows.at(2)[r] == 200 + r);
+    }
+
+    // Regression (HIGH-3): mixed stock and looped (loop_passes > 0) requests must never enter PrefillBatch together.
+    {
+      struct LoopedMockEngine : MockEngine {
+        std::map<int, int> stream_loop;
+        void SetStreamLoop(int slot, int passes) { stream_loop[slot] = passes; }
+        std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans) {
+          for (const auto& sp : spans) assert(stream_loop[sp.stream] == 0);
+          return MockEngine::PrefillBatch(spans);
+        }
+      };
+      LoopedMockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<LoopedMockEngine> s(e, 4);
+      auto r1 = Request(1, 3); r1.ids.assign(12, 1);
+      auto r2 = Request(2, 3); r2.ids.assign(12, 2);
+      auto r_loop = crucible::ParseServeRequest(
+          R"({"ids":[3,3,3,3,3,3,3,3,3,3,3,3],"max_tokens":3,"spec":0,"loop_passes":2})", 256);
+      s.Open(1, r1, true);
+      s.Open(2, r2, true);
+      s.Open(3, r_loop, true);
+      const auto evs = s.PrefillBatch({1, 2, 3});
+      assert(evs.size() == 3);
+      // Only stock requests 1 and 2 batch (24 rows); looped request 3 falls back to single-slot Prefill.
+      assert(e.prefill_batch_calls == 1);
+      assert(e.prefill_batch_widths == std::vector<int>{24});
+      // One stock + one looped request must not batch at all (batchable shrinks to 1 -> both fall back).
+      LoopedMockEngine e2; e2.context = 256; e2.prefill_rows = 256; e2.launch_rows = 1024;
+      crucible::BatchSession<LoopedMockEngine> s2(e2, 4);
+      s2.Open(1, r1, true);
+      s2.Open(2, r_loop, true);
+      const auto evs2 = s2.PrefillBatch({1, 2});
+      assert(evs2.size() == 2);
+      assert(e2.prefill_batch_calls == 0);
+    }
+
+    // Regression (MEDIUM-4): Phase 1 ResumeEnd producing a done event in PrefillBatch must trigger SaveTails.
+    {
+      MockEngine e; e.context = 256; e.prefill_rows = 256; e.launch_rows = 1024;
+      crucible::BatchSession<MockEngine> s(e, 4);
+      int tail_saves = 0;
+      crucible::BatchCacheHooks ch;
+      ch.checkpoint_save = [](int, int) {};
+      ch.checkpoint_load = [](int, int, const crucible::SlotCheckpoint&) {};
+      ch.tail = [&](const crucible::ServeRequest&, std::span<const int>, int,
+                    crucible::BatchTailSource) -> std::optional<crucible::BatchResident> {
+        ++tail_saves;
+        return std::nullopt;
+      };
+      s.SetCacheHooks(ch);
+      s.SetExactResume(true);
+      auto r1 = Request(1, 2); r1.ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+      // Populate End checkpoint on slot 0.
+      s.Open(1, r1, true);
+      (void)s.Prefill(1);
+      s.SettlePrompt();
+      (void)s.Step({1});  // finishes request 1, saves tail (tail_saves == 1)
+      const int saves_before = tail_saves;
+      // Re-open exact same prompt with max_tokens = 1 so ResumeEnd finishes immediately inside PrefillBatch Phase 1.
+      auto r2 = r1; r2.max_tokens = 1;
+      auto r3 = Request(3, 2); r3.ids = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+      s.Open(2, r2, true);
+      s.Open(3, r3, true);
+      const auto evs = s.PrefillBatch({2, 3});
+      assert(!evs.empty());
+      assert(tail_saves == saves_before + 1);
+    }
   }
 }

@@ -938,7 +938,7 @@ class Engine {
     int rows = 0;
   };
   bool CanPrefillBatch() const {
-    if (prefill_rows_ < 64 || ActivePassLoop() > 0 || abl_request_ || route_dump_ || interleave_check_ ||
+    if (prefill_rows_ < 64 || abl_request_ || route_dump_ || interleave_check_ ||
         crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
       return false;
 #ifdef QWEN4_MODEL_TARGET

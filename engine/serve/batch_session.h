@@ -1207,13 +1207,15 @@ class BatchSession {
       else return false;
     }();
     // Phase 1: run per-slot prefix-cache copies first so twin/frontier/header hits are 100% preserved.
-    DeviceUpdate([&] {
+    // Return events from DeviceUpdate so SaveTails runs on any Phase 1 ResumeEnd done event.
+    auto phase1_events = DeviceUpdate([&]() -> std::vector<BatchEvent> {
+      std::vector<BatchEvent> phase1;
       for (uint64_t id : ids) {
         Request& state = *active_.at(id);
         engine_.SelectStream(state.slot);
         if (state.end_outputs) {
           auto ev = ResumeEnd(state);
-          all_events.insert(all_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+          phase1.insert(phase1.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
           continue;
         }
         if (!state.header_tried && state.cursor == 0) {
@@ -1223,7 +1225,7 @@ class BatchSession {
           if (state.cached == 0 && !SharedFrontierCopy(state, twin_rows) && !TwinCopy(state)) HeaderCopy(state);
           if (state.end_outputs) {
             auto ev = ResumeEnd(state);
-            all_events.insert(all_events.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
+            phase1.insert(phase1.end(), std::make_move_iterator(ev.begin()), std::make_move_iterator(ev.end()));
             continue;
           }
         }
@@ -1232,8 +1234,10 @@ class BatchSession {
         if constexpr (requires { engine_.VisionSlicesBefore(engine_.ActiveSequence(), size_t{0}); }) {
           has_vision = engine_.VisionSlicesBefore(engine_.ActiveSequence(), state.options.ids.size()) > 0;
         }
-        const bool eligible = engine_can_batch && prefill_budget > 0 && !state.from_tail && !state.replay &&
-            !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= 1024 &&
+        const bool stock_addons =
+            state.options.loop_passes == 0 && state.options.ablate == 0 && state.options.addons.IsStock();
+        const bool eligible = engine_can_batch && prefill_budget > 0 && stock_addons && !state.from_tail &&
+            !state.replay && !state.core_point && !has_vision && rem > size_t(kMaxRows) && rem <= 1024 &&
             (!state.spec || bool(spec_.chunk_stacks)) && total_rows + int(rem) <= prefill_budget &&
             (!cache_.capture || !cache_.next_capture || cache_.next_capture(state.options, state.cursor) >= state.options.ids.size());
         if (eligible) {
@@ -1243,7 +1247,10 @@ class BatchSession {
           fallback.push_back(id);
         }
       }
+      return phase1;
     });
+    all_events.insert(all_events.end(), std::make_move_iterator(phase1_events.begin()),
+                      std::make_move_iterator(phase1_events.end()));
     if (batchable.size() == 1) {
       fallback.insert(fallback.begin(), batchable.front());
       batchable.clear();
@@ -1280,6 +1287,11 @@ class BatchSession {
             sampled[i] = Sample(state, greedy[i], int(i), state.outputs ? state.outputs->logits : nullptr);
           }
           const double elapsed = Clock() - start;
+          int expected_decoders = 0;
+          for (const auto& [aid, req] : active_)
+            if (req->last >= 0) ++expected_decoders;
+          for (size_t i = 0; i < batchable.size(); ++i)
+            if (!Ends(*active_.at(batchable[i]), sampled[i])) ++expected_decoders;
           std::vector<BatchEvent> events;
           for (size_t i = 0; i < batchable.size(); ++i) {
             const uint64_t id = batchable[i];
@@ -1297,6 +1309,12 @@ class BatchSession {
               auto pub = Publish(id, token);
               events.insert(events.end(), std::make_move_iterator(pub.begin()), std::make_move_iterator(pub.end()));
             } else {
+              // Drain earlier deferred spans in ascending offset order before this span's chunk_stacks / MtpWarm
+              // can overwrite PrefillH[0..pairs).
+              if (state.spec && !prompt_ends_.empty()) {
+                SettlePromptInsideDevice(expected_decoders);
+                eng.SelectStream(state.slot);
+              }
               if (state.spec) spec_.chunk_stacks(id, start_cursors[i], rows, offsets[i], false);
               FinishPrompt(state, token);
               auto pub = Publish(id, token);
@@ -1322,27 +1340,29 @@ class BatchSession {
 
   // The rest of a published prompt end: the final chunk's MTP warm-up, the draft start and the End
   // checkpoint. The serve loop calls it after each command's events; every command calls it first.
-  void SettlePrompt() {
+  void SettlePromptInsideDevice(int min_decoders = 0) {
     if (prompt_ends_.empty()) return;
     const auto ends = std::exchange(prompt_ends_, {});
     int active_decoders = 0;
     for (const auto& [id, req] : active_)
       if (req->last >= 0) ++active_decoders;
-    const bool skip_batch_warm = wide_from_ > 0 && active_decoders >= kArDecoders;
-    DeviceUpdate([&] {
-      for (const PromptEnd& end : ends) {
-        if (!active_.contains(end.id)) continue;
-        Request& state = *active_.at(end.id);
-        const double start = Clock();
-        engine_.SelectStream(state.slot);
-        if (state.spec) {
-          if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip_batch_warm);
-          else spec_.chunk(end.id, end.start, end.rows, end.bulk);
-        }
-        FinishPrompt(state, end.token);
-        state.prefill += Clock() - start;
+    const bool skip_batch_warm = wide_from_ > 0 && std::max(active_decoders, min_decoders) >= kArDecoders;
+    for (const PromptEnd& end : ends) {
+      if (!active_.contains(end.id)) continue;
+      Request& state = *active_.at(end.id);
+      const double start = Clock();
+      engine_.SelectStream(state.slot);
+      if (state.spec) {
+        if (end.batch_offset >= 0) spec_.chunk_stacks(end.id, end.start, end.rows, end.batch_offset, skip_batch_warm);
+        else spec_.chunk(end.id, end.start, end.rows, end.bulk);
       }
-    });
+      FinishPrompt(state, end.token);
+      state.prefill += Clock() - start;
+    }
+  }
+  void SettlePrompt() {
+    if (prompt_ends_.empty()) return;
+    DeviceUpdate([&] { SettlePromptInsideDevice(); });
   }
   // The serve loop's call after a command's boundary: the text of a failed prompt end (the session is then poisoned),
   // which the loop sends as an error event.

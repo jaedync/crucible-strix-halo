@@ -906,7 +906,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   std::vector<int> offsets(spans.size()), pos0s(spans.size());
   int R = 0;
   for (size_t i = 0; i < spans.size(); ++i) {
-    if (spans[i].rows <= kMaxRows || spans[i].rows > kPrefillCoreRows) std::abort();
+    if (spans[i].rows <= kMaxRows || spans[i].rows > std::min(prefill_rows_, kPrefillCoreRows)) std::abort();
     offsets[i] = R;
     R += spans[i].rows;
   }
@@ -914,6 +914,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   if (R > pf_launch_rows_) std::abort();
   for (size_t i = 0; i < spans.size(); ++i) {
     SelectStream(spans[i].stream);
+    if (ActivePassLoop() > 0) std::abort();
     EnsureGdnFp32(*sequence_);
     if (!ContextRowsFit((int)Length(), spans[i].rows, sequence_->EffectiveCapacity(0), pf_room_rows_)) std::abort();
     CheckRopeRows(sequence_->hist.size(), spans[i].rows, sequence_->rope_mode);

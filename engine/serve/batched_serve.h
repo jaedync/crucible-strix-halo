@@ -1540,7 +1540,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       State& s = states_.at(ids[i]);
       if (s.mtp_off) { Emit(s, std::span<const int>(&tokens[i], 1)); continue; }
       Emit(s, std::span<const int>(&tokens[i], 1));
-      if (skip_flush) {
+      if (skip_flush || s.mtp_needs_reset) {
         CopyRows(engine_, stk_[s.slot], 0, rows[i], 1);
         s.ctoks = {tokens[i]};
         if (!s.mtp_needs_reset) {
@@ -1575,6 +1575,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
   }
   void Flush(State& s) {
     if (s.mtp_off || s.ctoks.size() <= size_t(kMaxRows)) return;
+    if (s.mtp_needs_reset) {
+      // Avoid flushing into stale MTP KV that EnsureMtpReady will discard before drafting resumes.
+      Copy(stk_[s.slot], stk_[s.slot] + (s.ctoks.size() - 1) * kWide, kWide);
+      s.ctoks = {s.ctoks.back()};
+      return;
+    }
     // More than kMaxRows + 1 pairs only after a verify span past kMaxRows rows (CRUCIBLE_SPEC_SPAN).
     if (s.ctoks.size() > size_t(kMaxRows) + 1) return Trim(s, s.ctoks.size() - kMaxRows);
     FitMtp(s, kMaxRows, 1);
@@ -2013,8 +2019,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (p.consumed) {
       CopyRows(engine_, stk_[s.slot], 0, first, accepted + 1);
       s.ctoks = verified;
-    } else if (s.ar_skip_flush) {
-      // High-concurrency AR fallback: keep only the latest trunk stack and skip unbatched MTP Flush().
+    } else if (s.ar_skip_flush || s.mtp_needs_reset) {
+      // High-concurrency AR fallback (or stale MTP cache awaiting reset): keep only the latest trunk stack and skip Flush().
       s.ar_skip_flush = false;
       CopyRows(engine_, stk_[s.slot], 0, first, 1);
       s.ctoks = {verified.front()};

@@ -1519,4 +1519,19 @@ mod tests {
         assert_eq!(args.str("model_name").as_deref(), Some(formats::QWEN4_DENSE_MODEL_NAME));
         assert!(args.str("engine").unwrap().ends_with(formats::QWEN4_ENGINE_NAME));
     }
+
+    #[test]
+    fn hy4_start_accepts_omitted_mtp_window_default() {
+        let s = Scratch::new("hy4-mtp-default");
+        std::fs::write(s.0.join("config.json"), r#"{"model_type": "hy_v4_flash"}"#).unwrap();
+        std::fs::write(s.0.join("generation_config.json"), r#"{"temperature": 0.6, "top_p": 0.9, "top_k": 40}"#)
+            .unwrap();
+        let argv = vec!["crucible-server".into(), s.0.to_string_lossy().into_owned()];
+        let mut startup = super::super::native::NativeStartup::new(argv.clone());
+        let parser = super::super::options::parser("crucible-server", "0.44.0", 80);
+        let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
+        let mut m = Main { s: &mut startup, parser };
+        let family = hy4_start(&mut m, &mut args).expect("hy4_start must accept omitted --mtp-window");
+        assert!(family.hy4.is_some());
+    }
 }
