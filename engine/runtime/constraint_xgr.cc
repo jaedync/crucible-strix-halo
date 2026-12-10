@@ -416,7 +416,7 @@ uint64_t AddressSpaceBytes() {
   }
   rlimit cpu{rlim_t(kHelperCpuSeconds), rlim_t(kHelperCpuSeconds + 1)};
   setrlimit(RLIMIT_CPU, &cpu);
-  mallopt(M_ARENA_MAX, 2);  // few arenas, so the address-space limit measures memory, not reservations
+  CapHelperArenas();  // few arenas, so the address-space limit measures memory, not reservations
   rlimit memory{rlim_t(AddressSpaceBytes() + kHelperMemoryBytes), rlim_t(AddressSpaceBytes() + kHelperMemoryBytes)};
   setrlimit(RLIMIT_AS, &memory);
   uint32_t status = uint32_t(HelperStatus::kOk);
@@ -750,22 +750,17 @@ struct ConstraintVocab {
   }
   // Keeps at most kGrammarCacheEntries grammars and kGrammarCacheBytes bytes (the newest always stays).
   void Insert(const Key& key, const xgrammar::CompiledGrammar& grammar) {
-    bool evicted = false;
-    {
-      std::lock_guard lock(mutex);
-      if (index.contains(key)) return;
-      const size_t bytes = grammar.MemorySizeBytes();
-      lru.push_front(Entry{key, grammar, bytes});
-      index[key] = lru.begin();
-      cache_bytes += bytes;
-      while (lru.size() > 1 && (lru.size() > kGrammarCacheEntries || cache_bytes > kGrammarCacheBytes)) {
-        cache_bytes -= lru.back().bytes;
-        index.erase(lru.back().key);
-        lru.pop_back();
-        evicted = true;
-      }
+    std::lock_guard lock(mutex);
+    if (index.contains(key)) return;
+    const size_t bytes = grammar.MemorySizeBytes();
+    lru.push_front(Entry{key, grammar, bytes});
+    index[key] = lru.begin();
+    cache_bytes += bytes;
+    while (lru.size() > 1 && (lru.size() > kGrammarCacheEntries || cache_bytes > kGrammarCacheBytes)) {
+      cache_bytes -= lru.back().bytes;
+      index.erase(lru.back().key);
+      lru.pop_back();
     }
-    if (evicted) TrimHeap();
   }
   // Compiles `spec` in the helper and caches the grammar. Throws ConstraintError.
   xgrammar::CompiledGrammar CompileAndCache(const ConstraintSpec& spec) {
@@ -784,14 +779,18 @@ struct ConstraintVocab {
       }
     }
     std::string().swap(payload);
-    // DecodeGrammar expands the serialized grammar JSON into a transient picojson DOM; return those freed pages.
-    TrimHeap();
     {
       std::lock_guard lock(mutex);
       last = HelperRun{status, double(reply.wall_ms), reply.max_rss_kb};
     }
-    if (status != HelperStatus::kOk) Refuse(status);
+    if (status != HelperStatus::kOk) {
+      // DecodeGrammar may have allocated a transient picojson DOM before failing; return freed pages.
+      TrimHeap();
+      Refuse(status);
+    }
     Insert(Key{spec.kind, spec.spec, spec.reasoning}, *grammar);
+    // Return transient DecodeGrammar picojson DOM and any LRU-evicted grammar pages in one trim pass.
+    TrimHeap();
     return *grammar;
   }
   std::shared_ptr<Constraint> Open(const xgrammar::CompiledGrammar& grammar, const ConstraintSpec& spec, int think_end) {

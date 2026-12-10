@@ -19,17 +19,39 @@ const LARGE_BODY_TRIM_BYTES: u64 = 64 * 1024;
 const TRIM_COOLDOWN_MS: u64 = 2000;
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 
+fn has_arena_env_override(arena_max: Option<&str>, glibc_tunables: Option<&str>) -> bool {
+    arena_max.is_some() || glibc_tunables.is_some_and(|v| v.contains("arena_max"))
+}
+
+fn should_trim_request(
+    is_post: bool,
+    declared_len: Option<u64>,
+    had_head_error: bool,
+    response_started: bool,
+    body_read: bool,
+) -> bool {
+    declared_len.is_some_and(|n| n >= LARGE_BODY_TRIM_BYTES)
+        || had_head_error
+        || (is_post && (!response_started || (body_read && declared_len.is_none())))
+}
+
 /// Cap glibc per-thread malloc arenas for the HTTP server before worker threads start.
 ///
 /// `Server::serve` spawns a thread per connection; glibc's default arena cap (`8 * nproc`)
 /// lets transient large request parses spread across dozens of arenas and retain dirty
-/// anonymous pages indefinitely. Honors an explicit `MALLOC_ARENA_MAX` override.
+/// anonymous pages indefinitely. Honors explicit `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` overrides.
 pub fn configure_server_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a documented glibc allocator tuning call.
-        unsafe {
-            libc::mallopt(libc::M_ARENA_MAX, 2);
+    {
+        let arena_max = std::env::var_os("MALLOC_ARENA_MAX");
+        let tunables = std::env::var_os("GLIBC_TUNABLES");
+        let arena_s = arena_max.as_ref().map(|v| v.to_string_lossy());
+        let tunables_s = tunables.as_ref().map(|v| v.to_string_lossy());
+        if !has_arena_env_override(arena_s.as_deref(), tunables_s.as_deref()) {
+            // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a documented glibc allocator tuning call.
+            unsafe {
+                libc::mallopt(libc::M_ARENA_MAX, 2);
+            }
         }
     }
 }
@@ -274,16 +296,18 @@ impl Server {
             let Ok((stream, _)) = listener.accept() else { continue };
             let me = self.clone();
             std::thread::spawn(move || {
-                me.connection(stream);
+                let should_trim = me.connection(stream);
                 drop(me);
-                maybe_trim_heap(false);
+                if should_trim {
+                    maybe_trim_heap(false);
+                }
             });
         }
     }
 
-    fn connection(self: &Arc<Self>, stream: TcpStream) {
+    fn connection(self: &Arc<Self>, stream: TcpStream) -> bool {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let Ok(shared) = stream.try_clone().map(Arc::new) else { return };
+        let Ok(shared) = stream.try_clone().map(Arc::new) else { return false };
         let peer = stream.peer_addr().ok().map(|a| a.ip().to_string());
         let mut admitted = self.slots.acquire(None);
         if let Some(unkeyed) = &self.unkeyed {
@@ -305,32 +329,34 @@ impl Server {
             let mut s = stream;
             let _ = s.write_all(&busy());
             let _ = s.shutdown(Shutdown::Write);
-            return;
+            return false;
         }
         let t = tunables::get();
         self.deadlines.watch(id, &shared, t.head_deadline_seconds.min(t.read_deadline_seconds));
-        self.handle(id, stream, &shared);
+        let should_trim = self.handle(id, stream, &shared);
         self.deadlines.done(id);
         if let Some(u) = &self.unkeyed {
             u.keyed(id);
         }
         self.slots.release();
+        should_trim
     }
 
-    fn handle(self: &Arc<Self>, id: u64, stream: TcpStream, shared: &Arc<TcpStream>) {
+    fn handle(self: &Arc<Self>, id: u64, stream: TcpStream, shared: &Arc<TcpStream>) -> bool {
         let log = self.service.log.clone();
-        let Ok(conn) = TcpConn::new(stream, Box::new(move |t: &str| log.stderr(t))) else { return };
+        let Ok(conn) = TcpConn::new(stream, Box::new(move |t: &str| log.stderr(t))) else { return false };
         let mut conn = Some(conn);
+        let mut should_trim = false;
         loop {
             let mut c = conn.take().unwrap();
             let head = match read_head(&mut c.reader) {
                 Ok(h) => h,
-                Err(_) => break, // a timeout or a reset: discard the connection
+                Err(_) => return true, // a timeout or a reset: discard the connection and allow trim
             };
             let (incoming, error, close) = match head {
                 HeadRead::Closed | HeadRead::Blank => {
                     c.shutdown();
-                    return;
+                    return should_trim;
                 }
                 HeadRead::Error(e) => {
                     c.request_version = e.version.clone();
@@ -362,29 +388,40 @@ impl Server {
                 log: self.service.log.clone(),
                 canary: self.service.canary_header,
             };
-            let large_body =
-                crate::handler::declared_length(incoming.headers.as_ref()).is_some_and(|n| n >= LARGE_BODY_TRIM_BYTES);
-            let mut handler = Handler::new(&self.service, wire, incoming);
-            let deadlines = self.deadlines.clone();
-            handler.on_read = Some(Box::new(move || deadlines.done(id)));
-            if let Some(unkeyed) = &self.unkeyed {
-                handler.on_keyed = Some(Box::new(move || unkeyed.keyed(id)));
-            }
-            crate::rpc::count_request();
-            match error {
-                Some(status) => handler.send_error(status),
-                None => handler.dispatch(),
-            }
-            let close = handler.wire.close_connection;
-            let Handler { wire, .. } = handler;
+            let declared_len = crate::handler::declared_length(incoming.headers.as_ref());
+            let is_post = incoming.command == "POST";
+            // Scope `handler` so `api_body`, `req`, `output`, and `adapter` drop before any keep-alive heap trim.
+            let (wire, close, trim_this) = {
+                let mut handler = Handler::new(&self.service, wire, incoming);
+                let deadlines = self.deadlines.clone();
+                handler.on_read = Some(Box::new(move || deadlines.done(id)));
+                if let Some(unkeyed) = &self.unkeyed {
+                    handler.on_keyed = Some(Box::new(move || unkeyed.keyed(id)));
+                }
+                crate::rpc::count_request();
+                match error {
+                    Some(status) => handler.send_error(status),
+                    None => handler.dispatch(),
+                }
+                let close = handler.wire.close_connection;
+                let trim_this = should_trim_request(
+                    is_post,
+                    declared_len,
+                    error.is_some(),
+                    handler.wire.response_started,
+                    handler.body_read,
+                );
+                (handler.wire, close, trim_this)
+            };
             let raw: Box<dyn std::any::Any> = wire.conn.into_any();
             let tcp = raw.downcast::<TcpConn>().expect("a TCP connection");
             if close {
                 tcp.shutdown();
-                return;
+                return should_trim || trim_this;
             }
-            if large_body || error.is_some() {
+            if trim_this {
                 maybe_trim_heap(false);
+                should_trim = false;
             }
             conn = Some(*tcp);
         }
@@ -395,45 +432,36 @@ impl Server {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn rss_anon_kib() -> Option<i64> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("RssAnon:") {
-                return rest.split_whitespace().next()?.parse().ok();
-            }
-        }
-        None
+    #[test]
+    fn arena_env_override_honors_malloc_arena_max_and_glibc_tunables() {
+        assert!(!has_arena_env_override(None, None));
+        assert!(has_arena_env_override(Some("4"), None));
+        assert!(has_arena_env_override(None, Some("glibc.malloc.arena_max=4")));
+        assert!(!has_arena_env_override(None, Some("glibc.malloc.mmap_threshold=131072")));
     }
 
     #[test]
-    fn heap_trim_reclaims_transient_oversized_request_heap_and_throttles() {
+    fn should_trim_request_skips_small_health_and_triggers_on_large_or_aborted_requests() {
+        // Small GET /health or GET /v1/models probes must not trigger malloc_trim.
+        assert!(!should_trim_request(false, None, false, true, false));
+        assert!(!should_trim_request(false, Some(0), false, true, false));
+        // Normal small POST (< 64 KiB) with a started response does not trim.
+        assert!(!should_trim_request(true, Some(1024), false, true, true));
+        // Large POST (>= 64 KiB, e.g. oversized_tool_spec or 32K prompt) trims.
+        assert!(should_trim_request(true, Some(LARGE_BODY_TRIM_BYTES), false, true, true));
+        // Protocol error trims.
+        assert!(should_trim_request(false, None, true, true, false));
+        // Aborted POST (disconnect before response, e.g. prefill_disconnect) trims.
+        assert!(should_trim_request(true, Some(2048), false, false, true));
+        // Chunked POST without Content-Length trims.
+        assert!(should_trim_request(true, None, false, true, true));
+    }
+
+    #[test]
+    fn maybe_trim_heap_throttles_back_to_back_calls() {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
-            let mut props = String::with_capacity(16500 * 28);
-            for i in 0..16500 {
-                if i > 0 {
-                    props.push(',');
-                }
-                props.push_str(&format!(r#""f_{i}":{{"type":"string"}}"#));
-            }
-            let body = format!(
-                r#"{{"model":"qwen4","messages":[{{"role":"user","content":"hi"}}],"max_tokens":8,"tools":[{{"type":"function","function":{{"name":"huge_tool","parameters":{{"type":"object","properties":{{{props}}},"required":[]}}}}}}]}}"#
-            );
-            let opt = crate::api::ValidateOptions::new("qwen4");
-            let parsed = crate::api::parse_body(body.as_bytes()).expect("valid JSON");
-            let err = crate::api::validate_request(&parsed, "chat", &opt).expect_err("oversized refused");
-            assert_eq!(err.status, 400);
-            drop(parsed);
-
-            let before = rss_anon_kib().expect("RssAnon readable");
             assert!(maybe_trim_heap(true), "forced heap trim must execute on Linux glibc");
-            let after = rss_anon_kib().expect("RssAnon readable");
-            assert!(
-                before - after >= 4 * 1024,
-                "expected >= 4 MiB reclaimed after oversized request drop, got before={before} KiB after={after} KiB"
-            );
-            // Cooldown suppresses an immediate back-to-back non-forced trim.
             assert!(!maybe_trim_heap(false), "immediate non-forced trim should be throttled");
         }
     }

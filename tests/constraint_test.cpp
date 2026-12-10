@@ -4,6 +4,7 @@
 #include "../engine/runtime/constraint_vocab.h"
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -11,6 +12,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -812,7 +814,7 @@ void HelperAndParentHeapReclaimed() {
   auto c_big = MakeConstraint(*vocab, {"json_schema", BigToolsSchema(23), false});
   assert(c_big->Allows(int('{')) && !c_big->Allows(kVocab - 1));
   const long parent_after = ReadRssAnonKiB(getpid());
-  const long helper_after = ReadRssAnonKiB(helper_pid);
+  long helper_after = ReadRssAnonKiB(helper_pid);
 
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   bool has_asan = false;
@@ -822,6 +824,12 @@ void HelperAndParentHeapReclaimed() {
 #endif
 #endif
   if (!has_asan && parent_before > 0 && helper_before > 0 && parent_after > 0 && helper_after > 0) {
+    // The helper trims right after WriteAll returns; wait briefly so heavy CPU load cannot race /proc.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (double(helper_after - helper_before) / 1024.0 >= 4.0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      helper_after = ReadRssAnonKiB(helper_pid);
+    }
     const double parent_delta_mib = double(parent_after - parent_before) / 1024.0;
     const double helper_delta_mib = double(helper_after - helper_before) / 1024.0;
     if (helper_delta_mib >= 4.0 || parent_delta_mib >= 25.0) {
