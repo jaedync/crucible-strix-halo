@@ -15,7 +15,7 @@ GenOptions Options(std::initializer_list<const char*> args) {
 int main() {
   std::vector<int> blocks;
   const auto defaults = Options({});
-  assert(defaults.spec == 7 && defaults.draft_q == 0.3f && defaults.mtp_prefix == 256);
+  assert(defaults.spec == 7 && defaults.draft_q == 0.3f && defaults.mtp_prefix == 4096);
   assert(defaults.draft_head == "64k" && defaults.lookup == 0 && defaults.head_auto == 0);
   // Programmatic users keep serial full-head defaults.
   const GenOptions plain;

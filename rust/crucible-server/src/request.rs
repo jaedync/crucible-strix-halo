@@ -2,7 +2,7 @@
 use crate::dict;
 use crucible_chat::{Dict, Value};
 
-pub const MTP_WINDOW: i64 = 256;
+pub const MTP_WINDOW: i64 = 4096;
 
 /// Output-phase sampling options applied after the </think> token boundary (issue #17).
 #[derive(Clone, Debug, PartialEq)]

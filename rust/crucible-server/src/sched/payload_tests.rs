@@ -255,7 +255,7 @@ fn ablation_payload(ablate: bool) -> Value {
     v(scratch.read("requests.jsonl").lines().last().expect("a logged request"))
 }
 
-const GOLDEN: &str = r#"{"ids": [1], "max_tokens": 4, "spec": 0, "stop_ids": [248046, 248044], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 1, "cache_control": "auto", "cache_prefix_tokens": 0, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 256}"#;
+const GOLDEN: &str = r#"{"ids": [1], "max_tokens": 4, "spec": 0, "stop_ids": [248046, 248044], "temperature": 0.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0, "seed": 1, "cache_control": "auto", "cache_prefix_tokens": 0, "draft_q": 0.3, "draft_head": "64k", "mtp_prefix": 4096}"#;
 
 #[test]
 fn test_the_stock_payload_is_the_golden_key() {

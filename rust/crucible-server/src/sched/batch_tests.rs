@@ -1045,7 +1045,7 @@ fn test_batched_backend_keeps_the_depth() {
 
 #[test]
 fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
-    for (window, sent) in [(256, None), (0, Some("0")), (4096, Some("4096"))] {
+    for (window, sent) in [(4096, None), (0, Some("0")), (256, Some("256"))] {
         let p = plan(&BatchOptions { streams: 2, mtp_window: window, ..BatchOptions::default() }).expect("plan");
         let at = p.engine_options.iter().position(|o| o == "--mtp-window");
         assert_eq!(at.map(|i| p.engine_options[i + 1].as_str()), sent, "{window}");
@@ -1059,5 +1059,3 @@ fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
     }
 }
 
-#[allow(dead_code)] // a type check of the test seam
-fn _uses(_: LiveRequest, _: SubmitOptions) {}

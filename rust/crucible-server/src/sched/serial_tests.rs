@@ -127,7 +127,7 @@ fn test_sampling_options_reach_the_engine() {
 fn test_decode_defaults_and_off_switches_reach_engine() {
     let b = serial(32, &[]);
     let cases = [
-        (r#""#, [("spec", "7"), ("draft_q", "0.3"), ("draft_head", "\"64k\""), ("mtp_prefix", "256")], None),
+        (r#""#, [("spec", "7"), ("draft_q", "0.3"), ("draft_head", "\"64k\""), ("mtp_prefix", "4096")], None),
         (
             r#", "spec": 0, "draft_q": 0, "draft_head": "full", "mtp_prefix": 0, "draft_adapt": 0"#,
             [("spec", "0"), ("draft_q", "0"), ("draft_head", "\"full\""), ("mtp_prefix", "0")],

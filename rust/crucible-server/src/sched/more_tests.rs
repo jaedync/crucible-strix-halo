@@ -500,7 +500,7 @@ fn test_batch_flag() {
 const GOLDEN: &str = concat!(
     r#"{"ids":[1,2,3],"max_tokens":8,"spec":7,"stop_ids":[248046,248044],"temperature":0.0,"top_k":0,"top_p":1.0,"#,
     r#""min_p":0.0,"seed":5,"cache_control":"auto","cache_prefix_tokens":0,"draft_q":0.3,"draft_head":"64k","#,
-    r#""mtp_prefix":256,"lookup":7,"lookup_min":8,"cache_tail":"guard"}"#
+    r#""mtp_prefix":4096,"lookup":7,"lookup_min":8,"cache_tail":"guard"}"#
 );
 
 const SEARCH_TOOL: &str = r#"{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}"#;

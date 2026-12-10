@@ -848,7 +848,7 @@ fn actions() -> Vec<Action> {
             default: Arg::Int(256),
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 256; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
+            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 4096; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
             required: false,
         },
         Action {

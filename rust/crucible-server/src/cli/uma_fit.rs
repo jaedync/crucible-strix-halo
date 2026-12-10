@@ -23,8 +23,8 @@ pub const FULL_MIN_KB: u64 = 120 * KIB_PER_GIB;
 pub const MID_MIN_KB: u64 = 88 * KIB_PER_GIB;
 /// Default Qwen4 host PLE headroom when `ngram_embedding.safetensors` is present and size cannot be read.
 const QWEN4_PLE_FALLBACK_BYTES: u64 = 10_737_418_240; // ~10.0 GiB
-/// Default MTP window rows charged per slot (matches `crate::request::MTP_WINDOW` + alignment).
-const DEFAULT_MTP_SLOT_ROWS: u64 = 33_280;
+/// Default MTP window rows charged per slot (matches `MtpSlotRows(262144, crate::request::MTP_WINDOW)`).
+const DEFAULT_MTP_SLOT_ROWS: u64 = 37_120;
 /// Runtime scratch and demand-paged working-set cushion required when auto-fitting above 4 concurrent streams.
 const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 const CACHE_96G_MIB: i64 = 4096;

@@ -8,7 +8,7 @@ namespace crucible {
 inline constexpr int kDefaultSpecDepth = 7;
 inline constexpr float kDefaultDraftQ = 0.3f;
 inline constexpr const char* kDefaultDraftHead = "64k";
-inline constexpr int kDefaultMtpPrefix = 256;
+inline constexpr int kDefaultMtpPrefix = 4096;
 // Prompt lookup (batched serve): copy up to `lookup` history tokens after the longest suffix match of at least
 // `lookup_min` tokens. Verification commits only target tokens, so the output does not depend on it.
 inline constexpr int kDefaultLookup = 0;
