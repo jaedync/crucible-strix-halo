@@ -16,7 +16,6 @@ Exit codes: 0 PASS, 1 FAIL, 2 ERROR.
 import argparse
 from collections import deque
 import contextlib
-import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -27,6 +26,7 @@ import os
 from pathlib import Path
 import random
 import re
+import select
 import shlex
 import signal
 import socket
@@ -38,9 +38,10 @@ import time
 from swarm_soak_lib import (
     CHARS_PER_TOKEN, FAULT_CLASSES, chaos_schedule, child_pids, evaluate_soak,
     fetch_json, gpu_memory_mib, host_header, http_target, in_blocked_day_window, live_descendants,
-    make_png_data_url, memavailable_mib, memtotal_mib, oversized_tool_spec, percentile,
-    pid_starttime, post_chat_stream, rss_slope_mib_per_hour, signal_pid_map, strict_json_schema,
-    synthetic_lines, tool_specs, tree_rss_breakdown_mib, tree_rss_mib, validate_target_port,
+    live_marked_processes, live_pgrp_members, make_png_data_url, memavailable_mib, memtotal_mib,
+    oversized_tool_spec, percentile, pid_starttime, post_chat_stream, rss_slope_mib_per_hour,
+    signal_pid_map, strict_json_schema, synthetic_lines, tool_specs, tree_rss_breakdown_mib,
+    tree_rss_mib, validate_target_port,
 )
 
 PORT = 8794
@@ -49,43 +50,20 @@ DEFAULT_CONVERSATION_CACHE_MIB_128G = 24576
 DEFAULT_CONVERSATION_CACHE_MIB_SMALL = 4096
 PREEMPT_GRACE_S = 2.0
 PREEMPT_JOIN_BUDGET_S = 0.25
-PR_SET_PDEATHSIG = 1
-
-
-def _load_libc_prctl():
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        fn = libc.prctl
-        fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-        fn.restype = ctypes.c_int
-        return fn
-    except OSError:
-        return None
-
-
-_LIBC_PRCTL = _load_libc_prctl()
-
-
-def _make_child_preexec(parent_pid: int):
-    """Place child in its own PGID inside the caller's session and bind PR_SET_PDEATHSIG(SIGTERM) on Linux."""
-    prctl_fn = _LIBC_PRCTL
-
-    def _preexec():
-        # Own PGID lets manager.stop() killpg the server + helpers without leaving gpu-run's session.
-        os.setpgrp()
-        with contextlib.suppress(OSError, ValueError):
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
-        if prctl_fn is not None:
-            rc = prctl_fn(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-            if rc != 0:
-                os._exit(127)
-            # Close the fork-to-prctl race window without running inherited Python signal handlers.
-            if os.getppid() != parent_pid:
-                os._exit(128 + int(signal.SIGTERM))
-
-    return _preexec
+# Runs in a clean single-threaded process after execve() (avoiding multithreaded preexec_fn hazards),
+# binds PR_SET_PDEATHSIG(SIGKILL) so even a SIGTERM-ignoring server dies on driver SIGKILL, and
+# execs the server in-place keeping the exact same PID, PGID, and caller session ID.
+_PDEATHSIG_TRAMPOLINE = (
+    "import ctypes, os, signal, sys; "
+    "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT}); "
+    "libc = ctypes.CDLL('libc.so.6', use_errno=True); "
+    "libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]; "
+    "libc.prctl.restype = ctypes.c_int; "
+    "rc = libc.prctl(1, signal.SIGKILL, 0, 0, 0); "
+    "rc == 0 or os._exit(127); "
+    "os.getppid() == int(sys.argv[1]) or os._exit(128 + int(signal.SIGKILL)); "
+    "os.execvp(sys.argv[2], sys.argv[2:])"
+)
 SWARM_SERVER_ARGS = (
     "--streams 3 --ctx 131072 --short-streams 2 --short-ctx 16384 --prefill 4096 "
     "--state-dir /tmp/soak-state --state-disk-gib 8 "
@@ -96,7 +74,101 @@ LEASE_LEAK_RE = re.compile(r"(_kept|lease mismatch|slot multiset|fatal engine)",
 
 def _crucible_bin(tree: Path) -> str:
     binary = Path(tree) / "build" / "crucible"
-    return str(binary) if binary.is_file() else "crucible"
+    return str(binary.resolve()) if binary.is_file() else "crucible"
+
+
+class _PreemptedStartError(RuntimeError):
+    """Raised when managed server startup is interrupted by SIGTERM/SIGINT."""
+
+
+class _SignalRelay:
+    """Async-signal-safe SIGTERM/SIGINT relay via non-blocking os.pipe() (avoids Event.set() lock deadlock)."""
+
+    def __init__(self, stop_ev: threading.Event, preempt_ev: threading.Event, on_signal=None):
+        self._stop_ev = stop_ev
+        self._preempt_ev = preempt_ev
+        self._on_signal_cb = on_signal
+        self._done_ev = threading.Event()
+        self.signal_num: int | None = None
+        self.stopped_by_signal = False
+        self._r_fd, self._w_fd = os.pipe()
+        os.set_blocking(self._r_fd, False)
+        os.set_blocking(self._w_fd, False)
+        self._old_sigterm = None
+        self._old_sigint = None
+        self._installed = False
+        self._closed = False
+        self._thread = None
+
+    @property
+    def done_ev(self) -> threading.Event:
+        return self._done_ev
+
+    def start(self):
+        r_fd, w_fd = self._r_fd, self._w_fd
+
+        def _relay_loop():
+            while not self._done_ev.is_set():
+                try:
+                    ready, _, _ = select.select([r_fd], [], [], 0.2)
+                except (OSError, ValueError):
+                    return
+                if not ready:
+                    continue
+                try:
+                    data = os.read(r_fd, 64)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                sig_byte = next((b for b in data if b != 0), None)
+                if sig_byte is not None:
+                    if self.signal_num is None:
+                        self.signal_num = int(sig_byte)
+                    self.stopped_by_signal = True
+                    # Set events from this normal thread (never from signal handler context).
+                    self._preempt_ev.set()
+                    self._stop_ev.set()
+                    if self._on_signal_cb is not None:
+                        self._on_signal_cb(self.signal_num)
+                    return
+                if 0 in data:
+                    return
+
+        self._thread = threading.Thread(target=_relay_loop, name="soak-signal-relay", daemon=True)
+        self._thread.start()
+        if threading.current_thread() is threading.main_thread():
+            def _handler(signum, _frame):
+                if self.signal_num is None:
+                    self.signal_num = int(signum)
+                try:
+                    os.write(w_fd, bytes([int(signum) & 0xFF]))
+                except OSError:
+                    pass
+
+            self._old_sigterm = signal.signal(signal.SIGTERM, _handler)
+            self._old_sigint = signal.signal(signal.SIGINT, _handler)
+            self._installed = True
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        # Restore signal handlers first so _handler can no longer write to _w_fd.
+        if self._installed and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, self._old_sigterm)
+            signal.signal(signal.SIGINT, self._old_sigint)
+            self._installed = False
+        self._done_ev.set()
+        with contextlib.suppress(OSError):
+            os.write(self._w_fd, b"\x00")
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        for fd in (self._r_fd, self._w_fd):
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -234,8 +306,10 @@ class _ServerManager:
         self._active_pid = None
         self._active_pgid = None
         self._active_starttime = None
+        self._active_mark = None
         self._preempt_at = None
         self._forced_kill_pids = set()
+        self._forced_kill_pgids = set()
         self._spawn_stop_ev = None
         self._spawn_thread = None
         self.shutdown_failures = 0
@@ -245,7 +319,13 @@ class _ServerManager:
     def pid(self):
         with self._proc_lock:
             proc = self.process
-        return proc.pid if proc is not None and proc.poll() is None else None
+            if proc is None:
+                return None
+            if proc.poll() is not None:
+                self._active_pid = None
+                self._active_starttime = None
+                return None
+            return proc.pid
 
     def _effective_preempt_grace_s(self) -> float:
         raw = self.cfg.preempt_grace_s
@@ -260,29 +340,44 @@ class _ServerManager:
             self._preempt_at = anchor
         return anchor + self._effective_preempt_grace_s()
 
-    def trigger_preempt(self):
-        """Async-signal-safe fast preemption kick: set preempt_ev and SIGTERM the server process group."""
-        if self._preempt_at is None:
-            self._preempt_at = time.monotonic()
-        self.preempt_ev.set()
-        pgid = self._active_pgid
+    def _collect_targets(self, pid, pgid, start_t, mark) -> dict[int, str]:
+        """Collect all live non-zombie processes belonging to this managed server (leader, PGID, or env mark)."""
+        targets = {}
+        if pid is not None and start_t is not None and pid_starttime(pid) == start_t:
+            targets.update(live_descendants(pid))
         if pgid is not None:
-            with contextlib.suppress(OSError):
-                os.killpg(pgid, signal.SIGTERM)
+            targets.update(live_pgrp_members(pgid))
+        if mark:
+            targets.update(live_marked_processes(mark))
+        return targets
 
-    def _spawn_in_dedicated_thread(self, cmd, cwd, log_handle):
+    def _signal_targets(self, pgid, targets: dict[int, str], sig: int):
+        # Only signal the process group when live_pgrp_members confirms same-UID/same-SID membership.
+        if pgid is not None and live_pgrp_members(pgid):
+            with contextlib.suppress(OSError):
+                os.killpg(pgid, sig)
+        if targets:
+            signal_pid_map(targets, sig)
+
+    def _spawn_in_dedicated_thread(self, cmd, cwd, log_handle, env):
         # Linux PR_SET_PDEATHSIG fires when the spawning thread exits. Keep a dedicated thread alive for
         # the exact lifetime of the child so planned_restart on chaos_thread cannot kill Server #2 early.
         self._close_spawner()
         stop_spawner = threading.Event()
         ready = threading.Event()
         box = {"proc": None, "err": None}
+        if sys.platform.startswith("linux"):
+            launch_cmd = [self.cfg.python, "-I", "-c", _PDEATHSIG_TRAMPOLINE, str(os.getpid()), *cmd]
+        else:
+            launch_cmd = cmd
 
         def _spawner():
             try:
+                # process_group=0 calls C-level setpgid(0, 0) without multithreaded preexec_fn bytecode,
+                # keeping the child in the caller's session (for gpu-run) with its own PGID (for killpg).
                 box["proc"] = subprocess.Popen(
-                    cmd, cwd=cwd, stdout=log_handle, stderr=subprocess.STDOUT,
-                    preexec_fn=_make_child_preexec(os.getpid()),
+                    launch_cmd, cwd=cwd, stdout=log_handle, stderr=subprocess.STDOUT,
+                    env=env, process_group=0,
                 )
             except BaseException as exc:
                 box["err"] = exc
@@ -311,54 +406,61 @@ class _ServerManager:
             thr.join(timeout=1.0)
 
     def preempt_terminate(self, done_ev: threading.Event | None = None):
-        """Lock-free watchdog escalation: SIGTERM immediately, escalate to SIGKILL within <= 2.5s."""
+        """Lock-free signal-relay teardown: SIGTERM PGID + descendants immediately, escalate to SIGKILL <= 2.5s."""
         if self._preempt_at is None:
             self._preempt_at = time.monotonic()
         deadline = self.preempt_deadline()
-        # Brief wait if SIGTERM landed mid-Popen before _active_pid was published.
         snap = None
         wait_pub_until = min(deadline, time.monotonic() + 0.3)
         while time.monotonic() <= wait_pub_until:
             if done_ev is not None and done_ev.is_set():
                 return
             with self._proc_lock:
-                if self._active_pid is not None:
-                    snap = (self._active_pid, self._active_pgid, self._active_starttime)
+                if self._active_pgid is not None or self._active_pid is not None:
+                    snap = (self._active_pid, self._active_pgid, self._active_starttime, self._active_mark)
                     break
             time.sleep(0.02)
         if snap is None:
             return
-        pid, pgid, start_t = snap
-        descendants = live_descendants(pid)
-        if pgid is not None and (start_t is None or pid_starttime(pid) == start_t):
-            with contextlib.suppress(OSError):
-                os.killpg(pgid, signal.SIGTERM)
-        signal_pid_map(descendants, signal.SIGTERM)
+        pid, pgid, start_t, mark = snap
+        seen = self._collect_targets(pid, pgid, start_t, mark)
+        self._signal_targets(pgid, seen, signal.SIGTERM)
         while time.monotonic() < deadline:
-            still_root = (pid_starttime(pid) == start_t) if start_t is not None else (pid_starttime(pid) is not None)
-            still_desc = any(pid_starttime(p) == s for p, s in descendants.items() if p != pid)
-            if not still_root and not still_desc:
+            remaining = self._collect_targets(pid, pgid, start_t, mark)
+            for p, s in seen.items():
+                if p not in remaining and pid_starttime(p) == s:
+                    remaining[p] = s
+            if not remaining:
                 return
+            seen.update(remaining)
             time.sleep(0.05)
+        remaining = self._collect_targets(pid, pgid, start_t, mark)
+        for p, s in seen.items():
+            if p not in remaining and pid_starttime(p) == s:
+                remaining[p] = s
+        if not remaining:
+            return
         with self._proc_lock:
-            self._forced_kill_pids.add(pid)
-        descendants.update(live_descendants(pid))
-        if pgid is not None and (start_t is None or pid_starttime(pid) == start_t):
-            with contextlib.suppress(OSError):
-                os.killpg(pgid, signal.SIGKILL)
-        signal_pid_map(descendants, signal.SIGKILL)
+            if pid is not None:
+                self._forced_kill_pids.add(pid)
+            if pgid is not None:
+                self._forced_kill_pgids.add(pgid)
+        self._signal_targets(pgid, remaining, signal.SIGKILL)
 
     def start(self, stop_ev=None):
         if self.preempt_ev.is_set() or (stop_ev is not None and stop_ev.is_set()):
             self.stopped_for_shutdown = True
-            raise RuntimeError("managed server start interrupted by shutdown signal")
+            raise _PreemptedStartError("managed server start interrupted by shutdown signal")
         self.stopped_for_shutdown = False
         cmd = ([_crucible_bin(self.cfg.tree), "serve", str(self.cfg.checkpoint), "--host", "127.0.0.1",
                 "--port", str(self.cfg.port), "--engine", str(self.cfg.engine)] +
                _apply_conversation_cache_mib(self.cfg.server_args, self.cfg.conversation_cache_mib))
+        mark = f"SOAK_SERVER_MARK_{os.getpid()}_{os.urandom(6).hex()}"
+        child_env = dict(os.environ)
+        child_env[mark] = "1"
         self.log_handle = open(self.log_path, "a", encoding="utf-8")
         try:
-            proc = self._spawn_in_dedicated_thread(cmd, self.cfg.tree, self.log_handle)
+            proc = self._spawn_in_dedicated_thread(cmd, self.cfg.tree, self.log_handle, child_env)
         except Exception:
             self.log_handle.close()
             self.log_handle = None
@@ -368,20 +470,24 @@ class _ServerManager:
             self._active_pid = proc.pid
             self._active_pgid = proc.pid
             self._active_starttime = pid_starttime(proc.pid)
+            self._active_mark = mark
         if self.preempt_ev.is_set() or (stop_ev is not None and stop_ev.is_set()):
             self.stopped_for_shutdown = True
             self.stop(grace_s=self._effective_preempt_grace_s())
-            raise RuntimeError("managed server start interrupted by shutdown signal")
+            raise _PreemptedStartError("managed server start interrupted by shutdown signal")
         deadline = time.monotonic() + self.cfg.ready_timeout_s
         url = f"http://127.0.0.1:{self.cfg.port}"
         while time.monotonic() < deadline:
             if self.preempt_ev.is_set() or (stop_ev is not None and stop_ev.is_set()):
                 self.stopped_for_shutdown = True
                 self.stop(grace_s=self._effective_preempt_grace_s())
-                raise RuntimeError("managed server start interrupted by shutdown signal")
+                raise _PreemptedStartError("managed server start interrupted by shutdown signal")
             if proc.poll() is not None:
+                rc = proc.returncode
                 self.stop(grace_s=self._effective_preempt_grace_s())
-                raise RuntimeError(f"managed server exited with {proc.returncode}")
+                if self.preempt_ev.is_set() or (stop_ev is not None and stop_ev.is_set()):
+                    raise _PreemptedStartError("managed server start interrupted by shutdown signal")
+                raise RuntimeError(f"managed server exited with {rc}")
             try:
                 status, data = fetch_json(url, "/v1/models", timeout=1.0)
                 if status == 200 and data.get("data"):
@@ -396,61 +502,71 @@ class _ServerManager:
         with self.lock:
             with self._proc_lock:
                 proc = self.process
-                pid = self._active_pid
+                pid = self._active_pid if self._active_pid is not None else (proc.pid if proc is not None else None)
                 pgid = self._active_pgid
                 start_t = self._active_starttime
+                mark = self._active_mark
             if proc is None:
                 self._close_spawner()
                 return True
             ok = True
-            descendants = live_descendants(proc.pid)
-            if proc.poll() is None:
-                try:
-                    os.killpg(pgid if pgid is not None else proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
+            seen = self._collect_targets(pid, pgid, start_t, mark)
+            if proc.poll() is None or seen:
+                self._signal_targets(pgid, seen, signal.SIGTERM)
+                if proc.poll() is None:
                     with contextlib.suppress(ProcessLookupError):
                         proc.send_signal(signal.SIGTERM)
-                signal_pid_map({p: s for p, s in descendants.items() if p != proc.pid}, signal.SIGTERM)
                 deadline = time.monotonic() + grace_s
-                while proc.poll() is None:
+                while True:
                     if self.preempt_ev.is_set():
                         deadline = min(deadline, self.preempt_deadline())
+                    exited = proc.poll() is not None
+                    if exited:
+                        with self._proc_lock:
+                            self._active_pid = None
+                            self._active_starttime = None
+                    remaining = self._collect_targets(None if exited else pid, pgid, start_t, mark)
+                    for p, s in seen.items():
+                        if p not in remaining and pid_starttime(p) == s:
+                            remaining[p] = s
+                    if exited and not remaining:
+                        break
+                    seen.update(remaining)
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     time.sleep(min(0.05, rem))
-                if proc.poll() is None:
+                exited = proc.poll() is not None
+                remaining = self._collect_targets(None if exited else pid, pgid, start_t, mark)
+                for p, s in seen.items():
+                    if p not in remaining and pid_starttime(p) == s:
+                        remaining[p] = s
+                if not exited or remaining:
                     ok = False
-                    descendants.update(live_descendants(proc.pid))
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(pgid if pgid is not None else proc.pid, signal.SIGKILL)
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    signal_pid_map(descendants, signal.SIGKILL)
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=5.0)
+                    self._signal_targets(pgid, remaining, signal.SIGKILL)
+                    if not exited:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=5.0)
+                    kill_wait = time.monotonic() + 0.5
+                    while time.monotonic() < kill_wait:
+                        still = self._collect_targets(None, pgid, None, mark)
+                        if not still:
+                            break
+                        self._signal_targets(pgid, still, signal.SIGKILL)
+                        time.sleep(0.03)
             with self._proc_lock:
+                forced = (pid in self._forced_kill_pids) or (pgid in self._forced_kill_pgids)
+                self._forced_kill_pids.discard(pid)
+                self._forced_kill_pgids.discard(pgid)
+                self.process = None
                 self._active_pid = None
                 self._active_pgid = None
                 self._active_starttime = None
-                forced = pid in self._forced_kill_pids
-                self._forced_kill_pids.discard(pid)
+                self._active_mark = None
             if forced or proc.returncode not in (0, -signal.SIGTERM):
                 ok = False
-            # Allow a brief exit window for helper children that received SIGTERM alongside the server.
-            leftover_deadline = time.monotonic() + 0.25
-            if self.preempt_ev.is_set():
-                leftover_deadline = min(leftover_deadline, self.preempt_deadline())
-            while True:
-                leftover = {p: s for p, s in descendants.items() if p != proc.pid and pid_starttime(p) == s}
-                if not leftover or time.monotonic() >= leftover_deadline:
-                    break
-                time.sleep(0.03)
-            if leftover:
-                ok = False
-                signal_pid_map(leftover, signal.SIGKILL)
-            with self._proc_lock:
-                self.process = None
             if self.log_handle is not None:
                 self.log_handle.close()
                 self.log_handle = None
@@ -907,8 +1023,8 @@ def run_canary(cfg: SwarmConfig, model: str, stats: _SwarmStats, manager: _Serve
 
     def restart_overlapped():
         end_r_epoch, end_restarting = stats.restart_state()
-        return (manager is not None and (manager.restarting.is_set() or start_restarting > 0 or
-                                         end_restarting > 0 or end_r_epoch != start_r_epoch))
+        return (manager is not None and (manager.restarting.is_set() or manager.preempt_ev.is_set() or
+                                         start_restarting > 0 or end_restarting > 0 or end_r_epoch != start_r_epoch))
 
     try:
         res = post_chat_stream(cfg.url, body, timeout=cfg.request_timeout_s)
@@ -1118,7 +1234,7 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
         end_epoch, end_evicting = stats.cache_state()
         evicted = start_evicting > 0 or end_evicting > 0 or end_epoch != seen_epoch
         seen_epoch = end_epoch
-        if (res["status"] != 200 or res["error"]) and restart_overlapped():
+        if (res["status"] != 200 or res["error"]) and (restart_overlapped() or (manager is not None and manager.preempt_ev.is_set())):
             prev_prompt_tokens = 0
             time.sleep(0.05)
             continue
@@ -1213,7 +1329,7 @@ def _telemetry_record(elapsed_s, cfg: SwarmConfig, stats: _SwarmStats, manager: 
 
 
 def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_path,
-                  stopped_by_day_window=False, stopped_by_signal=False):
+                  stopped_by_day_window=False, stopped_by_signal=False, signal_num=None):
     elapsed_s = round(time.monotonic() - started, 2)
     mem_vals = [s["mem_available_mib"] for s in samples if s.get("mem_available_mib") is not None]
     replay_total = stats.replay_hits + stats.replay_misses
@@ -1259,10 +1375,12 @@ def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_p
     )
     verdict = evaluate_soak(summary, mem_floor_mib=cfg.mem_floor_mib, max_rss_slope=cfg.max_rss_slope,
                             min_replay_hit_rate=cfg.min_replay_hit_rate)
-    return dict(verdict=verdict["verdict"], failures=verdict["failures"], summary=summary,
+    final_verdict = "PREEMPTED" if stopped_by_signal else verdict["verdict"]
+    return dict(verdict=final_verdict, failures=verdict["failures"], summary=summary,
                 chaos_log=stats.chaos_log, model=model, url=url,
                 telemetry_path=str(telemetry_path), seed=cfg.seed,
-                stopped_by_day_window=stopped_by_day_window, stopped_by_signal=stopped_by_signal)
+                stopped_by_day_window=stopped_by_day_window,
+                stopped_by_signal=stopped_by_signal, signal_num=signal_num)
 
 
 def run_swarm(cfg: SwarmConfig):
@@ -1275,176 +1393,159 @@ def run_swarm(cfg: SwarmConfig):
     server_log_path = cfg.output.with_suffix(".server.log")
     stop_ev = threading.Event()
     preempt_ev = threading.Event()
-    watchdog_done = threading.Event()
     manager = _ServerManager(cfg, server_log_path, preempt_ev=preempt_ev) if cfg.tree is not None else None
     if manager is not None:
         server_log_path.parent.mkdir(parents=True, exist_ok=True)
         server_log_path.write_text("", encoding="utf-8")  # truncate stale logs from prior runs (review S-L1)
     stats, samples, started = _SwarmStats(), [], time.monotonic()
     stopped_by_day_window = False
-    stopped_by_signal = False
-    old_sigterm = old_sigint = None
-    preempt_watchdog = None
-    is_main = threading.current_thread() is threading.main_thread()
-    if manager is not None:
-        def _preempt_watchdog():
-            while not watchdog_done.is_set():
-                if preempt_ev.wait(0.05):
-                    if not watchdog_done.is_set():
-                        manager.preempt_terminate(done_ev=watchdog_done)
-                    return
-
-        preempt_watchdog = threading.Thread(target=_preempt_watchdog, name="soak-preempt-watchdog", daemon=True)
-        preempt_watchdog.start()
-    if is_main:
-        def _on_signal(_signum, _frame):
-            nonlocal stopped_by_signal
-            stopped_by_signal = True
-            stop_ev.set()
-            preempt_ev.set()
-            if manager is not None:
-                manager.trigger_preempt()
-        old_sigterm = signal.signal(signal.SIGTERM, _on_signal)
-        old_sigint = signal.signal(signal.SIGINT, _on_signal)
+    relay = _SignalRelay(
+        stop_ev, preempt_ev,
+        on_signal=(lambda _sig: manager.preempt_terminate(done_ev=relay.done_ev)) if manager is not None else None,
+    )
+    relay.start()
     url, model = cfg.url, cfg.model
     try:
-        if manager is not None:
-            model = manager.start(stop_ev=stop_ev)
-            url = f"http://127.0.0.1:{cfg.port}"
-            cfg = SwarmConfig(**(cfg.__dict__ | dict(url=url, model=model)))
-        elif not model:
-            model = fetch_json(url, "/v1/models", timeout=10.0)[1]["data"][0]["id"]
-        run_canary(cfg, model, stats)
-        specs = [("long", cfg.long_workers), ("short", cfg.short_workers), ("vision", cfg.vision_workers)]
-        workers = [threading.Thread(target=_worker_loop, args=(f"{k}-{i}", k, cfg, model, stop_ev, stats, manager),
-                                    daemon=True) for k, n in specs for i in range(n)]
-        fault_plan = chaos_schedule(cfg.seed, max(12, int(cfg.duration_s / max(0.1, cfg.chaos_interval_s)) + 6))
-        restarts = sorted(cfg.restart_at_s)
+        try:
+            if manager is not None:
+                model = manager.start(stop_ev=stop_ev)
+                url = f"http://127.0.0.1:{cfg.port}"
+                cfg = SwarmConfig(**(cfg.__dict__ | dict(url=url, model=model)))
+            elif not model:
+                model = fetch_json(url, "/v1/models", timeout=10.0)[1]["data"][0]["id"]
+        except _PreemptedStartError:
+            pass
+        if not (relay.stopped_by_signal or relay.signal_num is not None):
+            run_canary(cfg, model, stats, manager=manager)
+        if not (relay.stopped_by_signal or relay.signal_num is not None):
+            specs = [("long", cfg.long_workers), ("short", cfg.short_workers), ("vision", cfg.vision_workers)]
+            workers = [threading.Thread(target=_worker_loop, args=(f"{k}-{i}", k, cfg, model, stop_ev, stats, manager),
+                                        daemon=True) for k, n in specs for i in range(n)]
+            fault_plan = chaos_schedule(cfg.seed, max(12, int(cfg.duration_s / max(0.1, cfg.chaos_interval_s)) + 6))
+            restarts = sorted(cfg.restart_at_s)
+            non_eviction_faults = tuple(f for f in FAULT_CLASSES if f not in ("cache_eviction", "planned_restart"))
 
-        non_eviction_faults = tuple(f for f in FAULT_CLASSES if f not in ("cache_eviction", "planned_restart"))
-
-        def chaos_loop():
-            rng, idx, sub_idx = random.Random(cfg.seed ^ 0x5A5A), 0, 0
-            last_eviction_at = None
-            while not stop_ev.wait(cfg.chaos_interval_s):
-                if manager is not None and restarts and time.monotonic() - started >= restarts[0]:
-                    restarts.pop(0)
+            def chaos_loop():
+                rng, idx, sub_idx = random.Random(cfg.seed ^ 0x5A5A), 0, 0
+                last_eviction_at = None
+                while not stop_ev.wait(cfg.chaos_interval_s):
+                    if manager is not None and restarts and time.monotonic() - started >= restarts[0]:
+                        restarts.pop(0)
+                        try:
+                            inject_fault("planned_restart", cfg, model, rng, stats, manager, stop_ev=stop_ev)
+                        except Exception as exc:
+                            if not stop_ev.is_set():
+                                with stats.lock:
+                                    stats.chaos_events += 1
+                                    stats.chaos_failures += 1
+                                    stats.worker_exceptions += 1
+                                    stats.chaos_log.append(dict(fault="planned_restart", ok=False, detail=str(exc)))
+                        continue
+                    fault = fault_plan[idx % len(fault_plan)]
+                    idx += 1
+                    if (fault == "cache_eviction" and cfg.eviction_cooldown_s > 0
+                            and last_eviction_at is not None
+                            and (time.monotonic() - last_eviction_at) < cfg.eviction_cooldown_s):
+                        fault = non_eviction_faults[sub_idx % len(non_eviction_faults)]
+                        sub_idx += 1
+                    if fault == "cache_eviction":
+                        last_eviction_at = time.monotonic()
                     try:
-                        inject_fault("planned_restart", cfg, model, rng, stats, manager, stop_ev=stop_ev)
-                    except Exception as exc:
-                        if not stop_ev.is_set():
+                        inject_fault(fault, cfg, model, rng, stats, manager, stop_ev=stop_ev)
+                    except OSError as exc:
+                        if stop_ev.is_set():
+                            break
+                        if manager is None or not manager.restarting.is_set():
                             with stats.lock:
                                 stats.chaos_events += 1
                                 stats.chaos_failures += 1
-                                stats.worker_exceptions += 1
-                                stats.chaos_log.append(dict(fault="planned_restart", ok=False, detail=str(exc)))
-                    continue
-                fault = fault_plan[idx % len(fault_plan)]
-                idx += 1
-                if (fault == "cache_eviction" and cfg.eviction_cooldown_s > 0
-                        and last_eviction_at is not None
-                        and (time.monotonic() - last_eviction_at) < cfg.eviction_cooldown_s):
-                    fault = non_eviction_faults[sub_idx % len(non_eviction_faults)]
-                    sub_idx += 1
-                if fault == "cache_eviction":
-                    last_eviction_at = time.monotonic()
-                try:
-                    inject_fault(fault, cfg, model, rng, stats, manager, stop_ev=stop_ev)
-                except OSError as exc:
-                    if stop_ev.is_set():
-                        break
-                    if manager is None or not manager.restarting.is_set():
+                                stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
+                    except Exception as exc:
+                        if stop_ev.is_set():
+                            break
                         with stats.lock:
                             stats.chaos_events += 1
                             stats.chaos_failures += 1
+                            stats.worker_exceptions += 1
                             stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
-                except Exception as exc:
-                    if stop_ev.is_set():
-                        break
-                    with stats.lock:
-                        stats.chaos_events += 1
-                        stats.chaos_failures += 1
-                        stats.worker_exceptions += 1
-                        stats.chaos_log.append(dict(fault=fault, ok=False, detail=str(exc)))
-                if fault == "cache_eviction":
-                    last_eviction_at = time.monotonic()
+                    if fault == "cache_eviction":
+                        last_eviction_at = time.monotonic()
 
-        chaos_thread = threading.Thread(target=chaos_loop, daemon=True)
-        for t in workers + [chaos_thread]:
-            t.start()
-        next_canary = started + cfg.canary_interval_s
-        telemetry_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(telemetry_path, "w", encoding="utf-8") as tlog:
-            while not stop_ev.is_set() and time.monotonic() - started < cfg.duration_s:
-                now = time.monotonic()
-                if not cfg.allow_day_window and in_blocked_day_window():
-                    stopped_by_day_window = True
-                    break
-                if manager is not None and not stop_ev.is_set() and not manager.restarting.is_set() and manager.pid is None:
-                    with stats.lock:
-                        stats.unexpected_restarts += 1
-                        stats.fatal_errors += 1
-                    break
-                if now >= next_canary and (manager is None or not manager.restarting.is_set()):
-                    run_canary(cfg, model, stats, manager=manager)
-                    next_canary = now + cfg.canary_interval_s
-                rec = _telemetry_record(now - started, cfg, stats, manager)
-                samples.append(rec)
-                tlog.write(json.dumps(rec) + "\n")
-                tlog.flush()
-                remaining = cfg.duration_s - (time.monotonic() - started)
-                if remaining <= 0:
-                    break
-                stop_ev.wait(min(cfg.telemetry_interval_s, remaining))
-        stop_ev.set()
-        if stopped_by_signal:
-            # Fast preemption path: terminate the managed server first (unblocking active HTTP workers)
-            # and bound daemon thread joins so GPU memory releases well inside Kiln's 5.0s kill_grace_s.
-            if manager is not None:
-                manager.stopped_for_shutdown = True
-                manager.stop(grace_s=manager._effective_preempt_grace_s())
-            join_deadline = time.monotonic() + PREEMPT_JOIN_BUDGET_S
+            chaos_thread = threading.Thread(target=chaos_loop, daemon=True)
             for t in workers + [chaos_thread]:
-                rem = join_deadline - time.monotonic()
-                if rem > 0:
-                    t.join(timeout=rem)
-        else:
-            for t in workers + [chaos_thread]:
-                t.join(timeout=15.0)
-        if not stopped_by_signal and (manager is None or not manager.stopped_for_shutdown):
-            # Allow a brief drain window for the server to process TCP FIN on sockets closed at stop_ev.
-            drain_deadline = time.monotonic() + 3.0
-            try:
-                while True:
-                    st, data = fetch_json(cfg.url, "/health", timeout=5.0)
-                    if st != 200:
-                        stats.record_status(st)
+                t.start()
+            next_canary = started + cfg.canary_interval_s
+            telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(telemetry_path, "w", encoding="utf-8") as tlog:
+                while not stop_ev.is_set() and time.monotonic() - started < cfg.duration_s:
+                    now = time.monotonic()
+                    if not cfg.allow_day_window and in_blocked_day_window():
+                        stopped_by_day_window = True
+                        break
+                    if manager is not None and not stop_ev.is_set() and not manager.restarting.is_set() and manager.pid is None:
                         with stats.lock:
+                            stats.unexpected_restarts += 1
                             stats.fatal_errors += 1
                         break
-                    if data.get("busy_sessions", 0) == 0:
+                    if now >= next_canary and (manager is None or not manager.restarting.is_set()):
+                        run_canary(cfg, model, stats, manager=manager)
+                        next_canary = now + cfg.canary_interval_s
+                    rec = _telemetry_record(now - started, cfg, stats, manager)
+                    samples.append(rec)
+                    tlog.write(json.dumps(rec) + "\n")
+                    tlog.flush()
+                    remaining = cfg.duration_s - (time.monotonic() - started)
+                    if remaining <= 0:
                         break
-                    if time.monotonic() >= drain_deadline:
-                        with stats.lock:
-                            stats.lease_mismatches += 1
-                        break
-                    time.sleep(0.1)
-            except (OSError, ValueError, http.client.HTTPException):
-                with stats.lock:
-                    stats.fatal_errors += 1
+                    stop_ev.wait(min(cfg.telemetry_interval_s, remaining))
+            stop_ev.set()
+            signaled = relay.stopped_by_signal or relay.signal_num is not None
+            if signaled:
+                # Fast preemption path: terminate the managed server first (unblocking active HTTP workers)
+                # and bound daemon thread joins so GPU memory releases well inside Kiln's 5.0s kill_grace_s.
+                if manager is not None:
+                    manager.stopped_for_shutdown = True
+                    manager.stop(grace_s=manager._effective_preempt_grace_s())
+                join_deadline = time.monotonic() + PREEMPT_JOIN_BUDGET_S
+                for t in workers + [chaos_thread]:
+                    rem = join_deadline - time.monotonic()
+                    if rem > 0:
+                        t.join(timeout=rem)
+            else:
+                for t in workers + [chaos_thread]:
+                    t.join(timeout=15.0)
+            if not signaled and (manager is None or not manager.stopped_for_shutdown):
+                # Allow a brief drain window for the server to process TCP FIN on sockets closed at stop_ev.
+                drain_deadline = time.monotonic() + 3.0
+                try:
+                    while True:
+                        st, data = fetch_json(cfg.url, "/health", timeout=5.0)
+                        if st != 200:
+                            stats.record_status(st)
+                            with stats.lock:
+                                stats.fatal_errors += 1
+                            break
+                        if data.get("busy_sessions", 0) == 0:
+                            break
+                        if time.monotonic() >= drain_deadline:
+                            with stats.lock:
+                                stats.lease_mismatches += 1
+                            break
+                        time.sleep(0.1)
+                except (OSError, ValueError, http.client.HTTPException):
+                    with stats.lock:
+                        stats.fatal_errors += 1
     finally:
+        signaled = relay.stopped_by_signal or relay.signal_num is not None
         if manager is not None:
-            manager.stop(grace_s=manager._effective_preempt_grace_s() if stopped_by_signal else 15.0)
-        watchdog_done.set()
-        if preempt_watchdog is not None:
-            preempt_watchdog.join(timeout=1.0)
-        if is_main:
-            signal.signal(signal.SIGTERM, old_sigterm)
-            signal.signal(signal.SIGINT, old_sigint)
+            manager.stop(grace_s=manager._effective_preempt_grace_s() if signaled else 15.0)
+        relay.close()
+    signaled = relay.stopped_by_signal or relay.signal_num is not None
     if manager is not None and server_log_path.is_file() and LEASE_LEAK_RE.search(server_log_path.read_text(errors="replace")):
         stats.lease_mismatches += 1
     report = _build_report(cfg, started, stats, samples, manager, model, url, telemetry_path,
-                           stopped_by_day_window=stopped_by_day_window, stopped_by_signal=stopped_by_signal)
+                           stopped_by_day_window=stopped_by_day_window,
+                           stopped_by_signal=signaled, signal_num=relay.signal_num)
     cfg.output.parent.mkdir(parents=True, exist_ok=True)
     cfg.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
@@ -1515,6 +1616,9 @@ def main(argv=None):
         print(json.dumps(dict(verdict="ERROR", error=str(exc))), flush=True)
         return 2
     print(json.dumps(dict(verdict=report["verdict"], failures=report["failures"], summary=report["summary"])), flush=True)
+    if report.get("stopped_by_signal"):
+        sig = report.get("signal_num")
+        return (128 + sig) if isinstance(sig, int) and sig > 0 else (128 + int(signal.SIGTERM))
     return 0 if report["verdict"] == "PASS" else 1
 
 

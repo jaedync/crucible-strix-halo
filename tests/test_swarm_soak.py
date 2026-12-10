@@ -2068,6 +2068,8 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         ]
         if sys.platform.startswith("linux"):
             scenarios.append(("sigkill_pdeathsig", False, signal.SIGKILL))
+            # R1-H3: PR_SET_PDEATHSIG(SIGKILL) must kill even a SIGTERM-ignoring server on driver SIGKILL.
+            scenarios.append(("sigkill_pdeathsig_ignores_sigterm", True, signal.SIGKILL))
 
         for label, ignore_term, sig in scenarios:
             with self.subTest(scenario=label), tempfile.TemporaryDirectory() as tmp:
@@ -2106,17 +2108,25 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
 
                     t0 = time.monotonic()
                     driver.send_signal(sig)
-                    driver.wait(timeout=3.0)
+                    rc = driver.wait(timeout=3.0)
                     srv_dead = self._wait_pid_gone(managed_pid, max(0.05, 3.0 - (time.monotonic() - t0)))
-                    hlp_dead = self._wait_pid_gone(helper_pid, max(0.05, 3.0 - (time.monotonic() - t0)))
+                    hlp_dead = (
+                        self._wait_pid_gone(helper_pid, max(0.05, 3.0 - (time.monotonic() - t0)))
+                        if sig == signal.SIGTERM else True
+                    )
                     elapsed = time.monotonic() - t0
                     self.assertTrue(srv_dead, f"{label}: managed server pid={managed_pid} orphaned after {elapsed:.2f}s")
-                    self.assertTrue(hlp_dead, f"{label}: helper pid={helper_pid} orphaned after {elapsed:.2f}s")
+                    if sig == signal.SIGTERM:
+                        self.assertTrue(hlp_dead, f"{label}: helper pid={helper_pid} orphaned after {elapsed:.2f}s")
+                        self.assertEqual(rc, 128 + int(signal.SIGTERM), f"{label}: expected rc=143, got {rc}")
                     self.assertLess(elapsed, 3.0, f"{label}: preemption cleanup took {elapsed:.2f}s >= 3.0s")
                 finally:
                     if driver.poll() is None:
                         driver.kill()
                         driver.wait(timeout=5)
+                    for pipe in (driver.stdout, driver.stderr):
+                        if pipe is not None:
+                            pipe.close()
                     for p in (managed_pid, helper_pid):
                         if p is not None:
                             try:
@@ -2230,11 +2240,235 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
                     if driver.poll() is None:
                         driver.kill()
                         driver.wait(timeout=5)
+                    for pipe in (driver.stdout, driver.stderr):
+                        if pipe is not None:
+                            pipe.close()
                     if srv2_pid is not None:
                         try:
                             os.kill(srv2_pid, signal.SIGKILL)
                         except OSError:
                             pass
+
+    def test_preemption_r1_c1_sigterm_while_holding_stop_ev_lock_never_deadlocks(self):
+        # R1-C1: real SIGTERM arriving while main thread holds stop_ev._cond._lock inside stop_ev.wait()
+        # must never self-deadlock; self-pipe signal relay must wake main thread and stop managed server.
+        import os
+        import signal
+        import subprocess
+
+        probe_code = (
+            "import os, signal, sys, threading, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import swarm_soak as soak\n"
+            "for trial in range(10):\n"
+            "  stop_ev = threading.Event()\n"
+            "  preempt_ev = threading.Event()\n"
+            "  got = []\n"
+            "  relay = soak._SignalRelay(stop_ev, preempt_ev, on_signal=lambda s: got.append(s))\n"
+            "  relay.start()\n"
+            "  try:\n"
+            "    def bombard():\n"
+            "      for _ in range(40):\n"
+            "        if stop_ev.is_set(): break\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "        time.sleep(0.0005)\n"
+            "    t = threading.Thread(target=bombard, daemon=True)\n"
+            "    t.start()\n"
+            "    deadline = time.monotonic() + 2.0\n"
+            "    while not stop_ev.is_set() and time.monotonic() < deadline:\n"
+            "      stop_ev.wait(0.00001)\n"
+            "    t.join(timeout=1.0)\n"
+            "    assert stop_ev.is_set() and preempt_ev.is_set(), f'trial {trial} missed signal'\n"
+            "    assert relay.signal_num == int(signal.SIGTERM), f'trial {trial} bad signum {relay.signal_num}'\n"
+            "  finally:\n"
+            "    relay.close()\n"
+            "print('OK_10_OF_10')\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe_code, str(Path(soak.__file__).resolve().parent)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10.0,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout!r} stderr={res.stderr!r}")
+        self.assertIn("OK_10_OF_10", res.stdout)
+
+    def test_preemption_r1_h1_surviving_pgid_helper_killed_when_leader_exits_on_sigterm(self):
+        # R1-H1: when server exits quickly via os._exit(0) on SIGTERM while a helper in the same PGID
+        # ignores SIGTERM, cleanup must NOT skip os.killpg(SIGKILL) and must record shutdown_failures >= 1.
+        import os
+        import signal
+        import socket
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            pid_file = tmp_p / "managed.pid"
+            helper_pid_file = tmp_p / "helper.pid"
+            fake_tree = tmp_p / "tree"
+            (fake_tree / "build").mkdir(parents=True)
+            fake_bin = fake_tree / "build" / "crucible"
+            fake_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import http.server, json, os, signal, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "helper = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                f"Path({str(helper_pid_file)!r}).write_text(str(helper.pid))\n"
+                f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "  def log_message(self, *a): pass\n"
+                "  def do_GET(self):\n"
+                "    b = json.dumps({'status':'ok','busy_sessions':0,'data':[{'id':'m'}]}).encode()\n"
+                "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "  def do_POST(self):\n"
+                "    self.rfile.read(int(self.headers.get('Content-Length','0')))\n"
+                "    b = json.dumps({'choices':[{'message':{'content':'OK'}}],'usage':{'prompt_tokens':10,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':0}}}).encode()\n"
+                "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "class S(http.server.ThreadingHTTPServer):\n"
+                "  allow_reuse_address = True\n"
+                "srv = S(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n"
+                "srv.serve_forever()\n"
+            )
+            fake_bin.chmod(0o755)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            out_path = tmp_p / "out.json"
+            driver = subprocess.Popen(
+                [sys.executable, str(Path(soak.__file__)), str(out_path),
+                 "--tree", str(fake_tree), "--engine", "/bin/true", "--checkpoint", str(tmp_p),
+                 "--port", str(port), "--server-args", "", "--duration-seconds", "30",
+                 "--long-workers", "0", "--short-workers", "0", "--vision-workers", "0",
+                 "--mem-floor-mib", "0", "--telemetry-interval-s", "0.2", "--allow-day-window"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            managed_pid = helper_pid = None
+            try:
+                deadline = time.monotonic() + 10.0
+                while (not pid_file.is_file() or not helper_pid_file.is_file()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                managed_pid = int(pid_file.read_text().strip())
+                helper_pid = int(helper_pid_file.read_text().strip())
+                time.sleep(0.3)
+                t0 = time.monotonic()
+                driver.send_signal(signal.SIGTERM)
+                rc = driver.wait(timeout=4.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rc, 143, f"expected rc=143 on SIGTERM, got {rc}")
+                self.assertTrue(self._wait_pid_gone(managed_pid, 1.0), "server still alive")
+                self.assertTrue(self._wait_pid_gone(helper_pid, 1.0),
+                                f"helper pid={helper_pid} in server PGID orphaned after leader exited on SIGTERM")
+                self.assertLess(elapsed, 3.2, f"preemption cleanup took {elapsed:.2f}s")
+                rep = json.loads(out_path.read_text())
+                self.assertEqual(rep["verdict"], "PREEMPTED", rep)
+                self.assertTrue(rep["stopped_by_signal"], rep)
+                self.assertEqual(rep["signal_num"], int(signal.SIGTERM), rep)
+                self.assertGreaterEqual(rep["summary"]["shutdown_failures"], 1, rep)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+                    driver.wait(timeout=5)
+                for p in (managed_pid, helper_pid):
+                    if p is not None:
+                        try:
+                            os.kill(p, signal.SIGKILL)
+                        except OSError:
+                            pass
+
+    def test_preemption_r1_h2_and_r1_m1_exit_codes_verdict_and_mid_sse_no_false_errors(self):
+        # R1-H2: SIGTERM/SIGINT on a healthy soak must never emit verdict=PASS or rc=0; must emit
+        # verdict=PREEMPTED and rc=128+signum (143/130).
+        # R1-M1: mid-SSE preemption must not record false healthy_errors or canary_drifts.
+        import os
+        import signal
+        import socket
+        import subprocess
+
+        for sig, expected_rc in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            with self.subTest(sig=sig.name), tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                chunk_marker = tmp_p / "chunk.sent"
+                fake_tree = tmp_p / "tree"
+                (fake_tree / "build").mkdir(parents=True)
+                fake_bin = fake_tree / "build" / "crucible"
+                fake_bin.write_text(
+                    f"#!{sys.executable}\n"
+                    "import http.server, json, os, signal, sys, time\n"
+                    "from pathlib import Path\n"
+                    "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                    "turns = 0\n"
+                    "class H(http.server.BaseHTTPRequestHandler):\n"
+                    "  def log_message(self, *a): pass\n"
+                    "  def do_GET(self):\n"
+                    "    b = json.dumps({'status':'ok','busy_sessions':0,'data':[{'id':'m'}]}).encode()\n"
+                    "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                    "  def do_POST(self):\n"
+                    "    global turns\n"
+                    "    raw = self.rfile.read(int(self.headers.get('Content-Length','0')))\n"
+                    "    req = json.loads(raw.decode('utf-8'))\n"
+                    "    if req.get('stream'):\n"
+                    "      turns += 1\n"
+                    "      self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()\n"
+                    "      c = {'choices':[{'index':0,'delta':{'content':'OK'},'finish_reason':None}]}\n"
+                    "      self.wfile.write(('data: ' + json.dumps(c) + '\\n\\n').encode()); self.wfile.flush()\n"
+                    "      if turns >= 2:\n"
+                    f"        Path({str(chunk_marker)!r}).write_text('1')\n"
+                    "        time.sleep(20.0)\n"
+                    "      done_c = {'choices':[{'index':0,'delta':{'content':'!'},'finish_reason':'stop'}],'usage':{'prompt_tokens':20,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':20}}}\n"
+                    "      self.wfile.write(('data: ' + json.dumps(done_c) + '\\n\\ndata: [DONE]\\n\\n').encode()); self.wfile.flush()\n"
+                    "      return\n"
+                    "    b = json.dumps({'choices':[{'message':{'content':'OK'}}],'usage':{'prompt_tokens':10,'completion_tokens':2,'prompt_tokens_details':{'cached_tokens':0}}}).encode()\n"
+                    "    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                    "class S(http.server.ThreadingHTTPServer):\n"
+                    "  allow_reuse_address = True\n"
+                    "srv = S(('127.0.0.1', port), H)\n"
+                    "signal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n"
+                    "srv.serve_forever()\n"
+                )
+                fake_bin.chmod(0o755)
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+                out_path = tmp_p / "out.json"
+                driver = subprocess.Popen(
+                    [sys.executable, str(Path(soak.__file__)), str(out_path),
+                     "--tree", str(fake_tree), "--engine", "/bin/true", "--checkpoint", str(tmp_p),
+                     "--port", str(port), "--server-args", "", "--duration-seconds", "60",
+                     "--long-workers", "1", "--short-workers", "0", "--vision-workers", "0",
+                     "--scale", "0.01", "--mem-floor-mib", "0", "--telemetry-interval-s", "0.2",
+                     "--allow-day-window"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not chunk_marker.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(chunk_marker.is_file(), "mid-SSE chunk did not start")
+                    time.sleep(0.1)
+                    driver.send_signal(sig)
+                    rc = driver.wait(timeout=3.0)
+                    self.assertEqual(rc, expected_rc, f"{sig.name}: expected rc={expected_rc}, got {rc}")
+                    rep = json.loads(out_path.read_text())
+                    self.assertEqual(rep["verdict"], "PREEMPTED", rep)
+                    self.assertTrue(rep["stopped_by_signal"], rep)
+                    self.assertEqual(rep["signal_num"], int(sig), rep)
+                    self.assertEqual(rep["summary"]["healthy_errors"], 0, rep)
+                    self.assertEqual(rep["summary"]["canary_drifts"], 0, rep)
+                finally:
+                    if driver.poll() is None:
+                        driver.kill()
+                        driver.wait(timeout=5)
+
+        # R1-M1 direct unit check: run_canary during preemption must not record canary_drifts.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = soak.SwarmConfig(output=Path(tmp) / "out.json", url="http://127.0.0.1:1", allow_day_window=True)
+            preempt_ev = threading.Event()
+            preempt_ev.set()
+            mgr = soak._ServerManager(cfg, Path(tmp) / "srv.log", preempt_ev=preempt_ev)
+            stats = soak._SwarmStats()
+            self.assertIsNone(soak.run_canary(cfg, "m", stats, manager=mgr))
+            self.assertEqual(stats.canary_drifts, 0)
+            self.assertEqual(stats.canary_probes, 0)
 
 
 if __name__ == "__main__":
