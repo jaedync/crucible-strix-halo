@@ -843,18 +843,18 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
   }
 }
 
-// Native gfx1151 Wave32 FP16 WMMA dense F16 linear for T >= 16 prefill (8x fewer F16 weight reads + tensor cores!).
-// Computes out[T, out_dim] = x[T, in_dim] @ w_f16[out_dim, in_dim]^T. Requires (in_dim % 16) == 0.
-// Grid: (ceil(out_dim / 64), ceil(T / 32)), Block: 128 threads (4 waves). SCRATCH=0.
-__global__ void __launch_bounds__(128) Glm5NextLinearF16WmmaKernel(
+// Native gfx1151 8-wave Wave32 FP16 WMMA dense F16 linear (64x128 tile, 1 float4 + 1 uint4/thread -> 2x fewer input
+// reads vs 64x64!). Computes out[T, out_dim] = x[T, in_dim] @ w_f16[out_dim, in_dim]^T.
+// Requires (in_dim % 16) == 0. Grid: (ceil(out_dim / 128), ceil(T / 64)), Block: 256 threads (8 waves). SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextLinearF16WmmaKernel(
     const __half* __restrict__ w_f16_oxi, const float* __restrict__ x_txi,
     int T, int out_dim, int in_dim, float* __restrict__ out_txo) {
 #if defined(__HIP_DEVICE_COMPILE__)
   using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
 
-  const int o0 = static_cast<int>(blockIdx.x) * 64;
-  const int t0 = static_cast<int>(blockIdx.y) * 32;
+  const int o0 = static_cast<int>(blockIdx.x) * 128;
+  const int t0 = static_cast<int>(blockIdx.y) * 64;
   if (o0 >= out_dim || t0 >= T || in_dim <= 0 || (in_dim & 15) != 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -863,50 +863,168 @@ __global__ void __launch_bounds__(128) Glm5NextLinearF16WmmaKernel(
   const int row0 = lane >> 4;
   const int col16 = lane & 15;
 
-  __shared__ _Float16 s_x[32 * 16];
-  __shared__ _Float16 s_w[64 * 16];
+  alignas(16) __shared__ _Float16 s_x[64 * 16];   // 2 KiB
+  alignas(16) __shared__ _Float16 s_w[128 * 16];  // 4 KiB
 
-  F32x8 acc0 = {}, acc1 = {};
+  F32x8 acc[4] = {};
 #pragma nounroll
   for (int kb = 0; kb < in_dim; kb += 16) {
-    for (int i = tid; i < 32 * 16; i += 128) {
-      const int r = i >> 4;
-      const int k = i & 15;
+    // 256 float4 loads (1 per thread!) -> 64x16 FP16 s_x.
+    {
+      const int r = tid >> 2;
+      const int k4 = (tid & 3) << 2;
       const int tg = t0 + r;
-      s_x[i] = (tg < T) ? static_cast<_Float16>(x_txi[static_cast<size_t>(tg) * static_cast<size_t>(in_dim) + kb + k])
-                        : static_cast<_Float16>(0.0f);
+      if (tg < T) {
+        const float4 xv = *reinterpret_cast<const float4*>(x_txi + static_cast<size_t>(tg) * static_cast<size_t>(in_dim) + kb + k4);
+        const __half2 h01 = __floats2half2_rn(xv.x, xv.y);
+        const __half2 h23 = __floats2half2_rn(xv.z, xv.w);
+        *reinterpret_cast<uint2*>(&s_x[r * 16 + k4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                                                  *reinterpret_cast<const uint32_t*>(&h23));
+      } else {
+        *reinterpret_cast<uint2*>(&s_x[r * 16 + k4]) = make_uint2(0u, 0u);
+      }
     }
-    for (int i = tid; i < 64 * 16; i += 128) {
-      const int c = i >> 4;
-      const int k = i & 15;
+    // 256 uint4 loads (1 per thread!) -> 128x16 FP16 s_w.
+    {
+      const int c = tid >> 1;
+      const int k8 = (tid & 1) << 3;
       const int og = o0 + c;
-      s_w[i] = (og < out_dim)
-                   ? static_cast<_Float16>(__half2float(w_f16_oxi[static_cast<size_t>(og) * static_cast<size_t>(in_dim) + kb + k]))
-                   : static_cast<_Float16>(0.0f);
+      if (og < out_dim) {
+        *reinterpret_cast<uint4*>(&s_w[c * 16 + k8]) =
+            *reinterpret_cast<const uint4*>(w_f16_oxi + static_cast<size_t>(og) * static_cast<size_t>(in_dim) + kb + k8);
+      } else {
+        *reinterpret_cast<uint4*>(&s_w[c * 16 + k8]) = make_uint4(0u, 0u, 0u, 0u);
+      }
     }
     __syncthreads();
 
-    F16x16 a0, a1, b;
+    F16x16 b;
     const int wc = warp * 16 + col16;
-#pragma unroll
-    for (int k = 0; k < 16; ++k) {
-      a0[k] = s_x[col16 * 16 + k];
-      a1[k] = s_x[(16 + col16) * 16 + k];
-      b[k] = s_w[wc * 16 + k];
+    {
+      uint4* bp = reinterpret_cast<uint4*>(&b);
+      const uint4* sw4 = reinterpret_cast<const uint4*>(&s_w[wc * 16]);
+      bp[0] = sw4[0];
+      bp[1] = sw4[1];
     }
-    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0);
-    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1);
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm) {
+      F16x16 a;
+      uint4* ap = reinterpret_cast<uint4*>(&a);
+      const uint4* sx4 = reinterpret_cast<const uint4*>(&s_x[(rm * 16 + col16) * 16]);
+      ap[0] = sx4[0];
+      ap[1] = sx4[1];
+      acc[rm] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rm]);
+    }
     __syncthreads();
   }
 
   const int col = o0 + warp * 16 + col16;
   if (col < out_dim) {
 #pragma unroll
-    for (int z = 0; z < 8; ++z) {
-      const int r0 = t0 + row0 + 2 * z;
-      const int r1 = r0 + 16;
-      if (r0 < T) out_txo[static_cast<size_t>(r0) * static_cast<size_t>(out_dim) + static_cast<size_t>(col)] = acc0[z];
-      if (r1 < T) out_txo[static_cast<size_t>(r1) * static_cast<size_t>(out_dim) + static_cast<size_t>(col)] = acc1[z];
+    for (int rm = 0; rm < 4; ++rm) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int r = t0 + rm * 16 + row0 + 2 * z;
+        if (r < T) out_txo[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(col)] = acc[rm][z];
+      }
+    }
+  }
+#endif
+}
+
+// Fused KDA f_b 8-wave FP16 WMMA (64x128 tile) + log_decay epilogue for T >= 32 prefill: eliminates 34 KdaLogDecay
+// launches AND 4.56 GB of ws.kda_f DRAM traffic! Grid: (ceil(kw/128), ceil(T/64)), Block: 256. SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextKdaFbLogDecayWmmaKernel(
+    const __half* __restrict__ f_b_w_f16, const float* __restrict__ fa_txr,
+    const float* __restrict__ a_log_nh, const float* __restrict__ dt_bias,
+    int T, int f_rank, int n_heads, int head_dim, int dt_bias_per_head, float lower_bound,
+    float* __restrict__ out_log_decay_txkw) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
+  using F32x8 = float __attribute__((ext_vector_type(8)));
+
+  const int kw = n_heads * head_dim;
+  const int o0 = static_cast<int>(blockIdx.x) * 128;
+  const int t0 = static_cast<int>(blockIdx.y) * 64;
+  if (o0 >= kw || t0 >= T || f_rank <= 0 || (f_rank & 15) != 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int row0 = lane >> 4;
+  const int col16 = lane & 15;
+
+  alignas(16) __shared__ _Float16 s_x[64 * 16];
+  alignas(16) __shared__ _Float16 s_w[128 * 16];
+
+  F32x8 acc[4] = {};
+#pragma nounroll
+  for (int kb = 0; kb < f_rank; kb += 16) {
+    {
+      const int r = tid >> 2;
+      const int k4 = (tid & 3) << 2;
+      const int tg = t0 + r;
+      if (tg < T) {
+        const float4 xv = *reinterpret_cast<const float4*>(fa_txr + static_cast<size_t>(tg) * static_cast<size_t>(f_rank) + kb + k4);
+        const __half2 h01 = __floats2half2_rn(xv.x, xv.y);
+        const __half2 h23 = __floats2half2_rn(xv.z, xv.w);
+        *reinterpret_cast<uint2*>(&s_x[r * 16 + k4]) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                                                  *reinterpret_cast<const uint32_t*>(&h23));
+      } else {
+        *reinterpret_cast<uint2*>(&s_x[r * 16 + k4]) = make_uint2(0u, 0u);
+      }
+    }
+    {
+      const int c = tid >> 1;
+      const int k8 = (tid & 1) << 3;
+      const int og = o0 + c;
+      if (og < kw) {
+        *reinterpret_cast<uint4*>(&s_w[c * 16 + k8]) =
+            *reinterpret_cast<const uint4*>(f_b_w_f16 + static_cast<size_t>(og) * static_cast<size_t>(f_rank) + kb + k8);
+      } else {
+        *reinterpret_cast<uint4*>(&s_w[c * 16 + k8]) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    __syncthreads();
+
+    F16x16 b;
+    const int wc = warp * 16 + col16;
+    {
+      uint4* bp = reinterpret_cast<uint4*>(&b);
+      const uint4* sw4 = reinterpret_cast<const uint4*>(&s_w[wc * 16]);
+      bp[0] = sw4[0];
+      bp[1] = sw4[1];
+    }
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm) {
+      F16x16 a;
+      uint4* ap = reinterpret_cast<uint4*>(&a);
+      const uint4* sx4 = reinterpret_cast<const uint4*>(&s_x[(rm * 16 + col16) * 16]);
+      ap[0] = sx4[0];
+      ap[1] = sx4[1];
+      acc[rm] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rm]);
+    }
+    __syncthreads();
+  }
+
+  const int col = o0 + warp * 16 + col16;
+  if (col < kw) {
+    const int h = col / head_dim;
+    const float neg_a = -expf(a_log_nh[h]);
+    const float bias_v = dt_bias ? (dt_bias_per_head ? dt_bias[h] : dt_bias[col]) : 0.0f;
+#pragma unroll
+    for (int rm = 0; rm < 4; ++rm) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int r = t0 + rm * 16 + row0 + 2 * z;
+        if (r < T) {
+          const float x = acc[rm][z] + bias_v;
+          const float sp = (x > 20.0f) ? x : ((x < -20.0f) ? expf(x) : log1pf(expf(x)));
+          const float lg = neg_a * sp;
+          out_log_decay_txkw[static_cast<size_t>(r) * static_cast<size_t>(kw) + static_cast<size_t>(col)] =
+              (lower_bound < 0.0f) ? fmaxf(lower_bound, lg) : lg;
+        }
+      }
     }
   }
 #endif

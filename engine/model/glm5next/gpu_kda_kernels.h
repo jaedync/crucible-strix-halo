@@ -619,6 +619,7 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
 
   constexpr int BT = 32;
   constexpr int D = 128;
+  constexpr int kDStride = D + 8;  // 136: 16-byte aligned, eliminates 32-way LDS bank conflicts on column loads!
   constexpr float kLog2E = 1.4426950408889634f;
   const int h = static_cast<int>(blockIdx.x);
   if (h >= n_heads || T <= 0) return;
@@ -631,14 +632,19 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
   const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(D * D);
   uint16_t* S_glb = state_bf16_hxdxd + s_off;
 
-  alignas(16) __shared__ uint16_t s_S[D * D];    // 32 KiB: BF16 state [128, 128]
-  alignas(16) __shared__ uint16_t s_mat[BT * D]; //  8 KiB: BF16 K_dec/Q_dec/K_end or ds=32 FP32 lg2 + FP16 k/q
-  __shared__ float s_U[BT * D];         // 16 KiB: FP32 W -> U [32, 128]
-  __shared__ float s_LA[BT * BT];       //  4 KiB: FP32 L / A [32, 32]
-  __shared__ float s_beta[BT];          // 128 B
-  __shared__ float s_end_dec[D];        // 512 B
+  alignas(16) __shared__ uint16_t s_S[D * kDStride];     // 34.8 KiB: padded BF16 state [128, 136]
+  alignas(16) __shared__ uint16_t s_mat[BT * kDStride];  //  8.7 KiB: padded BF16 K_dec/Q_dec/K_end or s_lhs/s_rhs
+  alignas(16) __shared__ float s_U[BT * D];              // 16.4 KiB: FP32 W -> U, then in-place padded BF16 [32, 136]
+  alignas(16) __shared__ float s_LA[BT * BT];            //  4.1 KiB: FP32 L / A [32, 32] (then in-place BF16 A)
+  __shared__ float s_beta[BT];                           //  128 B
+  __shared__ float s_end_dec[D];                         //  512 B (total 64,640 B <= 65,536 B!)
 
-  for (int i = tid; i < D * D; i += 256) s_S[i] = S_glb[i];
+  for (int i = tid; i < (D * D) / 8; i += 256) {
+    const int r = i >> 4;
+    const int c8 = (i & 15) << 3;
+    *reinterpret_cast<uint4*>(&s_S[r * kDStride + c8]) =
+        *reinterpret_cast<const uint4*>(S_glb + static_cast<size_t>(r * D + c8));
+  }
   __syncthreads();
 
   auto tok_off = [&](int t) -> size_t {
@@ -663,15 +669,15 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
     }
     __syncthreads();
 
-    // 2. Stage K_dec[c, d] = k[t0+c, d] * exp2(lg2[c, d]) in BF16 s_mat[32, 128].
+    // 2. Stage K_dec[c, d] = k[t0+c, d] * exp2(lg2[c, d]) in padded BF16 s_mat[32, kDStride].
     for (int idx = tid; idx < BT * D; idx += 256) {
       const int c = idx >> 7;
       const int d = idx & 127;
       if (c < C) {
         const size_t off = tok_off(t0 + c) + static_cast<size_t>(d);
-        s_mat[idx] = KdaF32ToBf16(k_txhxd[off] * exp2f(ws_lg_txhxd[off]));
+        s_mat[c * kDStride + d] = KdaF32ToBf16(k_txhxd[off] * exp2f(ws_lg_txhxd[off]));
       } else {
-        s_mat[idx] = 0u;
+        s_mat[c * kDStride + d] = 0u;
       }
     }
     __syncthreads();
@@ -686,11 +692,12 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
 #pragma nounroll
         for (int kb = 0; kb < D; kb += 16) {
           Bf16x16 a, b;
+          uint4* ap = reinterpret_cast<uint4*>(&a);
+          const uint4* sm4 = reinterpret_cast<const uint4*>(&s_mat[(r_base + col16) * kDStride + kb]);
+          ap[0] = sm4[0];
+          ap[1] = sm4[1];
 #pragma unroll
-          for (int k = 0; k < 16; ++k) {
-            a[k] = static_cast<short>(s_mat[(r_base + col16) * D + kb + k]);
-            b[k] = static_cast<short>(s_S[(kb + k) * D + col]);
-          }
+          for (int k = 0; k < 16; ++k) b[k] = static_cast<short>(s_S[(kb + k) * kDStride + col]);
           acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
         }
 #pragma unroll
@@ -803,7 +810,7 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
       __syncthreads();
     }
 
-    // 5. In-place forward substitution (I + L) U = W across 128 columns in parallel!
+    // 5. In-place forward substitution (I + L) U = W across 128 columns in parallel, then convert U -> padded BF16 ONCE!
     if (tid < D) {
       for (int c = 1; c < C; ++c) {
         float val = s_U[c * D + tid];
@@ -811,6 +818,19 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
           val = fmaf(-s_LA[c * BT + s], s_U[s * D + tid], val);
         }
         s_U[c * D + tid] = val;
+      }
+    }
+    __syncthreads();
+    uint16_t* s_U_b = reinterpret_cast<uint16_t*>(s_U);
+    {
+      uint16_t ub_tmp[16];
+#pragma unroll
+      for (int k = 0; k < 16; ++k) ub_tmp[k] = KdaF32ToBf16(s_U[tid + k * 256]);
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        const int idx = tid + k * 256;
+        s_U_b[(idx >> 7) * kDStride + (idx & 127)] = ub_tmp[k];
       }
     }
     __syncthreads();
@@ -904,14 +924,25 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
       __syncthreads();
     }
 
+    // Pre-convert s_LA[32, 32] -> in-place BF16 ONCE so Step 7 uses uint4 LDS loads with zero inner conversions!
+    uint16_t* s_A_b = reinterpret_cast<uint16_t*>(s_LA);
+    {
+      uint16_t ab_tmp[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) ab_tmp[k] = KdaF32ToBf16(s_LA[tid + k * 256]);
+      __syncthreads();
+#pragma unroll
+      for (int k = 0; k < 4; ++k) s_A_b[tid + k * 256] = ab_tmp[k];
+    }
+
     for (int idx = tid; idx < BT * D; idx += 256) {
       const int c = idx >> 7;
       const int d = idx & 127;
       if (c < C) {
         const size_t off = tok_off(t0 + c) + static_cast<size_t>(d);
-        s_mat[idx] = KdaF32ToBf16(q_txhxd[off] * exp2f(ws_lg_txhxd[off]));
+        s_mat[c * kDStride + d] = KdaF32ToBf16(q_txhxd[off] * exp2f(ws_lg_txhxd[off]));
       } else {
-        s_mat[idx] = 0u;
+        s_mat[c * kDStride + d] = 0u;
       }
     }
     __syncthreads();
@@ -926,21 +957,23 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
 #pragma nounroll
         for (int kb = 0; kb < D; kb += 16) {
           Bf16x16 a, b;
+          uint4* ap = reinterpret_cast<uint4*>(&a);
+          const uint4* sm4 = reinterpret_cast<const uint4*>(&s_mat[(r_base + col16) * kDStride + kb]);
+          ap[0] = sm4[0];
+          ap[1] = sm4[1];
 #pragma unroll
-          for (int k = 0; k < 16; ++k) {
-            a[k] = static_cast<short>(s_mat[(r_base + col16) * D + kb + k]);
-            b[k] = static_cast<short>(s_S[(kb + k) * D + col]);
-          }
+          for (int k = 0; k < 16; ++k) b[k] = static_cast<short>(s_S[(kb + k) * kDStride + col]);
           acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
         }
 #pragma nounroll
         for (int sb = 0; sb < BT; sb += 16) {
           Bf16x16 a, b;
+          uint4* ap = reinterpret_cast<uint4*>(&a);
+          const uint4* sa4 = reinterpret_cast<const uint4*>(&s_A_b[(r_base + col16) * BT + sb]);
+          ap[0] = sa4[0];
+          ap[1] = sa4[1];
 #pragma unroll
-          for (int k = 0; k < 16; ++k) {
-            a[k] = static_cast<short>(KdaF32ToBf16(s_LA[(r_base + col16) * BT + sb + k]));
-            b[k] = static_cast<short>(KdaF32ToBf16(s_U[(sb + k) * D + col]));
-          }
+          for (int k = 0; k < 16; ++k) b[k] = static_cast<short>(s_U_b[(sb + k) * kDStride + col]);
           acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
         }
 #pragma unroll
@@ -952,16 +985,16 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
     }
     __syncthreads();
 
-    // 8. Stage K_end[32, 128] and update S[128, 128] <- diag(exp2(lg2[C-1])) * S + K_end^T @ U via BF16 WMMA!
+    // 8. Stage K_end[32, 128] in padded s_mat and update S[128, 128] <- diag(exp2(lg2[C-1])) * S + K_end^T @ U via BF16 WMMA!
     const size_t end_off = tok_off(t0 + C - 1);
     for (int idx = tid; idx < BT * D; idx += 256) {
       const int c = idx >> 7;
       const int d = idx & 127;
       if (c < C) {
         const size_t off = tok_off(t0 + c) + static_cast<size_t>(d);
-        s_mat[idx] = KdaF32ToBf16(k_txhxd[off] * exp2f(ws_lg_txhxd[end_off + d] - ws_lg_txhxd[off]));
+        s_mat[c * kDStride + d] = KdaF32ToBf16(k_txhxd[off] * exp2f(ws_lg_txhxd[end_off + d] - ws_lg_txhxd[off]));
       } else {
-        s_mat[idx] = 0u;
+        s_mat[c * kDStride + d] = 0u;
       }
     }
     __syncthreads();
@@ -978,15 +1011,15 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
           Bf16x16 a, b;
 #pragma unroll
           for (int k = 0; k < 16; ++k) {
-            a[k] = static_cast<short>(s_mat[(sb + k) * D + row_i]);
-            b[k] = static_cast<short>(KdaF32ToBf16(s_U[(sb + k) * D + col_j]));
+            a[k] = static_cast<short>(s_mat[(sb + k) * kDStride + row_i]);
+            b[k] = static_cast<short>(s_U_b[(sb + k) * kDStride + col_j]);
           }
           acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
         }
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
           const int ri = m0 + row0 + 2 * z;
-          const int pos = ri * D + col_j;
+          const int pos = ri * kDStride + col_j;
           s_S[pos] = KdaF32ToBf16(fmaf(s_end_dec[ri], KdaBf16ToF32(s_S[pos]), acc[z]));
         }
       }
@@ -994,23 +1027,22 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
     __syncthreads();
   }
 
-  for (int i = tid; i < D * D; i += 256) S_glb[i] = s_S[i];
+  for (int i = tid; i < (D * D) / 8; i += 256) {
+    const int r = i >> 4;
+    const int c8 = (i & 15) << 3;
+    *reinterpret_cast<uint4*>(S_glb + static_cast<size_t>(r * D + c8)) =
+        *reinterpret_cast<const uint4*>(&s_S[r * kDStride + c8]);
+  }
 #endif
 }
 
-// Single-pass LDS-resident BF16 KDA recurrence + fused o_norm RMSNorm + sigmoid(g) gating for decode/verify
-// (T >= 1, head_dim <= 128). Reads S[128, 128] ONCE from DRAM into 32 KiB LDS (instead of 2x DRAM reads on T=1 ->
-// saves 68 MB/token!), uses identical arithmetic for T=1 and T=2..4 (100% bit-exact AR == MTP1 == MTP3!), supports
-// snap0/snap1/snap2 zero-replay verify snapshots, and eliminates 34 Glm5NextKdaGateNormKernel launches/token!
-// Grid: n_heads blocks, Block: 128 threads. SCRATCH=0.
-__global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
+__device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
     const float* __restrict__ beta_txh, const float* __restrict__ g_txhxd,
     const float* __restrict__ o_norm, int T, int n_heads, int head_dim, int o_norm_per_head,
     float scale, float rms_eps, uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
-    uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
-    uint16_t* __restrict__ snap2 = nullptr) {
+    uint16_t* __restrict__ snap0, uint16_t* __restrict__ snap1, uint16_t* __restrict__ snap2) {
   const int h = static_cast<int>(blockIdx.x);
   if (h >= n_heads || head_dim <= 0 || head_dim > 128 || T <= 0) return;
 
@@ -1024,9 +1056,14 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
   __shared__ float s_k[128];
   __shared__ float s_decay[128];
   __shared__ float s_red[4];
-  __shared__ uint16_t s_S[128 * 128];
+  alignas(16) __shared__ uint16_t s_S[128 * 128];
 
-  if (tid < head_dim) {
+  if (head_dim == 128) {
+    const uint4* s4 = reinterpret_cast<const uint4*>(S);
+    uint4* d4 = reinterpret_cast<uint4*>(s_S);
+    for (int i = tid; i < 2048; i += 128) d4[i] = s4[i];
+    __syncthreads();
+  } else if (tid < head_dim) {
     for (int i = 0; i < head_dim; ++i) s_S[i * head_dim + tid] = S[i * head_dim + tid];
   }
   const float w_onorm =
@@ -1063,7 +1100,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
         const float decayed = s_decay[i] * KdaBf16ToF32(s_S[pos]);
         const uint16_t upd_b = KdaF32ToBf16(fmaf(s_k[i], delta, decayed));
         s_S[pos] = upd_b;
-        if (sp) sp[pos] = upd_b;
+        if (sp && head_dim != 128) sp[pos] = upd_b;
         out_acc = fmaf(s_q[i], KdaBf16ToF32(upd_b), out_acc);
       }
       out_v = scale * out_acc;
@@ -1082,12 +1119,70 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
       const float sig = 1.0f / (1.0f + expf(-g_txhxd[row_off + tid]));
       out_txhxd[row_off + tid] = (out_v * s_red[0] * w_onorm) * sig;
     }
+    if (sp && head_dim == 128) {
+      uint4* sp4 = reinterpret_cast<uint4*>(sp);
+      const uint4* s4 = reinterpret_cast<const uint4*>(s_S);
+      for (int i = tid; i < 2048; i += 128) sp4[i] = s4[i];
+    }
     __syncthreads();
   }
 
-  if (tid < head_dim) {
+  if (head_dim == 128) {
+    uint4* d4 = reinterpret_cast<uint4*>(S);
+    const uint4* s4 = reinterpret_cast<const uint4*>(s_S);
+    for (int i = tid; i < 2048; i += 128) d4[i] = s4[i];
+  } else if (tid < head_dim) {
     for (int i = 0; i < head_dim; ++i) S[i * head_dim + tid] = s_S[i * head_dim + tid];
   }
+}
+
+// Single-pass LDS-resident BF16 KDA recurrence + fused o_norm RMSNorm + sigmoid(g) gating for decode/verify
+// (T >= 1, head_dim <= 128). Reads S[128, 128] ONCE from DRAM into 32 KiB LDS (instead of 2x DRAM reads on T=1 ->
+// saves 68 MB/token!), uses identical arithmetic for T=1 and T=2..4 (100% bit-exact AR == MTP1 == MTP3!), supports
+// snap0/snap1/snap2 zero-replay verify snapshots, and eliminates 34 Glm5NextKdaGateNormKernel launches/token!
+// Grid: n_heads blocks, Block: 128 threads. SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBf16Kernel(
+    const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
+    const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
+    const float* __restrict__ beta_txh, const float* __restrict__ g_txhxd,
+    const float* __restrict__ o_norm, int T, int n_heads, int head_dim, int o_norm_per_head,
+    float scale, float rms_eps, uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
+    uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
+    uint16_t* __restrict__ snap2 = nullptr) {
+  Glm5NextKdaDecodeGateNormBf16Body(q_txhxd, k_txhxd, v_txhxd, log_decay_txhxd, beta_txh, g_txhxd, o_norm, T, n_heads,
+                                    head_dim, o_norm_per_head, scale, rms_eps, state_bf16_hxdxd, out_txhxd, snap0,
+                                    snap1, snap2);
+}
+
+constexpr int kGlm5NextKdaMaxBatchSlots = 8;
+struct Glm5NextKdaBatchSlotArgs {
+  uint16_t* state_bf16[kGlm5NextKdaMaxBatchSlots];
+  uint16_t* snap0[kGlm5NextKdaMaxBatchSlots];
+  uint16_t* snap1[kGlm5NextKdaMaxBatchSlots];
+  uint16_t* snap2[kGlm5NextKdaMaxBatchSlots];
+  int off[kGlm5NextKdaMaxBatchSlots];
+  int tc[kGlm5NextKdaMaxBatchSlots];
+};
+
+// Multi-slot 1-launch KDA recurrence + GateNorm across B concurrent slots (grid=(nh, B), 100% bit-exact vs 1-slot!).
+// Overlaps DRAM fetches across all B slots and eliminates 34*(B-1) launches per concurrent verify step! SCRATCH=0.
+__global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
+    const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
+    const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
+    const float* __restrict__ beta_txh, const float* __restrict__ g_txhxd,
+    const float* __restrict__ o_norm, Glm5NextKdaBatchSlotArgs args, int B, int n_heads, int head_dim,
+    int o_norm_per_head, float scale, float rms_eps, float* __restrict__ out_txhxd) {
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= B || b >= kGlm5NextKdaMaxBatchSlots) return;
+  const int off = args.off[b];
+  const int tc = args.tc[b];
+  const size_t kw = static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim);
+  Glm5NextKdaDecodeGateNormBf16Body(
+      q_txhxd + static_cast<size_t>(off) * kw, k_txhxd + static_cast<size_t>(off) * kw,
+      v_txhxd + static_cast<size_t>(off) * kw, log_decay_txhxd + static_cast<size_t>(off) * kw,
+      beta_txh + static_cast<size_t>(off) * static_cast<size_t>(n_heads), g_txhxd + static_cast<size_t>(off) * kw,
+      o_norm, tc, n_heads, head_dim, o_norm_per_head, scale, rms_eps, args.state_bf16[b],
+      out_txhxd + static_cast<size_t>(off) * kw, args.snap0[b], args.snap1[b], args.snap2[b]);
 }
 
 }  // namespace crucible::glm5next

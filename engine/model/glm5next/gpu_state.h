@@ -65,19 +65,19 @@ struct Glm5NextMoeWmmaTask {
   int b0;
 };
 
-// Device-built deduplicated expert bucket for small-batch MoE (T in 2..8: MTP1/MTP3/CONC_2/CONC_4/CONC_8).
-// Each token picks K distinct experts, so any expert appears at most T <= 8 times per batch.
+// Device-built deduplicated expert bucket for small-batch MoE (T in 2..16: MTP1/MTP3/CONC_2/CONC_4/CONC_4+MTP3).
+// Each token picks K distinct experts, so any expert appears at most T <= 16 times per batch.
 struct Glm5NextMoeDedupBucket {
   int e;
   int cnt;
-  int tk_idx[8];
+  int tk_idx[16];
 };
 
-inline constexpr int kGlm5NextMoeDedupMaxTokens = 8;
-inline constexpr int kGlm5NextMoeDedupMaxBuckets = 64;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
+inline constexpr int kGlm5NextMoeDedupMaxTokens = 16;
+inline constexpr int kGlm5NextMoeDedupMaxBuckets = 128;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
 inline constexpr int kGlm5NextMoeChunkTokens = 2048;
-inline constexpr int kGlm5NextMlaPrefillChunk = 128;
-inline constexpr int kGlm5NextDsaScoreBatch = 16;
+inline constexpr int kGlm5NextMlaPrefillChunk = 256;
+inline constexpr int kGlm5NextDsaScoreBatch = 64;
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
 inline constexpr int kGlm5NextMaxMoeTasks = 4 * kGlm5NextMaxMoeTasksPerBucket;
 
@@ -566,9 +566,8 @@ struct Glm5NextDeviceWorkspace {
   // Grouped MoE prefill buffers (chunked to kGlm5NextMoeChunkTokens = 2048).
   int moe_chunk_tokens = 1;
   size_t moe_fp32_part_tk_cap = 0;
-  __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H]
-  __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H]
-  __half* moe_xh_p = nullptr;         // [moe_chunk * top_k, max(H, moe_inter)] reusable packed staging
+  __half* moe_xh_g = nullptr;         // [moe_chunk * top_k, H] direct-packed EXL3 gate input
+  __half* moe_xh_u = nullptr;         // [moe_chunk * top_k, H] direct-packed EXL3 up input
   float* moe_part_g = nullptr;        // FP32 decode / aliased as __half* moe_part_g_h for FP16 grouped prefill
   float* moe_part_u = nullptr;        // FP32 decode / aliased as __half* moe_part_u_h for FP16 grouped prefill
   __half* moe_part_g_h = nullptr;     // [moe_chunk * top_k, moe_inter] FP16 grouped MoE gate output
@@ -739,7 +738,6 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mmid = bump(R * max_inter * sizeof(float));
     const size_t o_mxhg = bump(moe_tk * H * sizeof(__half));
     const size_t o_mxhu = bump(moe_tk * H * sizeof(__half));
-    const size_t o_mxhp = bump(moe_tk * std::max(H, moe_i) * sizeof(__half));
     const size_t decode_tk = static_cast<size_t>(std::min(max_r, 16)) * static_cast<size_t>(std::max(1, g.num_experts_per_tok));
     moe_fp32_part_tk_cap = std::max(moe_tk / 2u, decode_tk * 2u);
     const size_t o_mpartg = bump(std::max(moe_tk * moe_i * sizeof(__half), decode_tk * 2u * moe_i * sizeof(float)));
@@ -829,7 +827,6 @@ struct Glm5NextDeviceWorkspace {
     mlp_mid = reinterpret_cast<float*>(base + o_mmid);
     moe_xh_g = reinterpret_cast<__half*>(base + o_mxhg);
     moe_xh_u = reinterpret_cast<__half*>(base + o_mxhu);
-    moe_xh_p = reinterpret_cast<__half*>(base + o_mxhp);
     moe_part_g = reinterpret_cast<float*>(base + o_mpartg);
     moe_part_u = reinterpret_cast<float*>(base + o_mpartu);
     moe_part_g_h = reinterpret_cast<__half*>(base + o_mpartg);

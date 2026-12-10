@@ -1038,7 +1038,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
 
     // 5. Phase 6B: 64-head Shared-KV FlashMLA (Causal + Sparse) with BF16 q_abs + Single-Pass F16 mHC Prefill!
     {
-      const int nh64 = 64, T64 = 18, Dq64 = 32, Dv64 = 64, R64 = 512, topk64 = 12;
+      const int nh64 = 64, T64 = 18, Dq64 = 32, Dv64 = 128, R64 = 512, topk64 = 12;
       const auto Q64 = RandVec(rng, size_t(T64 * nh64 * Dq64), -0.35f, 0.35f);
       const auto Ckv64 = RandVec(rng, size_t(T64 * R64), -0.35f, 0.35f);
       const auto Wuk64_f = RandVec(rng, size_t(nh64 * Dq64 * R64), -0.15f, 0.15f);
@@ -1090,20 +1090,140 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
       DevBuf<uint16_t> dqabs64(size_t(T64 * nh64 * R64));
       DevBuf<int> dsel64(h_sel64), dnsel64(h_nsel64);
 
-      hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, dim3(R64 / 64, (T64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, dim3(R64 / 128, (T64 + 63) / 64, nh64), dim3(256), 0, nullptr,
                          dq64.ptr, dwuk64.ptr, T64, nh64, Dq64, R64, dqabs64.ptr);
       hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaKernel, dim3(T64), dim3(512), 0, nullptr, dqabs64.ptr, dkv64.ptr,
                          dksc64.ptr, nullptr, nullptr, 0, T64, 0, Dq64, dolat64.ptr);
-      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (T64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (T64 + 63) / 64, nh64), dim3(128), 0, nullptr,
                          dolat64.ptr, dwuv64.ptr, T64, nh64, Dv64, R64, dout64.ptr);
       hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaKernel, dim3(qb64), dim3(512), 0, nullptr,
                          dqabs64.ptr + size_t(b0_64) * nh64 * R64, dkv64.ptr, dksc64.ptr, dsel64.ptr, dnsel64.ptr,
                          b0_64, qb64, topk64, Dq64, dsolat64.ptr);
-      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (qb64 + 31) / 32, nh64), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv64 / 64, (qb64 + 63) / 64, nh64), dim3(128), 0, nullptr,
                          dsolat64.ptr, dwuv64.ptr, qb64, nh64, Dv64, R64, dsout64.ptr);
+      // Direct FP16 o_lat + 64x128 UnabsorbVWmmaF16Kernel parity check (4x lower o_lat DRAM traffic).
+      DevBuf<__half> dolat64_h(size_t(T64 * nh64 * R64));
+      DevBuf<float> dout64_f16(size_t(T64 * nh64 * Dv64));
+      hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16Kernel, dim3(T64), dim3(512), 0, nullptr, dqabs64.ptr, dkv64.ptr,
+                         dksc64.ptr, nullptr, nullptr, 0, T64, 0, Dq64, dolat64_h.ptr);
+      hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaF16Kernel, dim3(Dv64 / 128, (T64 + 63) / 64, nh64), dim3(256), 0, nullptr,
+                         dolat64_h.ptr, dwuv64.ptr, T64, nh64, Dv64, R64, dout64_f16.ptr);
       HIP_CHECK(hipDeviceSynchronize());
       CheckParity("FlashMLA 64-Head Shared-KV Causal (T=18, R=512)", MaxAbsDiff(cpu_c64, dout64.ToHost()), 2.0e-2f);
+      CheckParity("FlashMLA 64-Head Shared-KV Causal F16-olat (T=18, R=512)", MaxAbsDiff(cpu_c64, dout64_f16.ToHost()),
+                  2.0e-2f);
       CheckParity("FlashMLA 64-Head Shared-KV Sparse (qb=3, R=512)", MaxAbsDiff(cpu_s64, dsout64.ToHost()), 2.0e-2f);
+
+      // Phase 7: BF16 WMMA DSA block scorer (32 heads x 128 dim) vs scalar batch reference.
+      {
+        const int qb_d = 4, kp_d = 4, pos0_d = 400, idx_h_d = 32, idx_d_d = 128;
+        const int max_nb = (pos0_d + qb_d + kp_d - 1) / kp_d;
+        const int stride_d = max_nb + 16;
+        const auto q_idx = RandVec(rng, size_t(qb_d * idx_h_d * idx_d_d), -0.5f, 0.5f);
+        const auto w_idx = RandVec(rng, size_t(qb_d * idx_h_d), -0.5f, 0.5f);
+        const auto kpool_f = RandVec(rng, size_t(max_nb * idx_d_d), -0.5f, 0.5f);
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+          uint32_t u = 0;
+          std::memcpy(&u, &f, 4);
+          return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+        std::vector<uint16_t> kpool_b(kpool_f.size());
+        for (size_t i = 0; i < kpool_f.size(); ++i) kpool_b[i] = f32_to_bf16(kpool_f[i]);
+        DevBuf<float> dq_i(q_idx), dw_i(w_idx), dsc_ref(size_t(qb_d * stride_d)), dsc_wmma(size_t(qb_d * stride_d));
+        DevBuf<uint16_t> dkp(kpool_b);
+        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(max_nb), dim3(256), 0, nullptr, dq_i.ptr, dw_i.ptr,
+                           dkp.ptr, qb_d, pos0_d, kp_d, max_nb, stride_d, idx_h_d, idx_d_d, dsc_ref.ptr);
+        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16Kernel, dim3((max_nb + 63) / 64, qb_d), dim3(256), 0, nullptr,
+                           dq_i.ptr, dw_i.ptr, dkp.ptr, qb_d, pos0_d, kp_d, max_nb, stride_d, dsc_wmma.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto href = dsc_ref.ToHost();
+        const auto hwmma = dsc_wmma.ToHost();
+        float max_d = 0.0f;
+        for (int q = 0; q < qb_d; ++q) {
+          const int nb_q = (pos0_d + q + 1 + kp_d - 1) / kp_d;
+          for (int b = 0; b < nb_q; ++b) {
+            max_d = std::max(max_d, std::fabs(href[size_t(q) * stride_d + b] - hwmma[size_t(q) * stride_d + b]));
+          }
+        }
+        CheckParity("Phase 7 DSA ScoreBlocks WMMA BF16 (32h x 128d)", max_d, 2.0e-2f);
+      }
+
+      // Phase 7: 8-wave 64x128 LinearF16Wmma + Fused KdaFbLogDecayWmma parity vs F16 CPU reference.
+      {
+        const int T_f = 70, in_f = 64, nh_f = 4, hd_f = 128, kw_f = nh_f * hd_f;
+        const auto x_f = RandVec(rng, size_t(T_f * in_f), -0.4f, 0.4f);
+        const auto w_f = RandVec(rng, size_t(kw_f * in_f), -0.3f, 0.3f);
+        const auto alog_f = RandVec(rng, size_t(nh_f), -1.0f, 0.2f);
+        const auto dtb_f = RandVec(rng, size_t(kw_f), -0.5f, 0.5f);
+        std::vector<__half> w_fh(w_f.size());
+        for (size_t i = 0; i < w_f.size(); ++i) w_fh[i] = __float2half(w_f[i]);
+        std::vector<float> cpu_lin(size_t(T_f * kw_f), 0.0f), cpu_lg(size_t(T_f * kw_f), 0.0f);
+        for (int t = 0; t < T_f; ++t) {
+          for (int o = 0; o < kw_f; ++o) {
+            float acc = 0.0f;
+            for (int k = 0; k < in_f; ++k) {
+              acc += __half2float(__float2half(x_f[size_t(t) * in_f + k])) * __half2float(w_fh[size_t(o) * in_f + k]);
+            }
+            cpu_lin[size_t(t) * kw_f + o] = acc;
+            const int h = o / hd_f;
+            const float xv = acc + dtb_f[o];
+            const float sp = (xv > 20.0f) ? xv : ((xv < -20.0f) ? std::exp(xv) : std::log1p(std::exp(xv)));
+            cpu_lg[size_t(t) * kw_f + o] = std::max(-5.0f, -std::exp(alog_f[h]) * sp);
+          }
+        }
+        DevBuf<float> dx_f(x_f), dalog(alog_f), ddtb(dtb_f), dlin(size_t(T_f * kw_f)), dlg(size_t(T_f * kw_f));
+        DevBuf<__half> dw_f(w_fh);
+        hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, dim3((kw_f + 127) / 128, (T_f + 63) / 64), dim3(256), 0, nullptr,
+                           dw_f.ptr, dx_f.ptr, T_f, kw_f, in_f, dlin.ptr);
+        hipLaunchKernelGGL(Glm5NextKdaFbLogDecayWmmaKernel, dim3((kw_f + 127) / 128, (T_f + 63) / 64), dim3(256), 0,
+                           nullptr, dw_f.ptr, dx_f.ptr, dalog.ptr, ddtb.ptr, T_f, in_f, nh_f, hd_f, 0, -5.0f, dlg.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity("Phase 7 LinearF16Wmma 64x128 (T=70, O=512)", MaxAbsDiff(cpu_lin, dlin.ToHost()), 5.0e-3f);
+        CheckParity("Phase 7 KdaFbLogDecayWmma 64x128 (T=70, kw=512)", MaxAbsDiff(cpu_lg, dlg.ToHost()), 5.0e-3f);
+      }
+
+      // Phase 7: Multi-slot 1-launch KdaDecodeGateNormBatchBf16Kernel vs 1-slot kernel (bit-exact 0.0f!).
+      {
+        const int B_k = 4, tc_k = 4, T_k = B_k * tc_k, nh_k = 4, hd_k = 128, kw_k = nh_k * hd_k;
+        const auto qk = RandVec(rng, size_t(T_k * kw_k), -0.3f, 0.3f);
+        const auto kk = RandVec(rng, size_t(T_k * kw_k), -0.3f, 0.3f);
+        const auto vk = RandVec(rng, size_t(T_k * kw_k), -0.3f, 0.3f);
+        const auto lgk = RandVec(rng, size_t(T_k * kw_k), -1.0f, -0.05f);
+        const auto bk = RandVec(rng, size_t(T_k * nh_k), 0.1f, 0.9f);
+        const auto gk = RandVec(rng, size_t(T_k * kw_k), -0.5f, 0.5f);
+        const auto onk = RandVec(rng, size_t(hd_k), 0.8f, 1.2f);
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+          uint32_t u = 0;
+          std::memcpy(&u, &f, 4);
+          return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+        std::vector<uint16_t> s_init(size_t(nh_k * hd_k * hd_k));
+        for (size_t i = 0; i < s_init.size(); ++i) s_init[i] = f32_to_bf16(0.01f * float((i % 17) - 8));
+        DevBuf<float> dqk(qk), dkk(kk), dvk(vk), dlgk(lgk), dbk(bk), dgk(gk), donk(onk);
+        DevBuf<float> dout_ref(size_t(T_k * kw_k)), dout_bat(size_t(T_k * kw_k));
+        DevBuf<uint16_t> ds_ref0(s_init), ds_ref1(s_init), ds_ref2(s_init), ds_ref3(s_init);
+        DevBuf<uint16_t> ds_bat0(s_init), ds_bat1(s_init), ds_bat2(s_init), ds_bat3(s_init);
+        uint16_t* s_refs[4] = {ds_ref0.ptr, ds_ref1.ptr, ds_ref2.ptr, ds_ref3.ptr};
+        uint16_t* s_bats[4] = {ds_bat0.ptr, ds_bat1.ptr, ds_bat2.ptr, ds_bat3.ptr};
+        const float sc_k = 1.0f / std::sqrt(float(hd_k));
+        Glm5NextKdaBatchSlotArgs kargs{};
+        for (int b = 0; b < B_k; ++b) {
+          const int off_b = b * tc_k;
+          hipLaunchKernelGGL(Glm5NextKdaDecodeGateNormBf16Kernel, dim3(nh_k), dim3(128), 0, nullptr,
+                             dqk.ptr + size_t(off_b) * kw_k, dkk.ptr + size_t(off_b) * kw_k,
+                             dvk.ptr + size_t(off_b) * kw_k, dlgk.ptr + size_t(off_b) * kw_k,
+                             dbk.ptr + size_t(off_b) * nh_k, dgk.ptr + size_t(off_b) * kw_k, donk.ptr, tc_k, nh_k, hd_k,
+                             1, sc_k, 1e-6f, s_refs[b], dout_ref.ptr + size_t(off_b) * kw_k, nullptr, nullptr, nullptr);
+          kargs.state_bf16[b] = s_bats[b];
+          kargs.off[b] = off_b;
+          kargs.tc[b] = tc_k;
+        }
+        hipLaunchKernelGGL(Glm5NextKdaDecodeGateNormBatchBf16Kernel, dim3(nh_k, B_k), dim3(128), 0, nullptr,
+                           dqk.ptr, dkk.ptr, dvk.ptr, dlgk.ptr, dbk.ptr, dgk.ptr, donk.ptr, kargs, B_k, nh_k, hd_k, 1,
+                           sc_k, 1e-6f, dout_bat.ptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CheckParity("Phase 7 KdaDecodeGateNormBatch B=4 bit-exact", MaxAbsDiff(dout_ref.ToHost(), dout_bat.ToHost()), 0.0f);
+      }
 
       // Single-pass F16 mHC prefill vs multi-pass F16 mHC prefill parity.
       const int Tm = 20, Mm = 4, Dm = 128, out_m = 2 * Mm + Mm * Mm;
