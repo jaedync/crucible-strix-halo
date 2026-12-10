@@ -238,8 +238,10 @@ void LaunchGlm5NextAddInplace(float* dst, const float* src, size_t n, hipStream_
 std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const std::vector<int>& tokens,
                                         const std::vector<float>* image_embeds, const std::vector<int>* image_slot_map,
                                         Glm5NextDeviceState& st, Glm5NextDeviceWorkspace& ws, bool last_row_only,
-                                        bool warm_mtp, hipStream_t stream) {
-  return Glm5NextForwardTokensGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp, stream);
+                                        bool warm_mtp, hipStream_t stream,
+                                        const Glm5NextKdaRollbackBuffer* verify_snap) {
+  return Glm5NextForwardTokensGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp, stream,
+                                  verify_snap);
 }
 
 std::vector<float> RunGlm5NextBatchedDecodeTu(const Glm5NextDeviceWeights& dw,

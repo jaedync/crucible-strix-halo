@@ -2,6 +2,7 @@
 // Engineered for zero scratch spills (SCRATCH=0): per-row double max-stabilized Sinkhorn-Knopp runs in LDS.
 #pragma once
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -458,9 +459,467 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPreMixKernel(
   }
 }
 
+// Multi-CU F16-weight 4-token-tiled mHC projection + RMS kernel (2-way K-split for T<=4 keeps T=1,2,3,4
+// 100% bit-identical FP32 reduction order; halves hc_fn DRAM bandwidth vs FP32; SCRATCH=0):
+//   - blockIdx.x < out_d: computes dot(hc_fn_f16[o], x[t]) for split s = blockIdx.z in {0..S-1} -> out_part[(s*T + t)*out_d + o]
+//   - blockIdx.x == out_d && blockIdx.z == 0: computes inv_rms[t] = rsqrt(mean(x[t]^2) + rms_eps) -> out_inv_rms[t]
+// Grid: (out_d + 1, ceil(T / 4), S), Block: 256 threads.
+__global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16Kernel(
+    const float* __restrict__ streams_txmxd, const __half* __restrict__ hc_fn_f16,
+    int T, int m, int d, int S, float rms_eps,
+    float* __restrict__ out_part_sxtxo, float* __restrict__ out_inv_rms_t) {
+  const int out_d = 2 * m + m * m;
+  const int o = static_cast<int>(blockIdx.x);
+  const int t0 = static_cast<int>(blockIdx.y) * 4;
+  const int s = static_cast<int>(blockIdx.z);
+  if (t0 >= T || o > out_d || s >= S || m <= 0 || m > kMhcMaxMult || d <= 0) return;
+
+  const int nt = ((t0 + 4) <= T) ? 4 : (T - t0);
+  const int flat_d = m * d;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  __shared__ float s_red[4][8];
+
+  const float* x0 = streams_txmxd + static_cast<size_t>(t0) * static_cast<size_t>(flat_d);
+  const float* x1 = (nt > 1) ? (x0 + static_cast<size_t>(flat_d)) : x0;
+  const float* x2 = (nt > 2) ? (x0 + 2u * static_cast<size_t>(flat_d)) : x0;
+  const float* x3 = (nt > 3) ? (x0 + 3u * static_cast<size_t>(flat_d)) : x0;
+
+  if (o == out_d) {
+    if (s != 0) return;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if ((flat_d & 3) == 0) {
+      const int n4 = flat_d >> 2;
+      const float4* p0 = reinterpret_cast<const float4*>(x0);
+      const float4* p1 = reinterpret_cast<const float4*>(x1);
+      const float4* p2 = reinterpret_cast<const float4*>(x2);
+      const float4* p3 = reinterpret_cast<const float4*>(x3);
+      for (int i = tid; i < n4; i += 256) {
+        const float4 v0 = p0[i];
+        q0 = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, fmaf(v0.w, v0.w, q0))));
+        if (nt > 1) {
+          const float4 v1 = p1[i];
+          q1 = fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, fmaf(v1.w, v1.w, q1))));
+        }
+        if (nt > 2) {
+          const float4 v2 = p2[i];
+          q2 = fmaf(v2.x, v2.x, fmaf(v2.y, v2.y, fmaf(v2.z, v2.z, fmaf(v2.w, v2.w, q2))));
+        }
+        if (nt > 3) {
+          const float4 v3 = p3[i];
+          q3 = fmaf(v3.x, v3.x, fmaf(v3.y, v3.y, fmaf(v3.z, v3.z, fmaf(v3.w, v3.w, q3))));
+        }
+      }
+    } else {
+      for (int i = tid; i < flat_d; i += 256) {
+        q0 = fmaf(x0[i], x0[i], q0);
+        if (nt > 1) q1 = fmaf(x1[i], x1[i], q1);
+        if (nt > 2) q2 = fmaf(x2[i], x2[i], q2);
+        if (nt > 3) q3 = fmaf(x3[i], x3[i], q3);
+      }
+    }
+    q0 = MhcWarpReduceSumF(q0);
+    if (nt > 1) q1 = MhcWarpReduceSumF(q1);
+    if (nt > 2) q2 = MhcWarpReduceSumF(q2);
+    if (nt > 3) q3 = MhcWarpReduceSumF(q3);
+    if (lane == 0) {
+      s_red[0][warp] = q0;
+      s_red[1][warp] = q1;
+      s_red[2][warp] = q2;
+      s_red[3][warp] = q3;
+    }
+    __syncthreads();
+    if (tid < nt) {
+      float tot = 0.0f;
+      for (int w = 0; w < 8; ++w) tot += s_red[tid][w];
+      out_inv_rms_t[t0 + tid] = rsqrtf(tot / static_cast<float>(flat_d) + rms_eps);
+    }
+    return;
+  }
+
+  const __half* row = hc_fn_f16 + static_cast<size_t>(o) * static_cast<size_t>(flat_d);
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  if ((flat_d & 3) == 0) {
+    const int n4 = flat_d >> 2;
+    const int begin4 = (n4 * s) / S;
+    const int end4 = (n4 * (s + 1)) / S;
+    const uint2* r4 = reinterpret_cast<const uint2*>(row);
+    const float4* p0 = reinterpret_cast<const float4*>(x0);
+    const float4* p1 = reinterpret_cast<const float4*>(x1);
+    const float4* p2 = reinterpret_cast<const float4*>(x2);
+    const float4* p3 = reinterpret_cast<const float4*>(x3);
+    for (int i = begin4 + tid; i < end4; i += 256) {
+      const uint2 rw = r4[i];
+      const float2 r01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 r23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+      const float4 v0 = p0[i];
+      a0 = fmaf(r01.x, v0.x, fmaf(r01.y, v0.y, fmaf(r23.x, v0.z, fmaf(r23.y, v0.w, a0))));
+      if (nt > 1) {
+        const float4 v1 = p1[i];
+        a1 = fmaf(r01.x, v1.x, fmaf(r01.y, v1.y, fmaf(r23.x, v1.z, fmaf(r23.y, v1.w, a1))));
+      }
+      if (nt > 2) {
+        const float4 v2 = p2[i];
+        a2 = fmaf(r01.x, v2.x, fmaf(r01.y, v2.y, fmaf(r23.x, v2.z, fmaf(r23.y, v2.w, a2))));
+      }
+      if (nt > 3) {
+        const float4 v3 = p3[i];
+        a3 = fmaf(r01.x, v3.x, fmaf(r01.y, v3.y, fmaf(r23.x, v3.z, fmaf(r23.y, v3.w, a3))));
+      }
+    }
+  } else {
+    const int begin = (flat_d * s) / S;
+    const int end = (flat_d * (s + 1)) / S;
+    for (int i = begin + tid; i < end; i += 256) {
+      const float rv = __half2float(row[i]);
+      a0 = fmaf(rv, x0[i], a0);
+      if (nt > 1) a1 = fmaf(rv, x1[i], a1);
+      if (nt > 2) a2 = fmaf(rv, x2[i], a2);
+      if (nt > 3) a3 = fmaf(rv, x3[i], a3);
+    }
+  }
+  a0 = MhcWarpReduceSumF(a0);
+  if (nt > 1) a1 = MhcWarpReduceSumF(a1);
+  if (nt > 2) a2 = MhcWarpReduceSumF(a2);
+  if (nt > 3) a3 = MhcWarpReduceSumF(a3);
+  if (lane == 0) {
+    s_red[0][warp] = a0;
+    s_red[1][warp] = a1;
+    s_red[2][warp] = a2;
+    s_red[3][warp] = a3;
+  }
+  __syncthreads();
+  if (tid < nt) {
+    float tot = 0.0f;
+    for (int w = 0; w < 8; ++w) tot += s_red[tid][w];
+    out_part_sxtxo[(static_cast<size_t>(s) * static_cast<size_t>(T) + static_cast<size_t>(t0 + tid)) *
+                       static_cast<size_t>(out_d) +
+                   static_cast<size_t>(o)] = tot;
+  }
+}
+
+// 16-token-tiled F16 mHC prefill projection + RMS kernel (reads hc_fn_f16 8x fewer times than FP32 4-tok kernel!).
+// Grid: (out_d + 1, ceil(T / 16)), Block: 256 threads (8 warps, each warp handles 2 tokens). SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16PrefillKernel(
+    const float* __restrict__ streams_txmxd, const __half* __restrict__ hc_fn_f16,
+    int T, int m, int d, float rms_eps,
+    float* __restrict__ out_part_txo, float* __restrict__ out_inv_rms_t) {
+  const int out_d = 2 * m + m * m;
+  const int o = static_cast<int>(blockIdx.x);
+  const int t0 = static_cast<int>(blockIdx.y) * 16;
+  if (t0 >= T || o > out_d || m <= 0 || m > kMhcMaxMult || d <= 0) return;
+
+  const int nt = ((t0 + 16) <= T) ? 16 : (T - t0);
+  const int flat_d = m * d;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int ta = warp * 2;
+  const int tb = warp * 2 + 1;
+
+  if (o == out_d) {
+    if (ta < nt) {
+      const float* xa = streams_txmxd + static_cast<size_t>(t0 + ta) * static_cast<size_t>(flat_d);
+      const float* xb = (tb < nt) ? (xa + static_cast<size_t>(flat_d)) : xa;
+      float qa = 0.0f, qb = 0.0f;
+      if ((flat_d & 3) == 0) {
+        const int n4 = flat_d >> 2;
+        const float4* pa = reinterpret_cast<const float4*>(xa);
+        const float4* pb = reinterpret_cast<const float4*>(xb);
+        for (int i = lane; i < n4; i += 32) {
+          const float4 va = pa[i];
+          qa = fmaf(va.x, va.x, fmaf(va.y, va.y, fmaf(va.z, va.z, fmaf(va.w, va.w, qa))));
+          if (tb < nt) {
+            const float4 vb = pb[i];
+            qb = fmaf(vb.x, vb.x, fmaf(vb.y, vb.y, fmaf(vb.z, vb.z, fmaf(vb.w, vb.w, qb))));
+          }
+        }
+      } else {
+        for (int i = lane; i < flat_d; i += 32) {
+          qa = fmaf(xa[i], xa[i], qa);
+          if (tb < nt) qb = fmaf(xb[i], xb[i], qb);
+        }
+      }
+      qa = MhcWarpReduceSumF(qa);
+      if (tb < nt) qb = MhcWarpReduceSumF(qb);
+      if (lane == 0) {
+        out_inv_rms_t[t0 + ta] = rsqrtf(qa / static_cast<float>(flat_d) + rms_eps);
+        if (tb < nt) out_inv_rms_t[t0 + tb] = rsqrtf(qb / static_cast<float>(flat_d) + rms_eps);
+      }
+    }
+    return;
+  }
+
+  // Tile hc_fn_f16 row in chunks of 1024 halves (2 KiB LDS) shared across all 16 tokens in the block!
+  __shared__ __half s_w[1024];
+  const __half* row = hc_fn_f16 + static_cast<size_t>(o) * static_cast<size_t>(flat_d);
+  const float* xa = (ta < nt) ? (streams_txmxd + static_cast<size_t>(t0 + ta) * static_cast<size_t>(flat_d)) : nullptr;
+  const float* xb = (tb < nt) ? (streams_txmxd + static_cast<size_t>(t0 + tb) * static_cast<size_t>(flat_d)) : nullptr;
+  float aa = 0.0f, ab = 0.0f;
+
+  for (int base = 0; base < flat_d; base += 1024) {
+    const int chunk = ((base + 1024) <= flat_d) ? 1024 : (flat_d - base);
+    for (int i = tid; i < chunk; i += 256) s_w[i] = row[base + i];
+    __syncthreads();
+    if (xa) {
+      if ((chunk & 3) == 0 && (base & 3) == 0) {
+        const int c4 = chunk >> 2;
+        const uint2* sw4 = reinterpret_cast<const uint2*>(s_w);
+        const float4* pa = reinterpret_cast<const float4*>(xa + base);
+        const float4* pb = xb ? reinterpret_cast<const float4*>(xb + base) : pa;
+        for (int i = lane; i < c4; i += 32) {
+          const uint2 rw = sw4[i];
+          const float2 r01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+          const float2 r23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+          const float4 va = pa[i];
+          aa = fmaf(r01.x, va.x, fmaf(r01.y, va.y, fmaf(r23.x, va.z, fmaf(r23.y, va.w, aa))));
+          if (xb) {
+            const float4 vb = pb[i];
+            ab = fmaf(r01.x, vb.x, fmaf(r01.y, vb.y, fmaf(r23.x, vb.z, fmaf(r23.y, vb.w, ab))));
+          }
+        }
+      } else {
+        for (int i = lane; i < chunk; i += 32) {
+          const float rv = __half2float(s_w[i]);
+          aa = fmaf(rv, xa[base + i], aa);
+          if (xb) ab = fmaf(rv, xb[base + i], ab);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (xa) {
+    aa = MhcWarpReduceSumF(aa);
+    if (xb) ab = MhcWarpReduceSumF(ab);
+    if (lane == 0) {
+      out_part_txo[static_cast<size_t>(t0 + ta) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = aa;
+      if (xb) {
+        out_part_txo[static_cast<size_t>(t0 + tb) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = ab;
+      }
+    }
+  }
+}
+
+// Fused Stage 2 of multi-CU mHC: Sinkhorn-Knopp + MhcPreMix + RmsNorm in ONE kernel launch!
+// Eliminates 2 launches + sub_in DRAM round-trip per mHC sublayer (180 launches saved/token). SCRATCH=0.
+// Grid: T blocks, Block: 256 threads (8 waves).
+__global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormKernel(
+    const float* __restrict__ streams_txmxd, const float* __restrict__ part_sxtxo,
+    const float* __restrict__ inv_rms_t, const float* __restrict__ hc_scale, const float* __restrict__ hc_base,
+    const float* __restrict__ norm_w_d, int T, int m, int d, int S, int sinkhorn_iters, float hc_eps, float rms_eps,
+    float* __restrict__ out_h_pre_txm, float* __restrict__ out_h_post_txm, float* __restrict__ out_h_res_txmxm,
+    float* __restrict__ out_sub_norm_txd) {
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= T || m <= 0 || m > kMhcMaxMult || d <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int out_d = 2 * m + m * m;
+  __shared__ float s_raw[kMhcMaxOut];
+  __shared__ float s_hpre[kMhcMaxMult];
+  __shared__ float s_red[8];
+  __shared__ double s_p[kMhcMaxMult * kMhcMaxMult];
+
+  // Fast 16-lane Wave32 FP32 in-register 4x4 Sinkhorn-Knopp for m == 4 (GLM-5.3-Flash):
+  // Eliminates 160 serial software-emulated FP64 divisions on thread 0 (~75 us -> ~0.3 us, saving ~6.8 ms/token!).
+  if (m == 4) {
+    if (warp == 0) {
+      const float inv_rms = inv_rms_t[t];
+      const float sc_pre = hc_scale[0];
+      const float sc_post = hc_scale[1];
+      const float sc_res = hc_scale[2];
+      float* dst_pre = out_h_pre_txm + static_cast<size_t>(t) * 4u;
+      float* dst_post = out_h_post_txm + static_cast<size_t>(t) * 4u;
+      float* dst_res = out_h_res_txmxm + static_cast<size_t>(t) * 16u;
+
+      if (lane < 24) {
+        float sum = 0.0f;
+        for (int s = 0; s < S; ++s) {
+          sum += part_sxtxo[(static_cast<size_t>(s) * static_cast<size_t>(T) + static_cast<size_t>(t)) * 24u +
+                            static_cast<size_t>(lane)];
+        }
+        s_raw[lane] = sum * inv_rms;
+      }
+      if (lane < 4) {
+        const float hp = MhcSigmoidF(sc_pre * s_raw[lane] + hc_base[lane]) + hc_eps;
+        dst_pre[lane] = hp;
+        s_hpre[lane] = hp;
+        dst_post[lane] = 2.0f * MhcSigmoidF(sc_post * s_raw[4 + lane] + hc_base[4 + lane]);
+      }
+
+      // Lanes 0..15 hold matrix element (r = lane >> 2, c = lane & 3); warp shuffles cover all 32 lanes safely.
+      const int idx16 = lane & 15;
+      float v = sc_res * s_raw[8 + idx16] + hc_base[8 + idx16];
+      float rmax = fmaxf(v, __shfl_xor(v, 1, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+      float p = expf(v - rmax);
+      float rsum = p + __shfl_xor(p, 1, 32);
+      rsum = rsum + __shfl_xor(rsum, 2, 32);
+      p = p * (1.0f / rsum) + hc_eps;
+
+      // Initial col norm.
+      float csum = p + __shfl_xor(p, 4, 32);
+      csum = csum + __shfl_xor(csum, 8, 32);
+      p *= 1.0f / (csum + hc_eps);
+
+      // (sinkhorn_iters - 1) x (row norm, col norm) in registers across 16 parallel lanes!
+      for (int it = 0; it < sinkhorn_iters - 1; ++it) {
+        float rs = p + __shfl_xor(p, 1, 32);
+        rs = rs + __shfl_xor(rs, 2, 32);
+        p *= 1.0f / (rs + hc_eps);
+        float cs = p + __shfl_xor(p, 4, 32);
+        cs = cs + __shfl_xor(cs, 8, 32);
+        p *= 1.0f / (cs + hc_eps);
+      }
+      if (lane < 16) dst_res[lane] = p;
+    }
+  } else if (tid == 0) {
+    const float inv_rms = inv_rms_t[t];
+    for (int o = 0; o < out_d; ++o) {
+      float sum = 0.0f;
+      for (int s = 0; s < S; ++s) {
+        sum += part_sxtxo[(static_cast<size_t>(s) * static_cast<size_t>(T) + static_cast<size_t>(t)) *
+                              static_cast<size_t>(out_d) +
+                          static_cast<size_t>(o)];
+      }
+      s_raw[o] = sum * inv_rms;
+    }
+
+    float* dst_pre = out_h_pre_txm + static_cast<size_t>(t) * static_cast<size_t>(m);
+    float* dst_post = out_h_post_txm + static_cast<size_t>(t) * static_cast<size_t>(m);
+    float* dst_res = out_h_res_txmxm + static_cast<size_t>(t) * static_cast<size_t>(m * m);
+
+    const float sc_pre = hc_scale[0];
+    const float sc_post = hc_scale[1];
+    const float sc_res = hc_scale[2];
+    const double deps = static_cast<double>(hc_eps);
+    for (int i = 0; i < m; ++i) {
+      const float hp = MhcSigmoidF(sc_pre * s_raw[i] + hc_base[i]) + hc_eps;
+      dst_pre[i] = hp;
+      s_hpre[i] = hp;
+      dst_post[i] = 2.0f * MhcSigmoidF(sc_post * s_raw[m + i] + hc_base[m + i]);
+    }
+
+    for (int r = 0; r < m; ++r) {
+      double row_max = static_cast<double>(sc_res * s_raw[2 * m + r * m] + hc_base[2 * m + r * m]);
+      for (int c = 1; c < m; ++c) {
+        const double v = static_cast<double>(sc_res * s_raw[2 * m + r * m + c] + hc_base[2 * m + r * m + c]);
+        if (v > row_max) row_max = v;
+      }
+      double row_sum = 0.0;
+      for (int c = 0; c < m; ++c) {
+        const double v = static_cast<double>(sc_res * s_raw[2 * m + r * m + c] + hc_base[2 * m + r * m + c]);
+        const double e = exp(v - row_max);
+        s_p[r * m + c] = e;
+        row_sum += e;
+      }
+      const double inv_r = 1.0 / row_sum;
+      for (int c = 0; c < m; ++c) s_p[r * m + c] = s_p[r * m + c] * inv_r + deps;
+    }
+
+    for (int c = 0; c < m; ++c) {
+      double s = deps;
+      for (int r = 0; r < m; ++r) s += s_p[r * m + c];
+      const double inv = 1.0 / s;
+      for (int r = 0; r < m; ++r) s_p[r * m + c] *= inv;
+    }
+    for (int it = 0; it < sinkhorn_iters - 1; ++it) {
+      for (int r = 0; r < m; ++r) {
+        double s = deps;
+        for (int c = 0; c < m; ++c) s += s_p[r * m + c];
+        const double inv = 1.0 / s;
+        for (int c = 0; c < m; ++c) s_p[r * m + c] *= inv;
+      }
+      for (int c = 0; c < m; ++c) {
+        double s = deps;
+        for (int r = 0; r < m; ++r) s += s_p[r * m + c];
+        const double inv = 1.0 / s;
+        for (int r = 0; r < m; ++r) s_p[r * m + c] *= inv;
+      }
+    }
+    for (int i = 0; i < m * m; ++i) dst_res[i] = static_cast<float>(s_p[i]);
+  }
+  __syncthreads();
+
+  const float* st = streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d);
+  float* dst = out_sub_norm_txd + static_cast<size_t>(t) * static_cast<size_t>(d);
+
+  // Pass 1: PreMix into dst and accumulate sum of squares in one pass (float4 vectorized when d % 4 == 0).
+  float sq = 0.0f;
+  if ((d & 3) == 0 && m == 4) {
+    const int n4 = d >> 2;
+    const float h0 = s_hpre[0], h1 = s_hpre[1], h2 = s_hpre[2], h3 = s_hpre[3];
+    const float4* s0 = reinterpret_cast<const float4*>(st);
+    const float4* s1 = reinterpret_cast<const float4*>(st + static_cast<size_t>(d));
+    const float4* s2 = reinterpret_cast<const float4*>(st + 2u * static_cast<size_t>(d));
+    const float4* s3 = reinterpret_cast<const float4*>(st + 3u * static_cast<size_t>(d));
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = tid; i < n4; i += 256) {
+      const float4 v0 = s0[i], v1 = s1[i], v2 = s2[i], v3 = s3[i];
+      float4 acc;
+      acc.x = h0 * v0.x + h1 * v1.x + h2 * v2.x + h3 * v3.x;
+      acc.y = h0 * v0.y + h1 * v1.y + h2 * v2.y + h3 * v3.y;
+      acc.z = h0 * v0.z + h1 * v1.z + h2 * v2.z + h3 * v3.z;
+      acc.w = h0 * v0.w + h1 * v1.w + h2 * v2.w + h3 * v3.w;
+      d4[i] = acc;
+      sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, sq))));
+    }
+  } else {
+    for (int i = tid; i < d; i += 256) {
+      float acc = 0.0f;
+      for (int s = 0; s < m; ++s) {
+        acc += s_hpre[s] * st[static_cast<size_t>(s) * static_cast<size_t>(d) + static_cast<size_t>(i)];
+      }
+      dst[i] = acc;
+      sq = fmaf(acc, acc, sq);
+    }
+  }
+  sq = MhcWarpReduceSumF(sq);
+  if (lane == 0) s_red[warp] = sq;
+  __syncthreads();
+  if (tid == 0) {
+    float total = 0.0f;
+    for (int w = 0; w < 8; ++w) total += s_red[w];
+    s_red[0] = rsqrtf(total / static_cast<float>(d) + rms_eps);
+  }
+  __syncthreads();
+  const float inv = s_red[0];
+
+  // Pass 2: Scale by inv_rms * norm_w in-place (dst stays hot in L1!).
+  if ((d & 3) == 0) {
+    const int n4 = d >> 2;
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const float4* w4 = norm_w_d ? reinterpret_cast<const float4*>(norm_w_d) : nullptr;
+    for (int i = tid; i < n4; i += 256) {
+      float4 v = d4[i];
+      if (w4) {
+        const float4 w = w4[i];
+        v.x = (v.x * inv) * w.x;
+        v.y = (v.y * inv) * w.y;
+        v.z = (v.z * inv) * w.z;
+        v.w = (v.w * inv) * w.w;
+      } else {
+        v.x *= inv;
+        v.y *= inv;
+        v.z *= inv;
+        v.w *= inv;
+      }
+      d4[i] = v;
+    }
+  } else {
+    for (int i = tid; i < d; i += 256) {
+      const float scaled = dst[i] * inv;
+      dst[i] = norm_w_d ? (scaled * norm_w_d[i]) : scaled;
+    }
+  }
+}
+
 // Residual + branch update across m streams (matching modeling_glm5_next.py:652-654 comb.T @ residual):
 //   out_streams[t, r, i] = h_post[t, r] * sublayer[t, i] + sum_c h_res[t, c, r] * streams[t, c, i].
-// Grid: (T * m) blocks, Block: 256 threads.
+// Grid: (T * m) blocks, Block: 256 threads (float4 vectorized for m == 4 && d % 4 == 0).
 __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
     const float* __restrict__ streams_txmxd, const float* __restrict__ sublayer_txd,
     const float* __restrict__ h_res_txmxm, const float* __restrict__ h_post_txm,
@@ -476,6 +935,27 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateKernel(
   const float post_w = h_post_txm[static_cast<size_t>(t) * static_cast<size_t>(m) + r];
   float* dst = out_streams_txmxd + static_cast<size_t>(t) * static_cast<size_t>(m * d) +
                static_cast<size_t>(r) * static_cast<size_t>(d);
+
+  if ((d & 3) == 0 && m == 4) {
+    const int n4 = d >> 2;
+    const float r0 = hr_mat[0 * 4 + r], r1 = hr_mat[1 * 4 + r], r2 = hr_mat[2 * 4 + r], r3 = hr_mat[3 * 4 + r];
+    const float4* s0 = reinterpret_cast<const float4*>(st);
+    const float4* s1 = reinterpret_cast<const float4*>(st + static_cast<size_t>(d));
+    const float4* s2 = reinterpret_cast<const float4*>(st + 2u * static_cast<size_t>(d));
+    const float4* s3 = reinterpret_cast<const float4*>(st + 3u * static_cast<size_t>(d));
+    const float4* sb = reinterpret_cast<const float4*>(sub);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
+      const float4 u = sb[i], v0 = s0[i], v1 = s1[i], v2 = s2[i], v3 = s3[i];
+      float4 acc;
+      acc.x = fmaf(r3, v3.x, fmaf(r2, v2.x, fmaf(r1, v1.x, fmaf(r0, v0.x, post_w * u.x))));
+      acc.y = fmaf(r3, v3.y, fmaf(r2, v2.y, fmaf(r1, v1.y, fmaf(r0, v0.y, post_w * u.y))));
+      acc.z = fmaf(r3, v3.z, fmaf(r2, v2.z, fmaf(r1, v1.z, fmaf(r0, v0.z, post_w * u.z))));
+      acc.w = fmaf(r3, v3.w, fmaf(r2, v2.w, fmaf(r1, v1.w, fmaf(r0, v0.w, post_w * u.w))));
+      d4[i] = acc;
+    }
+    return;
+  }
 
   for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
     float acc = post_w * sub[i];

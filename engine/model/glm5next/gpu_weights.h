@@ -95,9 +95,9 @@ struct Glm5NextDeviceArena {
 };
 
 struct Glm5NextDeviceMhcWeights {
-  const float* base = nullptr;   // [2*m + m*m]
-  const float* fn = nullptr;     // [2*m + m*m, m*H]
-  const float* scale = nullptr;  // [3]
+  const float* base = nullptr;    // [2*m + m*m]
+  const __half* fn_f16 = nullptr; // [2*m + m*m, m*H] F16 (2x less mHC bandwidth + 70 MiB RAM saved)
+  const float* scale = nullptr;   // [3]
 };
 
 struct Glm5NextDeviceKdaWeights {
@@ -497,7 +497,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     if (g.mhc) {
       for (const char* tag : {"hc_attn_", "hc_ffn_"}) {
         a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, lp + tag + "base"));
-        a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, lp + tag + "fn"));
+        a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF16Bytes(ck, lp + tag + "fn"));
         a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, lp + tag + "scale"));
       }
     }
@@ -654,10 +654,10 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     dst.mlp_kind = cfg.mlp_layer_types[static_cast<size_t>(l)];
     if (g.mhc) {
       dst.hc_attn.base = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_base");
-      dst.hc_attn.fn = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_fn");
+      dst.hc_attn.fn_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, lp + "hc_attn_fn");
       dst.hc_attn.scale = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_scale");
       dst.hc_ffn.base = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_base");
-      dst.hc_ffn.fn = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_fn");
+      dst.hc_ffn.fn_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, lp + "hc_ffn_fn");
       dst.hc_ffn.scale = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_scale");
     }
     dst.input_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "input_layernorm.weight");

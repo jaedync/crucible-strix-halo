@@ -35,7 +35,8 @@ struct Glm5NextMtpDraftResult {
 std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const std::vector<int>& tokens,
                                         const std::vector<float>* image_embeds, const std::vector<int>* image_slot_map,
                                         Glm5NextDeviceState& st, Glm5NextDeviceWorkspace& ws, bool last_row_only,
-                                        bool warm_mtp, hipStream_t stream);
+                                        bool warm_mtp, hipStream_t stream,
+                                        const Glm5NextKdaRollbackBuffer* verify_snap = nullptr);
 
 std::vector<float> RunGlm5NextBatchedDecodeTu(const Glm5NextDeviceWeights& dw,
                                               const std::vector<Glm5NextDeviceState*>& states,
@@ -349,7 +350,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       verify_toks.insert(verify_toks.end(), drafts.begin(), drafts.end());
 
       const std::vector<float> vlogits = crucible::glm5next::RunGlm5NextForwardTu(
-          dw_, verify_toks, nullptr, nullptr, r.state, ws_, /*last_row_only=*/false, /*warm_mtp=*/false, nullptr);
+          dw_, verify_toks, nullptr, nullptr, r.state, ws_, /*last_row_only=*/false, /*warm_mtp=*/false, nullptr,
+          rollback_.get());
 
       const uint64_t base_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
       std::vector<int> emitted;
@@ -379,6 +381,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
 
       if (!done) {
+        const int H = dw_.cfg.geom.hidden_size;
         if (n_accepted == k) {
           // ALL k drafts accepted! Trunk state is already at saved_pos + k + 1 with exact ws_.mtp_trunk_h[0..k-1].
           // When MTP has its own unshared indexer (!share_mtp_idx), restore pre-draft tail/kpool + rebuild saved_pos-1
@@ -391,14 +394,24 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           crucible::glm5next::RunGlm5NextWarmAcceptedMtpBatchTu(dw_, r.state, emitted.data(), k, saved_pos, ws_,
                                                                 nullptr, anchor_rebuild);
         } else {
-          // Partial rejection at draft n_accepted: restore 2-block kpool/KDA/MTP snapshot and replay exact accepted prefix.
-          rollback_->Restore(r.state, nullptr);
-          std::vector<int> replay_toks;
-          replay_toks.reserve(static_cast<size_t>(n_accepted + 1));
-          replay_toks.push_back(r.last_token);
-          for (int a = 0; a < n_accepted; ++a) replay_toks.push_back(emitted[static_cast<size_t>(a)]);
-          (void)crucible::glm5next::RunGlm5NextForwardTu(dw_, replay_toks, nullptr, nullptr, r.state, ws_,
-                                                         /*last_row_only=*/true, /*warm_mtp=*/true, nullptr);
+          // ZERO-REPLAY partial rejection at draft n_accepted (0 <= n_accepted < k):
+          // Restore exact post-step-(n_accepted) KDA + MLA + last_hidden snapshot (< 1 ms D2D, ZERO trunk replay!).
+          rollback_->RestoreVerifyStep(n_accepted, r.state,
+                                       ws_.mtp_trunk_h + static_cast<size_t>(n_accepted) * static_cast<size_t>(H),
+                                       nullptr);
+          if (rollback_->save_mtp_idx) {
+            rollback_->RestoreMtpIdxAndPrevHidden(r.state, ws_.prev_last_hidden, nullptr);
+            crucible::glm5next::RunGlm5NextWarmAcceptedMtpBatchTu(
+                dw_, r.state, n_accepted > 0 ? emitted.data() : nullptr, n_accepted, saved_pos, ws_, nullptr,
+                r.last_token);
+          } else if (n_accepted > 0) {
+            crucible::glm5next::RunGlm5NextWarmAcceptedMtpBatchTu(dw_, r.state, emitted.data(), n_accepted, saved_pos,
+                                                                  ws_, nullptr, -1);
+          } else {
+            // Shared MTP indexer + n_accepted == 0: Layer-45 KV at saved_pos - 1 was already warmed from exact
+            // (saved_last_hidden, r.last_token) at draft step j=0! Just clamp watermark to saved_pos.
+            r.state.mtp_warmed_pos = saved_pos;
+          }
         }
       }
 
