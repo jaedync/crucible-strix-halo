@@ -36,8 +36,25 @@ pub const MAX_CONVERSATION_CACHE_MIB: i64 = 131072;
 pub const INTERLEAVE_MIN_ROWS: i64 = 300;
 /// api.MAX_ALL
 pub const MAX_ALL: &str = "max";
+/// Default served model ID when no model name is detected or passed, and backwards-compatible
+/// request alias when `--model-id` is omitted and defaults to the detected model name.
+pub const DEFAULT_MODEL_ID: &str = "crucible";
 /// request.MTP_WINDOW
 const MTP_WINDOW: i64 = crate::request::MTP_WINDOW;
+
+/// Resolve `(model_id, model_aliases)` from an optional explicit `--model-id` and `model_name`.
+/// When `--model-id` is omitted and a model name is known, serve that name and accept `"crucible"`
+/// as a backwards-compatible request alias.
+pub fn resolve_model_id(explicit: Option<&str>, model_name: &str) -> (String, Vec<String>) {
+    match explicit {
+        Some(id) => (id.to_string(), vec![]),
+        None if !model_name.is_empty() => {
+            let aliases = if model_name == DEFAULT_MODEL_ID { vec![] } else { vec![DEFAULT_MODEL_ID.into()] };
+            (model_name.to_string(), aliases)
+        }
+        None => (DEFAULT_MODEL_ID.to_string(), vec![]),
+    }
+}
 
 /// listen_url
 pub fn listen_url(host: Ip, port: i64) -> String {
@@ -324,6 +341,9 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         }
         if args.get("engine").is_none() {
             args.set("engine", Arg::Str(path_text(build.join("crucible"))));
+        }
+        if formats::is_flashnext(&ckpt) && args.str("model_name").unwrap_or_default().is_empty() {
+            args.set("model_name", Arg::Str(formats::FLASHNEXT_MODEL_NAME.into()));
         }
         return Ok(family);
     }
@@ -783,13 +803,13 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if !(1024..=65535).contains(&port) {
         return Err(m.error("--port must be in [1024,65535]"));
     }
-    let model_id = args.str("model_id").unwrap_or_default();
-    if model_id.is_empty() || model_id.chars().count() > 200 {
-        return Err(m.error("--model-id must contain 1 to 200 characters"));
-    }
     let model_name = args.str("model_name").unwrap_or_default();
     if model_name.chars().count() > 200 {
         return Err(m.error("--model-name must contain at most 200 characters"));
+    }
+    let (model_id, model_aliases) = resolve_model_id(args.str("model_id").as_deref(), &model_name);
+    if model_id.is_empty() || model_id.chars().count() > 200 {
+        return Err(m.error("--model-id must contain 1 to 200 characters"));
     }
     let mut api_key_file = args.str("api_key_file");
     if let Some(p) = api_key_file.clone() {
@@ -912,6 +932,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         content_special_tokens: args.str("content_special_tokens").unwrap_or_default(),
         model_id,
         model_name,
+        model_aliases,
         clamp_max_tokens: args.flag("clamp_max_tokens"),
         default_thinking,
         max_body_mib,
@@ -1028,6 +1049,7 @@ struct Plan {
     content_special_tokens: String,
     model_id: String,
     model_name: String,
+    model_aliases: Vec<String>,
     clamp_max_tokens: bool,
     default_thinking: bool,
     max_body_mib: i64,
@@ -1148,7 +1170,7 @@ fn serve<S: Startup>(
                 .collect(),
         ),
     };
-    let call = Call::new(vec![A::Obj(backend.clone()), A::Obj(tokenizer), A::str(&p.model_id)])
+    let mut call = Call::new(vec![A::Obj(backend.clone()), A::Obj(tokenizer), A::str(&p.model_id)])
         .kw("model_name", A::str(&p.model_name))
         .kw("clamp_max_tokens", A::bool(p.clamp_max_tokens))
         .kw("default_thinking", A::bool(p.default_thinking))
@@ -1170,6 +1192,9 @@ fn serve<S: Startup>(
         .kw("api_key", obj(&api_gate))
         .kw("lenient_fields", A::bool(p.lenient_fields))
         .kw("extend_tool_tails", A::bool(p.extend_tool_tails));
+    if !p.model_aliases.is_empty() {
+        call = call.kw("model_aliases", A::strs(&p.model_aliases));
+    }
     let service = s.service(call)?;
     let handler = s.handler_for(&service)?;
     let server = s.bind_server(p.host, p.port, &handler)?;

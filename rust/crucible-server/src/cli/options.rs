@@ -207,10 +207,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: None,
             choices: None,
-            default: Arg::Str("crucible".into()),
-            default_is_str: true,
+            default: Arg::None,
+            default_is_str: false,
             metavar: None,
-            help: None,
+            help: Some("Model ID returned by GET /v1/models (default: the detected model name, or crucible when unknown).".into()),
             required: false,
         },
         Action {

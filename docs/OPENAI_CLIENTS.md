@@ -9,7 +9,7 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 ## Connection settings
 
 - Base URL: `http://127.0.0.1:8790/v1`
-- Model: `crucible`, unless the server uses another `--model-id` name.
+- Model: the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when no model family is detected, unless `--model-id` overrides it. When `--model-id` is omitted, requests that send `"model": "crucible"` are still accepted for backwards compatibility.
 - API key: any dummy value, such as `unused`.
 - API: Chat Completions, or the Responses API with no server-side state.
 - Input: text. Images need a server started with `--vision` (base64 `data:` URLs only).

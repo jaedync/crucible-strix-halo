@@ -195,6 +195,8 @@ impl Glm5NextConfig {
 }
 
 // ---- qwen4_format ----
+pub const FLASHNEXT_MODEL_NAME: &str = "qwen3.8-flash-next";
+pub const FLASHNEXT_MODEL_TYPES: [&str; 2] = ["qwen4_exp", "qwen4_exp_text"];
 pub const QWEN4_ENGINE_NAME: &str = "crucible-qwen4";
 pub const QWEN4_MODEL_NAME: &str = "qwen4-35b-a3b";
 pub const QWEN4_DENSE_MODEL_NAME: &str = "qwen4-27b";
@@ -453,6 +455,12 @@ fn value_type_name(v: &Value) -> &'static str {
         Value::List(_) => "list",
         Value::Dict(_) => "dict",
     }
+}
+
+/// is_flashnext: config.json identifies Qwen3.8-Flash-Next (model_type qwen4_exp / qwen4_exp_text).
+pub fn is_flashnext(checkpoint: &Path) -> bool {
+    let Ok(Value::Dict(config)) = read_json(&checkpoint.join("config.json")) else { return false };
+    config.get("model_type").and_then(Value::as_str).is_some_and(|t| FLASHNEXT_MODEL_TYPES.contains(&t))
 }
 
 /// is_qwen4_moe: config.json identifies Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text, hidden_size 2048).
@@ -1452,6 +1460,11 @@ mod tests {
         assert!(!is_qwen4(&d));
         std::fs::write(d.join("config.json"), r#"{"model_type": "qwen4_exp", "hidden_size": 2048}"#).unwrap();
         assert!(!is_qwen4(&d));
+        assert!(is_flashnext(&d));
+        std::fs::write(d.join("config.json"), r#"{"model_type": "qwen4_exp_text", "hidden_size": 2560}"#).unwrap();
+        assert!(is_flashnext(&d));
+        std::fs::write(d.join("config.json"), r#"{"model_type": "qwen4_moe", "hidden_size": 2048}"#).unwrap();
+        assert!(!is_flashnext(&d));
         std::fs::remove_dir_all(d).unwrap();
         assert_eq!(
             (context_body_mib(262144), context_body_mib(32768), context_body_mib(524288), context_body_mib(1)),

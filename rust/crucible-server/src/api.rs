@@ -132,6 +132,7 @@ impl ServerDefaults {
 #[derive(Clone, Debug)]
 pub struct ValidateOptions {
     pub model: String,
+    pub model_aliases: Vec<String>,
     pub default_thinking: bool,
     pub vision: Option<Value>,
     pub vocab: i64,
@@ -153,6 +154,7 @@ impl ValidateOptions {
     pub fn new(model: &str) -> ValidateOptions {
         ValidateOptions {
             model: model.into(),
+            model_aliases: vec![],
             default_thinking: false,
             vision: None,
             vocab: VOCAB,
@@ -602,14 +604,29 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     let model_value = Value::Str(o.model.clone());
     let requested = body.get("model").unwrap_or(&model_value);
     let requested_name = requested.as_str();
-    let is_model = requested_name == Some(o.model.as_str());
-    let is_ablated_alias = !is_model && requested_name.is_some_and(|n| ablate_names.iter().any(|x| x == n));
-    let is_looped_alias =
-        !is_model && !is_ablated_alias && requested_name.is_some_and(|n| loop_names.iter().any(|x| x == n));
+    let is_canonical = requested_name == Some(o.model.as_str());
+    let is_stock_alias =
+        !is_canonical && requested_name.is_some_and(|n| o.model_aliases.iter().any(|a| !a.is_empty() && a == n));
+    let is_model = is_canonical || is_stock_alias;
+    let is_ablated_alias = !is_model
+        && requested_name.is_some_and(|n| {
+            ablate_names.iter().any(|x| x == n)
+                || o.model_aliases
+                    .iter()
+                    .any(|a| !a.is_empty() && n.strip_suffix(ablation::ABLATED_SUFFIX) == Some(a.as_str()))
+        });
+    let is_looped_alias = !is_model
+        && !is_ablated_alias
+        && requested_name.is_some_and(|n| {
+            loop_names.iter().any(|x| x == n)
+                || o.model_aliases
+                    .iter()
+                    .any(|a| !a.is_empty() && n.strip_suffix(looped::LOOPED_SUFFIX) == Some(a.as_str()))
+        });
     if !is_model && !is_ablated_alias && !is_looped_alias {
         return Err(ApiError { status: 404, ..ApiError::param(format!("The loaded model is {}.", o.model), "model") });
     }
-    let requested_name = requested_name.unwrap().to_string();
+    let requested_name = if is_stock_alias { o.model.clone() } else { requested_name.unwrap().to_string() };
     let mut ablate = is_ablated_alias;
     if body.contains_key(ablation::REQUEST_FIELD) {
         let ablated = boolean(body.get(ablation::REQUEST_FIELD), ablation::REQUEST_FIELD)?;

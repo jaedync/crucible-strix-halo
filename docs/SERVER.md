@@ -49,6 +49,10 @@ curl -sS -N http://127.0.0.1:8790/v1/chat/completions \
 
 Set `stream` to `false` for one JSON response.
 Use `GET /v1/models` to get the loaded model ID.
+By default, the served model ID is the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`,
+`qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when unknown.
+Use `--model-id NAME` to override it. When `--model-id` is omitted, requests that send `"model": "crucible"`
+continue to work for backwards compatibility.
 An engine started in request mode (`CRUCIBLE_ABLATE=<file> CRUCIBLE_ABLATE_MODE=request`) serves the stock and
 the ablated model in one process. Select the ablated mode with the model name `<served id>-abliterated` (or the
 same form of `--model-name`) or with the body field `"crucible_ablate": true`. `/v1/models` lists the ablated
