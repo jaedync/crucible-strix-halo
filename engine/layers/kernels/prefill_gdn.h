@@ -1474,6 +1474,8 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
 
   const unsigned long long tag = (unsigned long long)gen << 32;
   auto publish = [&](int done_chunks) {
+    // Drain every wave's global_store_b16 to y_ring before tid == 0 publishes prog.
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (tid == 0) {
       __hip_atomic_store(prog + h * 2 + vh, tag | (unsigned)done_chunks, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -1490,6 +1492,8 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
     __syncthreads();
+    // Invalidate GL0/GL1 on all waves before reading the partner's reused 4-slot y_ring lines.
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
   };
 
   auto gate_chunk = [&](int gc) {
