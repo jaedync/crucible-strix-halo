@@ -225,6 +225,11 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
       for (int ii = 0; ii < 64; ii += 4) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+#if defined(__clang_major__) && __clang_major__ >= 24
+        // Keep RoundBf16Rne live ranges inside each 4-element group so clang 24 does not
+        // interleave them with kq[64] across the replay loop edge (198 -> <=168 VGPRs, 7 -> 9 waves).
+        asm volatile("" : "+v"(S[ii]), "+v"(S[ii + 1]), "+v"(S[ii + 2]), "+v"(S[ii + 3]));
+#endif
         __builtin_amdgcn_sched_barrier(0);
       }
     }
@@ -369,6 +374,9 @@ __device__ __forceinline__ void PersistentGdn(ComputeContext& ct, int task, GdnA
         for (int i = 0; i < 64; i += 4) {
 #pragma unroll
           for (int e = 0; e < 4; ++e) S[i + e] = RoundBf16Rne(S[i + e]);
+#if defined(__clang_major__) && __clang_major__ >= 24
+          asm volatile("" : "+v"(S[i]), "+v"(S[i + 1]), "+v"(S[i + 2]), "+v"(S[i + 3]));
+#endif
           __builtin_amdgcn_sched_barrier(0);
         }
       }

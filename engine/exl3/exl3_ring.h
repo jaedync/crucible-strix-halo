@@ -203,18 +203,17 @@ __device__ __forceinline__ uint32_t Chunks(const LinJob& job) {
 // 32-bit words via constant address space(4) restores SMEM s_load and 0 vector global_loads.
 template <class T>
 __device__ __forceinline__ T ReadUniformDesc(const T* p, int idx) {
-  static_assert(sizeof(T) % 4 == 0 && alignof(T) >= 4);
+  static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % 4 == 0 && alignof(T) >= 4);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__clang_major__) && __clang_major__ >= 24
   using Cu = const __attribute__((address_space(4))) uint32_t;
   constexpr size_t kWords = sizeof(T) / 4;
   const Cu* src = reinterpret_cast<const Cu*>(reinterpret_cast<uintptr_t>(p + __builtin_amdgcn_readfirstlane(idx)));
-  union {
-    uint32_t w[kWords];
-    T val;
-  } u;
+  uint32_t raw[kWords];
 #pragma unroll
-  for (size_t i = 0; i < kWords; ++i) u.w[i] = src[i];
-  return u.val;
+  for (size_t i = 0; i < kWords; ++i) raw[i] = src[i];
+  T val;
+  __builtin_memcpy(&val, raw, sizeof(T));
+  return val;
 #else
   return p[idx];
 #endif

@@ -1,6 +1,6 @@
 """The private ROCm runtime: a fallback for a machine that has no HIP runtime.
 
-Crucible recommends the latest ROCm from the system (10.1 is the one tested). When a machine has none, setup can download
+Crucible recommends the latest ROCm from the system (10.2 is the one tested; runtime-pin.json remains pinned to 10.1 until an online pin refresh). When a machine has none, setup can download
 the HIP runtime into the install folder (.crucible/rocm-runtime). It needs no root and changes no system package.
 `./crucible uninstall` removes it with the install folder. A system ROCm that is installed later is used instead.
 
