@@ -45,7 +45,7 @@ class AsyncHead {
     HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
     const Group& g = groups_.at(R);
     LinInKernel<<<(g.nin + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_in, g.nin);
-    const bool ring_rows = R > 1 && g.d_front != nullptr && g.jobs[0].dst != nullptr
+    const bool ring_rows = R > 1 && g.d_front != nullptr && g.jobs[0].dst != nullptr && g.aligned_chunk
 #ifndef QWEN4_MODEL_TARGET
                            && !g.wide
 #endif

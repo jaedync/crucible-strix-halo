@@ -161,4 +161,23 @@ class LookupIndex {
   std::unordered_map<uint64_t, int> heads_;
 };
 
+// Tracks which sequence's verified logits currently live in AsyncHead::Logits().
+// Any non-overlapped target head write, Truncate(), or Reset() clears it so CopyLogits() never reads stale data.
+struct OverlapLogitsState {
+  const void* sequence = nullptr;
+  size_t length = 0;
+
+  void Set(const void* seq, size_t len) {
+    sequence = seq;
+    length = len;
+  }
+  void Clear() {
+    sequence = nullptr;
+    length = 0;
+  }
+  bool Matches(const void* seq, size_t len, int rows, int first, int max_rows) const {
+    return sequence != nullptr && sequence == seq && length == len && rows + first <= max_rows;
+  }
+};
+
 }  // namespace crucible

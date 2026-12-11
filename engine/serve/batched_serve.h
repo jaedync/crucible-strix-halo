@@ -1600,12 +1600,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
     // Keep single-stream verify spans (R = 1..SpanRows()) on the fast Engine::Forward path (A2-F4).
     engine_.SelectStream(s.slot);
     bool overlap = false;
+#ifdef QWEN4_MODEL_TARGET
     [&]<class E>(const E& e) {
       if constexpr (requires { e.CanOverlapMtp(s.mpos, int(input.size())); }) {
         overlap = input.size() > 1 && !s.ActiveSampling().HostDraw() && !s.grammar && !s.mtp_off &&
                   !s.mtp_needs_reset && s.proposal.consumed && e.CanOverlapMtp(s.mpos, int(input.size()));
       }
     }(engine_);
+#endif
     const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
     auto output = Accept(s, 0, greedy, overlap);
     if (s.resumed && s.proposal.consumed) {

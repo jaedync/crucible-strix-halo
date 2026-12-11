@@ -443,8 +443,7 @@ class Engine {
 
   void Reset() {
     sequence_->Reset();
-    overlap_logits_seq_ = nullptr;
-    overlap_logits_len_ = 0;
+    overlap_logits_.Clear();
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_) dflash2_->Reset();
 #endif
@@ -529,8 +528,7 @@ class Engine {
     DraftHead({}, true);
     draft_margin_ = INFINITY;
     overlap_.reset();
-    overlap_logits_seq_ = nullptr;
-    overlap_logits_len_ = 0;
+    overlap_logits_.Clear();
     for (auto& mark : marks_) HIP_OK(hipEventDestroy(mark.first));
     marks_.clear();
     prof_ = false;
@@ -723,13 +721,11 @@ class Engine {
         Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
         ids = overlap_->Finish(H_, R);
       }
-      overlap_logits_seq_ = sequence_;
-      overlap_logits_len_ = sequence_->hist.size();
+      overlap_logits_.Set(sequence_, sequence_->hist.size());
       FinishPleGather();
       return ids;
     }
-    overlap_logits_seq_ = nullptr;
-    overlap_logits_len_ = 0;
+    overlap_logits_.Clear();
     return Head(m_.final_hc, P, R);
   }
 
@@ -774,15 +770,7 @@ class Engine {
       Collect();
       return {};
     }
-    if (MtpLastRowMoe(R, score)) {
-      // Catch-up rows 0..R-2 populate MTP KV/index cache only; row R-1 runs full R=1 QSA + o_proj + MoE on row 0.
-      MtpAttentionLastRow(m_.mtp.L, P.L[kLayers], P1.L[kLayers], R, mpos);
-      BlockMoe(kLayers, m_.mtp.L, P1.L[kLayers], 1);
-      float* const last_row = H_ + (size_t)(R - 1) * kWide;
-      HIP_OK(hipMemcpyAsync(last_row, H_, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
-    } else {
-      Block(kLayers, m_.mtp.L, P.L[kLayers], R, mpos, 0, R);
-    }
+    RunMtpBlock(P, P1, R, mpos, MtpLastRowMoe(R, score), true);
     if (!score) {
       lookahead_.Stop();
       Collect();
@@ -844,18 +832,13 @@ class Engine {
     Mark("start");
     // Step 0: rc catch-up rows (0..rc-2 KV-only, rc-1 full R=1 on row 0).
     MtpInputFusion(P, tok_, stacks, rc);
-    if (rc > 1) {
-      MtpAttentionLastRow(m_.mtp.L, P.L[kLayers], P1.L[kLayers], rc, mpos);
-      BlockMoe(kLayers, m_.mtp.L, P1.L[kLayers], 1);
-    } else {
-      Block(kLayers, m_.mtp.L, P1.L[kLayers], 1, mpos, 0, 1);
-    }
+    RunMtpBlock(P, P1, rc, mpos, rc > 1, false);
     MtpScoreLastRow(H_, full_head, choice_);
     Mark("draft_head");
     // Steps 1..steps-1: R=1 directly from device choice_[k-1].token and H_[0].
     for (int k = 1; k < steps; ++k) {
       MtpInputFusion(P1, &choice_[k - 1].token, H_, 1);
-      Block(kLayers, m_.mtp.L, P1.L[kLayers], 1, mpos + rc + k - 1, 0, 1);
+      RunMtpBlock(P1, P1, 1, mpos + rc + k - 1, false, false);
       MtpScoreLastRow(H_, full_head, choice_ + k);
       Mark("draft_head");
     }
@@ -1005,6 +988,7 @@ class Engine {
                             ldh * sizeof(float), kWide * sizeof(float), rows, hipMemcpyDeviceToDevice, 0));
   }
   void Truncate(size_t n) {
+    overlap_logits_.Clear();
     const std::string state_error = sequence_->retained.Truncate(n);
     if (!state_error.empty()) {
       std::fprintf(stderr, "truncate state error: %s; use Reset() to start a new sequence\n", state_error.c_str());
@@ -1168,8 +1152,7 @@ class Engine {
     if (rows < 1 || first < 0 || rows + first > kPackedRows)
       throw std::runtime_error("invalid sampling logit rows");
     const bool from_overlap =
-        overlap_ && overlap_logits_seq_ == sequence_ && overlap_logits_len_ == sequence_->hist.size() &&
-        rows + first <= kMaxRows;
+        overlap_ && overlap_logits_.Matches(sequence_, sequence_->hist.size(), rows, first, kMaxRows);
     const float* base = from_overlap ? overlap_->Logits() : logits_;
     const float* host = HostLogits(base + size_t(first) * kVocab, size_t(rows) * kVocab);
     return {host, host + size_t(rows) * kVocab};
@@ -2434,8 +2417,25 @@ class Engine {
 #endif
   }
 
+  // Single one-layer MTP block driver shared by Mtp() and MtpChainGpu().
+  // When last_row_moe is true (R > 1), rows 0..R-2 populate MTP KV/index cache only and row R-1 runs R=1 QSA + MoE
+  // into H_[0] (optionally copied to H_[R-1]); otherwise runs full Block(kLayers, ...) for all R rows.
+  void RunMtpBlock(const Plans& P, const Plans& P1, int R, int mpos, bool last_row_moe, bool copy_last_row) {
+    if (last_row_moe) {
+      MtpAttentionLastRow(m_.mtp.L, P.L[kLayers], P1.L[kLayers], R, mpos);
+      BlockMoe(kLayers, m_.mtp.L, P1.L[kLayers], 1);
+      if (copy_last_row) {
+        float* const last_row = H_ + (size_t)(R - 1) * kWide;
+        HIP_OK(hipMemcpyAsync(last_row, H_, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
+      }
+    } else {
+      Block(kLayers, m_.mtp.L, P.L[kLayers], R, mpos, 0, R);
+    }
+  }
+
   // draft: the MTP head, whose rows only propose (sampling::ReplaceNonfiniteDraftIds); else a target head.
   std::vector<int> Head(const Hc& mixer, const Plans& P, int R, bool draft = false) {
+    overlap_logits_.Clear();
     HcRead(mixer, R, false);
     Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
@@ -2541,18 +2541,6 @@ class Engine {
           Job(L.gdn.z, x_, kHidden, z_, kGdnValueWidth, kEpiStore, nullptr, N)};
       const std::vector<int> a_in_front{L.gdn.qkv.front_s, L.gdn.z.front_s};
       Build(G.a_in, a_in_jobs, N, false, 0, a_in_front);
-      if (li == kLayers && R <= kMaxRows) {
-        std::vector<LinJob> kv_jobs{
-            Job(L.qsa.k, x_, kHidden, k_, kQsaKvWidth, kEpiStore, nullptr, N),
-            Job(L.qsa.v, x_, kHidden, v_, kQsaKvWidth, kEpiStore, nullptr, N),
-            Job(L.qsa.idx, x_, kHidden, idx_, kQsaIdxWidth, kEpiStore, nullptr, N)};
-        const std::vector<int> kv_front{L.qsa.k.front_s, L.qsa.v.front_s, L.qsa.idx.front_s};
-        Build(G.a_in_kv, kv_jobs, N, false, 0, kv_front, 8, -1, 0, true);
-        if (R == 1) {
-          Build(G.a_in_q, {Job(L.qsa.q, x_, kHidden, q_, kQsaQWidth, kEpiStore, nullptr, 1)}, 1, false, 0,
-                {L.qsa.q.front_s}, 8, -1, 0, true);
-        }
-      }
 #ifdef QWEN4_MODEL_TARGET
       if (CanUseVerifyWmma(a_in_jobs, a_in_front))
         G.a_in_wmma.Build(a_in_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_,
@@ -2946,6 +2934,9 @@ class Engine {
 
   template <int R>
   void HcReadR(const Hc& hc, bool inject, int offset = 0, float* rows = nullptr) {
+    // Clearing on final_hc invalidates overlap_logits_ for Prefill() and PrefillBatch() head paths too;
+    // overlapped Forward() sets overlap_logits_ only after overlap_->Finish().
+    if (&hc == &m_.final_hc) overlap_logits_.Clear();
     // offset selects one row block of a prefill chunk (the final HC); rows, when set, holds that block's stacks
     // (a bulk chunk's rows stay in pf_H_).
     float* h = rows ? rows : H_ + (size_t)offset * kWide;
@@ -3607,8 +3598,7 @@ class Engine {
   uint32_t* pdecode_bar_ = nullptr;
   uint32_t pdecode_gen_ = 0;
   bool overlap_active_ = false;
-  const SequenceState* overlap_logits_seq_ = nullptr;
-  size_t overlap_logits_len_ = 0;
+  crucible::OverlapLogitsState overlap_logits_;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
   // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).

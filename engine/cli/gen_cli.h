@@ -210,7 +210,8 @@ inline bool PublishGen(const GenOptions& o, GenResult& result, size_t first) {
 }
 
 inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vector<int>& blocks) {
-  eng.DraftHead(blocks, o.last_head != 0 || o.draft_margin > 0 || o.draft_q > 0, o.draft_dense, AdaptiveDraft(o));
+  eng.DraftHead(blocks, o.last_head != 0 || o.draft_margin > 0 || o.draft_q > 0 || o.draft_value != 0,
+                o.draft_dense, AdaptiveDraft(o));
   eng.ObserveDraft(o.ids.data(), int(o.ids.size()));
   float* const stacks = SampledScratch().stacks;
   float* const carry = SampledScratch().carry;
