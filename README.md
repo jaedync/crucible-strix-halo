@@ -5,7 +5,7 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 
 | Model family | Formats and memory | Guide and measured speed |
 |---|---|---|
-| **Qwen4-35B-A3B** | EXL3 (4.08, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · 3,625 tok/s prefill (v0.44.2), 129.6 / 376.1 tok/s 1 / 12-stream |
+| **Qwen4-35B-A3B** | EXL3 (4.08, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · 3,890 tok/s prefill (43K, v0.44.3), 129.6 / 376.1 tok/s 1 / 12-stream |
 | **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · 470 to 500 tok/s prefill, 41.7 tok/s 4-stream MTP3 (v0.44.2) |
 | **Qwen3.8-Flash-Next** | EXL3 (3.05, 4.05, 4.18 bpw) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · 1,978 tok/s prefill, 74.0 / 115.2 tok/s 1 / 4-stream (v0.40.0) |
 | **Source-build** | Qwen4-27B, Inkling-2-Mini, HY4-Flash | [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
@@ -28,7 +28,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.2 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.3 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -62,7 +62,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 
 <sub>As of v0.42.6 (Dec 4, 2026): Radeon 8060S, performance, greedy, `--spec 7 --lookup 7`.</sub>
 
-`4.08 bpw` + `1207` (`v0.43.2` to `v0.44.2`): 3,625 tok/s prefill (43K), 129.6 tok/s 1-stream code, 376.1 tok/s 12-stream ([Qwen4 guide](docs/QWEN4.md)).
+`4.08 bpw` + `1207`: 3,890 tok/s prefill (43K, v0.44.3), 129.6 tok/s 1-stream (`v0.43.2`), 376.1 tok/s 12-stream (`v0.44.1`) ([Qwen4 guide](docs/QWEN4.md)).
 
 ### GLM-5.3-Flash
 

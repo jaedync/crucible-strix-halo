@@ -3,6 +3,24 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.3 (2026-12-10)
+
+Release v0.44.3 accelerates Qwen4-35B-A3B prefill with a 24 MiB MALL-resident MoE ring buffer and clamped NaN-preserving FP16 bulk residual storage (`pf_H_`), and generalizes `README.md` and the documentation tooling for multi-model Crucible with positive provenance.
+
+### Qwen4-35B-A3B prefill
+
+- Added a 16-unit (`24 MiB <= 32 MiB` MALL) deadlock-free ring buffer for `xg`/`xu` in `PrefillMoePcFatPairKernel` with deterministic expert-major `PrefillDownItemsOrdered` (`code_43441` `3,619.4` to `3,700.0 tok/s`, `+80.6 tok/s`, `3/3` ABBA pairs, `128/128` bit-exact, `0` scratch/spills).
+- Stored the Qwen4 bulk prefill residual stream (`pf_H_`) in clamped IEEE-754 RNE FP16 (`[-65504, 65504]`, NaN-preserving via `engine/gfx1151/fp16_clamp.h`), reducing `verify:moe_combine` by `31.7%`, `verify:hc_dots` by `21.5%`, and `verify:hc_mix` by `10.7%`.
+- Measured on `Qwen4-35B-A3B` `4.08 bpw` (`--prefill 4096`, `gfx1151`, 6 drift-balanced ABBA pairs each):
+  - `code_43441`: `3,889.7 tok/s` mean (`+196.7 tok/s` / `+5.33%` over the MoE ring baseline; `+264 tok/s` over `v0.44.2`; `6/6` pairs won).
+  - `code_5079`: `3,747.8 tok/s` mean (`+172.2 tok/s` / `+4.82%`; `6/6` pairs won).
+- Parity and register gates (`gfx1151`): `CRUCIBLE_EXACT=1` `0.000000` bit-exact (`32/32`), `PrefillBlockBatch` `24/24` exact, `KL < 0.02` across `code_5079`, `code_43441`, and `prose_3669`, and `0` new scratch or spills (`tools/kernel_regs.py compare --strict`).
+
+### Multi-model README and documentation
+
+- Generalized `README.md` for all supported Crucible model families and switched README tooling (`tools/readme/readme_results.py`) to positive provenance (`As of vX.Y.Z`), with unit coverage in `tests/test_readme_results.py`.
+- Updated `docs/QWEN4.md`, `docs/GLM5.md`, `docs/LONG_CONTEXT.md` (generated `long` block), `docs/README.md`, and `docs/SERVER.md`, and recorded verified per-family model weight licenses in `docs/THIRD_PARTY.md`.
+
 ## v0.44.2 (2026-12-10)
 
 Release v0.44.2 accelerates GLM-5.3-Flash (`libcrucible_glm5next.so`, Phases 7 and 8) prefill and 4-stream concurrent MTP3 decode, speeds up Qwen4 prefill with HC/MtpWarm optimizations and a fused Chunk-64 FP16 WMMA WY/UT GDN kernel, and eliminates a draft-capture `flock` race across concurrent child spawns.
