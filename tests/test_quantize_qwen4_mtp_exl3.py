@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -239,6 +241,33 @@ class Fp8DequantTests(unittest.TestCase):
         rel_err = float(np.linalg.norm(deq - w) / np.linalg.norm(w))
         self.assertLess(rel_err, 0.04)
 
+    def test_block_scale_non_multiple_of_128_and_nonfinite_rejected(self) -> None:
+        rng = np.random.default_rng(19)
+        w = rng.standard_normal((130, 260)).astype(np.float32) * 0.2
+        scales = np.array([[0.5, 1.5, 0.25], [2.0, 0.75, 1.0]], dtype=np.float32)
+        codes = np.empty((130, 260), dtype=np.uint8)
+        for bo in range(2):
+            for bi in range(3):
+                r0, r1 = bo * 128, min((bo + 1) * 128, 130)
+                c0, c1 = bi * 128, min((bi + 1) * 128, 260)
+                codes[r0:r1, c0:c1] = _f32_to_fp8_e4m3fn(w[r0:r1, c0:c1] / scales[bo, bi])
+        deq = qmtp.dequant_fp8_block128(codes, scales)
+        self.assertEqual(deq.shape, (130, 260))
+        rel_err = float(np.linalg.norm(deq - w) / np.linalg.norm(w))
+        self.assertLess(rel_err, 0.04)
+
+        # FP8 NaN code (0x7F) rejected fail-closed.
+        bad_codes = codes.copy()
+        bad_codes[0, 0] = 0x7F
+        with self.assertRaises(qmtp.QuantizeError):
+            qmtp.dequant_fp8_block128(bad_codes, scales)
+
+        # Non-finite weight_scale_inv rejected fail-closed.
+        bad_scales = scales.copy()
+        bad_scales[0, 1] = np.inf
+        with self.assertRaises(qmtp.QuantizeError):
+            qmtp.dequant_fp8_block128(codes, bad_scales)
+
 
 class CpuExl3RoundTripTests(unittest.TestCase):
     def test_quantize_cpu_matches_exl3_ref_across_k(self) -> None:
@@ -288,6 +317,39 @@ class CpuExl3RoundTripTests(unittest.TestCase):
         w_rec = exl3_ref.reconstruct(tensors)
         self.assertTrue(np.all(np.isfinite(w_rec)))
         self.assertEqual(float(tensors["svh"][0]), 0.0)
+        self.assertEqual(float(tensors["suh"][3]), 0.0)
+        self.assertTrue(np.all(w_rec[3, :] == 0.0))
+
+        # Regression for small-magnitude matrix (1e-4) with zero input row: suh[3] must stay 0.0 and error stay small.
+        w_small = rng.standard_normal((128, 128)).astype(np.float32) * 1e-4
+        w_small[3, :] = 0.0
+        enc_small = qmtp.quantize_matrix_cpu(w_small, bits=4, seed=7, beam_width=4)
+        rec_small = exl3_ref.reconstruct(enc_small)
+        self.assertEqual(float(enc_small["suh"][3]), 0.0)
+        rel_err = float(np.linalg.norm(rec_small - w_small) / np.linalg.norm(w_small))
+        self.assertLess(rel_err, 0.25)
+
+    def test_fp16_scale_overflow_fails_closed(self) -> None:
+        rng = np.random.default_rng(17)
+        w_huge = rng.standard_normal((128, 128)).astype(np.float32) * 1e5
+        with self.assertRaises(qmtp.QuantizeError):
+            qmtp.quantize_matrix_cpu(w_huge, bits=4, seed=1, beam_width=2)
+
+    def test_beam_width_bounds_and_torch_parent_idx_dtype(self) -> None:
+        w_io = np.zeros((128, 128), dtype=np.float32)
+        for bad_bw in (0, -4, qmtp.MAX_BEAM_WIDTH + 1, True):
+            with self.assertRaises(qmtp.QuantizeError):
+                qmtp.quantize_matrix_cpu(w_io, bits=4, beam_width=bad_bw)  # type: ignore[arg-type]
+        # Verify _torch_beam_pass uses int16 parent_idx (not uint8).
+        src = inspect.getsource(qmtp._torch_beam_pass)
+        self.assertIn("parent_idx = torch.empty((256, t_count, eff_beam), dtype=torch.int16", src)
+        self.assertNotIn("parent_idx[i, :, :keep] = (top // n_cand).to(torch.uint8)", src)
+        # Verify dead helper was removed.
+        self.assertFalse(hasattr(qmtp, "_nearest_mul1_state"))
+        # Verify ExLlamaV3 half-integer K error mentions --backend torch.
+        with self.assertRaises(qmtp.QuantizeError) as ctx:
+            qmtp._quantize_group_exllamav3([w_io], bits=3.5, seeds=[0])
+        self.assertIn("--backend torch", str(ctx.exception))
 
 
 class EndToEndSidecarTests(unittest.TestCase):
@@ -383,33 +445,14 @@ class EndToEndSidecarTests(unittest.TestCase):
     def test_1207_fingerprint_preservation_with_fetch_probe(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Construct a norm tensor whose SHA-256 matches a custom 1207 map, plus verify exact byte preservation
-            # with fetch_qwen4_mtp_bf16.probe_mtp_revision using Qwen4 norm dim 2048.
-            norm_bytes = bytes((i * 37) & 0xFF for i in range(fetch_qwen4_mtp_bf16.MTP_NORM_DIM * 2))
-            norm_sha = hashlib.sha256(norm_bytes).hexdigest()
-            geom_norm2048 = qmtp.MtpGeometry(
-                hidden=2048,
-                streams=4,
-                rank=32,
-                qsa_q_width=128,
-                qsa_kv_width=128,
-                qsa_idx_width=128,
-                qsa_out_width=128,
-                head_dim=32,
-                idx_dim=32,
-                experts=0,
-                moe_inter=128,
-            )
-            # Build a tiny file with hidden=2048 only for norm check via direct _write_safetensors + probe.
-            # Also verify main() refuses unrecognized norm SHA when verify_sha256=True.
-            src = root / "in.safetensors"
+            # First confirm unrecognized norm SHA is rejected when verify_sha256=True.
+            src_bad = root / "in_bad.safetensors"
             out_dir = root / "ckpt"
             out_dir.mkdir()
-            tensors = _make_synthetic_mtp_tensors(geom=TINY_GEOM, seed=5, fp8_experts=False)
-            _write_safetensors(src, tensors)
+            _write_safetensors(src_bad, _make_synthetic_mtp_tensors(geom=TINY_GEOM, seed=5, fp8_experts=False))
             with self.assertRaises(qmtp.QuantizeError):
                 qmtp.quantize_mtp_sidecar(
-                    source=src,
+                    source=src_bad,
                     output=out_dir / "mtp4.safetensors",
                     routed_k=4,
                     shared_k=6,
@@ -421,16 +464,46 @@ class EndToEndSidecarTests(unittest.TestCase):
                     cpu_beam_width=4,
                 )
 
-            # Verify probe_mtp_revision reads preserved BF16 norm bytes verbatim from an output mtp4.safetensors.
+            # Quantize a hidden=2048 (MTP_NORM_DIM) synthetic sidecar through quantize_mtp_sidecar
+            # and verify fetch_qwen4_mtp_bf16.probe_mtp_revision detects "1207" from the quantized output.
+            norm_bytes = bytes((i * 37) & 0xFF for i in range(fetch_qwen4_mtp_bf16.MTP_NORM_DIM * 2))
+            norm_sha = hashlib.sha256(norm_bytes).hexdigest()
+            geom_norm2048 = qmtp.MtpGeometry(
+                hidden=2048,
+                streams=4,
+                rank=16,
+                qsa_q_width=128,
+                qsa_kv_width=128,
+                qsa_idx_width=128,
+                qsa_out_width=128,
+                head_dim=32,
+                idx_dim=32,
+                experts=0,
+                moe_inter=128,
+            )
+            src_2048 = root / "in_2048.safetensors"
             _write_safetensors(
-                out_dir / "mtp4.safetensors",
-                {"mtp.pre_fc_norm_embedding.weight": ("BF16", [fetch_qwen4_mtp_bf16.MTP_NORM_DIM], norm_bytes)},
+                src_2048,
+                _make_synthetic_mtp_tensors(geom=geom_norm2048, seed=15, norm_raw=norm_bytes, fp8_experts=False),
+            )
+            out_mtp = out_dir / "mtp4.safetensors"
+            qmtp.quantize_mtp_sidecar(
+                source=src_2048,
+                output=out_mtp,
+                routed_k=4,
+                shared_k=6,
+                dense_k=6,
+                fc_embedding="bf16",
+                fc_hidden="bf16",
+                backend="cpu",
+                verify_sha256=False,
+                geometry=geom_norm2048,
+                cpu_beam_width=1,
             )
             self.assertEqual(
                 fetch_qwen4_mtp_bf16.probe_mtp_revision(out_dir, norm_map={norm_sha: "1207"}),
                 "1207",
             )
-            self.assertEqual(geom_norm2048.hidden, 2048)
 
     def test_quantize_from_sharded_checkpoint_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -518,17 +591,161 @@ class EndToEndSidecarTests(unittest.TestCase):
             self.assertEqual(qmtp.main(["-o", str(out)]), 2)
             # Mutually exclusive source and --from-hf
             self.assertEqual(qmtp.main([str(Path(td) / "in.safetensors"), "--from-hf", "1207", "-o", str(out)]), 2)
-            # Invalid batch-size
+            # Invalid batch-size and cpu-beam-width
             self.assertEqual(qmtp.main(["--from-hf", "1207", "-o", str(out), "--batch-size", "0"]), 2)
+            self.assertEqual(qmtp.main(["--from-hf", "1207", "-o", str(out), "--cpu-beam-width", "0"]), 2)
+            self.assertEqual(qmtp.main(["--from-hf", "1207", "-o", str(out), "--cpu-beam-width", "40000"]), 2)
+            # Output path is a directory
+            self.assertEqual(qmtp.main(["--from-hf", "1207", "-o", td]), 1)
+            # Invalid quant plan fails BEFORE --from-hf fetch is invoked
+            with mock.patch.object(qmtp, "fetch_mtp_sidecar_from_hf", side_effect=AssertionError("should not fetch")):
+                self.assertEqual(qmtp.main(["--from-hf", "1207", "-o", str(out), "--routed-k", "9"]), 1)
+            # Dry-run with --from-hf creates zero directories under output.parent
+            nested_out = Path(td) / "nonexistent_parent" / "mtp4.safetensors"
+            good_src = Path(td) / "good.safetensors"
+            _write_safetensors(good_src, _make_synthetic_mtp_tensors(geom=TINY_GEOM, seed=2, fp8_experts=False))
+
+            def _fake_fetch(_rev, target_path, verbose=True):
+                target_path.write_bytes(good_src.read_bytes())
+                return target_path
+
+            with (
+                mock.patch.object(qmtp, "fetch_mtp_sidecar_from_hf", side_effect=_fake_fetch),
+                mock.patch.object(qmtp, "QWEN4_GEOMETRY", TINY_GEOM),
+                mock.patch.object(qmtp, "quantize_mtp_sidecar", return_value={
+                    "revision": "1207", "backend": "cpu", "routed_k": 4, "shared_k": 6, "dense_k": 6,
+                    "fc_embedding": "bf16", "fc_hidden": "bf16", "input_bytes": 100,
+                    "estimated_output_bytes": 50, "mtp_max_rows_32_eligible": True,
+                }),
+            ):
+                rc_dry = qmtp.main(["--from-hf", "1207", "-o", str(nested_out), "--backend", "cpu", "--dry-run"])
+            self.assertEqual(rc_dry, 0)
+            self.assertFalse(nested_out.parent.exists())
+
             # Corrupt / truncated safetensors input
             bad = Path(td) / "corrupt.safetensors"
             bad.write_bytes(b"\x05\x00")
             with self.assertRaises(qmtp.QuantizeError):
                 qmtp.SafetensorsReader.from_file(bad)
+            # Reject bool in shape and data_offsets
+            bool_hdr = json.dumps({"t": {"dtype": "F16", "shape": [True], "data_offsets": [False, 2]}}).encode("utf-8")
+            bad_bool = Path(td) / "bool.safetensors"
+            bad_bool.write_bytes(struct.pack("<Q", len(bool_hdr)) + bool_hdr + b"\x00\x00")
+            with self.assertRaises(qmtp.QuantizeError):
+                qmtp.SafetensorsReader.from_file(bad_bool)
             # Non-HTTPS URL rejected fail-closed
             with self.assertRaises(qmtp.QuantizeError):
                 qmtp._validate_https_url("http://example.com/model.safetensors")
             qmtp._validate_https_url("https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/96ea0a85/model.safetensors.index.json")
+
+    def test_verify_output_rejects_nonfinite_suh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "in.safetensors"
+            out = root / "out.safetensors"
+            tensors = _make_synthetic_mtp_tensors(geom=TINY_GEOM, seed=29, fp8_experts=False)
+            _write_safetensors(src, tensors)
+            qmtp.quantize_mtp_sidecar(
+                source=src,
+                output=out,
+                routed_k=4,
+                shared_k=6,
+                dense_k=6,
+                backend="cpu",
+                verify_sha256=False,
+                geometry=TINY_GEOM,
+                cpu_beam_width=1,
+            )
+            # Corrupt one suh entry to +inf and confirm _verify_output_file fails closed.
+            reader = qmtp.SafetensorsReader.from_file(out)
+            rebuilt = {}
+            for name in reader.tensor_names():
+                dt, sh, _ = reader.info(name)
+                raw = reader.read_raw(name)
+                if name == "mtp.layers.0.self_attn.q_proj.suh":
+                    arr = reader.read_numpy(name).astype(np.float16)
+                    arr[0] = np.float16(np.inf)
+                    raw = arr.tobytes()
+                rebuilt[name] = (dt, sh, raw)
+            bad_out = root / "bad_inf.safetensors"
+            _write_safetensors(bad_out, rebuilt)
+            bf16_kept, quantized = qmtp._linear_specs(
+                TINY_GEOM, routed_k=4, shared_k=6, dense_k=6, fc_embedding="bf16", fc_hidden="bf16"
+            )
+            norm_sha = hashlib.sha256(tensors["mtp.pre_fc_norm_embedding.weight"][2]).hexdigest()
+            with self.assertRaises(qmtp.QuantizeError):
+                qmtp._verify_output_file(
+                    bad_out, geom=TINY_GEOM, bf16_kept=bf16_kept, quantized=quantized, expected_norm_sha256=norm_sha
+                )
+
+
+class HttpRangeFetchHardeningTests(unittest.TestCase):
+    def test_http_get_rejects_mismatched_content_range(self) -> None:
+        class _FakeResp:
+            status = 206
+            headers = {"Content-Range": "bytes 0-3/100"}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, n=-1):
+                return b""
+
+        class _FakeOpener:
+            def open(self, req, timeout=120):
+                return _FakeResp()
+
+        with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
+            with self.assertRaises(qmtp.QuantizeError) as ctx:
+                qmtp._http_get("https://huggingface.co/test.safetensors", byte_range=(0, 7), max_bytes=8)
+            self.assertIn("Content-Range", str(ctx.exception))
+
+    def test_fetch_hf_rejects_bad_shard_names_and_corrupt_headers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "mtp4.safetensors"
+            # Bad shard filenames (traversal, query, fragment, percent, whitespace)
+            for bad_shard in ("../evil.safetensors", "a?x=1", "a#frag", "a%2fb.safetensors", "a b.safetensors"):
+                idx = json.dumps({"weight_map": {"mtp.pre_fc_norm_embedding.weight": bad_shard}}).encode("utf-8")
+                with mock.patch.object(qmtp, "_http_get", return_value=idx):
+                    with self.assertRaises(qmtp.QuantizeError):
+                        qmtp.fetch_mtp_sidecar_from_hf("1207", out, verbose=False)
+
+            good_idx = json.dumps({"weight_map": {"mtp.pre_fc_norm_embedding.weight": "shard.safetensors"}}).encode("utf-8")
+
+            # Short 8-byte header length read
+            with mock.patch.object(qmtp, "_http_get", side_effect=[good_idx, b"\x01\x02"]):
+                with self.assertRaises(qmtp.QuantizeError):
+                    qmtp.fetch_mtp_sidecar_from_hf("1207", out, verbose=False)
+
+            # Malformed JSON shard header
+            bad_json = b"{not valid json"
+            with mock.patch.object(qmtp, "_http_get", side_effect=[good_idx, struct.pack("<Q", len(bad_json)), bad_json]):
+                with self.assertRaises(qmtp.QuantizeError):
+                    qmtp.fetch_mtp_sidecar_from_hf("1207", out, verbose=False)
+
+            # Non-object JSON shard header
+            arr_json = b"[]"
+            with mock.patch.object(qmtp, "_http_get", side_effect=[good_idx, struct.pack("<Q", len(arr_json)), arr_json]):
+                with self.assertRaises(qmtp.QuantizeError):
+                    qmtp.fetch_mtp_sidecar_from_hf("1207", out, verbose=False)
+
+            # Zero-length data_offsets
+            zero_hdr = json.dumps(
+                {"mtp.pre_fc_norm_embedding.weight": {"dtype": "BF16", "shape": [0], "data_offsets": [0, 0]}}
+            ).encode("utf-8")
+            with mock.patch.object(qmtp, "_http_get", side_effect=[good_idx, struct.pack("<Q", len(zero_hdr)), zero_hdr]):
+                with self.assertRaises(qmtp.QuantizeError):
+                    qmtp.fetch_mtp_sidecar_from_hf("1207", out, verbose=False)
+
+            # Mismatched data_offsets length vs shape
+            bad_off_hdr = json.dumps(
+                {"mtp.pre_fc_norm_embedding.weight": {"dtype": "BF16", "shape": [4], "data_offsets": [0, 2]}}
+            ).encode("utf-8")
+            with mock.patch.object(
+                qmtp, "_http_get", side_effect=[good_idx, struct.pack("<Q", len(bad_off_hdr)), bad_off_hdr]
+            ):
+                with self.assertRaises(qmtp.QuantizeError):
+                    qmtp.fetch_mtp_sidecar_from_hf("1207", out, verbose=False)
 
     def test_already_exl3_input_rejected_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

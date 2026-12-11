@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -59,6 +60,8 @@ MUL1_MARKER_I32 = np.int32(MUL1_MARKER - (1 << 32))  # -2082680531
 CODEBOOK_SCALE = np.float32(1.24371088)
 MAX_INDEX_BYTES = 16 << 20
 MAX_HEADER_BYTES = 32 << 20
+MAX_RANGE_BYTES = 2 << 30
+MAX_BEAM_WIDTH = 32767
 
 # Matches engine/exl3/decode_support.h (`kSupportedDecodeK` + `kWideDecodeK` and `kSupportedMoeWidths`).
 SUPPORTED_DENSE_K = frozenset({2, 3, 4, 5, 6, 7, 8})
@@ -168,6 +171,46 @@ def _parse_fc_mode(value: str) -> str | int:
     if not isinstance(k, int) or k not in SUPPORTED_DENSE_K:
         raise QuantizeError(f"Unsupported FC projection mode {value!r}; expected 'bf16' or integer K in 2..8.")
     return k
+
+
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _validate_shard_filename(shard: object, context: str) -> str:
+    if (
+        not isinstance(shard, str)
+        or shard in ("", ".", "..")
+        or ".." in shard
+        or any(c in shard for c in ("/", "\\", "?", "#", "%"))
+        or any(ch.isspace() for ch in shard)
+    ):
+        raise QuantizeError(f"Invalid shard filename {shard!r} in {context}.")
+    return shard
+
+
+def _validate_beam_width(beam_width: int) -> int:
+    if isinstance(beam_width, bool) or not isinstance(beam_width, int) or not (1 <= beam_width <= MAX_BEAM_WIDTH):
+        raise QuantizeError(f"Beam width must be an integer in 1..{MAX_BEAM_WIDTH} (got {beam_width!r}).")
+    return beam_width
+
+
+def _resolve_backend(backend: str, routed_k: float | int) -> str:
+    if backend not in ("auto", "exllamav3", "torch", "cpu"):
+        raise QuantizeError(f"Unsupported backend {backend!r}; expected 'auto', 'exllamav3', 'torch', or 'cpu'.")
+    if backend == "auto":
+        if _exllamav3_available() and isinstance(routed_k, int):
+            return "exllamav3"
+        if _torch_gpu_available():
+            return "torch"
+        return "cpu"
+    if backend == "exllamav3" and not _exllamav3_available():
+        raise QuantizeError(
+            "Backend 'exllamav3' requested, but exllamav3 quantization extension with CUDA/ROCm GPU is not available."
+        )
+    if backend == "torch" and not _torch_gpu_available():
+        raise QuantizeError("Backend 'torch' requested, but PyTorch with CUDA/ROCm GPU is not available.")
+    return backend
 
 
 def validate_quant_plan(
@@ -289,9 +332,9 @@ class SafetensorsReader:
             offsets = info.get("data_offsets")
             if dtype not in DTYPE_ITEMSIZE:
                 raise QuantizeError(f"Unsupported dtype {dtype!r} for tensor {name!r} in {path}.")
-            if not isinstance(shape, list) or not all(isinstance(d, int) and d >= 0 for d in shape):
+            if not isinstance(shape, list) or not all(_is_nonneg_int(d) for d in shape):
                 raise QuantizeError(f"Invalid shape {shape!r} for tensor {name!r} in {path}.")
-            if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) and x >= 0 for x in offsets)):
+            if not (isinstance(offsets, list) and len(offsets) == 2 and all(_is_nonneg_int(x) for x in offsets)):
                 raise QuantizeError(f"Invalid data_offsets {offsets!r} for tensor {name!r} in {path}.")
             start, end = offsets
             expected = DTYPE_ITEMSIZE[dtype]
@@ -321,9 +364,8 @@ class SafetensorsReader:
         for name, shard in wm.items():
             if not name.startswith(prefix):
                 continue
-            if not isinstance(shard, str) or "/" in shard or "\\" in shard or shard in ("", ".", ".."):
-                raise QuantizeError(f"Invalid shard filename {shard!r} in {index_path}.")
-            shards_needed.setdefault(shard, []).append(name)
+            shard_clean = _validate_shard_filename(shard, str(index_path))
+            shards_needed.setdefault(shard_clean, []).append(name)
         if not shards_needed:
             raise QuantizeError(f"No tensors with prefix {prefix!r} found in {index_path}.")
         entries: dict[str, tuple[Path, int, str, list[int], int, int]] = {}
@@ -410,6 +452,8 @@ def _http_get(url: str, *, byte_range: tuple[int, int] | None = None, max_bytes:
     _validate_https_url(url)
     headers = {"User-Agent": "crucible-quantize-qwen4-mtp-exl3/1"}
     if byte_range is not None:
+        if byte_range[0] < 0 or byte_range[1] < byte_range[0]:
+            raise QuantizeError(f"Invalid HTTP byte range {byte_range!r} for {url}.")
         headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
     token = os.environ.get("HF_TOKEN")
     if token:
@@ -419,8 +463,15 @@ def _http_get(url: str, *, byte_range: tuple[int, int] | None = None, max_bytes:
     try:
         with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
-            if byte_range is not None and status != 206:
-                raise QuantizeError(f"Server returned HTTP {status} instead of 206 for Range request on {url}.")
+            if byte_range is not None:
+                if status != 206:
+                    raise QuantizeError(f"Server returned HTTP {status} instead of 206 for Range request on {url}.")
+                expected_cr = f"bytes {byte_range[0]}-{byte_range[1]}/"
+                content_range = resp.headers.get("Content-Range", "")
+                if not content_range.startswith(expected_cr):
+                    raise QuantizeError(
+                        f"Unexpected Content-Range {content_range!r} (expected prefix {expected_cr!r}) for {url}."
+                    )
             buf = bytearray()
             while True:
                 chunk = resp.read(1 << 20)
@@ -442,32 +493,70 @@ def fetch_mtp_sidecar_from_hf(revision: str, out_path: Path, *, verbose: bool = 
     base_url = pin["base_url"].rstrip("/")
     idx_bytes = _http_get(f"{base_url}/model.safetensors.index.json", max_bytes=MAX_INDEX_BYTES)
     try:
-        wm = json.loads(idx_bytes.decode("utf-8"))["weight_map"]
+        doc = json.loads(idx_bytes.decode("utf-8"))
+        if not isinstance(doc, dict):
+            raise TypeError("index JSON root must be an object")
+        wm = doc["weight_map"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
         raise QuantizeError(f"Invalid HF model.safetensors.index.json: {exc}") from None
+    if not isinstance(wm, dict):
+        raise QuantizeError("Invalid HF model.safetensors.index.json: weight_map must be an object.")
     by_shard: dict[str, list[str]] = {}
     for k, shard in wm.items():
-        if k.startswith("mtp."):
-            if not isinstance(shard, str) or "/" in shard or "\\" in shard or shard in ("", ".", ".."):
-                raise QuantizeError(f"Invalid shard name {shard!r} in HF index.")
-            by_shard.setdefault(shard, []).append(k)
+        if isinstance(k, str) and k.startswith("mtp."):
+            shard_clean = _validate_shard_filename(shard, "HF index")
+            by_shard.setdefault(shard_clean, []).append(k)
     if not by_shard:
         raise QuantizeError("No mtp.* tensors found in Hugging Face index.")
 
     tensors_out: dict[str, tuple[str, list[int], bytes]] = {}
     for shard, keys in sorted(by_shard.items()):
-        shard_url = f"{base_url}/{shard}"
+        shard_url = f"{base_url}/{urllib.parse.quote(shard, safe='')}"
         hl_raw = _http_get(shard_url, byte_range=(0, 7), max_bytes=8)
+        if len(hl_raw) != 8:
+            raise QuantizeError(f"Short header length read for {shard}: got {len(hl_raw)} bytes, expected 8.")
         hdr_len = struct.unpack("<Q", hl_raw)[0]
         if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
             raise QuantizeError(f"Invalid header length {hdr_len} in {shard}.")
         hdr_raw = _http_get(shard_url, byte_range=(8, 8 + hdr_len - 1), max_bytes=hdr_len)
-        hdr = json.loads(hdr_raw.decode("utf-8"))
-        ranges = sorted((hdr[k]["data_offsets"][0], hdr[k]["data_offsets"][1], k) for k in keys)
+        if len(hdr_raw) != hdr_len:
+            raise QuantizeError(f"Short header read for {shard}: got {len(hdr_raw)} bytes, expected {hdr_len}.")
+        try:
+            hdr = json.loads(hdr_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise QuantizeError(f"Corrupt safetensors header in {shard}: {exc}") from None
+        if not isinstance(hdr, dict):
+            raise QuantizeError(f"Invalid safetensors header in {shard}: expected JSON object.")
+
+        ranges: list[tuple[int, int, str]] = []
+        for k in keys:
+            info = hdr.get(k)
+            if not isinstance(info, dict):
+                raise QuantizeError(f"Missing or invalid tensor metadata for {k!r} in {shard}.")
+            dtype = info.get("dtype")
+            shape = info.get("shape")
+            offsets = info.get("data_offsets")
+            if dtype not in DTYPE_ITEMSIZE:
+                raise QuantizeError(f"Unsupported dtype {dtype!r} for {k!r} in {shard}.")
+            if not isinstance(shape, list) or not all(_is_nonneg_int(d) for d in shape):
+                raise QuantizeError(f"Invalid shape {shape!r} for {k!r} in {shard}.")
+            if not (isinstance(offsets, list) and len(offsets) == 2 and all(_is_nonneg_int(x) for x in offsets)):
+                raise QuantizeError(f"Invalid data_offsets {offsets!r} for {k!r} in {shard}.")
+            a, b = offsets
+            expected = DTYPE_ITEMSIZE[dtype]
+            for d in shape:
+                expected *= d
+            if b <= a or (b - a) != expected:
+                raise QuantizeError(
+                    f"Invalid or empty data_offsets [{a}, {b}) for {k!r} in {shard} (expected {expected} bytes)."
+                )
+            ranges.append((a, b, k))
+        ranges.sort()
+
         # Merge adjacent/close ranges (<= 64 KiB gap) to minimize HTTP round trips.
         merged: list[tuple[int, int, list[tuple[int, int, str]]]] = []
         for a, b, k in ranges:
-            if merged and a - merged[-1][1] <= 65536:
+            if merged and a - merged[-1][1] <= 65536 and (max(merged[-1][1], b) - merged[-1][0]) <= MAX_RANGE_BYTES:
                 merged[-1][2].append((a, b, k))
                 merged[-1] = (merged[-1][0], max(merged[-1][1], b), merged[-1][2])
             else:
@@ -475,6 +564,8 @@ def fetch_mtp_sidecar_from_hf(revision: str, out_path: Path, *, verbose: bool = 
         data_base = 8 + hdr_len
         for m_start, m_end, items in merged:
             nbytes = m_end - m_start
+            if nbytes <= 0 or nbytes > MAX_RANGE_BYTES:
+                raise QuantizeError(f"Invalid merged range size {nbytes} bytes on {shard}.")
             if verbose:
                 print(f"Fetching {shard}: {len(items)} tensors ({nbytes / 1e6:.2f} MB)...", file=sys.stderr)
             blob = _http_get(shard_url, byte_range=(data_base + m_start, data_base + m_end - 1), max_bytes=nbytes)
@@ -554,15 +645,6 @@ def _mul1_codebook_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     order = np.argsort(cb_f32)
     _MUL1_CB_CACHE = (cb_f32, cb_f32[order], order.astype(np.uint16))
     return _MUL1_CB_CACHE
-
-
-def _nearest_mul1_state(targets: np.ndarray) -> np.ndarray:
-    _, sorted_vals, sorted_states = _mul1_codebook_tables()
-    idx = np.searchsorted(sorted_vals, targets)
-    idx_hi = np.clip(idx, 0, 65535)
-    idx_lo = np.clip(idx - 1, 0, 65535)
-    use_lo = np.abs(targets - sorted_vals[idx_lo]) <= np.abs(sorted_vals[idx_hi] - targets)
-    return np.where(use_lo, sorted_states[idx_lo], sorted_states[idx_hi]).astype(np.uint16)
 
 
 def _bit_widths_for_k(bits: float | int) -> np.ndarray:
@@ -682,6 +764,7 @@ def _encode_tiles_beam_cpu(
     """Wrap-around tail-biting beam search over the mul1 codebook for tiles [T, 256] in tensor-core order."""
     widths = _bit_widths_for_k(bits)
     ends = np.cumsum(widths)
+    _validate_beam_width(beam_width)
     max_w = int(np.max(widths))
     eff_beam = max(1, min(beam_width, 4 if max_w >= 7 else 8 if max_w >= 5 else beam_width))
 
@@ -738,6 +821,7 @@ def quantize_matrix_cpu(
     beam_width: int = 8,
 ) -> dict[str, np.ndarray]:
     """Quantize float32 matrix W [I, O] to Crucible EXL3 mul1 tensors on CPU."""
+    _validate_beam_width(beam_width)
     w = np.asarray(weight_io, dtype=np.float32).copy()
     if w.ndim != 2:
         raise QuantizeError(f"Expected 2D matrix [I, O], got {w.shape}.")
@@ -766,11 +850,13 @@ def quantize_matrix_cpu(
     h = _had128()
     w = (w.reshape(in_dim, out_dim // HAD_SIZE, HAD_SIZE) @ h).reshape(in_dim, out_dim)
 
-    # Input-channel RMS scaling.
+    # Input-channel RMS scaling (zero input channels stay exact zero in suh).
     in_rms = np.sqrt(np.mean(w * w, axis=1))
-    in_rms = np.where(np.abs(in_rms) < 1e-30, np.float32(0.1), in_rms)
-    su = (su_sign * (in_rms / CODEBOOK_SCALE)).astype(np.float32)
+    zero_in = np.abs(in_rms) < 1e-30
+    safe_in = np.where(zero_in, np.float32(0.1), in_rms)
+    su = (su_sign * (safe_in / CODEBOOK_SCALE)).astype(np.float32)
     w /= su[:, None]
+    su[zero_in] = np.float32(0.0)
 
     # Left 128-point Sylvester Hadamard.
     w = (h @ w.reshape(in_dim // HAD_SIZE, HAD_SIZE, out_dim)).reshape(in_dim, out_dim)
@@ -805,12 +891,18 @@ def quantize_matrix_cpu(
     tiles_scaled = tiles_tc * np.float32(best_scale)
     su = su / np.float32(best_scale)
 
+    with np.errstate(over="ignore"):
+        suh = su.astype(np.float16)
+        svh = sv.astype(np.float16)
+    if not np.all(np.isfinite(suh)) or not np.all(np.isfinite(svh)):
+        raise QuantizeError("Non-finite suh/svh scale value after FP16 cast (weight magnitude overflows FP16).")
+
     syms, _ = _encode_tiles_beam_cpu(tiles_scaled, bits, beam_width=beam_width)
     trellis = _pack_tile_symbols(syms, bits).reshape(ti, to, int(16 * float(bits)))
     return {
         "trellis": trellis,
-        "suh": su.astype(np.float16),
-        "svh": sv.astype(np.float16),
+        "suh": suh,
+        "svh": svh,
         "mul1": np.array(MUL1_MARKER_I32, dtype=np.int32),
     }
 
@@ -874,7 +966,7 @@ def _torch_beam_pass(
     total_bits = int(ends[-1])
     states = s_init.to(torch.int32).unsqueeze(1)  # [T, 1]
     costs = torch.zeros((t_count, 1), dtype=torch.float32, device=device)
-    parent_idx = torch.empty((256, t_count, eff_beam), dtype=torch.uint8, device=device)
+    parent_idx = torch.empty((256, t_count, eff_beam), dtype=torch.int16, device=device)
     chosen_sym = torch.empty((256, t_count, eff_beam), dtype=torch.uint8, device=device)
     tile_ar = torch.arange(t_count, device=device).unsqueeze(1)
     cand_cache: dict[int, object] = {}
@@ -915,13 +1007,13 @@ def _torch_beam_pass(
         if keep < total_c:
             costs, top = torch.topk(cand_costs, k=keep, dim=1, largest=False, sorted=False)
             states = next_flat.gather(1, top)
-            parent_idx[i, :, :keep] = (top // n_cand).to(torch.uint8)
+            parent_idx[i, :, :keep] = (top // n_cand).to(torch.int16)
             chosen_sym[i, :, :keep] = sym_flat.gather(1, top).to(torch.uint8)
         else:
             costs = cand_costs
             states = next_flat
             top = torch.arange(total_c, device=device).view(1, total_c).expand(t_count, total_c)
-            parent_idx[i, :, :keep] = (top // n_cand).to(torch.uint8)
+            parent_idx[i, :, :keep] = (top // n_cand).to(torch.int16)
             chosen_sym[i, :, :keep] = sym_flat.to(torch.uint8)
 
     ar_t = tile_ar.squeeze(1)
@@ -952,6 +1044,7 @@ def _torch_encode_tiles_beam(
     t_total = tiles_tc.shape[0]
     widths = _bit_widths_for_k(bits)
     ends = np.cumsum(widths)
+    _validate_beam_width(beam_width)
     max_w = int(np.max(widths))
     eff_beam = max(1, min(beam_width, 4 if max_w >= 7 else 8 if max_w >= 5 else beam_width))
 
@@ -1067,9 +1160,11 @@ def _quantize_group_torch(
                 w = (w.reshape(in_dim, out_dim // HAD_SIZE, HAD_SIZE) @ h_gpu).reshape(in_dim, out_dim)
 
                 in_rms = torch.sqrt(torch.mean(w * w, dim=1))
-                in_rms = torch.where(in_rms.abs() < 1e-30, torch.full_like(in_rms, 0.1), in_rms)
-                su = su_sign * (in_rms / float(CODEBOOK_SCALE))
+                zero_in = in_rms.abs() < 1e-30
+                safe_in = torch.where(zero_in, torch.full_like(in_rms, 0.1), in_rms)
+                su = su_sign * (safe_in / float(CODEBOOK_SCALE))
                 w = w / su.unsqueeze(1)
+                su = torch.where(zero_in, torch.zeros_like(su), su)
 
                 w = (h_gpu @ w.reshape(in_dim // HAD_SIZE, HAD_SIZE, out_dim)).reshape(in_dim, out_dim)
 
@@ -1115,6 +1210,8 @@ def _quantize_group_torch(
                 reg_tiles_list.append(raw_tiles_list[m_i] * sc)
                 ti, to, svh_np = meta_list[m_i]
                 suh_np = (su_list[m_i] / sc).to(torch.float16).cpu().numpy()
+                if not np.all(np.isfinite(suh_np)) or not np.all(np.isfinite(svh_np)):
+                    raise QuantizeError("Non-finite suh/svh scale value after FP16 cast (weight magnitude overflows FP16).")
                 final_meta.append((ti, to, suh_np, svh_np))
 
             # Encode in large batches of tiles across matrices so GPU stays saturated.
@@ -1162,6 +1259,7 @@ def _exllamav3_available() -> bool:
     ext = getattr(exl3_q, "ext", None)
     return bool(
         torch.cuda.is_available()
+        and hasattr(exl3_q, "quantize_exl3")
         and ext is not None
         and hasattr(ext, "quantize_tiles")
         and hasattr(ext, "quantize_tiles_scratch")
@@ -1180,13 +1278,14 @@ def _quantize_group_exllamav3(
     """Quantize a list of same-shape [I, O] float32 matrices via ExLlamaV3 GPU LDLQ/Viterbi."""
     if not isinstance(bits, int):
         raise QuantizeError(
-            f"ExLlamaV3 GPU backend requires integer K (got K={bits}); use an integer K or --backend cpu."
+            f"ExLlamaV3 GPU backend requires integer K (got K={bits}); "
+            "use an integer K, --backend torch, or --backend cpu."
         )
     import torch  # noqa: PLC0415
-    from exllamav3.modules.quant.exl3_lib.quantize import (  # noqa: PLC0415
-        quantize_exl3,
-        quantize_exl3_batch,
-    )
+    from exllamav3.modules.quant.exl3_lib import quantize as exl3_q  # noqa: PLC0415
+
+    quantize_exl3 = exl3_q.quantize_exl3
+    quantize_exl3_batch = getattr(exl3_q, "quantize_exl3_batch", None)
 
     device = torch.device(device_str)
     results: list[dict[str, np.ndarray]] = []
@@ -1201,25 +1300,31 @@ def _quantize_group_exllamav3(
             "first_key": "mtp",
         }
 
-    if len(weights_io) == 1:
-        w_t = torch.from_numpy(np.ascontiguousarray(weights_io[0], dtype=np.float32))
-        qa = {
-            "K": bits,
-            "seed": int(seeds[0]),
-            "sigma_reg": 0.025,
-            "apply_out_scales": True,
-            "mul1": True,
-            "devices": [device_str],
+    def _pack_result(out_t: dict[str, object]) -> dict[str, np.ndarray]:
+        suh_np = out_t["suh"].detach().cpu().numpy().astype(np.float16, copy=False)
+        svh_np = out_t["svh"].detach().cpu().numpy().astype(np.float16, copy=False)
+        if not np.all(np.isfinite(suh_np)) or not np.all(np.isfinite(svh_np)):
+            raise QuantizeError("Non-finite suh/svh scale value after FP16 cast (weight magnitude overflows FP16).")
+        return {
+            "trellis": out_t["trellis"].detach().cpu().numpy().astype(np.int16, copy=False),
+            "suh": suh_np,
+            "svh": svh_np,
+            "mul1": np.array(MUL1_MARKER_I32, dtype=np.int32),
         }
-        _, _, out_t = quantize_exl3(w_t, make_h_data(), qa, return_weight_q=False)
-        results.append(
-            {
-                "trellis": out_t["trellis"].detach().cpu().numpy().astype(np.int16, copy=False),
-                "suh": out_t["suh"].detach().cpu().numpy().astype(np.float16, copy=False),
-                "svh": out_t["svh"].detach().cpu().numpy().astype(np.float16, copy=False),
-                "mul1": np.array(MUL1_MARKER_I32, dtype=np.int32),
+
+    if len(weights_io) == 1 or quantize_exl3_batch is None:
+        for w_np, s in zip(weights_io, seeds):
+            w_t = torch.from_numpy(np.ascontiguousarray(w_np, dtype=np.float32))
+            qa = {
+                "K": bits,
+                "seed": int(s),
+                "sigma_reg": 0.025,
+                "apply_out_scales": True,
+                "mul1": True,
+                "devices": [device_str],
             }
-        )
+            _, _, out_t = quantize_exl3(w_t, make_h_data(), qa, return_weight_q=False)
+            results.append(_pack_result(out_t))
         return results
 
     h_shared = make_h_data()
@@ -1239,14 +1344,7 @@ def _quantize_group_exllamav3(
         ]
         batch_out = quantize_exl3_batch(chunk_w, [h_shared] * len(chunk_w), qa_list, verbose=False)
         for _, out_t in batch_out:
-            results.append(
-                {
-                    "trellis": out_t["trellis"].detach().cpu().numpy().astype(np.int16, copy=False),
-                    "suh": out_t["suh"].detach().cpu().numpy().astype(np.float16, copy=False),
-                    "svh": out_t["svh"].detach().cpu().numpy().astype(np.float16, copy=False),
-                    "mul1": np.array(MUL1_MARKER_I32, dtype=np.int32),
-                }
-            )
+            results.append(_pack_result(out_t))
     return results
 
 
@@ -1394,7 +1492,9 @@ def write_safetensors_atomic(
     tensors: dict[str, tuple[str, list[int], bytes]],
     metadata: dict[str, str] | None = None,
 ) -> int:
-    """Write a safetensors file atomically via a temporary sibling file and os.replace."""
+    """Write a safetensors file atomically via a unique temporary sibling file and os.replace."""
+    if out_path.is_dir():
+        raise QuantizeError(f"Output path is a directory, not a file: {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     header: dict[str, object] = {}
     if metadata:
@@ -1406,9 +1506,16 @@ def write_safetensors_atomic(
         header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + len(raw)]}
         offset += len(raw)
     hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path: Path | None = None
     try:
-        with open(tmp_path, "wb") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
             f.write(struct.pack("<Q", len(hdr_bytes)))
             f.write(hdr_bytes)
             for name in names:
@@ -1417,10 +1524,11 @@ def write_safetensors_atomic(
             os.fsync(f.fileno())
         os.replace(tmp_path, out_path)
     except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     return 8 + len(hdr_bytes) + offset
 
@@ -1457,6 +1565,10 @@ def _verify_output_file(
             raise QuantizeError(f"Output trellis shape/dtype mismatch for {prefix!r}: {t_dtype} {t_shape}.")
         if su_dtype != "F16" or su_shape != [in_dim] or sv_dtype != "F16" or sv_shape != [out_dim]:
             raise QuantizeError(f"Output suh/svh shape/dtype mismatch for {prefix!r}.")
+        suh_vals = reader.read_numpy(f"{prefix}.suh")
+        svh_vals = reader.read_numpy(f"{prefix}.svh")
+        if not np.all(np.isfinite(suh_vals)) or not np.all(np.isfinite(svh_vals)):
+            raise QuantizeError(f"Output suh/svh contains non-finite values for {prefix!r}.")
         if m_dtype != "I32" or m_shape != []:
             raise QuantizeError(f"Output mul1 shape/dtype mismatch for {prefix!r}.")
         marker = struct.unpack("<I", reader.read_raw(f"{prefix}.mul1"))[0]
@@ -1485,6 +1597,9 @@ def quantize_mtp_sidecar(
     cpu_beam_width: int = 8,
 ) -> dict[str, object]:
     """Validate, quantize, and verify a Qwen4 MTP sidecar into EXL3 format."""
+    _validate_beam_width(cpu_beam_width)
+    if not dry_run and output.is_dir():
+        raise QuantizeError(f"Output path is a directory, not a file: {output}")
     rk, sk, dk, fe, fh = validate_quant_plan(
         routed_k=routed_k,
         shared_k=shared_k,
@@ -1492,22 +1607,7 @@ def quantize_mtp_sidecar(
         fc_embedding=fc_embedding,
         fc_hidden=fc_hidden,
     )
-    if backend not in ("auto", "exllamav3", "torch", "cpu"):
-        raise QuantizeError(f"Unsupported backend {backend!r}; expected 'auto', 'exllamav3', 'torch', or 'cpu'.")
-    resolved_backend = backend
-    if resolved_backend == "auto":
-        if _exllamav3_available() and isinstance(rk, int):
-            resolved_backend = "exllamav3"
-        elif _torch_gpu_available():
-            resolved_backend = "torch"
-        else:
-            resolved_backend = "cpu"
-    elif resolved_backend == "exllamav3" and not _exllamav3_available():
-        raise QuantizeError(
-            "Backend 'exllamav3' requested, but exllamav3 quantization extension with CUDA/ROCm GPU is not available."
-        )
-    elif resolved_backend == "torch" and not _torch_gpu_available():
-        raise QuantizeError("Backend 'torch' requested, but PyTorch with CUDA/ROCm GPU is not available.")
+    resolved_backend = _resolve_backend(backend, rk)
 
     reader = SafetensorsReader.from_checkpoint_dir(source) if source.is_dir() else SafetensorsReader.from_file(source)
     bf16_kept, quantized = _linear_specs(
@@ -1610,22 +1710,27 @@ def quantize_mtp_sidecar(
             )
         w_list = [_read_linear_weight_io(reader, prefix, in_dim, out_dim) for _, prefix, _, _, _ in items]
         seeds = [seed + idx * 1009 for idx, _, _, _, _ in items]
-        if resolved_backend == "exllamav3":
-            encoded_list = _quantize_group_exllamav3(
-                w_list, bits=k, seeds=seeds, device_str=device, batch_size=batch_size
-            )
-        elif resolved_backend == "torch":
-            encoded_list = _quantize_group_torch(
-                w_list, bits=k, seeds=seeds, device_str=device, beam_width=cpu_beam_width, batch_size=batch_size
-            )
-        else:
-            encoded_list = [
-                quantize_matrix_cpu(w, bits=k, seed=s, beam_width=cpu_beam_width) for w, s in zip(w_list, seeds)
-            ]
+        try:
+            if resolved_backend == "exllamav3":
+                encoded_list = _quantize_group_exllamav3(
+                    w_list, bits=k, seeds=seeds, device_str=device, batch_size=batch_size
+                )
+            elif resolved_backend == "torch":
+                encoded_list = _quantize_group_torch(
+                    w_list, bits=k, seeds=seeds, device_str=device, beam_width=cpu_beam_width, batch_size=batch_size
+                )
+            else:
+                encoded_list = [
+                    quantize_matrix_cpu(w, bits=k, seed=s, beam_width=cpu_beam_width) for w, s in zip(w_list, seeds)
+                ]
+        except RuntimeError as exc:
+            raise QuantizeError(f"{resolved_backend} backend failed on group {group_tag}: {exc}") from None
         for (_, prefix, _, _, _), enc in zip(items, encoded_list):
             trellis = np.ascontiguousarray(enc["trellis"], dtype="<i2")
             suh = np.ascontiguousarray(enc["suh"], dtype="<f2")
             svh = np.ascontiguousarray(enc["svh"], dtype="<f2")
+            if not np.all(np.isfinite(suh)) or not np.all(np.isfinite(svh)):
+                raise QuantizeError(f"Non-finite suh/svh scale value produced for {prefix!r}.")
             mul1 = np.array(MUL1_MARKER_I32, dtype="<i4")
             out_tensors[f"{prefix}.trellis"] = ("I16", list(trellis.shape), trellis.tobytes())
             out_tensors[f"{prefix}.suh"] = ("F16", list(suh.shape), suh.tobytes())
@@ -1787,22 +1892,51 @@ def main(argv: list[str] | None = None) -> int:
     if args.from_hf is not None and args.source is not None:
         print("error: source path and --from-hf are mutually exclusive", file=sys.stderr)
         return 2
+    if not args.dry_run and args.output.is_dir():
+        print(f"error: output path is a directory, not a file: {args.output}", file=sys.stderr)
+        return 1
     if not args.dry_run and args.output.exists() and not args.force:
         print(f"error: output already exists: {args.output} (pass --force to overwrite)", file=sys.stderr)
         return 1
     if args.batch_size < 1:
         print("error: --batch-size must be >= 1", file=sys.stderr)
         return 2
+    if not (1 <= args.cpu_beam_width <= MAX_BEAM_WIDTH):
+        print(f"error: --cpu-beam-width must be in 1..{MAX_BEAM_WIDTH}", file=sys.stderr)
+        return 2
 
     temp_raw: Path | None = None
     try:
+        # Validate quantization plan and backend before spending network bandwidth on --from-hf.
+        rk, _, _, _, _ = validate_quant_plan(
+            routed_k=args.routed_k,
+            shared_k=args.shared_k,
+            dense_k=args.dense_k,
+            fc_embedding=args.fc_embedding,
+            fc_hidden=args.fc_hidden,
+        )
+        _resolve_backend(args.backend, rk)
+
         if args.from_hf is not None:
             if args.save_raw_mtp is not None:
+                if args.save_raw_mtp.is_dir():
+                    raise QuantizeError(f"--save-raw-mtp is a directory, not a file: {args.save_raw_mtp}")
                 source_path = args.save_raw_mtp
                 if not source_path.is_file() or args.force:
                     fetch_mtp_sidecar_from_hf(args.from_hf, source_path, verbose=not args.quiet)
             else:
-                temp_raw = args.output.with_name(args.output.name + ".raw_mtp.tmp")
+                if args.dry_run:
+                    tmp_dir: Path | None = None
+                else:
+                    args.output.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_dir = args.output.parent
+                with tempfile.NamedTemporaryFile(
+                    dir=tmp_dir,
+                    prefix=".crucible_mtp_raw_",
+                    suffix=".safetensors",
+                    delete=False,
+                ) as tf:
+                    temp_raw = Path(tf.name)
                 source_path = fetch_mtp_sidecar_from_hf(args.from_hf, temp_raw, verbose=not args.quiet)
             revision = args.from_hf if args.revision == "auto" else args.revision
         else:
