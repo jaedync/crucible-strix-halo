@@ -79,4 +79,19 @@ constexpr int PrefillMoeRowTiles(int R) { return R >= 1024 ? 6 : 2; }
 constexpr bool PrefillHalfGroupAllowed(bool has_dst, bool fused, int wide) {
   return has_dst && fused && (wide == 0 || PrefillHalfWidthSupported(wide));
 }
+
+// Boundary rows of a 128-row HalfGemmOut tile [m0, min(m0+128, R)) that must still be written
+// to qkv_[0..4095] when streaming GdnPrepEpi computes conv1d+SiLU+L2-norm in LDS:
+// - First 4 rows of the tile (m0..m0+3): read by this tile's GdnLanesPrepQkKernel halo block (u=0..3).
+// - Last 3 rows of the tile (m0+125..m0+127): read as taps -3..-1 by the next 128-row tile's halo block.
+// - Last 16 rows of each 2,048-row core part (or R): read by GdnPrefillHistoryKernel.
+// - Last 16 rows before an interior pre-cut (cut > 0): read by GdnPrefillHistoryKernel at the cut.
+PREFILL_ITEMS_HD inline bool GdnNeedRawQkStore(int m0, int row, int R, int cut = 0) {
+  if (row - m0 < 4) return true;
+  if (m0 + 128 - row <= 3) return true;
+  const int part_end = ((row & ~2047) + 2048 < R) ? ((row & ~2047) + 2048) : R;
+  if (row >= part_end - 16) return true;
+  if (cut > 0 && row >= cut - 16 && row < cut) return true;
+  return false;
+}
 }  // namespace crucible

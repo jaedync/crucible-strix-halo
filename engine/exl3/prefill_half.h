@@ -225,6 +225,98 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   float svh[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) svh[i] = __half2float(L.svh[c + i]);
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (sizeof...(EPI) == 1) {
+    if ((epi.StreamQk(L.dst, c0) && ...)) {
+      // Streaming GDN q/k epilogue: transform 16 rows at a time in-place inside stage[0..15],
+      // keep a double-buffered 3-row carry and conv weights in LDS (preserving 240 VGPRs / 6 waves per SIMD),
+      // compute conv1d+SiLU+L2-norm directly from LDS into pf_gdn_.q/k, and store only halo/history boundary rows.
+      static_assert(2 * kStage >= (16 * kHalfStagePad + 2 * 3 * 128 + 4 * 128) * 4,
+                    "streaming GDN q/k epilogue must fit inside existing GEMM LDS");
+      float* const carry = stage + 16 * kHalfStagePad;
+      float* const cw_lds = carry + 2 * 3 * 128;
+      const float4 cwt = *reinterpret_cast<const float4*>((epi.conv, ...) + (c0 + tid) * 4);
+      cw_lds[0 * 128 + tid] = cwt.x;
+      cw_lds[1 * 128 + tid] = cwt.y;
+      cw_lds[2 * 128 + tid] = cwt.z;
+      cw_lds[3 * 128 + tid] = cwt.w;
+      const bool skip_raw = (epi.skip_qk_store && ...);
+      const int epi_R = (epi.R, ...);
+      const int epi_cut = (epi.cut, ...);
+      auto run_half = [&](auto wh_c) {
+        constexpr int wh = decltype(wh_c)::value;
+#pragma unroll
+        for (int rt = 0; rt < 4; ++rt) {
+          const int t = wh * 4 + rt;
+          const int r_base = it.m0 + t * 16;
+          if (r_base >= j.M) break;
+          if (t > 0) __syncthreads();
+          if (wr == wh) {
+#pragma unroll
+            for (int n4 = 0; n4 < 4; ++n4)
+#pragma unroll
+              for (int z = 0; z < 8; ++z)
+                stage[(2 * z + (lane >> 4)) * kHalfStagePad + wc * 64 + n4 * 16 + (lane & 15)] = acc[n4][rt][z];
+          }
+          __syncthreads();
+          float* const carry_next = carry + ((t + 1) & 1) * 3 * 128;
+#pragma unroll 1
+          for (int h = 0; h < 4; ++h) {
+            const int lr = wave * 4 + h;
+            const int row = r_base + lr;
+            if (row >= j.M) continue;  // wave-uniform: Wht128Dpp needs full waves
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = 0.f + stage[lr * kHalfStagePad + lane * 4 + i];
+            if constexpr (EP == 1) Wht128Dpp(v);
+            else Wht128(v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * svh[i];
+            const float4 v4 = make_float4(v[0], v[1], v[2], v[3]);
+            *reinterpret_cast<float4*>(stage + lr * kHalfStagePad + lane * 4) = v4;
+            if (lr >= 13) *reinterpret_cast<float4*>(carry_next + (lr - 13) * 128 + lane * 4) = v4;
+            if (!skip_raw || GdnNeedRawQkStore(it.m0, row, epi_R, epi_cut)) {
+              float* d = L.dst + (size_t)row * L.ldd + c;
+#pragma unroll
+              for (int i = 0; i < 4; ++i) d[i] = v[i];
+            }
+          }
+          __syncthreads();
+          const float* const carry_cur = carry + (t & 1) * 3 * 128;
+          const float4 cw0 = *reinterpret_cast<const float4*>(cw_lds + 0 * 128 + lane * 4);
+          const float4 cw1 = *reinterpret_cast<const float4*>(cw_lds + 1 * 128 + lane * 4);
+          const float4 cw2 = *reinterpret_cast<const float4*>(cw_lds + 2 * 128 + lane * 4);
+          const float4 cw3 = *reinterpret_cast<const float4*>(cw_lds + 3 * 128 + lane * 4);
+#pragma unroll 1
+          for (int h = 0; h < 4; ++h) {
+            const int lr = wave * 4 + h;
+            const int row = r_base + lr;
+            if (row >= j.M || (t == 0 && lr < 3)) continue;  // wave-uniform
+            float4 raw[4];
+#pragma unroll
+            for (int tap = 0; tap < 4; ++tap) {
+              const int src_lr = lr - 3 + tap;
+              const float* src_ptr = src_lr < 0 ? (carry_cur + (src_lr + 3) * 128 + lane * 4)
+                                                : (stage + src_lr * kHalfStagePad + lane * 4);
+              raw[tap] = *reinterpret_cast<const float4*>(src_ptr);
+            }
+            float x[4] = {0.f, 0.f, 0.f, 0.f};
+            x[0] += cw0.x * raw[0].x; x[1] += cw0.y * raw[0].y; x[2] += cw0.z * raw[0].z; x[3] += cw0.w * raw[0].w;
+            x[0] += cw1.x * raw[1].x; x[1] += cw1.y * raw[1].y; x[2] += cw1.z * raw[1].z; x[3] += cw1.w * raw[1].w;
+            x[0] += cw2.x * raw[2].x; x[1] += cw2.y * raw[2].y; x[2] += cw2.z * raw[2].z; x[3] += cw2.w * raw[2].w;
+            x[0] += cw3.x * raw[3].x; x[1] += cw3.y * raw[3].y; x[2] += cw3.z * raw[3].z; x[3] += cw3.w * raw[3].w;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] = Silu(x[i]);
+            (epi.StoreQkNormRow(row, c0, lane, x), ...);
+          }
+        }
+      };
+      run_half(std::integral_constant<int, 0>{});
+      run_half(std::integral_constant<int, 1>{});
+      return;
+    }
+  }
+#endif
 #pragma unroll
   for (int rt = 0; rt < 4; ++rt) {
     if (rt > 0) __syncthreads();  // the readers of the last stage are done
@@ -272,8 +364,10 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     }
   }
   if constexpr (sizeof...(EPI) == 1) {
+#ifndef QWEN4_MODEL_TARGET
     __syncthreads();  // the block's stores are visible to the whole block
     (epi.Run(L.dst, L.ldd, it.m0, min(it.m0 + 128, j.M), c0), ...);
+#endif
   }
 }
 
