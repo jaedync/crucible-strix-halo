@@ -372,6 +372,57 @@ void TestClampFp16Range() {
   assert(ClampFp16Range(-136.94f) == -136.94f);
 }
 
+void TestGdnStreamingBoundaryStore() {
+  const int row_counts[] = {
+      1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+      127, 128, 129, 135, 144, 255, 256, 257,
+      1024, 2047, 2048, 2049, 2050, 4096, 5079,
+  };
+  for (int R : row_counts) {
+    // Check standard prefill (cut == 0): every halo tap and every 2,048-row part history row must be stored.
+    std::vector<bool> stored(static_cast<size_t>(R), false);
+    int stored_count = 0;
+    for (int m0 = 0; m0 < R; m0 += 128) {
+      const int m1 = std::min(m0 + 128, R);
+      for (int row = m0; row < m1; ++row) {
+        if (GdnNeedRawQkStore(m0, row, R, 0)) {
+          stored[static_cast<size_t>(row)] = true;
+          ++stored_count;
+        }
+      }
+    }
+    for (int part0 = 0; part0 < R; part0 += 2048) {
+      const int part_end = std::min(part0 + 2048, R);
+      // 1. Halo blocks at r0 = 0, 128, ... inside this part read [r0 - 3, r0 + 3] clamped to [part0, part_end).
+      for (int r0 = part0; r0 < part_end; r0 += 128) {
+        for (int tap = -3; tap <= 3; ++tap) {
+          const int rr = r0 + tap;
+          if (rr >= part0 && rr < part_end) assert(stored[static_cast<size_t>(rr)]);
+        }
+      }
+      // 2. GdnPrefillHistoryKernel at end of each part reads [max(part0, part_end - 16), part_end).
+      const int h0 = std::max(part0, part_end - 16);
+      for (int rr = h0; rr < part_end; ++rr) assert(stored[static_cast<size_t>(rr)]);
+    }
+    // 3. Large launches must drop > 92% of dead qkv_[0..4095] stores.
+    if (R == 4096) assert(stored_count <= 288);
+  }
+
+  // Interior pre-cut (cut > 0): [max(0, cut - 16), cut) must also be stored for GdnPrefillHistoryKernel.
+  for (int R : {2050, 4096}) {
+    for (int cut : {4, 16, 100, 500, 1024, 1920, 2044}) {
+      std::vector<bool> stored(static_cast<size_t>(R), false);
+      for (int m0 = 0; m0 < R; m0 += 128) {
+        const int m1 = std::min(m0 + 128, R);
+        for (int row = m0; row < m1; ++row) {
+          if (GdnNeedRawQkStore(m0, row, R, cut)) stored[static_cast<size_t>(row)] = true;
+        }
+      }
+      for (int rr = std::max(0, cut - 16); rr < cut; ++rr) assert(stored[static_cast<size_t>(rr)]);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -382,6 +433,7 @@ int main() {
   TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants();
   TestBatchSessionMerges5079AndRespectsCacheFrontiers();
   TestClampFp16Range();
+  TestGdnStreamingBoundaryStore();
   std::printf("qwen4_prefill_fast_test: ok\n");
   return 0;
 }

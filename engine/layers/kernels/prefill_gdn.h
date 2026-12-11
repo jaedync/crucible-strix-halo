@@ -26,6 +26,11 @@ struct GdnPrefill {
   // GdnScanSgprKernel, GdnScanGateKernel), for a piece of a GdnPrepEpi part: the host offsets q and k to the piece's
   // first row and passes the part's rows. 0: chunks * 64. The other arrays keep chunks * 64 rows.
   int qk_rows = 0;
+#ifdef QWEN4_MODEL_TARGET
+  // When true, q and k store packed __half elements inside the existing q/k buffers
+  // (part stride kGdnPrepPartFloats halfs, row stride 128 halfs).
+  bool qk_fp16 = false;
+#endif
 };
 
 // The q/k prep of GdnLanesPrepQkKernel as the epilogue of the GDN input GEMM
@@ -44,11 +49,54 @@ struct GdnPrepEpi {
   float *q, *k;
   const float* conv;
   int R;             // launch rows
+#ifdef QWEN4_MODEL_TARGET
+  bool qk_fp16 = false;
+  bool skip_qk_store = false;
+  int cut = 0;
+  __device__ __forceinline__ bool StreamQk(const float* dst, int c0) const {
+    return dst == qkv && c0 < 4096;
+  }
+#endif
+  __device__ __forceinline__ void StoreQkNormRow(int row, int c0, int lane, const float x[4]) const {
+    const int kh = (c0 & 2047) >> 7;
+    const bool is_k = c0 >= 2048;
+    float t;
+    {
+      // No FMA here: in the prep kernel a lane exchange separates each square from its first add.
+      // (__fmul_rn and __fadd_rn do not stop the contraction in HIP.)
+#pragma clang fp contract(off)
+      // WaveSum over the 32 columns of a prep wave: column pairs, then lanes 1, 2, 4 apart.
+      float v = (x[0] * x[0] + x[1] * x[1]) + (x[2] * x[2] + x[3] * x[3]);
+#pragma unroll
+      for (int m = 1; m < 8; m <<= 1) v += __shfl_xor(v, m);
+      // BlockSum: the wave sums in order (the zeros of the other half do not change the value).
+      t = __shfl(v, 0);
+      t += __shfl(v, 8); t += __shfl(v, 16); t += __shfl(v, 24);
+    }
+    const int part = row >> 11, r = row & 2047, rows = min(2048, (R - (part << 11) + 63) & ~63);
+    const float inv = rsqrtf(t + kEps);
+    float op[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) op[i] = is_k ? x[i] * inv : x[i] * inv * kHadNorm;
+    const size_t idx = (size_t)part * kGdnPrepPartFloats + ((size_t)kh * rows + r) * 128 + lane * 4;
+#ifdef QWEN4_MODEL_TARGET
+    if (qk_fp16) {
+      const __half2 h01 = __floats2half2_rn(op[0], op[1]);
+      const __half2 h23 = __floats2half2_rn(op[2], op[3]);
+      uint2 u;
+      u.x = *reinterpret_cast<const uint32_t*>(&h01);
+      u.y = *reinterpret_cast<const uint32_t*>(&h23);
+      *reinterpret_cast<uint2*>(reinterpret_cast<__half*>(is_k ? k : q) + idx) = u;
+      return;
+    }
+#endif
+    const float4 o = make_float4(op[0], op[1], op[2], op[3]);
+    *reinterpret_cast<float4*>((is_k ? k : q) + idx) = o;
+  }
   __device__ void Run(const float* dst, int ldd, int m0, int m1, int c0) const {
     if (dst != qkv || c0 >= 4096) return;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, waves = blockDim.x >> 5;
-    const int c = c0 + lane * 4, kh = (c0 & 2047) >> 7;
-    const bool is_k = c0 >= 2048;
+    const int c = c0 + lane * 4;
     float cw[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -67,26 +115,7 @@ struct GdnPrepEpi {
         for (int tap = 0; tap < 4; ++tap) x[i] += cw[i][tap] * reinterpret_cast<const float*>(&raw[tap])[i];
         x[i] = Silu(x[i]);
       }
-      float t;
-      {
-        // No FMA here: in the prep kernel a lane exchange separates each square from its first add.
-        // (__fmul_rn and __fadd_rn do not stop the contraction in HIP.)
-#pragma clang fp contract(off)
-        // WaveSum over the 32 columns of a prep wave: column pairs, then lanes 1, 2, 4 apart.
-        float v = (x[0] * x[0] + x[1] * x[1]) + (x[2] * x[2] + x[3] * x[3]);
-#pragma unroll
-        for (int m = 1; m < 8; m <<= 1) v += __shfl_xor(v, m);
-        // BlockSum: the wave sums in order (the zeros of the other half do not change the value).
-        t = __shfl(v, 0);
-        t += __shfl(v, 8); t += __shfl(v, 16); t += __shfl(v, 24);
-      }
-      const int part = row >> 11, r = row & 2047, rows = min(2048, (R - (part << 11) + 63) & ~63);
-      const float inv = rsqrtf(t + kEps);
-      float4 o;
-      float* op = reinterpret_cast<float*>(&o);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) op[i] = is_k ? x[i] * inv : x[i] * inv * kHadNorm;
-      *reinterpret_cast<float4*>((is_k ? k : q) + part * kGdnPrepPartFloats + ((size_t)kh * rows + r) * 128 + lane * 4) = o;
+      StoreQkNormRow(row, c0, lane, x);
     }
   }
 };
@@ -513,6 +542,7 @@ constexpr int kGdnPrepRows = 4;
 // step and xoff: block (x, y) takes rows step*y .. step*y+3 as block kind x+xoff. The halo
 // launch (step = the input GEMM's row tile, xoff 0) fills the q/k rows that GdnPrepEpi leaves
 // out; the g/beta launch has xoff 16.
+template <bool QkFp16 = false>
 __global__ void __launch_bounds__(256) GdnLanesPrepQkKernel(GdnPrefill a, int step = kGdnPrepRows, int xoff = 0) {
   __shared__ float red[8];
   const int r0 = blockIdx.y * step, t = threadIdx.x, bx = blockIdx.x + xoff;
@@ -543,15 +573,20 @@ __global__ void __launch_bounds__(256) GdnLanesPrepQkKernel(GdnPrefill a, int st
   for (int u = 0; u < kGdnPrepRows; ++u) {
     const int r = r0 + u;
     const size_t at = ((size_t)kh * rows + r) * 128 + j;
-    if (r >= a.input.R) { (half ? a.k : a.q)[at] = 0.f; continue; }  // uniform in the block
+    if (r >= a.input.R) {
+      if constexpr (QkFp16) reinterpret_cast<__half*>(half ? a.k : a.q)[at] = __float2half_rn(0.f);
+      else (half ? a.k : a.q)[at] = 0.f;
+      continue;  // uniform in the block
+    }
     float x = 0.f;
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) x += cw[tap] * raw[u + tap];
     x = Silu(x);
     const float sq = BlockSum<256>(half ? 0.f : x * x, red);
     const float sk = BlockSum<256>(half ? x * x : 0.f, red);
-    if (half) a.k[at] = x * rsqrtf(sk + kEps);
-    else a.q[at] = x * rsqrtf(sq + kEps) * kHadNorm;
+    const float val = half ? x * rsqrtf(sk + kEps) : x * rsqrtf(sq + kEps) * kHadNorm;
+    if constexpr (QkFp16) reinterpret_cast<__half*>(half ? a.k : a.q)[at] = __float2half_rn(val);
+    else (half ? a.k : a.q)[at] = val;
   }
 }
 
@@ -1247,12 +1282,22 @@ inline void LaunchGdnPrepQk(GdnPrefill a,hipStream_t stream,int halo) {
   if (halo>0) {
 #ifndef GDN_PREP_EPI_BENCH_MUTANT
     // qk_rows: a piece of a part, whose halo rows the host prepped for the whole part (LaunchGdnPrepQkHalo).
-    if (!a.qk_rows) GdnLanesPrepQkKernel<<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+    if (!a.qk_rows) {
+#ifdef QWEN4_MODEL_TARGET
+      if (a.qk_fp16) GdnLanesPrepQkKernel<true><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+      else
+#endif
+      GdnLanesPrepQkKernel<false><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+    }
 #endif  // the bench mutant drops the halo rows: the check must fail
-    GdnLanesPrepQkKernel<<<dim3(1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a,kGdnPrepRows,16);
+    GdnLanesPrepQkKernel<false><<<dim3(1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a,kGdnPrepRows,16);
   } else {
     RequireGdnDenseQk(a);
-    GdnLanesPrepQkKernel<<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
+#ifdef QWEN4_MODEL_TARGET
+    if (a.qk_fp16) GdnLanesPrepQkKernel<true><<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
+    else
+#endif
+    GdnLanesPrepQkKernel<false><<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
   }
 }
 
@@ -1267,7 +1312,13 @@ void LaunchGdnPrepQkHalo(GdnPrefill a,hipStream_t stream,int halo) {
     std::fprintf(stderr,"GDN prep epilogue: the halo of a part needs a row tile that divides 2,048\n");
     std::abort();
   }
-  GdnLanesPrepQkKernel<<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+#ifdef QWEN4_MODEL_TARGET
+  if (a.qk_fp16) {
+    GdnLanesPrepQkKernel<true><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+    return;
+  }
+#endif
+  GdnLanesPrepQkKernel<false><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
 }
 
 #ifndef MODULAR_BUILD
@@ -1398,7 +1449,7 @@ __device__ __forceinline__ H16 LdStrided16(const __half* base, int row, int stri
 }
 }  // namespace detail_wy
 
-template <bool SiluGate = false>
+template <bool SiluGate = false, bool QkFp16 = false>
 __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
     GdnPrefill a, unsigned long long* prog, unsigned gen) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1440,6 +1491,8 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
   const size_t kbase = (size_t)(h / kGdnVPerK) * (a.qk_rows ? a.qk_rows : rows);
   const float* q_head = a.q + kbase * 128;
   const float* k_head = a.k + kbase * 128;
+  const __half* q_head_h = reinterpret_cast<const __half*>(a.q) + kbase * 128;
+  const __half* k_head_h = reinterpret_cast<const __half*>(a.k) + kbase * 128;
   const float* g_head = a.g + base;
   const float* b_head = a.beta + base;
   const int v_ch_base = 2 * kGdnKeyHeads * 128 + h * 128 + v_blk;
@@ -1578,21 +1631,33 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
     for (int p = 0; p < 4; ++p) {
       const int r = l_row0 + p * 8;
       const bool valid = r < clen;
-      const float4 k0 = valid ? *reinterpret_cast<const float4*>(k_head + (size_t)(r0 + r) * 128 + l_k0) : make_float4(0, 0, 0, 0);
-      const float4 k1 = valid ? *reinterpret_cast<const float4*>(k_head + (size_t)(r0 + r) * 128 + l_k0 + 4) : make_float4(0, 0, 0, 0);
-      const __half2 kh[4] = {__floats2half2_rn(k0.x, k0.y), __floats2half2_rn(k0.z, k0.w),
-                             __floats2half2_rn(k1.x, k1.y), __floats2half2_rn(k1.z, k1.w)};
-      *reinterpret_cast<uint4*>(s_K + r * 128 + Swiz128(r, l_k0)) = *reinterpret_cast<const uint4*>(kh);
+      if constexpr (QkFp16) {
+        const uint4 kv = valid ? *reinterpret_cast<const uint4*>(k_head_h + (size_t)(r0 + r) * 128 + l_k0)
+                               : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(s_K + r * 128 + Swiz128(r, l_k0)) = kv;
+      } else {
+        const float4 k0 = valid ? *reinterpret_cast<const float4*>(k_head + (size_t)(r0 + r) * 128 + l_k0) : make_float4(0, 0, 0, 0);
+        const float4 k1 = valid ? *reinterpret_cast<const float4*>(k_head + (size_t)(r0 + r) * 128 + l_k0 + 4) : make_float4(0, 0, 0, 0);
+        const __half2 kh[4] = {__floats2half2_rn(k0.x, k0.y), __floats2half2_rn(k0.z, k0.w),
+                               __floats2half2_rn(k1.x, k1.y), __floats2half2_rn(k1.z, k1.w)};
+        *reinterpret_cast<uint4*>(s_K + r * 128 + Swiz128(r, l_k0)) = *reinterpret_cast<const uint4*>(kh);
+      }
     }
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
       const int r = l_row0 + p * 8;
       const bool valid = r < clen;
-      const float4 q0 = valid ? *reinterpret_cast<const float4*>(q_head + (size_t)(r0 + r) * 128 + l_k0) : make_float4(0, 0, 0, 0);
-      const float4 q1 = valid ? *reinterpret_cast<const float4*>(q_head + (size_t)(r0 + r) * 128 + l_k0 + 4) : make_float4(0, 0, 0, 0);
-      const __half2 qh[4] = {__floats2half2_rn(q0.x, q0.y), __floats2half2_rn(q0.z, q0.w),
-                             __floats2half2_rn(q1.x, q1.y), __floats2half2_rn(q1.z, q1.w)};
-      *reinterpret_cast<uint4*>(s_Q + r * 128 + Swiz128(r, l_k0)) = *reinterpret_cast<const uint4*>(qh);
+      if constexpr (QkFp16) {
+        const uint4 qv = valid ? *reinterpret_cast<const uint4*>(q_head_h + (size_t)(r0 + r) * 128 + l_k0)
+                               : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(s_Q + r * 128 + Swiz128(r, l_k0)) = qv;
+      } else {
+        const float4 q0 = valid ? *reinterpret_cast<const float4*>(q_head + (size_t)(r0 + r) * 128 + l_k0) : make_float4(0, 0, 0, 0);
+        const float4 q1 = valid ? *reinterpret_cast<const float4*>(q_head + (size_t)(r0 + r) * 128 + l_k0 + 4) : make_float4(0, 0, 0, 0);
+        const __half2 qh[4] = {__floats2half2_rn(q0.x, q0.y), __floats2half2_rn(q0.z, q0.w),
+                               __floats2half2_rn(q1.x, q1.y), __floats2half2_rn(q1.z, q1.w)};
+        *reinterpret_cast<uint4*>(s_Q + r * 128 + Swiz128(r, l_k0)) = *reinterpret_cast<const uint4*>(qh);
+      }
     }
     __syncthreads();
     if (tid < BT) {
@@ -1809,7 +1874,13 @@ bool GdnWyWmmaFits() {
   static const bool fits = [] {
     hipFuncAttributes f{};
     int device = 0, wgps = 0;
-    if (hipFuncGetAttributes(&f, reinterpret_cast<const void*>(GdnPrefillWyWmmaKernel<false>)) != hipSuccess) return false;
+    if (hipFuncGetAttributes(&f, reinterpret_cast<const void*>(GdnPrefillWyWmmaKernel<false, false>)) != hipSuccess) return false;
+#ifdef QWEN4_MODEL_TARGET
+    hipFuncAttributes fh{};
+    if (hipFuncGetAttributes(&fh, reinterpret_cast<const void*>(GdnPrefillWyWmmaKernel<false, true>)) != hipSuccess) return false;
+    f.numRegs = std::max(f.numRegs, fh.numRegs);
+    f.sharedSizeBytes = std::max(f.sharedSizeBytes, fh.sharedSizeBytes);
+#endif
     if (hipGetDevice(&device) != hipSuccess) return false;
     if (hipDeviceGetAttribute(&wgps, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return false;
     const int vgpr = (f.numRegs + 15) / 16 * 16;
@@ -1831,7 +1902,11 @@ void LaunchGdnWyWmma(GdnPrefill a, unsigned long long* prog, unsigned gen, hipSt
   }
   if (a.input.R <= 0) return;
   LaunchGdnPrepQk(a, stream, halo);
-  GdnPrefillWyWmmaKernel<false><<<kGdnHeads * 2, 128, 0, stream>>>(a, prog, gen);
+#ifdef QWEN4_MODEL_TARGET
+  if (a.qk_fp16) GdnPrefillWyWmmaKernel<false, true><<<kGdnHeads * 2, 128, 0, stream>>>(a, prog, gen);
+  else
+#endif
+  GdnPrefillWyWmmaKernel<false, false><<<kGdnHeads * 2, 128, 0, stream>>>(a, prog, gen);
   GdnPrefillHistoryKernel<<<kGdnQkvWidth / 256, 256, 0, stream>>>(a);
 }
 
