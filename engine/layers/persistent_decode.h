@@ -547,9 +547,9 @@ inline void HcQ8MixR1CpuRef(const uint8_t* upq, const float* w1, const float* pa
   HcQ8MixCpuRef(upq, w1, part, pss, M, H, 1, x, post);
 }
 
-// Exact CPU simulation of the generalized grid_wgs (32/36/40-WG) PersistentHcQ8Kernel<R_MAX>:
-//   Phase 1: WGs 0..15 own primary (kc, s) groups (first 3 tile pairs + tail tile 16 with m < M skip + pss),
-//            WGs 16..grid_wgs-1 split the remaining 80 tile pairs evenly, reloading hs only on ks changes.
+// Exact CPU simulation of the generalized grid_wgs (16/32/36/40-WG) PersistentHcQ8Kernel<R_MAX>:
+//   Phase 1: WGs 0..15 own primary (kc, s) groups (all tile pairs when grid_wgs <= 16, else first 3 tile pairs,
+//            plus tail tile 16 with m < M skip + pss); WGs 16..grid_wgs-1 split remaining tile pairs evenly.
 //   Grid barrier: publishes part + pss across all grid_wgs WGs.
 //   Phase 2: Each WG computes inv + ts once and loops over strided output blocks b = bid, bid + grid_wgs, ...
 inline void PersistentHcQ8CpuRef(const uint8_t* fnq, const uint8_t* upq, const float* w1, int M, const float* H,
@@ -559,7 +559,7 @@ inline void PersistentHcQ8CpuRef(const uint8_t* fnq, const uint8_t* upq, const f
   const int tiles = (M + 15) / 16;
   const int full_pairs = tiles / 2;
   const bool has_tail = (tiles & 1) != 0;
-  const int first_pairs = full_pairs < 3 ? full_pairs : 3;
+  const int first_pairs = (grid_wgs <= 16 || full_pairs < 3) ? full_pairs : 3;
   const int per_ks_rem = full_pairs - first_pairs;
   const int total_rem = 16 * per_ks_rem;
   const _Float16* fn_scales = reinterpret_cast<const _Float16*>(fnq + Hc8ScaleOffset(M, kWide));

@@ -2963,6 +2963,7 @@ class Engine {
   void HcRead(const Hc& hc, int R, bool inject, __half* xh = nullptr, bool half_only = false,
               const float* H = nullptr, int ldh = kWide, int shape_rows = 0, bool h_fp16 = false,
               bool is_hcm = false) {
+    (void)is_hcm;
     H = H ? H : H_;
     if (half_only && !xh) std::abort();
     const int S = shape_rows ? shape_rows : R;

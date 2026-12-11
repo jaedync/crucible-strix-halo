@@ -2846,7 +2846,7 @@ __global__ void __launch_bounds__(256, 2) PersistentHcQ8Kernel(
   const int tiles = (M + 15) / 16;
   const int full_pairs = tiles / 2;
   const bool has_tail = (tiles & 1) != 0;
-  const int first_pairs = full_pairs < 3 ? full_pairs : 3;
+  const int first_pairs = (grid_wgs <= 16 || full_pairs < 3) ? full_pairs : 3;
   const int per_ks_rem = full_pairs - first_pairs;
   const int total_rem = 16 * per_ks_rem;
   const _Float16* fn_scales = reinterpret_cast<const _Float16*>(fnq + ::crucible::Hc8ScaleOffset(M, kWide));

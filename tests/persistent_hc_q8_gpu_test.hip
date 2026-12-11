@@ -114,7 +114,7 @@ int main() {
       const auto x_ref = CopyBack(d_x0, (size_t)R * kHidden);
       const auto p_ref = CopyBack(d_p0, (size_t)R * kStreams);
 
-      for (int grid_wgs : {32, 36, 40}) {
+      for (int grid_wgs : {16, 32, 36, 40}) {
         ++cases;
         HIP_OK(hipMemset(d_x1, 0, (size_t)R * kHidden * sizeof(float)));
         HIP_OK(hipMemset(d_p1, 0, (size_t)R * kStreams * sizeof(float)));

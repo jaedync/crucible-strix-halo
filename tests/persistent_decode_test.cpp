@@ -325,7 +325,7 @@ int main() {
   }
 
   // 7. Bit-exact CPU equivalence between unfused HcQ8Dots + HcQ8Mix and fused PersistentHcQ8 across R=1..8,
-  //    grid_wgs={32, 36, 40}, M={256, 260}, with poisoned dead rows 260..271 in tile 16.
+  //    grid_wgs={16, 32, 36, 40}, M={256, 260}, with poisoned dead rows 260..271 in tile 16.
   if constexpr (kHidden == 2048) {
     TestRng rng;
     std::vector<float> H(size_t(kPersistentHcQ8MaxRows) * kWide);
@@ -368,7 +368,7 @@ int main() {
         HcQ8MixCpuRef(upq.data(), w1.data(), part.data(), pss.data(), M, H.data(), R, x_unfused.data(),
                       has_post ? post_unfused.data() : nullptr);
 
-        for (int grid_wgs : {32, 36, 40}) {
+        for (int grid_wgs : {16, 32, 36, 40}) {
           std::vector<float> x_fused(size_t(R) * kHidden, 0.0f);
           std::vector<float> post_fused(size_t(R) * kStreams, 0.0f);
           PersistentHcQ8CpuRef(fnq.data(), upq.data(), w1.data(), M, H.data(), R, x_fused.data(),
