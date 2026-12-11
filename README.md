@@ -47,7 +47,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 
 - **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 96 GB memory (Qwen4-35B-A3B, Flash-Next `3.05`) or 128 GB (GLM-5.3-Flash, Flash-Next `4.05`/`4.18`).
 - **OS:** Linux x86_64. Serving needs zero Python.
-- **ROCm:** built with ROCm 7.2.4; runs on ROCm 10.1 (recommended) and 7.2.4.
+- **ROCm:** built with ROCm 10.2; runs on ROCm 10.2 (recommended), 10.1, and 7.2.4.
 - **GPU memory:** two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)).
 - **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
 

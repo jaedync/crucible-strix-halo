@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "install.sh"
 TAG = "v9.9.9"
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64"
+STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
 PACK_FOLDER = "Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6"   # a pack folder that setup makes (tests/test_sec_install.py compares the list in install.sh)
 CANARY = "ENGINE-WAS-RUN"
 REAL_GIT = shutil.which("git")
@@ -154,7 +154,7 @@ class Env:
         with gzip.GzipFile(gz, "wb", mtime=0) as f:
             f.write(raw.read_bytes())
         self.engine_sha = sha256(raw)
-        lines = ["format 1", f"tag {TAG}", f"commit {commit or self.commit}", "arch gfx1151", "rocm 7.2",
+        lines = ["format 1", f"tag {TAG}", f"commit {commit or self.commit}", "arch gfx1151", "rocm 10.2",
                  f"binary_sha256 {self.engine_sha}", f"glibc_min {glibc_min}", f"glibcxx_min {glibcxx_min}"]
         lines += [f"need {n}" for n in needs]
         (self.release / f"{STEM}.needs").write_text("\n".join(lines) + "\n")
@@ -727,17 +727,20 @@ class TargetRocmTest(InstallTestCase):
         self.assertNotIn("warn", "\n".join(ln for ln in text.lower().splitlines() if "sha256sums" not in ln))
 
     def test_the_library_name_names_the_version_when_there_is_no_version_file(self):
+        self.assertIn("HIP runtime: ROCm 10.2 (current)", self.note(lib="libamdhip64.so.7.17.26434"))
+
+    def test_the_10_1_library_name_is_also_recognized(self):
         self.assertIn("HIP runtime: ROCm 10.1 (current)", self.note(lib="libamdhip64.so.7.16.26385"))
 
     def test_another_version_is_named_with_the_tested_ones(self):
         text = self.note("7.1.0")
         self.assertIn("HIP runtime: ROCm 7.1.0", text)
-        self.assertIn("Tested: 10.1 and 7.2.4", text)
+        self.assertIn("Tested: 10.2, 10.1 and 7.2.4", text)
 
     def test_no_runtime_says_what_setup_can_do_and_does_not_stop(self):
         text = self.note(rocm=False)
         self.assertIn("HIP runtime: none found", text)
-        self.assertIn("current ROCm (10.1 tested)", text)
+        self.assertIn("current ROCm (10.2 tested)", text)
 
     def test_glog_package_names_match_the_soname_of_the_distribution(self):
         text = INSTALL.read_text()

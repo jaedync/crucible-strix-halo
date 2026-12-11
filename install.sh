@@ -7,7 +7,7 @@
 # What it does, in order:
 #   1. checks this system and the tools it needs (git, curl, python3, gzip, sha256sum)
 #   2. downloads SHA256SUMS and the manifest of the pinned release tag into a temp folder
-#   3. downloads the release engine (gfx1151, built with ROCm 7.2.4; it runs on 7.2.4 and on 10.1) into the same folder
+#   3. downloads the release engine (gfx1151, built with ROCm 10.2; it runs on 10.2, 10.1 and 7.2.4) into the same folder
 #   4. checks the sha256 of every download. It runs nothing before this check passes
 #   5. checks that the libraries of the engine exist on this machine. A missing package is shown as an exact command,
 #      and the installer asks once before it runs sudo
@@ -31,7 +31,7 @@ PIN_SUMS_SHA256="17ba10f27ac69a80b71c17e47baa6db43310e429f9a88e04baabcc1d17b1bf6
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
-ROCM_SERIES="7.2"
+ROCM_SERIES="10.2"
 TOTAL_STEPS=7
 RAW_URL="https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh"
 PIPE_CHAR="|"
@@ -666,7 +666,7 @@ machine_check() {
   if ls "$ROCM_DIR"/lib/libamdhip64.so* >/dev/null 2>&1; then
     check_line PASS "HIP runtime: found under $ROCM_DIR"
   else
-    check_line FAIL "HIP runtime: none under $ROCM_DIR. Fix: install the current ROCm (10.1 tested), or let ./crucible setup download a private runtime (--private-runtime yes)"
+    check_line FAIL "HIP runtime: none under $ROCM_DIR. Fix: install the current ROCm (10.2 tested), or let ./crucible setup download a private runtime (--private-runtime yes)"
     FIXES+=("the HIP runtime")
   fi
   if [ -z "$pack" ]; then
@@ -1060,7 +1060,7 @@ check_target() {
 
 # hip_runtime_note: one line about the HIP runtime of this machine. It never stops the install and never asks for an older
 # version. The latest ROCm (major 10 or later) is current, 7.2.4 is tested, any other version is named with the tested ones.
-# The version comes from $ROCM_DIR/.info/version, else from the file name of libamdhip64 (7.16.26385 is 10.1, 7.2.53211 is 7.2.4).
+# The version comes from $ROCM_DIR/.info/version, else from the file name of libamdhip64 (7.17.26434 is 10.2, 7.16.26385 is 10.1, 7.2.53211 is 7.2.4).
 hip_runtime_note() {
   local ver="" f name major
   if [ -r "$ROCM_DIR/.info/version" ]; then
@@ -1071,6 +1071,7 @@ hip_runtime_note() {
       [ -e "$f" ] || continue
       name=${f##*/}
       case "${name#libamdhip64.so.}" in
+        7.17.26434) ver=10.2 ;;
         7.16.26385) ver=10.1 ;;
         7.2.53211) ver=7.2.4 ;;
       esac
@@ -1079,22 +1080,22 @@ hip_runtime_note() {
   fi
   if [ -z "$ver" ]; then
     if ls "$ROCM_DIR"/lib/libamdhip64.so.* >/dev/null 2>&1; then
-      say "  HIP runtime: found under $ROCM_DIR, version not known. Tested: 10.1 and 7.2.4."
+      say "  HIP runtime: found under $ROCM_DIR, version not known. Tested: 10.2, 10.1 and 7.2.4."
     else
-      say "  HIP runtime: none found under $ROCM_DIR. Install the current ROCm (10.1 tested), or let ./crucible setup offer a private runtime."
+      say "  HIP runtime: none found under $ROCM_DIR. Install the current ROCm (10.2 tested), or let ./crucible setup offer a private runtime."
     fi
     return 0
   fi
   major=${ver%%.*}
   case "$major" in
-    '' | *[!0-9]*) say "  HIP runtime: ROCm $ver. Tested: 10.1 and 7.2.4."; return 0 ;;
+    '' | *[!0-9]*) say "  HIP runtime: ROCm $ver. Tested: 10.2, 10.1 and 7.2.4."; return 0 ;;
   esac
   if [ "$major" -ge 10 ]; then
     say "  HIP runtime: ROCm $ver (current)."
   elif [ "${ver%%-*}" = "7.2.4" ]; then
     say "  HIP runtime: ROCm $ver (tested)."
   else
-    say "  HIP runtime: ROCm $ver. Tested: 10.1 and 7.2.4."
+    say "  HIP runtime: ROCm $ver. Tested: 10.2, 10.1 and 7.2.4."
   fi
 }
 

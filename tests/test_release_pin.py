@@ -15,7 +15,7 @@ import release_pin  # noqa: E402
 
 # The tag that install.sh pins now: the pin step after a release pins that tag again or a newer one.
 TAG = re.search(r'^PIN_TAG="(v[0-9.]+)"$', (ROOT / "install.sh").read_text(), re.M).group(1)
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64"
+STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
 
 
 class ReleasePinTest(unittest.TestCase):

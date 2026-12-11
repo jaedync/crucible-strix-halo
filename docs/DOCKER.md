@@ -32,7 +32,7 @@ These build arguments change the defaults:
 |---|---|---|
 | `CRUCIBLE_VERSION` | `v0.44.6` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
-| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:7.2.4` | The base image of the build and the run |
+| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the build and the run |
 
 Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.44.6 .`
 

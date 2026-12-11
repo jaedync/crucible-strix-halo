@@ -25,7 +25,7 @@ CC = shutil.which("cc") or shutil.which("gcc")
 READELF = shutil.which("readelf")
 TAG = "v9.9.9"
 COMMIT = "a" * 40
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64"
+STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
 
 
 def sha256_file(p):

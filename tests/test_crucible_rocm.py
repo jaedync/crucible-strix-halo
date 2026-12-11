@@ -9,6 +9,7 @@ from crucible_cli_fakes import make_repo, wire
 from crucible_cli import doctor, rocm  # noqa: E402
 from crucible_cli import settings as settings_mod  # noqa: E402
 
+HIP_10_2 = "libamdhip64.so.7.17.26434"
 HIP_10_1 = "libamdhip64.so.7.16.26385"
 HIP_7_2_4 = "libamdhip64.so.7.2.53211"
 
@@ -43,6 +44,7 @@ class ClassifyTest(unittest.TestCase):
             self.assertEqual(rocm.classify(v), "other", repr(v))
 
     def test_hip_library_names_map_to_a_rocm_version(self):
+        self.assertEqual(rocm.version_from_lib(HIP_10_2), "10.2")
         self.assertEqual(rocm.version_from_lib(HIP_10_1), "10.1")
         self.assertEqual(rocm.version_from_lib(HIP_7_2_4), "7.2.4")
         self.assertIsNone(rocm.version_from_lib("libamdhip64.so.7.99.1"))
@@ -134,7 +136,7 @@ class DoctorRocmTest(Base):
         r = res["rocm-version"]
         self.assertEqual(r.status, "fail")
         self.assertIn("current ROCm", r.fix)
-        self.assertIn("10.1", r.fix)
+        self.assertIn("10.2", r.fix)
         self.assertNotIn("Install ROCm 7.2.4", r.fix)
         for word in ("Arch", "Ubuntu", "Fedora"):
             self.assertIn(word, res["hipcc"].fix)

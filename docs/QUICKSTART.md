@@ -19,7 +19,7 @@ n-gram table are options at the end.
 
 ## One command
 
-Use ROCm 7.2.4 for a source build. The release engine runs on ROCm 10.1 and 7.2.4.
+Use ROCm 10.2 (recommended) or ROCm 7.2.4 for a source build. The release engine runs on ROCm 10.2, 10.1 and 7.2.4.
 The machine needs GPU access (step 1 below). Without ROCm, use the private runtime that setup offers below:
 
 ```sh
@@ -40,7 +40,7 @@ What the one command checks for steps 1 and 2:
 
 - The installer checks the tools (`git`, `curl`, `python3`, `gzip`, `sha256sum`) and the libraries of the engine.
   It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
-- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
+- Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.2, 10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
   render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
   (`mem_info_gtt_total` is 130 GB or more, the check of step 2). They also cover free GPU memory, disk space, the state
   folder and the port.
@@ -121,7 +121,7 @@ same install in single steps, for a person or an agent that does not use the scr
 
 ## Step 1: ROCm, the HIP compiler and GPU access
 
-Install ROCm 7.2.4 for a source build. The release engine runs on ROCm 7.2.4 and 10.1, and setup passes both with no message.
+Install ROCm 10.2 (or 7.2.4) for a source build. The release engine runs on ROCm 10.2, 10.1 and 7.2.4, and setup passes them with no message.
 The engine needs the HIP runtime. A source build (step 4) also needs the HIP compiler. It uses no ROCm libraries (no rocBLAS, no
 hipBLAS). The tested system is Arch Linux with kernel 7.2.
 
@@ -237,8 +237,7 @@ make && make crucible
 The build uses one compile job and takes about 16 minutes with the ROCm 7.2.4 compiler. More jobs (`make -j2`) need more
 memory; see [BUILD](BUILD.md).
 
-With a ROCm 10 compiler, `make` builds with plain `hipcc`. With ROCm 10.1 that engine is about 1.5% slower at a 32K
-prefill than a build with the ROCm 7.2.4 compiler. `ALLOW_ROCM10=1` is still accepted and has no effect.
+With a ROCm 10.2 compiler, `make` builds with plain `hipcc` (or CMake/Ninja builds the modular per-family plugins). `ALLOW_ROCM10=1` is still accepted and has no effect.
 
 Fallback: if `make` stops with `argument facts drift` (another ROCm build), run `make SPLIT=0 && make crucible`. It builds with plain
 `hipcc`, which takes longer. Please report the drift as an issue.

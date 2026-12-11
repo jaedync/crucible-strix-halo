@@ -16,8 +16,8 @@ not part of ROCm and not part of the base system (libc, libm, libstdc++, libgcc_
 It also prints the lowest glibc and libstdc++ version that the engine needs.
 
 `release` writes three files to a new folder; upload them with the tag:
-  crucible-engine-TAG-gfx1151-rocm7.2-linux-x86_64.gz      the engine, gzip, no name or time inside (reproducible)
-  crucible-engine-TAG-gfx1151-rocm7.2-linux-x86_64.needs   the manifest: tag, commit, sha256 of the engine, version floors,
+  crucible-engine-TAG-gfx1151-rocm10.2-linux-x86_64.gz      the engine, gzip, no name or time inside (reproducible)
+  crucible-engine-TAG-gfx1151-rocm10.2-linux-x86_64.needs   the manifest: tag, commit, sha256 of the engine, version floors,
                                                           `need` lines (required) and `rocm_external` lines (information)
   SHA256SUMS                                              sha256 of the two files above
 `stamp` is the build-info of an engine build (the Makefile runs it before and after the compile). `begin` removes the
@@ -49,7 +49,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = "gfx1151"
-ROCM_SERIES = "7.2"
+ROCM_SERIES = "10.2"
 FORMAT = 1
 BASE = frozenset({"libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                   "libutil.so.1", "ld-linux-x86-64.so.2", "linux-vdso.so.1"})

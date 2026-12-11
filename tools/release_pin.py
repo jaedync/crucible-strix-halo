@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-STEM = "crucible-engine-{tag}-gfx1151-rocm7.2-linux-x86_64"
+STEM = "crucible-engine-{tag}-gfx1151-rocm10.2-linux-x86_64"
 PIN_TAG_RE = re.compile(r'^PIN_TAG="(v\d+\.\d+\.\d+)"$', re.M)
 PIN_SUMS_RE = re.compile(r'^PIN_SUMS_SHA256="([0-9a-f]{64})?"$', re.M)
 

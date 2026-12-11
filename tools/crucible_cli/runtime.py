@@ -76,10 +76,10 @@ def pin_id(pin):
 def offer_text(pin, work, detected=None):
     host = urlparse(pin["url"]).hostname
     if detected is not None and detected.state == "other":
-        lead = (f"System ROCm {detected.version} is not a tested version (tested: 10.1 and 7.2.4). "
+        lead = (f"System ROCm {detected.version} is not a tested version (tested: 10.2, 10.1 and 7.2.4). "
                 "Do not replace your system ROCm packages.")
     elif detected is not None and detected.state == "unknown":
-        lead = ("System HIP libraries have an unknown ROCm version (tested: 10.1 and 7.2.4). "
+        lead = ("System HIP libraries have an unknown ROCm version (tested: 10.2, 10.1 and 7.2.4). "
                 "Do not replace your system ROCm packages.")
     else:
         lead = "No HIP runtime (ROCm) was found on this machine."

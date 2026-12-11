@@ -1,20 +1,20 @@
 """Which HIP runtime does this machine have, and is it one that Crucible supports?
 
-Crucible recommends the latest ROCm (10.1 is the one tested today). Version 7.2.4 stays supported. A user on the latest
-ROCm sees no warning and no message that asks for an older version. The code only reads files.
+Crucible recommends the latest ROCm (10.2 is the current tested version). Versions 10.1 and 7.2.4 stay supported. A user
+on the latest ROCm sees no warning and no message that asks for an older version. The code only reads files.
 """
 import re
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-RECOMMENDED = "10.1"          # tested, and what the guide says to install
-TESTED = ("10.1", "7.2.4")    # the two versions that the release engine was run on
-CURRENT_MAJOR = 10            # this major version and every later one count as current
-SONAME_MIN = 7                # the release engine links libamdhip64.so.7
-PRIVATE_DIR = "rocm-runtime"  # inside the work folder (.crucible)
+RECOMMENDED = "10.2"                  # tested, and what the guide says to install
+TESTED = ("10.2", "10.1", "7.2.4")   # the versions that the release engine was run on
+CURRENT_MAJOR = 10                    # this major version and every later one count as current
+SONAME_MIN = 7                        # the release engine links libamdhip64.so.7
+PRIVATE_DIR = "rocm-runtime"          # inside the work folder (.crucible)
 
 # libamdhip64 file version -> ROCm version. Only builds that were looked at are here; any other build is "unknown".
-HIP_TO_ROCM = {"7.16.26385": "10.1", "7.2.53211": "7.2.4"}
+HIP_TO_ROCM = {"7.17.26434": "10.2", "7.16.26385": "10.1", "7.2.53211": "7.2.4"}
 
 _HIP = re.compile(r"^libamdhip64\.so\.(\d+)((?:\.\d+)*)$")
 

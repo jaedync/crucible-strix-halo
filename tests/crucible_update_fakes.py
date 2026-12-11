@@ -29,7 +29,7 @@ from crucible_cli.runner import Runner  # noqa: E402
 from crucible_cli_fakes import FakePrompt, make_machine  # noqa: E402
 
 OLD, NEW = "v0.1.0", "v0.2.0"
-STEM = "crucible-engine-{tag}-gfx1151-rocm7.2-linux-x86_64"
+STEM = "crucible-engine-{tag}-gfx1151-rocm10.2-linux-x86_64"
 CANARY = "ENGINE-WAS-RUN"
 XDG_HOMES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 GIT = shutil.which("git")
@@ -192,13 +192,13 @@ class World:
         self.new_commit = git(self.src, "rev-parse", "HEAD")
         self.repo_url = f"file://{self.src}"
 
-    def make_release(self, engine=None, tag=NEW, commit=None, arch="gfx1151", rocm="7.2", needs=(), glibc_min="2.1",
+    def make_release(self, engine=None, tag=NEW, commit=None, arch="gfx1151", rocm="10.2", needs=(), glibc_min="2.1",
                      glibcxx_min="3.4", binary_sha=None, series=None, keep=False):
         """series: the ROCm series word of the file names (default: the manifest word). keep: add to the files that are there."""
         if not keep:
             for p in self.release.iterdir():
                 p.unlink()
-        stem = STEM.replace("rocm7.2", f"rocm{series or rocm}").format(tag=tag)
+        stem = STEM.replace("rocm10.2", f"rocm{series or rocm}").format(tag=tag)
         raw = engine if engine is not None else f"#!/bin/sh\necho {CANARY}\n".encode()
         self.new_engine = raw
         self.new_engine_sha = sha256_bytes(raw)
@@ -250,7 +250,7 @@ class World:
         self.old_engine_sha = sha256_bytes(engine)
         if release_engine:
             rec = {"format": 1, "tag": OLD, "commit": self.old_src_commit, "engine_sha256": self.old_engine_sha,
-                   "arch": "gfx1151", "rocm": "7.2", "asset": STEM.format(tag=OLD) + ".gz", "glibc_min": "2.1",
+                   "arch": "gfx1151", "rocm": "10.2", "asset": STEM.format(tag=OLD) + ".gz", "glibc_min": "2.1",
                    "glibcxx_min": "3.4"}
             (self.dir / "build/engine/release.json").write_text(json.dumps(rec) + "\n")
         self.unit.parent.mkdir(parents=True)

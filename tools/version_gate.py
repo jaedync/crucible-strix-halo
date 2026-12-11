@@ -31,7 +31,7 @@ TAG_RE = re.compile(r"v(0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
 HEADER_RE = re.compile(r'#define ENGINE_BUILD_VERSION "([^"]*)"')
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ENGINE_ARCH = "gfx1151"
-ENGINE_ROCM = "7.2"
+ENGINE_ROCM = "10.2"
 MAX_UNPACKED_BYTES = 4 << 30
 
 

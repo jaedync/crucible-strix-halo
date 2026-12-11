@@ -1,7 +1,7 @@
 # Zero-Python container image of Crucible for gfx1151, built from a pinned release tag.
 # The image holds no model: mount an EXL3 pack or a Qwen4 checkpoint as a volume (docs/DOCKER.md).
 ARG CRUCIBLE_VERSION=v0.44.6
-ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:7.2.4
+ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
 ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
 
 FROM ${ROCM_IMAGE} AS engine-build

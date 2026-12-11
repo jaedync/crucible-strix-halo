@@ -192,6 +192,7 @@ fn hip_soname_major(name: &str) -> Option<u32> {
 fn version_from_hip_lib(name: &str) -> Option<&'static str> {
     let rest = name.strip_prefix("libamdhip64.so.")?;
     match rest {
+        "7.17.26434" => Some("10.2"),
         "7.16.26385" => Some("10.1"),
         "7.2.53211" => Some("7.2.4"),
         _ => None,
@@ -559,9 +560,14 @@ mod tests {
 
     #[test]
     fn kfd_and_rocm_classification() {
+        assert_eq!(classify_rocm_version("10.2.0"), "current");
         assert_eq!(classify_rocm_version("10.1.0"), "current");
         assert_eq!(classify_rocm_version("7.2.4"), "tested");
         assert_eq!(classify_rocm_version("6.4.0"), "other");
+        assert_eq!(version_from_hip_lib("libamdhip64.so.7.17.26434"), Some("10.2"));
+        assert_eq!(version_from_hip_lib("libamdhip64.so.7.16.26385"), Some("10.1"));
+        assert_eq!(version_from_hip_lib("libamdhip64.so.7.2.53211"), Some("7.2.4"));
+        assert_eq!(hip_soname_major("libamdhip64.so.7.17.26434"), Some(7));
         assert_eq!(hip_soname_major("libamdhip64.so.7.16.26385"), Some(7));
         assert_eq!(hip_soname_major("libamdhip64.so.7.bak"), None);
 

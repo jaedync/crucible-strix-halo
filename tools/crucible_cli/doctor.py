@@ -42,7 +42,7 @@ NOT_NEEDED = "not needed: the release engine is installed"
 
 ROCM_FIX = (
     f"Install the current ROCm ({rocm.RECOMMENDED} tested): the HIP runtime, the HIP compiler (hipcc) and rocminfo. "
-    f"ROCm {rocm.TESTED[1]} works too. To build the engine from source, use the ROCm {rocm.TESTED[1]} compiler "
+    f"ROCm {rocm.TESTED[1]} and {rocm.TESTED[2]} work too. To build the engine from source, use ROCm {rocm.RECOMMENDED} or {rocm.TESTED[2]} "
     "(see docs/QUICKSTART.md).\n"
     "Arch Linux: sudo pacman -Syu --needed base-devel git python hip-runtime-amd rocm-llvm rocminfo\n"
     "Ubuntu or Debian: follow AMD's install page for your release (https://rocm.docs.amd.com), then: sudo apt install build-essential git\n"
@@ -418,7 +418,7 @@ def run_checks(host, s, measure=False, offer_private_runtime=True):
     # HIP runtime (the latest ROCm and 7.2.4 both pass)
     hipcc = Path(host.rocm) / "bin/hipcc"
     rt = rocm.detect(host, work=s.work)
-    tested = " and ".join(rocm.TESTED)
+    tested = ", ".join(rocm.TESTED[:-1]) + " and " + rocm.TESTED[-1]
     if rt.state == "none":
         add("rocm-version", "HIP runtime (ROCm)", "fail", f"no ROCm found under {host.rocm}",
             rocm_runtime_fix(rt, rel, distro, offer_private=offer_private_runtime), ("start",) if rel else ("build", "start"))

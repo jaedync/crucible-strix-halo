@@ -40,8 +40,8 @@ from . import packs, release, rocm, service, settings as settings_mod, state_roo
 from .files import SYSTEM_PREFIXES, OutsideRoots, Sandbox
 
 ARCH = "gfx1151"
-ROCM_SERIES = "7.2"
-SERIES = (ROCM_SERIES, "10.1")  # the series words that update accepts, the preferred one first (v0.37.2: built with 7.2.4)
+ROCM_SERIES = "10.2"
+SERIES = (ROCM_SERIES, "10.1", "7.2")  # the series words that update accepts, preferred first (ROCm 10.2, 10.1, 7.2)
 REPO_URL_DEFAULT = "https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT = "https://github.com/jaedync/crucible-strix-halo/releases/download"
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
@@ -117,8 +117,8 @@ def sums_has(text, name):
 
 def pick_series(sums_text, tag):
     """The ROCm series of the engine files of TAG: the first word of SERIES whose manifest name SHA256SUMS lists, else
-    ROCM_SERIES (the download then names the missing file). The release engine of v0.37.2 is a 7.2.4 build under the
-    rocm7.2 name; a release with only the rocm10.1 name (a ROCm 10.1 build) is accepted too."""
+    ROCM_SERIES (the download then names the missing file). Prefers rocm10.2, and accepts older rocm10.1 and rocm7.2
+    releases so upgrades and rollbacks across the compiler transition work without interruption."""
     names = {line.split()[-1].removeprefix("*") for line in sums_text.splitlines() if len(line.split()) == 2}
     return next((s for s in SERIES if f"{asset_stem(tag, s)}.needs" in names), ROCM_SERIES)
 

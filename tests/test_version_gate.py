@@ -57,9 +57,9 @@ def make_tagged_repo(root: Path, tag: str = "v0.34.0") -> tuple[Path, str]:
 
 def make_assets(root: Path, tag: str, commit: str, *, manifest_tag: str | None = None, sums_ok: bool = True) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    stem = f"crucible-engine-{tag}-gfx1151-rocm7.2-linux-x86_64"
+    stem = f"crucible-engine-{tag}-gfx1151-rocm10.2-linux-x86_64"
     needs = root / f"{stem}.needs"
-    needs.write_text(f"format 1\ntag {manifest_tag or tag}\ncommit {commit}\narch gfx1151\nrocm 7.2\n")
+    needs.write_text(f"format 1\ntag {manifest_tag or tag}\ncommit {commit}\narch gfx1151\nrocm 10.2\n")
     digest = hashlib.sha256(needs.read_bytes()).hexdigest() if sums_ok else "0" * 64
     (root / "SHA256SUMS").write_text(f"{digest}  {needs.name}\n")
     return root
