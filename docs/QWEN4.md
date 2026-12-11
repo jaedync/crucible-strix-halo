@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.5` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.6` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -175,11 +175,12 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.5)
+## Latest measured highlights (v0.43.2 to v0.44.6)
 
 Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile) on `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
 
-- **Cold prefill and solo decode (As of `v0.44.5`, `--prefill 4096 --n 128`, stacked ABBA vs `v0.44.4`, `0.000000` bit-exact):** `code_43441` `4,048.3 tok/s` prefill (`6/6`) and `102.95 tok/s` decode (`6/6`); `code_5079` `3,880.3 tok/s` prefill (`5/6`) and `118.16 tok/s` decode (`+4.47%`, `6/6`); `prose_3669` `3,816.5 tok/s` prefill (`4/4`) and `117.99 tok/s` decode (`4/4`).
+- **Long-context MTP and decode (As of `v0.44.6`, `--prefill 4096 --n 128`, default `--mtp-prefix 0`, stacked ABBA vs `v0.44.5`, `0.000000` bit-exact):** `code_130323` `115.91 tok/s` decode (`+51.08%`, `2/2`, `79.2%` accept); `code_43441` `114.97 tok/s` decode (`+11.77%`, `4/4`, `3,903.0 tok/s` full-prefix prefill); `code_5079` `123.83 tok/s` decode (`+4.88%`, `4/4`); `prose_3669` AR (`--spec 0`) `70.11 tok/s` (`+3.94%`, `4/4`).
+- **Cold prefill (As of `v0.44.5`, `--prefill 4096 --mtp-prefix 4096`, `0.000000` bit-exact):** `code_43441` `4,048.3 tok/s` (`6/6`), `code_5079` `3,880.3 tok/s` (`5/6`), `prose_3669` `3,816.5 tok/s` (`4/4`).
 - **EXL3 `1207` MTP sidecar quantizer (`tools/quantize_qwen4_mtp_exl3.py`, `v0.44.4`):** quantizes Qwen4 `1207` MTP sidecars to EXL3 while keeping `mtp.fc_embedding` and `mtp.fc_hidden` in BF16 (`-48%` sidecar size, `+5.35` / `+4.78 tok/s` single-stream, `+17.4%` C12 `decode_agg`).
 - **12-stream concurrent decode (`v0.44.1`, `C12`, `MtpSpans=16`):** C12 Code `365.45 tok/s` `decode_agg` / `376.09 tok/s` `steady` (`+30.8%` / `+35.0%`); C12 Prose `312.61 tok/s` `decode_agg` / `318.90 tok/s` `steady` (`+13.7%` / `+16.3%`).
 - **Single-stream decode (`v0.43.2`, `1207` + `CRUCIBLE_PLE_HOST=1 CRUCIBLE_PERSISTENT_DECODE=1`, `--prefill 4096 --n 128`, `128/128` bit-exact):** `code_5079` `129.60 tok/s` (`1.93x` AR), `prose_3669` `105.00 tok/s` (`1.56x` AR), `prose_31269` `110.18 tok/s` (`1.67x` AR), `code_43441` `109.27 tok/s` (`1.65x` AR), `prose_126126` `94.80 tok/s` (`1.46x` AR), `code_175533` `90.97 tok/s` MTP-3 (`1.42x` AR).

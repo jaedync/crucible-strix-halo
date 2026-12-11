@@ -188,10 +188,11 @@ class BatchConversationCache {
   }
   void SetDirectMargin(uint64_t margin) { direct_margin_ = margin; }
   std::shared_ptr<const Entry> Find(std::span<const int> ids, const ConversationPolicy& policy,
-                                   size_t boundary, size_t warmup_start, int rows) {
+                                   size_t boundary, size_t warmup_start, int rows, bool require_mtp_carry = false) {
     const size_t stable = boundary ? boundary : ids.size();
     return Confirm(cache_.FindEntry(ids, policy, std::min(stable, warmup_start), [&](const Entry& entry) {
-      return BatchCacheConsumerCompatible(entry.snapshot->resume, ids.size(), boundary, warmup_start, rows);
+      return (!require_mtp_carry || entry.snapshot->resume.have_carry) &&
+             BatchCacheConsumerCompatible(entry.snapshot->resume, ids.size(), boundary, warmup_start, rows);
     }));
   }
   // Session replay (G15): the longest generated tail this prompt repeats, leaving at least one row to predict.

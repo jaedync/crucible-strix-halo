@@ -41,9 +41,14 @@ int main() {
   assert(MtpPairsOf(0, 4096, 0, false).count == 4095);
   assert(MtpPairsOf(4096, 4096, 0, true).count == 4096);
   assert(MtpPairsOf(4096, 4096, 4096, true).count == 0);
-  // The default window never takes the bulk path; a full chunk does, up to the launch rows.
-  assert(!MtpBulkFits(256, 4096) && !MtpBulkFits(1023, 4096));
-  assert(MtpBulkFits(1024, 4096) && MtpBulkFits(4096, 4096));
+  // Below kMtpBulkMinPairs stays on the 8-row path; kMtpBulkMinPairs..launch takes the bulk path.
+  assert(!MtpBulkFits(kMtpBulkMinPairs - 1, 4096));
+  assert(MtpBulkFits(kMtpBulkMinPairs, 4096) && MtpBulkFits(4096, 4096));
+#ifdef QWEN4_MODEL_TARGET
+  assert(kMtpBulkMinPairs == 128 && !MtpBulkFits(127, 4096) && MtpBulkFits(128, 4096));
+#else
+  assert(kMtpBulkMinPairs == 1024 && !MtpBulkFits(256, 4096) && !MtpBulkFits(1023, 4096));
+#endif
   assert(!MtpBulkFits(4097, 4096));
   // fc_embedding and four fc_hidden streams at 4096 rows: 52M fp16 inputs do not fit a 42M workspace in one group.
   const std::vector<Job> jobs{{4096, 2560, 2560, 0}, {4096, 2560, 2560, 0}, {4096, 2560, 2560, 0},

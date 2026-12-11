@@ -519,11 +519,19 @@ int main() {
     request.ids.resize(21); std::iota(request.ids.begin(), request.ids.end(), 1);
     session.Open(96, request, true);
     while (session.Prefill(96).empty()) {}
+#ifdef QWEN4_MODEL_TARGET
+    // Qwen4 warms MTP per PrefillGridPieces(rows, prefill_rows), so speculative launches merge past warm-up start.
+    assert((engine.chunks == std::vector<int>{-16, -4, -1}));
+    assert((chunks == std::vector<std::string>{"0+16", "16+4"}));
+    session.Close(96);
+    assert((chunks == std::vector<std::string>{"0+16", "16+4", "20+1"}));
+#else
     assert((engine.chunks == std::vector<int>{-12, -4, -4, -1}));
     // The final chunk's warm-up follows the first token; the next command runs it.
     assert((chunks == std::vector<std::string>{"0+12", "12+4", "16+4"}));
     session.Close(96);
     assert((chunks == std::vector<std::string>{"0+12", "12+4", "16+4", "20+1"}));
+#endif
   }
   // an identical re-send whose prompt frontier lies inside its MTP window (len - window < f < len). The hooks
   // mirror BatchPrefixCache (Find with BatchRestoreLimit, capture on the frontiers of BatchCacheFrontiers). 23 rows,

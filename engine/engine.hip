@@ -2009,7 +2009,7 @@ class Engine {
     RunGroup(G.a_in_kv, true, true);
     Mark("qsa_proj");
     const QsaArgs a = QsaRow(kLayers, L, G, R, mpos, *sequence_, 0);
-    crucible::prefill::LaunchQsaPrefillCache(a, nullptr, true);
+    crucible::prefill::LaunchQsaPrefillCache(a, nullptr, true, true);
     Mark("qsa_core");
   }
 
@@ -2039,7 +2039,7 @@ class Engine {
     RunGroup(G1.a_in_q, true, true);
     Mark("qsa_proj");
     const QsaArgs kv_a = QsaRow(kLayers, L, G, R - 1, mpos, *sequence_, 0);
-    crucible::prefill::LaunchQsaPrefillCache(kv_a, nullptr, true);
+    crucible::prefill::LaunchQsaPrefillCache(kv_a, nullptr, true, true);
     QsaArgs last_a = QsaRow(kLayers, L, G1, 1, mpos + R - 1, *sequence_, 0);
     last_a.k = k_ + (size_t)(R - 1) * kQsaKvWidth;
     last_a.v = v_ + (size_t)(R - 1) * kQsaKvWidth;
@@ -2129,7 +2129,7 @@ class Engine {
   }
 
   void BlockMoe(int li, const Layer& L, const LayerGroups& G, int R) {
-    HcRead(L.hcm, R, true);
+    HcRead(L.hcm, R, true, nullptr, false, nullptr, kWide, 0, false, true);
     Mark("hc_mix");
     // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
     const bool stage = MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
@@ -2961,7 +2961,9 @@ class Engine {
   // shape_rows: the row count that picks the bulk kernels (default R), so a row range of a chunk runs the
   // same kernels as the whole chunk.
   void HcRead(const Hc& hc, int R, bool inject, __half* xh = nullptr, bool half_only = false,
-              const float* H = nullptr, int ldh = kWide, int shape_rows = 0, bool h_fp16 = false) {
+              const float* H = nullptr, int ldh = kWide, int shape_rows = 0, bool h_fp16 = false,
+              bool is_hcm = false) {
+    (void)is_hcm;
     H = H ? H : H_;
     if (half_only && !xh) std::abort();
     const int S = shape_rows ? shape_rows : R;
@@ -2986,13 +2988,22 @@ class Engine {
         if (crucible::persistent_decode::PersistentHcQ8Eligible(
                 use_pdecode_, R, true, lookahead_blocks, 40, overlap_active_)) {
           if (!pdecode_bar_) pdecode_bar_ = Zeros<uint32_t>(3);
+          const int grid_wgs = crucible::persistent_decode::PersistentHcQ8GridWgs(lookahead_blocks, 40);
           const crucible::persistent_decode::PersistentGridBarrier bar{
-              pdecode_bar_, pdecode_bar_ + 1, pdecode_bar_ + 2,
-              static_cast<uint32_t>(crucible::persistent_decode::kPersistentMaxWorkgroups)};
-          qwen4::LaunchPersistentHcQ8(hc.q8, hc.M, hc.w1, H_, x_, inject ? post_ : nullptr, hcw_, bar, ++pdecode_gen_);
+              pdecode_bar_, pdecode_bar_ + 1, pdecode_bar_ + 2, static_cast<uint32_t>(grid_wgs)};
+          qwen4::LaunchPersistentHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, bar,
+                                          pdecode_gen_);
           return;
         }
-        qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_);
+        // Regime-aware static-arena lookahead publishing (100% bit-exact):
+        // - R == 1 (AR): publish fnq + upq on all HC sites so the lookahead helper prefetches both the
+        //   next dense projection (gdn_proj/qsa_proj/head) and the next layer's hca across short 1-token MoE.
+        // - R >= 2 (MTP/verify): publish fnq on hca + final_hc only, keeping lookahead quiet during hcm so it
+        //   does not contend with multi-row routed MoE traffic immediately following BlockMoe's HC read.
+        const bool pub_dots = (R == 1) || !is_hcm;
+        const bool pub_mix = (R == 1);
+        qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, nullptr, pub_dots,
+                              pub_mix);
         return;
       }
 #endif

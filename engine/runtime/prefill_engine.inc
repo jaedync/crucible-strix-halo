@@ -316,9 +316,9 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   // Above 8 rows the bulk inputs are fp16 (x_ is fp16-exact); the fp32 opt-in was deleted in train 18.
   const bool half_x=R>8;
   const bool h_fp16=UseFp16PrefillH(R);
-  HcRead(L.hca,R,true,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R),0,h_fp16); Mark("hc_mix");
+  HcRead(L.hca,R,!cache_only,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R),0,h_fp16); Mark("hc_mix");
   const auto lin=[&](const char* n) { Mark(n); };
-  const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
+  const bool bf16_attn = L.attn ? L.qsa.k.IsBf16() : L.gdn.qkv.IsBf16();
   // The micro, eager, and WY WMMA scans read and write S_true only.
   const bool use_wy_wmma =
 #ifdef QWEN4_MODEL_TARGET
@@ -334,7 +334,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   if (bf16_attn) {
     const void* xin = half_x ? static_cast<const void*>(pf_x_) : static_cast<const void*>(x_);
     if (L.attn) {
-      qwen4::LaunchBf16Linear(L.qsa.q.bf16,kQsaQWidth,kHidden,xin,kHidden,q_,kQsaQWidth,nullptr,R,half_x,false);
+      if (!cache_only)
+        qwen4::LaunchBf16Linear(L.qsa.q.bf16,kQsaQWidth,kHidden,xin,kHidden,q_,kQsaQWidth,nullptr,R,half_x,false);
       qwen4::LaunchBf16Linear(L.qsa.k.bf16,kQsaKvWidth,kHidden,xin,kHidden,k_,kQsaKvWidth,nullptr,R,half_x,false);
       qwen4::LaunchBf16Linear(L.qsa.v.bf16,kQsaKvWidth,kHidden,xin,kHidden,v_,kQsaKvWidth,nullptr,R,half_x,false);
       qwen4::LaunchBf16Linear(L.qsa.idx.bf16,kQsaIdxWidth,kHidden,xin,kHidden,idx_,kQsaIdxWidth,nullptr,R,half_x,false);
@@ -371,12 +372,12 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   // a Pre cut inside a core part runs that part as two pieces (crucible::PrefillPieces).
   const auto pieces=crucible::PrefillPieces(R,pf_cut_.cut);
   if (cache_only) {
-    // The same cache kernels as LaunchQsaPrefill on the same parts; the layer's output rows are dead.
+    // The same KV and indexer cache kernels as LaunchQsaPrefill on the same parts; Q and IQ are dead.
     for (const auto& piece : pieces) {
       const int o=piece.offset, n=piece.rows;
       auto a=QArgs(L.qsa,sequence_->qc.at(sli),nullptr,n,pos0+o,*sequence_);
       a.q+=(size_t)o*kQsaQWidth; a.k+=(size_t)o*kQsaKvWidth; a.v+=(size_t)o*kQsaKvWidth; a.idx+=(size_t)o*kQsaIdxWidth;
-      prefill::LaunchQsaPrefillCache(a);
+      prefill::LaunchQsaPrefillCache(a,nullptr,true,true);
       PrefillCutAfter(o+n,{sequence_->qc.at(sli).ik_raw,PrefillCutPool(sli,pos0)});
     }
     Mark("qsa_prep");
@@ -398,7 +399,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
         // No output row of this part is read: cache rows only.
         auto c=QArgs(L.qsa,sequence_->qc.at(sli),nullptr,n,pos0+o,*sequence_);
         c.q+=(size_t)o*kQsaQWidth; c.k+=(size_t)o*kQsaKvWidth; c.v+=(size_t)o*kQsaKvWidth; c.idx+=(size_t)o*kQsaIdxWidth;
-        prefill::LaunchQsaPrefillCache(c);
+        prefill::LaunchQsaPrefillCache(c,nullptr,true,true);
         PrefillCutAfter(o+n,{sequence_->qc.at(sli).ik_raw,PrefillCutPool(sli,pos0)});
         continue;
       }
@@ -1119,7 +1120,7 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
   auto& slot=mtp_prefill_plans_[R];
   const auto& mtp=m_.mtp;
   const auto& qsa=mtp.L.qsa;
-  for (const Lin* lin : {&mtp.fe,&mtp.fh,&qsa.q,&qsa.k,&qsa.v,&qsa.idx})
+  for (const Lin* lin : {&mtp.fe,&mtp.fh,&qsa.k,&qsa.v,&qsa.idx})
     if (!lin->IsBf16() && !PrefillWidthSupported(lin->K)) return nullptr;
   // E (eple_), N (qkv_), fc_embedding (z_) and fc_hidden (kv_): attention scratch that the cache-only MTP block
   // never reads. Each holds R rows of its width (AllocateStageArena).
@@ -1150,11 +1151,13 @@ const Engine::MtpPrefillPlan* Engine::MtpPrefillPlanFor(int R) {
     p->fuse.back().Build(built,pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,fs,
                          pf_wcopy_,pf_wcopy_cap_);
   }
-  if (!qsa.q.IsBf16()) {
-    p->layer.input.Build({Job(qsa.q,x_,kHidden,q_,kQsaQWidth,kEpiStore,nullptr,R),Job(qsa.k,x_,kHidden,k_,kQsaKvWidth,kEpiStore,nullptr,R),
-                          Job(qsa.v,x_,kHidden,v_,kQsaKvWidth,kEpiStore,nullptr,R),Job(qsa.idx,x_,kHidden,idx_,kQsaIdxWidth,kEpiStore,nullptr,R)},
+  if (!qsa.k.IsBf16()) {
+    // MtpWarm runs cache_only: qsa.q is dead, so project only K, V, and indexer keys.
+    p->layer.input.Build({Job(qsa.k,x_,kHidden,k_,kQsaKvWidth,kEpiStore,nullptr,R),
+                          Job(qsa.v,x_,kHidden,v_,kQsaKvWidth,kEpiStore,nullptr,R),
+                          Job(qsa.idx,x_,kHidden,idx_,kQsaIdxWidth,kEpiStore,nullptr,R)},
                          pf_tiles_.In(R),nullptr,partial_,partial_capacity_,xh_,xh_capacity_,
-                         {qsa.q.front_s,qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s},pf_wcopy_,pf_wcopy_cap_);
+                         {qsa.k.front_s,qsa.v.front_s,qsa.idx.front_s},pf_wcopy_,pf_wcopy_cap_);
   }
   slot=std::move(p);
   return slot.get();
@@ -1172,13 +1175,14 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   }
   EnsureMtpCache(*sequence_,mpos);
   const MtpPrefillPlan* plan=nullptr;
-  const bool need_mtp_plan = !m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16() || !m_.mtp.L.qsa.q.IsBf16();
+  const bool need_mtp_plan = !m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16() || !m_.mtp.L.qsa.k.IsBf16();
   if (need_mtp_plan) {
     plan=MtpPrefillPlanFor(count);
     if (!plan) return false;
   }
   if (!pf_host_tokens_) pf_host_tokens_=std::make_unique<PinnedInputBuffer<int,kMaxPrefillLaunchRows>>();
   pf_host_tokens_->CopyTo(tok_,tokens,count);
+  const std::string saved_scope = profile_scope_;
   profile_scope_="mtp_bulk:";
   Mark("start");
   MtpPrepPairsKernel<<<count,1024>>>(m_.embed,tok_,first,rows,m_.mtp.ne1,m_.mtp.nh1,eple_,qkv_);
@@ -1203,8 +1207,9 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
   Mark("mtp_in");
   PrefillLayer dummy{};
   // Only the MTP cache rows matter here: the layer's output rows are dead (cache-only, as a pruned last layer).
-  PrefillBlock(kLayers,m_.mtp.L,m_.mtp.L.qsa.q.IsBf16() ? dummy : plan->layer,count,mpos,true,0);
+  PrefillBlock(kLayers,m_.mtp.L,m_.mtp.L.qsa.k.IsBf16() ? dummy : plan->layer,count,mpos,true,0);
   Collect();
+  profile_scope_ = saved_scope;
   return true;
 }
 

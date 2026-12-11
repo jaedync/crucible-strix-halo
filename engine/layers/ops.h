@@ -811,15 +811,21 @@ __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* 
 // Blocks (unit, r): units 0..23 query heads, 24..25 key heads, 26..27 value
 // heads, 28..31 indexer query heads, 32 indexer raw key. U0 = 24 runs the
 // cache units only (grid x 9), for the prefill query kernel.
+// KvOnly = true (with U0 = kQHeads) runs only K, V, and raw IK units (skipping Q and IQ).
 // Tail (R = 1 decode): unit 32 also runs QsaPoolKernel and,
 // at short context, QsaTopKernel's result, so neither is launched.
-template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true, bool PoolBf16 = kQsaPoolBf16>
+template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true, bool PoolBf16 = kQsaPoolBf16,
+          bool KvOnly = false>
 __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
   if constexpr (PUBLISH) PublishWeights(a.q_norm1);
   __shared__ float x[256], red[8];
-  const int u = blockIdx.x + U0, r = blockIdx.y, j = threadIdx.x, p = a.pos0 + r;
+  int u = blockIdx.x + U0;
+  if constexpr (KvOnly) {
+    if (u >= kQHeads + 2 * kKvHeads) u += kIdxHeads;
+  }
+  const int r = blockIdx.y, j = threadIdx.x, p = a.pos0 + r;
   if (u < kQHeads) {
     float* q = a.q + ((size_t)r * kQHeads + u) * 512;
     x[j] = q[j];

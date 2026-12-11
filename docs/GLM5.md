@@ -17,7 +17,9 @@ the chat template, tools and reasoning effort wherever they affect the prefix. E
 owns a separate cache, so restarting the worker or loading another pack starts cold.
 
 A checkpoint stores the KDA recurrent and convolution state, occupied MLA rows and scales, rolling index
-state, MTP state and the last hidden row. A larger `--prefill` can leave a larger suffix to evaluate.
+state, the last hidden row, and MTP state when the producer used speculation. A speculative request
+requires a checkpoint with warmed MTP state. Autoregressive requests can use either kind.
+A larger `--prefill` can leave a larger suffix to evaluate.
 The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
 Image requests bypass the cache. Disk persistence and generated-tail replay are outside this path.
 Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
@@ -54,6 +56,23 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 ## Measured performance and gates
 
 Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, greedy `T=0`) with `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`).
+
+### v0.44.6 (prefill turbo and decode turbo)
+
+As of `v0.44.6`, GLM-5.3-Flash adds 4-wave `NB=2` MoE WMMA, clamped FP16 prefill streams, `BQ=8` DSA scoring, 3-WG/CU MoE decode, zero-barrier EXL3 `StreamGemv`, split-head BF16 KDA decode, and device-chained adaptive MTP:
+
+| Cold prefill length | v0.44.6 (`--prefill 2048`) | v0.44.5 baseline (`--prefill 2048`) | Gain |
+|---|---:|---:|---:|
+| 2,048 tokens | 552.0 tok/s | 503.3 tok/s | +9.68% |
+| 8,192 tokens | 538.1 tok/s | 482.6 tok/s | +11.51% |
+| 16,384 tokens | 528.7 tok/s | 473.6 tok/s | +11.61% |
+| 32,768 tokens | 519.6 tok/s | 464.4 tok/s | +11.90% |
+
+- **Opt-in `--prefill 4096` (`v0.44.6` vs `v0.44.5`):** `8,192` tokens `512.5` to `552.1 tok/s` (`+7.74%`); `16,384` tokens `511.7` to `552.8 tok/s` (`+8.04%`).
+
+- **Decode speedups (`v0.44.6` vs `v0.44.5`, `0.000000` bit-exact):** up to `+19.5%` on 4-stream `c4_mtp3`, `+17.6%` on `c1_mtp3_think`, and `+13.0%` on `c1_mtp3_prose`.
+- **Stacked live sanity (`v0.44.6`, `--prefill 2048`, 4 streams):** `pf_2048` `504.9` to `560.3 tok/s` (`+11.0%`), `c4_mtp3` `38.19` to `42.98 tok/s` (`+12.5%`).
+- **Parity and register gates (`gfx1151`, As of `v0.44.6`):** `CRUCIBLE_EXACT=1` stays `0.000000` bit-exact; default prefill `KL <= 1.49e-6`; `147/147` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`.
 
 ### v0.44.2 (prefill and 4-stream concurrent MTP3)
 
