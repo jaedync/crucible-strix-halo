@@ -3,6 +3,25 @@
 Crucible supports `Glm5NextForConditionalGeneration` (GLM-5.3-Flash, `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw`, `101.437 GiB`) on AMD Strix Halo (`gfx1151`) through the standalone per-family plugin `libcrucible_glm5next.so`.
 Support includes 4-stream mHC, 3:1 hybrid KDA linear attention and NoPE MLA/DSA sparse attention, 288-expert top-8 MoE (including half-integer `K=2.5` and `K=3.5` EXL3 experts), 1-layer MTP speculative decoding (`spec=1..3`), concurrent batched MTP, `hipGraph` decode capture, `glm5_next_vision` multimodal image input, reasoning effort control, and `<tool_call>` XML parsing.
 
+## Text conversation cache
+
+A positive `--conversation-cache-mib` gives the GLM HIP server a host RAM budget for text prompts.
+A request can restore the longest saved prefix with matching rendered token IDs in its tenant.
+Checkpoints sit on the original prefill chunk grid. A repeat still processes its final chunk
+to produce logits with the same arithmetic as cold prefill. A prompt that fits in one chunk runs cold.
+
+The server can save the shared system-and-tools prefix as well as a conversation's own prefix.
+Both use the batch cache's existing retention and host-reserve policies. A shared prefix that serves
+multiple branches gets eviction protection under pressure. The token comparison also covers changes to
+the chat template, tools and reasoning effort wherever they affect the prefix. Each loaded engine session
+owns a separate cache, so restarting the worker or loading another pack starts cold.
+
+A checkpoint stores the KDA recurrent and convolution state, occupied MLA rows and scales, rolling index
+state, MTP state and the last hidden row. A larger `--prefill` can leave a larger suffix to evaluate.
+The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
+Image requests bypass the cache. Disk persistence and generated-tail replay are outside this path.
+Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
+
 ## Build the GLM-5.3-Flash plugin
 
 Build `libcrucible_glm5next.so` from source with CMake and Ninja:

@@ -76,6 +76,14 @@ pub fn conversation_cache_notice(conversation_cache_mib: i64) -> Option<String> 
     ))
 }
 
+// A backend can cache prompt chunks without saving the exact end of a tool reply.
+fn extend_tool_tails(explicit: Option<i64>, replay: i64, glm5next: bool) -> Result<bool, &'static str> {
+    if explicit.is_some_and(|v| v != 0) && replay == 0 {
+        return Err("--extend-tool-tails needs session replay (a conversation cache)");
+    }
+    Ok(explicit.map_or(replay != 0 && !glm5next, |v| v != 0))
+}
+
 /// ngram_notice: warn before model loading when the table uses the engine's default GPU placement.
 pub fn ngram_notice(ple_host: Option<&str>) -> Option<&'static str> {
     ngram_notice_for_family(ple_host, false)
@@ -706,10 +714,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     // User decision (Oct 4): replay is the default whenever a conversation cache exists.
     let session_replay = args.int("session_replay").unwrap_or(if conversation_cache_mib != 0 { 1 } else { 0 });
-    if args.int("extend_tool_tails").is_some_and(|v| v != 0) && session_replay == 0 {
-        return Err(m.error("--extend-tool-tails needs session replay (a conversation cache)"));
-    }
-    let extend_tool_tails = args.int("extend_tool_tails").unwrap_or(session_replay);
+    let extend_tool_tails =
+        extend_tool_tails(args.int("extend_tool_tails"), session_replay, family.glm5next).map_err(|msg| m.error(msg))?;
     let mut state_dir = args.str("state_dir");
     if let Some(dir) = state_dir.clone() {
         if serial || session_replay == 0 {
@@ -984,7 +990,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         rope_reserve,
         rope_word,
         lenient_fields,
-        extend_tool_tails: extend_tool_tails != 0,
+        extend_tool_tails,
         host,
         port,
         api_key_file,
@@ -1327,6 +1333,15 @@ mod tests {
     //! Mirrors the helper tests of server/tests/test_ngram_notice.py, test_raw_start_defaults.py
     //! (conversation_cache_notice), test_client_request_id_header.py (the resolver) and test_host_flag.py (listen_url).
     use super::*;
+
+    #[test]
+    fn glm_prefix_reuse_skips_tool_tail_jobs_by_default() {
+        assert_eq!(extend_tool_tails(None, 1, true), Ok(false));
+        assert_eq!(extend_tool_tails(Some(1), 1, true), Ok(true));
+        assert_eq!(extend_tool_tails(None, 1, false), Ok(true));
+        assert_eq!(extend_tool_tails(Some(0), 1, false), Ok(false));
+        assert!(extend_tool_tails(Some(1), 0, true).is_err());
+    }
 
     #[test]
     fn ngram_notice_follows_ple_host() {

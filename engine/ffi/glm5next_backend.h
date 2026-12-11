@@ -563,12 +563,15 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
       if (v != "auto" && v != "bypass" && v != "refresh") {
         throw std::runtime_error("cache_control must be auto, bypass, or refresh");
       }
+      req.cache_control = v;
     } else if (key == "cache_tail") {
       const std::string v = s.Str();
       if (v != "auto" && v != "guard") throw std::runtime_error("cache_tail must be auto or guard");
     } else if (key == "cache_prefix_tokens" || key == "shared_prefix_tokens") {
       const int v = ReadServeInt32(s, key.c_str());
       if (v < 0) throw std::runtime_error(key + " must be nonnegative");
+      if (key == "cache_prefix_tokens") req.cache_prefix_tokens = v;
+      else req.shared_prefix_tokens = v;
     } else if (key == "draft_q") {
       (void)s.Real();
     } else if (key == "draft_head" || key == "rope") {
@@ -582,8 +585,9 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
         throw std::runtime_error("tenant must be 64 hex characters");
       }
       saw_tenant = true;
-      const std::string t = s.Str();
-      if (!IsValidTenantHex64(t)) throw std::runtime_error("tenant must be 64 hex characters");
+      const auto tenant = ParseTenantHex(s.Str());
+      if (!tenant) throw std::runtime_error("tenant must be 64 hex characters");
+      req.tenant = *tenant;
     } else if (key == "constraint" || key == "constraint_from" || key == "output_sampling" || key == "think_end_id" ||
                key == "in_thinking" || key == "top_logprobs" || key == "ablate" || key == "ablate_id" ||
                key == "loop_passes" || key == "loop_id" || key == "lora_ids" || key == "steer_ids") {
@@ -732,7 +736,11 @@ inline std::string FormatGlm5NextBatchEventJson(const Event& ev, int slot_contex
     out += std::to_string(cached);
     out += ",\"prefill_tokens\":";
     out += std::to_string(prefill_toks);
-    out += ",\"cache_bytes\":0,\"restore_seconds\":0.000000000,\"capture_seconds\":0.000000000,\"slot_context\":";
+    char cache_stats[176];
+    std::snprintf(cache_stats, sizeof(cache_stats),
+                  ",\"cache_bytes\":%zu,\"restore_seconds\":%.9f,\"capture_seconds\":%.9f,\"slot_context\":",
+                  ev.cache_bytes, ev.restore_seconds, ev.capture_seconds);
+    out += cache_stats;
     out += std::to_string(ctx);
     if (ev.has_draft) {
       out += ",\"draft_proposed\":";
@@ -777,6 +785,7 @@ class Glm5NextHostServe final : public ServeBackend {
     int short_ctx = 0;
     int prefill_rows = 0;
     int mtp_window = -1;
+    SessionConfig sc;
 
     for (size_t i = 0; i < config.args.size(); ++i) {
       const std::string& a = config.args[i];
@@ -805,9 +814,9 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--slot-checkpoints") {
         (void)ParseStrictIntArg(need_val("--slot-checkpoints"), 0, 1, "--slot-checkpoints");
       } else if (a == "--cache-probation") {
-        (void)ParseStrictIntArg(need_val("--cache-probation"), 0, 1, "--cache-probation");
+        sc.cache_probation = ParseStrictIntArg(need_val("--cache-probation"), 0, 1, "--cache-probation");
       } else if (a == "--cache-idle-minutes") {
-        (void)ParseStrictIntArg(need_val("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
+        sc.cache_idle_minutes = ParseStrictIntArg(need_val("--cache-idle-minutes"), 1, 10080, "--cache-idle-minutes");
       } else if (a == "--state-disk-gib") {
         (void)ParseStrictIntArg(need_val("--state-disk-gib"), 1, 65536, "--state-disk-gib");
       } else if (a == "--state-disk-write-gib-per-day") {
@@ -816,7 +825,11 @@ class Glm5NextHostServe final : public ServeBackend {
         (void)ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
       } else if (a == "--mtp-window") {
         mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, cfg_.geom.max_position_embeddings, "--mtp-window");
-      } else if (a == "--conversation-cache-mib" || a == "--host-reserve-mib" || a == "--state-dir" || a == "--fit") {
+      } else if (a == "--conversation-cache-mib") {
+        sc.cache_mib = ParseStrictIntArg(need_val("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
+      } else if (a == "--host-reserve-mib") {
+        sc.host_reserve_mib = ParseStrictIntArg(need_val("--host-reserve-mib"), 1024, 131072, "--host-reserve-mib");
+      } else if (a == "--state-dir" || a == "--fit") {
         (void)need_val(a.c_str());
       } else if (a == "--no-mtp") {
         mtp_window = 0;
@@ -846,7 +859,6 @@ class Glm5NextHostServe final : public ServeBackend {
     lc.mtp_window = mtp_window;
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Glm5NextHostEngine>(lc);
-      SessionConfig sc;
       sc.slots = streams_;
       session_ = engine_->CreateSession(sc);
     } catch (const Failure& f) {
@@ -913,6 +925,8 @@ class Glm5NextHostServe final : public ServeBackend {
             throw Failure(CRUCIBLE_E_REFUSED, "glm5next serve: request contains images but --vision 1 is not enabled");
           }
           ValidateGlm5NextImages(cmd.open_images, req.ids, cfg_);
+          // Image placeholders alone do not identify their embeddings.
+          req.cache_control = "bypass";
         }
         if (active_.contains(cmd.request_id)) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next serve: duplicate active request_id");
