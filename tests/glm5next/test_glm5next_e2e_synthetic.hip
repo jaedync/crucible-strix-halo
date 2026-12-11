@@ -1014,6 +1014,12 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
   auto image_cold = run(11, '1', image_ids, "bypass", 0, 0, image);
   CHECK(run(12, '1', image_ids, "auto", 0, 0, image) == image_cold);
   if (std::string_view(budget) == "1") {
+    for (int length : {31, 32, 33}) {
+      std::string ids;
+      for (int i = 0; i < length; ++i) ids += (i ? "," : "") + std::to_string(length);
+      auto first = run(100 + length, '5', ids, "auto", 0, 0);
+      CHECK(run(200 + length, '5', ids, "auto", length == 33 ? 32 : 16, 0) == first);
+    }
     // All branches use this tenant. Two agents share only the system prefix; one-off unrelated
     // prompts then put the 1 MiB host budget under pressure without touching the common entry.
     auto branch = [&](int system_id, int private_id) {

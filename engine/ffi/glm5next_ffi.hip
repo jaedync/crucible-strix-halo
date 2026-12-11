@@ -1026,6 +1026,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   }
 
   void SavePrefix(Glm5NextGpuRequest& r, const CacheFrontier& frontier) {
+    // Key only the rows actually committed by the forward pass, even if its scheduling changes.
+    if (size_t(r.state.pos) != frontier.position) return;
     const double start = glm5next::SteadyNowSeconds();
     const auto ids = std::span<const int>(r.req.ids).first(frontier.position);
     const size_t payload = crucible::glm5next::PrefixSnapshot::Bytes(r.state);
