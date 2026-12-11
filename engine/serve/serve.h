@@ -109,6 +109,8 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       // ParseServeRequest applied any per-request draft_q override (including 0 opt-out).
       options.draft_q_set = true;
       options.draft_q = static_cast<float>(request.draft_q);
+      options.draft_value = request.draft_value;
+      options.draft_value_set = true;
       options.draft_head = request.draft_head; options.mtp_prefix = request.mtp_prefix;
       options.lookup = request.lookup; options.lookup_min = request.lookup_min;
       options.adapt_set = request.draft_adapt >= 0;

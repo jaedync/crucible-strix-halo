@@ -475,10 +475,10 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
 #ifdef MODULAR_BUILD
 #ifdef QWEN4_MODEL_TARGET
 void LaunchLinRingRowsModular(int R, bool wide, bool front, int grid, const LinJob* jobs, const GemvItem* items,
-                              int nitems, bool out);
+                              int nitems, bool out, hipStream_t stream = nullptr);
 #else
 void LaunchLinRingRowsModular(int R, bool front, int grid, const LinJob* jobs, const GemvItem* items, int nitems,
-                              bool out);
+                              bool out, hipStream_t stream = nullptr);
 #endif
 #endif
 

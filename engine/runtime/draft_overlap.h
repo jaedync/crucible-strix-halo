@@ -45,17 +45,38 @@ class AsyncHead {
     HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
     const Group& g = groups_.at(R);
     LinInKernel<<<(g.nin + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_in, g.nin);
-    switch (R) {
-      case 1: Gemv<1>(g); break;
-      case 2: Gemv<2>(g); break;
-      case 3: Gemv<3>(g); break;
-      case 4: Gemv<4>(g); break;
-      case 5: Gemv<5>(g); break;
-      case 6: Gemv<6>(g); break;
-      case 7: Gemv<7>(g); break;
-      default: Gemv<8>(g); break;
+    const bool ring_rows = R > 1 && g.d_front != nullptr && g.jobs[0].dst != nullptr
+#ifndef QWEN4_MODEL_TARGET
+                           && !g.wide
+#endif
+        ;
+    if (ring_rows) {
+      constexpr int kAsyncRingBlocks = 80;  // matches Engine::kRingBlocks
+      const int grid = std::min(kAsyncRingBlocks, g.nitems);
+      const bool fo = (g.fuse & 2) != 0;
+#ifdef MODULAR_BUILD
+#ifdef QWEN4_MODEL_TARGET
+      LaunchLinRingRowsModular(R, g.wide, true, grid, g.d_front, g.d_items, g.nitems, fo, stream_);
+#else
+      LaunchLinRingRowsModular(R, true, grid, g.d_front, g.d_items, g.nitems, fo, stream_);
+#endif
+#else
+      RingRows(g, R, grid, fo);
+#endif
+      if (!fo) LinOutKernel<<<(g.nout + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_out, g.nout);
+    } else {
+      switch (R) {
+        case 1: Gemv<1>(g); break;
+        case 2: Gemv<2>(g); break;
+        case 3: Gemv<3>(g); break;
+        case 4: Gemv<4>(g); break;
+        case 5: Gemv<5>(g); break;
+        case 6: Gemv<6>(g); break;
+        case 7: Gemv<7>(g); break;
+        default: Gemv<8>(g); break;
+      }
+      LinOutKernel<<<(g.nout + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_out, g.nout);
     }
-    LinOutKernel<<<(g.nout + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_out, g.nout);
     if (lora && lora->Valid()) {
       EnsureLoraMid(lora->rank);
       crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
@@ -81,6 +102,7 @@ class AsyncHead {
 #endif
 
   const float* Stacks() const { return stacks_; }
+  const float* Logits() const { return logits_; }
 
   std::vector<int> Finish(float* stacks, int R) {
     HIP_OK(hipStreamSynchronize(stream_));
@@ -104,6 +126,27 @@ class AsyncHead {
     else LinGemvKernel<R><<<g.nitems, 256, g.lds, stream_>>>(g.d_jobs, g.d_items, g.nitems);
 #endif
   }
+
+#ifndef MODULAR_BUILD
+  void RingRows(const Group& g, int R, int grid, bool fo) {
+    auto launch = [&]<int RM>() {
+#ifdef QWEN4_MODEL_TARGET
+      if (g.wide) LinRingRowsWideKernel<RM><<<grid, 320, 0, stream_>>>(g.d_front, g.d_items, g.nitems, fo);
+      else
+#endif
+      LinRingRowsKernel<RM><<<grid, 320, 0, stream_>>>(g.d_front, g.d_items, g.nitems, fo);
+    };
+    switch (R) {
+      case 2: launch.template operator()<2>(); break;
+      case 3: launch.template operator()<3>(); break;
+      case 4: launch.template operator()<4>(); break;
+      case 5: launch.template operator()<5>(); break;
+      case 6: launch.template operator()<6>(); break;
+      case 7: launch.template operator()<7>(); break;
+      default: launch.template operator()<8>(); break;
+    }
+  }
+#endif
 
   void EnsureLoraMid(int rank) {
     if (rank <= lora_mid_rank_) return;

@@ -1334,7 +1334,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     std::vector<int> stops;      // the request's stop IDs: no draft follows one (draft_stop.h)
     crucible::LookupIndex history;  // prompt and emitted tokens (prompt lookup)
     bool value = false;          // draft_value: chain length by expected tokens per ms
-    crucible::DraftCalibration greedy_cal, sampled_cal;
+    crucible::DraftCalibration greedy_cal = crucible::DraftCalibration::ForTarget(),
+                               sampled_cal = crucible::DraftCalibration::ForTarget();
     std::vector<int> buckets;    // margin buckets of the current proposal's drafts (value chains only)
     size_t origin = 0;           // the prompt row at MTP position 0
     bool continued = false;      // the warm-up continued restored MTP history (CRUCIBLE_SPEC_STATS)
@@ -1598,8 +1599,15 @@ class BatchSpecDecoder : public BatchMtpSlots {
     const auto input = Propose(s, last, remaining, next, s.spec);
     // Keep single-stream verify spans (R = 1..SpanRows()) on the fast Engine::Forward path (A2-F4).
     engine_.SelectStream(s.slot);
-    const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1);
-    auto output = Accept(s, 0, greedy);
+    bool overlap = false;
+    [&]<class E>(const E& e) {
+      if constexpr (requires { e.CanOverlapMtp(s.mpos, int(input.size())); }) {
+        overlap = input.size() > 1 && !s.ActiveSampling().HostDraw() && !s.grammar && !s.mtp_off &&
+                  !s.mtp_needs_reset && s.proposal.consumed && e.CanOverlapMtp(s.mpos, int(input.size()));
+      }
+    }(engine_);
+    const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
+    auto output = Accept(s, 0, greedy, overlap);
     if (s.resumed && s.proposal.consumed) {
       ++s.resumed_steps;
       s.resumed_proposed += int(input.size()) - 1;
@@ -1810,12 +1818,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
         c.open = false;
       } else if (s.value) {
         const int bucket = crucible::DraftMarginBucket(c.margin);
-        const float pk = s.greedy_cal.P(bucket);
+        const float pk = s.greedy_cal.P(bucket, 0);
         if (!c.value.Keep(costs_, pk)) { c.drafts.clear(); c.open = false; }
         else {
           c.value.Add(pk);
           s.buckets.push_back(bucket);
-          const float mean = s.greedy_cal.Mean();
+          const float mean = s.greedy_cal.NextMean(1);
           const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
           c.open = c.depth > 1 && wide_ok && c.value.Try(costs_, mean);
         }
@@ -1854,13 +1862,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
           bool keep;
           if (s.value) {
             const int bucket = crucible::DraftMarginBucket(margin);
-            const float pk = s.greedy_cal.P(bucket);
+            const float pk = s.greedy_cal.P(bucket, k);
             keep = c.value.Keep(costs_, pk);
             if (keep) {
               c.value.Add(pk);
               s.buckets.push_back(bucket);
             }
-            const float mean = s.greedy_cal.Mean();
+            const float mean = s.greedy_cal.NextMean(k + 1);
             const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
             c.open = keep && k + 1 < c.depth && wide_ok && c.value.Try(costs_, mean);
           } else {
@@ -1983,12 +1991,12 @@ class BatchSpecDecoder : public BatchMtpSlots {
     int token = first;
     for (int k = 0;;) {
       const int bucket = crucible::DraftMarginBucket(margin);
-      const float p = cal.P(bucket);
+      const float p = cal.P(bucket, k);
       if (!value.Keep(costs_, p)) break;
       value.Add(p);
       drafts.push_back(token);
       s.buckets.push_back(bucket);
-      if (++k >= depth || crucible::IsStopToken(s.stops, token) || !value.Try(costs_, cal.Mean())) break;
+      if (++k >= depth || crucible::IsStopToken(s.stops, token) || !value.Try(costs_, cal.NextMean(k))) break;
       std::tie(token, margin) = next(k, drafts.back());
     }
     return drafts;
@@ -2002,7 +2010,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // Verifies the proposal against its rows [first, first + rows) of the last pass. Greedy accepts the matching
   // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
   // always the target's. A proposal without drafts appends its row as a pending pair (call Flush after the pass).
-  std::vector<int> Accept(State& s, int first, std::span<const int> greedy) {
+  std::vector<int> Accept(State& s, int first, std::span<const int> greedy, bool mtp_overlapped = false) {
     const Proposal& p = s.proposal;
     const int depth = int(p.input.size()) - 1;
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
@@ -2034,8 +2042,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
     Emit(s, verified);
     if (s.mtp_off) return verified;
     if (p.consumed) {
-      CopyRows(engine_, stk_[s.slot], 0, first, accepted + 1);
-      s.ctoks = verified;
+      if (mtp_overlapped) {
+        s.mpos += accepted;
+        CopyRows(engine_, stk_[s.slot], 0, first + accepted, 1);
+        s.ctoks = {verified[size_t(accepted)]};
+      } else {
+        CopyRows(engine_, stk_[s.slot], 0, first, accepted + 1);
+        s.ctoks = verified;
+      }
     } else if (s.ar_skip_flush || s.mtp_needs_reset) {
       // High-concurrency AR fallback (or stale MTP cache awaiting reset): keep only the latest trunk stack and skip Flush().
       s.ar_skip_flush = false;
@@ -2056,7 +2070,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     return verified;
   }
   Engine& engine_;
-  const crucible::DraftCosts costs_ = crucible::DraftCosts::Default();
+  const crucible::DraftCosts costs_ = crucible::DraftCosts::ForTarget();
   // Pending pairs a slot may hold (Pending), and the rows of its stacks: kMaxRows pairs and the chain row on the
   // trunk path. With a verify span (CRUCIBLE_SPEC_SPAN) one solo step leaves up to span pairs, and a packed pass
   // adds one more before Flush, so the stacks hold kPackedRows pairs and the chain row.

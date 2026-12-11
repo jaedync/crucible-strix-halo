@@ -10,6 +10,7 @@
 #include "../runtime/draft_vocab.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../runtime/draft_accept.h"
+#include "../runtime/draft_value.h"
 #include "../runtime/dflash_lookup_greedy.h"
 #include "../runtime/gen_options.h"
 #include "version.h"
@@ -70,7 +71,8 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
     else if (k == "--draft-last-head") o.last_head = std::stoi(v);
     else if (k == "--lookup") o.lookup = std::stoi(v);
     else if (k == "--lookup-min") o.lookup_min = std::stoi(v);
-    else if (k == "--draft-overlap") o.overlap = std::stoi(v);
+    else if (k == "--draft-overlap") { o.overlap = std::stoi(v); o.overlap_set = true; }
+    else if (k == "--draft-value") { o.draft_value = std::stoi(v); o.draft_value_set = true; }
     else if (k == "--dump") o.dump = v;
     else if (k == "--dump-state") o.state_dump = v;
     else if (k == "--dump-logits") o.logits_dump = v;
@@ -98,6 +100,9 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
   if (o.prefill_rows == kPrefillAuto && o.chunk_set) o.prefill_rows = 0;
   // Calibrated default adaptive DFlash2 verify depth (0.15f); explicit --draft-q 0 disables trimming.
   if (!o.dflash.empty() && !o.draft_q_set) o.draft_q = crucible::kDFlashDefaultDraftQ;
+  // Explicit --draft-q, --draft-margin, or --dflash takes precedence over default value-aware sizing unless
+  // --draft-value was explicitly passed.
+  if (!o.draft_value_set && (o.draft_q_set || !o.dflash.empty() || o.draft_margin > 0.f)) o.draft_value = 0;
   return true;
 }
 
@@ -118,7 +123,7 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
     }
 #endif
   }
-  if (o.sampling.HostDraw() && o.overlap) {
+  if (o.sampling.HostDraw() && o.overlap && o.overlap_set) {
     std::fprintf(stderr, "sampling does not support --draft-overlap; use --draft-overlap 0\n");
     return 2;
   }
@@ -136,6 +141,7 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
       o.head_auto < 0 || o.head_auto > 1 ||
       (o.head_auto && ((!BuiltinDraft(o) && o.draft_blocks.empty()) || o.spec == 0)) ||
       (o.last_head != 0 && o.last_head != 1) || (o.overlap != 0 && o.overlap != 1) ||
+      (o.draft_value != 0 && o.draft_value != 1) ||
       o.prefill_rows < kPrefillAuto || o.prefill_rows > kMaxPrefillRows ||
       o.mtp_prefix < 0 || o.mtp_prefix > 262144) {
     std::fprintf(stderr, "bad arguments\n");
@@ -281,7 +287,7 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   const int prefill_rows = eng.PrefillRows();
   const size_t mtp_start = DraftWarmupStart(ids.size(), o.mtp_prefix);
   GenResult res;
-  eng.DraftHead(selected, o.last_head != 0 || o.draft_margin > 0.f || o.draft_q > 0.f,
+  eng.DraftHead(selected, o.last_head != 0 || o.draft_margin > 0.f || o.draft_q > 0.f || o.draft_value != 0,
                 o.draft_dense, AdaptiveDraft(o));
   eng.ObserveDraft(ids.data(), (int)ids.size());
   const bool prof = crucible::SwitchText("CRUCIBLE_PROFILE") != nullptr;
@@ -351,7 +357,9 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   tail.length = eng.Length(); tail.mpos = mpos; tail.replay = 0;
   tail.next_id = gen.back(); tail.have_carry = have_carry; tail.pending_tokens.clear();
   tail.prompt_only = false;
-  bool save_tail = o.conversation && o.conversation->save && o.conversation->save_generated_tail && !o.overlap;
+  bool save_tail = o.conversation && o.conversation->save && o.conversation->save_generated_tail &&
+                   !(o.overlap && o.overlap_set);
+  const bool overlap_enabled = o.overlap != 0 && !save_tail;
   if (spec == 0) {
     for (int i = 1; i < n && !res.stopped; ++i) {
       st.Begin();
@@ -379,6 +387,9 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
                             ? resume.pending_tokens : std::vector<int>{gen.back()};
     int replay = resume.length == ids.size() ? resume.replay : 0;
     tail.pending_tokens = ctoks;
+    const crucible::DraftCosts draft_costs = crucible::DraftCosts::ForTarget();
+    crucible::DraftCalibration draft_cal = crucible::DraftCalibration::ForTarget();
+    std::vector<int> draft_buckets;
     while ((int)gen.size() < n && !res.stopped) {
       const int rc = (int)ctoks.size();
       const size_t base = eng.Length();
@@ -405,51 +416,100 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       }
       const double head_step_start = Now();
       const bool full_head = o.head_auto && res.head_policy.UseFull();
-      st.Begin();
       // No draft past the token limit or after a stop ID can commit a token (draft_stop.h).
       const int room = DraftRoom(size_t(n) - gen.size());
-      std::vector<int> drafts{eng.Mtp(stk, ctoks.data(), rc, mpos, true, full_head)[rc - 1]};
-      st.End(SpecSteps::kMtpFirst, rc);
-      st.Margin(0, eng.DraftMargin());
-      mpos += rc;
-      std::vector<int> copied = history.Draft(std::min({lookup, limit, room}));
-      const bool use_lookup = copied.size() > 1 && copied.front() == drafts.front();
-      if (use_lookup) {
-        st.Margin(0, -1.f);  // lookup drafts carry no MTP margin
-        drafts = copied;
-        ++res.lookup_steps;
-      } else {
-        // --draft-q: q is the estimated chance that every draft so far is
-        // accepted. A draft row pays only while q stays above the threshold.
-        float q = DraftAcceptProb(eng.DraftMargin());
-        for (int k = 1; k < std::min({spec, limit, room}) && ChainMayGrow(drafts, o.stop_ids, room); ++k) {
-          if (o.draft_q > 0.f ? q * kDraftNextPrior < o.draft_q : eng.DraftMargin() < o.draft_margin) break;
-          st.Begin();
-          CopyRows(eng, stk, kMaxRows, k == 1 ? rc - 1 : 0, 1);
-          const int next = eng.Mtp(stk + (size_t)kMaxRows * kWide, &drafts.back(), 1, mpos + k - 1,
-                                   true, full_head)[0];
-          st.End(SpecSteps::kMtpChain, 1);
-          q *= DraftAcceptProb(eng.DraftMargin());
-          // A dropped draft is the same as a rejected one: its MTP cache rows
-          // are rewritten by the next catch-up call.
-          if (o.draft_q > 0.f && q < o.draft_q) break;
-          st.Margin(k, eng.DraftMargin());
-          drafts.push_back(next);
+      const int max_chain = std::min({spec, limit, room});
+      draft_buckets.clear();
+      bool use_lookup = false;
+      std::vector<int> drafts;
+      // Fixed-depth GPU-resident MTP chain (single D2H sync) when no per-step margin stop or lookup applies.
+      const bool fixed_gpu_chain =
+          max_chain > 1 && o.draft_value == 0 && o.draft_q == 0.f && o.draft_margin == 0.f && lookup == 0 &&
+          o.stop_ids.empty() && o.last_head != 0 && !o.steps;
+      [&]<class E>(E& e) {
+        if constexpr (requires { e.MtpChainGpu(stk, ctoks.data(), rc, mpos, max_chain, full_head); }) {
+          if (fixed_gpu_chain) {
+            const auto choices = e.MtpChainGpu(stk, ctoks.data(), rc, mpos, max_chain, full_head);
+            mpos += rc;
+            drafts.reserve(choices.size());
+            for (const auto& ch : choices) drafts.push_back(ch.token);
+          }
+        }
+      }(eng);
+      if (drafts.empty()) {
+        st.Begin();
+        drafts.push_back(eng.Mtp(stk, ctoks.data(), rc, mpos, true, full_head)[rc - 1]);
+        st.End(SpecSteps::kMtpFirst, rc);
+        st.Margin(0, eng.DraftMargin());
+        mpos += rc;
+        std::vector<int> copied = history.Draft(std::min({lookup, limit, room}));
+        use_lookup = copied.size() > 1 && copied.front() == drafts.front();
+        if (use_lookup) {
+          st.Margin(0, -1.f);  // lookup drafts carry no MTP margin
+          drafts = copied;
+          ++res.lookup_steps;
+        } else if (o.draft_value != 0) {
+          crucible::DraftValue val;
+          int tok = drafts.front();
+          float margin = eng.DraftMargin();
+          drafts.clear();
+          for (int k = 0;;) {
+            const int bucket = crucible::DraftMarginBucket(margin);
+            const float pk = draft_cal.P(bucket, k);
+            if (!val.Keep(draft_costs, pk)) break;
+            val.Add(pk);
+            drafts.push_back(tok);
+            draft_buckets.push_back(bucket);
+            if (++k >= max_chain || !ChainMayGrow(drafts, o.stop_ids, room) ||
+                !val.Try(draft_costs, draft_cal.NextMean(k)))
+              break;
+            st.Begin();
+            CopyRows(eng, stk, kMaxRows, k == 1 ? rc - 1 : 0, 1);
+            tok = eng.Mtp(stk + (size_t)kMaxRows * kWide, &drafts.back(), 1, mpos + k - 1, true, full_head)[0];
+            st.End(SpecSteps::kMtpChain, 1);
+            margin = eng.DraftMargin();
+            st.Margin(k, margin);
+          }
+        } else {
+          // --draft-q: q is the estimated chance that every draft so far is
+          // accepted. A draft row pays only while q stays above the threshold.
+          float q = DraftAcceptProb(eng.DraftMargin());
+          for (int k = 1; k < max_chain && ChainMayGrow(drafts, o.stop_ids, room); ++k) {
+            if (o.draft_q > 0.f ? q * kDraftNextPrior < o.draft_q : eng.DraftMargin() < o.draft_margin) break;
+            st.Begin();
+            CopyRows(eng, stk, kMaxRows, k == 1 ? rc - 1 : 0, 1);
+            const int next = eng.Mtp(stk + (size_t)kMaxRows * kWide, &drafts.back(), 1, mpos + k - 1,
+                                     true, full_head)[0];
+            st.End(SpecSteps::kMtpChain, 1);
+            q *= DraftAcceptProb(eng.DraftMargin());
+            // A dropped draft is the same as a rejected one: its MTP cache rows
+            // are rewritten by the next catch-up call.
+            if (o.draft_q > 0.f && q < o.draft_q) break;
+            st.Margin(k, eng.DraftMargin());
+            drafts.push_back(next);
+          }
         }
       }
       TrimDrafts(drafts, o.stop_ids, room);
+      if (draft_buckets.size() > drafts.size()) draft_buckets.resize(drafts.size());
       const int depth = (int)drafts.size();
       res.proposed += depth;
       std::vector<int> rows{gen.back()};
       rows.insert(rows.end(), drafts.begin(), drafts.end());
+      bool can_overlap = overlap_enabled && depth > 0;
+      [&]<class E>(const E& e) {
+        if constexpr (requires { e.CanOverlapMtp(mpos, depth + 1); })
+          can_overlap = can_overlap && e.CanOverlapMtp(mpos, depth + 1);
+      }(eng);
       st.Begin();
       const std::vector<int> ys = eng.Forward(rows.data(), depth + 1, replay, 1, "",
-                                               o.overlap ? mpos : -1);
+                                               can_overlap ? mpos : -1);
       st.End(SpecSteps::kVerify, depth + 1);
       int a = 0;
       while (a < depth && drafts[a] == ys[a]) ++a;
       eng.Truncate(base + a + 1);
-      if (o.overlap) {
+      if (o.draft_value != 0 && !use_lookup && depth > 0) draft_cal.Observe(draft_buckets, depth, a);
+      if (can_overlap) {
         mpos += a;
         CopyRows(eng, stk, 0, a, 1);
         ctoks = {ys[a]};
@@ -650,7 +710,7 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: crucible gen CKPT --ids a,b,c [--n N] [--chunk C] [--spec D] [--dump DIR] "
                  "[--ctx N] [--draft-blocks F | --draft-tokens F] [--draft-margin M] [--lookup D] "
-                 "[--draft-last-head 0|1] [--draft-overlap 0|1] [--draft-q Q] [--steps 0|1] "
+                 "[--draft-last-head 0|1] [--draft-overlap 0|1] [--draft-value 0|1] [--draft-q Q] [--steps 0|1] "
                  "[--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed S] "
                  "[--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] "
                  "[--draft-head-auto 0|1] [--draft-head full|64k] [--mtp-prefix N]\n"

@@ -70,6 +70,7 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
     }
     else if (key == "--spec") settings.policy.spec = ServeNumber<int>(value);
     else if (key == "--draft-q") settings.policy.draft_q = ServeNumber<double>(value);
+    else if (key == "--draft-value") settings.policy.draft_value = ServeNumber<int>(value);
     else if (key == "--draft-head") settings.policy.draft_head = value;
     else if (key == "--mtp-prefix") settings.policy.mtp_prefix = ServeNumber<int>(value);
     else if (key == "--draft-adapt") {
@@ -89,6 +90,8 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
   // Calibrated default adaptive DFlash2 verify depth (0.15); explicit --draft-q 0 disables trimming.
   if (!settings.dflash.empty() && !settings.draft_q_set)
     settings.policy.draft_q = static_cast<double>(kDFlashDefaultDraftQ);
+  if (!seen.count("--draft-value") && (settings.draft_q_set || !settings.dflash.empty()))
+    settings.policy.draft_value = 0;
   CheckRopeContext(settings.ctx, RopeSettingFromEnv(), "serve context");
   if (settings.cache_mib < 0 || settings.cache_mib > kServeMaxCacheMib ||
       settings.prefill_rows < kServePrefillAuto || settings.prefill_rows > kServeMaxPrefillRows)
