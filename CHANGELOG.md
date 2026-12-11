@@ -3,6 +3,49 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.6 (2026-12-11)
+
+Release v0.44.6 speeds up Qwen4-35B-A3B decode and long-context MTP acceptance, and accelerates GLM-5.3-Flash prefill and decode on `gfx1151`.
+
+### Qwen4-35B-A3B long-context MTP and decode
+
+- Set Qwen4 default `--mtp-prefix 0` with KV-only bulk `MtpWarm` and merged 16,384-row launches.
+- Lowered Qwen4 `kMtpBulkMinPairs` to `128` while keeping Flash-Next defaults unchanged at `4096` and `1024`.
+- Added Qwen4 HC Q8 lookahead, dead-row skip, regime-aware `PublishWeights`, `GdnVerify` cleanup, and generalized `PersistentHcQ8<1..8>`.
+
+### GLM-5.3-Flash prefill and decode (`libcrucible_glm5next.so`)
+
+- Added 4-wave `NB=2` MoE grouped WMMA (`Glm5NextMoeGroupedWmmaHalf4W128Kernel`) and `K=6` prefill output kernels.
+- Added clamped IEEE-754 RNE FP16 prefill streams, fused 1-pass `Glm5NextKdaFgaBProjWmmaF16Kernel`, `LowP` KDA WY prefill, and `BQ=8` batched DSA scoring.
+- Added 1 KiB E4M3FN FP8 LDS LUT MLA flash attention with a 2x Q-reuse `F16Fast` prefill variant (disabled under `CRUCIBLE_EXACT=1`).
+- Added 3-WG/CU `Glm5NextMoeDedupHalfGemvKernel<4>`, zero-barrier EXL3 `StreamGemv<8/12/16>`, shared-weight MLA decode up to `B <= 16`, and split-head BF16 KDA decode.
+- Added device-chained MTP drafting with GPU softmax probabilities, batched multi-slot MTP warm, lazy GPU `CopyLogits`, and calibrated adaptive MTP depth.
+- Cleared GPU logit views in `glm5next_ffi.hip` catch handlers and guarded `d_argmax_prob` and `d_trunk_hidden` multi-slot buffers.
+
+### Measured results and gates (As of v0.44.6)
+
+Stacked on `Qwen4-35B-A3B` `4.08 bpw` (`gfx1151`, `--prefill 4096 --n 128`, interleaved ABBA vs `v0.44.5`, warm start):
+
+- `code_130323` (`--ctx 262144`, 2 pairs): decode `76.72` to `115.91 tok/s` (`+51.08%`, `2/2` wins, MTP accept `43.3%` to `79.2%`).
+- `code_43441` (`--ctx 65536`, 4 pairs): decode `102.86` to `114.97 tok/s` (`+11.77%`, `4/4` wins, MTP accept `65.1%` to `79.6%`); full-prefix prefill `3,903.0 tok/s`.
+- `code_5079` (`--ctx 8192`, 4 pairs): decode `118.07` to `123.83 tok/s` (`+4.88%`, `4/4` wins); prefill `3,874.8 tok/s`.
+- `prose_3669` AR (`--spec 0`, `--ctx 8192`, 4 pairs): decode `67.45` to `70.11 tok/s` (`+3.94%`, `4/4` wins); prefill `3,960.7 tok/s`.
+- Qwen4 parity (`v0.44.5` vs `v0.44.6`): `0.000000` logit diff (`bytes_equal=True`) on `CRUCIBLE_EXACT=1` `code_5079` (`32/32`) and default `prose_3669`, `code_5079`, and `code_43441` (`128/128`).
+- Qwen4 `serve --streams 4`: solo and `C4` runs match `v0.44.5` token for token.
+
+Measured on `GLM-5.3-Flash-exl3-sc_2.60bpw` (`gfx1151`, `libcrucible_glm5next.so`, vs `v0.44.5`):
+
+- Prefill ABBA (`--prefill 2048`): `2K` `552.0 tok/s` (`+9.7%`), `8K` `538.1 tok/s` (`+11.5%`), `16K` `528.7 tok/s` (`+11.6%`), `32K` `519.6 tok/s` (`+11.9%`).
+- Prefill ABBA (opt-in `--prefill 4096`): `8K` `552.1 tok/s` (`+7.7%`), `16K` `552.8 tok/s` (`+8.0%`).
+- Decode ABBA (`0.000000` bit-exact): up to `+19.5%` on `c4_mtp3`, `+17.6%` on `c1_mtp3_think`, and `+13.0%` on `c1_mtp3_prose`.
+- Stacked live sanity (`--prefill 2048`, 4 streams): `pf_2048` `504.9` to `560.3 tok/s` (`+11.0%`), `c4_mtp3` `38.19` to `42.98 tok/s` (`+12.5%`).
+- Parity and quality: `CRUCIBLE_EXACT=1` stays `0.000000` bit-exact; default prefill `KL <= 1.49e-6`.
+
+Register and GPU unit gates (`gfx1151`, As of `v0.44.6`):
+
+- `tools/kernel_regs.py compare --strict` passes on `libcrucible_qwen4.so` (`1,125` kernels, `0` new scratch, `0` new spills) and `libcrucible_glm5next.so` (`147/147` kernels, `0` scratch, `0` spills).
+- GPU unit tests pass: `qwen4_mtp_warm_kv_only_gpu_test`, `persistent_hc_q8_gpu_test` (`64` cases), `gdn_verify_qwen4_gpu_test` (`128` cases), `test_glm5next_gpu_parity`, and `test_glm5next_e2e_synthetic` (both default and `CRUCIBLE_EXACT=1`).
+
 ## v0.44.5 (2026-12-11)
 
 Release v0.44.5 speeds up Qwen4-35B-A3B prefill and single-stream decode with zero precision loss.
