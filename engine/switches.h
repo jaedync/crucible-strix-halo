@@ -68,7 +68,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_MOE_WINDOW_PROBE", K::kBuild, "1", "exl3", 0, 0, N, "compile-time macro (moe_window_policy.h)"},
   {"CRUCIBLE_MTP_SIDECAR", K::kExactSpeed, "unset", "model", 0, 20, SR, "tuned MTP draft head file (read only; drafts only)"},
   {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset 16 from 4 decoders, else 8; 8..16 fixed"},
-  {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "0", "layers", 0, 20, SR, "1: fuse R=1 Qwen4 int8 HC dots+mix into one 32-WG resident persistent kernel (layers/persistent_decode.h); bitwise equal to unfused HcQ8Dots+HcQ8Mix; 0 (default) unfused"},
+  {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "0", "layers", 0, 20, SR, "1: fuse Qwen4 int8 HC dots+mix (R=1..16) into a 36/40-WG resident persistent kernel (layers/persistent_decode.h); bitwise equal to unfused HcQ8Dots+HcQ8Mix; 0 (default) unfused"},
   {"CRUCIBLE_PERSISTENT_GDN", K::kNumerics, "off", "layers", 0, 0, SR, "1: persistent GDN kernel"},
   {"CRUCIBLE_PERSISTENT_GDN_PREFETCH", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro"},
   {"CRUCIBLE_PERSISTENT_HC_PIPE", K::kBuild, "2", "layers", 0, 0, N, "compile-time macro"},

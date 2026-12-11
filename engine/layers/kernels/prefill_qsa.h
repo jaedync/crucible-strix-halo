@@ -22,7 +22,8 @@ struct QsaPrefill {
 };
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_QSA_TU)
-void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false);
+void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false,
+                           bool kv_only = false);
 void LaunchQsaPrefillCb(QsaPrefill a, void (*mark)(void*, const char*), void* ctx,
                         hipStream_t stream = nullptr, int skip = 0);
 template <class Mark>
@@ -258,14 +259,21 @@ __global__ void __launch_bounds__(256) QsaPrefillQueryKernel(QsaPrefill f, int s
 #ifndef MODULAR_BUILD
 inline
 #endif
-void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false) {
-  // The cache-only path (last-layer pruning) has no select guard, so it checks its own bounds.
+void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool cache_units = false,
+                           bool kv_only = false) {
+  // The cache-only path (last-layer pruning and MTP warm-up) has no select guard, so it checks its own bounds.
   if (q.R < 1 || q.R > 2048 || q.pos0 < 0 || q.sstride < (q.pos0 + q.R) / 4) {
     std::fprintf(stderr, "QSA prefill cache rows require 1..2048 rows and sufficient score stride\n");
     std::abort();
   }
-  if (cache_units) QsaPrepKernel<QsaArgs, kQHeads, false, false><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
-  else QsaPrepKernel<QsaArgs, 0, false, false><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
+  if (kv_only) {
+    const int units = QsaRawUsesChunk(q.c.raw_slots, q.R) ? 2 * kKvHeads : 2 * kKvHeads + 1;
+    QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, true><<<dim3(units, q.R), 256, 0, stream>>>(q);
+  } else if (cache_units) {
+    QsaPrepKernel<QsaArgs, kQHeads, false, false><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
+  } else {
+    QsaPrepKernel<QsaArgs, 0, false, false><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
+  }
   const int completed = (q.pos0 + q.R) / 4 - q.pos0 / 4;
   if (completed) {
     if (q.c.pool_bf16) QsaPrefillPoolKernel<true><<<completed, 256, 0, stream>>>(q);

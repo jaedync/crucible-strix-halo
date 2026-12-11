@@ -49,7 +49,7 @@ int PrefillBench(int argc, char** argv) {
       for (size_t i = 0; i < ids.size(); i += v[0]) {
         const int R = (int)std::min<size_t>(v[0], ids.size() - i);
         const bool final = i + R == ids.size();
-        const int keep = keep_all ? 0 : final ? std::max(0, R - kDefaultMtpPrefix) : R;
+        const int keep = keep_all || kDefaultMtpPrefix == 0 ? 0 : final ? std::max(0, R - kDefaultMtpPrefix) : R;
         const auto last = eng.Prefill(ids.data() + i, R, "", final, nullptr, keep);
         if (!last.empty()) top = last[0];
       }

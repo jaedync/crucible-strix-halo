@@ -235,8 +235,13 @@ void CheckMergedLaunch() {
   CheckPrompt(eng, 150, 8, 0, false);
   assert((eng.chunks == std::vector<int>{64, 64, 16, 6}));  // F3: the 6-row tail is its own (small-row) launch
   eng.chunks.clear();
-  CheckPrompt(eng, 150, 8, 0, true);  // warm-up from 0: the grid
+  CheckPrompt(eng, 150, 8, 0, true);  // warm-up from 0
+#ifdef QWEN4_MODEL_TARGET
+  // Qwen4 warms per PrefillGridPieces(R, prefill), so full-prompt MTP keeps merged bulk launches.
+  assert((eng.chunks == std::vector<int>{64, 64, 16, 6}));
+#else
   assert((eng.chunks == std::vector<int>{16, 16, 16, 16, 16, 16, 16, 16, 16, 6}));
+#endif
   for (int length : {1, 15, 16, 17, 63, 64, 65, 129, 200, 1000})
     for (int limit : {0, 1, 8, 16, 64, 128, 256}) CheckPrompt(eng, length, 8, limit, true);
   eng.chunks.clear(); eng.length = 0;

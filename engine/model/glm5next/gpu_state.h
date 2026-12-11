@@ -5,6 +5,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../layers/numerics.h"
 #include "arena_plan.h"
 #include "config.h"
 
@@ -564,9 +565,15 @@ struct Glm5NextDeviceWorkspace {
   uint8_t* base = nullptr;
   size_t total_bytes = 0;
 
-  int* d_tokens = nullptr;            // [max_r]
-  float* streams_a = nullptr;         // [max_r, hc_mult, H]
-  float* streams_b = nullptr;         // [max_r, hc_mult, H]
+  int* d_tokens = nullptr;            // [max(max_r, 32)]
+  int* d_argmax = nullptr;            // [max(max_logit_rows, 32)] GPU greedy argmax outputs
+  float* d_argmax_prob = nullptr;     // [max(max_logit_rows, 32)] optional GPU top-1 softmax probability
+  int d_tokens_cap = 0;
+  int d_argmax_prob_cap = 0;
+  float* streams_a = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
+  float* streams_b = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
+  bool streams_f32_full = true;       // true when streams_a/b hold full max_r * hc_mult * H FP32 elements
+  int streams_f32_rows = 0;           // maximum FP32 stream rows that fit in streams_a/b without aliasing overflow
   float* h_pre = nullptr;             // [max_r, hc_mult]
   float* h_post = nullptr;            // [max_r, hc_mult]
   float* h_res = nullptr;             // [max_r, hc_mult * hc_mult]
@@ -636,7 +643,7 @@ struct Glm5NextDeviceWorkspace {
   int* moe_exp_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_row_of_tk = nullptr;       // [moe_chunk * top_k]
   Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks] (4 slices of kGlm5NextMaxMoeTasksPerBucket)
-  int* moe_task_counts = nullptr;            // [4 + 2 * 512]: 4 bucket counts + per-expert starts/counts
+  int* moe_task_counts = nullptr;            // [4 + 2 * 512]: bucket counts 0..3 + per-expert starts/counts
   Glm5NextMoeDedupBucket* moe_dedup_buckets = nullptr;  // [kGlm5NextMoeDedupMaxBuckets]
   int* moe_dedup_count = nullptr;                       // [1]
   float* moe_shared_out = nullptr;    // [max_r, H]
@@ -738,9 +745,25 @@ struct Glm5NextDeviceWorkspace {
       return cur;
     };
 
-    const size_t o_tok = bump(R * sizeof(int));
-    const size_t o_sa = bump(R * M * H * sizeof(float));
-    const size_t o_sb = bump(R * M * H * sizeof(float));
+    const size_t tok_cap = std::max<size_t>(R, 32u);
+    const size_t argmax_cap = std::max<size_t>(static_cast<size_t>(max_logit_rows), 32u);
+    d_tokens_cap = static_cast<int>(tok_cap);
+    d_argmax_prob_cap = static_cast<int>(argmax_cap);
+    const size_t o_tok = bump(tok_cap * sizeof(int));
+    const size_t o_argmax = bump(argmax_cap * sizeof(int));
+    const size_t o_argmax_p = bump(argmax_cap * sizeof(float));
+    // In default mode (!CRUCIBLE_EXACT), prefill (T >= 16) uses clamped IEEE-754 RNE FP16 mHC streams while decode
+    // and batched verify stay FP32; size streams_a/b to cover max(R FP16 rows, max(16, max_logit_rows) FP32 rows)
+    // so batched decode/verify never overflow for any max_r while freeing 134 MiB (2K) / 268 MiB (4K) RAM!
+    const size_t min_f32_rows = std::max<size_t>(16u, static_cast<size_t>(max_logit_rows));
+    streams_f32_full = (crucible::NumericsExact() || !g.mhc || M != 4u || (H & 3u) != 0u || R <= min_f32_rows);
+    const size_t stream_bytes =
+        streams_f32_full
+            ? (R * M * H * sizeof(float))
+            : std::max(R * M * H * sizeof(__half), min_f32_rows * M * H * sizeof(float));
+    streams_f32_rows = (M > 0u && H > 0u) ? static_cast<int>(stream_bytes / (M * H * sizeof(float))) : 0;
+    const size_t o_sa = bump(stream_bytes);
+    const size_t o_sb = bump(stream_bytes);
     const size_t o_hpre = bump(R * M * sizeof(float));
     const size_t o_hpost = bump(R * M * sizeof(float));
     const size_t o_hres = bump(R * M * M * sizeof(float));
@@ -845,6 +868,8 @@ struct Glm5NextDeviceWorkspace {
     }
 
     d_tokens = reinterpret_cast<int*>(base + o_tok);
+    d_argmax = reinterpret_cast<int*>(base + o_argmax);
+    d_argmax_prob = reinterpret_cast<float*>(base + o_argmax_p);
     streams_a = reinterpret_cast<float*>(base + o_sa);
     streams_b = reinterpret_cast<float*>(base + o_sb);
     h_pre = reinterpret_cast<float*>(base + o_hpre);
@@ -945,6 +970,8 @@ struct Glm5NextDeviceWorkspace {
       (void)hipFree(base);
       base = nullptr;
     }
+    streams_f32_full = true;
+    streams_f32_rows = 0;
     total_bytes = 0;
   }
 };

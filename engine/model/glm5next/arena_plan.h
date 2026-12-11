@@ -377,4 +377,123 @@ inline Glm5NextWeightArenaPlan PlanGlm5NextWeightArenas(const Glm5NextConfig& cf
   return plan;
 }
 
+// Calibrated per-request adaptive MTP draft depth controller for GLM-5.3-Flash (k in 0..3):
+//   - Stage A (ChooseDraftDepth): maximizes expected emitted tokens / relative step cost using per-position
+//     survival probability EMA + periodic upward probe when acceptance recovers.
+//   - Stage B (PruneByConfidence): trims low-probability tail drafts BEFORE the 45-layer trunk verify pass using
+//     exact GPU softmax top-1 probabilities returned in the single draft-chain D2H readback.
+//   - Always respects user's k_cap = min(req.spec, 3) ceiling (and req.spec == 0 => pure AR).
+struct Glm5NextAdaptiveDraftState {
+  static constexpr int kMaxDepth = 3;
+  float survival[kMaxDepth] = {0.90f, 0.72f, 0.56f};
+  int steps_since_probe = 0;
+  int full_accept_streak = 0;
+
+  static constexpr float StepCostRatio(int k, int batch_size) noexcept {
+    if (k <= 0) return 1.0f;
+    if (k > kMaxDepth) k = kMaxDepth;
+    if (batch_size <= 1) {
+      constexpr float kC1[4] = {1.00f, 1.24f, 1.46f, 1.66f};
+      return kC1[k];
+    }
+    if (batch_size == 2) {
+      constexpr float kC2[4] = {1.00f, 1.28f, 1.54f, 1.80f};
+      return kC2[k];
+    }
+    if (batch_size == 3) {
+      constexpr float kC3[4] = {1.00f, 1.30f, 1.60f, 1.90f};
+      return kC3[k];
+    }
+    constexpr float kC4[4] = {1.00f, 1.32f, 1.64f, 1.96f};
+    return kC4[k];
+  }
+
+  static constexpr float VerifyConfidenceFloor(int pos, int batch_size) noexcept {
+    if (pos < 0) pos = 0;
+    if (pos >= kMaxDepth) pos = kMaxDepth - 1;
+    if (batch_size <= 1) {
+      constexpr float kFloorC1[kMaxDepth] = {0.18f, 0.28f, 0.36f};
+      return kFloorC1[pos];
+    }
+    constexpr float kFloorConc[kMaxDepth] = {0.26f, 0.36f, 0.46f};
+    return kFloorConc[pos];
+  }
+
+  int ChooseDraftDepth(int k_cap, int batch_size) const noexcept {
+    if (k_cap <= 0) return 0;
+    const int cap = (k_cap > kMaxDepth) ? kMaxDepth : k_cap;
+    int best_k = 0;
+    float best_rate = 1.0f;
+    float expected_toks = 1.0f;
+    for (int k = 1; k <= cap; ++k) {
+      expected_toks += survival[k - 1];
+      const float rate = expected_toks / StepCostRatio(k, batch_size);
+      if (rate > best_rate) {
+        best_rate = rate;
+        best_k = k;
+      }
+    }
+    if (best_k < cap && (full_accept_streak >= 2 || steps_since_probe >= 12)) {
+      return best_k + 1;
+    }
+    return best_k;
+  }
+
+  int PruneByConfidence(const float* draft_probs, int n_drafts, int batch_size) const noexcept {
+    if (!draft_probs || n_drafts <= 0) return 0;
+    const int n = (n_drafts > kMaxDepth) ? kMaxDepth : n_drafts;
+    float cum_p = 1.0f;
+    int keep = 0;
+    for (int j = 0; j < n; ++j) {
+      float p = draft_probs[j];
+      if (!std::isfinite(p) || p <= 0.0f) break;
+      if (p > 1.0f) p = 1.0f;
+      cum_p *= p;
+      if (cum_p < VerifyConfidenceFloor(j, batch_size)) break;
+      keep = j + 1;
+    }
+    return keep;
+  }
+
+  void Observe(int k_drafted, int k_verified, int n_accepted, const float* draft_probs, int k_cap) noexcept {
+    constexpr float kAlpha = 0.25f;
+    const int cap = (k_cap > kMaxDepth) ? kMaxDepth : std::max(0, k_cap);
+    const int kd = std::clamp(k_drafted, 0, kMaxDepth);
+    const int kv = std::clamp(k_verified, 0, kd);
+    const int na = std::clamp(n_accepted, 0, kv);
+
+    if (kd >= cap && cap > 0) {
+      steps_since_probe = 0;
+    } else {
+      ++steps_since_probe;
+    }
+    if (kv > 0 && na == kv && kv == kd) {
+      ++full_accept_streak;
+    } else {
+      full_accept_streak = 0;
+    }
+
+    for (int j = 0; j < kv; ++j) {
+      const float obs = (j < na) ? 1.0f : 0.0f;
+      survival[j] = (1.0f - kAlpha) * survival[j] + kAlpha * obs;
+    }
+    if (draft_probs && kv < kd) {
+      float cum_p = 1.0f;
+      for (int j = 0; j < kd; ++j) {
+        float p = draft_probs[j];
+        if (!std::isfinite(p) || p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        cum_p *= p;
+        if (j >= kv) {
+          survival[j] = (1.0f - 0.5f * kAlpha) * survival[j] + (0.5f * kAlpha) * cum_p;
+        }
+      }
+    }
+    for (int j = 0; j < kMaxDepth; ++j) {
+      survival[j] = std::clamp(survival[j], 0.02f, 0.99f);
+      if (j > 0 && survival[j] > survival[j - 1]) survival[j] = survival[j - 1];
+    }
+  }
+};
+
 }  // namespace crucible::glm5next

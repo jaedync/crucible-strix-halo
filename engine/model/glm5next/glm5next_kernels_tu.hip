@@ -244,11 +244,27 @@ std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const s
                                   verify_snap);
 }
 
+std::vector<int> RunGlm5NextForwardArgmaxTu(const Glm5NextDeviceWeights& dw, const std::vector<int>& tokens,
+                                            const std::vector<float>* image_embeds,
+                                            const std::vector<int>* image_slot_map, Glm5NextDeviceState& st,
+                                            Glm5NextDeviceWorkspace& ws, bool last_row_only, bool warm_mtp,
+                                            hipStream_t stream, const Glm5NextKdaRollbackBuffer* verify_snap) {
+  return Glm5NextForwardTokensArgmaxGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp,
+                                        stream, verify_snap);
+}
+
 std::vector<float> RunGlm5NextBatchedDecodeTu(const Glm5NextDeviceWeights& dw,
                                               const std::vector<Glm5NextDeviceState*>& states,
                                               const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
                                               bool warm_mtp, hipStream_t stream) {
   return Glm5NextForwardBatchedDecodeGpu(dw, states, tokens, ws, warm_mtp, stream);
+}
+
+std::vector<int> RunGlm5NextBatchedDecodeArgmaxTu(const Glm5NextDeviceWeights& dw,
+                                                  const std::vector<Glm5NextDeviceState*>& states,
+                                                  const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
+                                                  bool warm_mtp, hipStream_t stream) {
+  return Glm5NextForwardBatchedDecodeArgmaxGpu(dw, states, tokens, ws, warm_mtp, stream);
 }
 
 std::vector<float> RunGlm5NextBatchedVerifyTu(
@@ -257,6 +273,14 @@ std::vector<float> RunGlm5NextBatchedVerifyTu(
     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
     hipStream_t stream) {
   return Glm5NextForwardBatchedVerifyGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream);
+}
+
+std::vector<int> RunGlm5NextBatchedVerifyArgmaxTu(
+    const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
+    const std::vector<std::vector<int>>& tokens_per_slot,
+    const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
+    hipStream_t stream) {
+  return Glm5NextForwardBatchedVerifyArgmaxGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream);
 }
 
 std::vector<float> RunGlm5NextVisionTu(const Glm5NextDeviceWeights& dw, const float* h_pixels_cthw, int grid_h,
@@ -275,10 +299,24 @@ std::vector<int> RunGlm5NextMtpDraftChainTu(const Glm5NextDeviceWeights& dw, Glm
   return Glm5NextProposeMtpDraftChainGpu(dw, st, anchor_token, max_drafts, ws, stream);
 }
 
+Glm5NextMtpDraftChainResult RunGlm5NextMtpDraftChainProbsTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
+                                                            int anchor_token, int max_drafts,
+                                                            Glm5NextDeviceWorkspace& ws, bool compute_probs,
+                                                            hipStream_t stream) {
+  return Glm5NextProposeMtpDraftChainWithProbsGpu(dw, st, anchor_token, max_drafts, ws, compute_probs, stream);
+}
+
 std::vector<std::vector<int>> RunGlm5NextMtpDraftBatchChainTu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<int>& anchor_tokens, int max_drafts, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
   return Glm5NextProposeMtpDraftBatchChainGpu(dw, states, anchor_tokens, max_drafts, ws, stream);
+}
+
+Glm5NextMtpDraftBatchChainResult RunGlm5NextMtpDraftBatchChainProbsTu(
+    const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
+    const std::vector<int>& anchor_tokens, int max_drafts, Glm5NextDeviceWorkspace& ws, bool compute_probs,
+    hipStream_t stream) {
+  return Glm5NextProposeMtpDraftBatchChainWithProbsGpu(dw, states, anchor_tokens, max_drafts, ws, compute_probs, stream);
 }
 
 void RunGlm5NextWarmAcceptedMtpTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int accepted_tok,
@@ -291,6 +329,12 @@ void RunGlm5NextWarmAcceptedMtpBatchTu(const Glm5NextDeviceWeights& dw, Glm5Next
                                        Glm5NextDeviceWorkspace& ws, hipStream_t stream, int anchor_tok,
                                        int trunk_row_offset) {
   Glm5NextWarmAcceptedMtpBatchGpu(dw, st, accepted_toks, count, mtp_pos0, ws, stream, anchor_tok, trunk_row_offset);
+}
+
+void RunGlm5NextWarmAcceptedMtpMultiSlotTu(const Glm5NextDeviceWeights& dw,
+                                           const std::vector<Glm5NextMtpWarmSlot>& slots, Glm5NextDeviceWorkspace& ws,
+                                           hipStream_t stream, bool sync_stream) {
+  Glm5NextWarmAcceptedMtpMultiSlotGpu(dw, slots, ws, stream, sync_stream);
 }
 
 void RunGlm5NextWarmMtpFromLastHiddenTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int next_tok,
@@ -331,14 +375,20 @@ const void* Glm5NextKernelTableAnchor() noexcept {
       reinterpret_cast<const void*>(&LaunchGlm5NextLayerNorm),
       reinterpret_cast<const void*>(&LaunchGlm5NextAddInplace),
       reinterpret_cast<const void*>(&RunGlm5NextForwardTu),
+      reinterpret_cast<const void*>(&RunGlm5NextForwardArgmaxTu),
       reinterpret_cast<const void*>(&RunGlm5NextBatchedDecodeTu),
+      reinterpret_cast<const void*>(&RunGlm5NextBatchedDecodeArgmaxTu),
       reinterpret_cast<const void*>(&RunGlm5NextBatchedVerifyTu),
+      reinterpret_cast<const void*>(&RunGlm5NextBatchedVerifyArgmaxTu),
       reinterpret_cast<const void*>(&RunGlm5NextVisionTu),
       reinterpret_cast<const void*>(&RunGlm5NextMtpDraftTu),
       reinterpret_cast<const void*>(&RunGlm5NextMtpDraftChainTu),
+      reinterpret_cast<const void*>(&RunGlm5NextMtpDraftChainProbsTu),
       reinterpret_cast<const void*>(&RunGlm5NextMtpDraftBatchChainTu),
+      reinterpret_cast<const void*>(&RunGlm5NextMtpDraftBatchChainProbsTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpBatchTu),
+      reinterpret_cast<const void*>(&RunGlm5NextWarmAcceptedMtpMultiSlotTu),
       reinterpret_cast<const void*>(&RunGlm5NextWarmMtpFromLastHiddenTu),
   };
   return kTable;

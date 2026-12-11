@@ -252,14 +252,18 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
   const int t0 = threadIdx.x, t1 = t0 + 128, j = t0;
   const int chq = kh * 128 + j, chk = 2048 + kh * 128 + j, chv = 4096 + h * 128 + j;
   // Replay rows of the previous forward: GdnKernel's ks, cv, decay and beta.
-  // All loads issue first; the pending rows change only after B2.
+  // Skip all a.pend global loads when a.replay == 0 (100% of AR steps) and skip i >= a.replay.
   float pk[kMaxRows], pv[kMaxRows], pd[kMaxRows];
+  if (a.replay > 0) {
 #pragma unroll
-  for (int i = 0; i < kMaxRows; ++i) {
-    const float* pe = a.pend + ((size_t)h * kMaxRows + min(i, max(a.replay - 1, 0))) * kPend;
-    pk[i] = pe[j];
-    pv[i] = pe[128 + j];
-    pd[i] = pe[256 + (t0 & 1)];
+    for (int i = 0; i < kMaxRows; ++i) {
+      if (i < a.replay) {
+        const float* pe = a.pend + ((size_t)h * kMaxRows + i) * kPend;
+        pk[i] = pe[j];
+        pv[i] = pe[128 + j];
+        pd[i] = pe[256 + (t0 & 1)];
+      }
+    }
   }
   float wq[4], wk[4], wv[4];
 #pragma unroll
@@ -281,12 +285,14 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
       wb1[k] = pb[t1 + 256 * k];
     }
   }
-  // Loads of RB rows from row r0 (rows past R repeat row R - 1 and are not stored).
+  // Loads of RB rows from row r0; skip u with r0 + u >= a.R (avoids duplicate row loads at odd R).
   float tq[RB][4], tk[RB][4], tv[RB][4], x0[RB][KH], x1[RB][KH];
   auto load_rows = [&](int r0) {
 #pragma unroll
     for (int u = 0; u < RB; ++u) {
-      const int r = min(r0 + u, a.R - 1), p = a.pos0 + r;
+      const int r = r0 + u;
+      if (r >= a.R) break;
+      const int p = a.pos0 + r;
 #pragma unroll
       for (int back = 0; back < 4; ++back) {
         // GdnKernel's tap(ch, back): this forward's rows, else the ring, else 0 before position 0.

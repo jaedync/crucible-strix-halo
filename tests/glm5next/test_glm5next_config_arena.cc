@@ -351,6 +351,76 @@ int main() {
   CHECK(arenas.AllocationCount() == 47);
   CHECK(arenas.TotalBytes() > 90u * gib && arenas.TotalBytes() < 140u * gib);
 
+  // 7. Calibrated adaptive MTP draft depth controller (Glm5NextAdaptiveDraftState).
+  {
+    Glm5NextAdaptiveDraftState st;
+    // Respects k_cap == 0 and k_cap == 1 ceilings.
+    CHECK(st.ChooseDraftDepth(0, 1) == 0);
+    CHECK(st.ChooseDraftDepth(0, 4) == 0);
+    CHECK(st.ChooseDraftDepth(1, 1) == 1);
+    CHECK(st.ChooseDraftDepth(1, 4) == 1);
+    // Initial optimistic prior drafts k=3 on both C=1 and C=4 (calibrated to measured gfx1151 step cost ratios).
+    CHECK(st.ChooseDraftDepth(3, 1) == 3);
+    CHECK(st.ChooseDraftDepth(3, 4) == 3);
+
+    // Code-like high acceptance keeps k=3 on C=1.
+    Glm5NextAdaptiveDraftState code_st;
+    const float high_p[3] = {0.95f, 0.90f, 0.85f};
+    for (int i = 0; i < 10; ++i) code_st.Observe(3, 3, 3, high_p, 3);
+    CHECK(code_st.ChooseDraftDepth(3, 1) == 3);
+    CHECK(code_st.ChooseDraftDepth(3, 4) == 3);
+    CHECK(code_st.survival[0] >= code_st.survival[1] && code_st.survival[1] >= code_st.survival[2]);
+    CHECK(code_st.survival[0] <= 0.99f && code_st.survival[2] >= 0.02f);
+
+    // Prose-like lower tail acceptance (draft 0 accepted, drafts 1 & 2 rejected) drops depth below 3 on C=1 and C=4.
+    Glm5NextAdaptiveDraftState prose_st;
+    const float prose_p[3] = {0.85f, 0.45f, 0.30f};
+    for (int i = 0; i < 16; ++i) prose_st.Observe(3, 3, 1, prose_p, 3);
+    CHECK(prose_st.ChooseDraftDepth(3, 1) < 3);
+    CHECK(prose_st.ChooseDraftDepth(3, 4) <= 2);
+
+    // Collapsed acceptance (0 accepted repeatedly) drops all the way to k=0 on both C=1 and C=4, even for k_cap=1!
+    Glm5NextAdaptiveDraftState cold_st;
+    for (int i = 0; i < 20; ++i) cold_st.Observe(3, 3, 0, nullptr, 3);
+    CHECK(cold_st.ChooseDraftDepth(3, 1) == 0);
+    CHECK(cold_st.ChooseDraftDepth(3, 4) == 0);
+    CHECK(cold_st.ChooseDraftDepth(1, 1) == 0);
+
+    // Periodic upward probe: after 12 steps below cap, ChooseDraftDepth probes best_k + 1 (clamped to cap).
+    for (int i = 0; i < 12; ++i) cold_st.Observe(0, 0, 0, nullptr, 3);
+    CHECK(cold_st.ChooseDraftDepth(3, 1) == 1);
+    CHECK(cold_st.ChooseDraftDepth(1, 1) == 1);
+
+    // Upward recovery via full_accept_streak >= 2.
+    Glm5NextAdaptiveDraftState rec_st;
+    for (int i = 0; i < 12; ++i) rec_st.Observe(3, 3, 1, nullptr, 3);
+    const int base_k = rec_st.ChooseDraftDepth(3, 4);
+    CHECK(base_k >= 1 && base_k < 3);
+    rec_st.Observe(base_k, base_k, base_k, nullptr, 3);
+    rec_st.Observe(base_k, base_k, base_k, nullptr, 3);
+    CHECK(rec_st.ChooseDraftDepth(3, 4) >= base_k + 1);
+
+    // Stage B confidence pruning: high confidence keeps all 3, weak tail prunes cleanly, NaN/<=0 breaks immediately.
+    const float p_all[3] = {0.95f, 0.90f, 0.85f};
+    const float p_mid[3] = {0.80f, 0.30f, 0.90f};  // cum_p = 0.80, 0.24 (< 0.34 C=1 / < 0.46 C=4)
+    const float p_weak[3] = {0.10f, 0.99f, 0.99f};
+    const float p_nan[3] = {0.95f, std::numeric_limits<float>::quiet_NaN(), 0.99f};
+    const float p_neg[3] = {-0.5f, 0.99f, 0.99f};
+    CHECK(st.PruneByConfidence(p_all, 3, 1) == 3);
+    CHECK(st.PruneByConfidence(p_all, 3, 4) == 3);
+    CHECK(st.PruneByConfidence(p_mid, 3, 1) == 1);
+    CHECK(st.PruneByConfidence(p_mid, 3, 4) == 1);
+    CHECK(st.PruneByConfidence(p_weak, 3, 1) == 0);
+    CHECK(st.PruneByConfidence(p_nan, 3, 1) == 1);
+    CHECK(st.PruneByConfidence(p_neg, 3, 1) == 0);
+    CHECK(st.PruneByConfidence(nullptr, 3, 1) == 0);
+    CHECK(st.PruneByConfidence(p_all, 0, 1) == 0);
+    // Stricter floor for concurrent C=4 than C=1.
+    const float p_border[3] = {0.22f, 0.90f, 0.90f};
+    CHECK(st.PruneByConfidence(p_border, 3, 1) == 1);
+    CHECK(st.PruneByConfidence(p_border, 3, 4) == 0);
+  }
+
   if (g_failures != 0) {
     std::fprintf(stderr, "glm5next_config_arena_test: %d failures\n", g_failures);
     return 1;

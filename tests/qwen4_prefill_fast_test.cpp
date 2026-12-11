@@ -190,12 +190,12 @@ void TestWarmupStopAndChunkMergeBoundaries() {
   };
 
 #ifdef QWEN4_MODEL_TARGET
-  // Qwen4: window fits one grid chunk (<= 4096) lifts warm-up stop so final partial chunk merges.
+  // Qwen4: RunPrompt and BatchSpecHooks::Chunk warm MTP per PrefillGridPieces(R, step), so PrefillWarmupStop
+  // lifts the warm-up stop for every mtp_prefix (including full-prompt 0 and wide windows > step).
   assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == SIZE_MAX);
   assert(PrefillWarmupStop(4096, kStep, DraftWarmupStart(5079, 4096)) == SIZE_MAX);
-  // Full-prompt warm-up (0) or window > step keeps DraftWarmupStart stop so PromptStacks never overflows.
-  assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == 0);
-  assert(PrefillWarmupStop(4097, kStep, DraftWarmupStart(5079, 4097)) == 5079 - 4097);
+  assert(PrefillWarmupStop(0, kStep, DraftWarmupStart(5079, 0)) == SIZE_MAX);
+  assert(PrefillWarmupStop(4097, kStep, DraftWarmupStart(5079, 4097)) == SIZE_MAX);
 
   assert((plan_for(256, 256) == std::vector<int>{256}));
   assert((plan_for(4096, 256) == std::vector<int>{4096}));
@@ -205,8 +205,9 @@ void TestWarmupStopAndChunkMergeBoundaries() {
   assert((plan_for(4101, 256) == std::vector<int>{4096, 5}));
   // Multi-chunk 16,384 + 983 splits cleanly at launch cap 16,384.
   assert((plan_for(16384 + 983, 256) == std::vector<int>{16384, 983}));
-  // Full-window MTP (mtp_prefix = 0) never merges past step so PromptStacks stays bounded.
-  assert((plan_for(5079, 0) == std::vector<int>{4096, 983}));
+  // Full-window MTP (mtp_prefix = 0) merges too; RunPrompt warms in <= 4,096-row PrefillGridPieces slices.
+  assert((plan_for(5079, 0) == std::vector<int>{5079}));
+  assert((plan_for(43441, 0) == std::vector<int>{16384, 16384, 10673}));
 #else
   // Flash-Next: PrefillWarmupStop keeps warm_start unchanged, preserving existing launch plans and cut_window.
   assert(PrefillWarmupStop(256, kStep, DraftWarmupStart(5079, 256)) == 5079 - 256);
@@ -325,15 +326,24 @@ void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
     assert(mpos == 255);
   }
 
-  // 4. Full-window MTP (mtp_prefix = 0) on 5,079: must NOT merge past 4,096 so CopyPrefillStacks stays <= 4,096.
+  // 4. Full-window MTP (mtp_prefix = 0) on 5,079: Qwen4 merges to 5,079 and warms in 4,096 + 983 grid pieces
+  //    so CopyPrefillStacks stays <= 4,096; Flash-Next keeps 4,096 + 983 launches.
   {
     MockPrefillEngine eng;
     std::vector<int> ids(5079);
     std::iota(ids.begin(), ids.end(), 1);
     int mpos = 0;
     RunPrompt(eng, ids, 8, true, "", stk.data(), carry.data(), mpos, noop_copy, fail_mtp, noop_final, 0);
+#ifdef QWEN4_MODEL_TARGET
+    assert((eng.prefill_calls == std::vector<int>{5079}));
+    assert((eng.copy_calls == std::vector<std::pair<int, int>>{{0, 4096}, {4096, 983}}));
+    assert((eng.mtp_warm_counts == std::vector<int>{4095, 983}));
+    assert(eng.mtp_warm_first_tokens[0] == ids[1]);
+    assert(eng.mtp_warm_first_tokens[1] == ids[4096]);
+#else
     assert((eng.prefill_calls == std::vector<int>{4096, 983}));
     assert((eng.copy_calls == std::vector<std::pair<int, int>>{{0, 4096}, {0, 983}}));
+#endif
     assert(mpos == 5078);
   }
 

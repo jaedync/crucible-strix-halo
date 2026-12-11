@@ -11,6 +11,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "../exl3/lookahead.h"
 #include "../gfx1151/common.h"
 #include "../gfx1151/prefill_wmma.h"
 #include "../model/flashnext/geometry.h"
@@ -2558,12 +2559,17 @@ __global__ void __launch_bounds__(256) Fp8MoeInverseKernel(const int* __restrict
 //   - HcQ8MixKernel:  128 blocks (kHidden/16) x 8 waves (4 streams x 2 K-halves), 512 B coalesced
 //     LoadNT(uint4), broadcast t from LDS (0 bank conflicts), 4 upfront loads/wave.
 
+// 272-block (128-thread) INT8 HC dots kernel: masks off dead padded rows 260..271 in tile 16
+// (-8.11 MB DRAM/step across 80 inject sites) and optionally publishes fnq progress to the lookahead helper.
+// Bitwise identical to full-tile evaluation.
 template <int R_MAX>
 __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict__ fnq, int M,
                                                       const float* __restrict__ H,
                                                       float* __restrict__ part,
-                                                      float* __restrict__ pss, int R) {
+                                                      float* __restrict__ pss, int R,
+                                                      bool publish = true) {
   static_assert(kHidden == 2048 && kWide == 8192 && kHc8FnGroup == 64);
+  if (publish) PublishWeights(fnq);
   const int tile = blockIdx.x;
   const int s = blockIdx.y & 3;
   const int kc = blockIdx.y >> 2;
@@ -2573,6 +2579,7 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
   const int half = lane >> 4;
   const int row = lane & 15;
   const int m = tile * 16 + row;
+  const bool active = (m < M);
   const int k0 = kc * 512;
 
   __shared__ union {
@@ -2585,17 +2592,21 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
   const uint4* qp = reinterpret_cast<const uint4*>(fnq) + ((size_t)tile * (kWide / 16) + j_base) * 16;
   const _Float16* sp = reinterpret_cast<const _Float16*>(fnq + ::crucible::Hc8ScaleOffset(M, kWide)) +
                        (size_t)m * (kWide / kHc8FnGroup) + (j_base >> 2);
-  const _Float16 s0 = sp[0];
-  const _Float16 s1 = sp[1];
+  _Float16 s0 = 0, s1 = 0;
 
-  // Issue all 4 coalesced 512-byte LoadNT(uint4)s upfront for R_MAX <= 4 while H stages into LDS.
+  // Issue all 4 coalesced 512-byte LoadNT(uint4)s upfront for R_MAX <= 4 while H stages into LDS,
+  // skipping dead padded rows m >= M in tile 16 (-8.11 MB DRAM/step).
   constexpr bool kExact = (R_MAX <= 4);
-  uint4 q0 = LoadNT(qp + 0 * 16 + lane);
-  uint4 q1 = LoadNT(qp + 2 * 16 + lane);
-  uint4 q2 = {}, q3 = {};
-  if constexpr (kExact) {
-    q2 = LoadNT(qp + 4 * 16 + lane);
-    q3 = LoadNT(qp + 6 * 16 + lane);
+  uint4 q0 = {}, q1 = {}, q2 = {}, q3 = {};
+  if (active) {
+    s0 = sp[0];
+    s1 = sp[1];
+    q0 = LoadNT(qp + 0 * 16 + lane);
+    q1 = LoadNT(qp + 2 * 16 + lane);
+    if constexpr (kExact) {
+      q2 = LoadNT(qp + 4 * 16 + lane);
+      q3 = LoadNT(qp + 6 * 16 + lane);
+    }
   }
 
   for (int r = 0; r < R; ++r) {
@@ -2631,20 +2642,22 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
     }
   };
 
-  if constexpr (kExact) {
-    accum_step(q0, s0, 0);
-    accum_step(q1, s0, 1);
-    accum_step(q2, s1, 2);
-    accum_step(q3, s1, 3);
-  } else {
-    uint4 cur = q0, nxt = q1;
+  if (active) {
+    if constexpr (kExact) {
+      accum_step(q0, s0, 0);
+      accum_step(q1, s0, 1);
+      accum_step(q2, s1, 2);
+      accum_step(q3, s1, 3);
+    } else {
+      uint4 cur = q0, nxt = q1;
 #pragma nounroll
-    for (int p = 0; p < 4; ++p) {
-      uint4 pf = {};
-      if (p + 2 < 4) pf = LoadNT(qp + (2 * (p + 2)) * 16 + lane);
-      accum_step(cur, (p < 2) ? s0 : s1, p);
-      cur = nxt;
-      nxt = pf;
+      for (int p = 0; p < 4; ++p) {
+        uint4 pf = {};
+        if (p + 2 < 4) pf = LoadNT(qp + (2 * (p + 2)) * 16 + lane);
+        accum_step(cur, (p < 2) ? s0 : s1, p);
+        cur = nxt;
+        nxt = pf;
+      }
     }
   }
 
@@ -2662,7 +2675,7 @@ __global__ void __launch_bounds__(128) HcQ8DotsKernel(const uint8_t* __restrict_
     }
   }
   __syncthreads();
-  if (w == 0 && half == 0 && m < M) {
+  if (w == 0 && half == 0 && active) {
 #pragma unroll
     for (int r = 0; r < R_MAX; ++r) {
       if (r >= R) break;
@@ -2680,8 +2693,10 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
                                                      const float* __restrict__ pss, int M,
                                                      const float* __restrict__ H,
                                                      float* __restrict__ x,
-                                                     float* __restrict__ post, int R) {
+                                                     float* __restrict__ post, int R,
+                                                     bool publish = true) {
   static_assert(kHidden == 2048 && kRank == 256 && kHc8UpGroup == 32);
+  if (publish) PublishWeights(upq);
   const int b = blockIdx.x;
   const int t = threadIdx.x;
   const int wave = t >> 5;
@@ -2715,7 +2730,6 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
   }
   __syncthreads();
 
-  // Thread t owns m = t in [0, 256).
   for (int r = 0; r < R; ++r) {
     float a = 0.f;
 #pragma unroll
@@ -2787,21 +2801,26 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
   }
 }
 
-// Fused 32-WG resident R=1 INT8 HC kernel (CRUCIBLE_PERSISTENT_DECODE=1, B-PoC3 Half B):
-// Fuses HcQ8DotsKernel<1> + PersistentGridBarrier::Sync + HcQ8MixKernel<1> into one 32-WG launch
-// (32 <= 40 CUs on gfx1151), eliminating 97 kernel launch boundaries/step across all 97 HC sites,
-// staging each H[s][kc*512..+512] chunk once per WG (8.5x fewer H loads), and computing inv/ts once
-// per WG across 4 output blocks (4x fewer part loads). Bitwise identical to HcQ8DotsKernel<1> + HcQ8MixKernel<1>.
+// Generalized 36/40-WG resident R=1..8 INT8 HC kernel (CRUCIBLE_PERSISTENT_DECODE=1, opt-in):
+// Fuses HcQ8DotsKernel<R_MAX> + PersistentGridBarrier::Sync + HcQ8MixKernel<R_MAX> into one resident launch
+// (36 WGs when lookahead=4, 40 WGs when lookahead=0, 32 WGs when lookahead=8), cutting 81 kernel launch
+// boundaries/step across all 81 HC sites, publishing fnq/upq progress to the lookahead helper, skipping
+// the 12 zero-padded dead rows in tile 16 (-8.11 MB DRAM/step), and keeping Phase 1 / Phase 2 LDS unioned.
+// Bitwise identical (0.000000 max_abs_diff) to unfused HcQ8DotsKernel<R_MAX> + HcQ8MixKernel<R_MAX>.
+template <int R_MAX>
 __global__ void __launch_bounds__(256, 2) PersistentHcQ8Kernel(
     const uint8_t* __restrict__ fnq, const uint8_t* __restrict__ upq,
     const float* __restrict__ w1, int M, const float* __restrict__ H,
     float* __restrict__ part, float* __restrict__ pss,
-    float* __restrict__ x, float* __restrict__ post,
+    float* __restrict__ x, float* __restrict__ post, int R,
     ::crucible::persistent_decode::PersistentGridBarrier barrier, uint32_t target_gen) {
   static_assert(kHidden == 2048 && kWide == 8192 && kRank == 256 && kHc8FnGroup == 64 && kHc8UpGroup == 32);
-  constexpr int kGridWgs = ::crucible::persistent_decode::kPersistentMaxWorkgroups;  // 32
-  static_assert(kGridWgs == 32 && (kHidden / 16) % kGridWgs == 0);
+  static_assert(R_MAX >= 1 && R_MAX <= ::crucible::persistent_decode::kPersistentHcQ8MaxRows);
+  constexpr bool kExact = (R_MAX <= 4);
+  PublishWeights(fnq);
+
   const int bid = blockIdx.x;
+  const int grid_wgs = gridDim.x;
   const int t = threadIdx.x;
   const int sub = t >> 7;        // 0 or 1 (two 128-thread tile workers per WG in Phase 1)
   const int lt = t & 127;        // 0..127 inside each 4-wave worker
@@ -2810,176 +2829,454 @@ __global__ void __launch_bounds__(256, 2) PersistentHcQ8Kernel(
   const int half = lane >> 4;    // 0 or 1
   const int row = lane & 15;     // 0..15
 
-  __shared__ float hs[512];
-  __shared__ float w_sq[4];
-  __shared__ float partial[2][4][16];
-  __shared__ float inv[kStreams];
-  __shared__ float ts[kRank];
-  __shared__ float g_part[2][kStreams][16];
+  __shared__ union {
+    struct {
+      float hs[R_MAX][512];
+      float w_sq[4][R_MAX];
+      float partial[2][4][16][R_MAX];
+    } p1;
+    struct {
+      float inv[R_MAX][kStreams];
+      float ts[R_MAX][kRank];
+      float g_part[2][kStreams][16][R_MAX];
+    } p2;
+  } smem;
 
-  // ---- Phase 1: HcQ8Dots across 32 resident WGs (2 WGs per (kc, s) pair) ----
-  const int s_dot = bid & 3;
-  const int kc_dot = (bid >> 2) & 3;
-  const int pair = bid >> 4;  // 0 or 1
-  const int k0 = kc_dot * 512;
+  // ---- Phase 1: HcQ8Dots across grid_wgs resident WGs (16 primary + (grid_wgs - 16) helper WGs) ----
   const int tiles = (M + 15) / 16;
-
-  // Stage H[s_dot][k0..k0+512) once per WG and compute partial sum-of-squares on pair == 0.
-  if (sub == 0) {
-    const float4 fv = *reinterpret_cast<const float4*>(H + (size_t)s_dot * kHidden + k0 + lt * 4);
-    *reinterpret_cast<float4*>(&hs[lt * 4]) = fv;
-    if (pair == 0) {
-      float sq = fv.x * fv.x + fv.y * fv.y + fv.z * fv.z + fv.w * fv.w;
-      sq = WaveSum(sq);
-      if (lane == 0) w_sq[w] = sq;
-    }
-  }
-  __syncthreads();
-  if (pair == 0 && t == 0) {
-    pss[(kc_dot * kStreams + s_dot) * kHcWRows] = (w_sq[0] + w_sq[1]) + (w_sq[2] + w_sq[3]);
-  }
-
-  const int j_base = s_dot * 128 + kc_dot * 32 + w * 8;
+  const int full_pairs = tiles / 2;
+  const bool has_tail = (tiles & 1) != 0;
+  const int first_pairs = (grid_wgs <= 16 || full_pairs < 3) ? full_pairs : 3;
+  const int per_ks_rem = full_pairs - first_pairs;
+  const int total_rem = 16 * per_ks_rem;
   const _Float16* fn_scales = reinterpret_cast<const _Float16*>(fnq + ::crucible::Hc8ScaleOffset(M, kWide));
-  // Each WG handles tiles = pair, pair+2, ...; its two 128-thread halves run two tiles in parallel.
-  for (int tile_base = pair; tile_base < tiles; tile_base += 4) {
-    const int tile = tile_base + sub * 2;
-    if (tile < tiles) {
-      const int m = tile * 16 + row;
-      const uint4* qp = reinterpret_cast<const uint4*>(fnq) + ((size_t)tile * (kWide / 16) + j_base) * 16;
-      const _Float16* sp = fn_scales + (size_t)m * (kWide / kHc8FnGroup) + (j_base >> 2);
-      const _Float16 s0 = sp[0], s1 = sp[1];
-      const uint4 q0 = LoadNT(qp + 0 * 16 + lane);
-      const uint4 q1 = LoadNT(qp + 2 * 16 + lane);
-      const uint4 q2 = LoadNT(qp + 4 * 16 + lane);
-      const uint4 q3 = LoadNT(qp + 6 * 16 + lane);
 
-      float acc = 0.f;
-      auto accum_step = [&](const uint4 qv, _Float16 sc, int step_local) {
-        const prefill::H16 wf = ::crucible::Hc8Dequant(qv, sc);
-        const int base = w * 128 + (step_local * 2 + half) * 16;
-        const float* hr = hs + base;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) acc = fmaf(static_cast<float>(wf[i]), hr[i], acc);
-      };
-      accum_step(q0, s0, 0);
-      accum_step(q1, s0, 1);
-      accum_step(q2, s1, 2);
-      accum_step(q3, s1, 3);
-      acc += __shfl_xor(acc, 16);
-      if (half == 0) partial[sub][w][row] = acc;
+  auto stage_hs = [&](int ks, bool write_pss) {
+    const int s_dot = ks & 3;
+    const int kc_dot = ks >> 2;
+    const int k0 = kc_dot * 512;
+    if (write_pss) {
+      if (sub == 0) {
+        for (int r = 0; r < R; ++r) {
+          const float4 fv = *reinterpret_cast<const float4*>(H + ((size_t)r * kStreams + s_dot) * kHidden + k0 + lt * 4);
+          *reinterpret_cast<float4*>(&smem.p1.hs[r][lt * 4]) = fv;
+          float sq = fv.x * fv.x + fv.y * fv.y + fv.z * fv.z + fv.w * fv.w;
+          sq = WaveSum(sq);
+          if (lane == 0) smem.p1.w_sq[w][r] = sq;
+        }
+      }
+      __syncthreads();
+      if (t < R) {
+        pss[(kc_dot * kStreams + s_dot) * kHcWRows + t] =
+            (smem.p1.w_sq[0][t] + smem.p1.w_sq[1][t]) + (smem.p1.w_sq[2][t] + smem.p1.w_sq[3][t]);
+      }
+    } else {
+      const int total_f4 = R * 128;
+      for (int idx = t; idx < total_f4; idx += 256) {
+        const int r = idx >> 7;
+        const int l4 = idx & 127;
+        const float4 fv = *reinterpret_cast<const float4*>(H + ((size_t)r * kStreams + s_dot) * kHidden + k0 + l4 * 4);
+        *reinterpret_cast<float4*>(&smem.p1.hs[r][l4 * 4]) = fv;
+      }
+      __syncthreads();
     }
-    __syncthreads();
-    if (tile < tiles && w == 0 && half == 0) {
-      const int m = tile * 16 + row;
-      if (m < M) {
-        const float v = (partial[sub][0][row] + partial[sub][1][row]) +
-                        (partial[sub][2][row] + partial[sub][3][row]);
-        part[((size_t)(kc_dot * kStreams + s_dot) * kHcWRows) * kHcWPad + m] = v;
+  };
+
+  auto load_pair_q = [&](int ks, int t0, int t1, uint4& oq0, uint4& oq1, uint4& oq2, uint4& oq3, _Float16& os0,
+                         _Float16& os1, bool& oactive, int& om, const uint4*& oqp) {
+    const int s_dot = ks & 3;
+    const int kc_dot = ks >> 2;
+    const int tile = (sub == 0) ? t0 : t1;
+    om = tile * 16 + row;
+    oactive = (tile >= 0 && tile < tiles && om < M);
+    if (oactive) {
+      const int j_base = s_dot * 128 + kc_dot * 32 + w * 8;
+      oqp = reinterpret_cast<const uint4*>(fnq) + ((size_t)tile * (kWide / 16) + j_base) * 16;
+      const _Float16* sp = fn_scales + (size_t)om * (kWide / kHc8FnGroup) + (j_base >> 2);
+      os0 = sp[0];
+      os1 = sp[1];
+      oq0 = LoadNT(oqp + 0 * 16 + lane);
+      oq1 = LoadNT(oqp + 2 * 16 + lane);
+      if constexpr (kExact) {
+        oq2 = LoadNT(oqp + 4 * 16 + lane);
+        oq3 = LoadNT(oqp + 6 * 16 + lane);
       }
     }
-    __syncthreads();
+  };
+
+  {
+    const bool primary = (bid < 16);
+    const int rem_wgs = grid_wgs - 16;
+    const int rem_id = bid - 16;
+    const int start = primary ? 0 : (total_rem > 0 ? (rem_id * total_rem) / rem_wgs : 0);
+    const int n_steps = primary ? (first_pairs + (has_tail ? 1 : 0))
+                                : (total_rem > 0 ? ((rem_id + 1) * total_rem) / rem_wgs - start : 0);
+
+    auto step_desc = [&](int st, int& ks, int& t0, int& t1) {
+      if (primary) {
+        ks = bid;
+        if (st < first_pairs) {
+          t0 = 2 * st;
+          t1 = 2 * st + 1;
+        } else {
+          t0 = tiles - 1;
+          t1 = -1;
+        }
+      } else {
+        const int idx = start + st;
+        ks = idx / per_ks_rem;
+        const int p = first_pairs + (idx % per_ks_rem);
+        t0 = 2 * p;
+        t1 = 2 * p + 1;
+      }
+    };
+
+    int cur_ks = -1;
+    uint4 pq0 = {}, pq1 = {}, pq2 = {}, pq3 = {};
+    _Float16 ps0 = 0, ps1 = 0;
+    bool pactive = false;
+    int pm = 0;
+    const uint4* pqp = nullptr;
+    if (n_steps > 0) {
+      int ks0, t00, t01;
+      step_desc(0, ks0, t00, t01);
+      // Prefetch step 0's fnq weights BEFORE staging H so DRAM latency hides behind stage_hs + __syncthreads().
+      load_pair_q(ks0, t00, t01, pq0, pq1, pq2, pq3, ps0, ps1, pactive, pm, pqp);
+    }
+
+#pragma nounroll
+    for (int step = 0; step < n_steps; ++step) {
+      int ks, t0, t1;
+      step_desc(step, ks, t0, t1);
+      const bool changed = (ks != cur_ks);
+      if (changed) {
+        stage_hs(ks, primary);
+        cur_ks = ks;
+      }
+
+      // Software-pipeline step + 1's LoadNT upfront (for kExact R <= 4) so DRAM fetches overlap with compute + sync.
+      uint4 nq0 = {}, nq1 = {}, nq2 = {}, nq3 = {};
+      _Float16 ns0 = 0, ns1 = 0;
+      bool nactive = false;
+      int nm = 0;
+      const uint4* nqp = nullptr;
+      if constexpr (kExact) {
+        if (step + 1 < n_steps) {
+          int nks, nt0, nt1;
+          step_desc(step + 1, nks, nt0, nt1);
+          load_pair_q(nks, nt0, nt1, nq0, nq1, nq2, nq3, ns0, ns1, nactive, nm, nqp);
+        }
+      }
+
+      const int s_dot = ks & 3;
+      const int kc_dot = ks >> 2;
+      float acc[R_MAX];
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
+      if (pactive) {
+        auto accum_step = [&](const uint4 qv, _Float16 sc, int step_local) {
+          const prefill::H16 wf = ::crucible::Hc8Dequant(qv, sc);
+          const int base = w * 128 + (step_local * 2 + half) * 16;
+          if constexpr (kExact) {
+#pragma unroll
+            for (int r = 0; r < R_MAX; ++r) {
+              int bv = base;
+              asm volatile("" : "+v"(bv));
+              const float* hr = smem.p1.hs[r] + bv;
+#pragma unroll
+              for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), hr[i], acc[r]);
+              __builtin_amdgcn_sched_barrier(0);
+            }
+          } else {
+#pragma nounroll
+            for (int r = 0; r < R; ++r) {
+              const float* hr = smem.p1.hs[r] + base;
+#pragma unroll
+              for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), hr[i], acc[r]);
+              __builtin_amdgcn_sched_barrier(0);
+            }
+          }
+        };
+
+        if constexpr (kExact) {
+          accum_step(pq0, ps0, 0);
+          accum_step(pq1, ps0, 1);
+          accum_step(pq2, ps1, 2);
+          accum_step(pq3, ps1, 3);
+        } else {
+          uint4 cur = pq0, nxt = pq1;
+#pragma nounroll
+          for (int p = 0; p < 4; ++p) {
+            uint4 pf = {};
+            if (p + 2 < 4) pf = LoadNT(pqp + (2 * (p + 2)) * 16 + lane);
+            accum_step(cur, (p < 2) ? ps0 : ps1, p);
+            cur = nxt;
+            nxt = pf;
+          }
+        }
+      }
+
+      if constexpr (!kExact) {
+        if (step + 1 < n_steps) {
+          int nks, nt0, nt1;
+          step_desc(step + 1, nks, nt0, nt1);
+          load_pair_q(nks, nt0, nt1, nq0, nq1, nq2, nq3, ns0, ns1, nactive, nm, nqp);
+        }
+      }
+
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        acc[r] += __shfl_xor(acc[r], 16);
+      }
+      if (!changed) __syncthreads();
+      if (pactive && half == 0) {
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if constexpr (!kExact) {
+            if (r >= R) break;
+          }
+          smem.p1.partial[sub][w][row][r] = acc[r];
+        }
+      }
+      __syncthreads();
+      if (pactive && w == 0 && half == 0) {
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) {
+          if constexpr (!kExact) {
+            if (r >= R) break;
+          }
+          const float v = (smem.p1.partial[sub][0][row][r] + smem.p1.partial[sub][1][row][r]) +
+                          (smem.p1.partial[sub][2][row][r] + smem.p1.partial[sub][3][row][r]);
+          part[((size_t)(kc_dot * kStreams + s_dot) * kHcWRows + r) * kHcWPad + pm] = v;
+        }
+      }
+
+      pq0 = nq0;
+      pq1 = nq1;
+      pq2 = nq2;
+      pq3 = nq3;
+      ps0 = ns0;
+      ps1 = ns1;
+      pactive = nactive;
+      pm = nm;
+      pqp = nqp;
+    }
   }
 
-  // ---- On-chip 32-WG grid barrier (GL0 cache invalidation + acquire fence) ----
+  // ---- On-chip grid barrier (GL0 cache invalidation + acquire fence) ----
   if (!barrier.Sync(target_gen)) return;
+  PublishWeights(upq);
 
-  // ---- Phase 2: HcQ8Mix across 32 resident WGs (4 output blocks per WG = 128 blocks) ----
-  if (t < kStreams) {
+  // ---- Phase 2: HcQ8Mix across grid_wgs resident WGs (strided 128 output blocks, software-pipelined) ----
+  const int wave = t >> 5;
+  const int s_mix = wave & 3;
+  const int kh = wave >> 2;
+  const _Float16* up_scales = reinterpret_cast<const _Float16*>(upq + ::crucible::Hc8ScaleOffset(kWide, kRank));
+
+  // Prefetch the first output block b = bid upfront while inv/ts/post compute.
+  const int ut0 = s_mix * (kHidden / 16) + bid;
+  const uint4* qp0 = reinterpret_cast<const uint4*>(upq) + ((size_t)ut0 * (kRank / 16) + kh * 8) * 16;
+  uint4 q0 = LoadNT(qp0 + 0 * 16 + lane);
+  uint4 q1 = LoadNT(qp0 + 2 * 16 + lane);
+  uint4 q2 = LoadNT(qp0 + 4 * 16 + lane);
+  uint4 q3 = LoadNT(qp0 + 6 * 16 + lane);
+  const _Float16* sp0 = up_scales + (size_t)(ut0 * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+  _Float16 s0 = sp0[0], s1 = sp0[1], s2 = sp0[2], s3 = sp0[3];
+
+  if (t < R * kStreams) {
+    const int r = t / kStreams, st = t % kStreams;
     float a = 0.f;
 #pragma unroll
-    for (int kc = 0; kc < 4; ++kc) a += pss[(kc * kStreams + t) * kHcWRows];
-    inv[t] = rsqrtf(a / kHidden + kEps);
+    for (int kc = 0; kc < 4; ++kc) a += pss[(kc * kStreams + st) * kHcWRows + r];
+    smem.p2.inv[r][st] = rsqrtf(a / kHidden + kEps);
   }
   __syncthreads();
 
-  {
+  for (int r = 0; r < R; ++r) {
     float a = 0.f;
 #pragma unroll
     for (int st = 0; st < kStreams; ++st) {
       float sum = 0.f;
 #pragma unroll
-      for (int kc = 0; kc < 4; ++kc) sum += part[((size_t)(kc * kStreams + st) * kHcWRows) * kHcWPad + t];
-      a += inv[st] * sum;
+      for (int kc = 0; kc < 4; ++kc) sum += part[((size_t)(kc * kStreams + st) * kHcWRows + r) * kHcWPad + t];
+      a += smem.p2.inv[r][st] * sum;
     }
-    ts[t] = Silu(a * 0.25f);
+    smem.p2.ts[r][t] = Silu(a * 0.25f);
   }
-  if (bid == 0 && post != nullptr && M >= kRank + kStreams && t < kStreams) {
-    const int m_inj = kRank + t;
+  if (bid == 0 && post != nullptr && M >= kRank + kStreams && t < R * kStreams) {
+    const int r = t / kStreams, st = t % kStreams;
+    const int m_inj = kRank + st;
     float a = 0.f;
 #pragma unroll
-    for (int s2 = 0; s2 < kStreams; ++s2) {
+    for (int s2_i = 0; s2_i < kStreams; ++s2_i) {
       float sum = 0.f;
 #pragma unroll
-      for (int kc = 0; kc < 4; ++kc) sum += part[((size_t)(kc * kStreams + s2) * kHcWRows) * kHcWPad + m_inj];
-      a += inv[s2] * sum;
+      for (int kc = 0; kc < 4; ++kc) sum += part[((size_t)(kc * kStreams + s2_i) * kHcWRows + r) * kHcWPad + m_inj];
+      a += smem.p2.inv[r][s2_i] * sum;
     }
-    post[t] = 2.f * Sigmoid(a * 0.25f);
+    post[r * kStreams + st] = 2.f * Sigmoid(a * 0.25f);
   }
   __syncthreads();
 
-  const int wave = t >> 5;
-  const int s_mix = wave & 3;
-  const int kh = wave >> 2;
-  const _Float16* up_scales = reinterpret_cast<const _Float16*>(upq + ::crucible::Hc8ScaleOffset(kWide, kRank));
-  constexpr int kBlocksPerWg = (kHidden / 16) / kGridWgs;  // 4
-  for (int it = 0; it < kBlocksPerWg; ++it) {
-    const int b = bid * kBlocksPerWg + it;
-    const int ut = s_mix * (kHidden / 16) + b;
-    const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((size_t)ut * (kRank / 16) + kh * 8) * 16;
-    const uint4 q0 = LoadNT(qp + 0 * 16 + lane);
-    const uint4 q1 = LoadNT(qp + 2 * 16 + lane);
-    const uint4 q2 = LoadNT(qp + 4 * 16 + lane);
-    const uint4 q3 = LoadNT(qp + 6 * 16 + lane);
-    const _Float16* sp = up_scales + (size_t)(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
-    const _Float16 s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3];
+#pragma nounroll
+  for (int b = bid; b < kHidden / 16; b += grid_wgs) {
+    // Software-pipeline the next output block nb = b + grid_wgs while computing current block b.
+    const int nb = b + grid_wgs;
+    uint4 nq0 = {}, nq1 = {}, nq2 = {}, nq3 = {};
+    _Float16 ns0 = 0, ns1 = 0, ns2 = 0, ns3 = 0;
+    if constexpr (kExact) {
+      if (nb < kHidden / 16) {
+        const int ut = s_mix * (kHidden / 16) + nb;
+        const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((size_t)ut * (kRank / 16) + kh * 8) * 16;
+        nq0 = LoadNT(qp + 0 * 16 + lane);
+        nq1 = LoadNT(qp + 2 * 16 + lane);
+        nq2 = LoadNT(qp + 4 * 16 + lane);
+        nq3 = LoadNT(qp + 6 * 16 + lane);
+        const _Float16* sp = up_scales + (size_t)(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+        ns0 = sp[0];
+        ns1 = sp[1];
+        ns2 = sp[2];
+        ns3 = sp[3];
+      }
+    }
 
-    float acc = 0.f;
+    float acc[R_MAX];
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) acc[r] = 0.f;
+
     auto accum_up = [&](const uint4 qv, _Float16 sc, int p) {
       const prefill::H16 wf = ::crucible::Hc8Dequant(qv, sc);
       const int base = kh * 128 + (p * 2 + half) * 16;
-      const float* tr = ts + base;
+      if constexpr (kExact) {
 #pragma unroll
-      for (int i = 0; i < 16; ++i) acc = fmaf(static_cast<float>(wf[i]), tr[i], acc);
+        for (int r = 0; r < R_MAX; ++r) {
+          int bv = base;
+          asm volatile("" : "+v"(bv));
+          const float* tr = smem.p2.ts[r] + bv;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), tr[i], acc[r]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      } else {
+#pragma nounroll
+        for (int r = 0; r < R; ++r) {
+          const float* tr = smem.p2.ts[r] + base;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) acc[r] = fmaf(static_cast<float>(wf[i]), tr[i], acc[r]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
     };
+
     accum_up(q0, s0, 0);
     accum_up(q1, s1, 1);
     accum_up(q2, s2, 2);
     accum_up(q3, s3, 3);
-    acc += __shfl_xor(acc, 16);
-    if (half == 0) g_part[kh][s_mix][row] = acc;
+
+    if constexpr (!kExact) {
+      if (nb < kHidden / 16) {
+        const int ut = s_mix * (kHidden / 16) + nb;
+        const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((size_t)ut * (kRank / 16) + kh * 8) * 16;
+        nq0 = LoadNT(qp + 0 * 16 + lane);
+        nq1 = LoadNT(qp + 2 * 16 + lane);
+        nq2 = LoadNT(qp + 4 * 16 + lane);
+        nq3 = LoadNT(qp + 6 * 16 + lane);
+        const _Float16* sp = up_scales + (size_t)(ut * 16 + row) * (kRank / kHc8UpGroup) + kh * 4;
+        ns0 = sp[0];
+        ns1 = sp[1];
+        ns2 = sp[2];
+        ns3 = sp[3];
+      }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R_MAX; ++r) {
+      if constexpr (!kExact) {
+        if (r >= R) break;
+      }
+      acc[r] += __shfl_xor(acc[r], 16);
+    }
+    if (b != bid) __syncthreads();
+    if (half == 0) {
+#pragma unroll
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        smem.p2.g_part[kh][s_mix][row][r] = acc[r];
+      }
+    }
     __syncthreads();
 
     if (wave == 0 && half == 0) {
       const int d = b * 16 + row;
-      float sum = 0.f;
 #pragma unroll
-      for (int st = 0; st < kStreams; ++st) {
-        const float g = g_part[0][st][row] + g_part[1][st][row];
-        sum += Sigmoid(g) * H[(size_t)st * kHidden + d] * inv[st] * w1[(size_t)st * kHidden + d];
+      for (int r = 0; r < R_MAX; ++r) {
+        if constexpr (!kExact) {
+          if (r >= R) break;
+        }
+        float sum = 0.f;
+#pragma unroll
+        for (int st = 0; st < kStreams; ++st) {
+          const float g = smem.p2.g_part[0][st][row][r] + smem.p2.g_part[1][st][row][r];
+          sum += Sigmoid(g) * H[((size_t)r * kStreams + st) * kHidden + d] * smem.p2.inv[r][st] *
+                 w1[(size_t)st * kHidden + d];
+        }
+        x[(size_t)r * kHidden + d] = RoundH(sum * 0.25f);
       }
-      x[d] = RoundH(sum * 0.25f);
     }
-    if (it + 1 < kBlocksPerWg) __syncthreads();
+
+    q0 = nq0;
+    q1 = nq1;
+    q2 = nq2;
+    q3 = nq3;
+    s0 = ns0;
+    s1 = ns1;
+    s2 = ns2;
+    s3 = ns3;
   }
 }
 
-inline void LaunchPersistentHcQ8(const ::crucible::HcW8& q8, int M, const float* w1, const float* H,
+inline void LaunchPersistentHcQ8(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R,
                                  float* x, float* post, const ::crucible::HcWScratch& sc,
                                  ::crucible::persistent_decode::PersistentGridBarrier barrier,
                                  uint32_t target_gen, hipStream_t stream = nullptr) {
-  constexpr unsigned kWgs = static_cast<unsigned>(::crucible::persistent_decode::kPersistentMaxWorkgroups);
-  PersistentHcQ8Kernel<<<kWgs, 256, 0, stream>>>(q8.fn, q8.up, w1, M, H, sc.part, sc.pss, x, post, barrier,
-                                                 target_gen);
+  const unsigned wgs = barrier.expected_wgs;
+  auto go = [&]<int RM>() {
+    PersistentHcQ8Kernel<RM><<<wgs, 256, 0, stream>>>(q8.fn, q8.up, w1, M, H, sc.part, sc.pss, x, post, R, barrier,
+                                                      target_gen);
+  };
+  if (R == 1) go.template operator()<1>();
+  else if (R == 2) go.template operator()<2>();
+  else if (R == 3) go.template operator()<3>();
+  else if (R == 4) go.template operator()<4>();
+  else go.template operator()<8>();
+}
+
+inline void LaunchPersistentHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R,
+                                     float* x, float* post, const ::crucible::HcWScratch& sc,
+                                     ::crucible::persistent_decode::PersistentGridBarrier barrier,
+                                     uint32_t& gen, hipStream_t stream = nullptr) {
+  for (int r0 = 0; r0 < R; r0 += kMaxRows) {
+    const int n = (R - r0 < kMaxRows) ? (R - r0) : kMaxRows;
+    LaunchPersistentHcQ8(q8, M, w1, H + (size_t)r0 * kWide, n, x + (size_t)r0 * kHidden,
+                         post ? post + (size_t)r0 * kStreams : nullptr, sc, barrier, ++gen, stream);
+  }
 }
 
 inline void LaunchHcQ8Valu(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R, float* x,
-                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr) {
-  const dim3 dgrid(kHcWTiles, kStreams * 4);
+                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr,
+                           bool publish_dots = true, bool publish_mix = true) {
+  const int tiles = (M + 15) / 16;
+  const dim3 dgrid(tiles, kStreams * 4);
   const dim3 mgrid(kHidden / 16);
   auto go = [&]<int RM>() {
-    HcQ8DotsKernel<RM><<<dgrid, 128, 0, stream>>>(q8.fn, M, H, sc.part, sc.pss, R);
-    HcQ8MixKernel<RM><<<mgrid, 256, 0, stream>>>(q8.up, w1, sc.part, sc.pss, M, H, x, post, R);
+    HcQ8DotsKernel<RM><<<dgrid, 128, 0, stream>>>(q8.fn, M, H, sc.part, sc.pss, R, publish_dots);
+    HcQ8MixKernel<RM><<<mgrid, 256, 0, stream>>>(q8.up, w1, sc.part, sc.pss, M, H, x, post, R, publish_mix);
   };
   if (R == 1) go.template operator()<1>();
   else if (R == 2) go.template operator()<2>();
@@ -2992,11 +3289,12 @@ inline void LaunchHcQ8Valu(const ::crucible::HcW8& q8, int M, const float* w1, c
 // row has the R = 1 arithmetic at any R and any row offset (tests/qwen4_batch_rows_test.hip). The
 // launches run in order on one stream, so they can share the scratch.
 inline void LaunchHcQ8Rows(const ::crucible::HcW8& q8, int M, const float* w1, const float* H, int R, float* x,
-                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr) {
+                           float* post, const ::crucible::HcWScratch& sc, hipStream_t stream = nullptr,
+                           bool publish_dots = true, bool publish_mix = true) {
   for (int r0 = 0; r0 < R; r0 += kMaxRows) {
     const int n = (R - r0 < kMaxRows) ? (R - r0) : kMaxRows;
     LaunchHcQ8Valu(q8, M, w1, H + (size_t)r0 * kWide, n, x + (size_t)r0 * kHidden,
-                   post ? post + (size_t)r0 * kStreams : nullptr, sc, stream);
+                   post ? post + (size_t)r0 * kStreams : nullptr, sc, stream, publish_dots, publish_mix);
   }
 }
 

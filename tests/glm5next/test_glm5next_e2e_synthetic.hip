@@ -1385,7 +1385,7 @@ int main(int argc, char** argv) {
       HIP_OK(hipMemcpy(d_tasks, &task, sizeof(task), hipMemcpyHostToDevice));
       int one = 1;
       HIP_OK(hipMemcpy(d_cnt, &one, sizeof(int), hipMemcpyHostToDevice));
-      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(1), dim3(256), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(1), dim3(128), 0, nullptr,
                          d_exps, d_tasks, d_cnt, d_xh, d_out, I, O, 0);
       __half out0 = __float2half(0.0f);
       HIP_OK(hipMemcpy(&out0, d_out, sizeof(__half), hipMemcpyDeviceToHost));
@@ -1603,6 +1603,64 @@ int main(int argc, char** argv) {
           }
         }
         for (int b = 0; b < 4; ++b) CHECK(d4[b] && t4[b] == ar_toks);
+      }
+
+      // Plan 1 regressions: zero-sync Glm5NextProposeMtpDraftChainWithProbsGpu + BatchChainWithProbsGpu +
+      // Glm5NextWarmAcceptedMtpMultiSlotGpu parity vs single-slot reference!
+      {
+        Glm5NextDeviceState sc1(cfg, 32), sc2(cfg, 32), sb1(cfg, 32), sb2(cfg, 32);
+        (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, sc1, ws, true, true);
+        (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, sc2, ws, true, true);
+        (void)Glm5NextForwardTokensGpu(dw, {7, 11, 17, 29}, nullptr, nullptr, sb1, ws, true, true);
+        (void)Glm5NextForwardTokensGpu(dw, {7, 11, 17, 29}, nullptr, nullptr, sb2, ws, true, true);
+
+        // Zero-sync single-slot chain with probs matches reference sequential draft tokens + valid softmax probs!
+        const auto ch1 = Glm5NextProposeMtpDraftChainWithProbsGpu(dw, sc1, 31, 3, ws, true, nullptr);
+        CHECK(ch1.tokens.size() == 3u && ch1.probs.size() == 3u);
+        for (int j = 0; j < 3; ++j) {
+          CHECK(ch1.tokens[static_cast<size_t>(j)] >= 0 && ch1.tokens[static_cast<size_t>(j)] < cfg.geom.vocab_size);
+          CHECK(std::isfinite(ch1.probs[static_cast<size_t>(j)]) && ch1.probs[static_cast<size_t>(j)] > 0.0f &&
+                ch1.probs[static_cast<size_t>(j)] <= 1.0f);
+        }
+        const auto ch_b = Glm5NextProposeMtpDraftBatchChainWithProbsGpu(
+            dw, {&sc2, &sb2}, {31, 37}, 3, ws, true, nullptr);
+        const auto ch_sb1 = Glm5NextProposeMtpDraftChainWithProbsGpu(dw, sb1, 37, 3, ws, true, nullptr);
+        CHECK(ch_b.tokens.size() == 2u && ch_b.probs.size() == 2u);
+        CHECK(ch_b.tokens[0] == ch1.tokens && ch_b.tokens[1] == ch_sb1.tokens);
+        for (int j = 0; j < 3; ++j) {
+          CHECK(std::fabs(ch_b.probs[0][static_cast<size_t>(j)] - ch1.probs[static_cast<size_t>(j)]) < 1e-4f);
+          CHECK(std::fabs(ch_b.probs[1][static_cast<size_t>(j)] - ch_sb1.probs[static_cast<size_t>(j)]) < 1e-4f);
+        }
+
+        // Batched multi-slot warm matches single-slot warm!
+        Glm5NextDeviceState wm_a(cfg, 32), wm_b(cfg, 32), wr_a(cfg, 32), wr_b(cfg, 32);
+        (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, wm_a, ws, true, true);
+        (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, wr_a, ws, true, true);
+        (void)Glm5NextForwardTokensGpu(dw, {7, 11, 17, 29}, nullptr, nullptr, wm_b, ws, true, true);
+        (void)Glm5NextForwardTokensGpu(dw, {7, 11, 17, 29}, nullptr, nullptr, wr_b, ws, true, true);
+        Glm5NextMtpWarmSlot sa{}, sb{};
+        sa.state = &wm_a;
+        sa.d_trunk_hidden = wm_a.last_hidden;
+        sa.tokens = {31};
+        sa.mtp_pos0 = 3;
+        sb.state = &wm_b;
+        sb.d_trunk_hidden = wm_b.last_hidden;
+        sb.tokens = {37};
+        sb.mtp_pos0 = 3;
+        Glm5NextWarmAcceptedMtpMultiSlotGpu(dw, {sa, sb}, ws, nullptr, /*sync_stream=*/true);
+        Glm5NextWarmMtpFromLastHiddenGpu(dw, wr_a, 31, 3, ws, nullptr);
+        Glm5NextWarmMtpFromLastHiddenGpu(dw, wr_b, 37, 3, ws, nullptr);
+        const auto da_m = Glm5NextProposeMtpDraftGpu(dw, wm_a, 41, ws);
+        const auto da_r = Glm5NextProposeMtpDraftGpu(dw, wr_a, 41, ws);
+        const auto db_m = Glm5NextProposeMtpDraftGpu(dw, wm_b, 43, ws);
+        const auto db_r = Glm5NextProposeMtpDraftGpu(dw, wr_b, 43, ws);
+        CHECK(da_m.draft_token == da_r.draft_token && db_m.draft_token == db_r.draft_token);
+        float wm_err = 0.0f;
+        for (size_t i = 0; i < da_m.logits.size(); ++i) {
+          wm_err = std::max(wm_err, std::fabs(da_m.logits[i] - da_r.logits[i]));
+          wm_err = std::max(wm_err, std::fabs(db_m.logits[i] - db_r.logits[i]));
+        }
+        CHECK(wm_err < 1e-4f);
       }
 
       const std::string shut = R"({"op":"shutdown"})";
