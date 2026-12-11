@@ -639,19 +639,22 @@ __device__ __forceinline__ void StageStoreVQ8(_Float16 (*vt)[kUnionPad], const S
     else bits = static_cast<uint16_t>((c >= 2) ? (s >> 16) : (s & 0xffffu));
     return __builtin_bit_cast(_Float16, bits);
   };
-  const int col_a = lo >> 1;
-  const int col_b = 8 + (lo >> 1);
+  const int col0 = QsaStageVPackedCol32(hi, lo, 0);
+  const int col1 = QsaStageVPackedCol32(hi, lo, 1);
 #pragma unroll
   for (int c = 0; c < kHalfVecs; ++c) {
     const int d0 = d_base + c * 16;
-    const _Float16 sca = scale_of(buf.sa, c);
-    const StageU4 ra = buf.q[c];
-    emit_packed(QsaQ8Unpack8ToU4(ra[0], ra[1], sca), d0, col_a);
-    emit_packed(QsaQ8Unpack8ToU4(ra[2], ra[3], sca), d0 + 8, col_a);
-    const _Float16 scb = scale_of(buf.sb, c);
-    const StageU4 rb = buf.q[kHalfVecs + c];
-    emit_packed(QsaQ8Unpack8ToU4(rb[0], rb[1], scb), d0, col_b);
-    emit_packed(QsaQ8Unpack8ToU4(rb[2], rb[3], scb), d0 + 8, col_b);
+    // Flip (pa, pb) emit order when hi == 1 so all 32 lanes hit 32 distinct LDS banks (zero 2-way conflicts).
+    const uint32_t s0 = hi ? buf.sb : buf.sa;
+    const StageU4 r0 = hi ? buf.q[kHalfVecs + c] : buf.q[c];
+    const _Float16 sc0 = scale_of(s0, c);
+    emit_packed(QsaQ8Unpack8ToU4(r0[0], r0[1], sc0), d0, col0);
+    emit_packed(QsaQ8Unpack8ToU4(r0[2], r0[3], sc0), d0 + 8, col0);
+    const uint32_t s1 = hi ? buf.sa : buf.sb;
+    const StageU4 r1 = hi ? buf.q[c] : buf.q[kHalfVecs + c];
+    const _Float16 sc1 = scale_of(s1, c);
+    emit_packed(QsaQ8Unpack8ToU4(r1[0], r1[1], sc1), d0, col1);
+    emit_packed(QsaQ8Unpack8ToU4(r1[2], r1[3], sc1), d0 + 8, col1);
   }
 }
 // Map 0: load i of a lane reads dims [8 i, 8 i + 8) of the slice of key `lane` (pa). Map 1: load i reads key
@@ -1323,6 +1326,10 @@ inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = n
     if (q8) QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
     else QsaUnionStageKernel<false, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   } else {
+    if (q8) {
+      std::fprintf(stderr, "QSA Q8 KV requires kQsaUnionStage\n");
+      std::abort();
+    }
     QsaUnionHalfQKernel<false><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   }
 }
@@ -1353,6 +1360,10 @@ inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream
     if (q8) QsaUnionStageKernel<true, 0, 1, kQsaKvLayoutQ8><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
     else QsaUnionStageKernel<true, 0, 1, kQsaKvLayoutFp16><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   } else {
+    if (q8) {
+      std::fprintf(stderr, "QSA Q8 KV requires kQsaUnionStage\n");
+      std::abort();
+    }
     QsaUnionHalfQKernel<true><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   }
 }

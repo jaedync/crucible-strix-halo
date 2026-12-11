@@ -252,7 +252,7 @@ pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact_state: bool, kv_q8:
         let mtp_rows = if has_mtp { CTX_DEFAULT } else { 0 };
         formats::qwen4_dense_config(checkpoint)
             .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, compact_state, mtp_rows))
-            .unwrap_or_else(|_| qwen4_moe_slot_256k_bytes_with(compact_state, kv_q8))
+            .unwrap_or_else(|_| qwen4_moe_slot_256k_bytes(compact_state))
     } else if is_qwen4 {
         qwen4_moe_slot_256k_bytes_with(compact_state, kv_q8)
     } else {

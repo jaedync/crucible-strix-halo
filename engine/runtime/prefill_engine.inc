@@ -1265,8 +1265,8 @@ void Engine::DumpState(const std::string& dir, int mtp_rows, const float* stk, c
     const size_t n=l==kLayers ? (size_t)std::max(mtp_rows,0) : Length();
     if (!n) continue;
     const auto base=dir+"/qsa_"+std::to_string(l);
-    QsaWriteCapture(base+".k.f16",c.k,n*kQsaKvWidth);
-    QsaWriteCapture(base+".v.f16",c.v,n*kQsaKvWidth);
+    QsaWriteKvCapture(base+".k.f16",c.k,(int)n,c.kv_layout);
+    QsaWriteKvCapture(base+".v.f16",c.v,(int)n,c.kv_layout);
     QsaWriteCapture(base+".raw.f32",c.ik_raw,QsaRawSnapshotBytes(c.raw_slots,n)/sizeof(float));
     QsaWritePoolCapture(base+".pool.f32",c.ik_pool,(int)n,c.pool_bf16);
   }

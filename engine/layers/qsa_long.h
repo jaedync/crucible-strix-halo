@@ -19,10 +19,7 @@ __global__ void __launch_bounds__(256) QsaScoreKernel(Args args) {
   __syncthreads();
   if (b >= nb) return;
   float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-#ifndef CRUCIBLE_QSA_PREFETCH
-#define CRUCIBLE_QSA_PREFETCH 64
-#endif
-  constexpr int PF = CRUCIBLE_QSA_PREFETCH;
+  constexpr int PF = 64;
   static_assert(PF == 16 || PF == 32 || PF == 64 || PF == 128);
   for (int tile = 0; tile < 128; tile += PF) {
     if constexpr (PoolBf16) {

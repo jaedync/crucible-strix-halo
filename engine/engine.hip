@@ -629,7 +629,12 @@ class Engine {
       SequenceState& s = *sequences_[stream];
       void* at;
       if (p.kind == "hidden") at = H + (size_t)r * ldh;
-      else if (p.kind == "kv") at = s.qc.at(p.layer).k + (size_t)p.pos * 512;
+      else if (p.kind == "kv") {
+        const auto& c = s.qc.at(p.layer);
+        at = c.kv_layout == kQsaKvLayoutQ8
+                 ? static_cast<void*>(reinterpret_cast<uint8_t*>(c.k) + (size_t)p.pos * kQsaQ8PosBytes + kHeadDim)
+                 : static_cast<void*>(c.k + (size_t)p.pos * 512);
+      }
       else if (p.kind == "index") at = QsaPoolElemPtr(s.qc.at(p.layer).ik_pool, p.pos / 4, 0, s.qc.at(p.layer).pool_bf16);
       else at = s.gstate.at(p.layer);
       if (p.kind == "kv") HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7e00, 1, 0));

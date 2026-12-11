@@ -161,6 +161,11 @@ int TestPrepQuantAndOutlierIsolation() {
     h_v[(size_t)r * kQsaKvWidth + 0 * kHeadDim + 5] = 95.0f;
     h_v[(size_t)r * kQsaKvWidth + 1 * kHeadDim + 3 * 32 + 17] = -120.0f;
   }
+  // Exercise zero-block (0.0f) and FP16 scale underflow (1e-7f -> scale_h == 0.0f -> inv == 0.0f, zero NaN/Inf).
+  for (int i = 0; i < kQsaQ8GroupSize; ++i) {
+    h_v[(size_t)1 * kQsaKvWidth + 0 * kHeadDim + 5 * kQsaQ8GroupSize + i] = 0.0f;
+    h_v[(size_t)1 * kQsaKvWidth + 1 * kHeadDim + 6 * kQsaQ8GroupSize + i] = 1e-7f;
+  }
 
   // Run FP16 prep (to get exact normed+RoPEd K) and Q8 prep on identical inputs.
   float* d_k = AllocCopy(h_k);
@@ -206,7 +211,7 @@ int TestPrepQuantAndOutlierIsolation() {
   HIP_OK(hipFree(d_iqn)); HIP_OK(hipFree(d_ikn));
 
   // Verify V matches CPU reference bit-for-bit (V has no norm/RoPE, direct float -> Q8_0-g32).
-  int v_byte_diffs = 0;
+  int v_byte_diffs = 0, nonfinite = 0;
   float v_non_outlier_max_err = 0.f, v_outlier_rel_err = 0.f;
   for (int r = 0; r < R; ++r) {
     const int p = pos0 + r;
@@ -221,6 +226,7 @@ int TestPrepQuantAndOutlierIsolation() {
       for (int d = 0; d < kHeadDim; ++d) {
         const float orig = h_v[(size_t)r * kQsaKvWidth + g * kHeadDim + d];
         const float deq = float(q[d]) * __half2float(sc[d >> 5]);
+        if (!std::isfinite(deq)) ++nonfinite;
         const bool outlier_group = (g == 0 && (d >> 5) == 0) || (g == 1 && (d >> 5) == 3);
         if (!outlier_group) {
           v_non_outlier_max_err = std::max(v_non_outlier_max_err, std::fabs(deq - orig));
@@ -228,6 +234,17 @@ int TestPrepQuantAndOutlierIsolation() {
           v_outlier_rel_err = std::max(v_outlier_rel_err, std::fabs(deq - orig) / std::fabs(orig));
         }
       }
+    }
+  }
+  // Explicitly verify zero-block and subnormal-underflow groups produced exact 0 scales and 0 int8s.
+  {
+    const uint8_t* h0 = v_q8_raw.data() + ((size_t)(pos0 + 1) * kKvHeads + 0) * kQsaQ8HeadBytes;
+    const uint8_t* h1 = v_q8_raw.data() + ((size_t)(pos0 + 1) * kKvHeads + 1) * kQsaQ8HeadBytes;
+    if (__half2float(reinterpret_cast<const __half*>(h0 + kHeadDim)[5]) != 0.f) ++nonfinite;
+    if (__half2float(reinterpret_cast<const __half*>(h1 + kHeadDim)[6]) != 0.f) ++nonfinite;
+    for (int i = 0; i < kQsaQ8GroupSize; ++i) {
+      if (reinterpret_cast<const int8_t*>(h0)[5 * kQsaQ8GroupSize + i] != 0) ++nonfinite;
+      if (reinterpret_cast<const int8_t*>(h1)[6 * kQsaQ8GroupSize + i] != 0) ++nonfinite;
     }
   }
 
@@ -248,10 +265,10 @@ int TestPrepQuantAndOutlierIsolation() {
     }
   }
 
-  const bool ok = (v_byte_diffs == 0) && (v_non_outlier_max_err < 0.01f) && (v_outlier_rel_err < 0.01f) &&
-                  (k_rope_max_err < 0.05f) && (k_nope_max_err < 0.05f);
-  std::printf("[prep+outlier] v_byte_diffs=%d v_clean_max_err=%.5f v_outlier_rel=%.5f k_rope_err=%.5f k_nope_err=%.5f %s\n",
-              v_byte_diffs, v_non_outlier_max_err, v_outlier_rel_err, k_rope_max_err, k_nope_max_err,
+  const bool ok = (v_byte_diffs == 0) && (nonfinite == 0) && (v_non_outlier_max_err < 0.01f) &&
+                  (v_outlier_rel_err < 0.01f) && (k_rope_max_err < 0.05f) && (k_nope_max_err < 0.05f);
+  std::printf("[prep+outlier+underflow] v_byte_diffs=%d nonfinite=%d v_clean_max_err=%.5f v_outlier_rel=%.5f k_rope_err=%.5f k_nope_err=%.5f %s\n",
+              v_byte_diffs, nonfinite, v_non_outlier_max_err, v_outlier_rel_err, k_rope_max_err, k_nope_max_err,
               ok ? "OK" : "FAIL");
   return ok ? 0 : 1;
 }

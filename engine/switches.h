@@ -94,7 +94,6 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_QSA_CAPTURE_INDEX_ONLY", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
   {"CRUCIBLE_QSA_KV_QUANT", K::kNumerics, "fp16", "layers", 0, 0, SR, "QSA K/V cache quantization (layers/cache_storage.h): fp16 (default, 2048 B/pos), q8 (inline Q8_0 per-32 FP16 scale, 1088 B/pos, -45% slot RAM); CRUCIBLE_EXACT=1 forces fp16"},
   {"CRUCIBLE_QSA_POOL_BF16", K::kNumerics, "auto", "layers", 0, 0, SR, "QSA indexer pool storage (layers/cache_storage.h): auto (default) stores BF16 on EXL3 checkpoints and FP32 on FP8 checkpoints; 1 forces BF16; 0 forces FP32; CRUCIBLE_EXACT=1 forces FP32"},
-  {"CRUCIBLE_QSA_PREFETCH", K::kBuild, "64", "layers", 0, 0, N, "compile-time macro (qsa_long.h)"},
   {"CRUCIBLE_QSA_SPLITS", K::kBuild, "32", "layers", 0, 0, N, "compile-time macro (qsa_long.h)"},
   {"CRUCIBLE_QSA_TRACE", K::kBuild, "unset", "layers", 0, 0, N, "compile-time macro (trace build)"},
   {"CRUCIBLE_ROPE_MODE", K::kProfile, "plain", "runtime", 606, 0, SR, "RoPE mode (rope_mode.h): plain (default, native 262,144); yarn:2 or yarn:4 TEST ONLY, every sequence YaRN from token 0, context cap 524,288 or 1,048,576, no --state-dir; auto:2 or auto:4 sequences start plain and the host sets YaRN per request"},
