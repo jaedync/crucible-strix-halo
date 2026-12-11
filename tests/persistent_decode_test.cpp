@@ -298,24 +298,37 @@ int main() {
     }
     unsetenv("CRUCIBLE_PERSISTENT_DECODE");
 
-    // Eligibility guard: requires enabled, !overlap_active, R==1, q8 weights, and WGs + lookahead_blocks <= max_resident_wgs.
+    // Grid sizing: 36 WGs when lookahead=4, 40 when lookahead=0, 32 when lookahead=8, 0 when <16 WGs remain.
+    assert(PersistentHcQ8GridWgs(4, 40) == 36);
+    assert(PersistentHcQ8GridWgs(0, 40) == 40);
+    assert(PersistentHcQ8GridWgs(8, 40) == 32);
+    assert(PersistentHcQ8GridWgs(24, 40) == 16);
+    assert(PersistentHcQ8GridWgs(25, 40) == 0);
+    assert(PersistentHcQ8GridWgs(-1, 40) == 0);
+    assert(PersistentHcQ8GridWgs(0, 0) == 0);
+
+    // Eligibility guard: requires enabled, !overlap_active, R in 1..16, q8 weights, and >=16 co-resident WGs.
     assert(!PersistentHcQ8Eligible(false, 1, true, 0, 40));
     assert(!PersistentHcQ8Eligible(true, 0, true, 0, 40));
-    assert(!PersistentHcQ8Eligible(true, 2, true, 0, 40));
-    assert(!PersistentHcQ8Eligible(true, 8, true, 0, 40));
+    assert(!PersistentHcQ8Eligible(true, kPersistentHcQ8Rows + 1, true, 0, 40));
     assert(!PersistentHcQ8Eligible(true, 1, false, 0, 40));
     assert(!PersistentHcQ8Eligible(true, 1, true, -1, 40));
-    assert(!PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups + 1, 40));
+    assert(!PersistentHcQ8Eligible(true, 1, true, 25, 40));
     assert(!PersistentHcQ8Eligible(true, 1, true, 0, 40, /*overlap_active=*/true));
-    assert(PersistentHcQ8Eligible(true, 1, true, 0, 40, /*overlap_active=*/false));
-    assert(PersistentHcQ8Eligible(true, 1, true, 40 - kPersistentMaxWorkgroups, 40, /*overlap_active=*/false));
-    checks += 2;
+    assert(!PersistentHcQ8Eligible(true, 4, true, 4, 40, /*overlap_active=*/true));
+    for (int R : {1, 2, 3, 4, 5, 8, 12, 16}) {
+      assert(PersistentHcQ8Eligible(true, R, true, 0, 40, /*overlap_active=*/false));
+      assert(PersistentHcQ8Eligible(true, R, true, 4, 40, /*overlap_active=*/false));
+      assert(PersistentHcQ8Eligible(true, R, true, 8, 40, /*overlap_active=*/false));
+    }
+    checks += 3;
   }
 
-  // 7. Bit-exact CPU equivalence between unfused HcQ8Dots + HcQ8Mix and fused PersistentHcQ8 (with & without post).
+  // 7. Bit-exact CPU equivalence between unfused HcQ8Dots + HcQ8Mix and fused PersistentHcQ8 across R=1..8,
+  //    grid_wgs={32, 36, 40}, M={256, 260}, with poisoned dead rows 260..271 in tile 16.
   if constexpr (kHidden == 2048) {
     TestRng rng;
-    std::vector<float> H(kWide);
+    std::vector<float> H(size_t(kPersistentHcQ8MaxRows) * kWide);
     for (float& v : H) v = rng.Uniform(-1.5f, 1.5f);
     std::vector<float> w1(kWide);
     for (float& v : w1) v = rng.Uniform(0.75f, 1.25f);
@@ -332,29 +345,44 @@ int main() {
       auto* fn_sc = reinterpret_cast<_Float16*>(fnq.data() + Hc8ScaleOffset(M, kWide));
       for (size_t i = 0; i < Hc8Tiles(M) * 16 * (kWide / kHc8FnGroup); ++i)
         fn_sc[i] = static_cast<_Float16>(rng.Uniform(0.0005f, 0.002f));
+      // Poison zero-padded dead rows m >= M (rows 260..271 in tile 16) with NaN scales to prove they are skipped.
+      if (M < int(Hc8Tiles(M) * 16)) {
+        const uint16_t qnan16 = 0x7e00u;
+        for (int m = M; m < int(Hc8Tiles(M) * 16); ++m) {
+          for (int g = 0; g < kWide / kHc8FnGroup; ++g) {
+            std::memcpy(&fn_sc[size_t(m) * (kWide / kHc8FnGroup) + g], &qnan16, 2);
+          }
+        }
+      }
       auto* up_sc = reinterpret_cast<_Float16*>(upq.data() + Hc8ScaleOffset(kWide, kRank));
       for (size_t i = 0; i < size_t(kWide) * (kRank / kHc8UpGroup); ++i)
         up_sc[i] = static_cast<_Float16>(rng.Uniform(0.001f, 0.005f));
 
-      std::vector<float> x_unfused(kHidden, 0.0f), post_unfused(kStreams, 0.0f);
-      std::vector<float> x_fused(kHidden, 0.0f), post_fused(kStreams, 0.0f);
-      std::vector<float> part(size_t(4 * kStreams * kPersistentHcQ8Rows) * kPersistentHcQ8Pad, 0.0f);
-      std::vector<float> pss(size_t(4 * kStreams * kPersistentHcQ8Rows), 0.0f);
+      for (int R : {1, 2, 3, 4, 5, 8}) {
+        std::vector<float> x_unfused(size_t(R) * kHidden, 0.0f);
+        std::vector<float> post_unfused(size_t(R) * kStreams, 0.0f);
+        std::vector<float> part(size_t(4 * kStreams * kPersistentHcQ8Rows) * kPersistentHcQ8Pad, 0.0f);
+        std::vector<float> pss(size_t(4 * kStreams * kPersistentHcQ8Rows), 0.0f);
 
-      HcQ8DotsR1CpuRef(fnq.data(), M, H.data(), part.data(), pss.data());
-      HcQ8MixR1CpuRef(upq.data(), w1.data(), part.data(), pss.data(), M, H.data(), x_unfused.data(),
+        HcQ8DotsCpuRef(fnq.data(), M, H.data(), R, part.data(), pss.data());
+        HcQ8MixCpuRef(upq.data(), w1.data(), part.data(), pss.data(), M, H.data(), R, x_unfused.data(),
                       has_post ? post_unfused.data() : nullptr);
 
-      PersistentHcQ8R1CpuRef(fnq.data(), upq.data(), w1.data(), M, H.data(), x_fused.data(),
-                             has_post ? post_fused.data() : nullptr);
+        for (int grid_wgs : {32, 36, 40}) {
+          std::vector<float> x_fused(size_t(R) * kHidden, 0.0f);
+          std::vector<float> post_fused(size_t(R) * kStreams, 0.0f);
+          PersistentHcQ8CpuRef(fnq.data(), upq.data(), w1.data(), M, H.data(), R, x_fused.data(),
+                               has_post ? post_fused.data() : nullptr, grid_wgs);
 
-      for (float v : x_fused) assert(std::isfinite(v));
-      assert(std::memcmp(x_fused.data(), x_unfused.data(), size_t(kHidden) * sizeof(float)) == 0);
-      if (has_post) {
-        for (float v : post_fused) assert(std::isfinite(v) && v > 0.0f && v < 2.0f);
-        assert(std::memcmp(post_fused.data(), post_unfused.data(), size_t(kStreams) * sizeof(float)) == 0);
+          for (float v : x_fused) assert(std::isfinite(v));
+          assert(std::memcmp(x_fused.data(), x_unfused.data(), size_t(R) * kHidden * sizeof(float)) == 0);
+          if (has_post) {
+            for (float v : post_fused) assert(std::isfinite(v) && v > 0.0f && v < 2.0f);
+            assert(std::memcmp(post_fused.data(), post_unfused.data(), size_t(R) * kStreams * sizeof(float)) == 0);
+          }
+        }
+        ++checks;
       }
-      ++checks;
     }
   }
 
