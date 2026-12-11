@@ -1772,7 +1772,7 @@ inline void Glm5NextWarmAcceptedMtpMultiSlotGpu(const Glm5NextDeviceWeights& dw,
   for (const auto& s : slots) {
     if (!s.state || s.state->mtp_mla.empty()) continue;
     const bool has_anchor = (s.anchor_token >= 0 && s.mtp_pos0 > 0 && s.d_prev_hidden != nullptr);
-    const int n_acc = static_cast<int>(s.tokens.size());
+    const int n_acc = s.d_trunk_hidden ? static_cast<int>(s.tokens.size()) : 0;
     if (s.mtp_pos0 < 0 || s.mtp_pos0 + n_acc > s.state->max_ctx) continue;
     const int n_rows = (has_anchor ? 1 : 0) + n_acc;
     if (n_rows <= 0) {
@@ -1788,7 +1788,7 @@ inline void Glm5NextWarmAcceptedMtpMultiSlotGpu(const Glm5NextDeviceWeights& dw,
     seg.set_exact = s.set_exact_watermark;
     segs.push_back(seg);
     if (has_anchor) flat_toks.push_back(s.anchor_token);
-    flat_toks.insert(flat_toks.end(), s.tokens.begin(), s.tokens.end());
+    if (n_acc > 0) flat_toks.insert(flat_toks.end(), s.tokens.begin(), s.tokens.end());
     total_rows += n_rows;
   }
   if (total_rows == 0) {
@@ -3237,6 +3237,9 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
   const int steps = std::min(std::max(1, max_drafts), 3);
   if ((steps + 1) * B > ws.d_tokens_cap) {
     throw std::invalid_argument("glm5_next batched mtp draft: chain token buffer exceeds workspace capacity");
+  }
+  if (compute_probs && steps * B > ws.d_argmax_prob_cap) {
+    throw std::invalid_argument("glm5_next batched mtp draft: argmax prob buffer exceeds workspace capacity");
   }
   const int H = g.hidden_size;
   const int R = g.kv_lora_rank;

@@ -569,6 +569,7 @@ struct Glm5NextDeviceWorkspace {
   int* d_argmax = nullptr;            // [max(max_logit_rows, 32)] GPU greedy argmax outputs
   float* d_argmax_prob = nullptr;     // [max(max_logit_rows, 32)] optional GPU top-1 softmax probability
   int d_tokens_cap = 0;
+  int d_argmax_prob_cap = 0;
   float* streams_a = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
   float* streams_b = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
   bool streams_f32_full = true;       // true when streams_a/b hold full max_r * hc_mult * H FP32 elements
@@ -747,6 +748,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t tok_cap = std::max<size_t>(R, 32u);
     const size_t argmax_cap = std::max<size_t>(static_cast<size_t>(max_logit_rows), 32u);
     d_tokens_cap = static_cast<int>(tok_cap);
+    d_argmax_prob_cap = static_cast<int>(argmax_cap);
     const size_t o_tok = bump(tok_cap * sizeof(int));
     const size_t o_argmax = bump(argmax_cap * sizeof(int));
     const size_t o_argmax_p = bump(argmax_cap * sizeof(float));

@@ -333,6 +333,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       if (logit_view_) logit_view_->SetHost(logits);
       return EmitSampled(r, logits.data(), vocab);
     } catch (...) {
+      if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
       if (mutated) poisoned_ = true;
       throw;
     }
@@ -424,6 +425,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       if (logit_view_) logit_view_->SetHost(std::move(step_logits));
       return out;
     } catch (...) {
+      if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
       if (mutated) poisoned_ = true;
       throw;
     }
@@ -755,6 +757,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
       return out;
     } catch (...) {
+      if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
       if (mutated) poisoned_ = true;
       throw;
     }
@@ -949,6 +952,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
       return out;
     } catch (...) {
+      if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
       if (mutated) poisoned_ = true;
       throw;
     }
