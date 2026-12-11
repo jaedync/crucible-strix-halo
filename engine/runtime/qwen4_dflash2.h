@@ -304,13 +304,21 @@ using ::crucible::DFlashProposalCount;
 // ---- DFlash2 GPU kernels (gfx1151 wave32, SCRATCH=0) ------------------------------------------
 
 // Captures the mean of Qwen4's 4 FP32 hyper-connection streams into interleaved aux[r][slot][d].
+template <bool H_FP16 = false>
 __global__ void __launch_bounds__(256) DFlashCaptureAuxKernel(const float* __restrict__ H, int ldh,
                                                               float* __restrict__ aux_concat, int slot, int R) {
   const int r = blockIdx.y;
   const int d = blockIdx.x * 256 + threadIdx.x;
   if (r >= R || d >= kDFlashHidden) return;
-  const float* row = H + (size_t)r * ldh;
-  const float m = 0.25f * (row[d] + row[kDFlashHidden + d] + row[2 * kDFlashHidden + d] + row[3 * kDFlashHidden + d]);
+  float m;
+  if constexpr (H_FP16) {
+    const uint16_t* row = reinterpret_cast<const uint16_t*>(H) + (size_t)r * ldh;
+    m = 0.25f * (Fp16ToFloat(row[d]) + Fp16ToFloat(row[kDFlashHidden + d]) +
+                 Fp16ToFloat(row[2 * kDFlashHidden + d]) + Fp16ToFloat(row[3 * kDFlashHidden + d]));
+  } else {
+    const float* row = H + (size_t)r * ldh;
+    m = 0.25f * (row[d] + row[kDFlashHidden + d] + row[2 * kDFlashHidden + d] + row[3 * kDFlashHidden + d]);
+  }
   aux_concat[(size_t)r * kDFlashAuxWidth + slot * kDFlashHidden + d] = DFlashRoundBf16(m);
 }
 
@@ -789,11 +797,12 @@ class DFlash2Drafter {
   int ContextLength() const { return ctx_len_; }
 
   // Captures target layer `li` (if in {19, 23, 27, 31, 35}) from Qwen4's 4-stream H [R, ldh].
-  void CaptureLayer(int li, const float* H, int ldh, int R) {
+  void CaptureLayer(int li, const float* H, int ldh, int R, bool h_fp16 = false) {
     const int slot = DFlashAuxSlot(li);
     if (slot < 0 || R <= 0) return;
     EnsureAuxCapacity(R);
-    DFlashCaptureAuxKernel<<<dim3(kDFlashHidden / 256, R), 256>>>(H, ldh, aux_concat_, slot, R);
+    if (h_fp16) DFlashCaptureAuxKernel<true><<<dim3(kDFlashHidden / 256, R), 256>>>(H, ldh, aux_concat_, slot, R);
+    else DFlashCaptureAuxKernel<false><<<dim3(kDFlashHidden / 256, R), 256>>>(H, ldh, aux_concat_, slot, R);
   }
 
   // Commits `count` rows (from the start of the most recent CaptureLayer buffer) into the sliding draft KV cache

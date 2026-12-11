@@ -1,11 +1,9 @@
 # The ratchet of the README sections: section name, largest number of hand-written prose words (generated blocks do not count).
 # `tools/readme/readme_budget.py --tighten` lowers it. To raise a number or to add a section, edit this file by hand in a commit that a reviewer reads.
-(top)	40
-Qwen4-35B-A3B	85
-Install	59
-What you need	105
-Configurations	85
-Speed by release	32
-Features	79
-Read more	79
-Licenses	40
+(top)	35
+Install and serve	57
+What you need	71
+Benchmarks	69
+Features	78
+Read more	64
+Licenses	43

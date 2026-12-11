@@ -58,6 +58,12 @@ __device__ __forceinline__ void PrefillGateUpItems(PrefillMoe a, int e, int firs
       a.i_gu[first+m*per+b*2+1]={e*2+1,0,m*T,b*4*nb};
     }
 }
+__device__ __forceinline__ void PrefillDownItemsOrdered(PrefillMoe a, int e, int M, int base_tile) {
+  const int T=a.tile_rows, tiles=(M+T-1)/T, nb=PrefillMoeNb(a), per=kMoeDownGroups/nb;
+  const int bd=base_tile*per;
+  for (int m=0; m<tiles; ++m)
+    for (int b=0; b<per; ++b) a.i_down[bd+m*per+b]={e,0,m*T,b*4*nb};
+}
 __device__ __forceinline__ void PrefillDownItems(PrefillMoe a, int e, int M) {
   const int T=a.tile_rows, tiles=(M+T-1)/T, nb=PrefillMoeNb(a), per=kMoeDownGroups/nb;
   const int bd=atomicAdd(a.item_counts+1,tiles*per);
@@ -154,6 +160,22 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
   int tiles, xs;
   const int ut=PrefillBlockScan512((M+T-1)/T,scan,&tiles);
   const int ux=PrefillBlockScan512(2*((M+15)/16),scan,&xs);
+  const int sh_tiles=(R+T-1)/T;
+  const int sh_xs=2*((R+15)/16);
+  const int per_down=kMoeDownGroups/PrefillMoeNb(a);
+#ifdef QWEN4_MODEL_TARGET
+  if (e < kExperts) {
+    PrefillFxUnits(a,e,M,ut,ux);
+    PrefillDownItemsOrdered(a,e,M,ut);
+  }
+  if (e==0) {
+    PrefillFxUnits(a,kExperts,R,tiles,xs);
+    PrefillDownItemsOrdered(a,kExperts,R,tiles);
+    a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
+    a.item_counts[1]=(tiles+sh_tiles)*per_down;
+    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
+  }
+#else
   if (e < kExperts) {
     PrefillFxUnits(a,e,M,ut,ux);
     PrefillDownItems(a,e,M);
@@ -161,9 +183,10 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
   if (e==0) {
     PrefillFxUnits(a,kExperts,R,tiles,xs);
     PrefillDownItems(a,kExperts,R);
-    a.item_counts[0]=(tiles+(R+T-1)/T)*PrefillGateUpPer(a);
-    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+2*((R+15)/16);
+    a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
+    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
   }
+#endif
 }
 
 __global__ void __launch_bounds__(256) PrefillMoeInputKernel(PrefillMoe a) {
@@ -728,7 +751,8 @@ __device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk,
 
 // HALF: the down projection stored pd as fp16 (approved prefill numerics).
 // STORE_Y (ablation.h): store y to H as [R][kHidden]; post and ldh are unused.
-template<bool HALF=false, bool STORE_Y=false>
+// H_FP16: H is stored as FP16 uint16_t (Qwen4 bulk prefill); accumulations remain FP32 with clamped RNE store.
+template<bool HALF=false, bool STORE_Y=false, bool H_FP16=false>
 __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
     const float* weights, const float* post, float* H,int ldh=kWide) {
   constexpr int kCombBlocks = kHidden / 128;
@@ -753,6 +777,15 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
     for (int i=0; i<4; ++i) H[(size_t)r*kHidden+c+i]=y[i];
     return;
   }
+  if constexpr (H_FP16) {
+    uint16_t* base = reinterpret_cast<uint16_t*>(H) + (size_t)r * ldh + c;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      const float gate = post[r * kStreams + s];
+      Fp16ResidualAdd4(base + s * kHidden, y, gate);
+    }
+    return;
+  }
 #pragma unroll
   for (int s=0; s<kStreams; ++s) {
     const float gate=post[r*kStreams+s];
@@ -767,7 +800,8 @@ void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* exp
 void LaunchPrefillMoeInputModular(bool packed, int R, PrefillMoe a);
 void LaunchPrefillMoeMidModular(int R, PrefillMoe a);
 void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMoe a,
-                                    const float* weights, const float* post, float* H, int ldh);
+                                    const float* weights, const float* post, float* H, int ldh,
+                                    bool h_fp16 = false);
 #endif
 #ifdef MODULAR_PREFILL_MOE_GEMM_F32_TU
 void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts, int R) {
@@ -786,12 +820,21 @@ void LaunchPrefillMoeMidModular(int R, PrefillMoe a) {
   PrefillMoeMidKernel<<<(R * kSlots * (kMoeInter / 128) + 7) / 8, 256>>>(a);
 }
 void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMoe a,
-                                    const float* weights, const float* post, float* H, int ldh) {
+                                    const float* weights, const float* post, float* H, int ldh,
+                                    bool h_fp16) {
   const int blocks = (R * (kHidden / 128) + 7) / 8;
   if (store_y) {
     if (half_pd) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(a, weights, post, H, ldh);
     else PrefillMoeCombineKernel<false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
-  } else {
+  }
+#ifdef QWEN4_MODEL_TARGET
+  else if (h_fp16) {
+    if (half_pd) PrefillMoeCombineKernel<true, false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
+    else PrefillMoeCombineKernel<false, false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
+  }
+#endif
+  else {
+    (void)h_fp16;
     if (half_pd) PrefillMoeCombineKernel<true><<<blocks, 256>>>(a, weights, post, H, ldh);
     else PrefillMoeCombineKernel<false><<<blocks, 256>>>(a, weights, post, H, ldh);
   }

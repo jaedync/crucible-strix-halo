@@ -1,7 +1,74 @@
 # Crucible
 
-An inference engine for EXL3 and FP8 models on AMD Strix Halo (Ryzen AI Max+ 395, 128 GB).
-It serves GLM-5.3-Flash, Qwen4-35B-A3B, and Qwen3.8-Flash-Next with speculative decoding and a memory and SSD conversation cache.
+A zero-Python EXL3 and FP8 inference engine for AMD Strix Halo (`gfx1151`) with a unified server and per-family ROCm/HIP plugins.
+It serves OpenAI and Anthropic APIs with speculative decoding and a memory and SSD cache.
+
+| Model family | Formats and memory | Guide and measured speed |
+|---|---|---|
+| **Qwen4-35B-A3B** | EXL3 (4.08, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · 3,890 tok/s prefill (43K, v0.44.3), 129.6 / 376.1 tok/s 1 / 12-stream |
+| **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · 470 to 500 tok/s prefill, 41.7 tok/s 4-stream MTP3 (v0.44.2) |
+| **Qwen3.8-Flash-Next** | EXL3 (3.05, 4.05, 4.18 bpw) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · 1,978 tok/s prefill, 74.0 / 115.2 tok/s 1 / 4-stream (v0.40.0) |
+| **Source-build** | Qwen4-27B, Inkling-2-Mini, HY4-Flash | [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
+
+## Install and serve
+
+**One command.** Install the server and Flash-Next, Qwen4, and GLM-5.3-Flash plugins (SHA-256 verified):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
+```
+
+**Serve any model.** The server detects the family, sets its model ID, and fits UMA slots (`--vision`, `--lora`):
+
+```sh
+build/crucible serve <checkpoint-or-hf-repo> --port 8790
+```
+
+**Build from source.** Compilation takes about 16 minutes with ROCm 7.2.4; `./crucible setup` runs Flash-Next setup:
+
+<!-- results:start clone -->
+```sh
+git clone --branch v0.44.3 https://github.com/jaedync/crucible-strix-halo.git
+cd crucible-strix-halo
+./crucible setup
+```
+<!-- results:end clone -->
+
+Send a test request:
+
+```sh
+curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}]}'
+```
+
+[Setup guide](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
+
+## What you need
+
+- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 96 GB memory (Qwen4-35B-A3B, Flash-Next `3.05`) or 128 GB (GLM-5.3-Flash, Flash-Next `4.05`/`4.18`).
+- **OS:** Linux x86_64. Serving needs zero Python.
+- **ROCm:** built with ROCm 7.2.4; runs on ROCm 10.1 (recommended) and 7.2.4.
+- **GPU memory:** two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)).
+- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
+
+## Benchmarks
+
+### Qwen4-35B-A3B
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of the 3 workloads (prose, code, copy), 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+<sub>As of v0.42.6 (Dec 4, 2026): Radeon 8060S, performance, greedy, `--spec 7 --lookup 7`.</sub>
+
+`4.08 bpw` + `1207`: 3,890 tok/s prefill (43K, v0.44.3), 129.6 tok/s 1-stream (`v0.43.2`), 376.1 tok/s 12-stream (`v0.44.1`) ([Qwen4 guide](docs/QWEN4.md)).
+
+### GLM-5.3-Flash
+
+`sc_2.60bpw` (`4x256K`, `--vision`, `--prefill 2048`): 470 to 500 tok/s prefill (2K to 16K), 41.7 tok/s 4-stream MTP3 (`v0.44.2`); 28.3 tok/s code (`v0.44.0`) ([GLM-5.3-Flash guide](docs/GLM5.md)).
+
+### Qwen3.8-Flash-Next
 
 <!-- results:start charts -->
 <p>
@@ -9,99 +76,15 @@ It serves GLM-5.3-Flash, Qwen4-35B-A3B, and Qwen3.8-Flash-Next with speculative 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/decode-by-context-dark.svg"><img src="docs/img/decode-by-context-light.svg" width="412" alt="Line chart: Decode by context length, in tokens per second: 4.05 bpw from 65.4 at 32K to 63.6 at 250K; 3.05 bpw from 77.4 at 32K to 71.0 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
 </p>
 
-<sub>1 session, default configuration, balanced power profile, v0.40.0 (Nov 27 to 28, 2026). No new run for v0.44.2.</sub>
+<sub>As of v0.40.0 (Nov 27 to 28, 2026): 1 session, default, balanced.</sub>
 <!-- results:end charts -->
-
-## Qwen4-35B-A3B
-
-EXL3 (`4.08`, `5.05 bpw`) and FP8 to 1M context with tools, reasoning effort, and vision.
-
-<p>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of the 3 workloads (prose, code, copy), 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
-</p>
-
-<sub>Radeon 8060S, ROCm 7.2.4, performance profile, greedy (T=0), `--spec 7 --lookup 7`, v0.42.6 (Dec 4, 2026).</sub>
-
-At 1M, `5.05 bpw` EXL3 (K8 MTP + lookup): 1,908 tok/s whole-prompt avg prefill, median of the 3 workloads (prose, code,
-copy), 1 run each; 140.5 tok/s copy decode. [Qwen4 guide](docs/QWEN4.md).
-
-## Install
-
-<!-- The two ways below are whole blocks. To change their order, move one block above the other; no other edit. -->
-**One command.** It downloads the release engine (about 25 MB) and checks its sha256.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
-```
-
-**Build from source.** It takes about 16 minutes with the ROCm 7.2.4 compiler
-([steps](docs/QUICKSTART.md#step-4-build-the-engine)).
-
-<!-- results:start clone -->
-```sh
-git clone --branch v0.44.2 https://github.com/jaedync/crucible-strix-halo.git
-cd crucible-strix-halo
-./crucible setup
-```
-<!-- results:end clone -->
-
-Setup checks the machine, downloads the model (about 107 GB), starts the server and sends a test request. Then send
-your own:
-
-```sh
-curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}]}'
-```
-
-Read more: [setup guide](docs/QUICKSTART.md) · [service](docs/QUICKSTART.md#run-as-a-service) ·
-[Docker](docs/DOCKER.md) · [clients](docs/OPENAI_CLIENTS.md) · [updates](docs/UPDATES.md)
-
-## What you need
-
-- **Machine:** Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB memory (96 GB for 3.05 or Qwen4).
-- **System:** Linux x86_64, zero Python to serve.
-- **ROCm:** built with ROCm 7.2.4; runs on ROCm 10.1 (recommended) and 7.2.4.
-- **GPU memory:** two kernel parameters expose system memory to the GPU. Setup asks `yes` first.
-- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
-
-[Setup steps 1 and 2](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)
-
-## Configurations
-
-Setup installs the pack [`4.05bpw_h6_ng6`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.05bpw_h6_ng6).
-`--pack 3.05` installs [`3.05bpw_h5_ng5`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5),
-faster, lower [quality](docs/QUALITY.md). `--pack 4.18` installs
-[`4.18bpw_h6_ng8`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.18bpw_h6_ng8), 4.05 quality, slower, 128 GB only.
-`./crucible setup --layout NAME` sets the sessions:
-
-- `default`: 4 sessions of 262,144 tokens.
-- `long`: 1 session of 524,288 tokens and 2 of 262,144.
-- `two-long`: 2 sessions of 524,288 tokens.
-
-Each needs about 28 GB of GPU memory for the sessions. Up to 262,144 tokens, all three give the same
-tokens. A longer request uses YaRN. Measured in `long`:
-
-<!-- results:start long -->
-| `long`, 4.05 pack | 250,000 tokens | 490,000 tokens (YaRN) |
-|---|---:|---:|
-| Cold prompt: first token | 142.6 s | 326.9 s |
-| Cold prompt: prefill | 1,752.9 tok/s | 1,495.5 tok/s |
-| Decode, code | 61.9 tok/s | 65.6 tok/s |
-
-<sub>v0.40.0, measured Nov 28, 2026: 1 run, balanced power profile. No new run for v0.44.2.</sub>
-<!-- results:end long -->
-
-Read more: [long context](docs/LONG_CONTEXT.md)
-
-## Speed by release
 
 <!-- results:start releases -->
 <p>
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-by-release-dark.svg"><img src="docs/img/prefill-by-release-light.svg" width="412" alt="Line chart: Cold prefill of a 32K prompt, by release, in tokens per second: 4.05 bpw from 1,741 at v0.30.0 to 1,972 at v0.40.0; 3.05 bpw from 1,843 at v0.30.0 to 1,982 at v0.40.0. Oct 31 to Nov 28, 2026."></picture>
 </p>
 
-<sub>Each release ran with the settings of its own time, balanced power profile. No new run for v0.44.2.</sub>
+<sub>Through v0.40.0 (Oct 31 to Nov 28, 2026): each release at its own settings, balanced.</sub>
 <!-- results:end releases -->
 
 <!-- results:start table -->
@@ -114,37 +97,32 @@ Read more: [long context](docs/LONG_CONTEXT.md)
 | Decode at 32K, 1 session, prose | 59.6 tok/s | 63.6 tok/s |
 | Decode, 4 sessions, total | 115.2 tok/s | 127.3 tok/s |
 
-<sub>v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced. No new run for v0.44.2.</sub>
+<sub>As of v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced.</sub>
 <!-- results:end table -->
 
-The 4-session row uses warm prompts and the all-4 window. 4 sessions, one new 32K prompt: last first token after 17.4 s (was 79.5 s).
-
-[Method](docs/RESULTS.md) · [History](docs/HISTORY.md) ·
-[Rivals](docs/RIVALS.md) · [Development](docs/how-it-got-fast.md)
+Packs in [`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `4.05bpw_h6_ng6`, `3.05bpw_h5_ng5`, `4.18bpw_h6_ng8`. [Quickstart](docs/QUICKSTART.md) · [Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
 
 ## Features
 
-- Custom C++20 ROCm/HIP kernels for EXL3 and FP8.
-- Exact speculative decoding: the model checks every draft token (Flash-Next bit-exact; Qwen4 greedy 32/32, [limits](docs/QWEN4.md#batch-exactness)).
-- Tiered memory and SSD conversation cache for fast multi-turn resume after restarts.
-- OpenAI-compatible API with streaming, tool calls, reasoning effort, and vision, up to 8 sessions.
-- `./crucible` handles setup, checks, service, rollback updates, and removal.
+- Per-family C++20 ROCm/HIP plugins (`libcrucible_*.so`) for EXL3 and FP8, loaded in-process by `build/crucible`.
+- Exact speculative decoding (MTP and DFlash2): the target model verifies every draft token ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
+- Tiered memory and SSD conversation cache for fast multi-turn resume across restarts.
+- OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs with streaming, tools, reasoning effort, `--vision`, `--lora`, and up to 16 sessions.
+- `./crucible` CLI for setup, host checks, systemd service, rollback updates, and removal.
 - [Kiln](https://github.com/jaedync/crucible-kiln), a dashboard and OpenAI-compatible gateway.
 
 ## Read more
 
-- [GLM-5.3-Flash](docs/GLM5.md), [Qwen4-35B-A3B](docs/QWEN4.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md) and [all documents](docs/README.md).
-- [Changelog](CHANGELOG.md): the changes and the known limits of each release.
-- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` with no key
-  and no TLS. A key is required for a public address, except in the Docker image.
-- [Updates](docs/UPDATES.md): once in 24 hours the server asks GitHub if a newer release exists.
-  `--no-update-check` turns this off.
+- [Qwen4-35B-A3B](docs/QWEN4.md), [GLM-5.3-Flash](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
+- [Changelog](CHANGELOG.md): changes and known limits for each release.
+- [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
+- [Updates](docs/UPDATES.md): the server checks GitHub for newer releases every 24 hours (`--no-update-check` disables this).
 
 This is research software for one GPU architecture. It is not a production service.
 
 ## Licenses
 
-The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)). **The model weights use other terms:** the Qwen
-Community License 1.0, with more conditions for commercial use. Read the
-[model license note](docs/THIRD_PARTY.md#model-weights) before you download a pack. This repository does not include
-the weights.
+The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+**Model weights carry each upstream family's license** (Apache-2.0 for Qwen4 and Inkling 2 Mini, MIT for GLM-5.3-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next).
+Read [model weight licenses](docs/THIRD_PARTY.md#model-weights) before you download weights.
+This repository does not include weights.

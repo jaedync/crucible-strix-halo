@@ -18,7 +18,7 @@ Use Chat Completions with text input, streamed usage, and validated function cal
 ## Run a local server
 
 Build the unified Rust `crucible` binary and per-family engine plugins (zero Python required at runtime; see the [build guide](BUILD.md)).
-Use a complete checkpoint from the [install guide](../README.md#install).
+Use a complete checkpoint from the [install guide](../README.md#install-and-serve).
 
 ```bash
 crucible serve "$CKPT" --ctx 32768

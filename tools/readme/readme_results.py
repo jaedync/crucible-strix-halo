@@ -8,11 +8,11 @@ The README is a view of the data file. This tool writes the text between each pa
 and tools/readme/readme_charts.py writes the SVG files. Do not edit a block or a chart by hand: `--check` fails when a
 committed block or chart differs from the data (a stale number, a hand edit, a new VERSION with an old caption).
 
-The files live in the repository: README.md, docs/results.tsv,
+The files live in the repository: README.md, docs/LONG_CONTEXT.md, docs/results.tsv,
 docs/HISTORY.md, and docs/img/. This script regenerates them from docs/results.tsv and VERSION,
 and `--check` verifies that no committed block, chart, history entry, or README budget is stale.
 
-Use:  python3 tools/readme/readme_results.py --version 0.37.0          write the blocks, the charts and docs/HISTORY.md
+Use:  python3 tools/readme/readme_results.py --version 0.37.0          write the blocks, charts, docs/LONG_CONTEXT.md and docs/HISTORY.md
       python3 tools/readme/readme_results.py --check                   write nothing; exit 1 when one of them is stale
 With no --version and no --version-file, the version is the tag of the README clone block.
 
@@ -187,8 +187,8 @@ def one(rows, what):
 
 
 def fresh(release, version):
-    """Plain words when the engine is newer than the measurement."""
-    return "" if vkey(release) >= vkey(version) else f" No new run for v{version.lstrip('v')}."
+    """Positive provenance policy: captions state the measured release directly without negative-status churn."""
+    return ""
 
 
 def runs_words(rows):
@@ -260,10 +260,7 @@ def blocks(rows, version):
     release = one(both, "release")
     out["charts"] = "\n".join([
         "<p>", picture(a), picture(b), "</p>", "",
-        # "1 session" (the words of the table rows), not "One request at a time": with "No new run for vX." and a span of
-        # two months the caption must stay inside 20 words (readme_budget.py; the v0.40.1 test fill of Nov 28, 2026).
-        f"<sub>1 session, {one(both, 'config')} configuration, {one(both, 'profile')} power profile, "
-        f"{release} ({date_words(both)}).{fresh(release, version)}</sub>"])
+        f"<sub>As of {release} ({date_words(both)}): 1 session, {one(both, 'config')}, {one(both, 'profile')}.</sub>"])
 
     release, sel = newest_whole(pick(rows, config="default"), README_TABLE)
     lines = [f"| {release} | 4.05 pack | 3.05 pack |", "|---|---:|---:|"]
@@ -273,12 +270,7 @@ def blocks(rows, version):
         noted += [r for r in picked if r["note"]]
         cells = [cell(r) + (" ¹" if r["note"] else "") for r in picked]
         lines.append(f"| {METRICS[metric][1]} | {cells[0]} | {cells[1]} |")
-    tail = fresh(release, version)
-    if tail:
-        lines += ["", f"<sub>{release} ({date_words(sel)}): {method_words(sel)}, {one(sel, 'profile')}.{tail}</sub>"]
-    else:
-        lines += ["", f"<sub>{release}, measured {date_words(sel)}: {method_words(sel)}, {one(sel, 'profile')} power profile, "
-                      f"{one(sel, 'config')} configuration.</sub>"]
+    lines += ["", f"<sub>As of {release} ({date_words(sel)}): {method_words(sel)}, {one(sel, 'profile')}.</sub>"]
     if noted:
         lines += ["", "<sub>¹ " + "; ".join(f"{r['pack']} pack, {METRICS[r['metric']][1]}: {r['note']}" for r in noted)
                   + ".</sub>"]
@@ -287,8 +279,7 @@ def blocks(rows, version):
     c = specs["prefill-by-release"]
     out["releases"] = "\n".join([
         "<p>", picture(c), "</p>", "",
-        f"<sub>Each release ran with the settings of its own time, {one(c['rows'], 'profile')} power profile."
-        f"{fresh(c['release'], version)}</sub>"])
+        f"<sub>Through {c['release']} ({date_words(c['rows'])}): each release at its own settings, {one(c['rows'], 'profile')}.</sub>"])
 
     release, sel = newest(pick(rows, config="long"))
     sel = [r for r in sel if r["metric"] in LONG_TABLE]
@@ -299,8 +290,7 @@ def blocks(rows, version):
     for metric in LONG_TABLE:
         cells = [cell(pick(sel, metric=metric, context_k=str(k))[0]) for k in lengths]
         lines.append(f"| {METRICS[metric][1]} | " + " | ".join(cells) + " |")
-    lines += ["", f"<sub>{release}, measured {date_words(sel)}: {runs_words(sel)}, {one(sel, 'profile')} power profile."
-                  f"{fresh(release, version)}</sub>"]
+    lines += ["", f"<sub>As of {release} ({date_words(sel)}): {runs_words(sel)}, {one(sel, 'profile')} power profile.</sub>"]
     out["long"] = "\n".join(lines)
 
     out["clone"] = "\n".join(["```sh", f"git clone --branch v{version} https://github.com/jaedync/crucible-strix-halo.git",
@@ -333,6 +323,20 @@ def claim_problems(text, name):
             for line in SENTENCE.split(flat) if MERGE.search(line) and BIT_EQUAL.search(line)]
 
 
+def render_targets(readme, long_doc, rows, version):
+    """Map of {path: rendered_text} for README.md and (when `long` moved out of README) docs/LONG_CONTEXT.md."""
+    made = blocks(rows, version)
+    readme_text = readme.read_text()
+    if "<!-- results:start long -->" in readme_text:
+        return {readme: render(readme_text, made, target=readme.name)}
+    out = {readme: render(readme_text, {k: v for k, v in made.items() if k != "long"}, target=readme.name)}
+    if long_doc is None or not long_doc.exists():
+        raise DataError("the README has no 'long' marker and docs/LONG_CONTEXT.md is missing")
+    long_target = f"{long_doc.parent.name}/{long_doc.name}" if long_doc.parent.name == "docs" else long_doc.name
+    out[long_doc] = render(long_doc.read_text(), {"long": made["long"]}, target=long_target)
+    return out
+
+
 def view_problems(root, version):
     """Every reason why the README view of the tree ROOT is not the one that docs/results.tsv and VERSION give.
     The export calls this on the public tree. An empty list is a pass."""
@@ -343,7 +347,8 @@ def view_problems(root, version):
     try:
         rows = load(root / "docs/results.tsv")
         text = readme.read_text()
-        want = {readme: render(text, blocks(rows, version)), root / "docs/HISTORY.md": history(rows)}
+        want = render_targets(readme, root / "docs/LONG_CONTEXT.md", rows, version)
+        want[root / "docs/HISTORY.md"] = history(rows)
         for name, svg in readme_charts.files(rows, version).items():
             want[root / "docs/img" / name] = svg
     except (DataError, OSError) as e:
@@ -517,20 +522,20 @@ def blocks_report(root, version):
 MARK = re.compile(r"(<!-- results:start (\S+) -->\n)(.*?)(<!-- results:end \2 -->)", re.S)
 
 
-def render(text, made):
-    """The README text with every block made again. A marker with no block, or a block with no marker, is an error."""
+def render(text, made, target="README.md"):
+    """Render TARGET text with every block made again. A marker with no block, or a block with no marker, is an error."""
     used = set()
 
     def swap(m):
         name = m.group(2)
         if name not in made:
-            raise DataError(f"the README has a block that this tool does not make: {name}")
+            raise DataError(f"{target} has a block that this tool does not make: {name}")
         used.add(name)
         return m.group(1) + made[name] + "\n" + m.group(4)
 
     new = MARK.sub(swap, text)
     if used != set(made):
-        raise DataError(f"the README has no markers for: {sorted(set(made) - used)}")
+        raise DataError(f"{target} has no markers for: {sorted(set(made) - used)}")
     return new
 
 
@@ -579,6 +584,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--data", default=str(ROOT / "docs/results.tsv"))
     ap.add_argument("--readme", default=str(ROOT / "README.md"))
+    ap.add_argument("--long-doc", default=None, help="path to docs/LONG_CONTEXT.md (default: next to --readme)")
     ap.add_argument("--history", default=str(ROOT / "docs/HISTORY.md"))
     ap.add_argument("--img", default=str(ROOT / "docs/img"))
     ap.add_argument("--version-file", help="a VERSION file (the public tree has one)")
@@ -593,9 +599,11 @@ def main(argv=None):
     try:
         rows = load(args.data)
         readme = Path(args.readme)
+        long_doc = Path(args.long_doc) if args.long_doc else readme.parent / "docs/LONG_CONTEXT.md"
         version = args.version or (Path(args.version_file).read_text() if args.version_file else clone_version(readme.read_text()))
         version = version.strip().removeprefix("v")
-        want = {readme: render(readme.read_text(), blocks(rows, version)), Path(args.history): history(rows)}
+        want = render_targets(readme, long_doc, rows, version)
+        want[Path(args.history)] = history(rows)
         for name, text in readme_charts.files(rows, version).items():
             want[Path(args.img) / name] = text
     except DataError as e:

@@ -249,7 +249,18 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+#ifdef QWEN4_MODEL_TARGET
+      else if (L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float gs = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, gs);
+        }
+      }
+#endif
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float gs = L.aux[row * kStreams + s];

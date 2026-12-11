@@ -354,6 +354,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
   const LinJob& L = lin[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
+#endif
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   if constexpr (K6) PrefillWideBody<6,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
@@ -375,7 +380,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * NB + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
     __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 16 / kWaves; ++h) {
       const int lr = wave * (16 / kWaves) + h, row = row0 + lr;
       if (row >= j.M) break;
@@ -389,7 +398,18 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+#ifdef QWEN4_MODEL_TARGET
+      else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      }
+#endif
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float g = L.aux[row * kStreams + s];
@@ -421,6 +441,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
   const LinJob& L = lin[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
+#endif
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
@@ -439,7 +464,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * NB + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
     __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 16 / kWaves; ++h) {
       const int lr = wave * (16 / kWaves) + h, row = row0 + lr;
       if (row >= j.M) break;
@@ -453,7 +482,18 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+#ifdef QWEN4_MODEL_TARGET
+      else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      }
+#endif
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float g = L.aux[row * kStreams + s];

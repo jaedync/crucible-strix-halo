@@ -1,8 +1,8 @@
 # Long context
 
 Long context is opt-in: the default configuration does not use it.
-This page has the configurations, the measured rows, the costs and the limits. The short form is in the
-[README](../README.md#configurations). The method of the other speed numbers is in [Results](RESULTS.md).
+This page has the configurations, the measured rows, the costs and the limits. Flash-Next default-layout results are in the
+[README](../README.md#qwen38-flash-next). The method of the other speed numbers is in [Results](RESULTS.md).
 
 v0.37.0 can serve up to 524,288 tokens in one session with YaRN (factor 2). It is a start option of the same engine: a
 context above 262,144 (`--ctx`) turns it on. A request that needs 262,144 positions or fewer runs with the plain rotary
@@ -16,6 +16,20 @@ positions, also in a long configuration. Setup offers three configurations by na
 
 All three need about the same memory, so a long configuration fits where the default fits. The formula agrees with the
 measured state of one session of 524,288 tokens (13.84 GB, Nov 10, 2026). `./crucible setup --layout default` goes back.
+
+## Latest measured results
+
+<!-- results:start long -->
+| `long`, 4.05 pack | 250,000 tokens | 490,000 tokens (YaRN) |
+|---|---:|---:|
+| Cold prompt: first token | 142.6 s | 326.9 s |
+| Cold prompt: prefill | 1,752.9 tok/s | 1,495.5 tok/s |
+| Decode, code | 61.9 tok/s | 65.6 tok/s |
+
+<sub>As of v0.40.0 (Nov 28, 2026): 1 run, balanced power profile.</sub>
+<!-- results:end long -->
+
+## Full v0.37.0 workload breakdown and command
 
 Measured on the release engine of v0.37.0, 4.05 pack, with the public files, in the configuration `long`: one run, power
 profile balanced, Nov 11, 2026. One server start held both prompts, and both went through HTTP. The command is below the table.

@@ -12,9 +12,10 @@
 namespace crucible {
 // nv is fp16 because the decode kernel already rounds it to fp16.
 #if defined(MODULAR_BUILD) && !defined(MODULAR_LAYERS_TU)
-void LaunchPrefillPle(PleArgs a, __half* nv, float* gates);
+void LaunchPrefillPle(PleArgs a, __half* nv, float* gates, bool h_fp16 = false);
 void LaunchPrefillPleRing(PleArgs a, const __half* nv, int rows);
 #else
+template <bool H_FP16 = false>
 __global__ void __launch_bounds__(512) PrefillPleNormKernel(PleArgs a, __half* nv, float* gates) {
   __shared__ float red[16];
   const int s = blockIdx.x, r = blockIdx.y, j = threadIdx.x;
@@ -22,13 +23,14 @@ __global__ void __launch_bounds__(512) PrefillPleNormKernel(PleArgs a, __half* n
   const float* key = a.kv + (size_t)r * kPleKvWidth + s * kHidden;
   const float* val = a.kv + (size_t)r * kPleKvWidth + kWide;
   const float* hs = a.H + (size_t)r * a.ldh + s * kHidden;
+  const uint16_t* hs16 = reinterpret_cast<const uint16_t*>(a.H) + (size_t)r * a.ldh + s * kHidden;
   float kk[C], qq[C];
   float sk = 0.f, sq = 0.f;
 #pragma unroll
   for (int c = 0; c < C; ++c) {
     const int d = j + c * 512;
     kk[c] = key[d];
-    qq[c] = hs[d];
+    qq[c] = H_FP16 ? Fp16ToFloat(hs16[d]) : hs[d];
     sk += kk[c] * kk[c];
     sq += qq[c] * qq[c];
   }
@@ -61,6 +63,7 @@ __global__ void __launch_bounds__(512) PrefillPleNormKernel(PleArgs a, __half* n
 }
 
 // One thread per (row, channel). Rows before this chunk come from the ring.
+template <bool H_FP16 = false>
 __global__ void __launch_bounds__(256) PrefillPleConvKernel(PleArgs a, const __half* nv,
                                                            const float* gates) {
   const int ch = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
@@ -77,7 +80,12 @@ __global__ void __launch_bounds__(256) PrefillPleConvKernel(PleArgs a, const __h
     cv += w[t] * x;
   }
   const float gv = gates[r * kStreams + s] * a.kv[(size_t)r * kPleKvWidth + kWide + d];
-  a.H[(size_t)r * a.ldh + s * kHidden + d] += gv + Silu(cv);
+  if constexpr (H_FP16) {
+    uint16_t* dst = reinterpret_cast<uint16_t*>(a.H) + (size_t)r * a.ldh + s * kHidden + d;
+    *dst = Fp16FromFloat(Fp16ToFloat(*dst) + (gv + Silu(cv)));
+  } else {
+    a.H[(size_t)r * a.ldh + s * kHidden + d] += gv + Silu(cv);
+  }
 }
 
 __global__ void __launch_bounds__(256) PrefillPleRingKernel(PleArgs a, const __half* nv) {
@@ -89,9 +97,23 @@ __global__ void __launch_bounds__(256) PrefillPleRingKernel(PleArgs a, const __h
 #ifndef MODULAR_BUILD
 inline
 #endif
-void LaunchPrefillPle(PleArgs a, __half* nv, float* gates) {
-  PrefillPleNormKernel<<<dim3(kStreams, a.R), 512>>>(a, nv, gates);
-  PrefillPleConvKernel<<<dim3(kWide / 256, a.R), 256>>>(a, nv, gates);
+void LaunchPrefillPle(PleArgs a, __half* nv, float* gates, bool h_fp16
+#ifndef MODULAR_BUILD
+                      = false
+#endif
+) {
+#ifdef QWEN4_MODEL_TARGET
+  if (h_fp16) {
+    PrefillPleNormKernel<true><<<dim3(kStreams, a.R), 512>>>(a, nv, gates);
+    PrefillPleConvKernel<true><<<dim3(kWide / 256, a.R), 256>>>(a, nv, gates);
+    PrefillPleRingKernel<<<dim3(kWide / 256, a.R < 16 ? a.R : 16), 256>>>(a, nv);
+    return;
+  }
+#else
+  (void)h_fp16;
+#endif
+  PrefillPleNormKernel<false><<<dim3(kStreams, a.R), 512>>>(a, nv, gates);
+  PrefillPleConvKernel<false><<<dim3(kWide / 256, a.R), 256>>>(a, nv, gates);
   PrefillPleRingKernel<<<dim3(kWide / 256, a.R < 16 ? a.R : 16), 256>>>(a, nv);
 }
 
