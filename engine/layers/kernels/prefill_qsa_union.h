@@ -502,7 +502,7 @@ __device__ __forceinline__ void StageKey(const int* list, int n, int end, int j,
   const int e = idx < n ? list[idx >> 2] : 0;
   const int p = (e & 0xffffff) * 4 + (idx & 3);
   pos = idx < n && p < end ? p : -1;
-  mask = idx < n ? (e >> 24) & 0xff : 0;
+  mask = idx < n ? (int)((unsigned)e >> 24) : 0;
 }
 
 // One half (128 dims) of the K or V row of position pos for KV group g, through a buffer resource over
@@ -527,6 +527,133 @@ __device__ __forceinline__ void StageLoad(StageU4 (&r)[Vecs], __amdgpu_buffer_rs
   for (int i = 0; i < Vecs; ++i)
     r[i] = __builtin_amdgcn_raw_buffer_load_b128(
         rs, Map == 0 || i < kHalfVecs ? va : vb, Map == 0 ? i * 16 : (i & (kHalfVecs - 1)) * 32, 0);
+}
+
+__device__ __forceinline__ float DppXor1F(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xb1, 0xf, 0xf, true));
+}
+__device__ __forceinline__ float DppXor2F(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4e, 0xf, 0xf, true));
+}
+
+// Wave-uniform SMEM load of the 8 block entries for step j of QsaUnionStage8Kernel.
+// Uses s_load_b128 (SMEM, lgkmcnt only, zero vmcnt) so in-flight K(s+1) and V(s+1) VMEM buffer
+// loads never drain during keys(s+2). Every tile's u.list span is a multiple of 8 ints (kUnionCap = 2056,
+// kUnion8Cap = 4112), so when b0 = j * 8 < nb all 8 ints [b0..b0+7] lie strictly inside u.list.
+__device__ __forceinline__ void StageKeys8Scalar(const int* __restrict__ list, int n, int end, int j, int lo,
+                                                 int& pa, int& ma, int& pb, int& mb) {
+  const int nb = __builtin_amdgcn_readfirstlane(n >> 2);
+  const int b0 = __builtin_amdgcn_readfirstlane(j << 3);
+  if (b0 >= nb) {
+    pa = -1; ma = 0; pb = -1; mb = 0;
+    return;
+  }
+  const int* base = list + b0;
+  typedef int StageI4 __attribute__((ext_vector_type(4)));
+  StageI4 e0, e1;
+  asm volatile(
+      "s_load_b128 %0, %2, 0x0\n\t"
+      "s_load_b128 %1, %2, 0x10\n\t"
+      "s_waitcnt lgkmcnt(0)"
+      : "=s"(e0), "=s"(e1)
+      : "s"(base)
+      : "memory");
+  const int ea01 = (lo & 4) ? e0[1] : e0[0], ea23 = (lo & 4) ? e0[3] : e0[2];
+  const int ea = (lo & 8) ? ea23 : ea01;
+  const int eb01 = (lo & 4) ? e1[1] : e1[0], eb23 = (lo & 4) ? e1[3] : e1[2];
+  const int eb = (lo & 8) ? eb23 : eb01;
+  const int idxa = (b0 << 2) + lo;
+  const int p_a = (ea & 0xffffff) * 4 + (lo & 3);
+  pa = (idxa < n && p_a < end) ? p_a : -1;
+  ma = (idxa < n) ? (int)((unsigned)ea >> 24) : 0;
+  const int idxb = (b0 << 2) + 16 + lo;
+  const int p_b = (eb & 0xffffff) * 4 + (lo & 3);
+  pb = (idxb < n && p_b < end) ? p_b : -1;
+  mb = (idxb < n) ? (int)((unsigned)eb >> 24) : 0;
+}
+
+template <int Map, int Vecs, int LoaderDims>
+__device__ __forceinline__ void StageStoreV(_Float16 (*vt)[kUnionPad], const StageU4 (&vr)[Vecs],
+                                            int slice, int lane) {
+  if constexpr (Map == 1) {
+    constexpr int kHalfVecs = Vecs >> 1;
+    auto vt32 = reinterpret_cast<uint32_t(*)[kUnionPad / 2]>(vt);
+    const int lo = lane & 15, hi = lane >> 4, odd = lo & 1;
+    auto emit_packed = [&](const StageU4& v, int d0, int col32) {
+      const int row0 = d0 + (odd << 2);
+      const uint32_t mine0 = odd ? v[2] : v[0], send0 = odd ? v[0] : v[2];
+      // quad_perm:[1,0,3,2] (0xb1) exchanges lane <-> lane^1 in 1 VALU cycle (zero LDS/bpermute).
+      const uint32_t peer0 = (uint32_t)__builtin_amdgcn_mov_dpp((int)send0, 0xb1, 0xf, 0xf, true);
+      const uint32_t lo0 = odd ? peer0 : mine0, hi0 = odd ? mine0 : peer0;
+      vt32[row0 + 0][col32] = (lo0 & 0xffffu) | (hi0 << 16);
+      vt32[row0 + 1][col32] = (lo0 >> 16) | (hi0 & 0xffff0000u);
+      const uint32_t mine1 = odd ? v[3] : v[1], send1 = odd ? v[1] : v[3];
+      const uint32_t peer1 = (uint32_t)__builtin_amdgcn_mov_dpp((int)send1, 0xb1, 0xf, 0xf, true);
+      const uint32_t lo1 = odd ? peer1 : mine1, hi1 = odd ? mine1 : peer1;
+      vt32[row0 + 2][col32] = (lo1 & 0xffffu) | (hi1 << 16);
+      vt32[row0 + 3][col32] = (lo1 >> 16) | (hi1 & 0xffff0000u);
+    };
+#pragma unroll
+    for (int j = 0; j < kHalfVecs; ++j) {
+      const int d0 = slice * LoaderDims + j * 16 + hi * 8;
+      const StageU4 va = hi ? vr[j + kHalfVecs] : vr[j];
+      emit_packed(va, d0, QsaStageVPackedCol32(hi, lo, 0));
+      const StageU4 vb = hi ? vr[j] : vr[j + kHalfVecs];
+      emit_packed(vb, d0, QsaStageVPackedCol32(hi, lo, 1));
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < Vecs; ++i)
+#pragma unroll
+      for (int k = 0; k < 8; ++k)
+        reinterpret_cast<unsigned short(*)[kUnionPad]>(vt)[slice * LoaderDims + QsaStageChunkOf(Map, lane, i, Vecs) * 8 + k]
+                                                          [QsaStageKeyOf(Map, lane, i, Vecs)] =
+            (unsigned short)(vr[i][k >> 1] >> (16 * (k & 1)));
+  }
+}
+
+template <int M, int MTiles, int D2, int Waves>
+__device__ __forceinline__ void QsaStageGateEpilogue(const QsaArgs& q, unsigned char* smem, const float* sums,
+                                                     const F8 (&out)[MTiles][D2], int r0, int rows, int g,
+                                                     int wave, int lane) {
+  auto gated = reinterpret_cast<_Float16(*)[256]>(smem);
+  constexpr int kWaveDims = 256 / Waves;
+#pragma unroll
+  for (int m3 = 0; m3 < MTiles; ++m3)
+#pragma unroll
+    for (int d2 = 0; d2 < D2; ++d2)
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
+        const int d = wave * kWaveDims + d2 * 16 + (lane & 15);
+        if (row < rows) {
+          const float context = out[m3][d2][z] / sums[m];
+          const float gate = Sigmoid(q.q[((size_t)(r0 + row) * kQHeads + h) * 512 + 256 + d]);
+          const float x = context * gate;
+#ifdef QWEN4_MODEL_TARGET
+          if (!q.suh_o) {
+            q.xh_o[OutProjIndex(r0 + row, h * 256 + d, q.pack_rows, q.pack_off)] = __float2half(x);
+          } else
+#endif
+          gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
+        }
+      }
+#ifdef QWEN4_MODEL_TARGET
+  if (!q.suh_o) return;
+#endif
+  StageBarrier();
+  for (int job = wave; job < 2 * M; job += Waves) {
+    const int m = job >> 1, half = job & 1, row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
+    if (row >= rows) continue;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = (float)gated[m][half * 128 + lane * 4 + i];
+    Wht128Dpp(v);  // Wht128's bits; the row test is wave-uniform, so every lane runs it
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      q.xh_o[OutProjIndex(r0 + row, h * 256 + half * 128 + lane * 4 + i, q.pack_rows, q.pack_off)] =
+          __float2half(v[i] * kHadNorm);
+  }
 }
 
 template <bool Gate = true, int Mut = 0, int Map = 1>
@@ -585,8 +712,11 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
       if (slice == 0) {
         keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
         int km = mask;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) km |= __shfl_xor(km, o);
+        km |= __builtin_amdgcn_mov_dpp(km, 0xb1, 0xf, 0xf, true);
+        km |= __builtin_amdgcn_mov_dpp(km, 0x4e, 0xf, 0xf, true);
+        km |= __shfl_xor(km, 4);
+        km |= __shfl_xor(km, 8);
+        km |= __shfl_xor(km, 16);
         if (lane == 0) stepmask[j & 3] = km;
       }
     };
@@ -604,12 +734,7 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
         *reinterpret_cast<StageU4*>(&kst[key_of(i)][slice * kStageLoaderDims + chunk_of(i) * 8]) = kr[i];
     };
     auto store_v = [&] {
-#pragma unroll
-      for (int i = 0; i < kStageLoaderVecs; ++i)
-#pragma unroll
-        for (int k = 0; k < 8; ++k)
-          reinterpret_cast<unsigned short(*)[kUnionPad]>(vt)[slice * kStageLoaderDims + chunk_of(i) * 8 + k][key_of(i)] =
-              (unsigned short)(vr[i][k >> 1] >> (16 * (k & 1)));
+      StageStoreV<Map, kStageLoaderVecs, kStageLoaderDims>(vt, vr, slice, lane);
     };
     StageBarrier();  // slist
     int a0, b0, a1, b1;
@@ -717,56 +842,307 @@ __global__ void __launch_bounds__(256) QsaUnionStageKernel(QsaPrefill a, QsaUnio
         }
     return;
   }
-  auto gated = reinterpret_cast<_Float16(*)[256]>(smem);
-#pragma unroll
-  for (int m3 = 0; m3 < kUnionMTiles; ++m3)
-#pragma unroll
-    for (int d2 = 0; d2 < 2; ++d2)
-#pragma unroll
-      for (int z = 0; z < 8; ++z) {
-        const int m = m3 * 16 + FragmentRow(z), row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
-        const int d = wave * 32 + d2 * 16 + (lane & 15);
-        if (row < rows) {
-          const float context = out[m3][d2][z] / sums[m];
-          const float gate = Sigmoid(q.q[((size_t)(r0 + row) * kQHeads + h) * 512 + 256 + d]);
-          const float x = context * gate;
+  QsaStageGateEpilogue<kUnionM, kUnionMTiles, 2, kStageWaves>(q, smem, sums, out, r0, rows, g, wave, lane);
+}
+
 #ifdef QWEN4_MODEL_TARGET
-          if (!q.suh_o) {
-            q.xh_o[OutProjIndex(r0 + row, h * 256 + d, q.pack_rows, q.pack_off)] = __float2half(x);
-          } else
-#endif
-          gated[m][d] = (_Float16)(RoundH(x) * __half2float(q.suh_o[h * 256 + d]));
-        }
-      }
-#ifdef QWEN4_MODEL_TARGET
-  if (!q.suh_o) return;
-#endif
-  StageBarrier();
-  for (int job = wave; job < 2 * kUnionM; job += 8) {
-    const int m = job >> 1, half = job & 1, row = m / kQsaGqa, h = g * kQsaGqa + m % kQsaGqa;
-    if (row >= rows) continue;
-    float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = (float)gated[m][half * 128 + lane * 4 + i];
-    Wht128Dpp(v);  // Wht128's bits; the row test is wave-uniform, so every lane runs it
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-      q.xh_o[OutProjIndex(r0 + row, h * 256 + half * 128 + lane * 4 + i, q.pack_rows, q.pack_off)] =
-          __float2half(v[i] * kHadNorm);
+// 8-row (M = 64, 4 WMMA row tiles) 8-wave QSA union prefill for Qwen4 (kQsaGqa = 8).
+// Shares one key union across 8 consecutive rows instead of 4, cutting K+V global traffic and
+// barriers while keeping 8 waves/WGP: 4 compute waves (each owns 1 M-tile x both key-tiles 0..1,
+// reusing qf[16] across two independent WMMA accumulators h0/h1 to hide 32-cycle WMMA latency)
+// and 4 loader waves (64 dims = 128B full L0/L2 cache line per wave, zero cross-CU split, SMEM
+// s_load for u.list with zero vmcnt stalls, ~51.3 KiB static LDS, zero extra VRAM).
+constexpr int kUnion8Rows = 8;
+constexpr int kUnion8Cap = kUnion8Rows * kSelBlocks + 2 * kUnion8Rows;
+constexpr int kUnion8M = kUnion8Rows * kQsaGqa;
+constexpr int kUnion8MTiles = kUnion8M / 16;
+static_assert(kQsaGqa == 8 && kUnion8M == 64 && kUnion8MTiles == 4);
+static_assert(kUnion8Cap == 2 * kUnionCap);
+constexpr int kUnion8ScoreBytes = kUnion8M * kUnionKeys * 4;
+constexpr int kUnion8PhiBytes = kUnion8M * kUnionPad * 2;
+constexpr int kUnion8LoopBytes = kUnion8ScoreBytes + kUnion8PhiBytes + kUnionVtBytes;
+constexpr int kStage8LoopBytes = kUnion8LoopBytes + kStageKBytes;
+static_assert(kUnion8M * 256 * 2 <= kStage8LoopBytes);
+constexpr int kStage8Waves = kQsaStageWaves;
+constexpr int kStage8Loaders = QsaStage8LoadersForMTiles(kUnion8MTiles);
+constexpr int kStage8LoaderDims = QsaStageLoaderDims(kStage8Loaders);
+constexpr int kStage8LoaderVecs = QsaStageLoaderVecs(kStage8Loaders);
+static_assert(kStage8Loaders == 4 && kStage8LoaderDims == 64 && kStage8LoaderVecs == 8);
+static_assert(kUnion8MTiles + kStage8Loaders == kStage8Waves);
+
+// Build the 8-row union list in u.list (reusing QsaUnionListInts(R) storage with zero extra VRAM).
+// Each mask[b] byte holds the exact 8-bit row mask; blocks are bucket-sorted by the 4-bit M-tile
+// mask (15 down to 1) so inactive M-tiles skip QK, softmax, and PV cleanly.
+__global__ void __launch_bounds__(256) QsaUnionBuild8Kernel(QsaArgs a, QsaUnion u) {
+  extern __shared__ unsigned char mask[];
+  __shared__ int cnt[16][256], total[16], base[16];
+  const int tile = blockIdx.x, r0 = tile * kUnion8Rows, t = threadIdx.x;
+  const int rows = min(kUnion8Rows, a.R - r0);
+  const int blocks = (a.pos0 + r0 + rows - 1) / 4 + 1;
+  for (int b = t; b < blocks; b += 256) mask[b] = 0;
+  __syncthreads();
+  for (int i = 0; i < rows; ++i) {
+    const int r = r0 + i, p = a.pos0 + r, ns = a.nsel[r];
+    const unsigned char bit = (unsigned char)(1u << i);
+    if (ns < 0) {
+      for (int b = t; b <= p / 4; b += 256) mask[b] |= bit;
+    } else {
+      for (int s = t; s < ns; s += 256) mask[a.sel[(size_t)r * kSelBlocks + s]] |= bit;
+      for (int b = (p + 1) / 4 + t; b <= p / 4; b += 256) mask[b] |= bit;
+    }
+    __syncthreads();
+  }
+  const int span = (blocks + 255) / 256, b0 = t * span, b1 = min(blocks, b0 + span);
+  for (int tm = 0; tm < 16; ++tm) cnt[tm][t] = 0;
+  for (int b = b0; b < b1; ++b) ++cnt[QsaUnion8TileMaskOf(mask[b])][t];
+  __syncthreads();
+  if (t < 16) {
+    int run = 0;
+    for (int i = 0; i < 256; ++i) { const int c = cnt[t][i]; cnt[t][i] = run; run += c; }
+    total[t] = run;
+  }
+  __syncthreads();
+  if (t == 0) {
+    int run = 0;
+    for (int tm = 15; tm >= 1; --tm) { base[tm] = run; run += total[tm]; }
+    u.count[tile] = run;
+  }
+  __syncthreads();
+  int* list = u.list + (size_t)tile * kUnion8Cap;
+  for (int b = b0; b < b1; ++b) {
+    const unsigned char m = mask[b];
+    if (m) {
+      const int tm = QsaUnion8TileMaskOf(m);
+      list[base[tm] + cnt[tm][t]++] = b | (int)((unsigned)m << 24);
+    }
   }
 }
 
+template <bool Gate = true, int Mut = 0, int Map = 1>
+__global__ void __launch_bounds__(256) QsaUnionStage8Kernel(QsaPrefill a, QsaUnion u) {
+  __shared__ __attribute__((aligned(16))) unsigned char smem[kStage8LoopBytes];
+  __shared__ float maxima[kUnion8M], sums[kUnion8M], scale[kUnion8M];
+  __shared__ int keypos[4][kUnionKeys], keymask[4][kUnionKeys], stepmask[4];
+  auto score = reinterpret_cast<float(*)[kUnionKeys]>(smem);
+  auto phi = reinterpret_cast<_Float16(*)[kUnionPad]>(smem + kUnion8ScoreBytes);
+  auto vt = reinterpret_cast<_Float16(*)[kUnionPad]>(smem + kUnion8ScoreBytes + kUnion8PhiBytes);
+  auto kst = reinterpret_cast<_Float16(*)[kStageKPad]>(smem + kUnion8LoopBytes);
+  const QsaArgs q = a.input;
+  const int tile = blockIdx.y, g = blockIdx.x, r0 = tile * kUnion8Rows;
+  const int t = threadIdx.x, lane = t & 31, wave = __builtin_amdgcn_readfirstlane(t >> 5);
+  const int rows = min(kUnion8Rows, q.R - r0);
+  const int n = u.count[tile] * 4, steps = (n + kUnionKeys - 1) / kUnionKeys, end = q.pos0 + q.R;
+  const int* __restrict__ list = u.list + (size_t)tile * kUnion8Cap;
+  if (t < kUnion8M) { maxima[t] = -INFINITY; sums[t] = 0.f; }
+  F8 out[kUnion8MTiles][2] = {};
+  auto pv = [&](int s) {
+    if constexpr (Mut == 4) return;
+    const int sm = stepmask[s & 3];
+    if (!sm) return;
+    // Hoist V fragments per d2 across all 4 M-tiles (4x fewer vt LDS reads, 0 spills) while keeping
+    // exact out * scale + high accumulation order (bit-exact on dense rows, KL < 0.004 on prose_3669).
+    const int k0 = Mut == 3 ? 16 : 0, k1 = Mut == 3 ? 0 : 16;
+#pragma unroll
+    for (int d2 = 0; d2 < 2; ++d2) {
+      const H16 b0 = *reinterpret_cast<const H16*>(&vt[wave * 32 + d2 * 16 + (lane & 15)][k0]);
+      const H16 b1 = *reinterpret_cast<const H16*>(&vt[wave * 32 + d2 * 16 + (lane & 15)][k1]);
+#pragma unroll
+      for (int m4 = 0; m4 < kUnion8MTiles; ++m4) {
+        if (!(sm & QsaUnionTileMask(m4))) continue;
+        F8 high = {};
+        const H16 ah0 = *reinterpret_cast<const H16*>(&phi[m4 * 16 + (lane & 15)][k0]);
+        high = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah0, b0, high);
+        const H16 ah1 = *reinterpret_cast<const H16*>(&phi[m4 * 16 + (lane & 15)][k1]);
+        high = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah1, b1, high);
+#pragma unroll
+        for (int z = 0; z < 8; ++z)
+          out[m4][d2][z] = out[m4][d2][z] * scale[m4 * 16 + FragmentRow(z)] + high[z];
+      }
+    }
+  };
+  if (wave >= kStage8Waves - kStage8Loaders) {
+    const int slice = wave - (kStage8Waves - kStage8Loaders), lo = lane & 15, hi = lane >> 4;
+    const auto krs = StageRsrc(q.c.k, end), vrs = StageRsrc(q.c.v, end);
+    auto key_of = [&](int i) { return QsaStageKeyOf(Map, lane, i, kStage8LoaderVecs); };
+    auto chunk_of = [&](int i) { return QsaStageChunkOf(Map, lane, i, kStage8LoaderVecs); };
+    StageU4 kr[kStage8LoaderVecs], vr[kStage8LoaderVecs];
+    int ka, kb;
+    auto publish = [&](int j, int pos, int mask) {
+      if (slice == 0) {
+        keypos[j & 3][lane] = pos; keymask[j & 3][lane] = mask;
+        int km = mask;
+        km |= __builtin_amdgcn_mov_dpp(km, 0xb1, 0xf, 0xf, true);
+        km |= __builtin_amdgcn_mov_dpp(km, 0x4e, 0xf, 0xf, true);
+        km |= __shfl_xor(km, 4);
+        km |= __shfl_xor(km, 8);
+        km |= __shfl_xor(km, 16);
+        if (lane == 0) stepmask[j & 3] = km;
+      }
+    };
+    // Uniform SMEM s_load of 8 ints/step (lgkmcnt, zero vmcnt) keeps K/V buffer loads in flight.
+    auto keys = [&](int j, int& pa, int& pb) {
+      int ma, mb;
+      if constexpr (Map == 1) {
+        StageKeys8Scalar(list, n, end, j, lo, pa, ma, pb, mb);
+      } else {
+        StageKey(list, n, end, j, lane, pa, ma);
+        pb = pa; mb = ma;
+      }
+      publish(j, Map == 1 && hi ? pb : pa, Map == 1 && hi ? mb : ma);
+    };
+    auto store_k = [&] {
+#pragma unroll
+      for (int i = 0; i < kStage8LoaderVecs; ++i)
+        *reinterpret_cast<StageU4*>(&kst[key_of(i)][slice * kStage8LoaderDims + chunk_of(i) * 8]) = kr[i];
+    };
+    auto store_v = [&] {
+      StageStoreV<Map, kStage8LoaderVecs, kStage8LoaderDims>(vt, vr, slice, lane);
+    };
+    int a0, b0, a1, b1;
+    keys(0, a0, b0);
+    keys(1, a1, b1);
+    StageLoad<Map, kStage8LoaderVecs>(kr, krs, end, a0, b0, g, slice, hi);
+    store_k();
+    StageLoad<Map, kStage8LoaderVecs>(vr, vrs, end, a0, b0, g, slice, hi);
+    StageLoad<Map, kStage8LoaderVecs>(kr, krs, end, ka = a1, kb = b1, g, slice, hi);
+    StageBarrier();
+    for (int s = 0; s < steps; ++s) {
+      store_v();
+      int a2, b2;
+      keys(s + 2, a2, b2);
+      StageLoad<Map, kStage8LoaderVecs>(vr, vrs, end, ka, kb, g, slice, hi);
+      StageBarrier();
+      store_k();
+      StageLoad<Map, kStage8LoaderVecs>(kr, krs, end, ka = a2, kb = b2, g, slice, hi);
+      StageBarrier();
+      pv(s);
+      StageBarrier();
+    }
+  } else {
+    // 4 compute waves: wave = mt (0..3), owns both key tiles nt=0..1 and reuses qf[16] across two accumulators.
+    const int mt = wave;
+    const int qm = mt * 16 + (lane & 15), qrow = qm / kQsaGqa, qhead = qm % kQsaGqa;
+    const size_t qi = ((size_t)(r0 + min(qrow, rows - 1)) * kQHeads + g * kQsaGqa + qhead) * 256;
+    H16 qf[16];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) qf[c] = HalfFragment(a.q_hi + qi + c * 16);
+    unsigned rowpack = 0;
+#pragma unroll
+    for (int z = 0; z < 8; ++z) rowpack |= (unsigned)((mt * 16 + FragmentRow(z)) / kQsaGqa) << (4 * z);
+    StageBarrier();
+    for (int s = 0; s < steps; ++s) {
+      const int slot = s & 3, sm = stepmask[slot];
+      if (Mut != 4 && (sm & QsaUnionTileMask(mt))) {
+        const int k0 = lane & 15, k1 = 16 + k0;
+        const _Float16* kp0 = kst[k0];
+        const _Float16* kp1 = kst[k1];
+        H16 b0 = *reinterpret_cast<const H16*>(kp0);
+        H16 b1 = *reinterpret_cast<const H16*>(kp1);
+        F8 h0 = {}, h1 = {};
+#pragma unroll
+        for (int cc = 0; cc < 16; ++cc) {
+          const int c = Mut == 1 && cc < 2 ? 1 - cc : cc;
+          h0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], b0, h0);
+          h1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf[c], b1, h1);
+          if (cc + 1 < 16) {
+            const int cn = Mut == 1 && cc + 1 < 2 ? 1 - (cc + 1) : cc + 1;
+            b0 = *reinterpret_cast<const H16*>(kp0 + cn * 16);
+            b1 = *reinterpret_cast<const H16*>(kp1 + cn * 16);
+          }
+          __builtin_amdgcn_sched_barrier(0);
+        }
+        const int pos0 = keypos[slot][k0], km0 = keymask[slot][k0];
+        const int pos1 = keypos[slot][k1], km1 = Mut == 2 && k1 == kUnionKeys - 1 ? 0 : keymask[slot][k1];
+        unsigned rz = rowpack;
+        asm volatile("" : "+v"(rz));
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          const int m = mt * 16 + FragmentRow(z), row = rz >> (4 * z) & 15;
+          const bool v0 = (pos0 >= 0) & (row < rows) & ((km0 >> row & 1) != 0) & (pos0 <= q.pos0 + r0 + row);
+          const bool v1 = (pos1 >= 0) & (row < rows) & ((km1 >> row & 1) != 0) & (pos1 <= q.pos0 + r0 + row);
+          score[m][k0] = v0 ? h0[z] * .0625f : -INFINITY;
+          score[m][k1] = v1 ? h1[z] * .0625f : -INFINITY;
+        }
+      }
+      StageBarrier();
+      if (Mut != 4 && (sm & QsaUnionTileMask(mt))) {
+        const int part = lane & 3;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const int m = mt * 16 + half * 8 + (lane >> 2);
+          float maximum = -INFINITY;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) maximum = fmaxf(maximum, score[m][part * 8 + i]);
+          maximum = fmaxf(maximum, DppXor1F(maximum));
+          maximum = fmaxf(maximum, DppXor2F(maximum));
+          const float old_max = maxima[m], new_max = fmaxf(old_max, maximum);
+          const float base = new_max == -INFINITY ? 0.f : new_max;
+          float sum = 0.f;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const int col = part * 8 + i;
+            const float p = __expf(score[m][col] - base);
+            phi[m][col] = (_Float16)p;
+            sum += p;
+          }
+          sum += DppXor1F(sum);
+          sum += DppXor2F(sum);
+          if (part == 0) {
+            const float s = old_max == -INFINITY ? 0.f : __expf(old_max - base);
+            maxima[m] = new_max; scale[m] = s; sums[m] = sums[m] * s + sum;
+          }
+        }
+      }
+      StageBarrier();
+      pv(s);
+      StageBarrier();
+    }
+  }
+  if constexpr (!Gate) {
+#pragma unroll
+    for (int m4 = 0; m4 < kUnion8MTiles; ++m4)
+#pragma unroll
+      for (int d2 = 0; d2 < 2; ++d2)
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          const int m = m4 * 16 + FragmentRow(z), row = m / kQsaGqa, head = m % kQsaGqa;
+          const int d = wave * 32 + d2 * 16 + (lane & 15);
+          if (row < rows)
+            a.context[((size_t)(r0 + row) * kQHeads + g * kQsaGqa + head) * 256 + d] = out[m4][d2][z] / sums[m];
+        }
+    return;
+  }
+  QsaStageGateEpilogue<kUnion8M, kUnion8MTiles, 2, kStage8Waves>(q, smem, sums, out, r0, rows, g, wave, lane);
+}
+#endif  // QWEN4_MODEL_TARGET
 
 // qsa-attn: QsaUnionStageKernel in place of QsaUnionHalfQKernel (same bits). On since its gate of Oct 31
 // (token gates 4.05 and 3.05 pass, exact-extend load 6 of 6, cold prefill +2.62% at 32K and +3.86% at 130K);
 // a constexpr, so no new CRUCIBLE_* switch. false gives the old kernel.
 constexpr bool kQsaUnionStage = true;
 
+inline bool UseQsaUnion8(const QsaPrefill& a) {
+#ifdef QWEN4_MODEL_TARGET
+  return kQsaUnionStage && a.allow_union8 && !a.q_lo && a.input.R > kUnionRows;
+#else
+  (void)a;
+  return false;
+#endif
+}
+
 // Same work as LaunchQsaFlash for one part (pos0 + R <= context).
 inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = nullptr) {
   const auto q = a.input;
-  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
+#ifdef QWEN4_MODEL_TARGET
+  if (UseQsaUnion8(a)) {
+    const int tiles8 = (q.R + kUnion8Rows - 1) / kUnion8Rows;
+    QsaUnionBuild8Kernel<<<tiles8, 256, blocks, stream>>>(q, u);
+    QsaUnionStage8Kernel<false><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
+    return;
+  }
+#endif
+  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
   if (a.q_lo) QsaUnionFlashKernel<true><<<dim3(tiles, 2), 256, 0, stream>>>(a, u);
   else if constexpr (kQsaUnionStage) QsaUnionStageKernel<false><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
@@ -777,13 +1153,21 @@ inline void LaunchQsaUnionFlash(QsaPrefill a, QsaUnion u, hipStream_t stream = n
 // both in one kernel.
 inline void LaunchQsaUnionFlashGate(QsaPrefill a, QsaUnion u, hipStream_t stream = nullptr) {
   const auto q = a.input;
-  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   const int blocks = (q.pos0 + q.R - 1) / 4 + 1;
   if (a.q_lo) {
     LaunchQsaUnionFlash(a, u, stream);
     QsaPrefillGateKernel<<<dim3(kQHeads, q.R), 256, 0, stream>>>(a);
     return;
   }
+#ifdef QWEN4_MODEL_TARGET
+  if (UseQsaUnion8(a)) {
+    const int tiles8 = (q.R + kUnion8Rows - 1) / kUnion8Rows;
+    QsaUnionBuild8Kernel<<<tiles8, 256, blocks, stream>>>(q, u);
+    QsaUnionStage8Kernel<true><<<dim3(2, tiles8), 256, 0, stream>>>(a, u);
+    return;
+  }
+#endif
+  const int tiles = (q.R + kUnionRows - 1) / kUnionRows;
   QsaUnionBuildKernel<<<tiles, 256, blocks, stream>>>(q, u);
   if constexpr (kQsaUnionStage) QsaUnionStageKernel<true><<<dim3(2, tiles), 256, 0, stream>>>(a, u);
   else QsaUnionHalfQKernel<true><<<dim3(2, tiles), 256, 0, stream>>>(a, u);

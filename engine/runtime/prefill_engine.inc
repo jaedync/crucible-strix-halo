@@ -406,7 +406,13 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       if (direct) { a.pack_rows=R; a.pack_off=o; }
       a.q+=(size_t)o*kQsaQWidth; a.k+=(size_t)o*kQsaKvWidth; a.v+=(size_t)o*kQsaKvWidth; a.idx+=(size_t)o*kQsaIdxWidth;
       const auto mark=[&](const char* n) { Mark(n); };
-      const prefill::QsaPrefill qp{a,pf_context_,pf_qhi_,pf_qlo_,pf_qsa_select_};
+      const bool use_union8 =
+#ifdef QWEN4_MODEL_TARGET
+          !NumericsExact() && !pf_split_;
+#else
+          false;
+#endif
+      const prefill::QsaPrefill qp{a,pf_context_,pf_qhi_,pf_qlo_,pf_qsa_select_,use_union8};
       if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp,pf_qsa_union_,mark,nullptr,skip);
       else prefill::LaunchQsaPrefill(qp,mark,nullptr,skip);
       if (!warming_) CaptureQsa(a,li,false);
@@ -940,7 +946,13 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
       a.k += (size_t)o * kQsaKvWidth;
       a.v += (size_t)o * kQsaKvWidth;
       a.idx += (size_t)o * kQsaIdxWidth;
-      const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_};
+      const bool use_union8 =
+#ifdef QWEN4_MODEL_TARGET
+          !NumericsExact() && !pf_split_;
+#else
+          false;
+#endif
+      const prefill::QsaPrefill qp{a, pf_context_, pf_qhi_, pf_qlo_, pf_qsa_select_, use_union8};
       if (pf_qsa_union_.list) prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, 0);
       else prefill::LaunchQsaPrefill(qp, mark, nullptr, 0);
     }
