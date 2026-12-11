@@ -48,6 +48,7 @@ struct SessionConfig {
   int host_reserve_mib = 8192;
   bool cache_probation = true;
   int cache_idle_minutes = 30;
+  bool slot_checkpoints = false;
 };
 
 struct SessionInfo {

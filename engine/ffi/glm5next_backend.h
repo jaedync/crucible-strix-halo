@@ -812,7 +812,7 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--slot-resume") {
         (void)ParseStrictIntArg(need_val("--slot-resume"), 0, 1, "--slot-resume");
       } else if (a == "--slot-checkpoints") {
-        (void)ParseStrictIntArg(need_val("--slot-checkpoints"), 0, 1, "--slot-checkpoints");
+        sc.slot_checkpoints = ParseStrictIntArg(need_val("--slot-checkpoints"), 0, 1, "--slot-checkpoints") == 1;
       } else if (a == "--cache-probation") {
         sc.cache_probation = ParseStrictIntArg(need_val("--cache-probation"), 0, 1, "--cache-probation");
       } else if (a == "--cache-idle-minutes") {

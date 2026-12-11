@@ -12,7 +12,7 @@
 #include "../layers/numerics.h"
 #include "../model/glm5next/gpu_state.h"
 #include "../model/glm5next/gpu_weights.h"
-#include "../model/glm5next/prefix_snapshot.h"
+#include "../serve/glm5next_reserved_frontiers.h"
 #include "../runtime/batch_admission.h"
 #include "../serve/batch_conversation_cache.h"
 #include "glm5next_backend.h"
@@ -219,8 +219,14 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
         logit_view_(logit_view),
-        cache_(size_t(settings.cache_mib) << 20, {}, slots, uint64_t(settings.host_reserve_mib) << 20,
-               settings.cache_probation, 60.0 * settings.cache_idle_minutes) {
+        reserved_(settings.slot_checkpoints && slots == 1, size_t(settings.cache_mib) << 20,
+                  uint64_t(settings.host_reserve_mib) << 20),
+        cache_((size_t(settings.cache_mib) << 20) - reserved_.ReservedBytes(), {}, slots,
+               uint64_t(settings.host_reserve_mib) << 20, settings.cache_probation, 60.0 * settings.cache_idle_minutes) {
+    if (settings.slot_checkpoints && slots == 1) {
+      std::fprintf(stderr, "glm5next reserved_frontier_bytes=%zu regular_cache_budget=%zu\n",
+                   reserved_.ReservedBytes(), cache_.Budget());
+    }
     if (mtp_enabled_) {
       rollback_ = std::make_unique<crucible::glm5next::Glm5NextKdaRollbackBuffer>(dw_.cfg);
     }
@@ -261,10 +267,16 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     if (cache_.Budget() && request.cache_control == "auto") {
       // Always leave a suffix to produce logits and sample using this request's own options.
       const bool needs_mtp = mtp_enabled_ && request.spec > 0;
-      if (auto hit = cache_.Find(request.ids, r.cache_policy, 0, request.ids.size() - 1, info_.pass_rows, needs_mtp)) {
+      auto hit = cache_.Find(request.ids, r.cache_policy, 0, request.ids.size() - 1, info_.pass_rows, needs_mtp);
+      const auto reserved = reserved_.Find(request.ids, r.cache_policy, needs_mtp);
+      if (hit || reserved.length) {
         const double start = glm5next::SteadyNowSeconds();
         try {
-          hit->snapshot->state.Restore(r.state);
+          if (reserved.length && (!hit || reserved.length >= hit->snapshot->hist.size())) {
+            reserved_.Restore(r.state, reserved);
+          } else {
+            hit->snapshot->state.Restore(r.state);
+          }
         } catch (...) {
           requests_.erase(id);
           poisoned_ = true;
@@ -371,10 +383,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
               /*last_row_only=*/true, /*warm_mtp=*/warm_req_mtp, nullptr);
         }
         for (const auto& frontier : frontiers) {
-          if (off + n == frontier.position) SavePrefix(r, frontier);
+          if (off + n == frontier.position) SavePrefix(r, frontier, frontier.position == frontiers.back().position);
         }
       }
-      r.cache_bytes = cache_.Bytes();
+      r.cache_bytes = cache_.Bytes() + reserved_.UsedBytes();
       r.prefill_seconds = std::max(0.0, glm5next::SteadyNowSeconds() - t0);
       r.prefilled = true;
       r.images.clear();
@@ -1025,15 +1037,21 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     return {ev};
   }
 
-  void SavePrefix(Glm5NextGpuRequest& r, const CacheFrontier& frontier) {
+  void SavePrefix(Glm5NextGpuRequest& r, const CacheFrontier& frontier, bool deepest) {
     // Key only the rows actually committed by the forward pass, even if its scheduling changes.
     if (size_t(r.state.pos) != frontier.position) return;
     const double start = glm5next::SteadyNowSeconds();
     const auto ids = std::span<const int>(r.req.ids).first(frontier.position);
     const size_t payload = crucible::glm5next::PrefixSnapshot::Bytes(r.state);
+    const bool shared = frontier.retention == CacheRetention::Shared;
+    const auto reserve = [&] { return reserved_.Save(r.state, ids, r.cache_policy, mtp_enabled_ && r.req.spec > 0, payload); };
+    if (deepest && !shared && reserve()) {
+      r.capture_seconds += glm5next::SteadyNowSeconds() - start;
+      return;
+    }
     // Both the cache index and immutable snapshot keep the token key.
     const size_t charge = payload + 2 * ids.size_bytes() + sizeof(Glm5NextCacheEntry) + kConversationPolicyBytes;
-    cache_.Capture(r.req.ids, r.cache_policy, frontier, charge, AvailableHostMemory().value_or(0), [&] {
+    const bool saved = cache_.Capture(r.req.ids, r.cache_policy, frontier, charge, AvailableHostMemory().value_or(0), [&] {
       auto resume = BatchFrontierResume(frontier.position, 0);
       if (mtp_enabled_ && r.req.spec > 0) {
         resume.have_carry = true;
@@ -1042,6 +1060,9 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return std::make_shared<Glm5NextCacheEntry>(Glm5NextCacheEntry{
           {ids.begin(), ids.end()}, std::move(resume), {r.state, payload}});
     });
+    // A deepest frontier can also be the common tool prefix. Prefer the regular shared retention policy
+    // for that point; use a rolling buffer if host admission declines it.
+    if (!saved && deepest && shared) reserve();
     r.capture_seconds += glm5next::SteadyNowSeconds() - start;
   }
 
@@ -1126,6 +1147,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   SessionInfo info_;
   bool mtp_enabled_ = false;
   Glm5NextGpuLogitView* logit_view_ = nullptr;
+  crucible::glm5next::ReservedFrontiers reserved_;
   BatchConversationCache<Glm5NextCacheEntry> cache_;
   uint64_t next_generation_ = 1;
   bool poisoned_ = false;
