@@ -91,7 +91,7 @@ void Check(int pos0, int R, bool null_suh = false) {
     std::exit(1);
   }
 #ifdef QWEN4_MODEL_TARGET
-  // Check 8-row 16-wave union flash parity against the 4-row reference (dense, sparse, non-multiple-of-8 tails).
+  // Check 8-row 8-wave union flash parity against the 4-row reference (dense, sparse, non-multiple-of-8 tails).
   QsaPrefill f8 = f;
   f8.allow_union8 = true;
   HIP_OK(hipMemset(context.p, 0x7f, context.n * sizeof(float)));

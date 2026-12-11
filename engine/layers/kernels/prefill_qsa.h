@@ -17,7 +17,7 @@ struct QsaPrefill {
   __half *q_hi, *q_lo;
   // QsaSelectScratchFloats(R) floats; required when (pos0 + R) / 4 > kQsaCandidates.
   float* select_scratch = nullptr;
-  // Qwen4 !NumericsExact() opt-in: 8-row 16-wave union flash (same selection mask, lower KV bandwidth).
+  // Qwen4 !NumericsExact() opt-in: 8-row 8-wave union flash (same selection mask, lower KV bandwidth).
   bool allow_union8 = false;
 };
 

@@ -113,7 +113,7 @@ void TestQsaUnionStage8RowAndBankFreeV() {
     }
   }
 
-  // Verify 16-wave 8-row loader coverage AND 0% LDS bank conflicts for packed ds_store_b32
+  // Verify 8-wave 8-row loader coverage AND 0% LDS bank conflicts for packed ds_store_b32
   // across ALL valid loader counts (2 = Flash-Next 4-row, 4 = Qwen4 4-row, 8 = Qwen4 8-row).
   for (const int loaders : {2, 4, 8}) {
     const int dims_per_loader = QsaStageLoaderDims(loaders);
