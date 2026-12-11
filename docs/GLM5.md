@@ -32,9 +32,26 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 - Pass `--mtp-window 0` to disable MTP speculative decoding at startup and run pure autoregressive decode (or pass `"spec": 0` per request).
 - GLM-5.3-Flash renders reasoning and `<tool_call>` tags through `crucible-chat` automatically; the server separates thinking content from assistant text even when `enable_thinking` is false.
 
-## Measured v0.44.0 performance and gates
+## Measured performance and gates
 
-Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, greedy `T=0`) with `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `71.81 s` load, `10.57 GiB` RAM free):
+Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, greedy `T=0`) with `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`).
+
+### v0.44.2 (prefill and 4-stream concurrent MTP3)
+
+Release `v0.44.2` adds Phases 7 and 8 prefill and concurrent MTP3 optimizations (`9.96 GiB` RAM available at `--prefill 2048`):
+
+| Cold prefill length | v0.44.2 (`--prefill 2048`) | v0.44.2 (`--prefill 4096`, opt-in) | v0.44.0 baseline |
+|---|---:|---:|---:|
+| 2,048 tokens | 500.4 tok/s | 504.0 tok/s | 436.6 tok/s |
+| 8,192 tokens | 479.9 tok/s | 515.1 tok/s | 370.8 tok/s |
+| 16,384 tokens | 470.2 tok/s | 507.9 tok/s | 342.6 tok/s |
+
+- **4-stream concurrent MTP3 (`CONC_M3_4`):** `41.68 tok/s` at `--prefill 2048` and `42.32 tok/s` at `--prefill 4096` (`+31.3%` / `+33.3%` over `v0.44.0` `31.75 tok/s`, `0` token mismatches).
+- **Register and isolation gates (`gfx1151`, `v0.44.2`):** `124/124` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`, with `0` edits to `engine/engine.hip` and sole exported symbol `crucible_plugin_v1`.
+
+### v0.44.0 (single-stream decode, baseline prefill, and vision)
+
+As of `v0.44.0` (`71.81 s` load, `10.57 GiB` RAM free):
 
 | Workload | AR | MTP1 | MTP3 | Exact vs AR |
 |---|---:|---:|---:|---|
@@ -42,13 +59,6 @@ Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, gre
 | Prose decode (80 tok, 1 stream) | 15.30 tok/s | 22.75 tok/s (90.2% acc) | 22.82 tok/s (58.1% acc) | Bit-exact |
 | Concurrent decode (4 streams, aggregate) | 42.01 tok/s | 43.95 tok/s (92.6% acc) | 31.75 tok/s (67.3% acc) | Bit-exact (0 mismatches) |
 
-| Cold prefill length | Speed |
-|---|---:|
-| 512 tokens | 344.6 tok/s |
-| 2,048 tokens | 436.6 tok/s |
-| 8,192 tokens | 370.8 tok/s |
-| 16,384 tokens | 342.6 tok/s |
-
-- **Multimodal vision:** `224x224` red square input passes (`1.523 s`) and generates `"The image is red."`.
-- **Register and isolation gates (`gfx1151`):** `112/112` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0`; `libcrucible_glm5next.so` exports only `crucible_plugin_v1` with zero edits to `engine/engine.hip`.
-- **Parity tests:** `tests/glm5next/test_glm5next_gpu_parity` (`50/50`) and `tests/glm5next/test_glm5next_e2e_synthetic` pass live on `gfx1151`.
+- **512-token cold prefill (`v0.44.0`):** `344.6 tok/s`.
+- **Multimodal vision (`v0.44.0`):** `224x224` red square input passes (`1.523 s`) and generates `"The image is red."`.
+- **Parity tests (`gfx1151`):** `tests/glm5next/test_glm5next_gpu_parity` (`50/50`) and `tests/glm5next/test_glm5next_e2e_synthetic` pass live on `gfx1151`.

@@ -71,8 +71,50 @@ This source release does not include model weights or a bundled Python environme
 
 ## Model weights
 
-All supported packs use **Qwen Community License 1.0**.
-The license covers model artifacts separately from Crucible's engine code.
+Model weight licenses are separate from Crucible's Apache-2.0 engine license.
+Each supported model family carries its own upstream license.
+Download the complete model repository, including its `LICENSE` file, and read the full terms before commercial use or redistribution.
+Do not redistribute checkpoint shards under the engine's license.
+
+| Model family | Upstream / EXL3 checkpoints | License |
+|---|---|---|
+| Qwen4-35B-A3B | `Qwen/Qwen4-35B-A3B-FP8`, `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`, `turboderp/Qwen4-35B-A3B-exl3` | **Apache-2.0** |
+| GLM-5.3-Flash | `turboderp/GLM-5.3-Flash-exl3` (`sc_2.60bpw`, upstream `zai-org/GLM-5.3-Flash`) | **MIT License** |
+| Qwen3.8-Flash-Next | `turboderp/Qwen3.8-Flash-Next-exl3` (`3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) | **Qwen Community License 1.0** |
+| Inkling 2 Mini | `thinkingmachines/Inkling-2-Mini` | **Apache-2.0** |
+
+### Qwen4-35B-A3B
+
+Official `Qwen/Qwen4-35B-A3B-FP8` and the verified Qwen4-35B-A3B EXL3 packs carry **Apache-2.0** (inherited from `Qwen/Qwen4-35B-A3B`).
+
+| Checkpoint | Checked immutable revision |
+|---|---|
+| `Qwen/Qwen4-35B-A3B-FP8` | `96ea0a8503cae69ab63ba4710bce595e50d2998e` |
+| `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw` | `713a5ea2d242bcf4aa33e612f6c4de72129c4ab2` |
+| `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` | `dcb026fade48763e2fa70eb56e6fb477589dee81` |
+
+Sources checked on 2026-12-10:
+
+- [Qwen/Qwen4-35B-A3B-FP8 license](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/LICENSE).
+- [ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw license](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw/blob/713a5ea2d242bcf4aa33e612f6c4de72129c4ab2/LICENSE).
+- [heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq license](https://huggingface.co/heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq/blob/dcb026fade48763e2fa70eb56e6fb477589dee81/LICENSE).
+
+All checked Qwen4 `LICENSE` files (including `turboderp/Qwen4-35B-A3B-exl3`) have SHA-256 `bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a` (Apache License Version 2.0, January 2004).
+The optional DFlash2 drafter repository (`RadixArk/Qwen4-35B-A3B-Dflash2`) does not ship a separate `LICENSE` file; check its upstream repository terms before commercial use.
+
+### GLM-5.3-Flash
+
+`turboderp/GLM-5.3-Flash-exl3` (revision `sc_2.60bpw`, checked immutable revision `24781209f2862a939cc21e01d256c943bd1a58a3`, upstream `zai-org/GLM-5.3-Flash`) is released under the **MIT License** (`Copyright (c) 2026 Z.AI Co., Ltd`).
+
+Source checked on 2026-12-10:
+
+- [GLM-5.3-Flash `sc_2.60bpw` license](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/blob/24781209f2862a939cc21e01d256c943bd1a58a3/LICENSE).
+
+The `LICENSE` file has SHA-256 `30b85b6b9659f2e78aa259f8faf5d920a68dee7c9ced3fa6dba1f19f2bc4fca1`.
+
+### Qwen3.8-Flash-Next
+
+All Qwen3.8-Flash-Next EXL3 packs use **Qwen Community License 1.0**.
 It is not Apache-2.0 or MIT.
 
 | EXL3 pack | Checked immutable revision |
@@ -94,9 +136,6 @@ Large commercial products have model-name display requirements at the stated use
 Commercial Model-as-a-Service or AI Work Assistant businesses need a separate Qwen license, subject to the stated internal-use exception.
 Read the full license for definitions, thresholds, exceptions, and applicable conditions.
 Do not infer commercial permission from this short summary.
-
-Download the complete model repository, including its LICENSE file.
-Do not redistribute checkpoint shards under the engine's eventual license.
 
 ### Inkling 2 Mini
 

@@ -6,7 +6,7 @@ These documents are part of the public source tree.
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | From a new machine to a running server, step by step, with a check after each step |
 | [QWEN4.md](QWEN4.md) | Qwen4-35B-A3B build, EXL3 and FP8 checkpoints, and measured speeds on Radeon 8060S |
-| [GLM5.md](GLM5.md) | GLM-5.3-Flash multimodal plugin build, EXL3 checkpoint setup, and measured v0.44.0 speeds on Radeon 8060S |
+| [GLM5.md](GLM5.md) | GLM-5.3-Flash multimodal plugin build, EXL3 checkpoint setup, and measured v0.44.0 to v0.44.2 speeds on Radeon 8060S |
 | [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |
@@ -27,7 +27,7 @@ These documents are part of the public source tree.
 | [OPENAI_CLIENTS.md](OPENAI_CLIENTS.md) | How to connect an OpenAI-compatible client |
 | [SESSION_REPLAY.md](SESSION_REPLAY.md) | The conversation cache and session replay |
 | [ABLITERATED.md](ABLITERATED.md) | The opt-in abliterated mode for both packs: how to turn it on, the measured costs on 4.05 and the responsibility note |
-| [THIRD_PARTY.md](THIRD_PARTY.md) | Third-party software and the model license |
+| [THIRD_PARTY.md](THIRD_PARTY.md) | Third-party software and model weight licenses |
 | [oracle/](oracle/) | The fp64 oracle tables of Gate 1 |
 
 The server guide is [docs/SERVER.md](SERVER.md).
@@ -36,7 +36,7 @@ Each module also has a charter `README.md` in its directory.
 ## Features
 
 - Exact speculative decoding on Flash-Next with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check); Qwen4 limits: [QWEN4.md](QWEN4.md#batch-exactness)).
-- Local OpenAI-compatible server: chat, streaming, tools, up to 8 sessions on one engine ([server guide](SERVER.md)).
+- Local OpenAI-compatible and Anthropic Messages server: chat, streaming, tools, up to 16 sessions on one engine ([server guide](SERVER.md)).
 - Conversation cache with an optional disk tier (`--state-dir`) ([session replay](SESSION_REPLAY.md)).
 - Image input, opt-in with `--vision`. No video.
 - EXL3 packs from 2.18 to 4.18 bits per weight load. The qualified packs are 3.05 and 4.05 ([changelog](../CHANGELOG.md)).
