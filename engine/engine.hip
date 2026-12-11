@@ -136,6 +136,7 @@ class Engine {
     const RowPolicy explicit_policy = start.explicit_policy;
     hc_mix_hi_ = start.hc_mix_hi;
     compact_state_ = start.compact_state;
+    qsa_kv_layout_ = start.qsa_kv_layout;
     rope_ = start.rope;
     // Two literals: the first one stays one line of `strings` (the night unit check binary_has of hcmix-on).
     if (hc_mix_hi_) std::fprintf(stderr, "%s; the VALU final HC of a bulk prefill chunk keeps both halves\n",
@@ -275,11 +276,14 @@ class Engine {
     std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
     if (compact_state_)
       std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_), SequenceState::FixedBytes());
+                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_, qsa_kv_layout_), SequenceState::FixedBytes());
+    if (qsa_kv_layout_ == kQsaKvLayoutQ8)
+      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=q8 layout=1 head_bytes=%zu pos_bytes=%zu\n",
+                   kQsaQ8HeadBytes, kQsaQ8PosBytes);
     if (loop_loaded_)
       std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
-                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_),
+                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_),
                    SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
@@ -1181,7 +1185,8 @@ class Engine {
   }
   void ResetMtp() {
     ResetQsaCache(sequence_->qc, kLayers, sequence_->mtp_capacity,
-                  [](void* pointer, size_t bytes) { HIP_OK(hipMemset(pointer, 0, bytes)); }, qsa_pool_bf16_);
+                  [](void* pointer, size_t bytes) { HIP_OK(hipMemset(pointer, 0, bytes)); },
+                  qsa_pool_bf16_, qsa_kv_layout_);
   }
   int Vocabulary() const { return kVocab; }
   void Synchronize() const { HIP_OK(hipStreamSynchronize(0)); }
@@ -1343,7 +1348,7 @@ class Engine {
     if (state.qc.contains(kLayers)) return;
     if (position != 0)
       throw std::runtime_error("MTP cache is absent; restart prompt warmup before a nonzero MTP position");
-    const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state, state.qsa_pool_bf16);
+    const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state, state.qsa_pool_bf16, state.qsa_kv_layout);
     const size_t needed = bytes[0] + bytes[1] + bytes[2] + bytes[3];
     size_t free, total;
     HIP_OK(hipMemGetInfo(&free, &total));
@@ -1366,7 +1371,7 @@ class Engine {
     static const std::vector<std::pair<int, bool>> kNoExtra;
     const auto& extra = loop_pool_banks_ > 0 ? kNoExtra : loop_extra_layers_;
     auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_, extra,
-                                                 qsa_pool_bf16_);
+                                                 qsa_pool_bf16_, qsa_kv_layout_);
     state->rope_mode = rope_.start;
     const auto spans = state->Spans();
     buffers_.insert(buffers_.end(), spans.begin(), spans.end());
@@ -3631,8 +3636,9 @@ class Engine {
     std::vector<DeviceSpan> Spans() const {
       std::vector<DeviceSpan> spans;
       for (const auto& c : qsa) {
-        spans.push_back({c.k, size_t(bank_ctx) * 512 * sizeof(__half)});
-        spans.push_back({c.v, size_t(bank_ctx) * 512 * sizeof(__half)});
+        const size_t kv_bytes = size_t(bank_ctx) * KvqPositionBytes(c.kv_layout);
+        spans.push_back({c.k, kv_bytes});
+        spans.push_back({c.v, kv_bytes});
         spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : bank_ctx) * 128 * sizeof(float)});
         spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx, c.pool_bf16)});
       }
@@ -3774,6 +3780,7 @@ class Engine {
   // CRUCIBLE_QSA_POOL_BF16 (layers/cache_storage.h): resolved after Loader(dir).Load(m_, streaming) sets
   // m_.native_fp8_bf16. Auto enables BF16 ik_pool on EXL3 checkpoints while keeping FP32 on FP8 checkpoints.
   bool qsa_pool_bf16_ = false;
+  int qsa_kv_layout_ = kQsaKvLayoutFp16;
   // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
   // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
   const int span_rows_ = [] {
@@ -3873,12 +3880,13 @@ class Engine {
     if (!loop_loaded_ || loop_pool_banks_ <= 0) return 0;
     return uint64_t(loop_pool_banks_) *
            crucible::LoopBankBytes(LoopBankContext(context), compact_state_, SequenceState::PendBytes(),
-                                   loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_);
+                                   loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_, qsa_kv_layout_);
   }
   std::vector<DeviceSpan> EnsureLoopBankPool() {
     std::vector<DeviceSpan> added;
     if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
     const int bctx = LoopBankContext();
+    const size_t kv_pos_bytes = KvqPositionBytes(qsa_kv_layout_);
     loop_banks_.reserve(size_t(loop_pool_banks_));
     for (int b = 0; b < loop_pool_banks_; ++b) {
       LoopPassBankStorage bank;
@@ -3886,12 +3894,13 @@ class Engine {
       for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
         if (IsQsa(l)) {
           QsaCache c{};
-          c.k = crucible::Zeros<__half>(size_t(bctx) * 512);
-          c.v = crucible::Zeros<__half>(size_t(bctx) * 512);
+          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_pos_bytes));
+          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_pos_bytes));
           c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
           c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
           c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));
           c.pool_bf16 = qsa_pool_bf16_;
+          c.kv_layout = qsa_kv_layout_;
           bank.qsa.push_back(c);
         } else {
           LoopPassBankStorage::GdnBuffers g{};

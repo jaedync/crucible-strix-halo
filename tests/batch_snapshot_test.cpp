@@ -43,11 +43,12 @@ inline int hipMemcpy(void* out, const void* in, size_t n, int direction) {
 }
 #define HIP_OK(expr) assert((expr) == 0)
 #define HIP_OK_CLEANUP(x) HIP_OK(x)  // the destructor form (engine/gfx1151/common.h)
-struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; bool pool_bf16 = false; };
+struct QsaCache { __half* k; __half* v; float* ik_raw; float* ik_pool; int raw_slots = 0; bool pool_bf16 = false; int kv_layout = 0; };
 struct SequenceState {
   const int capacity, mtp_capacity;
   bool compact_state = false;
   bool qsa_pool_bf16 = false;
+  int qsa_kv_layout = 0;
   std::vector<int> hist;
   RetainedPrefix retained;
   std::map<int, float*> gstate, ghist, gpend;
@@ -316,6 +317,34 @@ int main() {
     // SharedSpans must return empty when base snapshot pool precision differs from live state.
     assert(ConversationStateIO::SharedSpans(fp32_s, 128, {bf16_snap, 128}).empty());
     assert(!ConversationStateIO::SharedSpans(bf16_s, 128, {bf16_snap, 128}).empty());
+    e.sequences_.pop_back();
+    e.sequences_.pop_back();
+  }
+  // Regression: ConversationStateIO::Restore and SharedSpans must handle kvl = 1 and refuse kv_layout mismatch.
+  {
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    SequenceState& q8_s = *e.sequences_[e.sequences_.size() - 2];
+    SequenceState& fp16_s = *e.sequences_.back();
+    q8_s.qsa_kv_layout = kQsaKvLayoutQ8;
+    q8_s.qc[3].kv_layout = kQsaKvLayoutQ8;
+    q8_s.qc[kLayers].kv_layout = kQsaKvLayoutQ8;
+    q8_s.hist.assign(128, 17);
+    fp16_s.qsa_kv_layout = kQsaKvLayoutFp16;
+    fp16_s.hist.assign(128, 17);
+    fp16_s.g[0] = 77.f;
+    std::vector<float> mstk((kMaxRows + 1) * kWide, 1), mcarry(kWide, 2);
+    ConversationResume mr{128, 0, 0, 5, false, {}, {}};
+    const auto q8_snap = ConversationStateIO::Save(e, q8_s, mr, mstk.data(), mcarry.data());
+    assert(q8_snap->kv_layout == kQsaKvLayoutQ8);
+    const auto fp16_snap = ConversationStateIO::Save(e, fp16_s, mr, mstk.data(), mcarry.data());
+    assert(fp16_snap->kv_layout == kQsaKvLayoutFp16);
+    assert(q8_snap->bytes.size() < fp16_snap->bytes.size());
+    Reject([&] { ConversationStateIO::Restore(e, fp16_s, *q8_snap, mstk.data(), mcarry.data()); });
+    assert(fp16_s.g[0] == 77.f);
+    Reject([&] { ConversationStateIO::Restore(e, q8_s, *fp16_snap, mstk.data(), mcarry.data()); });
+    assert(ConversationStateIO::SharedSpans(fp16_s, 128, {q8_snap, 128}).empty());
+    assert(!ConversationStateIO::SharedSpans(q8_s, 128, {q8_snap, 128}).empty());
     e.sequences_.pop_back();
     e.sequences_.pop_back();
   }

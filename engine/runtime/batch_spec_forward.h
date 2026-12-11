@@ -377,7 +377,10 @@
       else if (nb>kQsaCandidates) scratch_top.push_back(a);
       else top.rows[ntop++]=a;
     }
-    QsaPrepKernel<<<dim3(kQsaPrepUnits,rows,spans),256>>>(p);
+    if (qsa_kv_layout_ == kQsaKvLayoutQ8)
+      QsaPrepKernel<PackedQsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits,rows,spans),256>>>(p);
+    else
+      QsaPrepKernel<PackedQsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits,rows,spans),256>>>(p);
     if (qsa_pool_bf16_) {
       QsaPoolKernel<PackedQsaArgs, true><<<dim3(1,1,spans),256>>>(p);
       if (blocks) QsaScoreKernel<PackedQsaArgs, true><<<dim3((blocks+255)/256,rows,spans),256>>>(p);
@@ -388,7 +391,10 @@
     if (ntop) QsaTopKernel<<<dim3(rows,1,ntop),1024>>>(top);
     if (npass) QsaTopPassKernel<0><<<dim3(rows,1,npass),1024>>>(pass,nullptr,nullptr);
     for (const auto& a:scratch_top) LaunchQsaTop(a,qsa_scratch_);
-    QsaGqaSplitKernel<<<dim3(kKvHeads,rows,kQsaSplits*spans),kQsaGqa*32>>>(p,qsa_scratch_);
+    if (qsa_kv_layout_ == kQsaKvLayoutQ8)
+      QsaGqaSplitKernel<PackedQsaArgs, kQsaKvLayoutQ8><<<dim3(kKvHeads,rows,kQsaSplits*spans),kQsaGqa*32>>>(p,qsa_scratch_);
+    else
+      QsaGqaSplitKernel<PackedQsaArgs, kQsaKvLayoutFp16><<<dim3(kKvHeads,rows,kQsaSplits*spans),kQsaGqa*32>>>(p,qsa_scratch_);
     QsaMergeKernel<<<dim3(kQHeads,rows,spans),256>>>(p,qsa_scratch_);
     if (!warming_) for (unsigned i=0;i<spans;++i) CaptureQsa(p.rows[i],li);
   }

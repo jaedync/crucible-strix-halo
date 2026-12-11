@@ -898,6 +898,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             "rope: --ctx {ctx} starts the engine with {ROPE_ENV}={word} (plain at or below {native} positions, YaRN above)"
         ));
     }
+    if let Some(kv_dtype) = args.str("kv_cache_dtype") {
+        m.s.env_set("CRUCIBLE_QSA_KV_QUANT", &kv_dtype);
+    }
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;
     let mut capture = None;

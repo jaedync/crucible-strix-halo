@@ -161,6 +161,7 @@ struct StateDiskOptions {
   size_t block_rows = kStateBlockRows;
   uint64_t block_head_bytes = 0, block_tail_bytes = 0;
   bool qsa_pool_bf16 = kQsaPoolBf16;
+  int kv_layout = kQsaKvLayoutFp16;
   size_t max_states = 1024;    // state files on disk (each holds a key and logits in the index and on disk)
   size_t keep_superseded = 2;  // older states of one branch that a new state keeps (a rewind restores them)
   // The branch ladder: Prune also keeps, as rungs, the longest older state of each
@@ -284,9 +285,11 @@ template<class T> int SnapshotKvLayout(const T& t) {
   if constexpr (requires { t.kv_layout; }) return int(t.kv_layout);
   else return 0;
 }
-// The KV code and layout of this process, as the state identity holds them ("code.layout"). Real 8-bit KV storage
-// stopped (h9 GUARD FAIL), so every process stores fp16 rows: 0.0. The KV owner returns the resolved pair here.
-inline std::string StateKvCode() { return "0.0"; }
+// The KV code and layout of this process, as the state identity holds them ("code.layout"):
+// "0.0" for FP16 rows (512 halves/head), "1.1" for inline Q8_0-g32 rows (272 B/head).
+inline std::string StateKvCode(int kv_layout = kQsaKvLayoutFp16) {
+  return kv_layout == kQsaKvLayoutQ8 ? "1.1" : "0.0";
+}
 
 template<class Snapshot>
 class StateDisk {
@@ -1810,6 +1813,12 @@ class StateDisk {
     }
     if constexpr (requires { snapshot->qsa_pool_bf16; }) {
       if (snapshot->qsa_pool_bf16 != options_.qsa_pool_bf16) {
+        reason = "header";
+        return nullptr;
+      }
+    }
+    if constexpr (requires { snapshot->kv_layout; }) {
+      if (int(snapshot->kv_layout) != options_.kv_layout) {
         reason = "header";
         return nullptr;
       }

@@ -116,10 +116,10 @@ std::vector<int> Tokens(size_t n, int salt = 0) {
 }
 auto Any = [](const StateMeta&) { return true; };
 
-uint64_t SpanBytes(const Layout& layout, size_t rows, size_t mpos) {
+uint64_t SpanBytes(const Layout& layout, size_t rows, size_t mpos, int kvl = 0) {
   uint64_t bytes = 0;
   for (const auto& [layer, slots] : layout)
-    for (const auto& span : QsaSnapshotSpans(0, slots, layer == kLayers ? mpos : rows)) bytes += span.bytes;
+    for (const auto& span : QsaSnapshotSpans(kvl, slots, layer == kLayers ? mpos : rows)) bytes += span.bytes;
   return bytes;
 }
 SnapshotGeometry Geometry(const TestSnapshot& s, uint64_t head = kHead, uint64_t tail = kTail) {
@@ -349,14 +349,27 @@ void PlanWholeOnMismatch() {
 
 // Each KV layout that this binary knows gives blocks (the only one today: fp16, layout 0).
 void PlanEachKvLayout() {
-  const auto s = Make(Tokens(2 * kRows), kRows, 2);
-  for (const int kvl : {0}) {
+  for (const int kvl : {0, 1}) {
+    const auto s = Make(Tokens(2 * kRows), kRows, 2);
     auto g = Geometry(*s);
     g.kvl = kvl;
+    g.total = kHead + SpanBytes(kLayout, 2 * kRows, kRows, kvl) + kTail;
     const auto plan = PlanBlocks(g, kRows);
     assert(!plan.whole && plan.blocks.size() == 3);
     assert(RangeBytes(plan.blocks[0].ranges) == 2 * kRows * KvqPositionBytes(kvl) + kRows * kQsaRawDim * 4 + 16384 +
                                                  2 * kRows * KvqPositionBytes(kvl) + 16384);
+    assert(RangeBytes(plan.blocks[2].ranges) == 2 * kRows * KvqPositionBytes(kvl) + kRows * kQsaRawDim * 4 + 16384);
+    std::vector<std::span<const StreamRange>> lists{plan.rest};
+    for (const auto& b : plan.blocks) lists.push_back(b.ranges);
+    assert(RangesCover(lists, g.total));
+  }
+  // Unknown kvl falls back cleanly to whole-file plan.
+  {
+    const auto s = Make(Tokens(2 * kRows), kRows, 2);
+    auto g = Geometry(*s);
+    g.kvl = 99;
+    const auto plan = PlanBlocks(g, kRows);
+    assert(plan.whole && plan.blocks.empty());
   }
 }
 

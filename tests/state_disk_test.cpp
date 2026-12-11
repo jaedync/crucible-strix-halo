@@ -1929,6 +1929,102 @@ void InterruptedStateFiles() {
   assert(rebuilt.Entries() == 0);
 }
 
+struct KvLayoutSnapshot {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  ConversationResume resume;
+  SnapshotBytes bytes;
+  std::vector<std::pair<int, int>> qsa_layout;
+  bool qsa_pool_bf16 = false;
+  int kv_layout = 0;
+};
+void QsaKvLayoutStateDiskRoundTrip() {
+  assert(StateKvCode(kQsaKvLayoutFp16) == "0.0");
+  assert(StateKvCode(kQsaKvLayoutQ8) == "1.1");
+  Logs logs;
+  const auto key = Tokens(40, 29);
+  const auto prompt = Tokens(50, 29);
+  const auto policy = Policy();
+  auto make_snap = [&](int kvl, uint8_t salt) {
+    auto snap = std::make_shared<KvLayoutSnapshot>();
+    snap->hist = key;
+    RetainedPrefix::FromFields({key.size(), key.size() - 1, key.size() - 2, 1}, snap->retained);
+    snap->resume.length = key.size();
+    snap->resume.prompt_only = true;
+    snap->resume.next_id = -1;
+    snap->resume.prompt_boundary = 3;
+    snap->qsa_layout = {{3, 16}};
+    snap->qsa_pool_bf16 = true;
+    snap->kv_layout = kvl;
+    snap->bytes = SnapshotBytes(4096);
+    snap->bytes.ForEachPiece(0, 4096, [salt](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+      for (size_t i = 0; i < count; ++i) chunk.host[inside + i] = uint8_t((at + i) * 41 + salt);
+    });
+    return snap;
+  };
+  auto stage_wait = [](StateDisk<KvLayoutSnapshot>& d, const StateMeta& meta) {
+    for (int i = 0; i < 2000; ++i) {
+      const auto st = d.Stage(meta, UINT64_MAX);
+      if (st.state != StageState::Reading) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(false);
+    return StageStatus{};
+  };
+  // Round-trip kvl = 1 (Q8_0-g32), then reject reopening with kvl = 0 (FP16).
+  const auto q8_snap = make_snap(kQsaKvLayoutQ8, 7);
+  {
+    auto opts = Options("q", logs, "kv-q8-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, q8_snap, *q8_snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->kv_layout == kQsaKvLayoutQ8);
+    assert(ready.snapshot->bytes == q8_snap->bytes);
+  }
+  {
+    auto opts = Options("q", logs, "kv-q8-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutFp16;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+  // Reverse direction: spill kvl = 0 (FP16), reject reopening with kvl = 1 (Q8_0-g32).
+  const auto fp16_snap = make_snap(kQsaKvLayoutFp16, 13);
+  {
+    auto opts = Options("r", logs, "kv-fp16-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutFp16;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, fp16_snap, *fp16_snap).empty());
+    assert(disk.Drain(kDrainS));
+  }
+  {
+    auto opts = Options("r", logs, "kv-fp16-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
@@ -1980,6 +2076,7 @@ int main(int argc, char** argv) {
   EvictionFreesSpace();
   StopEndsAWrite();
   PoolBf16StateDiskRoundTrip();
+  QsaKvLayoutStateDiskRoundTrip();
   fs::remove_all(Root().parent_path());
   std::puts("state_disk_test passed");
 }

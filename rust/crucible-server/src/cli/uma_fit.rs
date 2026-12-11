@@ -30,30 +30,58 @@ const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 
+/// K + V bytes per position for QSA KV layouts (`engine/layers/cache_storage.h::KvqPositionBytes`).
+pub const QSA_KV_FP16_POS_BYTES: u64 = 2048; // 2 * 512 * sizeof(f16)
+pub const QSA_KV_Q8_POS_BYTES: u64 = 1088; // 2 * 544 (inline Q8_0-g32, 272 B/head)
+
+/// Resolve effective Q8 KV mode from `CRUCIBLE_EXACT` and `CRUCIBLE_QSA_KV_QUANT` / `--kv-cache-dtype`.
+pub fn kv_q8_enabled(exact: Option<&str>, kv_quant: Option<&str>) -> bool {
+    if exact == Some("1") {
+        return false;
+    }
+    kv_quant == Some("q8")
+}
+
 /// Exact QSA cache bytes for one layer at `ctx` positions (`engine/layers/cache_storage.h::QsaCacheBytes`).
-const fn qsa_layer_bytes(ctx: u64, compact: bool) -> u64 {
-    let kv = ctx * 2048; // K + V: 2 * 512 * sizeof(f16)
+pub const fn qsa_layer_bytes_with(ctx: u64, compact: bool, kv_q8: bool, pool_bf16: bool) -> u64 {
+    let kv = ctx * (if kv_q8 { QSA_KV_Q8_POS_BYTES } else { QSA_KV_FP16_POS_BYTES });
     let raw = (if compact { 16 } else { ctx }) * 128 * 4;
-    let pool = ctx.div_ceil(128) * 4096 * 4;
+    let pool = ctx.div_ceil(128) * 4096 * (if pool_bf16 { 2 } else { 4 });
     kv + raw + pool
 }
 
-/// Exact Qwen4-35B-A3B per-slot state bytes at 262,144 context (10 trunk QSA + 1 MTP QSA + 30 GDN + PLE ring).
-/// Matches `engine/model/flashnext/fixed_state.h` (kGdnStateFloats + kGdnScaleFloats=64, 16-row GDN conv history).
-pub const fn qwen4_moe_slot_256k_bytes(compact: bool) -> u64 {
-    let qsa = 10 * qsa_layer_bytes(CTX_DEFAULT as u64, compact) + qsa_layer_bytes(DEFAULT_MTP_SLOT_ROWS, compact);
+/// Exact Qwen4-35B-A3B per-slot state bytes at arbitrary context `ctx`, KV dtype, pool dtype, and MTP rows.
+pub const fn qwen4_moe_slot_bytes(ctx: u64, compact: bool, kv_q8: bool, pool_bf16: bool, mtp_rows: u64) -> u64 {
+    let eff_mtp = if mtp_rows > 0 && mtp_rows < ctx { mtp_rows } else { ctx };
+    let qsa = 10 * qsa_layer_bytes_with(ctx, compact, kv_q8, pool_bf16)
+        + qsa_layer_bytes_with(eff_mtp, compact, kv_q8, pool_bf16);
     let gdn_per_layer = (32 * 128 * 128 + 64 + 16 * 8192 + 32 * 8 * 258) * 4;
     let ple_ring = 16 * 8192 * 4;
     qsa + 30 * gdn_per_layer + ple_ring
 }
 
+/// Exact Qwen4-35B-A3B per-slot state bytes at 262,144 context (10 trunk QSA + 1 MTP QSA + 30 GDN + PLE ring).
+/// Matches `engine/model/flashnext/fixed_state.h` (kGdnStateFloats + kGdnScaleFloats=64, 16-row GDN conv history).
+pub const fn qwen4_moe_slot_256k_bytes_with(compact: bool, kv_q8: bool) -> u64 {
+    qwen4_moe_slot_bytes(CTX_DEFAULT as u64, compact, kv_q8, false, DEFAULT_MTP_SLOT_ROWS)
+}
+
+pub const fn qwen4_moe_slot_256k_bytes(compact: bool) -> u64 {
+    qwen4_moe_slot_256k_bytes_with(compact, false)
+}
+
 /// Exact Flash-Next per-slot state bytes at 262,144 context (12 trunk QSA + 1 MTP QSA + 36 GDN + PLE ring).
 /// Matches `engine/model/flashnext/fixed_state.h` (kGdnStateFloats + kGdnScaleFloats=64, 16-row GDN conv history).
-pub const fn flashnext_slot_256k_bytes(compact: bool) -> u64 {
-    let qsa = 12 * qsa_layer_bytes(CTX_DEFAULT as u64, compact) + qsa_layer_bytes(DEFAULT_MTP_SLOT_ROWS, compact);
+pub const fn flashnext_slot_256k_bytes_with(compact: bool, kv_q8: bool) -> u64 {
+    let qsa = 12 * qsa_layer_bytes_with(CTX_DEFAULT as u64, compact, kv_q8, false)
+        + qsa_layer_bytes_with(DEFAULT_MTP_SLOT_ROWS, compact, kv_q8, false);
     let gdn_per_layer = (48 * 128 * 128 + 64 + 16 * 10240 + 48 * 8 * 258) * 4;
     let ple_ring = 16 * 10240 * 4;
     qsa + 36 * gdn_per_layer + ple_ring
+}
+
+pub const fn flashnext_slot_256k_bytes(compact: bool) -> u64 {
+    flashnext_slot_256k_bytes_with(compact, false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,14 +170,22 @@ pub fn probe_host(proc_root: &Path, sysfs_root: &Path) -> HostMemory {
 }
 
 /// Compute checkpoint weight footprint and n-gram PLE table size on disk using the active `CRUCIBLE_COMPACT_STATE`
-/// environment setting (engine default: `1`, i.e., `compact_state = true`; `=0` opts out).
+/// and `CRUCIBLE_QSA_KV_QUANT` environment settings (`CRUCIBLE_EXACT=1` forces FP16 KV).
 pub fn measure_checkpoint(checkpoint: &Path) -> CheckpointFootprint {
     let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
-    measure_checkpoint_with(checkpoint, compact_state)
+    let exact = std::env::var("CRUCIBLE_EXACT").ok();
+    let kv_quant = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
+    let kv_q8 = kv_q8_enabled(exact.as_deref(), kv_quant.as_deref());
+    measure_checkpoint_with_kv(checkpoint, compact_state, kv_q8)
 }
 
-/// Same as [`measure_checkpoint`], with explicit `compact_state` for deterministic tests and callers.
+/// Same as [`measure_checkpoint`], with explicit `compact_state` (FP16 KV) for deterministic tests and callers.
 pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> CheckpointFootprint {
+    measure_checkpoint_with_kv(checkpoint, compact_state, false)
+}
+
+/// Same as [`measure_checkpoint`], with explicit `compact_state` and `kv_q8`.
+pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact_state: bool, kv_q8: bool) -> CheckpointFootprint {
     let is_qwen4_dense = formats::is_qwen4_dense(checkpoint);
     let is_qwen4 = is_qwen4_dense || formats::is_qwen4_moe(checkpoint);
     let is_hy4 = formats::is_hy4(checkpoint);
@@ -216,11 +252,11 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact_state: bool) -> Checkp
         let mtp_rows = if has_mtp { CTX_DEFAULT } else { 0 };
         formats::qwen4_dense_config(checkpoint)
             .map(|cfg| cfg.slot_state_bytes(CTX_DEFAULT, false, compact_state, mtp_rows))
-            .unwrap_or_else(|_| qwen4_moe_slot_256k_bytes(compact_state))
+            .unwrap_or_else(|_| qwen4_moe_slot_256k_bytes_with(compact_state, kv_q8))
     } else if is_qwen4 {
-        qwen4_moe_slot_256k_bytes(compact_state)
+        qwen4_moe_slot_256k_bytes_with(compact_state, kv_q8)
     } else {
-        flashnext_slot_256k_bytes(compact_state)
+        flashnext_slot_256k_bytes_with(compact_state, kv_q8)
     };
     if weights_bytes == 0 {
         if let Ok(entries) = fs::read_dir(checkpoint) {
@@ -709,5 +745,51 @@ mod tests {
         let after = measure_checkpoint_with(&dir, true);
         assert_eq!(after.weights_bytes, 4096 + 2048);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qwen4_q8_kv_halves_1m_slot_footprint_and_doubles_128g_capacity() {
+        const CTX_1M: u64 = 1_048_576;
+        assert!(!kv_q8_enabled(None, None));
+        assert!(!kv_q8_enabled(None, Some("fp16")));
+        assert!(kv_q8_enabled(None, Some("q8")));
+        assert!(!kv_q8_enabled(Some("1"), Some("q8")));
+
+        // Verify per-slot 1M bytes for EXL3 (pool_bf16=true) and FP8 (pool_bf16=false) with 37K MTP & full 1M MTP.
+        let fp16_exl3_37k = qwen4_moe_slot_bytes(CTX_1M, true, false, true, DEFAULT_MTP_SLOT_ROWS);
+        let q8_exl3_37k = qwen4_moe_slot_bytes(CTX_1M, true, true, true, DEFAULT_MTP_SLOT_ROWS);
+        let fp16_exl3_1m = qwen4_moe_slot_bytes(CTX_1M, true, false, true, CTX_1M);
+        let q8_exl3_1m = qwen4_moe_slot_bytes(CTX_1M, true, true, true, CTX_1M);
+        let fp16_fp8_1m = qwen4_moe_slot_bytes(CTX_1M, true, false, false, CTX_1M);
+        let q8_fp8_1m = qwen4_moe_slot_bytes(CTX_1M, true, true, false, CTX_1M);
+
+        // ~20.78 GiB -> ~11.37 GiB (-45.3%) for 37K MTP EXL3; ~23.46 GiB -> ~13.14 GiB (-44.0%) for full-1M MTP FP8.
+        let gib = BYTES_PER_GIB as f64;
+        assert!((fp16_exl3_37k as f64 / gib - 20.78).abs() < 0.05);
+        assert!((q8_exl3_37k as f64 / gib - 11.37).abs() < 0.05);
+        assert!((fp16_exl3_1m as f64 / gib - 22.77).abs() < 0.05);
+        assert!((q8_exl3_1m as f64 / gib - 12.46).abs() < 0.05);
+        assert!((fp16_fp8_1m as f64 / gib - 23.46).abs() < 0.05);
+        assert!((q8_fp8_1m as f64 / gib - 13.14).abs() < 0.05);
+
+        // 128 GiB UMA headroom (125.08 GiB MemTotal - 11 GiB reserve - 4.55 GiB prefill arena - 9.47 GiB conv cache):
+        let mem_total = 131_156_768u64 * 1024;
+        let overhead = (HOST_RESERVE_MIB_DEFAULT as u64 + 4656 + CONVERSATION_CACHE_MIB_DEFAULT as u64) * BYTES_PER_MIB;
+        let headroom_408 = mem_total - overhead - (20_100u64 * BYTES_PER_MIB);
+        let headroom_fp8 = mem_total - overhead - (37_400u64 * BYTES_PER_MIB);
+        let slots_fp16_408 = headroom_408 / fp16_exl3_37k;
+        let slots_q8_408 = headroom_408 / q8_exl3_37k;
+        assert_eq!(slots_fp16_408, 3);
+        assert!(slots_q8_408 >= 6, "expected >=6 1M slots on 4.08bpw under Q8, got {slots_q8_408}");
+        let slots_fp16_fp8 = headroom_fp8 / fp16_fp8_1m;
+        let slots_q8_fp8 = headroom_fp8 / q8_fp8_1m;
+        assert_eq!(slots_fp16_fp8, 2);
+        assert!(slots_q8_fp8 >= 4, "expected >=4 1M slots on FP8 under Q8, got {slots_q8_fp8}");
+
+        // 256K Q8 slot savings (~5.47 GiB -> ~3.09 GiB, -43.5% with FP32 pool)
+        let s256_fp16 = qwen4_moe_slot_256k_bytes_with(true, false);
+        let s256_q8 = qwen4_moe_slot_256k_bytes_with(true, true);
+        assert!((s256_fp16 as f64 / gib - 5.47).abs() < 0.05);
+        assert!((s256_q8 as f64 / gib - 3.09).abs() < 0.05);
     }
 }

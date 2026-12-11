@@ -608,12 +608,13 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
 // The QSA geometry (heads, dims, RoPE, kSelBlocks) is in geometry.h.
 
 struct QsaCache {
-  __half* k;        // [ctx][2][256]
-  __half* v;        // [ctx][2][256]
+  __half* k;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1)
+  __half* v;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1)
   float* ik_raw;    // [ctx][128], or a retained raw ring
   QsaPoolElem* ik_pool;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
   int raw_slots = 0;  // zero keeps the full-prefix layout
   bool pool_bf16 = kQsaPoolBf16;  // runtime pool element format (cache_storage.h)
+  int kv_layout = kQsaKvLayoutFp16;  // 0: fp16 (512 B/head), 1: inline Q8_0-g32 (272 B/head)
 };
 
 // The unit of a pool load in the score kernels: one FP32 dim, or one word of two BF16 dims (CRUCIBLE_QSA_POOL_BF16).
@@ -816,15 +817,46 @@ __device__ __forceinline__ float QsaRawValue(const QsaArgs& a, int position, int
 template <int R, bool PoolBf16 = kQsaPoolBf16>
 __device__ __forceinline__ void QsaPoolTail(const QsaArgs& a, float own, float* x, float* red);
 
-// Blocks (unit, r): units 0..23 query heads, 24..25 key heads, 26..27 value
-// heads, 28..31 indexer query heads, 32 indexer raw key. U0 = 24 runs the
-// cache units only (grid x 9), for the prefill query kernel.
+__device__ __forceinline__ float QsaWaveMaxAbs(float v) {
+  float m = fabsf(v);
+  m = fmaxf(m, __shfl_xor(m, 16));
+  m = fmaxf(m, __shfl_xor(m, 8));
+  m = fmaxf(m, __shfl_xor(m, 4));
+  m = fmaxf(m, __shfl_xor(m, 2));
+  m = fmaxf(m, __shfl_xor(m, 1));
+  return m;
+}
+
+__device__ __forceinline__ float QsaSbyteToF32(uint32_t word, int byte_idx) {
+  return static_cast<float>(static_cast<int32_t>(word << (24 - byte_idx * 8)) >> 24);
+}
+
+// Inline Q8_0-g32 head write (272 B/head: int8_t[256] followed by __half[8] scales).
+// Wave32 == 32-element group on gfx1151, so per-group absmax uses 5 wave shuffles (0 LDS, 0 barriers).
+__device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g, int j, float val) {
+  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
+  const float amax = QsaWaveMaxAbs(val);
+  const __half scale_h = __float2half(amax * (1.f / 127.f));
+  const float scale = __half2float(scale_h);
+  const float inv = scale > 0.f ? (1.f / scale) : 0.f;
+  const float qf = fminf(fmaxf(rintf(val * inv), -127.f), 127.f);
+  reinterpret_cast<int8_t*>(dst)[j] = static_cast<int8_t>(static_cast<int>(qf));
+  if ((j & 31) == 0) {
+    reinterpret_cast<__half*>(dst + kHeadDim)[j >> 5] = scale_h;
+  }
+}
+
+// Blocks (unit, r): units 0..kQHeads-1 query heads, next kKvHeads key heads, next kKvHeads value
+// heads, next kIdxHeads indexer query heads, last unit indexer raw key. U0 = kQHeads runs the
+// cache units only, for the prefill query kernel.
 // KvOnly = true (with U0 = kQHeads) runs only K, V, and raw IK units (skipping Q and IQ).
 // Tail (R = 1 decode): unit 32 also runs QsaPoolKernel and,
 // at short context, QsaTopKernel's result, so neither is launched.
 template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = true, bool PoolBf16 = kQsaPoolBf16,
-          bool KvOnly = false>
+          bool KvOnly = false, int KvLayout = kQsaKvLayoutFp16>
 __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
+  static_assert(!(Tail && KvOnly), "KvOnly prefill cache does not use decode tail pooling");
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
   if constexpr (PUBLISH) PublishWeights(a.q_norm1);
@@ -847,11 +879,19 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     __syncthreads();
     CNormLds(x, 256, a.k_norm1, red);
     RopeAt(x, a.rope, a.mrope, p);
-    a.c.k[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(x[j]);
+    if constexpr (KvLayout == kQsaKvLayoutQ8) {
+      QsaStoreQ8Head(a.c.k, p, g, j, x[j]);
+    } else {
+      a.c.k[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(x[j]);
+    }
   } else if (u < kQHeads + 2 * kKvHeads) {
     const int g = u - (kQHeads + kKvHeads);
-    a.c.v[((size_t)p * kKvHeads + g) * kHeadDim + j] =
-        __float2half(a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j]);
+    const float val = a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j];
+    if constexpr (KvLayout == kQsaKvLayoutQ8) {
+      QsaStoreQ8Head(a.c.v, p, g, j, val);
+    } else {
+      a.c.v[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(val);
+    }
   } else if (u < kQHeads + 2 * kKvHeads + kIdxHeads) {
     float* iq = a.idx + (size_t)r * kQsaIdxWidth + (u - (kQHeads + 2 * kKvHeads)) * kIdxDim;
     if (j < kIdxDim) x[j] = iq[j];

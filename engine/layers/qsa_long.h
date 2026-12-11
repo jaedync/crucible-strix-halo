@@ -603,14 +603,88 @@ __device__ __forceinline__ void QsaGqaSplitBody(const QsaArgs& a, float* partial
   for (int i = 0; i < 8; ++i) dst[2+lane*8+i] = acc[i];
 }
 
-template <class Args = QsaArgs>
+// Shared staging for inline Q8_0-g32 decode attention (8.5 KiB vs 16 KiB for FP16).
+// Every lane (0..31) owns 8 contiguous dims inside one 32-element group (lane >> 2),
+// so dequant multiplies by one FP16 scale per 8 elements with zero LDS LUT or bank conflicts.
+struct QsaQ8Tile {
+  uint2 kq[16][32];
+  uint2 vq[16][32];
+  alignas(16) __half ks[16][8];
+  alignas(16) __half vs[16][8];
+};
+static_assert(sizeof(QsaQ8Tile) >= 256 * sizeof(float), "QsaAttnTailKernel aliases QsaQ8Tile as QsaMergeBody ob");
+
+__device__ __forceinline__ void QsaGqaSplitBodyQ8(const QsaArgs& a, float* partial, int g, int r, int split,
+                                                  QsaQ8Tile& tile_mem) {
+  constexpr int kGqaThreads = kQsaGqa * 32;
+  const int lane = threadIdx.x & 31, h = g * kQsaGqa + threadIdx.x / 32;
+  const int ns = a.nsel[r], nb = (a.pos0 + r + 1) / 4;
+  const int n = ns < 0 ? a.pos0 + r + 1 : ns * 4 + (a.pos0 + r + 1) % 4;
+  const int begin = split * kQsaSplitTokens;
+  const int end = split == kQsaSplits - 1 ? n : min(begin + kQsaSplitTokens, n);
+  const float* q = a.q + ((size_t)r * kQHeads + h) * 512;
+  float qr[8], acc[8] = {};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) qr[i] = q[lane * 8 + i];
+  const int grp = lane >> 2;
+  float m = -INFINITY, l = 0;
+  for (int tile = begin; tile < end; tile += 16) {
+    const int count = min(16, end - tile);
+    for (int i = threadIdx.x; i < count * 32; i += kGqaThreads) {
+      const int ti = i >> 5, li = i & 31;
+      const int p = QsaPosition(a, r, tile + ti, ns, nb);
+      const size_t base = ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
+      const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.c.k) + base;
+      const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.c.v) + base;
+      tile_mem.kq[ti][li] = *reinterpret_cast<const uint2*>(kp + li * 8);
+      tile_mem.vq[ti][li] = *reinterpret_cast<const uint2*>(vp + li * 8);
+      if (li == 0) {
+        *reinterpret_cast<uint4*>(tile_mem.ks[ti]) = *reinterpret_cast<const uint4*>(kp + kHeadDim);
+        *reinterpret_cast<uint4*>(tile_mem.vs[ti]) = *reinterpret_cast<const uint4*>(vp + kHeadDim);
+      }
+    }
+    __syncthreads();
+    for (int t = 0; t < count; ++t) {
+      const uint2 kr = tile_mem.kq[t][lane], vr = tile_mem.vq[t][lane];
+      const float kscale = __half2float(tile_mem.ks[t][grp]);
+      const float vscale = __half2float(tile_mem.vs[t][grp]);
+      float d = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) d += qr[i] * QsaSbyteToF32(kr.x, i);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) d += qr[4 + i] * QsaSbyteToF32(kr.y, i);
+      d = WaveSum(d * kscale) * 0.0625f;
+      const float mn = fmaxf(m, d), old = __expf(m - mn), e = __expf(d - mn);
+      const float ev = e * vscale;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[i] = acc[i] * old + ev * QsaSbyteToF32(vr.x, i);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[4 + i] = acc[4 + i] * old + ev * QsaSbyteToF32(vr.y, i);
+      l = l * old + e;
+      m = mn;
+    }
+    __syncthreads();
+  }
+  float* dst = partial + (((size_t)r * kQHeads + h) * kQsaSplits + split) * kQsaPart;
+  if (lane == 0) { dst[0] = m; dst[1] = l; }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) dst[2 + lane * 8 + i] = acc[i];
+}
+
+template <class Args = QsaArgs, int KvLayout = kQsaKvLayoutFp16>
 __global__ void __launch_bounds__(kQsaGqa * 32) QsaGqaSplitKernel(Args args, float* partial) {
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
   const unsigned span = blockIdx.z/kQsaSplits;
   const QsaArgs a = QsaSpanArgs(args, span);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
   partial += (size_t)QsaSpanBase(args, span)*kQHeads*kQsaSplits*kQsaPart;
-  __shared__ uint4 keys[16][32], values[16][32];
-  QsaGqaSplitBody(a, partial, blockIdx.x, blockIdx.y, blockIdx.z%kQsaSplits, keys, values);
+  if constexpr (KvLayout == kQsaKvLayoutQ8) {
+    __shared__ QsaQ8Tile q8_tile;
+    QsaGqaSplitBodyQ8(a, partial, blockIdx.x, blockIdx.y, blockIdx.z % kQsaSplits, q8_tile);
+  } else {
+    __shared__ uint4 keys[16][32], values[16][32];
+    QsaGqaSplitBody(a, partial, blockIdx.x, blockIdx.y, blockIdx.z % kQsaSplits, keys, values);
+  }
 }
 
 // The block and wave merges share the output rounding, including the dense no-transform path.
@@ -706,10 +780,20 @@ __global__ void __launch_bounds__(256) QsaMergeKernel(Args args, const float* pa
 }
 
 #ifndef MODULAR_SKIP_SHARED_GLOBALS
+template <int KvLayout = kQsaKvLayoutFp16>
 __global__ void __launch_bounds__(kQsaGqa * 32) QsaAttnTailKernel(QsaArgs a, float* partial, unsigned* sync) {
-  __shared__ uint4 keys[16][32], values[16][32];
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
   const int g = blockIdx.x, split = blockIdx.z;
-  QsaGqaSplitBody(a, partial, g, 0, split, keys, values);
+  float* ob_storage = nullptr;
+  if constexpr (KvLayout == kQsaKvLayoutQ8) {
+    __shared__ QsaQ8Tile q8_tile;
+    QsaGqaSplitBodyQ8(a, partial, g, 0, split, q8_tile);
+    ob_storage = reinterpret_cast<float*>(&q8_tile);
+  } else {
+    __shared__ uint4 keys[16][32], values[16][32];
+    QsaGqaSplitBody(a, partial, g, 0, split, keys, values);
+    ob_storage = reinterpret_cast<float*>(&keys[0][0]);
+  }
   // The block barrier alone cannot release global stores from the other waves.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
   __syncthreads();
@@ -736,7 +820,7 @@ __global__ void __launch_bounds__(kQsaGqa * 32) QsaAttnTailKernel(QsaArgs a, flo
       __builtin_amdgcn_s_sleep(1);
   __syncthreads();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-  QsaMergeBody(a, partial, g*kQsaGqa+split-kFirstMerger, 0, reinterpret_cast<float*>(&keys[0][0]));
+  QsaMergeBody(a, partial, g*kQsaGqa+split-kFirstMerger, 0, ob_storage);
   if (threadIdx.x == 0 &&
       __hip_atomic_fetch_add(sync + 2 + g, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == unsigned(kQsaGqa - 1)) {
     sync[g] = 0;
@@ -753,8 +837,11 @@ void LaunchQsaAttn(QsaArgs a, float* scratch);
 inline
 #endif
 void LaunchQsaAttn(QsaArgs a, float* scratch) {
-  QsaGqaSplitKernel<<<dim3(kKvHeads,a.R,kQsaSplits),kQsaGqa*32>>>(a,scratch);
-  QsaMergeKernel<<<dim3(kQHeads,a.R),256>>>(a,scratch);
+  if (a.c.kv_layout == kQsaKvLayoutQ8)
+    QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8><<<dim3(kKvHeads, a.R, kQsaSplits), kQsaGqa * 32>>>(a, scratch);
+  else
+    QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutFp16><<<dim3(kKvHeads, a.R, kQsaSplits), kQsaGqa * 32>>>(a, scratch);
+  QsaMergeKernel<<<dim3(kQHeads, a.R), 256>>>(a, scratch);
 }
 #endif  // MODULAR_BUILD && !MODULAR_QSA_TU
 

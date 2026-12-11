@@ -590,6 +590,7 @@ class BatchPrefixCache {
     options.block_head_bytes = ConversationStateIO::HeadBytes(engine_.ActiveSequence());
     options.block_tail_bytes = ConversationStateIO::kTailBytes;
     options.qsa_pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
+    options.kv_layout = ConversationStateIO::StateKvLayout(engine_.ActiveSequence());
     auto disk = std::make_unique<crucible::BatchDiskTier<ConversationSnapshot>>(std::move(options),
                                                                                 engine_.ActiveSequence().compact_state);
     if (!disk->Enabled()) return;
@@ -2235,7 +2236,8 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
   bool stamped = false;
   const std::string epoch = crucible::StateEpoch(binary, &stamped);
   auto settings = crucible::BatchStateDiskSettings(checkpoint, prefill_rows, vision, mtp_rows,
-                                                   crucible::SwitchEnvironment());
+                                                   crucible::SwitchEnvironment(),
+                                                   crucible::QsaKvLayoutFromEnv());
   // The same-second proof's states have their own folder; the default identity does not change.
   if (write_delay_ms) settings.push_back("write_delay_ms=" + std::to_string(write_delay_ms));
   if (!lora_sha256.empty()) settings.push_back("lm_head_lora=" + lora_sha256);

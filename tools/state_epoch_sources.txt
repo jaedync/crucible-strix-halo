@@ -12,3 +12,4 @@ engine/runtime/retained_prefix.h
 engine/runtime/sequence_state.h
 engine/runtime/state_disk.h
 engine/runtime/spec_span.h
+engine/layers/cache_storage.h

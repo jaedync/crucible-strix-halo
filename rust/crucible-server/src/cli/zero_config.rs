@@ -56,6 +56,7 @@ pub struct PreFlightFlags {
     pub has_host_reserve: bool,
     pub explicit_host_reserve_mib: Option<i64>,
     pub has_dflash: bool,
+    pub kv_cache_dtype: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +143,10 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                         inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
                 }
                 "--dflash" => flags.has_dflash = true,
+                "--kv-cache-dtype" => {
+                    flags.kv_cache_dtype =
+                        inline.or_else(|| argv.get(i + 1).map(String::as_str)).map(str::to_string);
+                }
                 _ => {}
             }
             out.push(arg.clone());
@@ -255,7 +260,12 @@ pub fn prepare_serve_with(
 
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
     if !flags.no_auto_fit && !flags.serial {
-        let fp = uma_fit::measure_checkpoint(&ckpt);
+        let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
+        let exact = std::env::var("CRUCIBLE_EXACT").ok();
+        let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
+        let kv_word = flags.kv_cache_dtype.as_deref().or(env_kv.as_deref());
+        let kv_q8 = uma_fit::kv_q8_enabled(exact.as_deref(), kv_word);
+        let fp = uma_fit::measure_checkpoint_with_kv(&ckpt, compact_state, kv_q8);
         if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
             if fp.is_glm5next

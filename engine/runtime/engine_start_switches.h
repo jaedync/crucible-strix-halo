@@ -19,6 +19,7 @@ struct EngineStartSwitches {
   RowPolicy explicit_policy;
   bool hc_mix_hi = false;
   bool compact_state = true;
+  int qsa_kv_layout = kQsaKvLayoutFp16;
   RopeSetting rope;
 };
 
@@ -48,6 +49,7 @@ inline EngineStartSwitches ReadEngineStartSwitches(bool hc_wmma, int context) {
   }
   try {
     (void)QsaPoolBf16FromEnv(false);
+    s.qsa_kv_layout = QsaKvLayoutFromEnv();
   } catch (const std::invalid_argument& error) {
     SwitchFatal(error.what());
   }

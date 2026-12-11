@@ -54,6 +54,10 @@ inline void ValidateNumericsSwitches() {
       (void)ResolveQsaPoolBf16(v, false, false);
       continue;
     }
+    if (std::string_view(info.name) == "CRUCIBLE_QSA_KV_QUANT") {
+      (void)ResolveQsaKvQuant(v, false);
+      continue;
+    }
     if (std::string_view(info.default_value) != "off") continue;
     if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
     throw std::invalid_argument(std::string(info.name) + " needs 0 or 1");
@@ -85,5 +89,13 @@ inline bool QsaPoolBf16FromEnv(bool native_fp8_bf16) {
   ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_QSA_POOL_BF16");
   return ResolveQsaPoolBf16(raw, NumericsExact(), native_fp8_bf16);
+}
+
+// Runtime CRUCIBLE_QSA_KV_QUANT resolution: "fp16"/unset keeps FP16 K/V (kvl = 0), "q8" enables inline Q8_0-g32
+// K/V (kvl = 1, 272 B/head); CRUCIBLE_EXACT=1 forces fp16 (0) unconditionally while still rejecting invalid values.
+inline int QsaKvLayoutFromEnv() {
+  ValidateNumericsSwitches();
+  const char* raw = NumericsEnv("CRUCIBLE_QSA_KV_QUANT");
+  return ResolveQsaKvQuant(raw, NumericsExact());
 }
 }  // namespace crucible

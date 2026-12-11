@@ -17,11 +17,12 @@ namespace crucible {
 // The settings of the disk identity: the switches, the pack, the state format and the MTP slot rows. A saved state's
 // MTP rows must fit the slot that restores it: another MTP bound is another directory.
 inline std::vector<std::string> BatchStateDiskSettings(const std::string& checkpoint, int prefill_rows, bool vision,
-                                                       int mtp_rows, char** environ_list) {
+                                                       int mtp_rows, char** environ_list,
+                                                       int kv_layout = kQsaKvLayoutFp16) {
   auto settings = StateDiskSettings(environ_list, prefill_rows, vision);
   settings.push_back("pack=" + std::filesystem::path(checkpoint).lexically_normal().filename().string());
   settings.push_back("format=" + std::to_string(kStateVersion));
-  settings.push_back("kv_code=" + StateKvCode());  // the KV storage code and layout of the K and V rows
+  settings.push_back("kv_code=" + StateKvCode(kv_layout));  // the KV storage code and layout of the K and V rows
   settings.push_back("mtp_rows=" + std::to_string(mtp_rows));
   return settings;
 }
