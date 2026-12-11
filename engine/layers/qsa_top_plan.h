@@ -59,4 +59,21 @@ QSA_TOP_HOST_DEVICE constexpr bool QsaTopUsesTiledLong(int nb, bool has_scratch)
   return has_scratch && nb > kQsaTopMaxBlocks;
 }
 
+// Single-pass register top-512 selection for nb in (kQsaCandidates, kQsaTopMaxBlocks] (32K..256K ctx).
+// Qwen4 uses bit-exact QsaTopRegKernel down to the measured crossover on gfx1151, eliminating the
+// >32K 2-pass QsaTopPassKernel<1>+<2> cliff for decode/verify rows while keeping 2-pass where small
+// R needs cross-CU tile parallelism:
+//   - nb <= 16384 (~64K): all R >= 1 (1.31x-1.45x faster than 2-pass)
+//   - nb <= 49152 (~196K): R >= 4 (1.03x-1.58x faster)
+//   - nb <= 65536 (256K): R >= 6 (1.10x-1.33x faster)
+// Flash-Next (!QWEN4_MODEL_TARGET) keeps its existing R > 8 threshold untouched.
+QSA_TOP_HOST_DEVICE constexpr bool QsaTopUsesReg(int nb, int rows, bool qwen4_target) {
+  if (nb <= kQsaCandidates || nb > kQsaTopMaxBlocks) return false;
+  if (rows > 8) return true;
+  if (!qwen4_target) return false;
+  if (nb <= 16384) return rows >= 1;
+  if (nb <= 49152) return rows >= 4;
+  return rows >= 6;
+}
+
 }  // namespace crucible

@@ -443,6 +443,7 @@ class Engine {
 
   void Reset() {
     sequence_->Reset();
+    overlap_logits_.Clear();
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_) dflash2_->Reset();
 #endif
@@ -527,6 +528,7 @@ class Engine {
     DraftHead({}, true);
     draft_margin_ = INFINITY;
     overlap_.reset();
+    overlap_logits_.Clear();
     for (auto& mark : marks_) HIP_OK(hipEventDestroy(mark.first));
     marks_.clear();
     prof_ = false;
@@ -719,10 +721,16 @@ class Engine {
         Mtp(overlap_->Stacks(), tokens + 1, R - 1, mtp_pos, false);
         ids = overlap_->Finish(H_, R);
       }
+      overlap_logits_.Set(sequence_, sequence_->hist.size());
       FinishPleGather();
       return ids;
     }
+    overlap_logits_.Clear();
     return Head(m_.final_hc, P, R);
+  }
+
+  bool CanOverlapMtp(int mtp_pos, int R) const {
+    return OverlappingMtpWindowFits(mtp_pos, R, sequence_->mtp_capacity);
   }
 
   // One MTP step for R consecutive rows at MTP positions mpos..: inputs are
@@ -730,7 +738,8 @@ class Engine {
   // Leaves each row's stack in H(). By default only the last ID is scored;
   // earlier IDs are -1. score=false skips the head and returns no IDs.
   // A scored call with the last-row head leaves only the last row's stack in H() (row R - 1): the earlier rows
-  // skip the MoE half (see MtpLastRowMoe).
+  // populate only the MTP KV cache (see MtpLastRowMoe / MtpAttentionLastRow). An unscored call (score=false)
+  // populates only the MTP KV cache for all R rows (see MtpKvOnly).
   // CRUCIBLE_DRAFT_CHAIN lead (lead_keep set; DraftLead(), scored, the q block head): no host wait. The choice goes
   // to its own pinned slot (MtpLeadWait), the last row's stack to lead_keep (H() is scratch for every later pass),
   // and the call returns no IDs.
@@ -749,96 +758,28 @@ class Engine {
       throw std::logic_error("an MTP lead needs CRUCIBLE_DRAFT_CHAIN lead, a scored call and the q block head");
     EnsureMtpCache(*sequence_, mpos);
     const Plans& P = PlansFor(R);
+    const Plans& P1 = (R > 1) ? PlansFor(1) : P;
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_, tokens, R);
     profile_scope_ = "mtp:";
     Mark("start");
-    MtpPrepKernel<<<R, 1024>>>(m_.embed, tok_, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
-#ifdef QWEN4_MODEL_TARGET
-    if (m_.mtp.fe.IsBf16())
-      qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
-    if (m_.mtp.fh.IsBf16())
-      // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 ONCE for all streams!
-      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_, kHidden, mhp_, kHidden, nullptr, kStreams * R,
-                              false, false);
-    if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
-      RunGroup(P.mtp_in, true, true);
-#else
-    RunGroup(P.mtp_in, true, true);
-#endif
-    MtpFuseKernel<<<dim3(kWide / 256, R), 256>>>(mhp_, mep_, H_);
-    Mark("mtp_in");
-    if (MtpLastRowMoe(R, score)) {
-      BlockAttention(kLayers, m_.mtp.L, P.L[kLayers], R, mpos, 0, R);
-      // The last row's MoE half runs as a one-row pass on row 0, then its stack goes back to row R - 1.
-      float* const last_row = H_ + (size_t)(R - 1) * kWide;
-      HIP_OK(hipMemcpyAsync(H_, last_row, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
-      BlockMoe(kLayers, m_.mtp.L, PlansFor(1).L[kLayers], 1);
-      HIP_OK(hipMemcpyAsync(last_row, H_, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
-    } else {
-      Block(kLayers, m_.mtp.L, P.L[kLayers], R, mpos, 0, R);
+    MtpInputFusion(P, tok_, stacks, R);
+    if (MtpKvOnly(R, score)) {
+      MtpAttentionKvOnly(m_.mtp.L, P.L[kLayers], R, mpos);
+      lookahead_.Stop();
+      Collect();
+      return {};
     }
+    RunMtpBlock(P, P1, R, mpos, MtpLastRowMoe(R, score), true);
     if (!score) {
       lookahead_.Stop();
       Collect();
       return {};
     }
     if (!draft_last_only_) return Head(m_.mtp.mixer, P, R, true);
-    const Hc& hc = m_.mtp.mixer;
     const float* last = H_ + (size_t)(R - 1) * kWide;
-    if (hc_wmma_) {
-#ifdef QWEN4_MODEL_TARGET
-      if (hc.q8.fn)
-        qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, last, 1, x_, nullptr, hcw_);
-      else
-#endif
-      HcW2Launch(hc.fn, hc.fnf, hc.M, hc.up, hc.upf, hc.w1, last, 1, x_, nullptr, hcw_, ++hcw_epoch_, hc.q8);
-    } else {
-      HcDotsKernel<1><<<((hc.M + 1) * kStreams + 7) / 8, 256>>>(hc.fn, hc.M, last, dots_, ss_);
-      Mark("hc_dots");
-      HcMixKernel<1><<<kHidden / 16, 256>>>(hc.up, hc.w1, dots_, hc.M, ss_, last, x_, nullptr);
-    }
-    Mark("hc_mix");
-#ifdef QWEN4_MODEL_TARGET
-    const bool bf16_dense = bf16_draft_active_ && bf16_draft_dense_;
-#else
-    const bool bf16_dense = false;
-#endif
-    const bool dense_head = (draft_dense_ != nullptr || bf16_dense) && !full_head;
-    const bool block_head = draft_blocks_ && !dense_head && !full_head;
-    const Group& head = block_head ? draft_group_ : PlansFor(1).head;
-#ifdef QWEN4_MODEL_TARGET
-    const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
-#else
-    const bool bf16_q_head = false;
-#endif
-    const bool q_head = (block_head && draft_q_) || bf16_q_head;
     DraftChoice* const out_choice = lead_keep ? choice_lead_ : choice_;
-#ifdef QWEN4_MODEL_TARGET
-    if (m_.head.IsBf16()) {
-      if (bf16_q_head)
-        bf16_draft_q_->Score(x_, xh_, 1, logits_, draft_blocks_, out_choice);
-      else if (dense_head)
-        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_size_, x_, kHidden, logits_, kVocab, 1, true);
-      else if (block_head)
-        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_head_.O, x_, kHidden, logits_, kVocab, 1,
-                                     false);
-      else
-        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
-    } else
-#endif
-    if (dense_head) {
-      LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
-      DraftDenseGemvKernel<<<(draft_size_ + 7) / 8, 256>>>(draft_dense_, head.jobs[0].xh, logits_, draft_size_);
-    } else if (q_head) {
-      LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
-      draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
-    } else RunGroup(head, true, true);
-    if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
-      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
-    if (!q_head)
-      DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
-                                    full_head ? nullptr : draft_blocks_, out_choice, dense_head);
+    MtpScoreLastRow(last, full_head, out_choice);
     if (lead_keep) {
       HIP_OK(hipMemcpyAsync(lead_keep, last, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
       Mark("draft_head");
@@ -859,11 +800,66 @@ class Engine {
     return out;
   }
 
+  // GPU-resident MTP draft chain: runs `steps` consecutive greedy draft steps on the GPU with one D2H readback.
+  // Step 0 catches up `rc` rows at `mpos` (KV-only for 0..rc-2, full R=1 for rc-1); steps 1..steps-1 chain directly
+  // from device choice_[k-1].token and H_[0] with zero intermediate H2D/D2D/D2H syncs. Leaves step `steps-1`'s stack
+  // in H()[0] so callers may extend the chain if needed.
+  std::vector<DraftChoice> MtpChainGpu(const float* stacks, const int* tokens, int rc, int mpos, int steps,
+                                       bool full_head = false) {
+    InPrefillScope decode_scope(in_prefill_, false);
+    if (steps < 1 || steps > kMaxRows || rc < 1 || rc > kMaxRows) {
+      std::fprintf(stderr, "invalid MTP chain parameters\n");
+      std::exit(2);
+    }
+    if (!ContextRowsFit(mpos, rc + steps - 1, sequence_->mtp_capacity, kMaxRows + kMaxRows)) {
+      std::fprintf(stderr, "MTP context full or invalid chain length\n");
+      std::exit(1);
+    }
+    if (!ValidTokenIds(std::span(tokens, rc), kVocab)) {
+      std::fprintf(stderr, "token IDs must be in [0, %d)\n", kVocab);
+      std::exit(2);
+    }
+    if (!draft_last_only_ || ecount_ || !batch_streams_.empty() || VerificationSpansActive()) {
+      std::fprintf(stderr, "MtpChainGpu requires single-stream last-row greedy drafting\n");
+      std::exit(2);
+    }
+    EnsureMtpCache(*sequence_, mpos);
+    const Plans& P = PlansFor(rc);
+    const Plans& P1 = (rc > 1) ? PlansFor(1) : P;
+    lookahead_.Start(P1.policy);
+    host_tokens_.CopyTo(tok_, tokens, rc);
+    profile_scope_ = "mtp:";
+    Mark("start");
+    // Step 0: rc catch-up rows (0..rc-2 KV-only, rc-1 full R=1 on row 0).
+    MtpInputFusion(P, tok_, stacks, rc);
+    RunMtpBlock(P, P1, rc, mpos, rc > 1, false);
+    MtpScoreLastRow(H_, full_head, choice_);
+    Mark("draft_head");
+    // Steps 1..steps-1: R=1 directly from device choice_[k-1].token and H_[0].
+    for (int k = 1; k < steps; ++k) {
+      MtpInputFusion(P1, &choice_[k - 1].token, H_, 1);
+      RunMtpBlock(P1, P1, 1, mpos + rc + k - 1, false, false);
+      MtpScoreLastRow(H_, full_head, choice_ + k);
+      Mark("draft_head");
+    }
+    lookahead_.Stop();
+    Collect();
+    std::vector<DraftChoice> out(static_cast<size_t>(steps));
+    HIP_OK(hipMemcpy(out.data(), choice_, sizeof(DraftChoice) * static_cast<size_t>(steps), hipMemcpyDeviceToHost));
+    draft_margin_ = out.back().margin;
+    return out;
+  }
+
+  // An unscored single-stream MTP call (overlap catch-up, warmup, flush) only populates the MTP KV/index cache.
+  bool MtpKvOnly(int R, bool score) const {
+    return !score && R >= 1 && R <= kMaxRows && !ecount_ && batch_streams_.empty() && !VerificationSpansActive();
+  }
+
   // A scored call with the last-row head reads only the last row after the MTP layer: the HC mixer and the draft head
-  // take row R - 1, and every caller chains from that row's stack. So the MoE half of the earlier (catch-up) rows is
-  // dead work; their attention half still runs, because it writes their MTP cache rows. The expert counter keeps
-  // the R-row pass, so its MTP counts stay those of every row. The draft choice may differ in the last bits (another
-  // MoE kernel); verification commits the target's tokens, so the output does not change.
+  // take row R - 1, and every caller chains from that row's stack. Catch-up rows 0..R-2 populate only the MTP KV/index
+  // cache (skipping q_proj, QSA select/attn, o_proj, and MoE); row R - 1 runs full R = 1 attention and MoE. The expert
+  // counter keeps the R-row pass, so its MTP counts stay those of every row. Verification commits the target's tokens,
+  // so the output does not change.
   bool MtpLastRowMoe(int R, bool score) const {
     return score && draft_last_only_ && R > 1 && !ecount_ && batch_streams_.empty() && !VerificationSpansActive();
   }
@@ -992,6 +988,7 @@ class Engine {
                             ldh * sizeof(float), kWide * sizeof(float), rows, hipMemcpyDeviceToDevice, 0));
   }
   void Truncate(size_t n) {
+    overlap_logits_.Clear();
     const std::string state_error = sequence_->retained.Truncate(n);
     if (!state_error.empty()) {
       std::fprintf(stderr, "truncate state error: %s; use Reset() to start a new sequence\n", state_error.c_str());
@@ -1154,7 +1151,10 @@ class Engine {
   std::vector<float> CopyLogits(int rows, int first = 0) const {
     if (rows < 1 || first < 0 || rows + first > kPackedRows)
       throw std::runtime_error("invalid sampling logit rows");
-    const float* host = HostLogits(logits_ + size_t(first) * kVocab, size_t(rows) * kVocab);
+    const bool from_overlap =
+        overlap_ && overlap_logits_.Matches(sequence_, sequence_->hist.size(), rows, first, kMaxRows);
+    const float* base = from_overlap ? overlap_->Logits() : logits_;
+    const float* host = HostLogits(base + size_t(first) * kVocab, size_t(rows) * kVocab);
     return {host, host + size_t(rows) * kVocab};
   }
   // One staging buffer for sampled logits: a pinned allocation and free per copy cost more than the copy.
@@ -1395,6 +1395,8 @@ class Engine {
 
   struct LayerGroups {
     Group a_in, a_out, gu, dn;
+    // MTP layer (li == kLayers, R <= kMaxRows): KV+indexer-only input projection for catch-up rows, and R=1 q_proj.
+    Group a_in_kv, a_in_q;
 #ifdef QWEN4_MODEL_TARGET
     // Spill-free fused WMMA plan for R > 16 dense attention input projections (0 new kernels/scratch).
     PrefillLinear a_in_wmma;
@@ -1469,10 +1471,13 @@ class Engine {
   // item_blocks: column blocks per item (MoeFusedKernel<..., C> needs 8 * C).
   // poff0, xoff0: the group's first partial float and first xh half.
   void Build(Group& g, std::vector<LinJob> jobs, int R, bool fixedS, size_t poff0 = 0,
-             const std::vector<int>& front_s = {}, int item_blocks = 8, int shared_job = -1, size_t xoff0 = 0) {
+             const std::vector<int>& front_s = {}, int item_blocks = 8, int shared_job = -1, size_t xoff0 = 0,
+             bool use_front_splits = false) {
     std::vector<std::pair<int, int>> io;
     for (const LinJob& j : jobs) io.push_back({j.I, j.O});
-    const std::vector<int> splits = fixedS ? std::vector<int>(jobs.size(), 1) : DecodeSplits(io);
+    const bool pin_front = use_front_splits && !fixedS && !front_s.empty() && front_s[0] > 0;
+    const std::vector<int> splits = fixedS ? std::vector<int>(jobs.size(), 1)
+                                           : (pin_front ? front_s : DecodeSplits(io));
     for (size_t ji = 0; ji < jobs.size(); ++ji) jobs[ji].S = splits[ji];
     const RowPolicy policy = ResolveRowPolicy(R, m_.head.K, m_.L[0].moe.experts[0].K[0]);
     g.fuse = fixedS ? 0 : policy.fuse;
@@ -1914,6 +1919,143 @@ class Engine {
     BlockMoe(li, L, G, R);
   }
 
+  // Scores the last row stack at `last` through the MTP mixer and active draft head, writing `out_choice`.
+  void MtpScoreLastRow(const float* last, bool full_head, DraftChoice* out_choice) {
+    const Hc& hc = m_.mtp.mixer;
+    if (hc_wmma_) {
+#ifdef QWEN4_MODEL_TARGET
+      if (hc.q8.fn)
+        qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, last, 1, x_, nullptr, hcw_);
+      else
+#endif
+      HcW2Launch(hc.fn, hc.fnf, hc.M, hc.up, hc.upf, hc.w1, last, 1, x_, nullptr, hcw_, ++hcw_epoch_, hc.q8);
+    } else {
+      HcDotsKernel<1><<<((hc.M + 1) * kStreams + 7) / 8, 256>>>(hc.fn, hc.M, last, dots_, ss_);
+      Mark("hc_dots");
+      HcMixKernel<1><<<kHidden / 16, 256>>>(hc.up, hc.w1, dots_, hc.M, ss_, last, x_, nullptr);
+    }
+    Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+    const bool bf16_dense = bf16_draft_active_ && bf16_draft_dense_;
+#else
+    const bool bf16_dense = false;
+#endif
+    const bool dense_head = (draft_dense_ != nullptr || bf16_dense) && !full_head;
+    const bool block_head = draft_blocks_ && !dense_head && !full_head;
+    const Group& head = block_head ? draft_group_ : PlansFor(1).head;
+#ifdef QWEN4_MODEL_TARGET
+    const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
+#else
+    const bool bf16_q_head = false;
+#endif
+    const bool q_head = (block_head && draft_q_) || bf16_q_head;
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.head.IsBf16()) {
+      if (bf16_q_head)
+        bf16_draft_q_->Score(x_, xh_, 1, logits_, draft_blocks_, out_choice);
+      else if (dense_head)
+        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_size_, x_, kHidden, logits_, kVocab, 1, true);
+      else if (block_head)
+        qwen4::LaunchBf16DraftLinear(m_.head.bf16, draft_blocks_, draft_head_.O, x_, kHidden, logits_, kVocab, 1,
+                                     false);
+      else
+        qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, 1, false, false);
+    } else
+#endif
+    if (dense_head) {
+      LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
+      DraftDenseGemvKernel<<<(draft_size_ + 7) / 8, 256>>>(draft_dense_, head.jobs[0].xh, logits_, draft_size_);
+    } else if (q_head) {
+      LinInKernel<<<(head.nin + 7) / 8, 256>>>(head.d_jobs, head.d_in, head.nin);
+      draft_q_->Score(head.jobs[0].xh, 1, logits_, draft_blocks_, out_choice);
+    } else RunGroup(head, true, true);
+    if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
+      crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
+    if (!q_head)
+      DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
+                                    full_head ? nullptr : draft_blocks_, out_choice, dense_head);
+  }
+
+  // Runs the MTP input fusion (embed + stack -> H_) for R rows reading device token IDs `d_tok` and stacks `stacks`.
+  void MtpInputFusion(const Plans& P, const int* d_tok, const float* stacks, int R) {
+    MtpPrepKernel<<<R, 1024>>>(m_.embed, d_tok, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
+#ifdef QWEN4_MODEL_TARGET
+    if (m_.mtp.fe.IsBf16())
+      qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
+    if (m_.mtp.fh.IsBf16())
+      // mN_ and mhp_ store [R][kStreams][kHidden] contiguously -> read m_.mtp.fh.bf16 ONCE for all streams!
+      qwen4::LaunchBf16Linear(m_.mtp.fh.bf16, kHidden, kHidden, mN_, kHidden, mhp_, kHidden, nullptr, kStreams * R,
+                              false, false);
+    if (!m_.mtp.fe.IsBf16() || !m_.mtp.fh.IsBf16())
+      RunGroup(P.mtp_in, true, true);
+#else
+    RunGroup(P.mtp_in, true, true);
+#endif
+    MtpFuseKernel<<<dim3(kWide / 256, R), 256>>>(mhp_, mep_, H_);
+    Mark("mtp_in");
+  }
+
+  // KV-only MTP catch-up for all R rows at `mpos`: skips q_proj, QSA select/attn, o_proj, and MoE.
+  void MtpAttentionKvOnly(const Layer& L, const LayerGroups& G, int R, int mpos) {
+    HcRead(L.hca, R, false);
+    Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+    if (L.qsa.k.IsBf16()) {
+      qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
+      qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, x_, kHidden, idx_, kQsaIdxWidth, nullptr, R,
+                              false, false);
+    } else
+#endif
+    RunGroup(G.a_in_kv, true, true);
+    Mark("qsa_proj");
+    const QsaArgs a = QsaRow(kLayers, L, G, R, mpos, *sequence_, 0);
+    crucible::prefill::LaunchQsaPrefillCache(a, nullptr, true);
+    Mark("qsa_core");
+  }
+
+  // Scored multi-row MTP attention (R > 1): rows 0..R-2 populate MTP KV/index cache only; row R-1 runs full R=1 QSA
+  // attention and o_proj on row 0, leaving its post-attention stack in H_[0].
+  void MtpAttentionLastRow(const Layer& L, const LayerGroups& G, const LayerGroups& G1, int R, int mpos) {
+    HcRead(L.hca, R, true);
+    Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+    const bool bf16_attn = L.qsa.q.IsBf16();
+    if (bf16_attn) {
+      qwen4::LaunchBf16FusedProj2(L.qsa.k.bf16, kQsaKvWidth, k_, L.qsa.v.bf16, kQsaKvWidth, v_, x_, kHidden, R);
+      qwen4::LaunchBf16Linear(L.qsa.idx.bf16, kQsaIdxWidth, kHidden, x_, kHidden, idx_, kQsaIdxWidth, nullptr, R,
+                              false, false);
+    } else
+#endif
+    RunGroup(G.a_in_kv, true, true);
+    HIP_OK(hipMemcpyAsync(x_, x_ + (size_t)(R - 1) * kHidden, sizeof(float) * kHidden, hipMemcpyDeviceToDevice, 0));
+    HIP_OK(hipMemcpyAsync(post_, post_ + (size_t)(R - 1) * kStreams, sizeof(float) * kStreams, hipMemcpyDeviceToDevice,
+                          0));
+    HIP_OK(hipMemcpyAsync(H_, H_ + (size_t)(R - 1) * kWide, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_attn)
+      qwen4::LaunchBf16Linear(L.qsa.q.bf16, kQsaQWidth, kHidden, x_, kHidden, q_, kQsaQWidth, nullptr, 1, false, false);
+    else
+#endif
+    RunGroup(G1.a_in_q, true, true);
+    Mark("qsa_proj");
+    const QsaArgs kv_a = QsaRow(kLayers, L, G, R - 1, mpos, *sequence_, 0);
+    crucible::prefill::LaunchQsaPrefillCache(kv_a, nullptr, true);
+    QsaArgs last_a = QsaRow(kLayers, L, G1, 1, mpos + R - 1, *sequence_, 0);
+    last_a.k = k_ + (size_t)(R - 1) * kQsaKvWidth;
+    last_a.v = v_ + (size_t)(R - 1) * kQsaKvWidth;
+    last_a.idx = idx_ + (size_t)(R - 1) * kQsaIdxWidth;
+    QsaCoreOneRow(kLayers, last_a);
+    Mark("qsa_core");
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_attn)
+      qwen4::LaunchBf16Linear(L.qsa.o.bf16, kHidden, L.qsa.o.I, G1.a_out.jobs[0].xh, L.qsa.o.I, H_, kWide, post_, 1,
+                              true, true);
+    else
+#endif
+    RunGroup(G1.a_out, false, true);
+    Mark("qsa_oproj");
+  }
+
   // The attention half of Block: HC read, projections, attention core and output projection into H().
   // Block sets abl_now_ for layer li < kLayers; the scored MTP catch-up (li == kLayers) has no ablation: AblAttn is null there.
   void BlockAttention(int li, const Layer& L, const LayerGroups& G, int R, int pos0, int replay, int commit) {
@@ -2275,8 +2417,25 @@ class Engine {
 #endif
   }
 
+  // Single one-layer MTP block driver shared by Mtp() and MtpChainGpu().
+  // When last_row_moe is true (R > 1), rows 0..R-2 populate MTP KV/index cache only and row R-1 runs R=1 QSA + MoE
+  // into H_[0] (optionally copied to H_[R-1]); otherwise runs full Block(kLayers, ...) for all R rows.
+  void RunMtpBlock(const Plans& P, const Plans& P1, int R, int mpos, bool last_row_moe, bool copy_last_row) {
+    if (last_row_moe) {
+      MtpAttentionLastRow(m_.mtp.L, P.L[kLayers], P1.L[kLayers], R, mpos);
+      BlockMoe(kLayers, m_.mtp.L, P1.L[kLayers], 1);
+      if (copy_last_row) {
+        float* const last_row = H_ + (size_t)(R - 1) * kWide;
+        HIP_OK(hipMemcpyAsync(last_row, H_, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
+      }
+    } else {
+      Block(kLayers, m_.mtp.L, P.L[kLayers], R, mpos, 0, R);
+    }
+  }
+
   // draft: the MTP head, whose rows only propose (sampling::ReplaceNonfiniteDraftIds); else a target head.
   std::vector<int> Head(const Hc& mixer, const Plans& P, int R, bool draft = false) {
+    overlap_logits_.Clear();
     HcRead(mixer, R, false);
     Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
@@ -2354,6 +2513,18 @@ class Engine {
           Job(L.qsa.idx, x_, kHidden, idx_, kQsaIdxWidth, kEpiStore, nullptr, N)};
       const std::vector<int> a_in_front{L.qsa.q.front_s, L.qsa.k.front_s, L.qsa.v.front_s, L.qsa.idx.front_s};
       Build(G.a_in, a_in_jobs, N, false, 0, a_in_front);
+      if (li == kLayers && R <= kMaxRows) {
+        std::vector<LinJob> kv_jobs{
+            Job(L.qsa.k, x_, kHidden, k_, kQsaKvWidth, kEpiStore, nullptr, N),
+            Job(L.qsa.v, x_, kHidden, v_, kQsaKvWidth, kEpiStore, nullptr, N),
+            Job(L.qsa.idx, x_, kHidden, idx_, kQsaIdxWidth, kEpiStore, nullptr, N)};
+        const std::vector<int> kv_front{L.qsa.k.front_s, L.qsa.v.front_s, L.qsa.idx.front_s};
+        Build(G.a_in_kv, kv_jobs, N, false, 0, kv_front, 8, -1, 0, true);
+        if (R == 1) {
+          Build(G.a_in_q, {Job(L.qsa.q, x_, kHidden, q_, kQsaQWidth, kEpiStore, nullptr, 1)}, 1, false, 0,
+                {L.qsa.q.front_s}, 8, -1, 0, true);
+        }
+      }
 #ifdef QWEN4_MODEL_TARGET
       if (CanUseVerifyWmma(a_in_jobs, a_in_front))
         G.a_in_wmma.Build(a_in_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_,
@@ -2763,6 +2934,9 @@ class Engine {
 
   template <int R>
   void HcReadR(const Hc& hc, bool inject, int offset = 0, float* rows = nullptr) {
+    // Clearing on final_hc invalidates overlap_logits_ for Prefill() and PrefillBatch() head paths too;
+    // overlapped Forward() sets overlap_logits_ only after overlap_->Finish().
+    if (&hc == &m_.final_hc) overlap_logits_.Clear();
     // offset selects one row block of a prefill chunk (the final HC); rows, when set, holds that block's stacks
     // (a bulk chunk's rows stay in pf_H_).
     float* h = rows ? rows : H_ + (size_t)offset * kWide;
@@ -3424,6 +3598,7 @@ class Engine {
   uint32_t* pdecode_bar_ = nullptr;
   uint32_t pdecode_gen_ = 0;
   bool overlap_active_ = false;
+  crucible::OverlapLogitsState overlap_logits_;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
   // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).

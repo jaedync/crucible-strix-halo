@@ -23,18 +23,38 @@ inline int DraftMarginBucket(float margin) {
 }
 inline constexpr std::array<float, kDraftBuckets> kDraftBucketPrior{0.35f, 0.43f, 0.51f, 0.75f, 0.87f, 0.94f,
                                                                    0.99f, 0.99f};
+// Pooled Qwen4-35B-A3B empirical acceptance by margin bucket (8 prompts, 788 draft observations on gfx1151):
+// draft 1 (k = 0, real trunk stack) vs chained MTP drafts (k >= 1, speculative MTP stack).
+inline constexpr std::array<float, kDraftBuckets> kQwen4DraftBucketPrior{0.34f, 0.68f, 0.78f, 0.83f, 0.88f, 0.87f,
+                                                                        0.94f, 0.98f};
+inline constexpr std::array<float, kDraftBuckets> kQwen4ChainBucketPrior{0.34f, 0.48f, 0.52f, 0.81f, 0.84f, 0.92f,
+                                                                        0.96f, 0.98f};
 
 // Verify time by row count (ms) and the cost of one MTP chain call. Only ratios matter for the rule.
 struct DraftCosts {
   std::array<float, kDraftValueRows + 1> verify_ms{};  // [R], R = 1..8
   float mtp_ms = 1.0f;
-  // Short-context single-stream defaults (3.05, forward_rows on the Strix Halo test host); serve may replace them.
+  // Short-context single-stream defaults (Flash-Next 3.05, Strix Halo test host); serve may replace them.
   static DraftCosts Default() {
     DraftCosts c;
     // forward_rows medians, Oct 6. R=7 runs an untuned row policy today.
     c.verify_ms = {0.f, 25.9f, 31.3f, 32.8f, 36.8f, 39.1f, 43.1f, 51.7f, 49.7f};
     c.mtp_ms = 1.3f;
     return c;
+  }
+  // Single-stream Qwen4-35B-A3B defaults (4.08bpw-hq, Strix Halo gfx1151, R=1..8 verify sweep).
+  static DraftCosts Qwen4() {
+    DraftCosts c;
+    c.verify_ms = {0.f, 15.2f, 17.6f, 19.9f, 22.1f, 24.2f, 26.0f, 27.7f, 29.6f};
+    c.mtp_ms = 0.80f;
+    return c;
+  }
+  static DraftCosts ForTarget() {
+#ifdef QWEN4_MODEL_TARGET
+    return Qwen4();
+#else
+    return Default();
+#endif
   }
   float StepMs(int drafts) const {
     return verify_ms[size_t(std::clamp(drafts + 1, 1, kDraftValueRows))] + mtp_ms * float(std::max(0, drafts));
@@ -44,30 +64,65 @@ struct DraftCosts {
 // Per-request acceptance by margin bucket: a prior from the static table plus decayed observations.
 class DraftCalibration {
  public:
-  explicit DraftCalibration(const std::array<float, kDraftBuckets>& prior = kDraftBucketPrior, float weight = 8.f, float decay = 0.98f)
-      : prior_(prior), weight_(weight), decay_(decay) {}
-  float P(int bucket) const {
+  explicit DraftCalibration(const std::array<float, kDraftBuckets>& prior = kDraftBucketPrior, float weight = 8.f,
+                            float decay = 0.98f, bool separate_chain = false,
+                            const std::array<float, kDraftBuckets>& chain_prior = kDraftBucketPrior)
+      : prior_(prior),
+        chain_prior_(separate_chain ? chain_prior : prior),
+        weight_(weight),
+        decay_(decay),
+        separate_chain_(separate_chain) {}
+  static DraftCalibration ForTarget() {
+#ifdef QWEN4_MODEL_TARGET
+    return DraftCalibration(kQwen4DraftBucketPrior, 4.f, 0.98f, true, kQwen4ChainBucketPrior);
+#else
+    return DraftCalibration();
+#endif
+  }
+  float P(int bucket, int step = 0) const {
     const size_t b = size_t(std::clamp(bucket, 0, kDraftBuckets - 1));
+    if (separate_chain_ && step > 0)
+      return std::clamp((chain_hits_b_[b] + weight_ * chain_prior_[b]) / (chain_trials_b_[b] + weight_), 0.02f, 0.995f);
     return std::clamp((hits_[b] + weight_ * prior_[b]) / (trials_[b] + weight_), 0.02f, 0.995f);
   }
   // Acceptance of a draft whose margin is not known yet: the request's recent mean.
   float Mean() const { return std::clamp((all_hits_ + weight_ * 0.75f) / (all_trials_ + weight_), 0.02f, 0.995f); }
+  // Acceptance of a chained draft (k >= 1), shrunk toward Mean() until chain observations accumulate.
+  float ChainMean() const {
+    const float prior_mean = Mean();
+    const float w = 4.f;
+    return std::clamp((chain_hits_ + w * prior_mean) / (chain_trials_ + w), 0.02f, 0.995f);
+  }
+  // Expected acceptance for computing the next chained draft (k >= 1).
+  // Uses ChainMean() across all k >= 1 observations to avoid cold-start lockout at deeper steps.
+  float NextMean(int /*next_step*/) const { return ChainMean(); }
   // One verified chain: drafts [0, accepted) matched; draft `accepted` (if proposed) did not. Later drafts were not
   // observed, because acceptance stops at the first mismatch.
   template <class Buckets> void Observe(const Buckets& buckets, int proposed, int accepted) {
     for (int k = 0; k < proposed && k <= accepted; ++k) {
       const size_t b = size_t(std::clamp(int(buckets[size_t(k)]), 0, kDraftBuckets - 1));
       const float hit = k < accepted ? 1.f : 0.f;
-      hits_[b] = hits_[b] * decay_ + hit;
-      trials_[b] = trials_[b] * decay_ + 1.f;
+      if (separate_chain_ && k > 0) {
+        chain_hits_b_[b] = chain_hits_b_[b] * decay_ + hit;
+        chain_trials_b_[b] = chain_trials_b_[b] * decay_ + 1.f;
+      } else {
+        hits_[b] = hits_[b] * decay_ + hit;
+        trials_[b] = trials_[b] * decay_ + 1.f;
+      }
       all_hits_ = all_hits_ * decay_ + hit;
       all_trials_ = all_trials_ * decay_ + 1.f;
+      if (k > 0) {
+        chain_hits_ = chain_hits_ * decay_ + hit;
+        chain_trials_ = chain_trials_ * decay_ + 1.f;
+      }
     }
   }
 
  private:
-  std::array<float, kDraftBuckets> prior_, hits_{}, trials_{};
+  std::array<float, kDraftBuckets> prior_, chain_prior_, hits_{}, trials_{}, chain_hits_b_{}, chain_trials_b_{};
   float weight_, decay_, all_hits_ = 0.f, all_trials_ = 0.f;
+  float chain_hits_ = 0.f, chain_trials_ = 0.f;
+  bool separate_chain_ = false;
 };
 
 // The growing chain of one step.

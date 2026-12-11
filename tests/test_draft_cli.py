@@ -33,6 +33,7 @@ class DraftPreflightTest(unittest.TestCase):
             for extra in (["--draft-margin", "nan"], ["--draft-margin", "inf"],
                           ["--draft-margin", "-1"], ["--lookup", "8"],
                           ["--lookup-min", "0"], ["--draft-overlap", "2"],
+                          ["--draft-value", "2"], ["--draft-value", "-1"],
                           ["--draft-last-head", "2"], ["--draft-head", "bad"],
                           ["--draft-head", "full", "--draft-adapt", "1"],
                           ["--draft-head-auto", "2"], ["--draft-head-auto", "-1"],

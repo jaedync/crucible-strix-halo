@@ -174,7 +174,35 @@ void TestDispatch() {
   }
   assert(!QsaTopUsesTiledLong(65536, true));
   assert(!QsaTopUsesTiledLong(8192, true));
-  std::puts("PASS: dispatch routes nb > 65536 (512K, 1M, 2M) to tiled long path when scratch is present");
+
+  // Single-pass QsaTopRegKernel dispatch across (8192, 65536] for Qwen4 vs Flash-Next.
+  for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16}) {
+    assert(!QsaTopUsesReg(8192, r, true));
+    assert(!QsaTopUsesReg(8192, r, false));
+    assert(!QsaTopUsesReg(65537, r, true));
+    assert(!QsaTopUsesReg(65537, r, false));
+  }
+  for (int nb : {8193, 10860, 16384}) {
+    for (int r = 1; r <= 8; ++r) {
+      assert(QsaTopUsesReg(nb, r, true));
+      assert(!QsaTopUsesReg(nb, r, false));
+    }
+    assert(QsaTopUsesReg(nb, 9, true));
+    assert(QsaTopUsesReg(nb, 9, false));
+  }
+  for (int nb : {16385, 32768, 43883, 49152}) {
+    for (int r = 1; r <= 3; ++r) assert(!QsaTopUsesReg(nb, r, true));
+    for (int r = 4; r <= 8; ++r) assert(QsaTopUsesReg(nb, r, true));
+    for (int r = 1; r <= 8; ++r) assert(!QsaTopUsesReg(nb, r, false));
+    assert(QsaTopUsesReg(nb, 9, false));
+  }
+  for (int nb : {49153, 65536}) {
+    for (int r = 1; r <= 5; ++r) assert(!QsaTopUsesReg(nb, r, true));
+    for (int r = 6; r <= 8; ++r) assert(QsaTopUsesReg(nb, r, true));
+    for (int r = 1; r <= 8; ++r) assert(!QsaTopUsesReg(nb, r, false));
+    assert(QsaTopUsesReg(nb, 9, false));
+  }
+  std::puts("PASS: dispatch routes tiled long (>65536) and Qwen4/Flash-Next single-pass reg (8193..65536)");
 }
 
 void TestSingleRowEquivalence() {

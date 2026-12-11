@@ -48,10 +48,21 @@ int main() {
   assert(!defaults.draft_q_set && defaults.policy.draft_q == 0.3f);
   const auto request = ParseServeRequest(R"({"ids":[1],"max_tokens":1})", 32);
   assert(request.spec == 7 && request.draft_q == 0.3f && request.draft_head == "64k" && request.mtp_prefix == 4096);
+#ifdef QWEN4_MODEL_TARGET
+  assert(request.draft_value == 1);
+#else
+  assert(request.draft_value == 0);
+#endif
   const auto inherited = ParseServeRequest(R"({"ids":[1],"max_tokens":1})", 32, serial.policy);
-  assert(inherited.spec == 0 && inherited.mtp_prefix == 0 && inherited.draft_head == "full");
+  assert(inherited.spec == 0 && inherited.mtp_prefix == 0 && inherited.draft_head == "full" &&
+         inherited.draft_value == 0);
   const auto override = ParseServeRequest(R"({"ids":[1],"max_tokens":1,"spec":2,"draft_head":"full","draft_q":0,"mtp_prefix":0,"draft_adapt":0})", 32);
-  assert(override.spec == 2 && override.draft_head == "full" && override.draft_q == 0 && override.mtp_prefix == 0);
+  assert(override.spec == 2 && override.draft_head == "full" && override.draft_q == 0 && override.mtp_prefix == 0 &&
+         override.draft_value == 0);
+  const auto q_override = ParseServeRequest(R"({"ids":[1],"max_tokens":1,"draft_q":0.45})", 32);
+  assert(q_override.draft_q == 0.45 && q_override.draft_value == 0);
+  const auto val_keep = ParseServeRequest(R"({"ids":[1],"max_tokens":1,"draft_q":0.3,"draft_value":1})", 32);
+  assert(val_keep.draft_q == 0.3 && val_keep.draft_value == 1);
   for (auto args : {std::initializer_list<const char*>{"--spec", "8"}, {"--ctx", "32junk"}, {"--spec", "-1"},
                     {"--draft-q", "nan"}, {"--draft-q", "1.1"}, {"--draft-head", "bad"}, {"--mtp-prefix", "262145"},
                     {"--mtp-prefix", "-1"}, {"--draft-adapt", "2"}, {"--draft-head", "full", "--draft-adapt", "1"},

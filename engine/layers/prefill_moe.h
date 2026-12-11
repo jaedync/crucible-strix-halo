@@ -741,12 +741,21 @@ __global__ void __launch_bounds__(256) PrefillMoeMidKernel(PrefillMoe a) {
 // without the ds_bpermute round trips; the combine calls it with whole waves.
 __device__ __forceinline__ void LinOutBlockHalf(const LinJob& j, int r, int blk, float v[4]) {
   const int c0 = blk * 128 + (threadIdx.x & 31) * 4;
-  const __half* p = reinterpret_cast<const __half*>(j.partial) + (size_t)r * j.O + c0;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) v[i] = 0.f + __half2float(p[i]);
+  const uint2 pw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(j.partial) + (size_t)r * j.O + c0);
+  const uint2 sw = *reinterpret_cast<const uint2*>(&j.svh[c0]);
+  const float2 p01 = __half22float2(*reinterpret_cast<const __half2*>(&pw.x));
+  const float2 p23 = __half22float2(*reinterpret_cast<const __half2*>(&pw.y));
+  v[0] = 0.f + p01.x;
+  v[1] = 0.f + p01.y;
+  v[2] = 0.f + p23.x;
+  v[3] = 0.f + p23.y;
   Wht128Dpp(v);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * __half2float(j.svh[c0 + i]);
+  const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sw.x));
+  const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sw.y));
+  v[0] *= kHadNorm * s01.x;
+  v[1] *= kHadNorm * s01.y;
+  v[2] *= kHadNorm * s23.x;
+  v[3] *= kHadNorm * s23.y;
 }
 
 // HALF: the down projection stored pd as fp16 (approved prefill numerics).
@@ -762,8 +771,8 @@ __global__ void __launch_bounds__(256) PrefillMoeCombineKernel(PrefillMoe a,
   float y[4]={};
   for (int k=0; k<kSlots; ++k) {
     const int pair=r*kTopK+k;
-    const int e=k<kTopK ? a.dispatch.selected[pair] : kExperts;
-    const int local=k<kTopK ? a.inverse[pair]-a.dispatch.offsets[e] : r;
+    const int e=k<kTopK ? PrefillUniform(a.dispatch.selected[pair]) : kExperts;
+    const int local=k<kTopK ? PrefillUniform(a.inverse[pair]-a.dispatch.offsets[e]) : r;
     float v[4];
     if constexpr (HALF) LinOutBlockHalf(a.down[e],local,blk,v);
     else LinOutBlock(a.down[e],local,blk,v);

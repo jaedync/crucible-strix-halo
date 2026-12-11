@@ -345,34 +345,50 @@
     return a;
   }
 
+  void QsaCoreOneRow(int li, const QsaArgs& a) {
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 0);
+#endif
+    if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+    else QsaPrepKernel<QsaArgs, 0, true, true, false><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+    LaunchQsaRetainRaw(a);
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 1);
+#endif
+    if ((a.pos0 + 1) / 4 > kSelBlocks) LaunchQsaSelect(a, qsa_scratch_);
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 2);
+#endif
+    QsaAttnTailKernel<<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
+#ifdef CRUCIBLE_QSA_TRACE
+    QsaTrace(li, 3);
+#endif
+    if (!warming_) CaptureQsa(a, li);
+  }
+
   void AttentionCore(int li, const Layer& L, const LayerGroups& G, int R, int pos0,
                      int replay, int commit, SequenceState& state, int row) {
     if (L.attn) {
       const QsaArgs a = QsaRow(li, L, G, R, pos0, state, row);
+      if (R == 1) {
+        QsaCoreOneRow(li, a);
+        return;
+      }
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 0);
 #endif
-      // At R = 1 Prep runs the pool and, below 2048 positions, the selection's result; the split attention
-      // merges in its own launch (QsaAttnTailKernel).
-      const bool tail = R == 1;
-      if (tail) {
-        if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
-        else QsaPrepKernel<QsaArgs, 0, true, true, false><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
-      } else {
-        QsaPrepKernel<<<dim3(kQsaPrepUnits, R), 256>>>(a);
-        if (a.c.pool_bf16) QsaPoolKernel<QsaArgs, true><<<1, 256>>>(a);
-        else QsaPoolKernel<QsaArgs, false><<<1, 256>>>(a);
-      }
+      QsaPrepKernel<<<dim3(kQsaPrepUnits, R), 256>>>(a);
+      if (a.c.pool_bf16) QsaPoolKernel<QsaArgs, true><<<1, 256>>>(a);
+      else QsaPoolKernel<QsaArgs, false><<<1, 256>>>(a);
       LaunchQsaRetainRaw(a);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 1);
 #endif
-      if (!tail || (pos0 + 1) / 4 > kSelBlocks) LaunchQsaSelect(a, qsa_scratch_);
+      LaunchQsaSelect(a, qsa_scratch_);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 2);
 #endif
-      if (tail) QsaAttnTailKernel<<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
-      else LaunchQsaAttn(a, qsa_scratch_);
+      LaunchQsaAttn(a, qsa_scratch_);
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 3);
 #endif

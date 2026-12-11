@@ -96,9 +96,13 @@ constexpr bool TileAStoresBankFree(int p) {
 // Switch (compile time): true puts plane 1 16 words past a whole plane (the A stores have no bank conflict);
 // false gives the old 32-word skew. Only LDS addresses change: the same bytes go to the same WMMA operands in the same
 // order, so the outputs are bitwise equal. MUT kTileMutPlane32 (bench only) is the old skew with the switch on.
-// OFF: the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%, below the kill line of
-// 1.25%, so the engine keeps the 32-word skew (the trunk device code).
+// OFF (Flash-Next; enabled on Qwen4): the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%,
+// below the kill line of 1.25%, so Flash-Next keeps the 32-word skew (the trunk device code).
+#ifdef QWEN4_MODEL_TARGET
+constexpr bool kTileAPlaneSkew16 = true;
+#else
 constexpr bool kTileAPlaneSkew16 = false;
+#endif
 constexpr int kTileMutPlane32 = 35;
 template <int MUT> constexpr int TileAPlane() {
   return 16 * kTileRm * 4 + (kTileAPlaneSkew16 && MUT != kTileMutPlane32 ? 16 : 32);
@@ -1168,11 +1172,13 @@ static_assert(kTileRm * 16 / 2 + 3 < kHidden / 16);
 constexpr int kPcRowWords = 16 * kTileRm;  // the X producer's source row table
 
 // The producer part of one item: p is the producer index (0 .. 2 S - 1), j the job of its side.
-template <int K, int S, int D, int MUT, int PRIO, class XP>
+// CH: active 32-row chunks (1..6), skipping dead A global loads & LDS writes on partial units.
+template <int K, int S, int D, int MUT, int PRIO, int CH = kPcChunks, class XP = PcNoXProd>
 __device__ __forceinline__ void PcProduce(const Exl3GemmJob& j, int m0, int b0, uint32_t* lds, int p, XP& xp) {
-  static_assert(D >= 1 && D <= 3);
+  static_assert(D >= 1 && D <= 3 && CH >= 1 && CH <= kPcChunks);
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr int T = TileDwords(K), kBuf = S * kTileBufWords, kU = D == 3 ? 6 : 2;  // unroll: lcm(2, D)
+  constexpr int kCh = CH;
   const int lane = threadIdx.x & 31, side = p >> 1, sub = p & 1, A = j.I / 16;
   const LaneWindow<K> win(lane);
   const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4, o2 = ((win.d0 + 2) % T) * 4;
@@ -1181,18 +1187,18 @@ __device__ __forceinline__ void PcProduce(const Exl3GemmJob& j, int m0, int b0, 
   const uint32_t xoff = (uint32_t)((c0 >> 1) * 32 + (c0 & 1) * 16);
   uint32_t* adst = lds + 2 * kBuf + side * kTileAWords + (c0 & 1) * TileAPlane<MUT>() + (c0 >> 1) * 4;
   uint32_t* bdst = lds + (side * 8 + kPcTiles * sub) * kGemmWaveWords;
-  U4 av[D][kPcChunks];
+  U4 av[D][kCh];
   uint32_t wr[D][kPcTiles][3];
   // Data step a (MUT 3 swaps steps 0 and 1). The A descriptor starts at the step's k block and holds its M rows, so
   // a row past M reads 0 (the present kernel: an offset past the X buffer); past the stream both descriptors are
   // empty. The weight descriptor of a tile starts at the step and holds the rest of the stream (TileBodyPipe F).
   const uint32_t abytes = j.M > m0 ? (uint32_t)(j.M - m0) * 32 : 0u;
-  auto load = [&](int a, U4 (&v)[kPcChunks], uint32_t (&r)[kPcTiles][3]) {
+  auto load = [&](int a, U4 (&v)[kCh], uint32_t (&r)[kPcTiles][3]) {
     const int s = TileStep<MUT>(a);
     const auto xr = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x + ((size_t)s * j.Xrows + m0) * 16),
                                s < A ? abytes : 0u);
 #pragma unroll
-    for (int q = 0; q < kPcChunks; ++q) v[q] = __builtin_amdgcn_raw_buffer_load_b128(xr, xoff + 1024 * q, 0, 0);
+    for (int q = 0; q < kCh; ++q) v[q] = __builtin_amdgcn_raw_buffer_load_b128(xr, xoff + 1024 * q, 0, 0);
     const uint32_t rest = s < A ? (uint32_t)(A - s) * T * 4 : 0u;
 #pragma unroll
     for (int n = 0; n < kPcTiles; ++n) {
@@ -1203,10 +1209,10 @@ __device__ __forceinline__ void PcProduce(const Exl3GemmJob& j, int m0, int b0, 
     }
   };
   // Data step -> LDS slot P: the A chunks, then the 4 decoded tiles.
-  auto put = [&](int P, const U4 (&v)[kPcChunks], const uint32_t (&r)[kPcTiles][3]) {
+  auto put = [&](int P, const U4 (&v)[kCh], const uint32_t (&r)[kPcTiles][3]) {
     uint32_t* ad = adst + P * S * kTileAWords;
 #pragma unroll
-    for (int q = 0; q < kPcChunks; ++q) *reinterpret_cast<U4*>(ad + 128 * q) = v[q];
+    for (int q = 0; q < kCh; ++q) *reinterpret_cast<U4*>(ad + 128 * q) = v[q];
 #pragma unroll
     for (int n = 0; n < kPcTiles; ++n) {
       __half2 h[4];
@@ -1481,12 +1487,14 @@ __device__ __forceinline__ void PcPairEpilogue(const PrefillMoe& a, int e, int M
 }
 
 // The barriers of TilePairEpilogue's rounds, for the producer waves (they do no epilogue work).
+template <bool EXTRA_SYNC = false>
 __device__ __forceinline__ void PcEpilogueIdle(int M, int m0) {
 #pragma unroll 1
   for (int q = 0; q < kTileRm / 2; ++q) {
     if (m0 + q * 32 >= M) break;
     __syncthreads();
     __syncthreads();
+    if constexpr (EXTRA_SYNC) __syncthreads();
   }
 }
 
@@ -1507,10 +1515,23 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
                                                   const GemmF8 (&acc)[kFatSlots][kTileCols], float* stage, int t) {
   const int lane = t & 31, w = __builtin_amdgcn_readfirstlane(t >> 5);
   const int side = (w >> 1) & 1, cg = w & 1, g = FatGroup<2>(w), c = b0 * 16 + lane * 4;
+#ifdef QWEN4_MODEL_TARGET
+  // Vectorized 64-bit scale loads (uint2 = 4 halves) and LDS-transposed coalesced uint4 xd stores.
+  constexpr int kXdLdsStride = 144;  // 72 dwords = +8 banks/row -> 0 bank conflicts on uint4 transpose
+  static_assert((kTilePairWords + kPcRowWords) * 4 >= 32 * kPairPad * 4 + 32 * kXdLdsStride * 2);
+  __half* const xd_lds = reinterpret_cast<__half*>(stage + 32 * kPairPad);
+  const uint2 gsw = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2].svh) + c);
+  const uint2 usw = *reinterpret_cast<const uint2*>(PrefillUniform(a.gu[e * 2 + 1].svh) + c);
+  const uint2 dsw = *reinterpret_cast<const uint2*>(PrefillUniform(a.down[e].suh) + c);
+  const __half* gs = reinterpret_cast<const __half*>(&gsw);
+  const __half* us = reinterpret_cast<const __half*>(&usw);
+  const __half* ds = reinterpret_cast<const __half*>(&dsw);
+#else
   __half gs[4], us[4], ds[4];
   LinScaleLane(PrefillUniform(a.gu[e * 2].svh), c, gs);
   LinScaleLane(PrefillUniform(a.gu[e * 2 + 1].svh), c, us);
   LinScaleLane(PrefillUniform(a.down[e].suh), c, ds);
+#endif
   __half* xd = PrefillUniform(a.down[e].xh);
   bool done = false;
   TileFor<0, kTileRm / 2>([&](auto qc) {
@@ -1558,10 +1579,31 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
         for (int i = 0; i < 4; ++i) PcFakeUse(v[i]);
         continue;
       }
+#ifdef QWEN4_MODEL_TARGET
+      const __half2 h01 = __floats2half2_rn(v[0] * kHadNorm, v[1] * kHadNorm);
+      const __half2 h23 = __floats2half2_rn(v[2] * kHadNorm, v[3] * kHadNorm);
+      *reinterpret_cast<uint2*>(xd_lds + lr * kXdLdsStride + lane * 4) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+#else
       __half* dst = xd + PackedIndex(row, c, M);
 #pragma unroll
       for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
+#endif
     }
+#ifdef QWEN4_MODEL_TARGET
+    if constexpr (MUT != kPcMutNoOut) {
+      __syncthreads();
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int idx = t + p * 256, kb = idx >> 6, lr = (idx >> 1) & 31, half8 = idx & 1;
+        const int row = row0 + lr;
+        if (row < M) {
+          *reinterpret_cast<uint4*>(xd + PackedIndex(row, b0 * 16 + kb * 16 + half8 * 8, M)) =
+              *reinterpret_cast<const uint4*>(xd_lds + lr * kXdLdsStride + kb * 16 + half8 * 8);
+        }
+      }
+    }
+#endif
   });
 }
 
@@ -1704,9 +1746,19 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       }
       TileDispatchK<KMAX>(jp.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
+#ifdef QWEN4_MODEL_TARGET
+        if constexpr (K == 4 && FAT) {
+          if (jp.M - m0_prod <= 96) PcProduce<K, 2, D, MUT, PRIO, 3>(jp, m0_prod, it.b0, lds, w - P0, xp);
+          else PcProduce<K, 2, D, MUT, PRIO, kPcChunks>(jp, m0_prod, it.b0, lds, w - P0, xp);
+        } else
+#endif
         PcProduce<K, 2, D, MUT, PRIO>(jp, m0_prod, it.b0, lds, w - P0, xp);
       });
-      PcEpilogueIdle(j.M, it.m0);
+#ifdef QWEN4_MODEL_TARGET
+      PcEpilogueIdle<FAT && MUT != kPcMutNoOut>(j.M, it.m0);
+#else
+      PcEpilogueIdle<false>(j.M, it.m0);
+#endif
     } else if constexpr (FAT) {
       switch (FatLive((min(T, j.M - it.m0) + 15) / 16, FatGroup<2>(w))) {
         case 0: PcFatPairItem<0, MUT>(a, j, it, lds); break;
@@ -1846,6 +1898,12 @@ __device__ __forceinline__ void PcFatDownLoop(const Exl3GemmJob* jobs, const Exl
     if constexpr (PROD) {
       TileDispatchK<KMAX>(j.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
+#ifdef QWEN4_MODEL_TARGET
+        if constexpr (K == 4) {
+          if (j.M - it.m0 <= 96) PcProduce<K, 1, D, MUT, PRIO, 3>(j, it.m0, it.b0, lds, w - 4, nox);
+          else PcProduce<K, 1, D, MUT, PRIO, kPcChunks>(j, it.m0, it.b0, lds, w - 4, nox);
+        } else
+#endif
         PcProduce<K, 1, D, MUT, PRIO>(j, it.m0, it.b0, lds, w - 4, nox);
       });
     } else {
@@ -1921,9 +1979,13 @@ inline void LaunchPrefillMoePcFatDown(int kmax, const Exl3GemmJob* jobs, const E
   }
 }
 // The engine's kernels with kPrefillMoePc on: the fat kernels, or the thin 20- and 10-wave kernels.
-// kPcFatDown false: the fat gate/up kernel with the tile down kernel, the bench arm `fat-gu`. The fat
-// down kernel was not faster than the tile down (3 of 6 pairs at 8,320 rows, 0 of 6 at 16,512).
+// kPcFatDown false (Flash-Next; enabled on Qwen4): the fat gate/up kernel with the tile down kernel, the bench arm
+// `fat-gu`. On Flash-Next the fat down kernel was not faster than the tile down (3 of 6 pairs at 8,320 rows, 0 of 6 at 16,512).
+#ifdef QWEN4_MODEL_TARGET
+constexpr bool kPcFat = true, kPcFatDown = true;
+#else
 constexpr bool kPcFat = true, kPcFatDown = false;
+#endif
 // The engine's launches (prefill_engine.inc). With kPrefillMoePc off they are empty and instantiate no kernel (the
 // calls depend on ON), so the engine's device code is the tile path's.
 template <bool ON = kPrefillMoePc> inline void LaunchPrefillMoePcEngine(int kmax, const PrefillMoe& a, int lead) {

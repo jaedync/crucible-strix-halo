@@ -264,6 +264,8 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   }
   scanner.Expect('}');
   scanner.Finish();
+  // Explicit per-request draft_q disables Qwen4's default draft_value=1 unless draft_value was also passed.
+  if (!fields.contains("draft_value") && fields.contains("draft_q")) request.draft_value = 0;
   if (request.top_logprobs < 0 || request.top_logprobs > kMaxTopLogprobs ||
       (request.top_logprobs && (request.max_tokens != 1 || request.sampling.temperature != 0)))
     throw std::runtime_error("top_logprobs must be 0 to 20 and needs max_tokens 1 and temperature 0");

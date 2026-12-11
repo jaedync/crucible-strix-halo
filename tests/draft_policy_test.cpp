@@ -88,4 +88,24 @@ int main() {
     const int depth = 1 + rng() % 7;
     assert(LookupDraft(history, depth) == Brute(history, depth));
   }
+  // Regression test (High #2): Solo overlap -> Truncate -> non-overlap Head advancing back to the same length
+  // must never read stale overlap logits in CopyLogits().
+  {
+    int seq0 = 0, seq1 = 0;
+    crucible::OverlapLogitsState state;
+    assert(!state.Matches(&seq0, 104, 1, 0, 8));
+    state.Set(&seq0, 104);
+    assert(state.Matches(&seq0, 104, 4, 0, 8));
+    assert(!state.Matches(&seq1, 104, 4, 0, 8));  // different sequence
+    assert(!state.Matches(&seq0, 103, 4, 0, 8));  // different length
+    assert(!state.Matches(&seq0, 104, 5, 4, 8));  // exceeds overlap kMaxRows
+    // Truncate(102) clears overlap state; advancing seq0 back to 104 via non-overlap Head/VerifySpans stays cleared.
+    state.Clear();
+    assert(!state.Matches(&seq0, 104, 4, 0, 8));
+    // Re-setting on a new overlap step and clearing in Head/Prefill invalidates it again.
+    state.Set(&seq0, 108);
+    assert(state.Matches(&seq0, 108, 1, 0, 8));
+    state.Clear();
+    assert(!state.Matches(&seq0, 108, 1, 0, 8));
+  }
 }

@@ -42,5 +42,29 @@ int main() {
   DraftCalibration one;
   one.Observe(std::vector<int>{0, 1, 2, 3, 4}, 5, 1);
   assert(one.P(2) == kDraftBucketPrior[2] && one.P(0) > kDraftBucketPrior[0] && one.P(1) < kDraftBucketPrior[1]);
+  // ChainMean separates k>=1 chain acceptance from k=0 trunk-state acceptance.
+  DraftCalibration split;
+  for (int i = 0; i < 30; ++i) split.Observe(std::vector<int>{5, 2, 1}, 2, 1);  // draft 0 always hits, draft 1 always misses
+  assert(split.Mean() > 0.45f && split.ChainMean() < split.Mean() - 0.15f);
+  // Qwen4 calibrated costs and prior remain distinct from Flash-Next Default().
+  const auto q4 = DraftCosts::Qwen4();
+  assert(q4.verify_ms[1] < c.verify_ms[1] && q4.mtp_ms < c.mtp_ms);
+  for (int r = 2; r <= kDraftValueRows; ++r) assert(q4.verify_ms[size_t(r)] > q4.verify_ms[size_t(r - 1)]);
+  assert(kQwen4DraftBucketPrior[1] > kDraftBucketPrior[1] && kQwen4DraftBucketPrior[2] > kDraftBucketPrior[2]);
+  const auto target_costs = DraftCosts::ForTarget();
+  const auto target_cal = DraftCalibration::ForTarget();
+#ifdef QWEN4_MODEL_TARGET
+  assert(target_costs.verify_ms == q4.verify_ms && target_costs.mtp_ms == q4.mtp_ms);
+  assert(target_cal.P(1, 0) == kQwen4DraftBucketPrior[1]);
+  assert(target_cal.P(1, 1) == kQwen4ChainBucketPrior[1]);
+  assert(target_cal.P(1, 0) > target_cal.P(1, 1));
+  // Depth-separated calibration: misses at k>=1 lower chain bucket P(b, 1) without distorting k=0 bucket P(b, 0).
+  DraftCalibration q4_cal = DraftCalibration::ForTarget();
+  for (int i = 0; i < 12; ++i) q4_cal.Observe(std::vector<int>{5, 5, 1}, 2, 1);
+  assert(q4_cal.P(5, 0) > 0.90f && q4_cal.P(5, 1) < 0.40f && q4_cal.NextMean(2) == q4_cal.ChainMean());
+#else
+  assert(target_costs.verify_ms == c.verify_ms && target_costs.mtp_ms == c.mtp_ms);
+  assert(target_cal.P(1) == kDraftBucketPrior[1]);
+#endif
   std::puts("draft_value_test PASS");
 }

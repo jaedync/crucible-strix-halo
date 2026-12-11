@@ -75,6 +75,26 @@ int main() {
     assert(df_zero.draft_q_set && df_zero.draft_q == 0.f);
     const auto df_opt = parse({"--ids", "1,2", "--dflash", "/tmp/dflash", "--draft-q", "0.2"});
     assert(df_opt.draft_q_set && std::fabs(df_opt.draft_q - 0.2f) < 1e-6f);
+    // --draft-value and --draft-overlap option parsing & validation.
+    std::vector<int> blocks;
+    const auto val_on = parse({"--ids", "1,2", "--draft-value", "1"});
+    assert(val_on.draft_value_set && val_on.draft_value == 1 && CheckGenOptions(val_on, blocks) == 0);
+    const auto val_bad = parse({"--ids", "1,2", "--draft-value", "2"});
+    assert(CheckGenOptions(val_bad, blocks) == 2);
+    const auto ovl_sampled_explicit = parse({"--ids", "1,2", "--temperature", "0.7", "--draft-overlap", "1"});
+    assert(CheckGenOptions(ovl_sampled_explicit, blocks) == 2);
+    auto ovl_sampled_auto = parse({"--ids", "1,2", "--temperature", "0.7"});
+    ovl_sampled_auto.overlap = 1;
+    ovl_sampled_auto.overlap_set = false;
+    assert(CheckGenOptions(ovl_sampled_auto, blocks) == 0);
+    // RunGen with --draft-value 1 and --draft-overlap 1 (including depth=0 final step).
+    GenOptions dv_opt = CliGenOptions();
+    dv_opt.ids = plain_prompt; dv_opt.n = 10; dv_opt.ctx = 4096; dv_opt.spec = 7;
+    dv_opt.draft_value = 1; dv_opt.overlap = 1;
+    Engine dv_eng(4096, 0);
+    dv_eng.forward_token = 2; dv_eng.mtp_token = 7;
+    const auto dv_res = RunGen(dv_eng, dv_opt, {});
+    assert(dv_res.gen.size() == 10 && dv_res.forwards > 0);
   }
   // Token limit: a step never carries more rows than the tokens still allowed.
   for (int n : {2, 3, 4, 5, 9}) {

@@ -513,10 +513,14 @@ inline
 #endif
 void LaunchQsaTop(QsaArgs a, float* scratch = nullptr, hipStream_t stream = nullptr) {
   const int nb = (a.pos0+a.R)/4;
+#ifdef QWEN4_MODEL_TARGET
+  constexpr bool kQwen4Target = true;
+#else
+  constexpr bool kQwen4Target = false;
+#endif
   if (nb > kSelBlocks && nb <= kQsaCandidates) {
     QsaTopPassKernel<0><<<a.R,1024,0,stream>>>(a,nullptr,nullptr);
-  } else if (a.R > 8 && nb > kQsaCandidates && nb <= kQsaTopMaxBlocks) {
-    // Prefill rows only; decode keeps the parallel tile pass for its few rows.
+  } else if (QsaTopUsesReg(nb, a.R, kQwen4Target)) {
     if (nb <= 1024*32) QsaTopRegKernel<1024,32><<<a.R,1024,0,stream>>>(a);
     else QsaTopRegKernel<1024,64><<<a.R,1024,0,stream>>>(a);
   } else if (scratch && nb > kQsaCandidates && nb <= kQsaTopMaxBlocks) {

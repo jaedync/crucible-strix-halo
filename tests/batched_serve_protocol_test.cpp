@@ -6,6 +6,18 @@ int main() {
   assert(open.op == "open" && open.request_id == 1 && open.request->spec == 0);
   const auto spec = ParseBatchCommand(R"({"op":"open","request_id":3,"request":{"ids":[1,2],"max_tokens":3,"spec":7}})", 32);
   assert(spec.request->spec == 7);
+#ifdef QWEN4_MODEL_TARGET
+  assert(spec.request->draft_value == 1);
+#else
+  assert(spec.request->draft_value == 0);
+#endif
+  // Explicit per-request draft_q disables Qwen4's default draft_value=1 unless draft_value is also set.
+  const auto q_override = ParseBatchCommand(
+      R"({"op":"open","request_id":4,"request":{"ids":[1,2],"max_tokens":3,"spec":7,"draft_q":0.4}})", 32);
+  assert(q_override.request->draft_q == 0.4 && q_override.request->draft_value == 0);
+  const auto val_explicit = ParseBatchCommand(
+      R"({"op":"open","request_id":5,"request":{"ids":[1,2],"max_tokens":3,"spec":7,"draft_q":0.3,"draft_value":1}})", 32);
+  assert(val_explicit.request->draft_q == 0.3 && val_explicit.request->draft_value == 1);
   assert(ParseBatchCommand(R"({"op":"spec_step","request_id":3})", 32).request_id == 3);
   assert((ParseBatchCommand(R"({"op":"verify_step","request_ids":[4,2]})", 32).request_ids == std::vector<uint64_t>{4, 2}));
   assert((ParseBatchCommand(R"({"op":"prefill_batch","request_ids":[7,5,2]})", 32).request_ids == std::vector<uint64_t>{7, 5, 2}));
