@@ -727,9 +727,8 @@ __global__ void __launch_bounds__(128) Glm5NextHalfGemmOutF16Kernel(
   float* stage = reinterpret_cast<float*>(lds);
   __half* dst_h = reinterpret_cast<__half*>(L.dst);
   const int c = c0 + lane * 4;
-  float svh[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) svh[i] = __half2float(L.svh[c + i]);
+  __half sh[4];
+  crucible::LinScaleLane(L.svh, c, sh);
 #pragma unroll
   for (int rt = 0; rt < 4; ++rt) {
     if (rt > 0) __syncthreads();
@@ -747,11 +746,9 @@ __global__ void __launch_bounds__(128) Glm5NextHalfGemmOutF16Kernel(
       const int row = it.m0 + (lr >> 4) * 64 + rt * 16 + (lr & 15);
       if (row >= j.M) continue;
       float v[4];
+      crucible::LinOutLane<true>(stage + lr * crucible::kHalfStagePad + lane * 4, sh, v);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = 0.f + stage[lr * crucible::kHalfStagePad + lane * 4 + i];
-      crucible::Wht128Dpp(v);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) v[i] = crucible::ClampFp16Range(v[i] * crucible::kHadNorm * svh[i]);
+      for (int i = 0; i < 4; ++i) v[i] = crucible::ClampFp16Range(v[i]);
       const __half2 h01 = __floats2half2_rn(v[0], v[1]);
       const __half2 h23 = __floats2half2_rn(v[2], v[3]);
       __half* d = dst_h + static_cast<size_t>(row) * static_cast<size_t>(L.ldd) + c;

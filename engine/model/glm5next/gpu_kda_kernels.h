@@ -1717,12 +1717,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 
   const int v_blk = vh * 64;
   const int tid = static_cast<int>(threadIdx.x);
-  const int w = __builtin_amdgcn_readfirstlane(tid >> 5);  // 0..3
-  const int lane = tid & 31;
-  const int col = lane & 15;
-  const int half_w = lane >> 4;
-  const int v_loc = w * 16 + col;
-  const int v_col = v_blk + v_loc;
+  const int half_w = (tid & 31) >> 4;
 
   const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(D * D);
   uint16_t* S_glb = state_bf16_hxdxd + s_off;
@@ -1739,9 +1734,13 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
   auto sb2_to_b = [&](const uint32_t s[4]) -> Bf16x16 {
     Bf16x16 b;
     uint32_t* bu = reinterpret_cast<uint32_t*>(&b);
+    // Opaque pass-through prevents GVN/CSE from hoisting sb2_to_b across Steps 2..5 (64 VGPRs -> 8 VGPRs, 0 spills!).
+    uint32_t s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3];
+    asm volatile("" : "+v"(s0), "+v"(s1), "+v"(s2), "+v"(s3));
+    const uint32_t sl[4] = {s0, s1, s2, s3};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const uint32_t my = s[i];
+      const uint32_t my = sl[i];
       const uint32_t pt = __shfl_xor(my, 16, 32);
       const uint32_t ev = half_w ? pt : my;
       const uint32_t od = half_w ? my : pt;
@@ -1780,14 +1779,23 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
   };
 
   // Load initial BF16 state S[128, v_blk..v_blk+63] into registers S_b2[8][4] (32 VGPRs/thread, zero S LDS!).
+  // Opaque tid_ld/tid_st prevent LLVM LICM from hoisting 64-bit S_glb pointers across the t0 loop (0 spills!).
   uint32_t S_b2[8][4];
-#pragma unroll 1
-  for (int kt = 0; kt < 8; ++kt) {
+  {
+    int tid_ld = static_cast<int>(threadIdx.x);
+    asm volatile("" : "+v"(tid_ld));
+    const int hw_ld = (tid_ld & 31) >> 4;
+    const int vc_ld = v_blk + ((tid_ld >> 5) * 16) + (tid_ld & 15);
+    const uint16_t* S_ld = S_glb + vc_ld;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const uint16_t b0 = S_glb[(kt * 16 + half_w + 4 * i) * D + v_col];
-      const uint16_t b1 = S_glb[(kt * 16 + half_w + 4 * i + 2) * D + v_col];
-      S_b2[kt][i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+    for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint16_t b0 = S_ld[(kt * 16 + hw_ld + 4 * i) * D];
+        const uint16_t b1 = S_ld[(kt * 16 + hw_ld + 4 * i + 2) * D];
+        S_b2[kt][i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+      }
+      __builtin_amdgcn_sched_barrier(0);
     }
   }
 
@@ -1796,25 +1804,29 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 
     // 1. Cumulative log2-decay inside chunk -> Q9.7 LDS s_lg_q[32, 128] (zero global ws.kda_f traffic!).
     {
+      int tid1 = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid1));
       float acc2 = 0.0f;
       for (int c = 0; c < C; ++c) {
-        acc2 += log_decay_txhxd[tok_off(t0 + c) + static_cast<size_t>(tid)] * kLog2E;
+        acc2 += log_decay_txhxd[tok_off(t0 + c) + static_cast<size_t>(tid1)] * kLog2E;
         const float neg = fminf(511.99f, fmaxf(0.0f, -acc2));
-        s_lg_q[c * D + tid] = static_cast<uint16_t>(neg * kLgScale + 0.5f);
+        s_lg_q[c * D + tid1] = static_cast<uint16_t>(neg * kLgScale + 0.5f);
       }
-      s_end_dec[tid] = exp2f(acc2);
-      for (int c = C; c < BT; ++c) s_lg_q[c * D + tid] = 0u;
-    }
-    if (tid < BT) {
-      s_beta[tid] = (tid < C) ? beta_txh[static_cast<size_t>(t0 + tid) * static_cast<size_t>(n_heads) + h] : 0.0f;
+      s_end_dec[tid1] = exp2f(acc2);
+      for (int c = C; c < BT; ++c) s_lg_q[c * D + tid1] = 0u;
+      if (tid1 < BT) {
+        s_beta[tid1] = (tid1 < C) ? beta_txh[static_cast<size_t>(t0 + tid1) * static_cast<size_t>(n_heads) + h] : 0.0f;
+      }
     }
     __syncthreads();
 
     // 2. Stage K_dec[32, 128] in swizzled s_work & compute U0 = beta * (v - K_dec @ S) -> swizzled s_UT[64, 32].
     {
-      const int r0_l = tid >> 4;
-      const int d8 = (tid & 15) << 3;
-#pragma unroll
+      int tid2 = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid2));
+      const int r0_l = tid2 >> 4;
+      const int d8 = (tid2 & 15) << 3;
+#pragma unroll 1
       for (int p = 0; p < 4; ++p) {
         const int c = r0_l + p * 8;
         uint4* dst4 = reinterpret_cast<uint4*>(s_work + c * D + KdaWySwiz128(c, d8));
@@ -1835,27 +1847,34 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
     __syncthreads();
 
     {
+      int tid2b = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid2b));
+      const int col2 = tid2b & 15;
+      const int hw2 = (tid2b & 31) >> 4;
+      const int vloc2 = ((tid2b >> 5) * 16) + col2;
+      const int vcol2 = v_blk + vloc2;
       F32x8 acc0 = {};
       F32x8 acc1 = {};
-#pragma unroll 2
+#pragma unroll
       for (int kt = 0; kt < 8; ++kt) {
         const Bf16x16 sb = sb2_to_b(S_b2[kt]);
-        const Bf16x16 ka0 = ld_swiz128(s_work, col, kt * 16);
-        const Bf16x16 ka1 = ld_swiz128(s_work, 16 + col, kt * 16);
+        const Bf16x16 ka0 = ld_swiz128(s_work, col2, kt * 16);
         acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka0, sb, acc0);
+        const Bf16x16 ka1 = ld_swiz128(s_work, 16 + col2, kt * 16);
         acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka1, sb, acc1);
+        __builtin_amdgcn_sched_barrier(0);
       }
-#pragma unroll
+#pragma unroll 1
       for (int z = 0; z < 8; ++z) {
-        const int r0i = half_w + 2 * z;
+        const int r0i = hw2 + 2 * z;
         const float u0v =
-            (r0i < C) ? (s_beta[r0i] * (KdaBf16ToF32(v_bf16_txhxd[tok_off(t0 + r0i) + v_col]) - acc0[z])) : 0.0f;
-        s_UT[v_loc * BT + KdaWySwiz32(v_loc, r0i)] = KdaF32ToBf16(u0v);
+            (r0i < C) ? (s_beta[r0i] * (KdaBf16ToF32(v_bf16_txhxd[tok_off(t0 + r0i) + vcol2]) - acc0[z])) : 0.0f;
+        s_UT[vloc2 * BT + KdaWySwiz32(vloc2, r0i)] = KdaF32ToBf16(u0v);
 
         const int r1i = 16 + r0i;
         const float u1v =
-            (r1i < C) ? (s_beta[r1i] * (KdaBf16ToF32(v_bf16_txhxd[tok_off(t0 + r1i) + v_col]) - acc1[z])) : 0.0f;
-        s_UT[v_loc * BT + KdaWySwiz32(v_loc, r1i)] = KdaF32ToBf16(u1v);
+            (r1i < C) ? (s_beta[r1i] * (KdaBf16ToF32(v_bf16_txhxd[tok_off(t0 + r1i) + vcol2]) - acc1[z])) : 0.0f;
+        s_UT[vloc2 * BT + KdaWySwiz32(vloc2, r1i)] = KdaF32ToBf16(u1v);
       }
     }
     __syncthreads();
@@ -1863,12 +1882,17 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
     // 3. Simultaneously compute lower-triangular L[32, 32] and causal A[32, 32] across ALL 4 waves (zero atomics!).
     // 3a. Diagonal 16x16 blocks: w=0 L(0,0), w=1 L(1,1), w=2 A(0,0), w=3 A(1,1).
     {
+      int tid3 = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid3));
+      const int w3 = tid3 >> 5;
+      const int col3 = tid3 & 15;
+      const int hw3 = (tid3 & 31) >> 4;
       uint16_t* s_lk = s_work;
       uint16_t* s_lq = s_work + 1024;
       uint16_t* s_rk = s_work + 2048;
       F32x8 diag_acc = {};
       for (int d0 = 0; d0 < D; d0 += 32) {
-        for (int idx = tid; idx < BT * 32; idx += 128) {
+        for (int idx = tid3; idx < BT * 32; idx += 128) {
           const int c = idx >> 5;
           const int dl = idx & 31;
           const int d = d0 + dl;
@@ -1890,47 +1914,52 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
           }
         }
         __syncthreads();
-        const uint16_t* lhs = (w < 2) ? s_lk : s_lq;
-        const int rb = (w & 1) * 16;
+        const uint16_t* lhs = (w3 < 2) ? s_lk : s_lq;
+        const int rb = (w3 & 1) * 16;
 #pragma unroll
         for (int kb = 0; kb < 32; kb += 16) {
           Bf16x16 a, b;
           uint4* ap = reinterpret_cast<uint4*>(&a);
           uint4* bp = reinterpret_cast<uint4*>(&b);
-          const uint4* la = reinterpret_cast<const uint4*>(&lhs[(rb + col) * 32 + kb]);
-          const uint4* ra = reinterpret_cast<const uint4*>(&s_rk[(rb + col) * 32 + kb]);
+          const uint4* la = reinterpret_cast<const uint4*>(&lhs[(rb + col3) * 32 + kb]);
+          const uint4* ra = reinterpret_cast<const uint4*>(&s_rk[(rb + col3) * 32 + kb]);
           ap[0] = la[0]; ap[1] = la[1];
           bp[0] = ra[0]; bp[1] = ra[1];
           diag_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, diag_acc);
         }
         __syncthreads();
       }
-      const bool is_A = (w >= 2);
-      const int tile_off = (w & 1) ? 512 : 0;
-      const int rb = (w & 1) * 16;
+      const bool is_A = (w3 >= 2);
+      const int tile_off = (w3 & 1) ? 512 : 0;
+      const int rb = (w3 & 1) * 16;
       uint16_t* dst = is_A ? (s_A + tile_off) : (s_L + tile_off);
-#pragma unroll
+#pragma unroll 1
       for (int z = 0; z < 8; ++z) {
-        const int rl = half_w + 2 * z;
+        const int rl = hw3 + 2 * z;
         const int r_abs = rb + rl;
         float val = 0.0f;
         if (is_A) {
-          if (r_abs < C && col <= rl) val = diag_acc[z];
+          if (r_abs < C && col3 <= rl) val = diag_acc[z];
         } else {
-          if (r_abs < C && col < rl) val = s_beta[r_abs] * diag_acc[z];
+          if (r_abs < C && col3 < rl) val = s_beta[r_abs] * diag_acc[z];
         }
-        dst[rl * 16 + col] = KdaF32ToBf16(val);
+        dst[rl * 16 + col3] = KdaF32ToBf16(val);
       }
     }
 
     // 3b. Off-diagonal 16x16 block (1,0): w=0,1 split L(1,0) across D, w=2,3 split A(1,0) across D.
     if (C > 16) {
+      int tid3b = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid3b));
+      const int w3b = tid3b >> 5;
+      const int col3b = tid3b & 15;
+      const int hw3b = (tid3b & 31) >> 4;
       uint16_t* s_lk = s_work;
       uint16_t* s_lq = s_work + 1024;
       uint16_t* s_rk = s_work + 2048;
       F32x8 off_acc = {};
       for (int d0 = 0; d0 < D; d0 += 64) {
-        for (int idx = tid; idx < 16 * 64; idx += 128) {
+        for (int idx = tid3b; idx < 16 * 64; idx += 128) {
           const int r16 = idx >> 6;
           const int dl = idx & 63;
           const int d = d0 + dl;
@@ -1948,15 +1977,15 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
           }
         }
         __syncthreads();
-        const uint16_t* lhs = (w < 2) ? s_lk : s_lq;
-        const int k_half = (w & 1) * 32;
+        const uint16_t* lhs = (w3b < 2) ? s_lk : s_lq;
+        const int k_half = (w3b & 1) * 32;
 #pragma unroll
         for (int kb = 0; kb < 32; kb += 16) {
           Bf16x16 a, b;
           uint4* ap = reinterpret_cast<uint4*>(&a);
           uint4* bp = reinterpret_cast<uint4*>(&b);
-          const uint4* la = reinterpret_cast<const uint4*>(&lhs[col * 64 + k_half + kb]);
-          const uint4* ra = reinterpret_cast<const uint4*>(&s_rk[col * 64 + k_half + kb]);
+          const uint4* la = reinterpret_cast<const uint4*>(&lhs[col3b * 64 + k_half + kb]);
+          const uint4* ra = reinterpret_cast<const uint4*>(&s_rk[col3b * 64 + k_half + kb]);
           ap[0] = la[0]; ap[1] = la[1];
           bp[0] = ra[0]; bp[1] = ra[1];
           off_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, off_acc);
@@ -1964,26 +1993,26 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
         __syncthreads();
       }
       float* s_red = reinterpret_cast<float*>(s_work);
-      if (w == 1 || w == 3) {
-        float* dst_r = (w == 1) ? s_red : (s_red + 256);
-#pragma unroll
-        for (int z = 0; z < 8; ++z) dst_r[(half_w + 2 * z) * 16 + col] = off_acc[z];
+      if (w3b == 1 || w3b == 3) {
+        float* dst_r = (w3b == 1) ? s_red : (s_red + 256);
+#pragma unroll 1
+        for (int z = 0; z < 8; ++z) dst_r[(hw3b + 2 * z) * 16 + col3b] = off_acc[z];
       }
       __syncthreads();
-      if (w == 0 || w == 2) {
-        const bool is_A = (w == 2);
+      if (w3b == 0 || w3b == 2) {
+        const bool is_A = (w3b == 2);
         const float* src_r = is_A ? (s_red + 256) : s_red;
         uint16_t* dst = is_A ? (s_A + 256) : (s_L + 256);
-#pragma unroll
+#pragma unroll 1
         for (int z = 0; z < 8; ++z) {
-          const int rl = half_w + 2 * z;
+          const int rl = hw3b + 2 * z;
           const int r_abs = 16 + rl;
           float val = 0.0f;
           if (r_abs < C) {
-            const float tot = off_acc[z] + src_r[rl * 16 + col];
+            const float tot = off_acc[z] + src_r[rl * 16 + col3b];
             val = is_A ? tot : (s_beta[r_abs] * tot);
           }
-          dst[rl * 16 + col] = KdaF32ToBf16(val);
+          dst[rl * 16 + col3b] = KdaF32ToBf16(val);
         }
       }
     } else {
@@ -1996,11 +2025,13 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 
     // 4. Blocked 16x16 WMMA forward-sub (I + L) U = W overlapped with Q_dec staging into s_work!
     {
+      int tid4 = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid4));
       auto stage_q_half = [&](int c_base) {
-        const int lt = tid - 64;  // 0..63
-        const int r0_l = lt >> 4; // 0..3
+        const int lt = tid4 - 64;  // 0..63
+        const int r0_l = lt >> 4;  // 0..3
         const int d8 = (lt & 15) << 3;
-#pragma unroll
+#pragma unroll 1
         for (int p = 0; p < 4; ++p) {
           const int c = c_base + r0_l + p * 4;
           uint4* dst4 = reinterpret_cast<uint4*>(s_work + c * D + KdaWySwiz128(c, d8));
@@ -2019,7 +2050,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
         }
       };
       auto fwd16 = [&](int t_off, int l_tile_off) {
-        const int vc = tid;  // 0..63
+        const int vc = tid4;  // 0..63
         float u[16];
 #pragma unroll
         for (int t = 0; t < 16; ++t) u[t] = KdaBf16ToF32(s_UT[vc * BT + KdaWySwiz32(vc, t_off + t)]);
@@ -2036,27 +2067,30 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
       };
 
       // 4a: Waves 0..1 solve U0 while Waves 2..3 stage Q_dec[0..15]!
-      if (tid < 64) fwd16(0, 0);
+      if (tid4 < 64) fwd16(0, 0);
       else stage_q_half(0);
       __syncthreads();
 
       // 4b: All 4 waves run WMMA W1 -= L(1,0) @ U0!
       if (C > 16) {
-        const Bf16x16 la = ld_tile16(s_L, 256, col);
-        const Bf16x16 ub = ld_swiz32(s_UT, v_loc, 0);
+        const int col4 = tid4 & 15;
+        const int hw4 = (tid4 & 31) >> 4;
+        const int vloc4 = ((tid4 >> 5) * 16) + col4;
+        const Bf16x16 la = ld_tile16(s_L, 256, col4);
+        const Bf16x16 ub = ld_swiz32(s_UT, vloc4, 0);
         F32x8 acc = {};
         acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(la, ub, acc);
-#pragma unroll
+#pragma unroll 1
         for (int z = 0; z < 8; ++z) {
-          const int r1 = 16 + half_w + 2 * z;
-          const int pos = v_loc * BT + KdaWySwiz32(v_loc, r1);
+          const int r1 = 16 + hw4 + 2 * z;
+          const int pos = vloc4 * BT + KdaWySwiz32(vloc4, r1);
           s_UT[pos] = KdaF32ToBf16(KdaBf16ToF32(s_UT[pos]) - acc[z]);
         }
       }
       __syncthreads();
 
       // 4c: Waves 0..1 solve U1 while Waves 2..3 stage Q_dec[16..31]!
-      if (tid < 64) {
+      if (tid4 < 64) {
         if (C > 16) fwd16(16, 512);
       } else {
         stage_q_half(16);
@@ -2066,35 +2100,49 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 
     // 5. WMMA Y = scale * (Q_dec @ S + A @ U) -> clamped FP16 out_f16_txhxd[t0..t0+C-1, h, v_blk..v_blk+63]!
     {
+      int tid5 = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid5));
+      const int col5 = tid5 & 15;
+      const int hw5 = (tid5 & 31) >> 4;
+      const int vloc5 = ((tid5 >> 5) * 16) + col5;
+      const int vcol5 = v_blk + vloc5;
       F32x8 y0 = {};
       F32x8 y1 = {};
-#pragma unroll 2
+#pragma unroll
       for (int kt = 0; kt < 8; ++kt) {
         const Bf16x16 sb = sb2_to_b(S_b2[kt]);
-        const Bf16x16 qa0 = ld_swiz128(s_work, col, kt * 16);
-        const Bf16x16 qa1 = ld_swiz128(s_work, 16 + col, kt * 16);
+        const Bf16x16 qa0 = ld_swiz128(s_work, col5, kt * 16);
         y0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa0, sb, y0);
+        const Bf16x16 qa1 = ld_swiz128(s_work, 16 + col5, kt * 16);
         y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa1, sb, y1);
+        __builtin_amdgcn_sched_barrier(0);
       }
-      const Bf16x16 u0b = ld_swiz32(s_UT, v_loc, 0);
-      const Bf16x16 u1b = ld_swiz32(s_UT, v_loc, 16);
-      const Bf16x16 a00 = ld_tile16(s_A, 0, col);
-      const Bf16x16 a10 = ld_tile16(s_A, 256, col);
-      const Bf16x16 a11 = ld_tile16(s_A, 512, col);
-      y0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a00, u0b, y0);
-      y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a10, u0b, y1);
-      y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a11, u1b, y1);
+      {
+        const Bf16x16 u0b = ld_swiz32(s_UT, vloc5, 0);
+        const Bf16x16 a00 = ld_tile16(s_A, 0, col5);
+        y0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a00, u0b, y0);
+        __builtin_amdgcn_sched_barrier(0);
+        const Bf16x16 a10 = ld_tile16(s_A, 256, col5);
+        y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a10, u0b, y1);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      {
+        const Bf16x16 u1b = ld_swiz32(s_UT, vloc5, 16);
+        const Bf16x16 a11 = ld_tile16(s_A, 512, col5);
+        y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a11, u1b, y1);
+        __builtin_amdgcn_sched_barrier(0);
+      }
 
-#pragma unroll
+#pragma unroll 1
       for (int z = 0; z < 8; ++z) {
-        const int r0i = half_w + 2 * z;
+        const int r0i = hw5 + 2 * z;
         if (r0i < C) {
-          out_f16_txhxd[tok_off(t0 + r0i) + static_cast<size_t>(v_col)] =
+          out_f16_txhxd[tok_off(t0 + r0i) + static_cast<size_t>(vcol5)] =
               __float2half_rn(crucible::ClampFp16Range(scale * y0[z]));
         }
         const int r1i = 16 + r0i;
         if (r1i < C) {
-          out_f16_txhxd[tok_off(t0 + r1i) + static_cast<size_t>(v_col)] =
+          out_f16_txhxd[tok_off(t0 + r1i) + static_cast<size_t>(vcol5)] =
               __float2half_rn(crucible::ClampFp16Range(scale * y1[z]));
         }
       }
@@ -2103,7 +2151,9 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 
     // 6. Stage K_end^T[128, 32] into swizzled s_work & update register-resident S_b2[8][4] in-place!
     {
-      const int d = tid;
+      int tid6a = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid6a));
+      const int d = tid6a;
       const float end_lg = get_lg(C - 1, d);
       for (int c = 0; c < BT; ++c) {
         uint16_t kv_b = 0u;
@@ -2116,41 +2166,55 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
     }
     __syncthreads();
     {
-      const Bf16x16 u0b = ld_swiz32(s_UT, v_loc, 0);
-      const Bf16x16 u1b = ld_swiz32(s_UT, v_loc, 16);
-#pragma unroll 1
+      int tid6 = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid6));
+      const int col6 = tid6 & 15;
+      const int hw6 = (tid6 & 31) >> 4;
+      const int vloc6 = ((tid6 >> 5) * 16) + col6;
+      const Bf16x16 u0b = ld_swiz32(s_UT, vloc6, 0);
+      const Bf16x16 u1b = ld_swiz32(s_UT, vloc6, 16);
+#pragma unroll
       for (int kt = 0; kt < 8; ++kt) {
         F32x8 acc;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const uint32_t pk = S_b2[kt][i];
-          const int r0 = kt * 16 + half_w + 4 * i;
+          const int r0 = kt * 16 + hw6 + 4 * i;
           acc[2 * i] = KdaBf16ToF32(static_cast<uint16_t>(pk & 0xFFFFu)) * s_end_dec[r0];
           acc[2 * i + 1] = KdaBf16ToF32(static_cast<uint16_t>(pk >> 16)) * s_end_dec[r0 + 2];
         }
-        const int k_row = kt * 16 + col;
+        const int k_row = kt * 16 + col6;
         const Bf16x16 ka0 = ld_swiz32(s_work, k_row, 0);
-        const Bf16x16 ka1 = ld_swiz32(s_work, k_row, 16);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka0, u0b, acc);
+        const Bf16x16 ka1 = ld_swiz32(s_work, k_row, 16);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka1, u1b, acc);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           S_b2[kt][i] = static_cast<uint32_t>(KdaF32ToBf16(acc[2 * i])) |
                         (static_cast<uint32_t>(KdaF32ToBf16(acc[2 * i + 1])) << 16);
         }
+        __builtin_amdgcn_sched_barrier(0);
       }
     }
     __syncthreads();
   }
 
   // Write register-resident S_b2[8][4] back to global BF16 state S_glb once per prefill!
-#pragma unroll 1
-  for (int kt = 0; kt < 8; ++kt) {
+  {
+    int tid_st = static_cast<int>(threadIdx.x);
+    asm volatile("" : "+v"(tid_st));
+    const int hw_st = (tid_st & 31) >> 4;
+    const int vc_st = v_blk + ((tid_st >> 5) * 16) + (tid_st & 15);
+    uint16_t* S_st = S_glb + vc_st;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const uint32_t pk = S_b2[kt][i];
-      S_glb[(kt * 16 + half_w + 4 * i) * D + v_col] = static_cast<uint16_t>(pk & 0xFFFFu);
-      S_glb[(kt * 16 + half_w + 4 * i + 2) * D + v_col] = static_cast<uint16_t>(pk >> 16);
+    for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t pk = S_b2[kt][i];
+        S_st[(kt * 16 + hw_st + 4 * i) * D] = static_cast<uint16_t>(pk & 0xFFFFu);
+        S_st[(kt * 16 + hw_st + 4 * i + 2) * D] = static_cast<uint16_t>(pk >> 16);
+      }
+      __builtin_amdgcn_sched_barrier(0);
     }
   }
 #endif
@@ -2161,9 +2225,9 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 // Grid: (n_heads, ceil(T / 4)), Block: 128 threads (head_dim == 128). SCRATCH=0.
 template <bool OUT_F16 = true>
 __global__ void __launch_bounds__(128) Glm5NextKdaGateNormF16Kernel(
-    const __half* __restrict__ in_y_f16_txhxd, const __half* __restrict__ g_f16_txhxd,
+    const __half* in_y_f16_txhxd, const __half* __restrict__ g_f16_txhxd,
     const float* __restrict__ o_norm, int T, int n_heads, int o_norm_per_head, float rms_eps,
-    void* __restrict__ out_txhxd_v) {
+    void* out_txhxd_v) {
   constexpr int D = 128;
   const int h = static_cast<int>(blockIdx.x);
   const int t0 = static_cast<int>(blockIdx.y) * 4;

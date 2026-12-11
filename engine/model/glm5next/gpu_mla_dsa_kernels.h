@@ -3478,9 +3478,6 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
     }
   }
 
-  const int tr_rb = (tid >> 7) * 4;     // 0, 4, ..., 28 (8 groups of 4 rows)
-  const int tr_cb = (tid & 127) * 4;    // 0, 4, ..., 508 (128 groups of 4 cols)
-
   F32x8 acc_o[8] = {};
 
   for (int k0 = 0; k0 < n_keys_max; k0 += BC) {
@@ -3538,6 +3535,7 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
           s_acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, s_acc0);
           s_acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, s_acc1);
         }
+        __builtin_amdgcn_sched_barrier(0);
         {
           const int kb = k_begin + 64 + t * 16;
           Bf16x16 a, b0, b1;
@@ -3553,33 +3551,45 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
           s_acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, s_acc0);
           s_acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, s_acc1);
         }
+        __builtin_amdgcn_sched_barrier(0);
       }
     }
 
     // 2. Reduce s_part + online softmax sequentially per query (reuses single 16 KiB s_part -> 59 KiB total LDS!).
+    // Derive tid-based addresses locally via opaque tid_s so LICM does not keep softmax/epilogue pointers live across Q@K^T!
     auto reduce_and_softmax = [&](int target_qi, int target_n_keys) {
+      int tid_s = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid_s));
+      const int lane_s = tid_s & 31;
+      const int warp_s = tid_s >> 5;
+      const int qi_s = warp_s >> 4;
+      const int w16_s = warp_s & 15;
+      const int hg_s = w16_s >> 2;
+      const int wk4_s = w16_s & 3;
+      const int row0_s = lane_s >> 4;
+      const int col16_s = lane_s & 15;
       const int nk_q = (k0 < target_n_keys) ? (((k0 + BC) <= target_n_keys) ? BC : (target_n_keys - k0)) : 0;
-      if (qi == target_qi && wk4 < 2 && nk_q > 0) {
+      if (qi_s == target_qi && wk4_s < 2 && nk_q > 0) {
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
-          const int h_idx = hg * 16 + row0 + 2 * z;
-          s_shared.qk.s_part[(wk4 * NH + h_idx) * BC + col16] = s_acc0[z];
-          s_shared.qk.s_part[(wk4 * NH + h_idx) * BC + 16 + col16] = s_acc1[z];
+          const int h_idx = hg_s * 16 + row0_s + 2 * z;
+          s_shared.qk.s_part[(wk4_s * NH + h_idx) * BC + col16_s] = s_acc0[z];
+          s_shared.qk.s_part[(wk4_s * NH + h_idx) * BC + 16 + col16_s] = s_acc1[z];
         }
       }
       __syncthreads();
-      if (qi == target_qi && wk4 >= 2 && nk_q > 0) {
-        const int slot = wk4 - 2;
+      if (qi_s == target_qi && wk4_s >= 2 && nk_q > 0) {
+        const int slot = wk4_s - 2;
 #pragma unroll
         for (int z = 0; z < 8; ++z) {
-          const int h_idx = hg * 16 + row0 + 2 * z;
-          s_shared.qk.s_part[(slot * NH + h_idx) * BC + col16] += s_acc0[z];
-          s_shared.qk.s_part[(slot * NH + h_idx) * BC + 16 + col16] += s_acc1[z];
+          const int h_idx = hg_s * 16 + row0_s + 2 * z;
+          s_shared.qk.s_part[(slot * NH + h_idx) * BC + col16_s] += s_acc0[z];
+          s_shared.qk.s_part[(slot * NH + h_idx) * BC + 16 + col16_s] += s_acc1[z];
         }
       }
       __syncthreads();
-      if (qi == target_qi) {
-        const int tid512 = tid & 511;
+      if (qi_s == target_qi) {
+        const int tid512 = tid_s & 511;
         const int h = tid512 >> 3;
         const int c0 = tid512 & 7;
         const int c1 = c0 + 8;
@@ -3638,11 +3648,15 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
 
     // 2.5. All 1024 threads do in-place transpose s_kv[32, 520] -> s_v_T[512, 40] ONCE for BOTH queries!
     {
+      int tid_tr = static_cast<int>(threadIdx.x);
+      asm volatile("" : "+v"(tid_tr));
+      const int rb_tr = (tid_tr >> 7) * 4;
+      const int cb_tr = (tid_tr & 127) * 4;
       uint32_t t_col[4][2];
 #pragma unroll
       for (int pr = 0; pr < 2; ++pr) {
-        const uint2 r0 = *reinterpret_cast<const uint2*>(&s_shared.qk.kv[(tr_rb + 2 * pr) * kStride + tr_cb]);
-        const uint2 r1 = *reinterpret_cast<const uint2*>(&s_shared.qk.kv[(tr_rb + 2 * pr + 1) * kStride + tr_cb]);
+        const uint2 r0 = *reinterpret_cast<const uint2*>(&s_shared.qk.kv[(rb_tr + 2 * pr) * kStride + cb_tr]);
+        const uint2 r1 = *reinterpret_cast<const uint2*>(&s_shared.qk.kv[(rb_tr + 2 * pr + 1) * kStride + cb_tr]);
         t_col[0][pr] = (r0.x & 0xFFFFu) | ((r1.x & 0xFFFFu) << 16);
         t_col[1][pr] = (r0.x >> 16) | (r1.x & 0xFFFF0000u);
         t_col[2][pr] = (r0.y & 0xFFFFu) | ((r1.y & 0xFFFFu) << 16);
@@ -3651,7 +3665,7 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
       __syncthreads();
 #pragma unroll
       for (int dc = 0; dc < 4; ++dc) {
-        *reinterpret_cast<uint2*>(&s_shared.v_t[(tr_cb + dc) * kVTStride + tr_rb]) =
+        *reinterpret_cast<uint2*>(&s_shared.v_t[(cb_tr + dc) * kVTStride + rb_tr]) =
             make_uint2(t_col[dc][0], t_col[dc][1]);
       }
       __syncthreads();
@@ -3671,6 +3685,7 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
         const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[qi][q_head * BC + kb]);
         ap[0] = sp4[0];
         ap[1] = sp4[1];
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
           const int col_r = (r_blk * 8 + ni) * 16 + col16;
@@ -3680,6 +3695,7 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
           bp[0] = sv4[0];
           bp[1] = sv4[1];
           acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[ni]);
+          __builtin_amdgcn_sched_barrier(0);
         }
       }
     }
@@ -3687,15 +3703,26 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
   }
 
   if (q_live) {
+    int tid_e = static_cast<int>(threadIdx.x);
+    asm volatile("" : "+v"(tid_e));
+    const int lane_e = tid_e & 31;
+    const int warp_e = tid_e >> 5;
+    const int qi_e = warp_e >> 4;
+    const int w16_e = warp_e & 15;
+    const int hg_e = w16_e >> 2;
+    const int r_blk_e = w16_e & 3;
+    const int row0_e = lane_e >> 4;
+    const int col16_e = lane_e & 15;
+    const int my_q_e = (qi_e == 0) ? q0 : q1;
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
-      const int h_idx = hg * 16 + row0 + 2 * z;
-      const float inv_l = (s_l[qi][h_idx] > 0.0f) ? (1.0f / s_l[qi][h_idx]) : 0.0f;
+      const int h_idx = hg_e * 16 + row0_e + 2 * z;
+      const float inv_l = (s_l[qi_e][h_idx] > 0.0f) ? (1.0f / s_l[qi_e][h_idx]) : 0.0f;
       const size_t row_dst =
-          (static_cast<size_t>(my_q) * static_cast<size_t>(NH) + static_cast<size_t>(h_idx)) * static_cast<size_t>(R);
+          (static_cast<size_t>(my_q_e) * static_cast<size_t>(NH) + static_cast<size_t>(h_idx)) * static_cast<size_t>(R);
 #pragma unroll
       for (int ni = 0; ni < 8; ++ni) {
-        const int col_r = (r_blk * 8 + ni) * 16 + col16;
+        const int col_r = (r_blk_e * 8 + ni) * 16 + col16_e;
         out_olat_f16_qx64x512[row_dst + static_cast<size_t>(col_r)] = __float2half(acc_o[ni][z] * inv_l);
       }
     }
