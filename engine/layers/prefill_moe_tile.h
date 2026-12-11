@@ -96,8 +96,8 @@ constexpr bool TileAStoresBankFree(int p) {
 // Switch (compile time): true puts plane 1 16 words past a whole plane (the A stores have no bank conflict);
 // false gives the old 32-word skew. Only LDS addresses change: the same bytes go to the same WMMA operands in the same
 // order, so the outputs are bitwise equal. MUT kTileMutPlane32 (bench only) is the old skew with the switch on.
-// OFF: the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%, below the kill line of
-// 1.25%, so the engine keeps the 32-word skew (the trunk device code).
+// OFF (Flash-Next; enabled on Qwen4): the LDS bank bench of Nov 24 (layer 24, 16,512 rows) gave a MoE save of -0.56%,
+// below the kill line of 1.25%, so Flash-Next keeps the 32-word skew (the trunk device code).
 #ifdef QWEN4_MODEL_TARGET
 constexpr bool kTileAPlaneSkew16 = true;
 #else
@@ -1979,8 +1979,8 @@ inline void LaunchPrefillMoePcFatDown(int kmax, const Exl3GemmJob* jobs, const E
   }
 }
 // The engine's kernels with kPrefillMoePc on: the fat kernels, or the thin 20- and 10-wave kernels.
-// kPcFatDown false: the fat gate/up kernel with the tile down kernel, the bench arm `fat-gu`. The fat
-// down kernel was not faster than the tile down (3 of 6 pairs at 8,320 rows, 0 of 6 at 16,512).
+// kPcFatDown false (Flash-Next; enabled on Qwen4): the fat gate/up kernel with the tile down kernel, the bench arm
+// `fat-gu`. On Flash-Next the fat down kernel was not faster than the tile down (3 of 6 pairs at 8,320 rows, 0 of 6 at 16,512).
 #ifdef QWEN4_MODEL_TARGET
 constexpr bool kPcFat = true, kPcFatDown = true;
 #else
