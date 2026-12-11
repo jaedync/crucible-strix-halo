@@ -8,11 +8,11 @@ The README is a view of the data file. This tool writes the text between each pa
 and tools/readme/readme_charts.py writes the SVG files. Do not edit a block or a chart by hand: `--check` fails when a
 committed block or chart differs from the data (a stale number, a hand edit, a new VERSION with an old caption).
 
-The files live in the repository: README.md, docs/results.tsv,
+The files live in the repository: README.md, docs/LONG_CONTEXT.md, docs/results.tsv,
 docs/HISTORY.md, and docs/img/. This script regenerates them from docs/results.tsv and VERSION,
 and `--check` verifies that no committed block, chart, history entry, or README budget is stale.
 
-Use:  python3 tools/readme/readme_results.py --version 0.37.0          write the blocks, the charts and docs/HISTORY.md
+Use:  python3 tools/readme/readme_results.py --version 0.37.0          write the blocks, charts, docs/LONG_CONTEXT.md and docs/HISTORY.md
       python3 tools/readme/readme_results.py --check                   write nothing; exit 1 when one of them is stale
 With no --version and no --version-file, the version is the tag of the README clone block.
 
@@ -328,11 +328,12 @@ def render_targets(readme, long_doc, rows, version):
     made = blocks(rows, version)
     readme_text = readme.read_text()
     if "<!-- results:start long -->" in readme_text:
-        return {readme: render(readme_text, made)}
-    out = {readme: render(readme_text, {k: v for k, v in made.items() if k != "long"})}
+        return {readme: render(readme_text, made, target=readme.name)}
+    out = {readme: render(readme_text, {k: v for k, v in made.items() if k != "long"}, target=readme.name)}
     if long_doc is None or not long_doc.exists():
         raise DataError("the README has no 'long' marker and docs/LONG_CONTEXT.md is missing")
-    out[long_doc] = render(long_doc.read_text(), {"long": made["long"]})
+    long_target = f"{long_doc.parent.name}/{long_doc.name}" if long_doc.parent.name == "docs" else long_doc.name
+    out[long_doc] = render(long_doc.read_text(), {"long": made["long"]}, target=long_target)
     return out
 
 
@@ -521,20 +522,20 @@ def blocks_report(root, version):
 MARK = re.compile(r"(<!-- results:start (\S+) -->\n)(.*?)(<!-- results:end \2 -->)", re.S)
 
 
-def render(text, made):
-    """The README text with every block made again. A marker with no block, or a block with no marker, is an error."""
+def render(text, made, target="README.md"):
+    """Render TARGET text with every block made again. A marker with no block, or a block with no marker, is an error."""
     used = set()
 
     def swap(m):
         name = m.group(2)
         if name not in made:
-            raise DataError(f"the README has a block that this tool does not make: {name}")
+            raise DataError(f"{target} has a block that this tool does not make: {name}")
         used.add(name)
         return m.group(1) + made[name] + "\n" + m.group(4)
 
     new = MARK.sub(swap, text)
     if used != set(made):
-        raise DataError(f"the README has no markers for: {sorted(set(made) - used)}")
+        raise DataError(f"{target} has no markers for: {sorted(set(made) - used)}")
     return new
 
 

@@ -175,6 +175,14 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
+## Latest measured highlights (v0.43.2 to v0.44.2)
+
+Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile) on `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
+
+- **Cold prefill (`v0.44.2`, Chunk-64 FP16 WMMA WY/UT GDN + HC/MtpWarm):** `3,552.6 tok/s` on `code_5079` and `3,625.3 tok/s` on `code_43441` (`GdnPrefillWyWmmaKernel<false>`, `0` scratch/spills, `CRUCIBLE_EXACT=1` `0.000000` bit-exact).
+- **12-stream concurrent decode (`v0.44.1`, `C12`, `MtpSpans=16`):** C12 Code `365.45 tok/s` `decode_agg` / `376.09 tok/s` `steady` (`+30.8%` / `+35.0%`); C12 Prose `312.61 tok/s` `decode_agg` / `318.90 tok/s` `steady` (`+13.7%` / `+16.3%`).
+- **Single-stream decode (`v0.43.2`, `1207` + `CRUCIBLE_PLE_HOST=1 CRUCIBLE_PERSISTENT_DECODE=1`, `--prefill 4096 --n 128`, `128/128` bit-exact):** `code_5079` `129.60 tok/s` (`1.93x` AR), `prose_3669` `105.00 tok/s` (`1.56x` AR), `prose_31269` `110.18 tok/s` (`1.67x` AR), `code_43441` `109.27 tok/s` (`1.65x` AR), `prose_126126` `94.80 tok/s` (`1.46x` AR), `code_175533` `90.97 tok/s` MTP-3 (`1.42x` AR).
+
 ## Reproducible long-context suite (4K to 1M, v0.42.6, greedy)
 
 Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, performance power profile, Dec 4, 2026, `v0.42.6`,

@@ -62,6 +62,30 @@ class ReadmeResultsTest(unittest.TestCase):
             self.assertEqual(list(targets.keys()), [readme])
             self.assertIn("As of v0.40.0", targets[readme])
 
+    def test_render_error_names_actual_target_file(self):
+        rows = rr.load(ROOT / "docs/results.tsv")
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "docs").mkdir()
+            readme = t / "README.md"
+            long_doc = t / "docs/LONG_CONTEXT.md"
+            shutil.copy2(ROOT / "README.md", readme)
+            long_doc.write_text("# Long context\nNo marker here.\n", encoding="utf-8")
+            with self.assertRaises(rr.DataError) as ctx:
+                rr.render_targets(readme, long_doc, rows, version)
+            self.assertIn("docs/LONG_CONTEXT.md", str(ctx.exception))
+            self.assertNotIn("the README", str(ctx.exception))
+
+            long_doc.write_text(
+                "<!-- results:start bogus -->\nx\n<!-- results:end bogus -->\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(rr.DataError) as ctx2:
+                rr.render_targets(readme, long_doc, rows, version)
+            self.assertIn("docs/LONG_CONTEXT.md", str(ctx2.exception))
+            self.assertIn("bogus", str(ctx2.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
