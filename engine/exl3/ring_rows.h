@@ -382,8 +382,13 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
   uint32_t seq = 0;
   if (threadIdx.x < 32 * lin_ring::kLoaders) {
     for (int it = blockIdx.x; it < n; it += gridDim.x) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+      const GemvItem item = lin_ring::ReadUniformDesc(items, it);
+      const LinJob job = lin_ring::ReadUniformDesc(jobs, item.job);
+#else
       const GemvItem item = items[it];
       const LinJob& job = jobs[item.job];
+#endif
       ring_rows::LoadAny<R, Front>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
       seq += lin_ring::Chunks(job);
     }
@@ -392,8 +397,13 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
   const int cw = __builtin_amdgcn_readfirstlane((threadIdx.x >> 5) - lin_ring::kLoaders);
   uint32_t round = 0;
   for (int it = blockIdx.x; it < n; it += gridDim.x) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+    const GemvItem item = lin_ring::ReadUniformDesc(items, it);
+    const LinJob job = lin_ring::ReadUniformDesc(jobs, item.job);
+#else
     const GemvItem item = items[it];
     const LinJob& job = jobs[item.job];
+#endif
     ring_rows::ComputeAny<R>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
     seq += lin_ring::Chunks(job);
     if (!out) continue;
@@ -437,8 +447,13 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
   uint32_t seq = 0;
   if (threadIdx.x < 32 * lin_ring::kLoaders) {
     for (int it = blockIdx.x; it < n; it += gridDim.x) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+      const GemvItem item = lin_ring::ReadUniformDesc(items, it);
+      const LinJob job = lin_ring::ReadUniformDesc(jobs, item.job);
+#else
       const GemvItem item = items[it];
       const LinJob& job = jobs[item.job];
+#endif
       ring_rows::LoadAnyWide<R, Front>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
       seq += lin_ring::Chunks(job);
     }
@@ -447,8 +462,13 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
   const int cw = __builtin_amdgcn_readfirstlane((threadIdx.x >> 5) - lin_ring::kLoaders);
   uint32_t round = 0;
   for (int it = blockIdx.x; it < n; it += gridDim.x) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+    const GemvItem item = lin_ring::ReadUniformDesc(items, it);
+    const LinJob job = lin_ring::ReadUniformDesc(jobs, item.job);
+#else
     const GemvItem item = items[it];
     const LinJob& job = jobs[item.job];
+#endif
     ring_rows::ComputeAnyWide<R>(__builtin_amdgcn_readfirstlane(job.K), job, item, payload, control, seq, row_off);
     seq += lin_ring::Chunks(job);
     if (!out) continue;

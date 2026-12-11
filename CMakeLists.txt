@@ -27,7 +27,9 @@ set(CRUCIBLE_PREFIX_MAP_FLAGS
 )
 add_compile_options(${CRUCIBLE_PREFIX_MAP_FLAGS})
 
-set(CRUCIBLE_LINK_RPATH "")
+# ROCm 10.2's default rocm.cfg passes -frtlib-add-rpath; disable it when CRUCIBLE_EMBED_RPATH=OFF so
+# portable release binaries carry zero build-host RUNPATH entries (m3c_link_gate.sh).
+set(CRUCIBLE_LINK_RPATH "-fno-rtlib-add-rpath")
 if(CRUCIBLE_EMBED_RPATH)
   set(CRUCIBLE_LINK_RPATH "-Wl,-rpath,${ROCM_PATH}/lib")
 endif()

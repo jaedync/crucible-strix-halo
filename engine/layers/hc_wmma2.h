@@ -137,6 +137,40 @@ __device__ __forceinline__ void HcW2Dots(int db, const __half* __restrict__ fn, 
     if (t == 0) sc.pss[(ntg * KS + kc) * kStreams * kHcWRows + s * kHcWRows] = sq;
   } else {
     const int r = t >> 4, l = t & 15;
+#if defined(__clang_major__) && __clang_major__ >= 24
+    // Stage H in 2 batches of V/32 float4s (20 VGPRs instead of 40) with a
+    // sched_barrier per step so clang 24 does not interleave all 10 fp16
+    // conversions while ring[PF] (160 VGPRs) is live, keeping HcW2Kernel
+    // <= 192 VGPRs (8 waves/SIMD vs 6 waves/SIMD at 240 VGPRs; bit-exact sq order).
+    float sq = 0.f;
+    if (r < R) {
+      typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+      constexpr int kChunk = 2;
+      static_assert((V / 16) % kChunk == 0);
+#pragma unroll
+      for (int b0 = 0; b0 < V / 16; b0 += kChunk) {
+        float4 v[kChunk];
+#pragma unroll
+        for (int j = 0; j < kChunk; ++j)
+          v[j] = *reinterpret_cast<const float4*>(hs + (size_t)r * kWide + (l + 16 * (b0 + j)) * 4);
+#pragma unroll
+        for (int j = 0; j < kChunk; ++j) {
+          const int k4 = l + 16 * (b0 + j);
+          const float f[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
+          H4 h4, l4;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            h4[e] = (_Float16)f[e];
+            l4[e] = (_Float16)((f[e] - (float)h4[e]) * prefill::kResidualScale);
+            sq += f[e] * f[e];
+          }
+          *reinterpret_cast<H4*>(ahi + r * LD + k4 * 4) = h4;
+          *reinterpret_cast<H4*>(alo + r * LD + k4 * 4) = l4;
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+    }
+#else
     float4 v[V / 16];
     if (r < R) {
 #pragma unroll
@@ -161,6 +195,7 @@ __device__ __forceinline__ void HcW2Dots(int db, const __half* __restrict__ fn, 
         *reinterpret_cast<H4*>(alo + r * LD + k4 * 4) = l4;
       }
     }
+#endif
 #pragma unroll
     for (int o = 1; o < 16; o <<= 1) sq += __shfl_xor(sq, o);
     if (l == 0 && r < R) sc.pss[((ntg * KS + kc) * kStreams + s) * kHcWRows + r] = sq;

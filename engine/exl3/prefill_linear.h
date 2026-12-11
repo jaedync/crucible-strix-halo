@@ -353,18 +353,19 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
   if ((int)blockIdx.x >= n) return;
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
-  const LinJob& L = lin[it.job];
-#ifdef QWEN4_MODEL_TARGET
-  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
-    if (L.epi == kEpiResidualFp16) __builtin_trap();
-  }
-#endif
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   if constexpr (K6) PrefillWideBody<6,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   else if (j.K == 3) PrefillWideBody<3,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   else if (j.K == 4) PrefillWideBody<4,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   else PrefillWideBody<5,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
+  // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
+  const LinJob L = lin[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
+#endif
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll
@@ -440,15 +441,16 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   if ((int)blockIdx.x >= n) return;
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
-  const LinJob& L = lin[it.job];
+  uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
+  GemmF8 acc[NB * RM];
+  PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
+  // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
+  const LinJob L = lin[it.job];
 #ifdef QWEN4_MODEL_TARGET
   if constexpr (sizeof...(EPI) > 0 || RM > 8) {
     if (L.epi == kEpiResidualFp16) __builtin_trap();
   }
 #endif
-  uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
-  GemmF8 acc[NB * RM];
-  PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll

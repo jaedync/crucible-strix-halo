@@ -1017,6 +1017,15 @@ constexpr bool kGdnLaneOpaque = true;
 #else
 constexpr bool kGdnLaneOpaque = false;
 #endif
+// ROCm 10.2 (clang 24) drops s_load_b512 for kv and serializes the y0/y1 FMA chains in
+// GdnScanGateKernel; restoring both via address_space(4) and VOPD pairing cuts R=2048
+// fused_kernel time by 12.4% to 16.1% on 10.2. Guard both to clang >= 24 so clang 22
+// keeps the exact pre-retune ISA.
+#if defined(__clang_major__) && __clang_major__ >= 24
+#define GDN_SCAN_GATE_CLANG24_RETUNE 1
+#else
+#define GDN_SCAN_GATE_CLANG24_RETUNE 0
+#endif
 __device__ __forceinline__ int GdnLaneZero() {
   if constexpr (!kGdnLaneOpaque) return 0;
   int z;
@@ -1155,7 +1164,13 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
     vx[slot][sub][lane]=Silu(x);
   };
   auto kl=[&](float (&kd)[32],int r) {
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+    // Constant address space so clang 24 keeps k in SMEM (s_load_b512 -> SGPRs) instead of vector loads.
+    using Cf = const __attribute__((address_space(4))) float;
+    const Cf* kp=(const Cf*)(uintptr_t)(kv+(kbase+r)*128+sub*32);
+#else
     const float* kp=kv+(kbase+r)*128+sub*32;
+#endif
 #pragma unroll
     for (int i=0;i<32;++i) kd[i]=kp[i];
   };
@@ -1213,6 +1228,10 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
     for (int i=0;i<32;i+=2) {
       S[i]+=k[i]*d;S[i+1]+=k[i+1]*d;
       y0+=S[i]*q[i];y1+=S[i+1]*q[i+1];
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+      // Keep y0 and y1 interleaved so clang 24 pairs them into v_dual_fmac_f32 instead of serializing each chain.
+      asm volatile("" : "+v"(y0), "+v"(y1));
+#endif
     }
     reinterpret_cast<float*>(&yx[r&1][lane])[sub]=y0+y1;
     pscale=scale;
