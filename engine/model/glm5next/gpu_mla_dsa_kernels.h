@@ -293,20 +293,23 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
   }
 }
 
-// Per-token / per-slot metadata passed by value to Glm5NextMlaAbsorbedDecodeFastKernel (zero hipMalloc/hipMemcpy!).
+// Per-token / per-slot metadata passed by value to Glm5NextMlaAbsorbedDecodeFastKernel / FastBatchKernel (zero hipMalloc/hipMemcpy!).
+inline constexpr int kGlm5NextMlaFastMaxBatch = 16;
+
 struct Glm5NextMlaDecodeBatchArgs {
-  const uint8_t* kv_fp8[4];
-  const float* kv_scale[4];
-  const int* sel[4];        // nullptr => contiguous causal [0..fixed_n_sel[b]-1] (zero top-K kernel needed!)
-  const int* n_sel_dev[4];  // optional device count pointer; if null uses fixed_n_sel[b]
-  int fixed_n_sel[4];
+  const uint8_t* kv_fp8[kGlm5NextMlaFastMaxBatch];
+  const float* kv_scale[kGlm5NextMlaFastMaxBatch];
+  const int* sel[kGlm5NextMlaFastMaxBatch];        // nullptr => contiguous causal [0..fixed_n_sel[b]-1]
+  const int* n_sel_dev[kGlm5NextMlaFastMaxBatch];  // optional device count pointer; if null uses fixed_n_sel[b]
+  int fixed_n_sel[kGlm5NextMlaFastMaxBatch];
 };
 
 // High-bandwidth 8-warp Wave32 zero-barrier FP8 MLA absorbed decode kernel for B in {1, 2, 3, 4} tokens/slots.
 // - Reads F16 W_uk (16.8 MB) and W_uv (16.8 MB) ONCE across all B tokens (4x less DRAM on MTP3 verify & CONC_4!).
+// - Replaces branchy ldexpf FP8 decode with a 256-entry 1 KiB LDS LUT (100% bit-exact with DevE4m3FnToF32!).
 // - Replaces 1,024..4,096 per-token __syncthreads() barriers with 8-warp Wave32 register online softmax + 1 merge barrier!
 // - Reads each 512B FP8 KV row with a single coalesced 128-bit uint4 load per lane!
-// - Uses identical 8-warp reduction order for B=1, 2, 3, 4 so AR, MTP1, MTP3, and CONC_4 stay 100% bit-exact!
+// - Uses identical 8-warp reduction order for B=1..16 so AR, MTP1, MTP3, and CONC_4 stay 100% bit-exact!
 // Requires kv_lora_rank == 512 and (qk_dim % 4) == 0. Grid: n_heads blocks, Block: 256 threads. SCRATCH=0.
 template <int B>
 __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
@@ -323,12 +326,13 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
   const int warp = tid >> 5;
   const float scale = rsqrtf(static_cast<float>(qk_dim));
 
-  // Total LDS = 16 KiB (shared union) + B * 2 KiB (<= 24.1 KiB for B=4 -> 2 WGs/CU!).
+  // Total LDS = 16 KiB (shared union) + B * 2 KiB + 1 KiB FP8 LUT (<= 25.1 KiB for B=4 -> 2 WGs/CU!).
   alignas(16) __shared__ union {
     float q[B * kMlaMaxHeadDim];
     float wol[8 * R];
   } s_tmp;
   alignas(16) __shared__ float s_buf[B * R];  // holds s_qa[b] after Step 1, overwritten in-place by s_olat[b] in Step 2!
+  __shared__ float s_fp8_lut[256];
   __shared__ float s_wm[8];
   __shared__ float s_wl[8];
 
@@ -336,6 +340,9 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
   const __half* wuv = w_uv_hxVxR + static_cast<size_t>(h) * static_cast<size_t>(v_dim) * static_cast<size_t>(R);
   const size_t q_row_stride = static_cast<size_t>(n_heads) * static_cast<size_t>(qk_dim);
   const size_t o_row_stride = static_cast<size_t>(n_heads) * static_cast<size_t>(v_dim);
+
+  // Populate 256-entry E4M3FN LUT in parallel (1 entry/thread, bit-exact with DevE4m3FnToF32).
+  s_fp8_lut[tid] = DevE4m3FnToF32(static_cast<uint8_t>(tid));
 
   // Load all B query vectors for head h into s_tmp.q.
 #pragma unroll
@@ -369,7 +376,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
   }
   __syncthreads();
 
-  // 2. 8-warp Wave32 zero-barrier online FP8 softmax (1 uint4 load/lane = 512B KV row, 1 merge barrier per token!).
+  // 2. 8-warp Wave32 zero-barrier online FP8 softmax (1 uint4 load/lane = 512B KV row, 1 KiB LDS LUT, 1 merge barrier/tok!).
 #pragma unroll
   for (int b = 0; b < B; ++b) {
     const int n_sel = args.n_sel_dev[b] ? *args.n_sel_dev[b] : args.fixed_n_sel[b];
@@ -398,22 +405,22 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
       const uint4 packed = reinterpret_cast<const uint4*>(kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R))[lane];
       const uint32_t w0 = packed.x, w1 = packed.y, w2 = packed.z, w3 = packed.w;
       float cv[16];
-      cv[0] = DevE4m3FnToF32(static_cast<uint8_t>(w0 & 0xFFu)) * sc;
-      cv[1] = DevE4m3FnToF32(static_cast<uint8_t>((w0 >> 8) & 0xFFu)) * sc;
-      cv[2] = DevE4m3FnToF32(static_cast<uint8_t>((w0 >> 16) & 0xFFu)) * sc;
-      cv[3] = DevE4m3FnToF32(static_cast<uint8_t>((w0 >> 24) & 0xFFu)) * sc;
-      cv[4] = DevE4m3FnToF32(static_cast<uint8_t>(w1 & 0xFFu)) * sc;
-      cv[5] = DevE4m3FnToF32(static_cast<uint8_t>((w1 >> 8) & 0xFFu)) * sc;
-      cv[6] = DevE4m3FnToF32(static_cast<uint8_t>((w1 >> 16) & 0xFFu)) * sc;
-      cv[7] = DevE4m3FnToF32(static_cast<uint8_t>((w1 >> 24) & 0xFFu)) * sc;
-      cv[8] = DevE4m3FnToF32(static_cast<uint8_t>(w2 & 0xFFu)) * sc;
-      cv[9] = DevE4m3FnToF32(static_cast<uint8_t>((w2 >> 8) & 0xFFu)) * sc;
-      cv[10] = DevE4m3FnToF32(static_cast<uint8_t>((w2 >> 16) & 0xFFu)) * sc;
-      cv[11] = DevE4m3FnToF32(static_cast<uint8_t>((w2 >> 24) & 0xFFu)) * sc;
-      cv[12] = DevE4m3FnToF32(static_cast<uint8_t>(w3 & 0xFFu)) * sc;
-      cv[13] = DevE4m3FnToF32(static_cast<uint8_t>((w3 >> 8) & 0xFFu)) * sc;
-      cv[14] = DevE4m3FnToF32(static_cast<uint8_t>((w3 >> 16) & 0xFFu)) * sc;
-      cv[15] = DevE4m3FnToF32(static_cast<uint8_t>((w3 >> 24) & 0xFFu)) * sc;
+      cv[0] = s_fp8_lut[w0 & 0xFFu] * sc;
+      cv[1] = s_fp8_lut[(w0 >> 8) & 0xFFu] * sc;
+      cv[2] = s_fp8_lut[(w0 >> 16) & 0xFFu] * sc;
+      cv[3] = s_fp8_lut[(w0 >> 24) & 0xFFu] * sc;
+      cv[4] = s_fp8_lut[w1 & 0xFFu] * sc;
+      cv[5] = s_fp8_lut[(w1 >> 8) & 0xFFu] * sc;
+      cv[6] = s_fp8_lut[(w1 >> 16) & 0xFFu] * sc;
+      cv[7] = s_fp8_lut[(w1 >> 24) & 0xFFu] * sc;
+      cv[8] = s_fp8_lut[w2 & 0xFFu] * sc;
+      cv[9] = s_fp8_lut[(w2 >> 8) & 0xFFu] * sc;
+      cv[10] = s_fp8_lut[(w2 >> 16) & 0xFFu] * sc;
+      cv[11] = s_fp8_lut[(w2 >> 24) & 0xFFu] * sc;
+      cv[12] = s_fp8_lut[w3 & 0xFFu] * sc;
+      cv[13] = s_fp8_lut[(w3 >> 8) & 0xFFu] * sc;
+      cv[14] = s_fp8_lut[(w3 >> 16) & 0xFFu] * sc;
+      cv[15] = s_fp8_lut[(w3 >> 24) & 0xFFu] * sc;
 
       float dot = 0.0f;
 #pragma unroll
@@ -488,6 +495,207 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
     for (int b = 0; b < B; ++b) {
       acc[b] = MlaWarpReduceSumF(acc[b]);
       if (lane == 0) {
+        out_bxnhxv[static_cast<size_t>(b) * o_row_stride + static_cast<size_t>(h) * static_cast<size_t>(v_dim) + dv] =
+            acc[b];
+      }
+    }
+  }
+}
+
+// High-bandwidth 8-warp Wave32 FP8 MLA absorbed decode kernel for B_act in 5..16 (B_CAP in {8, 16}):
+// - Reads F16 W_uk (16.8 MB) and W_uv (16.8 MB) ONCE across ALL B_act tokens (eliminates 1.11 GB redundant DRAM at T=16!).
+// - Stages per-head qa[B_act, 512] and olat[B_act, 512] in L2-resident scratch_h (ws.mla_q_abs, 2 MiB total) so static
+//   LDS stays 17.1 KiB -> 2+ WGs/CU across all 64 heads in ONE wave!
+// - Uses 256-entry 1 KiB FP8 LDS LUT + identical 8-warp reduction order -> 100% BIT-EXACT vs B=1!
+// Requires kv_lora_rank == 512, (qk_dim % 4) == 0, 1 <= B_act <= B_CAP, scratch_buf >= n_heads * B_CAP * 512 floats.
+// Grid: n_heads blocks, Block: 256 threads. SCRATCH=0.
+template <int B_CAP>
+__global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
+    const float* __restrict__ q_bxnhxd, const __half* __restrict__ w_uk_hxDxR,
+    const __half* __restrict__ w_uv_hxVxR, Glm5NextMlaDecodeBatchArgs args,
+    int B_act, int n_heads, int qk_dim, int v_dim,
+    float* __restrict__ scratch_buf, float* __restrict__ out_bxnhxv) {
+  static_assert(B_CAP == 8 || B_CAP == 16);
+  constexpr int R = 512;
+  const int h = static_cast<int>(blockIdx.x);
+  if (h >= n_heads || B_act <= 0 || B_act > B_CAP || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float scale = rsqrtf(static_cast<float>(qk_dim));
+
+  // Total LDS = 16 KiB (shared union) + 1 KiB FP8 LUT + 64 B = 17.1 KiB -> 2+ WGs/CU!
+  alignas(16) __shared__ union {
+    float q[B_CAP * kMlaMaxHeadDim];
+    float wol[8 * R];
+  } s_tmp;
+  __shared__ float s_fp8_lut[256];
+  __shared__ float s_wm[8];
+  __shared__ float s_wl[8];
+
+  const __half* wuk = w_uk_hxDxR + static_cast<size_t>(h) * static_cast<size_t>(qk_dim) * static_cast<size_t>(R);
+  const __half* wuv = w_uv_hxVxR + static_cast<size_t>(h) * static_cast<size_t>(v_dim) * static_cast<size_t>(R);
+  float* scratch_h = scratch_buf + static_cast<size_t>(h) * static_cast<size_t>(B_CAP) * static_cast<size_t>(R);
+  const size_t q_row_stride = static_cast<size_t>(n_heads) * static_cast<size_t>(qk_dim);
+  const size_t o_row_stride = static_cast<size_t>(n_heads) * static_cast<size_t>(v_dim);
+
+  s_fp8_lut[tid] = DevE4m3FnToF32(static_cast<uint8_t>(tid));
+#pragma unroll
+  for (int b = 0; b < B_CAP; ++b) {
+    if (tid < qk_dim) {
+      s_tmp.q[b * kMlaMaxHeadDim + tid] =
+          (b < B_act) ? q_bxnhxd[static_cast<size_t>(b) * q_row_stride + static_cast<size_t>(h) * static_cast<size_t>(qk_dim) + tid]
+                      : 0.0f;
+    }
+  }
+  __syncthreads();
+
+  // 1. Coalesced __half2 W_uk absorb across all B_act tokens simultaneously (reads W_uk ONCE!).
+  float qa0[B_CAP], qa1[B_CAP];
+#pragma unroll
+  for (int b = 0; b < B_CAP; ++b) qa0[b] = qa1[b] = 0.0f;
+  const uint32_t* wuk2 = reinterpret_cast<const uint32_t*>(wuk);
+  for (int d = 0; d < qk_dim; ++d) {
+    const uint32_t rw = wuk2[static_cast<size_t>(d) * 256u + static_cast<size_t>(tid)];
+    const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&rw));
+#pragma unroll
+    for (int b = 0; b < B_CAP; ++b) {
+      const float qv = s_tmp.q[b * kMlaMaxHeadDim + d];
+      qa0[b] = fmaf(qv, wf.x, qa0[b]);
+      qa1[b] = fmaf(qv, wf.y, qa1[b]);
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < B_CAP; ++b) {
+    if (b < B_act) {
+      scratch_h[b * R + 2 * tid] = qa0[b];
+      scratch_h[b * R + 2 * tid + 1] = qa1[b];
+    }
+  }
+  __threadfence_block();
+  __syncthreads();
+
+  // 2. 8-warp Wave32 zero-barrier online FP8 softmax over L2-resident scratch_h (1 KiB FP8 LDS LUT).
+  for (int b = 0; b < B_act; ++b) {
+    const int n_sel = args.n_sel_dev[b] ? *args.n_sel_dev[b] : args.fixed_n_sel[b];
+    const uint8_t* kv_fp8 = args.kv_fp8[b];
+    const float* kv_sc = args.kv_scale[b];
+    const int* sel = args.sel[b];
+    const int base_r = lane * 16;
+
+    float qa_r[16];
+    float ol_r[16];
+    const float4* q4 = reinterpret_cast<const float4*>(scratch_h + b * R + base_r);
+    const float4 qv0 = q4[0], qv1 = q4[1], qv2 = q4[2], qv3 = q4[3];
+    qa_r[0] = qv0.x;  qa_r[1] = qv0.y;  qa_r[2] = qv0.z;  qa_r[3] = qv0.w;
+    qa_r[4] = qv1.x;  qa_r[5] = qv1.y;  qa_r[6] = qv1.z;  qa_r[7] = qv1.w;
+    qa_r[8] = qv2.x;  qa_r[9] = qv2.y;  qa_r[10] = qv2.z; qa_r[11] = qv2.w;
+    qa_r[12] = qv3.x; qa_r[13] = qv3.y; qa_r[14] = qv3.z; qa_r[15] = qv3.w;
+#pragma unroll
+    for (int u = 0; u < 16; ++u) ol_r[u] = 0.0f;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+
+    for (int s = warp; s < n_sel; s += 8) {
+      const int tok = sel ? sel[s] : s;
+      const float sc = kv_sc[tok];
+      const uint4 packed = reinterpret_cast<const uint4*>(kv_fp8 + static_cast<size_t>(tok) * static_cast<size_t>(R))[lane];
+      const uint32_t w0 = packed.x, w1 = packed.y, w2 = packed.z, w3 = packed.w;
+      float cv[16];
+      cv[0] = s_fp8_lut[w0 & 0xFFu] * sc;
+      cv[1] = s_fp8_lut[(w0 >> 8) & 0xFFu] * sc;
+      cv[2] = s_fp8_lut[(w0 >> 16) & 0xFFu] * sc;
+      cv[3] = s_fp8_lut[(w0 >> 24) & 0xFFu] * sc;
+      cv[4] = s_fp8_lut[w1 & 0xFFu] * sc;
+      cv[5] = s_fp8_lut[(w1 >> 8) & 0xFFu] * sc;
+      cv[6] = s_fp8_lut[(w1 >> 16) & 0xFFu] * sc;
+      cv[7] = s_fp8_lut[(w1 >> 24) & 0xFFu] * sc;
+      cv[8] = s_fp8_lut[w2 & 0xFFu] * sc;
+      cv[9] = s_fp8_lut[(w2 >> 8) & 0xFFu] * sc;
+      cv[10] = s_fp8_lut[(w2 >> 16) & 0xFFu] * sc;
+      cv[11] = s_fp8_lut[(w2 >> 24) & 0xFFu] * sc;
+      cv[12] = s_fp8_lut[w3 & 0xFFu] * sc;
+      cv[13] = s_fp8_lut[(w3 >> 8) & 0xFFu] * sc;
+      cv[14] = s_fp8_lut[(w3 >> 16) & 0xFFu] * sc;
+      cv[15] = s_fp8_lut[(w3 >> 24) & 0xFFu] * sc;
+
+      float dot = 0.0f;
+#pragma unroll
+      for (int u = 0; u < 16; ++u) dot = fmaf(qa_r[u], cv[u], dot);
+      dot = MlaWarpReduceSumF(dot) * scale;
+      const float score = __shfl(dot, 0, 32);
+
+      const float m_new = fmaxf(score, m_w);
+      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      const float p = expf(score - m_new);
+      m_w = m_new;
+      l_w = fmaf(l_w, alpha, p);
+#pragma unroll
+      for (int u = 0; u < 16; ++u) ol_r[u] = fmaf(p, cv[u], ol_r[u] * alpha);
+    }
+
+    if (lane == 0) {
+      s_wm[warp] = m_w;
+      s_wl[warp] = l_w;
+    }
+    float4* dst_w = reinterpret_cast<float4*>(s_tmp.wol + warp * R + base_r);
+    dst_w[0] = make_float4(ol_r[0], ol_r[1], ol_r[2], ol_r[3]);
+    dst_w[1] = make_float4(ol_r[4], ol_r[5], ol_r[6], ol_r[7]);
+    dst_w[2] = make_float4(ol_r[8], ol_r[9], ol_r[10], ol_r[11]);
+    dst_w[3] = make_float4(ol_r[12], ol_r[13], ol_r[14], ol_r[15]);
+    __syncthreads();
+
+    float m_tot = -1e30f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (s_wl[w] > 0.0f && s_wm[w] > m_tot) m_tot = s_wm[w];
+    }
+    float l_tot = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (s_wl[w] > 0.0f) {
+        const float sc_w = expf(s_wm[w] - m_tot);
+        l_tot = fmaf(s_wl[w], sc_w, l_tot);
+        o0 = fmaf(sc_w, s_tmp.wol[w * R + tid], o0);
+        o1 = fmaf(sc_w, s_tmp.wol[w * R + tid + 256], o1);
+      }
+    }
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    scratch_h[b * R + tid] = o0 * inv_l;
+    scratch_h[b * R + tid + 256] = o1 * inv_l;
+    __syncthreads();
+  }
+  __threadfence_block();
+  __syncthreads();
+
+  // 3. Coalesced 1-warp-per-dv F16 W_uv unabsorb across all B_act tokens simultaneously (reads W_uv ONCE!).
+  constexpr int kN4 = R / 4;
+  for (int dv = warp; dv < v_dim; dv += 8) {
+    const uint2* r4 = reinterpret_cast<const uint2*>(wuv + static_cast<size_t>(dv) * static_cast<size_t>(R));
+    float acc[B_CAP];
+#pragma unroll
+    for (int b = 0; b < B_CAP; ++b) acc[b] = 0.0f;
+    for (int k = lane; k < kN4; k += 32) {
+      const uint2 rw = r4[k];
+      const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&rw.x));
+      const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&rw.y));
+#pragma unroll
+      for (int b = 0; b < B_CAP; ++b) {
+        const int br = (b < B_act) ? b : 0;
+        const float4 ov = reinterpret_cast<const float4*>(scratch_h + br * R)[k];
+        acc[b] = fmaf(ov.x, w01.x, acc[b]);
+        acc[b] = fmaf(ov.y, w01.y, acc[b]);
+        acc[b] = fmaf(ov.z, w23.x, acc[b]);
+        acc[b] = fmaf(ov.w, w23.y, acc[b]);
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < B_CAP; ++b) {
+      acc[b] = MlaWarpReduceSumF(acc[b]);
+      if (lane == 0 && b < B_act) {
         out_bxnhxv[static_cast<size_t>(b) * o_row_stride + static_cast<size_t>(h) * static_cast<size_t>(v_dim) + dv] =
             acc[b];
       }

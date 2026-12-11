@@ -564,7 +564,10 @@ struct Glm5NextDeviceWorkspace {
   uint8_t* base = nullptr;
   size_t total_bytes = 0;
 
-  int* d_tokens = nullptr;            // [max_r]
+  int* d_tokens = nullptr;            // [max(max_r, 32)]
+  int* d_argmax = nullptr;            // [max(max_logit_rows, 32)] GPU greedy argmax outputs
+  float* d_argmax_prob = nullptr;     // [max(max_logit_rows, 32)] optional GPU top-1 softmax probability
+  int d_tokens_cap = 0;
   float* streams_a = nullptr;         // [max_r, hc_mult, H]
   float* streams_b = nullptr;         // [max_r, hc_mult, H]
   float* h_pre = nullptr;             // [max_r, hc_mult]
@@ -738,7 +741,12 @@ struct Glm5NextDeviceWorkspace {
       return cur;
     };
 
-    const size_t o_tok = bump(R * sizeof(int));
+    const size_t tok_cap = std::max<size_t>(R, 32u);
+    const size_t argmax_cap = std::max<size_t>(static_cast<size_t>(max_logit_rows), 32u);
+    d_tokens_cap = static_cast<int>(tok_cap);
+    const size_t o_tok = bump(tok_cap * sizeof(int));
+    const size_t o_argmax = bump(argmax_cap * sizeof(int));
+    const size_t o_argmax_p = bump(argmax_cap * sizeof(float));
     const size_t o_sa = bump(R * M * H * sizeof(float));
     const size_t o_sb = bump(R * M * H * sizeof(float));
     const size_t o_hpre = bump(R * M * sizeof(float));
@@ -845,6 +853,8 @@ struct Glm5NextDeviceWorkspace {
     }
 
     d_tokens = reinterpret_cast<int*>(base + o_tok);
+    d_argmax = reinterpret_cast<int*>(base + o_argmax);
+    d_argmax_prob = reinterpret_cast<float*>(base + o_argmax_p);
     streams_a = reinterpret_cast<float*>(base + o_sa);
     streams_b = reinterpret_cast<float*>(base + o_sb);
     h_pre = reinterpret_cast<float*>(base + o_hpre);
