@@ -3,6 +3,28 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.4 (2026-12-10)
+
+Release v0.44.4 pushes Qwen4-35B-A3B prefill past `4,000 tok/s` on `gfx1151` by stacking overlapped LDS `PrefillHcMixHiKernel` staging, in-LDS streaming FP16 GDN `q/k` preparation, and an 8-wave 8-row QSA union flash kernel, and adds an EXL3 quantizer tool for Qwen4 `1207` MTP sidecars.
+
+### Qwen4-35B-A3B prefill (above `4,000 tok/s`)
+
+- Overlapped `H16` loads and coalesced stores in `PrefillHcMixHiKernel` (`engine/layers/prefill_hc_hi.h`) with per-wave 2-stream `16 KiB` LDS staging and `raw_buffer_load_b128` (`verify:hc_mix` `-80.28 ms` / `-11.95%` on `code_43441`).
+- Streamed the GDN `q/k` depthwise convolution epilogue in LDS and stored `pf_gdn_.q/k` in FP16 (`verify:lin_gemm` `-53.33 ms`, `verify:gdn_core` `-68.42 ms` / `-8.69%` on `code_43441`).
+- Added the 8-wave 8-row QSA union flash prefill kernel (`QsaUnionStage8Kernel`, `QsaUnionBuild8Kernel`) with bank-free packed `ds_store_b32` and DPP `StageStoreV` (`verify:qsa_flash` `-46.97 ms` / `-3.61%` on `code_43441`).
+- Measured stacked on `Qwen4-35B-A3B` `4.08 bpw` (`--prefill 4096 --n 128`, `gfx1151`, 6 interleaved ABBA pairs vs `v0.44.3`, warm start, `CRUCIBLE_PROFILE` off):
+  - `code_43441` (`--ctx 65536`): `3,935.3` to `4,021.1 tok/s` mean (`+85.8 tok/s`, `+2.18%`, `-235.7 ms`, `6/6` pairs won; warm `CRUCIBLE_PROFILE=1` total `10,985.72` to `10,738.36 ms`, `-247.36 ms`).
+  - `code_5079` (`--ctx 8192`): `3,753.2` to `3,858.6 tok/s` mean (`+105.4 tok/s`, `+2.81%`, `-37.2 ms`, `6/6` pairs won).
+- Parity and register gates (`gfx1151`, As of `v0.44.4`):
+  - `CRUCIBLE_EXACT=1` (`code_5079`, `--n 32 --spec 0`): `bytes_equal=True`, `max_abs_diff=0.000000`, `32/32` bit-exact.
+  - Default mode KL vs `v0.44.3`: `prose_3669` `KL=3.83e-3`, `code_5079` `KL=3.69e-5`, `code_43441` `KL=2.13e-7` (all `top1_match=True`, `32/32` greedy token match).
+  - `tools/kernel_regs.py compare --strict`: `1,116` kernels (`12` changed), `0` new scratch, `0` more scratch, `0` spills (`PASS`).
+  - GPU unit suites: `gdn_wy_wmma_qwen4_gpu_test` (`35/35`), `qsa_union_flash_test` (Qwen4 and Flash-Next), `hc_mix_hi_gpu_test`, and `qwen4_batch_rows_test` all pass.
+
+### Qwen4 `1207` EXL3 MTP sidecar quantizer
+
+- Added `tools/quantize_qwen4_mtp_exl3.py` (with unit tests in `tests/test_quantize_qwen4_mtp_exl3.py`) to quantize Qwen4 `1207` MTP sidecars to EXL3 while keeping `mtp.fc_embedding` and `mtp.fc_hidden` in BF16 (`-48%` sidecar size, `+5.35` / `+4.78 tok/s` single-stream, `+17.4%` C12 `decode_agg`).
+
 ## v0.44.3 (2026-12-10)
 
 Release v0.44.3 accelerates Qwen4-35B-A3B prefill with a 24 MiB MALL-resident MoE ring buffer and clamped NaN-preserving FP16 bulk residual storage (`pf_H_`), and generalizes `README.md` and the documentation tooling for multi-model Crucible with positive provenance.
