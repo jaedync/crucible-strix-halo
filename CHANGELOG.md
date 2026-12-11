@@ -3,6 +3,36 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.5 (2026-12-11)
+
+Release v0.44.5 speeds up Qwen4-35B-A3B prefill and single-stream decode with zero precision loss.
+All three engine changes are bitwise equal to v0.44.4 across greedy and exact modes.
+
+### Qwen4-35B-A3B MoE prefill
+
+- Enabled `kPcFatDown`, 2-tier `PcProduce` (`CH={3,6}`), bank-free `kTileAPlaneSkew16`, and coalesced `uint4` `xd` stores (`engine/layers/prefill_moe_tile.h`).
+- Vectorized `PrefillMoeCombineKernel` for faster MoE output accumulation (`engine/layers/prefill_moe.h`).
+
+### Qwen4-35B-A3B MTP decode and long-context QSA
+
+- Added KV-only MTP catch-up attention (`MtpAttentionKvOnly`, `MtpAttentionLastRow`) to skip unused Q, `o_proj`, and MoE work on rows `0..R-2`.
+- Upgraded `AsyncHead` to `LinRingRowsKernel<R>` and enabled overlap by default for Qwen4 greedy solo CLI and `batched_serve.h::Solo`.
+- Added GPU-chained `MtpChainGpu` and Qwen4-calibrated `DraftCosts::Qwen4()` with `--draft-value 1` enabled by default on Qwen4.
+- Enabled single-pass `QsaTopRegKernel` above 32K context for Qwen4 decode and verify (`1.31x` to `1.60x` faster `QsaTop` on `43.4K` to `256K`).
+- Flash-Next defaults and code paths stay unchanged.
+
+### Measured results and gates (As of v0.44.5)
+
+Measured stacked on `Qwen4-35B-A3B` `4.08 bpw` (`gfx1151`, `--prefill 4096 --n 128`, interleaved ABBA vs `v0.44.4`, warm start):
+
+- `code_43441` (`--ctx 65536`, 6 pairs): prefill `4,024.9` to `4,048.3 tok/s` (`+0.58%`, `6/6` wins); decode `101.47` to `102.95 tok/s` (`+1.46%`, `6/6` wins).
+- `code_5079` (`--ctx 8192`, 6 pairs): prefill `3,837.4` to `3,880.3 tok/s` (`+1.12%`, `5/6` wins); decode `113.11` to `118.16 tok/s` (`+4.47%`, `6/6` wins).
+- `prose_3669` (`--ctx 8192`, 4 pairs): prefill `3,725.5` to `3,816.5 tok/s` (`+2.44%`, `4/4` wins); decode `116.05` to `117.99 tok/s` (`+1.67%`, `4/4` wins).
+- Parity (`v0.44.4` vs `v0.44.5`): `0.000000` logit diff (`bytes_equal=True`) on `CRUCIBLE_EXACT=1` `code_5079` (`32/32`) and default `prose_3669`, `code_5079`, and `code_43441` (`128/128`).
+- Batched serve (`--streams 4`): solo, `C4`, and post-overlap `top_logprobs` / sampled (`H2`) runs match `v0.44.4` token for token.
+- Register gate (`gfx1151`): `tools/kernel_regs.py compare --strict` passes (`1,120` kernels, `0` new scratch, `0` spills).
+- GPU unit tests (`gfx1151`): `qsa_mtp_kv_only_test` (`70/70` Q4+FN), `qsa_top_reg_test` (`240/240` Q4+FN), `prefill_glue_test`, and `qwen4_batch_rows_test` pass.
+
 ## v0.44.4 (2026-12-10)
 
 Release v0.44.4 pushes Qwen4-35B-A3B prefill past `4,000 tok/s` on `gfx1151` by stacking overlapped LDS `PrefillHcMixHiKernel` staging, in-LDS streaming FP16 GDN `q/k` preparation, and an 8-wave 8-row QSA union flash kernel, and adds an EXL3 quantizer tool for Qwen4 `1207` MTP sidecars.
