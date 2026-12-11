@@ -421,6 +421,65 @@ int main() {
     CHECK(st.PruneByConfidence(p_border, 3, 4) == 0);
   }
 
+  // 8. v0.44.7 Prefill MALL-strip K=6 sizing + MLA chunk=1024 scratch + 4K UMA budget checks.
+  {
+    CHECK(kGlm5NextHalfCopyMaxBytes == size_t(16) * 1024u * 1024u);
+    CHECK(kGlm5NextHalfCopyMaxElems == size_t(8) * 1024u * 1024u);
+    CHECK(kGlm5NextDefaultMlaPrefillChunk == 1024);
+    CHECK(kGlm5NextMoeTaskRowSpan == 256);
+
+    // Every GLM-5.3-Flash K=6 matrix strip fits strictly inside 16 MiB (< 32 MiB MALL) and is 128-aligned.
+    const int kda_qkv_strip = ComputeGlm5NextHalfCopyStripCols(4096, 24576);
+    CHECK(kda_qkv_strip == 2048);
+    CHECK(size_t(4096) * size_t(kda_qkv_strip) * 2u <= kGlm5NextHalfCopyMaxBytes);
+    CHECK((kda_qkv_strip % 128) == 0);
+
+    const int mla_o_strip = ComputeGlm5NextHalfCopyStripCols(16384, 4096);
+    CHECK(mla_o_strip == 512);
+    CHECK(size_t(16384) * size_t(mla_o_strip) * 2u <= kGlm5NextHalfCopyMaxBytes);
+    CHECK((mla_o_strip % 128) == 0);
+
+    const int kda_o_strip = ComputeGlm5NextHalfCopyStripCols(8192, 4096);
+    CHECK(kda_o_strip == 1024);
+    CHECK(size_t(8192) * size_t(kda_o_strip) * 2u <= kGlm5NextHalfCopyMaxBytes);
+
+    const int mla_qb_strip = ComputeGlm5NextHalfCopyStripCols(1536, 16384);
+    CHECK(mla_qb_strip == 4096);
+    CHECK(size_t(1536) * size_t(mla_qb_strip) * 2u <= kGlm5NextHalfCopyMaxBytes);
+
+    const int dense_gu_strip = ComputeGlm5NextHalfCopyStripCols(4096, 12288);
+    CHECK(dense_gu_strip == 2048);
+    CHECK(size_t(4096) * size_t(dense_gu_strip) * 2u <= kGlm5NextHalfCopyMaxBytes);
+
+    const int dense_dn_strip = ComputeGlm5NextHalfCopyStripCols(12288, 4096);
+    CHECK(dense_dn_strip == 640);
+    CHECK(size_t(12288) * size_t(dense_dn_strip) * 2u <= kGlm5NextHalfCopyMaxBytes);
+
+    // Small matrices fit in a single strip (full out_dim).
+    CHECK(ComputeGlm5NextHalfCopyStripCols(4096, 2048) == 2048);
+    CHECK(ComputeGlm5NextHalfCopyStripCols(2048, 4096) == 4096);
+
+    // Fail-closed edge cases: unaligned or non-positive dims or tiny cap return 0.
+    CHECK(ComputeGlm5NextHalfCopyStripCols(0, 4096) == 0);
+    CHECK(ComputeGlm5NextHalfCopyStripCols(4096, 0) == 0);
+    CHECK(ComputeGlm5NextHalfCopyStripCols(4096, 64) == 0);
+    CHECK(ComputeGlm5NextHalfCopyStripCols(4096, 192) == 0);
+    CHECK(ComputeGlm5NextHalfCopyStripCols(4096, 4096, 1024u) == 0);
+
+    // MLA chunk=1024 scratch: 64-head R=512 uses 2B BF16/FP16 elements -> 64 MiB q_abs + 64 MiB o_lat = 128 MiB!
+    const size_t mla_1024 = ComputeGlm5NextMlaChunkScratchBytes(cfg.geom, /*max_rows=*/2048, 1024);
+    CHECK(mla_1024 == size_t(128) * 1024u * 1024u);
+    // Small max_rows=16 still keeps >= 32 * nh * R * 4 B q_abs floor for batched decode fast dispatch!
+    const size_t mla_decode = ComputeGlm5NextMlaChunkScratchBytes(cfg.geom, /*max_rows=*/16, 1024);
+    CHECK(mla_decode >= size_t(32) * 64u * 512u * 4u);
+
+    // 4K prefill workspace (max_prefill_rows=4096) still fits 4x256K inside 128 GB UMA!
+    const auto plan_4x256k_p4k =
+        PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048,
+                                /*max_prefill_rows=*/4096);
+    CHECK(plan_4x256k_p4k.FitsBudget(uma_128g_usable));
+  }
+
   if (g_failures != 0) {
     std::fprintf(stderr, "glm5next_config_arena_test: %d failures\n", g_failures);
     return 1;

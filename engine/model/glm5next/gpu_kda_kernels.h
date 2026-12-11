@@ -4,6 +4,8 @@
 //   - Single-step decode recurrence and multi-token chunked prefill recurrence (SCRATCH=0)
 #pragma once
 
+#include "../../gfx1151/common.h"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -131,10 +133,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaShortConvPrefillKernel(
   }
 }
 
-// Parallel 4-token-tiled fused ShortConv4 + SiLU + per-head Q/K L2-norm + sigmoid(beta) for KDA prefill (T >= 16)!
-// Keeps a 4-element sliding register window across 4 consecutive tokens per block (7 reads vs 16 = 2.3x fewer qkv_in
-// reads, 4x fewer conv_weight loads, ZERO kda_qkv_conv intermediate DRAM trip!).
-// Grid: (nh, ceil(T / 4)), Block: 128 threads. SCRATCH=0.
+// Parallel 16-token-tiled fused ShortConv4 + SiLU + per-head Q/K L2-norm + sigmoid(beta) for KDA prefill (T >= 16)!
+// Keeps a 4-element sliding register window across 16 consecutive tokens per block (19 reads vs 64 = 1.19x halo vs 1.75x
+// at nt=4, 4x fewer conv_weight loads, ZERO kda_qkv_conv intermediate DRAM trip!). 100% bit-exact.
+// Grid: (nh, ceil(T / 16)), Block: 128 threads. SCRATCH=0.
 __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKernel(
     const float* __restrict__ qkv_in_tx3kw, const float* __restrict__ conv_weight_3kwx4,
     const float* __restrict__ conv_state_3x3kw, const float* __restrict__ beta_raw_txh,
@@ -142,10 +144,10 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKer
     float* __restrict__ out_q_txhxd, float* __restrict__ out_k_txhxd,
     float* __restrict__ out_v_txhxd, float* __restrict__ out_beta_txh) {
   const int h = static_cast<int>(blockIdx.x);
-  const int t0 = static_cast<int>(blockIdx.y) * 4;
+  const int t0 = static_cast<int>(blockIdx.y) * 16;
   if (h >= n_heads || t0 >= T || head_dim <= 0) return;
 
-  const int nt = ((t0 + 4) <= T) ? 4 : (T - t0);
+  const int nt = ((t0 + 16) <= T) ? 16 : (T - t0);
   const size_t kw = static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim);
   const size_t c3 = 3u * kw;
   const int tid = static_cast<int>(threadIdx.x);
@@ -278,25 +280,32 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKer
   }
 }
 
-// BF16-output variant of Glm5NextKdaShortConv4L2NormBetaPrefillKernel (halves kda_qkv_conv write+read DRAM!).
-// Off under CRUCIBLE_EXACT=1. Grid: (nh, ceil(T / 4)), Block: 128 threads. SCRATCH=0.
+// BF16-output 16-token-tiled variant of ShortConv4 + SiLU + L2Norm + sigmoid(beta), supporting FP32 or FP16 qkv_in!
+// Cuts halo 1.75x -> 1.19x and halves kda_qkv + kda_qkv_conv DRAM bandwidth (off under CRUCIBLE_EXACT=1!).
+// Grid: (nh, ceil(T / 16)), Block: 128 threads. SCRATCH=0.
+template <bool QKV_F16 = false>
 __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillBf16Kernel(
-    const float* __restrict__ qkv_in_tx3kw, const float* __restrict__ conv_weight_3kwx4,
+    const void* __restrict__ qkv_in_v, const float* __restrict__ conv_weight_3kwx4,
     const float* __restrict__ conv_state_3x3kw, const float* __restrict__ beta_raw_txh,
     int T, int n_heads, int head_dim, float eps,
     uint16_t* __restrict__ out_q_bf16_txhxd, uint16_t* __restrict__ out_k_bf16_txhxd,
     uint16_t* __restrict__ out_v_bf16_txhxd, float* __restrict__ out_beta_txh) {
   const int h = static_cast<int>(blockIdx.x);
-  const int t0 = static_cast<int>(blockIdx.y) * 4;
+  const int t0 = static_cast<int>(blockIdx.y) * 16;
   if (h >= n_heads || t0 >= T || head_dim <= 0 || head_dim > 128) return;
 
-  const int nt = ((t0 + 4) <= T) ? 4 : (T - t0);
+  const int nt = ((t0 + 16) <= T) ? 16 : (T - t0);
   const size_t kw = static_cast<size_t>(n_heads) * static_cast<size_t>(head_dim);
   const size_t c3 = 3u * kw;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const size_t h_off = static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+
+  auto load_qkv = [&](size_t off) -> float {
+    if constexpr (QKV_F16) return __half2float(reinterpret_cast<const __half*>(qkv_in_v)[off]);
+    else return reinterpret_cast<const float*>(qkv_in_v)[off];
+  };
 
   __shared__ float s_rq[4];
   __shared__ float s_rk[4];
@@ -317,7 +326,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillBf1
     wv = *reinterpret_cast<const float4*>(conv_weight_3kwx4 + cv * 4u);
     auto load_hist = [&](int dt, size_t ch) -> float {
       const int idx = t0 + dt;
-      return (idx >= 0) ? qkv_in_tx3kw[static_cast<size_t>(idx) * c3 + ch]
+      return (idx >= 0) ? load_qkv(static_cast<size_t>(idx) * c3 + ch)
                         : conv_state_3x3kw[static_cast<size_t>(3 + idx) * c3 + ch];
     };
     q0 = load_hist(-3, cq); q1 = load_hist(-2, cq); q2 = load_hist(-1, cq);
@@ -329,9 +338,9 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillBf1
     float yq = 0.f, yk = 0.f, yv = 0.f;
     if (live) {
       const size_t row = static_cast<size_t>(t) * c3;
-      const float q3 = qkv_in_tx3kw[row + cq];
-      const float k3 = qkv_in_tx3kw[row + ck];
-      const float v3 = qkv_in_tx3kw[row + cv];
+      const float q3 = load_qkv(row + cq);
+      const float k3 = load_qkv(row + ck);
+      const float v3 = load_qkv(row + cv);
       yq = KdaSiluF(fmaf(wq.w, q3, fmaf(wq.z, q2, fmaf(wq.y, q1, wq.x * q0))));
       yk = KdaSiluF(fmaf(wk.w, k3, fmaf(wk.z, k2, fmaf(wk.y, k1, wk.x * k0))));
       yv = KdaSiluF(fmaf(wv.w, v3, fmaf(wv.z, v2, fmaf(wv.y, v1, wv.x * v0))));
@@ -368,25 +377,30 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillBf1
   }
 }
 
-// Updates conv_state[3, channels] with the final 3 tokens after parallel ShortConv4 prefill. SCRATCH=0.
+// Updates conv_state[3, channels] with the final 3 tokens after parallel ShortConv4 prefill (FP32 or FP16 qkv_in). SCRATCH=0.
 // Grid: ceil(channels / 256), Block: 256.
+template <bool QKV_F16 = false>
 __global__ void __launch_bounds__(256) Glm5NextKdaShortConv4SaveStateKernel(
-    const float* __restrict__ qkv_in_txc, int T, int channels, float* __restrict__ conv_state_3xc) {
+    const void* __restrict__ qkv_in_v, int T, int channels, float* __restrict__ conv_state_3xc) {
   const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (c >= channels || T <= 0) return;
+  auto load_x = [&](size_t off) -> float {
+    if constexpr (QKV_F16) return __half2float(reinterpret_cast<const __half*>(qkv_in_v)[off]);
+    else return reinterpret_cast<const float*>(qkv_in_v)[off];
+  };
   const size_t cs = static_cast<size_t>(channels);
   if (T >= 3) {
-    conv_state_3xc[c] = qkv_in_txc[static_cast<size_t>(T - 3) * cs + c];
-    conv_state_3xc[cs + c] = qkv_in_txc[static_cast<size_t>(T - 2) * cs + c];
-    conv_state_3xc[2u * cs + c] = qkv_in_txc[static_cast<size_t>(T - 1) * cs + c];
+    conv_state_3xc[c] = load_x(static_cast<size_t>(T - 3) * cs + c);
+    conv_state_3xc[cs + c] = load_x(static_cast<size_t>(T - 2) * cs + c);
+    conv_state_3xc[2u * cs + c] = load_x(static_cast<size_t>(T - 1) * cs + c);
   } else if (T == 2) {
     conv_state_3xc[c] = conv_state_3xc[2u * cs + c];
-    conv_state_3xc[cs + c] = qkv_in_txc[c];
-    conv_state_3xc[2u * cs + c] = qkv_in_txc[cs + c];
+    conv_state_3xc[cs + c] = load_x(c);
+    conv_state_3xc[2u * cs + c] = load_x(cs + c);
   } else {
     conv_state_3xc[c] = conv_state_3xc[cs + c];
     conv_state_3xc[cs + c] = conv_state_3xc[2u * cs + c];
-    conv_state_3xc[2u * cs + c] = qkv_in_txc[c];
+    conv_state_3xc[2u * cs + c] = load_x(c);
   }
 }
 
@@ -1671,17 +1685,519 @@ __global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16Kernel(
                                           rms_eps);
 }
 
-// Low-precision IO variant (BF16 q/k/v + FP16 g, halves KDA intermediate DRAM; off under CRUCIBLE_EXACT=1!). SCRATCH=0.
-__global__ void __launch_bounds__(256) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
+// Split-V (128-block = 2 x 64 V-cols/head, 128 threads = 4 waves) Wave32 BF16 WMMA KDA prefill kernel!
+// - Keeps S[128, 64] register-resident in packed BF16x2 S_b2[8][4] (32 VGPRs/thread, zero S LDS!).
+// - Total static LDS = 24,192 B (23.625 KiB < 24 KiB) -> 2 WGs/CU across 128 blocks (eliminates 40% Wave-2 idle!).
+// - Zero ws.kda_f global memory round-trips (stores cumulative log2-decay in 8 KiB Q9.7 LDS).
+// - Blocked 16x16 WMMA forward substitution overlapped with Q_dec staging (mirroring Qwen4 prefill_gdn.h).
+// - Writes clamped FP16 y[T, nh, 128] (followed by Glm5NextKdaGateNormF16Kernel). Off under CRUCIBLE_EXACT=1!
+// Grid: (2 * n_heads), Block: 128 threads. SCRATCH=0.
+__device__ __forceinline__ int KdaWySwiz128(int r, int k) { return k ^ ((r & 3) << 3); }
+__device__ __forceinline__ int KdaWySwiz32(int r, int t) { return t ^ ((r & 3) << 3); }
+
+__global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
     const uint16_t* __restrict__ q_bf16_txhxd, const uint16_t* __restrict__ k_bf16_txhxd,
     const uint16_t* __restrict__ v_bf16_txhxd, const float* __restrict__ log_decay_txhxd,
     const float* __restrict__ beta_txh, int T, int n_heads, float scale,
-    float* __restrict__ ws_lg_txhxd, uint16_t* __restrict__ state_bf16_hxdxd,
-    float* __restrict__ out_txhxd, const __half* __restrict__ g_f16_txhxd,
-    const float* __restrict__ o_norm = nullptr, int o_norm_per_head = 1, float rms_eps = 1e-6f) {
-  Glm5NextKdaPrefillWyWmmaBf16Body<true>(q_bf16_txhxd, k_bf16_txhxd, v_bf16_txhxd, log_decay_txhxd, beta_txh, T,
-                                         n_heads, scale, ws_lg_txhxd, state_bf16_hxdxd, out_txhxd, g_f16_txhxd, o_norm,
-                                         o_norm_per_head, rms_eps);
+    uint16_t* __restrict__ state_bf16_hxdxd, __half* __restrict__ out_f16_txhxd) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  using Bf16x16 = short __attribute__((ext_vector_type(16)));
+  using F32x8 = float __attribute__((ext_vector_type(8)));
+
+  constexpr int BT = 32;
+  constexpr int D = 128;
+  constexpr float kLog2E = 1.4426950408889634f;
+  constexpr float kLgScale = 128.0f;
+  constexpr float kLgInv = 1.0f / 128.0f;
+
+  const int blk = static_cast<int>(blockIdx.x);
+  const int h = blk >> 1;
+  const int vh = blk & 1;
+  if (h >= n_heads || T <= 0) return;
+
+  const int v_blk = vh * 64;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int w = __builtin_amdgcn_readfirstlane(tid >> 5);  // 0..3
+  const int lane = tid & 31;
+  const int col = lane & 15;
+  const int half_w = lane >> 4;
+  const int v_loc = w * 16 + col;
+  const int v_col = v_blk + v_loc;
+
+  const size_t s_off = static_cast<size_t>(h) * static_cast<size_t>(D * D);
+  uint16_t* S_glb = state_bf16_hxdxd + s_off;
+
+  // Total static LDS = 8192 + 8192 + 4096 + 1536 + 1536 + 512 + 128 = 24,192 B (23.625 KiB < 24 KiB -> 2 WGs/CU!).
+  alignas(16) __shared__ uint16_t s_lg_q[BT * D];        // 8,192 B: Q9.7 quantized -cum_log2_decay[32, 128]
+  alignas(16) __shared__ uint16_t s_work[BT * D];        // 8,192 B: K_dec / L&A tiles / Q_dec / K_end^T
+  alignas(16) __shared__ uint16_t s_UT[64 * BT];         // 4,096 B: swizzled transposed BF16 U[64, 32]
+  alignas(16) __shared__ uint16_t s_L[3 * 16 * 16];      // 1,536 B: tiles 0:L(0,0), 1:L(1,0), 2:L(1,1)
+  alignas(16) __shared__ uint16_t s_A[3 * 16 * 16];      // 1,536 B: tiles 0:A(0,0), 1:A(1,0), 2:A(1,1)
+  __shared__ float s_end_dec[D];                         //   512 B
+  __shared__ float s_beta[BT];                           //   128 B
+
+  auto sb2_to_b = [&](const uint32_t s[4]) -> Bf16x16 {
+    Bf16x16 b;
+    uint32_t* bu = reinterpret_cast<uint32_t*>(&b);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t my = s[i];
+      const uint32_t pt = __shfl_xor(my, 16, 32);
+      const uint32_t ev = half_w ? pt : my;
+      const uint32_t od = half_w ? my : pt;
+      bu[2 * i] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+      bu[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+    }
+    return b;
+  };
+  auto ld_swiz128 = [&](const uint16_t* base, int row, int k0) -> Bf16x16 {
+    Bf16x16 v;
+    uint4* dst = reinterpret_cast<uint4*>(&v);
+    dst[0] = *reinterpret_cast<const uint4*>(base + row * D + KdaWySwiz128(row, k0));
+    dst[1] = *reinterpret_cast<const uint4*>(base + row * D + KdaWySwiz128(row, k0 + 8));
+    return v;
+  };
+  auto ld_swiz32 = [&](const uint16_t* base, int row, int c0) -> Bf16x16 {
+    Bf16x16 v;
+    uint4* dst = reinterpret_cast<uint4*>(&v);
+    dst[0] = *reinterpret_cast<const uint4*>(base + row * BT + KdaWySwiz32(row, c0));
+    dst[1] = *reinterpret_cast<const uint4*>(base + row * BT + KdaWySwiz32(row, c0 + 8));
+    return v;
+  };
+  auto ld_tile16 = [&](const uint16_t* base, int tile_off, int row) -> Bf16x16 {
+    Bf16x16 v;
+    uint4* dst = reinterpret_cast<uint4*>(&v);
+    const uint4* src = reinterpret_cast<const uint4*>(base + tile_off + row * 16);
+    dst[0] = src[0];
+    dst[1] = src[1];
+    return v;
+  };
+  auto get_lg = [&](int c, int d) -> float {
+    return -static_cast<float>(s_lg_q[c * D + d]) * kLgInv;
+  };
+  auto tok_off = [&](int t) -> size_t {
+    return (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) * static_cast<size_t>(D);
+  };
+
+  // Load initial BF16 state S[128, v_blk..v_blk+63] into registers S_b2[8][4] (32 VGPRs/thread, zero S LDS!).
+  uint32_t S_b2[8][4];
+#pragma unroll 1
+  for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint16_t b0 = S_glb[(kt * 16 + half_w + 4 * i) * D + v_col];
+      const uint16_t b1 = S_glb[(kt * 16 + half_w + 4 * i + 2) * D + v_col];
+      S_b2[kt][i] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+    }
+  }
+
+  for (int t0 = 0; t0 < T; t0 += BT) {
+    const int C = ((t0 + BT) <= T) ? BT : (T - t0);
+
+    // 1. Cumulative log2-decay inside chunk -> Q9.7 LDS s_lg_q[32, 128] (zero global ws.kda_f traffic!).
+    {
+      float acc2 = 0.0f;
+      for (int c = 0; c < C; ++c) {
+        acc2 += log_decay_txhxd[tok_off(t0 + c) + static_cast<size_t>(tid)] * kLog2E;
+        const float neg = fminf(511.99f, fmaxf(0.0f, -acc2));
+        s_lg_q[c * D + tid] = static_cast<uint16_t>(neg * kLgScale + 0.5f);
+      }
+      s_end_dec[tid] = exp2f(acc2);
+      for (int c = C; c < BT; ++c) s_lg_q[c * D + tid] = 0u;
+    }
+    if (tid < BT) {
+      s_beta[tid] = (tid < C) ? beta_txh[static_cast<size_t>(t0 + tid) * static_cast<size_t>(n_heads) + h] : 0.0f;
+    }
+    __syncthreads();
+
+    // 2. Stage K_dec[32, 128] in swizzled s_work & compute U0 = beta * (v - K_dec @ S) -> swizzled s_UT[64, 32].
+    {
+      const int r0_l = tid >> 4;
+      const int d8 = (tid & 15) << 3;
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int c = r0_l + p * 8;
+        uint4* dst4 = reinterpret_cast<uint4*>(s_work + c * D + KdaWySwiz128(c, d8));
+        if (c < C) {
+          const uint4 kv4 = *reinterpret_cast<const uint4*>(k_bf16_txhxd + tok_off(t0 + c) + d8);
+          const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv4);
+          uint16_t out8[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            out8[j] = KdaF32ToBf16(KdaBf16ToF32(kp[j]) * exp2f(get_lg(c, d8 + j)));
+          }
+          *dst4 = *reinterpret_cast<const uint4*>(out8);
+        } else {
+          *dst4 = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+    __syncthreads();
+
+    {
+      F32x8 acc0 = {};
+      F32x8 acc1 = {};
+#pragma unroll 2
+      for (int kt = 0; kt < 8; ++kt) {
+        const Bf16x16 sb = sb2_to_b(S_b2[kt]);
+        const Bf16x16 ka0 = ld_swiz128(s_work, col, kt * 16);
+        const Bf16x16 ka1 = ld_swiz128(s_work, 16 + col, kt * 16);
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka0, sb, acc0);
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka1, sb, acc1);
+      }
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int r0i = half_w + 2 * z;
+        const float u0v =
+            (r0i < C) ? (s_beta[r0i] * (KdaBf16ToF32(v_bf16_txhxd[tok_off(t0 + r0i) + v_col]) - acc0[z])) : 0.0f;
+        s_UT[v_loc * BT + KdaWySwiz32(v_loc, r0i)] = KdaF32ToBf16(u0v);
+
+        const int r1i = 16 + r0i;
+        const float u1v =
+            (r1i < C) ? (s_beta[r1i] * (KdaBf16ToF32(v_bf16_txhxd[tok_off(t0 + r1i) + v_col]) - acc1[z])) : 0.0f;
+        s_UT[v_loc * BT + KdaWySwiz32(v_loc, r1i)] = KdaF32ToBf16(u1v);
+      }
+    }
+    __syncthreads();
+
+    // 3. Simultaneously compute lower-triangular L[32, 32] and causal A[32, 32] across ALL 4 waves (zero atomics!).
+    // 3a. Diagonal 16x16 blocks: w=0 L(0,0), w=1 L(1,1), w=2 A(0,0), w=3 A(1,1).
+    {
+      uint16_t* s_lk = s_work;
+      uint16_t* s_lq = s_work + 1024;
+      uint16_t* s_rk = s_work + 2048;
+      F32x8 diag_acc = {};
+      for (int d0 = 0; d0 < D; d0 += 32) {
+        for (int idx = tid; idx < BT * 32; idx += 128) {
+          const int c = idx >> 5;
+          const int dl = idx & 31;
+          const int d = d0 + dl;
+          if (c < C) {
+            const int blk_s = (c < 16) ? 0 : 16;
+            const int blk_e = (c < 16) ? ((C < 16) ? (C - 1) : 15) : (C - 1);
+            const float mid = 0.5f * (get_lg(blk_s, d) + get_lg(blk_e, d));
+            const float e_pos = exp2f(get_lg(c, d) - mid);
+            const size_t off = tok_off(t0 + c) + static_cast<size_t>(d);
+            const float kv = KdaBf16ToF32(k_bf16_txhxd[off]);
+            const float qv = KdaBf16ToF32(q_bf16_txhxd[off]);
+            s_lk[idx] = KdaF32ToBf16(kv * e_pos);
+            s_lq[idx] = KdaF32ToBf16(qv * e_pos);
+            s_rk[idx] = KdaF32ToBf16(kv * (1.0f / e_pos));
+          } else {
+            s_lk[idx] = 0u;
+            s_lq[idx] = 0u;
+            s_rk[idx] = 0u;
+          }
+        }
+        __syncthreads();
+        const uint16_t* lhs = (w < 2) ? s_lk : s_lq;
+        const int rb = (w & 1) * 16;
+#pragma unroll
+        for (int kb = 0; kb < 32; kb += 16) {
+          Bf16x16 a, b;
+          uint4* ap = reinterpret_cast<uint4*>(&a);
+          uint4* bp = reinterpret_cast<uint4*>(&b);
+          const uint4* la = reinterpret_cast<const uint4*>(&lhs[(rb + col) * 32 + kb]);
+          const uint4* ra = reinterpret_cast<const uint4*>(&s_rk[(rb + col) * 32 + kb]);
+          ap[0] = la[0]; ap[1] = la[1];
+          bp[0] = ra[0]; bp[1] = ra[1];
+          diag_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, diag_acc);
+        }
+        __syncthreads();
+      }
+      const bool is_A = (w >= 2);
+      const int tile_off = (w & 1) ? 512 : 0;
+      const int rb = (w & 1) * 16;
+      uint16_t* dst = is_A ? (s_A + tile_off) : (s_L + tile_off);
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int rl = half_w + 2 * z;
+        const int r_abs = rb + rl;
+        float val = 0.0f;
+        if (is_A) {
+          if (r_abs < C && col <= rl) val = diag_acc[z];
+        } else {
+          if (r_abs < C && col < rl) val = s_beta[r_abs] * diag_acc[z];
+        }
+        dst[rl * 16 + col] = KdaF32ToBf16(val);
+      }
+    }
+
+    // 3b. Off-diagonal 16x16 block (1,0): w=0,1 split L(1,0) across D, w=2,3 split A(1,0) across D.
+    if (C > 16) {
+      uint16_t* s_lk = s_work;
+      uint16_t* s_lq = s_work + 1024;
+      uint16_t* s_rk = s_work + 2048;
+      F32x8 off_acc = {};
+      for (int d0 = 0; d0 < D; d0 += 64) {
+        for (int idx = tid; idx < 16 * 64; idx += 128) {
+          const int r16 = idx >> 6;
+          const int dl = idx & 63;
+          const int d = d0 + dl;
+          const float anc = get_lg(15, d);
+          const size_t off_s = tok_off(t0 + r16) + static_cast<size_t>(d);
+          s_rk[idx] = KdaF32ToBf16(KdaBf16ToF32(k_bf16_txhxd[off_s]) * exp2f(anc - get_lg(r16, d)));
+          if (16 + r16 < C) {
+            const size_t off_c = tok_off(t0 + 16 + r16) + static_cast<size_t>(d);
+            const float e_c = exp2f(get_lg(16 + r16, d) - anc);
+            s_lk[idx] = KdaF32ToBf16(KdaBf16ToF32(k_bf16_txhxd[off_c]) * e_c);
+            s_lq[idx] = KdaF32ToBf16(KdaBf16ToF32(q_bf16_txhxd[off_c]) * e_c);
+          } else {
+            s_lk[idx] = 0u;
+            s_lq[idx] = 0u;
+          }
+        }
+        __syncthreads();
+        const uint16_t* lhs = (w < 2) ? s_lk : s_lq;
+        const int k_half = (w & 1) * 32;
+#pragma unroll
+        for (int kb = 0; kb < 32; kb += 16) {
+          Bf16x16 a, b;
+          uint4* ap = reinterpret_cast<uint4*>(&a);
+          uint4* bp = reinterpret_cast<uint4*>(&b);
+          const uint4* la = reinterpret_cast<const uint4*>(&lhs[col * 64 + k_half + kb]);
+          const uint4* ra = reinterpret_cast<const uint4*>(&s_rk[col * 64 + k_half + kb]);
+          ap[0] = la[0]; ap[1] = la[1];
+          bp[0] = ra[0]; bp[1] = ra[1];
+          off_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, off_acc);
+        }
+        __syncthreads();
+      }
+      float* s_red = reinterpret_cast<float*>(s_work);
+      if (w == 1 || w == 3) {
+        float* dst_r = (w == 1) ? s_red : (s_red + 256);
+#pragma unroll
+        for (int z = 0; z < 8; ++z) dst_r[(half_w + 2 * z) * 16 + col] = off_acc[z];
+      }
+      __syncthreads();
+      if (w == 0 || w == 2) {
+        const bool is_A = (w == 2);
+        const float* src_r = is_A ? (s_red + 256) : s_red;
+        uint16_t* dst = is_A ? (s_A + 256) : (s_L + 256);
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          const int rl = half_w + 2 * z;
+          const int r_abs = 16 + rl;
+          float val = 0.0f;
+          if (r_abs < C) {
+            const float tot = off_acc[z] + src_r[rl * 16 + col];
+            val = is_A ? tot : (s_beta[r_abs] * tot);
+          }
+          dst[rl * 16 + col] = KdaF32ToBf16(val);
+        }
+      }
+    } else {
+      for (int i = tid; i < 256; i += 128) {
+        s_L[256 + i] = 0u;
+        s_A[256 + i] = 0u;
+      }
+    }
+    __syncthreads();
+
+    // 4. Blocked 16x16 WMMA forward-sub (I + L) U = W overlapped with Q_dec staging into s_work!
+    {
+      auto stage_q_half = [&](int c_base) {
+        const int lt = tid - 64;  // 0..63
+        const int r0_l = lt >> 4; // 0..3
+        const int d8 = (lt & 15) << 3;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const int c = c_base + r0_l + p * 4;
+          uint4* dst4 = reinterpret_cast<uint4*>(s_work + c * D + KdaWySwiz128(c, d8));
+          if (c < C) {
+            const uint4 qv4 = *reinterpret_cast<const uint4*>(q_bf16_txhxd + tok_off(t0 + c) + d8);
+            const uint16_t* qp = reinterpret_cast<const uint16_t*>(&qv4);
+            uint16_t out8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              out8[j] = KdaF32ToBf16(KdaBf16ToF32(qp[j]) * exp2f(get_lg(c, d8 + j)));
+            }
+            *dst4 = *reinterpret_cast<const uint4*>(out8);
+          } else {
+            *dst4 = make_uint4(0u, 0u, 0u, 0u);
+          }
+        }
+      };
+      auto fwd16 = [&](int t_off, int l_tile_off) {
+        const int vc = tid;  // 0..63
+        float u[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) u[t] = KdaBf16ToF32(s_UT[vc * BT + KdaWySwiz32(vc, t_off + t)]);
+#pragma unroll
+        for (int t = 1; t < 16; ++t) {
+          float sum = u[t];
+          const uint16_t* lt = s_L + l_tile_off + t * 16;
+#pragma unroll
+          for (int k = 0; k < t; ++k) sum = fmaf(-KdaBf16ToF32(lt[k]), u[k], sum);
+          u[t] = sum;
+        }
+#pragma unroll
+        for (int t = 0; t < 16; ++t) s_UT[vc * BT + KdaWySwiz32(vc, t_off + t)] = KdaF32ToBf16(u[t]);
+      };
+
+      // 4a: Waves 0..1 solve U0 while Waves 2..3 stage Q_dec[0..15]!
+      if (tid < 64) fwd16(0, 0);
+      else stage_q_half(0);
+      __syncthreads();
+
+      // 4b: All 4 waves run WMMA W1 -= L(1,0) @ U0!
+      if (C > 16) {
+        const Bf16x16 la = ld_tile16(s_L, 256, col);
+        const Bf16x16 ub = ld_swiz32(s_UT, v_loc, 0);
+        F32x8 acc = {};
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(la, ub, acc);
+#pragma unroll
+        for (int z = 0; z < 8; ++z) {
+          const int r1 = 16 + half_w + 2 * z;
+          const int pos = v_loc * BT + KdaWySwiz32(v_loc, r1);
+          s_UT[pos] = KdaF32ToBf16(KdaBf16ToF32(s_UT[pos]) - acc[z]);
+        }
+      }
+      __syncthreads();
+
+      // 4c: Waves 0..1 solve U1 while Waves 2..3 stage Q_dec[16..31]!
+      if (tid < 64) {
+        if (C > 16) fwd16(16, 512);
+      } else {
+        stage_q_half(16);
+      }
+      __syncthreads();
+    }
+
+    // 5. WMMA Y = scale * (Q_dec @ S + A @ U) -> clamped FP16 out_f16_txhxd[t0..t0+C-1, h, v_blk..v_blk+63]!
+    {
+      F32x8 y0 = {};
+      F32x8 y1 = {};
+#pragma unroll 2
+      for (int kt = 0; kt < 8; ++kt) {
+        const Bf16x16 sb = sb2_to_b(S_b2[kt]);
+        const Bf16x16 qa0 = ld_swiz128(s_work, col, kt * 16);
+        const Bf16x16 qa1 = ld_swiz128(s_work, 16 + col, kt * 16);
+        y0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa0, sb, y0);
+        y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa1, sb, y1);
+      }
+      const Bf16x16 u0b = ld_swiz32(s_UT, v_loc, 0);
+      const Bf16x16 u1b = ld_swiz32(s_UT, v_loc, 16);
+      const Bf16x16 a00 = ld_tile16(s_A, 0, col);
+      const Bf16x16 a10 = ld_tile16(s_A, 256, col);
+      const Bf16x16 a11 = ld_tile16(s_A, 512, col);
+      y0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a00, u0b, y0);
+      y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a10, u0b, y1);
+      y1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a11, u1b, y1);
+
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int r0i = half_w + 2 * z;
+        if (r0i < C) {
+          out_f16_txhxd[tok_off(t0 + r0i) + static_cast<size_t>(v_col)] =
+              __float2half_rn(crucible::ClampFp16Range(scale * y0[z]));
+        }
+        const int r1i = 16 + r0i;
+        if (r1i < C) {
+          out_f16_txhxd[tok_off(t0 + r1i) + static_cast<size_t>(v_col)] =
+              __float2half_rn(crucible::ClampFp16Range(scale * y1[z]));
+        }
+      }
+    }
+    __syncthreads();
+
+    // 6. Stage K_end^T[128, 32] into swizzled s_work & update register-resident S_b2[8][4] in-place!
+    {
+      const int d = tid;
+      const float end_lg = get_lg(C - 1, d);
+      for (int c = 0; c < BT; ++c) {
+        uint16_t kv_b = 0u;
+        if (c < C) {
+          const float kv = KdaBf16ToF32(k_bf16_txhxd[tok_off(t0 + c) + static_cast<size_t>(d)]);
+          kv_b = KdaF32ToBf16(kv * exp2f(end_lg - get_lg(c, d)));
+        }
+        s_work[d * BT + KdaWySwiz32(d, c)] = kv_b;
+      }
+    }
+    __syncthreads();
+    {
+      const Bf16x16 u0b = ld_swiz32(s_UT, v_loc, 0);
+      const Bf16x16 u1b = ld_swiz32(s_UT, v_loc, 16);
+#pragma unroll 1
+      for (int kt = 0; kt < 8; ++kt) {
+        F32x8 acc;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const uint32_t pk = S_b2[kt][i];
+          const int r0 = kt * 16 + half_w + 4 * i;
+          acc[2 * i] = KdaBf16ToF32(static_cast<uint16_t>(pk & 0xFFFFu)) * s_end_dec[r0];
+          acc[2 * i + 1] = KdaBf16ToF32(static_cast<uint16_t>(pk >> 16)) * s_end_dec[r0 + 2];
+        }
+        const int k_row = kt * 16 + col;
+        const Bf16x16 ka0 = ld_swiz32(s_work, k_row, 0);
+        const Bf16x16 ka1 = ld_swiz32(s_work, k_row, 16);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka0, u0b, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka1, u1b, acc);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          S_b2[kt][i] = static_cast<uint32_t>(KdaF32ToBf16(acc[2 * i])) |
+                        (static_cast<uint32_t>(KdaF32ToBf16(acc[2 * i + 1])) << 16);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Write register-resident S_b2[8][4] back to global BF16 state S_glb once per prefill!
+#pragma unroll 1
+  for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t pk = S_b2[kt][i];
+      S_glb[(kt * 16 + half_w + 4 * i) * D + v_col] = static_cast<uint16_t>(pk & 0xFFFFu);
+      S_glb[(kt * 16 + half_w + 4 * i + 2) * D + v_col] = static_cast<uint16_t>(pk >> 16);
+    }
+  }
+#endif
+}
+
+// 4-token-tiled FP16 KDA o_norm RMSNorm + sigmoid(g_f16) gate (paired with Split-V WyWmmaBf16LowPKernel).
+// OUT_F16=true updates ws.kda_attn_out in-place in FP16 (halving kda.o_proj input DRAM); OUT_F16=false writes FP32.
+// Grid: (n_heads, ceil(T / 4)), Block: 128 threads (head_dim == 128). SCRATCH=0.
+template <bool OUT_F16 = true>
+__global__ void __launch_bounds__(128) Glm5NextKdaGateNormF16Kernel(
+    const __half* __restrict__ in_y_f16_txhxd, const __half* __restrict__ g_f16_txhxd,
+    const float* __restrict__ o_norm, int T, int n_heads, int o_norm_per_head, float rms_eps,
+    void* __restrict__ out_txhxd_v) {
+  constexpr int D = 128;
+  const int h = static_cast<int>(blockIdx.x);
+  const int t0 = static_cast<int>(blockIdx.y) * 4;
+  if (h >= n_heads || t0 >= T) return;
+
+  const int nt = ((t0 + 4) <= T) ? 4 : (T - t0);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const float w_onorm =
+      o_norm ? (o_norm_per_head ? o_norm[tid] : o_norm[static_cast<size_t>(h) * D + tid]) : 1.0f;
+
+  __shared__ float s_red[4];
+  for (int step = 0; step < nt; ++step) {
+    const int t = t0 + step;
+    const size_t off =
+        (static_cast<size_t>(t) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) * static_cast<size_t>(D) +
+        static_cast<size_t>(tid);
+    const float y = __half2float(in_y_f16_txhxd[off]);
+    float sq = y * y;
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    if (lane == 0) s_red[warp] = sq;
+    __syncthreads();
+    if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / static_cast<float>(D)) + rms_eps);
+    __syncthreads();
+    const float sig = 1.0f / (1.0f + expf(-__half2float(g_f16_txhxd[off])));
+    const float res = (y * s_red[0] * w_onorm) * sig;
+    if constexpr (OUT_F16) {
+      reinterpret_cast<__half*>(out_txhxd_v)[off] = __float2half_rn(crucible::ClampFp16Range(res));
+    } else {
+      reinterpret_cast<float*>(out_txhxd_v)[off] = res;
+    }
+    if (step + 1 < nt) __syncthreads();
+  }
 }
 
 __device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(

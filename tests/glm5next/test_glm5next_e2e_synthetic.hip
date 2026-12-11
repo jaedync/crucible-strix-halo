@@ -1538,11 +1538,25 @@ int main(int argc, char** argv) {
       HIP_OK(hipMemcpy(d_tasks, &task, sizeof(task), hipMemcpyHostToDevice));
       int one = 1;
       HIP_OK(hipMemcpy(d_cnt, &one, sizeof(int), hipMemcpyHostToDevice));
-      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(1), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W64Kernel, dim3(1), dim3(128), 0, nullptr,
                          d_exps, d_tasks, d_cnt, d_xh, d_out, I, O, 0);
       __half out0 = __float2half(0.0f);
       HIP_OK(hipMemcpy(&out0, d_out, sizeof(__half), hipMemcpyDeviceToHost));
       CHECK(std::isnan(__half2float(out0)));
+      // Also verify Half4W128Kernel (RM=5..8) preserves NaN on count=80.
+      std::vector<__half> xh80(static_cast<size_t>(80 * I), __float2half(1.0f));
+      __half *d_xh80 = nullptr, *d_out80 = nullptr;
+      HIP_OK(hipMalloc(&d_xh80, xh80.size() * sizeof(__half)));
+      HIP_OK(hipMalloc(&d_out80, size_t(80 * O) * sizeof(__half)));
+      HIP_OK(hipMemcpy(d_xh80, xh80.data(), xh80.size() * sizeof(__half), hipMemcpyHostToDevice));
+      Glm5NextMoeWmmaTask task80{0, 0, 80, 0, 0};
+      HIP_OK(hipMemcpy(d_tasks, &task80, sizeof(task80), hipMemcpyHostToDevice));
+      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(1), dim3(128), 0, nullptr,
+                         d_exps, d_tasks, d_cnt, d_xh80, d_out80, I, O, 0);
+      __half out80 = __float2half(0.0f);
+      HIP_OK(hipMemcpy(&out80, d_out80, sizeof(__half), hipMemcpyDeviceToHost));
+      CHECK(std::isnan(__half2float(out80)));
+      (void)hipFree(d_xh80); (void)hipFree(d_out80);
       (void)hipFree(d_tiles); (void)hipFree(d_suh); (void)hipFree(d_svh); (void)hipFree(d_xh);
       (void)hipFree(d_out); (void)hipFree(d_exps); (void)hipFree(d_tasks); (void)hipFree(d_cnt);
     }
