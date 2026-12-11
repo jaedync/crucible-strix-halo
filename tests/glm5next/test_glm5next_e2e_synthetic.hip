@@ -20,7 +20,7 @@
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/gpu_model.h"
 #include "../../engine/model/glm5next/pack_reader.h"
-#include "../../engine/model/glm5next/prefix_snapshot.h"
+#include "../../engine/serve/glm5next_reserved_frontiers.h"
 #include "../../engine/model/glm5next/vision_ref.h"
 #include "../../engine/runtime/sha256.h"
 
@@ -931,18 +931,42 @@ void CheckCheckpointLogits(const Glm5NextDeviceWeights& dw) {
   Glm5NextDeviceWorkspace ws(dw.cfg, 48, 96, dw.max_kda_rank, 8);
   std::vector<int> prefix(32);
   std::iota(prefix.begin(), prefix.end(), 10);
+  const size_t budget = 1u << 20;
+  CHECK(ReservedFrontiers(true, budget, UINT64_MAX).ReservedBytes() == 0);
+  ReservedFrontiers reserved(true, budget, 0);
+  CHECK(reserved.ReservedBytes() == 3 * budget / 4);
+  crucible::ConversationPolicy policy;
+  policy.prefill_rows = 16;
+  auto other = policy;
+  other.tenant[0] ^= 1;
+  auto extended = prefix;
+  extended.push_back(12);
   for (bool mtp : {false, true}) {
     Glm5NextDeviceState cold(dw.cfg, 96);
     Glm5NextForwardTokensGpu(dw, prefix, nullptr, nullptr, cold, ws, true, mtp);
     PrefixSnapshot checkpoint(cold, PrefixSnapshot::Bytes(cold));
     Glm5NextDeviceState warm(dw.cfg, 96);
     checkpoint.Restore(warm);
+    const size_t bytes = PrefixSnapshot::Bytes(cold);
+    CHECK(reserved.Save(cold, prefix, policy, mtp, bytes));
+    CHECK(!reserved.Save(cold, prefix, policy, mtp, SIZE_MAX));
+    CHECK(reserved.Find(extended, other, mtp).length == 0);
+    CHECK(reserved.Find(prefix, policy, mtp).length == 0);
+    CHECK(reserved.Find(extended, policy, true).length == (mtp ? prefix.size() : 0));
+    const auto hit = reserved.Find(extended, policy, mtp);
+    CHECK(hit.length == prefix.size());
+    if (!hit.length) return;
+    Glm5NextDeviceState prepaid(dw.cfg, 96);
+    reserved.Restore(prepaid, hit);
     std::vector<int> suffix{12, 72, 23, 45, 98, 16, 11, 40, 54};
     for (int step = 0; step < 8; ++step) {
       auto ref = Glm5NextForwardTokensGpu(dw, suffix, nullptr, nullptr, cold, ws, true, mtp);
       auto got = Glm5NextForwardTokensGpu(dw, suffix, nullptr, nullptr, warm, ws, true, mtp);
       CHECK(ref.size() == size_t(dw.cfg.geom.vocab_size));
       CHECK(got.size() == ref.size() && std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+      auto from_reserved = Glm5NextForwardTokensGpu(dw, suffix, nullptr, nullptr, prepaid, ws, true, mtp);
+      CHECK(from_reserved.size() == ref.size() && std::memcmp(ref.data(), from_reserved.data(),
+                                                               ref.size() * sizeof(float)) == 0);
       suffix = {int(std::max_element(ref.begin(), ref.end()) - ref.begin())};
     }
   }
@@ -950,9 +974,10 @@ void CheckCheckpointLogits(const Glm5NextDeviceWeights& dw) {
 
 // Two text requests on the same live plugin. Compare generated IDs, including MTP, to a cold control.
 void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt, const char* budget,
-                       const fs::path& image_path, const std::string& digest) {
+                       const fs::path& image_path, const std::string& digest, bool reserved = false) {
   const char* args[] = {"--ctx", "64", "--streams", "1", "--prefill", "16",
-                        "--host-reserve-mib", "1024", "--conversation-cache-mib", budget, "--vision", "1"};
+                        "--host-reserve-mib", "1024", "--conversation-cache-mib", budget, "--vision", "1",
+                        "--slot-checkpoints", reserved ? "1" : "0"};
   crucible_serve_cfg_t cfg{sizeof(cfg), ckpt.c_str(), args, std::size(args)};
   std::vector<std::string> lines;
   crucible_serve_t* server = nullptr;
@@ -1038,6 +1063,15 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
     auto control = run(72, '3', branch(9, 43), "bypass", 0, 0);
     CHECK(run(73, '3', branch(9, 43), "auto", 16, 0, common) == control);
     CHECK(run(74, '4', branch(9, 43), "auto", 0, 0, common) == control);
+    if (reserved) {
+      // The shared point can also be the deepest point. It must survive both rolling slots turning over.
+      const std::string shared_end = ",\"shared_prefix_tokens\":35";
+      const auto shared_only = branch(10, 48);
+      auto expected = run(75, '6', shared_only, "auto", 0, 0, shared_end);
+      run(76, '6', branch(12, 49), "auto", 0, 0);
+      run(77, '6', branch(13, 50), "auto", 0, 0);
+      CHECK(run(78, '6', shared_only, "auto", 32, 0, shared_end) == expected);
+    }
   }
   CHECK(plugin.serve_stop(server, &status) == CRUCIBLE_OK && status == 0);
 }
@@ -1536,6 +1570,7 @@ int main(int argc, char** argv) {
 
       CheckPrefixReplay(p, ckpt_dir, "1", img_path, digest);
       CheckPrefixReplay(p, ckpt_dir, "0", img_path, digest);
+      CheckPrefixReplay(p, ckpt_dir, "1", img_path, digest, true);
 
       const char* args[] = {"--ctx", "64", "--streams", "4", "--prefill", "16", "--vision", "1"};
       const std::string ckpt_s = ckpt_dir.string();

@@ -43,21 +43,29 @@ struct PrefixSnapshot {
 
   PrefixSnapshot(const Glm5NextDeviceState& state, size_t bytes)
       : position(state.pos), mtp_warmed(state.mtp_warmed_pos), data(std::make_unique_for_overwrite<uint8_t[]>(bytes)) {
+    SaveTo(state, data.get());
+  }
+
+  static void SaveTo(const Glm5NextDeviceState& state, uint8_t* dest) {
     size_t off = 0;
-    Regions(state, position, [&](void* ptr, size_t n) {
-      HIP_OK(hipMemcpy(data.get() + off, ptr, n, hipMemcpyDeviceToHost));
+    Regions(state, state.pos, [&](void* ptr, size_t n) {
+      HIP_OK(hipMemcpy(dest + off, ptr, n, hipMemcpyDeviceToHost));
       off += n;
     });
   }
 
-  void Restore(Glm5NextDeviceState& state) const {
+  static void RestoreFrom(Glm5NextDeviceState& state, int position, int mtp_warmed, const uint8_t* source) {
     size_t off = 0;
     Regions(state, position, [&](void* ptr, size_t n) {
-      HIP_OK(hipMemcpy(ptr, data.get() + off, n, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(ptr, source + off, n, hipMemcpyHostToDevice));
       off += n;
     });
     state.pos = position;
     state.mtp_warmed_pos = mtp_warmed;
+  }
+
+  void Restore(Glm5NextDeviceState& state) const {
+    RestoreFrom(state, position, mtp_warmed, data.get());
   }
 };
 }  // namespace crucible::glm5next

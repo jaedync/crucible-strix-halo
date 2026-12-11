@@ -9,6 +9,7 @@ engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admissi
 engine/batch_cli.h	engine/cli/batch_cli.h	cli	Greedy multi-stream CLI mode.	
 engine/batch_contract.h	engine/runtime/batch_contract.h	runtime	CPU checks before a stream advances its retained prefix.	
 engine/batch_conversation_cache.h	engine/serve/batch_conversation_cache.h	serve	LRU of conversation states owned by the batched serve worker.	
+engine/serve/glm5next_reserved_frontiers.h	engine/serve/glm5next_reserved_frontiers.h	serve	Two bounded pinned buffers for GLM text checkpoints on a single serving slot.	Used by the GLM-5.3-Flash HIP serving backend.
 engine/batch_forward.h	engine/runtime/batch_forward.h	runtime	Fragment inside class Engine: packed multi-row forward.	
 engine/batch_inputs.h	engine/runtime/batch_inputs.h	runtime	Row input lifetime for queued device copies.	
 engine/batch_mtp_history.h	engine/serve/batch_mtp_history.h	serve	MTP history for batched serve requests.	

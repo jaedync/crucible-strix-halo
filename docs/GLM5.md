@@ -24,6 +24,30 @@ The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
 Image requests bypass the cache. Disk persistence and generated-tail replay are outside this path.
 Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
 
+### Optional reserved prompt checkpoints for one serving slot
+
+For a single-stream coding session, pass `--slot-checkpoints 1` with a nonzero
+`--conversation-cache-mib` and session replay enabled. At startup the GLM GPU
+backend tries to reserve two fixed-size pinned buffers. Together they use at
+most three quarters of the configured cache budget. The remaining budget stays
+with the ordinary cache for shared system/tool prefixes and other entries.
+The startup log reports how many bytes were reserved. If the allocation would
+cross the configured host reserve, or HIP declines it, all of the budget stays
+with the ordinary cache.
+
+Each buffer holds an exact token key and the state at a completed prefill
+boundary. A tool follow-up can advance that state in the same memory even if
+free non-CMA memory later falls below the threshold for new pinned allocations.
+A different branch can use the second buffer. When both are occupied, the
+least recently used branch is replaced. A checkpoint that exceeds the size of
+one buffer goes through ordinary cache admission with the remaining budget.
+For example, a 2 GiB budget gives each reserved buffer 768 MiB and the
+ordinary cache 512 MiB. A checkpoint over 768 MiB cannot fit either tier at
+that setting. A matching shorter checkpoint can still serve the request.
+The buffers belong to the running engine. Each restore checks the tenant,
+tokens and MTP state. With two or more engine slots, the GLM backend uses
+ordinary cache admission.
+
 ## Build the GLM-5.3-Flash plugin
 
 Build `libcrucible_glm5next.so` from source with CMake and Ninja:
