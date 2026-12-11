@@ -2371,23 +2371,10 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedMidKernel(
   }
 }
 
-// Deterministic weighted accumulate of FP16 already-transformed grouped down outputs + shared_out -> out_txh. SCRATCH=0.
-// Grid: ceil((T * H/128) / 8), Block: 256.
-__global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
-    const Glm5NextDeviceExpert* __restrict__ experts, const int* __restrict__ topk_ids_txk,
-    const float* __restrict__ topk_weights_txk, const int* __restrict__ row_of_tk,
-    const __half* __restrict__ out_down, const float* __restrict__ shared_out_txh,
-    int T, int top_k, int H, float* __restrict__ out_txh) {
-  (void)experts;
-  (void)topk_ids_txk;
-  const int blocks_per_row = H >> 7;
-  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
-  if (w >= T * blocks_per_row) return;
-  const int t = w / blocks_per_row;
-  const int blk = w - t * blocks_per_row;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int c0 = blk * 128 + lane * 4;
-
+// Accumulate in route order, starting with the shared expert, even when the consumer runs in the same kernel.
+__device__ __forceinline__ float4 Glm5NextMoeGroupedCombine4(
+    const float* topk_weights_txk, const int* row_of_tk, const __half* out_down, const float* shared_out_txh,
+    int t, int top_k, int H, int c0) {
   float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (shared_out_txh) {
     const float4 sh4 = *reinterpret_cast<const float4*>(shared_out_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0);
@@ -2408,9 +2395,32 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
     acc[2] = fmaf(wt, d23.x, acc[2]);
     acc[3] = fmaf(wt, d23.y, acc[3]);
   }
-  float* dst = out_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) dst[i] = acc[i];
+  return make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
+// Deterministic weighted accumulate of FP16 already-transformed grouped down outputs + shared_out -> out_txh. SCRATCH=0.
+// Grid: ceil((T * H/128) / 8), Block: 256.
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const int* __restrict__ topk_ids_txk,
+    const float* __restrict__ topk_weights_txk, const int* __restrict__ row_of_tk,
+    const __half* __restrict__ out_down, const float* __restrict__ shared_out_txh,
+    int T, int top_k, int H, float* __restrict__ out_txh) {
+  (void)experts;
+  (void)topk_ids_txk;
+  const int blocks_per_row = H >> 7;
+  const int w = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
+  if (w >= T * blocks_per_row) return;
+  const int t = w / blocks_per_row;
+  const int blk = w - t * blocks_per_row;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int c0 = blk * 128 + lane * 4;
+
+  const float4 acc = Glm5NextMoeGroupedCombine4(topk_weights_txk, row_of_tk, out_down, shared_out_txh, t, top_k, H, c0);
+  float* dst = out_txh + static_cast<size_t>(t) * H + c0;
+  dst[0] = acc.x;
+  dst[1] = acc.y;
+  dst[2] = acc.z;
+  dst[3] = acc.w;
 }
 
 // ---------------------------------------------------------------------------

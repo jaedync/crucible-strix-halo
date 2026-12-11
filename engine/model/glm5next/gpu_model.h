@@ -461,10 +461,35 @@ inline void LaunchLinearF16Fast(const __half* w_f16, const float* x_txi, int T, 
   }
 }
 
-// Zero-sync device-routed fused MoE sublayer (handles K=2.5, K=3.5, K=2..8 EXL3 + Token-Grouped WMMA prefill + dense fallback).
-inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoeWeights& moe, const float* d_in_txh,
+struct MoePostF16 {
+  const __half* current = nullptr;
+  __half* next = nullptr;
+};
+
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedPostF16Kernel(
+    const float* __restrict__ weights, const int* __restrict__ rows, const __half* __restrict__ down,
+    const float* __restrict__ shared, int tokens, int top_k, int width, const float* __restrict__ res,
+    const float* __restrict__ post, const __half* __restrict__ current, __half* __restrict__ next) {
+  auto load = [=](int t, int i) {
+    return Glm5NextMoeGroupedCombine4(weights, rows, down, shared, t, top_k, width, i * 4);
+  };
+  Glm5NextMhcPostResUpdateF16Body(current, load, res, post, tokens, width, next);
+}
+
+inline void LaunchMoeGroupedPostF16(const float* weights, const int* rows, const __half* down, const float* shared,
+                                    int tokens, int top_k, int width, size_t start, const float* res, const float* post,
+                                    MoePostF16 streams, hipStream_t stream) {
+  // Routing indices are local to the MoE chunk. Only the four residual streams and their coefficients span chunks.
+  const size_t offset = start * 4 * width;
+  hipLaunchKernelGGL(Glm5NextMoeGroupedPostF16Kernel, dim3(static_cast<unsigned>(tokens)), dim3(256), 0, stream,
+                     weights, rows, down, shared, tokens, top_k, width, res + start * 16, post + start * 4,
+                     streams.current + offset, streams.next + offset);
+}
+
+// True only when grouped prefill wrote the next mHC streams instead of the FP32 sublayer output.
+inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoeWeights& moe, const float* d_in_txh,
                               int T, float* d_out_txh, Glm5NextDeviceWorkspace& ws, hipStream_t stream,
-                              bool exact_decode = false, Glm5NextStepProfiler* prof = nullptr) {
+                              bool exact_decode = false, Glm5NextStepProfiler* prof = nullptr, MoePostF16 streams = {}) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   const int E = g.n_routed_experts;
@@ -664,14 +689,19 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         if (prof) prof->Stop(prof->moe_dn_ms);
 
         if (prof) prof->Start();
-        const int out_w = tc * (H / 128);
-        hipLaunchKernelGGL(Glm5NextMoeGroupedCombineKernel, dim3(static_cast<unsigned>((out_w + 7) / 8)), dim3(256), 0,
-                           stream, moe.d_experts, ids_c, wt_c, ws.moe_row_of_tk, ws.moe_part_d_h, sh_c, tc, K, H,
-                           out_c);
+        if (streams.next) {
+          LaunchMoeGroupedPostF16(wt_c, ws.moe_row_of_tk, ws.moe_part_d_h, sh_c, tc, K, H, t0, ws.h_res, ws.h_post,
+                                  streams, stream);
+        } else {
+          const int out_w = tc * (H / 128);
+          hipLaunchKernelGGL(Glm5NextMoeGroupedCombineKernel, dim3(static_cast<unsigned>((out_w + 7) / 8)), dim3(256), 0,
+                             stream, moe.d_experts, ids_c, wt_c, ws.moe_row_of_tk, ws.moe_part_d_h, sh_c, tc, K, H,
+                             out_c);
+        }
         if (prof) prof->Stop(prof->moe_comb_ms);
       }
       HIP_OK(hipGetLastError());
-      return;
+      return streams.next != nullptr;
     }
   }
 
@@ -823,7 +853,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       if (prof) prof->Stop(prof->moe_comb_ms);
     }
     HIP_OK(hipGetLastError());
-    return;
+    return false;
   }
 
   // Dense FP32 fallback (for non-EXL3 synthetic tests).
@@ -856,6 +886,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   hipLaunchKernelGGL(Glm5NextMoeCombineKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream, d_routed,
                      ws.topk_weights, shared_ptr, T, K, H, d_out_txh);
   HIP_OK(hipStreamSynchronize(stream));
+  return false;
 }
 
 // Runs NoPE MLA + lockstep incremental BF16 kpool=4 DSA Lightning Indexer with DEVICE-SIDE top-K selection.
@@ -2140,6 +2171,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
         prof.Stop(prof.mhc_sink_ms);
       }
 
+      bool wrote_streams = false;
       if (lw.mlp_kind == MlpKind::kDense) {
         prof.Start();
         const int I = g.intermediate_size;
@@ -2151,13 +2183,16 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
         LaunchGlm5NextLinear(lw.dense_mlp.down, ws.mlp_mid, T, H, ws.sub_out, ws.exl3, s);
         prof.Stop(prof.dense_ms);
       } else {
-        detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T, ws.sub_out, ws, s, false, &prof);
+        const auto streams = use_fp16_streams ? detail::MoePostF16{cur_streams_h, nxt_streams_h} : detail::MoePostF16{};
+        wrote_streams = detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T, ws.sub_out, ws, s, false, &prof, streams);
       }
 
       prof.Start();
       if (use_fp16_streams) {
-        detail::LaunchMhcPostResUpdateFastF16Streams(cur_streams_h, ws.sub_out, ws.h_res, ws.h_post, T, H,
-                                                     nxt_streams_h, s);
+        if (!wrote_streams) {
+          detail::LaunchMhcPostResUpdateFastF16Streams(cur_streams_h, ws.sub_out, ws.h_res, ws.h_post, T, H,
+                                                       nxt_streams_h, s);
+        }
         std::swap(cur_streams_h, nxt_streams_h);
       } else if (g.mhc) {
         detail::LaunchMhcPostResUpdateFast(cur_streams, ws.sub_out, ws.h_res, ws.h_post, T, M, H, nxt_streams, s);
