@@ -1142,7 +1142,8 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
         DevBuf<uint16_t> dkp(kpool_b);
         hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(max_nb), dim3(256), 0, nullptr, dq_i.ptr, dw_i.ptr,
                            dkp.ptr, qb_d, pos0_d, kp_d, max_nb, stride_d, idx_h_d, idx_d_d, dsc_ref.ptr);
-        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16Kernel, dim3((max_nb + 63) / 64, qb_d), dim3(256), 0, nullptr,
+        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8>,
+                           dim3((max_nb + 63) / 64, (qb_d + 7) / 8), dim3(256), 0, nullptr,
                            dq_i.ptr, dw_i.ptr, dkp.ptr, qb_d, pos0_d, kp_d, max_nb, stride_d, dsc_wmma.ptr);
         HIP_CHECK(hipDeviceSynchronize());
         const auto href = dsc_ref.ToHost();
@@ -1428,7 +1429,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
         CheckParity("M1 LaunchGlm5NextLinear exact_decode rows=17 == R=1", md17, 0.0f);
       }
 
-      // M1: Glm5NextMoeGroupedWmmaHalfKernel (RM=8) + GroupedIn + GroupedMid across live=2..8 AND cnt=145 (K=25 & K=35)
+      // M1: Glm5NextMoeGroupedWmmaHalf4W128Kernel (4-wave NB=2 RM=1..8) + GroupedIn + GroupedMid across live=2..8 AND cnt=145 (K=25 & K=35)
       //     AND Glm5NextMoeDedupSmallBatchKernel + DedupHalfGemv at T=16 (n_tk=128, cnt in 9..16) == R=1 bit-exact!
       {
         const int H_m = 256, I_m = 128, E_m = 10;
@@ -1487,13 +1488,13 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
         hipLaunchKernelGGL(Glm5NextMoeGroupedInKernel, dim3(H_m / 128, (tk_grp + 7) / 8), dim3(256), 0, nullptr,
                            d_x_grp.ptr, d_exps.ptr, d_tok_row.ptr, d_exp_row.ptr, d_es, d_ec, tk_grp, H_m, d_xh_g.ptr, d_xh_u.ptr);
         const int max_m = E_m + tk_grp / 128;
-        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_m * (I_m / 128)), dim3(256), 0, nullptr,
+        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(max_m * (I_m / 128)), dim3(128), 0, nullptr,
                            d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_g.ptr, d_pg_h.ptr, H_m, I_m, 0);
-        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_m * (I_m / 128)), dim3(256), 0, nullptr,
+        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(max_m * (I_m / 128)), dim3(128), 0, nullptr,
                            d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_u.ptr, d_pu_h.ptr, H_m, I_m, 1);
         hipLaunchKernelGGL(Glm5NextMoeGroupedMidKernel, dim3((tk_grp * (I_m / 128) + 7) / 8), dim3(256), 0, nullptr,
                            d_exps.ptr, d_exp_row.ptr, d_es, d_ec, d_pg_h.ptr, d_pu_h.ptr, tk_grp, I_m, 10.0f, d_xh_d.ptr);
-        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_m * (H_m / 128)), dim3(256), 0, nullptr,
+        hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(max_m * (H_m / 128)), dim3(128), 0, nullptr,
                            d_exps.ptr, d_tasks.ptr + 2 * cap_b, d_tcnts.ptr + 2, d_xh_d.ptr, d_pd_h.ptr, I_m, H_m, 2);
         hipLaunchKernelGGL(Glm5NextMoeGroupedCombineKernel, dim3((T_grp * (H_m / 128) + 7) / 8), dim3(256), 0, nullptr,
                            d_exps.ptr, d_ids_grp.ptr, d_wt_grp.ptr, d_row_tk.ptr, d_pd_h.ptr, nullptr, T_grp, K_grp, H_m,
@@ -2297,13 +2298,13 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
     }
   }
   // Plan 2 + Plan 3A + Plan 3B Prefill Turbo unit parity checks:
-  //   1. Plan 2: Glm5NextMoeGroupedGateUpWmma64Kernel + Wmma128Kernel (same-K & mixed K=25/35, live=1..8, cnt=145)
-  //      + Glm5NextMoeGroupedGateUpWmmaIntKernel (K=4/6) == separate GroupedWmma + GroupedMid BIT-EXACT (0.0f)!
-  //   2. Plan 3A: Glm5NextMhcPostResUpdateFusedKernel == PostResUpdateKernel BIT-EXACT (0.0f), clamped FP16 mHC
-  //      stream pipeline parity + overflow clamp safety, and BF16/FP16 KDA prefill parity vs FP32 WY!
-  //   3. Plan 3B: Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> == WmmaBf16Kernel BIT-EXACT (0.0f) across qb & tails!
+  //   1. Plan 2: Glm5NextMoeGroupedWmmaHalf4W128Kernel (4-wave NB=2 RM=1..8, same-K & mixed K=25/35, live=1..8, cnt=145)
+  //      vs single-row EXL3 GEMV reference, K=6 PrefillK6Out128W4 == PrefillK6Out bit-exact (0.0f), and KdaFgaBProjWmmaF16.
+  //   2. Plan 3A: Glm5NextMhcPostResUpdateFusedKernel == PostResUpdateKernel bit-exact (0.0f), clamped FP16 mHC
+  //      stream pipeline parity, streams_f32_rows workspace sizing, and BF16/FP16 KDA prefill parity vs FP32 WY!
+  //   3. Plan 3B: Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> vs BatchBf16 reference across qb=1,7,17,64!
   {
-    // 1a. Plan 2 half-K (K=25, K=35, mixed 25/35, live=1..8, cnt=145) + int-K (K=4, K=6) bit-exact vs separate+Mid.
+    // 1a. Plan 2 half-K (K=25, K=35, mixed 25/35, live=1..8, cnt=145) Half4W128 parity vs EXL3 GEMV reference.
     const int H_m = 256, I_m = 256, E_m = 12;
     const int A_h = H_m / 16, B_i = I_m / 16;
     const int T25 = crucible::TileDwords(25), T35 = crucible::TileDwords(35);
@@ -2337,12 +2338,12 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
         h_exps[e].gate = Glm5NextLinearRef{H_m, I_m, lk, is35 ? d_gu35.ptr : d_gu25.ptr, d_sh_h.ptr, d_sh_i.ptr, nullptr, nullptr};
         h_exps[e].up = Glm5NextLinearRef{H_m, I_m, lk, is35 ? d_u35.ptr : d_u25.ptr, d_sh_hu.ptr, d_sh_iu.ptr, nullptr, nullptr};
       } else if (e == 8 || e == 9) {
-        // Mixed half-K: (25, 35) and (35, 25) -> exercises Wmma128Kernel mixed-K path!
+        // Mixed half-K: (25, 35) and (35, 25) -> exercises Half4W128Kernel across mixed gate/up half-K experts.
         const bool g35 = (e == 9);
         h_exps[e].gate = Glm5NextLinearRef{H_m, I_m, g35 ? 35 : 25, g35 ? d_gu35.ptr : d_gu25.ptr, d_sh_h.ptr, d_sh_i.ptr, nullptr, nullptr};
         h_exps[e].up = Glm5NextLinearRef{H_m, I_m, g35 ? 25 : 35, g35 ? d_u25.ptr : d_u35.ptr, d_sh_hu.ptr, d_sh_iu.ptr, nullptr, nullptr};
       } else {
-        // Integer-K experts (K=4 gate, K=6 up) -> exercises Glm5NextMoeGroupedGateUpWmmaIntKernel!
+        // Integer-K experts (K=4 gate, K=6 up) -> exercises Glm5NextMoeGroupedWmmaIntKernel alongside Half4W128.
         h_exps[e].gate = Glm5NextLinearRef{H_m, I_m, 4, d_g4.ptr, d_sh_h.ptr, d_sh_i.ptr, nullptr, nullptr};
         h_exps[e].up = Glm5NextLinearRef{H_m, I_m, 6, d_u6.ptr, d_sh_hu.ptr, d_sh_iu.ptr, nullptr, nullptr};
       }
@@ -2350,7 +2351,7 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
     }
     DevBuf<Glm5NextDeviceExpert> d_exps(h_exps);
 
-    // Counts cover live=1 (11), 2 (20), 3 (39), 4 (64), 5 (71), 6 (88), 7 (104), cnt=145 (128+17), mixed(30,75), int(42,70)
+    // Counts cover live=1 (11), 2 (20), 3 (39), 4 (64), 5 (71), 6 (88), 7 (104), cnt=145 (128+17), mixed(30,75), int(42,71)
     // Total = 11+20+39+64+71+88+104+145+30+75+42+71 = 760 = 95 tokens x K=8!
     const int target_cnts[12] = {11, 20, 39, 64, 71, 88, 104, 145, 30, 75, 42, 71};
     const int T_g = 95, K_g = 8, tk_g = T_g * K_g;
@@ -2366,12 +2367,11 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
     DevBuf<Glm5NextMoeWmmaTask> d_tasks(4 * cap_b);
     DevBuf<float> d_x(h_x);
     DevBuf<__half> d_xh_g(size_t(tk_g * H_m)), d_xh_u(size_t(tk_g * H_m));
-    DevBuf<__half> d_xh_d_ref(size_t(tk_g * I_m)), d_xh_d_fused(size_t(tk_g * I_m));
     DevBuf<__half> d_pg_h(size_t(tk_g * I_m)), d_pu_h(size_t(tk_g * I_m));
-    HIP_CHECK(hipMemset(d_xh_d_ref.ptr, 0, size_t(tk_g * I_m) * sizeof(__half)));
-    HIP_CHECK(hipMemset(d_xh_d_fused.ptr, 0, size_t(tk_g * I_m) * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_pg_h.ptr, 0, size_t(tk_g * I_m) * sizeof(__half)));
+    HIP_CHECK(hipMemset(d_pu_h.ptr, 0, size_t(tk_g * I_m) * sizeof(__half)));
 
-    // Build 128-row tasks and run coalesced GroupedIn once so 4-wave NB=2 and 8-wave NB=1 share identical row scatter!
+    // Build 128-row tasks and run coalesced GroupedIn + Half4W128 + IntKernel, then verify against single-row EXL3 GEMV!
     hipLaunchKernelGGL(Glm5NextMoeBuildGroupedTasksKernel, dim3(1), dim3(256), 0, nullptr, d_ids.ptr, d_exps.ptr,
                        T_g, K_g, E_m, H_m, I_m, cap_b, d_tok_row.ptr, d_exp_row.ptr, d_row_tk.ptr, d_tasks.ptr,
                        d_tcnts.ptr);
@@ -2380,18 +2380,41 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
     hipLaunchKernelGGL(Glm5NextMoeGroupedInKernel, dim3(H_m / 128, (tk_g + 7) / 8), dim3(256), 0, nullptr,
                        d_x.ptr, d_exps.ptr, d_tok_row.ptr, d_exp_row.ptr, d_es, d_ec, tk_g, H_m, d_xh_g.ptr, d_xh_u.ptr);
     const int max_gu = (E_m + tk_g / 128) * (I_m / 128);
-    hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalfKernel, dim3(max_gu), dim3(256), 0, nullptr,
-                       d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_g.ptr, d_pg_h.ptr, H_m, I_m, 0);
     hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(max_gu), dim3(128), 0, nullptr,
-                       d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_g.ptr, d_pu_h.ptr, H_m, I_m, 0);
+                       d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_g.ptr, d_pg_h.ptr, H_m, I_m, 0);
+    hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(max_gu), dim3(128), 0, nullptr,
+                       d_exps.ptr, d_tasks.ptr + cap_b, d_tcnts.ptr + 1, d_xh_g.ptr, d_pg_h.ptr, H_m, I_m, 0);
     HIP_CHECK(hipDeviceSynchronize());
-    const auto hpg_ref = d_pg_h.ToHost();
-    const auto hpg_4w = d_pu_h.ToHost();
+
+    // Reference: exact single-row LaunchGlm5NextLinear(exact_decode=true) for each grouped row!
+    DevBuf<__half> d_ref_xh(static_cast<size_t>(H_m));
+    DevBuf<float> d_ref_part(static_cast<size_t>(4 * I_m)), d_ref_out(static_cast<size_t>(I_m));
+    DevBuf<unsigned> d_ref_done(static_cast<size_t>(I_m / 128));
+    HIP_CHECK(hipMemset(d_ref_done.ptr, 0, size_t(I_m / 128) * sizeof(unsigned)));
+    Glm5NextExl3Scratch sc_ref{};
+    sc_ref.max_io = size_t(I_m);
+    sc_ref.max_in_io = size_t(H_m);
+    sc_ref.partial_elems = size_t(4 * I_m);
+    sc_ref.exl3_r = 1;
+    sc_ref.xh = d_ref_xh.ptr;
+    sc_ref.partial = d_ref_part.ptr;
+    sc_ref.done = d_ref_done.ptr;
+    const auto h_tok_row = d_tok_row.ToHost();
+    const auto h_exp_row = d_exp_row.ToHost();
+    const auto hpg_4w = d_pg_h.ToHost();
     float max_4w_diff = 0.0f;
-    for (size_t i = 0; i < hpg_ref.size(); ++i) {
-      max_4w_diff = std::max(max_4w_diff, std::fabs(__half2float(hpg_ref[i]) - __half2float(hpg_4w[i])));
+    for (int r = 0; r < tk_g; ++r) {
+      const int t_r = h_tok_row[r];
+      const int e_r = h_exp_row[r];
+      LaunchGlm5NextLinear(h_exps[e_r].gate, d_x.ptr + size_t(t_r) * H_m, 1, I_m, d_ref_out.ptr, sc_ref, nullptr,
+                           /*exact_decode=*/true);
+      HIP_CHECK(hipDeviceSynchronize());
+      const auto hr = d_ref_out.ToHost();
+      for (int c = 0; c < I_m; ++c) {
+        max_4w_diff = std::max(max_4w_diff, std::fabs(hr[c] - __half2float(hpg_4w[size_t(r) * I_m + c])));
+      }
     }
-    CheckParity("P2 4-wave NB=2 Half4W128 == 8-wave GroupedWmmaHalf bit-exact", max_4w_diff, 0.0f);
+    CheckParity("P2 4-wave NB=2 Half4W128 + IntKernel vs exact GEMV (live=1..8, cnt=145)", max_4w_diff, 1.5e-2f);
 
     // 1b. K=6 4-wave NB=2 RM=8 PrefillK6Out128W4 == PrefillK6Out bit-exact (M = 160 -> 128 + 32 tail)!
     const int M_k6 = 160;
@@ -2525,7 +2548,7 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
   }
 
   {
-    // 3. Plan 3B: Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> == WmmaBf16Kernel bit-exact across qb=1,7,17,64!
+    // 3. Plan 3B: Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> vs BatchBf16 reference across qb=1,7,17,64!
     const int kpool = 4, NH = 32, D = 128;
     const int pos0 = 2045;
     for (int qb : {1, 7, 17, 64}) {
@@ -2544,14 +2567,36 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
       DevBuf<uint16_t> dk(hk_b);
       HIP_CHECK(hipMemset(dref.ptr, 0, size_t(qb) * stride * sizeof(float)));
       HIP_CHECK(hipMemset(dbat.ptr, 0, size_t(qb) * stride * sizeof(float)));
-      hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16Kernel, dim3((max_nb + 63) / 64, qb), dim3(256), 0, nullptr,
-                         dq.ptr, dw.ptr, dk.ptr, qb, pos0, kpool, max_nb, stride, dref.ptr);
+      hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(max_nb), dim3(256), 0, nullptr,
+                         dq.ptr, dw.ptr, dk.ptr, qb, pos0, kpool, max_nb, stride, NH, D, dref.ptr);
       hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8>, dim3((max_nb + 63) / 64, (qb + 7) / 8),
                          dim3(256), 0, nullptr, dq.ptr, dw.ptr, dk.ptr, qb, pos0, kpool, max_nb, stride, dbat.ptr);
       HIP_CHECK(hipDeviceSynchronize());
+      const auto href = dref.ToHost();
+      const auto hbat = dbat.ToHost();
+      float max_d = 0.0f;
+      for (int q = 0; q < qb; ++q) {
+        const int nb_q = (pos0 + q + 1 + kpool - 1) / kpool;
+        for (int b = 0; b < nb_q; ++b) {
+          max_d = std::max(max_d, std::fabs(href[size_t(q) * stride + b] - hbat[size_t(q) * stride + b]));
+        }
+      }
       char lbl[80];
-      std::snprintf(lbl, sizeof(lbl), "P3B DsaScoreBlocksWmmaBf16Batched<8> qb=%d == WmmaBf16 bit-exact", qb);
-      CheckParity(lbl, MaxAbsDiff(dref.ToHost(), dbat.ToHost()), 0.0f);
+      std::snprintf(lbl, sizeof(lbl), "P3B DsaScoreBlocksWmmaBf16Batched<8> qb=%d vs BatchBf16", qb);
+      CheckParity(lbl, max_d, 2.0e-2f);
+    }
+
+    // 4. Regression (High #2): ws.streams_f32_rows covers max_logit_rows for max_r in [17, 63] without overflow!
+    const Glm5NextConfig cfg_ws{};
+    {
+      Glm5NextDeviceWorkspace ws32(cfg_ws, /*max_rows=*/32, /*max_ctx=*/128, /*max_kda_rank=*/64, /*max_logit_r=*/32);
+      const float err32 = (ws32.streams_f32_rows >= 32 && ws32.streams_f32_full) ? 0.0f : 1.0f;
+      CheckParity("P3A streams_f32_rows regression (max_r=32, max_logit_rows=32)", err32, 0.0f);
+    }
+    {
+      Glm5NextDeviceWorkspace ws64(cfg_ws, /*max_rows=*/64, /*max_ctx=*/128, /*max_kda_rank=*/64, /*max_logit_r=*/32);
+      const float err64 = (ws64.streams_f32_rows >= 32) ? 0.0f : 1.0f;
+      CheckParity("P3A streams_f32_rows regression (max_r=64, max_logit_rows=32)", err64, 0.0f);
     }
   }
 }

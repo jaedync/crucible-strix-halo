@@ -572,6 +572,7 @@ struct Glm5NextDeviceWorkspace {
   float* streams_a = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
   float* streams_b = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
   bool streams_f32_full = true;       // true when streams_a/b hold full max_r * hc_mult * H FP32 elements
+  int streams_f32_rows = 0;           // maximum FP32 stream rows that fit in streams_a/b without aliasing overflow
   float* h_pre = nullptr;             // [max_r, hc_mult]
   float* h_post = nullptr;            // [max_r, hc_mult]
   float* h_res = nullptr;             // [max_r, hc_mult * hc_mult]
@@ -750,12 +751,15 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_argmax = bump(argmax_cap * sizeof(int));
     const size_t o_argmax_p = bump(argmax_cap * sizeof(float));
     // In default mode (!CRUCIBLE_EXACT), prefill (T >= 16) uses clamped IEEE-754 RNE FP16 mHC streams while decode
-    // (T <= 15) stays FP32; allocating max(R*M*H*2, min(R,16)*M*H*4) frees 134 MiB (2K) / 268 MiB (4K) RAM!
-    streams_f32_full = (crucible::NumericsExact() || !g.mhc || M != 4u || (H & 3u) != 0u || R <= 16u);
+    // and batched verify stay FP32; size streams_a/b to cover max(R FP16 rows, max(16, max_logit_rows) FP32 rows)
+    // so batched decode/verify never overflow for any max_r while freeing 134 MiB (2K) / 268 MiB (4K) RAM!
+    const size_t min_f32_rows = std::max<size_t>(16u, static_cast<size_t>(max_logit_rows));
+    streams_f32_full = (crucible::NumericsExact() || !g.mhc || M != 4u || (H & 3u) != 0u || R <= min_f32_rows);
     const size_t stream_bytes =
         streams_f32_full
             ? (R * M * H * sizeof(float))
-            : std::max(R * M * H * sizeof(__half), std::min<size_t>(R, 16u) * M * H * sizeof(float));
+            : std::max(R * M * H * sizeof(__half), min_f32_rows * M * H * sizeof(float));
+    streams_f32_rows = (M > 0u && H > 0u) ? static_cast<int>(stream_bytes / (M * H * sizeof(float))) : 0;
     const size_t o_sa = bump(stream_bytes);
     const size_t o_sb = bump(stream_bytes);
     const size_t o_hpre = bump(R * M * sizeof(float));
@@ -964,6 +968,8 @@ struct Glm5NextDeviceWorkspace {
       (void)hipFree(base);
       base = nullptr;
     }
+    streams_f32_full = true;
+    streams_f32_rows = 0;
     total_bytes = 0;
   }
 };

@@ -1975,8 +1975,8 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
   detail::Glm5NextStepProfiler prof(exec_stream);
 
   const bool use_fp16_streams = (!crucible::NumericsExact() && g.mhc && M == 4 && (H & 3) == 0 && T >= 16);
-  if (!use_fp16_streams && !ws.streams_f32_full && T > 16) {
-    throw std::runtime_error("glm5_next gpu: CRUCIBLE_EXACT=1 FP32 prefill requires workspace created with CRUCIBLE_EXACT=1");
+  if (!use_fp16_streams && T > ws.streams_f32_rows) {
+    throw std::runtime_error("glm5_next gpu: FP32 stream rows exceed workspace capacity (set CRUCIBLE_EXACT=1 before init)");
   }
 
   auto emit_trunk = [&](hipStream_t s) {
@@ -2220,7 +2220,7 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
                                  nullptr, out_logits, out_argmax);
     return;
   }
-  if (B > ws.max_r || B > ws.max_logit_rows) {
+  if (B > ws.max_r || B > ws.max_logit_rows || B > ws.streams_f32_rows) {
     throw std::invalid_argument("glm5_next batched decode: batch size exceeds workspace limits");
   }
   const auto& g = dw.cfg.geom;
@@ -2596,7 +2596,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
                      tokens_per_slot[static_cast<size_t>(b)].end());
   }
   const int T_tot = static_cast<int>(flat_toks.size());
-  if (T_tot > ws.max_r || T_tot > ws.max_logit_rows) {
+  if (T_tot > ws.max_r || T_tot > ws.max_logit_rows || T_tot > ws.streams_f32_rows) {
     throw std::invalid_argument("glm5_next batched verify: total rows exceed workspace limits");
   }
 
