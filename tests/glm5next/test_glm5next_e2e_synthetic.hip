@@ -20,6 +20,7 @@
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/gpu_model.h"
 #include "../../engine/model/glm5next/pack_reader.h"
+#include "../../engine/model/glm5next/prefix_snapshot.h"
 #include "../../engine/model/glm5next/vision_ref.h"
 #include "../../engine/runtime/sha256.h"
 
@@ -924,6 +925,123 @@ void CollectLine(const char* line, size_t len, void* ud) {
   static_cast<std::vector<std::string>*>(ud)->emplace_back(line, len);
 }
 
+// A fresh slot restored at a natural boundary must reproduce every bit of every suffix logit.
+// Keep forwarding greedy tokens so an error hidden by the first argmax cannot pass the test.
+void CheckCheckpointLogits(const Glm5NextDeviceWeights& dw) {
+  Glm5NextDeviceWorkspace ws(dw.cfg, 48, 96, dw.max_kda_rank, 8);
+  std::vector<int> prefix(32);
+  std::iota(prefix.begin(), prefix.end(), 10);
+  for (bool mtp : {false, true}) {
+    Glm5NextDeviceState cold(dw.cfg, 96);
+    Glm5NextForwardTokensGpu(dw, prefix, nullptr, nullptr, cold, ws, true, mtp);
+    PrefixSnapshot checkpoint(cold, PrefixSnapshot::Bytes(cold));
+    Glm5NextDeviceState warm(dw.cfg, 96);
+    checkpoint.Restore(warm);
+    std::vector<int> suffix{12, 72, 23, 45, 98, 16, 11, 40, 54};
+    for (int step = 0; step < 8; ++step) {
+      auto ref = Glm5NextForwardTokensGpu(dw, suffix, nullptr, nullptr, cold, ws, true, mtp);
+      auto got = Glm5NextForwardTokensGpu(dw, suffix, nullptr, nullptr, warm, ws, true, mtp);
+      CHECK(ref.size() == size_t(dw.cfg.geom.vocab_size));
+      CHECK(got.size() == ref.size() && std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+      suffix = {int(std::max_element(ref.begin(), ref.end()) - ref.begin())};
+    }
+  }
+}
+
+// Two text requests on the same live plugin. Compare generated IDs, including MTP, to a cold control.
+void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt, const char* budget,
+                       const fs::path& image_path, const std::string& digest) {
+  const char* args[] = {"--ctx", "64", "--streams", "1", "--prefill", "16",
+                        "--host-reserve-mib", "1024", "--conversation-cache-mib", budget, "--vision", "1"};
+  crucible_serve_cfg_t cfg{sizeof(cfg), ckpt.c_str(), args, std::size(args)};
+  std::vector<std::string> lines;
+  crucible_serve_t* server = nullptr;
+  int32_t status = -1;
+  CHECK(plugin.serve_start(&cfg, CollectLine, &lines, &server, &status) == CRUCIBLE_OK);
+  if (!server) return;
+  auto send = [&](const std::string& command) {
+    CHECK(plugin.serve_command(server, command.data(), command.size()) == CRUCIBLE_OK);
+  };
+  auto run = [&](int id, char tenant, const std::string& ids, const char* mode, int expected_cached, int spec,
+                 const std::string& image = "") {
+    auto number = std::to_string(id);
+    lines.clear();
+    send("{\"op\":\"open\",\"request_id\":" + number + ",\"request\":{\"ids\":[" + ids +
+         "],\"temperature\":0,\"spec\":" + std::to_string(spec) + ",\"max_tokens\":4,\"stop_ids\":[]," +
+         "\"tenant\":\"" + std::string(64, tenant) + "\",\"cache_control\":\"" + mode + "\"" + image + "}}");
+    send("{\"op\":\"prefill\",\"request_id\":" + number + "}");
+    std::vector<int> tokens;
+    size_t cursor = 0;
+    for (int step = 0; step < 5; ++step) {
+      while (cursor < lines.size()) {
+        const auto& line = lines[cursor++];
+        if (line.find("\"event\":\"token\"") != std::string::npos)
+          tokens.push_back(std::stoi(line.substr(line.find("\"id\":") + 5)));
+        if (line.find("\"event\":\"done\"") != std::string::npos) {
+          CHECK(line.find("\"cached_tokens\":" + std::to_string(expected_cached) + ",") != std::string::npos);
+          CHECK(tokens.size() == 4);
+          return tokens;
+        }
+      }
+      send("{\"op\":\"" + std::string(spec ? "verify_step" : "step") + "\",\"request_ids\":[" + number + "]}");
+    }
+    CHECK(false);
+    return tokens;
+  };
+  std::string base;
+  for (int i = 0; i < 36; ++i) base += (i ? "," : "") + std::to_string(10 + i);
+  const bool enabled = std::string_view(budget) != "0";
+  const int hit = enabled ? 32 : 0;
+  auto cold = run(1, '1', base, "bypass", 0, 0);
+  CHECK(run(2, '1', base, "auto", 0, 0) == cold);
+  // An AR-only producer has no warmed draft state. Speculation fills it once; both modes may then read it.
+  CHECK(run(3, '1', base, "auto", 0, 3) == cold);
+  CHECK(run(13, '1', base, "auto", hit, 3) == cold);
+  CHECK(run(14, '1', base, "auto", hit, 0) == cold);
+  auto extended = run(4, '1', base + ",53", "bypass", 0, 0);
+  CHECK(run(5, '1', base + ",53", "auto", hit, 3) == extended);
+  CHECK(run(6, '2', base, "auto", 0, 0) == cold);
+  CHECK(run(7, '1', base, "refresh", 0, 0) == cold);
+  auto edited = "99" + base.substr(2);
+  auto edited_cold = run(8, '1', edited, "bypass", 0, 0);
+  CHECK(run(9, '1', edited, "auto", 0, 0) == edited_cold);
+  // Same token key as a text entry, but offset 2 now denotes an image embedding.
+  std::string image_ids = base;
+  image_ids.replace(image_ids.find("12"), 2, "125");
+  std::string image = ",\"images\":[{\"offset\":2,\"height\":8,\"width\":8,\"digest\":\"" +
+                      digest + "\",\"path\":\"" + image_path.string() + "\"}]";
+  run(10, '1', image_ids, "auto", 0, 0);
+  auto image_cold = run(11, '1', image_ids, "bypass", 0, 0, image);
+  CHECK(run(12, '1', image_ids, "auto", 0, 0, image) == image_cold);
+  if (std::string_view(budget) == "1") {
+    for (int length : {31, 32, 33}) {
+      std::string ids;
+      for (int i = 0; i < length; ++i) ids += (i ? "," : "") + std::to_string(length);
+      auto first = run(100 + length, '5', ids, "auto", 0, 0);
+      CHECK(run(200 + length, '5', ids, "auto", length == 33 ? 32 : 16, 0) == first);
+    }
+    // All branches use this tenant. Two agents share only the system prefix; one-off unrelated
+    // prompts then put the 1 MiB host budget under pressure without touching the common entry.
+    auto branch = [&](int system_id, int private_id) {
+      std::string ids;
+      for (int i = 0; i < 36; ++i)
+        ids += (i ? "," : "") + std::to_string(i < 16 ? system_id : private_id);
+      return ids;
+    };
+    const std::string common = ",\"shared_prefix_tokens\":19";  // round down to the grid
+    run(20, '3', branch(9, 41), "auto", 0, 0, common);
+    run(21, '3', branch(9, 42), "auto", 16, 0, common);
+    for (int i = 0; i < 48; ++i)
+      run(22 + i, '3', branch(50 + i, 41), "auto", 0, 0);
+    // An early one-off fell out while a previously unseen branch still hits all 16 shared tokens.
+    run(71, '3', branch(50, 41), "auto", 0, 0);
+    auto control = run(72, '3', branch(9, 43), "bypass", 0, 0);
+    CHECK(run(73, '3', branch(9, 43), "auto", 16, 0, common) == control);
+    CHECK(run(74, '4', branch(9, 43), "auto", 0, 0, common) == control);
+  }
+  CHECK(plugin.serve_stop(server, &status) == CRUCIBLE_OK && status == 0);
+}
+
 std::string Sha256Image(int h, int w, const std::vector<uint8_t>& rgb) {
   uint8_t shape[8];
   for (int i = 0; i < 4; ++i) {
@@ -957,6 +1075,7 @@ int main(int argc, char** argv) {
   CHECK(dw.lm_head.k == 6);
   CHECK(dw.vision.loaded && dw.vision.blocks[0].split_qkv);
 
+  CheckCheckpointLogits(dw);
   Glm5NextDeviceWorkspace ws(cfg, /*max_rows=*/20, /*max_ctx=*/64, dw.max_kda_rank, /*max_logit_r=*/8);
   Glm5NextDeviceState gpu_st(cfg, /*max_ctx=*/64);
   // Review P2A-C2: actual device state bytes must match ComputeGlm5NextDeviceStateAllocBytes <= PlanGlm5NextSlotBytes!
@@ -1414,6 +1533,9 @@ int main(int argc, char** argv) {
       crucible_plugin_v1_t p{};
       p.struct_size = sizeof(p);
       CHECK(entry(&p) == CRUCIBLE_OK);
+
+      CheckPrefixReplay(p, ckpt_dir, "1", img_path, digest);
+      CheckPrefixReplay(p, ckpt_dir, "0", img_path, digest);
 
       const char* args[] = {"--ctx", "64", "--streams", "4", "--prefill", "16", "--vision", "1"};
       const std::string ckpt_s = ckpt_dir.string();

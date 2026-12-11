@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../runtime/tenant.h"
 #include "crucible_c_api.h"
 
 namespace crucible::ffi {
@@ -44,6 +45,9 @@ struct SessionConfig {
   int slots = 1;
   int cache_mib = 0;
   bool fit = false;
+  int host_reserve_mib = 8192;
+  bool cache_probation = true;
+  int cache_idle_minutes = 30;
 };
 
 struct SessionInfo {
@@ -62,6 +66,9 @@ struct OpenRequest {
   uint64_t seed = 0;
   double presence_penalty = 0, frequency_penalty = 0, repetition_penalty = 1;
   int penalty_prompt = -1;
+  StateTenant tenant = kLocalTenant;
+  std::string cache_control = "auto";
+  int cache_prefix_tokens = 0, shared_prefix_tokens = 0;
   int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
 };
 
@@ -75,6 +82,8 @@ struct Event {
   double prefill_seconds = 0, decode_seconds = 0;
   bool has_draft = false;
   int64_t draft_proposed = 0, draft_accepted = 0, draft_steps = 0;
+  size_t cache_bytes = 0;
+  double capture_seconds = 0, restore_seconds = 0;
   std::string message;  // ERROR events
 };
 
