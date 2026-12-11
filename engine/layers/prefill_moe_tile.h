@@ -993,22 +993,49 @@ __device__ __forceinline__ int PcTid() {
 // block. The same values at the same addresses as two PrefillFxTransform items, and the same fx_ready count (2).
 // No branch per row (as PcXProd): a row past M loads from an empty buffer (0) and stores past the output range
 // (dropped), so the waits count only the loads of the column block that the arithmetic reads.
+// 16-unit MALL-resident ring buffer for xg/xu on Qwen4 (16 * 2 * 192 * 2048 * 2 B = 24 MiB <= 32 MiB MALL).
+// Eliminates ~128 GB of dead dirty xg/xu DRAM writebacks across 40 layers at 43K while staying 100% bit-exact.
+// Low 16 bits of fx_ready[u] count completed X items (<= 24); high 16 bits count completed G pairs (<= per = 4).
+#ifdef QWEN4_MODEL_TARGET
+constexpr int kPcRingUnits = 16;
+constexpr int kPcRingLead = 48;  // up to 2 full 192-row units ahead; clamped per-unit by ring_xcap at u + 3 (< 16)
+static_assert((size_t)kPrefillMoeTileRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
+              "xg buffer must fit the 16-unit ring for every tile-path launch");
+#else
+constexpr int kPcRingUnits = 0;
+constexpr int kPcRingLead = kTileFxLead;
+#endif
+
+template <bool RING>
 __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, int t) {
   using U2 = uint32_t __attribute__((ext_vector_type(2)));
   const int code = PrefillUniform(a.fx_items[x]), e = code >> 16, rg = (code >> 1) & 0x7fff;
   const int M = PrefillUniform(a.gu[e * 2].R);
   if ((code & 1) || PrefillUniform(a.fx_items[x + 1]) != (code | 1) || PrefillUniform(a.gu[e * 2 + 1].R) != M)
     __builtin_trap();
+  const int unit_local = (rg * 16) / a.tile_rows;
+  const int u = PrefillUniform(a.fx_uoff[e]) + unit_local;
+  if constexpr (RING) {
+    constexpr int per = kMoeGuGroups / kMoeNb;
+    if (t == 0 && u >= kPcRingUnits)
+      while ((__hip_atomic_load(a.fx_ready + (u - kPcRingUnits), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >> 16) < per)
+        __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  }
   const int lane = t & 31, wave = __builtin_amdgcn_readfirstlane(t >> 5);
-  const uint32_t out = (uint32_t)M * kHidden * 2;
+  const int xrows = RING ? kTileRows : M;
+  const int m0 = RING ? unit_local * kTileRows : 0;
+  const uint32_t out = (uint32_t)xrows * kHidden * 2;
   const auto rsg = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2].suh)), kHidden * 2);
   const auto rsu = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2 + 1].suh)), kHidden * 2);
-  const auto rdg = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2].xh)), out);
-  const auto rdu = StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.gu[e * 2 + 1].xh)), out);
+  __half* dst_g = RING ? (PrefillUniform(a.xg) + (size_t)(u & (kPcRingUnits - 1)) * 2 * kTileRows * kHidden)
+                       : PrefillUniform(a.gu[e * 2].xh);
+  __half* dst_u = RING ? (dst_g + (size_t)kTileRows * kHidden) : PrefillUniform(a.gu[e * 2 + 1].xh);
+  const auto rdg = StreamRsrc(reinterpret_cast<const uint32_t*>(dst_g), out);
+  const auto rdu = StreamRsrc(reinterpret_cast<const uint32_t*>(dst_u), out);
   const bool shared = e == kExperts;
   const int off = shared ? 0 : a.dispatch.offsets[e];
-  // One resource for the R rows of xh. Row i of the wave: the byte offset of its x row (xo) and of row l in a packed
-  // output (ro); a row past M gets offsets past both ranges, so its loads give 0 and its stores are dropped.
   const auto rx =
       StreamRsrc(reinterpret_cast<const uint32_t*>(PrefillUniform(a.xh)), (uint32_t)a.dispatch.rows * kHidden * 2);
   uint32_t xo[4], ro[4];
@@ -1018,14 +1045,9 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
     const bool live = l < M;
     const int r = PrefillUniform(live ? (shared ? l : a.dispatch.pairs[off + l] / kTopK) : 0);
     xo[i] = live ? (uint32_t)r * kHidden * 2 : 0x80000000u;
-    ro[i] = live ? (uint32_t)l * 32 : 0x80000000u;
+    ro[i] = live ? (uint32_t)(l - m0) * 32 : 0x80000000u;
   }
-  // PackedIndex(l, cb * 128 + lane * 4, M) * 2 = ro + cb * M * 256 + dlane (bytes).
-  const uint32_t dlane = (uint32_t)(((lane >> 2) * M * 16 + (lane & 3) * 4) * 2), xlane = lane * 8;
-  // kHadNorm here is a VGPR that an asm writes in each call, with the same bits as crucible::kHadNorm (the name hides
-  // it for the transform calls below). With the constant, the compiler made the norm (and -kHadNorm of a sign fold)
-  // once at the kernel entry and kept it in a VGPR through the fat consumer's k loop: one VGPR more next to the 232
-  // of the accumulators and fragments, and ROCm 10.1 then spilled the k loop (k101-spill).
+  const uint32_t dlane = (uint32_t)(((lane >> 2) * xrows * 16 + (lane & 3) * 4) * 2), xlane = lane * 8;
   float kHadNorm;
   asm volatile("v_mov_b32 %0, %1" : "=v"(kHadNorm) : "i"(__builtin_bit_cast(int, ::crucible::kHadNorm)));
   U2 xv[kFxDepth][4], gv[kFxDepth], uv[kFxDepth];
@@ -1042,7 +1064,7 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
     for (int k = 0; k < kFxDepth; ++k) {
       const int cb = cb0 + k;
       const uint2 g2 = make_uint2(gv[k].x, gv[k].y), u2 = make_uint2(uv[k].x, uv[k].y);
-      const uint32_t cbo = (uint32_t)cb * M * 256 + dlane;
+      const uint32_t cbo = (uint32_t)cb * xrows * 256 + dlane;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const uint2 x2 = make_uint2(xv[k][i].x, xv[k][i].y);
@@ -1055,12 +1077,12 @@ __device__ __forceinline__ void PcFxPairTransform(const PrefillMoe& a, int x, in
   }
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
   __syncthreads();
-  if (t == 0) atomicAdd(a.fx_ready + a.fx_uoff[e] + rg * 16 / a.tile_rows, 2);
+  if (t == 0) atomicAdd(a.fx_ready + u, 2);
   __syncthreads();  // PrefillFxTransform: keeps the count inside the X loop
 }
-// An X pair slot past the queue end: the barriers of PcFxPairTransform, so every group of the block takes the same
-// barrier count.
+template <bool RING>
 __device__ __forceinline__ void PcFxPairIdle() {
+  if constexpr (RING) __syncthreads();
   __syncthreads();
   __syncthreads();
 }
@@ -1569,7 +1591,7 @@ __device__ __forceinline__ void PcFatPairItem(const PrefillMoe& a, const Exl3Gem
 // Each role runs its own copy of the queue loop (PROD is a template argument), so the consumer loop holds no producer
 // value and its 96 accumulators fit the budget. Both copies take the same barriers in the same order.
 // FAT: the fat consumer map (8 consumers, producers 8 .. 11, 3 X claim groups: 6 X items per claim).
-template <int KMAX, int MUT, int XD, int D, int PRIO, bool PROD, bool FAT = false>
+template <int KMAX, int MUT, int XD, int D, int PRIO, bool PROD, bool FAT = false, bool RING = false>
 __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32_t* lds, int& claim) {
   constexpr int per = kMoeGuGroups / kMoeNb, kGroups = (FAT ? kFatPairWaves : kPcPairWaves) / 4, P0 = FAT ? 8 : 16;
   const int w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), grp = __builtin_amdgcn_readfirstlane(threadIdx.x >> 7);
@@ -1583,32 +1605,60 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       nx = PrefillUniform(a.fx_xoff[first.job >> 1]) + 2 * (first.m0 / 16);
     }
   }
+  const int eff_lead = RING ? kPcRingLead : lead;
   for (;;) {
     if (PcTid() == 0) claim = atomicAdd(a.fx_count + 1, 1);
     __syncthreads();
     const int g = PrefillUniform(claim);
     __syncthreads();
+    if constexpr (RING) {
+      if (g >= ng) return;
+    }
     Exl3GemmItem it{};
     Exl3GemmJob j{};
     int need = nx;
+    int ring_xcap = nx;
     if (g < ng) {
       it = PrefillUniform(a.i_gu[2 * g + side]);
       j = PrefillUniform(a.g_gu[it.job]);
       need = min(nx, a.fx_xoff[it.job >> 1] + 2 * min((j.M + 15) / 16, (it.m0 + T) / 16));
+      if constexpr (RING) {
+        // Bound X claims at most 3 units ahead of this block's unit (u_cap = u + 3):
+        // 1) Deadlock-free for any M >= 1: even the highest group (x + 4) stays <= u + 5 << u + 16.
+        // 2) Stall-free for small experts (e.g. code_5079): with ~10 active units across 40 blocks,
+        //    max claimed X unit is <= u_min + 12 < u_min + 16, avoiding ring-wrap waits while still
+        //    allowing 2 full 192-row units of X lead (48 X-items) on code_43441.
+        const int u_cap = g / per + 3;
+        if (u_cap * per < ng) {
+          const auto cap_it = PrefillUniform(a.i_gu[2 * u_cap * per]);
+          ring_xcap = PrefillUniform(a.fx_xoff[cap_it.job >> 1]) + 2 * (cap_it.m0 / 16);
+        }
+      }
     }
-    const int limit = min(nx, need + lead);
+    const int limit = min(ring_xcap, need + eff_lead);
     for (;;) {
       const int t = PcTid();
-      if (t == 0)
-        claim = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < limit
-                    ? atomicAdd(a.fx_count, 2 * kGroups) : nx;
+      if (t == 0) {
+        if constexpr (RING) {
+          int cur = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          int got = nx;
+          while (cur < limit) {
+            if (atomicCAS(a.fx_count, cur, cur + 2 * kGroups) == cur) { got = cur; break; }
+            cur = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          }
+          claim = got;
+        } else {
+          claim = __hip_atomic_load(a.fx_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < limit
+                      ? atomicAdd(a.fx_count, 2 * kGroups) : nx;
+        }
+      }
       __syncthreads();
       // x and nx are even (2 X items per 16 rows, in unit order), so a pair that starts before nx ends before it.
       const int x = PrefillUniform(claim);
       __syncthreads();
       if (x >= nx) break;
-      if (x + 2 * grp < nx) PcFxPairTransform(a, x + 2 * grp, t & 127);
-      else PcFxPairIdle();
+      if (x + 2 * grp < nx) PcFxPairTransform<RING>(a, x + 2 * grp, t & 127);
+      else PcFxPairIdle<RING>();
     }
     if (g >= ng) return;
     const int target = XD > 0 && g / per >= XD ? per : 2 * ((min(j.M, it.m0 + T) - it.m0 + 15) / 16);
@@ -1638,14 +1688,23 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       }
     }
     if (PcTid() == 0)
-      while (__hip_atomic_load(a.fx_ready + g / per, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target)
+      while ((__hip_atomic_load(a.fx_ready + g / per, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) & 0xffff) < target)
         __builtin_amdgcn_s_sleep(1);
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if constexpr (PROD) {
-      TileDispatchK<KMAX>(j.K, [&](auto kc) {
+      Exl3GemmJob jp = j;
+      int m0_prod = it.m0;
+      if constexpr (RING) {
+        const int u = g / per;
+        jp.x = PrefillUniform(a.xg) + ((size_t)(u & (kPcRingUnits - 1)) * 2 + side) * kTileRows * kHidden;
+        jp.M = min(kTileRows, j.M - it.m0);
+        jp.Xrows = kTileRows;
+        m0_prod = 0;
+      }
+      TileDispatchK<KMAX>(jp.K, [&](auto kc) {
         constexpr int K = decltype(kc)::value;
-        PcProduce<K, 2, D, MUT, PRIO>(j, it.m0, it.b0, lds, w - P0, xp);
+        PcProduce<K, 2, D, MUT, PRIO>(jp, m0_prod, it.b0, lds, w - P0, xp);
       });
       PcEpilogueIdle(j.M, it.m0);
     } else if constexpr (FAT) {
@@ -1675,6 +1734,9 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
       }
     }
     __syncthreads();
+    if constexpr (RING) {
+      if (PcTid() == 0) atomicAdd(a.fx_ready + g / per, 1 << 16);
+    }
   }
 }
 
@@ -1697,9 +1759,10 @@ PrefillMoePcFatPairKernel(PrefillMoe a, int lead) {
   __shared__ __attribute__((aligned(16))) uint32_t lds[kTilePairWords + kPcRowWords];
   __shared__ int claim;
   static_assert(16 * kTileRm <= 32 * (kFatPairWaves - 4));  // the X producer's row table: one consumer thread a row
+  constexpr bool kRing = (kPcRingUnits > 0 && XD == 0 && MUT == 0);
   if (__builtin_amdgcn_readfirstlane(threadIdx.x >> 5) >= 8)
-    PcPairLoop<KMAX, MUT, XD, D, PRIO, true, true>(a, lead, lds, claim);
-  else PcPairLoop<KMAX, MUT, XD, D, PRIO, false, true>(a, lead, lds, claim);
+    PcPairLoop<KMAX, MUT, XD, D, PRIO, true, true, kRing>(a, lead, lds, claim);
+  else PcPairLoop<KMAX, MUT, XD, D, PRIO, false, true, kRing>(a, lead, lds, claim);
 }
 
 // ---- down projection (fp16 pd, TileDownItem's store) ----

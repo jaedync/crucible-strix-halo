@@ -58,6 +58,12 @@ __device__ __forceinline__ void PrefillGateUpItems(PrefillMoe a, int e, int firs
       a.i_gu[first+m*per+b*2+1]={e*2+1,0,m*T,b*4*nb};
     }
 }
+__device__ __forceinline__ void PrefillDownItemsOrdered(PrefillMoe a, int e, int M, int base_tile) {
+  const int T=a.tile_rows, tiles=(M+T-1)/T, nb=PrefillMoeNb(a), per=kMoeDownGroups/nb;
+  const int bd=base_tile*per;
+  for (int m=0; m<tiles; ++m)
+    for (int b=0; b<per; ++b) a.i_down[bd+m*per+b]={e,0,m*T,b*4*nb};
+}
 __device__ __forceinline__ void PrefillDownItems(PrefillMoe a, int e, int M) {
   const int T=a.tile_rows, tiles=(M+T-1)/T, nb=PrefillMoeNb(a), per=kMoeDownGroups/nb;
   const int bd=atomicAdd(a.item_counts+1,tiles*per);
@@ -154,6 +160,22 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
   int tiles, xs;
   const int ut=PrefillBlockScan512((M+T-1)/T,scan,&tiles);
   const int ux=PrefillBlockScan512(2*((M+15)/16),scan,&xs);
+  const int sh_tiles=(R+T-1)/T;
+  const int sh_xs=2*((R+15)/16);
+  const int per_down=kMoeDownGroups/PrefillMoeNb(a);
+#ifdef QWEN4_MODEL_TARGET
+  if (e < kExperts) {
+    PrefillFxUnits(a,e,M,ut,ux);
+    PrefillDownItemsOrdered(a,e,M,ut);
+  }
+  if (e==0) {
+    PrefillFxUnits(a,kExperts,R,tiles,xs);
+    PrefillDownItemsOrdered(a,kExperts,R,tiles);
+    a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
+    a.item_counts[1]=(tiles+sh_tiles)*per_down;
+    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
+  }
+#else
   if (e < kExperts) {
     PrefillFxUnits(a,e,M,ut,ux);
     PrefillDownItems(a,e,M);
@@ -161,9 +183,10 @@ __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
   if (e==0) {
     PrefillFxUnits(a,kExperts,R,tiles,xs);
     PrefillDownItems(a,kExperts,R);
-    a.item_counts[0]=(tiles+(R+T-1)/T)*PrefillGateUpPer(a);
-    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+2*((R+15)/16);
+    a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
+    a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
   }
+#endif
 }
 
 __global__ void __launch_bounds__(256) PrefillMoeInputKernel(PrefillMoe a) {
