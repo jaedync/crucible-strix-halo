@@ -410,6 +410,22 @@ __device__ __forceinline__ void PersistentLinOut(ComputeContext& ct, int task, c
   const int w = task * 8 + (ct.t >> 5);
   if (w >= n) return;
   const XfItem it = items[w];
-  LinWriteBlock(jobs[it.job], it.r, it.blk);
+  const LinJob& j = jobs[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if (j.epi == kEpiResidualFp16) {
+    const int lane = ct.t & 31;
+    float v[4];
+    LinOutBlock(j, it.r, it.blk, v);
+    const int c0 = it.blk * 128 + lane * 4;
+    uint16_t* base = reinterpret_cast<uint16_t*>(j.dst) + (size_t)it.r * (j.ldd ? j.ldd : kWide) + c0;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      const float g = j.aux[it.r * kStreams + s];
+      Fp16ResidualAdd4(base + s * kHidden, v, g);
+    }
+    return;
+  }
+#endif
+  LinWriteBlock(j, it.r, it.blk);
 }
 }  // namespace crucible
