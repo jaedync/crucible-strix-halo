@@ -5,6 +5,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../layers/numerics.h"
 #include "arena_plan.h"
 #include "config.h"
 
@@ -568,8 +569,9 @@ struct Glm5NextDeviceWorkspace {
   int* d_argmax = nullptr;            // [max(max_logit_rows, 32)] GPU greedy argmax outputs
   float* d_argmax_prob = nullptr;     // [max(max_logit_rows, 32)] optional GPU top-1 softmax probability
   int d_tokens_cap = 0;
-  float* streams_a = nullptr;         // [max_r, hc_mult, H]
-  float* streams_b = nullptr;         // [max_r, hc_mult, H]
+  float* streams_a = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
+  float* streams_b = nullptr;         // [max_r, hc_mult, H] FP32 (CRUCIBLE_EXACT=1 or decode) / aliased __half* in default prefill
+  bool streams_f32_full = true;       // true when streams_a/b hold full max_r * hc_mult * H FP32 elements
   float* h_pre = nullptr;             // [max_r, hc_mult]
   float* h_post = nullptr;            // [max_r, hc_mult]
   float* h_res = nullptr;             // [max_r, hc_mult * hc_mult]
@@ -639,7 +641,7 @@ struct Glm5NextDeviceWorkspace {
   int* moe_exp_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_row_of_tk = nullptr;       // [moe_chunk * top_k]
   Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks] (4 slices of kGlm5NextMaxMoeTasksPerBucket)
-  int* moe_task_counts = nullptr;            // [4 + 2 * 512]: 4 bucket counts + per-expert starts/counts
+  int* moe_task_counts = nullptr;            // [4 + 2 * 512]: bucket counts 0..3 + per-expert starts/counts
   Glm5NextMoeDedupBucket* moe_dedup_buckets = nullptr;  // [kGlm5NextMoeDedupMaxBuckets]
   int* moe_dedup_count = nullptr;                       // [1]
   float* moe_shared_out = nullptr;    // [max_r, H]
@@ -747,8 +749,15 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_tok = bump(tok_cap * sizeof(int));
     const size_t o_argmax = bump(argmax_cap * sizeof(int));
     const size_t o_argmax_p = bump(argmax_cap * sizeof(float));
-    const size_t o_sa = bump(R * M * H * sizeof(float));
-    const size_t o_sb = bump(R * M * H * sizeof(float));
+    // In default mode (!CRUCIBLE_EXACT), prefill (T >= 16) uses clamped IEEE-754 RNE FP16 mHC streams while decode
+    // (T <= 15) stays FP32; allocating max(R*M*H*2, min(R,16)*M*H*4) frees 134 MiB (2K) / 268 MiB (4K) RAM!
+    streams_f32_full = (crucible::NumericsExact() || !g.mhc || M != 4u || (H & 3u) != 0u || R <= 16u);
+    const size_t stream_bytes =
+        streams_f32_full
+            ? (R * M * H * sizeof(float))
+            : std::max(R * M * H * sizeof(__half), std::min<size_t>(R, 16u) * M * H * sizeof(float));
+    const size_t o_sa = bump(stream_bytes);
+    const size_t o_sb = bump(stream_bytes);
     const size_t o_hpre = bump(R * M * sizeof(float));
     const size_t o_hpost = bump(R * M * sizeof(float));
     const size_t o_hres = bump(R * M * M * sizeof(float));
