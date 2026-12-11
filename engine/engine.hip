@@ -981,6 +981,13 @@ class Engine {
   void CopyPrefillStacks(float* dst, int first, int rows) const {
     if (first < 0 || rows < 1 || first + rows > last_prefill_rows_) std::abort();
     const int ldh = PrefillHStride(last_prefill_rows_);
+#ifdef QWEN4_MODEL_TARGET
+    if (UseFp16PrefillH(last_prefill_rows_)) {
+      Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, rows), 256>>>(
+          PrefillHFp16(last_prefill_rows_, first), ldh, dst, kWide, rows);
+      return;
+    }
+#endif
     HIP_OK(hipMemcpy2DAsync(dst, kWide * sizeof(float), PrefillH(last_prefill_rows_) + (size_t)first * ldh,
                             ldh * sizeof(float), kWide * sizeof(float), rows, hipMemcpyDeviceToDevice, 0));
   }
@@ -2780,7 +2787,7 @@ class Engine {
   // shape_rows: the row count that picks the bulk kernels (default R), so a row range of a chunk runs the
   // same kernels as the whole chunk.
   void HcRead(const Hc& hc, int R, bool inject, __half* xh = nullptr, bool half_only = false,
-              const float* H = nullptr, int ldh = kWide, int shape_rows = 0) {
+              const float* H = nullptr, int ldh = kWide, int shape_rows = 0, bool h_fp16 = false) {
     H = H ? H : H_;
     if (half_only && !xh) std::abort();
     const int S = shape_rows ? shape_rows : R;
@@ -2789,13 +2796,13 @@ class Engine {
       if (hc.M>kHcWsTiles*16) std::abort();
       // CRUCIBLE_PF_HC_FUSED selects the previous dots kernel (A/B tests).
       static const bool fused=NumericsOn("CRUCIBLE_PF_HC_FUSED");
-      LaunchPrefillHcDots(fused,pf_split_,S,hc.fn,hc.fnf,hc.M,H,dots_,ss_,R,ldh);
+      LaunchPrefillHcDots(fused,pf_split_,S,hc.fn,hc.fnf,hc.M,H,dots_,ss_,R,ldh,h_fp16);
       Mark("hc_dots");
       LaunchPrefillHcMidPack(hc_mix_hi_,dots_,hc.M,ss_,pf_thi_,pf_tlo_,inject ? post_ : nullptr,R);
-      LaunchPrefillHcMix(hc_mix_hi_,hc.up,hc.upf,hc.w1,pf_thi_,pf_tlo_,ss_,H,half_only ? nullptr : x_,R,xh,ldh);
+      LaunchPrefillHcMix(hc_mix_hi_,hc.up,hc.upf,hc.w1,pf_thi_,pf_tlo_,ss_,H,half_only ? nullptr : x_,R,xh,ldh,h_fp16);
       return;
     }
-    if (H != H_ || ldh != kWide) std::abort();
+    if (h_fp16 || H != H_ || ldh != kWide) std::abort();
     if (hc_wmma_) {
 #ifdef QWEN4_MODEL_TARGET
       // R <= 16 decode/verify passes keep LaunchHcQ8Rows (exact R = 1 VALU arithmetic, 100% bit-exact for C1..C8).
@@ -2997,7 +3004,7 @@ class Engine {
       PleGatherKernel<K><<<dim3(kPleHeads, R), kPleRowDim>>>(m_.ple.table, rows_, m_.ple.head_bias, eple_);
   }
 
-  void Ple(int R, int pos0, float* H = nullptr, int ldh = kWide) {
+  void Ple(int R, int pos0, float* H = nullptr, int ldh = kWide, bool h_fp16 = false) {
     H = H ? H : H_;
 #ifdef QWEN4_MODEL_TARGET
     if (m_.ple.is_fp8) {
@@ -3025,15 +3032,18 @@ class Engine {
     else
     if (batch_streams_.empty()) {
       PleArgs a{kv_, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv, sequence_->ple_ring, H, pos0, R, ldh};
-      if (PleUsesBulkPrefill(in_prefill_, R, prefill_rows_)) LaunchPrefillPle(a, pf_plenv_, pf_plegate_);
+      if (PleUsesBulkPrefill(in_prefill_, R, prefill_rows_)) LaunchPrefillPle(a, pf_plenv_, pf_plegate_, h_fp16);
       else if (PleUsesSpanSide(in_prefill_, 0, R)) {
-        if (H != H_ || ldh != kWide) std::abort();
+        if (h_fp16 || H != H_ || ldh != kWide) std::abort();
         if (!ple_side_) ple_side_ = Zeros<float>(size_t(kPleSideRows) * kWide);
         PleMixSpanKernel<<<kStreams, 512>>>(a, ple_side_);
         side_ = {ActiveStream(), pos0, R};
-      } else PleMixKernel<<<kStreams, 512>>>(a);
+      } else {
+        if (h_fp16) std::abort();
+        PleMixKernel<<<kStreams, 512>>>(a);
+      }
     } else {
-      if (H != H_ || ldh != kWide) std::abort();
+      if (h_fp16 || H != H_ || ldh != kWide) std::abort();
       for (int r = 0; r < R; ++r) {
         SequenceState& s = *sequences_[batch_streams_[r]];
         PleArgs a{kv_ + (size_t)r * kPleKvWidth, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv,
@@ -3044,12 +3054,18 @@ class Engine {
   }
 
   // Image token rows take the encoder output instead of the pad embedding (HF masked_scatter).
-  static void OverlayImages(const SequenceState& state, int pos0, int R, float* H, int ldh) {
+  static void OverlayImages(const SequenceState& state, int pos0, int R, float* H, int ldh, bool h_fp16 = false) {
     for (const auto& span : state.image_spans) {
       const int begin = std::max(pos0, span.offset), end = std::min(pos0 + R, span.offset + span.count);
       if (begin >= end) continue;
-      vision::OverlayKernel<<<dim3(kHidden / 256, end - begin), 256>>>(
-          span.embeds + size_t(begin - span.offset) * kHidden, H + size_t(begin - pos0) * ldh, ldh);
+      if (h_fp16) {
+        vision::OverlayFp16Kernel<<<dim3(kHidden / 256, end - begin), 256>>>(
+            span.embeds + size_t(begin - span.offset) * kHidden,
+            reinterpret_cast<uint16_t*>(H) + size_t(begin - pos0) * ldh, ldh);
+      } else {
+        vision::OverlayKernel<<<dim3(kHidden / 256, end - begin), 256>>>(
+            span.embeds + size_t(begin - span.offset) * kHidden, H + size_t(begin - pos0) * ldh, ldh);
+      }
     }
   }
 
@@ -3114,20 +3130,29 @@ class Engine {
   }
 
   // R rows of stride ldh as one tight device block: H itself, or a copy in the debug staging buffer.
-  const float* TightRows(const float* H, int ldh, int R) {
-    if (ldh == kWide) return H;
+  const float* TightRows(const float* H, int ldh, int R, bool h_fp16 = false) {
+    if (ldh == kWide && !h_fp16) return H;
     const size_t floats = (size_t)R * kWide;
     if (dump_pack_floats_ < floats) {
       if (dump_pack_) HIP_OK(hipFree(dump_pack_));
       HIP_OK(hipMalloc(&dump_pack_, floats * sizeof(float)));
       dump_pack_floats_ = floats;
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (h_fp16) {
+      Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, R), 256>>>(
+          reinterpret_cast<const uint16_t*>(H), ldh, dump_pack_, kWide, R);
+      return dump_pack_;
+    }
+#else
+    (void)h_fp16;
+#endif
     HIP_OK(hipMemcpy2D(dump_pack_,kWide*sizeof(float),H,ldh*sizeof(float),
                        kWide*sizeof(float),R,hipMemcpyDeviceToDevice));
     return dump_pack_;
   }
 
-  void Dump(const std::string& dir, int idx, int R, const float* H = nullptr, int ldh = kWide) {
+  void Dump(const std::string& dir, int idx, int R, const float* H = nullptr, int ldh = kWide, bool h_fp16 = false) {
 #if CRUCIBLE_DEBUG_NONFINITE & 13
     DebugAfterLayer(idx, R, const_cast<float*>(H ? H : H_), ldh);
 #endif
@@ -3138,7 +3163,7 @@ class Engine {
     // pages directly; with HSA_USE_SVM=0 (runtime_memory_policy.h) it faults.
     // Pack on the device first, then copy one contiguous block to the host.
     // Decode dumps every layer on every step, so the staging buffer persists.
-    HIP_OK(hipMemcpy(h.data(), TightRows(H, ldh, R), h.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(h.data(), TightRows(H, ldh, R, h_fp16), h.size() * sizeof(float), hipMemcpyDeviceToHost));
     char name[64];
     std::snprintf(name, sizeof(name), "/h_%02d.f32", idx);
     if (batch_streams_.empty()) AppendDump(dir + name, h.data(), h.size());
@@ -3361,6 +3386,7 @@ class Engine {
   float* pf_H_ = nullptr;
   int pf_hstride_ = kWide;
   bool pf_pad_h_ = false;      // pf_H_ exists (CRUCIBLE_PF_PAD_H), so H_ holds only kPackedRows rows
+  bool pf_h_fp16_ = false;     // Qwen4 !NumericsExact(): store bulk prefill pf_H_ as FP16 uint16_t inside pf_H_ storage
   // RAII guard separating bulk prefill passes from single-stream/packed decode passes (R = 9..16),
   // safe across interleaved decode calls inside Prefill.
   struct InPrefillScope {
@@ -3373,6 +3399,23 @@ class Engine {
   int last_prefill_rows_ = 0;  // rows of the last Prefill call, for CopyPrefillStacks
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
+  bool UseFp16PrefillH(int R) const {
+#ifdef QWEN4_MODEL_TARGET
+    return pf_h_fp16_ && R > kMaxRows && pf_H_ != nullptr;
+#else
+    (void)R;
+    return false;
+#endif
+  }
+  float* PrefillHAt(int shape_rows, int row_offset) const {
+    if (UseFp16PrefillH(shape_rows))
+      return reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(pf_H_) + (size_t)row_offset * pf_hstride_);
+    return PrefillH(shape_rows) + (size_t)row_offset * PrefillHStride(shape_rows);
+  }
+  uint16_t* PrefillHFp16(int shape_rows, int row_offset = 0) const {
+    (void)shape_rows;
+    return reinterpret_cast<uint16_t*>(pf_H_) + (size_t)row_offset * pf_hstride_;
+  }
   __half* pf_plenv_ = nullptr;
   float* pf_plegate_ = nullptr;
   std::map<int, std::unique_ptr<Plans>> plans_;

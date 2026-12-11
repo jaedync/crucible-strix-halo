@@ -148,6 +148,18 @@ void Engine::InitPrefill() {
   a.dispatch.pairs=Zeros<int>(routes); a.dispatch.row_ids=Zeros<int>(routes);
   a.inverse=Zeros<int>(routes); a.item_counts=Zeros<int>(2);
   pf_tiles_=PrefillTilesFromEnv(pf_tiles_);
+#ifdef QWEN4_MODEL_TARGET
+  {
+    const bool hc_fused = NumericsOn("CRUCIBLE_PF_HC_FUSED");
+    pf_h_fp16_ = pf_pad_h_ && !NumericsExact() && !pf_split_ && !hc_fused && !loop_loaded_ && !abl_y_ &&
+                 !m_.native_fp8_bf16 && pf_tiles_.Out(prefill_rows_).rm <= 8
+#if CRUCIBLE_DEBUG_NONFINITE & 13
+                 && false
+#endif
+        ;
+    if (pf_h_fp16_) std::fprintf(stderr, "prefill residual stream: fp16 pf_H_ (stride %d)\n", pf_hstride_);
+  }
+#endif
   pf_x_=Scratch<__half>((size_t)pf_room_rows_*kHidden);
   // Without the union list the flash runs per row: another key order.
   if (!NumericsOn("CRUCIBLE_PF_QSA_ROWS")) {
@@ -214,8 +226,9 @@ const Engine::PrefillPlans& Engine::PrefillPlansFor(int R) {
     // the stock plan and output_abl the ablated one; each prefill pass picks (PrefillBlock).
     const LinJob ablated=Job(out,nullptr,0,abl_y_,kHidden,kEpiStore,nullptr,R);
     const bool split=abl_attn_[l] && abl_request_;
+    const int out_epi=UseFp16PrefillH(R) ? kEpiResidualFp16 : kEpiResidual;
     const LinJob oj=abl_attn_[l] && !split ? ablated
-                                 : Job(out,nullptr,0,PrefillH(R),PrefillHStride(R),kEpiResidual,post_,R);
+                                 : Job(out,nullptr,0,PrefillH(R),PrefillHStride(R),out_epi,post_,R);
     g.output.Build({oj},pf_tiles_.Out(R),pf_xpack_,partial_,partial_capacity_,xh_,xh_capacity_,
                    {out.front_s},pf_wcopy_,pf_wcopy_cap_);
     if (split) {
@@ -302,7 +315,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool loop_out_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopLora(loop_pass_, li, out_t);
   // Above 8 rows the bulk inputs are fp16 (x_ is fp16-exact); the fp32 opt-in was deleted in train 18.
   const bool half_x=R>8;
-  HcRead(L.hca,R,true,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R)); Mark("hc_mix");
+  const bool h_fp16=UseFp16PrefillH(R);
+  HcRead(L.hca,R,true,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R),0,h_fp16); Mark("hc_mix");
   const auto lin=[&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
   // GDN q/k prep in the input GEMM epilogue, on the vscan path (not micro, not eager).
@@ -476,12 +490,13 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   const PrefillGemmShape moe=pf_tiles_.Moe(R);
   const bool half_pd=!pf_split_ && PrefillMoeHalfOut(moe);
   const int shape_rows=R;
-  float* const H=PrefillH(shape_rows)+(size_t)first*PrefillHStride(shape_rows);
+  const bool h_fp16=UseFp16PrefillH(shape_rows);
+  float* const H=PrefillHAt(shape_rows,first);
   const int ldh=PrefillHStride(shape_rows);
   R-=first;
   const bool moe_gate_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopLora(loop_pass_, li, LoopTarget::kMoeGate);
   const bool sh_lora = loop_active_passes_ > 0 && li < kLayers && HasLoopSharedLora(loop_pass_, li);
-  HcRead(L.hcm,R,true,xh_,!L.moe.is_fp8 && half_x && moe.packed && !moe_gate_lora && !sh_lora,H,ldh,shape_rows); Mark("hc_mix");
+  HcRead(L.hcm,R,true,xh_,!L.moe.is_fp8 && half_x && moe.packed && !moe_gate_lora && !sh_lora,H,ldh,shape_rows,h_fp16); Mark("hc_mix");
   LaunchDense(L.moe.router,kExperts+1,kHidden,x_,kHidden,rlog_,kExperts+1,R,true);
   if (moe_gate_lora)
     LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
@@ -608,10 +623,18 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     AblateWriteMoe(li,ab,abl_ys_,kHidden,H,ldh,R);
   } else {
 #ifdef MODULAR_BUILD
-    LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh);
+    LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh,h_fp16);
 #else
-    if (half_pd) PrefillMoeCombineKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-    else PrefillMoeCombineKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+#ifdef QWEN4_MODEL_TARGET
+    if (h_fp16) {
+      if (half_pd) PrefillMoeCombineKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+      else PrefillMoeCombineKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+    } else
+#endif
+    {
+      if (half_pd) PrefillMoeCombineKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+      else PrefillMoeCombineKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+    }
 #endif
     if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, H, ldh, true, first == 0);
   }
@@ -748,22 +771,28 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   PleRowsUploaded(pf_host_rows_->data(),R*16);
   float* const bulk_H=PrefillH(R);
   const int ldh=PrefillHStride(R);
+  const bool h_fp16=UseFp16PrefillH(R);
   if (between && (!InterleaveAllowed(R,kMaxRows,bulk_H!=H_) || loop_active_passes_ > 0)) between=nullptr;
-  Mark("start"); EmbedKernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,bulk_H,ldh);
-  OverlayImages(*sequence_,pos0,R,bulk_H,ldh);
-  Mark("embed"); Dump(dump,0,R,bulk_H,ldh);
+  Mark("start");
+#ifdef QWEN4_MODEL_TARGET
+  if (h_fp16) EmbedFp16Kernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,PrefillHFp16(R),ldh);
+  else
+#endif
+  EmbedKernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,bulk_H,ldh);
+  OverlayImages(*sequence_,pos0,R,bulk_H,ldh,h_fp16);
+  Mark("embed"); Dump(dump,0,R,bulk_H,ldh,h_fp16);
   const bool prune=PrefillPrunes(R,predict,keep,dump);
   const int first=prune ? 0 : PrefillFirstRow(R,predict,keep,dump);
   RunActiveTrunk(R, bulk_H, ldh,
-                 [&](int) { Ple(R,pos0,bulk_H,ldh); PrefillCutPle(pos0); Mark("ple"); },
+                 [&](int) { Ple(R,pos0,bulk_H,ldh,h_fp16); PrefillCutPle(pos0); Mark("ple"); },
                  [&](int l) {
                    const bool last=l==kLayers-1 && loop_pass_==0;
                    PrefillBlock(l,m_.L[l],plans.layers[l],R,pos0,prune && last,last ? first : 0);
                  },
                  [&](int l) {
-                   Dump(dump,l+1,R,bulk_H,ldh);
+                   Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
 #ifdef QWEN4_MODEL_TARGET
-                   if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R);
+                   if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R, h_fp16);
 #endif
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
@@ -784,7 +813,14 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   if (dflash2_) dflash2_->CommitContext(pos0, R);
 #endif
   if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather(); CheckChunk(pos0,R,false); return {}; }
-  HcReadR<1>(m_.final_hc,false,R-1,bulk_H+(size_t)(R-1)*ldh);
+  float* last_row_ptr = bulk_H + (size_t)(R - 1) * ldh;
+#ifdef QWEN4_MODEL_TARGET
+  if (h_fp16) {
+    Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, 1), 256>>>(PrefillHFp16(R, R - 1), ldh, H_, kWide, 1);
+    last_row_ptr = H_;
+  }
+#endif
+  HcReadR<1>(m_.final_hc,false,R-1,last_row_ptr);
   if (R>1) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)(R-1)*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));
   Mark("hc_mix");
 #ifdef QWEN4_MODEL_TARGET
@@ -830,11 +866,12 @@ void Engine::PleBatch(const std::vector<PrefillSpan>& spans, const std::vector<i
     uma_ple_active_ = false;
   }
   LaunchDense(m_.ple.kv, kPleKvWidth, kHidden, eple_, kHidden, kv_, kPleKvWidth, R);
+  const bool h_fp16 = UseFp16PrefillH(R);
   for (size_t i = 0; i < spans.size(); ++i) {
     SelectStream(spans[i].stream);
     PleArgs a{kv_ + (size_t)offsets[i] * kPleKvWidth, m_.ple.nk1, m_.ple.nq1, m_.ple.nc1, m_.ple.conv,
-              sequence_->ple_ring, H + (size_t)offsets[i] * ldh, pos0s[i], spans[i].rows, ldh};
-    LaunchPrefillPle(a, pf_plenv_, pf_plegate_);
+              sequence_->ple_ring, PrefillHAt(R, offsets[i]), pos0s[i], spans[i].rows, ldh};
+    LaunchPrefillPle(a, pf_plenv_, pf_plegate_, h_fp16);
   }
 }
 
@@ -843,7 +880,8 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   const int sli = StateLayer(li);
   abl_now_ = {};
   const bool half_x = true;
-  HcRead(L.hca, R, true, pf_x_, true, PrefillH(R), PrefillHStride(R));
+  const bool h_fp16 = UseFp16PrefillH(R);
+  HcRead(L.hca, R, true, pf_x_, true, PrefillH(R), PrefillHStride(R), 0, h_fp16);
   Mark("hc_mix");
   const auto lin = [&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
@@ -967,7 +1005,12 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   PleRowsUploaded(pf_host_rows_->data(), R * 16);
   float* const bulk_H = PrefillH(R);
   const int ldh = PrefillHStride(R);
+  const bool h_fp16 = UseFp16PrefillH(R);
   Mark("start");
+#ifdef QWEN4_MODEL_TARGET
+  if (h_fp16) EmbedFp16Kernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, PrefillHFp16(R), ldh);
+  else
+#endif
   EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, bulk_H, ldh);
   Mark("embed");
   loop_pass_ = 0;
@@ -978,7 +1021,14 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   // Run final head from last span down to 0 so logits_[0..kVocab) stays intact when copied to slot i > 0.
   for (int i = int(spans.size()) - 1; i >= 0; --i) {
     const int last_row = offsets[i] + spans[i].rows - 1;
-    HcReadR<1>(m_.final_hc, false, last_row, bulk_H + (size_t)last_row * ldh);
+    float* row_ptr = bulk_H + (size_t)last_row * ldh;
+#ifdef QWEN4_MODEL_TARGET
+    if (h_fp16) {
+      Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, 1), 256>>>(PrefillHFp16(R, last_row), ldh, H_, kWide, 1);
+      row_ptr = H_;
+    }
+#endif
+    HcReadR<1>(m_.final_hc, false, last_row, row_ptr);
     if (last_row > 0)
       HIP_OK(hipMemcpyAsync(x_, x_ + (size_t)last_row * kHidden, kHidden * sizeof(float), hipMemcpyDeviceToDevice, 0));
 #ifdef QWEN4_MODEL_TARGET
@@ -1103,6 +1153,11 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
     const auto lin=[&](const char* n) { Mark(n); };
     for (const auto& group : plan->fuse) group.Run(true,true,lin);
   }
+#ifdef QWEN4_MODEL_TARGET
+  if (UseFp16PrefillH(count))
+    MtpFuseStrideFp16Kernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillHFp16(count),PrefillHStride(count));
+  else
+#endif
   MtpFuseStrideKernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillH(count),PrefillHStride(count));
   Mark("mtp_in");
   PrefillLayer dummy{};
@@ -1116,7 +1171,7 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
 void Engine::CheckChunk(int pos0, int R, bool predict) {
   if (!interleave_check_) return;
   std::vector<float> host((size_t)R*kWide);
-  HIP_OK(hipMemcpy(host.data(),TightRows(PrefillH(R),PrefillHStride(R),R),host.size()*sizeof(float),
+  HIP_OK(hipMemcpy(host.data(),TightRows(PrefillH(R),PrefillHStride(R),R,UseFp16PrefillH(R)),host.size()*sizeof(float),
                    hipMemcpyDeviceToHost));
   uint64_t logits=0;
   if (predict) {

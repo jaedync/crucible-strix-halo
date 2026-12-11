@@ -375,7 +375,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * NB + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
     __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 16 / kWaves; ++h) {
       const int lr = wave * (16 / kWaves) + h, row = row0 + lr;
       if (row >= j.M) break;
@@ -389,7 +393,18 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+#ifdef QWEN4_MODEL_TARGET
+      else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      }
+#endif
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float g = L.aux[row * kStreams + s];
@@ -439,7 +454,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
       for (int z = 0; z < 8; ++z)
         stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * NB + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
     __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 16 / kWaves; ++h) {
       const int lr = wave * (16 / kWaves) + h, row = row0 + lr;
       if (row >= j.M) break;
@@ -453,7 +472,18 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
         float* d = L.dst + (size_t)row * L.ldd + c;
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
-      } else {
+      }
+#ifdef QWEN4_MODEL_TARGET
+      else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
+        uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = L.aux[row * kStreams + s];
+          Fp16ResidualAdd4(base + s * kHidden, v, g);
+        }
+      }
+#endif
+      else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
           const float g = L.aux[row * kStreams + s];

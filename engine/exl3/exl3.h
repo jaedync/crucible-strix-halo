@@ -13,7 +13,7 @@
 
 namespace crucible {
 
-enum Epilogue { kEpiStore = 0, kEpiResidual = 1 };
+enum Epilogue { kEpiStore = 0, kEpiResidual = 1, kEpiResidualFp16 = 2 };
 
 // One matrix applied to R activation rows. Device-resident so routing kernels
 // can retarget expert jobs (tiles/suh/svh) without a host round trip.
@@ -173,7 +173,23 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (w >= n) return;
   const XfItem it = items[w];
-  LinWriteBlock(jobs[it.job], it.r, it.blk);
+  const LinJob& j = jobs[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if (j.epi == kEpiResidualFp16) {
+    const int lane = threadIdx.x & 31;
+    float v[4];
+    LinOutBlock(j, it.r, it.blk, v);
+    const int c0 = it.blk * 128 + lane * 4;
+    uint16_t* base = reinterpret_cast<uint16_t*>(j.dst) + (size_t)it.r * (j.ldd ? j.ldd : kWide) + c0;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      const float g = j.aux[it.r * kStreams + s];
+      Fp16ResidualAdd4(base + s * kHidden, v, g);
+    }
+    return;
+  }
+#endif
+  LinWriteBlock(j, it.r, it.blk);
 }
 #endif  // MODULAR_SKIP_SHARED_GLOBALS
 

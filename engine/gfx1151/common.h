@@ -30,6 +30,32 @@
 namespace crucible {
 
 __device__ __forceinline__ float Bf16(uint16_t u) { return __uint_as_float((uint32_t)u << 16); }
+// Clamped IEEE-754 RNE float32 <-> float16 helpers for 2-byte bulk prefill residual stream (pf_H_).
+__device__ __forceinline__ float ClampFp16Range(float x) { return fminf(fmaxf(x, -65504.f), 65504.f); }
+__device__ __forceinline__ uint16_t Fp16FromFloat(float x) {
+  return __half_as_ushort(__float2half_rn(ClampFp16Range(x)));
+}
+__device__ __forceinline__ float Fp16ToFloat(uint16_t u) { return __half2float(__ushort_as_half(u)); }
+__device__ __forceinline__ uint32_t Fp16Pack2(float lo, float hi) {
+  const __half2 h = __floats2half2_rn(ClampFp16Range(lo), ClampFp16Range(hi));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ void Fp16Unpack2(uint32_t w, float& lo, float& hi) {
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+  lo = f.x;
+  hi = f.y;
+}
+__device__ __forceinline__ void Fp16ResidualAdd4(uint16_t* dst4, const float v[4], float scale) {
+  const uint2 cur = *reinterpret_cast<const uint2*>(dst4);
+  float h0, h1, h2, h3;
+  Fp16Unpack2(cur.x, h0, h1);
+  Fp16Unpack2(cur.y, h2, h3);
+  h0 = fmaf(scale, v[0], h0);
+  h1 = fmaf(scale, v[1], h1);
+  h2 = fmaf(scale, v[2], h2);
+  h3 = fmaf(scale, v[3], h3);
+  *reinterpret_cast<uint2*>(dst4) = make_uint2(Fp16Pack2(h0, h1), Fp16Pack2(h2, h3));
+}
 __device__ __forceinline__ float RoundH(float v) { return __half2float(__float2half(v)); }
 __device__ __forceinline__ float Sigmoid(float v) { return 1.f / (1.f + __expf(-v)); }
 __device__ __forceinline__ float Silu(float v) { return v / (1.f + __expf(-v)); }

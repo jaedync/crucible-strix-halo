@@ -261,4 +261,14 @@ __global__ void OverlayKernel(const uint16_t* __restrict__ embeds, float* __rest
 #pragma unroll
   for (int s = 0; s < 4; ++s) H[(size_t)r * ldh + s * kOut + d] = e;
 }
+
+__global__ void OverlayFp16Kernel(const uint16_t* __restrict__ embeds, uint16_t* __restrict__ H, int ldh) {
+  const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t u = uint32_t(embeds[(size_t)r * kOut + d]) << 16;
+  float e;
+  __builtin_memcpy(&e, &u, 4);
+  const uint16_t h = __half_as_ushort(__float2half_rn(fminf(fmaxf(e, -65504.f), 65504.f)));
+#pragma unroll
+  for (int s = 0; s < 4; ++s) H[(size_t)r * ldh + s * kOut + d] = h;
+}
 }  // namespace crucible::vision

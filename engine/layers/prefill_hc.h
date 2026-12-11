@@ -25,7 +25,7 @@ void LaunchPrefillPack(const float* x, __half* hi, __half* lo, int N);
 void LaunchHcFragFn(const __half* fn, int M, __half* ff);
 void LaunchHcFragUp(const __half* up, __half* uf);
 void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, const __half* fnf, int M,
-                         const float* H, float* dots, float* ss, int R, int ldh);
+                         const float* H, float* dots, float* ss, int R, int ldh, bool h_fp16 = false);
 void LaunchPrefillDenseHalf(const __half* W, int O, const __half* x, float* y, int ldy, int R);
 #else
 static_assert(kHcDotsStreams==kStreams);
@@ -163,7 +163,7 @@ __device__ __forceinline__ void PrefillLdsSync() {
 // FB: fn is the fragment-order copy (HcFragFnKernel). A B load is then one
 // 512-byte run instead of 16 row-strided 32-byte pieces; the values and the
 // WMMA chains do not change.
-template<int STEP,int DIAG=0,bool SWAP=false,int LW=4,int D=1,bool LO=true,int RT=2,bool FB=false>
+template<int STEP,int DIAG=0,bool SWAP=false,int LW=4,int D=1,bool LO=true,int RT=2,bool FB=false,bool H_FP16=false>
 __global__ void __launch_bounds__((kHcWsCompute+LW)*32) PrefillHcDotsWsKernel(const __half* fn,int M,
     const float* H,float* dots,float* ss,int R,int ldh=kWide) {
   typedef _Float16 H4 __attribute__((ext_vector_type(4)));
@@ -175,59 +175,115 @@ __global__ void __launch_bounds__((kHcWsCompute+LW)*32) PrefillHcDotsWsKernel(co
   const int r0=(SWAP ? blockIdx.x>>2 : blockIdx.x)*ROWS,s=SWAP ? blockIdx.x&3 : blockIdx.y;
   if (wave>=kHcWsCompute) {
     const int u=t-kHcWsCompute*32, sr=u/TPR, p=u%TPR;
-    bool live[NP]; const float* src[NP];
-#pragma unroll
-    for (int pp=0;pp<NP;++pp) {
-      live[pp]=r0+sr+32*pp<R;
-      src[pp]=H+(size_t)((DIAG&2 ? 0 : r0)+sr+32*pp)*ldh+s*kHidden+4*G*p;
-    }
+    bool live[NP];
     float sq[NP][G]={};
-    float4 v[D][NP][kI][G];
-    auto load=[&](float4 (&w)[NP][kI][G],int step) {
+    if constexpr (H_FP16) {
+      static_assert(!LO && G % 2 == 0);
+      constexpr int kLoadG = G / 2;
+      const uint16_t* src16[NP];
 #pragma unroll
-      for (int pp=0;pp<NP;++pp)
+      for (int pp=0;pp<NP;++pp) {
+        live[pp]=r0+sr+32*pp<R;
+        src16[pp]=reinterpret_cast<const uint16_t*>(H)+(size_t)((DIAG&2 ? 0 : r0)+sr+32*pp)*ldh+s*kHidden+4*G*p;
+      }
+      uint4 v[D][NP][kI][kLoadG];
+      auto load=[&](uint4 (&w)[NP][kI][kLoadG],int step) {
+#pragma unroll
+        for (int pp=0;pp<NP;++pp)
+#pragma unroll
+          for (int i=0;i<kI;++i)
+#pragma unroll
+            for (int q=0;q<kLoadG;++q)
+              w[pp][i][q]=live[pp] ? *reinterpret_cast<const uint4*>(src16[pp]+step*STEP+i*32+8*q) : uint4{};
+      };
+      auto store=[&](const uint4 (&w)[NP][kI][kLoadG],int buf) {
+#pragma unroll
+        for (int pp=0;pp<NP;++pp)
+#pragma unroll
+          for (int i=0;i<kI;++i)
+#pragma unroll
+            for (int q=0;q<kLoadG;++q) {
+              // H is already FP16: copy 8 halves (16 B) straight to LDS ahi without conversion.
+              *reinterpret_cast<uint4*>(&ahi[buf][sr+32*pp][4*G*p+32*i+8*q])=w[pp][i][q];
+              float x0,x1,x2,x3,x4,x5,x6,x7;
+              Fp16Unpack2(w[pp][i][q].x,x0,x1);
+              Fp16Unpack2(w[pp][i][q].y,x2,x3);
+              Fp16Unpack2(w[pp][i][q].z,x4,x5);
+              Fp16Unpack2(w[pp][i][q].w,x6,x7);
+              sq[pp][2*q]+=x0*x0+x1*x1+x2*x2+x3*x3;
+              sq[pp][2*q+1]+=x4*x4+x5*x5+x6*x6+x7*x7;
+            }
+      };
+#pragma unroll
+      for (int d=0;d<D;++d) load(v[d],d);
+      store(v[0],0);
+      if (D<kSteps) load(v[0],D);
+      PrefillLdsSync();
+#pragma unroll 1
+      for (int s0=0;s0<kSteps;s0+=D)
+#pragma unroll
+        for (int d=0;d<D;++d) {
+          const int step=s0+d;
+          if (step+1<kSteps) {
+            store(v[(d+1)%D],(step+1)&1);
+            if (step+1+D<kSteps) load(v[(d+1)%D],step+1+D);
+          }
+          PrefillLdsSync();
+        }
+    } else {
+      const float* src[NP];
+#pragma unroll
+      for (int pp=0;pp<NP;++pp) {
+        live[pp]=r0+sr+32*pp<R;
+        src[pp]=H+(size_t)((DIAG&2 ? 0 : r0)+sr+32*pp)*ldh+s*kHidden+4*G*p;
+      }
+      float4 v[D][NP][kI][G];
+      auto load=[&](float4 (&w)[NP][kI][G],int step) {
+#pragma unroll
+        for (int pp=0;pp<NP;++pp)
+#pragma unroll
+          for (int i=0;i<kI;++i)
+#pragma unroll
+            for (int h=0;h<G;++h)
+              w[pp][i][h]=live[pp] ? *reinterpret_cast<const float4*>(src[pp]+step*STEP+i*32+4*h) : float4{};
+      };
+      auto store=[&](const float4 (&w)[NP][kI][G],int buf) {
+#pragma unroll
+        for (int pp=0;pp<NP;++pp)
 #pragma unroll
         for (int i=0;i<kI;++i)
 #pragma unroll
-          for (int h=0;h<G;++h)
-            w[pp][i][h]=live[pp] ? *reinterpret_cast<const float4*>(src[pp]+step*STEP+i*32+4*h) : float4{};
-    };
-    auto store=[&](const float4 (&w)[NP][kI][G],int buf) {
+          for (int h=0;h<G;++h) {
+            const float x[4]={w[pp][i][h].x,w[pp][i][h].y,w[pp][i][h].z,w[pp][i][h].w};
+            H4 hi4,lo4;
 #pragma unroll
-      for (int pp=0;pp<NP;++pp)
-#pragma unroll
-      for (int i=0;i<kI;++i)
-#pragma unroll
-        for (int h=0;h<G;++h) {
-          const float x[4]={w[pp][i][h].x,w[pp][i][h].y,w[pp][i][h].z,w[pp][i][h].w};
-          H4 hi4,lo4;
-#pragma unroll
-          for (int e=0;e<4;++e) {
-            sq[pp][h]+=x[e]*x[e];
-            const _Float16 hh=(_Float16)x[e];
-            hi4[e]=hh;
-            if constexpr (LO) lo4[e]=(_Float16)((x[e]-(float)hh)*prefill::kResidualScale);
+            for (int e=0;e<4;++e) {
+              sq[pp][h]+=x[e]*x[e];
+              const _Float16 hh=(_Float16)x[e];
+              hi4[e]=hh;
+              if constexpr (LO) lo4[e]=(_Float16)((x[e]-(float)hh)*prefill::kResidualScale);
+            }
+            *reinterpret_cast<H4*>(&ahi[buf][sr+32*pp][4*G*p+32*i+4*h])=hi4;
+            if constexpr (LO) *reinterpret_cast<H4*>(&alo[buf][sr+32*pp][4*G*p+32*i+4*h])=lo4;
           }
-          *reinterpret_cast<H4*>(&ahi[buf][sr+32*pp][4*G*p+32*i+4*h])=hi4;
-          if constexpr (LO) *reinterpret_cast<H4*>(&alo[buf][sr+32*pp][4*G*p+32*i+4*h])=lo4;
-        }
-    };
+      };
 #pragma unroll
-    for (int d=0;d<D;++d) load(v[d],d);
-    store(v[0],0);
-    if (D<kSteps) load(v[0],D);
-    PrefillLdsSync();
+      for (int d=0;d<D;++d) load(v[d],d);
+      store(v[0],0);
+      if (D<kSteps) load(v[0],D);
+      PrefillLdsSync();
 #pragma unroll 1
-    for (int s0=0;s0<kSteps;s0+=D)
+      for (int s0=0;s0<kSteps;s0+=D)
 #pragma unroll
-      for (int d=0;d<D;++d) {
-        const int step=s0+d;
-        if (step+1<kSteps) {
-          store(v[(d+1)%D],(step+1)&1);
-          if (step+1+D<kSteps) load(v[(d+1)%D],step+1+D);
+        for (int d=0;d<D;++d) {
+          const int step=s0+d;
+          if (step+1<kSteps) {
+            store(v[(d+1)%D],(step+1)&1);
+            if (step+1+D<kSteps) load(v[(d+1)%D],step+1+D);
+          }
+          PrefillLdsSync();
         }
-        PrefillLdsSync();
-      }
+    }
     // The fused kernel's tree: groups (0+1), then +(2+3), then +(4+5 + 6+7).
 #pragma unroll
     for (int pp=0;pp<NP;++pp) {
@@ -430,7 +486,7 @@ __global__ void __launch_bounds__(256) PrefillHcMidPackKernel(const float* dots,
 // TALL: the 8 waves of a block take 128 rows of the same 16 columns, so each
 // up fragment from L2 serves 128 rows instead of 64.
 // FB: up is the fragment-order copy (HcFragUpKernel), same values.
-template<bool TALL=false,bool FB=false>
+template<bool TALL=false,bool FB=false,bool H_FP16=false>
 __global__ void __launch_bounds__(256) PrefillHcMixWideKernel(const __half* up,const float* w1,
     const __half* thi,const __half* tlo,const float* ss,const float* H,float* mixed,int R,
     __half* xh=nullptr,int ldh=kWide) {
@@ -469,13 +525,25 @@ __global__ void __launch_bounds__(256) PrefillHcMixWideKernel(const __half* up,c
   __builtin_amdgcn_sched_barrier(0);
   // The wave's own rows (at most 16 from r0, wave-uniform): small offsets, and every load is inside the range.
   const int rw=__builtin_amdgcn_readfirstlane(r0),live=min(16,R-rw);
-  const auto hrs=StreamRsrc(reinterpret_cast<const uint32_t*>(H+(size_t)rw*ldh),(uint32_t)(live*ldh*sizeof(float)));
+  if constexpr (H_FP16) {
+    const uint16_t* H16=reinterpret_cast<const uint16_t*>(H)+(size_t)rw*ldh;
+    const auto hrs=StreamRsrc(reinterpret_cast<const uint32_t*>(H16),(uint32_t)(live*ldh*sizeof(uint16_t)));
 #pragma unroll
-  for (int z=0;z<8;++z) {
-    const uint32_t ho=(uint32_t)((min(prefill::FragmentRow(z),live-1)*ldh+d)*sizeof(float));
+    for (int z=0;z<8;++z) {
+      const uint32_t ho=(uint32_t)((min(prefill::FragmentRow(z),live-1)*ldh+d)*sizeof(uint16_t));
 #pragma unroll
-    for (int s=0;s<4;++s)
-      hv[z][s]=__uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(hrs,ho,s*kHidden*(int)sizeof(float),0));
+      for (int s=0;s<4;++s)
+        hv[z][s]=Fp16ToFloat(__builtin_amdgcn_raw_buffer_load_b16(hrs,ho,s*kHidden*(int)sizeof(uint16_t),0));
+    }
+  } else {
+    const auto hrs=StreamRsrc(reinterpret_cast<const uint32_t*>(H+(size_t)rw*ldh),(uint32_t)(live*ldh*sizeof(float)));
+#pragma unroll
+    for (int z=0;z<8;++z) {
+      const uint32_t ho=(uint32_t)((min(prefill::FragmentRow(z),live-1)*ldh+d)*sizeof(float));
+#pragma unroll
+      for (int s=0;s<4;++s)
+        hv[z][s]=__uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(hrs,ho,s*kHidden*(int)sizeof(float),0));
+    }
   }
 #pragma unroll
   for (int j=0;j<2;++j) {
@@ -701,7 +769,25 @@ void LaunchHcFragUp(const __half* up, __half* uf) {
 inline
 #endif
 void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, const __half* fnf, int M,
-                         const float* H, float* dots, float* ss, int R, int ldh) {
+                         const float* H, float* dots, float* ss, int R, int ldh, bool h_fp16
+#ifndef MODULAR_BUILD
+                         = false
+#endif
+) {
+#ifdef QWEN4_MODEL_TARGET
+  if (h_fp16) {
+    if (fused || pf_split) std::abort();
+    if (S >= 512 && fnf) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, true, true><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
+        fnf, M, H, dots, ss, R, ldh);
+    else if (S >= 512) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, false, true><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
+        fn, M, H, dots, ss, R, ldh);
+    else PrefillHcDotsWsKernel<64, 0, true, 2, 4, false, 2, false, true><<<kStreams * ((R + kHcRows - 1) / kHcRows), (kHcWsCompute + 2) * 32>>>(
+        fn, M, H, dots, ss, R, ldh);
+    return;
+  }
+#else
+  (void)h_fp16;
+#endif
   if (fused) PrefillHcDotsFusedKernel<128><<<dim3((R + kHcRows - 1) / kHcRows, kStreams), 256>>>(fn, M, H, dots, ss, R, ldh);
   else if (pf_split) PrefillHcDotsWsKernel<64, 0, true, 2, 4, true><<<kStreams * ((R + kHcRows - 1) / kHcRows), (kHcWsCompute + 2) * 32>>>(
       fn, M, H, dots, ss, R, ldh);
