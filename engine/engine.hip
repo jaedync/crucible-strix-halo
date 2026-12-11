@@ -2009,7 +2009,7 @@ class Engine {
     RunGroup(G.a_in_kv, true, true);
     Mark("qsa_proj");
     const QsaArgs a = QsaRow(kLayers, L, G, R, mpos, *sequence_, 0);
-    crucible::prefill::LaunchQsaPrefillCache(a, nullptr, true);
+    crucible::prefill::LaunchQsaPrefillCache(a, nullptr, true, true);
     Mark("qsa_core");
   }
 
@@ -2039,7 +2039,7 @@ class Engine {
     RunGroup(G1.a_in_q, true, true);
     Mark("qsa_proj");
     const QsaArgs kv_a = QsaRow(kLayers, L, G, R - 1, mpos, *sequence_, 0);
-    crucible::prefill::LaunchQsaPrefillCache(kv_a, nullptr, true);
+    crucible::prefill::LaunchQsaPrefillCache(kv_a, nullptr, true, true);
     QsaArgs last_a = QsaRow(kLayers, L, G1, 1, mpos + R - 1, *sequence_, 0);
     last_a.k = k_ + (size_t)(R - 1) * kQsaKvWidth;
     last_a.v = v_ + (size_t)(R - 1) * kQsaKvWidth;

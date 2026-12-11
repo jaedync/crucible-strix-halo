@@ -62,7 +62,7 @@ int main() {
     assert(threw);
   }
   // the server's default MTP window sizes the slot MTP caches (draft_warmup.h MtpSlotRows); 4096 unless set.
-  assert(parse({"--streams","4"}).mtp_window==4096);
+  assert(parse({"--streams","4"}).mtp_window==kDefaultMtpPrefix);
   assert(parse({"--streams","4","--mtp-window","0"}).mtp_window==0);
   assert(parse({"--streams","4","--mtp-window","262144"}).mtp_window==262144);
   for (const char* bad : {"-1","262145","x"}) {

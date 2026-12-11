@@ -22,7 +22,7 @@ int main() {
   assert(cached.cache_mib == 1024 && cached.prefill_rows == 24 && cached.policy.mtp_prefix == 8);
   assert(Settings({"--conversation-cache-mib", "28672"}).cache_mib == 28672);
   assert(defaults.policy.spec == 7 && defaults.policy.draft_q == 0.3f);
-  assert(defaults.policy.draft_head == "64k" && defaults.policy.mtp_prefix == 4096);
+  assert(defaults.policy.draft_head == "64k" && defaults.policy.mtp_prefix == kDefaultMtpPrefix);
   assert(defaults.policy.draft_adapt == -1 && !defaults.exact_retry);
   assert(Settings({"--conversation-cache-exact-retry", "1"}).exact_retry);
   assert(!Settings({"--conversation-cache-exact-retry", "0"}).exact_retry);
@@ -47,7 +47,8 @@ int main() {
   assert(df_opt_in.draft_q_set && df_opt_in.policy.draft_q == 0.2);
   assert(!defaults.draft_q_set && defaults.policy.draft_q == 0.3f);
   const auto request = ParseServeRequest(R"({"ids":[1],"max_tokens":1})", 32);
-  assert(request.spec == 7 && request.draft_q == 0.3f && request.draft_head == "64k" && request.mtp_prefix == 4096);
+  assert(request.spec == 7 && request.draft_q == 0.3f && request.draft_head == "64k" &&
+         request.mtp_prefix == kDefaultMtpPrefix);
 #ifdef QWEN4_MODEL_TARGET
   assert(request.draft_value == 1);
 #else

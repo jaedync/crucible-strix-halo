@@ -7,8 +7,13 @@
 #include <vector>
 
 namespace crucible {
-// Fewer pairs keep the 8-row path. The default window (256 rows) never reaches it, so default drafts do not change.
+// Fewer pairs keep the 8-row path. Flash-Next keeps 1024 so its bounded window never changes; Qwen4 uses 128 so
+// trailing partial chunks after a merged launch warm in one KV-only bulk pass instead of dozens of 8-row Mtp() calls.
+#ifdef QWEN4_MODEL_TARGET
+inline constexpr int kMtpBulkMinPairs = 128;
+#else
 inline constexpr int kMtpBulkMinPairs = 1024;
+#endif
 inline bool MtpBulkFits(int pairs, int launch_rows) {
   return pairs >= kMtpBulkMinPairs && pairs <= launch_rows;
 }

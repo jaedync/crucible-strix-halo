@@ -715,7 +715,11 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
                  "[--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed S] "
                  "[--presence-penalty P] [--frequency-penalty F] [--repetition-penalty R] "
                  "[--draft-head-auto 0|1] [--draft-head full|64k] [--mtp-prefix N]\n"
+#ifdef QWEN4_MODEL_TARGET
+                 "       (default: --spec 7 --draft-q 0.3 --draft-head 64k --mtp-prefix 0;\n"
+#else
                  "       (default: --spec 7 --draft-q 0.3 --draft-head 64k --mtp-prefix 4096;\n"
+#endif
                  "       --spec 0 is serial, --draft-head full uses the full head, --mtp-prefix 0 is full warmup)\n"
                  "       [--prefill R|0] (default: automatic GEMM; --chunk C selects small rows)\n"
                  "       [--dump-state DIR] [--dump-logits FILE]\n"
