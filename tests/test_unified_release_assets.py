@@ -530,7 +530,27 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
                 env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("10.2.0-full", r2.stdout)
             self.assertFalse(target.exists())
+
+            r_bad_rocm = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--rocm-dir", str(Path(td) / "no-such-rocm"), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
+            )
+            self.assertEqual(r_bad_rocm.returncode, 2, r_bad_rocm.stdout + r_bad_rocm.stderr)
+
+            rocm_dir = Path(td) / "fake-rocm"
+            rocm_dir.mkdir()
+            r_rocm = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--rocm-dir", str(rocm_dir), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
+            )
+            self.assertEqual(r_rocm.returncode, 0, r_rocm.stdout + r_rocm.stderr)
+            self.assertIn("rocm-dir:", r_rocm.stdout)
 
 
 if __name__ == "__main__":

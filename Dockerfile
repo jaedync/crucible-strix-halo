@@ -9,7 +9,7 @@ ARG CRUCIBLE_VERSION
 ARG CRUCIBLE_REPO=https://github.com/jaedync/crucible-strix-halo.git
 ARG BUILD_JOBS=1
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates rocm-llvm-dev \
+ && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates amdrocm-llvm-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
 WORKDIR /opt/crucible

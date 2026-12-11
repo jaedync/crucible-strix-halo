@@ -531,11 +531,11 @@ mod tests {
     #[test]
     fn embedded_runtime_pin_parses_and_matches_python_pin_id() {
         let pin = parse_pin(EMBEDDED_RUNTIME_PIN_JSON).expect("parse embedded runtime-pin.json");
-        assert_eq!(pin.rocm, "10.1");
+        assert_eq!(pin.rocm, "10.2");
         assert!(pin.url.starts_with("https://"));
         assert!(!pin.members.is_empty());
         assert!(pin.members.iter().any(|m| m.to == "lib/libamdhip64.so.7"));
-        assert_eq!(pin_id(&pin), "4e20ff6d89e61fcb7aed9f2dbe1c5c24736f2bdbaaad7016aa802805b4c617e8");
+        assert_eq!(pin_id(&pin), "f49ee07b8eea85d75ede6b9a83b47e95d668b9c21be358e027744ac3f6a6c75a");
     }
 
     #[test]

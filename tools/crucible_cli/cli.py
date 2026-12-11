@@ -352,10 +352,10 @@ def runtime_answer(args, host, s, repo):
     ask = host.prompt if host.is_tty else host.tty_prompt
     hint = (
         f"System ROCm {rt.version} is not tested (tested: 10.2, 10.1 and 7.2.4). Run: ./crucible setup --private-runtime yes "
-        "(downloads an isolated ROCm 10.1 runtime into .crucible/rocm-runtime without changing system packages)."
+        "(downloads an isolated ROCm 10.2 runtime into .crucible/rocm-runtime without changing system packages)."
         if rt.state == "other"
         else "System HIP libraries have an unknown ROCm version (tested: 10.2, 10.1 and 7.2.4). Run: ./crucible setup --private-runtime yes "
-             "(downloads an isolated ROCm 10.1 runtime into .crucible/rocm-runtime without changing system packages)."
+             "(downloads an isolated ROCm 10.2 runtime into .crucible/rocm-runtime without changing system packages)."
         if rt.state == "unknown"
         else RUNTIME_HINT
     )

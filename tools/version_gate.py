@@ -84,8 +84,68 @@ def _unpacked_gzip_sha256(path: Path) -> tuple[str | None, str | None]:
     return h.hexdigest(), None
 
 
+SHA_KEYS = (
+    "binary_sha256",
+    "qwen4_binary_sha256",
+    "server_binary_sha256",
+    "flashnext_plugin_sha256",
+    "qwen4_plugin_sha256",
+    "glm5next_plugin_sha256",
+)
+
+
+def _manifest_assets_for(tag: str, series: str) -> dict[str, str]:
+    stem = f"crucible-engine-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64"
+    return {
+        "binary_sha256": f"{stem}.gz",
+        "qwen4_binary_sha256": f"crucible-qwen4-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.gz",
+        "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
+        "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
+        "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
+        "glm5next_plugin_sha256": f"libcrucible_glm5next-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
+    }
+
+
+def _parse_needs(path: Path) -> tuple[bytes | None, dict[str, str], str | None]:
+    if path.is_symlink():
+        return None, {}, f"manifest: must not be a symlink: {path}"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, {}, f"manifest: cannot read {path}"
+    fields: dict[str, str] = {}
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] not in fields:
+            fields[parts[0]] = parts[1]
+    return raw, fields, None
+
+
+def _check_needs_fields(needs_name: str, fields: dict[str, str], tag: str, series: str,
+                        tag_commit: str | None) -> list[str]:
+    problems: list[str] = []
+    man_tag = fields.get("tag", "")
+    if man_tag != tag:
+        problems.append(f"{needs_name} tag says {man_tag!r}, expected {tag!r}")
+    man_rocm = fields.get("rocm", "")
+    if man_rocm and man_rocm != series:
+        problems.append(f"{needs_name} rocm says {man_rocm!r}, expected {series!r}")
+    man_commit = fields.get("commit", "")
+    if not SHA40_RE.fullmatch(man_commit):
+        problems.append(f"{needs_name} commit is not a 40-hex SHA: {man_commit!r}")
+    elif tag_commit is not None and man_commit != tag_commit:
+        problems.append(
+            f"{needs_name} commit {man_commit} differs from public tag {tag} commit {tag_commit} "
+            "(install.sh refuses a mismatch)"
+        )
+    for sha_key in SHA_KEYS:
+        if sha_key in fields and not re.fullmatch(r"[0-9a-f]{64}", fields[sha_key]):
+            problems.append(f"{needs_name} {sha_key} is not a 64-hex SHA-256: {fields[sha_key]!r}")
+    return problems
+
+
 def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
-    """Verify the release .needs manifest commit matches refs/tags/<tag>^{commit} in the public repo."""
+    """Verify the release .needs manifest (and any compat-series .needs manifests) against refs/tags/<tag>^{commit}."""
     plain_version(tag)
     stem = f"crucible-engine-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64"
     expected_needs_name = f"{stem}.needs"
@@ -94,23 +154,12 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
         return [f"manifest: must not be a symlink: {needs}"]
     if needs.name != expected_needs_name:
         return [f"manifest: file name {needs.name!r} does not match expected {expected_needs_name!r}"]
-    try:
-        raw = needs.read_bytes()
-    except OSError:
-        return [f"manifest: cannot read {needs}"]
-    fields: dict[str, str] = {}
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0] not in fields:
-            fields[parts[0]] = parts[1]
+    raw, fields, read_err = _parse_needs(needs)
+    if read_err is not None or raw is None:
+        return [read_err or f"manifest: cannot read {needs}"]
     problems: list[str] = []
-    man_tag = fields.get("tag", "")
-    if man_tag != tag:
-        problems.append(f"{needs.name} tag says {man_tag!r}, expected {tag!r}")
-    man_commit = fields.get("commit", "")
-    if not SHA40_RE.fullmatch(man_commit):
-        problems.append(f"{needs.name} commit is not a 40-hex SHA: {man_commit!r}")
-    else:
+    tag_commit: str | None = None
+    if SHA40_RE.fullmatch(fields.get("commit", "")):
         proc = subprocess.run(
             ["git", "-C", str(tree), "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
             capture_output=True, text=True, check=False,
@@ -119,24 +168,12 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
             problems.append(f"public tree {tree} has no tag {tag} (tag the public release commit before uploading)")
         else:
             tag_commit = proc.stdout.strip()
-            if man_commit != tag_commit:
-                problems.append(
-                    f"{needs.name} commit {man_commit} differs from public tag {tag} commit {tag_commit} "
-                    "(install.sh refuses a mismatch)"
-                )
-    for sha_key in ("binary_sha256", "qwen4_binary_sha256", "server_binary_sha256",
-                    "flashnext_plugin_sha256", "qwen4_plugin_sha256", "glm5next_plugin_sha256"):
-        if sha_key in fields and not re.fullmatch(r"[0-9a-f]{64}", fields[sha_key]):
-            problems.append(f"{needs.name} {sha_key} is not a 64-hex SHA-256: {fields[sha_key]!r}")
-    manifest_assets = {
-        "binary_sha256": f"{stem}.gz",
-        "qwen4_binary_sha256": f"crucible-qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.gz",
-        "server_binary_sha256": f"crucible-{tag}-linux-x86_64.gz",
-        "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
-        "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
-        "glm5next_plugin_sha256": f"libcrucible_glm5next-{tag}-{ENGINE_ARCH}-rocm{ENGINE_ROCM}-linux-x86_64.so.gz",
+    problems += _check_needs_fields(needs.name, fields, tag, ENGINE_ROCM, tag_commit)
+
+    # All manifests validated for this release directory: series -> (needs_name, fields, manifest_assets)
+    manifests: dict[str, tuple[str, dict[str, str], dict[str, str]]] = {
+        ENGINE_ROCM: (needs.name, fields, _manifest_assets_for(tag, ENGINE_ROCM)),
     }
-    asset_to_key = {asset: key for key, asset in manifest_assets.items()}
     sums = needs.parent / "SHA256SUMS"
     if sums.is_symlink():
         problems.append(f"SHA256SUMS must not be a symlink: {sums}")
@@ -145,6 +182,7 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
     else:
         want_sha = hashlib.sha256(raw).hexdigest()
         seen_names: dict[str, str] = {}
+        verified_paths: dict[str, Path] = {}
         parent_real = needs.parent.resolve()
         for lineno, raw_line in enumerate(sums.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if not raw_line.strip():
@@ -173,27 +211,66 @@ def check_manifest(tag: str, tree: Path, assets: Path) -> list[str]:
             if actual != digest:
                 problems.append(f"SHA256SUMS does not match {raw_name} ({digest!r} != {actual})")
                 continue
-            if raw_name != needs.name:
-                man_key = asset_to_key.get(raw_name)
-                if man_key is None:
-                    problems.append(f"SHA256SUMS lists unmanifested asset {raw_name}")
-                elif man_key not in fields:
-                    problems.append(f"SHA256SUMS lists {raw_name} but {needs.name} omits {man_key}")
-                elif re.fullmatch(r"[0-9a-f]{64}", fields[man_key]):
-                    unpacked_sha, unpack_err = _unpacked_gzip_sha256(asset_path)
-                    if unpack_err is not None:
-                        problems.append(unpack_err)
-                    elif unpacked_sha != fields[man_key]:
-                        problems.append(
-                            f"{raw_name}: unpacked SHA-256 mismatch against {man_key} "
-                            f"({fields[man_key]!r} != {unpacked_sha!r})"
-                        )
+            verified_paths[raw_name] = asset_path
+
+        # Discover and validate any compat-series .needs manifests (e.g. rocm7.2 alongside primary rocm10.2).
+        compat_re = re.compile(
+            rf"^crucible-engine-{re.escape(tag)}-{ENGINE_ARCH}-rocm(\d+\.\d+(?:\.\d+)?)-linux-x86_64\.needs$"
+        )
+        primary_shas = {k: fields[k] for k in SHA_KEYS if k in fields}
+        for raw_name, asset_path in sorted(verified_paths.items()):
+            if raw_name == needs.name:
+                continue
+            cm = compat_re.fullmatch(raw_name)
+            if not cm:
+                continue
+            c_series = cm.group(1)
+            _, c_fields, c_err = _parse_needs(asset_path)
+            if c_err is not None:
+                problems.append(c_err)
+                continue
+            if not c_fields.get("rocm"):
+                problems.append(f"{raw_name} omits rocm series")
+            problems += _check_needs_fields(raw_name, c_fields, tag, c_series, tag_commit)
+            c_shas = {k: c_fields[k] for k in SHA_KEYS if k in c_fields}
+            if c_shas != primary_shas:
+                problems.append(f"{raw_name} binary SHA-256 declarations differ from primary {needs.name}")
+            manifests[c_series] = (raw_name, c_fields, _manifest_assets_for(tag, c_series))
+
+        # Map every manifested .gz asset to the manifest(s) that declare it.
+        manifest_names = {m_name for m_name, _, _ in manifests.values()}
+        asset_to_owner: dict[str, tuple[str, dict[str, str], str]] = {}
+        for _, (m_name, m_fields, m_assets) in manifests.items():
+            for man_key, asset_name in m_assets.items():
+                asset_to_owner.setdefault(asset_name, (m_name, m_fields, man_key))
+
+        for raw_name, asset_path in verified_paths.items():
+            if raw_name in manifest_names:
+                continue
+            owner = asset_to_owner.get(raw_name)
+            if owner is None:
+                problems.append(f"SHA256SUMS lists unmanifested asset {raw_name}")
+                continue
+            m_name, m_fields, man_key = owner
+            if man_key not in m_fields:
+                problems.append(f"SHA256SUMS lists {raw_name} but {m_name} omits {man_key}")
+            elif re.fullmatch(r"[0-9a-f]{64}", m_fields[man_key]):
+                unpacked_sha, unpack_err = _unpacked_gzip_sha256(asset_path)
+                if unpack_err is not None:
+                    problems.append(unpack_err)
+                elif unpacked_sha != m_fields[man_key]:
+                    problems.append(
+                        f"{raw_name}: unpacked SHA-256 mismatch against {man_key} "
+                        f"({m_fields[man_key]!r} != {unpacked_sha!r})"
+                    )
+
         recorded = seen_names.get(needs.name)
         if recorded != want_sha:
             problems.append(f"SHA256SUMS does not match {needs.name} ({recorded!r} != {want_sha})")
-        for man_key, expected_asset in manifest_assets.items():
-            if man_key in fields and expected_asset not in seen_names:
-                problems.append(f"{needs.name} declares {man_key} but SHA256SUMS omits {expected_asset}")
+        for _, (m_name, m_fields, m_assets) in manifests.items():
+            for man_key, expected_asset in m_assets.items():
+                if man_key in m_fields and expected_asset not in seen_names:
+                    problems.append(f"{m_name} declares {man_key} but SHA256SUMS omits {expected_asset}")
     return problems
 
 

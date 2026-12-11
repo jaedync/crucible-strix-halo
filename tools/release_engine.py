@@ -56,6 +56,7 @@ BASE = frozenset({"libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "
 ROCM_NAME = re.compile(r"^lib(amdhip|amd_comgr|hsa-runtime|hsakmt|hip|roc|rccl|miopen|migraphx)")
 SYSTEM_DIRS = ("/usr/lib", "/usr/lib64", "/lib64", "/lib", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu")
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+SERIES_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
 # The compile settings of the release engine: the defaults of the Makefile. `make HIPFLAGS=... build/engine/crucible` writes
 # the settings that it used to the build-info, and `release` refuses an engine that was built with other ones. LDLIBS is the
 # value of the engine target: the Makefile adds ADDON_LDLIBS and CONSTRAINT_LDLIBS (the static addon and structured-output
@@ -340,6 +341,15 @@ def cmd_release(args):
     rocm_info = Path(args.rocm_path) / ".info/version"
     if rocm_info.is_file() and not rocm_info.read_text().strip().startswith(ROCM_SERIES):
         raise Refusal(f"ROCm in {args.rocm_path} is {rocm_info.read_text().strip()}. The release engine is built for ROCm {ROCM_SERIES}.")
+    compat_raw = getattr(args, "compat_series", None) or []
+    compat_series = []
+    for raw_s in compat_raw:
+        if not SERIES_RE.fullmatch(raw_s):
+            raise Refusal(f"--compat-series must look like 7.2 or 10.1, not {raw_s!r}.")
+        if raw_s == ROCM_SERIES:
+            raise Refusal(f"--compat-series {raw_s!r} equals the primary ROCm series {ROCM_SERIES!r}.")
+        if raw_s not in compat_series:
+            compat_series.append(raw_s)
     out = Path(args.out)
     if out.exists():
         raise Refusal(f"{out} exists. Give a new folder.")
@@ -350,14 +360,15 @@ def cmd_release(args):
     fn_plugin = getattr(args, "flashnext_plugin", None)
     q4_plugin = getattr(args, "qwen4_plugin", None)
     g5_plugin = getattr(args, "glm5next_plugin", None)
-    extra_bins = [
-        (qwen4_bin, f"crucible-qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.gz", "qwen4_binary_sha256"),
-        (server_bin, f"crucible-{args.tag}-linux-x86_64.gz", "server_binary_sha256"),
-        (fn_plugin, f"libcrucible_flashnext-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "flashnext_plugin_sha256"),
-        (q4_plugin, f"libcrucible_qwen4-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "qwen4_plugin_sha256"),
-        (g5_plugin, f"libcrucible_glm5next-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64.so.gz", "glm5next_plugin_sha256"),
+    # (path, name template with {series}, manifest sha key, series_scoped)
+    extra_specs = [
+        (qwen4_bin, f"crucible-qwen4-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.gz", "qwen4_binary_sha256", True),
+        (server_bin, f"crucible-{args.tag}-linux-x86_64.gz", "server_binary_sha256", False),
+        (fn_plugin, f"libcrucible_flashnext-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "flashnext_plugin_sha256", True),
+        (q4_plugin, f"libcrucible_qwen4-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "qwen4_plugin_sha256", True),
+        (g5_plugin, f"libcrucible_glm5next-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "glm5next_plugin_sha256", True),
     ]
-    for extra_path, _, _ in extra_bins:
+    for extra_path, _, _, _ in extra_specs:
         if extra_path is None:
             continue
         extra_data = needs(extra_path, args.rocm_path, args.libdir, args.allow_incomplete)
@@ -373,23 +384,49 @@ def cmd_release(args):
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=".release-", dir=out.parent))
     try:
+        engine_sha = _sha256(args.binary)
         gz = work / f"{stem}.gz"
         with open(args.binary, "rb") as src, open(gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
             shutil.copyfileobj(src, dst, 1 << 20)
-        lines = ["format %d" % FORMAT, f"tag {args.tag}", f"commit {args.commit}", f"arch {ARCH}", f"rocm {ROCM_SERIES}",
-                 f"binary_sha256 {_sha256(args.binary)}", f"glibc_min {data['glibc_min']}", f"glibcxx_min {data['glibcxx_min']}"]
+        extra_shas = {}
+        extra_primary_gz = {}
         asset_names = [gz.name, f"{stem}.needs"]
-        for extra_path, gz_name, man_key in extra_bins:
+        for extra_path, name_tpl, man_key, _ in extra_specs:
             if extra_path is None:
                 continue
+            gz_name = name_tpl.format(series=ROCM_SERIES)
             extra_gz = work / gz_name
             with open(extra_path, "rb") as src, open(extra_gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
-            lines.append(f"{man_key} {_sha256(extra_path)}")
+            extra_shas[man_key] = _sha256(extra_path)
+            extra_primary_gz[man_key] = extra_gz
             asset_names.append(extra_gz.name)
-        lines += [f"need {n}" for n in sorted(data["external"])]
-        lines += [f"rocm_external {n}" for n in sorted(data["rocm_external"])]
-        (work / f"{stem}.needs").write_text("\n".join(lines) + "\n")
+
+        def write_needs(series_name):
+            s_stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{series_name}-linux-x86_64"
+            lines = ["format %d" % FORMAT, f"tag {args.tag}", f"commit {args.commit}", f"arch {ARCH}", f"rocm {series_name}",
+                     f"binary_sha256 {engine_sha}", f"glibc_min {data['glibc_min']}", f"glibcxx_min {data['glibcxx_min']}"]
+            for extra_path, _, man_key, _ in extra_specs:
+                if extra_path is not None:
+                    lines.append(f"{man_key} {extra_shas[man_key]}")
+            lines += [f"need {n}" for n in sorted(data["external"])]
+            lines += [f"rocm_external {n}" for n in sorted(data["rocm_external"])]
+            (work / f"{s_stem}.needs").write_text("\n".join(lines) + "\n")
+            return f"{s_stem}.needs"
+
+        write_needs(ROCM_SERIES)
+        for compat in compat_series:
+            c_stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{compat}-linux-x86_64"
+            c_gz = work / f"{c_stem}.gz"
+            shutil.copyfile(gz, c_gz)
+            asset_names.append(c_gz.name)
+            for extra_path, name_tpl, man_key, series_scoped in extra_specs:
+                if extra_path is None or not series_scoped:
+                    continue
+                c_extra = work / name_tpl.format(series=compat)
+                shutil.copyfile(extra_primary_gz[man_key], c_extra)
+                asset_names.append(c_extra.name)
+            asset_names.append(write_needs(compat))
         sums = [f"{_sha256(work / n)}  {n}" for n in sorted(asset_names)]
         (work / "SHA256SUMS").write_text("\n".join(sums) + "\n")
         for p in work.iterdir():
@@ -434,6 +471,8 @@ def parser():
     r.add_argument("--flashnext-plugin", type=Path, help="optional libcrucible_flashnext.so plugin")
     r.add_argument("--qwen4-plugin", type=Path, help="optional libcrucible_qwen4.so plugin")
     r.add_argument("--glm5next-plugin", type=Path, help="optional libcrucible_glm5next.so plugin")
+    r.add_argument("--compat-series", action="append", default=[],
+                   help="optional extra ROCm series alias (e.g. 7.2) emitted alongside primary rocm10.2 for older updaters")
     st = sub.add_parser("stamp", help="write the build-info of an engine build (the Makefile calls this)")
     st.add_argument("phase", choices=("begin", "end"))
     st.add_argument("--binary", required=True, type=Path)
