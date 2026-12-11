@@ -1,5 +1,6 @@
 // Host unit tests for Qwen4 Prefill Sprint 1 (compiled both with and without -DQWEN4_MODEL_TARGET).
 #include "../engine/exl3/prefill_items.h"
+#include "../engine/gfx1151/fp16_clamp.h"
 #include "../engine/layers/prefill_moe_kset.h"
 #include "../engine/model/flashnext/prefill_launch.h"
 #include "../engine/runtime/draft_warmup.h"
@@ -7,8 +8,10 @@
 #include "../engine/runtime/stage_plan.h"
 #include "batch_mock_engine.h"
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -348,6 +351,27 @@ void TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants() {
   }
 }
 
+void TestClampFp16Range() {
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float snan = std::numeric_limits<float>::signaling_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  assert(std::isnan(ClampFp16Range(qnan)));
+  assert(std::isnan(ClampFp16Range(-qnan)));
+  assert(std::isnan(ClampFp16Range(snan)));
+  assert(ClampFp16Range(inf) == 65504.f);
+  assert(ClampFp16Range(-inf) == -65504.f);
+  assert(ClampFp16Range(100000.f) == 65504.f);
+  assert(ClampFp16Range(-100000.f) == -65504.f);
+  assert(ClampFp16Range(65504.f) == 65504.f);
+  assert(ClampFp16Range(-65504.f) == -65504.f);
+  const float pz = ClampFp16Range(0.f);
+  const float nz = ClampFp16Range(-0.f);
+  assert(pz == 0.f && !std::signbit(pz));
+  assert(nz == 0.f && std::signbit(nz));
+  assert(ClampFp16Range(0.5f) == 0.5f);
+  assert(ClampFp16Range(-136.94f) == -136.94f);
+}
+
 }  // namespace
 
 int main() {
@@ -357,6 +381,7 @@ int main() {
   TestWarmupStopAndChunkMergeBoundaries();
   TestRunPromptMerges5079AndPreservesMtpAndDflashInvariants();
   TestBatchSessionMerges5079AndRespectsCacheFrontiers();
+  TestClampFp16Range();
   std::printf("qwen4_prefill_fast_test: ok\n");
   return 0;
 }

@@ -10,6 +10,7 @@
 
 #include "../model/flashnext/geometry.h"
 #include "../runtime/fatal.h"
+#include "fp16_clamp.h"
 
 // A failed HIP call: crucible::HipFailed prints the error and exits 1 (the CLI), or throws FatalError inside a C ABI
 // call (runtime/fatal.h), so a host process outlives a device failure.
@@ -31,7 +32,6 @@ namespace crucible {
 
 __device__ __forceinline__ float Bf16(uint16_t u) { return __uint_as_float((uint32_t)u << 16); }
 // Clamped IEEE-754 RNE float32 <-> float16 helpers for 2-byte bulk prefill residual stream (pf_H_).
-__device__ __forceinline__ float ClampFp16Range(float x) { return fminf(fmaxf(x, -65504.f), 65504.f); }
 __device__ __forceinline__ uint16_t Fp16FromFloat(float x) {
   return __half_as_ushort(__float2half_rn(ClampFp16Range(x)));
 }

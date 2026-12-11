@@ -27,6 +27,7 @@ __global__ void __launch_bounds__(256) PrefillHcMixHiKernel(const __half* up,con
     const __half* thi,const float* ss,const float* H,float* mixed,int R,
     __half* xh=nullptr,int ldh=kWide) {
   const int lane=threadIdx.x&31,wave=threadIdx.x>>5;
+  static_assert(!H_FP16 || RT == 1, "FP16 PrefillHcMixHiKernel uses 1 row tile x 2 col tiles");
   if constexpr (H_FP16) {
     // 1 row tile (16 rows) x 2 column tiles (32 cols = 64 B full sector) per wave; 8 waves = 128 rows x 32 cols.
     // Keeps the 128-row H band (2.1 MiB) inside L2 while both 32 B halves of each 64 B sector hit in the same wave.
@@ -192,8 +193,8 @@ void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const float* 
   if (h_fp16) {
     if (hi) {
       const dim3 grid(kHidden/32,(R+127)/128);
-      if (upf) PrefillHcMixHiKernel<true,kHcMixHiRowTiles,true><<<grid,256>>>(upf,w1,thi,ss,H,mixed,R,xh,ldh);
-      else PrefillHcMixHiKernel<false,kHcMixHiRowTiles,true><<<grid,256>>>(up,w1,thi,ss,H,mixed,R,xh,ldh);
+      if (upf) PrefillHcMixHiKernel<true,1,true><<<grid,256>>>(upf,w1,thi,ss,H,mixed,R,xh,ldh);
+      else PrefillHcMixHiKernel<false,1,true><<<grid,256>>>(up,w1,thi,ss,H,mixed,R,xh,ldh);
       return;
     }
     if (upf) PrefillHcMixWideKernel<true,true,true><<<dim3(kHidden/16,(R+127)/128),256>>>(upf,w1,thi,tlo,ss,H,mixed,R,xh,ldh);

@@ -3401,7 +3401,7 @@ class Engine {
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
   bool UseFp16PrefillH(int R) const {
 #ifdef QWEN4_MODEL_TARGET
-    return pf_h_fp16_ && R > kMaxRows && pf_H_ != nullptr;
+    return pf_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
 #else
     (void)R;
     return false;

@@ -354,6 +354,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
   const LinJob& L = lin[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
+#endif
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   if constexpr (K6) PrefillWideBody<6,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
@@ -436,6 +441,11 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   const Exl3GemmItem it = items[blockIdx.x];
   const Exl3GemmJob j = jobs[it.job];
   const LinJob& L = lin[it.job];
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+    if (L.epi == kEpiResidualFp16) __builtin_trap();
+  }
+#endif
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);

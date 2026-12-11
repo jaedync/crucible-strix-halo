@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(256) PrefillPleConvKernel(PleArgs a, const __h
   const float gv = gates[r * kStreams + s] * a.kv[(size_t)r * kPleKvWidth + kWide + d];
   if constexpr (H_FP16) {
     uint16_t* dst = reinterpret_cast<uint16_t*>(a.H) + (size_t)r * a.ldh + s * kHidden + d;
-    *dst = Fp16FromFloat(Fp16ToFloat(*dst) + gv + Silu(cv));
+    *dst = Fp16FromFloat(Fp16ToFloat(*dst) + (gv + Silu(cv)));
   } else {
     a.H[(size_t)r * a.ldh + s * kHidden + d] += gv + Silu(cv);
   }
