@@ -2517,11 +2517,15 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
                            stream, src_r, lin.suh, sc.xh_packed, chunk, lin.in_dim);
       }
 
+      const size_t mat_elems = CheckedMulBytes(static_cast<size_t>(lin.in_dim), static_cast<size_t>(lin.out_dim));
+      const bool half_amortized =
+          !crucible::NumericsExact() || (mat_elems <= 68000000u && chunk >= 512) || (chunk >= 3072);
       const int o_strip = ComputeGlm5NextHalfCopyStripCols(lin.in_dim, lin.out_dim, sc.half_copy_elems);
       const int max_strip_items = (o_strip >= 128) ? ((o_strip / 128) * ((chunk + 127) / 128)) : 0;
       const bool use_half_path =
-          (chunk >= 512 && lin.bias == nullptr && sc.half_copy != nullptr && sc.half_desc != nullptr &&
-           o_strip >= 128 && max_strip_items > 0 && max_strip_items <= sc.half_desc_max_items);
+          (half_amortized && chunk >= 512 && lin.bias == nullptr && sc.half_copy != nullptr &&
+           sc.half_desc != nullptr && o_strip >= 128 && max_strip_items > 0 &&
+           max_strip_items <= sc.half_desc_max_items);
       void* dst_chunk_v = dst_is_f16
                               ? static_cast<void*>(reinterpret_cast<__half*>(d_dst_v) +
                                                    static_cast<size_t>(r0) * static_cast<size_t>(out_stride))
