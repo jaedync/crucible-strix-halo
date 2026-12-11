@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import swarm_soak as soak
@@ -1191,7 +1192,12 @@ class SwarmSoakFakeServerTest(unittest.TestCase):
         # Safe host-RAM-aware default: 24576 on 128 GiB hosts, 4096 on <=96 GiB hosts or unknown MemTotal.
         self.assertEqual(soak.default_conversation_cache_mib(128 * 1024), 24576)
         self.assertEqual(soak.default_conversation_cache_mib(96 * 1024), 4096)
-        self.assertEqual(soak.default_conversation_cache_mib(None), 4096)
+        # Mock memtotal_mib when total_mib is omitted so tests never depend on the host's /proc/meminfo.
+        for mocked_mem, expected in ((None, 4096), (96 * 1024, 4096), (128 * 1024, 24576)):
+            with mock.patch.object(soak, "memtotal_mib", return_value=mocked_mem):
+                self.assertEqual(soak.default_conversation_cache_mib(None), expected)
+                auto_args = soak._apply_conversation_cache_mib(soak.SWARM_SERVER_ARGS, None)
+                self.assertEqual(auto_args[auto_args.index("--conversation-cache-mib") + 1], str(expected))
 
         cfg = soak.parse_args([
             "out.json", "--tree", "/tmp/tree", "--engine", "/tmp/eng", "--checkpoint", "/tmp/ckpt",
