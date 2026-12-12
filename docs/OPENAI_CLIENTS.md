@@ -152,8 +152,11 @@ Images need `--vision`. Without it, an image part returns HTTP 400.
 
 ## Accepted and refused request fields
 
-The sampling fields are `temperature`, `top_k`, `top_p`, `min_p`, and `seed`.
-The thinking fields are `enable_thinking`, `chat_template_kwargs`, and `reasoning_effort`.
+The three generation APIs accept temperature, filters, penalties and seed. See [Server defaults](SERVER.md#server-defaults).
+A null sampling field has the same effect as an omitted field. Send `temperature: 0` for greedy decoding.
+The OpenAI Python SDK merges `extra_body` into the request. The server also accepts a nested `extra_body` for sampling and thinking fields.
+Use `reasoning_effort` on any route. Chat and Responses also accept `reasoning.effort`. The level `none` disables thinking.
+The server reads budget fields in `chat_template_kwargs` separately. For the template settings, this rule applies:
 `chat_template_kwargs` takes `enable_thinking`, `preserve_thinking`, and `reasoning_effort` only.
 `stream_options` accepts `include_usage` and `include_obfuscation: false`. A null `stream_options` uses the defaults.
 A null function `strict` flag has the same effect as an omitted flag.
@@ -171,7 +174,7 @@ The server refuses a field that it cannot apply instead of ignoring it, because 
 It ignores only the allow-listed fields, which cannot change the tokens.
 Other fields that another OpenAI-compatible server accepts can fail here.
 The server applies `presence_penalty` and `frequency_penalty` (from `-2` to `2`) and `repetition_penalty`
-(from `0.01` to `2`). Null is the default value. A value outside the range returns HTTP 400.
+(from `0.01` to `2`, alias `repeat_penalty`). Two different values for the aliases return HTTP 400. A value outside the range returns HTTP 400.
 `docs/SERVER.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
 mask applies after them, so a penalty never lets a token through that the grammar refuses.
 `response_format` takes `text`, `json_object` and `json_schema` (chat completions only). `/v1/responses` and
@@ -181,7 +184,7 @@ The server ignores `user` at any value (see "Lenient request fields"). With `--l
 
 ### Lenient request fields (`--lenient-fields`, on by default)
 
-Some clients send fields of other servers in every request (for example `user`, `cache_prompt` or `repeat_penalty`).
+Some clients send fields of other servers in every request (for example `user`, `cache_prompt` or `typical_p`).
 The server accepts these requests by default: the mode is on.
 Start the server with `--lenient-fields off`, or set `CRUCIBLE_LENIENT_FIELDS=0`, to use the strict mode.
 In the strict mode, every unknown field returns HTTP 400. The flag wins over the environment variable.
@@ -207,12 +210,12 @@ it ignores only the fields below, which cannot change the tokens.
   - `service_tier`: the latency and price tier of a hosted API.
   - `prompt_cache_key` and `cache_prompt`: prompt-cache hints. Crucible finds a cached prefix by itself.
 - Accepted only at the neutral value or `null`, because Crucible cannot apply another value:
-  `repeat_penalty` 1, `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
+  `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
   `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `ignore_eos` false, `echo`
   false, `store` false, `suffix` `""`, `modalities` `["text"]`. Another value returns HTTP 400 with the field name.
   The server never changes sampling silently.
 - Accepted as a number or `null`, because each one is a setting of a sampler above that is off:
-  `repeat_last_n` (`repeat_penalty`), `mirostat_tau` and `mirostat_eta` (`mirostat`), `dynatemp_exponent`
+  `mirostat_tau` and `mirostat_eta` (`mirostat`), `dynatemp_exponent`
   (`dynatemp_range`), `xtc_threshold` (`xtc_probability`), `dry_base`, `dry_allowed_length` and
   `dry_penalty_last_n` (`dry_multiplier`).
 - `repeat_last_n` must be `null` when the request sets `presence_penalty`, `frequency_penalty` or
@@ -230,7 +233,7 @@ The ignored fields do not change the prompt or the sampling: the request is the 
 The server log gets one `crucible_lenient` line for each request that had ignored fields. The line holds the field
 names, never their values.
 The startup log says when the mode is on.
-The thinking on/off field has one accepted name: `enable_thinking`.
+Use `enable_thinking` or `thinking.type` (`enabled` or `disabled`) for the Chat thinking switch.
 A different name, such as `think`, returns HTTP 400.
 
 A history message takes `role`, `content`, and `reasoning_content`.
@@ -266,7 +269,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
 - `instructions` and the `system` and `developer` messages before the first other item become one system message,
   joined with a blank line. A `system` or `developer` message after it returns HTTP 400.
 - `max_output_tokens`, `temperature` and `top_p`. A field that the request leaves out gets the server default.
-  `top_k`, `min_p` and `seed` are Crucible extensions.
+  `top_k`, `min_p`, `seed` and the three penalties are Crucible extensions.
 - `tools` (function tools only), `tool_choice` (`auto`, `none`, `required` or a function by name) and
   `parallel_tool_calls`. A function tool with `strict: true` gets the strict call grammar of Chat Completions.
   A function tool with `strict: false` gets no grammar.
@@ -366,8 +369,7 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
 - API key: any dummy value. With `--api-key-file`, send the key as `x-api-key` or as a bearer token.
 - `max_tokens` is required, as in the Anthropic API.
 - Sampling: `temperature`, `top_p` and `top_k`. A field that the request leaves out gets the server default, as on
-  Chat Completions (the server default temperature is 0, not the Anthropic default of 1). `seed` is a Crucible
-  extension for repeatable sampling.
+  Chat Completions. `seed`, `min_p` and the three penalties are Crucible extensions.
 - `stop_sequences`: at most four strings. A match gives `stop_reason` `stop_sequence` and the matched string.
 - `thinking`: `enabled` turns thinking on and `budget_tokens` is the thinking cap (`max_thinking_tokens`). `disabled`
   turns it off. `adaptive` turns it on with no cap. Without the field, the server default applies.

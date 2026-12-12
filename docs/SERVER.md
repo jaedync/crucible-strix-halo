@@ -242,17 +242,17 @@ The server protects itself against a bad client:
 
 ## Supported request options
 
-- `temperature`: a finite number from `0` through `2`, default `0`. The server flag `--temperature` changes the default.
+- `temperature`: a finite number from `0` through `2`. The server flag `--temperature` changes the default.
 - `top_k`: an integer from `0` through `248320`; `0` disables this filter. The flag `--top-k` changes the default.
-- `top_p`: a finite number from `0` through `1`, default `1`. The flag `--top-p` changes the default.
-- `min_p`: a finite number from `0` through `1`, default `0`. The flag `--min-p` changes the default.
+- `top_p`: a finite number from `0` through `1`. The flag `--top-p` changes the default.
+- `min_p`: a finite number from `0` through `1`. The flag `--min-p` changes the default.
   A field in the request always wins over the server default. See [Server defaults](#server-defaults).
 - `seed`: an unsigned 64-bit integer. An omitted or null seed uses fresh system entropy.
   Every response and stream chunk reports the selected value as `seed`.
-- `presence_penalty`, `frequency_penalty`: finite numbers from `-2` through `2`, default `0` (the OpenAI range).
+- `presence_penalty`, `frequency_penalty`: finite numbers from `-2` through `2` (the OpenAI range).
   For each token that the reply already holds `c` times (`c > 0`), the engine subtracts `frequency_penalty * c`
   and then `presence_penalty` from its logit. Prompt tokens do not count.
-- `repetition_penalty`: a finite number from `0.01` through `2`, default `1`. For each token in the prompt or in
+- `repetition_penalty` (alias `repeat_penalty`): a finite number from `0.01` through `2`. For each token in the prompt or in
   the reply, the engine divides a positive logit by the value and multiplies any other logit by it.
   The prompt is the whole rendered prompt, with the template's special tokens. There is no window.
   The engine applies `repetition_penalty` first, then the other two.
@@ -308,8 +308,8 @@ The server protects itself against a bad client:
 - Prompt lookup is a server setting, not a request option. The server flag `--lookup N` sets the depth
   (`0` to `7`, default `7`; minimum match 8 tokens). A speculative request then also proposes earlier prompt or
   output tokens that follow the same 8 or more tokens. Use `--lookup 0` to turn it off. The output does not change.
-- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for a Qwen4 checkpoint, else `off`, unless set).
-- `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, and `reasoning_effort` only.
+- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for Qwen4, GLM and Inkling; `off` for Flash-Next and HY4).
+- `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, `reasoning_effort`, and the thinking budget fields.
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.
   Without an explicit `enable_thinking`, a level turns thinking on and `none` turns it off.
@@ -363,7 +363,7 @@ The server keeps room for the answer, with Halogen's rule (Halogen 0.11 to 0.15)
   The rule applies to a chat request with thinking on and no explicit thinking budget (from the request or `--max-thinking-tokens`).
   It applies when `max_tokens - room` is below N. The server then serves the request with thinking off.
   The prompt is the `enable_thinking: false` render, and the answer gets all of `max_tokens`.
-  On a Qwen4 checkpoint, a skipped request also takes the non-thinking model-card sampling defaults for any field not
+  On Flash-Next and Qwen4, a skipped request also takes the non-thinking model-card sampling defaults for any field not
   set by the request or a serve flag.
   An explicit thinking budget never skips. `--thinking-answer-room 0` never skips. `--min-thinking-tokens 0` turns the rule off.
   The limit of 256 is the point where the forced close sentence (about 25 tokens) is a large part of the thinking.
@@ -478,33 +478,40 @@ With `--state-dir`, states also go to the disk and stay over a restart
 
 ### Server defaults
 
-Some clients cannot send sampling fields or `max_tokens`. Set the defaults on the server instead.
-A field in the request always wins over a server default.
+The server selects sampling settings for the effective thinking mode. The same rules apply to Chat Completions, Responses, Messages, and text completions.
 
-| Flag | Value | Default |
-| --- | --- | --- |
-| `--temperature` | a number from `0` through `2` | `0` (greedy) |
-| `--top-k` | an integer from `0` through `248320` | `0` (off) |
-| `--top-p` | a number from `0` through `1` | `1` (off) |
-| `--min-p` | a number from `0` through `1` | `0` (off) |
-| `--presence-penalty` | a number from `-2` through `2` | `0` (off) |
-| `--default-max-tokens` | an integer from `1` through `262144`, or `max` | `max` |
+| Family and mode | temperature | top_p | top_k | min_p | presence_penalty |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flash-Next or Qwen4, thinking | 1.0 | 0.95 | 20 | 0 | 0 |
+| Flash-Next or Qwen4, non-thinking | 0.7 | 0.80 | 20 | 0 | 1.5 |
+| GLM-5.3-Flash, either mode | 1.0 | 0.95 | 0 | 0 | 0 |
+| Inkling-2-Mini, either mode | 1.0 | 1 | 0 | 0 | 0 |
+| HY4-Flash, either mode | 0.9 | 1 | 0 | 0 | 0 |
 
-- The server checks each value at start. A bad value stops the start with exit code 2, before the engine loads.
-- Without these flags, a Flash-Next request stays greedy (temperature 0) and receives all remaining context room when
-  `max_tokens` is omitted (`--default-max-tokens max`).
-- A Qwen4 checkpoint has other defaults: the values of the Qwen4-35B-A3B model card. A request with no thinking field
-  runs with thinking on (effort `high`; `--default-thinking off` changes this). A field that the request does not send
-  gets the value of its thinking mode. A serve flag replaces the model card value, and a request field wins over both.
+The table gives the fallback values. The default frequency penalty is 0. The default repetition penalty is 1.
+See the [Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Qwen4-35B](https://huggingface.co/Qwen/Qwen4-35B-A3B) cards.
+Qwen4-27B uses the Qwen4 family values. The other sources are the generation files for
+[GLM](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/generation_config.json),
+[Inkling](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/generation_config.json), and
+[HY4](https://huggingface.co/tencent/Hy4-flash/blob/main/generation_config.json).
 
-  | Mode | temperature | top_p | top_k | min_p | presence_penalty |
-  | --- | --- | --- | --- | --- | --- |
-  | thinking | 1.0 | 0.95 | 20 | 0 | 0 |
-  | non-thinking | 0.7 | 0.80 | 20 | 0 | 1.5 |
+1. The server reads the sampling fields in the checkpoint's `generation_config.json`. HY4 uses `top_k: -1` to disable filtering.
+2. The family values fill missing fields and supply the Qwen mode switch. Files with `do_sample: false` or zero temperature use the family values.
+3. Server flags replace individual settings in both modes. The server checks the values before it loads the engine.
+4. A request replaces only the fields with non-null values. For example, `{"temperature":0.6}` retains the default filters and penalties.
 
-  For greedy output on Qwen4, send `temperature` 0, `top_k` 0, `top_p` 1 and `presence_penalty` 0, or start the server
-  with `--temperature 0 --top-k 0 --top-p 1 --presence-penalty 0`. A scoring request stays greedy with no penalty.
-  Sampling accepts fewer drafts than greedy decoding, so a Qwen4 request with these defaults decodes more slowly.
+Use `--temperature 0` or send `{"temperature":0}` for greedy output. The engine skips probability filters at zero temperature.
+The server also skips checkpoint and family penalties in this case. It keeps explicit penalty flags and request fields.
+
+| Flag | Value |
+| --- | --- |
+| `--temperature` | 0 through 2 |
+| `--top-k` | integer from 0 through 248320 |
+| `--top-p`, `--min-p` | 0 through 1 |
+| `--presence-penalty`, `--frequency-penalty` | -2 through 2 |
+| `--repetition-penalty` | 0.01 through 2 |
+| `--default-max-tokens` | integer from 1 through 262144, or `max` (default) |
+
 - `--default-max-tokens max` gives a request that has no `max_tokens` and no `max_completion_tokens` all the
   context room after its prompt. The room is `context - prompt tokens + 1`, the same room that `--clamp-max-tokens`
   uses. The rule applies to that request only.
@@ -523,19 +530,7 @@ A field in the request always wins over a server default.
 - With `--default-max-tokens max`, a request that sends `"max_tokens": null` gets HTTP 400. Leave the field out.
 - With `--short-streams`, a request that gets `max` needs a full-context slot, so it can wait longer. The output
   does not change.
-- The start line `Request defaults: ...` names each value that is not the built-in default.
-
-Qwen recommends sampling for thinking mode: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`
-(model card of Qwen3.8-Flash-Next, section "Best Practices"). For non-thinking mode, Qwen recommends
-`temperature=0.7`, `top_p=0.8`, `top_k=20`, `min_p=0.0`.
-The card also warns of endless repetition and suggests `presence_penalty` (from `0` to `2`), which this server applies.
-Qwen recommends sampling, not greedy decoding (the Crucible default for Flash-Next), for thinking mode.
-A Qwen4 checkpoint uses its own card values by default (see above). Example for Flash-Next thinking mode, with all the context room for the output:
-
-```bash
-crucible serve "$CKPT" --ctx 32768 \
-  --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --default-max-tokens max
-```
+- The startup log shows the active sampling settings. `GET /health` and each `GET /v1/models` entry include `sampling_defaults`.
 
 On Flash-Next, greedy output is the same for every run of a request, and a sampled request that sends a `seed` gives
 the same tokens each time. Sampled output changes with the `seed` field. On Qwen4 (`v0.42.9` release binary), greedy

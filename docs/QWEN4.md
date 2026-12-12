@@ -172,14 +172,10 @@ to turn it off) and apply the Qwen4-35B-A3B model-card sampling defaults for any
 | Thinking (default) | `1.0` | `0.95` | `20` | `0.0` | `0.0` |
 | Non-thinking (`enable_thinking: false`) | `0.7` | `0.80` | `20` | `0.0` | `1.5` |
 
-Request fields override serve flags, and serve flags (`--temperature`, `--top-k`, `--top-p`, `--min-p`,
-`--presence-penalty`) override the model-card defaults. Scoring requests stay greedy with no penalty. A request with
-`max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the non-thinking sampling
-defaults to unset fields; a request that omits `max_tokens` receives all remaining context room (`--default-max-tokens
-max`) and keeps thinking on. For pure greedy decoding on Qwen4, send `temperature: 0` and `presence_penalty: 0` in
-non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`, or with `--top-k 0 --top-p 1`
-added for explicit neutral filters). Sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking
-mode, which is deterministic but not pure greedy.
+Request fields override server flags. The server uses the [sampling defaults](SERVER.md#server-defaults) for fields that the client omits.
+If the server skips thinking for a short request, it uses the non-thinking defaults.
+For pure greedy decoding, send `temperature: 0` or start the server with `--temperature 0`.
+At zero temperature, the server applies only the penalties that you set with a flag or a request field.
 
 Speculative drafting accepts fewer draft tokens under sampling than under greedy decoding. Default sampled Qwen4
 requests therefore decode more slowly than the greedy MTP speeds in the tables below. With the model-card sampling
