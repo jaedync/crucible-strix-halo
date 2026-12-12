@@ -3,6 +3,7 @@
 
   kernel_regs.py show BUILD [--filter RE] [--arch gfx1151]
   kernel_regs.py json BUILD [--filter RE] [--arch gfx1151]           > record.json
+  kernel_regs.py check-spills BUILD [BUILD ...] [--arch gfx1151]
   kernel_regs.py compare BASE NEW [--filter RE] [--all] [--strict] [--arch gfx1151]
   kernel_regs.py ratchet BASE NEW LIST [--update]
 
@@ -18,6 +19,8 @@ counts as 0.
 on PATH). `compare` prints the kernels whose values differ (all kernels with --all) as BASE -> NEW and marks:
   NEW SCRATCH   scratch > 0 in NEW where BASE has 0 or does not have the kernel: the check fails (exit 1)
   MORE SCRATCH  scratch in NEW above a scratch > 0 in BASE: a warning; --strict makes it fail too
+check-spills checks each file separately. It fails on any scratch, VGPR spills or SGPR spills, even when the
+other build has the same spills. Give the individual libraries, not a merged directory of kernels.
 Exit codes: 0 pass, 1 the check failed, 2 bad input. Standard library only.
 
 `ratchet` is the two-compiler scratch ratchet (BASE: the ROCm 7.2.4 build, NEW: the ROCm 10.1 build of the same
@@ -478,9 +481,27 @@ def ratchet(base, new, baseline_path, update=False, init=False, about=""):
     return 0
 
 
+def check_spills(paths, arch):
+    # Shared symbols can have different register allocations in the two model builds.
+    failed = False
+    for path in paths:
+        if Path(path).is_dir():
+            raise BadInput(f"{path}: give individual build files to check-spills")
+        kernels = load(path, arch)
+        if not kernels:
+            raise BadInput(f"{path}: no kernels to check")
+        spills = [s for s, v in kernels.items() if v["scratch"] or v["vgpr_spill"] or v["sgpr_spill"]]
+        print(f"{path}: kernels: {len(kernels)}, with scratch or spills: {len(spills)}")
+        names = demangle(spills)
+        for s in sorted(spills):
+            print(f"  {_vals(kernels[s])}  {names[s]}")
+        failed |= bool(spills)
+    return int(failed)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("mode", choices=("show", "json", "compare", "ratchet"))
+    ap.add_argument("mode", choices=("show", "json", "compare", "ratchet", "check-spills"))
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--filter", default="")
     ap.add_argument("--arch", default="gfx1151")
@@ -491,6 +512,8 @@ def main(argv=None):
     ap.add_argument("--about", default="")
     a = ap.parse_args(argv)
     try:
+        if a.mode == "check-spills":
+            return check_spills(a.paths, a.arch)
         if a.mode == "ratchet":
             if len(a.paths) != 3:
                 raise BadInput("ratchet needs BASE, NEW and the LIST")
