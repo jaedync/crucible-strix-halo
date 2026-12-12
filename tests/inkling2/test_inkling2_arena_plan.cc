@@ -174,15 +174,15 @@ static void TestRound1OverflowAndBoundsRegressions() {
   // Phase 4A R1-M2 regression: sizing ws.logits to max_logit_r (e.g. 17) instead of prefill_rows (4096)
   // saves > 3.0 GiB on kInkling2Mini, and invalid max_logit_r fails closed.
   {
-    const auto wp_full = PlanInkling2WorkspaceBytes(kInkling2Mini, 4096, 128, 16, 12, 256, 4096);
-    const auto wp_spec = PlanInkling2WorkspaceBytes(kInkling2Mini, 4096, 128, 16, 12, 256, 17);
+    const auto wp_full = PlanInkling2WorkspaceBytes(kInkling2Mini, 4096, 4096);
+    const auto wp_spec = PlanInkling2WorkspaceBytes(kInkling2Mini, 4096, 17);
     assert(wp_full.max_logit_rows == 4096);
     assert(wp_spec.max_logit_rows == 17);
     assert(wp_full.pool_bytes > wp_spec.pool_bytes);
     const size_t saved = wp_full.pool_bytes - wp_spec.pool_bytes;
     assert(saved > (3ULL << 30));  // ~3.28 GiB saved
-    AssertThrows<std::invalid_argument>([] { (void)PlanInkling2WorkspaceBytes(kInkling2Mini, 64, 128, 16, 12, 256, -1); });
-    AssertThrows<std::invalid_argument>([] { (void)PlanInkling2WorkspaceBytes(kInkling2Mini, 64, 128, 16, 12, 256, 65); });
+    AssertThrows<std::invalid_argument>([] { (void)PlanInkling2WorkspaceBytes(kInkling2Mini, 64, -1); });
+    AssertThrows<std::invalid_argument>([] { (void)PlanInkling2WorkspaceBytes(kInkling2Mini, 64, 65); });
   }
 
   std::printf("PASS: TestRound1OverflowAndBoundsRegressions\n");

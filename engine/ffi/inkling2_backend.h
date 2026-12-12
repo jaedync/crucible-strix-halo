@@ -295,10 +295,10 @@ inline int ArgMaxLogits(const float* logits, int vocab) {
 
 // Loads optional dense DSpark MTP sidecar (DIR/mtp.safetensors + config.json mtp_config) when present.
 // Returns nullptr cleanly when mtp.safetensors is absent; fails closed on malformed or incompatible MTP packs.
-inline std::unique_ptr<crucible::inkling2::Inkling2MtpWeights> TryLoadInkling2DenseMtp(
+inline std::optional<crucible::inkling2::Inkling2MtpGeometry> TryReadInkling2MtpGeometry(
     const std::string& checkpoint_dir, const crucible::inkling2::Inkling2Geometry& target_geom) {
   std::ifstream probe(checkpoint_dir + "/mtp.safetensors", std::ios::binary);
-  if (!probe) return nullptr;
+  if (!probe) return std::nullopt;
   probe.close();
 
   crucible::inkling2::Inkling2MtpGeometry mg;
@@ -310,6 +310,14 @@ inline std::unique_ptr<crucible::inkling2::Inkling2MtpWeights> TryLoadInkling2De
   if (!crucible::inkling2::ValidateMtpAgainstTarget(mg, target_geom)) {
     throw Failure(CRUCIBLE_E_CONFIG, "inkling2 plugin: mtp_config is incompatible with target geometry");
   }
+  return mg;
+}
+
+inline std::unique_ptr<crucible::inkling2::Inkling2MtpWeights> TryLoadInkling2DenseMtp(
+    const std::string& checkpoint_dir, const crucible::inkling2::Inkling2Geometry& target_geom) {
+  const auto geom = TryReadInkling2MtpGeometry(checkpoint_dir, target_geom);
+  if (!geom) return nullptr;
+  const auto& mg = *geom;
   st::Checkpoint ck(checkpoint_dir);
   ck.AddFile("mtp.safetensors");
   crucible::inkling2::MtpPackSummary sum;

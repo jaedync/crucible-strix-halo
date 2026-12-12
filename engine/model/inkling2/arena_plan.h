@@ -293,8 +293,7 @@ struct Inkling2WorkspacePlan {
 };
 
 inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
-    const Inkling2Geometry& g, int max_r, size_t lin_job_bytes = 128, size_t gemv_item_bytes = 16,
-    size_t xf_item_bytes = 12, size_t prep_param_bytes = 256, int max_logit_r = 0) {
+    const Inkling2Geometry& g, int max_r, int max_logit_r = 0) {
   if (!g.IsValid() || max_r <= 0) {
     throw std::invalid_argument("inkling2: invalid workspace geometry or max_tokens");
   }
@@ -315,7 +314,6 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
   const size_t max_vocab_pad = CheckedAlignUp(size_t(std::max(g.vocab, g.unpadded_vocab)), 128);
   const size_t max_io = std::max({d, q_dim, kv_dim, r_dim, size_t(g.moe_inter), max_vocab_pad});
   const size_t exl3_r = std::min(r, size_t(8));
-  const size_t io_blocks = CheckedAlignUp(max_io, 128) / 128;
 
   size_t off = 0;
   auto add = [&](size_t bytes) { off = CheckedAddBytes(off, Align256(bytes)); };
@@ -356,12 +354,6 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
 
   add(CheckedMul3(exl3_r, max_io, sizeof(uint16_t)));  // exl3_xh
   add(CheckedMul3(exl3_r, max_io, sizeof(float)));     // exl3_partial
-  add(CheckedMulBytes(io_blocks, sizeof(unsigned)));   // exl3_done
-  add(lin_job_bytes);                                  // exl3_jobs
-  add(CheckedMulBytes(io_blocks, gemv_item_bytes));    // exl3_items
-  add(CheckedMul3(exl3_r, io_blocks, xf_item_bytes));  // exl3_in_xf
-  add(CheckedMul3(exl3_r, io_blocks, xf_item_bytes));  // exl3_out_xf
-  add(CheckedMulBytes(size_t(g.LogicalApps()), prep_param_bytes));  // attn_prep_params
 
   return {max_vocab_pad, max_io, exl3_r, logit_r, off};
 }

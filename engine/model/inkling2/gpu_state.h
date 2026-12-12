@@ -191,26 +191,16 @@ struct Inkling2DeviceWorkspace {
   // EXL3 mul1 scratch buffers for reusing engine/exl3/exl3.h directly.
   __half* exl3_xh = nullptr;
   float* exl3_partial = nullptr;
-  unsigned* exl3_done = nullptr;
-  crucible::LinJob* exl3_jobs = nullptr;
-  crucible::GemvItem* exl3_items = nullptr;
-  crucible::XfItem* exl3_in_xf = nullptr;
-  crucible::XfItem* exl3_out_xf = nullptr;
-  InklingAttnPrepParams* attn_prep_params = nullptr;  // [LogicalApps()] per-app slots
-  std::vector<InklingAttnPrepParams> h_prep_slots;    // host backing alive for full ForwardTokensGpu stream
 
   Inkling2DeviceWorkspace(const Inkling2Geometry& g, int max_r, int max_logit_r = 0)
       : geom(g), max_tokens(max_r) {
-    const Inkling2WorkspacePlan plan = PlanInkling2WorkspaceBytes(
-        g, max_r, sizeof(crucible::LinJob), sizeof(crucible::GemvItem), sizeof(crucible::XfItem),
-        sizeof(InklingAttnPrepParams), max_logit_r);
+    const auto plan = PlanInkling2WorkspaceBytes(g, max_r, max_logit_r);
     max_vocab_pad = plan.max_vocab_pad;
     max_io = plan.max_io;
     exl3_r = int(plan.exl3_r);
     max_logit_rows = int(plan.max_logit_rows);
     pool_bytes = plan.pool_bytes;
     pool_arena = DeviceArena(pool_bytes);
-    h_prep_slots.resize(size_t(g.LogicalApps()));
 
     const size_t r = size_t(max_r);
     const size_t d = size_t(g.hidden);
@@ -222,7 +212,6 @@ struct Inkling2DeviceWorkspace {
     const size_t max_blocks = size_t(std::max(1, g.MaxBlockStates()));
     const size_t pre_b = size_t(std::max(1, g.PreLoopBlocks()));
     const size_t prev_b = size_t(std::max(1, g.PrevPassBlocks()));
-    const size_t io_blocks = CheckedAlignUp(max_io, 128) / 128;
 
     auto alloc = [&](size_t bytes) { return pool_arena.AllocBytes(bytes); };
 
@@ -262,13 +251,6 @@ struct Inkling2DeviceWorkspace {
 
     exl3_xh = reinterpret_cast<__half*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(__half))));
     exl3_partial = reinterpret_cast<float*>(alloc(CheckedMul3(size_t(exl3_r), max_io, sizeof(float))));
-    exl3_done = reinterpret_cast<unsigned*>(alloc(CheckedMulBytes(io_blocks, sizeof(unsigned))));
-    exl3_jobs = reinterpret_cast<crucible::LinJob*>(alloc(sizeof(crucible::LinJob)));
-    exl3_items = reinterpret_cast<crucible::GemvItem*>(alloc(CheckedMulBytes(io_blocks, sizeof(crucible::GemvItem))));
-    exl3_in_xf = reinterpret_cast<crucible::XfItem*>(alloc(CheckedMul3(size_t(exl3_r), io_blocks, sizeof(crucible::XfItem))));
-    exl3_out_xf = reinterpret_cast<crucible::XfItem*>(alloc(CheckedMul3(size_t(exl3_r), io_blocks, sizeof(crucible::XfItem))));
-    attn_prep_params = reinterpret_cast<InklingAttnPrepParams*>(
-        alloc(CheckedMulBytes(size_t(g.LogicalApps()), sizeof(InklingAttnPrepParams))));
   }
 
   Inkling2DeviceWorkspace(const Inkling2DeviceWorkspace&) = delete;

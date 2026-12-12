@@ -18,26 +18,25 @@ std::vector<float> RunInkling2ForwardTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding, hipStream_t stream,
-    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
-    const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
-    uint64_t on_app_mask = ~0ULL) {
-  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, on_app, stream, logits_mode, on_app_mask);
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps) {
+  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps);
 }
 
 void RunInkling2MtpWarmTu(
-    const Inkling2MtpDeviceWeights& dw, const float* h_target_taps, int n_tokens,
+    const Inkling2MtpDeviceWeights& dw, int n_tokens,
     Inkling2MtpDeviceState& st, Inkling2MtpDeviceWorkspace& ws,
     Inkling2DeviceWorkspace* exl3_ws, hipStream_t stream) {
-  WarmMtpContextGpu(dw, h_target_taps, n_tokens, st, ws, exl3_ws, stream);
+  WarmMtpContextGpu(dw, ws.taps, n_tokens, st, ws, exl3_ws, stream);
 }
 
 MtpProposal RunInkling2MtpProposeTu(
     const Inkling2MtpDeviceWeights& dw, const Inkling2MtpDeviceState& st, int anchor_token_id,
-    const float* d_anchor_embed, const Inkling2LinearRef& unembed_ref, float final_logit_softcap,
+    const Inkling2DeviceWeights& target,
     Inkling2MtpDeviceWorkspace& ws, Inkling2DeviceWorkspace* exl3_ws,
-    bool capture_step_logits, hipStream_t stream) {
-  return ProposeMtpBlockGpu(dw, st, anchor_token_id, d_anchor_embed, unembed_ref, final_logit_softcap,
-                            ws, exl3_ws, capture_step_logits, stream);
+    bool capture_step_logits, hipStream_t stream, int max_drafts) {
+  const auto* anchor = DraftAnchor(target, anchor_token_id, ws, stream);
+  return ProposeMtpBlockGpu(dw, st, anchor_token_id, anchor, target.unembed, target.geom.final_logit_softcap,
+                            ws, exl3_ws, capture_step_logits, stream, max_drafts);
 }
 
 }  // namespace crucible::inkling2

@@ -4,6 +4,7 @@
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
 #include "gpu_kernels.h"
+#include "gpu_packed_experts.h"
 
 #include <cmath>
 #include <cstdint>
@@ -183,7 +184,8 @@ __global__ void __launch_bounds__(256) InklingMoeWeightedSumKernel(
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
     const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
     float* __restrict__ conv_mlp_ring, const float* __restrict__ residual,
-    int n_tokens, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out) {
+    int n_tokens, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
+    float* __restrict__ tap, int num_taps) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
@@ -200,7 +202,9 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
   const float y = (acc + x0) * inv_norm;
   const size_t idx = size_t(t) * size_t(hidden) + size_t(c);
-  h_out[idx] = DevMaybeBf16(residual[idx] + y, bf16_act);
+  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+  h_out[idx] = value;
+  if (tap) tap[size_t(t) * num_taps * hidden + c] = value;
 
   if (n_tokens == 1 && hist_len > 0) {
     for (int i = 0; i + 1 < hist_len; ++i) {
@@ -256,20 +260,52 @@ __global__ void __launch_bounds__(256) InklingLogitSoftcapKernel(
 // ---------------------------------------------------------------------------
 // Dense FP32 linear + MoE kernels (synthetic parity and dense fallback)
 // ---------------------------------------------------------------------------
+// Share weight loads across independent rows. Retain the R=1 FMA chain
+// and WaveSum tree, including when a prefill ends in a partial tile.
+template <int R, class Weight>
 __global__ void __launch_bounds__(256) InklingDenseLinearKernel(
-    const float* __restrict__ x, const float* __restrict__ w,
-    int n_tokens, int in_dim, int out_dim, int out_stride, float* __restrict__ y) {
-  const int wave = threadIdx.x >> 5;
+    const float* __restrict__ x, const Weight* __restrict__ w,
+    int in, int out, int stride, float* __restrict__ y) {
   const int lane = threadIdx.x & 31;
-  const int o = blockIdx.x * 8 + wave;
-  const int t = blockIdx.y;
-  if (o >= out_dim || t >= n_tokens) return;
-  const float* xt = x + size_t(t) * size_t(in_dim);
-  const float* wo = w + size_t(o) * size_t(in_dim);
-  float acc = 0.0f;
-  for (int i = lane; i < in_dim; i += 32) acc += xt[i] * wo[i];
-  const float sum = crucible::WaveSum(acc);
-  if (lane == 0) y[size_t(t) * size_t(out_stride) + size_t(o)] = sum;
+  const int o = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (o >= out) return;
+  const int t = blockIdx.y * R;
+  float acc[R]{};
+#pragma unroll 4
+  for (int i = lane; i < in; i += 32) {
+    const Weight raw = w[size_t(o) * in + i];
+    float v;
+    if constexpr (sizeof(Weight) == 2) v = crucible::Bf16(raw);
+    else v = raw;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] += x[size_t(t + r) * in + i] * v;
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float sum = crucible::WaveSum(acc[r]);
+    if (!lane) y[size_t(t + r) * stride + o] = sum;
+  }
+}
+
+inline void LaunchInklingDense(const Inkling2LinearRef& lin, const float* x, int rows,
+                               int stride, float* y, hipStream_t stream) {
+  const int cols = (lin.out_dim + 7) / 8;
+  const int full = rows - rows % 4;
+  auto launch = [&](const auto* w) {
+    if (full) {
+      InklingDenseLinearKernel<4><<<dim3(cols, full / 4), 256, 0, stream>>>(
+          x, w, lin.in_dim, lin.out_dim, stride, y);
+      HIP_OK(hipGetLastError());
+    }
+    if (rows != full) {
+      InklingDenseLinearKernel<1><<<dim3(cols, rows - full), 256, 0, stream>>>(
+          x + size_t(full) * lin.in_dim, w, lin.in_dim, lin.out_dim, stride, y + size_t(full) * stride);
+      HIP_OK(hipGetLastError());
+    }
+  };
+  if (lin.bf16_w) launch(lin.bf16_w);
+  else if (lin.dense_w) launch(lin.dense_w);
+  else throw std::invalid_argument("inkling2: missing dense linear weights");
 }
 
 __global__ void __launch_bounds__(256) InklingDenseMoeLinearKernel(
@@ -296,43 +332,30 @@ __global__ void __launch_bounds__(256) InklingDenseMoeLinearKernel(
 // ---------------------------------------------------------------------------
 // Namespaced wrappers reuse the header-only __device__ helpers (LinScaleLane, LinInLane,
 // DispatchLinBaseline, LinWriteBlock) so this header works both standalone and under MODULAR_SKIP_SHARED_GLOBALS.
-__global__ void __launch_bounds__(256) InklingExl3InKernel(
-    const crucible::LinJob* __restrict__ jobs, const crucible::XfItem* __restrict__ items, int n) {
-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
-  if (w >= n) return;
-  const int lane = threadIdx.x & 31;
-  const crucible::XfItem it = items[w];
-  const crucible::LinJob& j = jobs[it.job];
-  if (j.K == 0) return;
-  const int c0 = it.blk * 128 + lane * 4;
-  const float* s = j.src + size_t(it.r) * size_t(j.lds) + c0;
+// The launch grid encodes all items for this one matrix. By-value arguments
+// avoid pageable descriptor copies and lifetime barriers between projections.
+__global__ void __launch_bounds__(256) InklingExl3InKernel(crucible::LinJob j) {
+  const int c0 = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (c0 >= j.I) return;
+  const int r = blockIdx.y;
   __half scale_in[4];
   crucible::LinScaleLane(j.suh, c0, scale_in);
   float v[4];
-  crucible::LinInLane(s, scale_in, v);
-  __half* d = j.xh + size_t(it.r) * size_t(j.I) + c0;
+  crucible::LinInLane(j.src + size_t(r) * j.lds + c0, scale_in, v);
+  __half* d = j.xh + size_t(r) * j.I + c0;
 #pragma unroll
   for (int i = 0; i < 4; ++i) d[i] = __float2half(v[i] * crucible::kHadNorm);
 }
 
 template <int R>
-__global__ void __launch_bounds__(256) InklingExl3GemvKernel(
-    const crucible::LinJob* __restrict__ jobs, const crucible::GemvItem* __restrict__ items, int n) {
+__global__ void __launch_bounds__(256) InklingExl3GemvKernel(crucible::LinJob job) {
   extern __shared__ uint32_t xs[];
-  for (int it = blockIdx.x; it < n; it += gridDim.x) {
-    const crucible::GemvItem item = items[it];
-    const crucible::LinJob& job = jobs[item.job];
-    const int K = __builtin_amdgcn_readfirstlane(job.K);
-    crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(K, job, item, xs);
-  }
-}
-
-__global__ void __launch_bounds__(256) InklingExl3OutKernel(
-    const crucible::LinJob* __restrict__ jobs, const crucible::XfItem* __restrict__ items, int n) {
-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
-  if (w >= n) return;
-  const crucible::XfItem it = items[w];
-  crucible::LinWriteBlock(jobs[it.job], it.r, it.blk);
+  const int blk = blockIdx.x;
+  const crucible::GemvItem item{0, 0, blk * 8, 8};
+  crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(job.K, job, item, xs);
+  __syncthreads();
+  const int wave = threadIdx.x >> 5;
+  if (wave < R) crucible::LinWriteBlock(job, wave, blk);
 }
 
 inline void LaunchInkling2Exl3Linear(
@@ -379,7 +402,7 @@ inline void LaunchInkling2Exl3Linear(
     job.partial = ws.exl3_partial;
     job.dst = d_dst + size_t(r0) * size_t(out_stride);
     job.aux = nullptr;
-    job.done = ws.exl3_done;
+    job.done = nullptr;
     job.cache_policy = 0;
     job.I = lin.in_dim;
     job.O = lin.out_dim;
@@ -390,48 +413,14 @@ inline void LaunchInkling2Exl3Linear(
     job.ldd = out_stride;
     job.epi = crucible::kEpiStore;
 
-    std::vector<crucible::XfItem> in_items;
-    in_items.reserve(size_t(chunk * (lin.in_dim / 128)));
-    for (int r = 0; r < chunk; ++r) {
-      for (int blk = 0; blk < lin.in_dim / 128; ++blk) in_items.push_back({0, r, blk});
-    }
-    std::vector<crucible::GemvItem> g_items;
-    g_items.reserve(size_t(n_out_groups));
-    for (int g = 0; g < n_out_groups; ++g) g_items.push_back({0, 0, g * 8, 8});
-    std::vector<crucible::XfItem> out_items;
-    out_items.reserve(size_t(chunk * n_out_groups));
-    for (int r = 0; r < chunk; ++r) {
-      for (int blk = 0; blk < n_out_groups; ++blk) out_items.push_back({0, r, blk});
-    }
-
-    HIP_OK(hipMemcpyAsync(ws.exl3_jobs, &job, sizeof(job), hipMemcpyHostToDevice, stream));
-    HIP_OK(hipMemcpyAsync(ws.exl3_in_xf, in_items.data(), in_items.size() * sizeof(crucible::XfItem),
-                          hipMemcpyHostToDevice, stream));
-    HIP_OK(hipMemcpyAsync(ws.exl3_items, g_items.data(), g_items.size() * sizeof(crucible::GemvItem),
-                          hipMemcpyHostToDevice, stream));
-    HIP_OK(hipMemcpyAsync(ws.exl3_out_xf, out_items.data(), out_items.size() * sizeof(crucible::XfItem),
-                          hipMemcpyHostToDevice, stream));
-
-    InklingExl3InKernel<<<(int(in_items.size()) + 7) / 8, 256, 0, stream>>>(
-        ws.exl3_jobs, ws.exl3_in_xf, int(in_items.size()));
+    InklingExl3InKernel<<<dim3((lin.in_dim + 1023) / 1024, chunk), 256, 0, stream>>>(job);
     HIP_OK(hipGetLastError());
-
     if (chunk == 4) {
-      InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(
-          ws.exl3_jobs, ws.exl3_items, n_out_groups);
+      InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     } else {
-      InklingExl3GemvKernel<1><<<n_out_groups, 256, lds_bytes, stream>>>(
-          ws.exl3_jobs, ws.exl3_items, n_out_groups);
+      InklingExl3GemvKernel<1><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     }
     HIP_OK(hipGetLastError());
-
-    InklingExl3OutKernel<<<(int(out_items.size()) + 7) / 8, 256, 0, stream>>>(
-        ws.exl3_jobs, ws.exl3_out_xf, int(out_items.size()));
-    HIP_OK(hipGetLastError());
-
-    // Synchronize stream before freeing stack descriptor vectors and before reusing ws.exl3_* buffers.
-    HIP_OK(hipStreamSynchronize(stream));
-
     r0 += chunk;
   }
 }

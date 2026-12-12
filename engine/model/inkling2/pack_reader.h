@@ -31,6 +31,7 @@ struct PackSummary {
   int embed_k = 0;
   int unembed_out_dim = 0;
   int unembed_k = 0;
+  bool bf16_head = false;
   int fp16_to_fp32_upcasts = 0;
   std::vector<Exl3LinearMeta> linears;
 };
@@ -279,6 +280,7 @@ inline PackSummary ValidatePack(st::Checkpoint& ck, const Inkling2Geometry& g) {
       throw std::runtime_error("inkling2 pack: bad unembed.weight dtype or shape");
     }
     out.unembed_out_dim = int(uh.shape[0]);
+    out.bf16_head = uh.dtype == "BF16";
   }
 
   detail::RequireFloatShape(ck, "model.llm.attn_res.output_query", {g.hidden}, up);

@@ -159,6 +159,22 @@ int main() {
   const MtpProposal p_gpu_inc = ProposeMtpBlockGpu(
       dw, gpu_inc, /*anchor_token_id=*/5, d_embed + size_t(5) * size_t(g.hidden), unembed_ref, softcap, gpu_ws);
 
+  // A shorter request still uses the full bidirectional block, but only the requested Markov prefix.
+  for (int depth = 1; depth < g.block_size; ++depth) {
+    const auto prefix = ProposeMtpBlockGpu(dw, gpu_bulk, 5, d_embed + 5 * g.hidden,
+                                           unembed_ref, softcap, gpu_ws, nullptr, false, nullptr, depth);
+    assert(prefix.step_logits.empty());
+    assert(prefix.draft_tokens.size() == size_t(depth));
+    assert(std::equal(prefix.draft_tokens.begin(), prefix.draft_tokens.end(), p_gpu_bulk.draft_tokens.begin()));
+  }
+  Inkling2MtpDeviceState resident(g, 32);
+  Inkling2MtpDeviceWorkspace tap_ws(g, n_tok);
+  HIP_OK(hipMemcpy(tap_ws.taps, taps.data(), taps.size() * sizeof(float), hipMemcpyHostToDevice));
+  WarmMtpContextGpu(dw, tap_ws.taps, n_tok, resident, tap_ws);
+  auto from_device = ProposeMtpBlockGpu(dw, resident, 5, d_embed + 5 * g.hidden, unembed_ref, softcap, tap_ws);
+  assert(from_device.step_logits == p_gpu_bulk.step_logits);
+  assert(from_device.final_rnn_state == p_gpu_bulk.final_rnn_state);
+  AssertThrows<std::out_of_range>([&] { WarmMtpContextGpu(dw, tap_ws.taps, n_tok + 1, resident, tap_ws); });
   assert(p_gpu_bulk.draft_tokens == p_cpu.draft_tokens);
   assert(p_gpu_inc.draft_tokens == p_cpu.draft_tokens);
 

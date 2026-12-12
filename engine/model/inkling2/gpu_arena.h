@@ -104,6 +104,7 @@ struct Inkling2LinearRef {
   const __half* svh = nullptr;
   const float* dense_w = nullptr;  // [out_dim, in_dim] FP32 row-major
 
+  const uint16_t* bf16_w = nullptr;  // BF16 head, widened only in registers
   bool IsExl3() const noexcept { return k > 0 && tiles != nullptr; }
 };
 
@@ -117,6 +118,12 @@ struct DeviceExl3Expert {
   Inkling2LinearRef gate;
   Inkling2LinearRef up;
   Inkling2LinearRef down;
+};
+
+struct DeviceBlockFp {
+  const uint8_t* values = nullptr;
+  const uint8_t* scales = nullptr;
+  const float* outer = nullptr;  // NVFP4 per-expert multiplier; null for MXFP8.
 };
 
 struct DeviceLayerWeights {
@@ -151,7 +158,8 @@ struct DeviceLayerWeights {
   // Arena 0: either dense [E, 2*I, D] + [E, D, I] or EXL3 per-expert refs.
   const float* dense_gate_up = nullptr;
   const float* dense_down = nullptr;
-  std::vector<DeviceExl3Expert> exl3_experts;
+  const DeviceExl3Expert* exl3_experts = nullptr;  // device array indexed by the router
+  DeviceBlockFp block_gu, block_down;
 
   DeviceMessageGate ctrl_q, ctrl_k, ctrl_v, ctrl_mlp;
 };
@@ -210,7 +218,8 @@ inline void RequireVecSize(const std::vector<float>& v, size_t expected, const c
   }
 }
 
-inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w) {
+inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const PackSummary& pack,
+                                               const Inkling2ArenaPlan& plan) {
   const auto& g = w.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry for GPU upload");
   if (w.layers.size() != size_t(g.layers)) {
@@ -225,11 +234,11 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
   const size_t two_inter = CheckedMulBytes(2, size_t(g.moe_inter));
 
   // Validate all host tensor sizes and layer flags before allocating any GPU memory.
-  RequireVecSize(w.embed, CheckedMulBytes(size_t(g.vocab), d), "embed");
+  if (!pack.quantized_embed) RequireVecSize(w.embed, CheckedMulBytes(size_t(g.vocab), d), "embed");
   RequireVecSize(w.embed_norm, d, "embed_norm");
   RequireVecSize(w.final_norm, d, "final_norm");
   RequireVecSize(w.output_query, d, "output_query");
-  RequireVecSize(w.unembed, CheckedMulBytes(size_t(g.unpadded_vocab), d), "unembed");
+  if (!pack.unembed_k && !pack.bf16_head) RequireVecSize(w.unembed, CheckedMulBytes(size_t(g.unpadded_vocab), d), "unembed");
   if (g.loop_passes > 1) {
     RequireVecSize(w.message_query, CheckedMul3(size_t(g.LoopLen()), 4, d), "message_query");
   }
@@ -255,12 +264,14 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
       RequireVecSize(src.v_sconv_w, CheckedMulBytes(kv_dim, sck), "v_sconv_w");
     }
     RequireVecSize(src.mlp_norm, d, "mlp_norm");
-    RequireVecSize(src.wq, CheckedMulBytes(q_dim, d), "wq");
-    RequireVecSize(src.wk, CheckedMulBytes(kv_dim, d), "wk");
-    RequireVecSize(src.wv, CheckedMulBytes(kv_dim, d), "wv");
-    RequireVecSize(src.wo, CheckedMulBytes(d, q_dim), "wo");
-    RequireVecSize(src.gate_attn, CheckedMulBytes(q_dim, d), "gate_attn");
-    RequireVecSize(src.wr, CheckedMulBytes(r_dim, d), "wr");
+    if (pack.format != PackFormat::kExl3Mul1) {
+      RequireVecSize(src.wq, CheckedMulBytes(q_dim, d), "wq");
+      RequireVecSize(src.wk, CheckedMulBytes(kv_dim, d), "wk");
+      RequireVecSize(src.wv, CheckedMulBytes(kv_dim, d), "wv");
+      RequireVecSize(src.wo, CheckedMulBytes(d, q_dim), "wo");
+      RequireVecSize(src.gate_attn, CheckedMulBytes(q_dim, d), "gate_attn");
+      RequireVecSize(src.wr, CheckedMulBytes(r_dim, d), "wr");
+    }
     RequireVecSize(src.sink_proj, CheckedMulBytes(size_t(g.q_heads), d), "sink_proj");
     RequireVecSize(src.q_clip_s, q_dim, "q_clip_s");
     RequireVecSize(src.rel_clip_s, r_dim, "rel_clip_s");
@@ -269,8 +280,10 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
     RequireVecSize(src.post_mlp_conv, CheckedMulBytes(d, sck), "post_mlp_conv");
     RequireVecSize(src.router_w, CheckedMulBytes(size_t(g.n_experts), d), "router_w");
     RequireVecSize(src.router_bias, size_t(g.n_experts), "router_bias");
-    RequireVecSize(src.gate_up, CheckedMul3(size_t(g.n_experts), two_inter, d), "gate_up");
-    RequireVecSize(src.down, CheckedMul3(size_t(g.n_experts), d, size_t(g.moe_inter)), "down");
+    if (pack.format == PackFormat::kDenseBf16) {
+      RequireVecSize(src.gate_up, CheckedMul3(size_t(g.n_experts), two_inter, d), "gate_up");
+      RequireVecSize(src.down, CheckedMul3(size_t(g.n_experts), d, size_t(g.moe_inter)), "down");
+    }
     if (src.is_loop) {
       const size_t r = size_t(g.loop_gate_rank);
       auto check_ctrl = [&](const MessageGateWeights& m) {
@@ -285,7 +298,6 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
     }
   }
 
-  const Inkling2ArenaPlan plan = PlanInkling2DenseArenas(g);
 
   Inkling2DeviceWeights dw;
   dw.geom = g;
@@ -357,18 +369,24 @@ inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w
       upload_ctrl(src.ctrl_mlp, dst.ctrl_mlp);
     }
 
-    dst.wq = make_dense(dw.arena1_attn_head, src.wq, g.hidden, int(q_dim));
-    dst.wk = make_dense(dw.arena1_attn_head, src.wk, g.hidden, int(kv_dim));
-    dst.wv = make_dense(dw.arena1_attn_head, src.wv, g.hidden, int(kv_dim));
-    dst.wo = make_dense(dw.arena1_attn_head, src.wo, int(q_dim), g.hidden);
-    dst.gate_attn = make_dense(dw.arena1_attn_head, src.gate_attn, g.hidden, int(q_dim));
-    dst.wr = make_dense(dw.arena1_attn_head, src.wr, g.hidden, int(r_dim));
+    if (pack.format != PackFormat::kExl3Mul1) {
+      dst.wq = make_dense(dw.arena1_attn_head, src.wq, g.hidden, int(q_dim));
+      dst.wk = make_dense(dw.arena1_attn_head, src.wk, g.hidden, int(kv_dim));
+      dst.wv = make_dense(dw.arena1_attn_head, src.wv, g.hidden, int(kv_dim));
+      dst.wo = make_dense(dw.arena1_attn_head, src.wo, int(q_dim), g.hidden);
+      dst.gate_attn = make_dense(dw.arena1_attn_head, src.gate_attn, g.hidden, int(q_dim));
+      dst.wr = make_dense(dw.arena1_attn_head, src.wr, g.hidden, int(r_dim));
+    }
 
     dst.dense_gate_up = dw.arena0_moe_layers[size_t(l)].UploadVector(src.gate_up);
     dst.dense_down = dw.arena0_moe_layers[size_t(l)].UploadVector(src.down);
   }
-  dw.unembed = make_dense(dw.arena1_attn_head, w.unembed, g.hidden, g.unpadded_vocab);
+  if (!pack.unembed_k && !pack.bf16_head) dw.unembed = make_dense(dw.arena1_attn_head, w.unembed, g.hidden, g.unpadded_vocab);
   return dw;
+}
+
+inline Inkling2DeviceWeights UploadInkling2DenseWeights(const Inkling2Weights& w) {
+  return UploadFloatWeights(w, PackSummary{}, PlanInkling2DenseArenas(w.geom));
 }
 
 }  // namespace crucible::inkling2

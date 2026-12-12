@@ -1,0 +1,137 @@
+// End-to-end EXL3 pack upload: heterogeneous K, quantized embed, 128-row padded head.
+#include "../../engine/model/inkling2/gpu_checkpoint.h"
+#include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/gpu_mtp_kernels.h"
+#include "pack_fixture.h"
+
+#include <random>
+#include <unistd.h>
+
+namespace {
+void FillPack(std::map<std::string, RawTensor>& tensors, const ink::Inkling2Geometry& g) {
+  if (tensors.contains("model.llm.embed.trellis")) for (int e = 0; e < g.n_experts; ++e) {
+    const std::string key = "model.llm.layers.0.mlp.experts." + std::to_string(e) + ".";
+    AddExl3Linear(tensors, key + "gate_proj", g.hidden, g.moe_inter, 2 + e);
+    AddExl3Linear(tensors, key + "up_proj", g.hidden, g.moe_inter, 8 - e);
+    AddExl3Linear(tensors, key + "down_proj", g.moe_inter, g.hidden, 3 + e);
+  }
+  std::mt19937 rng(199);
+  for (auto& [name, t] : tensors) {
+    if (t.dtype == "I16") {
+      for (auto& b : t.bytes) b = uint8_t(rng());
+      if (name == "model.llm.embed.trellis") {
+        const uint16_t scale = F32ToF16(.25f);
+        for (int i = 0; i < g.vocab; ++i) std::memcpy(t.bytes.data() + i * t.shape[1] * 2, &scale, 2);
+      }
+    } else if (t.dtype == "BF16" || t.dtype == "F16") {
+      const bool unit = name.ends_with("norm.weight") || name.ends_with(".signs") || name.ends_with(".scale");
+      for (size_t i = 0; i < t.bytes.size(); i += 2) {
+        float x = unit ? 1.f : float(int(rng() % 127) - 63) / 1024;
+        if (name.ends_with(".suh") || name.ends_with(".svh")) x = (rng() & 1) ? .125f : -.125f;
+        const uint16_t bits = t.dtype == "BF16" ? F32ToBf16(x) : F32ToF16(x);
+        std::memcpy(t.bytes.data() + i, &bits, 2);
+      }
+    }
+  }
+}
+
+void TestExl3Draft(const fs::path& dir, const ink::Inkling2DeviceWeights& target,
+                   ink::Inkling2DeviceWorkspace& ws, const std::vector<float>& anchor) {
+  auto g = ink::kInkling2TinyMtp;
+  g.hidden = g.intermediate = 128;
+  g.head_dim = 64;
+  const int q = g.q_heads * g.head_dim, kv = g.kv_heads * g.head_dim;
+  std::map<std::string, RawTensor> tensors;
+  auto vec = [&](const std::string& key, std::vector<int64_t> shape) {
+    tensors[key] = MakeZeros("BF16", shape);
+  };
+  vec("fuse_weight", {g.layers + 1, g.num_taps});
+  vec("mask_embed", {g.hidden});
+  vec("norm.weight", {g.hidden});
+  for (int l = 0; l < g.layers; ++l) {
+    const auto p = "layers." + std::to_string(l) + ".";
+    for (auto name : {"input_layernorm", "dflare_norm", "post_attention_layernorm"}) vec(p + name + ".weight", {g.hidden});
+    for (auto name : {"q_norm", "k_norm", "k_norm_ctx"}) vec(p + "self_attn." + name + ".weight", {g.head_dim});
+    AddExl3Linear(tensors, p + "self_attn.q_proj", g.hidden, q, 8);
+    AddExl3Linear(tensors, p + "self_attn.o_proj", q, g.hidden, 8);
+    for (auto name : {"k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx"}) {
+      AddExl3Linear(tensors, p + "self_attn." + name, g.hidden, kv, 7);
+    }
+    for (auto name : {"gate_proj", "up_proj", "down_proj"}) AddExl3Linear(tensors, p + "mlp." + name, 128, 128, 6);
+  }
+  vec("markov_head.dflare_norm.weight", {g.hidden});
+  vec("markov_head.markov_w1.weight", {g.vocab, g.markov_rank});
+  vec("markov_head.rnn_proj.weight", {g.RnnProjOutDim(), g.RnnProjInDim()});
+  vec("markov_head.rnn_proj.bias", {g.RnnProjOutDim()});
+  vec("markov_head.hidden_out.weight", {g.hidden, g.markov_rank});
+  vec("markov_head.hidden_out.bias", {g.hidden});
+  FillPack(tensors, target.geom);
+  WriteSafetensors(dir / "mtp.safetensors", tensors);
+  st::Checkpoint ck(dir.string());
+  ck.AddFile("mtp.safetensors");
+  auto draft = ink::UploadInkling2MtpCheckpoint(ck, g);
+  assert(draft.layers[0].q_proj.k == 8 && draft.layers[1].gate_proj.k == 6);
+  assert(draft.arena.capacity == draft.arena.offset);
+  ink::Inkling2MtpDeviceState state(g, 16);
+  ink::Inkling2MtpDeviceWorkspace work(g, 4);
+  std::vector<float> taps(4 * g.num_taps * g.hidden, .125f);
+  ink::WarmMtpContextGpu(draft, taps.data(), 4, state, work, &ws);
+  const float* ptr = ink::DraftAnchor(target, 7, work, nullptr);
+  std::vector<float> raw(g.hidden);
+  HIP_OK(hipMemcpy(raw.data(), ptr, raw.size() * sizeof(float), hipMemcpyDeviceToHost));
+  assert(raw == anchor);
+  auto prop = ink::ProposeMtpBlockGpu(draft, state, 7, ptr, target.unembed, 30, work, &ws);
+  assert(prop.draft_tokens.size() == 3 && state.pos == 4);
+  for (const auto& logits : prop.step_logits) {
+    assert(logits.size() == size_t(g.unpadded_vocab));
+    assert(std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }));
+  }
+}
+
+void TestUpload(const fs::path& dir) {
+  auto g = ink::kInkling2Tiny;
+  g.hidden = 128;
+  g.head_dim = 64;
+  g.d_rel = 32;
+  g.moe_inter = 128;
+  auto tensors = BuildSyntheticExl3Pack(g, true, 128);
+  FillPack(tensors, g);
+  WriteSafetensors(dir / "model.safetensors", tensors);
+  WriteIndex(dir, "model.safetensors", tensors);
+  st::Checkpoint ck(dir.string());
+  auto dw = ink::UploadInkling2Checkpoint(ck, g);
+  assert(dw.quant_embed && dw.unembed.IsExl3() && dw.unembed.out_dim == 128);
+  for (auto& arena : dw.arena0_moe_layers) assert(arena.offset == arena.capacity);
+  assert(dw.arena1_attn_head.offset == dw.arena1_attn_head.capacity);
+  assert(dw.arena2_small_embed.offset == dw.arena2_small_embed.capacity);
+  const std::vector<int> prompt{7, 3, 6, 9, 1, 4, 7, 3, 5};
+  ink::Inkling2DeviceWorkspace ws(g, int(prompt.size()));
+  const auto& codes = tensors.at("model.llm.embed.trellis").bytes;
+  const auto& signs = tensors.at("model.llm.embed.signs").bytes;
+  const auto view = ink::MakeQuantEmbedView(codes.data(), codes.size(), signs.data(), signs.size(), g.vocab, g.hidden, 6);
+  std::vector<float> anchor(g.hidden);
+  ink::DecodeQuantEmbedRowF32(view, 7, anchor.data());
+  TestExl3Draft(dir, dw, ws, anchor);
+  for (bool bf16 : {false, true}) {
+    ink::Inkling2DeviceState bulk(g, 16), serial(g, 16);
+    auto all = ink::ForwardTokensGpu(dw, prompt, bulk, ws, bf16);
+    std::vector<float> rows;
+    for (int token : prompt) {
+      auto row = ink::ForwardTokensGpu(dw, {token}, serial, ws, bf16);
+      rows.insert(rows.end(), row.begin(), row.end());
+    }
+    assert(rows.size() == prompt.size() * g.unpadded_vocab && rows.size() == all.size());
+    assert(std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v); }));
+    assert(std::any_of(rows.begin(), rows.end(), [](float v) { return v != 0; }));
+    assert(std::memcmp(all.data(), rows.data(), all.size() * sizeof(float)) == 0);
+  }
+}
+}  // namespace
+
+int main() {
+  const auto dir = fs::temp_directory_path() / ("inkling2-exl3-" + std::to_string(getpid()));
+  if (!fs::create_directory(dir)) return 1;
+  TestUpload(dir);
+  fs::remove_all(dir);
+  std::puts("PASS: mixed K EXL3 checkpoint, exact FP32 and BF16 chunk parity");
+}

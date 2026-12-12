@@ -151,7 +151,7 @@ struct Inkling2MtpDeviceWorkspace {
   float* h_delta = nullptr;     // [D]
   float* h_eff = nullptr;       // [D]
   float* logits = nullptr;      // [max_unembed_stride]
-  int* draft_tok = nullptr;     // [1]
+  int* draft_tok = nullptr;     // [block_size], anchor followed by draft IDs
 
   Inkling2MtpDeviceWorkspace(const Inkling2MtpGeometry& g, int max_warm_tok = 64, int unembed_stride = 0)
       : geom(g), max_warm_tokens(max_warm_tok) {
@@ -200,7 +200,7 @@ struct Inkling2MtpDeviceWorkspace {
     add(CheckedMulBytes(d, sizeof(float)));
     add(CheckedMulBytes(d, sizeof(float)));
     add(CheckedMulBytes(size_t(max_unembed_stride), sizeof(float)));
-    add(sizeof(int));
+    add(CheckedMulBytes(b, sizeof(int)));
 
     pool_bytes = total;
     pool_arena = DeviceArena(pool_bytes);
@@ -230,7 +230,7 @@ struct Inkling2MtpDeviceWorkspace {
     h_delta = reinterpret_cast<float*>(alloc(CheckedMulBytes(d, sizeof(float))));
     h_eff = reinterpret_cast<float*>(alloc(CheckedMulBytes(d, sizeof(float))));
     logits = reinterpret_cast<float*>(alloc(CheckedMulBytes(size_t(max_unembed_stride), sizeof(float))));
-    draft_tok = reinterpret_cast<int*>(alloc(sizeof(int)));
+    draft_tok = reinterpret_cast<int*>(alloc(CheckedMulBytes(b, sizeof(int))));
   }
 
   Inkling2MtpDeviceWorkspace(const Inkling2MtpDeviceWorkspace&) = delete;
@@ -238,7 +238,7 @@ struct Inkling2MtpDeviceWorkspace {
 };
 
 // Validates and uploads host FP32 DSpark MTP weights into a single 256B-aligned DeviceArena.
-inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpWeights& w) {
+inline Inkling2MtpDeviceWeights UploadMtpFloatWeights(const Inkling2MtpWeights& w, size_t packed_bytes) {
   const auto& g = w.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp gpu upload: invalid geometry");
   if (g.num_taps > kMaxMtpTaps || g.head_dim > kMaxMtpHeadDim) {
@@ -264,7 +264,7 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
   RequireVecSize(w.hidden_out_w, CheckedMulBytes(d, r), "mtp.hidden_out_w");
   RequireVecSize(w.hidden_out_b, d, "mtp.hidden_out_b");
 
-  size_t total = 0;
+  size_t total = packed_bytes;
   auto add_vec = [&](const std::vector<float>& v) {
     total = CheckedAddBytes(total, Align256(CheckedMulBytes(v.size(), sizeof(float))));
   };
@@ -286,6 +286,14 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
     RequireVecSize(lw.q_norm, size_t(g.head_dim), "mtp.layer.q_norm");
     RequireVecSize(lw.k_norm, size_t(g.head_dim), "mtp.layer.k_norm");
     RequireVecSize(lw.k_norm_ctx, size_t(g.head_dim), "mtp.layer.k_norm_ctx");
+
+    add_vec(lw.input_layernorm);
+    add_vec(lw.dflare_norm);
+    add_vec(lw.post_attention_layernorm);
+    add_vec(lw.q_norm);
+    add_vec(lw.k_norm);
+    add_vec(lw.k_norm_ctx);
+    if (packed_bytes) continue;
     RequireVecSize(lw.q_proj, CheckedMulBytes(q_dim, d), "mtp.layer.q_proj");
     RequireVecSize(lw.k_proj, CheckedMulBytes(kv_dim, d), "mtp.layer.k_proj");
     RequireVecSize(lw.v_proj, CheckedMulBytes(kv_dim, d), "mtp.layer.v_proj");
@@ -295,13 +303,6 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
     RequireVecSize(lw.gate_proj, CheckedMulBytes(inter, d), "mtp.layer.gate_proj");
     RequireVecSize(lw.up_proj, CheckedMulBytes(inter, d), "mtp.layer.up_proj");
     RequireVecSize(lw.down_proj, CheckedMulBytes(d, inter), "mtp.layer.down_proj");
-
-    add_vec(lw.input_layernorm);
-    add_vec(lw.dflare_norm);
-    add_vec(lw.post_attention_layernorm);
-    add_vec(lw.q_norm);
-    add_vec(lw.k_norm);
-    add_vec(lw.k_norm_ctx);
     add_vec(lw.q_proj);
     add_vec(lw.k_proj);
     add_vec(lw.v_proj);
@@ -347,6 +348,7 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
     dst.q_norm = dw.arena.UploadVector(src.q_norm);
     dst.k_norm = dw.arena.UploadVector(src.k_norm);
     dst.k_norm_ctx = dw.arena.UploadVector(src.k_norm_ctx);
+    if (packed_bytes) continue;
     dst.q_proj = upload_lin(src.q_proj, g.hidden, int(q_dim));
     dst.k_proj = upload_lin(src.k_proj, g.hidden, int(kv_dim));
     dst.v_proj = upload_lin(src.v_proj, g.hidden, int(kv_dim));
@@ -358,6 +360,10 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
     dst.down_proj = upload_lin(src.down_proj, g.intermediate, g.hidden);
   }
   return dw;
+}
+
+inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpWeights& w) {
+  return UploadMtpFloatWeights(w, 0);
 }
 
 // Device rollback buffer for exact GPU speculative verify rollback.
