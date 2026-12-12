@@ -345,7 +345,8 @@ inline std::vector<float> ForwardTokensGpu(
     const unsigned act_blocks = static_cast<unsigned>((total_act + 255u) / 256u);
     const int slots = n_tokens * g.top_k;
     const bool packed_tiles = lw.block_gu.values && lw.block_down.values && d % 128 == 0 && g.moe_inter % 128 == 0;
-    const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= 6144;  // 4 rows in 48 KiB LDS.
+    constexpr int kExl3LdsTileMaxDim = (48 * 1024) / (4 * static_cast<int>(sizeof(uint16_t)));  // 4 rows in 48 KiB LDS.
+    const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsTileMaxDim;
     const bool grouped = n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles);
     const int bound = grouped ? GroupExpertInputs(ws, slots, !lw.exl3_experts, stream) : 0;
     auto project = [&](bool down) {

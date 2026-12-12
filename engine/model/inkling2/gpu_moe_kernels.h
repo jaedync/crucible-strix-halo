@@ -397,8 +397,9 @@ inline void LaunchInkling2Exl3Linear(
     throw std::invalid_argument("inkling2: workspace exl3_r capacity is zero");
   }
 
+  constexpr int kExl3BatchProjMaxIn = (48 * 1024) / static_cast<int>(sizeof(float));
   // For the vocabulary head, transform once rather than repeating it in thousands of blocks.
-  if (lin.out_dim <= 9216 && out_stride == lin.out_dim && lin.in_dim <= 12288) {
+  if (lin.out_dim <= 9216 && out_stride == lin.out_dim && lin.in_dim <= kExl3BatchProjMaxIn) {
     Exl3ProjectionBatch batch;
     batch.Add(lin, d_src, d_dst, lin.in_dim, lin.out_dim);
     LaunchExl3Projections(batch, n_tokens, stream);
