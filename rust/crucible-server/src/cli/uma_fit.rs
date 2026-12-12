@@ -192,7 +192,7 @@ pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact_state: bool, kv_q8:
     let is_inkling2 = formats::is_inkling2(checkpoint);
     let inkling2_config = if is_inkling2 { formats::inkling2_config(checkpoint).ok() } else { None };
     let is_glm5next = formats::is_glm5next(checkpoint);
-    let glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
+    let mut glm5next_config = if is_glm5next { formats::glm5next_config(checkpoint).ok() } else { None };
     let ple_path = checkpoint.join("ngram_embedding.safetensors");
     // Qwen4-27B dense has no PLE table (has_ple=false); never charge stray files as PLE overhead.
     let ple_bytes = if !is_qwen4_dense && ple_path.is_file() {
@@ -210,6 +210,7 @@ pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact_state: bool, kv_q8:
         if let Ok(doc) = pyjson::loads(&text) {
             if let Some(Value::Dict(wm)) = doc.get("weight_map") {
                 let mut shards = BTreeSet::new();
+                let mut rank_shards = BTreeSet::new();
                 for (k, v) in wm {
                     if k.starts_with("mtp.") {
                         has_mtp = true;
@@ -221,7 +222,17 @@ pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact_state: bool, kv_q8:
                             } else if name == "mtp4.safetensors" {
                                 counted_mtp4 = true;
                             }
+                            if is_glm5next && super::glm5next_fit::is_kda_projection(k) {
+                                rank_shards.insert(name);
+                            }
                             shards.insert(name.to_string());
+                        }
+                    }
+                }
+                if let Some(cfg) = &mut glm5next_config {
+                    for name in rank_shards {
+                        if let Some(rank) = super::glm5next_fit::kda_rank(&checkpoint.join(name)) {
+                            cfg.max_kda_rank = cfg.max_kda_rank.max(rank);
                         }
                     }
                 }
@@ -383,7 +394,13 @@ fn recommend_inkling2_defaults(
     }
 }
 
+/// The GLM layout already includes the reserve. Do not borrow another 4 GiB from it.
+pub fn glm5next_budget_bytes(host: &HostMemory) -> Option<u64> {
+    [host.mem_total_kb, host.mem_available_kb].into_iter().flatten().min().map(|kb| kb.saturating_mul(1024))
+}
+
 fn recommend_glm5next_defaults(
+    run: memory_fit::GlmRun,
     host: &HostMemory,
     ckpt: &CheckpointFootprint,
     budget_bytes: u64,
@@ -391,7 +408,6 @@ fn recommend_glm5next_defaults(
 ) -> UmaDefaults {
     let cfg = ckpt.glm5next_config.clone().unwrap_or_else(|| formats::Glm5NextConfig::flash_53(true));
     let reserve_bytes = (reserve_mib as u64).saturating_mul(BYTES_PER_MIB);
-    let include_mtp = cfg.num_nextn_predict_layers > 0;
     let cap = |c: i64| c.min(cfg.max_position_embeddings);
     // Tight-headroom ladder for 101.3 GiB EXL3 sc_2.60bpw on 128 GB UMA (each 256K slot is ~1.76 GiB).
     let candidates: &[(i64, i64, i64)] = match host.class {
@@ -417,15 +433,8 @@ fn recommend_glm5next_defaults(
     };
     for &(streams, ctx, cache_mib) in candidates {
         if ckpt.weights_bytes == 0
-            || memory_fit::glm5next_fits_uma(
-                budget_bytes,
-                ckpt.weights_bytes,
-                reserve_bytes,
-                &cfg,
-                streams,
-                ctx,
-                cache_mib,
-                include_mtp,
+            || memory_fit::glm5next_layout_fits_uma(
+                budget_bytes, ckpt.weights_bytes, reserve_bytes, &cfg, streams, ctx, 0, 0, cache_mib, run,
             )
             .is_ok()
         {
@@ -454,6 +463,15 @@ fn recommend_glm5next_defaults(
 /// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
 /// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
+    recommend_with_run(host, ckpt, ple_host, memory_fit::GlmRun::default())
+}
+
+pub(super) fn recommend_with_run(
+    host: &HostMemory,
+    ckpt: &CheckpointFootprint,
+    ple_host: bool,
+    run: memory_fit::GlmRun,
+) -> Option<UmaDefaults> {
     if ckpt.is_hy4 {
         return None;
     }
@@ -462,7 +480,8 @@ pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_hos
     };
     let reserve_mib = reserve_mib_for_class(host.class);
     if ckpt.is_glm5next {
-        return Some(recommend_glm5next_defaults(host, ckpt, budget_bytes, reserve_mib));
+        let budget = glm5next_budget_bytes(host)?;
+        return Some(recommend_glm5next_defaults(run, host, ckpt, budget, reserve_mib));
     }
     if ckpt.is_inkling2 {
         return Some(recommend_inkling2_defaults(host, ckpt, budget_bytes, reserve_mib));

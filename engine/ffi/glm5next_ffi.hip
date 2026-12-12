@@ -240,8 +240,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, Glm5NextGpuLogitView* logit_view, const SessionConfig& settings)
       : dw_(dw),
-        ws_(dw.cfg, std::max({16, prefill_rows, std::min(slots, 8) * 4}), context, dw.max_kda_rank,
-            std::max(4, std::min(slots, 8) * 4)),
+        ws_(dw.cfg, crucible::glm5next::Glm5NextWorkspaceRows(slots, prefill_rows), context, dw.max_kda_rank,
+            crucible::glm5next::Glm5NextLogitRows(slots)),
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
         logit_view_(logit_view),

@@ -45,6 +45,8 @@ pub struct PreFlightFlags {
     pub serial: bool,
     pub has_streams: bool,
     pub explicit_streams: Option<i64>,
+    pub explicit_prefill: Option<i64>,
+    pub explicit_mtp_window: Option<i64>,
     pub has_ctx: bool,
     pub explicit_ctx: Option<i64>,
     pub has_short_streams: bool,
@@ -115,6 +117,12 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                 }
                 "-h" | "--help" | "--version" => flags.help_or_version = true,
                 "--serial" => flags.serial = true,
+                "--prefill" => {
+                    flags.explicit_prefill = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
+                "--mtp-window" => {
+                    flags.explicit_mtp_window = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
+                }
                 "--streams" => {
                     flags.has_streams = true;
                     flags.explicit_streams = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
@@ -266,17 +274,16 @@ pub fn prepare_serve_with(
         let kv_word = flags.kv_cache_dtype.as_deref().or(env_kv.as_deref());
         let kv_q8 = uma_fit::kv_q8_enabled(exact.as_deref(), kv_word);
         let fp = uma_fit::measure_checkpoint_with_kv(&ckpt, compact_state, kv_q8);
-        if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
+        let run = memory_fit::GlmRun {
+            prefill: flags.explicit_prefill.unwrap_or(0),
+            mtp: flags.explicit_mtp_window != Some(0),
+            ..Default::default()
+        };
+        if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run) {
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
-            if fp.is_glm5next
-                && (flags.has_streams
-                    || flags.has_ctx
-                    || flags.has_cache_mib
-                    || flags.has_host_reserve
-                    || flags.has_short_streams
-                    || flags.has_short_ctx)
-            {
-                if let (Some(budget), Some(ref cfg)) = (uma_fit::effective_budget_bytes(host), &fp.glm5next_config) {
+            // Check the final layout, including the smallest fallback when no candidate fits.
+            if fp.is_glm5next {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.glm5next_config) {
                     let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
                     let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
                     let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
@@ -312,13 +319,13 @@ pub fn prepare_serve_with(
                             eff_short_streams,
                             eff_short_ctx,
                             eff_cache,
-                            cfg.num_nextn_predict_layers > 0,
+                            run,
                         ) {
                             return Err(format!(
                                 "GLM-5.3-Flash UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
                                  {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
                                  {eff_reserve_mib} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                                 Lower --streams/--ctx/--conversation-cache-mib or pass --no-auto-fit.",
+                                 Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
                                 need as f64 / (1u64 << 30) as f64,
                                 budget as f64 / (1u64 << 30) as f64,
                                 host.class.label()

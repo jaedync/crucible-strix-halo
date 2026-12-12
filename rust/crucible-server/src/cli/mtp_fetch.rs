@@ -177,7 +177,7 @@ fn is_plain_shard_name(shard: &str) -> bool {
     !shard.is_empty() && shard != "." && shard != ".." && !shard.contains('/') && !shard.contains('\\')
 }
 
-fn read_safetensors_header(path: &Path) -> Option<(u64, Value)> {
+pub(super) fn read_safetensors_header(path: &Path) -> Option<(u64, Value)> {
     let mut f = File::open(path).ok()?;
     let mut len_buf = [0u8; 8];
     f.read_exact(&mut len_buf).ok()?;

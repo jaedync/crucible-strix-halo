@@ -211,30 +211,59 @@ fn plugin_link_discovers_glm5next_plugin_for_default_engine_target() {
 }
 
 #[test]
-fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
+fn glm_workspace_uses_the_largest_indexed_decay_or_gate_projection() {
+    let root = scratch("kda-rank");
+    write_glm53_ckpt(&root, 0);
+    let mut index = Vec::new();
+    for (layer, kind, rank) in [(0, "f", 128), (1, "g", 384), (2, "f", 256)] {
+        let name = format!("model.language_model.layers.{layer}.self_attn.{kind}_a_proj.weight");
+        let file = format!("weights-{layer}.safetensors");
+        index.push(format!(r#""{name}":"{file}""#));
+        let header = format!(r#"{{"{name}":{{"shape":[{rank},4096]}}}}"#);
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend_from_slice(header.as_bytes());
+        fs::write(root.join(file), data).unwrap();
+    }
+    fs::write(root.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{{}}}}}"#, index.join(",")))
+        .unwrap();
+    let fp = uma_fit::measure_checkpoint(&root);
+    assert_eq!(fp.glm5next_config.unwrap().max_kda_rank, 384);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let cfg = Glm5NextConfig::flash_53(true);
     let weights_101_3g = (101.3 * (GIB as f64)) as u64;
     let slot_256k = memory_fit::glm5next_stream_bytes(&cfg, 262_144, true);
     let slot_524k = memory_fit::glm5next_stream_bytes(&cfg, 524_288, true);
 
-    // Exact match to C++ PlanGlm5NextSlotBytes (~1.76 GiB at 256K, ~3.44 GiB at 524K).
+    // Exact match to C++ ComputeGlm5NextDeviceStateAllocBytes (~1.76 GiB at 256K, ~3.44 GiB at 524K).
     assert!(slot_256k > (1.7 * GIB as f64) as u64 && slot_256k < (1.85 * GIB as f64) as u64);
     assert!(slot_524k > (3.35 * GIB as f64) as u64 && slot_524k < (3.55 * GIB as f64) as u64);
 
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
-        mem_available_kb: Some(122 * KIB_PER_GIB),
+        mem_available_kb: Some(125 * KIB_PER_GIB),
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };
-    let budget_128 = uma_fit::effective_budget_bytes(&host_128).unwrap();
+    let budget_128 = uma_fit::glm5next_budget_bytes(&host_128).unwrap();
     let reserve_11g = 11_264 * (1u64 << 20);
-    // 4 x 256K + 2 GiB cache and 2 x 524K + 2 GiB cache BOTH fit cleanly in 128 GB UMA!
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_ok());
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_ok());
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_ok());
+    // The fourth rollback and the shared workspace put four 256K slots just over this budget.
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_err()
+    );
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_ok()
+    );
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_ok()
+    );
     // 8 x 524K must be refused (exceeds 128 GB UMA!).
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_err());
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_err()
+    );
 
     let fp = CheckpointFootprint {
         weights_bytes: weights_101_3g,
@@ -249,26 +278,37 @@ fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
         slot_256k_bytes: slot_256k,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    assert_eq!(rec.streams, 4);
-    assert_eq!(rec.ctx, 262_144);
+    assert_eq!(rec.streams, 2);
+    assert_eq!(rec.ctx, 524_288);
+    let tighter = HostMemory { mem_available_kb: Some(122 * KIB_PER_GIB), ..host_128.clone() };
+    assert_eq!(uma_fit::glm5next_budget_bytes(&tighter), Some(122 * GIB));
+    assert_eq!(uma_fit::recommend_defaults(&tighter, &fp, false).unwrap().ctx, 262_144);
     assert_eq!(rec.conversation_cache_mib, 2048);
 
-    // Zero-config accepts 4 x 256K and 2 x 524K on 128 GB UMA and refuses 8 x 524K OOM fail-closed.
+    // Explicit and inferred layouts must use the same grid and reserve.
     let ckpt = scratch("zcfg");
     write_glm53_ckpt(&ckpt, weights_101_3g);
     let ckpt_s = ckpt.to_string_lossy().into_owned();
     let hf = HfOptions { offline: true, ..HfOptions::default() };
     let mtp = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
-    let argv_ok: Vec<String> = ["crucible-server", &ckpt_s, "--streams", "2", "--ctx", "524288"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let argv_ok: Vec<String> =
+        ["crucible-server", &ckpt_s, "--streams", "2", "--ctx", "524288"].iter().map(|s| s.to_string()).collect();
     assert!(zero_config::prepare_serve_with(&argv_ok, None, &host_128, &hf, &mtp).is_ok());
 
-    let argv_oom: Vec<String> = ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "524288"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let prepare = |flags: &[&str]| {
+        let args =
+            ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
+        zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
+    };
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--mtp-window=0"]).is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill", "4096", "--mtp-window", "0"]).is_err());
+    let tiny = HostMemory { mem_available_kb: Some(100 * KIB_PER_GIB), ..host_128.clone() };
+    let implicit = vec!["crucible-server".to_string(), ckpt_s.clone()];
+    assert!(zero_config::prepare_serve_with(&implicit, None, &tiny, &hf, &mtp).is_err());
+
+    let argv_oom: Vec<String> =
+        ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "524288"].iter().map(|s| s.to_string()).collect();
     let err = zero_config::prepare_serve_with(&argv_oom, None, &host_128, &hf, &mtp).unwrap_err();
     assert!(err.contains("GLM-5.3-Flash UMA memory fit refused"), "unexpected error: {err}");
 
@@ -664,6 +704,8 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     };
     check.validate(&mut cfg, &ready).expect("ReadyCheck::validate must accept live glm5next ready event");
     assert_eq!(check.prefill_rows, Some(512));
+    let expected = memory_fit::glm5next_stream_bytes(&Glm5NextConfig::flash_53(true), 262_144, true);
+    assert_eq!(int_of(ready.get("slot_bytes")), Some(expected as i64));
     assert!(!check.prefill_interleave);
     assert!(cfg.ping_op);
     assert_eq!(cfg.engine_line_bytes, Some(16_777_216));

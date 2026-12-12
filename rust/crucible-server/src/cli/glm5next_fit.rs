@@ -1,0 +1,285 @@
+//! GLM preflight uses the same 256-byte spans as scratch_plan.h. The CLI must run before it loads a plugin.
+use super::formats::Glm5NextConfig;
+use super::mtp_fetch::read_safetensors_header;
+use crucible_chat::Value;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug)]
+pub struct GlmRun {
+    pub prefill: i64,
+    pub mtp: bool,
+    pub exact: bool,
+}
+
+impl From<bool> for GlmRun {
+    fn from(mtp: bool) -> Self {
+        Self { mtp, ..Self::default() }
+    }
+}
+
+impl Default for GlmRun {
+    fn default() -> Self {
+        Self { prefill: 0, mtp: true, exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") }
+    }
+}
+
+// The checkpoint, not config.json, supplies the two KDA projection ranks.
+pub(super) fn kda_rank(shard: &Path) -> Option<i64> {
+    let (_, doc) = read_safetensors_header(shard)?;
+    doc.as_dict()?
+        .iter()
+        .filter_map(|(key, value)| {
+            if !is_kda_projection(key) {
+                return None;
+            }
+            let Value::List(shape) = value.get("shape")? else { return None };
+            match shape.first()? {
+                Value::Int(n) if (1..=i32::MAX as i64).contains(n) => Some(*n),
+                _ => None,
+            }
+        })
+        .max()
+}
+
+pub(super) fn is_kda_projection(key: &str) -> bool {
+    key.ends_with(".self_attn.f_a_proj.weight") || key.ends_with(".self_attn.g_a_proj.weight")
+}
+
+// Geometry values are nonnegative int32s. Widen before multiplying and narrow only the final sum.
+fn align(n: u128) -> u128 {
+    n.next_multiple_of(256)
+}
+
+fn spans(bytes: &[u128]) -> u128 {
+    bytes.iter().copied().map(align).sum()
+}
+
+fn kda(c: &Glm5NextConfig, state_width: u128) -> u128 {
+    let width = c.kda_num_heads as u128 * c.kda_head_dim as u128;
+    c.num_kda_layers as u128
+        * spans(&[width * state_width * c.kda_head_dim as u128, width * 3 * (c.kda_short_conv_kernel - 1) as u128 * 4])
+}
+
+pub fn slot_with_widths(c: &Glm5NextConfig, ctx: i64, draft_kv: bool, state: u64, kv: u64, index: u64) -> u64 {
+    if ctx <= 0 || !matches!(state, 2 | 4) || !matches!(kv, 1 | 2 | 4) || !matches!(index, 1 | 2 | 4) {
+        return 0;
+    }
+    let n = ctx as u128;
+    let pool = c.index_kpool as u128;
+    let d = c.index_head_dim as u128;
+    let mla = c.num_mla_layers as u128;
+    let draft = if draft_kv { c.num_nextn_predict_layers as u128 } else { 0 };
+    let indices = if c.index_share_for_mtp_iteration && mla > 0 { mla } else { mla + draft };
+    let rows = |count: u128, dim: u128, width: u64| {
+        align(count * dim * width as u128) + if width == 1 { align(count * 4) } else { 0 }
+    };
+    let bytes = kda(c, state as u128)
+        + (mla + draft) * rows(n, c.kv_lora_rank as u128, kv)
+        + indices * (rows(n.div_ceil(pool), d, index) + 2 * align(pool * d * 4))
+        + align(c.hidden_size as u128 * 4);
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+pub fn slot(c: &Glm5NextConfig, ctx: i64) -> u64 {
+    use super::memory_fit::{
+        GLM5NEXT_INDEXER_KEY_ELEM_BYTES, GLM5NEXT_KDA_STATE_ELEM_BYTES, GLM5NEXT_MLA_KV_ELEM_BYTES,
+    };
+    // DeviceState allocates draft KV even when --mtp-window 0 disables verification.
+    slot_with_widths(
+        c,
+        ctx,
+        true,
+        GLM5NEXT_KDA_STATE_ELEM_BYTES,
+        GLM5NEXT_MLA_KV_ELEM_BYTES,
+        GLM5NEXT_INDEXER_KEY_ELEM_BYTES,
+    )
+}
+
+fn rollback(c: &Glm5NextConfig) -> u128 {
+    const DRAFTS: u128 = 3;
+    let pool = c.index_kpool as u128;
+    let d = c.index_head_dim as u128;
+    let index = 2 * align(pool * d * 4) + (2 + DRAFTS / pool) * align(d * 2);
+    let trunk = kda(c, 2) + c.num_mla_layers as u128 * index;
+    let extra = if c.index_share_for_mtp_iteration && c.num_mla_layers > 0 { 0 } else { index };
+    (DRAFTS + 1) * trunk + extra + align(c.hidden_size as u128 * 4)
+}
+
+fn vision(c: &Glm5NextConfig) -> (u128, u128) {
+    let Some(v) = &c.vision else { return (0, 0) };
+    let width = v.hidden_size as u128;
+    let inter = v.intermediate_size as u128;
+    let out = v.out_hidden_size as u128;
+    let side = (v.image_size / v.patch_size) as u128;
+    let merged = width * (v.spatial_merge_size as u128).pow(2);
+    let io = (3 * width).max(inter).max(merged).max(out).max(v.projection_intermediate_size as u128);
+    let patches = side * side;
+    let down = patches / (v.spatial_merge_size as u128).pow(2);
+    let pixels = (v.image_size as u128).pow(2) * v.temporal_patch_size as u128 * v.in_channels as u128;
+    let mlp = (patches * inter).max(down * v.projection_intermediate_size as u128);
+    let merger = down * (merged + merged.max(out) + 3 * out);
+    (io, (pixels + 10 * patches * width + 3 * mlp + merger) * 4)
+}
+
+fn moe(c: &Glm5NextConfig, rows: u128, inter: u128) -> u128 {
+    let h = c.hidden_size as u128;
+    let experts = c.num_experts_per_tok.max(1) as u128;
+    let tk = rows.min(4096) * experts;
+    let decode = rows.min(16) * experts;
+    let i = c.moe_intermediate_size.max(1) as u128;
+    let partial = (2 * tk).max(8 * decode);
+    // The task table has six buckets of 36,864 five-int records. Each deduplication record has 18 ints.
+    let tables = spans(&[6 * 36_864 * 5 * 4, (6 + 2 * 512) * 4, 128 * 18 * 4, 4]);
+    align(rows * c.n_routed_experts.max(1) as u128 * 4)
+        + 2 * align(rows * experts * 4)
+        + 3 * align(rows * inter * 4)
+        + 2 * align(tk * h * 2)
+        + 2 * align(partial * i)
+        + align(tk * i * 2)
+        + align(partial * h)
+        + 3 * align(tk * 4)
+        + tables
+        + spans(&[rows * h * 4, rows * 2 * h * 4])
+}
+
+fn attention(c: &Glm5NextConfig, r: u128, ctx: u128) -> u128 {
+    let heads = c.num_attention_heads as u128;
+    let kv = c.kv_lora_rank as u128;
+    let half = heads == 64 && kv == 512 && c.qk_head_dim % 16 == 0 && c.v_head_dim % 128 == 0;
+    let latent = r.min(1024) * heads * kv * if half { 2 } else { 4 };
+    let absorbed = if half { latent.max(32 * heads * kv * 4) } else { latent };
+    let idx = c.index_head_dim as u128;
+    let nh = c.index_n_heads as u128;
+    let blocks = ctx.div_ceil(c.index_kpool as u128);
+    const BATCH: u128 = 64;
+    spans(&[
+        r * c.q_lora_rank as u128 * 4,
+        r * heads * c.qk_head_dim as u128 * 4,
+        r * kv * 4,
+        absorbed,
+        latent,
+        r * heads * c.v_head_dim as u128 * 4,
+        r * nh * idx * 4,
+        r * nh * 4,
+        r * idx * 4,
+        r * idx * 4,
+        idx * 4,
+        BATCH * blocks * 4,
+        4096,
+        ctx.max(nh) * 4,
+        4,
+        BATCH * c.index_topk as u128 * 4,
+        BATCH * 4,
+        r * 4,
+        r * nh * 4,
+    ])
+}
+
+fn workspace(c: &Glm5NextConfig, ctx: u128, r: u128, logits: u128, exact: bool, vision_io: u128) -> u128 {
+    let h = c.hidden_size as u128;
+    let m = c.hc_mult as u128;
+    let kw = c.kda_num_heads as u128 * c.kda_head_dim as u128;
+    let rank = c.max_kda_rank as u128;
+    let streams = if exact || m != 4 || !h.is_multiple_of(4) { r * 4 } else { (r * 2).max(logits.max(16) * 4) };
+    let hidden = spans(&[
+        r.max(32) * 4,
+        logits.max(32) * 4,
+        logits.max(32) * 4,
+        r * m * m * 4,
+        2 * r * (2 * m + m * m) * 4,
+        r * 4,
+        logits * h * 4,
+        h * 4,
+    ]) + 2 * align(streams * m * h)
+        + 2 * align(r * m * 4)
+        + 4 * align(r * h * 4);
+    let recurrent = 2 * align(r * 3 * kw * 4)
+        + 2 * align(r * rank * 4)
+        + 4 * align(r * kw * 4)
+        + align(r * c.kda_num_heads as u128 * 4);
+    let inter = (c.intermediate_size as u128).max(c.n_shared_experts.max(1) as u128 * c.moe_intermediate_size as u128);
+    let v = c.num_attention_heads as u128 * c.v_head_dim as u128;
+    let q = c.num_attention_heads as u128 * c.qk_head_dim as u128;
+    let index = c.index_n_heads as u128 * c.index_head_dim as u128;
+    let io = (2 * h).max(3 * kw).max(q).max(v).max(index).max(inter).max(vision_io);
+    let vocab = c.vocab_size as u128;
+    let xh = r.min(384) * io;
+    let strip =
+        if r >= 512 { spans(&[(h * (3 * kw).max(v).max(inter) * 2).min(16 << 20), 4096 + 8192 * 32]) } else { 0 };
+    let exl3 = spans(&[
+        m * 4,
+        logits * vocab * 4,
+        xh * 2,
+        xh.max(r * h.max(v)) * 2,
+        xh.max(logits * vocab) * 4,
+        (align(io.max(vocab)) / 128 + 2) * 4,
+    ]) + strip;
+    hidden + recurrent + attention(c, r, ctx) + moe(c, r, inter) + exl3
+}
+
+pub fn scratch(c: &Glm5NextConfig, ctx: i64, slots: i64, run: GlmRun) -> u64 {
+    let logits = 4 * slots.clamp(1, 8) as u128;
+    let grid = if run.prefill > 0 { run.prefill } else { 2048.min(ctx) };
+    let rows = (grid.max(16) as u128).max(logits);
+    let (io, vision) = vision(c);
+    let undo = if run.mtp && c.num_nextn_predict_layers > 0 { rollback(c) * slots as u128 } else { 0 };
+    let total = workspace(c, ctx as u128, rows, logits, run.exact, io) + undo + vision;
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::memory_fit::glm5next_layout_fits_uma;
+
+    #[test]
+    fn exact_constructor_sizes_and_one_byte_boundaries() {
+        let cfg = Glm5NextConfig::flash_53(false);
+        let slot_bytes = 1_889_136_640;
+        assert_eq!(slot(&cfg, 262_144), slot_bytes);
+        for ctx in [1, 257, 65_537, 262_144, 524_288, 1_048_576] {
+            let breakdown = crate::cli::memory_fit::glm5next_stream_bytes_with_widths(&cfg, ctx, true, 2, 1, 2);
+            assert_eq!(slot(&cfg, ctx), breakdown);
+        }
+        assert_eq!(rollback(&cfg), 325_539_840);
+        for (prefill, exact, workspace) in [
+            (2048, false, 2_581_450_752_u64),
+            (4096, false, 4_922_028_032),
+            (2048, true, 2_715_668_480),
+            (4096, true, 5_190_463_488),
+        ] {
+            for mtp in [false, true] {
+                let run = GlmRun { prefill, exact, mtp };
+                let overhead = workspace + if mtp { 4 * 325_539_840 } else { 0 };
+                assert_eq!(scratch(&cfg, 262_144, 4, run), overhead);
+                for short in [0, 2] {
+                    let fit = |budget| {
+                        glm5next_layout_fits_uma(budget, 141, 37, &cfg, 4 - short, 262_144, short, 65_537, 1, run)
+                    };
+                    let need = overhead
+                        + (4 - short) as u64 * slot_bytes
+                        + short as u64 * slot(&cfg, 65_537)
+                        + (1 << 20)
+                        + 178;
+                    assert_eq!(fit(need - 1), Err(need));
+                    assert_eq!(fit(need), Ok(need));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn different_rank_and_vision_cost_use_the_selected_grid() {
+        let mut cfg = Glm5NextConfig::flash_53(false);
+        let run = GlmRun { prefill: 0, mtp: false, exact: false };
+        let base = scratch(&cfg, 262_144, 4, run);
+        cfg.max_kda_rank = 256;
+        assert_eq!(scratch(&cfg, 262_144, 4, run) - base, 2 * 2048 * 128 * 4);
+        let vision_cfg = Glm5NextConfig::flash_53(true);
+        assert_eq!(
+            scratch(&vision_cfg, 262_144, 4, run) - base,
+            4 * (6 * 448 * 448 + 10 * 1024 * 1024 + 3 * 1024 * 4096 + 5 * 256 * 4096)
+        );
+        assert_eq!(scratch(&vision_cfg, 64, 2, run), scratch(&vision_cfg, 64, 2, GlmRun { prefill: 64, ..run }));
+    }
+}
