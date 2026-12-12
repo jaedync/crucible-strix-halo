@@ -1,7 +1,10 @@
 // Fixed-capacity transient checkpoints. Keys and device copies share the prepaid buffers.
 #pragma once
 
+// The CPU test supplies a host snapshot with an interruptible copy.
+#if defined(__HIPCC__) || defined(__HIP__)
 #include "../model/glm5next/prefix_snapshot.h"
+#endif
 #include "../runtime/batch_admission.h"
 #include "batch_conversation_cache.h"
 
@@ -86,6 +89,7 @@ class ReservedFrontiers {
     }
     auto& slot = slots_[target];
     slot.bytes = 0;  // A transfer error must never publish a partially written checkpoint.
+    slot.access = 0;  // Reuse an interrupted save before evicting another branch.
     std::memcpy(Buffer(target), key.data(), key.size_bytes());
     PrefixSnapshot::SaveTo(state, Buffer(target) + key.size_bytes());
     slot.policy = policy;

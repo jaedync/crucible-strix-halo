@@ -76,9 +76,11 @@ struct SlotCheckpointIO {
     ~Buffer() { if (device) HIP_OK_CLEANUP(hipFree(device)); }
   };
   static void Save(const SequenceState& state, Buffer& buffer) {
+    // Invalidate the old image before the first write, including a same-position overwrite.
+    buffer.saved_bytes = 0;
     size_t offset = 0;
     for (const auto& span : Spans(state, state.hist.size())) {
-      if (offset + span.bytes > buffer.bytes - buffer.tail) throw std::logic_error("slot checkpoint buffer is too small");
+      if (span.bytes > buffer.bytes - buffer.tail - offset) throw std::logic_error("slot checkpoint buffer is too small");
       HIP_OK(hipMemcpyAsync(buffer.device + offset, span.pointer, span.bytes, hipMemcpyDeviceToDevice, 0));
       offset += span.bytes;
     }
@@ -94,13 +96,7 @@ struct SlotCheckpointIO {
     if (buffer.position != length || state.hist.size() < length ||
         !std::equal(point.hist.begin(), point.hist.end(), state.hist.begin()))
       throw std::logic_error("slot checkpoint rows are no longer on the slot");
-    if (buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(state))
-      throw std::runtime_error("snapshot cache layout changed");
-    const auto spans = Spans(state, length);
-    size_t total = 0;
-    for (const auto& span : spans) total += span.bytes;
-    if (total != buffer.saved_bytes || total > buffer.bytes - buffer.tail)
-      throw std::runtime_error("snapshot state layout changed");
+    const auto spans = CheckedSpans(state, buffer, length);
     size_t offset = 0;
     for (const auto& span : spans) {
       HIP_OK(hipMemcpyAsync(const_cast<void*>(span.pointer), buffer.device + offset, span.bytes,
@@ -141,7 +137,7 @@ struct SlotCheckpointIO {
       throw std::logic_error("slot fork point needs a point whose rows are still on the slot");
     std::vector<ConversationStateIO::SpanSource> sources;
     size_t offset = 0;
-    for (const auto& span : Spans(state, length)) {
+    for (const auto& span : CheckedSpans(state, buffer, length)) {
       sources.push_back({span.pointer, buffer.device + offset, span.bytes});
       offset += span.bytes;
     }
@@ -234,6 +230,8 @@ struct SlotCheckpointIO {
     if (ConversationStateIO::StatePoolBf16(donor) != ConversationStateIO::StatePoolBf16(target) ||
         buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(target))
       throw std::runtime_error("snapshot cache layout changed");
+    // Restore checks the image too, but only after the row copies have changed the target.
+    CheckedSpans(target, buffer, length);
     std::vector<std::pair<const void*, void*>> rows;
     std::vector<size_t> sizes;
     for (const auto& [layer, cache] : donor.qc) {
@@ -256,6 +254,20 @@ struct SlotCheckpointIO {
   }
 
  private:
+  static std::vector<DeviceSpan> CheckedSpans(const SequenceState& state, const Buffer& buffer, size_t length) {
+    if (buffer.pool_bf16 != ConversationStateIO::StatePoolBf16(state))
+      throw std::runtime_error("snapshot cache layout changed");
+    if (!buffer.saved_bytes || buffer.saved_bytes > buffer.bytes - buffer.tail)
+      throw std::runtime_error("incomplete slot checkpoint");
+    auto spans = Spans(state, length);
+    size_t remaining = buffer.saved_bytes;
+    for (const auto& span : spans) {
+      if (span.bytes > remaining) throw std::runtime_error("snapshot state layout changed");
+      remaining -= span.bytes;
+    }
+    if (remaining) throw std::runtime_error("snapshot state layout changed");
+    return spans;
+  }
   // SaveFrom's rules and sources: a grid point with target state whose rows the stream still holds, and the spans of
   // Spans(state, length) that Save copied into the buffer.
   static std::vector<ConversationStateIO::SpanSource> Sources(const SequenceState& state, const Buffer& buffer,
@@ -266,7 +278,7 @@ struct SlotCheckpointIO {
       throw std::logic_error("slot frontier copy needs a grid point whose rows are still on the slot");
     std::vector<ConversationStateIO::SpanSource> sources;
     size_t offset = 0;
-    for (const auto& span : Spans(state, length)) {
+    for (const auto& span : CheckedSpans(state, buffer, length)) {
       sources.push_back({span.pointer, buffer.device + offset, span.bytes});
       offset += span.bytes;
     }

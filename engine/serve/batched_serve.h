@@ -530,6 +530,7 @@ class BatchPrefixCache {
     if (used != cut_->saved_bytes || cut_->pool_bf16 != ConversationStateIO::StatePoolBf16(engine_.ActiveSequence()))
       throw std::runtime_error("snapshot state layout changed");
     if (used > buffer.bytes - buffer.tail) throw std::logic_error("slot checkpoint buffer is too small");
+    buffer.saved_bytes = 0;
     HIP_OK(hipMemcpyAsync(buffer.device, cut_->device, used, hipMemcpyDeviceToDevice, 0));
     buffer.position = cut_->position;
     buffer.retained = cut_->retained;

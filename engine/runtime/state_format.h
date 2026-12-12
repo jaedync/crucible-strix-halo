@@ -201,6 +201,7 @@ struct StateMeta {
   std::vector<StateDigest> digests;  // index only: the digests of `blocks` (a derived spill takes them, state_disk.h)
   bool superseded = false;  // index only: a longer state on disk extends this one (its own branch moved on)
   bool rung = false;        // index only: the branch ladder keeps this older state (state_disk.h Prune)
+  uint64_t revision = 0;    // index only: a name can be reused while a reader holds the old file open
 };
 // One block of a state file's list: its digest, its size and the snapshot ranges that it fills.
 struct StateBlockEntry {

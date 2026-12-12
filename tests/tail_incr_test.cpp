@@ -49,7 +49,9 @@ int hipStreamSynchronize(int stream) { assert(stream == 0); return 0; }
 constexpr int hipMemcpyDeviceToDevice = 2;
 int hipMalloc(uint8_t** output, size_t bytes) { *output = static_cast<uint8_t*>(std::malloc(bytes)); return *output ? 0 : 1; }
 int hipFree(void* pointer) { std::free(pointer); return 0; }
+int fail_after = -1;
 int hipMemcpyAsync(void* output, const void* input, size_t bytes, int direction, int stream) {
+  if (fail_after >= 0 && fail_after-- == 0) throw std::runtime_error("injected checkpoint transfer failure");
   assert(direction == hipMemcpyDeviceToDevice && stream == 0);
   std::memcpy(output, input, bytes);
   return 0;
@@ -640,7 +642,53 @@ void SaveKeepsTheTail() {
   assert(threw);
 }
 
+// The buffer can outlive a failed overwrite. Neither a copy nor a spill may use a partial image.
+void CheckpointPublication() {
+  Engine e;
+  for (int i = 0; i < 2; ++i) e.sequences_.push_back(std::make_unique<SequenceState>(256, true, false));
+  auto& donor = *e.sequences_[0];
+  auto& target = *e.sequences_[1];
+  constexpr size_t n = 128;
+  Forward(donor, 0, n, 1);
+  Forward(target, 0, n, 2);
+  const SlotCheckpoint point{donor.hist, {}, 0, false, CheckpointKind::Frontier, 1, {n, false, false}};
+  const auto resume = FrontierResume(n);
+  std::vector<float> stk((kMaxRows + 1) * kWide), carry(kWide);
+  SlotCheckpointIO::Buffer buf(SlotCheckpointIO::Bytes(donor));
+  const SlotBytes before(target);
+  auto refused = [&](auto operation) {
+    bool threw = false;
+    try { operation(); } catch (const std::exception&) { threw = true; }
+    assert(threw && SlotBytes(target) == before);
+  };
+  auto check = [&] {
+    refused([&] { SlotCheckpointIO::CopyPointTo(donor, buf, point, target); });
+    refused([&] { SlotCheckpointIO::CopyTo(e, donor, buf, point, resume, stk.data(), carry.data(), target); });
+    refused([&] { SlotCheckpointIO::SaveFrom(e, donor, buf, point, resume, stk.data(), carry.data()); });
+    refused([&] { SlotCheckpointIO::SaveDerived(e, donor, buf, point, resume, stk.data(), carry.data(), {}); });
+    refused([&] { SlotCheckpointIO::Restore(donor, buf, point); });
+  };
+  SlotCheckpointIO::Save(donor, buf);
+  --buf.saved_bytes;
+  check();
+  SlotCheckpointIO::Save(donor, buf);
+  buf.pool_bf16 = !buf.pool_bf16;
+  check();
+  for (size_t i = 0; i < SlotCheckpointIO::Spans(donor, n).size(); ++i) {
+    SlotCheckpointIO::Save(donor, buf);
+    fail_after = int(i);
+    bool failed = false;
+    try { SlotCheckpointIO::Save(donor, buf); } catch (const std::runtime_error&) { failed = true; }
+    assert(failed);
+    check();
+  }
+  SlotCheckpointIO::Save(donor, buf);
+  SlotCheckpointIO::CopyPointTo(donor, buf, point, target);
+  assert(target.hist == point.hist && SlotBytes(target).SameGdn(SlotBytes(donor)));
+}
+
 int main() {
+  CheckpointPublication();
   SaveKeepsTheTail();
   for (bool compact : {false, true})
     for (bool donor_mtp : {false, true})

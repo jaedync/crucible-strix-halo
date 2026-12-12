@@ -499,19 +499,21 @@ class StateDisk {
         return status;
       }
       const auto indexed = index_.find(meta.name);
-      if (indexed == index_.end()) return {StageState::Failed, status.tokens, "missing"};
+      if (indexed == index_.end() || indexed->second.revision != meta.revision)
+        return {StageState::Failed, status.tokens, "missing"};
       for (const auto& block : indexed->second.blocks) {
         const auto found = blocks_.find(block);
         if (found == blocks_.end() || found->second.bad) return {StageState::Failed, status.tokens, "damaged"};
       }
-      if (staged_bytes_ + meta.payload > room) return {StageState::None, status.tokens, "memory"};
+      const auto payload = indexed->second.payload;
+      if (staged_bytes_ > room || payload > room - staged_bytes_) return {StageState::None, status.tokens, "memory"};
       indexed->second.used = ++tick_;
       Pin(indexed->second.blocks);
       Staged staged;
       staged.meta = indexed->second;
       staged.pinned = true;
       staged_[meta.name] = std::move(staged);
-      staged_bytes_ += meta.payload;
+      staged_bytes_ += payload;
       reads_.push_back(meta.name);
       status.state = StageState::Reading;
     }
@@ -555,7 +557,8 @@ class StateDisk {
   // The request restored `ready`: its host copy leaves (the files stay on disk).
   void Consume(const ReadyState& ready) {
     std::lock_guard lock(mutex_);
-    if (const auto found = staged_.find(ready.meta.name); found != staged_.end() && found->second.state == StageState::Ready)
+    if (const auto found = staged_.find(ready.meta.name);
+        found != staged_.end() && found->second.state == StageState::Ready && found->second.snapshot == ready.snapshot)
       Unstage(found);
   }
   // Waits until every queued spill is written or refused. False when `seconds` pass first.
@@ -1291,6 +1294,7 @@ class StateDisk {
   }
   // Holds mutex_. Adds `meta` to the index and updates the superseded marks: one pass over the index.
   void Insert(StateMeta meta) {
+    meta.revision = ++revision_;
     meta.superseded = false;
     for (auto& [other_name, other] : index_) {
       if (other_name == meta.name) continue;
@@ -1706,8 +1710,13 @@ class StateDisk {
         if (found == staged_.end()) continue;
         meta = found->second.meta;
         // The read holds the state file from here: an eviction during the read renames it, and the read goes on.
-        fd = StateOpen(dir_ / name, O_RDONLY);
-        if (fd < 0) open_error = errno;
+        const auto indexed = index_.find(name);
+        if (indexed == index_.end() || indexed->second.revision != meta.revision) {
+          open_error = ENOENT;
+        } else {
+          fd = StateOpen(dir_ / name, O_RDONLY);
+          if (fd < 0) open_error = errno;
+        }
       }
       const Fd file(fd);
       if (options_.before_read) options_.before_read();
@@ -1741,7 +1750,11 @@ class StateDisk {
         // A damaged block leaves with every state that lists it; a damaged or foreign state file leaves alone; a read
         // that only lacked memory or met an I/O error keeps the files.
         if (!bad.empty()) MarkBad(bad);
-        else if (!snapshot && reason != "memory" && !reason.starts_with("io")) Remove(name);
+        else if (!snapshot && reason != "memory" && !reason.starts_with("io")) {
+          // Eviction and a new spill can both finish while Read checks the old descriptor.
+          const auto current = index_.find(name);
+          if (current != index_.end() && current->second.revision == meta.revision) Remove(name);
+        }
         if (found != staged_.end()) {
           found->second.state = snapshot ? StageState::Ready : StageState::Failed;
           found->second.snapshot = std::move(snapshot);
@@ -1880,7 +1893,7 @@ class StateDisk {
   std::atomic<bool> stopping_ = false;
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
-  uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0;
+  uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
   // TrimOthers: the state bytes of the other folders that no live engine held at the last scan, and the time of it.
   uint64_t others_bytes_ = 0;
   double others_scan_ = 0;

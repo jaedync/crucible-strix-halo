@@ -1127,13 +1127,15 @@ void SizeAndHeaderChecks() {
     Disk disk(Options("q", logs));
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
     assert(disk.Drain(kDrainS));
-    const auto meta = disk.Best(Tokens(10), Policy(), false, Any);
+    auto meta = disk.Best(Tokens(10), Policy(), false, Any);
     path = disk.Directory() / meta->name;
     // A file that grew after the index read its header fails the read.
     { std::ofstream(path, std::ios::app | std::ios::binary) << std::string(4096, 'x'); }
     assert(StageWait(disk, *meta).state == StageState::Failed);
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
     assert(disk.Drain(kDrainS));
+    meta = disk.Best(Tokens(10), Policy(), false, Any);
+    assert(meta);
     // Version 2: a changed checksum of the last payload chunk is in the resume section, which only a read
     // checks. The read fails and the state leaves.
     Flip(path, Field(path, 24) - 9);
@@ -1850,11 +1852,90 @@ void PoolBf16StateDiskRoundTrip() {
   }
 }
 
+// One file name can denote several different inodes over the lifetime of a reader.
+void StageAcrossReplacement() {
+  Logs logs;
+  auto opts = Options("d", logs, "reader-replacement");
+  opts.max_states = 1;
+  std::promise<void> opened, resume;
+  auto proceed = resume.get_future();
+  std::atomic<bool> pause = true;
+  opts.before_read = [&] {
+    if (!pause.exchange(false)) return;
+    opened.set_value();
+    proceed.wait();
+  };
+  Disk disk(opts);
+  const auto key = Tokens(12);
+  const auto write = [&](const auto& snapshot) {
+    Spill(disk, snapshot);
+    assert(disk.Drain(kDrainS));
+  };
+  write(Make(key, 4096, 1));
+  const auto old = disk.Best(key, Policy(), false, Any).value();
+  assert(disk.Stage(old, old.payload).state == StageState::Reading);
+  opened.get_future().wait();
+  // The reader holds the old file open. Fail its read after the writer reuses the name.
+  fs::resize_file(disk.Directory() / old.name, kStateAlign - 1);
+  write(Make(Tokens(12, 1), 4096, 2));
+  const auto replacement = Make(key, 8192, 3);
+  write(replacement);
+  const auto current = disk.Best(key, Policy(), false, Any).value();
+  resume.set_value();
+  assert(StageWait(disk, old).state == StageState::Failed);
+  assert(disk.Best(key, Policy(), false, Any));
+  assert(disk.StagedBytes() == 0);
+  assert(disk.Stage(old, old.payload).state != StageState::Reading);
+  assert(disk.StagedBytes() == 0);
+  assert(StageWait(disk, current).state == StageState::Ready);
+  auto first = disk.Ready(key, Policy(), false, Any);
+  assert(first.snapshot);
+  Equal(*first.snapshot, *replacement);
+  disk.Consume(first);
+  assert(StageWait(disk, current).state == StageState::Ready);
+  auto second = disk.Ready(key, Policy(), false, Any);
+  assert(second.snapshot && second.snapshot != first.snapshot);
+  disk.Consume(first);
+  assert(disk.StagedBytes() == current.payload);
+  disk.Consume(second);
+  assert(disk.StagedBytes() == 0);
+}
+
+void InterruptedStateFiles() {
+  Logs logs;
+  auto opts = Options("d", logs, "interrupt");
+  opts.io_threads = 1;
+  std::atomic<int> chunks = 0;
+  opts.io_fault = [&](const void*) { return ++chunks == 2 ? ENOSPC : 0; };
+  const auto key = Tokens(16);
+  {
+    Disk disk(opts);
+    Spill(disk, Make(key, kChunk + 16, 1));
+    assert(disk.Drain(kDrainS) && chunks == 2 && disk.Entries() == 0);
+  }
+  opts.io_fault = {};
+  for (int cut : {0, 1, 8, 16, 48, 4095, 4096, 4097, 8191, -1, -2}) {
+    Disk disk(opts);
+    assert(disk.Entries() == 0);
+    Spill(disk, Make(key, 4096, 1));
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(key, Policy(), false, Any).value();
+    const auto path = disk.Directory() / meta.name;
+    if (cut == -2) opts.identity[32] = 'a';  // Same directory, different full epoch identity.
+    else if (cut == -1) Flip(path, 8);        // State format version.
+    else fs::resize_file(path, cut);
+  }
+  Disk rebuilt(opts);
+  assert(rebuilt.Entries() == 0);
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
     const std::string name = argv[1];
-    if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
+    if (name == "StageAcrossReplacement") StageAcrossReplacement();
+    else if (name == "InterruptedStateFiles") InterruptedStateFiles();
+    else if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
     else if (name == "UnremovableFoldersLogOnce") UnremovableFoldersLogOnce();
     else if (name == "ScopedChmodRestoresOnAbort") ScopedChmodRestoresOnAbort();
     else return 2;
@@ -1862,6 +1943,8 @@ int main(int argc, char** argv) {
     std::printf("%s passed\n", name.c_str());
     return 0;
   }
+  StageAcrossReplacement();
+  InterruptedStateFiles();
   ScopedChmodRestoresOnAbort();
   DigestIgnoresIdentity();
   OtherIdentitiesStay();
