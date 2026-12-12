@@ -7,8 +7,8 @@ Support includes 4-stream mHC, 3:1 hybrid KDA linear attention and NoPE MLA/DSA 
 
 A positive `--conversation-cache-mib` gives the GLM HIP server a host RAM budget for text prompts.
 A request can restore the longest saved prefix with matching rendered token IDs in its tenant.
-Checkpoints sit on the original prefill chunk grid. A repeat still processes its final chunk
-to produce logits with the same arithmetic as cold prefill. A prompt that fits in one chunk runs cold.
+The ordinary host cache uses the original prefill grid. A repeat processes the final chunk again.
+Slot checkpoints can also save the final logits.
 
 The server can save the shared system-and-tools prefix as well as a conversation's own prefix.
 Both use the batch cache's existing retention and host-reserve policies. A shared prefix that serves
@@ -24,29 +24,24 @@ The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
 Image requests bypass the cache. Disk persistence and generated-tail replay are outside this path.
 Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
 
-### Optional reserved prompt checkpoints for one serving slot
+### Optional slot checkpoints
 
-For a single-stream coding session, pass `--slot-checkpoints 1` with a nonzero
-`--conversation-cache-mib` and session replay enabled. At startup the GLM GPU
-backend tries to reserve two fixed-size pinned buffers. Together they use at
-most three quarters of the configured cache budget. The remaining budget stays
-with the ordinary cache for shared system/tool prefixes and other entries.
-The startup log reports how many bytes were reserved. If the allocation would
-cross the configured host reserve, or HIP declines it, all of the budget stays
-with the ordinary cache.
+Set `--slot-checkpoints 1` with a positive cache budget. Each slot can keep up to three cuts.
+A cut contains the exact token IDs, recurrent state, convolution tails, rolling index, last hidden row and draft position.
+The slot keeps the MLA rows and complete index blocks. The cut also includes each incomplete index block.
+A full prompt match uses the saved logits and the new sampling options. It needs zero prefill rows.
+An extension can use only a complete chunk. Before a branch overwrites rows, the server drops all later cuts.
 
-Each buffer holds an exact token key and the state at a completed prefill
-boundary. A tool follow-up can advance that state in the same memory even if
-free non-CMA memory later falls below the threshold for new pinned allocations.
-A different branch can use the second buffer. When both are occupied, the
-least recently used branch is replaced. A checkpoint that exceeds the size of
-one buffer goes through ordinary cache admission with the remaining budget.
-For example, a 2 GiB budget gives each reserved buffer 768 MiB and the
-ordinary cache 512 MiB. A checkpoint over 768 MiB cannot fit either tier at
-that setting. A matching shorter checkpoint can still serve the request.
-The buffers belong to the running engine. Each restore checks the tenant,
-tokens and MTP state. With two or more engine slots, the GLM backend uses
-ordinary cache admission.
+Only an idle slot with the same capacity, tenant and matching tokens can supply a cut.
+If all idle slots of that size contain other branches, the server replaces the least recently used branch.
+Shared prefixes also use the ordinary cache when space permits.
+
+The server reserves pinned space for two or three cuts per slot, up to 75% of the host cache budget.
+It protects the configured host reserve and space for all slots and draft rollback buffers first.
+If two cuts per slot do not fit, the ordinary cache gets the full budget.
+The done event reports allocated host cache bytes in `cache_bytes`, including the pinned reservation.
+The field `slot_checkpoint_bytes` gives the used part of that reservation.
+The field `slot_device_bytes` counts active and idle device slots at prefill completion.
 
 ## Build the GLM-5.3-Flash plugin
 

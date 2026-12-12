@@ -768,6 +768,10 @@ inline std::string FormatGlm5NextBatchEventJson(const Event& ev, int slot_contex
                   ev.cache_bytes, ev.restore_seconds, ev.capture_seconds);
     out += cache_stats;
     out += std::to_string(ctx);
+    if (ev.slot_device_bytes) {
+      out += R"(,"slot_device_bytes":)" + std::to_string(ev.slot_device_bytes);
+      out += R"(,"slot_checkpoint_bytes":)" + std::to_string(ev.slot_checkpoint_bytes);
+    }
     if (ev.has_draft) {
       out += ",\"draft_proposed\":";
       out += std::to_string(ev.draft_proposed);
@@ -885,19 +889,19 @@ class Glm5NextHostServe final : public ServeBackend {
     lc.mtp_window = mtp_window;
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Glm5NextHostEngine>(lc);
+      info_ = engine_->Info();
       sc.slots = streams_;
+      slot_contexts_.assign(size_t(streams_), info_.context);
+      std::fill_n(slot_contexts_.end() - short_streams, short_streams, short_ctx);
+      sc.slot_contexts = slot_contexts_;
       session_ = engine_->CreateSession(sc);
     } catch (const Failure& f) {
       throw ServeEnded(f.Status(), 2, f.what());
     }
-    info_ = engine_->Info();
 
-    const int full_streams = streams_ - short_streams;
-    slot_contexts_.resize(size_t(streams_));
     slot_busy_.assign(size_t(streams_), false);
     std::string slot_ctxs = "[";
     for (int i = 0; i < streams_; ++i) {
-      slot_contexts_[size_t(i)] = i < full_streams ? info_.context : short_ctx;
       if (i > 0) slot_ctxs += ',';
       slot_ctxs += std::to_string(slot_contexts_[size_t(i)]);
     }

@@ -1,118 +1,180 @@
-// Fixed-capacity transient checkpoints. Keys and device copies share the prepaid buffers.
+// Single device worker. Only the current owner can extend a slot's history.
 #pragma once
 
-// The CPU test supplies a host snapshot with an interruptible copy.
-#if defined(__HIPCC__) || defined(__HIP__)
 #include "../model/glm5next/prefix_snapshot.h"
-#endif
-#include "../runtime/batch_admission.h"
-#include "batch_conversation_cache.h"
+#include "../runtime/conversation_resume.h"
 
-#include <array>
 #include <cstring>
+#include <span>
 
 namespace crucible::glm5next {
+struct SlotCheckpointPlan {
+  size_t device = 0, cut_capacity = 0, cuts = 0, reserved = 0;
+};
+
+inline SlotCheckpointPlan PlanSlotCheckpoints(const Glm5NextConfig& cfg, const std::vector<int>& contexts,
+                                              size_t budget) {
+  if (contexts.empty()) throw std::invalid_argument("glm5next: empty slot plan");
+  SlotCheckpointPlan plan;
+  for (int ctx : contexts)
+    plan.device = CheckedAddBytes(plan.device, ComputeGlm5NextDeviceStateAllocBytes(cfg, ctx));
+  // A one-row allocation bounds all fixed regions plus one incomplete block per index.
+  const size_t fixed = ComputeGlm5NextDeviceStateAllocBytes(cfg, 1);
+  const size_t key = CheckedMulBytes(*std::max_element(contexts.begin(), contexts.end()), sizeof(int));
+  const size_t logits = CheckedMulBytes(cfg.geom.vocab_size, sizeof(float));
+  plan.cut_capacity = Align256(CheckedAddBytes(fixed, CheckedAddBytes(key, logits)));
+  const size_t group = CheckedMulBytes(plan.cut_capacity, contexts.size());
+  // Keep the last grid cut and the exact end together. Leave at least a quarter for shared prefixes.
+  plan.cuts = std::min<size_t>(3, (budget / 4 * 3) / group);
+  if (plan.cuts < 2) plan.cuts = 0;
+  plan.reserved = CheckedMulBytes(plan.cuts, group);
+  return plan;
+}
+
+template<class State, class Buffer>
 class ReservedFrontiers {
- public:
-  ReservedFrontiers(bool enabled, size_t budget, uint64_t host_reserve) {
-    if (!enabled || !budget) return;
-    // Keep at least a quarter of the cache budget for the regular shared-frontier policy.
-    capacity_ = (budget / 8 * 3) & ~size_t(4095);
-    const size_t total = capacity_ * slots_.size();
-    const auto available = AvailableHostMemory();
-    if (!capacity_ || !available || *available < host_reserve || *available - host_reserve < total) return;
-    if (hipHostMalloc(&storage_, total) != hipSuccess) {
-      (void)hipGetLastError();
-      storage_ = nullptr;
-      return;
+  struct Cut {
+    uint8_t* data = nullptr;
+    size_t length = 0, bytes = 0;
+    int warmed = 0;
+    bool mtp = false, end = false;
+
+    bool Matches(std::span<const int> ids, int grid, bool needs_mtp) const {
+      if (!length || length > ids.size() || (needs_mtp && !mtp)) return false;
+      // Partial chunks have different arithmetic shapes on extension. Only replay their logits.
+      if (length == ids.size() ? !end : length % size_t(grid) != 0) return false;
+      return std::memcmp(data, ids.data(), length * sizeof(int)) == 0;
     }
-  }
-  ReservedFrontiers(const ReservedFrontiers&) = delete;
-  ReservedFrontiers& operator=(const ReservedFrontiers&) = delete;
-  ~ReservedFrontiers() {
-    if (storage_) HIP_OK_CLEANUP(hipHostFree(storage_));
-  }
-
-  size_t ReservedBytes() const { return storage_ ? slots_.size() * capacity_ : 0; }
-  size_t UsedBytes() const {
-    size_t used = 0;
-    for (const auto& slot : slots_) used += slot.bytes;
-    return used;
-  }
-
-  // Bypass and image eligibility are checked by the caller. A restore always leaves logits to compute.
-  struct Hit {
-    size_t index = 0, length = 0;
   };
 
-  Hit Find(std::span<const int> ids, const ConversationPolicy& policy, bool needs_mtp) const {
-    Hit best;
-    if (ids.empty() || !storage_) return best;
-    for (size_t i = 0; i < slots_.size(); ++i) {
-      const auto& slot = slots_[i];
-      if (!slot.bytes || slot.length <= best.length || slot.policy != policy ||
-          (needs_mtp && !slot.resume.have_carry)) continue;
-      if (BatchCacheConsumerCompatible(slot.resume, ids.size(), 0, ids.size() - 1, policy.prefill_rows) &&
-          std::memcmp(Buffer(i), ids.data(), slot.length * sizeof(int)) == 0) best = {i, slot.length};
+ public:
+  struct Slot {
+    int context = 0;
+    size_t capacity = 0;
+    uint64_t access = 0;
+    bool busy = false;
+    ConversationPolicy policy;
+    std::unique_ptr<State> state;
+    std::vector<Cut> cuts;
+    std::span<const float> logits;
+
+    void Truncate(size_t position) {
+      logits = {};
+      for (auto& cut : cuts)
+        if (cut.length > position) cut.length = cut.bytes = 0;
     }
-    return best;
-  }
 
-  void Restore(Glm5NextDeviceState& state, Hit hit) {
-    auto& slot = slots_[hit.index];
-    PrefixSnapshot::RestoreFrom(state, int(hit.length), slot.mtp_warmed, Buffer(hit.index) + hit.length * sizeof(int));
-    slot.access = ++clock_;
-  }
-
-  bool Save(const Glm5NextDeviceState& state, std::span<const int> key, const ConversationPolicy& policy,
-            bool with_mtp, size_t payload) {
-    if (!storage_ || key.empty() || key.size() != size_t(state.pos) || key.size_bytes() > capacity_ ||
-        payload > capacity_ - key.size_bytes()) return false;
-    auto resume = BatchFrontierResume(key.size(), 0);
-    if (with_mtp) {
-      resume.have_carry = true;
-      resume.mpos = state.mtp_warmed_pos;
+    void Restore(const Cut& cut, bool exact) {
+      const size_t key_bytes = cut.length * sizeof(int);
+      if (exact) logits = {reinterpret_cast<const float*>(cut.data + key_bytes), size_t(state->cfg.geom.vocab_size)};
+      const size_t offset = key_bytes + (cut.end ? state->cfg.geom.vocab_size * sizeof(float) : 0);
+      PrefixSnapshot::RestoreFrom(*state, int(cut.length), cut.warmed, cut.data + offset, true);
     }
-    if (!BatchCacheMtpState(resume)) return false;
 
-    // Advance the deepest matching branch in place. Otherwise replace the least recently used.
-    size_t target = 0, longest = 0;
-    for (size_t i = 0; i < slots_.size(); ++i) {
-      const auto& slot = slots_[i];
-      if (slot.bytes && slot.length <= key.size() && slot.length > longest && slot.policy == policy &&
-          std::memcmp(Buffer(i), key.data(), slot.length * sizeof(int)) == 0) {
-        target = i;
-        longest = slot.length;
-      } else if (!longest && slot.access < slots_[target].access) {
-        target = i;
+    bool Save(std::span<const int> ids, const ConversationPolicy& producer, bool mtp,
+              std::span<const float> end_logits) {
+      if (cuts.empty() || ids.empty() || policy != producer || ids.size() != size_t(state->pos) ||
+          ids.size() > size_t(state->max_ctx) || policy.prefill_rows <= 0) return false;
+      if (mtp && state->mtp_warmed_pos != state->pos - 1) return false;
+      if (end_logits.empty() ? ids.size() % size_t(policy.prefill_rows) != 0 :
+          end_logits.size() != size_t(state->cfg.geom.vocab_size)) return false;
+      const size_t header = CheckedAddBytes(ids.size_bytes(), end_logits.size_bytes());
+      const size_t bytes = CheckedAddBytes(header, PrefixSnapshot::Bytes(*state, true));
+      if (bytes > capacity) return false;
+      auto* target = &cuts.front();
+      for (auto& cut : cuts) {
+        if (cut.length == ids.size()) { target = &cut; break; }
+        if (cut.length < target->length) target = &cut;
+      }
+      // Publish only after the last transfer succeeds.
+      target->bytes = target->length = 0;
+      std::memcpy(target->data, ids.data(), ids.size_bytes());
+      if (!end_logits.empty()) std::memcpy(target->data + ids.size_bytes(), end_logits.data(), end_logits.size_bytes());
+      PrefixSnapshot::SaveTo(*state, target->data + header, true);
+      *target = {target->data, ids.size(), bytes, state->mtp_warmed_pos, mtp, !end_logits.empty()};
+      return true;
+    }
+  };
+
+  struct Release {
+    void operator()(Slot* slot) const noexcept {
+      slot->busy = false;
+      slot->logits = {};
+      for (const auto& cut : slot->cuts) if (cut.length) return;
+      slot->state.reset();
+    }
+  };
+  using Lease = std::unique_ptr<Slot, Release>;
+
+  ReservedFrontiers(const Glm5NextConfig& cfg, const std::vector<int>& contexts, size_t budget,
+                    uint64_t reserve, uint64_t available, bool fixed_contexts = true)
+      : cfg_(cfg), plan_(PlanSlotCheckpoints(cfg, contexts, budget)), slots_(contexts.size()) {
+    for (size_t i = 0; i < slots_.size(); ++i) slots_[i].context = fixed_contexts ? contexts[i] : 0;
+    if (!plan_.reserved || available < reserve || available - reserve < plan_.device ||
+        available - reserve - plan_.device < plan_.reserved) return;
+    auto* next = buffer_.Allocate(plan_.reserved);
+    if (!next) return;
+    for (auto& slot : slots_) {
+      slot.capacity = plan_.cut_capacity;
+      for (size_t i = 0; i < plan_.cuts; ++i) {
+        slot.cuts.push_back({next});
+        next += slot.capacity;
       }
     }
-    auto& slot = slots_[target];
-    slot.bytes = 0;  // A transfer error must never publish a partially written checkpoint.
-    slot.access = 0;  // Reuse an interrupted save before evicting another branch.
-    std::memcpy(Buffer(target), key.data(), key.size_bytes());
-    PrefixSnapshot::SaveTo(state, Buffer(target) + key.size_bytes());
-    slot.policy = policy;
-    slot.resume = std::move(resume);
-    slot.length = key.size();
-    slot.mtp_warmed = state.mtp_warmed_pos;
-    slot.access = ++clock_;
-    slot.bytes = key.size_bytes() + payload;
-    return true;
+    reserved_ = plan_.reserved;
+  }
+
+  size_t ReservedBytes() const { return reserved_; }
+  size_t UsedBytes() const {
+    size_t used = 0;
+    for (const auto& slot : slots_) for (const auto& cut : slot.cuts) used += cut.bytes;
+    return used;
+  }
+  size_t DeviceBytes() const {
+    size_t used = 0;
+    for (const auto& slot : slots_) if (slot.state) used += slot.state->total_bytes;
+    return used;
+  }
+  size_t PendingBytes() const { return plan_.device - DeviceBytes(); }
+
+  Lease Acquire(int ctx, std::span<const int> ids, const ConversationPolicy& policy, bool needs_mtp,
+                size_t host_hit = 0) {
+    Slot* victim = nullptr;
+    Slot* owner = nullptr;
+    const Cut* best = nullptr;
+    for (auto& slot : slots_) {
+      if (slot.busy || (slot.context && slot.context != ctx)) continue;
+      if (!victim || (!slot.state && victim->state) ||
+          (bool(slot.state) == bool(victim->state) && slot.access < victim->access)) victim = &slot;
+      if (!slot.state || slot.state->max_ctx != ctx || slot.policy != policy || policy.prefill_rows <= 0) continue;
+      for (const auto& cut : slot.cuts) {
+        if (cut.length < host_hit || (best && cut.length <= best->length)) continue;
+        if (cut.Matches(ids, policy.prefill_rows, needs_mtp)) { best = &cut; owner = &slot; }
+      }
+    }
+    if (!victim) throw std::logic_error("glm5next: no free slot for context");
+    Lease lease(owner ? owner : victim);
+    lease->busy = true;
+    lease->access = ++clock_;
+    // Drop poisoned descendants before a suffix, cold reset or portable restore can overwrite rows.
+    lease->Truncate(best ? best->length : 0);
+    if (best) {
+      lease->Restore(*best, best->length == ids.size());
+    } else {
+      lease->policy = policy;
+      if (lease->state && lease->state->max_ctx != ctx) lease->state.reset();
+      if (lease->state) lease->state->Reset();
+      else lease->state = std::make_unique<State>(cfg_, ctx);
+    }
+    return lease;
   }
 
  private:
-  struct Slot {
-    ConversationPolicy policy;
-    ConversationResume resume;
-    size_t length = 0, bytes = 0;
-    int mtp_warmed = 0;
-    uint64_t access = 0;
-  };
-  uint8_t* Buffer(size_t index) const { return storage_ + index * capacity_; }
-  std::array<Slot, 2> slots_;
-  size_t capacity_ = 0;
+  const Glm5NextConfig& cfg_;
+  SlotCheckpointPlan plan_;
+  Buffer buffer_;
+  std::vector<Slot> slots_;
+  size_t reserved_ = 0;
   uint64_t clock_ = 0;
-  uint8_t* storage_ = nullptr;
 };
 }  // namespace crucible::glm5next

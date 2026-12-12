@@ -8,6 +8,7 @@
 #include "../../layers/numerics.h"
 #include "arena_plan.h"
 #include "config.h"
+#include "prefix_snapshot.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -63,17 +64,21 @@ struct Glm5NextDeviceExpert {
   Glm5NextLinearRef down;
 };
 
-struct Glm5NextKdaSlotState {
-  float* conv_state = nullptr;            // [kda_short_conv_kernel - 1, 3 * KdaProjWidth()] FP32
-  uint16_t* recurrent_state_bf16 = nullptr;  // [kda_num_heads, kda_head_dim, kda_head_dim] BF16
-};
-
-struct Glm5NextMlaSlotState {
-  uint8_t* latent_kv_fp8 = nullptr;       // [max_ctx, kv_lora_rank] FP8 E4M3FN
-  float* latent_kv_scale = nullptr;       // [max_ctx] FP32
-  uint16_t* idx_kpool_bf16 = nullptr;     // [ceil(max_ctx / index_kpool), index_head_dim] BF16 (null on shared MTP)
-  float* idx_tail_k = nullptr;            // [index_kpool, index_head_dim] FP32 rolling tail block
-  float* idx_tail_gate = nullptr;         // [index_kpool, index_head_dim] FP32 rolling tail gate scores
+struct Glm5NextPinnedBuffer {
+  uint8_t* data = nullptr;
+  Glm5NextPinnedBuffer() = default;
+  Glm5NextPinnedBuffer(const Glm5NextPinnedBuffer&) = delete;
+  Glm5NextPinnedBuffer& operator=(const Glm5NextPinnedBuffer&) = delete;
+  ~Glm5NextPinnedBuffer() {
+    if (data) HIP_OK_CLEANUP(hipHostFree(data));
+  }
+  uint8_t* Allocate(size_t bytes) {
+    if (hipHostMalloc(&data, bytes) != hipSuccess) {
+      (void)hipGetLastError();
+      data = nullptr;
+    }
+    return data;
+  }
 };
 
 // One contiguous GPU allocation holding all recurrent KDA + FP8 MLA/DSA states for one serving slot.
@@ -214,6 +219,13 @@ struct Glm5NextDeviceState {
     o.base = nullptr;
     o.total_bytes = 0;
     o.last_hidden = nullptr;
+  }
+
+  static void CopyToHost(void* to, const void* from, size_t n) {
+    HIP_OK(hipMemcpy(to, from, n, hipMemcpyDeviceToHost));
+  }
+  static void CopyFromHost(void* to, const void* from, size_t n) {
+    HIP_OK(hipMemcpy(to, from, n, hipMemcpyHostToDevice));
   }
 
   void Reset(hipStream_t stream = nullptr) {
