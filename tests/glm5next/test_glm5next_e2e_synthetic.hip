@@ -1728,27 +1728,32 @@ int main(int argc, char** argv) {
           }
         };
 
-        const std::string sampled = R"("temperature":1.0,"top_p":0.95,"top_k":3,"seed":39,"frequency_penalty":0.4,"stop_ids":[])";
-        const auto sampled_ar = run_seq(40, 0, sampled);
-        CHECK(sampled_ar.size() == 8 && run_seq(41, 3, sampled) == sampled_ar);
-        const auto request = R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,)" + sampled + "}";
-        auto sampled_out = open_pf(42, request.c_str());
-        auto greedy_out = open_pf(43, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,"temperature":0.0})");
-        bool sample_done = false, greedy_done = false;
-        for (int iter = 0; iter < 8 && (!sample_done || !greedy_done); ++iter) {
-          std::vector<int> active;
-          if (!greedy_done) active.push_back(43);
-          if (!sample_done) active.push_back(42);
-          std::vector<std::vector<int>> tokens(active.size());
-          std::vector<bool> done(active.size());
-          step_ids("verify_step", active, tokens, done);
-          for (size_t i = 0; i < active.size(); ++i) {
-            auto& out = active[i] == 42 ? sampled_out : greedy_out;
-            out.insert(out.end(), tokens[i].begin(), tokens[i].end());
-            (active[i] == 42 ? sample_done : greedy_done) = done[i];
+        // Penalized rows need full logits. Unpenalized top-k rows can share a batch with greedy argmaxes.
+        for (int base : {40, 44}) {
+          const std::string sampled = base == 40
+              ? R"("temperature":1.0,"top_p":0.95,"top_k":3,"seed":39,"frequency_penalty":0.4,"stop_ids":[])"
+              : R"("temperature":1.0,"top_p":0.95,"top_k":3,"seed":39,"stop_ids":[])";
+          const auto sampled_ar = run_seq(base, 0, sampled);
+          CHECK(sampled_ar.size() == 8 && run_seq(base + 1, 3, sampled) == sampled_ar);
+          const auto request = R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,)" + sampled + "}";
+          auto sampled_out = open_pf(base + 2, request.c_str());
+          auto greedy_out = open_pf(base + 3, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,"temperature":0.0})");
+          bool sample_done = false, greedy_done = false;
+          for (int iter = 0; iter < 8 && (!sample_done || !greedy_done); ++iter) {
+            std::vector<int> active;
+            if (!greedy_done) active.push_back(base + 3);
+            if (!sample_done) active.push_back(base + 2);
+            std::vector<std::vector<int>> tokens(active.size());
+            std::vector<bool> done(active.size());
+            step_ids("verify_step", active, tokens, done);
+            for (size_t i = 0; i < active.size(); ++i) {
+              auto& out = active[i] == base + 2 ? sampled_out : greedy_out;
+              out.insert(out.end(), tokens[i].begin(), tokens[i].end());
+              (active[i] == base + 2 ? sample_done : greedy_done) = done[i];
+            }
           }
+          CHECK(sample_done && greedy_done && sampled_out == sampled_ar && greedy_out == ar_toks);
         }
-        CHECK(sample_done && greedy_done && sampled_out == sampled_ar && greedy_out == ar_toks);
 
         // Case C2a: slot 20 (spec=2) + slot 21 (spec=0 -> k==0 inside VerifyStep).
         std::vector<std::vector<int>> t2a(2);

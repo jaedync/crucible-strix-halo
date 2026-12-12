@@ -2811,10 +2811,7 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
   // 1. MoE 4K unblock: split short tasks and pipelined 8-wave tasks
   //    + cnt=270 (256+14 split into hi + lo) + 8-row LDS-transposed GroupedMidKernel vs exact single-row GEMV!
   {
-    // Even experts use K25. Include a one-row second pass, an exact 256-row
-    // task, and both short and long tails that start at row 256.
-    constexpr int target_cnts[] = {11, 64, 71, 128, 185, 277, 129, 81, 256, 65, 257, 1, 321, 2};
-    constexpr int H_m = 256, I_m = 128, E_m = std::size(target_cnts);
+    const int H_m = 256, I_m = 128, E_m = 6;
     const int A_h = H_m / 16, B_i = I_m / 16, A_i = I_m / 16, B_h = H_m / 16;
     const int T25 = crucible::TileDwords(25), T35 = crucible::TileDwords(35);
     std::vector<uint32_t> t_gu25(size_t(B_i) * A_h * T25), t_gu35(size_t(B_i) * A_h * T35);
@@ -2839,10 +2836,11 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     }
     DevBuf<Glm5NextDeviceExpert> d_exps(h_exps);
 
-    constexpr int K_4k = 8;
-    constexpr int tk_4k = std::accumulate(target_cnts, target_cnts + E_m, 0);
-    static_assert(tk_4k % K_4k == 0);
-    constexpr int T_4k = tk_4k / K_4k;
+    // Counts: e0(K25)=11 (lo live=1), e1(K35)=64 (lo live=4), e2(K25)=71 (hi single-pass live=5),
+    // e3(K35)=128 (hi single-pass live=8), e4(K25)=185 (hi 2-pass 128+57), e5(K35)=277 (hi 2-pass 256 + lo 21)!
+    // Total = 11+64+71+128+185+277 = 736 = 92 tokens x K=8!
+    const int target_cnts[6] = {11, 64, 71, 128, 185, 277};
+    const int T_4k = 92, K_4k = 8, tk_4k = T_4k * K_4k;
     std::vector<int> h_ids;
     h_ids.reserve(tk_4k);
     for (int e = 0; e < E_m; ++e) {

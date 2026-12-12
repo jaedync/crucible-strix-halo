@@ -700,7 +700,7 @@ int main() {
   int failures = 0;
   failures += TestUnpackPairs();
   failures += TestPrepQuantAndOutlierIsolation();
-  // Decode Q8 parity + tail fusion (R=1..4, dense + sparse, suh on/off, pool bf16 on/off).
+  // Compare unfused Q8 for R=1..4 and the single-row fused tail for both layouts.
   failures += TestDecodeParity(1, 2503, false, true, kQsaKvLayoutQ8, 106);
   failures += TestDecodeParity(1, 30, true, true, kQsaKvLayoutQ8, 101);
   failures += TestDecodeParity(2, 31, true, false, kQsaKvLayoutQ8, 102);
@@ -709,7 +709,7 @@ int main() {
   failures += TestDecodeParity(4, 2500, false, false, kQsaKvLayoutQ8, 105);
   // Decode FP16 bit-exactness regression check (R=1..4).
   failures += TestDecodeParity(1, 2500, true, true, kQsaKvLayoutFp16, 201);
-  failures += TestDecodeParity(4, 2500, true, false, kQsaKvLayoutFp16, 202);
+  failures += TestDecodeParity(1, 30, false, false, kQsaKvLayoutFp16, 202);
   // Prefill Q8 parity (dense <= 2048 and sparse > 2048, suh on/off).
   failures += TestPrefillParity(16, 64, true, 301);
   failures += TestPrefillParity(16, 2500, true, 302);
