@@ -204,9 +204,10 @@ struct Glm5NextGpuRequest {
 
   uint64_t NextPosition() const { return uint64_t(req.ids.size()) + uint64_t(generated); }
 
-  std::unique_ptr<glm5next::DraftSampler> NewSampler() {
+  std::unique_ptr<glm5next::DraftSampler> NewSampler(int k_draft) {
     if (sampling_opts.temperature <= 0) return nullptr;
-    auto sampler = std::make_unique<glm5next::DraftSampler>(sampling_opts, penalties, NextPosition(), draft_feedback);
+    auto sampler = std::make_unique<glm5next::DraftSampler>(sampling_opts, penalties, NextPosition(), draft_feedback,
+                                                           size_t(k_draft));
     if (!sampler->Enabled()) return nullptr;
     return sampler;
   }
@@ -261,7 +262,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
  public:
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, Glm5NextGpuLogitView* logit_view, const SessionConfig& settings)
-      : dw_(dw),
+      : Glm5NextSessionBase(slots, settings),
+        dw_(dw),
         ws_(dw.cfg, crucible::glm5next::Glm5NextWorkspaceRows(slots, prefill_rows), context, dw.max_kda_rank,
             crucible::glm5next::Glm5NextLogitRows(slots)),
         rollback_(mtp_enabled && !dw.mtp_layers.empty() ?
@@ -687,7 +689,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         std::vector<crucible::glm5next::DraftSelector*> selectors;
         if (!all_greedy) {
           for (int b : draft_slots) {
-            samplers.push_back(requests_.at(ids[size_t(b)]).NewSampler());
+            samplers.push_back(requests_.at(ids[size_t(b)]).NewSampler(spec_k_draft[size_t(b)]));
             selectors.push_back(samplers.back().get());
           }
           if (std::none_of(selectors.begin(), selectors.end(), [](auto* s) { return s != nullptr; })) selectors.clear();
@@ -938,7 +940,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       crucible::glm5next::Glm5NextMtpDraftChainResult chain;
       if (!copied) {
         {
-          auto sampler = r.NewSampler();
+          auto sampler = r.NewSampler(k_draft);
           chain = crucible::glm5next::RunGlm5NextMtpDraftChainProbsTu(
               dw_, r.state, r.last_token, k_draft, ws_, /*compute_probs=*/!exact_mode, nullptr, sampler.get());
         }
@@ -1260,7 +1262,7 @@ class Glm5NextGpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     const int slots = config.slots > 0 ? config.slots : 1;
     if (!device_weights_) {
-      return std::make_unique<glm5next::Glm5NextHostSession>(cfg_, slots, info_.context);
+      return std::make_unique<glm5next::Glm5NextHostSession>(cfg_, slots, info_.context, config);
     }
     return std::make_unique<Glm5NextGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
                                                 mtp_enabled_, &logit_view_, config);

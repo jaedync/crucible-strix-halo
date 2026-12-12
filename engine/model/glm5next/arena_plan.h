@@ -402,10 +402,11 @@ inline Glm5NextWeightArenaPlan PlanGlm5NextWeightArenas(const Glm5NextConfig& cf
 //   - Stage A (ChooseDraftDepth): maximizes expected emitted tokens / relative step cost using per-position
 //     survival probability EMA + periodic upward probe when acceptance recovers.
 //   - Stage B (PruneByConfidence): trims low-probability tail drafts BEFORE the 45-layer trunk verify pass using
-//     exact GPU softmax top-1 probabilities returned in the single draft-chain D2H readback.
+//     top-one probabilities for greedy drafts or measured survival for coupled draws.
 //   - Always respects user's k_cap = min(req.spec, 3) ceiling (and req.spec == 0 => pure AR).
 struct Glm5NextAdaptiveDraftState {
   static constexpr int kMaxDepth = 3;
+  static constexpr int kProbeInterval = 12;
   float survival[kMaxDepth] = {0.90f, 0.72f, 0.56f};
   int steps_since_probe = 0;
   int full_accept_streak = 0;
@@ -440,6 +441,10 @@ struct Glm5NextAdaptiveDraftState {
     return kFloorConc[pos];
   }
 
+  bool ProbeDue() const noexcept {
+    return full_accept_streak >= 2 || steps_since_probe >= kProbeInterval;
+  }
+
   int ChooseDraftDepth(int k_cap, int batch_size) const noexcept {
     if (k_cap <= 0) return 0;
     const int cap = (k_cap > kMaxDepth) ? kMaxDepth : k_cap;
@@ -454,9 +459,7 @@ struct Glm5NextAdaptiveDraftState {
         best_k = k;
       }
     }
-    if (best_k < cap && (full_accept_streak >= 2 || steps_since_probe >= 12)) {
-      return best_k + 1;
-    }
+    if (best_k < cap && ProbeDue()) return best_k + 1;
     return best_k;
   }
 
@@ -470,7 +473,8 @@ struct Glm5NextAdaptiveDraftState {
       if (!std::isfinite(p) || p <= 0.0f) break;
       if (p > 1.0f) p = 1.0f;
       cum_p *= p;
-      if (cum_p < VerifyConfidenceFloor(j, batch_size)) break;
+      // Coupled confidence comes from survival itself. Only a verified probe can correct a low estimate.
+      if (!ProbeDue() && cum_p < VerifyConfidenceFloor(j, batch_size)) break;
       keep = j + 1;
     }
     return keep;
@@ -483,12 +487,14 @@ struct Glm5NextAdaptiveDraftState {
     const int kv = std::clamp(k_verified, 0, kd);
     const int na = std::clamp(n_accepted, 0, kv);
 
-    if (kd >= cap && cap > 0) {
+    // A rejection resolves the entire prefix. An accepted but pruned prefix still needs a deeper probe.
+    const bool resolved = kv == kd || na < kv;
+    if (kd > 0 && (ProbeDue() || (kd >= cap && resolved))) {
       steps_since_probe = 0;
     } else {
       ++steps_since_probe;
     }
-    if (kv > 0 && na == kv && kv == kd) {
+    if (kv > 0 && na == kv && kv == kd && kv < cap) {
       ++full_accept_streak;
     } else {
       full_accept_streak = 0;

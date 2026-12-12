@@ -24,14 +24,22 @@ struct Glm5NextMtpDraftBatchChainResult {
 };
 
 struct DraftSelector {
+  explicit DraftSelector(size_t max_step) : max_step_(max_step) {}
   virtual ~DraftSelector() = default;
-  virtual bool NeedsLogits(float top_probability) const = 0;
+  bool Active(size_t step) const { return step < max_step_; }
+  bool NeedsLogits(size_t step, float top_probability) const {
+    return Active(step) && NeedsDistribution(top_probability);
+  }
   virtual int Select(size_t step, int greedy, std::span<const float> logits) = 0;
+
+ private:
+  virtual bool NeedsDistribution(float top_probability) const = 0;
+  const size_t max_step_;
 };
 using DraftSelectors = std::span<DraftSelector* const>;
 
-// Transfer only the requested rows. Even a skipped draw must count the greedy ID in the next
-// draft's provisional history. Null entries keep the device choice for greedy requests.
+// Inactive slots keep the device choice. Within a slot's depth, even a skipped draw must count
+// the greedy ID in the next draft's provisional history.
 template<class Copy, class Sync>
 bool SelectDraftRows(DraftSelectors selectors, size_t step, std::span<int> tokens, std::span<const float> top,
                      int vocab, std::vector<float>& scratch, Copy copy, Sync sync) {
@@ -39,7 +47,7 @@ bool SelectDraftRows(DraftSelectors selectors, size_t step, std::span<int> token
     throw std::invalid_argument("glm5next draft: invalid batch shape");
   std::vector<size_t> rows;
   for (size_t i = 0; i < selectors.size(); ++i)
-    if (selectors[i] && tokens[i] >= 0 && selectors[i]->NeedsLogits(top[i])) rows.push_back(i);
+    if (selectors[i] && tokens[i] >= 0 && selectors[i]->NeedsLogits(step, top[i])) rows.push_back(i);
   const size_t width = size_t(vocab);
   scratch.resize(rows.size() * width);
   auto row = [&](size_t j) { return std::span(scratch).subspan(j * width, width); };
@@ -48,7 +56,7 @@ bool SelectDraftRows(DraftSelectors selectors, size_t step, std::span<int> token
   bool changed = false;
   size_t j = 0;
   for (size_t i = 0; i < selectors.size(); ++i) {
-    if (!selectors[i] || tokens[i] < 0) continue;
+    if (!selectors[i] || tokens[i] < 0 || !selectors[i]->Active(step)) continue;
     std::span<const float> logits;
     if (j < rows.size() && rows[j] == i) logits = row(j++);
     const int selected = selectors[i]->Select(step, tokens[i], logits);

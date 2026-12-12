@@ -52,19 +52,11 @@ struct DraftFeedback {
 class DraftSampler final : public crucible::glm5next::DraftSelector {
  public:
   DraftSampler(const sampling::Options& options, sampling::PenaltyHistory& history, uint64_t position,
-               DraftFeedback& feedback)
-      : options_(options), history_(history), provisional_(history), position_(position), feedback_(feedback),
-        enabled_(feedback.Begin(options)) {}
+               DraftFeedback& feedback, size_t max_step = AdaptiveDraft::kMaxDepth)
+      : DraftSelector(max_step), options_(options), history_(history), provisional_(history), position_(position),
+        feedback_(feedback), enabled_(feedback.Begin(options)) {}
 
   bool Enabled() const { return enabled_; }
-
-  bool NeedsLogits(float top) const override {
-    if (!enabled_ || !(top > 0)) return false;
-    // Under ordinary nucleus filtering, p_max can grow by at most 1/top_p. Other transforms
-    // can reorder the support or change its shape, so inspect their actual filtered distribution.
-    if (options_.temperature != 1 || options_.Penalized() || options_.top_k || options_.min_p) return true;
-    return top >= kMinTop * options_.top_p && top < kPeak;
-  }
 
   int Select(size_t step, int greedy, std::span<const float> logits) override {
     if (step >= feedback_.keyed_argmax.size()) throw std::invalid_argument("glm5next draft: invalid depth");
@@ -84,6 +76,14 @@ class DraftSampler final : public crucible::glm5next::DraftSelector {
   // Conservative probe band: avoid both nearly uniform rows and near-deterministic predictions.
   static constexpr double kMinTop = 0.30, kPeak = 0.85;
   static constexpr double kMinNats = 0.5, kMaxNats = 2.5;
+  bool NeedsDistribution(float top) const override {
+    if (!enabled_ || !(top > 0)) return false;
+    // Under ordinary nucleus filtering, p_max can grow by at most 1/top_p. Other transforms
+    // can reorder the support or change its shape, so inspect their actual filtered distribution.
+    if (options_.temperature != 1 || options_.Penalized() || options_.top_k || options_.min_p) return true;
+    return top >= kMinTop * options_.top_p && top < kPeak;
+  }
+
   static bool Couple(const sampling::Distribution& q) {
     const auto& probabilities = q.Probabilities();
     const double top = *std::max_element(probabilities.begin(), probabilities.end());

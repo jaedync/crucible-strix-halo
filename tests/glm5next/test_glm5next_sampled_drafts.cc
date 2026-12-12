@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <random>
 
 namespace glm = crucible::ffi::glm5next;
 namespace sampling = crucible::sampling;
@@ -21,7 +22,7 @@ static int Proposal(glm::DraftSampler& sampler, const Row& row, size_t step) {
   const auto top = std::max_element(row.begin(), row.end());
   float sum = 0;
   for (float v : row) sum += std::exp(v - *top);
-  const auto values = sampler.NeedsLogits(1 / sum) ? std::span<const float>(row) : std::span<const float>{};
+  const auto values = sampler.NeedsLogits(step, 1 / sum) ? std::span<const float>(row) : std::span<const float>{};
   return sampler.Select(step, int(top - row.begin()), values);
 }
 
@@ -77,6 +78,79 @@ static void Gates() {
   assert(!greedy.Enabled());
 }
 
+// Model an uninterrupted run in the coupled band. The target controls the accepted prefix.
+static int CoupledStep(glm::AdaptiveDraft& state, int batch, int cap, int accepted) {
+  const int depth = state.ChooseDraftDepth(cap, batch);
+  assert(depth >= 0 && depth <= cap);
+  glm::DraftFeedback feedback;
+  feedback.keyed_argmax.fill(0);
+  std::vector<float> probs(depth, .4f);
+  feedback.Calibrate(probs, state);
+  const int keep = state.PruneByConfidence(probs.data(), depth, batch);
+  state.Observe(depth, keep, std::min(keep, accepted), probs.data(), cap);
+  return keep;
+}
+
+static void ProbeRecovery(int batch) {
+  glm::AdaptiveDraft state;
+  const auto step = [&](int accepted) { return CoupledStep(state, batch, 3, accepted); };
+  const auto wait = [&] {
+    for (int i = 0; i < 12; ++i) {
+      assert(state.ChooseDraftDepth(3, batch) == 0);
+      step(0);
+    }
+    assert(state.ChooseDraftDepth(3, batch) == 1);
+  };
+  for (int i = 0; i < 5; ++i) assert(step(0) > 0);
+  assert(std::abs(state.survival[0] - .2136f) < .0001f);
+  wait();
+  if (batch == 1) {
+    assert(step(0) == 1);
+    assert(std::abs(state.survival[0] - .1602f) < .0001f);
+    wait();  // A rejected probe must not cause another draft on the next token.
+  }
+  assert(state.survival[0] < state.VerifyConfidenceFloor(0, batch));
+  assert(step(1) == 1);
+  assert(state.survival[0] > state.VerifyConfidenceFloor(0, batch));
+  assert(state.steps_since_probe == 0);
+  assert(step(1) == 1);
+  assert(state.survival[1] < state.VerifyConfidenceFloor(1, batch));
+  assert(state.ChooseDraftDepth(3, batch) == 2);
+  assert(step(2) == 2);
+  assert(state.survival[1] > state.VerifyConfidenceFloor(1, batch));
+}
+
+static void ProbeGuardrails() {
+  glm::AdaptiveDraft state;
+  const Row weak{.1f, .1f, .1f, 0};
+  assert(state.PruneByConfidence(weak.data(), 3, 2) == 0);
+  for (int i = 0; i < 12; ++i) state.Observe(3, 1, 1, nullptr, 3);
+  assert(state.PruneByConfidence(weak.data(), 3, 2) == 3);
+  for (float invalid : {0.f, -1.f, NAN, INFINITY}) {
+    const Row probs{.1f, invalid, .1f, 0};
+    assert(state.PruneByConfidence(probs.data(), 3, 2) == 1);
+  }
+  state.Observe(3, 3, 3, weak.data(), 3);
+  assert(state.PruneByConfidence(weak.data(), 3, 2) == 0);
+}
+
+static void RecoveryAfterMixedOutcomes() {
+  std::minstd_rand rng(427);
+  for (int batch = 1; batch <= 4; ++batch) for (int cap = 1; cap <= 3; ++cap) {
+    for (int trial = 0; trial < 100; ++trial) {
+      glm::AdaptiveDraft state;
+      for (int j = 0; j < 64; ++j) {
+        const int streams = 1 + rng() % 4;
+        const int depth = 1 + rng() % 3;
+        CoupledStep(state, streams, depth, rng() % 4);
+      }
+      // Sustained agreement must recover even after changes in batch size and context limits.
+      for (int j = 0; j < 64; ++j) CoupledStep(state, batch, cap, cap);
+      assert(CoupledStep(state, batch, cap, cap) == cap);
+    }
+  }
+}
+
 static void EntropyAndPenalties() {
   sampling::Options opts{.temperature = 1, .seed = 33};
   sampling::PenaltyHistory history;
@@ -86,7 +160,7 @@ static void EntropyAndPenalties() {
   const std::array<float, 2> narrow{float(std::log(.84)), float(std::log(.16))};
   std::vector<float> broad(154880, float(std::log(.6 / 154879)));
   broad.front() = float(std::log(.4));
-  assert(gate.NeedsLogits(.84f) && gate.NeedsLogits(.4f));
+  assert(gate.NeedsLogits(0, .84f) && gate.NeedsLogits(1, .4f));
   assert(gate.Select(0, 0, narrow) == 0 && gate.Select(1, 0, broad) == 0);
   assert(feedback.keyed_argmax[0] < 0 && feedback.keyed_argmax[1] < 0);
 
@@ -134,6 +208,37 @@ static void MixedBatch() {
     assert(changed == (ids[0] != 0 || ids[2] != 0));
   }
   assert(synced == 3);
+}
+
+static void UnequalDraftDepths() {
+  const auto row = Logits(.4, .3, .2, .1);
+  const sampling::Options opts{.temperature = 1};
+  sampling::PenaltyHistory short_history({}, 0, 4), long_history({}, 0, 4);
+  glm::DraftFeedback first, second;
+  glm::DraftSampler short_chain(opts, short_history, position, first, 1);
+  glm::DraftSampler long_chain(opts, long_history, position, second, 3);
+  std::array<crucible::glm5next::DraftSelector*, 2> selectors{&short_chain, &long_chain};
+  const std::array<float, 2> top{.4f, .4f};
+  std::vector<float> scratch;
+  for (size_t j = 0; j < 3; ++j) {
+    assert(short_chain.NeedsLogits(j, .4f) == (j == 0));
+    assert(long_chain.NeedsLogits(j, .4f));
+    Tokens ids{0, 0}, reads;
+    crucible::glm5next::SelectDraftRows(selectors, j, ids, top, 4, scratch,
+        [&](size_t slot, std::span<float> dest) {
+          reads.push_back(int(slot));
+          std::copy(row.begin(), row.end(), dest.begin());
+        }, [] {});
+    assert(reads == (j == 0 ? Tokens{0, 1} : Tokens{1}));
+    assert(j == 0 || ids[0] == 0);
+  }
+  // Select also records greedy IDs when a row is in range but needs no logits.
+  int short_count = 0, long_count = 0;
+  for (int token = 0; token < 4; ++token) {
+    short_count += short_history.Count(token);
+    long_count += long_history.Count(token);
+  }
+  assert(short_count == 1 && long_count == 3);
 }
 
 static void Boundaries() {
@@ -238,8 +343,13 @@ static void SerialParity() {
 }
 
 int main() {
+  ProbeRecovery(2);
+  ProbeRecovery(1);
+  ProbeGuardrails();
+  RecoveryAfterMixedOutcomes();
   Gates();
   MixedBatch();
+  UnequalDraftDepths();
   EntropyAndPenalties();
   Boundaries();
   SerialParity();

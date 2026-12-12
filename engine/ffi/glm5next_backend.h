@@ -384,6 +384,12 @@ inline void ValidateGlm5NextImages(const std::vector<Glm5NextImageInput>& images
 
 class Glm5NextSessionBase : public SessionBackend {
  public:
+  Glm5NextSessionBase(int slots, const SessionConfig& settings) {
+    if (!settings.slot_contexts.empty() && settings.slot_contexts.size() != size_t(slots)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: slot_contexts must have one entry per slot");
+    }
+  }
+
   virtual void AttachImages(uint64_t id, std::vector<Glm5NextImageInput> images) = 0;
 
   // A terminal event can free the request. Only an unfinished command needs a live cursor.
@@ -409,8 +415,8 @@ class Glm5NextSessionBase : public SessionBackend {
 
 class Glm5NextHostSession : public Glm5NextSessionBase {
  public:
-  Glm5NextHostSession(const crucible::glm5next::Glm5NextConfig& cfg, int slots, int context)
-      : cfg_(cfg), info_{slots, context, 1} {
+  Glm5NextHostSession(const crucible::glm5next::Glm5NextConfig& cfg, int slots, int context, const SessionConfig& settings)
+      : Glm5NextSessionBase(slots, settings), cfg_(cfg), info_{slots, context, 1} {
     if (slots <= 0 || slots > kGlm5NextMaxServeStreams) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: slots must be in 1..8");
     }
@@ -507,7 +513,7 @@ class Glm5NextHostEngine : public EngineBackend {
   EngineInfo Info() const override { return info_; }
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
-    return std::make_unique<Glm5NextHostSession>(cfg_, config.slots, info_.context);
+    return std::make_unique<Glm5NextHostSession>(cfg_, config.slots, info_.context, config);
   }
 
   void CopyLogits(int, int, float*) override {

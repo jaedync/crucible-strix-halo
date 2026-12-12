@@ -7,7 +7,7 @@ namespace {
 class FixtureSession final : public glm5next::Glm5NextHostSession {
  public:
   FixtureSession(const crucible::glm5next::Glm5NextConfig& cfg, const SessionConfig& session, const EngineInfo& info)
-      : Glm5NextHostSession(cfg, session.slots, info.context), grid_(info.prefill_rows),
+      : Glm5NextHostSession(cfg, session.slots, info.context, session), grid_(info.prefill_rows),
         cache_(size_t(session.cache_mib) << 20, {}, session.slots, 0) {}
 
   Events Open(uint64_t id, const OpenRequest& req) override {

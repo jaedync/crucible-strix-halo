@@ -3342,7 +3342,7 @@ namespace detail {
 // MTP step, not replace the final readback after later hidden states already used argmax.
 inline void ApplyDraftSelectors(DraftSelectors selectors, size_t step, int vocab, const float* logits,
                                 int* next, const float* probs, std::vector<float>& scratch, hipStream_t stream) {
-  if (selectors.empty()) return;
+  if (std::none_of(selectors.begin(), selectors.end(), [step](auto* s) { return s && s->Active(step); })) return;
   int tokens[kGlm5NextDsaScoreBatch];
   float confidence[kGlm5NextDsaScoreBatch];
   const size_t n = selectors.size();

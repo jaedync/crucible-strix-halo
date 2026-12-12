@@ -1,5 +1,6 @@
 // End-to-end host dlopen ABI verification for libcrucible_glm5next_host.so (crucible_plugin_v1).
 #include "../../engine/ffi/crucible_plugin_v1.h"
+#include "../../engine/ffi/glm5next_backend.h"
 #include "../../engine/model/glm5next/geometry.h"
 
 #include <cstdio>
@@ -109,6 +110,27 @@ static void WriteTinyGlm5NextConfig(const fs::path& dir) {
   })";
 }
 
+// The C ABI supplies an empty vector. The serve path can also supply fixed capacities.
+static void CheckSlotContexts(const std::string& checkpoint) {
+  using namespace crucible::ffi;
+  glm5next::Glm5NextHostEngine engine({.checkpoint = checkpoint, .context = 64});
+  SessionConfig config;
+  config.slots = 2;
+  CHECK(engine.CreateSession(config)->Info().slots == 2);
+  config.slot_contexts = {64, 32};
+  CHECK(engine.CreateSession(config)->Info().slots == 2);
+  for (int count : {1, 3}) {
+    config.slot_contexts.assign(count, 64);
+    int32_t status = CRUCIBLE_OK;
+    try {
+      engine.CreateSession(config);
+    } catch (const Failure& failure) {
+      status = failure.Status();
+    }
+    CHECK(status == CRUCIBLE_E_INVALID_ARGUMENT);
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s /path/to/libcrucible_glm5next_host.so\n", argv[0]);
@@ -162,6 +184,7 @@ int main(int argc, char** argv) {
   const fs::path tiny_dir = tmp / "glm5next_tiny";
   WriteTinyGlm5NextConfig(tiny_dir);
   const std::string tiny_s = tiny_dir.string();
+  CheckSlotContexts(tiny_s);
   {
     crucible_load_cfg_t cfg{};
     cfg.struct_size = sizeof(cfg);
