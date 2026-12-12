@@ -1709,10 +1709,15 @@ impl Batch {
         let Some(target_rows) = self.active.get(&target).and_then(|e| self.prefill_batch_eligible(e)) else {
             return Ok(vec![]);
         };
-        if !self.interleave_decoders(target, target_rows)?.is_empty() {
+        let mut row_budget = self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096));
+        // A multi-slot prefill cannot run decode passes. Bound the whole command, even when a peer
+        // has room for one step but not for all the passes of an interleaved chunk.
+        if self.prefill_interleave != 0 && !self.ready()?.is_empty() {
+            row_budget = row_budget.min(self.interleave_min_rows - 1);
+        }
+        if target_rows >= row_budget {
             return Ok(vec![]);
         }
-        let row_budget = self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096));
         let slot_cap = (self.streams.max(1) as usize).min(32);
         let mut others: Vec<(i64, f64, u64)> = pending
             .iter()

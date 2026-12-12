@@ -1261,6 +1261,111 @@ fn test_prefill_batch_packs_short_cold_prompts_up_to_launch_rows() {
     assert_eq!(batch2.len(), 11);
 }
 
+fn prefill_burst(rows: &[i64]) -> Scripted {
+    let mut items = vec![(1, 10, 100)];
+    items.extend(rows.iter().enumerate().map(|(i, &n)| (i as u64 + 2, n, 100)));
+    let mut s = backend_with(&items);
+    s.batch.streams = items.len() as i64;
+    s.batch.prefill_batch_op = true;
+    s.batch.prefill_batch_rows = Some(16_384);
+    let peer = s.batch.active.get_mut(&1).expect("peer");
+    peer.ready = true;
+    peer.stepped = true;
+    peer.count = 2;
+    peer.last_step = Some(0.0);
+    s.clock.set(0.05);
+    s
+}
+
+#[test]
+fn prefill_burst_yields_to_an_established_decoder() {
+    for (layers, followers) in [(40, 10), (48, 2)] {
+        let mut rows = vec![299];
+        rows.extend(vec![1024; followers]);
+        let mut s = prefill_burst(&rows);
+        s.batch.model_layers = layers;
+        let sent = Arc::new(Mutex::new(vec![]));
+        let record = sent.clone();
+        s.batch.command_stub = Some(Box::new(move |cmd, rows| {
+            lock(&record).push((Value::Dict(cmd.clone()), rows));
+            (0.05, 0.25)
+        }));
+        assert!(s.batch.schedule().expect("prefill"));
+        let (cmd, rows) = lock(&sent)[0].clone();
+        assert_eq!(rows, Some(299), "{cmd:?}");
+        assert_eq!(cmd.get("op").and_then(Value::as_str), Some("prefill"));
+        s.batch.active.get_mut(&2).expect("completed leader").ready = true;
+        s.clock.set(0.25);
+        assert!(s.batch.schedule().expect("decode"));
+        let (cmd, rows) = lock(&sent)[1].clone();
+        assert_eq!(rows, None);
+        assert!(crucible_chat::value::py_eq(cmd.get("request_ids").expect("decoders"), &v("[1, 2]")));
+    }
+}
+
+#[test]
+fn prefill_burst_keeps_the_next_large_chunk_interleaved() {
+    let mut s = prefill_burst(&[299, 1024]);
+    for id in 1..=3 {
+        open_scripted(&mut s, id, 0);
+    }
+    s.link.push([token(2, 2, 5), batch_end("prefill")]);
+    assert!(s.batch.schedule().expect("short prefill"));
+    assert_eq!(last_rows(&s), Some(299));
+    s.clock.set(0.1);
+    s.link.push([
+        token(1, 1, 6),
+        token(2, 2, 7),
+        v(r#"{"event":"batch_part","op":"verify_step"}"#),
+        token(3, 3, 8),
+        batch_end("prefill"),
+    ]);
+    assert!(s.batch.schedule().expect("interleaved prefill"));
+    assert_eq!(last_rows(&s), Some(1024));
+    let peer = &s.batch.active[&1];
+    assert_eq!(peer.count, 3);
+    assert_eq!(peer.last_step, Some(0.1));
+    let event = peer.job.events.get_nowait().expect("peer token");
+    assert_eq!(int_of(event.get("id")), Some(6));
+}
+
+#[test]
+fn prefill_burst_limits_the_sum_not_the_first_prompt() {
+    let mut s = prefill_burst(&[99, 100, 100, 101]);
+    let pending = s.batch.pending_prefills();
+    for (threshold, expected) in [(0, vec![]), (199, vec![]), (200, vec![2, 3]), (300, vec![2, 3, 4])] {
+        s.batch.interleave_min_rows = threshold;
+        assert_eq!(s.batch.prefill_batch_candidates(2, &pending).expect("group"), expected);
+    }
+    // The peer has room for one decode step, but not for a full set of interleaved passes.
+    for _ in 0..50 {
+        assert!(s.batch.active[&1].job.events.put_nowait(Value::Null).is_ok());
+    }
+    assert_eq!(s.batch.ready().expect("ready"), vec![1]);
+    assert_eq!(s.batch.prefill_batch_candidates(2, &pending).expect("step only"), vec![2, 3, 4]);
+    s.batch.prefill_interleave = 0;
+    assert_eq!(s.batch.prefill_batch_candidates(2, &pending).expect("off"), vec![2, 3, 4, 5]);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn prefill_burst_stays_below_the_pass_threshold(
+        rows in proptest::collection::vec(9i64..=1024, 2..12), threshold in 0i64..=4096,
+    ) {
+        let mut s = prefill_burst(&rows);
+        s.batch.interleave_min_rows = threshold;
+        let pending = s.batch.pending_prefills();
+        let group = s.batch.prefill_batch_candidates(2, &pending).expect("group");
+        let total: i64 = group.iter().map(|id| rows[*id as usize - 2]).sum();
+        proptest::prop_assert!(group.is_empty() || total < threshold);
+        s.batch.active.shift_remove(&1);
+        let cold = s.batch.prefill_batch_candidates(2, &pending).expect("cold group");
+        proptest::prop_assert_eq!(cold.len(), rows.len());
+    }
+}
+
 #[test]
 fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
     let mut s = backend_with(&[(1, 384, 100), (2, 384, 100)]);
