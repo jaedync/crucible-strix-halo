@@ -407,6 +407,63 @@ void TestMultiStreamBatchSession() {
   assert(pure_eng.shortlist_calls == 11);
 }
 
+// Verify grouped multi-stream draft packets (mixed greedy + sampled + phased + provisional drafts)
+// match full-logit keyed draft draws token-for-token and leave PenaltyHistory untouched.
+void TestGroupedDraftShortlistWithProvisionalPenalties() {
+  std::mt19937 rng(20261212);
+  constexpr int kV = 64;
+  constexpr int kStreams = 4;
+  auto make_opt = [](double temp, int k, double p, double pres, double freq, double rep, uint64_t seed) {
+    Options o;
+    o.temperature = temp; o.top_k = k; o.top_p = p;
+    o.presence_penalty = pres; o.frequency_penalty = freq; o.repetition_penalty = rep;
+    o.seed = seed;
+    return o;
+  };
+  std::vector<Options> opts(kStreams);
+  opts[0] = make_opt(0.0, 0, 1.0, 0.0, 0.0, 1.0, 100);          // greedy (skipped by shortlist)
+  opts[1] = make_opt(0.7, 10, 0.80, 1.5, 0.0, 1.0, 101);        // vendor presence_penalty=1.5
+  opts[2] = make_opt(0.7, 8, 0.85, 1.5, 0.25, 1.1, 102);        // presence + freq + rep
+  opts[3] = make_opt(0.8, 12, 0.90, 0.0, 0.0, 1.0, 103);        // neutral sampled
+
+  std::vector<PenaltyHistory> hists;
+  for (int s = 0; s < kStreams; ++s) {
+    hists.emplace_back(std::vector<int>{1, 2, 3, s + 4}, 4, kV);
+    hists.back().Add(5 + s);
+  }
+  std::vector<std::vector<int>> prev_drafts = {{}, {2, 7}, {7, 7}, {9}};
+
+  ShortlistRowSpecs specs{};
+  std::vector<std::vector<float>> rows(kStreams, std::vector<float>(kV));
+  std::vector<ShortlistPacket> pkts(kStreams);
+  for (int s = 0; s < kStreams; ++s) {
+    for (int i = 0; i < kV; ++i) rows[size_t(s)][size_t(i)] = float(int(rng() % 200) - 100) / 10.f;
+    if (opts[size_t(s)].HostDraw() && CanPenaltyShortlist(opts[size_t(s)])) {
+      specs.k[s] = uint8_t(opts[size_t(s)].top_k);
+      specs.margin[s] = PenaltyShortlistMargin(opts[size_t(s)]);
+      pkts[size_t(s)] = SimulateGpuPacket(rows[size_t(s)], specs.k[s], specs.margin[s], rng);
+    }
+  }
+  assert(specs.k[0] == 0 && specs.k[1] == 10 && specs.k[2] == 8 && specs.k[3] == 12);
+
+  for (int s = 0; s < kStreams; ++s) {
+    if (!specs.k[s]) continue;
+    const int before7 = hists[size_t(s)].Count(7);
+    int got = -1, ref = -1;
+    {
+      ProvisionalTokens prov(hists[size_t(s)]);
+      for (int tok : prev_drafts[size_t(s)]) prov.Add(tok);
+      const uint64_t pos = 50 + uint64_t(prev_drafts[size_t(s)].size());
+      ref = Draw(rows[size_t(s)], opts[size_t(s)], hists[size_t(s)], pos);
+      auto dist = VerifyShortlistPacket(pkts[size_t(s)], opts[size_t(s)], hists[size_t(s)]);
+      assert(dist.has_value());
+      got = dist->KeyedSample(opts[size_t(s)].seed, pos);
+    }
+    assert(got == ref);
+    assert(hists[size_t(s)].Count(7) == before7);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -415,6 +472,7 @@ int main() {
   TestPhasedAndRollback();
   TestPropertyFuzz();
   TestMultiStreamBatchSession();
+  TestGroupedDraftShortlistWithProvisionalPenalties();
   std::puts("sampling_penalty_shortlist_test: ok");
   return 0;
 }

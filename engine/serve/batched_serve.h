@@ -1461,7 +1461,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
       std::vector<int> tokens;
       for (int j = 0; j < count; ++j) tokens.push_back(s.ids[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
       if (!bulk) Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
-      engine_.Mtp(stk, tokens.data(), count, s.mpos, true);
+      // Prompt warm-up populates only the MTP KV cache; no caller reads draft logits here.
+      engine_.Mtp(stk, tokens.data(), count, s.mpos, false);
       s.mpos += count;
     }
     if (bulk || pairs == 0) Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
@@ -1502,7 +1503,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       if (count > first) Copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
       std::vector<int> tokens;
       for (int j = 0; j < count; ++j) tokens.push_back(s.ids[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
-      engine_.Mtp(stk, tokens.data(), count, s.mpos, true);
+      engine_.Mtp(stk, tokens.data(), count, s.mpos, false);
       s.mpos += count;
     }
     Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
@@ -1803,14 +1804,16 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.proposal = p;
     return p.input;
   }
-  // Group catch-up rows, then group each chain level. For Qwen4 batches, the device's greedy guesses can
-  // also propose for host draws. Only the target uses the request's seed, penalties and phase to emit tokens.
+  // Group catch-up rows, then group each chain level. At wide concurrency (C >= kWideDecoders), sampled
+  // requests join grouped MTP passes too: Flash-Next draws exact keyed drafts from one GPU shortlist pass,
+  // while Qwen4 uses the device's greedy guesses. Only the target's keyed law and penalties emit tokens.
   std::vector<crucible::VerifySpan> ProposeAll(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap) {
     struct Chain {
       State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0, offset = 0;
-      std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value; bool open = true;
+      std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value;
+      bool open = true, draft_thinking = false;
     };
     std::vector<crucible::VerifySpan> out(ids.size());
     // High-concurrency pure AR pass (C >= kArDecoders with zero draft budget): skip MTP catch-up and Flush().
@@ -1836,10 +1839,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     }
 #ifdef QWEN4_MODEL_TARGET
     if (engine_.HasDFlash2()) PairDFlash(ids, last, remaining, cap);
-    const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
-#else
-    constexpr bool group_draws = false;
 #endif
+    const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
     std::vector<Chain> chains;
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
@@ -1872,11 +1873,47 @@ class BatchSpecDecoder : public BatchMtpSlots {
         throw std::logic_error("lookup history does not match the emitted tokens");
       Chain c{&s, i};
       c.rc = int(s.ctoks.size());
+      c.draft_thinking = s.in_thinking;
       const int room = crucible::DraftRoom(remaining[i]);
       c.depth = std::min({s.spec, limit, cap[i], room});
       c.copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap[i], room});
       chains.push_back(std::move(c));
     }
+    // Flash-Next grouped sampled drafts: collect per-row certified top-k packets in one GPU launch right
+    // after MtpSpans and draw each stream's keyed draft with its provisional penalty history.
+    const auto sample_grouped_drafts = [&](std::vector<DraftChoice>& choices, auto chain_at) {
+#ifndef QWEN4_MODEL_TARGET
+      sampling::ShortlistRowSpecs specs{};
+      if constexpr (requires { engine_.MtpSpanShortlistPackets(0, specs); }) {
+        bool any = false;
+        for (size_t j = 0; j < choices.size(); ++j) {
+          const Chain& c = chain_at(j);
+          const State& s = *c.s;
+          const auto& active = sampling::ActiveSampling(s.sampling, s.output_sampling, c.draft_thinking);
+          if (!active.HostDraw() || !sampling::CanPenaltyShortlist(active)) continue;
+          specs.k[j] = uint8_t(active.top_k);
+          specs.margin[j] = sampling::PenaltyShortlistMargin(active);
+          any = true;
+        }
+        if (!any) return;
+        const auto packets = engine_.MtpSpanShortlistPackets(int(choices.size()), specs);
+        if (packets.size() != choices.size()) return;
+        for (size_t j = 0; j < choices.size(); ++j) {
+          if (!specs.k[j]) continue;
+          Chain& c = chain_at(j);
+          State& s = *c.s;
+          const auto& active = sampling::ActiveSampling(s.sampling, s.output_sampling, c.draft_thinking);
+          sampling::ProvisionalTokens prov(s.penalties);
+          for (int tok : c.drafts) prov.Add(tok);
+          if (auto dist = sampling::VerifyShortlistPacket(packets[j], active, s.penalties))
+            choices[j].token = dist->KeyedSample(active.seed, s.proposal.next + uint64_t(c.drafts.size()));
+        }
+      }
+#else
+      (void)choices;
+      (void)chain_at;
+#endif
+    };
     // Catch-up rows, packed into passes up to MtpMaxRows (all 12-16 streams in one pass when supported).
     const int mtp_row_cap = [&]() {
       if constexpr (requires { engine_.MtpMaxRows(); }) return std::max(kMaxRows, engine_.MtpMaxRows());
@@ -1892,11 +1929,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
         rows += chains[end].rc;
         spans.push_back({s.slot, stk_[s.slot], s.ctoks, s.mpos, true});
       }
-      const auto choices = TimedShared(chains, begin, end, [&] { return engine_.MtpSpans(spans); });
+      auto choices = TimedShared(chains, begin, end, [&] { return engine_.MtpSpans(spans); });
+      sample_grouped_drafts(choices, [&](size_t j) -> Chain& { return chains[begin + j]; });
       for (size_t k = begin; k < end; ++k) {
         Chain& c = chains[k];
         c.drafts = {choices[k - begin].token};
         c.margin = choices[k - begin].margin;
+        if (c.draft_thinking && c.s->think_end_id >= 0 && c.drafts.back() == c.s->think_end_id)
+          c.draft_thinking = false;
         c.s->mpos += c.rc;
         CopyRows(engine_, stk_[c.s->slot], kMaxRows, c.offset + c.rc - 1, 1);
       }
@@ -1929,8 +1969,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
           c.open = c.depth > 1 && wide_ok && c.value.Try(costs_, mean);
         }
       } else {
+#ifndef QWEN4_MODEL_TARGET
+        const bool sampled_chain = s.ActiveSampling().HostDraw();
+        c.q = sampled_chain ? SampledDepthConfidence(c.margin) : DraftAcceptProb(c.margin);
+        const float next_q = c.q * (sampled_chain ? 0.75f : engine_.DraftPrior());
+#else
         c.q = DraftAcceptProb(c.margin);
         const float next_q = c.q * engine_.DraftPrior();
+#endif
         const bool wide_ok = !wide_batch || next_q >= 0.50f;
         c.open = c.depth > 1 && wide_ok && next_q >= s.draft_q;
       }
@@ -1953,7 +1999,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
         const size_t end = std::min(level.size(), base + level_cap);
         std::vector<Chain*> chunk_level(level.begin() + ptrdiff_t(base), level.begin() + ptrdiff_t(end));
         std::vector<Engine::MtpSpan> chunk_spans(spans.begin() + ptrdiff_t(base), spans.begin() + ptrdiff_t(end));
-        const auto choices = TimedShared(chunk_level, [&] { return engine_.MtpSpans(chunk_spans); });
+        auto choices = TimedShared(chunk_level, [&] { return engine_.MtpSpans(chunk_spans); });
+        sample_grouped_drafts(choices, [&](size_t j) -> Chain& { return *chunk_level[j]; });
         for (size_t j = 0; j < chunk_level.size(); ++j) {
           Chain& c = *chunk_level[j];
           State& s = *c.s;
@@ -1974,14 +2021,23 @@ class BatchSpecDecoder : public BatchMtpSlots {
             const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
             c.open = keep && k + 1 < c.depth && wide_ok && c.value.Try(costs_, mean);
           } else {
+#ifndef QWEN4_MODEL_TARGET
+            const bool sampled_chain = s.ActiveSampling().HostDraw();
+            c.q *= sampled_chain ? SampledDepthConfidence(margin) : DraftAcceptProb(margin);
+            keep = c.q >= s.draft_q;
+            const float next_q = c.q * (sampled_chain ? 0.75f : engine_.DraftPrior());
+#else
             c.q *= DraftAcceptProb(margin);
             keep = c.q >= s.draft_q;
             const float next_q = c.q * engine_.DraftPrior();
+#endif
             const bool wide_ok = !wide_batch || next_q >= 0.50f;
             c.open = keep && k + 1 < c.depth && wide_ok && next_q >= s.draft_q;
           }
-          if (keep) c.drafts.push_back(next);
-          else c.open = false;
+          if (keep) {
+            c.drafts.push_back(next);
+            if (c.draft_thinking && s.think_end_id >= 0 && next == s.think_end_id) c.draft_thinking = false;
+          } else c.open = false;
           if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
         }
       }

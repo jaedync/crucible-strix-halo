@@ -1246,6 +1246,17 @@ class Engine {
     CheckLogitRead();
     return packets.empty() ? nullptr : &packets[0];
   }
+  sampling::ShortlistPackets MtpSpanShortlistPackets(int n, const sampling::ShortlistRowSpecs& specs) {
+    if (n < 1 || n > kMaxStreams || !draft_blocks_ || draft_dense_) return {};
+    const int vocab = draft_head_.O;
+    if (vocab < 2) return {};
+    int max_k = 0;
+    for (int r = 0; r < n; ++r) max_k = std::max(max_k, int(specs.k[r]));
+    if (max_k == 0 || vocab <= max_k) return {};
+    auto packets = shortlist_.SelectPackets(logits_, n, vocab, vocab, specs, draft_blocks_, false);
+    CheckLogitRead();
+    return packets;
+  }
   sampling::CandidateRows DraftShortlist(int rows, int k) {
     const bool individual = IndividualDraft();
     const int vocab = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
