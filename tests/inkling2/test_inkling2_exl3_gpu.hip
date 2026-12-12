@@ -69,7 +69,7 @@ void TestExl3Draft(const fs::path& dir, const ink::Inkling2DeviceWeights& target
   WriteSafetensors(dir / "mtp.safetensors", tensors);
   st::Checkpoint ck(dir.string());
   ck.AddFile("mtp.safetensors");
-  auto draft = ink::UploadInkling2MtpCheckpoint(ck, g);
+  auto draft = ink::UploadInkling2MtpCheckpoint(ck, g, ink::ValidateMtpPack(ck, g));
   assert(draft.layers[0].q_proj.k == 8 && draft.layers[1].gate_proj.k == 6);
   assert(draft.arena.capacity == draft.arena.offset);
   ink::Inkling2MtpDeviceState state(g, 16);

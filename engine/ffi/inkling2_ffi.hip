@@ -467,8 +467,9 @@ class Inkling2GpuEngine final : public EngineBackend {
       if (auto mg = inkling2::TryReadInkling2MtpGeometry(config.checkpoint, geom_)) {
         st::Checkpoint sidecar(config.checkpoint);
         sidecar.AddFile("mtp.safetensors");
+        const auto pack = inkling2::ValidateInkling2MtpSidecar(sidecar, *mg);
         mtp_device_weights_ = std::make_unique<crucible::inkling2::Inkling2MtpDeviceWeights>(
-            crucible::inkling2::UploadInkling2MtpCheckpoint(sidecar, *mg));
+            crucible::inkling2::UploadInkling2MtpCheckpoint(sidecar, *mg, pack));
       }
     } catch (const Failure&) {
       throw;

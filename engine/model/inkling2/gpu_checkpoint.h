@@ -155,8 +155,8 @@ inline Inkling2DeviceWeights UploadInkling2Checkpoint(st::Checkpoint& ck, const 
   return dw;
 }
 
-inline Inkling2MtpDeviceWeights UploadInkling2MtpCheckpoint(st::Checkpoint& ck, const Inkling2MtpGeometry& g) {
-  const auto pack = ValidateMtpPack(ck, g);
+inline Inkling2MtpDeviceWeights UploadInkling2MtpCheckpoint(
+    st::Checkpoint& ck, const Inkling2MtpGeometry& g, const MtpPackSummary& pack) {
   upload::LinearIndex index;
   size_t bytes = 0;
   for (const auto& m : pack.linears) {

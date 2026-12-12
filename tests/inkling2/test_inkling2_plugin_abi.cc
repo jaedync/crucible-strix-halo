@@ -213,7 +213,7 @@ static void WriteSyntheticTinyCheckpoint(const fs::path& dir, Experts format = E
   idx << wmap;
 }
 
-static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false) {
+static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false, bool short_mask = false) {
   const auto& mg = kInkling2TinyMtp;
   {
     std::ofstream cfg(dir / "config.json");
@@ -256,7 +256,7 @@ static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_confi
   const int r = mg.markov_rank;
 
   t["fuse_weight"] = MakeBf16Blob({mg.layers + 1, mg.num_taps}, 711, 0.2f);
-  t["mask_embed"] = MakeBf16Blob({d}, 712, 0.1f);
+  t["mask_embed"] = MakeBf16Blob({short_mask ? d - 1 : d}, 712, 0.1f);
   t["norm.weight"] = MakeConstBf16({d}, 1.0f);
   for (int l = 0; l < mg.layers; ++l) {
     const std::string lp = "layers." + std::to_string(l) + ".";
@@ -972,6 +972,10 @@ int main(int argc, char** argv) {
     bad_cfg.checkpoint = bad_mtp_s.c_str();
     bad_cfg.context = 32;
     crucible_engine_t* bad_eng = nullptr;
+    CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
+    CHECK(bad_eng == nullptr);
+    // The same configuration status applies when only the sidecar tensor has the wrong shape.
+    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, /*corrupt_config=*/false, /*short_mask=*/true);
     CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
     CHECK(bad_eng == nullptr);
   }
