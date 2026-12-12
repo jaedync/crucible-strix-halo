@@ -73,6 +73,7 @@ struct EngineStateIO {
 
   static void Mtp(Engine& engine, const std::string& path, bool save, float* carry) {
 #ifndef CRUCIBLE_BASELINE_STATE
+    Check(engine.qsa_kv_layout_ == kQsaKvLayoutFp16,"legacy MTP state requires FP16 KV storage");
     Check(!engine.compact_state_,"legacy MTP state format does not support compact storage; use live warmup");
 #endif
     const std::string target = path+(save ? ".mtp.tmp" : ".mtp");
@@ -98,6 +99,7 @@ struct EngineStateIO {
 
   static int Transfer(Engine& engine, const std::string& path, bool save, int next = 0) {
 #ifndef CRUCIBLE_BASELINE_STATE
+    Check(engine.qsa_kv_layout_ == kQsaKvLayoutFp16,"legacy state requires FP16 KV storage");
     Check(!engine.compact_state_,"legacy state format does not support compact storage; use a live prompt or conversation snapshot");
 #endif
     auto mode = std::ios::binary | (save ? std::ios::out|std::ios::trunc : std::ios::in);

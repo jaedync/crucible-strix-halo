@@ -61,9 +61,12 @@ struct EngineStateIO {
     for (const auto& [l,p] : state.ghist) add(p, sizeof(float)*16*10240);
     add(state.ple_ring, sizeof(float)*16*kWide);
     for (const auto& [l,c] : state.qc) {
-      add(c.k, sizeof(__half)*e.ctx_*512); add(c.v, sizeof(__half)*e.ctx_*512);
-      add(c.ik_raw, QsaRawSnapshotBytes(c.raw_slots, e.ctx_));
-      add(c.ik_pool, QsaPoolBytes(e.ctx_));
+      const int rows = l == kLayers ? state.mtp_capacity :
+          (l >= kAddonLoopStateBase && state.borrowed_loop_ctx > 0 ? state.borrowed_loop_ctx : state.capacity);
+      const size_t bytes = size_t(rows) * KvqPositionBytes(c.kv_layout);
+      add(c.k, bytes); add(c.v, bytes);
+      add(c.ik_raw, QsaRawSnapshotBytes(c.raw_slots, rows));
+      add(c.ik_pool, QsaPoolBytes(rows, c.pool_bf16));
     }
     return saved;
   }

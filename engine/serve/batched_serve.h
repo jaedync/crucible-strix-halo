@@ -524,13 +524,15 @@ class BatchPrefixCache {
     cut_->position = position;
     cut_->saved_bytes = offset;
     cut_->pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
+    cut_->kv_layout = ConversationStateIO::StateKvLayout(engine_.ActiveSequence());
     return copies;
   }
   // x4-tail: a slot frontier from the cut buffer, the bytes that checkpoint_save would copy at the cut.
   void CutSave(SlotCheckpointIO::Buffer& buffer) {
     size_t used = 0;
     for (const auto& span : SlotCheckpointIO::Spans(engine_.ActiveSequence(), cut_->position)) used += span.bytes;
-    if (used != cut_->saved_bytes || cut_->pool_bf16 != ConversationStateIO::StatePoolBf16(engine_.ActiveSequence()))
+    if (used != cut_->saved_bytes || cut_->pool_bf16 != ConversationStateIO::StatePoolBf16(engine_.ActiveSequence()) ||
+        cut_->kv_layout != ConversationStateIO::StateKvLayout(engine_.ActiveSequence()))
       throw std::runtime_error("snapshot state layout changed");
     if (used > buffer.bytes - buffer.tail) throw std::logic_error("slot checkpoint buffer is too small");
     buffer.saved_bytes = 0;
@@ -539,6 +541,7 @@ class BatchPrefixCache {
     buffer.retained = cut_->retained;
     buffer.saved_bytes = used;
     buffer.pool_bf16 = cut_->pool_bf16;
+    buffer.kv_layout = cut_->kv_layout;
   }
   // Fix A: the MTP carry of a point's last row sits after the spans (SlotCheckpointIO::Bytes is their largest size).
   static constexpr size_t kCarryBytes = BatchMtpSlots::kCarryFloats * sizeof(float);
