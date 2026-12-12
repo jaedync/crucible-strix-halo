@@ -327,7 +327,11 @@ Each choice has `stop_reason`, as in other engines. A stream gives it on the chu
 - The client `stop` string that ended the reply. To get the text from `token_ids`, decode them and cut at the string.
 - `null` when an end-of-turn token (the last ID) or `max_tokens` ended the reply.
 
-With thinking on, the server splits the output at `</think>`, as other engines and Halogen do:
+Inkling uses separate messages for reasoning, text, and tool calls. Its template uses the thinking switch and effort level.
+Use `max_tokens` to limit the complete reply. Inkling does not use the Qwen forced close or answer reserve.
+The server checks the complete group of Inkling tool calls before it sends them to a client.
+
+For models with a thinking end tag, the server separates the output at that tag:
 
 - The text before the tag goes to `message.reasoning_content` (streamed as `delta.reasoning_content`).
 - Only the end-tag token (Qwen 248069, Hy4 120030) ends the reasoning, as in the engine grammar and the forced close.

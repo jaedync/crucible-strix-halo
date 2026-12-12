@@ -1,4 +1,5 @@
 //! server/response.py CompletionResponse: the chat and completion replies (JSON and SSE) from the engine tokens.
+mod inkling;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
@@ -73,6 +74,7 @@ pub struct CompletionResponse {
     pub stop_filter: StopSequences,
     pub tools: Option<ToolOutput>,
     pub think: ThinkSplitter,
+    inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     pub reasoning_tokens: i64,
     pub closed: Option<ThinkCap>,
     pub end_of_turn_kept: [i64; 2],
@@ -154,8 +156,13 @@ impl CompletionResponse {
             Value::Int(i) if i >= 0 => Some(i as u32),
             _ => None,
         };
-        let think =
+        let inkling = (chat && service.tokenizer.flag("inkling2")).then(Box::default);
+        let mut think =
             ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
+        if inkling.is_some() {
+            // The Inkling parser reads the channel from each message, including the first one.
+            think.thinking = false;
+        }
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
@@ -170,6 +177,7 @@ impl CompletionResponse {
             stop_filter: StopSequences::new(&stop),
             tools,
             think,
+            inkling,
             reasoning_tokens: 0,
             closed: None,
             end_of_turn_kept: [0, 0],
@@ -352,6 +360,9 @@ impl CompletionResponse {
         self.token_time = server_time;
         let raw_delta = service.tokenizer.step(&self.stream, token)?;
         self.raw_text.push_str(&raw_delta);
+        if self.inkling.is_some() {
+            return self.inkling_token(wire, token, &raw_delta);
+        }
         let thinking = self.think.thinking;
         let (reasoning, answer) = self.think.feed(&raw_delta, u32::try_from(token).ok());
         let mut token = Some(token);
@@ -387,7 +398,7 @@ impl CompletionResponse {
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        if self.tools.is_none() {
+        if self.inkling.is_some() || self.tools.is_none() {
             return Ok(false);
         }
         let text = if self.think.thinking {
@@ -421,19 +432,22 @@ impl CompletionResponse {
             return Err(ApiError::status("The incremental tokenizer output is inconsistent.", 500).into());
         }
         let rest = decoded[self.raw_text.len()..].to_string();
-        let (reasoning, answer) = self.think.feed(&rest, None);
-        let (held, _) = self.think.flush();
-        let reasoning_tail = format!("{reasoning}{held}");
+        let upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
+        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.inkling {
+            inkling::finish(parser, &rest, upstream)
+        } else {
+            let (reasoning, answer) = self.think.feed(&rest, None);
+            let (held, _) = self.think.flush();
+            (reasoning + &held, answer, None)
+        };
         let tail = format!("{}{}", self.stop_filter.feed(&answer), self.stop_filter.flush());
         let full_text = format!("{}{}", self.text, tail);
-        let mut reason = if self.stop_filter.stopped {
-            "stop".to_string()
-        } else {
-            event.get("finish_reason").and_then(Value::as_str).unwrap_or("").to_string()
-        };
+        let mut reason = if self.stop_filter.stopped { "stop" } else { upstream }.to_string();
         let mut deltas = vec![];
         let mut message;
-        if let Some(text) = self.reasoning_calls.clone() {
+        if let Some(end) = native {
+            (message, deltas, reason) = self.inkling_message(end, &full_text, &reason)?;
+        } else if let Some(text) = self.reasoning_calls.clone() {
             let mut parser = self.reasoning_parser(&text)?;
             let (m, d, r) = parser.finish(&reason).map_err(tool_fail)?;
             self.tools = Some(parser);
