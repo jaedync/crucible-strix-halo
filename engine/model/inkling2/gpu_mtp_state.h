@@ -369,96 +369,81 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
 // Device rollback buffer for exact GPU speculative verify rollback.
 // Saves pre-verify short-conv rings and the <= verify_rows overwritten sliding-window KV slots
 // so rejected speculative tokens can be rolled back cleanly without copying full-attention KV.
-// Uses simple per-slot D2D copies for Phase 4A correctness; Phase 4B can coalesce into a single snapshot kernel.
+// The sliding K/V matrices form one pitched array at the start of the KV pool.
+// One transfer per contiguous part of the ring replaces a copy for every row
+// of every layer. Full-attention history stays in place.
 struct Inkling2DeviceRollbackBuffer {
   Inkling2Geometry geom;
-  int max_rows = 0;
+  int max_rows;
+  const Inkling2DeviceState* source = nullptr;
   int captured_pos0 = 0;
   int captured_rows = 0;
-  size_t conv_bytes = 0;
-  size_t kv_dim = 0;
-  int swa_slots_per_app = 0;
-  std::vector<int> sliding_app_indices;
-
+  size_t conv_bytes;
+  size_t row_bytes;
+  size_t matrices;
+  size_t backup_pitch;
   DeviceArena pool_arena;
   uint8_t* conv_backup = nullptr;
-  float* swa_k_backup = nullptr;
-  float* swa_v_backup = nullptr;
+  uint8_t* swa_backup = nullptr;
 
   Inkling2DeviceRollbackBuffer(const Inkling2Geometry& g, int max_verify_rows)
       : geom(g), max_rows(max_verify_rows) {
-    if (!g.IsValid()) throw std::invalid_argument("inkling2 gpu rollback: invalid geometry");
-    if (max_verify_rows <= 0) throw std::invalid_argument("inkling2 gpu rollback: max_verify_rows must be positive");
-    const Inkling2StateBytesPlan st_plan = PlanInkling2StateBytes(g, std::max(1, g.sliding_window));
-    conv_bytes = st_plan.conv_pool_bytes;
-    kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
-    swa_slots_per_app = std::min(max_verify_rows, g.sliding_window);
-    for (const AppStep& s : g.BuildSchedule()) {
-      if (!s.is_full) sliding_app_indices.push_back(s.cache_slot);
-    }
-    const size_t swa_elems = CheckedMul3(sliding_app_indices.size(), size_t(swa_slots_per_app), kv_dim);
-    const size_t swa_bytes = CheckedMulBytes(swa_elems, sizeof(float));
-    const size_t total = CheckedAddBytes(Align256(conv_bytes), CheckedMulBytes(2, Align256(swa_bytes)));
-    pool_arena = DeviceArena(total);
-    conv_backup = conv_bytes > 0 ? pool_arena.AllocBytes(conv_bytes) : nullptr;
-    swa_k_backup = swa_bytes > 0 ? reinterpret_cast<float*>(pool_arena.AllocBytes(swa_bytes)) : nullptr;
-    swa_v_backup = swa_bytes > 0 ? reinterpret_cast<float*>(pool_arena.AllocBytes(swa_bytes)) : nullptr;
+    if (!g.IsValid() || max_rows <= 0) throw std::invalid_argument("inkling2 gpu rollback: invalid dimensions");
+    conv_bytes = PlanInkling2StateBytes(g, std::min(g.max_context, g.sliding_window)).conv_pool_bytes;
+    row_bytes = CheckedMul3(g.kv_heads, g.head_dim, sizeof(float));
+    matrices = CheckedMulBytes(g.TotalSlidingApps(), 2);
+    backup_pitch = CheckedMulBytes(std::min(max_rows, g.sliding_window), row_bytes);
+    const auto bytes = CheckedMulBytes(matrices, backup_pitch);
+    pool_arena = DeviceArena(CheckedAddBytes(Align256(conv_bytes), Align256(bytes)));
+    if (conv_bytes) conv_backup = pool_arena.AllocBytes(conv_bytes);
+    if (bytes) swa_backup = pool_arena.AllocBytes(bytes);
   }
 
-  Inkling2DeviceRollbackBuffer(const Inkling2DeviceRollbackBuffer&) = delete;
-  Inkling2DeviceRollbackBuffer& operator=(const Inkling2DeviceRollbackBuffer&) = delete;
-
-  void Capture(const Inkling2DeviceState& st, int verify_rows, hipStream_t stream = nullptr) {
-    if (!(st.geom == geom)) throw std::invalid_argument("inkling2 gpu rollback: state geometry mismatch");
-    if (verify_rows <= 0 || verify_rows > max_rows) {
-      throw std::invalid_argument("inkling2 gpu rollback: verify_rows out of range");
+  void Capture(const Inkling2DeviceState& st, int rows, hipStream_t stream = nullptr) {
+    if (st.geom != geom || rows <= 0 || rows > max_rows || st.conv_pool_bytes != conv_bytes) {
+      throw std::invalid_argument("inkling2 gpu rollback: incompatible state or row count");
     }
-    if (st.conv_pool_bytes != conv_bytes) {
-      throw std::invalid_argument("inkling2 gpu rollback: conv_pool_bytes mismatch");
+    if (st.pos < 0 || st.pos > st.max_ctx || rows > st.max_ctx - st.pos) {
+      throw std::out_of_range("inkling2 gpu rollback: verification exceeds context");
     }
+    source = nullptr;
     captured_pos0 = st.pos;
-    captured_rows = verify_rows;
-    if (conv_bytes > 0 && st.conv_arena.base) {
-      HIP_OK(hipMemcpyAsync(conv_backup, st.conv_arena.base, conv_bytes, hipMemcpyDeviceToDevice, stream));
-    }
-    const size_t row_bytes = CheckedMulBytes(kv_dim, sizeof(float));
-    for (size_t i = 0; i < sliding_app_indices.size(); ++i) {
-      const DeviceKvSlot& slot = st.kv[size_t(sliding_app_indices[i])];
-      const int n_save = std::min(verify_rows, slot.capacity);
-      for (int r = 0; r < n_save; ++r) {
-        const int idx = (captured_pos0 + r) % slot.capacity;
-        const size_t dst_off = (i * size_t(swa_slots_per_app) + size_t(r)) * kv_dim;
-        HIP_OK(hipMemcpyAsync(swa_k_backup + dst_off, slot.k + size_t(idx) * kv_dim, row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-        HIP_OK(hipMemcpyAsync(swa_v_backup + dst_off, slot.v + size_t(idx) * kv_dim, row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
+    captured_rows = rows;
+    CopySnapshot(st, false, stream);
+    source = &st;
   }
 
-  void RestorePreVerify(Inkling2DeviceState& st, hipStream_t stream = nullptr) const {
-    if (!(st.geom == geom)) throw std::invalid_argument("inkling2 gpu rollback: state geometry mismatch");
-    if (captured_rows <= 0) throw std::logic_error("inkling2 gpu rollback: RestorePreVerify called before Capture");
-    if (st.conv_pool_bytes != conv_bytes) {
-      throw std::invalid_argument("inkling2 gpu rollback: conv_pool_bytes mismatch");
+  void RestorePreVerify(Inkling2DeviceState& st, hipStream_t stream = nullptr) {
+    if (source != &st || st.pos != captured_pos0 + captured_rows || st.geom != geom) {
+      throw std::logic_error("inkling2 gpu rollback: missing, stale or mismatched capture");
     }
-    if (conv_bytes > 0 && st.conv_arena.base) {
-      HIP_OK(hipMemcpyAsync(st.conv_arena.base, conv_backup, conv_bytes, hipMemcpyDeviceToDevice, stream));
-    }
-    const size_t row_bytes = CheckedMulBytes(kv_dim, sizeof(float));
-    for (size_t i = 0; i < sliding_app_indices.size(); ++i) {
-      const DeviceKvSlot& slot = st.kv[size_t(sliding_app_indices[i])];
-      const int n_save = std::min(captured_rows, slot.capacity);
-      for (int r = 0; r < n_save; ++r) {
-        const int idx = (captured_pos0 + r) % slot.capacity;
-        const size_t src_off = (i * size_t(swa_slots_per_app) + size_t(r)) * kv_dim;
-        HIP_OK(hipMemcpyAsync(slot.k + size_t(idx) * kv_dim, swa_k_backup + src_off, row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-        HIP_OK(hipMemcpyAsync(slot.v + size_t(idx) * kv_dim, swa_v_backup + src_off, row_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
+    source = nullptr;
+    CopySnapshot(st, true, stream);
     st.pos = captured_pos0;
+  }
+
+ private:
+  void CopySnapshot(const Inkling2DeviceState& st, bool restore, hipStream_t stream) {
+    if (conv_bytes) {
+      auto* live = st.conv_arena.base;
+      HIP_OK(hipMemcpyAsync(restore ? live : conv_backup, restore ? conv_backup : live,
+                            conv_bytes, hipMemcpyDeviceToDevice, stream));
+    }
+    if (!matrices) return;
+    const int cap = std::min(st.max_ctx, geom.sliding_window);
+    const auto pitch = CheckedMulBytes(cap, row_bytes);
+    auto copy = [&](int live_row, int saved_row, int count) {
+      auto* live = st.kv_arena.base + live_row * row_bytes;
+      auto* saved = swa_backup + saved_row * row_bytes;
+      HIP_OK(hipMemcpy2DAsync(restore ? live : saved, restore ? pitch : backup_pitch,
+                              restore ? saved : live, restore ? backup_pitch : pitch,
+                              count * row_bytes, matrices, hipMemcpyDeviceToDevice, stream));
+    };
+    const int rows = std::min(captured_rows, cap);
+    const int start = captured_pos0 % cap;
+    const int first = std::min(rows, cap - start);
+    copy(start, 0, first);
+    if (first < rows) copy(0, first, rows - first);
   }
 };
 

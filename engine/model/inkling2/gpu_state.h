@@ -55,7 +55,10 @@ struct Inkling2DeviceState {
     kv_pool_bytes = plan.kv_pool_bytes;
     conv_pool_bytes = plan.conv_pool_bytes;
 
-    const auto sched = g.BuildSchedule();
+    auto sched = g.BuildSchedule();
+    // Rollback copies the sliding matrices as one pitched array. The slot
+    // indices still follow the original logical visit order.
+    std::stable_partition(sched.begin(), sched.end(), [](const AppStep& s) { return !s.is_full; });
     const int apps = g.LogicalApps();
     const size_t apps_u = static_cast<size_t>(apps);
     const size_t kv_dim = CheckedDimProd(g.kv_heads, g.head_dim);
