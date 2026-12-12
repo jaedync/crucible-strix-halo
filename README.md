@@ -7,7 +7,7 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 |---|---|---|
 | **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ`: 4,616 tok/s 140W prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 tok/s (`C=16`); `5.05`: 4,579 prefill, 101.2 / 98.5 (`C=1`), 331.6 / 313.5 (`C=12`) |
 | **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · 616 tok/s prefill (16K), 28.7 / 27.3 (`C=1` MTP3), 57.0 / 49.6 tok/s (`C=4` MTP3) |
-| **Qwen3.8-Flash-Next** | EXL3 (3.05, 4.05, 4.18 bpw) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05`: 2,085 tok/s 140W prefill (16K), 90.2 / 82.8 (`C=1`), 142.7 / 132.1 tok/s (`C=4`) |
+| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05`: 2,085 tok/s 140W prefill (16K), 90.2 / 82.8 (`C=1`), 142.7 / 132.1 tok/s (`C=4`) |
 | **Source-build** | Qwen4-27B, Inkling-2-Mini, HY4-Flash | [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
 
 ## Install and serve

@@ -97,7 +97,7 @@ BENCH_ALLOWED = {
     'bench/exl3_dense_stage.hip': {'2560': 2, '6144': 1},
     'bench/exl3_gemm.hip': {'2560': 1},
     'bench/exl3_gemv.hip': {'10240': 1},
-    'bench/forward_rows.hip': {'10240': 2},
+    'bench/forward_rows.hip': {'10240': 1},
     'bench/gdn_vscan.hip': {'10240': 5, '6144': 5},
     'bench/isa_decode_schedule.hip': {'10240': 1, '2560': 1, '640': 1},
     'bench/mega_ablate.hip': {'10240': 1, 'l==1': 2},
