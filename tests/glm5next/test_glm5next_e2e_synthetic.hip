@@ -983,11 +983,13 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
     CHECK(plugin.serve_command(server, command.data(), command.size()) == CRUCIBLE_OK);
   };
   auto run = [&](int id, char tenant, const std::string& ids, const char* mode, int expected_cached, int spec,
-                 const std::string& image = "") {
+                 const std::string& image = "", int seed = -1) {
     auto number = std::to_string(id);
+    const auto sampling = seed < 0 ? std::string("0") :
+        R"(1.0,"top_p":0.95,"top_k":3,"presence_penalty":0.5,"seed":)" + std::to_string(seed);
     lines.clear();
     send("{\"op\":\"open\",\"request_id\":" + number + ",\"request\":{\"ids\":[" + ids +
-         "],\"temperature\":0,\"spec\":" + std::to_string(spec) + ",\"max_tokens\":4,\"stop_ids\":[]," +
+         "],\"temperature\":" + sampling + ",\"spec\":" + std::to_string(spec) + ",\"max_tokens\":4,\"stop_ids\":[]," +
          "\"tenant\":\"" + std::string(64, tenant) + "\",\"cache_control\":\"" + mode + "\"" + image + "}}");
     int position = expected_cached;
     for (;;) {
@@ -1036,7 +1038,11 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
   const int retry = reserved && enabled ? 36 : hit;
   CHECK(run(13, '1', base, "auto", retry, 3) == cold);
   CHECK(run(14, '1', base, "auto", retry, 0) == cold);
+  auto first_seed = run(15, '1', base, "auto", retry, 3, "", 79);
+  auto second_seed = run(16, '1', base, "auto", retry, 3, "", 91);
   auto extended = run(5, '1', base + ",53", "auto", hit, 3);
+  CHECK(run(17, '1', base, "bypass", 0, 0, "", 79) == first_seed);
+  CHECK(run(18, '1', base, "bypass", 0, 0, "", 91) == second_seed);
   CHECK(run(4, '1', base + ",53", "bypass", 0, 0) == extended);
   CHECK(run(6, '2', base, "auto", 0, 0) == cold);
   CHECK(run(7, '1', base, "refresh", 0, 0) == cold);
@@ -1633,11 +1639,11 @@ int main(int argc, char** argv) {
       CHECK(p.serve_command(srv, cl1_cmd.data(), cl1_cmd.size()) == CRUCIBLE_OK);
 
       // Multi-step MTP spec=3 vs pure AR spec=0 bit-exactness check (spans kpool=4 block boundary!).
-      auto run_seq = [&](int req_id, int spec_depth) -> std::vector<int> {
+      auto run_seq = [&](int req_id, int spec_depth, const std::string& sampling = R"("temperature":0.0)") {
         const std::string op_open =
             std::string(R"({"op":"open","request_id":)") + std::to_string(req_id) +
             R"(,"request":{"ids":[5,13,19,23,29],"max_tokens":8,"spec":)" + std::to_string(spec_depth) +
-            R"(,"temperature":0.0}})";
+            "," + sampling + "}}";
         const size_t before = lines.size();
         CHECK(p.serve_command(srv, op_open.data(), op_open.size()) == CRUCIBLE_OK);
         const std::string op_pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(req_id) + "}";
@@ -1721,6 +1727,28 @@ int main(int argc, char** argv) {
             }
           }
         };
+
+        const std::string sampled = R"("temperature":1.0,"top_p":0.95,"top_k":3,"seed":39,"frequency_penalty":0.4,"stop_ids":[])";
+        const auto sampled_ar = run_seq(40, 0, sampled);
+        CHECK(sampled_ar.size() == 8 && run_seq(41, 3, sampled) == sampled_ar);
+        const auto request = R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,)" + sampled + "}";
+        auto sampled_out = open_pf(42, request.c_str());
+        auto greedy_out = open_pf(43, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,"temperature":0.0})");
+        bool sample_done = false, greedy_done = false;
+        for (int iter = 0; iter < 8 && (!sample_done || !greedy_done); ++iter) {
+          std::vector<int> active;
+          if (!greedy_done) active.push_back(43);
+          if (!sample_done) active.push_back(42);
+          std::vector<std::vector<int>> tokens(active.size());
+          std::vector<bool> done(active.size());
+          step_ids("verify_step", active, tokens, done);
+          for (size_t i = 0; i < active.size(); ++i) {
+            auto& out = active[i] == 42 ? sampled_out : greedy_out;
+            out.insert(out.end(), tokens[i].begin(), tokens[i].end());
+            (active[i] == 42 ? sample_done : greedy_done) = done[i];
+          }
+        }
+        CHECK(sample_done && greedy_done && sampled_out == sampled_ar && greedy_out == ar_toks);
 
         // Case C2a: slot 20 (spec=2) + slot 21 (spec=0 -> k==0 inside VerifyStep).
         std::vector<std::vector<int>> t2a(2);

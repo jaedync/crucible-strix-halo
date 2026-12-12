@@ -10,6 +10,7 @@
 
 #include "../../layers/numerics.h"
 #include "cpu_ref.h"
+#include "draft_chain.h"
 #include "gpu_exl3_kernels.h"
 #include "gpu_kda_kernels.h"
 #include "gpu_mhc_kernels.h"
@@ -3263,11 +3264,6 @@ inline std::vector<int> Glm5NextForwardBatchedVerifyArgmaxGpu(
   return host_argmax;
 }
 
-struct Glm5NextMtpDraftResult {
-  int draft_token = 0;
-  std::vector<float> logits;
-};
-
 inline void Glm5NextWarmAcceptedMtpGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int accepted_tok,
                                        int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream = nullptr) {
   if (dw.mtp_layers.empty() || st.mtp_mla.empty() || mtp_pos < 0 || mtp_pos >= st.max_ctx) return;
@@ -3341,21 +3337,35 @@ inline Glm5NextMtpDraftResult Glm5NextProposeMtpDraftGpu(const Glm5NextDeviceWei
   return res;
 }
 
-struct Glm5NextMtpDraftChainResult {
-  std::vector<int> tokens;
-  std::vector<float> probs;
-};
+namespace detail {
+// Keep greedy chains entirely on device. Sampled chains must feed the selected token to the next
+// MTP step, not replace the final readback after later hidden states already used argmax.
+inline void ApplyDraftSelectors(DraftSelectors selectors, size_t step, int vocab, const float* logits,
+                                int* next, const float* probs, std::vector<float>& scratch, hipStream_t stream) {
+  if (selectors.empty()) return;
+  int tokens[kGlm5NextDsaScoreBatch];
+  float confidence[kGlm5NextDsaScoreBatch];
+  const size_t n = selectors.size();
+  HIP_OK(hipMemcpyAsync(tokens, next, n * sizeof(int), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(confidence, probs, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  const auto copy = [&](size_t slot, std::span<float> dest) {
+    HIP_OK(hipMemcpyAsync(dest.data(), logits + slot * size_t(vocab), dest.size_bytes(), hipMemcpyDeviceToHost, stream));
+  };
+  const auto sync = [&] { HIP_OK(hipStreamSynchronize(stream)); };
+  if (SelectDraftRows(selectors, step, {tokens, n}, {confidence, n}, vocab, scratch, copy, sync))
+    WriteTokensAsync(next, tokens, int(n), stream);
+}
+}  // namespace detail
 
-struct Glm5NextMtpDraftBatchChainResult {
-  std::vector<std::vector<int>> tokens;
-  std::vector<std::vector<float>> probs;
-};
-
-// Zero-sync device-chained multi-step MTP draft chain (spec = 1..3): chains Layer-45 hidden state + GPU argmax
-// entirely on device across j=0..steps-1, with ONE single D2H readback (+ optional exact top-1 softmax probs)!
+// Greedy chains need only the final readback.
 inline Glm5NextMtpDraftChainResult Glm5NextProposeMtpDraftChainWithProbsGpu(
     const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int anchor_token, int max_drafts,
-    Glm5NextDeviceWorkspace& ws, bool compute_probs = true, hipStream_t stream = nullptr) {
+    Glm5NextDeviceWorkspace& ws, bool compute_probs = true, hipStream_t stream = nullptr,
+    DraftSelector* selector = nullptr) {
+  const DraftSelectors selectors = selector ? DraftSelectors(&selector, 1) : DraftSelectors{};
+  compute_probs |= selector != nullptr;
+  std::vector<float> draft_logits;
   const auto& g = dw.cfg.geom;
   if (dw.mtp_layers.empty() || st.mtp_mla.empty()) {
     throw std::runtime_error("glm5_next mtp gpu: checkpoint has no MTP layer");
@@ -3383,6 +3393,8 @@ inline Glm5NextMtpDraftChainResult Glm5NextProposeMtpDraftChainWithProbsGpu(
     }
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(1), dim3(256), 0, stream, ws.logits, 1, g.vocab_size,
                        ws.d_tokens + (j + 1), compute_probs ? (ws.d_argmax_prob + j) : nullptr);
+    detail::ApplyDraftSelectors(selectors, size_t(j), g.vocab_size, ws.logits, ws.d_tokens + (j + 1),
+                                ws.d_argmax_prob + j, draft_logits, stream);
     st.mtp_warmed_pos = std::max(st.mtp_warmed_pos, mtp_pos + 1);
     cur_h = ws.mtp_draft_h;
   }
@@ -3406,12 +3418,15 @@ inline std::vector<int> Glm5NextProposeMtpDraftChainGpu(const Glm5NextDeviceWeig
       .tokens;
 }
 
-// Zero-sync device-chained batched concurrent MTP draft chain across B = 1..8 streams: reads Layer-45 weights +
-// 475 MB lm_head ONCE per draft step across ALL B streams with ZERO mid-chain host syncs + 1 final D2H readback!
+// Both greedy and sampled chains share one Layer-45 and lm_head pass per draft step.
 inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithProbsGpu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<int>& anchor_tokens, int max_drafts, Glm5NextDeviceWorkspace& ws, bool compute_probs = true,
-    hipStream_t stream = nullptr) {
+    hipStream_t stream = nullptr, DraftSelectors selectors = {}) {
+  if (!selectors.empty() && selectors.size() != states.size())
+    throw std::invalid_argument("glm5next: draft selector count differs from the batch size");
+  compute_probs |= !selectors.empty();
+  std::vector<float> draft_logits;
   const int B = static_cast<int>(states.size());
   const auto& g = dw.cfg.geom;
   if (B <= 0 || B != static_cast<int>(anchor_tokens.size()) || dw.mtp_layers.empty() ||
@@ -3602,6 +3617,8 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
     LaunchGlm5NextLinear(dw.lm_head, ws.prev_last_hidden, B, g.vocab_size, ws.logits, ws.exl3, stream, exact_decode);
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream, ws.logits, B,
                        g.vocab_size, d_nxt_tok, d_nxt_prob);
+    detail::ApplyDraftSelectors(selectors, size_t(j), g.vocab_size, ws.logits, d_nxt_tok, d_nxt_prob,
+                                draft_logits, stream);
 
     for (int b = 0; b < B; ++b) {
       const int mpos = base_pos[static_cast<size_t>(b)] + j;

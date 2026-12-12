@@ -43,6 +43,17 @@ The done event reports allocated host cache bytes in `cache_bytes`, including th
 The field `slot_checkpoint_bytes` gives the used part of that reservation.
 The field `slot_device_bytes` counts active and idle device slots at prefill completion.
 
+## Sampled speculation
+
+With positive temperature, GLM can use the target's keyed exponential race for draft tokens.
+The draft applies the request filters and penalties at each absolute position.
+It samples when the largest probability is in [0.30, 0.85) and entropy is in [0.5, 2.5] nats.
+Other rows keep the largest raw logit. Two net losses against that choice disable sampling for eight draft chains.
+The target computes its own token for every output position. A rejection ends the speculative span.
+
+Greedy chains stay on the device. Sampled chains read confidence and selected logit rows before the next proposal.
+These transfers cost time. Agreement on synthetic rows does not establish a speed increase on hardware.
+
 ## Build the GLM-5.3-Flash plugin
 
 Build `libcrucible_glm5next.so` from source with CMake and Ninja:
