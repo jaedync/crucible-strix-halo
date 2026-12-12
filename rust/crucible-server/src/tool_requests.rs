@@ -239,6 +239,33 @@ pub fn normalize_message(
     Ok(Value::Dict(result))
 }
 
+/// Qwen4 and GLM render parallel replies in call order. Visit intact replies in that order before
+/// message_content splits the images from their captions. Keep original indices for validation errors.
+/// Only reorder a complete group: the validated call IDs are unique, so a match for every ID is a permutation.
+fn tool_image_order(items: &[Value], start: usize, pending: &[(String, String)]) -> Option<Vec<usize>> {
+    let results = items.get(start..start + pending.len())?;
+    if !results.iter().any(|r| {
+        r.get("content")
+            .and_then(Value::as_list)
+            .is_some_and(|parts| parts.iter().any(|p| p.get("image_url").is_some() || p.get("image").is_some()))
+    }) {
+        return None;
+    }
+    pending
+        .iter()
+        .rev()
+        .map(|(id, _)| {
+            results
+                .iter()
+                .position(|r| {
+                    r.get("role").and_then(Value::as_str) == Some("tool")
+                        && r.get("tool_call_id").and_then(Value::as_str) == Some(id)
+                })
+                .map(|i| start + i)
+        })
+        .collect()
+}
+
 /// chat_messages
 pub fn chat_messages(
     value: Option<&Value>,
@@ -254,8 +281,12 @@ pub fn chat_messages(
     let mut messages = vec![];
     let mut pending: Vec<(String, String)> = vec![];
     let mut seen: Vec<String> = vec![];
-    for (index, item) in items.iter().enumerate() {
-        let message = normalize_message(item, index, vision, images)?;
+    let order_images =
+        vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
+    let mut replies = Vec::new();
+    for pos in 0..items.len() {
+        let index = replies.pop().unwrap_or(pos);
+        let message = normalize_message(&items[index], index, vision, images)?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "tool" {
             let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -288,6 +319,9 @@ pub fn chat_messages(
                 } else {
                     pending.push((id, name));
                 }
+            }
+            if order_images && pending.len() > 1 {
+                replies = tool_image_order(items, pos + 1, &pending).unwrap_or_default();
             }
         }
         messages.push(message);

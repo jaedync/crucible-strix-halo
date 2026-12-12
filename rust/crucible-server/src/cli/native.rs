@@ -407,6 +407,7 @@ impl Startup for NativeStartup {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
         let mut settings = crate::vision::VisionSettings {
             family: if family == "hy4" { crate::vision::HY4_VISION } else { crate::vision::QWEN_VISION },
+            reorder_tool_results: matches!(family, "qwen" | "glm5next"),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {

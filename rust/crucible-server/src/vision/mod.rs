@@ -146,6 +146,8 @@ pub struct VisionSettings {
     pub max_images: i64,
     pub max_image_bytes: i64,
     pub max_image_tokens: i64,
+    /// Whether the chat template renders parallel tool replies in call order.
+    pub reorder_tool_results: bool,
     pub family: VisionFamily,
 }
 
@@ -156,6 +158,7 @@ impl Default for VisionSettings {
             max_images: MAX_IMAGES,
             max_image_bytes: MAX_IMAGE_BYTES,
             max_image_tokens: MAX_IMAGE_TOKENS,
+            reorder_tool_results: true,
             family: QWEN_VISION,
         }
     }
@@ -166,7 +169,8 @@ impl VisionSettings {
     /// keeps its default.
     pub fn from_value(value: &Value) -> Result<VisionSettings, String> {
         let d = value.as_dict().ok_or("vision: a dict of the VisionSettings fields")?;
-        let known = ["max_pixels", "max_images", "max_image_bytes", "max_image_tokens", "family"];
+        let known =
+            ["max_pixels", "max_images", "max_image_bytes", "max_image_tokens", "family", "reorder_tool_results"];
         if let Some(key) = d.keys().find(|k| !known.contains(&k.as_str())) {
             return Err(format!("vision: unknown field {key}"));
         }
@@ -181,6 +185,12 @@ impl VisionSettings {
         settings.max_images = int(d, "max_images", settings.max_images)?;
         settings.max_image_bytes = int(d, "max_image_bytes", settings.max_image_bytes)?;
         settings.max_image_tokens = int(d, "max_image_tokens", settings.max_image_tokens)?;
+        if let Some(reorder) = d.get("reorder_tool_results") {
+            let Value::Bool(reorder) = reorder else {
+                return Err("vision: reorder_tool_results must be a bool".into());
+            };
+            settings.reorder_tool_results = *reorder;
+        }
         if let Some(family) = d.get("family") {
             let f = family.as_dict().ok_or("vision: family must be a dict")?;
             let base = QWEN_VISION;
@@ -215,6 +225,9 @@ impl VisionSettings {
         d.insert("max_images".into(), Value::Int(self.max_images));
         d.insert("max_image_bytes".into(), Value::Int(self.max_image_bytes));
         d.insert("max_image_tokens".into(), Value::Int(self.max_image_tokens));
+        if !self.reorder_tool_results {
+            d.insert("reorder_tool_results".into(), Value::Bool(false));
+        }
         d.insert("family".into(), Value::Dict(family));
         Value::Dict(d)
     }

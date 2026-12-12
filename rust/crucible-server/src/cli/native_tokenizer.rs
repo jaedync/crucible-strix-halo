@@ -909,6 +909,8 @@ mod stream_properties;
 mod tests {
     use super::*;
 
+    mod vision;
+
     #[test]
     fn drain_utf8_buffers_incomplete_sequences() {
         let mut buf = vec![0xe9, 0x9b]; // first 2 bytes of '雪' (E9 9B AA)

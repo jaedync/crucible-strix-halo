@@ -734,7 +734,14 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                     None => formats::VISION_MAX_IMAGE_BYTES,
                 }),
             );
-        vision = Some(m.s.vision_settings(call, if is_hy4 { "hy4" } else { "qwen" }).map_err(Flow::Raise)?);
+        let template = if is_hy4 {
+            "hy4"
+        } else if family.qwen4 || family.glm5next {
+            "qwen"
+        } else {
+            "flashnext"
+        };
+        vision = Some(m.s.vision_settings(call, template).map_err(Flow::Raise)?);
     }
     let body_high = if vision_on { formats::VISION_BODY_MIB_MAX } else { 64 };
     let max_body = args.int("max_body_mib");
