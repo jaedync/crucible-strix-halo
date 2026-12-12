@@ -119,32 +119,117 @@ pub fn parse_repo_spec(raw: &str) -> Option<RepoSpec> {
     Some(RepoSpec { org: org.to_string(), repo: repo.to_string(), revision: rev.to_string() })
 }
 
-/// True when `snapshot_dir` has `config.json` (or `config.k8.json`) and every shard named in
-/// `model.safetensors.index.json` (if an index file exists).
-pub fn snapshot_complete(snapshot_dir: &Path) -> bool {
-    if !snapshot_dir.is_dir() {
-        return false;
-    }
-    if !snapshot_dir.join("config.json").is_file() && !snapshot_dir.join("config.k8.json").is_file() {
-        return false;
-    }
-    let index = snapshot_dir.join("model.safetensors.index.json");
-    if index.is_file() {
-        let Ok(text) = fs::read_to_string(&index) else { return false };
-        let Ok(doc) = pyjson::loads(&text) else { return false };
-        let Some(Value::Dict(wm)) = doc.get("weight_map") else { return false };
-        for shard in wm.values() {
-            let Some(name) = shard.as_str() else { return false };
-            if safe_rel_path(name).is_err() || !snapshot_dir.join(name).is_file() {
-                return false;
-            }
-        }
-    }
-    true
+fn nonempty(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-/// Look up an already-cached complete snapshot for `spec` inside `cache_dir`.
-pub fn cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
+fn check_weights(dir: &Path) -> Result<(), String> {
+    let index = dir.join("model.safetensors.index.json");
+    // A dangling index link is an incomplete indexed snapshot, not an unindexed pack.
+    if index.symlink_metadata().is_ok() {
+        let text = fs::read_to_string(index).map_err(|_| "unreadable weight index")?;
+        let doc = pyjson::loads(&text).map_err(|_| "invalid weight index")?;
+        let map = doc
+            .get("weight_map")
+            .and_then(Value::as_dict)
+            .filter(|m| !m.is_empty())
+            .ok_or("missing or empty weight_map")?;
+        let mut seen = std::collections::HashSet::new();
+        for shard in map.values() {
+            let name = shard.as_str().ok_or("invalid weight shard name")?;
+            if !seen.insert(name) {
+                continue;
+            }
+            if safe_rel_path(name).is_err() || !name.ends_with(".safetensors") {
+                return Err("invalid weight shard path".into());
+            }
+            if !nonempty(&dir.join(name)) {
+                return Err(format!("missing or empty weight shard {name:?}"));
+            }
+        }
+        return Ok(());
+    }
+
+    // A sidecar can arrive before the model or survive an interrupted pull. For a numbered
+    // set, count distinct ordinals rather than probing an untrusted number of paths.
+    let entries = fs::read_dir(dir).map_err(|_| "cannot read the weight directory")?;
+    let mut sets = std::collections::HashMap::new();
+    let mut standalone = false;
+    for entry in entries {
+        let path = entry.map_err(|_| "cannot read the weight inventory")?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(stem) = name.strip_suffix(".safetensors") else { continue };
+        if matches!(stem, "ngram_embedding" | "mtp" | "mtp4" | "mtp_fc_hidden_bf16" | "adapter_model") {
+            continue;
+        }
+        if let Some((prefix, number, total)) = numbered_shard(stem) {
+            let seen = sets.entry((prefix.to_owned(), total)).or_insert_with(std::collections::HashSet::new);
+            if number > 0 && number <= total && nonempty(&path) {
+                seen.insert(number);
+            }
+        } else if nonempty(&path) {
+            standalone = true;
+        }
+    }
+    for ((_, total), seen) in &sets {
+        if *total == 0 || seen.len() != *total {
+            return Err(format!("incomplete weights: {} of {total} shards", seen.len()));
+        }
+    }
+    if standalone || !sets.is_empty() {
+        Ok(())
+    } else {
+        Err("missing .safetensors weights".into())
+    }
+}
+
+fn numbered_shard(stem: &str) -> Option<(&str, usize, usize)> {
+    let (base, total) = stem.rsplit_once("-of-")?;
+    let (prefix, number) = base.rsplit_once('-')?;
+    Some((prefix, number.parse().ok()?, total.parse().ok()?))
+}
+
+fn check_snapshot(dir: &Path) -> Result<(), String> {
+    let mut problems = Vec::new();
+    if !nonempty(&dir.join("config.json")) && !nonempty(&dir.join("config.k8.json")) {
+        problems.push("missing model config".into());
+    }
+    if let Err(problem) = check_weights(dir) {
+        problems.push(problem);
+    }
+    let qwen4 = crucible_chat::template::model_family(dir) == "qwen4";
+    let tokenizer = if qwen4 {
+        use crucible_chat::tokenizer::{find_tiktoken_vocab, find_tokenizer_json};
+        find_tiktoken_vocab(dir).or_else(|| find_tokenizer_json(dir)).is_some_and(|path| {
+            path.strip_prefix(dir).is_ok_and(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+                && nonempty(&path)
+        })
+    } else {
+        nonempty(&dir.join("tokenizer.json"))
+    };
+    if !tokenizer {
+        problems.push(
+            if qwen4 {
+                "missing tokenizer.json, tokenizer-compat/tokenizer.json or a .tiktoken vocabulary"
+            } else {
+                "missing tokenizer.json"
+            }
+            .into(),
+        );
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Check the asset inventory without reading the weight data.
+pub fn snapshot_complete(snapshot_dir: &Path) -> bool {
+    check_snapshot(snapshot_dir).is_ok()
+}
+
+fn snapshot_path(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
     let model_dir = cache_dir.join(spec.cache_folder_name());
     let commit = if is_commit_sha(&spec.revision) {
         spec.revision.clone()
@@ -155,8 +240,12 @@ pub fn cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
     if !valid_segment(&commit) {
         return None;
     }
-    let snap = model_dir.join("snapshots").join(commit);
-    snapshot_complete(&snap).then_some(snap)
+    Some(model_dir.join("snapshots").join(commit))
+}
+
+/// Look up an already-cached complete snapshot for `spec` inside `cache_dir`.
+pub fn cached_snapshot(spec: &RepoSpec, cache_dir: &Path) -> Option<PathBuf> {
+    snapshot_path(spec, cache_dir).filter(|snap| snapshot_complete(snap))
 }
 
 #[derive(Debug)]
@@ -268,7 +357,7 @@ struct PullCtx<'a> {
     allow_insecure_local: bool,
 }
 
-fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile) -> Result<(), String> {
+fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile, snapshot: &Path) -> Result<(), String> {
     let blob_path = ctx.blobs_dir.join(&file.oid);
     if blob_path.is_file() && fs::metadata(&blob_path).is_ok_and(|m| m.len() == file.size) {
         if let Some(want) = &file.lfs_sha256 {
@@ -276,6 +365,18 @@ fn download_blob(ctx: &PullCtx<'_>, file: &RemoteFile) -> Result<(), String> {
                 return Ok(());
             }
         } else {
+            return Ok(());
+        }
+    }
+    // Standard caches use blob links. A copied snapshot can instead contain a regular file.
+    // Only promote content verified against this revision's LFS digest, never just its size.
+    if let Some(want) = &file.lfs_sha256 {
+        let local = snapshot.join(&file.path);
+        if !blob_path.exists()
+            && local.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == file.size)
+            && sha256_file(&local)? == *want
+        {
+            fs::hard_link(&local, &blob_path).map_err(|e| format!("reuse {} failed: {e}", local.display()))?;
             return Ok(());
         }
     }
@@ -350,9 +451,21 @@ fn link_snapshot_file(blob_path: &Path, snap_file: &Path, rel_path: &str) -> Res
 
 /// Resolve `spec` from the local Hugging Face cache or download it into `opts.cache_dir` (standard HF hub layout).
 pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
-    if let Some(existing) = cached_snapshot(spec, &opts.cache_dir) {
-        log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
-        return Ok(existing);
+    if let Some(existing) = snapshot_path(spec, &opts.cache_dir).filter(|p| p.is_dir()) {
+        match check_snapshot(&existing) {
+            Ok(()) => {
+                log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
+                return Ok(existing);
+            }
+            Err(problem) if opts.offline => {
+                return Err(format!(
+                    "incomplete snapshot {}@{}: {problem}. Run crucible pull without --offline.",
+                    spec.repo_id(),
+                    spec.revision
+                ))
+            }
+            Err(problem) => log(&format!("crucible: repairing {}: {problem}", spec.repo_id())),
+        }
     }
     if opts.offline {
         return Err(format!(
@@ -405,7 +518,7 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
         allow_insecure_local: opts.allow_insecure_local,
     };
     for (idx, file) in files.iter().enumerate() {
-        download_blob(&ctx, file)?;
+        download_blob(&ctx, file, &snap_dir)?;
         log(&format!("  [{}/{}] {} ({} bytes)", idx + 1, files.len(), file.path, file.size));
     }
 
@@ -418,6 +531,8 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
             let blob_path = blobs_dir.join(&file.oid);
             link_snapshot_file(&blob_path, &snap_stage.join(&file.path), &file.path)?;
         }
+        check_snapshot(&snap_stage)
+            .map_err(|problem| format!("incomplete snapshot {}@{commit}: {problem}", spec.repo_id()))?;
         let _ = fs::remove_dir_all(&snap_old);
         if snap_dir.exists() || snap_dir.symlink_metadata().is_ok() {
             fs::rename(&snap_dir, &snap_old).map_err(|e| format!("backup {} failed: {e}", snap_dir.display()))?;
@@ -538,6 +653,43 @@ mod tests {
     }
 
     #[test]
+    fn offline_inventory_requires_weights_and_family_tokenizer() {
+        let spec = parse_repo_spec(&format!("org/model@{}", "b".repeat(40))).unwrap();
+        let dir = std::env::temp_dir().join(format!("crucible-hf-inventory-{}", std::process::id()));
+        let snap = dir.join(spec.cache_folder_name()).join("snapshots").join(&spec.revision);
+        fs::create_dir_all(&snap).unwrap();
+        let opts = HfOptions { offline: true, cache_dir: dir.clone(), ..Default::default() };
+        let offline = || resolve_or_pull(&spec, &opts, &mut |_| {});
+        let cfg = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+        fs::write(snap.join("config.json"), format!("{cfg:3831}")).unwrap();
+        let err = offline().unwrap_err();
+        assert!(err.contains("weight") && err.contains("tokenizer") && err.contains("--offline"), "{err}");
+        fs::write(snap.join("vocab.tiktoken"), b"vocab").unwrap();
+        fs::write(snap.join("ngram_embedding.safetensors"), b"sidecar").unwrap();
+        fs::write(snap.join("pack.safetensors"), b"").unwrap();
+        assert!(offline().is_err());
+        let first = snap.join("model-00001-of-00002.safetensors");
+        fs::write(&first, b"part one").unwrap();
+        assert!(offline().is_err());
+        fs::rename(first, snap.join("pack.safetensors")).unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        let index = snap.join("model.safetensors.index.json");
+        for bad in ["{", "{}", r#"{"weight_map":{}}"#, r#"{"weight_map":{"x":"../pack.safetensors"}}"#] {
+            fs::write(&index, bad).unwrap();
+            assert!(offline().is_err(), "{bad}");
+        }
+        fs::write(&index, r#"{"weight_map":{"x":"pack.safetensors","y":"more.safetensors"}}"#).unwrap();
+        assert!(offline().unwrap_err().contains("more.safetensors"));
+        fs::write(snap.join("more.safetensors"), b"more").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::write(snap.join("config.json"), br#"{"model_type":"glm5_next"}"#).unwrap();
+        assert!(offline().is_err());
+        fs::write(snap.join("tokenizer.json"), b"{}").unwrap();
+        assert_eq!(offline().unwrap(), snap);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn resolve_or_pull_downloads_resumes_verifies_lfs_and_reuses_cache_offline() {
         let dir = std::env::temp_dir().join(format!("crucible-hf-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -553,6 +705,7 @@ mod tests {
             r#"[
               {{"type":"file","path":"config.json","size":{},"oid":"cfgblob"}},
               {{"type":"file","path":".gitkeep","size":0,"oid":"emptyblob"}},
+              {{"type":"file","path":"tokenizer.json","size":2,"oid":"tokblob"}},
               {{"type":"file","path":"model.safetensors.index.json","size":{},"oid":"idxblob"}},
               {{"type":"file","path":"model.safetensors","size":{},"oid":"gitoid","lfs":{{"oid":"{weight_sha}","size":{}}}}}
             ]"#,
@@ -566,6 +719,7 @@ mod tests {
         routes.insert("/api/models/org/demo/revision/refs%2Fpr%2F1".into(), format!(r#"{{"sha":"{commit}"}}"#).into_bytes());
         routes.insert(format!("/api/models/org/demo/tree/{commit}?recursive=1"), tree_json.into_bytes());
         routes.insert(format!("/org/demo/resolve/{commit}/config.json"), cfg.clone());
+        routes.insert(format!("/org/demo/resolve/{commit}/tokenizer.json"), b"{}".to_vec());
         routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors.index.json"), index.clone());
         routes.insert(format!("/org/demo/resolve/{commit}/model.safetensors"), weight.clone());
 
@@ -588,7 +742,7 @@ mod tests {
         assert!(err.contains("--offline"), "err={err}");
 
         // Online pull resumes the weight blob via HTTP 206, populates snapshots/<commit>/, and writes refs/refs/pr/1.
-        let (endpoint, handle) = spawn_mock_hf(routes, 5, true);
+        let (endpoint, handle) = spawn_mock_hf(routes.clone(), 6, true);
         let opts = HfOptions {
             endpoint,
             cache_dir: dir.clone(),
@@ -606,6 +760,26 @@ mod tests {
         // Subsequent offline call resolves directly from the cache with zero network access.
         let snap2 = resolve_or_pull(&spec, &offline_opts, &mut |s| logs.push(s.to_string())).unwrap();
         assert_eq!(snap2, snap);
+
+        // A lost tokenizer must not trigger another GET for a complete LFS shard.
+        fs::remove_file(blobs_dir.join("tokblob")).unwrap();
+        assert!(resolve_or_pull(&spec, &offline_opts, &mut |_| {}).is_err());
+        routes.remove(&format!("/org/demo/resolve/{commit}/model.safetensors"));
+        let (endpoint, repair) = spawn_mock_hf(routes.clone(), 3, true);
+        let repaired = resolve_or_pull(&spec, &HfOptions { endpoint, ..opts }, &mut |_| {}).unwrap();
+        repair.join().unwrap();
+        assert_eq!(fs::read(repaired.join("model.safetensors")).unwrap(), weight);
+        assert!(snapshot_complete(&repaired));
+
+        // Some caches hold a regular snapshot file instead of a symlink to blobs/<sha>.
+        fs::remove_file(blobs_dir.join("tokblob")).unwrap();
+        fs::remove_file(repaired.join("model.safetensors")).unwrap();
+        fs::rename(blobs_dir.join(&weight_sha), repaired.join("model.safetensors")).unwrap();
+        let (endpoint, repair) = spawn_mock_hf(routes, 3, true);
+        let opts = HfOptions { endpoint, offline: false, allow_insecure_local: true, ..offline_opts };
+        let snap = resolve_or_pull(&spec, &opts, &mut |_| {}).unwrap();
+        repair.join().unwrap();
+        assert_eq!(fs::read(snap.join("model.safetensors")).unwrap(), weight);
 
         // snapshot_complete rejects leading '/' shard paths in index.json.
         let bad = dir.join("bad-snap");

@@ -170,6 +170,35 @@ fn plugin_serve_line_link_serves_http_completions_and_health() {
 }
 
 #[test]
+fn offline_pull_checks_assets_before_reporting_a_snapshot() {
+    let dir = std::env::temp_dir().join(format!("crucible-offline-assets-{}", std::process::id()));
+    let commit = "b".repeat(40);
+    let snap = dir.join("models--Qwen--Qwen4-35B-A3B/snapshots").join(&commit);
+    std::fs::create_dir_all(&snap).unwrap();
+    let config = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+    std::fs::write(snap.join("config.json"), format!("{config:3831}")).unwrap();
+    let pull = || {
+        Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args(["pull", "--offline", &format!("Qwen/Qwen4-35B-A3B@{commit}")])
+            .env("HF_HUB_CACHE", &dir)
+            .output()
+            .unwrap()
+    };
+    let incomplete = pull();
+    let error = String::from_utf8_lossy(&incomplete.stderr);
+    assert_eq!(incomplete.status.code(), Some(1), "{error}");
+    assert!(error.contains("--offline") && error.contains("weight") && error.contains("tokenizer"), "{error}");
+    std::fs::write(snap.join("model.safetensors"), b"weights").unwrap();
+    assert!(!pull().status.success());
+    std::fs::create_dir(snap.join("tokenizer-compat")).unwrap();
+    std::fs::write(snap.join("tokenizer-compat/tokenizer.json"), b"{}").unwrap();
+    let complete = pull();
+    assert!(complete.status.success(), "{}", String::from_utf8_lossy(&complete.stderr));
+    assert_eq!(String::from_utf8_lossy(&complete.stdout).trim(), snap.to_str().unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn unified_crucible_binary_reports_version_and_help() {
     let bin = env!("CARGO_BIN_EXE_crucible");
     let out = Command::new(bin)
