@@ -311,6 +311,33 @@ fn lenient_refuses_repeat_last_n_when_output_sampling_penalized() {
 }
 
 #[test]
+fn skipping_thinking_resolves_null_fields_again_and_keeps_explicit_values() {
+    let mut defaults = vendor_thinking_defaults("vendor-non-thinking");
+    defaults.non_thinking = Some(Box::new(ServerDefaults {
+        temperature: 0.7,
+        top_p: 0.8,
+        presence_penalty: 1.5,
+        ..ServerDefaults::default()
+    }));
+    let mut o = ValidateOptions::new("crucible");
+    o.defaults = defaults.clone();
+    let opts = ServiceOptions { min_thinking_tokens: 100, defaults, ..ServiceOptions::default() };
+    let mut tokenizer = FakeTokenizer::new(vec![1, 2]);
+    tokenizer.has = vec!["think_close_ids"];
+    let backend = FakeBackend::new(Value::Int(128));
+    let service = Service::new(Arc::new(backend), Arc::new(tokenizer), opts, None, None, Arc::new(StderrLog));
+    for temp in ["null", "0.6"] {
+        let req = validate_request(&chat_body(&format!(r#", "temperature":{temp}, "top_p":null"#)), "chat", &o).unwrap();
+        assert_eq!(req.output_sampling.is_some(), temp == "null");
+        let (planned, _, _) = service.plan(&req).unwrap();
+        assert!(!planned.enable_thinking);
+        assert!(planned.output_sampling.is_none());
+        let expected = if temp == "null" { 0.7 } else { 0.6 };
+        assert_eq!((planned.temperature, planned.top_p, planned.presence_penalty), (expected, 0.8, 1.5));
+    }
+}
+
+#[test]
 fn skips_thinking_clears_preset_output_sampling_but_keeps_explicit() {
     let s_opts = ServiceOptions {
         min_thinking_tokens: 100,

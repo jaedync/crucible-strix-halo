@@ -23,6 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "default_model_id/sampling.rs"]
+mod sampling;
+
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 fn scratch_dir(label: &str) -> PathBuf {
@@ -71,13 +74,14 @@ struct RecordingStartup {
     argv: Vec<String>,
     root: PathBuf,
     stderr: String,
+    defaults: PyDefaults,
     service_call: Option<Call<u64>>,
     next_obj: u64,
 }
 
 impl RecordingStartup {
     fn new(argv: Vec<String>, root: PathBuf) -> Self {
-        Self { argv, root, stderr: String::new(), service_call: None, next_obj: 1 }
+        Self { argv, root, stderr: String::new(), defaults: PyDefaults::default(), service_call: None, next_obj: 1 }
     }
     fn alloc(&mut self) -> u64 {
         let id = self.next_obj;
@@ -184,7 +188,8 @@ impl Startup for RecordingStartup {
     fn vision_settings(&mut self, _call: Call<u64>, _family: &str) -> R<u64> {
         Ok(self.alloc())
     }
-    fn server_defaults(&mut self, _defaults: &PyDefaults) -> R<u64> {
+    fn server_defaults(&mut self, defaults: &PyDefaults) -> R<u64> {
+        self.defaults = defaults.clone();
         Ok(self.alloc())
     }
     fn key_gate(&mut self, _digest: [u8; 32]) -> R<u64> {

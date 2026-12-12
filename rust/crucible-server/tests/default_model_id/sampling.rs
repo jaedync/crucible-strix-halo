@@ -1,0 +1,282 @@
+//! Exercise the actual serve parser and model detector, then the three HTTP converters.
+use super::*;
+use crucible_server::api::{validate_request, ValidateOptions};
+use crucible_server::{lenient, messages_api, responses_api};
+
+const FLASH: &str = r#"{"model_type":"qwen4_exp"}"#;
+const MOE: &str = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+const DENSE: &str = r#"{"model_type":"qwen4","text_config":{"model_type":"qwen4_text","hidden_size":4096,"num_hidden_layers":4,"intermediate_size":12288,"indexer_n_heads":16,"indexer_kv_heads":1,"indexer_head_dim":256,"max_position_embeddings":524288}}"#;
+const GLM: &str = r#"{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text"}}"#;
+const INKLING: &str = r#"{"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text"}}"#;
+const HY4: &str = r#"{"model_type":"hy_v4_flash","vocab_size":120832}"#;
+
+fn start(config: &str, generation: &str, flags: &[&str]) -> (Flow, RecordingStartup) {
+    let dir = scratch_dir("sampling");
+    fs::write(dir.join("config.json"), config).unwrap();
+    if !generation.is_empty() {
+        fs::write(dir.join("generation_config.json"), generation).unwrap();
+    }
+    let result = run_startup(&dir, flags);
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+fn options(config: &str, generation: &str, flags: &[&str]) -> ValidateOptions {
+    let (flow, rec) = start(config, generation, flags);
+    assert_eq!(flow, Flow::Return(0), "{}", rec.stderr);
+    let mut o = ValidateOptions::new("crucible");
+    o.defaults = rec.defaults.native();
+    o.default_thinking = matches!(rec.service_call.unwrap().get("default_thinking"), Some(A::V(Value::Bool(true))));
+    o
+}
+
+fn request(o: &ValidateOptions, route: &str, fields: &str) -> Result<Request, String> {
+    let input = match route {
+        "responses" => r#""input":"Hi""#,
+        "completion" => r#""prompt":"Hi","max_tokens":1"#,
+        _ => r#""messages":[{"role":"user","content":"Hi"}],"max_tokens":4096"#,
+    };
+    let body = pyjson::loads(&format!("{{{input},{fields}}}")).unwrap();
+    let chat = match route {
+        "messages" => messages_api::chat_body(&body),
+        "responses" => responses_api::chat_body(&body),
+        _ => lenient::lenient_body(body).map(|v| v.0),
+    }
+    .map_err(|e| e.message)?;
+    let kind = if route == "completion" { "completion" } else { "chat" };
+    validate_request(&chat, kind, o).map_err(|e| e.message)
+}
+
+fn profile(r: &Request) -> (f64, f64, i64, f64, f64, f64, f64) {
+    (r.temperature, r.top_p, r.top_k, r.min_p, r.presence_penalty, r.frequency_penalty, r.repetition_penalty)
+}
+
+#[test]
+fn startup_and_discovery_show_the_active_profile() {
+    let (flow, rec) = start(FLASH, "", &["--top-k", "13"]);
+    assert_eq!(flow, Flow::Return(0));
+    assert!(rec.stderr.contains("Sampling (thinking off):"), "{}", rec.stderr);
+    let backend = Arc::new(StubBackend { ablate: false, loop_req: false, last_models: Mutex::new(vec![]) });
+    let opt = ServiceOptions { defaults: rec.defaults.native(), ..Default::default() };
+    let svc = Arc::new(Service::new(backend, Arc::new(StubTokenizer), opt, None, None, Arc::new(NullLog)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = Server::new(svc);
+    let serving = server.clone();
+    let thread = std::thread::spawn(move || serving.serve(listener));
+    let (health_status, health) = http_json(port, "GET", "/health", None);
+    let (models_status, models) = http_json(port, "GET", "/v1/models", None);
+    server.stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    thread.join().unwrap();
+    assert_eq!((health_status, models_status), (200, 200));
+    for api in [&health, &models.get("data").unwrap().as_list().unwrap()[0]] {
+        let profile = api.get("sampling_defaults").unwrap();
+        assert!(matches!(profile.get("temperature"), Some(Value::Float(0.7))));
+        assert!(matches!(profile.get("top_k"), Some(Value::Int(13))));
+        assert!(matches!(profile.get("presence_penalty"), Some(Value::Float(1.5))));
+        assert!(matches!(profile.get("enable_thinking"), Some(Value::Bool(false))));
+    }
+}
+
+#[test]
+fn every_partial_override_retains_the_other_non_thinking_defaults() {
+    let o = options(FLASH, "", &[]);
+    let fields =
+        ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"];
+    let values = ["0.6", "1", "0", "0.15", "0", "-1", "1.2"];
+    for mask in 0..128 {
+        let body = fields
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let v = if mask & (1 << i) != 0 { values[i] } else { "null" };
+                format!(r#""{k}":{v}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let r = request(&o, "chat", &body).unwrap();
+        let got = [
+            r.temperature,
+            r.top_p,
+            r.top_k as f64,
+            r.min_p,
+            r.presence_penalty,
+            r.frequency_penalty,
+            r.repetition_penalty,
+        ];
+        let defaults = [0.7, 0.8, 20.0, 0.0, 1.5, 0.0, 1.0];
+        for i in 0..7 {
+            let want = if mask & (1 << i) != 0 { values[i].parse().unwrap() } else { defaults[i] };
+            assert_eq!(got[i], want, "{body} {}", fields[i]);
+        }
+    }
+}
+
+#[test]
+fn qwen_cards_select_both_modes_on_all_routes() {
+    for config in [FLASH, MOE, DENSE] {
+        let o = options(config, r#"{"do_sample":true,"temperature":1.0,"top_k":20,"top_p":0.95}"#, &[]);
+        assert_eq!(o.default_thinking, config != FLASH);
+        for (route, fields, thinking) in [
+            ("chat", r#""reasoning_effort":"none""#, false),
+            ("chat", r#""reasoning_effort":"low""#, true),
+            ("chat", r#""chat_template_kwargs":{"enable_thinking":false}"#, false),
+            ("responses", r#""reasoning":{"effort":"none"}"#, false),
+            ("responses", r#""reasoning":{"effort":"medium","summary":"auto"}"#, true),
+            ("messages", r#""thinking":{"type":"disabled"}"#, false),
+            ("messages", r#""thinking":{"type":"adaptive"},"output_config":{"effort":"high"}"#, true),
+            ("messages", r#""thinking":{"type":"enabled","budget_tokens":1024}"#, true),
+        ] {
+            let r = request(&o, route, fields).unwrap();
+            assert_eq!(r.enable_thinking, thinking);
+            let want = if thinking { (1.0, 0.95, 20, 0.0, 0.0, 0.0, 1.0) } else { (0.7, 0.8, 20, 0.0, 1.5, 0.0, 1.0) };
+            assert_eq!(profile(&r), want, "{config} {route}: {fields}");
+            if fields.contains("budget_tokens") {
+                assert_eq!(r.thinking_budget, Some(1024));
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_or_greedy_files_use_the_family_profile() {
+    for config in [FLASH, MOE, DENSE, GLM, INKLING, HY4] {
+        for file in ["", "{}", r#"{"do_sample":false,"temperature":0.5}"#, r#"{"temperature":0}"#] {
+            let o = options(config, file, &["--model-name", "renamed"]);
+            for on in [true, false] {
+                let r = request(&o, "chat", &format!(r#""enable_thinking":{on}"#)).unwrap();
+                let want = match config {
+                    GLM => (1.0, 0.95, 0, 0.0),
+                    INKLING => (1.0, 1.0, 0, 0.0),
+                    HY4 => (0.9, 1.0, 0, 0.0),
+                    _ if on => (1.0, 0.95, 20, 0.0),
+                    _ => (0.7, 0.8, 20, 1.5),
+                };
+                assert_eq!((r.temperature, r.top_p, r.top_k, r.presence_penalty), want, "{config} {file}");
+                if config == HY4 {
+                    assert_eq!(r.spec, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint_fields_survive_partial_cli_and_request_overrides() {
+    let file = r#"{"temperature":0.9,"top_k":37.0,"top_p":0.92,"min_p":0.02,"presence_penalty":0.2,
+                   "frequency_penalty":-0.3,"repetition_penalty":1.08,"max_new_tokens":8192}"#;
+    for config in [GLM, INKLING, HY4, FLASH, MOE, DENSE] {
+        let o = options(config, file, &["--default-thinking", "on", "--top-p", "0.85"]);
+        assert_eq!(profile(&request(&o, "chat", r#""seed":1"#).unwrap()), (0.9, 0.85, 37, 0.02, 0.2, -0.3, 1.08));
+        for route in ["chat", "responses", "messages"] {
+            let r = request(&o, route, r#""temperature":0.6,"top_p":null,"seed":7"#).unwrap();
+            assert_eq!(profile(&r), (0.6, 0.85, 37, 0.02, 0.2, -0.3, 1.08));
+            assert_eq!(r.seed, 7);
+        }
+    }
+}
+
+#[test]
+fn cli_flags_override_each_mode_and_greedy_disables_the_automatic_output_preset() {
+    let o = options(MOE, "", &[
+        "--temperature", "0", "--top-k", "16", "--top-p", "0.9", "--min-p", "0.03",
+        "--presence-penalty", "0.1", "--frequency-penalty", "-0.2", "--repetition-penalty", "1.05",
+        "--output-sampling-preset", "vendor-non-thinking",
+    ]);
+    for on in [true, false] {
+        let r = request(&o, "chat", &format!(r#""enable_thinking":{on}"#)).unwrap();
+        assert_eq!(profile(&r), (0.0, 0.9, 16, 0.03, 0.1, -0.2, 1.05));
+        assert!(r.output_sampling.is_none());
+    }
+    let r = request(&o, "chat", r#""temperature":0.6,"repetition_penalty":1"#).unwrap();
+    assert_eq!(profile(&r), (0.6, 0.9, 16, 0.03, 0.1, -0.2, 1.0));
+    let r = request(&o, "completion", r#""logprobs":true,"temperature":0"#).unwrap();
+    assert_eq!((r.presence_penalty,r.frequency_penalty,r.repetition_penalty), (0.0, 0.0, 1.0));
+}
+
+#[test]
+fn invalid_checkpoint_numbers_fail_before_loading_the_engine() {
+    for file in [r#"{"top_p":1.2}"#, r#"{"temperature":"cold"}"#, r#"{"repetition_penalty":0}"#, r#"{"do_sample":1}"#] {
+        let (flow, rec) = start(FLASH, file, &[]);
+        assert_eq!(flow, Flow::Exit(2), "{file}");
+        assert!(rec.stderr.contains("generation_config.json"), "{}", rec.stderr);
+    }
+}
+
+#[test]
+fn nulls_are_omissions_but_zero_and_one_override() {
+    let o = options(MOE, "", &[]);
+    for route in ["chat", "responses", "messages"] {
+        let r = request(
+            &o,
+            route,
+            r#""temperature":null,"top_k":null,"top_p":null,"seed":null,"min_p":null,
+            "presence_penalty":null,"frequency_penalty":null,"repetition_penalty":null"#,
+        )
+        .unwrap();
+        assert_eq!(profile(&r), (1.0, 0.95, 20, 0.0, 0.0, 0.0, 1.0));
+        assert!(r.supplied_sampling.is_empty());
+        let r = request(
+            &o,
+            route,
+            r#""temperature":1.2,"top_k":0,"top_p":1,"min_p":0.05,"seed":0,
+            "presence_penalty":0.5,"frequency_penalty":-0.1,"repeat_penalty":1.2"#,
+        )
+        .unwrap();
+        assert_eq!(profile(&r), (1.2, 1.0, 0, 0.05, 0.5, -0.1, 1.2));
+        assert_eq!(r.seed, 0);
+    }
+    let chat = request(&o, "chat", r#""temperature":0.6,"n":1,"logprobs":false"#).unwrap();
+    assert_eq!(profile(&chat), (0.6, 0.95, 20, 0.0, 0.0, 0.0, 1.0));
+}
+
+#[test]
+fn nested_and_flat_controls_are_equivalent_and_conflicts_fail() {
+    let o = options(FLASH, "", &[]);
+    for route in ["chat", "responses", "messages"] {
+        for fields in [
+            r#""extra_body":{"chat_template_kwargs":{"enable_thinking":true,"thinking_budget":512},"top_k":11}"#,
+            r#""chat_template_kwargs":{"enable_thinking":true},"thinking_budget":512,"top_k":11"#,
+            r#""reasoning_effort":"high","thinking_budget":512,"top_k":11"#,
+        ] {
+            let r = request(&o, route, fields).unwrap();
+            assert!(r.enable_thinking);
+            assert_eq!((r.thinking_budget, r.temperature, r.top_k, r.top_p), (Some(512), 1.0, 11, 0.95));
+        }
+        for bad in [
+            r#""repeat_penalty":1.1,"repetition_penalty":1.2"#,
+            r#""extra_body":{"tools":[]}"#,
+            r#""extra_body":{"top_p":0.8},"top_p":1"#,
+            r#""chat_template_kwargs":{"thinking_budget":0}"#,
+            r#""thinking_budget":32,"chat_template_kwargs":{"thinking_budget":33}"#,
+        ] {
+            assert!(request(&o, route, bad).is_err(), "{route} {bad}");
+        }
+    }
+    let r = request(&o, "chat", r#""reasoning":{"effort":"low"}"#).unwrap();
+    assert!(r.enable_thinking);
+    let r = request(&o, "chat", r#""thinking":{"type":"enabled","clear_thinking":false}"#).unwrap();
+    assert!(r.enable_thinking);
+    assert_eq!(r.preserve_thinking, Some(true));
+}
+
+#[test]
+fn explicit_greedy_and_scoring_do_not_inherit_model_penalties() {
+    for args in [&[][..], &["--temperature", "0"][..]] {
+        let o = options(MOE, "", &[args, &["--default-thinking", "off"]].concat());
+        for route in ["chat", "responses", "messages", "completion"] {
+            let fields = if args.is_empty() { r#""temperature":0"# } else { r#""seed":0"# };
+            let r = request(&o, route, fields).unwrap();
+            assert_eq!((r.temperature, r.presence_penalty, r.repetition_penalty), (0.0, 0.0, 1.0));
+            let sampled = request(&o, route, r#""temperature":0.6"#).unwrap();
+            assert_eq!(profile(&sampled), (0.6, 0.8, 20, 0.0, 1.5, 0.0, 1.0));
+        }
+        let r = request(&o, "completion", r#""logprobs":true,"top_logprobs":3,"temperature":null"#).unwrap();
+        assert_eq!((r.temperature, r.top_logprobs, r.presence_penalty), (0.0, 3, 0.0));
+        assert!(request(&o, "completion", r#""logprobs":true,"temperature":0.2"#).is_err());
+    }
+    let o = options(FLASH, "", &["--temperature", "0", "--presence-penalty", "0.25"]);
+    let r = request(&o, "chat", r#""repetition_penalty":1.1"#).unwrap();
+    assert_eq!((r.temperature, r.presence_penalty, r.repetition_penalty), (0.0, 0.25, 1.1));
+}
