@@ -281,15 +281,14 @@ The server protects itself against a bad client:
   built-in 512 blocks take 105.0 MB or 126.0 MB; every block above 512 takes the same amount from the serve
   headroom (the full 1940 blocks: 397.8 MB or 477.3 MB, so 292.8 MB or 351.3 MB more). The engine prints
   `serve draft head: N blocks from --draft-blocks, X MB (the built-in head: 512 blocks, Y MB)` at startup.
-- `mtp_prefix`: auxiliary warmup limit from `0` through `262144`; `0` warms the full prompt. The default comes from
-  the server flag `--mtp-window N` (default `4096`). Batched serve accepts `0` too. At an equal restore point, the
-  window changes only the drafts, not the output IDs. In batched serve, the server window also sets the MTP
-  cache size of each slot: window `W` above 0 gives `W + 33024` positions (at most the slot context), and `0`
-  gives the slot context. A request that needs more MTP positions restarts its MTP at position 0. This changes only
-  the drafts.
-  A profile that uses the full MTP history (`mtp_prefix 0` on its requests) must start the server with
-  `--mtp-window 0`. With the default window, such a request restarts its MTP above `4096 + 33024` (`37120`) positions and saves
-  no MTP snapshot, so its drafts lose the history.
+- `mtp_prefix`: Set the warm-up limit for a request from `0` through `262144`. The server uses
+  `--mtp-window N` if you omit the field. Qwen4 uses `0` (the full prompt) by default. Flash-Next uses `4096`.
+  For GLM-5.3-Flash, the default startup value is `4096`. On GLM, use `--mtp-window 0` to disable MTP
+  or set `spec` to `0` for one request.
+  For Qwen4 and Flash-Next, batched serve reserves the slot context for a zero window. A positive window
+  reserves the smallest of the slot context, `262144` and `N + 33024` positions. A request override changes
+  the drafts, not the allocation. For example, with `--mtp-window 4096` the MTP restarts after at most
+  `37120` positions. Use `--mtp-window 0` for full-history continuation across long requests.
 - Draft vocabulary data is a server setting, off by default. `--draft-capture DIR` (an absolute path; the
   server makes it 0700) writes `DIR/draft-counts-YYYY-MM-DD.json` (0600) every 10 minutes and at stop: for each UTC
   day and turn class (`chat`, `chat+think`, `tool`, `tool+think`), how often each 128-token block occurs in the

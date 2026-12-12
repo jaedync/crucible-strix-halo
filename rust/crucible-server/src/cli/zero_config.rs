@@ -45,8 +45,6 @@ pub struct PreFlightFlags {
     pub serial: bool,
     pub has_streams: bool,
     pub explicit_streams: Option<i64>,
-    pub explicit_prefill: Option<i64>,
-    pub explicit_mtp_window: Option<i64>,
     pub has_ctx: bool,
     pub explicit_ctx: Option<i64>,
     pub has_short_streams: bool,
@@ -58,7 +56,6 @@ pub struct PreFlightFlags {
     pub has_host_reserve: bool,
     pub explicit_host_reserve_mib: Option<i64>,
     pub has_dflash: bool,
-    pub kv_cache_dtype: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,12 +114,6 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                 }
                 "-h" | "--help" | "--version" => flags.help_or_version = true,
                 "--serial" => flags.serial = true,
-                "--prefill" => {
-                    flags.explicit_prefill = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
-                }
-                "--mtp-window" => {
-                    flags.explicit_mtp_window = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
-                }
                 "--streams" => {
                     flags.has_streams = true;
                     flags.explicit_streams = inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
@@ -151,10 +142,6 @@ pub fn scan_serve_argv(argv: &[String]) -> (Vec<String>, Option<usize>, PreFligh
                         inline.or_else(|| argv.get(i + 1).map(String::as_str)).and_then(|s| s.parse().ok());
                 }
                 "--dflash" => flags.has_dflash = true,
-                "--kv-cache-dtype" => {
-                    flags.kv_cache_dtype =
-                        inline.or_else(|| argv.get(i + 1).map(String::as_str)).map(str::to_string);
-                }
                 _ => {}
             }
             out.push(arg.clone());
@@ -266,17 +253,30 @@ pub fn prepare_serve_with(
         }
     }
 
+    // Carry the same resolved window through layout selection, engine startup and HTTP defaults.
+    let qwen4 = formats::is_qwen4(&ckpt);
+    // Use the serve parser for abbreviations, repeated flags and integers such as 4_096.
+    let Ok(parsed) = options::parser("crucible", "", 80).parse_args(&out[1..]) else {
+        // Native serve prints its own usage and exits before loading anything.
+        return Ok(PreparedServe { argv: out, set_ple_host, notes });
+    };
+    let parsed = options::Args(parsed);
+    let explicit_window = parsed.int("mtp_window");
+    let window = explicit_window.unwrap_or_else(|| crate::request::default_mtp_window(qwen4));
+    if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
+        return Err(format!("--mtp-window must be in [0,{}]", crate::api::MAX_MTP_WINDOW));
+    }
+    if explicit_window.is_none() && (qwen4 || is_glm5next || formats::is_flashnext(&ckpt)) {
+        out.splice(1..1, ["--mtp-window".into(), window.to_string()]);
+    }
+
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
     if !flags.no_auto_fit && !flags.serial {
-        let compact_state = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
-        let exact = std::env::var("CRUCIBLE_EXACT").ok();
-        let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
-        let kv_word = flags.kv_cache_dtype.as_deref().or(env_kv.as_deref());
-        let kv_q8 = uma_fit::kv_q8_enabled(exact.as_deref(), kv_word);
-        let fp = uma_fit::measure_checkpoint_with_kv(&ckpt, compact_state, kv_q8);
+        let dtype = parsed.str("kv_cache_dtype");
+        let fp = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref());
         let run = memory_fit::GlmRun {
-            prefill: flags.explicit_prefill.unwrap_or(0),
-            mtp: flags.explicit_mtp_window != Some(0),
+            prefill: parsed.int("prefill").unwrap_or(0),
+            mtp: window != 0,
             ..Default::default()
         };
         if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run) {
@@ -773,6 +773,37 @@ mod tests {
         let a4: Vec<String> = ["crucible", "--version"].iter().map(|s| s.to_string()).collect();
         let (_, _, fl4) = scan_serve_argv(&a4);
         assert!(fl4.help_or_version);
+    }
+
+    #[test]
+    fn mtp_window_changes_auto_fit_before_engine_start() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB scratch and 30 GiB weights:
+        // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(122 * 1024 * 1024),
+            mem_available_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (args, streams) in [
+            (vec![], "8"),
+            (vec!["--mtp-window=4096"], "12"),
+            (vec!["--kv-cache-dtype=q8", "--mtp-window=0"], "12"),
+            (vec!["--kv-cache-dtype=q8", "--kv-cache-dtype=fp16"], "8"),
+            (vec!["--mtp-win", "4_096"], "12"),
+            (vec!["--mtp-window", "4096", "--mtp-window=0"], "8"),
+        ] {
+            let mut argv = vec!["crucible".to_owned(), "--no-auto-mtp".to_owned()];
+            argv.extend(args.into_iter().map(str::to_owned));
+            argv.push(dir.to_string_lossy().into_owned());
+            let prepared = prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+            assert!(prepared.argv.windows(2).any(|p| p == ["--streams", streams]), "{:?}", prepared.argv);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

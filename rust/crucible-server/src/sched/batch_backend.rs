@@ -226,7 +226,8 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&o.mtp_window) {
         return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
     }
-    if o.mtp_window != MTP_WINDOW {
+    // An explicit 4096 is a bounded override on Qwen4, not the engine default.
+    if !crate::cli::formats::is_hy4(Path::new(&o.checkpoint)) {
         add(&["--mtp-window", &o.mtp_window.to_string()]);
     }
     if let Some(dir) = &o.state_dir {

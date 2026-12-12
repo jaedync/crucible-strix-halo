@@ -192,6 +192,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         class: MemoryClass::Mid96G,
     };
     let fp = CheckpointFootprint {
+        mtp_window: 4096,
         weights_bytes: 14 * GIB, // turboderp sc_4.10bpw (~13.3 GiB) + mtp
         ple_bytes: 0,
         is_qwen4: false,

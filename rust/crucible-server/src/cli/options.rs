@@ -857,10 +857,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: Some(to_int),
             choices: None,
-            default: Arg::Int(crate::request::MTP_WINDOW),
+            default: Arg::None,
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 4096; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
+            help: Some("MTP warm-up rows (mtp_prefix). Qwen4 defaults to 0 (full prompt). Flash-Next and GLM default to 4096. On GLM, 0 disables MTP.".into()),
             required: false,
         },
         Action {
@@ -1047,10 +1047,10 @@ mod tests {
     }
 
     #[test]
-    fn mtp_window_default_matches_request_mtp_window() {
+    fn mtp_window_default_waits_for_the_checkpoint_family() {
         let p = parser("crucible-server", "0.44.0", 80);
         let parsed = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("parse"));
-        assert_eq!(parsed.int("mtp_window"), Some(crate::request::MTP_WINDOW));
+        assert_eq!(parsed.int("mtp_window"), None);
     }
 
     #[test]

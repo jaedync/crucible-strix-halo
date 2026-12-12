@@ -2491,7 +2491,7 @@ class BatchedServeLoop {
   ready.fit = fit_json;
   out_.Line(crucible::BatchReadyLine(ready));
   out_.Flush();
-  commands_ = std::make_unique<crucible::BatchCommandLoop<Engine>>(engine, session, context, out_);
+  commands_ = std::make_unique<crucible::BatchCommandLoop<Engine>>(engine, session, context, out_, mtp_window);
   return 0;
   }
 

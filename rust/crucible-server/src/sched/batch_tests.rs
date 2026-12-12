@@ -1184,8 +1184,16 @@ fn test_batched_backend_keeps_the_depth() {
 }
 
 #[test]
+fn hy4_starts_without_the_mtp_window_option() {
+    let dir = Scratch::new();
+    std::fs::write(dir.file("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+    let options = BatchOptions { checkpoint: dir.0.to_string_lossy().into_owned(), ..BatchOptions::default() };
+    assert!(!plan(&options).unwrap().engine_options.iter().any(|key| key == "--mtp-window"));
+}
+
+#[test]
 fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
-    for (window, sent) in [(4096, None), (0, Some("0")), (256, Some("256"))] {
+    for (window, sent) in [(4096, Some("4096")), (0, Some("0")), (256, Some("256"))] {
         let p = plan(&BatchOptions { streams: 2, mtp_window: window, ..BatchOptions::default() }).expect("plan");
         let at = p.engine_options.iter().position(|o| o == "--mtp-window");
         assert_eq!(at.map(|i| p.engine_options[i + 1].as_str()), sent, "{window}");

@@ -164,8 +164,9 @@ int BatchedServeGuard(BatchServeOutput& out, Body&& body, std::exception_ptr* ca
 template <class Engine>
 class BatchCommandLoop {
  public:
-  BatchCommandLoop(Engine& engine, BatchSession<Engine>& session, int context, BatchServeOutput& out)
-      : engine_(engine), session_(session), context_(context), out_(out),
+  BatchCommandLoop(Engine& engine, BatchSession<Engine>& session, int context, BatchServeOutput& out,
+                   int mtp_window = kDefaultMtpPrefix)
+      : engine_(engine), session_(session), context_(context), out_(out), mtp_window_(mtp_window),
         profile_every_(SwitchText("CRUCIBLE_SERVE_PROFILE") ? std::atoi(SwitchText("CRUCIBLE_SERVE_PROFILE")) : 0) {}
 
   // One command line; oversized: the line passed the serve line limit (ServeLineReader). Writes the command's event
@@ -177,7 +178,7 @@ class BatchCommandLoop {
     const double command_start = GenerationNow();
     try {
       if (oversized) throw std::runtime_error("request exceeds the serve JSON-line limit");
-      const auto command = ParseBatchCommand(line, context_);
+      const auto command = ParseBatchCommand(line, context_, mtp_window_);
       op = command.op;
       std::vector<BatchEvent> events;
       // W1: a bad tenant field refuses only this open (recoverable, the fixed message). A stage reads nothing.
@@ -263,6 +264,7 @@ class BatchCommandLoop {
   BatchSession<Engine>& session_;
   const int context_;
   BatchServeOutput& out_;
+  const int mtp_window_;
   const int profile_every_;
   int profiled_ = 0;
 };

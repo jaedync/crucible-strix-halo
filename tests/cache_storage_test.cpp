@@ -106,7 +106,7 @@ int main() {
     assert(QsaSequenceCacheBytes(ctx, true, true) - QsaSequenceCacheBytes(ctx, true, false) == one_bounded);
     if (ctx >= 16)
       assert(QsaSequenceCacheBytes(ctx, false, true) - QsaSequenceCacheBytes(ctx, true, true)
-             == 13ull * (ctx - 16) * 512);
+             == size_t(kLayers / kQsaPeriod + 1) * (ctx - 16) * 512);
     // Serve admission charges the lazy MTP cache, so a later promotion cannot fail on memory.
     for (bool compact : {false, true})
       assert(ServeQsaCacheBytes(ctx, compact) == QsaSequenceCacheBytes(ctx, compact, true));
@@ -115,7 +115,9 @@ int main() {
     assert(MissingMtpCacheBytes(ctx, true, false) == QsaSequenceCacheBytes(ctx, true, true) - QsaSequenceCacheBytes(ctx, true, false));
     assert(MissingMtpCacheBytes(ctx, true, true) == 0 && MissingMtpCacheBytes(ctx, false, false) == 0);
   }
-  // the MTP cache holds its own row count; the 12 trunk caches keep the context.
+  assert(ServeQsaCacheBytes(262144, true, 262144, 0, true) - ServeQsaCacheBytes(262144, true, 37120, 0, true)
+         == 225024ull * 2112);
+  // the MTP cache holds its own row count; the trunk caches keep the context.
   for (int ctx : {32768, 106496, 131072, 196608, 262144})
     for (bool compact : {false, true}) {
       const int rows = std::min(ctx, 33280);
@@ -172,7 +174,7 @@ int main() {
          QsaSequenceCacheBytes(262144, true, true, 262144, 0, false));
   assert(ServeQsaCacheBytes(262144, true, 262144, 0, false) -
              ServeQsaCacheBytes(262144, true, 262144, 0, true) ==
-         13ull * (QsaPoolBytes(262144, false) - QsaPoolBytes(262144, true)));
+         size_t(kLayers / kQsaPeriod + 1) * (QsaPoolBytes(262144, false) - QsaPoolBytes(262144, true)));
   uint8_t dummy[32768] = {};
   assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, true)) == dummy + 2 * 8192);
   assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, false)) == dummy + 2 * 16384);

@@ -266,6 +266,7 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     );
 
     let fp = CheckpointFootprint {
+        mtp_window: 4096,
         weights_bytes: weights_101_3g,
         ple_bytes: 0,
         is_qwen4: false,
@@ -291,9 +292,17 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let ckpt_s = ckpt.to_string_lossy().into_owned();
     let hf = HfOptions { offline: true, ..HfOptions::default() };
     let mtp = MtpFetchOptions { offline: true, ..MtpFetchOptions::default() };
-    let argv_ok: Vec<String> =
-        ["crucible-server", &ckpt_s, "--streams", "2", "--ctx", "524288"].iter().map(|s| s.to_string()).collect();
-    assert!(zero_config::prepare_serve_with(&argv_ok, None, &host_128, &hf, &mtp).is_ok());
+    let argv_ok: Vec<String> = ["crucible-server", &ckpt_s, "--streams", "2", "--ctx", "524288"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let prepared = zero_config::prepare_serve_with(&argv_ok, None, &host_128, &hf, &mtp).unwrap();
+    assert!(prepared.argv.windows(2).any(|p| p == ["--mtp-window", "4096"]));
+    let mut disabled = argv_ok.clone();
+    disabled.push("--mtp-window=0".into());
+    let prepared = zero_config::prepare_serve_with(&disabled, None, &host_128, &hf, &mtp).unwrap();
+    assert_eq!(prepared.argv.iter().filter(|a| a.starts_with("--mtp-window")).count(), 1);
+    assert!(prepared.argv.contains(&"--mtp-window=0".to_string()));
 
     let prepare = |flags: &[&str]| {
         let args =

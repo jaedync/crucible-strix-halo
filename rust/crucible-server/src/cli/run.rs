@@ -277,6 +277,10 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
     let ckpt = m.fs(&checkpoint);
+    // Direct crucible-server starts bypass zero_config. Keep an explicit 4096 distinct from omission.
+    if args.int("mtp_window").is_none() {
+        args.set("mtp_window", Arg::Int(crate::request::default_mtp_window(formats::is_qwen4(&ckpt))));
+    }
     let k4mc = formats::is_k4mc(&ckpt);
     let engram = args.str("hy4_engram");
     let view = args.str("hy4_view");
@@ -595,7 +599,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         Ok(d) => d,
         Err(e) => return Err(m.error(&format!("{e} (server default)"))),
     };
-    let mtp_window = args.int("mtp_window").unwrap_or(MTP_WINDOW);
+    let mtp_window = args.int("mtp_window").expect("hy4_start resolves the server window");
     if !(0..=MAX_MTP_WINDOW).contains(&mtp_window) {
         return Err(m.error(&format!("--mtp-window must be in [0,{MAX_MTP_WINDOW}]")));
     }
@@ -825,6 +829,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
+    }
+    if serial && !family.glm5next && !family.inkling2 {
+        engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
     let flags = match args.get("allowed_host") {
@@ -1513,6 +1520,51 @@ mod tests {
     }
 
     #[test]
+    fn mtp_policy_reaches_the_http_payload_and_keeps_request_overrides() {
+        use crate::api::{validate_request, ValidateOptions};
+        use crate::sched::backend::{build_job, EngineConfig, Shared, SubmitOptions};
+        use crate::sched::{clock::SystemClock, lines::CaptureSink};
+        use crucible_chat::Value;
+
+        let dir = Scratch::new("mtp-window");
+        let shared = Shared::new(
+            EngineConfig { context: 262144, ..Default::default() },
+            Arc::new(SystemClock),
+            Arc::new(CaptureSink::default()),
+        );
+        for (model, flag, expected) in [
+            ("qwen4_moe", None, 0),
+            ("qwen4_moe", Some(4096), 4096),
+            ("qwen4_moe", Some(0), 0),
+            ("qwen4_exp", None, 4096),
+            ("qwen4_exp", Some(0), 0),
+        ] {
+            let config = format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#);
+            std::fs::write(dir.0.join("config.json"), config).unwrap();
+            let mut argv = vec!["crucible-server".into(), dir.0.to_string_lossy().into_owned()];
+            if let Some(n) = flag {
+                argv.extend(["--mtp-window".into(), n.to_string()]);
+            }
+            let mut startup = super::super::native::NativeStartup::new(argv.clone());
+            let parser = super::super::options::parser("crucible-server", "test", 80);
+            let mut args = Args(parser.parse_args(&argv[1..]).unwrap());
+            hy4_start(&mut Main { s: &mut startup, parser }, &mut args).unwrap();
+            let mut options = ValidateOptions::new("crucible");
+            options.default_mtp_prefix = args.int("mtp_window").unwrap();
+            for prefix in [None, Some(0), Some(512), Some(4096)] {
+                let mut body = crate::dict! {"prompt" => "x", "max_tokens" => 8};
+                if let Some(n) = prefix {
+                    body.insert("mtp_prefix".into(), Value::Int(n));
+                }
+                let request = validate_request(&Value::Dict(body), "completion", &options).unwrap();
+                let job = build_job(&shared, &[1], &request, &SubmitOptions::new()).unwrap();
+                assert!(matches!(job.payload["mtp_prefix"], Value::Int(n) if n == prefix.unwrap_or(expected)),
+                    "{model} {flag:?}: {:?}", job.payload["mtp_prefix"]);
+            }
+        }
+    }
+
+    #[test]
     fn hy4_start_selects_qwen4_27b_and_native_positions() {
         let s = Scratch::new("qwen4-dense-start");
         std::fs::write(
@@ -1540,6 +1592,7 @@ mod tests {
         let family = hy4_start(&mut m, &mut args).expect("hy4_start");
         assert!(family.qwen4);
         assert_eq!(family.native_positions, 524288);
+        assert_eq!(args.int("mtp_window"), Some(0));
         assert_eq!(args.str("model_name").as_deref(), Some(formats::QWEN4_DENSE_MODEL_NAME));
         assert!(args.str("engine").unwrap().ends_with(formats::QWEN4_ENGINE_NAME));
     }
