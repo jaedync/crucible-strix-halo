@@ -15,6 +15,58 @@
 
 namespace crucible {
 
+#ifdef QWEN4_MODEL_TARGET
+// Keep adjacent chunks of one expert together. Each row normally selects distinct experts,
+// so a mask preserves both multiplicity and row order. Duplicate slots require the general map.
+__device__ __forceinline__ bool MoeExpertOrder(const int* sel, int slots, int* base, int* list, int* count,
+                                              int* map, int* mapj, int* rows, int* n) {
+  static_assert(kExperts <= kPackedRows * kTopK && kExperts % 32 == 0 && kPackedRows <= 32);
+  __shared__ unsigned hits[kExperts];
+  __shared__ int wave_jobs[kExperts / 32];
+  const int t = threadIdx.x;
+  if (t < kExperts) hits[t] = 0;
+  __syncthreads();
+  bool duplicate = false;
+  if (t < slots) {
+    const unsigned bit = 1u << (t / kTopK);
+    duplicate = (atomicOr(hits + sel[t], bit) & bit) != 0;
+  }
+  if (__syncthreads_or(duplicate)) return false;
+  // Each ballot adds one job per preceding expert that needs another chunk.
+  int start = 0, jobs = 0;
+  if (t < kExperts) {
+    const int lane = t & 31, selected = __popc(hits[t]);
+    jobs = (selected + kMaxRows - 1) / kMaxRows;
+#pragma unroll
+    for (int i = 0; i < kPackedRows; i += kMaxRows)
+      start += __popc(unsigned(__ballot(selected > i)) & ((1u << lane) - 1));
+    if (lane == 31) wave_jobs[t >> 5] = start + jobs;
+  }
+  __syncthreads();
+  if (t < kExperts) {
+#pragma unroll
+    for (int w = 0; w < kExperts / 32; ++w)
+      if (w < (t >> 5)) start += wave_jobs[w];
+    base[t] = start;
+    if (t == kExperts - 1) *n = start + jobs;
+  }
+  __syncthreads();
+  if (t < slots) {
+    const int e = sel[t], row = t / kTopK;
+    const int rank = __popc(hits[e] & ((1u << row) - 1u));
+    const int u = base[e] + rank / kMaxRows, j = rank % kMaxRows;
+    map[t] = u;
+    mapj[t] = j;
+    rows[u * kMaxRows + j] = row;
+    if (!j) {
+      list[u] = e;
+      count[u] = min(kMaxRows, int(__popc(hits[e])) - rank);
+    }
+  }
+  return true;
+}
+#endif
+
 // rows[u * kMaxRows + j]: activation row of compact row j of unique job u.
 // mapj[r * kTopK + k]: compact row of row r inside its k-th expert's job.
 // The body needs 512 threads.
@@ -35,21 +87,23 @@ __device__ __forceinline__ void MoeRowsUniqueBody(const int* __restrict__ sel, i
     if (ss[t] < 0 || ss[t] >= kExperts) __builtin_trap();
   }
   __syncthreads();
-  // BuildMoeChunkMap with one thread per slot (moe_chunk_map.h; the CPU test
-  // proves the same map): jobs of at most kMaxRows rows, numbered in the
-  // order of their first slot. Up to kMaxRows rows this is one job per
-  // distinct expert.
-  if (t < slots) occ[t] = MoeSlotOcc(ss, t);
-  __syncthreads();
-  if (t < slots) {
-    const int u = MoeSlotJob(ss, occ, t), j = occ[t] % kMaxRows;
-    map[t] = u;
-    mapj[t] = j;
-    rows[u * kMaxRows + j] = t / kTopK;
-    if (j == 0) {
-      list[u] = ss[t];
-      count[u] = MoeSlotCount(ss, occ, R, t);
-      atomicAdd(&n, 1);
+#ifdef QWEN4_MODEL_TARGET
+  if (R <= kMaxRows || !MoeExpertOrder(ss, slots, occ, list, count, map, mapj, rows, &n))
+#endif
+  {
+    // BuildMoeChunkMap in first-slot order for short passes and duplicate selections.
+    if (t < slots) occ[t] = MoeSlotOcc(ss, t);
+    __syncthreads();
+    if (t < slots) {
+      const int u = MoeSlotJob(ss, occ, t), j = occ[t] % kMaxRows;
+      map[t] = u;
+      mapj[t] = j;
+      rows[u * kMaxRows + j] = t / kTopK;
+      if (j == 0) {
+        list[u] = ss[t];
+        count[u] = MoeSlotCount(ss, occ, R, t);
+        atomicAdd(&n, 1);
+      }
     }
   }
   __syncthreads();
