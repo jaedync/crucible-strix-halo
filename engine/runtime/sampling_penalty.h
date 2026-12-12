@@ -187,6 +187,27 @@ inline std::optional<int> SparseRace(std::span<const float> logits, const Option
   return winner;
 }
 
+// The same prefix must cross both mass bounds. Within that prefix all weights
+// exceed the largest omitted weight. Thus sorting the full vocabulary cannot
+// change the selected set, including the lower-ID tie break at the boundary.
+inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double lo, double hi,
+                                           const Options& o, uint64_t pos, double omitted_bound) {
+  Nucleus(high, hi, o.top_p);
+  double before = 0;
+  for (size_t i = 0; i + 1 < high.size(); ++i) before += high[i].value;
+  if (before + high.back().value < o.top_p * hi || (high.size() > 1 && before >= o.top_p * lo) ||
+      high.back().value <= omitted_bound) return std::nullopt;
+  std::sort(high.begin(), high.end(), [](Candidate a, Candidate b) { return a.token < b.token; });
+  std::vector<int> ids;
+  std::vector<double> weights;
+  for (const auto& item : high) {
+    if (item.value < o.min_p) continue;
+    ids.push_back(item.token);
+    weights.push_back(item.value);
+  }
+  return Distribution(std::move(ids), std::move(weights)).KeyedSample(o.seed, pos);
+}
+
 // Preserve the full softmax sum in input order. Below the cutoff a token cannot
 // enter the prefix if the retained weights already cross top_p. Otherwise replay.
 inline std::optional<int> SparseNucleus(std::span<const float> logits, const Options& o, uint64_t pos,
@@ -199,19 +220,7 @@ inline std::optional<int> SparseNucleus(std::span<const float> logits, const Opt
     sum += w;
     if (w >= kCutoff) high.push_back({mapping.empty() ? int(i) : mapping[i], w});
   }
-  Nucleus(high, sum, o.top_p);
-  double prefix = 0;
-  for (const auto& item : high) prefix += item.value;
-  if (prefix < o.top_p * sum) return std::nullopt;
-  std::sort(high.begin(), high.end(), [](Candidate a, Candidate b) { return a.token < b.token; });
-  std::vector<int> ids;
-  std::vector<double> weights;
-  for (const auto& item : high) {
-    if (item.value < o.min_p) continue;
-    ids.push_back(item.token);
-    weights.push_back(item.value);
-  }
-  return Distribution(std::move(ids), std::move(weights)).KeyedSample(o.seed, pos);
+  return CertifiedNucleus(std::move(high), sum, sum, o, pos, kCutoff);
 }
 
 inline std::optional<int> TrySparseDraw(std::span<const float> logits, const Options& o, uint64_t pos,

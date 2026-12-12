@@ -67,7 +67,22 @@ static void Boundaries() {
   assert(!TrySparseDraw(row, o, 0, ids));
 }
 
+static void IntervalCertificates() {
+  Options o;
+  o.temperature = 1;
+  o.top_p = .5;
+  const std::vector<Candidate> high{{7, .5}, {2, 1}, {5, .25}};
+  // Full mass straddles 2, so the crossing token depends on the missing weights.
+  assert(!CertifiedNucleus(high, 1.9, 2.1, o, 0, 0));
+  assert(CertifiedNucleus(high, 1.9, 2., o, 0, 0) == 2);
+  assert(!CertifiedNucleus(high, 2.1, 2.2, o, 0, .5));
+  assert(!CertifiedNucleus(high, 4., 5., o, 0, .01));
+  for (uint64_t pos = 0; pos < 100; ++pos)
+    assert(CertifiedNucleus(high, 2.1, 2.2, o, pos, .1) == Distribution({2, 7}, {1., .5}).KeyedSample(0, pos));
+}
+
 int main() {
+  IntervalCertificates();
   FuzzRows();
   Boundaries();
   std::puts("sampling_sparse_test: ok");

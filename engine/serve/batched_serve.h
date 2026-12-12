@@ -18,6 +18,9 @@
 #include "../runtime/draft_policy.h"
 #include "../runtime/draft_stop.h"
 #include "../runtime/draft_value.h"
+#ifndef QWEN4_MODEL_TARGET
+#include "../runtime/sampling_shortlist.h"
+#endif
 #include "../runtime/prefill_rows.h"
 #include "../switches.h"
 #include "../runtime/constraint_vocab.h"
@@ -2010,6 +2013,27 @@ class BatchSpecDecoder : public BatchMtpSlots {
     crucible::CutDrafts(*s.grammar, drafts);
     if (s.buckets.size() > drafts.size()) s.buckets.resize(drafts.size());
   }
+#ifndef QWEN4_MODEL_TARGET
+  // Only independent rows have one immutable sampling law for the entire span.
+  // A rejected draft ends the span, so never copy a fallback row after it.
+  std::vector<int> ShortlistVerify(const Proposal& p, int first, std::span<const int> greedy,
+                                   const sampling::Options& o) {
+    if (first < 0 || p.input.empty() || size_t(first) + p.input.size() > kPackedRows)
+      throw std::runtime_error("invalid sampling logit rows");
+    if (!shortlists_) shortlists_.reset(Scratch<sampling::Shortlist>(kPackedRows));
+    const auto rows = sampling::CollectShortlists(engine_.logits() + size_t(first) * kVocab, kVocab,
+                                                 greedy.first(p.input.size()), o, p.next, shortlists_.get());
+    return sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t r) {
+      if (auto token = sampling::ShortlistDraw(rows[r], o, p.next + r)) return *token;
+      return sampling::KeyedDraw(engine_.CopyLogits(1, first + int(r)), o, p.next + r, {});
+    });
+  }
+  struct FreeShortlists {
+    void operator()(sampling::Shortlist* p) const noexcept { HIP_OK_CLEANUP(hipFree(p)); }
+  };
+  std::unique_ptr<sampling::Shortlist, FreeShortlists> shortlists_;
+#endif
+
   // Verifies the proposal against its rows [first, first + rows) of the last pass. Greedy accepts the matching
   // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
   // always the target's. A proposal without drafts appends its row as a pending pair (call Flush after the pass).
@@ -2019,15 +2043,21 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
     std::vector<float> logits;
     const bool sampled = s.ActiveSampling().HostDraw();
-    if (sampled) logits = engine_.CopyLogits(depth + 1, first);
     const size_t vocab = size_t(engine_.Vocabulary());
     const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
+#ifndef QWEN4_MODEL_TARGET
+    const auto& o = s.ActiveSampling();
+    if (!s.grammar && !s.output_sampling && !o.Penalized() && o.temperature > 0 && !o.top_k &&
+        !mtp_overlapped && vocab == kVocab && !NumericsExact())
+      verified = ShortlistVerify(p, first, greedy, o);
+#endif
+    if (sampled && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
       verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
                                       copy_row, &s.penalties, &s.output_sampling, s.think_end_id, s.in_thinking);
-    } else {
+    } else if (verified.empty()) {
       // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
       verified = crucible::sampling::MatchAcceptPhased(
           std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.output_sampling,

@@ -60,6 +60,9 @@ class Rng {
 
 // Keyed sampling law (G6b). A draw depends only on (seed, absolute position, token),
 // so a sampled request's output does not depend on speculation depth, spec=0, or batch packing.
+#ifdef __HIPCC__
+__host__ __device__
+#endif
 inline uint64_t Mix64(uint64_t x) {
   x += 0x9e3779b97f4a7c15ull;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
