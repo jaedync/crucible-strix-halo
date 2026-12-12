@@ -96,8 +96,14 @@ fn keys_within(d: &Dict, allowed: &[&str]) -> bool {
 
 /// responses_api.check_fields
 fn check_fields(body: &Dict) -> Result<(), ApiError> {
-    let mut unknown: Vec<&String> =
-        body.keys().filter(|key| !HINTS.contains(&key.as_str()) && !FIELDS.contains(&key.as_str())).collect();
+    let mut unknown: Vec<&String> = body
+        .keys()
+        .filter(|key| {
+            !HINTS.contains(&key.as_str())
+                && !FIELDS.contains(&key.as_str())
+                && !crate::api::sampling::adapter_field(key)
+        })
+        .collect();
     unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     if let Some(first) = unknown.first() {
         return Err(fail(format!("{first} is not supported by /v1/responses."), first));
@@ -515,18 +521,8 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     };
     check_fields(body)?;
     let mut result = dict! {"messages" => chat_messages(body)?};
-    for name in [
-        "model",
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
-        "seed",
-        "parallel_tool_calls",
-        "crucible_ablate",
-        "crucible_loop",
-        "crucible_loop_passes",
-    ] {
+    crate::api::sampling::copy_controls(body, &mut result)?;
+    for name in ["model", "parallel_tool_calls", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
         if let Some(v) = body.get(name).filter(|v| !v.is_null()) {
             result.insert(name.into(), v.clone());
         }
@@ -550,7 +546,7 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         Some(Value::Dict(reasoning)) if keys_within(reasoning, &["effort", "summary", "generate_summary"]) => {
             if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
                 // validate_request maps it (server/api.py EFFORTS).
-                result.insert("reasoning_effort".into(), effort.clone());
+                crate::api::sampling::insert(&mut result, "reasoning_effort", effort)?;
             }
         }
         Some(_) => return Err(fail("reasoning supports effort and summary only.", "reasoning")),

@@ -524,6 +524,9 @@ impl Startup for NativeStartup {
     fn backend_fit(&mut self, backend: &NativeObj) -> R<Option<MemoryFit>> {
         Ok(backend_of(backend)?.memory_fit())
     }
+    fn backend_vocab(&mut self, backend: &NativeObj) -> R<i64> {
+        Ok(backend_of(backend)?.model_info_vocab())
+    }
     fn backend_output_sampling_ready(&mut self, backend: &NativeObj) -> R<bool> {
         Ok(backend_of(backend)?.output_sampling_ready())
     }

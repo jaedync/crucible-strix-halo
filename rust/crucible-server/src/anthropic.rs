@@ -46,7 +46,7 @@ type R<T> = Result<T, ApiError>;
 
 /// key in FIELDS
 pub fn is_field(key: &str) -> bool {
-    IGNORED.contains(&key) || CONVERTED.contains(&key)
+    IGNORED.contains(&key) || CONVERTED.contains(&key) || crate::api::sampling::adapter_field(key)
 }
 
 /// fail(message, param="messages")
@@ -411,7 +411,9 @@ pub fn chat_body(body: &Value) -> R<Value> {
     let Value::Dict(body) = body else {
         return Err(ApiError::new("The request must be a JSON object."));
     };
-    chat_dict(body).map(Value::Dict)
+    let mut result = chat_dict(body)?;
+    crate::api::sampling::copy_prompt_controls(body, &mut result)?;
+    Ok(Value::Dict(result))
 }
 
 /// chat_body(body) after its JSON object check: the chat body as a dict, for server/messages_api.py chat_body.

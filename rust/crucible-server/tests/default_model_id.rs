@@ -205,6 +205,12 @@ impl Startup for RecordingStartup {
     fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &u64) -> R<u64> {
         Ok(self.alloc())
     }
+    fn backend_vocab(&mut self, _backend: &u64) -> R<i64> {
+        Ok(180_000)
+    }
+    fn backend_output_sampling_ready(&mut self, _backend: &u64) -> R<bool> {
+        Ok(true)
+    }
     fn backend_fit(&mut self, _backend: &u64) -> R<Option<MemoryFit>> {
         Ok(None)
     }

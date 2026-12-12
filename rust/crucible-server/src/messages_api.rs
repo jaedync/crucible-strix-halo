@@ -49,7 +49,10 @@ type R<T> = Result<T, ApiError>;
 
 /// key in FIELDS
 pub fn is_field(key: &str) -> bool {
-    GENERATION.contains(&key) || HINTS.contains(&key) || CONVERTED.contains(&key)
+    GENERATION.contains(&key)
+        || HINTS.contains(&key)
+        || CONVERTED.contains(&key)
+        || crate::api::sampling::adapter_field(key)
 }
 
 /// STOP_REASONS.get(reason, "end_turn")
@@ -111,7 +114,8 @@ pub fn chat_body(body: &Value) -> R<Value> {
         api.iter().filter(|(k, _)| anthropic::is_field(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut result = anthropic::chat_dict(&converted)?;
     result.insert("max_tokens".into(), max_tokens.clone());
-    for name in ["temperature", "top_p", "top_k", "seed", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
+    crate::api::sampling::copy_controls(api, &mut result)?;
+    for name in ["crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
         if let Some(value) = api.get(name).filter(|v| !v.is_null()) {
             result.insert(name.into(), value.clone());
         }
@@ -139,7 +143,7 @@ pub fn chat_body(body: &Value) -> R<Value> {
         if matches!(thinking.get("type"), Some(Value::Str(t)) if t == "enabled") {
             if let Some(budget) = thinking.get("budget_tokens") {
                 // the chat path closes the think block there
-                result.insert("max_thinking_tokens".into(), budget.clone());
+                crate::api::sampling::insert(&mut result, "max_thinking_tokens", budget)?;
             }
         }
     }

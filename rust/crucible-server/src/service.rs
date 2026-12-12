@@ -436,7 +436,7 @@ impl Service {
                         "top_k" => off.top_k = nt.top_k.min(vocab),
                         "top_p" => off.top_p = nt.top_p,
                         "min_p" => off.min_p = nt.min_p,
-                        "presence_penalty" => off.presence_penalty = nt.presence_penalty,
+                        "presence_penalty" => off.presence_penalty = nt.penalties(off.temperature)[0],
                         _ => {}
                     }
                 }

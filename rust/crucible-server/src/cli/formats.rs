@@ -15,10 +15,12 @@ pub const HY4_MODEL_NAME: &str = "hy4-flash";
 pub const K4MC_FORMAT: &str = "hy4-exl3-mc";
 pub const K4MC_VIEWS: [&str; 2] = ["k8-compact", "k6-compact"];
 /// GENERATION_SAMPLING
-pub const GENERATION_SAMPLING: [&str; 4] = ["temperature", "top_k", "top_p", "min_p"];
+pub const GENERATION_SAMPLING: [&str; 7] = crate::api::OUTPUT_SAMPLING_FIELDS;
 /// GENERATION_OTHER
-pub const GENERATION_OTHER: [&str; 6] =
-    ["bos_token_id", "eos_token_id", "pad_token_id", "do_sample", "transformers_version", "_from_model_config"];
+pub const GENERATION_OTHER: [&str; 10] = [
+    "bos_token_id", "eos_token_id", "pad_token_id", "do_sample", "transformers_version", "_from_model_config",
+    "max_length", "max_new_tokens", "use_cache", "decoder_start_token_id",
+];
 
 // ---- inkling2_format ----
 pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
@@ -1318,7 +1320,7 @@ pub fn generation_defaults(checkpoint: &Path) -> Result<Vec<(String, Num)>, PyEr
     }
     let mut defaults = vec![];
     for name in GENERATION_SAMPLING {
-        let Some(value) = config.get(name) else { continue };
+        let Some(value) = config.get(name).filter(|v| !v.is_null()) else { continue };
         let mut value = match value {
             Value::Int(i) => Num::Int(*i),
             Value::Float(f) => Num::Float(*f),
@@ -1447,7 +1449,7 @@ mod tests {
     #[test]
     fn a_bad_file_stops_the_start() {
         let d = folder("bad");
-        for bad in ["{", "[]", r#"{"temperature": "hot"}"#, r#"{"top_p": true}"#, r#"{"repetition_penalty": 1.1}"#] {
+        for bad in ["{", "[]", r#"{"temperature": "hot"}"#, r#"{"top_p": true}"#, r#"{"repetition_penalty": false}"#] {
             checkpoint(&d, Some(bad), HY4_MODEL_TYPE);
             assert!(generation_defaults(&d).unwrap_err().is_value_error(), "{bad}");
         }

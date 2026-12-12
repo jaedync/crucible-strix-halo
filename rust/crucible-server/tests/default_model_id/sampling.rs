@@ -80,6 +80,17 @@ fn startup_and_discovery_show_the_active_profile() {
 }
 
 #[test]
+fn startup_reports_one_unambiguous_active_profile() {
+    let (flow, rec) = start(FLASH, "", &["--temperature", "0", "--top-k", "200000"]);
+    assert_eq!(flow, Flow::Return(0));
+    let line = rec.stderr.lines().find(|s| s.starts_with("Sampling (")).unwrap();
+    let active = pyjson::loads(line.split_once(": ").unwrap().1).unwrap();
+    assert!(matches!(active.get("presence_penalty"), Some(Value::Float(0.0))));
+    assert!(matches!(active.get("top_k"), Some(Value::Int(180_000))));
+    assert!(!rec.stderr.contains("presence_penalty 1.5"), "{}", rec.stderr);
+}
+
+#[test]
 fn every_partial_override_retains_the_other_non_thinking_defaults() {
     let o = options(FLASH, "", &[]);
     let fields =
@@ -163,6 +174,31 @@ fn missing_or_greedy_files_use_the_family_profile() {
 }
 
 #[test]
+fn single_profile_families_keep_the_same_defaults_across_apis() {
+    let glm = r#"{"_from_model_config":true,"eos_token_id":[154820,154827,154829],"pad_token_id":154820,
+        "temperature":1.0,"top_p":0.95,"transformers_version":"5.16.0"}"#;
+    let inkling = r#"{"do_sample":true,"temperature":1.0,"eos_token_id":200006,"pad_token_id":199999}"#;
+    let hy4 = r#"{"bos_token_id":120000,"do_sample":true,"eos_token_id":120025,"pad_token_id":120002,
+        "temperature":0.9,"top_k":-1,"top_p":1,"transformers_version":"5.23.0"}"#;
+    for (config, file, temp, p) in [(GLM, glm, 1.0, 0.95), (INKLING, inkling, 1.0, 1.0), (HY4, hy4, 0.9, 1.0)] {
+        let o = options(config, file, &[]);
+        assert_eq!(o.default_thinking, config != HY4);
+        for (route, fields, on) in [
+            ("chat", r#""enable_thinking":false"#, false),
+            ("chat", r#""reasoning_effort":"high""#, true),
+            ("responses", r#""reasoning":{"effort":"low"}"#, true),
+            ("responses", r#""reasoning":{"effort":"none"}"#, false),
+            ("messages", r#""thinking":{"type":"enabled","budget_tokens":1024}"#, true),
+            ("messages", r#""thinking":{"type":"disabled"}"#, false),
+        ] {
+            let r = request(&o, route, fields).unwrap();
+            assert_eq!(r.enable_thinking, on);
+            assert_eq!(profile(&r), (temp, p, 0, 0.0, 0.0, 0.0, 1.0));
+        }
+    }
+}
+
+#[test]
 fn checkpoint_fields_survive_partial_cli_and_request_overrides() {
     let file = r#"{"temperature":0.9,"top_k":37.0,"top_p":0.92,"min_p":0.02,"presence_penalty":0.2,
                    "frequency_penalty":-0.3,"repetition_penalty":1.08,"max_new_tokens":8192}"#;
@@ -179,11 +215,28 @@ fn checkpoint_fields_survive_partial_cli_and_request_overrides() {
 
 #[test]
 fn cli_flags_override_each_mode_and_greedy_disables_the_automatic_output_preset() {
-    let o = options(MOE, "", &[
-        "--temperature", "0", "--top-k", "16", "--top-p", "0.9", "--min-p", "0.03",
-        "--presence-penalty", "0.1", "--frequency-penalty", "-0.2", "--repetition-penalty", "1.05",
-        "--output-sampling-preset", "vendor-non-thinking",
-    ]);
+    let o = options(
+        MOE,
+        "",
+        &[
+            "--temperature",
+            "0",
+            "--top-k",
+            "16",
+            "--top-p",
+            "0.9",
+            "--min-p",
+            "0.03",
+            "--presence-penalty",
+            "0.1",
+            "--frequency-penalty",
+            "-0.2",
+            "--repetition-penalty",
+            "1.05",
+            "--output-sampling-preset",
+            "vendor-non-thinking",
+        ],
+    );
     for on in [true, false] {
         let r = request(&o, "chat", &format!(r#""enable_thinking":{on}"#)).unwrap();
         assert_eq!(profile(&r), (0.0, 0.9, 16, 0.03, 0.1, -0.2, 1.05));
@@ -192,7 +245,7 @@ fn cli_flags_override_each_mode_and_greedy_disables_the_automatic_output_preset(
     let r = request(&o, "chat", r#""temperature":0.6,"repetition_penalty":1"#).unwrap();
     assert_eq!(profile(&r), (0.6, 0.9, 16, 0.03, 0.1, -0.2, 1.0));
     let r = request(&o, "completion", r#""logprobs":true,"temperature":0"#).unwrap();
-    assert_eq!((r.presence_penalty,r.frequency_penalty,r.repetition_penalty), (0.0, 0.0, 1.0));
+    assert_eq!((r.presence_penalty, r.frequency_penalty, r.repetition_penalty), (0.0, 0.0, 1.0));
 }
 
 #[test]
@@ -232,6 +285,47 @@ fn nulls_are_omissions_but_zero_and_one_override() {
 }
 
 #[test]
+fn neutral_client_options_and_null_output_fields_do_not_change_sampling() {
+    let o = options(FLASH, "", &[]);
+    for route in ["chat", "responses", "messages"] {
+        let r =
+            request(&o, route, r#""n":1,"logprobs":false,"chat_template_kwargs":{"enable_thinking":null}"#).unwrap();
+        assert_eq!((r.temperature, r.top_logprobs), (0.7, 0));
+        for bad in [r#""n":2"#, r#""logprobs":true"#, r#""temperature":2.1"#, r#""seed":-1"#] {
+            assert!(request(&o, route, bad).is_err(), "{route}: {bad}");
+        }
+    }
+    let r =
+        request(&o, "chat", r#""output_sampling":{"temperature":null,"top_p":null,"presence_penalty":null}"#).unwrap();
+    let out = r.output_sampling.unwrap();
+    assert_eq!((out.temperature, out.top_p, out.presence_penalty), (0.7, 0.8, 1.5));
+    for name in ["repeat_penalty", "repetition_penalty"] {
+        let body = format!(r#""repeat_last_n":12,"extra_body":{{"{name}":1.1}}"#);
+        assert!(request(&o, "chat", &body).unwrap_err().contains("repeat_last_n"));
+    }
+}
+
+#[test]
+fn count_and_generation_share_thinking_controls() {
+    let o = options(FLASH, "", &[]);
+    let body = pyjson::loads(
+        r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":2048,
+        "extra_body":{"chat_template_kwargs":{"enable_thinking":true},"top_k":10},
+        "reasoning_effort":"medium","repeat_penalty":1.2,"min_p":0.05}"#,
+    )
+    .unwrap();
+    let count = crucible_server::anthropic::chat_body(&body).unwrap();
+    let generation = messages_api::chat_body(&body).unwrap();
+    for raw in [&count, &generation] {
+        let r = validate_request(raw, "chat", &o).unwrap();
+        assert!(r.enable_thinking);
+        assert_eq!(r.reasoning_effort, "medium");
+    }
+    assert!(count.get("top_k").is_none());
+    assert!(count.get("repeat_penalty").is_none());
+}
+
+#[test]
 fn nested_and_flat_controls_are_equivalent_and_conflicts_fail() {
     let o = options(FLASH, "", &[]);
     for route in ["chat", "responses", "messages"] {
@@ -254,6 +348,8 @@ fn nested_and_flat_controls_are_equivalent_and_conflicts_fail() {
             assert!(request(&o, route, bad).is_err(), "{route} {bad}");
         }
     }
+    let r = request(&o, "chat", r#""repeat_penalty":1,"repetition_penalty":1.0"#).unwrap();
+    assert_eq!(r.repetition_penalty, 1.0);
     let r = request(&o, "chat", r#""reasoning":{"effort":"low"}"#).unwrap();
     assert!(r.enable_thinking);
     let r = request(&o, "chat", r#""thinking":{"type":"enabled","clear_thinking":false}"#).unwrap();

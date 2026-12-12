@@ -103,16 +103,8 @@ fn lenient_off_is_strict() {
             400,
         ),
     );
-    check_served(
-        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "repeat_penalty": 1.0}"#,
-        "chat",
-        false,
-        Expect::Err(
-            "repeat_penalty is not supported. Use temperature, top_k, top_p, min_p, and seed for sampling.",
-            Some("repeat_penalty"),
-            400,
-        ),
-    );
+    let r = served(r#"{"prompt":"hi","repeat_penalty":1.25}"#, "completion", false).unwrap();
+    assert_eq!(r.repetition_penalty, 1.25);
     check_served(
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "cache_prompt": true}"#,
         "chat",
@@ -398,10 +390,15 @@ fn lenient_neutral_sampling_values_are_accepted() {
 /// server/tests/test_lenient_fields.py::test_a_sampling_field_that_crucible_cannot_apply_is_refused_by_name[15 cases]
 #[test]
 fn lenient_a_sampling_field_that_crucible_cannot_apply_is_refused_by_name() {
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "repeat_penalty": 1.1}"#, "chat", true, Expect::Err("repeat_penalty must be 1 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("repeat_penalty"), 400));
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "repeat_penalty": 2.0}"#, "chat", true, Expect::Err("repeat_penalty must be 1 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("repeat_penalty"), 400));
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "repeat_penalty": true}"#, "chat", true, Expect::Err("repeat_penalty must be 1 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("repeat_penalty"), 400));
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "repeat_penalty": "1"}"#, "chat", true, Expect::Err("repeat_penalty must be 1 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("repeat_penalty"), 400));
+    for value in ["1.1", "2.0"] {
+        let raw = format!(r#"{{"prompt":"hi","repeat_penalty":{value}}}"#);
+        assert_eq!(served(&raw, "completion", true).unwrap().repetition_penalty, value.parse::<f64>().unwrap());
+    }
+    for value in ["true", r#""1""#, "0", "2.1"] {
+        let raw = format!(r#"{{"prompt":"hi","repeat_penalty":{value}}}"#);
+        let error = served(&raw, "completion", true).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("repetition_penalty"));
+    }
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "typical_p": 0.9}"#, "chat", true, Expect::Err("typical_p must be 1 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("typical_p"), 400));
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "mirostat": 2}"#, "chat", true, Expect::Err("mirostat must be 0 or null. Crucible cannot apply another value, and it does not change sampling silently.", Some("mirostat"), 400));
     check_served(
@@ -550,12 +547,12 @@ fn lenient_the_log_names_the_ignored_fields_once_never_their_values() {
     let (_, ignored) = lenient_body(j(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "user": "VALUECANARY8812", "prompt_cache_key": "VALUECANARY8812", "metadata": {"x": "VALUECANARY8812"}, "repeat_penalty": 1}"#)).unwrap();
     assert_eq!(
         ignored,
-        ["metadata".to_string(), "prompt_cache_key".to_string(), "repeat_penalty".to_string(), "user".to_string()]
+        ["metadata".to_string(), "prompt_cache_key".to_string(), "user".to_string()]
     );
     let line = log_line(&ignored, None).unwrap();
     assert_eq!(
         line,
-        "crucible_lenient {\"ignored\": [\"metadata\", \"prompt_cache_key\", \"repeat_penalty\", \"user\"]}"
+        "crucible_lenient {\"ignored\": [\"metadata\", \"prompt_cache_key\", \"user\"]}"
     );
     assert!(!line.contains("VALUECANARY8812"));
     check_served(
@@ -1291,17 +1288,12 @@ fn lenient_every_field_outside_the_allow_list_is_refused_in_both_modes() {
         ),
     );
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "verbosity": "low"}"#, "chat", true, Expect::Err("verbosity is not supported, also with --lenient-fields: the mode ignores only the fields that cannot change the output (docs/OPENAI_CLIENTS.md).", Some("verbosity"), 400));
-    check_served(
-        r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "reasoning": {}}"#,
-        "chat",
-        false,
-        Expect::Err(
-            "reasoning is not supported. Use temperature, top_k, top_p, min_p, and seed for sampling.",
-            Some("reasoning"),
-            400,
-        ),
-    );
-    check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "reasoning": {}}"#, "chat", true, Expect::Err("reasoning is not supported, also with --lenient-fields: the mode ignores only the fields that cannot change the output (docs/OPENAI_CLIENTS.md).", Some("reasoning"), 400));
+    for lenient in [false, true] {
+        let empty = served(r#"{"prompt":"hi","reasoning":{}}"#, "completion", lenient).unwrap();
+        assert!(!empty.enable_thinking);
+        let err = served(r#"{"prompt":"hi","reasoning":{"unknown":true}}"#, "completion", lenient).unwrap_err();
+        assert_eq!(err.param.as_deref(), Some("reasoning"));
+    }
     check_served(
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "instructions": "x"}"#,
         "chat",
@@ -1375,7 +1367,6 @@ fn lenient_the_allow_list_is_the_three_tables() {
         ]
     );
     for (name, value) in [
-        ("repeat_penalty", r#"1"#),
         ("typical_p", r#"1"#),
         ("tfs_z", r#"1"#),
         ("mirostat", r#"0"#),

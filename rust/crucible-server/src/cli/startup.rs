@@ -191,6 +191,9 @@ pub trait Startup {
     fn bind_server(&mut self, host: super::ip::Ip, port: i64, handler: &Self::Obj) -> R<Self::Obj>;
     /// memory_fit.backend_fit(backend)
     fn backend_fit(&mut self, backend: &Self::Obj) -> R<Option<MemoryFit>>;
+    fn backend_vocab(&mut self, _backend: &Self::Obj) -> R<i64> {
+        Ok(crate::api::VOCAB)
+    }
     /// getattr(backend, "output_sampling_ready", False)
     fn backend_output_sampling_ready(&mut self, _backend: &Self::Obj) -> R<bool> {
         Ok(false)

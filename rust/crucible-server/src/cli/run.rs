@@ -3,7 +3,7 @@
 //! collaborator goes through the Startup trait; the Python names stay in the comments.
 use super::api_key::{self, EXIT_BAD_KEY_FILE};
 use super::argparse::{Arg, Parser};
-use super::defaults::{Field, PyDefaults};
+use super::defaults::{Field, ModelFamily, PyDefaults};
 use super::formats::{self, Num};
 use super::ip::Ip;
 use super::memory_fit;
@@ -251,30 +251,17 @@ fn home_of(user: Option<&str>) -> Option<String> {
     }
 }
 
-/// hy4_start: the family switch at start. It sets engine, model_name, native_positions, qwen4 and
-/// hy4_engine_options, and returns the Hy4-flash sampling defaults (None for another family).
 struct Family {
-    hy4: Option<Vec<(String, Num)>>,
+    model: ModelFamily,
     hy4_engine_options: Vec<String>,
     native_positions: i64,
-    qwen4: bool,
-    qwen4_dense: bool,
-    inkling2: bool,
-    glm5next: bool,
 }
 
 fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Early> {
     m.s.set_engine_explicit(!args.get("engine").is_none());
     let build = m.s.root().join("build/engine");
-    let mut family = Family {
-        hy4: None,
-        hy4_engine_options: vec![],
-        native_positions: ROPE_NATIVE_POSITIONS,
-        qwen4: false,
-        qwen4_dense: false,
-        inkling2: false,
-        glm5next: false,
-    };
+    let mut family =
+        Family { model: ModelFamily::Unknown, hy4_engine_options: vec![], native_positions: ROPE_NATIVE_POSITIONS };
     let checkpoint = args.str("checkpoint").unwrap_or_default();
     let ckpt = m.fs(&checkpoint);
     // Direct crucible-server starts bypass zero_config. Keep an explicit 4096 distinct from omission.
@@ -309,7 +296,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
                 args.set("model_name", Arg::Str(formats::GLM5NEXT_MODEL_NAME.into()));
             }
             family.native_positions = info.max_position_embeddings;
-            family.glm5next = true;
+            family.model = ModelFamily::Glm;
             return Ok(family);
         }
         if formats::is_inkling2(&ckpt) {
@@ -330,7 +317,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
                 args.set("model_name", Arg::Str(formats::INKLING2_MODEL_NAME.into()));
             }
             family.native_positions = info.max_position_embeddings;
-            family.inkling2 = true;
+            family.model = ModelFamily::Inkling;
             return Ok(family);
         }
         if formats::is_qwen4_dense(&ckpt) {
@@ -351,8 +338,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
                 args.set("model_name", Arg::Str(formats::QWEN4_DENSE_MODEL_NAME.into()));
             }
             family.native_positions = info.max_position_embeddings;
-            family.qwen4 = true;
-            family.qwen4_dense = true;
+            family.model = ModelFamily::Qwen4Dense;
             return Ok(family);
         }
         if formats::is_qwen4_moe(&ckpt) {
@@ -363,7 +349,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
                 args.set("model_name", Arg::Str(formats::QWEN4_MODEL_NAME.into()));
             }
             family.native_positions = formats::QWEN4_MAX_POSITION_EMBEDDINGS;
-            family.qwen4 = true;
+            family.model = ModelFamily::Qwen4Moe;
             return Ok(family);
         }
         if args.get("dflash").str().is_some() {
@@ -372,8 +358,11 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         if args.get("engine").is_none() {
             args.set("engine", Arg::Str(path_text(build.join("crucible"))));
         }
-        if formats::is_flashnext(&ckpt) && args.str("model_name").unwrap_or_default().is_empty() {
-            args.set("model_name", Arg::Str(formats::FLASHNEXT_MODEL_NAME.into()));
+        if formats::is_flashnext(&ckpt) {
+            family.model = ModelFamily::FlashNext;
+            if args.str("model_name").unwrap_or_default().is_empty() {
+                args.set("model_name", Arg::Str(formats::FLASHNEXT_MODEL_NAME.into()));
+            }
         }
         return Ok(family);
     }
@@ -418,32 +407,8 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     if !matches!(args.int("streams"), None | Some(1)) {
         return Err(m.error("the Hy4-flash engine runs one slot (step a): use --streams 1"));
     }
-    match formats::generation_defaults(&ckpt) {
-        Ok(d) => {
-            family.hy4 = Some(d);
-            Ok(family)
-        }
-        Err(e) if e.is_value_error() => Err(m.error(&format!("{checkpoint}: {}", e.text))),
-        Err(e) => Err(Flow::Raise(Raised::native(e.kind, e.text))),
-    }
-}
-
-/// dict a | dict b (the right side wins; a new key goes to the end).
-fn merge(a: &[(String, Num)], b: &[(String, Num)]) -> Vec<(String, Num)> {
-    let mut out = a.to_vec();
-    for (k, v) in b {
-        match out.iter_mut().find(|(n, _)| n == k) {
-            Some(slot) => slot.1 = *v,
-            None => out.push((k.clone(), *v)),
-        }
-    }
-    out
-}
-
-fn fields_of(sampling: &[(String, Num)], count: &Field) -> Vec<(String, Field)> {
-    let mut f: Vec<(String, Field)> = sampling.iter().map(|(k, v)| (k.clone(), Field::Num(*v))).collect();
-    f.push(("max_tokens".into(), count.clone()));
-    f
+    family.model = ModelFamily::Hy4;
+    Ok(family)
 }
 
 /// main(): what the process does, as the Python main() returns or raises.
@@ -472,12 +437,8 @@ pub fn main<S: Startup>(s: &mut S) -> Flow {
 
 fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     let family = hy4_start(m, args)?;
-    let hy4 = family.hy4.clone();
-    // Qwen4: thinking on by default (the Qwen card; template effort high).
-    let default_thinking = args
-        .str("default_thinking")
-        .unwrap_or_else(|| if family.qwen4 || family.inkling2 || family.glm5next { "on" } else { "off" }.into())
-        == "on";
+    let hy4 = family.model == ModelFamily::Hy4;
+    let default_thinking = args.str("default_thinking").map_or_else(|| family.model.thinking(), |s| s == "on");
     // The three service names leave the environment here, so that no later child process inherits them.
     let pid = m.s.pid();
     let log = m.s.log();
@@ -513,11 +474,11 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     // Public issue #21: a start with no flags gets the context and cache of ./crucible start.
     if args.get("ctx").is_none() {
-        args.set("ctx", Arg::Int(if hy4.is_none() { CTX_DEFAULT } else { HY4_CTX_DEFAULT }));
+        args.set("ctx", Arg::Int(if hy4 { HY4_CTX_DEFAULT } else { CTX_DEFAULT }));
     }
     if args.get("conversation_cache_mib").is_none() {
         args.set("conversation_cache_mib", Arg::Int(0));
-        if hy4.is_none() && !serial {
+        if !hy4 && !serial {
             args.set("conversation_cache_mib", Arg::Int(CONVERSATION_CACHE_MIB_DEFAULT));
             if args.get("host_reserve_mib").is_none() {
                 args.set("host_reserve_mib", Arg::Int(HOST_RESERVE_MIB_DEFAULT));
@@ -557,48 +518,19 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if room != "auto" && room_count.is_none_or(|n| n > 262144) {
         return Err(m.error("--thinking-answer-room must be auto or a token count in [0,262144]"));
     }
-    // try: ... except ApiError as error: parser.error(f"{error} (server default)")
-    let mut sampling: Vec<(String, Num)> = vec![];
-    for name in ["temperature", "top_k", "top_p", "min_p", "presence_penalty"] {
-        match args.get(name) {
-            Arg::Float(f) => sampling.push((name.into(), Num::Float(*f))),
-            Arg::Int(i) => sampling.push((name.into(), Num::Int(*i))),
-            _ => {}
-        }
-    }
     let count_text = args.str("default_max_tokens").unwrap_or_default();
-    if count_text != MAX_ALL && decimal(&count_text).is_none() {
-        return Err(m.error(&format!("--default-max-tokens must be a count in [1,{MAX_COUNT}] or {MAX_ALL}")));
-    }
-    if let Some(h) = &hy4 {
-        // The vendor sampling (generation_config.json) under the serve flags; no draft head (spec 0).
-        sampling = merge(&merge(h, &sampling), &[("spec".into(), Num::Int(0)), ("max_spec".into(), Num::Int(0))]);
-    }
-    let count =
-        if count_text == MAX_ALL { Field::Max } else { Field::Num(Num::Int(decimal(&count_text).unwrap_or(i64::MAX))) };
-    let mut non_thinking = None;
-    if family.qwen4 {
-        // Apply the Qwen model card defaults for the request's thinking mode, under any serve flags.
-        let vendor_nt: Vec<(String, Num)> =
-            formats::VENDOR_NON_THINKING.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        match PyDefaults::checked(fields_of(&merge(&vendor_nt, &sampling), &count)) {
-            Ok(d) => non_thinking = Some(d),
-            Err(e) => return Err(m.error(&format!("{e} (server default)"))),
-        }
-        let vendor: Vec<(String, Num)> = formats::VENDOR_THINKING.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        sampling = merge(&vendor, &sampling);
-    }
-    let mut fields = fields_of(&sampling, &count);
-    if let Some(nt) = non_thinking {
-        fields.push(("non_thinking".into(), Field::NonThinking(Box::new(nt))));
-    }
-    if output_sampling_preset != "none" {
-        fields.push(("output_sampling_preset".into(), Field::Str(output_sampling_preset)));
-    }
-    let defaults = match PyDefaults::checked(fields) {
-        Ok(d) => d,
-        Err(e) => return Err(m.error(&format!("{e} (server default)"))),
+    let count = if count_text == MAX_ALL {
+        Field::Max
+    } else {
+        let n = decimal(&count_text)
+            .ok_or_else(|| m.error(&format!("--default-max-tokens must be a count in [1,{MAX_COUNT}] or {MAX_ALL}")))?;
+        Field::Num(Num::Int(n))
     };
+    let checkpoint_path = m.fs(&args.str("checkpoint").unwrap_or_default());
+    let defaults = family
+        .model
+        .defaults(&checkpoint_path, args, count)
+        .map_err(|error| m.error(&format!("{error} (server default)")))?;
     let mtp_window = args.int("mtp_window").expect("hy4_start resolves the server window");
     if !(0..=MAX_MTP_WINDOW).contains(&mtp_window) {
         return Err(m.error(&format!("--mtp-window must be in [0,{MAX_MTP_WINDOW}]")));
@@ -725,7 +657,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     // User decision (Oct 4): replay is the default whenever a conversation cache exists.
     let session_replay = args.int("session_replay").unwrap_or(if conversation_cache_mib != 0 { 1 } else { 0 });
     let extend_tool_tails =
-        extend_tool_tails(args.int("extend_tool_tails"), session_replay, family.glm5next).map_err(|msg| m.error(msg))?;
+        extend_tool_tails(args.int("extend_tool_tails"), session_replay, family.model == ModelFamily::Glm)
+            .map_err(|msg| m.error(msg))?;
     let mut state_dir = args.str("state_dir");
     if let Some(dir) = state_dir.clone() {
         if serial || session_replay == 0 {
@@ -830,7 +763,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
     }
-    if serial && !family.glm5next && !family.inkling2 {
+    if serial && !matches!(family.model, ModelFamily::Glm | ModelFamily::Inkling) {
         engine_options.extend(["--mtp-prefix".into(), mtp_window.to_string()]);
     }
     engine_options.extend(family.hy4_engine_options.iter().cloned());
@@ -940,12 +873,14 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         m.say(&format!("draft capture: {mode} mode{}", if draft_stats { ", per-token draft stats on" } else { "" }));
     }
     // Hy4-flash cannot use the conversation cache.
-    if hy4.is_none() {
+    if !hy4 {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }
     }
-    if let Some(notice) = ngram_notice_for_family(m.s.env("CRUCIBLE_PLE_HOST").as_deref(), family.qwen4_dense) {
+    if let Some(notice) =
+        ngram_notice_for_family(m.s.env("CRUCIBLE_PLE_HOST").as_deref(), family.model == ModelFamily::Qwen4Dense)
+    {
         m.say(notice);
     }
     notifier.send("STATUS=loading the model");
@@ -1325,7 +1260,11 @@ fn serve<S: Startup>(
         }
         _ => m.say("Host check: off (any Host)"),
     }
-    let described = defaults.describe();
+    let native = defaults.native();
+    let mode = if p.default_thinking { "on" } else { "off" };
+    let active = native.sampling_info(p.default_thinking, m.s.backend_vocab(&backend)?);
+    m.say(&format!("Sampling (thinking {mode}): {}", crate::pyval::dumps_log(&active)));
+    let described = defaults.describe_limits();
     if !described.is_empty() {
         m.say(&format!("Request defaults: {described}"));
     }
@@ -1592,7 +1531,7 @@ mod tests {
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let family = hy4_start(&mut m, &mut args).expect("hy4_start");
-        assert!(family.qwen4);
+        assert_eq!(family.model, ModelFamily::Qwen4Dense);
         assert_eq!(family.native_positions, 524288);
         assert_eq!(args.int("mtp_window"), Some(0));
         assert_eq!(args.str("model_name").as_deref(), Some(formats::QWEN4_DENSE_MODEL_NAME));
@@ -1611,7 +1550,7 @@ mod tests {
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let family = hy4_start(&mut m, &mut args).expect("hy4_start must accept omitted --mtp-window");
-        assert!(family.hy4.is_some());
+        assert_eq!(family.model, ModelFamily::Hy4);
     }
 
     #[test]
@@ -1688,6 +1627,6 @@ mod tests {
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let fam = hy4_start(&mut m, &mut args).expect("qwen4 moe must accept --kv-cache-dtype q8");
-        assert!(fam.qwen4 && !fam.qwen4_dense);
+        assert_eq!(fam.model, ModelFamily::Qwen4Moe);
     }
 }

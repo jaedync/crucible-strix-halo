@@ -1,7 +1,12 @@
 //! server/api.py ServerDefaults.checked and describe, with the Python value types of each field (int or float), so the
 //! start line and the RPC ServerDefaults object match the Python server's.
-use super::formats::Num;
-use crate::api::{MaxDefault, ServerDefaults, MAX_COUNT, OUTPUT_SAMPLING_PRESETS, VOCAB};
+use super::argparse::Arg;
+use super::formats::{self, Num};
+use super::options::Args;
+use crate::api::{
+    MaxDefault, ServerDefaults, MAX_COUNT, OUTPUT_SAMPLING_FIELDS, OUTPUT_SAMPLING_PRESETS, PENALTY_FIELDS, VOCAB,
+};
+use std::path::Path;
 
 /// A field value of ServerDefaults(...).
 #[derive(Clone, Debug, PartialEq)]
@@ -18,13 +23,14 @@ pub enum Field {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PyDefaults {
     pub fields: Vec<(String, Field)>,
+    pub greedy_penalties: Option<[f64; 3]>,
 }
 
 /// The dataclass defaults: temperature 0, top_k 0, top_p 1, min_p 0, max_tokens 128, spec 7, max_spec 7,
 /// presence_penalty 0.0.
 fn built_in(name: &str) -> Field {
     match name {
-        "top_p" => Field::Num(Num::Int(1)),
+        "top_p" | "repetition_penalty" => Field::Num(Num::Int(1)),
         "max_tokens" => Field::Num(Num::Int(128)),
         "spec" | "max_spec" => Field::Num(Num::Int(7)),
         "presence_penalty" => Field::Num(Num::Float(0.0)),
@@ -72,7 +78,95 @@ fn integer(value: &Field, name: &str, low: i64, high: i64) -> Result<Field, Stri
     }
 }
 
+/// The checkpoint determines this value, even when the operator changes the display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModelFamily {
+    FlashNext,
+    Qwen4Moe,
+    Qwen4Dense,
+    Glm,
+    Inkling,
+    Hy4,
+    Unknown,
+}
+
+impl ModelFamily {
+    pub(super) fn thinking(self) -> bool {
+        matches!(self, Self::Qwen4Moe | Self::Qwen4Dense | Self::Glm | Self::Inkling)
+    }
+
+    fn profile(self) -> &'static [(&'static str, Num)] {
+        match self {
+            Self::FlashNext | Self::Qwen4Moe | Self::Qwen4Dense => &formats::VENDOR_THINKING,
+            Self::Glm => &[("temperature", Num::Float(1.0)), ("top_p", Num::Float(0.95))],
+            Self::Inkling => &[("temperature", Num::Float(1.0))],
+            Self::Hy4 => &[("temperature", Num::Float(0.9)), ("top_p", Num::Float(1.0))],
+            Self::Unknown => &[],
+        }
+    }
+
+    pub(super) fn defaults(self, checkpoint: &Path, args: &Args, count: Field) -> Result<PyDefaults, String> {
+        let file =
+            formats::generation_defaults(checkpoint).map_err(|e| format!("generation_config.json: {}", e.text))?;
+        let mut settings = PyDefaults::checked(file.into_iter().map(|(k, v)| (k, Field::Num(v))).collect())
+            .map_err(|e| format!("generation_config.json: {e}"))?;
+        // A greedy file (including do_sample: false) has no sampling profile to inherit.
+        if settings.fields.iter().any(|(k, v)| k == "temperature" && equal(v, &built_in(k))) {
+            settings.fields.clear();
+        }
+        for &(key, value) in self.profile() {
+            if !settings.fields.iter().any(|(k, _)| k == key) {
+                settings.set(key, Field::Num(value));
+            }
+        }
+        if self == Self::Hy4 {
+            // HY4 has no draft head.
+            settings.set("spec", Field::Num(Num::Int(0)));
+            settings.set("max_spec", Field::Num(Num::Int(0)));
+        }
+        settings.set("max_tokens", count);
+        if matches!(self, Self::FlashNext | Self::Qwen4Moe | Self::Qwen4Dense) {
+            // A Qwen file covers thinking only. Switch stock values but keep pack-specific overrides.
+            let mut off = settings.clone();
+            for (key, value) in formats::VENDOR_NON_THINKING {
+                if formats::VENDOR_THINKING.iter().any(|(k, v)| *k == key && equal(&off.get(key), &Field::Num(*v))) {
+                    off.set(key, Field::Num(value));
+                }
+            }
+            settings.set("non_thinking", Field::NonThinking(Box::new(off.with_flags(args)?)));
+        }
+        if let Some(preset) = args.str("output_sampling_preset").filter(|value| value != "none") {
+            settings.set("output_sampling_preset", Field::Str(preset));
+        }
+        settings.with_flags(args)
+    }
+}
+
 impl PyDefaults {
+    fn set(&mut self, key: &str, value: Field) {
+        if let Some((_, old)) = self.fields.iter_mut().find(|(k, _)| k == key) {
+            *old = value;
+        } else {
+            self.fields.push((key.to_owned(), value));
+        }
+    }
+
+    fn with_flags(mut self, args: &Args) -> Result<Self, String> {
+        for key in OUTPUT_SAMPLING_FIELDS {
+            let value = match args.get(key) {
+                Arg::Float(f) => Num::Float(*f),
+                Arg::Int(i) => Num::Int(*i),
+                _ => continue,
+            };
+            self.set(key, Field::Num(value));
+        }
+        let mut checked = Self::checked(self.fields)?;
+        // Model penalties alter argmax. Only explicit penalties apply to greedy benchmarks.
+        checked.greedy_penalties =
+            Some(PENALTY_FIELDS.map(|(name, neutral)| args.get(name).float().unwrap_or(neutral)));
+        Ok(checked)
+    }
+
     pub fn get(&self, name: &str) -> Field {
         self.fields.iter().find(|(n, _)| n == name).map(|(_, f)| f.clone()).unwrap_or_else(|| built_in(name))
     }
@@ -84,10 +178,14 @@ impl PyDefaults {
             *value = match name.as_str() {
                 "temperature" => number(value, name, 0, 2)?,
                 "top_p" | "min_p" => number(value, name, 0, 1)?,
-                "presence_penalty" => match number(value, name, -2, 2)? {
+                "presence_penalty" | "frequency_penalty" => match number(value, name, -2, 2)? {
                     // + 0.0: -0.0 becomes 0.0
                     Field::Num(Num::Float(f)) => Field::Num(Num::Float(f + 0.0)),
                     other => other,
+                },
+                "repetition_penalty" => match value {
+                    Field::Num(n) if (0.01..=2.0).contains(&n.f64()) => Field::Num(Num::Float(n.f64())),
+                    _ => return Err("repetition_penalty must be a finite number in [0.01,2].".into()),
                 },
                 "top_k" => integer(value, name, 0, VOCAB)?,
                 "max_tokens" if *value != Field::Max => integer(value, name, 1, MAX_COUNT)?,
@@ -98,10 +196,18 @@ impl PyDefaults {
                 _ => value.clone(),
             };
         }
-        Ok(PyDefaults { fields: values })
+        Ok(PyDefaults { fields: values, greedy_penalties: None })
     }
 
-    /// describe: the values that differ from the built-in ones, for the start line (empty when none).
+    // Sampling has a separate log entry for the active mode. The stored profiles include
+    // penalties that apply to positive-temperature overrides even on a greedy server.
+    pub(super) fn describe_limits(&self) -> String {
+        let mut limits = self.clone();
+        limits.fields.retain(|(name, _)| matches!(name.as_str(), "max_tokens" | "output_sampling_preset"));
+        limits.describe()
+    }
+
+    /// Values that differ from the built-in ones.
     pub fn describe(&self) -> String {
         let names = ["temperature", "top_k", "top_p", "min_p", "presence_penalty", "max_tokens"];
         let mut out: Vec<String> = vec![];
@@ -150,6 +256,9 @@ impl PyDefaults {
             spec: i("spec"),
             max_spec: i("max_spec"),
             presence_penalty: f("presence_penalty"),
+            frequency_penalty: f("frequency_penalty"),
+            repetition_penalty: f("repetition_penalty"),
+            greedy_penalties: self.greedy_penalties,
             non_thinking: match self.get("non_thinking") {
                 Field::NonThinking(nt) => Some(Box::new(nt.native())),
                 _ => None,
@@ -226,6 +335,7 @@ mod tests {
     fn test_non_default_description_names_only_the_changes() {
         assert_eq!(PyDefaults::default().describe(), "");
         let d = PyDefaults {
+            greedy_penalties: None,
             fields: vec![
                 ("temperature".into(), num(0.6)),
                 ("top_k".into(), Field::Num(Num::Int(20))),
@@ -233,7 +343,7 @@ mod tests {
             ],
         };
         assert_eq!(d.describe(), "temperature 0.6, top_k 20, max_tokens max");
-        let d = PyDefaults { fields: vec![("max_tokens".into(), Field::Num(Num::Int(512)))] };
+        let d = PyDefaults { fields: vec![("max_tokens".into(), Field::Num(Num::Int(512)))], ..Default::default() };
         assert_eq!(d.describe(), "max_tokens 512");
     }
 

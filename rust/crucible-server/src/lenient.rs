@@ -44,7 +44,7 @@ pub const DEPENDENT: [&str; 8] = [
 /// NEUTRAL: field -> its neutral value.
 pub fn neutral_value(field: &str) -> Option<Value> {
     Some(match field {
-        "repeat_penalty" | "typical_p" | "tfs_z" | "best_of" => Value::Int(1),
+        "typical_p" | "tfs_z" | "best_of" => Value::Int(1),
         "mirostat" | "dynatemp_range" | "xtc_probability" | "dry_multiplier" | "n_probs" => Value::Int(0),
         "top_n_sigma" => Value::Int(-1),
         "logit_bias" => Value::Dict(Dict::new()),
@@ -132,7 +132,11 @@ pub fn window_refusal(body: &Dict) -> Option<ApiError> {
     if body.get("repeat_last_n").is_none_or(|v| v.is_null()) {
         return None;
     }
-    let windowed = [("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("repetition_penalty", 1.0)];
+    let controls = match crate::api::sampling::controls(body) {
+        Ok(controls) => controls,
+        Err(e) => return Some(e),
+    };
+    let windowed = crate::api::PENALTY_FIELDS;
     let out = match body.get("output_sampling") {
         Some(Value::Dict(d)) => Some(d),
         _ => None,
@@ -145,7 +149,7 @@ pub fn window_refusal(body: &Dict) -> Option<ApiError> {
     };
     let active: Vec<&str> = windowed
         .iter()
-        .filter(|(f, n)| non_neutral(body.get(*f), *n) || out.is_some_and(|d| non_neutral(d.get(*f), *n)))
+        .filter(|(f, n)| non_neutral(controls.get(*f), *n) || out.is_some_and(|d| non_neutral(d.get(*f), *n)))
         .map(|(f, _)| *f)
         .collect();
     let first = active.first()?;

@@ -1,4 +1,5 @@
 //! server/api.py: validate the supported OpenAI request subset before any engine work.
+pub(crate) mod sampling;
 use crate::ablation;
 use crate::error::ApiError;
 use crate::looped;
@@ -10,6 +11,8 @@ pub const STOP_IDS: [i64; 2] = [248046, 248044];
 pub const MAX_MTP_WINDOW: i64 = 262144;
 pub const MAX_COUNT: i64 = 262144;
 pub const VOCAB: i64 = 248320;
+/// Only these defaults vary between thinking and non-thinking profiles. Service::plan
+/// preserves explicit overrides when the answer budget forces a mode switch.
 pub const SAMPLING_DEFAULT_FIELDS: [&str; 5] = ["temperature", "top_k", "top_p", "min_p", "presence_penalty"];
 pub const OUTPUT_SAMPLING_PRESETS: [&str; 2] = ["none", "vendor-non-thinking"];
 pub const OUTPUT_SAMPLING_FIELDS: [&str; 7] = [
@@ -28,7 +31,7 @@ pub const PENALTY_FIELDS: [(&str, f64); 3] =
 pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// REQUEST_FIELDS: the top-level fields of a chat or completion body.
-pub const REQUEST_FIELDS: [&str; 45] = [
+pub const REQUEST_FIELDS: [&str; 46] = [
     "model",
     "messages",
     "prompt",
@@ -71,9 +74,10 @@ pub const REQUEST_FIELDS: [&str; 45] = [
     "crucible_ablate",
     "crucible_loop",
     "crucible_loop_passes",
-    "",
-    "",
-    "",
+    "extra_body",
+    "repeat_penalty",
+    "thinking",
+    "reasoning",
 ];
 
 pub fn is_request_field(name: &str) -> bool {
@@ -98,6 +102,10 @@ pub struct ServerDefaults {
     pub spec: i64,
     pub max_spec: i64,
     pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub repetition_penalty: f64,
+    /// CLI-only values, in PENALTY_FIELDS order. Legacy explicit defaults apply to both modes.
+    pub greedy_penalties: Option<[f64; 3]>,
     pub non_thinking: Option<Box<ServerDefaults>>,
     pub output_sampling_preset: String,
 }
@@ -113,6 +121,9 @@ impl Default for ServerDefaults {
             spec: 7,
             max_spec: 7,
             presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            greedy_penalties: None,
             non_thinking: None,
             output_sampling_preset: "none".into(),
         }
@@ -120,6 +131,30 @@ impl Default for ServerDefaults {
 }
 
 impl ServerDefaults {
+    pub(crate) fn penalties(&self, temperature: f64) -> [f64; 3] {
+        if temperature == 0.0 {
+            if let Some(explicit) = self.greedy_penalties {
+                return explicit;
+            }
+        }
+        [self.presence_penalty, self.frequency_penalty, self.repetition_penalty]
+    }
+
+    pub(crate) fn sampling_info(&self, thinking: bool, vocab: i64) -> Value {
+        let d = self.for_mode(thinking);
+        let [presence, frequency, repetition] = d.penalties(d.temperature);
+        Value::Dict(crate::dict! {
+            "enable_thinking" => thinking,
+            "temperature" => d.temperature,
+            "top_k" => d.top_k.min(vocab),
+            "top_p" => d.top_p,
+            "min_p" => d.min_p,
+            "presence_penalty" => presence,
+            "frequency_penalty" => frequency,
+            "repetition_penalty" => repetition,
+        })
+    }
+
     pub fn for_mode(&self, thinking: bool) -> &ServerDefaults {
         match (&self.non_thinking, thinking) {
             (Some(nt), false) => nt,
@@ -338,7 +373,11 @@ fn penalty(body: &Dict, field: &str, param: &str, neutral: f64) -> Result<f64, A
 }
 
 /// Validate an output_sampling object and inherit any omitted fields from `base`.
-fn validate_output_sampling(raw: Option<&Value>, base: &OutputSampling, vocab: i64) -> Result<Option<OutputSampling>, ApiError> {
+fn validate_output_sampling(
+    raw: Option<&Value>,
+    base: &OutputSampling,
+    vocab: i64,
+) -> Result<Option<OutputSampling>, ApiError> {
     let Some(raw) = raw else { return Ok(None) };
     if raw.is_null() {
         return Ok(None);
@@ -352,41 +391,22 @@ fn validate_output_sampling(raw: Option<&Value>, base: &OutputSampling, vocab: i
         let name = unknown[0];
         return Err(ApiError::param(format!("output_sampling.{name} is not supported."), "output_sampling"));
     }
-    let temperature = if raw.contains_key("temperature") {
-        number(raw.get("temperature"), "output_sampling.temperature", "0", "2")?
-    } else {
-        base.temperature
+    let optional = |key: &str, default: f64, high| match raw.get(key).filter(|v| !v.is_null()) {
+        Some(v) => number(Some(v), &format!("output_sampling.{key}"), "0", high),
+        None => Ok(default),
     };
-    let top_k = if raw.contains_key("top_k") {
-        integer(raw.get("top_k"), "output_sampling.top_k", 0, vocab)?
-    } else {
-        base.top_k
+    let temperature = optional("temperature", base.temperature, "2")?;
+    let top_k = match raw.get("top_k").filter(|v| !v.is_null()) {
+        Some(v) => integer(Some(v), "output_sampling.top_k", 0, vocab)?,
+        None => base.top_k,
     };
-    let top_p = if raw.contains_key("top_p") {
-        number(raw.get("top_p"), "output_sampling.top_p", "0", "1")?
-    } else {
-        base.top_p
-    };
-    let min_p = if raw.contains_key("min_p") {
-        number(raw.get("min_p"), "output_sampling.min_p", "0", "1")?
-    } else {
-        base.min_p
-    };
-    let presence_penalty = if raw.contains_key("presence_penalty") {
-        penalty(raw, "presence_penalty", "output_sampling.presence_penalty", 0.0)?
-    } else {
-        base.presence_penalty
-    };
-    let frequency_penalty = if raw.contains_key("frequency_penalty") {
-        penalty(raw, "frequency_penalty", "output_sampling.frequency_penalty", 0.0)?
-    } else {
-        base.frequency_penalty
-    };
-    let repetition_penalty = if raw.contains_key("repetition_penalty") {
-        penalty(raw, "repetition_penalty", "output_sampling.repetition_penalty", 1.0)?
-    } else {
-        base.repetition_penalty
-    };
+    let top_p = optional("top_p", base.top_p, "1")?;
+    let min_p = optional("min_p", base.min_p, "1")?;
+    let presence_penalty = penalty(raw, "presence_penalty", "output_sampling.presence_penalty", base.presence_penalty)?;
+    let frequency_penalty =
+        penalty(raw, "frequency_penalty", "output_sampling.frequency_penalty", base.frequency_penalty)?;
+    let repetition_penalty =
+        penalty(raw, "repetition_penalty", "output_sampling.repetition_penalty", base.repetition_penalty)?;
     Ok(Some(OutputSampling {
         temperature,
         top_k,
@@ -417,12 +437,15 @@ pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Op
         Some(Value::Dict(d)) => d,
         Some(_) => return Err(kwargs_error()),
     };
-    if kwargs.keys().any(|k| !["enable_thinking", "preserve_thinking", "reasoning_effort"].contains(&k.as_str())) {
+    if kwargs.keys().any(|k| {
+        !matches!(k.as_str(), "enable_thinking" | "preserve_thinking" | "reasoning_effort")
+            && !BUDGET_FIELDS.contains(&k.as_str())
+    }) {
         return Err(kwargs_error());
     }
     let mut switches = vec![];
     for source in [body, kwargs] {
-        if source.contains_key("enable_thinking") {
+        if source.get("enable_thinking").is_some_and(|v| !v.is_null()) {
             switches.push(boolean(source.get("enable_thinking"), "enable_thinking")?);
         }
     }
@@ -461,7 +484,7 @@ pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Op
     } else {
         default
     };
-    let preserve = if kwargs.contains_key("preserve_thinking") {
+    let preserve = if kwargs.get("preserve_thinking").is_some_and(|v| !v.is_null()) {
         Some(boolean(kwargs.get("preserve_thinking"), "preserve_thinking")?)
     } else {
         None
@@ -472,17 +495,19 @@ pub fn thinking_controls(body: &Dict, default: bool) -> Result<(bool, String, Op
 
 fn kwargs_error() -> ApiError {
     ApiError::param(
-        "chat_template_kwargs supports enable_thinking, preserve_thinking, and reasoning_effort only.",
+        "chat_template_kwargs supports enable_thinking, preserve_thinking, reasoning_effort, and thinking budgets.",
         "chat_template_kwargs",
     )
 }
 
 pub fn thinking_budget(body: &Dict) -> Result<Option<i64>, ApiError> {
     let mut values: Vec<(&str, i64)> = vec![];
-    for name in BUDGET_FIELDS {
-        match body.get(name) {
-            None | Some(Value::Null) => {}
-            v => values.push((name, integer(v, name, 1, 262144)?)),
+    let kwargs = body.get("chat_template_kwargs").and_then(Value::as_dict);
+    for source in std::iter::once(body).chain(kwargs) {
+        for name in BUDGET_FIELDS {
+            if let Some(v) = source.get(name).filter(|v| !v.is_null()) {
+                values.push((name, integer(Some(v), name, 1, 262144)?));
+            }
         }
     }
     let mut distinct: Vec<i64> = values.iter().map(|(_, v)| *v).collect();
@@ -588,9 +613,10 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
             &field,
         ));
     }
+    let controls = sampling::controls(body)?;
     let mut penalties = [0.0; 3];
     for (i, (field, neutral)) in PENALTY_FIELDS.iter().enumerate() {
-        penalties[i] = penalty(body, field, field, *neutral)?;
+        penalties[i] = penalty(&controls, field, field, *neutral)?;
     }
     let stop = crate::stop::validate_stop(body.get("stop"))?;
     let ablate_names = match &o.ablated_names {
@@ -709,31 +735,28 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
             ));
         }
     }
-    let (thinking, effort, preserve, effort_word) = thinking_controls(body, o.default_thinking)?;
+    let (thinking, effort, preserve, effort_word) = thinking_controls(&controls, o.default_thinking)?;
     let output_preset = o.defaults.output_sampling_preset.as_str();
     let defaults = o.defaults.for_mode(thinking);
-    let supplied: Vec<String> = SAMPLING_DEFAULT_FIELDS
-        .iter()
-        .filter(|name| {
-            if **name == "presence_penalty" {
-                body.get(**name).is_some_and(|v| !v.is_null())
-            } else {
-                body.contains_key(**name)
+    let supplied =
+        SAMPLING_DEFAULT_FIELDS.iter().filter(|k| controls.contains_key(**k)).map(|s| s.to_string()).collect();
+    let scoring = asks_scores(body);
+    let temp_default = if scoring { Value::Int(0) } else { Value::Float(defaults.temperature) };
+    let temperature = number(Some(get_or(&controls, "temperature", &temp_default)), "temperature", "0", "2")?;
+    if !scoring {
+        let inherited = defaults.penalties(temperature);
+        for (i, (name, _)) in PENALTY_FIELDS.iter().enumerate() {
+            if !controls.contains_key(*name) {
+                penalties[i] = inherited[i];
             }
-        })
-        .map(|s| s.to_string())
-        .collect();
-    if body.get("presence_penalty").is_none_or(Value::is_null) && !asks_scores(body) {
-        penalties[0] = defaults.presence_penalty;
+        }
     }
-    let temp_default = if asks_scores(body) { Value::Int(0) } else { Value::Float(defaults.temperature) };
-    let temperature = number(Some(get_or(body, "temperature", &temp_default)), "temperature", "0", "2")?;
     let topk_default = Value::Int(defaults.top_k.min(o.vocab));
-    let top_k = integer(Some(get_or(body, "top_k", &topk_default)), "top_k", 0, o.vocab)?;
-    let top_p = number(Some(get_or(body, "top_p", &Value::Float(defaults.top_p))), "top_p", "0", "1")?;
-    let min_p = number(Some(get_or(body, "min_p", &Value::Float(defaults.min_p))), "min_p", "0", "1")?;
-    let seed = match body.get("seed") {
-        None | Some(Value::Null) => crate::pyval::randbits64(),
+    let top_k = integer(Some(get_or(&controls, "top_k", &topk_default)), "top_k", 0, o.vocab)?;
+    let top_p = number(Some(get_or(&controls, "top_p", &Value::Float(defaults.top_p))), "top_p", "0", "1")?;
+    let min_p = number(Some(get_or(&controls, "min_p", &Value::Float(defaults.min_p))), "min_p", "0", "1")?;
+    let seed = match controls.get("seed") {
+        None => crate::pyval::randbits64(),
         Some(v) => seed_integer(v)?,
     };
     let crucible_metrics = boolean(Some(get_or(body, "crucible_metrics", &Value::Bool(false))), "crucible_metrics")?;
@@ -780,7 +803,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         return Err(ApiError::param("draft_adapt 1 requires the 64k head.", "draft_adapt"));
     }
     let stream = boolean(Some(get_or(body, "stream", &Value::Bool(false))), "stream")?;
-    let budget = thinking_budget(body)?;
+    let budget = thinking_budget(&controls)?;
     let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
     let empty = Value::Dict(Dict::new());
     let options = body.get("stream_options").filter(|v| !v.is_null()).unwrap_or(&empty);
@@ -870,15 +893,10 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     };
     let mut output_sampling = validate_output_sampling(body.get("output_sampling"), &base_sampling, o.vocab)?;
     let supplied_output_sampling = output_sampling.is_some();
-    let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| {
-        if PENALTY_FIELDS.iter().any(|(pf, _)| pf == name) {
-            body.get(*name).is_some_and(|v| !v.is_null())
-        } else {
-            body.contains_key(*name)
-        }
-    });
+    let client_set_sampling = OUTPUT_SAMPLING_FIELDS.iter().any(|name| controls.contains_key(*name));
     if output_sampling.is_none()
         && !client_set_sampling
+        && temperature > 0.0
         && kind == "chat"
         && thinking
         && output_preset == "vendor-non-thinking"

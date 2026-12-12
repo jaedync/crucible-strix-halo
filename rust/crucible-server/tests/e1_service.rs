@@ -34,7 +34,7 @@ fn server_defaults_max_takes_the_room_after_the_prompt() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -51,7 +51,7 @@ fn server_defaults_max_takes_the_room_after_the_prompt() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -89,7 +89,7 @@ fn server_defaults_clamp_flag_does_not_change_it() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 clamp_max_tokens: true,
                 ..ServiceOptions::default()
@@ -107,7 +107,7 @@ fn server_defaults_clamp_flag_does_not_change_it() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -145,7 +145,7 @@ fn server_defaults_a_prompt_that_fills_the_context_still_fails_as_before() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -162,7 +162,7 @@ fn server_defaults_a_prompt_that_fills_the_context_still_fails_as_before() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -195,7 +195,7 @@ fn server_defaults_a_prompt_that_fills_the_context_still_fails_as_before() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -212,7 +212,7 @@ fn server_defaults_a_prompt_that_fills_the_context_still_fails_as_before() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -250,7 +250,7 @@ fn server_defaults_a_request_with_its_own_count_is_not_filled() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -267,7 +267,7 @@ fn server_defaults_a_request_with_its_own_count_is_not_filled() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -298,7 +298,7 @@ fn server_defaults_the_same_service_keeps_other_requests_unchanged() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             },
             ..ServiceOptions::default()
         },
@@ -315,7 +315,7 @@ fn server_defaults_the_same_service_keeps_other_requests_unchanged() {
             max_spec: 7,
             presence_penalty: 0.0,
             non_thinking: None,
-            output_sampling_preset: "none".into(),
+            ..Default::default()
         };
         o
     })
@@ -349,7 +349,7 @@ fn server_defaults_the_think_cap_sees_the_final_count() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -369,7 +369,7 @@ fn server_defaults_the_think_cap_sees_the_final_count() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -410,7 +410,7 @@ fn server_defaults_a_small_context_leaves_the_answer_room_rule_unchanged() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -430,7 +430,7 @@ fn server_defaults_a_small_context_leaves_the_answer_room_rule_unchanged() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -474,7 +474,7 @@ fn turn_log_clamp_is_opt_in() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -515,7 +515,7 @@ fn turn_log_clamp_lowers_to_room() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -551,7 +551,7 @@ fn turn_log_clamp_lowers_to_room() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -587,7 +587,7 @@ fn turn_log_clamp_lowers_to_room() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -625,7 +625,7 @@ fn yarn_host_max_keeps_a_prompt_that_fits_262144_plain() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -642,7 +642,7 @@ fn yarn_host_max_keeps_a_prompt_that_fits_262144_plain() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -675,7 +675,7 @@ fn yarn_host_max_keeps_a_prompt_that_fits_262144_plain() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -692,7 +692,7 @@ fn yarn_host_max_keeps_a_prompt_that_fits_262144_plain() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -730,7 +730,7 @@ fn yarn_host_max_gives_a_longer_prompt_the_long_room() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -747,7 +747,7 @@ fn yarn_host_max_gives_a_longer_prompt_the_long_room() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -785,7 +785,7 @@ fn yarn_host_240k_and_32k_is_yarn() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -803,7 +803,7 @@ fn yarn_host_240k_and_32k_is_yarn() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -841,7 +841,7 @@ fn yarn_host_100k_and_200k_is_plain_with_a_clamp() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -859,7 +859,7 @@ fn yarn_host_100k_and_200k_is_plain_with_a_clamp() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -892,7 +892,7 @@ fn yarn_host_100k_and_200k_is_plain_with_a_clamp() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 clamp_max_tokens: true,
@@ -911,7 +911,7 @@ fn yarn_host_100k_and_200k_is_plain_with_a_clamp() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -949,7 +949,7 @@ fn yarn_host_100k_and_no_max_tokens_is_plain() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -967,7 +967,7 @@ fn yarn_host_100k_and_no_max_tokens_is_plain() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1000,7 +1000,7 @@ fn yarn_host_100k_and_no_max_tokens_is_plain() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1018,7 +1018,7 @@ fn yarn_host_100k_and_no_max_tokens_is_plain() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1056,7 +1056,7 @@ fn yarn_host_250k_and_8k_is_plain() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1074,7 +1074,7 @@ fn yarn_host_250k_and_8k_is_plain() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1112,7 +1112,7 @@ fn yarn_host_258k_and_8k_is_yarn() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1130,7 +1130,7 @@ fn yarn_host_258k_and_8k_is_yarn() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1168,7 +1168,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1186,7 +1186,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1219,7 +1219,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1237,7 +1237,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1270,7 +1270,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1288,7 +1288,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1321,7 +1321,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 ..ServiceOptions::default()
@@ -1339,7 +1339,7 @@ fn yarn_host_the_edges_of_the_reserve() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1377,7 +1377,7 @@ fn yarn_host_the_context_clamp_still_applies_to_yarn() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 clamp_max_tokens: true,
@@ -1396,7 +1396,7 @@ fn yarn_host_the_context_clamp_still_applies_to_yarn() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1437,7 +1437,7 @@ fn yarn_host_no_reserve_keeps_todays_fit() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1473,7 +1473,7 @@ fn yarn_host_no_reserve_keeps_todays_fit() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1511,7 +1511,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 rope_word: Some("auto:2".into()),
@@ -1530,7 +1530,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1563,7 +1563,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 rope_word: Some("auto:2".into()),
@@ -1582,7 +1582,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1615,7 +1615,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 rope_word: Some("auto:2".into()),
@@ -1634,7 +1634,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1667,7 +1667,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 rope_reserve: Some(32768),
                 rope_word: Some("auto:2".into()),
@@ -1686,7 +1686,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1722,7 +1722,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1758,7 +1758,7 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1796,7 +1796,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -1813,7 +1813,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1846,7 +1846,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -1863,7 +1863,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1896,7 +1896,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -1913,7 +1913,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -1946,7 +1946,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 ..ServiceOptions::default()
             },
@@ -1963,7 +1963,7 @@ fn qwen4_max_room_uses_the_qwen4_native_positions() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         })
@@ -2037,7 +2037,7 @@ fn min_thinking_a_large_max_tokens() {
             },
             ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 8192, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 8192, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2059,7 +2059,7 @@ fn min_thinking_a_large_max_tokens() {
             },
             ServiceOptions { min_thinking_tokens: 0, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 8192, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 8192, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2086,7 +2086,7 @@ fn min_thinking_thinking_off() {
             },
             ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": false, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": false, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1, 1, 1, 1]);
         assert_request(
@@ -2108,7 +2108,7 @@ fn min_thinking_thinking_off() {
             },
             ServiceOptions { min_thinking_tokens: 0, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": false, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": false, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1, 1, 1, 1]);
         assert_request(
@@ -2135,7 +2135,7 @@ fn min_thinking_an_explicit_request_budget() {
             },
             ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "max_thinking_tokens": 100, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "max_thinking_tokens": 100, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2157,7 +2157,7 @@ fn min_thinking_an_explicit_request_budget() {
             },
             ServiceOptions { min_thinking_tokens: 0, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "max_thinking_tokens": 100, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "max_thinking_tokens": 100, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2184,7 +2184,7 @@ fn min_thinking_a_server_thinking_budget() {
             },
             ServiceOptions { min_thinking_tokens: 256, max_thinking_tokens: Some(100), ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2206,7 +2206,7 @@ fn min_thinking_a_server_thinking_budget() {
             },
             ServiceOptions { min_thinking_tokens: 0, max_thinking_tokens: Some(100), ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2233,7 +2233,7 @@ fn min_thinking_room_zero() {
             },
             ServiceOptions { min_thinking_tokens: 256, thinking_answer_room: Some(0), ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2255,7 +2255,7 @@ fn min_thinking_room_zero() {
             },
             ServiceOptions { min_thinking_tokens: 0, thinking_answer_room: Some(0), ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2291,7 +2291,7 @@ fn min_thinking_max_decides_with_the_context_room() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
@@ -2312,7 +2312,7 @@ fn min_thinking_max_decides_with_the_context_room() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -2353,7 +2353,7 @@ fn min_thinking_max_with_a_large_room_keeps_thinking() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
@@ -2374,7 +2374,7 @@ fn min_thinking_max_with_a_large_room_keeps_thinking() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -2415,7 +2415,7 @@ fn min_thinking_max_at_the_edge_uses_the_thinking_on_room() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
@@ -2436,7 +2436,7 @@ fn min_thinking_max_at_the_edge_uses_the_thinking_on_room() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -2468,7 +2468,7 @@ fn min_thinking_clamp_decides_with_the_clamped_count() {
             },
             ServiceOptions { clamp_max_tokens: true, min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 32768}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 32768}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1, 1, 1, 1]);
         assert_request(
@@ -2495,7 +2495,7 @@ fn min_thinking_both_fit_skips() {
             },
             ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1, 1, 1, 1]);
         assert_request(
@@ -2522,7 +2522,7 @@ fn min_thinking_only_the_thinking_off_plan_overflows_keeps_thinking() {
             },
             ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2549,7 +2549,7 @@ fn min_thinking_the_thinking_on_plan_overflows_keeps_the_old_refusal() {
             },
             ServiceOptions { min_thinking_tokens: 256, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2571,7 +2571,7 @@ fn min_thinking_the_thinking_on_plan_overflows_keeps_the_old_refusal() {
             },
             ServiceOptions { min_thinking_tokens: 0, ..ServiceOptions::default() },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 7}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: None, ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1]);
         assert_request(
@@ -2607,7 +2607,7 @@ fn min_thinking_max_with_an_overflowing_prompt_keeps_max_tokens_1_and_thinking()
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
@@ -2628,7 +2628,7 @@ fn min_thinking_max_with_an_overflowing_prompt_keeps_max_tokens_1_and_thinking()
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -2669,7 +2669,7 @@ fn min_thinking_max_where_only_the_off_plan_overflows() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
@@ -2690,7 +2690,7 @@ fn min_thinking_max_where_only_the_off_plan_overflows() {
                     max_spec: 7,
                     presence_penalty: 0.0,
                     non_thinking: None,
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 };
                 o
             },
@@ -2740,15 +2740,15 @@ fn qwen4_vendor_a_skipped_request_takes_the_non_thinking_defaults() {
                         max_spec: 7,
                         presence_penalty: 1.5,
                         non_thinking: None,
-                        output_sampling_preset: "none".into(),
+                        ..Default::default()
                     })),
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
             },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 3}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: Some(Box::new(ServerDefaults { temperature: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 1.5, non_thinking: None, output_sampling_preset: "none".into() })), output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 3}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: Some(Box::new(ServerDefaults { temperature: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 1.5, non_thinking: None, ..Default::default() })), ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1, 1, 1, 1]);
         assert_request(
@@ -2788,15 +2788,15 @@ fn qwen4_vendor_a_skipped_request_takes_the_non_thinking_defaults() {
                         max_spec: 7,
                         presence_penalty: 1.5,
                         non_thinking: None,
-                        output_sampling_preset: "none".into(),
+                        ..Default::default()
                     })),
-                    output_sampling_preset: "none".into(),
+                    ..Default::default()
                 },
                 min_thinking_tokens: 256,
                 ..ServiceOptions::default()
             },
         );
-        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 3, "temperature": 0.2}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: Some(Box::new(ServerDefaults { temperature: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 1.5, non_thinking: None, output_sampling_preset: "none".into() })), output_sampling_preset: "none".into() }; o }).unwrap();
+        let r = validate(r#"{"model": "crucible", "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "max_tokens": 256, "seed": 3, "temperature": 0.2}"#, "chat", &{ let mut o = opts("crucible"); o.defaults = ServerDefaults { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 0.0, non_thinking: Some(Box::new(ServerDefaults { temperature: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0, max_tokens: MaxDefault::Count(128), spec: 7, max_spec: 7, presence_penalty: 1.5, non_thinking: None, ..Default::default() })), ..Default::default() }; o }).unwrap();
         let (planned, ids, _) = s.plan(&r).unwrap();
         assert_eq!(ids, vec![10, 11, 12, 1, 1, 1, 1, 1]);
         assert_request(

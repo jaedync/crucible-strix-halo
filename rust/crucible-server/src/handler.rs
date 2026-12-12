@@ -438,7 +438,7 @@ impl<'s> Handler<'s> {
             if service.backend.fatal().truthy() {
                 return Err(ApiError::status("The engine stopped.", 503).into());
             }
-            let mut body = dict! {"status" => "ok"};
+            let mut body = dict! {"status" => "ok", "sampling_defaults" => sampling_defaults(service)};
             body.extend(health_counts(service));
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
@@ -457,7 +457,7 @@ impl<'s> Handler<'s> {
             .into_iter()
             .map(|name| {
                 Value::Dict(dict! {"id" => name, "object" => "model", "created" => 0i64, "owned_by" => "crucible",
-                "crucible_version" => version.as_str()})
+                "crucible_version" => version.as_str(), "sampling_defaults" => sampling_defaults(service)})
             })
             .collect();
         let body = dict! {"object" => "list", "crucible_version" => version.as_str(), "data" => data};
@@ -1113,6 +1113,10 @@ impl<'s> Handler<'s> {
         self.wire.jobs.push(next);
         Ok(Some(continuation))
     }
+}
+
+fn sampling_defaults(service: &Service) -> Value {
+    service.opt.defaults.sampling_info(service.default_thinking(), service.backend.model_info_vocab())
 }
 
 /// http.health_counts
