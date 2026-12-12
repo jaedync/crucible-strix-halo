@@ -11,6 +11,8 @@ use base64::Engine;
 use flate2::{write::ZlibEncoder, Compression, Crc};
 use std::io::Write;
 
+mod glm;
+
 fn settings(family: &str) -> VisionSettings {
     let mut startup = NativeStartup::new(vec![]);
     let NativeObj::Vision(v) = startup.vision_settings(Call::new(vec![]), family).unwrap() else { panic!() };

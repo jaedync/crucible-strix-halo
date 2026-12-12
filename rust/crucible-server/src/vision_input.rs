@@ -37,6 +37,9 @@ pub fn image_value(image: &VisionImage) -> Value {
     fields.insert("width".into(), Value::Int(image.width));
     fields.insert("digest".into(), Value::Str(image.digest.clone()));
     fields.insert("row_end".into(), Value::Bool(image.row_end));
+    if image.unit != vision::UNIT {
+        fields.insert("unit".into(), Value::Int(image.unit));
+    }
     fields.insert("rgb".into(), Value::Str(base64::engine::general_purpose::STANDARD.encode(&image.rgb)));
     let mut outer = crucible_chat::Dict::new();
     outer.insert(IMAGE_KEY.into(), Value::Dict(fields));
@@ -54,6 +57,11 @@ pub fn image_of_value(value: &Value) -> Option<VisionImage> {
         width: int("width")?,
         rgb: rgb.into(),
         digest: fields.get("digest")?.as_str()?.to_string(),
+        unit: match fields.get("unit") {
+            None | Some(Value::Int(vision::UNIT)) => vision::UNIT,
+            Some(Value::Int(vision::GLM_UNIT)) => vision::GLM_UNIT,
+            _ => return None,
+        },
         row_end: matches!(fields.get("row_end"), Some(Value::Bool(true))),
     })
 }

@@ -1291,6 +1291,7 @@ mod tests {
             height: 32,
             rgb: Arc::from(vec![0u8; 32 * 32 * 3]),
             digest: "abc".into(),
+            unit: crate::vision::UNIT,
             row_end: false,
         }];
         let opts = SubmitOptions::default(); // image_offsets is empty (len 0 != 1)

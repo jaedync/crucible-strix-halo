@@ -177,7 +177,7 @@ pub trait Startup {
     /// obj.name = value (backend.draft_detail, backend.ping_idle_seconds, server.daemon_threads)
     fn set_attr(&mut self, obj: &Self::Obj, name: &str, value: Value) -> R<()>;
     /// vision.VisionSettings(max_image_tokens=..., max_pixels=..., family=..., max_images=..., max_image_bytes=...);
-    /// family is "hy4", "qwen" or "flashnext".
+    /// family is "hy4", "qwen", "glm5next" or "flashnext".
     fn vision_settings(&mut self, call: Call<Self::Obj>, family: &str) -> R<Self::Obj>;
     /// api.ServerDefaults(**fields) of checked fields
     fn server_defaults(&mut self, defaults: &super::defaults::PyDefaults) -> R<Self::Obj>;

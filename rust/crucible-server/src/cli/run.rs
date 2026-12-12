@@ -718,7 +718,15 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             Err(raised) => return Err(Flow::Raise(raised)),
         }
         let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
-        let family_pixels = if is_hy4 { formats::HY4_MAX_PIXELS } else { formats::QWEN_MAX_PIXELS };
+        let (template, family_pixels) = if family.glm5next {
+            ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels)
+        } else if is_hy4 {
+            ("hy4", formats::HY4_MAX_PIXELS)
+        } else if family.qwen4 {
+            ("qwen", formats::QWEN_MAX_PIXELS)
+        } else {
+            ("flashnext", formats::QWEN_MAX_PIXELS)
+        };
         // The image tokens of one request must fit the context (review F2: no aggregate pixel cap otherwise).
         let call = Call::new(vec![])
             .kw("max_image_tokens", A::int(ctx))
@@ -734,13 +742,6 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
                     None => formats::VISION_MAX_IMAGE_BYTES,
                 }),
             );
-        let template = if is_hy4 {
-            "hy4"
-        } else if family.qwen4 || family.glm5next {
-            "qwen"
-        } else {
-            "flashnext"
-        };
         vision = Some(m.s.vision_settings(call, template).map_err(Flow::Raise)?);
     }
     let body_high = if vision_on { formats::VISION_BODY_MIB_MAX } else { 64 };

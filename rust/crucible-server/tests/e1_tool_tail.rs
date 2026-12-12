@@ -74,6 +74,7 @@ fn tool_replay_the_extension_skips_requests_that_it_cannot_help() {
         width: 16,
         rgb: std::sync::Arc::from(vec![0u8; 16 * 16 * 3]),
         digest: String::new(),
+        unit: crucible_server::vision::UNIT,
         row_end: false,
     }];
     changed.push(x);
