@@ -96,6 +96,7 @@ fn waves(addr: SocketAddr, c: usize, paced: bool) {
     );
 }
 
+#[allow(clippy::result_large_err)] // start_with_link requires the scheduler's unboxed error.
 fn with_server(step: Duration, f: impl FnOnce(SocketAddr) + std::panic::UnwindSafe) {
     let options = BatchOptions { streams: STREAMS, sink: Some(Arc::new(Quiet)), ..BatchOptions::default() };
     let backend =
