@@ -41,17 +41,17 @@ def add_unified_to_install_release(
     assets = {
         "server": (f"crucible-{tag}-linux-x86_64.gz", "server_binary_sha256", server_payload),
         "fn_plugin": (
-            f"libcrucible_flashnext-{tag}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            f"libcrucible_flashnext-{tag}-gfx1151-rocm10.2-linux-x86_64.so.gz",
             "flashnext_plugin_sha256",
             fn_plugin_payload,
         ),
         "q4_plugin": (
-            f"libcrucible_qwen4-{tag}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            f"libcrucible_qwen4-{tag}-gfx1151-rocm10.2-linux-x86_64.so.gz",
             "qwen4_plugin_sha256",
             q4_plugin_payload,
         ),
         "g5_plugin": (
-            f"libcrucible_glm5next-{tag}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            f"libcrucible_glm5next-{tag}-gfx1151-rocm10.2-linux-x86_64.so.gz",
             "glm5next_plugin_sha256",
             g5_plugin_payload,
         ),
@@ -86,17 +86,17 @@ def add_unified_to_update_release(
     assets = {
         "server": (f"crucible-{NEW}-linux-x86_64.gz", "server_binary_sha256", server_payload),
         "fn_plugin": (
-            f"libcrucible_flashnext-{NEW}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            f"libcrucible_flashnext-{NEW}-gfx1151-rocm10.2-linux-x86_64.so.gz",
             "flashnext_plugin_sha256",
             fn_plugin_payload,
         ),
         "q4_plugin": (
-            f"libcrucible_qwen4-{NEW}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            f"libcrucible_qwen4-{NEW}-gfx1151-rocm10.2-linux-x86_64.so.gz",
             "qwen4_plugin_sha256",
             q4_plugin_payload,
         ),
         "g5_plugin": (
-            f"libcrucible_glm5next-{NEW}-gfx1151-rocm7.2-linux-x86_64.so.gz",
+            f"libcrucible_glm5next-{NEW}-gfx1151-rocm10.2-linux-x86_64.so.gz",
             "glm5next_plugin_sha256",
             g5_plugin_payload,
         ),
@@ -327,9 +327,9 @@ class ReleaseEngineUnifiedTest(tre.Fixture):
         self.assertEqual(r.returncode, 0, r.stderr)
 
         srv_gz = out / f"crucible-{tre.TAG}-linux-x86_64.gz"
-        fn_gz = out / f"libcrucible_flashnext-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
-        q4_gz = out / f"libcrucible_qwen4-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
-        g5_gz = out / f"libcrucible_glm5next-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
+        fn_gz = out / f"libcrucible_flashnext-{tre.TAG}-gfx1151-rocm10.2-linux-x86_64.so.gz"
+        q4_gz = out / f"libcrucible_qwen4-{tre.TAG}-gfx1151-rocm10.2-linux-x86_64.so.gz"
+        g5_gz = out / f"libcrucible_glm5next-{tre.TAG}-gfx1151-rocm10.2-linux-x86_64.so.gz"
         for gz, raw in ((srv_gz, server_bin), (fn_gz, fn_so), (q4_gz, q4_so), (g5_gz, g5_so)):
             self.assertTrue(gz.is_file(), f"missing {gz}")
             with gzip.open(gz, "rb") as f:
@@ -377,14 +377,14 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
 
             dist = root / "dist"
             dist.mkdir()
-            stem = "crucible-engine-v0.43.0-gfx1151-rocm7.2-linux-x86_64"
+            stem = "crucible-engine-v0.43.0-gfx1151-rocm10.2-linux-x86_64"
             srv = dist / "crucible-v0.43.0-linux-x86_64.gz"
             srv_raw_sha = _write_gz(srv, b"server-bytes")
-            g5 = dist / "libcrucible_glm5next-v0.43.0-gfx1151-rocm7.2-linux-x86_64.so.gz"
+            g5 = dist / "libcrucible_glm5next-v0.43.0-gfx1151-rocm10.2-linux-x86_64.so.gz"
             g5_raw_sha = _write_gz(g5, b"glm5next-plugin-bytes")
             needs = dist / f"{stem}.needs"
             needs.write_text(
-                f"format 1\ntag v0.43.0\ncommit {commit}\narch gfx1151\nrocm 7.2\n"
+                f"format 1\ntag v0.43.0\ncommit {commit}\narch gfx1151\nrocm 10.2\n"
                 f"server_binary_sha256 {srv_raw_sha}\n"
                 f"glm5next_plugin_sha256 {g5_raw_sha}\n"
             )
@@ -530,7 +530,27 @@ class VersionGateAssetsChecksumTest(unittest.TestCase):
                 env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("10.2.0-full", r2.stdout)
             self.assertFalse(target.exists())
+
+            r_bad_rocm = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--rocm-dir", str(Path(td) / "no-such-rocm"), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
+            )
+            self.assertEqual(r_bad_rocm.returncode, 2, r_bad_rocm.stdout + r_bad_rocm.stderr)
+
+            rocm_dir = Path(td) / "fake-rocm"
+            rocm_dir.mkdir()
+            r_rocm = subprocess.run(
+                ["bash", str(ROOT / "tools/build_release_plugins.sh"), "--out", str(target),
+                 "--rocm-dir", str(rocm_dir), "--dry-run"],
+                capture_output=True, text=True, check=False,
+                env={"PATH": "/usr/bin:/bin", "CONTAINER_RUNTIME": "podman"},
+            )
+            self.assertEqual(r_rocm.returncode, 0, r_rocm.stdout + r_rocm.stderr)
+            self.assertIn("rocm-dir:", r_rocm.stdout)
 
 
 if __name__ == "__main__":

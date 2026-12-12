@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.6` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.7` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -175,9 +175,11 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.6)
+## Latest measured highlights (v0.43.2 to v0.44.7)
 
 Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile) on `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
+
+- **ROCm 10.2.0 and unified `MoeSgStageKernel<1..4>` (As of `v0.44.7`, `CRUCIBLE_PLE_HOST=1`, `--prefill 4096 --n 128`, vs `v0.44.6`):** `code_5079` MTP prefill `3,835.0 tok/s` (`+3.11%`) and decode `122.53 tok/s` (`+0.54%`); `prose_3669` AR prefill `3,836.2 tok/s` (`+1.82%`) and decode `69.57 tok/s` (`+0.22%`); `code_43441` MTP prefill `3,850.2 tok/s` (`+1.83%`); `CRUCIBLE_EXACT=1` stays `0.000000` bit-exact (`bytes_equal=True`).
 
 - **Long-context MTP and decode (As of `v0.44.6`, `--prefill 4096 --n 128`, default `--mtp-prefix 0`, stacked ABBA vs `v0.44.5`, `0.000000` bit-exact):** `code_130323` `115.91 tok/s` decode (`+51.08%`, `2/2`, `79.2%` accept); `code_43441` `114.97 tok/s` decode (`+11.77%`, `4/4`, `3,903.0 tok/s` full-prefix prefill); `code_5079` `123.83 tok/s` decode (`+4.88%`, `4/4`); `prose_3669` AR (`--spec 0`) `70.11 tok/s` (`+3.94%`, `4/4`).
 - **Cold prefill (As of `v0.44.5`, `--prefill 4096 --mtp-prefix 4096`, `0.000000` bit-exact):** `code_43441` `4,048.3 tok/s` (`6/6`), `code_5079` `3,880.3 tok/s` (`5/6`), `prose_3669` `3,816.5 tok/s` (`4/4`).

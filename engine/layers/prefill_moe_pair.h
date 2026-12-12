@@ -69,10 +69,18 @@ template<int RM,int MUT> __device__ __forceinline__ void PrefillMoePairEpilogue(
 // Gate and up of one expert have the same K and rows, so both sides take the
 // same branch and the same barriers.
 // TOP is the kernel's RM. TOP 6 uses MoeWindowBody, the body of
-// PrefillMoeFxKernel<6> (MoeLiveWindowBody): with PrefillWideBody the
-// compiler put part of the decode before the A loads of the 6-tile K4, K5
-// and K6 loops and waited for all loads at the loop top (vmcnt(0)); the
-// 4.05 engine then lost about 50 ms per 4,096 rows (findings section 11).
+// PrefillMoeFxKernel<6> (MoeLiveWindowBody): with PrefillWideBody, clang 22
+// waited on vmcnt(0) at the 6-tile loop top (losing ~50 ms per 4,096 rows on
+// 4.05, findings section 11). On clang 24 (ROCm 10.2), TOP 4 also uses
+// MoeWindowBody because PrefillWideBody spills 1,476-1,952 B under
+// waves_per_eu(6). Guard TOP 4 to clang >= 24: clang 22 already has 0 B
+// scratch in TOP 4, and instantiating MoeWindowBody for TOP 4 on clang 22
+// perturbs PrefillMoePairKernel<6, 6, 0>.
+#if defined(__clang_major__) && __clang_major__ >= 24
+#define MOE_PAIR_TOP4_WINDOW 1
+#else
+#define MOE_PAIR_TOP4_WINDOW 0
+#endif
 template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void PrefillMoePairItem(const PrefillMoe& a,
     const Exl3GemmJob& j, Exl3GemmItem it, int side, uint32_t* lds) {
   if constexpr (RM>1) {
@@ -82,7 +90,8 @@ template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void Prefil
   it.b0-=side*4*kMoeNb;
   GemmF8 acc[kMoeNb*RM];
 #if CRUCIBLE_MOE_WINDOW_PROBE
-  if constexpr (TOP==6)
+  // Use MoeWindowBody for TOP==4 on clang >= 24: PrefillWideBody spills 1,476-1,952 B on clang 24 under waves_per_eu(6).
+  if constexpr (TOP==6 || (MOE_PAIR_TOP4_WINDOW && TOP==4))
     MoeWindowBody<K,RM,(RM<3 ? RM : 3),false,false,true>(j,it,lds,acc);
   else
 #endif

@@ -5,7 +5,7 @@ Run these commands from the repository root.
 
 ## Requirements
 
-The tested GPU uses gfx1151, Linux, and ROCm 7.2.4.
+The tested GPU uses gfx1151, Linux, and ROCm 10.2 (ROCm 7.2.4 also builds cleanly).
 The engine requires a HIP compiler with C++20 support and POSIX threads.
 Other GPU targets and ROCm versions are not qualified.
 

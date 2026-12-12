@@ -122,8 +122,8 @@ class PinBuilderTest(Base):
 class ShippedPinTest(unittest.TestCase):
     def test_the_pin_in_the_repo_is_complete_and_safe(self):
         pin = runtime.load_pin(runtime.PIN_FILE.parent / "runtime-pin.json")
-        self.assertEqual(pin["rocm"], "10.1")
-        self.assertEqual(pin["hip"], "7.16.26385")
+        self.assertEqual(pin["rocm"], "10.2")
+        self.assertEqual(pin["hip"], "7.17.26434")
         self.assertTrue(pin["url"].startswith("https://stable.repo.amd.com/"))
         tos = [m["to"] for m in pin["members"]]
         self.assertIn("lib/libamdhip64.so.7", tos)

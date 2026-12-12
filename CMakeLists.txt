@@ -27,7 +27,9 @@ set(CRUCIBLE_PREFIX_MAP_FLAGS
 )
 add_compile_options(${CRUCIBLE_PREFIX_MAP_FLAGS})
 
-set(CRUCIBLE_LINK_RPATH "")
+# ROCm 10.2's default rocm.cfg passes -frtlib-add-rpath; disable it when CRUCIBLE_EMBED_RPATH=OFF so
+# portable release binaries carry zero build-host RUNPATH entries (m3c_link_gate.sh).
+set(CRUCIBLE_LINK_RPATH "-fno-rtlib-add-rpath")
 if(CRUCIBLE_EMBED_RPATH)
   set(CRUCIBLE_LINK_RPATH "-Wl,-rpath,${ROCM_PATH}/lib")
 endif()
@@ -92,6 +94,12 @@ target_compile_definitions(qsa_union_stage_test PRIVATE
 )
 target_compile_options(qsa_union_stage_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME qsa_union_stage_test COMMAND qsa_union_stage_test)
+
+add_executable(qwen4_moe_sg_stage_test tests/qwen4_moe_sg_stage_test.cpp)
+target_link_libraries(qwen4_moe_sg_stage_test PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(qwen4_moe_sg_stage_test PRIVATE QWEN4_MODEL_TARGET=1)
+target_compile_options(qwen4_moe_sg_stage_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME qwen4_moe_sg_stage_test COMMAND qwen4_moe_sg_stage_test)
 
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)

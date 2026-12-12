@@ -1,11 +1,13 @@
 // Standalone stream-grid decode MoE kernel translation unit for modular CMake + Ninja builds (zero -fgpu-rdc).
-// Owns MoeSgKernel (R=1..8, modes 3 and 12), MoeSgCheckGrids, LaunchMoeSgModeModular, and
-// DecodeMoeSgLookaheadInit (TU-local g_lookahead for LookaheadHold).
+// Owns MoeSgKernel (R=1..8, modes 3, 12 and 13), MoeSgStageKernel (R=1..4, mode 13), MoeSgCheckGrids,
+// MoeSgStageCheckGrids, LaunchMoeSgModeModular, LaunchMoeSgStageModeModular, and DecodeMoeSgLookaheadInit
+// (TU-local g_lookahead for LookaheadHold).
 #define MODULAR_BUILD 1
 #define MODULAR_DECODE_MOE_SG_TU 1
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 
 #include "moe_sg.h"
+#include "moe_sg_stage.h"
 
 namespace crucible {
 namespace {
@@ -24,6 +26,15 @@ void LaunchMoeSgModeModular(int R, int mode, const LinJob* gu, const LinJob* dn,
     case 6: MoeSgModeLaunch<6>(mode, gu, dn, ctl, pass_rows); break;
     case 7: MoeSgModeLaunch<7>(mode, gu, dn, ctl, pass_rows); break;
     default: MoeSgModeLaunch<8>(mode, gu, dn, ctl, pass_rows); break;
+  }
+}
+
+void LaunchMoeSgStageModeModular(int R, int mode, const MoeSgStageArgs& a) {
+  switch (R) {
+    case 1: MoeSgStageModeLaunch<1>(mode, a); break;
+    case 2: MoeSgStageModeLaunch<2>(mode, a); break;
+    case 3: MoeSgStageModeLaunch<3>(mode, a); break;
+    default: MoeSgStageModeLaunch<4>(mode, a); break;
   }
 }
 }  // namespace crucible

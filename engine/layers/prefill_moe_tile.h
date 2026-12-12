@@ -1593,9 +1593,16 @@ __device__ __forceinline__ void PcFatPairEpilogue(const PrefillMoe& a, int e, in
 #ifdef QWEN4_MODEL_TARGET
     if constexpr (MUT != kPcMutNoOut) {
       __syncthreads();
+#if defined(__clang_major__) && __clang_major__ >= 24
+      // Fresh PcTid() after PcFatConsume so clang 24 does not keep the epilogue's t live across the K-loop
+      // (eliminates 772 B/lane, 848 VGPR spills in PrefillMoePcFatPairKernel<5..8> on Qwen4).
+      const int te = PcTid();
+#else
+      const int te = t;
+#endif
 #pragma unroll
       for (int p = 0; p < 2; ++p) {
-        const int idx = t + p * 256, kb = idx >> 6, lr = (idx >> 1) & 31, half8 = idx & 1;
+        const int idx = te + p * 256, kb = idx >> 6, lr = (idx >> 1) & 31, half8 = idx & 1;
         const int row = row0 + lr;
         if (row < M) {
           *reinterpret_cast<uint4*>(xd + PackedIndex(row, b0 * 16 + kb * 16 + half8 * 8, M)) =
@@ -1729,16 +1736,30 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
         }
       }
     }
-    if (PcTid() == 0)
+    if (PcTid() == 0) {
       while ((__hip_atomic_load(a.fx_ready + g / per, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) & 0xffff) < target)
         __builtin_amdgcn_s_sleep(1);
+#if defined(__clang_major__) && __clang_major__ >= 24
+      // Pack unit index (g / per) and epilogue row count into LDS `claim` so g, j.M and it.m0 stay
+      // dead across PcProduce and PcFatPairItem, eliminating clang 24 SGPR/VGPR spills on Qwen4.
+      if constexpr (RING || PROD) {
+        const int rem = j.M > it.m0 ? j.M - it.m0 : 0;
+        const int rounds = min(kTileRm / 2, (rem + 31) >> 5);
+        claim = (g / per) | (rounds << 24);
+      }
+#endif
+    }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if constexpr (PROD) {
       Exl3GemmJob jp = j;
       int m0_prod = it.m0;
       if constexpr (RING) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+        const int u = PrefillUniform(claim) & 0xffffff;
+#else
         const int u = g / per;
+#endif
         jp.x = PrefillUniform(a.xg) + ((size_t)(u & (kPcRingUnits - 1)) * 2 + side) * kTileRows * kHidden;
         jp.M = min(kTileRows, j.M - it.m0);
         jp.Xrows = kTileRows;
@@ -1755,7 +1776,11 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
         PcProduce<K, 2, D, MUT, PRIO>(jp, m0_prod, it.b0, lds, w - P0, xp);
       });
 #ifdef QWEN4_MODEL_TARGET
+#if defined(__clang_major__) && __clang_major__ >= 24
+      PcEpilogueIdle<FAT && MUT != kPcMutNoOut>((PrefillUniform(claim) >> 24) * 32, 0);
+#else
       PcEpilogueIdle<FAT && MUT != kPcMutNoOut>(j.M, it.m0);
+#endif
 #else
       PcEpilogueIdle<false>(j.M, it.m0);
 #endif
@@ -1787,7 +1812,11 @@ __device__ __forceinline__ void PcPairLoop(const PrefillMoe& a, int lead, uint32
     }
     __syncthreads();
     if constexpr (RING) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+      if (PcTid() == 0) atomicAdd(a.fx_ready + (claim & 0xffffff), 1 << 16);
+#else
       if (PcTid() == 0) atomicAdd(a.fx_ready + g / per, 1 << 16);
+#endif
     }
   }
 }

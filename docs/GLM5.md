@@ -81,6 +81,14 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 
 Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, greedy `T=0`) with `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`).
 
+### v0.44.7 (ROCm 10.2.0, prefill turbo, fused MoE/mHC, and reserved checkpoints)
+
+As of `v0.44.7` (ROCm 10.2.0 native runtime on `gfx1151`), GLM-5.3-Flash adds reserved pinned frontier buffers (`--slot-checkpoints 1`, PR `#64`), MALL-strip `K=6` prefill, 256-row split MoE prefill, Split-V KDA WY prefill, `BQ=2` FlashMLA prefill, and fused FP16 grouped MoE combine with the FP16 mHC update:
+
+- **Prefill (vs `v0.44.6`):** `pf_2048` `550.13` to `559.70 tok/s` (`+1.74%`), `pf_16384` (`--prefill 4096`) `556.62` to `564.97 tok/s` (`+1.50%`), `pf_32768` `531.78` to `534.33 tok/s` (`+0.48%`).
+- **Decode (vs `v0.44.6`):** 4-stream `c4_mtp3` `38.95` to `41.67 tok/s` (`+6.98%`); `C=1 AR >2K` `14.49` to `14.74 tok/s` (`+1.73%`); `C=1 AR <=2K` `15.45 tok/s`.
+- **Parity and register gates (`gfx1151`, As of `v0.44.7`):** `CRUCIBLE_EXACT=1` stays `100%` exact vs `v0.44.6` across `c1_ar_le2k`, `c1_ar_gt2k`, `c1_mtp3_code`, `c4_mtp3`, and prefix cache `tok0`; `159/159` `libcrucible_glm5next.so` kernels report `SCRATCH=0, VSPILL=0, SSPILL=0` on both ROCm 10.2.0 and ROCm 7.2.4.
+
 ### v0.44.6 (prefill turbo and decode turbo)
 
 As of `v0.44.6`, GLM-5.3-Flash adds 4-wave `NB=2` MoE WMMA, clamped FP16 prefill streams, `BQ=8` DSA scoring, 3-WG/CU MoE decode, zero-barrier EXL3 `StreamGemv`, split-head BF16 KDA decode, and device-chained adaptive MTP:

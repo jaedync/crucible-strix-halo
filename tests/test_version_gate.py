@@ -57,9 +57,9 @@ def make_tagged_repo(root: Path, tag: str = "v0.34.0") -> tuple[Path, str]:
 
 def make_assets(root: Path, tag: str, commit: str, *, manifest_tag: str | None = None, sums_ok: bool = True) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    stem = f"crucible-engine-{tag}-gfx1151-rocm7.2-linux-x86_64"
+    stem = f"crucible-engine-{tag}-gfx1151-rocm10.2-linux-x86_64"
     needs = root / f"{stem}.needs"
-    needs.write_text(f"format 1\ntag {manifest_tag or tag}\ncommit {commit}\narch gfx1151\nrocm 7.2\n")
+    needs.write_text(f"format 1\ntag {manifest_tag or tag}\ncommit {commit}\narch gfx1151\nrocm 10.2\n")
     digest = hashlib.sha256(needs.read_bytes()).hexdigest() if sums_ok else "0" * 64
     (root / "SHA256SUMS").write_text(f"{digest}  {needs.name}\n")
     return root
@@ -137,3 +137,66 @@ def test_manifest_wrong_tag_and_stale_sha256sums_fail(tmp_path):
     problems = version_gate.check_manifest("v0.34.0", repo, assets)
     assert any("tag" in p and "v0.33.9" in p for p in problems)
     assert any("SHA256SUMS" in p for p in problems)
+
+
+def test_manifest_with_compat_series_passes_and_rejects_stray_or_tampered_compat(tmp_path):
+    import gzip
+
+    repo, commit = make_tagged_repo(tmp_path / "pub", "v0.44.7")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+
+    def write_gz(path: Path, data: bytes) -> str:
+        with gzip.GzipFile(path, "wb", mtime=0) as gz:
+            gz.write(data)
+        return hashlib.sha256(data).hexdigest()
+
+    def write_sums(paths: list[Path]) -> None:
+        lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in sorted(paths, key=lambda x: x.name)]
+        (dist / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+
+    eng_sha = write_gz(dist / "crucible-engine-v0.44.7-gfx1151-rocm10.2-linux-x86_64.gz", b"engine-bytes")
+    write_gz(dist / "crucible-engine-v0.44.7-gfx1151-rocm7.2-linux-x86_64.gz", b"engine-bytes")
+    srv_sha = write_gz(dist / "crucible-v0.44.7-linux-x86_64.gz", b"server-bytes")
+    fn_sha = write_gz(dist / "libcrucible_flashnext-v0.44.7-gfx1151-rocm10.2-linux-x86_64.so.gz", b"fn-bytes")
+    write_gz(dist / "libcrucible_flashnext-v0.44.7-gfx1151-rocm7.2-linux-x86_64.so.gz", b"fn-bytes")
+
+    p_needs = dist / "crucible-engine-v0.44.7-gfx1151-rocm10.2-linux-x86_64.needs"
+    c_needs = dist / "crucible-engine-v0.44.7-gfx1151-rocm7.2-linux-x86_64.needs"
+    body = (
+        f"format 1\ntag v0.44.7\ncommit {commit}\narch gfx1151\nrocm {{series}}\n"
+        f"binary_sha256 {eng_sha}\nserver_binary_sha256 {srv_sha}\nflashnext_plugin_sha256 {fn_sha}\n"
+    )
+    p_needs.write_text(body.format(series="10.2"))
+    c_needs.write_text(body.format(series="7.2"))
+
+    all_files = [
+        p_needs, c_needs,
+        dist / "crucible-engine-v0.44.7-gfx1151-rocm10.2-linux-x86_64.gz",
+        dist / "crucible-engine-v0.44.7-gfx1151-rocm7.2-linux-x86_64.gz",
+        dist / "crucible-v0.44.7-linux-x86_64.gz",
+        dist / "libcrucible_flashnext-v0.44.7-gfx1151-rocm10.2-linux-x86_64.so.gz",
+        dist / "libcrucible_flashnext-v0.44.7-gfx1151-rocm7.2-linux-x86_64.so.gz",
+    ]
+    write_sums(all_files)
+    assert version_gate.check_manifest("v0.44.7", repo, dist) == []
+    assert version_gate.check_manifest("v0.44.7", repo, p_needs) == []
+
+    # Truly unmanifested stray file must still fail.
+    stray = dist / "stray-extra.gz"
+    write_gz(stray, b"stray")
+    write_sums(all_files + [stray])
+    stray_problems = version_gate.check_manifest("v0.44.7", repo, dist)
+    assert any("unmanifested asset stray-extra.gz" in p for p in stray_problems), stray_problems
+    stray.unlink()
+
+    # Orphan compat .gz without its compat .needs manifest must fail as unmanifested.
+    write_sums([p for p in all_files if p != c_needs])
+    orphan_problems = version_gate.check_manifest("v0.44.7", repo, dist)
+    assert any("unmanifested asset crucible-engine-v0.44.7-gfx1151-rocm7.2-linux-x86_64.gz" in p for p in orphan_problems), orphan_problems
+
+    # Tampered compat .needs with a different binary_sha256 than primary must fail.
+    c_needs.write_text(body.format(series="7.2").replace(eng_sha, "0" * 64))
+    write_sums(all_files)
+    mismatch_problems = version_gate.check_manifest("v0.44.7", repo, dist)
+    assert any("differ from primary" in p for p in mismatch_problems), mismatch_problems

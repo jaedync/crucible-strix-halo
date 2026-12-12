@@ -1157,10 +1157,10 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormStreamsF16Ke
   }
 }
 
-// Clamped IEEE-754 RNE FP16-stream 1-block-per-token fused mHC residual + branch update (m == 4, d % 4 == 0).
-// Cuts PostResUpdate DRAM traffic ~4.8x vs T*4 FP32 blocks (off under CRUCIBLE_EXACT=1!). Grid: T, Block: 256. SCRATCH=0.
-__global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateFusedStreamsF16Kernel(
-    const __half* __restrict__ streams_f16_txmxd, const float* __restrict__ sublayer_txd,
+// Keep the same FP32 FMA order and the same final FP16 clamp for both sources of the branch value.
+template <class LoadBranch>
+__device__ __forceinline__ void Glm5NextMhcPostResUpdateF16Body(
+    const __half* __restrict__ streams_f16_txmxd, LoadBranch load_branch,
     const float* __restrict__ h_res_txmxm, const float* __restrict__ h_post_txm,
     int T, int d, __half* __restrict__ out_streams_f16_txmxd) {
   const int t = static_cast<int>(blockIdx.x);
@@ -1168,7 +1168,6 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateFusedStreamsF16Ke
 
   const size_t du = static_cast<size_t>(d);
   const __half* st = streams_f16_txmxd + static_cast<size_t>(t) * (4u * du);
-  const float* sub = sublayer_txd + static_cast<size_t>(t) * du;
   const float* hr = h_res_txmxm + static_cast<size_t>(t) * 16u;
   const float* hp = h_post_txm + static_cast<size_t>(t) * 4u;
   __half* dst = out_streams_f16_txmxd + static_cast<size_t>(t) * (4u * du);
@@ -1184,7 +1183,6 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateFusedStreamsF16Ke
   const uint2* s1 = reinterpret_cast<const uint2*>(st + du);
   const uint2* s2 = reinterpret_cast<const uint2*>(st + 2u * du);
   const uint2* s3 = reinterpret_cast<const uint2*>(st + 3u * du);
-  const float4* sb = reinterpret_cast<const float4*>(sub);
   uint2* d0 = reinterpret_cast<uint2*>(dst);
   uint2* d1 = reinterpret_cast<uint2*>(dst + du);
   uint2* d2 = reinterpret_cast<uint2*>(dst + 2u * du);
@@ -1197,7 +1195,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateFusedStreamsF16Ke
   };
 
   for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
-    const float4 u = sb[i];
+    const float4 u = load_branch(t, i);
     const uint2 w0 = s0[i], w1 = s1[i], w2 = s2[i], w3 = s3[i];
     const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&w0.x));
     const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&w0.y));
@@ -1225,6 +1223,18 @@ __global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateFusedStreamsF16Ke
                   fmaf(r33, b3.x, fmaf(r23, b2.x, fmaf(r13, b1.x, fmaf(r03, b0.x, p3 * u.z)))),
                   fmaf(r33, b3.y, fmaf(r23, b2.y, fmaf(r13, b1.y, fmaf(r03, b0.y, p3 * u.w)))));
   }
+}
+
+// Clamped IEEE-754 RNE FP16-stream 1-block-per-token fused mHC residual + branch update (m == 4, d % 4 == 0).
+// Cuts PostResUpdate DRAM traffic ~4.8x vs T*4 FP32 blocks (off under CRUCIBLE_EXACT=1!). Grid: T, Block: 256. SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextMhcPostResUpdateFusedStreamsF16Kernel(
+    const __half* __restrict__ streams_f16_txmxd, const float* __restrict__ sublayer_txd,
+    const float* __restrict__ h_res_txmxm, const float* __restrict__ h_post_txm,
+    int T, int d, __half* __restrict__ out_streams_f16_txmxd) {
+  auto load = [=](int t, int i) {
+    return reinterpret_cast<const float4*>(sublayer_txd + static_cast<size_t>(t) * d)[i];
+  };
+  Glm5NextMhcPostResUpdateF16Body(streams_f16_txmxd, load, h_res_txmxm, h_post_txm, T, d, out_streams_f16_txmxd);
 }
 
 // Clamped FP16-stream mHC collapse mean (1/4 across streams -> FP32 out[T, d]). Grid: T, Block: 256. SCRATCH=0.

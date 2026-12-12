@@ -192,6 +192,7 @@ fn hip_soname_major(name: &str) -> Option<u32> {
 fn version_from_hip_lib(name: &str) -> Option<&'static str> {
     let rest = name.strip_prefix("libamdhip64.so.")?;
     match rest {
+        "7.17.26434" => Some("10.2"),
         "7.16.26385" => Some("10.1"),
         "7.2.53211" => Some("7.2.4"),
         _ => None,
@@ -530,11 +531,11 @@ mod tests {
     #[test]
     fn embedded_runtime_pin_parses_and_matches_python_pin_id() {
         let pin = parse_pin(EMBEDDED_RUNTIME_PIN_JSON).expect("parse embedded runtime-pin.json");
-        assert_eq!(pin.rocm, "10.1");
+        assert_eq!(pin.rocm, "10.2");
         assert!(pin.url.starts_with("https://"));
         assert!(!pin.members.is_empty());
         assert!(pin.members.iter().any(|m| m.to == "lib/libamdhip64.so.7"));
-        assert_eq!(pin_id(&pin), "4e20ff6d89e61fcb7aed9f2dbe1c5c24736f2bdbaaad7016aa802805b4c617e8");
+        assert_eq!(pin_id(&pin), "f49ee07b8eea85d75ede6b9a83b47e95d668b9c21be358e027744ac3f6a6c75a");
     }
 
     #[test]
@@ -559,9 +560,14 @@ mod tests {
 
     #[test]
     fn kfd_and_rocm_classification() {
+        assert_eq!(classify_rocm_version("10.2.0"), "current");
         assert_eq!(classify_rocm_version("10.1.0"), "current");
         assert_eq!(classify_rocm_version("7.2.4"), "tested");
         assert_eq!(classify_rocm_version("6.4.0"), "other");
+        assert_eq!(version_from_hip_lib("libamdhip64.so.7.17.26434"), Some("10.2"));
+        assert_eq!(version_from_hip_lib("libamdhip64.so.7.16.26385"), Some("10.1"));
+        assert_eq!(version_from_hip_lib("libamdhip64.so.7.2.53211"), Some("7.2.4"));
+        assert_eq!(hip_soname_major("libamdhip64.so.7.17.26434"), Some(7));
         assert_eq!(hip_soname_major("libamdhip64.so.7.16.26385"), Some(7));
         assert_eq!(hip_soname_major("libamdhip64.so.7.bak"), None);
 

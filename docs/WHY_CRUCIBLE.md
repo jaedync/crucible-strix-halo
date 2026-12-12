@@ -56,7 +56,7 @@ When `./crucible setup --private-runtime yes` runs:
 - Setup requires no root privileges and touches no system packages.
 - `./crucible uninstall` removes the private runtime folder cleanly.
 
-Supported system ROCm installations (`10.1` or newer, and `7.2.4`) work directly without the private download.
+Supported system ROCm installations (`10.2`, `10.1` or newer, and `7.2.4`) work directly without the private download.
 
 ## 4. Unified Memory, GTT, and CMA Layout
 

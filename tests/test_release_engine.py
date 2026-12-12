@@ -25,7 +25,7 @@ CC = shutil.which("cc") or shutil.which("gcc")
 READELF = shutil.which("readelf")
 TAG = "v9.9.9"
 COMMIT = "a" * 40
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64"
+STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
 
 
 def sha256_file(p):
@@ -215,6 +215,42 @@ class LibraryListTest(Fixture):
         for d in (a, b):
             self.assertEqual(self.tool(*self.release_args(binary, d, "--rocm-path", str(rocm))).returncode, 0)
         self.assertEqual((a / "SHA256SUMS").read_text(), (b / "SHA256SUMS").read_text())
+
+    def test_compat_series_emits_identical_gz_and_alias_manifest(self):
+        binary, rocm = self.world()
+        srv = self.t / "crucible-server"
+        fn = self.t / "libcrucible_flashnext.so"
+        shutil.copyfile(binary, srv)
+        shutil.copyfile(binary, fn)
+        out = self.t / "dist-compat"
+        args = self.release_args(binary, out, "--rocm-path", str(rocm)) + [
+            "--server-binary", str(srv),
+            "--flashnext-plugin", str(fn),
+            "--compat-series", "7.2",
+        ]
+        r = self.tool(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p_eng = out / f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64.gz"
+        c_eng = out / f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64.gz"
+        p_fn = out / f"libcrucible_flashnext-{TAG}-gfx1151-rocm10.2-linux-x86_64.so.gz"
+        c_fn = out / f"libcrucible_flashnext-{TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
+        srv_gz = out / f"crucible-{TAG}-linux-x86_64.gz"
+        p_needs = out / f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64.needs"
+        c_needs = out / f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64.needs"
+        for path in (p_eng, c_eng, p_fn, c_fn, srv_gz, p_needs, c_needs):
+            self.assertTrue(path.is_file(), path.name)
+        self.assertEqual(p_eng.read_bytes(), c_eng.read_bytes())
+        self.assertEqual(p_fn.read_bytes(), c_fn.read_bytes())
+        self.assertIn("rocm 10.2\n", p_needs.read_text())
+        self.assertIn("rocm 7.2\n", c_needs.read_text())
+        self.assertEqual(
+            p_needs.read_text().replace("rocm 10.2\n", "rocm 7.2\n"),
+            c_needs.read_text(),
+        )
+        sums = (out / "SHA256SUMS").read_text()
+        for path in (p_eng, c_eng, p_fn, c_fn, srv_gz, p_needs, c_needs):
+            self.assertIn(f"  {path.name}\n", sums)
+        self.assertEqual(sh(["sha256sum", "-c", "SHA256SUMS"], cwd=out).returncode, 0)
 
     def strix_machine(self):
         """The read-only machine checks of install.sh see a Strix Halo machine with a free disk, not the test host
@@ -533,6 +569,13 @@ class PinTest(Fixture):
         r = self.tool(*self.release_args(self.make_elf(), out))
         self.assertEqual(r.returncode, 2)
         self.assertTrue((out / "keep").exists())
+
+    def test_compat_series_rejects_bad_or_primary_series(self):
+        eng = self.make_elf()
+        for bad in ("10.2", "../7.2", "rocm7.2", ""):
+            r = self.tool(*self.release_args(eng, self.t / f"bad-{abs(hash(bad))}"), "--compat-series", bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("--compat-series", r.stderr)
 
 
 class EngineReleaseRecordTest(unittest.TestCase):

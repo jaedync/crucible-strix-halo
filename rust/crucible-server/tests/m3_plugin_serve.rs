@@ -224,7 +224,7 @@ fn unified_crucible_binary_reports_version_and_help() {
     let check = Command::new(bin).args(["setup", "--check"]).output().expect("run crucible setup --check");
     assert!(check.status.success(), "stderr={}", String::from_utf8_lossy(&check.stderr));
     let ctxt = String::from_utf8_lossy(&check.stdout);
-    assert!(ctxt.contains("Host memory:") && ctxt.contains("Pinned fallback runtime: ROCm 10.1"), "out={ctxt}");
+    assert!(ctxt.contains("Host memory:") && ctxt.contains("Pinned fallback runtime: ROCm 10.2"), "out={ctxt}");
 
     let dir = std::env::temp_dir().join(format!("crucible-m3b-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -82,10 +82,11 @@ struct Glm5NextMoeDedupBucket {
 inline constexpr int kGlm5NextMoeDedupMaxTokens = 16;
 inline constexpr int kGlm5NextMoeDedupMaxBuckets = 128;  // kGlm5NextMoeDedupMaxTokens * 8 experts/tok
 inline constexpr int kGlm5NextMoeChunkTokens = 4096;
-inline constexpr int kGlm5NextMlaPrefillChunk = 256;
+inline constexpr int kGlm5NextMlaPrefillChunk = kGlm5NextDefaultMlaPrefillChunk;  // 1024 (cuts W_uk/W_uv DRAM reads 4x!)
 inline constexpr int kGlm5NextDsaScoreBatch = 64;
 inline constexpr int kGlm5NextMaxMoeTasksPerBucket = 36864;
-inline constexpr int kGlm5NextMaxMoeTasks = 4 * kGlm5NextMaxMoeTasksPerBucket;
+inline constexpr int kGlm5NextMoeTaskBuckets = 6;  // [0:guh_lo, 1:guh_hi, 2:gui, 3:dnh_lo, 4:dnh_hi, 5:dni]
+inline constexpr int kGlm5NextMaxMoeTasks = kGlm5NextMoeTaskBuckets * kGlm5NextMaxMoeTasksPerBucket;
 
 struct Glm5NextKdaSlotState {
   float* conv_state = nullptr;            // [kda_short_conv_kernel - 1, 3 * KdaProjWidth()] FP32
@@ -642,8 +643,8 @@ struct Glm5NextDeviceWorkspace {
   int* moe_tok_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_exp_of_row = nullptr;      // [moe_chunk * top_k]
   int* moe_row_of_tk = nullptr;       // [moe_chunk * top_k]
-  Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks] (4 slices of kGlm5NextMaxMoeTasksPerBucket)
-  int* moe_task_counts = nullptr;            // [4 + 2 * 512]: bucket counts 0..3 + per-expert starts/counts
+  Glm5NextMoeWmmaTask* moe_tasks = nullptr;  // [kGlm5NextMaxMoeTasks] (6 slices of kGlm5NextMaxMoeTasksPerBucket)
+  int* moe_task_counts = nullptr;            // [6 + 2 * 512]: bucket counts 0..5 + per-expert starts/counts
   Glm5NextMoeDedupBucket* moe_dedup_buckets = nullptr;  // [kGlm5NextMoeDedupMaxBuckets]
   int* moe_dedup_count = nullptr;                       // [1]
   float* moe_shared_out = nullptr;    // [max_r, H]
@@ -789,10 +790,21 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_mq_lo = bump(R * static_cast<size_t>(g.q_lora_rank) * sizeof(float));
     const size_t o_mq = bump(R * static_cast<size_t>(g.MlaQWidth()) * sizeof(float));
     const size_t o_mckv = bump(R * static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
-    const size_t o_mqabs = bump(static_cast<size_t>(mla_prefill_chunk) * static_cast<size_t>(g.num_attention_heads) *
-                                static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
-    const size_t o_molat = bump(static_cast<size_t>(mla_prefill_chunk) * static_cast<size_t>(g.num_attention_heads) *
-                                static_cast<size_t>(g.kv_lora_rank) * sizeof(float));
+    const bool mla_64h_half_io = (g.num_attention_heads == 64 && g.kv_lora_rank == 512 &&
+                                  (g.qk_nope_head_dim % 16) == 0 && (g.v_head_dim % 128) == 0);
+    const size_t mqabs_bytes =
+        mla_64h_half_io
+            ? std::max(CheckedMul4(static_cast<size_t>(mla_prefill_chunk), static_cast<size_t>(g.num_attention_heads),
+                                   static_cast<size_t>(g.kv_lora_rank), sizeof(uint16_t)),
+                       CheckedMul4(32u, static_cast<size_t>(g.num_attention_heads),
+                                   static_cast<size_t>(g.kv_lora_rank), sizeof(float)))
+            : CheckedMul4(static_cast<size_t>(mla_prefill_chunk), static_cast<size_t>(g.num_attention_heads),
+                          static_cast<size_t>(g.kv_lora_rank), sizeof(float));
+    const size_t molat_bytes =
+        CheckedMul4(static_cast<size_t>(mla_prefill_chunk), static_cast<size_t>(g.num_attention_heads),
+                    static_cast<size_t>(g.kv_lora_rank), mla_64h_half_io ? sizeof(uint16_t) : sizeof(float));
+    const size_t o_mqabs = bump(mqabs_bytes);
+    const size_t o_molat = bump(molat_bytes);
     const size_t o_mout = bump(R * static_cast<size_t>(g.MlaVWidth()) * sizeof(float));
     const size_t o_dq = bump(R * static_cast<size_t>(g.IndexerQWidth()) * sizeof(float));
     const size_t o_dw = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(float));
@@ -828,7 +840,7 @@ struct Glm5NextDeviceWorkspace {
     const size_t o_meor = bump(moe_tk * sizeof(int));
     const size_t o_mrot = bump(moe_tk * sizeof(int));
     const size_t o_mtasks = bump(static_cast<size_t>(kGlm5NextMaxMoeTasks) * sizeof(Glm5NextMoeWmmaTask));
-    const size_t o_mtcnts = bump((4u + 2u * 512u) * sizeof(int));
+    const size_t o_mtcnts = bump((static_cast<size_t>(kGlm5NextMoeTaskBuckets) + 2u * 512u) * sizeof(int));
     const size_t o_mdedup_b = bump(static_cast<size_t>(kGlm5NextMoeDedupMaxBuckets) * sizeof(Glm5NextMoeDedupBucket));
     const size_t o_mdedup_n = bump(sizeof(int));
     const size_t o_msh = bump(R * H * sizeof(float));
@@ -839,11 +851,12 @@ struct Glm5NextDeviceWorkspace {
     const size_t xh_packed_elems = std::max(
         CheckedMulBytes(static_cast<size_t>(exl3_r), max_non_vocab_io),
         CheckedMulBytes(R, std::max<size_t>(H, static_cast<size_t>(g.MlaVWidth()))));
+    const size_t max_full_mat_elems = std::max({CheckedMulBytes(H, 3u * kw),
+                                                CheckedMulBytes(static_cast<size_t>(g.MlaVWidth()), H),
+                                                CheckedMulBytes(H, max_inter)});
+    // Cap half_copy to 16 MiB (< 32 MiB MALL!) so K=6 strip decoding stays 100% MALL-resident & saves 176 MiB RAM!
     const size_t half_copy_elems =
-        (max_r >= 512)
-            ? std::max({CheckedMulBytes(H, 3u * kw), CheckedMulBytes(static_cast<size_t>(g.MlaVWidth()), H),
-                        CheckedMulBytes(H, max_inter)})
-            : 0u;
+        (max_r >= 512) ? std::min(kGlm5NextHalfCopyMaxElems, max_full_mat_elems) : 0u;
     const int half_desc_max_items = (half_copy_elems > 0u) ? 8192 : 0;
     const size_t half_desc_bytes =
         (half_desc_max_items > 0) ? (4096u + static_cast<size_t>(half_desc_max_items) * 32u) : 0u;

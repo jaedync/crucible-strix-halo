@@ -1,6 +1,6 @@
-"""v0.41.0 release constants: VERSION, the engine version text, the installer pin, the setup option record of the pin
-and the Docker build tag say 0.41.0. The setup options did not change after v0.40.0. The release engine stays a ROCm
-7.2.4 build under the rocm7.2 name, and the release table keeps the twin and exact-resume words."""
+"""Release constants: VERSION, the engine version text, the installer pin, the setup option record of the pin
+and the Docker build tag match the current version. The release engine uses the ROCm 10.2 build under the rocm10.2
+name (with rocm10.1 and rocm7.2 fallback in update.py), and the release table keeps the twin and exact-resume words."""
 import re
 import sys
 from pathlib import Path
@@ -13,13 +13,13 @@ import release_engine  # noqa: E402
 
 
 def test_the_version_is_0_41_0():
-    assert (ROOT / "VERSION").read_text().strip() == "0.44.6"
-    assert '#define ENGINE_BUILD_VERSION "0.44.6"' in (ROOT / "engine/cli/version.h").read_text()
-    assert re.search(r'^PIN_TAG="v0\.44\.6"$', (ROOT / "install.sh").read_text(), re.M)
+    assert (ROOT / "VERSION").read_text().strip() == "0.44.7"
+    assert '#define ENGINE_BUILD_VERSION "0.44.7"' in (ROOT / "engine/cli/version.h").read_text()
+    assert re.search(r'^PIN_TAG="v0\.44\.7"$', (ROOT / "install.sh").read_text(), re.M)
 
 
 def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
-    record = (ROOT / "tests/data/setup_options/v0.44.6.txt").read_text()
+    record = (ROOT / "tests/data/setup_options/v0.44.7.txt").read_text()
     assert "--pack choice:3.05,4.05,4.18" in record.splitlines()
     assert "--streams int:1-16" in record.splitlines()
     assert record == (ROOT / "tests/data/setup_options/v0.40.0.txt").read_text().replace("--streams int:1-8", "--streams int:1-16")
@@ -27,23 +27,23 @@ def test_the_pin_has_its_setup_option_record_equal_to_v0_40_0():
 
 
 def test_the_docker_build_and_guide_name_v0_41_0():
-    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.44\.6$", (ROOT / "Dockerfile").read_text(), re.M)
+    assert re.search(r"^ARG CRUCIBLE_VERSION=v0\.44\.7$", (ROOT / "Dockerfile").read_text(), re.M)
     guide = (ROOT / "docs/DOCKER.md").read_text()
-    assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.44.6"}
-    assert "| `CRUCIBLE_VERSION` | `v0.44.6` |" in guide
+    assert re.findall(r"crucible:v\d+\.\d+\.\d+", guide) and set(re.findall(r"crucible:v\d+\.\d+\.\d+", guide)) == {"crucible:v0.44.7"}
+    assert "| `CRUCIBLE_VERSION` | `v0.44.7` |" in guide
 
 
-def test_the_release_engine_is_the_rocm_7_2_series():
-    assert re.search(r'^ROCM_SERIES="7\.2"$', (ROOT / "install.sh").read_text(), re.M)
-    assert release_engine.ROCM_SERIES == "7.2"
-    assert update.ROCM_SERIES == "7.2"
-    assert update.SERIES == ("7.2", "10.1")
-    assert update.asset_stem("v0.44.6") == "crucible-engine-v0.44.6-gfx1151-rocm7.2-linux-x86_64"
+def test_the_release_engine_is_the_rocm_10_2_series():
+    assert re.search(r'^ROCM_SERIES="10\.2"$', (ROOT / "install.sh").read_text(), re.M)
+    assert release_engine.ROCM_SERIES == "10.2"
+    assert update.ROCM_SERIES == "10.2"
+    assert update.SERIES == ("10.2", "10.1", "7.2")
+    assert update.asset_stem("v0.44.7") == "crucible-engine-v0.44.7-gfx1151-rocm10.2-linux-x86_64"
 
 
-def test_the_installer_header_names_the_7_2_4_build():
+def test_the_installer_header_names_the_10_2_build():
     text = (ROOT / "install.sh").read_text()
-    assert "built with ROCm 7.2.4" in text
+    assert "built with ROCm 10.2" in text
     assert "built with ROCm 10.1" not in text
 
 

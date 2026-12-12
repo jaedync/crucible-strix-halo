@@ -461,10 +461,35 @@ inline void LaunchLinearF16Fast(const __half* w_f16, const float* x_txi, int T, 
   }
 }
 
-// Zero-sync device-routed fused MoE sublayer (handles K=2.5, K=3.5, K=2..8 EXL3 + Token-Grouped WMMA prefill + dense fallback).
-inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoeWeights& moe, const float* d_in_txh,
+struct MoePostF16 {
+  const __half* current = nullptr;
+  __half* next = nullptr;
+};
+
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedPostF16Kernel(
+    const float* __restrict__ weights, const int* __restrict__ rows, const __half* __restrict__ down,
+    const float* __restrict__ shared, int tokens, int top_k, int width, const float* __restrict__ res,
+    const float* __restrict__ post, const __half* __restrict__ current, __half* __restrict__ next) {
+  auto load = [=](int t, int i) {
+    return Glm5NextMoeGroupedCombine4(weights, rows, down, shared, t, top_k, width, i * 4);
+  };
+  Glm5NextMhcPostResUpdateF16Body(current, load, res, post, tokens, width, next);
+}
+
+inline void LaunchMoeGroupedPostF16(const float* weights, const int* rows, const __half* down, const float* shared,
+                                    int tokens, int top_k, int width, size_t start, const float* res, const float* post,
+                                    MoePostF16 streams, hipStream_t stream) {
+  // Routing indices are local to the MoE chunk. Only the four residual streams and their coefficients span chunks.
+  const size_t offset = start * 4 * width;
+  hipLaunchKernelGGL(Glm5NextMoeGroupedPostF16Kernel, dim3(static_cast<unsigned>(tokens)), dim3(256), 0, stream,
+                     weights, rows, down, shared, tokens, top_k, width, res + start * 16, post + start * 4,
+                     streams.current + offset, streams.next + offset);
+}
+
+// True only when grouped prefill wrote the next mHC streams instead of the FP32 sublayer output.
+inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoeWeights& moe, const float* d_in_txh,
                               int T, float* d_out_txh, Glm5NextDeviceWorkspace& ws, hipStream_t stream,
-                              bool exact_decode = false, Glm5NextStepProfiler* prof = nullptr) {
+                              bool exact_decode = false, Glm5NextStepProfiler* prof = nullptr, MoePostF16 streams = {}) {
   const int H = g.hidden_size;
   const int I = g.moe_intermediate_size;
   const int E = g.n_routed_experts;
@@ -561,10 +586,16 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       for (int t0 = 0; t0 < T; t0 += chunk_cap) {
         const int tc = std::min(chunk_cap, T - t0);
         const int tk = tc * K;
-        const int max_m_tiles = std::min(E, tk) + tk / 128;
-        const int max_gu_tasks = max_m_tiles * (I / 128);
-        const int max_dn_tasks = max_m_tiles * (H / 128);
-        if (max_gu_tasks > cap || max_dn_tasks > cap) {
+        const int max_m_tiles_int = std::min(E, tk) + tk / kGlm5NextMoeTaskRowSpan;
+        const int max_m_tiles_lo = std::min(E, tk);
+        const int max_m_tiles_hi = std::min(tk / 65, max_m_tiles_int);
+        const int max_gu_lo = max_m_tiles_lo * (I / 128);
+        const int max_gu_hi = max_m_tiles_hi * (I / 128);
+        const int max_gu_int = max_m_tiles_int * (I / 128);
+        const int max_dn_lo = max_m_tiles_lo * (H / 128);
+        const int max_dn_hi = max_m_tiles_hi * (H / 128);
+        const int max_dn_int = max_m_tiles_int * (H / 128);
+        if (max_gu_int > cap || max_dn_int > cap) {
           throw std::runtime_error("glm5_next moe: grouped WMMA task bound exceeds workspace capacity");
         }
         const float* x_c = d_in_txh + static_cast<size_t>(t0) * static_cast<size_t>(H);
@@ -573,14 +604,14 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         const float* sh_c = shared_ptr ? (shared_ptr + static_cast<size_t>(t0) * static_cast<size_t>(H)) : nullptr;
         float* out_c = d_out_txh + static_cast<size_t>(t0) * static_cast<size_t>(H);
 
-        // 1-block device task builder (ZERO host syncs, 128-row buckets -> zero split experts up to 128 rows!).
+        // 1-block device task builder (ZERO host syncs, 256-row tasks split into low-VGPR <=64 & high-M 65..256!).
         if (prof) prof->Start();
         hipLaunchKernelGGL(Glm5NextMoeBuildGroupedTasksKernel, dim3(1), dim3(256), 0, stream, ids_c, moe.d_experts,
                            tc, K, E, H, I, cap, ws.moe_tok_of_row, ws.moe_exp_of_row, ws.moe_row_of_tk, ws.moe_tasks,
                            ws.moe_task_counts);
 
-        const int* d_exp_starts = ws.moe_task_counts + 4;
-        const int* d_exp_counts = ws.moe_task_counts + 4 + kMoeMaxExperts;
+        const int* d_exp_starts = ws.moe_task_counts + kGlm5NextMoeTaskBuckets;
+        const int* d_exp_counts = ws.moe_task_counts + kGlm5NextMoeTaskBuckets + kMoeMaxExperts;
 
         // Direct coalesced packed WHT128+suh input for BOTH gate and up (zero PackExperts launches!).
         hipLaunchKernelGGL(Glm5NextMoeGroupedInKernel,
@@ -589,61 +620,88 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                            tk, H, ws.moe_xh_g, ws.moe_xh_u);
         if (prof) prof->Stop(prof->moe_in_ms);
 
-        // 4-wave NB=2 RM=1..8 (128x128 tile!) grouped WMMA for gate + up (2x A-reuse, zero split up to 128 rows!).
+        // Split low-VGPR Half4W64 (RM=1..4) + high-M Half4W128 (RM=5..8 + 2-pass L2-cached m0 up to 256 rows!).
         if (prof) prof->Start();
+        const size_t cap_u = static_cast<size_t>(cap);
         if (moe.has_half_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_tasks)), dim3(128),
-                             0, stream, moe.d_experts, ws.moe_tasks, ws.moe_task_counts, ws.moe_xh_g, ws.moe_part_g_h,
-                             H, I, 0);
+          if (max_gu_lo > 0) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W64Kernel, dim3(static_cast<unsigned>(max_gu_lo)), dim3(128),
+                               0, stream, moe.d_experts, ws.moe_tasks, ws.moe_task_counts, ws.moe_xh_g, ws.moe_part_g_h,
+                               H, I, 0);
+          }
+          if (max_gu_hi > 0) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(128),
+                               0, stream, moe.d_experts, ws.moe_tasks + cap_u, ws.moe_task_counts + 1, ws.moe_xh_g,
+                               ws.moe_part_g_h, H, I, 0);
+          }
         }
         if (moe.has_int_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(static_cast<unsigned>(max_gu_tasks)), dim3(128), 0,
-                             stream, moe.d_experts, ws.moe_tasks + static_cast<size_t>(cap), ws.moe_task_counts + 1,
-                             ws.moe_xh_g, ws.moe_part_g_h, H, I, 0);
+          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(static_cast<unsigned>(max_gu_int)), dim3(128), 0,
+                             stream, moe.d_experts, ws.moe_tasks + 2u * cap_u, ws.moe_task_counts + 2, ws.moe_xh_g,
+                             ws.moe_part_g_h, H, I, 0);
         }
         if (moe.has_half_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_tasks)), dim3(128),
-                             0, stream, moe.d_experts, ws.moe_tasks, ws.moe_task_counts, ws.moe_xh_u, ws.moe_part_u_h,
-                             H, I, 1);
+          if (max_gu_lo > 0) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W64Kernel, dim3(static_cast<unsigned>(max_gu_lo)), dim3(128),
+                               0, stream, moe.d_experts, ws.moe_tasks, ws.moe_task_counts, ws.moe_xh_u, ws.moe_part_u_h,
+                               H, I, 1);
+          }
+          if (max_gu_hi > 0) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(128),
+                               0, stream, moe.d_experts, ws.moe_tasks + cap_u, ws.moe_task_counts + 1, ws.moe_xh_u,
+                               ws.moe_part_u_h, H, I, 1);
+          }
         }
         if (moe.has_int_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(static_cast<unsigned>(max_gu_tasks)), dim3(128), 0,
-                             stream, moe.d_experts, ws.moe_tasks + static_cast<size_t>(cap), ws.moe_task_counts + 1,
-                             ws.moe_xh_u, ws.moe_part_u_h, H, I, 1);
+          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(static_cast<unsigned>(max_gu_int)), dim3(128), 0,
+                             stream, moe.d_experts, ws.moe_tasks + 2u * cap_u, ws.moe_task_counts + 2, ws.moe_xh_u,
+                             ws.moe_part_u_h, H, I, 1);
         }
         if (prof) prof->Stop(prof->moe_gu_ms);
 
-        // Direct packed ClampedSwiGLU + WHT128+down.suh -> packed [I/16][cnt][16] moe_xh_d.
+        // Coalesced 8-row LDS-transposed ClampedSwiGLU + WHT128+down.suh -> packed [I/16][cnt][16] moe_xh_d.
         if (prof) prof->Start();
-        const int mid_w = tk * (I / 128);
-        hipLaunchKernelGGL(Glm5NextMoeGroupedMidKernel, dim3(static_cast<unsigned>((mid_w + 7) / 8)), dim3(256), 0,
+        hipLaunchKernelGGL(Glm5NextMoeGroupedMidKernel,
+                           dim3(static_cast<unsigned>(I / 128), static_cast<unsigned>((tk + 7) / 8)), dim3(256), 0,
                            stream, moe.d_experts, ws.moe_exp_of_row, d_exp_starts, d_exp_counts, ws.moe_part_g_h,
                            ws.moe_part_u_h, tk, I, g.swiglu_limit, ws.moe_xh_d);
         if (prof) prof->Stop(prof->moe_mid_ms);
 
-        // 4-wave NB=2 RM=1..8 (128x128 tile!) grouped WMMA for down_proj (2x A-reuse, zero split up to 128 rows!).
+        // Split low-VGPR Half4W64 + high-M Half4W128 grouped WMMA for down_proj!
         if (prof) prof->Start();
         if (moe.has_half_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_dn_tasks)), dim3(128),
-                             0, stream, moe.d_experts, ws.moe_tasks + 2u * static_cast<size_t>(cap),
-                             ws.moe_task_counts + 2, ws.moe_xh_d, ws.moe_part_d_h, I, H, 2);
+          if (max_dn_lo > 0) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W64Kernel, dim3(static_cast<unsigned>(max_dn_lo)), dim3(128),
+                               0, stream, moe.d_experts, ws.moe_tasks + 3u * cap_u, ws.moe_task_counts + 3, ws.moe_xh_d,
+                               ws.moe_part_d_h, I, H, 2);
+          }
+          if (max_dn_hi > 0) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_dn_hi)), dim3(128),
+                               0, stream, moe.d_experts, ws.moe_tasks + 4u * cap_u, ws.moe_task_counts + 4, ws.moe_xh_d,
+                               ws.moe_part_d_h, I, H, 2);
+          }
         }
         if (moe.has_int_experts) {
-          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(static_cast<unsigned>(max_dn_tasks)), dim3(128), 0,
-                             stream, moe.d_experts, ws.moe_tasks + 3u * static_cast<size_t>(cap),
-                             ws.moe_task_counts + 3, ws.moe_xh_d, ws.moe_part_d_h, I, H, 2);
+          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(static_cast<unsigned>(max_dn_int)), dim3(128), 0,
+                             stream, moe.d_experts, ws.moe_tasks + 5u * cap_u, ws.moe_task_counts + 5, ws.moe_xh_d,
+                             ws.moe_part_d_h, I, H, 2);
         }
         if (prof) prof->Stop(prof->moe_dn_ms);
 
         if (prof) prof->Start();
-        const int out_w = tc * (H / 128);
-        hipLaunchKernelGGL(Glm5NextMoeGroupedCombineKernel, dim3(static_cast<unsigned>((out_w + 7) / 8)), dim3(256), 0,
-                           stream, moe.d_experts, ids_c, wt_c, ws.moe_row_of_tk, ws.moe_part_d_h, sh_c, tc, K, H,
-                           out_c);
+        if (streams.next) {
+          LaunchMoeGroupedPostF16(wt_c, ws.moe_row_of_tk, ws.moe_part_d_h, sh_c, tc, K, H, t0, ws.h_res, ws.h_post,
+                                  streams, stream);
+        } else {
+          const int out_w = tc * (H / 128);
+          hipLaunchKernelGGL(Glm5NextMoeGroupedCombineKernel, dim3(static_cast<unsigned>((out_w + 7) / 8)), dim3(256), 0,
+                             stream, moe.d_experts, ids_c, wt_c, ws.moe_row_of_tk, ws.moe_part_d_h, sh_c, tc, K, H,
+                             out_c);
+        }
         if (prof) prof->Stop(prof->moe_comb_ms);
       }
       HIP_OK(hipGetLastError());
-      return;
+      return streams.next != nullptr;
     }
   }
 
@@ -795,7 +853,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       if (prof) prof->Stop(prof->moe_comb_ms);
     }
     HIP_OK(hipGetLastError());
-    return;
+    return false;
   }
 
   // Dense FP32 fallback (for non-EXL3 synthetic tests).
@@ -828,6 +886,7 @@ inline void RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   hipLaunchKernelGGL(Glm5NextMoeCombineKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream, d_routed,
                      ws.topk_weights, shared_ptr, T, K, H, d_out_txh);
   HIP_OK(hipStreamSynchronize(stream));
+  return false;
 }
 
 // Runs NoPE MLA + lockstep incremental BF16 kpool=4 DSA Lightning Indexer with DEVICE-SIDE top-K selection.
@@ -848,12 +907,24 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
   const int idx_d = g.index_head_dim;
   const int kpool = g.index_kpool;
 
-  // 1. Q LoRA + RMSNorm + Q_b, KV LoRA + RMSNorm -> FP8 E4M3FN latent KV append at [pos0..pos0+T-1].
+  const bool can_batch_mla =
+      (T >= 8 && (pos0 + T <= g.index_topk || g.index_kpool_always_select_tail || shared_idx_slot != nullptr));
+  const bool use_64h_flash_elig = (can_batch_mla && nh == 64 && R == 512 && (Dq % 16) == 0);
+  const bool use_f16_mla_q =
+      (!crucible::NumericsExact() && use_64h_flash_elig && T >= 32 && mla.q_b_proj.IsExl3() && mla.q_b_proj.k == 6 &&
+       !mla.q_b_proj.bias && ws.exl3.xh_packed != nullptr && ws.exl3.exl3_r >= 16);
+
+  // 1. Q LoRA + RMSNorm + Q_b (FP16 ws.mla_q in default prefill!), KV LoRA + RMSNorm -> FP8 latent KV append.
   if (prof) prof->Start();
   LaunchGlm5NextLinear(mla.q_a_proj, d_in_txh, T, Qr, ws.mla_q_lora, ws.exl3, stream);
   hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                      ws.mla_q_lora, mla.q_a_norm, T, Qr, g.rms_norm_eps, ws.mla_q_lora);
-  LaunchGlm5NextLinear(mla.q_b_proj, ws.mla_q_lora, T, g.MlaQWidth(), ws.mla_q, ws.exl3, stream);
+  if (use_f16_mla_q) {
+    LaunchGlm5NextLinearEx(mla.q_b_proj, ws.mla_q_lora, T, g.MlaQWidth(), ws.mla_q, ws.exl3, stream, false, false,
+                           /*dst_is_f16=*/true);
+  } else {
+    LaunchGlm5NextLinear(mla.q_b_proj, ws.mla_q_lora, T, g.MlaQWidth(), ws.mla_q, ws.exl3, stream);
+  }
 
   LaunchGlm5NextLinear(mla.kv_a_proj, d_in_txh, T, R, ws.mla_c_kv, ws.exl3, stream);
   hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
@@ -868,16 +939,23 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
   }
   if (prof) prof->Stop(prof->mla_proj_ms);
 
-  // 2. DSA Lightning Indexer projections (NoPE per modeling_glm5_next.py:378-380: NO RoPE when qk_rope_head_dim == 0).
+  // 2. DSA Lightning Indexer projections (fused 1-pass 3-matrix WMMA reads d_in_txh ONCE instead of 3x for T >= 32!).
   if (prof) prof->Start();
   LaunchGlm5NextLinear(mla.idx_wq_b, ws.mla_q_lora, T, g.IndexerQWidth(), ws.dsa_q_idx, ws.exl3, stream);
-  LaunchLinearF16Fast(mla.idx_weights_proj_f16, d_in_txh, T, idx_h, H, ws.dsa_weights, stream);
-
-  if (!shared_idx_slot) {
-    LaunchLinearF16Fast(mla.idx_wk_f16, d_in_txh, T, idx_d, H, ws.dsa_k_tmp, stream);
+  if (!shared_idx_slot && T >= 32 && (H & 15) == 0 && (idx_h + 2 * idx_d) <= 384) {
+    hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3(static_cast<unsigned>((T + 31) / 32)), dim3(256), 0,
+                       stream, mla.idx_weights_proj_f16, mla.idx_wk_f16, mla.idx_compress_gate_f16, d_in_txh, T, H,
+                       idx_h, idx_d, idx_d, ws.dsa_weights, ws.dsa_k_tmp, ws.dsa_gate_tmp);
     hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
                        ws.dsa_k_tmp, mla.idx_k_norm_w, mla.idx_k_norm_b, T, idx_d, 1e-6f, ws.dsa_k_tmp);
-    LaunchLinearF16Fast(mla.idx_compress_gate_f16, d_in_txh, T, idx_d, H, ws.dsa_gate_tmp, stream);
+  } else {
+    LaunchLinearF16Fast(mla.idx_weights_proj_f16, d_in_txh, T, idx_h, H, ws.dsa_weights, stream);
+    if (!shared_idx_slot) {
+      LaunchLinearF16Fast(mla.idx_wk_f16, d_in_txh, T, idx_d, H, ws.dsa_k_tmp, stream);
+      hipLaunchKernelGGL(Glm5NextLayerNormKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
+                         ws.dsa_k_tmp, mla.idx_k_norm_w, mla.idx_k_norm_b, T, idx_d, 1e-6f, ws.dsa_k_tmp);
+      LaunchLinearF16Fast(mla.idx_compress_gate_f16, d_in_txh, T, idx_d, H, ws.dsa_gate_tmp, stream);
+    }
   }
   if (g.qk_rope_head_dim > 0) {
     const int total_q_heads = T * idx_h;
@@ -896,8 +974,6 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
   const uint16_t* active_kpool = shared_idx_slot ? shared_idx_slot->idx_kpool_bf16 : slot.idx_kpool_bf16;
 
   // 3. Batched chunked MLA/DSA prefill (T >= 8, matching WMMA threshold so spec=3 T=4 verify uses exact decode kernel!).
-  const bool can_batch_mla =
-      (T >= 8 && (pos0 + T <= g.index_topk || g.index_kpool_always_select_tail || shared_idx_slot != nullptr));
   if (can_batch_mla) {
     if (!shared_idx_slot) {
       const int first_blk = pos0 / kpool;
@@ -916,7 +992,7 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
       const float* q_c = ws.mla_q + static_cast<size_t>(c0) * static_cast<size_t>(g.MlaQWidth());
       float* out_c = ws.mla_attn_out + static_cast<size_t>(c0) * static_cast<size_t>(g.MlaVWidth());
 
-      // Step 3a + 3b: 64-head Shared-KV FlashMLA (4x fewer FP8 KV decodes across 2K/8K/16K + direct BF16 q_abs + FP16 o_lat!)
+      // Step 3a + 3b: 64-head Shared-KV FlashMLA (chunk=1024, bank-free AbsorbQ, BQ=2 causal + reg-Q sparse!).
       const bool use_64h_flash = (nh == 64 && R == 512 && (Dq % 16) == 0);
       const bool use_f16_olat = (use_64h_flash && (R % 16) == 0 && (Dv % 128) == 0);
       if (use_64h_flash) {
@@ -925,15 +1001,26 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         if (prof) prof->Start();
         const dim3 abs_grid(static_cast<unsigned>(R / 128), static_cast<unsigned>((tc + 63) / 64),
                             static_cast<unsigned>(nh));
-        hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel, abs_grid, dim3(256), 0, stream, q_c, mla.w_uk_f16, tc, nh,
-                           Dq, R, qabs_bf16);
+        if (use_f16_mla_q) {
+          const __half* q_c_h =
+              reinterpret_cast<const __half*>(ws.mla_q) + static_cast<size_t>(c0) * static_cast<size_t>(g.MlaQWidth());
+          hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel<true>, abs_grid, dim3(256), 0, stream, q_c_h,
+                             mla.w_uk_f16, tc, nh, Dq, R, qabs_bf16);
+        } else {
+          hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel<false>, abs_grid, dim3(256), 0, stream, q_c,
+                             mla.w_uk_f16, tc, nh, Dq, R, qabs_bf16);
+        }
         if (prof) prof->Stop(prof->mla_abs_ms);
         if (prof) prof->Start();
         const size_t nh_r = static_cast<size_t>(nh) * static_cast<size_t>(R);
         const bool fast_q2_flash = (use_f16_olat && !crucible::NumericsExact());
         auto launch_64h_flash = [&](int nq, int q_off, int p0, const int* sel_ptr, const int* nsel_ptr, int s_stride) {
           const uint16_t* qp = qabs_bf16 + static_cast<size_t>(q_off) * nh_r;
-          if (fast_q2_flash) {
+          if (fast_q2_flash && sel_ptr == nullptr && nq >= 2) {
+            hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastBq2Kernel, dim3(static_cast<unsigned>((nq + 1) / 2)),
+                               dim3(1024), 0, stream, qp, slot.latent_kv_fp8, slot.latent_kv_scale, p0, nq, Dq,
+                               olat_f16 + static_cast<size_t>(q_off) * nh_r);
+          } else if (fast_q2_flash) {
             hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastKernel, dim3(static_cast<unsigned>(nq)), dim3(512), 0,
                                stream, qp, slot.latent_kv_fp8, slot.latent_kv_scale, sel_ptr, nsel_ptr, p0, nq,
                                s_stride, Dq, olat_f16 + static_cast<size_t>(q_off) * nh_r);
@@ -1253,8 +1340,24 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
   const int nh = g.kda_num_heads;
   const int hd = g.kda_head_dim;
 
+  const bool use_lowp_kda =
+      (!crucible::NumericsExact() && T >= 32 && hd == 128 && verify_snap == nullptr && g.kda_short_conv_kernel == 4 &&
+       g.kda_gate_lower_bound < 0.0f && g.kda_gate_lower_bound >= -10.0f && (kda.f_rank & 15) == 0 &&
+       (kda.g_rank & 15) == 0);
+  const bool use_f16_kda_qkv =
+      (use_lowp_kda && kda.qkv_proj.IsExl3() && kda.qkv_proj.k == 6 && !kda.qkv_proj.bias &&
+       ws.exl3.xh_packed != nullptr && ws.exl3.exl3_r >= 16);
+  const bool use_f16_kda_out =
+      (use_lowp_kda && kda.o_proj.IsExl3() && kda.o_proj.k == 6 && ws.exl3.xh_packed != nullptr &&
+       ws.exl3.exl3_r >= 16);
+
   if (prof) prof->Start();
-  LaunchGlm5NextLinear(kda.qkv_proj, d_in_txh, T, 3 * kw, ws.kda_qkv, ws.exl3, stream);
+  if (use_f16_kda_qkv) {
+    LaunchGlm5NextLinearEx(kda.qkv_proj, d_in_txh, T, 3 * kw, ws.kda_qkv, ws.exl3, stream, false, false,
+                           /*dst_is_f16=*/true);
+  } else {
+    LaunchGlm5NextLinear(kda.qkv_proj, d_in_txh, T, 3 * kw, ws.kda_qkv, ws.exl3, stream);
+  }
   if (prof) prof->Stop(prof->kda_qkv_ms);
 
   // Fused b_proj + f_a + g_a: 1-pass Wave32 FP16 WMMA (prefill T >= 32: reads d_in_txh ONCE instead of 3x!) or 4-tok decode.
@@ -1276,11 +1379,6 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
   }
   if (prof) prof->Stop(prof->kda_fga_ms);
 
-  const bool use_lowp_kda =
-      (!crucible::NumericsExact() && T >= 32 && hd == 128 && verify_snap == nullptr && g.kda_short_conv_kernel == 4 &&
-       g.kda_gate_lower_bound < 0.0f && g.kda_gate_lower_bound >= -10.0f && (kda.f_rank & 15) == 0 &&
-       (kda.g_rank & 15) == 0);
-
   float* d_q = ws.kda_qkv;
   float* d_k = ws.kda_qkv + static_cast<size_t>(T) * static_cast<size_t>(kw);
   float* d_v = ws.kda_qkv + 2u * static_cast<size_t>(T) * static_cast<size_t>(kw);
@@ -1289,24 +1387,33 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
   uint16_t* d_v_b = d_q_b + 2u * static_cast<size_t>(T) * static_cast<size_t>(kw);
   if (use_lowp_kda) {
     if (prof) prof->Start();
-    hipLaunchKernelGGL(Glm5NextKdaShortConv4L2NormBetaPrefillBf16Kernel,
-                       dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 3) / 4)), dim3(128), 0, stream,
-                       ws.kda_qkv, kda.conv1d, slot.conv_state, ws.kda_beta, T, nh, hd, 1e-6f, d_q_b, d_k_b, d_v_b,
-                       ws.kda_beta);
-    hipLaunchKernelGGL(Glm5NextKdaShortConv4SaveStateKernel, dim3(static_cast<unsigned>((3 * kw + 255) / 256)),
-                       dim3(256), 0, stream, ws.kda_qkv, T, 3 * kw, slot.conv_state);
+    if (use_f16_kda_qkv) {
+      hipLaunchKernelGGL(Glm5NextKdaShortConv4L2NormBetaPrefillBf16Kernel<true>,
+                         dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 15) / 16)), dim3(128), 0, stream,
+                         ws.kda_qkv, kda.conv1d, slot.conv_state, ws.kda_beta, T, nh, hd, 1e-6f, d_q_b, d_k_b, d_v_b,
+                         ws.kda_beta);
+      hipLaunchKernelGGL(Glm5NextKdaShortConv4SaveStateKernel<true>, dim3(static_cast<unsigned>((3 * kw + 255) / 256)),
+                         dim3(256), 0, stream, ws.kda_qkv, T, 3 * kw, slot.conv_state);
+    } else {
+      hipLaunchKernelGGL(Glm5NextKdaShortConv4L2NormBetaPrefillBf16Kernel<false>,
+                         dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 15) / 16)), dim3(128), 0, stream,
+                         ws.kda_qkv, kda.conv1d, slot.conv_state, ws.kda_beta, T, nh, hd, 1e-6f, d_q_b, d_k_b, d_v_b,
+                         ws.kda_beta);
+      hipLaunchKernelGGL(Glm5NextKdaShortConv4SaveStateKernel<false>, dim3(static_cast<unsigned>((3 * kw + 255) / 256)),
+                         dim3(256), 0, stream, ws.kda_qkv, T, 3 * kw, slot.conv_state);
+    }
     if (prof) prof->Stop(prof->kda_conv_ms);
   } else if (T >= 16 && g.kda_short_conv_kernel == 4 && verify_snap == nullptr) {
-    // Parallel 2D fused 4-tok tiled ShortConv4 + SiLU + L2Norm + sigmoid(beta) directly into ws.kda_qkv_conv.
+    // Parallel 2D fused 16-tok tiled ShortConv4 + SiLU + L2Norm + sigmoid(beta) directly into ws.kda_qkv_conv.
     if (prof) prof->Start();
     d_q = ws.kda_qkv_conv;
     d_k = ws.kda_qkv_conv + static_cast<size_t>(T) * static_cast<size_t>(kw);
     d_v = ws.kda_qkv_conv + 2u * static_cast<size_t>(T) * static_cast<size_t>(kw);
     hipLaunchKernelGGL(Glm5NextKdaShortConv4L2NormBetaPrefillKernel,
-                       dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 3) / 4)), dim3(128), 0, stream,
+                       dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 15) / 16)), dim3(128), 0, stream,
                        ws.kda_qkv, kda.conv1d, slot.conv_state, ws.kda_beta, T, nh, hd, 1e-6f, d_q, d_k, d_v,
                        ws.kda_beta);
-    hipLaunchKernelGGL(Glm5NextKdaShortConv4SaveStateKernel, dim3(static_cast<unsigned>((3 * kw + 255) / 256)),
+    hipLaunchKernelGGL(Glm5NextKdaShortConv4SaveStateKernel<false>, dim3(static_cast<unsigned>((3 * kw + 255) / 256)),
                        dim3(256), 0, stream, ws.kda_qkv, T, 3 * kw, slot.conv_state);
     if (prof) prof->Stop(prof->kda_conv_ms);
   } else {
@@ -1365,10 +1472,22 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
   if (prof) prof->Start();
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
   if (use_lowp_kda) {
-    hipLaunchKernelGGL(Glm5NextKdaPrefillWyWmmaBf16LowPKernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
-                       d_q_b, d_k_b, d_v_b, ws.kda_log_decay, ws.kda_beta, T, nh, scale, ws.kda_f,
-                       slot.recurrent_state_bf16, ws.kda_attn_out, reinterpret_cast<const __half*>(ws.kda_g),
-                       kda.o_norm, kda.o_norm_per_head ? 1 : 0, g.rms_norm_eps);
+    // Split-V 128-block (<24 KiB LDS -> 2 WGs/CU, register-resident S[128,64], zero ws.kda_f!) + FP16 GateNorm!
+    __half* wy_y_f16 = reinterpret_cast<__half*>(use_f16_kda_out ? ws.kda_attn_out : ws.kda_f);
+    hipLaunchKernelGGL(Glm5NextKdaPrefillWyWmmaBf16LowPKernel, dim3(static_cast<unsigned>(2 * nh)), dim3(128), 0,
+                       stream, d_q_b, d_k_b, d_v_b, ws.kda_log_decay, ws.kda_beta, T, nh, scale,
+                       slot.recurrent_state_bf16, wy_y_f16);
+    if (use_f16_kda_out) {
+      hipLaunchKernelGGL(Glm5NextKdaGateNormF16Kernel<true>,
+                         dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 3) / 4)), dim3(128), 0, stream,
+                         wy_y_f16, reinterpret_cast<const __half*>(ws.kda_g), kda.o_norm, T, nh,
+                         kda.o_norm_per_head ? 1 : 0, g.rms_norm_eps, ws.kda_attn_out);
+    } else {
+      hipLaunchKernelGGL(Glm5NextKdaGateNormF16Kernel<false>,
+                         dim3(static_cast<unsigned>(nh), static_cast<unsigned>((T + 3) / 4)), dim3(128), 0, stream,
+                         wy_y_f16, reinterpret_cast<const __half*>(ws.kda_g), kda.o_norm, T, nh,
+                         kda.o_norm_per_head ? 1 : 0, g.rms_norm_eps, ws.kda_attn_out);
+    }
   } else if (T >= 32 && hd == 128 && verify_snap == nullptr && g.kda_gate_lower_bound < 0.0f &&
              g.kda_gate_lower_bound >= -10.0f) {
     // Chunkwise WY BF16 WMMA KDA prefill (BT=32, D=128) with fused per-head o_norm RMSNorm + sigmoid(g) gating!
@@ -1407,7 +1526,12 @@ inline void RunKdaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceKda
   }
   if (prof) prof->Stop(prof->kda_rec_ms);
   if (prof) prof->Start();
-  LaunchGlm5NextLinear(kda.o_proj, ws.kda_attn_out, T, H, d_out_txh, ws.exl3, stream);
+  if (use_f16_kda_out) {
+    LaunchGlm5NextLinearEx(kda.o_proj, ws.kda_attn_out, T, H, d_out_txh, ws.exl3, stream, false,
+                           /*src_is_f16=*/true, false);
+  } else {
+    LaunchGlm5NextLinear(kda.o_proj, ws.kda_attn_out, T, H, d_out_txh, ws.exl3, stream);
+  }
   if (prof) prof->Stop(prof->kda_o_ms);
 }
 
@@ -2047,6 +2171,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
         prof.Stop(prof.mhc_sink_ms);
       }
 
+      bool wrote_streams = false;
       if (lw.mlp_kind == MlpKind::kDense) {
         prof.Start();
         const int I = g.intermediate_size;
@@ -2058,13 +2183,16 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
         LaunchGlm5NextLinear(lw.dense_mlp.down, ws.mlp_mid, T, H, ws.sub_out, ws.exl3, s);
         prof.Stop(prof.dense_ms);
       } else {
-        detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T, ws.sub_out, ws, s, false, &prof);
+        const auto streams = use_fp16_streams ? detail::MoePostF16{cur_streams_h, nxt_streams_h} : detail::MoePostF16{};
+        wrote_streams = detail::RunMoeSublayerGpu(g, lw.moe, ws.sub_norm, T, ws.sub_out, ws, s, false, &prof, streams);
       }
 
       prof.Start();
       if (use_fp16_streams) {
-        detail::LaunchMhcPostResUpdateFastF16Streams(cur_streams_h, ws.sub_out, ws.h_res, ws.h_post, T, H,
-                                                     nxt_streams_h, s);
+        if (!wrote_streams) {
+          detail::LaunchMhcPostResUpdateFastF16Streams(cur_streams_h, ws.sub_out, ws.h_res, ws.h_post, T, H,
+                                                       nxt_streams_h, s);
+        }
         std::swap(cur_streams_h, nxt_streams_h);
       } else if (g.mhc) {
         detail::LaunchMhcPostResUpdateFast(cur_streams, ws.sub_out, ws.h_res, ws.h_post, T, M, H, nxt_streams, s);

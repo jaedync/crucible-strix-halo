@@ -3,6 +3,56 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.7 (2026-12-11)
+
+Release v0.44.7 migrates default release builds to ROCm 10.2.0 (AMD Clang 24) while keeping backward compatibility with ROCm 7.2.x hosts.
+It also accelerates GLM-5.3-Flash prefill and 4-stream MTP decode, adds reserved GLM prefix checkpoints under host pressure, and adds unified `MoeSgStageKernel<1..4>` for Qwen4.
+
+### ROCm 10.2.0 migration and compatibility bridge
+
+- Migrated release plugins, installer, updater, and Dockerfile builds to ROCm 10.2.0 (`AMD Clang 24`).
+- Added `--compat-series 7.2` release bridge tooling so ROCm 7.2.x hosts continue to install and run cleanly.
+- Retuned LLVM 24 codegen across engine kernels and reduced plugin VGPR spills on `gfx1151`.
+
+### GLM-5.3-Flash (`libcrucible_glm5next.so`)
+
+- Added GLM-5.3-Flash text prefix checkpoint reuse across requests (PR `#62`, contributed by `@LeoStehlik`).
+- Added optional reserved pinned frontier buffers (`--slot-checkpoints 1`) to keep single-stream GLM text checkpoints reusable under host memory pressure (PR `#64`, contributed by `@LeoStehlik`).
+- Added MALL-strip `K=6` prefill, 256-row split MoE prefill, Split-V KDA WY prefill, and `BQ=2` FlashMLA prefill.
+- Preserved the `v0.44.6` `K=6` `half_amortized` threshold under `CRUCIBLE_EXACT=1` and removed a duplicate small-tail FP16 guard in `LaunchGlm5NextLinearEx`.
+- Fused FP16 grouped MoE combine with the FP16 mHC residual update, cutting `21 GiB` of DRAM traffic at `16K` and `42 GiB` at `32K`.
+
+### Qwen4-35B-A3B and Qwen3.8-Flash-Next
+
+- Added unified `MoeSgStageKernel<1..4>` (`CRUCIBLE_MOE_B128=13`) with zero VGPR spills on Flash-Next and uniform shared-expert `K` validation in `weight_validation.h` and `MoeSgStageOn`.
+
+### Measured results and gates (As of v0.44.7, ROCm 10.2.0 native runtime on `gfx1151`)
+
+Measured on `GLM-5.3-Flash-exl3-sc_2.60bpw` (`libcrucible_glm5next.so`, vs `v0.44.6`):
+
+- Prefill: `pf_2048` `550.13` to `559.70 tok/s` (`+1.74%`), `pf_16384` (`--prefill 4096`) `556.62` to `564.97 tok/s` (`+1.50%`), `pf_32768` `531.78` to `534.33 tok/s` (`+0.48%`).
+- Decode: `c4_mtp3` `38.95` to `41.67 tok/s` (`+6.98%`), `C=1 AR >2K` `14.49` to `14.74 tok/s` (`+1.73%`), `C=1 AR <=2K` `15.45 tok/s` (vs `15.49 tok/s`).
+- Exact parity (`CRUCIBLE_EXACT=1` vs `v0.44.6`): `100%` exact across `c1_ar_le2k`, `c1_ar_gt2k`, `c1_mtp3_code`, `c4_mtp3`, and prefix cache `tok0`.
+
+Measured on `Qwen4-35B-A3B` `4.08 bpw` (`CRUCIBLE_PLE_HOST=1`, `--prefill 4096 --n 128`, vs `v0.44.6`):
+
+- `prose_3669` AR (`--spec 0`): prefill `3,767.7` to `3,836.2 tok/s` (`+1.82%`), decode `69.42` to `69.57 tok/s` (`+0.22%`).
+- `code_5079` MTP: prefill `3,719.3` to `3,835.0 tok/s` (`+3.11%`), decode `121.87` to `122.53 tok/s` (`+0.54%`).
+- `code_43441` MTP: prefill `3,780.9` to `3,850.2 tok/s` (`+1.83%`); under `CRUCIBLE_EXACT=1`, `23.02 ms/fwd` (`106.11` vs `106.09 tok/s`, `128/128` exact, prefill `+1.39%`).
+- Exact parity (`CRUCIBLE_EXACT=1`, `code_5079`): `0.000000` logit diff (`bytes_equal=True`, `32/32` greedy tokens).
+
+Measured on `Qwen3.8-Flash-Next` `4.05 bpw` (`--ctx 8192 --prefill 4096 --n 128`, vs `v0.44.6`):
+
+- `prose_3669` AR (`--spec 0`): prefill `1,767.0` to `1,794.8 tok/s` (`+1.57%`), decode `36.75` to `37.42 tok/s` (`+1.82%`, `128/128` exact).
+- `code_5079` MTP: prefill `1,576.2` to `1,610.7 tok/s` (`+2.19%`, `128/128` exact).
+- Exact parity (`CRUCIBLE_EXACT=1`, `code_5079`): `0.000000` logit diff (`bytes_equal=True`, `32/32` greedy tokens).
+
+Register and GPU unit gates (`gfx1151`, As of `v0.44.7`):
+
+- `libcrucible_glm5next.so` compiles `159/159` kernels with `SCRATCH=0, VSPILL=0, SSPILL=0` on both ROCm 10.2.0 and ROCm 7.2.4.
+- `libcrucible_qwen4.so` (`1,129` kernels) and `libcrucible_flashnext.so` (`893` kernels) cut VGPR-spilling kernels from `15` on ROCm 7.2.4 to `11` on ROCm 10.2.0.
+- All `24/24` standalone GPU test runs pass (`qwen4_moe_sg_stage_gpu_test`, `test_glm5next_moe_post`, `test_glm5next_gpu_parity`, `test_glm5next_e2e_synthetic`) across ROCm 10.2.0 native runtime, ROCm 7.2.4 compat runtime, and ROCm 7.2.4 builds in both default and `CRUCIBLE_EXACT=1` modes.
+
 ## v0.44.6 (2026-12-11)
 
 Release v0.44.6 speeds up Qwen4-35B-A3B decode and long-context MTP acceptance, and accelerates GLM-5.3-Flash prefill and decode on `gfx1151`.

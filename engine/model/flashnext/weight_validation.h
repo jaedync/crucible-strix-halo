@@ -198,6 +198,7 @@ inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn, b
   if (!routed)
     ck.Error(e0 + ".trellis", "routed experts of K" + KName(kr) +
                                   " are not supported on this engine (routed+shared K: " + pairs + ")");
+  int ks0 = -1;
   for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
     const bool down = proj == "down_proj";
     const std::string sp = m + "shared_expert." + proj;
@@ -205,6 +206,9 @@ inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn, b
     if (!SupportedMoeWidths({kr, ks}))
       ck.Error(sp + ".trellis", "a K" + KName(ks) + " shared expert with K" + KName(kr) +
                                     " routed experts is not supported on this engine (routed+shared K: " + pairs + ")");
+    if (ks0 < 0) ks0 = ks;
+    else if (ks != ks0)
+      ck.Error(sp + ".trellis", "all shared expert projections require one K on this engine");
   }
   for (int e = 0; e < kExperts; ++e) {
     const std::string ep = m + "experts." + std::to_string(e) + ".";

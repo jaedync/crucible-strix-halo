@@ -197,6 +197,28 @@ __device__ __forceinline__ uint32_t Chunks(const LinJob& job) {
   return (job.I / 16 / job.S + kChunk - 1) / kChunk;
 }
 
+// On ROCm 10.2 (clang >= 24), generic loads of uniform descriptor structs (items[it], jobs[item.job])
+// emit 18-20 vector global_load instructions instead of SMEM s_load, burning VGPRs (dropping
+// LinRingRowsKernel<2..8, false> from 12 to 10 waves/SIMD) and stalling on vmcnt. Loading raw
+// 32-bit words via constant address space(4) restores SMEM s_load and 0 vector global_loads.
+template <class T>
+__device__ __forceinline__ T ReadUniformDesc(const T* p, int idx) {
+  static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % 4 == 0 && alignof(T) >= 4);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang_major__) && __clang_major__ >= 24
+  using Cu = const __attribute__((address_space(4))) uint32_t;
+  constexpr size_t kWords = sizeof(T) / 4;
+  const Cu* src = reinterpret_cast<const Cu*>(reinterpret_cast<uintptr_t>(p + __builtin_amdgcn_readfirstlane(idx)));
+  uint32_t raw[kWords];
+#pragma unroll
+  for (size_t i = 0; i < kWords; ++i) raw[i] = src[i];
+  T val;
+  __builtin_memcpy(&val, raw, sizeof(T));
+  return val;
+#else
+  return p[idx];
+#endif
+}
+
 }  // namespace lin_ring
 
 // R=1 ring without a block barrier between items: the loaders stream the
@@ -222,8 +244,13 @@ __global__ void __launch_bounds__(320) LinRingFlowKernel(const LinJob* __restric
   uint32_t seq = 0;
   if (threadIdx.x < 32 * lin_ring::kLoaders) {
     for (int it = blockIdx.x; it < n; it += gridDim.x) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+      const GemvItem item = lin_ring::ReadUniformDesc(items, it);
+      const LinJob job = lin_ring::ReadUniformDesc(jobs, item.job);
+#else
       const GemvItem item = items[it];
       const LinJob& job = jobs[item.job];
+#endif
       const int K = __builtin_amdgcn_readfirstlane(job.K);
       lin_ring::LoadAny<Front, 0, MaxK>(K, job, item, payload, control, seq);
       seq += lin_ring::Chunks(job);
@@ -233,8 +260,13 @@ __global__ void __launch_bounds__(320) LinRingFlowKernel(const LinJob* __restric
   const int cw = __builtin_amdgcn_readfirstlane((threadIdx.x >> 5) - lin_ring::kLoaders);
   uint32_t round = 0;
   for (int it = blockIdx.x, k = 0; it < n; it += gridDim.x, ++k) {
+#if defined(__clang_major__) && __clang_major__ >= 24
+    const GemvItem item = lin_ring::ReadUniformDesc(items, it);
+    const LinJob job = lin_ring::ReadUniformDesc(jobs, item.job);
+#else
     const GemvItem item = items[it];
     const LinJob& job = jobs[item.job];
+#endif
     const int K = __builtin_amdgcn_readfirstlane(job.K);
     // A wave writes buffer k & 1 only after the barrier of item k - 1, which
     // every wave reaches after it finished item k - 2.

@@ -122,7 +122,6 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   if ((int)blockIdx.x >= n) return;
   const Exl3GemmItem it = items[blockIdx.x];
   const HalfGemmJob j = jobs[it.job];
-  const LinJob& L = lin[it.job];
   const int tid = threadIdx.x, lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5), wr = wave >> 1, wc = wave & 1;
   const int A = j.I / 16, c0 = it.b0 * 16;
@@ -218,6 +217,8 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     if constexpr (DG == 2) if (c + 1 < A) step(c + 1, S1{});
   }
   __syncthreads();
+  // Load by value after the GEMM loop so clang 24 keeps L out of the loop's SGPR live range and does not reload L across L.dst stores.
+  const LinJob L = lin[it.job];
   // Epilogue of PrefillGemmOutKernel on whole 128-column rows: row tile rt of both row halves goes
   // to two 16-row stages, then each wave transforms 8 of the 32 staged rows.
   float* stage = reinterpret_cast<float*>(lds);

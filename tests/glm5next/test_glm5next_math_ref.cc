@@ -5,6 +5,7 @@
 //   4. NoPE MLA absorbed decode == decompressed prefill exactness (< 1e-5) on full & sparse DSA token sets
 //   5. DSA pooled Lightning Indexer (interleaved RoPE, kpool=4 compression, always_select_tail, top-K selection)
 //   6. MoE sigmoid + noaux_tc + norm_topk_prob + routed_scaling_factor=2.5 + swiglu_limit=10.0 + ungated shared expert + MTP
+#include "../../engine/exl3/kernels/lane_window.h"
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/geometry.h"
 
@@ -410,16 +411,88 @@ static void TestMoeRoutingClampedSwiGluSharedAndMtp() {
   for (float v : mtp_logits) CHECK(std::isfinite(v));
 }
 
+// Exhaustive host verification that fast K=25 (w2-free alignbit(w0, w1, 30 - shift)), K=35, and K=6
+// trellis state extraction used in Glm5NextTileDecodeSched<K> matches crucible::LaneStates<K> bit-for-bit!
+static void TestFastExl3LaneStatesBitExact() {
+  uint32_t seed = 0x20261211u;
+  auto next_u32 = [&]() {
+    seed = seed * 1664525u + 1013904223u;
+    return seed;
+  };
+  for (int trial = 0; trial < 256; ++trial) {
+    const uint32_t w0 = next_u32();
+    const uint32_t w1 = next_u32();
+    const uint32_t w2 = next_u32();
+    for (int lane = 0; lane < 32; ++lane) {
+      // K=25: shift is always <= 30, so w2 is unused and st[7] == AlignBit(w0, w1, 30 - shift)!
+      {
+        const crucible::LaneWindow<25> win(lane);
+        CHECK(win.shift >= 1 && win.shift <= 30);
+        uint32_t ref[8];
+        crucible::LaneStates<25>(w0, w1, w2, win.shift, ref);
+        const uint32_t a0 = crucible::AlignBit(w0, w1, 32 - win.shift);
+        uint32_t fast[8];
+        fast[0] = a0;
+        fast[1] = a0 >> 13;
+        fast[2] = a0 >> 11;
+        fast[3] = a0 >> 8;
+        fast[4] = a0 >> 6;
+        fast[5] = a0 >> 3;
+        fast[6] = a0 >> 1;
+        fast[7] = crucible::AlignBit(w0, w1, 30 - win.shift);
+        CHECK(((fast[0] >> 16) & 0xFFFFu) == (ref[0] & 0xFFFFu));
+        for (int j = 1; j < 8; ++j) CHECK((fast[j] & 0xFFFFu) == (ref[j] & 0xFFFFu));
+      }
+      // K=35: st[0].h == ref[0] and st[1..7].l == ref[1..7].
+      {
+        const crucible::LaneWindow<35> win(lane);
+        uint32_t ref[8];
+        crucible::LaneStates<35>(w0, w1, w2, win.shift, ref);
+        const uint32_t a0 = crucible::AlignBit(w0, w1, 32 - win.shift);
+        const uint32_t a1 = crucible::AlignBit(w1, w2, 32 - win.shift);
+        uint32_t fast[8];
+        fast[0] = a0;
+        fast[1] = a0 >> 12;
+        fast[2] = a0 >> 9;
+        fast[3] = a0 >> 5;
+        fast[4] = a0 >> 2;
+        fast[5] = crucible::AlignBit(a0, a1, 30);
+        fast[6] = crucible::AlignBit(a0, a1, 27);
+        fast[7] = crucible::AlignBit(a0, a1, 23);
+        CHECK(((fast[0] >> 16) & 0xFFFFu) == (ref[0] & 0xFFFFu));
+        for (int j = 1; j < 8; ++j) CHECK((fast[j] & 0xFFFFu) == (ref[j] & 0xFFFFu));
+      }
+      // K=6: st[0].h == ref[0] and st[1..7].l == ref[1..7].
+      {
+        const crucible::LaneWindow<6> win(lane);
+        uint32_t ref[8];
+        crucible::LaneStates<6>(w0, w1, w2, win.shift, ref);
+        const uint32_t a0 = crucible::AlignBit(w0, w1, 32 - win.shift);
+        const uint32_t a1 = crucible::AlignBit(w1, w2, 32 - win.shift);
+        uint32_t fast[8];
+        fast[0] = a0;
+        for (int j = 1; j < 8; ++j) {
+          const int end = j * 6 + 16;
+          fast[j] = (end <= 32) ? (a0 >> (32 - end)) : crucible::AlignBit(a0, a1, 64 - end);
+        }
+        CHECK(((fast[0] >> 16) & 0xFFFFu) == (ref[0] & 0xFFFFu));
+        for (int j = 1; j < 8; ++j) CHECK((fast[j] & 0xFFFFu) == (ref[j] & 0xFFFFu));
+      }
+    }
+  }
+}
+
 int main() {
   TestMhcSinkhornAndMixing();
   TestKdaStepEqualsChunkwise();
   TestFp8LatentKvRoundTrip();
   TestMlaAbsorbedEqualsDecompressedAndDsaIndexer();
   TestMoeRoutingClampedSwiGluSharedAndMtp();
+  TestFastExl3LaneStatesBitExact();
   if (g_failures != 0) {
     std::fprintf(stderr, "glm5next_math_ref_test: %d failures\n", g_failures);
     return 1;
   }
-  std::printf("glm5next_math_ref_test: PASS (mHC + KDA step==chunk + FP8 E4M3 + MLA absorbed==decomp + DSA + MoE + MTP)\n");
+  std::printf("glm5next_math_ref_test: PASS (mHC + KDA step==chunk + FP8 E4M3 + MLA absorbed==decomp + DSA + MoE + MTP + EXL3 LaneStates)\n");
   return 0;
 }

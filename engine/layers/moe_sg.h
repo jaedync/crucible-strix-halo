@@ -45,9 +45,13 @@
 namespace crucible {
 
 // Control words: [0] claim counter, [1] exit counter, then 8 per job: [0..4] gate/up units done per 128-column
-// block, [5] mid blocks done.
+// block, [5] mid blocks done. MoeSgStageKernel (moe_sg_stage.h, R <= 4) places kSgCombBlocks combine-arrival
+// counters immediately after its J job entries; static_assert checks they fit inside kSgCtlWords.
 constexpr int kSgJobWords = 8;
+constexpr int kSgCombBlocks = kHidden / 128;
 constexpr int kSgCtlWords = 2 + kSgJobWords * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows));
+static_assert(2 + kSgJobWords * MoeExpertJobs(kMoeSgStageMaxR) + kSgCombBlocks <= kSgCtlWords,
+              "kSgCtlWords must hold MoeSgStageKernel combine counters");
 constexpr int kSgGuUnits = 2 * (kMoeInter / 16);  // 80
 constexpr int kSgDnUnits = kHidden / 16;          // 160
 // Engine launch shape: K4 steps (512 B per wave) in flight, K6 steps in flight, column blocks per gate/up and
@@ -124,6 +128,61 @@ struct SgX {
   }
 };
 
+// On-the-fly input transform for MoeSgStageKernel gate/up units (zero global gu.xh write/read).
+// Each 128-element Hadamard block `blk` produces steps `2*blk` (slot 0, lanes 0..15) and `2*blk + 1` (slot 1,
+// lanes 16..31) in the exact SgX<N> LDS layout [slot][row][q][tile][a, b], using MoeRowsInSlotsKernel's arithmetic.
+template <int N>
+struct SgXStage {
+  static_assert(N >= 1 && N <= kMoeSgStageMaxR);
+  const float* src;
+  const __half* suh;
+  int lds;
+  int lane;
+  int rows;
+  uint32_t row_pack;
+  int sp_off;
+  int off0;
+  int off1;
+  __device__ __forceinline__ SgXStage(const LinJob& j, int lane_, int rows_, uint32_t row_pack_)
+      : src(UniformPtr(j.src)),
+        suh(UniformPtr(j.suh)),
+        lds(__builtin_amdgcn_readfirstlane(j.lds)),
+        lane(lane_),
+        rows(rows_),
+        row_pack(row_pack_) {
+    const MoeSgStageLdsMap m = MoeSgStageLaneLds(lane_);
+    sp_off = m.step_slot * N * 32;
+    off0 = m.off0;
+    off1 = m.off1;
+  }
+  __device__ __forceinline__ void StageBlock(int blk, uint32_t* xw) const {
+    const int c0 = blk * 128 + lane * 4;
+    const uint2 hs = *reinterpret_cast<const uint2*>(suh + c0);
+    const __half* sh = reinterpret_cast<const __half*>(&hs);
+    uint32_t* dst = xw + sp_off;
+    // Keep one row's transform live at a time so the scheduler never hoists N rows of sx + Wht128Dpp
+    // across the K4 weight ring (keeps MoeSgStageKernel<1..4> spill-free on both Qwen4 and Flash-Next).
+#pragma unroll 1
+    for (int r = 0; r < N; ++r) {
+      if (r < rows) {
+        const int src_row = MoeSgStageUnpackRow(row_pack, r);
+        const float4 sx = *reinterpret_cast<const float4*>(src + (size_t)src_row * lds + c0);
+        const float s[4] = {sx.x, sx.y, sx.z, sx.w};
+        float v[4];
+        LinInLane<false, true>(s, sh, v);  // RoundH(RoundH(s) * suh), Wht128Dpp
+        const __half2 h01 = __halves2half2(__float2half(v[0] * kHadNorm), __float2half(v[1] * kHadNorm));
+        const __half2 h23 = __halves2half2(__float2half(v[2] * kHadNorm), __float2half(v[3] * kHadNorm));
+        dst[r * 32 + off0] = *reinterpret_cast<const uint32_t*>(&h01);
+        dst[r * 32 + off1] = *reinterpret_cast<const uint32_t*>(&h23);
+      } else {
+        dst[r * 32 + off0] = 0u;
+        dst[r * 32 + off1] = 0u;
+      }
+      __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+};
+
 // Late claim (moe-r35b, MoeSgKernel OPT bits 8..15): the unit body issues the wave's next claim at the start of the
 // round that leaves at most `lead` steps of the unit (round 0 for a short unit), so the claim order follows the
 // unit ends and a wave does not bind its next unit while it still has a long unit to run. Lane 0 gets the value.
@@ -174,8 +233,9 @@ __device__ __forceinline__ void SgLdsOrder() { __builtin_amdgcn_fence(__ATOMIC_A
 // steps repeat per block; the sums and the stores of a block happen at its last step.
 // rows <= N: the job's rows. Rows past it run on zero x and are not stored; every stored row keeps its own
 // arithmetic, so a body for more rows serves a job with fewer (fewer bodies, less code).
-template <int N, int D, int CACHE, int MUT, int CB, bool LATE = false, class H = SgLate>
-__device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* xw, int rows = N, H lt = {}) {
+template <int N, int D, int CACHE, int MUT, int CB, bool LATE = false, class H = SgLate, bool StageX = false>
+__device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* xw, int rows = N, H lt = {},
+                                            uint32_t row_pack = 0u) {
   const int lane = threadIdx.x & 31;
   const int e = lane >> 3;
   const int A = __builtin_amdgcn_readfirstlane(j.I >> 4);
@@ -184,6 +244,112 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
   const auto rs = StreamRsrc(tiles + (size_t)cb * A * 32, (uint32_t)CB * A * 128);
   // x step of stream step s (x repeats per column block).
   auto xstep = [&](int s) { return CB == 1 ? s : s % steps; };
+  float* out = j.partial;
+  float acc[N][2];
+#pragma unroll
+  for (int r = 0; r < N; ++r) acc[r][0] = acc[r][1] = 0.f;
+  // MoeGemvCols's shuffle sums: lane q = 0 holds (a0 + a1) + (a2 + a3); q is lane bits 3..4 here.
+  auto flush = [&](int b) {
+    const int col = 16 * (cb + b) + (lane & 7);
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float v = acc[r][h];
+        if constexpr (MUT == 1) {
+          v = v + SgXor16f(v);
+          v = v + SgXor8f(v);
+        } else {
+          v = v + SgXor8f(v);
+          v = v + SgXor16f(v);
+        }
+        acc[r][h] = 0.f;
+        if (lane < 8 && r < rows) out[r * j.O + col + 8 * h] = v;
+      }
+    }
+  };
+  // Full rounds only (32/8 on Qwen4, 40/10 on Flash-Next): each ring slot keeps its registers, and a block ends at the
+  // end of a round.
+  if (steps % D != 0) __builtin_trap();
+  if constexpr (StageX) {
+    static_assert(CB == 1, "StageX supports single column block per gate/up unit");
+    if (steps & 1) __builtin_trap();
+    const SgXStage<N> xst(j, lane, rows, row_pack);
+    B128u4 wr[D];
+#pragma unroll
+    for (int f = 0; f < D; ++f) {
+      wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, f * 512, CACHE);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    auto step = [&](int s, int f, auto do_stage) {
+      if constexpr (decltype(do_stage)::value) {
+        __builtin_amdgcn_sched_barrier(0);
+        SgLdsOrder();
+        xst.StageBlock(s >> 1, xw);
+        SgLdsOrder();
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      const B128u4 w = wr[f];
+      uint32_t v[4] = {w[0], w[1], w[2], w[3]};
+      uint32_t p[4] = {(uint32_t)__builtin_amdgcn_mov_dpp8((int)w[3], kDpp8Prev), w[0], w[1], w[2]};
+      if constexpr (MUT != 10 && MUT != 13) {
+        SgTranspose(v, lane);
+        SgTranspose(p, lane);
+      }
+      __half2 P[4][4];
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        if constexpr (MUT == 13) {
+#pragma unroll
+          for (int k = 0; k < 4; ++k) P[g][k] = B128AsH2(v[k] ^ p[g]);
+        } else {
+          DecodeLane<4, kMulMode>(p[g], v[g], 0u, 20, P[g]);
+        }
+      }
+      wr[f] = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, (s + D) * 512, CACHE);
+      __builtin_amdgcn_sched_barrier(0);
+      const uint32_t* xsl = xw + (s & 1) * N * 32 + e * 8;
+#pragma unroll
+      for (int r = 0; r < N; ++r) {
+        const B128u4 xa = *reinterpret_cast<const B128u4*>(xsl + r * 32);
+        const B128u4 xb = *reinterpret_cast<const B128u4*>(xsl + r * 32 + 4);
+        const uint32_t xx[8] = {xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]};
+#pragma unroll
+        for (int gi = 0; gi < 4; ++gi) {
+          const int g = MUT == 3 ? (gi < 2 ? 1 - gi : gi) : gi;
+          const __half2 ha = B128AsH2(xx[2 * g]), hb = B128AsH2(xx[2 * g + 1]);
+          acc[r][0] = Dot2(P[g][0], ha, acc[r][0]);
+          if (!(MUT == 2 && g == 3 && s == steps - 1)) acc[r][0] = Dot2(P[g][1], hb, acc[r][0]);
+          acc[r][1] = Dot2(P[g][2], ha, acc[r][1]);
+          if (!(MUT == 2 && g == 3 && s == steps - 1)) acc[r][1] = Dot2(P[g][3], hb, acc[r][1]);
+        }
+      }
+      // Keep each step's P[4][4] live range strictly disjoint from the next step's DecodeLane.
+      __builtin_amdgcn_sched_barrier(0);
+    };
+    auto run_round = [&]<int Parity>(int s0) {
+      if constexpr (LATE) lt.At(s0, steps, D, lane);
+      [&]<int... F>(std::integer_sequence<int, F...>) {
+        (step(s0 + F, F, std::bool_constant<((Parity + F) & 1) == 0>{}), ...);
+      }(std::make_integer_sequence<int, D>{});
+    };
+    if constexpr ((D & 1) == 0) {
+#pragma unroll 1
+      for (int s0 = 0; s0 < steps; s0 += D) run_round.template operator()<0>(s0);
+    } else {
+      // Odd D (Flash-Next D=5, steps=40): pair an even round and an odd round so StageBlock parity is
+      // compile-time constant with zero runtime branches inside the unrolled weight ring; #pragma unroll 1
+      // keeps LLVM from fully unrolling the 4-iteration outer loop (which otherwise spills on gfx1151).
+      if (steps % (2 * D) != 0) __builtin_trap();
+#pragma unroll 1
+      for (int s0 = 0; s0 < steps; s0 += 2 * D) {
+        run_round.template operator()<0>(s0);
+        run_round.template operator()<1>(s0 + D);
+      }
+    }
+    flush(0);
+    return;
+  }
   const SgX<N> xs(j, A, lane, rows);
   constexpr int NX = SgX<N>::NX;
   B128u4 wr[D];
@@ -199,9 +365,6 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
   }
   xs.Store(xw, xw + 2 * N * 32, x0, lane);
   SgLdsOrder();
-  float acc[N][2];
-#pragma unroll
-  for (int r = 0; r < N; ++r) acc[r][0] = acc[r][1] = 0.f;
   auto step = [&](int s, int f) {
     // x(s + 1) arrived with w(s) (issued just before it): stage it in the other slot.
     if constexpr (MUT != 11) xs.Store(xw + ((s + 1) & 1) * N * 32, xw + 2 * N * 32, xr[(f + 1) % D], lane);
@@ -244,30 +407,6 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
       }
     }
   };
-  // MoeGemvCols's shuffle sums: lane q = 0 holds (a0 + a1) + (a2 + a3); q is lane bits 3..4 here.
-  float* out = j.partial;
-  auto flush = [&](int b) {
-    const int col = 16 * (cb + b) + (lane & 7);
-#pragma unroll
-    for (int r = 0; r < N; ++r) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        float v = acc[r][h];
-        if constexpr (MUT == 1) {
-          v = v + SgXor16f(v);
-          v = v + SgXor8f(v);
-        } else {
-          v = v + SgXor8f(v);
-          v = v + SgXor16f(v);
-        }
-        acc[r][h] = 0.f;
-        if (lane < 8 && r < rows) out[r * j.O + col + 8 * h] = v;
-      }
-    }
-  };
-  // Full rounds only (40 and 10 steps per block): each ring slot keeps its registers, and a block ends at the
-  // end of a round.
-  if (steps % D != 0) __builtin_trap();
   for (int s0 = 0; s0 < CB * steps; s0 += D) {
     if constexpr (LATE) lt.At(s0, CB * steps, D, lane);
 #pragma unroll
@@ -280,9 +419,10 @@ __device__ __forceinline__ void MoeSgUnitK4(const LinJob& j, int cb, uint32_t* x
 }
 
 // K6 unit (shared expert): MoeGemvCols's loads and arithmetic for one column block, 4 tiles per step, DS steps in
-// flight, x from the same per-wave LDS ring.
-template <int N, int DS, int CACHE, bool LATE = false, class H = SgLate>
-__device__ __forceinline__ void MoeSgUnitK6(const LinJob& j, int cb, uint32_t* xw, H lt = {}) {
+// flight, x from the same per-wave LDS ring (or on-the-fly SgXStage when StageX is true).
+template <int N, int DS, int CACHE, bool LATE = false, class H = SgLate, bool StageX = false>
+__device__ __forceinline__ void MoeSgUnitK6(const LinJob& j, int cb, uint32_t* xw, H lt = {},
+                                            uint32_t row_pack = 0u) {
   constexpr int K = 6, T = TileDwords(K);
   const int lane = threadIdx.x & 31;
   const LaneWindow<K> win(lane);
@@ -292,10 +432,7 @@ __device__ __forceinline__ void MoeSgUnitK6(const LinJob& j, int cb, uint32_t* x
   const uint32_t* tiles = UniformPtr(j.tiles);
   const auto rs = StreamRsrc(tiles + (size_t)cb * A * T, (uint32_t)A * T * 4);
   const int o0 = 4 * win.d0, o1 = 4 * ((win.d0 + 1) % T), o2 = 4 * ((win.d0 + 2) % T);
-  const SgX<N> xs(j, A, lane);
-  constexpr int NX = SgX<N>::NX;
   uint32_t wr[DS][4][3];
-  B128u4 xr[DS][NX];
   auto load_step = [&](int s, uint32_t (&dst)[4][3]) {
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
@@ -305,47 +442,90 @@ __device__ __forceinline__ void MoeSgUnitK6(const LinJob& j, int cb, uint32_t* x
       dst[g][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, CACHE);
     }
   };
-  B128u4 x0[NX];
-  xs.Load(0, x0);
-#pragma unroll
-  for (int f = 0; f < DS; ++f) {
-    xs.Load(f + 1, xr[(f + 1) % DS]);
-    load_step(f, wr[f]);
-    __builtin_amdgcn_sched_barrier(0);
-  }
-  xs.Store(xw, xw + 2 * N * 32, x0, lane);
-  SgLdsOrder();
   float acc[N][2];
 #pragma unroll
   for (int r = 0; r < N; ++r) acc[r][0] = acc[r][1] = 0.f;
-  auto step = [&](int s, int f) {
-    xs.Store(xw + ((s + 1) & 1) * N * 32, xw + 2 * N * 32, xr[(f + 1) % DS], lane);
-    SgLdsOrder();
-    __half2 P[4][4];
-#pragma unroll
-    for (int g = 0; g < 4; ++g) DecodeLane<K, kMulMode>(wr[f][g][0], wr[f][g][1], wr[f][g][2], win.shift, P[g]);
-    xs.Load(s + 1 + DS, xr[(f + 1) % DS]);
-    load_step(s + DS, wr[f]);
-    __builtin_amdgcn_sched_barrier(0);
-    const uint32_t* xsl = xw + (s & 1) * N * 32 + q * 8;
-#pragma unroll
-    for (int r = 0; r < N; ++r) {
-#pragma unroll
-      for (int g = 0; g < 4; ++g) {
-        const B128u2 x2 = *reinterpret_cast<const B128u2*>(xsl + r * 32 + 2 * g);
-        const __half2 ha = B128AsH2(x2[0]), hb = B128AsH2(x2[1]);
-        acc[r][0] = Dot2(P[g][0], ha, acc[r][0]);
-        acc[r][0] = Dot2(P[g][1], hb, acc[r][0]);
-        acc[r][1] = Dot2(P[g][2], ha, acc[r][1]);
-        acc[r][1] = Dot2(P[g][3], hb, acc[r][1]);
-      }
-    }
-  };
   if (steps % DS != 0) __builtin_trap();
-  for (int s0 = 0; s0 < steps; s0 += DS) {
-    if constexpr (LATE) lt.At(s0, steps, DS, lane);
+  if constexpr (StageX) {
+    if (steps & 1) __builtin_trap();
+    const SgXStage<N> xst(j, lane, N, row_pack);
 #pragma unroll
-    for (int f = 0; f < DS; ++f) step(s0 + f, f);
+    for (int f = 0; f < DS; ++f) {
+      load_step(f, wr[f]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    auto step = [&](int s, int f) {
+      if ((s & 1) == 0) {
+        SgLdsOrder();
+        xst.StageBlock(s >> 1, xw);
+        SgLdsOrder();
+      }
+      __half2 P[4][4];
+#pragma unroll
+      for (int g = 0; g < 4; ++g) DecodeLane<K, kMulMode>(wr[f][g][0], wr[f][g][1], wr[f][g][2], win.shift, P[g]);
+      load_step(s + DS, wr[f]);
+      __builtin_amdgcn_sched_barrier(0);
+      const uint32_t* xsl = xw + (s & 1) * N * 32 + q * 8;
+#pragma unroll
+      for (int r = 0; r < N; ++r) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          const B128u2 x2 = *reinterpret_cast<const B128u2*>(xsl + r * 32 + 2 * g);
+          const __half2 ha = B128AsH2(x2[0]), hb = B128AsH2(x2[1]);
+          acc[r][0] = Dot2(P[g][0], ha, acc[r][0]);
+          acc[r][0] = Dot2(P[g][1], hb, acc[r][0]);
+          acc[r][1] = Dot2(P[g][2], ha, acc[r][1]);
+          acc[r][1] = Dot2(P[g][3], hb, acc[r][1]);
+        }
+      }
+    };
+    for (int s0 = 0; s0 < steps; s0 += DS) {
+      if constexpr (LATE) lt.At(s0, steps, DS, lane);
+#pragma unroll
+      for (int f = 0; f < DS; ++f) step(s0 + f, f);
+    }
+  } else {
+    const SgX<N> xs(j, A, lane);
+    constexpr int NX = SgX<N>::NX;
+    B128u4 xr[DS][NX];
+    B128u4 x0[NX];
+    xs.Load(0, x0);
+#pragma unroll
+    for (int f = 0; f < DS; ++f) {
+      xs.Load(f + 1, xr[(f + 1) % DS]);
+      load_step(f, wr[f]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    xs.Store(xw, xw + 2 * N * 32, x0, lane);
+    SgLdsOrder();
+    auto step = [&](int s, int f) {
+      xs.Store(xw + ((s + 1) & 1) * N * 32, xw + 2 * N * 32, xr[(f + 1) % DS], lane);
+      SgLdsOrder();
+      __half2 P[4][4];
+#pragma unroll
+      for (int g = 0; g < 4; ++g) DecodeLane<K, kMulMode>(wr[f][g][0], wr[f][g][1], wr[f][g][2], win.shift, P[g]);
+      xs.Load(s + 1 + DS, xr[(f + 1) % DS]);
+      load_step(s + DS, wr[f]);
+      __builtin_amdgcn_sched_barrier(0);
+      const uint32_t* xsl = xw + (s & 1) * N * 32 + q * 8;
+#pragma unroll
+      for (int r = 0; r < N; ++r) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          const B128u2 x2 = *reinterpret_cast<const B128u2*>(xsl + r * 32 + 2 * g);
+          const __half2 ha = B128AsH2(x2[0]), hb = B128AsH2(x2[1]);
+          acc[r][0] = Dot2(P[g][0], ha, acc[r][0]);
+          acc[r][0] = Dot2(P[g][1], hb, acc[r][0]);
+          acc[r][1] = Dot2(P[g][2], ha, acc[r][1]);
+          acc[r][1] = Dot2(P[g][3], hb, acc[r][1]);
+        }
+      }
+    };
+    for (int s0 = 0; s0 < steps; s0 += DS) {
+      if constexpr (LATE) lt.At(s0, steps, DS, lane);
+#pragma unroll
+      for (int f = 0; f < DS; ++f) step(s0 + f, f);
+    }
   }
 #pragma unroll
   for (int r = 0; r < N; ++r)
@@ -391,8 +571,10 @@ __device__ __forceinline__ void MoeSgRowsP2(int K, int rows, const LinJob& j, in
 // for 1, 2, 4 and R rows (MoeSgRowsP2's set without its duplicate bodies at R = 2 and 4), 3 = 1 and R rows, 4 = 1,
 // 2 and R rows, 5 = R rows only. A job runs the smallest body of at least its rows (same arithmetic per stored row).
 // MUT 23 (mutant, must fail the byte check): a job of 2 rows runs the 1-row body.
-template <int R, int NP, int D, int DS, int CACHE, int MUT, int CB, bool LATE = false, class H = SgLate>
-__device__ __forceinline__ void MoeSgRowsSet(int K, int rows, const LinJob& j, int cb, uint32_t* xw, H lt = {}) {
+template <int R, int NP, int D, int DS, int CACHE, int MUT, int CB, bool LATE = false, class H = SgLate,
+          bool StageX = false>
+__device__ __forceinline__ void MoeSgRowsSet(int K, int rows, const LinJob& j, int cb, uint32_t* xw, H lt = {},
+                                             uint32_t row_pack = 0u) {
   static_assert(NP >= 2 && NP <= 5);
   static_assert(!LATE || CB == 1 || std::is_same_v<H, SgLate>, "deferred completion needs CB == 1 for K6");
   constexpr bool b1 = NP != 5 && R > 1, b2 = (NP == 2 || NP == 4) && R > 2, b4 = NP == 2 && R > 4;
@@ -401,22 +583,22 @@ __device__ __forceinline__ void MoeSgRowsSet(int K, int rows, const LinJob& j, i
 #pragma unroll
     for (int b = 0; b < CB; ++b) {
       if constexpr (LATE && CB > 1) {
-        if (b + 1 == CB) MoeSgUnitK6<R, DS, CACHE, true, H>(j, cb + b, xw, lt);
-        else MoeSgUnitK6<R, DS, CACHE, false>(j, cb + b, xw);
+        if (b + 1 == CB) MoeSgUnitK6<R, DS, CACHE, true, H, StageX>(j, cb + b, xw, lt, row_pack);
+        else MoeSgUnitK6<R, DS, CACHE, false, SgLate, StageX>(j, cb + b, xw, {}, row_pack);
       } else {
-        MoeSgUnitK6<R, DS, CACHE, LATE, H>(j, cb + b, xw, lt);
+        MoeSgUnitK6<R, DS, CACHE, LATE, H, StageX>(j, cb + b, xw, lt, row_pack);
       }
     }
   } else if (K != 4) {
     __builtin_trap();
   } else if (b1 && rows <= (MUT == 23 ? 2 : 1)) {
-    MoeSgUnitK4<1, D, CACHE, MUT, CB, LATE, H>(j, cb, xw, rows, lt);
+    MoeSgUnitK4<1, D, CACHE, MUT, CB, LATE, H, StageX>(j, cb, xw, rows, lt, row_pack);
   } else if (b2 && rows <= 2) {
-    MoeSgUnitK4<(b2 ? 2 : 1), D, CACHE, MUT, CB, LATE, H>(j, cb, xw, rows, lt);
+    MoeSgUnitK4<(b2 ? 2 : 1), D, CACHE, MUT, CB, LATE, H, StageX>(j, cb, xw, rows, lt, row_pack);
   } else if (b4 && rows <= 4) {
-    MoeSgUnitK4<(b4 ? 4 : 1), D, CACHE, MUT, CB, LATE, H>(j, cb, xw, rows, lt);
+    MoeSgUnitK4<(b4 ? 4 : 1), D, CACHE, MUT, CB, LATE, H, StageX>(j, cb, xw, rows, lt, row_pack);
   } else {
-    MoeSgUnitK4<R, D, CACHE, MUT, CB, LATE, H>(j, cb, xw, rows, lt);
+    MoeSgUnitK4<R, D, CACHE, MUT, CB, LATE, H, StageX>(j, cb, xw, rows, lt, row_pack);
   }
 }
 
@@ -437,14 +619,14 @@ __device__ __forceinline__ void MoeSgRows(int K, int rows, int R, const LinJob& 
   }
 }
 
-// The mid of one 128-column block of job u for all its rows: MoeFusedKernel's arithmetic, into the down job's xh.
-__device__ __forceinline__ void MoeSgMid(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+// The mid of one 128-column block of job (jg, ju -> d) for all its rows: MoeFusedKernel's arithmetic, into d.xh.
+__device__ __forceinline__ void MoeSgMidJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk, int rows) {
   const int lane = threadIdx.x & 31;
   __half* xh = UniformPtr(d.xh);
   for (int r = 0; r < rows; ++r) {
     float gv[4], uv[4];
-    LinOutBlock(gu[u * 2], r, blk, gv);
-    LinOutBlock(gu[u * 2 + 1], r, blk, uv);
+    LinOutBlock(jg, r, blk, gv);
+    LinOutBlock(ju, r, blk, uv);
     const int c0 = blk * 128 + lane * 4;
     float sv[4], v[4];
     __half sh[4];
@@ -455,6 +637,10 @@ __device__ __forceinline__ void MoeSgMid(const LinJob* gu, const LinJob& d, int 
 #pragma unroll
     for (int i = 0; i < 4; ++i) xh[r * kMoeInter + c0 + i] = __float2half(v[i] * kHadNorm);
   }
+}
+
+__device__ __forceinline__ void MoeSgMid(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+  MoeSgMidJobs(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
 }
 
 // Bench timeline trace (MUT 40, moe-r35b, bench/moe_sg_engine.hip variants 190 to 199): a u64 pointer at ctl +
@@ -470,11 +656,10 @@ constexpr int kSgTrWave = kSgTrUnit + 6 * kSgTrMaxUnits, kSgTrWords = kSgTrWave 
 // is LinOutBlock's (0 + the S partials in order, Wht128, times kHadNorm times svh) and MoeSgMid's (Silu(g) u,
 // LinScaleLane, LinInLane, times kHadNorm, to half). Rows past `rows` load row rows - 1 and are not stored.
 template <int N>
-__device__ __forceinline__ void MoeSgMidRows(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+__device__ __forceinline__ void MoeSgMidRowsJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
+                                                 int rows) {
   const int lane = threadIdx.x & 31;
   const int c0 = blk * 128 + lane * 4;
-  const LinJob& jg = gu[u * 2];
-  const LinJob& ju = gu[u * 2 + 1];
   float gv[N][4], uv[N][4];
 #pragma unroll
   for (int r = 0; r < N; ++r)
@@ -523,30 +708,45 @@ __device__ __forceinline__ void MoeSgMidRows(const LinJob* gu, const LinJob& d, 
   }
 }
 
+template <int N>
+__device__ __forceinline__ void MoeSgMidRows(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+  MoeSgMidRowsJobs<N>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
+}
+
 #ifdef QWEN4_MODEL_TARGET
 // Compact mid row dispatch on Qwen4 so 1..4-row routed experts avoid loading 8 rows of partials.
 // Bitwise identical to MoeSgMidRows<R> for all r < rows.
 template <int R>
-__device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+__device__ __forceinline__ void MoeSgMidRowsDispatchJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
+                                                         int rows) {
   if (rows <= 1) {
-    MoeSgMidRows<1>(gu, d, u, blk, rows);
+    MoeSgMidRowsJobs<1>(jg, ju, d, blk, rows);
   } else if constexpr (R > 2) {
     if (rows <= 2) {
-      MoeSgMidRows<2>(gu, d, u, blk, rows);
+      MoeSgMidRowsJobs<2>(jg, ju, d, blk, rows);
     } else if constexpr (R > 4) {
-      if (rows <= 4) MoeSgMidRows<4>(gu, d, u, blk, rows);
-      else MoeSgMidRows<R>(gu, d, u, blk, rows);
+      if (rows <= 4) MoeSgMidRowsJobs<4>(jg, ju, d, blk, rows);
+      else MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
     } else {
-      MoeSgMidRows<R>(gu, d, u, blk, rows);
+      MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
     }
   } else {
-    MoeSgMidRows<R>(gu, d, u, blk, rows);
+    MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
   }
+}
+template <int R>
+__device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
+  MoeSgMidRowsDispatchJobs<R>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
 }
 #else
 template <int R>
+__device__ __forceinline__ void MoeSgMidRowsDispatchJobs(const LinJob& jg, const LinJob& ju, const LinJob& d, int blk,
+                                                         int rows) {
+  MoeSgMidRowsJobs<R>(jg, ju, d, blk, rows);
+}
+template <int R>
 __device__ __forceinline__ void MoeSgMidRowsDispatch(const LinJob* gu, const LinJob& d, int u, int blk, int rows) {
-  MoeSgMidRows<R>(gu, d, u, blk, rows);
+  MoeSgMidRowsJobs<R>(gu[u * 2], gu[u * 2 + 1], d, blk, rows);
 }
 #endif
 
@@ -823,13 +1023,13 @@ static_assert(MoeSgModeShape(kMoeB128Stream).depth == kSgDepth && MoeSgModeShape
               MoeSgModeShape(kMoeB128Stream).waves == 0 && MoeSgModeShape(kMoeB128Stream).opt == 0 &&
               MoeSgModeShape(kMoeB128Stream).cbd == kSgCbd);
 
-// CRUCIBLE_MOE_B128 = 3 and 12 (Engine::MoeSgLaunch; bench/moe_sg_engine.hip variants 170 and 260): 12 runs the
-// shape of MoeSgModeShape(12) with its grid cap, any other mode the default shape (3). MUT: the bench
+// CRUCIBLE_MOE_B128 = 3, 12 and 13 (Engine::MoeSgLaunch; bench/moe_sg_engine.hip variants 170 and 260): 12 and 13 run
+// the shape of MoeSgModeShape(12) with its grid cap, any other mode the default shape (3). MUT: the bench
 // mutants. grid_cap > 0 (bench) replaces the mode's cap.
 template <int R, int MUT = 0>
 void MoeSgModeLaunch(int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0) {
   constexpr MoeSgShape s = kSgModeShape12;
-  if (mode == kMoeB128Hold)
+  if (mode == kMoeB128Hold || mode == kMoeB128Stage)
     MoeSgEngineLaunch<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, 0, s.cbd>(
         gu, dn, ctl, pass_rows, grid_cap > 0 ? grid_cap : MoeSgGridCap(mode, pass_rows));
   else
@@ -840,8 +1040,9 @@ void MoeSgModeLaunch(int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl
 template <int R, int MUT = 0>
 int MoeSgModeGrid(int mode) {
   constexpr MoeSgShape s = kSgModeShape12;
-  return mode == kMoeB128Hold ? MoeSgGrid<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, 0, s.cbd>()
-                              : MoeSgGrid<R, MUT>();
+  return (mode == kMoeB128Hold || mode == kMoeB128Stage)
+             ? MoeSgGrid<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, 0, s.cbd>()
+             : MoeSgGrid<R, MUT>();
 }
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_DECODE_MOE_SG_TU)

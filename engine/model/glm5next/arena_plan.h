@@ -27,6 +27,28 @@ inline constexpr size_t kGpuWeightAlign = 256;
 inline constexpr size_t kDefaultKdaStateElemBytes = 2;
 inline constexpr size_t kDefaultMlaKvElemBytes = 1;
 inline constexpr size_t kDefaultIndexerKeyElemBytes = 2;
+// MALL-resident K=6 FP16 decode-copy strip cap: 16 MiB (< 32 MiB gfx1151 MALL) so wide K=6 linears
+// (kda.qkv_proj 4096->24576 -> O_strip=2048, mla.o_proj 16384->4096 -> O_strip=512) decode once per strip
+// into MALL and consume via HalfGemmOutKernel<1> with zero DRAM write-back spill!
+inline constexpr size_t kGlm5NextHalfCopyMaxBytes = 16u * 1024u * 1024u;
+inline constexpr size_t kGlm5NextHalfCopyMaxElems = kGlm5NextHalfCopyMaxBytes / sizeof(uint16_t);
+inline constexpr int kGlm5NextDefaultMlaPrefillChunk = 1024;
+inline constexpr int kGlm5NextMoeTaskRowSpan = 256;  // 1x RM<=8 or 2-pass L2-cached (WT_CACHE=0) m0 per block
+
+// Computes a balanced 128-aligned output-column strip width O_strip so (in_dim * O_strip * 2) <= cap_elems * 2 B.
+// Returns 0 if even a single 128-column strip exceeds cap_elems or inputs are invalid.
+inline int ComputeGlm5NextHalfCopyStripCols(int in_dim, int out_dim,
+                                            size_t cap_elems = kGlm5NextHalfCopyMaxElems) noexcept {
+  if (in_dim <= 0 || out_dim <= 0 || (out_dim % 128) != 0) return 0;
+  const size_t max_cols_raw = cap_elems / static_cast<size_t>(in_dim);
+  const size_t max_cols = max_cols_raw & ~size_t(127u);
+  if (max_cols < 128u) return 0;
+  if (static_cast<size_t>(out_dim) <= max_cols) return out_dim;
+  const size_t n_strips = (static_cast<size_t>(out_dim) + max_cols - 1u) / max_cols;
+  const size_t balanced = (((static_cast<size_t>(out_dim) + n_strips - 1u) / n_strips) + 127u) & ~size_t(127u);
+  const size_t chosen = (balanced <= max_cols) ? balanced : max_cols;
+  return static_cast<int>(chosen);
+}
 
 inline size_t CheckedAddBytes(size_t a, size_t b) {
   if (b > std::numeric_limits<size_t>::max() - a) {
@@ -48,6 +70,29 @@ inline size_t CheckedMul3(size_t a, size_t b, size_t c) {
 
 inline size_t CheckedMul4(size_t a, size_t b, size_t c, size_t d) {
   return CheckedMulBytes(CheckedMul3(a, b, c), d);
+}
+
+// Pure-host byte size of MLA prefill absorbed-Q + latent-O scratch for a given chunk size and geometry.
+// When 64-head R=512 half-IO applies (GLM-5.3-Flash), both buffers store 2 B elements (BF16 q_abs + FP16 o_lat),
+// with q_abs floored at 32 * nh * R * 4 B to cover batched decode LaunchMlaFastDispatch scratch (<= 16 tokens).
+inline size_t ComputeGlm5NextMlaChunkScratchBytes(const Glm5NextGeometry& g, int max_rows,
+                                                  int mla_chunk_cap = kGlm5NextDefaultMlaPrefillChunk) {
+  if (!g.IsValid() || max_rows <= 0 || mla_chunk_cap <= 0) {
+    throw std::invalid_argument("glm5next: invalid geometry or chunk bounds for MLA scratch");
+  }
+  const size_t chunk = static_cast<size_t>(std::min(max_rows, mla_chunk_cap));
+  const size_t nh = static_cast<size_t>(g.num_attention_heads);
+  const size_t r = static_cast<size_t>(g.kv_lora_rank);
+  const bool half_io =
+      (g.num_attention_heads == 64 && g.kv_lora_rank == 512 && (g.qk_nope_head_dim % 16) == 0 && (g.v_head_dim % 128) == 0);
+  if (half_io) {
+    const size_t qabs_prefill = CheckedMul4(chunk, nh, r, sizeof(uint16_t));
+    const size_t qabs_decode_floor = CheckedMul4(32u, nh, r, sizeof(float));
+    const size_t qabs_b = std::max(qabs_prefill, qabs_decode_floor);
+    const size_t olat_b = CheckedMul4(chunk, nh, r, sizeof(uint16_t));
+    return CheckedAddBytes(qabs_b, olat_b);
+  }
+  return CheckedMulBytes(2u, CheckedMul4(chunk, nh, r, sizeof(float)));
 }
 
 inline size_t CheckedAlignUp(size_t n, size_t align) {

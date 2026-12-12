@@ -188,13 +188,24 @@ __global__ void __launch_bounds__((kHcWsCompute+LW)*32) PrefillHcDotsWsKernel(co
       }
       uint4 v[D][NP][kI][kLoadG];
       auto load=[&](uint4 (&w)[NP][kI][kLoadG],int step) {
+        // Hoist live[pp] out of the inner loops so clang 24 emits one guarded load clause per pp, not 8-16 branches.
 #pragma unroll
-        for (int pp=0;pp<NP;++pp)
+        for (int pp=0;pp<NP;++pp) {
+          if (live[pp]) {
+            const uint16_t* p=src16[pp]+step*STEP;
 #pragma unroll
-          for (int i=0;i<kI;++i)
+            for (int i=0;i<kI;++i)
 #pragma unroll
-            for (int q=0;q<kLoadG;++q)
-              w[pp][i][q]=live[pp] ? *reinterpret_cast<const uint4*>(src16[pp]+step*STEP+i*32+8*q) : uint4{};
+              for (int q=0;q<kLoadG;++q)
+                w[pp][i][q]=*reinterpret_cast<const uint4*>(p+i*32+8*q);
+          } else {
+#pragma unroll
+            for (int i=0;i<kI;++i)
+#pragma unroll
+              for (int q=0;q<kLoadG;++q)
+                w[pp][i][q]=uint4{};
+          }
+        }
       };
       auto store=[&](const uint4 (&w)[NP][kI][kLoadG],int buf) {
 #pragma unroll
@@ -239,13 +250,24 @@ __global__ void __launch_bounds__((kHcWsCompute+LW)*32) PrefillHcDotsWsKernel(co
       }
       float4 v[D][NP][kI][G];
       auto load=[&](float4 (&w)[NP][kI][G],int step) {
+        // Hoist live[pp] out of the inner loops so clang 24 emits one guarded load clause per pp, not 16 branches.
 #pragma unroll
-        for (int pp=0;pp<NP;++pp)
+        for (int pp=0;pp<NP;++pp) {
+          if (live[pp]) {
+            const float* p=src[pp]+step*STEP;
 #pragma unroll
-          for (int i=0;i<kI;++i)
+            for (int i=0;i<kI;++i)
 #pragma unroll
-            for (int h=0;h<G;++h)
-              w[pp][i][h]=live[pp] ? *reinterpret_cast<const float4*>(src[pp]+step*STEP+i*32+4*h) : float4{};
+              for (int h=0;h<G;++h)
+                w[pp][i][h]=*reinterpret_cast<const float4*>(p+i*32+4*h);
+          } else {
+#pragma unroll
+            for (int i=0;i<kI;++i)
+#pragma unroll
+              for (int h=0;h<G;++h)
+                w[pp][i][h]=float4{};
+          }
+        }
       };
       auto store=[&](const float4 (&w)[NP][kI][G],int buf) {
 #pragma unroll

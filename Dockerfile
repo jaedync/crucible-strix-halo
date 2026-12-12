@@ -1,7 +1,7 @@
 # Zero-Python container image of Crucible for gfx1151, built from a pinned release tag.
 # The image holds no model: mount an EXL3 pack or a Qwen4 checkpoint as a volume (docs/DOCKER.md).
-ARG CRUCIBLE_VERSION=v0.44.6
-ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:7.2.4
+ARG CRUCIBLE_VERSION=v0.44.7
+ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
 ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
 
 FROM ${ROCM_IMAGE} AS engine-build
@@ -9,7 +9,7 @@ ARG CRUCIBLE_VERSION
 ARG CRUCIBLE_REPO=https://github.com/jaedync/crucible-strix-halo.git
 ARG BUILD_JOBS=1
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates rocm-llvm-dev \
+ && apt-get install -y --no-install-recommends git make cmake ninja-build python3 ca-certificates amdrocm-llvm-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "${CRUCIBLE_VERSION}" "${CRUCIBLE_REPO}" /opt/crucible
 WORKDIR /opt/crucible

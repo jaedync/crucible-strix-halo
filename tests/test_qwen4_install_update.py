@@ -20,8 +20,8 @@ import test_release_engine as tre  # noqa: E402
 from crucible_cli import cli  # noqa: E402
 from crucible_update_fakes import NEW, World, sha256_bytes, sha256_file  # noqa: E402
 
-QWEN4_INSTALL_STEM = f"crucible-qwen4-{ish.TAG}-gfx1151-rocm7.2-linux-x86_64"
-QWEN4_UPDATE_STEM = f"crucible-qwen4-{NEW}-gfx1151-rocm7.2-linux-x86_64"
+QWEN4_INSTALL_STEM = f"crucible-qwen4-{ish.TAG}-gfx1151-rocm10.2-linux-x86_64"
+QWEN4_UPDATE_STEM = f"crucible-qwen4-{NEW}-gfx1151-rocm10.2-linux-x86_64"
 
 
 def add_qwen4_to_install_release(env, payload=b"#!/bin/sh\necho qwen4-engine\n", *,
@@ -179,7 +179,7 @@ class ReleaseEngineQwen4Test(tre.Fixture):
         out = self.t / "dist"
         r = self.tool(*self.release_args(binary, out, "--rocm-path", str(rocm), "--qwen4-binary", str(qwen4)))
         self.assertEqual(r.returncode, 0, r.stderr)
-        q4_gz = out / f"crucible-qwen4-{tre.TAG}-gfx1151-rocm7.2-linux-x86_64.gz"
+        q4_gz = out / f"crucible-qwen4-{tre.TAG}-gfx1151-rocm10.2-linux-x86_64.gz"
         self.assertTrue(q4_gz.is_file())
         with gzip.open(q4_gz, "rb") as f:
             self.assertEqual(f.read(), qwen4.read_bytes())
