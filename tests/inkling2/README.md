@@ -41,7 +41,9 @@ export CRUCIBLE_EXACT=1
 "$OUT/bench" "$SCLK"
 ```
 
-The second benchmark argument selects one case. The default runs all eight cases.
+The second benchmark argument selects one case. The default runs all nine cases.
+Use `cold` for the four block FP cases with one call per sample.
+This mode reads 96 MiB of unrelated data before each call, outside the timer.
 A uses the original headers. B uses the current headers. Each case uses the same seed in both arms.
 The benchmark checks the output bytes before and after four ABBA cycles.
 It measures wall time in microseconds per call, including launch and synchronization costs.
@@ -55,5 +57,6 @@ The clock sample follows each measurement. It is not a time average.
 - `draft7`: all three draft layers, 1,024 context positions, eight block positions and a 200,058-row BF16 output head.
   Compare all seven tokens, the final recurrent state and the last logits.
 - `draft1`: compare the first token for a one-token request. A computes all seven before trimming. B runs one recurrent step.
+- `rollback8`: capture and restore eight positions across a ring wrap. The parity check overwrites the pools outside the timer.
 
 These are component measurements. They do not measure total generation speed or model quality.

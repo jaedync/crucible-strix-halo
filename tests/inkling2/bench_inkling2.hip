@@ -1,5 +1,5 @@
 // Build this TU twice, once with the original headers. See README.md.
-#include "engine/model/inkling2/gpu_mtp_kernels.h"
+#include <engine/model/inkling2/gpu_mtp_kernels.h>
 
 #include <chrono>
 #include <cstdio>
@@ -254,7 +254,45 @@ BenchArm Draft(bool one) {
   }};
 }
 
+// Force a ring wrap. The timed interval includes only capture and restore.
+BenchArm Rollback() {
+  constexpr int rows = 8;
+  auto st = std::make_shared<Inkling2DeviceState>(mini, mini.sliding_window + rows);
+  auto log = std::make_shared<Inkling2DeviceRollbackBuffer>(mini, rows);
+  st->pos = mini.sliding_window - 3;
+  HIP_OK(hipMemset(st->kv_arena.base, 0x3c, st->kv_pool_bytes));
+  HIP_OK(hipMemset(st->conv_arena.base, 0x35, st->conv_pool_bytes));
+  auto run = [=] {
+    log->Capture(*st, rows);
+    st->pos += rows;
+    log->RestorePreVerify(*st);
+  };
+  auto read = [=] {
+    // Dirty the pools outside the timer, then compare only the saved locations.
+    log->Capture(*st, rows);
+    HIP_OK(hipMemset(st->kv_arena.base, 0, st->kv_pool_bytes));
+    HIP_OK(hipMemset(st->conv_arena.base, 0, st->conv_pool_bytes));
+    st->pos += rows;
+    log->RestorePreVerify(*st);
+    if (st->pos != mini.sliding_window - 3) throw std::runtime_error("rollback position mismatch");
+    auto result = Download(reinterpret_cast<float*>(st->conv_arena.base), st->conv_pool_bytes / sizeof(float));
+    constexpr int width = mini.kv_heads * mini.head_dim;
+    for (const auto& slot : st->kv) {
+      if (!slot.is_sliding) continue;
+      for (const auto* base : {slot.k, slot.v}) {
+        for (int i = 0; i < rows; ++i) {
+          const auto row = Download(base + ((st->pos + i) % slot.capacity) * width, width);
+          result.insert(result.end(), row.begin(), row.end());
+        }
+      }
+    }
+    return result;
+  };
+  return {run, read};
+}
+
 BenchArm Make(const std::string& name) {
+  if (name == "rollback8") return Rollback();
   if (name == "attn") return Prep();
   if (name == "exl3") return Exl3();
   if (name.starts_with("draft")) return Draft(name == "draft1");
@@ -273,6 +311,23 @@ static double Time(const BenchArm& arm, int reps) {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count() / reps;
 }
 
+// A single active expert set can fit in the 32 MiB cache. Read a disjoint
+// 96 MiB buffer before each cold call, outside the timed interval.
+__global__ void FlushCache(const volatile unsigned* data, unsigned* sink) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned value = data[i];
+  if ((i & 31) == 0) sink[i >> 5] = value;
+}
+
+static double TimeCold(const BenchArm& arm, const DeviceArena& buffer) {
+  constexpr unsigned words = (96 << 20) / sizeof(unsigned);
+  auto* p = reinterpret_cast<unsigned*>(buffer.base);
+  FlushCache<<<words / 256, 256>>>(p, p + words);
+  HIP_OK(hipGetLastError());
+  HIP_OK(hipDeviceSynchronize());
+  return Time(arm, 1);
+}
+
 static void Check(const std::string& name, const BenchArm& a, const BenchArm& b) {
   const auto x = a.read(), y = b.read();
   if (x.empty() || x.size() != y.size()) throw std::runtime_error("output size mismatch");
@@ -288,10 +343,16 @@ static void Check(const std::string& name, const BenchArm& a, const BenchArm& b)
 int main(int argc, char** argv) {
   hipDeviceProp_t props{};
   HIP_OK(hipGetDeviceProperties(&props, 0));
-  std::printf("device %s wave %d CU %d\n", props.gcnArchName, props.warpSize, props.multiProcessorCount);
+  std::printf("device %s wave %d multiprocessors %d\n", props.gcnArchName, props.warpSize, props.multiProcessorCount);
   if (props.warpSize != 32) return 2;
-  for (std::string name : {"attn", "exl3", "nv-gu", "nv-down", "mx-gu", "mx-down", "draft7", "draft1"}) {
-    if (argc > 2 && name != argv[2]) continue;
+  const bool cold = argc > 2 && std::string(argv[2]) == "cold";
+  DeviceArena buffer(cold ? 100 << 20 : 0);
+  if (cold) HIP_OK(hipMemset(buffer.base, 0x53, buffer.capacity));
+  bool selected = false;
+  for (std::string name : {"attn", "exl3", "nv-gu", "nv-down", "mx-gu", "mx-down", "draft7", "draft1", "rollback8"}) {
+    if (cold && !name.starts_with("nv") && !name.starts_with("mx")) continue;
+    if (!cold && argc > 2 && name != argv[2]) continue;
+    selected = true;
     const auto a = Before(name), b = Make(name);
     Time(a, 2);
     Time(b, 2);
@@ -299,7 +360,8 @@ int main(int argc, char** argv) {
     const int reps = name.starts_with("draft") ? 1 : (name == "attn" ? 50 : 12);
     for (int cycle = 0; cycle < 4; ++cycle) {
       for (char arm : std::string("ABBA")) {
-        const double us = Time(arm == 'A' ? a : b, reps);
+        const auto& current = arm == 'A' ? a : b;
+        const double us = cold ? TimeCold(current, buffer) : Time(current, reps);
         std::string clk = "unknown";
         if (argc > 1) {
           std::ifstream f(argv[1]);
@@ -310,5 +372,6 @@ int main(int argc, char** argv) {
     }
     Check(name, a, b);
   }
+  return selected ? 0 : 2;
 }
 #endif

@@ -656,10 +656,10 @@ static void TestBf16Head() {
   std::puts("PASS: BF16 head matches expanded FP32, including tail and padding");
 }
 
-static void TestBlockFp() {
+static void TestBlockFp(int in) {
   // Cross the block and expert boundaries with unequal scales and non-monotonic routing.
-  constexpr int in = 128, out = 64, experts = 3, top_k = 2, tokens = 5, slots = tokens * top_k;
-  constexpr size_t n = experts * out * in;
+  constexpr int out = 64, experts = 3, top_k = 2, tokens = 5, slots = tokens * top_k;
+  const size_t n = experts * out * in;
   std::mt19937 rng(3019);
   for (bool nv : {true, false}) {
     std::vector<uint8_t> w(n / (nv ? 2 : 1)), scales(n / (nv ? 16 : 32));
@@ -676,7 +676,7 @@ static void TestBlockFp() {
       else DequantizeMxfp8Expert(w.data() + base, scales.data() + base / 32, out, in, dense.data() + base);
     }
     DeinterleaveGateUp(dense.data(), experts, out, in, gu.data());
-    DeviceArena mem(1 << 20);
+    DeviceArena mem(8 << 20);
     DeviceBlockFp packed{mem.UploadVector(w), mem.UploadVector(scales), nv ? mem.UploadVector(outer) : nullptr};
     const int* ids = mem.UploadVector(std::vector<int>{1, 0, 2, 1, 0, 2, 2, 0, 1, 2});
     const float* input = mem.UploadVector(x);
@@ -697,7 +697,7 @@ static void TestBlockFp() {
 
 int main() {
   TestBf16Head();
-  TestBlockFp();
+  for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);
   TestQuantEmbeddingParity();
   TestExl3Mul1Reuse();
   TestInkling2TinyGpuParity();

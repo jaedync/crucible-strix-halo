@@ -56,10 +56,64 @@ __global__ void __launch_bounds__(256) InklingBlockFpKernel(
   if (!lane) y[size_t(slot) * out + o] = sum;
 }
 
+// Wave shuffles restore the dense FMA order after each contiguous load.
+template <bool Nv>
+__global__ void __launch_bounds__(256) InklingBlockFpTileKernel(
+    DeviceBlockFp weights, const float* __restrict__ x, const int* __restrict__ ids,
+    int top_k, int in, int out, bool down, float* __restrict__ y) {
+  const int lane = threadIdx.x & 31;
+  const int o = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int slot = blockIdx.y;
+  const int e = ids[slot];
+  const int row = down ? o : (o < out / 2 ? 2 * o : 2 * (o - out / 2) + 1);
+  const size_t offset = (size_t(e) * out + row) * in;
+  const float* src = x + size_t(down ? slot : slot / top_k) * in;
+  const uint8_t* w = weights.values + offset / (Nv ? 2 : 1);
+  const uint8_t* scales = weights.scales + offset / (Nv ? 16 : 32);
+  const float outer = Nv ? weights.outer[e] : 1.0f;
+  float acc = 0;
+#if __clang_major__ >= 24  // Clang 22 cannot unroll the outer tile loop.
+#pragma unroll 2
+#endif
+  for (int i = 0; i < in; i += 128) {
+    unsigned codes, lo, hi = 0;
+    if constexpr (Nv) {
+      codes = reinterpret_cast<const uint16_t*>(w + i / 2)[lane];
+      lo = reinterpret_cast<const uint32_t*>(scales + i / 16)[0];
+      hi = reinterpret_cast<const uint32_t*>(scales + i / 16)[1];
+    } else {
+      codes = reinterpret_cast<const uint32_t*>(w + i)[lane];
+      lo = reinterpret_cast<const uint32_t*>(scales + i / 32)[0];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const unsigned group = __shfl(codes, (lane >> 2) + j * 8);
+      float value;
+      if constexpr (Nv) {
+        const unsigned code = group >> ((lane & 3) * 4);
+        const unsigned scale = ((j < 2 ? lo : hi) >> (16 * (j & 1) + 8 * (lane >> 4))) & 255;
+        value = (DevE2M1(code) * DevE4M3(scale)) * outer;
+      } else {
+        const unsigned code = (group >> ((lane & 3) * 8)) & 255;
+        value = DevE4M3(code) * DevE8M0((lo >> (8 * j)) & 255);
+      }
+      acc += src[i + 32 * j + lane] * value;
+    }
+  }
+  const float sum = crucible::WaveSum(acc);
+  if (!lane) y[size_t(slot) * out + o] = sum;
+}
+
 inline void LaunchBlockFp(DeviceBlockFp weights, const float* x, const int* ids, int slots,
                           int top_k, int in, int out, bool down, float* y, hipStream_t stream) {
   const dim3 grid((out + 7) / 8, slots);
-  if (weights.outer) {
+  if (in % 128 == 0 && out % 8 == 0) {
+    if (weights.outer) {
+      InklingBlockFpTileKernel<true><<<grid, 256, 0, stream>>>(weights, x, ids, top_k, in, out, down, y);
+    } else {
+      InklingBlockFpTileKernel<false><<<grid, 256, 0, stream>>>(weights, x, ids, top_k, in, out, down, y);
+    }
+  } else if (weights.outer) {
     InklingBlockFpKernel<true><<<grid, 256, 0, stream>>>(weights, x, ids, top_k, in, out, down, y);
   } else {
     InklingBlockFpKernel<false><<<grid, 256, 0, stream>>>(weights, x, ids, top_k, in, out, down, y);
