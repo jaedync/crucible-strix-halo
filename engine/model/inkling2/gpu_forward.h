@@ -245,11 +245,21 @@ inline std::vector<float> ForwardTokensGpu(
     LaunchInklingAttnPrep(prep, stream);
 
     // 3. Attention projections (EXL3 mul1 K=2..8 or dense FP32).
-    RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
-    RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
-    RunInkling2Linear(lw.wv, ws.v_in, n_tokens, kv_dim, ws.v_lin, ws, stream);
-    RunInkling2Linear(lw.wr, ws.q_in, n_tokens, r_dim, ws.rel_lin, ws, stream);
-    RunInkling2Linear(lw.gate_attn, ws.q_in, n_tokens, q_dim, ws.gate_lin, ws, stream);
+    if (lw.wq.IsExl3()) {
+      Exl3ProjectionBatch batch;
+      batch.Add(lw.wq, ws.q_in, ws.q_lin, d, q_dim);
+      batch.Add(lw.wk, ws.k_in, ws.k_lin, d, kv_dim);
+      batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
+      batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
+      batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
+      LaunchExl3Projections(batch, n_tokens, stream);
+    } else {
+      RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
+      RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
+      RunInkling2Linear(lw.wv, ws.v_in, n_tokens, kv_dim, ws.v_lin, ws, stream);
+      RunInkling2Linear(lw.wr, ws.q_in, n_tokens, r_dim, ws.rel_lin, ws, stream);
+      RunInkling2Linear(lw.gate_attn, ws.q_in, n_tokens, q_dim, ws.gate_lin, ws, stream);
+    }
 
     // 4. K/V ShortConv + K L2Clip + V UnweightedRMSNorm + KV write (staged for multi-token SWA).
     const DeviceKvSlot& kv_slot = st.kv[size_t(slot)];

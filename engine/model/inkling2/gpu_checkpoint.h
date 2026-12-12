@@ -98,7 +98,10 @@ inline void Exl3Layers(const Inkling2Geometry& g, const PackSummary& pack, const
 
 inline Inkling2ArenaPlan Plan(st::Checkpoint& ck, const Inkling2Geometry& g, const PackSummary& pack,
                               const LinearIndex& index) {
-  auto plan = PlanInkling2DenseArenas(g);
+  auto plan = PlanInkling2DenseArenas(g, [&](int l, const char* key) {
+    if (pack.Exl3Attention()) return PrepType::kF32;  // Exl3Layers replaces this arena plan.
+    return PrepDtype(ck.Info("model.llm.layers." + std::to_string(l) + ".attn." + key + ".weight").dtype);
+  });
   plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, pack.embed_k, [&](int l, const std::string& key) {
     return PrepDtype(ck.Info("model.llm.layers." + std::to_string(l) + "." + key).dtype);
   });
@@ -167,7 +170,7 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpCheckpoint(
     index.emplace(m.prefix, &m);
     bytes = CheckedAddBytes(bytes, Exl3MatrixBytes(m.in_dim, m.out_dim, m.k));
   }
-  auto dw = UploadMtpFloatWeights(LoadMtpFloatWeights(ck, g, pack), bytes);
+  auto dw = UploadMtpFloatWeights(LoadMtpFloatWeights(ck, g, pack), bytes, &ck);
   if (pack.format == PackFormat::kDenseBf16) return dw;
   size_t used = 0;
   for (int l = 0; l < g.layers; ++l) {

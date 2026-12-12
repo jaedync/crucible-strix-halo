@@ -104,7 +104,8 @@ struct Inkling2LinearRef {
   const __half* svh = nullptr;
   const float* dense_w = nullptr;  // [out_dim, in_dim] FP32 row-major
 
-  const uint16_t* bf16_w = nullptr;  // BF16 head, widened only in registers
+  const uint16_t* bf16_w = nullptr;
+  const __half* f16_w = nullptr;
   bool IsExl3() const noexcept { return k > 0 && tiles != nullptr; }
 };
 
@@ -128,6 +129,20 @@ inline DevicePrepMatrix UploadPrepMatrix(DeviceArena& arena, st::Checkpoint* ck,
   if (!rank) return {arena.UploadRaw(data, bytes), type};
   if (host.size() % rank) throw std::invalid_argument("inkling2: invalid controller rank");
   return {arena.UploadVector(TransposePrep(data, host.size() / rank, rank, width)), type};
+}
+
+inline Inkling2LinearRef UploadDenseLinear(DeviceArena& arena, st::Checkpoint* ck, const std::string& name,
+                                           const std::vector<float>& host, int in, int out) {
+  const auto matrix = UploadPrepMatrix(arena, ck, name, host);
+  Inkling2LinearRef lin{};
+  lin.in_dim = in;
+  lin.out_dim = out;
+  switch (matrix.type) {
+    case PrepType::kF32: lin.dense_w = static_cast<const float*>(matrix.data); break;
+    case PrepType::kBf16: lin.bf16_w = static_cast<const uint16_t*>(matrix.data); break;
+    case PrepType::kF16: lin.f16_w = static_cast<const __half*>(matrix.data); break;
+  }
+  return lin;
 }
 
 struct DeviceExl3Expert {
@@ -333,15 +348,6 @@ inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const 
     dw.message_query = dw.arena2_small_embed.UploadVector(w.message_query);
   }
 
-  auto make_dense = [&](DeviceArena& arena, const std::vector<float>& vec, int in_dim, int out_dim) {
-    Inkling2LinearRef r;
-    r.in_dim = in_dim;
-    r.out_dim = out_dim;
-    r.k = 0;
-    r.dense_w = arena.UploadVector(vec);
-    return r;
-  };
-
   dw.layers.resize(size_t(g.layers));
   for (int l = 0; l < g.layers; ++l) {
     const LayerWeights& src = w.layers[size_t(l)];
@@ -389,18 +395,23 @@ inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const 
     }
 
     if (!pack.Exl3Attention()) {
-      dst.wq = make_dense(dw.arena1_attn_head, src.wq, g.hidden, int(q_dim));
-      dst.wk = make_dense(dw.arena1_attn_head, src.wk, g.hidden, int(kv_dim));
-      dst.wv = make_dense(dw.arena1_attn_head, src.wv, g.hidden, int(kv_dim));
-      dst.wo = make_dense(dw.arena1_attn_head, src.wo, int(q_dim), g.hidden);
-      dst.gate_attn = make_dense(dw.arena1_attn_head, src.gate_attn, g.hidden, int(q_dim));
-      dst.wr = make_dense(dw.arena1_attn_head, src.wr, g.hidden, int(r_dim));
+      auto projection = [&](const char* key, const std::vector<float>& v, int in, int out) {
+        return UploadDenseLinear(dw.arena1_attn_head, ck, prefix + "attn." + key + ".weight", v, in, out);
+      };
+      dst.wq = projection("wq_du", src.wq, g.hidden, int(q_dim));
+      dst.wk = projection("wk_dv", src.wk, g.hidden, int(kv_dim));
+      dst.wv = projection("wv_dv", src.wv, g.hidden, int(kv_dim));
+      dst.wo = projection("wo_ud", src.wo, int(q_dim), g.hidden);
+      dst.gate_attn = projection("gate_attn", src.gate_attn, g.hidden, int(q_dim));
+      dst.wr = projection("wr_du", src.wr, g.hidden, int(r_dim));
     }
 
     dst.dense_gate_up = dw.arena0_moe_layers[size_t(l)].UploadVector(src.gate_up);
     dst.dense_down = dw.arena0_moe_layers[size_t(l)].UploadVector(src.down);
   }
-  if (!pack.unembed_k && !pack.bf16_head) dw.unembed = make_dense(dw.arena1_attn_head, w.unembed, g.hidden, g.unpadded_vocab);
+  if (!pack.unembed_k && !pack.bf16_head) {
+    dw.unembed = UploadDenseLinear(dw.arena1_attn_head, nullptr, "", w.unembed, g.hidden, g.unpadded_vocab);
+  }
   return dw;
 }
 

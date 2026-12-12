@@ -191,7 +191,7 @@ static void HostDecodeExl3TileMul1(const uint32_t* tile_u32, int k, float w16x16
 static void TestExl3Mul1Reuse() {
   constexpr int I = 256;
   constexpr int O = 128;
-  constexpr int R = 4;
+  constexpr int R = 11;
   std::mt19937 rng(991122u);
   std::uniform_int_distribution<uint32_t> u32(0, 0xFFFFFFFFu);
   std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
@@ -255,22 +255,43 @@ static void TestExl3Mul1Reuse() {
         arena, reinterpret_cast<const uint8_t*>(raw_trellis.data()), suh_f16.data(), svh_f16.data(), I, O, k);
 
     float* d_x = nullptr;
-    float* d_y4 = nullptr;
+    float* d_batch = nullptr;
     float* d_y1 = nullptr;
     HIP_OK(hipMalloc(&d_x, size_t(R * I) * sizeof(float)));
-    HIP_OK(hipMalloc(&d_y4, size_t(R * O) * sizeof(float)));
+    HIP_OK(hipMalloc(&d_batch, size_t(R * O) * sizeof(float)));
     HIP_OK(hipMalloc(&d_y1, size_t(R * O) * sizeof(float)));
     HIP_OK(hipMemcpy(d_x, x_host.data(), size_t(R * I) * sizeof(float), hipMemcpyHostToDevice));
 
-    LaunchInkling2Exl3Linear(lin, d_x, R, O, d_y4, ws);
+    LaunchInkling2Exl3Linear(lin, d_x, R, O, d_batch, ws);
     for (int r = 0; r < R; ++r) {
       LaunchInkling2Exl3Linear(lin, d_x + size_t(r * I), 1, O, d_y1 + size_t(r * O), ws);
     }
     HIP_OK(hipDeviceSynchronize());
 
-    std::vector<float> y4_host(size_t(R * O)), y1_host(size_t(R * O));
-    HIP_OK(hipMemcpy(y4_host.data(), d_y4, y4_host.size() * sizeof(float), hipMemcpyDeviceToHost));
+    std::vector<float> batch_host(size_t(R * O)), y1_host(size_t(R * O));
+    HIP_OK(hipMemcpy(batch_host.data(), d_batch, batch_host.size() * sizeof(float), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(y1_host.data(), d_y1, y1_host.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    // An extra output column selects the separate input transform. Compare every tail row.
+    std::vector<float> padded(R * (O + 1), -13.5f);
+    DeviceArena extra(1 << 20);
+    auto* pad = extra.UploadVector(padded);
+    LaunchInkling2Exl3Linear(lin, d_x, R, O + 1, pad, ws);
+    HIP_OK(hipMemcpy(padded.data(), pad, padded.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int r = 0; r < R; ++r) {
+      assert(std::memcmp(batch_host.data() + r * O, padded.data() + r * (O + 1), O * sizeof(float)) == 0);
+      assert(padded[r * (O + 1) + O] == -13.5f);
+    }
+    Exl3ProjectionBatch batch;
+    std::vector<float> copies(5 * R * O);
+    auto* dst = extra.UploadVector(copies);
+    for (int i = 0; i < 5; ++i) batch.Add(lin, d_x, dst + i * R * O, I, O);
+    AssertThrows<std::invalid_argument>([&] { batch.Add(lin, d_x, dst, I, O); });
+    LaunchExl3Projections(batch, R, nullptr);
+    HIP_OK(hipMemcpy(copies.data(), dst, copies.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int i = 0; i < 5; ++i) {
+      assert(std::memcmp(copies.data() + i * R * O, y1_host.data(), R * O * sizeof(float)) == 0);
+    }
 
     // H3 / M2 negative tests on the first K iteration.
     if (k == 4) {
@@ -291,15 +312,15 @@ static void TestExl3Mul1Reuse() {
     }
 
     HIP_OK(hipFree(d_x));
-    HIP_OK(hipFree(d_y4));
+    HIP_OK(hipFree(d_batch));
     HIP_OK(hipFree(d_y1));
 
-    const float rel_cpu = RelL2Diff(y4_host, y_cpu);
-    const float diff_r1_r4 = MaxAbsDiff(y4_host, y1_host);
-    std::printf("PASS: TestExl3Mul1Reuse (K=%d, I=%d, O=%d) rel_vs_cpu=%.3e, R4_vs_R1=%.3e\n",
-                k, I, O, rel_cpu, diff_r1_r4);
+    const float rel_cpu = RelL2Diff(batch_host, y_cpu);
+    const float batch_diff = MaxAbsDiff(batch_host, y1_host);
+    std::printf("PASS: TestExl3Mul1Reuse (K=%d, I=%d, O=%d) rel_vs_cpu=%.3e, batch_vs_R1=%.3e\n",
+                k, I, O, rel_cpu, batch_diff);
     assert(rel_cpu <= 5e-4f);
-    assert(diff_r1_r4 == 0.0f);
+    assert(batch_diff == 0.0f);
   }
 }
 
@@ -629,7 +650,7 @@ static void TestPrefillSkipLogitsAndLastRowOnlyParity() {
 }
 
 static void TestBf16Head() {
-  constexpr int hidden = 2304, rows = 7, vocab = 265, stride = 384;
+  constexpr int hidden = 2304, rows = 15, vocab = 265, stride = 384;
   std::mt19937 rng(31103);
   std::vector<float> x(rows * hidden), head(vocab * hidden), y(rows * stride), ref(y);
   std::vector<uint16_t> bits(head.size());
@@ -653,7 +674,22 @@ static void TestBf16Head() {
   LaunchInklingDense(lin, input, rows, stride, out, nullptr);
   HIP_OK(hipMemcpy(y.data(), out, y.size() * sizeof(float), hipMemcpyDeviceToHost));
   assert(std::memcmp(ref.data(), y.data(), y.size() * sizeof(float)) == 0);
-  std::puts("PASS: BF16 head matches expanded FP32, including tail and padding");
+  DeviceArena fp16(5 << 20);
+  for (size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = uint16_t(0x3000 + i % 1024);
+    head[i] = crucible::EmbedF16ToF32(bits[i]);
+  }
+  lin.bf16_w = nullptr;
+  lin.dense_w = fp16.UploadVector(head);
+  for (int r = 0; r < rows; ++r) LaunchInklingDense(lin, input + r * hidden, 1, stride, out + r * stride, nullptr);
+  HIP_OK(hipMemcpy(ref.data(), out, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_OK(hipMemset(out, 0, y.size() * sizeof(float)));
+  lin.dense_w = nullptr;
+  lin.f16_w = reinterpret_cast<const __half*>(fp16.UploadVector(bits));
+  LaunchInklingDense(lin, input, rows, stride, out, nullptr);
+  HIP_OK(hipMemcpy(y.data(), out, y.size() * sizeof(float), hipMemcpyDeviceToHost));
+  assert(std::memcmp(ref.data(), y.data(), y.size() * sizeof(float)) == 0);
+  std::puts("PASS: BF16 and F16 match expanded FP32, including tail and padding");
 }
 
 static void TestBlockFp(int in) {

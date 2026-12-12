@@ -287,7 +287,25 @@ static void TestExpertGroupBounds() {
   }
 }
 
+static void TestAttentionStorage() {
+  const auto& g = kInkling2Mini;
+  const auto ref = PlanInkling2DenseArenas(g);
+  int seen = 0;
+  const auto native = PlanInkling2DenseArenas(g, [&](int layer, const std::string& name) {
+    ++seen;
+    assert(layer >= 0 && layer < g.layers);
+    if (name == "wr_du") return PrepType::kF32;
+    return name == "wo_ud" ? PrepType::kF16 : PrepType::kBf16;
+  });
+  assert(seen == 6 * g.layers);
+  const size_t dim = size_t(3 * g.q_heads + 2 * g.kv_heads) * g.head_dim;
+  assert(ref.arena1_attn_head - native.arena1_attn_head == 2 * dim * g.hidden * g.layers);
+  assert(native.arena2_small_embed == ref.arena2_small_embed);
+  assert(native.arena0_moe_layers == ref.arena0_moe_layers);
+}
+
 int main() {
+  TestAttentionStorage();
   TestExpertGroupBounds();
   TestPrepStorage();
   TestVerifyPrefix();

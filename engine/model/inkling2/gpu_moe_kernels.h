@@ -5,10 +5,12 @@
 #include "../../gfx1151/common.h"
 #include "gpu_kernels.h"
 #include "gpu_packed_experts.h"
+#include "gpu_projections.h"
 
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -280,7 +282,8 @@ __global__ void __launch_bounds__(256) InklingDenseLinearKernel(
   for (int i = lane; i < in; i += 32) {
     const Weight raw = w[size_t(o) * in + i];
     float v;
-    if constexpr (sizeof(Weight) == 2) v = crucible::Bf16(raw);
+    if constexpr (std::is_same_v<Weight, __half>) v = __half2float(raw);
+    else if constexpr (sizeof(Weight) == 2) v = crucible::Bf16(raw);
     else v = raw;
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] += x[size_t(t + r) * in + i] * v;
@@ -296,10 +299,16 @@ inline void LaunchInklingDense(const Inkling2LinearRef& lin, const float* x, int
                                int stride, float* y, hipStream_t stream) {
   const int cols = (lin.out_dim + 7) / 8;
   const int full = rows - rows % 4;
+  const int wide = rows - rows % 8;
   auto launch = [&](const auto* w) {
-    if (full) {
-      InklingDenseLinearKernel<4><<<dim3(cols, full / 4), 256, 0, stream>>>(
+    if (wide) {
+      InklingDenseLinearKernel<8><<<dim3(cols, wide / 8), 256, 0, stream>>>(
           x, w, lin.in_dim, lin.out_dim, stride, y);
+      HIP_OK(hipGetLastError());
+    }
+    if (full != wide) {
+      InklingDenseLinearKernel<4><<<cols, 256, 0, stream>>>(
+          x + size_t(wide) * lin.in_dim, w, lin.in_dim, lin.out_dim, stride, y + size_t(wide) * stride);
       HIP_OK(hipGetLastError());
     }
     if (rows != full) {
@@ -309,6 +318,7 @@ inline void LaunchInklingDense(const Inkling2LinearRef& lin, const float* x, int
     }
   };
   if (lin.bf16_w) launch(lin.bf16_w);
+  else if (lin.f16_w) launch(lin.f16_w);
   else if (lin.dense_w) launch(lin.dense_w);
   else throw std::invalid_argument("inkling2: missing dense linear weights");
 }
@@ -357,7 +367,9 @@ __global__ void __launch_bounds__(256) InklingExl3GemvKernel(crucible::LinJob jo
   extern __shared__ uint32_t xs[];
   const int blk = blockIdx.x;
   const crucible::GemvItem item{0, 0, blk * 8, 8};
-  crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(job.K, job, item, xs);
+  // All inputs are a multiple of 128, hence the scheduled loop has a full prefetch group.
+  job.cache_policy = 0;
+  crucible::DispatchLinGemv<R, 0, crucible::kMaxWideDecodeK, false, true>(job.K, job, item, xs);
   __syncthreads();
   const int wave = threadIdx.x >> 5;
   if (wave < R) crucible::LinWriteBlock(job, wave, blk);
@@ -383,6 +395,14 @@ inline void LaunchInkling2Exl3Linear(
   }
   if (ws.exl3_r < 1) {
     throw std::invalid_argument("inkling2: workspace exl3_r capacity is zero");
+  }
+
+  // For the vocabulary head, transform once rather than repeating it in thousands of blocks.
+  if (lin.out_dim <= 9216 && out_stride == lin.out_dim && lin.in_dim <= 12288) {
+    Exl3ProjectionBatch batch;
+    batch.Add(lin, d_src, d_dst, lin.in_dim, lin.out_dim);
+    LaunchExl3Projections(batch, n_tokens, stream);
+    return;
   }
 
   const int a_blocks = lin.in_dim / 16;

@@ -225,7 +225,8 @@ inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k) {
   return PlanSmallEmbedArenaBytes(g, embed_k, [](int, const std::string&) { return PrepType::kF32; });
 }
 
-inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g) {
+template <typename Dtype>
+inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g, Dtype dtype) {
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry");
   Inkling2ArenaPlan plan;
   const size_t d = size_t(g.hidden);
@@ -240,19 +241,26 @@ inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g) {
   plan.arena0_moe_layers.assign(size_t(g.layers), per_layer_moe);
 
   size_t a1 = 0;
-  auto add_f32_a1 = [&](size_t elems) { a1 = CheckedAddBytes(a1, Align256(CheckedMulBytes(elems, sizeof(float)))); };
   for (int l = 0; l < g.layers; ++l) {
-    add_f32_a1(CheckedMulBytes(q_dim, d));   // wq
-    add_f32_a1(CheckedMulBytes(kv_dim, d));  // wk
-    add_f32_a1(CheckedMulBytes(kv_dim, d));  // wv
-    add_f32_a1(CheckedMulBytes(d, q_dim));   // wo
-    add_f32_a1(CheckedMulBytes(q_dim, d));   // gate_attn
-    add_f32_a1(CheckedMulBytes(r_dim, d));   // wr
+    auto add = [&](const char* name, size_t width) {
+      const size_t bytes = CheckedMul3(width, d, PrepBytes(dtype(l, name)));
+      a1 = CheckedAddBytes(a1, Align256(bytes));
+    };
+    add("wq_du", q_dim);
+    add("wk_dv", kv_dim);
+    add("wv_dv", kv_dim);
+    add("wo_ud", q_dim);
+    add("gate_attn", q_dim);
+    add("wr_du", r_dim);
   }
-  add_f32_a1(CheckedMulBytes(size_t(g.unpadded_vocab), d));  // unembed
+  a1 = CheckedAddBytes(a1, Align256(CheckedMul3(size_t(g.unpadded_vocab), d, sizeof(float))));
   plan.arena1_attn_head = a1;
   plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, /*embed_k=*/0);
   return plan;
+}
+
+inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g) {
+  return PlanInkling2DenseArenas(g, [](int, const char*) { return PrepType::kF32; });
 }
 
 inline Inkling2ArenaPlan PlanInkling2Exl3Arenas(const Inkling2Geometry& g, int attn_k, int head_k, int moe_k,
