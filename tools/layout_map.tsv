@@ -60,6 +60,7 @@ engine/exl3.h	engine/exl3/exl3.h	exl3	EXL3 linear op: input transform, matvec, o
 engine/exl3_ring.h	engine/exl3/exl3_ring.h	exl3	Opt-in dense EXL3 ring schedule.	
 engine/expert_count.h	engine/layers/expert_count.h	layers	Measurement: distinct routed experts per MoE call.	
 engine/fixed_state.h	engine/model/flashnext/fixed_state.h	model/flashnext	Fixed-size sequence state list (state layout).	
+engine/exl3/front6.h	engine/exl3/front6.h	exl3	Wave-local front-order K6 projection pipeline.	New file.
 engine/front_order.h	engine/exl3/front_order.h	exl3	Front tile order of dense EXL3 matrices.	
 engine/gdn_rows.h	engine/layers/gdn_rows.h	layers	GDN kernel for R = 2..8 rows.	
 engine/gen_cli.h	engine/cli/gen_cli.h	cli	The gen command (RunGen).	

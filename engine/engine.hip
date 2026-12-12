@@ -59,6 +59,9 @@
 #include "layers/dense_rows.h"
 #include "exl3/exl3_ring.h"
 #include "exl3/ring_rows.h"
+#ifdef QWEN4_MODEL_TARGET
+#include "exl3/front6.h"
+#endif
 #include "runtime/pass_rows.h"
 #include "runtime/verify_dispatch.h"
 
@@ -2847,6 +2850,12 @@ class Engine {
   void RunGroup(const Group& g, bool in, bool out) {
     const bool fi = in && (g.fuse & 1), fo = out && (g.fuse & 2);
     if (in && !fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+#ifdef QWEN4_MODEL_TARGET
+    if (!in && fo && ReadsFront(g) && g.jobs.size() == 1 && g.jobs.front().dst && Front6Fits(g.jobs.front(), g.R)) {
+      LaunchFront6(g.R, g.d_front, g.d_items, g.nitems, g.lds);
+      return;
+    }
+#endif
 #ifdef MODULAR_BUILD
     const bool front = ReadsFront(g);
     const LinJob* jobs = front ? g.d_front : g.d_jobs;
