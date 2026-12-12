@@ -1162,7 +1162,9 @@ fn serve<S: Startup>(
 ) -> R<()> {
     let s = &mut *m.s;
     let tokenizer = s.tokenizer(
-        Call::new(vec![A::Path(p.checkpoint.clone())]).kw("content_special_tokens", A::str(&p.content_special_tokens)),
+        Call::new(vec![A::Path(p.checkpoint.clone())])
+            .kw("content_special_tokens", A::str(&p.content_special_tokens))
+            .kw("conversation_cache_mib", A::int(p.conversation_cache_mib)),
     )?;
     let backend = if p.serial {
         let mut options: Vec<String> =

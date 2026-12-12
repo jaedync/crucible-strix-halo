@@ -463,9 +463,16 @@ If the client closed it, the server cancels the request and logs a `crucible_can
 The batch worker then stops the request before its next prefill chunk.
 The serial worker (`--serial`) finishes a disconnected request internally before the next request starts.
 This keeps the engine protocol synchronized.
-Without `--conversation-cache-mib`, each request resets the sequence state and the server keeps no conversation state.
-With it, the server keeps prompt snapshots in host memory, and session replay is on by default
+With `--conversation-cache-mib 0`, each request resets the sequence state and the server keeps no conversation state.
+With a positive value, the server keeps prompt snapshots in host memory. It enables session replay by default
 ([session replay](SESSION_REPLAY.md)). A restart clears the cache.
+
+The same positive setting enables token reuse for unchanged parts of Qwen4 and GLM-5.3-Flash chat prompts.
+It compares complete text segments and the special-token mode after rendering the chat template.
+For GLM, this applies to the default `text` content mode.
+The tokenizer keeps up to 2,048 segments in memory, with a separate 16 MiB limit for text and IDs.
+Only text chats with `cache_control: "auto"` use or populate this cache. A restart clears it.
+
 With `--state-dir`, states also go to the disk and stay over a restart
 ([conversation cache](CONVERSATION_CACHE.md): what is written, when, and the SSD wear guard).
 
