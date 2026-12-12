@@ -34,6 +34,13 @@ struct PackSummary {
   bool bf16_head = false;
   int fp16_to_fp32_upcasts = 0;
   std::vector<Exl3LinearMeta> linears;
+
+  bool Exl3Attention() const {
+    return format == PackFormat::kExl3Mul1 || format == PackFormat::kExl3WithBlockFpExperts;
+  }
+  bool BlockFpExperts() const {
+    return format == PackFormat::kUpstreamBlockFp || format == PackFormat::kExl3WithBlockFpExperts;
+  }
 };
 
 namespace detail {
@@ -166,7 +173,7 @@ inline void ValidateLayerCommon(st::Checkpoint& ck, int l, const Inkling2Geometr
   const int r_dim = g.q_heads * g.d_rel;
   int* up = &out.fp16_to_fp32_upcasts;
 
-  if (out.format == PackFormat::kExl3Mul1) {
+  if (out.Exl3Attention()) {
     out.linears.push_back(ValidateExl3Linear(ck, lp + "attn.wq_du", g.hidden, q_dim));
     out.linears.push_back(ValidateExl3Linear(ck, lp + "attn.wk_dv", g.hidden, kv_dim));
     out.linears.push_back(ValidateExl3Linear(ck, lp + "attn.wv_dv", g.hidden, kv_dim));
@@ -213,7 +220,10 @@ inline void ValidateLayerCommon(st::Checkpoint& ck, int l, const Inkling2Geometr
       out.linears.push_back(ValidateExl3Linear(ck, ep + "up_proj", g.hidden, g.moe_inter));
       out.linears.push_back(ValidateExl3Linear(ck, ep + "down_proj", g.moe_inter, g.hidden));
     }
-  } else if (out.format == PackFormat::kUpstreamBlockFp) {
+  } else if (out.BlockFpExperts()) {
+    if (ck.Has(lp + "mlp.experts.0.gate_proj.trellis")) {
+      throw std::runtime_error("inkling2 pack: ambiguous block FP and EXL3 experts at layer " + std::to_string(l));
+    }
     ValidateBlockFpExperts(ck, l, g);
   } else {
     RequireFloatShape(ck, lp + "mlp.experts.w13_weight", {g.n_experts, 2 * g.moe_inter, g.hidden}, up);
@@ -237,10 +247,11 @@ inline PackSummary ValidatePack(st::Checkpoint& ck, const Inkling2Geometry& g) {
   if (!g.IsValid()) throw std::runtime_error("inkling2 pack: invalid geometry");
   st::NoMappedReads no_mapped_reads(ck);
   PackSummary out;
+  const bool block_fp = ck.Has("model.llm.layers.0.mlp.experts.w13_weight_scale");
   if (ck.Has("model.llm.layers.0.attn.wq_du.trellis")) {
-    out.format = PackFormat::kExl3Mul1;
+    out.format = block_fp ? PackFormat::kExl3WithBlockFpExperts : PackFormat::kExl3Mul1;
     ck.Prefetch(ck.NamesEndingWith(".mul1"));
-  } else if (ck.Has("model.llm.layers.0.mlp.experts.w13_weight_scale")) {
+  } else if (block_fp) {
     out.format = PackFormat::kUpstreamBlockFp;
   } else {
     out.format = PackFormat::kDenseBf16;
@@ -267,7 +278,7 @@ inline PackSummary ValidatePack(st::Checkpoint& ck, const Inkling2Geometry& g) {
   detail::RequireFloatShape(ck, "model.llm.embed_norm.weight", {g.hidden}, up);
   detail::RequireFloatShape(ck, "model.llm.norm.weight", {g.hidden}, up);
 
-  if (out.format == PackFormat::kExl3Mul1 && ck.Has("model.llm.unembed.trellis")) {
+  if (out.Exl3Attention() && ck.Has("model.llm.unembed.trellis")) {
     const auto head = detail::ValidateExl3Linear(ck, "model.llm.unembed", g.hidden, g.unpadded_vocab,
                                                  /*allow_padded_out=*/true);
     out.unembed_out_dim = head.out_dim;

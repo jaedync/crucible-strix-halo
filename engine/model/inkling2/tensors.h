@@ -19,6 +19,7 @@ inline constexpr uint32_t kExl3Mul1Marker = 0x83DCD12Du;
 enum class PackFormat {
   kExl3Mul1,
   kUpstreamBlockFp,
+  kExl3WithBlockFpExperts,
   kDenseBf16,
 };
 

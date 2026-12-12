@@ -350,6 +350,33 @@ void TestPackReaderFailClosedAndTransforms() {
     const ink::PackSummary s = ink::ValidatePack(ck, gb);
     assert(s.format == ink::PackFormat::kUpstreamBlockFp);
     assert(!s.quantized_embed);
+
+    // Keep both native expert formats while replacing only attention and the head.
+    auto hybrid = BuildSyntheticExl3Pack(gb, false, gb.vocab);
+    std::erase_if(hybrid, [](const auto& entry) { return entry.first.find(".mlp.experts.") != std::string::npos; });
+    for (const auto& [key, value] : m) {
+      if (key.find(".mlp.experts.") != std::string::npos) hybrid.emplace(key, value);
+    }
+    WriteSafetensors(tmp / "hybrid.safetensors", hybrid);
+    WriteIndex(tmp, "hybrid.safetensors", hybrid);
+    st::Checkpoint mixed(tmp.string());
+    const auto summary = ink::ValidatePack(mixed, gb);
+    assert(summary.Exl3Attention() && summary.BlockFpExperts());
+    assert(summary.linears.size() == size_t(6 * gb.layers + 1));
+    assert(summary.unembed_k == 6);
+    const auto weights = ink::LoadFloatWeights(mixed, gb, summary);
+    assert(weights.layers[0].wq.empty() && weights.layers[0].gate_up.empty());
+
+    hybrid.erase("model.llm.layers.7.mlp.experts.w2_weight_scale");
+    WriteSafetensors(tmp / "incomplete.safetensors", hybrid);
+    WriteIndex(tmp, "incomplete.safetensors", hybrid);
+    st::Checkpoint incomplete(tmp.string());
+    try {
+      (void)ink::ValidatePack(incomplete, gb);
+      assert(false && "incomplete hybrid expert accepted");
+    } catch (const std::runtime_error& error) {
+      assert(std::string(error.what()).find("w2_weight_scale") != std::string::npos);
+    }
   }
 
   // 6. Verify DeinterleaveGateUp and MergeCrossPassQueries exact math.

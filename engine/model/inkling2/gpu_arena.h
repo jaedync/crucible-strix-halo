@@ -264,7 +264,7 @@ inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const 
       RequireVecSize(src.v_sconv_w, CheckedMulBytes(kv_dim, sck), "v_sconv_w");
     }
     RequireVecSize(src.mlp_norm, d, "mlp_norm");
-    if (pack.format != PackFormat::kExl3Mul1) {
+    if (!pack.Exl3Attention()) {
       RequireVecSize(src.wq, CheckedMulBytes(q_dim, d), "wq");
       RequireVecSize(src.wk, CheckedMulBytes(kv_dim, d), "wk");
       RequireVecSize(src.wv, CheckedMulBytes(kv_dim, d), "wv");
@@ -369,7 +369,7 @@ inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const 
       upload_ctrl(src.ctrl_mlp, dst.ctrl_mlp);
     }
 
-    if (pack.format != PackFormat::kExl3Mul1) {
+    if (!pack.Exl3Attention()) {
       dst.wq = make_dense(dw.arena1_attn_head, src.wq, g.hidden, int(q_dim));
       dst.wk = make_dense(dw.arena1_attn_head, src.wk, g.hidden, int(kv_dim));
       dst.wv = make_dense(dw.arena1_attn_head, src.wv, g.hidden, int(kv_dim));
