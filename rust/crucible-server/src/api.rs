@@ -783,12 +783,17 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     let budget = thinking_budget(body)?;
     let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
     let empty = Value::Dict(Dict::new());
-    let options = get_or(body, "stream_options", &empty);
+    let options = body.get("stream_options").filter(|v| !v.is_null()).unwrap_or(&empty);
+    let invalid_options =
+        || ApiError::param("stream_options accepts include_usage and include_obfuscation: false.", "stream_options");
     let Value::Dict(options) = options else {
-        return Err(ApiError::param("stream_options supports include_usage only.", "stream_options"));
+        return Err(invalid_options());
     };
-    if options.keys().any(|k| k != "include_usage") {
-        return Err(ApiError::param("stream_options supports include_usage only.", "stream_options"));
+    if options.get("include_obfuscation").is_some_and(|v| !matches!(v, Value::Bool(false))) {
+        return Err(ApiError::param("Use include_obfuscation: false or omit it.", "stream_options"));
+    }
+    if options.keys().any(|k| !matches!(k.as_str(), "include_usage" | "include_obfuscation")) {
+        return Err(invalid_options());
     }
     let usage = boolean(Some(options.get("include_usage").unwrap_or(&Value::Bool(false))), "include_usage")?;
     let mut messages = vec![];

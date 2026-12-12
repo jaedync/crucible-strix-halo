@@ -176,6 +176,8 @@ pub fn normalize_message(
             "messages",
         ));
     }
+    // These templates have one instruction slot. Keep its position check for developer messages too.
+    let role = if role == Some("developer") { Some("system") } else { role };
     let Some(role) = role.filter(|r| ROLES.contains(r)) else {
         return Err(ApiError::param(
             format!("{place}: use system first, then user, assistant, or tool messages."),

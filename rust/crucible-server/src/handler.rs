@@ -171,7 +171,7 @@ fn concat(a: &[i64], b: &[i64]) -> Vec<i64> {
 /// What the request's adapter is.
 pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
     match route {
-        MESSAGES_PATH => Some(crate::messages_api::adapter()),
+        MESSAGES_PATH | COUNT_TOKENS_PATH => Some(crate::messages_api::adapter()),
         RESPONSES_PATH => Some(crate::responses_api::adapter()),
         _ => None,
     }
@@ -442,7 +442,7 @@ impl<'s> Handler<'s> {
             body.extend(health_counts(service));
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
-        if self.req.path != "/v1/models" {
+        if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
         let mut names = vec![service.opt.model.clone()];
@@ -725,8 +725,8 @@ impl<'s> Handler<'s> {
             let mut body = adapter.chat_body(&self.api_body)?;
             adapter.strict_default(&mut body, service.structured())?;
             ("chat", body, Some(adapter.format_field()), adapter.render_strict())
-        } else if self.req.path == "/v1/chat/completions" || self.req.path == "/v1/completions" {
-            let kind = if self.req.path == "/v1/chat/completions" { "chat" } else { "completion" };
+        } else if route == "/v1/chat/completions" || route == "/v1/completions" {
+            let kind = if route == "/v1/chat/completions" { "chat" } else { "completion" };
             let raw = self.read_body()?;
             let crid = self.client_request_id();
             (kind, crate::lenient::request_body(service, raw, crid.as_deref())?, None, true)

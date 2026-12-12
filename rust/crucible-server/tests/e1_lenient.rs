@@ -536,7 +536,11 @@ fn lenient_nested_objects_stay_strict() {
         r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "stream_options": {"include_usage": true, "other": 1}}"#,
         "chat",
         true,
-        Expect::Err("stream_options supports include_usage only.", Some("stream_options"), 400),
+        Expect::Err(
+            "stream_options accepts include_usage and include_obfuscation: false.",
+            Some("stream_options"),
+            400,
+        ),
     );
 }
 
