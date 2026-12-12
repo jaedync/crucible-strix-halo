@@ -8,7 +8,8 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 315] = [
+pub const KNOWN: [&str; 316] = [
+    "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -73,6 +74,7 @@ pub const KNOWN: [&str; 315] = [
     "batch token IDs must be in [0, 248320)",
     "batch token list has an empty field",
     "batch worker state is uncertain; restart the worker",
+    "batched --dflash requires a single target pass",
     "cache-idle-minutes must be in [1,10080]",
     "cache-probation must be 0 or 1",
     "cache_control must be auto, bypass, or refresh",
@@ -225,7 +227,6 @@ pub const KNOWN: [&str; 315] = [
     "request is not waiting for prefill",
     "rope must be plain, yarn2 or yarn4 and hold the request in a mode of this engine",
     "sequence slot generation limit reached; restart the worker",
-    "serve --dflash does not support conversation cache or session replay yet",
     "serve cache and prefill settings exceed their supported ranges",
     "serve options must contain complete numeric values",
     "serve options need a value after each switch",
@@ -379,7 +380,7 @@ mod tests {
 
     #[test]
     fn test_known_matches_the_python_list() {
-        assert_eq!(KNOWN.len(), 315);
+        assert_eq!(KNOWN.len(), 316);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 
