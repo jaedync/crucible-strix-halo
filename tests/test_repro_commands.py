@@ -106,12 +106,22 @@ def test_kl_texts_are_the_reference_texts():
     assert len(json.loads((REPRO / "kl" / "texts.json").read_text())["chunks"]) == 16
 
 
-def test_rows_against_a_stub_server(tmp_path):
+def test_rows_against_a_stub_server(tmp_path, monkeypatch):
     """The whole row path (prompt build, cold, resend, decode, four sessions, D3, D1) against a stub that streams tokens."""
     import hashlib
     import http.server
     import threading
 
+    monkeypatch.setenv("CRUCIBLE_BENCH_SYSFS", str(tmp_path))
+    profile = tmp_path / "firmware/acpi/platform_profile"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("performance")
+    device = tmp_path / "class/drm/card0/device"
+    meter = device / "hwmon/hwmon1/power1_average"
+    meter.parent.mkdir(parents=True)
+    (device / "vendor").write_text("0x1002")
+    (device / "pp_dpm_sclk").write_text("1: 2300Mhz *")
+    meter.write_text("120000000")
     seen = set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -142,6 +152,9 @@ def test_rows_against_a_stub_server(tmp_path):
     finally:
         server.shutdown()
     result = json.loads((tmp_path / "result.json").read_text())
+    assert result["runs"][0]["power"]["ppt_mean_w"] == 120
+    assert result["power_regime"] == "120w_sustained"
+    assert rr.main(["table", str(tmp_path / "result.json")]) == 0
     assert not result["runs"][0]["errors"], result["runs"][0]["errors"]
     missing = [r for r, v in result["median"].items() if v is None]
     assert not missing and code == 0

@@ -28,8 +28,8 @@ Rows (the README row each one gives):
   d1_mixed        Decode, mixed text, 1 session, speculation (tok/s)      Halogen's ten prompt shapes, 3 reps, 256 tokens
 
 A cold prompt restores at most 5% of its tokens from the cache, or it is not counted. A row with no valid sample has no value.
-Check the GPU clock and the power profile yourself: the README rows use the balanced profile (--profile balanced stops the
-run when /sys/firmware/acpi/platform_profile says another).
+Each run is one power arm. Use --row for an isolated row. The default is sustained performance.
+Use --allow-balanced for a separate historical run. Use bench_parity.py for matched greedy and sampled waves.
 """
 import argparse
 import json
@@ -43,9 +43,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT))
+from tools.repro import bench_power as power  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "tools"))
 import h2h_decode as h2h  # noqa: E402
 
@@ -61,7 +65,6 @@ RESEND_RULE = "wait0.25-6x1s-median"
 HIT_MIN_FRAC = 0.9
 SESSIONS = 4
 MODEL = "crucible"
-PROFILE_FILE = Path("/sys/firmware/acpi/platform_profile")
 
 # Halogen's ten prompt shapes: tools/eval-prompts.json of https://github.com/peonist-ai/halogen-flash-server, commit e88be02e
 # (release 0.18.14). D1 asks each shape 3 times over the chat endpoint (thinking off, temperature 0, 256 tokens).
@@ -333,19 +336,16 @@ class StartedServer:
         self.logfile.close()
 
 
-def profile_now():
-    try:
-        return PROFILE_FILE.read_text().strip()
-    except OSError:
-        return None
-
-
 def median_over_runs(runs, rows):
     return {r: med([run["values"].get(r) for run in runs]) for r in rows}
 
 
 def render(result):
-    lines = ["| README row | Value | Unit | Runs with a value |", "|---|---:|---|---:|"]
+    lines = []
+    if "power_regime" in result:
+        prefix = "Test sensors: " if result["runs"][0]["power"]["test_sysfs"] else ""
+        lines.append(f"{prefix}{result['power_regime']}\n")
+    lines.extend(["| README row | Value | Unit | Runs with a value |", "|---|---:|---|---:|"])
     for row, value in result["median"].items():
         _, unit, label = ROWS[row]
         have = sum(1 for run in result["runs"] if run["values"].get(row) is not None)
@@ -360,27 +360,42 @@ def build_prompts(path):
     return json.loads(Path(path).read_text())
 
 
+def measured_run(meter, base, prompts, salt, rows, kind):
+    def warm():
+        res = timed(base, chat_body(kind, "Write a long example of a sorting algorithm.", 128))
+        if res["error"] or not res["chunks"]:
+            raise ValueError("Power warm-up request failed")
+
+    meter.preheat(warm)
+    run, record = meter.measure(lambda: run_rows(base, prompts, salt, rows, kind))
+    return dict(run, power=record)
+
+
 def do_rows(args):
+    meter = power.Meter.from_args(args)
+    if args.profile and meter.profile != args.profile:
+        raise power.PowerError(f"Expected profile {args.profile}, got {meter.profile}")
+    if args.url and urlsplit(args.url).hostname not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError("Power sampling requires a local server")
+    if args.runs < 1:
+        raise ValueError("At least one run is required")
     rows = args.row or list(ROWS)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    profile = profile_now()
-    if args.profile and profile != args.profile:
-        raise SystemExit(f"the platform profile is {profile!r}, not {args.profile!r}: stop")
+    if (out / "result.json").exists():
+        raise ValueError("Use a fresh output folder")
     prompts = build_prompts(out / "prompts.json")
     runs = []
     for index in range(args.runs):
         salt = f"{int(time.time())}-run{index}"
         if args.url:
-            runs.append(run_rows(args.url.rstrip("/"), prompts, salt, rows, args.kind))
+            runs.append(measured_run(meter, args.url.rstrip("/"), prompts, salt, rows, args.kind))
         else:
             with StartedServer(args.ckpt, args.pack, args.engine, out / f"serve{index + 1}.log", args.port) as server:
-                for warm in ("Say hello.",):      # first-use costs stay out of the rows
-                    timed(server.base, chat_body("crucible", warm, 16))
-                runs.append(run_rows(server.base, prompts, salt, rows, "crucible"))
-        (out / "result.json").write_text(json.dumps(dict(rows=rows, runs=runs, median=median_over_runs(runs, rows),
-                                                         kind=args.kind, pack=args.pack, platform_profile=profile), indent=1))
-    result = json.loads((out / "result.json").read_text())
+                runs.append(measured_run(meter, server.base, prompts, salt, rows, "crucible"))
+    result = {"rows": rows, "runs": runs, "median": median_over_runs(runs, rows), "kind": args.kind,
+              "pack": args.pack, "platform_profile": meter.profile, "power_regime": meter.target}
+    (out / "result.json").write_text(json.dumps(result, indent=1))
     print(render(result))
     bad = [e for run in runs for e in run["errors"]]
     if bad:
@@ -395,8 +410,20 @@ def do_serve_cmd(args):
 
 
 def do_table(args):
-    for path in args.files:
-        print(render(json.loads(Path(path).read_text())))
+    results = [json.loads(Path(path).read_text()) for path in args.files]
+    sources = set()
+    for result in results:
+        expected = power.target(result.get("platform_profile"), args.power_regime, args.allow_balanced)
+        if result.get("power_regime") != expected or not result.get("runs"):
+            raise power.PowerError(f"Expected a complete {expected} run")
+        for run in result["runs"]:
+            power.check_power(run.get("power"), expected)
+            sources.add((expected, run["power"]["test_sysfs"]))
+        result["median"] = median_over_runs(result["runs"], result["rows"])
+    if len(sources) != 1:
+        raise power.PowerError("Cannot combine different power regimes or test sensors")
+    for result in results:
+        print(render(result))
     return 0
 
 
@@ -418,9 +445,11 @@ def build_parser():
     r.add_argument("--out", required=True)
     r.add_argument("--row", action="append", choices=sorted(ROWS), help="a row (repeat for several); default all")
     r.add_argument("--runs", type=int, default=2)
-    r.add_argument("--profile", choices=("balanced", "performance"), help="stop unless the platform profile is this")
+    r.add_argument("--profile", choices=("balanced", "performance"), help="require this profile as an extra check")
     t = sub.add_parser("table", help="print the table of result.json files")
     t.add_argument("files", nargs="+")
+    power.add_arguments(r)
+    power.add_arguments(t)
     return ap
 
 
@@ -429,8 +458,6 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "rows" and bool(args.url) == bool(args.ckpt):
         ap.error("rows needs exactly one of --ckpt (start the server) and --url (use a running server)")
-    if args.cmd == "rows" and args.url and args.kind == "crucible" and args.pack != "4.05":
-        pass
     return {"serve-cmd": do_serve_cmd, "rows": do_rows, "table": do_table}[args.cmd](args)
 
 
