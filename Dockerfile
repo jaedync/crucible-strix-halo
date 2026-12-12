@@ -2,6 +2,7 @@
 # The image holds no model: mount an EXL3 pack or a Qwen4 checkpoint as a volume (docs/DOCKER.md).
 ARG CRUCIBLE_VERSION=v0.44.7
 ARG ROCM_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full
+ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04
 ARG RUST_IMAGE=docker.io/library/rust:1.91-slim-bookworm
 
 FROM ${ROCM_IMAGE} AS engine-build
@@ -36,7 +37,27 @@ RUN CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --relea
  && cp rust/target/release/crucible /opt/crucible/bin/crucible \
  && rm -rf rust/target
 
-FROM ${ROCM_IMAGE}
+# The runtime stage holds only the HIP runtime: the -full ROCm image carries the SDK for every GPU target (22.6 GB).
+# ROCm 10.x installs to /opt/rocm/core-<x.y> without a loader entry, and the plugins carry no RPATH
+# (-fno-rtlib-add-rpath), so link /opt/rocm/lib and /opt/rocm/.info to it (what `crucible setup --check` reads) and
+# register /opt/rocm/lib with ldconfig. AMD's repository is HTTPS: enable it after ca-certificates.
+FROM ${RUNTIME_IMAGE}
+COPY --from=engine-build /etc/apt/keyrings/amdrocm.gpg /etc/apt/keyrings/amdrocm.gpg
+COPY --from=engine-build /etc/apt/sources.list.d/rocm.list /tmp/rocm.list
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && mv /tmp/rocm.list /etc/apt/sources.list.d/rocm.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends amdrocm-runtime \
+ && rm -rf /var/lib/apt/lists/* \
+ && hip="$(find /opt/rocm -name 'libamdhip64.so.[0-9]*' -print -quit)" \
+ && test -n "${hip}" \
+ && core="$(dirname "$(dirname "${hip}")")" \
+ && { [ -e /opt/rocm/lib ] || ln -s "${core}/lib" /opt/rocm/lib; } \
+ && { [ -e /opt/rocm/.info ] || ln -s "${core}/.info" /opt/rocm/.info; } \
+ && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf \
+ && ldconfig
+ENV ROCM_PATH=/opt/rocm
 ARG CRUCIBLE_VERSION
 LABEL org.opencontainers.image.title="crucible" \
       org.opencontainers.image.version="${CRUCIBLE_VERSION}" \
@@ -45,6 +66,8 @@ LABEL org.opencontainers.image.title="crucible" \
 COPY --from=rust-build /opt/crucible/bin/crucible /opt/crucible/bin/crucible
 COPY --from=engine-build /opt/crucible/lib/crucible /opt/crucible/lib/crucible
 COPY --from=engine-build /opt/crucible/VERSION /opt/crucible/VERSION
+# Fail the build if the binary or a plugin has an unresolved library (v0.44.7: libamdhip64.so.7 not found).
+RUN ! ldd /opt/crucible/bin/crucible /opt/crucible/lib/crucible/*.so | grep 'not found'
 WORKDIR /opt/crucible
 ENV CRUCIBLE_NO_UPDATE_CHECK=1
 # The n-gram table stays in host memory, as in the documented run line (-e CRUCIBLE_PLE_HOST=1).

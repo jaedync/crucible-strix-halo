@@ -10,7 +10,7 @@ The image holds no model. Mount an EXL3 pack as a volume.
 | Machine | Framework Desktop, Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB |
 | Host | Ubuntu 26.04.1 LTS, kernel 7.0.0-42-generic, in-tree amdgpu driver |
 | Host ROCm | None. ROCm is only in the image. |
-| Image ROCm | 7.2.4 (`rocm/dev-ubuntu-24.04:7.2.4`) |
+| Image ROCm | 10.2 (build: `rocm/dev-ubuntu-24.04:10.2.0-full`, run: `ubuntu:24.04` with `amdrocm-runtime`) |
 | Docker | 29.1.3 |
 | Crucible | v0.32.0, pack 4.05bpw_h6_ng6 |
 
@@ -32,7 +32,8 @@ These build arguments change the defaults:
 |---|---|---|
 | `CRUCIBLE_VERSION` | `v0.44.7` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
-| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the build and the run |
+| `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the engine build; its AMD apt repository also serves the runtime stage |
+| `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime`) |
 
 Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.44.7 .`
 
