@@ -205,7 +205,41 @@ static void TestExl3ChunkRows() {
   }
 }
 
+// Compare the device commit primitive with one-row state updates. Reuse the
+// same rings across batches to cover prior history and repeated wraps.
+static void TestVerifyPrefix() {
+  constexpr int width = 7, stride = 17;
+  for (bool sliding : {false, true}) {
+    for (int capacity : {1, 2, 3, 6, 17, 32}) {
+      std::vector<float> live(3 * capacity * width, -1), expected = live, staged(3 * stride * width, -99);
+      int pos = 0;
+      for (int rows = 2; rows <= stride; ++rows) {
+        for (int keep = 1; keep <= rows; ++keep) {
+          for (int t = 0; t < rows; ++t) {
+            for (int c = 0; c < width; ++c) staged[(stride + t) * width + c] = float((pos + t) * width + c);
+          }
+          for (int t = 0; t < keep; ++t) {
+            if (!sliding) {
+              for (int i = 0; i < (capacity - 1) * width; ++i) {
+                expected[capacity * width + i] = expected[(capacity + 1) * width + i];
+              }
+            }
+            const int row = sliding ? (pos + t) % capacity : capacity - 1;
+            for (int c = 0; c < width; ++c) expected[(capacity + row) * width + c] = float((pos + t) * width + c);
+          }
+          for (int c = 0; c < width; ++c) {
+            CommitVerifyChannel(live.data(), staged.data(), width, width, capacity, stride, pos, keep, sliding, c);
+          }
+          assert(live == expected);
+          pos += keep;
+        }
+      }
+    }
+  }
+}
+
 int main() {
+  TestVerifyPrefix();
   TestExl3ChunkRows();
   TestMiniExl3Plan();
   TestTinyDensePlan();

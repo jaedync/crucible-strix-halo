@@ -695,7 +695,36 @@ static void TestBlockFp(int in) {
   std::puts("PASS: packed NVFP4 and MXFP8 match dense FP32 for both projections");
 }
 
+static void TestVerifyPrefix() {
+  const auto g = kInkling2Tiny;
+  const auto weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 142));
+  const std::vector<int> drafts{3, 4, 5, 6, 7, 8, 9, 10};
+  Inkling2DeviceWorkspace ws(g, 8);
+  Inkling2VerifyStaging staging(g, 9);
+  for (int kept = 1; kept <= 8; ++kept) {
+    Inkling2DeviceState tested(g, 32), reference(g, 32);
+    for (auto* st : {&tested, &reference}) (void)ForwardTokensGpu(weights, {1, 3, 4, 5, 6}, *st, ws, true);
+    auto logits = ForwardTokensGpu(weights, drafts, tested, ws, true, nullptr, nullptr,
+                                   ForwardLogitsMode::kAllRows, 0, nullptr, &staging);
+    assert(tested.pos == 5);
+    AssertThrows<std::logic_error>([&] { CommitVerifyPrefix(reference, staging, kept, nullptr); });
+    CommitVerifyPrefix(tested, staging, kept, nullptr);
+    AssertThrows<std::logic_error>([&] { CommitVerifyPrefix(tested, staging, kept, nullptr); });
+    for (int i = 0; i < kept; ++i) {
+      const auto row = ForwardTokensGpu(weights, {drafts[i]}, reference, ws, true);
+      assert(std::equal(row.begin(), row.end(), logits.begin() + size_t(i) * g.unpadded_vocab));
+    }
+    assert(tested.pos == reference.pos);
+    for (int token : {11, 12, 13, 14}) {
+      const auto a = ForwardTokensGpu(weights, {token}, tested, ws, true);
+      const auto b = ForwardTokensGpu(weights, {token}, reference, ws, true);
+      assert(a == b);
+    }
+  }
+}
+
 int main() {
+  TestVerifyPrefix();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);
   TestQuantEmbeddingParity();

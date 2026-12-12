@@ -122,6 +122,35 @@ struct Inkling2DeviceState {
   }
 };
 
+// Sliding KV and short convolutions overwrite live history. During verify
+// give each matrix a private row range instead. Full KV is append-only.
+struct Inkling2VerifyStaging {
+  Inkling2Geometry geom;
+  int max_rows;
+  DeviceArena conv, swa;
+  const Inkling2DeviceState* source = nullptr;
+  int pos = 0, rows = 0;
+
+  Inkling2VerifyStaging(const Inkling2Geometry& g, int limit) : geom(g), max_rows(limit) {
+    if (!g.IsValid() || limit < 2) throw std::invalid_argument("inkling2: invalid verification dimensions");
+    const auto kv = CheckedDimProd(g.kv_heads, g.head_dim);
+    const auto pair_bytes = CheckedMul3(2, limit, sizeof(float));
+    if (g.sconv_kernel > 1) {
+      conv = DeviceArena(CheckedMul3(g.LogicalApps(), CheckedAddBytes(kv, g.hidden), pair_bytes));
+    }
+    swa = DeviceArena(CheckedMul3(g.TotalSlidingApps(), kv, pair_bytes));
+  }
+
+  // The state allocator packs matrices without gaps. Replace the history
+  // length with max_rows while preserving its physical (not logical) order.
+  float* Rows(const Inkling2DeviceState& st, float* matrix, bool sliding) const {
+    const auto* base = reinterpret_cast<const float*>(sliding ? st.kv_arena.base : st.conv_arena.base);
+    const int capacity = sliding ? std::min(st.max_ctx, geom.sliding_window) : geom.sconv_kernel - 1;
+    const size_t first_channel = size_t(matrix - base) / capacity;
+    return reinterpret_cast<float*>(sliding ? swa.base : conv.base) + first_channel * max_rows;
+  }
+};
+
 struct InklingAttnPrepParams {
   const float* h_in;
   const float* blocks;

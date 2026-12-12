@@ -294,6 +294,28 @@ inline constexpr int Exl3ChunkRows(int input, int remaining, int capacity) {
   return 1;
 }
 
+// Each lane owns one channel. Ascending convolution writes consume older
+// history before overwriting it. A long prefix can wrap a short KV ring.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline void CommitVerifyChannel(float* live, const float* staged, size_t first_channel, int width,
+                                int capacity, int stride, int pos, int keep, bool sliding, int c) {
+  if (c >= width || !capacity) return;
+  live += first_channel * capacity + c;
+  staged += first_channel * stride + c;
+  if (sliding) {
+    for (int t = keep > capacity ? keep - capacity : 0; t < keep; ++t) {
+      live[size_t((pos + t) % capacity) * width] = staged[size_t(t) * width];
+    }
+  } else {
+    for (int i = 0; i < capacity; ++i) {
+      const int t = keep - (capacity - i);
+      live[size_t(i) * width] = t < 0 ? live[size_t(i + keep) * width] : staged[size_t(t) * width];
+    }
+  }
+}
+
 struct Inkling2WorkspacePlan {
   size_t max_vocab_pad = 0;
   size_t max_io = 0;
