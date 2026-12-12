@@ -201,8 +201,9 @@ The request body is an Anthropic Messages body. `rust/crucible-server/src/anthro
 | `thinking` `{"type":"disabled"}`; `enabled` or `adaptive` | thinking off; thinking on (`budget_tokens` does not change the prompt) |
 | `output_config.effort` `low`, `medium`, `high`, `max` | `reasoning_effort` with the same name: template levels `low`, `medium`, `xhigh`, `xhigh` |
 | `output_config.format` `{"type":"json_schema","schema":...}` | `response_format` `json_schema` with that `schema` (no prompt text) |
-| no `thinking` and no effort | the server default (`--default-thinking`) |
-| `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `stop_sequences`, `metadata`, `service_tier`, `context_management`, `cache_control`, `container` | ignored (another unknown field gets HTTP 400, because it could change the prompt) |
+| `enable_thinking`, `reasoning_effort`, `chat_template_kwargs` | the Chat template settings, including those in `extra_body` |
+| no thinking switch and no effort | the server default (`--default-thinking`) |
+| `max_tokens`, `stream`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, penalties, `stop_sequences`, `metadata`, `service_tier`, `context_management`, `cache_control`, `container` | ignored (another unknown field gets HTTP 400, because it could change the prompt) |
 | `cache_control` and `citations` on blocks and tools | ignored |
 
 Errors are the same as on the chat path, with the server's error object: an unknown model gets HTTP 404, a bad
@@ -496,7 +497,8 @@ Qwen4-27B uses the Qwen4 family values. The other sources are the generation fil
 [HY4](https://huggingface.co/tencent/Hy4-flash/blob/main/generation_config.json).
 
 1. The server reads the sampling fields in the checkpoint's `generation_config.json`. HY4 uses `top_k: -1` to disable filtering.
-2. The family values fill missing fields and supply the Qwen mode switch. Files with `do_sample: false` or zero temperature use the family values.
+2. The family values fill missing fields. Files with `do_sample: false` or zero temperature use the family values.
+   For Qwen, the server replaces the standard thinking values when thinking is off. It keeps custom checkpoint values in both modes.
 3. Server flags replace individual settings in both modes. The server checks the values before it loads the engine.
 4. A request replaces only the fields with non-null values. For example, `{"temperature":0.6}` retains the default filters and penalties.
 
@@ -531,6 +533,7 @@ The server also skips checkpoint and family penalties in this case. It keeps exp
 - With `--short-streams`, a request that gets `max` needs a full-context slot, so it can wait longer. The output
   does not change.
 - The startup log shows the active sampling settings. `GET /health` and each `GET /v1/models` entry include `sampling_defaults`.
+  This object shows the default thinking switch, temperature, filters, and penalties before a request overrides them.
 
 On Flash-Next, greedy output is the same for every run of a request, and a sampled request that sends a `seed` gives
 the same tokens each time. Sampled output changes with the `seed` field. On Qwen4 (`v0.42.9` release binary), greedy

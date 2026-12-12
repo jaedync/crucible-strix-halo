@@ -422,7 +422,7 @@ message = client.messages.create(
 print(message.content[-1].text)
 ```
 
-Newer Anthropic SDKs have no sampling arguments. Send them with `extra_body={"temperature": 0}`.
+If the Anthropic Python SDK omits sampling arguments, use `extra_body={"temperature": 0}` for greedy decoding.
 
 ## Pi coding agent
 
