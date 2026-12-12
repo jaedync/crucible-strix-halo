@@ -54,6 +54,7 @@
 #include "layers/moe_b128_switch.h"
 #include "layers/moe_sg.h"
 #include "layers/moe_stage.h"
+#include "layers/moe_sg_stage.h"
 #include "layers/moe_shared_first.h"
 #include "layers/dense_rows.h"
 #include "exl3/exl3_ring.h"
@@ -243,6 +244,7 @@ class Engine {
     if (!m_.native_fp8_bf16 && MoeSgCtlNeeded(moe_b128_)) {
       moe_sg_ctl_ = Zeros<unsigned>(kSgCtlWords);
       MoeSgCheckGrids(moe_b128_);  // every instance of the active mode now: a device with no room for the kernel stops at start-up, not at a first verify
+      if (moe_b128_ == kMoeB128Stage) MoeSgStageCheckGrids();
     }
 #ifdef QWEN4_MODEL_TARGET
     if (m_.native_fp8_bf16 || m_.mtp.L.moe.is_fp8) {
@@ -2132,7 +2134,8 @@ class Engine {
     HcRead(L.hcm, R, true, nullptr, false, nullptr, kWide, 0, false, true);
     Mark("hc_mix");
     // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
-    const bool stage = MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
+    const bool sg_stage = MoeSgStageOn(li, R, G);
+    const bool stage = !sg_stage && MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
 #ifdef QWEN4_MODEL_TARGET
     if (R <= kPackedRows)
       qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
@@ -2141,6 +2144,11 @@ class Engine {
     LaunchDense(L.moe.router, kExperts + 1, kHidden, x_, kHidden, rlog_, kExperts + 1, R);
     if (loop_active_passes_ > 0 && li < kLayers)
       LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
+    if (sg_stage) {
+      MoeSgStage(L, G, R);
+      Mark("moe_gateup");
+      return;
+    }
     if (stage) {
       MoeStage(L, G);
       Mark("moe_gateup");
@@ -2253,6 +2261,36 @@ class Engine {
       if (sh_lora) LoopRunSharedExpertDecode(loop_pass_, li, G, R, H_, kWide, true);
     }
     Mark("moe_combine");
+#endif
+  }
+
+  // Unified fused-stage stream-grid MoE for R = 1..4 (CRUCIBLE_MOE_B128=13, K4 routed + K6 shared, cache 4).
+  bool MoeSgStageOn(int li, int R, const LayerGroups& G) const {
+#if CRUCIBLE_DEBUG_NONFINITE & 1
+    constexpr bool kDebugNonfinite = true;
+#else
+    constexpr bool kDebugNonfinite = false;
+#endif
+    const auto& moe = li == kLayers ? m_.mtp.L.moe : m_.L[li].moe;
+    const bool layer_fp8 = moe.is_fp8;
+    const bool uniform_shared_k = moe.sg.K == moe.su.K && moe.sg.K == moe.sd.K;
+    return uniform_shared_k &&
+           MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
+                              route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
+                              loop_active_passes_ > 0, kDebugNonfinite);
+  }
+
+  void MoeSgStage(const Layer& L, const LayerGroups& G, int R) {
+    const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, post_, H_, moe_sg_ctl_};
+#ifdef MODULAR_BUILD
+    LaunchMoeSgStageModeModular(R, moe_b128_, a);
+#else
+    switch (R) {
+      case 1: MoeSgStageModeLaunch<1>(moe_b128_, a); break;
+      case 2: MoeSgStageModeLaunch<2>(moe_b128_, a); break;
+      case 3: MoeSgStageModeLaunch<3>(moe_b128_, a); break;
+      default: MoeSgStageModeLaunch<4>(moe_b128_, a); break;
+    }
 #endif
   }
 
@@ -3634,7 +3672,7 @@ class Engine {
   const int moe_b128_ = [] {
     const int v = ResolveMoeB128(crucible::SwitchText("CRUCIBLE_MOE_B128"));
     if (v < 0) {
-      crucible::SwitchFatal("CRUCIBLE_MOE_B128 must be 0, 1, 2, 3 or 12");
+      crucible::SwitchFatal("CRUCIBLE_MOE_B128 must be 0, 1, 2, 3, 12 or 13");
     }
     return v;
   }();

@@ -89,6 +89,20 @@ __device__ __forceinline__ void LinScaleLane(const __half* s, int c, __half out[
   for (int i = 0; i < 4; ++i) out[i] = s[c + i];
 }
 
+// Retargets a planned LinJob's weight and EXL3 scale pointers from an expert descriptor (m: 0 gate, 1 up, 2 down).
+template <class Expert>
+__device__ __forceinline__ void LinJobSetExpert(LinJob& j, const Expert& ep, int m) {
+  j.tiles = ep.tiles[m];
+  j.suh = ep.suh[m];
+  j.svh = ep.svh[m];
+}
+
+// Output scale pointer (svh) of matrix m of an expert descriptor.
+template <class Expert>
+__device__ __forceinline__ const __half* LinExpertOutScale(const Expert& ep, int m) {
+  return ep.svh[m];
+}
+
 // LinInBlock's arithmetic on 4 fp32 values s that the lane already holds:
 // RoundH(RoundH(s) * suh), Wht128 (the caller scales by kHadNorm and stores
 // fp16). suh: the lane's 4 suh values (LinScaleLane). The M1 epilogue uses it
