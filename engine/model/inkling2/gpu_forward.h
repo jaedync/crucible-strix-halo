@@ -17,7 +17,7 @@
 namespace crucible::inkling2 {
 
 inline constexpr size_t kMaxDeviceLdsBytes = 65536;
-inline constexpr size_t kPrepStaticLdsMargin = 2048;  // covers InklingMlpPrepRouterKernel static LDS (1236B)
+inline constexpr size_t kPrepStaticLdsMargin = 2048;  // Covers static reductions and attention weights.
 
 inline void RunInkling2Linear(
     const Inkling2LinearRef& lin, const float* d_src, int n_tokens, int out_stride,
@@ -227,6 +227,7 @@ inline std::vector<float> ForwardTokensGpu(
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
     prep.block_write_dst = block_write_dst;
     prep.msg_mlp_out = ws.msg_mlp;
+    prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
@@ -305,12 +306,25 @@ inline std::vector<float> ForwardTokensGpu(
     if (step.is_boundary) ++n_blocks;
 
     // 8. MLP Prep (AttnRes + ctrl_mlp + mlp_norm) + FP32 Top-K Router (n_shared_experts = 0).
-    InklingMlpPrepRouterKernel<<<n_tokens, 256, prep_smem, stream>>>(
-        ws.residual, ws.blocks, n_blocks, lw.mlp_query, ws.msg_mlp, lw.ctrl_mlp, lw.mlp_norm,
-        lw.router_w, lw.router_bias, n_tokens, d, g.loop_gate_rank, g.n_experts, g.top_k,
-        step.has_msg, g.route_scale, g.rms_norm_eps, bf16_act_rounding,
-        ws.mlp_in, ws.top_k_idx, ws.top_k_w);
-    HIP_OK(hipGetLastError());
+    InklingAttnPrepParams mlp{};
+    mlp.mlp = true;
+    mlp.h_in = ws.residual;
+    mlp.blocks = ws.blocks;
+    mlp.n_blocks = n_blocks;
+    mlp.attn_query = lw.mlp_query;
+    mlp.msg_mlp_out = ws.msg_mlp;
+    mlp.ctrl[0] = lw.ctrl_mlp;
+    mlp.norm[0] = lw.mlp_norm;
+    mlp.out[0] = ws.mlp_in;
+    mlp.scratch = ws.prep_scratch;
+    mlp.n_tokens = n_tokens;
+    mlp.hidden = d;
+    mlp.rank = g.loop_gate_rank;
+    mlp.eps = g.rms_norm_eps;
+    mlp.has_msg = step.has_msg;
+    mlp.bf16_act = bf16_act_rounding;
+    LaunchInklingAttnPrep(mlp, stream);
+    LaunchInklingRouter(mlp, lw, g, ws.top_k_idx, ws.top_k_w, stream);
 
     // 9. Routed MoE: gate_up -> softcapped SwiGLU -> down -> FP32 sum -> post-MLP ShortConv + residual.
     const size_t total_act = CheckedMul3(size_t(n_tokens), size_t(g.top_k), size_t(g.moe_inter));

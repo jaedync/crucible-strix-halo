@@ -99,7 +99,9 @@ inline void Exl3Layers(const Inkling2Geometry& g, const PackSummary& pack, const
 inline Inkling2ArenaPlan Plan(st::Checkpoint& ck, const Inkling2Geometry& g, const PackSummary& pack,
                               const LinearIndex& index) {
   auto plan = PlanInkling2DenseArenas(g);
-  plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, pack.embed_k);
+  plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, pack.embed_k, [&](int l, const std::string& key) {
+    return PrepDtype(ck.Info("model.llm.layers." + std::to_string(l) + "." + key).dtype);
+  });
   if (pack.Exl3Attention()) {
     if (pack.unembed_k && size_t(pack.unembed_out_dim) > CheckedAlignUp(g.vocab, 128)) {
       throw std::invalid_argument("inkling2: padded EXL3 head exceeds workspace");
@@ -134,7 +136,7 @@ inline Inkling2DeviceWeights UploadInkling2Checkpoint(st::Checkpoint& ck, const 
   upload::LinearIndex index;
   for (const auto& matrix : pack.linears) index.emplace(matrix.prefix, &matrix);
   auto plan = upload::Plan(ck, g, pack, index);
-  auto dw = UploadFloatWeights(LoadFloatWeights(ck, g, pack), pack, plan);
+  auto dw = UploadFloatWeights(LoadFloatWeights(ck, g, pack), pack, plan, &ck);
   if (pack.bf16_head) {
     // Exclude padding before upload. Both the target and drafter reuse this matrix.
     const size_t bytes = CheckedMul3(g.unpadded_vocab, g.hidden, sizeof(uint16_t));

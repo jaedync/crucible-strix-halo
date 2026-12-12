@@ -162,6 +162,8 @@ struct InklingAttnPrepParams {
   const float* norm[3];
   float* block_write_dst;
   float* msg_mlp_out;
+  float* scratch;
+  bool mlp;
   float* out[3];
   int n_blocks;
   int n_prev_blocks;
@@ -194,6 +196,7 @@ struct Inkling2DeviceWorkspace {
   float* blocks = nullptr;      // [MaxBlockStates, R, D]
   float* pre_blocks = nullptr;  // [PreLoopBlocks, R, D]
   float* prev_blocks = nullptr; // [PrevPassBlocks, R, D]
+  float* prep_scratch = nullptr;
   float* msg_mlp = nullptr;     // [R, D]
 
   float* q_in = nullptr;        // [R, D]
@@ -257,6 +260,7 @@ struct Inkling2DeviceWorkspace {
     prev_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(prev_b, r, d, sizeof(float))));
     msg_mlp = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
 
+    prep_scratch = reinterpret_cast<float*>(alloc(CheckedMulBytes(PrepScratchElements(g, r), sizeof(float))));
     q_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     k_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     v_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));

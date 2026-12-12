@@ -108,11 +108,27 @@ struct Inkling2LinearRef {
   bool IsExl3() const noexcept { return k > 0 && tiles != nullptr; }
 };
 
-struct DeviceMessageGate {
-  const float* down = nullptr;    // [rank, 2*D]
-  const float* gain = nullptr;    // [D, rank]
-  const float* forget = nullptr;  // [D, rank]
+struct DevicePrepMatrix {
+  const void* data = nullptr;
+  PrepType type = PrepType::kF32;
 };
+
+struct DeviceMessageGate {
+  DevicePrepMatrix down;          // [rank, 2*D]
+  DevicePrepMatrix gain, forget;  // [rank, D]
+};
+
+inline DevicePrepMatrix UploadPrepMatrix(DeviceArena& arena, st::Checkpoint* ck, const std::string& name,
+                                         const std::vector<float>& host, size_t rank = 0) {
+  const auto type = ck ? PrepDtype(ck->Info(name).dtype) : PrepType::kF32;
+  const size_t width = PrepBytes(type);
+  size_t bytes = CheckedMulBytes(host.size(), width);
+  const auto* data = ck ? ck->Data(name, &bytes) : reinterpret_cast<const uint8_t*>(host.data());
+  if (bytes != CheckedMulBytes(host.size(), width)) throw std::invalid_argument("inkling2: wrong size for " + name);
+  if (!rank) return {arena.UploadRaw(data, bytes), type};
+  if (host.size() % rank) throw std::invalid_argument("inkling2: invalid controller rank");
+  return {arena.UploadVector(TransposePrep(data, host.size() / rank, rank, width)), type};
+}
 
 struct DeviceExl3Expert {
   Inkling2LinearRef gate;
@@ -152,7 +168,7 @@ struct DeviceLayerWeights {
   const float* post_attn_conv = nullptr;
   const float* post_mlp_conv = nullptr;
 
-  const float* router_w = nullptr;     // [E, D]
+  DevicePrepMatrix router_w;          // [E, D]
   const float* router_bias = nullptr;  // [E]
 
   // Arena 0: either dense [E, 2*I, D] + [E, D, I] or EXL3 per-expert refs.
@@ -219,7 +235,7 @@ inline void RequireVecSize(const std::vector<float>& v, size_t expected, const c
 }
 
 inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const PackSummary& pack,
-                                               const Inkling2ArenaPlan& plan) {
+                                               const Inkling2ArenaPlan& plan, st::Checkpoint* ck = nullptr) {
   const auto& g = w.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry for GPU upload");
   if (w.layers.size() != size_t(g.layers)) {
@@ -355,18 +371,21 @@ inline Inkling2DeviceWeights UploadFloatWeights(const Inkling2Weights& w, const 
     dst.rel_proj = dw.arena2_small_embed.UploadVector(src.rel_proj);
     dst.post_attn_conv = dw.arena2_small_embed.UploadVector(src.post_attn_conv);
     dst.post_mlp_conv = dw.arena2_small_embed.UploadVector(src.post_mlp_conv);
-    dst.router_w = dw.arena2_small_embed.UploadVector(src.router_w);
-    dst.router_bias = dw.arena2_small_embed.UploadVector(src.router_bias);
+    const std::string prefix = "model.llm.layers." + std::to_string(l) + ".";
+    auto& arena = dw.arena2_small_embed;
+    dst.router_w = UploadPrepMatrix(arena, ck, prefix + "mlp.gate.weight", src.router_w);
+    dst.router_bias = arena.UploadVector(src.router_bias);
     if (src.is_loop) {
-      auto upload_ctrl = [&](const MessageGateWeights& m, DeviceMessageGate& dm) {
-        dm.down = dw.arena2_small_embed.UploadVector(m.down);
-        dm.gain = dw.arena2_small_embed.UploadVector(m.gain);
-        dm.forget = dw.arena2_small_embed.UploadVector(m.forget);
+      auto upload_ctrl = [&](const char* tag, const MessageGateWeights& m, DeviceMessageGate& dm) {
+        const auto cp = prefix + "controllers." + tag + ".";
+        dm.down = UploadPrepMatrix(arena, ck, cp + "down_weight", m.down);
+        dm.gain = UploadPrepMatrix(arena, ck, cp + "gain_weight", m.gain, g.loop_gate_rank);
+        dm.forget = UploadPrepMatrix(arena, ck, cp + "forget_weight", m.forget, g.loop_gate_rank);
       };
-      upload_ctrl(src.ctrl_q, dst.ctrl_q);
-      upload_ctrl(src.ctrl_k, dst.ctrl_k);
-      upload_ctrl(src.ctrl_v, dst.ctrl_v);
-      upload_ctrl(src.ctrl_mlp, dst.ctrl_mlp);
+      upload_ctrl("attn", src.ctrl_q, dst.ctrl_q);
+      upload_ctrl("k", src.ctrl_k, dst.ctrl_k);
+      upload_ctrl("v", src.ctrl_v, dst.ctrl_v);
+      upload_ctrl("mlp", src.ctrl_mlp, dst.ctrl_mlp);
     }
 
     if (!pack.Exl3Attention()) {

@@ -116,13 +116,35 @@ void TestUpload(const fs::path& dir, bool hybrid) {
   g.d_rel = 32;
   g.moe_inter = 128;
   auto tensors = BuildSyntheticExl3Pack(g, true, 128);
+  const std::string loop = "model.llm.layers." + std::to_string(g.loop_start) + ".";
+  tensors.at(loop + "mlp.gate.weight").dtype = "BF16";
+  tensors.at(loop + "controllers.attn.gain_weight").dtype = "BF16";
+  std::vector<float> forget(g.hidden * g.loop_gate_rank);
+  for (size_t i = 0; i < forget.size(); ++i) forget[i] = float(i + 1) * 0.000012345f;
+  tensors.at(loop + "controllers.k.forget_weight") = MakeTensor<float>("F32", {g.hidden, g.loop_gate_rank}, forget);
   FillPack(tensors, g);
+  const std::vector<float> bias = {0.25f, 0.25000012f, 0.25000006f, 0.25f};
+  assert(g.n_experts == int(bias.size()));
+  tensors.at(loop + "mlp.gate.bias") = MakeTensor<float>("F32", {g.n_experts}, bias);
   if (hybrid) UseBlockExperts(tensors, g);
   WriteSafetensors(dir / "model.safetensors", tensors);
   WriteIndex(dir, "model.safetensors", tensors);
   st::Checkpoint ck(dir.string());
   auto dw = ink::UploadInkling2Checkpoint(ck, g);
   assert(dw.quant_embed && dw.unembed.IsExl3() && dw.unembed.out_dim == 128);
+  const auto& mixed = dw.layers[g.loop_start];
+  assert(mixed.router_w.type == ink::PrepType::kBf16);
+  assert(mixed.ctrl_q.gain.type == ink::PrepType::kBf16);
+  assert(mixed.ctrl_q.forget.type == ink::PrepType::kF16);
+  assert(mixed.ctrl_k.forget.type == ink::PrepType::kF32);
+  std::vector<float> transposed(forget.size());
+  HIP_OK(hipMemcpy(transposed.data(), mixed.ctrl_k.forget.data, forget.size() * sizeof(float), hipMemcpyDeviceToHost));
+  for (int i = 0; i < g.hidden; ++i) for (int r = 0; r < g.loop_gate_rank; ++r) {
+    assert(transposed[r * g.hidden + i] == forget[i * g.loop_gate_rank + r]);
+  }
+  std::vector<float> copied(bias.size());
+  HIP_OK(hipMemcpy(copied.data(), mixed.router_bias, copied.size() * sizeof(float), hipMemcpyDeviceToHost));
+  assert(copied == bias);
   for (int l = 0; l < g.layers; ++l) {
     const auto& arena = dw.arena0_moe_layers[l];
     const auto& layer = dw.layers[l];

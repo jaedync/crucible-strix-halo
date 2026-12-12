@@ -238,7 +238,34 @@ static void TestVerifyPrefix() {
   }
 }
 
+static void TestPrepStorage() {
+  auto g = kInkling2Mini;
+  const size_t fp32 = PlanSmallEmbedArenaBytes(g, 6);
+  const size_t compact = PlanSmallEmbedArenaBytes(g, 6, [](int l, const std::string& key) {
+    if (key == "mlp.gate.weight") return l == 0 ? PrepType::kF32 : PrepType::kBf16;
+    return PrepType::kF16;
+  });
+  const size_t elements = size_t(g.layers - 1) * g.n_experts * g.hidden +
+                          size_t(g.LoopLen()) * 4 * 4 * g.hidden * g.loop_gate_rank;
+  assert(fp32 - compact == 2 * elements);
+  assert(PrepDtype("F16") != PrepDtype("BF16"));
+  AssertThrows<std::invalid_argument>([] { (void)PrepDtype("I16"); });
+  for (size_t bytes : {2, 4}) {
+    for (size_t rank = 1; rank <= 65; ++rank) {
+      std::vector<uint8_t> src(17 * rank * bytes);
+      for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 71);
+      auto t = TransposePrep(src.data(), 17, rank, bytes);
+      assert(TransposePrep(t.data(), rank, 17, bytes) == src);
+      for (size_t i = 0; i < src.size(); i += bytes) {
+        const size_t j = (i / bytes % rank * 17 + i / bytes / rank) * bytes;
+        assert(std::memcmp(src.data() + i, t.data() + j, bytes) == 0);
+      }
+    }
+  }
+}
+
 int main() {
+  TestPrepStorage();
   TestVerifyPrefix();
   TestExl3ChunkRows();
   TestMiniExl3Plan();

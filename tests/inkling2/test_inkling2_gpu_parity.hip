@@ -418,11 +418,11 @@ static void TestInkling2TinyGpuParity() {
   for (int l = 0; l < g.layers; ++l) {
     check_aligned(dev_w.layers[size_t(l)].dense_gate_up);
     check_aligned(dev_w.layers[size_t(l)].wq.dense_w);
-    check_aligned(dev_w.layers[size_t(l)].router_w);
+    check_aligned(dev_w.layers[size_t(l)].router_w.data);
     assert(dev_w.arena0_moe_layers[size_t(l)].Contains(dev_w.layers[size_t(l)].dense_gate_up));
     assert(dev_w.arena0_moe_layers[size_t(l)].Contains(dev_w.layers[size_t(l)].dense_down));
     assert(dev_w.arena1_attn_head.Contains(dev_w.layers[size_t(l)].wq.dense_w));
-    assert(dev_w.arena2_small_embed.Contains(dev_w.layers[size_t(l)].router_w));
+    assert(dev_w.arena2_small_embed.Contains(dev_w.layers[size_t(l)].router_w.data));
   }
   std::printf("PASS: Test3ArenaAuditAndUploadValidation (allocs=%zu)\n", dev_w.AllocationCount());
 
@@ -723,7 +723,56 @@ static void TestVerifyPrefix() {
   }
 }
 
+static void TestRouterOrdering() {
+  // A NaN on the last remaining lane must not expose the empty-lane sentinel as an ID.
+  {
+    DeviceArena arena(4096);
+    auto* values = arena.UploadVector(std::vector<float>{0.5f, 0.25f});
+    auto* bias = arena.UploadVector(std::vector<float>{0.0f, NAN});
+    auto* ids = reinterpret_cast<int*>(arena.AllocBytes(2 * sizeof(int)));
+    auto* weights = reinterpret_cast<float*>(arena.AllocBytes(2 * sizeof(float)));
+    InklingRouterTopKKernel<<<1, 32>>>(values, bias, 2, 2, 1, ids, weights);
+    HIP_OK(hipGetLastError());
+    int got[2];
+    HIP_OK(hipMemcpy(got, ids, sizeof(got), hipMemcpyDeviceToHost));
+    assert(got[0] == 0 && got[1] == 1);
+  }
+  std::mt19937 rng(151);
+  for (int n : {4, 31, 32, 33, 63, 65, 127, 128}) {
+    constexpr int rows = 11;
+    const int k = std::min(n, 8);
+    std::vector<float> scores(rows * n), bias(n);
+    for (float& v : scores) v = float(1 + rng() % 16) / 32;
+    std::fill_n(scores.begin(), n, 0.5f);
+    for (int i = 0; i < n; ++i) bias[i] = i % 3 == 0 ? 0x1p-22f : 0;
+    DeviceArena arena(65536);
+    auto* src = arena.UploadVector(scores);
+    auto* b = arena.UploadVector(bias);
+    auto* ids = reinterpret_cast<int*>(arena.AllocBytes(rows * k * sizeof(int)));
+    auto* weights = reinterpret_cast<float*>(arena.AllocBytes(rows * k * sizeof(float)));
+    InklingRouterTopKKernel<<<rows, 32>>>(src, b, n, k, 8, ids, weights);
+    HIP_OK(hipGetLastError());
+    std::vector<int> got(rows * k);
+    std::vector<float> w(rows * k);
+    HIP_OK(hipMemcpy(got.data(), ids, got.size() * sizeof(int), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(w.data(), weights, w.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+      const float* s = scores.data() + r * n;
+      std::vector<int> order(n);
+      for (int i = 0; i < n; ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return s[a] + bias[a] > s[b] + bias[b]; });
+      float sum = 0;
+      for (int i = 0; i < k; ++i) {
+        assert(got[r * k + i] == order[i]);
+        sum += s[order[i]];
+      }
+      for (int i = 0; i < k; ++i) assert(std::abs(w[r * k + i] - s[order[i]] * (8 / sum)) < 1e-6f);
+    }
+  }
+}
+
 int main() {
+  TestRouterOrdering();
   TestVerifyPrefix();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);

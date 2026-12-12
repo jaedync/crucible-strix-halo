@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -120,8 +121,36 @@ struct Inkling2ArenaPlan {
   }
 };
 
-// embed_k == 0 selects dense FP32 embeddings; embed_k in [1, 8] selects 1D trellis QuantEmbedding.
-inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k) {
+enum class PrepType { kF32, kBf16, kF16 };
+
+inline PrepType PrepDtype(const std::string& dtype) {
+  if (dtype == "F32") return PrepType::kF32;
+  if (dtype == "BF16") return PrepType::kBf16;
+  if (dtype == "F16") return PrepType::kF16;
+  throw std::invalid_argument("inkling2: invalid controller or router dtype: " + dtype);
+}
+
+inline size_t PrepBytes(PrepType type) { return type == PrepType::kF32 ? 4 : 2; }
+
+// Adjacent lanes read adjacent channels. Preserve the checkpoint bits, including signed zero.
+inline std::vector<uint8_t> TransposePrep(const uint8_t* data, size_t d, size_t rank, size_t bytes) {
+  std::vector<uint8_t> out(CheckedMul3(d, rank, bytes));
+  for (size_t i = 0; i < d; ++i) {
+    for (size_t r = 0; r < rank; ++r) {
+      std::memcpy(out.data() + (r * d + i) * bytes, data + (i * rank + r) * bytes, bytes);
+    }
+  }
+  return out;
+}
+
+inline size_t PrepScratchElements(const Inkling2Geometry& g, size_t rows) {
+  // Three message branches need a vector, two inverse norms and a rank projection each.
+  const size_t stride = CheckedAddBytes(CheckedAddBytes(g.hidden, g.loop_gate_rank), 2);
+  return CheckedMulBytes(rows, std::max(size_t(g.n_experts), CheckedMulBytes(3, stride)));
+}
+
+template <typename Dtype>
+inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k, Dtype dtype) {
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid geometry for Arena 2 plan");
   if (embed_k < 0 || embed_k > 8) {
     throw std::invalid_argument("inkling2: embed_k must be 0 (dense) or in [1, 8]");
@@ -174,18 +203,26 @@ inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k) {
     add_f32(CheckedMulBytes(size_t(g.d_rel), rel_ext));
     add_f32(CheckedMulBytes(d, sck));             // post_attn_conv
     add_f32(CheckedMulBytes(d, sck));             // post_mlp_conv
-    add_f32(CheckedMulBytes(size_t(g.n_experts), d));  // router_w
+    auto add_matrix = [&](const std::string& suffix, size_t n) {
+      b = CheckedAddBytes(b, Align256(CheckedMulBytes(n, PrepBytes(dtype(l, suffix)))));
+    };
+    add_matrix("mlp.gate.weight", CheckedMulBytes(size_t(g.n_experts), d));
     add_f32(size_t(g.n_experts));                 // router_bias
     if (g.IsLoopLayer(l)) {
       const size_t r = size_t(g.loop_gate_rank);
-      for (int c = 0; c < 4; ++c) {
-        add_f32(CheckedMul3(r, 2, d));  // down
-        add_f32(CheckedMulBytes(d, r));  // gain
-        add_f32(CheckedMulBytes(d, r));  // forget
+      for (const auto* tag : {"attn", "k", "v", "mlp"}) {
+        const std::string prefix = std::string("controllers.") + tag + ".";
+        add_matrix(prefix + "down_weight", CheckedMul3(r, 2, d));
+        add_matrix(prefix + "gain_weight", CheckedMulBytes(d, r));
+        add_matrix(prefix + "forget_weight", CheckedMulBytes(d, r));
       }
     }
   }
   return b;
+}
+
+inline size_t PlanSmallEmbedArenaBytes(const Inkling2Geometry& g, int embed_k) {
+  return PlanSmallEmbedArenaBytes(g, embed_k, [](int, const std::string&) { return PrepType::kF32; });
 }
 
 inline Inkling2ArenaPlan PlanInkling2DenseArenas(const Inkling2Geometry& g) {
@@ -359,6 +396,7 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
   add(CheckedMul4(pre_b, r, d, sizeof(float)));   // pre_blocks
   add(CheckedMul4(prev_b, r, d, sizeof(float)));  // prev_blocks
   add(CheckedMul3(r, d, sizeof(float)));          // msg_mlp
+  add(CheckedMulBytes(PrepScratchElements(g, r), sizeof(float)));
 
   add(CheckedMul3(r, d, sizeof(float)));          // q_in
   add(CheckedMul3(r, d, sizeof(float)));          // k_in
