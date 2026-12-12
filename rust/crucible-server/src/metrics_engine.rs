@@ -9,7 +9,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 309] = [
+pub const KNOWN: [&str; 310] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -157,6 +157,7 @@ pub const KNOWN: [&str; 309] = [
     "image path must be absolute and at most 4096 bytes",
     "image sides must be multiples of 32 within 4194304 pixels",
     "images must be ordered, disjoint, and inside the prompt",
+    "incorrect shortlist packet width",
     "interleaved prefill cannot decode its own request",
     "interleaved prefill needs a layer interval and a sink",
     "interleaved prefill requires its request ID, other unique decoders, and every",
