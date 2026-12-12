@@ -80,6 +80,14 @@ int main() {
   assert(adaptive.Weights().O == 3 * 128);
   assert(Get(adaptive.Mapping(), 3) == std::vector<int>({4, 6, 1}));
   const auto packed = Get(adaptive.Weights().tiles, 3 * words);
+  // A quantized DFlash2 head reads engine-order blocks only, including later context blocks.
+  BlockDraftHead rescore(source, {4, 6}, true, false);
+  assert(rescore.Front().tiles == nullptr);
+  assert(rescore.Observe(observed, 4));
+  assert(!rescore.Observe(observed, 4));
+  assert(rescore.Front().tiles == nullptr && rescore.Weights().O == 3 * 128);
+  assert(Get(rescore.Mapping(), 3) == Get(adaptive.Mapping(), 3));
+  assert(Get(rescore.Weights().tiles, 3 * words) == packed);
   assert(std::memcmp(packed.data() + 2 * words, tiles.data() + words, words * sizeof(uint32_t)) == 0);
   const std::vector<int> blocks{1, 4, 6};
   std::vector<uint32_t> subtiles;

@@ -297,6 +297,8 @@ class Engine {
       if (draft_blocks_) HIP_OK(hipFree(draft_blocks_));
     }
 #ifdef QWEN4_MODEL_TARGET
+    // Captured nodes own the current draft head's device addresses.
+    draft_graph_.Clear();
     if (bf16_draft_blocks_dev_) {
       HIP_OK(hipFree(bf16_draft_blocks_dev_));
       bf16_draft_blocks_dev_ = nullptr;
@@ -371,7 +373,12 @@ class Engine {
                    draft_size_, (double)draft_size_ * kHidden * sizeof(__half) / 1e6);
       return;
     }
-    block_head_ = std::make_unique<BlockDraftHead>(m_.head, blocks, adapt);
+#ifdef QWEN4_MODEL_TARGET
+    const bool build_front = !dflash2_;
+#else
+    constexpr bool build_front = true;
+#endif
+    block_head_ = std::make_unique<BlockDraftHead>(m_.head, blocks, adapt, build_front);
     RebuildDraftHead();
     std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
                  draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
@@ -451,7 +458,7 @@ class Engine {
     sequence_->Reset();
     overlap_logits_.Clear();
 #ifdef QWEN4_MODEL_TARGET
-    if (dflash2_) dflash2_->Reset();
+    if (dflash2_) dflash2_->Reset(ActiveStream());
 #endif
   }
 
@@ -466,17 +473,51 @@ class Engine {
   bool HasLmHeadLora() const { return lm_head_lora_.dev.Valid(); }
   const std::string& LmHeadLoraSha256() const { return lm_head_lora_.sha256; }
 #ifdef QWEN4_MODEL_TARGET
-  void LoadDFlash2(const std::string& dir) {
-    dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir);
+  void LoadDFlash2(const std::string& dir, int slots = 1) {
+    draft_graph_.Clear();
+    if (slots > 1 && loop_request_)
+      throw std::invalid_argument("batched --dflash requires a single target pass");
+    dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir, true, slots);
   }
+  void DFlashStart(int slot, int prompt_end) { dflash2_->Reset(slot, prompt_end); }
   bool HasDFlash2() const { return dflash2_ != nullptr; }
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
-    if (dflash2_) dflash2_->CommitContext(pos0, count, row_offset);
+    if (!dflash2_) return;
+    const bool standalone = prof_ && marks_.empty();
+    if (standalone) Mark("start");
+    dflash2_->CommitContext(ActiveStream(), pos0, count, row_offset);
+    if (prof_) Mark("dflash_commit");
+    if (standalone) Collect();
   }
-  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head) {
+  // On the EXL3 block head the entire diffusion pass, vocabulary projection, rescoring and
+  // transition walk need one launch and one readback. Verification remains target-only.
+  qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step) {
+    const int rows = qwen4::kDFlashProposals;
+    const Group& hg = PlansFor(rows).head;
+    const int width = draft_q_->Vocabulary();
+    const auto stream = draft_graph_.Replay({slot, dflash2_->Splits(step), width}, step,
+        [&](hipStream_t capture, qwen4::DFlashStep params) {
+          dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture);
+          LinInKernel<<<(hg.nin + 7) / 8, 256, 0, capture>>>(hg.d_jobs, hg.d_in, hg.nin);
+          draft_q_->Score(hg.jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
+          dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture);
+        });
+    return dflash2_->ReadSelection(stream);
+  }
+  std::array<qwen4::DFlashSelection, 2> DFlashPair(int slot, int token, int other, int other_token) {
+    SelectStream(slot);
+    const int other_pos = int(sequences_.at(other)->hist.size());
+    const qwen4::DFlashPartner peer{other, dflash2_->Step(other, other_pos, other_token)};
+    return qwen4::DFlashUnpackPair(DFlashDraft(token, int(Length()), false, peer));
+  }
+  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head, qwen4::DFlashPartner peer = {}) {
+    const int slot = ActiveStream();
+    const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
+    if (peer.slot < 0 && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
+      return ReplayDFlash(slot, step);
     profile_scope_ = "dflash2:";
     Mark("start");
-    dflash2_->ForwardBlock(m_.embed, nullptr, true, anchor_tok, cur_pos, x_);
+    dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, step, x_, nullptr, peer);
     Mark("dflash_body");
     const bool block_head = draft_blocks_ && !full_head;
     const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
@@ -513,7 +554,8 @@ class Engine {
                                       qwen4::kDFlashProposals, 0);
     }
     Mark("dflash_head");
-    auto out = dflash2_->SelectProposals(x_, logits_, stride, V, b_ids, anchor_tok);
+    dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peer.slot < 0 ? -1 : peer.step.anchor);
+    auto out = dflash2_->ReadSelection();
     Mark("dflash_select");
     Collect();
     return out;
@@ -697,11 +739,15 @@ class Engine {
                    [&](int l) {
                      Dump(dump, l + 1, R);
 #ifdef QWEN4_MODEL_TARGET
-                     if (dflash2_) dflash2_->CaptureLayer(l, H_, kWide, R);
+                     if (dflash2_ && qwen4::DFlashAuxSlot(l) >= 0) {
+                       if (prof_) Mark("before_tap");
+                       dflash2_->CaptureLayer(l, H_, kWide, R);
+                       if (prof_) Mark("dflash_tap");
+                     }
 #endif
                    });
 #ifdef QWEN4_MODEL_TARGET
-    if (dflash2_ && commit == R) dflash2_->CommitContext(pos0, R);
+    if (dflash2_ && commit == R) DFlashCommit(pos0, R);
 #endif
     if (mtp_pos >= 0) {
       if (!overlap_) overlap_ = std::make_unique<AsyncHead>();
@@ -961,9 +1007,6 @@ class Engine {
     if (prefill_rows_ < 64 || abl_request_ || route_dump_ || interleave_check_ ||
         crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
       return false;
-#ifdef QWEN4_MODEL_TARGET
-    if (dflash2_) return false;
-#endif
     return true;
   }
   std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans);
@@ -1480,6 +1523,14 @@ class Engine {
 #include "runtime/batch_spec_forward.h"
 
   void RebuildDraftHead() {
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) {
+      // The quantized head uses the target group's input transform, even on a full-head fallback.
+      draft_head_ = block_head_->Weights();
+      draft_blocks_ = block_head_->Mapping();
+      return;
+    }
+#endif
     for (void* p : {(void*)draft_group_.d_jobs, (void*)draft_group_.d_items,
                     (void*)draft_group_.d_in, (void*)draft_group_.d_out})
       if (p) HIP_OK(hipFree(p));
@@ -4215,6 +4266,7 @@ class Engine {
   int* bf16_draft_blocks_dev_ = nullptr;
   std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
+  qwen4::DFlashGraphRuntime draft_graph_;
 #endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between

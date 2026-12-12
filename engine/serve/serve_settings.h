@@ -96,8 +96,8 @@ inline ServeSettings ParseServeSettings(std::span<const std::string_view> args) 
   if (settings.cache_mib < 0 || settings.cache_mib > kServeMaxCacheMib ||
       settings.prefill_rows < kServePrefillAuto || settings.prefill_rows > kServeMaxPrefillRows)
     throw std::runtime_error("serve cache and prefill settings exceed their supported ranges");
-  if (!settings.dflash.empty() && (settings.cache_mib > 0 || settings.session_replay))
-    throw std::runtime_error("serve --dflash does not support conversation cache or session replay yet");
+  if (!settings.dflash.empty() && settings.session_replay && !settings.cache_mib)
+    throw std::runtime_error("session replay needs --conversation-cache-mib");
   CheckHostReserve(settings.host_reserve_mib);
   CheckDecodePolicy(settings.policy);
   return settings;

@@ -89,6 +89,9 @@ class SampledGeneration {
     const double prefill_start = GenerationNow();
     if (o_.conversation && o_.conversation->restore) resume_ = o_.conversation->restore(stk_, carry_);
     else eng_.Reset();
+    if constexpr (requires { eng_.DFlashStart(eng_.ActiveStream(), int(ids_.size())); }) {
+      if (o_.dflash_draft) eng_.DFlashStart(eng_.ActiveStream(), int(ids_.size()));
+    }
     // A replayed tail inside the warm-up window keeps its gap-free MTP state. A tail without MTP state (a spec 0
     // turn) restarts the warm-up at the restored length, as batch serve does. Otherwise a fresh window as usual.
     const size_t mtp_start = DraftWarmupStart(ids_.size(), o_.mtp_prefix);
@@ -136,12 +139,13 @@ class SampledGeneration {
         result_.forwards && valid_mtp_tail_) {
       const size_t logical = ids_.size() + result_.ids.size() - 1;
       if (eng_.Length() > logical) {
-        const int keep = ConversationRetainedRows(eng_.Length(), logical, ctoks_.size());
+        const size_t pending = o_.dflash_draft ? size_t(replay_) + 1 : ctoks_.size();
+        const int keep = ConversationRetainedRows(eng_.Length(), logical, pending);
         if (!keep) valid_mtp_tail_ = false;
         else {
           eng_.Truncate(logical);
           replay_ = keep - 1;
-          ctoks_.resize(keep);
+          if (!o_.dflash_draft) ctoks_.resize(keep);
           tail_logits_ = eng_.CopyLogits(1, keep - 1);
         }
       }
@@ -204,7 +208,7 @@ class SampledGeneration {
     const auto logits = eng_.CopyLogits(1);
     tail_logits_ = logits;
     const bool save = o_.conversation && o_.conversation->save;
-    const bool catchup = o_.spec && save;
+    const bool catchup = o_.spec && save && !o_.dflash_draft;
     // Keep the new trunk stack before predictor catch-up overwrites H().
     if (save) Rows(carry_, 0, 0, 1);
     if (catchup) {
@@ -212,7 +216,7 @@ class SampledGeneration {
       mpos_ += int(ctoks_.size());
       copy_(stk_, carry_, kWide);
     }
-    if (o_.spec) valid_mtp_tail_ = catchup;
+    if (o_.spec && !o_.dflash_draft) valid_mtp_tail_ = catchup;
     metrics_.End(Metrics::kVerify, 1);
     Push(sampling::Draw(logits, o_.sampling, penalties_, Next()));
     if (catchup) ctoks_ = {result_.ids.back()};

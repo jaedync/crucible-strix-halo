@@ -276,10 +276,6 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
 #ifdef __HIPCC__
   if (!o.debug_schedule.empty()) return RunDebugSchedule(eng, o);
 #endif
-#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
-  if (eng.HasDFlash2() && o.conversation)
-    throw std::invalid_argument("--dflash does not support conversation resume/save yet");
-#endif
   const std::vector<int> selected = ResolveDraftBlocks(o, blocks);
   // A penalized greedy request takes the host path too: its token comes from the penalized logits row.
   if (o.sampling.HostDraw()) return RunSampledGen(eng, o, selected);
@@ -298,6 +294,9 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   ConversationResume resume;
   if (o.conversation && o.conversation->restore) resume = o.conversation->restore(stk, carry);
   else eng.Reset();
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (eng.HasDFlash2()) eng.DFlashStart(eng.ActiveStream(), int(ids.size()));
+#endif
   // A replayed tail inside the warm-up window keeps its gap-free MTP state. A tail without MTP state (a spec 0 turn)
   // restarts the warm-up at the restored length, as batch serve does. Otherwise a fresh window as usual.
   const bool from_tail = o.conversation && o.conversation->continue_tail;
@@ -373,12 +372,21 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
     forwards = long(gen.size()) - 1;
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   } else if (eng.HasDFlash2()) {
-    crucible::RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup,
+    const int replay = crucible::RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup,
                                         crucible::qwen4::kDFlashProposals, crucible::qwen4::kDFlashBlock,
                                         forwards, accepted,
                                         [](const GenOptions& oo, GenResult& rr, size_t first) {
                                           return PublishGen(oo, rr, first);
-                                        });
+                                        }, resume.length == ids.size() ? resume.replay : 0);
+    if (save_tail) {
+      // A stop can cut a verified block before its bonus row. Save only the target rows
+      // leading to published tokens. The next request rebuilds its own draft window.
+      const auto kept = ConversationTailState(eng.Length(), ids.size(), gen.size(), replay);
+      if (kept) {
+        eng.Truncate(kept->length);
+        tail = {kept->length, 0, kept->replay, gen.back(), false, {}, eng.CopyLogits(1, kept->replay)};
+      } else save_tail = false;
+    }
 #endif
   } else {
     // Pending trunk stacks pair with the exact tokens that follow them.
@@ -664,6 +672,9 @@ inline int GenJobsCommand(int argc, char** argv) {
   Engine eng(argv[2], load.ctx, load.prefill_rows);
   if (lora_host) eng.LoadLmHeadLora(*lora_host);
   try {
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+    if (!load.dflash.empty()) eng.LoadDFlash2(load.dflash);
+#endif
     RunGenJobs(eng, jobs, FinishGen);
   } catch (const std::runtime_error& error) {
     std::fprintf(stderr, "gen jobs stopped: %s\n", error.what());

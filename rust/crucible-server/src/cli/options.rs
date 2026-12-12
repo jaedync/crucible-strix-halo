@@ -908,7 +908,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Qwen4-35B-A3B serial mode (--serial): directory of a DFlash2 parallel drafter checkpoint. Lossless verification keeps exact target outputs.".into()),
+            help: Some("Qwen4-35B-A3B: directory of a DFlash2 draft checkpoint for serial or batched verification.".into()),
             required: false,
         },
         Action {

@@ -618,13 +618,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if let Some(dflash) = args.str("dflash") {
         let dflash = m.expanduser(&dflash).map_err(Flow::Raise)?;
         args.set("dflash", Arg::Str(dflash.clone()));
-        if !serial {
-            return Err(m.error("--dflash requires --serial (batched mode does not support DFlash2 yet)"));
-        }
-        if conversation_cache_mib != 0 || args.int("session_replay").is_some_and(|v| v != 0) {
-            return Err(m.error("--dflash does not support --conversation-cache-mib or --session-replay yet"));
-        }
-        if !m.fs(&dflash).is_dir() {
+        if dflash.is_empty() || dflash.len() > 4096 || dflash.chars().any(char::is_control) || !m.fs(&dflash).is_dir() {
             return Err(m.error("--dflash must be an existing directory"));
         }
     }
@@ -923,8 +917,8 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         let mode = m.s.capture_mode(capture.as_ref().expect("made")).map_err(Flow::Raise)?;
         m.say(&format!("draft capture: {mode} mode{}", if draft_stats { ", per-token draft stats on" } else { "" }));
     }
-    // Hy4-flash and --dflash refuse a conversation cache: the notice would name a flag that they cannot use.
-    if hy4.is_none() && args.get("dflash").is_none() {
+    // Hy4-flash cannot use the conversation cache.
+    if hy4.is_none() {
         if let Some(notice) = conversation_cache_notice(conversation_cache_mib) {
             m.say(&notice);
         }

@@ -192,7 +192,18 @@
     RunActiveTrunk(R, H_, kWide,
                    [&](int) { Ple(R, 0); Mark("ple"); },
                    [&](int l) { Block(l, m_.L[l], P.L[l], R, 0, 0, R); },
-                   [&](int l) { Dump(dump, l + 1, R); });
+                   [&](int l) {
+                     Dump(dump, l + 1, R);
+#ifdef QWEN4_MODEL_TARGET
+                     if (dflash2_) dflash2_->CaptureLayer(l, H_, kWide, R);
+#endif
+                   });
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) {
+      for (int r = 0; r < R; ++r)
+        dflash2_->CommitContext(streams[r], int(sequences_[streams[r]]->hist.size()) - 1, 1, r);
+    }
+#endif
     auto out = Head(m_.final_hc, P, R);
     batch_streams_.clear();
     return out;

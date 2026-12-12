@@ -208,6 +208,32 @@ fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
         assert_eq!(lines.get(pos + 1).copied(), Some(lora_dir.to_str().unwrap()));
     }
 
+    // The same engine transport must forward a DFlash2 checkpoint with a target-only cache.
+    fs::write(ckpt.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+    let recorder = s.0.join("fake_engine_batched.sh");
+    let argv = [
+        "crucible-server",
+        ckpt.to_str().unwrap(),
+        "--no-update-check",
+        "--engine",
+        recorder.to_str().unwrap(),
+        "--streams",
+        "4",
+        "--dflash",
+        ckpt.to_str().unwrap(),
+        "--conversation-cache-mib",
+        "1024",
+        "--session-replay",
+        "1",
+    ];
+    let mut st = NativeStartup::new(argv.map(str::to_owned).to_vec());
+    let _ = run::main(&mut st);
+    let recorded = fs::read_to_string(s.0.join("argv_batched.txt")).unwrap();
+    let lines: Vec<_> = recorded.lines().collect();
+    assert!(lines.windows(2).any(|w| w == ["--dflash", ckpt.to_str().unwrap()]));
+    assert!(lines.windows(2).any(|w| w == ["--streams", "4"]));
+    fs::write(ckpt.join("config.json"), r#"{"model_type":"qwen4_exp"}"#).unwrap();
+
     // Without --lora, engine argv must not contain --lora at all.
     let log_none = s.0.join("argv_none.txt");
     let fake_none = s.0.join("fake_engine_none.sh");

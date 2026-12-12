@@ -53,13 +53,26 @@ hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
 CRUCIBLE_PLE_HOST=1 build/crucible serve ~/models/Qwen4-35B-A3B-FP8 --port 8790
 ```
 
-To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
+To use DFlash2 with four streams:
 
 ```sh
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 build/crucible serve ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
-  --serial --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
+  --streams 4 --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
 ```
+
+Use `--serial` instead of `--streams 4` for a single request at a time.
+The target verifies the proposals in both modes. The checkpoint has eight rows: one anchor and seven proposals.
+With a four-row limit per request, two independent prefixes can share each draft pass.
+Each prefix has its own convolution boundary, attention window and selector.
+
+For an EXL3 target with a quantized draft head, the engine can replay a full draft block.
+The draft graph includes the vocabulary projection and the selector.
+The host still selects the verification depth and the accepted prefix.
+
+Set `--conversation-cache-mib` to enable the cache with DFlash2.
+Snapshots and slot checkpoints keep the target state. On resume, the draft KV window starts with the new rows.
+The draft model needs about 10 MiB of KV storage per slot in addition to its shared weights.
 
 `build/crucible serve` detects Qwen4 from `config.json`, loads `libcrucible_qwen4.so` in-process (or uses
 `build/engine/crucible-qwen4` when passed via `--engine`), enables `CRUCIBLE_PLE_HOST=1` automatically when a standalone
@@ -68,8 +81,7 @@ the default model ID to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/li
 runtime is installed.
 Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
 tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
-fallback on smaller-memory hosts; `--serial` and `--dflash` keep the cache off and have no memory fit, so they do not
-lower `--ctx` automatically), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
+fallback on smaller-memory hosts; `--serial` and `--dflash` start with the cache off, and `--serial` keeps the requested context), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
 `max_tokens` with HTTP 400). A request with no `max_tokens` gets all the context room after its prompt
 (`--default-max-tokens max`; give a number to cap it). Avoid `--ctx 1048576` unless you need full 1M context, as it
 allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
