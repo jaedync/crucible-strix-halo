@@ -64,7 +64,10 @@ pub const TOOL_RESPONSE_END: &str = "</tool_response>";
 const STOP_TAGS: [&str; 3] = [ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
 const THINK_DELIMS: [&str; 4] = [THINK_END, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
 const CONTENT_DELIMS: [&str; 5] = [TOOL_CALL_START, THINK_START, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
-const TOOL_DELIMS: [&str; 4] = [TOOL_CALL_END, ENDOFTEXT_TOKEN, USER_TOKEN, OBSERVATION_TOKEN];
+
+pub(crate) fn call_end(body: &str) -> Option<usize> {
+    crate::tools::frame::delimited_end(body, ARG_VALUE_START, ARG_VALUE_END)
+}
 
 /// True when `model_type` identifies a GLM-5.3-Flash (`glm5_next` or `glm5_next_text`) checkpoint.
 pub fn is_model_type(model_type: Option<&str>) -> bool {
@@ -545,7 +548,9 @@ impl Glm5NextStreamParser {
                     return;
                 }
                 ParserState::ToolCall => {
-                    if let Some((pos, tag)) = Self::earliest_tag(&self.buf, &TOOL_DELIMS) {
+                    let stop = Self::earliest_tag(&self.buf, &STOP_TAGS);
+                    let end = call_end(&self.buf).map(|i| (i, TOOL_CALL_END));
+                    if let Some((pos, tag)) = stop.into_iter().chain(end).min_by_key(|(i, _)| *i) {
                         let body = self.buf[..pos].to_string();
                         self.buf.drain(..pos + tag.len());
                         if tag == TOOL_CALL_END {

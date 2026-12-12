@@ -195,12 +195,32 @@ pub fn strict_end(text: &str, pos: usize, definitions: &Definitions, b: &mut Wor
     }
 }
 
+/// A code argument can contain the outer end tag. Do not look for its value terminator in a later call.
+pub(crate) fn delimited_end(body: &str, open: &str, close: &str) -> Option<usize> {
+    let mut cursor = 0;
+    let mut end = body.find(END)?;
+    loop {
+        let Some(start) = body[cursor..end].find(open) else { return Some(end) };
+        let value = cursor + start + open.len();
+        let stop = value + body[value..].find(close)?;
+        if stop > end {
+            if body[end..stop].contains(START) {
+                return Some(end);
+            }
+            cursor = stop + close.len();
+            end = cursor + body[cursor..].find(END)?;
+        } else {
+            cursor = stop + close.len();
+        }
+    }
+}
+
 /// tool_frame.call_end: the "</tool_call>" that closes the call at text[start..] (it starts with "<tool_call>").
 pub fn call_end(text: &str, start: usize, definitions: &Definitions, b: &mut WorkBudget) -> ToolResult<Scan> {
     match strict_end(text, start + START.len(), definitions, b)? {
         Scan::Off => {
             let from = start + START.len();
-            Ok(text[from..].find(END).map_or(Scan::Open, |i| Scan::At(from + i)))
+            Ok(delimited_end(&text[from..], PARAMETER_OPEN, PARAMETER_CLOSE).map_or(Scan::Open, |i| Scan::At(from + i)))
         }
         other => Ok(other),
     }
