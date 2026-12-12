@@ -97,6 +97,63 @@ std::vector<float> RandVec(std::mt19937& rng, size_t n, float lo = -0.5f, float 
   return out;
 }
 
+template <typename T>
+void CheckPrefillBits(const char* name, const DevBuf<T>& ref, const DevBuf<T>& got) {
+  HIP_CHECK(hipGetLastError());
+  const auto a = ref.ToHost();
+  const auto b = got.ToHost();
+  CheckParity(name, (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T))) ? 1.f : 0.f, 0.f);
+}
+
+void TestPrefillProjections(std::mt19937& rng) {
+  for (int rows = 1; rows <= 4224; ++rows) {
+    const bool full = rows >= 256 && rows <= 4096 && rows % 128 == 0;
+    if (Glm5NextFullProjectionRows(rows) != full) {
+      std::fprintf(stderr, "FAIL: full projection tile guard, rows=%d\n", rows);
+      std::exit(1);
+    }
+  }
+  constexpr int T = 256, H = 4096, D = 256, R = 512, Heads = 64;
+  auto half = [&](size_t count) {
+    std::vector<__half> result(count);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    for (auto& v : result) v = __float2half(dist(rng));
+    return result;
+  };
+  DevBuf<__half> w(half(Heads * D * R)), latent(half(T * Heads * R));
+  {
+    DevBuf<uint16_t> ref(T * Heads * R), got(T * Heads * R);
+    hipLaunchKernelGGL(Glm5NextMlaAbsorbQWmmaBf16Kernel<true>, dim3(R / 128, T / 64, Heads), dim3(256), 0, nullptr,
+                       latent.ptr, w.ptr, T, Heads, D, R, ref.ptr);
+    LaunchMlaAbsorbFull(latent.ptr, w.ptr, T, got.ptr, nullptr);
+    CheckPrefillBits("MLA full Q, BF16 bits", ref, got);
+  }
+  {
+    DevBuf<float> ref(T * Heads * D), got(T * Heads * D);
+    hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaF16Kernel, dim3(D / 128, T / 64, Heads), dim3(256), 0, nullptr,
+                       latent.ptr, w.ptr, T, Heads, D, R, ref.ptr);
+    LaunchMlaValueFull(latent.ptr, w.ptr, T, got.ptr, nullptr);
+    CheckPrefillBits("MLA full V, FP32 bits", ref, got);
+  }
+  DevBuf<float> x(RandVec(rng, T * H));
+  {
+    DevBuf<float> ref(T * 288), got(T * 288);
+    hipLaunchKernelGGL(Glm5NextLinearF16WmmaKernel, dim3(3, T / 64), dim3(256), 0, nullptr,
+                       w.ptr, x.ptr, T, 288, H, ref.ptr);
+    LaunchRouterFull(x.ptr, w.ptr, T, got.ptr, nullptr);
+    CheckPrefillBits("Router 288 logits, FP32 bits", ref, got);
+  }
+  for (int n : {32, 64}) {
+    DevBuf<float> ref(T * (n + 256)), got(T * (n + 256));
+    hipLaunchKernelGGL(Glm5NextKdaFgaBProjWmmaF16Kernel, dim3(T / 32), dim3(256), 0, nullptr,
+                       w.ptr, w.ptr + n * H, w.ptr + (n + 128) * H, x.ptr, T, H, n, 128, 128,
+                       ref.ptr, ref.ptr + T * n, ref.ptr + T * (n + 128));
+    LaunchTripleFull(x.ptr, w.ptr, w.ptr + n * H, w.ptr + (n + 128) * H, T, n,
+                     got.ptr, got.ptr + T * n, got.ptr + T * (n + 128), nullptr);
+    CheckPrefillBits(n == 32 ? "DSA projection bits" : "KDA projection bits", ref, got);
+  }
+}
+
 void TestMhcParity(std::mt19937& rng) {
   const int T = 3;
   const int m = 4;
@@ -2852,6 +2909,16 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     const int* d_ec = d_tcnts.ptr + 6 + kMoeMaxExperts;
     hipLaunchKernelGGL(Glm5NextMoeGroupedInKernel, dim3(H_m / 128, (tk_4k + 7) / 8), dim3(256), 0, nullptr,
                        d_x.ptr, d_exps.ptr, d_tok_row.ptr, d_exp_row.ptr, d_es, d_ec, tk_4k, H_m, d_xh_g.ptr, d_xh_u.ptr);
+    {
+      DevBuf<__half> stripe(T_4k * H_m), gate(tk_4k * H_m), up(tk_4k * H_m);
+      hipLaunchKernelGGL(Glm5NextMoeStageInputKernel, dim3(H_m / 128, (T_4k + 7) / 8), dim3(256), 0, nullptr,
+                         d_x.ptr, stripe.ptr, T_4k, H_m);
+      hipLaunchKernelGGL(Glm5NextMoeGroupedTileInKernel, dim3((tk_4k + 7) / 8, H_m / 128), dim3(256), 0, nullptr,
+                         stripe.ptr, d_exps.ptr, d_tok_row.ptr, d_exp_row.ptr, d_es, d_ec, tk_4k, H_m,
+                         gate.ptr, up.ptr, T_4k);
+      CheckPrefillBits("MoE stripe gate", d_xh_g, gate);
+      CheckPrefillBits("MoE stripe up", d_xh_u, up);
+    }
     const int max_m = Glm5NextMoeTileBounds(E_m, tk_4k).all;
     hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W64Kernel, dim3(max_m * (I_m / 128)), dim3(128), 0, nullptr,
                        d_exps.ptr, d_tasks.ptr, d_tcnts.ptr, d_xh_g.ptr, d_pg_h.ptr, H_m, I_m, 0);
@@ -2932,12 +2999,34 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     // Reference: PrefillK6Out128W4Kernel (no HalfGemmOut copy).
     hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3((M_s * (I_s / 128) + 7) / 8), dim3(256), 0, nullptr,
                        d_x32.ptr, d_suh.ptr, d_xhp.ptr, M_s, I_s);
+    {
+      DevBuf<__half> got(M_s * I_s);
+      hipLaunchKernelGGL(Glm5NextFloatPackKernel, dim3(I_s / 128, (M_s + 7) / 8), dim3(256), 0, nullptr,
+                         d_x32.ptr, d_suh.ptr, got.ptr, M_s, I_s);
+      CheckPrefillBits("Packed FP32 input transpose", d_xhp, got);
+    }
     hipLaunchKernelGGL(Glm5NextExl3PrefillK6Out128W4Kernel<false>, dim3((M_s + 127) / 128, O_s / 128), dim3(128), 0, nullptr,
                        d_tiles.ptr, d_xhp.ptr, d_svh.ptr, nullptr, d_y_ref.ptr, I_s, O_s, O_s, M_s);
     // 2-strip MALL HalfGemmOutKernel<1> (FP32 out), Glm5NextHalfGemmOutF16Kernel (FP16 out), and FP16 in.
     LaunchGlm5NextLinearEx(lin, d_x32.ptr, M_s, O_s, d_y_strip32.ptr, sc, nullptr, false, false, false);
     LaunchGlm5NextLinearEx(lin, d_x32.ptr, M_s, O_s, d_y_strip16.ptr, sc, nullptr, false, false, true);
     LaunchGlm5NextLinearEx(lin, d_x16.ptr, M_s, O_s, d_y_f16in.ptr, sc, nullptr, false, true, false);
+    // A one-row tail must rebase the gate with the same offset as the input.
+    constexpr int n = 513;
+    DevBuf<__half> g16(h_x16), gated(n * I_s);
+    DevBuf<float> norm(RandVec(rng, I_s, 0.7f, 1.3f)), a(n * O_s), b(n * O_s);
+    for (int cap : {513, 512}) {
+      auto scratch = sc;
+      scratch.exl3_r = cap;
+      scratch.xh_packed_elems = size_t(cap) * I_s;
+      const Glm5NextGatePack gate{g16.ptr, cap == n ? norm.ptr : nullptr, 1e-5f, false};
+      hipLaunchKernelGGL(Glm5NextKdaGateNormF16Kernel<true>, dim3(I_s/128, (n+3)/4), dim3(128), 0, nullptr,
+                         d_x16.ptr, gate.gate, gate.norm, n, I_s/128, 0, gate.eps, gated.ptr);
+      HIP_CHECK(hipGetLastError());
+      LaunchGlm5NextLinearEx(lin, gated.ptr, n, O_s, a.ptr, scratch, nullptr, false, true, false);
+      LaunchGlm5NextLinearEx(lin, d_x16.ptr, n, O_s, b.ptr, scratch, nullptr, false, true, false, gate);
+      CheckPrefillBits("KDA gate pack through K=6", a, b);
+    }
     // Small FP16 tail (M=5 < 16) must execute cleanly on K6OutKernel<true> without falling through to FP32.
     DevBuf<__half> d_y_tail16(size_t(5 * O_s));
     LaunchGlm5NextLinearEx(lin, d_x32.ptr, 5, O_s, d_y_tail16.ptr, sc, nullptr, false, false, true);
@@ -2980,7 +3069,12 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     const auto hcw = RandVec(rng, size_t(ch * 4), -0.4f, 0.4f);
     const auto hcs = RandVec(rng, size_t(3 * ch), -0.3f, 0.3f);
     const auto hbr = RandVec(rng, size_t(Tk * nhk), -1.0f, 1.0f);
-    const auto hld = RandVec(rng, size_t(Tk * kwk), -2.0f, -0.05f);
+    auto hld = RandVec(rng, size_t(Tk * kwk), -2.0f, -0.05f);
+    // Separate multiply and add would round this pair to a different Q9.7 decay.
+    if (Tk == 70) {
+      hld[0] = -0.003f;
+      hld[kwk] = -0.14050312340259552f;
+    }
     const auto hg_f = RandVec(rng, size_t(Tk * kwk), -3.0f, 3.0f);
     const auto hon = RandVec(rng, size_t(hdk), 0.7f, 1.3f);
     std::vector<__half> hg_h(hg_f.size());
@@ -3018,6 +3112,38 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
                        dy_f16.ptr, dg_h.ptr, don.ptr, Tk, nhk, 1, 1e-5f, dout_f16.ptr);
     HIP_CHECK(hipDeviceSynchronize());
 
+    // Compare every tail length with the original low-precision recurrence and a nonzero BF16 state.
+    if (Tk == 70) {
+      auto seed = hs0;
+      for (size_t i = 0; i < seed.size(); ++i) seed[i] = uint16_t(0x3c00u + (i % 255) + ((i & 1) << 15));
+      for (int rows = 1; rows <= Tk; ++rows) {
+        DevBuf<uint16_t> old_state(seed), new_state(seed);
+        DevBuf<__half> old_y(rows * kwk), new_y(rows * kwk);
+        hipLaunchKernelGGL(Glm5NextKdaPrefillWyWmmaBf16LowPKernel, dim3(2 * nhk), dim3(128), 0, nullptr,
+                           dq16.ptr, dk16.ptr, dv16.ptr, dld.ptr, db16.ptr, rows, nhk, sc_kda, old_state.ptr, old_y.ptr);
+        HIP_CHECK(hipGetLastError());
+        LaunchKdaWyTiles<256, true>(dq16.ptr, dk16.ptr, dv16.ptr, dld.ptr, db16.ptr, rows, nhk, sc_kda,
+                                    new_state.ptr, new_y.ptr, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        const auto a = old_y.ToHost(), b = new_y.ToHost();
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(__half)) || old_state.ToHost() != new_state.ToHost()) {
+          std::fprintf(stderr, "FAIL: KDA WY output or state bits at T=%d\n", rows);
+          std::exit(1);
+        }
+      }
+      std::printf("  KDA WY output and state bits, T=1..70 [PASS]\n");
+    }
+    {
+      std::vector<__half> scales(kwk);
+      for (int j = 0; j < kwk; ++j) scales[j] = __float2half(0.75f + 0.02f * float(j % 19));
+      DevBuf<__half> suh(scales), ref(Tk * kwk), got(Tk * kwk);
+      hipLaunchKernelGGL(Glm5NextExl3InPackedF16Kernel, dim3((Tk * nhk + 7) / 8), dim3(256), 0, nullptr,
+                         dout_f16.ptr, suh.ptr, ref.ptr, Tk, kwk);
+      const Glm5NextGatePack gate{dg_h.ptr, don.ptr, 1e-5f, true};
+      hipLaunchKernelGGL(Glm5NextGatePackKernel, dim3(nhk, (Tk + 3) / 4), dim3(128), 0, nullptr,
+                         dy_f16.ptr, suh.ptr, got.ptr, Tk, kwk, gate);
+      CheckPrefillBits("KDA GateNorm and WHT pack", ref, got);
+    }
     const auto ho32 = dout32.ToHost();
     const auto ho16_f32 = dout16_f32.ToHost();
     const auto ho16_h = dout_f16.ToHost();
@@ -3127,6 +3253,20 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     CheckParity("Sparse MLA expanded KV bits", std::memcmp(from_expanded.data(), from_fp8.data(),
                 from_fp8.size() * sizeof(__half)) == 0 ? 0.0f : 1.0f, 0.0f);
 
+    // A selection batch can cross the causal cutoff. Its leading queries keep all their keys.
+    std::vector<int> all_ids(nq * total_kv), lengths(nq);
+    for (int q = 0; q < nq; ++q) {
+      lengths[q] = pos0 + q + 1;
+      std::iota(all_ids.begin() + q * total_kv, all_ids.begin() + q * total_kv + lengths[q], 0);
+    }
+    DevBuf<int> causal_ids(all_ids), causal_lengths(lengths);
+    DevBuf<__half> do_fast_causal(size_t(nq * nh * R));
+    hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastKernel, dim3(nq), dim3(512), 0, nullptr,
+                       dqabs32.ptr, dkv.ptr, dksc.ptr, nullptr, nullptr, pos0, nq, 0, Dq, do_fast_causal.ptr);
+    hipLaunchKernelGGL(Glm5NextMlaFlashExpandedKernel, dim3(nq), dim3(512), 0, nullptr,
+                       dqabs32.ptr, expanded.ptr, causal_ids.ptr, causal_lengths.ptr, nq, total_kv, Dq, from_bf16.ptr);
+    CheckPrefillBits("MLA causal prefix in sparse batch", do_fast_causal, from_bf16);
+
     const auto hqa32 = dqabs32.ToHost();
     const auto hqa16 = dqabs16.ToHost();
     float max_qa = 0.0f;
@@ -3208,6 +3348,7 @@ int main() {
   TestV0447PrefillTurboParity(rng);
   TestDedupK25(rng);
   TestGroupedMoePipeline(rng);
+  TestPrefillProjections(rng);
 
   std::printf("test_glm5next_gpu_parity: ALL PASS\n");
   return 0;

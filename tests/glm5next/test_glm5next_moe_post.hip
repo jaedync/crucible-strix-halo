@@ -89,6 +89,7 @@ int main() {
   Check(16, 128, 1, 16, false, rng);
   Check(33, 1152, 3, 16, true, rng);
   Check(65, 4096, 8, 32, false, rng);
+  Check(1031, 2176, 8, 512, false, rng);
   Check(2048, 4096, 8, 2048, true, rng);
   Check(4097, 4096, 8, 4096, true, rng);
 }

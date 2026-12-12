@@ -11,6 +11,7 @@
 #include "../../layers/numerics.h"
 #include "arena_plan.h"
 #include "gpu_moe_kernels.h"
+#include "gpu_prefill_pack.h"
 #include "gpu_state.h"
 
 #include <hip/hip_fp16.h>
@@ -1003,7 +1004,7 @@ __device__ __forceinline__ void Glm5NextPrefillWideBody(
 
 // Shared fused Wht128 + svh + optional bias store from 128-col WMMA accumulators through 8.4 KiB LDS stage.
 // Supports 4-wave NB=2 (WAVES=4) and 8-wave NB=1 (WAVES=8) without duplicating EXL3 transform sites!
-template <int RM, bool HALF_OUT = false, int WAVES = 4>
+template <int RM, bool HALF_OUT = false, int WAVES = 4, bool PIPELINED = false>
 __device__ __forceinline__ void Glm5NextStoreFused128(
     const crucible::GemmF8* acc, const __half* svh_ptr, const float* bias_ptr, void* dst_base_v,
     int out_stride, int M, int m0, int b0, float* stage) {
@@ -1011,8 +1012,11 @@ __device__ __forceinline__ void Glm5NextStoreFused128(
   constexpr int kNb = (WAVES == 4) ? 2 : 1;
   constexpr int kRowsPerWave = 16 / WAVES;
   constexpr int kPad = 132;  // 128 + 4 bank-conflict-free stride
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int wave = static_cast<int>(threadIdx.x) >> 5;
+  int tid = threadIdx.x;
+  // Compute lane addresses after the long K loop, not across it.
+  if constexpr (PIPELINED) asm volatile("" : "+v"(tid));
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
   const int c = b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll
@@ -1020,8 +1024,11 @@ __device__ __forceinline__ void Glm5NextStoreFused128(
 #pragma unroll
   for (int r = 0; r < RM; ++r) {
     const int row0 = m0 + r * 16;
-    if (row0 >= M) break;
-    __syncthreads();
+    if constexpr (!PIPELINED) {
+      if (row0 >= M) break;
+    }
+    if constexpr (PIPELINED) crucible::GemmGroupSync();
+    else __syncthreads();
 #pragma unroll
     for (int nb = 0; nb < kNb; ++nb) {
 #pragma unroll
@@ -1029,7 +1036,8 @@ __device__ __forceinline__ void Glm5NextStoreFused128(
         stage[(2 * z + (lane >> 4)) * kPad + (wave * kNb + nb) * 16 + (lane & 15)] = acc[nb * RM + r][z];
       }
     }
-    __syncthreads();
+    if constexpr (PIPELINED) crucible::GemmGroupSync();
+    else __syncthreads();
 #pragma unroll
     for (int h = 0; h < kRowsPerWave; ++h) {
       const int lr = wave * kRowsPerWave + h;
@@ -1038,7 +1046,8 @@ __device__ __forceinline__ void Glm5NextStoreFused128(
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = stage[lr * kPad + lane * 4 + i];
-      crucible::Wht128(v);
+      if constexpr (PIPELINED) crucible::Wht128Lane(v, lane);
+      else crucible::Wht128(v);
       if constexpr (HALF_OUT) {
         float out4[4];
 #pragma unroll
@@ -2467,7 +2476,11 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedCombineKernel(
 // Extended zero-sync EXL3 / dense launcher with optional FP16 activation IO for K=6 prefill (gated off under CRUCIBLE_EXACT=1!).
 inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_src_v, int n_tokens, int out_stride,
                                    void* d_dst_v, Glm5NextExl3Scratch& sc, hipStream_t stream = nullptr,
-                                   bool exact_decode = false, bool src_is_f16 = false, bool dst_is_f16 = false) {
+                                   bool exact_decode = false, bool src_is_f16 = false, bool dst_is_f16 = false,
+                                   Glm5NextGatePack gate_pack = {}) {
+  if (gate_pack.gate && (!src_is_f16 || !lin.suh)) {
+    throw std::invalid_argument("glm5_next: KDA gate packing requires FP16 input and EXL3 scales");
+  }
   if (!lin.IsValid() || !d_src_v || !d_dst_v || n_tokens <= 0 || out_stride < lin.out_dim) {
     throw std::invalid_argument("glm5_next: invalid LaunchGlm5NextLinear arguments");
   }
@@ -2550,11 +2563,20 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
       const int k6_cap = std::max(sc.exl3_r, static_cast<int>(xhp_elems / static_cast<size_t>(lin.in_dim)));
       const int chunk = std::min(rem, k6_cap);
       const int in_waves = chunk * n_in_blocks;
-      if (src_is_f16) {
+      if (gate_pack.gate) {
+        const size_t start = static_cast<size_t>(r0) * lin.in_dim;
+        Glm5NextGatePack part = gate_pack;
+        part.gate += start;
+        hipLaunchKernelGGL(Glm5NextGatePackKernel, dim3(n_in_blocks, (chunk + 3) / 4), dim3(128), 0, stream,
+                           static_cast<const __half*>(d_src_v) + start, lin.suh, sc.xh_packed, chunk, lin.in_dim, part);
+      } else if (src_is_f16) {
         const __half* src_h =
             reinterpret_cast<const __half*>(d_src_v) + static_cast<size_t>(r0) * static_cast<size_t>(lin.in_dim);
         hipLaunchKernelGGL(Glm5NextExl3InPackedF16Kernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
                            stream, src_h, lin.suh, sc.xh_packed, chunk, lin.in_dim);
+      } else if (chunk >= 512 && lin.in_dim == 16384) {
+        hipLaunchKernelGGL(Glm5NextFloatPackKernel, dim3(n_in_blocks, (chunk + 7) / 8), dim3(256), 0, stream,
+                           src_r, lin.suh, sc.xh_packed, chunk, lin.in_dim);
       } else {
         hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
                            stream, src_r, lin.suh, sc.xh_packed, chunk, lin.in_dim);
