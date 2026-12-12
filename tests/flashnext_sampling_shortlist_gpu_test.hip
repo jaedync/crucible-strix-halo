@@ -20,7 +20,9 @@ static void Check(float* device, Shortlist* out, int rows, int vocab, double p, 
     auto row = std::span(logits).subspan(size_t(r) * vocab, vocab);
     for (float& v : row) v = overflow ? 1.f : gen() % 13 == 0 ? -INFINITY : -6.f - float(gen() % 1000) * .05f;
     if (overflow) continue;
-    peaks[r] = (vocab - 1 - r * 37) % vocab;
+    // The last four rows wrap at V=1025. C++ gives a negative remainder for a negative dividend.
+    peaks[r] = vocab - 1 - (r * 37) % vocab;
+    assert(peaks[r] >= 0 && peaks[r] < vocab);
     row[peaks[r]] = 4.f;
     row[(peaks[r] + 1) % vocab] = 3.9f;
     // Probe the quantized mass bounds and the transition to the omitted tail.
@@ -33,9 +35,9 @@ static void Check(float* device, Shortlist* out, int rows, int vocab, double p, 
     auto row = std::span(logits).subspan(size_t(r) * vocab, vocab);
     auto token = ShortlistDraw(shortlists[r], o, pos + r);
     if (overflow) assert(!token);
-    if (!token) continue;
-    assert(*token == FromLogits(row, o).KeyedSample(o.seed, pos + r));
-    ++hits;
+    const int actual = token ? *token : KeyedDraw(row, o, pos + r, {});
+    assert(actual == FromLogits(row, o).KeyedSample(o.seed, pos + r));
+    hits += token.has_value();
   }
   if (!overflow && p != .95) assert(hits == rows);
   if (!overflow && p == .95 && vocab != kVocab) assert(hits > 0);
