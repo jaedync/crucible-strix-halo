@@ -781,6 +781,16 @@ PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, con
 
 // ---- gate/up with the mid step (the M1 epilogue arithmetic) ----
 
+// threadIdx.x through an empty volatile asm. The queue loop's lane values (X claims, epilogue) then depend on a value
+// that LICM cannot hoist out of the loop, so none of them stays live through the k loop next to the 96 accumulators.
+// With plain threadIdx.x the compiler hoisted them to the kernel entry, and the consumer k loop spilled every
+// accumulator to scratch (492 bytes per lane at the 144-VGPR budget; the k loop alone needs 140).
+__device__ __forceinline__ int PcTid() {
+  int t = threadIdx.x;
+  asm volatile("" : "+v"(t));
+  return t;
+}
+
 // After the k loop: per round q, row tiles 2q and 2q + 1 (row groups 2 (q & 1) and 2 (q & 1) + 1, slot q / 2)
 // go to the stage (gate 128 | up 128 | pad per row), then each of the 16 waves runs the mid step on 2 of the
 // 32 rows, with PrefillMoePairEpilogue's operations in its order. MUT 1 skips the down suh product, MUT 2 swaps
@@ -788,7 +798,7 @@ PrefillMoeTileDownKernel(const Exl3GemmJob* jobs, const Exl3GemmItem* items, con
 template <int N, int MUT>
 __device__ __forceinline__ void TilePairEpilogue(const PrefillMoe& a, int e, int M, int m0, int b0,
                                                  const GemmF8 (&acc)[kTileSlots][kTileCols], float* stage) {
-  const int lane = threadIdx.x & 31, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int t = PcTid(), lane = t & 31, w = __builtin_amdgcn_readfirstlane(t >> 5);
   const int side = w >> 3, cg = (w >> 2) & 1, g = TileGroup(w), c = b0 * 16 + lane * 4;
   __half gs[4], us[4], ds[4];
   LinScaleLane(PrefillUniform(a.gu[e * 2].svh), c, gs);
@@ -821,13 +831,13 @@ __device__ __forceinline__ void TilePairEpilogue(const PrefillMoe& a, int e, int
       const float* up = stage + lr * kPairPad + (MUT == 2 ? 0 : 128) + lane * 4;
       float gv[4], uv[4];
       // Wht128, not the DPP form: on ROCm 10.1 the DPP form raises the scratch of this kernel (KMAX 5: 68 -> 228 B).
-      LinOutLane(gp, gs, gv);
-      LinOutLane(up, us, uv);
+      LinOutLaneAt(gp, gs, gv, lane);
+      LinOutLaneAt(up, us, uv, lane);
       // PrefillMoeMidKernel's expression: RoundH(RoundH(Silu(g) * u) * suh).
       float s[4], v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) s[i] = Silu(gv[i]) * uv[i];
-      LinInLane<MUT == 1>(s, ds, v);
+      LinInLaneAt<MUT == 1>(s, ds, v, lane);
       __half* dst = xd + PackedIndex(row, c, M);
 #pragma unroll
       for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
@@ -981,15 +991,6 @@ constexpr int kPcDepth = 2, kPcPrio = 1, kPcXDist = 10;
 struct PcNoXProd {
   template <int Q> __device__ __forceinline__ void Step(int) {}
 };
-// threadIdx.x through an empty volatile asm. The queue loop's lane values (X claims, epilogue) then depend on a value
-// that LICM cannot hoist out of the loop, so none of them stays live through the k loop next to the 96 accumulators.
-// With plain threadIdx.x the compiler hoisted them to the kernel entry, and the consumer k loop spilled every
-// accumulator to scratch (492 bytes per lane at the 144-VGPR budget; the k loop alone needs 140).
-__device__ __forceinline__ int PcTid() {
-  int t = threadIdx.x;
-  asm volatile("" : "+v"(t));
-  return t;
-}
 // The X items x (gate, which 0) and x + 1 (up, which 1) of one 16-row group in one pass (PrefillFxUnits writes the
 // two sides of a group next to each other). Each x value is loaded once and goes through LinInHalfLane for both
 // sides (PrefillFxTransform's arithmetic, Wht128Lane for Wht128Dpp), and each lane stores its 4 values of a row

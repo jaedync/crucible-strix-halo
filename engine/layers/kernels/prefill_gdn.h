@@ -451,9 +451,12 @@ __global__ void __launch_bounds__(128) GdnPersistentColumnKernel(GdnPrefill a) {
     keys[slot][j]=a.k[b*128+j];queries[slot][j]=a.q[b*128+j];
     __syncthreads();
     const float decay=expf(a.g[b]);
+    // The 128 state values stay live for the whole scan. Bound the number of outstanding
+    // LDS reads and reload keys for the update instead of retaining another 128 values.
     float m0=0,m1=0;
 #pragma unroll
     for (int i=0;i<64;++i) {
+      if (i % 8 == 0) asm volatile("" ::: "memory");
       lo[i]*=decay;hi[i]*=decay;
       m0+=lo[i]*keys[slot][i];m1+=hi[i]*keys[slot][64+i];
     }
@@ -461,6 +464,7 @@ __global__ void __launch_bounds__(128) GdnPersistentColumnKernel(GdnPrefill a) {
     float y0=0,y1=0;
 #pragma unroll
     for (int i=0;i<64;++i) {
+      if (i % 8 == 0) asm volatile("" ::: "memory");
       lo[i]+=keys[slot][i]*delta;hi[i]+=keys[slot][64+i]*delta;
       y0+=lo[i]*queries[slot][i];y1+=hi[i]*queries[slot][64+i];
     }
@@ -1164,15 +1168,24 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
     vx[slot][sub][lane]=Silu(x);
   };
   auto kl=[&](float (&kd)[32],int r) {
-#if GDN_SCAN_GATE_CLANG24_RETUNE
-    // Constant address space so clang 24 keeps k in SMEM (s_load_b512 -> SGPRs) instead of vector loads.
-    using Cf = const __attribute__((address_space(4))) float;
-    const Cf* kp=(const Cf*)(uintptr_t)(kv+(kbase+r)*128+sub*32);
-#else
     const float* kp=kv+(kbase+r)*128+sub*32;
-#endif
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+    // A full scalar key spills gate addresses. Keep one 64-byte scalar load and use four
+    // vector loads for the other half. The 144 VGPR ceiling keeps all 192 scan blocks resident.
+    using Cf = const __attribute__((address_space(4))) float;
+    const Cf* ks=reinterpret_cast<const Cf*>(reinterpret_cast<uintptr_t>(kp));
+#pragma unroll
+    for (int i=0;i<16;++i) kd[i]=ks[i];
+    const float4* vec=reinterpret_cast<const float4*>(kp);
+#pragma unroll
+    for (int i=4;i<8;++i) {
+      const float4 v=vec[i];
+      kd[4*i]=v.x; kd[4*i+1]=v.y; kd[4*i+2]=v.z; kd[4*i+3]=v.w;
+    }
+#else
 #pragma unroll
     for (int i=0;i<32;++i) kd[i]=kp[i];
+#endif
   };
   auto ql=[&](float (&qd)[32],int r) {
     const float4* qp=reinterpret_cast<const float4*>(a.q+(kbase+r)*128+sub*32);
@@ -1219,10 +1232,14 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
     const float4 m4=memx[r&1][lane];
     const float mem=(m4.x+m4.y)+(m4.z+m4.w), v=vx[slot][u][lane];
     const float delta=beta*(v-mem*scale), d=delta/scale;
+#if GDN_SCAN_GATE_CLANG24_RETUNE
+    if constexpr (u<3 && QDB) ql(qb[P^1],min(r+1,R-1)+oz());
+#else
     int z;
     asm volatile("s_mov_b32 %0, 0" : "=s"(z) : "v"(d));
     kl(kb[P^1],min(r+1,R-1)+z);
     if constexpr (u<3 && QDB) ql(qb[P^1],min(r+1,R-1)+z);
+#endif
     float y0=0,y1=0;
 #pragma unroll
     for (int i=0;i<32;i+=2) {
@@ -1231,6 +1248,13 @@ __global__ void __launch_bounds__(128, 10) GdnScanGateKernel(GdnPrefill a, const
 #if GDN_SCAN_GATE_CLANG24_RETUNE
       // Keep y0 and y1 interleaved so clang 24 pairs them into v_dual_fmac_f32 instead of serializing each chain.
       asm volatile("" : "+v"(y0), "+v"(y1));
+      // After eight pairs the scalar half of k is dead. Fetch the next key now so its
+      // latency overlaps the remaining updates without two live scalar halves.
+      if (i+2==16) {
+        int z;
+        asm volatile("s_mov_b32 %0, 0" : "=s"(z) : "v"(y0), "v"(y1));
+        kl(kb[P^1],min(r+1,R-1)+z);
+      }
 #endif
     }
     reinterpret_cast<float*>(&yx[r&1][lane])[sub]=y0+y1;
@@ -1531,6 +1555,9 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
 
   float* state_h = a.input.state + (size_t)h * 128 * 128;
   const float init_scale = GdnLoadScale(a, h);
+  // WY stores materialized state. Only the subsequent history kernel reads carry, so finish
+  // its constant store here instead of keeping a 64-bit pointer live across every chunk.
+  if (a.anchor && vh == 0 && tid == 0) a.carry[h] = 1.f;
   uint32_t S_h2[8][4];
   const int v_col = v_blk + w * 16 + col;
 #pragma unroll 1
@@ -1882,7 +1909,6 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
       state_h[(kt * 16 + half_w + 4 * i + 2) * 128 + v_col] = v.y;
     }
   }
-  if (a.anchor && vh == 0 && tid == 0) a.carry[h] = 1.f;
 #endif
 }
 

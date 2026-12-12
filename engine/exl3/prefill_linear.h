@@ -343,16 +343,11 @@ constexpr int kFusedWaves = 8, kFusedPad = 16 * kFusedWaves + 4;
 // projection, an earlier change). It runs after the block has stored its rows, with
 // Run(dst, ldd, first row, end row, first column). With no EPI the kernel is
 // the shared dense kernel.
-template <int RM, int NB, bool EARLY, bool K6 = false, bool FRONT = false, class... EPI>
-__global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(const LinJob* __restrict__ lin,
-    const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
-  static_assert(sizeof...(EPI) <= 1);
+template <int Rows, int NB, bool EARLY, bool K6, bool FRONT, class... EPI>
+__device__ __forceinline__ void PrefillGemmOutRows(const LinJob* __restrict__ lin, const Exl3GemmJob& j,
+                                                   const Exl3GemmItem& it, float* stage) {
+  constexpr int RM = Rows == 16 ? 8 : Rows;
   constexpr int kWaves = kFusedWaves / NB;
-  static_assert(kWaves * kGemmWaveWords <= 16 * kFusedPad);
-  __shared__ float stage[16 * kFusedPad];
-  if ((int)blockIdx.x >= n) return;
-  const Exl3GemmItem it = items[blockIdx.x];
-  const Exl3GemmJob j = jobs[it.job];
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
   if constexpr (K6) PrefillWideBody<6,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
@@ -362,7 +357,7 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
   // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
   const LinJob L = lin[it.job];
 #ifdef QWEN4_MODEL_TARGET
-  if constexpr (sizeof...(EPI) > 0 || RM > 8) {
+  if constexpr (sizeof...(EPI) > 0 || Rows > 8) {
     if (L.epi == kEpiResidualFp16) __builtin_trap();
   }
 #endif
@@ -401,7 +396,7 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
         for (int i = 0; i < 4; ++i) d[i] = v[i];
       }
 #ifdef QWEN4_MODEL_TARGET
-      else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
+      else if (sizeof...(EPI) == 0 && Rows <= 8 && L.epi == kEpiResidualFp16) {
         uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -421,9 +416,37 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
       }
     }
   }
+}
+
+template <int RM, int NB, bool EARLY, bool K6 = false, bool FRONT = false, class... EPI>
+__global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(const LinJob* __restrict__ lin,
+    const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
+  static_assert(sizeof...(EPI) <= 1);
+  constexpr int kWaves = kFusedWaves / NB;
+  static_assert(kWaves * kGemmWaveWords <= 16 * kFusedPad);
+  __shared__ float stage[16 * kFusedPad];
+  if ((int)blockIdx.x >= n) return;
+  const Exl3GemmItem it = items[blockIdx.x];
+  const Exl3GemmJob j = jobs[it.job];
+  // RM16 needs 256 accumulators per lane before any operands. Reuse the same LDS and registers
+  // for two RM8 strips, but keep one epilogue so the convolution history crosses the strip boundary.
+  if constexpr (RM == 16) {
+    constexpr int strip_rows = 8 * 16;
+#pragma unroll 1
+    for (int r = 0; r < RM * 16; r += strip_rows) {
+      Exl3GemmItem part = it;
+      part.m0 += r;
+      if (part.m0 >= j.M) break;
+      if (r) __syncthreads();  // finish the previous strip's LDS reads before the next weight exchange
+      PrefillGemmOutRows<RM, NB, EARLY, K6, FRONT, EPI...>(lin, j, part, stage);
+    }
+  } else {
+    PrefillGemmOutRows<RM, NB, EARLY, K6, FRONT, EPI...>(lin, j, it, stage);
+  }
   if constexpr (sizeof...(EPI) == 1) {
     static_assert(NB == 2, "GdnPrepEpi is built and tested with NB 2 only");
     __syncthreads();  // the block's stores are visible to the whole block
+    const LinJob L = lin[it.job];
     (epi.Run(L.dst, L.ldd, it.m0, min(it.m0 + RM * 16, j.M), it.b0 * 16), ...);
   }
 }

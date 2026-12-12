@@ -103,7 +103,14 @@ constexpr int kHalfMinRows = kPrefillHalfMinRows;
 // 1% faster than 0).
 // Slower, not kept: a third LDS stage (15 to 20%: fewer blocks fit on a WGP) and 256-row blocks of 8
 // waves (2 to 4%).
-constexpr int kHalfDepth = 2, kHalfEpi = 1, kHalfPut = 1;
+// Clang 24 drains both global prefetch sets at the loop edge. One set and a split B
+// fetch leave room for another wave without changing the order of any WMMA chain.
+#if defined(__clang_major__) && __clang_major__ >= 24
+constexpr int kHalfDepth = 1;
+#else
+constexpr int kHalfDepth = 2;
+#endif
+constexpr int kHalfEpi = 1, kHalfPut = 1;
 
 // 128 rows x 128 columns per block, 4 waves in a 2 x 2 grid; wave (wr, wc) owns rows m0 + 64 wr
 // (4 row tiles) and columns b0 * 16 + 64 wc (4 column tiles). One k block (16 k values) per LDS
@@ -167,7 +174,9 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
     for (int r = 0; r < 4; ++r) acc[n4][r] = GemmF8{};
   const int ar = wr * 64 + (lane & 15), bc = wc * 64 + (lane & 15);
   // Prologue: stage 0 in LDS, stage 1 in flight with DG 2.
+  constexpr bool split_b = DG == 1 && kHalfDepth == 1;
   fetch(0, S0{});
+  if constexpr (split_b) __builtin_amdgcn_sched_barrier(0);
   put(0, S0{});
   if constexpr (DG == 2) fetch(1, S1{});
   GemmGroupSync();
@@ -175,6 +184,7 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
   auto step = [&](int c, auto S) {
     constexpr int o = DG == 2 ? 1 - decltype(S)::value : 0;
     fetch(c + DG, S);  // set (c + DG) % DG = S
+    if constexpr (split_b) __builtin_amdgcn_sched_barrier(0);
     const char* base = lds + (c & 1) * kStage;
     GemmH16 af[4], bf[4];
 #pragma unroll
@@ -183,17 +193,24 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       p[0] = *reinterpret_cast<const U4*>(base + (ar + r * 16) * 16);
       p[1] = *reinterpret_cast<const U4*>(base + kHalfPlane + (ar + r * 16) * 16);
     }
-#pragma unroll
-    for (int n4 = 0; n4 < 4; ++n4) {
+    auto load_b = [&](int n4) {
       auto* p = reinterpret_cast<U4*>(&bf[n4]);
       p[0] = *reinterpret_cast<const U4*>(base + 2 * kHalfPlane + (bc + n4 * 16) * 16);
       p[1] = *reinterpret_cast<const U4*>(base + 3 * kHalfPlane + (bc + n4 * 16) * 16);
-    }
+    };
+#pragma unroll
+    for (int n4 = 0; n4 < (split_b ? 2 : 4); ++n4) load_b(n4);
     // PP 0: the stores of stage c + 1 go after every WMMA of stage c (they wait for the prefetch,
     // vmcnt). PP 1: they go after the first 8 WMMAs, so they finish before the barrier. Stage c + 1's
     // LDS stage is the stage of c - 1, which every wave left before the last barrier.
 #pragma unroll
     for (int n4 = 0; n4 < 4; ++n4) {
+      if (split_b && n4 == 1) {
+        // Reuse the first fragment's registers while the second fragment feeds the next four WMMAs.
+        __builtin_amdgcn_sched_barrier(0);
+        load_b(2);
+        load_b(3);
+      }
       if (PP == 1 && n4 == 2) {
         __builtin_amdgcn_sched_barrier(0);
         put(c + 1, std::integral_constant<int, o>{});  // set (c + 1) % DG
@@ -327,7 +344,12 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       for (int z = 0; z < 8; ++z)
         stage[(wr * 16 + 2 * z + (lane >> 4)) * kHalfStagePad + wc * 64 + n4 * 16 + (lane & 15)] = acc[n4][rt][z];
     __syncthreads();
+#if defined(__clang_major__) && __clang_major__ >= 24
+    // Keep one copy of the output transform per row tile instead of eight.
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int h = 0; h < 8; ++h) {
       const int lr = wave * 8 + h, row = it.m0 + (lr >> 4) * 64 + rt * 16 + (lr & 15);
       if (row >= j.M) continue;  // wave-uniform: Wht128Dpp needs full waves
