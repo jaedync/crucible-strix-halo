@@ -765,20 +765,20 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         Some(Value::Str(s)) if ["auto", "bypass", "refresh"].contains(&s.as_str()) => s.clone(),
         Some(_) => return Err(ApiError::param("cache_control must be auto, bypass, or refresh.", "cache_control")),
     };
-    integer(Some(get_or(body, "n", &Value::Int(1))), "n", 1, 1)?;
-    if body.contains_key("max_tokens") && body.contains_key("max_completion_tokens") {
-        return Err(ApiError::param("Use max_tokens or max_completion_tokens, not both.", "max_tokens"));
+    let optional = |key: &str| body.get(key).filter(|v| !v.is_null());
+    if let Some(n) = optional("n") {
+        integer(Some(n), "n", 1, 1)?;
     }
-    let count_field = if body.contains_key("max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" };
-    let fill = !body.contains_key(count_field) && defaults.max_tokens == MaxDefault::All;
-    let count_default = match defaults.max_tokens {
-        MaxDefault::Count(c) => Value::Int(c),
-        MaxDefault::All => Value::str("max"),
-    };
-    let count = if fill {
-        MAX_COUNT
-    } else {
-        integer(Some(get_or(body, count_field, &count_default)), count_field, 1, MAX_COUNT)?
+    let (count, fill) = match (optional("max_tokens"), optional("max_completion_tokens")) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::param("Use max_tokens or max_completion_tokens, not both.", "max_tokens"));
+        }
+        (Some(v), None) => (integer(Some(v), "max_tokens", 1, MAX_COUNT)?, false),
+        (None, Some(v)) => (integer(Some(v), "max_completion_tokens", 1, MAX_COUNT)?, false),
+        (None, None) => match defaults.max_tokens {
+            MaxDefault::Count(c) => (integer(Some(&Value::Int(c)), "max_tokens", 1, MAX_COUNT)?, false),
+            MaxDefault::All => (MAX_COUNT, true),
+        },
     };
     let spec_default = Value::Int(defaults.spec);
     let spec_value = get_or(body, "spec", &spec_default);
@@ -802,7 +802,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
     if draft_adapt == Some(1) && draft_head != "64k" {
         return Err(ApiError::param("draft_adapt 1 requires the 64k head.", "draft_adapt"));
     }
-    let stream = boolean(Some(get_or(body, "stream", &Value::Bool(false))), "stream")?;
+    let stream = boolean(optional("stream").or(Some(&Value::Bool(false))), "stream")?;
     let budget = thinking_budget(&controls)?;
     let token_ids = boolean(Some(get_or(body, "return_token_ids", &Value::Bool(false))), "return_token_ids")?;
     let empty = Value::Dict(Dict::new());
@@ -830,7 +830,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
         tools = crate::tool_requests::validate_tools(&tools_value)?;
         let choice_value = body.get("tool_choice").filter(|v| !v.is_null()).cloned().unwrap_or(Value::str("auto"));
         choice = crate::tool_requests::validate_choice(&choice_value, &tools)?;
-        parallel = boolean(Some(get_or(body, "parallel_tool_calls", &Value::Bool(true))), "parallel_tool_calls")?;
+        parallel = boolean(optional("parallel_tool_calls").or(Some(&Value::Bool(true))), "parallel_tool_calls")?;
         if body.contains_key("prompt") {
             return Err(ApiError::param("Use messages for chat requests.", "prompt"));
         }

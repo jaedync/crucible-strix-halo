@@ -32,7 +32,8 @@ impl CompletionResponse {
         self.think.enabled |= !self.think.reasoning.is_empty();
         let mut message = dict! {"role" => "assistant", "content" => text};
         // A token limit can split a parallel group. Do not release just the complete prefix.
-        if self.stop_filter.stopped || (reason == "length" && finished.finish_reason == "length") {
+        let eos_seen = self.inkling.as_deref().is_some_and(Inkling2StreamParser::stopped);
+        if self.stop_filter.stopped || (reason == "length" && !eos_seen) {
             return Ok((Value::Dict(message), vec![], reason.into()));
         }
         if !finished.malformed.is_empty() {

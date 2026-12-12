@@ -1318,15 +1318,34 @@ fn lenient_every_field_outside_the_allow_list_is_refused_in_both_modes() {
     check_served(r#"{"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16, "seed": 42, "max_output_tokens": 4}"#, "chat", true, Expect::Err("max_output_tokens is not supported, also with --lenient-fields: the mode ignores only the fields that cannot change the output (docs/OPENAI_CLIENTS.md).", Some("max_output_tokens"), 400));
 }
 
+#[test]
+fn pi_prompt_cache_retention_is_a_lenient_hint_only() {
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"prompt_cache_retention":"24h"}"#;
+    let (clean, ignored) = lenient_body(j(body)).unwrap();
+    assert_eq!(ignored, ["prompt_cache_retention"]);
+    assert!(clean.get("prompt_cache_retention").is_none());
+    assert_eq!(served(body, "chat", true).unwrap().cache_control, "auto");
+    let err = served(body, "chat", false).unwrap_err();
+    assert_eq!((err.status, err.param.as_deref()), (400, Some("prompt_cache_retention")));
+}
+
 /// server/tests/test_lenient_fields.py::test_the_allow_list_is_the_three_tables
 #[test]
 fn lenient_the_allow_list_is_the_three_tables() {
     // The Rust tables hold the Python names and values.
     assert_eq!(
         lenient::IGNORED.iter().copied().collect::<std::collections::BTreeSet<_>>(),
-        ["cache_prompt", "metadata", "prompt_cache_key", "safety_identifier", "service_tier", "user"]
-            .into_iter()
-            .collect()
+        [
+            "cache_prompt",
+            "metadata",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "service_tier",
+            "user",
+        ]
+        .into_iter()
+        .collect()
     );
     assert_eq!(
         lenient::DEPENDENT.iter().copied().collect::<std::collections::BTreeSet<_>>(),

@@ -414,6 +414,40 @@ fn a_cut_inkling_call_returns_length_without_executable_calls() {
 }
 
 #[test]
+fn inkling_withholds_parallel_calls_until_eos_at_the_token_limit() {
+    let call = r#"<|message_model|><|content_invoke_tool_json|>{"name":"ping","args":{}}<|end_message|>"#;
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"required"}"#;
+    let mut request = validate(body, "chat", &opts("crucible")).unwrap();
+    for stream in [false, true] {
+        request.stream = stream;
+        for (suffix, complete) in [
+            ("", false),
+            ("<|message_model|><|content_invoke_", false),
+            (call, false),
+            ("<|content_model_end_sampling|>", true),
+        ] {
+            let mut t = FakeTokenizer::new(vec![]);
+            t.flags = vec!["inkling2"];
+            t.text = format!("{call}{suffix}");
+            let (s, _) = service(FakeBackend::new(Value::Null), t, named("crucible"));
+            let (mut w, raw) = wire();
+            let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+            // In the non-streaming case decode() supplies the entire tail, including any EOS.
+            if stream {
+                response.token(&mut w, &s, 2, Value::Null).unwrap();
+            }
+            response.finish(&mut w, &s, &d(r#"{"finish_reason":"length"}"#)).unwrap();
+            let message = response.message.unwrap();
+            assert_eq!(message.get("tool_calls").is_some(), complete, "{suffix}");
+            let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.contains("tool_calls"), complete, "{text}");
+            assert_eq!(text.contains(r#""length""#), !complete, "{text}");
+            assert!(!text.contains("<|"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn inkling_checks_native_tool_blocks_before_returning_calls() {
     let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
         "function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;

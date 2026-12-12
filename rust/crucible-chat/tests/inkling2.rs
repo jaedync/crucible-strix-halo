@@ -674,6 +674,28 @@ fn review_r1_h2_dictsort_float_and_tojson_match_python_jinja2() {
 }
 
 #[test]
+fn length_discards_every_partial_header_between_inkling_calls() {
+    let first = r#"<|content_text|>ok<|end_message|><|content_invoke_tool_json|>{"name":"ping"}<|end_message|>"#;
+    let header = format!("{MESSAGE_MODEL}ping{CONTENT_INVOKE_TOOL_JSON}");
+    for end in (0..header.len()).rev() {
+        for split in 0..=end {
+            let mut parser = Inkling2StreamParser::new();
+            parser.feed(first);
+            parser.feed(&header[..split]);
+            parser.feed(&header[split..end]);
+            let result = parser.finish("length");
+            assert_eq!(result.content, "ok", "cut {end} split {split}");
+            assert!(result.tail_content.is_empty());
+            assert_eq!(result.finish_reason, "length");
+            assert_eq!(parser.finish("stop").finish_reason, "length");
+        }
+    }
+    let mut body = Inkling2StreamParser::new();
+    body.feed("<|content_text|>x <");
+    assert_eq!(body.finish("length").content, "x <");
+}
+
+#[test]
 fn review_r1_m1_finish_preserves_length_on_truncated_tool_and_caches_reason() {
     // Repro 1: valid call followed by truncated call at max_tokens -> finish_reason == "length"
     let mut p = Inkling2StreamParser::new();

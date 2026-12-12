@@ -21,7 +21,13 @@ pub(crate) fn insert(out: &mut Dict, key: &str, value: &Value) -> Result<(), Api
         // Accept 1 and 1.0 for a real-valued field, but never let true stand in for 1.
         let real = OUTPUT_SAMPLING_FIELDS.contains(&key) && key != "top_k";
         let numeric = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
-        let same_type = std::mem::discriminant(old) == std::mem::discriminant(value);
+        let same_type = match (old, value) {
+            // Python equality also treats true and 1 as equal inside a control object.
+            (Value::Dict(a), Value::Dict(b)) => {
+                a.iter().all(|(k, v)| b.get(k).is_some_and(|w| v.type_name() == w.type_name()))
+            }
+            _ => std::mem::discriminant(old) == std::mem::discriminant(value),
+        };
         if !(same_type || real && numeric(old) && numeric(value)) || !py_eq(old, value) {
             return Err(ApiError::param(format!("Conflicting values for {key}."), key));
         }
@@ -44,17 +50,25 @@ pub(crate) fn copy_controls(body: &Dict, out: &mut Dict) -> Result<(), ApiError>
 fn expanded(body: &Dict) -> Result<Dict, ApiError> {
     let mut out = Dict::new();
     copy_controls(body, &mut out)?;
+    // The adapters translate their own object schemas, including Responses reasoning.summary.
+    const CHAT_OBJECTS: [&str; 2] = ["thinking", "reasoning"];
+    for key in CHAT_OBJECTS {
+        if let Some(value) = body.get(key) {
+            insert(&mut out, key, value)?;
+        }
+    }
     if let Some(extra) = out.shift_remove("extra_body") {
         let Value::Dict(fields) = extra else {
             return Err(ApiError::param("extra_body must be an object.", "extra_body"));
         };
         for (key, value) in fields {
-            if !is_control(&key) {
+            if !is_control(&key) && !CHAT_OBJECTS.contains(&key.as_str()) {
                 return Err(ApiError::param("extra_body supports sampling and thinking controls only.", "extra_body"));
             }
             insert(&mut out, &key, &value)?;
         }
     }
+    chat_objects(&mut out)?;
     Ok(out)
 }
 
@@ -74,32 +88,48 @@ pub(crate) fn controls(body: &Dict) -> Result<Dict, ApiError> {
     if let Some(alias) = out.shift_remove("repeat_penalty") {
         insert(&mut out, "repetition_penalty", &alias)?;
     }
-    if let Some(value) = body.get("reasoning").filter(|v| !v.is_null()) {
+    Ok(out)
+}
+
+fn chat_objects(out: &mut Dict) -> Result<(), ApiError> {
+    if let Some(value) = out.shift_remove("reasoning") {
         let Some(reasoning) = value.as_dict().filter(|d| d.keys().all(|k| k == "effort")) else {
             return Err(ApiError::param("Use reasoning.effort for Chat Completions.", "reasoning"));
         };
         if let Some(effort) = reasoning.get("effort") {
-            insert(&mut out, "reasoning_effort", effort)?;
+            insert(out, "reasoning_effort", effort)?;
         }
     }
-    if let Some(value) = body.get("thinking").filter(|v| !v.is_null()) {
-        chat_switch(value, &mut out)?;
+    if let Some(value) = out.shift_remove("thinking") {
+        chat_switch(&value, out)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Pi's Z.AI transport sends the inverse of preserve_thinking.
 fn chat_switch(value: &Value, out: &mut Dict) -> Result<(), ApiError> {
-    let invalid = || ApiError::param("Use thinking.type enabled or disabled and optional clear_thinking.", "thinking");
+    let invalid = || {
+        ApiError::param(
+            "Use thinking.type enabled, adaptive, or disabled. Only enabled accepts budget_tokens. clear_thinking must be boolean.",
+            "thinking",
+        )
+    };
     let fields = value.as_dict().ok_or_else(invalid)?;
-    if fields.keys().any(|k| !matches!(k.as_str(), "type" | "clear_thinking")) {
-        return Err(invalid());
-    }
-    let enabled = match fields.get("type").and_then(Value::as_str) {
-        Some("enabled") => true,
+    let mode = fields.get("type").and_then(Value::as_str);
+    let enabled = match mode {
+        Some("enabled" | "adaptive") => true,
         Some("disabled") => false,
         _ => return Err(invalid()),
     };
+    if fields.keys().any(|k| !matches!(k.as_str(), "type" | "clear_thinking" | "budget_tokens")) {
+        return Err(invalid());
+    }
+    if let Some(budget) = fields.get("budget_tokens") {
+        if mode != Some("enabled") {
+            return Err(invalid());
+        }
+        insert(out, "max_thinking_tokens", budget)?;
+    }
     insert(out, "enable_thinking", &Value::Bool(enabled))?;
     if let Some(clear) = fields.get("clear_thinking").filter(|v| !v.is_null()) {
         let Value::Bool(clear) = clear else { return Err(invalid()) };

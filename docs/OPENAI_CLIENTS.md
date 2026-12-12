@@ -80,6 +80,8 @@ Other arguments come when they pass the supported schema checks. The closing `}`
 If a streamed call then fails a check, the stream ends with finish reason `length`.
 The client then does not run the partial call. Pi sends an error result and the model writes the call again.
 With `--stream-tool-calls off`, each call comes complete at the end of the output.
+Inkling always checks the full group before it sends calls.
+If the token limit cuts the group before the end of sampling, the server returns `length` without calls.
 
 ## Speed numbers (`timings`)
 
@@ -99,6 +101,7 @@ The field is always on. A client that does not know it ignores it.
 ## Token limits and stop sequences
 
 Use `max_tokens` or `max_completion_tokens`, but not both.
+Chat treats `null` as an omitted value for these limits, `n`, `stream`, and `parallel_tool_calls`.
 A request that sends neither field takes the server default (see `docs/SERVER.md`, "Server defaults").
 Send one when you need a specific limit.
 The prompt and requested output must fit the server context.
@@ -208,7 +211,7 @@ it ignores only the fields below, which cannot change the tokens.
   - `user` and `safety_identifier`: an end-user ID for the abuse checks of a hosted API.
   - `metadata`: the tags of a stored completion. Crucible stores no completion.
   - `service_tier`: the latency and price tier of a hosted API.
-  - `prompt_cache_key` and `cache_prompt`: prompt-cache hints. Crucible finds a cached prefix by itself.
+  - `prompt_cache_key`, `prompt_cache_retention`, and `cache_prompt`: cache hints. Crucible finds a cached prefix by itself.
 - Accepted only at the neutral value or `null`, because Crucible cannot apply another value:
   `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
   `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `ignore_eos` false, `echo`
@@ -233,7 +236,9 @@ The ignored fields do not change the prompt or the sampling: the request is the 
 The server log gets one `crucible_lenient` line for each request that had ignored fields. The line holds the field
 names, never their values.
 The startup log says when the mode is on.
-Use `enable_thinking` or `thinking.type` (`enabled` or `disabled`) for the Chat thinking switch.
+Use `enable_thinking` or `thinking.type` for Chat. The types `enabled` and `adaptive` turn thinking on. The type `disabled` turns it off.
+Only `enabled` accepts `thinking.budget_tokens`. It sets `max_thinking_tokens` to an integer from 1 through 262144.
+Chat accepts `thinking` and `reasoning` inside `extra_body`. Conflicting values return HTTP 400.
 A different name, such as `think`, returns HTTP 400.
 
 A history message takes `role`, `content`, and `reasoning_content`.
@@ -469,6 +474,7 @@ Pi then sends images, including images from tool results, as `image_url` parts w
 This profile keeps reasoning off.
 The flags select the system role and disable storage, long cache retention, and reasoning controls.
 They keep supported usage and finish-reason processing active.
+If Pi sends `"prompt_cache_retention": "24h"`, the default lenient mode ignores it. This hint does not set the cache lifetime.
 The dummy key makes the model available in Pi; it is not an authentication secret.
 
 For thinking, make these changes to the model entry:

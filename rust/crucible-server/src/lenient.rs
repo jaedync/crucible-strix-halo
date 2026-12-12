@@ -8,8 +8,15 @@ use crucible_chat::{Dict, Value};
 pub const ENV: &str = "CRUCIBLE_LENIENT_FIELDS";
 pub const DEFAULT: bool = true;
 
-pub const IGNORED: [&str; 6] =
-    ["user", "safety_identifier", "metadata", "service_tier", "prompt_cache_key", "cache_prompt"];
+pub const IGNORED: [&str; 7] = [
+    "user",
+    "safety_identifier",
+    "metadata",
+    "service_tier",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "cache_prompt",
+];
 pub const REFUSED: [&str; 18] = [
     "functions",
     "function_call",

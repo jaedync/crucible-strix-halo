@@ -358,6 +358,119 @@ fn nested_and_flat_controls_are_equivalent_and_conflicts_fail() {
 }
 
 #[test]
+fn chat_thinking_accepts_adaptive_and_enabled_budgets() {
+    let o = options(FLASH, "", &[]);
+    let adaptive = request(&o, "chat", r#""thinking":{"type":"adaptive"}"#).unwrap();
+    assert!(adaptive.enable_thinking);
+    assert_eq!(adaptive.thinking_budget, None);
+    for budget in [1, 1024, 262144] {
+        let fields = format!(r#""thinking":{{"type":"enabled","budget_tokens":{budget}}}"#);
+        let r = request(&o, "chat", &fields).unwrap();
+        assert!(r.enable_thinking);
+        assert_eq!(r.thinking_budget, Some(budget));
+        let same = format!(r#"{fields},"max_thinking_tokens":{budget}"#);
+        assert_eq!(request(&o, "chat", &same).unwrap().thinking_budget, Some(budget));
+    }
+}
+
+#[test]
+fn chat_proxy_objects_select_the_same_mode_as_flat_fields() {
+    let o = options(MOE, "", &[]);
+    for fields in [
+        r#""thinking":{"type":"disabled"}"#,
+        r#""thinking":{"type":"adaptive"}"#,
+        r#""thinking":{"type":"enabled","budget_tokens":1024,"clear_thinking":false}"#,
+        r#""reasoning":{"effort":"high"}"#,
+        r#""reasoning":{"effort":"none"}"#,
+    ] {
+        let flat = request(&o, "chat", fields).unwrap();
+        let nested = format!(r#""extra_body":{{{fields}}}"#);
+        for wrapped in [nested.clone(), format!("{fields},{nested}")] {
+            let r = request(&o, "chat", &wrapped).unwrap();
+            assert_eq!(r.enable_thinking, flat.enable_thinking, "{wrapped}");
+            assert_eq!(r.effort_word, flat.effort_word, "{wrapped}");
+            assert_eq!(r.thinking_budget, flat.thinking_budget, "{wrapped}");
+            assert_eq!(r.preserve_thinking, flat.preserve_thinking, "{wrapped}");
+            assert_eq!(profile(&r), profile(&flat), "{wrapped}");
+        }
+    }
+}
+
+#[test]
+fn chat_rejects_conflicting_or_invalid_thinking_controls() {
+    let o = options(FLASH, "", &[]);
+    for bad in [
+        r#""thinking":{"type":"enabled","budget_tokens":1024},"max_thinking_tokens":512"#,
+        r#""extra_body":{"thinking":{"type":"enabled","budget_tokens":1024}},"thinking_budget":512"#,
+        r#""thinking":{"type":"adaptive","budget_tokens":1024}"#,
+        r#""thinking":{"type":"disabled","budget_tokens":1024}"#,
+        r#""thinking":{"type":"enabled"},"extra_body":{"thinking":{"type":"disabled"}}"#,
+        r#""reasoning":{"effort":"low"},"extra_body":{"reasoning":{"effort":"high"}}"#,
+        r#""extra_body":{"reasoning":{"effort":"high"}},"reasoning_effort":"low""#,
+        r#""extra_body":{"thinking":{"type":"adaptive"}},"enable_thinking":false"#,
+        r#""extra_body":{"reasoning":{"summary":"auto"}}"#,
+        r#""thinking":{"type":"enabled","budget_tokens":1},"extra_body":{"thinking":{"type":"enabled","budget_tokens":true}}"#,
+    ] {
+        assert!(request(&o, "chat", bad).is_err(), "{bad}");
+    }
+    for bad in ["0", "-1", "262145", "1.0", "true", r#""1""#] {
+        let fields = format!(r#""thinking":{{"type":"enabled","budget_tokens":{bad}}}"#);
+        assert!(request(&o, "chat", &fields).is_err(), "{fields}");
+    }
+}
+
+#[test]
+fn nested_thinking_affects_the_prompt_count_but_its_budget_does_not() {
+    let body = pyjson::loads(
+        r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":2048,
+        "extra_body":{"thinking":{"type":"enabled","budget_tokens":1024},"reasoning":{"effort":"low"}}}"#,
+    )
+    .unwrap();
+    let o = options(FLASH, "", &[]);
+    let count = crucible_server::anthropic::chat_body(&body).unwrap();
+    let generation = messages_api::chat_body(&body).unwrap();
+    for (raw, budget) in [(&count, None), (&generation, Some(1024))] {
+        let r = validate_request(raw, "chat", &o).unwrap();
+        assert!(r.enable_thinking);
+        assert_eq!(r.reasoning_effort, "low");
+        assert_eq!(r.thinking_budget, budget);
+    }
+}
+
+#[test]
+fn chat_null_options_preserve_defaults_and_the_other_token_limit() {
+    use crucible_server::api::{MaxDefault, MAX_COUNT};
+    let mut o = ValidateOptions::new("crucible");
+    let parse = |fields: &str, opts: &ValidateOptions| {
+        let json = format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],{fields}}}"#);
+        validate_request(&pyjson::loads(&json).unwrap(), "chat", opts).map_err(|e| e.message)
+    };
+    let keys = ["n", "max_tokens", "max_completion_tokens", "stream", "parallel_tool_calls"];
+    for (default, count, all) in [(MaxDefault::Count(73), 73, false), (MaxDefault::All, MAX_COUNT, true)] {
+        o.defaults.max_tokens = default;
+        for mask in 1..1 << keys.len() {
+            let fields = keys
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, k)| format!(r#""{k}":null"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let r = parse(&fields, &o).unwrap();
+            assert_eq!((r.max_tokens, r.max_tokens_all), (count, all), "{fields}");
+            assert!(!r.stream && r.parallel_tool_calls, "{fields}");
+        }
+        for fields in
+            [r#""max_tokens":null,"max_completion_tokens":128"#, r#""max_completion_tokens":null,"max_tokens":128"#]
+        {
+            let r = parse(fields, &o).unwrap();
+            assert_eq!((r.max_tokens, r.max_tokens_all), (128, false));
+        }
+    }
+    assert!(parse(r#""max_tokens":1,"max_completion_tokens":1"#, &o).is_err());
+}
+
+#[test]
 fn explicit_greedy_and_scoring_do_not_inherit_model_penalties() {
     for args in [&[][..], &["--temperature", "0"][..]] {
         let o = options(MOE, "", &[args, &["--default-thinking", "off"]].concat());

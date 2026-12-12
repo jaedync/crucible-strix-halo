@@ -533,7 +533,8 @@ The server also skips checkpoint and family penalties in this case. It keeps exp
   A scoring request also needs `max_tokens` 1, so `--default-max-tokens` does not apply to it.
 - `--top-k` accepts 0 to 248320. If the value is larger than the vocabulary of the loaded model, the server uses
   the vocabulary size. This filters nothing.
-- With `--default-max-tokens max`, a request that sends `"max_tokens": null` gets HTTP 400. Leave the field out.
+- The server treats `null` as an omitted value for `max_tokens` and `max_completion_tokens`.
+  If both limits have a non-null value, the server returns HTTP 400.
 - With `--short-streams`, a request that gets `max` needs a full-context slot, so it can wait longer. The output
   does not change.
 - The startup log shows the active sampling settings. `GET /health` and each `GET /v1/models` entry include `sampling_defaults`.
