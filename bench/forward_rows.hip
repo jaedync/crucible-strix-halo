@@ -56,18 +56,8 @@ struct EngineStateIO {
       HIP_OK(hipMemcpy(q, p, n, hipMemcpyDeviceToDevice));
       saved.push_back({p, q, n});
     };
-    SequenceState& state = *e.sequence_;
-    for (const auto& [l,p] : state.gstate) add(p, sizeof(float)*48*128*128);
-    for (const auto& [l,p] : state.ghist) add(p, sizeof(float)*16*10240);
-    add(state.ple_ring, sizeof(float)*16*kWide);
-    for (const auto& [l,c] : state.qc) {
-      const int rows = l == kLayers ? state.mtp_capacity :
-          (l >= kAddonLoopStateBase && state.borrowed_loop_ctx > 0 ? state.borrowed_loop_ctx : state.capacity);
-      const size_t bytes = size_t(rows) * KvqPositionBytes(c.kv_layout);
-      add(c.k, bytes); add(c.v, bytes);
-      add(c.ik_raw, QsaRawSnapshotBytes(c.raw_slots, rows));
-      add(c.ik_pool, QsaPoolBytes(rows, c.pool_bf16));
-    }
+    // Use the engine's geometry for GDN, pooled keys, and bounded MTP slots.
+    for (const auto& span : e.sequence_->Spans()) add(const_cast<void*>(span.pointer), span.bytes);
     return saved;
   }
   static void Restore(Engine& e, const std::vector<SavedBuffer>& saved,
