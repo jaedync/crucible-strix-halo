@@ -312,10 +312,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3FusedGemvKernel(
   }
 }
 
-// Zero-barrier L0/L1-cached bit-exact EXL3 GEMV body for R in {8, 12, 16} (n_valid <= R) with PF = 4:
-// Uses 0 B static LDS and ZERO K-loop barriers (xh is uniform-broadcast across all 8 waves in L0/L1/L2!),
-// reads EXL3 weights ONCE across all n_valid rows (5..16), and executes the exact same DecodeLane + Dot2 +
-// shfl_xor order as R=1!
+// Keep the R=1 DecodeLane, Dot2 and shuffle order across all valid rows. In the 16-row
+// K6 body, share activation loads across waves instead of serializing them in the dot loop.
 template <int K, int R>
 __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
     const uint32_t* tiles, const __half* xh, float* partial,
@@ -358,7 +356,27 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
     __builtin_amdgcn_sched_barrier(0);
   }
 
+  constexpr bool stage_x = K == 6 && R == 16;
+  constexpr int width = PF * 8;  // Four tiles of 16 halves per row.
+  static_assert(!stage_x || R % 8 == 0);
+  __shared__ uint32_t slots[2][R][width];
+  auto prefetch = [&](int bank, int base) {
+    const int col = threadIdx.x % width;
+#pragma unroll
+    for (int group = 0; group < R / 8; ++group) {
+      const int r = threadIdx.x / width + 8 * group;
+      const int src = r < n_valid ? r : 0;
+      slots[bank][r][col] = xg[static_cast<size_t>(src) * full_words + (a0 + base) * 8 + col];
+    }
+  };
+  if constexpr (stage_x) prefetch(0, 0);
   for (int base = 0; base < span; base += PF) {
+    const int bank = (base / PF) & 1;
+    if constexpr (stage_x) {
+      // One local fence publishes the new rows and retires readers of the other bank.
+      crucible::GemmGroupSync();
+      if (base + PF < span) prefetch(bank ^ 1, base + PF);
+    }
 #pragma unroll
     for (int f = 0; f < PF; ++f) {
       __half2 P[4];
@@ -373,10 +391,16 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
       const int x_col = (a0 + base + f) * 8 + q;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const int rr = (r < n_valid) ? r : 0;
-        const size_t xoff = static_cast<size_t>(rr) * static_cast<size_t>(full_words) + static_cast<size_t>(x_col);
-        const uint32_t xa = xg[xoff];
-        const uint32_t xb = xg[xoff + 4u];
+        uint32_t xa, xb;
+        if constexpr (stage_x) {
+          xa = slots[bank][r][f * 8 + q];
+          xb = slots[bank][r][f * 8 + q + 4];
+        } else {
+          const int rr = (r < n_valid) ? r : 0;
+          const size_t xoff = static_cast<size_t>(rr) * full_words + x_col;
+          xa = xg[xoff];
+          xb = xg[xoff + 4u];
+        }
         const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
         const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
         acc[r][0] = crucible::Dot2(P[0], ha, acc[r][0]);
@@ -410,8 +434,7 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
   }
 }
 
-// Zero-barrier L0-cached bit-exact EXL3 GEMV + fused atomic Out for R in {8, 12, 16} (n_valid <= R, integer K=2..8).
-// Reads EXL3 weights ONCE across all n_valid rows (5..16) with 0 B input LDS and SCRATCH=0!
+// Fused atomic output keeps all 5 to 16 rows on the same weight sweep.
 // Grid: (out_dim/128, S), Block: 256.
 template <int R>
 __global__ void __launch_bounds__(256) Glm5NextExl3StreamGemvKernel(
@@ -2640,7 +2663,7 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
       continue;
     }
 
-    // Zero-barrier L0-cached bit-exact EXL3 GEMV for rem in 5..16 (CONC_M1_4 T=8, CONC_M2_4 T=12, CONC_M3_4 T=16!):
+    // The streaming body processes four K tiles at a time. The split must match AR.
     // Enforces split_s == pick_split(1) so R=5..16 matches R=1 bit-for-bit while reading weights ONCE!
     const int s1 = pick_split(1);
     if (!is_half && rem >= 5 && sc.done != nullptr && ((a_blocks / s1) & 7) == 0 && max_chunk >= 5) {

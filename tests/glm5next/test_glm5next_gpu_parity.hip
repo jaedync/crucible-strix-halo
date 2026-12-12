@@ -1374,8 +1374,8 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
         sc.partial_elems = size_t(17 * 4 * O_e);
         sc.exl3_r = 17;
 
-        // Direct S=2 and S=4 StreamGemvKernel<8> (rows=8) and <16> (rows=16) vs R=1 with identical S!
-        for (int S_t : {2, 4}) {
+        // Exercise both activation slots and a partially occupied second row group with each K split.
+        for (int S_t : {1, 2, 4}) {
           DevBuf<float> d_ref16(size_t(16 * O_st));
           for (int r = 0; r < 16; ++r) {
             hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3((I_e / 128 + 7) / 8), dim3(256), 0, nullptr,
@@ -1387,7 +1387,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
           }
           HIP_CHECK(hipDeviceSynchronize());
           const auto h_ref16 = d_ref16.ToHost();
-          for (int n_rows : {8, 16}) {
+          for (int n_rows : {8, 13, 14, 15, 16}) {
             DevBuf<float> d_str(size_t(n_rows * O_st));
             hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3((n_rows * (I_e / 128) + 7) / 8), dim3(256), 0, nullptr,
                                d_x17.ptr, d_suh.ptr, d_xh.ptr, n_rows, I_e);
@@ -1402,16 +1402,15 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
             }
             HIP_CHECK(hipDeviceSynchronize());
             const auto h_str = d_str.ToHost();
-            float md = 0.0f;
+            bool same_bits = true;
             for (int r = 0; r < n_rows; ++r) {
-              for (int c = 0; c < O_e; ++c) {
-                md = std::max(md, std::fabs(h_ref16[size_t(r) * O_st + c] - h_str[size_t(r) * O_st + c]));
-              }
+              const size_t off = size_t(r) * O_st;
+              same_bits &= std::memcmp(h_ref16.data() + off, h_str.data() + off, O_e * sizeof(float)) == 0;
             }
             char lbl[96];
             std::snprintf(lbl, sizeof(lbl), "M1 StreamGemv<%d> S=%d rows=%d K=6 bias+stride == R=1",
                           n_rows <= 8 ? 8 : 16, S_t, n_rows);
-            CheckParity(lbl, md, 0.0f);
+            CheckParity(lbl, same_bits ? 0.0f : 1.0f, 0.0f);
           }
         }
         // Launcher check for rows=17 (16 + 1 split) with exact_decode=true vs R=1.
