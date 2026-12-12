@@ -78,6 +78,12 @@ class Inkling2TapCollector {
 // Bit-exact rollback journal for Inkling2State across a speculative verify pass of R = 1 + depth tokens.
 // Handles both sliding-window KV rings (including R > sliding_window wraparound) and 48x4 short-conv rings.
 struct Inkling2RollbackLog {
+  // One snapshot can authorize only one commit, even if the sequence later
+  // reaches the same position with different tokens.
+  Inkling2RollbackLog() = default;
+  Inkling2RollbackLog(const Inkling2RollbackLog&) = delete;
+  Inkling2RollbackLog& operator=(const Inkling2RollbackLog&) = delete;
+
   struct SlidingSlotJournal {
     int slot = 0;
     int cap = 0;
@@ -169,13 +175,14 @@ struct Inkling2RollbackLog {
   }
 
   // Restores `st` to the exact bit-identical state after committing `n_commit` rows (1 <= n_commit <= verify_rows).
-  void RollbackToCommitted(Inkling2State& st, int n_commit) const {
+  void RollbackToCommitted(Inkling2State& st, int n_commit) {
     if (n_commit < 1 || n_commit > verify_rows) {
       throw std::out_of_range("inkling2 spec: n_commit out of verify_rows range");
     }
     if (source != &st || recorded != verify_rows || st.pos != pos0 + verify_rows) {
       throw std::logic_error("inkling2 spec: incomplete or stale rollback journal");
     }
+    source = nullptr;
     if (n_commit == verify_rows) return;
 
     st.pos = pos0 + n_commit;
