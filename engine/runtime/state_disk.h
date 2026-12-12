@@ -485,6 +485,30 @@ class StateDisk {
     if (!best) return std::nullopt;
     return *best;
   }
+  // Atomic lookup of both the written index and the pending writer queue under one lock.
+  // Checking both together prevents a write completion between separate Best() and Pending()
+  // calls from returning nullopt for both.
+  template<class Accept>
+  std::pair<std::optional<StateMeta>, std::optional<StateMeta>> BestAndPending(
+      std::span<const int> key, const ConversationPolicy& policy, bool compact, Accept accept,
+      double max_age) const {
+    std::lock_guard lock(mutex_);
+    const StateMeta* best = nullptr;
+    for (const auto& [name, meta] : index_)
+      if (Matches(meta, key, policy, compact) && (!best || meta.key.size() > best->key.size()) && accept(meta))
+        best = &meta;
+    const double now = Now();
+    const StateMeta* pending = nullptr;
+    const auto consider = [&](const StateMeta& meta, double queued_at) {
+      if (now - queued_at <= max_age && Matches(meta, key, policy, compact) &&
+          (!pending || meta.key.size() > pending->key.size()) && accept(meta))
+        pending = &meta;
+    };
+    for (const auto& job : jobs_) consider(job.meta, job.queued_at);
+    if (writing_meta_) consider(*writing_meta_, writing_at_);
+    return {best ? std::optional<StateMeta>(*best) : std::nullopt,
+            pending ? std::optional<StateMeta>(*pending) : std::nullopt};
+  }
   // Starts or reports the read of `meta`'s files into host memory. `room`: bytes that staged states may hold in all.
   // The read pins the state's blocks, so an eviction cannot remove them while it runs.
   StageStatus Stage(const StateMeta& meta, uint64_t room) {
@@ -636,6 +660,19 @@ class StateDisk {
     const std::string name = Name(policy, compact, key);
     std::lock_guard lock(mutex_);
     return queued_names_.contains(name);
+  }
+  // Atomic check under one lock: 1 if on disk (index_), 0 if queued or writing, -1 if absent.
+  // Checking both maps together prevents a write completion between separate Present() and
+  // Waiting() calls from reporting a durable state as absent.
+  int Presence(std::span<const int> key, const ConversationPolicy& policy, bool compact) const {
+    const std::string name = Name(policy, compact, key);
+    std::lock_guard lock(mutex_);
+    if (index_.contains(name)) return 1;
+    if (queued_names_.contains(name)) return 0;
+    return -1;
+  }
+  bool Holds(std::span<const int> key, const ConversationPolicy& policy, bool compact) const {
+    return Presence(key, policy, compact) >= 0;
   }
   // A spill would pass the daily write budget (the caller can skip the device copy of a stop flush).
   bool OverDailyBudget(size_t payload) {
