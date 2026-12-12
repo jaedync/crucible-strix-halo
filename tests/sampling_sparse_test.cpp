@@ -67,6 +67,29 @@ static void Boundaries() {
   assert(!TrySparseDraw(row, o, 0, ids));
 }
 
+// Set T so the second token's weight equals its noise divided by the first
+// token's noise. Only the reference can resolve the two rounded divisions.
+static void CloseRaces() {
+  std::vector<float> row(1024, -INFINITY);
+  Options o;
+  for (uint64_t pos = 0; pos < 128; ++pos) {
+    const double a = -std::log(KeyedUniform(o.seed, pos, 0));
+    const double b = -std::log(KeyedUniform(o.seed, pos, 1));
+    row[0] = a > b ? 1.f : 0.f;
+    row[1] = 1.f - row[0];
+    o.temperature = -1. / std::log(std::min(a, b) / std::max(a, b));
+    assert(!TrySparseDraw(row, o, pos, {}));
+    Compare(row, o, pos);
+  }
+  // Many individually small weights together can change the nucleus.
+  row.assign(8192, -12.f);
+  row.front() = 0;
+  o.temperature = 1;
+  o.top_p = .999;
+  assert(!TrySparseDraw(row, o, 0, {}));
+  Compare(row, o, 0);
+}
+
 static void IntervalCertificates() {
   Options o;
   o.temperature = 1;
@@ -82,6 +105,7 @@ static void IntervalCertificates() {
 }
 
 int main() {
+  CloseRaces();
   IntervalCertificates();
   FuzzRows();
   Boundaries();
