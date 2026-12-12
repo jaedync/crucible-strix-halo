@@ -29,6 +29,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", ffi.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", manifest.join("tests/layout_probe.c").display());
+    println!("cargo:rerun-if-changed={}", manifest.join("../../engine/serve/batch_conversation_cache.h").display());
     // The fake, Inkling 2, and GLM-5.3-Flash host plugins include runtime/exl3/model headers.
     for dir in ["runtime", "layers", "exl3", "model/flashnext", "model/inkling2", "model/glm5next", "switches.h"] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());

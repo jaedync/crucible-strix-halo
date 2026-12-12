@@ -20,12 +20,28 @@ impl Prompt {
     pub(super) fn line(&self) -> &str {
         &self.line
     }
+    pub(super) fn ids(&self) -> &[i64] {
+        &self.ids
+    }
+    #[cfg(test)]
+    pub(super) fn is_expanded(&self) -> bool {
+        self.expanded.get().is_some()
+    }
     pub(super) fn len(&self) -> i64 {
         self.ids.len() as i64
     }
 }
 
 impl Payload {
+    pub(super) fn with_shared_prefix(&self, cut: usize) -> Self {
+        let mut fields = self.fields.clone();
+        fields.insert("shared_prefix_tokens".into(), Value::Int(cut as i64));
+        match &self.prompt {
+            Some(prompt) => Self::prepare(fields, prompt.ids()).0,
+            None => Self { fields, prompt: None },
+        }
+    }
+
     /// The size gate and the engine must see the same bytes. Only signed integers
     /// bypass pyjson; it still handles all strings, floats, constraints and schemas.
     pub(super) fn prepare(fields: Dict, ids: &[i64]) -> (Self, usize) {

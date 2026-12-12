@@ -341,6 +341,32 @@ fn build_runs_outside_admission_and_queue_limits_still_apply() {
 }
 
 #[test]
+fn prepared_glm_open_sends_the_inferred_mark_without_expanding_ids() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    let options = SubmitOptions { shared_prefix_tokens: Some(Value::Int(1)), ..SubmitOptions::new() };
+    let producer = build_job(&s.batch.shared, &[2, 3, 4, 5, 6, 7, 8], &request(1), &options).unwrap();
+    let consumer = build_job(&s.batch.shared, &[2, 3, 4, 5, 9, 9, 9], &request(1), &options).unwrap();
+    assert!(producer.payload.prompt.is_some());
+    s.batch.prefix_grid = Some(2);
+    s.batch.waiting.push_back(consumer.clone());
+    s.batch.free_contexts.push(2048);
+    s.link.respond(|_| {
+        vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+    });
+    s.batch.open(&producer, 2048).unwrap();
+    let sent = lock(&s.link.sent);
+    let open = v(&sent[0]);
+    let request = open.as_dict().unwrap()["request"].as_dict().unwrap();
+    assert_eq!(int_of(request.get("shared_prefix_tokens")), Some(4));
+    assert_eq!(int_of(producer.payload.fields.get("shared_prefix_tokens")), Some(1));
+    assert_eq!(s.batch.active[&1].prefix_cut, 4);
+    for job in [producer, consumer] {
+        assert!(!job.payload.prompt.as_ref().unwrap().is_expanded());
+    }
+}
+
+#[test]
 fn prepared_open_and_stage_preserve_the_full_request_and_field_order() {
     use super::backend::{build_job, dumps_line, LINE_WRAPPER_BYTES};
     let mut s = scripted();
@@ -640,6 +666,22 @@ fn test_engine_without_cursor_keeps_the_rate_after_a_restore() {
     open_scripted(&mut s, 1, 99_000);
     chunk(&mut s, r#"{"event": "batch_end", "op": "prefill"}"#).expect("chunk");
     assert_eq!(s.batch.active[&1].prefilled, 100_000);
+    assert_eq!(s.batch.prefill_rate, 1000.0);
+}
+
+#[test]
+fn exact_prompt_replay_needs_a_first_token_for_the_restored_request() {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 100_000);
+    let boundary = r#"{"event":"batch_end","op":"prefill","cursor":100000}"#;
+    assert!(err_is_runtime(chunk(&mut s, boundary)));
+
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 100_000);
+    s.link.push([token(1, 1, 42)]);
+    chunk(&mut s, boundary).expect("replay saved logits");
+    assert_eq!(last_rows(&s), Some(0));
+    assert!(s.batch.active[&1].ready);
     assert_eq!(s.batch.prefill_rate, 1000.0);
 }
 

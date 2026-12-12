@@ -21,7 +21,7 @@ use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend, 
 use crucible_server::sched::clock::FakeClock;
 use crucible_server::sched::clock::SystemClock;
 use crucible_server::sched::job::{JobParts, SchedJob};
-use crucible_server::sched::lines::CaptureSink;
+use crucible_server::sched::lines::{int_of, CaptureSink};
 use crucible_server::sched::link::EngineLink;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -367,6 +367,7 @@ fn with_glm_batch(tag: &str, run: impl FnOnce(&mut Batch, &FakeClock)) {
         prefill: Some(2048),
         prefill_interleave: 10,
         conversation_cache_mib: 2048,
+        sink: Some(Arc::new(CaptureSink::default())),
         clock: Some(clock.clone()),
         ..BatchOptions::default()
     };
@@ -430,6 +431,182 @@ fn glm_decoder_and_followup_cross_interleave_threshold() {
             assert!(batch.active.is_empty());
         });
     }
+}
+
+const GRID: usize = 2048;
+
+fn branch(batch: &Batch, prefix: usize, suffix: usize, token: i64, tenant: char, cache: &str) -> Arc<SchedJob> {
+    let mut ids = vec![23; prefix];
+    ids.resize(prefix + suffix, token);
+    enqueue(
+        batch,
+        dict! {
+            "ids" => ints(&ids), "max_tokens" => 1_i64, "tenant" => tenant.to_string().repeat(64),
+            "cache_control" => cache
+        },
+    )
+}
+
+fn computed(batch: &mut Batch, jobs: &[Arc<SchedJob>]) -> (i64, Vec<i64>) {
+    for _ in 0..128 {
+        if !batch.work_once().unwrap() {
+            break;
+        }
+    }
+    assert!(batch.active.is_empty() && batch.waiting.is_empty());
+    let trace = batch.shared.trace.since(0.0);
+    let rows: i64 = trace.iter().filter(|e| e.op == "prefill").map(|e| e.rows.unwrap()).sum();
+    let hits: Vec<i64> = jobs
+        .iter()
+        .map(|job| {
+            let events = job.events.drain();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].get("event").and_then(Value::as_str), Some("token"));
+            let ids = job.payload["ids"].as_list().unwrap();
+            assert_eq!(int_of(events[0].get("id")), int_of(ids.last()));
+            assert_eq!(events[1].get("event").and_then(Value::as_str), Some("done"));
+            let cached = int_of(events[1].get("cached_tokens")).unwrap();
+            assert_eq!(int_of(events[1].get("prefill_tokens")), Some(job.ids_len() - cached));
+            cached
+        })
+        .collect();
+    let initial_opens = trace.iter().take_while(|e| e.op == "open").count();
+    eprintln!("initial opens={initial_opens} computed={rows} restored={hits:?}");
+    (rows, hits)
+}
+
+#[test]
+fn glm_cold_branches_share_complete_grid_rows() {
+    with_glm_batch("cold", |batch, _| {
+        let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 15 * GRID, GRID, t, 'a', "auto")).collect();
+        let (rows, hits) = computed(batch, &jobs);
+        assert_eq!(rows, 38_912);
+        assert_eq!(hits, [0, 30_720, 30_720, 30_720]);
+    });
+}
+
+#[test]
+fn glm_cold_shared_history_extends_a_short_system_mark() {
+    with_glm_batch("system-cut", |batch, _| {
+        let jobs: Vec<_> = (1..=4)
+            .map(|token| {
+                let mut ids = vec![23; 3 * GRID];
+                ids.resize(5 * GRID, token);
+                enqueue(
+                    batch,
+                    dict! {
+                        "ids" => ints(&ids), "max_tokens" => 1_i64, "shared_prefix_tokens" => 12_i64,
+                        "cache_prefix_tokens" => 10_230_i64, "cache_control" => "auto"
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(computed(batch, &jobs), (11 * GRID as i64, vec![0, 6144, 6144, 6144]));
+    });
+}
+
+#[test]
+fn glm_build_job_transmits_the_upgraded_shared_prefix() {
+    use crucible_server::request::Request;
+    use crucible_server::sched::backend::{build_job, SubmitOptions};
+
+    with_glm_batch("compact-cut", |batch, _| {
+        let options = SubmitOptions {
+            shared_prefix_tokens: Some(Value::Int(12)),
+            cache_prefix_tokens: Some(Value::Int(10_230)),
+            ..SubmitOptions::new()
+        };
+        let request = Request::new("completion", "crucible", 1, 0);
+        let jobs: Vec<_> = (1..=4)
+            .map(|token| {
+                let mut ids = vec![23; 3 * GRID];
+                ids.resize(5 * GRID, token);
+                let job = build_job(&batch.shared, &ids, &request, &options).unwrap();
+                batch.shared.add_pending(job.ids_len());
+                assert!(batch.shared.jobs.put_nowait(job.clone()).is_ok());
+                job
+            })
+            .collect();
+        // Only the upgraded wire mark can save row 6144. The ordinary frontier is at row 8192.
+        assert_eq!(computed(batch, &jobs), (22_528, vec![0, 6144, 6144, 6144]));
+    });
+}
+
+#[test]
+fn glm_cold_prefix_reassigns_after_cancellation() {
+    with_glm_batch("cancel-prefix", |batch, _| {
+        let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 15 * GRID, GRID, t, 'a', "auto")).collect();
+        for _ in 0..3 {
+            assert!(batch.work_once().unwrap());
+        }
+        assert_eq!(batch.active.len(), 1);
+        jobs[0].cancel_job();
+        let (rows, hits) = computed(batch, &jobs[1..]);
+        assert_eq!(rows, (3 + 15 + 3) * GRID as i64);
+        assert_eq!(hits, [0, 30_720, 30_720]);
+        assert_eq!(int_of(jobs[0].turn_get("cancel_prefill_tokens").as_ref()), Some(6144));
+    });
+}
+
+#[test]
+fn glm_cold_prefix_cancel_at_each_grid_boundary_releases_waiters() {
+    // Exercise every cancellation boundary, including before admission and after capture.
+    for stop in 0..=4 {
+        with_glm_batch("cancel-grid", |batch, _| {
+            let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 4 * GRID, GRID, t, 'a', "auto")).collect();
+            for _ in 0..stop {
+                assert!(batch.work_once().unwrap());
+            }
+            jobs[0].cancel_job();
+            jobs[1].cancel_job();
+            let (rows, hits) = computed(batch, &jobs[2..]);
+            let wasted = if stop == 4 { 0 } else { stop };
+            assert_eq!(rows, (wasted + 6) * GRID as i64);
+            assert_eq!(hits, [if stop == 4 { 8192 } else { 0 }, 8192]);
+            assert_eq!(batch.free_contexts.len(), 4);
+        });
+    }
+}
+
+#[test]
+fn glm_cold_prefix_does_not_hold_unrelated_or_bypass_requests() {
+    with_glm_batch("isolation", |batch, _| {
+        let jobs = [
+            branch(batch, 3 * GRID, GRID, 1, 'a', "auto"),
+            branch(batch, 3 * GRID, GRID, 2, 'b', "auto"),
+            branch(batch, 3 * GRID, GRID, 3, 'a', "bypass"),
+            branch(batch, 0, 4 * GRID, 4, 'a', "auto"),
+        ];
+        while batch.admit().unwrap() {}
+        assert_eq!(batch.active.len(), 4);
+        let (rows, hits) = computed(batch, &jobs);
+        assert_eq!(rows, 16 * GRID as i64);
+        assert_eq!(hits, [0; 4]);
+    });
+}
+
+#[test]
+fn glm_cold_unrelated_prompts_keep_four_opens_and_the_same_command_count() {
+    with_glm_batch("unrelated", |batch, _| {
+        let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 0, 16 * GRID, t, 'a', "auto")).collect();
+        while batch.admit().unwrap() {}
+        assert_eq!(batch.active.len(), 4);
+        assert_eq!(computed(batch, &jobs), (131_072, vec![0; 4]));
+        assert_eq!(batch.shared.trace.since(0.0).len(), 4 + 4 * 16);
+    });
+}
+
+#[test]
+fn glm_cold_prefix_uses_only_complete_chunks_and_accepts_late_arrivals() {
+    with_glm_batch("partial", |batch, _| {
+        let a = branch(batch, 3 * GRID + 77, 2 * GRID, 1, 'a', "auto");
+        let b = branch(batch, 3 * GRID + 77, 2 * GRID, 2, 'a', "auto");
+        assert!(batch.work_once().unwrap());
+        let c = branch(batch, 3 * GRID + 77, 2 * GRID, 3, 'a', "auto");
+        let (rows, hits) = computed(batch, &[a, b, c]);
+        assert_eq!(rows, (3 + 3 * 2) * GRID as i64 + 3 * 77);
+        assert_eq!(hits, [0, 6144, 6144]);
+    });
 }
 
 #[test]

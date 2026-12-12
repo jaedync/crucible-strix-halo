@@ -18,6 +18,7 @@ pub mod lines;
 pub mod link;
 pub mod memory_fit;
 pub mod payload;
+mod prefix_admission;
 pub mod prefix_marks;
 pub mod scheduler;
 pub mod serial;

@@ -95,6 +95,7 @@ pub struct LiveRequest {
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
     pub prefilled: i64,
+    pub(super) prefix_cut: usize,
     pub slot_context: i64,
     pub restored: bool,
     pub vision_slices: i64,
@@ -113,6 +114,7 @@ impl LiveRequest {
             paused_since: None,
             admitted_at: 0.0,
             prefilled: 0,
+            prefix_cut: 0,
             slot_context: 0,
             restored: false,
             vision_slices: 0,
@@ -209,6 +211,8 @@ pub struct Batch {
     pub queued_polls: HashMap<usize, f64>,
     pub next_id: u128,
     pub prefill_rows: Option<i64>,
+    pub(super) prefix_grid: Option<usize>,
+    pub(super) prefix_waits: HashMap<usize, u64>,
     pub prefill_batch_op: bool,
     pub prefill_batch_rows: Option<i64>,
     pub prefill_rate: f64,
@@ -270,6 +274,8 @@ impl Batch {
             queued_polls: HashMap::new(),
             next_id: 1,
             prefill_rows: None,
+            prefix_grid: None,
+            prefix_waits: HashMap::new(),
             prefill_batch_op: false,
             prefill_batch_rows: None,
             prefill_rate: 1000.0,
@@ -643,9 +649,14 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _reported_rows
-    fn reported_rows(&mut self, id: u64, cursor: Option<&Value>) -> SchedResult<i64> {
+    fn reported_rows(&mut self, id: u64, cursor: Option<&Value>, emitted: bool) -> SchedResult<i64> {
         let entry = self.entry(id)?;
         match int_of(cursor) {
+            // An exact cache hit can emit the first token from saved logits without computing a row.
+            Some(c) if entry.restored && emitted && c == entry.prefilled && c == entry.job.ids_len() => {
+                self.prefill_cursor = Some(c);
+                Ok(0)
+            }
             Some(c) if entry.prefilled < c && c <= entry.job.ids_len() => {
                 let rows = c - entry.prefilled;
                 self.prefill_cursor = Some(c);
@@ -877,7 +888,7 @@ impl Batch {
                 0
             };
             if boundary.get("cursor").is_some() {
-                rows = Some(self.reported_rows(id, boundary.get("cursor"))?);
+                rows = Some(self.reported_rows(id, boundary.get("cursor"), tokens.contains_key(&id))?);
             } else if self.prefill_copied != 0 || self.entry(id)?.vision_slices != 0 {
                 rows = Some(0);
             }
@@ -1006,6 +1017,9 @@ impl Batch {
                     Some(slot) => slot_context = Some(slot),
                     None => continue,
                 }
+                if self.wait_for_prefix(&job) {
+                    continue;
+                }
                 // The disk read runs before the open, so the open restores from memory (FIFO: later turns wait too).
                 let position = self.position(&job);
                 if self.state_disk && !self.staged(&job, STAGE_POLL_SECONDS, true, position, true)? {
@@ -1063,6 +1077,7 @@ impl Batch {
     /// server/batch_backend.py: _forget_job
     pub fn forget_job(&mut self, job: &Arc<SchedJob>) {
         self.compile_waits.remove(&job.key());
+        self.prefix_waits.remove(&job.key());
         if self.state_disk {
             self.staging.remove(&job.key());
             self.queued_polls.remove(&job.key());
@@ -1358,7 +1373,10 @@ impl Batch {
             at: "batch_backend.py: free_contexts.remove".into(),
         })?;
         self.free_contexts.remove(index);
+        self.prefix_waits.remove(&job.key());
+        let (cut, upgraded_shared) = self.plan_prefix(job);
         let mut entry = LiveRequest::new(job.clone());
+        entry.prefix_cut = cut;
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
         self.active.insert(id, entry);
@@ -1377,9 +1395,11 @@ impl Batch {
         });
         self.sync_count();
         let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
-        let prompt = job.payload.prompt.as_ref().filter(|_| self.command_stub.is_none());
+        let upgraded = upgraded_shared.map(|n| job.payload.with_shared_prefix(n));
+        let request = upgraded.as_ref().unwrap_or(&job.payload);
+        let prompt = request.prompt.as_ref().filter(|_| self.command_stub.is_none());
         if prompt.is_none() {
-            payload.insert("request".into(), Value::Dict(job.payload.clone()));
+            payload.insert("request".into(), Value::Dict((**request).clone()));
         }
         self.run_command(payload, None, prompt)?;
         Ok(true)
