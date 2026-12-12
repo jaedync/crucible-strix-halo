@@ -143,6 +143,7 @@ struct Glm5NextDeviceMoeWeights {
   bool has_shared = false;
   bool all_experts_exl3 = false;
   bool has_half_experts = false;
+  bool all_k25 = false;
   bool has_int_experts = false;
   Glm5NextDeviceExpert shared;
   std::vector<Glm5NextDeviceExpert> experts;
@@ -629,6 +630,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     out.experts.resize(static_cast<size_t>(g.n_routed_experts));
     out.all_experts_exl3 = (g.n_routed_experts > 0);
     out.has_half_experts = false;
+    out.all_k25 = !out.experts.empty();
     out.has_int_experts = false;
     for (int e = 0; e < g.n_routed_experts; ++e) {
       const std::string ep = mp + "experts." + std::to_string(e) + ".";
@@ -639,6 +641,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
       const bool all_q = ex.gate.IsExl3() && ex.up.IsExl3() && ex.down.IsExl3();
       out.all_experts_exl3 = out.all_experts_exl3 && all_q;
       for (int k : {ex.gate.k, ex.up.k, ex.down.k}) {
+        if (k != 25) out.all_k25 = false;
         if (crucible::HalfDecodeK(k)) out.has_half_experts = true;
         else if (k >= 2 && k <= 8) out.has_int_experts = true;
       }

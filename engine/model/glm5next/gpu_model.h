@@ -618,7 +618,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                            tk, H, ws.moe_xh_g, ws.moe_xh_u);
         if (prof) prof->Stop(prof->moe_in_ms);
 
-        // Split low-VGPR Half4W64 (RM=1..4) + high-M Half4W128 (RM=5..8 + 2-pass L2-cached m0 up to 256 rows!).
+        // Short groups reuse inputs across two column tiles. Long groups pipeline the next K step.
         if (prof) prof->Start();
         const size_t cap_u = static_cast<size_t>(cap);
         if (moe.has_half_experts) {
@@ -628,7 +628,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                                H, I, 0);
           }
           if (max_gu_hi > 0) {
-            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(128),
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(256),
                                0, stream, moe.d_experts, ws.moe_tasks + cap_u, ws.moe_task_counts + 1, ws.moe_xh_g,
                                ws.moe_part_g_h, H, I, 0);
           }
@@ -645,7 +645,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                                H, I, 1);
           }
           if (max_gu_hi > 0) {
-            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(128),
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(256),
                                0, stream, moe.d_experts, ws.moe_tasks + cap_u, ws.moe_task_counts + 1, ws.moe_xh_u,
                                ws.moe_part_u_h, H, I, 1);
           }
@@ -665,7 +665,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                            ws.moe_part_u_h, tk, I, g.swiglu_limit, ws.moe_xh_d);
         if (prof) prof->Stop(prof->moe_mid_ms);
 
-        // Split low-VGPR Half4W64 + high-M Half4W128 grouped WMMA for down_proj!
+        // The down projection uses the same row split as gate and up.
         if (prof) prof->Start();
         if (moe.has_half_experts) {
           if (max_dn_lo > 0) {
@@ -674,7 +674,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                                ws.moe_part_d_h, I, H, 2);
           }
           if (max_dn_hi > 0) {
-            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_dn_hi)), dim3(128),
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(static_cast<unsigned>(max_dn_hi)), dim3(256),
                                0, stream, moe.d_experts, ws.moe_tasks + 4u * cap_u, ws.moe_task_counts + 4, ws.moe_xh_d,
                                ws.moe_part_d_h, I, H, 2);
           }
@@ -771,9 +771,14 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         if (prof) prof->Start();
         const dim3 gu_grid(static_cast<unsigned>(I / 128), static_cast<unsigned>(tk * s_gu), 2u);
         if (moe.has_half_experts) {
+          // The scheduled decoder pays off for gate/up only on the larger verify batches.
           if (tc <= 4) {
             hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel<4>, gu_grid, dim3(256), lds_h_dedup_half, stream,
                                moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_g, ws.moe_xh_u,
+                               ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
+          } else if (moe.all_k25) {
+            hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<8, true>), gu_grid, dim3(256), lds_h_dedup_half,
+                               stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_g, ws.moe_xh_u,
                                ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
           } else {
             hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel<8>, gu_grid, dim3(256), lds_h_dedup_half, stream,
@@ -816,7 +821,15 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       const dim3 dn_grid(static_cast<unsigned>(H / 128), static_cast<unsigned>(tk * s_dn), 1u);
       if (use_dedup) {
         if (moe.has_half_experts) {
-          if (tc <= 4) {
+          if (moe.all_k25 && tc <= 4) {
+            hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<4, true>), dn_grid, dim3(256), lds_i_dedup_half,
+                               stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
+          } else if (moe.all_k25) {
+            hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<8, true>), dn_grid, dim3(256), lds_i_dedup_half,
+                               stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
+          } else if (tc <= 4) {
             hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel<4>, dn_grid, dim3(256), lds_i_dedup_half, stream,
                                moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
                                ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
