@@ -361,6 +361,23 @@ inline void CommitVerifyChannel(float* live, const float* staged, size_t first_c
   }
 }
 
+struct AttentionRun {
+  int offset, keys;
+  bool staged;
+};
+
+// A wave visits every eighth key. Stop at the ring wrap or the first staged key.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline AttentionRun AttentionSpan(int pk, int pos0, int end, int cap, bool full, bool staged) {
+  const bool chunk = staged && pk >= pos0;
+  const int offset = chunk ? pk - pos0 : full ? pk : pk % cap;
+  int left = (staged && !chunk ? pos0 : end) - pk;
+  if (!full && !chunk && left > cap - offset) left = cap - offset;
+  return {offset, 1 + (left - 1) / 8, chunk};
+}
+
 struct ExpertGroup {
   int expert, first, rows;
 };

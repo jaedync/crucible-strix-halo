@@ -6,6 +6,7 @@
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
 #include "gpu_arena.h"
+#include "gpu_attention_wave.h"
 #include "gpu_message_gate.h"
 #include "gpu_state.h"
 
@@ -516,7 +517,8 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
   __syncthreads();
 
   float* bt = bias_table + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
-  for (int dist = tid; dist < rel_ext; dist += 256) {
+  // Causal attention cannot read a bias for keys before position zero.
+  for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
     float acc = 0.0f;
     for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
     bt[dist] = acc;
@@ -537,6 +539,7 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
 // Grid: (q_heads, R), Block: 256 (8 waves x 32 lanes). Supports head_dim <= 128.
 // When k_chunk/v_chunk are non-null (SWA multi-token batch), reads pk >= pos0 from the staged
 // chunk buffer and pk < pos0 from the ring cache to avoid write races and future-token leakage.
+template <bool Mini>
 __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ q, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
     const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
@@ -570,46 +573,74 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
   __syncthreads();
 
   const float* bt = bias_table + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
-  float m_w = -INFINITY;
-  float l_w = 0.0f;
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  if constexpr (Mini) {
+    const float4 query = make_float4(s_q[lane], s_q[lane + 32], s_q[lane + 64], s_q[lane + 96]);
+    const size_t stride = 8 * size_t(kv_dim);
+    AttentionWave a{};
+    for (int pk = k_start + wave; pk <= pos;) {
+      const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr);
+      const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
+      const float* k = (run.staged ? k_chunk : kv_k) + offset;
+      const float* v = (run.staged ? v_chunk : kv_v) + offset;
+      int i = 0;
+      for (; i + 4 <= run.keys; i += 4) {
+        AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
+      }
+      for (; i < run.keys; ++i) {
+        AttendKeys<1>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
+      }
+      pk += run.keys * 8;
+    }
+    if (!lane) {
+      s_m[wave] = a.peak;
+      s_l[wave] = a.sum;
+    }
+    s_o[wave][4 * lane] = a.output.x;
+    s_o[wave][4 * lane + 1] = a.output.y;
+    s_o[wave][4 * lane + 2] = a.output.z;
+    s_o[wave][4 * lane + 3] = a.output.w;
+  } else {
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-  for (int j = wave; j < n_keys; j += 8) {
-    const int pk = k_start + j;
-    const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
-    const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-    const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-    const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+    for (int j = wave; j < n_keys; j += 8) {
+      const int pk = k_start + j;
+      const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
+      const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+      const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
 
-    float dot = 0.0f;
-    if (lane < head_dim) dot += s_q[lane] * kh[lane];
-    if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
-    if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
-    if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
-    float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
+      float dot = 0.0f;
+      if (lane < head_dim) dot += s_q[lane] * kh[lane];
+      if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
+      if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
+      if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
+      float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
 
-    const int dist = pos - pk;
-    if (dist >= 0 && dist < rel_ext) sc += bt[dist];
+      const int dist = pos - pk;
+      if (dist >= 0 && dist < rel_ext) sc += bt[dist];
 
-    const float m_new = fmaxf(m_w, sc);
-    const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-    const float beta = expf(sc - m_new);
-    l_w = l_w * alpha + beta;
-    m_w = m_new;
-    if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-    if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-    if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-    if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+      const float m_new = fmaxf(m_w, sc);
+      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      const float beta = expf(sc - m_new);
+      l_w = l_w * alpha + beta;
+      m_w = m_new;
+      if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
+      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
+      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
+      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+    }
+
+    if (lane == 0) {
+      s_m[wave] = m_w;
+      s_l[wave] = l_w;
+    }
+    if (lane < head_dim) s_o[wave][lane] = acc0;
+    if (lane + 32 < head_dim) s_o[wave][lane + 32] = acc1;
+    if (lane + 64 < head_dim) s_o[wave][lane + 64] = acc2;
+    if (lane + 96 < head_dim) s_o[wave][lane + 96] = acc3;
   }
-
-  if (lane == 0) {
-    s_m[wave] = m_w;
-    s_l[wave] = l_w;
-  }
-  if (lane < head_dim) s_o[wave][lane] = acc0;
-  if (lane + 32 < head_dim) s_o[wave][lane + 32] = acc1;
-  if (lane + 64 < head_dim) s_o[wave][lane + 64] = acc2;
-  if (lane + 96 < head_dim) s_o[wave][lane + 96] = acc3;
   __syncthreads();
 
   if (tid < head_dim) {

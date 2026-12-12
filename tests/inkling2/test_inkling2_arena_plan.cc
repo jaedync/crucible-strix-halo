@@ -304,7 +304,35 @@ static void TestAttentionStorage() {
   assert(native.arena0_moe_layers == ref.arena0_moe_layers);
 }
 
+static void TestAttentionSpans() {
+  for (int cap : {1, 3, 7, 8, 17, 1024}) {
+    for (int pos0 : {0, 1, 8, 15, 255, 512, 1023, 1024, 1025, 2049}) {
+      for (int t : {0, 1, 7, 31, 127}) {
+        const int end = pos0 + t + 1;
+        for (int mode : {0, 1, 2}) {
+          if (mode == 1 && t) continue;  // Only serial sliding writes directly into the ring.
+          const bool full = mode == 0, staged = mode == 2;
+          const int begin = full ? 0 : std::max(0, end - cap);
+          for (int wave = 0; wave < 8; ++wave) {
+            int pk = begin + wave, spans = 0;
+            while (pk < end) {
+              const auto run = AttentionSpan(pk, pos0, end, cap, full, staged);
+              assert(++spans <= 3 && run.keys > 0);
+              for (int i = 0; i < run.keys; ++i, pk += 8) {
+                assert(pk < end && run.staged == (staged && pk >= pos0));
+                const int offset = run.staged ? pk - pos0 : full ? pk : pk % cap;
+                assert(run.offset + i * 8 == offset);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 int main() {
+  TestAttentionSpans();
   TestAttentionStorage();
   TestExpertGroupBounds();
   TestPrepStorage();

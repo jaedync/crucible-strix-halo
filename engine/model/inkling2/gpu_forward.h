@@ -289,12 +289,16 @@ inline std::vector<float> ForwardTokensGpu(
         ws.bias_table, ws.sinks);
 
     // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
-    InklingAttnGatedKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
-        ws.q_lin, kv_slot.k, kv_slot.v,
-        stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
-        ws.bias_table, ws.sinks, ws.gate_lin,
-        n_tokens, pos0, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-        g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+    auto attend = [&]<bool Mini>() {
+      InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+          ws.q_lin, kv_slot.k, kv_slot.v,
+          stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+          ws.bias_table, ws.sinks, ws.gate_lin,
+          n_tokens, pos0, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+    };
+    if (g.head_dim == 128) attend.template operator()<true>();
+    else attend.template operator()<false>();
     if (stage_swa && !verify) {
       const int keep = std::min(n_tokens, kv_slot.capacity);
       const int start_t = n_tokens - keep;

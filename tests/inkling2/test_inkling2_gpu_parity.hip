@@ -864,7 +864,58 @@ static void TestRouterOrdering() {
   }
 }
 
+static void TestAttentionPipeline() {
+  constexpr int hd = 128, heads = 6, kv_heads = 2, window = 1024, rows = 128, max_pos = 2051;
+  constexpr int q_dim = heads * hd, kv_dim = kv_heads * hd;
+  std::mt19937 rng(2109);
+  DeviceArena arena(16 << 20);
+  auto fill = [&](int n) {
+    std::vector<float> values(n);
+    for (float& v : values) v = float(int(rng() % 2049) - 1024) / 797;
+    return arena.UploadVector(values);
+  };
+  auto* q = fill(rows * q_dim);
+  auto* gate = fill(rows * q_dim);
+  auto* bias = fill(rows * heads * window);
+  auto* sinks = fill(rows * heads);
+  auto* k = fill((max_pos + rows) * kv_dim);
+  auto* v = fill((max_pos + rows) * kv_dim);
+  auto* next_k = fill(rows * kv_dim);
+  auto* next_v = fill(rows * kv_dim);
+  auto* out = fill(rows * q_dim);
+  for (bool full : {true, false}) for (bool bf16 : {false, true}) {
+    for (int pos : {0, 7, 31, 32, 511, 1019, 1024, 1041, max_pos}) {
+      for (int n : {1, 8, rows}) {
+        const bool stage = !full && n > 1;
+        auto run = [&]<bool Mini>() {
+          std::vector<float> result(n * q_dim);
+          HIP_OK(hipMemset(out, 0xff, result.size() * sizeof(float)));
+          InklingAttnGatedKernel<Mini><<<dim3(heads, n), 256>>>(
+              q, k, v, stage ? next_k : nullptr, stage ? next_v : nullptr, bias, sinks, gate,
+              n, pos, heads, kv_heads, hd, window, window, full ? max_pos + rows : window, full, bf16, out);
+          HIP_OK(hipGetLastError());
+          HIP_OK(hipMemcpy(result.data(), out, result.size() * sizeof(float), hipMemcpyDeviceToHost));
+          return result;
+        };
+        const auto ref = run.template operator()<false>();
+        const auto got = run.template operator()<true>();
+        assert(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }));
+        if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) {
+          for (size_t i = 0; i < got.size(); ++i) {
+            if (std::memcmp(&got[i], &ref[i], sizeof(float)) == 0) continue;
+            std::fprintf(stderr, "GQA full=%d bf16=%d pos=%d rows=%d index=%zu ref=%a got=%a\n",
+                         int(full), int(bf16), pos, n, i, double(ref[i]), double(got[i]));
+            throw std::runtime_error("GQA pipeline differs from scalar reference");
+          }
+        }
+      }
+    }
+  }
+  std::puts("PASS: 108 attention cases match the original wave order, including ring wraps and staged KV");
+}
+
 int main() {
+  TestAttentionPipeline();
   TestRouterOrdering();
   TestExpertGroups();
   TestVerifyPrefix();
