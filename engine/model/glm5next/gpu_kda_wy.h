@@ -12,7 +12,7 @@ constexpr int kDiagRight = 4 * kPanel;
 constexpr int kLowerK = 6 * kPanel;
 constexpr int kLowerQ = 7 * kPanel;
 constexpr int kLowerRight = 8 * kPanel;
-using U8 = uint16_t __attribute__((ext_vector_type(8)));
+using KdaU8 = uint16_t __attribute__((ext_vector_type(8)));
 using B16 = short __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
 
@@ -35,8 +35,8 @@ __device__ __forceinline__ int LaneId() {
   return t;
 }
 __device__ __forceinline__ float Lg(uint16_t x) { return static_cast<float>(x) * (-1.0f / 128.0f); }
-__device__ __forceinline__ U8 Read8(const uint16_t* p) { return *reinterpret_cast<const U8*>(p); }
-__device__ __forceinline__ void Write8(uint16_t* p, U8 x) { *reinterpret_cast<U8*>(p) = x; }
+__device__ __forceinline__ KdaU8 Read8(const uint16_t* p) { return *reinterpret_cast<const KdaU8*>(p); }
+__device__ __forceinline__ void Write8(uint16_t* p, KdaU8 x) { *reinterpret_cast<KdaU8*>(p) = x; }
 __device__ __forceinline__ F8 Mma(B16 a, B16 b, F8 c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 }
@@ -44,7 +44,7 @@ __device__ __forceinline__ F8 Mma(B16 a, B16 b, F8 c) {
 __device__ __forceinline__ int Swiz(int r, int k) { return k ^ ((r & 7) << 3); }
 __device__ __forceinline__ B16 Load(const uint16_t* row, int col) {
   B16 b;
-  auto* p = reinterpret_cast<U8*>(&b);
+  auto* p = reinterpret_cast<KdaU8*>(&b);
   p[0] = Read8(row + col);
   p[1] = Read8(row + (col ^ 8));
   return b;
@@ -101,14 +101,14 @@ __device__ __forceinline__ B16 Solve(const uint16_t* L, B16 w) {
 }
 
 // Fill the diagonal operands and the two halves of the off-diagonal product in one pass over 64 channels.
-__device__ __forceinline__ void Stage(uint16_t* tile, const uint16_t* lg, int c, int d, U8 q, U8 k) {
+__device__ __forceinline__ void Stage(uint16_t* tile, const uint16_t* lg, int c, int d, KdaU8 q, KdaU8 k) {
   const int r = c & 15;
   const bool first = c < 16;
-  const U8 here = Read8(lg + c * 128 + d);
-  const U8 anc = Read8(lg + 15 * 128 + d);
-  const U8 left = Read8(lg + (c & 16) * 128 + d);
-  const U8 right = Read8(lg + ((c & 16) + 15) * 128 + d);
-  U8 lk, lq, rk, ok, oq;
+  const KdaU8 here = Read8(lg + c * 128 + d);
+  const KdaU8 anc = Read8(lg + 15 * 128 + d);
+  const KdaU8 left = Read8(lg + (c & 16) * 128 + d);
+  const KdaU8 right = Read8(lg + ((c & 16) + 15) * 128 + d);
+  KdaU8 lk, lq, rk, ok, oq;
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const float g = Lg(here[j]);
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(NT) Glm5NextKdaWyTilesKernel(
     }
     __syncthreads();
 
-    U8 cached_q[2 * P], cached_k[2 * P];
+    KdaU8 cached_q[2 * P], cached_k[2 * P];
     {
       F8 diag = {}, lower = {};
 #pragma unroll
@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(NT) Glm5NextKdaWyTilesKernel(
         for (int i = 0; i < P; ++i) {
           const int c = (t >> 3) + i * 16;
           const size_t pos = off + c * stride + d;
-          const U8 qv = Read8(q + pos), kv = Read8(k + pos);
+          const KdaU8 qv = Read8(q + pos), kv = Read8(k + pos);
           if constexpr (Keep) {
             cached_q[pass * P + i] = qv;
             cached_k[pass * P + i] = kv;
@@ -275,17 +275,17 @@ __global__ void __launch_bounds__(NT) Glm5NextKdaWyTilesKernel(
     // Reuse each exponential for both operands. Keep K_end in registers until every thread is done with lg.
     {
       const int t = LaneId();
-      U8 tail[2 * P];
+      KdaU8 tail[2 * P];
 #pragma unroll
       for (int i = 0; i < 2 * P; ++i) {
         const int d = (i / P) * 64 + (t & 7) * 8;
         const int c = (t >> 3) + (i % P) * 16;
         const size_t pos = off + c * stride + d;
-        const U8 kv = Keep ? cached_k[i] : Read8(k + pos);
-        const U8 qv = Keep ? cached_q[i] : Read8(q + pos);
-        const U8 here = Read8(lg + c * 128 + d);
-        const U8 last = Read8(lg + 31 * 128 + d);
-        U8 kd, qd, ke;
+        const KdaU8 kv = Keep ? cached_k[i] : Read8(k + pos);
+        const KdaU8 qv = Keep ? cached_q[i] : Read8(q + pos);
+        const KdaU8 here = Read8(lg + c * 128 + d);
+        const KdaU8 last = Read8(lg + 31 * 128 + d);
+        KdaU8 kd, qd, ke;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           const float g = Lg(here[j]);

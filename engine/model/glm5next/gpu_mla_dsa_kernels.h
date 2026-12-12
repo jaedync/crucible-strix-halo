@@ -1183,17 +1183,17 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
 // Replaces up to 80 D2D hipMemcpyAsync + 16 single-block CompressOneBlock launches per MLA layer in C=4 verify.
 // Grid: B blocks (<= kGlm5NextDsaScoreBatch), Block: 128 threads. SCRATCH=0.
 struct Glm5NextDsaSnapBatchArgs {
-  static constexpr int kMaxSlots = 16;
-  float* tail_k[kMaxSlots];
-  float* tail_gate[kMaxSlots];
-  uint16_t* kpool_bf16[kMaxSlots];
-  uint8_t* snap_mla_base[kMaxSlots];
-  int off[kMaxSlots];
-  int tc[kMaxSlots];
-  int pos0[kMaxSlots];
-  int max_blocks[kMaxSlots];
-  int saved_tail_block[kMaxSlots];
-  int max_drafts_cap[kMaxSlots];
+  static constexpr int kMaxSnapSlots = 16;
+  float* tail_k[kMaxSnapSlots];
+  float* tail_gate[kMaxSnapSlots];
+  uint16_t* kpool_bf16[kMaxSnapSlots];
+  uint8_t* snap_mla_base[kMaxSnapSlots];
+  int off[kMaxSnapSlots];
+  int tc[kMaxSnapSlots];
+  int pos0[kMaxSnapSlots];
+  int max_blocks[kMaxSnapSlots];
+  int saved_tail_block[kMaxSnapSlots];
+  int max_drafts_cap[kMaxSnapSlots];
 };
 
 __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel(

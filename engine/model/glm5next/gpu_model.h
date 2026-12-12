@@ -3139,7 +3139,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
         Glm5NextDsaSnapBatchArgs sargs{};
         size_t snap_step_stride = 0u, aligned_tail_b = 0u, aligned_pool_b = 0u;
         int n_saved_blks = 0;
-        const bool can_batch_snap = (B <= Glm5NextDsaSnapBatchArgs::kMaxSlots && kpool <= kDsaMaxKpool);
+        const bool can_batch_snap = (B <= Glm5NextDsaSnapBatchArgs::kMaxSnapSlots && kpool <= kDsaMaxKpool);
         for (int b = 0; b < B; ++b) {
           auto& st = *states[static_cast<size_t>(b)];
           auto& st_mla = st.mla[static_cast<size_t>(l)];
