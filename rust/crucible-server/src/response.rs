@@ -117,6 +117,11 @@ pub fn should_split_thinking(chat: bool, enable_thinking: bool, glm5next: bool) 
     chat && (enable_thinking || glm5next)
 }
 
+pub(crate) fn opens_thinking(request: &Request, glm5next: bool) -> bool {
+    request.in_thinking != Some(false)
+        && should_split_thinking(request.kind == "chat", request.enable_thinking, glm5next)
+}
+
 fn tool_request(request: &Request) -> ToolRequest {
     ToolRequest {
         tools: request.tools.clone(),
@@ -157,8 +162,7 @@ impl CompletionResponse {
             _ => None,
         };
         let inkling = (chat && service.tokenizer.flag("inkling2")).then(Box::default);
-        let mut think =
-            ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
+        let mut think = ThinkSplitter::new(opens_thinking(request, glm5next), think_end, end_id);
         if inkling.is_some() {
             // The Inkling parser reads the channel from each message, including the first one.
             think.thinking = false;

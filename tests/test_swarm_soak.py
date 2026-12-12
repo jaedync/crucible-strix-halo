@@ -154,6 +154,31 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class SwarmSoakUnitTest(unittest.TestCase):
+    def test_canary_requires_visible_text_or_a_valid_tool_action(self):
+        cfg = soak.SwarmConfig(output=Path("canary.json"))
+        call = dict(id="c1", type="function", function=dict(name="read", arguments="{}"))
+        for content, calls, valid in [("", [], False), (" \n", [], False), ("", [{}], False),
+                                      ("OK", [], True), ("", [call], True)]:
+            with self.subTest(content=content, calls=calls):
+                stats = soak._SwarmStats()
+                reply = dict(status=200, error=None, content=content, reasoning="plan", tool_calls=calls)
+                with mock.patch.object(soak, "post_chat_stream", return_value=reply):
+                    for _ in range(2):
+                        soak.run_canary(cfg, "glm-5.3-flash", stats)
+                self.assertEqual(stats.canary_probes, 2)
+                self.assertEqual(stats.canary_drifts, 0 if valid else 2)
+                self.assertEqual(stats.canary_baseline is not None, valid)
+
+    def test_canary_compares_actions_not_server_generated_ids(self):
+        cfg = soak.SwarmConfig(output=Path("canary.json"))
+        stats = soak._SwarmStats()
+        for index, name in enumerate(["read", "read", "list"]):
+            call = dict(id=f"c{index}", type="function", function=dict(name=name, arguments="{}"))
+            reply = dict(status=200, error=None, content="", reasoning="", tool_calls=[call])
+            with mock.patch.object(soak, "post_chat_stream", return_value=reply):
+                soak.run_canary(cfg, "glm-5.3-flash", stats)
+        self.assertEqual(stats.canary_drifts, 1)
+
     def test_make_png_produces_valid_png_data_url(self):
         url = soak.make_png_data_url(width=64, height=48, seed=7)
         self.assertTrue(url.startswith("data:image/png;base64,"))
