@@ -6,6 +6,7 @@
 // calls plus sync and launch latency.
 #pragma once
 
+#include "spec_span.h"
 #include <array>
 #include <cstdio>
 #include <vector>
@@ -61,8 +62,8 @@ struct SpecSteps {
     const bool mtp = !margins_.empty() && margins_[0] >= 0.f;
     for (int k = 0; mtp && k < depth && k < (int)margins_.size() && k <= a; ++k) {
       const int b = MarginBucket(margins_[k]);
-      ++margin_n_[std::min(k, kMaxRows - 1)][b];
-      if (k < a) ++margin_ok_[std::min(k, kMaxRows - 1)][b];
+      ++margin_n_[std::min(k, crucible::kSpecSpanMax - 1)][b];
+      if (k < a) ++margin_ok_[std::min(k, crucible::kSpecSpanMax - 1)][b];
     }
     margins_.clear();
   }
@@ -89,7 +90,7 @@ struct SpecSteps {
     std::fprintf(f, "steps %ld: wall %.3f ms/step, host gap %.3f ms/step\n", steps_,
                  step_wall_ / steps_, gap_ / steps_);
     for (int k = 0; k < kKinds; ++k)
-      for (int r = 0; r <= kMaxRows; ++r) {
+      for (int r = 0; r <= crucible::kSpecSpanMax; ++r) {
         const Cell& c = cells_[k][r];
         if (c.calls == 0) continue;
         std::fprintf(f, "  %-9s R=%d calls %5ld  gpu %8.3f ms/call  wall %8.3f ms/call  %.3f ms/step\n",
@@ -100,7 +101,7 @@ struct SpecSteps {
       for (long v : row) any += v;
     if (any) {
       std::fprintf(f, "  accept rate by margin bucket <1 <2 <3 <4 <6 <8 <12 >=12 (count)\n");
-      for (int k = 0; k < kMaxRows; ++k) {
+      for (int k = 0; k < crucible::kSpecSpanMax; ++k) {
         long n = 0;
         for (long v : margin_n_[k]) n += v;
         if (!n) continue;
@@ -111,7 +112,7 @@ struct SpecSteps {
         std::fprintf(f, "\n");
       }
     }
-    for (int d = 1; d <= kMaxRows; ++d) {
+    for (int d = 1; d <= crucible::kSpecSpanMax; ++d) {
       long tot = 0;
       for (long v : by_depth_[d]) tot += v;
       if (tot == 0) continue;
@@ -139,9 +140,9 @@ struct SpecSteps {
 
   bool on_ = false;
   std::vector<hipEvent_t> events_;
-  std::array<std::array<Cell, kMaxRows + 1>, kKinds> cells_{};
-  std::array<std::array<long, kMaxRows + 1>, kMaxRows + 1> by_depth_{};
-  std::array<std::array<long, 8>, kMaxRows> margin_n_{}, margin_ok_{};
+  std::array<std::array<Cell, crucible::kSpecSpanMax + 1>, kKinds> cells_{};
+  std::array<std::array<long, crucible::kSpecSpanMax + 1>, crucible::kSpecSpanMax + 1> by_depth_{};
+  std::array<std::array<long, 8>, crucible::kSpecSpanMax> margin_n_{}, margin_ok_{};
   std::vector<float> margins_;
   double call_t0_ = 0, step_t0_ = -1, step_gpu_ = 0, step_wall_ = 0, gap_ = 0;
   long steps_ = 0;

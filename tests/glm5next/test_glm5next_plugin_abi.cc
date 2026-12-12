@@ -225,8 +225,14 @@ int main(int argc, char** argv) {
     CHECK(p.serve_command(srv, ping.data(), ping.size()) == CRUCIBLE_OK);
     CHECK(lines.size() == 2 && lines[1].find("\"op\":\"ping\"") != std::string::npos);
 
-    // Phase 2A batch-v1 open + close + recoverable image error validation on host plugin.
-    const std::string open_ok = R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":4}})";
+    for (const std::string field : {R"("lookup":-1)", R"("lookup":8)", R"("lookup_min":0)", R"("lookup_min":33)"}) {
+      const std::string invalid = R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],)" + field + "}}";
+      CHECK(p.serve_command(srv, invalid.data(), invalid.size()) == CRUCIBLE_OK);
+      CHECK(lines.size() == 4 && lines[2].find("\"event\":\"error\"") != std::string::npos);
+      lines.resize(2);
+    }
+    const std::string open_ok =
+        R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":4,"spec":3,"lookup":7,"lookup_min":8}})";
     CHECK(p.serve_command(srv, open_ok.data(), open_ok.size()) == CRUCIBLE_OK);
     CHECK(lines.size() == 4 && lines[2].find("\"event\":\"opened\"") != std::string::npos &&
           lines[3].find("\"op\":\"open\"") != std::string::npos);

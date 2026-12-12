@@ -15,11 +15,13 @@ struct Metrics {
 
 struct Engine {
   int context = 64, resets = 0, mtp_base = 0, mtp_resets = 0;
+  int span = kMaxRows;
+  int SpanRows() const { return span; }
   void ResetMtp() { ++mtp_resets; }
   bool sparse = false, identical = false;
   float stale_margin = 2;
   std::vector<int> history;
-  std::vector<float> hidden = std::vector<float>(kMaxRows * kWide);
+  std::vector<float> hidden = std::vector<float>(kSpecSpanMax * kWide);
   std::vector<float> target, draft;
   std::vector<std::pair<size_t, std::vector<int>>> verifies;  // (history length before, rows) of each Forward
   RetainedPrefix retained;
@@ -57,6 +59,7 @@ struct Engine {
     return std::vector<int>(rows, 0);
   }
   std::vector<int> Mtp(const float* stacks, const int* tokens, int rows, int mpos, bool score = true) {
+    assert(rows <= kMaxRows);
     for (int r = 0; r < rows && size_t(mtp_base + mpos + r) < history.size(); ++r)
       assert(stacks[r * kWide] == history[mtp_base + mpos + r]);
     for (int r = 0; r < rows; ++r) hidden[r * kWide] = tokens[r];
@@ -65,6 +68,24 @@ struct Engine {
       draft = sparse ? std::vector<float>{row[0], row[2]} : std::vector<float>(row.begin(), row.end());
     }
     return std::vector<int>(rows, 0);
+  }
+  bool compact = false;
+  int compact_targets = 0, compact_drafts = 0;
+  using Rows = std::vector<std::vector<sampling::Candidate>>;
+  Rows TargetShortlist(int rows, int first, int k) {
+    if (k == 1) return {};
+    assert(compact && k == 2);
+    Rows out;
+    for (int i = 0; i < rows; ++i)
+      out.push_back(sampling::TopCandidates(std::span(target).subspan((first + i) * 3, 3), {}, k));
+    // Some rows require a full read. Test both paths in one request.
+    return ++compact_targets % 3 ? out : Rows{};
+  }
+  Rows DraftShortlist(int rows, int k) {
+    assert(compact && k == 2);
+    const auto [logits, map] = DraftLogits(rows);
+    ++compact_drafts;
+    return {sampling::TopCandidates(logits, map, k)};
   }
   std::vector<float> CopyLogits(int rows, int first = 0) const {
     assert(target.size() >= size_t(rows + first) * 3);
@@ -130,7 +151,96 @@ static void PenalizedRuns() {
   }
 }
 
+static void ShortlistRuns() {
+  Engine engine;
+  Metrics metrics;
+  std::vector<float> stacks((kMaxRows + 1) * kWide), carry(kWide);
+  const auto copy = [](float* dst, const float* src, size_t n) { std::copy_n(src, n, dst); };
+  const std::vector<int> prompt{0, 1, 2, 1};
+  SampledGenerationOptions o;
+  o.n = 48;
+  o.sampling.temperature = .8;
+  o.sampling.top_k = 2;
+  o.sampling.top_p = .95;
+  auto run = [&] { return GenerateSampled(engine, prompt, o, stacks.data(), carry.data(), copy, [](int) {}, metrics); };
+  for (int seed = 0; seed < 24; ++seed) {
+    o.sampling.seed = seed;
+    engine.sparse = seed % 2;
+    o.spec = 0;
+    engine.compact = false;
+    const auto expected = run();
+    o.spec = 7;
+    engine.compact = true;
+    assert(run().ids == expected.ids);
+    assert(engine.compact_targets > 0 && engine.compact_drafts > 0);
+    int rows = 0;
+    const int before = engine.compact_targets;
+    o.target_trace = [&](std::span<const float> row) { assert(row.size() == 3); ++rows; };
+    assert(run().ids == expected.ids && rows == o.n && engine.compact_targets == before);
+    o.target_trace = {};
+  }
+}
+
+// Simulate rejection after each possible prefix of a wide verify. The KV
+// pass may overwrite all scratch, including the rows we must retain.
+static void RetainWidePrefix() {
+  struct Clobber {
+    std::vector<float> hidden = std::vector<float>(kWide * kSpecSpanMax);
+    std::vector<int> warmed;
+    float* H() { return hidden.data(); }
+    void Mtp(const float* stacks, const int* tokens, int n, int pos, bool score) {
+      assert(pos == 11 && !score && n <= kMaxRows);
+      for (int i = 0; i < n; ++i) assert(stacks[i * kWide] == tokens[i]);
+      warmed.assign(tokens, tokens + n);
+      std::fill(hidden.begin(), hidden.end(), -1.f);
+    }
+  };
+  const auto copy = [](float* dst, const float* src, size_t n) { std::copy_n(src, n, dst); };
+  for (int keep = 1; keep <= kSpecSpanMax; ++keep) {
+    Clobber engine;
+    std::vector<float> stack(kWide * kMaxRows);
+    std::vector<int> tokens;
+    for (int i = 0; i < keep; ++i) {
+      tokens.push_back(91 - i);
+      std::fill_n(engine.H() + i * kWide, kWide, float(tokens.back()));
+    }
+    int pos = 11;
+    const int prefix = HoldVerifiedPairs(engine, stack.data(), tokens, pos, copy);
+    assert(prefix == std::max(keep - kMaxRows, 0));
+    assert(pos == 11 + prefix && engine.warmed == std::vector<int>(tokens.begin(), tokens.begin() + prefix));
+    for (int i = prefix; i < keep; ++i) {
+      const auto start = stack.begin() + (i - prefix) * kWide;
+      assert(std::all_of(start, start + kWide, [&](float x) { return x == tokens[i]; }));
+    }
+  }
+}
+
+static void WideCopies() {
+  Engine engine;
+  engine.span = 13;
+  engine.context = 192;
+  Metrics metrics;
+  std::vector<float> stack((kMaxRows + 1) * kWide), carry(kWide);
+  const auto copy = [](float* dst, const float* src, size_t n) { std::copy_n(src, n, dst); };
+  // The highest target logit after 0 is always token 0. A forced top-1 draw
+  // produces a full span and exercises the KV-only prefix before the next step.
+  const std::vector<int> prompt(32, 0);
+  SampledGenerationOptions o;
+  o.n = 89;
+  o.sampling.temperature = 0.8;
+  o.sampling.top_k = 1;
+  o.spec = o.lookup = 7;
+  auto run = [&] { return GenerateSampled(engine, prompt, o, stack.data(), carry.data(), copy, [](int) {}, metrics); };
+  const auto wide = run();
+  assert(wide.forwards == 7 && wide.lookup_accepted == 81);
+  o.spec = 0;
+  assert(run().ids == wide.ids);
+}
+
 int main() {
+  RetainWidePrefix();
+  WideCopies();
+  ShortlistRuns();
   PenalizedRuns();
   assert(SampledRawMargin(std::array<float, 3>{2, 2, -1}) == 0);
   assert(SampledRawMargin(std::array<float, 3>{-INFINITY, 2, -1}) == 3);

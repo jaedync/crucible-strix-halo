@@ -128,28 +128,66 @@ class LookupIndex {
     }
   }
   std::vector<int> Draft(int depth, int max_match = 32) const {
-    const int n = int(history_.size());
-    if (depth <= 0 || n <= min_) return {};
-    const auto head = heads_.find(Key(n));
-    if (head == heads_.end()) return {};
-    int best_length = min_ - 1, best_end = -1;
-    // Latest end first and a strict improvement, as in LookupDraft. A hash collision only adds a short match.
-    for (int end = head->second; end >= 0; end = previous_[end]) {
-      int length = 0;
-      while (length < std::min(max_match, end) && history_[end - length - 1] == history_[n - length - 1]) ++length;
-      if (length <= best_length) continue;
-      best_length = length;
-      best_end = end;
-      if (length == max_match) break;
-    }
-    if (best_end < 0) return {};
-    return {history_.begin() + best_end, history_.begin() + best_end + std::min(depth, n - best_end)};
+    if (depth <= 0) return {};
+    const auto [end, length] = Find(max_match, -1, int(history_.size()));
+    if (end < 0) return {};
+    return {history_.begin() + end, history_.begin() + end + std::min(depth, int(history_.size()) - end)};
+  }
+
+  // A neural first token can select an older occurrence of the same suffix. Neither the
+  // predicted token nor an overlapping LZ copy enters history until the target verifies it.
+  std::vector<int> Continue(int depth, int first = -1) const {
+    if (depth < 1) return {};
+    return Copy(Find(kMatchLimit, first, kProbeLimit), depth);
+  }
+
+  // A long match can replace the neural head. After a miss require stronger evidence
+  // until a verified copy succeeds again. Short matches still use the neural check.
+  std::vector<int> Direct(int depth) const {
+    if (depth < 2) return {};
+    const auto match = Find(kMatchLimit, -1, kProbeLimit);
+    if (match.length < direct_min_) return {};
+    return Copy(match, depth);
+  }
+  void ObserveCopy(int proposed, int accepted) {
+    if (proposed < 2) return;
+    if (accepted == proposed) direct_min_ = kTrusted;
+    else if (accepted * 2 < proposed) direct_min_ = kCautious;
   }
   bool Empty() const { return history_.empty(); }
   int Back() const { return history_.back(); }
   size_t Size() const { return history_.size(); }
 
  private:
+  static constexpr int kProbeLimit = 16, kMatchLimit = 32;
+  static constexpr int kTrusted = 12, kCautious = 24;
+  int direct_min_ = kTrusted;
+  struct Match { int end = -1, length = 0; };
+  Match Find(int max_match, int first, int probes) const {
+    const int n = int(history_.size());
+    if (n <= min_) return {};
+    const auto head = heads_.find(Key(n));
+    if (head == heads_.end()) return {};
+    Match best;
+    // Newest first. Check the entire suffix even on a hash hit.
+    for (int end = head->second; end >= 0 && probes-- > 0; end = previous_[end]) {
+      if (first >= 0 && history_[end] != first) continue;
+      int length = 0;
+      while (length < std::min(max_match, end) && history_[end - length - 1] == history_[n - length - 1]) ++length;
+      if (length < min_ || length <= best.length) continue;
+      best = {end, length};
+      if (length == max_match) break;
+    }
+    return best;
+  }
+  std::vector<int> Copy(Match match, int depth) const {
+    if (match.end < 0) return {};
+    const int period = int(history_.size()) - match.end;
+    std::vector<int> out;
+    out.reserve(depth);
+    for (int i = 0; i < depth; ++i) out.push_back(history_[match.end + i % period]);
+    return out;
+  }
   // FNV-1a over the min_match tokens before `end`.
   uint64_t Key(int end) const {
     uint64_t hash = 1469598103934665603ull;

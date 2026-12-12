@@ -167,6 +167,9 @@ inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_cont
   if (req.spec < 0 || req.spec > 16) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: spec depth out of range");
   }
+  if (req.lookup < 0 || req.lookup > 7 || req.lookup_min < 1 || req.lookup_min > 32) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: lookup must be in [0,7] and lookup_min in [1,32]");
+  }
   const uint64_t prompt_len = uint64_t(req.ids.size());
   const uint64_t need = req.max_tokens > 0 ? (prompt_len + uint64_t(req.max_tokens) - 1u) : prompt_len;
   if (prompt_len > uint64_t(slot_context) || need > uint64_t(slot_context)) {
@@ -576,8 +579,11 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
       (void)s.Real();
     } else if (key == "draft_head" || key == "rope") {
       (void)s.Str();
-    } else if (key == "mtp_prefix" || key == "draft_adapt" || key == "lookup" || key == "lookup_min" ||
-               key == "draft_detail") {
+    } else if (key == "lookup") {
+      req.lookup = ReadServeInt32(s, key.c_str());
+    } else if (key == "lookup_min") {
+      req.lookup_min = ReadServeInt32(s, key.c_str());
+    } else if (key == "mtp_prefix" || key == "draft_adapt" || key == "draft_detail") {
       (void)ReadServeInt32(s, key.c_str());
     } else if (key == "tenant") {
       if (saw_tenant || !s.Peek('"')) {

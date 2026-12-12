@@ -1577,7 +1577,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
   std::vector<int> Lookup(const State& s, int depth) const {
     if (!s.lookup || depth < 2) return {};
-    return s.history.Draft(std::min(s.lookup, depth));
+    return s.history.Continue(std::min(s.lookup, depth));
   }
   void Flush(State& s) {
     if (s.mtp_off || s.ctoks.size() <= size_t(kMaxRows)) return;
@@ -1704,8 +1704,19 @@ class BatchSpecDecoder : public BatchMtpSlots {
         const int copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap, room});
         if (s.lookup && (s.history.Empty() || s.history.Back() != last))
           throw std::logic_error("lookup history does not match the emitted tokens");
-        auto drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
-                              : GreedyDrafts(s, depth, copy_depth, p.lookup);
+        auto drafts = s.history.Direct(std::min(s.lookup, copy_depth));
+        if (!drafts.empty()) {
+          // A lead already in flight uses the same stream. The KV-only write supersedes it.
+          s.lead = 0;
+          const int rows = int(s.ctoks.size());
+          engine_.Mtp(stk_[s.slot], s.ctoks.data(), rows, s.mpos, false);
+          s.mpos += rows;
+          p.lookup = true;
+          crucible::TrimDrafts(drafts, s.stops, copy_depth);
+        } else {
+          drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
+                           : GreedyDrafts(s, depth, copy_depth, p.lookup);
+        }
         if (s.grammar) CutConstrained(s, drafts);
         p.input.insert(p.input.end(), drafts.begin(), drafts.end());
         p.consumed = true;
@@ -1821,7 +1832,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     constexpr float kWideChainMinYield = 0.22f;
     for (Chain& c : chains) {
       State& s = *c.s;
-      auto copied = Lookup(s, c.copy_depth);
+      auto copied = s.history.Continue(std::min(s.lookup, c.copy_depth), c.drafts.front());
       Proposal& p = s.proposal;
       if (copied.size() > 1 && copied.front() == c.drafts.front()) {
         p.lookup = true;
@@ -1921,8 +1932,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     std::vector<int> drafts{led ? Timed(s, [&] { return engine_.MtpLeadWait(epoch).token; })
                                 : Timed(s, [&] { return engine_.Mtp(stk, s.ctoks.data(), rc, s.mpos, true, false); })[rc - 1]};
     s.mpos += rc;
-    auto copied = Lookup(s, copy_depth);
-    if (copied.size() > 1 && copied.front() == drafts.front()) {
+    auto copied = s.history.Continue(std::min(s.lookup, copy_depth), drafts.front());
+    if (copied.size() > 1) {
       lookup = true;
       crucible::TrimDrafts(copied, s.stops, copy_depth);
       return copied;
@@ -1954,43 +1965,42 @@ class BatchSpecDecoder : public BatchMtpSlots {
   std::vector<int> SampledDrafts(State& s, int depth, int copy_depth, uint64_t next, bool& lookup) {
     float* stk = stk_[s.slot];
     const int rows = int(s.ctoks.size());
-    auto copied = Lookup(s, copy_depth);
     Timed(s, [&] { engine_.Mtp(stk, s.ctoks.data(), rows, s.mpos, true); });
     s.mpos += rows;
     // A penalized draft sees the emitted tokens and the drafts before it, as its verify row does (chain.Add).
     crucible::sampling::ProvisionalTokens chain(s.penalties);
     bool draft_thinking = s.in_thinking;
-    const auto draw = [&](const std::vector<float>& logits, const std::vector<int>& mapping, uint64_t position) {
+    const auto draw = [&](int count, uint64_t position) {
       const auto& active = crucible::sampling::ActiveSampling(s.sampling, s.output_sampling, draft_thinking);
-      const int token = crucible::sampling::Draw(logits, active, s.penalties, position, mapping);
-      if (draft_thinking && s.think_end_id >= 0 && token == s.think_end_id) draft_thinking = false;
-      return token;
+      const auto pick = crucible::SampledDraftPick(engine_, count, active, s.penalties, position);
+      if (draft_thinking && s.think_end_id >= 0 && pick.first == s.think_end_id) draft_thinking = false;
+      return pick;
     };
-    const auto [first_logits, first_mapping] = engine_.DraftLogits(rows);
-    std::vector<int> drafts{draw(first_logits, first_mapping, next)};
-    if (copied.size() > 1 && copied.front() == drafts.front()) {
+    const auto [first, margin] = draw(rows, next);
+    std::vector<int> drafts{first};
+    auto copied = s.history.Continue(std::min(s.lookup, copy_depth), first);
+    if (copied.size() > 1) {
       lookup = true;
       crucible::TrimDrafts(copied, s.stops, copy_depth);
       return copied;
     }
     if (s.value)
-      return ValueChain(s, s.sampled_cal, drafts.front(), SampledRawMargin(first_logits), depth, [&](int k, int previous) {
+      return ValueChain(s, s.sampled_cal, first, margin, depth, [&](int k, int previous) {
         CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
         Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &previous, 1, s.mpos + k - 1); });
         chain.Add(previous);
-        const auto [logits, mapping] = engine_.DraftLogits(1);
-        return std::pair<int, float>{draw(logits, mapping, next + uint64_t(k)), SampledRawMargin(logits)};
+        return draw(1, next + uint64_t(k));
       });
-    float confidence = SampledDepthConfidence(SampledRawMargin(first_logits));
+    float confidence = SampledDepthConfidence(margin);
     for (int k = 1; k < depth; ++k) {
       if (confidence * 0.75f < s.draft_q || crucible::IsStopToken(s.stops, drafts.back())) break;
       CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
       Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &drafts.back(), 1, s.mpos + k - 1); });
-      const auto [logits, mapping] = engine_.DraftLogits(1);
-      confidence *= SampledDepthConfidence(SampledRawMargin(logits));
-      if (confidence < s.draft_q) break;
       chain.Add(drafts.back());
-      drafts.push_back(draw(logits, mapping, next + drafts.size()));
+      const auto [token, next_margin] = draw(1, next + drafts.size());
+      confidence *= SampledDepthConfidence(next_margin);
+      if (confidence < s.draft_q) break;
+      drafts.push_back(token);
     }
     return drafts;
   }
@@ -2031,6 +2041,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (!shortlists_) shortlists_.reset(Scratch<sampling::Shortlist>(kPackedRows));
     const auto rows = sampling::CollectShortlists(engine_.logits() + size_t(first) * kVocab, kVocab,
                                                  greedy.first(p.input.size()), o, p.next, shortlists_.get());
+    engine_.CheckLogitRead();
     return sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t r) {
       if (auto token = sampling::ShortlistDraw(rows[r], o, p.next + r)) return *token;
       return sampling::KeyedDraw(engine_.CopyLogits(1, first + int(r)), o, p.next + r, {});
@@ -2050,18 +2061,27 @@ class BatchSpecDecoder : public BatchMtpSlots {
     const int depth = int(p.input.size()) - 1;
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
     std::vector<float> logits;
-    const bool sampled = s.ActiveSampling().HostDraw();
-    // A rejected draft invalidates the rest of its span. Avoid reading those rows or a certified winner.
-    const bool lazy_penalties = p.packed_draw && !s.grammar && s.ActiveSampling().temperature == 0;
+    const auto& o = s.ActiveSampling();
+    const bool sampled = o.HostDraw();
+    const bool independent = !s.grammar && !s.output_sampling && !o.Penalized() && o.temperature > 0;
     const size_t vocab = size_t(engine_.Vocabulary());
     const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
+    if (independent && sampling::UseShortlist(o)) {
+      auto compact = sampling::TargetCandidates(engine_, o, depth + 1, first);
+      if (!compact.empty()) {
+        verified = sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t row) {
+          return sampling::FromShortlist(std::move(compact[row]), o).KeyedSample(o.seed, p.next + row);
+        });
+      }
+    }
 #ifndef QWEN4_MODEL_TARGET
-    const auto& o = s.ActiveSampling();
-    if (!s.grammar && !s.output_sampling && !o.Penalized() && o.temperature > 0 && !o.top_k &&
-        !mtp_overlapped && vocab == kVocab && !NumericsExact())
+    else if (independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
       verified = ShortlistVerify(p, first, greedy, o);
+    }
 #endif
+    // A rejected draft invalidates the rest of its span. Copy only rows that can change the winner.
+    const bool lazy_penalties = p.packed_draw && !s.grammar && o.temperature == 0;
     if (sampled && !lazy_penalties && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
@@ -2080,7 +2100,10 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.proposed += depth;
     s.accepted += accepted;
     s.tally.Round(std::span<const int>(p.input).subspan(1), accepted, verified.back(), p.lookup);
-    if (p.lookup) s.lookup_accepted += accepted;
+    if (p.lookup) {
+      s.lookup_accepted += accepted;
+      s.history.ObserveCopy(depth, accepted);
+    }
     if (s.value && !p.lookup && depth > 0) (sampled ? s.sampled_cal : s.greedy_cal).Observe(s.buckets, depth, accepted);
     Emit(s, verified);
     if (s.mtp_off) return verified;

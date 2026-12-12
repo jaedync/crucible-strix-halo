@@ -391,10 +391,11 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
     const crucible::DraftCosts draft_costs = crucible::DraftCosts::ForTarget();
     crucible::DraftCalibration draft_cal = crucible::DraftCalibration::ForTarget();
     std::vector<int> draft_buckets;
+    const int copy_span = crucible::CopyDepth(eng, lookup, !o.conversation);
     while ((int)gen.size() < n && !res.stopped) {
       const int rc = (int)ctoks.size();
       const size_t base = eng.Length();
-      const int limit = BoundedDraftDepth(std::max(spec, lookup), ctx, (int)base, mpos, rc);
+      const int limit = BoundedDraftDepth(std::max(spec, copy_span), ctx, (int)base, mpos, rc);
       if (limit == 0) {
         // Commit pending DeltaNet rows once before the serial fallback.
         gen.push_back(eng.Forward(&gen.back(), 1, replay, 1)[0]);
@@ -422,7 +423,18 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       const int max_chain = std::min({spec, limit, room});
       draft_buckets.clear();
       bool use_lookup = false;
-      std::vector<int> drafts;
+      const int copy_depth = std::min({lookup, limit, room});
+      std::vector<int> drafts = history.Direct(std::min({copy_span, limit, room}));
+      if (!drafts.empty()) {
+        // Populate the MTP cache even when a long suffix makes the scored head redundant.
+        st.Begin();
+        eng.Mtp(stk, ctoks.data(), rc, mpos, false);
+        st.End(SpecSteps::kMtpFirst, rc);
+        mpos += rc;
+        use_lookup = true;
+        st.Margin(0, -1.f);
+        ++res.lookup_steps;
+      }
       // Fixed-depth GPU-resident MTP chain (single D2H sync) when no per-step margin stop or lookup applies.
       const bool fixed_gpu_chain =
           max_chain > 1 && o.draft_value == 0 && o.draft_q == 0.f && o.draft_margin == 0.f && lookup == 0 &&
@@ -443,8 +455,8 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
         st.End(SpecSteps::kMtpFirst, rc);
         st.Margin(0, eng.DraftMargin());
         mpos += rc;
-        std::vector<int> copied = history.Draft(std::min({lookup, limit, room}));
-        use_lookup = copied.size() > 1 && copied.front() == drafts.front();
+        std::vector<int> copied = history.Continue(copy_depth, drafts.front());
+        use_lookup = copied.size() > 1;
         if (use_lookup) {
           st.Margin(0, -1.f);  // lookup drafts carry no MTP margin
           drafts = copied;
@@ -515,14 +527,17 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
         CopyRows(eng, stk, 0, a, 1);
         ctoks = {ys[a]};
       } else {
-        CopyRows(eng, stk, 0, 0, a + 1);
-        ctoks.assign(ys.begin(), ys.begin() + a + 1);
+        const int prefix = crucible::HoldVerifiedPairs(eng, stk, std::span(ys).first(a + 1), mpos, copy);
+        ctoks.assign(ys.begin() + prefix, ys.begin() + a + 1);
       }
       const size_t first = gen.size();
       gen.insert(gen.end(), ys.begin(), ys.begin() + a + 1);
       if (lookup) history.Append(std::span<const int>(ys.data(), a + 1));
       eng.ObserveDraft(ys.data(), a + 1);
-      if (use_lookup) res.lookup_accepted += a;
+      if (use_lookup) {
+        res.lookup_accepted += a;
+        history.ObserveCopy(depth, a);
+      }
       replay = a;
       if (save_tail) {
         tail.mpos = mpos; tail.replay = replay; tail.next_id = ys[a];

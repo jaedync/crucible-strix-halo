@@ -71,6 +71,7 @@ struct OpenRequest {
   std::string cache_control = "auto";
   int cache_prefix_tokens = 0, shared_prefix_tokens = 0;
   int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
+  int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
 };
 
 struct Event {

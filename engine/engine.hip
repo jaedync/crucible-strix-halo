@@ -18,6 +18,7 @@
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
+#include "runtime/sampling_topk_gpu.h"
 #include "runtime/draft_accept.h"
 #include "runtime/retained_prefix.h"
 #include "runtime/layer_loop.h"
@@ -1153,13 +1154,36 @@ class Engine {
     }, [] { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
   }
 
-  std::vector<float> CopyLogits(int rows, int first = 0) const {
-    if (rows < 1 || first < 0 || rows + first > kPackedRows)
+  const float* TargetLogits(int rows, int first) const {
+    if (rows < 1 || first < 0 || rows > kPackedRows - first)
       throw std::runtime_error("invalid sampling logit rows");
     const bool from_overlap =
         overlap_ && overlap_logits_.Matches(sequence_, sequence_->hist.size(), rows, first, kMaxRows);
     const float* base = from_overlap ? overlap_->Logits() : logits_;
-    const float* host = HostLogits(base + size_t(first) * kVocab, size_t(rows) * kVocab);
+    return base + size_t(first) * kVocab;
+  }
+  sampling::CandidateRows TargetShortlist(int rows, int first, int k) {
+    auto result = shortlist_.Select(TargetLogits(rows, first), rows, kVocab, kVocab, k);
+    CheckLogitRead();
+    return result;
+  }
+  bool IndividualDraft() const {
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_draft_active_ && bf16_draft_dense_) return true;
+#endif
+    return draft_dense_ != nullptr;
+  }
+  sampling::CandidateRows DraftShortlist(int rows, int k) {
+    const bool individual = IndividualDraft();
+    const int vocab = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
+    if (rows < 1 || rows > kMaxRows || vocab < 1) throw std::runtime_error("invalid sampled draft head");
+    const int first = draft_last_only_ ? 0 : rows - 1;
+    auto result = shortlist_.Select(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, k, draft_blocks_, individual);
+    CheckLogitRead();
+    return result;
+  }
+  std::vector<float> CopyLogits(int rows, int first = 0) const {
+    const float* host = HostLogits(TargetLogits(rows, first), size_t(rows) * kVocab);
     return {host, host + size_t(rows) * kVocab};
   }
   // One staging buffer for sampled logits: a pinned allocation and free per copy cost more than the copy.
@@ -1167,6 +1191,11 @@ class Engine {
     if (logit_host_.size() < size_t(kPackedRows) * kVocab) logit_host_.resize(size_t(kPackedRows) * kVocab);
     if (count > logit_host_.size()) throw std::runtime_error("invalid sampling logit count");
     HIP_OK(hipMemcpy(logit_host_.data(), device, count * sizeof(float), hipMemcpyDeviceToHost));
+    CheckLogitRead();
+    return logit_host_.data();
+  }
+  // Check the producer only after the device-to-host transfer has completed.
+  void CheckLogitRead() const {
     if (uma_ple_ring_) {
       const uint32_t err = uma_ple_ring_->ErrorFlag();
       if (err != 0u) {
@@ -1174,17 +1203,12 @@ class Engine {
         std::abort();
       }
     }
-    return logit_host_.data();
   }
 
   // Selected draft columns can change after ObserveDraft(). Snapshot the actual
   // mapping with the logits, not the original selection or the next selection.
   std::pair<std::vector<float>, std::vector<int>> DraftLogits(int rows) const {
-#ifdef QWEN4_MODEL_TARGET
-    const bool individual = draft_dense_ != nullptr || (bf16_draft_active_ && bf16_draft_dense_);
-#else
-    const bool individual = draft_dense_ != nullptr;
-#endif
+    const bool individual = IndividualDraft();
     const int vocabulary = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
     const int first = draft_last_only_ ? 0 : rows - 1;
     if (rows < 1 || rows > kMaxRows || vocabulary < 1)
@@ -4158,6 +4182,7 @@ class Engine {
     loop_pass_ = 0;
   }
   float *eple_, *kv_, *logits_, *partial_, *scores_, *qsa_scratch_;
+  sampling::GpuShortlist shortlist_;
   mutable PinnedVector<float> logit_host_;
   __half* xh_;
   int *tok_, *ids_, *sel_, *nsel_, *sel_moe_, *map_;
