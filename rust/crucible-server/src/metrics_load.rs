@@ -65,24 +65,35 @@ pub fn count_token(turn: &mut Dict, token_id: i64, markers: [i64; 3]) {
         "answer_tokens"
     };
     // A counter must never fail a request.
-    if let Ok(count) = add(turn.get(key).unwrap_or(&Value::Int(0)), &Value::Int(1)) {
-        turn.insert(key.into(), count);
+    let _ = increment(turn, key);
+}
+
+/// Keep the existing key on every step after the first.
+pub(crate) fn increment(turn: &mut Dict, key: &str) -> Py<()> {
+    if let Some(value) = turn.get_mut(key) {
+        *value = add(value, &Value::Int(1))?;
+    } else {
+        turn.insert(key.into(), Value::Int(1));
     }
+    Ok(())
 }
 
 /// count_pass(turn, decoders, rows): one decode pass that served the turn: how many decoders it held and how many
 /// rows it asked for.
 pub fn count_pass(turn: &mut Dict, decoders: i64, rows: i64) {
+    // Update all three or none, including on a malformed counter or integer overflow.
+    let counts = turn.get_disjoint_mut(TURN_COUNTS);
     let more = [1, decoders, rows];
-    let counts: Py<Vec<Value>> = TURN_COUNTS
-        .iter()
-        .zip(more)
-        .map(|(key, more)| add(turn.get(*key).unwrap_or(&Value::Int(0)), &Value::Int(more)))
-        .collect();
-    // A counter must never fail a request.
-    if let Ok(counts) = counts {
-        for (key, count) in TURN_COUNTS.iter().zip(counts) {
-            turn.insert((*key).into(), count);
+    let mut next = [Value::Null, Value::Null, Value::Null];
+    for (i, value) in counts.iter().enumerate() {
+        let Ok(sum) = add(value.as_deref().unwrap_or(&Value::Int(0)), &Value::Int(more[i])) else { return };
+        next[i] = sum;
+    }
+    if let [Some(a), Some(b), Some(c)] = counts {
+        [*a, *b, *c] = next;
+    } else {
+        for (key, count) in TURN_COUNTS.into_iter().zip(next) {
+            turn.insert(key.into(), count);
         }
     }
 }

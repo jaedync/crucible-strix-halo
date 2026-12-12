@@ -189,6 +189,23 @@ fn run_turn(enabled: bool) -> (Value, Value, Vec<Value>) {
 }
 
 #[test]
+fn a_completion_sink_can_read_the_final_turn() {
+    struct Inspect(Arc<SchedJob>, std::sync::atomic::AtomicBool);
+    impl super::lines::LineSink for Inspect {
+        fn emit(&self, _: &str) {
+            let turn = self.0.turn.try_lock().expect("sink called under turn lock");
+            assert!(turn.contains_key("t_done"));
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let job = job_with_turn("{}");
+    let sink = Arc::new(Inspect(job.clone(), Default::default()));
+    let state = Shared::new(EngineConfig::default(), Arc::new(super::clock::SystemClock), sink.clone());
+    state.stamp(&job, v(r#"{"event":"done","finish_reason":"stop","completion_tokens":1,"prompt_tokens":3}"#));
+    assert!(sink.1.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
 fn test_line_without_opt_in_and_unchanged_events() {
     let (token, done, lines) = run_turn(false);
     assert!(same(Some(&token), r#"{"event": "token", "id": 5}"#));

@@ -1,6 +1,7 @@
 //! server/backend.py: Job. One engine request: its payload, its bounded client event queue, its cancel flag, and the
 //! scheduler's turn record (metrics.new_turn).
 use super::lines;
+use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
 use crucible_chat::{Dict, Value};
@@ -14,7 +15,7 @@ pub trait PixelFiles: Send + Sync {
 
 /// server/backend.py: Job
 pub struct SchedJob {
-    pub payload: Dict,
+    pub payload: Payload,
     pub events: BoundedQueue<Value>,
     pub cancelled: Event,
     pub turn: Mutex<Dict>,
@@ -58,8 +59,12 @@ impl JobParts {
 
 impl SchedJob {
     pub fn from_parts(parts: JobParts) -> Arc<SchedJob> {
+        Self::with_prompt(parts, None)
+    }
+
+    pub(super) fn with_prompt(parts: JobParts, prompt: Option<Prompt>) -> Arc<SchedJob> {
         let job = Arc::new(SchedJob {
-            payload: parts.payload,
+            payload: Payload { fields: parts.payload, prompt },
             events: BoundedQueue::new(parts.capacity),
             cancelled: Event::new(),
             turn: Mutex::new(parts.turn),
@@ -133,22 +138,25 @@ impl SchedJob {
     // ---- payload reads (the worker's own payload, so a missing key reads as the Python default of the test jobs)
 
     pub fn ids_len(&self) -> i64 {
-        match self.payload.get("ids") {
+        if let Some(prompt) = &self.payload.prompt {
+            return prompt.len();
+        }
+        match self.payload.fields.get("ids") {
             Some(Value::List(ids)) => ids.len() as i64,
             _ => 0,
         }
     }
 
     pub fn max_tokens(&self) -> i64 {
-        lines::int_of(self.payload.get("max_tokens")).unwrap_or(0)
+        lines::int_of(self.payload.fields.get("max_tokens")).unwrap_or(0)
     }
 
     pub fn spec(&self) -> i64 {
-        lines::int_of(self.payload.get("spec")).unwrap_or(0)
+        lines::int_of(self.payload.fields.get("spec")).unwrap_or(0)
     }
 
     pub fn loop_passes(&self) -> i64 {
-        lines::int_of(self.payload.get(crate::looped::ENGINE_FIELD)).unwrap_or(0)
+        lines::int_of(self.payload.fields.get(crate::looped::ENGINE_FIELD)).unwrap_or(0)
     }
 
     pub fn loop_banks_needed(&self) -> i64 {
@@ -157,7 +165,7 @@ impl SchedJob {
 
     /// token in payload["stop_ids"]
     pub fn is_stop(&self, token: i64) -> bool {
-        match self.payload.get("stop_ids") {
+        match self.payload.fields.get("stop_ids") {
             Some(Value::List(ids)) => ids.iter().any(|v| lines::int_of(Some(v)) == Some(token)),
             _ => false,
         }

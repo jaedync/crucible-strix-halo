@@ -277,6 +277,87 @@ fn test_packed_op_switch() {
     ));
 }
 
+#[test]
+fn build_runs_outside_admission_and_queue_limits_still_apply() {
+    use std::sync::{OnceLock, Weak};
+    #[derive(Default)]
+    struct Checked(OnceLock<Weak<Shared>>);
+    impl super::clock::Clock for Checked {
+        fn monotonic(&self) -> f64 {
+            0.
+        }
+        fn now(&self) -> f64 {
+            let shared = self.0.get().unwrap().upgrade().unwrap();
+            if shared.jobs.qsize() == 0 {
+                assert!(shared.admission.try_lock().is_ok(), "job build holds admission");
+            }
+            0.
+        }
+    }
+    let clock = Arc::new(Checked::default());
+    let shared =
+        Arc::new(Shared::new(EngineConfig::default(), clock.clone(), Arc::new(super::lines::CaptureSink::default())));
+    clock.0.set(Arc::downgrade(&shared)).unwrap();
+    let first = batch_submit_for_test(&shared, &[1, 2], &request(8)).unwrap();
+    assert_eq!(first.ids_len(), 2);
+    lock(&shared.admission).limit = 10;
+    let barrier = std::sync::Barrier::new(16);
+    let req = request(8);
+    let count = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..16)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    match batch_submit_for_test(&shared, &[1, 2], &req) {
+                        Ok(_) => 1,
+                        Err(SchedError::Api(e)) if e.status == 503 => 0,
+                        Err(e) => panic!("{e:?}"),
+                    }
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).sum::<usize>()
+    });
+    assert_eq!(count, 4);
+    assert_eq!(shared.pending_tokens(), 10);
+    assert_eq!(shared.jobs.qsize(), 5);
+}
+
+#[test]
+fn prepared_open_and_stage_preserve_the_full_request_and_field_order() {
+    use super::backend::{build_job, dumps_line, LINE_WRAPPER_BYTES};
+    let mut s = scripted();
+    let shared = s.batch.shared.clone();
+    let ids: Vec<_> = (0..1024).map(|i| (i * 2459) % 248000).collect();
+    let mut req = request(8);
+    req.seed = u64::MAX;
+    let job = build_job(&shared, &ids, &req, &SubmitOptions::new()).unwrap();
+    let full = Value::Dict(job.payload.clone());
+    let expected = dumps_line(&full, false).unwrap();
+    let bound = expected.len() as i64 + LINE_WRAPPER_BYTES;
+    shared.config_mut().engine_line_bytes = Some(bound - 1);
+    assert!(matches!(build_job(&shared,&ids,&req,&SubmitOptions::new()), Err(SchedError::Api(e)) if e.status == 413));
+    shared.config_mut().engine_line_bytes = Some(bound);
+    let job = build_job(&shared, &ids, &req, &SubmitOptions::new()).unwrap();
+    s.link.respond(|cmd| match cmd.get("op").and_then(Value::as_str) {
+        Some("stage") => vec![v(r#"{"event":"staged","state":"none","tokens":0}"#), batch_end("stage")],
+        Some("open") => {
+            vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+        }
+        other => panic!("{other:?}"),
+    });
+    s.batch.stage_min_tokens = 1;
+    s.batch.stage_job = true;
+    s.batch.staged(&job, 0., false, 2, false).unwrap();
+    s.batch.free_contexts.push(2048);
+    s.batch.open(&job, 2048).unwrap();
+    let sent = lock(&s.link.sent);
+    let stage =
+        Value::Dict(crate::dict! {"op"=>"stage", "request"=>full.clone(), "position"=>2i64, "read"=>0i64,"job"=>1i64});
+    let open = Value::Dict(crate::dict! {"op"=>"open", "request_id"=>1i64, "request"=>full});
+    assert_eq!(*sent, vec![dumps_line(&stage, false).unwrap(), dumps_line(&open, false).unwrap()]);
+}
+
 fn window_backend(max_tokens: i64, stops: &str) -> Batch {
     let s = scripted();
     let mut batch = s.batch;
@@ -310,7 +391,7 @@ fn test_token_budget_rejects_before_queue() {
         Arc::new(super::clock::SystemClock),
         Arc::new(super::lines::CaptureSink::default()),
     );
-    lock(&shared.admission).1 = 2;
+    lock(&shared.admission).limit = 2;
     let refused = batch_submit_for_test(&shared, &[1, 2, 3], &request(8));
     assert!(matches!(refused, Err(SchedError::Api(e)) if e.status == 503));
     assert_eq!(shared.pending_tokens(), 0);

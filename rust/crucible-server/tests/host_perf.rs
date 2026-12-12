@@ -51,7 +51,10 @@ impl LineSink for Quiet {
 }
 
 fn tokenizer() -> NativeTokenizer {
-    let dir = std::env::temp_dir().join(format!("host-perf-{}", std::process::id()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("host-perf-{}-{id}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let mut vocab = vec![r#""a":0,"b":1,"Ġ":2,"Ċ":3,"Ã":4,"©":5"#.to_owned()];
     let mut special = vec![];

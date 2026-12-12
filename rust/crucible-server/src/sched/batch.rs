@@ -334,11 +334,12 @@ impl Batch {
     }
 
     /// self.process.stdin.write(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
-    fn send(&self, payload: &Dict) -> SchedResult<()> {
-        let line = super::backend::dumps_line(&Value::Dict(payload.clone()), false).ok_or_else(|| {
-            SchedError::Other { kind: "ValueError".into(), at: "batch_backend.py: json.dumps".into() }
+    fn send(&self, payload: &Value) -> SchedResult<()> {
+        let line = super::backend::dumps_line(payload, false).ok_or_else(|| SchedError::Other {
+            kind: "ValueError".into(),
+            at: "batch_backend.py: json.dumps".into(),
         })?;
-        self.link.send(&line)
+        self.link.send_owned(line)
     }
 
     fn next(&self) -> SchedResult<Value> {
@@ -421,7 +422,7 @@ impl Batch {
             }
             seen.push(token.unwrap_or_default());
         } else if kind == Some("done") {
-            let seen = tokens.get(&id).cloned().unwrap_or_default();
+            let seen = tokens.get(&id).map_or(&[][..], Vec::as_slice);
             let stopped = seen.last().is_some_and(|last| entry.job.is_stop(*last));
             let done = entry.count + seen.len() as i64;
             let invalid = seen.is_empty()
@@ -470,15 +471,13 @@ impl Batch {
         finished: &IndexSet<u64>,
         dead: &IndexSet<u64>,
     ) -> SchedResult<()> {
-        if STEP_OPS.contains(&op) || op == "prefill_batch" {
-            let mut covered: IndexSet<u64> = tokens.keys().copied().collect();
-            covered.extend(dead.iter().copied());
-            let wanted: IndexSet<u64> = selected.iter().copied().collect();
-            if covered.len() != wanted.len() || !covered.iter().all(|id| wanted.contains(id)) {
-                return protocol("The engine omitted a batch token.");
-            }
+        // validate_event and check_dead already rejected IDs outside selected.
+        if (STEP_OPS.contains(&op) || op == "prefill_batch")
+            && selected.iter().any(|id| !tokens.contains_key(id) && !dead.contains(id))
+        {
+            return protocol("The engine omitted a batch token.");
         }
-        let mut terminal = IndexSet::new();
+        let mut terminal = 0;
         for (id, seen) in tokens {
             if dead.contains(id) {
                 continue;
@@ -486,10 +485,13 @@ impl Batch {
             let entry = self.entry(*id)?;
             let last = seen.last().copied().unwrap_or(-1);
             if entry.job.is_stop(last) || entry.count + seen.len() as i64 == entry.job.max_tokens() {
-                terminal.insert(*id);
+                if !finished.contains(id) {
+                    return protocol("The engine omitted a required completion event.");
+                }
+                terminal += 1;
             }
         }
-        if finished.len() != terminal.len() || !finished.iter().all(|id| terminal.contains(id)) {
+        if finished.len() != terminal {
             return protocol("The engine omitted a required completion event.");
         }
         Ok(())
@@ -505,7 +507,7 @@ impl Batch {
         &self,
         tokens: &IndexMap<u64, Vec<i64>>,
         op: &str,
-    ) -> SchedResult<IndexMap<u64, Arc<SchedJob>>> {
+    ) -> SchedResult<Vec<(u64, Arc<SchedJob>)>> {
         let asked: i64 = tokens
             .keys()
             .map(|id| match self.active.get(id) {
@@ -514,26 +516,32 @@ impl Batch {
             })
             .sum();
         let rows = pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams).min(asked);
-        let mut stepped = IndexMap::new();
+        let mut stepped = Vec::new();
         for (id, seen) in tokens {
-            let job = self.entry(*id)?.job.clone();
-            job.with_turn(|turn| {
-                let rounds = int_of(turn.get("spec_rounds")).unwrap_or(0);
-                turn.insert("spec_rounds".into(), Value::Int(rounds + 1));
-                let round_tokens = int_of(turn.get("round_tokens")).unwrap_or(0);
-                turn.insert("round_tokens".into(), Value::Int(round_tokens + seen.len() as i64));
+            let job = &self.entry(*id)?.job;
+            let log_decode = job.with_turn(|turn| {
+                for (key, increment) in [("spec_rounds", 1), ("round_tokens", seen.len() as i64)] {
+                    if let Some(value) = turn.get_mut(key) {
+                        *value = Value::Int(int_of(Some(value)).unwrap_or(0) + increment);
+                    } else {
+                        turn.insert(key.into(), Value::Int(increment));
+                    }
+                }
                 lines::count_pass(turn, tokens.len() as i64, rows);
+                job.after.is_some() || turn.get("speculative").is_some_and(Value::truthy)
             });
-            stepped.insert(*id, job);
+            if log_decode {
+                stepped.push((*id, job.clone()));
+            }
         }
         Ok(stepped)
     }
 
     /// server/batch_backend.py: _decode_lines. The live crucible_decode lines after a step or pass.
-    fn decode_lines(&self, stepped: &IndexMap<u64, Arc<SchedJob>>, finished: &IndexSet<u64>) {
+    fn decode_lines(&self, stepped: &[(u64, Arc<SchedJob>)], finished: &IndexSet<u64>, dead: &IndexSet<u64>) {
         let mut t = None;
         for (id, job) in stepped {
-            if finished.contains(id) || job.is_cancelled() {
+            if finished.contains(id) || dead.contains(id) || job.is_cancelled() {
                 continue;
             }
             let owner = job.after.as_ref().unwrap_or(job);
@@ -557,13 +565,18 @@ impl Batch {
 
     /// server/batch_backend.py: _publish. Deliver one command's (or one pass's) events; release its finished and
     /// dead turns.
-    fn publish(&mut self, events: &[Value], finished: &IndexSet<u64>, dead: &IndexSet<u64>) -> SchedResult<()> {
+    fn publish(
+        &mut self,
+        events: impl IntoIterator<Item = Value>,
+        finished: &IndexSet<u64>,
+        dead: &IndexSet<u64>,
+    ) -> SchedResult<()> {
         for event in events {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
-            let kind = str_of(event, "event").unwrap_or_default().to_string();
+            let kind = str_of(&event, "event").unwrap_or_default();
             let mono = self.mono();
             let entry = self.entry_mut(id)?;
-            match kind.as_str() {
+            match kind {
                 "opened" => {
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
@@ -574,7 +587,8 @@ impl Batch {
                         }
                     }
                     if let Some(slices) = int_of(event.get("vision_slices")) {
-                        if (0..=1 << 20).contains(&slices) && entry.job.payload.get("images").is_some_and(Value::truthy)
+                        if (0..=1 << 20).contains(&slices)
+                            && entry.job.payload.fields.get("images").is_some_and(Value::truthy)
                         {
                             entry.vision_slices = slices;
                         }
@@ -590,7 +604,7 @@ impl Batch {
                         entry.capped_at = Some(mono);
                     }
                     let job = entry.job.clone();
-                    let stamped = self.shared.stamp(&job, event.clone());
+                    let stamped = self.shared.stamp(&job, event);
                     self.deliver(&job, stamped)?;
                 }
                 "error" => {
@@ -600,7 +614,9 @@ impl Batch {
                 }
                 _ => {
                     let job = entry.job.clone();
-                    let mut done = event.as_dict().cloned().unwrap_or_default();
+                    let Value::Dict(mut done) = event else {
+                        return protocol("The engine returned a non-object batch event.");
+                    };
                     done.insert("slot_context".into(), Value::Int(entry.slot_context));
                     let stamped = self.shared.stamp(&job, Value::Dict(done));
                     self.deliver(&job, stamped)?;
@@ -645,11 +661,20 @@ impl Batch {
     /// server/batch_backend.py: _command. Run one engine command and return its (start, end) server times. An
     /// interleaved prefill first returns verify passes for its decoders, each ended by a batch_part event.
     pub fn command(&mut self, payload: Dict, rows: Option<i64>) -> SchedResult<(f64, f64)> {
+        self.run_command(payload, rows, None)
+    }
+
+    fn run_command(
+        &mut self,
+        payload: Dict,
+        rows: Option<i64>,
+        open: Option<&super::payload::Prompt>,
+    ) -> SchedResult<(f64, f64)> {
         if let Some(stub) = self.command_stub.as_mut() {
             return Ok(stub(&payload, rows));
         }
-        let op = payload.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
-        let op = op.as_str();
+        let payload = Value::Dict(payload);
+        let op = payload.get("op").and_then(Value::as_str).unwrap_or_default();
         let list = |key: &str| -> Vec<u64> {
             payload
                 .get(key)
@@ -665,7 +690,12 @@ impl Batch {
         };
         let mut decoders: Vec<u64> = if op == "prefill" { list("request_ids") } else { vec![] };
         let start = self.now();
-        self.send(&payload)?;
+        if let Some(prompt) = open {
+            let id = request_id.expect("open has a request ID");
+            self.link.send_owned(format!(r#"{{"op":"open","request_id":{id},"request":{}}}"#, prompt.line()))?;
+        } else {
+            self.send(&payload)?;
+        }
         let mut events: Vec<Value> = vec![];
         let mut tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
         let (mut finished, mut dead) = (IndexSet::new(), IndexSet::new());
@@ -699,15 +729,12 @@ impl Batch {
                 if decoders.is_empty() || !events.is_empty() || str_of(&event, "op") != Some("verify_step") {
                     return protocol("The engine returned an unexpected decode pass boundary.");
                 }
-                let live = decoders.clone();
-                self.check_complete("verify_step", &live, &part_tokens, &part_finished, &part_dead)?;
+                self.check_complete("verify_step", &decoders, &part_tokens, &part_finished, &part_dead)?;
                 let stepped = self.count_rounds(&part_tokens, "verify_step")?;
-                self.publish(&part, &part_finished, &part_dead)?;
-                let mut ended = part_finished.clone();
-                ended.extend(part_dead.iter().copied());
-                self.decode_lines(&stepped, &ended);
+                self.publish(part.drain(..), &part_finished, &part_dead)?;
+                self.decode_lines(&stepped, &part_finished, &part_dead);
                 let end = self.now();
-                self.trace(part_start, end, "verify_step", sorted(live.iter().copied()), None, None);
+                self.trace(part_start, end, "verify_step", sorted(decoders.iter().copied()), None, None);
                 self.last_step = self.mono();
                 for id in part_tokens.keys() {
                     let last_step = self.last_step;
@@ -717,7 +744,6 @@ impl Batch {
                     }
                 }
                 decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id));
-                part.clear();
                 part_tokens.clear();
                 part_finished.clear();
                 part_dead.clear();
@@ -788,8 +814,7 @@ impl Batch {
                 continue;
             }
             if id.is_some_and(|id| decoders.contains(&id)) && events.is_empty() {
-                let live = decoders.clone();
-                self.validate_event(&event, "verify_step", &live, &mut part_tokens)?;
+                self.validate_event(&event, "verify_step", &decoders, &mut part_tokens)?;
                 if kind == Some("done") {
                     let id = id.unwrap_or_default();
                     if !part_finished.insert(id) {
@@ -842,7 +867,7 @@ impl Batch {
             return protocol("The engine omitted a sequence lease.");
         }
         self.check_complete(op, &selected, &tokens, &finished, &dead)?;
-        let stepped = if STEP_OPS.contains(&op) { self.count_rounds(&tokens, op)? } else { IndexMap::new() };
+        let stepped = if STEP_OPS.contains(&op) { self.count_rounds(&tokens, op)? } else { Vec::new() };
         if op == "close" && !events.is_empty() {
             return protocol("The engine returned output after cancellation.");
         }
@@ -884,10 +909,8 @@ impl Batch {
                 });
             }
         }
-        self.publish(&events, &finished, &dead)?;
-        let mut ended = finished.clone();
-        ended.extend(dead.iter().copied());
-        self.decode_lines(&stepped, &ended);
+        self.publish(events, &finished, &dead)?;
+        self.decode_lines(&stepped, &finished, &dead);
         Ok((start, end))
     }
 
@@ -1057,7 +1080,7 @@ impl Batch {
     /// server/batch_backend.py: _stageable
     fn stageable(&self, job: &SchedJob) -> bool {
         !job.is_cancelled()
-            && job.payload.get("cache_control").and_then(Value::as_str) == Some("auto")
+            && job.payload.fields.get("cache_control").and_then(Value::as_str) == Some("auto")
             && job.ids_len() >= self.stage_min_tokens
     }
 
@@ -1078,7 +1101,7 @@ impl Batch {
                 >= STAGE_REFRESH_SECONDS
             {
                 let tag = self.job_tag(&job);
-                let reply = self.stage(&job.payload, position, false, tag)?;
+                let reply = self.stage_request(&job.payload, position, false, tag)?;
                 if reply.tag != 0 {
                     job.turn_set("state_disk_tag", Value::Int(reply.tag));
                 }
@@ -1129,7 +1152,7 @@ impl Batch {
         };
         if due {
             let tag = self.job_tag(job);
-            let reply = self.stage(&job.payload, position, read, tag)?;
+            let reply = self.stage_request(&job.payload, position, read, tag)?;
             if let Some(best) = reply.best {
                 job.turn_set("stage_best_tokens", Value::Int(best));
             }
@@ -1219,6 +1242,33 @@ impl Batch {
         self.stage_jobs
     }
 
+    fn stage_request(
+        &mut self,
+        request: &super::payload::Payload,
+        position: i64,
+        read: bool,
+        job: i64,
+    ) -> SchedResult<StageReply> {
+        use std::fmt::Write;
+        if let Some(prompt) = request.prompt.as_ref().filter(|_| self.stage_stub.is_none()) {
+            let mut line = String::with_capacity(prompt.line().len() + 128);
+            write!(line, r#"{{"op":"stage","request":{}"#, prompt.line()).expect("string write");
+            if position != 0 {
+                write!(line, r#","position":{position}"#).expect("string write");
+            }
+            if !read {
+                line.push_str(r#","read":0"#);
+            }
+            if job != 0 {
+                write!(line, r#","job":{job}"#).expect("string write");
+            }
+            line.push('}');
+            self.link.send_owned(line)?;
+            return self.stage_reply();
+        }
+        self.stage(request, position, read, job)
+    }
+
     /// server/batch_backend.py: _stage. One stage command (no device work).
     pub fn stage(&mut self, request: &Dict, position: i64, read: bool, job: i64) -> SchedResult<StageReply> {
         if let Some(stub) = self.stage_stub.as_mut() {
@@ -1234,7 +1284,11 @@ impl Batch {
         if job != 0 {
             command.insert("job".into(), Value::Int(job));
         }
-        self.send(&command)?;
+        self.send(&Value::Dict(command))?;
+        self.stage_reply()
+    }
+
+    fn stage_reply(&mut self) -> SchedResult<StageReply> {
         let mut staged: Option<StageReply> = None;
         loop {
             let event = self.next()?;
@@ -1317,9 +1371,12 @@ impl Batch {
             turn.insert("queued".into(), Value::Bool(submit.is_some_and(|s| now - s > QUEUED_SECONDS)));
         });
         self.sync_count();
-        let payload =
-            crate::dict! {"op" => "open", "request_id" => id_value(id), "request" => Value::Dict(job.payload.clone())};
-        self.command(payload, None)?;
+        let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
+        let prompt = job.payload.prompt.as_ref().filter(|_| self.command_stub.is_none());
+        if prompt.is_none() {
+            payload.insert("request".into(), Value::Dict(job.payload.clone()));
+        }
+        self.run_command(payload, None, prompt)?;
         Ok(true)
     }
 
@@ -1443,11 +1500,9 @@ impl Batch {
     /// server/batch_backend.py: _ready. The ready decoders with output room; a paused client that stays full for
     /// output_timeout gets the terminal error and its job is cancelled.
     pub fn ready(&mut self) -> SchedResult<Vec<u64>> {
-        let mut ready = vec![];
+        let mut ready = Vec::with_capacity(self.active.len());
         let now = self.mono();
-        let ids: Vec<u64> = self.active.keys().copied().collect();
-        for id in ids {
-            let entry = &self.active[&id];
+        for (&id, entry) in &mut self.active {
             if entry.job.is_cancelled() {
                 continue;
             }
@@ -1455,18 +1510,18 @@ impl Batch {
             let room = if Self::speculative(entry) { self.spec_span + 1 } else { 3 };
             let events = &entry.job.events;
             if events.qsize() + room <= events.maxsize() {
-                let entry = self.entry_mut(id)?;
                 entry.paused_since = None;
                 if entry.ready {
                     ready.push(id);
                 }
             } else if entry.paused_since.is_none() {
-                self.entry_mut(id)?.paused_since = Some(now);
+                entry.paused_since = Some(now);
             } else if entry.paused_since.is_some_and(|since| now - since >= self.output_timeout) {
                 // Two slots stay free while paused, so the terminal error needs no network wait.
-                let job = entry.job.clone();
-                self.deliver(&job, error_event(OUTPUT_TIMED_OUT))?;
-                job.cancel_job();
+                if !self.shared.try_deliver(&entry.job, error_event(OUTPUT_TIMED_OUT)) {
+                    return protocol("The batch output queue exceeded its reserved capacity.");
+                }
+                entry.job.cancel_job();
             }
         }
         Ok(ready)
@@ -1620,7 +1675,7 @@ impl Batch {
             || entry.restored
             || entry.vision_slices != 0
             || entry.job.after.is_some()
-            || entry.job.payload.get("images").is_some_and(Value::truthy)
+            || entry.job.payload.fields.get("images").is_some_and(Value::truthy)
         {
             return None;
         }
@@ -1807,7 +1862,7 @@ impl Batch {
         self.active.clear();
         self.waiting.clear();
         self.shared.jobs.drain();
-        admission.0 = 0;
+        admission.pending = 0;
         drop(admission);
         self.kept.clear();
         self.free_contexts = self.expected_contexts.clone();

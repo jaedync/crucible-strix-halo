@@ -1,6 +1,7 @@
 //! server/batch_backend.py: BatchedEngineBackend as the HTTP threads see it: the constructor checks and engine
 //! options, the ready event, submit with the token admission, continue_job, session_counts, close(), and the worker
 //! thread (_work) that runs Batch (batch.rs).
+use super::admission::Reservation;
 use super::backend::{
     build_job, check_lookup, engine_environment, enqueue, family_markers, family_stop_ids, os_environ, repo_root,
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions,
@@ -598,14 +599,10 @@ pub fn batch_submit(
         }
         request.draft_adapt = Some(0);
     }
-    let mut admission = lock(&shared.admission);
-    let (pending, limit) = *admission;
-    if shared.jobs.full() || ids.len() as i64 > limit - pending {
-        return Err(SchedError::Api(ApiError::status("The batch request queue is full. Try again later.", 503)));
-    }
+    let reservation = Reservation::new(shared, ids.len() as i64)?;
     let job = build_job(shared, ids, &request, options)?;
-    enqueue(shared, &job)?;
-    admission.0 += ids.len() as i64;
+    enqueue(shared, &job, Some(reservation))?;
+    shared.work_ready.set();
     Ok(job)
 }
 
@@ -626,7 +623,10 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
                     }
                 } else {
                     drop(batch);
-                    shared.closed.wait(0.005);
+                    // Retain the timer for disk polls, continuations and full output queues.
+                    // A submit between the empty check and the wait leaves the event set.
+                    shared.work_ready.wait(0.005);
+                    shared.work_ready.clear();
                 }
             }
         }

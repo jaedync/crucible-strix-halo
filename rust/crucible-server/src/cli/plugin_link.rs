@@ -412,10 +412,14 @@ impl PluginServeLineLink {
 
 impl EngineLink for PluginServeLineLink {
     fn send(&self, line: &str) -> SchedResult<()> {
+        self.send_owned(line.to_owned())
+    }
+
+    fn send_owned(&self, line: String) -> SchedResult<()> {
         let tx = lock(&self.tx)
             .clone()
             .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "plugin serve_line closed".into() })?;
-        tx.send(ServeMsg::Command(line.to_string()))
+        tx.send(ServeMsg::Command(line))
             .map_err(|_| SchedError::Os { kind: "BrokenPipeError", text: "plugin serve_line ended".into() })
     }
 

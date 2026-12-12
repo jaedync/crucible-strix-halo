@@ -9,7 +9,7 @@ use std::sync::{atomic::Ordering, Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn stream(addr: SocketAddr, barrier: &Barrier, tokens: usize) -> (Instant, Vec<Instant>) {
+fn stream(addr: SocketAddr, barrier: &Barrier, tokens: usize, cancel: bool) -> (Instant, Vec<Instant>) {
     let body = body(512, tokens);
     let request = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     let mut arrivals = Vec::with_capacity(tokens);
@@ -43,6 +43,9 @@ fn stream(addr: SocketAddr, barrier: &Barrier, tokens: usize) -> (Instant, Vec<I
             };
             assert!(line.contains(text) && line.contains(id), "{line}");
             arrivals.push(now);
+            if cancel {
+                return (start, arrivals);
+            }
         } else if line.contains(r#""finish_reason": "length""#) {
             assert!(!length);
             length = true;
@@ -69,7 +72,7 @@ fn waves(addr: SocketAddr, c: usize, paced: bool) {
     for i in 0..=waves {
         let barrier = Barrier::new(c);
         let results: Vec<_> = thread::scope(|scope| {
-            let jobs: Vec<_> = (0..c).map(|_| scope.spawn(|| stream(addr, &barrier, n))).collect();
+            let jobs: Vec<_> = (0..c).map(|_| scope.spawn(|| stream(addr, &barrier, n, false))).collect();
             jobs.into_iter().map(|job| job.join().unwrap()).collect()
         });
         if i == 0 {
@@ -93,7 +96,7 @@ fn waves(addr: SocketAddr, c: usize, paced: bool) {
     );
 }
 
-fn run(step: Duration) {
+fn with_server(step: Duration, f: impl FnOnce(SocketAddr) + std::panic::UnwindSafe) {
     let options = BatchOptions { streams: STREAMS, sink: Some(Arc::new(Quiet)), ..BatchOptions::default() };
     let backend =
         BatchedEngineBackend::start_with_link(options, move |_, _, _| Ok(Arc::new(Engine::new(step)))).unwrap();
@@ -104,15 +107,38 @@ fn run(step: Duration) {
     let addr = socket.local_addr().unwrap();
     thread::scope(|scope| {
         scope.spawn(|| server.serve(socket));
-        let result = std::panic::catch_unwind(|| {
-            for c in [1, 12, 16] {
-                println!("WAVE c={c} paced={}", !step.is_zero());
-                waves(addr, c, !step.is_zero());
-            }
-        });
+        let result = std::panic::catch_unwind(|| f(addr));
         server.stop.store(true, Ordering::SeqCst);
         backend.close().unwrap();
         result.unwrap();
+        assert!(backend.fatal_text().is_none());
+        assert_eq!(backend.pending_tokens(), 0);
+    });
+}
+
+#[test]
+fn client_disconnects_do_not_terminate_other_streams_or_occupy_the_next_wave() {
+    with_server(Duration::ZERO, |addr| {
+        for mixed in [true, false] {
+            let barrier = Barrier::new(16);
+            thread::scope(|scope| {
+                for i in 0..16 {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        stream(addr, barrier, 128, mixed && i % 2 == 0);
+                    });
+                }
+            });
+        }
+    });
+}
+
+fn run(step: Duration) {
+    with_server(step, |addr| {
+        for c in [1, 12, 16] {
+            println!("WAVE c={c} paced={}", !step.is_zero());
+            waves(addr, c, !step.is_zero());
+        }
     });
 }
 

@@ -264,7 +264,7 @@ impl Harness {
             ..Default::default()
         };
         let shared = Arc::new(Shared::new(config, clock.clone(), Arc::new(CaptureSink::default())));
-        lock(&shared.admission).1 = limit;
+        lock(&shared.admission).limit = limit;
         let link = ScriptLink::new();
         let engine = Arc::new(Mutex::new(FakeEngine { contexts: contexts.to_vec(), ..FakeEngine::default() }));
         let responder = engine.clone();

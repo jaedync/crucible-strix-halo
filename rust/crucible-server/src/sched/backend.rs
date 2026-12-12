@@ -1,6 +1,7 @@
 //! server/backend.py: the parts of EngineBackend that both workers share: the engine environment and command line,
 //! the ready event, the job payload of submit, the client event delivery, the turn stamps, the engine reads and
 //! close(). The batch worker (batch.rs) and the serial worker (serial.rs) build on these.
+use super::admission::{Admission, Reservation};
 use super::clock::Clock;
 use super::error::{SchedError, SchedResult};
 use super::job::{JobParts, PixelFiles, SchedJob};
@@ -442,8 +443,8 @@ pub struct Shared {
     pub jobs: BoundedQueue<Arc<SchedJob>>,
     /// self.owned_jobs under self.ownership_lock: id(job) -> job.
     pub owned: Mutex<IndexMap<usize, Arc<SchedJob>>>,
-    /// self.admission_lock with (pending_tokens, pending_token_limit) (the batch worker).
-    pub admission: Mutex<(i64, i64)>,
+    pub admission: Mutex<Admission>,
+    pub work_ready: Event,
     pub trace: Trace,
     pub watch: Mutex<Watch>,
     /// len(self.active) of the batch worker (session_counts)
@@ -464,7 +465,8 @@ impl Shared {
             fatal: Mutex::new(None),
             jobs: BoundedQueue::new(64),
             owned: Mutex::new(IndexMap::new()),
-            admission: Mutex::new((0, 1_000_000)),
+            admission: Mutex::new(Admission::new(1_000_000)),
+            work_ready: Event::new(),
             trace: Trace::default(),
             watch: Mutex::new(Watch { last_event_at: now, ..Watch::default() }),
             active_count: AtomicUsize::new(0),
@@ -499,11 +501,11 @@ impl Shared {
 
     /// pending_tokens (under the admission lock)
     pub fn pending_tokens(&self) -> i64 {
-        lock(&self.admission).0
+        lock(&self.admission).pending
     }
 
     pub fn add_pending(&self, tokens: i64) {
-        lock(&self.admission).0 += tokens;
+        lock(&self.admission).pending += tokens;
     }
 
     /// server/backend.py: _note_event. While the worker waits for the engine, the silence since the last line (or
@@ -580,6 +582,7 @@ impl Shared {
     pub fn close_jobs(&self) {
         let mut owned = lock(&self.owned);
         self.closed.set();
+        self.work_ready.set();
         let text = self.fatal().unwrap_or_else(|| "The engine was stopped. Retry the request.".into());
         for job in owned.values() {
             let mut error = error_event(&text);
@@ -623,10 +626,10 @@ impl Shared {
     pub fn stamp(&self, job: &Arc<SchedJob>, event: Value) -> Value {
         let t = self.clock.now();
         let Value::Dict(mut event) = event else { return event };
-        let kind = event.get("event").and_then(Value::as_str).map(String::from);
+        let kind = event.get("event").and_then(Value::as_str);
         let mut turn = lock(&job.turn);
         let enabled = turn.get("enabled").is_some_and(Value::truthy);
-        match kind.as_deref() {
+        match kind {
             Some("token") => {
                 if turn.get("t_first_token").is_none_or(Value::is_null) {
                     turn.insert("t_first_token".into(), Value::Float(t));
@@ -644,13 +647,20 @@ impl Shared {
                 if event.contains_key("draft_tally") {
                     turn.insert("draft_event".into(), Value::Dict(event.clone()));
                 }
+                // A sink may read the completed turn. Release its mutex before formatting or I/O.
+                let snapshot = turn.clone();
+                drop(turn);
+                let turn = snapshot;
                 let summary = lines::finalize(&turn, &event);
                 if turn.get("log").is_none_or(Value::truthy) {
                     let draft = lines::draft_fields(&[(Some(&turn), Some(&event))]);
                     let load = lines::load_fields(&[&turn]);
                     let text = lines::turn_line(summary.as_ref(), &event, draft.as_ref(), Some(&load));
-                    let sink = self.sink.clone();
-                    lines::emit_turn(&text, &mut turn, &mut |line| sink.emit(line));
+                    if let Some(decode) = lines::final_decode_line(&text, &turn) {
+                        job.turn_set("decode_final", Value::Bool(true));
+                        self.emit(&decode);
+                    }
+                    self.emit(&text);
                 }
                 for line in lines::rope_done_lines(&turn, &event) {
                     self.emit(&line);
@@ -762,8 +772,7 @@ pub fn build_job(
     request: &Request,
     options: &SubmitOptions,
 ) -> SchedResult<Arc<SchedJob>> {
-    let config = shared.config();
-    let config = &*config;
+    let config = shared.config().clone();
     let effective_context = if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES && config.loop_ctx > 0 {
         config.context.min(config.loop_ctx)
     } else {
@@ -926,7 +935,6 @@ pub fn build_job(
         let bounded =
             config.bounds_think_cap && options.think_cap.is_some_and(|cap| 0 < cap && cap < request.max_tokens);
         let mut payload = crate::dict! {
-            "ids" => crate::pyval::ints(ids),
             "max_tokens" => if bounded { options.think_cap.unwrap_or(request.max_tokens) } else { request.max_tokens },
             "spec" => request.spec,
             "stop_ids" => crate::pyval::ints(&config.stop_ids),
@@ -937,8 +945,9 @@ pub fn build_job(
         payload.extend(policy);
         payload.extend(scoring);
         payload.extend(engine_penalties(request));
-        let size = dumps_line(&Value::Dict(payload.clone()), true).map_or(i64::MAX, |l| l.len() as i64);
-        if size + LINE_WRAPPER_BYTES > config.engine_line_bytes.unwrap_or(ENGINE_LINE_BYTES) {
+        let (payload, size) = super::payload::Payload::prepare(payload, ids);
+        let limit = config.engine_line_bytes.unwrap_or(ENGINE_LINE_BYTES);
+        if size > limit.saturating_sub(LINE_WRAPPER_BYTES).max(0) as usize {
             return Err(SchedError::Api(
                 ApiError::status("The request is too large for the engine. Send a shorter prompt.", 413)
                     .with_code("line_too_large"),
@@ -997,36 +1006,45 @@ pub fn build_job(
             return Err(e);
         }
     };
-    let job = SchedJob::from_parts(JobParts {
-        payload,
-        capacity: config.event_capacity,
-        turn,
-        after: options.after.clone(),
-        pixels,
-        think_cap: options.think_cap,
-        bounded_at: if bounded { options.think_cap } else { None },
-        markers: config.markers,
-    });
+    let job = SchedJob::with_prompt(
+        JobParts {
+            payload: payload.fields,
+            capacity: config.event_capacity,
+            turn,
+            after: options.after.clone(),
+            pixels,
+            think_cap: options.think_cap,
+            bounded_at: if bounded { options.think_cap } else { None },
+            markers: config.markers,
+        },
+        payload.prompt,
+    );
     Ok(job)
 }
 
 /// server/backend.py: the end of EngineBackend.submit: queue the job and own it, or refuse with 503.
-pub fn enqueue(shared: &Shared, job: &Arc<SchedJob>) -> SchedResult<()> {
-    let refused = |text: &str| {
+pub(super) fn enqueue(shared: &Shared, job: &Arc<SchedJob>, reservation: Option<Reservation<'_>>) -> SchedResult<()> {
+    let publish = || {
+        let mut owned = lock(&shared.owned);
+        if shared.closed.is_set() || shared.fatal().is_some() {
+            return Err(SchedError::Api(ApiError::status("The engine is not available. Check its stderr log.", 503)));
+        }
+        if shared.jobs.put_nowait(job.clone()).is_err() {
+            return Err(SchedError::Api(ApiError::status("The request queue is full. Try again later.", 503)));
+        }
+        owned.insert(job.key(), job.clone());
+        Ok(())
+    };
+    let result = match reservation {
+        Some(slot) => slot.publish(publish),
+        None => publish(),
+    };
+    if let Err(error) = result {
         if let Some(p) = &job.pixels {
             p.remove();
         }
-        SchedError::Api(ApiError::status(text, 503))
-    };
-    let mut owned = lock(&shared.owned);
-    if shared.closed.is_set() || shared.fatal().is_some() {
-        return Err(refused("The engine is not available. Check its stderr log."));
+        return Err(error);
     }
-    if shared.jobs.put_nowait(job.clone()).is_err() {
-        return Err(refused("The request queue is full. Try again later."));
-    }
-    owned.insert(job.key(), job.clone());
-    drop(owned);
     shared.remember(job);
     Ok(())
 }
