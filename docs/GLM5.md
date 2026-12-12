@@ -65,7 +65,7 @@ mkdir -p build/lib
 cp build/glm5next/lib/libcrucible_glm5next.so build/lib/libcrucible_glm5next.so
 ```
 
-`install.sh` and `./crucible update` install the prebuilt `build/lib/libcrucible_glm5next.so` plugin alongside `build/crucible`, `build/lib/libcrucible_flashnext.so`, and `build/lib/libcrucible_qwen4.so` (verified by SHA-256 against `SHA256SUMS` and the release manifest).
+`install.sh` and `./crucible update` install the prebuilt `build/lib/libcrucible_glm5next.so` plugin alongside `build/crucible`, `build/lib/libcrucible_flashnext.so`, `build/lib/libcrucible_qwen4.so`, and `build/lib/libcrucible_inkling2.so` (verified by SHA-256 against `SHA256SUMS` and the release manifest).
 
 ## Download the weights and start the server
 
@@ -84,6 +84,10 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 - GLM-5.3-Flash renders reasoning and `<tool_call>` tags through `crucible-chat` automatically; the server separates thinking content from assistant text even when `enable_thinking` is false.
 
 ## Measured performance and gates
+
+### v0.44.9 (exact-fit thinking-close guard and DSA pool ranking)
+
+As of `v0.44.9` (Dec 12, 2026), GLM-5.3-Flash preserves exact-fit context bounds when reserving answers for open thinking blocks at `ctx - 1` or `ctx - 2` (`clamp_max_tokens = false`) and ranks complete DSA pools before appending the partial tail (`167/167` zero-spill ROCm 10.2 kernels).
 
 ### v0.44.8 (ROCm 10.2, Greedy vs Vendor Sampled, `performance` profile)
 

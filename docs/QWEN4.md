@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.8` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.9` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -183,9 +183,11 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.8)
+## Latest measured highlights (v0.43.2 to v0.44.9)
 
 Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA):
+
+- **Penalty-aware GPU shortlist and expert-ordered wide MoE routing (As of `v0.44.9`, paired ABAB on `4.08 HQ`, vendor `P=1.5`, `384` tokens, `performance` profile, `100%` raw token-ID SHA-256 parity across solo and `16/16` streams):** `C=1 MTP-7` `107.41 -> 111.82 tok/s` (`+4.1%` vs `v0.44.8`, `94.3 W`), `C=12 MTP-7` `309.07 -> 336.78 tok/s` (`+9.0%` vs `v0.44.8`, `111.5 W`), `C=16 MTP-7` `353.63 -> 368.98 tok/s` (`+4.3%` over shortlist, `111.9 W`), `1,155/1,155` zero-spill ROCm 10.2 kernels.
 
 - **Zero-spill ROCm 10.2, 140 W boost prefill, and multi-stream sampled decode (As of `v0.44.8`, `performance` profile, 102-arm sweep, full matrix in [BENCHMARKS.md](BENCHMARKS.md)):**
   - `EXL3 4.08 HQ`: cold `140 W` boost prefill `4,615.5 tok/s` (`16K`, `3.42 s`, `140.1 W`), `4,498.5 tok/s` (`32K`, `7.04 s`), `4,119.1 tok/s` (`122K`, `29.59 s`, `140.0 W`); 4-minute soak (`52 x 16K`) held `139.9 W` (`2,676 to 2,690 MHz`). Decode (`384` tokens, MTP-7, greedy / vendor-sampled `T=0.7, top_p=0.80, top_k=20, pen=1.5` for thinking off): `C=1` `138.09 / 121.35 tok/s` (`112.1 W`), `C=1` thinking on (`T=1.0, top_p=0.95, top_k=20, pen=0`) `128.29 / 115.98`, `C=4` `245.67 / 241.39`, `C=8` `285.78 / 275.07`, `C=12` `386.74 / 370.49 tok/s` (`+22.1%` sampled vs `v0.44.7`), `C=16` `399.25 / 383.12 tok/s`.
