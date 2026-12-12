@@ -718,11 +718,11 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
             Err(raised) => return Err(Flow::Raise(raised)),
         }
         let is_hy4 = formats::is_hy4(&m.fs(&checkpoint));
-        let (template, family_pixels) = if family.glm5next {
+        let (template, family_pixels) = if family.model == ModelFamily::Glm {
             ("glm5next", crate::vision::GLM5NEXT_VISION.max_pixels)
         } else if is_hy4 {
             ("hy4", formats::HY4_MAX_PIXELS)
-        } else if family.qwen4 {
+        } else if matches!(family.model, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Dense) {
             ("qwen", formats::QWEN_MAX_PIXELS)
         } else {
             ("flashnext", formats::QWEN_MAX_PIXELS)
