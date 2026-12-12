@@ -20,7 +20,8 @@ on PATH). `compare` prints the kernels whose values differ (all kernels with --a
   NEW SCRATCH   scratch > 0 in NEW where BASE has 0 or does not have the kernel: the check fails (exit 1)
   MORE SCRATCH  scratch in NEW above a scratch > 0 in BASE: a warning; --strict makes it fail too
 check-spills checks each file separately. It fails on any scratch, VGPR spills or SGPR spills, even when the
-other build has the same spills. Give the individual libraries, not a merged directory of kernels.
+other build has the same spills. It checks every occurrence of a symbol in the metadata, not just the first.
+Give the individual libraries, not a merged directory of kernels.
 Exit codes: 0 pass, 1 the check failed, 2 bad input. Standard library only.
 
 `ratchet` is the two-compiler scratch ratchet (BASE: the ROCm 7.2.4 build, NEW: the ROCm 10.1 build of the same
@@ -136,9 +137,20 @@ def elf_machine(b):
     return struct.unpack_from("<H", b, 18)[0]
 
 
+def _first_per_symbol(records):
+    out = {}
+    for sym, values in records:
+        out.setdefault(sym, values)
+    return out
+
+
 def code_object_kernels(b):
-    """{symbol: values} from the AMDGPU metadata notes of one code object (the split build's link keeps one note per
-    part object, so read them all)."""
+    """Keep the first record for each symbol, as in load()."""
+    return _first_per_symbol(_code_object_records(b))
+
+
+def _code_object_records(b):
+    """The split build keeps one note per part. An absolute check needs every occurrence."""
     found = None
     for _, (typ, data) in elf_sections(b).items():
         if typ != 7:
@@ -152,9 +164,10 @@ def code_object_kernels(b):
             desc = data[pos:pos + descsz]
             pos += descsz + (-descsz % 4)
             if name == b"AMDGPU" and ntype == NT_AMDGPU_METADATA:
-                found = found or {}
+                if found is None:
+                    found = []
                 for k in unpack(desc)[0].get("amdhsa.kernels", []):
-                    found.setdefault(_symbol(k), _values(k))
+                    found.append((_symbol(k), _values(k)))
     if found is None:
         raise BadInput("code object without AMDGPU metadata (code object v3 or later is needed)")
     return found
@@ -228,7 +241,11 @@ FIELD = re.compile(r"^    (\.[a-z_]+):\s*(\S.*)?$")
 
 def asm_kernels(text):
     """{symbol: values} from the .amdgpu_metadata blocks of an assembly file."""
-    out, cur, inside, kernels = {}, None, False, False
+    return dict(_asm_records(text))
+
+
+def _asm_records(text):
+    out, cur, inside, kernels = [], None, False, False
     for line in text.splitlines():
         s = line.strip()
         if s == ".amdgpu_metadata":
@@ -250,7 +267,7 @@ def asm_kernels(text):
         m = ITEM.match(line)
         if m:
             cur = {}
-            out[id(cur)] = cur
+            out.append(cur)
             key, val = m.group(1), m.group(2).strip()
             if val:
                 cur[key] = val
@@ -258,14 +275,12 @@ def asm_kernels(text):
         m = FIELD.match(line)
         if m and cur is not None and m.group(2) is not None:
             cur[m.group(1)] = m.group(2).strip()
-    res = {}
-    for k in out.values():
+    for k in out:
         vals = {}
         for f, key in FIELDS:
             v = k.get(key, "0")
             vals[f] = int(v, 0) if re.fullmatch(r"-?(0x[0-9a-fA-F]+|\d+)", v) else 0
-        res[_symbol(k)] = vals
-    return res
+        yield _symbol(k), vals
 
 
 # ---- inputs ----
@@ -282,20 +297,31 @@ def load(path, arch="gfx1151"):
         if not out:
             raise BadInput(f"{p}: no code object, bundle, binary or .s file with kernels")
         return out
+    records = _file_records(p, arch)
+    if p.suffix == ".s":
+        return dict(records)  # assembly snapshots have always kept the last definition
+    return _first_per_symbol(records)
+
+
+def _file_records(p, arch):
     if not p.is_file():
         raise BadInput(f"{p}: no such file")
     kind = _kind(p)
     if kind == "json":
         rec = json.loads(p.read_text())
-        return {k: {f: int(v.get(f, 0)) for f, _ in FIELDS} for k, v in rec.get("kernels", rec).items()}
+        for k, v in rec.get("kernels", rec).items():
+            yield k, {f: int(v.get(f, 0)) for f, _ in FIELDS}
+        return
     if kind == "asm":
-        return asm_kernels(p.read_text(errors="replace"))
+        yield from _asm_records(p.read_text(errors="replace"))
+        return
     b = p.read_bytes()
     if kind == "bundle":
         cos = bundle_code_objects(b, arch)
     elif kind == "elf":
         if elf_machine(b) == EM_AMDGPU:
-            return code_object_kernels(b)
+            yield from _code_object_records(b)
+            return
         sec = elf_sections(b).get(".hip_fatbin")
         if sec is None:
             raise BadInput(f"{p}: host ELF without a .hip_fatbin section")
@@ -304,11 +330,8 @@ def load(path, arch="gfx1151"):
         raise BadInput(f"{p}: not an ELF file, offload bundle, .s file or JSON record")
     if not cos:
         raise BadInput(f"{p}: no {arch} code object in the offload bundles")
-    out = {}
     for co in cos:
-        for sym, v in code_object_kernels(co).items():
-            out.setdefault(sym, v)
-    return out
+        yield from _code_object_records(co)
 
 
 def _kind(p):
@@ -487,14 +510,14 @@ def check_spills(paths, arch):
     for path in paths:
         if Path(path).is_dir():
             raise BadInput(f"{path}: give individual build files to check-spills")
-        kernels = load(path, arch)
+        kernels = list(_file_records(Path(path), arch))
         if not kernels:
             raise BadInput(f"{path}: no kernels to check")
-        spills = [s for s, v in kernels.items() if v["scratch"] or v["vgpr_spill"] or v["sgpr_spill"]]
+        spills = [(s, v) for s, v in kernels if v["scratch"] or v["vgpr_spill"] or v["sgpr_spill"]]
         print(f"{path}: kernels: {len(kernels)}, with scratch or spills: {len(spills)}")
-        names = demangle(spills)
-        for s in sorted(spills):
-            print(f"  {_vals(kernels[s])}  {names[s]}")
+        names = demangle({s for s, _ in spills})
+        for s, v in sorted(spills, key=lambda item: item[0]):
+            print(f"  {_vals(v)}  {names[s]}")
         failed |= bool(spills)
     return int(failed)
 

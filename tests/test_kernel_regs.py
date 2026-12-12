@@ -51,3 +51,15 @@ def test_directory_cannot_mask_a_second_model(tmp_path):
     result = check(tmp_path)
     assert result.returncode == 2
     assert 'individual build files' in result.stderr
+
+
+@pytest.mark.parametrize('counts', [(2, 0), (0, 2)])
+def test_repeated_symbol_in_split_build(tmp_path, counts):
+    asm = tmp_path / 'split.s'
+    asm.write_text(''.join(
+        '.amdgpu_metadata\namdhsa.kernels:\n  - .symbol: shared.kd\n'
+        f'    .sgpr_spill_count: {count}\n.end_amdgpu_metadata\n' for count in counts))
+    result = check(asm)
+    assert result.returncode == 1, result.stderr
+    assert 'sgpr_spill=2' in result.stdout
+    assert 'kernels: 2, with scratch or spills: 1' in result.stdout
