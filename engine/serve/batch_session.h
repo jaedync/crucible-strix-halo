@@ -456,6 +456,9 @@ struct BatchSpecHooks {
   // request's rows [first, first + rows) and returns the emitted tokens; `settle` then runs deferred draft work.
   std::function<VerifySpan(uint64_t id, int last, size_t remaining, uint64_t position, int cap)> propose;
   std::function<std::vector<int>(uint64_t id, int first, std::span<const int> greedy)> accept;
+  // Optional: pass this request's shortlist packets from the current target pass, never a prior or draft pass.
+  std::function<std::vector<int>(uint64_t id, int first, std::span<const int> greedy, sampling::ShortlistPackets)>
+      accept_compact;
   std::function<void()> settle;
   // Optional: drafts a request could copy from its own history now (prompt lookup), 0 if none. VerifyStep gives
   // spare rows to such requests first (DraftCapsFor). Like a cap, it changes speed only.
@@ -1434,8 +1437,9 @@ class BatchSession {
       if (greedy.size() != b_ids.size()) throw std::runtime_error("engine returned the wrong batch width");
       std::vector<int> output;
       output.reserve(b_ids.size());
+      const auto packets = CollectBatchShortlistPackets(b_ids);
       for (size_t row = 0; row < b_ids.size(); ++row)
-        output.push_back(Sample(*active_.at(b_ids[row]), greedy[row], int(row)));
+        output.push_back(Sample(*active_.at(b_ids[row]), greedy[row], int(row), nullptr, packets));
       // The draft catch-up reads the pass's rows, so it runs before any next bucket or publication can close a request.
       std::vector<uint64_t> spec_ids;
       std::vector<int> spec_rows, spec_tokens;
@@ -1585,12 +1589,17 @@ class BatchSession {
     // Check mode: copy every row now; draft proposals for the next step reuse the logits buffer.
     std::vector<std::vector<float>> checked;
     if (check_) for (int row = 0; row < rows; ++row) checked.push_back(engine_.CopyLogits(1, row));
+    const auto packets = CollectVerifyShortlistPackets(ids, firsts, spans, rows);
     std::vector<std::vector<int>> outputs;
     for (size_t i = 0; i < ids.size(); ++i) {
       Request& state = *active_.at(ids[i]);
       const auto span = std::span<const int>(greedy).subspan(size_t(firsts[i]), spans[i].tokens.size());
-      if (!state.spec) { outputs.push_back({Sample(state, span[0], firsts[i])}); continue; }
-      outputs.push_back(spec_.accept(ids[i], firsts[i], span));
+      if (!state.spec) { outputs.push_back({Sample(state, span[0], firsts[i], nullptr, packets)}); continue; }
+      if (!packets.empty() && spec_.accept_compact)
+        outputs.push_back(spec_.accept_compact(ids[i], firsts[i], span,
+                                               packets.subspan(size_t(firsts[i]), span.size())));
+      else
+        outputs.push_back(spec_.accept(ids[i], firsts[i], span));
       if (outputs.back().empty() || outputs.back().size() > spans[i].tokens.size())
         throw std::runtime_error("speculative acceptance returned no tokens");
     }
@@ -2595,9 +2604,63 @@ class BatchSession {
                                              std::move(outputs), state.cold_plan && replay == 0, addons});
     return true;
   }
+  sampling::ShortlistPackets CollectBatchShortlistPackets(const std::vector<uint64_t>& ids) {
+    if constexpr (requires { engine_.TargetShortlistPackets(int(ids.size()), 0, sampling::ShortlistRowSpecs{}); }) {
+      static_assert(std::is_same_v<decltype(engine_.TargetShortlistPackets(int(ids.size()), 0,
+                                                                           sampling::ShortlistRowSpecs{})),
+                                   sampling::ShortlistPackets>);
+      const int rows = int(ids.size());
+      if (rows < 1 || rows > sampling::kShortlistMaxRows) return {};
+      sampling::ShortlistRowSpecs specs{};
+      bool any = false;
+      for (int r = 0; r < rows; ++r) {
+        const Request& s = *active_.at(ids[size_t(r)]);
+        if (s.options.grammar || s.options.top_logprobs) continue;
+        sampling::FillShortlistRowSpec(specs, r, s.ActiveSampling(), std::nullopt, false);
+        any |= specs.k[r] > 0;
+      }
+      if (!any) return {};
+      auto packets = engine_.TargetShortlistPackets(rows, 0, specs);
+      if (!packets.empty() && packets.size() != size_t(rows))
+        throw std::runtime_error("incorrect shortlist packet width");
+      return packets;
+    }
+    return {};
+  }
+  sampling::ShortlistPackets CollectVerifyShortlistPackets(const std::vector<uint64_t>& ids,
+                                                           const std::vector<int>& firsts,
+                                                           const std::vector<VerifySpan>& spans, int rows) {
+    if constexpr (requires { engine_.TargetShortlistPackets(rows, 0, sampling::ShortlistRowSpecs{}); }) {
+      static_assert(std::is_same_v<decltype(engine_.TargetShortlistPackets(rows, 0, sampling::ShortlistRowSpecs{})),
+                                   sampling::ShortlistPackets>);
+      if (rows < 1 || rows > sampling::kShortlistMaxRows) return {};
+      sampling::ShortlistRowSpecs specs{};
+      bool any = false;
+      for (size_t i = 0; i < ids.size(); ++i) {
+        const Request& s = *active_.at(ids[i]);
+        if (s.options.grammar || s.options.top_logprobs) continue;
+        const int first = firsts[i];
+        const int len = int(spans[i].tokens.size());
+        sampling::FillShortlistRowSpec(specs, first, s.ActiveSampling(), std::nullopt, false);
+        any |= specs.k[first] > 0;
+        for (int r = 1; r < len; ++r) {
+          sampling::FillShortlistRowSpec(specs, first + r, s.ActiveSampling(), s.options.output_sampling,
+                                         s.in_thinking);
+          any |= specs.k[first + r] > 0;
+        }
+      }
+      if (!any) return {};
+      auto packets = engine_.TargetShortlistPackets(rows, 0, specs);
+      if (!packets.empty() && packets.size() != size_t(rows))
+        throw std::runtime_error("incorrect shortlist packet width");
+      return packets;
+    }
+    return {};
+  }
   // `saved`: the row's logits, copied already (fix A); else they are copied from the engine's row `row`. An End
   // resume runs no row, so the engine's buffer then holds a later step's logits: the saved row is the only source.
-  int Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved = nullptr) {
+  int Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved = nullptr,
+             sampling::ShortlistPackets packets = {}) {
     if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
     const sampling::Options& active = state.ActiveSampling();
     if (!active.HostDraw()) {
@@ -2607,6 +2670,10 @@ class BatchSession {
         state.top = TopLogprobs(saved ? *saved : engine_.CopyLogits(1, row), state.options.top_logprobs);
       }
       return greedy;
+    }
+    if (!saved && !packets.empty() && !state.options.top_logprobs && row >= 0 && size_t(row) < packets.size()) {
+      if (auto dist = sampling::VerifyShortlistPacket(packets[size_t(row)], active, state.penalties))
+        return dist->KeyedSample(active.seed, state.options.ids.size() + state.count);
     }
     const auto logits = saved ? *saved : engine_.CopyLogits(1, row);
     // A penalized scoring request: raw log-probabilities (as other engines's default), the penalized greedy token.

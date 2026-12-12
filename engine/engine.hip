@@ -1215,6 +1215,11 @@ class Engine {
     const float* base = from_overlap ? overlap_->Logits() : logits_;
     return base + size_t(first) * kVocab;
   }
+  sampling::ShortlistPackets TargetShortlistPackets(int rows, int first, const sampling::ShortlistRowSpecs& specs) {
+    auto packets = shortlist_.SelectPackets(TargetLogits(rows, first), rows, kVocab, kVocab, specs);
+    CheckLogitRead();
+    return packets;
+  }
   sampling::CandidateRows TargetShortlist(int rows, int first, int k) {
     auto result = shortlist_.Select(TargetLogits(rows, first), rows, kVocab, kVocab, k);
     CheckLogitRead();
@@ -1225,6 +1230,21 @@ class Engine {
     if (bf16_draft_active_ && bf16_draft_dense_) return true;
 #endif
     return draft_dense_ != nullptr;
+  }
+  const sampling::ShortlistPacket* DraftShortlistPacket(int rows, const sampling::Options& o) {
+    if (!sampling::CanPenaltyShortlist(o)) return nullptr;
+    const bool individual = IndividualDraft();
+    const int vocab = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
+    if (rows < 1 || rows > kMaxRows || vocab < 1) throw std::runtime_error("invalid sampled draft head");
+    if (vocab <= o.top_k) return nullptr;
+    const int first = draft_last_only_ ? 0 : rows - 1;
+    sampling::ShortlistRowSpecs specs{};
+    specs.k[0] = uint8_t(o.top_k);
+    specs.margin[0] = sampling::PenaltyShortlistMargin(o);
+    const auto packets = shortlist_.SelectPackets(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, specs,
+                                                  draft_blocks_, individual);
+    CheckLogitRead();
+    return packets.empty() ? nullptr : &packets[0];
   }
   sampling::CandidateRows DraftShortlist(int rows, int k) {
     const bool individual = IndividualDraft();

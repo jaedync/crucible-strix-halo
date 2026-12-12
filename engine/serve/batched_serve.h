@@ -1261,6 +1261,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
       settle_.push_back(id);
       return Accept(states_.at(id), first, greedy, false, true);
     };
+    hooks.accept_compact = [this](uint64_t id, int first, std::span<const int> greedy,
+                                  sampling::ShortlistPackets rows) {
+      settle_.push_back(id);
+      return Accept(states_.at(id), first, greedy, false, true, rows);
+    };
     hooks.settle = [this] {
       // Flushes overwrite the residual rows, so they wait until every request has read its rows of the pass.
       for (const uint64_t id : settle_) Flush(states_.at(id));
@@ -2129,7 +2134,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
   // always the target's. A proposal without drafts appends its row as a pending pair (call Flush after the pass).
   std::vector<int> Accept(State& s, int first, std::span<const int> greedy, bool mtp_overlapped = false,
-                          [[maybe_unused]] bool packed = false) {
+                          [[maybe_unused]] bool packed = false, sampling::ShortlistPackets packets = {}) {
     const Proposal& p = s.proposal;
     const int depth = int(p.input.size()) - 1;
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
@@ -2140,7 +2145,25 @@ class BatchSpecDecoder : public BatchMtpSlots {
     const size_t vocab = size_t(engine_.Vocabulary());
     const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
-    if (independent && sampling::UseShortlist(o)) {
+    const bool row_eligible = sampling::CanPenaltyShortlist(o) ||
+                              (s.in_thinking && s.output_sampling && sampling::CanPenaltyShortlist(*s.output_sampling));
+    bool use_packets = !s.grammar && !packets.empty() && row_eligible;
+    if (!use_packets && !s.grammar && !mtp_overlapped && depth + 1 <= sampling::kShortlistMaxRows) {
+      if constexpr (requires { engine_.TargetShortlistPackets(depth + 1, first, sampling::ShortlistRowSpecs{}); }) {
+        sampling::ShortlistRowSpecs specs{};
+        sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false);
+        bool any = specs.k[0] > 0;
+        for (int r = 1; r <= depth; ++r) {
+          sampling::FillShortlistRowSpec(specs, r, o, s.output_sampling, s.in_thinking);
+          any |= specs.k[r] > 0;
+        }
+        if (any) {
+          packets = engine_.TargetShortlistPackets(depth + 1, first, specs);
+          use_packets = !packets.empty();
+        }
+      }
+    }
+    if (!use_packets && independent && sampling::UseShortlist(o)) {
       auto compact = sampling::TargetCandidates(engine_, o, depth + 1, first);
       if (!compact.empty()) {
         verified = sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t row) {
@@ -2149,13 +2172,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
       }
     }
 #ifndef QWEN4_MODEL_TARGET
-    else if (independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
+    else if (!use_packets && independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
       verified = ShortlistVerify(p, first, greedy, o);
     }
 #endif
     // A rejected draft invalidates the rest of its span. Copy only rows that can change the winner.
     const bool lazy_penalties = p.packed_draw && !s.grammar && o.temperature == 0;
-    if (sampled && !lazy_penalties && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
+    if (sampled && !lazy_penalties && !use_packets && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
       verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
@@ -2164,7 +2187,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
       verified = crucible::sampling::MatchAcceptPhased(
           std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.output_sampling,
-          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties, lazy_penalties);
+          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties, lazy_penalties, packets);
     }
     const int accepted = int(verified.size()) - 1;
     engine_.SelectStream(s.slot);
