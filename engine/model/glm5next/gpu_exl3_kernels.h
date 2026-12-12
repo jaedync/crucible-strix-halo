@@ -2435,8 +2435,8 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
     throw std::invalid_argument("glm5_next: invalid LaunchGlm5NextLinear arguments");
   }
   if ((src_is_f16 || dst_is_f16) &&
-      (exact_decode || !lin.IsExl3() || lin.k != 6 || n_tokens < 16 || sc.exl3_r < 16 || sc.xh_packed == nullptr)) {
-    throw std::invalid_argument("glm5_next: FP16 IO requires K=6 EXL3 prefill (!exact_decode, n_tokens >= 16)");
+      (exact_decode || !lin.IsExl3() || lin.k != 6 || sc.exl3_r < 16 || sc.xh_packed == nullptr)) {
+    throw std::invalid_argument("glm5_next: FP16 linear I/O requires non-exact K=6 EXL3 prefill with xh_packed");
   }
   const float* d_src = reinterpret_cast<const float*>(d_src_v);
   float* d_dst = reinterpret_cast<float*>(d_dst_v);
@@ -2475,10 +2475,6 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
   const bool wmma_k_wide = (lin.k == 7 || lin.k == 8 || lin.k == 25 || lin.k == 35);
   const int max_partial_rows = std::max(1, static_cast<int>(sc.partial_elems / static_cast<size_t>(lin.out_dim)));
   const int max_chunk = std::min(sc.exl3_r, max_partial_rows);
-
-  if ((src_is_f16 || dst_is_f16) && (exact_decode || lin.k != 6 || sc.exl3_r < 16 || sc.xh_packed == nullptr)) {
-    throw std::invalid_argument("glm5_next: FP16 linear I/O requires non-exact K=6 prefill with xh_packed");
-  }
 
   // All chunks execute strictly in-order on the same HIP stream with ZERO host synchronization!
   for (int r0 = 0; r0 < n_tokens;) {
