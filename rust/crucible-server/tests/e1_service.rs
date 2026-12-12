@@ -1772,6 +1772,47 @@ fn yarn_request_mode_the_fit_decides_the_mode_once() {
     }
 }
 
+#[test]
+fn glm5next_max_room_fills_the_slot_across_the_flash_boundary() {
+    let mut options = opts("glm-5.3-flash");
+    options.defaults.max_tokens = MaxDefault::All;
+    let request = validate(r#"{"messages":[{"role":"user","content":"hi"}]}"#, "chat", &options).unwrap();
+    let explicit = validate(r#"{"prompt":[42],"max_tokens":512}"#, "completion", &options).unwrap();
+    for context in [262_144, 524_288, 1_048_576] {
+        let mut tokenizer = FakeTokenizer::new(vec![42; 262_144]);
+        tokenizer.flags.push("glm5next");
+        let (s, _) = service(FakeBackend::new(Value::Int(context)), tokenizer, ServiceOptions::default());
+        let (planned, ids, _) = s.plan(&request).unwrap();
+        assert_eq!(planned.max_tokens, context - ids.len() as i64 + 1);
+        assert!(!planned.max_tokens_all);
+        for n in (262_140..=262_150).chain([524_288, context - 1, context]).filter(|&n| n <= context) {
+            let fitted = s.fit(&request, n).unwrap();
+            assert_eq!(fitted.max_tokens, context - n + 1, "context {context}, prompt {n}");
+            assert_eq!(s.fit(&explicit, n).unwrap().max_tokens, 512);
+        }
+    }
+}
+
+#[test]
+fn glm5next_ignores_the_flash_yarn_reserve() {
+    let mut options = opts("glm-5.3-flash");
+    options.defaults.max_tokens = MaxDefault::All;
+    let request = validate(r#"{"prompt":[42]}"#, "completion", &options).unwrap();
+    let mut tokenizer = FakeTokenizer::new(vec![42]);
+    tokenizer.flags.push("glm5next");
+    let (s, _) = service(
+        FakeBackend::new(Value::Int(524_288)),
+        tokenizer,
+        ServiceOptions { rope_word: Some("auto:2".into()), rope_reserve: Some(32_768), ..ServiceOptions::default() },
+    );
+    for n in [229_377, 229_378, 262_144, 524_288] {
+        let fitted = s.fit(&request, n).unwrap();
+        assert_eq!(fitted.max_tokens, 524_288 - n + 1);
+        assert_eq!(fitted.rope_mode, None);
+        assert_eq!(fitted.rope_clamped_from, 0);
+    }
+}
+
 /// server/http.py Service.fit with a Qwen4 tokenizer (qwen4_format.MAX_POSITION_EMBEDDINGS = 1048576); server/tests/test_qwen4_format.py::test_main_routes_qwen4_to_crucible_qwen4_and_1m_native_ctx sets that context
 #[test]
 fn qwen4_max_room_uses_the_qwen4_native_positions() {

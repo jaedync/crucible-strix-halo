@@ -357,7 +357,10 @@ impl Service {
 
     /// Service.fit
     pub fn fit(&self, request: &Request, prompt_count: i64) -> Res<Request> {
-        if self.opt.rope_reserve.is_some() {
+        // The GLM plugin admits only native slots (context <= max_position_embeddings).
+        // Neither the Flash-Next position limit nor its YaRN reserve applies to them.
+        let glm5next = self.tokenizer.flag("glm5next");
+        if self.opt.rope_reserve.is_some() && !glm5next {
             return self.fit_reserve(request, prompt_count);
         }
         if !(request.max_tokens_all || self.opt.clamp_max_tokens) {
@@ -366,8 +369,13 @@ impl Service {
         let context = self.context_for(request, self.context_required()?);
         let room = context - prompt_count + 1;
         if request.max_tokens_all {
-            let native =
-                if self.tokenizer.flag("qwen4") { MAX_POSITION_EMBEDDINGS } else { crate::rope::ROPE_NATIVE_POSITIONS };
+            let native = if glm5next {
+                context
+            } else if self.tokenizer.flag("qwen4") {
+                MAX_POSITION_EMBEDDINGS
+            } else {
+                crate::rope::ROPE_NATIVE_POSITIONS
+            };
             let room = crate::rope::max_room(context, prompt_count, native);
             let mut out = request.clone();
             out.max_tokens = room.max(1);
