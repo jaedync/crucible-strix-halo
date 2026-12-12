@@ -424,10 +424,10 @@ void TestPackReaderFailClosedAndTransforms() {
     assert(threw);
   }
 
-  // 5b. Fail closed when EXL3 K is out of [1, 8] (e.g. K=9 -> trellis dim2 = 144).
-  {
+  // Linear dispatch starts at K=2. Only the embedding supports K=1.
+  for (int k : {1, 9}) {
     auto m = BuildSyntheticExl3Pack(g, true, 48, 4);
-    m["model.llm.layers.0.attn.wq_du.trellis"] = MakeZeros("I16", {g.hidden / 16, (g.q_heads * g.head_dim) / 16, 144});
+    m["model.llm.layers.0.attn.wq_du.trellis"] = MakeZeros("I16", {g.hidden / 16, (g.q_heads * g.head_dim) / 16, 16 * k});
     WriteSafetensors(tmp / "model-00001-of-00001.safetensors", m);
     WriteIndex(tmp, "model-00001-of-00001.safetensors", m);
     st::Checkpoint ck(tmp.string());
@@ -733,6 +733,15 @@ void TestReviewRound1Regressions() {
       threw_amax = true;
     }
     assert(threw_amax);
+    for (float amax : {-1.0f, std::numeric_limits<float>::max()}) {
+      bool rejected = false;
+      try {
+        ink::DequantizeNvfp4Expert(packed.data(), scale_e4m3.data(), amax, 0.5f, 1, 16, out.data());
+      } catch (const std::invalid_argument&) {
+        rejected = true;
+      }
+      assert(rejected);
+    }
   }
 
   // M2b: MXFP8 OCP E8M0 0xFF must decode as NaN (not +inf).
@@ -760,6 +769,13 @@ void TestReviewRound1Regressions() {
   // CarryScratchBytes and TotalStreamBytes clamp negative inputs to 0.
   {
     ink::Inkling2Geometry bad = g;
+    bad.hidden = std::numeric_limits<int>::max();  // 2 * hidden in controller inputs
+    assert(!bad.IsValid());
+    bad = g;
+    bad.d_rel = 65536;
+    bad.rel_extent = 65536;
+    assert(!bad.IsValid());
+    bad = g;
     bad.log_scale_n_floor = 0.0f;
     assert(!bad.IsValid());
     bad = g;

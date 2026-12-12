@@ -557,7 +557,12 @@ static void TestExceptionSafetyAndBoundsChecks() {
   Inkling2RollbackLog rb;
   CHECK_THROWS(rb.CapturePreVerify(st, 0));
   CHECK_THROWS(rb.CapturePreVerify(st, kInkling2MaxSpecDrafts + 2));
+  st.pos = st.max_ctx - 1;
+  CHECK_THROWS(rb.CapturePreVerify(st, 2));
+  st.pos = 0;
   rb.CapturePreVerify(st, 2);
+  CHECK_THROWS(rb.RollbackToCommitted(st, 1));  // No convolution snapshots recorded yet.
+  CHECK_THROWS(rb.RecordStep(st, 1));  // Missing step 0.
   CHECK_THROWS(rb.RecordStep(st, -1));
   CHECK_THROWS(rb.RecordStep(st, 2));
   CHECK_THROWS(rb.RollbackToCommitted(st, 0));

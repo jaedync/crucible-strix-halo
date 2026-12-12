@@ -145,10 +145,10 @@ static void TestRound1OverflowAndBoundsRegressions() {
   // H1: silent 64-bit size_t wraparound in dense arenas, state bytes, and workspace bytes must throw.
   {
     Inkling2Geometry g = kInkling2Tiny;
-    g.hidden = 1 << 30;
+    g.hidden = 1 << 29;
     g.q_heads = 1 << 20;
     g.kv_heads = 1 << 20;
-    g.head_dim = 1 << 10;  // q_dim = 2^30; q_dim * d = 2^60, * 4 * layers overflows size_t
+    g.head_dim = 1 << 10;  // q_dim = 2^30; q_dim * d = 2^59, * 4 * layers overflows size_t
     assert(g.IsValid());
     AssertThrows<std::overflow_error>([&] { (void)PlanInkling2DenseArenas(g); });
     AssertThrows<std::overflow_error>([&] { (void)PlanInkling2StateBytes(g, 1 << 30); });

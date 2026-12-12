@@ -12,6 +12,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -237,11 +238,14 @@ inline Inkling2MtpGeometry ParseMtpConfigJson(const std::string& config_path) {
   };
 
   auto parse_mtp_obj = [&](st::Scanner& s) {
+    if (saw_mtp) throw std::runtime_error("inkling2 mtp: duplicate mtp_config");
     saw_mtp = true;
+    std::set<std::string> fields;
     s.Expect('{');
     while (!s.Peek('}')) {
       const std::string key = s.Str();
       s.Expect(':');
+      if (!fields.insert(key).second) throw std::runtime_error("inkling2 mtp: duplicate field " + key);
       if (key == "hidden_size") {
         g.hidden = ReadJsonInt32(s, "hidden_size");
       } else if (key == "num_hidden_layers") {

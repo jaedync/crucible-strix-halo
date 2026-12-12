@@ -2,6 +2,7 @@
 // Supports public ExLlamaV3 mul1 packs (turboderp, trjxter), upstream NVFP4/MXFP8 packs, and dense BF16/F32 packs.
 #pragma once
 
+#include "../../exl3/decode_support.h"
 #include "../../exl3/embed_trellis.h"
 #include "../../exl3/safetensors.h"
 #include "geometry.h"
@@ -90,8 +91,8 @@ inline Exl3LinearMeta ValidateExl3Linear(st::Checkpoint& ck, const std::string& 
     throw std::runtime_error("inkling2 pack: trellis K dimension not multiple of 16 on " + prefix);
   }
   const int64_t k = tr.shape[2] / 16;
-  if (k < 1 || k > 8) {
-    throw std::runtime_error("inkling2 pack: trellis K out of range [1,8] on " + prefix);
+  if (k > crucible::kMaxWideDecodeK || !crucible::LoadableDecodeK(int(k))) {
+    throw std::runtime_error("inkling2 pack: trellis K out of range [2,8] on " + prefix);
   }
   if (tr.shape[1] <= 0 || tr.shape[1] > std::numeric_limits<int>::max() / 16) {
     throw std::runtime_error("inkling2 pack: trellis out dimension overflow on " + prefix);

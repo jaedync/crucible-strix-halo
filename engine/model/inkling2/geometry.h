@@ -143,7 +143,8 @@ struct Inkling2Geometry {
     if (int64_t(kv_heads) * int64_t(head_dim) > kMaxInt) return false;
     if (int64_t(q_heads) * int64_t(d_rel) > kMaxInt) return false;
     if (int64_t(kv_heads) * int64_t(sconv_kernel) > kMaxInt) return false;
-    if (int64_t(moe_inter) > kMaxInt / 2) return false;
+    if (hidden > kMaxInt / 2 || moe_inter > kMaxInt / 2 || loop_len > kMaxInt / 2) return false;
+    if (int64_t(d_rel) * rel_extent > kMaxInt || int64_t(d_rel) * sliding_window > kMaxInt) return false;
     return true;
   }
 
