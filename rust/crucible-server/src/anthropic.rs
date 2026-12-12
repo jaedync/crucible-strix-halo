@@ -10,7 +10,12 @@ use crucible_chat::{Dict, Value};
 
 /// IGNORED: known Anthropic fields that do not change this server's prompt. They are accepted so that a client can
 /// send its generation body as it is. Any other field is refused, because it could change the prompt.
-pub const IGNORED: [&str; 14] = [
+pub const IGNORED: [&str; 19] = [
+    "seed",
+    "speed",
+    "inference_geo",
+    "workspace_id",
+    "user_profile_id",
     "max_tokens",
     "stream",
     "temperature",
@@ -134,7 +139,10 @@ fn blocks(content: &Value) -> R<Vec<Value>> {
 
 /// tool_result(block)
 fn tool_result(block: &Value) -> R<Value> {
-    block_fields(block, &["tool_use_id", "content", "is_error"])?;
+    block_fields(block, &["tool_use_id", "content", "is_error", "toolset_name"])?;
+    if block.get("toolset_name").is_some_and(|v| !v.is_null()) {
+        return fail("Toolsets are not supported.");
+    }
     let id = match block.get("tool_use_id") {
         Some(Value::Str(s)) if !s.is_empty() => s.clone(),
         _ => return fail("A tool_result block needs a tool_use_id."),
@@ -205,7 +213,14 @@ fn assistant_message(content: &Value) -> R<Value> {
         } else if kind_is(&block, "redacted_thinking") {
             block_fields(&block, &["data"])?; // encrypted text that this model cannot read
         } else if kind_is(&block, "tool_use") {
-            block_fields(&block, &["id", "name", "input"])?;
+            block_fields(&block, &["id", "name", "input", "caller", "toolset_name"])?;
+            if block.get("toolset_name").is_some_and(|v| !v.is_null())
+                || block
+                    .get("caller")
+                    .is_some_and(|v| !matches!(v, Value::Dict(d) if d.len() == 1 && kind_is(v, "direct")))
+            {
+                return fail("Only direct tool calls are supported.");
+            }
             let (Some(Value::Str(id)), Some(input @ Value::Dict(_))) = (block.get("id"), block.get("input")) else {
                 return fail("A tool_use block needs an id, a name, and an input object.");
             };
@@ -280,8 +295,18 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
     for tool in list {
         let tool = match tool {
             Value::Dict(t)
-                if keys_within(t, &["name", "description", "input_schema", "type", "cache_control", "strict"])
-                    && t.get("type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
+                if keys_within(
+                    t,
+                    &[
+                        "name",
+                        "description",
+                        "input_schema",
+                        "type",
+                        "cache_control",
+                        "strict",
+                        "eager_input_streaming",
+                    ],
+                ) && t.get("type").is_none_or(|kind| str_is(Some(kind), "custom")) =>
             {
                 t
             }
@@ -292,6 +317,9 @@ fn chat_tools(value: &Value) -> R<Vec<Value>> {
                 )
             }
         };
+        if !matches!(tool.get("eager_input_streaming"), None | Some(Value::Null | Value::Bool(_))) {
+            return fail_at("eager_input_streaming must be true or false.", "tools");
+        }
         // The template renders each tool as JSON, so the keys keep the usual OpenAI order: name, description,
         // parameters.
         let mut function = dict! {"name" => tool.get("name").cloned().unwrap_or(Value::Null)};
@@ -353,8 +381,17 @@ fn thinking_switch(value: &Value, body: &mut Dict) -> R<()> {
         _ => return fail_at("thinking type must be enabled, disabled, or adaptive.", "thinking"),
     };
     let enabled = str_is(thinking.get("type"), "enabled");
-    if !keys_within(thinking, &["type", "budget_tokens"]) || (thinking.contains_key("budget_tokens") && !enabled) {
-        return fail_at("thinking supports type and, when enabled, budget_tokens.", "thinking");
+    if let Some(display) = thinking.get("display") {
+        if str_is(thinking.get("type"), "disabled")
+            || !(display.is_null() || matches!(display.as_str(), Some("summarized" | "omitted")))
+        {
+            return fail_at("Use display summarized or omitted with enabled or adaptive thinking.", "thinking");
+        }
+    }
+    if !keys_within(thinking, &["type", "budget_tokens", "display"])
+        || (thinking.contains_key("budget_tokens") && !enabled)
+    {
+        return fail_at("Use type, display for active thinking, and budget_tokens for enabled thinking.", "thinking");
     }
     // the budget limits output, not the prompt
     body.insert("enable_thinking".into(), Value::Bool(!str_is(thinking.get("type"), "disabled")));
@@ -493,6 +530,21 @@ mod tests {
             pyjson::dumps(body.k("tools")),
             r#"[{"type": "function", "function": {"name": "read", "description": "Read.", "parameters": {"type": "object"}}}, {"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}]"#
         );
+    }
+
+    #[test]
+    fn replay_accepts_direct_callers_but_not_server_tools() {
+        let history = r#"{"messages":[{"role":"user","content":"test"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"ping","input":{},
+                "caller":{"type":"direct"},"toolset_name":null}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok","toolset_name":null}]}]}"#;
+        let chat = convert(history);
+        let call = chat.k("messages").n(1).k("tool_calls").n(0);
+        assert_eq!(call.k("function").k("arguments").as_str(), Some("{}"));
+        assert_eq!(chat.k("messages").n(2).k("content").as_str(), Some("ok"));
+        for invalid in [history.replace("direct", "code_execution"), history.replace("null", r#""computer""#)] {
+            assert_eq!(refused(&invalid).1.as_deref(), Some("messages"));
+        }
     }
 
     #[test]
@@ -660,7 +712,7 @@ mod tests {
             ),
             (
                 r#"{"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled", "budget_tokens": 1}}"#,
-                "thinking supports type and, when enabled, budget_tokens.",
+                "Use type, display for active thinking, and budget_tokens for enabled thinking.",
                 Some("thinking"),
             ),
             ("[]", "The request must be a JSON object.", None),
