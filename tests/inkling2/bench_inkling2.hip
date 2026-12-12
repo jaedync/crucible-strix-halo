@@ -32,10 +32,13 @@ struct Fixture {
   std::mt19937 rng{1977};
   DeviceArena mem;
   explicit Fixture(size_t bytes) : mem(bytes) {}
-  float* Floats(size_t n) {
+  std::vector<float> Values(size_t n) {
     std::vector<float> v(n);
     for (auto& x : v) x = float(int(rng() & 1023) - 512) / 8192;
-    return mem.UploadVector(v);
+    return v;
+  }
+  float* Floats(size_t n) {
+    return mem.UploadVector(Values(n));
   }
 };
 
@@ -58,10 +61,20 @@ BenchArm Prep() {
   p.msg_queries = f->Floats(4 * D);
   float* y = f->Floats(4 * D);
   p.msg_mlp_out = y + 3 * D;
+#ifndef INKLING_BASELINE
+  // Scratch allocation must not advance the reference random sequence.
+  p.scratch = reinterpret_cast<float*>(f->mem.AllocBytes(PrepScratchElements(mini, 1) * sizeof(float)));
+#endif
   for (int b = 0; b < 3; ++b) {
     p.norm[b] = f->Floats(D);
     p.out[b] = y + b * D;
+#ifdef INKLING_BASELINE
     p.ctrl[b] = {f->Floats(2 * D * p.rank), f->Floats(D * p.rank), f->Floats(D * p.rank)};
+#else
+    p.ctrl[b].down = {f->Floats(2 * D * p.rank)};
+    p.ctrl[b].gain = UploadPrepMatrix(f->mem, nullptr, "", f->Values(D * p.rank), p.rank);
+    p.ctrl[b].forget = UploadPrepMatrix(f->mem, nullptr, "", f->Values(D * p.rank), p.rank);
+#endif
   }
 #ifdef INKLING_BASELINE
   auto* slot = reinterpret_cast<InklingAttnPrepParams*>(f->mem.AllocBytes(sizeof(p)));

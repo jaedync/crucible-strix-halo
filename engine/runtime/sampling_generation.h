@@ -53,7 +53,14 @@ inline float SampledDepthConfidence(float margin) {
 template <class Engine>
 std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Options& options,
                                        const sampling::PenaltyHistory& history, uint64_t position) {
-  if constexpr (requires { eng.DraftShortlist(rows, options.top_k); }) {
+  if constexpr (requires { eng.DraftShortlistPacket(rows, options); }) {
+    if (sampling::CanPenaltyShortlist(options)) {
+      if (const sampling::ShortlistPacket* pkt = eng.DraftShortlistPacket(rows, options)) {
+        if (auto dist = sampling::VerifyShortlistPacket(*pkt, options, history))
+          return {dist->KeyedSample(options.seed, position), sampling::ShortlistRawMargin(*pkt)};
+      }
+    }
+  } else if constexpr (requires { eng.DraftShortlist(rows, options.top_k); }) {
     if (sampling::UseShortlist(options)) {
       auto candidates = eng.DraftShortlist(rows, options.top_k);
       if (!candidates.empty()) {
@@ -205,9 +212,21 @@ class SampledGeneration {
   void Serial() {
     metrics_.Begin();
     eng_.Forward(&result_.ids.back(), 1, replay_, 1, o_.dump);
-    const auto logits = eng_.CopyLogits(1);
-    tail_logits_ = logits;
     const bool save = o_.conversation && o_.conversation->save;
+    std::optional<int> compact_token;
+    if constexpr (requires { eng_.TargetShortlistPackets(1, 0, sampling::ShortlistRowSpecs{}); }) {
+      if (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
+        sampling::ShortlistRowSpecs specs{};
+        sampling::FillShortlistRowSpec(specs, 0, o_.sampling, std::nullopt, false);
+        const auto packets = eng_.TargetShortlistPackets(1, 0, specs);
+        if (!packets.empty()) {
+          if (auto dist = sampling::VerifyShortlistPacket(packets[0], o_.sampling, penalties_))
+            compact_token = dist->KeyedSample(o_.sampling.seed, Next());
+        }
+      }
+    }
+    const auto logits = compact_token ? std::vector<float>{} : eng_.CopyLogits(1);
+    if (save) tail_logits_ = logits;
     const bool catchup = o_.spec && save && !o_.dflash_draft;
     // Keep the new trunk stack before predictor catch-up overwrites H().
     if (save) Rows(carry_, 0, 0, 1);
@@ -218,9 +237,9 @@ class SampledGeneration {
     }
     if (o_.spec && !o_.dflash_draft) valid_mtp_tail_ = catchup;
     metrics_.End(Metrics::kVerify, 1);
-    Push(sampling::Draw(logits, o_.sampling, penalties_, Next()));
+    Push(compact_token ? *compact_token : sampling::Draw(logits, o_.sampling, penalties_, Next()));
     if (catchup) ctoks_ = {result_.ids.back()};
-    Trace(logits);
+    if (!logits.empty()) Trace(logits);
     replay_ = 0;
     ++result_.forwards;
     metrics_.StepDone();
@@ -309,14 +328,30 @@ class SampledGeneration {
     metrics_.Begin();
     eng_.Forward(input.data(), depth + 1, replay_, 1);
     // Snapshots and traces need raw logits. Ordinary keyed verification only needs
-    // the top-k candidates; on overflow keep the original full-row path.
+    // the top-k candidates; on overflow or uncertified row fall back per row.
+    sampling::ShortlistPackets packets;
     sampling::CandidateRows compact;
-    if (!o_.target_trace && !o_.conversation && !o_.dflash_draft)
-      compact = sampling::TargetCandidates(eng_, o_.sampling, depth + 1);
-    const auto logits = compact.empty() ? eng_.CopyLogits(depth + 1) : std::vector<float>{};
+    if (!o_.target_trace && !o_.conversation && !o_.dflash_draft) {
+      if constexpr (requires { eng_.TargetShortlistPackets(depth + 1, 0, sampling::ShortlistRowSpecs{}); }) {
+        if (sampling::CanPenaltyShortlist(o_.sampling) && depth + 1 <= sampling::kShortlistMaxRows) {
+          sampling::ShortlistRowSpecs specs{};
+          for (int r = 0; r <= depth; ++r)
+            sampling::FillShortlistRowSpec(specs, r, o_.sampling, std::nullopt, false);
+          packets = eng_.TargetShortlistPackets(depth + 1, 0, specs);
+        }
+      } else {
+        compact = sampling::TargetCandidates(eng_, o_.sampling, depth + 1);
+      }
+    }
+    const auto logits = (packets.empty() && compact.empty()) ? eng_.CopyLogits(depth + 1) : std::vector<float>{};
     metrics_.End(Metrics::kVerify, depth + 1);
     // Match acceptance: every emitted token is the target's own keyed draw at its position.
     const std::vector<int> verified = sampling::MatchAccept(proposals.ids, &penalties_, [&](size_t row) {
+      if (!packets.empty()) {
+        if (auto dist = sampling::VerifyShortlistPacket(packets[row], o_.sampling, penalties_))
+          return dist->KeyedSample(o_.sampling.seed, next + row);
+        return sampling::Draw(eng_.CopyLogits(1, int(row)), o_.sampling, penalties_, next + row);
+      }
       if (!compact.empty())
         return sampling::FromShortlist(std::move(compact[row]), o_.sampling).KeyedSample(o_.sampling.seed, next + row);
       const auto row_logits = std::span(logits).subspan(row * size_t(eng_.Vocabulary()), eng_.Vocabulary());

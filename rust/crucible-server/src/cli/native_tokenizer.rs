@@ -400,9 +400,12 @@ impl NativeTokenizer {
             preserve_thinking: request.preserve_thinking,
             effort_word: request.effort_word.clone(),
         };
-        let text = template
+        let mut text = template
             .render_with_vision(&msgs_owned, &opts, self.glm5next && !request.images.is_empty())
             .map_err(|e| map_chat_err(e, request))?;
+        if self.glm5next && add_generation_prompt && request.in_thinking == Some(false) {
+            text.push_str(THINK_END_TAG);
+        }
         Ok((text, restore))
     }
 
@@ -648,6 +651,12 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn think_close_ids(&self) -> Res<Vec<i64>> {
+        if self.glm5next {
+            return self
+                .think_end_id
+                .map(|id| vec![id])
+                .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
+        }
         let res = self.think_close.get_or_init(|| match &self.kind {
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
@@ -693,8 +702,13 @@ impl Tokenizer for NativeTokenizer {
                 Ok(Some(out))
             }
             Kind::Hf { tokenizer, content, .. } => {
-                let (end_tag, newline, after) =
-                    if self.hy4 { (HY4_THINK_END_TAG, "", "") } else { (THINK_END_TAG, "\n", "\n\n") };
+                let (end_tag, newline, after) = if self.hy4 {
+                    (HY4_THINK_END_TAG, "", "")
+                } else if self.glm5next {
+                    (THINK_END_TAG, "", "")
+                } else {
+                    (THINK_END_TAG, "\n", "\n\n")
+                };
                 let with_nl = format!("{trimmed}{newline}");
                 let body = match content {
                     Some(c) if c.has_special(trimmed) => {
@@ -1133,6 +1147,22 @@ mod tests {
         }
         assert_eq!(out.len(), 64);
         assert!(stream.ids.len() < 16, "HfStream leaked {} buffered IDs", stream.ids.len());
+    }
+
+    #[test]
+    fn glm5next_closes_in_one_token_even_for_a_short_budget() {
+        let mut added = GLM5NEXT_REQUIRED.to_vec();
+        added.extend([("<|image|>", 154_854), ("<think>", 154_841), ("</think>", 154_842)]);
+        let dir = make_temp_ckpt("glm-close", r#"{"model_type":"glm5_next"}"#, &synthetic_hf_tokenizer_json(&added));
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let markers = crate::sched::backend::family_markers(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(tok.flag("glm5next"));
+        assert!(matches!(tok.think_end_id(), Value::Int(154_842)));
+        assert_eq!(tok.think_close_ids().unwrap(), [154_842]);
+        assert_eq!(markers, [154_842, 154_843, 154_844]);
+        let closed = tok.closed_think_ids("plan", &[]).unwrap().unwrap();
+        assert_eq!(tok.decode(&closed).unwrap(), "plan</think>");
     }
 
     /// Review R1 H2: think_close_ids must include QWEN_BUDGET_SENTENCE and exact family newlines/end-tag.

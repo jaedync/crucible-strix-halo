@@ -1038,11 +1038,15 @@ def run_canary(cfg: SwarmConfig, model: str, stats: _SwarmStats, manager: _Serve
     if (res["status"] != 200 or res["error"]) and restart_overlapped():
         return None
     stats.record_status(res["status"])
-    text = (res["content"] + "|" + res["reasoning"]).strip("|").strip()
-    digest = hashlib.sha256((res["content"] + "|" + res["reasoning"]).encode("utf-8")).hexdigest()[:16]
+    calls = _valid_replay_tool_calls(res.get("tool_calls"), body["messages"])
+    # Compare the actions, not their randomly generated call IDs.
+    sample = res["content"] + "|" + res["reasoning"]
+    if calls:
+        sample += json.dumps([call["function"] for call in calls], sort_keys=True)
+    digest = hashlib.sha256(sample.encode("utf-8")).hexdigest()[:16]
     with stats.lock:
         stats.canary_probes += 1
-        if res["status"] != 200 or res["error"] or not text:
+        if res["status"] != 200 or res["error"] or not (res["content"].strip() or calls):
             stats.canary_drifts += 1
         elif stats.canary_baseline is None:
             stats.canary_baseline = digest

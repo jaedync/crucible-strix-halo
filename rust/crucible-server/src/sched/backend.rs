@@ -41,6 +41,8 @@ pub const HY4_STOP_IDS: [i64; 1] = [120025];
 pub const INKLING2_STOP_IDS: [i64; 1] = [200006];
 /// GLM-5.3-Flash default EOS stop token IDs (`turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw/config.json`).
 pub const GLM5NEXT_STOP_IDS: [i64; 3] = [154820, 154827, 154829];
+/// GLM-5.3-Flash: </think>, <tool_call>, </tool_call>.
+pub const GLM5NEXT_MARKER_IDS: [i64; 3] = [154_842, 154_843, 154_844];
 /// server/hy4_format.py: MARKER_IDS
 pub const HY4_MARKER_IDS: [i64; 3] = [120030, 120035, 120036];
 /// server/hy4_format.py: ALLOCATOR_ENV
@@ -214,6 +216,8 @@ pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
 pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
     if is_hy4(checkpoint) {
         HY4_MARKER_IDS
+    } else if crate::cli::formats::is_glm5next(checkpoint) {
+        GLM5NEXT_MARKER_IDS
     } else {
         lines::MARKERS
     }
@@ -886,6 +890,8 @@ pub fn build_job(
         pixels = Some(files);
     }
     let result = (|| {
+        let think_open = options.after.is_none()
+            && crate::response::opens_thinking(request, config.markers == GLM5NEXT_MARKER_IDS);
         if let Some(out_sampling) = &request.output_sampling {
             if !config.output_sampling_ready {
                 return Err(SchedError::Api(
@@ -893,9 +899,7 @@ pub fn build_job(
                         .with_code("output_sampling_unsupported"),
                 ));
             }
-            let in_thinking = request
-                .in_thinking
-                .unwrap_or_else(|| options.after.is_none() && request.kind == "chat" && request.enable_thinking);
+            let in_thinking = request.in_thinking.unwrap_or(think_open);
             let resolved_think_end = match options.think_end_id {
                 None => Some(config.markers[0]),
                 Some(v) => v,
@@ -982,10 +986,7 @@ pub fn build_job(
         if let Some(marks) = options.prefix_marks.as_ref().filter(|m| m.truthy()) {
             turn.insert("prefix_marks".into(), marks.clone());
         }
-        turn.insert(
-            "think_open".into(),
-            Value::Bool(options.after.is_none() && request.kind == "chat" && request.enable_thinking),
-        );
+        turn.insert("think_open".into(), Value::Bool(think_open));
         if let Some(mode) = request.rope_mode.as_ref().filter(|m| !m.is_empty()) {
             turn.insert("rope_mode".into(), Value::str(mode));
         }

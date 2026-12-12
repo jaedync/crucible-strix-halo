@@ -191,7 +191,7 @@ static void HostDecodeExl3TileMul1(const uint32_t* tile_u32, int k, float w16x16
 static void TestExl3Mul1Reuse() {
   constexpr int I = 256;
   constexpr int O = 128;
-  constexpr int R = 4;
+  constexpr int R = 11;
   std::mt19937 rng(991122u);
   std::uniform_int_distribution<uint32_t> u32(0, 0xFFFFFFFFu);
   std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
@@ -255,22 +255,43 @@ static void TestExl3Mul1Reuse() {
         arena, reinterpret_cast<const uint8_t*>(raw_trellis.data()), suh_f16.data(), svh_f16.data(), I, O, k);
 
     float* d_x = nullptr;
-    float* d_y4 = nullptr;
+    float* d_batch = nullptr;
     float* d_y1 = nullptr;
     HIP_OK(hipMalloc(&d_x, size_t(R * I) * sizeof(float)));
-    HIP_OK(hipMalloc(&d_y4, size_t(R * O) * sizeof(float)));
+    HIP_OK(hipMalloc(&d_batch, size_t(R * O) * sizeof(float)));
     HIP_OK(hipMalloc(&d_y1, size_t(R * O) * sizeof(float)));
     HIP_OK(hipMemcpy(d_x, x_host.data(), size_t(R * I) * sizeof(float), hipMemcpyHostToDevice));
 
-    LaunchInkling2Exl3Linear(lin, d_x, R, O, d_y4, ws);
+    LaunchInkling2Exl3Linear(lin, d_x, R, O, d_batch, ws);
     for (int r = 0; r < R; ++r) {
       LaunchInkling2Exl3Linear(lin, d_x + size_t(r * I), 1, O, d_y1 + size_t(r * O), ws);
     }
     HIP_OK(hipDeviceSynchronize());
 
-    std::vector<float> y4_host(size_t(R * O)), y1_host(size_t(R * O));
-    HIP_OK(hipMemcpy(y4_host.data(), d_y4, y4_host.size() * sizeof(float), hipMemcpyDeviceToHost));
+    std::vector<float> batch_host(size_t(R * O)), y1_host(size_t(R * O));
+    HIP_OK(hipMemcpy(batch_host.data(), d_batch, batch_host.size() * sizeof(float), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(y1_host.data(), d_y1, y1_host.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    // An extra output column selects the separate input transform. Compare every tail row.
+    std::vector<float> padded(R * (O + 1), -13.5f);
+    DeviceArena extra(1 << 20);
+    auto* pad = extra.UploadVector(padded);
+    LaunchInkling2Exl3Linear(lin, d_x, R, O + 1, pad, ws);
+    HIP_OK(hipMemcpy(padded.data(), pad, padded.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int r = 0; r < R; ++r) {
+      assert(std::memcmp(batch_host.data() + r * O, padded.data() + r * (O + 1), O * sizeof(float)) == 0);
+      assert(padded[r * (O + 1) + O] == -13.5f);
+    }
+    Exl3ProjectionBatch batch;
+    std::vector<float> copies(5 * R * O);
+    auto* dst = extra.UploadVector(copies);
+    for (int i = 0; i < 5; ++i) batch.Add(lin, d_x, dst + i * R * O, I, O);
+    AssertThrows<std::invalid_argument>([&] { batch.Add(lin, d_x, dst, I, O); });
+    LaunchExl3Projections(batch, R, nullptr);
+    HIP_OK(hipMemcpy(copies.data(), dst, copies.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int i = 0; i < 5; ++i) {
+      assert(std::memcmp(copies.data() + i * R * O, y1_host.data(), R * O * sizeof(float)) == 0);
+    }
 
     // H3 / M2 negative tests on the first K iteration.
     if (k == 4) {
@@ -291,15 +312,15 @@ static void TestExl3Mul1Reuse() {
     }
 
     HIP_OK(hipFree(d_x));
-    HIP_OK(hipFree(d_y4));
+    HIP_OK(hipFree(d_batch));
     HIP_OK(hipFree(d_y1));
 
-    const float rel_cpu = RelL2Diff(y4_host, y_cpu);
-    const float diff_r1_r4 = MaxAbsDiff(y4_host, y1_host);
-    std::printf("PASS: TestExl3Mul1Reuse (K=%d, I=%d, O=%d) rel_vs_cpu=%.3e, R4_vs_R1=%.3e\n",
-                k, I, O, rel_cpu, diff_r1_r4);
+    const float rel_cpu = RelL2Diff(batch_host, y_cpu);
+    const float batch_diff = MaxAbsDiff(batch_host, y1_host);
+    std::printf("PASS: TestExl3Mul1Reuse (K=%d, I=%d, O=%d) rel_vs_cpu=%.3e, batch_vs_R1=%.3e\n",
+                k, I, O, rel_cpu, batch_diff);
     assert(rel_cpu <= 5e-4f);
-    assert(diff_r1_r4 == 0.0f);
+    assert(batch_diff == 0.0f);
   }
 }
 
@@ -418,11 +439,11 @@ static void TestInkling2TinyGpuParity() {
   for (int l = 0; l < g.layers; ++l) {
     check_aligned(dev_w.layers[size_t(l)].dense_gate_up);
     check_aligned(dev_w.layers[size_t(l)].wq.dense_w);
-    check_aligned(dev_w.layers[size_t(l)].router_w);
+    check_aligned(dev_w.layers[size_t(l)].router_w.data);
     assert(dev_w.arena0_moe_layers[size_t(l)].Contains(dev_w.layers[size_t(l)].dense_gate_up));
     assert(dev_w.arena0_moe_layers[size_t(l)].Contains(dev_w.layers[size_t(l)].dense_down));
     assert(dev_w.arena1_attn_head.Contains(dev_w.layers[size_t(l)].wq.dense_w));
-    assert(dev_w.arena2_small_embed.Contains(dev_w.layers[size_t(l)].router_w));
+    assert(dev_w.arena2_small_embed.Contains(dev_w.layers[size_t(l)].router_w.data));
   }
   std::printf("PASS: Test3ArenaAuditAndUploadValidation (allocs=%zu)\n", dev_w.AllocationCount());
 
@@ -629,7 +650,7 @@ static void TestPrefillSkipLogitsAndLastRowOnlyParity() {
 }
 
 static void TestBf16Head() {
-  constexpr int hidden = 2304, rows = 7, vocab = 265, stride = 384;
+  constexpr int hidden = 2304, rows = 15, vocab = 265, stride = 384;
   std::mt19937 rng(31103);
   std::vector<float> x(rows * hidden), head(vocab * hidden), y(rows * stride), ref(y);
   std::vector<uint16_t> bits(head.size());
@@ -653,7 +674,22 @@ static void TestBf16Head() {
   LaunchInklingDense(lin, input, rows, stride, out, nullptr);
   HIP_OK(hipMemcpy(y.data(), out, y.size() * sizeof(float), hipMemcpyDeviceToHost));
   assert(std::memcmp(ref.data(), y.data(), y.size() * sizeof(float)) == 0);
-  std::puts("PASS: BF16 head matches expanded FP32, including tail and padding");
+  DeviceArena fp16(5 << 20);
+  for (size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = uint16_t(0x3000 + i % 1024);
+    head[i] = crucible::EmbedF16ToF32(bits[i]);
+  }
+  lin.bf16_w = nullptr;
+  lin.dense_w = fp16.UploadVector(head);
+  for (int r = 0; r < rows; ++r) LaunchInklingDense(lin, input + r * hidden, 1, stride, out + r * stride, nullptr);
+  HIP_OK(hipMemcpy(ref.data(), out, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_OK(hipMemset(out, 0, y.size() * sizeof(float)));
+  lin.dense_w = nullptr;
+  lin.f16_w = reinterpret_cast<const __half*>(fp16.UploadVector(bits));
+  LaunchInklingDense(lin, input, rows, stride, out, nullptr);
+  HIP_OK(hipMemcpy(y.data(), out, y.size() * sizeof(float), hipMemcpyDeviceToHost));
+  assert(std::memcmp(ref.data(), y.data(), y.size() * sizeof(float)) == 0);
+  std::puts("PASS: BF16 and F16 match expanded FP32, including tail and padding");
 }
 
 static void TestBlockFp(int in) {
@@ -690,12 +726,199 @@ static void TestBlockFp(int in) {
       LaunchBlockFp(packed, input, ids, slots, top_k, in, out, down, y, nullptr);
       HIP_OK(hipMemcpy(got.data(), y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
       assert(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+      if (in % 128) continue;
+
+      // Force an eight-row task followed by a different expert and a padded task.
+      // With top_k=1 the dense reference reads the same gathered rows in both directions.
+      const auto* ordered = mem.UploadVector(std::vector<int>{1, 1, 1, 1, 1, 1, 1, 1, 2, 2});
+      const auto* tasks = mem.UploadVector(std::vector<ExpertGroup>{{1, 0, 8}, {2, 8, 2}, {}});
+      InklingDenseMoeLinearKernel<<<dim3(out / 8, slots), 256>>>(input, weights, ordered, slots, 1, in, out, down, y);
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipMemcpy(ref.data(), y, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemset(y, 0xff, got.size() * sizeof(float)));
+      LaunchGroupedBlockFp(packed, input, tasks, 3, in, out, down, y, nullptr);
+      HIP_OK(hipMemcpy(got.data(), y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+      assert(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
     }
   }
   std::puts("PASS: packed NVFP4 and MXFP8 match dense FP32 for both projections");
 }
 
+static void TestExpertGroups() {
+  const auto g = kInkling2Mini;
+  constexpr int experts = 128, k = 8;
+  std::mt19937 rng(384);
+  DeviceArena arena(1 << 20);
+  std::vector<int> ids(kMaxGroupedSlots), perm(ids.size()), inverse(ids.size());
+  std::vector<ExpertGroup> tasks(ids.size());
+  auto* dev_ids = arena.UploadVector(ids);
+  auto* dev_perm = arena.UploadVector(perm);
+  auto* dev_inverse = arena.UploadVector(inverse);
+  auto* dev_tasks = arena.UploadVector(tasks);
+  for (int tokens : {2, 4, 7, 8, 11, 16, 128, 255, 512}) {
+    const int slots = tokens * k;
+    for (int mode : {0, 1, 2}) {
+      for (int i = 0; i < slots; ++i) {
+        ids[i] = mode == 0 ? i % k : mode == 1 ? i % experts : int(rng() % experts);
+      }
+      HIP_OK(hipMemcpy(dev_ids, ids.data(), slots * sizeof(int), hipMemcpyHostToDevice));
+      for (bool wide : {true, false}) {
+        const int bound = ExpertGroupBound(slots, g.n_experts, wide);
+        InklingMoeGroupKernel<<<1, 128, slots * sizeof(int)>>>(
+            dev_ids, slots, wide, bound, dev_tasks, dev_perm, dev_inverse);
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipMemcpy(tasks.data(), dev_tasks, bound * sizeof(ExpertGroup), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(perm.data(), dev_perm, slots * sizeof(int), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(inverse.data(), dev_inverse, slots * sizeof(int), hipMemcpyDeviceToHost));
+        std::vector<int> seen(slots);
+        for (int j = 0; j < bound; ++j) {
+          const auto& t = tasks[j];
+          if (!t.rows) continue;
+          assert(t.rows == 1 || t.rows == 2 || t.rows == 4 || (wide && t.rows == 8));
+          assert(t.first >= 0 && t.first <= slots - t.rows);
+          for (int r = t.first; r < t.first + t.rows; ++r) {
+            const int s = perm[r];
+            assert(s >= 0 && s < slots && inverse[s] == r && t.expert == ids[s]);
+            ++seen[s];
+          }
+        }
+        assert(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+      }
+    }
+  }
+}
+
+static void TestVerifyPrefix() {
+  const auto g = kInkling2Tiny;
+  const auto weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 142));
+  const std::vector<int> drafts{3, 4, 5, 6, 7, 8, 9, 10};
+  Inkling2DeviceWorkspace ws(g, 8);
+  Inkling2VerifyStaging staging(g, 9);
+  for (int kept = 1; kept <= 8; ++kept) {
+    Inkling2DeviceState tested(g, 32), reference(g, 32);
+    for (auto* st : {&tested, &reference}) (void)ForwardTokensGpu(weights, {1, 3, 4, 5, 6}, *st, ws, true);
+    auto logits = ForwardTokensGpu(weights, drafts, tested, ws, true, nullptr, nullptr,
+                                   ForwardLogitsMode::kAllRows, 0, nullptr, &staging);
+    assert(tested.pos == 5);
+    AssertThrows<std::logic_error>([&] { CommitVerifyPrefix(reference, staging, kept, nullptr); });
+    CommitVerifyPrefix(tested, staging, kept, nullptr);
+    AssertThrows<std::logic_error>([&] { CommitVerifyPrefix(tested, staging, kept, nullptr); });
+    for (int i = 0; i < kept; ++i) {
+      const auto row = ForwardTokensGpu(weights, {drafts[i]}, reference, ws, true);
+      assert(std::equal(row.begin(), row.end(), logits.begin() + size_t(i) * g.unpadded_vocab));
+    }
+    assert(tested.pos == reference.pos);
+    for (int token : {11, 12, 13, 14}) {
+      const auto a = ForwardTokensGpu(weights, {token}, tested, ws, true);
+      const auto b = ForwardTokensGpu(weights, {token}, reference, ws, true);
+      assert(a == b);
+    }
+  }
+}
+
+static void TestRouterOrdering() {
+  // A NaN on the last remaining lane must not expose the empty-lane sentinel as an ID.
+  {
+    DeviceArena arena(4096);
+    auto* values = arena.UploadVector(std::vector<float>{0.5f, 0.25f});
+    auto* bias = arena.UploadVector(std::vector<float>{0.0f, NAN});
+    auto* ids = reinterpret_cast<int*>(arena.AllocBytes(2 * sizeof(int)));
+    auto* weights = reinterpret_cast<float*>(arena.AllocBytes(2 * sizeof(float)));
+    InklingRouterTopKKernel<<<1, 32>>>(values, bias, 2, 2, 1, ids, weights);
+    HIP_OK(hipGetLastError());
+    int got[2];
+    HIP_OK(hipMemcpy(got, ids, sizeof(got), hipMemcpyDeviceToHost));
+    assert(got[0] == 0 && got[1] == 1);
+  }
+  std::mt19937 rng(151);
+  for (int n : {4, 31, 32, 33, 63, 65, 127, 128}) {
+    constexpr int rows = 11;
+    const int k = std::min(n, 8);
+    std::vector<float> scores(rows * n), bias(n);
+    for (float& v : scores) v = float(1 + rng() % 16) / 32;
+    std::fill_n(scores.begin(), n, 0.5f);
+    for (int i = 0; i < n; ++i) bias[i] = i % 3 == 0 ? 0x1p-22f : 0;
+    DeviceArena arena(65536);
+    auto* src = arena.UploadVector(scores);
+    auto* b = arena.UploadVector(bias);
+    auto* ids = reinterpret_cast<int*>(arena.AllocBytes(rows * k * sizeof(int)));
+    auto* weights = reinterpret_cast<float*>(arena.AllocBytes(rows * k * sizeof(float)));
+    InklingRouterTopKKernel<<<rows, 32>>>(src, b, n, k, 8, ids, weights);
+    HIP_OK(hipGetLastError());
+    std::vector<int> got(rows * k);
+    std::vector<float> w(rows * k);
+    HIP_OK(hipMemcpy(got.data(), ids, got.size() * sizeof(int), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(w.data(), weights, w.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+      const float* s = scores.data() + r * n;
+      std::vector<int> order(n);
+      for (int i = 0; i < n; ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return s[a] + bias[a] > s[b] + bias[b]; });
+      float sum = 0;
+      for (int i = 0; i < k; ++i) {
+        assert(got[r * k + i] == order[i]);
+        sum += s[order[i]];
+      }
+      for (int i = 0; i < k; ++i) assert(std::abs(w[r * k + i] - s[order[i]] * (8 / sum)) < 1e-6f);
+    }
+  }
+}
+
+static void TestAttentionPipeline() {
+  constexpr int hd = 128, heads = 6, kv_heads = 2, window = 1024, rows = 128, max_pos = 2051;
+  constexpr int q_dim = heads * hd, kv_dim = kv_heads * hd;
+  std::mt19937 rng(2109);
+  DeviceArena arena(16 << 20);
+  auto fill = [&](int n) {
+    std::vector<float> values(n);
+    for (float& v : values) v = float(int(rng() % 2049) - 1024) / 797;
+    return arena.UploadVector(values);
+  };
+  auto* q = fill(rows * q_dim);
+  auto* gate = fill(rows * q_dim);
+  auto* bias = fill(rows * heads * window);
+  auto* sinks = fill(rows * heads);
+  auto* k = fill((max_pos + rows) * kv_dim);
+  auto* v = fill((max_pos + rows) * kv_dim);
+  auto* next_k = fill(rows * kv_dim);
+  auto* next_v = fill(rows * kv_dim);
+  auto* out = fill(rows * q_dim);
+  for (bool full : {true, false}) for (bool bf16 : {false, true}) {
+    for (int pos : {0, 7, 31, 32, 511, 1019, 1024, 1041, max_pos}) {
+      for (int n : {1, 8, rows}) {
+        const bool stage = !full && n > 1;
+        auto run = [&]<bool Mini>() {
+          std::vector<float> result(n * q_dim);
+          HIP_OK(hipMemset(out, 0xff, result.size() * sizeof(float)));
+          InklingAttnGatedKernel<Mini><<<dim3(heads, n), 256>>>(
+              q, k, v, stage ? next_k : nullptr, stage ? next_v : nullptr, bias, sinks, gate,
+              n, pos, heads, kv_heads, hd, window, window, full ? max_pos + rows : window, full, bf16, out);
+          HIP_OK(hipGetLastError());
+          HIP_OK(hipMemcpy(result.data(), out, result.size() * sizeof(float), hipMemcpyDeviceToHost));
+          return result;
+        };
+        const auto ref = run.template operator()<false>();
+        const auto got = run.template operator()<true>();
+        assert(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }));
+        if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) {
+          for (size_t i = 0; i < got.size(); ++i) {
+            if (std::memcmp(&got[i], &ref[i], sizeof(float)) == 0) continue;
+            std::fprintf(stderr, "GQA full=%d bf16=%d pos=%d rows=%d index=%zu ref=%a got=%a\n",
+                         int(full), int(bf16), pos, n, i, double(ref[i]), double(got[i]));
+            throw std::runtime_error("GQA pipeline differs from scalar reference");
+          }
+        }
+      }
+    }
+  }
+  std::puts("PASS: 108 attention cases match the original wave order, including ring wraps and staged KV");
+}
+
 int main() {
+  TestAttentionPipeline();
+  TestRouterOrdering();
+  TestExpertGroups();
+  TestVerifyPrefix();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);
   TestQuantEmbeddingParity();

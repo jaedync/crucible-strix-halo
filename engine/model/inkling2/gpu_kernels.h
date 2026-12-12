@@ -6,6 +6,8 @@
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
 #include "gpu_arena.h"
+#include "gpu_attention_wave.h"
+#include "gpu_message_gate.h"
 #include "gpu_state.h"
 
 #include <cmath>
@@ -208,54 +210,32 @@ __device__ __forceinline__ void DevAttnResMixSingle(
   __syncthreads();
 }
 
-__device__ __forceinline__ void DevApplyMessageGateInPlace(
-    float* s_h, const float* s_m, DeviceMessageGate mg, int hidden, int rank, float eps,
-    float* s_z, float* s_red) {
-  const int tid = threadIdx.x;
-  const int wave = tid >> 5;
-  const int lane = tid & 31;
-
-  float sq_h = 0.0f, sq_m = 0.0f;
-  for (int i = tid; i < hidden; i += 256) {
-    const float hv = s_h[i];
-    const float mv = s_m[i];
-    sq_h += hv * hv;
-    sq_m += mv * mv;
-  }
-  const float inv_h = rsqrtf(crucible::BlockSum<256>(sq_h, s_red) / float(hidden) + eps);
-  const float inv_m = rsqrtf(crucible::BlockSum<256>(sq_m, s_red) / float(hidden) + eps);
-
-  for (int r = wave; r < rank; r += 8) {
-    const float* wd_h = mg.down + size_t(r) * size_t(2 * hidden);
-    const float* wd_m = wd_h + hidden;
-    float acc = 0.0f;
-    for (int i = lane; i < hidden; i += 32) {
-      acc += (s_h[i] * inv_h) * wd_h[i] + (s_m[i] * inv_m) * wd_m[i];
+__device__ __forceinline__ void NormalizePrep(const InklingAttnPrepParams& p, int b, int t,
+                                              const float* h, float* red) {
+  const int d = p.hidden;
+  float sq = 0.0f;
+  for (int i = threadIdx.x; i < d; i += 256) sq += h[i] * h[i];
+  const float inv = rsqrtf(crucible::BlockSum<256>(sq, red) / float(d) + p.eps);
+  for (int i = threadIdx.x; i < d; i += 256) {
+    const size_t j = size_t(t) * d + i;
+    const float v = DevMaybeBf16(h[i] * inv * p.norm[b][i], p.bf16_act);
+    p.out[b][j] = v;
+    if (!p.mlp && !p.has_msg && !p.is_full) {
+      p.out[1][j] = v;
+      p.out[2][j] = v;
     }
-    acc = crucible::WaveSum(acc);
-    if (lane == 0) s_z[r] = acc;
   }
-  __syncthreads();
+}
 
-  for (int i = tid; i < hidden; i += 256) {
-    const float* wf = mg.forget + size_t(i) * size_t(rank);
-    const float* wg = mg.gain + size_t(i) * size_t(rank);
-    float fg = 0.0f;
-    float gm = 0.0f;
-    for (int r = 0; r < rank; ++r) {
-      const float zr = s_z[r];
-      fg += wf[r] * zr;
-      gm += wg[r] * zr;
-    }
-    s_h[i] = (1.0f - tanhf(fg)) * s_h[i] + tanhf(gm) * s_m[i];
-  }
-  __syncthreads();
+__global__ void __launch_bounds__(256) InklingGateNormKernel(InklingAttnPrepParams p) {
+  __shared__ float red[8];
+  NormalizePrep(p, blockIdx.y, blockIdx.x, p.out[blockIdx.y] + size_t(blockIdx.x) * p.hidden, red);
 }
 
 // ---------------------------------------------------------------------------
 // Kernel 2: InklingAttnPrepKernel (AttnRes + MessageGates + Input RMSNorm)
 // ---------------------------------------------------------------------------
-// Dynamic shared memory: (2 * hidden + rank) * sizeof(float).
+// Dynamic shared memory: hidden floats, plus a second vector for attention messages.
 // Q, K, V and the MLP message read the same immutable inputs. Give each
 // branch its own workgroup, with one writer for the boundary snapshot.
 __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPrepParams params) {
@@ -271,7 +251,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   extern __shared__ float smem[];
   float* s_h = smem;
   float* s_m = smem + hidden;
-  float* s_z = smem + 2 * hidden;
+
   __shared__ float s_red[8];
   __shared__ float s_inv[kMaxAttnResBlocks];
   __shared__ float s_prev_inv[kMaxAttnResBlocks];
@@ -285,7 +265,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   }
 
   const bool has_msg = p->has_msg != 0;
-  if (has_msg) {
+  if (has_msg && !p->mlp) {
     DevComputeSrcInvRms(p->prev_blocks, p->n_prev_blocks, p->prev_h, t, n_tokens, hidden, eps, s_prev_inv, s_red);
     if (b == 3) {
       DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
@@ -295,14 +275,13 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
     }
   }
 
-  const bool use_attn_res = p->phys > 0;
+  const bool use_attn_res = p->mlp || p->phys > 0;
   if (use_attn_res) {
     DevComputeSrcInvRms(p->blocks, p->n_blocks, h_in, t, n_tokens, hidden, eps, s_inv, s_red);
   }
 
   const bool is_full = p->is_full != 0;
-  const bool bf16_act = p->bf16_act != 0;
-  const int n_branches = (is_full || has_msg) ? 3 : 1;
+
   if (!use_attn_res) {
     for (int i = tid; i < hidden; i += 256) s_h[i] = h_tok[i];
     __syncthreads();
@@ -311,38 +290,30 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
     DevAttnResMixSingle(p->blocks, p->n_blocks, h_in, s_inv, qptr, t, n_tokens, hidden, s_p, s_red, s_h);
   }
 
+  if (has_msg && p->mlp) {
+    StageGate(*p, 0, t, s_h, p->msg_mlp_out + size_t(t) * hidden, s_red);
+    return;
+  }
   if (has_msg) {
     DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
                         p->msg_queries + size_t(b) * size_t(hidden), t, n_tokens, hidden,
                         s_p, s_red, s_m);
-    DevApplyMessageGateInPlace(s_h, s_m, p->ctrl[b], hidden, p->rank, eps, s_z, s_red);
+    StageGate(*p, b, t, s_h, s_m, s_red);
+    return;
   }
-
-  float sq = 0.0f;
-  for (int i = tid; i < hidden; i += 256) {
-    const float v = s_h[i];
-    sq += v * v;
-  }
-  const float inv_rms = rsqrtf(crucible::BlockSum<256>(sq, s_red) / float(hidden) + eps);
-  const float* nw = p->norm[b];
-  float* dst = p->out[b] + size_t(t) * size_t(hidden);
-  float* dst_k = p->out[1] + size_t(t) * size_t(hidden);
-  float* dst_v = p->out[2] + size_t(t) * size_t(hidden);
-
-  for (int i = tid; i < hidden; i += 256) {
-    const float out_v = DevMaybeBf16(s_h[i] * inv_rms * nw[i], bf16_act);
-    dst[i] = out_v;
-    if (n_branches == 1) {
-      dst_k[i] = out_v;
-      dst_v[i] = out_v;
-    }
-  }
+  NormalizePrep(*p, b, t, s_h, s_red);
 }
 
 inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t stream) {
-  const unsigned branches = p.has_msg ? 4 : p.is_full ? 3 : 1;
-  const size_t bytes = (2 * size_t(p.hidden) + p.rank) * sizeof(float);
+  const unsigned branches = p.mlp ? 1 : p.has_msg ? 4 : p.is_full ? 3 : 1;
+  const size_t bytes = (p.has_msg && !p.mlp ? 2 : 1) * size_t(p.hidden) * sizeof(float);
   InklingAttnPrepKernel<<<dim3(p.n_tokens, branches), 256, bytes, stream>>>(p);
+  HIP_OK(hipGetLastError());
+  if (!p.has_msg) return;
+  const int gates = p.mlp ? 1 : 3;
+  if (p.n_tokens == 1) LaunchMessageGate<1>(p, gates, stream);
+  else LaunchMessageGate<4>(p, gates, stream);
+  InklingGateNormKernel<<<dim3(p.n_tokens, gates), 256, 0, stream>>>(p);
   HIP_OK(hipGetLastError());
 }
 
@@ -546,7 +517,8 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
   __syncthreads();
 
   float* bt = bias_table + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
-  for (int dist = tid; dist < rel_ext; dist += 256) {
+  // Causal attention cannot read a bias for keys before position zero.
+  for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
     float acc = 0.0f;
     for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
     bt[dist] = acc;
@@ -567,6 +539,7 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
 // Grid: (q_heads, R), Block: 256 (8 waves x 32 lanes). Supports head_dim <= 128.
 // When k_chunk/v_chunk are non-null (SWA multi-token batch), reads pk >= pos0 from the staged
 // chunk buffer and pk < pos0 from the ring cache to avoid write races and future-token leakage.
+template <bool Mini>
 __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ q, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
     const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
@@ -600,46 +573,74 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
   __syncthreads();
 
   const float* bt = bias_table + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
-  float m_w = -INFINITY;
-  float l_w = 0.0f;
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  if constexpr (Mini) {
+    const float4 query = make_float4(s_q[lane], s_q[lane + 32], s_q[lane + 64], s_q[lane + 96]);
+    const size_t stride = 8 * size_t(kv_dim);
+    AttentionWave a{};
+    for (int pk = k_start + wave; pk <= pos;) {
+      const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr);
+      const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
+      const float* k = (run.staged ? k_chunk : kv_k) + offset;
+      const float* v = (run.staged ? v_chunk : kv_v) + offset;
+      int i = 0;
+      for (; i + 4 <= run.keys; i += 4) {
+        AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
+      }
+      for (; i < run.keys; ++i) {
+        AttendKeys<1>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
+      }
+      pk += run.keys * 8;
+    }
+    if (!lane) {
+      s_m[wave] = a.peak;
+      s_l[wave] = a.sum;
+    }
+    s_o[wave][4 * lane] = a.output.x;
+    s_o[wave][4 * lane + 1] = a.output.y;
+    s_o[wave][4 * lane + 2] = a.output.z;
+    s_o[wave][4 * lane + 3] = a.output.w;
+  } else {
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-  for (int j = wave; j < n_keys; j += 8) {
-    const int pk = k_start + j;
-    const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
-    const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-    const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-    const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+    for (int j = wave; j < n_keys; j += 8) {
+      const int pk = k_start + j;
+      const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
+      const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+      const float* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const float* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
 
-    float dot = 0.0f;
-    if (lane < head_dim) dot += s_q[lane] * kh[lane];
-    if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
-    if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
-    if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
-    float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
+      float dot = 0.0f;
+      if (lane < head_dim) dot += s_q[lane] * kh[lane];
+      if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
+      if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
+      if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
+      float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
 
-    const int dist = pos - pk;
-    if (dist >= 0 && dist < rel_ext) sc += bt[dist];
+      const int dist = pos - pk;
+      if (dist >= 0 && dist < rel_ext) sc += bt[dist];
 
-    const float m_new = fmaxf(m_w, sc);
-    const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-    const float beta = expf(sc - m_new);
-    l_w = l_w * alpha + beta;
-    m_w = m_new;
-    if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-    if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-    if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-    if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+      const float m_new = fmaxf(m_w, sc);
+      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      const float beta = expf(sc - m_new);
+      l_w = l_w * alpha + beta;
+      m_w = m_new;
+      if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
+      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
+      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
+      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+    }
+
+    if (lane == 0) {
+      s_m[wave] = m_w;
+      s_l[wave] = l_w;
+    }
+    if (lane < head_dim) s_o[wave][lane] = acc0;
+    if (lane + 32 < head_dim) s_o[wave][lane + 32] = acc1;
+    if (lane + 64 < head_dim) s_o[wave][lane + 64] = acc2;
+    if (lane + 96 < head_dim) s_o[wave][lane + 96] = acc3;
   }
-
-  if (lane == 0) {
-    s_m[wave] = m_w;
-    s_l[wave] = l_w;
-  }
-  if (lane < head_dim) s_o[wave][lane] = acc0;
-  if (lane + 32 < head_dim) s_o[wave][lane + 32] = acc1;
-  if (lane + 64 < head_dim) s_o[wave][lane + 64] = acc2;
-  if (lane + 96 < head_dim) s_o[wave][lane + 96] = acc3;
   __syncthreads();
 
   if (tid < head_dim) {

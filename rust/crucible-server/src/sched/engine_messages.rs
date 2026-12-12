@@ -8,7 +8,7 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// server/engine_messages.py: KNOWN
-pub const KNOWN: [&str; 316] = [
+pub const KNOWN: [&str; 317] = [
     "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
@@ -159,6 +159,7 @@ pub const KNOWN: [&str; 316] = [
     "images must be ordered, disjoint, and inside the prompt",
     "in_thinking must be 0 or 1",
     "in_thinking with output_sampling requires think_end_id",
+    "incorrect shortlist packet width",
     "interleaved prefill cannot decode its own request",
     "interleaved prefill needs a layer interval and a sink",
     "interleaved prefill requires its request ID, other unique decoders, and every",
@@ -380,7 +381,7 @@ mod tests {
 
     #[test]
     fn test_known_matches_the_python_list() {
-        assert_eq!(KNOWN.len(), 316);
+        assert_eq!(KNOWN.len(), 317);
         assert!(KNOWN.windows(2).all(|w| w[0] < w[1]), "sorted for the binary search");
     }
 

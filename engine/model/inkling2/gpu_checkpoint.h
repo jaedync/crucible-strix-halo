@@ -58,7 +58,7 @@ inline Inkling2LinearRef Matrix(const LinearIndex& index, const std::string& pre
                                  m.in_dim, m.out_dim, m.k);
 }
 
-inline void Exl3Layers(const Inkling2Geometry& g, const LinearIndex& index, st::Checkpoint& ck,
+inline void Exl3Layers(const Inkling2Geometry& g, const PackSummary& pack, const LinearIndex& index, st::Checkpoint& ck,
                        Inkling2ArenaPlan& plan, Inkling2DeviceWeights* dw) {
   size_t attn = 0;
   auto projection = [&](const std::string& key) {
@@ -74,6 +74,7 @@ inline void Exl3Layers(const Inkling2Geometry& g, const LinearIndex& index, st::
     dst.wo = projection(layer + "attn.wo_ud");
     dst.gate_attn = projection(layer + "attn.gate_attn");
     dst.wr = projection(layer + "attn.wr_du");
+    if (pack.BlockFpExperts()) continue;
     auto* arena = dw ? &dw->arena0_moe_layers[l] : nullptr;
     size_t bytes = Align256(CheckedMulBytes(g.n_experts, sizeof(DeviceExl3Expert)));
     std::vector<DeviceExl3Expert> experts(g.n_experts);
@@ -97,14 +98,20 @@ inline void Exl3Layers(const Inkling2Geometry& g, const LinearIndex& index, st::
 
 inline Inkling2ArenaPlan Plan(st::Checkpoint& ck, const Inkling2Geometry& g, const PackSummary& pack,
                               const LinearIndex& index) {
-  auto plan = PlanInkling2DenseArenas(g);
-  plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, pack.embed_k);
-  if (pack.format == PackFormat::kExl3Mul1) {
+  auto plan = PlanInkling2DenseArenas(g, [&](int l, const char* key) {
+    if (pack.Exl3Attention()) return PrepType::kF32;  // Exl3Layers replaces this arena plan.
+    return PrepDtype(ck.Info("model.llm.layers." + std::to_string(l) + ".attn." + key + ".weight").dtype);
+  });
+  plan.arena2_small_embed = PlanSmallEmbedArenaBytes(g, pack.embed_k, [&](int l, const std::string& key) {
+    return PrepDtype(ck.Info("model.llm.layers." + std::to_string(l) + "." + key).dtype);
+  });
+  if (pack.Exl3Attention()) {
     if (pack.unembed_k && size_t(pack.unembed_out_dim) > CheckedAlignUp(g.vocab, 128)) {
       throw std::invalid_argument("inkling2: padded EXL3 head exceeds workspace");
     }
-    Exl3Layers(g, index, ck, plan, nullptr);
-  } else if (pack.format == PackFormat::kUpstreamBlockFp) {
+    Exl3Layers(g, pack, index, ck, plan, nullptr);
+  }
+  if (pack.BlockFpExperts()) {
     for (int l = 0; l < g.layers; ++l) {
       size_t bytes = 0;
       for (const char* name : {"w13_weight", "w2_weight"}) {
@@ -132,7 +139,7 @@ inline Inkling2DeviceWeights UploadInkling2Checkpoint(st::Checkpoint& ck, const 
   upload::LinearIndex index;
   for (const auto& matrix : pack.linears) index.emplace(matrix.prefix, &matrix);
   auto plan = upload::Plan(ck, g, pack, index);
-  auto dw = UploadFloatWeights(LoadFloatWeights(ck, g, pack), pack, plan);
+  auto dw = UploadFloatWeights(LoadFloatWeights(ck, g, pack), pack, plan, &ck);
   if (pack.bf16_head) {
     // Exclude padding before upload. Both the target and drafter reuse this matrix.
     const size_t bytes = CheckedMul3(g.unpadded_vocab, g.hidden, sizeof(uint16_t));
@@ -150,8 +157,8 @@ inline Inkling2DeviceWeights UploadInkling2Checkpoint(st::Checkpoint& ck, const 
     dw.embed_signs = dw.arena2_small_embed.UploadVector(
         LoadTensorF32(ck, "model.llm.embed.signs", size_t(dw.embed_groups) * crucible::kEmbedGroupDim));
   }
-  if (pack.format == PackFormat::kUpstreamBlockFp) upload::UploadBlockLayers(dw, ck);
-  if (pack.format == PackFormat::kExl3Mul1) upload::Exl3Layers(g, index, ck, plan, &dw);
+  if (pack.BlockFpExperts()) upload::UploadBlockLayers(dw, ck);
+  if (pack.Exl3Attention()) upload::Exl3Layers(g, pack, index, ck, plan, &dw);
   return dw;
 }
 
@@ -163,7 +170,7 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpCheckpoint(
     index.emplace(m.prefix, &m);
     bytes = CheckedAddBytes(bytes, Exl3MatrixBytes(m.in_dim, m.out_dim, m.k));
   }
-  auto dw = UploadMtpFloatWeights(LoadMtpFloatWeights(ck, g, pack), bytes);
+  auto dw = UploadMtpFloatWeights(LoadMtpFloatWeights(ck, g, pack), bytes, &ck);
   if (pack.format == PackFormat::kDenseBf16) return dw;
   size_t used = 0;
   for (int l = 0; l < g.layers; ++l) {

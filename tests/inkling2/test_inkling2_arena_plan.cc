@@ -188,7 +188,156 @@ static void TestRound1OverflowAndBoundsRegressions() {
   std::printf("PASS: TestRound1OverflowAndBoundsRegressions\n");
 }
 
+static void TestExl3ChunkRows() {
+  assert(Exl3ChunkRows(9216, 8, 8) == 2);
+  assert(Exl3ChunkRows(6144, 4, 4) == 4);
+  assert(Exl3ChunkRows(12288, 4, 4) == 2);
+  assert(Exl3ChunkRows(12416, 4, 4) == 1);
+  for (int width = 128; width <= 32768; width += 128) {
+    for (int capacity = 1; capacity <= 8; ++capacity) {
+      for (int rows = 1; rows <= 17; ++rows) {
+        const int n = Exl3ChunkRows(width, rows, capacity);
+        assert((n == 1 || n == 2 || n == 4) && n <= rows && n <= capacity);
+        assert(n == 1 || n * width * 2 <= 49152);
+        assert(n == 4 || n * 2 > rows || n * 2 > capacity || n * 4 * width > 49152);
+      }
+    }
+  }
+}
+
+// Compare the device commit primitive with one-row state updates. Reuse the
+// same rings across batches to cover prior history and repeated wraps.
+static void TestVerifyPrefix() {
+  constexpr int width = 7, stride = 17;
+  for (bool sliding : {false, true}) {
+    for (int capacity : {1, 2, 3, 6, 17, 32}) {
+      std::vector<float> live(3 * capacity * width, -1), expected = live, staged(3 * stride * width, -99);
+      int pos = 0;
+      for (int rows = 2; rows <= stride; ++rows) {
+        for (int keep = 1; keep <= rows; ++keep) {
+          for (int t = 0; t < rows; ++t) {
+            for (int c = 0; c < width; ++c) staged[(stride + t) * width + c] = float((pos + t) * width + c);
+          }
+          for (int t = 0; t < keep; ++t) {
+            if (!sliding) {
+              for (int i = 0; i < (capacity - 1) * width; ++i) {
+                expected[capacity * width + i] = expected[(capacity + 1) * width + i];
+              }
+            }
+            const int row = sliding ? (pos + t) % capacity : capacity - 1;
+            for (int c = 0; c < width; ++c) expected[(capacity + row) * width + c] = float((pos + t) * width + c);
+          }
+          for (int c = 0; c < width; ++c) {
+            CommitVerifyChannel(live.data(), staged.data(), width, width, capacity, stride, pos, keep, sliding, c);
+          }
+          assert(live == expected);
+          pos += keep;
+        }
+      }
+    }
+  }
+}
+
+static void TestPrepStorage() {
+  auto g = kInkling2Mini;
+  const size_t fp32 = PlanSmallEmbedArenaBytes(g, 6);
+  const size_t compact = PlanSmallEmbedArenaBytes(g, 6, [](int l, const std::string& key) {
+    if (key == "mlp.gate.weight") return l == 0 ? PrepType::kF32 : PrepType::kBf16;
+    return PrepType::kF16;
+  });
+  const size_t elements = size_t(g.layers - 1) * g.n_experts * g.hidden +
+                          size_t(g.LoopLen()) * 4 * 4 * g.hidden * g.loop_gate_rank;
+  assert(fp32 - compact == 2 * elements);
+  assert(PrepDtype("F16") != PrepDtype("BF16"));
+  AssertThrows<std::invalid_argument>([] { (void)PrepDtype("I16"); });
+  for (size_t bytes : {2, 4}) {
+    for (size_t rank = 1; rank <= 65; ++rank) {
+      std::vector<uint8_t> src(17 * rank * bytes);
+      for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 71);
+      auto t = TransposePrep(src.data(), 17, rank, bytes);
+      assert(TransposePrep(t.data(), rank, 17, bytes) == src);
+      for (size_t i = 0; i < src.size(); i += bytes) {
+        const size_t j = (i / bytes % rank * 17 + i / bytes / rank) * bytes;
+        assert(std::memcmp(src.data() + i, t.data() + j, bytes) == 0);
+      }
+    }
+  }
+}
+
+static void TestExpertGroupBounds() {
+  uint32_t seed = 17;
+  for (int trial = 0; trial < 1024; ++trial) {
+    const bool wide = trial % 2;
+    int slots = 0, groups = 0;
+    for (int experts = 1; experts <= 128; ++experts) {
+      seed = 1664525u * seed + 1013904223u;
+      const int n = trial < 16 ? trial : int(seed >> 24);
+      slots += n;
+      groups += ExpertGroupCount(n, wide);
+      assert(groups <= ExpertGroupBound(slots, experts, wide));
+      assert(ExpertGroupBound(slots, experts, wide) <= slots);
+      int visited = 0;
+      for (int i = 0; i < ExpertGroupCount(n, wide); ++i) {
+        const int width = ExpertGroupRows(n - visited, wide);
+        assert(width == 1 || width == 2 || width == 4 || (wide && width == 8));
+        visited += width;
+      }
+      assert(visited == n);
+    }
+  }
+}
+
+static void TestAttentionStorage() {
+  const auto& g = kInkling2Mini;
+  const auto ref = PlanInkling2DenseArenas(g);
+  int seen = 0;
+  const auto native = PlanInkling2DenseArenas(g, [&](int layer, const std::string& name) {
+    ++seen;
+    assert(layer >= 0 && layer < g.layers);
+    if (name == "wr_du") return PrepType::kF32;
+    return name == "wo_ud" ? PrepType::kF16 : PrepType::kBf16;
+  });
+  assert(seen == 6 * g.layers);
+  const size_t dim = size_t(3 * g.q_heads + 2 * g.kv_heads) * g.head_dim;
+  assert(ref.arena1_attn_head - native.arena1_attn_head == 2 * dim * g.hidden * g.layers);
+  assert(native.arena2_small_embed == ref.arena2_small_embed);
+  assert(native.arena0_moe_layers == ref.arena0_moe_layers);
+}
+
+static void TestAttentionSpans() {
+  for (int cap : {1, 3, 7, 8, 17, 1024}) {
+    for (int pos0 : {0, 1, 8, 15, 255, 512, 1023, 1024, 1025, 2049}) {
+      for (int t : {0, 1, 7, 31, 127}) {
+        const int end = pos0 + t + 1;
+        for (int mode : {0, 1, 2}) {
+          if (mode == 1 && t) continue;  // Only serial sliding writes directly into the ring.
+          const bool full = mode == 0, staged = mode == 2;
+          const int begin = full ? 0 : std::max(0, end - cap);
+          for (int wave = 0; wave < 8; ++wave) {
+            int pk = begin + wave, spans = 0;
+            while (pk < end) {
+              const auto run = AttentionSpan(pk, pos0, end, cap, full, staged);
+              assert(++spans <= 3 && run.keys > 0);
+              for (int i = 0; i < run.keys; ++i, pk += 8) {
+                assert(pk < end && run.staged == (staged && pk >= pos0));
+                const int offset = run.staged ? pk - pos0 : full ? pk : pk % cap;
+                assert(run.offset + i * 8 == offset);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 int main() {
+  TestAttentionSpans();
+  TestAttentionStorage();
+  TestExpertGroupBounds();
+  TestPrepStorage();
+  TestVerifyPrefix();
+  TestExl3ChunkRows();
   TestMiniExl3Plan();
   TestTinyDensePlan();
   TestRepackExl3Tiles();

@@ -17,7 +17,7 @@
 namespace crucible::inkling2 {
 
 inline constexpr size_t kMaxDeviceLdsBytes = 65536;
-inline constexpr size_t kPrepStaticLdsMargin = 2048;  // covers InklingMlpPrepRouterKernel static LDS (1236B)
+inline constexpr size_t kPrepStaticLdsMargin = 2048;  // Covers static reductions and attention weights.
 
 inline void RunInkling2Linear(
     const Inkling2LinearRef& lin, const float* d_src, int n_tokens, int out_stride,
@@ -32,6 +32,40 @@ inline void RunInkling2Linear(
   LaunchInklingDense(lin, d_src, n_tokens, out_stride, d_dst, stream);
 }
 
+// Match the physical order of Inkling2DeviceState: K, V, attention and
+// MLP histories per visit, then a separate pool with the sliding K/V pairs.
+__global__ void InklingCommitVerifyKernel(float* conv, const float* next_conv, float* swa, const float* next_swa,
+                                          int apps, int kv, int d, int hist, int cap, int stride, int pos, int keep) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int matrix = blockIdx.y;
+  if (matrix >= 4 * apps) {
+    const size_t first = size_t(matrix - 4 * apps) * kv;
+    CommitVerifyChannel(swa, next_swa, first, kv, cap, stride, pos, keep, true, c);
+  } else {
+    const int group = matrix % 4;
+    const size_t first = size_t(matrix / 4) * 2 * (size_t(kv) + d) +
+                         (group < 2 ? size_t(group) * kv : 2 * size_t(kv) + (group - 2) * size_t(d));
+    CommitVerifyChannel(conv, next_conv, first, group < 2 ? kv : d, hist, stride, pos, keep, false, c);
+  }
+}
+
+inline void CommitVerifyPrefix(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {
+  if (stage.source != &st || stage.pos != st.pos || keep < 1 || keep > stage.rows) {
+    throw std::logic_error("inkling2: invalid or stale verification prefix");
+  }
+  stage.source = nullptr;
+  const auto& g = st.geom;
+  const int kv = g.kv_heads * g.head_dim;
+  const dim3 grid((std::max(kv, g.hidden) + 255) / 256, 4 * g.LogicalApps() + 2 * g.TotalSlidingApps());
+  InklingCommitVerifyKernel<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<float*>(st.conv_arena.base), reinterpret_cast<float*>(stage.conv.base),
+      reinterpret_cast<float*>(st.kv_arena.base), reinterpret_cast<float*>(stage.swa.base),
+      g.LogicalApps(), kv, g.hidden, g.sconv_kernel - 1, std::min(g.sliding_window, st.max_ctx),
+      stage.max_rows, st.pos, keep);
+  HIP_OK(hipGetLastError());
+  st.pos += keep;
+}
+
 // Runs a sequence of tokens through the full looped inkling2_loop trunk on GPU.
 // Returns flattened logits according to `logits_mode` after final_logit_softcap.
 // Optional `on_app` callback receives (app_idx, [tokens.size() * hidden]) after each logical app.
@@ -42,7 +76,8 @@ inline std::vector<float> ForwardTokensGpu(
     const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
     hipStream_t stream = nullptr,
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
-    uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr) {
+    uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
+    Inkling2VerifyStaging* verify = nullptr) {
   const auto& g = dw.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid GPU weights geometry");
   if (g.MaxBlockStates() >= kMaxAttnResBlocks || g.n_experts > kMaxMoeExperts ||
@@ -89,6 +124,10 @@ inline std::vector<float> ForwardTokensGpu(
   }
 
   const int n_tokens = int(tokens.size());
+  if (verify && (verify->geom != g || n_tokens < 2 || n_tokens > verify->max_rows ||
+                 logits_mode != ForwardLogitsMode::kAllRows || verify->source)) {
+    throw std::invalid_argument("inkling2: invalid verification batch or pending prefix");
+  }
   if (n_tokens == 0) return {};
   if (tap_ws && (!ValidateMtpAgainstTarget(tap_ws->geom, g) || n_tokens > tap_ws->max_warm_tokens)) {
     throw std::invalid_argument("inkling2: incompatible MTP tap workspace");
@@ -134,6 +173,13 @@ inline std::vector<float> ForwardTokensGpu(
   int n_prev_blocks = 0;
   const int hist_len = g.sconv_kernel > 1 ? (g.sconv_kernel - 1) : 0;
 
+  // With history length equal to batch length this kernel stores every
+  // convolution input, including the rows a rejection would otherwise lose.
+  auto update_conv = [&](const float* input, float* ring, int channels) {
+    float* dest = verify ? verify->Rows(st, ring, false) : ring;
+    InklingUpdateConvRingKernel<<<(channels + 255) / 256, 256, 0, stream>>>(
+        input, dest, n_tokens, channels, verify ? n_tokens : hist_len);
+  };
   for (const AppStep& step : sched) {
     if (step.phys == g.loop_start && step.pass == 0) {
       HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
@@ -181,6 +227,7 @@ inline std::vector<float> ForwardTokensGpu(
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
     prep.block_write_dst = block_write_dst;
     prep.msg_mlp_out = ws.msg_mlp;
+    prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
@@ -198,27 +245,38 @@ inline std::vector<float> ForwardTokensGpu(
     LaunchInklingAttnPrep(prep, stream);
 
     // 3. Attention projections (EXL3 mul1 K=2..8 or dense FP32).
-    RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
-    RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
-    RunInkling2Linear(lw.wv, ws.v_in, n_tokens, kv_dim, ws.v_lin, ws, stream);
-    RunInkling2Linear(lw.wr, ws.q_in, n_tokens, r_dim, ws.rel_lin, ws, stream);
-    RunInkling2Linear(lw.gate_attn, ws.q_in, n_tokens, q_dim, ws.gate_lin, ws, stream);
+    if (lw.wq.IsExl3()) {
+      Exl3ProjectionBatch batch;
+      batch.Add(lw.wq, ws.q_in, ws.q_lin, d, q_dim);
+      batch.Add(lw.wk, ws.k_in, ws.k_lin, d, kv_dim);
+      batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
+      batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
+      batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
+      LaunchExl3Projections(batch, n_tokens, stream);
+    } else {
+      RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
+      RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
+      RunInkling2Linear(lw.wv, ws.v_in, n_tokens, kv_dim, ws.v_lin, ws, stream);
+      RunInkling2Linear(lw.wr, ws.q_in, n_tokens, r_dim, ws.rel_lin, ws, stream);
+      RunInkling2Linear(lw.gate_attn, ws.q_in, n_tokens, q_dim, ws.gate_lin, ws, stream);
+    }
 
     // 4. K/V ShortConv + K L2Clip + V UnweightedRMSNorm + KV write (staged for multi-token SWA).
     const DeviceKvSlot& kv_slot = st.kv[size_t(slot)];
     const DeviceConvSlot& conv_slot = st.conv[size_t(slot)];
     const bool stage_swa = !lw.is_full && n_tokens > 1;
+    float* chunk_k = stage_swa && verify ? verify->Rows(st, kv_slot.k, true) : ws.k_chunk;
+    float* chunk_v = stage_swa && verify ? verify->Rows(st, kv_slot.v, true) : ws.v_chunk;
     InklingKvConvClipKernel<<<dim3(g.kv_heads, n_tokens), 256, 0, stream>>>(
         ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
         lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
         conv_slot.k, conv_slot.v,
-        stage_swa ? ws.k_chunk : kv_slot.k, stage_swa ? ws.v_chunk : kv_slot.v,
+        stage_swa ? chunk_k : kv_slot.k, stage_swa ? chunk_v : kv_slot.v,
         n_tokens, pos0, g.kv_heads, g.head_dim, d, g.sconv_kernel,
         kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
     if (n_tokens > 1 && hist_len > 0) {
-      const int ch_blocks = (kv_dim + 255) / 256;
-      InklingUpdateConvRingKernel<<<ch_blocks, 256, 0, stream>>>(ws.k_lin, conv_slot.k, n_tokens, kv_dim, hist_len);
-      InklingUpdateConvRingKernel<<<ch_blocks, 256, 0, stream>>>(ws.v_lin, conv_slot.v, n_tokens, kv_dim, hist_len);
+      update_conv(ws.k_lin, conv_slot.k, kv_dim);
+      update_conv(ws.v_lin, conv_slot.v, kv_dim);
     }
     HIP_OK(hipGetLastError());
 
@@ -231,13 +289,17 @@ inline std::vector<float> ForwardTokensGpu(
         ws.bias_table, ws.sinks);
 
     // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
-    InklingAttnGatedKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
-        ws.q_lin, kv_slot.k, kv_slot.v,
-        stage_swa ? ws.k_chunk : nullptr, stage_swa ? ws.v_chunk : nullptr,
-        ws.bias_table, ws.sinks, ws.gate_lin,
-        n_tokens, pos0, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-        g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
-    if (stage_swa) {
+    auto attend = [&]<bool Mini>() {
+      InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+          ws.q_lin, kv_slot.k, kv_slot.v,
+          stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+          ws.bias_table, ws.sinks, ws.gate_lin,
+          n_tokens, pos0, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+    };
+    if (g.head_dim == 128) attend.template operator()<true>();
+    else attend.template operator()<false>();
+    if (stage_swa && !verify) {
       const int keep = std::min(n_tokens, kv_slot.capacity);
       const int start_t = n_tokens - keep;
       InklingCommitSwaChunkKernel<<<dim3((kv_dim + 255) / 256, keep), 256, 0, stream>>>(
@@ -252,32 +314,52 @@ inline std::vector<float> ForwardTokensGpu(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
         n_tokens, d, g.sconv_kernel, step.is_boundary, ws.residual);
     if (n_tokens > 1 && hist_len > 0) {
-      InklingUpdateConvRingKernel<<<d_blocks, 256, 0, stream>>>(ws.o_lin, conv_slot.attn, n_tokens, d, hist_len);
+      update_conv(ws.o_lin, conv_slot.attn, d);
     }
     HIP_OK(hipGetLastError());
     if (step.is_boundary) ++n_blocks;
 
     // 8. MLP Prep (AttnRes + ctrl_mlp + mlp_norm) + FP32 Top-K Router (n_shared_experts = 0).
-    InklingMlpPrepRouterKernel<<<n_tokens, 256, prep_smem, stream>>>(
-        ws.residual, ws.blocks, n_blocks, lw.mlp_query, ws.msg_mlp, lw.ctrl_mlp, lw.mlp_norm,
-        lw.router_w, lw.router_bias, n_tokens, d, g.loop_gate_rank, g.n_experts, g.top_k,
-        step.has_msg, g.route_scale, g.rms_norm_eps, bf16_act_rounding,
-        ws.mlp_in, ws.top_k_idx, ws.top_k_w);
-    HIP_OK(hipGetLastError());
+    InklingAttnPrepParams mlp{};
+    mlp.mlp = true;
+    mlp.h_in = ws.residual;
+    mlp.blocks = ws.blocks;
+    mlp.n_blocks = n_blocks;
+    mlp.attn_query = lw.mlp_query;
+    mlp.msg_mlp_out = ws.msg_mlp;
+    mlp.ctrl[0] = lw.ctrl_mlp;
+    mlp.norm[0] = lw.mlp_norm;
+    mlp.out[0] = ws.mlp_in;
+    mlp.scratch = ws.prep_scratch;
+    mlp.n_tokens = n_tokens;
+    mlp.hidden = d;
+    mlp.rank = g.loop_gate_rank;
+    mlp.eps = g.rms_norm_eps;
+    mlp.has_msg = step.has_msg;
+    mlp.bf16_act = bf16_act_rounding;
+    LaunchInklingAttnPrep(mlp, stream);
+    LaunchInklingRouter(mlp, lw, g, ws.top_k_idx, ws.top_k_w, stream);
 
     // 9. Routed MoE: gate_up -> softcapped SwiGLU -> down -> FP32 sum -> post-MLP ShortConv + residual.
     const size_t total_act = CheckedMul3(size_t(n_tokens), size_t(g.top_k), size_t(g.moe_inter));
     const unsigned act_blocks = static_cast<unsigned>((total_act + 255u) / 256u);
     const int slots = n_tokens * g.top_k;
+    const bool packed_tiles = lw.block_gu.values && lw.block_down.values && d % 128 == 0 && g.moe_inter % 128 == 0;
+    constexpr int kExl3LdsTileMaxDim = (48 * 1024) / (4 * static_cast<int>(sizeof(uint16_t)));  // 4 rows in 48 KiB LDS.
+    const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsTileMaxDim;
+    const bool grouped = n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles);
+    const int bound = grouped ? GroupExpertInputs(ws, slots, !lw.exl3_experts, stream) : 0;
     auto project = [&](bool down) {
-      const float* x = down ? ws.expert_act : ws.mlp_in;
+      const float* x = down ? ws.expert_act : grouped ? ws.expert_out : ws.mlp_in;
       float* y = down ? ws.expert_out : ws.expert_gu;
       const int in = down ? g.moe_inter : d;
       const int out = down ? d : 2 * g.moe_inter;
       const auto packed = down ? lw.block_down : lw.block_gu;
       if (lw.exl3_experts) {
         LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, slots, g.top_k, in,
-                          down ? d : g.moe_inter, down, stream);
+                          down ? d : g.moe_inter, down, stream, grouped ? ws.groups : nullptr, bound);
+      } else if (grouped) {
+        LaunchGroupedBlockFp(packed, x, ws.groups, bound, in, out, down, y, stream);
       } else if (packed.values) {
         LaunchBlockFp(packed, x, ws.top_k_idx, slots, g.top_k, in, out, down, y, stream);
       } else {
@@ -289,12 +371,13 @@ inline std::vector<float> ForwardTokensGpu(
     project(false);
     InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
         ws.expert_gu, n_tokens, g.top_k, g.moe_inter,
-        g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act);
+        g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act, grouped && lw.exl3_experts);
     HIP_OK(hipGetLastError());
     project(true);
 
     InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-        ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin);
+        ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
+        grouped ? ws.packed_rows : nullptr);
     // A tap refers to a logical visit, not a physical layer. Write it as
     // [token, tap, hidden] while the final residual is still in registers.
     float* tap = nullptr;
@@ -306,7 +389,7 @@ inline std::vector<float> ForwardTokensGpu(
         ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
         n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
     if (n_tokens > 1 && hist_len > 0) {
-      InklingUpdateConvRingKernel<<<d_blocks, 256, 0, stream>>>(ws.o_lin, conv_slot.mlp, n_tokens, d, hist_len);
+      update_conv(ws.o_lin, conv_slot.mlp, d);
     }
     HIP_OK(hipGetLastError());
 
@@ -356,7 +439,13 @@ inline std::vector<float> ForwardTokensGpu(
                   out_logits.data() + size_t(t) * size_t(g.unpadded_vocab));
     }
   }
-  st.pos = pos0 + n_tokens;
+  if (verify) {
+    verify->source = &st;
+    verify->pos = pos0;
+    verify->rows = n_tokens;
+  } else {
+    st.pos = pos0 + n_tokens;
+  }
   return out_logits;
 }
 

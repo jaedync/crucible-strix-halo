@@ -1598,7 +1598,7 @@ mod tests {
                 "q8".into(),
             ];
             let mut startup = super::super::native::NativeStartup::new(argv.clone());
-            let parser = super::super::options::parser("crucible-server", "0.44.8", 80);
+            let parser = super::super::options::parser("crucible-server", "0.44.9", 80);
             let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
             let mut m = Main { s: &mut startup, parser };
             assert!(
@@ -1613,7 +1613,7 @@ mod tests {
                 "fp16".into(),
             ];
             let mut startup2 = super::super::native::NativeStartup::new(argv_fp16.clone());
-            let parser2 = super::super::options::parser("crucible-server", "0.44.8", 80);
+            let parser2 = super::super::options::parser("crucible-server", "0.44.9", 80);
             let mut args2 = Args(parser2.parse_args(&argv_fp16[1..]).expect("parse"));
             let mut m2 = Main { s: &mut startup2, parser: parser2 };
             assert!(
@@ -1631,7 +1631,7 @@ mod tests {
             "q8".into(),
         ];
         let mut startup = super::super::native::NativeStartup::new(argv.clone());
-        let parser = super::super::options::parser("crucible-server", "0.44.8", 80);
+        let parser = super::super::options::parser("crucible-server", "0.44.9", 80);
         let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
         let mut m = Main { s: &mut startup, parser };
         let fam = hy4_start(&mut m, &mut args).expect("qwen4 moe must accept --kv-cache-dtype q8");

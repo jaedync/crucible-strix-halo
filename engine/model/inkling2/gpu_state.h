@@ -122,6 +122,35 @@ struct Inkling2DeviceState {
   }
 };
 
+// Sliding KV and short convolutions overwrite live history. During verify
+// give each matrix a private row range instead. Full KV is append-only.
+struct Inkling2VerifyStaging {
+  Inkling2Geometry geom;
+  int max_rows;
+  DeviceArena conv, swa;
+  const Inkling2DeviceState* source = nullptr;
+  int pos = 0, rows = 0;
+
+  Inkling2VerifyStaging(const Inkling2Geometry& g, int limit) : geom(g), max_rows(limit) {
+    if (!g.IsValid() || limit < 2) throw std::invalid_argument("inkling2: invalid verification dimensions");
+    const auto kv = CheckedDimProd(g.kv_heads, g.head_dim);
+    const auto pair_bytes = CheckedMul3(2, limit, sizeof(float));
+    if (g.sconv_kernel > 1) {
+      conv = DeviceArena(CheckedMul3(g.LogicalApps(), CheckedAddBytes(kv, g.hidden), pair_bytes));
+    }
+    swa = DeviceArena(CheckedMul3(g.TotalSlidingApps(), kv, pair_bytes));
+  }
+
+  // The state allocator packs matrices without gaps. Replace the history
+  // length with max_rows while preserving its physical (not logical) order.
+  float* Rows(const Inkling2DeviceState& st, float* matrix, bool sliding) const {
+    const auto* base = reinterpret_cast<const float*>(sliding ? st.kv_arena.base : st.conv_arena.base);
+    const int capacity = sliding ? std::min(st.max_ctx, geom.sliding_window) : geom.sconv_kernel - 1;
+    const size_t first_channel = size_t(matrix - base) / capacity;
+    return reinterpret_cast<float*>(sliding ? swa.base : conv.base) + first_channel * max_rows;
+  }
+};
+
 struct InklingAttnPrepParams {
   const float* h_in;
   const float* blocks;
@@ -133,6 +162,8 @@ struct InklingAttnPrepParams {
   const float* norm[3];
   float* block_write_dst;
   float* msg_mlp_out;
+  float* scratch;
+  bool mlp;
   float* out[3];
   int n_blocks;
   int n_prev_blocks;
@@ -165,6 +196,7 @@ struct Inkling2DeviceWorkspace {
   float* blocks = nullptr;      // [MaxBlockStates, R, D]
   float* pre_blocks = nullptr;  // [PreLoopBlocks, R, D]
   float* prev_blocks = nullptr; // [PrevPassBlocks, R, D]
+  float* prep_scratch = nullptr;
   float* msg_mlp = nullptr;     // [R, D]
 
   float* q_in = nullptr;        // [R, D]
@@ -186,6 +218,9 @@ struct Inkling2DeviceWorkspace {
   float* mlp_in = nullptr;      // [R, D]
   int* top_k_idx = nullptr;     // [R, top_k]
   float* top_k_w = nullptr;     // [R, top_k]
+  ExpertGroup* groups = nullptr;
+  int* sorted_slots = nullptr;
+  int* packed_rows = nullptr;
   float* expert_gu = nullptr;   // [R, top_k, 2 * moe_inter]
   float* expert_act = nullptr;  // [R, top_k, moe_inter]
   float* expert_out = nullptr;  // [R, top_k, D]
@@ -228,6 +263,7 @@ struct Inkling2DeviceWorkspace {
     prev_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(prev_b, r, d, sizeof(float))));
     msg_mlp = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
 
+    prep_scratch = reinterpret_cast<float*>(alloc(CheckedMulBytes(PrepScratchElements(g, r), sizeof(float))));
     q_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     k_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     v_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
@@ -247,6 +283,10 @@ struct Inkling2DeviceWorkspace {
     mlp_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     top_k_idx = reinterpret_cast<int*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(int))));
     top_k_w = reinterpret_cast<float*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(float))));
+    const size_t capacity = std::min(CheckedMulBytes(r, g.top_k), size_t(kMaxGroupedSlots));
+    groups = reinterpret_cast<ExpertGroup*>(alloc(ExpertPlanBytes(r, g.top_k)));
+    sorted_slots = reinterpret_cast<int*>(groups + capacity);
+    packed_rows = sorted_slots + capacity;
     expert_gu = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float))));
     expert_act = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float))));
     expert_out = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), d, sizeof(float))));

@@ -5,10 +5,12 @@
 #include "../../gfx1151/common.h"
 #include "gpu_kernels.h"
 #include "gpu_packed_experts.h"
+#include "gpu_projections.h"
 
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -51,98 +53,100 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 7: InklingMlpPrepRouterKernel (MLP AttnRes + ctrl_mlp + mlp_norm + FP32 Top-K Router)
-// ---------------------------------------------------------------------------
-// Grid: R, Block: 256. Dynamic shared memory: (2 * hidden + rank) * sizeof(float).
-__global__ void __launch_bounds__(256) InklingMlpPrepRouterKernel(
-    const float* __restrict__ residual, const float* __restrict__ blocks, int n_blocks,
-    const float* __restrict__ mlp_query, const float* __restrict__ msg_mlp,
-    DeviceMessageGate ctrl_mlp, const float* __restrict__ mlp_norm,
-    const float* __restrict__ router_w, const float* __restrict__ router_bias,
-    int n_tokens, int hidden, int rank, int n_experts, int top_k,
-    bool has_msg, float route_scale, float eps, bool bf16_act,
-    float* __restrict__ mlp_in_out, int* __restrict__ top_k_idx_out, float* __restrict__ top_k_w_out) {
-  const int t = blockIdx.x;
-  if (t >= n_tokens) return;
-  const int tid = threadIdx.x;
-  const int wave = tid >> 5;
-  const int lane = tid & 31;
-
-  extern __shared__ float smem[];
-  float* s_h = smem;
-  float* s_m = smem + hidden;
-  float* s_z = smem + 2 * hidden;
-  __shared__ float s_red[8];
-  __shared__ float s_inv[kMaxAttnResBlocks];
-  __shared__ float s_p[kMaxAttnResBlocks];
-  __shared__ float s_score[kMaxMoeExperts];
-  __shared__ float s_biased[kMaxMoeExperts];
-  __shared__ uint8_t s_used[kMaxMoeExperts];
-
-  DevComputeSrcInvRms(blocks, n_blocks, residual, t, n_tokens, hidden, eps, s_inv, s_red);
-  DevAttnResMixSingle(blocks, n_blocks, residual, s_inv, mlp_query, t, n_tokens, hidden, s_p, s_red, s_h);
-
-  if (has_msg) {
-    const float* mm = msg_mlp + size_t(t) * size_t(hidden);
-    for (int i = tid; i < hidden; i += 256) s_m[i] = mm[i];
-    __syncthreads();
-    DevApplyMessageGateInPlace(s_h, s_m, ctrl_mlp, hidden, rank, eps, s_z, s_red);
-  }
-
-  float sq = 0.0f;
-  for (int i = tid; i < hidden; i += 256) {
-    const float v = s_h[i];
-    sq += v * v;
-  }
-  const float inv_rms = rsqrtf(crucible::BlockSum<256>(sq, s_red) / float(hidden) + eps);
-  float* dst_in = mlp_in_out + size_t(t) * size_t(hidden);
-  for (int i = tid; i < hidden; i += 256) {
-    const float v = DevMaybeBf16(s_h[i] * inv_rms * mlp_norm[i], bf16_act);
-    s_h[i] = v;
-    dst_in[i] = v;
-  }
-  __syncthreads();
-
-  // FP32 sigmoid_score_bias_topk_scaled router (n_shared_experts = 0).
-  for (int e = wave; e < n_experts; e += 8) {
-    const float* rw = router_w + size_t(e) * size_t(hidden);
-    float acc = 0.0f;
-    for (int i = lane; i < hidden; i += 32) acc += s_h[i] * rw[i];
-    const float logit = crucible::WaveSum(acc);
-    if (lane == 0) {
-      const float sc = DevSigmoid(logit);
-      s_score[e] = sc;
-      s_biased[e] = sc + router_bias[e];
+// Kernel 7: Two waves per workgroup give Mini 64 independent router workgroups.
+// Each lane retains the original stride and FP32 accumulation order.
+template <int Rows>
+__global__ void __launch_bounds__(64) InklingRouterScoresKernel(
+    const float* x, DevicePrepMatrix w, int n, int d, int experts, float* scores) {
+  const int e = 2 * blockIdx.x + threadIdx.x / 32;
+  if (e >= experts) return;
+  const int lane = threadIdx.x & 31, first = blockIdx.y * Rows;
+  float acc[Rows] = {};
+  for (int i = lane; i < d; i += 32) {
+    const float weight = PrepValue(w, size_t(e) * d + i);
+#pragma unroll
+    for (int a = 0; a < Rows; ++a) {
+      if (first + a >= n) break;
+      acc[a] += x[size_t(first + a) * d + i] * weight;
     }
   }
-  __syncthreads();
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) {
+    if (first + a >= n) break;
+    const float logit = crucible::WaveSum(acc[a]);
+    if (!lane) scores[size_t(first + a) * experts + e] = DevSigmoid(logit);
+  }
+}
 
-  if (tid < n_experts) s_used[tid] = 0;
-  __syncthreads();
-
-  if (tid == 0) {
-    int* idx_dst = top_k_idx_out + size_t(t) * size_t(top_k);
-    float* w_dst = top_k_w_out + size_t(t) * size_t(top_k);
-    float w_sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-      int best_e = -1;
-      float best_b = -INFINITY;
-      for (int e = 0; e < n_experts; ++e) {
-        if (s_used[e]) continue;
-        const float bv = s_biased[e];
-        if (best_e < 0 || bv > best_b) {
-          best_e = e;
-          best_b = bv;
-        }
+// One wave per token. Compare biased scores but sum unmodified scores in selection order.
+__global__ void __launch_bounds__(32) InklingRouterTopKKernel(
+    const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights) {
+  const int lane = threadIdx.x;
+  const size_t base = size_t(blockIdx.x) * top_k;
+  scores += size_t(blockIdx.x) * experts;
+  constexpr int stripes = kMaxMoeExperts / 32;
+  static_assert(kMaxMoeExperts % 32 == 0 && stripes <= 32);
+  float raw[stripes], biased[stripes];
+  unsigned used = 0;
+#pragma unroll
+  for (int j = 0; j < stripes; ++j) {
+    const int e = lane + 32 * j;
+    raw[j] = e < experts ? scores[e] : 0;
+    biased[j] = e < experts ? raw[j] + bias[e] : -INFINITY;
+  }
+  float sum = 0;
+  for (int k = 0; k < top_k; ++k) {
+    int best = kMaxMoeExperts;
+    float value = -INFINITY, score = 0;
+#pragma unroll
+    for (int j = 0; j < stripes; ++j) {
+      const int e = lane + 32 * j;
+      if (e < experts && !(used & (1u << j)) && (best == kMaxMoeExperts || biased[j] > value)) {
+        best = e;
+        value = biased[j];
+        score = raw[j];
       }
-      s_used[best_e] = 1;
-      idx_dst[k] = best_e;
-      w_dst[k] = s_score[best_e];
-      w_sum += s_score[best_e];
     }
-    const float inv_sum = route_scale / (w_sum + 1e-20f);
-    for (int k = 0; k < top_k; ++k) w_dst[k] *= inv_sum;
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+      const int other = __shfl_xor(best, step);
+      const float v = __shfl_xor(value, step), s = __shfl_xor(score, step);
+      // Even an unordered score must outrank an empty lane. Only expert IDs can reach the gather.
+      if (best == kMaxMoeExperts || v > value || (v == value && other < best)) {
+        best = other;
+        value = v;
+        score = s;
+      }
+    }
+    best = __shfl(best, 0);
+    score = __shfl(score, 0);
+    if (lane == (best & 31)) used |= 1u << (best / 32);
+    if (!lane) {
+      ids[base + k] = best;
+      weights[base + k] = score;
+      sum += score;
+    }
   }
+  if (!lane) {
+    const float factor = scale / (sum + 1e-20f);
+    for (int k = 0; k < top_k; ++k) weights[base + k] *= factor;
+  }
+}
+
+inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLayerWeights& lw,
+                                const Inkling2Geometry& g, int* ids, float* weights, hipStream_t stream) {
+  const int groups = (g.n_experts + 1) / 2;
+  if (p.n_tokens == 1) {
+    InklingRouterScoresKernel<1><<<groups, 64, 0, stream>>>(
+        p.out[0], lw.router_w, 1, p.hidden, g.n_experts, p.scratch);
+  } else {
+    InklingRouterScoresKernel<4><<<dim3(groups, (p.n_tokens + 3) / 4), 64, 0, stream>>>(
+        p.out[0], lw.router_w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
+  }
+  HIP_OK(hipGetLastError());
+  InklingRouterTopKKernel<<<p.n_tokens, 32, 0, stream>>>(
+      p.scratch, lw.router_bias, g.n_experts, g.top_k, g.route_scale, ids, weights);
+  HIP_OK(hipGetLastError());
 }
 
 // ---------------------------------------------------------------------------
@@ -150,15 +154,15 @@ __global__ void __launch_bounds__(256) InklingMlpPrepRouterKernel(
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) InklingMoeSoftcapActKernel(
     const float* __restrict__ expert_gu, int n_tokens, int top_k, int moe_inter,
-    float gate_softcap, float up_softcap, bool bf16_act, float* __restrict__ expert_act) {
+    float gate_softcap, float up_softcap, bool bf16_act, float* __restrict__ expert_act, bool planar) {
   const size_t total = size_t(n_tokens) * size_t(top_k) * size_t(moe_inter);
   const size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
   if (idx >= total) return;
   const size_t slot = idx / size_t(moe_inter);
   const size_t i = idx - slot * size_t(moe_inter);
-  const float* gu = expert_gu + slot * size_t(2 * moe_inter);
-  const float gv = gu[i];
-  const float uv = gu[size_t(moe_inter) + i];
+  const size_t gate = planar ? idx : slot * size_t(2 * moe_inter) + i;
+  const float gv = expert_gu[gate];
+  const float uv = expert_gu[gate + (planar ? total : size_t(moe_inter))];
   const float act = DevSoftcap(gv, gate_softcap) * DevSigmoid(gv) * DevSoftcap(uv, up_softcap);
   expert_act[idx] = DevMaybeBf16(act, bf16_act);
 }
@@ -168,14 +172,17 @@ __global__ void __launch_bounds__(256) InklingMoeSoftcapActKernel(
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) InklingMoeWeightedSumKernel(
     const float* __restrict__ expert_out, const float* __restrict__ top_k_w,
-    int n_tokens, int top_k, int hidden, bool bf16_act, float* __restrict__ mlp_accum) {
+    int n_tokens, int top_k, int hidden, bool bf16_act, float* __restrict__ mlp_accum,
+    const int* __restrict__ packed_rows) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
   float acc = 0.0f;
   for (int k = 0; k < top_k; ++k) {
-    const float w = top_k_w[size_t(t) * size_t(top_k) + size_t(k)];
-    const float v = expert_out[(size_t(t) * size_t(top_k) + size_t(k)) * size_t(hidden) + size_t(c)];
+    const size_t slot = size_t(t) * top_k + k;
+    const float w = top_k_w[slot];
+    const size_t row = packed_rows ? size_t(packed_rows[slot]) : slot;
+    const float v = expert_out[row * hidden + c];
     acc += w * v;
   }
   mlp_accum[size_t(t) * size_t(hidden) + size_t(c)] = DevMaybeBf16(acc, bf16_act);
@@ -275,7 +282,8 @@ __global__ void __launch_bounds__(256) InklingDenseLinearKernel(
   for (int i = lane; i < in; i += 32) {
     const Weight raw = w[size_t(o) * in + i];
     float v;
-    if constexpr (sizeof(Weight) == 2) v = crucible::Bf16(raw);
+    if constexpr (std::is_same_v<Weight, __half>) v = __half2float(raw);
+    else if constexpr (sizeof(Weight) == 2) v = crucible::Bf16(raw);
     else v = raw;
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] += x[size_t(t + r) * in + i] * v;
@@ -291,10 +299,16 @@ inline void LaunchInklingDense(const Inkling2LinearRef& lin, const float* x, int
                                int stride, float* y, hipStream_t stream) {
   const int cols = (lin.out_dim + 7) / 8;
   const int full = rows - rows % 4;
+  const int wide = rows - rows % 8;
   auto launch = [&](const auto* w) {
-    if (full) {
-      InklingDenseLinearKernel<4><<<dim3(cols, full / 4), 256, 0, stream>>>(
+    if (wide) {
+      InklingDenseLinearKernel<8><<<dim3(cols, wide / 8), 256, 0, stream>>>(
           x, w, lin.in_dim, lin.out_dim, stride, y);
+      HIP_OK(hipGetLastError());
+    }
+    if (full != wide) {
+      InklingDenseLinearKernel<4><<<cols, 256, 0, stream>>>(
+          x + size_t(wide) * lin.in_dim, w, lin.in_dim, lin.out_dim, stride, y + size_t(wide) * stride);
       HIP_OK(hipGetLastError());
     }
     if (rows != full) {
@@ -304,6 +318,7 @@ inline void LaunchInklingDense(const Inkling2LinearRef& lin, const float* x, int
     }
   };
   if (lin.bf16_w) launch(lin.bf16_w);
+  else if (lin.f16_w) launch(lin.f16_w);
   else if (lin.dense_w) launch(lin.dense_w);
   else throw std::invalid_argument("inkling2: missing dense linear weights");
 }
@@ -352,7 +367,9 @@ __global__ void __launch_bounds__(256) InklingExl3GemvKernel(crucible::LinJob jo
   extern __shared__ uint32_t xs[];
   const int blk = blockIdx.x;
   const crucible::GemvItem item{0, 0, blk * 8, 8};
-  crucible::DispatchLinBaseline<R, 0, crucible::kMaxWideDecodeK>(job.K, job, item, xs);
+  // All inputs are a multiple of 128, hence the scheduled loop has a full prefetch group.
+  job.cache_policy = 0;
+  crucible::DispatchLinGemv<R, 0, crucible::kMaxWideDecodeK, false, true>(job.K, job, item, xs);
   __syncthreads();
   const int wave = threadIdx.x >> 5;
   if (wave < R) crucible::LinWriteBlock(job, wave, blk);
@@ -380,14 +397,21 @@ inline void LaunchInkling2Exl3Linear(
     throw std::invalid_argument("inkling2: workspace exl3_r capacity is zero");
   }
 
+  constexpr int kExl3BatchProjMaxIn = (48 * 1024) / static_cast<int>(sizeof(float));
+  // For the vocabulary head, transform once rather than repeating it in thousands of blocks.
+  if (lin.out_dim <= 9216 && out_stride == lin.out_dim && lin.in_dim <= kExl3BatchProjMaxIn) {
+    Exl3ProjectionBatch batch;
+    batch.Add(lin, d_src, d_dst, lin.in_dim, lin.out_dim);
+    LaunchExl3Projections(batch, n_tokens, stream);
+    return;
+  }
+
   const int a_blocks = lin.in_dim / 16;
   const int b_blocks = lin.out_dim / 16;
   const int n_out_groups = b_blocks / 8;
 
   for (int r0 = 0; r0 < n_tokens;) {
-    const int rem = n_tokens - r0;
-    const size_t lds_4 = CheckedMulBytes(size_t(4) * size_t(lin.in_dim), sizeof(__half));
-    const int chunk = (rem >= 4 && ws.exl3_r >= 4 && lds_4 <= 49152) ? 4 : 1;
+    const int chunk = Exl3ChunkRows(lin.in_dim, n_tokens - r0, ws.exl3_r);
     const size_t lds_bytes = CheckedMulBytes(size_t(chunk) * size_t(a_blocks) * 8, sizeof(uint32_t));
     if (lds_bytes > 65536) {
       throw std::invalid_argument("inkling2: EXL3 GEMV input LDS exceeds 64 KiB");
@@ -417,6 +441,8 @@ inline void LaunchInkling2Exl3Linear(
     HIP_OK(hipGetLastError());
     if (chunk == 4) {
       InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(job);
+    } else if (chunk == 2) {
+      InklingExl3GemvKernel<2><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     } else {
       InklingExl3GemvKernel<1><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     }

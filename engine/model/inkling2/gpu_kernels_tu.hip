@@ -18,8 +18,12 @@ std::vector<float> RunInkling2ForwardTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding, hipStream_t stream,
-    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps) {
-  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps);
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify) {
+  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps, verify);
+}
+
+void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {
+  CommitVerifyPrefix(st, stage, keep, stream);
 }
 
 void RunInkling2MtpWarmTu(

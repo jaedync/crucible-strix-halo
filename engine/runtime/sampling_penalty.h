@@ -288,16 +288,26 @@ class ProvisionalTokens {
 // caller adds the verified tokens it emits.
 template <class Target>
 std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* history, Target&& target) {
-  const bool counted = history && history->Active();
+  // Roll back provisional accepted drafts even if a later row throws (e.g. nonfinite logits on fallback).
+  struct MatchedPrefix {
+    PenaltyHistory* history;
+    std::span<const int> drafts;
+    size_t count = 0;
+    ~MatchedPrefix() {
+      if (history)
+        for (size_t i = 0; i < count; ++i) history->Remove(drafts[i]);
+    }
+  } prefix{history && history->Active() ? history : nullptr, drafts};
   std::vector<int> verified;
   for (size_t row = 0;; ++row) {
     const int token = target(row);
     verified.push_back(token);
     if (row == drafts.size() || token != drafts[row]) break;
-    if (counted) history->Add(token);
+    if (prefix.history) {
+      prefix.history->Add(token);
+      ++prefix.count;
+    }
   }
-  if (counted)
-    for (size_t i = 0; i + 1 < verified.size(); ++i) history->Remove(verified[i]);
   return verified;
 }
 
@@ -310,15 +320,117 @@ inline bool PenaltiesKeepWinner(const Options& o, const PenaltyHistory& history,
          (o.repetition_penalty == 1 || !history.InPrompt(token));
 }
 
+// Compact per-row candidate packet produced by the GPU top-k shortlist selector.
+// Every finite logit >= cutoff is included (with all ties) whenever invalid == 0 and
+// 1 <= count <= kShortlistCapacity. Non-increasing penalties (presence >= 0, frequency >= 0,
+// repetition >= 1) can only decrease omitted logits, so when the k-th penalized candidate is
+// >= cutoff, no omitted token can enter top-k or tie with the k-th candidate.
+inline constexpr int kShortlistCapacity = 1024;
+inline constexpr int kShortlistMaxRows = 32;
+
+struct ShortlistRowSpecs {
+  uint8_t k[kShortlistMaxRows]{};     // 0: skip row (greedy or ineligible)
+  float margin[kShortlistMaxRows]{};  // nonnegative penalty margin subtracted from k-th shard maximum
+};
+
+struct ShortlistPacket {
+  int count;
+  int invalid;
+  float cutoff;
+  int pad;
+  struct Item { int token; float value; } items[kShortlistCapacity];
+};
+using ShortlistPackets = std::span<const ShortlistPacket>;
+
+inline bool CanPenaltyShortlist(const Options& o) {
+  return o.temperature > 0 && o.top_k > 0 && o.top_k <= kShortlistMaxK &&
+         o.presence_penalty >= 0 && o.frequency_penalty >= 0 && o.repetition_penalty >= 1;
+}
+
+// Proposed GPU cutoff margin for non-increasing penalties. For pure presence_penalty
+// (frequency == 0, repetition == 1), float(presence_penalty) guarantees 100% certification
+// whenever count <= kShortlistCapacity. For frequency or repetition penalties, a bounded margin
+// covers typical drops while the host certificate remains exact with 1-row fallback.
+inline float PenaltyShortlistMargin(const Options& o) {
+  if (!CanPenaltyShortlist(o)) return 0.f;
+  float m = float(o.presence_penalty);
+  if (o.frequency_penalty > 0) m += float(o.frequency_penalty) * 2.f;
+  if (o.repetition_penalty > 1) m += 2.f;
+  return std::min(4.f, m);
+}
+
+inline void FillShortlistRowSpec(ShortlistRowSpecs& specs, int row, const Options& active,
+                                 const std::optional<Options>& output, bool may_switch_phase) {
+  if (row < 0 || row >= kShortlistMaxRows) return;
+  uint8_t k = 0;
+  float margin = 0.f;
+  if (CanPenaltyShortlist(active)) {
+    k = uint8_t(active.top_k);
+    margin = PenaltyShortlistMargin(active);
+  }
+  if (may_switch_phase && output && CanPenaltyShortlist(*output)) {
+    k = std::max(k, uint8_t(output->top_k));
+    margin = std::max(margin, PenaltyShortlistMargin(*output));
+  }
+  specs.k[row] = k;
+  specs.margin[row] = margin;
+}
+
+// Certify and build the exact filtered distribution from one GPU shortlist packet.
+// Returns std::nullopt when invalid, overflowed, ineligible, or uncertified (caller falls back to 1-row copy).
+inline std::optional<Distribution> VerifyShortlistPacket(const ShortlistPacket& p, const Options& o,
+                                                         const PenaltyHistory& history) {
+  if (!CanPenaltyShortlist(o) || p.invalid || p.count < 1 || p.count > kShortlistCapacity || std::isnan(p.cutoff))
+    return std::nullopt;
+  if (const std::string error = o.Error(std::numeric_limits<int>::max()); !error.empty())
+    throw std::invalid_argument(error);
+  if (o.Penalized() && !history.Active()) throw std::logic_error("penalized request without a penalty history");
+  const bool penalized = o.Penalized();
+  std::vector<Candidate> candidates;
+  candidates.reserve(size_t(p.count));
+  for (int i = 0; i < p.count; ++i) {
+    const int id = p.items[i].token;
+    const float raw = p.items[i].value;
+    if (id < 0 || !std::isfinite(raw)) return std::nullopt;
+    const float adjusted = penalized && history.Listed(id) ? history.Penalize(raw, id, o) : raw;
+    candidates.push_back({id, adjusted});
+  }
+  const size_t keep = std::min(size_t(o.top_k), candidates.size());
+  if (p.cutoff != -std::numeric_limits<float>::infinity() && candidates.size() < size_t(o.top_k))
+    return std::nullopt;
+  std::partial_sort(candidates.begin(), candidates.begin() + ptrdiff_t(keep), candidates.end(), Higher);
+  candidates.resize(keep);
+  // Every omitted finite logit is strictly below p.cutoff (including under GPU FTZ because
+  // p.cutoff is never subnormal) and non-increasing penalties cannot raise it.
+  if (p.cutoff != -std::numeric_limits<float>::infinity() && !(candidates.back().value >= p.cutoff))
+    return std::nullopt;
+  return FromCandidates(std::move(candidates), o, true);
+}
+
+// Exact top-2 raw logit margin from a certified shortlist packet (GPU enforces k_eff >= 2).
+inline float ShortlistRawMargin(const ShortlistPacket& p) {
+  float best = -std::numeric_limits<float>::infinity();
+  float second = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < p.count; ++i) {
+    const float v = p.items[i].value;
+    if (!std::isfinite(v)) continue;
+    if (v > best) { second = best; best = v; }
+    else if (v > second) second = v;
+  }
+  return best - second;
+}
+
 // Phase-aware match acceptance for unconstrained speculative verification. Draws row r with ActiveSampling and
 // flips `thinking` to false immediately after accepting `think_end_id`, so row r + 1 in the same span draws with
-// `*output`. Lazily calls `copy_row(row)` only when a span enters a HostDraw() phase without pre-copied `logits`.
+// `*output`. Lazily calls `copy_row(row)` only when a span enters a HostDraw() phase without pre-copied `logits`
+// or when a compact shortlist packet does not certify row r.
 template <class CopyRow>
 std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const int> greedy,
                                    const Options& base, const std::optional<Options>& output,
                                    int think_end_id, bool in_thinking, uint64_t next,
                                    std::span<const float> logits, size_t vocab,
-                                   CopyRow&& copy_row, PenaltyHistory* history, bool checked_argmax = false) {
+                                   CopyRow&& copy_row, PenaltyHistory* history, bool checked_argmax = false,
+                                   ShortlistPackets packets = {}) {
   static const PenaltyHistory kInactive;
   const PenaltyHistory& hist = history ? *history : kInactive;
   bool thinking = in_thinking;
@@ -329,6 +441,11 @@ std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const 
       token = greedy[row];
     } else if (logits.size() >= (row + 1) * vocab) {
       token = Draw(logits.subspan(row * vocab, vocab), active, hist, next + uint64_t(row));
+    } else if (row < packets.size()) {
+      if (auto dist = VerifyShortlistPacket(packets[row], active, hist))
+        token = dist->KeyedSample(active.seed, next + uint64_t(row));
+      else
+        token = Draw(copy_row(int(row)), active, hist, next + uint64_t(row));
     } else {
       const auto row_logits = copy_row(int(row));
       token = Draw(row_logits, active, hist, next + uint64_t(row));

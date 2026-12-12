@@ -21,6 +21,37 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.9: Paired ABAB Updates and Inkling 2 Mini 4-Pack Shootout (ROCm 10.2)
+
+As of `v0.44.9` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), paired interleaved ABAB runs measured the penalty-aware GPU top-k shortlist, Qwen4 expert-ordered route compaction, Flash-Next spill-free grouped keyed-sampled MTP drafts, and the prebuilt Inkling 2 Mini plugin (`libcrucible_inkling2.so`).
+
+### Penalty-aware shortlist, Qwen4 wide routing, and Flash-Next grouped drafts (`P=1.5`, `384` tokens)
+
+All Qwen4 (`4.08 HQ`) and Flash-Next (`4.05 bpw`) runs used the vendor non-thinking sampled preset (`T=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`) and matched `100%` raw token-ID SHA-256 digests under `CRUCIBLE_EXACT=1` (including `16/16` Qwen4 and `4/4` Flash-Next concurrent streams).
+
+| Model and mode | `v0.44.8` baseline (tok/s) | Shortlist only (tok/s) | `v0.44.9` final (tok/s) | Cumulative gain vs `v0.44.8` | Final PPT (W) |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 `4.08 HQ`, `C=1` AR | `69.48` | `70.45` | `70.47` | `+1.4%` | `95.1 W` |
+| Qwen4 `4.08 HQ`, `C=1` MTP-7 | `107.41` | `111.78` | `111.82` | `+4.1%` | `94.3 W` |
+| Qwen4 `4.08 HQ`, `C=12` MTP-7 | `309.07` | `328.90` | `336.78` | `+9.0%` | `111.5 W` (`-8.9 W` vs shortlist) |
+| Qwen4 `4.08 HQ`, `C=16` MTP-7 | — | `353.63` | `368.98` | `+4.3%` vs shortlist | `111.9 W` (`-9.3 W` vs shortlist) |
+| Flash-Next `4.05 bpw`, `C=1` AR | `38.21` | `38.46` | `38.46` | `+0.7%` | `103.3 W` |
+| Flash-Next `4.05 bpw`, `C=1` MTP-7 | `66.25` | `68.21` | `68.27` | `+3.0%` | `104.6 W` |
+| Flash-Next `4.05 bpw`, `C=4` MTP-7 | `108.09` | `112.08` | `119.86` | `+10.9%` | `121.7 W` (`-1.6 W` vs shortlist) |
+
+Flash-Next `C=1` greedy MTP-7 measured `66.32 -> 66.52 tok/s` (`+0.30%`, `102.1 W`).
+
+### Inkling 2 Mini 4-Pack Shootout (`libcrucible_inkling2.so`, `63/63` zero-spill kernels)
+
+Measured on `512`-token prompts across `5` interleaved pairs (`63` decode tokens per mode, `performance` profile). All four Phase 2 kernel commits preserved bit-exact `kl = 0` parity across `256` full-vocabulary logit rows and `2,224,512` router IDs.
+
+| Pack | KL vs Native (`256` rows) | Top-1 agreement | `512`-tok prefill | `spec=0` (AR) | `spec=3` | `spec=7` | `spec=7` PPT (W) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **SAGE EXL3 (`4.09 bpw`)** | `0.01192 nats` | `96.09%` | `418.0 tok/s` | `37.8 tok/s` | `69.8 tok/s` | `92.9 tok/s` | `129.2 W` |
+| **Turbo EXL3 (`sc_5.10 bpw`)** | `0.00707 nats` | `95.70%` | `413.0 tok/s` | `32.3 tok/s` | `63.5 tok/s` | `84.1 tok/s` | `127.9 W` |
+| **Hybrid (Native exp + SAGE K6)** | `0.00627 nats` | `97.27%` | `156.1 tok/s` | `30.1 tok/s` | `44.7 tok/s` | `53.7 tok/s` | `131.5 W` |
+| **Native (`NVFP4/MXFP8` ref)** | `0.00000 nats` | `100.00%` | `145.2 tok/s` | `22.9 tok/s` | `37.1 tok/s` | `44.8 tok/s` | `128.0 W` |
+
 ## Crucible v0.44.8: Greedy Roofline vs Vendor Sampled (ROCm 10.2, 102-Arm Sweep)
 
 As of `v0.44.8` (Dec 12, 2026), all `102` arms across `12` suites ran on one AMD Ryzen AI Max+ 395 system (Radeon 8060S `gfx1151`, 128 GB unified memory, ROCm 10.2, `platform_profile=performance`, isolated runs with zero concurrent GPU work).

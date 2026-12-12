@@ -3400,6 +3400,13 @@ __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __res
                                                              float* __restrict__ y, int ldy, int R) {
   static_assert(kHidden == 2048);
   constexpr bool kExact = (R_MAX <= 4);
+  // Consecutive blocks process the same weights for different eight-row slices.
+  if constexpr (!kExact) {
+    const int first = int(blockIdx.x) * R_MAX;
+    x += size_t(first) * ldx;
+    y += size_t(first) * ldy;
+    R = min(R_MAX, R - first);
+  }
   __shared__ union {
     uint4 xs[R_MAX][256];
     float partial[2][4][R_MAX];
@@ -3417,7 +3424,7 @@ __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __res
   const int lane = threadIdx.x & 31;
   const int row_in_blk = wave >> 2;  // 0..1
   const int q_id = wave & 3;         // 0..3 (512 elems each)
-  const int o = blockIdx.x * 2 + row_in_blk;
+  const int o = (kExact ? blockIdx.x : blockIdx.y) * 2 + row_in_blk;
   const bool active = (o < O);
 
   float acc[R_MAX];
@@ -3482,16 +3489,12 @@ __global__ void __launch_bounds__(256) F16RouterSplit4Kernel(const __half* __res
 inline void LaunchF16RouterSplit4(const __half* W, int O, const float* x, int ldx, float* y, int ldy, int R,
                                   hipStream_t stream = nullptr) {
   const int blocks = (O + 1) / 2;
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int n = (R - r0 < 8) ? (R - r0) : 8;
-    const float* xr = x + (size_t)r0 * ldx;
-    float* yr = y + (size_t)r0 * ldy;
-    if (n == 1) F16RouterSplit4Kernel<1><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else if (n == 2) F16RouterSplit4Kernel<2><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else if (n == 3) F16RouterSplit4Kernel<3><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else if (n == 4) F16RouterSplit4Kernel<4><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-    else F16RouterSplit4Kernel<8><<<blocks, 256, 0, stream>>>(W, O, xr, ldx, yr, ldy, n);
-  }
+  if (R <= 0) return;
+  if (R == 1) F16RouterSplit4Kernel<1><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 2) F16RouterSplit4Kernel<2><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 3) F16RouterSplit4Kernel<3><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else if (R == 4) F16RouterSplit4Kernel<4><<<blocks, 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
+  else F16RouterSplit4Kernel<8><<<dim3((R + 7) / 8, blocks), 256, 0, stream>>>(W, O, x, ldx, y, ldy, R);
 }
 
 #endif  // !defined(MODULAR_SKIP_SHARED_GLOBALS)

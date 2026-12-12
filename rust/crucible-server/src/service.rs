@@ -426,6 +426,22 @@ impl Service {
     pub fn plan(&self, request: &Request) -> Res<Plan> {
         let (ids, offsets) = self.prompt_ids(request)?;
         let fitted = self.fit(request, ids.len() as i64)?;
+        // One reasoning token, the close and an answer need at least three positions.
+        // For smaller GLM replies, close in the prompt and refit it before submission,
+        // keeping the original plan if appending </think> would exceed the context limit.
+        if fitted.max_tokens < 3
+            && self.tokenizer.flag("glm5next")
+            && self.think_cap(&fitted).is_some()
+            && self.fits(&ids, &fitted)
+        {
+            let mut closed = request.clone();
+            closed.in_thinking = Some(false);
+            let (closed_ids, closed_offsets) = self.prompt_ids(&closed)?;
+            let closed_fitted = self.fit(&closed, closed_ids.len() as i64)?;
+            if self.fits(&closed_ids, &closed_fitted) {
+                return Ok((closed_fitted, closed_ids, closed_offsets));
+            }
+        }
         if self.skips_thinking(&fitted) && self.fits(&ids, &fitted) {
             let mut off = request.clone();
             off.enable_thinking = false;
@@ -484,7 +500,12 @@ impl Service {
     }
 
     pub fn skips_thinking(&self, request: &Request) -> bool {
-        if request.kind != "chat" || !request.enable_thinking || !self.tokenizer.has("think_close_ids") {
+        // GLM maps off to low effort and still opens a think block.
+        if request.kind != "chat"
+            || !request.enable_thinking
+            || self.tokenizer.flag("glm5next")
+            || !self.tokenizer.has("think_close_ids")
+        {
             return false;
         }
         thinking::skips_thinking(
@@ -497,10 +518,16 @@ impl Service {
 
     /// Service.think_cap: where the server closes the think block, or None.
     pub fn think_cap(&self, request: &Request) -> Option<ThinkCap> {
-        if request.kind != "chat" || !request.enable_thinking || !self.tokenizer.has("think_close_ids") {
+        let glm = self.tokenizer.flag("glm5next");
+        if !crate::response::opens_thinking(request, glm) || !self.tokenizer.has("think_close_ids") {
             return None;
         }
-        thinking::think_cap(request.max_tokens, self.budget(request), self.opt.thinking_answer_room)
+        // A positive GLM reserve must fit the close token and at least one answer token.
+        let room = match self.opt.thinking_answer_room {
+            Some(1) if glm => Some(2),
+            room => room,
+        };
+        thinking::think_cap(request.max_tokens, self.budget(request), room)
     }
 
     /// The legacy vocabulary of a backend without model fields.

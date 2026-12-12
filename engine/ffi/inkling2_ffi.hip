@@ -18,7 +18,8 @@ std::vector<float> RunInkling2ForwardTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding, hipStream_t stream,
-    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps);
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify = nullptr);
+void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream);
 
 void RunInkling2MtpWarmTu(
     const Inkling2MtpDeviceWeights& dw, int n_tokens,
@@ -91,7 +92,7 @@ class Inkling2GpuSession final : public SessionBackend {
     if (mtp_dw_) {
       mtp_ws_ = std::make_unique<crucible::inkling2::Inkling2MtpDeviceWorkspace>(
           mtp_dw_->geom, std::max(std::max(1, prefill_rows), crucible::inkling2::kInkling2MaxSpecDrafts + 1));
-      rollback_ = std::make_unique<crucible::inkling2::Inkling2DeviceRollbackBuffer>(
+      staging_ = std::make_unique<crucible::inkling2::Inkling2VerifyStaging>(
           dw_.geom, crucible::inkling2::kInkling2MaxSpecDrafts + 1);
     }
   }
@@ -225,7 +226,7 @@ class Inkling2GpuSession final : public SessionBackend {
     if (!r.prefilled) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: request not prefilled");
     }
-    if (!mtp_dw_ || !mtp_ws_ || !rollback_ || !r.mtp_state || r.req.spec <= 0) {
+    if (!mtp_dw_ || !mtp_ws_ || !staging_ || !r.mtp_state || r.req.spec <= 0) {
       return Step({id});
     }
     if (r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
@@ -261,13 +262,11 @@ class Inkling2GpuSession final : public SessionBackend {
       verify_tokens.reserve(1 + drafts.size());
       verify_tokens.push_back(r.last_token);
       verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
-      const int rows = int(verify_tokens.size());
 
-      rollback_->Capture(r.state, rows, nullptr);
       mutated = true;
       const std::vector<float> verify_logits = crucible::inkling2::RunInkling2ForwardTu(
           dw_, verify_tokens, r.state, ws_, true, nullptr,
-          crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get());
+          crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get());
 
       const int vocab = dw_.geom.unpadded_vocab;
       const uint64_t base_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
@@ -283,15 +282,10 @@ class Inkling2GpuSession final : public SessionBackend {
       const crucible::inkling2::SpecVerifyResult res = crucible::inkling2::VerifyDraftRows(
           drafts, verify_logits.data(), vocab, remaining, draw_row, add_prov, rem_prov, is_stop);
 
-      if (!res.done) {
-        if (res.committed_rows < rows) {
-          rollback_->RestorePreVerify(r.state, nullptr);
-          std::vector<int> accepted_prefix(verify_tokens.begin(), verify_tokens.begin() + res.committed_rows);
-          (void)crucible::inkling2::RunInkling2ForwardTu(
-              dw_, accepted_prefix, r.state, ws_, /*bf16_act_rounding=*/true, nullptr,
-              crucible::inkling2::ForwardLogitsMode::kSkipLogits, nullptr);
-        }
-
+      if (res.done) {
+        staging_->source = nullptr;
+      } else {
+        crucible::inkling2::CommitInkling2PrefixTu(r.state, *staging_, res.committed_rows, nullptr);
         if (res.committed_rows <= r.mtp_state->max_ctx - r.mtp_state->pos) {
           crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, res.committed_rows, *r.mtp_state, *mtp_ws_,
                                                    &ws_, nullptr);
@@ -438,7 +432,7 @@ class Inkling2GpuSession final : public SessionBackend {
   const crucible::inkling2::Inkling2MtpDeviceWeights* mtp_dw_ = nullptr;
   crucible::inkling2::Inkling2DeviceWorkspace ws_;
   std::unique_ptr<crucible::inkling2::Inkling2MtpDeviceWorkspace> mtp_ws_;
-  std::unique_ptr<crucible::inkling2::Inkling2DeviceRollbackBuffer> rollback_;
+  std::unique_ptr<crucible::inkling2::Inkling2VerifyStaging> staging_;
   SessionInfo info_;
   std::vector<float>* last_logits_ = nullptr;
   uint64_t next_generation_ = 1;
@@ -464,12 +458,10 @@ class Inkling2GpuEngine final : public EngineBackend {
       st::Checkpoint ck(config.checkpoint);
       device_weights_ = std::make_unique<crucible::inkling2::Inkling2DeviceWeights>(
           crucible::inkling2::UploadInkling2Checkpoint(ck, geom_));
-      if (auto mg = inkling2::TryReadInkling2MtpGeometry(config.checkpoint, geom_)) {
-        st::Checkpoint sidecar(config.checkpoint);
-        sidecar.AddFile("mtp.safetensors");
-        const auto pack = inkling2::ValidateInkling2MtpSidecar(sidecar, *mg);
+      if (auto mg = inkling2::TryReadInkling2MtpGeometry(ck, config.checkpoint, geom_)) {
+        const auto pack = inkling2::ValidateInkling2Draft(ck, *mg);
         mtp_device_weights_ = std::make_unique<crucible::inkling2::Inkling2MtpDeviceWeights>(
-            crucible::inkling2::UploadInkling2MtpCheckpoint(sidecar, *mg, pack));
+            crucible::inkling2::UploadInkling2MtpCheckpoint(ck, *mg, pack));
       }
     } catch (const Failure&) {
       throw;

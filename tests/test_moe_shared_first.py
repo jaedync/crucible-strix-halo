@@ -55,7 +55,10 @@ int main() {
         # kCombBlocks = kHidden / 128; Flash-Next compiles identical constants 5 and 20 with identical MoE ISA).
         # Repinned on purpose by Wht128Dpp in MoeRowsInSlots/MoeFused/MoeRowsCombine (bit-exact wave-uniform
         # DPP Hadamard replacing LDS ds_bpermute; verified 128/128 exact tokens and -0.045 ms/fwd on Qwen4 EXL3).
-        expected="1b29ee4469464f416020228092c115cd28819b953663e0dcde8061ceb962c9d0"
+        # Repinned on purpose by v0.44.9 Qwen4 expert-ordered route compaction (MoeExpertOrder in moe_rows.h;
+        # 1,155/1,155 zero-spill ROCm 10.2 kernels, 100% CRUCIBLE_EXACT=1 raw token-ID parity across 16 streams,
+        # +3.73% C12 and +4.34% C16 on Qwen4 4.08 HQ; Flash-Next MoE kernels unchanged).
+        expected="c94b705a06d9879ad4846f689a7d1ffe9a2db5022b5a5242cf9b7b4fcd22f15d"
         # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
         # check on purpose.
         self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,

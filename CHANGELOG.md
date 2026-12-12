@@ -3,6 +3,28 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.9 (2026-12-12)
+
+Release v0.44.9 ships the prebuilt Inkling 2 Mini ROCm 10.2 plugin (`libcrucible_inkling2.so`, `63/63` zero-spill kernels, up to `92.9 tok/s` `spec=7` on SAGE `4.09 bpw` and `84.1 tok/s` on Turbo `sc_5.10 bpw`), adds a mathematically certified penalty-aware GPU top-k shortlist across Qwen4 and Flash-Next (`+9.0%` Qwen4 `C=12` sampled decode and `+10.9%` Flash-Next `C=4` sampled decode vs `v0.44.8`, `100%` raw token-ID SHA-256 parity), and fixes GLM-5.3-Flash exact-fit thinking-close overflow and DSA pool ranking.
+
+### Inkling 2 Mini prebuilt plugin and Phase 2 kernels (`libcrucible_inkling2.so`)
+
+- Packaged `libcrucible_inkling2.so` as a first-class release plugin across `install.sh`, `crucible update`, `Dockerfile`, `tools/build_release_plugins.sh`, and `tools/version_gate.py` (`63/63` zero-spill ROCm 10.2 kernels).
+- Added hybrid EXL3 + native block-FP (`NVFP4`/`MXFP8`) checkpoint loading and indexed DSpark target shard loading, single-call deferred `SpecStep` prefix commits, and 2-row wide EXL3 draft projections.
+- Delivered four bit-exact (`kl = 0` across `2,224,512` router IDs and `256` logit rows) Phase 2 kernel optimizations: 40-CU parallel message gates and expert routing with native BF16/FP16 storage, device-grouped MoE routed experts, 5-way fused EXL3 projections with parallel row tiles and native BF16/FP16 dense attention and MTP, and pipelined 4-key GQA with `float4` V loads and contiguous SWA spans.
+- Final 4-pack live GPU shootout (`512`-token prompt, `5` interleaved pairs, `performance` profile):
+  - **SAGE EXL3 (`4.09 bpw`, `KL = 0.01192 nats`, `96.09%` top-1):** `418.0 tok/s` prefill, `37.8` (`spec=0`), `69.8` (`spec=3`), `92.9 tok/s` (`spec=7`, `129.2 W`).
+  - **Turbo EXL3 (`sc_5.10 bpw`, `KL = 0.00707 nats`, `95.70%` top-1):** `413.0 tok/s` prefill, `32.3` (`spec=0`), `63.5` (`spec=3`), `84.1 tok/s` (`spec=7`, `127.9 W`).
+  - **Hybrid (`Native experts + SAGE K6`, `KL = 0.00627 nats`, `97.27%` top-1):** `156.1 tok/s` prefill, `30.1` (`spec=0`), `44.7` (`spec=3`), `53.7 tok/s` (`spec=7`, `131.5 W`).
+  - **Native (`NVFP4/MXFP8` reference):** `145.2 tok/s` prefill, `22.9` (`spec=0`), `37.1` (`spec=3`), `44.8 tok/s` (`spec=7`, `128.0 W`).
+
+### Penalty-aware GPU shortlist, Qwen4 wide routing, Flash-Next grouped drafts, and GLM fixes
+
+- Upgraded `GpuShortlist` to 256 strided shards with per-row `(k, margin)` specs, FTZ-safe cutoffs, and lossless host certification for non-increasing presence, frequency, and repetition penalties across solo, multi-stream, MTP verify, draft head, and phased thinking-to-output paths (`6.96x` at `R=1`, `17.27x` at `R=8`, `21.51x` at `R=16` on `V=248,320, P=1.5`; `100%` raw token-ID SHA-256 parity).
+- Added expert-ordered MoE route compaction and batched 2D router grids for wide Qwen4 verification (`1,155/1,155` zero-spill ROCm 10.2 kernels): interleaved ABAB on Qwen4 `4.08 HQ` (`P=1.5`, `384` tokens, `performance` profile) reaches `111.82 tok/s` at `C=1 MTP-7` (`+4.1%` vs `v0.44.8`), `336.78 tok/s` at `C=12 MTP-7` (`+9.0%` cumulative vs `v0.44.8`, `111.5 W`, `-8.9 W` vs shortlist), and `368.98 tok/s` at `C=16 MTP-7` (`+4.3%` vs shortlist, `111.9 W`, `-9.3 W` vs shortlist), with `16/16` concurrent stream `CRUCIBLE_EXACT=1` parity.
+- Added spill-free grouped keyed-sampled MTP draft proposals (`C >= 4`) and KV-only MTP prompt warm-up for Flash-Next (`915/915` zero-spill ROCm 10.2 kernels): interleaved ABAB on Flash-Next `4.05 bpw` (`P=1.5`, `384` tokens) reaches `68.27 tok/s` at `C=1 MTP-7` (`+3.0%` vs `v0.44.8`), `66.52 tok/s` at `C=1` greedy MTP-7 (`+0.30%`), and `119.86 tok/s` at `C=4 MTP-7` (`+10.9%` cumulative vs `v0.44.8`, `121.7 W`, `-1.6 W` vs shortlist), with `4/4` concurrent stream `CRUCIBLE_EXACT=1` parity.
+- Fixed GLM-5.3-Flash open thinking-block answer reservation so appending `</think>` at `ctx - 1` or `ctx - 2` (`clamp_max_tokens = false`) falls back cleanly instead of overflowing exact-fit context, and fixed GLM DSA pool ranking to rank complete pools before appending the partial tail.
+
 ## v0.44.8 (2026-12-12)
 
 Release v0.44.8 eliminates every remaining VGPR register spill across all ROCm 10.2 GPU plugins (`2,277/2,277` zero-spill kernels across all four model families), adds model-family sampling defaults, accelerates multi-stream sampled Qwen4 decode (`+22.1%` at `C=12`) and GLM-5.3-Flash prefill (`+12.1%` at `32K`) and 4-stream decode (`+20.9%` greedy / `+16.0%` sampled), adds opt-in Q8 QSA KV cache, fixes GLM 28-pixel HTTP `--vision`, and slims the ROCm 10.2 Docker runtime image from `23.3 GB` to `1.61 GB`.

@@ -238,7 +238,8 @@ struct Inkling2MtpDeviceWorkspace {
 };
 
 // Validates and uploads host FP32 DSpark MTP weights into a single 256B-aligned DeviceArena.
-inline Inkling2MtpDeviceWeights UploadMtpFloatWeights(const Inkling2MtpWeights& w, size_t packed_bytes) {
+inline Inkling2MtpDeviceWeights UploadMtpFloatWeights(const Inkling2MtpWeights& w, size_t packed_bytes,
+                                                     st::Checkpoint* ck = nullptr) {
   const auto& g = w.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp gpu upload: invalid geometry");
   if (g.num_taps > kMaxMtpTaps || g.head_dim > kMaxMtpHeadDim) {
@@ -303,15 +304,20 @@ inline Inkling2MtpDeviceWeights UploadMtpFloatWeights(const Inkling2MtpWeights& 
     RequireVecSize(lw.gate_proj, CheckedMulBytes(inter, d), "mtp.layer.gate_proj");
     RequireVecSize(lw.up_proj, CheckedMulBytes(inter, d), "mtp.layer.up_proj");
     RequireVecSize(lw.down_proj, CheckedMulBytes(d, inter), "mtp.layer.down_proj");
-    add_vec(lw.q_proj);
-    add_vec(lw.k_proj);
-    add_vec(lw.v_proj);
-    add_vec(lw.o_proj);
-    add_vec(lw.k_proj_ctx);
-    add_vec(lw.v_proj_ctx);
-    add_vec(lw.gate_proj);
-    add_vec(lw.up_proj);
-    add_vec(lw.down_proj);
+    const std::string prefix = "layers." + std::to_string(l) + ".";
+    auto add_matrix = [&](const char* name, const std::vector<float>& v) {
+      const auto type = ck ? PrepDtype(ck->Info(prefix + name).dtype) : PrepType::kF32;
+      total = CheckedAddBytes(total, Align256(CheckedMulBytes(v.size(), PrepBytes(type))));
+    };
+    add_matrix("self_attn.q_proj.weight", lw.q_proj);
+    add_matrix("self_attn.k_proj.weight", lw.k_proj);
+    add_matrix("self_attn.v_proj.weight", lw.v_proj);
+    add_matrix("self_attn.o_proj.weight", lw.o_proj);
+    add_matrix("self_attn.k_proj_ctx.weight", lw.k_proj_ctx);
+    add_matrix("self_attn.v_proj_ctx.weight", lw.v_proj_ctx);
+    add_matrix("mlp.gate_proj.weight", lw.gate_proj);
+    add_matrix("mlp.up_proj.weight", lw.up_proj);
+    add_matrix("mlp.down_proj.weight", lw.down_proj);
   }
 
   Inkling2MtpDeviceWeights dw;
@@ -328,15 +334,6 @@ inline Inkling2MtpDeviceWeights UploadMtpFloatWeights(const Inkling2MtpWeights& 
   dw.hidden_out_w = dw.arena.UploadVector(w.hidden_out_w);
   dw.hidden_out_b = dw.arena.UploadVector(w.hidden_out_b);
 
-  auto upload_lin = [&](const std::vector<float>& vec, int in_dim, int out_dim) {
-    Inkling2LinearRef ref;
-    ref.in_dim = in_dim;
-    ref.out_dim = out_dim;
-    ref.k = 0;
-    ref.dense_w = dw.arena.UploadVector(vec);
-    return ref;
-  };
-
   dw.layers.resize(size_t(g.layers));
   for (int l = 0; l < g.layers; ++l) {
     const auto& src = w.layers[size_t(l)];
@@ -349,15 +346,19 @@ inline Inkling2MtpDeviceWeights UploadMtpFloatWeights(const Inkling2MtpWeights& 
     dst.k_norm = dw.arena.UploadVector(src.k_norm);
     dst.k_norm_ctx = dw.arena.UploadVector(src.k_norm_ctx);
     if (packed_bytes) continue;
-    dst.q_proj = upload_lin(src.q_proj, g.hidden, int(q_dim));
-    dst.k_proj = upload_lin(src.k_proj, g.hidden, int(kv_dim));
-    dst.v_proj = upload_lin(src.v_proj, g.hidden, int(kv_dim));
-    dst.o_proj = upload_lin(src.o_proj, int(q_dim), g.hidden);
-    dst.k_proj_ctx = upload_lin(src.k_proj_ctx, g.hidden, int(kv_dim));
-    dst.v_proj_ctx = upload_lin(src.v_proj_ctx, g.hidden, int(kv_dim));
-    dst.gate_proj = upload_lin(src.gate_proj, g.hidden, g.intermediate);
-    dst.up_proj = upload_lin(src.up_proj, g.hidden, g.intermediate);
-    dst.down_proj = upload_lin(src.down_proj, g.intermediate, g.hidden);
+    const std::string prefix = "layers." + std::to_string(l) + ".";
+    auto upload_lin = [&](const char* name, const std::vector<float>& v, int in, int out) {
+      return UploadDenseLinear(dw.arena, ck, prefix + name, v, in, out);
+    };
+    dst.q_proj = upload_lin("self_attn.q_proj.weight", src.q_proj, g.hidden, int(q_dim));
+    dst.k_proj = upload_lin("self_attn.k_proj.weight", src.k_proj, g.hidden, int(kv_dim));
+    dst.v_proj = upload_lin("self_attn.v_proj.weight", src.v_proj, g.hidden, int(kv_dim));
+    dst.o_proj = upload_lin("self_attn.o_proj.weight", src.o_proj, int(q_dim), g.hidden);
+    dst.k_proj_ctx = upload_lin("self_attn.k_proj_ctx.weight", src.k_proj_ctx, g.hidden, int(kv_dim));
+    dst.v_proj_ctx = upload_lin("self_attn.v_proj_ctx.weight", src.v_proj_ctx, g.hidden, int(kv_dim));
+    dst.gate_proj = upload_lin("mlp.gate_proj.weight", src.gate_proj, g.hidden, g.intermediate);
+    dst.up_proj = upload_lin("mlp.up_proj.weight", src.up_proj, g.hidden, g.intermediate);
+    dst.down_proj = upload_lin("mlp.down_proj.weight", src.down_proj, g.intermediate, g.hidden);
   }
   return dw;
 }

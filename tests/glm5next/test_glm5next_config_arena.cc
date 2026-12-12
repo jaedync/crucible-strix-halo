@@ -515,7 +515,7 @@ int main() {
       const size_t minimum = size_t(rows) * 1081344 + (128u << 20);
       const size_t rollback = 4 * (81330176u + 11 * (4096u + 512u)) + 4096u * 4;
       CHECK(plan.workspace_bytes >= minimum);
-      CHECK(plan.workspace_bytes == (rows == 2048 ? 2581450752ull : 4922028032ull));
+      CHECK(plan.workspace_bytes == (rows == 2048 ? 2580411648ull : 4920988928ull));
       CHECK(plan.rollback_bytes == 4 * rollback);
       CHECK(plan.per_slot_bytes == 1889136640u);
       CHECK(plan.slot_breakdown.TotalBytes() == plan.per_slot_bytes);
@@ -527,7 +527,7 @@ int main() {
       const auto ar = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
       CHECK(ar.rollback_bytes == 0 && ar.total_need_bytes + plan.rollback_bytes == plan.total_need_bytes);
       const auto exact = PlanGlm5NextMemoryBytes(cfg, 0, 0, 4, 262144, 0, rows, {}, 128, true);
-      CHECK(exact.workspace_bytes == (rows == 2048 ? 2715668480ull : 5190463488ull));
+      CHECK(exact.workspace_bytes == (rows == 2048 ? 2714629376ull : 5189424384ull));
       CHECK(plan.total_need_bytes >= plan.weights_bytes + plan.reserve_bytes + plan.slots_total_bytes +
             plan.conversation_cache_bytes + plan.vision_workspace_bytes + minimum + 4 * rollback);
       CHECK(plan.FitsBudget(plan.total_need_bytes));

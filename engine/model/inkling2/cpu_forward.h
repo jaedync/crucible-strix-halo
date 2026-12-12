@@ -118,7 +118,7 @@ inline Inkling2Weights LoadFloatWeights(st::Checkpoint& ck, const Inkling2Geomet
       const std::string qn = "model.llm.attn_res.attn_queries." + std::to_string(AttnQueryIndexForLayer(l));
       lw.attn_query = LoadTensorF32(ck, qn, lw.is_full ? 3 * D : D);
     }
-    if (pack.format != PackFormat::kExl3Mul1) {
+    if (!pack.Exl3Attention()) {
       lw.wq = LoadTensorF32(ck, lp + "attn.wq_du.weight", q_dim * D);
       lw.wk = LoadTensorF32(ck, lp + "attn.wk_dv.weight", kv_dim * D);
       lw.wv = LoadTensorF32(ck, lp + "attn.wv_dv.weight", kv_dim * D);
