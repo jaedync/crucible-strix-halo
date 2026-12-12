@@ -264,7 +264,31 @@ static void TestPrepStorage() {
   }
 }
 
+static void TestExpertGroupBounds() {
+  uint32_t seed = 17;
+  for (int trial = 0; trial < 1024; ++trial) {
+    const bool wide = trial % 2;
+    int slots = 0, groups = 0;
+    for (int experts = 1; experts <= 128; ++experts) {
+      seed = 1664525u * seed + 1013904223u;
+      const int n = trial < 16 ? trial : int(seed >> 24);
+      slots += n;
+      groups += ExpertGroupCount(n, wide);
+      assert(groups <= ExpertGroupBound(slots, experts, wide));
+      assert(ExpertGroupBound(slots, experts, wide) <= slots);
+      int visited = 0;
+      for (int i = 0; i < ExpertGroupCount(n, wide); ++i) {
+        const int width = ExpertGroupRows(n - visited, wide);
+        assert(width == 1 || width == 2 || width == 4 || (wide && width == 8));
+        visited += width;
+      }
+      assert(visited == n);
+    }
+  }
+}
+
 int main() {
+  TestExpertGroupBounds();
   TestPrepStorage();
   TestVerifyPrefix();
   TestExl3ChunkRows();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "gpu_arena.h"
+#include "gpu_expert_groups.h"
 #include "../../exl3/exl3.h"
 
 namespace crucible::inkling2 {
@@ -57,21 +58,19 @@ __global__ void __launch_bounds__(256) InklingBlockFpKernel(
 }
 
 // Wave shuffles restore the dense FMA order after each contiguous load.
-template <bool Nv>
-__global__ void __launch_bounds__(256) InklingBlockFpTileKernel(
-    DeviceBlockFp weights, const float* __restrict__ x, const int* __restrict__ ids,
-    int top_k, int in, int out, bool down, float* __restrict__ y) {
+template <bool Nv, int Rows>
+__device__ __forceinline__ void BlockFpTile(
+    DeviceBlockFp weights, const float* __restrict__ x, int e, int slot, int src_row,
+    int in, int out, bool down, float* __restrict__ y) {
   const int lane = threadIdx.x & 31;
   const int o = blockIdx.x * 8 + (threadIdx.x >> 5);
-  const int slot = blockIdx.y;
-  const int e = ids[slot];
   const int row = down ? o : (o < out / 2 ? 2 * o : 2 * (o - out / 2) + 1);
   const size_t offset = (size_t(e) * out + row) * in;
-  const float* src = x + size_t(down ? slot : slot / top_k) * in;
+  const float* src = x + size_t(src_row) * in;
   const uint8_t* w = weights.values + offset / (Nv ? 2 : 1);
   const uint8_t* scales = weights.scales + offset / (Nv ? 16 : 32);
   const float outer = Nv ? weights.outer[e] : 1.0f;
-  float acc = 0;
+  float acc[Rows] = {};
 #if __clang_major__ >= 24  // Clang 22 cannot unroll the outer tile loop.
 #pragma unroll 2
 #endif
@@ -97,11 +96,46 @@ __global__ void __launch_bounds__(256) InklingBlockFpTileKernel(
         const unsigned code = (group >> ((lane & 3) * 8)) & 255;
         value = DevE4M3(code) * DevE8M0((lo >> (8 * j)) & 255);
       }
-      acc += src[i + 32 * j + lane] * value;
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) acc[r] += src[r * in + i + 32 * j + lane] * value;
     }
   }
-  const float sum = crucible::WaveSum(acc);
-  if (!lane) y[size_t(slot) * out + o] = sum;
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    const float sum = crucible::WaveSum(acc[r]);
+    if (!lane) y[size_t(slot + r) * out + o] = sum;
+  }
+}
+
+template <bool Nv>
+__global__ void __launch_bounds__(256) InklingBlockFpTileKernel(
+    DeviceBlockFp weights, const float* x, const int* ids, int top_k, int in, int out, bool down, float* y) {
+  const int slot = blockIdx.y;
+  BlockFpTile<Nv, 1>(weights, x, ids[slot], slot, down ? slot : slot / top_k, in, out, down, y);
+}
+
+template <bool Nv>
+__global__ void __launch_bounds__(256) InklingGroupedBlockFpKernel(
+    DeviceBlockFp weights, const float* x, const ExpertGroup* tasks, int in, int out, bool down, float* y) {
+  const auto task = tasks[blockIdx.y];
+  const int e = task.expert, r = task.first;
+  switch (task.rows) {
+    case 8: BlockFpTile<Nv, 8>(weights, x, e, r, r, in, out, down, y); break;
+    case 4: BlockFpTile<Nv, 4>(weights, x, e, r, r, in, out, down, y); break;
+    case 2: BlockFpTile<Nv, 2>(weights, x, e, r, r, in, out, down, y); break;
+    case 1: BlockFpTile<Nv, 1>(weights, x, e, r, r, in, out, down, y); break;
+  }
+}
+
+inline void LaunchGroupedBlockFp(DeviceBlockFp weights, const float* x, const ExpertGroup* tasks,
+                                 int bound, int in, int out, bool down, float* y, hipStream_t stream) {
+  const dim3 grid(out / 8, bound);
+  if (weights.outer) {
+    InklingGroupedBlockFpKernel<true><<<grid, 256, 0, stream>>>(weights, x, tasks, in, out, down, y);
+  } else {
+    InklingGroupedBlockFpKernel<false><<<grid, 256, 0, stream>>>(weights, x, tasks, in, out, down, y);
+  }
+  HIP_OK(hipGetLastError());
 }
 
 inline void LaunchBlockFp(DeviceBlockFp weights, const float* x, const int* ids, int slots,
@@ -123,43 +157,69 @@ inline void LaunchBlockFp(DeviceBlockFp weights, const float* x, const int* ids,
 
 // A workgroup owns a whole Hadamard output block. The input transform runs
 // directly in LDS. Each supported I is a multiple of 128, so span % PF == 0.
-template <int K = 2>
+template <int Rows, int K = 2>
 __device__ __forceinline__ void RoutedDot(int k, const crucible::LinJob& job,
                                          const crucible::GemvItem& item, uint32_t* xs) {
-  if (k == K) crucible::LinGemvBody<K, 1, 0, false, true>(job, item, xs, true);
-  else if constexpr (K < crucible::kMaxWideDecodeK) RoutedDot<K + 1>(k, job, item, xs);
+  if (k == K) crucible::LinGemvBody<K, Rows, 0, false, true>(job, item, xs, true);
+  else if constexpr (K < crucible::kMaxWideDecodeK) RoutedDot<Rows, K + 1>(k, job, item, xs);
 }
 
+template <bool Grouped>
 __global__ void __launch_bounds__(256) InklingRoutedExl3Kernel(
     const DeviceExl3Expert* __restrict__ experts, const int* __restrict__ ids,
-    const float* __restrict__ x, float* y, int top_k, int in, int out, bool down) {
+    const float* __restrict__ x, float* y, int top_k, int in, int out, bool down,
+    const ExpertGroup* tasks, int slots) {
   extern __shared__ uint32_t xs[];
-  const int slot = blockIdx.y;
-  const auto& expert = experts[ids[slot]];
+  int slot = blockIdx.y, rows = 1, e;
+  if constexpr (Grouped) {
+    const auto task = tasks[blockIdx.y];
+    rows = task.rows;
+    if (!rows) return;
+    slot = task.first;
+    e = task.expert;
+  } else {
+    e = ids[slot];
+  }
+  const auto& expert = experts[e];
   const auto& lin = down ? expert.down : (blockIdx.z ? expert.up : expert.gate);
   const int blk = blockIdx.x;
-  float* dst = y + (size_t(slot) * gridDim.z + blockIdx.z) * out;
+  // LinGemvBody stores adjacent rows at stride O. Separate gate and up planes in grouped mode.
+  const size_t row = Grouped ? size_t(blockIdx.z) * slots + slot : size_t(slot) * gridDim.z + blockIdx.z;
+  float* dst = y + row * out;
   crucible::LinJob job{};
   job.tiles = lin.tiles;
   job.suh = lin.suh;
   job.svh = lin.svh;
-  job.src = x + size_t(down ? slot : slot / top_k) * in;
+  job.src = x + size_t(Grouped || down ? slot : slot / top_k) * in;
   job.partial = job.dst = dst;
   job.I = job.lds = in;
   job.O = job.ldd = out;
-  job.R = job.S = 1;
+  job.R = rows;
+  job.S = 1;
   job.epi = crucible::kEpiStore;
-  RoutedDot(__builtin_amdgcn_readfirstlane(lin.k), job, {0, 0, blk * 8, 8}, xs);
-  // Wave zero consumes all eight waves' disjoint partials, then replaces them in place.
+  const auto k = __builtin_amdgcn_readfirstlane(lin.k);
+  const crucible::GemvItem item{0, 0, blk * 8, 8};
+  if (Grouped && rows == 4) RoutedDot<4>(k, job, item, xs);
+  else if (Grouped && rows == 2) RoutedDot<2>(k, job, item, xs);
+  else RoutedDot<1>(k, job, item, xs);
   __syncthreads();
-  if (threadIdx.x < 32) crucible::LinWriteBlock(job, 0, blk);
+  const int wave = threadIdx.x / 32;
+  if (wave < rows) crucible::LinWriteBlock(job, wave, blk);
 }
 
 inline void LaunchRoutedExl3(const DeviceExl3Expert* experts, const int* ids, const float* x,
-                             float* y, int slots, int top_k, int in, int out, bool down, hipStream_t stream) {
+                             float* y, int slots, int top_k, int in, int out, bool down, hipStream_t stream,
+                             const ExpertGroup* tasks = nullptr, int bound = 0) {
   if (in % 128 || out % 128 || in > 32768) throw std::invalid_argument("inkling2: invalid routed EXL3 dimensions");
-  const dim3 grid(out / 128, slots, down ? 1 : 2);
-  InklingRoutedExl3Kernel<<<grid, 256, size_t(in) * sizeof(__half), stream>>>(experts, ids, x, y, top_k, in, out, down);
+  const dim3 grid(out / 128, tasks ? bound : slots, down ? 1 : 2);
+  const size_t bytes = size_t(in) * sizeof(__half);
+  if (tasks) {
+    InklingRoutedExl3Kernel<true><<<grid, 256, 4 * bytes, stream>>>(
+        experts, ids, x, y, top_k, in, out, down, tasks, slots);
+  } else {
+    InklingRoutedExl3Kernel<false><<<grid, 256, bytes, stream>>>(
+        experts, ids, x, y, top_k, in, out, down, nullptr, slots);
+  }
   HIP_OK(hipGetLastError());
 }
 

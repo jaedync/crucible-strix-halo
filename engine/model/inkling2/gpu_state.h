@@ -218,6 +218,9 @@ struct Inkling2DeviceWorkspace {
   float* mlp_in = nullptr;      // [R, D]
   int* top_k_idx = nullptr;     // [R, top_k]
   float* top_k_w = nullptr;     // [R, top_k]
+  ExpertGroup* groups = nullptr;
+  int* sorted_slots = nullptr;
+  int* packed_rows = nullptr;
   float* expert_gu = nullptr;   // [R, top_k, 2 * moe_inter]
   float* expert_act = nullptr;  // [R, top_k, moe_inter]
   float* expert_out = nullptr;  // [R, top_k, D]
@@ -280,6 +283,10 @@ struct Inkling2DeviceWorkspace {
     mlp_in = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     top_k_idx = reinterpret_cast<int*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(int))));
     top_k_w = reinterpret_cast<float*>(alloc(CheckedMul3(r, size_t(g.top_k), sizeof(float))));
+    const size_t capacity = std::min(CheckedMulBytes(r, g.top_k), size_t(kMaxGroupedSlots));
+    groups = reinterpret_cast<ExpertGroup*>(alloc(ExpertPlanBytes(r, g.top_k)));
+    sorted_slots = reinterpret_cast<int*>(groups + capacity);
+    packed_rows = sorted_slots + capacity;
     expert_gu = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float))));
     expert_act = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float))));
     expert_out = reinterpret_cast<float*>(alloc(CheckedMul4(r, size_t(g.top_k), d, sizeof(float))));

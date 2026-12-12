@@ -353,6 +353,37 @@ inline void CommitVerifyChannel(float* live, const float* staged, size_t first_c
   }
 }
 
+struct ExpertGroup {
+  int expert, first, rows;
+};
+
+inline constexpr int kMaxGroupedSlots = 4096;
+
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline int ExpertGroupRows(int remaining, bool wide = false) {
+  if (wide && remaining >= 8) return 8;
+  return remaining >= 4 ? 4 : remaining >= 2 ? 2 : 1;
+}
+
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline int ExpertGroupCount(int n, bool wide = false) {
+  return (wide ? n / 8 + ((n >> 2) & 1) : n / 4) + ((n >> 1) & 1) + (n & 1);
+}
+
+// The most expensive remainder is 3 (two groups) or 7 (three groups).
+inline int ExpertGroupBound(int slots, int experts, bool wide = false) {
+  return std::min(slots, wide ? (slots + 17 * experts) / 8 : (slots + 5 * experts) / 4);
+}
+
+inline size_t ExpertPlanBytes(size_t tokens, size_t top_k) {
+  const size_t slots = std::min(CheckedMulBytes(tokens, top_k), size_t(kMaxGroupedSlots));
+  return CheckedMulBytes(slots, sizeof(ExpertGroup) + 2 * sizeof(int));
+}
+
 struct Inkling2WorkspacePlan {
   size_t max_vocab_pad = 0;
   size_t max_io = 0;
@@ -417,6 +448,7 @@ inline Inkling2WorkspacePlan PlanInkling2WorkspaceBytes(
   add(CheckedMul3(r, d, sizeof(float)));                                // mlp_in
   add(CheckedMul3(r, size_t(g.top_k), sizeof(int)));                    // top_k_idx
   add(CheckedMul3(r, size_t(g.top_k), sizeof(float)));                  // top_k_w
+  add(ExpertPlanBytes(r, g.top_k));
   add(CheckedMul4(r, size_t(g.top_k), two_inter, sizeof(float)));       // expert_gu
   add(CheckedMul4(r, size_t(g.top_k), size_t(g.moe_inter), sizeof(float)));  // expert_act
   add(CheckedMul4(r, size_t(g.top_k), d, sizeof(float)));               // expert_out

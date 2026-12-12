@@ -690,9 +690,66 @@ static void TestBlockFp(int in) {
       LaunchBlockFp(packed, input, ids, slots, top_k, in, out, down, y, nullptr);
       HIP_OK(hipMemcpy(got.data(), y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
       assert(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+      if (in % 128) continue;
+
+      // Force an eight-row task followed by a different expert and a padded task.
+      // With top_k=1 the dense reference reads the same gathered rows in both directions.
+      const auto* ordered = mem.UploadVector(std::vector<int>{1, 1, 1, 1, 1, 1, 1, 1, 2, 2});
+      const auto* tasks = mem.UploadVector(std::vector<ExpertGroup>{{1, 0, 8}, {2, 8, 2}, {}});
+      InklingDenseMoeLinearKernel<<<dim3(out / 8, slots), 256>>>(input, weights, ordered, slots, 1, in, out, down, y);
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipMemcpy(ref.data(), y, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemset(y, 0xff, got.size() * sizeof(float)));
+      LaunchGroupedBlockFp(packed, input, tasks, 3, in, out, down, y, nullptr);
+      HIP_OK(hipMemcpy(got.data(), y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+      assert(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
     }
   }
   std::puts("PASS: packed NVFP4 and MXFP8 match dense FP32 for both projections");
+}
+
+static void TestExpertGroups() {
+  const auto g = kInkling2Mini;
+  constexpr int experts = 128, k = 8;
+  std::mt19937 rng(384);
+  DeviceArena arena(1 << 20);
+  std::vector<int> ids(kMaxGroupedSlots), perm(ids.size()), inverse(ids.size());
+  std::vector<ExpertGroup> tasks(ids.size());
+  auto* dev_ids = arena.UploadVector(ids);
+  auto* dev_perm = arena.UploadVector(perm);
+  auto* dev_inverse = arena.UploadVector(inverse);
+  auto* dev_tasks = arena.UploadVector(tasks);
+  for (int tokens : {2, 4, 7, 8, 11, 16, 128, 255, 512}) {
+    const int slots = tokens * k;
+    for (int mode : {0, 1, 2}) {
+      for (int i = 0; i < slots; ++i) {
+        ids[i] = mode == 0 ? i % k : mode == 1 ? i % experts : int(rng() % experts);
+      }
+      HIP_OK(hipMemcpy(dev_ids, ids.data(), slots * sizeof(int), hipMemcpyHostToDevice));
+      for (bool wide : {true, false}) {
+        const int bound = ExpertGroupBound(slots, g.n_experts, wide);
+        InklingMoeGroupKernel<<<1, 128, slots * sizeof(int)>>>(
+            dev_ids, slots, wide, bound, dev_tasks, dev_perm, dev_inverse);
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipMemcpy(tasks.data(), dev_tasks, bound * sizeof(ExpertGroup), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(perm.data(), dev_perm, slots * sizeof(int), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(inverse.data(), dev_inverse, slots * sizeof(int), hipMemcpyDeviceToHost));
+        std::vector<int> seen(slots);
+        for (int j = 0; j < bound; ++j) {
+          const auto& t = tasks[j];
+          if (!t.rows) continue;
+          assert(t.rows == 1 || t.rows == 2 || t.rows == 4 || (wide && t.rows == 8));
+          assert(t.first >= 0 && t.first <= slots - t.rows);
+          for (int r = t.first; r < t.first + t.rows; ++r) {
+            const int s = perm[r];
+            assert(s >= 0 && s < slots && inverse[s] == r && t.expert == ids[s]);
+            ++seen[s];
+          }
+        }
+        assert(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+      }
+    }
+  }
 }
 
 static void TestVerifyPrefix() {
@@ -773,6 +830,7 @@ static void TestRouterOrdering() {
 
 int main() {
   TestRouterOrdering();
+  TestExpertGroups();
   TestVerifyPrefix();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);

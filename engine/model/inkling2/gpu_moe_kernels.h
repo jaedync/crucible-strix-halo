@@ -152,15 +152,15 @@ inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLaye
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) InklingMoeSoftcapActKernel(
     const float* __restrict__ expert_gu, int n_tokens, int top_k, int moe_inter,
-    float gate_softcap, float up_softcap, bool bf16_act, float* __restrict__ expert_act) {
+    float gate_softcap, float up_softcap, bool bf16_act, float* __restrict__ expert_act, bool planar) {
   const size_t total = size_t(n_tokens) * size_t(top_k) * size_t(moe_inter);
   const size_t idx = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
   if (idx >= total) return;
   const size_t slot = idx / size_t(moe_inter);
   const size_t i = idx - slot * size_t(moe_inter);
-  const float* gu = expert_gu + slot * size_t(2 * moe_inter);
-  const float gv = gu[i];
-  const float uv = gu[size_t(moe_inter) + i];
+  const size_t gate = planar ? idx : slot * size_t(2 * moe_inter) + i;
+  const float gv = expert_gu[gate];
+  const float uv = expert_gu[gate + (planar ? total : size_t(moe_inter))];
   const float act = DevSoftcap(gv, gate_softcap) * DevSigmoid(gv) * DevSoftcap(uv, up_softcap);
   expert_act[idx] = DevMaybeBf16(act, bf16_act);
 }
@@ -170,14 +170,17 @@ __global__ void __launch_bounds__(256) InklingMoeSoftcapActKernel(
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) InklingMoeWeightedSumKernel(
     const float* __restrict__ expert_out, const float* __restrict__ top_k_w,
-    int n_tokens, int top_k, int hidden, bool bf16_act, float* __restrict__ mlp_accum) {
+    int n_tokens, int top_k, int hidden, bool bf16_act, float* __restrict__ mlp_accum,
+    const int* __restrict__ packed_rows) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
   float acc = 0.0f;
   for (int k = 0; k < top_k; ++k) {
-    const float w = top_k_w[size_t(t) * size_t(top_k) + size_t(k)];
-    const float v = expert_out[(size_t(t) * size_t(top_k) + size_t(k)) * size_t(hidden) + size_t(c)];
+    const size_t slot = size_t(t) * top_k + k;
+    const float w = top_k_w[slot];
+    const size_t row = packed_rows ? size_t(packed_rows[slot]) : slot;
+    const float v = expert_out[row * hidden + c];
     acc += w * v;
   }
   mlp_accum[size_t(t) * size_t(hidden) + size_t(c)] = DevMaybeBf16(acc, bf16_act);

@@ -330,15 +330,21 @@ inline std::vector<float> ForwardTokensGpu(
     const size_t total_act = CheckedMul3(size_t(n_tokens), size_t(g.top_k), size_t(g.moe_inter));
     const unsigned act_blocks = static_cast<unsigned>((total_act + 255u) / 256u);
     const int slots = n_tokens * g.top_k;
+    const bool packed_tiles = lw.block_gu.values && lw.block_down.values && d % 128 == 0 && g.moe_inter % 128 == 0;
+    const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= 6144;  // 4 rows in 48 KiB LDS.
+    const bool grouped = n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles);
+    const int bound = grouped ? GroupExpertInputs(ws, slots, !lw.exl3_experts, stream) : 0;
     auto project = [&](bool down) {
-      const float* x = down ? ws.expert_act : ws.mlp_in;
+      const float* x = down ? ws.expert_act : grouped ? ws.expert_out : ws.mlp_in;
       float* y = down ? ws.expert_out : ws.expert_gu;
       const int in = down ? g.moe_inter : d;
       const int out = down ? d : 2 * g.moe_inter;
       const auto packed = down ? lw.block_down : lw.block_gu;
       if (lw.exl3_experts) {
         LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, slots, g.top_k, in,
-                          down ? d : g.moe_inter, down, stream);
+                          down ? d : g.moe_inter, down, stream, grouped ? ws.groups : nullptr, bound);
+      } else if (grouped) {
+        LaunchGroupedBlockFp(packed, x, ws.groups, bound, in, out, down, y, stream);
       } else if (packed.values) {
         LaunchBlockFp(packed, x, ws.top_k_idx, slots, g.top_k, in, out, down, y, stream);
       } else {
@@ -350,12 +356,13 @@ inline std::vector<float> ForwardTokensGpu(
     project(false);
     InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
         ws.expert_gu, n_tokens, g.top_k, g.moe_inter,
-        g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act);
+        g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act, grouped && lw.exl3_experts);
     HIP_OK(hipGetLastError());
     project(true);
 
     InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-        ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin);
+        ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
+        grouped ? ws.packed_rows : nullptr);
     // A tap refers to a logical visit, not a physical layer. Write it as
     // [token, tap, hidden] while the final residual is still in registers.
     float* tap = nullptr;
