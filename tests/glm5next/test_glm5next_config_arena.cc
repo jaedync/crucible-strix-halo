@@ -164,7 +164,39 @@ static bool ExpectParseFails(const std::string& json) {
   }
 }
 
+// The device assigns one trailing short task at most to an expert. A full task can precede it.
+static void TestGroupedMoeBounds() {
+  constexpr int span = kGlm5NextMoeTaskRowSpan;
+  auto check = [&](const std::vector<int>& counts) {
+    int total = 0, low = 0, high = 0;
+    for (int n : counts) {
+      total += n;
+      for (; n > 0; n -= span) {
+        if (n <= 64) ++low;
+        else ++high;
+      }
+    }
+    const auto grid = Glm5NextMoeTileBounds(static_cast<int>(counts.size()), total);
+    CHECK(low <= grid.low && high <= grid.high && low + high <= grid.all);
+    CHECK(grid.high <= grid.all && grid.low <= grid.all);
+  };
+  for (int a = 0; a <= 2 * span + 1; ++a) {
+    for (int b : {0, 1, 64, 65, 128, 129, 255, 256, 257, 320, 321}) check({a, b, 0});
+  }
+  const auto& g = kGlm5NextFlash;
+  for (int size : {17, 31, 511, 2047, 2048, 4095, 4096}) {
+    for (int experts : {g.num_experts_per_tok, g.n_routed_experts}) {
+      std::vector<int> counts(g.n_routed_experts);
+      for (int route = 0; route < size * g.num_experts_per_tok; ++route) ++counts[route % experts];
+      check(counts);
+    }
+  }
+  CHECK(Glm5NextMoeTileBounds(2, 2 * span).all == 3);
+  CHECK(Glm5NextMoeTileBounds(2, 2 * 65 + span - 1).high == 2);
+}
+
 int main() {
+  TestGroupedMoeBounds();
   // 1. Static preset validity.
   CHECK(kGlm5NextFlash.IsValid());
   CHECK(kGlm5NextVision.IsValid());

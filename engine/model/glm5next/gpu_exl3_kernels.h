@@ -2036,14 +2036,14 @@ __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     const bool u_half = (ex.up.k == 25 || ex.up.k == 35);
     const bool d_half = (ex.down.k == 25 || ex.down.k == 35);
     const int n_m = (cnt + kGlm5NextMoeTaskRowSpan - 1) / kGlm5NextMoeTaskRowSpan;
-    const int n_lo = (((cnt - 1) & (kGlm5NextMoeTaskRowSpan - 1)) < 64) ? 1 : 0;
+    const int n_lo = (((cnt - 1) & (kGlm5NextMoeTaskRowSpan - 1)) < kGlm5NextMoeShortRows) ? 1 : 0;
     const int n_hi = n_m - n_lo;
 
     int pos_dnh_lo = (d_half && n_lo > 0) ? atomicAdd(&out_counts[3], n_lo * dn_cols) : 0;
     int pos_dnh_hi = (d_half && n_hi > 0) ? atomicAdd(&out_counts[4], n_hi * dn_cols) : 0;
     int pos_dni = !d_half ? atomicAdd(&out_counts[5], n_m * dn_cols) : 0;
     for (int m0 = 0; m0 < cnt; m0 += kGlm5NextMoeTaskRowSpan) {
-      const bool is_lo = (cnt - m0 <= 64);
+      const bool is_lo = (cnt - m0 <= kGlm5NextMoeShortRows);
       for (int b0 = 0; b0 < n_b_dn; b0 += 8) {
         const Glm5NextMoeWmmaTask task{e, row0, cnt, m0, b0};
         if (d_half) {
@@ -2061,7 +2061,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     int pos_guh_hi = (any_gu_half && n_hi > 0) ? atomicAdd(&out_counts[1], n_hi * gu_cols) : 0;
     int pos_gui = any_gu_int ? atomicAdd(&out_counts[2], n_m * gu_cols) : 0;
     for (int m0 = 0; m0 < cnt; m0 += kGlm5NextMoeTaskRowSpan) {
-      const bool is_lo = (cnt - m0 <= 64);
+      const bool is_lo = (cnt - m0 <= kGlm5NextMoeShortRows);
       for (int b0 = 0; b0 < n_b_gu; b0 += 8) {
         const Glm5NextMoeWmmaTask task{e, row0, cnt, m0, b0};
         if (any_gu_half) {

@@ -35,6 +35,25 @@ inline constexpr size_t kGlm5NextHalfCopyMaxElems = kGlm5NextHalfCopyMaxBytes / 
 inline constexpr int kGlm5NextDefaultMlaPrefillChunk = 1024;
 inline constexpr int kGlm5NextMoeTaskRowSpan = 256;  // 1x RM<=8 or 2-pass L2-cached (WT_CACHE=0) m0 per block
 
+inline constexpr int kGlm5NextMoeShortRows = 64;
+
+struct Glm5NextMoeGrid {
+  int low;
+  int high;
+  int all;
+};
+
+// One route starts an expert's first tile. A long tile needs at least 65 routes.
+// Each additional tile of the same type costs a full span, regardless of skew.
+inline constexpr Glm5NextMoeGrid Glm5NextMoeTileBounds(int experts, int routes) noexcept {
+  if (experts <= 0 || routes <= 0) return {};
+  const int first = std::min(experts, routes);
+  constexpr int min_high = kGlm5NextMoeShortRows + 1;
+  const int first_high = std::min(experts, routes / min_high);
+  return {first, first_high + (routes - first_high * min_high) / kGlm5NextMoeTaskRowSpan,
+          first + (routes - first) / kGlm5NextMoeTaskRowSpan};
+}
+
 // Computes a balanced 128-aligned output-column strip width O_strip so (in_dim * O_strip * 2) <= cap_elems * 2 B.
 // Returns 0 if even a single 128-column strip exceeds cap_elems or inputs are invalid.
 inline int ComputeGlm5NextHalfCopyStripCols(int in_dim, int out_dim,

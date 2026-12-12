@@ -586,15 +586,13 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       for (int t0 = 0; t0 < T; t0 += chunk_cap) {
         const int tc = std::min(chunk_cap, T - t0);
         const int tk = tc * K;
-        const int max_m_tiles_int = std::min(E, tk) + tk / kGlm5NextMoeTaskRowSpan;
-        const int max_m_tiles_lo = std::min(E, tk);
-        const int max_m_tiles_hi = std::min(tk / 65, max_m_tiles_int);
-        const int max_gu_lo = max_m_tiles_lo * (I / 128);
-        const int max_gu_hi = max_m_tiles_hi * (I / 128);
-        const int max_gu_int = max_m_tiles_int * (I / 128);
-        const int max_dn_lo = max_m_tiles_lo * (H / 128);
-        const int max_dn_hi = max_m_tiles_hi * (H / 128);
-        const int max_dn_int = max_m_tiles_int * (H / 128);
+        const auto bounds = Glm5NextMoeTileBounds(E, tk);
+        const int max_gu_lo = bounds.low * (I / 128);
+        const int max_gu_hi = bounds.high * (I / 128);
+        const int max_gu_int = bounds.all * (I / 128);
+        const int max_dn_lo = bounds.low * (H / 128);
+        const int max_dn_hi = bounds.high * (H / 128);
+        const int max_dn_int = bounds.all * (H / 128);
         if (max_gu_int > cap || max_dn_int > cap) {
           throw std::runtime_error("glm5_next moe: grouped WMMA task bound exceeds workspace capacity");
         }
