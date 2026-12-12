@@ -118,6 +118,11 @@ void RunGlm5NextWarmAcceptedMtpMultiSlotTu(const Glm5NextDeviceWeights& dw,
 void RunGlm5NextWarmMtpFromLastHiddenTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int next_tok,
                                        int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream);
 
+void RunGlm5NextRestoreVerifyStepTu(const Glm5NextKdaRollbackBuffer& rb, int step_idx, Glm5NextDeviceState& st,
+                                   const float* trunk_h_at_step, hipStream_t stream);
+
+void RunGlm5NextInitDraftHeadQ2Tu(Glm5NextDeviceWeights& dw, hipStream_t stream);
+
 const void* Glm5NextKernelTableAnchor() noexcept;
 
 }  // namespace crucible::glm5next
@@ -812,9 +817,9 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           auto* rb = get_rb(b);
           float* prev_h_b = ws_.prev_last_hidden + static_cast<size_t>(b) * static_cast<size_t>(H);
           if (n_accepted < k) {
-            rb->RestoreVerifyStep(n_accepted, r.state,
-                                  ws_.mtp_trunk_h + static_cast<size_t>(r_off + n_accepted) * static_cast<size_t>(H),
-                                  nullptr);
+            crucible::glm5next::RunGlm5NextRestoreVerifyStepTu(
+                *rb, n_accepted, r.state,
+                ws_.mtp_trunk_h + static_cast<size_t>(r_off + n_accepted) * static_cast<size_t>(H), nullptr);
           }
           int anchor_rebuild = -1;
           if (rb->save_mtp_idx || copied[b]) {
@@ -994,9 +999,9 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       if (!done) {
         const int H = dw_.cfg.geom.hidden_size;
         if (n_accepted < k) {
-          rollback_->RestoreVerifyStep(n_accepted, r.state,
-                                       ws_.mtp_trunk_h + static_cast<size_t>(n_accepted) * static_cast<size_t>(H),
-                                       nullptr);
+          crucible::glm5next::RunGlm5NextRestoreVerifyStepTu(
+              *rollback_, n_accepted, r.state,
+              ws_.mtp_trunk_h + static_cast<size_t>(n_accepted) * static_cast<size_t>(H), nullptr);
         }
         int anchor_rebuild = -1;
         // A copy skips the neural pass that normally writes the anchor. Warm it
@@ -1237,6 +1242,9 @@ class Glm5NextGpuEngine final : public EngineBackend {
       try {
         device_weights_ = std::make_unique<crucible::glm5next::Glm5NextDeviceWeights>(
             crucible::glm5next::LoadGlm5NextGpuWeightsFromCheckpoint(config.checkpoint, cfg_));
+        if (mtp_enabled_ && !crucible::NumericsExact()) {
+          crucible::glm5next::RunGlm5NextInitDraftHeadQ2Tu(*device_weights_, nullptr);
+        }
       } catch (const Failure&) {
         throw;
       } catch (const crucible::FatalError&) {

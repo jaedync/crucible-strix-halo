@@ -1179,6 +1179,160 @@ __global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapAtPosBf16Kernel
   }
 }
 
+// Batched per-slot DSA kpool tail update + BF16 compression + verify snapshot in ONE kernel launch per MLA layer!
+// Replaces up to 80 D2D hipMemcpyAsync + 16 single-block CompressOneBlock launches per MLA layer in C=4 verify.
+// Grid: B blocks (<= kGlm5NextDsaScoreBatch), Block: 128 threads. SCRATCH=0.
+struct Glm5NextDsaSnapBatchArgs {
+  static constexpr int kMaxSlots = 16;
+  float* tail_k[kMaxSlots];
+  float* tail_gate[kMaxSlots];
+  uint16_t* kpool_bf16[kMaxSlots];
+  uint8_t* snap_mla_base[kMaxSlots];
+  int off[kMaxSlots];
+  int tc[kMaxSlots];
+  int pos0[kMaxSlots];
+  int max_blocks[kMaxSlots];
+  int saved_tail_block[kMaxSlots];
+  int max_drafts_cap[kMaxSlots];
+};
+
+__global__ void __launch_bounds__(128) Glm5NextDsaCompressAndSnapBatchBf16Kernel(
+    Glm5NextDsaSnapBatchArgs args, int B, int kpool, int dim,
+    const float* __restrict__ dsa_k_txd, const float* __restrict__ dsa_gate_txd,
+    const float* __restrict__ ape_pxd, size_t snap_step_stride,
+    size_t aligned_tail_bytes, size_t aligned_pool_row_bytes, int n_saved_blocks) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= B || dim <= 0 || kpool <= 0 || kpool > kDsaMaxKpool) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tc = args.tc[b];
+  const int off_b = args.off[b];
+  const int pos0 = args.pos0[b];
+  const int max_blocks = args.max_blocks[b];
+  const int saved_tail_block = args.saved_tail_block[b];
+  const int max_drafts_cap = args.max_drafts_cap[b];
+  float* tail_k_pxd = args.tail_k[b];
+  float* tail_gate_pxd = args.tail_gate[b];
+  uint16_t* kpool_bf16_bxd = args.kpool_bf16[b];
+  uint8_t* snap_mla_base = args.snap_mla_base[b];
+
+  for (int t = 0; t < tc; ++t) {
+    const int qpos = pos0 + t;
+    const int lane_in_blk = qpos % kpool;
+    const int blk_idx = qpos / kpool;
+    const int count = lane_in_blk + 1;
+    for (int d = tid; d < dim; d += 128) {
+      const size_t src_off = static_cast<size_t>(off_b + t) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+      const size_t tail_off = static_cast<size_t>(lane_in_blk) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+      tail_k_pxd[tail_off] = dsa_k_txd[src_off];
+      tail_gate_pxd[tail_off] = dsa_gate_txd[src_off];
+
+      float max_l = -1e30f;
+      for (int p = 0; p < count; ++p) {
+        const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+        const float gv = tail_gate_pxd[idx];
+        const float av = ape_pxd ? ape_pxd[idx] : 0.0f;
+        const float lg = gv + av;
+        if (lg > max_l) max_l = lg;
+      }
+      float sum_e = 0.0f;
+      for (int p = 0; p < count; ++p) {
+        const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+        const float gv = tail_gate_pxd[idx];
+        const float av = ape_pxd ? ape_pxd[idx] : 0.0f;
+        const float e = expf((gv + av) - max_l);
+        if (isfinite(e)) sum_e += e;
+      }
+      float acc = 0.0f;
+      if (sum_e > 0.0f && isfinite(sum_e)) {
+        const float inv_sum = 1.0f / sum_e;
+        for (int p = 0; p < count; ++p) {
+          const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+          const float kv = tail_k_pxd[idx];
+          const float gv = tail_gate_pxd[idx];
+          const float av = ape_pxd ? ape_pxd[idx] : 0.0f;
+          const float prob = expf((gv + av) - max_l) * inv_sum;
+          if (isfinite(prob)) acc = fmaf(prob, kv, acc);
+        }
+      }
+      kpool_bf16_bxd[static_cast<size_t>(blk_idx) * static_cast<size_t>(dim) + static_cast<size_t>(d)] =
+          DsaF32ToBf16(acc);
+
+      if (snap_mla_base && t < max_drafts_cap && t + 1 < tc) {
+        uint8_t* dst = snap_mla_base + static_cast<size_t>(t) * snap_step_stride;
+        float* dst_tk = reinterpret_cast<float*>(dst);
+        float* dst_tg = reinterpret_cast<float*>(dst + aligned_tail_bytes);
+        for (int p = 0; p < kpool; ++p) {
+          const size_t idx = static_cast<size_t>(p) * static_cast<size_t>(dim) + static_cast<size_t>(d);
+          dst_tk[idx] = tail_k_pxd[idx];
+          dst_tg[idx] = tail_gate_pxd[idx];
+        }
+        uint8_t* dst_p = dst + 2u * aligned_tail_bytes;
+        for (int bi = 0; bi < n_saved_blocks; ++bi) {
+          const int sb = (saved_tail_block + bi < max_blocks) ? (saved_tail_block + bi) : (max_blocks - 1);
+          uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst_p + static_cast<size_t>(bi) * aligned_pool_row_bytes);
+          row_dst[d] = kpool_bf16_bxd[static_cast<size_t>(sb) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Single-launch vectorized D2D copy batch for Glm5NextKdaRollbackBuffer::RestoreVerifyStep!
+// Replaces ~113 separate hipMemcpyAsync calls per rejecting slot (~450/step at C=4) with 1 launch.
+// Grid: 160 blocks, Block: 256 threads. SCRATCH=0.
+struct Glm5NextRestoreCopyOp {
+  uint8_t* dst;
+  uint32_t src_off;
+  uint32_t bytes;
+};
+
+struct Glm5NextRestoreVerifyArgs {
+  static constexpr int kMaxOps = 128;
+  Glm5NextRestoreCopyOp ops[kMaxOps];
+  int n_ops;
+};
+
+__global__ void __launch_bounds__(256) Glm5NextRestoreVerifyKernel(
+    const uint8_t* __restrict__ rb_base, Glm5NextRestoreVerifyArgs args,
+    const float* __restrict__ trunk_h_src, float* __restrict__ last_hidden_dst, uint32_t hidden_bytes) {
+  const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+  const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+  const uint32_t gdim = static_cast<uint32_t>(gridDim.x);
+  constexpr uint32_t kChunkBytes = 65536u;
+
+  uint32_t chunk_cursor = 0u;
+  for (int i = 0; i < args.n_ops; ++i) {
+    const uint32_t nbytes = args.ops[i].bytes;
+    if (nbytes == 0u) continue;
+    const uint32_t nchunks = (nbytes + kChunkBytes - 1u) / kChunkBytes;
+    const uint32_t c_end = chunk_cursor + nchunks;
+    // Stride across chunks belonging to this workgroup
+    if (bid < c_end) {
+      const uint32_t first = (bid >= chunk_cursor) ? bid : (chunk_cursor + ((bid + gdim - (chunk_cursor % gdim)) % gdim));
+      for (uint32_t c = first; c < c_end; c += gdim) {
+        const uint32_t off = (c - chunk_cursor) * kChunkBytes;
+        const uint32_t len = (off + kChunkBytes <= nbytes) ? kChunkBytes : (nbytes - off);
+        uint8_t* d = args.ops[i].dst + off;
+        const uint8_t* s = rb_base + static_cast<size_t>(args.ops[i].src_off) + off;
+        const uint32_t vecs = len >> 4;
+        uint4* d4 = reinterpret_cast<uint4*>(d);
+        const uint4* s4 = reinterpret_cast<const uint4*>(s);
+        for (uint32_t v = tid; v < vecs; v += 256u) d4[v] = s4[v];
+        const uint32_t tail_off = vecs << 4;
+        for (uint32_t j = tail_off + tid; j < len; j += 256u) d[j] = s[j];
+      }
+    }
+    chunk_cursor = c_end;
+  }
+  if (bid == 0u && trunk_h_src && last_hidden_dst && hidden_bytes > 0u) {
+    const uint32_t vecs = hidden_bytes >> 4;
+    uint4* d4 = reinterpret_cast<uint4*>(last_hidden_dst);
+    const uint4* s4 = reinterpret_cast<const uint4*>(trunk_h_src);
+    for (uint32_t v = tid; v < vecs; v += 256u) d4[v] = s4[v];
+  }
+}
+
 // BF16 DSA Lightning Indexer block scoring with optional causal partial-tail override row (SCRATCH=0).
 // All 8 warps compute heads in parallel with zero inner barriers.
 // Grid: n_blocks blocks, Block: 256 threads.

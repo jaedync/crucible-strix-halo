@@ -220,6 +220,14 @@ struct Glm5NextDeviceWeights {
   const float* final_norm = nullptr;            // [hidden_size]
   Glm5NextLinearRef lm_head;                    // hidden_size -> vocab_size
 
+  // Optional GPU-quantized 2-bit coarse MTP draft head (170 MiB, fail-soft, off under CRUCIBLE_EXACT=1).
+  Glm5NextDeviceArena arena_draft_q2;
+  uint4* draft_head_q2_words = nullptr;    // [vocab_size * 64] uint4
+  __half* draft_head_q2_scales = nullptr;  // [vocab_size * 64] half
+  float* draft_head_q2_maxima = nullptr;   // [16 * (vocab_size / 128)] float
+  int* draft_head_q2_chosen = nullptr;     // [16 * 8] int
+  int draft_head_q2_vocab = 0;
+
   std::vector<Glm5NextDeviceLayerWeights> layers;
   std::vector<Glm5NextDeviceMtpWeights> mtp_layers;
   Glm5NextDeviceVisionWeights vision;
