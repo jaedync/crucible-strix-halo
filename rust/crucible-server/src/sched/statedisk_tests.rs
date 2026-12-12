@@ -776,7 +776,7 @@ fn test_a_cancel_during_the_head_read_frees_admission_at_once() {
     };
     let gate = disk.scratch.file("read-done");
     let busy = disk.start("1", "0", "0", &[("FAKE_READ_UNTIL_FILE", gate.as_str())]);
-    lock(&busy.shared.admission).1 = head_ids.len() as i64 + 4 * new_ids.len() as i64;
+    lock(&busy.shared.admission).limit = head_ids.len() as i64 + 4 * new_ids.len() as i64;
     let head = busy.submit_job(&head_ids, &request4(), &SubmitOptions::new()).expect("submit");
     wait_for("the head waits for its read on a free slot", || {
         busy.with_state(|s| s.staging.get(&head.key()).and_then(|r| r.slot_from).is_some())

@@ -15,7 +15,7 @@ Rank 4 (runtime).
 - Small helpers: `dump_io.h` (checked residual dump output), `device_zero.h`
   (zero-span check for `gen --jobs` state).
 - Decode, verification and sampling: `generation.h`, `spec_steps.h`,
-  `sampling.h`, `sampling_penalty.h`, `sampling_generation.h`.
+  `sampling.h`, `sampling_penalty.h`, `sampling_generation.h`, `sampling_topk_gpu.h`.
 - Drafts: `draft_*.h` (`draft_accept.h`: the acceptance prior), `mtp_bulk.h`.
 - Generation options: `gen_options.h` (`GenOptions`, `CliGenOptions`
   and the draft selection rules). The CLI parses them. Serve reads them.
@@ -36,7 +36,17 @@ Rank 4 (runtime).
 - A request's output depends only on the request: batching, load and
   speculation do not change it.
   Session replay is the exception (docs/SESSION_REPLAY.md).
-- Verification, never a proposal, commits tokens.
+- Verification, never a proposal, commits tokens. Only verified tokens enter
+  the suffix index. A copy can repeat a short period within one proposal.
+- A sampled proposal must match the target draw at its absolute position.
+  For top-k from 1 to 64 without penalties, the GPU can discard logits below
+  the k-th largest shard maximum. It retains every tie at that threshold.
+  The CPU applies the original token order, filters and keyed draw. Overflow
+  or an invalid row selects the full logits path.
+- With `SPEC_SPAN=13` and `--lookup 7`, a long match can supply 12
+  proposals in a single CLI request. The engine saves up to eight pending
+  pairs before it warms the MTP cache with the older pairs. Conversation
+  snapshots retain their original layout.
 
 ## Allowed includes
 

@@ -148,13 +148,81 @@ fn final_arguments(message: &str) -> Vec<String> {
     }
 }
 
+fn two_calls(flavor: Flavor, value: &str) -> String {
+    if flavor == Flavor::Glm5Next {
+        format!("<tool_call>read<arg_key>path</arg_key><arg_value>{value}</arg_value></tool_call><tool_call>ping</tool_call>")
+    } else {
+        format!("<tool_call>\n<function=read>\n<parameter=path>\n{value}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>")
+    }
+}
+
+fn check_call_boundaries(flavor: Flavor) {
+    // A code edit can contain the literal delimiter. It still has a parameter terminator of its own.
+    let value = "match \"</tool_call>\" in é.rs";
+    let text = two_calls(flavor, value);
+    let complete = run_output(flavor, false, std::slice::from_ref(&text));
+    assert_eq!(complete.reason, "tool_calls", "{flavor:?}: {:?}", complete.invalid);
+    let expected = final_arguments(&complete.message);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(pyjson::loads(&expected[0]).unwrap().get("path").and_then(Value::as_str), Some(value));
+    assert_eq!(expected[1], "{}");
+    for (split, _) in text.char_indices() {
+        let pieces = [text[..split].to_string(), text[split..].to_string()];
+        let run = run_output(flavor, true, &pieces);
+        assert_eq!(run.message, complete.message, "{flavor:?} at {split}");
+        assert_eq!(run.arguments, expected, "{flavor:?} at {split}");
+    }
+}
+
+#[test]
+fn qwen_calls_allow_a_literal_end_tag_in_a_string() {
+    check_call_boundaries(Flavor::Checkpoint);
+    check_call_boundaries(Flavor::Qwen4);
+}
+
+#[test]
+fn glm_calls_allow_a_literal_end_tag_in_a_string() {
+    check_call_boundaries(Flavor::Glm5Next);
+}
+
+#[test]
+fn standalone_glm_stream_keeps_a_literal_end_tag() {
+    let text = two_calls(Flavor::Glm5Next, "literal </tool_call> here");
+    let mut parser = crucible_chat::glm5next::Glm5NextStreamParser::new(false);
+    for ch in text.chars() {
+        parser.feed(&ch.to_string());
+    }
+    let done = parser.finish("stop");
+    assert!(done.malformed.is_empty(), "{:?}", done.malformed);
+    assert_eq!(done.tool_calls.len(), 2);
+    let args = done.tool_calls[0].get("function").unwrap().get("arguments").unwrap().as_str().unwrap();
+    assert_eq!(pyjson::loads(args).unwrap().get("path").and_then(Value::as_str), Some("literal </tool_call> here"));
+}
+
+#[test]
+fn a_cut_parameter_cannot_consume_the_next_call() {
+    for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next] {
+        let truncated = match flavor {
+            Flavor::Glm5Next => "<tool_call>read<arg_key>path</arg_key><arg_value>cut</tool_call>",
+            _ => "<tool_call><function=read><parameter=path>cut</tool_call>",
+        };
+        let pieces = [truncated.to_string(), two_calls(flavor, "later")];
+        for stream in [false, true] {
+            let run = run_output(flavor, stream, &pieces);
+            assert!(run.invalid.is_some());
+            assert!(final_arguments(&run.message).is_empty());
+            assert_ne!(run.reason, "tool_calls");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 768, ..ProptestConfig::default() })]
 
     #[test]
     fn tool_output_ignores_the_split(text in model_text(), cuts in prop::collection::vec(0.0f64..1.0, 0..12)) {
         let pieces = split(&text, &cuts);
-        for flavor in [Flavor::Checkpoint, Flavor::Qwen4] {
+        for flavor in [Flavor::Checkpoint, Flavor::Qwen4, Flavor::Glm5Next] {
             for stream in [false, true] {
                 let one = run_output(flavor, stream, std::slice::from_ref(&text));
                 let many = run_output(flavor, stream, &pieces);

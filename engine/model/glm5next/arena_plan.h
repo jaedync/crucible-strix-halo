@@ -9,6 +9,7 @@
 #include "../../exl3/decode_support.h"
 #include "config.h"
 #include "geometry.h"
+#include "scratch_plan.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -19,7 +20,6 @@
 
 namespace crucible::glm5next {
 
-inline constexpr size_t kGpuWeightAlign = 256;
 // Default tight-headroom element widths for 128 GB UMA serving of GLM-5.3-Flash (~101.3 GiB EXL3 sc_2.60bpw):
 // - KDA recurrent state S[64, 128, 128] stored as BF16 (2 B -> 71.3 MB / 68.0 MiB across 34 layers).
 // - MLA latent c_kv[512] stored as FP8 E4M3FN (1 B -> 5.5 KiB/tok across 11 layers) + 4 B per-token FP32 scale.
@@ -27,13 +27,26 @@ inline constexpr size_t kGpuWeightAlign = 256;
 inline constexpr size_t kDefaultKdaStateElemBytes = 2;
 inline constexpr size_t kDefaultMlaKvElemBytes = 1;
 inline constexpr size_t kDefaultIndexerKeyElemBytes = 2;
-// MALL-resident K=6 FP16 decode-copy strip cap: 16 MiB (< 32 MiB gfx1151 MALL) so wide K=6 linears
-// (kda.qkv_proj 4096->24576 -> O_strip=2048, mla.o_proj 16384->4096 -> O_strip=512) decode once per strip
-// into MALL and consume via HalfGemmOutKernel<1> with zero DRAM write-back spill!
-inline constexpr size_t kGlm5NextHalfCopyMaxBytes = 16u * 1024u * 1024u;
-inline constexpr size_t kGlm5NextHalfCopyMaxElems = kGlm5NextHalfCopyMaxBytes / sizeof(uint16_t);
-inline constexpr int kGlm5NextDefaultMlaPrefillChunk = 1024;
 inline constexpr int kGlm5NextMoeTaskRowSpan = 256;  // 1x RM<=8 or 2-pass L2-cached (WT_CACHE=0) m0 per block
+
+inline constexpr int kGlm5NextMoeShortRows = 64;
+
+struct Glm5NextMoeGrid {
+  int low;
+  int high;
+  int all;
+};
+
+// One route starts an expert's first tile. A long tile needs at least 65 routes.
+// Each additional tile of the same type costs a full span, regardless of skew.
+inline constexpr Glm5NextMoeGrid Glm5NextMoeTileBounds(int experts, int routes) noexcept {
+  if (experts <= 0 || routes <= 0) return {};
+  const int first = std::min(experts, routes);
+  constexpr int min_high = kGlm5NextMoeShortRows + 1;
+  const int first_high = std::min(experts, routes / min_high);
+  return {first, first_high + (routes - first_high * min_high) / kGlm5NextMoeTaskRowSpan,
+          first + (routes - first) / kGlm5NextMoeTaskRowSpan};
+}
 
 // Computes a balanced 128-aligned output-column strip width O_strip so (in_dim * O_strip * 2) <= cap_elems * 2 B.
 // Returns 0 if even a single 128-column strip exceeds cap_elems or inputs are invalid.
@@ -48,28 +61,6 @@ inline int ComputeGlm5NextHalfCopyStripCols(int in_dim, int out_dim,
   const size_t balanced = (((static_cast<size_t>(out_dim) + n_strips - 1u) / n_strips) + 127u) & ~size_t(127u);
   const size_t chosen = (balanced <= max_cols) ? balanced : max_cols;
   return static_cast<int>(chosen);
-}
-
-inline size_t CheckedAddBytes(size_t a, size_t b) {
-  if (b > std::numeric_limits<size_t>::max() - a) {
-    throw std::overflow_error("glm5next: byte size addition overflow");
-  }
-  return a + b;
-}
-
-inline size_t CheckedMulBytes(size_t a, size_t b) {
-  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
-    throw std::overflow_error("glm5next: byte size multiplication overflow");
-  }
-  return a * b;
-}
-
-inline size_t CheckedMul3(size_t a, size_t b, size_t c) {
-  return CheckedMulBytes(CheckedMulBytes(a, b), c);
-}
-
-inline size_t CheckedMul4(size_t a, size_t b, size_t c, size_t d) {
-  return CheckedMulBytes(CheckedMul3(a, b, c), d);
 }
 
 // Pure-host byte size of MLA prefill absorbed-Q + latent-O scratch for a given chunk size and geometry.
@@ -95,20 +86,6 @@ inline size_t ComputeGlm5NextMlaChunkScratchBytes(const Glm5NextGeometry& g, int
   return CheckedMulBytes(2u, CheckedMul4(chunk, nh, r, sizeof(float)));
 }
 
-inline size_t CheckedAlignUp(size_t n, size_t align) {
-  if (align == 0 || (align & (align - 1)) != 0) {
-    throw std::invalid_argument("glm5next: alignment must be a power of two");
-  }
-  return CheckedAddBytes(n, align - 1) & ~(align - 1);
-}
-
-inline size_t Align256(size_t n) { return CheckedAlignUp(n, kGpuWeightAlign); }
-
-inline size_t CeilDiv(size_t num, size_t den) {
-  if (den == 0) throw std::invalid_argument("glm5next: division by zero");
-  return num == 0 ? 0 : (1 + (num - 1) / den);
-}
-
 struct Glm5NextSlotStorageOptions {
   size_t kda_state_elem_bytes = kDefaultKdaStateElemBytes;  // 2 (BF16, ~71 MB/slot) or 4 (FP32 exact, ~143 MB/slot)
   size_t mla_kv_elem_bytes = kDefaultMlaKvElemBytes;        // 1 (FP8 E4M3FN + FP32 scale) or 2 (BF16)
@@ -117,16 +94,18 @@ struct Glm5NextSlotStorageOptions {
 };
 
 struct Glm5NextSlotMemoryBreakdown {
-  size_t kda_recurrent_bytes = 0;  // num_kda * kda_heads * d * d * kda_state_elem_bytes
-  size_t kda_conv_bytes = 0;       // num_kda * 3 * (kda_heads * d) * conv_k * sizeof(float)
-  size_t mla_latent_kv_bytes = 0;  // num_mla * ctx * (kv_lora_rank * mla_kv_elem_bytes + fp8_scale_bytes)
-  size_t dsa_indexer_bytes = 0;    // num_mla * (ceil(ctx/kpool) * idx_dim * indexer_elem + kpool * idx_dim * 4)
-  size_t mtp_state_bytes = 0;      // 1-layer NextN state (shares DSA indexer when index_share_for_mtp_iteration)
+  size_t kda_recurrent_bytes = 0;
+  size_t kda_conv_bytes = 0;
+  size_t mla_latent_kv_bytes = 0;
+  size_t dsa_indexer_bytes = 0;
+  size_t mtp_state_bytes = 0;
+  size_t last_hidden_bytes = 0;
 
   size_t TotalBytes() const {
-    return CheckedAddBytes(
-        CheckedAddBytes(kda_recurrent_bytes, kda_conv_bytes),
-        CheckedAddBytes(CheckedAddBytes(mla_latent_kv_bytes, dsa_indexer_bytes), mtp_state_bytes));
+    size_t bytes = CheckedAddBytes(kda_recurrent_bytes, kda_conv_bytes);
+    bytes = CheckedAddBytes(bytes, mla_latent_kv_bytes);
+    bytes = CheckedAddBytes(bytes, dsa_indexer_bytes);
+    return CheckedAddBytes(CheckedAddBytes(bytes, mtp_state_bytes), last_hidden_bytes);
   }
 };
 
@@ -157,40 +136,28 @@ inline Glm5NextSlotMemoryBreakdown PlanGlm5NextSlotBytes(const Glm5NextConfig& c
   const size_t ctx_u = size_t(ctx);
 
   Glm5NextSlotMemoryBreakdown out;
-  // 1. KDA recurrent state S[H, D, D] + rolling conv4 ring for Q, K, V (3 * H * D * conv_k * FP32).
-  const size_t kda_one_state = CheckedMul4(size_t(g.kda_num_heads), size_t(g.kda_head_dim),
-                                           size_t(g.kda_head_dim), opts.kda_state_elem_bytes);
-  out.kda_recurrent_bytes = CheckedMulBytes(n_kda, kda_one_state);
-
-  const size_t kda_width = CheckedMulBytes(size_t(g.kda_num_heads), size_t(g.kda_head_dim));
-  const size_t kda_one_conv = CheckedMul4(3u, kda_width, size_t(g.kda_short_conv_kernel), sizeof(float));
-  out.kda_conv_bytes = CheckedMulBytes(n_kda, kda_one_conv);
-
-  // 2. MLA latent KV cache (NoPE: only kv_lora_rank latent per token, zero separate RoPE key cache!).
-  // When mla_kv_elem_bytes == 1 (FP8 E4M3FN), charge 4 bytes per token for the dynamic FP32 absmax scale.
-  const size_t scale_per_tok = (opts.mla_kv_elem_bytes == 1) ? sizeof(float) : 0u;
-  const size_t mla_per_tok_layer =
-      CheckedAddBytes(CheckedMulBytes(size_t(g.kv_lora_rank), opts.mla_kv_elem_bytes), scale_per_tok);
-  out.mla_latent_kv_bytes = CheckedMul3(n_mla, ctx_u, mla_per_tok_layer);
-
-  // 3. DSA pooled Lightning Indexer keys: ceil(ctx / kpool) compressed vectors + kpool raw tail vectors.
-  const size_t kpool = size_t(g.index_kpool);
-  const size_t pool_blocks = g.index_kpool_compress ? CeilDiv(ctx_u, kpool) : ctx_u;
-  const size_t idx_scale = (opts.indexer_elem_bytes == 1) ? sizeof(float) : 0u;
-  const size_t idx_vec_bytes =
-      CheckedAddBytes(CheckedMulBytes(size_t(g.index_head_dim), opts.indexer_elem_bytes), idx_scale);
-  const size_t idx_pool_layer = CheckedMulBytes(pool_blocks, idx_vec_bytes);
-  const size_t idx_tail_layer = CheckedMul3(kpool, size_t(g.index_head_dim), sizeof(float));
-  out.dsa_indexer_bytes = CheckedMulBytes(n_mla, CheckedAddBytes(idx_pool_layer, idx_tail_layer));
-
-  // 4. Optional MTP NextN layer state: shares DSA indexer keys when index_share_for_mtp_iteration is true and MLA exists.
+  // Each independent bump in Glm5NextDeviceState rounds up, including the separate scale array.
+  const size_t width = CheckedMulBytes(size_t(g.kda_num_heads), size_t(g.kda_head_dim));
+  out.kda_recurrent_bytes = CheckedMulBytes(n_kda, Align256(CheckedMul3(width, size_t(g.kda_head_dim),
+                                                                      opts.kda_state_elem_bytes)));
+  const size_t history = size_t(g.kda_short_conv_kernel - 1);
+  out.kda_conv_bytes = CheckedMulBytes(n_kda, Align256(CheckedMul4(3u, width, history, sizeof(float))));
+  const auto rows = [](size_t n, size_t dim, size_t bytes) {
+    const size_t data = Align256(CheckedMul3(n, dim, bytes));
+    return bytes == 1 ? CheckedAddBytes(data, Align256(CheckedMulBytes(n, sizeof(float)))) : data;
+  };
+  const size_t kv = rows(ctx_u, size_t(g.kv_lora_rank), opts.mla_kv_elem_bytes);
+  out.mla_latent_kv_bytes = CheckedMulBytes(n_mla, kv);
+  const size_t pool = size_t(g.index_kpool), dim = size_t(g.index_head_dim);
+  const size_t keys = rows(CeilDiv(ctx_u, pool), dim, opts.indexer_elem_bytes);
+  const size_t tail = Align256(CheckedMul3(pool, dim, sizeof(float)));
+  const size_t index = CheckedAddBytes(keys, CheckedMulBytes(2, tail));
+  out.dsa_indexer_bytes = CheckedMulBytes(n_mla, index);
   if (opts.include_mtp && g.num_nextn_predict_layers > 0) {
-    const size_t mtp_layers = size_t(g.num_nextn_predict_layers);
-    const size_t mtp_mla = CheckedMulBytes(ctx_u, mla_per_tok_layer);
-    const size_t mtp_idx =
-        (g.index_share_for_mtp_iteration && n_mla > 0) ? 0u : CheckedAddBytes(idx_pool_layer, idx_tail_layer);
-    out.mtp_state_bytes = CheckedMulBytes(mtp_layers, CheckedAddBytes(mtp_mla, mtp_idx));
+    const size_t extra = g.index_share_for_mtp_iteration && n_mla > 0 ? 0 : index;
+    out.mtp_state_bytes = CheckedMulBytes(size_t(g.num_nextn_predict_layers), CheckedAddBytes(kv, extra));
   }
+  out.last_hidden_bytes = Align256(CheckedMulBytes(size_t(g.hidden_size), sizeof(float)));
   return out;
 }
 
@@ -245,9 +212,12 @@ inline size_t ComputeGlm5NextDeviceStateAllocBytes(const Glm5NextConfig& cfg, in
   return off;
 }
 
+inline constexpr size_t kGlm5NextMaxImagePixels = 4194304;
+
 struct Glm5NextMemoryPlan {
   size_t weights_bytes = 0;
   size_t workspace_bytes = 0;
+  size_t rollback_bytes = 0;
   size_t vision_workspace_bytes = 0;
   size_t per_slot_bytes = 0;
   size_t slots_total_bytes = 0;
@@ -262,8 +232,9 @@ struct Glm5NextMemoryPlan {
 // Computes total UMA memory requirement (weights + activation/vision scratch + N slots + cache + host reserve).
 inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, size_t weights_bytes,
                                                   size_t reserve_bytes, int streams, int ctx, int cache_mib,
-                                                  int max_prefill_rows = 512,
-                                                  const Glm5NextSlotStorageOptions& opts = {}) {
+                                                  int max_prefill_rows = 2048,
+                                                  const Glm5NextSlotStorageOptions& opts = {},
+                                                  int max_kda_rank = 128, bool exact = false) {
   if (streams <= 0) throw std::invalid_argument("glm5next: streams must be positive");
   if (cache_mib < 0) throw std::invalid_argument("glm5next: cache_mib must be non-negative");
   if (max_prefill_rows <= 0) throw std::invalid_argument("glm5next: max_prefill_rows must be positive");
@@ -272,38 +243,46 @@ inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, siz
   Glm5NextMemoryPlan plan;
   plan.weights_bytes = weights_bytes;
   plan.reserve_bytes = reserve_bytes;
-  plan.slot_breakdown = PlanGlm5NextSlotBytes(cfg, ctx, opts);
+  // DeviceState always allocates the configured draft KV, even when --no-mtp disables proposals.
+  auto storage = opts;
+  storage.include_mtp = true;
+  plan.slot_breakdown = PlanGlm5NextSlotBytes(cfg, ctx, storage);
   plan.per_slot_bytes = plan.slot_breakdown.TotalBytes();
   plan.slots_total_bytes = CheckedMulBytes(size_t(streams), plan.per_slot_bytes);
   plan.conversation_cache_bytes = CheckedMulBytes(size_t(cache_mib), size_t(1u) << 20);
 
-  // Runtime activation workspace for max_prefill_rows:
-  // - 4-stream mHC hidden [R, hc_mult, hidden] FP32
-  // - attention Q/K/V/O staging [R, max(MlaQWidth, KdaProjWidth) * 3] FP32
-  // - MoE intermediate + router staging [R, max(intermediate_size, top_k * moe_inter * 2)] FP32
-  // - logits row buffer [vocab_size] FP32
-  const size_t r = size_t(max_prefill_rows);
-  const size_t mhc_ws = CheckedMul4(r, size_t(g.hc_mult), size_t(g.hidden_size), sizeof(float));
-  const size_t attn_w = size_t(std::max(g.MlaQWidth(), g.KdaProjWidth()));
-  const size_t attn_ws = CheckedMul4(r, attn_w, 3u, sizeof(float));
-  const size_t moe_w = std::max(size_t(g.intermediate_size),
-                                CheckedMul3(size_t(g.num_experts_per_tok), size_t(g.moe_intermediate_size), 2u));
-  const size_t ffn_ws = CheckedMul3(r, moe_w, sizeof(float));
-  const size_t logits_ws = CheckedMulBytes(size_t(g.vocab_size), sizeof(float));
-  plan.workspace_bytes = Align256(CheckedAddBytes(CheckedAddBytes(mhc_ws, attn_ws), CheckedAddBytes(ffn_ws, logits_ws)));
+  const Glm5NextWorkspaceLayout workspace(cfg, Glm5NextWorkspaceRows(streams, max_prefill_rows), ctx,
+                                          max_kda_rank, Glm5NextLogitRows(streams), exact);
+  plan.workspace_bytes = workspace.total_bytes;
+  if (opts.include_mtp && g.num_nextn_predict_layers > 0) {
+    // VerifyStep grows from one rollback object to one per live slot.
+    plan.rollback_bytes = CheckedMulBytes(size_t(streams), Glm5NextRollbackLayout(cfg).total_bytes);
+  }
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
-    const size_t side = size_t(v.GridPatchesPerSide());
-    const size_t n_patches = CheckedMulBytes(side, side);
-    // Double-buffered vision hidden + QKV + MLP + merged output tokens in FP32.
-    const size_t v_hid = CheckedMul3(n_patches, size_t(v.hidden_size), 6u * sizeof(float));
-    const size_t v_mlp = CheckedMul3(n_patches, size_t(v.intermediate_size), 2u * sizeof(float));
-    const size_t v_out = CheckedMul3(n_patches, size_t(v.out_hidden_size), sizeof(float));
-    plan.vision_workspace_bytes = Align256(CheckedAddBytes(CheckedAddBytes(v_hid, v_mlp), v_out));
+    // The encoder holds 17 buffers for one image. Rectangles can exceed the configured square.
+    // Each complete merge tile needs one prompt token and must fit the serve pixel limit.
+    const size_t merge = size_t(v.spatial_merge_size);
+    const size_t unit = CheckedMulBytes(size_t(v.patch_size), merge);
+    const size_t merged = std::min(size_t(ctx), kGlm5NextMaxImagePixels / unit / unit);
+    const size_t n_patches = CheckedMul3(merged, merge, merge);
+    const size_t pixels = CheckedMul3(CheckedMul3(merged, unit, unit), size_t(v.in_channels),
+                                      size_t(v.temporal_patch_size));
+    const size_t hidden = CheckedMul3(10, n_patches, size_t(v.hidden_size));
+    const size_t mlp = std::max(CheckedMulBytes(n_patches, size_t(v.intermediate_size)),
+                                CheckedMulBytes(merged, size_t(v.projection_intermediate_size)));
+    // Both downsample widths are valid. Reserve the larger when the weights are not loaded.
+    const size_t width = size_t(v.MergedWidth()), output = size_t(v.out_hidden_size);
+    const size_t merged_widths = CheckedAddBytes(CheckedAddBytes(width, std::max(width, output)),
+                                                 CheckedMulBytes(3, output));
+    const size_t merger = CheckedMulBytes(merged, merged_widths);
+    const size_t elems = CheckedAddBytes(CheckedAddBytes(pixels, hidden), CheckedAddBytes(CheckedMulBytes(3, mlp), merger));
+    plan.vision_workspace_bytes = CheckedMulBytes(elems, sizeof(float));
   }
 
   size_t total = CheckedAddBytes(plan.weights_bytes, plan.workspace_bytes);
+  total = CheckedAddBytes(total, plan.rollback_bytes);
   total = CheckedAddBytes(total, plan.vision_workspace_bytes);
   total = CheckedAddBytes(total, plan.slots_total_bytes);
   total = CheckedAddBytes(total, plan.conversation_cache_bytes);
@@ -426,10 +405,11 @@ inline Glm5NextWeightArenaPlan PlanGlm5NextWeightArenas(const Glm5NextConfig& cf
 //   - Stage A (ChooseDraftDepth): maximizes expected emitted tokens / relative step cost using per-position
 //     survival probability EMA + periodic upward probe when acceptance recovers.
 //   - Stage B (PruneByConfidence): trims low-probability tail drafts BEFORE the 45-layer trunk verify pass using
-//     exact GPU softmax top-1 probabilities returned in the single draft-chain D2H readback.
+//     top-one probabilities for greedy drafts or measured survival for coupled draws.
 //   - Always respects user's k_cap = min(req.spec, 3) ceiling (and req.spec == 0 => pure AR).
 struct Glm5NextAdaptiveDraftState {
   static constexpr int kMaxDepth = 3;
+  static constexpr int kProbeInterval = 12;
   float survival[kMaxDepth] = {0.90f, 0.72f, 0.56f};
   int steps_since_probe = 0;
   int full_accept_streak = 0;
@@ -464,6 +444,10 @@ struct Glm5NextAdaptiveDraftState {
     return kFloorConc[pos];
   }
 
+  bool ProbeDue() const noexcept {
+    return full_accept_streak >= 2 || steps_since_probe >= kProbeInterval;
+  }
+
   int ChooseDraftDepth(int k_cap, int batch_size) const noexcept {
     if (k_cap <= 0) return 0;
     const int cap = (k_cap > kMaxDepth) ? kMaxDepth : k_cap;
@@ -478,9 +462,7 @@ struct Glm5NextAdaptiveDraftState {
         best_k = k;
       }
     }
-    if (best_k < cap && (full_accept_streak >= 2 || steps_since_probe >= 12)) {
-      return best_k + 1;
-    }
+    if (best_k < cap && ProbeDue()) return best_k + 1;
     return best_k;
   }
 
@@ -494,7 +476,8 @@ struct Glm5NextAdaptiveDraftState {
       if (!std::isfinite(p) || p <= 0.0f) break;
       if (p > 1.0f) p = 1.0f;
       cum_p *= p;
-      if (cum_p < VerifyConfidenceFloor(j, batch_size)) break;
+      // Coupled confidence comes from survival itself. Only a verified probe can correct a low estimate.
+      if (!ProbeDue() && cum_p < VerifyConfidenceFloor(j, batch_size)) break;
       keep = j + 1;
     }
     return keep;
@@ -507,12 +490,14 @@ struct Glm5NextAdaptiveDraftState {
     const int kv = std::clamp(k_verified, 0, kd);
     const int na = std::clamp(n_accepted, 0, kv);
 
-    if (kd >= cap && cap > 0) {
+    // A rejection resolves the entire prefix. An accepted but pruned prefix still needs a deeper probe.
+    const bool resolved = kv == kd || na < kv;
+    if (kd > 0 && (ProbeDue() || (kd >= cap && resolved))) {
       steps_since_probe = 0;
     } else {
       ++steps_since_probe;
     }
-    if (kv > 0 && na == kv && kv == kd) {
+    if (kv > 0 && na == kv && kv == kd && kv < cap) {
       ++full_accept_streak;
     } else {
       full_accept_streak = 0;

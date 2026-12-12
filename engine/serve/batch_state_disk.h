@@ -17,11 +17,12 @@ namespace crucible {
 // The settings of the disk identity: the switches, the pack, the state format and the MTP slot rows. A saved state's
 // MTP rows must fit the slot that restores it: another MTP bound is another directory.
 inline std::vector<std::string> BatchStateDiskSettings(const std::string& checkpoint, int prefill_rows, bool vision,
-                                                       int mtp_rows, char** environ_list) {
+                                                       int mtp_rows, char** environ_list,
+                                                       int kv_layout = kQsaKvLayoutFp16) {
   auto settings = StateDiskSettings(environ_list, prefill_rows, vision);
   settings.push_back("pack=" + std::filesystem::path(checkpoint).lexically_normal().filename().string());
   settings.push_back("format=" + std::to_string(kStateVersion));
-  settings.push_back("kv_code=" + StateKvCode());  // the KV storage code and layout of the K and V rows
+  settings.push_back("kv_code=" + StateKvCode(kv_layout));  // the KV storage code and layout of the K and V rows
   settings.push_back("mtp_rows=" + std::to_string(mtp_rows));
   return settings;
 }
@@ -246,7 +247,7 @@ class BatchDiskTier {
   // A state of this key is on disk or waits for the writer: an eviction of its host copy loses nothing.
   bool Holds(std::span<const int> key, const ConversationPolicy& policy) const {
     if (!DiskKeepsRope(policy)) return false;
-    return disk_.Present(key, policy, compact_) || disk_.Waiting(key, policy, compact_);
+    return disk_.Holds(key, policy, compact_);
   }
   // A turn waits at most this long for a state that the writer has not written yet (fix 2): a write of a 4.5 GB
   // state takes about 2 s, and the queue holds a few of them; an older queued state is a stuck writer.
@@ -266,8 +267,7 @@ class BatchDiskTier {
     if (!DiskKeepsRope(query.policy)) return {StageState::None, 0, "rope"};
     const auto fits = [&](const StateMeta& m) { return DiskStateFits(m, query); };
     if (auto held = disk_.PollStaged(query.key, query.policy, compact_, floor, fits)) return *held;
-    const auto meta = disk_.Best(query.key, query.policy, compact_, fits);
-    const auto pending = disk_.Pending(query.key, query.policy, compact_, fits, kPendingSeconds);
+    const auto [meta, pending] = disk_.BestAndPending(query.key, query.policy, compact_, fits, kPendingSeconds);
     if (pending && pending->key.size() > floor && (!meta || pending->key.size() > meta->key.size()))
       return {StageState::Reading, pending->key.size(), "writing"};
     if (!meta) return {StageState::None, 0, floor ? "floor" : "nostate"};
@@ -325,15 +325,13 @@ class BatchDiskTier {
   template<class Cache>
   void Attach(Cache& cache) {
     cache.SetDurable([this](std::span<const int> key, const ConversationPolicy& policy) {
-      if (disk_.Present(key, policy, compact_)) return 1;
-      return disk_.Waiting(key, policy, compact_) ? 0 : -1;
+      return disk_.Presence(key, policy, compact_);
     });
     cache.SetSpillWord([this] { return last_spill_; });
     // Review M1 (load-miss): a waiting resume point that this tier keeps may leave before the Shared floor.
     cache.SetDiskKeeps([this](std::span<const int> key, const ConversationPolicy& policy) {
       if (!Enabled() || !DiskKeepsRope(policy)) return false;
-      return key.size() >= disk_.MinTokens() || disk_.Present(key, policy, compact_) ||
-             disk_.Waiting(key, policy, compact_);
+      return key.size() >= disk_.MinTokens() || disk_.Holds(key, policy, compact_);
     });
     if (Enabled()) LoadLedger(cache);
   }
@@ -432,10 +430,9 @@ class BatchDiskTier {
   LedgerNear DiskNear(const DiskQuery& query) const {
     LedgerNear near;
     const auto any = [](const StateMeta&) { return true; };
-    if (const auto meta = disk_.Best(query.key, query.policy, compact_, any)) near = {meta->key.size(), meta->key.size()};
-    if (const auto queued = disk_.Pending(query.key, query.policy, compact_, any, kPendingSeconds);
-        queued && queued->key.size() > near.shared)
-      near = {queued->key.size(), queued->key.size()};
+    const auto [meta, queued] = disk_.BestAndPending(query.key, query.policy, compact_, any, kPendingSeconds);
+    if (meta) near = {meta->key.size(), meta->key.size()};
+    if (queued && queued->key.size() > near.shared) near = {queued->key.size(), queued->key.size()};
     return near;
   }
   // The host and lost tiers of the cache with the disk tier (defect 3: disk_shared_tokens also when no disk state is
@@ -463,8 +460,10 @@ class BatchDiskTier {
     if (!Enabled() || !DirectRefusal(refused)) return {};
     if (!DiskKeepsRope(policy)) return "rope";
     if (key.size() < disk_.MinTokens()) return "short";
-    if (auto skip = Skip(key, policy, bytes); !skip.empty()) return skip;
-    if (disk_.Waiting(key, policy, compact_)) return "waiting";
+    const int presence = disk_.Presence(key, policy, compact_);
+    if (presence == 1) return "present";
+    if (presence == 0) return "waiting";
+    if (disk_.OverDailyBudget(bytes)) return "daily";
     const uint64_t reading = disk_.UnallocatedReadBytes();
     if (need > (room > reading ? room - reading : 0)) return "memory";
     if (disk_.QueueFull(host ? host : bytes, key, policy, compact_)) return "busy";
@@ -492,9 +491,10 @@ class BatchDiskTier {
     if (!Enabled()) return "off";
     if (!DiskKeepsRope(policy)) return "rope";
     if (key.size() < disk_.MinTokens()) return "short";
-    if (disk_.Present(key, policy, compact_)) return "present";
-    if (disk_.Waiting(key, policy, compact_)) return "waiting";
-    if (!base_now || (!disk_.Present(tail, policy, compact_) && !disk_.Waiting(tail, policy, compact_))) return "base";
+    const int presence = disk_.Presence(key, policy, compact_);
+    if (presence == 1) return "present";
+    if (presence == 0) return "waiting";
+    if (!base_now || !disk_.Holds(tail, policy, compact_)) return "base";
     const uint64_t reading = disk_.UnallocatedReadBytes();
     if (need > (room > reading ? room - reading : 0)) return "memory";
     if (disk_.QueueFull(need, key, policy, compact_)) return "busy";
@@ -513,9 +513,9 @@ class BatchDiskTier {
   // The fork floor: the length of the longest state on disk or in the writer queue whose key `key` starts (0: none).
   size_t ForkFloor(std::span<const int> key, const ConversationPolicy& policy) const {
     const auto any = [](const StateMeta&) { return true; };
-    size_t floor = 0;
-    if (const auto best = disk_.Best(key, policy, compact_, any)) floor = best->key.size();
-    if (const auto pending = disk_.Pending(key, policy, compact_, any, 1e18)) floor = std::max(floor, pending->key.size());
+    const auto [best, pending] = disk_.BestAndPending(key, policy, compact_, any, 1e18);
+    size_t floor = best ? best->key.size() : 0;
+    if (pending) floor = std::max(floor, pending->key.size());
     return floor;
   }
   static bool DirectRefusal(std::string_view refused) {

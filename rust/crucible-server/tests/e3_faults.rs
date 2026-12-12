@@ -1,35 +1,34 @@
-//! E3 fault-handling integration tests over `crucible-ffi::ServeLine` (C ABI relay fake), `BatchedEngineBackend`,
+//! E3 fault-handling integration tests over `PluginServeLineLink` (C ABI relay fake), `BatchedEngineBackend`,
 //! the real HTTP `Server`/`Service`, and `cli::sd_notify::Watchdog`:
 //!
 //! 1. Engine error / poison -> HTTP error on in-flight request, HTTP 503 on new requests, and `/health` -> 503
 //!    (matching Python's engine death contract).
 //! 2. Hung-step watchdog -> watchdog stops feeding `WATCHDOG=1` and emits the stall warning once when an in-flight
 //!    engine step stalls past `stall_seconds`, then resumes when events return.
-//! 3. Graceful shutdown during in-flight work -> in-flight HTTP stream completes cleanly, `ServeLine::stop()` runs,
+//! 3. Graceful shutdown during in-flight work -> in-flight HTTP stream completes cleanly, `PluginServeLine::stop()` runs,
 //!    and the TCP port is free immediately after shutdown.
 #![allow(clippy::result_large_err)]
 use crucible_chat::{Dict, Value};
-use crucible_ffi::{ServeConfig, ServeLine};
+#[path = "common/fake_plugin.rs"]
+mod fake_plugin;
 use crucible_server::cli::native::ServeBackend;
+use crucible_server::cli::plugin_link::PluginServeLineLink;
 use crucible_server::cli::sd_notify::{self, Fatal, Fault, WatchTarget, Watchdog, WatchdogOptions};
 use crucible_server::error::Res;
 use crucible_server::listener::Server;
 use crucible_server::request::Request;
 use crucible_server::sched::backend::{os_environ, Shared};
 use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend};
-use crucible_server::sched::error::{SchedError, SchedResult};
-use crucible_server::sched::lines::{CaptureSink, LineSink};
-use crucible_server::sched::link::{
-    parse_event_line, EngineLink, LinkObserver, ENGINE_EVENTS, ENGINE_STOPPED, INVALID_EVENT,
-};
-use crucible_server::sched::sync::{lock, BoundedQueue};
+use crucible_server::sched::lines::CaptureSink;
+use crucible_server::sched::sync::lock;
 use crucible_server::service::{Log, Service, ServiceOptions};
 use crucible_server::traits::{Backend, JobRef, StreamState, Tokenizer};
+use fake_plugin::find_fake_plugin_so;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -41,149 +40,6 @@ fn repo_root() -> PathBuf {
 
 fn python_exe() -> String {
     std::env::var("CRUCIBLE_TEST_PYTHON").unwrap_or_else(|_| "python3".into())
-}
-
-// ---- ServeLineLink: in-process C ABI ServeLine implementing EngineLink on its dedicated owner thread ----
-
-enum ServeMsg {
-    Command(String),
-    Stop(mpsc::Sender<SchedResult<()>>),
-}
-
-struct ServeLineLink {
-    tx: Mutex<Option<mpsc::Sender<ServeMsg>>>,
-    events: Arc<BoundedQueue<Value>>,
-    exit_code: Arc<Mutex<Option<i64>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl ServeLineLink {
-    fn start(argv: &[String], observer: Arc<Shared>) -> SchedResult<Arc<ServeLineLink>> {
-        // argv: [executable, "serve", checkpoint, args...]
-        let checkpoint = argv.get(2).cloned().unwrap_or_else(|| "unused".into());
-        let args: Vec<String> = argv.iter().skip(3).cloned().collect();
-        let cfg = ServeConfig::new(checkpoint, args);
-        let events = Arc::new(BoundedQueue::new(ENGINE_EVENTS));
-        let exit_code = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::channel::<ServeMsg>();
-        let (ready_tx, ready_rx) = mpsc::channel::<SchedResult<()>>();
-
-        let events_cb = events.clone();
-        let obs_cb = observer.clone();
-        let exit_t = exit_code.clone();
-        let obs_t = observer.clone();
-
-        let handle = std::thread::Builder::new()
-            .name("serve-line-owner".into())
-            .spawn(move || {
-                let sink = move |bytes: &[u8]| {
-                    obs_cb.note_event();
-                    match parse_event_line(bytes) {
-                        Ok(mut val) => {
-                            while !obs_cb.is_closed() {
-                                match events_cb.put_timeout(val, 0.1) {
-                                    Ok(()) => break,
-                                    Err(back) => val = back,
-                                }
-                            }
-                        }
-                        Err(_) => obs_cb.set_fatal(INVALID_EVENT),
-                    }
-                };
-                let mut serve = match ServeLine::start(&cfg, sink) {
-                    Ok(s) => {
-                        let _ = ready_tx.send(Ok(()));
-                        s
-                    }
-                    Err(e) => {
-                        *lock(&exit_t) = Some(i64::from(e.exit_status));
-                        if !obs_t.is_closed() {
-                            obs_t.set_fatal_if_unset(ENGINE_STOPPED);
-                        }
-                        let _ = ready_tx.send(Err(SchedError::protocol(&e.to_string())));
-                        return;
-                    }
-                };
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        ServeMsg::Command(line) => {
-                            if serve.command(line.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                        ServeMsg::Stop(reply) => {
-                            let code = match serve.stop() {
-                                Ok(()) => 0,
-                                Err(e) => i64::from(e.exit_status),
-                            };
-                            *lock(&exit_t) = Some(code);
-                            let _ = reply.send(Ok(()));
-                            return;
-                        }
-                    }
-                }
-                let code = match serve.stop() {
-                    Ok(()) => 0,
-                    Err(e) => i64::from(e.exit_status),
-                };
-                *lock(&exit_t) = Some(code);
-                if !obs_t.is_closed() {
-                    obs_t.set_fatal_if_unset(ENGINE_STOPPED);
-                }
-            })
-            .map_err(SchedError::from)?;
-
-        ready_rx.recv().map_err(|_| SchedError::protocol("ServeLine thread ended during start"))??;
-        Ok(Arc::new(ServeLineLink { tx: Mutex::new(Some(tx)), events, exit_code, thread: Mutex::new(Some(handle)) }))
-    }
-}
-
-impl EngineLink for ServeLineLink {
-    fn send(&self, line: &str) -> SchedResult<()> {
-        // Non-blocking enqueue: batch-worker immediately enters next_event() so watch.awaiting stays true
-        // during slow steps and events drain concurrently even when one command emits > ENGINE_EVENTS lines.
-        let tx = lock(&self.tx)
-            .clone()
-            .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "serve_line closed".into() })?;
-        tx.send(ServeMsg::Command(line.to_string()))
-            .map_err(|_| SchedError::Os { kind: "BrokenPipeError", text: "serve_line ended".into() })
-    }
-    fn recv(&self, timeout: f64) -> Option<Value> {
-        self.events.get_timeout(timeout)
-    }
-    fn pid(&self) -> Option<u32> {
-        None
-    }
-    fn poll(&self) -> Option<i64> {
-        *lock(&self.exit_code)
-    }
-    fn wait(&self, timeout: f64) -> Option<i64> {
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
-        loop {
-            if let Some(code) = self.poll() {
-                return Some(code);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-    fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
-        let tx = lock(&self.tx).take();
-        if let Some(tx) = tx {
-            let (reply_tx, reply_rx) = mpsc::channel();
-            let _ = tx.send(ServeMsg::Stop(reply_tx));
-            let _ = reply_rx.recv_timeout(Duration::from_secs(10));
-        }
-        if let Some(h) = lock(&self.thread).take() {
-            let _ = h.join();
-        }
-        Ok(())
-    }
-    fn join_reader(&self, _timeout: f64) -> bool {
-        lock(&self.thread).is_none()
-    }
 }
 
 // ---- Minimal Tokenizer + Log + HTTP helpers for E3 tests ----
@@ -335,9 +191,13 @@ fn start_relay_backend(extra_env: &[(&str, &str)]) -> (EnvGuard, Arc<BatchedEngi
         ..BatchOptions::default()
     };
     opts.lookup = 0;
-    let backend =
-        BatchedEngineBackend::start_with_link(opts, |argv, _env, shared| Ok(ServeLineLink::start(argv, shared)?))
-            .expect("start BatchedEngineBackend over ServeLineLink");
+    // Workspace feature unification can link the GPU engine statically. Exercise the
+    // production plugin owner and queue against the CPU relay in both profiles.
+    let plugin = find_fake_plugin_so();
+    let backend = BatchedEngineBackend::start_with_link(opts, move |argv, _env, shared: Arc<Shared>| {
+        Ok(PluginServeLineLink::start(&plugin, Some("fake"), argv, shared)?)
+    })
+    .expect("start BatchedEngineBackend over PluginServeLineLink");
     (guard, backend)
 }
 
@@ -475,7 +335,7 @@ fn e3_hung_step_watchdog_stops_feeding_and_logs_stall() {
         WatchdogOptions::new(0.15, Arc::new(move |line| lock(&wd_logs).push(line.to_string()))),
     );
 
-    // Kick off a slow request over ServeLineLink so awaiting == true for > 150ms.
+    // Kick off a slow request over PluginServeLineLink so awaiting == true for > 150ms.
     let req = crucible_server::api::validate_request(
         &crucible_chat::pyjson::loads(r#"{"prompt":"x","max_tokens":2,"spec":0}"#).unwrap(),
         "completion",
@@ -541,7 +401,7 @@ fn e3_shutdown_during_inflight_work_completes_cleanly_and_frees_port() {
     TcpListener::bind(("127.0.0.1", port)).expect("port must be free after shutdown");
 }
 
-/// Review R1 H5: ServeLineLink::send must not block on serve.command() so batch-worker enters next_event(),
+/// Review R1 H5: PluginServeLineLink::send must not block on serve.command() so batch-worker enters next_event(),
 /// keeps watch.awaiting == true during slow steps, and drains >128-event bursts without deadlocking.
 #[test]
 fn e3_serve_line_send_is_nonblocking_and_sets_watch_awaiting() {

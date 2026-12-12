@@ -202,6 +202,18 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--kv-cache-dtype".into()],
+            dest: "kv_cache_dtype".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: Some(strings(&["fp16", "q8"])),
+            default: Arg::None,
+            default_is_str: false,
+            metavar: None,
+            help: Some("QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16 (default, 2048 B/pos) or q8 (inline Q8_0 per-32 with FP16 scales, 1088 B/pos, -45% QSA KV RAM). CRUCIBLE_EXACT=1 forces fp16.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--model-id".into()],
             dest: "model_id".into(),
             kind: Kind::Store,
@@ -596,7 +608,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..2".into()),
-            help: Some("Server default temperature for requests that send none (default 0, greedy). A request with logprobs and no temperature stays at 0. A request field always wins.".into()),
+            help: Some("Override the model temperature. Use 0 for greedy decoding. A scoring request defaults to 0.".into()),
             required: false,
         },
         Action {
@@ -608,7 +620,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..248320".into()),
-            help: Some("Server default top_k for requests that send none (default 0, off).".into()),
+            help: Some("Override the model top_k. Use 0 to disable the filter.".into()),
             required: false,
         },
         Action {
@@ -620,7 +632,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..1".into()),
-            help: Some("Server default top_p for requests that send none (default 1, off).".into()),
+            help: Some("Override the model top_p. Use 1 to disable the filter.".into()),
             required: false,
         },
         Action {
@@ -632,7 +644,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..1".into()),
-            help: Some("Server default min_p for requests that send none (default 0, off).".into()),
+            help: Some("Override the model min_p. Use 0 to disable the filter.".into()),
             required: false,
         },
         Action {
@@ -644,7 +656,31 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("-2..2".into()),
-            help: Some("Server default presence_penalty for requests that send none (default 0, off; a Qwen4 non-thinking request gets 1.5, the vendor value). A scoring request keeps 0.".into()),
+            help: Some("Override the model presence penalty. A scoring request keeps 0.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--frequency-penalty".into()],
+            dest: "frequency_penalty".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("-2..2".into()),
+            help: Some("Override the model frequency penalty. A scoring request keeps 0.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--repetition-penalty".into()],
+            dest: "repetition_penalty".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0.01..2".into()),
+            help: Some("Override the model repetition penalty. A scoring request keeps 1.".into()),
             required: false,
         },
         Action {
@@ -845,10 +881,10 @@ fn actions() -> Vec<Action> {
             kind: Kind::Store,
             convert: Some(to_int),
             choices: None,
-            default: Arg::Int(crate::request::MTP_WINDOW),
+            default: Arg::None,
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix) for requests that set none (default 4096; 0 warms the whole prompt). It changes only the drafts at an equal restore point (#21).".into()),
+            help: Some("MTP warm-up rows (mtp_prefix). Qwen4 defaults to 0 (full prompt). Flash-Next and GLM default to 4096. On GLM, 0 disables MTP.".into()),
             required: false,
         },
         Action {
@@ -908,7 +944,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Qwen4-35B-A3B serial mode (--serial): directory of a DFlash2 parallel drafter checkpoint. Lossless verification keeps exact target outputs.".into()),
+            help: Some("Qwen4-35B-A3B: directory of a DFlash2 draft checkpoint for serial or batched verification.".into()),
             required: false,
         },
         Action {
@@ -944,7 +980,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Thinking for chat requests that set no thinking field (default on for a Qwen4 checkpoint, effort high, as the Qwen card; off for the other models). The checkpoint template, vLLM, and Halogen use on; off keeps older clients and benchmarks unchanged.".into()),
+            help: Some("Thinking for chat requests that omit the switch and effort. Default on for Qwen4, Inkling and GLM. Default off for Flash-Next and HY4.".into()),
             required: false,
         },
         Action {
@@ -1035,9 +1071,21 @@ mod tests {
     }
 
     #[test]
-    fn mtp_window_default_matches_request_mtp_window() {
+    fn mtp_window_default_waits_for_the_checkpoint_family() {
         let p = parser("crucible-server", "0.44.0", 80);
         let parsed = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("parse"));
-        assert_eq!(parsed.int("mtp_window"), Some(crate::request::MTP_WINDOW));
+        assert_eq!(parsed.int("mtp_window"), None);
+    }
+
+    #[test]
+    fn kv_cache_dtype_parses_fp16_q8_and_rejects_invalid() {
+        let p = parser("crucible-server", "0.44.8", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.str("kv_cache_dtype"), None);
+        let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp16".into()]).expect("fp16"));
+        assert_eq!(d1.str("kv_cache_dtype").as_deref(), Some("fp16"));
+        let d2 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "q8".into()]).expect("q8"));
+        assert_eq!(d2.str("kv_cache_dtype").as_deref(), Some("q8"));
+        assert!(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp8".into()]).is_err());
     }
 }

@@ -463,7 +463,7 @@ impl ToolCallStream {
             }
             State::CallEnd => {
                 let rest = &text[self.call_start..];
-                let Some(rel) = rest.find(END) else { return Ok(false) };
+                let Some(rel) = crate::glm5next::call_end(rest) else { return Ok(false) };
                 let block = &rest[..rel];
                 let definitions = self.definitions.clone();
                 let mut soft = Vec::new();

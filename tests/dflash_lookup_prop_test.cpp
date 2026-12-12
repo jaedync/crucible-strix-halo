@@ -177,9 +177,13 @@ void RunGreedyProperty(int cases) {
     eng.oracle = &oracle;
     eng.rng = &rng;
     std::vector<int> last;
+    int initial_replay = 0;
     for (size_t at = 0; at < prompt.size(); at += chunk) {
       const int R = int(std::min<size_t>(chunk, prompt.size() - at));
-      last = eng.Forward(prompt.data() + at, R, 0, R);
+      // An exact prompt hit can restore the last verified block with unsettled target rows.
+      if (at + R == prompt.size()) initial_replay = int(rng() % R);
+      last = eng.Forward(prompt.data() + at, R, 0, R - initial_replay);
+      if (initial_replay) eng.DFlashCommit(int(at), R, 0);
     }
 
     GreedyOpts o{stop_ids, "full", n};
@@ -210,9 +214,14 @@ void RunGreedyProperty(int cases) {
     };
     publish(o, res, 0);
     long forwards = 0, accepted = 0;
-    if (!res.stopped)
-      RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup, 7, 8, forwards,
-                                accepted, publish);
+    if (!res.stopped) {
+      const int replay = RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup, 7, 8,
+                                                   forwards, accepted, publish, initial_replay);
+      const auto tail = ConversationTailState(eng.Length(), prompt.size(), res.gen.size(), replay);
+      PROP_CHECK(tail.has_value());
+      PROP_CHECK(eng.retained.Truncate(tail->length).empty());
+      PROP_CHECK(eng.retained.Forward(1, tail->replay, 1).empty());
+    }
     PROP_CHECK(res.gen == ref);
     lookup_steps += res.lookup_steps;
     lookup_accepted += res.lookup_accepted;

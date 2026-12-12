@@ -20,6 +20,8 @@ pub const VISION_START: i64 = 248053;
 pub const VISION_END: i64 = 248054;
 /// patch 16 x spatial merge 2
 pub const UNIT: i64 = 32;
+/// GLM-5.3-Flash: patch 14 x spatial merge 2.
+pub const GLM_UNIT: i64 = 28;
 pub const MIN_PIXELS: i64 = 256 * 256;
 pub const MAX_PIXELS: i64 = 2560 * 1440;
 
@@ -29,6 +31,7 @@ pub struct VisionFamily {
     pub start: i64,
     pub pad: i64,
     pub end: i64,
+    pub unit: i64,
     pub min_pixels: i64,
     pub max_pixels: i64,
     pub row_end: bool,
@@ -38,6 +41,7 @@ pub const QWEN_VISION: VisionFamily = VisionFamily {
     start: VISION_START,
     pad: IMAGE_PAD,
     end: VISION_END,
+    unit: UNIT,
     min_pixels: MIN_PIXELS,
     max_pixels: MAX_PIXELS,
     row_end: false,
@@ -47,6 +51,7 @@ pub const HY4_VISION: VisionFamily = VisionFamily {
     start: 120118,
     pad: 120120,
     end: 120119,
+    unit: UNIT,
     min_pixels: 512 * 512,
     max_pixels: 2048 * 2048,
     row_end: true,
@@ -57,7 +62,8 @@ pub const GLM5NEXT_VISION: VisionFamily = VisionFamily {
     start: crucible_chat::glm5next::IMAGE_START_TOKEN_ID as i64,
     pad: crucible_chat::glm5next::IMAGE_TOKEN_ID as i64,
     end: crucible_chat::glm5next::IMAGE_END_TOKEN_ID as i64,
-    min_pixels: 224 * 224,
+    unit: GLM_UNIT,
+    min_pixels: 16 * GLM_UNIT * GLM_UNIT,
     max_pixels: 1792 * 1792,
     row_end: false,
 };
@@ -118,12 +124,17 @@ pub struct VisionImage {
     pub width: i64,
     pub rgb: Arc<[u8]>,
     pub digest: String,
+    pub unit: i64,
     pub row_end: bool,
+}
+
+fn image_tokens(height: i64, width: i64, unit: i64, row_end: bool) -> i64 {
+    (height / unit) * (width / unit + i64::from(row_end))
 }
 
 impl VisionImage {
     pub fn tokens(&self) -> i64 {
-        (self.height / UNIT) * (self.width / UNIT + i64::from(self.row_end))
+        image_tokens(self.height, self.width, self.unit, self.row_end)
     }
 }
 
@@ -134,6 +145,7 @@ impl fmt::Debug for VisionImage {
             .field("width", &self.width)
             .field("rgb_len", &self.rgb.len())
             .field("digest", &self.digest)
+            .field("unit", &self.unit)
             .field("row_end", &self.row_end)
             .finish()
     }
@@ -146,6 +158,8 @@ pub struct VisionSettings {
     pub max_images: i64,
     pub max_image_bytes: i64,
     pub max_image_tokens: i64,
+    /// Whether the chat template renders parallel tool replies in call order.
+    pub reorder_tool_results: bool,
     pub family: VisionFamily,
 }
 
@@ -156,6 +170,7 @@ impl Default for VisionSettings {
             max_images: MAX_IMAGES,
             max_image_bytes: MAX_IMAGE_BYTES,
             max_image_tokens: MAX_IMAGE_TOKENS,
+            reorder_tool_results: true,
             family: QWEN_VISION,
         }
     }
@@ -166,7 +181,8 @@ impl VisionSettings {
     /// keeps its default.
     pub fn from_value(value: &Value) -> Result<VisionSettings, String> {
         let d = value.as_dict().ok_or("vision: a dict of the VisionSettings fields")?;
-        let known = ["max_pixels", "max_images", "max_image_bytes", "max_image_tokens", "family"];
+        let known =
+            ["max_pixels", "max_images", "max_image_bytes", "max_image_tokens", "family", "reorder_tool_results"];
         if let Some(key) = d.keys().find(|k| !known.contains(&k.as_str())) {
             return Err(format!("vision: unknown field {key}"));
         }
@@ -181,13 +197,24 @@ impl VisionSettings {
         settings.max_images = int(d, "max_images", settings.max_images)?;
         settings.max_image_bytes = int(d, "max_image_bytes", settings.max_image_bytes)?;
         settings.max_image_tokens = int(d, "max_image_tokens", settings.max_image_tokens)?;
+        if let Some(reorder) = d.get("reorder_tool_results") {
+            let Value::Bool(reorder) = reorder else {
+                return Err("vision: reorder_tool_results must be a bool".into());
+            };
+            settings.reorder_tool_results = *reorder;
+        }
         if let Some(family) = d.get("family") {
             let f = family.as_dict().ok_or("vision: family must be a dict")?;
-            let base = QWEN_VISION;
+            let base = if int(f, "pad", IMAGE_PAD)? == GLM5NEXT_VISION.pad { GLM5NEXT_VISION } else { QWEN_VISION };
+            let unit = int(f, "unit", base.unit)?;
+            if unit != base.unit {
+                return Err("vision: family.unit does not match the image token".into());
+            }
             settings.family = VisionFamily {
                 start: int(f, "start", base.start)?,
                 pad: int(f, "pad", base.pad)?,
                 end: int(f, "end", base.end)?,
+                unit,
                 min_pixels: int(f, "min_pixels", base.min_pixels)?,
                 max_pixels: int(f, "max_pixels", base.max_pixels)?,
                 row_end: match f.get("row_end") {
@@ -207,6 +234,9 @@ impl VisionSettings {
         family.insert("start".into(), Value::Int(f.start));
         family.insert("pad".into(), Value::Int(f.pad));
         family.insert("end".into(), Value::Int(f.end));
+        if f.unit != UNIT {
+            family.insert("unit".into(), Value::Int(f.unit));
+        }
         family.insert("min_pixels".into(), Value::Int(f.min_pixels));
         family.insert("max_pixels".into(), Value::Int(f.max_pixels));
         family.insert("row_end".into(), Value::Bool(f.row_end));
@@ -215,6 +245,9 @@ impl VisionSettings {
         d.insert("max_images".into(), Value::Int(self.max_images));
         d.insert("max_image_bytes".into(), Value::Int(self.max_image_bytes));
         d.insert("max_image_tokens".into(), Value::Int(self.max_image_tokens));
+        if !self.reorder_tool_results {
+            d.insert("reorder_tool_results".into(), Value::Bool(false));
+        }
         d.insert("family".into(), Value::Dict(family));
         Value::Dict(d)
     }
@@ -224,14 +257,19 @@ fn error(message: impl Into<String>) -> ApiError {
     ApiError::param(message, "messages")
 }
 
-/// smart_resize(height, width, min_pixels, max_pixels) with Python's float rules (round half to even).
-pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
+fn check_dimensions(height: i64, width: i64) -> Result<(), ApiError> {
     if height.min(width) <= 0 {
         return Err(error("The image has a zero dimension."));
     }
     if height.max(width) as f64 / height.min(width) as f64 > MAX_ASPECT as f64 {
         return Err(error(format!("The image aspect ratio must be below {MAX_ASPECT}:1.")));
     }
+    Ok(())
+}
+
+/// smart_resize(height, width, min_pixels, max_pixels) with Python's float rules (round half to even).
+pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
+    check_dimensions(height, width)?;
     let unit = UNIT as f64;
     let mut h_bar = UNIT.max((height as f64 / unit).round_ties_even() as i64 * UNIT);
     let mut w_bar = UNIT.max((width as f64 / unit).round_ties_even() as i64 * UNIT);
@@ -245,6 +283,54 @@ pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -
         w_bar = (width as f64 * beta / unit).ceil() as i64 * UNIT;
     }
     Ok((h_bar, w_bar))
+}
+
+struct ResizedCanvas {
+    height: i64,
+    width: i64,
+    content_h: i64,
+    content_w: i64,
+}
+
+/// Transformers Glm5NextImageProcessor: align the canvas upward, fit the content without stretching,
+/// then pad on the right and bottom. For a still image the temporal factor cancels out of both budgets.
+fn glm_resize(h: i64, w: i64, min: i64, max: i64) -> Result<ResizedCanvas, ApiError> {
+    check_dimensions(h, w)?;
+    if max < GLM_UNIT * GLM_UNIT {
+        return Err(error("The image pixel limit must fit one GLM patch."));
+    }
+    let align = |n: i64| ((n + GLM_UNIT - 1) / GLM_UNIT) * GLM_UNIT;
+    let mut canvas = (align(h), align(w));
+    if canvas.0 * canvas.1 < min {
+        let scale = (min as f64 / (h * w) as f64).sqrt();
+        canvas = (align((h as f64 * scale).ceil() as i64), align((w as f64 * scale).ceil() as i64));
+    }
+    if canvas.0 * canvas.1 > max {
+        // Find the largest proportional content height whose aligned canvas fits the pixel cap.
+        let (mut low, mut high) = (1, h);
+        canvas = (GLM_UNIT, GLM_UNIT);
+        while low <= high {
+            let mid = (low + high) / 2;
+            let candidate = (align(mid), align((w * mid / h).max(1)));
+            if candidate.0 * candidate.1 <= max {
+                canvas = candidate;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+    }
+    let mut scale = (canvas.0 as f64 / h as f64).min(canvas.1 as f64 / w as f64);
+    if h * w >= min {
+        scale = scale.min(1.0);
+    }
+    let content = |n: i64, limit| ((n as f64 * scale) as i64).clamp(1, limit);
+    Ok(ResizedCanvas {
+        height: canvas.0,
+        width: canvas.1,
+        content_h: content(h, canvas.0),
+        content_w: content(w, canvas.1),
+    })
 }
 
 /// image_digest: sha256 of struct.pack("<II", height, width) + rgb, in hex.
@@ -373,8 +459,13 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         return Err(error(format!("The image is {width0}x{height0}. The limit before resizing is {limit} pixels.")));
     }
     let family = settings.family;
-    let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
-    let tokens = used_tokens + (height / UNIT) * (width / UNIT + i64::from(family.row_end));
+    let ResizedCanvas { height, width, content_h, content_w } = if family.unit == GLM_UNIT {
+        glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
+    } else {
+        let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
+        ResizedCanvas { height, width, content_h: height, content_w: width }
+    };
+    let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end);
     if tokens > settings.max_image_tokens {
         return Err(error(format!(
             "The images of this request need at least {tokens} tokens, which exceeds the context window of {} tokens. Send fewer or smaller images.",
@@ -383,15 +474,22 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
     }
     let loaded = opened.load().map_err(failed)?;
     let mut image = flatten_rgb(&loaded).map_err(failed)?;
-    if (width, height) != (width0, height0) {
-        image = pil::resample::resize_bicubic(&image, width as usize, height as usize).map_err(failed)?;
+    if (content_w, content_h) != (width0, height0) {
+        image = pil::resample::resize_bicubic(&image, content_w as usize, content_h as usize).map_err(failed)?;
+    }
+    if (content_h, content_w) != (height, width) {
+        let mut canvas = pil::Im::new(pil::Mode::Rgb, width as usize, height as usize).map_err(failed)?;
+        for y in 0..image.ysize {
+            canvas.row_mut(y)[..image.linesize()].copy_from_slice(image.row(y));
+        }
+        image = canvas;
     }
     let rgb = pil::convert::rgb_bytes(&image);
     if rgb.len() as i64 != height * width * 3 {
         return Err(error("The decoded image is not 3-channel RGB."));
     }
     let digest = image_digest(height, width, &rgb);
-    Ok(VisionImage { height, width, rgb: rgb.into(), digest, row_end: settings.family.row_end })
+    Ok(VisionImage { height, width, rgb: rgb.into(), digest, unit: family.unit, row_end: family.row_end })
 }
 
 /// image_url_of(item): the URL of one image content part, Some("") for a part whose URL is not a string, or None

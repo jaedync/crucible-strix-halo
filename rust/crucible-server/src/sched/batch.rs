@@ -95,6 +95,7 @@ pub struct LiveRequest {
     pub paused_since: Option<f64>,
     pub admitted_at: f64,
     pub prefilled: i64,
+    pub(super) prefix_cut: usize,
     pub slot_context: i64,
     pub restored: bool,
     pub vision_slices: i64,
@@ -113,6 +114,7 @@ impl LiveRequest {
             paused_since: None,
             admitted_at: 0.0,
             prefilled: 0,
+            prefix_cut: 0,
             slot_context: 0,
             restored: false,
             vision_slices: 0,
@@ -207,10 +209,10 @@ pub struct Batch {
     /// id(job) -> (first refusal, next open)
     pub compile_waits: HashMap<usize, (f64, f64)>,
     pub queued_polls: HashMap<usize, f64>,
-    /// Entries that left self.active during the current command (Python keeps the object alive in _prefill).
-    pub detached: IndexMap<u64, LiveRequest>,
     pub next_id: u128,
     pub prefill_rows: Option<i64>,
+    pub(super) prefix_grid: Option<usize>,
+    pub(super) prefix_waits: HashMap<usize, u64>,
     pub prefill_batch_op: bool,
     pub prefill_batch_rows: Option<i64>,
     pub prefill_rate: f64,
@@ -270,9 +272,10 @@ impl Batch {
             staging: HashMap::new(),
             compile_waits: HashMap::new(),
             queued_polls: HashMap::new(),
-            detached: IndexMap::new(),
             next_id: 1,
             prefill_rows: None,
+            prefix_grid: None,
+            prefix_waits: HashMap::new(),
             prefill_batch_op: false,
             prefill_batch_rows: None,
             prefill_rate: 1000.0,
@@ -334,11 +337,12 @@ impl Batch {
     }
 
     /// self.process.stdin.write(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
-    fn send(&self, payload: &Dict) -> SchedResult<()> {
-        let line = super::backend::dumps_line(&Value::Dict(payload.clone()), false).ok_or_else(|| {
-            SchedError::Other { kind: "ValueError".into(), at: "batch_backend.py: json.dumps".into() }
+    fn send(&self, payload: &Value) -> SchedResult<()> {
+        let line = super::backend::dumps_line(payload, false).ok_or_else(|| SchedError::Other {
+            kind: "ValueError".into(),
+            at: "batch_backend.py: json.dumps".into(),
         })?;
-        self.link.send(&line)
+        self.link.send_owned(line)
     }
 
     fn next(&self) -> SchedResult<Value> {
@@ -421,7 +425,7 @@ impl Batch {
             }
             seen.push(token.unwrap_or_default());
         } else if kind == Some("done") {
-            let seen = tokens.get(&id).cloned().unwrap_or_default();
+            let seen = tokens.get(&id).map_or(&[][..], Vec::as_slice);
             let stopped = seen.last().is_some_and(|last| entry.job.is_stop(*last));
             let done = entry.count + seen.len() as i64;
             let invalid = seen.is_empty()
@@ -470,15 +474,13 @@ impl Batch {
         finished: &IndexSet<u64>,
         dead: &IndexSet<u64>,
     ) -> SchedResult<()> {
-        if STEP_OPS.contains(&op) || op == "prefill_batch" {
-            let mut covered: IndexSet<u64> = tokens.keys().copied().collect();
-            covered.extend(dead.iter().copied());
-            let wanted: IndexSet<u64> = selected.iter().copied().collect();
-            if covered.len() != wanted.len() || !covered.iter().all(|id| wanted.contains(id)) {
-                return protocol("The engine omitted a batch token.");
-            }
+        // validate_event and check_dead already rejected IDs outside selected.
+        if (STEP_OPS.contains(&op) || op == "prefill_batch")
+            && selected.iter().any(|id| !tokens.contains_key(id) && !dead.contains(id))
+        {
+            return protocol("The engine omitted a batch token.");
         }
-        let mut terminal = IndexSet::new();
+        let mut terminal = 0;
         for (id, seen) in tokens {
             if dead.contains(id) {
                 continue;
@@ -486,10 +488,13 @@ impl Batch {
             let entry = self.entry(*id)?;
             let last = seen.last().copied().unwrap_or(-1);
             if entry.job.is_stop(last) || entry.count + seen.len() as i64 == entry.job.max_tokens() {
-                terminal.insert(*id);
+                if !finished.contains(id) {
+                    return protocol("The engine omitted a required completion event.");
+                }
+                terminal += 1;
             }
         }
-        if finished.len() != terminal.len() || !finished.iter().all(|id| terminal.contains(id)) {
+        if finished.len() != terminal {
             return protocol("The engine omitted a required completion event.");
         }
         Ok(())
@@ -505,7 +510,7 @@ impl Batch {
         &self,
         tokens: &IndexMap<u64, Vec<i64>>,
         op: &str,
-    ) -> SchedResult<IndexMap<u64, Arc<SchedJob>>> {
+    ) -> SchedResult<Vec<(u64, Arc<SchedJob>)>> {
         let asked: i64 = tokens
             .keys()
             .map(|id| match self.active.get(id) {
@@ -514,26 +519,32 @@ impl Batch {
             })
             .sum();
         let rows = pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams).min(asked);
-        let mut stepped = IndexMap::new();
+        let mut stepped = Vec::new();
         for (id, seen) in tokens {
-            let job = self.entry(*id)?.job.clone();
-            job.with_turn(|turn| {
-                let rounds = int_of(turn.get("spec_rounds")).unwrap_or(0);
-                turn.insert("spec_rounds".into(), Value::Int(rounds + 1));
-                let round_tokens = int_of(turn.get("round_tokens")).unwrap_or(0);
-                turn.insert("round_tokens".into(), Value::Int(round_tokens + seen.len() as i64));
+            let job = &self.entry(*id)?.job;
+            let log_decode = job.with_turn(|turn| {
+                for (key, increment) in [("spec_rounds", 1), ("round_tokens", seen.len() as i64)] {
+                    if let Some(value) = turn.get_mut(key) {
+                        *value = Value::Int(int_of(Some(value)).unwrap_or(0) + increment);
+                    } else {
+                        turn.insert(key.into(), Value::Int(increment));
+                    }
+                }
                 lines::count_pass(turn, tokens.len() as i64, rows);
+                job.after.is_some() || turn.get("speculative").is_some_and(Value::truthy)
             });
-            stepped.insert(*id, job);
+            if log_decode {
+                stepped.push((*id, job.clone()));
+            }
         }
         Ok(stepped)
     }
 
     /// server/batch_backend.py: _decode_lines. The live crucible_decode lines after a step or pass.
-    fn decode_lines(&self, stepped: &IndexMap<u64, Arc<SchedJob>>, finished: &IndexSet<u64>) {
+    fn decode_lines(&self, stepped: &[(u64, Arc<SchedJob>)], finished: &IndexSet<u64>, dead: &IndexSet<u64>) {
         let mut t = None;
         for (id, job) in stepped {
-            if finished.contains(id) || job.is_cancelled() {
+            if finished.contains(id) || dead.contains(id) || job.is_cancelled() {
                 continue;
             }
             let owner = job.after.as_ref().unwrap_or(job);
@@ -557,13 +568,18 @@ impl Batch {
 
     /// server/batch_backend.py: _publish. Deliver one command's (or one pass's) events; release its finished and
     /// dead turns.
-    fn publish(&mut self, events: &[Value], finished: &IndexSet<u64>, dead: &IndexSet<u64>) -> SchedResult<()> {
+    fn publish(
+        &mut self,
+        events: impl IntoIterator<Item = Value>,
+        finished: &IndexSet<u64>,
+        dead: &IndexSet<u64>,
+    ) -> SchedResult<()> {
         for event in events {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
-            let kind = str_of(event, "event").unwrap_or_default().to_string();
+            let kind = str_of(&event, "event").unwrap_or_default();
             let mono = self.mono();
             let entry = self.entry_mut(id)?;
-            match kind.as_str() {
+            match kind {
                 "opened" => {
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
@@ -574,7 +590,8 @@ impl Batch {
                         }
                     }
                     if let Some(slices) = int_of(event.get("vision_slices")) {
-                        if (0..=1 << 20).contains(&slices) && entry.job.payload.get("images").is_some_and(Value::truthy)
+                        if (0..=1 << 20).contains(&slices)
+                            && entry.job.payload.fields.get("images").is_some_and(Value::truthy)
                         {
                             entry.vision_slices = slices;
                         }
@@ -590,7 +607,7 @@ impl Batch {
                         entry.capped_at = Some(mono);
                     }
                     let job = entry.job.clone();
-                    let stamped = self.shared.stamp(&job, event.clone());
+                    let stamped = self.shared.stamp(&job, event);
                     self.deliver(&job, stamped)?;
                 }
                 "error" => {
@@ -600,7 +617,9 @@ impl Batch {
                 }
                 _ => {
                     let job = entry.job.clone();
-                    let mut done = event.as_dict().cloned().unwrap_or_default();
+                    let Value::Dict(mut done) = event else {
+                        return protocol("The engine returned a non-object batch event.");
+                    };
                     done.insert("slot_context".into(), Value::Int(entry.slot_context));
                     let stamped = self.shared.stamp(&job, Value::Dict(done));
                     self.deliver(&job, stamped)?;
@@ -630,9 +649,14 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _reported_rows
-    fn reported_rows(&mut self, id: u64, cursor: Option<&Value>) -> SchedResult<i64> {
+    fn reported_rows(&mut self, id: u64, cursor: Option<&Value>, emitted: bool) -> SchedResult<i64> {
         let entry = self.entry(id)?;
         match int_of(cursor) {
+            // An exact cache hit can emit the first token from saved logits without computing a row.
+            Some(c) if entry.restored && emitted && c == entry.prefilled && c == entry.job.ids_len() => {
+                self.prefill_cursor = Some(c);
+                Ok(0)
+            }
             Some(c) if entry.prefilled < c && c <= entry.job.ids_len() => {
                 let rows = c - entry.prefilled;
                 self.prefill_cursor = Some(c);
@@ -645,11 +669,20 @@ impl Batch {
     /// server/batch_backend.py: _command. Run one engine command and return its (start, end) server times. An
     /// interleaved prefill first returns verify passes for its decoders, each ended by a batch_part event.
     pub fn command(&mut self, payload: Dict, rows: Option<i64>) -> SchedResult<(f64, f64)> {
+        self.run_command(payload, rows, None)
+    }
+
+    fn run_command(
+        &mut self,
+        payload: Dict,
+        rows: Option<i64>,
+        open: Option<&super::payload::Prompt>,
+    ) -> SchedResult<(f64, f64)> {
         if let Some(stub) = self.command_stub.as_mut() {
             return Ok(stub(&payload, rows));
         }
-        let op = payload.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
-        let op = op.as_str();
+        let payload = Value::Dict(payload);
+        let op = payload.get("op").and_then(Value::as_str).unwrap_or_default();
         let list = |key: &str| -> Vec<u64> {
             payload
                 .get(key)
@@ -665,7 +698,12 @@ impl Batch {
         };
         let mut decoders: Vec<u64> = if op == "prefill" { list("request_ids") } else { vec![] };
         let start = self.now();
-        self.send(&payload)?;
+        if let Some(prompt) = open {
+            let id = request_id.expect("open has a request ID");
+            self.link.send_owned(format!(r#"{{"op":"open","request_id":{id},"request":{}}}"#, prompt.line()))?;
+        } else {
+            self.send(&payload)?;
+        }
         let mut events: Vec<Value> = vec![];
         let mut tokens: IndexMap<u64, Vec<i64>> = IndexMap::new();
         let (mut finished, mut dead) = (IndexSet::new(), IndexSet::new());
@@ -699,15 +737,12 @@ impl Batch {
                 if decoders.is_empty() || !events.is_empty() || str_of(&event, "op") != Some("verify_step") {
                     return protocol("The engine returned an unexpected decode pass boundary.");
                 }
-                let live = decoders.clone();
-                self.check_complete("verify_step", &live, &part_tokens, &part_finished, &part_dead)?;
+                self.check_complete("verify_step", &decoders, &part_tokens, &part_finished, &part_dead)?;
                 let stepped = self.count_rounds(&part_tokens, "verify_step")?;
-                self.publish(&part, &part_finished, &part_dead)?;
-                let mut ended = part_finished.clone();
-                ended.extend(part_dead.iter().copied());
-                self.decode_lines(&stepped, &ended);
+                self.publish(part.drain(..), &part_finished, &part_dead)?;
+                self.decode_lines(&stepped, &part_finished, &part_dead);
                 let end = self.now();
-                self.trace(part_start, end, "verify_step", sorted(live.iter().copied()), None, None);
+                self.trace(part_start, end, "verify_step", sorted(decoders.iter().copied()), None, None);
                 self.last_step = self.mono();
                 for id in part_tokens.keys() {
                     let last_step = self.last_step;
@@ -717,7 +752,6 @@ impl Batch {
                     }
                 }
                 decoders.retain(|id| !part_finished.contains(id) && !part_dead.contains(id));
-                part.clear();
                 part_tokens.clear();
                 part_finished.clear();
                 part_dead.clear();
@@ -788,8 +822,7 @@ impl Batch {
                 continue;
             }
             if id.is_some_and(|id| decoders.contains(&id)) && events.is_empty() {
-                let live = decoders.clone();
-                self.validate_event(&event, "verify_step", &live, &mut part_tokens)?;
+                self.validate_event(&event, "verify_step", &decoders, &mut part_tokens)?;
                 if kind == Some("done") {
                     let id = id.unwrap_or_default();
                     if !part_finished.insert(id) {
@@ -842,7 +875,7 @@ impl Batch {
             return protocol("The engine omitted a sequence lease.");
         }
         self.check_complete(op, &selected, &tokens, &finished, &dead)?;
-        let stepped = if STEP_OPS.contains(&op) { self.count_rounds(&tokens, op)? } else { IndexMap::new() };
+        let stepped = if STEP_OPS.contains(&op) { self.count_rounds(&tokens, op)? } else { Vec::new() };
         if op == "close" && !events.is_empty() {
             return protocol("The engine returned output after cancellation.");
         }
@@ -855,7 +888,7 @@ impl Batch {
                 0
             };
             if boundary.get("cursor").is_some() {
-                rows = Some(self.reported_rows(id, boundary.get("cursor"))?);
+                rows = Some(self.reported_rows(id, boundary.get("cursor"), tokens.contains_key(&id))?);
             } else if self.prefill_copied != 0 || self.entry(id)?.vision_slices != 0 {
                 rows = Some(0);
             }
@@ -884,10 +917,8 @@ impl Batch {
                 });
             }
         }
-        self.publish(&events, &finished, &dead)?;
-        let mut ended = finished.clone();
-        ended.extend(dead.iter().copied());
-        self.decode_lines(&stepped, &ended);
+        self.publish(events, &finished, &dead)?;
+        self.decode_lines(&stepped, &finished, &dead);
         Ok((start, end))
     }
 
@@ -896,7 +927,6 @@ impl Batch {
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: _release"))?;
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
-        self.detached.insert(id, entry);
         Ok(())
     }
 
@@ -987,6 +1017,9 @@ impl Batch {
                     Some(slot) => slot_context = Some(slot),
                     None => continue,
                 }
+                if self.wait_for_prefix(&job) {
+                    continue;
+                }
                 // The disk read runs before the open, so the open restores from memory (FIFO: later turns wait too).
                 let position = self.position(&job);
                 if self.state_disk && !self.staged(&job, STAGE_POLL_SECONDS, true, position, true)? {
@@ -998,12 +1031,12 @@ impl Batch {
                 self.queued_polls.remove(&job.key());
             }
             self.take_waiting(&job);
-            self.shared.add_pending(-job.ids_len());
             let Some(slot) = slot_context else {
+                self.shared.add_pending(-job.ids_len());
                 self.forget_job(&job);
                 return Ok(true);
             };
-            return self.open(&job, slot);
+            return self.open_waiting(&job, slot);
         }
         Ok(false)
     }
@@ -1037,7 +1070,6 @@ impl Batch {
             return Ok(());
         }
         self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
-        self.shared.add_pending(job.ids_len());
         self.waiting.push_front(job);
         Ok(())
     }
@@ -1045,6 +1077,7 @@ impl Batch {
     /// server/batch_backend.py: _forget_job
     pub fn forget_job(&mut self, job: &Arc<SchedJob>) {
         self.compile_waits.remove(&job.key());
+        self.prefix_waits.remove(&job.key());
         if self.state_disk {
             self.staging.remove(&job.key());
             self.queued_polls.remove(&job.key());
@@ -1057,7 +1090,7 @@ impl Batch {
     /// server/batch_backend.py: _stageable
     fn stageable(&self, job: &SchedJob) -> bool {
         !job.is_cancelled()
-            && job.payload.get("cache_control").and_then(Value::as_str) == Some("auto")
+            && job.payload.fields.get("cache_control").and_then(Value::as_str) == Some("auto")
             && job.ids_len() >= self.stage_min_tokens
     }
 
@@ -1078,7 +1111,7 @@ impl Batch {
                 >= STAGE_REFRESH_SECONDS
             {
                 let tag = self.job_tag(&job);
-                let reply = self.stage(&job.payload, position, false, tag)?;
+                let reply = self.stage_request(&job.payload, position, false, tag)?;
                 if reply.tag != 0 {
                     job.turn_set("state_disk_tag", Value::Int(reply.tag));
                 }
@@ -1129,7 +1162,7 @@ impl Batch {
         };
         if due {
             let tag = self.job_tag(job);
-            let reply = self.stage(&job.payload, position, read, tag)?;
+            let reply = self.stage_request(&job.payload, position, read, tag)?;
             if let Some(best) = reply.best {
                 job.turn_set("stage_best_tokens", Value::Int(best));
             }
@@ -1219,6 +1252,33 @@ impl Batch {
         self.stage_jobs
     }
 
+    fn stage_request(
+        &mut self,
+        request: &super::payload::Payload,
+        position: i64,
+        read: bool,
+        job: i64,
+    ) -> SchedResult<StageReply> {
+        use std::fmt::Write;
+        if let Some(prompt) = request.prompt.as_ref().filter(|_| self.stage_stub.is_none()) {
+            let mut line = String::with_capacity(prompt.line().len() + 128);
+            write!(line, r#"{{"op":"stage","request":{}"#, prompt.line()).expect("string write");
+            if position != 0 {
+                write!(line, r#","position":{position}"#).expect("string write");
+            }
+            if !read {
+                line.push_str(r#","read":0"#);
+            }
+            if job != 0 {
+                write!(line, r#","job":{job}"#).expect("string write");
+            }
+            line.push('}');
+            self.link.send_owned(line)?;
+            return self.stage_reply();
+        }
+        self.stage(request, position, read, job)
+    }
+
     /// server/batch_backend.py: _stage. One stage command (no device work).
     pub fn stage(&mut self, request: &Dict, position: i64, read: bool, job: i64) -> SchedResult<StageReply> {
         if let Some(stub) = self.stage_stub.as_mut() {
@@ -1234,7 +1294,11 @@ impl Batch {
         if job != 0 {
             command.insert("job".into(), Value::Int(job));
         }
-        self.send(&command)?;
+        self.send(&Value::Dict(command))?;
+        self.stage_reply()
+    }
+
+    fn stage_reply(&mut self) -> SchedResult<StageReply> {
         let mut staged: Option<StageReply> = None;
         loop {
             let event = self.next()?;
@@ -1285,6 +1349,16 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _open
+    fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
+        // A submitter can run while open waits on the engine. Keep the reservation until we know
+        // whether compile_pending put this job back at the front. Never hold the lock over I/O.
+        let result = self.open(job, slot_context);
+        if !self.waiting.front().is_some_and(|head| Arc::ptr_eq(head, job)) {
+            self.shared.add_pending(-job.ids_len());
+        }
+        result
+    }
+
     pub fn open(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
@@ -1299,7 +1373,10 @@ impl Batch {
             at: "batch_backend.py: free_contexts.remove".into(),
         })?;
         self.free_contexts.remove(index);
+        self.prefix_waits.remove(&job.key());
+        let (cut, upgraded_shared) = self.plan_prefix(job);
         let mut entry = LiveRequest::new(job.clone());
+        entry.prefix_cut = cut;
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
         self.active.insert(id, entry);
@@ -1317,9 +1394,14 @@ impl Batch {
             turn.insert("queued".into(), Value::Bool(submit.is_some_and(|s| now - s > QUEUED_SECONDS)));
         });
         self.sync_count();
-        let payload =
-            crate::dict! {"op" => "open", "request_id" => id_value(id), "request" => Value::Dict(job.payload.clone())};
-        self.command(payload, None)?;
+        let mut payload = crate::dict! {"op" => "open", "request_id" => id_value(id)};
+        let upgraded = upgraded_shared.map(|n| job.payload.with_shared_prefix(n));
+        let request = upgraded.as_ref().unwrap_or(&job.payload);
+        let prompt = request.prompt.as_ref().filter(|_| self.command_stub.is_none());
+        if prompt.is_none() {
+            payload.insert("request".into(), Value::Dict((**request).clone()));
+        }
+        self.run_command(payload, None, prompt)?;
         Ok(true)
     }
 
@@ -1420,7 +1502,6 @@ impl Batch {
                 };
                 self.kept.shift_remove(&key);
                 self.take_waiting(&follow);
-                self.shared.add_pending(-follow.ids_len());
                 self.free_contexts.push(slot_context);
                 if !self.free_contexts.contains(&chosen) {
                     // Engine FreeSlot picks a kept slot of another class; swap that kept entry to slot_context.
@@ -1432,7 +1513,7 @@ impl Batch {
                         self.free_contexts.push(chosen);
                     }
                 }
-                return self.open(&follow, chosen);
+                return self.open_waiting(&follow, chosen);
             }
         }
         Ok(false)
@@ -1443,11 +1524,9 @@ impl Batch {
     /// server/batch_backend.py: _ready. The ready decoders with output room; a paused client that stays full for
     /// output_timeout gets the terminal error and its job is cancelled.
     pub fn ready(&mut self) -> SchedResult<Vec<u64>> {
-        let mut ready = vec![];
+        let mut ready = Vec::with_capacity(self.active.len());
         let now = self.mono();
-        let ids: Vec<u64> = self.active.keys().copied().collect();
-        for id in ids {
-            let entry = &self.active[&id];
+        for (&id, entry) in &mut self.active {
             if entry.job.is_cancelled() {
                 continue;
             }
@@ -1455,18 +1534,18 @@ impl Batch {
             let room = if Self::speculative(entry) { self.spec_span + 1 } else { 3 };
             let events = &entry.job.events;
             if events.qsize() + room <= events.maxsize() {
-                let entry = self.entry_mut(id)?;
                 entry.paused_since = None;
                 if entry.ready {
                     ready.push(id);
                 }
             } else if entry.paused_since.is_none() {
-                self.entry_mut(id)?.paused_since = Some(now);
+                entry.paused_since = Some(now);
             } else if entry.paused_since.is_some_and(|since| now - since >= self.output_timeout) {
                 // Two slots stay free while paused, so the terminal error needs no network wait.
-                let job = entry.job.clone();
-                self.deliver(&job, error_event(OUTPUT_TIMED_OUT))?;
-                job.cancel_job();
+                if !self.shared.try_deliver(&entry.job, error_event(OUTPUT_TIMED_OUT)) {
+                    return protocol("The batch output queue exceeded its reserved capacity.");
+                }
+                entry.job.cancel_job();
             }
         }
         Ok(ready)
@@ -1496,21 +1575,13 @@ impl Batch {
         encoder_rows(entry.vision_slices, self.encoder_slice_seconds, self.prefill_rate)
     }
 
-    /// The entry of a request, also when the command released it (Python's _prefill keeps the object).
-    fn any_entry_mut(&mut self, id: u64) -> SchedResult<&mut LiveRequest> {
-        if self.active.contains_key(&id) {
-            return self.entry_mut(id);
-        }
-        self.detached.get_mut(&id).ok_or_else(|| key_error("batch_backend.py: _prefill entry"))
-    }
-
     /// server/batch_backend.py: _prefill. One prompt chunk (or one encoder slice), with the decoders that can decode
     /// inside it.
     pub fn prefill(&mut self, id: u64) -> SchedResult<()> {
-        self.detached.clear();
-        let (total, prefilled) = {
+        // A terminal reply releases its job immediately. Only these scalars feed the rate estimate.
+        let (total, prefilled, head, vision_slices) = {
             let entry = self.entry(id)?;
-            (entry.job.ids_len(), entry.prefilled)
+            (entry.job.ids_len(), entry.prefilled, entry.restored, entry.vision_slices)
         };
         let mut rows = 0;
         if let Some(grid) = self.prefill_rows {
@@ -1549,14 +1620,15 @@ impl Batch {
         }
         let measured = self.prefill_cursor.is_some();
         let alive = self.active.contains_key(&id);
-        let entry_prefilled = self.any_entry_mut(id)?.prefilled;
         if let Some(cursor) = self.prefill_cursor {
-            rows = cursor - entry_prefilled;
+            rows = cursor - prefilled - self.prefill_copied;
         } else if self.prefill_copied != 0 {
             rows = 0; // the copy already moved the progress (_copied_rows)
-        } else if self.any_entry_mut(id)?.vision_slices != 0 {
-            // No cursor from an engine that reports slices: the command ran one encoder slice and no prompt row.
-            self.any_entry_mut(id)?.vision_slices -= 1;
+        } else if vision_slices != 0 {
+            // A command without a cursor ran one encoder slice and no prompt row.
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.vision_slices -= 1;
+            }
             rows = 0;
             // One slice, about 76 ms. A command with decoders attached or a failed slice is no slice time (review-vs).
             if elapsed > 0.0 && decoders.is_empty() && alive {
@@ -1564,11 +1636,10 @@ impl Batch {
                 self.encoder_slice_seconds = 0.7 * self.encoder_slice_seconds + 0.3 * sample;
             }
         }
-        let entry = self.any_entry_mut(id)?;
-        entry.prefilled += rows;
-        let head = std::mem::replace(&mut entry.restored, false);
-        let (job, done) = (entry.job.clone(), entry.prefilled);
-        if alive {
+        if let Some(entry) = self.active.get_mut(&id) {
+            entry.prefilled += rows;
+            entry.restored = false;
+            let (job, done) = (entry.job.clone(), entry.prefilled);
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
             let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
             let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
@@ -1620,7 +1691,7 @@ impl Batch {
             || entry.restored
             || entry.vision_slices != 0
             || entry.job.after.is_some()
-            || entry.job.payload.get("images").is_some_and(Value::truthy)
+            || entry.job.payload.fields.get("images").is_some_and(Value::truthy)
         {
             return None;
         }
@@ -1638,10 +1709,15 @@ impl Batch {
         let Some(target_rows) = self.active.get(&target).and_then(|e| self.prefill_batch_eligible(e)) else {
             return Ok(vec![]);
         };
-        if !self.interleave_decoders(target, target_rows)?.is_empty() {
+        let mut row_budget = self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096));
+        // A multi-slot prefill cannot run decode passes. Bound the whole command, even when a peer
+        // has room for one step but not for all the passes of an interleaved chunk.
+        if self.prefill_interleave != 0 && !self.ready()?.is_empty() {
+            row_budget = row_budget.min(self.interleave_min_rows - 1);
+        }
+        if target_rows >= row_budget {
             return Ok(vec![]);
         }
-        let row_budget = self.prefill_batch_rows.filter(|r| *r >= grid).unwrap_or_else(|| grid.min(4096));
         let slot_cap = (self.streams.max(1) as usize).min(32);
         let mut others: Vec<(i64, f64, u64)> = pending
             .iter()
@@ -1668,7 +1744,6 @@ impl Batch {
 
     /// Runs one multi-slot short-prefill batch command over `ids` (all single-chunk cold short prompts).
     pub fn prefill_batch(&mut self, ids: &[u64]) -> SchedResult<()> {
-        self.detached.clear();
         let mut planned: Vec<(u64, i64)> = Vec::with_capacity(ids.len());
         let mut total_rows = 0i64;
         for &id in ids {
@@ -1697,12 +1772,10 @@ impl Batch {
             });
         }
         for (id, rows) in planned {
-            let alive = self.active.contains_key(&id);
-            let entry = self.any_entry_mut(id)?;
-            entry.prefilled += rows;
-            entry.restored = false;
-            let (job, done) = (entry.job.clone(), entry.prefilled);
-            if alive {
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.prefilled += rows;
+                entry.restored = false;
+                let (job, done) = (entry.job.clone(), entry.prefilled);
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
                 let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
                 self.emit(&line);
@@ -1788,7 +1861,11 @@ impl Batch {
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         let mut progress = self.cancelled()?;
-        while self.admit()? {
+        // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
+        for _ in 0..WAITING_LIMIT {
+            if !self.admit()? {
+                break;
+            }
             progress = true;
         }
         self.sync_count();
@@ -1807,7 +1884,7 @@ impl Batch {
         self.active.clear();
         self.waiting.clear();
         self.shared.jobs.drain();
-        admission.0 = 0;
+        admission.pending = 0;
         drop(admission);
         self.kept.clear();
         self.free_contexts = self.expected_contexts.clone();

@@ -77,22 +77,25 @@ struct Inkling2Weights {
   std::vector<LayerWeights> layers;
 };
 
-// Loads a dense F32/BF16/F16 checkpoint (with raw Thinking Machines keys) into FP32 Inkling2Weights.
-inline Inkling2Weights LoadDenseWeights(st::Checkpoint& ck, const Inkling2Geometry& g) {
+// Packed matrices stay in the checkpoint until the device upload. In particular,
+// expanding every expert on the host would exhaust shared memory on Mini.
+inline Inkling2Weights LoadFloatWeights(st::Checkpoint& ck, const Inkling2Geometry& g, const PackSummary& pack) {
   Inkling2Weights w;
   w.geom = g;
   const size_t D = size_t(g.hidden);
-  w.embed = LoadTensorF32(ck, "model.llm.embed.weight", size_t(g.vocab) * D);
+  if (!pack.quantized_embed) w.embed = LoadTensorF32(ck, "model.llm.embed.weight", size_t(g.vocab) * D);
   w.embed_norm = LoadTensorF32(ck, "model.llm.embed_norm.weight", D);
   w.final_norm = LoadTensorF32(ck, "model.llm.norm.weight", D);
   w.output_query = LoadTensorF32(ck, "model.llm.attn_res.output_query", D);
 
-  const st::TensorInfo uh = detail::RequireTensor(ck, "model.llm.unembed.weight");
-  if (uh.shape.size() != 2 || uh.shape[0] < g.unpadded_vocab || uh.shape[1] != g.hidden) {
-    throw std::runtime_error("inkling2: unembed.weight shape mismatch");
+  if (!pack.unembed_k && !pack.bf16_head) {
+    const st::TensorInfo uh = detail::RequireTensor(ck, "model.llm.unembed.weight");
+    if (uh.shape.size() != 2 || uh.shape[0] < g.unpadded_vocab || uh.shape[1] != g.hidden) {
+      throw std::runtime_error("inkling2: unembed.weight shape mismatch");
+    }
+    auto full_unembed = LoadTensorF32(ck, "model.llm.unembed.weight", size_t(uh.shape[0]) * D);
+    w.unembed.assign(full_unembed.begin(), full_unembed.begin() + ptrdiff_t(size_t(g.unpadded_vocab) * D));
   }
-  auto full_unembed = LoadTensorF32(ck, "model.llm.unembed.weight", size_t(uh.shape[0]) * D);
-  w.unembed.assign(full_unembed.begin(), full_unembed.begin() + ptrdiff_t(size_t(g.unpadded_vocab) * D));
 
   if (g.loop_passes > 1) {
     const auto q_mlp = LoadTensorF32(ck, "model.llm.middle_cycle_cross_pass_queries", size_t(2 * g.LoopLen()) * D);
@@ -115,12 +118,14 @@ inline Inkling2Weights LoadDenseWeights(st::Checkpoint& ck, const Inkling2Geomet
       const std::string qn = "model.llm.attn_res.attn_queries." + std::to_string(AttnQueryIndexForLayer(l));
       lw.attn_query = LoadTensorF32(ck, qn, lw.is_full ? 3 * D : D);
     }
-    lw.wq = LoadTensorF32(ck, lp + "attn.wq_du.weight", q_dim * D);
-    lw.wk = LoadTensorF32(ck, lp + "attn.wk_dv.weight", kv_dim * D);
-    lw.wv = LoadTensorF32(ck, lp + "attn.wv_dv.weight", kv_dim * D);
-    lw.wo = LoadTensorF32(ck, lp + "attn.wo_ud.weight", D * q_dim);
-    lw.gate_attn = LoadTensorF32(ck, lp + "attn.gate_attn.weight", q_dim * D);
-    lw.wr = LoadTensorF32(ck, lp + "attn.wr_du.weight", r_dim * D);
+    if (pack.format != PackFormat::kExl3Mul1) {
+      lw.wq = LoadTensorF32(ck, lp + "attn.wq_du.weight", q_dim * D);
+      lw.wk = LoadTensorF32(ck, lp + "attn.wk_dv.weight", kv_dim * D);
+      lw.wv = LoadTensorF32(ck, lp + "attn.wv_dv.weight", kv_dim * D);
+      lw.wo = LoadTensorF32(ck, lp + "attn.wo_ud.weight", D * q_dim);
+      lw.gate_attn = LoadTensorF32(ck, lp + "attn.gate_attn.weight", q_dim * D);
+      lw.wr = LoadTensorF32(ck, lp + "attn.wr_du.weight", r_dim * D);
+    }
     lw.sink_proj = LoadTensorF32(ck, lp + "attn.attn_sink_proj.weight", size_t(g.q_heads) * D);
     lw.q_clip_s = LoadTensorF32(ck, lp + "attn.q_l2_clip.scale", q_dim);
     lw.rel_clip_s = LoadTensorF32(ck, lp + "attn.rel_l2_clip.scale", r_dim);
@@ -145,11 +150,13 @@ inline Inkling2Weights LoadDenseWeights(st::Checkpoint& ck, const Inkling2Geomet
     lw.router_w = LoadTensorF32(ck, lp + "mlp.gate.weight", size_t(g.n_experts) * D);
     lw.router_bias = LoadTensorF32(ck, lp + "mlp.gate.bias", size_t(g.n_experts));
 
-    const size_t w13_elems = size_t(g.n_experts) * size_t(2 * g.moe_inter) * D;
-    const auto w13_raw = LoadTensorF32(ck, lp + "mlp.experts.w13_weight", w13_elems);
-    lw.gate_up.resize(w13_elems);
-    DeinterleaveGateUp(w13_raw.data(), g.n_experts, 2 * g.moe_inter, g.hidden, lw.gate_up.data());
-    lw.down = LoadTensorF32(ck, lp + "mlp.experts.w2_weight", size_t(g.n_experts) * D * size_t(g.moe_inter));
+    if (pack.format == PackFormat::kDenseBf16) {
+      const size_t w13_elems = size_t(g.n_experts) * size_t(2 * g.moe_inter) * D;
+      const auto w13_raw = LoadTensorF32(ck, lp + "mlp.experts.w13_weight", w13_elems);
+      lw.gate_up.resize(w13_elems);
+      DeinterleaveGateUp(w13_raw.data(), g.n_experts, 2 * g.moe_inter, g.hidden, lw.gate_up.data());
+      lw.down = LoadTensorF32(ck, lp + "mlp.experts.w2_weight", size_t(g.n_experts) * D * size_t(g.moe_inter));
+    }
 
     if (lw.is_loop) {
       auto load_ctrl = [&](const char* tag, MessageGateWeights& mg) {
@@ -165,6 +172,10 @@ inline Inkling2Weights LoadDenseWeights(st::Checkpoint& ck, const Inkling2Geomet
     }
   }
   return w;
+}
+
+inline Inkling2Weights LoadDenseWeights(st::Checkpoint& ck, const Inkling2Geometry& g) {
+  return LoadFloatWeights(ck, g, PackSummary{});
 }
 
 namespace ops {

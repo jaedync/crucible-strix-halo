@@ -18,6 +18,9 @@
 #include "../runtime/draft_policy.h"
 #include "../runtime/draft_stop.h"
 #include "../runtime/draft_value.h"
+#ifndef QWEN4_MODEL_TARGET
+#include "../runtime/sampling_shortlist.h"
+#endif
 #include "../runtime/prefill_rows.h"
 #include "../switches.h"
 #include "../runtime/constraint_vocab.h"
@@ -521,20 +524,24 @@ class BatchPrefixCache {
     cut_->position = position;
     cut_->saved_bytes = offset;
     cut_->pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
+    cut_->kv_layout = ConversationStateIO::StateKvLayout(engine_.ActiveSequence());
     return copies;
   }
   // x4-tail: a slot frontier from the cut buffer, the bytes that checkpoint_save would copy at the cut.
   void CutSave(SlotCheckpointIO::Buffer& buffer) {
     size_t used = 0;
     for (const auto& span : SlotCheckpointIO::Spans(engine_.ActiveSequence(), cut_->position)) used += span.bytes;
-    if (used != cut_->saved_bytes || cut_->pool_bf16 != ConversationStateIO::StatePoolBf16(engine_.ActiveSequence()))
+    if (used != cut_->saved_bytes || cut_->pool_bf16 != ConversationStateIO::StatePoolBf16(engine_.ActiveSequence()) ||
+        cut_->kv_layout != ConversationStateIO::StateKvLayout(engine_.ActiveSequence()))
       throw std::runtime_error("snapshot state layout changed");
     if (used > buffer.bytes - buffer.tail) throw std::logic_error("slot checkpoint buffer is too small");
+    buffer.saved_bytes = 0;
     HIP_OK(hipMemcpyAsync(buffer.device, cut_->device, used, hipMemcpyDeviceToDevice, 0));
     buffer.position = cut_->position;
     buffer.retained = cut_->retained;
     buffer.saved_bytes = used;
     buffer.pool_bf16 = cut_->pool_bf16;
+    buffer.kv_layout = cut_->kv_layout;
   }
   // Fix A: the MTP carry of a point's last row sits after the spans (SlotCheckpointIO::Bytes is their largest size).
   static constexpr size_t kCarryBytes = BatchMtpSlots::kCarryFloats * sizeof(float);
@@ -586,6 +593,7 @@ class BatchPrefixCache {
     options.block_head_bytes = ConversationStateIO::HeadBytes(engine_.ActiveSequence());
     options.block_tail_bytes = ConversationStateIO::kTailBytes;
     options.qsa_pool_bf16 = ConversationStateIO::StatePoolBf16(engine_.ActiveSequence());
+    options.kv_layout = ConversationStateIO::StateKvLayout(engine_.ActiveSequence());
     auto disk = std::make_unique<crucible::BatchDiskTier<ConversationSnapshot>>(std::move(options),
                                                                                 engine_.ActiveSequence().compact_state);
     if (!disk->Enabled()) return;
@@ -1235,13 +1243,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
       states_.erase(id);
     };
     hooks.commit = [this](uint64_t id, int last) { return Commit(states_.at(id), last); };
-    // Grouped MTP passes for greedy requests in packed verification.
+    // Grouped proposals only. Accept still applies each request's target sampling law.
     hooks.propose_all = [this](const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                const std::vector<size_t>& remaining, const std::vector<uint64_t>& position,
                                const std::vector<int>& cap) { return ProposeAll(ids, last, remaining, position, cap); };
     hooks.want = [this](uint64_t id, int last) {
       const State& s = states_.at(id);
-      if (s.mtp_off || s.history.Empty() || s.history.Back() != last) return 0;
+      if ((s.mtp_off && !s.dflash) || s.history.Empty() || s.history.Back() != last) return 0;
       return int(Lookup(s, std::max(s.spec, s.lookup)).size());
     };
     hooks.propose = [this](uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
@@ -1251,7 +1259,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     };
     hooks.accept = [this](uint64_t id, int first, std::span<const int> greedy) {
       settle_.push_back(id);
-      return Accept(states_.at(id), first, greedy);
+      return Accept(states_.at(id), first, greedy, false, true);
     };
     hooks.settle = [this] {
       // Flushes overwrite the residual rows, so they wait until every request has read its rows of the pass.
@@ -1301,12 +1309,17 @@ class BatchSpecDecoder : public BatchMtpSlots {
     size_t base = 0;         // stream length before the verify rows
     uint64_t next = 0;       // absolute position of the first verified token (keyed law)
     bool consumed = false;   // drafting fed the pending pairs to the MTP
+    bool packed_draw = false;  // defer target logits until a verified row needs them
     bool lookup = false;     // the drafts are copied history tokens
   };
   struct State {
     int slot = 0, spec = 0, mpos = 0, replay = 0, lookup = 0, lookup_min = 8;
     float draft_q = 0;
     bool have_carry = false;
+    bool dflash = false;
+#ifdef QWEN4_MODEL_TARGET
+    std::optional<qwen4::DFlashSelection> paired;
+#endif
     // Set when the draft depth bound reaches zero: later steps are plain rows, and packed rows skip the catch-up.
     bool mtp_off = false;
     // Set when high-concurrency pure AR skipped MTP warm-up or Flush(); reset MTP cleanly before drafting resumes.
@@ -1372,6 +1385,19 @@ class BatchSpecDecoder : public BatchMtpSlots {
     state.tally.detail = r.draft_detail != 0;
     state.grammar = r.grammar;
     if (r.lookup) { state.history = crucible::LookupIndex(r.lookup_min); state.history.Append(r.ids); }
+#ifdef QWEN4_MODEL_TARGET
+    if (engine_.HasDFlash2()) {
+      // Checkpoints contain only the verified target. A fresh draft suffix cannot read a prior tenant's KV.
+      engine_.DFlashStart(slot, int(r.ids.size()));
+      state.dflash = true;
+      state.mtp_off = true;
+      state.value = false;
+      state.mtp_start = r.ids.size();
+      state.cached = cached;
+      states_[id] = std::move(state);
+      return;
+    }
+#endif
     state.mtp_start = DraftWarmupStart(r.ids.size(), r.mtp_prefix);
     const auto held = std::exchange(held_.at(size_t(slot)), std::nullopt);
     closed_.at(size_t(slot)).reset();
@@ -1395,6 +1421,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // the MTP calls, positions and carry rows are those of the launches without joins (each held one grid chunk of
   // warm-up rows at most).
   void Chunk(State& s, size_t start, int rows, bool bulk) {
+    if (s.dflash) return;
     if (!bulk || rows <= engine_.PrefillRows()) return ChunkRows(s, start, rows, bulk, 0);
     for (const auto& [offset, count] : crucible::PrefillGridPieces(rows, engine_.PrefillRows()))
       ChunkRows(s, start + size_t(offset), count, bulk, offset);
@@ -1438,6 +1465,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // Multi-slot prefill batch variant: copies only this span's warm_rows (<= 1024 <= PrefillRows()) from PrefillH(R).
   // When skip_warm is true (high-concurrency AR mode), copies only the final carry row and defers MTP reset until drafting resumes.
   void ChunkFromPromptStacks(State& s, size_t start, int rows, int offset, bool skip_warm) {
+    if (s.dflash) return;
     if (skip_warm) {
       engine_.CopyPrefillStacks(carry_[s.slot], offset + rows - 1, 1);
       s.have_carry = true;
@@ -1477,6 +1505,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   }
   void First(State& s, int token) {
     Emit(s, std::span<const int>(&token, 1));
+    if (s.dflash) return;
     // Pending trunk stacks pair with the exact tokens that follow them.
     Copy(stk_[s.slot], carry_[s.slot], kWide);
     s.ctoks.clear();
@@ -1572,7 +1601,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
   // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
   std::vector<int> Lookup(const State& s, int depth) const {
     if (!s.lookup || depth < 2) return {};
-    return s.history.Draft(std::min(s.lookup, depth));
+    return s.history.Continue(std::min(s.lookup, depth));
   }
   void Flush(State& s) {
     if (s.mtp_off || s.ctoks.size() <= size_t(kMaxRows)) return;
@@ -1671,6 +1700,50 @@ class BatchSpecDecoder : public BatchMtpSlots {
   }
   template <class Members, class F>
   decltype(auto) TimedShared(Members& members, F&& call) { return TimedShared(members, 0, members.size(), call); }
+#ifdef QWEN4_MODEL_TARGET
+  // With four decoders and a 16-row budget, each target span has room for at most
+  // three proposals. Reuse one weight read for two such requests, including their heads.
+  void PairDFlash(const std::vector<uint64_t>& ids, const std::vector<int>& last,
+                  const std::vector<size_t>& remaining, const std::vector<int>& cap) {
+    size_t pending = ids.size();
+    for (size_t i = 0; i < ids.size(); ++i) {
+      State& s = states_.at(ids[i]);
+      if (!s.dflash || !s.spec || remaining[i] < 2 || cap[i] < 1 || cap[i] >= qwen4::kDFlashHalf) continue;
+      // The server enables lookup by default. Only an actual copy displaces a draft.
+      if (s.lookup && Lookup(s, std::min(cap[i], crucible::DraftRoom(remaining[i]))).size() > 1) continue;
+      if (pending == ids.size()) {
+        pending = i;
+        continue;
+      }
+      State& other = states_.at(ids[pending]);
+      const auto start = std::chrono::steady_clock::now();
+      const auto blocks = engine_.DFlashPair(other.slot, last[pending], s.slot, last[i]);
+      const double share = HeadMs(start) / 2;
+      other.tally.Pass(share);
+      s.tally.Pass(share);
+      other.paired = blocks[0];
+      s.paired = blocks[1];
+      pending = ids.size();
+    }
+  }
+  void ProposeDFlash(State& s, Proposal& p, int last, size_t remaining, int cap) {
+    const auto paired = std::exchange(s.paired, std::nullopt);
+    const int room = std::min({cap, crucible::DraftRoom(remaining), engine_.Context() - int(p.base) - 1});
+    if (room <= 0) return;
+    auto drafts = Lookup(s, std::min(s.lookup, room));
+    p.lookup = drafts.size() > 1;
+    if (!p.lookup) {
+      if (!s.spec) return;
+      const auto block = paired ? *paired : Timed(s, [&] { return engine_.DFlashDraft(last, int(p.base), false); });
+      const int n = crucible::DFlashAdaptiveProposalCount(block.tokens.data(), block.margins.data(),
+                                                         int(block.tokens.size()), s.draft_q);
+      drafts.assign(block.tokens.begin(), block.tokens.begin() + std::min({n, s.spec, room}));
+    }
+    crucible::TrimDrafts(drafts, s.stops, room);
+    if (s.grammar) CutConstrained(s, drafts);
+    p.input.insert(p.input.end(), drafts.begin(), drafts.end());
+  }
+#endif
   // Drafts up to `cap` tokens (bounded as serial generation bounds them) and returns the verify rows: the
   // last emitted token, then the drafts. Mirrors one greedy RunGen iteration (lookup, overlap, and head_auto
   // off) or SampledGeneration::Serial and Step (without lookup or snapshots).
@@ -1684,6 +1757,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
     p.base = engine_.Length();
     p.next = next;
     s.ar_skip_flush = false;
+#ifdef QWEN4_MODEL_TARGET
+    if (s.dflash) ProposeDFlash(s, p, last, remaining, cap);
+#endif
     if (!s.mtp_off) {
       // A penalized greedy request drafts as a sampled one: its target token comes from the host's row.
       const bool sampled = s.ActiveSampling().HostDraw();
@@ -1699,8 +1775,19 @@ class BatchSpecDecoder : public BatchMtpSlots {
         const int copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap, room});
         if (s.lookup && (s.history.Empty() || s.history.Back() != last))
           throw std::logic_error("lookup history does not match the emitted tokens");
-        auto drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
-                              : GreedyDrafts(s, depth, copy_depth, p.lookup);
+        auto drafts = s.history.Direct(std::min(s.lookup, copy_depth));
+        if (!drafts.empty()) {
+          // A lead already in flight uses the same stream. The KV-only write supersedes it.
+          s.lead = 0;
+          const int rows = int(s.ctoks.size());
+          engine_.Mtp(stk_[s.slot], s.ctoks.data(), rows, s.mpos, false);
+          s.mpos += rows;
+          p.lookup = true;
+          crucible::TrimDrafts(drafts, s.stops, copy_depth);
+        } else {
+          drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
+                           : GreedyDrafts(s, depth, copy_depth, p.lookup);
+        }
         if (s.grammar) CutConstrained(s, drafts);
         p.input.insert(p.input.end(), drafts.begin(), drafts.end());
         p.consumed = true;
@@ -1711,9 +1798,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.proposal = p;
     return p.input;
   }
-  // Propose for several requests with grouped MTP passes: one pass for every greedy request's catch-up rows (split
-  // when they exceed eight rows), then one pass per chain level for the requests whose chain continues. The policy
-  // per request is GreedyDrafts' (lookup, draft_q or draft_value). Sampled requests propose alone.
+  // Group catch-up rows, then group each chain level. For Qwen4 batches, the device's greedy guesses can
+  // also propose for host draws. Only the target uses the request's seed, penalties and phase to emit tokens.
   std::vector<crucible::VerifySpan> ProposeAll(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap) {
@@ -1743,11 +1829,17 @@ class BatchSpecDecoder : public BatchMtpSlots {
       }
       return out;
     }
+#ifdef QWEN4_MODEL_TARGET
+    if (engine_.HasDFlash2()) PairDFlash(ids, last, remaining, cap);
+    const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
+#else
+    constexpr bool group_draws = false;
+#endif
     std::vector<Chain> chains;
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
       engine_.SelectStream(s.slot);
-      if (s.ActiveSampling().HostDraw() || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
+      if ((!group_draws && s.ActiveSampling().HostDraw()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
         out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i]), s.replay, 1};
         continue;
       }
@@ -1760,6 +1852,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       p.input = {last[i]};
       p.base = engine_.Length();
       p.next = position[i];
+      p.packed_draw = group_draws;
       s.proposal = p;
       FitMtp(s, int(s.ctoks.size()), std::max(s.spec, s.lookup));
       const int limit = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(p.base), s.mpos,
@@ -1811,7 +1904,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     constexpr float kWideChainMinYield = 0.22f;
     for (Chain& c : chains) {
       State& s = *c.s;
-      auto copied = Lookup(s, c.copy_depth);
+      auto copied = s.history.Continue(std::min(s.lookup, c.copy_depth), c.drafts.front());
       Proposal& p = s.proposal;
       if (copied.size() > 1 && copied.front() == c.drafts.front()) {
         p.lookup = true;
@@ -1820,12 +1913,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
         c.open = false;
       } else if (s.value) {
         const int bucket = crucible::DraftMarginBucket(c.margin);
-        const float pk = s.greedy_cal.P(bucket, 0);
+        const auto& cal = s.ActiveSampling().HostDraw() ? s.sampled_cal : s.greedy_cal;
+        const float pk = cal.P(bucket, 0);
         if (!c.value.Keep(costs_, pk)) { c.drafts.clear(); c.open = false; }
         else {
           c.value.Add(pk);
           s.buckets.push_back(bucket);
-          const float mean = s.greedy_cal.NextMean(1);
+          const float mean = cal.NextMean(1);
           const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
           c.open = c.depth > 1 && wide_ok && c.value.Try(costs_, mean);
         }
@@ -1864,13 +1958,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
           bool keep;
           if (s.value) {
             const int bucket = crucible::DraftMarginBucket(margin);
-            const float pk = s.greedy_cal.P(bucket, k);
+            const auto& cal = s.ActiveSampling().HostDraw() ? s.sampled_cal : s.greedy_cal;
+            const float pk = cal.P(bucket, k);
             keep = c.value.Keep(costs_, pk);
             if (keep) {
               c.value.Add(pk);
               s.buckets.push_back(bucket);
             }
-            const float mean = s.greedy_cal.NextMean(k + 1);
+            const float mean = cal.NextMean(k + 1);
             const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
             c.open = keep && k + 1 < c.depth && wide_ok && c.value.Try(costs_, mean);
           } else {
@@ -1909,8 +2004,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     std::vector<int> drafts{led ? Timed(s, [&] { return engine_.MtpLeadWait(epoch).token; })
                                 : Timed(s, [&] { return engine_.Mtp(stk, s.ctoks.data(), rc, s.mpos, true, false); })[rc - 1]};
     s.mpos += rc;
-    auto copied = Lookup(s, copy_depth);
-    if (copied.size() > 1 && copied.front() == drafts.front()) {
+    auto copied = s.history.Continue(std::min(s.lookup, copy_depth), drafts.front());
+    if (copied.size() > 1) {
       lookup = true;
       crucible::TrimDrafts(copied, s.stops, copy_depth);
       return copied;
@@ -1942,43 +2037,42 @@ class BatchSpecDecoder : public BatchMtpSlots {
   std::vector<int> SampledDrafts(State& s, int depth, int copy_depth, uint64_t next, bool& lookup) {
     float* stk = stk_[s.slot];
     const int rows = int(s.ctoks.size());
-    auto copied = Lookup(s, copy_depth);
     Timed(s, [&] { engine_.Mtp(stk, s.ctoks.data(), rows, s.mpos, true); });
     s.mpos += rows;
     // A penalized draft sees the emitted tokens and the drafts before it, as its verify row does (chain.Add).
     crucible::sampling::ProvisionalTokens chain(s.penalties);
     bool draft_thinking = s.in_thinking;
-    const auto draw = [&](const std::vector<float>& logits, const std::vector<int>& mapping, uint64_t position) {
+    const auto draw = [&](int count, uint64_t position) {
       const auto& active = crucible::sampling::ActiveSampling(s.sampling, s.output_sampling, draft_thinking);
-      const int token = crucible::sampling::Draw(logits, active, s.penalties, position, mapping);
-      if (draft_thinking && s.think_end_id >= 0 && token == s.think_end_id) draft_thinking = false;
-      return token;
+      const auto pick = crucible::SampledDraftPick(engine_, count, active, s.penalties, position);
+      if (draft_thinking && s.think_end_id >= 0 && pick.first == s.think_end_id) draft_thinking = false;
+      return pick;
     };
-    const auto [first_logits, first_mapping] = engine_.DraftLogits(rows);
-    std::vector<int> drafts{draw(first_logits, first_mapping, next)};
-    if (copied.size() > 1 && copied.front() == drafts.front()) {
+    const auto [first, margin] = draw(rows, next);
+    std::vector<int> drafts{first};
+    auto copied = s.history.Continue(std::min(s.lookup, copy_depth), first);
+    if (copied.size() > 1) {
       lookup = true;
       crucible::TrimDrafts(copied, s.stops, copy_depth);
       return copied;
     }
     if (s.value)
-      return ValueChain(s, s.sampled_cal, drafts.front(), SampledRawMargin(first_logits), depth, [&](int k, int previous) {
+      return ValueChain(s, s.sampled_cal, first, margin, depth, [&](int k, int previous) {
         CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
         Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &previous, 1, s.mpos + k - 1); });
         chain.Add(previous);
-        const auto [logits, mapping] = engine_.DraftLogits(1);
-        return std::pair<int, float>{draw(logits, mapping, next + uint64_t(k)), SampledRawMargin(logits)};
+        return draw(1, next + uint64_t(k));
       });
-    float confidence = SampledDepthConfidence(SampledRawMargin(first_logits));
+    float confidence = SampledDepthConfidence(margin);
     for (int k = 1; k < depth; ++k) {
       if (confidence * 0.75f < s.draft_q || crucible::IsStopToken(s.stops, drafts.back())) break;
       CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
       Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &drafts.back(), 1, s.mpos + k - 1); });
-      const auto [logits, mapping] = engine_.DraftLogits(1);
-      confidence *= SampledDepthConfidence(SampledRawMargin(logits));
-      if (confidence < s.draft_q) break;
       chain.Add(drafts.back());
-      drafts.push_back(draw(logits, mapping, next + drafts.size()));
+      const auto [token, next_margin] = draw(1, next + drafts.size());
+      confidence *= SampledDepthConfidence(next_margin);
+      if (confidence < s.draft_q) break;
+      drafts.push_back(token);
     }
     return drafts;
   }
@@ -2009,37 +2103,84 @@ class BatchSpecDecoder : public BatchMtpSlots {
     crucible::CutDrafts(*s.grammar, drafts);
     if (s.buckets.size() > drafts.size()) s.buckets.resize(drafts.size());
   }
+#ifndef QWEN4_MODEL_TARGET
+  // Only independent rows have one immutable sampling law for the entire span.
+  // A rejected draft ends the span, so never copy a fallback row after it.
+  std::vector<int> ShortlistVerify(const Proposal& p, int first, std::span<const int> greedy,
+                                   const sampling::Options& o) {
+    if (first < 0 || p.input.empty() || size_t(first) + p.input.size() > kPackedRows)
+      throw std::runtime_error("invalid sampling logit rows");
+    if (!shortlists_) shortlists_.reset(Scratch<sampling::Shortlist>(kPackedRows));
+    const auto rows = sampling::CollectShortlists(engine_.logits() + size_t(first) * kVocab, kVocab,
+                                                 greedy.first(p.input.size()), o, p.next, shortlists_.get());
+    engine_.CheckLogitRead();
+    return sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t r) {
+      if (auto token = sampling::ShortlistDraw(rows[r], o, p.next + r)) return *token;
+      return sampling::KeyedDraw(engine_.CopyLogits(1, first + int(r)), o, p.next + r, {});
+    });
+  }
+  struct FreeShortlists {
+    void operator()(sampling::Shortlist* p) const noexcept { HIP_OK_CLEANUP(hipFree(p)); }
+  };
+  std::unique_ptr<sampling::Shortlist, FreeShortlists> shortlists_;
+#endif
+
   // Verifies the proposal against its rows [first, first + rows) of the last pass. Greedy accepts the matching
   // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
   // always the target's. A proposal without drafts appends its row as a pending pair (call Flush after the pass).
-  std::vector<int> Accept(State& s, int first, std::span<const int> greedy, bool mtp_overlapped = false) {
+  std::vector<int> Accept(State& s, int first, std::span<const int> greedy, bool mtp_overlapped = false,
+                          [[maybe_unused]] bool packed = false) {
     const Proposal& p = s.proposal;
     const int depth = int(p.input.size()) - 1;
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
     std::vector<float> logits;
-    const bool sampled = s.ActiveSampling().HostDraw();
-    if (sampled) logits = engine_.CopyLogits(depth + 1, first);
+    const auto& o = s.ActiveSampling();
+    const bool sampled = o.HostDraw();
+    const bool independent = !s.grammar && !s.output_sampling && !o.Penalized() && o.temperature > 0;
     const size_t vocab = size_t(engine_.Vocabulary());
     const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
+    if (independent && sampling::UseShortlist(o)) {
+      auto compact = sampling::TargetCandidates(engine_, o, depth + 1, first);
+      if (!compact.empty()) {
+        verified = sampling::MatchAccept(std::span<const int>(p.input).subspan(1), nullptr, [&](size_t row) {
+          return sampling::FromShortlist(std::move(compact[row]), o).KeyedSample(o.seed, p.next + row);
+        });
+      }
+    }
+#ifndef QWEN4_MODEL_TARGET
+    else if (independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
+      verified = ShortlistVerify(p, first, greedy, o);
+    }
+#endif
+    // A rejected draft invalidates the rest of its span. Copy only rows that can change the winner.
+    const bool lazy_penalties = p.packed_draw && !s.grammar && o.temperature == 0;
+    if (sampled && !lazy_penalties && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
       verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
                                       copy_row, &s.penalties, &s.output_sampling, s.think_end_id, s.in_thinking);
-    } else {
+    } else if (verified.empty()) {
       // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
       verified = crucible::sampling::MatchAcceptPhased(
           std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.output_sampling,
-          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties);
+          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties, lazy_penalties);
     }
     const int accepted = int(verified.size()) - 1;
     engine_.SelectStream(s.slot);
     if (depth > 0) engine_.Truncate(p.base + accepted + 1);
+#ifdef QWEN4_MODEL_TARGET
+    // Forward already commits a solo one-row step. Packed taps start at this span's first row.
+    if (s.dflash && (packed || depth > 0)) engine_.DFlashCommit(int(p.base), accepted + 1, first);
+#endif
     s.replay = accepted;
     s.proposed += depth;
     s.accepted += accepted;
     s.tally.Round(std::span<const int>(p.input).subspan(1), accepted, verified.back(), p.lookup);
-    if (p.lookup) s.lookup_accepted += accepted;
+    if (p.lookup) {
+      s.lookup_accepted += accepted;
+      s.history.ObserveCopy(depth, accepted);
+    }
     if (s.value && !p.lookup && depth > 0) (sampled ? s.sampled_cal : s.greedy_cal).Observe(s.buckets, depth, accepted);
     Emit(s, verified);
     if (s.mtp_off) return verified;
@@ -2098,7 +2239,8 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
   bool stamped = false;
   const std::string epoch = crucible::StateEpoch(binary, &stamped);
   auto settings = crucible::BatchStateDiskSettings(checkpoint, prefill_rows, vision, mtp_rows,
-                                                   crucible::SwitchEnvironment());
+                                                   crucible::SwitchEnvironment(),
+                                                   crucible::QsaKvLayoutFromEnv());
   // The same-second proof's states have their own folder; the default identity does not change.
   if (write_delay_ms) settings.push_back("write_delay_ms=" + std::to_string(write_delay_ms));
   if (!lora_sha256.empty()) settings.push_back("lm_head_lora=" + lora_sha256);
@@ -2165,7 +2307,7 @@ class BatchedServeLoop {
                         settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
                         settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
                         settings.state_disk_ladder,settings.state_disk_fork,settings.fit,cli,
-                        lora_host ? &*lora_host : nullptr))
+                        settings.dflash, lora_host ? &*lora_host : nullptr))
       return status;
     loop = std::move(self);
     return 0;
@@ -2204,7 +2346,8 @@ class BatchedServeLoop {
             bool vision, int host_reserve_mib, const std::string& state_dir, int state_disk_gib,
             bool cache_probation, int state_write_gib_per_day, int cache_idle_minutes, int mtp_window,
             const std::vector<int>& draft_blocks, int state_write_delay_ms, bool state_disk_ladder,
-            bool state_disk_fork, bool fit, bool cli, const crucible::LmHeadLoraHost* lora_host = nullptr) {
+            bool state_disk_fork, bool fit, bool cli, const std::string& dflash,
+            const crucible::LmHeadLoraHost* lora_host = nullptr) {
   // Each slot's MTP cache holds the positions that the server's default window needs, not the context.
   int mtp_rows = crucible::MtpSlotRows(context, mtp_window);
   // A vision tower of plain HF tensors cannot run: say so before the model loads, not after.
@@ -2217,6 +2360,13 @@ class BatchedServeLoop {
   Engine& engine = *engine_;
   if (lora_host) engine.LoadLmHeadLora(*lora_host);
   if (vision) engine.EnableVision(checkpoint);
+  if (!dflash.empty()) {
+#ifdef QWEN4_MODEL_TARGET
+    engine.LoadDFlash2(dflash, streams);
+#else
+    throw std::invalid_argument("--dflash is only supported on Qwen4 GPU builds");
+#endif
+  }
   size_t cache_budget = size_t(cache_mib) << 20;
   // The reserve that the memory fit and the admission check use (--admission-reserve-mib), also without a cache.
   std::fprintf(stderr, "%s\n", crucible::AdmissionReserveLine().c_str());
@@ -2305,7 +2455,7 @@ class BatchedServeLoop {
     return 2;
   }
   std::fputs(crucible::PackedRowsNotice(pass_rows).c_str(), stderr);
-  if (cache) cache->SetMtp(&spec);
+  if (cache && dflash.empty()) cache->SetMtp(&spec);
   engine.WarmPlans(std::max(session.PassRows(),
                             crucible::PackedPassRowCap(session.PassRows(), session.WideFrom(), streams)));
   HIP_OK(hipDeviceSynchronize());
@@ -2341,7 +2491,7 @@ class BatchedServeLoop {
   ready.fit = fit_json;
   out_.Line(crucible::BatchReadyLine(ready));
   out_.Flush();
-  commands_ = std::make_unique<crucible::BatchCommandLoop<Engine>>(engine, session, context, out_);
+  commands_ = std::make_unique<crucible::BatchCommandLoop<Engine>>(engine, session, context, out_, mtp_window);
   return 0;
   }
 

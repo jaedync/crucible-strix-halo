@@ -113,6 +113,15 @@ inline float DecodeF8E4M3Fn(uint8_t b) noexcept {
   return sign * std::ldexp(1.0f + float(mant) * 0.125f, exp - 7);
 }
 
+inline float Nvfp4OuterScale(float amax, float denom) {
+  if (!std::isfinite(amax) || amax < 0 || !std::isfinite(denom) || denom <= 0) {
+    throw std::invalid_argument("inkling2: invalid NVFP4 amax or denominator");
+  }
+  const float outer = amax / denom;
+  if (!std::isfinite(outer)) throw std::invalid_argument("inkling2: NVFP4 outer scale overflow");
+  return outer;
+}
+
 // Dequantizes one NVFP4 expert matrix [rows, cols] (packed U8 [rows, cols/2], F8_E4M3 scale [rows, cols/16],
 // per-expert amax and outer_scale_denominator). Matches Inkling2LoopDequantizeExperts.
 inline void DequantizeNvfp4Expert(const uint8_t* packed_u8, const uint8_t* scale_e4m3, float amax,
@@ -121,11 +130,10 @@ inline void DequantizeNvfp4Expert(const uint8_t* packed_u8, const uint8_t* scale
       0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
   };
-  if (!packed_u8 || !scale_e4m3 || !out_f32 || rows <= 0 || cols <= 0 || (cols % 16) != 0 ||
-      !std::isfinite(amax) || !std::isfinite(outer_scale_denom) || outer_scale_denom <= 0.0f) {
+  if (!packed_u8 || !scale_e4m3 || !out_f32 || rows <= 0 || cols <= 0 || (cols % 16) != 0) {
     throw std::invalid_argument("inkling2: invalid NVFP4 dequantization arguments");
   }
-  const float outer = amax / outer_scale_denom;
+  const float outer = Nvfp4OuterScale(amax, outer_scale_denom);
   const int blocks_per_row = cols / 16;
   for (int r = 0; r < rows; ++r) {
     const uint8_t* row_p = packed_u8 + size_t(r) * size_t(cols / 2);

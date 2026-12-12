@@ -2054,21 +2054,20 @@ int main() {
     assert(session.Stage(bypass).state == "none" && staged.size() == 3);
   }
 
-  // Adaptive C8+ pure AR throttle (PackedPassRowCap + BatchSession::VerifyStep):
-  // automatic mode keeps 8 rows for C1..C3, 16 rows for C4..C7, and pure AR (1 row/slot, 0 drafts, want skipped)
-  // for C8..C16 while keeping every request's output bit-identical to solo generation.
+  // The automatic cap changes as decoders finish. Check both the draft budget and the emitted tokens.
   {
     assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
     for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
     for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
-    assert(crucible::PackedPassRowCap(16, 4, 8) == 8);
 #ifdef QWEN4_MODEL_TARGET
+    assert(crucible::PackedPassRowCap(16, 4, 8) == 16);
+    assert(crucible::PackedPassRowCap(8, 4, 8) == 8);
     for (int c = 9; c <= 16; ++c) {
       assert(crucible::PackedPassRowCap(16, 4, c) == crucible::kPackedRows);
       assert(crucible::PackedPassRowCap(8, 4, c) == c);
     }
 #else
-    for (int c = 9; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
+    for (int c = 8; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
 #endif
     for (int c = 1; c <= 16; ++c) {
       assert(crucible::PackedPassRowCap(16, 0, c) == 16);
@@ -2130,7 +2129,7 @@ int main() {
     for (int cap : observed_caps) assert(cap == 0);
 #endif
 
-    bool saw_c8_ar = false, saw_c4_spec = false;
+    bool saw_c8 = false, saw_c4_spec = false;
     while (!ids.empty()) {
       std::erase_if(ids, [&](uint64_t id) { return tokens[id].size() >= lim_of(id); });
       if (ids.empty()) break;
@@ -2143,19 +2142,20 @@ int main() {
         assert(width == int(ids.size()));
         assert(want_calls == want_before);
         for (int cap : observed_caps) assert(cap == 0);
-        if (ids.size() == 8) saw_c8_ar = true;
+        if (ids.size() == 8) saw_c8 = true;
       } else if (ids.size() >= size_t(crucible::kBatchedMtpDecoders)) {
         assert(width == crucible::kPackedRows);
         assert(want_calls > want_before);
       } else if (ids.size() >= size_t(crucible::kWideDecoders)) {
         assert(width == 16);
         assert(want_calls > want_before);
+        if (ids.size() == 8) saw_c8 = true;
         if (ids.size() == 4) saw_c4_spec = true;
       } else {
         assert(width <= 8);
       }
     }
-    assert(saw_c8_ar && saw_c4_spec);
+    assert(saw_c8 && saw_c4_spec);
     for (uint64_t id = 1; id <= 12; ++id) {
       const size_t lim = lim_of(id);
       const auto& got = tokens[id];

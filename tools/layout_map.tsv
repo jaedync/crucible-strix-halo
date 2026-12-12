@@ -9,7 +9,7 @@ engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admissi
 engine/batch_cli.h	engine/cli/batch_cli.h	cli	Greedy multi-stream CLI mode.	
 engine/batch_contract.h	engine/runtime/batch_contract.h	runtime	CPU checks before a stream advances its retained prefix.	
 engine/batch_conversation_cache.h	engine/serve/batch_conversation_cache.h	serve	LRU of conversation states owned by the batched serve worker.	
-engine/serve/glm5next_reserved_frontiers.h	engine/serve/glm5next_reserved_frontiers.h	serve	Two bounded pinned buffers for GLM text checkpoints on a single serving slot.	Used by the GLM-5.3-Flash HIP serving backend.
+engine/serve/glm5next_reserved_frontiers.h	engine/serve/glm5next_reserved_frontiers.h	serve	Slot-owned device history and bounded pinned cuts for GLM text retries and extensions.	Used by the GLM-5.3-Flash HIP serving backend.
 engine/batch_forward.h	engine/runtime/batch_forward.h	runtime	Fragment inside class Engine: packed multi-row forward.	
 engine/batch_inputs.h	engine/runtime/batch_inputs.h	runtime	Row input lifetime for queued device copies.	
 engine/batch_mtp_history.h	engine/serve/batch_mtp_history.h	serve	MTP history for batched serve requests.	
@@ -60,6 +60,7 @@ engine/exl3.h	engine/exl3/exl3.h	exl3	EXL3 linear op: input transform, matvec, o
 engine/exl3_ring.h	engine/exl3/exl3_ring.h	exl3	Opt-in dense EXL3 ring schedule.	
 engine/expert_count.h	engine/layers/expert_count.h	layers	Measurement: distinct routed experts per MoE call.	
 engine/fixed_state.h	engine/model/flashnext/fixed_state.h	model/flashnext	Fixed-size sequence state list (state layout).	
+engine/exl3/front6.h	engine/exl3/front6.h	exl3	Wave-local front-order K6 projection pipeline.	New file.
 engine/front_order.h	engine/exl3/front_order.h	exl3	Front tile order of dense EXL3 matrices.	
 engine/gdn_rows.h	engine/layers/gdn_rows.h	layers	GDN kernel for R = 2..8 rows.	
 engine/gen_cli.h	engine/cli/gen_cli.h	cli	The gen command (RunGen).	
@@ -125,7 +126,9 @@ engine/row_policy.h	engine/exl3/row_policy.h	exl3	Row-dependent EXL3 launch sele
 engine/runtime/layer_loop.h	engine/runtime/layer_loop.h	runtime	The one trunk layer loop, RunTrunk.	New in train 20 (s-loop86); tests/test_layer_loops.py allows one trunk loop, here.
 engine/runtime_memory_policy.h	engine/gfx1151/runtime_memory_policy.h	gfx1151	SVM migration policy.	
 engine/sampling.h	engine/runtime/sampling.h	runtime	Filtered sampling.	
+engine/runtime/sampling_topk_gpu.h	engine/runtime/sampling_topk_gpu.h	runtime	Parallel top-k candidate selection for keyed sampling.	Bounded transfer with full-logit fallback.
 engine/sampling_generation.h	engine/runtime/sampling_generation.h	runtime	Sampled decode and rejection.	
+engine/runtime/sampling_shortlist.h	engine/runtime/sampling_shortlist.h	runtime	Bounded GPU candidate transfer for keyed verification.	New file.
 engine/runtime/sampling_penalty.h	engine/runtime/sampling_penalty.h	runtime	Presence, frequency and repetition penalties of a request (other engines semantics).	
 engine/sequence_state.h	engine/runtime/sequence_state.h	runtime	Mutable per-sequence state.	
 engine/serve.h	engine/serve/serve.h	serve	Serial serve loop (retires in train 19).	
@@ -323,6 +326,8 @@ engine/ffi/serve_relay.cc	engine/ffi/serve_relay.cc	ffi	The serve line of the CP
 engine/runtime/fatal.h	engine/runtime/fatal.h	runtime	Fatal engine errors (HIP_OK, a bad CRUCIBLE_* switch, a load error): exit in the CLI, FatalError inside a C ABI call. A leaf: standard library only.	New file (Pillar 2 M1); tests/crucible_c_api_test.cpp.
 engine/runtime/engine_start_switches.h	engine/runtime/engine_start_switches.h	runtime	The switch checks at the start of an engine load, shared by Engine::Engine and the C ABI's CPU fake.	New file (Pillar 2 M1); tests/crucible_c_api_test.cpp.
 engine/model/inkling2/arena_plan.h	engine/model/inkling2/arena_plan.h	model/inkling2	Pure-host 3-arena byte planner and EXL3 tile repack helper for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_arena_plan.cc.
+engine/model/inkling2/gpu_checkpoint.h	engine/model/inkling2/gpu_checkpoint.h	model/inkling2	Upload of block FP, EXL3, BF16 and draft weights.	tests/inkling2/test_inkling2_exl3_gpu.hip.
+engine/model/inkling2/gpu_packed_experts.h	engine/model/inkling2/gpu_packed_experts.h	model/inkling2	Wave32 expert projections with device routing.	tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_arena.h	engine/model/inkling2/gpu_arena.h	model/inkling2	3-arena HIP device weight allocator and uploader for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_state.h	engine/model/inkling2/gpu_state.h	model/inkling2	HIP device KV cache, short-conv rings, and activation workspace for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_kernels.h	engine/model/inkling2/gpu_kernels.h	model/inkling2	Fused gfx1151 wave32 embed, AttnRes, ShortConv, QRelClip, and GQA attention kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
@@ -342,6 +347,7 @@ engine/model/glm5next/README.md	engine/model/glm5next/README.md	model/glm5next	M
 engine/model/glm5next/geometry.h	engine/model/glm5next/geometry.h	model/glm5next	GLM-5.3-Flash text and vision geometry leaf and 3:1 hybrid schedule.	Config leaf exception: standard library only; tests/glm5next/test_glm5next_config_arena.cc.
 engine/model/glm5next/config.h	engine/model/glm5next/config.h	model/glm5next	Pre-HIP family check and fail-closed config.json parser for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_config_arena.cc.
 engine/model/glm5next/arena_plan.h	engine/model/glm5next/arena_plan.h	model/glm5next	Pure-host 128 GB UMA slot memory planner and 3-arena weight layout estimator for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_config_arena.cc.
+engine/model/glm5next/scratch_plan.h	engine/model/glm5next/scratch_plan.h	model/glm5next	Shared host and device offsets for the GLM workspace and MTP rollback images.	tests/glm5next/test_glm5next_config_arena.cc.
 engine/model/glm5next/cpu_ref.h	engine/model/glm5next/cpu_ref.h	model/glm5next	Pure-host FP32 CPU reference implementations for mHC, KDA, NoPE MLA, FP8 latent KV, DSA indexer, MoE, and MTP.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_math_ref.cc.
 engine/model/glm5next/vision_ref.h	engine/model/glm5next/vision_ref.h	model/glm5next	Pure-host FP32 CPU reference implementation for glm5_next_vision (24L ViT + 2x2 merge + SwiGLU projector).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_vision_ref.cc.
 engine/model/glm5next/tensors.h	engine/model/glm5next/tensors.h	model/glm5next	Canonical 151,554-tensor naming inventory and strict-FP32 table for glm5_next checkpoints.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_pack_reader.cc.
@@ -353,10 +359,12 @@ engine/model/glm5next/gpu_moe_kernels.h	engine/model/glm5next/gpu_moe_kernels.h	
 engine/model/glm5next/gpu_vision_kernels.h	engine/model/glm5next/gpu_vision_kernels.h	model/glm5next	Wave32 gfx1151 HIP kernels for glm5_next_vision 3D patch embed, QK norm + 2D RoPE, bidirectional attention, and 2x2 spatial merge.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_gpu_parity.hip.
 engine/model/glm5next/gpu_exl3_kernels.h	engine/model/glm5next/gpu_exl3_kernels.h	model/glm5next	Wave32 gfx1151 EXL3 mul1 linear dispatch reusing engine/exl3/ (K=2..8 and half-integer K2.5/K3.5 routed experts).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
 engine/model/glm5next/gpu_state.h	engine/model/glm5next/gpu_state.h	model/glm5next	HIP device per-slot KDA + FP8 MLA/DSA state, MTP KDA rollback buffer, and shared activation workspace for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
-engine/model/glm5next/prefix_snapshot.h	engine/model/glm5next/prefix_snapshot.h	model/glm5next	Lossless host image of a completed text prefill chunk.	Used by the GLM-5.3-Flash HIP serving backend.
+engine/model/glm5next/prefix_snapshot.h	engine/model/glm5next/prefix_snapshot.h	model/glm5next	Portable and incremental images of GLM prefill state.	Used by the GLM-5.3-Flash HIP serving backend.
 engine/model/glm5next/gpu_weights.h	engine/model/glm5next/gpu_weights.h	model/glm5next	3-arena HIP device weight allocator and validated safetensors loader (EXL3 mul1 + dense) for glm5_next.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
+engine/model/glm5next/draft_chain.h	engine/model/glm5next/draft_chain.h	model/glm5next	Draft results and selective readback for batched and single GLM proposals.	Used by the GLM HIP model and plugin.
 engine/model/glm5next/gpu_model.h	engine/model/glm5next/gpu_model.h	model/glm5next	Full GPU forward orchestrator for glm5_next text trunk, 1-layer MTP draft, and glm5_next_vision tower.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_e2e_synthetic.hip.
 engine/model/glm5next/glm5next_kernels_tu.hip	engine/model/glm5next/glm5next_kernels_tu.hip	model/glm5next	Standalone gfx1151 translation unit for glm5_next Wave32 kernels (zero -fgpu-rdc).	New file (feat/glm5next-phase1); kernel_regs.py zero-spill gate.
+engine/ffi/glm5next_drafting.h	engine/ffi/glm5next_drafting.h	ffi	Keyed draft selection, feedback and target-only verification.	Shared by single and batched GLM verification.
 engine/ffi/glm5next_backend.h	engine/ffi/glm5next_backend.h	ffi	Pure-host GLM-5.3-Flash backend skeleton for the Crucible C ABI (crucible_plugin_v1).	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_plugin_abi.cc.
 engine/ffi/glm5next_backend.cc	engine/ffi/glm5next_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_glm5next_host.so.	New file (feat/glm5next-phase1); tests/glm5next/test_glm5next_plugin_abi.cc.
 engine/ffi/glm5next_ffi.hip	engine/ffi/glm5next_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_glm5next.so (independent of engine.hip).	New file (feat/glm5next-phase1); CMake target crucible_plugin_glm5next.

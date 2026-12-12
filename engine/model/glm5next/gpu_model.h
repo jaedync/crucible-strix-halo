@@ -10,6 +10,7 @@
 
 #include "../../layers/numerics.h"
 #include "cpu_ref.h"
+#include "draft_chain.h"
 #include "gpu_exl3_kernels.h"
 #include "gpu_kda_kernels.h"
 #include "gpu_mhc_kernels.h"
@@ -586,15 +587,13 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       for (int t0 = 0; t0 < T; t0 += chunk_cap) {
         const int tc = std::min(chunk_cap, T - t0);
         const int tk = tc * K;
-        const int max_m_tiles_int = std::min(E, tk) + tk / kGlm5NextMoeTaskRowSpan;
-        const int max_m_tiles_lo = std::min(E, tk);
-        const int max_m_tiles_hi = std::min(tk / 65, max_m_tiles_int);
-        const int max_gu_lo = max_m_tiles_lo * (I / 128);
-        const int max_gu_hi = max_m_tiles_hi * (I / 128);
-        const int max_gu_int = max_m_tiles_int * (I / 128);
-        const int max_dn_lo = max_m_tiles_lo * (H / 128);
-        const int max_dn_hi = max_m_tiles_hi * (H / 128);
-        const int max_dn_int = max_m_tiles_int * (H / 128);
+        const auto bounds = Glm5NextMoeTileBounds(E, tk);
+        const int max_gu_lo = bounds.low * (I / 128);
+        const int max_gu_hi = bounds.high * (I / 128);
+        const int max_gu_int = bounds.all * (I / 128);
+        const int max_dn_lo = bounds.low * (H / 128);
+        const int max_dn_hi = bounds.high * (H / 128);
+        const int max_dn_int = bounds.all * (H / 128);
         if (max_gu_int > cap || max_dn_int > cap) {
           throw std::runtime_error("glm5_next moe: grouped WMMA task bound exceeds workspace capacity");
         }
@@ -620,7 +619,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                            tk, H, ws.moe_xh_g, ws.moe_xh_u);
         if (prof) prof->Stop(prof->moe_in_ms);
 
-        // Split low-VGPR Half4W64 (RM=1..4) + high-M Half4W128 (RM=5..8 + 2-pass L2-cached m0 up to 256 rows!).
+        // Short groups reuse inputs across two column tiles. Long groups pipeline the next K step.
         if (prof) prof->Start();
         const size_t cap_u = static_cast<size_t>(cap);
         if (moe.has_half_experts) {
@@ -630,7 +629,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                                H, I, 0);
           }
           if (max_gu_hi > 0) {
-            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(128),
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(256),
                                0, stream, moe.d_experts, ws.moe_tasks + cap_u, ws.moe_task_counts + 1, ws.moe_xh_g,
                                ws.moe_part_g_h, H, I, 0);
           }
@@ -647,7 +646,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                                H, I, 1);
           }
           if (max_gu_hi > 0) {
-            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(128),
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(static_cast<unsigned>(max_gu_hi)), dim3(256),
                                0, stream, moe.d_experts, ws.moe_tasks + cap_u, ws.moe_task_counts + 1, ws.moe_xh_u,
                                ws.moe_part_u_h, H, I, 1);
           }
@@ -667,7 +666,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                            ws.moe_part_u_h, tk, I, g.swiglu_limit, ws.moe_xh_d);
         if (prof) prof->Stop(prof->moe_mid_ms);
 
-        // Split low-VGPR Half4W64 + high-M Half4W128 grouped WMMA for down_proj!
+        // The down projection uses the same row split as gate and up.
         if (prof) prof->Start();
         if (moe.has_half_experts) {
           if (max_dn_lo > 0) {
@@ -676,7 +675,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                                ws.moe_part_d_h, I, H, 2);
           }
           if (max_dn_hi > 0) {
-            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(static_cast<unsigned>(max_dn_hi)), dim3(128),
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(static_cast<unsigned>(max_dn_hi)), dim3(256),
                                0, stream, moe.d_experts, ws.moe_tasks + 4u * cap_u, ws.moe_task_counts + 4, ws.moe_xh_d,
                                ws.moe_part_d_h, I, H, 2);
           }
@@ -773,9 +772,14 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
         if (prof) prof->Start();
         const dim3 gu_grid(static_cast<unsigned>(I / 128), static_cast<unsigned>(tk * s_gu), 2u);
         if (moe.has_half_experts) {
+          // The scheduled decoder pays off for gate/up only on the larger verify batches.
           if (tc <= 4) {
             hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel<4>, gu_grid, dim3(256), lds_h_dedup_half, stream,
                                moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_g, ws.moe_xh_u,
+                               ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
+          } else if (moe.all_k25) {
+            hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<8, true>), gu_grid, dim3(256), lds_h_dedup_half,
+                               stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_g, ws.moe_xh_u,
                                ws.moe_part_g, ws.moe_part_u, H, I, 0, s_gu);
           } else {
             hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel<8>, gu_grid, dim3(256), lds_h_dedup_half, stream,
@@ -818,7 +822,15 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
       const dim3 dn_grid(static_cast<unsigned>(H / 128), static_cast<unsigned>(tk * s_dn), 1u);
       if (use_dedup) {
         if (moe.has_half_experts) {
-          if (tc <= 4) {
+          if (moe.all_k25 && tc <= 4) {
+            hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<4, true>), dn_grid, dim3(256), lds_i_dedup_half,
+                               stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
+          } else if (moe.all_k25) {
+            hipLaunchKernelGGL((Glm5NextMoeDedupHalfGemvKernel<8, true>), dn_grid, dim3(256), lds_i_dedup_half,
+                               stream, moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
+                               ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
+          } else if (tc <= 4) {
             hipLaunchKernelGGL(Glm5NextMoeDedupHalfGemvKernel<4>, dn_grid, dim3(256), lds_i_dedup_half, stream,
                                moe.d_experts, ws.moe_dedup_buckets, ws.moe_dedup_count, ws.moe_xh_d, ws.moe_xh_d,
                                ws.moe_part_d, ws.moe_part_d, I, H, 1, s_dn);
@@ -887,6 +899,33 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
                      ws.topk_weights, shared_ptr, T, K, H, d_out_txh);
   HIP_OK(hipStreamSynchronize(stream));
   return false;
+}
+
+struct SparsePrefillBuffers {
+  int batch;
+  size_t stride;
+  float* scores;
+  int* ids;
+  int* counts;
+  uint16_t* expanded;
+};
+
+inline SparsePrefillBuffers SparseBuffers(const Glm5NextGeometry& g, Glm5NextDeviceWorkspace& ws,
+                                         int rows, int keys, bool fast_flash) {
+  const SparsePrefillBuffers standard{kGlm5NextDsaScoreBatch, ws.dsa_score_stride, ws.dsa_block_scores,
+                                      ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch, nullptr};
+  constexpr size_t batch = 512;
+  if (!fast_flash || rows < int(batch) || keys <= g.index_topk || keys > kDsaPrefillMaxKeys ||
+      g.index_kpool != 4 || g.index_topk != 2048 || !g.index_kpool_always_select_tail) return standard;
+
+  // KDA and MLA layers use the same stream and never run concurrently on this workspace.
+  // Reuse the two idle QKV buffers rather than increasing the per-session allocation.
+  const size_t capacity = size_t(ws.max_r) * 3 * g.KdaProjWidth();
+  const size_t stride = (keys + 3) / 4;
+  const size_t id_count = batch * g.index_topk;
+  if (size_t(keys) * g.kv_lora_rank > 2 * capacity || batch * stride + id_count + batch > capacity) return standard;
+  int* ids = reinterpret_cast<int*>(ws.kda_qkv_conv + batch * stride);
+  return {int(batch), stride, ws.kda_qkv_conv, ids, ids + id_count, reinterpret_cast<uint16_t*>(ws.kda_qkv)};
 }
 
 // Runs NoPE MLA + lockstep incremental BF16 kpool=4 DSA Lightning Indexer with DEVICE-SIDE top-K selection.
@@ -986,6 +1025,14 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
                          T, kpool, idx_d, slot.idx_tail_k, slot.idx_tail_gate);
     }
 
+    const bool fast_sparse = use_64h_flash_elig && (Dv % 128) == 0 && !crucible::NumericsExact();
+    const auto sparse = SparseBuffers(g, ws, T, pos0 + T, fast_sparse);
+    if (sparse.expanded) {
+      if (prof) prof->Start();
+      hipLaunchKernelGGL(Glm5NextMlaExpandKvKernel, dim3(static_cast<unsigned>(pos0 + T)), dim3(256), 0, stream,
+                         slot.latent_kv_fp8, slot.latent_kv_scale, pos0 + T, sparse.expanded);
+      if (prof) prof->Stop(prof->mla_attn_ms);
+    }
     const int chunk_cap = std::max(1, ws.mla_prefill_chunk);
     for (int c0 = 0; c0 < T; c0 += chunk_cap) {
       const int tc = std::min(chunk_cap, T - c0);
@@ -1020,6 +1067,10 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
             hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastBq2Kernel, dim3(static_cast<unsigned>((nq + 1) / 2)),
                                dim3(1024), 0, stream, qp, slot.latent_kv_fp8, slot.latent_kv_scale, p0, nq, Dq,
                                olat_f16 + static_cast<size_t>(q_off) * nh_r);
+          } else if (sparse.expanded && sel_ptr) {
+            hipLaunchKernelGGL(Glm5NextMlaFlashExpandedKernel, dim3(static_cast<unsigned>(nq)), dim3(512), 0, stream,
+                               qp, sparse.expanded, sel_ptr, nsel_ptr, nq, s_stride, Dq,
+                               olat_f16 + static_cast<size_t>(q_off) * nh_r);
           } else if (fast_q2_flash) {
             hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastKernel, dim3(static_cast<unsigned>(nq)), dim3(512), 0,
                                stream, qp, slot.latent_kv_fp8, slot.latent_kv_scale, sel_ptr, nsel_ptr, p0, nq,
@@ -1037,8 +1088,8 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         if (pos0 + c0 + tc <= g.index_topk) {
           launch_64h_flash(tc, 0, pos0 + c0, nullptr, nullptr, 0);
         } else {
-          for (int q0 = 0; q0 < tc; q0 += kGlm5NextDsaScoreBatch) {
-            const int qb = std::min(kGlm5NextDsaScoreBatch, tc - q0);
+          for (int q0 = 0; q0 < tc; q0 += sparse.batch) {
+            const int qb = std::min(sparse.batch, tc - q0);
             const int bpos0 = pos0 + c0 + q0;
             if (bpos0 + qb <= g.index_topk) {
               launch_64h_flash(qb, q0, bpos0, nullptr, nullptr, 0);
@@ -1051,19 +1102,25 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
               hipLaunchKernelGGL(Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8>, sc_grid, dim3(256), 0, stream,
                                  ws.dsa_q_idx + static_cast<size_t>(c0 + q0) * static_cast<size_t>(g.IndexerQWidth()),
                                  ws.dsa_weights + static_cast<size_t>(c0 + q0) * static_cast<size_t>(idx_h), active_kpool,
-                                 qb, bpos0, kpool, max_n_blocks, ws.dsa_score_stride, ws.dsa_block_scores);
+                                 qb, bpos0, kpool, max_n_blocks, sparse.stride, sparse.scores);
             } else {
               hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(static_cast<unsigned>(max_n_blocks)),
                                  dim3(256), 0, stream,
                                  ws.dsa_q_idx + static_cast<size_t>(c0 + q0) * static_cast<size_t>(g.IndexerQWidth()),
                                  ws.dsa_weights + static_cast<size_t>(c0 + q0) * static_cast<size_t>(idx_h), active_kpool,
-                                 qb, bpos0, kpool, max_n_blocks, ws.dsa_score_stride, idx_h, idx_d,
-                                 ws.dsa_block_scores);
+                                 qb, bpos0, kpool, max_n_blocks, sparse.stride, idx_h, idx_d,
+                                 sparse.scores);
             }
-            hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(static_cast<unsigned>(qb)), dim3(256), 0, stream,
-                               ws.dsa_block_scores, ws.dsa_score_stride, qb, bpos0, kpool, g.index_topk,
-                               g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch);
-            launch_64h_flash(qb, q0, bpos0, ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch, g.index_topk);
+            const dim3 grid(static_cast<unsigned>(qb));
+            if (sparse.expanded) {
+              hipLaunchKernelGGL(Glm5NextDsaSelectPools4Kernel, grid, dim3(256), 0, stream,
+                                 sparse.scores, sparse.stride, qb, bpos0, g.index_topk, sparse.ids, sparse.counts);
+            } else {
+              hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, grid, dim3(256), 0, stream,
+                                 sparse.scores, sparse.stride, qb, bpos0, kpool, g.index_topk,
+                                 g.index_kpool_always_select_tail ? 1 : 0, sparse.ids, sparse.counts);
+            }
+            launch_64h_flash(qb, q0, bpos0, sparse.ids, sparse.counts, g.index_topk);
           }
         }
         if (prof) prof->Stop(prof->mla_attn_ms);
@@ -3207,11 +3264,6 @@ inline std::vector<int> Glm5NextForwardBatchedVerifyArgmaxGpu(
   return host_argmax;
 }
 
-struct Glm5NextMtpDraftResult {
-  int draft_token = 0;
-  std::vector<float> logits;
-};
-
 inline void Glm5NextWarmAcceptedMtpGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int accepted_tok,
                                        int mtp_pos, Glm5NextDeviceWorkspace& ws, hipStream_t stream = nullptr) {
   if (dw.mtp_layers.empty() || st.mtp_mla.empty() || mtp_pos < 0 || mtp_pos >= st.max_ctx) return;
@@ -3285,21 +3337,35 @@ inline Glm5NextMtpDraftResult Glm5NextProposeMtpDraftGpu(const Glm5NextDeviceWei
   return res;
 }
 
-struct Glm5NextMtpDraftChainResult {
-  std::vector<int> tokens;
-  std::vector<float> probs;
-};
+namespace detail {
+// Keep greedy chains entirely on device. Sampled chains must feed the selected token to the next
+// MTP step, not replace the final readback after later hidden states already used argmax.
+inline void ApplyDraftSelectors(DraftSelectors selectors, size_t step, int vocab, const float* logits,
+                                int* next, const float* probs, std::vector<float>& scratch, hipStream_t stream) {
+  if (std::none_of(selectors.begin(), selectors.end(), [step](auto* s) { return s && s->Active(step); })) return;
+  int tokens[kGlm5NextDsaScoreBatch];
+  float confidence[kGlm5NextDsaScoreBatch];
+  const size_t n = selectors.size();
+  HIP_OK(hipMemcpyAsync(tokens, next, n * sizeof(int), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipMemcpyAsync(confidence, probs, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+  HIP_OK(hipStreamSynchronize(stream));
+  const auto copy = [&](size_t slot, std::span<float> dest) {
+    HIP_OK(hipMemcpyAsync(dest.data(), logits + slot * size_t(vocab), dest.size_bytes(), hipMemcpyDeviceToHost, stream));
+  };
+  const auto sync = [&] { HIP_OK(hipStreamSynchronize(stream)); };
+  if (SelectDraftRows(selectors, step, {tokens, n}, {confidence, n}, vocab, scratch, copy, sync))
+    WriteTokensAsync(next, tokens, int(n), stream);
+}
+}  // namespace detail
 
-struct Glm5NextMtpDraftBatchChainResult {
-  std::vector<std::vector<int>> tokens;
-  std::vector<std::vector<float>> probs;
-};
-
-// Zero-sync device-chained multi-step MTP draft chain (spec = 1..3): chains Layer-45 hidden state + GPU argmax
-// entirely on device across j=0..steps-1, with ONE single D2H readback (+ optional exact top-1 softmax probs)!
+// Greedy chains need only the final readback.
 inline Glm5NextMtpDraftChainResult Glm5NextProposeMtpDraftChainWithProbsGpu(
     const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int anchor_token, int max_drafts,
-    Glm5NextDeviceWorkspace& ws, bool compute_probs = true, hipStream_t stream = nullptr) {
+    Glm5NextDeviceWorkspace& ws, bool compute_probs = true, hipStream_t stream = nullptr,
+    DraftSelector* selector = nullptr) {
+  const DraftSelectors selectors = selector ? DraftSelectors(&selector, 1) : DraftSelectors{};
+  compute_probs |= selector != nullptr;
+  std::vector<float> draft_logits;
   const auto& g = dw.cfg.geom;
   if (dw.mtp_layers.empty() || st.mtp_mla.empty()) {
     throw std::runtime_error("glm5_next mtp gpu: checkpoint has no MTP layer");
@@ -3327,6 +3393,8 @@ inline Glm5NextMtpDraftChainResult Glm5NextProposeMtpDraftChainWithProbsGpu(
     }
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(1), dim3(256), 0, stream, ws.logits, 1, g.vocab_size,
                        ws.d_tokens + (j + 1), compute_probs ? (ws.d_argmax_prob + j) : nullptr);
+    detail::ApplyDraftSelectors(selectors, size_t(j), g.vocab_size, ws.logits, ws.d_tokens + (j + 1),
+                                ws.d_argmax_prob + j, draft_logits, stream);
     st.mtp_warmed_pos = std::max(st.mtp_warmed_pos, mtp_pos + 1);
     cur_h = ws.mtp_draft_h;
   }
@@ -3350,12 +3418,15 @@ inline std::vector<int> Glm5NextProposeMtpDraftChainGpu(const Glm5NextDeviceWeig
       .tokens;
 }
 
-// Zero-sync device-chained batched concurrent MTP draft chain across B = 1..8 streams: reads Layer-45 weights +
-// 475 MB lm_head ONCE per draft step across ALL B streams with ZERO mid-chain host syncs + 1 final D2H readback!
+// Both greedy and sampled chains share one Layer-45 and lm_head pass per draft step.
 inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithProbsGpu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<int>& anchor_tokens, int max_drafts, Glm5NextDeviceWorkspace& ws, bool compute_probs = true,
-    hipStream_t stream = nullptr) {
+    hipStream_t stream = nullptr, DraftSelectors selectors = {}) {
+  if (!selectors.empty() && selectors.size() != states.size())
+    throw std::invalid_argument("glm5next: draft selector count differs from the batch size");
+  compute_probs |= !selectors.empty();
+  std::vector<float> draft_logits;
   const int B = static_cast<int>(states.size());
   const auto& g = dw.cfg.geom;
   if (B <= 0 || B != static_cast<int>(anchor_tokens.size()) || dw.mtp_layers.empty() ||
@@ -3546,6 +3617,8 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
     LaunchGlm5NextLinear(dw.lm_head, ws.prev_last_hidden, B, g.vocab_size, ws.logits, ws.exl3, stream, exact_decode);
     hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream, ws.logits, B,
                        g.vocab_size, d_nxt_tok, d_nxt_prob);
+    detail::ApplyDraftSelectors(selectors, size_t(j), g.vocab_size, ws.logits, d_nxt_tok, d_nxt_prob,
+                                draft_logits, stream);
 
     for (int b = 0; b < B; ++b) {
       const int mpos = base_pos[static_cast<size_t>(b)] + j;

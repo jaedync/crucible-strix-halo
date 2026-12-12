@@ -6,6 +6,7 @@
 #include "gpu_arena.h"
 #include "gpu_kernels.h"
 #include "gpu_moe_kernels.h"
+#include "gpu_mtp_state.h"
 #include "gpu_state.h"
 
 #include <algorithm>
@@ -25,13 +26,10 @@ inline void RunInkling2Linear(
     LaunchInkling2Exl3Linear(lin, d_src, n_tokens, out_stride, d_dst, ws, stream);
     return;
   }
-  if (!lin.dense_w || lin.in_dim <= 0 || lin.out_dim <= 0 || out_stride < lin.out_dim) {
+  if (lin.in_dim <= 0 || lin.out_dim <= 0 || out_stride < lin.out_dim) {
     throw std::invalid_argument("inkling2: invalid dense linear descriptor");
   }
-  const dim3 grid((lin.out_dim + 7) / 8, n_tokens);
-  InklingDenseLinearKernel<<<grid, 256, 0, stream>>>(
-      d_src, lin.dense_w, n_tokens, lin.in_dim, lin.out_dim, out_stride, d_dst);
-  HIP_OK(hipGetLastError());
+  LaunchInklingDense(lin, d_src, n_tokens, out_stride, d_dst, stream);
 }
 
 // Runs a sequence of tokens through the full looped inkling2_loop trunk on GPU.
@@ -44,7 +42,7 @@ inline std::vector<float> ForwardTokensGpu(
     const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
     hipStream_t stream = nullptr,
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
-    uint64_t on_app_mask = ~0ULL) {
+    uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr) {
   const auto& g = dw.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid GPU weights geometry");
   if (g.MaxBlockStates() >= kMaxAttnResBlocks || g.n_experts > kMaxMoeExperts ||
@@ -76,11 +74,8 @@ inline std::vector<float> ForwardTokensGpu(
     if (lw.is_full != g.IsFullAttn(l) || lw.is_loop != g.IsLoopLayer(l)) {
       throw std::invalid_argument("inkling2: device layer flags mismatch geometry");
     }
-    if (!lw.exl3_experts.empty()) {
-      if (lw.exl3_experts.size() != size_t(g.n_experts)) {
-        throw std::invalid_argument("inkling2: EXL3 experts count mismatch");
-      }
-    } else if (!lw.dense_gate_up || !lw.dense_down) {
+    if (!lw.exl3_experts && (!lw.block_gu.values || !lw.block_down.values) &&
+        (!lw.dense_gate_up || !lw.dense_down)) {
       throw std::invalid_argument("inkling2: missing MoE expert weights");
     }
   }
@@ -95,6 +90,9 @@ inline std::vector<float> ForwardTokensGpu(
 
   const int n_tokens = int(tokens.size());
   if (n_tokens == 0) return {};
+  if (tap_ws && (!ValidateMtpAgainstTarget(tap_ws->geom, g) || n_tokens > tap_ws->max_warm_tokens)) {
+    throw std::invalid_argument("inkling2: incompatible MTP tap workspace");
+  }
   if (n_tokens > ws.max_tokens) throw std::out_of_range("inkling2: token batch exceeds workspace max_tokens");
   if (logits_mode == ForwardLogitsMode::kAllRows && n_tokens > ws.max_logit_rows) {
     throw std::out_of_range("inkling2: kAllRows token batch exceeds workspace max_logit_rows");
@@ -168,8 +166,7 @@ inline std::vector<float> ForwardTokensGpu(
         step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n_tokens) * size_t(d)) : nullptr;
 
     // 2. AttnPrep: AttnRes + MessageGate + Input RMSNorm + boundary save.
-    InklingAttnPrepParams& prep = ws.h_prep_slots[size_t(step.app)];
-    prep = {};
+    InklingAttnPrepParams prep{};
     prep.h_in = ws.h_cur;
     prep.blocks = ws.blocks;
     prep.prev_blocks = ws.prev_blocks;
@@ -198,10 +195,7 @@ inline std::vector<float> ForwardTokensGpu(
     prep.is_boundary = step.is_boundary ? 1 : 0;
     prep.has_msg = step.has_msg ? 1 : 0;
     prep.bf16_act = bf16_act_rounding ? 1 : 0;
-    InklingAttnPrepParams* d_prep = ws.attn_prep_params + size_t(step.app);
-    HIP_OK(hipMemcpyAsync(d_prep, &prep, sizeof(prep), hipMemcpyHostToDevice, stream));
-    InklingAttnPrepKernel<<<n_tokens, 256, prep_smem, stream>>>(d_prep);
-    HIP_OK(hipGetLastError());
+    LaunchInklingAttnPrep(prep, stream);
 
     // 3. Attention projections (EXL3 mul1 K=2..8 or dense FP32).
     RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
@@ -274,52 +268,43 @@ inline std::vector<float> ForwardTokensGpu(
     // 9. Routed MoE: gate_up -> softcapped SwiGLU -> down -> FP32 sum -> post-MLP ShortConv + residual.
     const size_t total_act = CheckedMul3(size_t(n_tokens), size_t(g.top_k), size_t(g.moe_inter));
     const unsigned act_blocks = static_cast<unsigned>((total_act + 255u) / 256u);
-    if (!lw.exl3_experts.empty()) {
-      std::vector<int> h_idx(size_t(n_tokens) * size_t(g.top_k));
-      HIP_OK(hipMemcpyAsync(h_idx.data(), ws.top_k_idx, h_idx.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
-      HIP_OK(hipStreamSynchronize(stream));
-      for (int e : h_idx) {
-        if (e < 0 || e >= g.n_experts) throw std::out_of_range("inkling2: routed expert index out of range");
+    const int slots = n_tokens * g.top_k;
+    auto project = [&](bool down) {
+      const float* x = down ? ws.expert_act : ws.mlp_in;
+      float* y = down ? ws.expert_out : ws.expert_gu;
+      const int in = down ? g.moe_inter : d;
+      const int out = down ? d : 2 * g.moe_inter;
+      const auto packed = down ? lw.block_down : lw.block_gu;
+      if (lw.exl3_experts) {
+        LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, slots, g.top_k, in,
+                          down ? d : g.moe_inter, down, stream);
+      } else if (packed.values) {
+        LaunchBlockFp(packed, x, ws.top_k_idx, slots, g.top_k, in, out, down, y, stream);
+      } else {
+        InklingDenseMoeLinearKernel<<<dim3((out + 7) / 8, slots), 256, 0, stream>>>(
+            x, down ? lw.dense_down : lw.dense_gate_up, ws.top_k_idx, n_tokens, g.top_k, in, out, down, y);
+        HIP_OK(hipGetLastError());
       }
-      for (int t = 0; t < n_tokens; ++t) {
-        const float* x_t = ws.mlp_in + size_t(t) * size_t(d);
-        for (int k = 0; k < g.top_k; ++k) {
-          const int slot_k = t * g.top_k + k;
-          const int e = h_idx[size_t(slot_k)];
-          float* gu_dst = ws.expert_gu + size_t(slot_k) * size_t(2 * g.moe_inter);
-          LaunchInkling2Exl3Linear(lw.exl3_experts[size_t(e)].gate, x_t, 1, g.moe_inter, gu_dst, ws, stream);
-          LaunchInkling2Exl3Linear(lw.exl3_experts[size_t(e)].up, x_t, 1, g.moe_inter, gu_dst + g.moe_inter, ws, stream);
-        }
-      }
-      InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
-          ws.expert_gu, n_tokens, g.top_k, g.moe_inter,
-          g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act);
-      HIP_OK(hipGetLastError());
-      for (int t = 0; t < n_tokens; ++t) {
-        for (int k = 0; k < g.top_k; ++k) {
-          const int slot_k = t * g.top_k + k;
-          const int e = h_idx[size_t(slot_k)];
-          LaunchInkling2Exl3Linear(lw.exl3_experts[size_t(e)].down,
-                                   ws.expert_act + size_t(slot_k) * size_t(g.moe_inter),
-                                   1, d, ws.expert_out + size_t(slot_k) * size_t(d), ws, stream);
-        }
-      }
-    } else {
-      InklingDenseMoeLinearKernel<<<dim3((2 * g.moe_inter + 7) / 8, n_tokens * g.top_k), 256, 0, stream>>>(
-          ws.mlp_in, lw.dense_gate_up, ws.top_k_idx, n_tokens, g.top_k, d, 2 * g.moe_inter, false, ws.expert_gu);
-      InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
-          ws.expert_gu, n_tokens, g.top_k, g.moe_inter,
-          g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act);
-      InklingDenseMoeLinearKernel<<<dim3((d + 7) / 8, n_tokens * g.top_k), 256, 0, stream>>>(
-          ws.expert_act, lw.dense_down, ws.top_k_idx, n_tokens, g.top_k, g.moe_inter, d, true, ws.expert_out);
-      HIP_OK(hipGetLastError());
-    }
+    };
+    project(false);
+    InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
+        ws.expert_gu, n_tokens, g.top_k, g.moe_inter,
+        g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding, ws.expert_act);
+    HIP_OK(hipGetLastError());
+    project(true);
 
     InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin);
+    // A tap refers to a logical visit, not a physical layer. Write it as
+    // [token, tap, hidden] while the final residual is still in registers.
+    float* tap = nullptr;
+    const int num_taps = tap_ws ? tap_ws->geom.num_taps : 0;
+    for (int k = 0; k < num_taps; ++k) {
+      if (tap_ws->geom.target_layer_ids[k] == step.app + 1) tap = tap_ws->taps + size_t(k) * d;
+    }
     InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
-        n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next);
+        n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
     if (n_tokens > 1 && hist_len > 0) {
       InklingUpdateConvRingKernel<<<d_blocks, 256, 0, stream>>>(ws.o_lin, conv_slot.mlp, n_tokens, d, hist_len);
     }

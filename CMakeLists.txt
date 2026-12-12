@@ -131,6 +131,16 @@ target_link_libraries(glm5next_config_arena_test PRIVATE crucible_host Threads::
 target_compile_options(glm5next_config_arena_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME glm5next_config_arena_test COMMAND glm5next_config_arena_test)
 
+add_executable(glm5next_slot_checkpoints_test tests/glm5next/test_glm5next_slot_checkpoints.cc)
+target_link_libraries(glm5next_slot_checkpoints_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_slot_checkpoints_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_slot_checkpoints_test COMMAND glm5next_slot_checkpoints_test)
+
+add_executable(glm5next_sampled_drafts_test tests/glm5next/test_glm5next_sampled_drafts.cc)
+target_link_libraries(glm5next_sampled_drafts_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_sampled_drafts_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_sampled_drafts_test COMMAND glm5next_sampled_drafts_test)
+
 add_executable(glm5next_math_ref_test tests/glm5next/test_glm5next_math_ref.cc)
 target_include_directories(glm5next_math_ref_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(glm5next_math_ref_test PRIVATE crucible_host Threads::Threads)

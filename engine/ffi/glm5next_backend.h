@@ -45,7 +45,7 @@ inline constexpr int kGlm5NextMaxServeStreams = 8;
 inline constexpr int kGlm5NextMaxPrefillRows = 4096;
 inline constexpr int kGlm5NextServeLineBytes = 16 * 1024 * 1024;
 inline constexpr int kGlm5NextMaxImages = 256;
-inline constexpr int kGlm5NextMaxImagePixels = 4194304;
+inline constexpr int kGlm5NextMaxMtpWindow = 262144;  // C ABI limit, independent of the checkpoint context.
 inline constexpr size_t kGlm5NextMaxImagePath = 4096;
 
 inline double SteadyNowSeconds() noexcept {
@@ -166,6 +166,9 @@ inline void ValidateOpenRequest(const OpenRequest& req, int vocab, int slot_cont
   }
   if (req.spec < 0 || req.spec > 16) {
     throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: spec depth out of range");
+  }
+  if (req.lookup < 0 || req.lookup > 7 || req.lookup_min < 1 || req.lookup_min > 32) {
+    throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: lookup must be in [0,7] and lookup_min in [1,32]");
   }
   const uint64_t prompt_len = uint64_t(req.ids.size());
   const uint64_t need = req.max_tokens > 0 ? (prompt_len + uint64_t(req.max_tokens) - 1u) : prompt_len;
@@ -351,7 +354,7 @@ inline void ValidateGlm5NextImages(const std::vector<Glm5NextImageInput>& images
   int prev_end = 0;
   for (const auto& img : images) {
     if (img.height < unit || img.width < unit || (img.height % unit) != 0 || (img.width % unit) != 0 ||
-        int64_t(img.height) * int64_t(img.width) > int64_t(kGlm5NextMaxImagePixels)) {
+        int64_t(img.height) * int64_t(img.width) > int64_t(crucible::glm5next::kGlm5NextMaxImagePixels)) {
       throw std::runtime_error("glm5next serve: image dimensions must be multiples of patch*merge within pixel limit");
     }
     if (img.path.empty() || img.path.front() != '/' || img.path.size() > kGlm5NextMaxImagePath ||
@@ -381,13 +384,39 @@ inline void ValidateGlm5NextImages(const std::vector<Glm5NextImageInput>& images
 
 class Glm5NextSessionBase : public SessionBackend {
  public:
+  Glm5NextSessionBase(int slots, const SessionConfig& settings) {
+    if (!settings.slot_contexts.empty() && settings.slot_contexts.size() != size_t(slots)) {
+      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: slot_contexts must have one entry per slot");
+    }
+  }
+
   virtual void AttachImages(uint64_t id, std::vector<Glm5NextImageInput> images) = 0;
+
+  // A terminal event can free the request. Only an unfinished command needs a live cursor.
+  Events PrefillChunk(uint64_t id, size_t length, std::optional<size_t>& cursor) {
+    yielded_.reset();
+    Events events = Prefill(id, {}, 0, {});
+    if (events.empty() != yielded_.has_value() || (yielded_ && (*yielded_ == 0 || *yielded_ >= length))) {
+      throw Failure(CRUCIBLE_E_ENGINE, "glm5next: invalid prefill progress");
+    }
+    cursor = yielded_.value_or(length);
+    return events;
+  }
+
+ protected:
+  Events YieldPrefill(size_t position) {
+    yielded_ = position;
+    return {};
+  }
+
+ private:
+  std::optional<size_t> yielded_;
 };
 
-class Glm5NextHostSession final : public Glm5NextSessionBase {
+class Glm5NextHostSession : public Glm5NextSessionBase {
  public:
-  Glm5NextHostSession(const crucible::glm5next::Glm5NextConfig& cfg, int slots, int context)
-      : cfg_(cfg), info_{slots, context, 1} {
+  Glm5NextHostSession(const crucible::glm5next::Glm5NextConfig& cfg, int slots, int context, const SessionConfig& settings)
+      : Glm5NextSessionBase(slots, settings), cfg_(cfg), info_{slots, context, 1} {
     if (slots <= 0 || slots > kGlm5NextMaxServeStreams) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next session: slots must be in 1..8");
     }
@@ -464,7 +493,7 @@ class Glm5NextHostSession final : public Glm5NextSessionBase {
   std::map<uint64_t, ActiveSlot> active_;
 };
 
-class Glm5NextHostEngine final : public EngineBackend {
+class Glm5NextHostEngine : public EngineBackend {
  public:
   explicit Glm5NextHostEngine(const LoadConfig& config) : cfg_(LoadValidatedConfig(config.checkpoint)) {
     const int ctx = config.context > 0 ? config.context : cfg_.geom.max_position_embeddings;
@@ -484,7 +513,7 @@ class Glm5NextHostEngine final : public EngineBackend {
   EngineInfo Info() const override { return info_; }
 
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
-    return std::make_unique<Glm5NextHostSession>(cfg_, config.slots, info_.context);
+    return std::make_unique<Glm5NextHostSession>(cfg_, config.slots, info_.context, config);
   }
 
   void CopyLogits(int, int, float*) override {
@@ -493,7 +522,7 @@ class Glm5NextHostEngine final : public EngineBackend {
 
   int LogitRows() const override { return 0; }
 
- private:
+ protected:
   crucible::glm5next::Glm5NextConfig cfg_;
   EngineInfo info_;
 };
@@ -576,8 +605,11 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
       (void)s.Real();
     } else if (key == "draft_head" || key == "rope") {
       (void)s.Str();
-    } else if (key == "mtp_prefix" || key == "draft_adapt" || key == "lookup" || key == "lookup_min" ||
-               key == "draft_detail") {
+    } else if (key == "lookup") {
+      req.lookup = ReadServeInt32(s, key.c_str());
+    } else if (key == "lookup_min") {
+      req.lookup_min = ReadServeInt32(s, key.c_str());
+    } else if (key == "mtp_prefix" || key == "draft_adapt" || key == "draft_detail") {
       (void)ReadServeInt32(s, key.c_str());
     } else if (key == "tenant") {
       if (saw_tenant || !s.Peek('"')) {
@@ -742,6 +774,10 @@ inline std::string FormatGlm5NextBatchEventJson(const Event& ev, int slot_contex
                   ev.cache_bytes, ev.restore_seconds, ev.capture_seconds);
     out += cache_stats;
     out += std::to_string(ctx);
+    if (ev.slot_device_bytes) {
+      out += R"(,"slot_device_bytes":)" + std::to_string(ev.slot_device_bytes);
+      out += R"(,"slot_checkpoint_bytes":)" + std::to_string(ev.slot_checkpoint_bytes);
+    }
     if (ev.has_draft) {
       out += ",\"draft_proposed\":";
       out += std::to_string(ev.draft_proposed);
@@ -824,7 +860,7 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--state-disk-write-delay-ms") {
         (void)ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
       } else if (a == "--mtp-window") {
-        mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, cfg_.geom.max_position_embeddings, "--mtp-window");
+        mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, kGlm5NextMaxMtpWindow, "--mtp-window");
       } else if (a == "--conversation-cache-mib") {
         sc.cache_mib = ParseStrictIntArg(need_val("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
       } else if (a == "--host-reserve-mib") {
@@ -859,19 +895,19 @@ class Glm5NextHostServe final : public ServeBackend {
     lc.mtp_window = mtp_window;
     try {
       engine_ = factory ? factory(lc) : std::make_unique<Glm5NextHostEngine>(lc);
+      info_ = engine_->Info();
       sc.slots = streams_;
+      slot_contexts_.assign(size_t(streams_), info_.context);
+      std::fill_n(slot_contexts_.end() - short_streams, short_streams, short_ctx);
+      sc.slot_contexts = slot_contexts_;
       session_ = engine_->CreateSession(sc);
     } catch (const Failure& f) {
       throw ServeEnded(f.Status(), 2, f.what());
     }
-    info_ = engine_->Info();
 
-    const int full_streams = streams_ - short_streams;
-    slot_contexts_.resize(size_t(streams_));
     slot_busy_.assign(size_t(streams_), false);
     std::string slot_ctxs = "[";
     for (int i = 0; i < streams_; ++i) {
-      slot_contexts_[size_t(i)] = i < full_streams ? info_.context : short_ctx;
       if (i > 0) slot_ctxs += ',';
       slot_ctxs += std::to_string(slot_contexts_[size_t(i)]);
     }
@@ -886,7 +922,7 @@ class Glm5NextHostServe final : public ServeBackend {
         std::to_string(streams_) + R"(,"prefill_rows":)" + std::to_string(info_.prefill_rows) +
         R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
         R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
-        R"(,"ping":true,"cache_tail":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
+        R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +
         std::to_string(info_.hidden) + "}}";
@@ -956,9 +992,8 @@ class Glm5NextHostServe final : public ServeBackend {
         if (it == active_.end()) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next serve: unknown request_id for prefill");
         }
-        const size_t prompt_len = it->second.prompt_len;
-        events = session_->Prefill(cmd.request_id, {}, 0, {});
-        cursor = prompt_len;
+        events = dynamic_cast<Glm5NextSessionBase&>(*session_).PrefillChunk(
+            cmd.request_id, it->second.prompt_len, cursor);
       } else if (op == "step") {
         events = session_->Step(cmd.request_ids);
       } else if (op == "verify_step") {

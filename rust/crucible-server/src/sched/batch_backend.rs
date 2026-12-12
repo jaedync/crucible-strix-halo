@@ -1,6 +1,7 @@
 //! server/batch_backend.py: BatchedEngineBackend as the HTTP threads see it: the constructor checks and engine
 //! options, the ready event, submit with the token admission, continue_job, session_counts, close(), and the worker
 //! thread (_work) that runs Batch (batch.rs).
+use super::admission::Reservation;
 use super::backend::{
     build_job, check_lookup, engine_environment, enqueue, family_markers, family_stop_ids, os_environ, repo_root,
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions,
@@ -225,7 +226,8 @@ pub fn plan(o: &BatchOptions) -> SchedResult<Plan> {
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&o.mtp_window) {
         return Err(SchedError::value(format!("The MTP window is 0..{}.", crate::api::MAX_MTP_WINDOW)));
     }
-    if o.mtp_window != MTP_WINDOW {
+    // An explicit 4096 is a bounded override on Qwen4, not the engine default.
+    if !crate::cli::formats::is_hy4(Path::new(&o.checkpoint)) {
         add(&["--mtp-window", &o.mtp_window.to_string()]);
     }
     if let Some(dir) = &o.state_dir {
@@ -268,6 +270,7 @@ pub struct ReadyCheck {
     // Results:
     pub memory_fit: Option<MemoryFit>,
     pub prefill_rows: Option<i64>,
+    pub prefill_interleave: bool,
     pub prefill_batch: bool,
     pub prefill_batch_rows: Option<i64>,
     pub free_contexts: Vec<i64>,
@@ -306,8 +309,13 @@ impl ReadyCheck {
         {
             return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
         }
+        // GLM resolves --prefill 0 to the default grid before it reports ready.
+        let requested = match self.requested_prefill {
+            Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
+            other => other,
+        };
         match int_of(ready.get("prefill_rows")) {
-            Some(rows) if (0..=4096).contains(&rows) && self.requested_prefill.is_none_or(|p| p == rows) => {
+            Some(rows) if (0..=4096).contains(&rows) && requested.is_none_or(|p| p == rows) => {
                 self.prefill_rows = Some(rows)
             }
             _ => return Err(SchedError::protocol("The engine did not return the selected prefill grid.")),
@@ -324,6 +332,7 @@ impl ReadyCheck {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
         self.stage_job = self.state_disk && matches!(ready.get("stage_job"), Some(Value::Bool(true)));
+        self.prefill_interleave = matches!(ready.get("prefill_interleave"), Some(Value::Bool(true)));
         self.prefill_batch = matches!(ready.get("prefill_batch"), Some(Value::Bool(true)));
         self.prefill_batch_rows = if self.prefill_batch {
             int_of(ready.get("prefill_batch_rows")).filter(|r| (64..=32768).contains(r))
@@ -481,13 +490,16 @@ impl BatchedEngineBackend {
         batch.expected_contexts = check.expected_contexts.clone();
         batch.free_contexts = check.free_contexts.clone();
         batch.prefill_rows = check.prefill_rows;
+        if options.conversation_cache_mib > 0 && check.streams > 1 && shared.config().model.arch == "glm5_next" {
+            batch.prefix_grid = check.prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize);
+        }
         batch.prefill_batch_op = check.prefill_batch;
         batch.prefill_batch_rows = check.prefill_batch_rows;
         batch.streams = check.streams;
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();
         batch.pack_enter = plan.pack_enter;
-        batch.prefill_interleave = options.prefill_interleave;
+        batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
         batch.interleave_min_rows = options.interleave_min_rows;
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));
@@ -598,14 +610,10 @@ pub fn batch_submit(
         }
         request.draft_adapt = Some(0);
     }
-    let mut admission = lock(&shared.admission);
-    let (pending, limit) = *admission;
-    if shared.jobs.full() || ids.len() as i64 > limit - pending {
-        return Err(SchedError::Api(ApiError::status("The batch request queue is full. Try again later.", 503)));
-    }
+    let reservation = Reservation::new(shared, ids.len() as i64)?;
     let job = build_job(shared, ids, &request, options)?;
-    enqueue(shared, &job)?;
-    admission.0 += ids.len() as i64;
+    enqueue(shared, &job, Some(reservation))?;
+    shared.work_ready.set();
     Ok(job)
 }
 
@@ -626,7 +634,10 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer) {
                     }
                 } else {
                     drop(batch);
-                    shared.closed.wait(0.005);
+                    // Retain the timer for disk polls, continuations and full output queues.
+                    // A submit between the empty check and the wait leaves the event set.
+                    shared.work_ready.wait(0.005);
+                    shared.work_ready.clear();
                 }
             }
         }

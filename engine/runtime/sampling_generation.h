@@ -48,6 +48,30 @@ inline float SampledDepthConfidence(float margin) {
   return values[bucket];
 }
 
+// The same proposal law for the serial CLI and the server. Keep the top two raw
+// logits for the margin even when the requested distribution has top_k == 1.
+template <class Engine>
+std::pair<int, float> SampledDraftPick(Engine& eng, int rows, const sampling::Options& options,
+                                       const sampling::PenaltyHistory& history, uint64_t position) {
+  if constexpr (requires { eng.DraftShortlist(rows, options.top_k); }) {
+    if (sampling::UseShortlist(options)) {
+      auto candidates = eng.DraftShortlist(rows, options.top_k);
+      if (!candidates.empty()) {
+        float best = -INFINITY, second = -INFINITY;
+        for (const auto& item : candidates.front()) {
+          const float v = float(item.value);
+          if (v > best) { second = best; best = v; }
+          else if (v > second) second = v;
+        }
+        auto dist = sampling::FromShortlist(std::move(candidates.front()), options);
+        return {dist.KeyedSample(options.seed, position), best - second};
+      }
+    }
+  }
+  const auto [logits, mapping] = eng.DraftLogits(rows);
+  return {sampling::Draw(logits, options, history, position, mapping), SampledRawMargin(logits)};
+}
+
 template <class Engine, class Copy, class Emit, class Metrics>
 class SampledGeneration {
  public:
@@ -65,6 +89,9 @@ class SampledGeneration {
     const double prefill_start = GenerationNow();
     if (o_.conversation && o_.conversation->restore) resume_ = o_.conversation->restore(stk_, carry_);
     else eng_.Reset();
+    if constexpr (requires { eng_.DFlashStart(eng_.ActiveStream(), int(ids_.size())); }) {
+      if (o_.dflash_draft) eng_.DFlashStart(eng_.ActiveStream(), int(ids_.size()));
+    }
     // A replayed tail inside the warm-up window keeps its gap-free MTP state. A tail without MTP state (a spec 0
     // turn) restarts the warm-up at the restored length, as batch serve does. Otherwise a fresh window as usual.
     const size_t mtp_start = DraftWarmupStart(ids_.size(), o_.mtp_prefix);
@@ -96,27 +123,29 @@ class SampledGeneration {
         ctoks_.back() = result_.ids.back();
       } else { copy_(stk_, carry_, kWide); ctoks_ = {result_.ids.back()}; }
     }
+    const int copy_span = CopyDepth(eng_, o_.lookup, o_.spec > 0 && !o_.dflash_draft && !o_.conversation);
     while (!Done()) {
       if (o_.spec == 0 && !(o_.dflash_draft && o_.lookup > 1)) { Serial(); continue; }
       const int bound = o_.dflash_draft
           ? std::min(std::max(o_.spec, o_.lookup), std::max(0, eng_.Context() - int(eng_.Length()) - 1))
-          : BoundedDraftDepth(std::max(o_.spec, o_.lookup), eng_.Context(),
+          : BoundedDraftDepth(std::max(o_.spec, copy_span), eng_.Context(),
                               int(eng_.Length()), mpos_, int(ctoks_.size()));
       const int depth = std::min(bound, o_.n - int(result_.ids.size()) - 1);
       if (depth == 0) { Serial(); continue; }
-      Step(depth);
+      Step(depth, copy_span);
     }
     result_.decode_seconds = GenerationNow() - decode_start;
     if (o_.conversation && o_.conversation->save && o_.conversation->save_generated_tail &&
         result_.forwards && valid_mtp_tail_) {
       const size_t logical = ids_.size() + result_.ids.size() - 1;
       if (eng_.Length() > logical) {
-        const int keep = ConversationRetainedRows(eng_.Length(), logical, ctoks_.size());
+        const size_t pending = o_.dflash_draft ? size_t(replay_) + 1 : ctoks_.size();
+        const int keep = ConversationRetainedRows(eng_.Length(), logical, pending);
         if (!keep) valid_mtp_tail_ = false;
         else {
           eng_.Truncate(logical);
           replay_ = keep - 1;
-          ctoks_.resize(keep);
+          if (!o_.dflash_draft) ctoks_.resize(keep);
           tail_logits_ = eng_.CopyLogits(1, keep - 1);
         }
       }
@@ -161,9 +190,6 @@ class SampledGeneration {
   bool Done() const { return result_.stopped || int(result_.ids.size()) >= o_.n; }
   // Absolute sequence position of the next generated token.
   uint64_t Next() const { return ids_.size() + result_.ids.size(); }
-  int Draw(const sampling::Distribution& distribution, uint64_t position) const {
-    return distribution.KeyedSample(o_.sampling.seed, position);
-  }
   // The target's own draw of the prompt's next token, from the prompt's last logits row.
   int FirstDraw() const { return sampling::Draw(tail_logits_, o_.sampling, penalties_, ids_.size()); }
   void Push(int token) {
@@ -182,7 +208,7 @@ class SampledGeneration {
     const auto logits = eng_.CopyLogits(1);
     tail_logits_ = logits;
     const bool save = o_.conversation && o_.conversation->save;
-    const bool catchup = o_.spec && save;
+    const bool catchup = o_.spec && save && !o_.dflash_draft;
     // Keep the new trunk stack before predictor catch-up overwrites H().
     if (save) Rows(carry_, 0, 0, 1);
     if (catchup) {
@@ -190,7 +216,7 @@ class SampledGeneration {
       mpos_ += int(ctoks_.size());
       copy_(stk_, carry_, kWide);
     }
-    if (o_.spec) valid_mtp_tail_ = catchup;
+    if (o_.spec && !o_.dflash_draft) valid_mtp_tail_ = catchup;
     metrics_.End(Metrics::kVerify, 1);
     Push(sampling::Draw(logits, o_.sampling, penalties_, Next()));
     if (catchup) ctoks_ = {result_.ids.back()};
@@ -200,43 +226,36 @@ class SampledGeneration {
     metrics_.StepDone();
   }
 
-  std::pair<sampling::Distribution, float> DraftDistribution(int rows) {
-    const auto [logits, mapping] = eng_.DraftLogits(rows);
-    // A penalized draft sees the emitted tokens and the drafts before it (Drafts adds them for the chain).
-    auto distribution = sampling::PenalizedDistribution(logits, o_.sampling, penalties_, mapping);
-    // Greedy head scoring can leave DraftMargin stale in a sampled request.
-    return {std::move(distribution), SampledRawMargin(logits)};
-  }
-
   struct Proposals {
     std::vector<int> ids;
-    std::vector<sampling::Distribution> probabilities;
     bool lookup = false;
   };
 
-  Proposals Drafts(int limit) {
+  Proposals Drafts(int limit, int copy_span) {
     Proposals out;
-    // Selecting lookup after comparing with a random MTP draw would change q.
-    auto copied = history_.Draft(std::min(o_.lookup, limit));
-    out.lookup = copied.size() > 1;
-    // A copy that crosses a stop ID: the rows after it cannot commit a token (draft_stop.h).
-    TrimDrafts(copied, o_.stop_ids, limit);
+    const int copy_depth = std::min(o_.lookup, limit);
+    auto copied = history_.Direct(std::min(copy_span, limit));
     const int rows = int(ctoks_.size());
     metrics_.Begin();
-    eng_.Mtp(stk_, ctoks_.data(), rows, mpos_, !out.lookup);
+    eng_.Mtp(stk_, ctoks_.data(), rows, mpos_, copied.empty());
     metrics_.End(Metrics::kMtpFirst, rows);
     mpos_ += rows;
-    if (out.lookup) {
-      out.ids = copied;
-      for (int token : copied) out.probabilities.push_back(sampling::Distribution::Point(token));
+    float margin = 0;
+    if (copied.empty()) {
+      const auto first = SampledDraftPick(eng_, rows, o_.sampling, penalties_, Next());
+      out.ids.push_back(first.first);
+      margin = first.second;
+      if (copy_depth > 1) copied = history_.Continue(copy_depth, first.first);
+    }
+    if (copied.size() > 1) {
+      TrimDrafts(copied, o_.stop_ids, limit);
+      out.lookup = true;
+      out.ids = std::move(copied);
       metrics_.Margin(0, -1);
       ++result_.lookup_steps;
       return out;
     }
-    auto [first_distribution, margin] = DraftDistribution(rows);
     metrics_.Margin(0, margin);
-    out.probabilities.push_back(std::move(first_distribution));
-    out.ids.push_back(Draw(out.probabilities.back(), Next()));
     sampling::ProvisionalTokens chain(penalties_);
     float confidence = SampledDepthConfidence(margin);
     for (int k = 1; k < std::min(o_.spec, limit) && ChainMayGrow(out.ids, o_.stop_ids, limit); ++k) {
@@ -246,22 +265,21 @@ class SampledGeneration {
       eng_.Mtp(stk_ + size_t(kMaxRows) * kWide, &out.ids.back(), 1, mpos_ + k - 1);
       metrics_.End(Metrics::kMtpChain, 1);
       chain.Add(out.ids.back());
-      auto [next_distribution, next_margin] = DraftDistribution(1);
+      const auto [token, next_margin] = SampledDraftPick(eng_, 1, o_.sampling, penalties_, Next() + out.ids.size());
       margin = next_margin;
       confidence *= SampledDepthConfidence(margin);
       if (o_.draft_q > 0 && confidence < o_.draft_q) break;
       metrics_.Margin(k, margin);
-      out.probabilities.push_back(std::move(next_distribution));
-      out.ids.push_back(Draw(out.probabilities.back(), Next() + out.ids.size()));
+      out.ids.push_back(token);
     }
     return out;
   }
 
-  void Step(int limit) {
+  void Step(int limit, int copy_span) {
     const size_t base = eng_.Length();
     const uint64_t next = Next();
     const Proposals proposals = [&] {
-      if (!o_.dflash_draft) return Drafts(limit);
+      if (!o_.dflash_draft) return Drafts(limit, copy_span);
       Proposals p;
       if (const int lu = std::min(o_.lookup, limit); lu > 1) {
         auto copied = history_.Draft(lu);
@@ -290,31 +308,42 @@ class SampledGeneration {
     input.insert(input.end(), proposals.ids.begin(), proposals.ids.end());
     metrics_.Begin();
     eng_.Forward(input.data(), depth + 1, replay_, 1);
-    const auto logits = eng_.CopyLogits(depth + 1);
+    // Snapshots and traces need raw logits. Ordinary keyed verification only needs
+    // the top-k candidates; on overflow keep the original full-row path.
+    sampling::CandidateRows compact;
+    if (!o_.target_trace && !o_.conversation && !o_.dflash_draft)
+      compact = sampling::TargetCandidates(eng_, o_.sampling, depth + 1);
+    const auto logits = compact.empty() ? eng_.CopyLogits(depth + 1) : std::vector<float>{};
     metrics_.End(Metrics::kVerify, depth + 1);
     // Match acceptance: every emitted token is the target's own keyed draw at its position.
     const std::vector<int> verified = sampling::MatchAccept(proposals.ids, &penalties_, [&](size_t row) {
+      if (!compact.empty())
+        return sampling::FromShortlist(std::move(compact[row]), o_.sampling).KeyedSample(o_.sampling.seed, next + row);
       const auto row_logits = std::span(logits).subspan(row * size_t(eng_.Vocabulary()), eng_.Vocabulary());
       return sampling::Draw(row_logits, o_.sampling, penalties_, next + row);
     });
     const int accepted = int(verified.size()) - 1;
-    tail_logits_.assign(logits.begin() + size_t(accepted) * eng_.Vocabulary(),
-                        logits.begin() + size_t(accepted + 1) * eng_.Vocabulary());
+    if (o_.conversation && o_.conversation->save)
+      tail_logits_.assign(logits.begin() + size_t(accepted) * eng_.Vocabulary(),
+                          logits.begin() + size_t(accepted + 1) * eng_.Vocabulary());
     eng_.Truncate(base + accepted + 1);
     if (o_.dflash_draft) {
       if (depth > 0 && o_.dflash_commit) o_.dflash_commit(int(base), accepted + 1);
     } else {
-      Rows(stk_, 0, 0, accepted + 1);
-      ctoks_ = verified;
+      const int prefix = HoldVerifiedPairs(eng_, stk_, verified, mpos_, copy_);
+      ctoks_.assign(verified.begin() + prefix, verified.end());
     }
     for (size_t i = 0; i < verified.size() && !Done(); ++i) {
       Push(verified[i]);
-      Trace(std::span(logits).subspan(i * eng_.Vocabulary(), eng_.Vocabulary()));
+      if (o_.target_trace) Trace(std::span(logits).subspan(i * eng_.Vocabulary(), eng_.Vocabulary()));
     }
     replay_ = accepted;
     result_.accepted += accepted;
     result_.attempted += depth;
-    if (proposals.lookup) result_.lookup_accepted += accepted;
+    if (proposals.lookup) {
+      result_.lookup_accepted += accepted;
+      if (!o_.dflash_draft) history_.ObserveCopy(depth, accepted);
+    }
     ++result_.forwards;
     metrics_.Accepted(depth, accepted);
     metrics_.StepDone();

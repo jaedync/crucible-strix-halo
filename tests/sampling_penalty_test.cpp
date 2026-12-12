@@ -223,7 +223,66 @@ static void FiniteStaysFinite() {
   assert(PenalizedArgmax(tied, Penalties(0.5, 0, 0), prompt) == 0);
 }
 
+// A device argmax is a proof only if no competitor can gain and the winner cannot lose.
+// Change the history between draws, including temporary drafts and a transition to output sampling.
+static void PackedGreedyPenalties() {
+  constexpr int vocab = 32;
+  std::mt19937 rng(431);
+  PenaltyHistory history(std::vector<int>{1, 5, 7}, 3, vocab);
+  const Options common = Penalties(1, 1.5, 0);
+  int fast = 0, slow = 0;
+  for (int trial = 0; trial < 2000; ++trial) {
+    const int token = int(rng() % 16);
+    if (history.Count(token) && rng() % 2) history.Remove(token);
+    else history.Add(token);
+    Options o = trial % 3 ? common : Penalties(trial % 2 ? 0.75 : 1.2, trial % 5 ? 1 : -1, 0.1);
+    if (trial % 11 == 0) o.temperature = 0.7;
+    if (trial % 13 == 0) o.frequency_penalty = -0.5;
+    std::vector<float> row(vocab);
+    for (float& x : row) x = float(int(rng() % 12) - 6);
+    const int best = int(std::max_element(row.begin(), row.end()) - row.begin());
+    const int target = Draw(row, o, history, trial);
+    int copies = 0;
+    auto copy_row = [&](int i) { assert(i == 0); ++copies; return row; };
+    auto result = MatchAcceptPhased({}, std::span(&best, 1), o, {}, -1, false, trial, {}, vocab, copy_row, &history, true);
+    assert(result == std::vector<int>{target});
+    if (!copies) ++fast; else ++slow;
+  }
+  assert(fast > 50 && slow > 50);
+  // The first accepted token changes the second row's penalty. Undo it before returning.
+  const int drafts[] = {22}, greedy[] = {22, 22};
+  int copies = 0;
+  auto copy_row = [&](int i) {
+    assert(i == 1); ++copies;
+    std::vector<float> row(vocab, -1.f);
+    row[22] = 2.f; row[23] = 1.f;
+    return row;
+  };
+  const auto out = MatchAcceptPhased(drafts, greedy, common, {}, -1, false, 1, {}, vocab, copy_row, &history, true);
+  assert((out == std::vector<int>{22, 23}) && copies == 1 && history.Count(22) == 0);
+
+  // The think-end token changes the sampling law before the next row, even with an untouched winner.
+  Options output = common;
+  output.temperature = 0.7;
+  output.top_k = 1;
+  const int phased_greedy[] = {22, 23};
+  copies = 0;
+  auto output_row = [&](int i) {
+    assert(i == 1); ++copies;
+    std::vector<float> row(vocab, -1.f);
+    row[23] = 4.f;
+    return row;
+  };
+  const auto phased = MatchAcceptPhased(drafts, phased_greedy, common, output, 22, true, 1, {}, vocab,
+                                         output_row, &history, true);
+  assert(phased == out && copies == 1 && history.Count(22) == 0);
+  assert(!PenaltiesKeepWinner(common, history, 0));
+  assert(!PenaltiesKeepWinner(Penalties(1, -0.5, 0), history, 22));
+  assert(!PenaltiesKeepWinner(Penalties(1.5, 0, 0), history, 5));
+}
+
 int main() {
+  PackedGreedyPenalties();
   HandComputed();
   Ranges();
   MatchesFilteredCopy();

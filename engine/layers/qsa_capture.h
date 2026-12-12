@@ -41,6 +41,34 @@ inline void QsaWritePoolCapture(const std::string& name, const QsaPoolElem* devi
   }
 }
 
+// K or V cache of n positions as FP16 [n][kKvHeads][kHeadDim], dequantizing inline Q8_0-g32 on host when needed.
+inline void QsaWriteKvCapture(const std::string& name, const __half* device, int n, int kv_layout) {
+  if (kv_layout == kQsaKvLayoutFp16) {
+    QsaWriteCapture(name, device, (size_t)n * kKvHeads * kHeadDim);
+    return;
+  }
+  const size_t raw_bytes = (size_t)n * KvqPositionBytes(kv_layout);
+  std::vector<uint8_t> raw(raw_bytes);
+  HIP_OK(hipMemcpy(raw.data(), device, raw_bytes, hipMemcpyDeviceToHost));
+  std::vector<__half> out((size_t)n * kKvHeads * kHeadDim);
+  for (int p = 0; p < n; ++p) {
+    for (int g = 0; g < kKvHeads; ++g) {
+      const uint8_t* head = raw.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
+      const auto* q = reinterpret_cast<const int8_t*>(head);
+      const auto* scales = reinterpret_cast<const __half*>(head + kHeadDim);
+      __half* dst = out.data() + ((size_t)p * kKvHeads + g) * kHeadDim;
+      for (int d = 0; d < kHeadDim; ++d) {
+        dst[d] = __float2half(static_cast<float>(q[d]) * __half2float(scales[d >> 5]));
+      }
+    }
+  }
+  std::ofstream file(name, std::ios::binary);
+  if (!file.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(__half))) {
+    std::fprintf(stderr, "cannot write QSA capture: %s\n", name.c_str());
+    std::exit(1);
+  }
+}
+
 // q_normed: a.q holds the normalized query (false in prefill).
 inline void CaptureQsa(const QsaArgs& a, int layer, bool q_normed = true) {
   const char* dir = crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR");
@@ -72,8 +100,8 @@ inline void CaptureQsa(const QsaArgs& a, int layer, bool q_normed = true) {
   QsaWriteCapture(prefix+".q.f32",a.q,(size_t)a.R*kQsaQWidth);
   QsaWriteCapture(prefix+".idx.f32",a.idx,(size_t)a.R*kQsaIdxWidth);
   QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n,a.c.pool_bf16);
-  QsaWriteCapture(prefix+".k.f16",a.c.k,(size_t)n*512);
-  QsaWriteCapture(prefix+".v.f16",a.c.v,(size_t)n*512);
+  QsaWriteKvCapture(prefix+".k.f16",a.c.k,n,a.c.kv_layout);
+  QsaWriteKvCapture(prefix+".v.f16",a.c.v,n,a.c.kv_layout);
   QsaWriteCapture(prefix+".sel.i32",a.sel,(size_t)a.R*512);
   QsaWriteCapture(prefix+".nsel.i32",a.nsel,a.R);
   QsaWriteCapture(prefix+".suh.f16",a.suh_o,kQsaOutWidth);

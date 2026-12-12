@@ -9,12 +9,12 @@ namespace crucible {
 
 class BlockDraftHead {
  public:
-  BlockDraftHead(const Lin& source, const std::vector<int>& blocks, bool adaptive)
+  BlockDraftHead(const Lin& source, const std::vector<int>& blocks, bool adaptive, bool build_front = true)
       : source_(source), head_(source), adaptive_(adaptive), seen_(source.O / 128, false) {
     head_.front_s = 0;
     const int capacity = adaptive ? source.O : (int)blocks.size() * 128;
     HIP_OK(hipMalloc(&head_.tiles, (size_t)capacity * source.I * source.K / 8));
-    HIP_OK(hipMalloc(&front_.tiles, (size_t)capacity * source.I * source.K / 8));
+    if (build_front) HIP_OK(hipMalloc(&front_.tiles, (size_t)capacity * source.I * source.K / 8));
     HIP_OK(hipMalloc(&head_.svh, (size_t)capacity * sizeof(__half)));
     HIP_OK(hipMalloc(&mapping_, (size_t)capacity / 128 * sizeof(int)));
     head_.O = 0;
@@ -24,7 +24,7 @@ class BlockDraftHead {
 
   ~BlockDraftHead() {
     HIP_OK_CLEANUP(hipFree(head_.tiles));
-    HIP_OK_CLEANUP(hipFree(front_.tiles));
+    if (front_.tiles) HIP_OK_CLEANUP(hipFree(front_.tiles));
     HIP_OK_CLEANUP(hipFree(head_.svh));
     HIP_OK_CLEANUP(hipFree(mapping_));
   }
@@ -70,6 +70,9 @@ class BlockDraftHead {
 
   void UploadMapping() {
     HIP_OK(hipMemcpy(mapping_, blocks_.data(), blocks_.size() * sizeof(int), hipMemcpyHostToDevice));
+    // DFlash2 rescores engine-order blocks only. Avoid a vocabulary-sized transpose
+    // every time a prompt or a verified token adds a context block.
+    if (!front_.tiles) return;
     // A new block changes the chunk stride of every item, so the whole front copy is rebuilt.
     uint32_t* const tiles = front_.tiles;
     front_ = head_;
@@ -79,7 +82,7 @@ class BlockDraftHead {
     HIP_OK(hipGetLastError());
   }
 
-  Lin source_, head_, front_;
+  Lin source_, head_, front_{};
   bool adaptive_;
   std::vector<int> blocks_;
   std::vector<bool> seen_;

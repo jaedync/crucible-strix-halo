@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.7` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.8` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -53,13 +53,26 @@ hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
 CRUCIBLE_PLE_HOST=1 build/crucible serve ~/models/Qwen4-35B-A3B-FP8 --port 8790
 ```
 
-To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
+To use DFlash2 with four streams:
 
 ```sh
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 build/crucible serve ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
-  --serial --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
+  --streams 4 --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
 ```
+
+Use `--serial` instead of `--streams 4` for a single request at a time.
+The target verifies the proposals in both modes. The checkpoint has eight rows: one anchor and seven proposals.
+With a four-row limit per request, two independent prefixes can share each draft pass.
+Each prefix has its own convolution boundary, attention window and selector.
+
+For an EXL3 target with a quantized draft head, the engine can replay a full draft block.
+The draft graph includes the vocabulary projection and the selector.
+The host still selects the verification depth and the accepted prefix.
+
+Set `--conversation-cache-mib` to enable the cache with DFlash2.
+Snapshots and slot checkpoints keep the target state. On resume, the draft KV window starts with the new rows.
+The draft model needs about 10 MiB of KV storage per slot in addition to its shared weights.
 
 `build/crucible serve` detects Qwen4 from `config.json`, loads `libcrucible_qwen4.so` in-process (or uses
 `build/engine/crucible-qwen4` when passed via `--engine`), enables `CRUCIBLE_PLE_HOST=1` automatically when a standalone
@@ -68,8 +81,7 @@ the default model ID to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/li
 runtime is installed.
 Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
 tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
-fallback on smaller-memory hosts; `--serial` and `--dflash` keep the cache off and have no memory fit, so they do not
-lower `--ctx` automatically), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
+fallback on smaller-memory hosts; `--serial` and `--dflash` start with the cache off, and `--serial` keeps the requested context), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
 `max_tokens` with HTTP 400). A request with no `max_tokens` gets all the context room after its prompt
 (`--default-max-tokens max`; give a number to cap it). Avoid `--ctx 1048576` unless you need full 1M context, as it
 allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
@@ -160,14 +172,10 @@ to turn it off) and apply the Qwen4-35B-A3B model-card sampling defaults for any
 | Thinking (default) | `1.0` | `0.95` | `20` | `0.0` | `0.0` |
 | Non-thinking (`enable_thinking: false`) | `0.7` | `0.80` | `20` | `0.0` | `1.5` |
 
-Request fields override serve flags, and serve flags (`--temperature`, `--top-k`, `--top-p`, `--min-p`,
-`--presence-penalty`) override the model-card defaults. Scoring requests stay greedy with no penalty. A request with
-`max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the non-thinking sampling
-defaults to unset fields; a request that omits `max_tokens` receives all remaining context room (`--default-max-tokens
-max`) and keeps thinking on. For pure greedy decoding on Qwen4, send `temperature: 0` and `presence_penalty: 0` in
-non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`, or with `--top-k 0 --top-p 1`
-added for explicit neutral filters). Sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking
-mode, which is deterministic but not pure greedy.
+Request fields override server flags. The server uses the [sampling defaults](SERVER.md#server-defaults) for fields that the client omits.
+If the server skips thinking for a short request, it uses the non-thinking defaults.
+For pure greedy decoding, send `temperature: 0` or start the server with `--temperature 0`.
+At zero temperature, the server applies only the penalties that you set with a flag or a request field.
 
 Speculative drafting accepts fewer draft tokens under sampling than under greedy decoding. Default sampled Qwen4
 requests therefore decode more slowly than the greedy MTP speeds in the tables below. With the model-card sampling
@@ -175,9 +183,16 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.7)
+## Latest measured highlights (v0.43.2 to v0.44.8)
 
-Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile) on `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
+Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA):
+
+- **Zero-spill ROCm 10.2, 140 W boost prefill, and multi-stream sampled decode (As of `v0.44.8`, `performance` profile, 102-arm sweep, full matrix in [BENCHMARKS.md](BENCHMARKS.md)):**
+  - `EXL3 4.08 HQ`: cold `140 W` boost prefill `4,615.5 tok/s` (`16K`, `3.42 s`, `140.1 W`), `4,498.5 tok/s` (`32K`, `7.04 s`), `4,119.1 tok/s` (`122K`, `29.59 s`, `140.0 W`); 4-minute soak (`52 x 16K`) held `139.9 W` (`2,676 to 2,690 MHz`). Decode (`384` tokens, MTP-7, greedy / vendor-sampled `T=0.7, top_p=0.80, top_k=20, pen=1.5` for thinking off): `C=1` `138.09 / 121.35 tok/s` (`112.1 W`), `C=1` thinking on (`T=1.0, top_p=0.95, top_k=20, pen=0`) `128.29 / 115.98`, `C=4` `245.67 / 241.39`, `C=8` `285.78 / 275.07`, `C=12` `386.74 / 370.49 tok/s` (`+22.1%` sampled vs `v0.44.7`), `C=16` `399.25 / 383.12 tok/s`.
+  - `EXL3 5.05 bpw`: cold `140 W` boost prefill `4,578.8` (`16K`) / `4,443.6 tok/s` (`32K`); decode (greedy / sampled): `C=1` `101.18 / 98.51 tok/s` (`103.3 W`), `C=12` `331.56 / 313.54 tok/s` (`111.3 W`).
+  - `libcrucible_qwen4.so` compiles `1,155/1,155` ROCm 10.2 kernels with `SCRATCH=0, VSPILL=0, SSPILL=0`.
+
+The earlier `balanced`-profile rows below use `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
 
 - **ROCm 10.2.0 and unified `MoeSgStageKernel<1..4>` (As of `v0.44.7`, `CRUCIBLE_PLE_HOST=1`, `--prefill 4096 --n 128`, vs `v0.44.6`):** `code_5079` MTP prefill `3,835.0 tok/s` (`+3.11%`) and decode `122.53 tok/s` (`+0.54%`); `prose_3669` AR prefill `3,836.2 tok/s` (`+1.82%`) and decode `69.57 tok/s` (`+0.22%`); `code_43441` MTP prefill `3,850.2 tok/s` (`+1.83%`); `CRUCIBLE_EXACT=1` stays `0.000000` bit-exact (`bytes_equal=True`).
 

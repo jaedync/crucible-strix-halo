@@ -73,17 +73,28 @@ const SCHEMA_ONE: [&str; 2] = ["items", "additionalProperties"];
 /// format_grammar.grammar_schema: the schema for the engine. Each `format` of EXACT becomes `pattern` with its exact
 /// regex, at the same key position, and each `pattern` is in its engine form.
 pub fn grammar_schema(schema: &Value) -> Value {
-    changed_schema(schema).unwrap_or_else(|| schema.clone())
+    changed_schema(schema, false).unwrap_or_else(|| schema.clone())
 }
 
-/// grammar_schema, or None when nothing changes (Python returns `schema` itself).
-fn changed_schema(schema: &Value) -> Option<Value> {
+/// The engine keys its compile queue by spec bytes. Only normalize validated, standalone
+/// response schemas. Keep references and structural tags on the original conversion path.
+pub(super) fn response_grammar_schema(schema: &Value) -> Value {
+    changed_schema(schema, !super::has_ref(schema)).unwrap_or_else(|| schema.clone())
+}
+
+fn changed_schema(schema: &Value, strip_annotations: bool) -> Option<Value> {
     let Value::Dict(d) = schema else { return None };
     let mut out: Option<Dict> = None;
+    let child = |node: &Value| changed_schema(node, strip_annotations);
     for (key, value) in d {
+        // Only schema keywords are inert. Map keys and literal objects can have the same names.
+        if strip_annotations && matches!(key.as_str(), "description" | "title") && matches!(value, Value::Str(_)) {
+            out.get_or_insert_with(|| d.clone()).shift_remove(key);
+            continue;
+        }
         let new = match value {
             Value::Dict(children) if SCHEMA_MAPS.contains(&key.as_str()) => {
-                let news: Vec<Option<Value>> = children.values().map(changed_schema).collect();
+                let news: Vec<Option<Value>> = children.values().map(child).collect();
                 news.iter().any(Option::is_some).then(|| {
                     Value::Dict(
                         children
@@ -95,14 +106,14 @@ fn changed_schema(schema: &Value) -> Option<Value> {
                 })
             }
             Value::List(children) if SCHEMA_LISTS.contains(&key.as_str()) => {
-                let news: Vec<Option<Value>> = children.iter().map(changed_schema).collect();
+                let news: Vec<Option<Value>> = children.iter().map(child).collect();
                 news.iter().any(Option::is_some).then(|| {
                     Value::List(
                         children.iter().zip(news).map(|(child, new)| new.unwrap_or_else(|| child.clone())).collect(),
                     )
                 })
             }
-            _ if SCHEMA_ONE.contains(&key.as_str()) => changed_schema(value),
+            _ if SCHEMA_ONE.contains(&key.as_str()) => child(value),
             _ => None,
         };
         if let Some(new) = new {
@@ -211,6 +222,57 @@ mod tests {
     }
 
     #[test]
+    fn response_grammar_key_ignores_only_schema_annotations() {
+        let plain = v(r#"{"type":"object","properties":{"description":{"type":"string"},"title":{"type":"integer"}},
+            "required":["description","title"],"additionalProperties":false}"#);
+        let mut specs = std::collections::HashSet::new();
+        for i in 0..12 {
+            let schema = v(&format!(
+                r#"{{"type":"object","title":"root {i}","properties":{{
+                "description":{{"description":"field {i}","type":"string"}},
+                "title":{{"type":"integer","title":"unit {i}"}}}},
+                "required":["description","title"],"additionalProperties":false}}"#
+            ));
+            let before = dumps(&schema);
+            let constraint = answer_request(&schema).unwrap().unwrap();
+            specs.insert(constraint.get("spec").unwrap().as_str().unwrap().to_owned());
+            assert_eq!(dumps(&schema), before);
+        }
+        assert_eq!(specs.len(), 1);
+        assert!(specs.contains(&compact(&plain).unwrap()));
+    }
+
+    #[test]
+    fn response_grammar_key_follows_schema_children_but_not_data() {
+        let schema = v(r#"{"type":"array","description":"list","prefixItems":[{"type":"integer","title":"id"}],
+            "items":{"anyOf":[{"type":"null","title":"empty"},{"type":"object",
+                "additionalProperties":{"type":"string","description":"unit"}}]},
+            "examples":[{"description":"literal"}]}"#);
+        let expected = v(r#"{"type":"array","prefixItems":[{"type":"integer"}],
+            "items":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":{"type":"string"}}]},
+            "examples":[{"description":"literal"}]}"#);
+        assert_eq!(dumps(&spec(&answer_request(&schema).unwrap())), dumps(&expected));
+    }
+
+    #[test]
+    fn response_grammar_key_preserves_references_literals_and_property_order() {
+        for text in [
+            r##"{"$defs":{"title":{"type":"integer","title":"target"}},"$ref":"#/$defs/title"}"##,
+            r#"{"const":{"description":"keep this","title":7}}"#,
+            r#"{"enum":[{"title":"a"},{"title":"b"}]}"#,
+            r#"{"type":"object","properties":{"title":{"type":"integer"},"description":{"type":"string"}}}"#,
+            r#"{"type":"object","properties":{"description":{"type":"string"},"title":{"type":"integer"}}}"#,
+        ] {
+            let schema = v(text);
+            let constraint = answer_request(&schema).unwrap().unwrap();
+            assert_eq!(constraint.get("spec").and_then(Value::as_str), Some(text));
+        }
+        let tool = wrap(&v(r#"{"type":"integer","description":"tool parameter"}"#));
+        let constraint = tool_request(&tool).unwrap().unwrap();
+        assert!(constraint.get("spec").unwrap().as_str().unwrap().contains("tool parameter"));
+    }
+
+    #[test]
     fn an_exact_format_becomes_its_pattern() {
         for (format, regex) in EXACT_ENGINE.iter() {
             let schema = v(&format!(
@@ -218,7 +280,7 @@ mod tests {
                 "required": ["v"], "additionalProperties": false}}"#
             ));
             let answer = spec(&answer_request(&schema).unwrap());
-            let expected = Value::Dict(crate::dict! {"type" => "string", "pattern" => regex.as_str(), "title" => "t"});
+            let expected = Value::Dict(crate::dict! {"type" => "string", "pattern" => regex.as_str()});
             assert_eq!(dumps(answer.get("properties").unwrap().get("v").unwrap()), dumps(&expected), "{format}");
         }
     }

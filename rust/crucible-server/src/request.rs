@@ -2,7 +2,13 @@
 use crate::dict;
 use crucible_chat::{Dict, Value};
 
+/// Flash-Next and the family-neutral API use a bounded window. GLM treats zero as MTP off.
 pub const MTP_WINDOW: i64 = 4096;
+
+/// Qwen4 needs full history for its default continuation policy (engine/runtime/decode_policy.h).
+pub const fn default_mtp_window(qwen4: bool) -> i64 {
+    if qwen4 { 0 } else { MTP_WINDOW }
+}
 
 /// Output-phase sampling options applied after the </think> token boundary (issue #17).
 #[derive(Clone, Debug, PartialEq)]

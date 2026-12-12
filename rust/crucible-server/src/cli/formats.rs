@@ -15,10 +15,12 @@ pub const HY4_MODEL_NAME: &str = "hy4-flash";
 pub const K4MC_FORMAT: &str = "hy4-exl3-mc";
 pub const K4MC_VIEWS: [&str; 2] = ["k8-compact", "k6-compact"];
 /// GENERATION_SAMPLING
-pub const GENERATION_SAMPLING: [&str; 4] = ["temperature", "top_k", "top_p", "min_p"];
+pub const GENERATION_SAMPLING: [&str; 7] = crate::api::OUTPUT_SAMPLING_FIELDS;
 /// GENERATION_OTHER
-pub const GENERATION_OTHER: [&str; 6] =
-    ["bos_token_id", "eos_token_id", "pad_token_id", "do_sample", "transformers_version", "_from_model_config"];
+pub const GENERATION_OTHER: [&str; 10] = [
+    "bos_token_id", "eos_token_id", "pad_token_id", "do_sample", "transformers_version", "_from_model_config",
+    "max_length", "max_new_tokens", "use_cache", "decoder_start_token_id",
+];
 
 // ---- inkling2_format ----
 pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
@@ -110,6 +112,7 @@ pub struct Glm5NextVisionConfig {
     pub num_heads: i64,
     pub image_size: i64,
     pub patch_size: i64,
+    pub in_channels: i64,
     pub temporal_patch_size: i64,
     pub spatial_merge_size: i64,
     pub out_hidden_size: i64,
@@ -121,6 +124,12 @@ pub struct Glm5NextVisionConfig {
 pub struct Glm5NextConfig {
     pub hidden_size: i64,
     pub num_hidden_layers: i64,
+    pub num_attention_heads: i64,
+    pub qk_head_dim: i64,
+    pub v_head_dim: i64,
+    pub intermediate_size: i64,
+    pub moe_intermediate_size: i64,
+    pub max_kda_rank: i64,
     pub num_kda_layers: i64,
     pub num_mla_layers: i64,
     pub first_k_dense_replace: i64,
@@ -154,6 +163,12 @@ impl Glm5NextConfig {
         Glm5NextConfig {
             hidden_size: GLM5NEXT_HIDDEN_SIZE,
             num_hidden_layers: GLM5NEXT_NUM_LAYERS,
+            num_attention_heads: 64,
+            qk_head_dim: 256,
+            v_head_dim: 256,
+            intermediate_size: 12288,
+            moe_intermediate_size: 2048,
+            max_kda_rank: 128,
             num_kda_layers: GLM5NEXT_KDA_LAYERS,
             num_mla_layers: GLM5NEXT_MLA_LAYERS,
             first_k_dense_replace: 3,
@@ -185,6 +200,7 @@ impl Glm5NextConfig {
                 num_heads: 16,
                 image_size: 448,
                 patch_size: 14,
+                in_channels: 3,
                 temporal_patch_size: 2,
                 spatial_merge_size: 2,
                 out_hidden_size: 4096,
@@ -946,7 +962,15 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
     let first_k_dense_replace = require_glm5next_int(text_cfg, "first_k_dense_replace", 3)?;
     let kv_lora_rank = require_glm5next_int(text_cfg, "kv_lora_rank", GLM5NEXT_KV_LORA_RANK)?;
     let q_lora_rank = require_glm5next_int(text_cfg, "q_lora_rank", 1536)?;
+    let num_attention_heads = require_glm5next_int(text_cfg, "num_attention_heads", 64)?;
+    let v_head_dim = require_glm5next_int(text_cfg, "v_head_dim", 256)?;
+    let intermediate_size = require_glm5next_int(text_cfg, "intermediate_size", 12288)?;
+    let moe_intermediate_size = require_glm5next_int(text_cfg, "moe_intermediate_size", 2048)?;
     let qk_head_dim = require_glm5next_int(text_cfg, "qk_head_dim", 256)?;
+    if num_attention_heads == 0 || v_head_dim == 0 || intermediate_size == 0
+        || num_attention_heads * v_head_dim > i32::MAX as i64 || num_attention_heads * qk_head_dim > i32::MAX as i64 {
+        return Err("glm5_next invalid workspace dimensions".into());
+    }
     let qk_nope_head_dim = require_glm5next_int(text_cfg, "qk_nope_head_dim", 256)?;
     let qk_rope_head_dim = require_glm5next_int(text_cfg, "qk_rope_head_dim", 0)?;
     let mla_use_nope = require_glm5next_bool(text_cfg, "mla_use_nope", true)?;
@@ -1185,6 +1209,7 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
             let v_heads = require_glm5next_int(vc, "num_heads", 16)?;
             let image_size = require_glm5next_int(vc, "image_size", 448)?;
             let patch_size = require_glm5next_int(vc, "patch_size", 14)?;
+            let in_channels = require_glm5next_int(vc, "in_channels", 3)?;
             let temporal_patch_size = require_glm5next_int(vc, "temporal_patch_size", 2)?;
             let spatial_merge_size = require_glm5next_int(vc, "spatial_merge_size", 2)?;
             let out_hidden_size = require_glm5next_int(vc, "out_hidden_size", hidden_size)?;
@@ -1198,6 +1223,7 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
                 || image_size <= 0
                 || patch_size <= 0
                 || image_size % patch_size != 0
+                || in_channels <= 0
                 || temporal_patch_size <= 0
                 || spatial_merge_size <= 0
                 || (image_size / patch_size) % spatial_merge_size != 0
@@ -1217,6 +1243,7 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
                 num_heads: v_heads,
                 image_size,
                 patch_size,
+                in_channels,
                 temporal_patch_size,
                 spatial_merge_size,
                 out_hidden_size,
@@ -1229,6 +1256,12 @@ pub fn glm5next_config(checkpoint: &Path) -> Result<Glm5NextConfig, String> {
     Ok(Glm5NextConfig {
         hidden_size,
         num_hidden_layers: num_layers,
+        num_attention_heads,
+        qk_head_dim,
+        v_head_dim,
+        intermediate_size,
+        moe_intermediate_size,
+        max_kda_rank: 128,
         num_kda_layers,
         num_mla_layers,
         first_k_dense_replace,
@@ -1287,7 +1320,7 @@ pub fn generation_defaults(checkpoint: &Path) -> Result<Vec<(String, Num)>, PyEr
     }
     let mut defaults = vec![];
     for name in GENERATION_SAMPLING {
-        let Some(value) = config.get(name) else { continue };
+        let Some(value) = config.get(name).filter(|v| !v.is_null()) else { continue };
         let mut value = match value {
             Value::Int(i) => Num::Int(*i),
             Value::Float(f) => Num::Float(*f),
@@ -1416,7 +1449,7 @@ mod tests {
     #[test]
     fn a_bad_file_stops_the_start() {
         let d = folder("bad");
-        for bad in ["{", "[]", r#"{"temperature": "hot"}"#, r#"{"top_p": true}"#, r#"{"repetition_penalty": 1.1}"#] {
+        for bad in ["{", "[]", r#"{"temperature": "hot"}"#, r#"{"top_p": true}"#, r#"{"repetition_penalty": false}"#] {
             checkpoint(&d, Some(bad), HY4_MODEL_TYPE);
             assert!(generation_defaults(&d).unwrap_err().is_value_error(), "{bad}");
         }

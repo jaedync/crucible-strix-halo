@@ -49,6 +49,7 @@ struct SessionConfig {
   bool cache_probation = true;
   int cache_idle_minutes = 30;
   bool slot_checkpoints = false;
+  std::vector<int> slot_contexts;  // Empty for sessions with caller-selected per-request capacities.
 };
 
 struct SessionInfo {
@@ -71,6 +72,7 @@ struct OpenRequest {
   std::string cache_control = "auto";
   int cache_prefix_tokens = 0, shared_prefix_tokens = 0;
   int slot_context = 0;  // 0 => session default info_.context; >0 => explicit per-slot KV capacity
+  int lookup = 0, lookup_min = 8;  // Optional batch-v1 prompt lookup.
 };
 
 struct Event {
@@ -86,6 +88,7 @@ struct Event {
   size_t cache_bytes = 0;
   double capture_seconds = 0, restore_seconds = 0;
   std::string message;  // ERROR events
+  size_t slot_device_bytes = 0, slot_checkpoint_bytes = 0;
 };
 
 using Events = std::vector<Event>;

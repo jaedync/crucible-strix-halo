@@ -9,7 +9,8 @@ pub const PREFIXES: [&str; 3] =
     ["duplicate request field: ", "MTP cache allocation failed: ", "MTP cache initialization failed: "];
 
 /// KNOWN: the engine's fixed serve messages (sorted; generated from server/engine_messages.py v0.42.11).
-pub const KNOWN: [&str; 308] = [
+pub const KNOWN: [&str; 309] = [
+    "--dflash is only supported on Qwen4 GPU builds",
     "BindSlotLoopBanks: bank ID out of range",
     "BindSlotLoopBanks: no such stream",
     "CRUCIBLE_COMPACT_STATE must be 0 or 1",
@@ -74,6 +75,7 @@ pub const KNOWN: [&str; 308] = [
     "batch token IDs must be in [0, 248320)",
     "batch token list has an empty field",
     "batch worker state is uncertain; restart the worker",
+    "batched --dflash requires a single target pass",
     "cache-idle-minutes must be in [1,10080]",
     "cache-probation must be 0 or 1",
     "cache_control must be auto, bypass, or refresh",
@@ -222,7 +224,6 @@ pub const KNOWN: [&str; 308] = [
     "request is not waiting for prefill",
     "rope must be plain, yarn2 or yarn4 and hold the request in a mode of this engine",
     "sequence slot generation limit reached; restart the worker",
-    "serve --dflash does not support conversation cache or session replay yet",
     "serve cache and prefill settings exceed their supported ranges",
     "serve options must contain complete numeric values",
     "serve options need a value after each switch",
@@ -362,6 +363,9 @@ mod tests {
 
     #[test]
     fn loggable_keeps_fixed_texts_and_names() {
+        for text in ["--dflash is only supported on Qwen4 GPU builds", "batched --dflash requires a single target pass"] {
+            assert_eq!(loggable(Some(text)), text);
+        }
         assert_eq!(loggable(Some("vision is not enabled")), "vision is not enabled");
         assert_eq!(loggable(Some("duplicate request field: max_tokens")), "duplicate request field: max_tokens");
         assert_eq!(

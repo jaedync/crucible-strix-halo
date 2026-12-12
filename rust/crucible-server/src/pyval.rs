@@ -193,8 +193,18 @@ pub fn wall_time() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    // A scripted job advances the clock for both its handler and wire, never for another thread.
+    pub(crate) static TEST_MONOTONIC: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
 /// time.monotonic(): CLOCK_MONOTONIC in seconds, the clock of the Python server (and of its fakes).
 pub fn monotonic() -> f64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_MONOTONIC.get() {
+        return now;
+    }
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a valid out pointer.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };

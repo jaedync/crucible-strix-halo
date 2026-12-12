@@ -393,6 +393,8 @@ impl TcpConn {
         let port = stream.local_addr()?.port();
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        // Otherwise a delayed ACK for the headers can hold the first small SSE frame for 40 ms.
+        stream.set_nodelay(true)?;
         let reader = BufReader::with_capacity(65536, stream.try_clone()?);
         Ok(TcpConn {
             reader,
@@ -544,6 +546,14 @@ impl Conn for TcpConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_writes_do_not_wait_for_a_delayed_ack() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let conn = TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
+        assert!(conn.stream.nodelay().unwrap());
+    }
 
     fn head(bytes: &[u8]) -> HeadRead {
         read_head(&mut std::io::Cursor::new(bytes.to_vec())).unwrap()

@@ -340,6 +340,7 @@ impl Inkling2StreamParser {
         let mut tail_reasoning = String::new();
         let mut tail_content = String::new();
         if self.finish_reason.is_none() {
+            let truncated = upstream_reason == "length" && !self.stopped();
             let remaining = std::mem::take(&mut self.buf);
             self.tool_scan_from = 0;
             if !remaining.is_empty() {
@@ -348,6 +349,8 @@ impl Inkling2StreamParser {
                         self.reasoning_content.push_str(&remaining);
                         tail_reasoning.push_str(&remaining);
                     }
+                    // Between messages, pump retains only a possible header, never ordinary body text.
+                    ParserState::Between if truncated => {}
                     ParserState::Between | ParserState::Content => {
                         self.content.push_str(&remaining);
                         tail_content.push_str(&remaining);
@@ -362,7 +365,7 @@ impl Inkling2StreamParser {
             }
             self.state = ParserState::Stopped;
 
-            let reason = if !self.eos_seen && upstream_reason == "length" && !self.malformed.is_empty() {
+            let reason = if truncated {
                 "length".to_string()
             } else if !self.tool_calls.is_empty() {
                 "tool_calls".to_string()

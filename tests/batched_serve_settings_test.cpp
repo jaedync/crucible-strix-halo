@@ -53,6 +53,14 @@ int main() {
     try {parse({"--streams","4","--conversation-cache-mib","64","--host-reserve-mib",value});}catch(const std::exception&){rejected=true;}
     assert(rejected);
   }
+  assert(parse({"--streams","4","--dflash","/model"}).dflash == "/model");
+  assert(parse({"--streams","4"}).dflash.empty());
+  for (auto path : {"", "bad\npath"}) {
+    bool rejected = false;
+    try { parse({"--streams","4","--dflash",path}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+  }
   // serve --draft-blocks FILE replaces the embedded draft head; the path is absolute, empty means the default.
   assert(parse({"--streams","4"}).draft_blocks.empty());
   assert(parse({"--streams","4","--draft-blocks","/x/heads/a.txt"}).draft_blocks=="/x/heads/a.txt");

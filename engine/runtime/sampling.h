@@ -60,6 +60,9 @@ class Rng {
 
 // Keyed sampling law (G6b). A draw depends only on (seed, absolute position, token),
 // so a sampled request's output does not depend on speculation depth, spec=0, or batch packing.
+#ifdef __HIPCC__
+__host__ __device__
+#endif
 inline uint64_t Mix64(uint64_t x) {
   x += 0x9e3779b97f4a7c15ull;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -151,6 +154,7 @@ class Distribution {
 };
 
 struct Candidate { int token; double value; };
+using CandidateRows = std::vector<std::vector<Candidate>>;
 
 inline bool Higher(const Candidate& a, const Candidate& b) {
   return a.value > b.value || (a.value == b.value && a.token < b.token);
@@ -278,6 +282,32 @@ inline Distribution FromLogits(std::span<const float> logits, const Options& opt
   std::vector<Candidate> candidates = fast_top_k ? TopCandidates(logits, mapping, size_t(options.top_k))
                                                  : AllCandidates(logits, mapping);
   return FromCandidates(std::move(candidates), options, fast_top_k);
+}
+
+// Only a finite top-k lets a strict subset reproduce the host's normalization sum.
+// A penalty can promote a token outside the unpenalized shortlist.
+inline constexpr int kShortlistMaxK = 64;
+inline bool UseShortlist(const Options& o) {
+  return o.temperature > 0 && o.top_k > 0 && o.top_k <= kShortlistMaxK && !o.Penalized();
+}
+
+// Test engines and CPU builds only provide the full logits interface.
+template <class Engine>
+CandidateRows TargetCandidates(Engine& eng, const Options& o, int rows, int first = 0) {
+  if constexpr (requires { eng.TargetShortlist(rows, first, o.top_k); }) {
+    if (UseShortlist(o)) return eng.TargetShortlist(rows, first, o.top_k);
+  }
+  return {};
+}
+
+// The device may return extra candidates (including all boundary ties) in any order.
+// Sort by global ID on ties *before* the cut and sum in the same order as TopCandidates.
+inline Distribution FromShortlist(std::vector<Candidate> candidates, const Options& options) {
+  if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
+    throw std::invalid_argument(error);
+  std::sort(candidates.begin(), candidates.end(), Higher);
+  if (candidates.size() > size_t(options.top_k)) candidates.resize(options.top_k);
+  return FromCandidates(std::move(candidates), options, true);
 }
 
 inline Distribution Residual(const Distribution& p, const Distribution& q) {

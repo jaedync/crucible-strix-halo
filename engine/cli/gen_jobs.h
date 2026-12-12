@@ -110,6 +110,8 @@ inline std::string GenJobsIssue(std::vector<GenJob>& jobs) {
       return name + " needs --ctx " + std::to_string(o.ctx) + " --prefill " + PrefillText(o.prefill_rows) +
              ", but this process loads --ctx " + std::to_string(first.ctx) + " --prefill " +
              PrefillText(first.prefill_rows) + " (job 0); run it in a separate process";
+    if (o.dflash != first.dflash)
+      return name + " needs a different --dflash checkpoint than job 0; run it in a separate process";
     if (o.lora != first.lora)
       return name + " needs --lora " + (o.lora.empty() ? "none" : o.lora) +
              ", but this process loads --lora " + (first.lora.empty() ? "none" : first.lora) +

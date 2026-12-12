@@ -144,10 +144,44 @@ inline bool ResolveQsaPoolBf16(const char* value, bool exact_mode, bool native_f
   return !native_fp8_bf16;
 }
 
-inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded, bool pool_bf16 = kQsaPoolBf16) {
+// Runtime policy for CRUCIBLE_QSA_KV_QUANT:
+//   - kvl = 0 (fp16, default): [ctx][kKvHeads][kHeadDim] FP16 (512 B/head, 1024 B/pos per K or V side).
+//   - kvl = 1 (q8): inline Q8_0 per-32 symmetric int8 + 8 FP16 scales per head (272 B/head, 544 B/pos per side).
+//   - CRUCIBLE_EXACT=1 forces fp16 (0) unconditionally after validating the value.
+inline constexpr int kQsaKvLayoutFp16 = 0;
+inline constexpr int kQsaKvLayoutQ8 = 1;
+inline constexpr int kQsaQ8GroupSize = 32;
+inline constexpr int kQsaQ8GroupsPerHead = kHeadDim / kQsaQ8GroupSize;
+inline constexpr size_t kQsaQ8HeadBytes = size_t(kHeadDim) + size_t(kQsaQ8GroupsPerHead) * sizeof(uint16_t);
+inline constexpr size_t kQsaQ8PosBytes = size_t(kKvHeads) * kQsaQ8HeadBytes;
+static_assert(kHeadDim % kQsaQ8GroupSize == 0);
+static_assert(kQsaQ8HeadBytes == 272 && kQsaQ8HeadBytes % 16 == 0);
+static_assert(kQsaQ8PosBytes == 544 && kQsaQ8PosBytes % 16 == 0);
+
+inline int ResolveQsaKvQuant(const char* value, bool exact_mode) {
+  const std::string_view v = value ? std::string_view(value) : std::string_view{};
+  if (!v.empty() && v != "fp16" && v != "q8") {
+    throw std::invalid_argument("CRUCIBLE_QSA_KV_QUANT must be fp16 or q8");
+  }
+  if (exact_mode) return kQsaKvLayoutFp16;
+  if (v == "q8") return kQsaKvLayoutQ8;
+  return kQsaKvLayoutFp16;
+}
+
+// The K (and V) bytes of one position in KV layout `kvl` (0: fp16 rows of 512 halves; 1: inline Q8_0-g32, 544 B/pos).
+// The only K/V size formula of a snapshot: a new layout adds its size here (kv-h9-store section 5).
+inline size_t KvqPositionBytes(int kvl) {
+  if (kvl == kQsaKvLayoutFp16) return size_t(kKvHeads) * kHeadDim * 2;
+  if (kvl == kQsaKvLayoutQ8) return kQsaQ8PosBytes;
+  throw std::invalid_argument("unknown KV layout");
+}
+
+inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded, bool pool_bf16 = kQsaPoolBf16,
+                                           int kv_layout = kQsaKvLayoutFp16) {
   // 1,048,576 = kRopeMaxPositions (engine/runtime/rope_mode.h): the RoPE mode sets the real cap (CheckRopeContext).
   if (context < 1 || context > 1048576) throw std::invalid_argument("QSA cache context is out of range");
-  return {size_t(context) * 1024, size_t(context) * 1024,
+  const size_t kv_pos = KvqPositionBytes(kv_layout);
+  return {size_t(context) * kv_pos, size_t(context) * kv_pos,
           size_t(bounded ? kQsaRawSlots : context) * kQsaRawDim * sizeof(float),
           QsaPoolBytes(context, pool_bf16)};
 }
@@ -156,39 +190,35 @@ inline bool CacheAllocationFits(size_t free, size_t needed, size_t reserve) {
 }
 // mtp_rows: the positions of the MTP cache.
 inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp, int mtp_rows, int extra_qsa = 0,
-                                    bool pool_bf16 = kQsaPoolBf16) {
+                                    bool pool_bf16 = kQsaPoolBf16, int kv_layout = kQsaKvLayoutFp16) {
   if (mtp_rows < 1 || mtp_rows > context) throw std::invalid_argument("MTP cache rows are out of range");
-  const auto bytes = QsaCacheBytes(context, compact, pool_bf16), own = QsaCacheBytes(mtp_rows, compact, pool_bf16);
+  const auto bytes = QsaCacheBytes(context, compact, pool_bf16, kv_layout);
+  const auto own = QsaCacheBytes(mtp_rows, compact, pool_bf16, kv_layout);
   return (size_t(kLayers / kQsaPeriod) + size_t(extra_qsa > 0 ? extra_qsa : 0)) *
              (bytes[0] + bytes[1] + bytes[2] + bytes[3]) +
          (compact && !mtp ? 0 : own[0] + own[1] + own[2] + own[3]);
 }
 inline size_t QsaSequenceCacheBytes(int context, bool compact, bool mtp) {
-  return QsaSequenceCacheBytes(context, compact, mtp, context, 0, kQsaPoolBf16);
+  return QsaSequenceCacheBytes(context, compact, mtp, context, 0, kQsaPoolBf16, kQsaKvLayoutFp16);
 }
 // Serve admission charges the lazy MTP cache. A speculative request promotes it later;
 // a promotion that fails after admission would make that request depend on server load.
 inline size_t ServeQsaCacheBytes(int context, bool compact, int mtp_rows, int extra_qsa = 0,
-                                 bool pool_bf16 = kQsaPoolBf16) {
-  return QsaSequenceCacheBytes(context, compact, true, mtp_rows, extra_qsa, pool_bf16);
+                                 bool pool_bf16 = kQsaPoolBf16, int kv_layout = kQsaKvLayoutFp16) {
+  return QsaSequenceCacheBytes(context, compact, true, mtp_rows, extra_qsa, pool_bf16, kv_layout);
 }
 inline size_t ServeQsaCacheBytes(int context, bool compact) {
-  return ServeQsaCacheBytes(context, compact, context, 0, kQsaPoolBf16);
+  return ServeQsaCacheBytes(context, compact, context, 0, kQsaPoolBf16, kQsaKvLayoutFp16);
 }
 // Full storage always holds its MTP cache; a compact slot may not have one yet.
-inline size_t MissingMtpCacheBytes(int mtp_rows, bool compact, bool has_mtp, bool pool_bf16 = kQsaPoolBf16) {
+inline size_t MissingMtpCacheBytes(int mtp_rows, bool compact, bool has_mtp, bool pool_bf16 = kQsaPoolBf16,
+                                   int kv_layout = kQsaKvLayoutFp16) {
   if (!compact || has_mtp) return 0;
-  const auto bytes = QsaCacheBytes(mtp_rows, true, pool_bf16);
+  const auto bytes = QsaCacheBytes(mtp_rows, true, pool_bf16, kv_layout);
   return bytes[0] + bytes[1] + bytes[2] + bytes[3];
 }
 inline size_t QsaRawSnapshotBytes(int slots, size_t length) {
   return length ? size_t(slots ? slots : length) * kQsaRawDim * sizeof(float) : 0;
-}
-// The K (and V) bytes of one position in KV layout `kvl` (0: fp16 rows of 512 halves). The only K/V size formula of a
-// snapshot: a new layout adds its size here (kv-h9-store section 5).
-inline size_t KvqPositionBytes(int kvl) {
-  if (kvl != 0) throw std::invalid_argument("unknown KV layout");
-  return 512 * 2;
 }
 // One span of a QSA layer in a conversation snapshot: `bytes` in all; each `unit_rows` positions take `unit_bytes`, in
 // position order (0: the span does not grow by position, as the compact raw ring).
@@ -206,13 +236,19 @@ inline std::array<QsaSnapshotSpan, 4> QsaSnapshotSpans(int kvl, int raw_slots, s
 }
 
 template<class Caches, class Clear>
-bool ResetQsaCache(const Caches& caches, int layer, int context, Clear clear, bool pool_bf16 = kQsaPoolBf16) {
+bool ResetQsaCache(const Caches& caches, int layer, int context, Clear clear, bool pool_bf16 = kQsaPoolBf16,
+                   int kv_layout = -1) {
   const auto found = caches.find(layer);
   if (found == caches.end()) return false;
   const auto& cache = found->second;
   if (cache.raw_slots != 0 && cache.raw_slots != kQsaRawSlots)
     throw std::invalid_argument("unsupported raw cache layout");
-  const auto bytes = QsaCacheBytes(context, cache.raw_slots != 0, pool_bf16);
+  const int eff_kvl = [&]() -> int {
+    if (kv_layout >= 0) return kv_layout;
+    if constexpr (requires { cache.kv_layout; }) return cache.kv_layout;
+    return kQsaKvLayoutFp16;
+  }();
+  const auto bytes = QsaCacheBytes(context, cache.raw_slots != 0, pool_bf16, eff_kvl);
   const std::array<void*, 4> pointers{cache.k, cache.v, cache.ik_raw, cache.ik_pool};
   for (size_t i = 0; i < pointers.size(); ++i) clear(pointers[i], bytes[i]);
   return true;

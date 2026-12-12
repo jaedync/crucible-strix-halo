@@ -236,8 +236,8 @@ impl Startup for RpcStartup<'_> {
         self.call("setattr", dict! {"obj" => *obj, "name" => name, "value" => value}).map(|_| ())
     }
     fn vision_settings(&mut self, call: Call<i64>, family: &str) -> R<i64> {
-        // family=HY4_VISION or QWEN_VISION (server.vision), after max_pixels as in main().
-        let reference = if family == "hy4" { "HY4_VISION" } else { "QWEN_VISION" };
+        // family=HY4_VISION, GLM5NEXT_VISION, or QWEN_VISION (server.vision), after max_pixels as in main().
+        let reference = vision_family_ref(family);
         let mut kwargs = vec![];
         for (k, v) in call.kwargs {
             let after = k == "max_pixels";
@@ -246,6 +246,7 @@ impl Startup for RpcStartup<'_> {
                 kwargs.push(("family".into(), A::V(Value::Dict(dict! {"__ref__" => reference}))));
             }
         }
+        kwargs.push(("reorder_tool_results".into(), A::V(Value::Bool(vision_reorder_tool_results(family)))));
         self.make("VisionSettings", &Call { args: call.args, kwargs })
     }
     fn server_defaults(&mut self, defaults: &PyDefaults) -> R<i64> {
@@ -437,4 +438,33 @@ pub fn main(op: &Dict, reader: &mut BufReader<UnixStream>, writer: &mut UnixStre
         },
     };
     dict! {"done" => Value::Dict(done)}
+}
+
+fn vision_family_ref(family: &str) -> &'static str {
+    match family {
+        "hy4" => "HY4_VISION",
+        "glm5next" => "GLM5NEXT_VISION",
+        _ => "QWEN_VISION",
+    }
+}
+
+fn vision_reorder_tool_results(family: &str) -> bool {
+    matches!(family, "qwen" | "glm5next")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{vision_family_ref, vision_reorder_tool_results};
+
+    #[test]
+    fn rpc_vision_family_matches_native_startup() {
+        assert_eq!(vision_family_ref("hy4"), "HY4_VISION");
+        assert_eq!(vision_family_ref("glm5next"), "GLM5NEXT_VISION");
+        assert_eq!(vision_family_ref("qwen"), "QWEN_VISION");
+        assert_eq!(vision_family_ref("flashnext"), "QWEN_VISION");
+        assert!(vision_reorder_tool_results("qwen"));
+        assert!(vision_reorder_tool_results("glm5next"));
+        assert!(!vision_reorder_tool_results("flashnext"));
+        assert!(!vision_reorder_tool_results("hy4"));
+    }
 }

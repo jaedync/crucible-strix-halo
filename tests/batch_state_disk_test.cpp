@@ -979,6 +979,38 @@ void ForkPointChecks() {
   assert(tier.SpillFork(point, Policy(), false, tail, true, 1, 100, UINT64_MAX, save) == "present" && saves == 1);
 }
 
+// Write completion moves a state from queued_names_/writing_meta_ into index_ on the writer thread.
+// Presence(), Holds(), BestAndPending(), and StageWith() must never report absent/nostate during that transition.
+void HoldsAndStageAcrossWriteCompletion() {
+  auto options = Options();
+  options.root = Home() / "states-transition";
+  Tier tier(options, false);
+  const auto any = [](const StateMeta&) { return true; };
+  for (int i = 0; i < 32; ++i) {
+    const auto prompt = Tokens(90000 + i * 100, 40);
+    const std::span<const int> tail(prompt.data(), 30);
+    const auto snap = Make(tail, true, 0);
+    assert(tier.Disk().Presence(tail, Policy(), false) == -1);
+    assert(tier.Disk().Spill(snap->hist, Policy(), false, false, false, snap, *snap).empty());
+    // Poll atomically until the state reaches disk.
+    for (;;) {
+      const int p = tier.Disk().Presence(tail, Policy(), false);
+      assert(p == 0 || p == 1);
+      assert(tier.Holds(tail, Policy()));
+      const auto [best, pending] = tier.Disk().BestAndPending(prompt, Policy(), false, any, Tier::kPendingSeconds);
+      assert((best && best->key.size() == 30) || (pending && pending->key.size() == 30));
+      const auto st = tier.StageWith(Query(prompt), 0, [](const StateMeta&) {
+        return StageAdmit{0, nullptr, true};  // observe admission without starting a read
+      });
+      assert(st.state == StageState::Reading && (st.reason == "writing" || st.reason == "freeing"));
+      if (p == 1) break;
+    }
+    assert(tier.Disk().Presence(tail, Policy(), false) == 1);
+    assert(tier.Holds(tail, Policy()));
+  }
+  assert(tier.Drain(kDrainS));
+}
+
 int main() {
   ForkPointChecks();
   HandoverDrainBound();
@@ -1077,6 +1109,7 @@ int main() {
   TailTakesPrefixQueuePlace();
   PrefixStaysWithoutRoom();
   YarnStatesStayOffDisk();
+  HoldsAndStageAcrossWriteCompletion();
   fs::remove_all(Home());
   {
     // the disk identity names the MTP slot rows, so a state saved with another MTP bound

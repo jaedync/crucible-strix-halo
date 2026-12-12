@@ -142,10 +142,9 @@ pub fn draft_fields(parts: &[(Option<&Dict>, Option<&Dict>)]) -> Py<Option<Dict>
 /// note_token(turn, event): count one published token, and keep the cumulative draft counters that the first token
 /// event of a speculative step carries (engine/serve/batch_session.h BatchStepDraftFields). Counters only.
 pub fn note_token(turn: &mut Dict, event: &Dict) {
-    let Ok(count) = add(turn.get("decode_tokens").unwrap_or(&Value::Int(0)), &Value::Int(1)) else {
+    if crate::metrics_load::increment(turn, "decode_tokens").is_err() {
         return; // A counter must never fail a request.
-    };
-    turn.insert("decode_tokens".into(), count);
+    }
     if ENGINE_DRAFT_FIELDS.iter().all(|key| is_count(event.get(*key))) {
         let live: Dict = ENGINE_DRAFT_FIELDS.iter().map(|key| ((*key).to_string(), get(event, key))).collect();
         turn.insert("draft_live".into(), Value::Dict(live));

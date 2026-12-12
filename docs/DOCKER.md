@@ -19,7 +19,7 @@ Other kernels and ROCm versions are not tested.
 ## Build
 
 ```sh
-docker build -t crucible:v0.44.7 .
+docker build -t crucible:v0.44.8 .
 ```
 
 The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION`, builds the unified zero-Python Rust binary (`crucible`)
@@ -30,12 +30,12 @@ These build arguments change the defaults:
 
 | Argument | Default | Content |
 |---|---|---|
-| `CRUCIBLE_VERSION` | `v0.44.7` | The release tag to build |
+| `CRUCIBLE_VERSION` | `v0.44.8` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
 | `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:10.2.0-full` | The base image of the engine build; its AMD apt repository also serves the runtime stage |
 | `RUNTIME_IMAGE` | `docker.io/library/ubuntu:24.04` | The base image of the run, plus only the HIP runtime (`amdrocm-runtime`) |
 
-Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.44.7 .`
+Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.44.8 .`
 
 ## Model
 
@@ -57,7 +57,7 @@ docker run --rm --name crucible \
   -e CRUCIBLE_EXACT_RESUME=1 -e CRUCIBLE_TWIN=1 \
   -v "$CKPT":/models/pack:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.44.7 \
+  crucible:v0.44.8 \
   /models/pack --host 0.0.0.0 --port 8790 --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
@@ -133,7 +133,7 @@ docker run --rm \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
   --user "$(id -u):$(id -g)" \
   -p 8790:8790 \
-  crucible:v0.44.7 \
+  crucible:v0.44.8 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
@@ -166,7 +166,7 @@ docker run --rm --name crucible \
   --security-opt seccomp=unconfined \
   -v "$QWEN4_CKPT":/models/qwen4:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.44.7 \
+  crucible:v0.44.8 \
   /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
 ```
 

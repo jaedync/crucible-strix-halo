@@ -164,7 +164,39 @@ static bool ExpectParseFails(const std::string& json) {
   }
 }
 
+// The device assigns one trailing short task at most to an expert. A full task can precede it.
+static void TestGroupedMoeBounds() {
+  constexpr int span = kGlm5NextMoeTaskRowSpan;
+  auto check = [&](const std::vector<int>& counts) {
+    int total = 0, low = 0, high = 0;
+    for (int n : counts) {
+      total += n;
+      for (; n > 0; n -= span) {
+        if (n <= 64) ++low;
+        else ++high;
+      }
+    }
+    const auto grid = Glm5NextMoeTileBounds(static_cast<int>(counts.size()), total);
+    CHECK(low <= grid.low && high <= grid.high && low + high <= grid.all);
+    CHECK(grid.high <= grid.all && grid.low <= grid.all);
+  };
+  for (int a = 0; a <= 2 * span + 1; ++a) {
+    for (int b : {0, 1, 64, 65, 128, 129, 255, 256, 257, 320, 321}) check({a, b, 0});
+  }
+  const auto& g = kGlm5NextFlash;
+  for (int size : {17, 31, 511, 2047, 2048, 4095, 4096}) {
+    for (int experts : {g.num_experts_per_tok, g.n_routed_experts}) {
+      std::vector<int> counts(g.n_routed_experts);
+      for (int route = 0; route < size * g.num_experts_per_tok; ++route) ++counts[route % experts];
+      check(counts);
+    }
+  }
+  CHECK(Glm5NextMoeTileBounds(2, 2 * span).all == 3);
+  CHECK(Glm5NextMoeTileBounds(2, 2 * 65 + span - 1).high == 2);
+}
+
 int main() {
+  TestGroupedMoeBounds();
   // 1. Static preset validity.
   CHECK(kGlm5NextFlash.IsValid());
   CHECK(kGlm5NextVision.IsValid());
@@ -311,31 +343,35 @@ int main() {
   CHECK(slot_256k.kda_recurrent_bytes == size_t(34) * 64 * 128 * 128 * 2);
   // 11 * 262144 * (512 + 4) = 1,487,929,344 B (~1.39 GiB; latent alone is 11*512 = 5.5 KiB/tok)
   CHECK(slot_256k.mla_latent_kv_bytes == size_t(11) * 262144 * 516);
-  // kpool=4 compressed indexer keys: 11 * (65536 * 128 * 2 + 4 * 128 * 4)
-  CHECK(slot_256k.dsa_indexer_bytes == size_t(11) * (size_t(65536) * 128 * 2 + size_t(4) * 128 * 4));
+  // The indexer keeps both the raw key tail and the gate tail.
+  CHECK(slot_256k.dsa_indexer_bytes == size_t(11) * (size_t(65536) * 128 * 2 + size_t(2) * 4 * 128 * 4));
   // 1-layer MTP shares DSA indexer keys -> only 1 * 262144 * 516 bytes (~129 MiB).
   CHECK(slot_256k.mtp_state_bytes == size_t(262144) * 516);
   CHECK(slot_256k.TotalBytes() < 2u * gib);  // ~1.76 GiB per 256K slot!
 
-  // Prove 1..4 slots at 256K and 1..2 slots at 524K fit cleanly inside 128 GB UMA with 101.3 GiB weights!
+  // The largest image needs more space than the headroom in these text-only layouts.
+  auto text_cfg = cfg;
+  text_cfg.has_vision = false;
   const auto plan_4x256k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048);
-  CHECK(plan_4x256k.FitsBudget(uma_128g_usable));
+  CHECK(!plan_4x256k.FitsBudget(uma_128g_usable));
+  CHECK(plan_4x256k.total_need_bytes - plan_4x256k.vision_workspace_bytes <= uma_128g_usable);
 
   const auto plan_2x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/2, 524288, /*cache_mib=*/2048);
-  CHECK(plan_2x524k.FitsBudget(uma_128g_usable));
+  CHECK(!plan_2x524k.FitsBudget(uma_128g_usable));
+  CHECK(plan_2x524k.total_need_bytes - plan_2x524k.vision_workspace_bytes <= uma_128g_usable);
 
   const auto plan_1x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 524288, /*cache_mib=*/4096);
   CHECK(plan_1x524k.FitsBudget(uma_128g_usable));
 
   const auto plan_1x1m = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 1048576, /*cache_mib=*/2048);
-  CHECK(plan_1x1m.FitsBudget(uma_128g_usable));
+  CHECK(!plan_1x1m.FitsBudget(uma_128g_usable));
+  CHECK(plan_1x1m.total_need_bytes - plan_1x1m.vision_workspace_bytes <= uma_128g_usable);
 
-  // Review P2A-C2 regression: actual GPU Glm5NextDeviceState allocated bytes MUST stay <= PlanGlm5NextSlotBytes
-  // at 256K (<= 1.7625 GiB), 524K, and 1M so 4x256K, 2x524K, and 1x1M fit inside 128 GB UMA!
-  for (int ctx_len : {262144, 524288, 1048576}) {
+  // Odd lengths require independent rounding of the FP8 rows and FP32 scales.
+  for (int ctx_len : {1, 257, 65537, 262144, 524288, 1048576}) {
     const size_t planned = PlanGlm5NextSlotBytes(cfg, ctx_len).TotalBytes();
     const size_t actual = ComputeGlm5NextDeviceStateAllocBytes(cfg, ctx_len);
-    CHECK(actual > 0 && actual <= planned);
+    CHECK(actual > 0 && actual == planned);
   }
   CHECK(ComputeGlm5NextDeviceStateAllocBytes(cfg, 262144) <= size_t(1.7625 * double(gib)));
 
@@ -473,11 +509,40 @@ int main() {
     const size_t mla_decode = ComputeGlm5NextMlaChunkScratchBytes(cfg.geom, /*max_rows=*/16, 1024);
     CHECK(mla_decode >= size_t(32) * 64u * 512u * 4u);
 
-    // 4K prefill workspace (max_prefill_rows=4096) still fits 4x256K inside 128 GB UMA!
+    // Independent lower bound: disjoint stream, KDA, MLA, dense, MoE and shared scratch only.
+    for (int rows : {2048, 4096}) {
+      const auto plan = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows);
+      const size_t minimum = size_t(rows) * 1081344 + (128u << 20);
+      const size_t rollback = 4 * (81330176u + 11 * (4096u + 512u)) + 4096u * 4;
+      CHECK(plan.workspace_bytes >= minimum);
+      CHECK(plan.workspace_bytes == (rows == 2048 ? 2581450752ull : 4922028032ull));
+      CHECK(plan.rollback_bytes == 4 * rollback);
+      CHECK(plan.per_slot_bytes == 1889136640u);
+      CHECK(plan.slot_breakdown.TotalBytes() == plan.per_slot_bytes);
+      // Each 28x28 tile needs four patches. A rectangular image can use all 5,349 tiles.
+      constexpr size_t tile_floats = 6 * 28 * 28 + 10 * 4 * 1024 + 3 * 4 * 4096 + 5 * 4096;
+      CHECK(plan.vision_workspace_bytes == 5349 * tile_floats * sizeof(float));
+      Glm5NextSlotStorageOptions no_draft;
+      no_draft.include_mtp = false;
+      const auto ar = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
+      CHECK(ar.rollback_bytes == 0 && ar.total_need_bytes + plan.rollback_bytes == plan.total_need_bytes);
+      const auto exact = PlanGlm5NextMemoryBytes(cfg, 0, 0, 4, 262144, 0, rows, {}, 128, true);
+      CHECK(exact.workspace_bytes == (rows == 2048 ? 2715668480ull : 5190463488ull));
+      CHECK(plan.total_need_bytes >= plan.weights_bytes + plan.reserve_bytes + plan.slots_total_bytes +
+            plan.conversation_cache_bytes + plan.vision_workspace_bytes + minimum + 4 * rollback);
+      CHECK(plan.FitsBudget(plan.total_need_bytes));
+      CHECK(!plan.FitsBudget(plan.total_need_bytes - 1));
+    }
+
+    const auto small = PlanGlm5NextMemoryBytes(cfg, 0, 0, 1, 64, 0);
+    CHECK(small.vision_workspace_bytes * 5349 == plan_4x256k.vision_workspace_bytes * 64);
+    CHECK(PlanGlm5NextMemoryBytes(text_cfg, 0, 0, 1, 64, 0).vision_workspace_bytes == 0);
+
+    // 4K prefill needs more scratch than the default grid.
     const auto plan_4x256k_p4k =
         PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048,
                                 /*max_prefill_rows=*/4096);
-    CHECK(plan_4x256k_p4k.FitsBudget(uma_128g_usable));
+    CHECK(!plan_4x256k_p4k.FitsBudget(uma_128g_usable));
   }
 
   if (g_failures != 0) {

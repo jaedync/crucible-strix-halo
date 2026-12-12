@@ -98,7 +98,62 @@ static void SupersededEvictionOrder() {
   }
 }
 
+// Exhaust all three-entry tier assignments, LRU orders, pinned snapshots and byte deficits.
+// conversation_cache.h:47-57,147-179. The oracle selects one minimum at a time, not a sorted plan.
+static void PressureOrders() {
+  using Cache = PrefixCache<Snapshot>;
+  std::vector<int> order{0, 1, 2};
+  do {
+    for (int code = 0; code < 27; ++code) {
+      const int rank[] = {code % 3 - 1, code / 3 % 3 - 1, code / 9 - 1};
+      for (int held = 0; held < 3; ++held) {
+        for (int need = 1; need <= 4; ++need) {
+          Cache cache(6);
+          for (int i : order) assert(cache.Insert(std::vector<int>{i}, 0, 2, Make(i)));
+          const auto resume = cache.Find(std::vector<int>{held}, 0);
+          std::vector<int> lru(order);
+          lru.erase(std::find(lru.begin(), lru.end(), held));
+          lru.push_back(held);
+          std::vector<int> expected, evicted;
+          int host = 0;
+          while (host < need || int(expected.size()) * 2 < need) {
+            auto best = lru.end();
+            for (auto it = lru.begin(); it != lru.end(); ++it)
+              if (rank[*it] >= 0 && (best == lru.end() || rank[*it] < rank[*best])) best = it;
+            if (best == lru.end()) break;
+            if (*best != held) host += 2;
+            expected.push_back(*best);
+            lru.erase(best);
+          }
+          const bool fits = host >= need && int(expected.size()) * 2 >= need;
+          if (!fits) expected.clear();
+          cache.SetEvicted([&](const auto& entry, int) { evicted.push_back(entry.snapshot->value); });
+          assert(cache.ReserveHost(need, need, 10, 10,
+              [&](const auto& entry) { return rank[entry.snapshot->value]; },
+              [&](const auto& entry) { return entry.snapshot == resume ? 0 : 2; }) == fits);
+          assert(evicted == expected && cache.Bytes() == 6 - 2 * expected.size());
+          assert(resume && resume->value == held);
+        }
+      }
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+}
+
+static void OutsideReservation() {
+  PrefixCache<Snapshot> cache(10);
+  const std::vector<int> a{1}, b{2};
+  assert(cache.Insert(a, 0, 2, Make(1)));
+  auto resume = cache.Find(a, 0);
+  cache.SetOutside([] { return 8; });
+  for (auto key : {a, b}) {
+    assert(!cache.Insert(key, 0, 3, Make(2)));
+    assert(cache.Find(a, 0) == resume && cache.Bytes() == 2);
+  }
+}
+
 int main() {
+  PressureOrders();
+  OutsideReservation();
   SharedHostRoom();
   HostReserve();
   const auto small = ConversationAdmission::ForPrompt(4088, 4081, 4096, 256);

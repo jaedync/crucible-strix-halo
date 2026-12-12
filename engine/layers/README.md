@@ -45,9 +45,9 @@ Rank 2 (layer operators).
 The registry (`engine/switches.h`) is the truth for the names and the module of each switch.
 Names have the prefix `CRUCIBLE_`, left out here.
 
-- Numerics: `HC_WMMA`, `PERSISTENT_GDN`, `PF_EXACT_SPLIT`, `PF_GDN_EAGER`, `PF_GDN_MICRO`, `PF_HC_FUSED`, `PF_QSA_ROWS`.
+- Numerics: `HC_WMMA`, `PERSISTENT_GDN`, `PF_EXACT_SPLIT`, `PF_GDN_EAGER`, `PF_GDN_MICRO`, `PF_HC_FUSED`, `PF_QSA_ROWS`, `QSA_KV_QUANT`, `QSA_POOL_BF16`.
 - Diagnostic: `QSA_CAPTURE_AT`, `QSA_CAPTURE_DIR`, `QSA_CAPTURE_INDEX_ONLY`.
-- Build macro: `GDN_VSCAN_MUTANT`, `PERSISTENT_GDN_PREFETCH`, `PERSISTENT_GDN_SERIAL`, `PERSISTENT_HC_PIPE`, `PF_QSA_SCORE_MODE`, `QSA_POOL_BF16`, `QSA_PREFETCH`, `QSA_SPLITS`, `QSA_TRACE`.
+- Build macro: `GDN_VSCAN_MUTANT`, `PERSISTENT_GDN_PREFETCH`, `PERSISTENT_GDN_SERIAL`, `PERSISTENT_HC_PIPE`, `PF_QSA_SCORE_MODE`, `QSA_SPLITS`, `QSA_TRACE`.
 
 ## Lever ledger (closed)
 

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -149,6 +150,19 @@ void TestSampledDFlashParity() {
   assert(r_df.accepted > 0);
   assert(r_df.forwards < r_serial.forwards);
 
+  // A final, one-row sampled step must never run MTP catch-up on an empty pair list.
+  MockDFlashEngine tail_eng;
+  ConversationHooks hooks;
+  ConversationResume saved;
+  hooks.save = [&](const ConversationResume& state, float*, float*) { saved = state; };
+  auto tail_opt = df_opt;
+  tail_opt.conversation = &hooks;
+  tail_opt.n = 2;
+  const auto tail = GenerateSampled(tail_eng, prompt, tail_opt, stk.data(), carry.data(), copy, [](int) {}, m1);
+  assert(tail.ids == std::vector<int>(r_serial.ids.begin(), r_serial.ids.begin() + 2));
+  assert(saved.length == prompt.size() + 1 && !saved.prompt_only && saved.replay == 0);
+  assert(saved.mpos == 0 && !saved.have_carry && saved.pending_tokens.empty());
+
   // 3. A NaN drafter row cuts the proposals to zero on some steps. Each such step is a plain verify step
   // (the engine commits that one row itself), and the output stays equal to serial decode.
   MockDFlashEngine cut_eng;
@@ -237,12 +251,10 @@ void TestServeDFlashSettings() {
   assert(!sm.draft_q_set);
   assert(std::fabs(sm.policy.draft_q - 0.30) < 1e-6);
 
-  bool threw_cache = false;
-  try {
-    std::vector<std::string_view> bad1{"--dflash", "/tmp/dflash2", "--conversation-cache-mib", "1024"};
-    (void)ParseServeSettings(bad1);
-  } catch (const std::runtime_error&) { threw_cache = true; }
-  assert(threw_cache);
+  std::vector<std::string_view> cached{"--dflash", "/tmp/dflash2", "--conversation-cache-mib", "1024",
+                                       "--session-replay", "1"};
+  const auto sc = ParseServeSettings(cached);
+  assert(sc.cache_mib == 1024 && sc.session_replay && sc.dflash == "/tmp/dflash2");
 
   bool threw_replay = false;
   try {
@@ -254,7 +266,65 @@ void TestServeDFlashSettings() {
 
 }  // namespace
 
+// The saved target carries no draft KV. A slot may resume at any offset or reuse a ring.
+static void TestDraftWindows() {
+  std::array<DFlashWindow, 4> slots{};
+  std::array<int, 4> end{};
+  uint32_t seed = 39;
+  for (int i = 0; i < 10000; ++i) {
+    seed = 1664525u * seed + 1013904223u;
+    const int s = int(seed >> 30);
+    const int pos = seed % 13 ? end[s] : int(seed % 131072);
+    auto& w = slots[s];
+    const bool reset = seed % 17 == 0;
+    if (reset) w = {};
+    const int live = reset || pos != end[s] ? 0 : w.Rows(pos);
+    const int n = 1 + int(seed % 3151);
+    w.Commit(pos, n);
+    end[s] = pos + n;
+    assert(w.Rows(end[s]) == std::min(kDFlashWindow, live + n));
+    assert(w.Rows(end[s] + 1) == 0);
+    assert(w.Rows(end[s] - 1) == 0);
+  }
+  assert(DFlashPromptSkip(0, 4096, 43008) == 4096);
+  assert(DFlashPromptSkip(4096, 4096, 9000) == 2856);
+  assert(DFlashPromptSkip(4096, 4096, 0) == 0);
+}
+
+static void TestDraftGraphEviction() {
+  DFlashGraphCache<int> cache;
+  std::vector<std::pair<DFlashGraphKey, int>> recent;
+  std::mt19937 rng(819);
+  for (int i = 1; i <= 4000; ++i) {
+    if (rng() % 101 == 0) {
+      cache.Clear();
+      recent.clear();
+    }
+    const DFlashGraphKey key{int(rng() % 4), 1 << (rng() % 2), 128 * int(1 + rng() % 3)};
+    auto it = std::find_if(recent.begin(), recent.end(), [&](const auto& e) { return e.first == key; });
+    const int expected = it == recent.end() ? i : it->second;
+    if (it != recent.end()) recent.erase(it);
+    recent.emplace_back(key, expected);
+    if (recent.size() > 8) recent.erase(recent.begin());
+    int& entry = cache.Get(key);
+    if (!entry) entry = i;
+    assert(entry == expected);
+  }
+}
+
 int main() {
+  TestDraftGraphEviction();
+  TestDraftWindows();
+  // A pair shares the row-parallel projections. The unused anchor row must not escape
+  // into either chain, even if the first request stops at a missing candidate.
+  DFlashSelection packed{{8, -1, -1, 999, 3, 4, 5}, {8, 7, 6, 5, 4, 3, 2}};
+  const auto pair = DFlashUnpackPair(packed);
+  assert(pair[0].tokens[0] == 8 && pair[0].tokens[1] == -1);
+  assert(pair[1].tokens[0] == 3 && pair[1].tokens[2] == 5);
+  assert(pair[1].margins[0] == 4 && pair[1].margins[2] == 2);
+  for (const auto& chain : pair) assert(chain.tokens[kDFlashHalf - 1] == -1);
+  assert(DFlashHasPrevious(4, false) && !DFlashHasPrevious(4, true));
+  assert(!DFlashHasPrevious(0, true) && DFlashHasPrevious(5, true));
   // 1. Target layer tap mapping
   assert(DFlashAuxSlot(19) == 0);
   assert(DFlashAuxSlot(23) == 1);

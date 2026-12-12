@@ -1,4 +1,5 @@
 //! server/response.py CompletionResponse: the chat and completion replies (JSON and SSE) from the engine tokens.
+mod inkling;
 use crate::dict;
 use crate::error::{ApiError, Fail, Res};
 use crate::pyval::{ints, py_len, py_slice_from, uuid4_hex, wall_time};
@@ -62,6 +63,7 @@ pub struct CompletionResponse {
     pub request: Request,
     pub prompt_count: i64,
     pub base: Dict,
+    text_frame: String,
     pub stream: StreamState,
     pub ids: Vec<i64>,
     pub text: String,
@@ -72,6 +74,7 @@ pub struct CompletionResponse {
     pub stop_filter: StopSequences,
     pub tools: Option<ToolOutput>,
     pub think: ThinkSplitter,
+    inkling: Option<Box<crucible_chat::inkling2::Inkling2StreamParser>>,
     pub reasoning_tokens: i64,
     pub closed: Option<ThinkCap>,
     pub end_of_turn_kept: [i64; 2],
@@ -141,11 +144,8 @@ impl CompletionResponse {
         let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
         let stream_calls = request.stream && service.opt.stream_tool_calls;
         let glm5next = service.tokenizer.flag("glm5next");
-        let (flavor, think_end) = family_parsers_for(
-            service.tokenizer.flag("hy4"),
-            service.tokenizer.flag("qwen4"),
-            glm5next,
-        );
+        let (flavor, think_end) =
+            family_parsers_for(service.tokenizer.flag("hy4"), service.tokenizer.flag("qwen4"), glm5next);
         let whole = service.opt.extend_tool_tails;
         let tools = if chat && !request.tools.is_empty() {
             Some(ToolOutput::new(flavor, tool_request(request), stream_calls, whole).map_err(tool_fail)?)
@@ -156,11 +156,18 @@ impl CompletionResponse {
             Value::Int(i) if i >= 0 => Some(i as u32),
             _ => None,
         };
-        let think = ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
+        let inkling = (chat && service.tokenizer.flag("inkling2")).then(Box::default);
+        let mut think =
+            ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
+        if inkling.is_some() {
+            // The Inkling parser reads the channel from each message, including the first one.
+            think.thinking = false;
+        }
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
             base,
+            text_frame: String::new(),
             stream,
             ids: vec![],
             text: String::new(),
@@ -170,6 +177,7 @@ impl CompletionResponse {
             stop_filter: StopSequences::new(&stop),
             tools,
             think,
+            inkling,
             reasoning_tokens: 0,
             closed: None,
             end_of_turn_kept: [0, 0],
@@ -279,11 +287,54 @@ impl CompletionResponse {
         self.sse(wire, Value::Dict(body))
     }
 
+    /// Text deltas repeat the same envelope for the whole stream. Preserve the generic
+    /// chunk path for typed sinks, metrics, and non-text events.
+    fn text_chunk(&mut self, wire: &mut Wire, text: &str, token: Option<i64>, reasoning: bool) -> Res<()> {
+        use std::fmt::Write;
+        let chat = self.request.kind == "chat";
+        if self.sink.is_some() || self.request.crucible_metrics || (reasoning && !chat) {
+            let delta = if chat || reasoning {
+                let key = if reasoning { "reasoning_content" } else { "content" };
+                Value::Dict(dict! {key => text})
+            } else {
+                Value::str(text)
+            };
+            return self.chunk(wire, delta, None, token, None, false);
+        }
+        let frame = &mut self.text_frame;
+        if frame.is_empty() {
+            let base = crate::pyval::dumps_reply(&Value::Dict(self.base.clone()))?;
+            frame.reserve(base.len() + 160);
+            frame.push_str("data: ");
+            frame.push_str(base.strip_suffix('}').expect("object"));
+            frame.push_str(r#", "choices": [{"index": 0, "finish_reason": null, "#);
+        }
+        let prefix = frame.len();
+        frame.push_str(match (chat, reasoning) {
+            (false, _) => r#""text": "#,
+            (true, false) => r#""delta": {"content": "#,
+            (true, true) => r#""delta": {"reasoning_content": "#,
+        });
+        crucible_chat::pyjson::write_string(frame, text, true);
+        if chat {
+            frame.push('}');
+        }
+        if let Some(id) = token.filter(|_| self.request.return_token_ids) {
+            write!(frame, r#", "token_id": {id}"#).expect("string write");
+        }
+        frame.push_str("}]");
+        if self.request.include_usage {
+            frame.push_str(r#", "usage": null"#);
+        }
+        frame.push_str("}\n\n");
+        let sent = wire.write_sse(frame.as_bytes());
+        frame.truncate(prefix);
+        sent
+    }
+
     pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
-            let delta =
-                if self.request.kind == "chat" { Value::Dict(dict! {"content" => text}) } else { Value::str(text) };
-            self.chunk(wire, delta, None, token, None, false)?;
+            self.text_chunk(wire, text, token, false)?;
             self.displayed += py_len(text);
         }
         Ok(())
@@ -291,7 +342,7 @@ impl CompletionResponse {
 
     pub fn reasoning(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
-            self.chunk(wire, Value::Dict(dict! {"reasoning_content" => text}), None, token, None, false)?;
+            self.text_chunk(wire, text, token, true)?;
         }
         Ok(())
     }
@@ -309,6 +360,9 @@ impl CompletionResponse {
         self.token_time = server_time;
         let raw_delta = service.tokenizer.step(&self.stream, token)?;
         self.raw_text.push_str(&raw_delta);
+        if self.inkling.is_some() {
+            return self.inkling_token(wire, token, &raw_delta);
+        }
         let thinking = self.think.thinking;
         let (reasoning, answer) = self.think.feed(&raw_delta, u32::try_from(token).ok());
         let mut token = Some(token);
@@ -317,7 +371,7 @@ impl CompletionResponse {
             self.reasoning(wire, &reasoning, token)?;
             token = None;
         }
-        let delta = self.stop_filter.feed(&answer);
+        let delta = self.stop_filter.feed_owned(answer);
         self.text.push_str(&delta);
         let shown = match self.tools.as_mut() {
             Some(tools) => tools.feed(&delta).map_err(tool_fail)?,
@@ -344,7 +398,7 @@ impl CompletionResponse {
 
     /// CompletionResponse.calls_from_reasoning
     pub fn calls_from_reasoning(&mut self) -> Res<bool> {
-        if self.tools.is_none() {
+        if self.inkling.is_some() || self.tools.is_none() {
             return Ok(false);
         }
         let text = if self.think.thinking {
@@ -378,19 +432,22 @@ impl CompletionResponse {
             return Err(ApiError::status("The incremental tokenizer output is inconsistent.", 500).into());
         }
         let rest = decoded[self.raw_text.len()..].to_string();
-        let (reasoning, answer) = self.think.feed(&rest, None);
-        let (held, _) = self.think.flush();
-        let reasoning_tail = format!("{reasoning}{held}");
+        let upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
+        let (reasoning_tail, answer, native) = if let Some(parser) = &mut self.inkling {
+            inkling::finish(parser, &rest, upstream)
+        } else {
+            let (reasoning, answer) = self.think.feed(&rest, None);
+            let (held, _) = self.think.flush();
+            (reasoning + &held, answer, None)
+        };
         let tail = format!("{}{}", self.stop_filter.feed(&answer), self.stop_filter.flush());
         let full_text = format!("{}{}", self.text, tail);
-        let mut reason = if self.stop_filter.stopped {
-            "stop".to_string()
-        } else {
-            event.get("finish_reason").and_then(Value::as_str).unwrap_or("").to_string()
-        };
+        let mut reason = if self.stop_filter.stopped { "stop" } else { upstream }.to_string();
         let mut deltas = vec![];
         let mut message;
-        if let Some(text) = self.reasoning_calls.clone() {
+        if let Some(end) = native {
+            (message, deltas, reason) = self.inkling_message(end, &full_text, &reason)?;
+        } else if let Some(text) = self.reasoning_calls.clone() {
             let mut parser = self.reasoning_parser(&text)?;
             let (m, d, r) = parser.finish(&reason).map_err(tool_fail)?;
             self.tools = Some(parser);

@@ -141,15 +141,116 @@ inline int PenalizedArgmax(std::span<const float> logits, const Options& o, cons
   return best_token;
 }
 
-// The target's own draw at `position` (the keyed law, sampling.h). Neutral options take the old call unchanged.
+// Keyed draws need one token, not a materialized distribution. Keep the full path for
+// invalid mappings (including duplicates), small rows and top-k's existing heap.
+inline bool SparseMapping(std::span<const int> mapping, size_t n) {
+  if (mapping.empty()) return true;
+  if (mapping.size() != n) return false;
+  std::vector<uint64_t> seen((8 * n + 63) / 64);
+  for (const int id : mapping) {
+    if (id < 0 || size_t(id) / 64 >= seen.size()) return false;
+    const uint64_t bit = uint64_t(1) << (id % 64);
+    if (seen[id / 64] & bit) return false;
+    seen[id / 64] |= bit;
+  }
+  return true;
+}
+
+// Every draw includes the maximum logit. Its unnormalized rate is at least 1/37
+// because -log(2^-53) < 37. A smaller logit can win only with sufficiently small
+// exponential noise. The strict bounds use -log(U) >= 1-U and leave rounding slack.
+inline std::optional<int> SparseRace(std::span<const float> logits, const Options& o, uint64_t pos,
+                                     std::span<const int> mapping, double peak) {
+  const double cold = peak - 48 * o.temperature;  // 37 exp(-48) < 2^-53
+  const double warm = peak - 8 * o.temperature;   // 37 exp(-8) < 0.02
+  int winner = -1;
+  double best = 0, second = 0;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    const double x = logits[i];
+    if (x < cold) continue;
+    const int token = mapping.empty() ? int(i) : mapping[i];
+    const double u = KeyedUniform(o.seed, pos, token);
+    if (x < warm && u < .98) continue;
+    const double w = std::exp((x - peak) / o.temperature);
+    if (w < o.min_p) continue;
+    const double rate = w / -std::log(u);
+    if (rate > best) {
+      second = best;
+      best = rate;
+      winner = token;
+    } else second = std::max(second, rate);
+  }
+  // The reference divides by a common sum in [1,n] before dividing by the noise.
+  // Only normal doubles can contend (w >= 2^-53/37). Replay close races including
+  // ties to retain both rounded divisions and the reference's lower-ID tie rule.
+  if (second >= best * (1 - 0x1p-40)) return std::nullopt;
+  return winner;
+}
+
+// The same prefix must cross both mass bounds. Within that prefix all weights
+// exceed the largest omitted weight. Thus sorting the full vocabulary cannot
+// change the selected set, including the lower-ID tie break at the boundary.
+inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double lo, double hi,
+                                           const Options& o, uint64_t pos, double omitted_bound) {
+  Nucleus(high, hi, o.top_p);
+  double before = 0;
+  for (size_t i = 0; i + 1 < high.size(); ++i) before += high[i].value;
+  if (before + high.back().value < o.top_p * hi || (high.size() > 1 && before >= o.top_p * lo) ||
+      high.back().value <= omitted_bound) return std::nullopt;
+  std::sort(high.begin(), high.end(), [](Candidate a, Candidate b) { return a.token < b.token; });
+  std::vector<int> ids;
+  std::vector<double> weights;
+  for (const auto& item : high) {
+    if (item.value < o.min_p) continue;
+    ids.push_back(item.token);
+    weights.push_back(item.value);
+  }
+  return Distribution(std::move(ids), std::move(weights)).KeyedSample(o.seed, pos);
+}
+
+// Preserve the full softmax sum in input order. Below the cutoff a token cannot
+// enter the prefix if the retained weights already cross top_p. Otherwise replay.
+inline std::optional<int> SparseNucleus(std::span<const float> logits, const Options& o, uint64_t pos,
+                                       std::span<const int> mapping, double peak) {
+  constexpr double kCutoff = 1e-5;
+  std::vector<Candidate> high;
+  double sum = 0;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    const double w = std::exp((double(logits[i]) - peak) / o.temperature);
+    sum += w;
+    if (w >= kCutoff) high.push_back({mapping.empty() ? int(i) : mapping[i], w});
+  }
+  return CertifiedNucleus(std::move(high), sum, sum, o, pos, kCutoff);
+}
+
+inline std::optional<int> TrySparseDraw(std::span<const float> logits, const Options& o, uint64_t pos,
+                                       std::span<const int> mapping) {
+  if (o.temperature <= 0 || o.top_k != 0 || logits.size() < 1024 || logits.size() > size_t(INT32_MAX) ||
+      !o.Error(std::numeric_limits<int>::max()).empty() || !SparseMapping(mapping, logits.size()))
+    return std::nullopt;
+  float peak = -std::numeric_limits<float>::infinity();
+  for (float x : logits) {
+    if (!(x < std::numeric_limits<float>::infinity())) return std::nullopt;
+    peak = std::max(peak, x);
+  }
+  if (!std::isfinite(peak)) return std::nullopt;
+  return o.top_p == 1 ? SparseRace(logits, o, pos, mapping, peak) : SparseNucleus(logits, o, pos, mapping, peak);
+}
+
+inline int KeyedDraw(std::span<const float> logits, const Options& o, uint64_t pos, std::span<const int> mapping) {
+  if (auto token = TrySparseDraw(logits, o, pos, mapping)) return *token;
+  return FromLogits(logits, o, mapping).KeyedSample(o.seed, pos);
+}
+
+// Penalties apply before filtering for the target and the draft.
 inline int Draw(std::span<const float> logits, const Options& o, const PenaltyHistory& history, uint64_t position,
                 std::span<const int> mapping = {}) {
-  if (!o.Penalized()) return FromLogits(logits, o, mapping).KeyedSample(o.seed, position);
+  if (!o.Penalized()) return KeyedDraw(logits, o, position, mapping);
   if (!history.Active()) throw std::logic_error("penalized request without a penalty history");
   if (o.temperature == 0) return PenalizedArgmax(logits, o, history, mapping);
   std::vector<float> copy(logits.begin(), logits.end());
   history.Apply(copy, o, mapping);
-  return FromLogits(copy, o, mapping).KeyedSample(o.seed, position);
+  return KeyedDraw(copy, o, position, mapping);
 }
 
 // The filtered distribution of a penalized row (FromLogits on a penalized copy); neutral options take FromLogits as is.
@@ -200,6 +301,15 @@ std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* histor
   return verified;
 }
 
+// For a checked device argmax, nonnegative penalties and repetition >= 1 can only lower competitors.
+// The winner must be unaffected, including by earlier accepted drafts. Token 0 is also the device result
+// for an all-masked row, which must still reach Draw and report an error.
+inline bool PenaltiesKeepWinner(const Options& o, const PenaltyHistory& history, int token) {
+  return token > 0 && o.temperature == 0 && o.presence_penalty >= 0 && o.frequency_penalty >= 0 &&
+         o.repetition_penalty >= 1 && history.Active() && history.Count(token) == 0 &&
+         (o.repetition_penalty == 1 || !history.InPrompt(token));
+}
+
 // Phase-aware match acceptance for unconstrained speculative verification. Draws row r with ActiveSampling and
 // flips `thinking` to false immediately after accepting `think_end_id`, so row r + 1 in the same span draws with
 // `*output`. Lazily calls `copy_row(row)` only when a span enters a HostDraw() phase without pre-copied `logits`.
@@ -208,14 +318,14 @@ std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const 
                                    const Options& base, const std::optional<Options>& output,
                                    int think_end_id, bool in_thinking, uint64_t next,
                                    std::span<const float> logits, size_t vocab,
-                                   CopyRow&& copy_row, PenaltyHistory* history) {
+                                   CopyRow&& copy_row, PenaltyHistory* history, bool checked_argmax = false) {
   static const PenaltyHistory kInactive;
   const PenaltyHistory& hist = history ? *history : kInactive;
   bool thinking = in_thinking;
   return MatchAccept(drafts, history, [&](size_t row) {
     const Options& active = ActiveSampling(base, output, thinking);
     int token;
-    if (!active.HostDraw()) {
+    if (!active.HostDraw() || (checked_argmax && PenaltiesKeepWinner(active, hist, greedy[row]))) {
       token = greedy[row];
     } else if (logits.size() >= (row + 1) * vocab) {
       token = Draw(logits.subspan(row * vocab, vocab), active, hist, next + uint64_t(row));

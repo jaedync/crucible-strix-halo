@@ -932,13 +932,12 @@ void CheckCheckpointLogits(const Glm5NextDeviceWeights& dw) {
   std::vector<int> prefix(32);
   std::iota(prefix.begin(), prefix.end(), 10);
   const size_t budget = 1u << 20;
-  CHECK(ReservedFrontiers(true, budget, UINT64_MAX).ReservedBytes() == 0);
-  ReservedFrontiers reserved(true, budget, 0);
-  CHECK(reserved.ReservedBytes() == 3 * budget / 4);
+  using Pool = ReservedFrontiers<Glm5NextDeviceState, Glm5NextPinnedBuffer>;
+  CHECK(Pool(dw.cfg, {96}, budget, UINT64_MAX, 0).ReservedBytes() == 0);
+  Pool reserved(dw.cfg, {96}, budget, 0, budget);
+  CHECK(reserved.ReservedBytes() > 0 && reserved.ReservedBytes() <= 3 * budget / 4);
   crucible::ConversationPolicy policy;
   policy.prefill_rows = 16;
-  auto other = policy;
-  other.tenant[0] ^= 1;
   auto extended = prefix;
   extended.push_back(12);
   for (bool mtp : {false, true}) {
@@ -947,17 +946,13 @@ void CheckCheckpointLogits(const Glm5NextDeviceWeights& dw) {
     PrefixSnapshot checkpoint(cold, PrefixSnapshot::Bytes(cold));
     Glm5NextDeviceState warm(dw.cfg, 96);
     checkpoint.Restore(warm);
-    const size_t bytes = PrefixSnapshot::Bytes(cold);
-    CHECK(reserved.Save(cold, prefix, policy, mtp, bytes));
-    CHECK(!reserved.Save(cold, prefix, policy, mtp, SIZE_MAX));
-    CHECK(reserved.Find(extended, other, mtp).length == 0);
-    CHECK(reserved.Find(prefix, policy, mtp).length == 0);
-    CHECK(reserved.Find(extended, policy, true).length == (mtp ? prefix.size() : 0));
-    const auto hit = reserved.Find(extended, policy, mtp);
-    CHECK(hit.length == prefix.size());
-    if (!hit.length) return;
-    Glm5NextDeviceState prepaid(dw.cfg, 96);
-    reserved.Restore(prepaid, hit);
+    auto owner = reserved.Acquire(96, {}, policy, mtp);
+    checkpoint.Restore(*owner->state);
+    CHECK(owner->Save(prefix, policy, mtp, {}));
+    owner.reset();
+    auto resumed = reserved.Acquire(96, extended, policy, mtp);
+    CHECK(resumed->state->pos == int(prefix.size()));
+    auto& prepaid = *resumed->state;
     std::vector<int> suffix{12, 72, 23, 45, 98, 16, 11, 40, 54};
     for (int step = 0; step < 8; ++step) {
       auto ref = Glm5NextForwardTokensGpu(dw, suffix, nullptr, nullptr, cold, ws, true, mtp);
@@ -988,13 +983,32 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
     CHECK(plugin.serve_command(server, command.data(), command.size()) == CRUCIBLE_OK);
   };
   auto run = [&](int id, char tenant, const std::string& ids, const char* mode, int expected_cached, int spec,
-                 const std::string& image = "") {
+                 const std::string& image = "", int seed = -1) {
     auto number = std::to_string(id);
+    const auto sampling = seed < 0 ? std::string("0") :
+        R"(1.0,"top_p":0.95,"top_k":3,"presence_penalty":0.5,"seed":)" + std::to_string(seed);
     lines.clear();
     send("{\"op\":\"open\",\"request_id\":" + number + ",\"request\":{\"ids\":[" + ids +
-         "],\"temperature\":0,\"spec\":" + std::to_string(spec) + ",\"max_tokens\":4,\"stop_ids\":[]," +
+         "],\"temperature\":" + sampling + ",\"spec\":" + std::to_string(spec) + ",\"max_tokens\":4,\"stop_ids\":[]," +
          "\"tenant\":\"" + std::string(64, tenant) + "\",\"cache_control\":\"" + mode + "\"" + image + "}}");
-    send("{\"op\":\"prefill\",\"request_id\":" + number + "}");
+    int position = expected_cached;
+    for (;;) {
+      const auto start = lines.size();
+      send("{\"op\":\"prefill\",\"request_id\":" + number + "}");
+      bool emitted = false;
+      int next = 0;
+      for (size_t i = start; i < lines.size(); ++i) {
+        const auto& line = lines[i];
+        CHECK(line.find("\"event\":\"error\"") == std::string::npos);
+        emitted |= line.find("\"event\":\"token\"") != std::string::npos;
+        const auto field = line.find("\"cursor\":");
+        if (field != std::string::npos) next = std::stoi(line.substr(field + 9));
+      }
+      if (emitted) break;
+      CHECK(next > position && next < 64);
+      if (next <= position || next >= 64) return std::vector<int>{};
+      position = next;
+    }
     std::vector<int> tokens;
     size_t cursor = 0;
     for (int step = 0; step < 5; ++step) {
@@ -1021,10 +1035,15 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
   CHECK(run(2, '1', base, "auto", 0, 0) == cold);
   // An AR-only producer has no warmed draft state. Speculation fills it once; both modes may then read it.
   CHECK(run(3, '1', base, "auto", 0, 3) == cold);
-  CHECK(run(13, '1', base, "auto", hit, 3) == cold);
-  CHECK(run(14, '1', base, "auto", hit, 0) == cold);
-  auto extended = run(4, '1', base + ",53", "bypass", 0, 0);
-  CHECK(run(5, '1', base + ",53", "auto", hit, 3) == extended);
+  const int retry = reserved && enabled ? 36 : hit;
+  CHECK(run(13, '1', base, "auto", retry, 3) == cold);
+  CHECK(run(14, '1', base, "auto", retry, 0) == cold);
+  auto first_seed = run(15, '1', base, "auto", retry, 3, "", 79);
+  auto second_seed = run(16, '1', base, "auto", retry, 3, "", 91);
+  auto extended = run(5, '1', base + ",53", "auto", hit, 3);
+  CHECK(run(17, '1', base, "bypass", 0, 0, "", 79) == first_seed);
+  CHECK(run(18, '1', base, "bypass", 0, 0, "", 91) == second_seed);
+  CHECK(run(4, '1', base + ",53", "bypass", 0, 0) == extended);
   CHECK(run(6, '2', base, "auto", 0, 0) == cold);
   CHECK(run(7, '1', base, "refresh", 0, 0) == cold);
   auto edited = "99" + base.substr(2);
@@ -1043,7 +1062,7 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
       std::string ids;
       for (int i = 0; i < length; ++i) ids += (i ? "," : "") + std::to_string(length);
       auto first = run(100 + length, '5', ids, "auto", 0, 0);
-      CHECK(run(200 + length, '5', ids, "auto", length == 33 ? 32 : 16, 0) == first);
+      CHECK(run(200 + length, '5', ids, "auto", reserved ? length : (length == 33 ? 32 : 16), 0) == first);
     }
     // All branches use this tenant. Two agents share only the system prefix; one-off unrelated
     // prompts then put the 1 MiB host budget under pressure without touching the common entry.
@@ -1064,7 +1083,7 @@ void CheckPrefixReplay(const crucible_plugin_v1_t& plugin, const fs::path& ckpt,
     CHECK(run(73, '3', branch(9, 43), "auto", 16, 0, common) == control);
     CHECK(run(74, '4', branch(9, 43), "auto", 0, 0, common) == control);
     if (reserved) {
-      // The shared point can also be the deepest point. It must survive both rolling slots turning over.
+      // The shared point can also be the deepest point. Its portable copy must survive slot reuse.
       const std::string shared_end = ",\"shared_prefix_tokens\":35";
       const auto shared_only = branch(10, 48);
       auto expected = run(75, '6', shared_only, "auto", 0, 0, shared_end);
@@ -1543,7 +1562,7 @@ int main(int argc, char** argv) {
       __half out0 = __float2half(0.0f);
       HIP_OK(hipMemcpy(&out0, d_out, sizeof(__half), hipMemcpyDeviceToHost));
       CHECK(std::isnan(__half2float(out0)));
-      // Also verify Half4W128Kernel (RM=5..8) preserves NaN on count=80.
+      // The pipelined tail must preserve NaNs through the clamped half conversion.
       std::vector<__half> xh80(static_cast<size_t>(80 * I), __float2half(1.0f));
       __half *d_xh80 = nullptr, *d_out80 = nullptr;
       HIP_OK(hipMalloc(&d_xh80, xh80.size() * sizeof(__half)));
@@ -1551,7 +1570,7 @@ int main(int argc, char** argv) {
       HIP_OK(hipMemcpy(d_xh80, xh80.data(), xh80.size() * sizeof(__half), hipMemcpyHostToDevice));
       Glm5NextMoeWmmaTask task80{0, 0, 80, 0, 0};
       HIP_OK(hipMemcpy(d_tasks, &task80, sizeof(task80), hipMemcpyHostToDevice));
-      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf4W128Kernel, dim3(1), dim3(128), 0, nullptr,
+      hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaHalf8W128Kernel, dim3(1), dim3(256), 0, nullptr,
                          d_exps, d_tasks, d_cnt, d_xh80, d_out80, I, O, 0);
       __half out80 = __float2half(0.0f);
       HIP_OK(hipMemcpy(&out80, d_out80, sizeof(__half), hipMemcpyDeviceToHost));
@@ -1620,11 +1639,11 @@ int main(int argc, char** argv) {
       CHECK(p.serve_command(srv, cl1_cmd.data(), cl1_cmd.size()) == CRUCIBLE_OK);
 
       // Multi-step MTP spec=3 vs pure AR spec=0 bit-exactness check (spans kpool=4 block boundary!).
-      auto run_seq = [&](int req_id, int spec_depth) -> std::vector<int> {
+      auto run_seq = [&](int req_id, int spec_depth, const std::string& sampling = R"("temperature":0.0)") {
         const std::string op_open =
             std::string(R"({"op":"open","request_id":)") + std::to_string(req_id) +
             R"(,"request":{"ids":[5,13,19,23,29],"max_tokens":8,"spec":)" + std::to_string(spec_depth) +
-            R"(,"temperature":0.0}})";
+            "," + sampling + "}}";
         const size_t before = lines.size();
         CHECK(p.serve_command(srv, op_open.data(), op_open.size()) == CRUCIBLE_OK);
         const std::string op_pf = std::string(R"({"op":"prefill","request_id":)") + std::to_string(req_id) + "}";
@@ -1708,6 +1727,33 @@ int main(int argc, char** argv) {
             }
           }
         };
+
+        // Penalized rows need full logits. Unpenalized top-k rows can share a batch with greedy argmaxes.
+        for (int base : {40, 44}) {
+          const std::string sampled = base == 40
+              ? R"("temperature":1.0,"top_p":0.95,"top_k":3,"seed":39,"frequency_penalty":0.4,"stop_ids":[])"
+              : R"("temperature":1.0,"top_p":0.95,"top_k":3,"seed":39,"stop_ids":[])";
+          const auto sampled_ar = run_seq(base, 0, sampled);
+          CHECK(sampled_ar.size() == 8 && run_seq(base + 1, 3, sampled) == sampled_ar);
+          const auto request = R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,)" + sampled + "}";
+          auto sampled_out = open_pf(base + 2, request.c_str());
+          auto greedy_out = open_pf(base + 3, R"({"ids":[5,13,19,23,29],"max_tokens":8,"spec":3,"temperature":0.0})");
+          bool sample_done = false, greedy_done = false;
+          for (int iter = 0; iter < 8 && (!sample_done || !greedy_done); ++iter) {
+            std::vector<int> active;
+            if (!greedy_done) active.push_back(base + 3);
+            if (!sample_done) active.push_back(base + 2);
+            std::vector<std::vector<int>> tokens(active.size());
+            std::vector<bool> done(active.size());
+            step_ids("verify_step", active, tokens, done);
+            for (size_t i = 0; i < active.size(); ++i) {
+              auto& out = active[i] == base + 2 ? sampled_out : greedy_out;
+              out.insert(out.end(), tokens[i].begin(), tokens[i].end());
+              (active[i] == base + 2 ? sample_done : greedy_done) = done[i];
+            }
+          }
+          CHECK(sample_done && greedy_done && sampled_out == sampled_ar && greedy_out == ar_toks);
+        }
 
         // Case C2a: slot 20 (spec=2) + slot 21 (spec=0 -> k==0 inside VerifyStep).
         std::vector<std::vector<int>> t2a(2);

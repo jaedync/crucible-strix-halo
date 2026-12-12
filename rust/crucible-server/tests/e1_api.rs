@@ -1687,7 +1687,7 @@ fn thinking_invalid_and_conflicting_fields() {
             o
         },
         Expect::Err(
-            "chat_template_kwargs supports enable_thinking, preserve_thinking, and reasoning_effort only.",
+            "chat_template_kwargs supports enable_thinking, preserve_thinking, reasoning_effort, and thinking budgets.",
             Some("chat_template_kwargs"),
             400,
         ),
@@ -1701,7 +1701,7 @@ fn thinking_invalid_and_conflicting_fields() {
             o
         },
         Expect::Err(
-            "chat_template_kwargs supports enable_thinking, preserve_thinking, and reasoning_effort only.",
+            "chat_template_kwargs supports enable_thinking, preserve_thinking, reasoning_effort, and thinking budgets.",
             Some("chat_template_kwargs"),
             400,
         ),
@@ -2018,7 +2018,7 @@ fn server_defaults_no_flag_gives_the_request_that_the_server_always_made() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2064,7 +2064,7 @@ fn server_defaults_defaults_fill_the_missing_fields() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2092,7 +2092,7 @@ fn server_defaults_a_request_field_always_wins() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2115,7 +2115,7 @@ fn server_defaults_a_request_field_always_wins() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2143,7 +2143,7 @@ fn server_defaults_a_bad_request_field_still_fails_with_a_default_set() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2164,7 +2164,7 @@ fn server_defaults_a_bad_request_field_still_fails_with_a_default_set() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2185,14 +2185,14 @@ fn server_defaults_a_bad_request_field_still_fails_with_a_default_set() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
         Expect::Err("top_k must be an integer in [0,248320].", Some("top_k"), 400),
     );
     check(
-        r#"{"model": "crucible", "messages": [{"role": "user", "content": "hi"}], "min_p": null}"#,
+        r#"{"model": "crucible", "messages": [{"role": "user", "content": "hi"}], "min_p": "0.5"}"#,
         "chat",
         &{
             let mut o = opts("crucible");
@@ -2206,7 +2206,7 @@ fn server_defaults_a_bad_request_field_still_fails_with_a_default_set() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2232,7 +2232,7 @@ fn server_defaults_scoring_request_without_temperature_stays_greedy() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2255,7 +2255,7 @@ fn server_defaults_scoring_request_without_temperature_stays_greedy() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2283,7 +2283,7 @@ fn server_defaults_scoring_request_with_its_own_temperature_is_still_refused() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2313,7 +2313,7 @@ fn server_defaults_logprobs_off_uses_the_default() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2341,7 +2341,7 @@ fn server_defaults_default_is_128_and_a_number_replaces_it() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2364,7 +2364,7 @@ fn server_defaults_default_is_128_and_a_number_replaces_it() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2392,7 +2392,7 @@ fn server_defaults_request_count_wins_and_keeps_its_rules() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2415,7 +2415,7 @@ fn server_defaults_request_count_wins_and_keeps_its_rules() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2438,7 +2438,7 @@ fn server_defaults_request_count_wins_and_keeps_its_rules() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2459,7 +2459,7 @@ fn server_defaults_request_count_wins_and_keeps_its_rules() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2485,7 +2485,7 @@ fn server_defaults_max_marks_the_request() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2513,7 +2513,7 @@ fn server_defaults_logprobs_without_a_count_is_refused_as_before() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2544,7 +2544,7 @@ fn server_defaults_top_k_default_is_capped_at_the_vocabulary() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2573,7 +2573,7 @@ fn qwen4_vendor_flash_next_keeps_greedy_and_thinking_off() {
                 max_spec: 7,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2601,7 +2601,7 @@ fn qwen4_vendor_a_null_presence_penalty_gets_the_default() {
                 max_spec: 7,
                 presence_penalty: 1.5,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2642,7 +2642,7 @@ fn hy4_start_hy4_requests_get_spec_zero() {
                 max_spec: 0,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2665,7 +2665,7 @@ fn hy4_start_hy4_requests_get_spec_zero() {
                 max_spec: 0,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },
@@ -2688,7 +2688,7 @@ fn hy4_start_hy4_requests_get_spec_zero() {
                 max_spec: 0,
                 presence_penalty: 0.0,
                 non_thinking: None,
-                output_sampling_preset: "none".into(),
+                ..Default::default()
             };
             o
         },

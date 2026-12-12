@@ -12,13 +12,13 @@
 namespace crucible {
 
 template <class EngineT, class OptsT, class ResT, class StepsT, class PublishFn>
-inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, StepsT& st,
+inline int RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, StepsT& st,
                                       LookupIndex& history, int ctx, int spec, int lookup,
                                       int max_dflash_proposals, int dflash_block,
-                                      long& forwards, long& accepted, PublishFn&& publish) {
+                                      long& forwards, long& accepted, PublishFn&& publish, int initial_replay = 0) {
   std::vector<int>& gen = res.gen;
   const int n = o.n;
-  int replay = 0;
+  int replay = initial_replay;
   while (static_cast<int>(gen.size()) < n && !res.stopped) {
     const size_t base = eng.Length();
     const int room = DraftRoom(size_t(n) - gen.size());
@@ -94,6 +94,7 @@ inline void RunGreedyDFlashLookupLoop(EngineT& eng, const OptsT& o, ResT& res, S
     publish(o, res, first);
   }
   if (!res.stopped) gen.resize(n);
+  return replay;  // Unsettled target rows, not the length of the next proposal.
 }
 
 }  // namespace crucible

@@ -7,8 +7,8 @@ Support includes 4-stream mHC, 3:1 hybrid KDA linear attention and NoPE MLA/DSA 
 
 A positive `--conversation-cache-mib` gives the GLM HIP server a host RAM budget for text prompts.
 A request can restore the longest saved prefix with matching rendered token IDs in its tenant.
-Checkpoints sit on the original prefill chunk grid. A repeat still processes its final chunk
-to produce logits with the same arithmetic as cold prefill. A prompt that fits in one chunk runs cold.
+The ordinary host cache uses the original prefill grid. A repeat processes the final chunk again.
+Slot checkpoints can also save the final logits.
 
 The server can save the shared system-and-tools prefix as well as a conversation's own prefix.
 Both use the batch cache's existing retention and host-reserve policies. A shared prefix that serves
@@ -24,29 +24,35 @@ The API reports actual reuse in `usage.prompt_tokens_details.cached_tokens`.
 Image requests bypass the cache. Disk persistence and generated-tail replay are outside this path.
 Tool-tail extension jobs default to off for GLM; ordinary tool conversations can still reuse text prefixes.
 
-### Optional reserved prompt checkpoints for one serving slot
+### Optional slot checkpoints
 
-For a single-stream coding session, pass `--slot-checkpoints 1` with a nonzero
-`--conversation-cache-mib` and session replay enabled. At startup the GLM GPU
-backend tries to reserve two fixed-size pinned buffers. Together they use at
-most three quarters of the configured cache budget. The remaining budget stays
-with the ordinary cache for shared system/tool prefixes and other entries.
-The startup log reports how many bytes were reserved. If the allocation would
-cross the configured host reserve, or HIP declines it, all of the budget stays
-with the ordinary cache.
+Set `--slot-checkpoints 1` with a positive cache budget. Each slot can keep up to three cuts.
+A cut contains the exact token IDs, recurrent state, convolution tails, rolling index, last hidden row and draft position.
+The slot keeps the MLA rows and complete index blocks. The cut also includes each incomplete index block.
+A full prompt match uses the saved logits and the new sampling options. It needs zero prefill rows.
+An extension can use only a complete chunk. Before a branch overwrites rows, the server drops all later cuts.
 
-Each buffer holds an exact token key and the state at a completed prefill
-boundary. A tool follow-up can advance that state in the same memory even if
-free non-CMA memory later falls below the threshold for new pinned allocations.
-A different branch can use the second buffer. When both are occupied, the
-least recently used branch is replaced. A checkpoint that exceeds the size of
-one buffer goes through ordinary cache admission with the remaining budget.
-For example, a 2 GiB budget gives each reserved buffer 768 MiB and the
-ordinary cache 512 MiB. A checkpoint over 768 MiB cannot fit either tier at
-that setting. A matching shorter checkpoint can still serve the request.
-The buffers belong to the running engine. Each restore checks the tenant,
-tokens and MTP state. With two or more engine slots, the GLM backend uses
-ordinary cache admission.
+Only an idle slot with the same capacity, tenant and matching tokens can supply a cut.
+If all idle slots of that size contain other branches, the server replaces the least recently used branch.
+Shared prefixes also use the ordinary cache when space permits.
+
+The server reserves pinned space for two or three cuts per slot, up to 75% of the host cache budget.
+It protects the configured host reserve and space for all slots and draft rollback buffers first.
+If two cuts per slot do not fit, the ordinary cache gets the full budget.
+The done event reports allocated host cache bytes in `cache_bytes`, including the pinned reservation.
+The field `slot_checkpoint_bytes` gives the used part of that reservation.
+The field `slot_device_bytes` counts active and idle device slots at prefill completion.
+
+## Sampled speculation
+
+With positive temperature, GLM can use the target's keyed exponential race for draft tokens.
+The draft applies the request filters and penalties at each absolute position.
+It samples when the largest probability is in [0.30, 0.85) and entropy is in [0.5, 2.5] nats.
+Other rows keep the largest raw logit. Two net losses against that choice disable sampling for eight draft chains.
+The target computes its own token for every output position. A rejection ends the speculative span.
+
+Greedy chains stay on the device. Sampled chains read confidence and selected logit rows before the next proposal.
+These transfers cost time. Agreement on synthetic rows does not establish a speed increase on hardware.
 
 ## Build the GLM-5.3-Flash plugin
 
@@ -79,7 +85,15 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 
 ## Measured performance and gates
 
-Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, greedy `T=0`) with `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`).
+### v0.44.8 (ROCm 10.2, Greedy vs Vendor Sampled, `performance` profile)
+
+As of `v0.44.8` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`, full 102-arm report in [BENCHMARKS.md](BENCHMARKS.md)):
+
+- **Cold prefill (vs `v0.44.7`):** `16K` `557.52` to `616.24 tok/s` (`+10.5%`, `26.131 s`, `135.5 W`, `2,804 MHz`); `32K` `545.83` to `611.97 tok/s` (`+12.1%`, `52.321 s`, `138.9 W`, `2,809 MHz`).
+- **Decode (`384` tokens, MTP-3, Greedy / Vendor-Sampled `T=1.0, top_p=0.95`):** `C=1` `28.74 / 27.28 tok/s` (`104.2 / 104.7 W`, `2,900 / 2,883 MHz`); `C=4` `57.02 / 49.64 tok/s` (`+20.9%` greedy vs `47.15`, `+16.0%` sampled vs `42.79`, `125.7 / 123.5 W`, exact AR-vs-MTP token-ID SHA-256 parity).
+- **Register gate (`gfx1151`, As of `v0.44.8`):** `167/167` `libcrucible_glm5next.so` kernels compile with `SCRATCH=0, VSPILL=0, SSPILL=0` on ROCm 10.2.
+
+Earlier `balanced`-profile measurements on `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`, greedy `T=0`):
 
 ### v0.44.7 (ROCm 10.2.0, prefill turbo, fused MoE/mHC, and reserved checkpoints)
 

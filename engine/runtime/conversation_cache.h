@@ -91,6 +91,8 @@ class PrefixCache {
               std::shared_ptr<const Snapshot> snapshot, bool reserve = true,
               const DeferredEviction* deferred = nullptr) {
     if (ids.empty() || !snapshot || !bytes || bytes > budget_) return false;
+    // Staged reads can occupy the entire budget. A failed reservation must preserve a matching entry.
+    if (reserve && Outside() > budget_ - bytes) return false;
     std::list<Entry> incoming;
     incoming.push_front({std::vector<int>(ids.begin(), ids.end()), policy, bytes, std::move(snapshot)});
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -101,7 +103,7 @@ class PrefixCache {
         break;
       }
     }
-    if (reserve) Reserve(bytes);
+    if (reserve && !Reserve(bytes)) return false;
     if (deferred && deferred->tier >= 0) {
       for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         if (&*it != deferred->entry) continue;

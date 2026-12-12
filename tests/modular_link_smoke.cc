@@ -49,7 +49,7 @@ void LaunchGdnPrepQkHalo(GdnPrefill a, hipStream_t stream, int halo);
 void LaunchGdnScanGate(GdnPrefill a, unsigned long long* prog, unsigned gen, hipStream_t stream, int halo);
 void LaunchGdnLanes(GdnPrefill a, hipStream_t stream, bool sgpr, int halo);
 void LaunchGdnMicro(GdnPrefill a, float* chunk_y, bool save_raw, hipStream_t stream);
-void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream, bool cache_units);
+void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream, bool cache_units, bool kv_only);
 void LaunchQsaPrefillCb(QsaPrefill a, void (*mark)(void*, const char*), void* ctx, hipStream_t stream, int skip);
 void LaunchQsaPrefillUnionCb(QsaPrefill a, QsaUnion u, void (*mark)(void*, const char*), void* ctx, hipStream_t stream,
                              int skip);

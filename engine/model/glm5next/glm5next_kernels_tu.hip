@@ -302,8 +302,8 @@ std::vector<int> RunGlm5NextMtpDraftChainTu(const Glm5NextDeviceWeights& dw, Glm
 Glm5NextMtpDraftChainResult RunGlm5NextMtpDraftChainProbsTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st,
                                                             int anchor_token, int max_drafts,
                                                             Glm5NextDeviceWorkspace& ws, bool compute_probs,
-                                                            hipStream_t stream) {
-  return Glm5NextProposeMtpDraftChainWithProbsGpu(dw, st, anchor_token, max_drafts, ws, compute_probs, stream);
+                                                            hipStream_t stream, DraftSelector* selector) {
+  return Glm5NextProposeMtpDraftChainWithProbsGpu(dw, st, anchor_token, max_drafts, ws, compute_probs, stream, selector);
 }
 
 std::vector<std::vector<int>> RunGlm5NextMtpDraftBatchChainTu(
@@ -315,8 +315,9 @@ std::vector<std::vector<int>> RunGlm5NextMtpDraftBatchChainTu(
 Glm5NextMtpDraftBatchChainResult RunGlm5NextMtpDraftBatchChainProbsTu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<int>& anchor_tokens, int max_drafts, Glm5NextDeviceWorkspace& ws, bool compute_probs,
-    hipStream_t stream) {
-  return Glm5NextProposeMtpDraftBatchChainWithProbsGpu(dw, states, anchor_tokens, max_drafts, ws, compute_probs, stream);
+    hipStream_t stream, DraftSelectors selectors) {
+  return Glm5NextProposeMtpDraftBatchChainWithProbsGpu(dw, states, anchor_tokens, max_drafts, ws, compute_probs,
+                                                       stream, selectors);
 }
 
 void RunGlm5NextWarmAcceptedMtpTu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, int accepted_tok,

@@ -14,6 +14,9 @@ use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
@@ -171,7 +174,7 @@ fn concat(a: &[i64], b: &[i64]) -> Vec<i64> {
 /// What the request's adapter is.
 pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
     match route {
-        MESSAGES_PATH => Some(crate::messages_api::adapter()),
+        MESSAGES_PATH | COUNT_TOKENS_PATH => Some(crate::messages_api::adapter()),
         RESPONSES_PATH => Some(crate::responses_api::adapter()),
         _ => None,
     }
@@ -438,11 +441,11 @@ impl<'s> Handler<'s> {
             if service.backend.fatal().truthy() {
                 return Err(ApiError::status("The engine stopped.", 503).into());
             }
-            let mut body = dict! {"status" => "ok"};
+            let mut body = dict! {"status" => "ok", "sampling_defaults" => sampling_defaults(service)};
             body.extend(health_counts(service));
             return self.wire.send_json(200, &Value::Dict(body), &[]);
         }
-        if self.req.path != "/v1/models" {
+        if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
         let mut names = vec![service.opt.model.clone()];
@@ -457,7 +460,7 @@ impl<'s> Handler<'s> {
             .into_iter()
             .map(|name| {
                 Value::Dict(dict! {"id" => name, "object" => "model", "created" => 0i64, "owned_by" => "crucible",
-                "crucible_version" => version.as_str()})
+                "crucible_version" => version.as_str(), "sampling_defaults" => sampling_defaults(service)})
             })
             .collect();
         let body = dict! {"object" => "list", "crucible_version" => version.as_str(), "data" => data};
@@ -520,9 +523,11 @@ impl<'s> Handler<'s> {
         if self.wire.conn.client_gone() {
             return Err(Fail::Gone("ConnectionResetError"));
         }
-        if self.output.as_ref().is_some_and(|o| o.headers_sent)
-            && monotonic() - self.wire.last_write >= crate::tunables::get().keepalive_seconds
-        {
+        self.keepalive(crate::tunables::get().keepalive_seconds)
+    }
+
+    fn keepalive(&mut self, interval: f64) -> Res<()> {
+        if self.output.as_ref().is_some_and(|o| o.headers_sent) && monotonic() - self.wire.last_write >= interval {
             self.wire.write(b": keepalive\n\n")?;
             self.wire.last_write = monotonic();
         }
@@ -534,20 +539,10 @@ impl<'s> Handler<'s> {
         let t = crate::tunables::get();
         let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
         let mut idle = || self.idle();
-        next_event(job.as_ref(), timeout, Some(&mut idle))
-    }
-
-    /// Service.validate_event
-    /// Service.validate_event
-    fn validate_event(
-        &self,
-        event: &Dict,
-        ids: &[i64],
-        prompt_count: usize,
-        request: &Request,
-        first_id: usize,
-    ) -> Res<Option<i64>> {
-        self.service.validate_event(event, ids.len(), prompt_count, request, first_id)
+        let event = next_event(job.as_ref(), timeout, Some(&mut idle))?;
+        // A busy queue can still leave the wire silent while the tool parser buffers arguments.
+        self.keepalive(t.keepalive_seconds)?;
+        Ok(event)
     }
 
     fn count_tokens(&mut self) -> Res<()> {
@@ -698,15 +693,17 @@ impl<'s> Handler<'s> {
 
     fn capture(&mut self, request: &Request, prompt_ids: &[i64]) {
         let service = self.service;
-        let output_ids = self.output.as_ref().map(|o| o.ids.clone()).unwrap_or_default();
+        let output_ids = self.output.as_ref().map(|o| o.ids.as_slice()).unwrap_or_default();
         let (tools, thinking) = (!request.tools.is_empty(), request.enable_thinking);
-        service.capture_turn(tools, thinking, prompt_ids, &output_ids);
-        let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
-        service.capture_draft(tools, thinking, &turns);
+        if service.capture.is_some() {
+            service.capture_turn(tools, thinking, prompt_ids, output_ids);
+            let turns: Vec<Value> = self.wire.jobs.iter().map(|job| job.turn()).collect();
+            service.capture_draft(tools, thinking, &turns);
+        }
         if service.opt.extend_tool_tails {
-            if let Some(message) = self.output.as_ref().and_then(|o| o.message.clone()) {
+            if let Some(message) = self.output.as_ref().and_then(|o| o.message.as_ref()) {
                 if message.truthy() {
-                    crate::tool_tail::extend(service, request, prompt_ids, &output_ids, &message);
+                    crate::tool_tail::extend(service, request, prompt_ids, output_ids, message);
                 }
             }
         }
@@ -736,8 +733,8 @@ impl<'s> Handler<'s> {
             let mut body = adapter.chat_body(&self.api_body)?;
             adapter.strict_default(&mut body, service.structured())?;
             ("chat", body, Some(adapter.format_field()), adapter.render_strict())
-        } else if self.req.path == "/v1/chat/completions" || self.req.path == "/v1/completions" {
-            let kind = if self.req.path == "/v1/chat/completions" { "chat" } else { "completion" };
+        } else if route == "/v1/chat/completions" || route == "/v1/completions" {
+            let kind = if route == "/v1/chat/completions" { "chat" } else { "completion" };
             let raw = self.read_body()?;
             let crid = self.client_request_id();
             (kind, crate::lenient::request_body(service, raw, crid.as_deref())?, None, true)
@@ -831,28 +828,26 @@ impl<'s> Handler<'s> {
     ) -> Res<()> {
         self.with_output(|o, w, _| o.start(w))?;
         let mut job = self.wire.jobs.last().unwrap().clone();
-        let mut job_prompt = prompt_ids.to_vec();
+        let mut prompt_count = prompt_ids.len();
         let mut first_id = 0usize;
         let mut event = first;
         loop {
-            let ids_now = self.out().ids.clone();
-            let token = self.validate_event(&event, &ids_now, job_prompt.len(), request, first_id)?;
+            let token = self.service.validate_event(&event, self.out().ids.len(), prompt_count, request, first_id)?;
             let Some(token) = token else {
                 let resumed = self.resume_bounded(request, prompt_ids, &job, first_id, &event, options)?;
                 match resumed {
                     None => break,
                     Some(prompt) => {
                         job = self.wire.jobs.last().unwrap().clone();
-                        job_prompt = prompt;
+                        prompt_count = prompt.len();
                         first_id = self.out().ids.len();
                         event = self.wait_event(&job, true)?;
                         continue;
                     }
                 }
             };
-            let stop_ids = self.service.tokenizer.stop_ids()?;
-            let outcome = if stop_ids.contains(&token) {
-                self.keep_end_of_turn(request, prompt_ids, &job_prompt, &job, token, first_id, options, cap.as_ref())?
+            let outcome = if self.service.tokenizer.is_stop(token)? {
+                self.keep_end_of_turn(request, prompt_ids, prompt_count, &job, token, first_id, options, cap.as_ref())?
             } else {
                 None
             };
@@ -860,7 +855,7 @@ impl<'s> Handler<'s> {
                 Some(Outcome::Ended) => return self.end_stopped(cap.as_ref(), prompt_ids),
                 Some(Outcome::Continued) => {
                     job = self.wire.jobs.last().unwrap().clone();
-                    job_prompt = concat(prompt_ids, &self.out().ids);
+                    prompt_count = prompt_ids.len() + self.out().ids.len();
                     first_id = self.out().ids.len();
                     event = self.wait_event(&job, true)?;
                     continue;
@@ -889,7 +884,7 @@ impl<'s> Handler<'s> {
                             return self.with_output(|o, w, s| o.finish(w, s, &ev));
                         }
                         Some(prompt) => {
-                            job_prompt = prompt;
+                            prompt_count = prompt.len();
                             job = self.wire.jobs.last().unwrap().clone();
                             first_id = self.out().ids.len();
                         }
@@ -952,7 +947,7 @@ impl<'s> Handler<'s> {
         &mut self,
         request: &Request,
         prompt_ids: &[i64],
-        job_prompt: &[i64],
+        prompt_count: usize,
         job: &JobRef,
         token: i64,
         first_id: usize,
@@ -992,9 +987,7 @@ impl<'s> Handler<'s> {
             return Ok(None);
         }
         let done = self.wait_event(job, false)?;
-        let mut with_token = self.out().ids.clone();
-        with_token.push(token);
-        if self.validate_event(&done, &with_token, job_prompt.len(), request, first_id)?.is_some() {
+        if service.validate_event(&done, self.out().ids.len() + 1, prompt_count, request, first_id)?.is_some() {
             return Err(ApiError::status("The engine returned a token after an end-of-turn token.", 500).into());
         }
         for piece in &text {
@@ -1108,9 +1101,8 @@ impl<'s> Handler<'s> {
         }
         let mut continuation = concat(prompt_ids, &self.out().ids);
         if self.out().closed.is_some() && service.tokenizer.has("closed_think_ids") {
-            let reasoning = self.out().think.reasoning.clone();
-            let ids = self.out().ids.clone();
-            if let Some(canonical) = service.tokenizer.closed_think_ids(&reasoning, &ids)? {
+            let out = self.out();
+            if let Some(canonical) = service.tokenizer.closed_think_ids(&out.think.reasoning, &out.ids)? {
                 let rendered = concat(prompt_ids, &canonical);
                 if rendered.len() <= continuation.len() {
                     continuation = rendered;
@@ -1129,6 +1121,10 @@ impl<'s> Handler<'s> {
         self.wire.jobs.push(next);
         Ok(Some(continuation))
     }
+}
+
+fn sampling_defaults(service: &Service) -> Value {
+    service.opt.defaults.sampling_info(service.default_thinking(), service.backend.model_info_vocab())
 }
 
 /// http.health_counts

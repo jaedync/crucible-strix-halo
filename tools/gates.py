@@ -70,7 +70,7 @@ RUNTIME_KNOBS = (
     'CRUCIBLE_QSA_CAPTURE_AT','CRUCIBLE_QSA_CAPTURE_DIR',
     'CRUCIBLE_PF_OUT','CRUCIBLE_PF_LAUNCH_ROWS',
     'CRUCIBLE_COMPACT_STATE',
-    'CRUCIBLE_QSA_CAPTURE_INDEX_ONLY','CRUCIBLE_QSA_POOL_BF16',
+    'CRUCIBLE_QSA_CAPTURE_INDEX_ONLY','CRUCIBLE_QSA_KV_QUANT','CRUCIBLE_QSA_POOL_BF16',
     'CRUCIBLE_HC_WMMA','CRUCIBLE_HC_MIX_HI',
     'CRUCIBLE_ABLATE','CRUCIBLE_ABLATE_ANY_CHECKPOINT','CRUCIBLE_ABLATE_MODE','CRUCIBLE_LOOP_ADAPTER','CRUCIBLE_PLE_BF16','CRUCIBLE_PLE_FETCH','CRUCIBLE_PLE_HOST','CRUCIBLE_PF_PRUNE','CRUCIBLE_PLE_TRACE',
 
@@ -86,7 +86,7 @@ RUNTIME_KNOBS = (
 NUMERICS_SWITCHES = (
     'CRUCIBLE_PF_EXACT_SPLIT', 'CRUCIBLE_PF_HC_FUSED', 'CRUCIBLE_PF_GDN_EAGER', 'CRUCIBLE_PF_GDN_MICRO',
     'CRUCIBLE_PF_QSA_ROWS', 'CRUCIBLE_HC_WMMA', 'CRUCIBLE_HC_MIX_HI', 'CRUCIBLE_PERSISTENT_GDN',
-    'CRUCIBLE_GDN_STATE_BF16', 'CRUCIBLE_QSA_POOL_BF16',
+    'CRUCIBLE_GDN_STATE_BF16', 'CRUCIBLE_QSA_KV_QUANT', 'CRUCIBLE_QSA_POOL_BF16',
 )
 
 # Cache keys keep the sidecar and BF16 table paths hashed: they name the user's home.
@@ -335,6 +335,14 @@ def parse_output(text, count):
 def check_ids(path, count, started_ns):
     regular(path, started_ns)
     return parse_ids(path.read_text(), count)
+
+
+def first_output_id(name, record):
+    ids = record.get('output_ids')
+    if (not isinstance(ids, list) or not ids or type(ids[0]) is not int or not 0 <= ids[0] < VOCAB
+            or (name == 'baseline' and len(ids) != 1)):
+        raise ValueError(f'{name}: missing or invalid first output ID')
+    return ids[0]
 
 
 def full_head_policy(engine, build_record=None):
@@ -766,6 +774,8 @@ def lookup_baseline_cache(plan, args):
     """Verify the entry before any capture, so the gate knows whether the baseline needs a GPU run."""
     bc = plan['module']
     found, refused = bc.lookup(plan['dir'], plan['key'], plan['inputs'], plan['rows'])
+    if found is not None:
+        first_output_id('baseline', found)
     use = bc.record_use(plan['dir'], plan['key'], args.baseline_recheck, {'output': str(args.output)}) if found else None
     return {**plan, 'found': found, 'refused': refused, 'use': use,
             'fresh_capture': found is None or use['due']}
@@ -1011,6 +1021,16 @@ def run(args):
         except ValueError:
             keep_fresh_baseline(cache_plan, args, report, finished.get('baseline'))
             raise
+        # The last residual dump precedes the output head. Compare its prediction too,
+        # on the same pairs of prompt paths, including the verified cache on a hit.
+        prompts = {}
+        def compare_prompt(left, right, prefix_rows=None):
+            left_dump, left_id = prompts[left]
+            right_dump, right_id = prompts[right]
+            if left_id != right_id:
+                raise ValueError(f'first output ID differs: {left} {left_id} vs {right} {right_id}')
+            compare_dumps(left_dump, right_dump, prefix_rows)
+
         def take(name, **options):
             if batched is not None:
                 # Canaries are not in the schedule; check_canaries compares them with their source.
@@ -1021,25 +1041,26 @@ def run(args):
             else:
                 value = capture(**capture_kwargs(name, **options))
             report['captures'][name] = value
+            prompts[name] = (args.output / name / 'dump', first_output_id(name, value))
             save(args.output / 'report.json', report)
         take('candidate', prefill=args.prefill_rows)
-        if baseline_engine and cache_plan:
-            reference = cached_baseline(cache_plan, args, report,
-                                        lambda: take('baseline', binary=baseline_engine, prefill=baseline_prefill))
-            save(args.output / 'report.json', report)
-            compare_dumps(args.output/'candidate/dump', reference)
-        elif baseline_engine:
-            take('baseline', binary=baseline_engine, prefill=baseline_prefill)
-            compare_dumps(args.output/'candidate/dump', args.output/'baseline/dump')
+        if baseline_engine:
+            def take_baseline():
+                take('baseline', binary=baseline_engine, prefill=baseline_prefill)
+            if cache_plan:
+                reference = cached_baseline(cache_plan, args, report, take_baseline)
+                if cache_plan['found'] is not None:
+                    prompts['baseline'] = (reference, first_output_id('baseline', cache_plan['found']))
+                save(args.output / 'report.json', report)
+            else:
+                take_baseline()
+            compare_prompt('candidate', 'baseline')
         elif mode == 'oracle':
             report['oracle'] = oracle(checkpoint, args.output/'candidate/dump', ids,
                                       args.oracle_baseline, args.oracle_python, args.output)
-        else:
+        if repeat:
             take('candidate_repeat', prefill=args.prefill_rows)
-            compare_dumps(args.output/'candidate/dump', args.output/'candidate_repeat/dump')
-        if repeat and mode != 'ablated-self':
-            take('candidate_repeat', prefill=args.prefill_rows)
-            compare_dumps(args.output/'candidate/dump', args.output/'candidate_repeat/dump')
+            compare_prompt('candidate', 'candidate_repeat')
         report['steps']['gate1'] = True
         take('chunk1', chunk=1)
         take('chunk8', chunk=8)
@@ -1047,21 +1068,21 @@ def run(args):
         # The flag is set only after the compare passes, so a failed report never shows the check as done.
         if args.prefill_rows == 0:
             try:
-                compare_dumps(args.output/'candidate/dump', args.output/'chunk8/dump')
+                compare_prompt('candidate', 'chunk8')
             except ValueError as error:
                 raise ValueError(f'twin check candidate vs chunk8: {error}') from error
         report['twin_check'] = args.prefill_rows == 0
-        compare_dumps(args.output/'chunk1/dump', args.output/'chunk8/dump')
+        compare_prompt('chunk1', 'chunk8')
         report['steps']['gate2'] = True
         take('serial', tokens=args.tokens, prefill=args.prefill_rows)
         take('spec2', tokens=args.tokens, spec=2, prefill=args.prefill_rows)
         prompt_reference = 'candidate' if args.prefill_rows else 'chunk8'
-        for name in ('serial', 'spec2'):
-            compare_dumps(args.output/prompt_reference/'dump', args.output/name/'dump', prefix_rows=prompt_rows)
         serial = check_ids(args.output/'serial/ids.txt', args.tokens, report['captures']['serial']['started_ns'])
         spec = check_ids(args.output/'spec2/ids.txt', args.tokens, report['captures']['spec2']['started_ns'])
         if serial != spec:
             raise ValueError('Gate 3 serial and speculative IDs differ')
+        for name in ('serial', 'spec2'):
+            compare_prompt(prompt_reference, name, prefix_rows=prompt_rows)
         report['steps']['gate3'] = True
         if used_mode == 'jobs':
             for process in report['capture_mode']['processes']:

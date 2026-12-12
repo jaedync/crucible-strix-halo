@@ -111,7 +111,7 @@ pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
         if function.get("description").is_some_and(|d| !matches!(d, Value::Str(_))) {
             return Err(ApiError::param("A tool description must be text.", "tools"));
         }
-        if function.get("strict").is_some_and(|d| !matches!(d, Value::Bool(_))) {
+        if function.get("strict").is_some_and(|d| !matches!(d, Value::Bool(_) | Value::Null)) {
             return Err(ApiError::param("A tool strict flag must be true or false.", "tools"));
         }
         let default_params;
@@ -179,6 +179,10 @@ fn checked_tool(function: &Dict, parameters: &Value, budget: &mut WorkBudget) ->
     let mut f = Dict::with_capacity(function.len() + 1);
     let mut had_params = false;
     for (k, v) in function {
+        // A null strict flag has the same prompt and grammar as an omitted flag.
+        if k == "strict" && v.is_null() {
+            continue;
+        }
         if k == "parameters" {
             f.insert(k.clone(), parameters.clone());
             had_params = true;

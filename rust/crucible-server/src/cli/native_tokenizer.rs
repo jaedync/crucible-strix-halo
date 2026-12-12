@@ -1,6 +1,7 @@
 //! Native tokenizer for `crucible-server serve`: ports `server/tokenization.py ModelTokenizer` over `crucible-chat`
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
+mod pieces;
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
@@ -9,12 +10,14 @@ use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, GLM5NEXT_VISION, HY4_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
+use crucible_chat::inkling2;
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
 use crucible_chat::tokenizer::{Backend as SegBackend, SegmentTokenizer};
 use crucible_chat::tokenizers::Tokenizer as HfTokenizer;
 use crucible_chat::{Dict, Value};
+use pieces::PieceCache;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -99,9 +102,22 @@ impl HfStream {
     }
 }
 
+mod byte_stream;
+
 enum DecodeState {
     Hf(HfStream),
+    ByteLevel(byte_stream::ByteStream),
     TiktokenBytes(Vec<u8>),
+}
+
+impl crucible_chat::content::EncodingCache for PieceCache {
+    fn lookup(&self, text: &str, special: bool) -> Option<Arc<[u32]>> {
+        self.get(text, special)
+    }
+
+    fn remember(&self, text: &str, special: bool, ids: &[u32]) {
+        self.insert(text, special, ids);
+    }
 }
 
 pub struct NativeTokenizer {
@@ -116,6 +132,7 @@ pub struct NativeTokenizer {
     think_close: OnceLock<Result<Vec<i64>, String>>,
     end_of_turn_cache: Mutex<HashMap<i64, Vec<i64>>>,
     prefix_marks_state: PrefixMarks,
+    pieces: Option<PieceCache>,
 }
 
 fn segments_have_surrogate(segs: &[Segment]) -> bool {
@@ -197,6 +214,7 @@ impl NativeTokenizer {
                 think_close: OnceLock::new(),
                 end_of_turn_cache: Mutex::new(HashMap::new()),
                 prefix_marks_state: PrefixMarks::new(),
+                pieces: None,
             });
         }
         let path = checkpoint.join("tokenizer.json");
@@ -205,9 +223,12 @@ impl NativeTokenizer {
         let tokenizer: HfTokenizer =
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
+        let inkling = family == "inkling2";
         let hy4 = family == "hy4";
         let glm5next = family == "glm5next";
-        let stop_ids = if hy4 {
+        let stop_ids = if inkling {
+            inkling2::STOP_TOKEN_IDS.map(i64::from).to_vec()
+        } else if hy4 {
             HY4_STOP_IDS.to_vec()
         } else if glm5next {
             GLM5NEXT_STOP_IDS.to_vec()
@@ -225,7 +246,9 @@ impl NativeTokenizer {
         } else {
             None
         };
-        let required: &[(&str, u32)] = if hy4 {
+        let required: &[(&str, u32)] = if inkling {
+            &inkling2::SPECIAL_IDS
+        } else if hy4 {
             &HY4_REQUIRED
         } else if glm5next {
             &GLM5NEXT_REQUIRED
@@ -262,7 +285,9 @@ impl NativeTokenizer {
             glm5next,
             stop_ids,
             think_end_id,
-            turn_start: if hy4 {
+            turn_start: if inkling {
+                inkling2::MESSAGE_USER
+            } else if hy4 {
                 HY4_TURN_START
             } else if glm5next {
                 GLM5NEXT_TURN_START
@@ -279,7 +304,41 @@ impl NativeTokenizer {
             think_close: OnceLock::new(),
             end_of_turn_cache: Mutex::new(HashMap::new()),
             prefix_marks_state: PrefixMarks::new(),
+            pieces: None,
         })
+    }
+
+    fn enable_piece_cache(&mut self) {
+        use crucible_chat::tokenizers::ModelWrapper;
+        // Never memoize a tokenizer that samples its merges.
+        let deterministic = self.hf_tokenizer().is_none_or(
+            |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
+        );
+        if deterministic && (self.qwen4 || self.glm5next) {
+            self.pieces = Some(PieceCache::default());
+        }
+    }
+
+    fn chat_cache(&self, request: &Request) -> Option<&PieceCache> {
+        self.pieces.as_ref().filter(|_| request.cache_control == "auto" && request.images.is_empty())
+    }
+
+    fn qwen4_ids(&self, request: &Request, segs: &[Segment]) -> crucible_chat::Result<Vec<i64>> {
+        let Kind::Qwen4 { segment, encoder } = &self.kind else { unreachable!() };
+        let Some(cache) = self.chat_cache(request) else {
+            return encoder.to_tokens(segment, segs).map(to_i64);
+        };
+        let mut ids = Vec::new();
+        for s in segs {
+            if let Some(hit) = cache.get(&s.text, s.allow_special) {
+                ids.extend(hit.iter().copied().map(i64::from));
+            } else {
+                let piece = segment.tokenize_segment(&s.text, s.allow_special)?;
+                cache.insert(&s.text, s.allow_special, &piece);
+                ids.extend(piece.into_iter().map(i64::from));
+            }
+        }
+        Ok(ids)
     }
 
     fn tools_of(request: &Request) -> &[Value] {
@@ -348,13 +407,20 @@ impl NativeTokenizer {
     }
 
     fn encode_prompt_text(&self, text: &str, restore: &Restore) -> Result<Vec<i64>, String> {
+        self.encode_pieces(text, restore, None)
+    }
+
+    fn encode_pieces(&self, text: &str, restore: &Restore, cache: Option<&PieceCache>) -> Result<Vec<i64>, String> {
         if has_surrogate(text) || restore_has_surrogate(restore) {
             return Err("lone surrogate in prompt".into());
         }
         match &self.kind {
             Kind::Qwen4 { segment, .. } => segment.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string()),
             Kind::Hf { tokenizer, content, .. } => match content {
-                Some(c) => c.encode(text, restore).map(to_i64).map_err(|e| e.to_string()),
+                Some(c) => c
+                    .encode_with_cache(text, restore, cache.map(|c| c as &dyn crucible_chat::content::EncodingCache))
+                    .map(to_i64)
+                    .map_err(|e| e.to_string()),
                 None => tokenizer.encode(text, false).map(|e| to_i64(e.get_ids().to_vec())).map_err(|e| e.to_string()),
             },
         }
@@ -366,15 +432,15 @@ impl NativeTokenizer {
         add_generation_prompt: bool,
         messages: Option<&[Value]>,
     ) -> Res<Vec<i64>> {
-        if let Kind::Qwen4 { segment, encoder } = &self.kind {
+        if self.qwen4 {
             let segs = self.qwen4_segments(request, add_generation_prompt, messages)?;
             if segments_have_surrogate(&segs) {
                 return Err(tokenize_err(request));
             }
-            return encoder.to_tokens(segment, &segs).map(to_i64).map_err(|_| tokenize_err(request));
+            return self.qwen4_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
         let (text, restore) = self.render_prompt_parts(request, add_generation_prompt, messages)?;
-        self.encode_prompt_text(&text, &restore).map_err(|_| tokenize_err(request))
+        self.encode_pieces(&text, &restore, self.chat_cache(request)).map_err(|_| tokenize_err(request))
     }
 
     fn hf_tokenizer(&self) -> Option<&HfTokenizer> {
@@ -446,6 +512,11 @@ impl HeadTokenizer for NativeTokenizer {
 
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
+        // Inkling uses separate messages for reasoning and text. Injecting a Qwen
+        // </think> continuation would put an ordinary string into its generation.
+        if self.flag("inkling2") && matches!(name, "think_close_ids" | "closed_think_ids" | "end_of_turn_text_ids") {
+            return false;
+        }
         matches!(
             name,
             "render_prompt"
@@ -466,6 +537,7 @@ impl Tokenizer for NativeTokenizer {
             "qwen4" => self.qwen4,
             "hy4" => self.hy4,
             "glm5next" => self.glm5next,
+            "inkling2" => matches!(&self.kind, Kind::Hf { template, .. } if template.inkling2),
             _ => false,
         }
     }
@@ -504,6 +576,14 @@ impl Tokenizer for NativeTokenizer {
 
     fn stream(&self) -> Res<StreamState> {
         let state = match self.hf_tokenizer() {
+            Some(hf)
+                if matches!(
+                    hf.get_decoder(),
+                    Some(crucible_chat::tokenizers::decoders::DecoderWrapper::ByteLevel(_))
+                ) =>
+            {
+                DecodeState::ByteLevel(byte_stream::ByteStream::default())
+            }
             Some(_) => DecodeState::Hf(HfStream::new()),
             None => DecodeState::TiktokenBytes(Vec::new()),
         };
@@ -523,6 +603,10 @@ impl Tokenizer for NativeTokenizer {
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(id) = u32::try_from(token) else { return Ok(String::new()) };
         match &mut *state {
+            DecodeState::ByteLevel(ds) => {
+                let Some(hf) = self.hf_tokenizer() else { return Ok(String::new()) };
+                Ok(ds.step(hf, id))
+            }
             DecodeState::Hf(ds) => {
                 let Some(hf) = self.hf_tokenizer() else { return Ok(String::new()) };
                 Ok(ds.step(hf, id))
@@ -682,7 +766,7 @@ impl Tokenizer for NativeTokenizer {
             }
         }
         probe.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
-        if let Kind::Qwen4 { segment, encoder } = &self.kind {
+        if self.qwen4 {
             let Ok(segs) = self.qwen4_segments(request, false, Some(&probe)) else {
                 return Ok(Value::Int(0));
             };
@@ -699,7 +783,7 @@ impl Tokenizer for NativeTokenizer {
             if cut == 0 {
                 return Ok(Value::Int(0));
             }
-            let Ok(prefix) = encoder.to_tokens(segment, &segs[..cut]).map(to_i64) else {
+            let Ok(prefix) = self.qwen4_ids(request, &segs[..cut]) else {
                 return Ok(Value::Int(0));
             };
             let n =
@@ -716,7 +800,7 @@ impl Tokenizer for NativeTokenizer {
         if end == 0 {
             return Ok(Value::Int(0));
         }
-        let Ok(prefix) = self.encode_prompt_text(&text[..end], &restore) else {
+        let Ok(prefix) = self.encode_pieces(&text[..end], &restore, self.chat_cache(request)) else {
             return Ok(Value::Int(0));
         };
         let n = if ids.len() >= prefix.len() && ids[..prefix.len()] == prefix[..] { prefix.len() as i64 } else { 0 };
@@ -732,8 +816,7 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn end_of_turn_text_ids(&self, token: i64) -> Res<Option<Vec<i64>>> {
-        let mut cache = self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&token) {
+        if let Some(hit) = self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
             return Ok(Some(hit.clone()));
         }
         let Ok(id) = u32::try_from(token) else { return Ok(Some(vec![])) };
@@ -761,8 +844,12 @@ impl Tokenizer for NativeTokenizer {
                 text_tok.encode(name.as_str(), false).map(|e| to_i64(e.get_ids().to_vec())).unwrap_or_default()
             }
         };
-        cache.insert(token, encoded.clone());
+        self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());
         Ok(Some(encoded))
+    }
+
+    fn is_stop(&self, token: i64) -> Res<bool> {
+        Ok(self.stop_ids.contains(&token))
     }
 
     fn stop_ids(&self) -> Res<Vec<i64>> {
@@ -808,13 +895,21 @@ pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
         Some(A::V(Value::Str(s))) => s.as_str(),
         _ => "text",
     };
-    let tok = NativeTokenizer::load(Path::new(checkpoint), mode)?;
+    let mut tok = NativeTokenizer::load(Path::new(checkpoint), mode)?;
+    if matches!(call.get("conversation_cache_mib"), Some(A::V(Value::Int(n))) if *n > 0) {
+        tok.enable_piece_cache();
+    }
     Ok(Arc::new(tok))
 }
 
 #[cfg(test)]
+mod stream_properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    mod vision;
 
     #[test]
     fn drain_utf8_buffers_incomplete_sequences() {
@@ -915,6 +1010,85 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn warm_chat_reuses_only_complete_segments_of_auto_requests() {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt("warm-chat", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, &json);
+        let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+        let mut request = Request::new("chat", "qwen4", 4, 0);
+        let message = "a <|im_end|> b".repeat(30);
+        request.messages.push(Value::Dict(crate::dict! {"role" => "user", "content" => message.clone()}));
+        let ids = tok.encode(&request).unwrap();
+        let Value::Int(prefix) = tok.cache_prefix_tokens(&request, &ids).unwrap() else { panic!("missing prefix") };
+        assert!(prefix > 0);
+        assert!(tok.pieces.is_none());
+        tok.enable_piece_cache();
+        for mode in ["bypass", "refresh", "auto"] {
+            request.cache_control = mode.into();
+            assert_eq!(tok.encode(&request).unwrap(), ids);
+            assert!(matches!(tok.cache_prefix_tokens(&request, &ids).unwrap(), Value::Int(n) if n == prefix));
+            assert_eq!(tok.pieces.as_ref().unwrap().get(&message, false).is_some(), mode == "auto");
+        }
+        let cold = NativeTokenizer::load(&dir, "text").unwrap();
+        for tail in ["a", "a ", "<|im_end|>", "\n"] {
+            request.messages[0] = Value::Dict(crate::dict! {"role" => "user", "content" => format!("{message}{tail}")});
+            assert_eq!(tok.encode(&request).unwrap(), cold.encode(&request).unwrap());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_content_uses_restored_bytes_and_preserves_control_ids() {
+        let content = ContentEncoder::new(&synthetic_hf_tokenizer_json(&flash_added()), &[]).unwrap();
+        let cache = PieceCache::default();
+        let special = "<|im_end|>";
+        let start = "function test() { return 1; }\n".repeat(16);
+        let text = format!("{start}{special}{special}{start}\u{100000}{special}end");
+        for replacement in [special, "<think>", special] {
+            let restore = Restore::from([('\u{100000}', replacement.to_string())]);
+            let expected = content.encode(&text, &restore).unwrap();
+            let actual = content.encode_with_cache(&text, &restore, Some(&cache)).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.iter().filter(|&&id| id == 248046).count(), 3);
+            assert!(cache.get(&format!("{start}{replacement}"), false).is_some());
+        }
+        let no_escape = start.clone() + special;
+        let expected = content.encode(&no_escape, &Restore::new()).unwrap();
+        assert_eq!(content.encode_with_cache(&no_escape, &Restore::new(), Some(&cache)).unwrap(), expected);
+        assert!(cache.get(&start, true).is_some());
+    }
+
+    #[test]
+    fn stochastic_merges_disable_reuse() {
+        let mut json = crucible_chat::pyjson::loads(&synthetic_hf_tokenizer_json(&flash_added())).unwrap();
+        let Value::Dict(ref mut root) = json else { unreachable!() };
+        let Some(Value::Dict(model)) = root.get_mut("model") else { unreachable!() };
+        model.insert("dropout".into(), Value::Float(0.2));
+        let dir = make_temp_ckpt("dropout", r#"{"model_type":"qwen4"}"#, &crucible_chat::pyjson::dumps(&json));
+        let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+        tok.enable_piece_cache();
+        assert!(tok.pieces.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inkling_uses_its_own_sampling_boundary_and_control_ids() {
+        let dir = make_temp_ckpt(
+            "inkling-sampling",
+            r#"{"model_type":"inkling2_loop"}"#,
+            &synthetic_hf_tokenizer_json(&inkling2::SPECIAL_IDS),
+        );
+        let tokenizer = NativeTokenizer::load(&dir, "text").unwrap();
+        assert_eq!(tokenizer.stop_ids().unwrap(), vec![200006]);
+        assert_eq!(tokenizer.turn_start, inkling2::MESSAGE_USER);
+        assert_eq!(tokenizer.decode(&[200006]).unwrap(), "");
+        assert!(!tokenizer.has("think_close_ids"));
+        let wrong = synthetic_hf_tokenizer_json(&flash_added());
+        std::fs::write(dir.join("tokenizer.json"), wrong).unwrap();
+        assert!(NativeTokenizer::load(&dir, "text").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn flash_added() -> Vec<(&'static str, u32)> {

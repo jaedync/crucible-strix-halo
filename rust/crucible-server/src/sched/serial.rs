@@ -190,7 +190,7 @@ pub fn serial_submit(
     options: &SubmitOptions,
 ) -> SchedResult<Arc<SchedJob>> {
     let job = build_job(shared, ids, request, options)?;
-    enqueue(shared, &job)?;
+    enqueue(shared, &job, None)?;
     Ok(job)
 }
 
@@ -227,9 +227,13 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
         turn.insert("queued".into(), Value::Bool(now - submit > QUEUED_SECONDS));
     });
     // json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python.
-    let line = super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
-        .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })?;
-    link.send(&line)?;
+    if let Some(prompt) = &job.payload.prompt {
+        link.send(prompt.line())?;
+    } else {
+        let line = super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
+            .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })?;
+        link.send_owned(line)?;
+    }
     loop {
         let mut event = shared.next_event(link)?;
         let kind = event.get("event").and_then(Value::as_str).map(String::from);

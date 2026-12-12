@@ -253,20 +253,53 @@ pub fn prepare_serve_with(
         }
     }
 
+    // Carry the same resolved window through layout selection, engine startup and HTTP defaults.
+    let qwen4 = formats::is_qwen4(&ckpt);
+    // Use the serve parser for abbreviations, repeated flags and integers such as 4_096.
+    let Ok(parsed) = options::parser("crucible", "", 80).parse_args(&out[1..]) else {
+        // Native serve prints its own usage and exits before loading anything.
+        return Ok(PreparedServe { argv: out, set_ple_host, notes });
+    };
+    let parsed = options::Args(parsed);
+    let explicit_window = parsed.int("mtp_window");
+    let window = explicit_window.unwrap_or_else(|| crate::request::default_mtp_window(qwen4));
+    if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
+        return Err(format!("--mtp-window must be in [0,{}]", crate::api::MAX_MTP_WINDOW));
+    }
+    if explicit_window.is_none() && (qwen4 || is_glm5next || formats::is_flashnext(&ckpt)) {
+        out.splice(1..1, ["--mtp-window".into(), window.to_string()]);
+    }
+
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
     if !flags.no_auto_fit && !flags.serial {
-        let fp = uma_fit::measure_checkpoint(&ckpt);
-        if let Some(rec) = uma_fit::recommend_defaults(host, &fp, ple_host_active) {
+        // The native parser resolves abbreviations, repeated flags and Python integer syntax.
+        let mut flags = flags;
+        flags.explicit_ctx = parsed.int("ctx");
+        flags.explicit_streams = parsed.int("streams");
+        flags.explicit_cache_mib = parsed.int("conversation_cache_mib");
+        flags.explicit_host_reserve_mib = parsed.int("host_reserve_mib");
+        flags.has_ctx = flags.explicit_ctx.is_some();
+        flags.has_streams = flags.explicit_streams.is_some();
+        flags.has_cache_mib = flags.explicit_cache_mib.is_some();
+        flags.has_host_reserve = flags.explicit_host_reserve_mib.is_some();
+        // The parser supplies zero for omitted short-slot flags, unlike the four fields above.
+        flags.explicit_short_ctx = parsed.int("short_ctx").filter(|&n| flags.has_short_ctx || n != 0);
+        flags.explicit_short_streams = parsed.int("short_streams").filter(|&n| flags.has_short_streams || n != 0);
+        flags.has_short_ctx = flags.explicit_short_ctx.is_some();
+        flags.has_short_streams = flags.explicit_short_streams.is_some();
+        let dtype = parsed.str("kv_cache_dtype");
+        let fp = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref());
+        let run = memory_fit::GlmRun {
+            prefill: parsed.int("prefill").unwrap_or(0),
+            mtp: window != 0,
+            vision: parsed.flag("vision"),
+            ..Default::default()
+        };
+        if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run) {
             let inject_ctx = !flags.has_ctx && !(flags.has_short_ctx && rec.ctx < CTX_DEFAULT);
-            if fp.is_glm5next
-                && (flags.has_streams
-                    || flags.has_ctx
-                    || flags.has_cache_mib
-                    || flags.has_host_reserve
-                    || flags.has_short_streams
-                    || flags.has_short_ctx)
-            {
-                if let (Some(budget), Some(ref cfg)) = (uma_fit::effective_budget_bytes(host), &fp.glm5next_config) {
+            // Check the final layout, including the smallest fallback when no candidate fits.
+            if fp.is_glm5next {
+                if let (Some(budget), Some(ref cfg)) = (uma_fit::glm5next_budget_bytes(host), &fp.glm5next_config) {
                     let eff_streams = flags.explicit_streams.unwrap_or(rec.streams);
                     let eff_ctx = flags.explicit_ctx.unwrap_or(if inject_ctx { rec.ctx } else { CTX_DEFAULT });
                     let eff_short_streams = flags.explicit_short_streams.unwrap_or(rec.short_streams);
@@ -302,13 +335,13 @@ pub fn prepare_serve_with(
                             eff_short_streams,
                             eff_short_ctx,
                             eff_cache,
-                            cfg.num_nextn_predict_layers > 0,
+                            run,
                         ) {
                             return Err(format!(
                                 "GLM-5.3-Flash UMA memory fit refused: {full_streams} full x {eff_ctx} ctx + \
                                  {eff_short_streams} short x {eff_short_ctx} ctx + {eff_cache} MiB cache + \
                                  {eff_reserve_mib} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                                 Lower --streams/--ctx/--conversation-cache-mib or pass --no-auto-fit.",
+                                 Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
                                 need as f64 / (1u64 << 30) as f64,
                                 budget as f64 / (1u64 << 30) as f64,
                                 host.class.label()
@@ -756,6 +789,37 @@ mod tests {
         let a4: Vec<String> = ["crucible", "--version"].iter().map(|s| s.to_string()).collect();
         let (_, _, fl4) = scan_serve_argv(&a4);
         assert!(fl4.help_or_version);
+    }
+
+    #[test]
+    fn mtp_window_changes_auto_fit_before_engine_start() {
+        let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        // 122 GiB minus 11 GiB reserve, 9700 MiB cache, 4 GiB scratch and 30 GiB weights:
+        // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
+        let host = HostMemory {
+            mem_total_kb: Some(122 * 1024 * 1024),
+            mem_available_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        for (args, streams) in [
+            (vec![], "8"),
+            (vec!["--mtp-window=4096"], "12"),
+            (vec!["--kv-cache-dtype=q8", "--mtp-window=0"], "12"),
+            (vec!["--kv-cache-dtype=q8", "--kv-cache-dtype=fp16"], "8"),
+            (vec!["--mtp-win", "4_096"], "12"),
+            (vec!["--mtp-window", "4096", "--mtp-window=0"], "8"),
+        ] {
+            let mut argv = vec!["crucible".to_owned(), "--no-auto-mtp".to_owned()];
+            argv.extend(args.into_iter().map(str::to_owned));
+            argv.push(dir.to_string_lossy().into_owned());
+            let prepared = prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
+            assert!(prepared.argv.windows(2).any(|p| p == ["--streams", streams]), "{:?}", prepared.argv);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

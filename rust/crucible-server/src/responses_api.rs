@@ -29,8 +29,9 @@ const STRICT_DEFAULT: bool = true;
 const FORMAT_TYPES: &str = "text, json_schema, or json_object";
 const SCHEMA_KEYS: [&str; 4] = ["name", "schema", "description", "strict"];
 /// responses_api.HINTS: hints with no effect on the reply (account, cache and routing hints of the hosted API).
-const HINTS: [&str; 7] = [
+const HINTS: [&str; 8] = [
     "metadata",
+    "client_metadata",
     "user",
     "safety_identifier",
     "prompt_cache_key",
@@ -96,12 +97,19 @@ fn keys_within(d: &Dict, allowed: &[&str]) -> bool {
 
 /// responses_api.check_fields
 fn check_fields(body: &Dict) -> Result<(), ApiError> {
-    let mut unknown: Vec<&String> =
-        body.keys().filter(|key| !HINTS.contains(&key.as_str()) && !FIELDS.contains(&key.as_str())).collect();
+    let mut unknown: Vec<&String> = body
+        .keys()
+        .filter(|key| {
+            !HINTS.contains(&key.as_str())
+                && !FIELDS.contains(&key.as_str())
+                && !crate::api::sampling::adapter_field(key)
+        })
+        .collect();
     unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     if let Some(first) = unknown.first() {
         return Err(fail(format!("{first} is not supported by /v1/responses."), first));
     }
+    crate::api::check_client_metadata(body)?;
     for field in STATE {
         if !absent(body.get(field)) {
             return Err(fail(
@@ -515,18 +523,8 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
     };
     check_fields(body)?;
     let mut result = dict! {"messages" => chat_messages(body)?};
-    for name in [
-        "model",
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
-        "seed",
-        "parallel_tool_calls",
-        "crucible_ablate",
-        "crucible_loop",
-        "crucible_loop_passes",
-    ] {
+    crate::api::sampling::copy_controls(body, &mut result)?;
+    for name in ["model", "parallel_tool_calls", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
         if let Some(v) = body.get(name).filter(|v| !v.is_null()) {
             result.insert(name.into(), v.clone());
         }
@@ -550,7 +548,7 @@ pub fn chat_body(body: &Value) -> Result<Value, ApiError> {
         Some(Value::Dict(reasoning)) if keys_within(reasoning, &["effort", "summary", "generate_summary"]) => {
             if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
                 // validate_request maps it (server/api.py EFFORTS).
-                result.insert("reasoning_effort".into(), effort.clone());
+                crate::api::sampling::insert(&mut result, "reasoning_effort", effort)?;
             }
         }
         Some(_) => return Err(fail("reasoning supports effort and summary only.", "reasoning")),
@@ -775,7 +773,9 @@ impl ResponsesSink {
 
     /// ResponsesSink.open_item: the index of the new state.
     fn open_item(&mut self, wire: &mut Wire, kind: Kind, item: Dict) -> Res<usize> {
-        self.close_item(wire)?;
+        // Text after a streamed call is the parser's fallback for a malformed or cut call.
+        let fallback = kind == Kind::Message && self.open.is_some_and(|i| self.states[i].kind == Kind::FunctionCall);
+        self.close_item(wire, fallback)?;
         let index = self.items.len();
         let item_id = or_null(item.get("id"));
         self.items.push(Value::Dict(item.clone()));
@@ -799,7 +799,8 @@ impl ResponsesSink {
     }
 
     /// ResponsesSink.close_item
-    fn close_item(&mut self, wire: &mut Wire) -> Res<()> {
+    fn close_item(&mut self, wire: &mut Wire, incomplete: bool) -> Res<()> {
+        let status = if incomplete { "incomplete" } else { "completed" };
         let Some(state) = self.open.take() else {
             return Ok(());
         };
@@ -809,7 +810,7 @@ impl ResponsesSink {
         let first_part = |done: &Dict| done.get("content").and_then(|c| c.as_list()?.first().cloned());
         let done = match kind {
             Kind::Reasoning => {
-                let done = reasoning_item(Some(&text), "completed", Some(&item_id));
+                let done = reasoning_item(Some(&text), status, Some(&item_id));
                 self.emit(
                     wire,
                     "response.reasoning_text.done",
@@ -824,7 +825,7 @@ impl ResponsesSink {
                 done
             }
             Kind::Message => {
-                let done = message_item(Some(&text), "completed", Some(&item_id));
+                let done = message_item(Some(&text), status, Some(&item_id));
                 self.emit(
                     wire,
                     "response.output_text.done",
@@ -850,7 +851,7 @@ impl ResponsesSink {
                     or_null(item.get("call_id")),
                     name.clone(),
                     Value::Str(text.clone()),
-                    "completed",
+                    status,
                     Some(&item_id),
                 );
                 self.emit(
@@ -941,8 +942,8 @@ impl Sink for ResponsesSink {
     /// ResponsesSink.done
     fn done(&mut self, wire: &mut Wire, _out: &OutView) -> Res<()> {
         self.start(wire)?;
-        self.close_item(wire)?;
         let incomplete = self.reason.as_str() == Some("length");
+        self.close_item(wire, incomplete)?;
         let (status, event) =
             if incomplete { ("incomplete", "response.incomplete") } else { ("completed", "response.completed") };
         let response = self.response(status, self.items.clone(), Some(&self.counts), &self.reason);
@@ -974,6 +975,11 @@ impl Sink for ResponsesSink {
         }
         let reason = or_null(choice.get("finish_reason"));
         let status = if reason.as_str() == Some("length") { "incomplete" } else { "completed" };
+        if status == "incomplete" {
+            if let Some(Value::Dict(last)) = output.last_mut() {
+                last.insert("status".into(), Value::str(status));
+            }
+        }
         self.response(status, output, Some(&or_null(body.get("usage"))), &reason)
     }
 }
@@ -1226,6 +1232,37 @@ mod tests {
     }
 
     #[test]
+    fn token_limit_marks_only_the_unfinished_item_incomplete() {
+        for (message, count) in [
+            (r#"{"role":"assistant","reasoning_content":"start"}"#, 1),
+            (r#"{"role":"assistant","reasoning_content":"start","content":"partial"}"#, 2),
+        ] {
+            let reply = reply_of(message, "length", &[], &body("{}"));
+            let output = reply.get("output").unwrap().as_list().unwrap();
+            assert_eq!(output.len(), count);
+            let (mut wire, out) = wire();
+            let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+            let text = format!(r#"{{"choices":[{{"delta":{message},"finish_reason":"length"}}]}}"#);
+            sink.chunk(&mut wire, &chunk(&text), &view()).unwrap();
+            sink.done(&mut wire, &view()).unwrap();
+            let stream = events(&out);
+            let items: Vec<_> = stream
+                .iter()
+                .filter(|(kind, _)| kind == "response.output_item.done")
+                .map(|(_, event)| event.get("item").unwrap())
+                .collect();
+            let terminal = stream.last().unwrap().1.get("response").unwrap().get("output").unwrap().as_list().unwrap();
+            assert_eq!(items.len(), count);
+            for i in 0..count {
+                let status = if i + 1 == count { "incomplete" } else { "completed" };
+                for item in [&output[i], items[i], &terminal[i]] {
+                    assert_eq!(item.get("status").and_then(Value::as_str), Some(status));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_length_is_incomplete() {
         let result = reply_of(r#"{"role": "assistant", "content": "ab"}"#, "length", &[], &body("{}"));
         assert_eq!(result.get("status").and_then(Value::as_str), Some("incomplete"));
@@ -1355,6 +1392,26 @@ mod tests {
             .map(|item| item.get("type").and_then(Value::as_str).map(str::to_string))
             .collect();
         assert_eq!(kinds, [Some("reasoning".to_string()), Some("function_call".to_string())]);
+    }
+
+    #[test]
+    fn a_truncated_call_is_not_a_completed_item_when_fallback_text_starts() {
+        let (mut wire, out) = wire();
+        let mut sink = ResponsesSink::new(&request(&[]), &body("{}"), Arc::new(AtomicI64::new(0)));
+        for text in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"file\":\"cut"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"<tool_call>partial"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        ] {
+            sink.chunk(&mut wire, &chunk(text), &view()).unwrap();
+        }
+        sink.done(&mut wire, &view()).unwrap();
+        let stream = events(&out);
+        let call = stream.iter().find(|(kind, _)| kind == "response.output_item.done").unwrap().1.get("item").unwrap();
+        assert_eq!(call.get("type").and_then(Value::as_str), Some("function_call"));
+        assert_eq!(call.get("status").and_then(Value::as_str), Some("incomplete"));
+        let output = stream.last().unwrap().1.get("response").unwrap().get("output").unwrap().as_list().unwrap();
+        assert!(py_eq(&output[0], call));
     }
 
     #[test]

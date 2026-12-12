@@ -592,6 +592,9 @@ fn defaults_of(v: &Value) -> Result<crate::api::ServerDefaults, String> {
         spec: i("spec", 7),
         max_spec: i("max_spec", 7),
         presence_penalty: f("presence_penalty", 0.0),
+        frequency_penalty: f("frequency_penalty", 0.0),
+        repetition_penalty: f("repetition_penalty", 1.0),
+        greedy_penalties: None,
         non_thinking: match d.get("non_thinking") {
             None | Some(Value::Null) => None,
             Some(nt) => Some(Box::new(defaults_of(nt)?)),

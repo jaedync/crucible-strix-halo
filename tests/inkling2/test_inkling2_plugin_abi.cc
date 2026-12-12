@@ -73,7 +73,9 @@ static TensorBlob MakeConstBf16(const std::vector<int64_t>& shape, float val) {
   return b;
 }
 
-static void WriteSyntheticTinyCheckpoint(const fs::path& dir) {
+enum class Experts { Random, Nvfp4, Expanded };
+
+static void WriteSyntheticTinyCheckpoint(const fs::path& dir, Experts format = Experts::Random) {
   fs::create_directories(dir);
   const auto& g = kInkling2Tiny;
   const int d = g.hidden;
@@ -142,6 +144,31 @@ static void WriteSyntheticTinyCheckpoint(const fs::path& dir) {
     t[lp + "mlp.gate.bias"] = MakeBf16Blob({g.n_experts}, seed + 18);
     t[lp + "mlp.experts.w13_weight"] = MakeBf16Blob({g.n_experts, 2 * g.moe_inter, d}, seed + 19);
     t[lp + "mlp.experts.w2_weight"] = MakeBf16Blob({g.n_experts, d, g.moe_inter}, seed + 20);
+    if (format != Experts::Random) {
+      for (const char* key : {"w13_weight", "w2_weight"}) {
+        const auto name = lp + "mlp.experts." + key;
+        auto& tensor = t.at(name);
+        const int64_t rows = tensor.shape[1], cols = tensor.shape[2];
+        const size_t count = size_t(g.n_experts) * rows * cols;
+        TensorBlob packed{"U8", {g.n_experts, rows, cols / 2}, std::vector<uint8_t>(count / 2)};
+        for (size_t i = 0; i < packed.bytes.size(); ++i) packed.bytes[i] = uint8_t(i * 71 + i / 11 + seed);
+        TensorBlob scales{"F8_E4M3", {g.n_experts, rows, cols / 16}, std::vector<uint8_t>(count / 16, 0x38)};
+        if (format == Experts::Nvfp4) {
+          tensor = std::move(packed);
+          t[name + "_scale"] = std::move(scales);
+          t[name + "_amax"] = MakeConstBf16({g.n_experts}, 1.0f);
+          t[name + "_outer_scale_denominator"] = MakeConstBf16({1}, 64.0f);
+        } else {
+          std::vector<float> expanded(count);
+          crucible::inkling2::DequantizeNvfp4Expert(packed.bytes.data(), scales.bytes.data(), 1, 64,
+                                                    int(rows * g.n_experts), int(cols), expanded.data());
+          for (size_t i = 0; i < count; ++i) {
+            const auto v = F32ToBf16(expanded[i]);
+            std::memcpy(tensor.bytes.data() + 2 * i, &v, 2);
+          }
+        }
+      }
+    }
     if (g.IsLoopLayer(l)) {
       for (const char* tag : {"attn", "k", "v", "mlp"}) {
         const std::string cp = lp + "controllers." + tag + ".";
@@ -186,7 +213,7 @@ static void WriteSyntheticTinyCheckpoint(const fs::path& dir) {
   idx << wmap;
 }
 
-static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false) {
+static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false, bool short_mask = false) {
   const auto& mg = kInkling2TinyMtp;
   {
     std::ofstream cfg(dir / "config.json");
@@ -229,7 +256,7 @@ static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_confi
   const int r = mg.markov_rank;
 
   t["fuse_weight"] = MakeBf16Blob({mg.layers + 1, mg.num_taps}, 711, 0.2f);
-  t["mask_embed"] = MakeBf16Blob({d}, 712, 0.1f);
+  t["mask_embed"] = MakeBf16Blob({short_mask ? d - 1 : d}, 712, 0.1f);
   t["norm.weight"] = MakeConstBf16({d}, 1.0f);
   for (int l = 0; l < mg.layers; ++l) {
     const std::string lp = "layers." + std::to_string(l) + ".";
@@ -288,6 +315,38 @@ static void CollectLine(const char* line, size_t len, void* ud) {
   lines->emplace_back(line, len);
 }
 
+static std::vector<int> RunMixedBatch(const crucible_plugin_v1_t& p, const fs::path& dir, Experts format) {
+  WriteSyntheticTinyCheckpoint(dir, format);
+  WriteSyntheticTinyMtpSidecar(dir);
+  const char* args[] = {"--ctx", "32", "--streams", "2", "--prefill", "2"};
+  crucible_serve_cfg_t cfg{};
+  cfg.struct_size = sizeof(cfg);
+  cfg.checkpoint = dir.c_str();
+  cfg.args = args;
+  cfg.n_args = 6;
+  std::vector<std::string> lines;
+  crucible_serve_t* srv = nullptr;
+  int32_t rc = -1;
+  CHECK(p.serve_start(&cfg, &CollectLine, &lines, &srv, &rc) == CRUCIBLE_OK);
+  CHECK(srv != nullptr && rc == 0);
+  if (!srv) return {};
+  for (std::string cmd : {
+           R"({"op":"open","request_id":1,"request":{"ids":[3,5,7],"max_tokens":2,"stop_ids":[]}})",
+           R"({"op":"open","request_id":2,"request":{"ids":[1,4,6,9,2],"max_tokens":3,"spec":1,"stop_ids":[]}})",
+           R"({"op":"prefill","request_id":2})", R"({"op":"prefill","request_id":1})",
+           R"({"op":"verify_step","request_ids":[2,1]})", R"({"op":"shutdown"})"}) {
+    CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+  }
+  CHECK(p.serve_stop(srv, &rc) == CRUCIBLE_OK && rc == 0);
+  std::vector<int> ids;
+  for (const auto& line : lines) {
+    CHECK(line.find("\"event\":\"error\"") == line.npos);
+    if (line.find("\"event\":\"token\"") != line.npos) ids.push_back(std::stoi(line.substr(line.find("\"id\":") + 5)));
+  }
+  CHECK(ids.size() >= 4);
+  return ids;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s /path/to/libcrucible_inkling2_host.so\n", argv[0]);
@@ -320,6 +379,11 @@ int main(int argc, char** argv) {
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
+  if (argc == 3 && std::string_view(argv[2]) == "--gpu") {
+    const auto expanded = RunMixedBatch(p, tmp / "expanded", Experts::Expanded);
+    const auto packed = RunMixedBatch(p, tmp / "packed", Experts::Nvfp4);
+    CHECK(packed == expanded);
+  }
   // Non-Inkling2 checkpoint fails closed with CRUCIBLE_E_CONFIG.
   const fs::path wrong_dir = tmp / "not_inkling2";
   fs::create_directories(wrong_dir);
@@ -908,6 +972,10 @@ int main(int argc, char** argv) {
     bad_cfg.checkpoint = bad_mtp_s.c_str();
     bad_cfg.context = 32;
     crucible_engine_t* bad_eng = nullptr;
+    CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
+    CHECK(bad_eng == nullptr);
+    // The same configuration status applies when only the sidecar tensor has the wrong shape.
+    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, /*corrupt_config=*/false, /*short_mask=*/true);
     CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
     CHECK(bad_eng == nullptr);
   }

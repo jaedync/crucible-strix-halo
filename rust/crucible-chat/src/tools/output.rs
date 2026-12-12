@@ -360,7 +360,7 @@ impl ToolOutput {
             }
             if text[pos..].starts_with(START) {
                 if self.flavor == Flavor::Glm5Next {
-                    match text[pos + START.len()..].find(END) {
+                    match crate::glm5next::call_end(&text[pos + START.len()..]) {
                         Some(rel) => {
                             pos += START.len() + rel + END.len();
                             free = false;
@@ -587,6 +587,39 @@ impl ToolOutput {
         };
         // A policy fault below counts the calls from the free text.
         self.free_text = self.free_calls > 0;
+        self.check_policy(&calls)?;
+        Ok(calls)
+    }
+
+    /// A native JSON block already has a name and arguments. Apply the same request policy
+    /// as the tag parsers before exposing any call to a streaming client.
+    pub fn checked_json_calls(&mut self, calls: Vec<Value>) -> ToolResult<(Vec<Value>, Vec<Value>)> {
+        self.check_policy(&calls)?;
+        let mut budget = WorkBudget::new();
+        for call in &calls {
+            let parameters = call_name(call)
+                .and_then(|name| self.definitions.get(name))
+                .and_then(|function| function.get("parameters"))
+                .ok_or_else(|| malformed("the function is not advertised.", "unknown_function"))?;
+            let args = call
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| malformed("missing function arguments.", "parameter_json"))?;
+            let args = pyjson::loads_with(args, strict_json())
+                .map_err(|_| malformed("invalid function arguments.", "parameter_json"))?;
+            json_value(&args, false, 0)?;
+            if !matches(&args, parameters, parameters, &mut budget)? {
+                return Err(malformed("the arguments do not match the advertised schema.", "schema_mismatch"));
+            }
+        }
+        self.streamed(calls)
+    }
+
+    fn check_policy(&self, calls: &[Value]) -> ToolResult<()> {
+        if calls.len() > 128 {
+            return Err(malformed("at most 128 calls are supported.", "too_many_calls"));
+        }
         let choice = &self.request.tool_choice;
         let choice_dict = matches!(choice, Value::Dict(_));
         if !calls.is_empty() && choice.as_str() == Some("none") {
@@ -604,7 +637,7 @@ impl ToolOutput {
         if !self.request.parallel_tool_calls && calls.len() > 1 {
             return Err(malformed("parallel_tool_calls false permits one call only.", "parallel_calls"));
         }
-        Ok(calls)
+        Ok(())
     }
 
     fn parse_calls(&mut self) -> ToolResult<Vec<Value>> {
@@ -633,7 +666,7 @@ impl ToolOutput {
             if remaining.starts_with(START) {
                 self.free_text = false;
                 let end = if self.flavor == Flavor::Glm5Next {
-                    let Some(rel) = remaining[START.len()..].find(END) else {
+                    let Some(rel) = crate::glm5next::call_end(&remaining[START.len()..]) else {
                         return Err(malformed("the tool-call end tag is missing.", "incomplete_call"));
                     };
                     START.len() + rel

@@ -276,10 +276,6 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
 #ifdef __HIPCC__
   if (!o.debug_schedule.empty()) return RunDebugSchedule(eng, o);
 #endif
-#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
-  if (eng.HasDFlash2() && o.conversation)
-    throw std::invalid_argument("--dflash does not support conversation resume/save yet");
-#endif
   const std::vector<int> selected = ResolveDraftBlocks(o, blocks);
   // A penalized greedy request takes the host path too: its token comes from the penalized logits row.
   if (o.sampling.HostDraw()) return RunSampledGen(eng, o, selected);
@@ -298,6 +294,9 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   ConversationResume resume;
   if (o.conversation && o.conversation->restore) resume = o.conversation->restore(stk, carry);
   else eng.Reset();
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (eng.HasDFlash2()) eng.DFlashStart(eng.ActiveStream(), int(ids.size()));
+#endif
   // A replayed tail inside the warm-up window keeps its gap-free MTP state. A tail without MTP state (a spec 0 turn)
   // restarts the warm-up at the restored length, as batch serve does. Otherwise a fresh window as usual.
   const bool from_tail = o.conversation && o.conversation->continue_tail;
@@ -373,12 +372,21 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
     forwards = long(gen.size()) - 1;
 #if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
   } else if (eng.HasDFlash2()) {
-    crucible::RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup,
+    const int replay = crucible::RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup,
                                         crucible::qwen4::kDFlashProposals, crucible::qwen4::kDFlashBlock,
                                         forwards, accepted,
                                         [](const GenOptions& oo, GenResult& rr, size_t first) {
                                           return PublishGen(oo, rr, first);
-                                        });
+                                        }, resume.length == ids.size() ? resume.replay : 0);
+    if (save_tail) {
+      // A stop can cut a verified block before its bonus row. Save only the target rows
+      // leading to published tokens. The next request rebuilds its own draft window.
+      const auto kept = ConversationTailState(eng.Length(), ids.size(), gen.size(), replay);
+      if (kept) {
+        eng.Truncate(kept->length);
+        tail = {kept->length, 0, kept->replay, gen.back(), false, {}, eng.CopyLogits(1, kept->replay)};
+      } else save_tail = false;
+    }
 #endif
   } else {
     // Pending trunk stacks pair with the exact tokens that follow them.
@@ -391,10 +399,11 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
     const crucible::DraftCosts draft_costs = crucible::DraftCosts::ForTarget();
     crucible::DraftCalibration draft_cal = crucible::DraftCalibration::ForTarget();
     std::vector<int> draft_buckets;
+    const int copy_span = crucible::CopyDepth(eng, lookup, !o.conversation);
     while ((int)gen.size() < n && !res.stopped) {
       const int rc = (int)ctoks.size();
       const size_t base = eng.Length();
-      const int limit = BoundedDraftDepth(std::max(spec, lookup), ctx, (int)base, mpos, rc);
+      const int limit = BoundedDraftDepth(std::max(spec, copy_span), ctx, (int)base, mpos, rc);
       if (limit == 0) {
         // Commit pending DeltaNet rows once before the serial fallback.
         gen.push_back(eng.Forward(&gen.back(), 1, replay, 1)[0]);
@@ -422,7 +431,18 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       const int max_chain = std::min({spec, limit, room});
       draft_buckets.clear();
       bool use_lookup = false;
-      std::vector<int> drafts;
+      const int copy_depth = std::min({lookup, limit, room});
+      std::vector<int> drafts = history.Direct(std::min({copy_span, limit, room}));
+      if (!drafts.empty()) {
+        // Populate the MTP cache even when a long suffix makes the scored head redundant.
+        st.Begin();
+        eng.Mtp(stk, ctoks.data(), rc, mpos, false);
+        st.End(SpecSteps::kMtpFirst, rc);
+        mpos += rc;
+        use_lookup = true;
+        st.Margin(0, -1.f);
+        ++res.lookup_steps;
+      }
       // Fixed-depth GPU-resident MTP chain (single D2H sync) when no per-step margin stop or lookup applies.
       const bool fixed_gpu_chain =
           max_chain > 1 && o.draft_value == 0 && o.draft_q == 0.f && o.draft_margin == 0.f && lookup == 0 &&
@@ -443,8 +463,8 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
         st.End(SpecSteps::kMtpFirst, rc);
         st.Margin(0, eng.DraftMargin());
         mpos += rc;
-        std::vector<int> copied = history.Draft(std::min({lookup, limit, room}));
-        use_lookup = copied.size() > 1 && copied.front() == drafts.front();
+        std::vector<int> copied = history.Continue(copy_depth, drafts.front());
+        use_lookup = copied.size() > 1;
         if (use_lookup) {
           st.Margin(0, -1.f);  // lookup drafts carry no MTP margin
           drafts = copied;
@@ -515,14 +535,17 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
         CopyRows(eng, stk, 0, a, 1);
         ctoks = {ys[a]};
       } else {
-        CopyRows(eng, stk, 0, 0, a + 1);
-        ctoks.assign(ys.begin(), ys.begin() + a + 1);
+        const int prefix = crucible::HoldVerifiedPairs(eng, stk, std::span(ys).first(a + 1), mpos, copy);
+        ctoks.assign(ys.begin() + prefix, ys.begin() + a + 1);
       }
       const size_t first = gen.size();
       gen.insert(gen.end(), ys.begin(), ys.begin() + a + 1);
       if (lookup) history.Append(std::span<const int>(ys.data(), a + 1));
       eng.ObserveDraft(ys.data(), a + 1);
-      if (use_lookup) res.lookup_accepted += a;
+      if (use_lookup) {
+        res.lookup_accepted += a;
+        history.ObserveCopy(depth, a);
+      }
       replay = a;
       if (save_tail) {
         tail.mpos = mpos; tail.replay = replay; tail.next_id = ys[a];
@@ -649,6 +672,9 @@ inline int GenJobsCommand(int argc, char** argv) {
   Engine eng(argv[2], load.ctx, load.prefill_rows);
   if (lora_host) eng.LoadLmHeadLora(*lora_host);
   try {
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+    if (!load.dflash.empty()) eng.LoadDFlash2(load.dflash);
+#endif
     RunGenJobs(eng, jobs, FinishGen);
   } catch (const std::runtime_error& error) {
     std::fprintf(stderr, "gen jobs stopped: %s\n", error.what());

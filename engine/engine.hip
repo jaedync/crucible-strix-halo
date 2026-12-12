@@ -18,6 +18,7 @@
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
+#include "runtime/sampling_topk_gpu.h"
 #include "runtime/draft_accept.h"
 #include "runtime/retained_prefix.h"
 #include "runtime/layer_loop.h"
@@ -59,6 +60,9 @@
 #include "layers/dense_rows.h"
 #include "exl3/exl3_ring.h"
 #include "exl3/ring_rows.h"
+#ifdef QWEN4_MODEL_TARGET
+#include "exl3/front6.h"
+#endif
 #include "runtime/pass_rows.h"
 #include "runtime/verify_dispatch.h"
 
@@ -132,6 +136,7 @@ class Engine {
     const RowPolicy explicit_policy = start.explicit_policy;
     hc_mix_hi_ = start.hc_mix_hi;
     compact_state_ = start.compact_state;
+    qsa_kv_layout_ = start.qsa_kv_layout;
     rope_ = start.rope;
     // Two literals: the first one stays one line of `strings` (the night unit check binary_has of hcmix-on).
     if (hc_mix_hi_) std::fprintf(stderr, "%s; the VALU final HC of a bulk prefill chunk keeps both halves\n",
@@ -271,11 +276,14 @@ class Engine {
     std::fprintf(stderr, "prefill: %s\n", prefill_path_.c_str());
     if (compact_state_)
       std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
-                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_), SequenceState::FixedBytes());
+                   kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_, qsa_kv_layout_), SequenceState::FixedBytes());
+    if (qsa_kv_layout_ == kQsaKvLayoutQ8)
+      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=q8 layout=1 head_bytes=%zu pos_bytes=%zu\n",
+                   kQsaQ8HeadBytes, kQsaQ8PosBytes);
     if (loop_loaded_)
       std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
-                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_),
+                   SequenceState::Bytes(ctx_, compact_state_, false, mtp_rows_, SlotLoopExtraGdn(), SlotLoopExtraQsa(), qsa_pool_bf16_, qsa_kv_layout_),
                    SequenceState::FixedBytesWithExtra(SlotLoopExtraGdn()));
     if (mtp_rows_ > 0 && mtp_rows_ < ctx_) std::fprintf(stderr, "sequence storage: mtp_rows=%d of context %d\n", mtp_rows_, ctx_);
     const char* warmup = crucible::SwitchText("CRUCIBLE_WARMUP");
@@ -293,6 +301,8 @@ class Engine {
       if (draft_blocks_) HIP_OK(hipFree(draft_blocks_));
     }
 #ifdef QWEN4_MODEL_TARGET
+    // Captured nodes own the current draft head's device addresses.
+    draft_graph_.Clear();
     if (bf16_draft_blocks_dev_) {
       HIP_OK(hipFree(bf16_draft_blocks_dev_));
       bf16_draft_blocks_dev_ = nullptr;
@@ -367,7 +377,12 @@ class Engine {
                    draft_size_, (double)draft_size_ * kHidden * sizeof(__half) / 1e6);
       return;
     }
-    block_head_ = std::make_unique<BlockDraftHead>(m_.head, blocks, adapt);
+#ifdef QWEN4_MODEL_TARGET
+    const bool build_front = !dflash2_;
+#else
+    constexpr bool build_front = true;
+#endif
+    block_head_ = std::make_unique<BlockDraftHead>(m_.head, blocks, adapt, build_front);
     RebuildDraftHead();
     std::fprintf(stderr, "draft head %d tokens, %.2f MB, original EXL3 blocks\n",
                  draft_head_.O, (double)draft_head_.O * (m_.head.I * m_.head.K / 8 + 2) / 1e6);
@@ -447,7 +462,7 @@ class Engine {
     sequence_->Reset();
     overlap_logits_.Clear();
 #ifdef QWEN4_MODEL_TARGET
-    if (dflash2_) dflash2_->Reset();
+    if (dflash2_) dflash2_->Reset(ActiveStream());
 #endif
   }
 
@@ -462,17 +477,51 @@ class Engine {
   bool HasLmHeadLora() const { return lm_head_lora_.dev.Valid(); }
   const std::string& LmHeadLoraSha256() const { return lm_head_lora_.sha256; }
 #ifdef QWEN4_MODEL_TARGET
-  void LoadDFlash2(const std::string& dir) {
-    dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir);
+  void LoadDFlash2(const std::string& dir, int slots = 1) {
+    draft_graph_.Clear();
+    if (slots > 1 && loop_request_)
+      throw std::invalid_argument("batched --dflash requires a single target pass");
+    dflash2_ = std::make_unique<qwen4::DFlash2Drafter>(dir, true, slots);
   }
+  void DFlashStart(int slot, int prompt_end) { dflash2_->Reset(slot, prompt_end); }
   bool HasDFlash2() const { return dflash2_ != nullptr; }
   void DFlashCommit(int pos0, int count, int row_offset = 0) {
-    if (dflash2_) dflash2_->CommitContext(pos0, count, row_offset);
+    if (!dflash2_) return;
+    const bool standalone = prof_ && marks_.empty();
+    if (standalone) Mark("start");
+    dflash2_->CommitContext(ActiveStream(), pos0, count, row_offset);
+    if (prof_) Mark("dflash_commit");
+    if (standalone) Collect();
   }
-  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head) {
+  // On the EXL3 block head the entire diffusion pass, vocabulary projection, rescoring and
+  // transition walk need one launch and one readback. Verification remains target-only.
+  qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step) {
+    const int rows = qwen4::kDFlashProposals;
+    const Group& hg = PlansFor(rows).head;
+    const int width = draft_q_->Vocabulary();
+    const auto stream = draft_graph_.Replay({slot, dflash2_->Splits(step), width}, step,
+        [&](hipStream_t capture, qwen4::DFlashStep params) {
+          dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture);
+          LinInKernel<<<(hg.nin + 7) / 8, 256, 0, capture>>>(hg.d_jobs, hg.d_in, hg.nin);
+          draft_q_->Score(hg.jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
+          dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture);
+        });
+    return dflash2_->ReadSelection(stream);
+  }
+  std::array<qwen4::DFlashSelection, 2> DFlashPair(int slot, int token, int other, int other_token) {
+    SelectStream(slot);
+    const int other_pos = int(sequences_.at(other)->hist.size());
+    const qwen4::DFlashPartner peer{other, dflash2_->Step(other, other_pos, other_token)};
+    return qwen4::DFlashUnpackPair(DFlashDraft(token, int(Length()), false, peer));
+  }
+  qwen4::DFlashSelection DFlashDraft(int anchor_tok, int cur_pos, bool full_head, qwen4::DFlashPartner peer = {}) {
+    const int slot = ActiveStream();
+    const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
+    if (peer.slot < 0 && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
+      return ReplayDFlash(slot, step);
     profile_scope_ = "dflash2:";
     Mark("start");
-    dflash2_->ForwardBlock(m_.embed, nullptr, true, anchor_tok, cur_pos, x_);
+    dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, step, x_, nullptr, peer);
     Mark("dflash_body");
     const bool block_head = draft_blocks_ && !full_head;
     const bool bf16_q_head = m_.head.IsBf16() && block_head && bf16_draft_q_;
@@ -509,7 +558,8 @@ class Engine {
                                       qwen4::kDFlashProposals, 0);
     }
     Mark("dflash_head");
-    auto out = dflash2_->SelectProposals(x_, logits_, stride, V, b_ids, anchor_tok);
+    dflash2_->LaunchSelector(x_, logits_, stride, V, b_ids, step, nullptr, peer.slot < 0 ? -1 : peer.step.anchor);
+    auto out = dflash2_->ReadSelection();
     Mark("dflash_select");
     Collect();
     return out;
@@ -579,7 +629,12 @@ class Engine {
       SequenceState& s = *sequences_[stream];
       void* at;
       if (p.kind == "hidden") at = H + (size_t)r * ldh;
-      else if (p.kind == "kv") at = s.qc.at(p.layer).k + (size_t)p.pos * 512;
+      else if (p.kind == "kv") {
+        const auto& c = s.qc.at(p.layer);
+        at = c.kv_layout == kQsaKvLayoutQ8
+                 ? static_cast<void*>(reinterpret_cast<uint8_t*>(c.k) + (size_t)p.pos * kQsaQ8PosBytes + kHeadDim)
+                 : static_cast<void*>(c.k + (size_t)p.pos * 512);
+      }
       else if (p.kind == "index") at = QsaPoolElemPtr(s.qc.at(p.layer).ik_pool, p.pos / 4, 0, s.qc.at(p.layer).pool_bf16);
       else at = s.gstate.at(p.layer);
       if (p.kind == "kv") HIP_OK(hipMemsetD16Async(reinterpret_cast<hipDeviceptr_t>(at), 0x7e00, 1, 0));
@@ -693,11 +748,15 @@ class Engine {
                    [&](int l) {
                      Dump(dump, l + 1, R);
 #ifdef QWEN4_MODEL_TARGET
-                     if (dflash2_) dflash2_->CaptureLayer(l, H_, kWide, R);
+                     if (dflash2_ && qwen4::DFlashAuxSlot(l) >= 0) {
+                       if (prof_) Mark("before_tap");
+                       dflash2_->CaptureLayer(l, H_, kWide, R);
+                       if (prof_) Mark("dflash_tap");
+                     }
 #endif
                    });
 #ifdef QWEN4_MODEL_TARGET
-    if (dflash2_ && commit == R) dflash2_->CommitContext(pos0, R);
+    if (dflash2_ && commit == R) DFlashCommit(pos0, R);
 #endif
     if (mtp_pos >= 0) {
       if (!overlap_) overlap_ = std::make_unique<AsyncHead>();
@@ -957,9 +1016,6 @@ class Engine {
     if (prefill_rows_ < 64 || abl_request_ || route_dump_ || interleave_check_ ||
         crucible::SwitchText("CRUCIBLE_QSA_CAPTURE_DIR"))
       return false;
-#ifdef QWEN4_MODEL_TARGET
-    if (dflash2_) return false;
-#endif
     return true;
   }
   std::vector<int> PrefillBatch(const std::vector<PrefillSpan>& spans);
@@ -1134,7 +1190,8 @@ class Engine {
   }
   void ResetMtp() {
     ResetQsaCache(sequence_->qc, kLayers, sequence_->mtp_capacity,
-                  [](void* pointer, size_t bytes) { HIP_OK(hipMemset(pointer, 0, bytes)); }, qsa_pool_bf16_);
+                  [](void* pointer, size_t bytes) { HIP_OK(hipMemset(pointer, 0, bytes)); },
+                  qsa_pool_bf16_, qsa_kv_layout_);
   }
   int Vocabulary() const { return kVocab; }
   void Synchronize() const { HIP_OK(hipStreamSynchronize(0)); }
@@ -1150,13 +1207,36 @@ class Engine {
     }, [] { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
   }
 
-  std::vector<float> CopyLogits(int rows, int first = 0) const {
-    if (rows < 1 || first < 0 || rows + first > kPackedRows)
+  const float* TargetLogits(int rows, int first) const {
+    if (rows < 1 || first < 0 || rows > kPackedRows - first)
       throw std::runtime_error("invalid sampling logit rows");
     const bool from_overlap =
         overlap_ && overlap_logits_.Matches(sequence_, sequence_->hist.size(), rows, first, kMaxRows);
     const float* base = from_overlap ? overlap_->Logits() : logits_;
-    const float* host = HostLogits(base + size_t(first) * kVocab, size_t(rows) * kVocab);
+    return base + size_t(first) * kVocab;
+  }
+  sampling::CandidateRows TargetShortlist(int rows, int first, int k) {
+    auto result = shortlist_.Select(TargetLogits(rows, first), rows, kVocab, kVocab, k);
+    CheckLogitRead();
+    return result;
+  }
+  bool IndividualDraft() const {
+#ifdef QWEN4_MODEL_TARGET
+    if (bf16_draft_active_ && bf16_draft_dense_) return true;
+#endif
+    return draft_dense_ != nullptr;
+  }
+  sampling::CandidateRows DraftShortlist(int rows, int k) {
+    const bool individual = IndividualDraft();
+    const int vocab = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
+    if (rows < 1 || rows > kMaxRows || vocab < 1) throw std::runtime_error("invalid sampled draft head");
+    const int first = draft_last_only_ ? 0 : rows - 1;
+    auto result = shortlist_.Select(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, k, draft_blocks_, individual);
+    CheckLogitRead();
+    return result;
+  }
+  std::vector<float> CopyLogits(int rows, int first = 0) const {
+    const float* host = HostLogits(TargetLogits(rows, first), size_t(rows) * kVocab);
     return {host, host + size_t(rows) * kVocab};
   }
   // One staging buffer for sampled logits: a pinned allocation and free per copy cost more than the copy.
@@ -1164,6 +1244,11 @@ class Engine {
     if (logit_host_.size() < size_t(kPackedRows) * kVocab) logit_host_.resize(size_t(kPackedRows) * kVocab);
     if (count > logit_host_.size()) throw std::runtime_error("invalid sampling logit count");
     HIP_OK(hipMemcpy(logit_host_.data(), device, count * sizeof(float), hipMemcpyDeviceToHost));
+    CheckLogitRead();
+    return logit_host_.data();
+  }
+  // Check the producer only after the device-to-host transfer has completed.
+  void CheckLogitRead() const {
     if (uma_ple_ring_) {
       const uint32_t err = uma_ple_ring_->ErrorFlag();
       if (err != 0u) {
@@ -1171,17 +1256,12 @@ class Engine {
         std::abort();
       }
     }
-    return logit_host_.data();
   }
 
   // Selected draft columns can change after ObserveDraft(). Snapshot the actual
   // mapping with the logits, not the original selection or the next selection.
   std::pair<std::vector<float>, std::vector<int>> DraftLogits(int rows) const {
-#ifdef QWEN4_MODEL_TARGET
-    const bool individual = draft_dense_ != nullptr || (bf16_draft_active_ && bf16_draft_dense_);
-#else
-    const bool individual = draft_dense_ != nullptr;
-#endif
+    const bool individual = IndividualDraft();
     const int vocabulary = individual ? draft_size_ : draft_blocks_ ? draft_head_.O : kVocab;
     const int first = draft_last_only_ ? 0 : rows - 1;
     if (rows < 1 || rows > kMaxRows || vocabulary < 1)
@@ -1273,7 +1353,7 @@ class Engine {
     if (state.qc.contains(kLayers)) return;
     if (position != 0)
       throw std::runtime_error("MTP cache is absent; restart prompt warmup before a nonzero MTP position");
-    const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state, state.qsa_pool_bf16);
+    const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state, state.qsa_pool_bf16, state.qsa_kv_layout);
     const size_t needed = bytes[0] + bytes[1] + bytes[2] + bytes[3];
     size_t free, total;
     HIP_OK(hipMemGetInfo(&free, &total));
@@ -1296,7 +1376,7 @@ class Engine {
     static const std::vector<std::pair<int, bool>> kNoExtra;
     const auto& extra = loop_pool_banks_ > 0 ? kNoExtra : loop_extra_layers_;
     auto state = std::make_unique<SequenceState>(m_, capacity ? capacity : ctx_, compact_state_, mtp_rows_, extra,
-                                                 qsa_pool_bf16_);
+                                                 qsa_pool_bf16_, qsa_kv_layout_);
     state->rope_mode = rope_.start;
     const auto spans = state->Spans();
     buffers_.insert(buffers_.end(), spans.begin(), spans.end());
@@ -1453,6 +1533,14 @@ class Engine {
 #include "runtime/batch_spec_forward.h"
 
   void RebuildDraftHead() {
+#ifdef QWEN4_MODEL_TARGET
+    if (dflash2_) {
+      // The quantized head uses the target group's input transform, even on a full-head fallback.
+      draft_head_ = block_head_->Weights();
+      draft_blocks_ = block_head_->Mapping();
+      return;
+    }
+#endif
     for (void* p : {(void*)draft_group_.d_jobs, (void*)draft_group_.d_items,
                     (void*)draft_group_.d_in, (void*)draft_group_.d_out})
       if (p) HIP_OK(hipFree(p));
@@ -2847,6 +2935,12 @@ class Engine {
   void RunGroup(const Group& g, bool in, bool out) {
     const bool fi = in && (g.fuse & 1), fo = out && (g.fuse & 2);
     if (in && !fi) LinInKernel<<<(g.nin + 7) / 8, 256>>>(g.d_jobs, g.d_in, g.nin);
+#ifdef QWEN4_MODEL_TARGET
+    if (!in && fo && ReadsFront(g) && g.jobs.size() == 1 && g.jobs.front().dst && Front6Fits(g.jobs.front(), g.R)) {
+      LaunchFront6(g.R, g.d_front, g.d_items, g.nitems, g.lds);
+      return;
+    }
+#endif
 #ifdef MODULAR_BUILD
     const bool front = ReadsFront(g);
     const LinJob* jobs = front ? g.d_front : g.d_jobs;
@@ -3547,8 +3641,9 @@ class Engine {
     std::vector<DeviceSpan> Spans() const {
       std::vector<DeviceSpan> spans;
       for (const auto& c : qsa) {
-        spans.push_back({c.k, size_t(bank_ctx) * 512 * sizeof(__half)});
-        spans.push_back({c.v, size_t(bank_ctx) * 512 * sizeof(__half)});
+        const size_t kv_bytes = size_t(bank_ctx) * KvqPositionBytes(c.kv_layout);
+        spans.push_back({c.k, kv_bytes});
+        spans.push_back({c.v, kv_bytes});
         spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : bank_ctx) * 128 * sizeof(float)});
         spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx, c.pool_bf16)});
       }
@@ -3690,6 +3785,7 @@ class Engine {
   // CRUCIBLE_QSA_POOL_BF16 (layers/cache_storage.h): resolved after Loader(dir).Load(m_, streaming) sets
   // m_.native_fp8_bf16. Auto enables BF16 ik_pool on EXL3 checkpoints while keeping FP32 on FP8 checkpoints.
   bool qsa_pool_bf16_ = false;
+  int qsa_kv_layout_ = kQsaKvLayoutFp16;
   // CRUCIBLE_SPEC_SPAN (runtime/spec_span.h): rows of one single-session verify span, and the pending GDN rows per head
   // of every sequence (16 with a span). GdnVerifyKernel keeps the 8-row stride, so the two switches do not combine.
   const int span_rows_ = [] {
@@ -3789,12 +3885,13 @@ class Engine {
     if (!loop_loaded_ || loop_pool_banks_ <= 0) return 0;
     return uint64_t(loop_pool_banks_) *
            crucible::LoopBankBytes(LoopBankContext(context), compact_state_, SequenceState::PendBytes(),
-                                   loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_);
+                                   loop_cfg_.core_start, loop_cfg_.core_end, qsa_pool_bf16_, qsa_kv_layout_);
   }
   std::vector<DeviceSpan> EnsureLoopBankPool() {
     std::vector<DeviceSpan> added;
     if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
     const int bctx = LoopBankContext();
+    const size_t kv_pos_bytes = KvqPositionBytes(qsa_kv_layout_);
     loop_banks_.reserve(size_t(loop_pool_banks_));
     for (int b = 0; b < loop_pool_banks_; ++b) {
       LoopPassBankStorage bank;
@@ -3802,12 +3899,13 @@ class Engine {
       for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
         if (IsQsa(l)) {
           QsaCache c{};
-          c.k = crucible::Zeros<__half>(size_t(bctx) * 512);
-          c.v = crucible::Zeros<__half>(size_t(bctx) * 512);
+          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_pos_bytes));
+          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_pos_bytes));
           c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
           c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
           c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));
           c.pool_bf16 = qsa_pool_bf16_;
+          c.kv_layout = qsa_kv_layout_;
           bank.qsa.push_back(c);
         } else {
           LoopPassBankStorage::GdnBuffers g{};
@@ -4149,6 +4247,7 @@ class Engine {
     loop_pass_ = 0;
   }
   float *eple_, *kv_, *logits_, *partial_, *scores_, *qsa_scratch_;
+  sampling::GpuShortlist shortlist_;
   mutable PinnedVector<float> logit_host_;
   __half* xh_;
   int *tok_, *ids_, *sel_, *nsel_, *sel_moe_, *map_;
@@ -4181,6 +4280,7 @@ class Engine {
   int* bf16_draft_blocks_dev_ = nullptr;
   std::unique_ptr<qwen4::Bf16DraftQuantHead> bf16_draft_q_;
   std::unique_ptr<qwen4::DFlash2Drafter> dflash2_;
+  qwen4::DFlashGraphRuntime draft_graph_;
 #endif
   std::vector<int64_t> ple_host_rows_;
   // Destroyed before the rows and the stages: a forward that threw between

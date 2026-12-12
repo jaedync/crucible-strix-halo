@@ -76,4 +76,8 @@ QSA_TOP_HOST_DEVICE constexpr bool QsaTopUsesReg(int nb, int rows, bool qwen4_ta
   return rows >= 6;
 }
 
+QSA_TOP_HOST_DEVICE constexpr int QsaTailMergeChannel(int lane, int half) {
+  return half * 128 + lane * 4;
+}
+
 }  // namespace crucible

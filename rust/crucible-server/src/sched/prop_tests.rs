@@ -37,6 +37,8 @@ const UNIFORM: [i64; 3] = [64, 64, 64];
 const ROWS: i64 = 4;
 const TICK: f64 = 0.01;
 
+mod admission_model;
+
 struct Lease {
     tag: i64,
     len: i64,
@@ -264,7 +266,7 @@ impl Harness {
             ..Default::default()
         };
         let shared = Arc::new(Shared::new(config, clock.clone(), Arc::new(CaptureSink::default())));
-        lock(&shared.admission).1 = limit;
+        lock(&shared.admission).limit = limit;
         let link = ScriptLink::new();
         let engine = Arc::new(Mutex::new(FakeEngine { contexts: contexts.to_vec(), ..FakeEngine::default() }));
         let responder = engine.clone();

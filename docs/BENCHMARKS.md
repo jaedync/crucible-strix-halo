@@ -21,6 +21,101 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.8: Greedy Roofline vs Vendor Sampled (ROCm 10.2, 102-Arm Sweep)
+
+As of `v0.44.8` (Dec 12, 2026), all `102` arms across `12` suites ran on one AMD Ryzen AI Max+ 395 system (Radeon 8060S `gfx1151`, 128 GB unified memory, ROCm 10.2, `platform_profile=performance`, isolated runs with zero concurrent GPU work).
+Power and GPU clock telemetry sampled `power1_average` and `pp_dpm_sclk` at 100 ms intervals during every arm.
+
+### Why show both greedy and vendor-sampled decoding?
+
+Greedy decoding (`T=0`) is myopic: it always picks the single highest-probability next token.
+When a model faces a 51% vs 49% choice during reasoning or tool calling, greedy takes the same wrong turn on every retry.
+Repeated thoughts reinforce the same next token and trap the model in loops.
+
+Modern reasoning models are trained with sampled rollouts, not greedy decoding.
+For daily coding use, set `temperature > 0` with `top_p`, `top_k`, and `presence_penalty` at the model producer's recommended values.
+In `v0.44.8`, Crucible applies those family defaults automatically when the request omits them, while explicit `temperature: 0` stays strictly greedy.
+
+We publish both columns side by side: greedy gives an apples-to-apples engine ceiling against public leaderboards, and vendor-sampled shows the speed you get in daily coding work.
+
+### Power regimes: 140 W boost prefill vs bandwidth-bound decode
+
+- **Cold prefill is compute-bound and holds `140 W` boost continuously:** Qwen4 `4.08 HQ` reaches `4,616 tok/s` at `16K` (`3.42 s`), `4,498 tok/s` at `32K` (`7.04 s`), and `4,119 tok/s` at `122K` (`29.59 s`, `140.0 W`). During a 4-minute continuous soak (`52` back-to-back `16K` prefills), the GPU held `139.9 W` (`2,676 to 2,690 MHz`) throughout.
+- **Sustained decode is memory-bandwidth-bound and runs below the `140 W` prefill boost ceiling:** Single-stream MTP decode draws `103 to 123 W` (`89 to 112 W` AR) at `2,883 to 2,900 MHz`, and multi-stream decode draws `111 to 138 W` because LPDDR5X-8533 memory bandwidth caps throughput before power does.
+
+### 1. Qwen4-35B-A3B (`4.08 bpw HQ` and `5.05 bpw`)
+
+Vendor-sampled settings (thinking off): `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`.
+Thinking on (`2,048` cap): `temperature=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=0`.
+Decode runs generated `384` output tokens with MTP-7.
+Exact AR-vs-MTP token-ID SHA-256 parity matched on every `C=1`, `C=4`, and `C=8` pair (`C=12` and `C=16` ran with default `CRUCIBLE_EXACT=0`).
+
+| Pack and mode | Build | Greedy AR -> MTP-7 (tok/s) | Vendor-sampled AR -> MTP-7 (tok/s) | MTP-7 PPT (W) | Median clock |
+|---|---|---:|---:|---:|---:|
+| `4.08 HQ`, `C=1` | `v0.44.7` | `72.08 -> 138.63` | `71.27 -> 122.91` | `116.4 / 112.4` | `2,898 MHz` |
+| `4.08 HQ`, `C=1` | `v0.44.8` | `70.34 -> 138.09` | `69.35 -> 121.35` | `116.5 / 112.1` | `2,896 MHz` |
+| `4.08 HQ`, `C=1` (thinking on) | `v0.44.8` | `69.70 -> 128.29` | `69.03 -> 115.98` | `115.8 / 115.0` | `2,900 MHz` |
+| `4.08 HQ`, `C=4` | `v0.44.8` | `181.76 -> 245.67` | `175.22 -> 241.39` | `123.0 / 122.0` | `2,898 MHz` |
+| `4.08 HQ`, `C=8` | `v0.44.8` | `248.76 -> 285.78` | `239.06 -> 275.07` | `127.8 / 123.7` | `2,899 MHz` |
+| `4.08 HQ`, `C=12` | `v0.44.7` | `286.00 -> 397.53` | `263.78 -> 303.48` | `122.1 / 112.2` | `2,900 MHz` |
+| `4.08 HQ`, `C=12` | `v0.44.8` | `272.76 -> 386.74` | `261.05 -> 370.49` (`+22.1%`) | `125.1 / 121.7` | `2,899 MHz` |
+| `4.08 HQ`, `C=16` | `v0.44.8` | `297.50 -> 399.25` | `281.47 -> 383.12` | `127.0 / 118.1` | `2,900 MHz` |
+| `5.05 bpw`, `C=1` | `v0.44.8` | `59.38 -> 101.18` | `58.82 -> 98.51` | `105.2 / 103.3` | `2,898 MHz` |
+| `5.05 bpw`, `C=12` | `v0.44.8` | `266.35 -> 331.56` | `249.59 -> 313.54` | `114.6 / 111.3` | `2,900 MHz` |
+
+| Pack and prefill workload | Build | Prompt tokens (cached) | Speed (tok/s) | TTFT | Measured PPT (mean / range) | Median clock |
+|---|---|---:|---:|---:|---:|---:|
+| `4.08 HQ`, cold `4K` | `v0.44.8` | `4,020` (`0`) | `4,283.17` | `0.939 s` | `92.7 W` (`55 to 113`) | `1,877 MHz` |
+| `4.08 HQ`, cold `16K` (boost) | `v0.44.8` | `15,803` (`0`) | `4,615.54` | `3.424 s` | `140.1 W` (`111 to 152`) | `2,717 MHz` |
+| `4.08 HQ`, cold `32K` (boost) | `v0.44.8` | `31,689` (`0`) | `4,498.49` | `7.044 s` | `150.3 W` (`140 to 154`) | `2,784 MHz` |
+| `4.08 HQ`, cold `122K` (boost) | `v0.44.8` | `121,864` (`0`) | `4,119.07` | `29.585 s` | `140.0 W` (`123 to 147`) | `2,708 MHz` |
+| `4.08 HQ`, cold `16K` (post-4m soak) | `v0.44.8` | `15,805` (`0`) | `4,529.60` | `3.489 s` | `139.6 W` (`133 to 143`) | `2,677 MHz` |
+| `4.08 HQ`, cold `32K` (post-4m soak) | `v0.44.8` | `31,691` (`0`) | `4,412.23` | `7.183 s` | `139.7 W` (`130 to 144`) | `2,683 MHz` |
+| `4.08 HQ`, warm `64K` + `2K` tail | `v0.44.7` | `63,476` (`61,440`) | `2,949.2` | `0.691 s` | `137.1 W` | `2,750 MHz` |
+| `4.08 HQ`, warm `64K` + `2K` tail | `v0.44.8` | `63,476` (`61,440`) | `3,026.8` | `0.673 s` | `137.6 W` | `2,786 MHz` |
+| `5.05 bpw`, cold `16K` (boost) | `v0.44.8` | `15,803` (`0`) | `4,578.75` | `3.451 s` | `125.0 W` (`52 to 150`) | `2,502 MHz` |
+| `5.05 bpw`, cold `32K` (boost) | `v0.44.8` | `31,689` (`0`) | `4,443.61` | `7.131 s` | `150.7 W` (`134 to 155`) | `2,760 MHz` |
+
+### 2. GLM-5.3-Flash (`sc_2.60bpw`)
+
+Vendor-sampled settings: `temperature=1.0`, `top_p=0.95`, `top_k=0`, `presence_penalty=0`.
+Decode runs generated `384` output tokens with MTP-3.
+Every `v0.44.8` AR-vs-MTP-3 pair matched exact token-ID SHA-256 digests.
+
+| Concurrency | Build | Greedy AR -> MTP-3 (tok/s) | Vendor-sampled AR -> MTP-3 (tok/s) | MTP-3 PPT (W) | Median clock |
+|---|---|---:|---:|---:|---:|
+| `C=1` | `v0.44.7` | `15.73 -> 29.18` | `15.45 -> 27.27` | `103.9 / 105.0` | `2,900 / 2,849 MHz` |
+| `C=1` | `v0.44.8` | `15.71 -> 28.74` | `15.58 -> 27.28` | `104.2 / 104.7` | `2,900 / 2,883 MHz` |
+| `C=4` | `v0.44.7` | `41.03 -> 47.15` | `35.41 -> 42.79` | `121.5 / 118.1` | `2,899 / 2,810 MHz` |
+| `C=4` | `v0.44.8` | `39.62 -> 57.02` (`+20.9%`) | `36.07 -> 49.64` (`+16.0%`) | `125.7 / 123.5` | `2,899 / 2,854 MHz` |
+
+| Prefill workload | Build | Prompt tokens | Speed (tok/s) | TTFT | Measured PPT | Median clock |
+|---|---|---:|---:|---:|---:|---:|
+| Cold `16K` | `v0.44.7` | `16,103` | `557.52` | `28.883 s` | `129.2 W` | `2,859 MHz` |
+| Cold `16K` | `v0.44.8` | `16,103` | `616.24` (`+10.5%`) | `26.131 s` | `135.5 W` | `2,804 MHz` |
+| Cold `32K` | `v0.44.7` | `32,019` | `545.83` | `58.661 s` | `133.3 W` | `2,855 MHz` |
+| Cold `32K` | `v0.44.8` | `32,019` | `611.97` (`+12.1%`) | `52.321 s` | `138.9 W` | `2,809 MHz` |
+
+### 3. Qwen3.8-Flash-Next (`4.05 bpw`, `CRUCIBLE_PF_LAUNCH_ROWS=8192+128`)
+
+Vendor-sampled settings (thinking off): `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`.
+Decode runs generated `384` output tokens with MTP-7.
+
+| Concurrency | Build | Greedy AR -> MTP-7 (tok/s) | Vendor-sampled AR -> MTP-7 (tok/s) | MTP-7 PPT (W) | Median clock |
+|---|---|---:|---:|---:|---:|
+| `C=1` | `v0.44.7` | `38.50 -> 90.49` | `38.20 -> 82.69` | `125.2 / 122.3` | `2,895 MHz` |
+| `C=1` | `v0.44.8` | `38.34 -> 90.20` | `38.13 -> 82.81` | `123.2 / 121.5` | `2,892 MHz` |
+| `C=4` | `v0.44.7` | `97.15 -> 149.14` | `92.96 -> 132.85` | `134.5 / 129.9` | `2,897 MHz` |
+| `C=4` | `v0.44.8` | `96.97 -> 142.71` | `91.90 -> 132.08` | `137.8 / 131.9` | `2,898 MHz` |
+
+| Prefill workload (`v0.44.8`) | Prompt tokens | Speed (tok/s) | TTFT | Measured PPT (mean / range) | Median clock |
+|---|---:|---:|---:|---:|---:|
+| Cold `16K` (boost) | `15,792` | `2,085.35` | `7.573 s` | `137.4 W` (`25 to 157`) | `2,728 MHz` |
+| Cold `32K` (boost) | `31,678` | `2,062.06` | `15.362 s` | `142.4 W` (`131 to 154`) | `2,665 MHz` |
+| Cold `122K` (boost) | `121,853` | `1,983.35` | `61.438 s` | `139.9 W` (`113 to 149`) | `2,649 MHz` |
+| Cold `16K` (post-122K warm) | `15,792` | `2,059.26` | `7.669 s` | `139.7 W` (`131 to 144`) | `2,644 MHz` |
+| Cold `32K` (post-122K warm) | `31,678` | `2,051.06` | `15.445 s` | `139.8 W` (`127 to 145`) | `2,642 MHz` |
+
 ## Reproducible long-context suite (4K to 1M)
 
 `tools/bench_prompts.py` builds deterministic, license-clean prompts for three workloads that separate speculative

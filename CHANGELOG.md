@@ -3,6 +3,37 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.8 (2026-12-12)
+
+Release v0.44.8 eliminates every remaining VGPR register spill across all ROCm 10.2 GPU plugins (`2,277/2,277` zero-spill kernels across all four model families), adds model-family sampling defaults, accelerates multi-stream sampled Qwen4 decode (`+22.1%` at `C=12`) and GLM-5.3-Flash prefill (`+12.1%` at `32K`) and 4-stream decode (`+20.9%` greedy / `+16.0%` sampled), adds opt-in Q8 QSA KV cache, fixes GLM 28-pixel HTTP `--vision`, and slims the ROCm 10.2 Docker runtime image from `23.3 GB` to `1.61 GB`.
+
+### Zero-spill ROCm 10.2 kernels and multi-stream speedups
+
+- Eliminated all remaining VGPR register spills on AMD Clang 24 / ROCm 10.2 (`SCRATCH=0, VSPILL=0, SSPILL=0` across `1,155` Qwen4, `915` Flash-Next, `167` GLM-5.3-Flash, and `40` source-built Inkling 2 Mini kernels) by bounding prefill register lifetimes, fitting four prefill MoE pair groups per WGP, and enforcing a modular duplicate-symbol and zero-spill register gate (`tools/kernel_regs.py`, `tools/check_modular_hsaco.py`).
+- Accelerated Qwen4 multi-stream decode and sampled drafting: batched draft proposals across streams, shared `K6` activations in 13-to-16 row verification, streamed `K6` output projections at 8 splits, merged 8 attention heads in the final split group, pruned keyed sampling races to certified GPU top-k shortlists, and replayed packed DFlash2 draft prefixes.
+- Accelerated GLM-5.3-Flash prefill and multi-stream MTP-3 decode: pipelined long expert tiles, staged `K=2.5` verify activations, bounded grouped launches by tile cost, reused sparse latent keys with verified DSA pool order, coupled sampled drafts to target noise in the useful entropy band, and retained bounded slot history cuts for fast prompt-logit replay.
+- Added opt-in `Q8_0-g32` QSA KV cache (`--kv-cache-dtype q8` / `CRUCIBLE_QSA_KV_QUANT`) with register-unpacked pairs and exact layout preservation across joined prefill and restores.
+- Added GPU-resident Inkling 2 Mini EXL3/BF16 expert, draft-tap, and tiled projection kernels with bound GPU rollback journals (source-build family in `v0.44.8`).
+
+### Sampling defaults, API parity, vision, and Docker image
+
+- Applied checkpoint and model-family sampling defaults across OpenAI Chat, OpenAI Responses, and Anthropic Messages when requests omit sampling fields, while explicit `temperature: 0` stays strictly greedy.
+- Fixed GLM-5.3-Flash HTTP `--vision` to use the 28-pixel patch grid, right/bottom zero-padded canvases, `1792x1792` default pixel cap, and template-ordered parallel tool-image binding across both native and RPC startup paths.
+- Improved server concurrency, streaming, and cache safety: atomic single-lock `StateDisk::Presence()`, `Holds()`, and `BestAndPending()` eliminating split-lock TOCTOU races; bounded `client_metadata` on Chat and Responses; SSE keepalives during buffered tool parsing; normalized response-grammar cache keys across `title` and `description` edits; native GLM slot sizing without the Flash-Next YaRN cap; warm-turn chat piece reuse for Qwen4 and GLM; and exact partial-response truncation status.
+- Slimmed the ROCm 10.2 Docker runtime stage from `23.3 GB` to `1.61 GB` using `ubuntu:24.04` + `amdrocm-runtime` with verified plugin loading (PR `#66`, contributed by `@ginkel`).
+
+### Measured results and gates (As of v0.44.8, ROCm 10.2, `platform_profile=performance`, 102-arm sweep)
+
+Measured on AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 128 GB UMA, ROCm 10.2, `performance` profile; full 102-arm table with PPT watts and GPU clocks in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+
+- **Qwen4-35B-A3B (`4.08 HQ`):**
+  - Cold `140 W` boost prefill: `16K` `4,615.5 tok/s` (`3.424 s`, `140.1 W`, `2,717 MHz`), `32K` `4,498.5 tok/s` (`7.044 s`, `150.3 W`), `122K` `4,119.1 tok/s` (`29.585 s`, `140.0 W`); 4-minute soak (`52 x 16K`) held `139.9 W` (`2,676 to 2,690 MHz`) continuously. Warm `64K + 2K` tail: `3,026.8 tok/s` (`0.673 s`, vs `2,949.2` in `v0.44.7`).
+  - Decode (`384` tokens, MTP-7, Greedy / Vendor-Sampled `T=0.7, top_p=0.80, top_k=20, pen=1.5` for thinking off): `C=1` `138.09 / 121.35 tok/s` (`116.5 / 112.1 W`), `C=1` thinking on (`T=1.0, top_p=0.95, top_k=20, pen=0`) `128.29 / 115.98 tok/s`, `C=4` `245.67 / 241.39`, `C=8` `285.78 / 275.07`, `C=12` `386.74 / 370.49 tok/s` (sampled `+22.1%` vs `303.48` in `v0.44.7`, `121.7 W`), `C=16` `399.25 / 383.12 tok/s` (`118.1 W`).
+- **Qwen4-35B-A3B (`5.05 bpw`):** Cold `140 W` boost prefill `4,578.8` (`16K`) / `4,443.6 tok/s` (`32K`); decode `C=1` `101.18 / 98.51 tok/s` (`103.3 W`), `C=12` `331.56 / 313.54 tok/s` (`111.3 W`).
+- **GLM-5.3-Flash (`sc_2.60bpw`):** Cold prefill `16K` `616.24 tok/s` (`+10.5%` vs `557.52`, `135.5 W`), `32K` `611.97 tok/s` (`+12.1%` vs `545.83`, `138.9 W`); decode MTP-3 (Greedy / Sampled `T=1.0, top_p=0.95`): `C=1` `28.74 / 27.28 tok/s` (`104.7 W`), `C=4` `57.02 / 49.64 tok/s` (`+20.9%` greedy vs `47.15`, `+16.0%` sampled vs `42.79`, exact AR-vs-MTP parity).
+- **Qwen3.8-Flash-Next (`4.05 bpw`):** Cold `140 W` boost prefill `2,085.4` (`16K`) / `2,062.1` (`32K`) / `1,983.4 tok/s` (`122K`, `139.9 W`); decode MTP-7 (Greedy / Sampled): `C=1` `90.20 / 82.81 tok/s` (`121.5 W`), `C=4` `142.71 / 132.08 tok/s` (`131.9 W`).
+- **Verification gates:** `2,277/2,277` zero-spill ROCm 10.2 kernels (`SCRATCH=0, VSPILL=0, SSPILL=0`), full Rust workspace Clippy + test suite, sanitized `-O2` ASan+UBSan C++ tests (including 40-seed `state_machine_fuzz_test` / 2,736 turns, 0 fails), Python test suite, hygiene/private/secret scans, and ELF portability gate (`glibc <= 2.36`, `GLIBCXX <= 3.4.30`, zero RPATH).
+
 ## v0.44.7 (2026-12-11)
 
 Release v0.44.7 migrates default release builds to ROCm 10.2.0 (AMD Clang 24) while keeping backward compatibility with ROCm 7.2.x hosts.

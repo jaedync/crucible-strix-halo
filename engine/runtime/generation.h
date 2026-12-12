@@ -2,6 +2,7 @@
 #pragma once
 #include "bounds.h"
 #include "draft_stop.h"
+#include "spec_span.h"
 #include "../model/flashnext/geometry.h"
 #include "prompt.h"
 #include <algorithm>
@@ -12,6 +13,30 @@
 #include <vector>
 
 namespace crucible {
+// Reuse the server's opt-in wide span only for high-confidence prompt copies.
+// Conversation snapshots keep their original eight-row layout.
+template <class Engine>
+int CopyDepth(Engine& eng, int lookup, bool allow_wide) {
+  if constexpr (requires { eng.SpanRows(); }) {
+    if (allow_wide && lookup == kMaxRows - 1) return SpanDraftDepth(lookup, eng.SpanRows());
+  }
+  return lookup;
+}
+
+// A wide verify can leave 13 pairs, but an MTP pass consumes at most eight.
+// Save the suffix before the KV-only pass overwrites H. MtpPrep reads the
+// prefix from H into separate input buffers before the first write to H.
+template <class Engine, class Copy>
+int HoldVerifiedPairs(Engine& eng, float* stacks, std::span<const int> tokens, int& mpos, Copy copy) {
+  const int prefix = std::max(0, int(tokens.size()) - kMaxRows);
+  copy(stacks, eng.H() + size_t(prefix) * kWide, (tokens.size() - prefix) * kWide);
+  if (prefix > 0) {
+    eng.Mtp(eng.H(), tokens.data(), prefix, mpos, false);
+    mpos += prefix;
+  }
+  return prefix;
+}
+
 struct GenerationResult {
   std::vector<int> ids;
   double prefill_seconds = 0, decode_seconds = 0;

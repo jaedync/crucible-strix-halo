@@ -29,6 +29,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", ffi.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", manifest.join("tests/layout_probe.c").display());
+    println!("cargo:rerun-if-changed={}", manifest.join("../../engine/serve/batch_conversation_cache.h").display());
     // The fake, Inkling 2, and GLM-5.3-Flash host plugins include runtime/exl3/model headers.
     for dir in ["runtime", "layers", "exl3", "model/flashnext", "model/inkling2", "model/glm5next", "switches.h"] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
@@ -170,32 +171,25 @@ fn build_fake(ffi: &Path, manifest: &Path) {
         .arg(ffi.join("plugin_v1.cc"))
         .arg("-o")
         .arg(&glm5_plugin_obj));
-    let glm5_backend_obj = out.join("glm5next_backend.o");
-    run(Command::new(&cxx)
-        .arg("-std=c++20")
-        .args(&flags)
-        .arg("-fvisibility=hidden")
-        .arg("-c")
-        .arg(ffi.join("glm5next_backend.cc"))
-        .arg("-o")
-        .arg(&glm5_backend_obj));
+    let fixture = manifest.join("tests/glm5next_fixture.cc");
+    println!("cargo:rerun-if-changed={}", fixture.display());
     let glm5_so = out.join("libcrucible_glm5next_host.so");
-    let _ = std::fs::remove_file(&glm5_so);
-    let mut glm5_cmd = Command::new(&cxx);
-    glm5_cmd
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
-        .arg(&objects[0]) // crucible_c_api.o
-        .arg(&glm5_backend_obj)
-        .arg(&glm5_plugin_obj)
-        .arg("-pthread")
-        .arg("-o")
-        .arg(&glm5_so);
-    if sanitize {
-        glm5_cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
+    for (source, library) in
+        [(ffi.join("glm5next_backend.cc"), glm5_so.clone()), (fixture, out.join("libcrucible_glm5next_fixture.so"))]
+    {
+        run(Command::new(&cxx)
+            .arg("-std=c++20")
+            .args(&flags)
+            .arg("-fvisibility=hidden")
+            .arg("-shared")
+            .arg(format!("-Wl,--version-script={}", ffi.join("plugin_v1.map").display()))
+            .arg(&objects[0]) // crucible_c_api.o
+            .arg(source)
+            .arg(&glm5_plugin_obj)
+            .arg("-pthread")
+            .arg("-o")
+            .arg(library));
     }
-    run(&mut glm5_cmd);
     println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
 
     println!("cargo:rustc-link-search=native={}", out.display());

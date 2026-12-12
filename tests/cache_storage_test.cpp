@@ -106,7 +106,7 @@ int main() {
     assert(QsaSequenceCacheBytes(ctx, true, true) - QsaSequenceCacheBytes(ctx, true, false) == one_bounded);
     if (ctx >= 16)
       assert(QsaSequenceCacheBytes(ctx, false, true) - QsaSequenceCacheBytes(ctx, true, true)
-             == 13ull * (ctx - 16) * 512);
+             == size_t(kLayers / kQsaPeriod + 1) * (ctx - 16) * 512);
     // Serve admission charges the lazy MTP cache, so a later promotion cannot fail on memory.
     for (bool compact : {false, true})
       assert(ServeQsaCacheBytes(ctx, compact) == QsaSequenceCacheBytes(ctx, compact, true));
@@ -115,7 +115,9 @@ int main() {
     assert(MissingMtpCacheBytes(ctx, true, false) == QsaSequenceCacheBytes(ctx, true, true) - QsaSequenceCacheBytes(ctx, true, false));
     assert(MissingMtpCacheBytes(ctx, true, true) == 0 && MissingMtpCacheBytes(ctx, false, false) == 0);
   }
-  // the MTP cache holds its own row count; the 12 trunk caches keep the context.
+  assert(ServeQsaCacheBytes(262144, true, 262144, 0, true) - ServeQsaCacheBytes(262144, true, 37120, 0, true)
+         == 225024ull * 2112);
+  // the MTP cache holds its own row count; the trunk caches keep the context.
   for (int ctx : {32768, 106496, 131072, 196608, 262144})
     for (bool compact : {false, true}) {
       const int rows = std::min(ctx, 33280);
@@ -172,10 +174,51 @@ int main() {
          QsaSequenceCacheBytes(262144, true, true, 262144, 0, false));
   assert(ServeQsaCacheBytes(262144, true, 262144, 0, false) -
              ServeQsaCacheBytes(262144, true, 262144, 0, true) ==
-         13ull * (QsaPoolBytes(262144, false) - QsaPoolBytes(262144, true)));
+         size_t(kLayers / kQsaPeriod + 1) * (QsaPoolBytes(262144, false) - QsaPoolBytes(262144, true)));
   uint8_t dummy[32768] = {};
   assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, true)) == dummy + 2 * 8192);
   assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, false)) == dummy + 2 * 16384);
+
+  // Runtime CRUCIBLE_QSA_KV_QUANT policy & inline Q8_0-g32 sizing (kvl = 1, 272 B/head, 544 B/pos).
+  assert(KvqPositionBytes(kQsaKvLayoutFp16) == 1024);
+  assert(KvqPositionBytes(kQsaKvLayoutQ8) == 544);
+  Reject([] { (void)KvqPositionBytes(2); });
+  Reject([] { (void)KvqPositionBytes(-1); });
+  assert(ResolveQsaKvQuant(nullptr, false) == kQsaKvLayoutFp16);
+  assert(ResolveQsaKvQuant("", false) == kQsaKvLayoutFp16);
+  assert(ResolveQsaKvQuant("fp16", false) == kQsaKvLayoutFp16);
+  assert(ResolveQsaKvQuant("q8", false) == kQsaKvLayoutQ8);
+  assert(ResolveQsaKvQuant("q8", true) == kQsaKvLayoutFp16);  // CRUCIBLE_EXACT=1 forces fp16
+  for (const char* bad : {"fp8", "q4", "int8", "1", "0", "auto", "Q8"}) {
+    Reject([&] { (void)ResolveQsaKvQuant(bad, false); });
+    Reject([&] { (void)ResolveQsaKvQuant(bad, true); });
+  }
+  {
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    setenv("CRUCIBLE_QSA_KV_QUANT", "bogus", 1);
+    Reject([] { (void)QsaKvLayoutFromEnv(); });
+    Reject([] { ValidateNumericsSwitches(); });
+    setenv("CRUCIBLE_QSA_KV_QUANT", "q8", 1);
+    assert(QsaKvLayoutFromEnv() == kQsaKvLayoutFp16);
+    ValidateNumericsSwitches();
+    unsetenv("CRUCIBLE_EXACT");
+    assert(QsaKvLayoutFromEnv() == kQsaKvLayoutQ8);
+    unsetenv("CRUCIBLE_QSA_KV_QUANT");
+    assert(QsaKvLayoutFromEnv() == kQsaKvLayoutFp16);
+  }
+  {
+    const auto fp16 = QsaCacheBytes(262144, true, false, kQsaKvLayoutFp16);
+    const auto q8 = QsaCacheBytes(262144, true, false, kQsaKvLayoutQ8);
+    assert(q8[0] == size_t(262144) * 544 && q8[1] == q8[0]);
+    assert(q8[2] == fp16[2] && q8[3] == fp16[3]);
+    assert(QsaSnapshotSpans(kQsaKvLayoutQ8, 16, 256, true)[0].bytes == 256ull * 544);
+    assert(QsaSnapshotSpans(kQsaKvLayoutQ8, 16, 256, true)[1].unit_bytes == 544);
+    assert(ServeQsaCacheBytes(262144, true, 37120, 0, true, kQsaKvLayoutQ8) <
+           ServeQsaCacheBytes(262144, true, 37120, 0, true, kQsaKvLayoutFp16));
+    assert(MissingMtpCacheBytes(37120, true, false, true, kQsaKvLayoutQ8) ==
+           QsaSequenceCacheBytes(262144, true, true, 37120, 0, true, kQsaKvLayoutQ8) -
+               QsaSequenceCacheBytes(262144, true, false, 37120, 0, true, kQsaKvLayoutQ8));
+  }
 
   AllocationTest(); ReleaseFailureTest(); LifetimeTest();
 }

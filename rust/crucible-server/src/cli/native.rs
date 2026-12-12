@@ -96,7 +96,8 @@ pub struct NativeServer {
 }
 
 /// bind_server: an IPv6 address gets IPV6_V6ONLY 0, so "::" accepts IPv4 clients on every host. SO_REUSEADDR as
-/// HTTPServer (allow_reuse_address), and the backlog of socketserver (request_queue_size 5).
+/// HTTPServer (allow_reuse_address). The kernel queue must fit a simultaneous burst while
+/// the accept thread starts the first handler. The listener still limits active connections.
 fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
     use std::os::fd::FromRawFd;
     let (family, v6) = match host {
@@ -155,7 +156,7 @@ fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
                 )
             }
         };
-        if rc != 0 || libc::listen(fd, 5) != 0 {
+        if rc != 0 || libc::listen(fd, crate::tunables::DEFAULT.max_connections as libc::c_int) != 0 {
             return fail(fd);
         }
         Ok(TcpListener::from_raw_fd(fd))
@@ -405,7 +406,12 @@ impl Startup for NativeStartup {
     fn vision_settings(&mut self, call: Call<NativeObj>, family: &str) -> R<NativeObj> {
         // dataclasses.asdict(VisionSettings(...)): the value that ServiceOptions.vision holds.
         let mut settings = crate::vision::VisionSettings {
-            family: if family == "hy4" { crate::vision::HY4_VISION } else { crate::vision::QWEN_VISION },
+            family: match family {
+                "hy4" => crate::vision::HY4_VISION,
+                "glm5next" => crate::vision::GLM5NEXT_VISION,
+                _ => crate::vision::QWEN_VISION,
+            },
+            reorder_tool_results: matches!(family, "qwen" | "glm5next"),
             ..crate::vision::VisionSettings::default()
         };
         if let Some(v) = kw_int(&call, "max_pixels") {
@@ -522,6 +528,9 @@ impl Startup for NativeStartup {
     }
     fn backend_fit(&mut self, backend: &NativeObj) -> R<Option<MemoryFit>> {
         Ok(backend_of(backend)?.memory_fit())
+    }
+    fn backend_vocab(&mut self, backend: &NativeObj) -> R<i64> {
+        Ok(backend_of(backend)?.model_info_vocab())
     }
     fn backend_output_sampling_ready(&mut self, backend: &NativeObj) -> R<bool> {
         Ok(backend_of(backend)?.output_sampling_ready())
@@ -842,6 +851,17 @@ mod tests {
         assert_eq!(b.class, Class::Exception);
     }
 
+    #[test]
+    fn listen_queue_fits_a_full_stream_wave_before_accept() {
+        let listener = bind(super::super::ip::Ip::V4(u32::from(std::net::Ipv4Addr::LOCALHOST)), 0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Keep all connections pending. A five-entry listen queue drops SYNs during this burst.
+        let sockets: Vec<_> = (0..16)
+            .map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap())
+            .collect();
+        assert_eq!(sockets.len(), 16);
+    }
+
     fn free_port() -> u16 {
         // Pick a distinct free port outside the kernel ephemeral range (32768..60999) without calling listen(), and
         // with SO_REUSEADDR set so a concurrent test's fork()->execve() window cannot keep the probe port listening or
@@ -962,7 +982,7 @@ mod tests {
     #[test]
     fn vision_settings_round_trips_through_vision_module() {
         let mut s = NativeStartup::new(vec!["crucible-server".into()]);
-        for family in ["qwen", "hy4"] {
+        for family in ["qwen", "hy4", "glm5next", "flashnext"] {
             let mut call = Call::new(vec![]);
             call.kwargs.push(("max_pixels".into(), A::V(Value::Int(1_000_000))));
             call.kwargs.push(("max_images".into(), A::V(Value::Int(4))));
@@ -975,8 +995,13 @@ mod tests {
                 .unwrap_or_else(|e| panic!("VisionSettings::from_value failed for {family}: {e}"));
             assert_eq!(parsed.max_pixels, 1_000_000);
             assert_eq!(parsed.max_images, 4);
-            let want = if family == "hy4" { crate::vision::HY4_VISION } else { crate::vision::QWEN_VISION };
+            let want = match family {
+                "hy4" => crate::vision::HY4_VISION,
+                "glm5next" => crate::vision::GLM5NEXT_VISION,
+                _ => crate::vision::QWEN_VISION,
+            };
             assert_eq!(parsed.family, want);
+            assert_eq!(parsed.reorder_tool_results, matches!(family, "qwen" | "glm5next"));
         }
     }
 

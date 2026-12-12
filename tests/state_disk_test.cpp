@@ -1127,13 +1127,15 @@ void SizeAndHeaderChecks() {
     Disk disk(Options("q", logs));
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
     assert(disk.Drain(kDrainS));
-    const auto meta = disk.Best(Tokens(10), Policy(), false, Any);
+    auto meta = disk.Best(Tokens(10), Policy(), false, Any);
     path = disk.Directory() / meta->name;
     // A file that grew after the index read its header fails the read.
     { std::ofstream(path, std::ios::app | std::ios::binary) << std::string(4096, 'x'); }
     assert(StageWait(disk, *meta).state == StageState::Failed);
     Spill(disk, Make(Tokens(10), 3 * 4096, 1));
     assert(disk.Drain(kDrainS));
+    meta = disk.Best(Tokens(10), Policy(), false, Any);
+    assert(meta);
     // Version 2: a changed checksum of the last payload chunk is in the resume section, which only a read
     // checks. The read fails and the state leaves.
     Flip(path, Field(path, 24) - 9);
@@ -1850,11 +1852,186 @@ void PoolBf16StateDiskRoundTrip() {
   }
 }
 
+// One file name can denote several different inodes over the lifetime of a reader.
+void StageAcrossReplacement() {
+  Logs logs;
+  auto opts = Options("d", logs, "reader-replacement");
+  opts.max_states = 1;
+  std::promise<void> opened, resume;
+  auto proceed = resume.get_future();
+  std::atomic<bool> pause = true;
+  opts.before_read = [&] {
+    if (!pause.exchange(false)) return;
+    opened.set_value();
+    proceed.wait();
+  };
+  Disk disk(opts);
+  const auto key = Tokens(12);
+  const auto write = [&](const auto& snapshot) {
+    Spill(disk, snapshot);
+    assert(disk.Drain(kDrainS));
+  };
+  write(Make(key, 4096, 1));
+  const auto old = disk.Best(key, Policy(), false, Any).value();
+  assert(disk.Stage(old, old.payload).state == StageState::Reading);
+  opened.get_future().wait();
+  // The reader holds the old file open. Fail its read after the writer reuses the name.
+  fs::resize_file(disk.Directory() / old.name, kStateAlign - 1);
+  write(Make(Tokens(12, 1), 4096, 2));
+  const auto replacement = Make(key, 8192, 3);
+  write(replacement);
+  const auto current = disk.Best(key, Policy(), false, Any).value();
+  resume.set_value();
+  assert(StageWait(disk, old).state == StageState::Failed);
+  assert(disk.Best(key, Policy(), false, Any));
+  assert(disk.StagedBytes() == 0);
+  assert(disk.Stage(old, old.payload).state != StageState::Reading);
+  assert(disk.StagedBytes() == 0);
+  assert(StageWait(disk, current).state == StageState::Ready);
+  auto first = disk.Ready(key, Policy(), false, Any);
+  assert(first.snapshot);
+  Equal(*first.snapshot, *replacement);
+  disk.Consume(first);
+  assert(StageWait(disk, current).state == StageState::Ready);
+  auto second = disk.Ready(key, Policy(), false, Any);
+  assert(second.snapshot && second.snapshot != first.snapshot);
+  disk.Consume(first);
+  assert(disk.StagedBytes() == current.payload);
+  disk.Consume(second);
+  assert(disk.StagedBytes() == 0);
+}
+
+void InterruptedStateFiles() {
+  Logs logs;
+  auto opts = Options("d", logs, "interrupt");
+  opts.io_threads = 1;
+  std::atomic<int> chunks = 0;
+  opts.io_fault = [&](const void*) { return ++chunks == 2 ? ENOSPC : 0; };
+  const auto key = Tokens(16);
+  {
+    Disk disk(opts);
+    Spill(disk, Make(key, kChunk + 16, 1));
+    assert(disk.Drain(kDrainS) && chunks == 2 && disk.Entries() == 0);
+  }
+  opts.io_fault = {};
+  for (int cut : {0, 1, 8, 16, 48, 4095, 4096, 4097, 8191, -1, -2}) {
+    Disk disk(opts);
+    assert(disk.Entries() == 0);
+    Spill(disk, Make(key, 4096, 1));
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(key, Policy(), false, Any).value();
+    const auto path = disk.Directory() / meta.name;
+    if (cut == -2) opts.identity[32] = 'a';  // Same directory, different full epoch identity.
+    else if (cut == -1) Flip(path, 8);        // State format version.
+    else fs::resize_file(path, cut);
+  }
+  Disk rebuilt(opts);
+  assert(rebuilt.Entries() == 0);
+}
+
+struct KvLayoutSnapshot {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  ConversationResume resume;
+  SnapshotBytes bytes;
+  std::vector<std::pair<int, int>> qsa_layout;
+  bool qsa_pool_bf16 = false;
+  int kv_layout = 0;
+};
+void QsaKvLayoutStateDiskRoundTrip() {
+  assert(StateKvCode(kQsaKvLayoutFp16) == "0.0");
+  assert(StateKvCode(kQsaKvLayoutQ8) == "1.1");
+  Logs logs;
+  const auto key = Tokens(40, 29);
+  const auto prompt = Tokens(50, 29);
+  const auto policy = Policy();
+  auto make_snap = [&](int kvl, uint8_t salt) {
+    auto snap = std::make_shared<KvLayoutSnapshot>();
+    snap->hist = key;
+    RetainedPrefix::FromFields({key.size(), key.size() - 1, key.size() - 2, 1}, snap->retained);
+    snap->resume.length = key.size();
+    snap->resume.prompt_only = true;
+    snap->resume.next_id = -1;
+    snap->resume.prompt_boundary = 3;
+    snap->qsa_layout = {{3, 16}};
+    snap->qsa_pool_bf16 = true;
+    snap->kv_layout = kvl;
+    snap->bytes = SnapshotBytes(4096);
+    snap->bytes.ForEachPiece(0, 4096, [salt](const SnapshotChunk& chunk, size_t inside, size_t count, size_t at) {
+      for (size_t i = 0; i < count; ++i) chunk.host[inside + i] = uint8_t((at + i) * 41 + salt);
+    });
+    return snap;
+  };
+  auto stage_wait = [](StateDisk<KvLayoutSnapshot>& d, const StateMeta& meta) {
+    for (int i = 0; i < 2000; ++i) {
+      const auto st = d.Stage(meta, UINT64_MAX);
+      if (st.state != StageState::Reading) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(false);
+    return StageStatus{};
+  };
+  // Round-trip kvl = 1 (Q8_0-g32), then reject reopening with kvl = 0 (FP16).
+  const auto q8_snap = make_snap(kQsaKvLayoutQ8, 7);
+  {
+    auto opts = Options("q", logs, "kv-q8-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, q8_snap, *q8_snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->kv_layout == kQsaKvLayoutQ8);
+    assert(ready.snapshot->bytes == q8_snap->bytes);
+  }
+  {
+    auto opts = Options("q", logs, "kv-q8-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutFp16;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+  // Reverse direction: spill kvl = 0 (FP16), reject reopening with kvl = 1 (Q8_0-g32).
+  const auto fp16_snap = make_snap(kQsaKvLayoutFp16, 13);
+  {
+    auto opts = Options("r", logs, "kv-fp16-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutFp16;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, fp16_snap, *fp16_snap).empty());
+    assert(disk.Drain(kDrainS));
+  }
+  {
+    auto opts = Options("r", logs, "kv-fp16-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+}
+
 int main(int argc, char** argv) {
   // `state_disk_test NAME`: one of the review tests alone (a RED run of a test that stops the process).
   if (argc > 1) {
     const std::string name = argv[1];
-    if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
+    if (name == "StageAcrossReplacement") StageAcrossReplacement();
+    else if (name == "InterruptedStateFiles") InterruptedStateFiles();
+    else if (name == "WalkErrorKeepsServing") WalkErrorKeepsServing();
     else if (name == "UnremovableFoldersLogOnce") UnremovableFoldersLogOnce();
     else if (name == "ScopedChmodRestoresOnAbort") ScopedChmodRestoresOnAbort();
     else return 2;
@@ -1862,6 +2039,8 @@ int main(int argc, char** argv) {
     std::printf("%s passed\n", name.c_str());
     return 0;
   }
+  StageAcrossReplacement();
+  InterruptedStateFiles();
   ScopedChmodRestoresOnAbort();
   DigestIgnoresIdentity();
   OtherIdentitiesStay();
@@ -1897,6 +2076,7 @@ int main(int argc, char** argv) {
   EvictionFreesSpace();
   StopEndsAWrite();
   PoolBf16StateDiskRoundTrip();
+  QsaKvLayoutStateDiskRoundTrip();
   fs::remove_all(Root().parent_path());
   std::puts("state_disk_test passed");
 }

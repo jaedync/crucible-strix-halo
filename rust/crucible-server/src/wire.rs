@@ -68,15 +68,17 @@ impl Wire {
             Value::Str(s) => s.clone(),
             other => dumps_reply(other)?,
         };
-        self.write(format!("data: {encoded}\n\n").as_bytes())?;
-        self.last_write = monotonic();
-        Ok(())
+        self.write_sse(format!("data: {encoded}\n\n").as_bytes())
     }
 
     /// Sink.event: one named SSE event.
     pub fn event(&mut self, name: &str, data: &Value) -> Res<()> {
         let encoded = dumps_reply(data)?;
-        self.write(format!("event: {name}\ndata: {encoded}\n\n").as_bytes())?;
+        self.write_sse(format!("event: {name}\ndata: {encoded}\n\n").as_bytes())
+    }
+
+    pub(crate) fn write_sse(&mut self, frame: &[u8]) -> Res<()> {
+        self.write(frame)?;
         self.last_write = monotonic();
         Ok(())
     }

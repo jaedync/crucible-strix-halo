@@ -168,6 +168,9 @@ pub trait Tokenizer: Send + Sync {
     fn end_of_turn_text_ids(&self, _token: i64) -> Res<Option<Vec<i64>>> {
         Ok(None)
     }
+    fn is_stop(&self, token: i64) -> Res<bool> {
+        Ok(self.stop_ids()?.contains(&token))
+    }
     /// getattr(tokenizer, "stop_ids", STOP_IDS)
     fn stop_ids(&self) -> Res<Vec<i64>> {
         Ok(vec![248046, 248044])

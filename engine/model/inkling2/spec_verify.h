@@ -78,6 +78,12 @@ class Inkling2TapCollector {
 // Bit-exact rollback journal for Inkling2State across a speculative verify pass of R = 1 + depth tokens.
 // Handles both sliding-window KV rings (including R > sliding_window wraparound) and 48x4 short-conv rings.
 struct Inkling2RollbackLog {
+  // One snapshot can authorize only one commit, even if the sequence later
+  // reaches the same position with different tokens.
+  Inkling2RollbackLog() = default;
+  Inkling2RollbackLog(const Inkling2RollbackLog&) = delete;
+  Inkling2RollbackLog& operator=(const Inkling2RollbackLog&) = delete;
+
   struct SlidingSlotJournal {
     int slot = 0;
     int cap = 0;
@@ -98,6 +104,8 @@ struct Inkling2RollbackLog {
 
   int pos0 = 0;
   int verify_rows = 0;
+  int recorded = 0;
+  const Inkling2State* source = nullptr;
   std::vector<SlidingSlotJournal> sliding;
   std::vector<StepConvSnapshot> step_convs;
 
@@ -105,8 +113,13 @@ struct Inkling2RollbackLog {
     if (rows <= 0 || rows > kInkling2MaxSpecDrafts + 1) {
       throw std::invalid_argument("inkling2 spec: invalid verify row count");
     }
+    if (st.pos < 0 || st.pos > st.max_ctx || rows > st.max_ctx - st.pos) {
+      throw std::out_of_range("inkling2 spec: verify block exceeds context");
+    }
+    source = nullptr;
     pos0 = st.pos;
     verify_rows = rows;
+    recorded = 0;
     sliding.clear();
     step_convs.clear();
     step_convs.resize(size_t(rows));
@@ -134,11 +147,15 @@ struct Inkling2RollbackLog {
       }
       sliding.push_back(std::move(j));
     }
+    source = &st;
   }
 
   void RecordStep(const Inkling2State& st, int step_idx) {
     if (step_idx < 0 || step_idx >= verify_rows) {
       throw std::out_of_range("inkling2 spec: step_idx out of bounds");
+    }
+    if (source != &st || step_idx != recorded || st.pos != pos0 + step_idx + 1) {
+      throw std::logic_error("inkling2 spec: verify steps must follow the captured state in order");
     }
     const int pos = pos0 + step_idx;
     for (SlidingSlotJournal& j : sliding) {
@@ -154,13 +171,18 @@ struct Inkling2RollbackLog {
     snap.conv_v = st.conv_v;
     snap.conv_attn = st.conv_attn;
     snap.conv_mlp = st.conv_mlp;
+    ++recorded;
   }
 
   // Restores `st` to the exact bit-identical state after committing `n_commit` rows (1 <= n_commit <= verify_rows).
-  void RollbackToCommitted(Inkling2State& st, int n_commit) const {
+  void RollbackToCommitted(Inkling2State& st, int n_commit) {
     if (n_commit < 1 || n_commit > verify_rows) {
       throw std::out_of_range("inkling2 spec: n_commit out of verify_rows range");
     }
+    if (source != &st || recorded != verify_rows || st.pos != pos0 + verify_rows) {
+      throw std::logic_error("inkling2 spec: incomplete or stale rollback journal");
+    }
+    source = nullptr;
     if (n_commit == verify_rows) return;
 
     st.pos = pos0 + n_commit;

@@ -50,11 +50,11 @@ __global__ void __launch_bounds__(256) InklingQuantEmbedNormKernel(
     const uint16_t* __restrict__ trellis, const float* __restrict__ signs,
     const float* __restrict__ embed_norm, const int* __restrict__ tokens,
     int n_tokens, int hidden, int groups, int k, float eps, bool bf16_act,
-    float* __restrict__ out) {
+    float* __restrict__ out, int anchor = -1) {
   const int t = blockIdx.x;
   if (t >= n_tokens) return;
   const int tid = threadIdx.x;
-  const int tok = tokens[t];
+  const int tok = anchor >= 0 ? anchor : tokens[t];
   const int gwords = 1 + 16 * k;
   const int row_words = groups * gwords;
   const uint16_t* row_ptr = trellis + size_t(tok) * size_t(row_words);
@@ -111,6 +111,7 @@ __global__ void __launch_bounds__(256) InklingQuantEmbedNormKernel(
     __syncthreads();
   }
 
+  if (anchor >= 0) return;  // DSpark consumes the raw embedding before RMSNorm.
   const float total_sq = crucible::BlockSum<256>(sq_acc, s_red);
   const float inv_rms = rsqrtf(total_sq / float(hidden) + eps);
   for (int c = tid; c < hidden; c += 256) {
@@ -255,9 +256,11 @@ __device__ __forceinline__ void DevApplyMessageGateInPlace(
 // Kernel 2: InklingAttnPrepKernel (AttnRes + MessageGates + Input RMSNorm)
 // ---------------------------------------------------------------------------
 // Dynamic shared memory: (2 * hidden + rank) * sizeof(float).
-// Parameters live in scalar-cached device struct to keep SGPR pressure well below 106 (0 spills).
-__global__ void __launch_bounds__(256) InklingAttnPrepKernel(
-    const InklingAttnPrepParams* __restrict__ p) {
+// Q, K, V and the MLP message read the same immutable inputs. Give each
+// branch its own workgroup, with one writer for the boundary snapshot.
+__global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPrepParams params) {
+  const auto* p = &params;
+  const int b = blockIdx.y;
   const int t = blockIdx.x;
   const int n_tokens = p->n_tokens;
   if (t >= n_tokens) return;
@@ -276,7 +279,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(
 
   const float* h_in = p->h_in;
   const float* h_tok = h_in + size_t(t) * size_t(hidden);
-  if (p->is_boundary && p->block_write_dst) {
+  if (b == 0 && p->is_boundary && p->block_write_dst) {
     float* bdst = p->block_write_dst + size_t(t) * size_t(hidden);
     for (int i = tid; i < hidden; i += 256) bdst[i] = h_tok[i];
   }
@@ -284,9 +287,12 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(
   const bool has_msg = p->has_msg != 0;
   if (has_msg) {
     DevComputeSrcInvRms(p->prev_blocks, p->n_prev_blocks, p->prev_h, t, n_tokens, hidden, eps, s_prev_inv, s_red);
-    DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
-                        p->msg_queries + size_t(3) * size_t(hidden), t, n_tokens, hidden,
-                        s_p, s_red, p->msg_mlp_out + size_t(t) * size_t(hidden));
+    if (b == 3) {
+      DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
+                          p->msg_queries + size_t(3) * size_t(hidden), t, n_tokens, hidden,
+                          s_p, s_red, p->msg_mlp_out + size_t(t) * size_t(hidden));
+      return;
+    }
   }
 
   const bool use_attn_res = p->phys > 0;
@@ -297,43 +303,47 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(
   const bool is_full = p->is_full != 0;
   const bool bf16_act = p->bf16_act != 0;
   const int n_branches = (is_full || has_msg) ? 3 : 1;
-  for (int b = 0; b < n_branches; ++b) {
-    if (!use_attn_res) {
-      for (int i = tid; i < hidden; i += 256) s_h[i] = h_tok[i];
-      __syncthreads();
-    } else {
-      const float* qptr = is_full ? (p->attn_query + size_t(b) * size_t(hidden)) : p->attn_query;
-      DevAttnResMixSingle(p->blocks, p->n_blocks, h_in, s_inv, qptr, t, n_tokens, hidden, s_p, s_red, s_h);
-    }
-
-    if (has_msg) {
-      DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
-                          p->msg_queries + size_t(b) * size_t(hidden), t, n_tokens, hidden,
-                          s_p, s_red, s_m);
-      DevApplyMessageGateInPlace(s_h, s_m, p->ctrl[b], hidden, p->rank, eps, s_z, s_red);
-    }
-
-    float sq = 0.0f;
-    for (int i = tid; i < hidden; i += 256) {
-      const float v = s_h[i];
-      sq += v * v;
-    }
-    const float inv_rms = rsqrtf(crucible::BlockSum<256>(sq, s_red) / float(hidden) + eps);
-    const float* nw = p->norm[b];
-    float* dst = p->out[b] + size_t(t) * size_t(hidden);
-    float* dst_k = p->out[1] + size_t(t) * size_t(hidden);
-    float* dst_v = p->out[2] + size_t(t) * size_t(hidden);
-
-    for (int i = tid; i < hidden; i += 256) {
-      const float out_v = DevMaybeBf16(s_h[i] * inv_rms * nw[i], bf16_act);
-      dst[i] = out_v;
-      if (n_branches == 1) {
-        dst_k[i] = out_v;
-        dst_v[i] = out_v;
-      }
-    }
+  if (!use_attn_res) {
+    for (int i = tid; i < hidden; i += 256) s_h[i] = h_tok[i];
     __syncthreads();
+  } else {
+    const float* qptr = is_full ? (p->attn_query + size_t(b) * size_t(hidden)) : p->attn_query;
+    DevAttnResMixSingle(p->blocks, p->n_blocks, h_in, s_inv, qptr, t, n_tokens, hidden, s_p, s_red, s_h);
   }
+
+  if (has_msg) {
+    DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
+                        p->msg_queries + size_t(b) * size_t(hidden), t, n_tokens, hidden,
+                        s_p, s_red, s_m);
+    DevApplyMessageGateInPlace(s_h, s_m, p->ctrl[b], hidden, p->rank, eps, s_z, s_red);
+  }
+
+  float sq = 0.0f;
+  for (int i = tid; i < hidden; i += 256) {
+    const float v = s_h[i];
+    sq += v * v;
+  }
+  const float inv_rms = rsqrtf(crucible::BlockSum<256>(sq, s_red) / float(hidden) + eps);
+  const float* nw = p->norm[b];
+  float* dst = p->out[b] + size_t(t) * size_t(hidden);
+  float* dst_k = p->out[1] + size_t(t) * size_t(hidden);
+  float* dst_v = p->out[2] + size_t(t) * size_t(hidden);
+
+  for (int i = tid; i < hidden; i += 256) {
+    const float out_v = DevMaybeBf16(s_h[i] * inv_rms * nw[i], bf16_act);
+    dst[i] = out_v;
+    if (n_branches == 1) {
+      dst_k[i] = out_v;
+      dst_v[i] = out_v;
+    }
+  }
+}
+
+inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t stream) {
+  const unsigned branches = p.has_msg ? 4 : p.is_full ? 3 : 1;
+  const size_t bytes = (2 * size_t(p.hidden) + p.rank) * sizeof(float);
+  InklingAttnPrepKernel<<<dim3(p.n_tokens, branches), 256, bytes, stream>>>(p);
+  HIP_OK(hipGetLastError());
 }
 
 // ---------------------------------------------------------------------------

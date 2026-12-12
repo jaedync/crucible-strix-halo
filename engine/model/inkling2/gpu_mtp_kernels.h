@@ -384,10 +384,7 @@ inline void RunInkling2MtpLinear(const Inkling2LinearRef& lin, const float* x, i
     if (!exl3_ws) throw std::invalid_argument("inkling2 mtp gpu: EXL3 linear requires target workspace");
     LaunchInkling2Exl3Linear(lin, x, n_tokens, out_stride, y, *exl3_ws, stream);
   } else {
-    if (!lin.dense_w) throw std::invalid_argument("inkling2 mtp gpu: dense linear weight is null");
-    InklingDenseLinearKernel<<<dim3((lin.out_dim + 7) / 8, n_tokens), 256, 0, stream>>>(
-        x, lin.dense_w, n_tokens, lin.in_dim, lin.out_dim, out_stride, y);
-    HIP_OK(hipGetLastError());
+    LaunchInklingDense(lin, x, n_tokens, out_stride, y, stream);
   }
 }
 
@@ -406,6 +403,10 @@ inline void WarmMtpContextGpu(const Inkling2MtpDeviceWeights& dw, const float* h
   if (n_tokens < 0) throw std::invalid_argument("inkling2 mtp gpu: negative token count");
   if (n_tokens == 0) return;
   if (!h_target_taps) throw std::invalid_argument("inkling2 mtp gpu: null target_taps pointer");
+  const bool resident = h_target_taps == ws.taps;
+  if (resident && n_tokens > ws.max_warm_tokens) {
+    throw std::out_of_range("inkling2 mtp gpu: resident tap count exceeds workspace");
+  }
   if (st.pos < 0 || st.pos > st.max_ctx || n_tokens > st.max_ctx - st.pos) {
     throw std::out_of_range("inkling2 mtp gpu: WarmMtpContextGpu exceeds state max_ctx");
   }
@@ -421,9 +422,11 @@ inline void WarmMtpContextGpu(const Inkling2MtpDeviceWeights& dw, const float* h
   int offset = 0;
   while (offset < n_tokens) {
     const int chunk = std::min(ws.max_warm_tokens, n_tokens - offset);
-    const size_t chunk_bytes = CheckedMul3(size_t(chunk), tap_stride, sizeof(float));
-    HIP_OK(hipMemcpyAsync(ws.taps, h_target_taps + size_t(offset) * tap_stride, chunk_bytes,
-                          hipMemcpyHostToDevice, stream));
+    if (!resident) {
+      const size_t chunk_bytes = CheckedMul3(size_t(chunk), tap_stride, sizeof(float));
+      HIP_OK(hipMemcpyAsync(ws.taps, h_target_taps + size_t(offset) * tap_stride, chunk_bytes,
+                            hipMemcpyHostToDevice, stream));
+    }
 
     for (int l = 0; l < g.layers; ++l) {
       const auto& lw = dw.layers[size_t(l)];
@@ -462,6 +465,21 @@ inline void WarmMtpContextGpu(const Inkling2MtpDeviceWeights& dw, const float* h
 }
 
 // ---------------------------------------------------------------------------
+// h_eff is free until the Markov head starts. The block builder reads it
+// first on the same stream, so no extra allocation or wait is necessary.
+inline const float* DraftAnchor(const Inkling2DeviceWeights& target, int token,
+                                Inkling2MtpDeviceWorkspace& ws, hipStream_t stream) {
+  const auto& g = target.geom;
+  if (token < 0 || token >= g.unpadded_vocab || ws.geom.hidden != g.hidden) {
+    throw std::invalid_argument("inkling2: invalid draft anchor");
+  }
+  if (!target.quant_embed) return target.dense_embed + size_t(token) * g.hidden;
+  InklingQuantEmbedNormKernel<<<1, 256, 0, stream>>>(target.embed_trellis, target.embed_signs, nullptr,
+      nullptr, 1, g.hidden, target.embed_groups, target.embed_k, g.rms_norm_eps, false, ws.h_eff, token);
+  HIP_OK(hipGetLastError());
+  return ws.h_eff;
+}
+
 // Host Orchestrator 2: ProposeMtpBlockGpu (matches ProposeMtpBlock in mtp_cpu_forward.h)
 // ---------------------------------------------------------------------------
 // Does NOT mutate `st`. Uses device anchor embedding `d_anchor_embed [hidden]` and `unembed_ref`
@@ -470,7 +488,7 @@ inline MtpProposal ProposeMtpBlockGpu(
     const Inkling2MtpDeviceWeights& dw, const Inkling2MtpDeviceState& st, int anchor_token_id,
     const float* d_anchor_embed, const Inkling2LinearRef& unembed_ref, float final_logit_softcap,
     Inkling2MtpDeviceWorkspace& ws, Inkling2DeviceWorkspace* exl3_ws = nullptr,
-    bool capture_step_logits = true, hipStream_t stream = nullptr) {
+    bool capture_step_logits = true, hipStream_t stream = nullptr, int max_drafts = kMtpMaxBlockSize) {
   const auto& g = dw.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2 mtp gpu: invalid weights geometry");
   if (g.num_taps > kMaxMtpTaps || g.head_dim > kMaxHeadDim) {
@@ -493,7 +511,11 @@ inline MtpProposal ProposeMtpBlockGpu(
     throw std::invalid_argument("inkling2 mtp gpu: unembed dimensions incompatible with workspace or geometry");
   }
 
+  if (max_drafts < 1) throw std::invalid_argument("inkling2 mtp gpu: expected positive draft limit");
   const int b = g.block_size;
+  // All positions contribute to bidirectional attention. Only the requested
+  // prefix needs the recurrent head and its per-step vocabulary scan.
+  const int steps = std::min(max_drafts, b - 1);
   const int d = g.hidden;
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
@@ -574,13 +596,20 @@ inline MtpProposal ProposeMtpBlockGpu(
   const int rank_blocks = (r + 255) / 256;
 
   MtpProposal out;
-  out.draft_tokens.reserve(size_t(b - 1));
-  if (capture_step_logits) out.step_logits.reserve(size_t(b - 1));
-
-  for (int step = 1; step < b; ++step) {
+  out.draft_tokens.resize(size_t(steps));
+  out.final_rnn_state.resize(size_t(r));
+  if (capture_step_logits) out.step_logits.assign(size_t(steps), std::vector<float>(size_t(g.unpadded_vocab)));
+  // Keep token feedback on device. Drain outstanding downloads before freeing
+  // the result buffers, including on a later HIP error.
+  struct DownloadGuard {
+    hipStream_t stream;
+    bool pending = false;
+    ~DownloadGuard() { if (pending) HIP_OK_CLEANUP(hipStreamSynchronize(stream)); }
+  } guard{stream};
+  for (int step = 1; step <= steps; ++step) {
     const float* h_blk_step = ws.h_blk + size_t(step) * size_t(d);
     InklingMtpBuildRnnInputKernel<<<rnn_in_blocks, 256, 0, stream>>>(
-        ws.rnn_state, dw.markov_w1, ws.draft_tok, h_blk_step, st.f_rnn, r, d, g.vocab, ws.rnn_in);
+        ws.rnn_state, dw.markov_w1, ws.draft_tok + step - 1, h_blk_step, st.f_rnn, r, d, g.vocab, ws.rnn_in);
     HIP_OK(hipGetLastError());
 
     RunInkling2MtpLinear(rnn_proj_ref, ws.rnn_in, 1, g.RnnProjOutDim(), ws.rnn_joint, nullptr, stream);
@@ -600,41 +629,21 @@ inline MtpProposal ProposeMtpBlockGpu(
       HIP_OK(hipGetLastError());
     }
 
-    InklingMtpArgmaxKernel<<<1, 256, 0, stream>>>(ws.logits, g.unpadded_vocab, ws.draft_tok);
+    InklingMtpArgmaxKernel<<<1, 256, 0, stream>>>(ws.logits, g.unpadded_vocab, ws.draft_tok + step);
     HIP_OK(hipGetLastError());
-
-    int tok = 0;
-    std::vector<float> step_row;
     if (capture_step_logits) {
-      step_row.resize(size_t(g.unpadded_vocab));
+      HIP_OK(hipMemcpyAsync(out.step_logits[size_t(step - 1)].data(), ws.logits,
+                            size_t(g.unpadded_vocab) * sizeof(float), hipMemcpyDeviceToHost, stream));
+      guard.pending = true;
     }
-    bool pending_dma = false;
-    struct DmaDrainGuard {
-      bool& active;
-      hipStream_t st;
-      ~DmaDrainGuard() {
-        if (active) (void)hipStreamSynchronize(st);
-      }
-    } dma_guard{pending_dma, stream};
-
-    HIP_OK(hipMemcpyAsync(&tok, ws.draft_tok, sizeof(int), hipMemcpyDeviceToHost, stream));
-    pending_dma = true;
-    if (capture_step_logits) {
-      HIP_OK(hipMemcpyAsync(step_row.data(), ws.logits, size_t(g.unpadded_vocab) * sizeof(float),
-                            hipMemcpyDeviceToHost, stream));
-    }
-    HIP_OK(hipStreamSynchronize(stream));
-    pending_dma = false;
-    if (capture_step_logits) {
-      out.step_logits.push_back(std::move(step_row));
-    }
-    out.draft_tokens.push_back(tok);
   }
-
-  out.final_rnn_state.resize(size_t(r));
+  HIP_OK(hipMemcpyAsync(out.draft_tokens.data(), ws.draft_tok + 1, size_t(steps) * sizeof(int),
+                        hipMemcpyDeviceToHost, stream));
+  guard.pending = true;
   HIP_OK(hipMemcpyAsync(out.final_rnn_state.data(), ws.rnn_state, size_t(r) * sizeof(float),
                         hipMemcpyDeviceToHost, stream));
   HIP_OK(hipStreamSynchronize(stream));
+  guard.pending = false;
   return out;
 }
 

@@ -114,6 +114,10 @@ fn test_ready_prefill_is_required_and_strict() {
     let (mut check, mut config) = ready_check(128, 2);
     check.validate(&mut config, &ready("0", "[128, 128]")).expect("ready");
     assert_eq!(check.prefill_rows, Some(0));
+    check.requested_prefill = Some(0);
+    config.model.arch = "glm5_next".into();
+    check.validate(&mut config, &ready("128", "[128, 128]")).expect("resolved GLM grid");
+    assert_eq!(check.prefill_rows, Some(128));
     check.requested_prefill = Some(1024);
     assert!(err_is_runtime(check.validate(&mut config, &ready("4096", "[128, 128]"))));
     check.requested_prefill = None;
@@ -123,6 +127,23 @@ fn test_ready_prefill_is_required_and_strict() {
         assert!(check.free_contexts.is_empty());
     }
     assert_eq!(check.free_contexts, vec![128, 128]);
+}
+
+#[test]
+fn interleave_requires_explicit_boolean_support() {
+    let (mut check, mut config) = ready_check(128, 1);
+    for (field, enabled) in [
+        (r#","prefill_interleave":true"#, true),
+        ("", false),
+        (r#","prefill_interleave":1"#, false),
+        (r#","prefill_interleave":false"#, false),
+    ] {
+        let ready = v(&format!(
+            r#"{{"event":"ready","protocol":"batch-v1","context":128,"streams":1,"slot_contexts":[128],"prefill_rows":64{field}}}"#
+        ));
+        check.validate(&mut config, &ready).unwrap();
+        assert_eq!(check.prefill_interleave, enabled);
+    }
 }
 
 #[test]
@@ -277,6 +298,134 @@ fn test_packed_op_switch() {
     ));
 }
 
+#[test]
+fn build_runs_outside_admission_and_queue_limits_still_apply() {
+    use std::sync::{OnceLock, Weak};
+    #[derive(Default)]
+    struct Checked(OnceLock<Weak<Shared>>);
+    impl super::clock::Clock for Checked {
+        fn monotonic(&self) -> f64 {
+            0.
+        }
+        fn now(&self) -> f64 {
+            let shared = self.0.get().unwrap().upgrade().unwrap();
+            if shared.jobs.qsize() == 0 {
+                assert!(shared.admission.try_lock().is_ok(), "job build holds admission");
+            }
+            0.
+        }
+    }
+    let clock = Arc::new(Checked::default());
+    let shared =
+        Arc::new(Shared::new(EngineConfig::default(), clock.clone(), Arc::new(super::lines::CaptureSink::default())));
+    clock.0.set(Arc::downgrade(&shared)).unwrap();
+    let first = batch_submit_for_test(&shared, &[1, 2], &request(8)).unwrap();
+    assert_eq!(first.ids_len(), 2);
+    lock(&shared.admission).limit = 10;
+    let barrier = std::sync::Barrier::new(16);
+    let req = request(8);
+    let count = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..16)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    match batch_submit_for_test(&shared, &[1, 2], &req) {
+                        Ok(_) => 1,
+                        Err(SchedError::Api(e)) if e.status == 503 => 0,
+                        Err(e) => panic!("{e:?}"),
+                    }
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).sum::<usize>()
+    });
+    assert_eq!(count, 4);
+    assert_eq!(shared.pending_tokens(), 10);
+    assert_eq!(shared.jobs.qsize(), 5);
+}
+
+#[test]
+fn late_glm_branch_waits_only_for_a_shared_snapshot() {
+    use super::backend::build_job;
+    for marked in [0, 1, 4] {
+        let mut s = scripted();
+        s.batch.prefix_grid = Some(2);
+        let options = SubmitOptions { shared_prefix_tokens: Some(Value::Int(marked)), ..SubmitOptions::new() };
+        let job = |last| build_job(&s.batch.shared, &[2, 3, 4, 5, last], &request(1), &options).unwrap();
+        let producer = job(6);
+        let consumer = job(7);
+        s.batch.free_contexts.push(2048);
+        s.link.respond(|_| {
+            vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+        });
+        s.batch.open(&producer, 2048).unwrap();
+        assert_eq!(s.batch.wait_for_prefix(&consumer), marked == 4);
+        s.batch.active.get_mut(&1).unwrap().prefilled = 4;
+        assert!(!s.batch.wait_for_prefix(&consumer));
+    }
+}
+
+#[test]
+fn prepared_glm_open_sends_the_inferred_mark_without_expanding_ids() {
+    use super::backend::build_job;
+    let mut s = scripted();
+    let options = SubmitOptions { shared_prefix_tokens: Some(Value::Int(1)), ..SubmitOptions::new() };
+    let producer = build_job(&s.batch.shared, &[2, 3, 4, 5, 6, 7, 8], &request(1), &options).unwrap();
+    let consumer = build_job(&s.batch.shared, &[2, 3, 4, 5, 9, 9, 9], &request(1), &options).unwrap();
+    assert!(producer.payload.prompt.is_some());
+    s.batch.prefix_grid = Some(2);
+    s.batch.waiting.push_back(consumer.clone());
+    s.batch.free_contexts.push(2048);
+    s.link.respond(|_| {
+        vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+    });
+    s.batch.open(&producer, 2048).unwrap();
+    let sent = lock(&s.link.sent);
+    let open = v(&sent[0]);
+    let request = open.as_dict().unwrap()["request"].as_dict().unwrap();
+    assert_eq!(int_of(request.get("shared_prefix_tokens")), Some(4));
+    assert_eq!(int_of(producer.payload.fields.get("shared_prefix_tokens")), Some(1));
+    assert_eq!(s.batch.active[&1].prefix_cut, 4);
+    for job in [producer, consumer] {
+        assert!(!job.payload.prompt.as_ref().unwrap().is_expanded());
+    }
+}
+
+#[test]
+fn prepared_open_and_stage_preserve_the_full_request_and_field_order() {
+    use super::backend::{build_job, dumps_line, LINE_WRAPPER_BYTES};
+    let mut s = scripted();
+    let shared = s.batch.shared.clone();
+    let ids: Vec<_> = (0..1024).map(|i| (i * 2459) % 248000).collect();
+    let mut req = request(8);
+    req.seed = u64::MAX;
+    let job = build_job(&shared, &ids, &req, &SubmitOptions::new()).unwrap();
+    let full = Value::Dict(job.payload.clone());
+    let expected = dumps_line(&full, false).unwrap();
+    let bound = expected.len() as i64 + LINE_WRAPPER_BYTES;
+    shared.config_mut().engine_line_bytes = Some(bound - 1);
+    assert!(matches!(build_job(&shared,&ids,&req,&SubmitOptions::new()), Err(SchedError::Api(e)) if e.status == 413));
+    shared.config_mut().engine_line_bytes = Some(bound);
+    let job = build_job(&shared, &ids, &req, &SubmitOptions::new()).unwrap();
+    s.link.respond(|cmd| match cmd.get("op").and_then(Value::as_str) {
+        Some("stage") => vec![v(r#"{"event":"staged","state":"none","tokens":0}"#), batch_end("stage")],
+        Some("open") => {
+            vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+        }
+        other => panic!("{other:?}"),
+    });
+    s.batch.stage_min_tokens = 1;
+    s.batch.stage_job = true;
+    s.batch.staged(&job, 0., false, 2, false).unwrap();
+    s.batch.free_contexts.push(2048);
+    s.batch.open(&job, 2048).unwrap();
+    let sent = lock(&s.link.sent);
+    let stage =
+        Value::Dict(crate::dict! {"op"=>"stage", "request"=>full.clone(), "position"=>2i64, "read"=>0i64,"job"=>1i64});
+    let open = Value::Dict(crate::dict! {"op"=>"open", "request_id"=>1i64, "request"=>full});
+    assert_eq!(*sent, vec![dumps_line(&stage, false).unwrap(), dumps_line(&open, false).unwrap()]);
+}
+
 fn window_backend(max_tokens: i64, stops: &str) -> Batch {
     let s = scripted();
     let mut batch = s.batch;
@@ -310,7 +459,7 @@ fn test_token_budget_rejects_before_queue() {
         Arc::new(super::clock::SystemClock),
         Arc::new(super::lines::CaptureSink::default()),
     );
-    lock(&shared.admission).1 = 2;
+    lock(&shared.admission).limit = 2;
     let refused = batch_submit_for_test(&shared, &[1, 2, 3], &request(8));
     assert!(matches!(refused, Err(SchedError::Api(e)) if e.status == 503));
     assert_eq!(shared.pending_tokens(), 0);
@@ -542,6 +691,22 @@ fn test_engine_without_cursor_keeps_the_rate_after_a_restore() {
     open_scripted(&mut s, 1, 99_000);
     chunk(&mut s, r#"{"event": "batch_end", "op": "prefill"}"#).expect("chunk");
     assert_eq!(s.batch.active[&1].prefilled, 100_000);
+    assert_eq!(s.batch.prefill_rate, 1000.0);
+}
+
+#[test]
+fn exact_prompt_replay_needs_a_first_token_for_the_restored_request() {
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 100_000);
+    let boundary = r#"{"event":"batch_end","op":"prefill","cursor":100000}"#;
+    assert!(err_is_runtime(chunk(&mut s, boundary)));
+
+    let mut s = restored_backend();
+    open_scripted(&mut s, 1, 100_000);
+    s.link.push([token(1, 1, 42)]);
+    chunk(&mut s, boundary).expect("replay saved logits");
+    assert_eq!(last_rows(&s), Some(0));
+    assert!(s.batch.active[&1].ready);
     assert_eq!(s.batch.prefill_rate, 1000.0);
 }
 
@@ -1044,8 +1209,16 @@ fn test_batched_backend_keeps_the_depth() {
 }
 
 #[test]
+fn hy4_starts_without_the_mtp_window_option() {
+    let dir = Scratch::new();
+    std::fs::write(dir.file("config.json"), r#"{"model_type":"hy_v4_flash"}"#).unwrap();
+    let options = BatchOptions { checkpoint: dir.0.to_string_lossy().into_owned(), ..BatchOptions::default() };
+    assert!(!plan(&options).unwrap().engine_options.iter().any(|key| key == "--mtp-window"));
+}
+
+#[test]
 fn test_batch_engine_sizes_its_slot_mtp_caches_by_the_window() {
-    for (window, sent) in [(4096, None), (0, Some("0")), (256, Some("256"))] {
+    for (window, sent) in [(4096, Some("4096")), (0, Some("0")), (256, Some("256"))] {
         let p = plan(&BatchOptions { streams: 2, mtp_window: window, ..BatchOptions::default() }).expect("plan");
         let at = p.engine_options.iter().position(|o| o == "--mtp-window");
         assert_eq!(at.map(|i| p.engine_options[i + 1].as_str()), sent, "{window}");
@@ -1086,6 +1259,111 @@ fn test_prefill_batch_packs_short_cold_prompts_up_to_launch_rows() {
     let batch2 = s.batch.prefill_batch_candidates(1, &pending).expect("skip restored");
     assert!(!batch2.contains(&2));
     assert_eq!(batch2.len(), 11);
+}
+
+fn prefill_burst(rows: &[i64]) -> Scripted {
+    let mut items = vec![(1, 10, 100)];
+    items.extend(rows.iter().enumerate().map(|(i, &n)| (i as u64 + 2, n, 100)));
+    let mut s = backend_with(&items);
+    s.batch.streams = items.len() as i64;
+    s.batch.prefill_batch_op = true;
+    s.batch.prefill_batch_rows = Some(16_384);
+    let peer = s.batch.active.get_mut(&1).expect("peer");
+    peer.ready = true;
+    peer.stepped = true;
+    peer.count = 2;
+    peer.last_step = Some(0.0);
+    s.clock.set(0.05);
+    s
+}
+
+#[test]
+fn prefill_burst_yields_to_an_established_decoder() {
+    for (layers, followers) in [(40, 10), (48, 2)] {
+        let mut rows = vec![299];
+        rows.extend(vec![1024; followers]);
+        let mut s = prefill_burst(&rows);
+        s.batch.model_layers = layers;
+        let sent = Arc::new(Mutex::new(vec![]));
+        let record = sent.clone();
+        s.batch.command_stub = Some(Box::new(move |cmd, rows| {
+            lock(&record).push((Value::Dict(cmd.clone()), rows));
+            (0.05, 0.25)
+        }));
+        assert!(s.batch.schedule().expect("prefill"));
+        let (cmd, rows) = lock(&sent)[0].clone();
+        assert_eq!(rows, Some(299), "{cmd:?}");
+        assert_eq!(cmd.get("op").and_then(Value::as_str), Some("prefill"));
+        s.batch.active.get_mut(&2).expect("completed leader").ready = true;
+        s.clock.set(0.25);
+        assert!(s.batch.schedule().expect("decode"));
+        let (cmd, rows) = lock(&sent)[1].clone();
+        assert_eq!(rows, None);
+        assert!(crucible_chat::value::py_eq(cmd.get("request_ids").expect("decoders"), &v("[1, 2]")));
+    }
+}
+
+#[test]
+fn prefill_burst_keeps_the_next_large_chunk_interleaved() {
+    let mut s = prefill_burst(&[299, 1024]);
+    for id in 1..=3 {
+        open_scripted(&mut s, id, 0);
+    }
+    s.link.push([token(2, 2, 5), batch_end("prefill")]);
+    assert!(s.batch.schedule().expect("short prefill"));
+    assert_eq!(last_rows(&s), Some(299));
+    s.clock.set(0.1);
+    s.link.push([
+        token(1, 1, 6),
+        token(2, 2, 7),
+        v(r#"{"event":"batch_part","op":"verify_step"}"#),
+        token(3, 3, 8),
+        batch_end("prefill"),
+    ]);
+    assert!(s.batch.schedule().expect("interleaved prefill"));
+    assert_eq!(last_rows(&s), Some(1024));
+    let peer = &s.batch.active[&1];
+    assert_eq!(peer.count, 3);
+    assert_eq!(peer.last_step, Some(0.1));
+    let event = peer.job.events.get_nowait().expect("peer token");
+    assert_eq!(int_of(event.get("id")), Some(6));
+}
+
+#[test]
+fn prefill_burst_limits_the_sum_not_the_first_prompt() {
+    let mut s = prefill_burst(&[99, 100, 100, 101]);
+    let pending = s.batch.pending_prefills();
+    for (threshold, expected) in [(0, vec![]), (199, vec![]), (200, vec![2, 3]), (300, vec![2, 3, 4])] {
+        s.batch.interleave_min_rows = threshold;
+        assert_eq!(s.batch.prefill_batch_candidates(2, &pending).expect("group"), expected);
+    }
+    // The peer has room for one decode step, but not for a full set of interleaved passes.
+    for _ in 0..50 {
+        assert!(s.batch.active[&1].job.events.put_nowait(Value::Null).is_ok());
+    }
+    assert_eq!(s.batch.ready().expect("ready"), vec![1]);
+    assert_eq!(s.batch.prefill_batch_candidates(2, &pending).expect("step only"), vec![2, 3, 4]);
+    s.batch.prefill_interleave = 0;
+    assert_eq!(s.batch.prefill_batch_candidates(2, &pending).expect("off"), vec![2, 3, 4, 5]);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn prefill_burst_stays_below_the_pass_threshold(
+        rows in proptest::collection::vec(9i64..=1024, 2..12), threshold in 0i64..=4096,
+    ) {
+        let mut s = prefill_burst(&rows);
+        s.batch.interleave_min_rows = threshold;
+        let pending = s.batch.pending_prefills();
+        let group = s.batch.prefill_batch_candidates(2, &pending).expect("group");
+        let total: i64 = group.iter().map(|id| rows[*id as usize - 2]).sum();
+        proptest::prop_assert!(group.is_empty() || total < threshold);
+        s.batch.active.shift_remove(&1);
+        let cold = s.batch.prefill_batch_candidates(2, &pending).expect("cold group");
+        proptest::prop_assert_eq!(cold.len(), rows.len());
+    }
 }
 
 #[test]

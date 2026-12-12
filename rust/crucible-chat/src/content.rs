@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 
 /// Returned texts with generated added tokens that the encoder remembers (a hash and offsets each, no text).
@@ -27,6 +27,12 @@ pub type Kept = BTreeSet<(usize, String)>;
 pub type Restore = BTreeMap<char, String>;
 /// escape's result: the messages and the tools with sentinels, and the restore table.
 pub type Escaped = (Vec<Value>, Vec<Value>, Restore);
+
+/// One immutable tokenizer's complete pieces. Plain text and template tokens use separate modes.
+pub trait EncodingCache {
+    fn lookup(&self, text: &str, special: bool) -> Option<Arc<[u32]>>;
+    fn remember(&self, text: &str, special: bool, ids: &[u32]);
+}
 
 pub struct ContentEncoder {
     /// GENERATED_LIMIT and MAX_COPIES of this encoder (module constants in the original).
@@ -296,6 +302,15 @@ impl ContentEncoder {
     /// encode: the IDs of a rendered text whose content strings are sentinels. Template tokens keep their IDs; every
     /// piece between them is encoded as text after its sentinels get their strings back.
     pub fn encode(&self, text: &str, restore: &Restore) -> Result<Vec<u32>> {
+        self.encode_with_cache(text, restore, None)
+    }
+
+    pub fn encode_with_cache(
+        &self,
+        text: &str,
+        restore: &Restore,
+        cache: Option<&dyn EncodingCache>,
+    ) -> Result<Vec<u32>> {
         let mut pieces: Vec<String> = Vec::new();
         let mut tokens = Vec::new();
         let mut pos = 0;
@@ -323,13 +338,30 @@ impl ContentEncoder {
         }
         // Each piece between added tokens is encoded on its own, as the tokenizer does inside one encode() call.
         let tokenizer = if restore.is_empty() { &self.pair.full } else { &self.pair.plain };
-        let nonempty: Vec<&str> = pieces.iter().filter(|p| !p.is_empty()).map(String::as_str).collect();
-        let encoded = tokenizer.encode_batch(nonempty, false).map_err(|e| Error::Tokenizer(e.to_string()))?;
+        // Look up restored text, never the sentinels: the same sentinel can mean a different control
+        // string on another request. Keep the original parallel batch for misses.
+        let hits: Vec<_> =
+            cache.map(|c| pieces.iter().map(|p| c.lookup(p, restore.is_empty())).collect()).unwrap_or_default();
+        let hit = |index: usize| hits.get(index).and_then(Option::as_deref);
+        let missing: Vec<_> = pieces
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| !p.is_empty() && hit(*i).is_none())
+            .map(|(_, p)| p.as_str())
+            .collect();
+        let encoded = tokenizer.encode_batch(missing, false).map_err(|e| Error::Tokenizer(e.to_string()))?;
         let mut encoded = encoded.into_iter();
         let mut ids = Vec::new();
         for (index, piece) in pieces.iter().enumerate() {
-            if !piece.is_empty() {
-                ids.extend_from_slice(encoded.next().expect("one encoding per piece").get_ids());
+            if let Some(ids_for_piece) = hit(index) {
+                ids.extend_from_slice(ids_for_piece);
+            } else if !piece.is_empty() {
+                let encoding = encoded.next().expect("one encoding per miss");
+                let part = encoding.get_ids();
+                if let Some(cache) = cache {
+                    cache.remember(piece, restore.is_empty(), part);
+                }
+                ids.extend_from_slice(part);
             }
             if index < tokens.len() {
                 ids.push(tokens[index]);

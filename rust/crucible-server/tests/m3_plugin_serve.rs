@@ -23,44 +23,9 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn find_fake_plugin_so() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    let build_dir = exe
-        .ancestors()
-        .find_map(|p| {
-            if p.file_name().and_then(|n| n.to_str()) == Some("build") && p.is_dir() {
-                Some(p.to_path_buf())
-            } else if p.join("build").is_dir() {
-                Some(p.join("build"))
-            } else {
-                None
-            }
-        })
-        .expect("locate target build dir");
-    let mut found: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(&build_dir).expect("read target/debug/build").flatten() {
-        let p = entry.path();
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("crucible-ffi") {
-            let direct = p.join("out/libcrucible_fake.so");
-            if direct.is_file() {
-                found.push(direct);
-            }
-            if let Ok(sub) = std::fs::read_dir(&p) {
-                for s in sub.flatten() {
-                    let nested = s.path().join("out/libcrucible_fake.so");
-                    if nested.is_file() {
-                        found.push(nested);
-                    }
-                }
-            }
-        }
-    }
-    found
-        .into_iter()
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        .unwrap_or_else(|| panic!("libcrucible_fake.so not found under {}", build_dir.display()))
-}
+#[path = "common/fake_plugin.rs"]
+mod fake_plugin;
+use fake_plugin::find_fake_plugin_so;
 
 struct NullLog;
 impl Log for NullLog {
@@ -205,6 +170,35 @@ fn plugin_serve_line_link_serves_http_completions_and_health() {
 }
 
 #[test]
+fn offline_pull_checks_assets_before_reporting_a_snapshot() {
+    let dir = std::env::temp_dir().join(format!("crucible-offline-assets-{}", std::process::id()));
+    let commit = "b".repeat(40);
+    let snap = dir.join("models--Qwen--Qwen4-35B-A3B/snapshots").join(&commit);
+    std::fs::create_dir_all(&snap).unwrap();
+    let config = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+    std::fs::write(snap.join("config.json"), format!("{config:3831}")).unwrap();
+    let pull = || {
+        Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args(["pull", "--offline", &format!("Qwen/Qwen4-35B-A3B@{commit}")])
+            .env("HF_HUB_CACHE", &dir)
+            .output()
+            .unwrap()
+    };
+    let incomplete = pull();
+    let error = String::from_utf8_lossy(&incomplete.stderr);
+    assert_eq!(incomplete.status.code(), Some(1), "{error}");
+    assert!(error.contains("--offline") && error.contains("weight") && error.contains("tokenizer"), "{error}");
+    std::fs::write(snap.join("model.safetensors"), b"weights").unwrap();
+    assert!(!pull().status.success());
+    std::fs::create_dir(snap.join("tokenizer-compat")).unwrap();
+    std::fs::write(snap.join("tokenizer-compat/tokenizer.json"), b"{}").unwrap();
+    let complete = pull();
+    assert!(complete.status.success(), "{}", String::from_utf8_lossy(&complete.stderr));
+    assert_eq!(String::from_utf8_lossy(&complete.stdout).trim(), snap.to_str().unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn unified_crucible_binary_reports_version_and_help() {
     let bin = env!("CARGO_BIN_EXE_crucible");
     let out = Command::new(bin)
@@ -224,7 +218,10 @@ fn unified_crucible_binary_reports_version_and_help() {
     let check = Command::new(bin).args(["setup", "--check"]).output().expect("run crucible setup --check");
     assert!(check.status.success(), "stderr={}", String::from_utf8_lossy(&check.stderr));
     let ctxt = String::from_utf8_lossy(&check.stdout);
-    assert!(ctxt.contains("Host memory:") && ctxt.contains("Pinned fallback runtime: ROCm 10.2"), "out={ctxt}");
+    use crucible_server::cli::rocm_setup::{parse_pin, EMBEDDED_RUNTIME_PIN_JSON};
+    let pin = parse_pin(EMBEDDED_RUNTIME_PIN_JSON).unwrap();
+    let expected = format!("Pinned fallback runtime: ROCm {} (HIP {}, {} files)", pin.rocm, pin.hip, pin.members.len());
+    assert!(ctxt.contains("Host memory:") && ctxt.contains(&expected), "out={ctxt}");
 
     let dir = std::env::temp_dir().join(format!("crucible-m3b-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

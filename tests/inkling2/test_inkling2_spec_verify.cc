@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace crucible::inkling2;
@@ -557,7 +558,12 @@ static void TestExceptionSafetyAndBoundsChecks() {
   Inkling2RollbackLog rb;
   CHECK_THROWS(rb.CapturePreVerify(st, 0));
   CHECK_THROWS(rb.CapturePreVerify(st, kInkling2MaxSpecDrafts + 2));
+  st.pos = st.max_ctx - 1;
+  CHECK_THROWS(rb.CapturePreVerify(st, 2));
+  st.pos = 0;
   rb.CapturePreVerify(st, 2);
+  CHECK_THROWS(rb.RollbackToCommitted(st, 1));  // No convolution snapshots recorded yet.
+  CHECK_THROWS(rb.RecordStep(st, 1));  // Missing step 0.
   CHECK_THROWS(rb.RecordStep(st, -1));
   CHECK_THROWS(rb.RecordStep(st, 2));
   CHECK_THROWS(rb.RollbackToCommitted(st, 0));
@@ -573,7 +579,36 @@ static void TestExceptionSafetyAndBoundsChecks() {
                                dummy_draw, noop, noop, no_stop));
 }
 
+static void TestJournalCannotRewindAnotherSequence() {
+  static_assert(!std::is_copy_constructible_v<Inkling2RollbackLog>);
+  static_assert(!std::is_move_constructible_v<Inkling2RollbackLog>);
+  const auto w = BuildTinyTargetWeights(71);
+  Inkling2RollbackLog journal;
+  for (int rows : {2, 4, kInkling2MaxSpecDrafts + 1}) {
+    for (int kept = 1; kept <= rows; ++kept) {
+      Inkling2State state(w.geom, rows + 2);
+      journal.CapturePreVerify(state, rows);
+      for (int i = 0; i < rows; ++i) {
+        (void)ForwardTokens(w, {3}, &state, false);
+        journal.RecordStep(state, i);
+      }
+      // A copy has the same position and dimensions, but belongs to another request.
+      auto other = state;
+      CHECK_THROWS(journal.RollbackToCommitted(other, 1));
+      CHECK(StatesBitEqual(other, state));
+      journal.RollbackToCommitted(state, kept);
+      CHECK(state.pos == kept);
+      // Reach the same position again with different tokens after a partial commit.
+      for (int i = kept; i < rows; ++i) (void)ForwardTokens(w, {7}, &state, false);
+      const auto before = state;
+      CHECK_THROWS(journal.RollbackToCommitted(state, 1));
+      CHECK(StatesBitEqual(before, state));
+    }
+  }
+}
+
 int main() {
+  TestJournalCannotRewindAnotherSequence();
   TestGreedyBitExactEquivalence();
   TestSampledBitExactEquivalencePropertySweep();
   TestStopTokensMaxTokensAndNearCtxFallback();

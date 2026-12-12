@@ -161,6 +161,7 @@ struct StateDiskOptions {
   size_t block_rows = kStateBlockRows;
   uint64_t block_head_bytes = 0, block_tail_bytes = 0;
   bool qsa_pool_bf16 = kQsaPoolBf16;
+  int kv_layout = kQsaKvLayoutFp16;
   size_t max_states = 1024;    // state files on disk (each holds a key and logits in the index and on disk)
   size_t keep_superseded = 2;  // older states of one branch that a new state keeps (a rewind restores them)
   // The branch ladder: Prune also keeps, as rungs, the longest older state of each
@@ -284,9 +285,11 @@ template<class T> int SnapshotKvLayout(const T& t) {
   if constexpr (requires { t.kv_layout; }) return int(t.kv_layout);
   else return 0;
 }
-// The KV code and layout of this process, as the state identity holds them ("code.layout"). Real 8-bit KV storage
-// stopped (h9 GUARD FAIL), so every process stores fp16 rows: 0.0. The KV owner returns the resolved pair here.
-inline std::string StateKvCode() { return "0.0"; }
+// The KV code and layout of this process, as the state identity holds them ("code.layout"):
+// "0.0" for FP16 rows (512 halves/head), "1.1" for inline Q8_0-g32 rows (272 B/head).
+inline std::string StateKvCode(int kv_layout = kQsaKvLayoutFp16) {
+  return kv_layout == kQsaKvLayoutQ8 ? "1.1" : "0.0";
+}
 
 template<class Snapshot>
 class StateDisk {
@@ -482,6 +485,30 @@ class StateDisk {
     if (!best) return std::nullopt;
     return *best;
   }
+  // Atomic lookup of both the written index and the pending writer queue under one lock.
+  // Checking both together prevents a write completion between separate Best() and Pending()
+  // calls from returning nullopt for both.
+  template<class Accept>
+  std::pair<std::optional<StateMeta>, std::optional<StateMeta>> BestAndPending(
+      std::span<const int> key, const ConversationPolicy& policy, bool compact, Accept accept,
+      double max_age) const {
+    std::lock_guard lock(mutex_);
+    const StateMeta* best = nullptr;
+    for (const auto& [name, meta] : index_)
+      if (Matches(meta, key, policy, compact) && (!best || meta.key.size() > best->key.size()) && accept(meta))
+        best = &meta;
+    const double now = Now();
+    const StateMeta* pending = nullptr;
+    const auto consider = [&](const StateMeta& meta, double queued_at) {
+      if (now - queued_at <= max_age && Matches(meta, key, policy, compact) &&
+          (!pending || meta.key.size() > pending->key.size()) && accept(meta))
+        pending = &meta;
+    };
+    for (const auto& job : jobs_) consider(job.meta, job.queued_at);
+    if (writing_meta_) consider(*writing_meta_, writing_at_);
+    return {best ? std::optional<StateMeta>(*best) : std::nullopt,
+            pending ? std::optional<StateMeta>(*pending) : std::nullopt};
+  }
   // Starts or reports the read of `meta`'s files into host memory. `room`: bytes that staged states may hold in all.
   // The read pins the state's blocks, so an eviction cannot remove them while it runs.
   StageStatus Stage(const StateMeta& meta, uint64_t room) {
@@ -499,19 +526,21 @@ class StateDisk {
         return status;
       }
       const auto indexed = index_.find(meta.name);
-      if (indexed == index_.end()) return {StageState::Failed, status.tokens, "missing"};
+      if (indexed == index_.end() || indexed->second.revision != meta.revision)
+        return {StageState::Failed, status.tokens, "missing"};
       for (const auto& block : indexed->second.blocks) {
         const auto found = blocks_.find(block);
         if (found == blocks_.end() || found->second.bad) return {StageState::Failed, status.tokens, "damaged"};
       }
-      if (staged_bytes_ + meta.payload > room) return {StageState::None, status.tokens, "memory"};
+      const auto payload = indexed->second.payload;
+      if (staged_bytes_ > room || payload > room - staged_bytes_) return {StageState::None, status.tokens, "memory"};
       indexed->second.used = ++tick_;
       Pin(indexed->second.blocks);
       Staged staged;
       staged.meta = indexed->second;
       staged.pinned = true;
       staged_[meta.name] = std::move(staged);
-      staged_bytes_ += meta.payload;
+      staged_bytes_ += payload;
       reads_.push_back(meta.name);
       status.state = StageState::Reading;
     }
@@ -555,7 +584,8 @@ class StateDisk {
   // The request restored `ready`: its host copy leaves (the files stay on disk).
   void Consume(const ReadyState& ready) {
     std::lock_guard lock(mutex_);
-    if (const auto found = staged_.find(ready.meta.name); found != staged_.end() && found->second.state == StageState::Ready)
+    if (const auto found = staged_.find(ready.meta.name);
+        found != staged_.end() && found->second.state == StageState::Ready && found->second.snapshot == ready.snapshot)
       Unstage(found);
   }
   // Waits until every queued spill is written or refused. False when `seconds` pass first.
@@ -630,6 +660,19 @@ class StateDisk {
     const std::string name = Name(policy, compact, key);
     std::lock_guard lock(mutex_);
     return queued_names_.contains(name);
+  }
+  // Atomic check under one lock: 1 if on disk (index_), 0 if queued or writing, -1 if absent.
+  // Checking both maps together prevents a write completion between separate Present() and
+  // Waiting() calls from reporting a durable state as absent.
+  int Presence(std::span<const int> key, const ConversationPolicy& policy, bool compact) const {
+    const std::string name = Name(policy, compact, key);
+    std::lock_guard lock(mutex_);
+    if (index_.contains(name)) return 1;
+    if (queued_names_.contains(name)) return 0;
+    return -1;
+  }
+  bool Holds(std::span<const int> key, const ConversationPolicy& policy, bool compact) const {
+    return Presence(key, policy, compact) >= 0;
   }
   // A spill would pass the daily write budget (the caller can skip the device copy of a stop flush).
   bool OverDailyBudget(size_t payload) {
@@ -1291,6 +1334,7 @@ class StateDisk {
   }
   // Holds mutex_. Adds `meta` to the index and updates the superseded marks: one pass over the index.
   void Insert(StateMeta meta) {
+    meta.revision = ++revision_;
     meta.superseded = false;
     for (auto& [other_name, other] : index_) {
       if (other_name == meta.name) continue;
@@ -1706,8 +1750,13 @@ class StateDisk {
         if (found == staged_.end()) continue;
         meta = found->second.meta;
         // The read holds the state file from here: an eviction during the read renames it, and the read goes on.
-        fd = StateOpen(dir_ / name, O_RDONLY);
-        if (fd < 0) open_error = errno;
+        const auto indexed = index_.find(name);
+        if (indexed == index_.end() || indexed->second.revision != meta.revision) {
+          open_error = ENOENT;
+        } else {
+          fd = StateOpen(dir_ / name, O_RDONLY);
+          if (fd < 0) open_error = errno;
+        }
       }
       const Fd file(fd);
       if (options_.before_read) options_.before_read();
@@ -1741,7 +1790,11 @@ class StateDisk {
         // A damaged block leaves with every state that lists it; a damaged or foreign state file leaves alone; a read
         // that only lacked memory or met an I/O error keeps the files.
         if (!bad.empty()) MarkBad(bad);
-        else if (!snapshot && reason != "memory" && !reason.starts_with("io")) Remove(name);
+        else if (!snapshot && reason != "memory" && !reason.starts_with("io")) {
+          // Eviction and a new spill can both finish while Read checks the old descriptor.
+          const auto current = index_.find(name);
+          if (current != index_.end() && current->second.revision == meta.revision) Remove(name);
+        }
         if (found != staged_.end()) {
           found->second.state = snapshot ? StageState::Ready : StageState::Failed;
           found->second.snapshot = std::move(snapshot);
@@ -1797,6 +1850,12 @@ class StateDisk {
     }
     if constexpr (requires { snapshot->qsa_pool_bf16; }) {
       if (snapshot->qsa_pool_bf16 != options_.qsa_pool_bf16) {
+        reason = "header";
+        return nullptr;
+      }
+    }
+    if constexpr (requires { snapshot->kv_layout; }) {
+      if (int(snapshot->kv_layout) != options_.kv_layout) {
         reason = "header";
         return nullptr;
       }
@@ -1880,7 +1939,7 @@ class StateDisk {
   std::atomic<bool> stopping_ = false;
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
-  uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0;
+  uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
   // TrimOthers: the state bytes of the other folders that no live engine held at the last scan, and the time of it.
   uint64_t others_bytes_ = 0;
   double others_scan_ = 0;

@@ -20,12 +20,13 @@ USAGE = ('usage: crucible gen CKPT --ids a,b,c [--draft-head full|64k] [--mtp-pr
 
 class JobModeGateTests(unittest.TestCase):
     # The lease tests' fixture: fake checkpoint, prompt, baseline binary and single-capture engine.
-    writable, engine, gate = lease.LeaseGateTests.writable, lease.LeaseGateTests.engine, lease.LeaseGateTests.gate
+    writable, gate = lease.LeaseGateTests.writable, lease.LeaseGateTests.gate
 
     def setUp(self):
         lease.LeaseGateTests.setUp(self)
         self.usage = USAGE
         self.processes = []
+        self.changed_ids = set()
         self.leak = None  # a capture name whose second run in a process writes other values
         self.stop_after = None  # (process index, job index): the engine exits 1 after that job
         self.queue_wait = '7200'
@@ -33,6 +34,13 @@ class JobModeGateTests(unittest.TestCase):
 
     def arguments(self, name, **extra):
         return lease.LeaseGateTests.arguments(self, name, **{'lease_batch': False, 'baseline_recheck': 0, **extra})
+
+    def engine(self, job, env, limit):
+        code = lease.LeaseGateTests.engine(self, job, env, limit)
+        out = Path(job['stdout'])
+        if not code and out.parent.name in self.changed_ids:
+            out.write_text(out.read_text().replace('ids: 7', 'ids: 8'))
+        return code
 
     def jobs_process(self, job, env, limit):
         command = job['cmd']
@@ -165,6 +173,67 @@ class JobModeGateTests(unittest.TestCase):
         self.assertEqual(report['baseline_source'], 'cache')
         self.assertEqual(self.leases[-1], ['jobs0'])
         self.assertEqual(report['status'], 'PASS')
+
+    def test_named_baseline_rejects_seven_matching_candidates_with_a_different_first_id(self):
+        # The 49 residual files, serial vs speculative IDs and canary all agree.
+        self.changed_ids = {'candidate', 'candidate_repeat', 'chunk1', 'chunk8', 'serial', 'spec2', 'canary_candidate'}
+        cache = self.root / 'cache'
+        with patch.object(bc, 'platform_identity', return_value={'kernel': 'test'}):
+            for label, source, options in [('plain', None, {}), ('fill', 'fresh', {'baseline_cache': cache}),
+                                           ('hit', 'cache', {'baseline_cache': cache}),
+                                           ('recheck', 'cache', {'baseline_cache': cache, 'baseline_recheck': 1})]:
+                with self.subTest(label=label):
+                    with self.assertRaisesRegex(ValueError, 'first output ID'):
+                        self.gate(label, repeat_candidate=True, tokens=8, **options)
+                    report = json.loads((self.root / label / 'report.json').read_text())
+                    self.assertEqual(report['status'], 'FAIL')
+                    self.assertNotIn('gate1', report['steps'])
+                    self.assertEqual(report.get('baseline_source'), source)
+                    reference = report['baseline_cache'] if source == 'cache' else report['captures']['baseline']
+                    self.assertEqual(reference['output_ids'], [7])
+                    self.assertEqual(report['captures']['candidate']['output_ids'], [8])
+                    if label == 'recheck':
+                        self.assertTrue(reference['recheck']['match'])
+
+    def test_cached_baseline_requires_one_output_id(self):
+        cache = self.root / 'cache'
+        lookup = bc.lookup
+        with patch.object(bc, 'platform_identity', return_value={'kernel': 'test'}):
+            self.gate('fill', baseline_cache=cache)
+            for index, ids in enumerate((None, [], [7, 8])):
+                def incomplete(*args):
+                    record, reason = lookup(*args)
+                    if ids is None:
+                        del record['output_ids']
+                    else:
+                        record['output_ids'] = ids
+                    return record, reason
+                with self.subTest(ids=ids), patch.object(bc, 'lookup', incomplete):
+                    with self.assertRaisesRegex(ValueError, 'output ID'):
+                        self.gate(f'incomplete-{index}', baseline_cache=cache)
+
+    def test_first_id_must_match_on_each_prompt_comparison(self):
+        for index, (changed, step, options) in enumerate([
+                ({'candidate_repeat'}, 'gate1', {'repeat_candidate': True}),
+                ({'candidate_repeat'}, 'gate1', {'baseline_engine': None, 'ablated_numerics': True}),
+                ({'chunk1'}, 'gate2', {'prefill_rows': 16}),
+                ({'chunk1', 'chunk8'}, 'gate2', {}),
+                ({'serial', 'spec2'}, 'gate3', {}),
+                ({'serial', 'spec2'}, 'gate3', {'prefill_rows': 16})]):
+            self.changed_ids = changed
+            label = f'drift-{index}'
+            with self.subTest(changed=changed, options=options), patch.dict('os.environ', {'CRUCIBLE_ABLATE': 'x'}):
+                with self.assertRaisesRegex(ValueError, 'first output ID'):
+                    self.gate(label, **options)
+                report = json.loads((self.root / label / 'report.json').read_text())
+                self.assertEqual(report['status'], 'FAIL')
+                self.assertNotIn(step, report['steps'])
+
+    def test_bulk_and_nonbulk_prompt_ids_are_not_twins(self):
+        self.changed_ids = {'chunk1', 'chunk8', 'canary_chunk8'}
+        report = self.gate('bulk-different', prefill_rows=16, baseline_prefill_rows=16)
+        self.assertEqual(report['status'], 'PASS')
+        self.assertFalse(report['twin_check'])
 
     def test_budget_cut_reruns_the_whole_process_in_fresh_directories(self):
         self.job_seconds = 200

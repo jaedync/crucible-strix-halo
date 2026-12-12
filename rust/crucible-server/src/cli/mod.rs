@@ -7,6 +7,7 @@ pub mod api_key;
 pub mod argparse;
 pub mod defaults;
 pub mod formats;
+mod glm5next_fit;
 pub mod hf_hub;
 pub mod http_fetch;
 pub mod ip;

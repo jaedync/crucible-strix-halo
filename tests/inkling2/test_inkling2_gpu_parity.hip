@@ -9,6 +9,7 @@
 //      - Fail-closed ForwardTokensGpu checks + st.pos preservation on error
 #include "../../engine/model/inkling2/cpu_forward.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/gpu_mtp_state.h"
 #include "../../engine/model/inkling2/quant_embed.h"
 
 #include <algorithm>
@@ -443,6 +444,23 @@ static void TestInkling2TinyGpuParity() {
         dev_w, tokens, gpu_st_prefill, ws, bf16_act,
         [&](int app, const std::vector<float>& h) { gpu_apps[size_t(app)] = h; });
     assert(gpu_st_prefill.pos == T);
+    // A previous request can leave data in the shared workspace. Check every
+    // tap against the callback path, including after a wrap and a loop restart.
+    Inkling2MtpDeviceWorkspace tap_ws(kInkling2TinyMtp, T);
+    Inkling2DeviceState tap_state(g, 32);
+    const auto tap_logits = ForwardTokensGpu(dev_w, tokens, tap_state, ws, bf16_act, nullptr, nullptr,
+                                            ForwardLogitsMode::kAllRows, 0, &tap_ws);
+    assert(tap_logits == gpu_logits_prefill);
+    const auto& mg = tap_ws.geom;
+    std::vector<float> taps(size_t(T) * mg.num_taps * g.hidden);
+    HIP_OK(hipMemcpy(taps.data(), tap_ws.taps, taps.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int t = 0; t < T; ++t) {
+      for (int k = 0; k < mg.num_taps; ++k) {
+        const auto& expected = gpu_apps[mg.target_layer_ids[k] - 1];
+        assert(!std::memcmp(expected.data() + size_t(t) * g.hidden,
+                            taps.data() + (size_t(t) * mg.num_taps + k) * g.hidden, g.hidden * sizeof(float)));
+      }
+    }
 
     float worst_app_abs = 0.0f;
     float worst_app_rel = 0.0f;
@@ -610,7 +628,76 @@ static void TestPrefillSkipLogitsAndLastRowOnlyParity() {
   assert(diff <= 1e-5f);
 }
 
+static void TestBf16Head() {
+  constexpr int hidden = 2304, rows = 7, vocab = 265, stride = 384;
+  std::mt19937 rng(31103);
+  std::vector<float> x(rows * hidden), head(vocab * hidden), y(rows * stride), ref(y);
+  std::vector<uint16_t> bits(head.size());
+  for (float& a : x) a = float(int(rng() % 1000) - 500) / 321;
+  for (size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = crucible::EmbedF32ToBf16Rne(float(int(rng() % 1000) - 500) / 3456);
+    head[i] = detail::Bf16BitsToF32(bits[i]);
+  }
+  DeviceArena mem(5 << 20);
+  const auto* input = mem.UploadVector(x);
+  auto* out = mem.UploadVector(y);
+  Inkling2LinearRef lin{};
+  lin.in_dim = hidden;
+  lin.out_dim = vocab;
+  lin.dense_w = mem.UploadVector(head);
+  for (int r = 0; r < rows; ++r) LaunchInklingDense(lin, input + r * hidden, 1, stride, out + r * stride, nullptr);
+  HIP_OK(hipMemcpy(ref.data(), out, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+  HIP_OK(hipMemset(out, 0, y.size() * sizeof(float)));
+  lin.dense_w = nullptr;
+  lin.bf16_w = mem.UploadVector(bits);
+  LaunchInklingDense(lin, input, rows, stride, out, nullptr);
+  HIP_OK(hipMemcpy(y.data(), out, y.size() * sizeof(float), hipMemcpyDeviceToHost));
+  assert(std::memcmp(ref.data(), y.data(), y.size() * sizeof(float)) == 0);
+  std::puts("PASS: BF16 head matches expanded FP32, including tail and padding");
+}
+
+static void TestBlockFp(int in) {
+  // Cross the block and expert boundaries with unequal scales and non-monotonic routing.
+  constexpr int out = 64, experts = 3, top_k = 2, tokens = 5, slots = tokens * top_k;
+  const size_t n = experts * out * in;
+  std::mt19937 rng(3019);
+  for (bool nv : {true, false}) {
+    std::vector<uint8_t> w(n / (nv ? 2 : 1)), scales(n / (nv ? 16 : 32));
+    for (auto& b : w) {
+      b = uint8_t(rng());
+      if (!nv && (b & 127) == 127) b ^= 1;
+    }
+    for (auto& s : scales) s = nv ? uint8_t(rng() % 127) : uint8_t(105 + rng() % 44);
+    std::vector<float> outer{1.f / 3, 0.013f, 0.7f}, dense(n), gu(n), x(slots * in);
+    for (auto& v : x) v = float(int(rng() % 65536) - 32768) / 65536;
+    for (int i = 0; i < experts; ++i) {
+      const size_t base = i * out * in;
+      if (nv) DequantizeNvfp4Expert(w.data() + base / 2, scales.data() + base / 16, outer[i], 1, out, in, dense.data() + base);
+      else DequantizeMxfp8Expert(w.data() + base, scales.data() + base / 32, out, in, dense.data() + base);
+    }
+    DeinterleaveGateUp(dense.data(), experts, out, in, gu.data());
+    DeviceArena mem(8 << 20);
+    DeviceBlockFp packed{mem.UploadVector(w), mem.UploadVector(scales), nv ? mem.UploadVector(outer) : nullptr};
+    const int* ids = mem.UploadVector(std::vector<int>{1, 0, 2, 1, 0, 2, 2, 0, 1, 2});
+    const float* input = mem.UploadVector(x);
+    std::vector<float> ref(slots * out), got(slots * out);
+    float* y = mem.UploadVector(ref);
+    for (bool down : {false, true}) {
+      auto* weights = mem.UploadVector(down ? dense : gu);
+      InklingDenseMoeLinearKernel<<<dim3(out / 8, slots), 256>>>(input, weights, ids, tokens, top_k, in, out, down, y);
+      HIP_OK(hipMemcpy(ref.data(), y, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemset(y, 0, got.size() * sizeof(float)));
+      LaunchBlockFp(packed, input, ids, slots, top_k, in, out, down, y, nullptr);
+      HIP_OK(hipMemcpy(got.data(), y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+      assert(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+    }
+  }
+  std::puts("PASS: packed NVFP4 and MXFP8 match dense FP32 for both projections");
+}
+
 int main() {
+  TestBf16Head();
+  for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);
   TestQuantEmbeddingParity();
   TestExl3Mul1Reuse();
   TestInkling2TinyGpuParity();

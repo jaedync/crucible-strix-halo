@@ -84,6 +84,42 @@ fn request_with(top_logprobs: i64) -> crucible_server::request::Request {
     r
 }
 
+proptest::proptest! {
+    #[test]
+    fn text_frames_match_generic_chunks(
+        chat in proptest::bool::ANY, reasoning in proptest::bool::ANY, usage in proptest::bool::ANY,
+        metrics in proptest::bool::ANY, token_ids in proptest::bool::ANY,
+        parts in proptest::collection::vec((".{0,36}",proptest::option::of(proptest::num::i64::ANY)),1..12)
+    ) {
+        let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("quote\"\n🌎"));
+        let mut request = request_with(0);
+        request.kind = if chat { "chat" } else { "completion" }.to_string();
+        request.stream = true;
+        request.include_usage = usage;
+        request.return_token_ids = token_ids;
+        request.crucible_metrics = metrics;
+        let mut out = CompletionResponse::new(&s, &request, &[42], None).unwrap();
+        out.token_time = Value::Float(0.125);
+        let ((mut fast, a), (mut generic, b)) = (wire(),wire());
+        for (text, token) in parts {
+            if reasoning && chat {
+                out.reasoning(&mut fast,&text,token).unwrap();
+            } else {
+                out.content(&mut fast,&text,token).unwrap();
+            }
+            if !text.is_empty() || (token_ids && token.is_some()) {
+                let delta = if chat {
+                    let field = if reasoning { "reasoning_content" } else { "content" };
+                    Value::Dict(crucible_server::dict! {field => text})
+                } else { Value::Str(text) };
+                out.chunk(&mut generic,delta,None,token,None,false).unwrap();
+            }
+        }
+        assert_eq!(*a.lock().unwrap(),*b.lock().unwrap());
+        assert_eq!(fast.last_write > 0.,generic.last_write > 0.);
+    }
+}
+
 fn named(model: &str) -> ServiceOptions {
     ServiceOptions { model: model.into(), ..ServiceOptions::default() }
 }
@@ -357,6 +393,125 @@ fn structured_stop_strings_skip_constrained_answers() {
     c.constraint = Some(j(r#"{"kind": "json_object", "spec": ""}"#));
     let mut constrained = CompletionResponse::new(&s, &c, &[1], None).unwrap();
     assert_eq!(constrained.stop_filter.feed("a}b"), "a}b");
+}
+
+#[test]
+fn a_cut_inkling_call_returns_length_without_executable_calls() {
+    let mut t = FakeTokenizer::new(vec![]);
+    t.flags = vec!["inkling2"];
+    t.text = r#"<|message_model|><|content_invoke_tool_json|>{"name":"ping","args":{"#.into();
+    let (s, _) = service(FakeBackend::new(Value::Null), t, named("crucible"));
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"required"}"#;
+    let request = validate(body, "chat", &opts("crucible")).unwrap();
+    let (mut w, raw) = wire();
+    let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+    response.token(&mut w, &s, 2, Value::Null).unwrap();
+    response.finish(&mut w, &s, &d(r#"{"finish_reason":"length"}"#)).unwrap();
+    let reply = sent_body(&raw);
+    let choice = &reply["choices"].as_list().unwrap()[0];
+    assert_eq!(choice.get("finish_reason").and_then(Value::as_str), Some("length"));
+    assert!(choice.get("message").unwrap().get("tool_calls").is_none());
+}
+
+#[test]
+fn inkling_withholds_parallel_calls_until_eos_at_the_token_limit() {
+    let call = r#"<|message_model|><|content_invoke_tool_json|>{"name":"ping","args":{}}<|end_message|>"#;
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ping"}}],"tool_choice":"required"}"#;
+    let mut request = validate(body, "chat", &opts("crucible")).unwrap();
+    for stream in [false, true] {
+        request.stream = stream;
+        for (suffix, complete) in [
+            ("", false),
+            ("<|message_model|><|content_invoke_", false),
+            (call, false),
+            ("<|content_model_end_sampling|>", true),
+        ] {
+            let mut t = FakeTokenizer::new(vec![]);
+            t.flags = vec!["inkling2"];
+            t.text = format!("{call}{suffix}");
+            let (s, _) = service(FakeBackend::new(Value::Null), t, named("crucible"));
+            let (mut w, raw) = wire();
+            let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+            // In the non-streaming case decode() supplies the entire tail, including any EOS.
+            if stream {
+                response.token(&mut w, &s, 2, Value::Null).unwrap();
+            }
+            response.finish(&mut w, &s, &d(r#"{"finish_reason":"length"}"#)).unwrap();
+            let message = response.message.unwrap();
+            assert_eq!(message.get("tool_calls").is_some(), complete, "{suffix}");
+            let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.contains("tool_calls"), complete, "{text}");
+            assert_eq!(text.contains(r#""length""#), !complete, "{text}");
+            assert!(!text.contains("<|"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn inkling_checks_native_tool_blocks_before_returning_calls() {
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function",
+        "function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}]}"#;
+    let initial = validate(body, "chat", &opts("crucible")).unwrap();
+    for (name, args, choice, parallel, count, valid) in [
+        ("ping", "{}", "auto", true, 1, true),
+        ("ping", "{}", "none", true, 1, false),
+        ("unknown", "{}", "auto", true, 1, false),
+        ("ping", r#"{"n":false}"#, "auto", true, 1, false),
+        ("ping", "{}", "auto", false, 2, false),
+        ("ping", "{}", "required", true, 0, false),
+    ] {
+        let mut tokenizer = FakeTokenizer::new(vec![]);
+        tokenizer.flags = vec!["inkling2"];
+        tokenizer.text =
+            format!(r#"<|message_model|><|content_invoke_tool_json|>{{"name":"{name}","args":{args}}}<|end_message|>"#)
+                .repeat(count);
+        let (s, _) = service(FakeBackend::new(Value::Null), tokenizer, named("crucible"));
+        let mut request = initial.clone();
+        request.stream = true;
+        request.parallel_tool_calls = parallel;
+        request.tool_choice = Value::str(choice);
+        let (mut w, raw) = wire();
+        let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+        response.token(&mut w, &s, 2, Value::Null).unwrap();
+        let result = response.finish(&mut w, &s, &d(r#"{"finish_reason":"stop"}"#));
+        if valid {
+            result.unwrap();
+            let message = response.message.unwrap();
+            assert_eq!(message.get("tool_calls").unwrap().as_list().unwrap().len(), 1);
+        } else {
+            assert_eq!(api(result.unwrap_err()).status, 502);
+        }
+        let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.contains("tool_calls"), valid, "{text}");
+    }
+}
+
+#[test]
+fn inkling_sampling_separates_reasoning_and_text_with_or_without_thinking() {
+    for stream in [false, true] {
+        for thinking in [false, true] {
+            let mut tokenizer = FakeTokenizer::new(vec![]);
+            tokenizer.flags = vec!["inkling2"];
+            if thinking {
+                tokenizer.text.push_str("<|message_model|><|content_thinking|>plan<|end_message|>");
+            }
+            tokenizer.text.push_str("<|message_model|><|content_text|>answer<|end_message|>");
+            let (s, _) = service(FakeBackend::new(Value::Null), tokenizer, named("crucible"));
+            let mut request =
+                validate(r#"{"messages":[{"role":"user","content":"hi"}]}"#, "chat", &opts("crucible")).unwrap();
+            request.stream = stream;
+            request.enable_thinking = thinking;
+            let (mut w, raw) = wire();
+            let mut response = CompletionResponse::new(&s, &request, &[1], None).unwrap();
+            response.token(&mut w, &s, 2, Value::Null).unwrap();
+            response.finish(&mut w, &s, &d(r#"{"finish_reason":"stop"}"#)).unwrap();
+            let message = response.message.unwrap();
+            assert_eq!(message.get("content").and_then(Value::as_str), Some("answer"));
+            assert_eq!(message.get("reasoning_content").and_then(Value::as_str), thinking.then_some("plan"));
+            let text = String::from_utf8(raw.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("answer") && !text.contains("<|"), "{text}");
+        }
+    }
 }
 
 /// server/tests/test_qwen4_format.py::...::test_response_wiring_selects_qwen4_tool_output (and a plain tokenizer)

@@ -256,11 +256,13 @@ of the gate tool.
 
 `tools/gates.py` is the gate tool. Run `python3 tools/gates.py --help` for the options.
 
-- Gate 1 compares the prompt state with a named baseline binary: all 49 residual files, bitwise.
+- Gate 1 compares all 49 residual files and the first output ID with a named baseline binary.
+  It applies the same checks to cached baselines and repeat captures.
   When bitwise equality cannot apply, it compares with an fp64 oracle (`ref/oracle.py`) and the
   tables in `docs/oracle/`.
-- Gate 2 compares the residual files of one-row and eight-row prompt chunks, byte for byte.
+- Gate 2 compares the residual files and first output IDs for one-row and eight-row prompt chunks.
 - Gate 3 compares the complete greedy serial (`--spec 0`) and speculative (`--spec 2`) outputs.
+  Both runs must match the prompt residuals and first output ID for the same prefill path.
 
 The CPU tests check parsers, state rules, sampling, templates, tool calls, codecs and the measurement
 tools. They do not replace the GPU gates.

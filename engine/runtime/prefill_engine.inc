@@ -806,6 +806,10 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   const int ldh=PrefillHStride(R);
   const bool h_fp16=UseFp16PrefillH(R);
   if (between && (!InterleaveAllowed(R,kMaxRows,bulk_H!=H_) || loop_active_passes_ > 0)) between=nullptr;
+#ifdef QWEN4_MODEL_TARGET
+  const int draft_slot = dflash2_ ? ActiveStream() : 0;
+  const int draft_skip = dflash2_ ? dflash2_->PromptSkip(draft_slot, pos0, R) : R;
+#endif
   Mark("start");
 #ifdef QWEN4_MODEL_TARGET
   if (h_fp16) EmbedFp16Kernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,PrefillHFp16(R),ldh);
@@ -825,7 +829,11 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                  [&](int l) {
                    Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
 #ifdef QWEN4_MODEL_TARGET
-                   if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R, h_fp16);
+                   if (draft_skip < R) {
+                     const float* src = h_fp16 ? reinterpret_cast<const float*>(PrefillHFp16(R, draft_skip))
+                                               : bulk_H + size_t(draft_skip) * ldh;
+                     dflash2_->CaptureLayer(l, src, ldh, R - draft_skip, h_fp16, true);
+                   }
 #endif
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
@@ -843,7 +851,7 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   // The stacks stay in bulk_H: the head reads its row there, and readers copy rows with CopyPrefillStacks (T2).
   last_prefill_rows_=R;
 #ifdef QWEN4_MODEL_TARGET
-  if (dflash2_) dflash2_->CommitContext(pos0, R);
+  if (draft_skip < R) dflash2_->CommitContext(draft_slot, pos0 + draft_skip, R - draft_skip, 0, true);
 #endif
   if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather(); CheckChunk(pos0,R,false); return {}; }
   float* last_row_ptr = bulk_H + (size_t)(R - 1) * ldh;
@@ -1058,7 +1066,20 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   loop_pass_ = 0;
   RunTrunk([&](int) { PleBatch(spans, offsets, pos0s, R, bulk_H, ldh); Mark("ple"); },
            [&](int l) { PrefillBlockBatch(l, m_.L[l], plans.layers[l], spans, offsets, pos0s, R); },
-           [&](int) {});
+           [&]([[maybe_unused]] int l) {
+#ifdef QWEN4_MODEL_TARGET
+             if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R, h_fp16, true);
+#endif
+           });
+#ifdef QWEN4_MODEL_TARGET
+  if (dflash2_) {
+    for (size_t i = 0; i < spans.size(); ++i) {
+      const auto& sp = spans[i];
+      const int skip = dflash2_->PromptSkip(sp.stream, pos0s[i], sp.rows);
+      dflash2_->CommitContext(sp.stream, pos0s[i] + skip, sp.rows - skip, offsets[i] + skip, true);
+    }
+  }
+#endif
   last_prefill_rows_ = R;
   // Run final head from last span down to 0 so logits_[0..kVocab) stays intact when copied to slot i > 0.
   for (int i = int(spans.size()) - 1; i >= 0; --i) {
@@ -1244,8 +1265,8 @@ void Engine::DumpState(const std::string& dir, int mtp_rows, const float* stk, c
     const size_t n=l==kLayers ? (size_t)std::max(mtp_rows,0) : Length();
     if (!n) continue;
     const auto base=dir+"/qsa_"+std::to_string(l);
-    QsaWriteCapture(base+".k.f16",c.k,n*kQsaKvWidth);
-    QsaWriteCapture(base+".v.f16",c.v,n*kQsaKvWidth);
+    QsaWriteKvCapture(base+".k.f16",c.k,(int)n,c.kv_layout);
+    QsaWriteKvCapture(base+".v.f16",c.v,(int)n,c.kv_layout);
     QsaWriteCapture(base+".raw.f32",c.ik_raw,QsaRawSnapshotBytes(c.raw_slots,n)/sizeof(float));
     QsaWritePoolCapture(base+".pool.f32",c.ik_pool,(int)n,c.pool_bf16);
   }

@@ -19,7 +19,8 @@ struct BatchedServeCommand {
   uint64_t job = 0;  // the server's tag of the staging turn (log lines only; 0: an older server)
 };
 
-inline BatchedServeCommand ParseBatchCommand(const std::string& line, int context) {
+inline BatchedServeCommand ParseBatchCommand(const std::string& line, int context,
+                                             int mtp_window = kDefaultMtpPrefix) {
   st::Scanner scanner(line, "batch command", true);
   BatchedServeCommand command;
   std::set<std::string> fields;
@@ -41,6 +42,7 @@ inline BatchedServeCommand ParseBatchCommand(const std::string& line, int contex
       // Batch requests must state spec; a missing field keeps the invalid -1 and fails the policy check.
       DecodePolicy explicit_spec;
       explicit_spec.spec = -1;
+      explicit_spec.mtp_prefix = mtp_window;
       try {
         command.request = ParseServeRequest(line.substr(start, scanner.pos() - start), context, explicit_spec);
       } catch (const ServeTenantError& error) {

@@ -13,10 +13,15 @@ use crucible_server::cli::mtp_fetch::MtpFetchOptions;
 use crucible_server::cli::plugin_link::{self, PluginServeLineLink};
 use crucible_server::cli::uma_fit::{self, CheckpointFootprint, HostMemory, MemoryClass};
 use crucible_server::cli::zero_config;
+use crucible_server::dict;
+use crucible_server::pyval::ints;
 use crucible_server::sched::backend::{family_stop_ids, EngineConfig, Shared};
-use crucible_server::sched::batch_backend::ReadyCheck;
+use crucible_server::sched::batch::Batch;
+use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend, ReadyCheck};
+use crucible_server::sched::clock::FakeClock;
 use crucible_server::sched::clock::SystemClock;
-use crucible_server::sched::lines::CaptureSink;
+use crucible_server::sched::job::{JobParts, SchedJob};
+use crucible_server::sched::lines::{int_of, CaptureSink};
 use crucible_server::sched::link::EngineLink;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -206,32 +211,62 @@ fn plugin_link_discovers_glm5next_plugin_for_default_engine_target() {
 }
 
 #[test]
-fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
+fn glm_workspace_uses_the_largest_indexed_decay_or_gate_projection() {
+    let root = scratch("kda-rank");
+    write_glm53_ckpt(&root, 0);
+    let mut index = Vec::new();
+    for (layer, kind, rank) in [(0, "f", 128), (1, "g", 384), (2, "f", 256)] {
+        let name = format!("model.language_model.layers.{layer}.self_attn.{kind}_a_proj.weight");
+        let file = format!("weights-{layer}.safetensors");
+        index.push(format!(r#""{name}":"{file}""#));
+        let header = format!(r#"{{"{name}":{{"shape":[{rank},4096]}}}}"#);
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend_from_slice(header.as_bytes());
+        fs::write(root.join(file), data).unwrap();
+    }
+    fs::write(root.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{{}}}}}"#, index.join(",")))
+        .unwrap();
+    let fp = uma_fit::measure_checkpoint(&root);
+    assert_eq!(fp.glm5next_config.unwrap().max_kda_rank, 384);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     let cfg = Glm5NextConfig::flash_53(true);
     let weights_101_3g = (101.3 * (GIB as f64)) as u64;
     let slot_256k = memory_fit::glm5next_stream_bytes(&cfg, 262_144, true);
     let slot_524k = memory_fit::glm5next_stream_bytes(&cfg, 524_288, true);
 
-    // Exact match to C++ PlanGlm5NextSlotBytes (~1.76 GiB at 256K, ~3.44 GiB at 524K).
+    // Exact match to C++ ComputeGlm5NextDeviceStateAllocBytes (~1.76 GiB at 256K, ~3.44 GiB at 524K).
     assert!(slot_256k > (1.7 * GIB as f64) as u64 && slot_256k < (1.85 * GIB as f64) as u64);
     assert!(slot_524k > (3.35 * GIB as f64) as u64 && slot_524k < (3.55 * GIB as f64) as u64);
 
     let host_128 = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
-        mem_available_kb: Some(122 * KIB_PER_GIB),
+        mem_available_kb: Some(125 * KIB_PER_GIB),
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Full128G,
     };
-    let budget_128 = uma_fit::effective_budget_bytes(&host_128).unwrap();
+    let budget_128 = uma_fit::glm5next_budget_bytes(&host_128).unwrap();
     let reserve_11g = 11_264 * (1u64 << 20);
-    // 4 x 256K + 2 GiB cache and 2 x 524K + 2 GiB cache BOTH fit cleanly in 128 GB UMA!
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_ok());
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_ok());
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_ok());
+    // With vision enabled, the largest accepted image rules out a million tokens in total.
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_err()
+    );
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_err()
+    );
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_err()
+    );
     // 8 x 524K must be refused (exceeds 128 GB UMA!).
-    assert!(memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_err());
+    assert!(
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 8, 524_288, 2048, true).is_err()
+    );
 
     let fp = CheckpointFootprint {
+        mtp_window: 4096,
         weights_bytes: weights_101_3g,
         ple_bytes: 0,
         is_qwen4: false,
@@ -244,11 +279,15 @@ fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
         slot_256k_bytes: slot_256k,
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    assert_eq!(rec.streams, 4);
+    assert_eq!(rec.streams, 2);
     assert_eq!(rec.ctx, 262_144);
+    let tighter = HostMemory { mem_available_kb: Some(122 * KIB_PER_GIB), ..host_128.clone() };
+    assert_eq!(uma_fit::glm5next_budget_bytes(&tighter), Some(122 * GIB));
+    let reduced = uma_fit::recommend_defaults(&tighter, &fp, false).unwrap();
+    assert_eq!((reduced.streams, reduced.ctx), (1, 524_288));
     assert_eq!(rec.conversation_cache_mib, 2048);
 
-    // Zero-config accepts 4 x 256K and 2 x 524K on 128 GB UMA and refuses 8 x 524K OOM fail-closed.
+    // Explicit and inferred layouts must use the same grid and reserve.
     let ckpt = scratch("zcfg");
     write_glm53_ckpt(&ckpt, weights_101_3g);
     let ckpt_s = ckpt.to_string_lossy().into_owned();
@@ -258,12 +297,33 @@ fn uma_fit_proves_128gb_tight_headroom_slots_at_256k_and_524k() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    assert!(zero_config::prepare_serve_with(&argv_ok, None, &host_128, &hf, &mtp).is_ok());
+    let prepared = zero_config::prepare_serve_with(&argv_ok, None, &host_128, &hf, &mtp).unwrap();
+    assert!(prepared.argv.windows(2).any(|p| p == ["--mtp-window", "4096"]));
+    let mut disabled = argv_ok.clone();
+    disabled.push("--mtp-window=0".into());
+    let prepared = zero_config::prepare_serve_with(&disabled, None, &host_128, &hf, &mtp).unwrap();
+    assert_eq!(prepared.argv.iter().filter(|a| a.starts_with("--mtp-window")).count(), 1);
+    assert!(prepared.argv.contains(&"--mtp-window=0".to_string()));
 
-    let argv_oom: Vec<String> = ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "524288"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let prepare = |flags: &[&str]| {
+        let args =
+            ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
+        zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
+    };
+    assert!(prepare(&["--streams", "2", "--ctx", "1_048_576"]).is_err());
+    assert!(prepare(&["--streams=2", "--ctx=524288", "--vision"]).is_err());
+    assert!(prepare(&["--streams=2", "--ctx=262144", "--vision"]).is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520", "--mtp-window=0"])
+        .is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill", "4096", "--mtp-window", "0"]).is_err());
+    let tiny = HostMemory { mem_available_kb: Some(100 * KIB_PER_GIB), ..host_128.clone() };
+    let implicit = vec!["crucible-server".to_string(), ckpt_s.clone()];
+    assert!(zero_config::prepare_serve_with(&implicit, None, &tiny, &hf, &mtp).is_err());
+
+    let argv_oom: Vec<String> =
+        ["crucible-server", &ckpt_s, "--streams", "8", "--ctx", "524288"].iter().map(|s| s.to_string()).collect();
     let err = zero_config::prepare_serve_with(&argv_oom, None, &host_128, &hf, &mtp).unwrap_err();
     assert!(err.contains("GLM-5.3-Flash UMA memory fit refused"), "unexpected error: {err}");
 
@@ -349,6 +409,261 @@ fn find_glm5next_host_so() -> PathBuf {
         .unwrap_or_else(|| panic!("libcrucible_glm5next_host.so not found under {}", build_dir.display()))
 }
 
+
+// Lock the worker while driving its real admission and scheduling passes with a deterministic clock.
+fn with_glm_batch(tag: &str, run: impl FnOnce(&mut Batch, &FakeClock)) {
+    let ckpt = scratch(tag);
+    write_glm53_ckpt(&ckpt, 0);
+    let clock = Arc::new(FakeClock::at(100.0));
+    let options = BatchOptions {
+        checkpoint: ckpt.to_string_lossy().into_owned(),
+        context: 65_536,
+        streams: 4,
+        prefill: Some(2048),
+        prefill_interleave: 10,
+        conversation_cache_mib: 2048,
+        sink: Some(Arc::new(CaptureSink::default())),
+        clock: Some(clock.clone()),
+        ..BatchOptions::default()
+    };
+    let so = find_glm5next_host_so().with_file_name("libcrucible_glm5next_fixture.so");
+    let backend = BatchedEngineBackend::start_with_link(options, move |argv, _, observer| {
+        Ok(PluginServeLineLink::start(&so, Some("glm5next"), argv, observer)?)
+    })
+    .unwrap();
+    {
+        let mut batch = backend.state.lock().unwrap();
+        run(&mut batch, &clock);
+        for entry in batch.active.values() {
+            entry.job.cancel_job();
+        }
+        batch.cancelled().unwrap();
+        assert!(batch.active.is_empty());
+    }
+    backend.close().unwrap();
+    fs::remove_dir_all(ckpt).unwrap();
+}
+
+fn enqueue(batch: &Batch, payload: crucible_chat::Dict) -> Arc<SchedJob> {
+    let mut parts = JobParts::new(payload, 100.0);
+    parts.capacity = 128;
+    let job = SchedJob::from_parts(parts);
+    batch.shared.add_pending(job.ids_len());
+    assert!(batch.shared.jobs.put_nowait(job.clone()).is_ok());
+    job
+}
+
+#[test]
+fn glm_decoder_and_followup_cross_interleave_threshold() {
+    for rows in [299, 300, 2048, 32_768] {
+        with_glm_batch("threshold", |batch, clock| {
+            enqueue(batch, dict! {"ids" => ints(&[4, 5]), "max_tokens" => 32_i64});
+            assert!(batch.work_once().unwrap());
+            assert!(batch.work_once().unwrap());
+            assert_eq!(batch.active[&1].count, 2);
+            clock.advance(0.05);
+            enqueue(batch, dict! {"ids" => ints(&vec![7; rows]), "max_tokens" => 4_i64});
+            eprintln!("GLM follow-up: {rows} uncached rows");
+            assert!(batch.work_once().unwrap());
+            assert_eq!(batch.active[&2].prefilled, rows.min(2048) as i64);
+            assert_eq!(batch.active[&2].ready, rows <= 2048);
+            if rows > 2048 {
+                clock.advance(0.3);
+                assert!(batch.work_once().unwrap());
+                assert_eq!(batch.active[&1].count, 3);
+                for chunk in 2..=16 {
+                    assert!(batch.work_once().unwrap());
+                    assert_eq!(batch.active[&2].prefilled, chunk * 2048);
+                }
+            }
+            assert_eq!(batch.active[&2].count, 1);
+            for _ in 0..32 {
+                if batch.active.is_empty() {
+                    break;
+                }
+                assert!(batch.work_once().unwrap());
+            }
+            assert!(batch.active.is_empty());
+        });
+    }
+}
+
+const GRID: usize = 2048;
+
+fn branch(batch: &Batch, prefix: usize, suffix: usize, token: i64, tenant: char, cache: &str) -> Arc<SchedJob> {
+    let mut ids = vec![23; prefix];
+    ids.resize(prefix + suffix, token);
+    enqueue(
+        batch,
+        dict! {
+            "ids" => ints(&ids), "max_tokens" => 1_i64, "tenant" => tenant.to_string().repeat(64),
+            "cache_control" => cache
+        },
+    )
+}
+
+fn computed(batch: &mut Batch, jobs: &[Arc<SchedJob>]) -> (i64, Vec<i64>) {
+    for _ in 0..128 {
+        if !batch.work_once().unwrap() {
+            break;
+        }
+    }
+    assert!(batch.active.is_empty() && batch.waiting.is_empty());
+    let trace = batch.shared.trace.since(0.0);
+    let rows: i64 = trace.iter().filter(|e| e.op == "prefill").map(|e| e.rows.unwrap()).sum();
+    let hits: Vec<i64> = jobs
+        .iter()
+        .map(|job| {
+            let events = job.events.drain();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].get("event").and_then(Value::as_str), Some("token"));
+            let ids = job.payload["ids"].as_list().unwrap();
+            assert_eq!(int_of(events[0].get("id")), int_of(ids.last()));
+            assert_eq!(events[1].get("event").and_then(Value::as_str), Some("done"));
+            let cached = int_of(events[1].get("cached_tokens")).unwrap();
+            assert_eq!(int_of(events[1].get("prefill_tokens")), Some(job.ids_len() - cached));
+            cached
+        })
+        .collect();
+    let initial_opens = trace.iter().take_while(|e| e.op == "open").count();
+    eprintln!("initial opens={initial_opens} computed={rows} restored={hits:?}");
+    (rows, hits)
+}
+
+#[test]
+fn glm_cold_branches_share_complete_grid_rows() {
+    with_glm_batch("cold", |batch, _| {
+        let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 15 * GRID, GRID, t, 'a', "auto")).collect();
+        let (rows, hits) = computed(batch, &jobs);
+        assert_eq!(rows, 38_912);
+        assert_eq!(hits, [0, 30_720, 30_720, 30_720]);
+    });
+}
+
+#[test]
+fn glm_cold_shared_history_extends_a_short_system_mark() {
+    with_glm_batch("system-cut", |batch, _| {
+        let jobs: Vec<_> = (1..=4)
+            .map(|token| {
+                let mut ids = vec![23; 3 * GRID];
+                ids.resize(5 * GRID, token);
+                enqueue(
+                    batch,
+                    dict! {
+                        "ids" => ints(&ids), "max_tokens" => 1_i64, "shared_prefix_tokens" => 12_i64,
+                        "cache_prefix_tokens" => 10_230_i64, "cache_control" => "auto"
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(computed(batch, &jobs), (11 * GRID as i64, vec![0, 6144, 6144, 6144]));
+    });
+}
+
+#[test]
+fn glm_build_job_transmits_the_upgraded_shared_prefix() {
+    use crucible_server::request::Request;
+    use crucible_server::sched::backend::{build_job, SubmitOptions};
+
+    with_glm_batch("compact-cut", |batch, _| {
+        let options = SubmitOptions {
+            shared_prefix_tokens: Some(Value::Int(12)),
+            cache_prefix_tokens: Some(Value::Int(10_230)),
+            ..SubmitOptions::new()
+        };
+        let request = Request::new("completion", "crucible", 1, 0);
+        let jobs: Vec<_> = (1..=4)
+            .map(|token| {
+                let mut ids = vec![23; 3 * GRID];
+                ids.resize(5 * GRID, token);
+                let job = build_job(&batch.shared, &ids, &request, &options).unwrap();
+                batch.shared.add_pending(job.ids_len());
+                assert!(batch.shared.jobs.put_nowait(job.clone()).is_ok());
+                job
+            })
+            .collect();
+        // Only the upgraded wire mark can save row 6144. The ordinary frontier is at row 8192.
+        assert_eq!(computed(batch, &jobs), (22_528, vec![0, 6144, 6144, 6144]));
+    });
+}
+
+#[test]
+fn glm_cold_prefix_reassigns_after_cancellation() {
+    with_glm_batch("cancel-prefix", |batch, _| {
+        let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 15 * GRID, GRID, t, 'a', "auto")).collect();
+        for _ in 0..3 {
+            assert!(batch.work_once().unwrap());
+        }
+        assert_eq!(batch.active.len(), 1);
+        jobs[0].cancel_job();
+        let (rows, hits) = computed(batch, &jobs[1..]);
+        assert_eq!(rows, (3 + 15 + 3) * GRID as i64);
+        assert_eq!(hits, [0, 30_720, 30_720]);
+        assert_eq!(int_of(jobs[0].turn_get("cancel_prefill_tokens").as_ref()), Some(6144));
+    });
+}
+
+#[test]
+fn glm_cold_prefix_cancel_at_each_grid_boundary_releases_waiters() {
+    // Exercise every cancellation boundary, including before admission and after capture.
+    for stop in 0..=4 {
+        with_glm_batch("cancel-grid", |batch, _| {
+            let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 4 * GRID, GRID, t, 'a', "auto")).collect();
+            for _ in 0..stop {
+                assert!(batch.work_once().unwrap());
+            }
+            jobs[0].cancel_job();
+            jobs[1].cancel_job();
+            let (rows, hits) = computed(batch, &jobs[2..]);
+            let wasted = if stop == 4 { 0 } else { stop };
+            assert_eq!(rows, (wasted + 6) * GRID as i64);
+            assert_eq!(hits, [if stop == 4 { 8192 } else { 0 }, 8192]);
+            assert_eq!(batch.free_contexts.len(), 4);
+        });
+    }
+}
+
+#[test]
+fn glm_cold_prefix_does_not_hold_unrelated_or_bypass_requests() {
+    with_glm_batch("isolation", |batch, _| {
+        let jobs = [
+            branch(batch, 3 * GRID, GRID, 1, 'a', "auto"),
+            branch(batch, 3 * GRID, GRID, 2, 'b', "auto"),
+            branch(batch, 3 * GRID, GRID, 3, 'a', "bypass"),
+            branch(batch, 0, 4 * GRID, 4, 'a', "auto"),
+        ];
+        while batch.admit().unwrap() {}
+        assert_eq!(batch.active.len(), 4);
+        let (rows, hits) = computed(batch, &jobs);
+        assert_eq!(rows, 16 * GRID as i64);
+        assert_eq!(hits, [0; 4]);
+    });
+}
+
+#[test]
+fn glm_cold_unrelated_prompts_keep_four_opens_and_the_same_command_count() {
+    with_glm_batch("unrelated", |batch, _| {
+        let jobs: Vec<_> = (1..=4).map(|t| branch(batch, 0, 16 * GRID, t, 'a', "auto")).collect();
+        while batch.admit().unwrap() {}
+        assert_eq!(batch.active.len(), 4);
+        assert_eq!(computed(batch, &jobs), (131_072, vec![0; 4]));
+        assert_eq!(batch.shared.trace.since(0.0).len(), 4 + 4 * 16);
+    });
+}
+
+#[test]
+fn glm_cold_prefix_uses_only_complete_chunks_and_accepts_late_arrivals() {
+    with_glm_batch("partial", |batch, _| {
+        let a = branch(batch, 3 * GRID + 77, 2 * GRID, 1, 'a', "auto");
+        let b = branch(batch, 3 * GRID + 77, 2 * GRID, 2, 'a', "auto");
+        assert!(batch.work_once().unwrap());
+        let c = branch(batch, 3 * GRID + 77, 2 * GRID, 3, 'a', "auto");
+        let (rows, hits) = computed(batch, &[a, b, c]);
+        assert_eq!(rows, (3 + 3 * 2) * GRID as i64 + 3 * 77);
+        assert_eq!(hits, [0, 6144, 6144]);
+    });
+}
+
 #[test]
 fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     let so_path = find_glm5next_host_so();
@@ -394,6 +709,7 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         state_disk: false,
         stage_job: false,
         prefill_rows: None,
+        prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
         requested_layout: (2, 262_144, 0),
@@ -403,6 +719,9 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     };
     check.validate(&mut cfg, &ready).expect("ReadyCheck::validate must accept live glm5next ready event");
     assert_eq!(check.prefill_rows, Some(512));
+    let expected = memory_fit::glm5next_stream_bytes(&Glm5NextConfig::flash_53(true), 262_144, true);
+    assert_eq!(int_of(ready.get("slot_bytes")), Some(expected as i64));
+    assert!(!check.prefill_interleave);
     assert!(cfg.ping_op);
     assert_eq!(cfg.engine_line_bytes, Some(16_777_216));
 

@@ -327,44 +327,44 @@ class DraftQuantHead {
   // Scores n rows (1..kMaxStreams) of the transformed input xh ([n][kHidden] fp16, the block head group's xh):
   // logits [n][Vocabulary()] (coarse, the rescored blocks exact) and one choice per row. ids: draft_blocks_.
   // For n > kDraftQMaxRows (8), chunks on the same stream with zero host sync and zero extra kernel scratch.
-  void Score(const __half* xh, int n, float* logits, const int* ids, DraftChoice* choice) const {
+  void Score(const __half* xh, int n, float* logits, const int* ids, DraftChoice* choice, hipStream_t stream = nullptr) const {
     if (n < 1 || n > kMaxStreams) std::abort();
     for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
       const int chunk = std::min(kDraftQMaxRows, n - r0);
       const __half* xh_c = xh + (size_t)r0 * kHidden;
       float* log_c = logits + (size_t)r0 * V_;
       DraftChoice* ch_c = choice ? choice + r0 : nullptr;
-      Coarse(xh_c, chunk, log_c);
-      Rescore(xh_c, chunk);
-      Choose(chunk, log_c, ids, ch_c);
+      Coarse(xh_c, chunk, log_c, stream);
+      Rescore(xh_c, chunk, stream);
+      Choose(chunk, log_c, ids, ch_c, stream);
     }
   }
   // The three passes of Score, public for the stage times of tests/draft_quant_test.hip.
-  void Rescore(const __half* xh, int n) const {
+  void Rescore(const __half* xh, int n, hipStream_t stream = nullptr) const {
     LinJob base{};
     base.tiles = tiles_;
     base.xh = const_cast<__half*>(xh);
     base.I = kHidden;
     base.K = K_;
     const dim3 grid(kDraftQSplits, kDraftQBlocks, n);
-    if (K_ == 8) DraftQRescoreKernel<8><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
+    if (K_ == 8) DraftQRescoreKernel<8><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
 #ifdef QWEN4_MODEL_TARGET
-    else if (K_ == 7) DraftQRescoreKernel<7><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
-    else if (K_ == 4) DraftQRescoreKernel<4><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
-    else if (K_ == 3) DraftQRescoreKernel<3><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 7) DraftQRescoreKernel<7><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 4) DraftQRescoreKernel<4><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 3) DraftQRescoreKernel<3><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
 #endif
-    else if (K_ == 6) DraftQRescoreKernel<6><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
-    else if (K_ == 5) DraftQRescoreKernel<5><<<grid, 256>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 6) DraftQRescoreKernel<6><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
+    else if (K_ == 5) DraftQRescoreKernel<5><<<grid, 256, 0, stream>>>(base, maxima_, blocks_, chosen_, partial_);
     else std::abort();
   }
-  void Choose(int n, float* logits, const int* ids, DraftChoice* choice) const {
-    if (choice) DraftQChoiceKernel<true><<<n, 256>>>(partial_, chosen_, svh_, ids, V_, logits, choice);
-    else DraftQChoiceKernel<false><<<n, 256>>>(partial_, chosen_, svh_, ids, V_, logits, nullptr);
+  void Choose(int n, float* logits, const int* ids, DraftChoice* choice, hipStream_t stream = nullptr) const {
+    if (choice) DraftQChoiceKernel<true><<<n, 256, 0, stream>>>(partial_, chosen_, svh_, ids, V_, logits, choice);
+    else DraftQChoiceKernel<false><<<n, 256, 0, stream>>>(partial_, chosen_, svh_, ids, V_, logits, nullptr);
   }
   // The coarse pass alone (DraftQGemvKernel): logits and block maxima of n rows.
-  void Coarse(const __half* xh, int n, float* logits) const {
-    if (bits_ == 4) Launch<4>(xh, n, logits);
-    else Launch<2>(xh, n, logits);
+  void Coarse(const __half* xh, int n, float* logits, hipStream_t stream = nullptr) const {
+    if (bits_ == 4) Launch<4>(xh, n, logits, stream);
+    else Launch<2>(xh, n, logits, stream);
   }
   int Vocabulary() const { return V_; }
   int Bits() const { return bits_; }
@@ -418,14 +418,14 @@ class DraftQuantHead {
   }
 
   template <int BITS>
-  void Launch(const __half* xh, int n, float* logits) const {
+  void Launch(const __half* xh, int n, float* logits, hipStream_t stream) const {
     const auto* w = reinterpret_cast<const uint4*>(words_);
     const int rows = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
     const size_t lds = (size_t)rows * kHidden * sizeof(__half);
-    if (rows == 1) DraftQGemvKernel<BITS, 1><<<blocks_, 256, lds>>>(w, scales_, xh, n, V_, logits, maxima_);
-    else if (rows == 2) DraftQGemvKernel<BITS, 2><<<blocks_, 256, lds>>>(w, scales_, xh, n, V_, logits, maxima_);
-    else if (rows == 4) DraftQGemvKernel<BITS, 4><<<blocks_, 256, lds>>>(w, scales_, xh, n, V_, logits, maxima_);
-    else DraftQGemvKernel<BITS, 8><<<blocks_, 256, lds>>>(w, scales_, xh, n, V_, logits, maxima_);
+    if (rows == 1) DraftQGemvKernel<BITS, 1><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V_, logits, maxima_);
+    else if (rows == 2) DraftQGemvKernel<BITS, 2><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V_, logits, maxima_);
+    else if (rows == 4) DraftQGemvKernel<BITS, 4><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V_, logits, maxima_);
+    else DraftQGemvKernel<BITS, 8><<<blocks_, 256, lds, stream>>>(w, scales_, xh, n, V_, logits, maxima_);
   }
 
   int bits_, blocks_, cap_blocks_, V_, K_;

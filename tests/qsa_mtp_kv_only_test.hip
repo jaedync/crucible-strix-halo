@@ -113,6 +113,7 @@ void RunCase(int pos0, int R, bool pool_bf16, uint32_t seed) {
   DevBuf<int> sel(static_cast<size_t>(R) * kSelBlocks), nsel(R);
   DevBuf<float> scratch(QsaScratchFloats(R));
   DevBuf<unsigned> sync(2 * kKvHeads);
+  DevBuf<float> ctx_ref(static_cast<size_t>(R) * kQsaOutWidth), ctx_kv(kQsaOutWidth);
   DevBuf<__half> xh_ref(static_cast<size_t>(R) * kQsaOutWidth);
   DevBuf<__half> xh_kv(kQsaOutWidth);
 
@@ -164,7 +165,8 @@ void RunCase(int pos0, int R, bool pool_bf16, uint32_t seed) {
                                       : reinterpret_cast<QsaPoolElem*>(ref_pool_f32.p),
                  .raw_slots = raw_slots,
                  .pool_bf16 = pool_bf16};
-  const QsaArgs a_ref = make_args(ref_c, xh_ref.p, R, pos0);
+  QsaArgs a_ref = make_args(ref_c, xh_ref.p, R, pos0);
+  a_ref.context = ctx_ref.p;
   QsaPrepKernel<<<dim3(kQsaPrepUnits, R), 256>>>(a_ref);
   if (pool_bf16) QsaPoolKernel<QsaArgs, true><<<1, 256>>>(a_ref);
   else QsaPoolKernel<QsaArgs, false><<<1, 256>>>(a_ref);
@@ -206,6 +208,7 @@ void RunCase(int pos0, int R, bool pool_bf16, uint32_t seed) {
   LaunchQsaPrefillCache(a_kv, nullptr, true);
 
   QsaArgs a_last = make_args(kv_c, xh_kv.p, 1, pos0 + R - 1);
+  a_last.context = ctx_kv.p;
   a_last.k = k_dev.p + static_cast<size_t>(R - 1) * kQsaKvWidth;
   a_last.v = v_dev.p + static_cast<size_t>(R - 1) * kQsaKvWidth;
   a_last.idx = idx_dev.p + static_cast<size_t>(R - 1) * kQsaIdxWidth;
@@ -234,6 +237,10 @@ void RunCase(int pos0, int R, bool pool_bf16, uint32_t seed) {
     Check(std::memcmp(rp.data(), kp.data(), rp.size() * sizeof(float)) == 0, tag + " ik_pool f32 mismatch");
   }
 
+  const auto ref_ctx = ctx_ref.Get(), kv_ctx = ctx_kv.Get();
+  Check(std::memcmp(ref_ctx.data() + static_cast<size_t>(R - 1) * kQsaOutWidth, kv_ctx.data(),
+                    kQsaOutWidth * sizeof(float)) == 0, tag + " raw attention context");
+  for (auto count : sync.Get()) Check(count == 0, tag + " tail counter reset");
   const auto ref_out = xh_ref.Get(), kv_out = xh_kv.Get();
   const __half* ref_last = ref_out.data() + static_cast<size_t>(R - 1) * kQsaOutWidth;
   Check(std::memcmp(ref_last, kv_out.data(), kQsaOutWidth * sizeof(__half)) == 0,

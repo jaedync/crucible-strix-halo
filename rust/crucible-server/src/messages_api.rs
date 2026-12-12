@@ -13,7 +13,7 @@ use crate::pyval::{as_int, uuid4_hex};
 use crate::request::Request;
 use crate::wire::{Adapter, OutView, Sink, Wire};
 use crucible_chat::{pyjson, Dict, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const PATH: &str = "/v1/messages";
@@ -49,7 +49,10 @@ type R<T> = Result<T, ApiError>;
 
 /// key in FIELDS
 pub fn is_field(key: &str) -> bool {
-    GENERATION.contains(&key) || HINTS.contains(&key) || CONVERTED.contains(&key)
+    GENERATION.contains(&key)
+        || HINTS.contains(&key)
+        || CONVERTED.contains(&key)
+        || crate::api::sampling::adapter_field(key)
 }
 
 /// STOP_REASONS.get(reason, "end_turn")
@@ -103,7 +106,7 @@ pub fn chat_body(body: &Value) -> R<Value> {
     if let Some(first) = anthropic::unknown_fields(api, is_field).first() {
         return Err(ApiError::param(format!("{first} is not supported by /v1/messages."), first));
     }
-    let Some(max_tokens) = api.get("max_tokens") else {
+    let Some(max_tokens) = api.get("max_tokens").filter(|value| !value.is_null()) else {
         return Err(ApiError::param("max_tokens is required.", "max_tokens"));
     };
     refuse_blocks(api.get("messages"))?;
@@ -111,7 +114,8 @@ pub fn chat_body(body: &Value) -> R<Value> {
         api.iter().filter(|(k, _)| anthropic::is_field(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut result = anthropic::chat_dict(&converted)?;
     result.insert("max_tokens".into(), max_tokens.clone());
-    for name in ["temperature", "top_p", "top_k", "seed", "crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
+    crate::api::sampling::copy_controls(api, &mut result)?;
+    for name in ["crucible_ablate", "crucible_loop", "crucible_loop_passes"] {
         if let Some(value) = api.get(name).filter(|v| !v.is_null()) {
             result.insert(name.into(), value.clone());
         }
@@ -119,6 +123,12 @@ pub fn chat_body(body: &Value) -> R<Value> {
     if let Some(stops) = api.get("stop_sequences").filter(|v| !v.is_null()) {
         if stops.as_list().is_some_and(|l| l.len() > MAX_STOP_SEQUENCES) {
             return Err(ApiError::param("stop_sequences takes at most four strings.", "stop_sequences"));
+        }
+        if stops.as_list().is_none() || crate::stop::validate_stop(Some(stops)).is_err() {
+            return Err(ApiError::param(
+                "stop_sequences must be a list of nonempty UTF-8 strings, each at most 4096 bytes.",
+                "stop_sequences",
+            ));
         }
         result.insert("stop".into(), stops.clone());
     }
@@ -133,7 +143,7 @@ pub fn chat_body(body: &Value) -> R<Value> {
         if matches!(thinking.get("type"), Some(Value::Str(t)) if t == "enabled") {
             if let Some(budget) = thinking.get("budget_tokens") {
                 // the chat path closes the think block there
-                result.insert("max_thinking_tokens".into(), budget.clone());
+                crate::api::sampling::insert(&mut result, "max_thinking_tokens", budget)?;
             }
         }
     }
@@ -163,6 +173,11 @@ pub fn usage(chat_usage: &Value) -> Value {
         _ => 0,
     };
     let output = as_int(chat_usage.get("completion_tokens")).unwrap_or(0);
+    usage_counts(prompt, cached, output)
+}
+
+fn usage_counts(prompt: i64, cached: i64, output: i64) -> Value {
+    let cached = if (0..=prompt).contains(&cached) { cached } else { 0 };
     Value::Dict(dict! {"input_tokens" => prompt - cached, "output_tokens" => output,
     "cache_read_input_tokens" => cached, "cache_creation_input_tokens" => 0i64})
 }
@@ -201,6 +216,9 @@ pub struct MessagesSink {
     open: Option<(BlockKind, i64)>,
     /// The chat call index -> its block index.
     calls: HashMap<i64, i64>,
+    omit_thinking: bool,
+    buffered_tools: HashSet<String>,
+    pending_input: Option<String>,
     started: bool,
     reason: Value,
     counts: Value,
@@ -214,6 +232,9 @@ impl MessagesSink {
             count: 0,
             open: None,
             calls: HashMap::new(),
+            omit_thinking: false,
+            buffered_tools: HashSet::new(),
+            pending_input: None,
             started: false,
             reason: Value::Null,
             counts: Value::Dict(Dict::new()),
@@ -225,9 +246,15 @@ impl MessagesSink {
             return Ok(());
         }
         self.started = true;
+        // Clients that only read message_start need the same split as the final cumulative usage.
+        let turn = wire.first_turn();
+        let cached = match turn.get("opened_cached") {
+            Some(Value::Int(n)) => *n,
+            _ => 0,
+        };
         let message = dict! {"id" => self.id.as_str(), "type" => "message", "role" => "assistant",
         "model" => self.model.as_str(), "content" => Vec::<Value>::new(), "stop_reason" => Value::Null,
-        "stop_sequence" => Value::Null, "usage" => dict! {"input_tokens" => out.prompt_count, "output_tokens" => 0i64}};
+        "stop_sequence" => Value::Null, "usage" => usage_counts(out.prompt_count, cached, 0)};
         wire.event("message_start", &Value::Dict(dict! {"type" => "message_start", "message" => message}))?;
         wire.event("ping", &Value::Dict(dict! {"type" => "ping"}))
     }
@@ -243,7 +270,14 @@ impl MessagesSink {
     }
 
     fn close_block(&mut self, wire: &mut Wire) -> Res<()> {
-        if let Some((_, index)) = self.open.take() {
+        if let Some((kind, index)) = self.open.take() {
+            if kind == BlockKind::Thinking {
+                // Local reasoning is unsigned. Match the empty signature in the non-streaming reply.
+                self.delta(wire, index, dict! {"type" => "signature_delta", "signature" => ""})?;
+            }
+            if let Some(arguments) = self.pending_input.take().filter(|s| !s.is_empty()) {
+                self.delta(wire, index, dict! {"type" => "input_json_delta", "partial_json" => arguments})?;
+            }
             wire.event("content_block_stop", &Value::Dict(dict! {"type" => "content_block_stop", "index" => index}))?;
         }
         Ok(())
@@ -280,13 +314,17 @@ impl Sink for MessagesSink {
         let empty = Value::Dict(Dict::new());
         let delta = choice.get("delta").filter(|v| v.truthy()).unwrap_or(&empty);
         if let Some(reasoning) = delta.get("reasoning_content").filter(|v| v.truthy()) {
+            let first = !matches!(self.open, Some((BlockKind::Thinking, _)));
             let index = self.block(
                 wire,
                 BlockKind::Thinking,
                 dict! {"type" => "thinking", "thinking" => "",
                 "signature" => ""},
             )?;
-            self.delta(wire, index, dict! {"type" => "thinking_delta", "thinking" => reasoning.clone()})?;
+            if !self.omit_thinking || first {
+                let text = if self.omit_thinking { Value::str("") } else { reasoning.clone() };
+                self.delta(wire, index, dict! {"type" => "thinking_delta", "thinking" => text})?;
+            }
         }
         if let Some(content) = delta.get("content").filter(|v| v.truthy()) {
             let index = self.block(wire, BlockKind::Text, dict! {"type" => "text", "text" => ""})?;
@@ -303,13 +341,26 @@ impl Sink for MessagesSink {
             let function = call.get("function").filter(|v| v.truthy()).unwrap_or(&empty);
             if let Some(id) = call.get("id") {
                 let name = function.get("name").cloned().unwrap_or(Value::Null);
-                let block = dict! {"type" => "tool_use", "id" => id.clone(), "name" => name, "input" => Dict::new()};
+                let buffered = name.as_str().is_some_and(|n| self.buffered_tools.contains(n));
+                let block = dict! {"type" => "tool_use", "id" => id.clone(), "name" => name, "input" => Dict::new(),
+                "caller" => dict! {"type" => "direct"}};
                 let index = self.open_block(wire, BlockKind::ToolUse, block)?;
+                self.pending_input = buffered.then(String::new);
                 self.calls.insert(call_index, index);
             }
             if let Some(arguments) = function.get("arguments").filter(|v| v.truthy()) {
                 if let Some(&index) = self.calls.get(&call_index) {
-                    self.delta(wire, index, dict! {"type" => "input_json_delta", "partial_json" => arguments.clone()})?;
+                    if let Some(input) = &mut self.pending_input {
+                        input.push_str(
+                            arguments.as_str().ok_or_else(|| Fail::unexpected("TypeError", "tool arguments"))?,
+                        );
+                    } else {
+                        self.delta(
+                            wire,
+                            index,
+                            dict! {"type" => "input_json_delta", "partial_json" => arguments.clone()},
+                        )?;
+                    }
                 }
             }
         }
@@ -335,7 +386,8 @@ impl Sink for MessagesSink {
         let message = choice.get("message").unwrap_or(&null);
         let mut content = vec![];
         if let Some(reasoning) = message.get("reasoning_content").filter(|v| v.truthy()) {
-            content.push(Value::Dict(dict! {"type" => "thinking", "thinking" => reasoning.clone(), "signature" => ""}));
+            let text = if self.omit_thinking { Value::str("") } else { reasoning.clone() };
+            content.push(Value::Dict(dict! {"type" => "thinking", "thinking" => text, "signature" => ""}));
         }
         if let Some(text) = message.get("content").filter(|v| v.truthy()) {
             content.push(Value::Dict(dict! {"type" => "text", "text" => text.clone()}));
@@ -346,7 +398,7 @@ impl Sink for MessagesSink {
                 content.push(Value::Dict(dict! {"type" => "tool_use",
                 "id" => call.get("id").cloned().unwrap_or(Value::Null),
                 "name" => function.get("name").cloned().unwrap_or(Value::Null),
-                "input" => call_input(function.get("arguments").unwrap_or(&null))}));
+                "input" => call_input(function.get("arguments").unwrap_or(&null)), "caller" => dict! {"type" => "direct"}}));
             }
         }
         let (reason, matched) = stop_fields(choice.get("finish_reason").unwrap_or(&null), out);
@@ -371,8 +423,20 @@ impl Adapter for Messages {
         chat_body(body)
     }
     /// output(handler, service, request, prompt_ids): the sink of the request's CompletionResponse.
-    fn sink(&self, request: &Request, _api_body: &Value) -> Box<dyn Sink> {
-        Box::new(MessagesSink::new(&request.model))
+    fn sink(&self, request: &Request, api_body: &Value) -> Box<dyn Sink> {
+        let mut sink = MessagesSink::new(&request.model);
+        sink.omit_thinking =
+            api_body.get("thinking").and_then(|t| t.get("display")).and_then(Value::as_str) == Some("omitted");
+        if let Some(Value::List(tools)) = api_body.get("tools") {
+            for tool in tools {
+                if matches!(tool.get("eager_input_streaming"), Some(Value::Bool(false))) {
+                    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                        sink.buffered_tools.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        Box::new(sink)
     }
     fn error_body(&self, error: &ApiError) -> Value {
         error_body(error)
@@ -501,6 +565,8 @@ mod tests {
 
     #[test]
     fn max_tokens_is_required() {
+        let null = refused(&j(r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":null}"#));
+        assert_eq!(null.param.as_deref(), Some("max_tokens"));
         let error = refused(&j(r#"{"messages": [{"role": "user", "content": "x"}]}"#));
         assert_eq!((error.message.as_str(), error.param.as_deref()), ("max_tokens is required.", Some("max_tokens")));
         assert_eq!(
@@ -645,9 +711,131 @@ mod tests {
             "finish_reason": "tool_calls"}], "usage": {}}"#);
         let reply = sink.reply(&body, &view(1, None));
         let expected = j(r#"[{"type": "thinking", "thinking": "I add.", "signature": ""},
-            {"type": "tool_use", "id": "call_1", "name": "add", "input": {"a": 17, "b": 25}}]"#);
+            {"type": "tool_use", "id": "call_1", "name": "add", "input": {"a": 17, "b": 25}, "caller": {"type": "direct"}}]"#);
         assert!(py_eq(reply.get("content").expect("content"), &expected));
         assert_eq!(reply.get("stop_reason").and_then(Value::as_str), Some("tool_use"));
+    }
+
+    #[test]
+    fn thinking_display_controls_both_replies_and_closes_with_a_signature() {
+        let req = Request::new("chat", "m", 16, 0);
+        for (mode, visible) in [("summarized", "plan"), ("omitted", "")] {
+            let raw = base(&format!(r#", "thinking": {{"type":"adaptive","display":"{mode}"}}"#));
+            for converted in [chat_body(&raw), anthropic::chat_body(&raw)] {
+                assert!(matches!(converted.unwrap().get("enable_thinking"), Some(Value::Bool(true))));
+            }
+            let mut sink = adapter().sink(&req, &raw);
+            let out = view(2, None);
+            let reply =
+                sink.reply(&j(r#"{"choices":[{"message":{"reasoning_content":"plan","content":"ok"}}]}"#), &out);
+            let blocks = reply.get("content").unwrap().as_list().unwrap();
+            assert_eq!(blocks[0].get("thinking").and_then(Value::as_str), Some(visible));
+            assert_eq!(blocks[1].get("text").and_then(Value::as_str), Some("ok"));
+            let (mut wire, written) = wire();
+            for part in [r#"{"reasoning_content":"pl"}"#, r#"{"reasoning_content":"an"}"#, r#"{"content":"ok"}"#] {
+                sink.chunk(&mut wire, &chunk(&format!(r#"{{"choices":[{{"delta":{part}}}]}}"#)), &out).unwrap();
+            }
+            sink.done(&mut wire, &out).unwrap();
+            let ev = events(&written);
+            let deltas: Vec<_> = ev
+                .iter()
+                .filter(|(_, d)| as_int(d.get("index")) == Some(0))
+                .filter_map(|(_, d)| d.get("delta"))
+                .collect();
+            let text: Vec<_> = deltas.iter().filter_map(|d| d.get("thinking").and_then(Value::as_str)).collect();
+            assert_eq!(text.concat(), visible);
+            assert_eq!(text.len(), if visible.is_empty() { 1 } else { 2 });
+            assert!(py_eq(deltas.last().unwrap(), &j(r#"{"type":"signature_delta","signature":""}"#)));
+        }
+        assert!(
+            chat_body(&base(r#", "thinking":{"type":"enabled","budget_tokens":1024,"display":"summarized"}"#)).is_ok()
+        );
+        for choice in [r#"{"type":"disabled","display":"omitted"}"#, r#"{"type":"adaptive","display":"bad"}"#] {
+            assert_eq!(refused(&base(&format!(r#", "thinking":{choice}"#))).param.as_deref(), Some("thinking"));
+        }
+    }
+
+    #[test]
+    fn eager_input_streaming_is_per_tool_and_never_enters_the_prompt() {
+        let raw = base(
+            r#", "tools":[{"name":"one","eager_input_streaming":false},{"name":"two","eager_input_streaming":true}]"#,
+        );
+        let plain = base(r#", "tools":[{"name":"one"},{"name":"two"}]"#);
+        for convert in [chat_body, anthropic::chat_body] {
+            assert!(py_eq(&convert(&raw).unwrap(), &convert(&plain).unwrap()));
+        }
+        let bad = base(r#", "tools":[{"name":"one","eager_input_streaming":1}]"#);
+        assert_eq!(refused(&bad).param.as_deref(), Some("tools"));
+        let (mut wire, written) = wire();
+        let mut sink = adapter().sink(&Request::new("chat", "m", 16, 0), &raw);
+        let out = view(2, None);
+        for (index, name) in ["one", "two"].into_iter().enumerate() {
+            for args in ["{", "}"] {
+                let mut function = dict! {"arguments" => args};
+                let mut call = dict! {"index" => index};
+                if args == "{" {
+                    function.insert("name".into(), Value::str(name));
+                    call.insert("id".into(), Value::str(name));
+                }
+                call.insert("function".into(), Value::Dict(function));
+                let delta = dict! {"tool_calls" => vec![Value::Dict(call)]};
+                let body = dict! {"choices" => vec![Value::Dict(dict! {"delta" => delta})]};
+                sink.chunk(&mut wire, &body, &out).unwrap();
+                if index == 0 && args == "{" {
+                    assert!(!text(&written).contains("input_json_delta"));
+                }
+            }
+        }
+        sink.done(&mut wire, &out).unwrap();
+        let ev = events(&written);
+        let fragments: Vec<_> = ev.iter().filter_map(|(_, d)| d.get("delta")?.get("partial_json")?.as_str()).collect();
+        assert_eq!(fragments, ["{}", "{", "}"]);
+    }
+
+    #[test]
+    fn counts_accept_generation_hints_without_changing_the_prompt() {
+        let raw = base(
+            r#", "seed":5, "service_tier":"auto", "speed":"standard", "inference_geo":"us",
+                         "workspace_id":"local", "user_profile_id":"local", "cache_control":{"type":"ephemeral"}"#,
+        );
+        assert!(py_eq(&anthropic::chat_body(&raw).unwrap(), &anthropic::chat_body(&base("")).unwrap()));
+    }
+
+    #[test]
+    fn stop_sequences_must_be_a_list_of_strings() {
+        for stops in [r#""END""#, "{}", "[1]", r#"[""]"#] {
+            let error = refused(&base(&format!(r#", "stop_sequences":{stops}"#)));
+            assert_eq!(error.param.as_deref(), Some("stop_sequences"));
+            assert!(error.message.contains("stop_sequences"));
+        }
+    }
+
+    #[test]
+    fn stream_start_uses_the_first_jobs_cache_split() {
+        use crate::sched::job::SchedJob;
+        for cached in [0, 2, 5] {
+            let (mut wire, written) = wire();
+            for opened in [cached, 8] {
+                let job = SchedJob::new(Dict::new());
+                job.turn_set("opened_cached", Value::Int(opened));
+                wire.jobs.push(job);
+            }
+            let mut sink = MessagesSink::new("m");
+            let out = view(5, None);
+            sink.chunk(&mut wire, &chunk(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#), &out).unwrap();
+            let counts = dict! {"prompt_tokens" => 5, "completion_tokens" => 2,
+            "prompt_tokens_details" => dict! {"cached_tokens" => cached}};
+            sink.chunk(&mut wire, &dict! {"choices" => Vec::<Value>::new(), "usage" => counts}, &out).unwrap();
+            sink.done(&mut wire, &out).unwrap();
+            let ev = events(&written);
+            let first = ev[0].1.get("message").unwrap().get("usage").unwrap();
+            let last = ev[ev.len() - 2].1.get("usage").unwrap();
+            for u in [first, last] {
+                assert_eq!(as_int(u.get("input_tokens")), Some(5 - cached));
+                assert_eq!(as_int(u.get("cache_read_input_tokens")), Some(cached));
+                assert_eq!(as_int(u.get("cache_creation_input_tokens")), Some(0));
+            }
+        }
     }
 
     #[test]
@@ -686,7 +874,7 @@ mod tests {
         sink.done(&mut wire, &out).expect("done");
         let id = sink.id.clone();
         let expected = format!(
-            "event: message_start\ndata: {{\"type\": \"message_start\", \"message\": {{\"id\": \"{id}\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"crucible\", \"content\": [], \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {{\"input_tokens\": 1, \"output_tokens\": 0}}}}}}\n\n\
+            "event: message_start\ndata: {{\"type\": \"message_start\", \"message\": {{\"id\": \"{id}\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"crucible\", \"content\": [], \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {{\"input_tokens\": 1, \"output_tokens\": 0, \"cache_read_input_tokens\": 0, \"cache_creation_input_tokens\": 0}}}}}}\n\n\
 event: ping\ndata: {{\"type\": \"ping\"}}\n\n\
 event: content_block_start\ndata: {{\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {{\"type\": \"text\", \"text\": \"\"}}}}\n\n\
 event: content_block_delta\ndata: {{\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {{\"type\": \"text_delta\", \"text\": \"Hel\"}}}}\n\n\
@@ -722,7 +910,15 @@ event: message_stop\ndata: {{\"type\": \"message_stop\"}}\n\n"
             .collect();
         let kinds: Vec<&str> = starts.iter().filter_map(|b| b.get("type").and_then(Value::as_str)).collect();
         assert_eq!(kinds, ["thinking", "text", "tool_use"]);
-        assert!(py_eq(starts[2], &j(r#"{"type": "tool_use", "id": "call_1", "name": "add", "input": {}}"#)));
+        let first_stop = events.iter().position(|(kind, _)| kind == "content_block_stop").unwrap();
+        let (kind, signature) = &events[first_stop - 1];
+        assert_eq!(kind, "content_block_delta");
+        assert_eq!(as_int(signature.get("index")), Some(0));
+        assert!(py_eq(signature.get("delta").unwrap(), &j(r#"{"type":"signature_delta","signature":""}"#)));
+        assert!(py_eq(
+            starts[2],
+            &j(r#"{"type": "tool_use", "id": "call_1", "name": "add", "input": {}, "caller": {"type": "direct"}}"#)
+        ));
         let partial: String = events
             .iter()
             .filter_map(|(_, d)| d.get("delta").and_then(|x| x.get("partial_json")).and_then(Value::as_str))

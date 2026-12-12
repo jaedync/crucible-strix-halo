@@ -91,7 +91,48 @@ static Inkling2MtpWeights BuildSyntheticMtpWeights(const Inkling2MtpGeometry& g)
   return w;
 }
 
+static void CheckRollback() {
+  const auto& g = kInkling2Tiny;
+  Inkling2DeviceState state(g, 32), other(g, 32);
+  Inkling2DeviceRollbackBuffer journal(g, 9);
+  for (int start : {0, g.sliding_window - 1, 2 * g.sliding_window + 1}) {
+    for (int rows : {1, 3, 9}) {
+      state.pos = start;
+      const size_t row_bytes = size_t(g.kv_heads) * g.head_dim * sizeof(float);
+      std::vector<unsigned char> original(state.kv_pool_bytes), restored(state.kv_pool_bytes);
+      for (size_t i = 0; i < original.size(); ++i) original[i] = static_cast<unsigned char>(i * 17 + i / 127);
+      HIP_OK(hipMemcpy(state.kv_arena.base, original.data(), original.size(), hipMemcpyHostToDevice));
+      HIP_OK(hipMemset(state.conv_arena.base, 42, state.conv_pool_bytes));
+      journal.Capture(state, rows);
+      for (auto& slot : state.kv) {
+        if (!slot.is_sliding) continue;
+        for (int i = 0; i < rows; ++i) {
+          const size_t off = size_t((start + i) % slot.capacity) * row_bytes / sizeof(float);
+          HIP_OK(hipMemset(slot.k + off, 7, row_bytes));
+          HIP_OK(hipMemset(slot.v + off, 8, row_bytes));
+        }
+      }
+      HIP_OK(hipMemset(state.conv_arena.base, 9, state.conv_pool_bytes));
+      state.pos += rows;
+      other.pos = state.pos;
+      AssertThrows<std::logic_error>([&] { journal.RestorePreVerify(other); });
+      journal.RestorePreVerify(state);
+      assert(state.pos == start);
+      HIP_OK(hipMemcpy(restored.data(), state.kv_arena.base, restored.size(), hipMemcpyDeviceToHost));
+      assert(original == restored);
+      restored.resize(state.conv_pool_bytes);
+      HIP_OK(hipMemcpy(restored.data(), state.conv_arena.base, restored.size(), hipMemcpyDeviceToHost));
+      assert(std::all_of(restored.begin(), restored.end(), [](auto x) { return x == 42; }));
+      state.pos += rows;
+      AssertThrows<std::logic_error>([&] { journal.RestorePreVerify(state); });
+    }
+  }
+  state.pos = 31;
+  AssertThrows<std::out_of_range>([&] { journal.Capture(state, 2); });
+}
+
 int main() {
+  CheckRollback();
   const auto& g = kInkling2TinyMtp;
   const Inkling2MtpWeights w = BuildSyntheticMtpWeights(g);
   const Inkling2MtpDeviceWeights dw = UploadInkling2MtpDenseWeights(w);
@@ -159,6 +200,22 @@ int main() {
   const MtpProposal p_gpu_inc = ProposeMtpBlockGpu(
       dw, gpu_inc, /*anchor_token_id=*/5, d_embed + size_t(5) * size_t(g.hidden), unembed_ref, softcap, gpu_ws);
 
+  // A shorter request still uses the full bidirectional block, but only the requested Markov prefix.
+  for (int depth = 1; depth < g.block_size; ++depth) {
+    const auto prefix = ProposeMtpBlockGpu(dw, gpu_bulk, 5, d_embed + 5 * g.hidden,
+                                           unembed_ref, softcap, gpu_ws, nullptr, false, nullptr, depth);
+    assert(prefix.step_logits.empty());
+    assert(prefix.draft_tokens.size() == size_t(depth));
+    assert(std::equal(prefix.draft_tokens.begin(), prefix.draft_tokens.end(), p_gpu_bulk.draft_tokens.begin()));
+  }
+  Inkling2MtpDeviceState resident(g, 32);
+  Inkling2MtpDeviceWorkspace tap_ws(g, n_tok);
+  HIP_OK(hipMemcpy(tap_ws.taps, taps.data(), taps.size() * sizeof(float), hipMemcpyHostToDevice));
+  WarmMtpContextGpu(dw, tap_ws.taps, n_tok, resident, tap_ws);
+  auto from_device = ProposeMtpBlockGpu(dw, resident, 5, d_embed + 5 * g.hidden, unembed_ref, softcap, tap_ws);
+  assert(from_device.step_logits == p_gpu_bulk.step_logits);
+  assert(from_device.final_rnn_state == p_gpu_bulk.final_rnn_state);
+  AssertThrows<std::out_of_range>([&] { WarmMtpContextGpu(dw, tap_ws.taps, n_tok + 1, resident, tap_ws); });
   assert(p_gpu_bulk.draft_tokens == p_cpu.draft_tokens);
   assert(p_gpu_inc.draft_tokens == p_cpu.draft_tokens);
 

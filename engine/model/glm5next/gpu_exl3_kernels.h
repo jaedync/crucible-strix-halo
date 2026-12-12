@@ -312,10 +312,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3FusedGemvKernel(
   }
 }
 
-// Zero-barrier L0/L1-cached bit-exact EXL3 GEMV body for R in {8, 12, 16} (n_valid <= R) with PF = 4:
-// Uses 0 B static LDS and ZERO K-loop barriers (xh is uniform-broadcast across all 8 waves in L0/L1/L2!),
-// reads EXL3 weights ONCE across all n_valid rows (5..16), and executes the exact same DecodeLane + Dot2 +
-// shfl_xor order as R=1!
+// Keep the R=1 DecodeLane, Dot2 and shuffle order across all valid rows. In the 16-row
+// K6 body, share activation loads across waves instead of serializing them in the dot loop.
 template <int K, int R>
 __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
     const uint32_t* tiles, const __half* xh, float* partial,
@@ -358,7 +356,27 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
     __builtin_amdgcn_sched_barrier(0);
   }
 
+  constexpr bool stage_x = K == 6 && R == 16;
+  constexpr int width = PF * 8;  // Four tiles of 16 halves per row.
+  static_assert(!stage_x || R % 8 == 0);
+  __shared__ uint32_t slots[2][R][width];
+  auto prefetch = [&](int bank, int base) {
+    const int col = threadIdx.x % width;
+#pragma unroll
+    for (int group = 0; group < R / 8; ++group) {
+      const int r = threadIdx.x / width + 8 * group;
+      const int src = r < n_valid ? r : 0;
+      slots[bank][r][col] = xg[static_cast<size_t>(src) * full_words + (a0 + base) * 8 + col];
+    }
+  };
+  if constexpr (stage_x) prefetch(0, 0);
   for (int base = 0; base < span; base += PF) {
+    const int bank = (base / PF) & 1;
+    if constexpr (stage_x) {
+      // One local fence publishes the new rows and retires readers of the other bank.
+      crucible::GemmGroupSync();
+      if (base + PF < span) prefetch(bank ^ 1, base + PF);
+    }
 #pragma unroll
     for (int f = 0; f < PF; ++f) {
       __half2 P[4];
@@ -373,10 +391,16 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
       const int x_col = (a0 + base + f) * 8 + q;
 #pragma unroll
       for (int r = 0; r < R; ++r) {
-        const int rr = (r < n_valid) ? r : 0;
-        const size_t xoff = static_cast<size_t>(rr) * static_cast<size_t>(full_words) + static_cast<size_t>(x_col);
-        const uint32_t xa = xg[xoff];
-        const uint32_t xb = xg[xoff + 4u];
+        uint32_t xa, xb;
+        if constexpr (stage_x) {
+          xa = slots[bank][r][f * 8 + q];
+          xb = slots[bank][r][f * 8 + q + 4];
+        } else {
+          const int rr = (r < n_valid) ? r : 0;
+          const size_t xoff = static_cast<size_t>(rr) * full_words + x_col;
+          xa = xg[xoff];
+          xb = xg[xoff + 4u];
+        }
         const __half2 ha = *reinterpret_cast<const __half2*>(&xa);
         const __half2 hb = *reinterpret_cast<const __half2*>(&xb);
         acc[r][0] = crucible::Dot2(P[0], ha, acc[r][0]);
@@ -410,8 +434,7 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
   }
 }
 
-// Zero-barrier L0-cached bit-exact EXL3 GEMV + fused atomic Out for R in {8, 12, 16} (n_valid <= R, integer K=2..8).
-// Reads EXL3 weights ONCE across all n_valid rows (5..16) with 0 B input LDS and SCRATCH=0!
+// Fused atomic output keeps all 5 to 16 rows on the same weight sweep.
 // Grid: (out_dim/128, S), Block: 256.
 template <int R>
 __global__ void __launch_bounds__(256) Glm5NextExl3StreamGemvKernel(
@@ -1446,7 +1469,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDedupSmallBatchKernel(
 
 // Device helper: reads one EXL3 matrix (half-integer K=25/35 or integer K=2..8) ONCE for R scattered tk rows
 // with K-splitting S, preserving 100% bit-identical FP32 tile/Dot2/warp-reduce order vs R=1 with the same S!
-template <int K, int R>
+template <int K, int R, bool Scheduled = false>
 __device__ __forceinline__ void Glm5NextMoeDedupExl3Body(
     const uint32_t* tiles, const __half* xh_base, float* partial_base,
     int in_dim, int out_dim, int g, int s, int S, const int (&tk_rows)[R], int n_valid, uint32_t* xs,
@@ -1557,7 +1580,8 @@ __device__ __forceinline__ void Glm5NextMoeDedupExl3Body(
           const uint32_t w1 = t_ptr[d1];
           const uint32_t w2 = kNeedW2 ? t_ptr[d2] : 0u;
           __half2 P[4];
-          crucible::DecodeLane<K, crucible::kMulMode, crucible::kCbMul1>(w0, w1, w2, win.shift, P);
+          if constexpr (Scheduled) Glm5NextTileDecodeSched<K>(w0, w1, w2, win.shift, P);
+          else crucible::DecodeLane<K, crucible::kMulMode, crucible::kCbMul1>(w0, w1, w2, win.shift, P);
 #pragma unroll
           for (int r = 0; r < R; ++r) {
             const uint32_t* xr = xs_cur + (r * 16 + f) * 8;
@@ -1644,18 +1668,19 @@ done_dots:
 }
 
 // Deduplicated half-integer MoE EXL3 GEMV (K=25, K=35) with coalesced b64 + double-buffered streaming xs:
-// MAX_R = 4 (T <= 4): 18 KiB static LDS -> 3 WGs/CU on gfx1151!
-// MAX_R = 8 (T = 5..16): 22 KiB static LDS -> 2 WGs/CU, reads each expert ONCE for up to 8 tokens!
+// MAX_R = 4 uses 14 KiB for K25Only and 18 KiB for mixed widths.
+// MAX_R = 8 uses 18 KiB for K25Only and 22 KiB for mixed widths.
 // Grid: (out_dim/128, max_buckets * S, is_down ? 1 : 2), Block: 256. SCRATCH=0.
-template <int MAX_R = 8>
+template <int MAX_R = 8, bool K25Only = false>
 __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
     const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeDedupBucket* __restrict__ buckets,
     const int* __restrict__ d_n_uniq, const __half* __restrict__ xh_a, const __half* __restrict__ xh_b,
     float* __restrict__ partial_a, float* __restrict__ partial_b, int in_dim, int out_dim, int is_down, int S = 1) {
   static_assert(MAX_R == 4 || MAX_R == 8);
   extern __shared__ uint32_t xs[];
-  alignas(16) __shared__ uint32_t s_wt[8 * 16 * 28];          // 14 KiB coalesced tile buffer
-  alignas(16) __shared__ uint32_t s_xs[2 * MAX_R * 128];      // 4 KiB (MAX_R=4 -> 3 WG/CU) or 8 KiB (MAX_R=8 -> 2 WG/CU)
+  // Homogeneous 2.5-bit layers need only 10 KiB for weights. Keep both activation slots.
+  alignas(16) __shared__ uint32_t s_wt[8 * 16 * (K25Only ? 20 : 28)];
+  alignas(16) __shared__ uint32_t s_xs[2 * MAX_R * 128];
   const int g = static_cast<int>(blockIdx.x);
   const int u = static_cast<int>(blockIdx.y) / S;
   const int s = static_cast<int>(blockIdx.y) - u * S;
@@ -1664,7 +1689,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
   const int e = __builtin_amdgcn_readfirstlane(buckets[u].e);
   const Glm5NextLinearRef lin = is_down ? experts[e].down : (z == 0 ? experts[e].gate : experts[e].up);
   const int lk = __builtin_amdgcn_readfirstlane(lin.k);
-  if (lk != 25 && lk != 35) return;
+  if (lk != 25 && (K25Only || lk != 35)) return;
 
   const __half* xh_base = (z == 0) ? xh_a : xh_b;
   float* part_base = (z == 0) ? partial_a : partial_b;
@@ -1681,11 +1706,11 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
     const int rem = cnt - r0;
     if (rem == 1) {
       const int rows1[1] = {__builtin_amdgcn_readfirstlane(tks[r0])};
-      if (lk == 25) Glm5NextMoeDedupExl3Body<25, 1>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows1, 1, xs, wt_w, xs_st);
+      if (K25Only || lk == 25) Glm5NextMoeDedupExl3Body<25, 1, K25Only>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows1, 1, xs, wt_w, xs_st);
       else Glm5NextMoeDedupExl3Body<35, 1>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows1, 1, xs, wt_w, xs_st);
     } else if (rem == 2) {
       const int rows2[2] = {__builtin_amdgcn_readfirstlane(tks[r0]), __builtin_amdgcn_readfirstlane(tks[r0 + 1])};
-      if (lk == 25) Glm5NextMoeDedupExl3Body<25, 2>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows2, 2, xs, wt_w, xs_st);
+      if (K25Only || lk == 25) Glm5NextMoeDedupExl3Body<25, 2, K25Only>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows2, 2, xs, wt_w, xs_st);
       else Glm5NextMoeDedupExl3Body<35, 2>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows2, 2, xs, wt_w, xs_st);
     } else if (rem <= 4 || step_r == 4) {
       const int nv = (rem < 4) ? rem : 4;
@@ -1696,7 +1721,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
           __builtin_amdgcn_readfirstlane(tks[r0 + 2]),
           (nv > 3) ? __builtin_amdgcn_readfirstlane(tks[r0 + 3]) : r_a,
       };
-      if (lk == 25) Glm5NextMoeDedupExl3Body<25, 4>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows4, nv, xs, wt_w, xs_st);
+      if (K25Only || lk == 25) Glm5NextMoeDedupExl3Body<25, 4, K25Only>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows4, nv, xs, wt_w, xs_st);
       else Glm5NextMoeDedupExl3Body<35, 4>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows4, nv, xs, wt_w, xs_st);
     } else if constexpr (MAX_R == 8) {
       const int nv = (rem < 8) ? rem : 8;
@@ -1711,7 +1736,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDedupHalfGemvKernel(
           (nv > 6) ? __builtin_amdgcn_readfirstlane(tks[r0 + 6]) : r_a,
           (nv > 7) ? __builtin_amdgcn_readfirstlane(tks[r0 + 7]) : r_a,
       };
-      if (lk == 25) Glm5NextMoeDedupExl3Body<25, 8>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows8, nv, xs, wt_w, xs_st);
+      if (K25Only || lk == 25) Glm5NextMoeDedupExl3Body<25, 8, K25Only>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows8, nv, xs, wt_w, xs_st);
       else Glm5NextMoeDedupExl3Body<35, 8>(lin.tiles, xh_base, part_base, in_dim, out_dim, g, s, S, rows8, nv, xs, wt_w, xs_st);
     }
   }
@@ -1959,8 +1984,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedInKernel(
 // Zero-sync device-side token-grouped WMMA task builder (eliminates ALL CopyHostToDeviceSync stalls per prefill!).
 // Buckets topk_ids[0..tc*K-1] by expert_id in LDS, saves per-expert starts/counts into out_counts[6..6+2*E-1] for
 // direct-packed GroupedIn/GroupedMid, and emits 256-row x 128-col WMMA tasks into 6 fixed slices:
-//   [0:guh_lo (<=64 rows, low-VGPR Half4W64), 1:guh_hi (65..256 rows, Half4W128 + L2 2-pass), 2:gui,
-//    3:dnh_lo (<=64 rows, low-VGPR Half4W64), 4:dnh_hi (65..256 rows, Half4W128 + L2 2-pass), 5:dni].
+//   [0:guh_lo, 1:guh_hi, 2:gui, 3:dnh_lo, 4:dnh_hi, 5:dni].
+// Short groups use four waves. Long groups use eight waves to overlap K steps.
 // Grid: 1 block, Block: 256 threads. SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     const int* __restrict__ topk_ids, const Glm5NextDeviceExpert* __restrict__ experts,
@@ -2036,14 +2061,14 @@ __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     const bool u_half = (ex.up.k == 25 || ex.up.k == 35);
     const bool d_half = (ex.down.k == 25 || ex.down.k == 35);
     const int n_m = (cnt + kGlm5NextMoeTaskRowSpan - 1) / kGlm5NextMoeTaskRowSpan;
-    const int n_lo = (((cnt - 1) & (kGlm5NextMoeTaskRowSpan - 1)) < 64) ? 1 : 0;
+    const int n_lo = (((cnt - 1) & (kGlm5NextMoeTaskRowSpan - 1)) < kGlm5NextMoeShortRows) ? 1 : 0;
     const int n_hi = n_m - n_lo;
 
     int pos_dnh_lo = (d_half && n_lo > 0) ? atomicAdd(&out_counts[3], n_lo * dn_cols) : 0;
     int pos_dnh_hi = (d_half && n_hi > 0) ? atomicAdd(&out_counts[4], n_hi * dn_cols) : 0;
     int pos_dni = !d_half ? atomicAdd(&out_counts[5], n_m * dn_cols) : 0;
     for (int m0 = 0; m0 < cnt; m0 += kGlm5NextMoeTaskRowSpan) {
-      const bool is_lo = (cnt - m0 <= 64);
+      const bool is_lo = (cnt - m0 <= kGlm5NextMoeShortRows);
       for (int b0 = 0; b0 < n_b_dn; b0 += 8) {
         const Glm5NextMoeWmmaTask task{e, row0, cnt, m0, b0};
         if (d_half) {
@@ -2061,7 +2086,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeBuildGroupedTasksKernel(
     int pos_guh_hi = (any_gu_half && n_hi > 0) ? atomicAdd(&out_counts[1], n_hi * gu_cols) : 0;
     int pos_gui = any_gu_int ? atomicAdd(&out_counts[2], n_m * gu_cols) : 0;
     for (int m0 = 0; m0 < cnt; m0 += kGlm5NextMoeTaskRowSpan) {
-      const bool is_lo = (cnt - m0 <= 64);
+      const bool is_lo = (cnt - m0 <= kGlm5NextMoeShortRows);
       for (int b0 = 0; b0 < n_b_gu; b0 += 8) {
         const Glm5NextMoeWmmaTask task{e, row0, cnt, m0, b0};
         if (any_gu_half) {
@@ -2109,70 +2134,83 @@ __device__ __forceinline__ void Glm5NextMoeHalf4W64Dispatch(
   }
 }
 
-// High-M RM=5..8 dispatch (65..128 rows single-pass WT_CACHE=4, or 129..256 rows 2-pass L2-cached WT_CACHE=0!).
-// Eliminates ~110 split experts re-reading weights twice from DRAM at --prefill 4096 while keeping 0 spills!
-template <int K>
-__device__ __forceinline__ void Glm5NextMoeHalf4W128Dispatch(
-    const uint32_t* tiles, const __half* x_ptr, const __half* svh_u, __half* dst_ptr,
-    int in_dim, int out_dim, int M, int m0, int b0, float* stage) {
-  uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
-  const int rem = M - m0;
-  if (rem > 128) {
-    // Pass 1 (rows m0..m0+127): WT_CACHE=0 caches this 80..224 KiB EXL3 column strip in 4 MiB L2!
-    {
-      crucible::GemmF8 acc[2 * 8];
-      Glm5NextMoeWindowBody<K, 8, 2, 0>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
-      Glm5NextStoreFused128<8, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
-    }
-    __syncthreads();
-    // Pass 2 (rows m0+128..min(M, m0+256)-1): WT_CACHE=0 hits 100% in L2 with ZERO extra DRAM weight reads!
-    const int m0_2 = m0 + 128;
-    const int live2 = min(8, (M - m0_2 + 15) / 16);
-    if (live2 <= 2) {
-      crucible::GemmF8 acc[2 * 2];
-      Glm5NextMoeWindowBody<K, 2, 2, 0>(tiles, x_ptr, in_dim, out_dim, M, m0_2, b0, ws, acc);
-      Glm5NextStoreFused128<2, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0_2, b0, stage);
-    } else if (live2 <= 4) {
-      crucible::GemmF8 acc[2 * 4];
-      Glm5NextMoeWindowBody<K, 4, 2, 0>(tiles, x_ptr, in_dim, out_dim, M, m0_2, b0, ws, acc);
-      Glm5NextStoreFused128<4, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0_2, b0, stage);
-    } else if (live2 <= 6) {
-      crucible::GemmF8 acc[2 * 6];
-      Glm5NextMoeWindowBody<K, 6, 2, 0>(tiles, x_ptr, in_dim, out_dim, M, m0_2, b0, ws, acc);
-      Glm5NextStoreFused128<6, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0_2, b0, stage);
-    } else {
-      crucible::GemmF8 acc[2 * 8];
-      Glm5NextMoeWindowBody<K, 8, 2, 0>(tiles, x_ptr, in_dim, out_dim, M, m0_2, b0, ws, acc);
-      Glm5NextStoreFused128<8, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0_2, b0, stage);
-    }
-    return;
+// Eight waves each keep one 16-column fragment. This leaves space for the next packed
+// activation and two weight windows without changing the WMMA accumulation order.
+template <int K, int RM>
+__device__ __forceinline__ void Glm5NextMoePipeline(
+    const uint32_t* tiles, const __half* x, const __half* svh, __half* y,
+    int in_dim, int out_dim, int rows, int m0, int b0, float* stage) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  static_assert(crucible::IsHalfK(K) && RM >= 1 && RM <= 8);
+  static_assert(8 * crucible::kGemmWaveWords <= 16 * 132);
+  constexpr int words = crucible::TileDwords(K);
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int steps = in_dim / 16;
+  const crucible::LaneWindow<K> win(lane);
+  const auto weights = crucible::StreamRsrc(
+      Glm5NextUniformPtr(tiles) + size_t(b0 + wave) * steps * words, steps * words * 4);
+  const uint32_t bytes = static_cast<uint32_t>(rows) * in_dim * sizeof(__half);
+  const auto input = crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(Glm5NextUniformPtr(x)), bytes);
+  auto* scratch = reinterpret_cast<uint32_t*>(stage) + wave * crucible::kGemmWaveWords;
+  auto fetch = [&](int a, uint32_t (&w)[3]) {
+    const int off = a * words * 4;
+    w[0] = __builtin_amdgcn_raw_buffer_load_b32(weights, win.d0 * 4, off, 0);
+    w[1] = __builtin_amdgcn_raw_buffer_load_b32(weights, ((win.d0 + 1) % words) * 4, off, 0);
+    w[2] = K == 25 ? 0u : __builtin_amdgcn_raw_buffer_load_b32(weights, ((win.d0 + 2) % words) * 4, off, 0);
+  };
+  uint32_t raw[2][3], offsets[RM];
+  fetch(0, raw[0]);
+  fetch(1, raw[1]);
+  crucible::GemmF8 acc[RM] = {};
+  crucible::GemmH16 af[RM];
+#pragma unroll
+  for (int r = 0; r < RM; ++r) {
+    const int row = m0 + r * 16 + (lane & 15);
+    offsets[r] = row < rows ? static_cast<uint32_t>(row) * 32u : bytes;
+    af[r] = crucible::GemmAFragment<false>(input, offsets[r], 0, nullptr, 0, rows * 32);
   }
-  const int live = min(8, (rem + 15) / 16);
-  switch (live) {
-    case 5: {
-      crucible::GemmF8 acc[2 * 5];
-      Glm5NextMoeWindowBody<K, 5, 2, 4>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
-      Glm5NextStoreFused128<5, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
-      break;
+  // Grouped projections require in_dim % 128 == 0. Raw-buffer bounds zero the final
+  // speculative refills. Refill each register after its last use to avoid a VMEM drain.
+  for (int a = 0; a < steps; a += 2) {
+#pragma unroll
+    for (int d = 0; d < 2; ++d) {
+      __half2 p[4];
+      Glm5NextTileDecodeSched<K>(raw[d][0], raw[d][1], raw[d][2], win.shift, p);
+      crucible::GemmNativeStore(p, scratch, lane);
+      __builtin_amdgcn_sched_barrier(0);
+      fetch(a + d + 2, raw[d]);
+      __builtin_amdgcn_sched_barrier(0);
+      crucible::GemmWaveSync();
+      const auto bf = crucible::GemmStoredFragment(scratch, lane);
+#pragma unroll
+      for (int r = 0; r < RM; ++r) {
+        acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[r], bf, acc[r]);
+        __builtin_amdgcn_sched_barrier(0);
+        af[r] = crucible::GemmAFragment<false>(input, offsets[r], a + d + 1, nullptr, 0, rows * 32);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      crucible::GemmWaveSync();
     }
-    case 6: {
-      crucible::GemmF8 acc[2 * 6];
-      Glm5NextMoeWindowBody<K, 6, 2, 4>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
-      Glm5NextStoreFused128<6, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
-      break;
-    }
-    case 7: {
-      crucible::GemmF8 acc[2 * 7];
-      Glm5NextMoeWindowBody<K, 7, 2, 4>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
-      Glm5NextStoreFused128<7, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
-      break;
-    }
-    default: {
-      crucible::GemmF8 acc[2 * 8];
-      Glm5NextMoeWindowBody<K, 8, 2, 4>(tiles, x_ptr, in_dim, out_dim, M, m0, b0, ws, acc);
-      Glm5NextStoreFused128<8, true, 4>(acc, svh_u, nullptr, dst_ptr, out_dim, M, m0, b0, stage);
-      break;
-    }
+  }
+  Glm5NextStoreFused128<RM, true, 8>(acc, svh, nullptr, y, out_dim, rows, m0, b0, stage);
+#endif
+}
+
+template <int K>
+__device__ __forceinline__ void Glm5NextMoeHalf8W128Dispatch(
+    const uint32_t* tiles, const __half* x, const __half* svh, __half* y,
+    int in_dim, int out_dim, int rows, int m0, int b0, float* stage) {
+  for (int m = m0; m < rows && m < m0 + kGlm5NextMoeTaskRowSpan; m += 128) {
+    const int rem = rows - m;
+    if (rem <= 16) Glm5NextMoePipeline<K, 1>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else if (rem <= 32) Glm5NextMoePipeline<K, 2>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else if (rem <= 48) Glm5NextMoePipeline<K, 3>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else if (rem <= 64) Glm5NextMoePipeline<K, 4>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else if (rem <= 96) Glm5NextMoePipeline<K, 6>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else Glm5NextMoePipeline<K, 8>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    // All waves must finish reading the output transpose before the next weight exchange.
+    __syncthreads();
   }
 }
 
@@ -2205,9 +2243,8 @@ __global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaHalf4W64Kernel(
   }
 }
 
-// High-M 4-wave (128-thread) NB=2 RM=5..8 (65..128 single-pass or 129..256 2-pass L2-cached!) grouped half-K WMMA EXL3 GEMM.
-// Unblocks --prefill 4096 (zero expert DRAM re-reads up to 256 rows!) with 0 spills. SCRATCH=0.
-__global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaHalf4W128Kernel(
+// Each wave owns one column tile for long groups. The four-wave kernel handles short groups.
+__global__ void __launch_bounds__(256) Glm5NextMoeGroupedWmmaHalf8W128Kernel(
     const Glm5NextDeviceExpert* __restrict__ experts, const Glm5NextMoeWmmaTask* __restrict__ tasks,
     const int* __restrict__ d_n_tasks, const __half* __restrict__ xh_packed, __half* __restrict__ out_dst,
     int in_dim, int out_dim, int z_mode) {
@@ -2228,9 +2265,9 @@ __global__ void __launch_bounds__(128) Glm5NextMoeGroupedWmmaHalf4W128Kernel(
   const int b0 = __builtin_amdgcn_readfirstlane(tk.b0);
   const __half* svh_u = Glm5NextUniformPtr(lin.svh);
   if (lk == 25) {
-    Glm5NextMoeHalf4W128Dispatch<25>(lin.tiles, x_ptr, svh_u, dst_ptr, in_dim, out_dim, M, m0, b0, stage);
+    Glm5NextMoeHalf8W128Dispatch<25>(lin.tiles, x_ptr, svh_u, dst_ptr, in_dim, out_dim, M, m0, b0, stage);
   } else {
-    Glm5NextMoeHalf4W128Dispatch<35>(lin.tiles, x_ptr, svh_u, dst_ptr, in_dim, out_dim, M, m0, b0, stage);
+    Glm5NextMoeHalf8W128Dispatch<35>(lin.tiles, x_ptr, svh_u, dst_ptr, in_dim, out_dim, M, m0, b0, stage);
   }
 }
 
@@ -2626,7 +2663,7 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
       continue;
     }
 
-    // Zero-barrier L0-cached bit-exact EXL3 GEMV for rem in 5..16 (CONC_M1_4 T=8, CONC_M2_4 T=12, CONC_M3_4 T=16!):
+    // The streaming body processes four K tiles at a time. The split must match AR.
     // Enforces split_s == pick_split(1) so R=5..16 matches R=1 bit-for-bit while reading weights ONCE!
     const int s1 = pick_split(1);
     if (!is_half && rem >= 5 && sc.done != nullptr && ((a_blocks / s1) & 7) == 0 && max_chunk >= 5) {

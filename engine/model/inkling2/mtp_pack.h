@@ -112,13 +112,8 @@ inline MtpPackSummary ValidateMtpPack(st::Checkpoint& ck, const Inkling2MtpGeome
   return out;
 }
 
-// Loads a dense F32/BF16/F16 DSpark MTP pack into host FP32 Inkling2MtpWeights.
-inline Inkling2MtpWeights LoadDenseMtpWeights(st::Checkpoint& ck, const Inkling2MtpGeometry& g) {
-  const MtpPackSummary sum = ValidateMtpPack(ck, g);
-  if (sum.format != PackFormat::kDenseBf16) {
-    throw std::runtime_error("inkling2 mtp: LoadDenseMtpWeights requires dense float weights");
-  }
-
+inline Inkling2MtpWeights LoadMtpFloatWeights(st::Checkpoint& ck, const Inkling2MtpGeometry& g,
+                                             const MtpPackSummary& sum) {
   Inkling2MtpWeights w;
   w.geom = g;
   const size_t d = size_t(g.hidden);
@@ -142,6 +137,7 @@ inline Inkling2MtpWeights LoadDenseMtpWeights(st::Checkpoint& ck, const Inkling2
     lw.k_norm = LoadTensorF32(ck, lp + "self_attn.k_norm.weight", size_t(g.head_dim));
     lw.k_norm_ctx = LoadTensorF32(ck, lp + "self_attn.k_norm_ctx.weight", size_t(g.head_dim));
 
+    if (sum.format == PackFormat::kExl3Mul1) continue;
     lw.q_proj = LoadTensorF32(ck, lp + "self_attn.q_proj.weight", q_dim * d);
     lw.k_proj = LoadTensorF32(ck, lp + "self_attn.k_proj.weight", kv_dim * d);
     lw.v_proj = LoadTensorF32(ck, lp + "self_attn.v_proj.weight", kv_dim * d);
@@ -160,6 +156,14 @@ inline Inkling2MtpWeights LoadDenseMtpWeights(st::Checkpoint& ck, const Inkling2
   w.hidden_out_w = LoadTensorF32(ck, "markov_head.hidden_out.weight", d * r);
   w.hidden_out_b = LoadTensorF32(ck, "markov_head.hidden_out.bias", d);
   return w;
+}
+
+inline Inkling2MtpWeights LoadDenseMtpWeights(st::Checkpoint& ck, const Inkling2MtpGeometry& g) {
+  const auto sum = ValidateMtpPack(ck, g);
+  if (sum.format != PackFormat::kDenseBf16) {
+    throw std::runtime_error("inkling2 mtp: LoadDenseMtpWeights requires dense float weights");
+  }
+  return LoadMtpFloatWeights(ck, g, sum);
 }
 
 }  // namespace crucible::inkling2

@@ -492,7 +492,7 @@ fn test_batch_flag() {
         start(options).close().expect("close");
     }
     assert!(!seen[0].contains(&"--session-replay".to_string()));
-    assert_eq!(seen[1][seen[1].len() - 2..], ["--session-replay", "1"]);
+    assert!(seen[1].windows(2).any(|p| p == ["--session-replay", "1"]));
 }
 
 // ---- test_structured.py PayloadTests (the serial EngineBackend on fake_engine.py, context 32)

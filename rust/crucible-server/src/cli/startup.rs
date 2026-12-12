@@ -177,7 +177,7 @@ pub trait Startup {
     /// obj.name = value (backend.draft_detail, backend.ping_idle_seconds, server.daemon_threads)
     fn set_attr(&mut self, obj: &Self::Obj, name: &str, value: Value) -> R<()>;
     /// vision.VisionSettings(max_image_tokens=..., max_pixels=..., family=..., max_images=..., max_image_bytes=...);
-    /// family is "hy4" or "qwen".
+    /// family is "hy4", "qwen", "glm5next" or "flashnext".
     fn vision_settings(&mut self, call: Call<Self::Obj>, family: &str) -> R<Self::Obj>;
     /// api.ServerDefaults(**fields) of checked fields
     fn server_defaults(&mut self, defaults: &super::defaults::PyDefaults) -> R<Self::Obj>;
@@ -191,6 +191,9 @@ pub trait Startup {
     fn bind_server(&mut self, host: super::ip::Ip, port: i64, handler: &Self::Obj) -> R<Self::Obj>;
     /// memory_fit.backend_fit(backend)
     fn backend_fit(&mut self, backend: &Self::Obj) -> R<Option<MemoryFit>>;
+    fn backend_vocab(&mut self, _backend: &Self::Obj) -> R<i64> {
+        Ok(crate::api::VOCAB)
+    }
     /// getattr(backend, "output_sampling_ready", False)
     fn backend_output_sampling_ready(&mut self, _backend: &Self::Obj) -> R<bool> {
         Ok(false)

@@ -278,6 +278,17 @@ static void TestParseMtpConfigJson(const fs::path& tmp) {
   }
   const Inkling2MtpGeometry parsed = ParseMtpConfigJson(good.string());
   CHECK(parsed == kInkling2MiniMtp);
+  // A repeated object or field must not inherit settings from an earlier occurrence.
+  std::ifstream input(good);
+  const std::string config((std::istreambuf_iterator<char>(input)), {});
+  for (const std::string key : {"mtp_config", "block_size"}) {
+    std::string duplicate = config;
+    const std::string field = "\"" + key + "\"";
+    duplicate.insert(duplicate.find(field), field + (key == "mtp_config" ? ":{}," : ":2,"));
+    const fs::path path = tmp / "duplicate.json";
+    std::ofstream(path) << duplicate;
+    CHECK_THROWS(ParseMtpConfigJson(path.string()));
+  }
 
   const fs::path bad_type = tmp / "bad_markov.json";
   {

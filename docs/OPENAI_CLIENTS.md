@@ -12,6 +12,8 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - Model: the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when no model family is detected, unless `--model-id` overrides it. When `--model-id` is omitted, requests that send `"model": "crucible"` are still accepted for backwards compatibility.
 - API key: any dummy value, such as `unused`.
 - API: Chat Completions, or the Responses API with no server-side state.
+- Model discovery: `GET /v1/models` returns the loaded model and available variants. Query parameters do not change the list.
+- Chat Completions accepts a leading `developer` message in place of the leading `system` message.
 - Input: text. Images need a server started with `--vision` (base64 `data:` URLs only).
 
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
@@ -78,6 +80,8 @@ Other arguments come when they pass the supported schema checks. The closing `}`
 If a streamed call then fails a check, the stream ends with finish reason `length`.
 The client then does not run the partial call. Pi sends an error result and the model writes the call again.
 With `--stream-tool-calls off`, each call comes complete at the end of the output.
+Inkling always checks the full group before it sends calls.
+If the token limit cuts the group before the end of sampling, the server returns `length` without calls.
 
 ## Speed numbers (`timings`)
 
@@ -97,6 +101,7 @@ The field is always on. A client that does not know it ignores it.
 ## Token limits and stop sequences
 
 Use `max_tokens` or `max_completion_tokens`, but not both.
+Chat treats `null` as an omitted value for these limits, `n`, `stream`, and `parallel_tool_calls`.
 A request that sends neither field takes the server default (see `docs/SERVER.md`, "Server defaults").
 Send one when you need a specific limit.
 The prompt and requested output must fit the server context.
@@ -144,16 +149,20 @@ A schema that no value can match returns HTTP 400 `constraint_impossible`.
 A schema node that has no value, in a schema that has other valid documents, returns HTTP 400 `constraint_empty_branch`.
 A number range whose values all have more than 6 decimal places returns HTTP 400 `constraint_range`.
 An integer `const` or `enum` value outside the 64-bit range returns HTTP 400 `constraint_keyword`.
-A strict tool argument can hold `</tool_call>`: the server reads a strict call by its structure.
+A Qwen or GLM string argument can contain `</tool_call>` before its parameter end tag.
 A grammar with no legal next token ends only that request with HTTP 503 (a stream gets an error event).
 Images need `--vision`. Without it, an image part returns HTTP 400.
 
 ## Accepted and refused request fields
 
-The sampling fields are `temperature`, `top_k`, `top_p`, `min_p`, and `seed`.
-The thinking fields are `enable_thinking`, `chat_template_kwargs`, and `reasoning_effort`.
+The three generation APIs accept temperature, filters, penalties and seed. See [Server defaults](SERVER.md#server-defaults).
+A null sampling field has the same effect as an omitted field. Send `temperature: 0` for greedy decoding.
+The OpenAI Python SDK merges `extra_body` into the request. The server also accepts a nested `extra_body` for sampling and thinking fields.
+Use `reasoning_effort` on any route. Chat and Responses also accept `reasoning.effort`. The level `none` disables thinking.
+The server reads budget fields in `chat_template_kwargs` separately. For the template settings, this rule applies:
 `chat_template_kwargs` takes `enable_thinking`, `preserve_thinking`, and `reasoning_effort` only.
-`stream_options` takes `include_usage` only.
+`stream_options` accepts `include_usage` and `include_obfuscation: false`. A null `stream_options` uses the defaults.
+A null function `strict` flag has the same effect as an omitted flag.
 The thinking budget field is `max_thinking_tokens`.
 `thinking_budget_tokens`, `thinking_budget`, and `thinking_token_budget` are aliases.
 
@@ -168,17 +177,21 @@ The server refuses a field that it cannot apply instead of ignoring it, because 
 It ignores only the allow-listed fields, which cannot change the tokens.
 Other fields that another OpenAI-compatible server accepts can fail here.
 The server applies `presence_penalty` and `frequency_penalty` (from `-2` to `2`) and `repetition_penalty`
-(from `0.01` to `2`). Null is the default value. A value outside the range returns HTTP 400.
+(from `0.01` to `2`, alias `repeat_penalty`). Two different values for the aliases return HTTP 400. A value outside the range returns HTTP 400.
 `docs/SERVER.md` gives the formula. With `response_format`, the penalties change the logits first and the grammar
 mask applies after them, so a penalty never lets a token through that the grammar refuses.
 `response_format` takes `text`, `json_object` and `json_schema` (chat completions only). `/v1/responses` and
 `/v1/messages` use their own fields for it (see "Structured output on the adapters").
+Chat Completions and Responses accept `client_metadata` in both modes. This optional object can hold up to 16 strings.
+Each key can have up to 64 UTF-8 bytes. Each value can have up to 4096 UTF-8 bytes.
+The server does not put these entries in the prompt, reply or log.
+
 The server ignores `user` at any value (see "Lenient request fields"). With `--lenient-fields off`, the server refuses
 `user`, so a client or a proxy must remove it before it sends the request.
 
 ### Lenient request fields (`--lenient-fields`, on by default)
 
-Some clients send fields of other servers in every request (for example `user`, `cache_prompt` or `repeat_penalty`).
+Some clients send fields of other servers in every request (for example `user`, `cache_prompt` or `typical_p`).
 The server accepts these requests by default: the mode is on.
 Start the server with `--lenient-fields off`, or set `CRUCIBLE_LENIENT_FIELDS=0`, to use the strict mode.
 In the strict mode, every unknown field returns HTTP 400. The flag wins over the environment variable.
@@ -202,14 +215,14 @@ it ignores only the fields below, which cannot change the tokens.
   - `user` and `safety_identifier`: an end-user ID for the abuse checks of a hosted API.
   - `metadata`: the tags of a stored completion. Crucible stores no completion.
   - `service_tier`: the latency and price tier of a hosted API.
-  - `prompt_cache_key` and `cache_prompt`: prompt-cache hints. Crucible finds a cached prefix by itself.
+  - `prompt_cache_key`, `prompt_cache_retention`, and `cache_prompt`: cache hints. Crucible finds a cached prefix by itself.
 - Accepted only at the neutral value or `null`, because Crucible cannot apply another value:
-  `repeat_penalty` 1, `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
+  `typical_p` 1, `tfs_z` 1, `mirostat` 0, `dynatemp_range` 0, `xtc_probability` 0,
   `dry_multiplier` 0, `top_n_sigma` -1, `n_probs` 0, `best_of` 1, `logit_bias` `{}`, `ignore_eos` false, `echo`
   false, `store` false, `suffix` `""`, `modalities` `["text"]`. Another value returns HTTP 400 with the field name.
   The server never changes sampling silently.
 - Accepted as a number or `null`, because each one is a setting of a sampler above that is off:
-  `repeat_last_n` (`repeat_penalty`), `mirostat_tau` and `mirostat_eta` (`mirostat`), `dynatemp_exponent`
+  `mirostat_tau` and `mirostat_eta` (`mirostat`), `dynatemp_exponent`
   (`dynatemp_range`), `xtc_threshold` (`xtc_probability`), `dry_base`, `dry_allowed_length` and
   `dry_penalty_last_n` (`dry_multiplier`).
 - `repeat_last_n` must be `null` when the request sets `presence_penalty`, `frequency_penalty` or
@@ -227,7 +240,9 @@ The ignored fields do not change the prompt or the sampling: the request is the 
 The server log gets one `crucible_lenient` line for each request that had ignored fields. The line holds the field
 names, never their values.
 The startup log says when the mode is on.
-The thinking on/off field has one accepted name: `enable_thinking`.
+Use `enable_thinking` or `thinking.type` for Chat. The types `enabled` and `adaptive` turn thinking on. The type `disabled` turns it off.
+Only `enabled` accepts `thinking.budget_tokens`. It sets `max_thinking_tokens` to an integer from 1 through 262144.
+Chat accepts `thinking` and `reasoning` inside `extra_body`. Conflicting values return HTTP 400.
 A different name, such as `think`, returns HTTP 400.
 
 A history message takes `role`, `content`, and `reasoning_content`.
@@ -263,7 +278,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
 - `instructions` and the `system` and `developer` messages before the first other item become one system message,
   joined with a blank line. A `system` or `developer` message after it returns HTTP 400.
 - `max_output_tokens`, `temperature` and `top_p`. A field that the request leaves out gets the server default.
-  `top_k`, `min_p` and `seed` are Crucible extensions.
+  `top_k`, `min_p`, `seed` and the three penalties are Crucible extensions.
 - `tools` (function tools only), `tool_choice` (`auto`, `none`, `required` or a function by name) and
   `parallel_tool_calls`. A function tool with `strict: true` gets the strict call grammar of Chat Completions.
   A function tool with `strict: false` gets no grammar.
@@ -284,6 +299,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
 - `text.verbosity`: `medium` or absent only. `low` and `high` return HTTP 400, because they ask for a shorter or a
   longer answer, and the server cannot make that change. The official OpenAI SDK leaves out `text` by default, and
   the API default verbosity is `medium`.
+- `client_metadata`: the same limits as in Chat Completions. Unlike `metadata`, it does not appear in the reply.
 - Ignored hints: `metadata`, `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`,
   `service_tier` and `stream_options`.
 - Refused with HTTP 400 that names the field: `previous_response_id`, `conversation`, `prompt`, `store: true` and
@@ -296,7 +312,9 @@ and the engine request are equal. The server keeps no state: send the whole conv
 
 The reply has `output` items in this order: `reasoning` (with `reasoning_text` content and an empty `summary`),
 `message` (`output_text`) and `function_call` items. `status` is `completed`, or `incomplete` with
-`incomplete_details.reason` `max_output_tokens` when the token limit ended the reply. `usage.input_tokens` includes
+`incomplete_details.reason` `max_output_tokens` when the token limit ended the reply.
+The last unfinished item has status `incomplete`. Earlier items retain status `completed`.
+`usage.input_tokens` includes
 the cached tokens (`input_tokens_details.cached_tokens`).
 
 A stream (`"stream": true`) sends `response.created` and `response.in_progress`. For each output item it sends
@@ -361,15 +379,18 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
 - API key: any dummy value. With `--api-key-file`, send the key as `x-api-key` or as a bearer token.
 - `max_tokens` is required, as in the Anthropic API.
 - Sampling: `temperature`, `top_p` and `top_k`. A field that the request leaves out gets the server default, as on
-  Chat Completions (the server default temperature is 0, not the Anthropic default of 1). `seed` is a Crucible
-  extension for repeatable sampling.
+  Chat Completions. `seed`, `min_p` and the three penalties are Crucible extensions.
 - `stop_sequences`: at most four strings. A match gives `stop_reason` `stop_sequence` and the matched string.
 - `thinking`: `enabled` turns thinking on and `budget_tokens` is the thinking cap (`max_thinking_tokens`). `disabled`
   turns it off. `adaptive` turns it on with no cap. Without the field, the server default applies.
+  For enabled or adaptive thinking, `display: "summarized"` returns the local reasoning text.
+  Set `display: "omitted"` to return an empty thinking block instead.
 - Tools: custom tools with `input_schema`, `tool_choice`, `tool_use` and `tool_result` blocks. A tool with
   `strict: true` gets the strict call grammar of Chat Completions. A tool without `strict`, or with `strict: false`
   or `null`, gets no grammar for its arguments, as on Chat Completions. On an engine with no structured output, a
   strict tool runs with no grammar, as on Chat Completions. The prompt never holds the `strict` flag.
+  The server sets `caller.type` to `direct`. Set `eager_input_streaming: false` on a tool to receive its input in one delta.
+  Otherwise, the server uses the `--stream-tool-calls` setting.
 - `output_config.format` with `type: "json_schema"` and a `schema`: the answer is one `text` block that holds the
   JSON. It gets the grammar of the chat field `response_format` (see "Structured output on the adapters").
   `output_config.effort` sets the thinking level. The deprecated top-level `output_format` returns HTTP 400.
@@ -389,10 +410,13 @@ The reply has a `thinking` block (the model's reasoning, with an empty `signatur
 blocks, in that order. Send the blocks back unchanged in the next request. `stop_reason` is `end_turn`,
 `max_tokens`, `stop_sequence` or `tool_use`. `usage.input_tokens` leaves out the cached prompt tokens, which are
 in `usage.cache_read_input_tokens`. `cache_creation_input_tokens` is always 0.
+The first usage snapshot uses the cache count available when the engine opens the request.
+Use the totals in `message_delta` instead of adding the two snapshots.
 
 A stream (`"stream": true`) sends `message_start`, `ping`, then for each block `content_block_start`,
 `content_block_delta` (`thinking_delta`, `text_delta` or `input_json_delta`) and `content_block_stop`, then
-`message_delta` (stop reason and usage) and `message_stop`. A failure after the start ends the stream with an
+`message_delta` (stop reason and usage) and `message_stop`. The last delta of a thinking block is a `signature_delta`
+with an empty signature. A failure after the start ends the stream with an
 `error` event. Errors use the Anthropic shape `{"type":"error","error":{"type":...,"message":...}}`.
 Request size limits, the API key and the per-client limit apply as on Chat Completions.
 
@@ -408,7 +432,7 @@ message = client.messages.create(
 print(message.content[-1].text)
 ```
 
-Newer Anthropic SDKs have no sampling arguments. Send them with `extra_body={"temperature": 0}`.
+If the Anthropic Python SDK omits sampling arguments, use `extra_body={"temperature": 0}` for greedy decoding.
 
 ## Pi coding agent
 
@@ -453,8 +477,9 @@ Pi compacts the history when a request gets the HTTP 400 text "exceeds the conte
 For a server with `--vision`, set `"input": ["text", "image"]`.
 Pi then sends images, including images from tool results, as `image_url` parts with base64 `data:` URLs.
 This profile keeps reasoning off.
-The flags prevent unsupported storage, cache-retention, developer-role, and reasoning fields.
+The flags select the system role and disable storage, long cache retention, and reasoning controls.
 They keep supported usage and finish-reason processing active.
+If Pi sends `"prompt_cache_retention": "24h"`, the default lenient mode ignores it. This hint does not set the cache lifetime.
 The dummy key makes the model available in Pi; it is not an authentication secret.
 
 For thinking, make these changes to the model entry:

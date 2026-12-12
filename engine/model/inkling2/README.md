@@ -13,6 +13,8 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `cpu_forward.h`: exact host `FP32`/`BF16` reference forward pass matching upstream `transformers` `Inkling2LoopForCausalLM`.
 - `arena_plan.h`: pure-host 3-arena byte planner (Arena 0 per-layer MoE, Arena 1 attention + unembed, Arena 2 embed + small FP32) and EXL3 tile repack helper.
 - `gpu_arena.h`: 3-arena HIP device allocator and weight uploader (`Inkling2DeviceWeights`).
+- `gpu_checkpoint.h`: upload of mixed NVFP4 and MXFP8 layers, EXL3 projections and DSpark weights. The GPU keeps BF16 output heads in BF16.
+- `gpu_packed_experts.h`: Wave32 expert kernels. These use the device router indices and keep the FP32 reduction order.
 - `gpu_state.h`: HIP device KV cache, `48 x 4` short-convolution rings, and token workspace (`Inkling2DeviceState`, `Inkling2DeviceWorkspace`).
 - `gpu_kernels.h`: fused `gfx1151` wave32 HIP kernels for QuantEmbedding, AttnRes, MessageGate, ShortConv, QRelClip, and GQA attention.
 - `gpu_moe_kernels.h`: fused `gfx1151` wave32 HIP kernels for post-attention ShortConv, MoE router/softcapped SwiGLU, final head/logit softcap, dense fallback, and `mul1` EXL3 `K = 2..8` reuse (`engine/exl3/exl3.h`).
@@ -24,6 +26,16 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `gpu_mtp_state.h`: pure host+HIP-runtime DSpark MTP device weights, KV state, workspace, dense uploader, and speculative rollback buffer (zero `__global__` kernels).
 - `gpu_mtp_kernels.h`: fused `gfx1151` wave32 DSpark MTP kernels and `WarmMtpContextGpu`/`ProposeMtpBlockGpu` orchestrators.
 - `spec_verify.h`: pure-host DSpark MTP tap collector, bit-exact KV/ShortConv rollback journal, and exact keyed-match speculative verify (`VerifyDraftRows`, `SpeculativeStepCpu`).
+
+## Exact decode
+
+The GPU uses the same reduction order for a single token and a group of four tokens.
+Each EXL3 workgroup owns one output block of 128 elements.
+The router keeps the selected expert IDs on the device.
+The last residual operation writes the DSpark taps directly into the draft workspace.
+The bidirectional draft pass uses the full block. The recurrent head computes only the requested prefix.
+
+See [GPU checks](../../../tests/inkling2/README.md) for the parity tests and paired benchmark.
 
 ## Invariants
 

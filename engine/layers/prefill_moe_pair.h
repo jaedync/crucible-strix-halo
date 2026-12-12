@@ -16,13 +16,25 @@ static_assert(kPairTileWords>=16*kPairPad);
 static_assert(kPairTileWords>=8*kGemmWaveWords);
 static_assert(kPairTileWords>=8*kMoeNb*kGemmWaveWords);  // MoeWindowBody: kMoeNb exchanges per wave
 
+// Clang 24 can keep the pair below 192 VGPRs with a shorter activation window and
+// wave-local transforms. Keep the old schedule for clang 22 and the wide-body control.
+#if defined(__clang_major__) && __clang_major__ >= 24 && CRUCIBLE_MOE_WINDOW_PROBE
+constexpr bool kPairWaveMoves = true;
+#else
+constexpr bool kPairWaveMoves = false;
+#endif
+
 // Per 16-row tile: the 8 waves stage their accumulators, then each wave runs
 // the mid step on 2 rows (the pattern of PrefillGemmOutKernel's epilogue).
 // The gate and up transforms are LinOutBlock's arithmetic (LinOutLane).
 // MUT 2 (bench mutant only) swaps the gate and up slots.
 template<int RM,int MUT> __device__ __forceinline__ void PrefillMoePairEpilogue(const PrefillMoe& a, int e,
     int M, int m0, int b0, const GemmF8* acc, float* stage) {
-  const int lane=threadIdx.x&31, wave=threadIdx.x>>5, side=wave>>2, c=b0*16+lane*4;
+  // Recompute the offset here so the lane signs do not stay live through the k loop.
+  int t=threadIdx.x;
+  if constexpr (kPairWaveMoves) asm volatile("" : "+v"(t));
+  const int lane=t&31, wave=kPairWaveMoves ? __builtin_amdgcn_readfirstlane(t>>5) : t>>5;
+  const int side=wave>>2, c=b0*16+lane*4;
   __half gs[4],us[4],ds[4];
   LinScaleLane(PrefillUniform(a.gu[e*2].svh),c,gs);
   LinScaleLane(PrefillUniform(a.gu[e*2+1].svh),c,us);
@@ -46,13 +58,20 @@ template<int RM,int MUT> __device__ __forceinline__ void PrefillMoePairEpilogue(
       const float* gp=stage+lr*kPairPad+(MUT==2 ? 128 : 0)+lane*4;
       const float* up=stage+lr*kPairPad+(MUT==2 ? 0 : 128)+lane*4;
       float gv[4],uv[4];
-      LinOutLane(gp,gs,gv);
-      LinOutLane(up,us,uv);
+      // The row bounds are wave-uniform, so all 32 lanes take part in the transform.
+      if constexpr (kPairWaveMoves) {
+        LinOutLaneAt(gp,gs,gv,lane);
+        LinOutLaneAt(up,us,uv,lane);
+      } else {
+        LinOutLane(gp,gs,gv);
+        LinOutLane(up,us,uv);
+      }
       // PrefillMoeMidKernel's expression: RoundH(RoundH(Silu(g) * u) * suh).
       float s[4],v[4];
 #pragma unroll
       for (int i=0; i<4; ++i) s[i]=Silu(gv[i])*uv[i];
-      LinInLane<MUT==1>(s,ds,v);
+      if constexpr (kPairWaveMoves) LinInLaneAt<MUT==1>(s,ds,v,lane);
+      else LinInLane<MUT==1>(s,ds,v);
       __half* dst=xd+PackedIndex(row,c,M);
 #pragma unroll
       for (int i=0; i<4; ++i) dst[i]=__float2half(v[i]*kHadNorm);
@@ -76,11 +95,6 @@ template<int RM,int MUT> __device__ __forceinline__ void PrefillMoePairEpilogue(
 // waves_per_eu(6). Guard TOP 4 to clang >= 24: clang 22 already has 0 B
 // scratch in TOP 4, and instantiating MoeWindowBody for TOP 4 on clang 22
 // perturbs PrefillMoePairKernel<6, 6, 0>.
-#if defined(__clang_major__) && __clang_major__ >= 24
-#define MOE_PAIR_TOP4_WINDOW 1
-#else
-#define MOE_PAIR_TOP4_WINDOW 0
-#endif
 template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void PrefillMoePairItem(const PrefillMoe& a,
     const Exl3GemmJob& j, Exl3GemmItem it, int side, uint32_t* lds) {
   if constexpr (RM>1) {
@@ -90,10 +104,11 @@ template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void Prefil
   it.b0-=side*4*kMoeNb;
   GemmF8 acc[kMoeNb*RM];
 #if CRUCIBLE_MOE_WINDOW_PROBE
-  // Use MoeWindowBody for TOP==4 on clang >= 24: PrefillWideBody spills 1,476-1,952 B on clang 24 under waves_per_eu(6).
-  if constexpr (TOP==6 || (MOE_PAIR_TOP4_WINDOW && TOP==4))
-    MoeWindowBody<K,RM,(RM<3 ? RM : 3),false,false,true>(j,it,lds,acc);
-  else
+  if constexpr (TOP==6 || (kPairWaveMoves && TOP==4)) {
+    // K5 and K6 need a third weight word. Free one activation fragment for it.
+    constexpr int window = kPairWaveMoves && K>=5 ? 2 : 3;
+    MoeWindowBody<K,RM,(RM<window ? RM : window),false,false,true>(j,it,lds,acc);
+  } else
 #endif
     PrefillWideBody<K,RM,kMoeNb,true,false,true>(j,it,lds,acc);
   PrefillMoePairEpilogue<RM,MUT>(a,it.job>>1,j.M,it.m0,b0,acc,reinterpret_cast<float*>(lds));
@@ -103,10 +118,10 @@ template<int K,int RM,int MUT,int TOP=RM> __device__ __forceinline__ void Prefil
 // i_gu[2g] and up item i_gu[2g + 1] (unit g / 5); an X claim takes the gate
 // and the up X item of one 16-row group (waves 0-3 and 4-7). RM is the plan's
 // tile_rows / 16. MUT: bench mutants only (0 in the engine).
-// waves_per_eu(6): at most 240 VGPRs. VGPRs are given in steps of 24 here, so
-// 242 VGPRs (ae79fd92, 4.05 RM6) gave 5 waves per SIMD, that is 2 blocks of 8
-// waves per WGP instead of 3, and the 4.05 bench lost 44-58 ms per 4,096 rows.
-template<int RM,int KMAX=5,int MUT=0> __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6)))
+// Eight waves per SIMD allow four groups of eight waves per WGP instead of three.
+constexpr int kPairMinWaves = kPairWaveMoves ? 8 : 6;
+template<int RM,int KMAX=5,int MUT=0> __global__ void __launch_bounds__(256)
+__attribute__((amdgpu_waves_per_eu(kPairMinWaves)))
 PrefillMoePairKernel(PrefillMoe a, int lead) {
   constexpr int per=kMoeGuGroups/kMoeNb;  // pairs per unit
   __shared__ __attribute__((aligned(16))) uint32_t lds[kPairTileWords];

@@ -27,6 +27,19 @@ fn tokenizer(next: Result<Vec<i64>, &'static str>) -> FakeTokenizer {
     t
 }
 
+proptest::proptest! {
+    #[test]
+    fn shared_agrees_with_scalar_scan(
+        n in 0..4097usize, tail in 0..256usize, mismatch in 0..4097usize, invert in proptest::bool::ANY
+    ) {
+        let left:Vec<i64>=(0..n as i64).collect();
+        let mut right:Vec<i64>=(0..(n+tail) as i64).collect();
+        if let Some(x) = right.get_mut(mismatch) { *x = i64::MIN; }
+        let (a,b) = if invert { (&right,&left) } else { (&left,&right) };
+        assert_eq!(crucible_server::tool_tail::shared(a,b),a.iter().zip(b).take_while(|(l,r)| l==r).count());
+    }
+}
+
 fn request() -> crucible_server::request::Request {
     validate(BODY, "chat", &opts("crucible")).unwrap()
 }
@@ -61,6 +74,7 @@ fn tool_replay_the_extension_skips_requests_that_it_cannot_help() {
         width: 16,
         rgb: std::sync::Arc::from(vec![0u8; 16 * 16 * 3]),
         digest: String::new(),
+        unit: crucible_server::vision::UNIT,
         row_end: false,
     }];
     changed.push(x);

@@ -48,6 +48,10 @@ pub trait EngineLink: Send + Sync {
     /// process.stdin.write(line + "\n"); process.stdin.flush(). An OSError (BrokenPipeError after an engine exit)
     /// keeps the line unsent, as Python's buffered writer does; a write after close is a ValueError.
     fn send(&self, line: &str) -> SchedResult<()>;
+    /// Plugin queues can transfer a formatted command to the engine owner without copying it.
+    fn send_owned(&self, line: String) -> SchedResult<()> {
+        self.send(&line)
+    }
     /// engine_events.get(timeout=...): the next parsed engine event, or None when none came in time.
     fn recv(&self, timeout: f64) -> Option<Value>;
     /// process.pid
@@ -67,10 +71,39 @@ pub trait EngineLink: Send + Sync {
 /// newline) of one JSON value. Err: the reader's fatal error.
 pub fn parse_event_line(line: &[u8]) -> Result<Value, InvalidEvent> {
     let text = std::str::from_utf8(line).map_err(|_| InvalidEvent)?;
-    if text.chars().count() > MAX_EVENT_CHARS {
+    if text.len() > MAX_EVENT_CHARS && text.chars().count() > MAX_EVENT_CHARS {
         return Err(InvalidEvent);
     }
+    if let Some(token) = plain_token(text) {
+        return Ok(token);
+    }
     pyjson::loads(text).map_err(|_| InvalidEvent)
+}
+
+/// BatchEventLine without scores or draft counters. Accept only the exact native
+/// spelling. The Python-compatible scanner handles extensions and all other numbers.
+fn plain_token(text: &str) -> Option<Value> {
+    fn number<'a>(text: &'a str, suffix: &str) -> Option<(i64, &'a str)> {
+        let digits = text.as_bytes().iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 18 || (digits > 1 && text.starts_with('0')) {
+            return None;
+        }
+        let (n, rest) = text.split_at(digits);
+        Some((n.parse().ok()?, rest.strip_prefix(suffix)?))
+    }
+    let tail = text.strip_prefix(r#"{"event":"token","request_id":"#)?;
+    let (request, tail) = number(tail, r#","slot_generation":"#)?;
+    let (generation, tail) = number(tail, r#","id":"#)?;
+    let (id, tail) = number(tail, "}")?;
+    if !matches!(tail, "" | "\n") {
+        return None;
+    }
+    let mut event = crucible_chat::Dict::with_capacity(4);
+    event.insert("event".into(), Value::str("token"));
+    event.insert("request_id".into(), Value::Int(request));
+    event.insert("slot_generation".into(), Value::Int(generation));
+    event.insert("id".into(), Value::Int(id));
+    Some(Value::Dict(event))
 }
 
 /// An engine line that is not one JSON value within MAX_EVENT_CHARS, or a read error of the pipe.
@@ -411,5 +444,31 @@ impl EngineLink for ScriptLink {
 
     fn join_reader(&self, _timeout: f64) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn native_and_extended_lines_match_full_parser(request in any::<u64>(), generation in any::<u32>(),
+            token in -1..248320i64, suffix in prop::sample::select(vec!["}","}\n",",\"extra\":1}","}x",".5}","e5}","",",\"id\":3}"])) {
+            let line = format!(r#"{{"event":"token","request_id":{request},"slot_generation":{generation},"id":{token}{suffix}"#);
+            let expected = pyjson::loads(&line).map(|v|pyjson::dumps(&v)).ok();
+            let actual = parse_event_line(line.as_bytes()).map(|v|pyjson::dumps(&v)).ok();
+            prop_assert_eq!(actual,expected);
+        }
+    }
+
+    #[test]
+    fn only_plain_canonical_decimal_fields_take_the_shortcut() {
+        let line = r#"{"event":"token","request_id":1,"slot_generation":2,"id":0}"#;
+        assert!(plain_token(line).is_some());
+        for invalid in ["00", "01", "+1", "", "1 ", "１２"] {
+            assert!(plain_token(&line.replace(":0}", &format!(":{invalid}}}"))).is_none());
+        }
     }
 }

@@ -192,6 +192,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
         class: MemoryClass::Mid96G,
     };
     let fp = CheckpointFootprint {
+        mtp_window: 4096,
         weights_bytes: 14 * GIB, // turboderp sc_4.10bpw (~13.3 GiB) + mtp
         ple_bytes: 0,
         is_qwen4: false,
@@ -369,6 +370,7 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
         state_disk: false,
         stage_job: false,
         prefill_rows: None,
+        prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
         requested_layout: (2, 32, 0),

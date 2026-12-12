@@ -583,7 +583,7 @@ mod tests {
     fn the_spec_holds_the_engine_pattern() {
         let x = v(r#"{"type": "string", "pattern": "^[A-Z]{2}(-[0-9]+)?$", "title": "t"}"#);
         let answer = spec(&answer_request(&wrap(&x)).unwrap());
-        let expected = v(r#"{"type": "string", "pattern": "^[A-Z]{2}(-[0-9]+|)$", "title": "t"}"#);
+        let expected = v(r#"{"type": "string", "pattern": "^[A-Z]{2}(-[0-9]+|)$"}"#);
         let got = answer.get("properties").and_then(|p| p.get("x")).unwrap();
         assert_eq!(crucible_chat::pyjson::dumps(got), crucible_chat::pyjson::dumps(&expected));
         let kept = wrap(&v(r#"{"type": "string", "pattern": "^[a-z]+(-[0-9])*$"}"#));

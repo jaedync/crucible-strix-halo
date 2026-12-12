@@ -356,9 +356,11 @@ int main() {
   keyed.key = keyed.hist;
   keyed.key[5] += 1 << 20;
   c.Store(1, 0, keyed);
-  assert(!c.Best(1, prompt, kLocalTenant) && *c.Best(1, keyed.key, kLocalTenant) == 0 && c.At(1, 0).hist.size() == 30);
   auto stored = c.At(1, 0).key;
   stored.insert(stored.end(), prompt.begin() + 30, prompt.end());
+  assert(!c.Best(1, prompt, kLocalTenant) && !c.Best(1, keyed.key, kLocalTenant));
+  const auto best_keyed = c.Best(1, stored, kLocalTenant);
+  assert(best_keyed && *best_keyed == 0 && c.At(1, 0).hist.size() == 30);
   assert(c.Common(1, stored, kLocalTenant) == 30);
   c.Store(0, 0, Point(prompt, 10, CheckpointKind::End, 5));  // an empty key is the tokens
   assert(c.At(0, 0).key == c.At(0, 0).hist);

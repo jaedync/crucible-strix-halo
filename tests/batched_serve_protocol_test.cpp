@@ -1,4 +1,6 @@
 #include "../engine/serve/batched_serve_protocol.h"
+#include "../engine/serve/batched_serve_settings.h"
+#include "../engine/runtime/draft_warmup.h"
 #include <cassert>
 int main() {
   using crucible::ParseBatchCommand;
@@ -6,6 +8,20 @@ int main() {
   assert(open.op == "open" && open.request_id == 1 && open.request->spec == 0);
   const auto spec = ParseBatchCommand(R"({"op":"open","request_id":3,"request":{"ids":[1,2],"max_tokens":3,"spec":7}})", 32);
   assert(spec.request->spec == 7);
+  // A raw client can omit mtp_prefix. The server's window must then select both storage and warm-up.
+  for (const auto* window : {"0", "4096"}) {
+    const std::string_view args[] = {"--streams", "1", "--mtp-window", window};
+    const auto settings = crucible::ParseBatchedServeSettings(args);
+    const int width = settings.mtp_window;
+    const auto line = R"({"op":"open","request_id":3,"request":{"ids":[1,2],"max_tokens":3,"spec":7)";
+    for (int custom : {-1, 0, 4096}) {
+      const std::string field = custom < 0 ? "" : ",\"mtp_prefix\":" + std::to_string(custom);
+      const auto command = ParseBatchCommand(line + field + "}}", 262144, width);
+      const int limit = custom < 0 ? width : custom;
+      assert(crucible::DraftWarmupStart(130323, command.request->mtp_prefix) == (limit ? 126227 : 0));
+      assert(crucible::MtpSlotRows(262144, width) == (width ? 37120 : 262144));
+    }
+  }
 #ifdef QWEN4_MODEL_TARGET
   assert(spec.request->draft_value == 1);
 #else

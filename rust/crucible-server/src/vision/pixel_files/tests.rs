@@ -35,7 +35,7 @@ const SIZE: u64 = 256 * 256 * 3;
 fn image(height: i64, width: i64, fill: u8) -> VisionImage {
     let rgb = vec![fill; (height * width * 3) as usize];
     let digest = super::super::image_digest(height, width, &rgb);
-    VisionImage { height, width, rgb: rgb.into(), digest, row_end: false }
+    VisionImage { height, width, rgb: rgb.into(), digest, unit: crate::vision::UNIT, row_end: false }
 }
 
 fn files_under(root: &Path) -> Vec<PathBuf> {

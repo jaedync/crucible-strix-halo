@@ -516,7 +516,7 @@ pub fn constraint(
             return Ok(Some(Value::Dict(dict! {"kind" => "json_object", "spec" => ""})));
         }
         (None, Some(Answer::JsonSchema(schema))) => {
-            let spec = compact(&grammar_schema(schema))?;
+            let spec = compact(&format_grammar::response_grammar_schema(schema))?;
             return Ok(Some(Value::Dict(dict! {"kind" => "json_schema", "spec" => spec})));
         }
         (Some(Built::Hy4(mut format)), answer) => {
