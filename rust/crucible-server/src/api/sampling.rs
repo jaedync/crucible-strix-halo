@@ -47,14 +47,16 @@ pub(crate) fn copy_controls(body: &Dict, out: &mut Dict) -> Result<(), ApiError>
 }
 
 /// OpenAI Python flattens extra_body. Some proxies forward the wrapper instead.
-fn expanded(body: &Dict) -> Result<Dict, ApiError> {
+fn expanded(body: &Dict, include_top_objects: bool) -> Result<Dict, ApiError> {
     let mut out = Dict::new();
     copy_controls(body, &mut out)?;
     // The adapters translate their own object schemas, including Responses reasoning.summary.
     const CHAT_OBJECTS: [&str; 2] = ["thinking", "reasoning"];
-    for key in CHAT_OBJECTS {
-        if let Some(value) = body.get(key) {
-            insert(&mut out, key, value)?;
+    if include_top_objects {
+        for key in CHAT_OBJECTS {
+            if let Some(value) = body.get(key) {
+                insert(&mut out, key, value)?;
+            }
         }
     }
     if let Some(extra) = out.shift_remove("extra_body") {
@@ -74,7 +76,7 @@ fn expanded(body: &Dict) -> Result<Dict, ApiError> {
 
 /// Token counts depend on template switches, but never on sampling or token limits.
 pub(crate) fn copy_prompt_controls(body: &Dict, out: &mut Dict) -> Result<(), ApiError> {
-    let controls = expanded(body)?;
+    let controls = expanded(body, false)?;
     for key in ["enable_thinking", "reasoning_effort", "chat_template_kwargs"] {
         if let Some(value) = controls.get(key) {
             insert(out, key, value)?;
@@ -84,7 +86,7 @@ pub(crate) fn copy_prompt_controls(body: &Dict, out: &mut Dict) -> Result<(), Ap
 }
 
 pub(crate) fn controls(body: &Dict) -> Result<Dict, ApiError> {
-    let mut out = expanded(body)?;
+    let mut out = expanded(body, true)?;
     if let Some(alias) = out.shift_remove("repeat_penalty") {
         insert(&mut out, "repetition_penalty", &alias)?;
     }
