@@ -154,6 +154,19 @@ def test_grade_the_final_edit_at_the_turn_limit(tmp_path, monkeypatch):
     assert not list(tmp_path.rglob("other.sql"))
 
 
+def test_rescoring_cannot_pool_burst_and_sustained(tmp_path, monkeypatch):
+    with local_server(tmp_path, monkeypatch) as server:
+        _, a = power.Meter().measure(lambda: None)
+        server.ppt.write_text("140000000")
+        _, b = power.Meter("burst").measure(lambda: None)
+    left = dict(data("edit", 42, "greedy", True, 2), power=a)
+    right = data("edit", 42, "sampled", True, 1)
+    for invalid in (right, dict(right, power=b), dict(right, power=dict(a, test_sysfs=False))):
+        with pytest.raises(power.PowerError):
+            coding.paired_bootstrap([left, invalid], draws=100)
+    assert coding.paired_bootstrap([left, dict(right, power=a)], draws=100)["ratio"] == 2
+
+
 def test_transition_invalidates_the_whole_match(tmp_path, monkeypatch):
     def reply(_body):
         server.ppt.write_text("140000000")

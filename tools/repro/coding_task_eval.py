@@ -134,6 +134,15 @@ def paired_bootstrap(rows, draws=5000):
     """Sample whole tasks, including all seeds, both arms and the time of failed attempts."""
     if draws < 1:
         raise ValueError("Use a positive draw count")
+    # Raw statistical fixtures have no sensors. A saved series must retain
+    # every arm from one card, one regime and one type of sensor.
+    if any("power" in row for row in rows):
+        first = rows[0].get("power") or {}
+        for row in rows:
+            reading = row.get("power")
+            bench_power.check_power(reading, first.get("power_regime"))
+            if any(reading[k] != first[k] for k in ("card", "test_sysfs")):
+                raise bench_power.PowerError("Cannot pool different power sources")
     groups, result = _clusters(rows)
     rng = random.Random(BOOTSTRAP_SEED)
     samples = []

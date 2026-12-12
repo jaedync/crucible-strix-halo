@@ -135,6 +135,10 @@ class Meter:
         streak = []
         while time.monotonic() < deadline:
             _, samples = self._capture(warm)
+            # An off-band reading between requests breaks the streak, but a
+            # pre-request reading alone cannot establish power under load.
+            if classify([samples[0][1]]) != self.target:
+                streak.clear()
             for t, watts, _ in samples[1:]:
                 if classify([watts]) != self.target:
                     streak.clear()

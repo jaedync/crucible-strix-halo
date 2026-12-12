@@ -137,6 +137,38 @@ def test_preheat_requires_consecutive_target_samples_and_excludes_burst(sensors,
         power.Meter("burst").preheat(lambda: None, timeout=0)
 
 
+def test_preheat_restarts_on_a_burst_between_warm_requests(sensors, monkeypatch):
+    meter = power.Meter()
+    monkeypatch.setattr(power, "STABLE_SECONDS", 0)
+    readings = iter([(120, 120), (120, 120), (140, 120), (120, 120), (120, 120)])
+    runs = []
+
+    def capture(_warm):
+        start, end = next(readings)
+        runs.append((start, end))
+        t = len(runs) / 10
+        return None, [(t, start, 2100), (t+0.05, end, 2100)]
+
+    monkeypatch.setattr(meter, "_capture", capture)
+    meter.preheat(lambda: None)
+    assert len(runs) == 5
+
+
+def test_balanced_history_stays_separate(sensors, tmp_path):
+    profile, ppt, _ = sensors
+    profile.write_text("balanced")
+    ppt.write_text("100000000")
+    _, reading = power.Meter(allow_balanced=True).measure(lambda: None)
+    path = tmp_path / "history.json"
+    path.write_text(json.dumps({"rows": ["d3"], "runs": [{"values": {"d3": 3}, "power": reading}],
+                                "platform_profile": "balanced", "power_regime": "100w_balanced"}))
+    assert rows.main(["table", "--allow-balanced", str(path)]) == 0
+    with pytest.raises(power.PowerError):
+        rows.main(["table", str(path)])
+    with pytest.raises(power.PowerError):
+        rows.main(["table", "--allow-balanced", "--power-regime", "burst", str(path)])
+
+
 def test_background_sensor_failure_reaches_caller(sensors, monkeypatch):
     meter = power.Meter()
     original = meter.sample
