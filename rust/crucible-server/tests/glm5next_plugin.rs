@@ -13,9 +13,14 @@ use crucible_server::cli::mtp_fetch::MtpFetchOptions;
 use crucible_server::cli::plugin_link::{self, PluginServeLineLink};
 use crucible_server::cli::uma_fit::{self, CheckpointFootprint, HostMemory, MemoryClass};
 use crucible_server::cli::zero_config;
+use crucible_server::dict;
+use crucible_server::pyval::ints;
 use crucible_server::sched::backend::{family_stop_ids, EngineConfig, Shared};
-use crucible_server::sched::batch_backend::ReadyCheck;
+use crucible_server::sched::batch::Batch;
+use crucible_server::sched::batch_backend::{BatchOptions, BatchedEngineBackend, ReadyCheck};
+use crucible_server::sched::clock::FakeClock;
 use crucible_server::sched::clock::SystemClock;
+use crucible_server::sched::job::{JobParts, SchedJob};
 use crucible_server::sched::lines::CaptureSink;
 use crucible_server::sched::link::EngineLink;
 use std::fs;
@@ -349,6 +354,84 @@ fn find_glm5next_host_so() -> PathBuf {
         .unwrap_or_else(|| panic!("libcrucible_glm5next_host.so not found under {}", build_dir.display()))
 }
 
+
+// Lock the worker while driving its real admission and scheduling passes with a deterministic clock.
+fn with_glm_batch(tag: &str, run: impl FnOnce(&mut Batch, &FakeClock)) {
+    let ckpt = scratch(tag);
+    write_glm53_ckpt(&ckpt, 0);
+    let clock = Arc::new(FakeClock::at(100.0));
+    let options = BatchOptions {
+        checkpoint: ckpt.to_string_lossy().into_owned(),
+        context: 65_536,
+        streams: 4,
+        prefill: Some(2048),
+        prefill_interleave: 10,
+        conversation_cache_mib: 2048,
+        clock: Some(clock.clone()),
+        ..BatchOptions::default()
+    };
+    let so = find_glm5next_host_so().with_file_name("libcrucible_glm5next_fixture.so");
+    let backend = BatchedEngineBackend::start_with_link(options, move |argv, _, observer| {
+        Ok(PluginServeLineLink::start(&so, Some("glm5next"), argv, observer)?)
+    })
+    .unwrap();
+    {
+        let mut batch = backend.state.lock().unwrap();
+        run(&mut batch, &clock);
+        for entry in batch.active.values() {
+            entry.job.cancel_job();
+        }
+        batch.cancelled().unwrap();
+        assert!(batch.active.is_empty());
+    }
+    backend.close().unwrap();
+    fs::remove_dir_all(ckpt).unwrap();
+}
+
+fn enqueue(batch: &Batch, payload: crucible_chat::Dict) -> Arc<SchedJob> {
+    let mut parts = JobParts::new(payload, 100.0);
+    parts.capacity = 128;
+    let job = SchedJob::from_parts(parts);
+    batch.shared.add_pending(job.ids_len());
+    assert!(batch.shared.jobs.put_nowait(job.clone()).is_ok());
+    job
+}
+
+#[test]
+fn glm_decoder_and_followup_cross_interleave_threshold() {
+    for rows in [299, 300, 2048, 32_768] {
+        with_glm_batch("threshold", |batch, clock| {
+            enqueue(batch, dict! {"ids" => ints(&[4, 5]), "max_tokens" => 32_i64});
+            assert!(batch.work_once().unwrap());
+            assert!(batch.work_once().unwrap());
+            assert_eq!(batch.active[&1].count, 2);
+            clock.advance(0.05);
+            enqueue(batch, dict! {"ids" => ints(&vec![7; rows]), "max_tokens" => 4_i64});
+            eprintln!("GLM follow-up: {rows} uncached rows");
+            assert!(batch.work_once().unwrap());
+            assert_eq!(batch.active[&2].prefilled, rows.min(2048) as i64);
+            assert_eq!(batch.active[&2].ready, rows <= 2048);
+            if rows > 2048 {
+                clock.advance(0.3);
+                assert!(batch.work_once().unwrap());
+                assert_eq!(batch.active[&1].count, 3);
+                for chunk in 2..=16 {
+                    assert!(batch.work_once().unwrap());
+                    assert_eq!(batch.active[&2].prefilled, chunk * 2048);
+                }
+            }
+            assert_eq!(batch.active[&2].count, 1);
+            for _ in 0..32 {
+                if batch.active.is_empty() {
+                    break;
+                }
+                assert!(batch.work_once().unwrap());
+            }
+            assert!(batch.active.is_empty());
+        });
+    }
+}
+
 #[test]
 fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     let so_path = find_glm5next_host_so();
@@ -394,6 +477,7 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         state_disk: false,
         stage_job: false,
         prefill_rows: None,
+        prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
         requested_layout: (2, 262_144, 0),
@@ -403,6 +487,7 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
     };
     check.validate(&mut cfg, &ready).expect("ReadyCheck::validate must accept live glm5next ready event");
     assert_eq!(check.prefill_rows, Some(512));
+    assert!(!check.prefill_interleave);
     assert!(cfg.ping_op);
     assert_eq!(cfg.engine_line_bytes, Some(16_777_216));
 

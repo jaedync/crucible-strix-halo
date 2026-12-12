@@ -124,7 +124,7 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
              : std::string(",\"prefill_batch\":true"))
       : std::string();
   return ServeText("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-                   "\"protocol\":\"batch-v1\",\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s}", f.context, f.streams,
+                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s}", f.context, f.streams,
                    f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
                    prefill_batch_fields.c_str(),

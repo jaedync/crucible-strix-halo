@@ -385,9 +385,29 @@ inline void ValidateGlm5NextImages(const std::vector<Glm5NextImageInput>& images
 class Glm5NextSessionBase : public SessionBackend {
  public:
   virtual void AttachImages(uint64_t id, std::vector<Glm5NextImageInput> images) = 0;
+
+  // A terminal event can free the request. Only an unfinished command needs a live cursor.
+  Events PrefillChunk(uint64_t id, size_t length, std::optional<size_t>& cursor) {
+    yielded_.reset();
+    Events events = Prefill(id, {}, 0, {});
+    if (events.empty() != yielded_.has_value() || (yielded_ && (*yielded_ == 0 || *yielded_ >= length))) {
+      throw Failure(CRUCIBLE_E_ENGINE, "glm5next: invalid prefill progress");
+    }
+    cursor = yielded_.value_or(length);
+    return events;
+  }
+
+ protected:
+  Events YieldPrefill(size_t position) {
+    yielded_ = position;
+    return {};
+  }
+
+ private:
+  std::optional<size_t> yielded_;
 };
 
-class Glm5NextHostSession final : public Glm5NextSessionBase {
+class Glm5NextHostSession : public Glm5NextSessionBase {
  public:
   Glm5NextHostSession(const crucible::glm5next::Glm5NextConfig& cfg, int slots, int context)
       : cfg_(cfg), info_{slots, context, 1} {
@@ -467,7 +487,7 @@ class Glm5NextHostSession final : public Glm5NextSessionBase {
   std::map<uint64_t, ActiveSlot> active_;
 };
 
-class Glm5NextHostEngine final : public EngineBackend {
+class Glm5NextHostEngine : public EngineBackend {
  public:
   explicit Glm5NextHostEngine(const LoadConfig& config) : cfg_(LoadValidatedConfig(config.checkpoint)) {
     const int ctx = config.context > 0 ? config.context : cfg_.geom.max_position_embeddings;
@@ -496,7 +516,7 @@ class Glm5NextHostEngine final : public EngineBackend {
 
   int LogitRows() const override { return 0; }
 
- private:
+ protected:
   crucible::glm5next::Glm5NextConfig cfg_;
   EngineInfo info_;
 };
@@ -892,7 +912,7 @@ class Glm5NextHostServe final : public ServeBackend {
         std::to_string(streams_) + R"(,"prefill_rows":)" + std::to_string(info_.prefill_rows) +
         R"(,"slot_contexts":)" + slot_ctxs + R"(,"slot_bytes":)" + std::to_string(slot_bytes) +
         R"(,"has_vision":)" + (ready_vision ? "true" : "false") +
-        R"(,"ping":true,"cache_tail":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
+        R"(,"ping":true,"cache_tail":false,"prefill_interleave":false,"line_bytes":)" + std::to_string(kGlm5NextServeLineBytes) +
         R"(,"model":{"arch":"glm5_next","vocab":)" + std::to_string(info_.vocab) + R"(,"eos":)" +
         std::to_string(info_.eos) + R"(,"layers":)" + std::to_string(info_.layers) + R"(,"hidden":)" +
         std::to_string(info_.hidden) + "}}";
@@ -962,9 +982,8 @@ class Glm5NextHostServe final : public ServeBackend {
         if (it == active_.end()) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next serve: unknown request_id for prefill");
         }
-        const size_t prompt_len = it->second.prompt_len;
-        events = session_->Prefill(cmd.request_id, {}, 0, {});
-        cursor = prompt_len;
+        events = dynamic_cast<Glm5NextSessionBase&>(*session_).PrefillChunk(
+            cmd.request_id, it->second.prompt_len, cursor);
       } else if (op == "step") {
         events = session_->Step(cmd.request_ids);
       } else if (op == "verify_step") {

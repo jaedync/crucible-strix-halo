@@ -29,7 +29,7 @@ disk_file = os.environ.get("FAKE_DISK_FILE")
 if os.environ.get("FAKE_PID_FILE"):
     with open(os.environ["FAKE_PID_FILE"], "w") as pid_file: pid_file.write(str(os.getpid()))
 ready = dict(event="ready", context=contexts[0], streams=len(contexts), prefill_rows=rows, slot_contexts=contexts,
-             protocol="batch-v1", cache_tail=True, model=dict(arch="qwen4_exp", vocab=248320, eos=248044, layers=48, hidden=2560))
+             protocol="batch-v1", prefill_interleave=True, cache_tail=True, model=dict(arch="qwen4_exp", vocab=248320, eos=248044, layers=48, hidden=2560))
 if state_disk: ready["state_disk"] = True
 # FAKE_FIT=STEP (cache, streams or context): the engine's start-time memory fit changed the layout (memory stage 2,
 # engine/serve/batched_serve.h BatchFitJson). The requested values come from the arguments; FAKE_SLOT_CONTEXTS is the

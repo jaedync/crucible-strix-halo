@@ -269,6 +269,7 @@ pub struct ReadyCheck {
     // Results:
     pub memory_fit: Option<MemoryFit>,
     pub prefill_rows: Option<i64>,
+    pub prefill_interleave: bool,
     pub prefill_batch: bool,
     pub prefill_batch_rows: Option<i64>,
     pub free_contexts: Vec<i64>,
@@ -325,6 +326,7 @@ impl ReadyCheck {
             config.flush_seconds = STATE_FLUSH_SECONDS;
         }
         self.stage_job = self.state_disk && matches!(ready.get("stage_job"), Some(Value::Bool(true)));
+        self.prefill_interleave = matches!(ready.get("prefill_interleave"), Some(Value::Bool(true)));
         self.prefill_batch = matches!(ready.get("prefill_batch"), Some(Value::Bool(true)));
         self.prefill_batch_rows = if self.prefill_batch {
             int_of(ready.get("prefill_batch_rows")).filter(|r| (64..=32768).contains(r))
@@ -488,7 +490,7 @@ impl BatchedEngineBackend {
         batch.output_timeout = options.output_timeout;
         batch.packed_op = options.packed_op.clone();
         batch.pack_enter = plan.pack_enter;
-        batch.prefill_interleave = options.prefill_interleave;
+        batch.prefill_interleave = if check.prefill_interleave { options.prefill_interleave } else { 0 };
         batch.interleave_min_rows = options.interleave_min_rows;
         batch.packed_rows = environ.get("CRUCIBLE_PACKED_ROWS").cloned().unwrap_or_default();
         batch.spec_span = spec_span_rows(environ.get("CRUCIBLE_SPEC_SPAN").map(String::as_str).unwrap_or(""));

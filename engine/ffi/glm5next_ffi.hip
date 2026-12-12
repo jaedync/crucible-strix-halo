@@ -383,7 +383,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         const size_t boundary = r.req.cache_prefix_tokens ? std::min(size_t(r.req.cache_prefix_tokens), limit) : limit;
         frontiers = BatchCacheFrontiers(r.req.ids.size(), boundary, chunk, size_t(r.req.shared_prefix_tokens));
       }
-      for (size_t off = size_t(r.cached_tokens); off < r.req.ids.size(); off += size_t(chunk)) {
+      // The state owns the committed position. cached_tokens counts only restored rows.
+      for (size_t off = size_t(r.state.pos); off < r.req.ids.size(); off += size_t(chunk)) {
         const size_t n = std::min(size_t(chunk), r.req.ids.size() - off);
         std::vector<int> slice(r.req.ids.begin() + std::ptrdiff_t(off), r.req.ids.begin() + std::ptrdiff_t(off + n));
         std::vector<int> slot_slice;
@@ -408,12 +409,19 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
               dw_, slice, image_embeds.empty() ? nullptr : &image_embeds, slot_ptr, r.state, ws_,
               /*last_row_only=*/true, /*warm_mtp=*/warm_req_mtp, nullptr);
         }
+        if (size_t(r.state.pos) != off + n) throw std::runtime_error("glm5next: unexpected forward position");
         for (const auto& frontier : frontiers) {
           if (off + n == frontier.position) SavePrefix(r, frontier, frontier.position == frontiers.back().position);
         }
+        // Vision embeddings live only for this call. Text can release the shared workspace between chunks.
+        if (!is_last && r.images.empty()) {
+          if (logit_view_) logit_view_->ClearIfGpu(ws_.logits);
+          r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
+          return YieldPrefill(size_t(r.state.pos));
+        }
       }
       r.cache_bytes = cache_.Bytes() + reserved_.UsedBytes();
-      r.prefill_seconds = std::max(0.0, glm5next::SteadyNowSeconds() - t0);
+      r.prefill_seconds += std::max(0.0, glm5next::SteadyNowSeconds() - t0);
       r.prefilled = true;
       r.images.clear();
       if (greedy) {

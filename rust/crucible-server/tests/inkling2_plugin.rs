@@ -369,6 +369,7 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
         state_disk: false,
         stage_job: false,
         prefill_rows: None,
+        prefill_interleave: false,
         prefill_batch: false,
         prefill_batch_rows: None,
         requested_layout: (2, 32, 0),

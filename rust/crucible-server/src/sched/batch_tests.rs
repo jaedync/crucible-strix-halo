@@ -126,6 +126,23 @@ fn test_ready_prefill_is_required_and_strict() {
 }
 
 #[test]
+fn interleave_requires_explicit_boolean_support() {
+    let (mut check, mut config) = ready_check(128, 1);
+    for (field, enabled) in [
+        (r#","prefill_interleave":true"#, true),
+        ("", false),
+        (r#","prefill_interleave":1"#, false),
+        (r#","prefill_interleave":false"#, false),
+    ] {
+        let ready = v(&format!(
+            r#"{{"event":"ready","protocol":"batch-v1","context":128,"streams":1,"slot_contexts":[128],"prefill_rows":64{field}}}"#
+        ));
+        check.validate(&mut config, &ready).unwrap();
+        assert_eq!(check.prefill_interleave, enabled);
+    }
+}
+
+#[test]
 fn test_slot_classes_are_forwarded_and_validated() {
     let p =
         plan(&BatchOptions { context: 128, streams: 3, short_streams: 2, short_ctx: 16, ..BatchOptions::default() })

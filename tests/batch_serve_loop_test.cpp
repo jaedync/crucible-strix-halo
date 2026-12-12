@@ -297,8 +297,14 @@ void TestReadyLineMatchesTheOldCode() {
             out.Flush();
             return 0;
           });
-          CheckSame(old_run, new_run);
           CHECK(new_run.out.writes.size() == 1);
+          auto compatible = new_run;
+          auto& line = compatible.out.writes.front();
+          const std::string capability = R"("prefill_interleave":true,)";
+          const auto pos = line.find(capability);
+          CHECK(pos != std::string::npos);
+          line.erase(pos, capability.size());
+          CheckSame(old_run, compatible);
           ++cases;
         }
   CHECK(cases == 16);
