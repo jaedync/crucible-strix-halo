@@ -37,6 +37,8 @@ const UNIFORM: [i64; 3] = [64, 64, 64];
 const ROWS: i64 = 4;
 const TICK: f64 = 0.01;
 
+mod admission_model;
+
 struct Lease {
     tag: i64,
     len: i64,

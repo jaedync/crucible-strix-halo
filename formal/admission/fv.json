@@ -1,0 +1,124 @@
+{
+  "spec": "admission.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "c2ff412e",
+  "invariants": [
+    "withinBudget",
+    "exactCharge",
+    "allSlots",
+    "reclaimed"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/sched/batch.rs",
+      "what": "admit, open, compile_pending, release, cancelled"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "batch_submit, work"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/backend.rs",
+      "what": "pending tokens and ownership"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/link.rs",
+      "what": "send and reply boundary"
+    }
+  ],
+  "checks": [
+    {
+      "name": "fixed",
+      "expect": "pass"
+    },
+    {
+      "name": "original-budget",
+      "why": "Release the charge before the engine reply, as at c2ff412e.",
+      "replace": [
+        {
+          "from": "EARLY = false",
+          "to": "EARLY = true"
+        }
+      ],
+      "expect": {
+        "violates": "withinBudget"
+      }
+    },
+    {
+      "name": "original-release",
+      "why": "Keep the released job until a later prefill, as at c2ff412e.",
+      "replace": [
+        {
+          "from": "KEEP_RELEASED = false",
+          "to": "KEEP_RELEASED = true"
+        }
+      ],
+      "expect": {
+        "violates": "reclaimed"
+      }
+    },
+    {
+      "name": "mutant-overbook",
+      "mirrors": "batch_backend.rs:603 omits the token limit",
+      "replace": [
+        {
+          "from": "n <= LIMIT - s.pending",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "withinBudget"
+      }
+    },
+    {
+      "name": "mutant-missing-debit",
+      "mirrors": "batch.rs: open keeps its pending charge on success",
+      "replace": [
+        {
+          "from": "if (EARLY) s.pending else s.pending - COST",
+          "to": "s.pending"
+        }
+      ],
+      "expect": {
+        "violates": "exactCharge"
+      }
+    },
+    {
+      "name": "mutant-lost-slot",
+      "mirrors": "batch.rs:1031 omits the return on compile_pending",
+      "replace": [
+        {
+          "from": "retries: s.retries + 1, free: s.free + 1",
+          "to": "retries: s.retries + 1, free: s.free"
+        }
+      ],
+      "expect": {
+        "violates": "allSlots"
+      }
+    },
+    {
+      "name": "mutant-keep-on-close",
+      "mirrors": "batch.rs:899 retains the cancelled job",
+      "replace": [
+        {
+          "from": "retained: KEEP_RELEASED",
+          "to": "retained: true"
+        }
+      ],
+      "expect": {
+        "violates": "reclaimed"
+      }
+    }
+  ],
+  "traces": {
+    "check": "fixed",
+    "out": "traces.itf.jsonl.gz",
+    "n": 128,
+    "steps": 11,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessRetry",
+      "witnessRefusal"
+    ]
+  }
+}

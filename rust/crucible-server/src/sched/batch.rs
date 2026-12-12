@@ -207,8 +207,6 @@ pub struct Batch {
     /// id(job) -> (first refusal, next open)
     pub compile_waits: HashMap<usize, (f64, f64)>,
     pub queued_polls: HashMap<usize, f64>,
-    /// Entries that left self.active during the current command (Python keeps the object alive in _prefill).
-    pub detached: IndexMap<u64, LiveRequest>,
     pub next_id: u128,
     pub prefill_rows: Option<i64>,
     pub prefill_batch_op: bool,
@@ -270,7 +268,6 @@ impl Batch {
             staging: HashMap::new(),
             compile_waits: HashMap::new(),
             queued_polls: HashMap::new(),
-            detached: IndexMap::new(),
             next_id: 1,
             prefill_rows: None,
             prefill_batch_op: false,
@@ -919,7 +916,6 @@ impl Batch {
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: _release"))?;
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
-        self.detached.insert(id, entry);
         Ok(())
     }
 
@@ -1021,12 +1017,12 @@ impl Batch {
                 self.queued_polls.remove(&job.key());
             }
             self.take_waiting(&job);
-            self.shared.add_pending(-job.ids_len());
             let Some(slot) = slot_context else {
+                self.shared.add_pending(-job.ids_len());
                 self.forget_job(&job);
                 return Ok(true);
             };
-            return self.open(&job, slot);
+            return self.open_waiting(&job, slot);
         }
         Ok(false)
     }
@@ -1060,7 +1056,6 @@ impl Batch {
             return Ok(());
         }
         self.compile_waits.insert(job.key(), (first, now + constraint::COMPILE_POLL_SECONDS));
-        self.shared.add_pending(job.ids_len());
         self.waiting.push_front(job);
         Ok(())
     }
@@ -1339,6 +1334,16 @@ impl Batch {
     }
 
     /// server/batch_backend.py: _open
+    fn open_waiting(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
+        // A submitter can run while open waits on the engine. Keep the reservation until we know
+        // whether compile_pending put this job back at the front. Never hold the lock over I/O.
+        let result = self.open(job, slot_context);
+        if !self.waiting.front().is_some_and(|head| Arc::ptr_eq(head, job)) {
+            self.shared.add_pending(-job.ids_len());
+        }
+        result
+    }
+
     pub fn open(&mut self, job: &Arc<SchedJob>, slot_context: i64) -> SchedResult<bool> {
         if let Some(stub) = self.open_stub.as_mut() {
             return Ok(stub(job, slot_context));
@@ -1477,7 +1482,6 @@ impl Batch {
                 };
                 self.kept.shift_remove(&key);
                 self.take_waiting(&follow);
-                self.shared.add_pending(-follow.ids_len());
                 self.free_contexts.push(slot_context);
                 if !self.free_contexts.contains(&chosen) {
                     // Engine FreeSlot picks a kept slot of another class; swap that kept entry to slot_context.
@@ -1489,7 +1493,7 @@ impl Batch {
                         self.free_contexts.push(chosen);
                     }
                 }
-                return self.open(&follow, chosen);
+                return self.open_waiting(&follow, chosen);
             }
         }
         Ok(false)
@@ -1551,21 +1555,13 @@ impl Batch {
         encoder_rows(entry.vision_slices, self.encoder_slice_seconds, self.prefill_rate)
     }
 
-    /// The entry of a request, also when the command released it (Python's _prefill keeps the object).
-    fn any_entry_mut(&mut self, id: u64) -> SchedResult<&mut LiveRequest> {
-        if self.active.contains_key(&id) {
-            return self.entry_mut(id);
-        }
-        self.detached.get_mut(&id).ok_or_else(|| key_error("batch_backend.py: _prefill entry"))
-    }
-
     /// server/batch_backend.py: _prefill. One prompt chunk (or one encoder slice), with the decoders that can decode
     /// inside it.
     pub fn prefill(&mut self, id: u64) -> SchedResult<()> {
-        self.detached.clear();
-        let (total, prefilled) = {
+        // A terminal reply releases its job immediately. Only these scalars feed the rate estimate.
+        let (total, prefilled, head, vision_slices) = {
             let entry = self.entry(id)?;
-            (entry.job.ids_len(), entry.prefilled)
+            (entry.job.ids_len(), entry.prefilled, entry.restored, entry.vision_slices)
         };
         let mut rows = 0;
         if let Some(grid) = self.prefill_rows {
@@ -1604,14 +1600,15 @@ impl Batch {
         }
         let measured = self.prefill_cursor.is_some();
         let alive = self.active.contains_key(&id);
-        let entry_prefilled = self.any_entry_mut(id)?.prefilled;
         if let Some(cursor) = self.prefill_cursor {
-            rows = cursor - entry_prefilled;
+            rows = cursor - prefilled - self.prefill_copied;
         } else if self.prefill_copied != 0 {
             rows = 0; // the copy already moved the progress (_copied_rows)
-        } else if self.any_entry_mut(id)?.vision_slices != 0 {
-            // No cursor from an engine that reports slices: the command ran one encoder slice and no prompt row.
-            self.any_entry_mut(id)?.vision_slices -= 1;
+        } else if vision_slices != 0 {
+            // A command without a cursor ran one encoder slice and no prompt row.
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.vision_slices -= 1;
+            }
             rows = 0;
             // One slice, about 76 ms. A command with decoders attached or a failed slice is no slice time (review-vs).
             if elapsed > 0.0 && decoders.is_empty() && alive {
@@ -1619,11 +1616,10 @@ impl Batch {
                 self.encoder_slice_seconds = 0.7 * self.encoder_slice_seconds + 0.3 * sample;
             }
         }
-        let entry = self.any_entry_mut(id)?;
-        entry.prefilled += rows;
-        let head = std::mem::replace(&mut entry.restored, false);
-        let (job, done) = (entry.job.clone(), entry.prefilled);
-        if alive {
+        if let Some(entry) = self.active.get_mut(&id) {
+            entry.prefilled += rows;
+            entry.restored = false;
+            let (job, done) = (entry.job.clone(), entry.prefilled);
             // Without an engine cursor, rows are scheduled prompt rows: a restored tail's head chunk runs fewer.
             let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
             let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
@@ -1723,7 +1719,6 @@ impl Batch {
 
     /// Runs one multi-slot short-prefill batch command over `ids` (all single-chunk cold short prompts).
     pub fn prefill_batch(&mut self, ids: &[u64]) -> SchedResult<()> {
-        self.detached.clear();
         let mut planned: Vec<(u64, i64)> = Vec::with_capacity(ids.len());
         let mut total_rows = 0i64;
         for &id in ids {
@@ -1752,12 +1747,10 @@ impl Batch {
             });
         }
         for (id, rows) in planned {
-            let alive = self.active.contains_key(&id);
-            let entry = self.any_entry_mut(id)?;
-            entry.prefilled += rows;
-            entry.restored = false;
-            let (job, done) = (entry.job.clone(), entry.prefilled);
-            if alive {
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.prefilled += rows;
+                entry.restored = false;
+                let (job, done) = (entry.job.clone(), entry.prefilled);
                 let first_id = job.after.as_ref().map(|first| first.turn_get("request_id").unwrap_or(Value::Null));
                 let line = lines::prefill_line(&lock(&job.turn), done, job.ids_len(), end, first_id.as_ref());
                 self.emit(&line);
@@ -1843,7 +1836,11 @@ impl Batch {
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
         let mut progress = self.cancelled()?;
-        while self.admit()? {
+        // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
+        for _ in 0..WAITING_LIMIT {
+            if !self.admit()? {
+                break;
+            }
             progress = true;
         }
         self.sync_count();
