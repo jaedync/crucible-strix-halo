@@ -831,6 +831,9 @@ pub fn build_native_tokenizer(call: &Call<NativeObj>) -> R<Arc<dyn Tokenizer>> {
 }
 
 #[cfg(test)]
+mod stream_properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
