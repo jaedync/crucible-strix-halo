@@ -106,7 +106,7 @@ pub fn chat_body(body: &Value) -> R<Value> {
     if let Some(first) = anthropic::unknown_fields(api, is_field).first() {
         return Err(ApiError::param(format!("{first} is not supported by /v1/messages."), first));
     }
-    let Some(max_tokens) = api.get("max_tokens") else {
+    let Some(max_tokens) = api.get("max_tokens").filter(|value| !value.is_null()) else {
         return Err(ApiError::param("max_tokens is required.", "max_tokens"));
     };
     refuse_blocks(api.get("messages"))?;
@@ -565,6 +565,8 @@ mod tests {
 
     #[test]
     fn max_tokens_is_required() {
+        let null = refused(&j(r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":null}"#));
+        assert_eq!(null.param.as_deref(), Some("max_tokens"));
         let error = refused(&j(r#"{"messages": [{"role": "user", "content": "x"}]}"#));
         assert_eq!((error.message.as_str(), error.param.as_deref()), ("max_tokens is required.", Some("max_tokens")));
         assert_eq!(

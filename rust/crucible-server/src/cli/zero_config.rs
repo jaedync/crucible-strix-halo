@@ -272,6 +272,21 @@ pub fn prepare_serve_with(
 
     // 4. 96 GB / 128 GB Strix Halo UMA auto-fit for omitted layout flags (inserted before `--` at index 1).
     if !flags.no_auto_fit && !flags.serial {
+        // The native parser resolves abbreviations, repeated flags and Python integer syntax.
+        let mut flags = flags;
+        flags.explicit_ctx = parsed.int("ctx");
+        flags.explicit_streams = parsed.int("streams");
+        flags.explicit_cache_mib = parsed.int("conversation_cache_mib");
+        flags.explicit_host_reserve_mib = parsed.int("host_reserve_mib");
+        flags.has_ctx = flags.explicit_ctx.is_some();
+        flags.has_streams = flags.explicit_streams.is_some();
+        flags.has_cache_mib = flags.explicit_cache_mib.is_some();
+        flags.has_host_reserve = flags.explicit_host_reserve_mib.is_some();
+        // The parser supplies zero for omitted short-slot flags, unlike the four fields above.
+        flags.explicit_short_ctx = parsed.int("short_ctx").filter(|&n| flags.has_short_ctx || n != 0);
+        flags.explicit_short_streams = parsed.int("short_streams").filter(|&n| flags.has_short_streams || n != 0);
+        flags.has_short_ctx = flags.explicit_short_ctx.is_some();
+        flags.has_short_streams = flags.explicit_short_streams.is_some();
         let dtype = parsed.str("kv_cache_dtype");
         let fp = uma_fit::measure_checkpoint_for_window(&ckpt, window, dtype.as_deref());
         let run = memory_fit::GlmRun {

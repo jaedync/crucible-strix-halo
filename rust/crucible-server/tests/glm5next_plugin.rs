@@ -309,6 +309,7 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
             ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
         zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
     };
+    assert!(prepare(&["--streams", "2", "--ctx", "1_048_576"]).is_err());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_err());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--mtp-window=0"]).is_ok());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill", "4096", "--mtp-window", "0"]).is_err());

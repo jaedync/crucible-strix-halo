@@ -159,7 +159,7 @@ fn check_weights(dir: &Path) -> Result<(), String> {
         let path = entry.map_err(|_| "cannot read the weight inventory")?.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
         let Some(stem) = name.strip_suffix(".safetensors") else { continue };
-        if matches!(stem, "ngram_embedding" | "mtp" | "mtp4" | "mtp_fc_hidden_bf16" | "adapter_model") {
+        if matches!(stem, "ngram_embedding" | "vision_k6" | "mtp" | "mtp4" | "mtp_fc_hidden_bf16" | "adapter_model") {
             continue;
         }
         if let Some((prefix, number, total)) = numbered_shard(stem) {
@@ -666,6 +666,7 @@ mod tests {
         assert!(err.contains("weight") && err.contains("tokenizer") && err.contains("--offline"), "{err}");
         fs::write(snap.join("vocab.tiktoken"), b"vocab").unwrap();
         fs::write(snap.join("ngram_embedding.safetensors"), b"sidecar").unwrap();
+        fs::write(snap.join("vision_k6.safetensors"), b"tower").unwrap();
         fs::write(snap.join("pack.safetensors"), b"").unwrap();
         assert!(offline().is_err());
         let first = snap.join("model-00001-of-00002.safetensors");
