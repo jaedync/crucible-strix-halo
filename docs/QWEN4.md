@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.7` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.8` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -183,9 +183,16 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.7)
+## Latest measured highlights (v0.43.2 to v0.44.8)
 
-Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile) on `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
+Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA):
+
+- **Zero-spill ROCm 10.2, 140 W boost prefill, and multi-stream sampled decode (As of `v0.44.8`, `performance` profile, 102-arm sweep, full matrix in [BENCHMARKS.md](BENCHMARKS.md)):**
+  - `EXL3 4.08 HQ`: cold `140 W` boost prefill `4,615.5 tok/s` (`16K`, `3.42 s`, `140.1 W`), `4,498.5 tok/s` (`32K`, `7.04 s`), `4,119.1 tok/s` (`122K`, `29.59 s`, `140.0 W`); 4-minute soak (`52 x 16K`) held `139.9 W` (`2,676 to 2,690 MHz`). Decode (`384` tokens, MTP-7, greedy / vendor-sampled `T=0.7, top_p=0.80, top_k=20, pen=1.5` for thinking off): `C=1` `138.09 / 121.35 tok/s` (`112.1 W`), `C=1` thinking on (`T=1.0, top_p=0.95, top_k=20, pen=0`) `128.29 / 115.98`, `C=4` `245.67 / 241.39`, `C=8` `285.78 / 275.07`, `C=12` `386.74 / 370.49 tok/s` (`+22.1%` sampled vs `v0.44.7`), `C=16` `399.25 / 383.12 tok/s`.
+  - `EXL3 5.05 bpw`: cold `140 W` boost prefill `4,578.8` (`16K`) / `4,443.6 tok/s` (`32K`); decode (greedy / sampled): `C=1` `101.18 / 98.51 tok/s` (`103.3 W`), `C=12` `331.56 / 313.54 tok/s` (`111.3 W`).
+  - `libcrucible_qwen4.so` compiles `1,155/1,155` ROCm 10.2 kernels with `SCRATCH=0, VSPILL=0, SSPILL=0`.
+
+The earlier `balanced`-profile rows below use `EXL3 4.08 bpw` with the official Dec 7 (`1207`) `mtp4.safetensors` sidecar:
 
 - **ROCm 10.2.0 and unified `MoeSgStageKernel<1..4>` (As of `v0.44.7`, `CRUCIBLE_PLE_HOST=1`, `--prefill 4096 --n 128`, vs `v0.44.6`):** `code_5079` MTP prefill `3,835.0 tok/s` (`+3.11%`) and decode `122.53 tok/s` (`+0.54%`); `prose_3669` AR prefill `3,836.2 tok/s` (`+1.82%`) and decode `69.57 tok/s` (`+0.22%`); `code_43441` MTP prefill `3,850.2 tok/s` (`+1.83%`); `CRUCIBLE_EXACT=1` stays `0.000000` bit-exact (`bytes_equal=True`).
 

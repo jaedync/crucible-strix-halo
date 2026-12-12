@@ -85,7 +85,15 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 
 ## Measured performance and gates
 
-Measured on AMD Radeon 8060S (`gfx1151`, 128 GB UMA, balanced power profile, greedy `T=0`) with `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`).
+### v0.44.8 (ROCm 10.2, Greedy vs Vendor Sampled, `performance` profile)
+
+As of `v0.44.8` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`, full 102-arm report in [BENCHMARKS.md](BENCHMARKS.md)):
+
+- **Cold prefill (vs `v0.44.7`):** `16K` `557.52` to `616.24 tok/s` (`+10.5%`, `26.131 s`, `135.5 W`, `2,804 MHz`); `32K` `545.83` to `611.97 tok/s` (`+12.1%`, `52.321 s`, `138.9 W`, `2,809 MHz`).
+- **Decode (`384` tokens, MTP-3, Greedy / Vendor-Sampled `T=1.0, top_p=0.95`):** `C=1` `28.74 / 27.28 tok/s` (`104.2 / 104.7 W`, `2,900 / 2,883 MHz`); `C=4` `57.02 / 49.64 tok/s` (`+20.9%` greedy vs `47.15`, `+16.0%` sampled vs `42.79`, `125.7 / 123.5 W`, exact AR-vs-MTP token-ID SHA-256 parity).
+- **Register gate (`gfx1151`, As of `v0.44.8`):** `167/167` `libcrucible_glm5next.so` kernels compile with `SCRATCH=0, VSPILL=0, SSPILL=0` on ROCm 10.2.
+
+Earlier `balanced`-profile measurements on `turboderp/GLM-5.3-Flash-exl3@sc_2.60bpw` (`101.437 GiB`, `4 x 256K` slots, `--vision`, greedy `T=0`):
 
 ### v0.44.7 (ROCm 10.2.0, prefill turbo, fused MoE/mHC, and reserved checkpoints)
 
