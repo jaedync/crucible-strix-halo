@@ -154,6 +154,7 @@ fn attention(c: &Glm5NextConfig, r: u128, ctx: u128) -> u128 {
     let idx = c.index_head_dim as u128;
     let nh = c.index_n_heads as u128;
     let blocks = ctx.div_ceil(c.index_kpool as u128);
+    let sel_stride = (c.index_topk as u128 + c.index_kpool as u128 - 1 + 3) & !3;
     const BATCH: u128 = 64;
     spans(&[
         r * c.q_lora_rank as u128 * 4,
@@ -169,9 +170,9 @@ fn attention(c: &Glm5NextConfig, r: u128, ctx: u128) -> u128 {
         idx * 4,
         BATCH * blocks * 4,
         4096,
-        ctx.max(nh) * 4,
+        sel_stride * 4,
         4,
-        BATCH * c.index_topk as u128 * 4,
+        BATCH * sel_stride * 4,
         BATCH * 4,
         r * 4,
         r * nh * 4,
@@ -246,10 +247,10 @@ mod tests {
         }
         assert_eq!(rollback(&cfg), 325_539_840);
         for (prefill, exact, workspace) in [
-            (2048, false, 2_581_450_752_u64),
-            (4096, false, 4_922_028_032),
-            (2048, true, 2_715_668_480),
-            (4096, true, 5_190_463_488),
+            (2048, false, 2_580_411_648_u64),
+            (4096, false, 4_920_988_928),
+            (2048, true, 2_714_629_376),
+            (4096, true, 5_189_424_384),
         ] {
             for mtp in [false, true] {
                 let run = GlmRun { prefill, exact, mtp, vision: false };

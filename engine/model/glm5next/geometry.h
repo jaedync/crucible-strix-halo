@@ -67,6 +67,12 @@ struct Glm5NextVisionGeometry {
   }
 };
 
+// The transient selection row holds complete pools and up to kpool - 1 extra
+// tokens. Round to four IDs so that the HIP scatter can store int4 vectors.
+constexpr int DsaSelectionStride(int index_topk, int kpool) noexcept {
+  return (index_topk + kpool - 1 + 3) & ~3;
+}
+
 struct Glm5NextGeometry {
   // Core transformer dimensions.
   int hidden_size = 0;
@@ -159,6 +165,9 @@ struct Glm5NextGeometry {
   constexpr int MlaQWidth() const noexcept { return num_attention_heads * qk_head_dim; }
   constexpr int MlaVWidth() const noexcept { return num_attention_heads * v_head_dim; }
   constexpr int IndexerQWidth() const noexcept { return index_n_heads * index_head_dim; }
+  constexpr int DsaDenseKeys(int visible) const noexcept {
+    return index_kpool_always_select_tail ? visible : visible - visible % index_kpool;
+  }
 
   std::vector<LayerKind> DefaultLayerTypes() const {
     std::vector<LayerKind> out;

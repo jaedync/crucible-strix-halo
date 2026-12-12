@@ -657,7 +657,8 @@ inline void DsaIndexerCompressBlock(const float* k_block_cxd, const float* gate_
 }
 
 // Scores compressed kpool blocks and selects causal token indices in [0..query_pos].
-// When always_select_tail is true, the tail block containing query_pos is unconditionally included.
+// Transformers select_compression_indices ranks only complete pools. An unfinished
+// pool, if requested, is appended outside the history budget.
 inline std::vector<int> DsaIndexerSelectTopK(const float* q_idx_hxd, const float* weights_proj_h,
                                              const float* k_pool_bxd, int n_heads, int dim, int query_pos,
                                              int kpool, int index_topk, bool always_select_tail) {
@@ -665,15 +666,14 @@ inline std::vector<int> DsaIndexerSelectTopK(const float* q_idx_hxd, const float
   if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) {
     throw std::invalid_argument("glm5next: invalid DSA indexer parameters");
   }
-  if (seq_len <= index_topk) {
-    std::vector<int> all(static_cast<size_t>(seq_len));
+  const int n_blocks = seq_len / kpool;
+  const int k_blocks = index_topk / kpool;
+  const int end = always_select_tail ? seq_len : n_blocks * kpool;
+  if (n_blocks <= k_blocks) {
+    std::vector<int> all(static_cast<size_t>(end));
     std::iota(all.begin(), all.end(), 0);
     return all;
   }
-
-  const int n_blocks = (seq_len + kpool - 1) / kpool;
-  const int tail_block = n_blocks - 1;
-  const int k_blocks = std::min(n_blocks, (index_topk + kpool - 1) / kpool);
 
   struct BlockScore {
     int block;
@@ -696,33 +696,19 @@ inline std::vector<int> DsaIndexerSelectTopK(const float* q_idx_hxd, const float
     scored.push_back({b, s});
   }
 
+  std::partial_sort(scored.begin(), scored.begin() + k_blocks, scored.end(),
+                    [](const BlockScore& a, const BlockScore& b) {
+                      if (a.score != b.score) return a.score > b.score;
+                      return a.block < b.block;
+                    });
   std::vector<int> tokens;
-  tokens.reserve(size_t(index_topk));
-  auto append_block = [&](int b) {
-    const int t0 = b * kpool;
-    const int t1 = std::min(seq_len, t0 + kpool);
-    for (int t = t0; t < t1 && int(tokens.size()) < index_topk; ++t) {
-      tokens.push_back(t);
-    }
-  };
-  if (always_select_tail) {
-    // Always preserve the causal tail block first so non-multiple-of-kpool budgets never drop tail tokens.
-    append_block(tail_block);
-    scored.erase(scored.begin() + tail_block);
-  }
-  const int remain_blocks = std::max(0, k_blocks - (always_select_tail ? 1 : 0));
-  if (remain_blocks > 0 && !scored.empty() && int(tokens.size()) < index_topk) {
-    const int take = std::min(remain_blocks, int(scored.size()));
-    std::partial_sort(scored.begin(), scored.begin() + take, scored.end(),
-                      [](const BlockScore& a, const BlockScore& b) {
-                        if (a.score != b.score) return a.score > b.score;
-                        return a.block < b.block;
-                      });
-    for (int i = 0; i < take && int(tokens.size()) < index_topk; ++i) {
-      append_block(scored[size_t(i)].block);
-    }
+  tokens.reserve(size_t(k_blocks * kpool + (end - n_blocks * kpool)));
+  for (int i = 0; i < k_blocks; ++i) {
+    const int first = scored[size_t(i)].block * kpool;
+    for (int j = 0; j < kpool; ++j) tokens.push_back(first + j);
   }
   std::sort(tokens.begin(), tokens.end());
+  for (int i = n_blocks * kpool; i < end; ++i) tokens.push_back(i);
   return tokens;
 }
 

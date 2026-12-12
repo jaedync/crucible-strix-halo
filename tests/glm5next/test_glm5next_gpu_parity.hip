@@ -17,6 +17,7 @@
 #include "../../engine/model/glm5next/gpu_moe_kernels.h"
 #include "../../engine/model/glm5next/gpu_vision_kernels.h"
 #include "../../engine/model/glm5next/vision_ref.h"
+#include "dsa_oracle.h"
 
 #include <hip/hip_runtime.h>
 
@@ -383,10 +384,10 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
                 float(mismatches), 0.0f);
   }
 
-  // Case B (H1 regression): index_topk % kpool != 0 with always_select_tail=true -> exact [0, 12, 13, 14, 15].
+  // Case B: a non-aligned budget admits one whole pool; the last complete pool competes.
   {
     const std::vector<float> sc = {10.0f, 5.0f, 3.0f, 1.0f};
-    const std::vector<int> expect = {0, 12, 13, 14, 15};
+    const std::vector<int> expect = {0, 1, 2, 3};
     DevBuf<float> d_sc(sc);
     DevBuf<int> d_sel_out(16), d_nsel(1);
     LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr, 16, 4, 5, true, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr, nullptr);
@@ -397,13 +398,13 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
     for (size_t i = 0; i < expect.size() && int(i) < gn; ++i) {
       if (gs[i] != expect[i]) ++mm;
     }
-    CheckParity("DSA Radix TopK (topk=5, kpool=4, tail=true -> [0,12,13,14,15])", float(mm), 0.0f);
+    CheckParity("DSA Radix TopK (topk=5, kpool=4, tail=true -> [0,1,2,3])", float(mm), 0.0f);
   }
 
-  // Case C: index_topk % kpool != 0 with partial tail block highest & always_select_tail=false -> [4, 5, 6, 7, 16].
+  // Case C: an unfinished pool cannot compete, even when it has the highest score.
   {
     const std::vector<float> sc = {1.0f, 8.0f, 2.0f, 3.0f, 10.0f};
-    const std::vector<int> expect = {4, 5, 6, 7, 16};
+    const std::vector<int> expect = {4, 5, 6, 7};
     DevBuf<float> d_sc(sc);
     DevBuf<int> d_sel_out(17), d_nsel(1);
     LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr, 17, 4, 5, false, d_rad.ptr, d_sel_out.ptr, d_nsel.ptr, nullptr);
@@ -417,7 +418,7 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
     CheckParity("DSA Radix TopK (seq=17, topk=5, partial tail, tail=false)", float(mm), 0.0f);
   }
 
-  // Case D: All-tied scores across 256 blocks -> deterministic smallest-ID tie-break + tail preservation.
+  // Case D: all 256 blocks tie, including the last complete block.
   {
     const std::vector<float> sc(256, 0.0f);
     DevBuf<float> d_sc(sc);
@@ -427,11 +428,8 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
     const int gn = d_nsel.ToHost()[0];
     const auto gs = d_sel_out.ToHost();
     int mm = (gn == 64) ? 0 : 1000;
-    for (int i = 0; i < 60 && i < gn; ++i) {
+    for (int i = 0; i < 64 && i < gn; ++i) {
       if (gs[static_cast<size_t>(i)] != i) ++mm;
-    }
-    for (int i = 0; i < 4 && (60 + i) < gn; ++i) {
-      if (gs[static_cast<size_t>(60 + i)] != 1020 + i) ++mm;
     }
     CheckParity("DSA Radix TopK (256 all-tied blocks)", float(mm), 0.0f);
   }
@@ -444,26 +442,10 @@ void TestMlaDsaFp8Parity(std::mt19937& rng) {
     std::vector<float> sc(static_cast<size_t>(n_blk));
     for (int b = 0; b < n_blk; ++b) {
       // Deterministic mix of negative, -0.0f, +0.0f, positive, and intentional ties at the threshold!
-      const int bucket = (b * 1103515245 + 12345) & 0x1FFF;
+      const int bucket = (static_cast<unsigned>(b) * 1103515245u + 12345u) & 0x1FFFu;
       sc[static_cast<size_t>(b)] = (bucket == 4096) ? -0.0f : (static_cast<float>(bucket - 4096) * 0.01f);
     }
-    // Reference matching DsaIndexerSelectTopK tie-break (score desc, block_id asc).
-    std::vector<int> idx(static_cast<size_t>(n_blk - 1));
-    std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + 511, idx.end(), [&](int a, int b) {
-      if (sc[static_cast<size_t>(a)] != sc[static_cast<size_t>(b)]) {
-        return sc[static_cast<size_t>(a)] > sc[static_cast<size_t>(b)];
-      }
-      return a < b;
-    });
-    std::vector<int> chosen(idx.begin(), idx.begin() + 511);
-    chosen.push_back(n_blk - 1);
-    std::sort(chosen.begin(), chosen.end());
-    std::vector<int> cpu_256k;
-    cpu_256k.reserve(static_cast<size_t>(topk256k));
-    for (int b : chosen) {
-      for (int p = 0; p < 4; ++p) cpu_256k.push_back(b * 4 + p);
-    }
+    const auto cpu_256k = glm5next_test::DsaOracle(sc.data(), seq256k, 4, topk256k, true);
 
     DevBuf<float> d_sc(sc);
     DevBuf<int> d_sel_out(static_cast<size_t>(topk256k)), d_nsel(1);
@@ -960,28 +942,29 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
       kpool_q[i] = bf16_to_f32(kpool_bf16[i]);
     }
     std::vector<float> cpu_sparse(size_t(qb * nh * Dv), 0.0f);
-    std::vector<int> cpu_sel_all(size_t(qb * topk), -1);
+    const int sel_stride = DsaSelectionStride(topk, kpool);
+    std::vector<int> cpu_sel_all(size_t(qb * sel_stride), -1);
     std::vector<int> cpu_nsel(static_cast<size_t>(qb), 0);
     for (int q = 0; q < qb; ++q) {
       const auto sel = DsaIndexerSelectTopK(q_idx.data() + size_t(q) * idx_h * idx_d, w_idx.data() + size_t(q) * idx_h,
                                             kpool_q.data(), idx_h, idx_d, bpos0 + q, kpool, topk, true);
       cpu_nsel[static_cast<size_t>(q)] = static_cast<int>(sel.size());
-      for (size_t i = 0; i < sel.size(); ++i) cpu_sel_all[size_t(q) * topk + i] = sel[i];
+      for (size_t i = 0; i < sel.size(); ++i) cpu_sel_all[size_t(q) * sel_stride + i] = sel[i];
       MlaAbsorbedDecode(Q.data() + size_t(bpos0 + q) * nh * Dq, kv_deq.data(), Wuk_q.data(), Wuv_q.data(), nh, Dq, Dv,
                         R, sel, cpu_sparse.data() + size_t(q) * nh * Dv);
     }
 
     DevBuf<float> d_qi(q_idx), d_wi(w_idx), d_bsc(size_t(qb * n_blocks));
     DevBuf<uint16_t> d_kp(kpool_bf16);
-    DevBuf<int> d_selb(size_t(qb * topk)), d_nselb(static_cast<size_t>(qb));
+    DevBuf<int> d_selb(size_t(qb * sel_stride)), d_nselb(static_cast<size_t>(qb));
     DevBuf<float> d_sp_olat(size_t(qb * nh * R)), d_sp_out(size_t(qb * nh * Dv));
     hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(n_blocks), dim3(256), 0, nullptr, d_qi.ptr, d_wi.ptr,
                        d_kp.ptr, qb, bpos0, kpool, n_blocks, size_t(n_blocks), idx_h, idx_d, d_bsc.ptr);
     hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(qb), dim3(256), 0, nullptr, d_bsc.ptr, size_t(n_blocks),
-                       qb, bpos0, kpool, topk, 1, d_selb.ptr, d_nselb.ptr);
+                       qb, bpos0, kpool, topk, 1, sel_stride, d_selb.ptr, d_nselb.ptr);
     hipLaunchKernelGGL(Glm5NextMlaFlashSparseWmmaKernel, dim3(nh / 16, qb), dim3(256), 0, nullptr,
                        d_qabs.ptr + size_t(bpos0) * nh * R, d_kv.ptr, d_ksc.ptr, d_selb.ptr, d_nselb.ptr, qb, nh, Dq,
-                       topk, d_sp_olat.ptr);
+                       sel_stride, d_sp_olat.ptr);
     hipLaunchKernelGGL(Glm5NextMlaUnabsorbVWmmaKernel, dim3(Dv / 64, (qb + 63) / 64, nh), dim3(128), 0, nullptr,
                        d_sp_olat.ptr, d_wuv.ptr, qb, nh, Dv, R, d_sp_out.ptr);
     HIP_CHECK(hipDeviceSynchronize());
@@ -995,7 +978,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
         continue;
       }
       for (int i = 0; i < cpu_nsel[static_cast<size_t>(q)]; ++i) {
-        if (gpu_sel[size_t(q) * topk + i] != cpu_sel_all[size_t(q) * topk + i]) ++sel_mismatch;
+        if (gpu_sel[size_t(q) * sel_stride + i] != cpu_sel_all[size_t(q) * sel_stride + i]) ++sel_mismatch;
       }
     }
     CheckParity("Batched DSA Radix TopK mismatches", static_cast<float>(sel_mismatch), 0.0f);
@@ -1013,7 +996,7 @@ void TestSprint4BWmmaPrefillParity(std::mt19937& rng) {
 
         b4_sparse.kv_fp8[q] = d_kv.ptr;
         b4_sparse.kv_scale[q] = d_ksc.ptr;
-        b4_sparse.sel[q] = d_selb.ptr + size_t(q) * topk;
+        b4_sparse.sel[q] = d_selb.ptr + size_t(q) * sel_stride;
         b4_sparse.n_sel_dev[q] = d_nselb.ptr + q;
         b4_sparse.fixed_n_sel[q] = 0;
       }
@@ -2775,7 +2758,8 @@ static void TestGroupedMoePipeline(std::mt19937& rng) {
 
 // The last pool can be partial. Ties at the cutoff must keep the lowest pool IDs.
 static void TestDsaPoolOrder() {
-  constexpr int rows = 17, topk = 2048;
+  constexpr int rows = 17, topk = 2048, kpool = 4;
+  constexpr int sel_stride = DsaSelectionStride(topk, kpool);
   std::mt19937 rng(2911);
   for (int pos : {2039, 2048, 12287, 32768 - rows}) {
     const int stride = (pos + rows + 3) / 4;
@@ -2787,18 +2771,22 @@ static void TestDsaPoolOrder() {
       }
     }
     DevBuf<float> input(scores);
-    DevBuf<int> ref(rows * topk), got(rows * topk), ref_count(rows), got_count(rows);
+    DevBuf<int> ref(rows * sel_stride), got(rows * sel_stride), ref_count(rows), got_count(rows);
     hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(rows), dim3(256), 0, nullptr,
-                       input.ptr, size_t(stride), rows, pos, 4, topk, 1, ref.ptr, ref_count.ptr);
+                       input.ptr, size_t(stride), rows, pos, kpool, topk, 1, sel_stride, ref.ptr, ref_count.ptr);
     hipLaunchKernelGGL(Glm5NextDsaSelectPools4Kernel, dim3(rows), dim3(256), 0, nullptr,
-                       input.ptr, size_t(stride), rows, pos, topk, got.ptr, got_count.ptr);
+                       input.ptr, size_t(stride), rows, pos, topk, sel_stride, got.ptr, got_count.ptr);
     HIP_CHECK(hipDeviceSynchronize());
     const auto count = ref_count.ToHost();
+    const auto got_cnt = got_count.ToHost();
     const auto expected = ref.ToHost(), actual = got.ToHost();
-    bool same = count == got_count.ToHost();
+    bool same = count == got_cnt;
     for (int q = 0; q < rows; ++q) {
-      const auto start = expected.begin() + q * topk;
-      same &= std::equal(start, start + count[q], actual.begin() + q * topk);
+      const auto oracle = glm5next_test::DsaOracle(scores.data() + size_t(q) * stride, pos + q + 1, kpool, topk, true);
+      same &= (count[q] == static_cast<int>(oracle.size()));
+      const auto start = expected.begin() + q * sel_stride;
+      same &= std::equal(oracle.begin(), oracle.end(), start);
+      same &= std::equal(start, start + count[q], actual.begin() + q * sel_stride);
     }
     CheckParity("DSA pool order and partial tails", same ? 0.0f : 1.0f, 0.0f);
   }
@@ -3160,62 +3148,43 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     CheckParity("v0.44.7 Flash64 BQ=2 Causal (pos0=30, nq=35) vs Exact Flash64F16", max_bq2, 5.0e-3f);
     CheckParity("v0.44.7 Flash64 Reg-Q Fast Sparse vs Exact Flash64F16", max_fsp, 5.0e-3f);
 
-    // 4c. Parallel-scatter DsaTopKSelectBatchKernel bit-exact at BOTH index_topk=2048 (int4) AND index_topk=7 (odd)!
-    for (int topk_t : {2048, 7}) {
-      const int qb_t = 5, kpool_t = 4, bpos0_t = 3100;
-      const int n_blk_t = (bpos0_t + qb_t + kpool_t - 1) / kpool_t;
-      const auto h_sc = RandVec(rng, size_t(qb_t * n_blk_t), -5.0f, 5.0f);
-      DevBuf<float> d_sc(h_sc);
-      DevBuf<int> d_sel_t(size_t(qb_t * topk_t)), d_nsel_t(qb_t);
-      hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(qb_t), dim3(256), 0, nullptr,
-                         d_sc.ptr, size_t(n_blk_t), qb_t, bpos0_t, kpool_t, topk_t, 1, d_sel_t.ptr, d_nsel_t.ptr);
-      HIP_CHECK(hipDeviceSynchronize());
-      const auto g_sel = d_sel_t.ToHost();
-      const auto g_nsel = d_nsel_t.ToHost();
+    // 4c. Check both selectors against physical positions, including resumed
+    // queries and high-scoring future pools. A sentinel guards every row end.
+    static_assert(DsaSelectionStride(2048, 4) == 2052);
+    DevBuf<Glm5NextDsaRadixScratch> radix(1);
+    HIP_CHECK(hipMemset(radix.ptr, 0, sizeof(Glm5NextDsaRadixScratch)));
+    for (int budget : {2048, 7}) {
+      constexpr int rows = 8, pool = 4;
+      const int stride = DsaSelectionStride(budget, pool);
       int bad = 0;
-      for (int q = 0; q < qb_t; ++q) {
-        const int qp = bpos0_t + q;
-        const int seq_len_q = qp + 1;
-        const int nb_q = (seq_len_q + kpool_t - 1) / kpool_t;
-        const int max_b = (topk_t + kpool_t - 1) / kpool_t;
-        const float* row = h_sc.data() + size_t(q) * n_blk_t;
-        // Exact match to Glm5NextDsaTopKSelectBatchKernel: reserve tail block budget first, then top non-tail blocks.
-        std::vector<int> rest(nb_q - 1);
-        std::iota(rest.begin(), rest.end(), 0);
-        std::sort(rest.begin(), rest.end(), [&](int a, int b) {
-          if (row[a] != row[b]) return row[a] > row[b];
-          return a < b;
-        });
-        int budget = topk_t;
-        std::vector<std::pair<int, int>> chosen;
-        const int tail_b = nb_q - 1;
-        const int tail_take = std::min(seq_len_q - tail_b * kpool_t, budget);
-        chosen.push_back({tail_b, tail_take});
-        budget -= tail_take;
-        const int take_non_tail = std::min(max_b - 1, nb_q - 1);
-        for (int i = 0; i < take_non_tail; ++i) {
-          const int b = rest[i];
-          const int avail = std::min(kpool_t, seq_len_q - b * kpool_t);
-          const int take = std::min(avail, budget);
-          chosen.push_back({b, take});
-          budget -= take;
+      for (int past : {0, 2045, 3100, 32765}) {
+        const int width = (past + rows) / pool + 2;
+        auto scores = RandVec(rng, size_t(rows * width), -5.0f, 5.0f);
+        for (int q = 0; q < rows; ++q) {
+          float* row = scores.data() + q * width;
+          if (q < 4) std::fill(row, row + width, 0.0f);
+          std::fill(row + (past + q + 1) / pool, row + width, 10.0f);
         }
-        std::sort(chosen.begin(), chosen.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        std::vector<int> ref_toks;
-        for (const auto& [b, cnt] : chosen) {
-          for (int p = 0; p < cnt; ++p) ref_toks.push_back(b * kpool_t + p);
-        }
-        if (g_nsel[q] != static_cast<int>(ref_toks.size())) {
-          ++bad;
-        } else {
-          for (size_t i = 0; i < ref_toks.size(); ++i) {
-            if (g_sel[size_t(q) * topk_t + i] != ref_toks[i]) ++bad;
+        DevBuf<float> d_sc(scores);
+        for (bool tail : {true, false}) {
+          std::vector<int> expected(size_t(rows * stride), -1), counts(rows);
+          DevBuf<int> batch(expected), single(expected), batch_n(rows), single_n(rows);
+          hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(rows), dim3(256), 0, nullptr,
+                             d_sc.ptr, size_t(width), rows, past, pool, budget, int(tail), stride, batch.ptr, batch_n.ptr);
+          for (int q = 0; q < rows; ++q) {
+            const int visible = past + q + 1;
+            const auto ids = glm5next_test::DsaOracle(scores.data() + q * width, visible, pool, budget, tail);
+            counts[q] = static_cast<int>(ids.size());
+            std::copy(ids.begin(), ids.end(), expected.begin() + q * stride);
+            LaunchGlm5NextDsaTopKSelectImpl(d_sc.ptr + q * width, visible, pool, budget, tail, radix.ptr,
+                                            single.ptr + q * stride, single_n.ptr + q, nullptr);
           }
+          HIP_CHECK(hipDeviceSynchronize());
+          bad += batch.ToHost() != expected || batch_n.ToHost() != counts;
+          bad += single.ToHost() != expected || single_n.ToHost() != counts;
         }
       }
-      char lbl[96];
-      std::snprintf(lbl, sizeof(lbl), "v0.44.7 Parallel-scatter DsaTopKSelectBatch (topk=%d) bit-exact", topk_t);
-      CheckParity(lbl, static_cast<float>(bad), 0.0f);
+      CheckParity("DSA single/batch vs physical positions and row guards", static_cast<float>(bad), 0.0f);
     }
   }
 }

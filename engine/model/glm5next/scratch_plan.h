@@ -150,7 +150,7 @@ struct Glm5NextWorkspaceLayout {
   size_t total_bytes, max_blocks, max_io, max_non_vocab_io, M;
   size_t exl3_partial_elems, xh_packed_elems, half_copy_elems, moe_fp32_part_tk_cap;
   int exl3_r, half_desc_max_items, d_tokens_cap, d_argmax_prob_cap;
-  int moe_chunk_tokens, mla_prefill_chunk, streams_f32_rows;
+  int moe_chunk_tokens, mla_prefill_chunk, streams_f32_rows, dsa_sel_stride;
   bool streams_f32_full;
   size_t o_tok, o_argmax, o_argmax_p, o_sa, o_sb, o_hpre, o_hpost;
   size_t o_hres, o_mhc_p, o_mhc_r, o_sin, o_snorm, o_sout, o_plh;
@@ -276,10 +276,11 @@ struct Glm5NextWorkspaceLayout {
     o_dbs = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) * max_blocks * sizeof(float));
     // Reserve 4 KiB (>= sizeof(Glm5NextDsaRadixScratch) = 3,088 B) without pulling kernel headers into gpu_state.h.
     o_drad = bump(4096u);
-    o_dsel = bump(static_cast<size_t>(std::max(max_ctx, g.index_n_heads)) * sizeof(int));
+    dsa_sel_stride = DsaSelectionStride(g.index_topk, g.index_kpool);
+    const size_t sel_bytes = static_cast<size_t>(dsa_sel_stride) * sizeof(int);
+    o_dsel = bump(sel_bytes);
     o_dns = bump(sizeof(int));
-    o_dselb = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) *
-                                static_cast<size_t>(std::max(1, g.index_topk)) * sizeof(int));
+    o_dselb = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) * sel_bytes);
     o_dnsb = bump(static_cast<size_t>(kGlm5NextDsaScoreBatch) * sizeof(int));
     o_pos = bump(R * sizeof(int));
     o_qpos = bump(R * static_cast<size_t>(g.index_n_heads) * sizeof(int));

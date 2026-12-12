@@ -8,12 +8,14 @@
 #include "../../engine/exl3/kernels/lane_window.h"
 #include "../../engine/model/glm5next/cpu_ref.h"
 #include "../../engine/model/glm5next/geometry.h"
+#include "dsa_oracle.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <numeric>
+#include <random>
 #include <vector>
 
 using namespace crucible::glm5next;
@@ -244,6 +246,60 @@ static void TestFp8LatentKvRoundTrip() {
   CHECK(rel_rmse < 0.03);
 }
 
+static void TestDsaHistoryAndTail() {
+  constexpr int pool = 4, budget = 2048;
+  static_assert(DsaSelectionStride(budget, pool) == 2052);
+  const float one = 1.0f;  // A single positive key component gives the exact score.
+  std::mt19937 rng(3101);
+  int cases = 0, mismatches = 0;
+  for (int pos0 : {0, 2044, 2048, 4092, 32764}) {
+    // Resume in the middle of a sequence. Give each query access to the same
+    // backing store, including pools that are not complete at its position.
+    for (int order = 0; order < 4; ++order) {
+      std::vector<float> scores(static_cast<size_t>((pos0 + 8) / pool));
+      std::iota(scores.begin(), scores.end(), 1.0f);
+      if (order == 1) std::reverse(scores.begin(), scores.end());
+      if (order == 2) std::shuffle(scores.begin(), scores.end(), rng);
+      if (order == 3) std::fill(scores.begin(), scores.end(), 1.0f);
+      for (int q = 0; q < 8; ++q) {
+        const int visible = pos0 + q + 1;
+        for (bool tail : {true, false}) {
+          const auto expected = glm5next_test::DsaOracle(scores.data(), visible, pool, budget, tail);
+          if (visible <= budget) {
+            auto g = kGlm5NextFlash;
+            g.index_kpool_always_select_tail = tail;
+            CHECK(g.DsaDenseKeys(visible) == int(expected.size()));
+          }
+          const auto actual = DsaIndexerSelectTopK(&one, &one, scores.data(), 1, 1, visible - 1, pool, budget, tail);
+          ++cases;
+          if (actual != expected) {
+            if (mismatches < 8) {
+              std::fprintf(stderr, "DSA visible=%d order=%d tail=%d got=%zu expected=%zu\n", visible, order,
+                           int(tail), actual.size(), expected.size());
+            }
+            ++mismatches;
+          }
+        }
+      }
+    }
+  }
+  std::printf("DSA physical key sets: %d/%d mismatches\n", mismatches, cases);
+  CHECK(mismatches == 0);
+
+  // At 2049 tokens the oldest 512 pools still fit. Only the last four history
+  // positions carry a signal, so spending a pool on the tail erases it.
+  std::vector<float> scores(513);
+  std::iota(scores.rbegin(), scores.rend(), 1.0f);
+  const auto ids = DsaIndexerSelectTopK(&one, &one, scores.data(), 1, 1, 2048, pool, budget, true);
+  CHECK(ids.size() == 2049);
+  std::vector<float> kv(2049, 0.0f);
+  std::fill(kv.begin() + 2044, kv.begin() + 2048, 1.0f);
+  const float margin = 8.0f;
+  float out = 0;
+  MlaAbsorbedDecode(&margin, kv.data(), &one, &one, 1, 1, 1, 1, ids, &out);
+  CHECK(std::fabs(out - 4 * std::exp(8.0) / (2045 + 4 * std::exp(8.0))) < 1e-6);
+}
+
 static void TestMlaAbsorbedEqualsDecompressedAndDsaIndexer() {
   const int n_heads = 4;
   const int qk_dim = 16;
@@ -309,25 +365,20 @@ static void TestMlaAbsorbedEqualsDecompressedAndDsaIndexer() {
   const auto selected = DsaIndexerSelectTopK(q_idx.data(), w_proj.data(), k_pool.data(), idx_heads, idx_dim,
                                              /*query_pos=*/seq_len - 1, kpool, /*index_topk=*/8,
                                              /*always_select_tail=*/true);
-  // Expect tail token 28 AND block 2 tokens {8, 9, 10, 11}, sorted, unique, all <= 28.
+  // Two complete pools plus the unfinished tail at position 28.
+  CHECK(selected.size() == 9);
   CHECK(std::find(selected.begin(), selected.end(), 28) != selected.end());
   CHECK(std::find(selected.begin(), selected.end(), 8) != selected.end());
   CHECK(std::find(selected.begin(), selected.end(), 11) != selected.end());
   CHECK(std::is_sorted(selected.begin(), selected.end()));
   CHECK(selected.back() == 28);
 
-  // Review M8 regression: non-multiple-of-kpool index_topk (e.g. 6 with kpool=4) caps tokens at index_topk
-  // while still unconditionally preserving the causal tail token!
+  // Transformers rounds a non-aligned history budget down to whole pools.
+  // The last pool is complete here, so it must compete with block 2.
   const auto selected_non_mult = DsaIndexerSelectTopK(q_idx.data(), w_proj.data(), k_pool.data(), idx_heads, idx_dim,
                                                       /*query_pos=*/27, kpool, /*index_topk=*/6,
                                                       /*always_select_tail=*/true);
-  CHECK(selected_non_mult.size() == 6);
-  CHECK(std::is_sorted(selected_non_mult.begin(), selected_non_mult.end()));
-  CHECK(selected_non_mult.back() == 27);
-  // All 4 tail-block tokens (24, 25, 26, 27) must be preserved.
-  for (int tail_t = 24; tail_t <= 27; ++tail_t) {
-    CHECK(std::find(selected_non_mult.begin(), selected_non_mult.end(), tail_t) != selected_non_mult.end());
-  }
+  CHECK(selected_non_mult == std::vector<int>({8, 9, 10, 11}));
 
   // Sparse DSA-selected MLA absorbed == decompressed parity!
   MlaDecompressedAttention(q.data(), c_kv.data(), w_uk.data(), w_uv.data(), n_heads, qk_dim, v_dim, kv_rank, selected,
@@ -486,6 +537,7 @@ int main() {
   TestMhcSinkhornAndMixing();
   TestKdaStepEqualsChunkwise();
   TestFp8LatentKvRoundTrip();
+  TestDsaHistoryAndTail();
   TestMlaAbsorbedEqualsDecompressedAndDsaIndexer();
   TestMoeRoutingClampedSwiGluSharedAndMtp();
   TestFastExl3LaneStatesBitExact();

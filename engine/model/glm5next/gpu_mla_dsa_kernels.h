@@ -714,12 +714,17 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
     float* __restrict__ out_hxv, const int* __restrict__ d_n_sel = nullptr) {
   const int h = static_cast<int>(blockIdx.x);
   const int n_sel = d_n_sel ? *d_n_sel : n_sel_scalar;
-  if (h >= n_heads || n_sel <= 0 || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0 ||
+  if (h >= n_heads || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim || v_dim <= 0 ||
       kv_lora_rank <= 0 || kv_lora_rank > kMlaMaxLoraRank) {
     return;
   }
 
   const int tid = static_cast<int>(threadIdx.x);
+  if (n_sel <= 0) {
+    // No complete pool yet and the model drops incomplete tails.
+    for (int dv = tid; dv < v_dim; dv += 256) out_hxv[static_cast<size_t>(h) * v_dim + dv] = 0.0f;
+    return;
+  }
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const float scale = rsqrtf(static_cast<float>(qk_dim));
@@ -1241,10 +1246,10 @@ struct Glm5NextDsaRadixScratch {
   int cand_blocks[kDsaMaxSelectedBlocks];
 };
 
-// Multi-CU pass A: accumulates 8-bit radix histogram at bit shift `shift` over non-excluded blocks matching prefix.
+// Multi-CU pass A: accumulates the radix histogram over complete pools matching the prefix.
 // Grid: min(64, ceil(n_blocks / 256)) blocks, Block: 256 threads (SCRATCH=0).
 __global__ void __launch_bounds__(256) Glm5NextDsaRadixHistKernel(
-    const float* __restrict__ block_scores_b, int n_blocks, int exclude_block, int shift, uint32_t prefix_mask,
+    const float* __restrict__ block_scores_b, int n_blocks, int shift, uint32_t prefix_mask,
     Glm5NextDsaRadixScratch* __restrict__ scratch) {
   __shared__ uint32_t s_hist[256];
   const int tid = static_cast<int>(threadIdx.x);
@@ -1254,7 +1259,6 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixHistKernel(
   const uint32_t prefix = (prefix_mask == 0u) ? 0u : scratch->prefix_key;
   const int stride = static_cast<int>(gridDim.x) * 256;
   for (int b = static_cast<int>(blockIdx.x) * 256 + tid; b < n_blocks; b += stride) {
-    if (b == exclude_block) continue;
     const uint32_t key = DsaFloatToOrderKey(block_scores_b[b]);
     if ((key & prefix_mask) == prefix) {
       atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
@@ -1298,12 +1302,11 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixStepKernel(
 // Multi-CU pass C: gathers all blocks with key > threshold_key into scratch->cand_blocks (guaranteed <= rem_blocks).
 // Grid: min(64, ceil(n_blocks / 256)) blocks, Block: 256 threads (SCRATCH=0).
 __global__ void __launch_bounds__(256) Glm5NextDsaRadixGatherGtKernel(
-    const float* __restrict__ block_scores_b, int n_blocks, int exclude_block, int max_cand,
+    const float* __restrict__ block_scores_b, int n_blocks, int max_cand,
     Glm5NextDsaRadixScratch* __restrict__ scratch) {
   const uint32_t thresh = scratch->prefix_key;
   const int stride = static_cast<int>(gridDim.x) * 256;
   for (int b = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x); b < n_blocks; b += stride) {
-    if (b == exclude_block) continue;
     if (DsaFloatToOrderKey(block_scores_b[b]) > thresh) {
       const int pos = atomicAdd(&scratch->gt_count, 1);
       if (pos < max_cand) scratch->cand_blocks[pos] = b;
@@ -1311,10 +1314,61 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixGatherGtKernel(
   }
 }
 
-// Single-block pass D: handles seq_len <= index_topk fast path OR finishes equal-threshold smallest-ID tie-break,
-// reserves causal tail tokens first (exact even when index_topk % kpool != 0), sorts blocks ascending, and expands
-// token indices into out_sel_indices[0..*out_n_sel-1].
-// Grid: 1 block, Block: 256 threads (SCRATCH=0).
+// The single-query and batched selectors both rank complete pools only. Resolve
+// ties by pool ID, sort the winners by position and append the unfinished pool
+// directly to the output. It never occupies one of the 512 ranking slots.
+__device__ __forceinline__ void DsaExpandTopK(const float* scores, int n_blocks, int k_blocks, int kpool,
+                                              int tail, uint32_t thresh, int gt_count, int* blocks,
+                                              int* dst, int* count) {
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ int hits[256];
+  __shared__ int selected;
+  if (tid == 0) selected = gt_count;
+  __syncthreads();
+  for (int base = 0; base < n_blocks && selected < k_blocks; base += 256) {
+    const int b = base + tid;
+    hits[tid] = b < n_blocks && DsaFloatToOrderKey(scores[b]) == thresh;
+    __syncthreads();
+    if (tid == 0) {
+      for (int i = 0; i < 256 && selected < k_blocks; ++i) {
+        if (hits[i]) blocks[selected++] = base + i;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Bitonic sort. Each selected pool contributes exactly kpool consecutive IDs.
+  for (int i = selected + tid; i < kDsaMaxSelectedBlocks; i += 256) blocks[i] = 0x7fffffff;
+  __syncthreads();
+  for (int k = 2; k <= kDsaMaxSelectedBlocks; k <<= 1) {
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      for (int i = tid; i < kDsaMaxSelectedBlocks; i += 256) {
+        const int other = i ^ j;
+        if (other > i) {
+          const int a = blocks[i], b = blocks[other];
+          if ((i & k) == 0 ? a > b : a < b) {
+            blocks[i] = b;
+            blocks[other] = a;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (int i = tid; i < selected; i += 256) {
+    const int first = blocks[i] * kpool;
+    int* out = dst + i * kpool;
+    if (kpool == 4 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+      *reinterpret_cast<int4*>(out) = make_int4(first, first + 1, first + 2, first + 3);
+    } else {
+      for (int p = 0; p < kpool; ++p) out[p] = first + p;
+    }
+  }
+  for (int p = tid; p < tail; p += 256) dst[selected * kpool + p] = n_blocks * kpool + p;
+  if (tid == 0 && count) *count = selected * kpool + tail;
+}
+
+// Single-block pass D: expand the winners or emit a contiguous selection when all pools fit.
 __global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
     const float* __restrict__ block_scores_b, int seq_len, int kpool, int index_topk, int always_select_tail,
     Glm5NextDsaRadixScratch* __restrict__ scratch, int* __restrict__ out_sel_indices, int* __restrict__ out_n_sel) {
@@ -1323,120 +1377,21 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
     if (tid == 0 && out_n_sel) *out_n_sel = 0;
     return;
   }
-  if (seq_len <= index_topk) {
-    for (int i = tid; i < seq_len; i += 256) out_sel_indices[i] = i;
-    if (tid == 0 && out_n_sel) *out_n_sel = seq_len;
+  const int n_blocks = seq_len / kpool;
+  const int tail = always_select_tail ? seq_len % kpool : 0;
+  const int k_blocks = min(index_topk / kpool, kDsaMaxSelectedBlocks);
+  if (n_blocks <= k_blocks || k_blocks == 0) {
+    const int start = k_blocks == 0 ? n_blocks * kpool : 0;
+    const int count = n_blocks * kpool + tail - start;
+    for (int i = tid; i < count; i += 256) out_sel_indices[i] = start + i;
+    if (tid == 0 && out_n_sel) *out_n_sel = count;
     return;
   }
-
-  const int n_blocks = (seq_len + kpool - 1) / kpool;
-  int k_blocks = (index_topk + kpool - 1) / kpool;
-  if (k_blocks > n_blocks) k_blocks = n_blocks;
-  if (k_blocks > kDsaMaxSelectedBlocks) k_blocks = kDsaMaxSelectedBlocks;
-
-  const int tail_block = n_blocks - 1;
-  const int exclude_block = always_select_tail ? tail_block : -1;
-  const int rem_blocks = k_blocks - (always_select_tail ? 1 : 0);
-
-  __shared__ int s_blocks[kDsaMaxSelectedBlocks];
-  __shared__ uint32_t s_keys[kDsaMaxSelectedBlocks];
-  __shared__ int s_ord_b[kDsaMaxSelectedBlocks];
-  __shared__ int s_ord_c[kDsaMaxSelectedBlocks];
-  __shared__ int s_sorted_b[kDsaMaxSelectedBlocks];
-  __shared__ int s_sorted_c[kDsaMaxSelectedBlocks];
-  __shared__ int s_eq_hits[256];
-  __shared__ int s_total_non_tail;
-
-  const int gt_n = (scratch->gt_count < rem_blocks) ? scratch->gt_count : rem_blocks;
-  for (int i = tid; i < gt_n; i += 256) s_blocks[i] = scratch->cand_blocks[i];
-  if (tid == 0) s_total_non_tail = gt_n;
-  __syncthreads();
-
-  // Pick exact smallest-index equal-threshold blocks (all 256 threads observe synchronized s_total_non_tail < rem_blocks).
-  const uint32_t thresh = scratch->prefix_key;
-  for (int base = 0; base < n_blocks && s_total_non_tail < rem_blocks; base += 256) {
-    const int b = base + tid;
-    int hit = 0;
-    if (b < n_blocks && b != exclude_block && DsaFloatToOrderKey(block_scores_b[b]) == thresh) hit = 1;
-    s_eq_hits[tid] = hit;
-    __syncthreads();
-    if (tid == 0) {
-      for (int i = 0; i < 256 && s_total_non_tail < rem_blocks; ++i) {
-        if (s_eq_hits[i]) {
-          const int cur = s_total_non_tail;
-          s_blocks[cur] = base + i;
-          s_total_non_tail = cur + 1;
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  // Exact per-block emitted token count in (score desc, block_id asc) order (100% bit-exact with DsaIndexerSelectTopK
-  // for every seq_len, kpool, index_topk, partial tail block, and always_select_tail setting!).
-  const int non_tail_n = s_total_non_tail;
-  for (int i = tid; i < non_tail_n; i += 256) {
-    s_keys[i] = DsaFloatToOrderKey(block_scores_b[s_blocks[i]]);
-  }
-  __syncthreads();
-
-  for (int i = tid; i < non_tail_n; i += 256) {
-    const uint32_t ki = s_keys[i];
-    const int bi = s_blocks[i];
-    int rank = 0;
-    for (int j = 0; j < non_tail_n; ++j) {
-      const uint32_t kj = s_keys[j];
-      const int bj = s_blocks[j];
-      if (kj > ki || (kj == ki && bj < bi)) ++rank;
-    }
-    s_ord_b[rank] = bi;
-  }
-  __syncthreads();
-
-  const int total_sel = non_tail_n + (always_select_tail ? 1 : 0);
-  if (tid == 0) {
-    int budget = index_topk;
-    if (always_select_tail) {
-      const int tail_avail = seq_len - tail_block * kpool;
-      const int tail_take = (tail_avail < budget) ? tail_avail : budget;
-      s_ord_b[non_tail_n] = tail_block;
-      s_ord_c[non_tail_n] = tail_take;
-      budget -= tail_take;
-    }
-    for (int i = 0; i < non_tail_n; ++i) {
-      const int b = s_ord_b[i];
-      const int avail = ((b * kpool + kpool) <= seq_len) ? kpool : (seq_len - b * kpool);
-      const int take = (avail < budget) ? avail : budget;
-      s_ord_c[i] = take;
-      budget -= take;
-    }
-  }
-  __syncthreads();
-
-  // Parallel rank sort of chosen blocks by ascending block_id.
-  for (int i = tid; i < total_sel; i += 256) {
-    const int bi = s_ord_b[i];
-    int rank = 0;
-    for (int j = 0; j < total_sel; ++j) {
-      const int bj = s_ord_b[j];
-      if (bj < bi || (bj == bi && j < i)) ++rank;
-    }
-    s_sorted_b[rank] = bi;
-    s_sorted_c[rank] = s_ord_c[i];
-  }
-  __syncthreads();
-
-  if (tid == 0) {
-    int n_out = 0;
-    for (int i = 0; i < total_sel && n_out < index_topk; ++i) {
-      const int t0 = s_sorted_b[i] * kpool;
-      const int cnt = s_sorted_c[i];
-      for (int p = 0; p < cnt && n_out < index_topk; ++p) {
-        out_sel_indices[n_out++] = t0 + p;
-      }
-    }
-    if (out_n_sel) *out_n_sel = n_out;
-  }
+  __shared__ int blocks[kDsaMaxSelectedBlocks];
+  const int gt_count = min(scratch->gt_count, k_blocks);
+  for (int i = tid; i < gt_count; i += 256) blocks[i] = scratch->cand_blocks[i];
+  DsaExpandTopK(block_scores_b, n_blocks, k_blocks, kpool, tail, scratch->prefix_key, gt_count, blocks,
+                out_sel_indices, out_n_sel);
 }
 
 // Host helper launching the O(N) multi-CU radix DSA top-K pipeline (zero host syncs!).
@@ -1444,30 +1399,19 @@ inline void LaunchGlm5NextDsaTopKSelectImpl(const float* block_scores_b, int seq
                                             bool always_select_tail, Glm5NextDsaRadixScratch* scratch,
                                             int* out_sel_indices, int* out_n_sel, hipStream_t stream) {
   if (seq_len <= 0 || kpool <= 0 || index_topk <= 0) return;
-  if (seq_len <= index_topk) {
-    hipLaunchKernelGGL(Glm5NextDsaRadixFinalizeKernel, dim3(1), dim3(256), 0, stream, block_scores_b, seq_len, kpool,
-                       index_topk, always_select_tail ? 1 : 0, scratch, out_sel_indices, out_n_sel);
-    return;
-  }
-  const int n_blocks = (seq_len + kpool - 1) / kpool;
-  int k_blocks = std::min(n_blocks, (index_topk + kpool - 1) / kpool);
-  k_blocks = std::min(k_blocks, kDsaMaxSelectedBlocks);
-  const int exclude = always_select_tail ? (n_blocks - 1) : -1;
-  const int rem_blocks = k_blocks - (always_select_tail ? 1 : 0);
-  const unsigned grid = static_cast<unsigned>(std::min(64, (n_blocks + 255) / 256));
-
-  if (rem_blocks > 0) {
+  const int n_blocks = seq_len / kpool;
+  const int k_blocks = std::min(index_topk / kpool, kDsaMaxSelectedBlocks);
+  if (n_blocks > k_blocks && k_blocks > 0) {
+    const unsigned grid = static_cast<unsigned>(std::min(64, (n_blocks + 255) / 256));
     const uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
     const int shifts[4] = {24, 16, 8, 0};
     for (int pass = 0; pass < 4; ++pass) {
       hipLaunchKernelGGL(Glm5NextDsaRadixHistKernel, dim3(grid), dim3(256), 0, stream, block_scores_b, n_blocks,
-                         exclude, shifts[pass], masks[pass], scratch);
-      hipLaunchKernelGGL(Glm5NextDsaRadixStepKernel, dim3(1), dim3(256), 0, stream, shifts[pass], rem_blocks, scratch);
+                         shifts[pass], masks[pass], scratch);
+      hipLaunchKernelGGL(Glm5NextDsaRadixStepKernel, dim3(1), dim3(256), 0, stream, shifts[pass], k_blocks, scratch);
     }
     hipLaunchKernelGGL(Glm5NextDsaRadixGatherGtKernel, dim3(grid), dim3(256), 0, stream, block_scores_b, n_blocks,
-                       exclude, rem_blocks, scratch);
-  } else {
-    hipLaunchKernelGGL(Glm5NextDsaRadixStepKernel, dim3(1), dim3(256), 0, stream, 24, 0, scratch);
+                       k_blocks, scratch);
   }
   hipLaunchKernelGGL(Glm5NextDsaRadixFinalizeKernel, dim3(1), dim3(256), 0, stream, block_scores_b, seq_len, kpool,
                      index_topk, always_select_tail ? 1 : 0, scratch, out_sel_indices, out_n_sel);
@@ -2399,52 +2343,40 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
 // Grid: qb blocks, Block: 256 threads. SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectBatchKernel(
     const float* __restrict__ block_scores_qxb, size_t score_stride, int qb, int pos0, int kpool,
-    int index_topk, int always_select_tail,
+    int index_topk, int always_select_tail, int sel_stride,
     int* __restrict__ out_sel_qxtk, int* __restrict__ out_n_sel_q) {
   const int q = static_cast<int>(blockIdx.x);
   if (q >= qb || kpool <= 0 || index_topk <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int seq_len = pos0 + q + 1;
-  int* dst_sel = out_sel_qxtk + static_cast<size_t>(q) * static_cast<size_t>(index_topk);
-
-  if (seq_len <= index_topk) {
-    for (int i = tid; i < seq_len; i += 256) dst_sel[i] = i;
-    if (tid == 0) out_n_sel_q[q] = seq_len;
+  int* dst_sel = out_sel_qxtk + static_cast<size_t>(q) * static_cast<size_t>(sel_stride);
+  const int n_blocks = seq_len / kpool;
+  const int tail = always_select_tail ? seq_len % kpool : 0;
+  const int k_blocks = min(index_topk / kpool, kDsaMaxSelectedBlocks);
+  if (n_blocks <= k_blocks || k_blocks == 0) {
+    const int start = k_blocks == 0 ? n_blocks * kpool : 0;
+    const int count = n_blocks * kpool + tail - start;
+    for (int i = tid; i < count; i += 256) dst_sel[i] = start + i;
+    if (tid == 0) out_n_sel_q[q] = count;
     return;
   }
 
   const float* scores = block_scores_qxb + static_cast<size_t>(q) * score_stride;
-  const int n_blocks = (seq_len + kpool - 1) / kpool;
-  int k_blocks = (index_topk + kpool - 1) / kpool;
-  if (k_blocks > n_blocks) k_blocks = n_blocks;
-  if (k_blocks > kDsaMaxSelectedBlocks) k_blocks = kDsaMaxSelectedBlocks;
-
-  const int tail_block = n_blocks - 1;
-  const int exclude_block = always_select_tail ? tail_block : -1;
-  const int rem_blocks = k_blocks - (always_select_tail ? 1 : 0);
-
   __shared__ unsigned s_hist[256];
   __shared__ int s_blocks[kDsaMaxSelectedBlocks];
-  __shared__ uint32_t s_keys[kDsaMaxSelectedBlocks];
-  __shared__ int s_ord_b[kDsaMaxSelectedBlocks];
-  __shared__ int s_ord_c[kDsaMaxSelectedBlocks];
-  __shared__ int s_sorted_b[kDsaMaxSelectedBlocks];
-  __shared__ int s_sorted_c[kDsaMaxSelectedBlocks];
   __shared__ uint32_t s_prefix;
   __shared__ int s_rem_k;
   __shared__ int s_gt_count;
-  __shared__ int s_eq_hits[256];
-  __shared__ int s_total_non_tail;
 
   if (tid == 0) {
     s_prefix = 0u;
-    s_rem_k = rem_blocks;
+    s_rem_k = k_blocks;
     s_gt_count = 0;
   }
   __syncthreads();
 
-  if (rem_blocks > 0) {
+  {
     const uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
     const int shifts[4] = {24, 16, 8, 0};
     for (int pass = 0; pass < 4; ++pass) {
@@ -2454,7 +2386,6 @@ __global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectBatchKernel(
       const uint32_t mask = masks[pass];
       const int shift = shifts[pass];
       for (int b = tid; b < n_blocks; b += 256) {
-        if (b == exclude_block) continue;
         const uint32_t key = DsaFloatToOrderKey(scores[b]);
         if ((key & mask) == pfx) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
       }
@@ -2478,174 +2409,16 @@ __global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectBatchKernel(
 
     const uint32_t thresh = s_prefix;
     for (int b = tid; b < n_blocks; b += 256) {
-      if (b == exclude_block) continue;
       if (DsaFloatToOrderKey(scores[b]) > thresh) {
         const int pos = atomicAdd(&s_gt_count, 1);
-        if (pos < rem_blocks) s_blocks[pos] = b;
+        if (pos < k_blocks) s_blocks[pos] = b;
       }
     }
     __syncthreads();
   }
 
-  if (tid == 0) s_total_non_tail = (s_gt_count < rem_blocks) ? s_gt_count : rem_blocks;
-  __syncthreads();
-
-  const uint32_t thresh = s_prefix;
-  for (int base = 0; base < n_blocks && s_total_non_tail < rem_blocks; base += 256) {
-    const int b = base + tid;
-    int hit = 0;
-    if (b < n_blocks && b != exclude_block && DsaFloatToOrderKey(scores[b]) == thresh) hit = 1;
-    s_eq_hits[tid] = hit;
-    __syncthreads();
-    if (tid == 0) {
-      for (int i = 0; i < 256 && s_total_non_tail < rem_blocks; ++i) {
-        if (s_eq_hits[i]) {
-          const int cur = s_total_non_tail;
-          s_blocks[cur] = base + i;
-          s_total_non_tail = cur + 1;
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  const int non_tail_n = s_total_non_tail;
-  const int total_sel = non_tail_n + (always_select_tail ? 1 : 0);
-
-  if ((index_topk % kpool) == 0 && total_sel <= kDsaMaxSelectedBlocks) {
-    // Fast exact path for standard kpool-aligned index_topk (e.g. 2048 % 4 == 0):
-    // Every non-tail block b < tail_block is full (avail = kpool) and budget >= non_tail_n * kpool,
-    // so NO O(K^2) score rank-sort is needed! Sort total_sel blocks ascending with O(K log^2 K) parallel bitonic sort!
-    for (int i = tid; i < kDsaMaxSelectedBlocks; i += 256) {
-      if (i < non_tail_n) {
-        const int b = s_blocks[i];
-        s_sorted_b[i] = b;
-        const int avail = ((b * kpool + kpool) <= seq_len) ? kpool : (seq_len - b * kpool);
-        s_sorted_c[i] = avail;
-      } else if (always_select_tail && i == non_tail_n) {
-        s_sorted_b[i] = tail_block;
-        const int tail_avail = seq_len - tail_block * kpool;
-        s_sorted_c[i] = (tail_avail < index_topk) ? tail_avail : index_topk;
-      } else {
-        s_sorted_b[i] = 0x7fffffff;
-        s_sorted_c[i] = 0;
-      }
-    }
-    __syncthreads();
-
-    for (int k = 2; k <= kDsaMaxSelectedBlocks; k <<= 1) {
-      for (int j = k >> 1; j > 0; j >>= 1) {
-        for (int idx = tid; idx < kDsaMaxSelectedBlocks; idx += 256) {
-          const int ixj = idx ^ j;
-          if (ixj > idx) {
-            const bool asc = ((idx & k) == 0);
-            const int bi = s_sorted_b[idx];
-            const int bj = s_sorted_b[ixj];
-            if ((asc && bi > bj) || (!asc && bi < bj)) {
-              s_sorted_b[idx] = bj;
-              s_sorted_b[ixj] = bi;
-              const int ci = s_sorted_c[idx];
-              s_sorted_c[idx] = s_sorted_c[ixj];
-              s_sorted_c[ixj] = ci;
-            }
-          }
-        }
-        __syncthreads();
-      }
-    }
-  } else {
-    for (int i = tid; i < non_tail_n; i += 256) s_keys[i] = DsaFloatToOrderKey(scores[s_blocks[i]]);
-    __syncthreads();
-
-    for (int i = tid; i < non_tail_n; i += 256) {
-      const uint32_t ki = s_keys[i];
-      const int bi = s_blocks[i];
-      int rank = 0;
-      for (int j = 0; j < non_tail_n; ++j) {
-        const uint32_t kj = s_keys[j];
-        const int bj = s_blocks[j];
-        if (kj > ki || (kj == ki && bj < bi)) ++rank;
-      }
-      s_ord_b[rank] = bi;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-      int budget = index_topk;
-      if (always_select_tail) {
-        const int tail_avail = seq_len - tail_block * kpool;
-        const int tail_take = (tail_avail < budget) ? tail_avail : budget;
-        s_ord_b[non_tail_n] = tail_block;
-        s_ord_c[non_tail_n] = tail_take;
-        budget -= tail_take;
-      }
-      for (int i = 0; i < non_tail_n; ++i) {
-        const int b = s_ord_b[i];
-        const int avail = ((b * kpool + kpool) <= seq_len) ? kpool : (seq_len - b * kpool);
-        const int take = (avail < budget) ? avail : budget;
-        s_ord_c[i] = take;
-        budget -= take;
-      }
-    }
-    __syncthreads();
-
-    for (int i = tid; i < total_sel; i += 256) {
-      const int bi = s_ord_b[i];
-      int rank = 0;
-      for (int j = 0; j < total_sel; ++j) {
-        const int bj = s_ord_b[j];
-        if (bj < bi || (bj == bi && j < i)) ++rank;
-      }
-      s_sorted_b[rank] = bi;
-      s_sorted_c[rank] = s_ord_c[i];
-    }
-    __syncthreads();
-  }
-
-  // Parallel 256-thread prefix sum (reusing dead s_ord_c as s_off) + coalesced int4 scatter (100% bit-exact!).
-  __shared__ int s_wsum[8];
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
-  int running_base = 0;
-  for (int base = 0; base < total_sel; base += 256) {
-    const int idx = base + tid;
-    const int c = (idx < total_sel) ? s_sorted_c[idx] : 0;
-    int incl = c;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-      const int up = __shfl_up(incl, off, 32);
-      if (lane >= off) incl += up;
-    }
-    if (lane == 31) s_wsum[warp] = incl;
-    __syncthreads();
-    if (tid < 32) {
-      int wv = (tid < 8) ? s_wsum[tid] : 0;
-#pragma unroll
-      for (int off = 1; off < 8; off <<= 1) {
-        const int up = __shfl_up(wv, off, 32);
-        if (tid >= off) wv += up;
-      }
-      if (tid < 8) s_wsum[tid] = wv;
-    }
-    __syncthreads();
-    const int excl = running_base + ((warp > 0) ? s_wsum[warp - 1] : 0) + (incl - c);
-    if (idx < total_sel) s_ord_c[idx] = excl;
-    running_base += s_wsum[7];
-    __syncthreads();
-  }
-  if (tid == 0) out_n_sel_q[q] = (running_base < index_topk) ? running_base : index_topk;
-  for (int i = tid; i < total_sel; i += 256) {
-    const int out0 = s_ord_c[i];
-    if (out0 >= index_topk) continue;
-    const int t0_b = s_sorted_b[i] * kpool;
-    const int cnt = s_sorted_c[i];
-    const int take = (out0 + cnt <= index_topk) ? cnt : (index_topk - out0);
-    if (take == 4 && (reinterpret_cast<uintptr_t>(dst_sel + out0) & 15u) == 0u) {
-      *reinterpret_cast<int4*>(dst_sel + out0) = make_int4(t0_b, t0_b + 1, t0_b + 2, t0_b + 3);
-    } else {
-      for (int p = 0; p < take; ++p) dst_sel[out0 + p] = t0_b + p;
-    }
-  }
+  DsaExpandTopK(scores, n_blocks, k_blocks, kpool, tail, s_prefix, min(s_gt_count, k_blocks), s_blocks,
+                dst_sel, out_n_sel_q + q);
 }
 
 // FlashMLA Wave32 BF16 WMMA sparse DSA attention (16 heads x Bc=32, bank-conflict-free stride 520, uint4 LDS/FP8
@@ -2654,7 +2427,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectBatchKernel(
 __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
     const float* __restrict__ qabs_qxnhxr, const uint8_t* __restrict__ c_kv_fp8,
     const float* __restrict__ c_kv_scales, const int* __restrict__ sel_qxtk, const int* __restrict__ n_sel_q,
-    int qb, int n_heads, int qk_dim, int index_topk, float* __restrict__ out_olat_qxnhxr) {
+    int qb, int n_heads, int qk_dim, int sel_stride, float* __restrict__ out_olat_qxnhxr) {
 #if defined(__HIP_DEVICE_COMPILE__)
   using Bf16x16 = short __attribute__((ext_vector_type(16)));
   using F32x8 = float __attribute__((ext_vector_type(8)));
@@ -2677,7 +2450,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
   const int row0 = lane >> 4;
   const int col16 = lane & 15;
   const float scale = rsqrtf(static_cast<float>(qk_dim));
-  const int* sel = sel_qxtk + static_cast<size_t>(q) * static_cast<size_t>(index_topk);
+  const int* sel = sel_qxtk + static_cast<size_t>(q) * static_cast<size_t>(sel_stride);
 
   alignas(16) __shared__ uint16_t s_q[BH * kStride];   // 16.64 KiB
   alignas(16) __shared__ uint16_t s_kv[BC * kStride];  // 33.28 KiB
@@ -3053,23 +2826,24 @@ inline constexpr int kDsaPrefillMaxKeys = 32768;
 // The radix histogram and wave prefix sums follow QsaTopRegKernel. GLM uses
 // signed scores, always keeps the last pool and emits token IDs, not pool IDs.
 __global__ void __launch_bounds__(256) Glm5NextDsaSelectPools4Kernel(
-    const float* __restrict__ scores, size_t stride, int qb, int pos0, int topk,
+    const float* __restrict__ scores, size_t stride, int qb, int pos0, int topk, int sel_stride,
     int* __restrict__ ids, int* __restrict__ lengths) {
   constexpr int Threads = 256, Waves = Threads / 32, PT = kDsaPrefillMaxKeys / (Threads * 4);
   __shared__ unsigned hist[Waves][256], prefix_gt[Waves], prefix_eq[Waves], threshold, remaining;
   const int r = blockIdx.x, j = threadIdx.x, wave = j / 32, lane = j & 31;
   if (r >= qb) return;
   const int tokens = pos0 + r + 1;
-  int* selected = ids + size_t(r) * topk;
-  if (tokens <= topk) {
+  int* selected = ids + size_t(r) * size_t(sel_stride);
+  const int nb = tokens / 4;
+  const int tail = tokens - 4 * nb;
+  const unsigned wanted = static_cast<unsigned>(topk / 4);
+  if (nb <= static_cast<int>(wanted)) {
     for (int i = j; i < tokens; i += Threads) selected[i] = i;
     if (j == 0) lengths[r] = tokens;
     return;
   }
-  const int nb = (tokens - 1) / 4;
-  const unsigned wanted = topk / 4 - 1;
-  if (j < tokens - 4 * nb) selected[4 * wanted + j] = 4 * nb + j;
-  if (j == 0) lengths[r] = 4 * wanted + tokens - 4 * nb;
+  if (j < tail) selected[4 * wanted + j] = 4 * nb + j;
+  if (j == 0) lengths[r] = static_cast<int>(4 * wanted) + tail;
   if (!wanted) return;
   // The launch bounds the number of full pools to Threads * PT. Each wave
   // owns a contiguous range so that the emit needs no sort.

@@ -542,9 +542,10 @@ struct Glm5NextDeviceWorkspace {
   float* dsa_block_scores = nullptr;       // [kGlm5NextDsaScoreBatch * max_blocks]
   size_t dsa_score_stride = 0;             // max_blocks
   Glm5NextDsaRadixScratch* dsa_radix = nullptr;  // 3,088 B (4 KiB reserved, zero-init once) multi-CU radix top-K scratch
-  int* dsa_sel_indices = nullptr;          // [max(max_ctx, index_n_heads)]
+  int dsa_sel_stride = 0;                 // aligned history + tail capacity, in IDs
+  int* dsa_sel_indices = nullptr;          // [dsa_sel_stride]
   int* dsa_n_sel = nullptr;                // [1] device top-K output count
-  int* dsa_sel_indices_batch = nullptr;    // [kGlm5NextDsaScoreBatch * index_topk]
+  int* dsa_sel_indices_batch = nullptr;    // [kGlm5NextDsaScoreBatch * dsa_sel_stride]
   int* dsa_n_sel_batch = nullptr;          // [kGlm5NextDsaScoreBatch]
   int* d_positions = nullptr;              // [max_r]
   int* d_qpos = nullptr;              // [max_r * index_n_heads] device RoPE query positions
@@ -645,6 +646,7 @@ struct Glm5NextDeviceWorkspace {
     streams_f32_full = layout.streams_f32_full;
     streams_f32_rows = layout.streams_f32_rows;
     moe_fp32_part_tk_cap = layout.moe_fp32_part_tk_cap;
+    dsa_sel_stride = layout.dsa_sel_stride;
     try {
       HIP_OK(hipMalloc(&base, total_bytes));
       HIP_OK(hipMemset(base, 0, total_bytes));
