@@ -89,9 +89,9 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 
 As of `v0.44.10` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`):
 
-- **Streaming cold start (`Fixes #69`):** Reads one shard at a time with bounded host staging and `POSIX_FADV_DONTNEED` eviction (`1` open shard fd during upload). On `sc_2.60bpw` (`108.92 GB`, evicted page cache), peak host `VmRSS` drops from `20.5 GiB` to `982 MiB` (`20.8x` lower), `VmSwap` drops from `609 MiB` to `0 MiB`, and cold start to ready averages `39.8 s` (`24.6 to 55.1 s`).
+- **Streaming cold start (`Fixes #69`):** Reads one shard at a time with bounded host staging and `POSIX_FADV_DONTNEED` eviction (`1` open shard fd during upload). On `sc_2.60bpw` (`108.92 GB`, evicted page cache), peak host `VmRSS` drops from `20.0 GiB` to `982 MiB` (`20.8x` lower), `VmSwap` drops from `609 MiB` to `0 MiB`, and cold start to ready averages `39.8 s` (`24.6 to 55.1 s`).
 - **Prefill (4-lease interleaved ABAB vs `v0.44.9`):** `16K` `609.4 -> 665.7 tok/s` (`+9.24%`, `24.28 s`), `32K` `606.5 -> 659.7 tok/s` (`+8.78%`, `49.39 s`).
-- **Decode (4-round interleaved ABAB vs prefill-only `0de78be`):** `C=4 MTP-3` (sampled) `37.43 -> 40.45 tok/s` (`+8.07%`, `-0.7 W`), `C=1 MTP-3` (greedy) `24.54 -> 25.46 tok/s` (`+3.75%`, `-1.7 W`).
+- **Decode (4-round interleaved same-prompt ABAB vs prefill-only):** `C=4 MTP-3` (vendor-sampled `T=1.0, top_p=0.95`) `37.43 -> 40.45 tok/s` (`+8.07%`, `-0.7 W`), `C=1 MTP-3` (greedy) `24.54 -> 25.46 tok/s` (`+3.75%`, `-1.7 W`).
 - **Gates (`gfx1151`, As of `v0.44.10`):** `188/188` `libcrucible_glm5next.so` kernels compile with `SCRATCH=0, VSPILL=0, SSPILL=0`, and `7/7` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity checks match.
 
 ### v0.44.9 (exact-fit thinking-close guard and DSA pool ranking)

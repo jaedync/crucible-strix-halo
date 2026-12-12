@@ -5,7 +5,7 @@ The same text is in the notes of each release on GitHub.
 
 ## v0.44.10 (2026-12-12)
 
-Release v0.44.10 fixes GLM-5.3-Flash cold-start memory thrashing on 128 GB UMA hosts (Issue `#69`: cuts peak host `VmRSS` by `20.8x` from `20.5 GiB` to `982 MiB`, `VmSwap` from `609 MiB` to `0 MiB`, and cold start to `24.6 to 55.1 s`), accelerates GLM-5.3-Flash prefill (`+9.2%` at `16K`, `+8.8%` at `32K`) and MTP-3 decode (`+8.1%` at `C=4`, `+3.8%` at `C=1`), and overlaps sampled solo Qwen4 MTP catch-up while removing a redundant draft sync (`188/188` GLM and `1,155/1,155` Qwen4 zero-spill ROCm 10.2 kernels).
+Release v0.44.10 fixes GLM-5.3-Flash cold-start memory thrashing on 128 GB UMA hosts (Issue `#69`: cuts peak host `VmRSS` by `20.8x` from `20.0 GiB` to `982 MiB`, `VmSwap` from `609 MiB` to `0 MiB`, and cold start to `24.6 to 55.1 s`), accelerates GLM-5.3-Flash prefill (`+9.2%` at `16K`, `+8.8%` at `32K`) and MTP-3 decode (`+8.1%` sampled at `C=4`, `+3.8%` greedy at `C=1`), and overlaps sampled solo Qwen4 MTP catch-up while removing a redundant draft sync (`188/188` GLM and `1,155/1,155` Qwen4 zero-spill ROCm 10.2 kernels).
 
 ### GLM-5.3-Flash fast streaming cold start (Fixes `#69`)
 
@@ -18,7 +18,7 @@ Release v0.44.10 fixes GLM-5.3-Flash cold-start memory thrashing on 128 GB UMA h
 ### GLM-5.3-Flash prefill and decode speedups (`libcrucible_glm5next.so`, `188/188` zero-spill)
 
 - Tiled GLM prefill projections (`gpu_prefill_projection.h`, `gpu_prefill_pack.h`) and shared KDA state across value lanes (`gpu_kda_wy.h`): 4-lease interleaved ABAB vs `v0.44.9` increases `16K` prefill from `609.4` to `665.7 tok/s` (`+9.24%`, `26.53 s -> 24.28 s`) and `32K` prefill from `606.5` to `659.7 tok/s` (`+8.78%`, `53.73 s -> 49.39 s`) with `100%` `CRUCIBLE_EXACT=1` raw token-ID parity (`1K`, `16K`, `32K`, `C=4`).
-- Accelerated GLM-5.3-Flash MTP-3 decode with a GPU-quantized 2-bit coarse draft head plus exact `K=6` top-8 block rescore (bank-conflict-free transposed LDS, off under `CRUCIBLE_EXACT=1`), `RM=1` 16-row Wave32 WMMA for `K=6` projections, deduplicated half-GEMV MoE, and fused rollback/compression kernels (`~1,300` fewer per-step `hipMemcpyAsync` calls in `C=4`): 4-round interleaved ABAB vs prefill-only increases `C=4 MTP-3` (sampled) from `37.43` to `40.45 tok/s` (`+8.07%`, `-0.7 W`) and `C=1 MTP-3` (greedy) from `24.54` to `25.46 tok/s` (`+3.75%`, `-1.7 W`), with `7/7` `CRUCIBLE_EXACT=1` parity.
+- Accelerated GLM-5.3-Flash MTP-3 decode with a GPU-quantized 2-bit coarse draft head plus exact `K=6` top-8 block rescore (bank-conflict-free transposed LDS, off under `CRUCIBLE_EXACT=1`), `RM=1` 16-row Wave32 WMMA for `K=6` projections, deduplicated half-GEMV MoE, and fused rollback/compression kernels (`~1,300` fewer per-step `hipMemcpyAsync` calls in `C=4`): 4-round interleaved same-prompt ABAB vs prefill-only increases `C=4 MTP-3` (vendor-sampled `T=1.0, top_p=0.95`) from `37.43` to `40.45 tok/s` (`+8.07%`, `-0.7 W`) and `C=1 MTP-3` (greedy) from `24.54` to `25.46 tok/s` (`+3.75%`, `-1.7 W`), with `7/7` `CRUCIBLE_EXACT=1` parity.
 
 ### Qwen4 sampled solo overlap and draft timing telemetry (`libcrucible_qwen4.so`, `1,155/1,155` zero-spill)
 
