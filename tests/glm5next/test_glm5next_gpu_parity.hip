@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <iostream>
 #include <numeric>
@@ -2772,13 +2773,48 @@ static void TestGroupedMoePipeline(std::mt19937& rng) {
   }
 }
 
+// The last pool can be partial. Ties at the cutoff must keep the lowest pool IDs.
+static void TestDsaPoolOrder() {
+  constexpr int rows = 17, topk = 2048;
+  std::mt19937 rng(2911);
+  for (int pos : {2039, 2048, 12287, 32768 - rows}) {
+    const int stride = (pos + rows + 3) / 4;
+    std::vector<float> scores(size_t(rows) * stride);
+    for (int q = 0; q < rows; ++q) {
+      for (int b = 0; b < stride; ++b) {
+        const int range = (q % 3 == 0) ? 1 : ((q % 3 == 1) ? 9 : 100000);
+        scores[size_t(q) * stride + b] = float(int(rng() % range) - range / 2);
+      }
+    }
+    DevBuf<float> input(scores);
+    DevBuf<int> ref(rows * topk), got(rows * topk), ref_count(rows), got_count(rows);
+    hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(rows), dim3(256), 0, nullptr,
+                       input.ptr, size_t(stride), rows, pos, 4, topk, 1, ref.ptr, ref_count.ptr);
+    hipLaunchKernelGGL(Glm5NextDsaSelectPools4Kernel, dim3(rows), dim3(256), 0, nullptr,
+                       input.ptr, size_t(stride), rows, pos, topk, got.ptr, got_count.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto count = ref_count.ToHost();
+    const auto expected = ref.ToHost(), actual = got.ToHost();
+    bool same = count == got_count.ToHost();
+    for (int q = 0; q < rows; ++q) {
+      const auto start = expected.begin() + q * topk;
+      same &= std::equal(start, start + count[q], actual.begin() + q * topk);
+    }
+    CheckParity("DSA pool order and partial tails", same ? 0.0f : 1.0f, 0.0f);
+  }
+}
+
 static void TestV0447PrefillTurboParity(std::mt19937& rng) {
+  TestDsaPoolOrder();
   std::printf("--- v0.44.7 Prefill MALL-Strip K=6 + 4K MoE + Split-V KDA WY + MLA BQ=2 / DSA Scatter Parity ---\n");
 
   // 1. MoE 4K unblock: split short tasks and pipelined 8-wave tasks
   //    + cnt=270 (256+14 split into hi + lo) + 8-row LDS-transposed GroupedMidKernel vs exact single-row GEMV!
   {
-    const int H_m = 256, I_m = 128, E_m = 6;
+    // Even experts use K25. Include a one-row second pass, an exact 256-row
+    // task, and both short and long tails that start at row 256.
+    constexpr int target_cnts[] = {11, 64, 71, 128, 185, 277, 129, 81, 256, 65, 257, 1, 321, 2};
+    constexpr int H_m = 256, I_m = 128, E_m = std::size(target_cnts);
     const int A_h = H_m / 16, B_i = I_m / 16, A_i = I_m / 16, B_h = H_m / 16;
     const int T25 = crucible::TileDwords(25), T35 = crucible::TileDwords(35);
     std::vector<uint32_t> t_gu25(size_t(B_i) * A_h * T25), t_gu35(size_t(B_i) * A_h * T35);
@@ -2803,11 +2839,10 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     }
     DevBuf<Glm5NextDeviceExpert> d_exps(h_exps);
 
-    // Counts: e0(K25)=11 (lo live=1), e1(K35)=64 (lo live=4), e2(K25)=71 (hi single-pass live=5),
-    // e3(K35)=128 (hi single-pass live=8), e4(K25)=185 (hi 2-pass 128+57), e5(K35)=277 (hi 2-pass 256 + lo 21)!
-    // Total = 11+64+71+128+185+277 = 736 = 92 tokens x K=8!
-    const int target_cnts[6] = {11, 64, 71, 128, 185, 277};
-    const int T_4k = 92, K_4k = 8, tk_4k = T_4k * K_4k;
+    constexpr int K_4k = 8;
+    constexpr int tk_4k = std::accumulate(target_cnts, target_cnts + E_m, 0);
+    static_assert(tk_4k % K_4k == 0);
+    constexpr int T_4k = tk_4k / K_4k;
     std::vector<int> h_ids;
     h_ids.reserve(tk_4k);
     for (int e = 0; e < E_m; ++e) {
@@ -3079,11 +3114,12 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
                        dqabs32.ptr, dkv.ptr, dksc.ptr, nullptr, nullptr, pos0, nq, 0, Dq, do_exact.ptr);
     hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastBq2Kernel, dim3((nq + 1) / 2), dim3(1024), 0, nullptr,
                        dqabs32.ptr, dkv.ptr, dksc.ptr, pos0, nq, Dq, do_bq2.ptr);
-    // Exact sparse Flash64 vs Reg-Q Fast sparse Flash64 (topk=24).
-    const int sp_k = 24;
+    // Vary the last tile from one to four live keys.
+    const int sp_k = 36;
     std::vector<int> h_sel(size_t(nq * sp_k)), h_nsel(nq, sp_k);
     for (int q = 0; q < nq; ++q) {
-      for (int i = 0; i < sp_k; ++i) h_sel[size_t(q) * sp_k + i] = (pos0 + q - sp_k + 1) + i;
+      h_nsel[q] = std::min(pos0 + q + 1, sp_k - (q & 3));
+      for (int i = 0; i < h_nsel[q]; ++i) h_sel[size_t(q) * sp_k + i] = (pos0 + q - h_nsel[q] + 1) + i;
     }
     DevBuf<int> dsel(h_sel), dnsel(h_nsel);
     hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16Kernel, dim3(nq), dim3(512), 0, nullptr,
@@ -3091,6 +3127,19 @@ static void TestV0447PrefillTurboParity(std::mt19937& rng) {
     hipLaunchKernelGGL(Glm5NextMlaFlash64HeadWmmaF16FastKernel, dim3(nq), dim3(512), 0, nullptr,
                        dqabs32.ptr, dkv.ptr, dksc.ptr, dsel.ptr, dnsel.ptr, pos0, nq, sp_k, Dq, do_fast_sp.ptr);
     HIP_CHECK(hipDeviceSynchronize());
+
+    // Compare the packed output bits across a 32-key tile and all partial tails.
+    DevBuf<uint16_t> expanded(size_t(total_kv) * R);
+    DevBuf<__half> from_bf16(size_t(nq * nh * R));
+    hipLaunchKernelGGL(Glm5NextMlaExpandKvKernel, dim3(total_kv), dim3(256), 0, nullptr,
+                       dkv.ptr, dksc.ptr, total_kv, expanded.ptr);
+    hipLaunchKernelGGL(Glm5NextMlaFlashExpandedKernel, dim3(nq), dim3(512), 0, nullptr,
+                       dqabs32.ptr, expanded.ptr, dsel.ptr, dnsel.ptr, nq, sp_k, Dq, from_bf16.ptr);
+    HIP_CHECK(hipDeviceSynchronize());
+    const auto from_expanded = from_bf16.ToHost();
+    const auto from_fp8 = do_fast_sp.ToHost();
+    CheckParity("Sparse MLA expanded KV bits", std::memcmp(from_expanded.data(), from_fp8.data(),
+                from_fp8.size() * sizeof(__half)) == 0 ? 0.0f : 1.0f, 0.0f);
 
     const auto hqa32 = dqabs32.ToHost();
     const auto hqa16 = dqabs16.ToHost();
