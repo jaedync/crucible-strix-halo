@@ -12,6 +12,8 @@ These tests use recorded token scripts, not model quality or GPU performance tes
 - Model: the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`, `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when no model family is detected, unless `--model-id` overrides it. When `--model-id` is omitted, requests that send `"model": "crucible"` are still accepted for backwards compatibility.
 - API key: any dummy value, such as `unused`.
 - API: Chat Completions, or the Responses API with no server-side state.
+- Model discovery: `GET /v1/models` returns the loaded model and available variants. Query parameters do not change the list.
+- Chat Completions accepts a leading `developer` message in place of the leading `system` message.
 - Input: text. Images need a server started with `--vision` (base64 `data:` URLs only).
 
 - Token count: `POST /v1/messages/count_tokens` takes an Anthropic Messages body and returns `{"input_tokens": N}`,
@@ -144,7 +146,7 @@ A schema that no value can match returns HTTP 400 `constraint_impossible`.
 A schema node that has no value, in a schema that has other valid documents, returns HTTP 400 `constraint_empty_branch`.
 A number range whose values all have more than 6 decimal places returns HTTP 400 `constraint_range`.
 An integer `const` or `enum` value outside the 64-bit range returns HTTP 400 `constraint_keyword`.
-A strict tool argument can hold `</tool_call>`: the server reads a strict call by its structure.
+A Qwen or GLM string argument can contain `</tool_call>` before its parameter end tag.
 A grammar with no legal next token ends only that request with HTTP 503 (a stream gets an error event).
 Images need `--vision`. Without it, an image part returns HTTP 400.
 
@@ -153,7 +155,8 @@ Images need `--vision`. Without it, an image part returns HTTP 400.
 The sampling fields are `temperature`, `top_k`, `top_p`, `min_p`, and `seed`.
 The thinking fields are `enable_thinking`, `chat_template_kwargs`, and `reasoning_effort`.
 `chat_template_kwargs` takes `enable_thinking`, `preserve_thinking`, and `reasoning_effort` only.
-`stream_options` takes `include_usage` only.
+`stream_options` accepts `include_usage` and `include_obfuscation: false`. A null `stream_options` uses the defaults.
+A null function `strict` flag has the same effect as an omitted flag.
 The thinking budget field is `max_thinking_tokens`.
 `thinking_budget_tokens`, `thinking_budget`, and `thinking_token_budget` are aliases.
 
@@ -296,7 +299,9 @@ and the engine request are equal. The server keeps no state: send the whole conv
 
 The reply has `output` items in this order: `reasoning` (with `reasoning_text` content and an empty `summary`),
 `message` (`output_text`) and `function_call` items. `status` is `completed`, or `incomplete` with
-`incomplete_details.reason` `max_output_tokens` when the token limit ended the reply. `usage.input_tokens` includes
+`incomplete_details.reason` `max_output_tokens` when the token limit ended the reply.
+The last unfinished item has status `incomplete`. Earlier items retain status `completed`.
+`usage.input_tokens` includes
 the cached tokens (`input_tokens_details.cached_tokens`).
 
 A stream (`"stream": true`) sends `response.created` and `response.in_progress`. For each output item it sends
@@ -366,10 +371,14 @@ prompt bytes and the engine request are equal. The message, tool and thinking ma
 - `stop_sequences`: at most four strings. A match gives `stop_reason` `stop_sequence` and the matched string.
 - `thinking`: `enabled` turns thinking on and `budget_tokens` is the thinking cap (`max_thinking_tokens`). `disabled`
   turns it off. `adaptive` turns it on with no cap. Without the field, the server default applies.
+  For enabled or adaptive thinking, `display: "summarized"` returns the local reasoning text.
+  Set `display: "omitted"` to return an empty thinking block instead.
 - Tools: custom tools with `input_schema`, `tool_choice`, `tool_use` and `tool_result` blocks. A tool with
   `strict: true` gets the strict call grammar of Chat Completions. A tool without `strict`, or with `strict: false`
   or `null`, gets no grammar for its arguments, as on Chat Completions. On an engine with no structured output, a
   strict tool runs with no grammar, as on Chat Completions. The prompt never holds the `strict` flag.
+  The server sets `caller.type` to `direct`. Set `eager_input_streaming: false` on a tool to receive its input in one delta.
+  Otherwise, the server uses the `--stream-tool-calls` setting.
 - `output_config.format` with `type: "json_schema"` and a `schema`: the answer is one `text` block that holds the
   JSON. It gets the grammar of the chat field `response_format` (see "Structured output on the adapters").
   `output_config.effort` sets the thinking level. The deprecated top-level `output_format` returns HTTP 400.
@@ -389,10 +398,13 @@ The reply has a `thinking` block (the model's reasoning, with an empty `signatur
 blocks, in that order. Send the blocks back unchanged in the next request. `stop_reason` is `end_turn`,
 `max_tokens`, `stop_sequence` or `tool_use`. `usage.input_tokens` leaves out the cached prompt tokens, which are
 in `usage.cache_read_input_tokens`. `cache_creation_input_tokens` is always 0.
+The first usage snapshot uses the cache count available when the engine opens the request.
+Use the totals in `message_delta` instead of adding the two snapshots.
 
 A stream (`"stream": true`) sends `message_start`, `ping`, then for each block `content_block_start`,
 `content_block_delta` (`thinking_delta`, `text_delta` or `input_json_delta`) and `content_block_stop`, then
-`message_delta` (stop reason and usage) and `message_stop`. A failure after the start ends the stream with an
+`message_delta` (stop reason and usage) and `message_stop`. The last delta of a thinking block is a `signature_delta`
+with an empty signature. A failure after the start ends the stream with an
 `error` event. Errors use the Anthropic shape `{"type":"error","error":{"type":...,"message":...}}`.
 Request size limits, the API key and the per-client limit apply as on Chat Completions.
 
@@ -453,7 +465,7 @@ Pi compacts the history when a request gets the HTTP 400 text "exceeds the conte
 For a server with `--vision`, set `"input": ["text", "image"]`.
 Pi then sends images, including images from tool results, as `image_url` parts with base64 `data:` URLs.
 This profile keeps reasoning off.
-The flags prevent unsupported storage, cache-retention, developer-role, and reasoning fields.
+The flags select the system role and disable storage, long cache retention, and reasoning controls.
 They keep supported usage and finish-reason processing active.
 The dummy key makes the model available in Pi; it is not an authentication secret.
 
