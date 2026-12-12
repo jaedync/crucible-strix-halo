@@ -143,7 +143,7 @@ fn replay(states: &[Value], index: usize) {
 #[test]
 fn replay_admission_traces() {
     use std::io::{BufRead, BufReader};
-    let traces = include_bytes!("../../../../../formal/admission/traces.itf.jsonl.gz");
+    let traces = include_bytes!("../../../../../tests/formal/admission/traces.itf.jsonl.gz");
     let reader = BufReader::new(flate2::read::GzDecoder::new(&traces[..]));
     let mut count = 0;
     for line in reader.lines() {
