@@ -1,6 +1,7 @@
 //! Exercise the HTTP handler, including adapters, without sockets or a model.
 use super::*;
 use crate::conn::Conn;
+use crate::pyval::TEST_MONOTONIC;
 use crate::service::{Log, ServiceOptions};
 use crate::traits::{Backend, Job, StreamState, Tokenizer};
 use crucible_chat::{pyjson, qwen4};
@@ -20,6 +21,7 @@ fn json(s: &str) -> Value {
 struct Trace {
     status: Vec<u16>,
     writes: Vec<String>,
+    times: Vec<f64>,
     logs: Vec<String>,
     submissions: Vec<(Vec<i64>, String)>,
 }
@@ -62,7 +64,9 @@ impl Conn for MemoryConn {
         Ok(())
     }
     fn write(&mut self, bytes: &[u8]) -> Res<()> {
-        self.record.0.lock().unwrap().writes.push(std::str::from_utf8(bytes).unwrap().into());
+        let mut trace = self.record.0.lock().unwrap();
+        trace.times.push(monotonic());
+        trace.writes.push(std::str::from_utf8(bytes).unwrap().into());
         Ok(())
     }
     fn client_gone(&mut self) -> bool {
@@ -89,6 +93,8 @@ impl Conn for MemoryConn {
 struct Script {
     record: Arc<Recorder>,
     pieces: Vec<String>,
+    family: &'static str,
+    empty_polls: usize,
 }
 
 impl Tokenizer for Script {
@@ -96,7 +102,7 @@ impl Tokenizer for Script {
         false
     }
     fn flag(&self, name: &str) -> bool {
-        name == "qwen4"
+        name == self.family
     }
     fn encode(&self, req: &Request) -> Res<Vec<i64>> {
         // A reversible ID per prompt byte makes a change in the rendered prompt observable.
@@ -124,8 +130,15 @@ impl Tokenizer for Script {
 
 struct Events(Mutex<VecDeque<Value>>);
 impl Job for Events {
-    fn next_event(&self, _: f64) -> Res<Option<Value>> {
-        Ok(Some(self.0.lock().unwrap().pop_front().expect("unexpected poll")))
+    fn next_event(&self, timeout: f64) -> Res<Option<Value>> {
+        let event = self.0.lock().unwrap().pop_front().expect("unexpected poll");
+        if let Some(now) = TEST_MONOTONIC.get() {
+            assert_eq!(timeout, 0.25);
+            // Use integer ticks at 60 Hz so 250 ms polls and 15 pieces/s cannot accumulate rounding error.
+            let ticks = (now * 60.0).round() + if event.is_null() { 15.0 } else { 4.0 };
+            TEST_MONOTONIC.set(Some(ticks / 60.0));
+        }
+        Ok((!event.is_null()).then_some(event))
     }
     fn cancel(&self) {}
 }
@@ -134,8 +147,8 @@ impl Backend for Script {
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let record = Value::Dict(dict! {"request" => request.to_value(), "options" => options.clone()});
         self.record.0.lock().unwrap().submissions.push((ids.to_vec(), pyjson::dumps(&record)));
-        let mut events: VecDeque<_> =
-            (0..self.pieces.len()).map(|i| Value::Dict(dict! {"event" => "token", "id" => i})).collect();
+        let mut events = VecDeque::from(vec![Value::Null; self.empty_polls]);
+        events.extend((0..self.pieces.len()).map(|i| Value::Dict(dict! {"event" => "token", "id" => i})));
         events.push_back(Value::Dict(dict! {"event" => "done", "finish_reason" => "stop",
         "prompt_tokens" => ids.len(), "completion_tokens" => self.pieces.len()}));
         Ok(Arc::new(Events(Mutex::new(events))))
@@ -143,10 +156,18 @@ impl Backend for Script {
 }
 
 fn post(path: &str, body: &Value, lenient: bool, pieces: &[&str]) -> Trace {
+    run(path, body, lenient, pieces, "qwen4", 0)
+}
+
+fn run(path: &str, body: &Value, lenient: bool, pieces: &[&str], family: &'static str, empty_polls: usize) -> Trace {
     let record = Arc::new(Recorder::default());
     {
-        let engine =
-            Arc::new(Script { record: record.clone(), pieces: pieces.iter().map(|s| s.to_string()).collect() });
+        let engine = Arc::new(Script {
+            record: record.clone(),
+            pieces: pieces.iter().map(|s| s.to_string()).collect(),
+            family,
+            empty_polls,
+        });
         let opt = ServiceOptions { lenient_fields: lenient, ..Default::default() };
         let service = Service::new(engine.clone(), engine, opt, None, None, record.clone());
         let raw = pyjson::dumps(body).into_bytes();
@@ -171,6 +192,98 @@ fn post(path: &str, body: &Value, lenient: bool, pieces: &[&str]) -> Trace {
         Handler::new(&service, wire, incoming).dispatch_raising().unwrap();
     }
     Arc::into_inner(record).unwrap().0.into_inner().unwrap()
+}
+
+fn timed(path: &str, body: &Value, pieces: &[&str], empty_polls: usize) -> Trace {
+    let previous = TEST_MONOTONIC.replace(Some(0.0));
+    let trace = run(path, body, true, pieces, "glm5next", empty_polls);
+    TEST_MONOTONIC.set(previous);
+    assert_eq!(trace.status, [200]);
+    trace
+}
+
+fn check_heartbeats(trace: &Trace, expected: usize) {
+    let mut last = 0.0;
+    let mut count = 0;
+    for (&time, frame) in trace.times.iter().zip(&trace.writes) {
+        let gap = time - last;
+        assert!(gap <= 10.25, "{gap} seconds between SSE writes");
+        if frame.starts_with(':') {
+            assert_eq!(frame, ": keepalive\n\n");
+            assert!(gap >= 10.0);
+            count += 1;
+        }
+        last = time;
+    }
+    assert_eq!(count, expected);
+}
+
+#[test]
+fn idle_prefill_keeps_only_open_streams_alive() {
+    for (path, body) in [(CHAT, json(CHAT_BODY)), (RESPONSES_PATH, json(r#"{"input":"ping"}"#))] {
+        let plain = timed(path, &body, &["</think>", "OK"], 96);
+        assert_eq!(plain.writes.len(), 1);
+        assert!(json(&plain.writes[0]).as_dict().is_some());
+        let mut streaming = body.as_dict().unwrap().clone();
+        streaming.insert("stream".into(), Value::Bool(true));
+        let mut pieces = vec!["</think>"];
+        pieces.extend(["OK"; 100]);
+        check_heartbeats(&timed(path, &Value::Dict(streaming), &pieces, 96), 2);
+    }
+}
+
+#[test]
+fn busy_buffered_glm_tool_call_keeps_chat_and_responses_alive() {
+    let chat = json(
+        r#"{"messages":[{"role":"user","content":"Write"}],"max_tokens":8192,"stream":true,
+        "stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"write",
+        "parameters":{"type":"object","properties":{"content":{"type":"string"}}}}}]}"#,
+    );
+    let responses = json(
+        r#"{"input":"Write","max_output_tokens":8192,"stream":true,
+        "tools":[{"type":"function","name":"write","strict":false,
+        "parameters":{"type":"object","properties":{"content":{"type":"string"}}}}]}"#,
+    );
+    let mut pieces =
+        vec!["plan", "</think>", "<tool_call>", "write", "<arg_key>", "content", "</arg_key>", "<arg_value>"];
+    pieces.extend(["x"; 5120]);
+    pieces.extend(["</arg_value>", "</tool_call>"]);
+    for (path, body) in [(CHAT, chat), (RESPONSES_PATH, responses)] {
+        let trace = timed(path, &body, &pieces, 0);
+        check_heartbeats(&trace, 34);
+        let events = trace.events();
+        let last = events.last().unwrap();
+        let (arguments, count) = if path == CHAT {
+            assert_eq!(trace.writes.last().unwrap(), "data: [DONE]\n\n");
+            let choices = events.iter().filter_map(|e| e.get("choices")?.as_list()?.first());
+            let calls: Vec<_> = choices
+                .filter_map(|c| c.get("delta")?.get("tool_calls")?.as_list()?.first()?.get("function"))
+                .collect();
+            assert_eq!(calls.iter().filter(|c| c.get("name").and_then(Value::as_str) == Some("write")).count(), 1);
+            let args = calls.iter().filter_map(|c| c.get("arguments")?.as_str()).collect::<String>();
+            (args, last.get("usage").unwrap().get("completion_tokens"))
+        } else {
+            for (i, e) in events.iter().enumerate() {
+                assert!(matches!(e.get("sequence_number"), Some(Value::Int(n)) if *n == i as i64));
+            }
+            assert_eq!(last.get("type").and_then(Value::as_str), Some("response.completed"));
+            let response = last.get("response").unwrap();
+            let calls: Vec<_> = response
+                .get("output")
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                .collect();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].get("name").and_then(Value::as_str), Some("write"));
+            let args = calls[0].get("arguments").and_then(Value::as_str).unwrap();
+            (args.to_owned(), response.get("usage").unwrap().get("output_tokens"))
+        };
+        assert!(matches!(count, Some(Value::Int(n)) if *n == pieces.len() as i64));
+        assert_eq!(json(&arguments).get("content").and_then(Value::as_str), Some("x".repeat(5120).as_str()));
+    }
 }
 
 fn with_hint(body: &Value, hint: Value) -> Value {

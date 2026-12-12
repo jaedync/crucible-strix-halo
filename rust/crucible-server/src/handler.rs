@@ -523,9 +523,11 @@ impl<'s> Handler<'s> {
         if self.wire.conn.client_gone() {
             return Err(Fail::Gone("ConnectionResetError"));
         }
-        if self.output.as_ref().is_some_and(|o| o.headers_sent)
-            && monotonic() - self.wire.last_write >= crate::tunables::get().keepalive_seconds
-        {
+        self.keepalive(crate::tunables::get().keepalive_seconds)
+    }
+
+    fn keepalive(&mut self, interval: f64) -> Res<()> {
+        if self.output.as_ref().is_some_and(|o| o.headers_sent) && monotonic() - self.wire.last_write >= interval {
             self.wire.write(b": keepalive\n\n")?;
             self.wire.last_write = monotonic();
         }
@@ -537,7 +539,10 @@ impl<'s> Handler<'s> {
         let t = crate::tunables::get();
         let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
         let mut idle = || self.idle();
-        next_event(job.as_ref(), timeout, Some(&mut idle))
+        let event = next_event(job.as_ref(), timeout, Some(&mut idle))?;
+        // A busy queue can still leave the wire silent while the tool parser buffers arguments.
+        self.keepalive(t.keepalive_seconds)?;
+        Ok(event)
     }
 
     fn count_tokens(&mut self) -> Res<()> {

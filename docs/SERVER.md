@@ -459,7 +459,8 @@ The batch worker refuses `draft_head` `full`, `draft_adapt` 1 and `draft_q` 0 wi
 A full queue returns HTTP 503.
 A streamed request gets its HTTP 200 headers when the server accepts it, before the prefill starts.
 A request that waits for a tool-tail extension (`--extend-tool-tails`, at most 120 seconds) gets them after that wait.
-While no token comes, the server sends the SSE comment `: keepalive` every 10 seconds.
+After the headers, the server sends the SSE comment `: keepalive` every 10 seconds without a body write.
+This includes prefill and the time that the parser waits for complete tool arguments.
 SSE clients ignore comments, and the comments keep body timers (for example undici's 300 s timer) from firing.
 An error after the headers ends the stream with an error chunk and `data: [DONE]`.
 A connected client waits up to 3600 seconds for its first token, and up to 360 seconds between tokens.
