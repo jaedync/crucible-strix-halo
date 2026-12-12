@@ -10,6 +10,7 @@ use crate::sched::prefix_marks::{HeadTokenizer, PrefixMarks};
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, GLM5NEXT_VISION, HY4_VISION, QWEN_VISION};
 use crucible_chat::content::{ContentEncoder, Restore};
+use crucible_chat::inkling2;
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
@@ -222,9 +223,12 @@ impl NativeTokenizer {
         let tokenizer: HfTokenizer =
             tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
+        let inkling = family == "inkling2";
         let hy4 = family == "hy4";
         let glm5next = family == "glm5next";
-        let stop_ids = if hy4 {
+        let stop_ids = if inkling {
+            inkling2::STOP_TOKEN_IDS.map(i64::from).to_vec()
+        } else if hy4 {
             HY4_STOP_IDS.to_vec()
         } else if glm5next {
             GLM5NEXT_STOP_IDS.to_vec()
@@ -242,7 +246,9 @@ impl NativeTokenizer {
         } else {
             None
         };
-        let required: &[(&str, u32)] = if hy4 {
+        let required: &[(&str, u32)] = if inkling {
+            &inkling2::SPECIAL_IDS
+        } else if hy4 {
             &HY4_REQUIRED
         } else if glm5next {
             &GLM5NEXT_REQUIRED
@@ -279,7 +285,9 @@ impl NativeTokenizer {
             glm5next,
             stop_ids,
             think_end_id,
-            turn_start: if hy4 {
+            turn_start: if inkling {
+                inkling2::MESSAGE_USER
+            } else if hy4 {
                 HY4_TURN_START
             } else if glm5next {
                 GLM5NEXT_TURN_START
@@ -504,6 +512,11 @@ impl HeadTokenizer for NativeTokenizer {
 
 impl Tokenizer for NativeTokenizer {
     fn has(&self, name: &str) -> bool {
+        // Inkling uses separate messages for reasoning and text. Injecting a Qwen
+        // </think> continuation would put an ordinary string into its generation.
+        if self.flag("inkling2") && matches!(name, "think_close_ids" | "closed_think_ids" | "end_of_turn_text_ids") {
+            return false;
+        }
         matches!(
             name,
             "render_prompt"
@@ -524,6 +537,7 @@ impl Tokenizer for NativeTokenizer {
             "qwen4" => self.qwen4,
             "hy4" => self.hy4,
             "glm5next" => self.glm5next,
+            "inkling2" => matches!(&self.kind, Kind::Hf { template, .. } if template.inkling2),
             _ => false,
         }
     }
@@ -1054,6 +1068,24 @@ mod tests {
         let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
         tok.enable_piece_cache();
         assert!(tok.pieces.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inkling_uses_its_own_sampling_boundary_and_control_ids() {
+        let dir = make_temp_ckpt(
+            "inkling-sampling",
+            r#"{"model_type":"inkling2_loop"}"#,
+            &synthetic_hf_tokenizer_json(&inkling2::SPECIAL_IDS),
+        );
+        let tokenizer = NativeTokenizer::load(&dir, "text").unwrap();
+        assert_eq!(tokenizer.stop_ids().unwrap(), vec![200006]);
+        assert_eq!(tokenizer.turn_start, inkling2::MESSAGE_USER);
+        assert_eq!(tokenizer.decode(&[200006]).unwrap(), "");
+        assert!(!tokenizer.has("think_close_ids"));
+        let wrong = synthetic_hf_tokenizer_json(&flash_added());
+        std::fs::write(dir.join("tokenizer.json"), wrong).unwrap();
+        assert!(NativeTokenizer::load(&dir, "text").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
