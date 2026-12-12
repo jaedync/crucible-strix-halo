@@ -96,7 +96,8 @@ pub struct NativeServer {
 }
 
 /// bind_server: an IPv6 address gets IPV6_V6ONLY 0, so "::" accepts IPv4 clients on every host. SO_REUSEADDR as
-/// HTTPServer (allow_reuse_address), and the backlog of socketserver (request_queue_size 5).
+/// HTTPServer (allow_reuse_address). The kernel queue must fit a simultaneous burst while
+/// the accept thread starts the first handler. The listener still limits active connections.
 fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
     use std::os::fd::FromRawFd;
     let (family, v6) = match host {
@@ -155,7 +156,7 @@ fn bind(host: super::ip::Ip, port: u16) -> std::io::Result<TcpListener> {
                 )
             }
         };
-        if rc != 0 || libc::listen(fd, 5) != 0 {
+        if rc != 0 || libc::listen(fd, crate::tunables::DEFAULT.max_connections as libc::c_int) != 0 {
             return fail(fd);
         }
         Ok(TcpListener::from_raw_fd(fd))
@@ -840,6 +841,17 @@ mod tests {
         let b = super::super::native_backend::build_native_backend(&Call::new(vec![]), false).err().unwrap();
         assert_eq!(b.kind, "TypeError");
         assert_eq!(b.class, Class::Exception);
+    }
+
+    #[test]
+    fn listen_queue_fits_a_full_stream_wave_before_accept() {
+        let listener = bind(super::super::ip::Ip::V4(u32::from(std::net::Ipv4Addr::LOCALHOST)), 0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Keep all connections pending. A five-entry listen queue drops SYNs during this burst.
+        let sockets: Vec<_> = (0..16)
+            .map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap())
+            .collect();
+        assert_eq!(sockets.len(), 16);
     }
 
     fn free_port() -> u16 {
