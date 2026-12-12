@@ -15,7 +15,12 @@ __device__ __forceinline__ void MoeWindowBody(const Exl3GemmJob& j,
 // The host pass must not instantiate AMD register constraints.
 #if defined(__HIP_DEVICE_COMPILE__)
   constexpr int NB=2,T=TileDwords(K);  // 8 K dwords; K3.5 (code 35): lane_window.h
-  const int lane=threadIdx.x&31,wave=__builtin_amdgcn_readfirstlane(threadIdx.x>>5);
+  int t=threadIdx.x;
+#if defined(__clang_major__) && __clang_major__ >= 24
+  // In the pair queue, form the lane offsets only after selecting the live row count.
+  if constexpr (KEEP) asm volatile("" : "+v"(t));
+#endif
+  const int lane=t&31,wave=__builtin_amdgcn_readfirstlane(t>>5);
   const int b=it.b0+wave*NB,A=j.I/16;
   if(b*16<j.O) {
     const LaneWindow<K> win(lane);
