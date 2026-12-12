@@ -385,9 +385,7 @@ inline void LaunchInkling2Exl3Linear(
   const int n_out_groups = b_blocks / 8;
 
   for (int r0 = 0; r0 < n_tokens;) {
-    const int rem = n_tokens - r0;
-    const size_t lds_4 = CheckedMulBytes(size_t(4) * size_t(lin.in_dim), sizeof(__half));
-    const int chunk = (rem >= 4 && ws.exl3_r >= 4 && lds_4 <= 49152) ? 4 : 1;
+    const int chunk = Exl3ChunkRows(lin.in_dim, n_tokens - r0, ws.exl3_r);
     const size_t lds_bytes = CheckedMulBytes(size_t(chunk) * size_t(a_blocks) * 8, sizeof(uint32_t));
     if (lds_bytes > 65536) {
       throw std::invalid_argument("inkling2: EXL3 GEMV input LDS exceeds 64 KiB");
@@ -417,6 +415,8 @@ inline void LaunchInkling2Exl3Linear(
     HIP_OK(hipGetLastError());
     if (chunk == 4) {
       InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(job);
+    } else if (chunk == 2) {
+      InklingExl3GemvKernel<2><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     } else {
       InklingExl3GemvKernel<1><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     }

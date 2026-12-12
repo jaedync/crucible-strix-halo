@@ -188,7 +188,25 @@ static void TestRound1OverflowAndBoundsRegressions() {
   std::printf("PASS: TestRound1OverflowAndBoundsRegressions\n");
 }
 
+static void TestExl3ChunkRows() {
+  assert(Exl3ChunkRows(9216, 8, 8) == 2);
+  assert(Exl3ChunkRows(6144, 4, 4) == 4);
+  assert(Exl3ChunkRows(12288, 4, 4) == 2);
+  assert(Exl3ChunkRows(12416, 4, 4) == 1);
+  for (int width = 128; width <= 32768; width += 128) {
+    for (int capacity = 1; capacity <= 8; ++capacity) {
+      for (int rows = 1; rows <= 17; ++rows) {
+        const int n = Exl3ChunkRows(width, rows, capacity);
+        assert((n == 1 || n == 2 || n == 4) && n <= rows && n <= capacity);
+        assert(n == 1 || n * width * 2 <= 49152);
+        assert(n == 4 || n * 2 > rows || n * 2 > capacity || n * 4 * width > 49152);
+      }
+    }
+  }
+}
+
 int main() {
+  TestExl3ChunkRows();
   TestMiniExl3Plan();
   TestTinyDensePlan();
   TestRepackExl3Tiles();

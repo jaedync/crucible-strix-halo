@@ -284,6 +284,16 @@ inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, 
   return {CheckedMulBytes(kv_elems, sizeof(float)), CheckedMulBytes(conv_elems, sizeof(float))};
 }
 
+// Keep half inputs within the multi-row LDS budget. The 9216-wide draft
+// down projection fits two rows, while four need more than 64 KiB.
+inline constexpr int Exl3ChunkRows(int input, int remaining, int capacity) {
+  constexpr int kHalfElements = (48 * 1024) / sizeof(uint16_t);
+  const int available = std::min(remaining, capacity);
+  if (available >= 4 && input <= kHalfElements / 4) return 4;
+  if (available >= 2 && input <= kHalfElements / 2) return 2;
+  return 1;
+}
+
 struct Inkling2WorkspacePlan {
   size_t max_vocab_pad = 0;
   size_t max_io = 0;

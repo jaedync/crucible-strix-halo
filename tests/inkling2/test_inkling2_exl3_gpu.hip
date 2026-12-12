@@ -136,7 +136,8 @@ void TestUpload(const fs::path& dir, bool hybrid) {
   }
   assert(dw.arena1_attn_head.offset == dw.arena1_attn_head.capacity);
   assert(dw.arena2_small_embed.offset == dw.arena2_small_embed.capacity);
-  const std::vector<int> prompt{7, 3, 6, 9, 1, 4, 7, 3, 5};
+  // 4 + 4 + 2 + 1 checks all GEMV row counts against serial execution.
+  const std::vector<int> prompt{7, 3, 6, 9, 1, 4, 7, 3, 5, 8, 2};
   ink::Inkling2DeviceWorkspace ws(g, int(prompt.size()));
   const auto& codes = tensors.at("model.llm.embed.trellis").bytes;
   const auto& signs = tensors.at("model.llm.embed.signs").bytes;
