@@ -182,6 +182,10 @@ The server applies `presence_penalty` and `frequency_penalty` (from `-2` to `2`)
 mask applies after them, so a penalty never lets a token through that the grammar refuses.
 `response_format` takes `text`, `json_object` and `json_schema` (chat completions only). `/v1/responses` and
 `/v1/messages` use their own fields for it (see "Structured output on the adapters").
+Chat Completions and Responses accept `client_metadata` in both modes. This optional object can hold up to 16 strings.
+Each key can have up to 64 UTF-8 bytes. Each value can have up to 4096 UTF-8 bytes.
+The server does not put these entries in the prompt, reply or log.
+
 The server ignores `user` at any value (see "Lenient request fields"). With `--lenient-fields off`, the server refuses
 `user`, so a client or a proxy must remove it before it sends the request.
 
@@ -295,6 +299,7 @@ and the engine request are equal. The server keeps no state: send the whole conv
 - `text.verbosity`: `medium` or absent only. `low` and `high` return HTTP 400, because they ask for a shorter or a
   longer answer, and the server cannot make that change. The official OpenAI SDK leaves out `text` by default, and
   the API default verbosity is `medium`.
+- `client_metadata`: the same limits as in Chat Completions. Unlike `metadata`, it does not appear in the reply.
 - Ignored hints: `metadata`, `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`,
   `service_tier` and `stream_options`.
 - Refused with HTTP 400 that names the field: `previous_response_id`, `conversation`, `prompt`, `store: true` and

@@ -14,6 +14,9 @@ use crucible_chat::thinking::ThinkCap;
 use crucible_chat::{Dict, Value};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub const DRAIN_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

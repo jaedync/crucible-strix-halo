@@ -31,7 +31,7 @@ pub const PENALTY_FIELDS: [(&str, f64); 3] =
 pub const EFFORT_WORDS: [&str; 8] = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// REQUEST_FIELDS: the top-level fields of a chat or completion body.
-pub const REQUEST_FIELDS: [&str; 46] = [
+pub const REQUEST_FIELDS: [&str; 47] = [
     "model",
     "messages",
     "prompt",
@@ -78,6 +78,7 @@ pub const REQUEST_FIELDS: [&str; 46] = [
     "repeat_penalty",
     "thinking",
     "reasoning",
+    "client_metadata",
 ];
 
 pub fn is_request_field(name: &str) -> bool {
@@ -599,12 +600,27 @@ pub fn rendered_tools(tools: &[Value]) -> Option<Vec<Value>> {
     )
 }
 
+/// Codex sends this transport hint even with store:false. Never copy it into a Request or an error.
+pub(crate) fn check_client_metadata(body: &Dict) -> Result<(), ApiError> {
+    let Some(value) = body.get("client_metadata") else { return Ok(()) };
+    if value.as_dict().is_some_and(|map| {
+        map.len() <= 16 && map.iter().all(|(k, v)| k.len() <= 64 && v.as_str().is_some_and(|s| s.len() <= 4096))
+    }) {
+        return Ok(());
+    }
+    Err(ApiError::param(
+        "client_metadata must be an object with at most 16 strings. Keys can have 64 bytes and values 4096 bytes each.",
+        "client_metadata",
+    ))
+}
+
 /// validate_request
 pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result<Request, ApiError> {
     let Value::Dict(body) = body else {
         return Err(ApiError::new("The request must be a JSON object."));
     };
-    let mut unknown: Vec<&String> = body.keys().filter(|k| !is_request_field(k)).collect();
+    let mut unknown: Vec<&String> =
+        body.keys().filter(|k| !is_request_field(k) || (kind != "chat" && *k == "client_metadata")).collect();
     if !unknown.is_empty() {
         unknown.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
         let field = unknown[0].clone();
@@ -613,6 +629,7 @@ pub fn validate_request(body: &Value, kind: &str, o: &ValidateOptions) -> Result
             &field,
         ));
     }
+    check_client_metadata(body)?;
     let controls = sampling::controls(body)?;
     let mut penalties = [0.0; 3];
     for (i, (field, neutral)) in PENALTY_FIELDS.iter().enumerate() {

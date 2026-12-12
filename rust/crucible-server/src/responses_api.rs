@@ -29,8 +29,9 @@ const STRICT_DEFAULT: bool = true;
 const FORMAT_TYPES: &str = "text, json_schema, or json_object";
 const SCHEMA_KEYS: [&str; 4] = ["name", "schema", "description", "strict"];
 /// responses_api.HINTS: hints with no effect on the reply (account, cache and routing hints of the hosted API).
-const HINTS: [&str; 7] = [
+const HINTS: [&str; 8] = [
     "metadata",
+    "client_metadata",
     "user",
     "safety_identifier",
     "prompt_cache_key",
@@ -108,6 +109,7 @@ fn check_fields(body: &Dict) -> Result<(), ApiError> {
     if let Some(first) = unknown.first() {
         return Err(fail(format!("{first} is not supported by /v1/responses."), first));
     }
+    crate::api::check_client_metadata(body)?;
     for field in STATE {
         if !absent(body.get(field)) {
             return Err(fail(
