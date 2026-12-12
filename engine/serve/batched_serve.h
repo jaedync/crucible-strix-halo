@@ -1239,7 +1239,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       states_.erase(id);
     };
     hooks.commit = [this](uint64_t id, int last) { return Commit(states_.at(id), last); };
-    // Grouped MTP passes for greedy requests in packed verification.
+    // Grouped proposals only. Accept still applies each request's target sampling law.
     hooks.propose_all = [this](const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                const std::vector<size_t>& remaining, const std::vector<uint64_t>& position,
                                const std::vector<int>& cap) { return ProposeAll(ids, last, remaining, position, cap); };
@@ -1305,6 +1305,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     size_t base = 0;         // stream length before the verify rows
     uint64_t next = 0;       // absolute position of the first verified token (keyed law)
     bool consumed = false;   // drafting fed the pending pairs to the MTP
+    bool packed_draw = false;  // defer target logits until a verified row needs them
     bool lookup = false;     // the drafts are copied history tokens
   };
   struct State {
@@ -1715,9 +1716,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     s.proposal = p;
     return p.input;
   }
-  // Propose for several requests with grouped MTP passes: one pass for every greedy request's catch-up rows (split
-  // when they exceed eight rows), then one pass per chain level for the requests whose chain continues. The policy
-  // per request is GreedyDrafts' (lookup, draft_q or draft_value). Sampled requests propose alone.
+  // Group catch-up rows, then group each chain level. For Qwen4 batches, the device's greedy guesses can
+  // also propose for host draws. Only the target uses the request's seed, penalties and phase to emit tokens.
   std::vector<crucible::VerifySpan> ProposeAll(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap) {
@@ -1747,11 +1747,16 @@ class BatchSpecDecoder : public BatchMtpSlots {
       }
       return out;
     }
+#ifdef QWEN4_MODEL_TARGET
+    const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
+#else
+    constexpr bool group_draws = false;
+#endif
     std::vector<Chain> chains;
     for (size_t i = 0; i < ids.size(); ++i) {
       State& s = states_.at(ids[i]);
       engine_.SelectStream(s.slot);
-      if (s.ActiveSampling().HostDraw() || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
+      if ((!group_draws && s.ActiveSampling().HostDraw()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
         out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i]), s.replay, 1};
         continue;
       }
@@ -1764,6 +1769,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       p.input = {last[i]};
       p.base = engine_.Length();
       p.next = position[i];
+      p.packed_draw = group_draws;
       s.proposal = p;
       FitMtp(s, int(s.ctoks.size()), std::max(s.spec, s.lookup));
       const int limit = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(p.base), s.mpos,
@@ -1824,12 +1830,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
         c.open = false;
       } else if (s.value) {
         const int bucket = crucible::DraftMarginBucket(c.margin);
-        const float pk = s.greedy_cal.P(bucket, 0);
+        const auto& cal = s.ActiveSampling().HostDraw() ? s.sampled_cal : s.greedy_cal;
+        const float pk = cal.P(bucket, 0);
         if (!c.value.Keep(costs_, pk)) { c.drafts.clear(); c.open = false; }
         else {
           c.value.Add(pk);
           s.buckets.push_back(bucket);
-          const float mean = s.greedy_cal.NextMean(1);
+          const float mean = cal.NextMean(1);
           const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
           c.open = c.depth > 1 && wide_ok && c.value.Try(costs_, mean);
         }
@@ -1868,13 +1875,14 @@ class BatchSpecDecoder : public BatchMtpSlots {
           bool keep;
           if (s.value) {
             const int bucket = crucible::DraftMarginBucket(margin);
-            const float pk = s.greedy_cal.P(bucket, k);
+            const auto& cal = s.ActiveSampling().HostDraw() ? s.sampled_cal : s.greedy_cal;
+            const float pk = cal.P(bucket, k);
             keep = c.value.Keep(costs_, pk);
             if (keep) {
               c.value.Add(pk);
               s.buckets.push_back(bucket);
             }
-            const float mean = s.greedy_cal.NextMean(k + 1);
+            const float mean = cal.NextMean(k + 1);
             const bool wide_ok = !wide_batch || (c.value.q * mean >= kWideChainMinYield * c.value.e);
             c.open = keep && k + 1 < c.depth && wide_ok && c.value.Try(costs_, mean);
           } else {
@@ -2043,6 +2051,8 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
     std::vector<float> logits;
     const bool sampled = s.ActiveSampling().HostDraw();
+    // A rejected draft invalidates the rest of its span. Avoid reading those rows or a certified winner.
+    const bool lazy_penalties = p.packed_draw && !s.grammar && s.ActiveSampling().temperature == 0;
     const size_t vocab = size_t(engine_.Vocabulary());
     const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
     std::vector<int> verified;
@@ -2052,7 +2062,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
         !mtp_overlapped && vocab == kVocab && !NumericsExact())
       verified = ShortlistVerify(p, first, greedy, o);
 #endif
-    if (sampled && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
+    if (sampled && !lazy_penalties && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
     if (s.grammar) {
       // Structured output: the masked targets (constraint.h), committed to the grammar.
       verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
@@ -2061,7 +2071,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
       verified = crucible::sampling::MatchAcceptPhased(
           std::span<const int>(p.input).subspan(1), greedy, s.sampling, s.output_sampling,
-          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties);
+          s.think_end_id, s.in_thinking, p.next, logits, vocab, copy_row, &s.penalties, lazy_penalties);
     }
     const int accepted = int(verified.size()) - 1;
     engine_.SelectStream(s.slot);

@@ -301,6 +301,15 @@ std::vector<int> MatchAccept(std::span<const int> drafts, PenaltyHistory* histor
   return verified;
 }
 
+// For a checked device argmax, nonnegative penalties and repetition >= 1 can only lower competitors.
+// The winner must be unaffected, including by earlier accepted drafts. Token 0 is also the device result
+// for an all-masked row, which must still reach Draw and report an error.
+inline bool PenaltiesKeepWinner(const Options& o, const PenaltyHistory& history, int token) {
+  return token > 0 && o.temperature == 0 && o.presence_penalty >= 0 && o.frequency_penalty >= 0 &&
+         o.repetition_penalty >= 1 && history.Active() && history.Count(token) == 0 &&
+         (o.repetition_penalty == 1 || !history.InPrompt(token));
+}
+
 // Phase-aware match acceptance for unconstrained speculative verification. Draws row r with ActiveSampling and
 // flips `thinking` to false immediately after accepting `think_end_id`, so row r + 1 in the same span draws with
 // `*output`. Lazily calls `copy_row(row)` only when a span enters a HostDraw() phase without pre-copied `logits`.
@@ -309,14 +318,14 @@ std::vector<int> MatchAcceptPhased(std::span<const int> drafts, std::span<const 
                                    const Options& base, const std::optional<Options>& output,
                                    int think_end_id, bool in_thinking, uint64_t next,
                                    std::span<const float> logits, size_t vocab,
-                                   CopyRow&& copy_row, PenaltyHistory* history) {
+                                   CopyRow&& copy_row, PenaltyHistory* history, bool checked_argmax = false) {
   static const PenaltyHistory kInactive;
   const PenaltyHistory& hist = history ? *history : kInactive;
   bool thinking = in_thinking;
   return MatchAccept(drafts, history, [&](size_t row) {
     const Options& active = ActiveSampling(base, output, thinking);
     int token;
-    if (!active.HostDraw()) {
+    if (!active.HostDraw() || (checked_argmax && PenaltiesKeepWinner(active, hist, greedy[row]))) {
       token = greedy[row];
     } else if (logits.size() >= (row + 1) * vocab) {
       token = Draw(logits.subspan(row * vocab, vocab), active, hist, next + uint64_t(row));
