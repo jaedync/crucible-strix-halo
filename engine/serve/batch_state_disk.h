@@ -430,10 +430,9 @@ class BatchDiskTier {
   LedgerNear DiskNear(const DiskQuery& query) const {
     LedgerNear near;
     const auto any = [](const StateMeta&) { return true; };
-    if (const auto meta = disk_.Best(query.key, query.policy, compact_, any)) near = {meta->key.size(), meta->key.size()};
-    if (const auto queued = disk_.Pending(query.key, query.policy, compact_, any, kPendingSeconds);
-        queued && queued->key.size() > near.shared)
-      near = {queued->key.size(), queued->key.size()};
+    const auto [meta, queued] = disk_.BestAndPending(query.key, query.policy, compact_, any, kPendingSeconds);
+    if (meta) near = {meta->key.size(), meta->key.size()};
+    if (queued && queued->key.size() > near.shared) near = {queued->key.size(), queued->key.size()};
     return near;
   }
   // The host and lost tiers of the cache with the disk tier (defect 3: disk_shared_tokens also when no disk state is
