@@ -213,7 +213,8 @@ static void WriteSyntheticTinyCheckpoint(const fs::path& dir, Experts format = E
   idx << wmap;
 }
 
-static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false, bool short_mask = false) {
+static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_config = false, bool short_mask = false,
+                                         bool indexed = false) {
   const auto& mg = kInkling2TinyMtp;
   {
     std::ofstream cfg(dir / "config.json");
@@ -301,7 +302,18 @@ static void WriteSyntheticTinyMtpSidecar(const fs::path& dir, bool corrupt_confi
   }
   hdr += "}";
 
-  std::ofstream sf(dir / "mtp.safetensors", std::ios::binary);
+  const char* shard = indexed ? "model-00002.safetensors" : "mtp.safetensors";
+  if (indexed) {
+    const auto path = dir / "model.safetensors.index.json";
+    std::ifstream input(path);
+    std::string index;
+    std::getline(input, index);
+    CHECK(index.ends_with("}}"));
+    index.resize(index.size() - 2);
+    for (const auto& [key, blob] : t) index += ",\"" + key + "\":\"" + shard + "\"";
+    std::ofstream(path) << index << "}}";
+  }
+  std::ofstream sf(dir / shard, std::ios::binary);
   const uint64_t hdr_len = uint64_t(hdr.size());
   sf.write(reinterpret_cast<const char*>(&hdr_len), 8);
   sf.write(hdr.data(), std::streamsize(hdr.size()));
@@ -784,13 +796,13 @@ int main(int argc, char** argv) {
     CHECK(stop_code == 0);
   }
 
-  // Phase 4A: end-to-end speculative batch-v1 serve with DSpark MTP sidecar (mtp.safetensors + mtp_config)
+  // Indexed drafts and standalone sidecars must both produce proposals. The batch-v1 test
   // proves 100% bit-exact token parity between spec=0 and spec=3 for both greedy and seeded sampled generation,
   // and emits draft_proposed/draft_accepted/spec_steps on done.
-  {
-    const fs::path mtp_dir = tmp / "inkling2_tiny_mtp";
+  for (bool indexed : {false, true}) {
+    const fs::path mtp_dir = tmp / (indexed ? "inkling2_indexed_mtp" : "inkling2_tiny_mtp");
     WriteSyntheticTinyCheckpoint(mtp_dir);
-    WriteSyntheticTinyMtpSidecar(mtp_dir, /*corrupt_config=*/false);
+    WriteSyntheticTinyMtpSidecar(mtp_dir, false, false, indexed);
     const std::string mtp_s = mtp_dir.string();
 
     const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "16"};
@@ -849,7 +861,9 @@ int main(int argc, char** argv) {
     const std::vector<int> g0 = run_serve_req(101, 0, 0.0, 42, 1.0, &done_g0);
     const std::vector<int> g3 = run_serve_req(102, 3, 0.0, 42, 1.0, &done_g3);
     CHECK(g0.size() == 10 && g0 == g3);
-    CHECK(done_g3.find("\"draft_proposed\":") != std::string::npos);
+    const std::string proposed = "\"draft_proposed\":";
+    const auto pos = done_g3.find(proposed);
+    CHECK(pos != std::string::npos && std::stoi(done_g3.substr(pos + proposed.size())) > 0);
     CHECK(done_g3.find("\"draft_accepted\":") != std::string::npos);
     CHECK(done_g3.find("\"spec_steps\":") != std::string::npos);
 
@@ -963,9 +977,9 @@ int main(int argc, char** argv) {
     }
 
     // Corrupt/incompatible mtp_config alongside mtp.safetensors fails closed with CRUCIBLE_E_CONFIG.
-    const fs::path bad_mtp_dir = tmp / "inkling2_tiny_bad_mtp";
+    const fs::path bad_mtp_dir = tmp / (indexed ? "inkling2_indexed_bad_mtp" : "inkling2_tiny_bad_mtp");
     WriteSyntheticTinyCheckpoint(bad_mtp_dir);
-    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, /*corrupt_config=*/true);
+    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, true, false, indexed);
     const std::string bad_mtp_s = bad_mtp_dir.string();
     crucible_load_cfg_t bad_cfg{};
     bad_cfg.struct_size = sizeof(bad_cfg);
@@ -974,8 +988,9 @@ int main(int argc, char** argv) {
     crucible_engine_t* bad_eng = nullptr;
     CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
     CHECK(bad_eng == nullptr);
-    // The same configuration status applies when only the sidecar tensor has the wrong shape.
-    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, /*corrupt_config=*/false, /*short_mask=*/true);
+    // Rebuild the target index so this case changes only the draft tensor shape.
+    WriteSyntheticTinyCheckpoint(bad_mtp_dir);
+    WriteSyntheticTinyMtpSidecar(bad_mtp_dir, false, true, indexed);
     CHECK(p.engine_load(&bad_cfg, &bad_eng) == CRUCIBLE_E_CONFIG);
     CHECK(bad_eng == nullptr);
   }

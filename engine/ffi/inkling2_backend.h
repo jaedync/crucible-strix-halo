@@ -295,10 +295,19 @@ inline int ArgMaxLogits(const float* logits, int vocab) {
 
 // The sidecar is optional. A present sidecar must match the target.
 inline std::optional<crucible::inkling2::Inkling2MtpGeometry> TryReadInkling2MtpGeometry(
-    const std::string& checkpoint_dir, const crucible::inkling2::Inkling2Geometry& target_geom) {
-  std::ifstream probe(checkpoint_dir + "/mtp.safetensors", std::ios::binary);
-  if (!probe) return std::nullopt;
-  probe.close();
+    st::Checkpoint& ck, const std::string& checkpoint_dir, const crucible::inkling2::Inkling2Geometry& target_geom) {
+  // Turbo packs index the draft in the target shards. Never fill a partial
+  // indexed draft with tensors from an unrelated sidecar.
+  const auto& index = ck.IndexMap();
+  const bool indexed = std::any_of(index.begin(), index.end(), [](const auto& entry) {
+    const auto& key = entry.first;
+    return key == "fuse_weight" || key == "mask_embed" || key == "norm.weight" ||
+           key.starts_with("markov_head.") || key.starts_with("layers.");
+  });
+  if (!indexed) {
+    if (!std::ifstream(checkpoint_dir + "/mtp.safetensors", std::ios::binary)) return std::nullopt;
+    ck.AddFile("mtp.safetensors");
+  }
 
   crucible::inkling2::Inkling2MtpGeometry mg;
   try {
@@ -314,27 +323,13 @@ inline std::optional<crucible::inkling2::Inkling2MtpGeometry> TryReadInkling2Mtp
 
 // Both backends report invalid tensor layouts as configuration errors. Keep
 // allocations and device uploads outside the validation error boundary.
-inline crucible::inkling2::MtpPackSummary ValidateInkling2MtpSidecar(
+inline crucible::inkling2::MtpPackSummary ValidateInkling2Draft(
     st::Checkpoint& ck, const crucible::inkling2::Inkling2MtpGeometry& mg) {
   try {
     return crucible::inkling2::ValidateMtpPack(ck, mg);
   } catch (const std::runtime_error& e) {
     throw Failure(CRUCIBLE_E_CONFIG, e.what());
   }
-}
-
-inline std::unique_ptr<crucible::inkling2::Inkling2MtpWeights> TryLoadInkling2DenseMtp(
-    const std::string& checkpoint_dir, const crucible::inkling2::Inkling2Geometry& target_geom) {
-  const auto geom = TryReadInkling2MtpGeometry(checkpoint_dir, target_geom);
-  if (!geom) return nullptr;
-  const auto& mg = *geom;
-  st::Checkpoint ck(checkpoint_dir);
-  ck.AddFile("mtp.safetensors");
-  const auto sum = ValidateInkling2MtpSidecar(ck, mg);
-  if (sum.format != crucible::inkling2::PackFormat::kDenseBf16) {
-    return nullptr;
-  }
-  return std::make_unique<crucible::inkling2::Inkling2MtpWeights>(crucible::inkling2::LoadMtpFloatWeights(ck, mg, sum));
 }
 
 struct Inkling2HostRequest {
@@ -716,7 +711,13 @@ class Inkling2HostEngine final : public EngineBackend {
       if (summary_.format == crucible::inkling2::PackFormat::kDenseBf16) {
         dense_weights_ = std::make_unique<crucible::inkling2::Inkling2Weights>(
             crucible::inkling2::LoadDenseWeights(ck, geom_));
-        mtp_weights_ = TryLoadInkling2DenseMtp(config.checkpoint, geom_);
+      }
+      if (auto mg = TryReadInkling2MtpGeometry(ck, config.checkpoint, geom_)) {
+        const auto draft = ValidateInkling2Draft(ck, *mg);
+        if (dense_weights_ && draft.format == crucible::inkling2::PackFormat::kDenseBf16) {
+          mtp_weights_ = std::make_unique<crucible::inkling2::Inkling2MtpWeights>(
+              crucible::inkling2::LoadMtpFloatWeights(ck, *mg, draft));
+        }
       }
     } catch (const Failure&) {
       throw;
