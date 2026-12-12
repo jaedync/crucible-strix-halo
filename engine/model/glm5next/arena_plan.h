@@ -212,6 +212,8 @@ inline size_t ComputeGlm5NextDeviceStateAllocBytes(const Glm5NextConfig& cfg, in
   return off;
 }
 
+inline constexpr size_t kGlm5NextMaxImagePixels = 4194304;
+
 struct Glm5NextMemoryPlan {
   size_t weights_bytes = 0;
   size_t workspace_bytes = 0;
@@ -259,12 +261,13 @@ inline Glm5NextMemoryPlan PlanGlm5NextMemoryBytes(const Glm5NextConfig& cfg, siz
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
-    const size_t side = size_t(v.GridPatchesPerSide());
-    const size_t n_patches = CheckedMulBytes(side, side);
-    // Glm5NextEncodeVisionGpu holds all 17 buffers until the configured image finishes.
+    // The encoder holds 17 buffers for one image. Rectangles can exceed the configured square.
+    // Each complete merge tile needs one prompt token and must fit the serve pixel limit.
     const size_t merge = size_t(v.spatial_merge_size);
-    const size_t merged = n_patches / merge / merge;
-    const size_t pixels = CheckedMul4(size_t(v.image_size), size_t(v.image_size), size_t(v.in_channels),
+    const size_t unit = CheckedMulBytes(size_t(v.patch_size), merge);
+    const size_t merged = std::min(size_t(ctx), kGlm5NextMaxImagePixels / unit / unit);
+    const size_t n_patches = CheckedMul3(merged, merge, merge);
+    const size_t pixels = CheckedMul3(CheckedMul3(merged, unit, unit), size_t(v.in_channels),
                                       size_t(v.temporal_patch_size));
     const size_t hidden = CheckedMul3(10, n_patches, size_t(v.hidden_size));
     const size_t mlp = std::max(CheckedMulBytes(n_patches, size_t(v.intermediate_size)),

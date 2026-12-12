@@ -45,7 +45,7 @@ inline constexpr int kGlm5NextMaxServeStreams = 8;
 inline constexpr int kGlm5NextMaxPrefillRows = 4096;
 inline constexpr int kGlm5NextServeLineBytes = 16 * 1024 * 1024;
 inline constexpr int kGlm5NextMaxImages = 256;
-inline constexpr int kGlm5NextMaxImagePixels = 4194304;
+inline constexpr int kGlm5NextMaxMtpWindow = 262144;  // C ABI limit, independent of the checkpoint context.
 inline constexpr size_t kGlm5NextMaxImagePath = 4096;
 
 inline double SteadyNowSeconds() noexcept {
@@ -354,7 +354,7 @@ inline void ValidateGlm5NextImages(const std::vector<Glm5NextImageInput>& images
   int prev_end = 0;
   for (const auto& img : images) {
     if (img.height < unit || img.width < unit || (img.height % unit) != 0 || (img.width % unit) != 0 ||
-        int64_t(img.height) * int64_t(img.width) > int64_t(kGlm5NextMaxImagePixels)) {
+        int64_t(img.height) * int64_t(img.width) > int64_t(crucible::glm5next::kGlm5NextMaxImagePixels)) {
       throw std::runtime_error("glm5next serve: image dimensions must be multiples of patch*merge within pixel limit");
     }
     if (img.path.empty() || img.path.front() != '/' || img.path.size() > kGlm5NextMaxImagePath ||
@@ -860,7 +860,7 @@ class Glm5NextHostServe final : public ServeBackend {
       } else if (a == "--state-disk-write-delay-ms") {
         (void)ParseStrictIntArg(need_val("--state-disk-write-delay-ms"), 0, 60000, "--state-disk-write-delay-ms");
       } else if (a == "--mtp-window") {
-        mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, cfg_.geom.max_position_embeddings, "--mtp-window");
+        mtp_window = ParseStrictIntArg(need_val("--mtp-window"), 0, kGlm5NextMaxMtpWindow, "--mtp-window");
       } else if (a == "--conversation-cache-mib") {
         sc.cache_mib = ParseStrictIntArg(need_val("--conversation-cache-mib"), 0, 131072, "--conversation-cache-mib");
       } else if (a == "--host-reserve-mib") {

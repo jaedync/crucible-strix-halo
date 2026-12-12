@@ -349,18 +349,23 @@ int main() {
   CHECK(slot_256k.mtp_state_bytes == size_t(262144) * 516);
   CHECK(slot_256k.TotalBytes() < 2u * gib);  // ~1.76 GiB per 256K slot!
 
-  // Prove 1..4 slots at 256K and 1..2 slots at 524K fit cleanly inside 128 GB UMA with 101.3 GiB weights!
+  // The largest image needs more space than the headroom in these text-only layouts.
+  auto text_cfg = cfg;
+  text_cfg.has_vision = false;
   const auto plan_4x256k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/4, 262144, /*cache_mib=*/2048);
-  CHECK(plan_4x256k.FitsBudget(uma_128g_usable));
+  CHECK(!plan_4x256k.FitsBudget(uma_128g_usable));
+  CHECK(plan_4x256k.total_need_bytes - plan_4x256k.vision_workspace_bytes <= uma_128g_usable);
 
   const auto plan_2x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/2, 524288, /*cache_mib=*/2048);
-  CHECK(plan_2x524k.FitsBudget(uma_128g_usable));
+  CHECK(!plan_2x524k.FitsBudget(uma_128g_usable));
+  CHECK(plan_2x524k.total_need_bytes - plan_2x524k.vision_workspace_bytes <= uma_128g_usable);
 
   const auto plan_1x524k = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 524288, /*cache_mib=*/4096);
   CHECK(plan_1x524k.FitsBudget(uma_128g_usable));
 
   const auto plan_1x1m = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, /*streams=*/1, 1048576, /*cache_mib=*/2048);
-  CHECK(plan_1x1m.FitsBudget(uma_128g_usable));
+  CHECK(!plan_1x1m.FitsBudget(uma_128g_usable));
+  CHECK(plan_1x1m.total_need_bytes - plan_1x1m.vision_workspace_bytes <= uma_128g_usable);
 
   // Odd lengths require independent rounding of the FP8 rows and FP32 scales.
   for (int ctx_len : {1, 257, 65537, 262144, 524288, 1048576}) {
@@ -514,8 +519,9 @@ int main() {
       CHECK(plan.rollback_bytes == 4 * rollback);
       CHECK(plan.per_slot_bytes == 1889136640u);
       CHECK(plan.slot_breakdown.TotalBytes() == plan.per_slot_bytes);
-      // Seventeen buffers for a 448x448 image: pixels, ten hidden planes, three MLP and five merged planes.
-      CHECK(plan.vision_workspace_bytes == 4u * (6 * 448 * 448 + 10 * 1024 * 1024 + 3 * 1024 * 4096 + 5 * 256 * 4096));
+      // Each 28x28 tile needs four patches. A rectangular image can use all 5,349 tiles.
+      constexpr size_t tile_floats = 6 * 28 * 28 + 10 * 4 * 1024 + 3 * 4 * 4096 + 5 * 4096;
+      CHECK(plan.vision_workspace_bytes == 5349 * tile_floats * sizeof(float));
       Glm5NextSlotStorageOptions no_draft;
       no_draft.include_mtp = false;
       const auto ar = PlanGlm5NextMemoryBytes(cfg, weights_101_3g, reserve_10g, 4, 262144, 2048, rows, no_draft);
@@ -527,6 +533,10 @@ int main() {
       CHECK(plan.FitsBudget(plan.total_need_bytes));
       CHECK(!plan.FitsBudget(plan.total_need_bytes - 1));
     }
+
+    const auto small = PlanGlm5NextMemoryBytes(cfg, 0, 0, 1, 64, 0);
+    CHECK(small.vision_workspace_bytes * 5349 == plan_4x256k.vision_workspace_bytes * 64);
+    CHECK(PlanGlm5NextMemoryBytes(text_cfg, 0, 0, 1, 64, 0).vision_workspace_bytes == 0);
 
     // 4K prefill needs more scratch than the default grid.
     const auto plan_4x256k_p4k =

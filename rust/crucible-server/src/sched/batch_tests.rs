@@ -114,6 +114,10 @@ fn test_ready_prefill_is_required_and_strict() {
     let (mut check, mut config) = ready_check(128, 2);
     check.validate(&mut config, &ready("0", "[128, 128]")).expect("ready");
     assert_eq!(check.prefill_rows, Some(0));
+    check.requested_prefill = Some(0);
+    config.model.arch = "glm5_next".into();
+    check.validate(&mut config, &ready("128", "[128, 128]")).expect("resolved GLM grid");
+    assert_eq!(check.prefill_rows, Some(128));
     check.requested_prefill = Some(1024);
     assert!(err_is_runtime(check.validate(&mut config, &ready("4096", "[128, 128]"))));
     check.requested_prefill = None;
@@ -338,6 +342,27 @@ fn build_runs_outside_admission_and_queue_limits_still_apply() {
     assert_eq!(count, 4);
     assert_eq!(shared.pending_tokens(), 10);
     assert_eq!(shared.jobs.qsize(), 5);
+}
+
+#[test]
+fn late_glm_branch_waits_only_for_a_shared_snapshot() {
+    use super::backend::build_job;
+    for marked in [0, 1, 4] {
+        let mut s = scripted();
+        s.batch.prefix_grid = Some(2);
+        let options = SubmitOptions { shared_prefix_tokens: Some(Value::Int(marked)), ..SubmitOptions::new() };
+        let job = |last| build_job(&s.batch.shared, &[2, 3, 4, 5, last], &request(1), &options).unwrap();
+        let producer = job(6);
+        let consumer = job(7);
+        s.batch.free_contexts.push(2048);
+        s.link.respond(|_| {
+            vec![v(r#"{"event":"opened","request_id":1,"slot_generation":2,"slot_context":2048}"#), batch_end("open")]
+        });
+        s.batch.open(&producer, 2048).unwrap();
+        assert_eq!(s.batch.wait_for_prefix(&consumer), marked == 4);
+        s.batch.active.get_mut(&1).unwrap().prefilled = 4;
+        assert!(!s.batch.wait_for_prefix(&consumer));
+    }
 }
 
 #[test]

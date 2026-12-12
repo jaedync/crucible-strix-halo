@@ -220,6 +220,27 @@ int main(int argc, char** argv) {
     CHECK(p.engine_free(eng) == CRUCIBLE_OK);
   }
 
+  // A default server window can exceed a small checkpoint's context.
+  for (const char* window : {"4096", "262144", "262145"}) {
+    const char* args[] = {"--ctx", "64", "--streams", "1", "--prefill", "0", "--mtp-window", window};
+    crucible_serve_cfg_t scfg{};
+    scfg.struct_size = sizeof(scfg);
+    scfg.checkpoint = tiny_s.c_str();
+    scfg.args = args;
+    scfg.n_args = sizeof(args) / sizeof(args[0]);
+    std::vector<std::string> lines;
+    crucible_serve_t* srv = nullptr;
+    int32_t code = -1;
+    const auto status = p.serve_start(&scfg, &CollectLine, &lines, &srv, &code);
+    if (std::string_view(window) == "262145") {
+      CHECK(status == CRUCIBLE_E_INVALID_ARGUMENT && srv == nullptr);
+    } else {
+      CHECK(status == CRUCIBLE_OK && srv != nullptr);
+      CHECK(!lines.empty() && lines[0].find(R"("prefill_rows":64)") != std::string::npos);
+    }
+    if (srv) CHECK(p.serve_stop(srv, &code) == CRUCIBLE_OK);
+  }
+
   // Batch-v1 serve handshake: ready -> ping -> shutdown -> stop (including --vision 1 and --session-replay 0).
   {
     const char* args[] = {"--ctx", "64", "--streams", "2", "--prefill", "32", "--vision", "1", "--session-replay", "0"};

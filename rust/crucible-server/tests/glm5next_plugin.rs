@@ -250,15 +250,15 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     };
     let budget_128 = uma_fit::glm5next_budget_bytes(&host_128).unwrap();
     let reserve_11g = 11_264 * (1u64 << 20);
-    // The fourth rollback and the shared workspace put four 256K slots just over this budget.
+    // With vision enabled, the largest accepted image rules out a million tokens in total.
     assert!(
         memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 4, 262_144, 2048, true).is_err()
     );
     assert!(
-        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_ok()
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 2, 524_288, 2048, true).is_err()
     );
     assert!(
-        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_ok()
+        memory_fit::glm5next_fits_uma(budget_128, weights_101_3g, reserve_11g, &cfg, 1, 1_048_576, 2048, true).is_err()
     );
     // 8 x 524K must be refused (exceeds 128 GB UMA!).
     assert!(
@@ -280,10 +280,11 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
     };
     let rec = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
     assert_eq!(rec.streams, 2);
-    assert_eq!(rec.ctx, 524_288);
+    assert_eq!(rec.ctx, 262_144);
     let tighter = HostMemory { mem_available_kb: Some(122 * KIB_PER_GIB), ..host_128.clone() };
     assert_eq!(uma_fit::glm5next_budget_bytes(&tighter), Some(122 * GIB));
-    assert_eq!(uma_fit::recommend_defaults(&tighter, &fp, false).unwrap().ctx, 262_144);
+    let reduced = uma_fit::recommend_defaults(&tighter, &fp, false).unwrap();
+    assert_eq!((reduced.streams, reduced.ctx), (1, 524_288));
     assert_eq!(rec.conversation_cache_mib, 2048);
 
     // Explicit and inferred layouts must use the same grid and reserve.
@@ -310,8 +311,12 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
     };
     assert!(prepare(&["--streams", "2", "--ctx", "1_048_576"]).is_err());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_err());
-    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--mtp-window=0"]).is_ok());
+    assert!(prepare(&["--streams=2", "--ctx=524288", "--vision"]).is_err());
+    assert!(prepare(&["--streams=2", "--ctx=262144", "--vision"]).is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048"]).is_ok());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520"]).is_err());
+    assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill=2048", "--host-reserve-mib=11520", "--mtp-window=0"])
+        .is_ok());
     assert!(prepare(&["--streams=4", "--ctx=262144", "--prefill", "4096", "--mtp-window", "0"]).is_err());
     let tiny = HostMemory { mem_available_kb: Some(100 * KIB_PER_GIB), ..host_128.clone() };
     let implicit = vec!["crucible-server".to_string(), ckpt_s.clone()];

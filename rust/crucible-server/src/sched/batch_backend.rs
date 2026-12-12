@@ -309,8 +309,13 @@ impl ReadyCheck {
         {
             return Err(SchedError::protocol("The engine did not return the selected batch protocol."));
         }
+        // GLM resolves --prefill 0 to the default grid before it reports ready.
+        let requested = match self.requested_prefill {
+            Some(0) if config.model.arch == "glm5_next" => Some(config.context.min(2048)),
+            other => other,
+        };
         match int_of(ready.get("prefill_rows")) {
-            Some(rows) if (0..=4096).contains(&rows) && self.requested_prefill.is_none_or(|p| p == rows) => {
+            Some(rows) if (0..=4096).contains(&rows) && requested.is_none_or(|p| p == rows) => {
                 self.prefill_rows = Some(rows)
             }
             _ => return Err(SchedError::protocol("The engine did not return the selected prefill grid.")),

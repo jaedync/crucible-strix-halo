@@ -9,6 +9,7 @@ pub struct GlmRun {
     pub prefill: i64,
     pub mtp: bool,
     pub exact: bool,
+    pub vision: bool,
 }
 
 impl From<bool> for GlmRun {
@@ -19,7 +20,7 @@ impl From<bool> for GlmRun {
 
 impl Default for GlmRun {
     fn default() -> Self {
-        Self { prefill: 0, mtp: true, exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") }
+        Self { prefill: 0, mtp: true, vision: true, exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") }
     }
 }
 
@@ -105,17 +106,19 @@ fn rollback(c: &Glm5NextConfig) -> u128 {
     (DRAFTS + 1) * trunk + extra + align(c.hidden_size as u128 * 4)
 }
 
-fn vision(c: &Glm5NextConfig) -> (u128, u128) {
+fn vision(c: &Glm5NextConfig, ctx: u128) -> (u128, u128) {
+    const MAX_IMAGE_PIXELS: u128 = 4_194_304; // kGlm5NextMaxImagePixels in arena_plan.h
     let Some(v) = &c.vision else { return (0, 0) };
     let width = v.hidden_size as u128;
     let inter = v.intermediate_size as u128;
     let out = v.out_hidden_size as u128;
-    let side = (v.image_size / v.patch_size) as u128;
+    // Each accepted image occupies one token per complete merge tile, including rectangles.
+    let tile_pixels = (v.patch_size as u128 * v.spatial_merge_size as u128).pow(2);
     let merged = width * (v.spatial_merge_size as u128).pow(2);
     let io = (3 * width).max(inter).max(merged).max(out).max(v.projection_intermediate_size as u128);
-    let patches = side * side;
-    let down = patches / (v.spatial_merge_size as u128).pow(2);
-    let pixels = (v.image_size as u128).pow(2) * v.temporal_patch_size as u128 * v.in_channels as u128;
+    let down = ctx.min(MAX_IMAGE_PIXELS / tile_pixels);
+    let patches = down * (v.spatial_merge_size as u128).pow(2);
+    let pixels = down * tile_pixels * v.temporal_patch_size as u128 * v.in_channels as u128;
     let mlp = (patches * inter).max(down * v.projection_intermediate_size as u128);
     let merger = down * (merged + merged.max(out) + 3 * out);
     (io, (pixels + 10 * patches * width + 3 * mlp + merger) * 4)
@@ -221,7 +224,7 @@ pub fn scratch(c: &Glm5NextConfig, ctx: i64, slots: i64, run: GlmRun) -> u64 {
     let logits = 4 * slots.clamp(1, 8) as u128;
     let grid = if run.prefill > 0 { run.prefill } else { 2048.min(ctx) };
     let rows = (grid.max(16) as u128).max(logits);
-    let (io, vision) = vision(c);
+    let (io, vision) = vision(c, if run.vision { ctx as u128 } else { 0 });
     let undo = if run.mtp && c.num_nextn_predict_layers > 0 { rollback(c) * slots as u128 } else { 0 };
     let total = workspace(c, ctx as u128, rows, logits, run.exact, io) + undo + vision;
     u64::try_from(total).unwrap_or(u64::MAX)
@@ -249,7 +252,7 @@ mod tests {
             (4096, true, 5_190_463_488),
         ] {
             for mtp in [false, true] {
-                let run = GlmRun { prefill, exact, mtp };
+                let run = GlmRun { prefill, exact, mtp, vision: false };
                 let overhead = workspace + if mtp { 4 * 325_539_840 } else { 0 };
                 assert_eq!(scratch(&cfg, 262_144, 4, run), overhead);
                 for short in [0, 2] {
@@ -271,15 +274,16 @@ mod tests {
     #[test]
     fn different_rank_and_vision_cost_use_the_selected_grid() {
         let mut cfg = Glm5NextConfig::flash_53(false);
-        let run = GlmRun { prefill: 0, mtp: false, exact: false };
+        let run = GlmRun { prefill: 0, mtp: false, exact: false, vision: true };
         let base = scratch(&cfg, 262_144, 4, run);
         cfg.max_kda_rank = 256;
         assert_eq!(scratch(&cfg, 262_144, 4, run) - base, 2 * 2048 * 128 * 4);
         let vision_cfg = Glm5NextConfig::flash_53(true);
         assert_eq!(
             scratch(&vision_cfg, 262_144, 4, run) - base,
-            4 * (6 * 448 * 448 + 10 * 1024 * 1024 + 3 * 1024 * 4096 + 5 * 256 * 4096)
+            5349 * 4 * (6 * 28 * 28 + 10 * 4 * 1024 + 3 * 4 * 4096 + 5 * 4096)
         );
+        assert_eq!(scratch(&vision_cfg, 262_144, 4, GlmRun { vision: false, ..run }), base);
         assert_eq!(scratch(&vision_cfg, 64, 2, run), scratch(&vision_cfg, 64, 2, GlmRun { prefill: 64, ..run }));
     }
 }

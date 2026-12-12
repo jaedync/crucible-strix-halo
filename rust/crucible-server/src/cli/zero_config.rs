@@ -292,6 +292,7 @@ pub fn prepare_serve_with(
         let run = memory_fit::GlmRun {
             prefill: parsed.int("prefill").unwrap_or(0),
             mtp: window != 0,
+            vision: parsed.flag("vision"),
             ..Default::default()
         };
         if let Some(rec) = uma_fit::recommend_with_run(host, &fp, ple_host_active, run) {

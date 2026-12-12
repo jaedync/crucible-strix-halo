@@ -91,11 +91,10 @@ impl Batch {
         let cut = self.waiting.iter().map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
         if cut > marked {
             (cut, Some(cut))
-        } else if marked > 0 {
-            (marked, None)
         } else {
-            // A staggered arrival can also reuse the producer's ordinary stable frontier.
-            (stable, None)
+            // A private frontier stays in the producer's slot until close. Only shared marks
+            // can supply a portable snapshot while that slot is busy.
+            (marked, None)
         }
     }
 
@@ -107,7 +106,7 @@ impl Batch {
         }
         for (&id, entry) in &self.active {
             let cut = entry.prefix_cut;
-            if !entry.ready && entry.prefilled < cut as i64 && common_rows(&entry.job, job, cut, grid) == cut {
+            if cut > 0 && !entry.ready && entry.prefilled < cut as i64 && common_rows(&entry.job, job, cut, grid) == cut {
                 self.prefix_waits.insert(job.key(), id);
                 return true;
             }
