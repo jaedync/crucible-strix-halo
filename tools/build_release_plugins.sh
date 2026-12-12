@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build portable gfx1151 ROCm 10.2 per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so)
+# Build portable gfx1151 ROCm 10.2 per-family engine plugins (libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, libcrucible_inkling2.so)
 # inside an Ubuntu 22.04 ROCm 10.2.0 container (glibc 2.35 <= 2.36, GCC 12 GLIBCXX <= 3.4.30, zero RPATH) or with
 # an explicit host ROCm 10.2 toolchain (--rocm-dir) inside a Debian 12 bookworm container, and verify them with tools/m3c_link_gate.sh.
 #
@@ -20,7 +20,7 @@ usage() {
   cat <<'EOF'
 Usage: tools/build_release_plugins.sh --out OUT_DIR [--crucible-bin PATH] [--jobs N] [--image IMAGE] [--rocm-dir DIR] [--dry-run]
 
-Builds portable libcrucible_qwen4.so, libcrucible_flashnext.so, and libcrucible_glm5next.so inside an Ubuntu 22.04 ROCm 10.2.0 container
+Builds portable libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, and libcrucible_inkling2.so inside an Ubuntu 22.04 ROCm 10.2.0 container
 (glibc 2.35 <= 2.36, GLIBCXX <= 3.4.30, CXXABI <= 1.3.13, zero RPATH/RUNPATH) and runs tools/m3c_link_gate.sh.
 Pass --rocm-dir DIR to mount a host ROCm 10.2 toolchain (for example _rocm_sdk_devel) read-only at /rocm inside a slim bookworm image.
 EOF
@@ -78,9 +78,9 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ -n "$ROCM_ABS" ]; then
     echo "  rocm-dir: $ROCM_ABS -> /rocm"
   fi
-  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
+  echo "  targets: libcrucible_qwen4.so, libcrucible_flashnext.so, libcrucible_glm5next.so, libcrucible_inkling2.so (-DCRUCIBLE_EMBED_RPATH=OFF, g++-12)"
   if [ -n "$CRUCIBLE_BIN" ]; then
-    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_DIR/libcrucible_qwen4.so $OUT_DIR/libcrucible_flashnext.so $OUT_DIR/libcrucible_glm5next.so"
+    echo "  link-gate: bash $ROOT/tools/m3c_link_gate.sh $CRUCIBLE_BIN $OUT_DIR/libcrucible_qwen4.so $OUT_DIR/libcrucible_flashnext.so $OUT_DIR/libcrucible_glm5next.so $OUT_DIR/libcrucible_inkling2.so"
   fi
   exit 0
 fi
@@ -110,7 +110,7 @@ rm -f -- "$CMAKE_TGZ"
 export CXX=/usr/bin/g++-12
 export CC=/usr/bin/gcc-12
 
-for family in qwen4 flashnext glm5next; do
+for family in qwen4 flashnext glm5next inkling2; do
   if [ "$family" = "qwen4" ]; then
     qflag="ON"
     target="crucible_plugin"
@@ -121,8 +121,8 @@ for family in qwen4 flashnext glm5next; do
     so_name="libcrucible_flashnext.so"
   else
     qflag="OFF"
-    target="crucible_plugin_glm5next"
-    so_name="libcrucible_glm5next.so"
+    target="crucible_plugin_${family}"
+    so_name="libcrucible_${family}.so"
   fi
   dst="/out/${so_name}"
   tmp="/out/${so_name}.tmp"
@@ -176,7 +176,8 @@ if [ -n "$CRUCIBLE_BIN" ]; then
     "$CRUCIBLE_BIN" \
     "${OUT_ABS}/libcrucible_qwen4.so" \
     "${OUT_ABS}/libcrucible_flashnext.so" \
-    "${OUT_ABS}/libcrucible_glm5next.so"
+    "${OUT_ABS}/libcrucible_glm5next.so" \
+    "${OUT_ABS}/libcrucible_inkling2.so"
 else
-  echo "Built ${OUT_ABS}/libcrucible_qwen4.so, ${OUT_ABS}/libcrucible_flashnext.so, and ${OUT_ABS}/libcrucible_glm5next.so (pass --crucible-bin to run m3c_link_gate.sh)"
+  echo "Built ${OUT_ABS}/libcrucible_qwen4.so, ${OUT_ABS}/libcrucible_flashnext.so, ${OUT_ABS}/libcrucible_glm5next.so, and ${OUT_ABS}/libcrucible_inkling2.so (pass --crucible-bin to run m3c_link_gate.sh)"
 fi

@@ -50,6 +50,7 @@ def engine_release(repo):
             ("flashnext_plugin_sha256", "build/lib/libcrucible_flashnext.so"),
             ("qwen4_plugin_sha256", "build/lib/libcrucible_qwen4.so"),
             ("glm5next_plugin_sha256", "build/lib/libcrucible_glm5next.so"),
+            ("inkling2_plugin_sha256", "build/lib/libcrucible_inkling2.so"),
         ):
             want = record.get(sha_key)
             if want is not None:

@@ -27,9 +27,11 @@ def test_the_docker_build_makes_unified_binary_and_plugins():
     assert "-DQWEN4_MODEL_TARGET=OFF" in dockerfile
     assert "crucible_plugin" in dockerfile
     assert "crucible_plugin_glm5next" in dockerfile
+    assert "crucible_plugin_inkling2" in dockerfile
     assert "libcrucible_qwen4.so" in dockerfile
     assert "libcrucible_flashnext.so" in dockerfile
     assert "libcrucible_glm5next.so" in dockerfile
+    assert "libcrucible_inkling2.so" in dockerfile
     assert "CRUCIBLE_STATIC_CODECS=1 cargo build --manifest-path rust/Cargo.toml --release -p crucible-server --bin crucible" in dockerfile
 
 

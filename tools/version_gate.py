@@ -91,6 +91,7 @@ SHA_KEYS = (
     "flashnext_plugin_sha256",
     "qwen4_plugin_sha256",
     "glm5next_plugin_sha256",
+    "inkling2_plugin_sha256",
 )
 
 
@@ -103,6 +104,7 @@ def _manifest_assets_for(tag: str, series: str) -> dict[str, str]:
         "flashnext_plugin_sha256": f"libcrucible_flashnext-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
         "qwen4_plugin_sha256": f"libcrucible_qwen4-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
         "glm5next_plugin_sha256": f"libcrucible_glm5next-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
+        "inkling2_plugin_sha256": f"libcrucible_inkling2-{tag}-{ENGINE_ARCH}-rocm{series}-linux-x86_64.so.gz",
     }
 
 

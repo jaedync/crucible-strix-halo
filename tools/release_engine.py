@@ -360,6 +360,7 @@ def cmd_release(args):
     fn_plugin = getattr(args, "flashnext_plugin", None)
     q4_plugin = getattr(args, "qwen4_plugin", None)
     g5_plugin = getattr(args, "glm5next_plugin", None)
+    i2_plugin = getattr(args, "inkling2_plugin", None)
     # (path, name template with {series}, manifest sha key, series_scoped)
     extra_specs = [
         (qwen4_bin, f"crucible-qwen4-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.gz", "qwen4_binary_sha256", True),
@@ -367,6 +368,7 @@ def cmd_release(args):
         (fn_plugin, f"libcrucible_flashnext-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "flashnext_plugin_sha256", True),
         (q4_plugin, f"libcrucible_qwen4-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "qwen4_plugin_sha256", True),
         (g5_plugin, f"libcrucible_glm5next-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "glm5next_plugin_sha256", True),
+        (i2_plugin, f"libcrucible_inkling2-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "inkling2_plugin_sha256", True),
     ]
     for extra_path, _, _, _ in extra_specs:
         if extra_path is None:
@@ -471,6 +473,7 @@ def parser():
     r.add_argument("--flashnext-plugin", type=Path, help="optional libcrucible_flashnext.so plugin")
     r.add_argument("--qwen4-plugin", type=Path, help="optional libcrucible_qwen4.so plugin")
     r.add_argument("--glm5next-plugin", type=Path, help="optional libcrucible_glm5next.so plugin")
+    r.add_argument("--inkling2-plugin", type=Path, help="optional libcrucible_inkling2.so plugin")
     r.add_argument("--compat-series", action="append", default=[],
                    help="optional extra ROCm series alias (e.g. 7.2) emitted alongside primary rocm10.2 for older updaters")
     st = sub.add_parser("stamp", help="write the build-info of an engine build (the Makefile calls this)")

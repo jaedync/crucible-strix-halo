@@ -485,12 +485,14 @@ class Update:
             fn_plugin_gz = plugin_asset_name("flashnext", tag, series)
             q4_plugin_gz = plugin_asset_name("qwen4", tag, series)
             g5_plugin_gz = plugin_asset_name("glm5next", tag, series)
+            i2_plugin_gz = plugin_asset_name("inkling2", tag, series)
             optional_specs = (
                 ("qwen4", qwen4_gz, "qwen4_binary_sha256", "engine-qwen4", "qwen4 engine"),
                 ("server", server_gz, "server_binary_sha256", "crucible-server", "unified crucible binary"),
                 ("flashnext_plugin", fn_plugin_gz, "flashnext_plugin_sha256", "libcrucible_flashnext.so", "flashnext plugin"),
                 ("qwen4_plugin", q4_plugin_gz, "qwen4_plugin_sha256", "libcrucible_qwen4.so", "qwen4 plugin"),
                 ("glm5next_plugin", g5_plugin_gz, "glm5next_plugin_sha256", "libcrucible_glm5next.so", "glm5next plugin"),
+                ("inkling2_plugin", i2_plugin_gz, "inkling2_plugin_sha256", "libcrucible_inkling2.so", "inkling2 plugin"),
             )
             present_optional = [spec for spec in optional_specs if sums_has(sums_text, spec[1])]
             fetch(f"{base}/{needs}", dl / needs, MAX_SMALL_BYTES, self.box)
@@ -517,7 +519,7 @@ class Update:
         for key, opt_gz, man_key, _, _ in optional_specs:
             if man_key in manifest and key not in present_keys:
                 raise CheckFailed(f"The release manifest declares {man_key} but SHA256SUMS omits {opt_gz}.")
-            if key in ("server", "flashnext_plugin", "qwen4_plugin", "glm5next_plugin") and key in present_keys and man_key not in manifest:
+            if key != "qwen4" and key in present_keys and man_key not in manifest:
                 raise CheckFailed(f"SHA256SUMS lists {opt_gz} but the release manifest omits {man_key}.")
         engine = self.unpack(dl / gz, dl / "engine", manifest["binary_sha256"])
         say("  engine sha256 ok after unpacking")
@@ -557,6 +559,7 @@ class Update:
             ("flashnext_plugin_sha256", "flashnext plugin"),
             ("qwen4_plugin_sha256", "qwen4 plugin"),
             ("glm5next_plugin_sha256", "glm5next plugin"),
+            ("inkling2_plugin_sha256", "inkling2 plugin"),
         ):
             if sha_key in keys and not HEX64.match(keys[sha_key]):
                 raise CheckFailed(f"The release manifest has a bad {label} hash.")
@@ -680,6 +683,7 @@ class Update:
             ("flashnext_plugin", stage / "build/lib/libcrucible_flashnext.so"),
             ("qwen4_plugin", stage / "build/lib/libcrucible_qwen4.so"),
             ("glm5next_plugin", stage / "build/lib/libcrucible_glm5next.so"),
+            ("inkling2_plugin", stage / "build/lib/libcrucible_inkling2.so"),
         )
         for key, dst in optional_targets:
             if engine.get(f"{key}_path"):
