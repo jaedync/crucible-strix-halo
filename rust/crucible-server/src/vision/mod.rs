@@ -285,9 +285,16 @@ pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -
     Ok((h_bar, w_bar))
 }
 
+struct ResizedCanvas {
+    height: i64,
+    width: i64,
+    content_h: i64,
+    content_w: i64,
+}
+
 /// Transformers Glm5NextImageProcessor: align the canvas upward, fit the content without stretching,
 /// then pad on the right and bottom. For a still image the temporal factor cancels out of both budgets.
-fn glm_resize(h: i64, w: i64, min: i64, max: i64) -> Result<((i64, i64), (i64, i64)), ApiError> {
+fn glm_resize(h: i64, w: i64, min: i64, max: i64) -> Result<ResizedCanvas, ApiError> {
     check_dimensions(h, w)?;
     if max < GLM_UNIT * GLM_UNIT {
         return Err(error("The image pixel limit must fit one GLM patch."));
@@ -318,7 +325,12 @@ fn glm_resize(h: i64, w: i64, min: i64, max: i64) -> Result<((i64, i64), (i64, i
         scale = scale.min(1.0);
     }
     let content = |n: i64, limit| ((n as f64 * scale) as i64).clamp(1, limit);
-    Ok((canvas, (content(h, canvas.0), content(w, canvas.1))))
+    Ok(ResizedCanvas {
+        height: canvas.0,
+        width: canvas.1,
+        content_h: content(h, canvas.0),
+        content_w: content(w, canvas.1),
+    })
 }
 
 /// image_digest: sha256 of struct.pack("<II", height, width) + rgb, in hex.
@@ -447,11 +459,11 @@ pub fn decode_bytes(raw: &[u8], settings: &VisionSettings, used_tokens: i64) -> 
         return Err(error(format!("The image is {width0}x{height0}. The limit before resizing is {limit} pixels.")));
     }
     let family = settings.family;
-    let ((height, width), (content_h, content_w)) = if family.unit == GLM_UNIT {
+    let ResizedCanvas { height, width, content_h, content_w } = if family.unit == GLM_UNIT {
         glm_resize(height0, width0, family.min_pixels, settings.max_pixels)?
     } else {
-        let size = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
-        (size, size)
+        let (height, width) = smart_resize(height0, width0, family.min_pixels, settings.max_pixels)?;
+        ResizedCanvas { height, width, content_h: height, content_w: width }
     };
     let tokens = used_tokens + image_tokens(height, width, family.unit, family.row_end);
     if tokens > settings.max_image_tokens {

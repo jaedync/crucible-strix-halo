@@ -41,7 +41,7 @@ fn glm_respects_minimum_patch_count_and_user_pixel_cap() {
         let limited = VisionSettings { family: GLM5NEXT_VISION, max_pixels: 65536, ..VisionSettings::default() };
         let im = vision::decode_url(url, &limited, 0).unwrap();
         assert_eq!((im.height, im.width, im.tokens()), expected);
-        assert!(im.rgb.chunks_exact(3).all(|p| p == COLORS[0]));
+        assert!(im.rgb.as_chunks::<3>().0.iter().all(|p| *p == COLORS[0]));
     }
 }
 
@@ -76,7 +76,7 @@ fn glm_padded_canvas_and_qwen4_unchanged() {
         if observed.last() == Some(&expected) {
             for (y, row) in im.rgb.chunks_exact(im.width as usize * 3).enumerate() {
                 let pixels = if y < h as usize { w as usize * 3 } else { 0 };
-                assert!(row[..pixels].chunks_exact(3).all(|p| p == COLORS[0]));
+                assert!(row[..pixels].as_chunks::<3>().0.iter().all(|p| *p == COLORS[0]));
                 assert!(row[pixels..].iter().all(|&v| v == 0));
             }
         }
@@ -98,7 +98,7 @@ fn glm_padded_canvas_and_qwen4_unchanged() {
             let start = offset as usize;
             assert!(tok.decode(&ids[..start - 1]).unwrap().ends_with(&format!("Panel {i}:")));
             assert_eq!(ids[start..].iter().take_while(|&&id| id == 154854).count(), 256);
-            assert!(req.images[i].rgb.chunks_exact(3).all(|p| p == COLORS[i]));
+            assert!(req.images[i].rgb.as_chunks::<3>().0.iter().all(|p| *p == COLORS[i]));
         }
     }
 }

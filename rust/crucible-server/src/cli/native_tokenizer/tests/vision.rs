@@ -115,7 +115,7 @@ fn mismatches(tok: &NativeTokenizer, body: &Value, expected: &[usize]) -> usize 
         assert!(int_of(Some(&prefix)).unwrap() > (start + pads) as i64);
         let raw = std::fs::read(entry.get("path").unwrap().as_str().unwrap()).unwrap();
         assert_eq!(raw.len(), pads * 32 * 32 * 3);
-        wrong += usize::from(!raw.chunks_exact(3).all(|pixel| pixel == COLORS[i]));
+        wrong += usize::from(!raw.as_chunks::<3>().0.iter().all(|pixel| *pixel == COLORS[i]));
     }
     shared.pixels.close();
     wrong
