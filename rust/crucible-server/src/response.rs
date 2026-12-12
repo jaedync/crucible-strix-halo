@@ -62,6 +62,7 @@ pub struct CompletionResponse {
     pub request: Request,
     pub prompt_count: i64,
     pub base: Dict,
+    text_frame: String,
     pub stream: StreamState,
     pub ids: Vec<i64>,
     pub text: String,
@@ -141,11 +142,8 @@ impl CompletionResponse {
         let stop = if request.constraint.is_some() { vec![] } else { request.stop.clone() };
         let stream_calls = request.stream && service.opt.stream_tool_calls;
         let glm5next = service.tokenizer.flag("glm5next");
-        let (flavor, think_end) = family_parsers_for(
-            service.tokenizer.flag("hy4"),
-            service.tokenizer.flag("qwen4"),
-            glm5next,
-        );
+        let (flavor, think_end) =
+            family_parsers_for(service.tokenizer.flag("hy4"), service.tokenizer.flag("qwen4"), glm5next);
         let whole = service.opt.extend_tool_tails;
         let tools = if chat && !request.tools.is_empty() {
             Some(ToolOutput::new(flavor, tool_request(request), stream_calls, whole).map_err(tool_fail)?)
@@ -156,11 +154,13 @@ impl CompletionResponse {
             Value::Int(i) if i >= 0 => Some(i as u32),
             _ => None,
         };
-        let think = ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
+        let think =
+            ThinkSplitter::new(should_split_thinking(chat, request.enable_thinking, glm5next), think_end, end_id);
         Ok(CompletionResponse {
             request: request.clone(),
             prompt_count: prompt_ids.len() as i64,
             base,
+            text_frame: String::new(),
             stream,
             ids: vec![],
             text: String::new(),
@@ -279,11 +279,54 @@ impl CompletionResponse {
         self.sse(wire, Value::Dict(body))
     }
 
+    /// Text deltas repeat the same envelope for the whole stream. Preserve the generic
+    /// chunk path for typed sinks, metrics, and non-text events.
+    fn text_chunk(&mut self, wire: &mut Wire, text: &str, token: Option<i64>, reasoning: bool) -> Res<()> {
+        use std::fmt::Write;
+        let chat = self.request.kind == "chat";
+        if self.sink.is_some() || self.request.crucible_metrics || (reasoning && !chat) {
+            let delta = if chat || reasoning {
+                let key = if reasoning { "reasoning_content" } else { "content" };
+                Value::Dict(dict! {key => text})
+            } else {
+                Value::str(text)
+            };
+            return self.chunk(wire, delta, None, token, None, false);
+        }
+        let frame = &mut self.text_frame;
+        if frame.is_empty() {
+            let base = crate::pyval::dumps_reply(&Value::Dict(self.base.clone()))?;
+            frame.reserve(base.len() + 160);
+            frame.push_str("data: ");
+            frame.push_str(base.strip_suffix('}').expect("object"));
+            frame.push_str(r#", "choices": [{"index": 0, "finish_reason": null, "#);
+        }
+        let prefix = frame.len();
+        frame.push_str(match (chat, reasoning) {
+            (false, _) => r#""text": "#,
+            (true, false) => r#""delta": {"content": "#,
+            (true, true) => r#""delta": {"reasoning_content": "#,
+        });
+        crucible_chat::pyjson::write_string(frame, text, true);
+        if chat {
+            frame.push('}');
+        }
+        if let Some(id) = token.filter(|_| self.request.return_token_ids) {
+            write!(frame, r#", "token_id": {id}"#).expect("string write");
+        }
+        frame.push_str("}]");
+        if self.request.include_usage {
+            frame.push_str(r#", "usage": null"#);
+        }
+        frame.push_str("}\n\n");
+        let sent = wire.write_sse(frame.as_bytes());
+        frame.truncate(prefix);
+        sent
+    }
+
     pub fn content(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
-            let delta =
-                if self.request.kind == "chat" { Value::Dict(dict! {"content" => text}) } else { Value::str(text) };
-            self.chunk(wire, delta, None, token, None, false)?;
+            self.text_chunk(wire, text, token, false)?;
             self.displayed += py_len(text);
         }
         Ok(())
@@ -291,7 +334,7 @@ impl CompletionResponse {
 
     pub fn reasoning(&mut self, wire: &mut Wire, text: &str, token: Option<i64>) -> Res<()> {
         if self.request.stream && (!text.is_empty() || (token.is_some() && self.request.return_token_ids)) {
-            self.chunk(wire, Value::Dict(dict! {"reasoning_content" => text}), None, token, None, false)?;
+            self.text_chunk(wire, text, token, true)?;
         }
         Ok(())
     }
@@ -317,7 +360,7 @@ impl CompletionResponse {
             self.reasoning(wire, &reasoning, token)?;
             token = None;
         }
-        let delta = self.stop_filter.feed(&answer);
+        let delta = self.stop_filter.feed_owned(answer);
         self.text.push_str(&delta);
         let shown = match self.tools.as_mut() {
             Some(tools) => tools.feed(&delta).map_err(tool_fail)?,

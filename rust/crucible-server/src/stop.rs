@@ -78,6 +78,14 @@ impl StopSequences {
         StopSequences { patterns, counts, pending: vec![], stopped: false, matched: None }
     }
 
+    pub(crate) fn feed_owned(&mut self, text: String) -> String {
+        if self.patterns.is_empty() && !self.stopped {
+            text
+        } else {
+            self.feed(&text)
+        }
+    }
+
     pub fn feed(&mut self, text: &str) -> String {
         if self.stopped {
             return String::new();

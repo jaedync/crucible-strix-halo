@@ -67,6 +67,61 @@ fn measure(name: &str, n: usize, mut f: impl FnMut()) {
     println!("MICRO {name} ns={ns:.2} alloc={alloc:.3} cpu_ns={cpu_ns:.2}");
 }
 
+#[test]
+fn warm_text_frames_allocate_nothing() {
+    let (service, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), ServiceOptions::default());
+    let request = validate(&body(1, 128), "chat", &opts("crucible")).unwrap();
+    let mut out = CompletionResponse::new(&service, &request, &[], None).unwrap();
+    let mut wire = Wire {
+        conn: Box::new(Discard),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.,
+        jobs: vec![],
+        client_request_id: None,
+        log: Arc::new(Quiet),
+        canary: false,
+    };
+    out.reasoning(&mut wire, "\"é\n", Some(123)).unwrap();
+    let before = ALLOCS.get();
+    for token in 1..100 {
+        out.content(&mut wire, "\"é\n", Some(token)).unwrap();
+    }
+    assert_eq!(ALLOCS.get() - before, 0);
+}
+
+#[test]
+fn byte_stream_matches_complete_decodes_and_avoids_prefix_redecodes() {
+    use proptest::prelude::*;
+    let tok = tokenizer();
+    let mut runner = proptest::test_runner::TestRunner::default();
+    let id = prop::sample::select(vec![0i64, 1, 2, 3, 4, 5, 248058, 248069, 999]);
+    runner
+        .run(&prop::collection::vec(id, 1..64), |ids| {
+            let stream = tok.stream().unwrap();
+            let mut sent = String::new();
+            for (i, &token) in ids.iter().enumerate() {
+                let all = tok.decode(&ids[..=i]).unwrap();
+                let delta = tok.step(&stream, token).unwrap();
+                if all.ends_with('\u{fffd}') {
+                    prop_assert!(delta.is_empty());
+                } else {
+                    sent.push_str(&delta);
+                    prop_assert_eq!(&sent, &all);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let stream = tok.stream().unwrap();
+    let before = ALLOCS.get();
+    for _ in 0..100 {
+        assert!(tok.step(&stream, 4).unwrap().is_empty());
+        assert_eq!(tok.step(&stream, 5).unwrap(), "é");
+    }
+    assert!(ALLOCS.get() - before <= 600);
+}
+
 fn shared() -> Arc<Shared> {
     let config = EngineConfig { context: 2_000_000, engine_line_bytes: Some(16 << 20), ..EngineConfig::default() };
     Arc::new(Shared::new(config, Arc::new(SystemClock), Arc::new(Quiet)))

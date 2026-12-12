@@ -158,7 +158,18 @@ fn round3(x: f64) -> f64 {
 
 /// shared(left, right): the length of the common start.
 pub fn shared(left: &[i64], right: &[i64]) -> usize {
-    left.iter().zip(right).position(|(a, b)| a != b).unwrap_or(left.len().min(right.len()))
+    // Slice equality uses the platform's bulk comparison. Locate the first mismatch only
+    // in the differing block, including the short last block of an unequal-length pair.
+    const BLOCK: usize = 256;
+    let n = left.len().min(right.len());
+    let mut matched = 0;
+    for (a, b) in left[..n].chunks(BLOCK).zip(right[..n].chunks(BLOCK)) {
+        if a != b {
+            return matched + a.iter().zip(b).position(|(x, y)| x != y).expect("unequal blocks");
+        }
+        matched += a.len();
+    }
+    n
 }
 
 /// next_prompt_ids: the IDs that the next request renders up to the end of this reply.

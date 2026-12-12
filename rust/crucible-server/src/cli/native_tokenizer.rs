@@ -99,8 +99,11 @@ impl HfStream {
     }
 }
 
+mod byte_stream;
+
 enum DecodeState {
     Hf(HfStream),
+    ByteLevel(byte_stream::ByteStream),
     TiktokenBytes(Vec<u8>),
 }
 
@@ -504,6 +507,14 @@ impl Tokenizer for NativeTokenizer {
 
     fn stream(&self) -> Res<StreamState> {
         let state = match self.hf_tokenizer() {
+            Some(hf)
+                if matches!(
+                    hf.get_decoder(),
+                    Some(crucible_chat::tokenizers::decoders::DecoderWrapper::ByteLevel(_))
+                ) =>
+            {
+                DecodeState::ByteLevel(byte_stream::ByteStream::default())
+            }
             Some(_) => DecodeState::Hf(HfStream::new()),
             None => DecodeState::TiktokenBytes(Vec::new()),
         };
@@ -523,6 +534,10 @@ impl Tokenizer for NativeTokenizer {
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(id) = u32::try_from(token) else { return Ok(String::new()) };
         match &mut *state {
+            DecodeState::ByteLevel(ds) => {
+                let Some(hf) = self.hf_tokenizer() else { return Ok(String::new()) };
+                Ok(ds.step(hf, id))
+            }
             DecodeState::Hf(ds) => {
                 let Some(hf) = self.hf_tokenizer() else { return Ok(String::new()) };
                 Ok(ds.step(hf, id))
@@ -732,8 +747,7 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn end_of_turn_text_ids(&self, token: i64) -> Res<Option<Vec<i64>>> {
-        let mut cache = self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&token) {
+        if let Some(hit) = self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
             return Ok(Some(hit.clone()));
         }
         let Ok(id) = u32::try_from(token) else { return Ok(Some(vec![])) };
@@ -761,8 +775,12 @@ impl Tokenizer for NativeTokenizer {
                 text_tok.encode(name.as_str(), false).map(|e| to_i64(e.get_ids().to_vec())).unwrap_or_default()
             }
         };
-        cache.insert(token, encoded.clone());
+        self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());
         Ok(Some(encoded))
+    }
+
+    fn is_stop(&self, token: i64) -> Res<bool> {
+        Ok(self.stop_ids.contains(&token))
     }
 
     fn stop_ids(&self) -> Res<Vec<i64>> {

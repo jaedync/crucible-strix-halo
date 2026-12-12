@@ -84,6 +84,42 @@ fn request_with(top_logprobs: i64) -> crucible_server::request::Request {
     r
 }
 
+proptest::proptest! {
+    #[test]
+    fn text_frames_match_generic_chunks(
+        chat in proptest::bool::ANY, reasoning in proptest::bool::ANY, usage in proptest::bool::ANY,
+        metrics in proptest::bool::ANY, token_ids in proptest::bool::ANY,
+        parts in proptest::collection::vec((".{0,36}",proptest::option::of(proptest::num::i64::ANY)),1..12)
+    ) {
+        let (s, _) = service(FakeBackend::new(Value::Null), FakeTokenizer::new(vec![]), named("quote\"\n🌎"));
+        let mut request = request_with(0);
+        request.kind = if chat { "chat" } else { "completion" }.to_string();
+        request.stream = true;
+        request.include_usage = usage;
+        request.return_token_ids = token_ids;
+        request.crucible_metrics = metrics;
+        let mut out = CompletionResponse::new(&s, &request, &[42], None).unwrap();
+        out.token_time = Value::Float(0.125);
+        let ((mut fast, a), (mut generic, b)) = (wire(),wire());
+        for (text, token) in parts {
+            if reasoning && chat {
+                out.reasoning(&mut fast,&text,token).unwrap();
+            } else {
+                out.content(&mut fast,&text,token).unwrap();
+            }
+            if !text.is_empty() || (token_ids && token.is_some()) {
+                let delta = if chat {
+                    let field = if reasoning { "reasoning_content" } else { "content" };
+                    Value::Dict(crucible_server::dict! {field => text})
+                } else { Value::Str(text) };
+                out.chunk(&mut generic,delta,None,token,None,false).unwrap();
+            }
+        }
+        assert_eq!(*a.lock().unwrap(),*b.lock().unwrap());
+        assert_eq!(fast.last_write > 0.,generic.last_write > 0.);
+    }
+}
+
 fn named(model: &str) -> ServiceOptions {
     ServiceOptions { model: model.into(), ..ServiceOptions::default() }
 }
