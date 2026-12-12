@@ -613,6 +613,27 @@ __global__ void __launch_bounds__(kQsaGqa * 32) QsaGqaSplitKernel(Args args, flo
   QsaGqaSplitBody(a, partial, blockIdx.x, blockIdx.y, blockIdx.z%kQsaSplits, keys, values);
 }
 
+// The block and wave merges share the output rounding, including the dense no-transform path.
+__device__ __forceinline__ float QsaGatedValue(const QsaArgs& a, int h, int r, int d, float o) {
+  const size_t head = (size_t)r * kQHeads + h;
+  if (a.context) a.context[head * kHeadDim + d] = o;
+  o *= Sigmoid(a.q[head * (2 * kHeadDim) + kHeadDim + d]);
+#ifdef QWEN4_MODEL_TARGET
+  if (!a.suh_o) {
+    a.xh_o[head * kHeadDim + d] = __float2half(o);
+    return 0.f;
+  }
+#endif
+  return RoundH(RoundH(o) * __half2float(a.suh_o[h * kHeadDim + d]));
+}
+
+__device__ __forceinline__ void QsaWriteFragment(const QsaArgs& a, int h, int r, int d, float v[4]) {
+  Wht128(v);
+  __half* dst = a.xh_o + (size_t)r * kQsaOutWidth + h * kHeadDim + d;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
+}
+
 // Head h of row r, output channel d = threadIdx.x (threads 0..255). Every
 // thread of the block calls it (one barrier); ob holds 256 floats.
 __device__ __forceinline__ void QsaMergeBody(const QsaArgs& a, const float* partial, int h, int r, float* ob) {
@@ -628,33 +649,52 @@ __device__ __forceinline__ void QsaMergeBody(const QsaArgs& a, const float* part
       const float f = __expf(p[0]-m);
       l += p[1]*f; o += p[2+d]*f;
     }
-    o /= l;
-    if (a.context) a.context[((size_t)r*kQHeads+h)*256+d] = o;
-    const float* q = a.q+((size_t)r*kQHeads+h)*512;
-    o *= Sigmoid(q[256+d]);
-#ifdef QWEN4_MODEL_TARGET
-    if (!a.suh_o) {
-      a.xh_o[(size_t)r*kQsaOutWidth+h*256+d] = __float2half(o);
-    } else
-#endif
-    ob[d] = RoundH(RoundH(o)*__half2float(a.suh_o[h*256+d]));
+    ob[d] = QsaGatedValue(a, h, r, d, o / l);
   }
   __syncthreads();
-#ifdef QWEN4_MODEL_TARGET
   if (a.suh_o && d < 64) {
-#else
-  if (d < 64) {
-#endif
-    const int half = d/32, lane = d&31;
     float v[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = ob[half*128+lane*4+i];
-    Wht128(v);
-    __half* dst = a.xh_o+(size_t)r*kQsaOutWidth+h*256+half*128+lane*4;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i]*kHadNorm);
+    for (int i = 0; i < 4; ++i) v[i] = ob[d * 4 + i];
+    QsaWriteFragment(a, h, r, d * 4, v);
   }
 }
+
+#ifdef QWEN4_MODEL_TARGET
+// After all split stores are visible, the last group has one wave per head. A lane owns
+// one split header and four adjacent channels of each Hadamard half. Only the maximum
+// is a tree reduction. The denominator and every output still visit splits in order.
+__device__ __forceinline__ void QsaMergeWave(const QsaArgs& a, const float* partial, int g, int r) {
+  const int lane = threadIdx.x & 31, h = g * kQsaGqa + (threadIdx.x >> 5);
+  const float* src = partial + ((size_t)r * kQHeads + h) * kQsaSplits * kQsaPart;
+  const float2 hdr = *reinterpret_cast<const float2*>(src + lane * kQsaPart);
+  float m = hdr.x;
+#pragma unroll
+  for (int i = 16; i; i /= 2) m = fmaxf(m, __shfl_xor(m, i));
+  const float factor = hdr.y == 0.f ? 0.f : __expf(hdr.x - m);
+  float den = 0.f, sums[2][4] = {};
+#pragma unroll 4
+  for (int s = 0; s < 32; ++s) {
+    const float f = __shfl(factor, s), weight = __shfl(hdr.y, s);
+    den += weight * f;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const float* p = src + s * kQsaPart + 2 + QsaTailMergeChannel(lane, half);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) sums[half][i] += p[i] * f;
+    }
+  }
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int d = QsaTailMergeChannel(lane, half);
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = QsaGatedValue(a, h, r, d + i, sums[half][i] / den);
+    if (a.suh_o) QsaWriteFragment(a, h, r, d, v);
+  }
+}
+
+#endif
 
 template <class Args = QsaArgs>
 __global__ void __launch_bounds__(256) QsaMergeKernel(Args args, const float* partial) {
@@ -670,7 +710,24 @@ __global__ void __launch_bounds__(kQsaGqa * 32) QsaAttnTailKernel(QsaArgs a, flo
   __shared__ uint4 keys[16][32], values[16][32];
   const int g = blockIdx.x, split = blockIdx.z;
   QsaGqaSplitBody(a, partial, g, 0, split, keys, values);
-  __syncthreads();  // every wave's partial stores before the release
+  // The block barrier alone cannot release global stores from the other waves.
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  __syncthreads();
+#ifdef QWEN4_MODEL_TARGET
+  if constexpr (kQsaSplits == 32) {
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+      const unsigned old = __hip_atomic_fetch_add(sync + g, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+      last = old + 1u == unsigned(kQsaSplits);
+    }
+    __syncthreads();
+    if (!last) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (threadIdx.x == 0) sync[g] = 0u;
+    QsaMergeWave(a, partial, g, 0);
+    return;
+  }
+#endif
   if (threadIdx.x == 0) __hip_atomic_fetch_add(sync + g, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
   constexpr int kFirstMerger = kQsaSplits - kQsaGqa;
   if (split < kFirstMerger) return;
