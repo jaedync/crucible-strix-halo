@@ -11,11 +11,14 @@
 #include "config.h"
 #include "gpu_state.h"
 #include "pack_reader.h"
+#include "stream_loader.h"
 #include "tensors.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <chrono>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -280,74 +283,37 @@ inline size_t TensorF16Bytes(st::Checkpoint& ck, const std::string& name) {
   return Align256(CheckedMulBytes(TensorElemCount(ti, name), sizeof(uint16_t)));
 }
 
-inline uint16_t HostF32ToF16Bits(float f) noexcept {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, 4);
-  const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
-  const uint32_t exp = (u >> 23) & 0xFFu;
-  const uint32_t mant = u & 0x7FFFFFu;
-  if (exp == 0xFFu) {
-    return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-  }
-  const int e = static_cast<int>(exp) - 127 + 15;
-  if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-  if (e <= 0) {
-    if (e < -10) return sign;
-    const uint32_t m = mant | 0x800000u;
-    const int shift = 14 - e;
-    const uint32_t half_bit = 1u << (shift - 1);
-    const uint32_t rounded = (m + half_bit - 1u + ((m >> shift) & 1u)) >> shift;
-    return static_cast<uint16_t>(sign | rounded);
-  }
-  const uint32_t rounded = mant + 0x0FFFu + ((mant >> 13) & 1u);
-  if (rounded & 0x800000u) {
-    if (e + 1 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e + 1) << 10));
-  }
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (rounded >> 13));
-}
-
-inline const __half* UploadTensorF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
+// Plan-mode upload helpers: assign exact arena offsets and emit Glm5NextUploadOp entries without reading disk.
+inline const __half* PlanTensorF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
+                                   std::vector<Glm5NextUploadOp>& ops) {
   const st::TensorInfo ti = ck.Info(name);
   const size_t elems = TensorElemCount(ti, name);
-  if (ti.dtype == "F16") {
-    return reinterpret_cast<const __half*>(arena.UploadRaw(ck.Data(name), CheckedMulBytes(elems, sizeof(uint16_t))));
-  }
-  const auto f32 = LoadTensorF32(ck, name, elems);
-  std::vector<uint16_t> f16(elems);
-  for (size_t i = 0; i < elems; ++i) f16[i] = HostF32ToF16Bits(f32[i]);
-  return reinterpret_cast<const __half*>(arena.UploadVector(f16));
+  uint8_t* dst = arena.AllocBytes(CheckedMulBytes(elems, sizeof(uint16_t)));
+  ops.push_back(MakeToF16Op(ck, name, dst, elems));
+  return reinterpret_cast<const __half*>(dst);
 }
 
-inline const uint16_t* UploadTensorBf16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
+inline const uint16_t* PlanTensorBf16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
+                                      std::vector<Glm5NextUploadOp>& ops) {
   const st::TensorInfo ti = ck.Info(name);
   const size_t elems = TensorElemCount(ti, name);
-  if (ti.dtype == "BF16") {
-    return reinterpret_cast<const uint16_t*>(arena.UploadRaw(ck.Data(name), CheckedMulBytes(elems, sizeof(uint16_t))));
-  }
-  const auto f32 = LoadTensorF32(ck, name, elems);
-  std::vector<uint16_t> bf16(elems);
-  for (size_t i = 0; i < elems; ++i) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f32[i], 4);
-    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
-      bf16[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
-    } else {
-      bf16[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-    }
-  }
-  return arena.UploadVector(bf16);
+  uint8_t* dst = arena.AllocBytes(CheckedMulBytes(elems, sizeof(uint16_t)));
+  ops.push_back(MakeToBf16Op(ck, name, dst, elems));
+  return reinterpret_cast<const uint16_t*>(dst);
 }
 
-inline const float* UploadTensorF32(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name) {
+inline const float* PlanTensorF32(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
+                                  std::vector<Glm5NextUploadOp>& ops) {
   const st::TensorInfo ti = ck.Info(name);
   const size_t elems = TensorElemCount(ti, name);
-  const auto host = LoadTensorF32(ck, name, elems);
-  return arena.UploadVector(host);
+  uint8_t* dst = arena.AllocBytes(CheckedMulBytes(elems, sizeof(float)));
+  ops.push_back(MakeToF32Op(ck, name, dst, elems));
+  return reinterpret_cast<const float*>(dst);
 }
 
-inline Glm5NextLinearRef UploadLinear(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& prefix,
-                                      int in_dim, int out_dim, bool exl3, bool allow_half_width, bool check_bias) {
+inline Glm5NextLinearRef PlanLinear(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& prefix,
+                                    int in_dim, int out_dim, bool exl3, bool allow_half_width, bool check_bias,
+                                    std::vector<Glm5NextUploadOp>& ops) {
   Glm5NextLinearRef ref;
   ref.in_dim = in_dim;
   ref.out_dim = out_dim;
@@ -357,59 +323,120 @@ inline Glm5NextLinearRef UploadLinear(st::Checkpoint& ck, Glm5NextDeviceArena& a
     if (k == 0) throw std::runtime_error("glm5_next gpu_weights: invalid EXL3 K on " + prefix);
     ref.k = k;
     const size_t n_tiles = CheckedMulBytes(static_cast<size_t>(in_dim / 16), static_cast<size_t>(out_dim / 16));
-    const size_t t_dwords = static_cast<size_t>(crucible::TileDwords(k));
-    std::vector<uint32_t> repacked(CheckedMulBytes(n_tiles, t_dwords));
-    RepackExl3TrellisToCrucible(ck.Data(prefix + ".trellis"), in_dim, out_dim, k, repacked.data());
-    ref.tiles = arena.UploadVector(repacked);
-    ref.suh = reinterpret_cast<const __half*>(
-        arena.UploadRaw(ck.Data(prefix + ".suh"), CheckedMulBytes(static_cast<size_t>(in_dim), sizeof(uint16_t))));
-    ref.svh = reinterpret_cast<const __half*>(
-        arena.UploadRaw(ck.Data(prefix + ".svh"), CheckedMulBytes(static_cast<size_t>(out_dim), sizeof(uint16_t))));
+    const size_t t_bytes = CheckedMulBytes(static_cast<size_t>(crucible::TileDwords(k)), sizeof(uint32_t));
+    const size_t bytes = CheckedMulBytes(n_tiles, t_bytes);
+    uint8_t* dst_tiles = arena.AllocBytes(bytes);
+    ops.push_back(MakeExl3TrellisOp(ck, prefix + ".trellis", dst_tiles, in_dim, out_dim, k));
+    ref.tiles = reinterpret_cast<const uint32_t*>(dst_tiles);
+
+    const size_t suh_bytes = CheckedMulBytes(static_cast<size_t>(in_dim), sizeof(uint16_t));
+    uint8_t* dst_suh = arena.AllocBytes(suh_bytes);
+    ops.push_back(MakeRawDirectOp(ck, prefix + ".suh", dst_suh, suh_bytes));
+    ref.suh = reinterpret_cast<const __half*>(dst_suh);
+
+    const size_t svh_bytes = CheckedMulBytes(static_cast<size_t>(out_dim), sizeof(uint16_t));
+    uint8_t* dst_svh = arena.AllocBytes(svh_bytes);
+    ops.push_back(MakeRawDirectOp(ck, prefix + ".svh", dst_svh, svh_bytes));
+    ref.svh = reinterpret_cast<const __half*>(dst_svh);
   } else {
     ref.k = 0;
-    ref.dense_w = UploadTensorF32(ck, arena, prefix + ".weight");
+    ref.dense_w = PlanTensorF32(ck, arena, prefix + ".weight", ops);
   }
   if (check_bias && ck.Has(prefix + ".bias")) {
-    ref.bias = UploadTensorF32(ck, arena, prefix + ".bias");
+    ref.bias = PlanTensorF32(ck, arena, prefix + ".bias", ops);
   }
   return ref;
 }
 
-inline void UploadSplitKvF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
-                             const Glm5NextGeometry& g, const __half*& out_w_uk, const __half*& out_w_uv) {
+inline void PlanSplitKvF16(st::Checkpoint& ck, Glm5NextDeviceArena& arena, const std::string& name,
+                           const Glm5NextGeometry& g, const __half*& out_w_uk, const __half*& out_w_uv,
+                           std::vector<Glm5NextUploadOp>& ops) {
   const int H = g.num_attention_heads;
   const int Dk = g.qk_nope_head_dim;
   const int Dv = g.v_head_dim;
   const int R = g.kv_lora_rank;
-  const size_t total = CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dk + Dv), static_cast<size_t>(R));
-  const st::TensorInfo ti = ck.Info(name);
+  const size_t uk_bytes = CheckedMul4(static_cast<size_t>(H), static_cast<size_t>(Dk), static_cast<size_t>(R), sizeof(uint16_t));
+  const size_t uv_bytes = CheckedMul4(static_cast<size_t>(H), static_cast<size_t>(Dv), static_cast<size_t>(R), sizeof(uint16_t));
+  uint8_t* dst_uk = arena.AllocBytes(uk_bytes);
+  uint8_t* dst_uv = arena.AllocBytes(uv_bytes);
+  ops.push_back(MakeSplitKvF16Op(ck, name, dst_uk, dst_uv, H, Dk, Dv, R));
+  out_w_uk = reinterpret_cast<const __half*>(dst_uk);
+  out_w_uv = reinterpret_cast<const __half*>(dst_uv);
+}
 
-  std::vector<uint16_t> uk(CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dk), static_cast<size_t>(R)));
-  std::vector<uint16_t> uv(CheckedMul3(static_cast<size_t>(H), static_cast<size_t>(Dv), static_cast<size_t>(R)));
-  if (ti.dtype == "F16") {
-    const auto* raw = reinterpret_cast<const uint16_t*>(ck.Data(name));
-    for (int h = 0; h < H; ++h) {
-      const uint16_t* src = raw + static_cast<size_t>(h) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
-      std::memcpy(uk.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk) * static_cast<size_t>(R), src,
-                  static_cast<size_t>(Dk) * static_cast<size_t>(R) * sizeof(uint16_t));
-      std::memcpy(uv.data() + static_cast<size_t>(h) * static_cast<size_t>(Dv) * static_cast<size_t>(R),
-                  src + static_cast<size_t>(Dk) * static_cast<size_t>(R),
-                  static_cast<size_t>(Dv) * static_cast<size_t>(R) * sizeof(uint16_t));
-    }
-  } else {
-    const auto full = LoadTensorF32(ck, name, total);
-    for (int h = 0; h < H; ++h) {
-      const float* src = full.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
-      uint16_t* duk = uk.data() + static_cast<size_t>(h) * static_cast<size_t>(Dk) * static_cast<size_t>(R);
-      uint16_t* duv = uv.data() + static_cast<size_t>(h) * static_cast<size_t>(Dv) * static_cast<size_t>(R);
-      for (size_t i = 0; i < static_cast<size_t>(Dk) * static_cast<size_t>(R); ++i) duk[i] = HostF32ToF16Bits(src[i]);
-      const float* src_v = src + static_cast<size_t>(Dk) * static_cast<size_t>(R);
-      for (size_t i = 0; i < static_cast<size_t>(Dv) * static_cast<size_t>(R); ++i) duv[i] = HostF32ToF16Bits(src_v[i]);
+// Fail-soft reusable pinned staging buffers + non-blocking HIP streams for ExecuteGlm5NextStreamPlan.
+struct HipPinnedStages {
+  struct Slot {
+    uint8_t* pinned = nullptr;
+    size_t pinned_cap = 0;
+    std::vector<uint8_t> fallback;
+  };
+  std::vector<Slot> slots;
+
+  HipPinnedStages(int workers, size_t initial_bytes) : slots(static_cast<size_t>(workers)) {
+    for (auto& s : slots) {
+      if (hipHostMalloc(reinterpret_cast<void**>(&s.pinned), initial_bytes) == hipSuccess) {
+        s.pinned_cap = initial_bytes;
+      } else {
+        (void)hipGetLastError();
+        s.pinned = nullptr;
+        s.pinned_cap = 0;
+        s.fallback.resize(initial_bytes);
+      }
     }
   }
-  out_w_uk = reinterpret_cast<const __half*>(arena.UploadVector(uk));
-  out_w_uv = reinterpret_cast<const __half*>(arena.UploadVector(uv));
-}
+  ~HipPinnedStages() {
+    for (auto& s : slots) {
+      if (s.pinned) (void)hipHostFree(s.pinned);
+    }
+  }
+  HipPinnedStages(const HipPinnedStages&) = delete;
+  HipPinnedStages& operator=(const HipPinnedStages&) = delete;
+
+  uint8_t* StageFor(int worker, size_t need_bytes) {
+    auto& s = slots[static_cast<size_t>(worker)];
+    if (s.pinned && need_bytes <= s.pinned_cap) return s.pinned;
+    if (s.pinned) {
+      void* next = nullptr;
+      if (hipHostMalloc(&next, need_bytes) == hipSuccess) {
+        (void)hipHostFree(s.pinned);
+        s.pinned = static_cast<uint8_t*>(next);
+        s.pinned_cap = need_bytes;
+        return s.pinned;
+      }
+      (void)hipGetLastError();
+    }
+    if (s.fallback.size() < need_bytes) s.fallback.resize(need_bytes);
+    return s.fallback.data();
+  }
+};
+
+struct HipDeviceStreamSink {
+  std::vector<hipStream_t> streams;
+
+  explicit HipDeviceStreamSink(int workers) : streams(static_cast<size_t>(workers), nullptr) {
+    for (auto& st : streams) HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+  }
+  ~HipDeviceStreamSink() {
+    for (auto& st : streams) {
+      if (st) (void)hipStreamDestroy(st);
+    }
+  }
+  HipDeviceStreamSink(const HipDeviceStreamSink&) = delete;
+  HipDeviceStreamSink& operator=(const HipDeviceStreamSink&) = delete;
+
+  void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int worker) {
+    hipStream_t st = streams[static_cast<size_t>(worker)];
+    HIP_OK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, st));
+    HIP_OK(hipStreamSynchronize(st));
+  }
+
+  void Copy2D(uint8_t* dst, size_t dpitch, const uint8_t* src, size_t spitch, size_t width, size_t height, int worker) {
+    hipStream_t st = streams[static_cast<size_t>(worker)];
+    HIP_OK(hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, hipMemcpyHostToDevice, st));
+    HIP_OK(hipStreamSynchronize(st));
+  }
+};
 
 }  // namespace detail
 
@@ -437,6 +464,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     throw std::invalid_argument("glm5_next gpu: vision head_dim exceeds kernel limit 128");
   }
 
+  const auto t_start = std::chrono::steady_clock::now();
   st::Checkpoint ck(dir);
   const Glm5NextPackSummary sum = ValidateGlm5NextPack(ck, cfg);
   const bool exl3 = (sum.format == PackFormat::kExl3Mul1);
@@ -586,54 +614,63 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, "model.visual.merger.down_proj", v.projection_intermediate_size, v.out_hidden_size, exl3, false, true));
   }
 
-  // Pass 2: allocate arenas and upload all tensors.
+  // Release and evict every shard mmap + read_fd before pinning ~100+ GB in GTT (GitHub Issue #69).
+  // Cached TensorInfo metadata remains valid in ck for Pass 2 upload-plan construction.
+  ck.EvictAndReleaseAll();
+  const auto t_val = std::chrono::steady_clock::now();
+
+  // Pass 2: allocate arenas and build deterministic shard-streamable upload plan (zero disk reads here).
   dw.arena0_moe_layers.reserve(moe_arena_bytes.size());
   for (size_t b : moe_arena_bytes) dw.arena0_moe_layers.emplace_back(b);
   dw.arena1_attn_head_vision = Glm5NextDeviceArena(a1_bytes);
   dw.arena2_small_embed = Glm5NextDeviceArena(a2_bytes);
+  const auto t_alloc = std::chrono::steady_clock::now();
+
+  std::vector<Glm5NextUploadOp> ops;
+  ops.reserve(sum.total_tensors_validated);
 
   dw.embed_tokens_bf16 =
-      detail::UploadTensorBf16(ck, dw.arena2_small_embed, "model.language_model.embed_tokens.weight");
-  dw.final_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.language_model.norm.weight");
+      detail::PlanTensorBf16(ck, dw.arena2_small_embed, "model.language_model.embed_tokens.weight", ops);
+  dw.final_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.language_model.norm.weight", ops);
   if (g.tie_word_embeddings) {
     const float* lm_f32 =
-        detail::UploadTensorF32(ck, dw.arena1_attn_head_vision, "model.language_model.embed_tokens.weight");
+        detail::PlanTensorF32(ck, dw.arena1_attn_head_vision, "model.language_model.embed_tokens.weight", ops);
     dw.lm_head = {g.hidden_size, g.vocab_size, 0, nullptr, nullptr, nullptr, lm_f32, nullptr};
   } else {
-    dw.lm_head = detail::UploadLinear(ck, dw.arena1_attn_head_vision, "lm_head", g.hidden_size, g.vocab_size, exl3,
-                                      false, false);
+    dw.lm_head = detail::PlanLinear(ck, dw.arena1_attn_head_vision, "lm_head", g.hidden_size, g.vocab_size, exl3,
+                                    false, false, ops);
   }
 
-  auto upload_mla = [&](const std::string& lp, Glm5NextDeviceMlaWeights& out) {
+  auto plan_mla = [&](const std::string& lp, Glm5NextDeviceMlaWeights& out) {
     const std::string ap = lp + "self_attn.";
-    out.q_a_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "q_a_proj", g.hidden_size, g.q_lora_rank, exl3, false, false);
-    out.q_a_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "q_a_layernorm.weight");
-    out.q_b_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), exl3, false, false);
-    out.kv_a_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank, exl3, false, false);
-    out.kv_a_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "kv_a_layernorm.weight");
-    detail::UploadSplitKvF16(ck, dw.arena2_small_embed, ap + "kv_b_proj.weight", g, out.w_uk_f16, out.w_uv_f16);
-    out.o_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, false, false);
-    out.idx_wq_b = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false);
-    out.idx_wk_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.wk.weight");
-    out.idx_k_norm_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.k_norm.weight");
-    out.idx_k_norm_b = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.k_norm.bias");
-    out.idx_weights_proj_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.weights_proj.weight");
-    out.idx_compress_ape = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_ape");
-    out.idx_compress_gate_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_gate");
+    out.q_a_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "q_a_proj", g.hidden_size, g.q_lora_rank, exl3, false, false, ops);
+    out.q_a_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "q_a_layernorm.weight", ops);
+    out.q_b_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "q_b_proj", g.q_lora_rank, g.MlaQWidth(), exl3, false, false, ops);
+    out.kv_a_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "kv_a_proj_with_mqa", g.hidden_size, g.kv_lora_rank, exl3, false, false, ops);
+    out.kv_a_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "kv_a_layernorm.weight", ops);
+    detail::PlanSplitKvF16(ck, dw.arena2_small_embed, ap + "kv_b_proj.weight", g, out.w_uk_f16, out.w_uv_f16, ops);
+    out.o_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "o_proj", g.MlaVWidth(), g.hidden_size, exl3, false, false, ops);
+    out.idx_wq_b = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "indexer.wq_b", g.q_lora_rank, g.IndexerQWidth(), exl3, false, false, ops);
+    out.idx_wk_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "indexer.wk.weight", ops);
+    out.idx_k_norm_w = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "indexer.k_norm.weight", ops);
+    out.idx_k_norm_b = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "indexer.k_norm.bias", ops);
+    out.idx_weights_proj_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "indexer.weights_proj.weight", ops);
+    out.idx_compress_ape = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_ape", ops);
+    out.idx_compress_gate_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "indexer.index_kpool_compress_gate", ops);
   };
 
   size_t moe_arena_idx = 0;
-  auto upload_moe = [&](const std::string& lp, Glm5NextDeviceMoeWeights& out) {
+  auto plan_moe = [&](const std::string& lp, Glm5NextDeviceMoeWeights& out) {
     const std::string mp = lp + "mlp.";
     Glm5NextDeviceArena& ma = dw.arena0_moe_layers[moe_arena_idx++];
-    out.router_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, mp + "gate.weight");
-    out.correction_bias = detail::UploadTensorF32(ck, dw.arena2_small_embed, mp + "gate.e_score_correction_bias");
+    out.router_w_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, mp + "gate.weight", ops);
+    out.correction_bias = detail::PlanTensorF32(ck, dw.arena2_small_embed, mp + "gate.e_score_correction_bias", ops);
     out.has_shared = (g.n_shared_experts > 0);
     if (out.has_shared) {
       const int sw = g.n_shared_experts * g.moe_intermediate_size;
-      out.shared.gate = detail::UploadLinear(ck, ma, mp + "shared_experts.gate_proj", g.hidden_size, sw, exl3, false, false);
-      out.shared.up = detail::UploadLinear(ck, ma, mp + "shared_experts.up_proj", g.hidden_size, sw, exl3, false, false);
-      out.shared.down = detail::UploadLinear(ck, ma, mp + "shared_experts.down_proj", sw, g.hidden_size, exl3, false, false);
+      out.shared.gate = detail::PlanLinear(ck, ma, mp + "shared_experts.gate_proj", g.hidden_size, sw, exl3, false, false, ops);
+      out.shared.up = detail::PlanLinear(ck, ma, mp + "shared_experts.up_proj", g.hidden_size, sw, exl3, false, false, ops);
+      out.shared.down = detail::PlanLinear(ck, ma, mp + "shared_experts.down_proj", sw, g.hidden_size, exl3, false, false, ops);
     }
     out.experts.resize(static_cast<size_t>(g.n_routed_experts));
     out.all_experts_exl3 = (g.n_routed_experts > 0);
@@ -643,9 +680,9 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     for (int e = 0; e < g.n_routed_experts; ++e) {
       const std::string ep = mp + "experts." + std::to_string(e) + ".";
       auto& ex = out.experts[static_cast<size_t>(e)];
-      ex.gate = detail::UploadLinear(ck, ma, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false);
-      ex.up = detail::UploadLinear(ck, ma, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false);
-      ex.down = detail::UploadLinear(ck, ma, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, true, false);
+      ex.gate = detail::PlanLinear(ck, ma, ep + "gate_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false, ops);
+      ex.up = detail::PlanLinear(ck, ma, ep + "up_proj", g.hidden_size, g.moe_intermediate_size, exl3, true, false, ops);
+      ex.down = detail::PlanLinear(ck, ma, ep + "down_proj", g.moe_intermediate_size, g.hidden_size, exl3, true, false, ops);
       const bool all_q = ex.gate.IsExl3() && ex.up.IsExl3() && ex.down.IsExl3();
       out.all_experts_exl3 = out.all_experts_exl3 && all_q;
       for (int k : {ex.gate.k, ex.up.k, ex.down.k}) {
@@ -664,44 +701,44 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
     dst.attn_kind = cfg.layer_types[static_cast<size_t>(l)];
     dst.mlp_kind = cfg.mlp_layer_types[static_cast<size_t>(l)];
     if (g.mhc) {
-      dst.hc_attn.base = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_base");
-      dst.hc_attn.fn_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, lp + "hc_attn_fn");
-      dst.hc_attn.scale = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_scale");
-      dst.hc_ffn.base = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_base");
-      dst.hc_ffn.fn_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, lp + "hc_ffn_fn");
-      dst.hc_ffn.scale = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_scale");
+      dst.hc_attn.base = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_base", ops);
+      dst.hc_attn.fn_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, lp + "hc_attn_fn", ops);
+      dst.hc_attn.scale = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "hc_attn_scale", ops);
+      dst.hc_ffn.base = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_base", ops);
+      dst.hc_ffn.fn_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, lp + "hc_ffn_fn", ops);
+      dst.hc_ffn.scale = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "hc_ffn_scale", ops);
     }
-    dst.input_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "input_layernorm.weight");
-    dst.post_attn_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "post_attention_layernorm.weight");
+    dst.input_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "input_layernorm.weight", ops);
+    dst.post_attn_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "post_attention_layernorm.weight", ops);
 
     if (dst.attn_kind == LayerKind::kLinearKda) {
       const std::string ap = lp + "self_attn.";
       const int kw = g.KdaProjWidth();
-      dst.kda.qkv_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "qkv_proj", g.hidden_size, 3 * kw, exl3, false, false);
-      dst.kda.o_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, ap + "o_proj", kw, g.hidden_size, exl3, false, false);
-      dst.kda.o_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "o_norm.weight");
+      dst.kda.qkv_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "qkv_proj", g.hidden_size, 3 * kw, exl3, false, false, ops);
+      dst.kda.o_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, ap + "o_proj", kw, g.hidden_size, exl3, false, false, ops);
+      dst.kda.o_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "o_norm.weight", ops);
       dst.kda.o_norm_per_head = (ck.Info(ap + "o_norm.weight").shape[0] == g.kda_head_dim);
       dst.kda.f_rank = static_cast<int>(ck.Info(ap + "f_a_proj.weight").shape[0]);
-      dst.kda.f_a_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "f_a_proj.weight");
-      dst.kda.f_b_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "f_b_proj.weight");
+      dst.kda.f_a_w_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "f_a_proj.weight", ops);
+      dst.kda.f_b_w_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "f_b_proj.weight", ops);
       dst.kda.g_rank = static_cast<int>(ck.Info(ap + "g_a_proj.weight").shape[0]);
-      dst.kda.g_a_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "g_a_proj.weight");
-      dst.kda.g_b_w_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "g_b_proj.weight");
-      dst.kda.a_log = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "A_log");
-      dst.kda.b_proj_f16 = detail::UploadTensorF16(ck, dw.arena2_small_embed, ap + "b_proj.weight");
-      dst.kda.conv1d = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "conv1d.weight");
-      dst.kda.dt_bias = detail::UploadTensorF32(ck, dw.arena2_small_embed, ap + "dt_bias");
+      dst.kda.g_a_w_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "g_a_proj.weight", ops);
+      dst.kda.g_b_w_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "g_b_proj.weight", ops);
+      dst.kda.a_log = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "A_log", ops);
+      dst.kda.b_proj_f16 = detail::PlanTensorF16(ck, dw.arena2_small_embed, ap + "b_proj.weight", ops);
+      dst.kda.conv1d = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "conv1d.weight", ops);
+      dst.kda.dt_bias = detail::PlanTensorF32(ck, dw.arena2_small_embed, ap + "dt_bias", ops);
       dst.kda.dt_bias_per_head = (ck.Info(ap + "dt_bias").shape[0] == g.kda_num_heads);
     } else {
-      upload_mla(lp, dst.mla);
+      plan_mla(lp, dst.mla);
     }
 
     if (dst.mlp_kind == MlpKind::kDense) {
-      dst.dense_mlp.gate = detail::UploadLinear(ck, dw.arena1_attn_head_vision, lp + "mlp.gate_proj", g.hidden_size, g.intermediate_size, exl3, false, false);
-      dst.dense_mlp.up = detail::UploadLinear(ck, dw.arena1_attn_head_vision, lp + "mlp.up_proj", g.hidden_size, g.intermediate_size, exl3, false, false);
-      dst.dense_mlp.down = detail::UploadLinear(ck, dw.arena1_attn_head_vision, lp + "mlp.down_proj", g.intermediate_size, g.hidden_size, exl3, false, false);
+      dst.dense_mlp.gate = detail::PlanLinear(ck, dw.arena1_attn_head_vision, lp + "mlp.gate_proj", g.hidden_size, g.intermediate_size, exl3, false, false, ops);
+      dst.dense_mlp.up = detail::PlanLinear(ck, dw.arena1_attn_head_vision, lp + "mlp.up_proj", g.hidden_size, g.intermediate_size, exl3, false, false, ops);
+      dst.dense_mlp.down = detail::PlanLinear(ck, dw.arena1_attn_head_vision, lp + "mlp.down_proj", g.intermediate_size, g.hidden_size, exl3, false, false, ops);
     } else {
-      upload_moe(lp, dst.moe);
+      plan_moe(lp, dst.moe);
     }
   }
 
@@ -709,57 +746,79 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
   for (int m = 0; m < g.num_nextn_predict_layers; ++m) {
     const std::string lp = LayerPrefix(g.num_hidden_layers + m);
     auto& dst = dw.mtp_layers[static_cast<size_t>(m)];
-    dst.enorm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "enorm.weight");
-    dst.hnorm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "hnorm.weight");
-    dst.eh_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, lp + "eh_proj", 2 * g.hidden_size, g.hidden_size, exl3, false, false);
-    dst.shared_head_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "shared_head.norm.weight");
-    dst.input_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "input_layernorm.weight");
-    dst.post_attn_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, lp + "post_attention_layernorm.weight");
-    upload_mla(lp, dst.mla);
-    upload_moe(lp, dst.moe);
+    dst.enorm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "enorm.weight", ops);
+    dst.hnorm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "hnorm.weight", ops);
+    dst.eh_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, lp + "eh_proj", 2 * g.hidden_size, g.hidden_size, exl3, false, false, ops);
+    dst.shared_head_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "shared_head.norm.weight", ops);
+    dst.input_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "input_layernorm.weight", ops);
+    dst.post_attn_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, lp + "post_attention_layernorm.weight", ops);
+    plan_mla(lp, dst.mla);
+    plan_moe(lp, dst.moe);
   }
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
     dw.vision.loaded = true;
-    dw.vision.patch_embed_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.weight");
-    dw.vision.patch_embed_b = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.bias");
+    dw.vision.patch_embed_w = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.weight", ops);
+    dw.vision.patch_embed_b = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.bias", ops);
     dw.vision.blocks.resize(static_cast<size_t>(v.depth));
     for (int b = 0; b < v.depth; ++b) {
       const std::string bp = VisionBlockPrefix(b);
       auto& blk = dw.vision.blocks[static_cast<size_t>(b)];
-      blk.norm1 = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "norm1.weight");
-      blk.norm2 = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "norm2.weight");
-      blk.q_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "attn.q_norm.weight");
-      blk.k_norm = detail::UploadTensorF32(ck, dw.arena2_small_embed, bp + "attn.k_norm.weight");
+      blk.norm1 = detail::PlanTensorF32(ck, dw.arena2_small_embed, bp + "norm1.weight", ops);
+      blk.norm2 = detail::PlanTensorF32(ck, dw.arena2_small_embed, bp + "norm2.weight", ops);
+      blk.q_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, bp + "attn.q_norm.weight", ops);
+      blk.k_norm = detail::PlanTensorF32(ck, dw.arena2_small_embed, bp + "attn.k_norm.weight", ops);
       blk.q_norm_per_head = (ck.Info(bp + "attn.q_norm.weight").shape[0] == v.HeadDim());
       blk.k_norm_per_head = (ck.Info(bp + "attn.k_norm.weight").shape[0] == v.HeadDim());
       if (exl3 && ck.Has(bp + "attn.q_proj.trellis")) {
         blk.split_qkv = true;
-        blk.q_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "attn.q_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias);
-        blk.k_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "attn.k_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias);
-        blk.v_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias);
+        blk.q_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.q_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias, ops);
+        blk.k_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.k_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias, ops);
+        blk.v_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias, ops);
       } else {
         blk.split_qkv = false;
-        blk.qkv_fused = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "attn.qkv", v.hidden_size, 3 * v.hidden_size, false, false, v.attention_bias);
+        blk.qkv_fused = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.qkv", v.hidden_size, 3 * v.hidden_size, false, false, v.attention_bias, ops);
       }
-      blk.proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, false, v.attention_bias);
-      blk.mlp_gate = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias);
-      blk.mlp_up = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.up_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias);
-      blk.mlp_down = detail::UploadLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.down_proj", v.intermediate_size, v.hidden_size, exl3, false, v.attention_bias);
+      blk.proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, false, v.attention_bias, ops);
+      blk.mlp_gate = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias, ops);
+      blk.mlp_up = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.up_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias, ops);
+      blk.mlp_down = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.down_proj", v.intermediate_size, v.hidden_size, exl3, false, v.attention_bias, ops);
     }
-    dw.vision.post_layernorm = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.post_layernorm.weight");
+    dw.vision.post_layernorm = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.post_layernorm.weight", ops);
     dw.vision.downsample_out_dim = static_cast<int>(ck.Info("model.visual.downsample.weight").shape[0]);
-    dw.vision.downsample_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.downsample.weight");
-    dw.vision.downsample_b = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.downsample.bias");
-    dw.vision.merger_proj = detail::UploadLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.proj",
-                                                 dw.vision.downsample_out_dim, v.out_hidden_size, exl3, false, true);
-    dw.vision.merger_post_norm_w = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.merger.post_projection_norm.weight");
-    dw.vision.merger_post_norm_b = detail::UploadTensorF32(ck, dw.arena2_small_embed, "model.visual.merger.post_projection_norm.bias");
-    dw.vision.merger_gate = detail::UploadLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.gate_proj", v.out_hidden_size, v.projection_intermediate_size, exl3, false, true);
-    dw.vision.merger_up = detail::UploadLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.up_proj", v.out_hidden_size, v.projection_intermediate_size, exl3, false, true);
-    dw.vision.merger_down = detail::UploadLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.down_proj", v.projection_intermediate_size, v.out_hidden_size, exl3, false, true);
+    dw.vision.downsample_w = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.downsample.weight", ops);
+    dw.vision.downsample_b = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.downsample.bias", ops);
+    dw.vision.merger_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.proj",
+                                               dw.vision.downsample_out_dim, v.out_hidden_size, exl3, false, true, ops);
+    dw.vision.merger_post_norm_w = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.merger.post_projection_norm.weight", ops);
+    dw.vision.merger_post_norm_b = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.merger.post_projection_norm.bias", ops);
+    dw.vision.merger_gate = detail::PlanLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.gate_proj", v.out_hidden_size, v.projection_intermediate_size, exl3, false, true, ops);
+    dw.vision.merger_up = detail::PlanLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.up_proj", v.out_hidden_size, v.projection_intermediate_size, exl3, false, true, ops);
+    dw.vision.merger_down = detail::PlanLinear(ck, dw.arena1_attn_head_vision, "model.visual.merger.down_proj", v.projection_intermediate_size, v.out_hidden_size, exl3, false, true, ops);
   }
+
+  // Pass 3: stream one shard at a time in ascending file-offset order with bounded staging + POSIX_FADV_DONTNEED.
+  Glm5NextStreamConfig scfg;
+  const unsigned hw = std::thread::hardware_concurrency();
+  scfg.num_workers = static_cast<int>(std::clamp(hw > 0 ? hw : 4u, 1u, 4u));
+  scfg.stage_bytes = size_t(16) << 20;
+  scfg.window_bytes = size_t(64) << 20;
+  detail::HipPinnedStages gpu_stages(scfg.num_workers, scfg.stage_bytes);
+  detail::HipDeviceStreamSink gpu_sink(scfg.num_workers);
+  const Glm5NextStreamStats st_stats = ExecuteGlm5NextStreamPlan(dir, ops, scfg, gpu_sink, &gpu_stages);
+
+  const auto t_done = std::chrono::steady_clock::now();
+  const double val_s = std::chrono::duration<double>(t_val - t_start).count();
+  const double alloc_s = std::chrono::duration<double>(t_alloc - t_val).count();
+  const double up_s = std::chrono::duration<double>(t_done - t_alloc).count();
+  const double gb = static_cast<double>(st_stats.bytes_read) / 1e9;
+  const double gbps = up_s > 1e-6 ? (gb / up_s) : 0.0;
+  std::fprintf(stderr,
+               "glm5next load: validate=%.2fs alloc=%.2fs upload=%.2fs (%.2f GB, %zu shards, %.2f GB/s, "
+               "workers=%d, max_fds=%zu, fadvise=%zu)\n",
+               val_s, alloc_s, up_s, gb, st_stats.shards_loaded, gbps, scfg.num_workers,
+               st_stats.max_open_shard_fds, st_stats.fadvise_dontneed_calls);
 
   return dw;
 }

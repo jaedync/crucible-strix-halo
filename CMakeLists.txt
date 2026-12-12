@@ -159,6 +159,12 @@ target_link_libraries(glm5next_pack_reader_test PRIVATE crucible_host Threads::T
 target_compile_options(glm5next_pack_reader_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME glm5next_pack_reader_test COMMAND glm5next_pack_reader_test)
 
+add_executable(glm5next_stream_loader_test tests/glm5next/test_glm5next_stream_loader.cc)
+target_include_directories(glm5next_stream_loader_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(glm5next_stream_loader_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(glm5next_stream_loader_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME glm5next_stream_loader_test COMMAND glm5next_stream_loader_test)
+
 # ---------------------------------------------------------------------------
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
