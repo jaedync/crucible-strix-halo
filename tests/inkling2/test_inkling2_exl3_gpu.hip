@@ -88,7 +88,28 @@ void TestExl3Draft(const fs::path& dir, const ink::Inkling2DeviceWeights& target
   }
 }
 
-void TestUpload(const fs::path& dir) {
+// Exercise both native expert layouts with the EXL3 projection path in one upload.
+void UseBlockExperts(std::map<std::string, RawTensor>& tensors, const ink::Inkling2Geometry& g) {
+  std::erase_if(tensors, [](const auto& t) { return t.first.find(".mlp.experts.") != std::string::npos; });
+  for (int l = 0; l < g.layers; ++l) {
+    const auto prefix = "model.llm.layers." + std::to_string(l) + ".mlp.experts.";
+    const bool nv = l < g.loop_end;
+    auto add = [&](std::string key, int rows, int cols) {
+      auto& values = tensors[key] = MakeZeros(nv ? "U8" : "F8_E4M3", {g.n_experts, rows, cols / (nv ? 2 : 1)});
+      auto& scales = tensors[key + "_scale"] = MakeZeros(nv ? "F8_E4M3" : "U8", {g.n_experts, rows, cols / (nv ? 16 : 32)});
+      std::fill(values.bytes.begin(), values.bytes.end(), nv ? 0x91 : 0x30);
+      std::fill(scales.bytes.begin(), scales.bytes.end(), nv ? 0x38 : 120);
+      if (nv) {
+        tensors[key + "_amax"] = MakeTensor<float>("F32", {g.n_experts}, std::vector<float>(g.n_experts, 1.f));
+        tensors[key + "_outer_scale_denominator"] = MakeTensor<float>("F32", {1}, {128.f});
+      }
+    };
+    add(prefix + "w13_weight", 2 * g.moe_inter, g.hidden);
+    add(prefix + "w2_weight", g.hidden, g.moe_inter);
+  }
+}
+
+void TestUpload(const fs::path& dir, bool hybrid) {
   auto g = ink::kInkling2Tiny;
   g.hidden = 128;
   g.head_dim = 64;
@@ -96,12 +117,23 @@ void TestUpload(const fs::path& dir) {
   g.moe_inter = 128;
   auto tensors = BuildSyntheticExl3Pack(g, true, 128);
   FillPack(tensors, g);
+  if (hybrid) UseBlockExperts(tensors, g);
   WriteSafetensors(dir / "model.safetensors", tensors);
   WriteIndex(dir, "model.safetensors", tensors);
   st::Checkpoint ck(dir.string());
   auto dw = ink::UploadInkling2Checkpoint(ck, g);
   assert(dw.quant_embed && dw.unembed.IsExl3() && dw.unembed.out_dim == 128);
-  for (auto& arena : dw.arena0_moe_layers) assert(arena.offset == arena.capacity);
+  for (int l = 0; l < g.layers; ++l) {
+    const auto& arena = dw.arena0_moe_layers[l];
+    const auto& layer = dw.layers[l];
+    assert(arena.offset == arena.capacity && layer.wq.IsExl3());
+    if (hybrid) {
+      assert(!layer.exl3_experts && arena.Contains(layer.block_gu.values) && arena.Contains(layer.block_down.values));
+      assert((layer.block_gu.outer != nullptr) == (l < g.loop_end));
+    } else {
+      assert(arena.Contains(layer.exl3_experts));
+    }
+  }
   assert(dw.arena1_attn_head.offset == dw.arena1_attn_head.capacity);
   assert(dw.arena2_small_embed.offset == dw.arena2_small_embed.capacity);
   const std::vector<int> prompt{7, 3, 6, 9, 1, 4, 7, 3, 5};
@@ -131,7 +163,9 @@ void TestUpload(const fs::path& dir) {
 int main() {
   const auto dir = fs::temp_directory_path() / ("inkling2-exl3-" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) return 1;
-  TestUpload(dir);
+  TestUpload(dir, false);
+  fs::create_directory(dir / "hybrid");
+  TestUpload(dir / "hybrid", true);
   fs::remove_all(dir);
-  std::puts("PASS: mixed K EXL3 checkpoint, exact FP32 and BF16 chunk parity");
+  std::puts("PASS: EXL3 and hybrid checkpoints, exact FP32 and BF16 chunk parity");
 }
