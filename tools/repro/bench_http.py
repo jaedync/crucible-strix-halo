@@ -19,7 +19,7 @@ VENDOR = {
     ("qwen4", True): (1.0, 0.95, 20, 0),
     ("qwen4", False): (0.7, 0.8, 20, 1.5),
     ("glm5", False): (1.0, 0.95, 0, 0),
-    ("flash-next", False): (0.7, 0.95, 0, 0),
+    ("flash-next", False): (0.7, 0.8, 20, 1.5),
 }
 
 

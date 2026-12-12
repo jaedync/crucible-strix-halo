@@ -57,7 +57,7 @@ For fixture tests only, `CRUCIBLE_BENCH_SYSFS` replaces `/sys`. The output ident
 | Qwen4, thinking | 1.0 | 0.95 | 20 | 0 | 7 |
 | Qwen4, thinking off | 0.7 | 0.80 | 20 | 1.5 | 7 |
 | GLM-5.3-Flash | 1.0 | 0.95 | 0 | 0 | 3 |
-| Qwen3.8-Flash-Next | 0.7 | 0.95 | 0 | 0 | 7 |
+| Qwen3.8-Flash-Next, thinking off | 0.7 | 0.80 | 20 | 1.5 | 7 |
 
 Greedy uses temperature 0, top-p 1, top-k 0 and presence penalty 0. Both policies use min-p 0, frequency penalty 0 and repetition penalty 1.
 The Qwen4 matrix includes both thinking settings. Select one with `--thinking on` or `--thinking off`.

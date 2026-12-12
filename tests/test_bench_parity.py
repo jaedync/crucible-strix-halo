@@ -15,7 +15,7 @@ from tools.repro import readme_rows
 
 @pytest.mark.parametrize("family,thinking,expected", [
     ("qwen4", True, (1, .95, 20, 0)), ("qwen4", False, (.7, .8, 20, 1.5)),
-    ("glm5", False, (1, .95, 0, 0)), ("flash-next", False, (.7, .95, 0, 0)),
+    ("glm5", False, (1, .95, 0, 0)), ("flash-next", False, (.7, .8, 20, 1.5)),
 ])
 def test_matrix(family, thinking, expected):
     fields = ("temperature", "top_p", "top_k", "presence_penalty")
