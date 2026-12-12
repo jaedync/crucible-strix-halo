@@ -827,8 +827,28 @@ __device__ __forceinline__ float QsaWaveMaxAbs(float v) {
   return m;
 }
 
-__device__ __forceinline__ float QsaSbyteToF32(uint32_t word, int byte_idx) {
-  return static_cast<float>(static_cast<int32_t>(word << (24 - byte_idx * 8)) >> 24);
+using QsaHalf2 = _Float16 __attribute__((ext_vector_type(2)));
+
+// Flipping each sign bit maps [-128,127] to [0,255]. Inserting those bytes
+// under 0x64 produces halves in [1024,1279] with unit spacing. The packed
+// subtraction is exact, including 0, before the one rounding by the scale.
+struct QsaQ8Bytes {
+  QsaHalf2 lo, hi;
+  __device__ __forceinline__ explicit QsaQ8Bytes(uint32_t word) {
+    const uint32_t u = word ^ 0x80808080u;
+    const QsaHalf2 bias = {1152, 1152};
+    lo = __builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - bias;
+    hi = __builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - bias;
+  }
+};
+
+__device__ __forceinline__ uint2 QsaQ8Unpack4(uint32_t word, QsaHalf2 scale) {
+  const QsaQ8Bytes q(word);
+  return {__builtin_bit_cast(uint32_t, q.lo * scale), __builtin_bit_cast(uint32_t, q.hi * scale)};
+}
+
+__device__ __forceinline__ uint2 QsaQ8Unpack4(uint32_t word, _Float16 scale) {
+  return QsaQ8Unpack4(word, QsaHalf2{scale, scale});
 }
 
 // Inline Q8_0-g32 head write (272 B/head: int8_t[256] followed by __half[8] scales).

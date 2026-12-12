@@ -647,16 +647,24 @@ __device__ __forceinline__ void QsaGqaSplitBodyQ8(const QsaArgs& a, float* parti
       const float vscale = __half2float(tile_mem.vs[t][grp]);
       float d = 0.f;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) d += qr[i] * QsaSbyteToF32(kr.x, i);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) d += qr[4 + i] * QsaSbyteToF32(kr.y, i);
+      for (int i = 0; i < 2; ++i) {
+        const QsaQ8Bytes k(i ? kr.y : kr.x);
+        d += qr[4 * i] * float(k.lo[0]);
+        d += qr[4 * i + 1] * float(k.lo[1]);
+        d += qr[4 * i + 2] * float(k.hi[0]);
+        d += qr[4 * i + 3] * float(k.hi[1]);
+      }
       d = WaveSum(d * kscale) * 0.0625f;
       const float mn = fmaxf(m, d), old = __expf(m - mn), e = __expf(d - mn);
       const float ev = e * vscale;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) acc[i] = acc[i] * old + ev * QsaSbyteToF32(vr.x, i);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) acc[4 + i] = acc[4 + i] * old + ev * QsaSbyteToF32(vr.y, i);
+      for (int i = 0; i < 2; ++i) {
+        const QsaQ8Bytes v(i ? vr.y : vr.x);
+        acc[4 * i] = acc[4 * i] * old + ev * float(v.lo[0]);
+        acc[4 * i + 1] = acc[4 * i + 1] * old + ev * float(v.lo[1]);
+        acc[4 * i + 2] = acc[4 * i + 2] * old + ev * float(v.hi[0]);
+        acc[4 * i + 3] = acc[4 * i + 3] * old + ev * float(v.hi[1]);
+      }
       l = l * old + e;
       m = mn;
     }

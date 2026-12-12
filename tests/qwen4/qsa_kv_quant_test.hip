@@ -58,6 +58,38 @@ int CountBitDiffs(const std::vector<T>& a, const std::vector<T>& b) {
   return diffs;
 }
 
+// Every byte value occurs in every position. Unequal neighbors catch byte swaps,
+// and the zero scale must retain the sign of negative products.
+__global__ void UnpackPairs(uint32_t* pairs) {
+  const unsigned t = threadIdx.x;
+  const uint32_t word = t | ((t ^ 0x55u) << 8) | ((255 - t) << 16) | ((t ^ 0xaau) << 24);
+  const _Float16 s = blockIdx.x ? (_Float16)0.0123f : (_Float16)0.0f;
+  const auto packed = QsaQ8Unpack4(word, s);
+  pairs[blockIdx.x * 512 + t * 2] = packed.x;
+  pairs[blockIdx.x * 512 + t * 2 + 1] = packed.y;
+}
+
+int TestUnpackPairs() {
+  auto* d = AllocZero<uint32_t>(1024);
+  UnpackPairs<<<2, 256>>>(d);
+  const auto got = CopyBack(d, 1024);
+  HIP_OK(hipFree(d));
+  std::vector<uint32_t> ref;
+  for (const _Float16 s : {(_Float16)0.0f, (_Float16)0.0123f}) {
+    for (int t = 0; t < 256; ++t) {
+      auto half_bits = [s](int i) -> uint32_t {
+        const _Float16 v = (_Float16)(i < 128 ? i : i - 256) * s;
+        return __builtin_bit_cast(uint16_t, v);
+      };
+      ref.push_back(half_bits(t) | (half_bits(t ^ 0x55) << 16));
+      ref.push_back(half_bits(255 - t) | (half_bits(t ^ 0xaa) << 16));
+    }
+  }
+  const int diffs = CountBitDiffs(got, ref);
+  std::printf("[packed Q8] pair_diffs=%d %s\n", diffs, diffs ? "FAIL" : "OK");
+  return diffs != 0;
+}
+
 void DequantQ8BufferToHalf(const std::vector<uint8_t>& q8, int ctx, std::vector<__half>& fp16_out) {
   fp16_out.resize((size_t)ctx * kKvHeads * kHeadDim);
   for (int p = 0; p < ctx; ++p) {
@@ -666,6 +698,7 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
 
 int main() {
   int failures = 0;
+  failures += TestUnpackPairs();
   failures += TestPrepQuantAndOutlierIsolation();
   // Decode Q8 parity + tail fusion (R=1..4, dense + sparse, suh on/off, pool bf16 on/off).
   failures += TestDecodeParity(1, 2503, false, true, kQsaKvLayoutQ8, 106);
@@ -681,6 +714,8 @@ int main() {
   failures += TestPrefillParity(16, 64, true, 301);
   failures += TestPrefillParity(16, 2500, true, 302);
   failures += TestPrefillParity(16, 2500, false, 303);
+  // A partial final tile leaves an odd key without a partner for the Q8 transpose.
+  failures += TestPrefillParity(9, 2048, true, 304);
   if (failures) {
     std::fprintf(stderr, "qsa_kv_quant_test: %d FAILED\n", failures);
     return 1;

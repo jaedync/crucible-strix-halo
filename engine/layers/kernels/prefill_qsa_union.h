@@ -140,14 +140,12 @@ __global__ void __launch_bounds__(256) QsaUnionFlashKernel(QsaPrefill a, QsaUnio
           const uint8_t* vh = reinterpret_cast<const uint8_t*>(q.c.v) + ((size_t)pos * kKvHeads + g) * kQsaQ8HeadBytes;
           const uint2 raw = *reinterpret_cast<const uint2*>(vh + d0);
           const _Float16 sc = static_cast<_Float16>(reinterpret_cast<const __half*>(vh + kHeadDim)[d0 >> 5]);
-          vt[d0 + 0][key] = static_cast<_Float16>(static_cast<int32_t>(raw.x << 24) >> 24) * sc;
-          vt[d0 + 1][key] = static_cast<_Float16>(static_cast<int32_t>(raw.x << 16) >> 24) * sc;
-          vt[d0 + 2][key] = static_cast<_Float16>(static_cast<int32_t>(raw.x << 8) >> 24) * sc;
-          vt[d0 + 3][key] = static_cast<_Float16>(static_cast<int32_t>(raw.x) >> 24) * sc;
-          vt[d0 + 4][key] = static_cast<_Float16>(static_cast<int32_t>(raw.y << 24) >> 24) * sc;
-          vt[d0 + 5][key] = static_cast<_Float16>(static_cast<int32_t>(raw.y << 16) >> 24) * sc;
-          vt[d0 + 6][key] = static_cast<_Float16>(static_cast<int32_t>(raw.y << 8) >> 24) * sc;
-          vt[d0 + 7][key] = static_cast<_Float16>(static_cast<int32_t>(raw.y) >> 24) * sc;
+          const auto a0 = QsaQ8Unpack4(raw.x, sc), a1 = QsaQ8Unpack4(raw.y, sc);
+          const uint4 pairs{a0.x, a0.y, a1.x, a1.y};
+          using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+          const auto h = __builtin_bit_cast(Half8, pairs);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) vt[d0 + k][key] = h[k];
         } else {
 #pragma unroll
           for (int k = 0; k < 8; ++k) vt[d0 + k][key] = (_Float16)0;
@@ -573,20 +571,8 @@ __device__ __forceinline__ void StageLoadQ8(StageQ8Buf<Vecs>& buf, __amdgpu_buff
   buf.sb = __builtin_amdgcn_raw_buffer_load_b32(rs, vsb, 0, 0);
 }
 __device__ __forceinline__ StageU4 QsaQ8Unpack8ToU4(uint32_t w0, uint32_t w1, _Float16 scale) {
-  typedef _Float16 H2 __attribute__((ext_vector_type(2)));
-  const H2 s2 = {scale, scale};
-  auto unpack4 = [&](uint32_t w, uint32_t& out0, uint32_t& out1) {
-    const H2 a = {static_cast<_Float16>(static_cast<int32_t>(w << 24) >> 24),
-                  static_cast<_Float16>(static_cast<int32_t>(w << 16) >> 24)};
-    const H2 b = {static_cast<_Float16>(static_cast<int32_t>(w << 8) >> 24),
-                  static_cast<_Float16>(static_cast<int32_t>(w) >> 24)};
-    out0 = __builtin_bit_cast(uint32_t, a * s2);
-    out1 = __builtin_bit_cast(uint32_t, b * s2);
-  };
-  uint32_t o0 = 0, o1 = 0, o2 = 0, o3 = 0;
-  unpack4(w0, o0, o1);
-  unpack4(w1, o2, o3);
-  return StageU4{o0, o1, o2, o3};
+  const uint2 a = QsaQ8Unpack4(w0, scale), b = QsaQ8Unpack4(w1, scale);
+  return StageU4{a.x, a.y, b.x, b.y};
 }
 template <int Vecs, int LoaderDims>
 __device__ __forceinline__ void StageStoreKQ8(_Float16 (*kst)[kStageKPad], const StageQ8Buf<Vecs>& buf,
