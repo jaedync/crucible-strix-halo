@@ -4,6 +4,7 @@
   readme_rows.py serve-cmd --ckpt DIR --pack {4.05,3.05} [--engine build/engine/crucible] [--port N]
   readme_rows.py rows --ckpt DIR --pack {4.05,3.05} --out DIR [--engine BIN] [--row ROW ...] [--runs 2]
   readme_rows.py rows --url http://127.0.0.1:PORT/v1 --kind {crucible,halogen,gufo} --out DIR [--row ROW ...] [--runs 2]
+  readme_rows.py matrix [--help]  # matched serial, speculative, greedy and sampled tests
   readme_rows.py table DIR/result.json [...]
 
 `rows` with --ckpt starts `crucible serve` in the settings of the README (4 sessions of 262,144 tokens, image input and
@@ -430,6 +431,7 @@ def do_table(args):
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("matrix", help="run bench_parity.py (plan only without --live)")
     s = sub.add_parser("serve-cmd", help="print the server command of the README settings")
     s.add_argument("--ckpt", required=True)
     s.add_argument("--pack", choices=sorted(SERVER_ENV), required=True)
@@ -454,6 +456,10 @@ def build_parser():
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "matrix":
+        from tools.repro import bench_parity
+        return bench_parity.main(argv[1:])
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.cmd == "rows" and bool(args.url) == bool(args.ckpt):
