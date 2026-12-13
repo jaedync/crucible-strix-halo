@@ -606,13 +606,13 @@ __global__ void __launch_bounds__(256) GdnKernel(Args args) {
 // The QSA geometry (heads, dims, RoPE, kSelBlocks) is in geometry.h.
 
 struct QsaCache {
-  __half* k;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1)
-  __half* v;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1)
+  __half* k;        // [ctx][2][256] (kv_layout==0) or byte buffer [ctx][2][272] (kv_layout==1 or 5)
+  __half* v;        // [ctx][2][256] (kv_layout==0), [ctx][2][272] (kv_layout==1), or [ctx][2][160] (kv_layout==5)
   float* ik_raw;    // [ctx][128], or a retained raw ring
   QsaPoolElem* ik_pool;  // [ceil(ctx/128)] tiles of 4096 FP32 or BF16 elements (cache_storage.h)
   int raw_slots = 0;  // zero keeps the full-prefix layout
   bool pool_bf16 = kQsaPoolBf16;  // runtime pool element format (cache_storage.h)
-  int kv_layout = kQsaKvLayoutFp16;  // 0: fp16 (512 B/head), 1: inline Q8_0-g32 (272 B/head)
+  int kv_layout = kQsaKvLayoutFp16;  // 0: fp16 (512/512 B), 1: Q8_0-g32 (272/272 B), 5: Q8_0 K / Q4_1 V (272/160 B)
 };
 
 // The unit of a pool load in the score kernels: one FP32 dim, or one word of two BF16 dims (CRUCIBLE_QSA_POOL_BF16).
@@ -885,14 +885,18 @@ __device__ __forceinline__ float QsaWaveMax(float v) {
 // Even channel j in bits 0..3, odd j+1 in bits 4..7. Wave32 == 32-element group (0 LDS, 0 barriers).
 __device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int g, int j, float val) {
   uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
-  const float vmin = QsaWaveMin(val);
-  const float vmax = QsaWaveMax(val);
+  // fminf/fmaxf drop NaN when paired with a finite lane; propagate any partial-wave NaN into scale_h and min_h.
+  const bool any_nan = __any(isnan(val)) != 0;
+  const float vmin = any_nan ? NAN : QsaWaveMin(val);
+  const float vmax = any_nan ? NAN : QsaWaveMax(val);
   const __half min_h = __float2half(vmin);
   const __half scale_h = __float2half((vmax - vmin) * (1.f / 15.f));
   const float mf = __half2float(min_h);
   const float df = __half2float(scale_h);
-  const float inv = df > 0.f ? (1.f / df) : 0.f;
-  const unsigned q = static_cast<unsigned>(static_cast<int>(fminf(fmaxf(rintf((val - mf) * inv), 0.f), 15.f)));
+  const float inv = (!any_nan && df > 0.f) ? (1.f / df) : 0.f;
+  const unsigned q = any_nan
+                         ? 0u
+                         : static_cast<unsigned>(static_cast<int>(fminf(fmaxf(rintf((val - mf) * inv), 0.f), 15.f)));
   const unsigned peer = __shfl_xor(q, 1);
   if ((j & 1) == 0) {
     dst[j >> 1] = static_cast<uint8_t>((q & 15u) | ((peer & 15u) << 4));
@@ -907,11 +911,12 @@ __device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int 
 // Wave32 == 32-element group on gfx1151, so per-group absmax uses 5 wave shuffles (0 LDS, 0 barriers).
 __device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g, int j, float val) {
   uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
-  const float amax = QsaWaveMaxAbs(val);
+  const bool any_nan = __any(isnan(val)) != 0;
+  const float amax = any_nan ? NAN : QsaWaveMaxAbs(val);
   const __half scale_h = __float2half(amax * (1.f / 127.f));
   const float scale = __half2float(scale_h);
-  const float inv = scale > 0.f ? (1.f / scale) : 0.f;
-  const float qf = fminf(fmaxf(rintf(val * inv), -127.f), 127.f);
+  const float inv = (!any_nan && scale > 0.f) ? (1.f / scale) : 0.f;
+  const float qf = any_nan ? 0.f : fminf(fmaxf(rintf(val * inv), -127.f), 127.f);
   reinterpret_cast<int8_t*>(dst)[j] = static_cast<int8_t>(static_cast<int>(qf));
   if ((j & 31) == 0) {
     reinterpret_cast<__half*>(dst + kHeadDim)[j >> 5] = scale_h;
