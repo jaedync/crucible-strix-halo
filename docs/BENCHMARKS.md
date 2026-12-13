@@ -21,6 +21,17 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.15: Qwen3.8-Flash-Next `4.05 bpw` `+29.1%` `C=8` and `+8.9%` `C=4` Sampled Decode (ROCm 10.2)
+
+As of `v0.44.15` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Qwen3.8-Flash-Next adds single-pass `LoadNT` INT8 WMMA hyper-connection decode (`hc_wmma2.h`), `R=9..32` wide-verify WMMA (`PrefillGemmOutKernel<1,2>`), default-on bitwise-equal `GdnVerifyKernel`, and `C=8` 16-row batched MTP (`938/938` zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are cumulative 2-round interleaved ABBA results against `v0.44.13` on `Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6`.
+
+| Flash-Next `4.05 bpw` workload (2-round ABBA) | `v0.44.13` | `v0.44.15` | Delta | Latency / notes |
+|---|---:|---:|---:|---|
+| `C=1` MTP-7 sampled | `71.19 tok/s` | `73.39 tok/s` | `+3.08%` | No-stall `39.36 -> 37.91 ms/pass` (`-3.69%`) |
+| `C=4` MTP-7 sampled | `118.16 tok/s` | `128.62 tok/s` | `+8.86%` | No-stall `73.10 -> 68.66 ms/pass` (`-6.08%`) |
+| `C=8` MTP-7 sampled | `119.12 tok/s` | `153.74 tok/s` | `+29.06%` | 16-row batched MTP (`accept 1.00 -> 1.79`) |
+| Cold prefill `16K` | `2,363.99 tok/s` | `2,368.76 tok/s` | `+0.20%` | Flat; `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity |
+
 ## Crucible v0.44.14: Inkling 2 Mini `B=8` Batched AR (`2.57x`) and `64K` Split-KV / Long-Context Prefill (ROCm 10.2)
 
 As of `v0.44.14` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini adds `B=1..8` multi-slot batched AR decode (`gpu_slot_batch.h`), tiled long full-attention, and `64K` split-KV attention (`gpu_attention_flash.h`) with `99/99` zero-spill kernels across ROCm 7.2 and 10.2. All measurements ran live on unmodified `crucible serve` against the shipped `v0.44.13` ROCm 10.2 plugin on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
