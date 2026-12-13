@@ -143,9 +143,20 @@ inline std::vector<uint8_t> TransposePrep(const uint8_t* data, size_t d, size_t 
   return out;
 }
 
+// The fast gate reads float4 vectors. Round each row, not just the buffer base.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr size_t GateRowStride(int hidden, int rank) {
+  // The two positive int dimensions and two inverse norms fit in 64-bit size_t.
+  return (size_t(hidden) + size_t(rank) + 2 + 3) & ~size_t(3);
+}
+
 inline size_t PrepScratchElements(const Inkling2Geometry& g, size_t rows) {
-  // Three message branches need a vector, two inverse norms and a rank projection each.
-  const size_t stride = CheckedAddBytes(CheckedAddBytes(g.hidden, g.loop_gate_rank), 2);
+  if (g.hidden <= 0 || g.loop_gate_rank <= 0 || g.n_experts <= 0) {
+    throw std::invalid_argument("inkling2: invalid gate scratch dimensions");
+  }
+  const size_t stride = GateRowStride(g.hidden, g.loop_gate_rank);
   return CheckedMulBytes(rows, std::max(size_t(g.n_experts), CheckedMulBytes(3, stride)));
 }
 

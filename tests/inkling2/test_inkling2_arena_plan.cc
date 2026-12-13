@@ -239,6 +239,27 @@ static void TestVerifyPrefix() {
   }
 }
 
+static void TestGateScratchAlignment() {
+  for (auto g : {kInkling2Mini, kInkling2Tiny}) {
+    for (int rank : {1, 2, 3, 4, 8, 63, 64, 65}) {
+      g.loop_gate_rank = rank;
+      const size_t payload = size_t(g.hidden) + 2 + rank;
+      const size_t stride = GateRowStride(g.hidden, rank);
+      assert(stride >= payload && stride - payload < 4);
+      assert((stride * sizeof(float)) % 16 == 0);
+      for (size_t rows : {1, 3, 17, 512}) {
+        assert(PrepScratchElements(g, rows) == 3 * rows * stride);
+      }
+    }
+    auto invalid = g;
+    invalid.loop_gate_rank = -1;
+    AssertThrows<std::invalid_argument>([&] { (void)PrepScratchElements(invalid, 1); });
+    g.n_experts = 4 * (g.hidden + 2 + g.loop_gate_rank);
+    assert(PrepScratchElements(g, 3) == 3 * size_t(g.n_experts));
+    AssertThrows<std::overflow_error>([&] { (void)PrepScratchElements(g, std::numeric_limits<size_t>::max()); });
+  }
+}
+
 static void TestPrepStorage() {
   auto g = kInkling2Mini;
   const size_t fp32 = PlanSmallEmbedArenaBytes(g, 6);
@@ -336,6 +357,7 @@ int main() {
   TestAttentionSpans();
   TestAttentionStorage();
   TestExpertGroupBounds();
+  TestGateScratchAlignment();
   TestPrepStorage();
   TestVerifyPrefix();
   TestExl3ChunkRows();

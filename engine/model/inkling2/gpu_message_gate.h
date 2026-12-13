@@ -14,7 +14,7 @@ __device__ __forceinline__ float PrepValue(DevicePrepMatrix m, size_t i) {
 
 // The three projections run concurrently. Each row holds m, inv_h, inv_m and z.
 __device__ __forceinline__ float* GateRow(const InklingAttnPrepParams& p, int b, int t) {
-  return p.scratch + (size_t(b) * p.n_tokens + t) * (p.hidden + 2 + p.rank);
+  return p.scratch + (size_t(b) * p.n_tokens + t) * GateRowStride(p.hidden, p.rank);
 }
 
 __device__ __forceinline__ void StageGate(const InklingAttnPrepParams& p, int b, int t,
@@ -124,6 +124,8 @@ __global__ void __launch_bounds__(32) InklingMsgGateApplyBf16Kernel(InklingAttnP
       s_z[a][rr] = GateRow(p, b, first + a)[d + 2 + rr];
     }
   }
+  // Tail lanes can supply z values for other columns. Synchronize before they exit.
+  __syncthreads();
   const int col = i2 * 2;
   if (col >= d) return;
 
