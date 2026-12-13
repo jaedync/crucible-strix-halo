@@ -114,6 +114,10 @@ void LaunchLinRingRowsModular(int R, bool wide, bool front, int grid, const LinJ
       }
     }
   };
+  if (!wide && front && R > ring_rows::kRingChunkRows && R <= ring_rows::kRingRowsMax) {
+    LinRingRowsDyn32Kernel<true><<<grid, 320, 0, stream>>>(jobs, items, nitems, out, R);
+    return;
+  }
   for (int row_off = 0; row_off < R; row_off += ring_rows::kRingChunkRows) {
     const int n = (R - row_off < ring_rows::kRingChunkRows) ? (R - row_off) : ring_rows::kRingChunkRows;
     if (front) launch_chunk.template operator()<true>(n, row_off);
