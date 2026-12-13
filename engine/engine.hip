@@ -2053,6 +2053,10 @@ class Engine {
       if (hc.q8.fn)
         qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, last, 1, x_, nullptr, hcw_);
       else
+#else
+      if (hc.q8.fn && !NumericsExact())
+        HcQ8Launch(hc.M, hc.w1, last, 1, x_, nullptr, hcw_, hc.q8);
+      else
 #endif
       HcW2Launch(hc.fn, hc.fnf, hc.M, hc.up, hc.upf, hc.w1, last, 1, x_, nullptr, hcw_, ++hcw_epoch_, hc.q8);
     } else {
@@ -3176,6 +3180,13 @@ class Engine {
       }
       if (hc.q8.fn && !NumericsExact() && R > kHcWRowsMax && R <= kPackedRows) {
         HcQ8Wmma32Launch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8);
+        return;
+      }
+#else
+      if (hc.q8.fn && !NumericsExact() && R <= kPackedRows) {
+        const bool pub_dots = (R == 1) || !is_hcm;
+        const bool pub_mix = (R == 1);
+        HcQ8Launch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8, pub_dots, pub_mix);
         return;
       }
 #endif

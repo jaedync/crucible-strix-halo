@@ -201,6 +201,10 @@
       if (hc.q8.fn)
         qwen4::LaunchHcQ8Rows(hc.q8,hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_);
       else
+#else
+      if (hc.q8.fn && !NumericsExact() && n <= kPackedRows)
+        HcQ8Launch(hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_,hc.q8);
+      else
 #endif
       for (int o=0;o<n;o+=kHcWRows)
         HcW2Launch(hc.fn,hc.fnf,hc.M,hc.up,hc.upf,hc.w1,hc_src+size_t(o)*kWide,std::min(kHcWRows,n-o),
