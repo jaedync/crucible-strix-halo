@@ -3,6 +3,33 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.16 (2026-12-13)
+
+Release v0.44.16 delivers automatic `3.36x` multi-stream Inkling 2 Mini serving for standard OpenAI clients (`130.12 tok/s` greedy and `118.63 tok/s` `T=1.0` at `B=8` with no `"spec": 0` flag needed, `99/99` zero-spill kernels) and enables BF16 GDN recurrent state storage by default on Qwen4-35B-A3B (`+8.31%` at `C=16` to `449.36 tok/s`, peak `450.01 tok/s`, `128/128` top-1 agreement, `6/6` `32K`/`128K` needles, `1,159/1,159` zero-spill kernels).
+
+### Inkling 2 Mini automatic multi-stream batched AR for standard OpenAI clients (`inkling2_ffi.hip`)
+
+- Routed concurrent non-DFlash `VerifyStep` and `Step` requests (`B = 2..8`) into `RunInkling2SlotBatchTu`, synchronizing `stream_` once and resetting auto-attached `DSpark` `mtp_state` cleanly before batched AR entry.
+- Standard OpenAI clients hitting `--streams 8` now reach full batched AR automatically without sending `"spec": 0` or `--packed-op step`, while solo `B = 1` keeps full `DSpark` speculation and explicit `--dflash` remains on serial DFlash.
+- Live 2-round interleaved ABBA vs `v0.44.14` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (ROCm 10.2, `performance` profile, `--streams 8`, standard OpenAI JSON):
+  - `B=8` OpenAI greedy: `38.69 -> 130.12 tok/s` (`+236.30%`, `3.36x`).
+  - `B=8` OpenAI sampled (`T=1.0`): `35.66 -> 118.63 tok/s` (`+232.62%`, `3.33x`).
+  - `B=1` solo DSpark greedy (`34.38 -> 34.33 tok/s`), `B=1` solo DSpark sampled (`30.62 -> 30.63 tok/s`), and `B=1` solo `--dflash` greedy (`57.06 -> 57.08 tok/s`) stay flat.
+- Verified with `99/99` zero-spill ROCm 10.2 kernels, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity including `B=1 -> B=4 -> mid-flight B=1->B=4->B=1 -> fresh B=1` transitions, `7/7` ASan+UBSan Inkling 2 CPU tests, and `4/4` Inkling 2 GPU tests.
+
+### Qwen4-35B-A3B BF16 GDN recurrent state storage default-on (`gdn_state_bf16.h`, `numerics.h`, `switches.h`)
+
+- Enabled `CRUCIBLE_GDN_STATE_BF16` by default (`"auto"`) on Qwen4 in numerics B, halving GDN recurrent state traffic (`67.1 -> 33.6 MB/layer` at `C=16`) while keeping FP32 register math. `CRUCIBLE_EXACT=1` forces FP32 unconditionally, Flash-Next stays FP32 by default (opt-in via `=1`), `CRUCIBLE_GDN_STATE_BF16=0` restores FP32 explicitly, and `state_epoch` isolates existing on-disk conversation caches cleanly.
+- Quality audit on `Qwen4-35B-A3B-exl3-4.08bpw-hq` (FP32 reference vs BF16 GDN state):
+  - 64-position teacher-forced KL(`P_fp32 || P_bf16`): `short_256` `kl_mean = 0.000201`, `kl_median = 0.0000154`, `kl_p95 = 0.00117`, `64/64` (`100.0%`) top-1 agreement; `long_4k` `kl_mean = 0.000115`, `kl_median = 0.0000144`, `kl_p95 = 0.00020`, `64/64` (`100.0%`) top-1 agreement.
+  - Needle retrieval (`0.15`, `0.50`, `0.85` depths): `32K` (`31,191` tok) `3/3` (`100%`), `128K` (`124,612` tok) `3/3` (`100%`).
+- 2-round interleaved ABBA vs FP32 GDN state on `Qwen4-35B-A3B-exl3-4.08bpw-hq` (ROCm 10.2, `performance` profile):
+  - `C=16` sampled MTP-7: `414.89 -> 449.36 tok/s` (`+8.31%`, peak `450.01 tok/s`; no-stall `60.52 -> 57.85 ms/pass`, `-4.42%`).
+  - `C=12` sampled MTP-7: no-stall `56.34 -> 54.66 ms/pass` (`-2.98%`; default-unset live verify `379.39 tok/s`, `54.07 ms/pass`).
+  - `C=1` sampled MTP-7: `107.23 -> 110.47 tok/s` (`+3.02%`, `-1.7 W`; default-unset live verify `110.69 tok/s`).
+  - `16K` cold prefill: `4,433.2 -> 4,490.0 tok/s` (`+1.28%`; default-unset live verify `4,537.59 tok/s`).
+- Verified with `1,159/1,159` zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity, ASan+UBSan `gdn_bf16_state_test`, and switch/state-epoch test suite.
+
 ## v0.44.15 (2026-12-13)
 
 Release v0.44.15 lifts Qwen3.8-Flash-Next `4.05 bpw` decode and multi-stream serving across `C=1`, `C=4`, and `C=8` (`libcrucible_flashnext.so`, `938/938` zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity): `C=8` concurrent sampled MTP-7 reaches `153.74 tok/s` (`+29.06%` vs `v0.44.13`, acceptance `1.00 -> 1.79`), `C=4` sampled MTP-7 reaches `128.62 tok/s` (`+8.86%`, no-stall `73.10 -> 68.66 ms/pass`, `-6.08%`), and `C=1` sampled MTP-7 reaches `73.39 tok/s` (`+3.08%`, no-stall `39.36 -> 37.91 ms/pass`, `-3.69%`), while keeping `16K` cold prefill at `2,368.76 tok/s`.
