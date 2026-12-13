@@ -21,6 +21,18 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.17: Inkling 2 Mini `+19.3%` `B=8` OpenAI Decode (`156.3 tok/s`) and `101.5 tok/s` `--dflash` (ROCm 10.2)
+
+As of `v0.44.17` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini fuses all five per-slot decode loops (`1,920 -> 240` launches/step), enables bitwise-exact `LoadNT` (`CACHE=4`) EXL3 streaming loads plus single-barrier `DevAttnResMixFused`, and adds numerics-B split-K=4 `wo` (`107/107` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve` against shipped `v0.44.16` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
+
+| Inkling 2 Mini `SAGE 4.09` workload (2-round ABBA) | `v0.44.16` | `v0.44.17` | Delta | Power / notes |
+|---|---:|---:|---:|---|
+| `B=8` default OpenAI greedy (no `"spec"`) | `128.68 tok/s` | `153.43 tok/s` | `+19.23%` | `101.6 -> 111.1 W`; bit-exact under `CRUCIBLE_EXACT=1` |
+| `B=8` default OpenAI `T=1.0` (no `"spec"`) | `130.99 tok/s` | `156.32 tok/s` | `+19.34%` | `101.6 -> 114.2 W`; bit-exact under `CRUCIBLE_EXACT=1` |
+| `B=1` `--dflash` (`spec=7`, math + code) | `98.64 tok/s` | `101.45 tok/s` | `+2.85%` | `97.7 -> 98.8 W`; bit-exact under `CRUCIBLE_EXACT=1` |
+| `B=1` AR greedy (`spec=0`) | `48.53 tok/s` | `49.23 tok/s` | `+1.45%` | `78.9 -> 79.7 W` (split-K=4 `wo` in numerics B) |
+| Cold prefill `4K` / `16K` / `32K` | `814.97 / 748.53 / 674.36` | `811.88 / 747.72 / 674.66` | `-0.38% / -0.11% / +0.05%` | Flat; `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity |
+
 ## Crucible v0.44.16: Inkling 2 Mini Default OpenAI `B=8` (`3.36x`) and Qwen4 BF16 GDN State (`+8.3%` `C=16`, `449.4 tok/s`) (ROCm 10.2)
 
 As of `v0.44.16` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini routes concurrent standard OpenAI requests (`B=2..8`) directly into batched AR with no `"spec": 0` flag needed (`99/99` zero-spill, `8/8` `CRUCIBLE_EXACT=1` parity across `B=1 -> B=4 -> B=1` transitions), and Qwen4-35B-A3B enables BF16 GDN recurrent state storage by default in numerics B (`1,159/1,159` zero-spill, `kl_mean = 0.000115..0.000201`, `128/128` top-1 agreement, `6/6` `32K`/`128K` needles, `9/9` `CRUCIBLE_EXACT=1` parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve`.

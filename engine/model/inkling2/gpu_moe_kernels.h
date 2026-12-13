@@ -52,6 +52,36 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
   }
 }
 
+__global__ void __launch_bounds__(256) InklingPostAttnConvResidualSlotsKernel(
+    const float* __restrict__ o_lin, const float* __restrict__ post_attn_conv,
+    SlotBatchPtrs8 conv_attn_rings, const float* __restrict__ block_residual,
+    int n_slots, int hidden, int sconv_k, bool is_boundary,
+    float* __restrict__ residual_out) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int b = blockIdx.y;
+  if (c >= hidden || b >= n_slots) return;
+  float* conv_attn_ring = conv_attn_rings.ptr[b];
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_attn_conv + size_t(c) * size_t(sconv_k);
+  const size_t idx = size_t(b) * size_t(hidden) + size_t(c);
+  const float x0 = o_lin[idx];
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = conv_attn_ring[size_t(hist_len - lag) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  residual_out[idx] = is_boundary ? y : (block_residual[idx] + y);
+  if (hist_len > 0) {
+    for (int i = 0; i + 1 < hist_len; ++i) {
+      conv_attn_ring[size_t(i) * size_t(hidden) + size_t(c)] =
+          conv_attn_ring[size_t(i + 1) * size_t(hidden) + size_t(c)];
+    }
+    conv_attn_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 7: Two waves per workgroup give Mini 64 independent router workgroups.
 // Each lane retains the original stride and FP32 accumulation order.
@@ -295,6 +325,35 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
 }
 
+__global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
+    const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
+    SlotBatchPtrs8 conv_mlp_rings, const float* __restrict__ residual,
+    int n_slots, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int b = blockIdx.y;
+  if (c >= hidden || b >= n_slots) return;
+  float* conv_mlp_ring = conv_mlp_rings.ptr[b];
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
+  const size_t idx = size_t(b) * size_t(hidden) + size_t(c);
+  const float x0 = mlp_accum[idx];
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = conv_mlp_ring[size_t(hist_len - lag) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  h_out[idx] = DevMaybeBf16(residual[idx] + y, bf16_act);
+  if (hist_len > 0) {
+    for (int i = 0; i + 1 < hist_len; ++i) {
+      conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =
+          conv_mlp_ring[size_t(i + 1) * size_t(hidden) + size_t(c)];
+    }
+    conv_mlp_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 9: InklingFinalAttnResNormKernel + InklingLogitSoftcapKernel
 // ---------------------------------------------------------------------------
@@ -442,8 +501,8 @@ __global__ void __launch_bounds__(256) InklingExl3GemvKernel(crucible::LinJob jo
   extern __shared__ uint32_t xs[];
   const int blk = blockIdx.x;
   const crucible::GemvItem item{0, 0, blk * 8, 8};
-  // All inputs are a multiple of 128, hence the scheduled loop has a full prefetch group.
-  job.cache_policy = 0;
+  // Non-temporal streaming weight loads (cache_policy = 4) are bitwise identical to 0.
+  job.cache_policy = 4;
   constexpr int kMaxK = (R > 4) ? kExl3Row8MaxK : crucible::kMaxWideDecodeK;
   crucible::DispatchLinGemv<R, 0, kMaxK, false, true>(job.K, job, item, xs);
   __syncthreads();

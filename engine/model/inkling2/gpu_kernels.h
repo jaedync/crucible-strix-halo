@@ -183,6 +183,7 @@ __device__ __forceinline__ void DevAttnResMixFused(
   const int wave = tid >> 5, lane = tid & 31;
   const int n_src = n_blocks + 1;
   const float scale = rsqrtf(float(hidden));
+  // Accumulate all n_src wave sums before a single barrier (exact same FP32 lane/wave order).
   for (int s = 0; s < n_src; ++s) {
     const float* sp = (s < n_blocks)
                           ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
@@ -196,24 +197,23 @@ __device__ __forceinline__ void DevAttnResMixFused(
     const float w_sq = crucible::WaveSum(sq);
     const float w_dot = crucible::WaveSum(dot);
     if (lane == 0) {
-      s_red[wave] = w_sq;
-      s_red[8 + wave] = w_dot;
+      s_red[s * 16 + wave] = w_sq;
+      s_red[s * 16 + 8 + wave] = w_dot;
     }
-    __syncthreads();
-    if (tid == 0) {
+  }
+  __syncthreads();
+  if (tid == 0) {
+    for (int s = 0; s < n_src; ++s) {
       float t_sq = 0.0f, t_dot = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) {
-        t_sq += s_red[w];
-        t_dot += s_red[8 + w];
+        t_sq += s_red[s * 16 + w];
+        t_dot += s_red[s * 16 + 8 + w];
       }
       const float iv = rsqrtf(t_sq / float(hidden) + eps);
       s_inv[s] = iv;
       s_p[s] = t_dot * iv * scale;
     }
-    __syncthreads();
-  }
-  if (tid == 0) {
     float max_s = s_p[0];
     for (int s = 1; s < n_src; ++s) max_s = fmaxf(max_s, s_p[s]);
     float sum_e = 0.0f;
@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   float* s_h = smem;
   float* s_m = smem + hidden;
 
-  __shared__ float s_red[16];
+  __shared__ float s_red[kMaxAttnResBlocks * 16];
   __shared__ float s_inv[kMaxAttnResBlocks];
   __shared__ float s_p[kMaxAttnResBlocks];
 
@@ -728,6 +728,301 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
       }
     }
     const size_t oidx = (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(head_dim) + size_t(tid);
+    const float gated = (out_v / sum_e) * DevSigmoid(gate_lin[oidx]);
+    attn_gated_out[oidx] = DevMaybeBf16(gated, bf16_act);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-slot fused per-slot kernels for B = 2..8 batched decode (bit-exact to B = 1)
+// ---------------------------------------------------------------------------
+inline constexpr int kMaxSlotBatch = 8;
+
+struct SlotBatchPtrs8 {
+  float* ptr[kMaxSlotBatch];
+};
+
+struct SlotBatchMeta8 {
+  int pos[kMaxSlotBatch];
+  int kv_cap[kMaxSlotBatch];
+};
+
+__global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
+    const float* __restrict__ k_lin_base, const float* __restrict__ v_lin_base,
+    const float* __restrict__ k_in_base, const float* __restrict__ v_in_base,
+    const float* __restrict__ k_sconv_w, const float* __restrict__ k_sconv_dyn,
+    const float* __restrict__ v_sconv_w, const float* __restrict__ v_sconv_dyn,
+    SlotBatchPtrs8 conv_k_rings, SlotBatchPtrs8 conv_v_rings,
+    SlotBatchPtrs8 kv_k_dsts, SlotBatchPtrs8 kv_v_dsts,
+    SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
+    int kv_heads, int head_dim, int hidden, int sconv_k, bool is_full,
+    float qk_l2_clip, float eps, bool bf16_act) {
+  const int h = blockIdx.x;
+  const int b = blockIdx.y;
+  if (h >= kv_heads || b >= n_slots) return;
+  const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
+  const int kv_cap = meta.kv_cap[b];
+  const int kv_dim = kv_heads * head_dim;
+  const float* k_lin = k_lin_base + size_t(b) * size_t(kv_dim);
+  const float* v_lin = v_lin_base + size_t(b) * size_t(kv_dim);
+  const float* k_in = k_in_base + size_t(b) * size_t(hidden);
+  const float* v_in = v_in_base + size_t(b) * size_t(hidden);
+  float* conv_k_ring = conv_k_rings.ptr[b];
+  float* conv_v_ring = conv_v_rings.ptr[b];
+  float* kv_k_dst = kv_k_dsts.ptr[b];
+  float* kv_v_dst = kv_v_dsts.ptr[b];
+  const int tid = threadIdx.x;
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+
+  __shared__ float s_dyn_k[kMaxSconvK];
+  __shared__ float s_dyn_v[kMaxSconvK];
+  __shared__ float s_red[8];
+
+  if (is_full) {
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    for (int idx = wave; idx < 2 * sconv_k; idx += 8) {
+      const bool is_v = idx >= sconv_k;
+      const int lag = is_v ? (idx - sconv_k) : idx;
+      const float* wp = (is_v ? v_sconv_dyn : k_sconv_dyn) + size_t(h * sconv_k + lag) * size_t(hidden);
+      const float* xin = is_v ? v_in : k_in;
+      float acc = 0.0f;
+      for (int i = lane; i < hidden; i += 32) acc += xin[i] * wp[i];
+      acc = crucible::WaveSum(acc);
+      if (lane == 0) {
+        if (is_v) s_dyn_v[lag] = acc;
+        else s_dyn_k[lag] = acc;
+      }
+    }
+    __syncthreads();
+  }
+
+  float kval = 0.0f, vval = 0.0f;
+  const int c = h * head_dim + tid;
+  if (tid < head_dim) {
+    const float xk0 = k_lin[size_t(c)];
+    const float xv0 = v_lin[size_t(c)];
+    if (is_full) {
+      const float inv_norm = rsqrtf(float(2 * sconv_k + 1));
+      float acc_k = xk0 * (k_sconv_w[size_t(c)] + s_dyn_k[0]);
+      float acc_v = xv0 * (v_sconv_w[size_t(c)] + s_dyn_v[0]);
+      for (int lag = 1; lag < sconv_k; ++lag) {
+        const float xkl = conv_k_ring[size_t(hist_len - lag) * size_t(kv_dim) + size_t(c)];
+        const float xvl = conv_v_ring[size_t(hist_len - lag) * size_t(kv_dim) + size_t(c)];
+        acc_k += xkl * (k_sconv_w[size_t(lag) * size_t(kv_dim) + size_t(c)] + s_dyn_k[lag]);
+        acc_v += xvl * (v_sconv_w[size_t(lag) * size_t(kv_dim) + size_t(c)] + s_dyn_v[lag]);
+      }
+      kval = (acc_k + xk0) * inv_norm;
+      vval = (acc_v + xv0) * inv_norm;
+    } else {
+      const float inv_norm = rsqrtf(float(sconv_k + 1));
+      const float* wk = k_sconv_w + size_t(c) * size_t(sconv_k);
+      const float* wv = v_sconv_w + size_t(c) * size_t(sconv_k);
+      float acc_k = xk0 * wk[sconv_k - 1];
+      float acc_v = xv0 * wv[sconv_k - 1];
+      for (int lag = 1; lag < sconv_k; ++lag) {
+        const float xkl = conv_k_ring[size_t(hist_len - lag) * size_t(kv_dim) + size_t(c)];
+        const float xvl = conv_v_ring[size_t(hist_len - lag) * size_t(kv_dim) + size_t(c)];
+        acc_k += xkl * wk[sconv_k - 1 - lag];
+        acc_v += xvl * wv[sconv_k - 1 - lag];
+      }
+      kval = (acc_k + xk0) * inv_norm;
+      vval = (acc_v + xv0) * inv_norm;
+    }
+
+    if (hist_len > 0) {
+      for (int i = 0; i + 1 < hist_len; ++i) {
+        conv_k_ring[size_t(i) * size_t(kv_dim) + size_t(c)] =
+            conv_k_ring[size_t(i + 1) * size_t(kv_dim) + size_t(c)];
+        conv_v_ring[size_t(i) * size_t(kv_dim) + size_t(c)] =
+            conv_v_ring[size_t(i + 1) * size_t(kv_dim) + size_t(c)];
+      }
+      conv_k_ring[size_t(hist_len - 1) * size_t(kv_dim) + size_t(c)] = xk0;
+      conv_v_ring[size_t(hist_len - 1) * size_t(kv_dim) + size_t(c)] = xv0;
+    }
+  }
+
+  const float k_sq = crucible::BlockSum<256>(tid < head_dim ? kval * kval : 0.0f, s_red);
+  const float v_sq = crucible::BlockSum<256>(tid < head_dim ? vval * vval : 0.0f, s_red);
+  if (tid < head_dim) {
+    const float k_mult = fminf(1.0f, qk_l2_clip / (sqrtf(k_sq) + 1e-6f));
+    const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
+    const int idx = is_full ? pos : (pos % kv_cap);
+    kv_k_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(kval * k_mult, bf16_act);
+    kv_v_dst[size_t(idx) * size_t(kv_dim) + size_t(c)] = DevMaybeBf16(vval * v_inv, bf16_act);
+  }
+}
+
+__global__ void __launch_bounds__(256) InklingQRelClipSlotsKernel(
+    float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
+    const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
+    const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
+    SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
+    int q_heads, int head_dim, int d_rel, int rel_ext, int hidden, bool is_full,
+    float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
+    float* __restrict__ bias_table, float* __restrict__ sinks) {
+  const int h = blockIdx.x;
+  const int b = blockIdx.y;
+  if (h >= q_heads || b >= n_slots) return;
+  const int tid = threadIdx.x;
+  const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
+  const float tau = is_full ? (1.0f + alpha * logf(fmaxf(1.0f, float(pos + 1) / n_floor))) : 1.0f;
+
+  __shared__ float s_red[8];
+  __shared__ float s_rel[32];
+
+  float* qh = q_lin + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(head_dim);
+  const float* qsh = q_clip_s + size_t(h) * size_t(head_dim);
+  float qv = 0.0f;
+  if (tid < head_dim) qv = qh[tid] * qsh[tid];
+  const float q_sq = crucible::BlockSum<256>(tid < head_dim ? qv * qv : 0.0f, s_red);
+  if (tid < head_dim) {
+    const float q_mult = fminf(1.0f, qk_l2_clip / (sqrtf(q_sq) + 1e-6f)) * tau;
+    qh[tid] = DevMaybeBf16(qv * q_mult, bf16_act);
+  }
+
+  const float* rh = rel_lin + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(d_rel);
+  const float* rsh = rel_clip_s + size_t(h) * size_t(d_rel);
+  float rv = 0.0f;
+  if (tid < d_rel) rv = rh[tid] * rsh[tid];
+  const float r_sq = crucible::BlockSum<256>(tid < d_rel ? rv * rv : 0.0f, s_red);
+  if (tid < d_rel) {
+    const float r_mult = fminf(1.0f, rel_l2_clip / (sqrtf(r_sq) + 1e-6f)) * tau;
+    s_rel[tid] = rv * r_mult;
+  }
+  __syncthreads();
+
+  float* bt = bias_table + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
+  for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
+    float acc = 0.0f;
+    for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
+    bt[dist] = acc;
+  }
+
+  const float* qin_t = q_in + size_t(b) * size_t(hidden);
+  const float* sw = sink_proj + size_t(h) * size_t(hidden);
+  float sink_dot = 0.0f;
+  for (int i = tid; i < hidden; i += 256) sink_dot += qin_t[i] * sw[i];
+  const float sink_val = crucible::BlockSum<256>(sink_dot, s_red);
+  if (tid == 0) sinks[size_t(b) * size_t(q_heads) + size_t(h)] = sink_val;
+}
+
+template <bool Mini>
+__global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
+    const float* __restrict__ q, SlotBatchPtrs8 kv_ks, SlotBatchPtrs8 kv_vs,
+    const float* __restrict__ bias_table, const float* __restrict__ sinks,
+    const float* __restrict__ gate_lin,
+    SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
+    int q_heads, int kv_heads, int head_dim, int rel_ext, int sliding_window,
+    bool is_full, bool bf16_act, float* __restrict__ attn_gated_out) {
+  const int h = blockIdx.x;
+  const int b = blockIdx.y;
+  if (h >= q_heads || b >= n_slots) return;
+
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int gqa = q_heads / kv_heads;
+  const int kvh = h / gqa;
+  const int kv_dim = kv_heads * head_dim;
+  const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
+  const int kv_cap = meta.kv_cap[b];
+  const float* kv_k = kv_ks.ptr[b];
+  const float* kv_v = kv_vs.ptr[b];
+  const int k_start = is_full ? 0 : (pos - sliding_window + 1 > 0 ? pos - sliding_window + 1 : 0);
+  const int n_keys = pos - k_start + 1;
+  const float inv_sqrt_hd = rsqrtf(float(head_dim));
+
+  __shared__ float s_q[kMaxHeadDim];
+  __shared__ float s_m[8];
+  __shared__ float s_l[8];
+  __shared__ float s_o[8][kMaxHeadDim];
+
+  const float* qh = q + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(head_dim);
+  if (tid < head_dim) s_q[tid] = qh[tid];
+  __syncthreads();
+
+  const float* bt = bias_table + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
+  if constexpr (Mini) {
+    const float4 query = make_float4(s_q[lane], s_q[lane + 32], s_q[lane + 64], s_q[lane + 96]);
+    const size_t stride = 8 * size_t(kv_dim);
+    AttentionWave a{};
+    for (int pk = k_start + wave; pk <= pos;) {
+      const auto run = AttentionSpan(pk, pos, pos + 1, kv_cap, is_full, false);
+      const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
+      const float* k = kv_k + offset;
+      const float* v = kv_v + offset;
+      int i = 0;
+      for (; i + 4 <= run.keys; i += 4) {
+        AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
+      }
+      for (; i < run.keys; ++i) {
+        AttendKeys<1>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
+      }
+      pk += run.keys * 8;
+    }
+    if (!lane) {
+      s_m[wave] = a.peak;
+      s_l[wave] = a.sum;
+    }
+    s_o[wave][4 * lane] = a.output.x;
+    s_o[wave][4 * lane + 1] = a.output.y;
+    s_o[wave][4 * lane + 2] = a.output.z;
+    s_o[wave][4 * lane + 3] = a.output.w;
+  } else {
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int j = wave; j < n_keys; j += 8) {
+      const int pk = k_start + j;
+      const size_t k_idx = size_t(is_full ? pk : (pk % kv_cap));
+      const float* kh = kv_k + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const float* vh = kv_v + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      float dot = 0.0f;
+      if (lane < head_dim) dot += s_q[lane] * kh[lane];
+      if (lane + 32 < head_dim) dot += s_q[lane + 32] * kh[lane + 32];
+      if (lane + 64 < head_dim) dot += s_q[lane + 64] * kh[lane + 64];
+      if (lane + 96 < head_dim) dot += s_q[lane + 96] * kh[lane + 96];
+      float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
+      const int dist = pos - pk;
+      if (dist >= 0 && dist < rel_ext) sc += bt[dist];
+      const float m_new = fmaxf(m_w, sc);
+      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      const float beta = expf(sc - m_new);
+      l_w = l_w * alpha + beta;
+      m_w = m_new;
+      if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
+      if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
+      if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
+      if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+    }
+    if (lane == 0) {
+      s_m[wave] = m_w;
+      s_l[wave] = l_w;
+    }
+    if (lane < head_dim) s_o[wave][lane] = acc0;
+    if (lane + 32 < head_dim) s_o[wave][lane + 32] = acc1;
+    if (lane + 64 < head_dim) s_o[wave][lane + 64] = acc2;
+    if (lane + 96 < head_dim) s_o[wave][lane + 96] = acc3;
+  }
+  __syncthreads();
+
+  if (tid < head_dim) {
+    const float sink = sinks[size_t(b) * size_t(q_heads) + size_t(h)];
+    float m_global = sink;
+    for (int w = 0; w < 8; ++w) {
+      if (s_l[w] > 0.0f) m_global = fmaxf(m_global, s_m[w]);
+    }
+    float sum_e = expf(sink - m_global);
+    float out_v = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+      if (s_l[w] > 0.0f) {
+        const float ws = expf(s_m[w] - m_global);
+        sum_e += s_l[w] * ws;
+        out_v += s_o[w][tid] * ws;
+      }
+    }
+    const size_t oidx = (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(head_dim) + size_t(tid);
     const float gated = (out_v / sum_e) * DevSigmoid(gate_lin[oidx]);
     attn_gated_out[oidx] = DevMaybeBf16(gated, bf16_act);
   }

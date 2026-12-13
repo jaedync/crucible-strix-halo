@@ -215,58 +215,91 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       RunInkling2Linear(lw.gate_attn, ws.q_in, n, q_dim, ws.gate_lin, ws, stream);
     }
 
-    // Per-slot K/V conv, Q/rel clip and attention: one-row launches on the
-    // slot's own rings, KV cache and position (identical to B = 1 decode).
+    // Per-slot K/V conv, Q/rel clip and attention fused across all B slots
+    // (bit-exact to B = 1 decode; per-slot fallback only when split-flash is active).
+    static_assert(kInkling2MaxDecodeSlots <= kMaxSlotBatch);
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
+    SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{}, kv_k_ptrs{}, kv_v_ptrs{}, conv_attn_ptrs{}, conv_mlp_ptrs{};
+    SlotBatchMeta8 slot_meta{};
+    bool any_split = false;
     for (int b = 0; b < n; ++b) {
       Inkling2DeviceState& st = *slots[size_t(b)];
       const DeviceKvSlot& kv_slot = st.kv[size_t(cache)];
       const DeviceConvSlot& conv_slot = st.conv[size_t(cache)];
-      const size_t rb = size_t(b);
-      const int* device_pos = positions ? positions + rb : nullptr;
-      InklingKvConvClipKernel<<<dim3(g.kv_heads, 1), 256, 0, stream>>>(
-          ws.k_lin + rb * kv_dim, ws.v_lin + rb * kv_dim, ws.k_in + rb * d, ws.v_in + rb * d,
-          lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
-          conv_slot.k, conv_slot.v, kv_slot.k, kv_slot.v,
-          1, st.pos, device_pos, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-          kv_slot.capacity, lw.is_full, false, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
-      float* bias = ws.bias_table + rb * size_t(g.q_heads) * size_t(rel_ext);
-      float* sinks = ws.sinks + rb * size_t(g.q_heads);
-      const int splits = lw.is_full && !crucible::NumericsExact() ? SplitCount(ws, 1, st.pos) : 0;
-      // Slots run sequentially on stream; reuse 256-byte-aligned ws.bias_table base for split rel vectors.
-      float* split_rel = splits ? ws.bias_table : nullptr;
-      InklingQRelClipKernel<<<dim3(g.q_heads, 1), 256, 0, stream>>>(
-          ws.q_lin + rb * q_dim, ws.rel_lin + rb * r_dim, ws.q_in + rb * d,
+      conv_k_ptrs.ptr[b] = conv_slot.k;
+      conv_v_ptrs.ptr[b] = conv_slot.v;
+      kv_k_ptrs.ptr[b] = kv_slot.k;
+      kv_v_ptrs.ptr[b] = kv_slot.v;
+      conv_attn_ptrs.ptr[b] = conv_slot.attn;
+      conv_mlp_ptrs.ptr[b] = conv_slot.mlp;
+      slot_meta.pos[b] = st.pos;
+      slot_meta.kv_cap[b] = kv_slot.capacity;
+      if (lw.is_full && !crucible::NumericsExact() && SplitCount(ws, 1, st.pos) > 0) any_split = true;
+    }
+    InklingKvConvClipSlotsKernel<<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+        ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
+        lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
+        conv_k_ptrs, conv_v_ptrs, kv_k_ptrs, kv_v_ptrs,
+        slot_meta, positions, n, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+        lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+    if (!any_split) {
+      InklingQRelClipSlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
+          ws.q_lin, ws.rel_lin, ws.q_in,
           lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-          1, st.pos, device_pos, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+          slot_meta, positions, n, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
           lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          bias, sinks, split_rel);
-      if (splits) {
-        LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, split_rel, lw.rel_proj, sinks,
-                         ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
-                         kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
-        continue;
+          ws.bias_table, ws.sinks);
+      if (g.head_dim == 128) {
+        InklingAttnGatedSlotsKernel<true><<<dim3(g.q_heads, n), 256, 0, stream>>>(
+            ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
+            slot_meta, positions, n, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+            g.sliding_window, lw.is_full, bf16_act_rounding, ws.attn_gated);
+      } else {
+        InklingAttnGatedSlotsKernel<false><<<dim3(g.q_heads, n), 256, 0, stream>>>(
+            ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
+            slot_meta, positions, n, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+            g.sliding_window, lw.is_full, bf16_act_rounding, ws.attn_gated);
       }
-      auto attend = [&]<bool Mini>() {
-        InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, 1), 256, 0, stream>>>(
-            ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, nullptr, nullptr, bias, sinks, ws.gate_lin + rb * q_dim,
-            1, st.pos, device_pos, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated + rb * q_dim);
-      };
-      if (g.head_dim == 128) attend.template operator()<true>();
-      else attend.template operator()<false>();
+    } else {
+      for (int b = 0; b < n; ++b) {
+        Inkling2DeviceState& st = *slots[size_t(b)];
+        const DeviceKvSlot& kv_slot = st.kv[size_t(cache)];
+        const size_t rb = size_t(b);
+        const int* device_pos = positions ? positions + rb : nullptr;
+        float* bias = ws.bias_table + rb * size_t(g.q_heads) * size_t(rel_ext);
+        float* sinks = ws.sinks + rb * size_t(g.q_heads);
+        const int splits = lw.is_full && !crucible::NumericsExact() ? SplitCount(ws, 1, st.pos) : 0;
+        float* split_rel = splits ? ws.bias_table : nullptr;
+        InklingQRelClipKernel<<<dim3(g.q_heads, 1), 256, 0, stream>>>(
+            ws.q_lin + rb * q_dim, ws.rel_lin + rb * r_dim, ws.q_in + rb * d,
+            lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+            1, st.pos, device_pos, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+            bias, sinks, split_rel);
+        if (splits) {
+          LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, split_rel, lw.rel_proj, sinks,
+                           ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
+                           kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
+          continue;
+        }
+        auto attend = [&]<bool Mini>() {
+          InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, 1), 256, 0, stream>>>(
+              ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, nullptr, nullptr, bias, sinks, ws.gate_lin + rb * q_dim,
+              1, st.pos, device_pos, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+              g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated + rb * q_dim);
+        };
+        if (g.head_dim == 128) attend.template operator()<true>();
+        else attend.template operator()<false>();
+      }
     }
     HIP_OK(hipGetLastError());
 
-    // o_proj (shared rows) + per-slot post-attention short conv.
+    // o_proj (shared rows) + fused multi-slot post-attention short conv.
     RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     const int d_blocks = (d + 255) / 256;
-    for (int b = 0; b < n; ++b) {
-      const size_t row = size_t(b) * d;
-      InklingPostAttnConvResidualKernel<<<dim3(d_blocks, 1), 256, 0, stream>>>(
-          ws.o_lin + row, lw.post_attn_conv, slots[size_t(b)]->conv[size_t(cache)].attn, ws.h_cur + row,
-          1, d, g.sconv_kernel, step.is_boundary, ws.residual + row);
-    }
+    InklingPostAttnConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+        ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, ws.h_cur,
+        n, d, g.sconv_kernel, step.is_boundary, ws.residual);
     HIP_OK(hipGetLastError());
     if (step.is_boundary) ++n_blocks;
 
@@ -333,13 +366,10 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin, grouped ? ws.packed_rows : nullptr);
 
-    // Per-slot post-MLP short conv + residual.
-    for (int b = 0; b < n; ++b) {
-      const size_t row = size_t(b) * d;
-      InklingPostMlpConvResidualKernel<<<dim3(d_blocks, 1), 256, 0, stream>>>(
-          ws.o_lin + row, lw.post_mlp_conv, slots[size_t(b)]->conv[size_t(cache)].mlp, ws.residual + row,
-          1, d, g.sconv_kernel, bf16_act_rounding, ws.h_next + row, nullptr, 0);
-    }
+    // Fused multi-slot post-MLP short conv + residual.
+    InklingPostMlpConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+        ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, ws.residual,
+        n, d, g.sconv_kernel, bf16_act_rounding, ws.h_next);
     HIP_OK(hipGetLastError());
     std::swap(ws.h_cur, ws.h_next);
   }

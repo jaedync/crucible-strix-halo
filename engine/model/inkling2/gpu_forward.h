@@ -355,6 +355,14 @@ inline void EnqueueForwardBody(
       Exl3ProjectionBatch obatch;
       obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
       LaunchExl3Wmma32Projections(obatch, n_tokens, stream);
+    } else if (!crucible::NumericsExact() && n_tokens == 1 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
+               d / 128 < 32) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      const size_t partial_cap = size_t(ws.exl3_r) * ws.max_io;
+      if (!LaunchExl3ProjectionsSplit1(obatch, ws.exl3_partial, partial_cap, 4, stream)) {
+        RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
+      }
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
     }
