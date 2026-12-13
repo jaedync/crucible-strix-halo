@@ -1,6 +1,5 @@
 """Release constants: VERSION, the engine version text, the installer pin, the setup option record of the pin
-and the Docker build tag match the current version. The release engine uses the ROCm 10.2 build under the rocm10.2
-name (with rocm10.1 and rocm7.2 fallback in update.py), and the release table keeps the twin and exact-resume words."""
+and the Docker build tag match the current version. The release engine uses the ROCm 10.2 build in a single archive, and the release table keeps the twin and exact-resume words."""
 import re
 import sys
 from pathlib import Path
@@ -36,9 +35,8 @@ def test_the_docker_build_and_guide_name_v0_41_0():
 def test_the_release_engine_is_the_rocm_10_2_series():
     assert re.search(r'^ROCM_SERIES="10\.2"$', (ROOT / "install.sh").read_text(), re.M)
     assert release_engine.ROCM_SERIES == "10.2"
-    assert update.ROCM_SERIES == "10.2"
-    assert update.SERIES == ("10.2", "10.1", "7.2")
-    assert update.asset_stem("v0.44.20") == "crucible-engine-v0.44.20-gfx1151-rocm10.2-linux-x86_64"
+    assert update.bundle.ROCM_SERIES == "10.2"
+    assert update.bundle.asset_name("v0.44.20") == "crucible-v0.44.20-linux-x86_64-gfx1151.tar.gz"
 
 
 def test_the_installer_header_names_the_10_2_build():

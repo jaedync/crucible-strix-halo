@@ -131,9 +131,9 @@ class InstallShTest(unittest.TestCase):
             path = shutil.which(tool)
             if path:
                 (bin_ / tool).symlink_to(path)
-        (w.shims / "gzip").unlink()
+        (w.shims / "git").unlink()
         (w.shims / "sudo").write_text(
-            f'#!/bin/sh\nprintf "sudo %s\\n" "$*" >> "{w.log}"\ncase "$*" in\n  *" gzip"*) ln -sf {shutil.which("gzip")} {bin_}/gzip ;;\n'
+            f'#!/bin/sh\nprintf "sudo %s\\n" "$*" >> "{w.log}"\ncase "$*" in\n  *" git"*) ln -sf {shutil.which("git")} {bin_}/git ;;\n'
             f'  *libnuma1*) printf "\\tlibnuma.so.1 (libc6,x86-64) => /usr/lib/libnuma.so.1\\n" >> "{w.ld_add}" ;;\nesac\nexit 0\n')
         w.make_release(needs=["libnuma.so.1"])
         w.ld_hide.write_text("libnuma.so.1\n")
@@ -443,8 +443,10 @@ class TagMore(unittest.TestCase):
         self.assertIsNone(update.TAG_RE.match("v0.34.0\n"))
         self.assertIsNone(update.TAG_RE.match("v\u0660.\u0661.\u0662"))   # Arabic-Indic digits
         self.assertIsNone(update.HEX40.match("a" * 40 + "\n"))
-        self.assertIsNone(update.HEX64.match("b" * 64 + "\n"))
-        self.assertTrue(update.HEX40.match("a" * 40) and update.HEX64.match("b" * 64))
+        self.assertTrue(update.HEX40.match("a" * 40))
+        with self.assertRaises(ValueError):
+            update.bundle.sums_hash(b"b" * 64 + b"\n  archive\n", "archive")
+        self.assertEqual(update.bundle.sums_hash(b"b" * 64 + b"  archive\n", "archive"), "b" * 64)
 
     def test_install_sh_lists_the_pack_folders_of_packs_py(self):
         text = ish.INSTALL.read_text()
@@ -666,7 +668,7 @@ class PackageNamesMore(unittest.TestCase):
         text = ish.INSTALL.read_text()
         body = re.search(r"^check_tools\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
         tools = re.search(r"for tool in ([a-z0-9 ]+); do\n\s+command -v", body).group(1).split()
-        self.assertTrue({"git", "curl", "python3", "gzip", "sha256sum"} <= set(tools), tools)
+        self.assertTrue({"git", "curl", "python3", "sha256sum"} <= set(tools), tools)
         return tools
 
     def test_every_checked_tool_has_a_package_on_every_known_family(self):
@@ -685,7 +687,7 @@ class PackageNamesMore(unittest.TestCase):
         w = ish.Env(self)
         bin_ = w.t / "hostbin"
         bin_.mkdir()
-        for tool in ish.HOST_TOOLS + ["sha256sum", "ldd", "gzip"]:
+        for tool in ish.HOST_TOOLS + ["sha256sum", "ldd"]:
             path = shutil.which(tool)
             if path and tool != "curl":
                 (bin_ / tool).symlink_to(path)

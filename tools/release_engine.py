@@ -1,42 +1,14 @@
 #!/usr/bin/env python3
-"""The release engine: list the libraries it needs, and make the three files of a release.
+"""Inspect ELF dependencies, record build provenance and package the unified Linux release.
 
-  release_engine.py needs   --binary ENGINE [--rocm-path DIR] [--libdir DIR]... [--allow-incomplete] [--json]
-  release_engine.py release --binary ENGINE --tag vX.Y.Z --commit SHA --out NEWDIR [--rocm-path DIR] [--libdir DIR]...
-  release_engine.py stamp begin|end --binary ENGINE [--repo DIR]
-  release_engine.py defaults
-  release_engine.py lib-settings --out FILE --cxx=CXX --xgr-defines=DEFINES --xgr-includes=INCLUDES
-
-`needs` walks the library list of the engine (readelf, no program is run). It prints two lists of libraries that are
-not part of ROCm and not part of the base system (libc, libm, libstdc++, libgcc_s):
-  external       the libraries that the engine itself names (its own NEEDED list). Install.sh requires them on the target.
-  rocm_external  the libraries that ROCm libraries of the BUILD host need, for example fmt 12 and glog 2 from the
-                 packaging of one distribution. Information only: the ROCm of the target brings its own, and the real
-                 ldd of the engine on the target decides. Install.sh never requires them.
-It also prints the lowest glibc and libstdc++ version that the engine needs.
-
-`release` writes three files to a new folder; upload them with the tag:
-  crucible-engine-TAG-gfx1151-rocm10.2-linux-x86_64.gz      the engine, gzip, no name or time inside (reproducible)
-  crucible-engine-TAG-gfx1151-rocm10.2-linux-x86_64.needs   the manifest: tag, commit, sha256 of the engine, version floors,
-                                                          `need` lines (required) and `rocm_external` lines (information)
-  SHA256SUMS                                              sha256 of the two files above
-`stamp` is the build-info of an engine build (the Makefile runs it before and after the compile). `begin` removes the
-old ENGINE.build-info and notes the commit and whether the tree has local changes. `end` writes ENGINE.build-info: the
-commit, dirty 0 or 1 (1 also when the commit or the tree changed during the compile), and the sha256 of ENGINE.
-`defaults` prints the default compile settings as build-info lines (`NAME VALUE`), for a tool that writes a build-info itself.
-`lib-settings` writes the settings of the static constraint library (the compiler, its path and version, XGR_DEFINES, XGR_INCLUDES)
-to FILE, and leaves FILE as it is when the text is the same. The library objects depend on FILE (Makefile CONSTRAINT_SETTINGS), so
-a build with another compiler or other settings compiles them again, and the engine build-info names the settings of its library.
-`release` refuses an engine with no build-info, with another hash, with another commit than --commit, or built from a
-dirty tree. So an old binary that a killed compiler left in place cannot be shipped.
-It refuses to run when TAG is not the version in VERSION and the PIN_TAG in install.sh, so a release cannot ship
-an installer that points at another tag.
-
-Exit codes: 0 done, 2 a refusal (the text says why). Standard library only; needs readelf from binutils.
+Run stamp begin and end around the plugin build. Release checks the FlashNext stamp,
+scans the server and all four plugins with readelf, and writes a reproducible USTAR
+archive and SHA256SUMS to a new folder. See release --help for the required files.
 """
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -44,21 +16,21 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = "gfx1151"
 ROCM_SERIES = "10.2"
-FORMAT = 1
+FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")
 BASE = frozenset({"libc.so.6", "libm.so.6", "libstdc++.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1",
                   "libutil.so.1", "ld-linux-x86-64.so.2", "linux-vdso.so.1"})
 ROCM_NAME = re.compile(r"^lib(amdhip|amd_comgr|hsa-runtime|hsakmt|hip|roc|rccl|miopen|migraphx)")
 SYSTEM_DIRS = ("/usr/lib", "/usr/lib64", "/lib64", "/lib", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu")
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
-SERIES_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
-# The compile settings of the release engine: the defaults of the Makefile. `make HIPFLAGS=... build/engine/crucible` writes
-# the settings that it used to the build-info, and `release` refuses an engine that was built with other ones. LDLIBS is the
+# The compile settings of the standalone engine come from the Makefile. `make HIPFLAGS=... build/engine/crucible` writes
+# the settings to the build-info file. Check these only for builds that use the Make recipe. LDLIBS is the
 # value of the engine target: the Makefile adds ADDON_LDLIBS and CONSTRAINT_LDLIBS (the static addon and structured-output
 # libraries) to it.
 # tests/test_release_engine_defaults.py runs the stamp line of the real engine recipe (make -n) against these values.
@@ -270,26 +242,29 @@ def cmd_lib_settings(args):
 
 
 def cmd_stamp(args):
-    pending = _info_path(args.binary, ".pending")
-    _info_path(args.binary).unlink(missing_ok=True)
+    binary = args.plugin or args.binary
+    pending = _info_path(binary, ".pending")
+    _info_path(binary).unlink(missing_ok=True)
     if args.phase == "begin":
         commit, dirty = _git_state(args.repo)
         pending.write_text(f"commit {commit}\ndirty {int(dirty)}\n")
         return 0
     if not pending.is_file():
         raise Refusal(f"no {pending.name} next to the binary: `stamp begin` did not run before the build.")
-    if not Path(args.binary).is_file() or Path(args.binary).stat().st_size == 0:
-        raise Refusal(f"no binary at {args.binary}: the compiler wrote none.")
+    if not binary.is_file() or binary.stat().st_size == 0:
+        raise Refusal(f"no binary at {binary}: the compiler wrote none.")
     before = dict(line.split(" ", 1) for line in pending.read_text().splitlines())
     commit, dirty = _git_state(args.repo)
     changed = commit != before.get("commit") or dirty or before.get("dirty") != "0"
-    text = f"commit {before.get('commit', 'none')}\ndirty {int(changed)}\nbinary_sha256 {_sha256(args.binary)}\n"
+    text = f"commit {before.get('commit', 'none')}\ndirty {int(changed)}\nbinary_sha256 {_sha256(binary)}\n"
+    if args.plugin:
+        text += "kind plugin\n"
     if args.hipcc is not None:  # the Makefile passes the compile settings and the compiler
         value = lambda name: getattr(args, name) if name in MAKE_FLAGS else os.environ.get(FLAG_NAMES[name], "")  # noqa: E731
         text += "".join(f"{name} {_words(value(name))}\n" for name in DEFAULT_FLAGS)
         text += f"hipcc_version {compiler_version(args.hipcc)}\n"
         text += "".join(f"{name} {value}\n" for name, value in host_compiler(args.cxx).items())
-    _info_path(args.binary).write_text(text)
+    _info_path(binary).write_text(text)
     pending.unlink()
     return 0
 
@@ -321,10 +296,47 @@ def check_build_info(binary, info_file, commit):
                       "or an old binary stayed in place). Delete the engine and run `make release-engine` again.")
     if info.get("dirty") != "0":
         raise Refusal("The engine was built from a tree with local changes. Commit them, delete the engine and build it again.")
-    check_flags(info, info_file.name)
+    # The CMake plugin build does not use the standalone Make recipe or its linker flags.
+    if info.get("kind") != "plugin" or "hipcc_version" in info or DEFAULT_FLAGS.keys() & info.keys():
+        check_flags(info, info_file.name)
     if info.get("commit") != commit:
         raise Refusal(f"The engine was built from another commit ({info.get('commit', 'none')[:12]}), not {commit[:12]}. "
                       "Delete the engine and run `make release-engine` again.")
+    # Exclude host paths and arbitrary environment values from the public manifest.
+    return {k: info[k] for k in ("commit", "dirty", "binary_sha256", "hipcc_version", "gpu_arch") if k in info}
+
+
+def release_manifest(args, paths):
+    plugin = args.flashnext_plugin
+    info = check_build_info(plugin, args.build_info or _info_path(plugin), args.commit)
+    deps = [needs(path, args.rocm_path, args.libdir) for path in paths.values()]
+    direct = {name for data in deps for name in data["external"]}
+    indirect = {name for data in deps for name in data["rocm_external"]}
+
+    def floor(key):
+        return max((d[key] for d in deps if d[key]), key=_vkey, default="")
+
+    members = {name: {"sha256": _sha256(path), "size": path.stat().st_size} for name, path in paths.items()}
+    if members["libcrucible_flashnext.so"]["sha256"] != info["binary_sha256"]:
+        raise Refusal("The FlashNext plugin changed during packaging.")
+    return {"schema_version": 2, "tag": args.tag, "commit": args.commit, "arch": ARCH, "rocm_series": ROCM_SERIES,
+            "glibc_floor": floor("glibc_min"), "glibcxx_floor": floor("glibcxx_min"), "needs_extra": sorted(direct),
+            "rocm_needs": sorted(indirect - direct), "build_info": info, "members": members}
+
+
+def write_archive(path, paths, manifest):
+    data = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+    with path.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=9) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name in sorted(paths):
+                item = tarfile.TarInfo(name)  # fixed uid, gid, names and time, independent of the build machine
+                item.size = manifest["members"][name]["size"]
+                item.mode = 0o755
+                with paths[name].open("rb") as src:
+                    archive.addfile(item, src)
+            item = tarfile.TarInfo("manifest.json")
+            item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
 
 
 def cmd_release(args):
@@ -339,111 +351,32 @@ def cmd_release(args):
     if pin != args.tag:
         raise Refusal(f"PIN_TAG in install.sh is {pin!r}, and the tag is {args.tag}. Change PIN_TAG first, so the installer points at this release.")
     rocm_info = Path(args.rocm_path) / ".info/version"
-    if rocm_info.is_file() and not rocm_info.read_text().strip().startswith(ROCM_SERIES):
+    if rocm_info.is_file() and not re.match(re.escape(ROCM_SERIES) + r"(?:[.-]|$)", rocm_info.read_text().strip()):
         raise Refusal(f"ROCm in {args.rocm_path} is {rocm_info.read_text().strip()}. The release engine is built for ROCm {ROCM_SERIES}.")
-    compat_raw = getattr(args, "compat_series", None) or []
-    compat_series = []
-    for raw_s in compat_raw:
-        if not SERIES_RE.fullmatch(raw_s):
-            raise Refusal(f"--compat-series must look like 7.2 or 10.1, not {raw_s!r}.")
-        if raw_s == ROCM_SERIES:
-            raise Refusal(f"--compat-series {raw_s!r} equals the primary ROCm series {ROCM_SERIES!r}.")
-        if raw_s not in compat_series:
-            compat_series.append(raw_s)
     out = Path(args.out)
-    if out.exists():
+    if out.exists() or out.is_symlink():
         raise Refusal(f"{out} exists. Give a new folder.")
-    check_build_info(args.binary, args.build_info or _info_path(args.binary), args.commit)
-    data = needs(args.binary, args.rocm_path, args.libdir, args.allow_incomplete)
-    qwen4_bin = getattr(args, "qwen4_binary", None)
-    server_bin = getattr(args, "server_binary", None)
-    fn_plugin = getattr(args, "flashnext_plugin", None)
-    q4_plugin = getattr(args, "qwen4_plugin", None)
-    g5_plugin = getattr(args, "glm5next_plugin", None)
-    i2_plugin = getattr(args, "inkling2_plugin", None)
-    # (path, name template with {series}, manifest sha key, series_scoped)
-    extra_specs = [
-        (qwen4_bin, f"crucible-qwen4-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.gz", "qwen4_binary_sha256", True),
-        (server_bin, f"crucible-{args.tag}-linux-x86_64.gz", "server_binary_sha256", False),
-        (fn_plugin, f"libcrucible_flashnext-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "flashnext_plugin_sha256", True),
-        (q4_plugin, f"libcrucible_qwen4-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "qwen4_plugin_sha256", True),
-        (g5_plugin, f"libcrucible_glm5next-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "glm5next_plugin_sha256", True),
-        (i2_plugin, f"libcrucible_inkling2-{args.tag}-{ARCH}-rocm{{series}}-linux-x86_64.so.gz", "inkling2_plugin_sha256", True),
-    ]
-    for extra_path, _, _, _ in extra_specs:
-        if extra_path is None:
-            continue
-        extra_data = needs(extra_path, args.rocm_path, args.libdir, args.allow_incomplete)
-        for key in ("external", "rocm_external"):
-            for lib, parents in extra_data[key].items():
-                data[key][lib] = sorted(set(data[key].get(lib, [])) | set(parents))
-        for key in ("glibc_min", "glibcxx_min"):
-            vals = [v for v in (data[key], extra_data[key]) if v]
-            data[key] = max(vals, key=_vkey) if vals else ""
-    for lib in data["external"]:
-        data["rocm_external"].pop(lib, None)
-    stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{ROCM_SERIES}-linux-x86_64"
+    paths = {"crucible": args.server_binary}
+    paths.update({f"libcrucible_{f}.so": getattr(args, f"{f}_plugin") for f in FAMILIES})
+    manifest = release_manifest(args, paths)
+    # Standalone stamp and needs also run in minimal source trees without the launcher.
+    sys.path.insert(0, str(ROOT / "tools"))
+    from crucible_cli import bundle
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=".release-", dir=out.parent))
-    try:
-        engine_sha = _sha256(args.binary)
-        gz = work / f"{stem}.gz"
-        with open(args.binary, "rb") as src, open(gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
-            shutil.copyfileobj(src, dst, 1 << 20)
-        extra_shas = {}
-        extra_primary_gz = {}
-        asset_names = [gz.name, f"{stem}.needs"]
-        for extra_path, name_tpl, man_key, _ in extra_specs:
-            if extra_path is None:
-                continue
-            gz_name = name_tpl.format(series=ROCM_SERIES)
-            extra_gz = work / gz_name
-            with open(extra_path, "rb") as src, open(extra_gz, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-            extra_shas[man_key] = _sha256(extra_path)
-            extra_primary_gz[man_key] = extra_gz
-            asset_names.append(extra_gz.name)
-
-        def write_needs(series_name):
-            s_stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{series_name}-linux-x86_64"
-            lines = ["format %d" % FORMAT, f"tag {args.tag}", f"commit {args.commit}", f"arch {ARCH}", f"rocm {series_name}",
-                     f"binary_sha256 {engine_sha}", f"glibc_min {data['glibc_min']}", f"glibcxx_min {data['glibcxx_min']}"]
-            for extra_path, _, man_key, _ in extra_specs:
-                if extra_path is not None:
-                    lines.append(f"{man_key} {extra_shas[man_key]}")
-            lines += [f"need {n}" for n in sorted(data["external"])]
-            lines += [f"rocm_external {n}" for n in sorted(data["rocm_external"])]
-            (work / f"{s_stem}.needs").write_text("\n".join(lines) + "\n")
-            return f"{s_stem}.needs"
-
-        write_needs(ROCM_SERIES)
-        for compat in compat_series:
-            c_stem = f"crucible-engine-{args.tag}-{ARCH}-rocm{compat}-linux-x86_64"
-            c_gz = work / f"{c_stem}.gz"
-            shutil.copyfile(gz, c_gz)
-            asset_names.append(c_gz.name)
-            for extra_path, name_tpl, man_key, series_scoped in extra_specs:
-                if extra_path is None or not series_scoped:
-                    continue
-                c_extra = work / name_tpl.format(series=compat)
-                shutil.copyfile(extra_primary_gz[man_key], c_extra)
-                asset_names.append(c_extra.name)
-            asset_names.append(write_needs(compat))
-        sums = [f"{_sha256(work / n)}  {n}" for n in sorted(asset_names)]
-        (work / "SHA256SUMS").write_text("\n".join(sums) + "\n")
-        for p in work.iterdir():
-            p.chmod(0o644)
+    name = bundle.asset_name(args.tag)
+    with tempfile.TemporaryDirectory(prefix=".release-", dir=out.parent) as tmp:
+        work = Path(tmp) / "assets"
+        work.mkdir()
+        archive = work / name
+        write_archive(archive, paths, manifest)
+        bundle.verify(archive, args.tag, args.commit)
+        (work / "SHA256SUMS").write_text(f"{_sha256(archive)}  {name}\n")
+        for path in work.iterdir():
+            path.chmod(0o644)
         work.chmod(0o755)
         work.rename(out)
-    except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
-        raise
-    print(f"Wrote {out}: {', '.join(sorted(asset_names))}, SHA256SUMS")
-    print(f"Libraries the engine needs besides ROCm and the base system: {', '.join(data['external']) or 'none'}")
-    print(f"Libraries that ROCm of this build host needs (information only): {', '.join(data['rocm_external']) or 'none'}")
-    print(f"Lowest glibc {data['glibc_min']}, lowest GLIBCXX {data['glibcxx_min']}")
-    print(f"Next: upload the {len(asset_names) + 1} files to the release of the tag. Users can pin this hash with CRUCIBLE_SUMS_SHA256:")
-    print(f"  sha256sum {out}/SHA256SUMS")
+    print(f"Wrote {out}: {name}, SHA256SUMS")
     return 0
 
 
@@ -452,13 +385,13 @@ def parser():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):
-        p.add_argument("--binary", required=True, type=Path)
         p.add_argument("--rocm-path", default=os.environ.get("ROCM_PATH", "/opt/rocm"))
         p.add_argument("--libdir", action="append", default=[], help="a folder with more libraries (searched before ROCm)")
-        p.add_argument("--allow-incomplete", action="store_true", help="go on when a ROCm library is not found (a check only)")
 
     n = sub.add_parser("needs", help="list the libraries of the engine")
     common(n)
+    n.add_argument("--binary", required=True, type=Path)
+    n.add_argument("--allow-incomplete", action="store_true", help="report missing ROCm libraries without failing")
     n.add_argument("--json", action="store_true")
     r = sub.add_parser("release", help="write the release files")
     common(r)
@@ -467,18 +400,15 @@ def parser():
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--version-file", type=Path, default=ROOT / "VERSION")
     r.add_argument("--install-sh", type=Path, default=ROOT / "install.sh")
-    r.add_argument("--build-info", type=Path, help="default: ENGINE.build-info")
-    r.add_argument("--qwen4-binary", type=Path, help="optional Qwen4 engine binary to ship alongside crucible")
-    r.add_argument("--server-binary", type=Path, help="optional unified zero-Python Rust crucible binary (build/crucible)")
-    r.add_argument("--flashnext-plugin", type=Path, help="optional libcrucible_flashnext.so plugin")
-    r.add_argument("--qwen4-plugin", type=Path, help="optional libcrucible_qwen4.so plugin")
-    r.add_argument("--glm5next-plugin", type=Path, help="optional libcrucible_glm5next.so plugin")
-    r.add_argument("--inkling2-plugin", type=Path, help="optional libcrucible_inkling2.so plugin")
-    r.add_argument("--compat-series", action="append", default=[],
-                   help="optional extra ROCm series alias (e.g. 7.2) emitted alongside primary rocm10.2 for older updaters")
+    r.add_argument("--build-info", type=Path, help="default: FLASHNEXT_PLUGIN.build-info")
+    r.add_argument("--server-binary", required=True, type=Path)
+    for family in FAMILIES:
+        r.add_argument(f"--{family}-plugin", required=True, type=Path)
     st = sub.add_parser("stamp", help="write the build-info of an engine build (the Makefile calls this)")
     st.add_argument("phase", choices=("begin", "end"))
-    st.add_argument("--binary", required=True, type=Path)
+    target = st.add_mutually_exclusive_group(required=True)
+    target.add_argument("--binary", type=Path)
+    target.add_argument("--plugin", type=Path)
     st.add_argument("--repo", type=Path, default=ROOT)
     st.add_argument("--hipcc", help="phase end: the compiler command; with it the build-info also names the settings below")
     for name in MAKE_FLAGS:
@@ -501,7 +431,7 @@ def main(argv=None):
     try:
         return {"needs": cmd_needs, "release": cmd_release, "stamp": cmd_stamp, "defaults": cmd_defaults,
                 "lib-settings": cmd_lib_settings}[args.cmd](args)
-    except Refusal as exc:
+    except (Refusal, ValueError) as exc:
         print(f"release_engine: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:

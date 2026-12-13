@@ -13,7 +13,7 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 
 ## Install and serve
 
-**One command.** Install the server and all four model-family plugins (SHA-256 verified):
+**One archive.** Install the server and four plugins (SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
@@ -42,7 +42,7 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
   -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-[Setup guide](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Updates](docs/UPDATES.md)
+[Setup guide](docs/QUICKSTART.md) · [Service](docs/QUICKSTART.md#run-as-a-service) · [Docker](docs/DOCKER.md) · [Clients](docs/OPENAI_CLIENTS.md) · [Upgrades](docs/UPDATES.md#upgrade-to-the-release-bundle)
 
 ## What you need
 

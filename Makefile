@@ -176,7 +176,7 @@ ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) $(PREFIX_MAP_FLAGS) -std=c++20 --offload-
 # so the helper removes the old output first and fails when the compiler leaves none.
 HIPCC_CHECKED = bash tools/hipcc_checked.sh $@
 ENGINE_HIPCC = $(HIPCC_CHECKED) $(HIPCC) $(ENGINE_FLAGS)
-# The engine recipe also writes build/engine/crucible.build-info (commit, clean tree, hash of the binary); release-engine reads it.
+# The engine recipe also writes build/engine/crucible.build-info (commit, clean tree, hash of the binary).
 ENGINE_STAMP = $(PYTHON) -I tools/release_engine.py stamp
 # The end of the stamp also records the compiler, its version, the compile settings, ROCM_PATH and the settings of the constraint
 # library (CXX, its path and version, XGR_DEFINES, XGR_INCLUDES: the values of CONSTRAINT_SETTINGS); it reads the hipcc environment
@@ -279,15 +279,19 @@ update:
 rollback:
 	@env -u MAKEFLAGS -u MFLAGS bash tools/update.sh --rollback
 
-# make release-engine: build the engine for the release tag in VERSION and write the three release files to dist/.
-# Run it on a commit that carries the tag vVERSION, with a clean tree. RELEASE_LIBDIRS names folders that hold the
-# libraries ROCm needs when ROCM_PATH does not (for example fmt). The release refuses an engine whose build-info (written by
-# the engine recipe) shows another commit, a dirty tree or another hash: delete build/engine/crucible and run it again. Upload the files of dist/ to the release of the tag.
+# Package only the unified server and the portable plugins. RELEASE_LIBDIRS adds library search paths.
 RELEASE_TAG = v$(shell cat VERSION)
-release-engine: engine
+release-engine: CRUCIBLE_STATIC_CODECS = 1
+release-engine: crucible
 	@test -z "$$(git status --porcelain --untracked-files=no)" || { echo 'release-engine: the tree has local changes. Commit them first.' >&2; exit 1; }
 	@test "$$(git rev-parse '$(RELEASE_TAG)^{commit}' 2>/dev/null)" = "$$(git rev-parse HEAD)" || { echo 'release-engine: HEAD is not the commit of tag $(RELEASE_TAG). Tag the release commit first.' >&2; exit 1; }
-	$(PYTHON) tools/release_engine.py release --binary build/engine/crucible --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
+	@mkdir -p build/lib
+	$(ENGINE_STAMP) begin --plugin build/lib/libcrucible_flashnext.so
+	GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh --out build/lib --crucible-bin build/crucible
+	$(ENGINE_STAMP) end --plugin build/lib/libcrucible_flashnext.so
+	$(PYTHON) tools/release_engine.py release --server-binary build/crucible \
+	  $(foreach f,flashnext qwen4 glm5next inkling2,--$(f)-plugin build/lib/libcrucible_$(f).so) \
+	  --rocm-path $(ROCM_PATH) $(foreach d,$(RELEASE_LIBDIRS),--libdir $(d)) --tag $(RELEASE_TAG) --commit "$$(git rev-parse HEAD)" --out dist/release-$(RELEASE_TAG)
 
 test: test-cpu
 
@@ -337,6 +341,6 @@ test-gpu: engine
 	$(PYTHON) tools/gates.py $(GATE_ARGS)
 
 help:
-	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
+	@printf '%s\n' 'make: build the engine' 'make crucible: build the unified zero-Python Rust crucible binary at build/crucible' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: package the server and four plugins in dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-rust: Rust clippy and ASan/UBSan test suite' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
 -include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

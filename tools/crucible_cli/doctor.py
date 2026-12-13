@@ -259,9 +259,9 @@ def engine_missing_fix(s):
 
 
 def engine_results(s, rel=None):
-    """Check whether the engine binary is present at build/engine/crucible."""
+    """Accept a verified plugin release or a standalone source build."""
     rel = release_engine(s.repo) if rel is None else rel
-    if s.engine.exists():
+    if rel or s.engine.exists():
         return [CheckResult("engine", "Engine is built", "pass", f"release engine {rel['tag']}" if rel else str(s.engine))]
     if (s.work / "config.json").exists() and not rel:
         return [CheckResult("engine", "Engine is built", "fail", f"the engine binary {s.engine} is missing",
@@ -753,12 +753,13 @@ CHECK_FILE = "last-start-check.json"
 
 def start_failures(host, s):
     """The failed checks that stop a start. Build-only checks (compiler, make) do not count. The files that a start reads count."""
-    results = [r for r in run_checks(host, s) if r.id not in ("venv", "engine", "pack")]
+    checks = run_checks(host, s)
+    results = [r for r in checks if r.id not in ("venv", "engine", "pack")]
     fails = [r for r in results if r.status == "fail" and "start" in r.blocks and "build" not in r.blocks]
     fix = "Run ./crucible setup again: it repairs what is missing."
     if not s.venv_python.exists():
         fails.append(CheckResult("venv", "Python environment", "fail", f"the Python environment {s.venv} is missing", fix, ("start",)))
-    if not s.engine.exists():
+    if not any(r.id == "engine" and r.status == "pass" for r in checks):
         fails.append(CheckResult("engine", "Engine is built", "fail", f"the engine file {s.engine} is missing",
                                  engine_missing_fix(s), ("start",)))
     state, detail = packs.verify(s.ckpt)

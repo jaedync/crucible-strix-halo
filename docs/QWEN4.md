@@ -10,7 +10,10 @@ parallel block-diffusion drafting (`RadixArk/Qwen4-35B-A3B-Dflash2`).
 
 ## Build the Qwen4 engine
 
-Build `build/engine/crucible-qwen4` from source with Make or CMake/Ninja:
+`install.sh` and `./crucible update` install `build/lib/libcrucible_qwen4.so` with the server.
+`build/crucible serve` loads this plugin in the server process.
+
+For standalone `gen` or `bench`, build `build/engine/crucible-qwen4` from source:
 
 ```sh
 make qwen4-engine
@@ -23,10 +26,6 @@ cmake -S . -B build/qwen4 -G Ninja -DQWEN4_MODEL_TARGET=ON
 ninja -C build/qwen4 crucible_qwen4
 cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 ```
-
-`install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
-`build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.20` GitHub release assets.
 
 ## Download the weights and start the server
 

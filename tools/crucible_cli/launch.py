@@ -5,6 +5,7 @@ import shlex
 from pathlib import Path
 
 from . import keyfile, measured
+from .release import engine_release
 
 # The Host names that the server accepts on a loopback bind (DNS rebinding: a web page whose name points at 127.0.0.1
 # sends its own name in the Host header, and a server that accepts any name answers it).
@@ -94,7 +95,10 @@ def server_command(s, python=None):
         built = Path(s.repo) / "build" / "crucible"
         release = Path(s.repo) / "rust" / "target" / "release" / "crucible"
         crucible_bin = built if built.exists() or not release.exists() else release
-    argv = [str(crucible_bin), "serve", str(s.ckpt), "--engine", str(s.engine), "--host", s.bind,
+    # An explicit --engine disables the Rust server's per-family plugin discovery.
+    record = engine_release(s.repo)
+    engine = [] if record and record["format"] == 2 else ["--engine", str(s.engine)]
+    argv = [str(crucible_bin), "serve", str(s.ckpt), *engine, "--host", s.bind,
             "--port", str(s.port), "--streams", str(s.streams), "--ctx", str(s.ctx), "--prefill", flags["--prefill"],
             "--conversation-cache-mib", cache, "--host-reserve-mib", flags["--host-reserve-mib"]]
     if getattr(s, "short_streams", 0):

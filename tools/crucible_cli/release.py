@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from . import bundle
+
 RECORD = "build/engine/release.json"
 ENGINE = "build/engine/crucible"
 KEYS = ("format", "tag", "commit", "engine_sha256", "arch", "rocm", "asset")
@@ -31,6 +33,12 @@ def engine_release(repo):
         if rec_path.is_symlink() or not rec_path.is_file():
             return None
         record = json.loads(rec_path.read_text())
+        if isinstance(record, dict) and record.get("format") == 2:
+            tag = record.get("tag")
+            if not isinstance(tag, str) or not TAG.fullmatch(tag):
+                return None
+            bundle.check_install(repo / "build", record, tag)
+            return record
         if engine.is_symlink() or not engine.is_file():
             return None
     except (OSError, ValueError):
