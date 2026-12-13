@@ -183,7 +183,7 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
 }
 
 // High-occupancy 4-wave split-K BF16 router scores (1 block/expert, zero __shfl, off under CRUCIBLE_EXACT=1).
-template <int Rows>
+template <int Rows, bool NT = true>
 __global__ void __launch_bounds__(128) InklingRouterScoresFastBf16Kernel(
     const float* __restrict__ x, const uint16_t* __restrict__ w, int n, int d, int experts, float* __restrict__ scores) {
   const int tid = threadIdx.x;
@@ -191,14 +191,18 @@ __global__ void __launch_bounds__(128) InklingRouterScoresFastBf16Kernel(
   const int e = blockIdx.x, first = blockIdx.y * Rows;
   if (e >= experts) return;
   const int n_live = (first + Rows <= n) ? Rows : (n - first);
-  const uint2* w_base = reinterpret_cast<const uint2*>(w + size_t(e) * d);
+  using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
+  const __amdgpu_buffer_rsrc_t w_rsrc =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(w + size_t(e) * d), short(0), d * 2, 0x31004000);
   const float4* x_ptr[Rows];
 #pragma unroll
   for (int a = 0; a < Rows; ++a) x_ptr[a] = reinterpret_cast<const float4*>(x + size_t(first + (a < n_live ? a : 0)) * d);
   float acc[Rows] = {};
   const int n4 = d >> 2;
   for (int i = tid; i < n4; i += 128) {
-    const uint2 w2 = w_base[i];
+    constexpr int kCache = NT ? 4 : 0;
+    const U32x2 rw = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc, uint32_t(i) * 8u, 0, kCache);
+    const uint2 w2 = make_uint2(rw[0], rw[1]);
     const float w0 = UnpackBf16Half(w2.x, 0), w1 = UnpackBf16Half(w2.x, 1);
     const float w2f = UnpackBf16Half(w2.y, 0), w3 = UnpackBf16Half(w2.y, 1);
 #pragma unroll
@@ -232,8 +236,11 @@ inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLaye
     } else if (p.n_tokens <= 4) {
       InklingRouterScoresFastBf16Kernel<4><<<dim3(g.n_experts, (p.n_tokens + 3) / 4), 128, 0, stream>>>(
           p.out[0], w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
+    } else if (p.n_tokens <= 8) {
+      InklingRouterScoresFastBf16Kernel<8, true><<<dim3(g.n_experts, 1), 128, 0, stream>>>(
+          p.out[0], w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
     } else {
-      InklingRouterScoresFastBf16Kernel<8><<<dim3(g.n_experts, (p.n_tokens + 7) / 8), 128, 0, stream>>>(
+      InklingRouterScoresFastBf16Kernel<8, false><<<dim3(g.n_experts, (p.n_tokens + 7) / 8), 128, 0, stream>>>(
           p.out[0], w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
     }
   } else {
@@ -344,6 +351,45 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
     acc += xl * wc[sconv_k - 1 - lag];
   }
   const float y = (acc + x0) * inv_norm;
+  h_out[idx] = DevMaybeBf16(residual[idx] + y, bf16_act);
+  if (hist_len > 0) {
+    for (int i = 0; i + 1 < hist_len; ++i) {
+      conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =
+          conv_mlp_ring[size_t(i + 1) * size_t(hidden) + size_t(c)];
+    }
+    conv_mlp_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
+  }
+}
+
+// Fused MoE weighted sum + multi-slot post-MLP ShortConv + residual (eliminates 48 launches/step and
+// the ws.o_lin DRAM round-trip on B=2..8 decode; 100% bit-exact to separate kernels).
+__global__ void __launch_bounds__(256) InklingMoeWeightedSumPostConvSlotsKernel(
+    const float* __restrict__ expert_out, const float* __restrict__ top_k_w,
+    const int* __restrict__ packed_rows, const float* __restrict__ post_mlp_conv,
+    SlotBatchPtrs8 conv_mlp_rings, const float* __restrict__ residual,
+    int n_slots, int top_k, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int b = blockIdx.y;
+  if (c >= hidden || b >= n_slots) return;
+  float sum = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const size_t slot = size_t(b) * top_k + k;
+    const float w = top_k_w[slot];
+    const size_t row = packed_rows ? size_t(packed_rows[slot]) : slot;
+    sum += w * expert_out[row * hidden + c];
+  }
+  const float x0 = DevMaybeBf16(sum, bf16_act);
+  float* conv_mlp_ring = conv_mlp_rings.ptr[b];
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = conv_mlp_ring[size_t(hist_len - lag) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  const size_t idx = size_t(b) * size_t(hidden) + size_t(c);
   h_out[idx] = DevMaybeBf16(residual[idx] + y, bf16_act);
   if (hist_len > 0) {
     for (int i = 0; i + 1 < hist_len; ++i) {

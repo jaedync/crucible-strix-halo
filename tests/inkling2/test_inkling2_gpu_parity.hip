@@ -1091,6 +1091,48 @@ static void TestAttentionPipeline() {
     }
   }
   std::puts("PASS: 108 attention cases match the original wave order, including ring wraps and staged KV");
+
+  // Exercise InklingAttnGatedSlotsKernel<true> (head_dim == 128) across B=8 ragged slots
+  // byte-for-byte against InklingAttnGatedSlotsKernel<false> and InklingAttnGatedKernel<true>.
+  constexpr int kSlots = 8;
+  SlotBatchPtrs8 kv_k_ptrs{}, kv_v_ptrs{};
+  SlotBatchMeta8 slot_meta{};
+  const int slot_pos[kSlots] = {0, 7, 31, 32, 511, 1019, 1024, max_pos};
+  for (bool full : {true, false}) {
+    for (bool bf16 : {false, true}) {
+      for (int s = 0; s < kSlots; ++s) {
+        kv_k_ptrs.ptr[s] = k;
+        kv_v_ptrs.ptr[s] = v;
+        slot_meta.pos[s] = slot_pos[s];
+        slot_meta.kv_cap[s] = full ? (max_pos + rows) : window;
+      }
+      auto run_slots = [&]<bool Mini>() {
+        std::vector<float> res(size_t(kSlots) * q_dim);
+        HIP_OK(hipMemset(out, 0xff, res.size() * sizeof(float)));
+        InklingAttnGatedSlotsKernel<Mini><<<dim3(heads, kSlots), 256>>>(
+            q, kv_k_ptrs, kv_v_ptrs, bias, sinks, gate, slot_meta, nullptr,
+            kSlots, heads, kv_heads, hd, window, window, full, bf16, out);
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipMemcpy(res.data(), out, res.size() * sizeof(float), hipMemcpyDeviceToHost));
+        return res;
+      };
+      const auto ref_s = run_slots.template operator()<false>();
+      const auto got_s = run_slots.template operator()<true>();
+      assert(std::memcmp(got_s.data(), ref_s.data(), got_s.size() * sizeof(float)) == 0);
+      for (int s = 0; s < kSlots; ++s) {
+        std::vector<float> single(q_dim);
+        InklingAttnGatedKernel<true><<<dim3(heads, 1), 256>>>(
+            q + size_t(s) * q_dim, k, v, nullptr, nullptr,
+            bias + size_t(s) * heads * window, sinks + size_t(s) * heads, gate + size_t(s) * q_dim,
+            1, slot_pos[s], nullptr, heads, kv_heads, hd, window, window,
+            slot_meta.kv_cap[s], full, bf16, out);
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipMemcpy(single.data(), out, single.size() * sizeof(float), hipMemcpyDeviceToHost));
+        assert(std::memcmp(got_s.data() + size_t(s) * q_dim, single.data(), single.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+  std::puts("PASS: InklingAttnGatedSlotsKernel<true> (head_dim=128) byte-exact vs scalar and B=1 across B=8 ragged slots");
 }
 
 // ---------------------------------------------------------------------------

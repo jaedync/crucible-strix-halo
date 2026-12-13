@@ -183,16 +183,39 @@ __device__ __forceinline__ void DevAttnResMixFused(
   const int wave = tid >> 5, lane = tid & 31;
   const int n_src = n_blocks + 1;
   const float scale = rsqrtf(float(hidden));
+  // Cache query[i] in registers for hidden <= 3072 (avoids re-reading query up to 16x; exact same FP32 order).
+  constexpr int kMaxRegElems = 12;  // 12 * 256 = 3072
+  float q_reg[kMaxRegElems];
+  const bool use_q_reg = (hidden <= kMaxRegElems * 256);
+  if (use_q_reg) {
+#pragma unroll
+    for (int k = 0; k < kMaxRegElems; ++k) {
+      const int idx = k * 256 + tid;
+      q_reg[k] = (idx < hidden) ? query[idx] : 0.0f;
+    }
+  }
   // Accumulate all n_src wave sums before a single barrier (exact same FP32 lane/wave order).
   for (int s = 0; s < n_src; ++s) {
     const float* sp = (s < n_blocks)
                           ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
                           : (cur + size_t(t) * size_t(hidden));
     float sq = 0.0f, dot = 0.0f;
-    for (int i = tid; i < hidden; i += 256) {
-      const float v = sp[i];
-      sq += v * v;
-      dot += query[i] * v;
+    if (use_q_reg) {
+#pragma unroll
+      for (int k = 0; k < kMaxRegElems; ++k) {
+        const int idx = k * 256 + tid;
+        if (idx < hidden) {
+          const float v = sp[idx];
+          sq += v * v;
+          dot += q_reg[k] * v;
+        }
+      }
+    } else {
+      for (int i = tid; i < hidden; i += 256) {
+        const float v = sp[i];
+        sq += v * v;
+        dot += query[i] * v;
+      }
     }
     const float w_sq = crucible::WaveSum(sq);
     const float w_dot = crucible::WaveSum(dot);
@@ -225,15 +248,35 @@ __device__ __forceinline__ void DevAttnResMixFused(
     for (int s = 0; s < n_src; ++s) s_p[s] = (s_p[s] * inv_sum) * s_inv[s];
   }
   __syncthreads();
-  for (int i = tid; i < hidden; i += 256) {
-    float acc = 0.0f;
-    for (int s = 0; s < n_src; ++s) {
-      const float* sp = (s < n_blocks)
-                            ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                            : (cur + size_t(t) * size_t(hidden));
-      acc += s_p[s] * sp[i];
+  if ((hidden & 3) == 0) {
+    const int n4 = hidden >> 2;
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    for (int i = tid; i < n4; i += 256) {
+      float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int s = 0; s < n_src; ++s) {
+        const float4* sp4 = reinterpret_cast<const float4*>(
+            (s < n_blocks) ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
+                           : (cur + size_t(t) * size_t(hidden)));
+        const float w = s_p[s];
+        const float4 v = sp4[i];
+        acc.x += w * v.x;
+        acc.y += w * v.y;
+        acc.z += w * v.z;
+        acc.w += w * v.w;
+      }
+      dst4[i] = acc;
     }
-    dst[i] = acc;
+  } else {
+    for (int i = tid; i < hidden; i += 256) {
+      float acc = 0.0f;
+      for (int s = 0; s < n_src; ++s) {
+        const float* sp = (s < n_blocks)
+                              ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
+                              : (cur + size_t(t) * size_t(hidden));
+        acc += s_p[s] * sp[i];
+      }
+      dst[i] = acc;
+    }
   }
   __syncthreads();
 }

@@ -271,8 +271,13 @@ inline void EnqueueForwardBody(
       batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
-      if (!crucible::NumericsExact() && n_tokens >= 16) LaunchExl3Wmma32Projections(batch, n_tokens, stream);
-      else LaunchExl3Projections(batch, n_tokens, stream);
+      const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
+      if (!crucible::NumericsExact() && n_tokens >= 16) {
+        LaunchExl3Wmma32Projections(batch, n_tokens, stream);
+      } else if (crucible::NumericsExact() || n_tokens != 8 ||
+                 !LaunchExl3ProjectionsSplit8(batch, ws.exl3_partial, partial_cap, 2, stream)) {
+        LaunchExl3Projections(batch, n_tokens, stream);
+      }
     } else {
       RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
       RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
@@ -355,6 +360,14 @@ inline void EnqueueForwardBody(
       Exl3ProjectionBatch obatch;
       obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
       LaunchExl3Wmma32Projections(obatch, n_tokens, stream);
+    } else if (!crucible::NumericsExact() && n_tokens == 8 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
+               d / 128 < 32) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      const size_t partial_cap = size_t(ws.exl3_r) * ws.max_io;
+      if (!LaunchExl3ProjectionsSplit8(obatch, ws.exl3_partial, partial_cap, 4, stream)) {
+        RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
+      }
     } else if (!crucible::NumericsExact() && n_tokens == 1 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
                d / 128 < 32) {
       Exl3ProjectionBatch obatch;

@@ -53,8 +53,12 @@ __global__ void __launch_bounds__(256) DFlashBf16LinearKernel(const float* __res
 #pragma unroll
   for (int r = 0; r < kDFlashLinRows; ++r) acc[r] = 0.0f;
   const uint16_t* wr = w + size_t(o) * size_t(in_dim);
+  using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+  const __amdgpu_buffer_rsrc_t wr_rsrc =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(wr), short(0), in_dim * 2, 0x31004000);
   for (int i = lane * 8; i < in_dim; i += 256) {
-    const uint4 u = *reinterpret_cast<const uint4*>(wr + i);
+    const U32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(wr_rsrc, uint32_t(i) * 2u, 0, 4);
+    const uint4 u = make_uint4(raw[0], raw[1], raw[2], raw[3]);
     float wv[8];
     wv[0] = __uint_as_float(u.x << 16); wv[1] = __uint_as_float(u.x & 0xFFFF0000u);
     wv[2] = __uint_as_float(u.y << 16); wv[3] = __uint_as_float(u.y & 0xFFFF0000u);
@@ -480,27 +484,47 @@ __global__ void __launch_bounds__(256) DFlashWmma16Kernel(
     int out_dim, int in_dim, float* __restrict__ out) {
   using B16 = short __attribute__((ext_vector_type(16)));
   using F8 = float __attribute__((ext_vector_type(8)));
+  using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int half = lane >> 4, i = lane & 15;
   const int row = blockIdx.y * 16 + i, col = blockIdx.x * 16 + i;
+  const uint16_t* w_base = w + size_t(blockIdx.x * 16) * size_t(in_dim);
+  const __amdgpu_buffer_rsrc_t w_rsrc =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(w_base), short(0), 16 * in_dim * 2, 0x31004000);
+  const uint32_t w_row_off = uint32_t(i) * uint32_t(in_dim) * 2u;
+  // 2-stage software prefetch on LoadNT weights hides DRAM latency behind shfl + x conversion + WMMA (bit-exact).
   F8 acc = {};
-  for (int k = 16 * wave; k < in_dim; k += 128) {
-    B16 a = {}, b = {};
-    const int off = k + half * 8;
-    const uint4 packed = *reinterpret_cast<const uint4*>(w + size_t(col) * in_dim + off);
-    const uint32_t words[] = {packed.x, packed.y, packed.z, packed.w};
+  const int k0 = 16 * wave;
+  if (k0 < in_dim) {
+    U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k0 + half * 8) * 2u, 0, 4);
+    for (int k = k0; k < in_dim; k += 128) {
+      const U32x4 cur_w = packed;
+      const int k_next = k + 128;
+      if (k_next < in_dim) {
+        packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k_next + half * 8) * 2u, 0, 4);
+      }
+      B16 a = {}, b = {};
+      const uint32_t words[] = {cur_w[0], cur_w[1], cur_w[2], cur_w[3]};
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const unsigned peer = __shfl_xor(words[j], 16);
-      const unsigned lo = half ? peer : words[j], hi = half ? words[j] : peer;
-      b[2 * j] = short(lo); b[2 * j + 1] = short(lo >> 16);
-      b[2 * j + 8] = short(hi); b[2 * j + 9] = short(hi >> 16);
-    }
-    if (row < rows) {
+      for (int j = 0; j < 4; ++j) {
+        const unsigned peer = __shfl_xor(words[j], 16);
+        const unsigned lo = half ? peer : words[j], hi = half ? words[j] : peer;
+        b[2 * j] = short(lo); b[2 * j + 1] = short(lo >> 16);
+        b[2 * j + 8] = short(hi); b[2 * j + 9] = short(hi >> 16);
+      }
+      if (row < rows) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + size_t(row) * in_dim + k);
 #pragma unroll
-      for (int j = 0; j < 16; ++j) a[j] = short(__float_as_uint(x[size_t(row) * in_dim + k + j]) >> 16);
+        for (int q = 0; q < 4; ++q) {
+          const float4 xv = x4[q];
+          a[4 * q + 0] = short(__float_as_uint(xv.x) >> 16);
+          a[4 * q + 1] = short(__float_as_uint(xv.y) >> 16);
+          a[4 * q + 2] = short(__float_as_uint(xv.z) >> 16);
+          a[4 * q + 3] = short(__float_as_uint(xv.w) >> 16);
+        }
+      }
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
     }
-    acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
   }
   __shared__ float partial[8][8][32];
 #pragma unroll

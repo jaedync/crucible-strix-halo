@@ -247,12 +247,101 @@ void TestUpload(const fs::path& dir, bool hybrid) {
 }
 }  // namespace
 
+// Exercise LaunchExl3ProjectionsSplit1 (a/4 % 8 == 0) and LaunchExl3ProjectionsSplit8 (S=2, S=4)
+// plus null-partial fail-closed guards against LaunchExl3Projections.
+void TestSplitProjectionKernels(const fs::path& dir) {
+  constexpr int kIn = 512;   // a = 32 -> a/4 = 8 (% 8 == 0) and a/2 = 16 (% 8 == 0)
+  constexpr int kOut = 256;  // 2 blocks of 128
+  std::map<std::string, RawTensor> tensors;
+  AddExl3Linear(tensors, "w0", kIn, kOut, 6);
+  AddExl3Linear(tensors, "w1", kIn, kOut, 4);
+  std::mt19937 rng(701);
+  for (auto& [name, t] : tensors) {
+    if (t.dtype == "I16") {
+      for (auto& b : t.bytes) b = uint8_t(rng());
+    } else if (t.dtype == "F16") {
+      for (size_t i = 0; i < t.bytes.size(); i += 2) {
+        const float x = (rng() & 1) ? 0.125f : -0.125f;
+        const uint16_t bits = F32ToF16(x);
+        std::memcpy(t.bytes.data() + i, &bits, 2);
+      }
+    }
+  }
+  size_t arena_bytes = 0;
+  for (const auto& [name, t] : tensors) arena_bytes += ink::Align256(t.bytes.size()) + 256;
+  ink::DeviceArena arena(arena_bytes + 4096);
+  auto upload_mat = [&](const std::string& key, int k) {
+    const auto& tr = tensors.at(key + ".trellis");
+    const auto& su = tensors.at(key + ".suh");
+    const auto& sv = tensors.at(key + ".svh");
+    return ink::UploadExl3LinearToArena(arena, tr.bytes.data(),
+                                        reinterpret_cast<const uint16_t*>(su.bytes.data()),
+                                        reinterpret_cast<const uint16_t*>(sv.bytes.data()), kIn, kOut, k);
+  };
+  const ink::Inkling2LinearRef w0 = upload_mat("w0", 6);
+  const ink::Inkling2LinearRef w1 = upload_mat("w1", 4);
+
+  std::vector<float> h_x(8 * kIn);
+  for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = float(int(rng() % 31) - 15) * 0.0625f;
+  ink::DeviceArena io_arena(1024 * 1024);
+  float* d_x = reinterpret_cast<float*>(io_arena.UploadRaw(h_x.data(), h_x.size() * sizeof(float)));
+  float* d_ref0 = reinterpret_cast<float*>(io_arena.AllocBytes(8 * kOut * sizeof(float)));
+  float* d_ref1 = reinterpret_cast<float*>(io_arena.AllocBytes(8 * kOut * sizeof(float)));
+  float* d_got0 = reinterpret_cast<float*>(io_arena.AllocBytes(8 * kOut * sizeof(float)));
+  float* d_got1 = reinterpret_cast<float*>(io_arena.AllocBytes(8 * kOut * sizeof(float)));
+  constexpr size_t kPartCap = 4 * 8 * 2 * kOut;
+  float* d_part = reinterpret_cast<float*>(io_arena.AllocBytes(kPartCap * sizeof(float)));
+
+  ink::Exl3ProjectionBatch ref_batch, got_batch;
+  ref_batch.Add(w0, d_x, d_ref0, kIn, kOut);
+  ref_batch.Add(w1, d_x, d_ref1, kIn, kOut);
+  got_batch.Add(w0, d_x, d_got0, kIn, kOut);
+  got_batch.Add(w1, d_x, d_got1, kIn, kOut);
+
+  // Guard checks: null partial must return false.
+  const bool null_s1 = ink::LaunchExl3ProjectionsSplit1(got_batch, nullptr, kPartCap, 4, nullptr);
+  const bool null_s8 = ink::LaunchExl3ProjectionsSplit8(got_batch, nullptr, kPartCap, 4, nullptr);
+  assert(!null_s1 && !null_s8);
+
+  // B=1 Split-K (S=4) vs unsplit LaunchExl3Projections.
+  ink::LaunchExl3Projections(ref_batch, 1, nullptr);
+  const bool ok_s1 = ink::LaunchExl3ProjectionsSplit1(got_batch, d_part, kPartCap, 4, nullptr);
+  assert(ok_s1);
+  HIP_OK(hipDeviceSynchronize());
+  auto check_close = [&](const float* d_a, const float* d_b, int rows, float tol) {
+    std::vector<float> a(size_t(rows) * kOut), b(size_t(rows) * kOut);
+    HIP_OK(hipMemcpy(a.data(), d_a, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(b.data(), d_b, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+      assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+      max_diff = std::max(max_diff, std::fabs(a[i] - b[i]));
+    }
+    assert(max_diff < tol);
+  };
+  check_close(d_ref0, d_got0, 1, 1e-4f);
+  check_close(d_ref1, d_got1, 1, 1e-4f);
+
+  // B=8 Split-K (S=2 and S=4) vs unsplit LaunchExl3Projections.
+  ink::LaunchExl3Projections(ref_batch, 8, nullptr);
+  for (int splits : {2, 4}) {
+    const bool ok_s8 = ink::LaunchExl3ProjectionsSplit8(got_batch, d_part, kPartCap, splits, nullptr);
+    assert(ok_s8);
+    HIP_OK(hipDeviceSynchronize());
+    check_close(d_ref0, d_got0, 8, 1e-4f);
+    check_close(d_ref1, d_got1, 8, 1e-4f);
+  }
+  std::puts("PASS: TestSplitProjectionKernels (Split1 S=4 and Split8 S=2,4 + null-partial guards)");
+}
+
 int main() {
   const auto dir = fs::temp_directory_path() / ("inkling2-exl3-" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) return 1;
   TestUpload(dir, false);
   fs::create_directory(dir / "hybrid");
   TestUpload(dir / "hybrid", true);
+  fs::create_directory(dir / "split");
+  TestSplitProjectionKernels(dir / "split");
   fs::remove_all(dir);
-  std::puts("PASS: EXL3 and hybrid chunk, graph and slot batch parity");
+  std::puts("PASS: EXL3 and hybrid chunk, graph, split-K and slot batch parity");
 }
