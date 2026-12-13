@@ -3,6 +3,27 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.13 (2026-12-13)
+
+Release v0.44.13 adds native zero-Python DFlash 2 speculative decoding (`--dflash`) and bounded HIP graph replay (`1..8` token AR/verify shapes) for Inkling 2 Mini (`+61.2%` greedy math to `76.75 tok/s`, `+46.8%` `T=1.0` math to `69.01 tok/s`, `+20.4%` greedy code to `57.66 tok/s`, with lossless SHA-256 text parity against AR), and cuts GLM-5.3-Flash `C=4` MTP-3 pass latency by `6.88%` full-16-row (`8.94%` no-stall) via expanded `K=4..6` decode WMMA (`>= 32` output groups) and non-temporal multi-stream KDA state streaming (`0` spills across all four ROCm 10.2 plugins).
+
+### Inkling 2 Mini native DFlash 2 (`--dflash`), HIP graphs, and review hardening (`libcrucible_inkling2.so`, `96/96` zero-spill)
+
+- Added opt-in native zero-Python DFlash 2 drafter support (`--dflash <dir>`, supporting `incoai/Inkling-2-Mini-DFlash2` `block_size=8`, `selector_top_k=16`) in `libcrucible_inkling2.so` and `crucible-server`, with shared keyed target noise (`engine/layers/keyed_noise.h`), bounded LRU HIP graph capture/replay (`forward_graph_cache.h`, `gpu_forward_graph.h`) for `1..8` token target forwards, and UMA memory fit accounting (`zero_config.rs`).
+- Fixed both `v0.44.12` review items (`GateRowStride` 16-byte row alignment for `float4` message gate loads in `arena_plan.h` and `__syncthreads()` staging barrier in `gpu_message_gate.h`) while preserving `v0.44.12` Wave32 WMMA prefill and vectorized BF16 router throughput.
+- Hardened DFlash NaN candidate ID sanitization before `DFlashLatticeKernel`, 64-bit shape/header overflow and `1 MiB` `config.json` limits, value-keyed graph tap layouts, RAII stream sync guards, and early `CRUCIBLE_E_CONFIG` draft validation before target upload.
+- Live `crucible-server` verification on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (`performance` profile, `256` tokens, `4/4` exact SHA-256 text digest matches between AR `spec=0` and `--dflash` `spec=7`):
+  - Math reasoning prompt: `47.62` to `76.75 tok/s` greedy (`+61.2%`), `47.00` to `69.01 tok/s` `T=1.0` (`+46.8%`).
+  - Code prompt: `47.89` to `57.66 tok/s` greedy (`+20.4%`), `47.25` to `48.43 tok/s` `T=1.0` (`+2.5%`).
+  - Preserves cold prefill (`771.72 tok/s` at `5,614` tokens, `cache_n=0`) and `47.0 to 47.9 tok/s` AR decode; verified with `96/96` zero-spill ROCm 10.2 kernels, `test_inkling2_dflash_gpu` (including NaN-logits regression), `test_inkling2_gpu_parity`, `15/15` ASan+UBSan C++ tests, and `crucible-server` Rust tests.
+
+### GLM-5.3-Flash `C=4` decode WMMA (`K=4..6`) and multi-stream KDA state streaming (`libcrucible_glm5next.so`, `191/191` zero-spill)
+
+- Templated `Glm5NextExl3DecodeWmmaKernel<K>` for `K = 4, 5, 6` (`engine/model/glm5next/gpu_exl3_kernels.h`), lowered non-exact WMMA dispatch from `n_out_groups >= 64` to `>= 32` (`kda.o_proj`, `mla.o_proj`, `shared.down`), and templated `Glm5NextKdaDecodeSplitHalfBf16Body<StreamState>` (`gpu_kda_kernels.h`, `gpu_model.h`) to use non-temporal `raw_buffer_{load,store}_b128(..., 4)` when `B >= 2` while keeping cached loads and stores at `B == 1`.
+- 2-round interleaved same-prompt ABBA vs `v0.44.11` on `GLM-5.3-Flash-exl3-sc_2.60bpw` (`performance` profile, `7/7` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity):
+  - `C=4` MTP-3 vendor-sampled (`T=1.0, top_p=0.95`): full-16-row steady-state `185.24 -> 172.49 ms/pass` (`-6.88%`, `+7.39%` pass rate), all-4-streams no-stall `179.83 -> 163.75 ms/pass` (`-8.94%`, `+9.82%` pass rate), aggregate `41.17 -> 41.69 tok/s` (`+1.24%`).
+  - `C=1` AR (`15.86 -> 15.84 tok/s`, `-0.09%`), `C=1` MTP-3 greedy (`25.47 -> 25.50 tok/s`, `+0.10%`), and `16K` prefill (`730.71 -> 729.25 tok/s`, `-0.20%`) stay flat.
+
 ## v0.44.12 (2026-12-12)
 
 Release v0.44.12 delivers a `2.42x` prefill speedup (`+142.3%` to `801.01 tok/s` at `4K`, `-5.9 W`) and `+5.1% to +20.7%` decode speedup on Inkling 2 Mini via Wave32 WMMA prefill and vectorized BF16 message/router gates, and pushes Qwen4-35B-A3B concurrent sampled decode to `425.56 tok/s` at `C=16` (`-3.19%` `ms/pass`, `-2.78%` at `C=12`) via MALL-preserving streaming GDN state stores and a single-pass 32-row EXL3 ring kernel (`0` spills across all four ROCm 10.2 plugins).
