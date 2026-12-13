@@ -448,21 +448,25 @@ impl<'s> Handler<'s> {
         if path != "/v1/models" {
             return Err(ApiError::status("This endpoint is not supported.", 404).into());
         }
-        let mut names = vec![service.opt.model.clone()];
+        let version = crate::version::server_version();
+        let model = |name: &str, context: Option<i64>| {
+            let mut entry = dict! {"id" => name, "object" => "model", "created" => 0i64, "owned_by" => "crucible",
+            "crucible_version" => version.as_str(), "sampling_defaults" => sampling_defaults(service)};
+            if let Some(tokens) = context {
+                entry.insert("max_model_len".into(), Value::Int(tokens));
+                entry.insert("context_length".into(), Value::Int(tokens));
+            }
+            Value::Dict(entry)
+        };
+        let context = service.context().filter(|&n| n > 0);
+        let mut data = vec![model(&service.opt.model, context)];
         if service.ablate_available() {
-            names.extend(service.ablated_names.iter().cloned());
+            data.extend(service.ablated_names.iter().map(|name| model(name, context)));
         }
         if service.loop_available() {
-            names.extend(service.looped_names.iter().cloned());
+            let loop_context = context.map(|n| service.loop_context(n));
+            data.extend(service.looped_names.iter().map(|name| model(name, loop_context)));
         }
-        let version = crate::version::server_version();
-        let data: Vec<Value> = names
-            .into_iter()
-            .map(|name| {
-                Value::Dict(dict! {"id" => name, "object" => "model", "created" => 0i64, "owned_by" => "crucible",
-                "crucible_version" => version.as_str(), "sampling_defaults" => sampling_defaults(service)})
-            })
-            .collect();
         let body = dict! {"object" => "list", "crucible_version" => version.as_str(), "data" => data};
         self.wire.send_json(200, &Value::Dict(body), &[])
     }

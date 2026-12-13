@@ -49,6 +49,8 @@ curl -sS -N http://127.0.0.1:8790/v1/chat/completions \
 
 Set `stream` to `false` for one JSON response.
 Use `GET /v1/models` to get the loaded model ID.
+Each entry reports the active context limit in tokens per slot as `max_model_len` and `context_length` when the limit is known.
+Looped models use the lower of the slot limit and the loop limit.
 By default, the served model ID is the detected model name (for example `qwen4-35b-a3b`, `qwen4-27b`,
 `qwen3.8-flash-next`, `glm-5.3-flash`, `inkling2-mini`, or `hy4-flash`), or `crucible` when unknown.
 Use `--model-id NAME` to override it. When `--model-id` is omitted, requests that send `"model": "crucible"`

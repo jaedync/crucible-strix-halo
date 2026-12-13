@@ -110,6 +110,17 @@ fn model_discovery_accepts_a_limit_query() {
 }
 
 #[test]
+fn model_discovery_omits_unknown_or_nonpositive_context() {
+    for context in [Value::Null, Value::Int(0), Value::Int(-1)] {
+        let (svc, _) = service(FakeBackend::new(context), FakeTokenizer::new(vec![]), ServiceOptions::default());
+        let models = j(&send(&svc, "/v1/models", "", None).output);
+        let first = &models.get("data").unwrap().as_list().unwrap()[0];
+        assert!(first.get("max_model_len").is_none());
+        assert!(first.get("context_length").is_none());
+    }
+}
+
+#[test]
 fn completion_routes_use_the_path_not_the_query() {
     for (route, payload) in [("/v1/chat/completions", CHAT), ("/v1/completions", r#"{"prompt":"test"}"#)] {
         let (svc, _) = fixture(completion(), "ok");
