@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(64) DFlashCtxKvWriteKernel(const float* __rest
   v_ring[off + i + half] = DFlashF32ToBf16(vr[i + half]);
 }
 
-// kDFlashMaxSlotBatch is defined in dflash_device_state.h (included before gpu_dflash_kernels.h).
+// kDFlashMaxSlotBatch is defined in dflash_geometry.h.
 struct DFlashTapDsts8 {
   float* dst[kDFlashMaxSlotBatch] = {};
 };
@@ -225,7 +225,8 @@ __global__ void __launch_bounds__(256) DFlashScatterTapsSlotsKernel(
   float* dst = dsts.dst[b];
   if (!dst) return;
   const float* src = src_taps + size_t(b) * size_t(feat_width);
-  if ((feat_width & 3) == 0) {
+  const bool aligned16 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0;
+  if (aligned16 && (feat_width & 3) == 0) {
     const int n4 = feat_width >> 2;
     float4* d4 = reinterpret_cast<float4*>(dst);
     const float4* s4 = reinterpret_cast<const float4*>(src);

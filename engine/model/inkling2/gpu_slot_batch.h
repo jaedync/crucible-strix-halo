@@ -80,7 +80,7 @@ inline void ValidateSlotBatchWeights(const Inkling2DeviceWeights& dw, const Inkl
 // changes no slot. Returns B.
 inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
                              const std::vector<Inkling2DeviceState*>& slots, const Inkling2DeviceWorkspace& ws,
-                             ForwardLogitsMode logits_mode) {
+                             ForwardLogitsMode logits_mode, DFlashTapBuffer capture = {}) {
   ValidateSlotBatchWeights(dw, ws);
   const auto& g = dw.geom;
   const int b = int(tokens.size());
@@ -94,6 +94,9 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   if (b > ws.max_tokens) throw std::out_of_range("inkling2: slot batch exceeds workspace max_tokens");
   if (logits_mode == ForwardLogitsMode::kAllRows && b > ws.max_logit_rows) {
     throw std::out_of_range("inkling2: slot batch exceeds workspace max_logit_rows");
+  }
+  if (capture.geom && (!capture.rows || capture.capacity < b || !ValidateDFlashAgainstTarget(*capture.geom, g))) {
+    throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for slot batch");
   }
   for (int i = 0; i < b; ++i) {
     const Inkling2DeviceState* st = slots[size_t(i)];
@@ -124,10 +127,8 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   if (n < 1 || n > kMaxSlotBatch) {
     throw std::invalid_argument("inkling2: EnqueueSlotBatch expects 1..kMaxSlotBatch slots");
   }
-  if (capture.geom) {
-    if (!capture.rows || capture.capacity < n || capture.geom->hidden != g.hidden) {
-      throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for EnqueueSlotBatch");
-    }
+  if (capture.geom && (!capture.rows || capture.capacity < n || !ValidateDFlashAgainstTarget(*capture.geom, g))) {
+    throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for EnqueueSlotBatch");
   }
   const int d = g.hidden;
   const int q_dim = g.q_heads * g.head_dim;
@@ -412,7 +413,6 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     HIP_OK(hipGetLastError());
   }
   if (logits_mode == ForwardLogitsMode::kSkipLogits) return;
-  HIP_OK(hipGetLastError());
   const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
   RunInkling2Linear(dw.unembed, ws.h_next, n, unembed_stride, ws.logits, ws, stream);
   InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, n), 256, 0, stream>>>(
@@ -455,7 +455,7 @@ inline std::vector<float> ForwardSlotBatchGpu(
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding = false, hipStream_t stream = nullptr,
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows, DFlashTapBuffer capture = {}) {
-  const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, logits_mode);
+  const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, logits_mode, capture);
   if (n_slots == 1) {
     // A one-slot batch is a plain decode step.
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
@@ -475,7 +475,7 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture) {
   if (&dw != dw_ || !stream) throw std::invalid_argument("inkling2: invalid slot graph owner or stream");
   static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
-  const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode);
+  const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode, capture);
   if (n == 1) return Forward(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture);
   auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture);
   std::array<int, kInkling2MaxDecodeSlots> positions{};

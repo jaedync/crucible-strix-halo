@@ -1237,6 +1237,33 @@ static void TestSlotBatchDecodeParity() {
                             want_tap.size() * sizeof(float)));
       }
     }
+    // Fail-closed DFlashTapBuffer checks: invalid geometry and graph cache-hit capacity shrink must throw
+    // before any launch and leave slot positions unchanged.
+    {
+      Inkling2DeviceState s0(g, kCtx), s1(g, kCtx), s2(g, kCtx);
+      Inkling2ForwardGraphs cg(dw, 4);
+      const std::vector<Inkling2DeviceState*> ptrs = {&s0, &s1, &s2};
+      Inkling2DFlashGeometry bad_dg = dg;
+      bad_dg.num_taps = 0;
+      AssertThrows<std::invalid_argument>([&] {
+        (void)ForwardSlotBatchGpu(dw, {1, 2, 3}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                                  DFlashTapBuffer{&bad_dg, d_batch_taps, 3});
+      });
+      AssertThrows<std::invalid_argument>([&] {
+        (void)cg.ForwardSlots(dw, {1, 2, 3}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                              DFlashTapBuffer{&bad_dg, d_batch_taps, 3});
+      });
+      assert(s0.pos == 0 && s1.pos == 0 && s2.pos == 0);
+      // Capture valid B=3 graph with capacity=3, then replay with capacity=2 (must reject before hipGraphLaunch).
+      (void)cg.ForwardSlots(dw, {1, 2, 3}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                            DFlashTapBuffer{&dg, d_batch_taps, 3});
+      assert(s0.pos == 1 && s1.pos == 1 && s2.pos == 1);
+      AssertThrows<std::invalid_argument>([&] {
+        (void)cg.ForwardSlots(dw, {4, 5, 6}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                              DFlashTapBuffer{&dg, d_batch_taps, 2});
+      });
+      assert(s0.pos == 1 && s1.pos == 1 && s2.pos == 1);
+    }
   }
 
   HIP_OK(hipStreamDestroy(stream));

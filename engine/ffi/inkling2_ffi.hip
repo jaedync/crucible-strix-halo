@@ -270,7 +270,7 @@ class Inkling2GpuSession final : public SessionBackend {
         const double dt = std::max(0.0, inkling2::SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         // EmitSampled may erase a finished request. Collect surviving dflash_states after EmitSampled so
-        // async CommitDFlashContextSlotsTu never references a freed request's DFlash arena.
+        // async ScatterDFlashTapsSlotsTu / CommitDFlashContextTu never references a freed request's DFlash arena.
         for (size_t k = 0; k < group.size(); ++k) {
           group[k]->decode_seconds += dt;
           Events step_events = EmitSampled(*group[k], logits.data() + k * size_t(vocab), vocab);
@@ -387,6 +387,7 @@ class Inkling2GpuSession final : public SessionBackend {
     const double t0 = inkling2::SteadyNowSeconds();
     bool mutated = false;
     try {
+      if (r.dflash_state && r.dflash_state->pending_count > 0) mutated = true;
       FlushPendingDraft(r);
       const auto proposal = Propose(r, max_drafts);
       const std::vector<int> drafts =
@@ -490,7 +491,7 @@ class Inkling2GpuSession final : public SessionBackend {
     // Best-effort drain of async DFlash/MTP work on stream_ before freeing state arenas;
     // never throw on a poisoned/faulted stream so requests_.erase always runs.
     auto it = requests_.find(id);
-    if (!poisoned_ && it != requests_.end() && (it->second.dflash_state || it->second.mtp_state)) {
+    if (stream_.handle && it != requests_.end() && (it->second.dflash_state || it->second.mtp_state)) {
       (void)hipStreamSynchronize(stream_.handle);
     }
     // A captured group can include any active state. Drop all references before freeing it.
