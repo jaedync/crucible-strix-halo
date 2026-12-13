@@ -944,7 +944,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Qwen4-35B-A3B: directory of a DFlash2 draft checkpoint for serial or batched verification.".into()),
+            help: Some("DFlash 2 draft directory for Qwen4-35B-A3B or the Inkling 2 Mini batch plugin.".into()),
             required: false,
         },
         Action {

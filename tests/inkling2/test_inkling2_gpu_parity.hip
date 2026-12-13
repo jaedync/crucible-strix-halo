@@ -9,6 +9,7 @@
 //      - Fail-closed ForwardTokensGpu checks + st.pos preservation on error
 #include "../../engine/model/inkling2/cpu_forward.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/gpu_forward_graph.h"
 #include "../../engine/model/inkling2/gpu_mtp_state.h"
 #include "../../engine/model/inkling2/quant_embed.h"
 
@@ -483,6 +484,32 @@ static void TestInkling2TinyGpuParity() {
       }
     }
 
+    // DFlash needs the normalized output for every row, including prefill rows without logits.
+    const auto& dg = kInkling2TinyDFlash;
+    std::vector<float> normalized(size_t(T) * g.hidden);
+    HIP_OK(hipMemcpy(normalized.data(), ws.h_next, normalized.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (auto mode : {ForwardLogitsMode::kSkipLogits, ForwardLogitsMode::kLastRowOnly, ForwardLogitsMode::kAllRows}) {
+      Inkling2DeviceState ds(g, 32);
+      HIP_OK(hipMemset(tap_ws.taps, 0xff, taps.size() * sizeof(float)));
+      const DFlashTapBuffer capture{&dg, tap_ws.taps, T};
+      const auto logits = ForwardTokensGpu(dev_w, tokens, ds, ws, bf16_act, nullptr, nullptr, mode, 0,
+                                            nullptr, nullptr, capture);
+      if (mode == ForwardLogitsMode::kSkipLogits) assert(logits.empty());
+      if (mode == ForwardLogitsMode::kLastRowOnly) {
+        assert(logits.size() == size_t(g.unpadded_vocab));
+        assert(std::equal(logits.begin(), logits.end(), gpu_logits_prefill.end() - g.unpadded_vocab));
+      }
+      if (mode == ForwardLogitsMode::kAllRows) assert(logits == gpu_logits_prefill);
+      HIP_OK(hipMemcpy(taps.data(), tap_ws.taps, taps.size() * sizeof(float), hipMemcpyDeviceToHost));
+      for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < dg.num_taps; ++i) {
+          const auto& ref = i == dg.num_taps - 1 ? normalized : gpu_apps[dg.target_layer_ids[i] - 1];
+          assert(!std::memcmp(ref.data() + size_t(t) * g.hidden,
+                              taps.data() + (size_t(t) * dg.num_taps + i) * g.hidden, g.hidden * sizeof(float)));
+        }
+      }
+    }
+
     float worst_app_abs = 0.0f;
     float worst_app_rel = 0.0f;
     for (int a = 0; a < g.LogicalApps(); ++a) {
@@ -755,7 +782,7 @@ static void TestExpertGroups() {
   auto* dev_perm = arena.UploadVector(perm);
   auto* dev_inverse = arena.UploadVector(inverse);
   auto* dev_tasks = arena.UploadVector(tasks);
-  for (int tokens : {2, 4, 7, 8, 11, 16, 128, 255, 512}) {
+  for (int tokens : {2, 3, 4, 5, 6, 7, 8, 11, 16, 128, 255, 512}) {
     const int slots = tokens * k;
     for (int mode : {0, 1, 2}) {
       for (int i = 0; i < slots; ++i) {
@@ -764,8 +791,9 @@ static void TestExpertGroups() {
       HIP_OK(hipMemcpy(dev_ids, ids.data(), slots * sizeof(int), hipMemcpyHostToDevice));
       for (bool wide : {true, false}) {
         const int bound = ExpertGroupBound(slots, g.n_experts, wide);
-        InklingMoeGroupKernel<<<1, 128, slots * sizeof(int)>>>(
-            dev_ids, slots, wide, bound, dev_tasks, dev_perm, dev_inverse);
+        const bool single_read = tokens <= 8 && wide;
+        InklingMoeGroupKernel<<<1, 128, size_t(slots) * sizeof(int)>>>(
+            dev_ids, slots, wide, bound, dev_tasks, dev_perm, dev_inverse, single_read);
         HIP_OK(hipGetLastError());
         HIP_OK(hipMemcpy(tasks.data(), dev_tasks, bound * sizeof(ExpertGroup), hipMemcpyDeviceToHost));
         HIP_OK(hipMemcpy(perm.data(), dev_perm, slots * sizeof(int), hipMemcpyDeviceToHost));
@@ -774,7 +802,12 @@ static void TestExpertGroups() {
         for (int j = 0; j < bound; ++j) {
           const auto& t = tasks[j];
           if (!t.rows) continue;
-          assert(t.rows == 1 || t.rows == 2 || t.rows == 4 || (wide && t.rows == 8));
+          if (single_read) {
+            assert(t.rows >= 1 && t.rows <= 8);
+            if (mode == 0) assert(t.rows == tokens);
+          } else {
+            assert(t.rows == 1 || t.rows == 2 || t.rows == 4 || (wide && t.rows == 8));
+          }
           assert(t.first >= 0 && t.first <= slots - t.rows);
           for (int r = t.first; r < t.first + t.rows; ++r) {
             const int s = perm[r];
@@ -814,6 +847,145 @@ static void TestVerifyPrefix() {
       assert(a == b);
     }
   }
+}
+
+static std::vector<uint8_t> DeviceBytes(const void* p, size_t n) {
+  std::vector<uint8_t> out(n);
+  if (n) HIP_OK(hipMemcpy(out.data(), p, n, hipMemcpyDeviceToHost));
+  return out;
+}
+
+static void AssertSameState(const Inkling2DeviceState& a, const Inkling2DeviceState& b) {
+  assert(a.pos == b.pos && a.kv_pool_bytes == b.kv_pool_bytes && a.conv_pool_bytes == b.conv_pool_bytes);
+  assert(DeviceBytes(a.kv_arena.base, a.kv_pool_bytes) == DeviceBytes(b.kv_arena.base, b.kv_pool_bytes));
+  assert(DeviceBytes(a.conv_arena.base, a.conv_pool_bytes) == DeviceBytes(b.conv_arena.base, b.conv_pool_bytes));
+}
+
+static void AssertSameBits(const std::vector<float>& a, const std::vector<float>& b, const char* what, int step) {
+  if (a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0) return;
+  std::fprintf(stderr, "graph replay differs from eager: %s step=%d sizes=%zu/%zu\n", what, step, a.size(), b.size());
+  throw std::runtime_error("graph replay parity");
+}
+
+// Replays captured target forwards for 1..8 token shapes (AR, multi-token
+// chunks, verification with partial commits) at advancing positions and
+// across SWA ring wraps. Each step must match the eager forward bit for bit,
+// and the KV/conv state must stay byte-identical. A graph that keeps the
+// capture-time position, a stale address or a wrong h_cur parity fails here.
+static void TestForwardGraphReplay() {
+  const auto g = kInkling2Tiny;
+  const auto weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 9091));
+  const auto other_weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 9092));
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  std::mt19937 rng(20261213u);
+  auto random_tokens = [&](int n) {
+    std::vector<int> t(static_cast<size_t>(n));
+    for (int& x : t) x = 3 + int(rng() % unsigned(g.vocab - 3));
+    return t;
+  };
+  for (bool bf16 : {false, true}) {
+    Inkling2DeviceWorkspace ws_e(g, 9), ws_g(g, 9);
+    Inkling2VerifyStaging stage_e(g, 8), stage_g(g, 8);
+    Inkling2DeviceState eager(g, 64), graphed(g, 64);
+    Inkling2ForwardGraphs graphs(weights);
+
+    AssertThrows<std::invalid_argument>([&] { (void)graphs.Forward(weights, {1}, graphed, ws_g, bf16, nullptr); });
+    AssertThrows<std::invalid_argument>([&] { (void)graphs.Forward(other_weights, {1}, graphed, ws_g, bf16, stream); });
+    assert(graphed.pos == 0 && graphs.Size() == 0);
+
+    const std::vector<int> prompt{1, 7, 13, 2, 19};
+    AssertSameBits(ForwardTokensGpu(weights, prompt, eager, ws_e, bf16, nullptr, stream),
+                   ForwardTokensGpu(weights, prompt, graphed, ws_g, bf16, nullptr, stream), "prompt", -1);
+    // Shapes 1..8 in each role, then repeats that must replay. kind 0: AR or
+    // plain chunk, kind 1: verification with a random kept prefix.
+    struct Step { int n; int kind; ForwardLogitsMode mode; };
+    std::vector<Step> steps;
+    for (int n = 1; n <= 8; ++n) steps.push_back({n, n > 1 ? 1 : 0, ForwardLogitsMode::kAllRows});
+    for (int n : {1, 1, 1, 2, 1, 1, 3, 1, 1}) steps.push_back({n, 0, ForwardLogitsMode::kLastRowOnly});
+    for (int n : {4, 2, 8, 3}) steps.push_back({n, 1, ForwardLogitsMode::kAllRows});
+    for (int n : {1, 1, 2, 1}) steps.push_back({n, 0, ForwardLogitsMode::kAllRows});
+    int step_no = 0;
+    for (const Step& s : steps) {
+      const auto toks = random_tokens(s.n);
+      const bool verify = s.kind == 1;
+      const int keep = verify ? 1 + int(rng() % unsigned(s.n)) : s.n;
+      if (eager.pos + s.n > eager.max_ctx) break;
+      const auto a = ForwardTokensGpu(weights, toks, eager, ws_e, bf16, nullptr, stream, s.mode, 0, nullptr,
+                                      verify ? &stage_e : nullptr);
+      const auto b = graphs.Forward(weights, toks, graphed, ws_g, bf16, stream, s.mode, nullptr,
+                                    verify ? &stage_g : nullptr);
+      AssertSameBits(a, b, verify ? "verify" : "forward", step_no);
+      if (verify) {
+        CommitVerifyPrefix(eager, stage_e, keep, stream);
+        CommitVerifyPrefix(graphed, stage_g, keep, stream);
+      }
+      HIP_OK(hipStreamSynchronize(stream));
+      AssertSameState(eager, graphed);
+      ++step_no;
+    }
+    assert(step_no == int(steps.size()));
+    assert(eager.pos > g.sliding_window * 4);  // Several SWA ring wraps happened under replay.
+    const auto& stats = graphs.Stats();
+    assert(stats.captures == graphs.Size() && stats.evictions == 0);
+    assert(stats.captures + stats.replays == size_t(step_no));
+    assert(stats.replays >= 12);  // Real reuse, not one capture per step.
+
+    // More than 8 tokens runs eager through the same entry point.
+    const auto big = random_tokens(9);
+    AssertSameBits(ForwardTokensGpu(weights, big, eager, ws_e, bf16, nullptr, stream),
+                   graphs.Forward(weights, big, graphed, ws_g, bf16, stream), "eager fallback", step_no);
+    assert(graphs.EagerFallbacks() == 1);
+    AssertSameState(eager, graphed);
+
+    // A failed validation leaves the position and the cache unchanged.
+    const size_t before = graphs.Size();
+    AssertThrows<std::out_of_range>([&] { (void)graphs.Forward(weights, {g.vocab}, graphed, ws_g, bf16, stream); });
+    assert(graphed.pos == eager.pos && graphs.Size() == before);
+  }
+
+  // Bounded cache: capacity 2 with 3 alternating keys evicts and recaptures;
+  // fresh states at new addresses never reuse a graph of a freed state.
+  {
+    Inkling2DeviceWorkspace ws_e(g, 8), ws_g(g, 8);
+    Inkling2ForwardGraphs graphs(weights, 2);
+    for (int round = 0; round < 2; ++round) {
+      Inkling2DeviceState eager(g, 64), graphed(g, 64);
+      for (int i = 0; i < 12; ++i) {
+        const auto toks = random_tokens(1 + i % 3);
+        AssertSameBits(ForwardTokensGpu(weights, toks, eager, ws_e, false, nullptr, stream),
+                       graphs.Forward(weights, toks, graphed, ws_g, false, stream), "bounded", i);
+      }
+      HIP_OK(hipStreamSynchronize(stream));
+      AssertSameState(eager, graphed);
+      assert(graphs.Size() <= 2);
+    }
+    assert(graphs.Stats().evictions > 0);
+  }
+
+  // An odd number of logical apps flips the h_cur/h_next ping-pong on every
+  // forward, so consecutive AR steps alternate between two graphs.
+  {
+    Inkling2Geometry odd = g;
+    odd.layers = 7;  // 7 + 2 * 4 = 15 logical apps.
+    assert(odd.IsValid() && odd.LogicalApps() % 2 == 1);
+    const auto odd_weights = UploadInkling2DenseWeights(MakeSyntheticWeights(odd, 9093));
+    Inkling2DeviceWorkspace ws_e(odd, 8), ws_g(odd, 8);
+    Inkling2DeviceState eager(odd, 64), graphed(odd, 64);
+    Inkling2ForwardGraphs graphs(odd_weights);
+    for (int i = 0; i < 14; ++i) {
+      const auto toks = random_tokens(i < 10 ? 1 : 2 + i % 3);
+      float* const before = ws_g.h_cur;
+      AssertSameBits(ForwardTokensGpu(odd_weights, toks, eager, ws_e, false, nullptr, stream),
+                     graphs.Forward(odd_weights, toks, graphed, ws_g, false, stream), "odd apps", i);
+      assert(ws_g.h_cur != before);
+    }
+    HIP_OK(hipStreamSynchronize(stream));
+    AssertSameState(eager, graphed);
+    assert(graphs.Stats().captures >= 2 && graphs.Stats().replays >= 8);
+  }
+  HIP_OK(hipStreamDestroy(stream));
+  std::puts("PASS: forward graph replay matches eager bit for bit for shapes 1..8 (AR, chunk, verify)");
 }
 
 static void TestRouterOrdering() {
@@ -883,16 +1055,21 @@ static void TestAttentionPipeline() {
   auto* next_k = fill(rows * kv_dim);
   auto* next_v = fill(rows * kv_dim);
   auto* out = fill(rows * q_dim);
+  auto* pos_word = reinterpret_cast<int*>(arena.AllocBytes(sizeof(int)));
   for (bool full : {true, false}) for (bool bf16 : {false, true}) {
     for (int pos : {0, 7, 31, 32, 511, 1019, 1024, 1041, max_pos}) {
       for (int n : {1, 8, rows}) {
         const bool stage = !full && n > 1;
+        // The Mini arm reads the position from device memory with a poisoned
+        // by-value argument, as a graph replay does.
+        HIP_OK(hipMemcpy(pos_word, &pos, sizeof(int), hipMemcpyHostToDevice));
         auto run = [&]<bool Mini>() {
           std::vector<float> result(n * q_dim);
           HIP_OK(hipMemset(out, 0xff, result.size() * sizeof(float)));
           InklingAttnGatedKernel<Mini><<<dim3(heads, n), 256>>>(
               q, k, v, stage ? next_k : nullptr, stage ? next_v : nullptr, bias, sinks, gate,
-              n, pos, heads, kv_heads, hd, window, window, full ? max_pos + rows : window, full, bf16, out);
+              n, Mini ? -12345 : pos, Mini ? pos_word : nullptr, heads, kv_heads, hd, window, window,
+              full ? max_pos + rows : window, full, bf16, out);
           HIP_OK(hipGetLastError());
           HIP_OK(hipMemcpy(result.data(), out, result.size() * sizeof(float), hipMemcpyDeviceToHost));
           return result;
@@ -919,6 +1096,7 @@ int main() {
   TestRouterOrdering();
   TestExpertGroups();
   TestVerifyPrefix();
+  TestForwardGraphReplay();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);
   TestQuantEmbeddingParity();

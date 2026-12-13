@@ -124,6 +124,17 @@ target_link_libraries(inkling2_spec_verify_test PRIVATE crucible_host Threads::T
 target_compile_options(inkling2_spec_verify_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME inkling2_spec_verify_test COMMAND inkling2_spec_verify_test)
 
+add_executable(inkling2_dflash_test tests/inkling2/test_inkling2_dflash.cc)
+target_include_directories(inkling2_dflash_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(inkling2_dflash_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(inkling2_dflash_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_dflash_test COMMAND inkling2_dflash_test)
+
+add_executable(inkling2_graph_cache_test tests/inkling2/test_inkling2_graph_cache.cc)
+target_include_directories(inkling2_graph_cache_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(inkling2_graph_cache_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME inkling2_graph_cache_test COMMAND inkling2_graph_cache_test)
+
 # GLM-5.3-Flash (glm5_next) pure-host C++20 unit tests (config/arena planner, CPU text ref, vision ref).
 add_executable(glm5next_config_arena_test tests/glm5next/test_glm5next_config_arena.cc)
 target_include_directories(glm5next_config_arena_test PRIVATE "${CMAKE_SOURCE_DIR}")

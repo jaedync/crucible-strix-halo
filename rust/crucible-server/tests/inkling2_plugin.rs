@@ -346,7 +346,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
             .collect();
     assert!(zero_config::prepare_serve_with(&argv_override, None, &host_128, &hf, &mtp).is_ok());
 
-    // --dflash is rejected on Inkling 2 checkpoints by cli::run::main.
+    // The serial API has no draft checkpoint argument.
     let argv_dflash: Vec<String> =
         ["crucible-server", &ckpt_s, "--serial", "--dflash", &ckpt_s].iter().map(|s| s.to_string()).collect();
     let mut s = NativeStartup::new(argv_dflash);

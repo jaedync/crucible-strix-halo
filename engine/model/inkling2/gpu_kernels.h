@@ -34,6 +34,12 @@ __device__ __forceinline__ float DevMaybeBf16(float f, bool enabled) {
   return enabled ? DevRoundBf16(f) : f;
 }
 
+// A replayed HIP graph keeps its kernel arguments. Graph launches pass the
+// sequence position through device memory; eager launches pass it by value.
+__device__ __forceinline__ int DevicePosition(int pos_arg, const int* pos_dev) {
+  return pos_dev ? *pos_dev : pos_arg;
+}
+
 __device__ __forceinline__ float DevSoftcap(float x, float cap) {
   return cap > 0.0f ? tanhf(x / cap) * cap : x;
 }
@@ -389,8 +395,9 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float* __restrict__ v_sconv_w, const float* __restrict__ v_sconv_dyn,
     float* __restrict__ conv_k_ring, float* __restrict__ conv_v_ring,
     float* __restrict__ kv_k_dst, float* __restrict__ kv_v_dst,
-    int n_tokens, int pos0, int kv_heads, int head_dim, int hidden, int sconv_k,
+    int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int kv_heads, int head_dim, int hidden, int sconv_k,
     int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act) {
+  const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (h >= kv_heads || t >= n_tokens) return;
@@ -494,7 +501,8 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
 __global__ void __launch_bounds__(256) InklingCommitSwaChunkKernel(
     const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
     float* __restrict__ kv_k_cache, float* __restrict__ kv_v_cache,
-    int pos0, int start_t, int keep, int kv_dim, int kv_cap) {
+    int pos_arg, const int* __restrict__ pos_dev, int start_t, int keep, int kv_dim, int kv_cap) {
+  const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int off = blockIdx.y;
   if (c >= kv_dim || off >= keep) return;
@@ -536,9 +544,10 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
     float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
     const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
     const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
-    int n_tokens, int pos0, int q_heads, int head_dim, int d_rel, int rel_ext, int hidden,
-    bool is_full, float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
+    int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int head_dim, int d_rel, int rel_ext,
+    int hidden, bool is_full, float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
     float* __restrict__ bias_table, float* __restrict__ sinks) {
+  const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (h >= q_heads || t >= n_tokens) return;
@@ -602,9 +611,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ k_chunk, const float* __restrict__ v_chunk,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
-    int n_tokens, int pos0, int q_heads, int kv_heads, int head_dim, int rel_ext,
+    int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int kv_heads, int head_dim, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
     float* __restrict__ attn_gated_out) {
+  const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (h >= q_heads || t >= n_tokens) return;

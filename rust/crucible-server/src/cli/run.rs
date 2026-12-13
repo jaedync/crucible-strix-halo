@@ -301,8 +301,8 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         }
         if formats::is_inkling2(&ckpt) {
             let info = formats::inkling2_config(&ckpt).map_err(|msg| m.error(&msg))?;
-            if args.get("dflash").str().is_some() {
-                return Err(m.error("--dflash is only supported for Qwen4-35B-A3B checkpoints"));
+            if args.get("dflash").str().is_some() && args.flag("serial") {
+                return Err(m.error("Inkling 2 DFlash requires the batch plugin. Remove --serial."));
             }
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
@@ -1559,6 +1559,30 @@ mod tests {
         let mut m = Main { s: &mut startup, parser };
         let family = hy4_start(&mut m, &mut args).expect("hy4_start must accept omitted --mtp-window");
         assert_eq!(family.model, ModelFamily::Hy4);
+    }
+
+    #[test]
+    fn inkling_accepts_dflash_for_batch_plugin_only() {
+        let s = Scratch::new("inkling-dflash");
+        std::fs::write(s.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006,"text_config":{"model_type":"inkling2_loop_text","model_max_length":1048576,"hidden_size":2304,"num_hidden_layers":24,"num_key_value_heads":8,"head_dim":128,"sliding_window_size":1024,"sconv_kernel_size":4,"local_layer_ids":[0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22],"loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64}}}"#).unwrap();
+        let ckpt = s.0.to_string_lossy().into_owned();
+        for serial in [false, true] {
+            let mut argv = vec!["crucible-server".into(), ckpt.clone(), "--dflash".into(), ckpt.clone()];
+            if serial {
+                argv.push("--serial".into());
+            }
+            let mut startup = super::super::native::NativeStartup::new(argv.clone());
+            let parser = super::super::options::parser("crucible-server", "0.44.12", 80);
+            let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
+            let mut m = Main { s: &mut startup, parser };
+            let result = hy4_start(&mut m, &mut args);
+            if serial {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.expect("DFlash 2 plugin").model, ModelFamily::Inkling);
+                assert_eq!(args.str("dflash").as_deref(), Some(ckpt.as_str()));
+            }
+        }
     }
 
     #[test]

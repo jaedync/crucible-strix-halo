@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(256) InklingFinalAttnResNormKernel(
     const float* __restrict__ h_cur, const float* __restrict__ blocks, int n_blocks,
     const float* __restrict__ output_query, const float* __restrict__ final_norm,
     int n_tokens, int hidden, float eps, bool bf16_act, float* __restrict__ out,
-    int row_offset = 0) {
+    int row_offset = 0, float* final_tap = nullptr, int num_taps = 0) {
   const int local_t = blockIdx.x;
   const int t = row_offset + local_t;
   if (t >= n_tokens) return;
@@ -324,7 +324,9 @@ __global__ void __launch_bounds__(256) InklingFinalAttnResNormKernel(
   const float inv_rms = rsqrtf(crucible::BlockSum<256>(sq, s_red) / float(hidden) + eps);
   float* dst = out + size_t(local_t) * size_t(hidden);
   for (int i = tid; i < hidden; i += 256) {
-    dst[i] = DevMaybeBf16(s_h[i] * inv_rms * final_norm[i], bf16_act);
+    const float value = DevMaybeBf16(s_h[i] * inv_rms * final_norm[i], bf16_act);
+    dst[i] = value;
+    if (final_tap) final_tap[size_t(t) * num_taps * hidden + i] = value;
   }
 }
 

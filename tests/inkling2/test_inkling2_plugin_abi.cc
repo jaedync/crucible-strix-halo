@@ -447,6 +447,10 @@ int main(int argc, char** argv) {
         {"--ctx", "32abc", "--streams", "2"},
         {"--streams", "9", "--ctx", "32"},
         {"--streams", "2", "--ctx"},
+        {"--streams", "2", "--dflash"},
+        {"--streams", "2", "--dflash", ""},
+        {"--streams", "2", "--dflash", "--ctx"},
+        {"--streams", "2", "--dflash", "draft", "--dflash", "draft"},
         // R1-L1 regressions: --short-streams must be strictly below --streams, --short-ctx requires --short-streams > 0
         // and must be strictly below --ctx.
         {"--streams", "2", "--short-streams", "2", "--short-ctx", "16", "--ctx", "32"},

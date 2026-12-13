@@ -9,7 +9,9 @@
 #endif
 
 #include "gpu_forward.h"
+#include "gpu_forward_graph.h"
 #include "gpu_mtp_kernels.h"
+#include "gpu_dflash_runtime.h"
 
 namespace crucible::inkling2 {
 
@@ -18,8 +20,21 @@ std::vector<float> RunInkling2ForwardTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding, hipStream_t stream,
-    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify) {
-  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps, verify);
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify,
+    DFlashTapBuffer capture) {
+  return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, taps, verify, capture);
+}
+
+std::shared_ptr<Inkling2ForwardGraphs> CreateInkling2Graphs(const Inkling2DeviceWeights& dw) {
+  return std::make_shared<Inkling2ForwardGraphs>(dw);
+}
+
+// Graph capture and replay of the same forward for 1..8 tokens (AR and verify).
+std::vector<float> RunInkling2ForwardGraphTu(
+    Inkling2ForwardGraphs& graphs, const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify, DFlashTapBuffer capture) {
+  return graphs.Forward(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture);
 }
 
 void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {
@@ -41,6 +56,19 @@ MtpProposal RunInkling2MtpProposeTu(
   const auto* anchor = DraftAnchor(target, anchor_token_id, ws, stream);
   return ProposeMtpBlockGpu(dw, st, anchor_token_id, anchor, target.unembed, target.geom.final_logit_softcap,
                             ws, exl3_ws, capture_step_logits, stream, max_drafts);
+}
+
+// DFlash 2 drafter entry points (declared in dflash_device_state.h).
+void CommitDFlashContextTu(const Inkling2DFlashDeviceWeights& w, const float* d_taps, int n, int pos0,
+                           Inkling2DFlashDeviceState& st, Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream) {
+  CommitDFlashContextGpu(w, d_taps, n, pos0, st, ws, stream);
+}
+
+std::vector<int> ProposeDFlashBlockTu(const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
+                                      Inkling2DeviceWorkspace* target_ws, const Inkling2DFlashDeviceState& st,
+                                      Inkling2DFlashDeviceWorkspace& ws, int anchor_token, int pos,
+                                      const DFlashProposeOptions& opt, hipStream_t stream) {
+  return ProposeDFlashBlockGpu(w, head, target_ws, st, ws, anchor_token, pos, opt, stream);
 }
 
 }  // namespace crucible::inkling2

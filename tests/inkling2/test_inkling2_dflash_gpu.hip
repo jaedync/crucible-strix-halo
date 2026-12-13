@@ -1,0 +1,330 @@
+// gfx1151 parity test for the Inkling 2 Mini DFlash 2 drafter kernels (engine/model/inkling2/gpu_dflash_kernels.h)
+// against the host oracle (engine/model/inkling2/dflash_cpu_forward.h) on a small synthetic geometry with the
+// Mini kernel constraints (head_dim % 32 == 0, dims % 8 == 0):
+//   1. context commit (ring wraps): BF16 K/V ring within 1 BF16 ulp for >= 99% of entries
+//   2. one draft block: final-norm proposal rows within tolerance
+//   3. top-k candidates exact on the oracle hidden rows; lattice within 1e-3; greedy and sampled walks exact on
+//      the oracle lattice (q rows within 1e-5)
+#include "../../engine/model/inkling2/dflash_cpu_forward.h"
+#include "../../engine/model/inkling2/gpu_dflash_kernels.h"
+#include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/runtime/sampling.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using namespace crucible::inkling2;
+
+static int g_fail = 0;
+#define CHECK(c)                                                        \
+  do {                                                                  \
+    if (!(c)) {                                                         \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+      ++g_fail;                                                         \
+    }                                                                   \
+  } while (0)
+
+static constexpr Inkling2DFlashGeometry kGpuTest = {
+    .hidden = 256, .layers = 2, .q_heads = 4, .kv_heads = 2, .head_dim = 64, .intermediate = 512,
+    .vocab = 3000, .unpadded_vocab = 2900, .block_size = 8, .conv_taps = 2, .conv_group_size = 16,
+    .selector_rank = 64, .selector_top_k = 16, .mask_token_id = 2899, .sliding_window = 16, .num_taps = 4,
+    .target_layer_ids = {2, 6, 10, 16, 0, 0, 0, 0}, .rms_norm_eps = 1e-6f, .rope_theta = 10000.0f,
+    .final_logit_softcap = 30.0f, .max_context = 4096};
+static_assert(kGpuTest.IsValid());
+
+struct Rng {
+  uint64_t s;
+  float Next() {
+    s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+    return float((s >> 40) & 0xFFFFFF) / float(1 << 23) - 1.0f;
+  }
+};
+
+static std::vector<uint16_t> RandBf16(size_t n, Rng& r, float scale, float offset = 0.0f) {
+  std::vector<uint16_t> v(n);
+  for (auto& x : v) x = DFlashF32ToBf16(offset + scale * r.Next());
+  return v;
+}
+
+static std::vector<void*> g_allocs;
+template <class T>
+static T* Alloc(size_t n) {
+  T* d = nullptr;
+  HIP_OK(hipMalloc(&d, n * sizeof(T) + 16));
+  HIP_OK(hipMemset(d, 0, n * sizeof(T) + 16));
+  g_allocs.push_back(d);
+  return d;
+}
+template <class T>
+static T* Up(const std::vector<T>& h) {
+  T* d = Alloc<T>(h.size());
+  HIP_OK(hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice));
+  return d;
+}
+template <class T>
+static std::vector<T> Down(const T* d, size_t n) {
+  std::vector<T> h(n);
+  HIP_OK(hipMemcpy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost));
+  return h;
+}
+
+// Integer-valued inputs keep every partial exactly representable in FP32. Check all
+// 16 fragment rows and the last short tile against the scalar CPU projection.
+static void TestDFlashWmma() {
+  constexpr int in = 144, out = 48;
+  std::vector<uint16_t> w(in * out);
+  for (size_t i = 0; i < w.size(); ++i) w[i] = DFlashF32ToBf16(float(int(i * 17 % 13) - 6));
+  const auto* dw = Up(w);
+  for (int rows : {1, 2, 7, 8, 15, 16, 17, 32}) {
+    std::vector<float> x(rows * in), ref(rows * out);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i * 11 % 17) - 8);
+    dflash_ops::Linear(x.data(), rows, w.data(), out, in, ref.data());
+    auto* dx = Up(x);
+    auto* dy = Alloc<float>(ref.size());
+    LaunchDFlashWmma(dx, rows, dw, out, in, dy, nullptr);
+    HIP_OK(hipDeviceSynchronize());
+    CHECK(Down(dy, ref.size()) == ref);
+  }
+}
+
+int main() {
+  TestDFlashWmma();
+  const auto g = kGpuTest;
+  const int D = g.hidden, Bk = g.block_size, P = g.Proposals(), Q = g.QDim(), KV = g.KvDim(), I = g.intermediate;
+  const int NC = g.ConvProjOut(), K = g.selector_top_k, R = g.selector_rank, HD = g.head_dim;
+  Rng rng{42};
+  Inkling2DFlashWeights w;
+  w.geom = g;
+  w.sel_hidden_proj = RandBf16(size_t(R) * D, rng, 0.1f);
+  w.sel_pred = RandBf16(size_t(g.vocab) * R, rng, 0.5f);
+  w.sel_succ = RandBf16(size_t(g.vocab) * R, rng, 0.5f);
+  w.fc = RandBf16(size_t(D) * g.FeatureWidth(), rng, 0.05f);
+  w.hidden_norm = RandBf16(D, rng, 0.1f, 1.0f);
+  w.norm = RandBf16(D, rng, 0.1f, 1.0f);
+  w.layers.resize(size_t(g.layers));
+  for (auto& L : w.layers) {
+    L.attn_conv_base = RandBf16(size_t(2 * g.conv_taps) * D, rng, 0.2f, 0.5f);
+    L.attn_conv_proj = RandBf16(size_t(NC) * D, rng, 0.05f);
+    L.input_norm = RandBf16(D, rng, 0.1f, 1.0f);
+    L.down_proj = RandBf16(size_t(D) * I, rng, 0.05f);
+    L.gate_proj = RandBf16(size_t(I) * D, rng, 0.08f);
+    L.up_proj = RandBf16(size_t(I) * D, rng, 0.08f);
+    L.mlp_conv_base = RandBf16(size_t(2 * g.conv_taps) * D, rng, 0.2f, 0.5f);
+    L.mlp_conv_proj = RandBf16(size_t(NC) * D, rng, 0.05f);
+    L.post_attn_norm = RandBf16(D, rng, 0.1f, 1.0f);
+    L.k_norm = RandBf16(HD, rng, 0.1f, 1.0f);
+    L.q_norm = RandBf16(HD, rng, 0.1f, 1.0f);
+    L.k_proj = RandBf16(size_t(KV) * D, rng, 0.08f);
+    L.v_proj = RandBf16(size_t(KV) * D, rng, 0.08f);
+    L.q_proj = RandBf16(size_t(Q) * D, rng, 0.08f);
+    L.o_proj = RandBf16(size_t(D) * Q, rng, 0.08f);
+  }
+  const int n_ctx = 20, pos = n_ctx;  // 20 > window 16: the ring wraps
+  std::vector<float> feats(size_t(n_ctx) * g.FeatureWidth()), emb(size_t(Bk) * D);
+  for (auto& f : feats) f = rng.Next();
+  for (auto& e : emb) e = DFlashRoundBf16(rng.Next());
+
+  // ---- CPU oracle.
+  Inkling2DFlashState st(g);
+  CommitDFlashContext(w, feats.data(), n_ctx, 0, &st);
+  const auto hid_cpu = DraftDFlashBlock(w, st, emb.data(), pos);
+
+  // ---- GPU: context commit.
+  hipStream_t s = nullptr;
+  float* d_feats = Up(feats);
+  float* d_proj = Alloc<float>(size_t(n_ctx) * D);
+  float* d_ctx = Alloc<float>(size_t(n_ctx) * D);
+  float* d_k = Alloc<float>(size_t(n_ctx) * KV);
+  float* d_v = Alloc<float>(size_t(n_ctx) * KV);
+  uint16_t* d_fc = Up(w.fc);
+  uint16_t* d_hn = Up(w.hidden_norm);
+  struct DL {
+    uint16_t *acb, *acp, *inn, *down, *gate, *up, *mcb, *mcp, *pan, *kn, *kp, *op, *qn, *qp, *vp, *kr, *vr;
+  };
+  std::vector<DL> dl(size_t(g.layers));
+  for (int l = 0; l < g.layers; ++l) {
+    const auto& L = w.layers[size_t(l)];
+    dl[size_t(l)] = {Up(L.attn_conv_base), Up(L.attn_conv_proj), Up(L.input_norm), Up(L.down_proj),
+                     Up(L.gate_proj), Up(L.up_proj), Up(L.mlp_conv_base), Up(L.mlp_conv_proj),
+                     Up(L.post_attn_norm), Up(L.k_norm), Up(L.k_proj), Up(L.o_proj), Up(L.q_norm), Up(L.q_proj),
+                     Up(L.v_proj), Alloc<uint16_t>(size_t(g.sliding_window) * KV),
+                     Alloc<uint16_t>(size_t(g.sliding_window) * KV)};
+  }
+  LaunchDFlashLinear(d_feats, n_ctx, d_fc, D, g.FeatureWidth(), d_proj, s, false);
+  DFlashRmsNormKernel<<<n_ctx, 256, 0, s>>>(d_proj, d_hn, D, g.rms_norm_eps, d_ctx);
+  for (int l = 0; l < g.layers; ++l) {
+    const DL& L = dl[size_t(l)];
+    LaunchDFlashLinear(d_ctx, n_ctx, L.kp, KV, D, d_k, s);
+    LaunchDFlashLinear(d_ctx, n_ctx, L.vp, KV, D, d_v, s);
+    DFlashCtxKvWriteKernel<<<dim3(g.kv_heads, n_ctx), 64, 0, s>>>(d_k, d_v, L.kn, g.kv_heads, HD, g.rms_norm_eps,
+                                                                  g.rope_theta, g.sliding_window, 0, L.kr, L.vr);
+  }
+  HIP_OK(hipDeviceSynchronize());
+  int ring_bad = 0;
+  for (int l = 0; l < g.layers; ++l) {
+    const auto kg = Down(dl[size_t(l)].kr, size_t(g.sliding_window) * KV);
+    const auto vg = Down(dl[size_t(l)].vr, size_t(g.sliding_window) * KV);
+    const size_t base = size_t(l) * g.sliding_window * KV;
+    for (size_t i = 0; i < kg.size(); ++i) {
+      if (std::abs(int(kg[i]) - int(st.k[base + i])) > 1 || std::abs(int(vg[i]) - int(st.v[base + i])) > 1) {
+        ++ring_bad;
+      }
+    }
+  }
+  std::printf("ctx ring entries beyond 1 BF16 ulp: %d\n", ring_bad);
+  CHECK(ring_bad <= int(0.01 * double(g.layers) * g.sliding_window * KV));
+
+  // ---- GPU: draft block.
+  float* d_res = Up(emb);
+  float* d_h = Alloc<float>(size_t(Bk) * D);
+  float* d_y = Alloc<float>(size_t(Bk) * D);
+  float* d_m = Alloc<float>(size_t(Bk) * D);
+  float* d_cp = Alloc<float>(size_t(Bk) * NC);
+  float* d_mp = Alloc<float>(size_t(Bk) * NC);
+  float* d_q = Alloc<float>(size_t(Bk) * Q);
+  float* d_kb = Alloc<float>(size_t(Bk) * KV);
+  float* d_vb = Alloc<float>(size_t(Bk) * KV);
+  float* d_att = Alloc<float>(size_t(Bk) * Q);
+  float* d_gate = Alloc<float>(size_t(Bk) * I);
+  float* d_up = Alloc<float>(size_t(Bk) * I);
+  float* d_out = Alloc<float>(size_t(P) * D);
+  uint16_t* d_norm = Up(w.norm);
+  const dim3 conv_grid((D + 255) / 256, Bk);
+  DFlashRmsNormKernel<<<Bk, 256, 0, s>>>(d_res, dl[0].inn, D, g.rms_norm_eps, d_h);
+  for (int l = 0; l < g.layers; ++l) {
+    const DL& L = dl[size_t(l)];
+    if (l > 0) {
+      DFlashConvFinishAddNormKernel<<<Bk, 256, 0, s>>>(d_m, d_mp, dl[size_t(l - 1)].mcb, d_res, L.inn, D,
+                                                       g.conv_taps, g.conv_group_size, g.rms_norm_eps, 0, d_h);
+    }
+    LaunchDFlashLinear(d_h, Bk, L.acp, NC, D, d_cp, s);
+    DFlashConvKernel<<<conv_grid, 256, 0, s>>>(d_h, d_cp, L.acb, 0, D, g.conv_taps, g.conv_group_size, d_y);
+    LaunchDFlashLinear(d_y, Bk, L.qp, Q, D, d_q, s);
+    LaunchDFlashLinear(d_y, Bk, L.kp, KV, D, d_kb, s);
+    LaunchDFlashLinear(d_y, Bk, L.vp, KV, D, d_vb, s);
+    DFlashBlockQkNormRopeKernel<<<dim3(g.q_heads + g.kv_heads, Bk), 64, 0, s>>>(
+        d_q, d_kb, L.qn, L.kn, g.q_heads, g.kv_heads, HD, g.rms_norm_eps, g.rope_theta, pos);
+    DFlashBlockAttnKernel<<<dim3(g.q_heads, Bk), 32, 0, s>>>(d_q, L.kr, L.vr, d_kb, d_vb, g.q_heads, g.kv_heads, HD,
+                                                             Bk, g.sliding_window, pos, st.RowsAt(pos), d_att);
+    LaunchDFlashLinear(d_att, Bk, L.op, D, Q, d_m, s);
+    DFlashConvFinishAddNormKernel<<<Bk, 256, 0, s>>>(d_m, d_cp, L.acb, d_res, L.pan, D, g.conv_taps,
+                                                     g.conv_group_size, g.rms_norm_eps, 0, d_h);
+    LaunchDFlashLinear(d_h, Bk, L.mcp, NC, D, d_mp, s);
+    DFlashConvKernel<<<conv_grid, 256, 0, s>>>(d_h, d_mp, L.mcb, 0, D, g.conv_taps, g.conv_group_size, d_y);
+    LaunchDFlashLinear(d_y, Bk, L.gate, I, D, d_gate, s);
+    LaunchDFlashLinear(d_y, Bk, L.up, I, D, d_up, s);
+    DFlashSiluMulKernel<<<(Bk * I + 255) / 256, 256, 0, s>>>(d_gate, d_up, Bk * I);
+    LaunchDFlashLinear(d_gate, Bk, L.down, D, I, d_m, s);
+  }
+  DFlashConvFinishAddNormKernel<<<Bk - 1, 256, 0, s>>>(d_m, d_mp, dl[size_t(g.layers - 1)].mcb, d_res, d_norm, D,
+                                                       g.conv_taps, g.conv_group_size, g.rms_norm_eps, 1, d_out);
+  HIP_OK(hipDeviceSynchronize());
+  const auto hid_gpu = Down(d_out, size_t(P) * D);
+  double max_abs = 0.0;
+  for (size_t i = 0; i < hid_gpu.size(); ++i) max_abs = std::fmax(max_abs, std::fabs(hid_gpu[i] - hid_cpu[i]));
+  std::printf("draft block max |gpu - cpu| = %.6f\n", max_abs);
+  CHECK(max_abs < 0.08);
+
+  // ---- GPU: selector on the oracle hidden rows.
+  std::vector<float> unembed_f(size_t(g.unpadded_vocab) * D);
+  const auto unembed = RandBf16(size_t(g.vocab) * D, rng, 0.1f);
+  for (size_t i = 0; i < unembed_f.size(); ++i) unembed_f[i] = DFlashBf16ToF32(unembed[i]);
+  std::vector<int> cand(size_t(P) * K);
+  std::vector<float> unary(cand.size());
+  DFlashCandidates(g, unembed_f.data(), hid_cpu.data(), P, cand.data(), unary.data());
+  const auto hproj = DFlashSelectorHidden(w, hid_cpu.data(), P);
+  const int anchor = 17;
+  const auto lat = BuildDFlashLattice(w, hproj.data(), cand.data(), unary.data(), P, anchor);
+
+  float* d_hid = Up(hid_cpu);
+  uint16_t* d_unembed = Up(unembed);
+  float* d_logits = Alloc<float>(size_t(P) * g.unpadded_vocab);
+  int* d_tmp_ids = Alloc<int>(size_t(P) * kDFlashTopKChunks * K);
+  float* d_tmp_vals = Alloc<float>(size_t(P) * kDFlashTopKChunks * K);
+  int* d_cand = Alloc<int>(size_t(P) * K);
+  float* d_unary = Alloc<float>(size_t(P) * K);
+  // The target head produces FP32 logits. The draft backbone rounds to BF16,
+  // which can collapse distinct candidates into a tie before selection.
+  Inkling2LinearRef head{};
+  head.bf16_w = d_unembed;
+  head.in_dim = D;
+  head.out_dim = g.unpadded_vocab;
+  LaunchInklingDense(head, d_hid, P, g.unpadded_vocab, d_logits, s);
+  DFlashTopKChunkKernel<<<dim3(kDFlashTopKChunks, P), 256, 0, s>>>(d_logits, g.unpadded_vocab, g.unpadded_vocab, K,
+                                                                    d_tmp_ids, d_tmp_vals);
+  DFlashTopKMergeKernel<<<P, 256, 0, s>>>(d_tmp_ids, d_tmp_vals, K, d_cand, d_unary);
+  HIP_OK(hipDeviceSynchronize());
+  const auto cand_gpu = Down(d_cand, cand.size());
+  int cand_mismatch = 0;
+  for (size_t i = 0; i < cand.size(); ++i) cand_mismatch += cand_gpu[i] != cand[i];
+  std::printf("top-k id mismatches: %d of %zu\n", cand_mismatch, cand.size());
+  CHECK(cand_mismatch == 0);
+
+  int* d_cand_ref = Up(cand);
+  float* d_unary_ref = Up(unary);
+  float* d_hproj = Up(hproj);
+  uint16_t* d_pred = Up(w.sel_pred);
+  uint16_t* d_succ = Up(w.sel_succ);
+  float* d_lat = Alloc<float>(lat.size());
+  DFlashLatticeKernel<<<dim3(K, P), 256, 0, s>>>(d_pred, d_succ, d_hproj, d_cand_ref, d_unary_ref, anchor, K, R,
+                                                 g.final_logit_softcap, d_lat);
+  HIP_OK(hipDeviceSynchronize());
+  const auto lat_gpu = Down(d_lat, lat.size());
+  double lat_err = 0.0;
+  for (size_t i = 0; i < lat.size(); ++i) lat_err = std::fmax(lat_err, std::fabs(lat_gpu[i] - lat[i]));
+  std::printf("lattice max |gpu - cpu| = %.6g\n", lat_err);
+  CHECK(lat_err < 1e-3);
+
+  float* d_lat_ref = Up(lat);
+  std::vector<float> uni(static_cast<size_t>(P));
+  for (auto& u : uni) u = 0.5f + 0.5f * rng.Next();
+  float* d_uni = Up(uni);
+  int* d_path = Alloc<int>(size_t(P));
+  int* d_tok = Alloc<int>(size_t(P));
+  float* d_qrows = Alloc<float>(size_t(P) * K);
+  for (const float temp : {0.0f, 1.0f, 0.7f}) {
+    std::vector<int> path(static_cast<size_t>(P)), tok(static_cast<size_t>(P));
+    std::vector<float> qr(static_cast<size_t>(P) * K, 0.0f);
+    if (temp > 0.0f) {
+      DFlashSampleWalk(g, lat.data(), cand.data(), P, uni.data(), temp, path.data(), tok.data(), qr.data());
+    } else {
+      DFlashGreedyWalk(g, lat.data(), cand.data(), P, path.data(), tok.data());
+    }
+    DFlashWalkKernel<<<1, 32, 0, s>>>(d_lat_ref, d_cand_ref, P, K, d_uni, temp, d_path, d_tok, d_qrows);
+    HIP_OK(hipDeviceSynchronize());
+    CHECK(Down(d_tok, size_t(P)) == tok);
+    CHECK(Down(d_path, size_t(P)) == path);
+    if (temp > 0.0f) {
+      const auto qg = Down(d_qrows, qr.size());
+      for (size_t i = 0; i < qr.size(); ++i) CHECK(std::fabs(qg[i] - qr[i]) < 1e-5f);
+    }
+  }
+  // Couple proposal noise to the target by token ID, not by the candidate rank.
+  for (uint64_t seed = 0; seed < 64; ++seed) {
+    const uint64_t start = 8190 + seed;
+    crucible::sampling::Options opts;
+    opts.temperature = seed % 2 ? 1.0 : 0.75;
+    DFlashWalkKernel<<<1, 32, 0, s>>>(d_lat_ref, d_cand_ref, P, K, nullptr, float(opts.temperature),
+                                      d_path, d_tok, d_qrows, seed, start);
+    HIP_OK(hipDeviceSynchronize());
+    const auto got = Down(d_tok, size_t(P));
+    int prev = 0;
+    for (int i = 0; i < P; ++i) {
+      const auto ids = std::span(cand).subspan(i * K, K);
+      const auto row = std::span(lat).subspan((i * K + prev) * K, K);
+      const auto law = crucible::sampling::FromLogits(row, opts, ids);
+      const int expected = law.KeyedSample(seed, start + i);
+      CHECK(got[i] == expected);
+      prev = int(std::find(ids.begin(), ids.end(), expected) - ids.begin());
+    }
+  }
+  for (void* p : g_allocs) HIP_OK(hipFree(p));
+  if (g_fail) {
+    std::fprintf(stderr, "%d failure(s)\n", g_fail);
+    return 1;
+  }
+  std::printf("inkling2_dflash_gpu_test: all checks passed\n");
+  return 0;
+}

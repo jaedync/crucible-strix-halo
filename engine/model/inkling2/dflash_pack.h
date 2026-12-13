@@ -1,0 +1,212 @@
+// Fail-closed single-file safetensors reader, 81-tensor manifest validator, and host BF16 loader for the
+// Inkling 2 Mini DFlash 2 drafter (incoai/Inkling-2-Mini-DFlash2 model.safetensors, all tensors BF16).
+// The upstream repo ships one model.safetensors and no index file, so this header does not use st::Checkpoint.
+#pragma once
+
+#include "dflash_geometry.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace crucible::inkling2 {
+
+struct DFlashTensorSpec {
+  std::string name;
+  std::vector<int64_t> shape;
+};
+
+// Canonical tensor list in upstream order of meaning (selector, context projection, layers, final norm).
+inline std::vector<DFlashTensorSpec> DFlashTensorManifest(const Inkling2DFlashGeometry& g) {
+  if (!g.IsValid()) throw std::invalid_argument("inkling2 dflash: invalid geometry for manifest");
+  const int64_t D = g.hidden, R = g.selector_rank, V = g.vocab, F = g.FeatureWidth();
+  const int64_t Q = g.QDim(), KV = g.KvDim(), I = g.intermediate, HD = g.head_dim, NC = g.ConvProjOut();
+  std::vector<DFlashTensorSpec> m = {
+      {"candidate_selector.hidden_projection.weight", {R, D}},
+      {"candidate_selector.predecessor_codebook", {V, R}},
+      {"candidate_selector.successor_codebook", {V, R}},
+      {"fc.weight", {D, F}},
+      {"hidden_norm.weight", {D}},
+  };
+  for (int l = 0; l < g.layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    m.push_back({p + "attention_conv.base_kernel", {2, g.conv_taps, D}});
+    m.push_back({p + "attention_conv.kernel_projection.weight", {NC, D}});
+    m.push_back({p + "input_layernorm.weight", {D}});
+    m.push_back({p + "mlp.down_proj.weight", {D, I}});
+    m.push_back({p + "mlp.gate_proj.weight", {I, D}});
+    m.push_back({p + "mlp.up_proj.weight", {I, D}});
+    m.push_back({p + "mlp_conv.base_kernel", {2, g.conv_taps, D}});
+    m.push_back({p + "mlp_conv.kernel_projection.weight", {NC, D}});
+    m.push_back({p + "post_attention_layernorm.weight", {D}});
+    m.push_back({p + "self_attn.k_norm.weight", {HD}});
+    m.push_back({p + "self_attn.k_proj.weight", {KV, D}});
+    m.push_back({p + "self_attn.o_proj.weight", {D, Q}});
+    m.push_back({p + "self_attn.q_norm.weight", {HD}});
+    m.push_back({p + "self_attn.q_proj.weight", {Q, D}});
+    m.push_back({p + "self_attn.v_proj.weight", {KV, D}});
+  }
+  m.push_back({"norm.weight", {D}});
+  return m;
+}
+
+inline uint64_t DFlashElems(const std::vector<int64_t>& shape) {
+  uint64_t n = 1;
+  for (int64_t d : shape) {
+    if (d < 0) throw std::runtime_error("inkling2 dflash: negative tensor dimension");
+    n *= uint64_t(d);
+  }
+  return n;
+}
+
+// Absolute file offsets for every tensor of one safetensors file.
+struct DFlashSafetensorsHeader {
+  uint64_t file_bytes = 0;
+  uint64_t data_begin = 0;
+  std::map<std::string, st::TensorInfo> tensors;
+};
+
+inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& json, uint64_t header_len,
+                                                           uint64_t file_bytes, const std::string& origin) {
+  DFlashSafetensorsHeader h;
+  h.file_bytes = file_bytes;
+  h.data_begin = 8 + header_len;
+  if (h.data_begin > file_bytes) throw std::runtime_error("inkling2 dflash: header runs past end of " + origin);
+  const uint64_t data_bytes = file_bytes - h.data_begin;
+  st::Scanner s(json, origin);
+  s.Expect('{');
+  while (!s.Peek('}')) {
+    const std::string name = s.Str();
+    s.Expect(':');
+    if (name == "__metadata__") {
+      s.Skip();
+      s.Separator('}');
+      continue;
+    }
+    st::TensorInfo ti;
+    std::vector<int64_t> off;
+    bool have_dtype = false, have_shape = false, have_off = false;
+    s.Expect('{');
+    while (!s.Peek('}')) {
+      const std::string k = s.Str();
+      s.Expect(':');
+      if (k == "dtype") { ti.dtype = s.Str(); have_dtype = true; }
+      else if (k == "shape") { ti.shape = s.IntArray(); have_shape = true; }
+      else if (k == "data_offsets") { off = s.IntArray(); have_off = true; }
+      else throw std::runtime_error("inkling2 dflash: unknown tensor field " + k + " on " + name);
+      s.Separator('}');
+    }
+    s.Expect('}');
+    if (!have_dtype || !have_shape || !have_off || off.size() != 2 || off[0] < 0 || off[1] < off[0]) {
+      throw std::runtime_error("inkling2 dflash: malformed tensor entry " + name);
+    }
+    if (uint64_t(off[1]) > data_bytes) throw std::runtime_error("inkling2 dflash: tensor past end of file " + name);
+    const size_t bpe = st::DtypeBytes(ti.dtype);
+    if (DFlashElems(ti.shape) * bpe != uint64_t(off[1] - off[0])) {
+      throw std::runtime_error("inkling2 dflash: byte size mismatch on " + name);
+    }
+    ti.begin = h.data_begin + uint64_t(off[0]);
+    ti.end = h.data_begin + uint64_t(off[1]);
+    if (!h.tensors.emplace(name, std::move(ti)).second) {
+      throw std::runtime_error("inkling2 dflash: duplicate tensor " + name);
+    }
+    s.Separator('}');
+  }
+  s.Expect('}');
+  s.Finish();
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
+  for (const auto& [n, t] : h.tensors) spans.emplace_back(t.begin, t.end);
+  std::sort(spans.begin(), spans.end());
+  for (size_t i = 1; i < spans.size(); ++i) {
+    if (spans[i].first < spans[i - 1].second) throw std::runtime_error("inkling2 dflash: overlapping tensors");
+  }
+  return h;
+}
+
+inline DFlashSafetensorsHeader ReadDFlashSafetensorsHeader(const std::string& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
+  const uint64_t file_bytes = uint64_t(f.tellg());
+  if (file_bytes < 8) throw std::runtime_error("inkling2 dflash: file too small " + path);
+  f.seekg(0);
+  uint8_t len8[8];
+  if (!f.read(reinterpret_cast<char*>(len8), sizeof(len8))) {
+    throw std::runtime_error("inkling2 dflash: short header length read " + path);
+  }
+  uint64_t n = 0;
+  for (int i = 7; i >= 0; --i) n = (n << 8) | len8[i];
+  if (n == 0 || n > (64ULL << 20) || n > file_bytes - 8) throw std::runtime_error("inkling2 dflash: bad header length");
+  std::string json(size_t(n), '\0');
+  f.read(json.data(), std::streamsize(n));
+  if (!f) throw std::runtime_error("inkling2 dflash: short header read " + path);
+  return ParseDFlashSafetensorsHeader(json, n, file_bytes, path);
+}
+
+// Exact set, BF16 dtype, and shape check. Returns the tensor count (81 for Inkling 2 Mini).
+inline int ValidateDFlashHeader(const DFlashSafetensorsHeader& h, const Inkling2DFlashGeometry& g) {
+  const auto manifest = DFlashTensorManifest(g);
+  for (const auto& spec : manifest) {
+    auto it = h.tensors.find(spec.name);
+    if (it == h.tensors.end()) throw std::runtime_error("inkling2 dflash: missing tensor " + spec.name);
+    if (it->second.dtype != "BF16") throw std::runtime_error("inkling2 dflash: tensor " + spec.name + " is not BF16");
+    if (it->second.shape != spec.shape) throw std::runtime_error("inkling2 dflash: shape mismatch on " + spec.name);
+  }
+  if (h.tensors.size() != manifest.size()) throw std::runtime_error("inkling2 dflash: unexpected extra tensors");
+  return int(manifest.size());
+}
+
+struct Inkling2DFlashLayerWeights {  // raw BF16 bits, upstream row-major layout
+  std::vector<uint16_t> attn_conv_base, attn_conv_proj, input_norm;
+  std::vector<uint16_t> down_proj, gate_proj, up_proj;
+  std::vector<uint16_t> mlp_conv_base, mlp_conv_proj, post_attn_norm;
+  std::vector<uint16_t> k_norm, k_proj, o_proj, q_norm, q_proj, v_proj;
+};
+
+struct Inkling2DFlashWeights {
+  Inkling2DFlashGeometry geom;
+  std::vector<uint16_t> sel_hidden_proj, sel_pred, sel_succ;  // [R, D], [V, R], [V, R]
+  std::vector<uint16_t> fc, hidden_norm, norm;                // [D, F], [D], [D]
+  std::vector<Inkling2DFlashLayerWeights> layers;
+};
+
+// Ordered destination slots that match DFlashTensorManifest one to one.
+inline std::vector<std::vector<uint16_t>*> DFlashWeightSlots(Inkling2DFlashWeights& w) {
+  std::vector<std::vector<uint16_t>*> s = {&w.sel_hidden_proj, &w.sel_pred, &w.sel_succ, &w.fc, &w.hidden_norm};
+  for (auto& L : w.layers) {
+    for (auto* p : {&L.attn_conv_base, &L.attn_conv_proj, &L.input_norm, &L.down_proj, &L.gate_proj, &L.up_proj,
+                    &L.mlp_conv_base, &L.mlp_conv_proj, &L.post_attn_norm, &L.k_norm, &L.k_proj, &L.o_proj,
+                    &L.q_norm, &L.q_proj, &L.v_proj}) {
+      s.push_back(p);
+    }
+  }
+  s.push_back(&w.norm);
+  return s;
+}
+
+inline Inkling2DFlashWeights LoadDFlashWeights(const std::string& path, const Inkling2DFlashGeometry& g) {
+  const DFlashSafetensorsHeader h = ReadDFlashSafetensorsHeader(path);
+  ValidateDFlashHeader(h, g);
+  Inkling2DFlashWeights w;
+  w.geom = g;
+  w.layers.resize(size_t(g.layers));
+  const auto manifest = DFlashTensorManifest(g);
+  const auto slots = DFlashWeightSlots(w);
+  if (slots.size() != manifest.size()) throw std::logic_error("inkling2 dflash: slot table drift");
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
+  for (size_t i = 0; i < manifest.size(); ++i) {
+    const st::TensorInfo& ti = h.tensors.at(manifest[i].name);
+    slots[i]->resize(size_t(DFlashElems(ti.shape)));
+    f.seekg(std::streamoff(ti.begin));
+    f.read(reinterpret_cast<char*>(slots[i]->data()), std::streamsize(ti.end - ti.begin));
+    if (!f) throw std::runtime_error("inkling2 dflash: short read on " + manifest[i].name);
+  }
+  return w;
+}
+
+}  // namespace crucible::inkling2
