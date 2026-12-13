@@ -202,7 +202,7 @@
         qwen4::LaunchHcQ8Rows(hc.q8,hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_);
       else
 #else
-      if (hc.q8.fn && !NumericsExact() && n <= kPackedRows)
+      if (hc.q8.fn && !NumericsExact() && hcw_.hi_only && n <= kPackedRows)
         HcQ8Launch(hc.M,hc.w1,hc_src,n,x_,nullptr,hcw_,hc.q8);
       else
 #endif

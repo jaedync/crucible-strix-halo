@@ -2050,7 +2050,7 @@ class Engine {
         qwen4::LaunchHcQ8Valu(hc.q8, hc.M, hc.w1, last, 1, x_, nullptr, hcw_);
       else
 #else
-      if (hc.q8.fn && !NumericsExact())
+      if (hc.q8.fn && !NumericsExact() && hcw_.hi_only)
         HcQ8Launch(hc.M, hc.w1, last, 1, x_, nullptr, hcw_, hc.q8);
       else
 #endif
@@ -2652,7 +2652,7 @@ class Engine {
     }
     const PrefillFusedClasses classes = PrefillFusedClassesOf(widths.data(), (int)widths.size(), true);
     const int wide = PrefillWideKOf(widths.data(), (int)widths.size());
-    return classes.fused && wide >= 0;
+    return classes.fused && (wide == 0 || (wide > 0 && jobs[0].R > ring_rows::kRingChunkRows));
   }
   static PrefillGemmShape VerifyWmmaShape(int R) {
     return PrefillGemmShape{R <= ring_rows::kRingChunkRows ? 1 : 2, true};
@@ -3182,7 +3182,7 @@ class Engine {
         return;
       }
 #else
-      if (hc.q8.fn && !NumericsExact() && R <= kPackedRows) {
+      if (hc.q8.fn && !NumericsExact() && hcw_.hi_only && R <= kPackedRows) {
         const bool pub_dots = (R == 1) || !is_hcm;
         const bool pub_mix = (R == 1);
         HcQ8Launch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8, pub_dots, pub_mix);

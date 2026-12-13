@@ -121,6 +121,31 @@ class HcMixHiTests(unittest.TestCase):
                       engine)
         self.assertIn('"%s; the VALU final HC of a bulk prefill chunk keeps both halves\\n"', engine)
 
+    def test_hc_q8_launch_sites_obey_hi_only(self):
+        # HcQ8Launch implements the hi-only fp16 mix; every Flash-Next call site must gate on hcw_.hi_only
+        # so CRUCIBLE_HC_MIX_HI=0 falls back to the two-half HcW2Launch path.
+        sites = 0
+        for rel, text in engine_sources():
+            if rel.startswith("engine/layers/hc_wmma"):
+                continue
+            lines = text.splitlines()
+            for idx, line in enumerate(lines):
+                if "HcQ8Launch(" not in line:
+                    continue
+                sites += 1
+                window = "\n".join(lines[max(0, idx - 4):idx])
+                self.assertRegex(window, r"if\s*\([^\n]*hcw_\.hi_only", f"{rel}:{idx + 1} missing hcw_.hi_only guard")
+        self.assertEqual(sites, 3)
+
+    def test_can_use_verify_wmma_rejects_wide_rm1(self):
+        # LaunchPrefillGemmOutWide supports RM 2, 4 and 8 only (RM 1 aborts), so CanUseVerifyWmma must
+        # require R > ring_rows::kRingChunkRows whenever wide > 0 (K7/K8 packs).
+        engine = (ROOT / "engine/engine.hip").read_text()
+        self.assertRegex(
+            engine,
+            r"return classes\.fused && \(wide == 0 \|\| \(wide > 0 && jobs\[0\]\.R > ring_rows::kRingChunkRows\)\);",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

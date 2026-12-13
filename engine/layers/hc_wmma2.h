@@ -25,6 +25,9 @@
 // every R (bench/hc8.hip checks it).
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "hc_frag.h"
 #include "hc_wmma.h"
 
@@ -1116,6 +1119,10 @@ inline
 #endif
 void HcQ8Launch(int M, const float* w1, const float* H, int R, float* x, float* post,
                 const HcWScratch& sc, const HcW8& q8, bool publish_dots = true, bool publish_mix = true) {
+  if (R < 1 || R > 32) {
+    std::fprintf(stderr, "HcQ8Launch supports R 1..32, got %d\n", R);
+    std::abort();
+  }
   const dim3 dgrid((kHcWTiles + 3) / 4, kStreams * kHcWKs);
   if (R <= 16) {
     HcQ8WmmaDotsKernel<1><<<dgrid, 128>>>(q8.fn, q8.up, M, H, R, sc.part32, sc.pss32, publish_dots);

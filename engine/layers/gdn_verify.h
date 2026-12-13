@@ -475,8 +475,9 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
   }
 }
 
-// CRUCIBLE_GDN_VERIFY: the smallest row count that runs GdnVerifyKernel (0 = off, the default; 1..8). The engine reads
-// it at start (Engine::gdn_verify_), so a bad value stops the engine there; the first call fixes the value.
+// CRUCIBLE_GDN_VERIFY: the smallest row count that runs GdnVerifyKernel (0 = off, 1..8; defaults to 1 unless
+// CRUCIBLE_SPEC_SPAN > kMaxRows, which defaults to 0). The engine reads it at start (Engine::gdn_verify_), so a bad
+// value stops the engine there; the first call fixes the value.
 inline int GdnVerifyMinRows() {
   static const int v = [] {
     const char* raw = SwitchText("CRUCIBLE_GDN_VERIFY");

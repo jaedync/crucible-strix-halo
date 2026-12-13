@@ -566,7 +566,7 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
     else if (rm == 4) gf(std::integral_constant<int,4>{});
     else if (rm == 1) {
       if constexpr (sizeof...(EPI) == 0) gf(std::integral_constant<int,1>{});
-      else gf(std::integral_constant<int,2>{});
+      else { std::fprintf(stderr, "fused output GEMM with epilogue supports RM 2, 4, 8 and 16\n"); std::abort(); }
     } else gf(std::integral_constant<int,2>{});
     return;
   }
@@ -575,7 +575,7 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
   else if (rm == 4) go(std::integral_constant<int,4>{});
   else if (rm == 1) {
     if constexpr (sizeof...(EPI) == 0) go(std::integral_constant<int,1>{});
-    else go(std::integral_constant<int,2>{});
+    else { std::fprintf(stderr, "fused output GEMM with epilogue supports RM 2, 4, 8 and 16\n"); std::abort(); }
   } else go(std::integral_constant<int,2>{});
 }
 
