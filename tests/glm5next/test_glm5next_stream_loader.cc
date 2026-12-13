@@ -7,7 +7,7 @@
 //    across K=2.5, K=3.5, K=6 (both fast <=stage path and 2D-strip >stage path), kRawDirect,
 //    kToF32, kToF16, kToBf16, and kSplitKvF16, under both 1-worker and 4-worker execution.
 // 5. Fail-closed errors on truncated or missing shard files without fd leaks.
-#include "engine/model/glm5next/stream_loader.h"
+#include "../../engine/model/glm5next/stream_loader.h"
 
 #include <cassert>
 #include <cstdint>

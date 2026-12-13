@@ -85,8 +85,9 @@ ALLOWED = {
     'engine/layers/qsa_long.h': {'wht': 1, 'scale': 1},
     'engine/model/flashnext/model.h': {'scale': 2, 'type': 1},
     # Pillar-3 standalone plugin (libcrucible_glm5next.so, zero link/header coupling to engine/exl3/):
-    # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels and pack reader.
-    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 3, 'scale': 5},
+    # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels, pack reader, and v0.44.10 standalone
+    # prefill packing / Q2 coarse draft head / RM=1 WMMA K=6 decode kernels (+3 wht, +5 scale).
+    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 6, 'scale': 10},
     'engine/model/glm5next/pack_reader.h': {'scale': 2},
     'engine/runtime/draft_dense.h': {'wht': 1, 'scale': 1},
     'bench/kernels/exl3_moe_mid_probe.h': {'wht': 3, 'scale': 3},
