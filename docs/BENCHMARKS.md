@@ -21,6 +21,21 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.20: Qwen4-35B-A3B Opt-In Hybrid `Q8` K / `Q4_1` V KV Cache (`-9.65 GiB` at `C=16 256K`, `12/12` `32K`/`128K` NIAH) (ROCm 10.2)
+
+As of `v0.44.20` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), `--kv-cache-dtype q8-q4_1` stores QSA keys in `Q8_0-g32` (`272 B/head`) and values in affine `Q4_1-g32` (`160 B/head`, `864 B/pos` total: `-57.8%` vs `fp16`, `-20.6%` vs `q8`), keeping `fp16` as the default and `q8` unchanged (`1,182/1,182` Qwen4 and `955/955` Flash-Next zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are on live `crucible serve` with `Qwen4-35B-A3B` EXL3 `4.08 HQ`.
+
+| `Qwen4-35B-A3B` `4.08 HQ` metric (`C=16` capacity / 2-round ABBA) | `fp16` | `q8` | `q8-q4_1` | Delta vs `q8` / `fp16` |
+|---|---:|---:|---:|---|
+| Peak UMA `C=16` `128K` (VRAM + GTT) | `72.16 GiB` | `51.50 GiB` | `46.69 GiB` | `-4.81 GiB` / `-25.47 GiB` |
+| Peak UMA `C=16` `256K` (VRAM + GTT) | OOM (`>96 GiB`) | `76.53 GiB` | `66.88 GiB` | `-9.65 GiB` / fits (`~29 GiB` headroom) |
+| Teacher-forced KL `short_256` / `long_4k` (vs `FP8 fp16`, `64` steps) | `0.001474` / `0.000850` | `0.001546` / `0.000692` | `0.002312` / `0.000259` | `64/64` (`100.0%`) top-1 on both |
+| Benign `32K` + `128K` needle-in-a-haystack (`6` depths each) | `6/6` + `6/6` | `6/6` + `6/6` | `6/6` + `6/6` | `12/12` exact recall |
+| `C=1` greedy `spec=0` (pure kernel) | `71.57 tok/s` | `71.16 tok/s` | `71.44 tok/s` | `+0.39%` / `-0.18%` |
+| `C=16` sampled `spec=7` (`6K` long context) | `62.61 tok/s` | `65.28 tok/s` | `66.81 tok/s` | `+2.34%` / `+6.71%` |
+| `16K` prefill (`14,733` tok) | `4,469.86 tok/s` | `4,487.87 tok/s` | `4,474.84 tok/s` | `-0.29%` / `+0.11%` |
+| `128K` prefill (`124,610` tok, 6-run mean) | `32.8 s` | `31.7 s` | `31.3 s` | `-1.3%` / `-4.6%` wall time |
+
 ## Crucible v0.44.19: Inkling 2 Mini Multi-Stream `--dflash` (`158.7 tok/s` `B=8` Greedy, `151.0 tok/s` `T=1.0`, `1.82x–1.92x`) (ROCm 10.2)
 
 As of `v0.44.19` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini routes concurrent `--dflash` bursts (`B >= 3`) into batched AR while staging per-slot FP32 target taps via `DFlashScatterTapsSlotsKernel` (`9` VGPRs, `0` spills) into a pre-allocated 256-row deferred ring, flushing surviving slots back into solo DFlash via one batched `CommitDFlashContextTu` call (`119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `7/7` `CRUCIBLE_EXACT=1` SHA-256 parity across `B=1 -> B=4 -> B=1` transitions). All measurements are 2-round interleaved ABBA runs on live `crucible serve --dflash --streams 8` against shipped `v0.44.18` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
