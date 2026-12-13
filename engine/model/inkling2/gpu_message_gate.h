@@ -1,6 +1,7 @@
 // Message projections preserve the serial wave and channel reduction orders.
 #pragma once
 
+#include "../../layers/numerics.h"
 #include "gpu_state.h"
 
 namespace crucible::inkling2 {
@@ -37,31 +38,143 @@ __device__ __forceinline__ void StageGate(const InklingAttnPrepParams& p, int b,
   }
 }
 
+__device__ __forceinline__ float UnpackBf16Half(uint32_t pair, int hi) {
+  return __uint_as_float((hi ? (pair >> 16) : (pair & 0xFFFFu)) << 16);
+}
+
+// Coalesced 128-element BF16 wave load + __shfl restores the exact (i = lane; i += 32) FMA order.
 template <int Rows>
 __global__ void __launch_bounds__(64) InklingMsgGateDownKernel(InklingAttnPrepParams p) {
   const int lane = threadIdx.x & 31;
-  const int r = blockIdx.x * 2 + threadIdx.x / 32;
+  const int r = blockIdx.x * 2 + (threadIdx.x >> 5);
   if (r >= p.rank) return;
   const int b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
   const auto down = p.ctrl[b].down;
-  float acc[Rows] = {};
-  for (int i = lane; i < d; i += 32) {
-    const size_t j = size_t(r) * 2 * d + i;
-    const float wh = PrepValue(down, j), wm = PrepValue(down, j + d);
+  const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  float inv_h[Rows], inv_m[Rows];
+  const float* rows_ptr[Rows];
+  const float* h_ptr[Rows];
 #pragma unroll
-    for (int a = 0; a < Rows; ++a) {
-      const int t = first + a;
-      if (t >= p.n_tokens) break;
-      const float* row = GateRow(p, b, t);
-      const float h = p.out[b][size_t(t) * d + i];
-      acc[a] += (h * row[d]) * wh + (row[i] * row[d + 1]) * wm;
+  for (int a = 0; a < Rows; ++a) {
+    const int t = first + (a < n_live ? a : 0);
+    const float* rp = GateRow(p, b, t);
+    rows_ptr[a] = rp;
+    h_ptr[a] = p.out[b] + size_t(t) * d;
+    inv_h[a] = rp[d];
+    inv_m[a] = rp[d + 1];
+  }
+  float acc[Rows] = {};
+  if (down.type == PrepType::kBf16 && (d & 127) == 0) {
+    const uint16_t* w_base = static_cast<const uint16_t*>(down.data) + size_t(r) * 2 * d;
+    const int src_lane = lane >> 2;
+    const int sel_y = (lane >> 1) & 1;
+    const int sel_hi = lane & 1;
+    for (int i0 = 0; i0 < d; i0 += 128) {
+      const uint2 wh2 = reinterpret_cast<const uint2*>(w_base + i0)[lane];
+      const uint2 wm2 = reinterpret_cast<const uint2*>(w_base + d + i0)[lane];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int idx = i0 + 32 * j + lane;
+        const int sl = src_lane + j * 8;
+        const uint32_t phx = __shfl(wh2.x, sl), phy = __shfl(wh2.y, sl);
+        const uint32_t pmx = __shfl(wm2.x, sl), pmy = __shfl(wm2.y, sl);
+        const uint32_t ph = sel_y ? phy : phx;
+        const uint32_t pm = sel_y ? pmy : pmx;
+        const float wh = UnpackBf16Half(ph, sel_hi);
+        const float wm = UnpackBf16Half(pm, sel_hi);
+#pragma unroll
+        for (int a = 0; a < Rows; ++a) {
+          if (a >= n_live) break;
+          acc[a] += (h_ptr[a][idx] * inv_h[a]) * wh + (rows_ptr[a][idx] * inv_m[a]) * wm;
+        }
+      }
+    }
+  } else {
+    for (int i = lane; i < d; i += 32) {
+      const size_t j = size_t(r) * 2 * d + i;
+      const float wh = PrepValue(down, j), wm = PrepValue(down, j + d);
+#pragma unroll
+      for (int a = 0; a < Rows; ++a) {
+        if (a >= n_live) break;
+        acc[a] += (h_ptr[a][i] * inv_h[a]) * wh + (rows_ptr[a][i] * inv_m[a]) * wm;
+      }
     }
   }
 #pragma unroll
   for (int a = 0; a < Rows; ++a) {
-    if (first + a >= p.n_tokens) break;
+    if (a >= n_live) break;
     const float z = crucible::WaveSum(acc[a]);
     if (!lane) GateRow(p, b, first + a)[d + 2 + r] = z;
+  }
+}
+
+// Each lane handles 2 adjacent BF16 columns (uint32_t = 128 B full cache line per wave) with z staged in LDS.
+template <int Rows>
+__global__ void __launch_bounds__(32) InklingMsgGateApplyBf16Kernel(InklingAttnPrepParams p) {
+  const int tid = threadIdx.x;
+  const int i2 = blockIdx.x * 32 + tid;  // pair index (columns 2*i2, 2*i2 + 1)
+  const int b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
+  const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  const int rank = p.rank;
+
+  __shared__ float s_z[Rows][64];
+  if (rank <= 64) {
+    for (int k = tid; k < n_live * rank; k += 32) {
+      const int a = k / rank, rr = k - a * rank;
+      s_z[a][rr] = GateRow(p, b, first + a)[d + 2 + rr];
+    }
+  }
+  const int col = i2 * 2;
+  if (col >= d) return;
+
+  const auto ctrl = p.ctrl[b];
+  const uint32_t* f_u32 = reinterpret_cast<const uint32_t*>(ctrl.forget.data);
+  const uint32_t* g_u32 = reinterpret_cast<const uint32_t*>(ctrl.gain.data);
+  const size_t d2 = size_t(d >> 1);
+  float fg0[Rows] = {}, fg1[Rows] = {}, gm0[Rows] = {}, gm1[Rows] = {};
+  if (rank <= 64) {
+#pragma unroll 4
+    for (int r = 0; r < rank; ++r) {
+      const uint32_t pf = f_u32[size_t(r) * d2 + i2];
+      const uint32_t pg = g_u32[size_t(r) * d2 + i2];
+      const float wf0 = UnpackBf16Half(pf, 0), wf1 = UnpackBf16Half(pf, 1);
+      const float wg0 = UnpackBf16Half(pg, 0), wg1 = UnpackBf16Half(pg, 1);
+#pragma unroll
+      for (int a = 0; a < Rows; ++a) {
+        if (a >= n_live) break;
+        const float z = s_z[a][r];
+        fg0[a] += wf0 * z;
+        fg1[a] += wf1 * z;
+        gm0[a] += wg0 * z;
+        gm1[a] += wg1 * z;
+      }
+    }
+  } else {
+    for (int r = 0; r < rank; ++r) {
+      const uint32_t pf = f_u32[size_t(r) * d2 + i2];
+      const uint32_t pg = g_u32[size_t(r) * d2 + i2];
+      const float wf0 = UnpackBf16Half(pf, 0), wf1 = UnpackBf16Half(pf, 1);
+      const float wg0 = UnpackBf16Half(pg, 0), wg1 = UnpackBf16Half(pg, 1);
+#pragma unroll
+      for (int a = 0; a < Rows; ++a) {
+        if (a >= n_live) break;
+        const float z = GateRow(p, b, first + a)[d + 2 + r];
+        fg0[a] += wf0 * z;
+        fg1[a] += wf1 * z;
+        gm0[a] += wg0 * z;
+        gm1[a] += wg1 * z;
+      }
+    }
+  }
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) {
+    if (a >= n_live) break;
+    const int t = first + a;
+    float2* hp = reinterpret_cast<float2*>(p.out[b] + size_t(t) * d + col);
+    const float2 hv = *hp;
+    const float2 mv = *reinterpret_cast<const float2*>(GateRow(p, b, t) + col);
+    *hp = make_float2((1.0f - tanhf(fg0[a])) * hv.x + tanhf(gm0[a]) * mv.x,
+                      (1.0f - tanhf(fg1[a])) * hv.y + tanhf(gm1[a]) * mv.y);
   }
 }
 
@@ -92,12 +205,150 @@ __global__ void __launch_bounds__(64) InklingMsgGateApplyKernel(InklingAttnPrepP
   }
 }
 
+// High-occupancy 4-wave split-K BF16 message gate down (1 block/rank, zero __shfl, off under CRUCIBLE_EXACT=1).
+template <int Rows>
+__global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingAttnPrepParams p) {
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  const int r = blockIdx.x, b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
+  if (r >= p.rank) return;
+  const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  const uint2* wh_base = reinterpret_cast<const uint2*>(
+      static_cast<const uint16_t*>(p.ctrl[b].down.data) + size_t(r) * 2 * d);
+  const uint2* wm_base = wh_base + (d >> 2);
+  float inv_h[Rows], inv_m[Rows];
+  const float4* h_ptr[Rows];
+  const float4* m_ptr[Rows];
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) {
+    const int t = first + (a < n_live ? a : 0);
+    const float* rp = GateRow(p, b, t);
+    inv_h[a] = rp[d];
+    inv_m[a] = rp[d + 1];
+    h_ptr[a] = reinterpret_cast<const float4*>(p.out[b] + size_t(t) * d);
+    m_ptr[a] = reinterpret_cast<const float4*>(rp);
+  }
+  float acc[Rows] = {};
+  const int n4 = d >> 2;
+  for (int i = tid; i < n4; i += 128) {
+    const uint2 wh2 = wh_base[i];
+    const uint2 wm2 = wm_base[i];
+    const float wh0 = UnpackBf16Half(wh2.x, 0), wh1 = UnpackBf16Half(wh2.x, 1);
+    const float wh2f = UnpackBf16Half(wh2.y, 0), wh3 = UnpackBf16Half(wh2.y, 1);
+    const float wm0 = UnpackBf16Half(wm2.x, 0), wm1 = UnpackBf16Half(wm2.x, 1);
+    const float wm2f = UnpackBf16Half(wm2.y, 0), wm3 = UnpackBf16Half(wm2.y, 1);
+#pragma unroll
+    for (int a = 0; a < Rows; ++a) {
+      if (a >= n_live) break;
+      const float4 hv = h_ptr[a][i];
+      const float4 mv = m_ptr[a][i];
+      const float sh = inv_h[a], sm = inv_m[a];
+      acc[a] += (hv.x * sh) * wh0 + (mv.x * sm) * wm0 +
+                (hv.y * sh) * wh1 + (mv.y * sm) * wm1 +
+                (hv.z * sh) * wh2f + (mv.z * sm) * wm2f +
+                (hv.w * sh) * wh3 + (mv.w * sm) * wm3;
+    }
+  }
+  __shared__ float s_red[4][Rows];
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) {
+    if (a >= n_live) break;
+    const float ws = crucible::WaveSum(acc[a]);
+    if (lane == 0) s_red[wave][a] = ws;
+  }
+  __syncthreads();
+  if (tid < n_live) {
+    const float z = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+    GateRow(p, b, first + tid)[d + 2 + r] = z;
+  }
+}
+
+// High-occupancy 4-wave split-rank BF16 message gate apply (128 B coalesced wave loads, off under CRUCIBLE_EXACT=1).
+template <int Rows>
+__global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(InklingAttnPrepParams p) {
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  const int i2 = blockIdx.x * 32 + lane;  // pair index (columns 2*i2, 2*i2 + 1)
+  const int b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
+  const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  const int rank = p.rank;
+
+  __shared__ float s_z[Rows][64];
+  for (int k = tid; k < n_live * rank; k += 128) {
+    const int a = k / rank, rr = k - a * rank;
+    s_z[a][rr] = GateRow(p, b, first + a)[d + 2 + rr];
+  }
+  __syncthreads();
+
+  const int col = i2 * 2;
+  const auto ctrl = p.ctrl[b];
+  const uint32_t* f_u32 = reinterpret_cast<const uint32_t*>(ctrl.forget.data);
+  const uint32_t* g_u32 = reinterpret_cast<const uint32_t*>(ctrl.gain.data);
+  const size_t d2 = size_t(d >> 1);
+  float fg0[Rows] = {}, fg1[Rows] = {}, gm0[Rows] = {}, gm1[Rows] = {};
+  if (col < d) {
+    for (int r = wave; r < rank; r += 4) {
+      const uint32_t pf = f_u32[size_t(r) * d2 + i2];
+      const uint32_t pg = g_u32[size_t(r) * d2 + i2];
+      const float wf0 = UnpackBf16Half(pf, 0), wf1 = UnpackBf16Half(pf, 1);
+      const float wg0 = UnpackBf16Half(pg, 0), wg1 = UnpackBf16Half(pg, 1);
+#pragma unroll
+      for (int a = 0; a < Rows; ++a) {
+        if (a >= n_live) break;
+        const float z = s_z[a][r];
+        fg0[a] += wf0 * z;
+        fg1[a] += wf1 * z;
+        gm0[a] += wg0 * z;
+        gm1[a] += wg1 * z;
+      }
+    }
+  }
+  __shared__ float s_fg0[4][32], s_fg1[4][32], s_gm0[4][32], s_gm1[4][32];
+  for (int a = 0; a < n_live; ++a) {
+    if (a > 0) __syncthreads();
+    s_fg0[wave][lane] = fg0[a];
+    s_fg1[wave][lane] = fg1[a];
+    s_gm0[wave][lane] = gm0[a];
+    s_gm1[wave][lane] = gm1[a];
+    __syncthreads();
+    if (wave == 0 && col < d) {
+      const float f0 = (s_fg0[0][lane] + s_fg0[1][lane]) + (s_fg0[2][lane] + s_fg0[3][lane]);
+      const float f1 = (s_fg1[0][lane] + s_fg1[1][lane]) + (s_fg1[2][lane] + s_fg1[3][lane]);
+      const float g0 = (s_gm0[0][lane] + s_gm0[1][lane]) + (s_gm0[2][lane] + s_gm0[3][lane]);
+      const float g1 = (s_gm1[0][lane] + s_gm1[1][lane]) + (s_gm1[2][lane] + s_gm1[3][lane]);
+      const int t = first + a;
+      float2* hp = reinterpret_cast<float2*>(p.out[b] + size_t(t) * d + col);
+      const float2 hv = *hp;
+      const float2 mv = *reinterpret_cast<const float2*>(GateRow(p, b, t) + col);
+      *hp = make_float2((1.0f - tanhf(f0)) * hv.x + tanhf(g0) * mv.x,
+                        (1.0f - tanhf(f1)) * hv.y + tanhf(g1) * mv.y);
+    }
+  }
+}
+
 template <int Rows>
 inline void LaunchMessageGate(const InklingAttnPrepParams& p, int branches, hipStream_t stream) {
   const int tiles = (p.n_tokens + Rows - 1) / Rows;
-  InklingMsgGateDownKernel<Rows><<<dim3((p.rank + 1) / 2, branches, tiles), 64, 0, stream>>>(p);
+  const bool fast = !crucible::NumericsExact();
+  bool all_down_bf16 = fast && (p.hidden % 4 == 0);
+  bool all_apply_bf16 = (p.hidden % 2 == 0);
+  for (int b = 0; b < branches; ++b) {
+    if (p.ctrl[b].down.type != PrepType::kBf16) all_down_bf16 = false;
+    if (p.ctrl[b].forget.type != PrepType::kBf16 || p.ctrl[b].gain.type != PrepType::kBf16) all_apply_bf16 = false;
+  }
+  if (all_down_bf16) {
+    InklingMsgGateDownFastBf16Kernel<Rows><<<dim3(p.rank, branches, tiles), 128, 0, stream>>>(p);
+  } else {
+    InklingMsgGateDownKernel<Rows><<<dim3((p.rank + 1) / 2, branches, tiles), 64, 0, stream>>>(p);
+  }
   HIP_OK(hipGetLastError());
-  InklingMsgGateApplyKernel<Rows><<<dim3((p.hidden + 63) / 64, branches, tiles), 64, 0, stream>>>(p);
+  if (all_apply_bf16 && fast && p.rank <= 64) {
+    InklingMsgGateApplyFastBf16Kernel<Rows><<<dim3(((p.hidden / 2) + 31) / 32, branches, tiles), 128, 0, stream>>>(p);
+  } else if (all_apply_bf16) {
+    InklingMsgGateApplyBf16Kernel<Rows><<<dim3(((p.hidden / 2) + 31) / 32, branches, tiles), 32, 0, stream>>>(p);
+  } else {
+    InklingMsgGateApplyKernel<Rows><<<dim3((p.hidden + 63) / 64, branches, tiles), 64, 0, stream>>>(p);
+  }
   HIP_OK(hipGetLastError());
 }
 

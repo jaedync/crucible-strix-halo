@@ -7,6 +7,7 @@
 #include "gpu_kernels.h"
 #include "gpu_moe_kernels.h"
 #include "gpu_mtp_state.h"
+#include "gpu_prefill_wmma.h"
 #include "gpu_state.h"
 
 #include <algorithm>
@@ -252,7 +253,8 @@ inline std::vector<float> ForwardTokensGpu(
       batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
-      LaunchExl3Projections(batch, n_tokens, stream);
+      if (!crucible::NumericsExact() && n_tokens >= 16) LaunchExl3Wmma32Projections(batch, n_tokens, stream);
+      else LaunchExl3Projections(batch, n_tokens, stream);
     } else {
       RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
       RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
@@ -297,7 +299,14 @@ inline std::vector<float> ForwardTokensGpu(
           n_tokens, pos0, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
           g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
     };
-    if (g.head_dim == 128) attend.template operator()<true>();
+    if (!crucible::NumericsExact() && g.head_dim == 128 && n_tokens >= 16) {
+      InklingAttnPrefillWmmaKernel<<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
+          ws.q_lin, kv_slot.k, kv_slot.v,
+          stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+          ws.bias_table, ws.sinks, ws.gate_lin,
+          n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
+    } else if (g.head_dim == 128) attend.template operator()<true>();
     else attend.template operator()<false>();
     if (stage_swa && !verify) {
       const int keep = std::min(n_tokens, kv_slot.capacity);
@@ -308,7 +317,13 @@ inline std::vector<float> ForwardTokensGpu(
     HIP_OK(hipGetLastError());
 
     // 7. o_proj + post-attn ShortConv + boundary residual update.
-    RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
+    if (!crucible::NumericsExact() && n_tokens >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      LaunchExl3Wmma32Projections(obatch, n_tokens, stream);
+    } else {
+      RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
+    }
     const int d_blocks = (d + 255) / 256;
     InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
@@ -346,18 +361,28 @@ inline std::vector<float> ForwardTokensGpu(
     const int slots = n_tokens * g.top_k;
     const bool packed_tiles = lw.block_gu.values && lw.block_down.values && d % 128 == 0 && g.moe_inter % 128 == 0;
     constexpr int kExl3LdsTileMaxDim = (48 * 1024) / (4 * static_cast<int>(sizeof(uint16_t)));  // 4 rows in 48 KiB LDS.
+    constexpr int kExl3LdsWideMaxDim = (48 * 1024) / (8 * static_cast<int>(sizeof(uint16_t)));  // 8 rows in 48 KiB LDS.
     const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsTileMaxDim;
-    const bool grouped = n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles);
-    const int bound = grouped ? GroupExpertInputs(ws, slots, !lw.exl3_experts, stream) : 0;
+    const bool exl3_wide = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsWideMaxDim &&
+                           lw.exl3_moe_max_k <= kExl3Row8MaxK;
+    const bool exl3_wmma32 = !crucible::NumericsExact() && n_tokens >= 16 && lw.exl3_experts &&
+                             slots <= kMaxGroupedSlots && (d % 128) == 0 && (g.moe_inter % 128) == 0;
+    const bool grouped = exl3_wmma32 || (n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
+    const bool wide_groups = !lw.exl3_experts || exl3_wide;
+    const int bound = exl3_wmma32 ? GroupExpertInputsWmma32(ws, slots, stream)
+                                  : (grouped ? GroupExpertInputs(ws, slots, wide_groups, stream) : 0);
     auto project = [&](bool down) {
       const float* x = down ? ws.expert_act : grouped ? ws.expert_out : ws.mlp_in;
       float* y = down ? ws.expert_out : ws.expert_gu;
       const int in = down ? g.moe_inter : d;
       const int out = down ? d : 2 * g.moe_inter;
       const auto packed = down ? lw.block_down : lw.block_gu;
-      if (lw.exl3_experts) {
+      if (exl3_wmma32) {
+        LaunchExl3Wmma32Routed(lw.exl3_experts, x, y, slots, in, down ? d : g.moe_inter, down, ws.groups, bound,
+                               stream);
+      } else if (lw.exl3_experts) {
         LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, slots, g.top_k, in,
-                          down ? d : g.moe_inter, down, stream, grouped ? ws.groups : nullptr, bound);
+                          down ? d : g.moe_inter, down, stream, grouped ? ws.groups : nullptr, bound, exl3_wide);
       } else if (grouped) {
         LaunchGroupedBlockFp(packed, x, ws.groups, bound, in, out, down, y, stream);
       } else if (packed.values) {

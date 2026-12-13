@@ -60,12 +60,16 @@ __global__ void __launch_bounds__(256) InklingProjectionKernel(const Exl3Project
 
 inline void LaunchExl3Projections(const Exl3ProjectionBatch& batch, int rows, hipStream_t stream) {
   if (!batch.count || rows <= 0) throw std::invalid_argument("inkling2: empty EXL3 batch");
+  int max_k = 0;
+  for (int i = 0; i < batch.count; ++i) max_k = std::max(max_k, batch.jobs[i].k);
+  const int cap = (rows >= 16 && max_k <= kExl3Row8MaxK) ? 8 : 4;
   for (int first = 0; first < rows;) {
-    const int width = Exl3ChunkRows(batch.in, rows - first, 4);
+    const int width = Exl3ChunkRows(batch.in, rows - first, cap);
     const int tiles = std::min((rows - first) / width, 65535);
     const dim3 grid(batch.blocks, tiles);
     const size_t bytes = size_t(width) * batch.in * sizeof(__half);
-    if (width == 4) InklingProjectionKernel<4><<<grid, 256, bytes, stream>>>(batch, first);
+    if (width == 8) InklingProjectionKernel<8><<<grid, 256, bytes, stream>>>(batch, first);
+    else if (width == 4) InklingProjectionKernel<4><<<grid, 256, bytes, stream>>>(batch, first);
     else if (width == 2) InklingProjectionKernel<2><<<grid, 256, bytes, stream>>>(batch, first);
     else InklingProjectionKernel<1><<<grid, 256, bytes, stream>>>(batch, first);
     HIP_OK(hipGetLastError());

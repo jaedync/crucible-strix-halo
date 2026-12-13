@@ -84,7 +84,12 @@ inline void Exl3Layers(const Inkling2Geometry& g, const PackSummary& pack, const
       experts[e].up = Matrix(index, prefix + "up_proj", ck, bytes, arena);
       experts[e].down = Matrix(index, prefix + "down_proj", ck, bytes, arena);
     }
-    if (arena) dst.exl3_experts = arena->UploadVector(experts);
+    if (arena) {
+      int max_k = 0;
+      for (const auto& ex : experts) max_k = std::max({max_k, ex.gate.k, ex.up.k, ex.down.k});
+      dst.exl3_moe_max_k = max_k;
+      dst.exl3_experts = arena->UploadVector(experts);
+    }
     plan.arena0_moe_layers[l] = bytes;
   }
   if (index.contains("model.llm.unembed")) {

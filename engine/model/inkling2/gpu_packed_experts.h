@@ -160,8 +160,9 @@ inline void LaunchBlockFp(DeviceBlockFp weights, const float* x, const int* ids,
 template <int Rows, int K = 2>
 __device__ __forceinline__ void RoutedDot(int k, const crucible::LinJob& job,
                                          const crucible::GemvItem& item, uint32_t* xs) {
+  constexpr int kLimit = (Rows > 4) ? kExl3Row8MaxK : crucible::kMaxWideDecodeK;
   if (k == K) crucible::LinGemvBody<K, Rows, 0, false, true>(job, item, xs, true);
-  else if constexpr (K < crucible::kMaxWideDecodeK) RoutedDot<Rows, K + 1>(k, job, item, xs);
+  else if constexpr (K < kLimit) RoutedDot<Rows, K + 1>(k, job, item, xs);
 }
 
 template <bool Grouped>
@@ -199,7 +200,8 @@ __global__ void __launch_bounds__(256) InklingRoutedExl3Kernel(
   job.epi = crucible::kEpiStore;
   const auto k = __builtin_amdgcn_readfirstlane(lin.k);
   const crucible::GemvItem item{0, 0, blk * 8, 8};
-  if (Grouped && rows == 4) RoutedDot<4>(k, job, item, xs);
+  if (Grouped && rows == 8) RoutedDot<8>(k, job, item, xs);
+  else if (Grouped && rows == 4) RoutedDot<4>(k, job, item, xs);
   else if (Grouped && rows == 2) RoutedDot<2>(k, job, item, xs);
   else RoutedDot<1>(k, job, item, xs);
   __syncthreads();
@@ -209,12 +211,12 @@ __global__ void __launch_bounds__(256) InklingRoutedExl3Kernel(
 
 inline void LaunchRoutedExl3(const DeviceExl3Expert* experts, const int* ids, const float* x,
                              float* y, int slots, int top_k, int in, int out, bool down, hipStream_t stream,
-                             const ExpertGroup* tasks = nullptr, int bound = 0) {
+                             const ExpertGroup* tasks = nullptr, int bound = 0, bool wide = false) {
   if (in % 128 || out % 128 || in > 32768) throw std::invalid_argument("inkling2: invalid routed EXL3 dimensions");
   const dim3 grid(out / 128, tasks ? bound : slots, down ? 1 : 2);
   const size_t bytes = size_t(in) * sizeof(__half);
   if (tasks) {
-    InklingRoutedExl3Kernel<true><<<grid, 256, 4 * bytes, stream>>>(
+    InklingRoutedExl3Kernel<true><<<grid, 256, (wide ? 8 : 4) * bytes, stream>>>(
         experts, ids, x, y, top_k, in, out, down, tasks, slots);
   } else {
     InklingRoutedExl3Kernel<false><<<grid, 256, bytes, stream>>>(

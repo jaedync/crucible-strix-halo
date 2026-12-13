@@ -58,21 +58,40 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
 template <int Rows>
 __global__ void __launch_bounds__(64) InklingRouterScoresKernel(
     const float* x, DevicePrepMatrix w, int n, int d, int experts, float* scores) {
-  const int e = 2 * blockIdx.x + threadIdx.x / 32;
+  const int e = 2 * blockIdx.x + (threadIdx.x >> 5);
   if (e >= experts) return;
   const int lane = threadIdx.x & 31, first = blockIdx.y * Rows;
+  const int n_live = (first + Rows <= n) ? Rows : (n - first);
   float acc[Rows] = {};
-  for (int i = lane; i < d; i += 32) {
-    const float weight = PrepValue(w, size_t(e) * d + i);
+  if (Rows == 1 && w.type == PrepType::kBf16 && (d & 127) == 0) {
+    const uint16_t* w_base = static_cast<const uint16_t*>(w.data) + size_t(e) * d;
+    const int src_lane = lane >> 2;
+    const int sel_y = (lane >> 1) & 1;
+    const int sel_hi = lane & 1;
+    const float* x0 = x + size_t(first) * d;
+    for (int i0 = 0; i0 < d; i0 += 128) {
+      const uint2 w2 = reinterpret_cast<const uint2*>(w_base + i0)[lane];
 #pragma unroll
-    for (int a = 0; a < Rows; ++a) {
-      if (first + a >= n) break;
-      acc[a] += x[size_t(first + a) * d + i] * weight;
+      for (int j = 0; j < 4; ++j) {
+        const int sl = src_lane + j * 8;
+        const uint32_t px = __shfl(w2.x, sl), py = __shfl(w2.y, sl);
+        const float weight = UnpackBf16Half(sel_y ? py : px, sel_hi);
+        acc[0] += x0[i0 + 32 * j + lane] * weight;
+      }
+    }
+  } else {
+    for (int i = lane; i < d; i += 32) {
+      const float weight = PrepValue(w, size_t(e) * d + i);
+#pragma unroll
+      for (int a = 0; a < Rows; ++a) {
+        if (a >= n_live) break;
+        acc[a] += x[size_t(first + a) * d + i] * weight;
+      }
     }
   }
 #pragma unroll
   for (int a = 0; a < Rows; ++a) {
-    if (first + a >= n) break;
+    if (a >= n_live) break;
     const float logit = crucible::WaveSum(acc[a]);
     if (!lane) scores[size_t(first + a) * experts + e] = DevSigmoid(logit);
   }
@@ -133,15 +152,69 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
   }
 }
 
+// High-occupancy 4-wave split-K BF16 router scores (1 block/expert, zero __shfl, off under CRUCIBLE_EXACT=1).
+template <int Rows>
+__global__ void __launch_bounds__(128) InklingRouterScoresFastBf16Kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ w, int n, int d, int experts, float* __restrict__ scores) {
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  const int e = blockIdx.x, first = blockIdx.y * Rows;
+  if (e >= experts) return;
+  const int n_live = (first + Rows <= n) ? Rows : (n - first);
+  const uint2* w_base = reinterpret_cast<const uint2*>(w + size_t(e) * d);
+  const float4* x_ptr[Rows];
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) x_ptr[a] = reinterpret_cast<const float4*>(x + size_t(first + (a < n_live ? a : 0)) * d);
+  float acc[Rows] = {};
+  const int n4 = d >> 2;
+  for (int i = tid; i < n4; i += 128) {
+    const uint2 w2 = w_base[i];
+    const float w0 = UnpackBf16Half(w2.x, 0), w1 = UnpackBf16Half(w2.x, 1);
+    const float w2f = UnpackBf16Half(w2.y, 0), w3 = UnpackBf16Half(w2.y, 1);
+#pragma unroll
+    for (int a = 0; a < Rows; ++a) {
+      if (a >= n_live) break;
+      const float4 xv = x_ptr[a][i];
+      acc[a] += xv.x * w0 + xv.y * w1 + xv.z * w2f + xv.w * w3;
+    }
+  }
+  __shared__ float s_red[4][Rows];
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) {
+    if (a >= n_live) break;
+    const float ws = crucible::WaveSum(acc[a]);
+    if (lane == 0) s_red[wave][a] = ws;
+  }
+  __syncthreads();
+  if (tid < n_live) {
+    const float logit = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+    scores[size_t(first + tid) * experts + e] = DevSigmoid(logit);
+  }
+}
+
 inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLayerWeights& lw,
                                 const Inkling2Geometry& g, int* ids, float* weights, hipStream_t stream) {
-  const int groups = (g.n_experts + 1) / 2;
-  if (p.n_tokens == 1) {
-    InklingRouterScoresKernel<1><<<groups, 64, 0, stream>>>(
-        p.out[0], lw.router_w, 1, p.hidden, g.n_experts, p.scratch);
+  if (!crucible::NumericsExact() && lw.router_w.type == PrepType::kBf16 && (p.hidden % 4 == 0)) {
+    const auto* w = static_cast<const uint16_t*>(lw.router_w.data);
+    if (p.n_tokens == 1) {
+      InklingRouterScoresFastBf16Kernel<1><<<g.n_experts, 128, 0, stream>>>(
+          p.out[0], w, 1, p.hidden, g.n_experts, p.scratch);
+    } else if (p.n_tokens <= 4) {
+      InklingRouterScoresFastBf16Kernel<4><<<dim3(g.n_experts, (p.n_tokens + 3) / 4), 128, 0, stream>>>(
+          p.out[0], w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
+    } else {
+      InklingRouterScoresFastBf16Kernel<8><<<dim3(g.n_experts, (p.n_tokens + 7) / 8), 128, 0, stream>>>(
+          p.out[0], w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
+    }
   } else {
-    InklingRouterScoresKernel<4><<<dim3(groups, (p.n_tokens + 3) / 4), 64, 0, stream>>>(
-        p.out[0], lw.router_w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
+    const int groups = (g.n_experts + 1) / 2;
+    if (p.n_tokens == 1) {
+      InklingRouterScoresKernel<1><<<groups, 64, 0, stream>>>(
+          p.out[0], lw.router_w, 1, p.hidden, g.n_experts, p.scratch);
+    } else {
+      InklingRouterScoresKernel<4><<<dim3(groups, (p.n_tokens + 3) / 4), 64, 0, stream>>>(
+          p.out[0], lw.router_w, p.n_tokens, p.hidden, g.n_experts, p.scratch);
+    }
   }
   HIP_OK(hipGetLastError());
   InklingRouterTopKKernel<<<p.n_tokens, 32, 0, stream>>>(
@@ -369,7 +442,8 @@ __global__ void __launch_bounds__(256) InklingExl3GemvKernel(crucible::LinJob jo
   const crucible::GemvItem item{0, 0, blk * 8, 8};
   // All inputs are a multiple of 128, hence the scheduled loop has a full prefetch group.
   job.cache_policy = 0;
-  crucible::DispatchLinGemv<R, 0, crucible::kMaxWideDecodeK, false, true>(job.K, job, item, xs);
+  constexpr int kMaxK = (R > 4) ? kExl3Row8MaxK : crucible::kMaxWideDecodeK;
+  crucible::DispatchLinGemv<R, 0, kMaxK, false, true>(job.K, job, item, xs);
   __syncthreads();
   const int wave = threadIdx.x >> 5;
   if (wave < R) crucible::LinWriteBlock(job, wave, blk);
@@ -411,7 +485,8 @@ inline void LaunchInkling2Exl3Linear(
   const int n_out_groups = b_blocks / 8;
 
   for (int r0 = 0; r0 < n_tokens;) {
-    const int chunk = Exl3ChunkRows(lin.in_dim, n_tokens - r0, ws.exl3_r);
+    const int max_r = (lin.k <= kExl3Row8MaxK) ? ws.exl3_r : std::min(ws.exl3_r, 4);
+    const int chunk = Exl3ChunkRows(lin.in_dim, n_tokens - r0, max_r);
     const size_t lds_bytes = CheckedMulBytes(size_t(chunk) * size_t(a_blocks) * 8, sizeof(uint32_t));
     if (lds_bytes > 65536) {
       throw std::invalid_argument("inkling2: EXL3 GEMV input LDS exceeds 64 KiB");
@@ -439,7 +514,9 @@ inline void LaunchInkling2Exl3Linear(
 
     InklingExl3InKernel<<<dim3((lin.in_dim + 1023) / 1024, chunk), 256, 0, stream>>>(job);
     HIP_OK(hipGetLastError());
-    if (chunk == 4) {
+    if (chunk == 8) {
+      InklingExl3GemvKernel<8><<<n_out_groups, 256, lds_bytes, stream>>>(job);
+    } else if (chunk == 4) {
       InklingExl3GemvKernel<4><<<n_out_groups, 256, lds_bytes, stream>>>(job);
     } else if (chunk == 2) {
       InklingExl3GemvKernel<2><<<n_out_groups, 256, lds_bytes, stream>>>(job);

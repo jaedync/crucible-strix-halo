@@ -168,6 +168,70 @@ __device__ __forceinline__ void DevComputeSrcInvRms(
   }
 }
 
+// Fuses DevComputeSrcInvRms + DevAttnResMixSingle dot loops in one pass over blocks/cur
+// (exact same per-lane FP32 accumulation order, half the reads and half the barriers).
+__device__ __forceinline__ void DevAttnResMixFused(
+    const float* blocks, int n_blocks, const float* cur, const float* query, int t, int n_tokens,
+    int hidden, float eps, float* s_inv, float* s_p, float* s_red, float* dst) {
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  const int n_src = n_blocks + 1;
+  const float scale = rsqrtf(float(hidden));
+  for (int s = 0; s < n_src; ++s) {
+    const float* sp = (s < n_blocks)
+                          ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
+                          : (cur + size_t(t) * size_t(hidden));
+    float sq = 0.0f, dot = 0.0f;
+    for (int i = tid; i < hidden; i += 256) {
+      const float v = sp[i];
+      sq += v * v;
+      dot += query[i] * v;
+    }
+    const float w_sq = crucible::WaveSum(sq);
+    const float w_dot = crucible::WaveSum(dot);
+    if (lane == 0) {
+      s_red[wave] = w_sq;
+      s_red[8 + wave] = w_dot;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float t_sq = 0.0f, t_dot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        t_sq += s_red[w];
+        t_dot += s_red[8 + w];
+      }
+      const float iv = rsqrtf(t_sq / float(hidden) + eps);
+      s_inv[s] = iv;
+      s_p[s] = t_dot * iv * scale;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    float max_s = s_p[0];
+    for (int s = 1; s < n_src; ++s) max_s = fmaxf(max_s, s_p[s]);
+    float sum_e = 0.0f;
+    for (int s = 0; s < n_src; ++s) {
+      s_p[s] = expf(s_p[s] - max_s);
+      sum_e += s_p[s];
+    }
+    const float inv_sum = 1.0f / sum_e;
+    for (int s = 0; s < n_src; ++s) s_p[s] = (s_p[s] * inv_sum) * s_inv[s];
+  }
+  __syncthreads();
+  for (int i = tid; i < hidden; i += 256) {
+    float acc = 0.0f;
+    for (int s = 0; s < n_src; ++s) {
+      const float* sp = (s < n_blocks)
+                            ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
+                            : (cur + size_t(t) * size_t(hidden));
+      acc += s_p[s] * sp[i];
+    }
+    dst[i] = acc;
+  }
+  __syncthreads();
+}
+
 __device__ __forceinline__ void DevAttnResMixSingle(
     const float* blocks, int n_blocks, const float* cur, const float* s_inv,
     const float* query, int t, int n_tokens, int hidden,
@@ -252,9 +316,8 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   float* s_h = smem;
   float* s_m = smem + hidden;
 
-  __shared__ float s_red[8];
+  __shared__ float s_red[16];
   __shared__ float s_inv[kMaxAttnResBlocks];
-  __shared__ float s_prev_inv[kMaxAttnResBlocks];
   __shared__ float s_p[kMaxAttnResBlocks];
 
   const float* h_in = p->h_in;
@@ -265,21 +328,14 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   }
 
   const bool has_msg = p->has_msg != 0;
-  if (has_msg && !p->mlp) {
-    DevComputeSrcInvRms(p->prev_blocks, p->n_prev_blocks, p->prev_h, t, n_tokens, hidden, eps, s_prev_inv, s_red);
-    if (b == 3) {
-      DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
-                          p->msg_queries + size_t(3) * size_t(hidden), t, n_tokens, hidden,
-                          s_p, s_red, p->msg_mlp_out + size_t(t) * size_t(hidden));
-      return;
-    }
+  if (has_msg && !p->mlp && b == 3) {
+    DevAttnResMixFused(p->prev_blocks, p->n_prev_blocks, p->prev_h,
+                       p->msg_queries + size_t(3) * size_t(hidden), t, n_tokens, hidden, eps,
+                       s_inv, s_p, s_red, p->msg_mlp_out + size_t(t) * size_t(hidden));
+    return;
   }
 
   const bool use_attn_res = p->mlp || p->phys > 0;
-  if (use_attn_res) {
-    DevComputeSrcInvRms(p->blocks, p->n_blocks, h_in, t, n_tokens, hidden, eps, s_inv, s_red);
-  }
-
   const bool is_full = p->is_full != 0;
 
   if (!use_attn_res) {
@@ -287,7 +343,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
     __syncthreads();
   } else {
     const float* qptr = is_full ? (p->attn_query + size_t(b) * size_t(hidden)) : p->attn_query;
-    DevAttnResMixSingle(p->blocks, p->n_blocks, h_in, s_inv, qptr, t, n_tokens, hidden, s_p, s_red, s_h);
+    DevAttnResMixFused(p->blocks, p->n_blocks, h_in, qptr, t, n_tokens, hidden, eps, s_inv, s_p, s_red, s_h);
   }
 
   if (has_msg && p->mlp) {
@@ -295,9 +351,9 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
     return;
   }
   if (has_msg) {
-    DevAttnResMixSingle(p->prev_blocks, p->n_prev_blocks, p->prev_h, s_prev_inv,
-                        p->msg_queries + size_t(b) * size_t(hidden), t, n_tokens, hidden,
-                        s_p, s_red, s_m);
+    DevAttnResMixFused(p->prev_blocks, p->n_prev_blocks, p->prev_h,
+                       p->msg_queries + size_t(b) * size_t(hidden), t, n_tokens, hidden, eps,
+                       s_inv, s_p, s_red, s_m);
     StageGate(*p, b, t, s_h, s_m, s_red);
     return;
   }
@@ -312,7 +368,8 @@ inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t st
   if (!p.has_msg) return;
   const int gates = p.mlp ? 1 : 3;
   if (p.n_tokens == 1) LaunchMessageGate<1>(p, gates, stream);
-  else LaunchMessageGate<4>(p, gates, stream);
+  else if (p.n_tokens <= 4) LaunchMessageGate<4>(p, gates, stream);
+  else LaunchMessageGate<8>(p, gates, stream);
   InklingGateNormKernel<<<dim3(p.n_tokens, gates), 256, 0, stream>>>(p);
   HIP_OK(hipGetLastError());
 }
