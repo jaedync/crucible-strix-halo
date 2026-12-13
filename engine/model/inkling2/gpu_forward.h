@@ -306,7 +306,8 @@ inline void EnqueueForwardBody(
     const int splits = !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
     // Past the relative window, full attention can reuse most KV tiles across
     // query rows and heads without staging any relative bias for those tiles.
-    const bool flash = !exact && lw.is_full && lw.exl3_experts && pos0 >= rel_ext && rel_ext >= g.d_rel &&
+    const bool flash = !exact && bf16_act_rounding && lw.is_full && lw.exl3_experts && pos0 >= rel_ext &&
+                       rel_ext >= g.d_rel &&
                        FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
     InklingQRelClipKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
         ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
@@ -328,15 +329,10 @@ inline void EnqueueForwardBody(
                        n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, rel_ext, kv_slot.capacity, splits,
                        bf16_act_rounding, ws.expert_gu, ws.attn_gated, stream);
     } else if (flash) {
-      auto launch = [&]<int mode>() {
-        LaunchInklingAttnFlashT<mode>(ws.q_lin, kv_slot.k, kv_slot.v,
-                             stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
-                             ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin,
-                             n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-                             g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream);
-      };
-      if (bf16_act_rounding) launch.template operator()<kFlashRounded>();
-      else launch.template operator()<kFlashFull>();
+      LaunchInklingAttnFlashT<kFlashRounded>(
+          ws.q_lin, kv_slot.k, kv_slot.v, stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+          ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream);
     } else if (!exact && g.head_dim == 128 && n_tokens >= 16) {
       InklingAttnPrefillWmmaKernel<<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
           ws.q_lin, kv_slot.k, kv_slot.v,

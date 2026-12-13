@@ -121,7 +121,7 @@ struct FlashSmem {
   uint16_t k[kFlashBn][kFlashHd];                                  // 8,192 B, 8-element chunks XOR (row & 7)
   uint16_t vt[kFlashHd][kFlashBn + 8];                             // 10,240 B, V transposed
   uint16_t k_lo[kScoreLo ? kFlashBn : 1][kFlashHd];                // 8,192 B
-  uint16_t q_lo[kScoreLo ? G : 1][kFlashBq][kFlashHd + 8];         // 13,056 B for G = 3
+  uint16_t q_lo[G][kFlashBq][kFlashHd + 8];                        // 13,056 B for G = 3 (q_lo, or q_hi when !kScoreLo)
   uint16_t vt_lo[kValueLo ? kFlashHd : 1][kFlashBn + 8];           // 10,240 B
   float rel[G][kFlashBq][16];                                       // 3,072 B, clipped rel row of each query
 };
@@ -144,6 +144,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
   constexpr int SLOTS = BQ + BN;  // 47 used, one pad row.
   constexpr bool kScoreLo = Prec != kFlashPlain && Prec != kFlashRounded, kValueLo = Prec == kFlashFull;
   constexpr bool kProbLo = kValueLo || Prec == kFlashRounded;
+  constexpr bool kQHiSmem = Split || !kScoreLo;
   constexpr bool kPvBf16 = Prec == kFlashScoresF16Pv ? false : Bf16;
   static_assert(DR == 16, "FlashSmem::rel holds 16 rel channels");
   const int kvh = blockIdx.x;
@@ -169,11 +170,12 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
   const int t = q_row0 + r;
   const bool live = r < n_q;
   const int64_t row_qh = int64_t(live ? t : q_row0) * q_heads + h;
-  FlashU8 qf[HD / 16];
+  FlashU8 qf[kQHiSmem ? 1 : HD / 16];
   {
     const float4* qp = reinterpret_cast<const float4*>(q + row_qh * HD);
 #pragma unroll
     for (int c = 0; c < HD / 16; ++c) {
+      FlashU8 q_tmp;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const float4 v = live ? qp[c * 4 + e] : make_float4(0, 0, 0, 0);
@@ -182,21 +184,28 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         FlashSplit<Bf16>(v.y, h4[1], l4[1]);
         FlashSplit<Bf16>(v.z, h4[2], l4[2]);
         FlashSplit<Bf16>(v.w, h4[3], l4[3]);
-        qf[c][2 * e] = FlashPack(h4[0], h4[1]);
-        qf[c][2 * e + 1] = FlashPack(h4[2], h4[3]);
+        q_tmp[2 * e] = FlashPack(h4[0], h4[1]);
+        q_tmp[2 * e + 1] = FlashPack(h4[2], h4[3]);
         if constexpr (kScoreLo) {
           if (hi == (c >> 2) && (!Split || r < 8)) {
             // Decode has at most eight queries. Use the spare rows for high fragments
             // so that the split loop does not retain 64 query registers per lane.
             if constexpr (Split) {
               *reinterpret_cast<uint2*>(&sm.q_lo[w][8 + r][c * 16 + e * 4]) =
-                  make_uint2(qf[c][2 * e], qf[c][2 * e + 1]);
+                  make_uint2(q_tmp[2 * e], q_tmp[2 * e + 1]);
             }
             *reinterpret_cast<uint2*>(&sm.q_lo[w][r][c * 16 + e * 4]) =
                 make_uint2(FlashPack(l4[0], l4[1]), FlashPack(l4[2], l4[3]));
           }
+        } else {
+          // Without score residuals, stage q_hi in sm.q_lo to free 64 query VGPRs.
+          if (hi == (c >> 2)) {
+            *reinterpret_cast<uint2*>(&sm.q_lo[w][r][c * 16 + e * 4]) =
+                make_uint2(q_tmp[2 * e], q_tmp[2 * e + 1]);
+          }
         }
       }
+      if constexpr (!kQHiSmem) qf[c] = q_tmp;
     }
     // Lanes r and r + 16 each store half of the rel row. The first loop barrier orders it before use.
     const float4* rp = reinterpret_cast<const float4*>(rel + row_qh * DR);
@@ -228,7 +237,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     const int dlo = pos_min - k0 - (BN - 1);
     const bool need_bias = dlo < rel_ext;
     // Stage K (swizzled) and V^T for 32 keys, and rel_proj columns for the 47 distances of this tile.
-#pragma clang loop unroll_count(Split ? 1 : 2)
+#pragma clang loop unroll_count(1)
     for (int i = tid; i < BN * (HD / 4); i += NT) {
       const int kk = i >> 5, c4 = i & 31;
       const int pk = k0 + kk;
@@ -278,12 +287,16 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
       const int kr = mt * 16 + r;
-#pragma clang loop unroll_count(Split ? 1 : 8)
+#pragma clang loop unroll_count(kQHiSmem ? 1 : 8)
       for (int c = 0; c < HD / 16; ++c) {
+        if constexpr (!kQHiSmem) __builtin_amdgcn_sched_barrier(0);
         const FlashU8 kf = FlashLoadSwz(sm.k[kr], c, kr & 7);
         static_assert(!Split || kScoreLo);
         const int qr = Split ? (r & 7) : r;
-        const FlashU8 qh = Split ? FlashLoad16(&sm.q_lo[w][8 + qr][c * 16]) : qf[c];
+        FlashU8 qh;
+        if constexpr (Split) qh = FlashLoad16(&sm.q_lo[w][8 + qr][c * 16]);
+        else if constexpr (!kScoreLo) qh = FlashLoad16(&sm.q_lo[w][r][c * 16]);
+        else qh = qf[c];
         if constexpr (kScoreLo) {
           s_acc[mt] = FlashMma<Bf16>(kf, FlashLoad16(&sm.q_lo[w][qr][c * 16]), s_acc[mt]);
           s_acc[mt] = FlashMma<Bf16>(FlashLoadSwz(sm.k_lo[kr], c, kr & 7), qh, s_acc[mt]);
@@ -324,7 +337,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
     const float m_new = fmaxf(m_run, tile_max);
     const float alpha = m_run == -INFINITY ? 0.0f : __expf(m_run - m_new);
-    if constexpr (Split) __builtin_amdgcn_sched_barrier(0);
+    __builtin_amdgcn_sched_barrier(0);
     float p_sum = 0.0f;
     FlashU8 pf[2], pl[2];
 #pragma unroll
@@ -373,7 +386,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
       const int d = dt * 16 + r;
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
-        if constexpr (Split) __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(0);
         const FlashU8 vf = FlashLoad16(&sm.vt[d][mt * 16]);
         if constexpr (kProbLo) tile = FlashMma<kPvBf16>(vf, pl[mt], tile);
         if constexpr (kValueLo) {
@@ -383,11 +396,11 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
       }
       if constexpr (Split) {
         o_acc[dt] += tile;
-        // Bound the number of live value fragments on gfx1151.
-        __builtin_amdgcn_sched_barrier(0);
       } else {
         o_acc[dt] = tile;
       }
+      // Bound the number of live value fragments on gfx1151.
+      __builtin_amdgcn_sched_barrier(0);
     }
     __syncthreads();
   }
