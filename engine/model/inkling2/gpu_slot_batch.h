@@ -15,8 +15,8 @@
 
 #include "gpu_forward_graph.h"
 
-#include <stdexcept>
 #include <algorithm>
+#include <stdexcept>
 #include <vector>
 
 namespace crucible::inkling2 {
@@ -218,12 +218,19 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
           kv_slot.capacity, lw.is_full, false, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
       float* bias = ws.bias_table + rb * size_t(g.q_heads) * size_t(rel_ext);
       float* sinks = ws.sinks + rb * size_t(g.q_heads);
+      const int splits = lw.is_full && !crucible::NumericsExact() ? SplitCount(ws, 1, st.pos) : 0;
       InklingQRelClipKernel<<<dim3(g.q_heads, 1), 256, 0, stream>>>(
           ws.q_lin + rb * q_dim, ws.rel_lin + rb * r_dim, ws.q_in + rb * d,
           lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
           1, st.pos, device_pos, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
           lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          bias, sinks);
+          bias, sinks, splits ? bias : nullptr);
+      if (splits) {
+        LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, bias, lw.rel_proj, sinks,
+                         ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
+                         kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
+        continue;
+      }
       auto attend = [&]<bool Mini>() {
         InklingAttnGatedKernel<Mini><<<dim3(g.q_heads, 1), 256, 0, stream>>>(
             ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, nullptr, nullptr, bias, sinks, ws.gate_lin + rb * q_dim,
@@ -393,6 +400,7 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
     key.slot_conv[i] = reinterpret_cast<uintptr_t>(slots[i]->conv_arena.base);
     key.slot_ctx[i] = slots[i]->max_ctx;
+    key.slot_splits[i] = key.numerics_exact ? 0 : SplitCount(ws, 1, slots[i]->pos);
     positions[i] = slots[i]->pos;
   }
   auto* entry = cache_.Find(key);

@@ -22,6 +22,7 @@ inline constexpr size_t kDefaultMaxForwardGraphs = 32;  // 8 shapes x 2 h_cur pa
 struct ForwardGraphKey {
   int n_tokens = 0;
   int logits_mode = 0;
+  int kv_splits = 0;
   bool bf16_act = false;
   bool numerics_exact = false;
   uintptr_t weights = 0;      // Inkling2DeviceWeights identity (bound at construction).
@@ -44,7 +45,7 @@ struct ForwardGraphKey {
 
   // Ordered allocations and capacities distinguish ragged slot groups from one sequence.
   std::array<uintptr_t, kMaxGraphForwardTokens> slot_kv{}, slot_conv{};
-  std::array<int, kMaxGraphForwardTokens> slot_ctx{};
+  std::array<int, kMaxGraphForwardTokens> slot_ctx{}, slot_splits{};
 
   friend bool operator==(const ForwardGraphKey&, const ForwardGraphKey&) = default;
 };

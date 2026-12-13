@@ -344,6 +344,31 @@ inline Inkling2StateBytesPlan PlanInkling2StateBytes(const Inkling2Geometry& g, 
 // down projection fits two rows, while four need more than 64 KiB.
 inline constexpr int kExl3Row8MaxK = 6;
 
+inline constexpr int kSplitPartStride = 132;  // Peak, denominator, 128 channels and two alignment floats.
+// On gfx1151 the shared tiles amortize the extra reduction near 64K keys
+// for a single query. Use the same crossover for every verification width.
+inline constexpr int kSplitStart = 64 * 1024;
+inline constexpr int kMaxSplits = 64;
+
+inline constexpr int kSplitVerifyMaxRows = 8;
+
+// AR switches kernels at the first row with kSplitStart visible keys. End a
+// verification pass before that row so it never mixes two reduction orders.
+inline constexpr int SplitVerifyRows(int pos, int requested) {
+  const int until_split = kSplitStart - 1 - pos;
+  return until_split > 0 ? std::min(requested, until_split) : requested;
+}
+
+inline constexpr int AttentionSplits(const Inkling2Geometry& g, int capacity, int n, int pos) {
+  if (n < 1 || n > kSplitVerifyMaxRows || pos < kSplitStart - 1 || g.head_dim != 128 ||
+      g.d_rel != 16 || g.kv_heads <= 0 || g.q_heads != 3 * g.kv_heads || g.rel_extent < g.d_rel) return 0;
+  // Size every shape for the widest verification pass. Otherwise a small
+  // workspace gives a single AR row more partial sums than a verified row.
+  const size_t floats = size_t(capacity) * g.top_k * 2 * g.moe_inter;
+  const size_t per_split = size_t(kSplitVerifyMaxRows) * g.q_heads * kSplitPartStride;
+  if (floats / per_split < 2) return 0;
+  return int(std::min(size_t(kMaxSplits), floats / per_split));
+}
 inline constexpr int Exl3ChunkRows(int input, int remaining, int capacity) {
   constexpr int kHalfElements = (48 * 1024) / sizeof(uint16_t);
   const int available = std::min(remaining, capacity);

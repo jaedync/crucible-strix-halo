@@ -93,6 +93,7 @@ class Inkling2ForwardGraphs {
     k.logits_mode = int(mode);
     k.bf16_act = bf16;
     k.numerics_exact = crucible::NumericsExact();
+    k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos);
     k.weights = addr(dw_);
     k.kv_base = addr(st.kv_arena.base);
     k.conv_base = addr(st.conv_arena.base);

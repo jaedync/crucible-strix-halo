@@ -539,14 +539,14 @@ __global__ void __launch_bounds__(256) InklingUpdateConvRingKernel(
 // ---------------------------------------------------------------------------
 // Kernel 4: InklingQRelClipKernel (Q ScaledL2Clip+LogScale, Rel+rel_proj, sink_proj)
 // ---------------------------------------------------------------------------
-// Grid: (q_heads, R), Block: 256.
+// Grid: (q_heads, R), Block: 256. With rel_out, writes the clipped rel [R, q_heads, d_rel] instead of bias_table.
 __global__ void __launch_bounds__(256) InklingQRelClipKernel(
     float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
     const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
     const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int head_dim, int d_rel, int rel_ext,
     int hidden, bool is_full, float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
-    float* __restrict__ bias_table, float* __restrict__ sinks) {
+    float* __restrict__ bias_table, float* __restrict__ sinks, float* __restrict__ rel_out = nullptr) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -579,12 +579,14 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
   if (tid < d_rel) {
     const float r_mult = fminf(1.0f, rel_l2_clip / (sqrtf(r_sq) + 1e-6f)) * tau;
     s_rel[tid] = rv * r_mult;
+    // Flash attention computes rel @ rel_proj itself and does not need the bias table.
+    if (rel_out) rel_out[(size_t(t) * size_t(q_heads) + size_t(h)) * size_t(d_rel) + size_t(tid)] = s_rel[tid];
   }
   __syncthreads();
 
   float* bt = bias_table + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
   // Causal attention cannot read a bias for keys before position zero.
-  for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
+  for (int dist = tid; !rel_out && dist < rel_ext && dist <= pos; dist += 256) {
     float acc = 0.0f;
     for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
     bt[dist] = acc;

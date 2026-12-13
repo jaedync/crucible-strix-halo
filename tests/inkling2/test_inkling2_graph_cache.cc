@@ -38,8 +38,10 @@ int main() {
       return cache.Find(k) == nullptr;
     };
     assert(changed([](ForwardGraphKey& k) { k.kv_base += 4; }));
+    assert(changed([](ForwardGraphKey& k) { k.kv_splits = 64; }));
     for (size_t i = 0; i < kMaxGraphForwardTokens; ++i) {
       assert(changed([i](ForwardGraphKey& k) { k.slot_ctx[i] = 128; }));
+      assert(changed([i](ForwardGraphKey& k) { k.slot_splits[i] = 2; }));
       assert(changed([i](ForwardGraphKey& k) { k.slot_kv[i] = 0x3000; }));
       assert(changed([i](ForwardGraphKey& k) { k.slot_conv[i] = 0x4000; }));
     }

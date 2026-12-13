@@ -313,8 +313,10 @@ class Inkling2GpuSession final : public SessionBackend {
       return Step({id});
     }
 
-    const int max_drafts = std::min({r.req.spec, crucible::inkling2::kInkling2MaxSpecDrafts, remaining - 1,
-                                     room_ctx - 1, block - 1});
+    const int requested = std::min({r.req.spec, crucible::inkling2::kInkling2MaxSpecDrafts, remaining - 1,
+                                    room_ctx - 1, block - 1});
+    const int max_drafts = crucible::NumericsExact() ? requested
+        : crucible::inkling2::SplitVerifyRows(r.state.pos, requested + 1) - 1;
     if (max_drafts <= 0) return Step({id});
 
     auto is_stop = [&](int tok) -> bool {
