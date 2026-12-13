@@ -270,17 +270,28 @@ fn check_dimensions(height: i64, width: i64) -> Result<(), ApiError> {
 /// smart_resize(height, width, min_pixels, max_pixels) with Python's float rules (round half to even).
 pub fn smart_resize(height: i64, width: i64, min_pixels: i64, max_pixels: i64) -> Result<(i64, i64), ApiError> {
     check_dimensions(height, width)?;
+    if max_pixels < UNIT * UNIT {
+        return Err(error("The image pixel limit must fit one vision patch."));
+    }
     let unit = UNIT as f64;
     let mut h_bar = UNIT.max((height as f64 / unit).round_ties_even() as i64 * UNIT);
     let mut w_bar = UNIT.max((width as f64 / unit).round_ties_even() as i64 * UNIT);
+    if h_bar * w_bar < min_pixels {
+        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
+        h_bar = (height as f64 * beta / unit).ceil() as i64 * UNIT;
+        w_bar = (width as f64 * beta / unit).ceil() as i64 * UNIT;
+    }
     if h_bar * w_bar > max_pixels {
         let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
         h_bar = UNIT.max((height as f64 / beta / unit).floor() as i64 * UNIT);
         w_bar = UNIT.max((width as f64 / beta / unit).floor() as i64 * UNIT);
-    } else if h_bar * w_bar < min_pixels {
-        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
-        h_bar = (height as f64 * beta / unit).ceil() as i64 * UNIT;
-        w_bar = (width as f64 * beta / unit).ceil() as i64 * UNIT;
+        if h_bar * w_bar > max_pixels {
+            if h_bar >= w_bar {
+                h_bar = UNIT.max((max_pixels / w_bar / UNIT) * UNIT);
+            } else {
+                w_bar = UNIT.max((max_pixels / h_bar / UNIT) * UNIT);
+            }
+        }
     }
     Ok((h_bar, w_bar))
 }

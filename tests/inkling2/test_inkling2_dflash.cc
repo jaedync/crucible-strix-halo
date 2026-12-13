@@ -176,7 +176,15 @@ static void TestConfig() {
                                      kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\""),
                                      kInkling2Mini));
+  CHECK_THROWS(ParseDFlashConfigText(Replace(up, R"("rope_theta": 10000.0)",
+                                             R"("rope_theta": 5000.0, "rope_theta": 10000.0)"), kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(up, kInkling2Tiny));
+  // A second field must not replace a conflicting description of the same tensor.
+  for (const char* field : {R"("dtype":"F16")", R"("shape":[2])", R"("data_offsets":[2,4])"}) {
+    const std::string json = std::string(R"({"x":{)") + field +
+        R"(,"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})";
+    CHECK_THROWS(ParseDFlashSafetensorsHeader(json, json.size(), 8 + json.size() + 2, "duplicate"));
+  }
   // Overflow and size-cap hardening checks.
   CHECK_THROWS(DFlashElems({4294967296LL, 4294967296LL}));
   CHECK_THROWS(ParseDFlashSafetensorsHeader("{}", std::numeric_limits<uint64_t>::max(), 16, "overflow"));
@@ -448,6 +456,10 @@ static void TestSelector() {
   for (int c = 0; c < K; ++c) qsum += q[size_t(c)];
   CHECK(std::fabs(qsum - 1.0f) < 1e-5f);
   CHECK_THROWS(DFlashSampleWalk(g, s.data(), cand.data(), P, u.data(), 0.0f, path.data(), tok.data(), q.data()));
+  // A finite positive temperature can overflow the unshifted scores.
+  DFlashSampleWalk(g, s.data(), cand.data(), 1, u.data(), std::numeric_limits<float>::min(),
+                   path.data(), tok.data(), q.data());
+  CHECK(path[0] == K - 1 && q[size_t(K - 1)] == 1.0f);
 }
 
 // Exact law: draft from q, accept with min(1, p/q), else residual -> the emitted token has distribution p.

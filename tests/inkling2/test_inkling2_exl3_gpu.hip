@@ -303,8 +303,11 @@ void TestSplitProjectionKernels(const fs::path& dir) {
   const bool null_s8 = ink::LaunchExl3ProjectionsSplit8(got_batch, nullptr, kPartCap, 4, nullptr);
   assert(!null_s1 && !null_s8);
 
-  // B=1 Split-K (S=4) vs unsplit LaunchExl3Projections.
+  // B=1 Split-K (S=4) vs unsplit LaunchExl3Projections (poison outputs/partial to prove real writes).
   ink::LaunchExl3Projections(ref_batch, 1, nullptr);
+  HIP_OK(hipMemset(d_got0, 0xA5, 8 * kOut * sizeof(float)));
+  HIP_OK(hipMemset(d_got1, 0xA5, 8 * kOut * sizeof(float)));
+  HIP_OK(hipMemset(d_part, 0xA5, kPartCap * sizeof(float)));
   const bool ok_s1 = ink::LaunchExl3ProjectionsSplit1(got_batch, d_part, kPartCap, 4, nullptr);
   assert(ok_s1);
   HIP_OK(hipDeviceSynchronize());
@@ -325,6 +328,9 @@ void TestSplitProjectionKernels(const fs::path& dir) {
   // B=8 Split-K (S=2 and S=4) vs unsplit LaunchExl3Projections.
   ink::LaunchExl3Projections(ref_batch, 8, nullptr);
   for (int splits : {2, 4}) {
+    HIP_OK(hipMemset(d_got0, 0xA5, 8 * kOut * sizeof(float)));
+    HIP_OK(hipMemset(d_got1, 0xA5, 8 * kOut * sizeof(float)));
+    HIP_OK(hipMemset(d_part, 0xA5, kPartCap * sizeof(float)));
     const bool ok_s8 = ink::LaunchExl3ProjectionsSplit8(got_batch, d_part, kPartCap, splits, nullptr);
     assert(ok_s8);
     HIP_OK(hipDeviceSynchronize());

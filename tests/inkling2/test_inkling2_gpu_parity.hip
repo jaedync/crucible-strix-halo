@@ -1197,6 +1197,75 @@ static void TestSlotBatchDecodeParity() {
     }
   }
 
+  // DFlash tap capture parity in ForwardSlotBatchGpu (B=3 ragged slots, both kAllRows and kSkipLogits):
+  // covers fused tap writes in InklingMoeWeightedSumPostConvSlotsKernel, final norm under kSkipLogits,
+  // and embedding tap copy vs per-slot ForwardTokensGpu capture (bit-for-bit identical).
+  {
+    const auto& dg = kInkling2TinyDFlash;
+    const size_t tap_elems = size_t(3) * size_t(dg.FeatureWidth());
+    DeviceArena batch_tap_arena(tap_elems * sizeof(float));
+    DeviceArena ref_tap_arena(size_t(dg.FeatureWidth()) * sizeof(float));
+    float* d_batch_taps = reinterpret_cast<float*>(batch_tap_arena.AllocBytes(tap_elems * sizeof(float)));
+    float* d_ref_tap = reinterpret_cast<float*>(ref_tap_arena.AllocBytes(size_t(dg.FeatureWidth()) * sizeof(float)));
+    for (auto mode : {ForwardLogitsMode::kAllRows, ForwardLogitsMode::kSkipLogits}) {
+      std::vector<std::unique_ptr<Inkling2DeviceState>> b_st, r_st;
+      for (int b = 0; b < 3; ++b) {
+        b_st.push_back(std::make_unique<Inkling2DeviceState>(g, kCtx));
+        r_st.push_back(std::make_unique<Inkling2DeviceState>(g, kCtx));
+        std::vector<int> p;
+        for (int i = 0; i < prefix_len[size_t(b + 1)]; ++i) p.push_back(1 + (5 * i + 3 * b) % (g.vocab - 1));
+        (void)ForwardTokensGpu(dw, p, *b_st.back(), prefill, true);
+        (void)ForwardTokensGpu(dw, p, *r_st.back(), prefill, true);
+      }
+      HIP_OK(hipMemsetAsync(d_batch_taps, 0xA5, tap_elems * sizeof(float), stream));
+      const std::vector<int> toks = {4, 11, 7};
+      const std::vector<Inkling2DeviceState*> ptrs = {b_st[0].get(), b_st[1].get(), b_st[2].get()};
+      const DFlashTapBuffer bcap{&dg, d_batch_taps, 3};
+      const auto got_logits = ForwardSlotBatchGpu(dw, toks, ptrs, ws, true, stream, mode, bcap);
+      assert(got_logits.size() == (mode == ForwardLogitsMode::kSkipLogits ? 0 : size_t(3) * g.unpadded_vocab));
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<float> got_taps(tap_elems);
+      HIP_OK(hipMemcpy(got_taps.data(), d_batch_taps, tap_elems * sizeof(float), hipMemcpyDeviceToHost));
+      for (int b = 0; b < 3; ++b) {
+        HIP_OK(hipMemset(d_ref_tap, 0x5A, size_t(dg.FeatureWidth()) * sizeof(float)));
+        const DFlashTapBuffer rcap{&dg, d_ref_tap, 1};
+        (void)ForwardTokensGpu(dw, {toks[size_t(b)]}, *r_st[size_t(b)], ws, true, nullptr, nullptr, mode, 0, nullptr,
+                               nullptr, rcap);
+        std::vector<float> want_tap(size_t(dg.FeatureWidth()));
+        HIP_OK(hipMemcpy(want_tap.data(), d_ref_tap, want_tap.size() * sizeof(float), hipMemcpyDeviceToHost));
+        assert(!std::memcmp(got_taps.data() + size_t(b) * dg.FeatureWidth(), want_tap.data(),
+                            want_tap.size() * sizeof(float)));
+      }
+    }
+    // Fail-closed DFlashTapBuffer checks: invalid geometry and graph cache-hit capacity shrink must throw
+    // before any launch and leave slot positions unchanged.
+    {
+      Inkling2DeviceState s0(g, kCtx), s1(g, kCtx), s2(g, kCtx);
+      Inkling2ForwardGraphs cg(dw, 4);
+      const std::vector<Inkling2DeviceState*> ptrs = {&s0, &s1, &s2};
+      Inkling2DFlashGeometry bad_dg = dg;
+      bad_dg.num_taps = 0;
+      AssertThrows<std::invalid_argument>([&] {
+        (void)ForwardSlotBatchGpu(dw, {1, 2, 3}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                                  DFlashTapBuffer{&bad_dg, d_batch_taps, 3});
+      });
+      AssertThrows<std::invalid_argument>([&] {
+        (void)cg.ForwardSlots(dw, {1, 2, 3}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                              DFlashTapBuffer{&bad_dg, d_batch_taps, 3});
+      });
+      assert(s0.pos == 0 && s1.pos == 0 && s2.pos == 0);
+      // Capture valid B=3 graph with capacity=3, then replay with capacity=2 (must reject before hipGraphLaunch).
+      (void)cg.ForwardSlots(dw, {1, 2, 3}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                            DFlashTapBuffer{&dg, d_batch_taps, 3});
+      assert(s0.pos == 1 && s1.pos == 1 && s2.pos == 1);
+      AssertThrows<std::invalid_argument>([&] {
+        (void)cg.ForwardSlots(dw, {4, 5, 6}, ptrs, ws, true, stream, ForwardLogitsMode::kAllRows,
+                              DFlashTapBuffer{&dg, d_batch_taps, 2});
+      });
+      assert(s0.pos == 1 && s1.pos == 1 && s2.pos == 1);
+    }
+  }
+
   HIP_OK(hipStreamDestroy(stream));
   // Fail closed before any launch: no position moves.
   Inkling2DeviceState a(g, 4), b(g, 4), full(g, 2);

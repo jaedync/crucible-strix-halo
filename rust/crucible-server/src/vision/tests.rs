@@ -35,6 +35,27 @@ fn smart_resize_refuses_zero_and_aspect() {
         assert_eq!(error.status, 400);
         assert!(error.message.contains(text), "{}", error.message);
     }
+    let error = smart_resize(64, 64, MIN_PIXELS, UNIT * UNIT - 1).expect_err("refused");
+    assert_eq!(error.status, 400);
+    assert!(error.message.contains("one vision patch"), "{}", error.message);
+}
+
+#[test]
+fn smart_resize_honors_low_max_pixels_without_distortion() {
+    // Small image upscaled by min_pixels must still respect max_pixels.
+    let (h, w) = smart_resize(9, 13, MIN_PIXELS, MIN_PIXELS).expect("valid");
+    assert_eq!((h, w), (192, 288));
+    assert!(h * w <= MIN_PIXELS);
+    // Prime patch budget with max_pixels < min_pixels preserves 1:1 aspect ratio.
+    let prime_cap = 67 * UNIT * UNIT;
+    assert_eq!(smart_resize(100, 100, HY4_VISION.min_pixels, prime_cap).expect("valid"), (256, 256));
+    // Thin images clamped to UNIT on the short side still respect max_pixels.
+    for (ih, iw) in [(3200, 16), (16, 3200)] {
+        let (h, w) = smart_resize(ih, iw, MIN_PIXELS, MIN_PIXELS).expect("valid");
+        assert!(h * w <= MIN_PIXELS, "{ih}x{iw} -> {h}x{w}");
+        assert_eq!(h % UNIT, 0);
+        assert_eq!(w % UNIT, 0);
+    }
 }
 
 #[test]

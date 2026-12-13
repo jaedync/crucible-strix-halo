@@ -34,6 +34,7 @@ namespace crucible::inkling2 {
 
 inline constexpr int kDFlashMaxTaps = 8;
 inline constexpr int kDFlashMaxBlock = 16;
+inline constexpr int kDFlashMaxSlotBatch = 8;
 inline constexpr int kDFlashMaxTopK = 32;
 
 struct Inkling2DFlashGeometry {
@@ -291,6 +292,7 @@ inline Inkling2DFlashGeometry ParseDFlashConfigText(const std::string& text, con
     while (!sc.Peek('}')) {
       const std::string key = sc.Str();
       sc.Expect(':');
+      if (!seen.insert("rope_parameters." + key).second) throw std::runtime_error("inkling2 dflash: duplicate " + key);
       if (key == "rope_theta") g.rope_theta = float(sc.Real());
       else if (key == "rope_type") rope_default = sc.Str() == "default";
       else throw std::runtime_error("inkling2 dflash: unsupported rope_parameters field " + key);

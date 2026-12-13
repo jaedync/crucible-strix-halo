@@ -35,15 +35,16 @@ inline void CommitDFlashContextGpu(const Inkling2DFlashDeviceWeights& w, const f
   if (!d_taps) throw std::invalid_argument("inkling2 dflash: null taps");
   const int D = g.hidden, F = g.FeatureWidth(), KV = g.KvDim();
   const int skip = std::max(0, n - g.sliding_window);
+  const bool exact = crucible::NumericsExact();
   for (int r0 = skip; r0 < n; r0 += ws.max_commit_rows) {
     const int rows = std::min(ws.max_commit_rows, n - r0);
-    LaunchDFlashLinear(d_taps + size_t(r0) * F, rows, w.fc, D, F, ws.ctx_proj, stream, false);
+    LaunchDFlashLinear(d_taps + size_t(r0) * F, rows, w.fc, D, F, ws.ctx_proj, stream, false, exact);
     DFlashRmsNormKernel<<<rows, 256, 0, stream>>>(ws.ctx_proj, w.hidden_norm, D, g.rms_norm_eps, ws.ctx_hidden);
     HIP_OK(hipGetLastError());
     for (int l = 0; l < g.layers; ++l) {
       const auto& L = w.layers[size_t(l)];
-      LaunchDFlashLinear(ws.ctx_hidden, rows, L.k_proj, KV, D, ws.ctx_k, stream);
-      LaunchDFlashLinear(ws.ctx_hidden, rows, L.v_proj, KV, D, ws.ctx_v, stream);
+      LaunchDFlashLinear(ws.ctx_hidden, rows, L.k_proj, KV, D, ws.ctx_k, stream, true, exact);
+      LaunchDFlashLinear(ws.ctx_hidden, rows, L.v_proj, KV, D, ws.ctx_v, stream, true, exact);
       DFlashCtxKvWriteKernel<<<dim3(g.kv_heads, rows), 64, 0, stream>>>(
           ws.ctx_k, ws.ctx_v, L.k_norm, g.kv_heads, g.head_dim, g.rms_norm_eps, g.rope_theta, g.sliding_window,
           pos0 + r0, st.KRing(l), st.VRing(l));
@@ -51,6 +52,23 @@ inline void CommitDFlashContextGpu(const Inkling2DFlashDeviceWeights& w, const f
     }
   }
   st.Commit(pos0, n);
+}
+
+inline void ScatterDFlashTapsSlotsGpu(const float* d_src_taps, const std::vector<float*>& dst_rows, int feat_width,
+                                      hipStream_t stream) {
+  const int n = int(dst_rows.size());
+  if (n == 0 || feat_width <= 0) return;
+  if (n > kDFlashMaxSlotBatch) throw std::invalid_argument("inkling2 dflash: tap scatter exceeds slot limit");
+  if (!d_src_taps) throw std::invalid_argument("inkling2 dflash: null source taps");
+  DFlashTapDsts8 dsts{};
+  bool any = false;
+  for (int i = 0; i < n; ++i) {
+    dsts.dst[i] = dst_rows[size_t(i)];
+    if (dsts.dst[i]) any = true;
+  }
+  if (!any) return;
+  DFlashScatterTapsSlotsKernel<<<n, 256, 0, stream>>>(d_src_taps, dsts, n, feat_width);
+  HIP_OK(hipGetLastError());
 }
 
 inline void ValidateDFlashTargetHead(const Inkling2DFlashGeometry& g, const DFlashTargetHead& head) {
