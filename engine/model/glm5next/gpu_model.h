@@ -2583,9 +2583,15 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
           kargs.off[b] = b;
           kargs.tc[b] = 1;
         }
-        hipLaunchKernelGGL(Glm5NextKdaDecodeSplitHalfBatchBf16Kernel,
-                           dim3(static_cast<unsigned>(2 * nh), static_cast<unsigned>(B)), dim3(64), 0, stream, d_q, d_k,
-                           d_v, ws.kda_log_decay, ws.kda_beta, kargs, B, nh, scale, ws.kda_attn_out);
+        if (B >= 2) {
+          hipLaunchKernelGGL((Glm5NextKdaDecodeSplitHalfBatchBf16Kernel<true>),
+                             dim3(static_cast<unsigned>(2 * nh), static_cast<unsigned>(B)), dim3(64), 0, stream, d_q,
+                             d_k, d_v, ws.kda_log_decay, ws.kda_beta, kargs, B, nh, scale, ws.kda_attn_out);
+        } else {
+          hipLaunchKernelGGL((Glm5NextKdaDecodeSplitHalfBatchBf16Kernel<false>),
+                             dim3(static_cast<unsigned>(2 * nh), static_cast<unsigned>(B)), dim3(64), 0, stream, d_q,
+                             d_k, d_v, ws.kda_log_decay, ws.kda_beta, kargs, B, nh, scale, ws.kda_attn_out);
+        }
         hipLaunchKernelGGL(Glm5NextKdaGateNormKernel, dim3(static_cast<unsigned>(B * nh)), dim3(128), 0, stream,
                            ws.kda_attn_out, ws.kda_g, kda.o_norm, B, nh, hd, kda.o_norm_per_head ? 1 : 0,
                            g.rms_norm_eps);
@@ -2976,9 +2982,15 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
           kargs.off[b] = slot_off[static_cast<size_t>(b)];
           kargs.tc[b] = slot_cnt[static_cast<size_t>(b)];
         }
-        hipLaunchKernelGGL(Glm5NextKdaDecodeSplitHalfBatchBf16Kernel,
-                           dim3(static_cast<unsigned>(2 * nh), static_cast<unsigned>(B)), dim3(64), 0, stream, d_q, d_k,
-                           d_v, ws.kda_log_decay, ws.kda_beta, kargs, B, nh, scale, ws.kda_attn_out);
+        if (B >= 2) {
+          hipLaunchKernelGGL((Glm5NextKdaDecodeSplitHalfBatchBf16Kernel<true>),
+                             dim3(static_cast<unsigned>(2 * nh), static_cast<unsigned>(B)), dim3(64), 0, stream, d_q,
+                             d_k, d_v, ws.kda_log_decay, ws.kda_beta, kargs, B, nh, scale, ws.kda_attn_out);
+        } else {
+          hipLaunchKernelGGL((Glm5NextKdaDecodeSplitHalfBatchBf16Kernel<false>),
+                             dim3(static_cast<unsigned>(2 * nh), static_cast<unsigned>(B)), dim3(64), 0, stream, d_q,
+                             d_k, d_v, ws.kda_log_decay, ws.kda_beta, kargs, B, nh, scale, ws.kda_attn_out);
+        }
         hipLaunchKernelGGL(Glm5NextKdaGateNormKernel, dim3(static_cast<unsigned>(T_tot * nh)), dim3(128), 0, stream,
                            ws.kda_attn_out, ws.kda_g, kda.o_norm, T_tot, nh, hd, kda.o_norm_per_head ? 1 : 0,
                            g.rms_norm_eps);
