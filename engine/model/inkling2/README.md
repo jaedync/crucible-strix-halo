@@ -49,6 +49,9 @@ Feature 48 comes after final normalization.
 The GPU records a HIP graph for each decode or verification shape of one to eight tokens.
 Each replay reads the current sequence position from device memory.
 
+The batch path groups up to eight autoregressive requests. Each request retains its own position and cache.
+Requests with draft state use the single-request path.
+
 ## Exact decode
 
 The GPU uses the same reduction order for a single token and a group of four tokens.

@@ -11,6 +11,7 @@
 #include "../../engine/model/inkling2/gpu_forward.h"
 #include "../../engine/model/inkling2/gpu_forward_graph.h"
 #include "../../engine/model/inkling2/gpu_mtp_state.h"
+#include "../../engine/model/inkling2/gpu_slot_batch.h"
 #include "../../engine/model/inkling2/quant_embed.h"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <tuple>
@@ -1091,7 +1093,109 @@ static void TestAttentionPipeline() {
   std::puts("PASS: 108 attention cases match the original wave order, including ring wraps and staged KV");
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: Multi-slot AR decode == independent B = 1 decode, byte for byte.
+// Ragged contexts cover an empty slot, SWA wraps (window 6), the rel_extent
+// edge (8), the log-scale floor (4) and unequal slot contexts. The row order
+// changes after four steps, so that each order exercises capture and replay.
+// ---------------------------------------------------------------------------
+static void TestSlotBatchDecodeParity() {
+  const auto& g = kInkling2Tiny;
+  const Inkling2DeviceWeights dw = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 20261213u));
+  const std::vector<int> prefix_len = {0, 7, 1, 13, 5, 22, 6, 3};
+  constexpr int kCtx = 32, kSteps = 8;
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  Inkling2DeviceWorkspace ws(g, kInkling2MaxDecodeSlots);
+  Inkling2DeviceWorkspace prefill(g, *std::max_element(prefix_len.begin(), prefix_len.end()));
+  for (bool bf16 : {false, true}) {
+    for (int n : {2, 3, 4, 5, 6, 7, 8}) {
+      std::vector<std::unique_ptr<Inkling2DeviceState>> batch, ref;
+      Inkling2ForwardGraphs graphs(dw, 4);
+      for (int b = 0; b < n; ++b) {
+        // Slots own different context sizes, so full KV capacities differ too.
+        batch.push_back(std::make_unique<Inkling2DeviceState>(g, kCtx + 3 * b));
+        ref.push_back(std::make_unique<Inkling2DeviceState>(g, kCtx + 3 * b));
+        std::vector<int> prompt;
+        for (int i = 0; i < prefix_len[size_t(b)]; ++i) prompt.push_back(1 + (7 * i + 5 * b) % (g.vocab - 1));
+        if (!prompt.empty()) {
+          (void)ForwardTokensGpu(dw, prompt, *batch.back(), prefill, bf16);
+          (void)ForwardTokensGpu(dw, prompt, *ref.back(), prefill, bf16);
+        }
+      }
+      for (int step = 0; step < kSteps; ++step) {
+        std::vector<int> order(static_cast<size_t>(n)), tokens;
+        std::vector<Inkling2DeviceState*> states;
+        for (int i = 0; i < n; ++i) order[size_t(i)] = (i + step / 4) % n;
+        for (int b : order) {
+          tokens.push_back(3 + (11 * step + 13 * b) % (g.vocab - 3));
+          states.push_back(batch[size_t(b)].get());
+        }
+        // Every third step skips the head; the next step must still match.
+        const bool skip = step % 3 == 2;
+        const auto mode = skip ? ForwardLogitsMode::kSkipLogits : ForwardLogitsMode::kAllRows;
+        const auto got = graphs.ForwardSlots(dw, tokens, states, ws, bf16, stream, mode);
+        assert(got.size() == (skip ? 0 : size_t(n) * g.unpadded_vocab));
+        for (int i = 0; i < n; ++i) {
+          const int b = order[size_t(i)];
+          const auto want = ForwardTokensGpu(dw, {tokens[size_t(i)]}, *ref[size_t(b)], ws, bf16);
+          assert(batch[size_t(b)]->pos == ref[size_t(b)]->pos);
+          if (step == kSteps - 1) {
+            assert(graphs.Stats().replays >= 4);
+            assert(graphs.Size() == 4);
+          }
+          if (skip) continue;
+          if (std::memcmp(got.data() + size_t(i) * g.unpadded_vocab, want.data(), want.size() * sizeof(float))) {
+            std::fprintf(stderr, "slot batch differs: bf16=%d n=%d step=%d slot=%d pos=%d\n", int(bf16), n, step, b,
+                         ref[size_t(b)]->pos);
+            throw std::runtime_error("slot batch logits differ from B = 1 decode");
+          }
+        }
+      }
+    }
+  }
+
+  HIP_OK(hipStreamDestroy(stream));
+  // Fail closed before any launch: no position moves.
+  Inkling2DeviceState a(g, 4), b(g, 4), full(g, 2);
+  (void)ForwardTokensGpu(dw, {1, 2}, full, ws, false);
+  auto unchanged = [&] { assert(a.pos == 0 && b.pos == 0 && full.pos == 2); };
+  AssertThrows<std::invalid_argument>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2}, {&a, &a}, ws); });
+  unchanged();
+  AssertThrows<std::invalid_argument>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2}, {&a, nullptr}, ws); });
+  unchanged();
+  AssertThrows<std::invalid_argument>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2, 3}, {&a, &b}, ws); });
+  unchanged();
+  AssertThrows<std::invalid_argument>([&] { (void)ForwardSlotBatchGpu(dw, {}, {}, ws); });
+  AssertThrows<std::out_of_range>([&] { (void)ForwardSlotBatchGpu(dw, {1, g.vocab}, {&a, &b}, ws); });
+  unchanged();
+  AssertThrows<std::out_of_range>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2}, {&a, &full}, ws); });
+  unchanged();
+  AssertThrows<std::invalid_argument>([&] {
+    (void)ForwardSlotBatchGpu(dw, {1, 2}, {&a, &b}, ws, false, nullptr, ForwardLogitsMode::kLastRowOnly);
+  });
+  unchanged();
+  {
+    std::vector<std::unique_ptr<Inkling2DeviceState>> many;
+    std::vector<Inkling2DeviceState*> ptrs;
+    for (int i = 0; i < kInkling2MaxDecodeSlots + 1; ++i) {
+      many.push_back(std::make_unique<Inkling2DeviceState>(g, 4));
+      ptrs.push_back(many.back().get());
+    }
+    AssertThrows<std::invalid_argument>([&] {
+      (void)ForwardSlotBatchGpu(dw, std::vector<int>(ptrs.size(), 1), ptrs, ws);
+    });
+    for (auto* st : ptrs) assert(st->pos == 0);
+    Inkling2DeviceWorkspace small(g, 2);
+    ptrs.resize(3);
+    AssertThrows<std::out_of_range>([&] { (void)ForwardSlotBatchGpu(dw, {1, 2, 3}, ptrs, small); });
+    for (auto* st : ptrs) assert(st->pos == 0);
+  }
+  std::puts("PASS: TestSlotBatchDecodeParity (B=2..8 ragged graph replay, FP32 and BF16, byte-exact vs B=1)");
+}
+
 int main() {
+  TestSlotBatchDecodeParity();
   TestAttentionPipeline();
   TestRouterOrdering();
   TestExpertGroups();

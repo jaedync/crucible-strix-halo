@@ -42,6 +42,10 @@ struct ForwardGraphKey {
   int verify_rows = 0;
   uintptr_t pos_dev = 0;      // Device position word that the graph reads.
 
+  // Ordered allocations and capacities distinguish ragged slot groups from one sequence.
+  std::array<uintptr_t, kMaxGraphForwardTokens> slot_kv{}, slot_conv{};
+  std::array<int, kMaxGraphForwardTokens> slot_ctx{};
+
   friend bool operator==(const ForwardGraphKey&, const ForwardGraphKey&) = default;
 };
 

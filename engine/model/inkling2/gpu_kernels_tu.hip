@@ -12,6 +12,7 @@
 #include "gpu_forward_graph.h"
 #include "gpu_mtp_kernels.h"
 #include "gpu_dflash_runtime.h"
+#include "gpu_slot_batch.h"
 
 namespace crucible::inkling2 {
 
@@ -35,6 +36,14 @@ std::vector<float> RunInkling2ForwardGraphTu(
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
     ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify, DFlashTapBuffer capture) {
   return graphs.Forward(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture);
+}
+
+std::vector<float> RunInkling2SlotBatchTu(
+    Inkling2ForwardGraphs& graphs,
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
+    bool bf16_act_rounding, hipStream_t stream) {
+  return graphs.ForwardSlots(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows);
 }
 
 void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {

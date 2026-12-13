@@ -3,8 +3,10 @@
 #include "../../engine/model/inkling2/gpu_forward.h"
 #include "../../engine/model/inkling2/gpu_forward_graph.h"
 #include "../../engine/model/inkling2/gpu_mtp_kernels.h"
+#include "../../engine/model/inkling2/gpu_slot_batch.h"
 #include "pack_fixture.h"
 
+#include <memory>
 #include <random>
 #include <unistd.h>
 
@@ -211,6 +213,37 @@ void TestUpload(const fs::path& dir, bool hybrid) {
     }
     HIP_OK(hipStreamDestroy(stream));
   }
+  // Multi-slot decode with ragged contexts: grouped EXL3 or block FP experts
+  // and EXL3 projections over B rows must match B = 1 decode byte for byte.
+  for (bool bf16 : {false, true}) {
+    for (const std::vector<int>& lens : {std::vector<int>{0, 6, 11}, std::vector<int>{0, 1, 2, 3, 5, 6, 9, 11}}) {
+      const int n = int(lens.size());
+      std::vector<std::unique_ptr<ink::Inkling2DeviceState>> batch, ref;
+      for (int b = 0; b < n; ++b) {
+        batch.push_back(std::make_unique<ink::Inkling2DeviceState>(g, 16));
+        ref.push_back(std::make_unique<ink::Inkling2DeviceState>(g, 16));
+        const std::vector<int> head(prompt.begin(), prompt.begin() + lens[b]);
+        if (!head.empty()) {
+          (void)ink::ForwardTokensGpu(dw, head, *batch.back(), ws, bf16);
+          (void)ink::ForwardTokensGpu(dw, head, *ref.back(), ws, bf16);
+        }
+      }
+      for (int step = 0; step < 3; ++step) {
+        std::vector<int> tokens;
+        std::vector<ink::Inkling2DeviceState*> states;
+        for (int b = 0; b < n; ++b) {
+          tokens.push_back(prompt[(b + 3 * step) % prompt.size()]);
+          states.push_back(batch[b].get());
+        }
+        const auto got = ink::ForwardSlotBatchGpu(dw, tokens, states, ws, bf16);
+        for (int b = 0; b < n; ++b) {
+          const auto want = ink::ForwardTokensGpu(dw, {tokens[b]}, *ref[b], ws, bf16);
+          assert(batch[b]->pos == ref[b]->pos);
+          assert(std::memcmp(got.data() + size_t(b) * g.unpadded_vocab, want.data(), want.size() * sizeof(float)) == 0);
+        }
+      }
+    }
+  }
 }
 }  // namespace
 
@@ -221,5 +254,5 @@ int main() {
   fs::create_directory(dir / "hybrid");
   TestUpload(dir / "hybrid", true);
   fs::remove_all(dir);
-  std::puts("PASS: EXL3 and hybrid checkpoints, exact FP32 and BF16 chunk parity, graph replay parity");
+  std::puts("PASS: EXL3 and hybrid chunk, graph and slot batch parity");
 }
