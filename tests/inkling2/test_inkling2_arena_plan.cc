@@ -241,6 +241,8 @@ static void TestVerifyPrefix() {
 
 static void TestSplitVerifyShape() {
   const auto& g = kInkling2Mini;
+  assert(AttentionSplits(g, 0, 1, 131071) == 0);
+  assert(AttentionSplits(g, -1, 1, 131071) == 0);
   for (int capacity : {17, 32, 64, 128, 256, 512, 2048}) {
     assert(AttentionSplits(g, capacity, 1, 32767) == 0);
     assert(AttentionSplits(g, capacity, 1, 131071) > 0);

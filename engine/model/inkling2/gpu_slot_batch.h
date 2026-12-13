@@ -23,48 +23,17 @@ namespace crucible::inkling2 {
 
 inline constexpr int kInkling2MaxDecodeSlots = 8;
 
-// Validate everything before the first launch so that a rejected batch
-// changes no slot. Returns B.
-inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
-                             const std::vector<Inkling2DeviceState*>& slots, const Inkling2DeviceWorkspace& ws,
-                             ForwardLogitsMode logits_mode) {
-  const auto& g = dw.geom;
-  const int b = int(tokens.size());
-  if (b < 1 || b > kInkling2MaxDecodeSlots || slots.size() != tokens.size()) {
-    throw std::invalid_argument("inkling2: slot batch needs 1..8 tokens and one state per token");
+// Synchronizes stream if an exception leaves after async H2D copies from host stack buffers.
+struct SlotStreamSyncGuard {
+  hipStream_t stream = nullptr;
+  bool active = true;
+  ~SlotStreamSyncGuard() {
+    if (active) (void)hipStreamSynchronize(stream);
   }
-  if (logits_mode == ForwardLogitsMode::kLastRowOnly) {
-    throw std::invalid_argument("inkling2: slot batch returns one row per slot, not kLastRowOnly");
-  }
-  if (!(ws.geom == g)) throw std::invalid_argument("inkling2: slot batch workspace mismatch");
-  if (b > ws.max_tokens) throw std::out_of_range("inkling2: slot batch exceeds workspace max_tokens");
-  if (logits_mode == ForwardLogitsMode::kAllRows && b > ws.max_logit_rows) {
-    throw std::out_of_range("inkling2: slot batch exceeds workspace max_logit_rows");
-  }
-  for (int i = 0; i < b; ++i) {
-    const Inkling2DeviceState* st = slots[size_t(i)];
-    if (!st) throw std::invalid_argument("inkling2: null slot state");
-    // Two rows on one state would race on its conv rings and KV rows.
-    if (std::find(slots.begin(), slots.begin() + i, st) != slots.begin() + i) {
-      throw std::invalid_argument("inkling2: duplicate slot state in batch");
-    }
-    if (!(st->geom == g)) throw std::invalid_argument("inkling2: slot state geometry mismatch");
-    if (st->pos < 0 || st->pos >= st->max_ctx) throw std::out_of_range("inkling2: slot state is full");
-    if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
-      throw std::invalid_argument("inkling2: slot state has wrong cache slot count");
-    }
-    if (tokens[size_t(i)] < 0 || tokens[size_t(i)] >= g.vocab) {
-      throw std::out_of_range("inkling2: token_id out of vocab");
-    }
-  }
-  return b;
-}
+};
 
-inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<Inkling2DeviceState*>& slots,
-                             Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-                             ForwardLogitsMode logits_mode, const int* positions) {
+inline void ValidateSlotBatchWeights(const Inkling2DeviceWeights& dw, const Inkling2DeviceWorkspace& ws) {
   const auto& g = dw.geom;
-  // Same weight checks as ForwardTokensGpu.
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid GPU weights geometry");
   if (g.MaxBlockStates() >= kMaxAttnResBlocks || g.n_experts > kMaxMoeExperts ||
       g.head_dim > kMaxHeadDim || g.sconv_kernel > kMaxSconvK || g.d_rel > 32) {
@@ -105,6 +74,51 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   if (CheckedAddBytes(prep_smem, kPrepStaticLdsMargin) > kMaxDeviceLdsBytes) {
     throw std::invalid_argument("inkling2: dynamic LDS budget exceeds 64 KiB for gfx1151");
   }
+}
+
+// Validate everything before the first launch so that a rejected batch
+// changes no slot. Returns B.
+inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+                             const std::vector<Inkling2DeviceState*>& slots, const Inkling2DeviceWorkspace& ws,
+                             ForwardLogitsMode logits_mode) {
+  ValidateSlotBatchWeights(dw, ws);
+  const auto& g = dw.geom;
+  const int b = int(tokens.size());
+  if (b < 1 || b > kInkling2MaxDecodeSlots || slots.size() != tokens.size()) {
+    throw std::invalid_argument("inkling2: slot batch needs 1..8 tokens and one state per token");
+  }
+  if (logits_mode == ForwardLogitsMode::kLastRowOnly) {
+    throw std::invalid_argument("inkling2: slot batch returns one row per slot, not kLastRowOnly");
+  }
+  if (!(ws.geom == g)) throw std::invalid_argument("inkling2: slot batch workspace mismatch");
+  if (b > ws.max_tokens) throw std::out_of_range("inkling2: slot batch exceeds workspace max_tokens");
+  if (logits_mode == ForwardLogitsMode::kAllRows && b > ws.max_logit_rows) {
+    throw std::out_of_range("inkling2: slot batch exceeds workspace max_logit_rows");
+  }
+  for (int i = 0; i < b; ++i) {
+    const Inkling2DeviceState* st = slots[size_t(i)];
+    if (!st) throw std::invalid_argument("inkling2: null slot state");
+    // Two rows on one state would race on its conv rings and KV rows.
+    if (std::find(slots.begin(), slots.begin() + i, st) != slots.begin() + i) {
+      throw std::invalid_argument("inkling2: duplicate slot state in batch");
+    }
+    if (!(st->geom == g)) throw std::invalid_argument("inkling2: slot state geometry mismatch");
+    if (st->pos < 0 || st->pos >= st->max_ctx) throw std::out_of_range("inkling2: slot state is full");
+    if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
+      throw std::invalid_argument("inkling2: slot state has wrong cache slot count");
+    }
+    if (tokens[size_t(i)] < 0 || tokens[size_t(i)] >= g.vocab) {
+      throw std::out_of_range("inkling2: token_id out of vocab");
+    }
+  }
+  return b;
+}
+
+inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<Inkling2DeviceState*>& slots,
+                             Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
+                             ForwardLogitsMode logits_mode, const int* positions) {
+  const auto& g = dw.geom;
+  ValidateSlotBatchWeights(dw, ws);
 
   const int n = int(slots.size());
   const int d = g.hidden;
@@ -219,14 +233,16 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       float* bias = ws.bias_table + rb * size_t(g.q_heads) * size_t(rel_ext);
       float* sinks = ws.sinks + rb * size_t(g.q_heads);
       const int splits = lw.is_full && !crucible::NumericsExact() ? SplitCount(ws, 1, st.pos) : 0;
+      // Slots run sequentially on stream; reuse 256-byte-aligned ws.bias_table base for split rel vectors.
+      float* split_rel = splits ? ws.bias_table : nullptr;
       InklingQRelClipKernel<<<dim3(g.q_heads, 1), 256, 0, stream>>>(
           ws.q_lin + rb * q_dim, ws.rel_lin + rb * r_dim, ws.q_in + rb * d,
           lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
           1, st.pos, device_pos, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
           lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          bias, sinks, splits ? bias : nullptr);
+          bias, sinks, split_rel);
       if (splits) {
-        LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, bias, lw.rel_proj, sinks,
+        LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_slot.k, kv_slot.v, split_rel, lw.rel_proj, sinks,
                          ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
                          kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
         continue;
@@ -381,9 +397,12 @@ inline std::vector<float> ForwardSlotBatchGpu(
     // A one-slot batch is a plain decode step.
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode);
   }
+  SlotStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice, stream));
   EnqueueSlotBatch(dw, slots, ws, bf16_act_rounding, stream, logits_mode, nullptr);
-  return FinishSlotBatch(dw, slots, ws, stream, logits_mode);
+  auto out = FinishSlotBatch(dw, slots, ws, stream, logits_mode);
+  guard.active = false;
+  return out;
 }
 
 inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
@@ -407,12 +426,16 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
   if (!entry) entry = &Capture(key, ws, stream, [&] {
     EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_);
   });
+  // Guard declared after positions so unwind drains async H2D copies before positions leaves scope.
+  SlotStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipMemcpyAsync(pos_dev_, positions.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipGraphLaunch(entry->handle, stream));
   ws.h_cur = entry->extra.h_cur;
   ws.h_next = entry->extra.h_next;
-  return FinishSlotBatch(dw, slots, ws, stream, mode);
+  auto out = FinishSlotBatch(dw, slots, ws, stream, mode);
+  guard.active = false;
+  return out;
 }
 
 }  // namespace crucible::inkling2

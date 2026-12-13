@@ -360,8 +360,9 @@ inline constexpr int SplitVerifyRows(int pos, int requested) {
 }
 
 inline constexpr int AttentionSplits(const Inkling2Geometry& g, int capacity, int n, int pos) {
-  if (n < 1 || n > kSplitVerifyMaxRows || pos < kSplitStart - 1 || g.head_dim != 128 ||
-      g.d_rel != 16 || g.kv_heads <= 0 || g.q_heads != 3 * g.kv_heads || g.rel_extent < g.d_rel) return 0;
+  if (capacity <= 0 || g.top_k <= 0 || g.moe_inter <= 0 || n < 1 || n > kSplitVerifyMaxRows ||
+      pos < kSplitStart - 1 || g.head_dim != 128 || g.d_rel != 16 || g.kv_heads <= 0 ||
+      g.q_heads != 3 * g.kv_heads || g.rel_extent < g.d_rel) return 0;
   // Size every shape for the widest verification pass. Otherwise a small
   // workspace gives a single AR row more partial sums than a verified row.
   const size_t floats = size_t(capacity) * g.top_k * 2 * g.moe_inter;
