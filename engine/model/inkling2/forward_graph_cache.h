@@ -6,6 +6,7 @@
 // the same allocations, with the same layout, as at capture time.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -33,7 +34,8 @@ struct ForwardGraphKey {
   uintptr_t h_cur = 0;        // Start parity of the h_cur/h_next ping-pong.
   uintptr_t h_next = 0;
   uintptr_t draft_rows = 0;
-  uintptr_t draft_geometry = 0;
+  int draft_num_taps = 0;
+  std::array<int, 8> draft_tap_ids = {};
   uintptr_t taps = 0;         // MTP tap buffer, or 0.
   uintptr_t verify_conv = 0;  // Verification staging arenas, or 0.
   uintptr_t verify_swa = 0;

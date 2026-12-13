@@ -1203,7 +1203,7 @@ __global__ void __launch_bounds__(128) Glm5NextExl3PrefillK6OutKernel(
   Glm5NextStoreFused128<4, HALF_OUT, 4>(acc, svh, bias, dst, out_stride, M, m0, b0, stage);
 }
 
-// High-occupancy 8-wave NB=1 RM=1 (<=16 rows!) PF=4 non-temporal K=6 WMMA decode kernel for C=4 verify (!NumericsExact).
+// High-occupancy 8-wave NB=1 RM=1 (<=16 rows!) PF=4 non-temporal K=4..6 WMMA decode kernel for C=4 verify (!NumericsExact).
 // 8 waves x PF=4 cache=4 hides DRAM latency completely while keeping ~56 VGPRs & 8.4 KiB LDS! SCRATCH=0.
 template <int K>
 __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(

@@ -231,7 +231,8 @@ __global__ void __launch_bounds__(32) DFlashBlockAttnKernel(const float* __restr
   auto step = [&](float dot_part, const float* vv) {
     const float s = WaveSum(dot_part) * scale;
     const float m_new = fmaxf(m, s);
-    const float alpha = __expf(m - m_new), beta = __expf(s - m_new);
+    const float alpha = l > 0.0f ? __expf(m - m_new) : 0.0f;
+    const float beta = __expf(s - m_new);
     l = fmaf(l, alpha, beta);
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] = fmaf(acc[j], alpha, beta * vv[j]);
@@ -361,8 +362,8 @@ __global__ void __launch_bounds__(256) DFlashTopKMergeKernel(const int* __restri
     }
     DFlashBlockArgmax(bv, bid, sv, si);
     if (threadIdx.x == 0) {
-      cand_ids[r * k + j] = bid;
-      unary[r * k + j] = bv;
+      cand_ids[r * k + j] = bid >= 0 ? bid : 0;
+      unary[r * k + j] = bid >= 0 ? bv : -INFINITY;
     }
     prev_v = bv;
     prev_id = bid;
@@ -380,12 +381,14 @@ __global__ void __launch_bounds__(256) DFlashLatticeKernel(const uint16_t* __res
                                                            int rank, float cap, float* __restrict__ scores) {
   __shared__ float smem[8];
   const int p = blockIdx.x, e = blockIdx.y, t = threadIdx.x;
-  const int pred = e == 0 ? anchor : cand_ids[(e - 1) * k + p];
+  const int pred_raw = e == 0 ? anchor : cand_ids[(e - 1) * k + p];
+  const int pred = pred_raw >= 0 ? pred_raw : 0;
   const float ph = t < rank ? DFlashRoundBf16(DFlashBf16ToF32(pred_cb[size_t(pred) * rank + t]) *
                                               hproj[size_t(e) * rank + t])
                             : 0.0f;
   for (int c = 0; c < k; ++c) {
-    const int cid = cand_ids[e * k + c];
+    const int cid_raw = cand_ids[e * k + c];
+    const int cid = cid_raw >= 0 ? cid_raw : 0;
     const float part = t < rank ? ph * DFlashBf16ToF32(succ_cb[size_t(cid) * rank + t]) : 0.0f;
     const float dot = DFlashBlockSum256(part, smem);
     if (t == 0) {

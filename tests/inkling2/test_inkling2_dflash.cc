@@ -148,7 +148,15 @@ static void TestGeometry() {
   bad = g;
   bad.target_layer_ids = {5, 5, 41, 48, 0, 0, 0, 0};
   CHECK(!bad.IsValid());
+  auto inf_g = kInkling2MiniDFlash;
+  inf_g.rms_norm_eps = std::numeric_limits<float>::infinity();
+  CHECK(!inf_g.IsValid());
+  inf_g = kInkling2MiniDFlash;
+  inf_g.final_logit_softcap = std::numeric_limits<float>::infinity();
+  CHECK(!inf_g.IsValid());
 }
+
+static fs::path g_dir;
 
 static void TestConfig() {
   const std::string up = kUpstreamConfig;
@@ -169,6 +177,18 @@ static void TestConfig() {
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\""),
                                      kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(up, kInkling2Tiny));
+  // Overflow and size-cap hardening checks.
+  CHECK_THROWS(DFlashElems({4294967296LL, 4294967296LL}));
+  CHECK_THROWS(ParseDFlashSafetensorsHeader("{}", std::numeric_limits<uint64_t>::max(), 16, "overflow"));
+  CHECK_THROWS(ParseDFlashSafetensorsHeader(
+      "{\"x\":{\"dtype\":\"BF16\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}", 80, 100, "mul"));
+  {
+    const fs::path big = g_dir / "oversized_config.json";
+    std::ofstream out(big, std::ios::binary);
+    out << std::string((1ULL << 20) + 16, ' ');
+    out.close();
+    CHECK_THROWS(ParseDFlashConfigJson(big.string(), kInkling2Mini));
+  }
 }
 
 static void TestManifest() {
@@ -236,8 +256,6 @@ static void WriteFixture(const fs::path& path, const Inkling2DFlashGeometry& g, 
   f.write(hdr.data(), std::streamsize(hdr.size()));
   f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
 }
-
-static fs::path g_dir;
 
 static Inkling2DFlashWeights TinyWeights(uint64_t seed = 7) {
   const fs::path p = g_dir / ("tiny_" + std::to_string(seed) + ".safetensors");

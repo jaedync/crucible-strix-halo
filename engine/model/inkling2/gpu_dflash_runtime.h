@@ -156,23 +156,31 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
   HIP_OK(hipGetLastError());
 
   std::vector<int> tokens(static_cast<size_t>(P));
+  if (opt.q_rows) opt.q_rows->resize(size_t(P) * K);
+  if (opt.cand_ids) opt.cand_ids->resize(size_t(P) * K);
+  if (opt.hidden) opt.hidden->resize(size_t(P) * D);
+  struct StreamSyncGuard {
+    hipStream_t s;
+    bool armed = true;
+    ~StreamSyncGuard() {
+      if (armed) (void)hipStreamSynchronize(s);
+    }
+  } sync_guard{stream};
   HIP_OK(hipMemcpyAsync(tokens.data(), ws.out_tokens, sizeof(int) * size_t(P), hipMemcpyDeviceToHost, stream));
   if (opt.q_rows) {
-    opt.q_rows->resize(size_t(P) * K);
     HIP_OK(hipMemcpyAsync(opt.q_rows->data(), ws.qrows, sizeof(float) * opt.q_rows->size(), hipMemcpyDeviceToHost,
                           stream));
   }
   if (opt.cand_ids) {
-    opt.cand_ids->resize(size_t(P) * K);
     HIP_OK(hipMemcpyAsync(opt.cand_ids->data(), ws.cand, sizeof(int) * opt.cand_ids->size(), hipMemcpyDeviceToHost,
                           stream));
   }
   if (opt.hidden) {
-    opt.hidden->resize(size_t(P) * D);
     HIP_OK(hipMemcpyAsync(opt.hidden->data(), ws.hid, sizeof(float) * opt.hidden->size(), hipMemcpyDeviceToHost,
                           stream));
   }
   HIP_OK(hipStreamSynchronize(stream));
+  sync_guard.armed = false;
   tokens.resize(size_t(max_tokens));
   return tokens;
 }

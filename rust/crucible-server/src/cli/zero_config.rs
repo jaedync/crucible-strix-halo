@@ -384,9 +384,19 @@ pub fn prepare_serve_with(
                     }
                     if fp.weights_bytes > 0 {
                         let full_streams = eff_streams - eff_short_streams;
+                        let dflash_bytes: u64 = if let Some(dir) = parsed.str("dflash") {
+                            let st_bytes = std::fs::metadata(Path::new(&dir).join("model.safetensors"))
+                                .map(|m| m.len())
+                                .unwrap_or(1_000_000_000);
+                            st_bytes
+                                .saturating_add(160 * (1u64 << 20))
+                                .saturating_add((eff_streams.max(1) as u64).saturating_mul(40 * (1u64 << 20)))
+                        } else {
+                            0
+                        };
                         if let Err(need) = memory_fit::inkling2_layout_fits_uma(
                             budget,
-                            fp.weights_bytes,
+                            fp.weights_bytes.saturating_add(dflash_bytes),
                             reserve_bytes,
                             cfg,
                             full_streams,

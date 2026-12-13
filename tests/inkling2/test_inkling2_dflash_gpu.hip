@@ -320,6 +320,21 @@ int main() {
       prev = int(std::find(ids.begin(), ids.end(), expected) - ids.begin());
     }
   }
+  // H1 regression: all-NaN draft logits must sanitize missing candidate IDs instead of OOB faulting in DFlashLatticeKernel.
+  {
+    HIP_OK(hipMemsetAsync(d_logits, 0xFF, logits.size() * sizeof(float), s));
+    DFlashTopKChunkKernel<<<dim3(kDFlashTopKChunks, P), 256, 0, s>>>(d_logits, g.unpadded_vocab, g.unpadded_vocab, K,
+                                                                      d_tmp_ids, d_tmp_vals);
+    DFlashTopKMergeKernel<<<P, 256, 0, s>>>(d_tmp_ids, d_tmp_vals, K, d_cand, d_unary);
+    DFlashLatticeKernel<<<dim3(K, P), 256, 0, s>>>(d_pred, d_succ, d_hproj, d_cand, d_unary, anchor, K, R,
+                                                   g.final_logit_softcap, d_lat);
+    DFlashWalkKernel<<<1, 32, 0, s>>>(d_lat, d_cand, P, K, nullptr, 1.0f, d_path, d_tok, d_qrows, 7, 1);
+    HIP_OK(hipDeviceSynchronize());
+    const auto nan_cands = Down(d_cand, cand.size());
+    const auto nan_toks = Down(d_tok, size_t(P));
+    for (int id : nan_cands) CHECK(id >= 0 && id < g.unpadded_vocab);
+    for (int id : nan_toks) CHECK(id >= 0 && id < g.unpadded_vocab);
+  }
   for (void* p : g_allocs) HIP_OK(hipFree(p));
   if (g_fail) {
     std::fprintf(stderr, "%d failure(s)\n", g_fail);

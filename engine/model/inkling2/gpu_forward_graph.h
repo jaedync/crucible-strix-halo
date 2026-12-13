@@ -60,11 +60,10 @@ class Inkling2ForwardGraphs {
     const int pos0 = st.pos;
     const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture);
 
-    HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
-    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
-
     Cache::CachedGraph* entry = cache_.Find(key);
     if (!entry) entry = &Capture(key, n_tokens, pos0, st, ws, bf16_act_rounding, stream, logits_mode, tap_ws, verify, capture);
+    HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
     HIP_OK(hipGraphLaunch(entry->handle, stream));
     ws.h_cur = entry->extra.h_cur;
     ws.h_next = entry->extra.h_next;
@@ -101,7 +100,11 @@ class Inkling2ForwardGraphs {
     k.verify_swa = verify ? addr(verify->swa.base) : 0;
     k.verify_rows = verify ? verify->max_rows : 0;
     k.draft_rows = addr(capture.rows);
-    k.draft_geometry = addr(capture.geom);
+    if (capture.geom) {
+      static_assert(kDFlashMaxTaps == 8);
+      k.draft_num_taps = capture.geom->num_taps;
+      k.draft_tap_ids = capture.geom->target_layer_ids;
+    }
     k.pos_dev = addr(pos_dev_);
     return k;
   }

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -59,7 +60,11 @@ inline uint64_t DFlashElems(const std::vector<int64_t>& shape) {
   uint64_t n = 1;
   for (int64_t d : shape) {
     if (d < 0) throw std::runtime_error("inkling2 dflash: negative tensor dimension");
-    n *= uint64_t(d);
+    const uint64_t ud = uint64_t(d);
+    if (ud != 0 && n > std::numeric_limits<uint64_t>::max() / ud) {
+      throw std::runtime_error("inkling2 dflash: tensor element count overflow");
+    }
+    n *= ud;
   }
   return n;
 }
@@ -75,6 +80,9 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
                                                            uint64_t file_bytes, const std::string& origin) {
   DFlashSafetensorsHeader h;
   h.file_bytes = file_bytes;
+  if (header_len > std::numeric_limits<uint64_t>::max() - 8) {
+    throw std::runtime_error("inkling2 dflash: header length overflow in " + origin);
+  }
   h.data_begin = 8 + header_len;
   if (h.data_begin > file_bytes) throw std::runtime_error("inkling2 dflash: header runs past end of " + origin);
   const uint64_t data_bytes = file_bytes - h.data_begin;
@@ -107,7 +115,11 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
     }
     if (uint64_t(off[1]) > data_bytes) throw std::runtime_error("inkling2 dflash: tensor past end of file " + name);
     const size_t bpe = st::DtypeBytes(ti.dtype);
-    if (DFlashElems(ti.shape) * bpe != uint64_t(off[1] - off[0])) {
+    const uint64_t elems = DFlashElems(ti.shape);
+    if (bpe > 0 && elems > std::numeric_limits<uint64_t>::max() / uint64_t(bpe)) {
+      throw std::runtime_error("inkling2 dflash: tensor byte size overflow on " + name);
+    }
+    if (elems * uint64_t(bpe) != uint64_t(off[1] - off[0])) {
       throw std::runtime_error("inkling2 dflash: byte size mismatch on " + name);
     }
     ti.begin = h.data_begin + uint64_t(off[0]);
@@ -131,8 +143,9 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
 inline DFlashSafetensorsHeader ReadDFlashSafetensorsHeader(const std::string& path) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
-  const uint64_t file_bytes = uint64_t(f.tellg());
-  if (file_bytes < 8) throw std::runtime_error("inkling2 dflash: file too small " + path);
+  const std::streamoff pos = f.tellg();
+  if (pos < 8) throw std::runtime_error("inkling2 dflash: file too small or non-seekable " + path);
+  const uint64_t file_bytes = uint64_t(pos);
   f.seekg(0);
   uint8_t len8[8];
   if (!f.read(reinterpret_cast<char*>(len8), sizeof(len8))) {

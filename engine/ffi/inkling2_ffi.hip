@@ -92,7 +92,7 @@ struct Inkling2GpuRequest {
         sampling_opts(inkling2::SamplingOptionsFromRequest(req)),
         penalties(crucible::sampling::RequestPenalties(req.ids, sampling_opts, g.unpadded_vocab)),
         state(g, ctx) {
-    if (dflash && req.spec > 0) {
+    if (dflash && req.spec > 0 && ctx <= dflash->geom.max_context) {
       dflash_state.emplace(dflash->geom);
     } else if (mtp_dw && req.spec > 0 && ctx <= mtp_dw->geom.max_context) {
       mtp_state.emplace(mtp_dw->geom, ctx);
@@ -414,7 +414,7 @@ class Inkling2GpuSession final : public SessionBackend {
     auto* taps = r.mtp_state ? mtp_ws_.get() : nullptr;
     auto logits = crucible::inkling2::RunInkling2ForwardGraphTu(
         *r.graphs, dw_, tokens, r.state, ws_, true, stream_.handle, mode, taps, nullptr, Capture(r));
-    if (r.dflash_state) CommitDraft(r, int(tokens.size()));
+    if (r.dflash_state && r.state.pos <= dflash_->geom.max_context) CommitDraft(r, int(tokens.size()));
     if (taps) {
       crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, int(tokens.size()), *r.mtp_state, *taps, &ws_, stream_.handle);
     }
@@ -521,6 +521,15 @@ class Inkling2GpuEngine final : public EngineBackend {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                     "inkling2 plugin: requested context " + std::to_string(ctx) + " exceeds maximum " +
                         std::to_string(geom_.max_context));
+    }
+    if (!draft_path.empty()) {
+      try {
+        const auto dg = crucible::inkling2::ParseDFlashConfigJson(draft_path + "/config.json", geom_);
+        const auto dh = crucible::inkling2::ReadDFlashSafetensorsHeader(draft_path + "/model.safetensors");
+        (void)crucible::inkling2::ValidateDFlashHeader(dh, dg);
+      } catch (const std::exception& e) {
+        throw Failure(CRUCIBLE_E_CONFIG, e.what());
+      }
     }
     try {
       st::Checkpoint ck(config.checkpoint);

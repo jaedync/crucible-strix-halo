@@ -45,7 +45,8 @@ int main() {
     assert(changed([](ForwardGraphKey& k) { k.verify_swa = 0x7000; }));
     assert(changed([](ForwardGraphKey& k) { k.taps = 0x7000; }));
     assert(changed([](ForwardGraphKey& k) { k.draft_rows = 0x7000; }));
-    assert(changed([](ForwardGraphKey& k) { k.draft_geometry = 0x7000; }));
+    assert(changed([](ForwardGraphKey& k) { k.draft_num_taps = 4; }));
+    assert(changed([](ForwardGraphKey& k) { k.draft_tap_ids[0] = 5; }));
     assert(changed([](ForwardGraphKey& k) { k.verify_rows = 8; }));
     assert(changed([](ForwardGraphKey& k) { k.max_ctx = 65; }));
     assert(changed([](ForwardGraphKey& k) { k.logits_mode = 1; }));

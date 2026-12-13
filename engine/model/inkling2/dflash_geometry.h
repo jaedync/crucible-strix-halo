@@ -86,7 +86,10 @@ struct Inkling2DFlashGeometry {
     for (int i = num_taps; i < kDFlashMaxTaps; ++i) {
       if (target_layer_ids[size_t(i)] != 0) return false;
     }
-    if (!(rms_norm_eps > 0.0f) || !(rope_theta > 0.0f) || !(final_logit_softcap > 0.0f)) return false;
+    if (!(rms_norm_eps > 0.0f) || !std::isfinite(rms_norm_eps) || !(rope_theta > 0.0f) || !std::isfinite(rope_theta) ||
+        !(final_logit_softcap > 0.0f) || !std::isfinite(final_logit_softcap)) {
+      return false;
+    }
     return max_context > 0;
   }
   constexpr bool operator==(const Inkling2DFlashGeometry&) const = default;
@@ -362,11 +365,19 @@ inline Inkling2DFlashGeometry ParseDFlashConfigText(const std::string& text, con
 }
 
 inline Inkling2DFlashGeometry ParseDFlashConfigJson(const std::string& path, const Inkling2Geometry& target) {
+  constexpr size_t kMaxConfigBytes = 1ULL << 20;
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("inkling2 dflash: cannot open " + path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ParseDFlashConfigText(ss.str(), target, path);
+  std::string text;
+  char buf[4096];
+  while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+    const size_t got = static_cast<size_t>(f.gcount());
+    if (text.size() + got > kMaxConfigBytes) {
+      throw std::runtime_error("inkling2 dflash: config.json exceeds 1 MiB limit: " + path);
+    }
+    text.append(buf, got);
+  }
+  return ParseDFlashConfigText(text, target, path);
 }
 
 }  // namespace crucible::inkling2
