@@ -17,9 +17,13 @@ REVISION = "abc123"
 
 @pytest.fixture
 def remote(tmp_path):
+    return make_remote(tmp_path, 160)
+
+
+def make_remote(tmp_path, width):
     """A fake Hugging Face repo: shard files, the index and the tree listing."""
     rng = np.random.default_rng(3)
-    shards = rng.integers(0, 65535, size=(N, R, 160), dtype=np.uint16)
+    shards = rng.integers(0, 65535, size=(N, R, width), dtype=np.uint16)
     repo = tmp_path / "remote"
     write_shard_set(str(repo), shards, LAYOUT)
     other = repo / "model-00004-of-00004.safetensors"  # holds no n-gram tensor
@@ -115,6 +119,54 @@ def test_dry_run_lists_and_downloads_nothing(remote, tmp_path, capsys):
         assert n in text
     assert "model-00004-of-00004" not in text
     assert "download" in text and "free" in text
+
+
+def test_qwen4_plan_and_resource_limits(tmp_path, capsys, monkeypatch):
+    revision = "849378c8db0d4537b7c6731738147378729d8920"
+    names = [f"model-{i:05d}-of-00033.safetensors" for i in range(1, 12)]
+    weights = {f"{PREFIX}.shard_{i}.weight": names[i // 12] for i in range(128)}
+    weights["other.weight"] = "model-00012-of-00033.safetensors"
+    tree = [{"path": n, "size": 100} for n in names]
+    fake = Fake(None, {"weight_map": weights}, tree)
+    args = ["--model", "qwen4", "--out", str(tmp_path / "work")]
+    layout = [{"file": names[i // 12], "rows": 1_250_028} for i in range(128)]
+    header = fetch.convert.build_header(PREFIX, layout, revision, 128)
+    need = len(header) + 128 * 1_250_028 * 128 * 2 + 100 * len(names)
+    opts = dict(get_json=fake.get_json, download=fake.download)
+    assert fetch.main([*args, "--dry-run"], free_bytes=lambda _: need, **opts) == 0
+    plan = capsys.readouterr().out
+    assert f"Qwen/Qwen4-35B-A3B at {revision}" in plan
+    assert all(name in plan for name in names) and "model-00012" not in plan
+    assert fetch.main(args, free_bytes=lambda _: need - 1, **opts) == 2
+    assert "not enough free disk space" in capsys.readouterr().err
+    monkeypatch.setattr(fetch.common, "MEM_START_KB", 10**12)
+    assert fetch.main(args, free_bytes=lambda _: need, **opts) == 2
+    assert "MemAvailable" in capsys.readouterr().err
+    assert not (tmp_path / "work").exists()
+
+
+def test_qwen4_conversion_and_recheck(tmp_path, capsys):
+    repo, shards, index, tree = make_remote(tmp_path, 128)
+    fake = Fake(repo, index, tree)
+    args = ["--model", "qwen4"]
+    pins = pins_of(repo, index)
+    layout = [{"file": index["weight_map"][f"{PREFIX}.shard_{i}.weight"], "rows": R} for i in range(N)]
+    size = len(fetch.convert.build_header(PREFIX, layout, REVISION, 128)) + shards.nbytes
+    rc, out = run(fake, tmp_path, *args, source_sha=pins, expected_bytes=size)
+    assert rc == 0, capsys.readouterr().err
+    final = out / fetch.OUT_NAME
+    header, base = fetch.common.read_header(final)
+    assert header[f"{PREFIX}.weight"]["shape"] == [N * R, 128]
+    original = final.read_bytes()
+    assert original[base:] == shards.tobytes()
+    assert sorted(fake.downloaded) == sorted(pins)
+    final.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    rc, _ = run(fake, tmp_path, *args, "--delete-source", source_sha=pins, expected_bytes=size)
+    assert rc == 4 and (out / "src").exists()
+    final.write_bytes(original)
+    rc, _ = run(fake, tmp_path, *args, "--delete-source", source_sha=pins, expected_bytes=size)
+    assert rc == 0, capsys.readouterr().err
+    assert not (out / "src").exists()
 
 
 def test_disk_check_stops_before_any_download(remote, tmp_path, capsys):

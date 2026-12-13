@@ -424,6 +424,13 @@ impl Backend for StubBackend {
     fn loop_pass_banks(&self) -> i64 {
         if self.loop_req { 4 } else { 0 }
     }
+    fn loop_ctx(&self) -> i64 {
+        if self.loop_req {
+            1024
+        } else {
+            0
+        }
+    }
     fn model_vocab(&self) -> Res<i64> {
         Ok(248320)
     }
@@ -499,14 +506,14 @@ fn http_v1_models_and_crucible_backwards_compat_across_all_endpoints() {
     // GET /v1/models lists qwen4-35b-a3b (plus ablated/looped), NOT "crucible".
     let (st, models) = http_json(port, "GET", "/v1/models", None);
     assert_eq!(st, 200);
-    let ids: Vec<String> = models
-        .get("data")
-        .and_then(Value::as_list)
-        .unwrap()
-        .iter()
-        .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
+    let entries = models.get("data").and_then(Value::as_list).unwrap();
+    let ids: Vec<_> = entries.iter().map(|e| e.get("id").and_then(Value::as_str).unwrap()).collect();
     assert_eq!(ids, vec!["qwen4-35b-a3b", "qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-looped"]);
+    for (entry, expected) in entries.iter().zip([4096, 4096, 1024]) {
+        for key in ["max_model_len", "context_length"] {
+            assert!(matches!(entry.get(key), Some(Value::Int(n)) if *n == expected), "{entry:?}");
+        }
+    }
 
     // Chat Completions: detected ID, legacy "crucible", omitted model all succeed; unknown gets 404.
     for (payload, want_model) in [

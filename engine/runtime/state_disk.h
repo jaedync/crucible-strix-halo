@@ -286,9 +286,12 @@ template<class T> int SnapshotKvLayout(const T& t) {
   else return 0;
 }
 // The KV code and layout of this process, as the state identity holds them ("code.layout"):
-// "0.0" for FP16 rows (512 halves/head), "1.1" for inline Q8_0-g32 rows (272 B/head).
+// "0.0" for FP16 (512/512 B/head), "1.1" for Q8_0-g32 (272/272 B/head), "1.5" for hybrid Q8_0-g32 K / Q4_1-g32 V (272/160 B/head).
 inline std::string StateKvCode(int kv_layout = kQsaKvLayoutFp16) {
-  return kv_layout == kQsaKvLayoutQ8 ? "1.1" : "0.0";
+  if (kv_layout == kQsaKvLayoutFp16) return "0.0";
+  if (kv_layout == kQsaKvLayoutQ8) return "1.1";
+  if (kv_layout == kQsaKvLayoutQ8Q4_1) return "1.5";
+  throw std::invalid_argument("unknown KV layout for StateKvCode");
 }
 
 template<class Snapshot>
@@ -1855,7 +1858,7 @@ class StateDisk {
       }
     }
     if constexpr (requires { snapshot->kv_layout; }) {
-      if (int(snapshot->kv_layout) != options_.kv_layout) {
+      if (!KvqLayoutSupported(int(snapshot->kv_layout)) || int(snapshot->kv_layout) != options_.kv_layout) {
         reason = "header";
         return nullptr;
       }

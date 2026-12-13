@@ -3,6 +3,29 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.20 (2026-12-13)
+
+Release v0.44.20 adds opt-in hybrid `Q8` keys + `Q4_1` values QSA KV cache (`--kv-cache-dtype q8-q4_1`) for Qwen4-35B-A3B and Qwen3.8-Flash-Next (saving `9.65 GiB` vs `q8` at `C=16 256K` with `64/64` top-1 KL agreement, `12/12` `32K`/`128K` benign needle recall, `+2.34%` vs `q8` / `+6.71%` vs `fp16` on `C=16 6K` decode, `-4.6%` `128K` prefill wall time, and `0` spills across both ROCm 10.2 and ROCm 7.2), exposes live per-slot `max_model_len` and `context_length` in `GET /v1/models`, and adds `--model qwen4` support to `tools/ngram16/fetch.py` for demand-paged BF16 PLE tables.
+
+### Opt-in hybrid `Q8` K / `Q4_1` V QSA KV cache (`--kv-cache-dtype q8-q4_1`) (`engine/layers/`, `engine/runtime/`, `rust/crucible-server/src/cli/`)
+
+- Added asymmetric KV layout descriptor `QsaKvLayoutDesc` (`KvqLayoutDesc`, `kQsaKvLayoutQ8Q4_1 = 5`: `272 B/head` Q8_0-g32 K + `160 B/head` affine Q4_1-g32 V = `864 B/pos`, `-57.8%` vs FP16, `-20.6%` vs Q8) across `cache_storage.h`, `sequence_state.h`, `conversation_snapshot.h`, `state_disk.h` (`StateKvCode = "1.5"` with fail-closed `KvqLayoutSupported` restore checks while keeping `kStateVersion = 2`), `qsa_capture.h`, `prefill_engine.inc`, `engine.hip`, `switches.h`, and `numerics.h`.
+- Replaced `kv_q8: bool` with `KvCacheLayout` (`Fp16`, `Q8`, `Q8Q4_1`) across `options.rs`, `run.rs`, and `uma_fit.rs`; rejects `q8-q4_1` on unsupported families, forces `fp16` under `CRUCIBLE_EXACT=1`, and budgets `864 B/pos` accurately.
+- Added zero-spill Wave32 Q4_1 V writer (`QsaStoreQ4_1Head` in `ops.h`), packed-half offset-accumulator hybrid decode (`QsaGqaSplitBodyQ8Q4_1` in `qsa_long.h`, beating direct `fmaf` by `-5.0%` at `R=1`, `-12.5%` at `R=4`, and `-9.2%` at `R=16`), and hybrid prefill readers (`QsaPrefillFlashKernel`, `QsaUnionFlashKernel`, `QsaUnionStageKernel`, `QsaUnionStage8Kernel`).
+- Live Strix Halo measurements on `Qwen4-35B-A3B` `4.08 HQ` (`performance` profile, ROCm 10.2):
+  - Peak UMA (`C=16`, VRAM + GTT): `128K` `72.16 -> 51.50 -> 46.69 GiB` (`fp16` / `q8` / `q8-q4_1`, `-4.81 GiB` vs `q8`, `-25.47 GiB` vs `fp16`); `256K` `OOM -> 76.53 -> 66.88 GiB` (`-9.65 GiB` vs `q8`, `~29 GiB` headroom).
+  - Quality: `64/64` (`100.0%`) top-1 agreement on both `short_256` (`mean KL 0.001354` vs `4.08 HQ fp16`, `0.002312` vs `FP8 fp16`) and `long_4k` (`mean KL 0.000443` vs `4.08 HQ fp16`, `0.000259` vs `FP8 fp16`), and `12/12` (`100%`) `32K` + `128K` benign needle recall.
+  - 2-round ABBA speed: `C=1` greedy `spec=0` `71.44 tok/s` (`+0.39%` vs `q8`, `-0.18%` vs `fp16`); `C=16` sampled `spec=7` `6K` `66.81 tok/s` (`+2.34%` vs `q8`, `+6.71%` vs `fp16`); `128K` prefill `31.3 s` (`-1.3%` vs `q8`, `-4.6%` vs `fp16`).
+- Verified with `1,182/1,182` Qwen4 and `955/955` Flash-Next zero-spill ROCm 10.2 kernels, `122/122` `qsa_kv_quant_test` and `79/79` TU zero-spill ROCm 7.2 kernels, `9/9` `CRUCIBLE_EXACT=1` parity, `168/168` C++ CPU tests, ASan+UBSan on all 5 modified KV/snapshot tests, Rust `clippy`/`cargo test`/`test_sanitized.sh`, and `hygiene_scan.py`.
+
+### Live per-slot context limits in `GET /v1/models` (`rust/crucible-server/`)
+
+- Added integer `max_model_len` and `context_length` fields to each model entry in `GET /v1/models` (`rust/crucible-server/src/handler.rs`, `service.rs`, `docs/SERVER.md`), reporting the active fitted per-slot context limit for standard and ablated IDs and the lower loop cap for looped aliases (omitting both fields when unset or non-positive).
+
+### Qwen4-35B-A3B BF16 n-gram table fetcher (`tools/ngram16/`, `docs/NGRAM16.md`)
+
+- Added `--model qwen4` to `tools/ngram16/fetch.py` and `tools/ngram16/convert.py` (`flashnext` stays the default) with pinned LFS digests in `tools/ngram16/sources-qwen4.sha256` (`11` source files, `128` BF16 shards of width `128`, `40,960,922,816`-byte output) for use with `CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_BF16=...`.
+
 ## v0.44.19 (2026-12-13)
 
 Release v0.44.19 adds automatic batched multi-stream execution for concurrent Inkling 2 Mini `--dflash` bursts (`B >= 3`), lifting `B=8` `--dflash` decode by `+82.3%` greedy (`158.70 tok/s`, `1.82x`) and `+92.0%` sampled (`150.98 tok/s`, `1.92x`) while holding solo `B=1` `--dflash` at `103.7 tok/s` (`142.3 tok/s` math) before and after bursts (`119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2), and lands four targeted correctness fixes across vision resizing and Inkling DFlash parsing and softmax scaling.

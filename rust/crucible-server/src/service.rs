@@ -262,14 +262,21 @@ impl Service {
         self.backend.loop_ctx()
     }
 
+    pub(crate) fn loop_context(&self, base_context: i64) -> i64 {
+        let limit = self.loop_ctx();
+        if limit > 0 {
+            base_context.min(limit)
+        } else {
+            base_context
+        }
+    }
+
     fn context_for(&self, request: &Request, base_context: i64) -> i64 {
         if request.loop_passes >= crate::looped::DEFAULT_LOOP_PASSES {
-            let limit = self.loop_ctx();
-            if limit > 0 {
-                return base_context.min(limit);
-            }
+            self.loop_context(base_context)
+        } else {
+            base_context
         }
-        base_context
     }
 
     pub fn structured(&self) -> bool {

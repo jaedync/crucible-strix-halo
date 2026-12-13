@@ -1,13 +1,13 @@
 """Write the 16-bit n-gram table as one contiguous BF16 tensor.
 
 Usage:
-  convert.py SRC_DIR OUT [--revision REV] [--log LOG] [--stop-at "YYYY-MM-DD HH:MM"]
+  convert.py SRC_DIR OUT [--model {flashnext,qwen4}] [--revision REV] [--log LOG] [--stop-at "YYYY-MM-DD HH:MM"]
              [--rate-mb 100] [--chunk-mb 64]
 
-SRC_DIR holds safetensors files with the tensors
-  <prefix>.ngram_embedding.shard_{0..N-1}.weight   BF16 [R, 160]
+D is 160 for Flash-Next (default) or 128 for Qwen4. SRC_DIR holds tensors named
+  <prefix>.ngram_embedding.shard_{0..N-1}.weight   BF16 [R, D]
 (other tensors in the same files are ignored). OUT gets one tensor
-  <prefix>.ngram_embedding.weight                  BF16 [N*R, 160]
+  <prefix>.ngram_embedding.weight                  BF16 [N*R, D]
 with global row = shard * R + local row. This is the row order of the
 exl3_ngram_trellis tables (exllamav3 NgramSource.read_rows); error_check.py
 proves it against the quantized tables.
@@ -32,11 +32,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import Deadline, Guard, encode_header, read_header  # noqa: E402
 
 ROW_DIM = 160
+ROW_DIMS = {"flashnext": ROW_DIM, "qwen4": 128}
 FORMAT = "ngram_bf16_concat"
 SHARD_RE = re.compile(r"^(.*\.ngram_embedding)\.shard_(\d+)\.weight$")
 
 
-def find_shards(src_dir: str) -> tuple[str, list[dict]]:
+def find_shards(src_dir: str, row_dim: int = ROW_DIM) -> tuple[str, list[dict]]:
     """Return (key prefix, shards in index order) with file and byte range of each."""
     found = {}
     prefixes = set()
@@ -53,9 +54,9 @@ def find_shards(src_dir: str) -> tuple[str, list[dict]]:
             if idx in found:
                 raise ValueError(f"shard {idx} is in two files: {found[idx]['file']} and {name}")
             lo, hi = info["data_offsets"]
-            if info["dtype"] != "BF16" or len(info["shape"]) != 2 or info["shape"][1] != ROW_DIM:
-                raise ValueError(f"{key} in {name}: want BF16 [R, {ROW_DIM}], got {info}")
-            if hi - lo != info["shape"][0] * ROW_DIM * 2 or base + hi > size:
+            if info["dtype"] != "BF16" or len(info["shape"]) != 2 or info["shape"][1] != row_dim:
+                raise ValueError(f"{key} in {name}: want BF16 [R, {row_dim}], got {info}")
+            if hi - lo != info["shape"][0] * row_dim * 2 or base + hi > size:
                 raise ValueError(f"{key} in {name}: byte range disagrees with shape or file size")
             prefixes.add(m.group(1))
             found[idx] = {"index": idx, "key": key, "file": name, "path": path,
@@ -73,12 +74,12 @@ def find_shards(src_dir: str) -> tuple[str, list[dict]]:
     return prefixes.pop(), shards
 
 
-def build_header(prefix: str, shards: list[dict], revision: str) -> bytes:
+def build_header(prefix: str, shards: list[dict], revision: str, row_dim: int = ROW_DIM) -> bytes:
     rows = sum(s["rows"] for s in shards)
     meta = {
         "format": FORMAT,
         "version": "1",
-        "row_dim": str(ROW_DIM),
+        "row_dim": str(row_dim),
         "rows": str(rows),
         "shard_rows": str(shards[0]["rows"]),
         "num_shards": str(len(shards)),
@@ -89,8 +90,8 @@ def build_header(prefix: str, shards: list[dict], revision: str) -> bytes:
     }
     header = {
         "__metadata__": meta,
-        f"{prefix}.weight": {"dtype": "BF16", "shape": [rows, ROW_DIM],
-                             "data_offsets": [0, rows * ROW_DIM * 2]},
+        f"{prefix}.weight": {"dtype": "BF16", "shape": [rows, row_dim],
+                             "data_offsets": [0, rows * row_dim * 2]},
     }
     return encode_header(header)
 
@@ -210,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("src_dir")
     ap.add_argument("out")
+    ap.add_argument("--model", choices=ROW_DIMS, default="flashnext")
     ap.add_argument("--revision", default="unknown")
     ap.add_argument("--log")
     ap.add_argument("--stop-at", help="stop at this local time, YYYY-MM-DD HH:MM")
@@ -217,16 +219,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chunk-mb", type=float, default=64.0)
     ap.add_argument("--dry-run", action="store_true", help="check the shards and print the plan")
     a = ap.parse_args(argv)
+    row_dim = ROW_DIMS[a.model]
     guard = Guard(a.log, a.stop_at)
     if os.path.exists(a.out):
         print(f"error: {a.out} exists; refusing to overwrite", file=sys.stderr)
         return 2
     try:
-        prefix, shards = find_shards(a.src_dir)
+        prefix, shards = find_shards(a.src_dir, row_dim)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    head = build_header(prefix, shards, a.revision)
+    head = build_header(prefix, shards, a.revision, row_dim)
     total = len(head) + sum(s["nbytes"] for s in shards)
     guard.log(f"{len(shards)} shards x {shards[0]['rows']} rows from "
               f"{len({s['file'] for s in shards})} files -> {a.out} ({total} bytes)")

@@ -345,6 +345,22 @@ int main() {
     Reject([&] { ConversationStateIO::Restore(e, q8_s, *fp16_snap, mstk.data(), mcarry.data()); });
     assert(ConversationStateIO::SharedSpans(fp16_s, 128, {q8_snap, 128}).empty());
     assert(!ConversationStateIO::SharedSpans(q8_s, 128, {q8_snap, 128}).empty());
+    // Also verify hybrid Q8 K / Q4_1 V (kvl = 5) snapshot sizing and strict rejection against FP16 & Q8.
+    e.sequences_.push_back(std::make_unique<SequenceState>(256));
+    SequenceState& q84_s = *e.sequences_.back();
+    q84_s.qsa_kv_layout = kQsaKvLayoutQ8Q4_1;
+    q84_s.qc[3].kv_layout = kQsaKvLayoutQ8Q4_1;
+    q84_s.qc[kLayers].kv_layout = kQsaKvLayoutQ8Q4_1;
+    q84_s.hist.assign(128, 17);
+    const auto q84_snap = ConversationStateIO::Save(e, q84_s, mr, mstk.data(), mcarry.data());
+    assert(q84_snap->kv_layout == kQsaKvLayoutQ8Q4_1);
+    assert(q84_snap->bytes.size() < q8_snap->bytes.size());
+    Reject([&] { ConversationStateIO::Restore(e, fp16_s, *q84_snap, mstk.data(), mcarry.data()); });
+    Reject([&] { ConversationStateIO::Restore(e, q8_s, *q84_snap, mstk.data(), mcarry.data()); });
+    Reject([&] { ConversationStateIO::Restore(e, q84_s, *q8_snap, mstk.data(), mcarry.data()); });
+    assert(ConversationStateIO::SharedSpans(q8_s, 128, {q84_snap, 128}).empty());
+    assert(!ConversationStateIO::SharedSpans(q84_s, 128, {q84_snap, 128}).empty());
+    e.sequences_.pop_back();
     e.sequences_.pop_back();
     e.sequences_.pop_back();
   }

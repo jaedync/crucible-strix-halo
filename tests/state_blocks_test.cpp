@@ -347,18 +347,19 @@ void PlanWholeOnMismatch() {
   Restores(disk, *s);
 }
 
-// Each KV layout that this binary knows gives blocks (the only one today: fp16, layout 0).
+// Each KV layout that this binary knows gives blocks (fp16=0, q8=1, q8-q4_1=5).
 void PlanEachKvLayout() {
-  for (const int kvl : {0, 1}) {
+  for (const int kvl : {kQsaKvLayoutFp16, kQsaKvLayoutQ8, kQsaKvLayoutQ8Q4_1}) {
     const auto s = Make(Tokens(2 * kRows), kRows, 2);
     auto g = Geometry(*s);
     g.kvl = kvl;
     g.total = kHead + SpanBytes(kLayout, 2 * kRows, kRows, kvl) + kTail;
     const auto plan = PlanBlocks(g, kRows);
     assert(!plan.whole && plan.blocks.size() == 3);
-    assert(RangeBytes(plan.blocks[0].ranges) == 2 * kRows * KvqPositionBytes(kvl) + kRows * kQsaRawDim * 4 + 16384 +
-                                                 2 * kRows * KvqPositionBytes(kvl) + 16384);
-    assert(RangeBytes(plan.blocks[2].ranges) == 2 * kRows * KvqPositionBytes(kvl) + kRows * kQsaRawDim * 4 + 16384);
+    const uint64_t kv_tot = KvqTotalPositionBytes(kvl);
+    assert(RangeBytes(plan.blocks[0].ranges) == kRows * kv_tot + kRows * kQsaRawDim * 4 + 16384 +
+                                                 kRows * kv_tot + 16384);
+    assert(RangeBytes(plan.blocks[2].ranges) == kRows * kv_tot + kRows * kQsaRawDim * 4 + 16384);
     std::vector<std::span<const StreamRange>> lists{plan.rest};
     for (const auto& b : plan.blocks) lists.push_back(b.ranges);
     assert(RangesCover(lists, g.total));

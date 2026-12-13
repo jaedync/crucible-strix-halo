@@ -676,14 +676,114 @@ __device__ __forceinline__ void QsaGqaSplitBodyQ8(const QsaArgs& a, float* parti
   for (int i = 0; i < 8; ++i) dst[2 + lane * 8 + i] = acc[i];
 }
 
-template <class Args = QsaArgs, int KvLayout = kQsaKvLayoutFp16>
+// Shared staging for hybrid Q8_0-g32 K / affine Q4_1-g32 V decode attention (6,912 B vs 8,704 B Q8, 16 KiB FP16).
+// Each lane (0..31) owns 8 contiguous dims inside one 32-element group (lane >> 2): uint2 (8 B) K + uint32_t (4 B) V.
+struct QsaQ8Q4_1Tile {
+  uint2 kq[16][32];
+  uint32_t vq[16][32];
+  alignas(16) __half ks[16][8];
+  alignas(16) __half vs[16][8];
+  alignas(16) __half vm[16][8];
+};
+static_assert(sizeof(QsaQ8Q4_1Tile) == 6912 && sizeof(QsaQ8Q4_1Tile) >= 256 * sizeof(float),
+              "QsaAttnTailKernel aliases QsaQ8Q4_1Tile as QsaMergeBody ob");
+
+// PackedOffset = true: wave32 packed-half nibble decode + factored running offset accumulator
+// (acc[i] = old*acc[i] + (e*d)*q_i, bias = old*bias + e*m; store acc[i] + bias; 47 VGPRs, 78 vector insts/iter).
+// PackedOffset = false: direct fmaf(q, d, m) value reconstruction (for A/B microbenchmark and oracle check).
+template <bool PackedOffset = true>
+__device__ __forceinline__ void QsaGqaSplitBodyQ8Q4_1(const QsaArgs& a, float* partial, int g, int r, int split,
+                                                      QsaQ8Q4_1Tile& tile_mem) {
+  constexpr int kGqaThreads = kQsaGqa * 32;
+  const int lane = threadIdx.x & 31, h = g * kQsaGqa + threadIdx.x / 32;
+  const int ns = a.nsel[r], nb = (a.pos0 + r + 1) / 4;
+  const int n = ns < 0 ? a.pos0 + r + 1 : ns * 4 + (a.pos0 + r + 1) % 4;
+  const int begin = split * kQsaSplitTokens;
+  const int end = split == kQsaSplits - 1 ? n : min(begin + kQsaSplitTokens, n);
+  const float* q = a.q + ((size_t)r * kQHeads + h) * 512;
+  float qr[8], acc[8] = {};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) qr[i] = q[lane * 8 + i];
+  const int grp = lane >> 2;
+  float m = -INFINITY, l = 0.f, bias = 0.f;
+  for (int tile = begin; tile < end; tile += 16) {
+    const int count = min(16, end - tile);
+    for (int i = threadIdx.x; i < count * 32; i += kGqaThreads) {
+      const int ti = i >> 5, li = i & 31;
+      const int p = QsaPosition(a, r, tile + ti, ns, nb);
+      const size_t head = (size_t)p * kKvHeads + g;
+      const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.c.k) + head * kQsaQ8HeadBytes;
+      const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.c.v) + head * kQsaQ4_1HeadBytes;
+      tile_mem.kq[ti][li] = *reinterpret_cast<const uint2*>(kp + li * 8);
+      tile_mem.vq[ti][li] = *reinterpret_cast<const uint32_t*>(vp + li * 4);
+      if (li == 0) {
+        *reinterpret_cast<uint4*>(tile_mem.ks[ti]) = *reinterpret_cast<const uint4*>(kp + kHeadDim);
+        *reinterpret_cast<uint4*>(tile_mem.vs[ti]) = *reinterpret_cast<const uint4*>(vp + kQsaQ4_1ScaleOffset);
+        *reinterpret_cast<uint4*>(tile_mem.vm[ti]) = *reinterpret_cast<const uint4*>(vp + kQsaQ4_1MinOffset);
+      }
+    }
+    __syncthreads();
+    for (int t = 0; t < count; ++t) {
+      const uint2 kr = tile_mem.kq[t][lane];
+      const uint32_t vr = tile_mem.vq[t][lane];
+      const float kscale = __half2float(tile_mem.ks[t][grp]);
+      const float vscale = __half2float(tile_mem.vs[t][grp]);
+      const float vmin = __half2float(tile_mem.vm[t][grp]);
+      float d = 0.f;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const QsaQ8Bytes k(i ? kr.y : kr.x);
+        d += qr[4 * i] * float(k.lo[0]);
+        d += qr[4 * i + 1] * float(k.lo[1]);
+        d += qr[4 * i + 2] * float(k.hi[0]);
+        d += qr[4 * i + 3] * float(k.hi[1]);
+      }
+      d = WaveSum(d * kscale) * 0.0625f;
+      const float mn = fmaxf(m, d), old = __expf(m - mn), e = __expf(d - mn);
+      if constexpr (PackedOffset) {
+        const float ev = e * vscale;
+        const QsaHalf2 hbias = {1024, 1024};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const uint32_t u = (vr >> (4 * j)) & 0x0f0f0f0fu;
+          const QsaHalf2 lo = __builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - hbias;
+          const QsaHalf2 hi = __builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - hbias;
+          acc[j] = acc[j] * old + ev * float(lo[0]);
+          acc[2 + j] = acc[2 + j] * old + ev * float(lo[1]);
+          acc[4 + j] = acc[4 + j] * old + ev * float(hi[0]);
+          acc[6 + j] = acc[6 + j] * old + ev * float(hi[1]);
+        }
+        bias = bias * old + e * vmin;
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float vf = fmaf(static_cast<float>((vr >> (4 * i)) & 15u), vscale, vmin);
+          acc[i] = acc[i] * old + e * vf;
+        }
+      }
+      l = l * old + e;
+      m = mn;
+    }
+    __syncthreads();
+  }
+  float* dst = partial + (((size_t)r * kQHeads + h) * kQsaSplits + split) * kQsaPart;
+  if (lane == 0) { dst[0] = m; dst[1] = l; }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) dst[2 + lane * 8 + i] = PackedOffset ? (acc[i] + bias) : acc[i];
+}
+
+template <class Args = QsaArgs, int KvLayout = kQsaKvLayoutFp16, bool Q4Packed = true>
 __global__ void __launch_bounds__(kQsaGqa * 32) QsaGqaSplitKernel(Args args, float* partial) {
-  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
+                "unsupported QSA KV layout");
   const unsigned span = blockIdx.z/kQsaSplits;
   const QsaArgs a = QsaSpanArgs(args, span);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
   partial += (size_t)QsaSpanBase(args, span)*kQHeads*kQsaSplits*kQsaPart;
-  if constexpr (KvLayout == kQsaKvLayoutQ8) {
+  if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
+    __shared__ QsaQ8Q4_1Tile q84_tile;
+    QsaGqaSplitBodyQ8Q4_1<Q4Packed>(a, partial, blockIdx.x, blockIdx.y, blockIdx.z % kQsaSplits, q84_tile);
+  } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
     __shared__ QsaQ8Tile q8_tile;
     QsaGqaSplitBodyQ8(a, partial, blockIdx.x, blockIdx.y, blockIdx.z % kQsaSplits, q8_tile);
   } else {
@@ -785,12 +885,17 @@ __global__ void __launch_bounds__(256) QsaMergeKernel(Args args, const float* pa
 }
 
 #ifndef MODULAR_SKIP_SHARED_GLOBALS
-template <int KvLayout = kQsaKvLayoutFp16>
+template <int KvLayout = kQsaKvLayoutFp16, bool Q4Packed = true>
 __global__ void __launch_bounds__(kQsaGqa * 32) QsaAttnTailKernel(QsaArgs a, float* partial, unsigned* sync) {
-  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
+                "unsupported QSA KV layout");
   const int g = blockIdx.x, split = blockIdx.z;
   float* ob_storage = nullptr;
-  if constexpr (KvLayout == kQsaKvLayoutQ8) {
+  if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
+    __shared__ QsaQ8Q4_1Tile q84_tile;
+    QsaGqaSplitBodyQ8Q4_1<Q4Packed>(a, partial, g, 0, split, q84_tile);
+    ob_storage = reinterpret_cast<float*>(&q84_tile);
+  } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
     __shared__ QsaQ8Tile q8_tile;
     QsaGqaSplitBodyQ8(a, partial, g, 0, split, q8_tile);
     ob_storage = reinterpret_cast<float*>(&q8_tile);
@@ -842,7 +947,9 @@ void LaunchQsaAttn(QsaArgs a, float* scratch);
 inline
 #endif
 void LaunchQsaAttn(QsaArgs a, float* scratch) {
-  if (a.c.kv_layout == kQsaKvLayoutQ8)
+  if (a.c.kv_layout == kQsaKvLayoutQ8Q4_1)
+    QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8Q4_1><<<dim3(kKvHeads, a.R, kQsaSplits), kQsaGqa * 32>>>(a, scratch);
+  else if (a.c.kv_layout == kQsaKvLayoutQ8)
     QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8><<<dim3(kKvHeads, a.R, kQsaSplits), kQsaGqa * 32>>>(a, scratch);
   else
     QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutFp16><<<dim3(kKvHeads, a.R, kQsaSplits), kQsaGqa * 32>>>(a, scratch);

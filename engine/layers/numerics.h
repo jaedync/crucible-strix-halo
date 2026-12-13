@@ -112,7 +112,8 @@ inline bool GdnStateBf16FromEnv([[maybe_unused]] bool use_pgdn = false) {
 }
 
 // Runtime CRUCIBLE_QSA_KV_QUANT resolution: "fp16"/unset keeps FP16 K/V (kvl = 0), "q8" enables inline Q8_0-g32
-// K/V (kvl = 1, 272 B/head); CRUCIBLE_EXACT=1 forces fp16 (0) unconditionally while still rejecting invalid values.
+// K/V (kvl = 1, 272 B/head), "q8-q4_1" enables hybrid Q8_0-g32 K + affine Q4_1-g32 V (kvl = 5, 272/160 B/head);
+// CRUCIBLE_EXACT=1 forces fp16 (0) unconditionally while still rejecting invalid values.
 inline int QsaKvLayoutFromEnv() {
   ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_QSA_KV_QUANT");

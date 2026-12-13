@@ -849,6 +849,60 @@ __device__ __forceinline__ uint2 QsaQ8Unpack4(uint32_t word, _Float16 scale) {
   return QsaQ8Unpack4(word, QsaHalf2{scale, scale});
 }
 
+// Unpacks 8 unsigned 4-bit Q4_1 codes from one uint32_t (even channel in bits 0..3, odd in bits 4..7)
+// into 8 contiguous _Float16 values [0..7] via packed half fma(q, scale, minv) (single FP16 rounding).
+__device__ __forceinline__ uint4 QsaQ4_1Unpack8(uint32_t word, QsaHalf2 scale, QsaHalf2 minv) {
+  const QsaHalf2 bias = {1024, 1024};
+  const uint32_t ue = word & 0x0f0f0f0fu;
+  const uint32_t uo = (word >> 4) & 0x0f0f0f0fu;
+  const QsaHalf2 e02 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, ue, 0x04010400u)) - bias) * scale + minv;
+  const QsaHalf2 e46 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, ue, 0x04030402u)) - bias) * scale + minv;
+  const QsaHalf2 o13 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, uo, 0x04010400u)) - bias) * scale + minv;
+  const QsaHalf2 o57 = (__builtin_bit_cast(QsaHalf2, __builtin_amdgcn_perm(0x64646464u, uo, 0x04030402u)) - bias) * scale + minv;
+  const QsaHalf2 p01 = {e02[0], o13[0]}, p23 = {e02[1], o13[1]};
+  const QsaHalf2 p45 = {e46[0], o57[0]}, p67 = {e46[1], o57[1]};
+  return {__builtin_bit_cast(uint32_t, p01), __builtin_bit_cast(uint32_t, p23),
+          __builtin_bit_cast(uint32_t, p45), __builtin_bit_cast(uint32_t, p67)};
+}
+
+__device__ __forceinline__ uint4 QsaQ4_1Unpack8(uint32_t word, _Float16 scale, _Float16 minv) {
+  return QsaQ4_1Unpack8(word, QsaHalf2{scale, scale}, QsaHalf2{minv, minv});
+}
+
+__device__ __forceinline__ float QsaWaveMin(float v) {
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) v = fminf(v, __shfl_xor(v, m));
+  return v;
+}
+
+__device__ __forceinline__ float QsaWaveMax(float v) {
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor(v, m));
+  return v;
+}
+
+// Inline affine Q4_1-g32 head write (160 B/head: uint8_t[128] nibbles, __half[8] scales at 128, __half[8] mins at 144).
+// Even channel j in bits 0..3, odd j+1 in bits 4..7. Wave32 == 32-element group (0 LDS, 0 barriers).
+__device__ __forceinline__ void QsaStoreQ4_1Head(__half* cache_base, int p, int g, int j, float val) {
+  uint8_t* dst = reinterpret_cast<uint8_t*>(cache_base) + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
+  const float vmin = QsaWaveMin(val);
+  const float vmax = QsaWaveMax(val);
+  const __half min_h = __float2half(vmin);
+  const __half scale_h = __float2half((vmax - vmin) * (1.f / 15.f));
+  const float mf = __half2float(min_h);
+  const float df = __half2float(scale_h);
+  const float inv = df > 0.f ? (1.f / df) : 0.f;
+  const unsigned q = static_cast<unsigned>(static_cast<int>(fminf(fmaxf(rintf((val - mf) * inv), 0.f), 15.f)));
+  const unsigned peer = __shfl_xor(q, 1);
+  if ((j & 1) == 0) {
+    dst[j >> 1] = static_cast<uint8_t>((q & 15u) | ((peer & 15u) << 4));
+  }
+  if ((j & 31) == 0) {
+    reinterpret_cast<__half*>(dst + kQsaQ4_1ScaleOffset)[j >> 5] = scale_h;
+    reinterpret_cast<__half*>(dst + kQsaQ4_1MinOffset)[j >> 5] = min_h;
+  }
+}
+
 // Inline Q8_0-g32 head write (272 B/head: int8_t[256] followed by __half[8] scales).
 // Wave32 == 32-element group on gfx1151, so per-group absmax uses 5 wave shuffles (0 LDS, 0 barriers).
 __device__ __forceinline__ void QsaStoreQ8Head(__half* cache_base, int p, int g, int j, float val) {
@@ -874,7 +928,8 @@ template <class Args = QsaArgs, int U0 = 0, bool Tail = false, bool PUBLISH = tr
           bool KvOnly = false, int KvLayout = kQsaKvLayoutFp16>
 __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
   static_assert(!(Tail && KvOnly), "KvOnly prefill cache does not use decode tail pooling");
-  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
+                "unsupported QSA KV layout");
   const QsaArgs a = QsaSpanArgs(args, blockIdx.z);
   if constexpr (kPackedQsa<Args>) if ((int)blockIdx.y >= a.R) return;
   if constexpr (PUBLISH) PublishWeights(a.q_norm1);
@@ -897,7 +952,7 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
     __syncthreads();
     CNormLds(x, 256, a.k_norm1, red);
     RopeAt(x, a.rope, a.mrope, p);
-    if constexpr (KvLayout == kQsaKvLayoutQ8) {
+    if constexpr (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1) {
       QsaStoreQ8Head(a.c.k, p, g, j, x[j]);
     } else {
       a.c.k[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(x[j]);
@@ -905,7 +960,9 @@ __global__ void __launch_bounds__(256) QsaPrepKernel(Args args) {
   } else if (u < kQHeads + 2 * kKvHeads) {
     const int g = u - (kQHeads + kKvHeads);
     const float val = a.v[(size_t)r * kQsaKvWidth + g * kHeadDim + j];
-    if constexpr (KvLayout == kQsaKvLayoutQ8) {
+    if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
+      QsaStoreQ4_1Head(a.c.v, p, g, j, val);
+    } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
       QsaStoreQ8Head(a.c.v, p, g, j, val);
     } else {
       a.c.v[((size_t)p * kKvHeads + g) * kHeadDim + j] = __float2half(val);

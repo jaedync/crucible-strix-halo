@@ -206,11 +206,11 @@ fn actions() -> Vec<Action> {
             dest: "kv_cache_dtype".into(),
             kind: Kind::Store,
             convert: None,
-            choices: Some(strings(&["fp16", "q8"])),
+            choices: Some(strings(&["fp16", "q8", "q8-q4_1"])),
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16 (default, 2048 B/pos) or q8 (inline Q8_0 per-32 with FP16 scales, 1088 B/pos, -45% QSA KV RAM). CRUCIBLE_EXACT=1 forces fp16.".into()),
+            help: Some("QSA K/V cache storage dtype (maps to CRUCIBLE_QSA_KV_QUANT): fp16 (default, 2048 B/pos), q8 (inline Q8_0-g32, 1088 B/pos), or q8-q4_1 (hybrid Q8_0-g32 K + affine Q4_1-g32 V, 864 B/pos, -58% QSA KV RAM). CRUCIBLE_EXACT=1 forces fp16.".into()),
             required: false,
         },
         Action {
@@ -1086,6 +1086,8 @@ mod tests {
         assert_eq!(d1.str("kv_cache_dtype").as_deref(), Some("fp16"));
         let d2 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "q8".into()]).expect("q8"));
         assert_eq!(d2.str("kv_cache_dtype").as_deref(), Some("q8"));
+        let d3 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "q8-q4_1".into()]).expect("q8-q4_1"));
+        assert_eq!(d3.str("kv_cache_dtype").as_deref(), Some("q8-q4_1"));
         assert!(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp8".into()]).is_err());
     }
 }

@@ -90,6 +90,88 @@ int TestUnpackPairs() {
   return diffs != 0;
 }
 
+__global__ void UnpackQ4_1Pairs(uint32_t* quads) {
+  const unsigned t = threadIdx.x;
+  const uint32_t word = t | ((t ^ 0x5au) << 8) | ((255 - t) << 16) | ((t ^ 0xa5u) << 24);
+  const _Float16 scales[3] = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.1234f};
+  const _Float16 mins[3] = {(_Float16)0.0f, (_Float16)-1.5f, (_Float16)-2.75f};
+  const uint4 u = QsaQ4_1Unpack8(word, scales[blockIdx.x], mins[blockIdx.x]);
+  uint32_t* dst = quads + (blockIdx.x * 256 + t) * 4;
+  dst[0] = u.x; dst[1] = u.y; dst[2] = u.z; dst[3] = u.w;
+}
+
+int TestUnpackQ4_1Pairs() {
+  auto* d = AllocZero<uint32_t>(3 * 256 * 4);
+  UnpackQ4_1Pairs<<<3, 256>>>(d);
+  const auto got = CopyBack(d, 3 * 256 * 4);
+  HIP_OK(hipFree(d));
+  std::vector<uint32_t> ref;
+  const _Float16 scales[3] = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.1234f};
+  const _Float16 mins[3] = {(_Float16)0.0f, (_Float16)-1.5f, (_Float16)-2.75f};
+  for (int b = 0; b < 3; ++b) {
+    const _Float16 sc = scales[b], mn = mins[b];
+    for (unsigned t = 0; t < 256; ++t) {
+      const uint32_t word = t | ((t ^ 0x5au) << 8) | ((255 - t) << 16) | ((t ^ 0xa5u) << 24);
+      auto hbits = [&](int i) -> uint32_t {
+        const unsigned q = (word >> (4 * i)) & 15u;
+        const _Float16 v = static_cast<_Float16>(std::fmaf(static_cast<float>(q), static_cast<float>(sc),
+                                                           static_cast<float>(mn)));
+        return __builtin_bit_cast(uint16_t, v);
+      };
+      for (int p = 0; p < 4; ++p) ref.push_back(hbits(2 * p) | (hbits(2 * p + 1) << 16));
+    }
+  }
+  const int diffs = CountBitDiffs(got, ref);
+  std::printf("[packed Q4_1] quad_diffs=%d %s\n", diffs, diffs ? "FAIL" : "OK");
+  return diffs != 0;
+}
+
+void DequantQ4_1BufferToHalf(const std::vector<uint8_t>& q4, int ctx, std::vector<__half>& fp16_out) {
+  fp16_out.resize((size_t)ctx * kKvHeads * kHeadDim);
+  for (int p = 0; p < ctx; ++p) {
+    for (int g = 0; g < kKvHeads; ++g) {
+      const uint8_t* head = q4.data() + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
+      const auto* sc = reinterpret_cast<const __half*>(head + kQsaQ4_1ScaleOffset);
+      const auto* mn = reinterpret_cast<const __half*>(head + kQsaQ4_1MinOffset);
+      __half* dst = fp16_out.data() + ((size_t)p * kKvHeads + g) * kHeadDim;
+      for (int d = 0; d < kHeadDim; ++d) {
+        const uint8_t byte = head[d >> 1];
+        const unsigned q = (d & 1) ? ((byte >> 4) & 15u) : (byte & 15u);
+        const _Float16 v = static_cast<_Float16>(std::fmaf(static_cast<float>(q), __half2float(sc[d >> 5]),
+                                                           __half2float(mn[d >> 5])));
+        dst[d] = static_cast<__half>(v);
+      }
+    }
+  }
+}
+
+void QuantizeHostQ4_1Head(const float* src, uint8_t* dst) {
+  auto* sc = reinterpret_cast<__half*>(dst + kQsaQ4_1ScaleOffset);
+  auto* mn = reinterpret_cast<__half*>(dst + kQsaQ4_1MinOffset);
+  for (int gr = 0; gr < kQsaQ4GroupsPerHead; ++gr) {
+    float vmin = src[gr * kQsaQ4GroupSize];
+    float vmax = vmin;
+    for (int i = 1; i < kQsaQ4GroupSize; ++i) {
+      const float x = src[gr * kQsaQ4GroupSize + i];
+      vmin = std::min(vmin, x);
+      vmax = std::max(vmax, x);
+    }
+    const __half mh = __float2half(vmin);
+    const __half sh = __float2half((vmax - vmin) * (1.f / 15.f));
+    sc[gr] = sh;
+    mn[gr] = mh;
+    const float mf = __half2float(mh), df = __half2float(sh);
+    const float inv = df > 0.f ? (1.f / df) : 0.f;
+    for (int i = 0; i < kQsaQ4GroupSize; i += 2) {
+      const unsigned q0 = static_cast<unsigned>(
+          static_cast<int>(std::min(std::max(std::rintf((src[gr * kQsaQ4GroupSize + i] - mf) * inv), 0.f), 15.f)));
+      const unsigned q1 = static_cast<unsigned>(static_cast<int>(
+          std::min(std::max(std::rintf((src[gr * kQsaQ4GroupSize + i + 1] - mf) * inv), 0.f), 15.f)));
+      dst[(gr * kQsaQ4GroupSize + i) >> 1] = static_cast<uint8_t>((q0 & 15u) | ((q1 & 15u) << 4));
+    }
+  }
+}
+
 void DequantQ8BufferToHalf(const std::vector<uint8_t>& q8, int ctx, std::vector<__half>& fp16_out) {
   fp16_out.resize((size_t)ctx * kKvHeads * kHeadDim);
   for (int p = 0; p < ctx; ++p) {
@@ -193,13 +275,14 @@ int TestPrepQuantAndOutlierIsolation() {
     h_v[(size_t)r * kQsaKvWidth + 0 * kHeadDim + 5] = 95.0f;
     h_v[(size_t)r * kQsaKvWidth + 1 * kHeadDim + 3 * 32 + 17] = -120.0f;
   }
-  // Exercise zero-block (0.0f) and FP16 scale underflow (1e-7f -> scale_h == 0.0f -> inv == 0.0f, zero NaN/Inf).
+  // Exercise zero-block (0.0f), constant non-zero block (-3.25f), and FP16 scale underflow (1e-7f).
   for (int i = 0; i < kQsaQ8GroupSize; ++i) {
     h_v[(size_t)1 * kQsaKvWidth + 0 * kHeadDim + 5 * kQsaQ8GroupSize + i] = 0.0f;
+    h_v[(size_t)1 * kQsaKvWidth + 0 * kHeadDim + 7 * kQsaQ8GroupSize + i] = -3.25f;
     h_v[(size_t)1 * kQsaKvWidth + 1 * kHeadDim + 6 * kQsaQ8GroupSize + i] = 1e-7f;
   }
 
-  // Run FP16 prep (to get exact normed+RoPEd K) and Q8 prep on identical inputs.
+  // Run FP16, Q8, and Q8-Q4_1 prep on identical inputs.
   float* d_k = AllocCopy(h_k);
   float* d_v = AllocCopy(h_v);
   float* d_qn = AllocCopy(h_qn);
@@ -211,9 +294,10 @@ int TestPrepQuantAndOutlierIsolation() {
   auto run_prep = [&](int kvl) {
     float* d_q = AllocCopy(h_q);
     float* d_idx = AllocCopy(h_idx);
-    const size_t kv_bytes = (size_t)ctx * KvqPositionBytes(kvl);
-    uint8_t* d_ck = AllocZero<uint8_t>(kv_bytes);
-    uint8_t* d_cv = AllocZero<uint8_t>(kv_bytes);
+    const size_t k_bytes = (size_t)ctx * KvqKPositionBytes(kvl);
+    const size_t v_bytes = (size_t)ctx * KvqVPositionBytes(kvl);
+    uint8_t* d_ck = AllocZero<uint8_t>(k_bytes);
+    uint8_t* d_cv = AllocZero<uint8_t>(v_bytes);
     float* d_raw = AllocZero<float>((size_t)kQsaRawSlots * kIdxDim);
     uint8_t* d_pool = AllocZero<uint8_t>(QsaPoolBytes(ctx, false));
 
@@ -223,13 +307,15 @@ int TestPrepQuantAndOutlierIsolation() {
     a.c = QsaCache{reinterpret_cast<__half*>(d_ck), reinterpret_cast<__half*>(d_cv),
                    d_raw, reinterpret_cast<QsaPoolElem*>(d_pool), kQsaRawSlots, false, kvl};
     a.pos0 = pos0; a.R = R; a.rope = d_rope;
-    if (kvl == kQsaKvLayoutQ8)
+    if (kvl == kQsaKvLayoutQ8Q4_1)
+      QsaPrepKernel<QsaArgs, 0, false, true, false, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+    else if (kvl == kQsaKvLayoutQ8)
       QsaPrepKernel<QsaArgs, 0, false, true, false, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, R), 256>>>(a);
     else
       QsaPrepKernel<QsaArgs, 0, false, true, false, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, R), 256>>>(a);
     HIP_OK(hipDeviceSynchronize());
-    auto out_k = CopyBack(d_ck, kv_bytes);
-    auto out_v = CopyBack(d_cv, kv_bytes);
+    auto out_k = CopyBack(d_ck, k_bytes);
+    auto out_v = CopyBack(d_cv, v_bytes);
     HIP_OK(hipFree(d_q)); HIP_OK(hipFree(d_idx));
     HIP_OK(hipFree(d_ck)); HIP_OK(hipFree(d_cv));
     HIP_OK(hipFree(d_raw)); HIP_OK(hipFree(d_pool));
@@ -238,6 +324,7 @@ int TestPrepQuantAndOutlierIsolation() {
 
   auto [k_fp16_raw, v_fp16_raw] = run_prep(kQsaKvLayoutFp16);
   auto [k_q8_raw, v_q8_raw] = run_prep(kQsaKvLayoutQ8);
+  auto [k_q84_raw, v_q84_raw] = run_prep(kQsaKvLayoutQ8Q4_1);
   HIP_OK(hipFree(d_k)); HIP_OK(hipFree(d_v));
   HIP_OK(hipFree(d_qn)); HIP_OK(hipFree(d_kn));
   HIP_OK(hipFree(d_iqn)); HIP_OK(hipFree(d_ikn));
@@ -297,10 +384,42 @@ int TestPrepQuantAndOutlierIsolation() {
     }
   }
 
+  // Verify Q8-Q4_1 K matches Q8 K bit-for-bit, and Q4_1 V matches QuantizeHostQ4_1Head bit-for-bit.
+  const int k84_vs_k8_diffs = CountBitDiffs(k_q84_raw, k_q8_raw);
+  int v4_byte_diffs = 0, v4_nonfinite = 0;
+  float v4_clean_max_err = 0.f, v4_const_err = 0.f;
+  for (int r = 0; r < R; ++r) {
+    const int p = pos0 + r;
+    for (int g = 0; g < kKvHeads; ++g) {
+      uint8_t ref[kQsaQ4_1HeadBytes]{};
+      QuantizeHostQ4_1Head(h_v.data() + (size_t)r * kQsaKvWidth + g * kHeadDim, ref);
+      const uint8_t* got = v_q84_raw.data() + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes;
+      for (size_t b = 0; b < kQsaQ4_1HeadBytes; ++b) v4_byte_diffs += (ref[b] != got[b]);
+      const auto* sc = reinterpret_cast<const __half*>(got + kQsaQ4_1ScaleOffset);
+      const auto* mn = reinterpret_cast<const __half*>(got + kQsaQ4_1MinOffset);
+      for (int d = 0; d < kHeadDim; ++d) {
+        const uint8_t byte = got[d >> 1];
+        const unsigned q = (d & 1) ? ((byte >> 4) & 15u) : (byte & 15u);
+        const float deq = std::fmaf(static_cast<float>(q), __half2float(sc[d >> 5]), __half2float(mn[d >> 5]));
+        if (!std::isfinite(deq)) ++v4_nonfinite;
+        const float orig = h_v[(size_t)r * kQsaKvWidth + g * kHeadDim + d];
+        const bool outlier_group = (g == 0 && (d >> 5) == 0) || (g == 1 && (d >> 5) == 3);
+        if (r == 1 && g == 0 && (d >> 5) == 7) {
+          v4_const_err = std::max(v4_const_err, std::fabs(deq - (-3.25f)));
+        } else if (!outlier_group) {
+          v4_clean_max_err = std::max(v4_clean_max_err, std::fabs(deq - orig));
+        }
+      }
+    }
+  }
+
   const bool ok = (v_byte_diffs == 0) && (nonfinite == 0) && (v_non_outlier_max_err < 0.01f) &&
-                  (v_outlier_rel_err < 0.01f) && (k_rope_max_err < 0.05f) && (k_nope_max_err < 0.05f);
-  std::printf("[prep+outlier+underflow] v_byte_diffs=%d nonfinite=%d v_clean_max_err=%.5f v_outlier_rel=%.5f k_rope_err=%.5f k_nope_err=%.5f %s\n",
-              v_byte_diffs, nonfinite, v_non_outlier_max_err, v_outlier_rel_err, k_rope_max_err, k_nope_max_err,
+                  (v_outlier_rel_err < 0.01f) && (k_rope_max_err < 0.05f) && (k_nope_max_err < 0.05f) &&
+                  (k84_vs_k8_diffs == 0) && (v4_byte_diffs == 0) && (v4_nonfinite == 0) &&
+                  (v4_const_err == 0.f) && (v4_clean_max_err < 0.08f);
+  std::printf("[prep+outlier+underflow] q8_v_diffs=%d q4_v_diffs=%d k84_k8=%d nf=%d/%d v8_err=%.5f v4_err=%.5f v4_const=%.5f k_rope=%.5f %s\n",
+              v_byte_diffs, v4_byte_diffs, k84_vs_k8_diffs, nonfinite, v4_nonfinite,
+              v_non_outlier_max_err, v4_clean_max_err, v4_const_err, k_rope_max_err,
               ok ? "OK" : "FAIL");
   return ok ? 0 : 1;
 }
@@ -335,17 +454,21 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
   for (float& x : h_raw) x = u(rng);
   PopulatePool(h_pool, pool_bf16, rng);
 
-  // Fill prior KV cache [0..pos0) in target layout (and matching dequantized FP16 copy for kvl=1 reference).
-  const size_t kv_bytes = (size_t)ctx * KvqPositionBytes(kvl);
-  std::vector<uint8_t> h_ck(kv_bytes), h_cv(kv_bytes);
-  if (kvl == kQsaKvLayoutQ8) {
+  // Fill prior KV cache [0..pos0) in target layout (separate K/V byte sizes for hybrid layouts).
+  const size_t k_bytes = (size_t)ctx * KvqKPositionBytes(kvl);
+  const size_t v_bytes = (size_t)ctx * KvqVPositionBytes(kvl);
+  std::vector<uint8_t> h_ck(k_bytes), h_cv(v_bytes);
+  if (kvl == kQsaKvLayoutQ8 || kvl == kQsaKvLayoutQ8Q4_1) {
     std::vector<float> tmp(kHeadDim);
     for (int p = 0; p < ctx; ++p) {
       for (int g = 0; g < kKvHeads; ++g) {
         for (float& x : tmp) x = u(rng) * 0.5f;
         QuantizeHostQ8Head(tmp.data(), h_ck.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes);
         for (float& x : tmp) x = u(rng) * 0.5f;
-        QuantizeHostQ8Head(tmp.data(), h_cv.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes);
+        if (kvl == kQsaKvLayoutQ8Q4_1)
+          QuantizeHostQ4_1Head(tmp.data(), h_cv.data() + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes);
+        else
+          QuantizeHostQ8Head(tmp.data(), h_cv.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes);
       }
     }
   } else {
@@ -391,7 +514,9 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
     a.pos0 = pos0; a.R = R; a.rope = d_rope;
 
     if (!fused) {
-      if (kvl == kQsaKvLayoutQ8)
+      if (kvl == kQsaKvLayoutQ8Q4_1)
+        QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+      else if (kvl == kQsaKvLayoutQ8)
         QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, R), 256>>>(a);
       else
         QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, R), 256>>>(a);
@@ -409,7 +534,10 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
           HIP_OK(hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), hipMemcpyHostToDevice));
           HIP_OK(hipMemcpy(d_pool, h_pool.data(), h_pool.size(), hipMemcpyHostToDevice));
         }
-        if (kvl == kQsaKvLayoutQ8) {
+        if (kvl == kQsaKvLayoutQ8Q4_1) {
+          if (pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+          else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+        } else if (kvl == kQsaKvLayoutQ8) {
           if (pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, R), 256>>>(a);
           else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, R), 256>>>(a);
         } else {
@@ -417,7 +545,9 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
           else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, R), 256>>>(a);
         }
         if ((pos0 + 1) / 4 > kSelBlocks) LaunchQsaSelect(a, d_scratch);
-        if (kvl == kQsaKvLayoutQ8) {
+        if (kvl == kQsaKvLayoutQ8Q4_1) {
+          QsaAttnTailKernel<kQsaKvLayoutQ8Q4_1><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, d_scratch, d_sync);
+        } else if (kvl == kQsaKvLayoutQ8) {
           QsaAttnTailKernel<kQsaKvLayoutQ8><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, d_scratch, d_sync);
         } else {
           QsaAttnTailKernel<kQsaKvLayoutFp16><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, d_scratch, d_sync);
@@ -427,8 +557,8 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
     HIP_OK(hipDeviceSynchronize());
     out_xh = CopyBack(d_xh, (size_t)R * kQsaOutWidth);
     out_ctx = CopyBack(d_ctx, (size_t)R * kQHeads * kHeadDim);
-    out_ck = CopyBack(d_ck, kv_bytes);
-    out_cv = CopyBack(d_cv, kv_bytes);
+    out_ck = CopyBack(d_ck, k_bytes);
+    out_cv = CopyBack(d_cv, v_bytes);
     out_q_normed = CopyBack(d_q, (size_t)R * kQsaQWidth);
     out_nsel = CopyBack(d_nsel, R);
     out_sel = CopyBack(d_sel, (size_t)R * kSelBlocks);
@@ -459,12 +589,14 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
     d_cv = CountBitDiffs(cv0, cv1);
   }
 
-  // For kvl == 1, also compare Q8 decode attention against FP16 decode attention on the EXACT dequantized K/V!
-  ErrStats ref_err{};
-  if (kvl == kQsaKvLayoutQ8) {
+  // For quantized layouts, compare decode attention against FP16 on the EXACT dequantized K/V,
+  // and for Q8-Q4_1 also verify PackedOffset=false (direct fmaf) matches PackedOffset=true.
+  ErrStats ref_err{}, direct_err{};
+  if (kvl == kQsaKvLayoutQ8 || kvl == kQsaKvLayoutQ8Q4_1) {
     std::vector<__half> deq_k, deq_v;
     DequantQ8BufferToHalf(ck0, ctx, deq_k);
-    DequantQ8BufferToHalf(cv0, ctx, deq_v);
+    if (kvl == kQsaKvLayoutQ8Q4_1) DequantQ4_1BufferToHalf(cv0, ctx, deq_v);
+    else DequantQ8BufferToHalf(cv0, ctx, deq_v);
     float* d_q = AllocCopy(qn0);
     __half* d_dk = AllocCopy(deq_k);
     __half* d_dv = AllocCopy(deq_v);
@@ -483,6 +615,23 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
     HIP_OK(hipDeviceSynchronize());
     auto ctx_ref = CopyBack(d_ctx, (size_t)R * kQHeads * kHeadDim);
     ref_err = CompareFloats(ctx0, ctx_ref);
+
+    if (kvl == kQsaKvLayoutQ8Q4_1) {
+      uint8_t* d_qk = AllocCopy(ck0);
+      uint8_t* d_qv = AllocCopy(cv0);
+      HIP_OK(hipMemset(d_ctx, 0, (size_t)R * kQHeads * kHeadDim * sizeof(float)));
+      QsaArgs dir = ref;
+      dir.c.k = reinterpret_cast<__half*>(d_qk);
+      dir.c.v = reinterpret_cast<__half*>(d_qv);
+      dir.c.kv_layout = kQsaKvLayoutQ8Q4_1;
+      QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8Q4_1, false><<<dim3(kKvHeads, R, kQsaSplits), kQsaGqa * 32>>>(dir, d_scratch);
+      QsaMergeKernel<<<dim3(kQHeads, R), 256>>>(dir, d_scratch);
+      HIP_OK(hipDeviceSynchronize());
+      auto ctx_dir = CopyBack(d_ctx, (size_t)R * kQHeads * kHeadDim);
+      direct_err = CompareFloats(ctx0, ctx_dir);
+      HIP_OK(hipFree(d_qk)); HIP_OK(hipFree(d_qv));
+    }
+
     HIP_OK(hipFree(d_q)); HIP_OK(hipFree(d_dk)); HIP_OK(hipFree(d_dv));
     HIP_OK(hipFree(d_sel)); HIP_OK(hipFree(d_nsel)); HIP_OK(hipFree(d_xh));
     HIP_OK(hipFree(d_ctx)); HIP_OK(hipFree(d_scratch));
@@ -493,16 +642,17 @@ int TestDecodeParity(int R, int pos0, bool pool_bf16, bool with_suh, int kvl, ui
   HIP_OK(hipFree(d_k)); HIP_OK(hipFree(d_v));
 
   const bool ok = (d_xh == 0 && d_ctx == 0 && d_ck == 0 && d_cv == 0 && sync_nz == 0 &&
-                   ref_err.max_abs < 1e-3f && ref_err.rms < 2e-4);
-  std::printf("[decode kvl=%d R=%d pos0=%4d bf16=%d suh=%d] tail_diff=(xh:%d ctx:%d ck:%d cv:%d sync:%d) ref=(max:%.2e rms:%.2e) %s\n",
+                   ref_err.max_abs < 1e-3f && ref_err.rms < 2e-4 &&
+                   direct_err.max_abs < 1e-4f && direct_err.rms < 2e-5);
+  std::printf("[decode kvl=%d R=%d pos0=%4d bf16=%d suh=%d] tail_diff=(xh:%d ctx:%d ck:%d cv:%d sync:%d) ref=(max:%.2e rms:%.2e) dir=(max:%.2e) %s\n",
               kvl, R, pos0, int(pool_bf16), int(with_suh), d_xh, d_ctx, d_ck, d_cv, sync_nz,
-              ref_err.max_abs, ref_err.rms, ok ? "OK" : "FAIL");
+              ref_err.max_abs, ref_err.rms, direct_err.max_abs, ok ? "OK" : "FAIL");
   return ok ? 0 : 1;
 }
 
-// Test 3: Prefill Flash (dense & sparse, LO=false/true), UnionFlash, UnionStage, UnionStage8 with KvLayout=1
-// verified bit-for-bit against FP16 prefill kernels on host-dequantized FP16 K/V, AND against Q8 decode.
-int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
+// Test 3: Prefill Flash (dense & sparse, LO=false/true), UnionFlash, UnionStage, UnionStage8 with KvLayout=1 or 5
+// verified bit-for-bit against FP16 prefill kernels on host-dequantized FP16 K/V, AND against decode.
+int TestPrefillParity(int R, int pos0, bool with_suh, int kvl, uint32_t seed) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<float> u(-1.f, 1.f);
   std::uniform_real_distribution<float> us(0.5f, 1.5f);
@@ -511,7 +661,8 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
   const int sstride = std::max(kSelBlocks + 16, (ctx + 3) / 4);
   const int raw_slots = kQsaRawSlots;
   const bool pool_bf16 = true;
-  const size_t kv_q8_bytes = (size_t)ctx * kQsaQ8PosBytes;
+  const size_t k_bytes = (size_t)ctx * KvqKPositionBytes(kvl);
+  const size_t v_bytes = (size_t)ctx * KvqVPositionBytes(kvl);
 
   std::vector<float> h_q((size_t)R * kQsaQWidth), h_k((size_t)R * kQsaKvWidth), h_v((size_t)R * kQsaKvWidth);
   std::vector<float> h_idx((size_t)R * kQsaIdxWidth);
@@ -519,7 +670,7 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
   std::vector<__half> h_suh(kQsaOutWidth);
   std::vector<float> h_raw((size_t)raw_slots * kIdxDim);
   std::vector<uint8_t> h_pool(QsaPoolBytes(ctx, pool_bf16));
-  std::vector<uint8_t> h_ck_q8(kv_q8_bytes), h_cv_q8(kv_q8_bytes);
+  std::vector<uint8_t> h_ck_q8(k_bytes), h_cv_q8(v_bytes);
 
   for (float& x : h_q) x = u(rng);
   for (float& x : h_k) x = u(rng);
@@ -539,11 +690,14 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
       for (float& x : tmp) x = u(rng) * 0.5f;
       QuantizeHostQ8Head(tmp.data(), h_ck_q8.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes);
       for (float& x : tmp) x = u(rng) * 0.5f;
-      QuantizeHostQ8Head(tmp.data(), h_cv_q8.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes);
+      if (kvl == kQsaKvLayoutQ8Q4_1)
+        QuantizeHostQ4_1Head(tmp.data(), h_cv_q8.data() + ((size_t)p * kKvHeads + g) * kQsaQ4_1HeadBytes);
+      else
+        QuantizeHostQ8Head(tmp.data(), h_cv_q8.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes);
     }
   }
 
-  // Run LaunchQsaPrefillCache + QsaPrefillQueryKernel + LaunchQsaPrefillSelect on Q8 cache once.
+  // Run LaunchQsaPrefillCache + QsaPrefillQueryKernel + LaunchQsaPrefillSelect on quantized cache once.
   float* d_q = AllocCopy(h_q); float* d_k = AllocCopy(h_k); float* d_v = AllocCopy(h_v);
   float* d_idx = AllocCopy(h_idx);
   float* d_qn = AllocCopy(h_qn); float* d_kn = AllocCopy(h_kn);
@@ -569,7 +723,7 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
   qa.q = d_q; qa.k = d_k; qa.v = d_v; qa.idx = d_idx;
   qa.q_norm1 = d_qn; qa.k_norm1 = d_kn; qa.iq_norm1 = d_iqn; qa.ik_norm1 = d_ikn;
   qa.c = QsaCache{reinterpret_cast<__half*>(d_ck_q8), reinterpret_cast<__half*>(d_cv_q8),
-                  d_raw, reinterpret_cast<QsaPoolElem*>(d_pool), raw_slots, pool_bf16, kQsaKvLayoutQ8};
+                  d_raw, reinterpret_cast<QsaPoolElem*>(d_pool), raw_slots, pool_bf16, kvl};
   qa.scores = d_scores; qa.sstride = sstride; qa.sel = d_sel; qa.nsel = d_nsel;
   qa.suh_o = d_suh; qa.xh_o = d_xh; qa.pos0 = pos0; qa.R = R; qa.rope = d_rope;
 
@@ -581,12 +735,13 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
   LaunchQsaPrefillSelect(qa, d_sel_scratch, d_ctx, nullptr);
   HIP_OK(hipDeviceSynchronize());
 
-  // Dequantize the post-cache Q8 K/V to FP16 so we can run the FP16 prefill kernels on IDENTICAL values!
-  auto post_ck_q8 = CopyBack(d_ck_q8, kv_q8_bytes);
-  auto post_cv_q8 = CopyBack(d_cv_q8, kv_q8_bytes);
+  // Dequantize the post-cache quantized K/V to FP16 so we can run the FP16 prefill kernels on IDENTICAL values!
+  auto post_ck_q8 = CopyBack(d_ck_q8, k_bytes);
+  auto post_cv_q8 = CopyBack(d_cv_q8, v_bytes);
   std::vector<__half> h_ck_fp16, h_cv_fp16;
   DequantQ8BufferToHalf(post_ck_q8, ctx, h_ck_fp16);
-  DequantQ8BufferToHalf(post_cv_q8, ctx, h_cv_fp16);
+  if (kvl == kQsaKvLayoutQ8Q4_1) DequantQ4_1BufferToHalf(post_cv_q8, ctx, h_cv_fp16);
+  else DequantQ8BufferToHalf(post_cv_q8, ctx, h_cv_fp16);
   __half* d_ck_fp16 = AllocCopy(h_ck_fp16);
   __half* d_cv_fp16 = AllocCopy(h_cv_fp16);
 
@@ -611,8 +766,8 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
     const int diffs = CountBitDiffs(got, ref);
     const auto err = CompareFloats(got, ref);
     const bool ok = (diffs == 0);
-    std::printf("[prefill %s R=%d pos0=%d suh=%d] bit_diffs=%d max=%.2e %s\n",
-                name, R, pos0, int(with_suh), diffs, err.max_abs, ok ? "OK" : "FAIL");
+    std::printf("[prefill kvl=%d %s R=%d pos0=%d suh=%d] bit_diffs=%d max=%.2e %s\n",
+                kvl, name, R, pos0, int(with_suh), diffs, err.max_abs, ok ? "OK" : "FAIL");
     if (!ok) ++failures;
   };
 
@@ -628,8 +783,8 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
     const int diffs = CountBitDiffs(got, ref);
     const auto err = CompareHalfs(got, ref);
     const bool ok = (diffs == 0);
-    std::printf("[prefill %s R=%d pos0=%d suh=%d] bit_diffs=%d max=%.2e %s\n",
-                name, R, pos0, int(with_suh), diffs, err.max_abs, ok ? "OK" : "FAIL");
+    std::printf("[prefill kvl=%d %s R=%d pos0=%d suh=%d] bit_diffs=%d max=%.2e %s\n",
+                kvl, name, R, pos0, int(with_suh), diffs, err.max_abs, ok ? "OK" : "FAIL");
     if (!ok) ++failures;
   };
 
@@ -668,14 +823,17 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
     uint8_t* d_cv_tmp = AllocCopy(post_cv_q8);
     da.c.k = reinterpret_cast<__half*>(d_ck_tmp);
     da.c.v = reinterpret_cast<__half*>(d_cv_tmp);
-    QsaPrepKernel<QsaArgs, 0, false, true, true, false, kQsaKvLayoutQ8><<<dim3(kQHeads, R), 256>>>(da);
+    if (kvl == kQsaKvLayoutQ8Q4_1)
+      QsaPrepKernel<QsaArgs, 0, false, true, true, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQHeads, R), 256>>>(da);
+    else
+      QsaPrepKernel<QsaArgs, 0, false, true, true, false, kQsaKvLayoutQ8><<<dim3(kQHeads, R), 256>>>(da);
     LaunchQsaAttn(da, d_dec_scratch);
     HIP_OK(hipDeviceSynchronize());
     auto dec_ctx = CopyBack(d_dec_ctx, ctx_n);
     const auto err = CompareFloats(pf_ctx, dec_ctx);
     const bool ok = err.max_abs < 5e-3f && err.rms < 5e-4;
-    std::printf("[prefill-vs-decode Q8 R=%d pos0=%d] max=%.2e rms=%.2e %s\n",
-                R, pos0, err.max_abs, err.rms, ok ? "OK" : "FAIL");
+    std::printf("[prefill-vs-decode kvl=%d R=%d pos0=%d] max=%.2e rms=%.2e %s\n",
+                kvl, R, pos0, err.max_abs, err.rms, ok ? "OK" : "FAIL");
     if (!ok) ++failures;
     HIP_OK(hipFree(d_q_dec)); HIP_OK(hipFree(d_dec_ctx)); HIP_OK(hipFree(d_dec_scratch));
     HIP_OK(hipFree(d_ck_tmp)); HIP_OK(hipFree(d_cv_tmp));
@@ -694,28 +852,105 @@ int TestPrefillParity(int R, int pos0, bool with_suh, uint32_t seed) {
   return failures;
 }
 
+// Microbenchmark: compare decode QsaGqaSplitKernel (FP16 vs Q8 vs Q8-Q4_1 Packed vs Q8-Q4_1 Direct)
+// and prefill QsaUnionStage8Kernel (FP16 vs Q8 vs Q8-Q4_1) at realistic Qwen4 shapes.
+void RunMicroBench() {
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+  const int pos0 = 16384;
+  for (int R : {1, 4, 16}) {
+    const int ctx = pos0 + R + 16;
+    std::vector<float> h_q((size_t)R * kQsaQWidth);
+    for (float& x : h_q) x = u(rng);
+    std::vector<int> h_sel((size_t)R * kSelBlocks), h_nsel(R, kSelBlocks);
+    for (int r = 0; r < R; ++r) {
+      for (int b = 0; b < kSelBlocks; ++b) h_sel[(size_t)r * kSelBlocks + b] = (b * 7 + r) % (pos0 / 4);
+    }
+    float* d_q = AllocCopy(h_q);
+    int* d_sel = AllocCopy(h_sel);
+    int* d_nsel = AllocCopy(h_nsel);
+    float* d_scratch = AllocZero<float>(QsaScratchFloats(R));
+    uint8_t* d_k = AllocZero<uint8_t>((size_t)ctx * 1024);
+    uint8_t* d_v = AllocZero<uint8_t>((size_t)ctx * 1024);
+    QsaArgs a{};
+    a.q = d_q; a.sel = d_sel; a.nsel = d_nsel; a.pos0 = pos0; a.R = R;
+    a.c = QsaCache{reinterpret_cast<__half*>(d_k), reinterpret_cast<__half*>(d_v), nullptr, nullptr, kQsaRawSlots, true, 0};
+
+    auto bench_fn = [&](const char* label, auto launch) {
+      hipEvent_t e0, e1;
+      HIP_OK(hipEventCreate(&e0));
+      HIP_OK(hipEventCreate(&e1));
+      for (int i = 0; i < 10; ++i) launch();
+      HIP_OK(hipDeviceSynchronize());
+      constexpr int kIters = 100;
+      HIP_OK(hipEventRecord(e0));
+      for (int i = 0; i < kIters; ++i) launch();
+      HIP_OK(hipEventRecord(e1));
+      HIP_OK(hipEventSynchronize(e1));
+      float ms = 0.f;
+      HIP_OK(hipEventElapsedTime(&ms, e0, e1));
+      std::printf("[bench decode R=%2d pos0=%d] %-20s %.2f us/call\n", R, pos0, label, (ms * 1000.f) / kIters);
+      HIP_OK(hipEventDestroy(e0));
+      HIP_OK(hipEventDestroy(e1));
+    };
+
+    const dim3 grid(kKvHeads, R, kQsaSplits);
+    bench_fn("fp16", [&] { QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutFp16><<<grid, kQsaGqa * 32>>>(a, d_scratch); });
+    bench_fn("q8", [&] { QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8><<<grid, kQsaGqa * 32>>>(a, d_scratch); });
+    bench_fn("q8-q4_1_packed", [&] { QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8Q4_1, true><<<grid, kQsaGqa * 32>>>(a, d_scratch); });
+    bench_fn("q8-q4_1_direct", [&] { QsaGqaSplitKernel<QsaArgs, kQsaKvLayoutQ8Q4_1, false><<<grid, kQsaGqa * 32>>>(a, d_scratch); });
+    HIP_OK(hipFree(d_q)); HIP_OK(hipFree(d_sel)); HIP_OK(hipFree(d_nsel));
+    HIP_OK(hipFree(d_scratch)); HIP_OK(hipFree(d_k)); HIP_OK(hipFree(d_v));
+  }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "--bench") {
+    RunMicroBench();
+    return 0;
+  }
   int failures = 0;
   failures += TestUnpackPairs();
+  failures += TestUnpackQ4_1Pairs();
   failures += TestPrepQuantAndOutlierIsolation();
-  // Compare unfused Q8 for R=1..4 and the single-row fused tail for both layouts.
+  // Compare unfused Q8 for R=1..4 and the single-row fused tail for all layouts.
   failures += TestDecodeParity(1, 2503, false, true, kQsaKvLayoutQ8, 106);
   failures += TestDecodeParity(1, 30, true, true, kQsaKvLayoutQ8, 101);
   failures += TestDecodeParity(2, 31, true, false, kQsaKvLayoutQ8, 102);
   failures += TestDecodeParity(3, 2046, false, true, kQsaKvLayoutQ8, 103);
   failures += TestDecodeParity(4, 2500, true, true, kQsaKvLayoutQ8, 104);
   failures += TestDecodeParity(4, 2500, false, false, kQsaKvLayoutQ8, 105);
+  // Hybrid Q8 K / Q4_1 V decode parity (R=1..4, dense/sparse, boundary 127/128/129 & 2047/2048/2049, tail + direct).
+  failures += TestDecodeParity(1, 127, true, true, kQsaKvLayoutQ8Q4_1, 401);
+  failures += TestDecodeParity(1, 128, true, false, kQsaKvLayoutQ8Q4_1, 402);
+  failures += TestDecodeParity(1, 129, false, true, kQsaKvLayoutQ8Q4_1, 403);
+  failures += TestDecodeParity(1, 2047, true, true, kQsaKvLayoutQ8Q4_1, 404);
+  failures += TestDecodeParity(1, 2048, true, true, kQsaKvLayoutQ8Q4_1, 405);
+  failures += TestDecodeParity(1, 2049, false, true, kQsaKvLayoutQ8Q4_1, 406);
+  failures += TestDecodeParity(2, 31, true, false, kQsaKvLayoutQ8Q4_1, 407);
+  failures += TestDecodeParity(3, 2046, false, true, kQsaKvLayoutQ8Q4_1, 408);
+  failures += TestDecodeParity(4, 2500, true, true, kQsaKvLayoutQ8Q4_1, 409);
   // Decode FP16 bit-exactness regression check (R=1..4).
   failures += TestDecodeParity(1, 2500, true, true, kQsaKvLayoutFp16, 201);
   failures += TestDecodeParity(1, 30, false, false, kQsaKvLayoutFp16, 202);
   // Prefill Q8 parity (dense <= 2048 and sparse > 2048, suh on/off).
-  failures += TestPrefillParity(16, 64, true, 301);
-  failures += TestPrefillParity(16, 2500, true, 302);
-  failures += TestPrefillParity(16, 2500, false, 303);
-  // A partial final tile leaves an odd key without a partner for the Q8 transpose.
-  failures += TestPrefillParity(9, 2048, true, 304);
+  failures += TestPrefillParity(16, 64, true, kQsaKvLayoutQ8, 301);
+  failures += TestPrefillParity(16, 2500, true, kQsaKvLayoutQ8, 302);
+  failures += TestPrefillParity(16, 2500, false, kQsaKvLayoutQ8, 303);
+  failures += TestPrefillParity(9, 2048, true, kQsaKvLayoutQ8, 304);
+  // Prefill Q8-Q4_1 parity: dense, sparse, partial tiles, 127/128/129 and 2047/2048/2049 boundary rows.
+  failures += TestPrefillParity(16, 64, true, kQsaKvLayoutQ8Q4_1, 501);
+  failures += TestPrefillParity(16, 2500, true, kQsaKvLayoutQ8Q4_1, 502);
+  failures += TestPrefillParity(16, 2500, false, kQsaKvLayoutQ8Q4_1, 503);
+  failures += TestPrefillParity(9, 2048, true, kQsaKvLayoutQ8Q4_1, 504);
+  failures += TestPrefillParity(127, 0, true, kQsaKvLayoutQ8Q4_1, 505);
+  failures += TestPrefillParity(128, 1, true, kQsaKvLayoutQ8Q4_1, 506);
+  failures += TestPrefillParity(129, 2, true, kQsaKvLayoutQ8Q4_1, 507);
+  failures += TestPrefillParity(17, 2047, true, kQsaKvLayoutQ8Q4_1, 508);
+  failures += TestPrefillParity(17, 2048, true, kQsaKvLayoutQ8Q4_1, 509);
+  failures += TestPrefillParity(17, 2049, true, kQsaKvLayoutQ8Q4_1, 510);
   if (failures) {
     std::fprintf(stderr, "qsa_kv_quant_test: %d FAILED\n", failures);
     return 1;
