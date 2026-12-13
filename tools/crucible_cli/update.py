@@ -4,11 +4,9 @@
 
   1. Name the release once. The tag comes from --tag or from the newest `vX.Y.Z` tag of the repository list. The commit of
      that tag is read at the same time and pinned: the clone and the release manifest must show the same commit.
-  2. Download SHA256SUMS, the manifest and the engine. Check the sha256 of every file against SHA256SUMS. Unpack the engine
-     with a size limit and check its sha256 against the manifest. The engine is never run. Nothing of the new release runs
-     before every check passed, and a bad or partial file ends the update with no change.
-  3. Clone the tag into a staging folder next to the install folder (same file system). A release engine goes in place with
-     its release.json; a source build install runs make in the staging folder. The live tree is not touched.
+  2. Clone the tag next to the install folder. Check its commit and history before staging any release files.
+  3. For a release install, check SHA256SUMS and verify the archive and all five files in private staging.
+     For a source install, run make in the staging folder. The live tree is not touched.
   4. Only then stop the server. A journal file records what must be undone. The folders that are not in git (the work folder,
      the venv, the models, your own files) move to the staging tree, and one atomic exchange (renameat2 RENAME_EXCHANGE)
      puts the new tree in place. The old tree is then in the staging folder.
@@ -25,9 +23,9 @@ Exit codes of uninstall: 0 done or nothing removed, 1 the service did not stop (
 import ctypes
 import errno
 import fcntl
-import gzip
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -36,22 +34,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import packs, release, rocm, service, settings as settings_mod, state_root, steps
+from . import bundle, packs, release, rocm, service, settings as settings_mod, state_root, steps
 from .files import SYSTEM_PREFIXES, OutsideRoots, Sandbox
 
-ARCH = "gfx1151"
-ROCM_SERIES = "10.2"
-SERIES = (ROCM_SERIES, "10.1", "7.2")  # the series words that update accepts, preferred first (ROCm 10.2, 10.1, 7.2)
 REPO_URL_DEFAULT = "https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT = "https://github.com/jaedync/crucible-strix-halo/releases/download"
 TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
-HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
-VERSION_RE = re.compile(r"^([0-9]+(\.[0-9]+)*)?$")
-LIB_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
-MAX_SMALL_BYTES = 1 << 20        # SHA256SUMS and the manifest
-MAX_DOWNLOAD_BYTES = 3 << 30     # the compressed engine
-MAX_ENGINE_BYTES = 4 << 30       # the unpacked engine
+MAX_DOWNLOAD_BYTES = 3 << 30
 MIN_FREE_BYTES = 2 << 30
 FLUSH_SECONDS = 85               # the longest save of conversation states at a stop
 KEEP_OUT = frozenset({".git", "build", "__pycache__"})   # top-level names that never move to the new tree
@@ -91,38 +81,6 @@ def crash_point(name):
     """A seam for the tests: they raise here to simulate a kill. It does nothing in a real run."""
 
 
-def asset_stem(tag, series=ROCM_SERIES):
-    return f"crucible-engine-{tag}-{ARCH}-rocm{series}-linux-x86_64"
-
-
-def qwen4_asset_stem(tag, series=ROCM_SERIES):
-    return f"crucible-qwen4-{tag}-{ARCH}-rocm{series}-linux-x86_64"
-
-
-def server_asset_name(tag):
-    return f"crucible-{tag}-linux-x86_64.gz"
-
-
-def plugin_asset_name(family, tag, series=ROCM_SERIES):
-    return f"libcrucible_{family}-{tag}-{ARCH}-rocm{series}-linux-x86_64.so.gz"
-
-
-def sums_has(text, name):
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1].removeprefix("*") == name:
-            return True
-    return False
-
-
-def pick_series(sums_text, tag):
-    """The ROCm series of the engine files of TAG: the first word of SERIES whose manifest name SHA256SUMS lists, else
-    ROCM_SERIES (the download then names the missing file). Prefers rocm10.2, and accepts older rocm10.1 and rocm7.2
-    releases so upgrades and rollbacks across the compiler transition work without interruption."""
-    names = {line.split()[-1].removeprefix("*") for line in sums_text.splitlines() if len(line.split()) == 2}
-    return next((s for s in SERIES if f"{asset_stem(tag, s)}.needs" in names), ROCM_SERIES)
-
-
 def vkey(tag):
     return tuple(int(x) for x in tag[1:].split("."))
 
@@ -144,26 +102,6 @@ def parse_tags(text):
             tags[name] = sha
     newest = max(tags, key=vkey) if tags else None
     return {"tags": tags, "newest": newest}
-
-
-def sums_hash(text, name):
-    """The sha256 that SHA256SUMS lists for NAME. Refuses a missing name, two different hashes and a bad hash."""
-    found = set()
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        file = parts[1][1:] if parts[1].startswith("*") else parts[1]
-        if file == name:
-            found.add(parts[0])
-    if not found:
-        raise CheckFailed(f"{name} is not listed in SHA256SUMS.")
-    if len(found) > 1:
-        raise CheckFailed(f"SHA256SUMS lists {name} with different hashes.")
-    want = found.pop()
-    if not HEX64.match(want):
-        raise CheckFailed(f"SHA256SUMS has a bad line for {name}.")
-    return want
 
 
 def sha256_file(path):
@@ -404,10 +342,9 @@ class Update:
             if verdict:
                 say(verdict)
                 return EXIT_OK
-            engine = self.get_release(work, target, target_commit) if release_mode else None
             carry = self.carry_list(stage, target)
-            if engine:
-                self.place_engine(stage, engine, target)
+            if release_mode:
+                self.stage_release(work, stage, target, target_commit)
             else:
                 self.build(stage, work)
             pip_req = self.python_change(stage)
@@ -467,126 +404,35 @@ class Update:
     def release_base(self, tag):
         return (self.base_override or f"{RELEASE_BASE_DEFAULT}/{tag}").rstrip("/")
 
-    def get_release(self, work, tag, pinned):
-        """Download and check the release engine of TAG. Returns the unpacked engine path and the manifest."""
-        say = self.say
+    def stage_release(self, work, stage, tag, pinned):
         dl = work / "dl"
-        dl.mkdir()
+        self.box.mkdir(dl)
         base = self.release_base(tag)
-        say(f"Downloading the release files of {tag} ...")
-        try:
-            fetch(f"{base}/SHA256SUMS", dl / "SHA256SUMS", MAX_SMALL_BYTES, self.box)
-            sums_text = (dl / "SHA256SUMS").read_text(errors="replace")
-            series = pick_series(sums_text, tag)
-            stem = asset_stem(tag, series)
-            gz, needs = f"{stem}.gz", f"{stem}.needs"
-            qwen4_gz = f"{qwen4_asset_stem(tag, series)}.gz"
-            server_gz = server_asset_name(tag)
-            fn_plugin_gz = plugin_asset_name("flashnext", tag, series)
-            q4_plugin_gz = plugin_asset_name("qwen4", tag, series)
-            g5_plugin_gz = plugin_asset_name("glm5next", tag, series)
-            i2_plugin_gz = plugin_asset_name("inkling2", tag, series)
-            optional_specs = (
-                ("qwen4", qwen4_gz, "qwen4_binary_sha256", "engine-qwen4", "qwen4 engine"),
-                ("server", server_gz, "server_binary_sha256", "crucible-server", "unified crucible binary"),
-                ("flashnext_plugin", fn_plugin_gz, "flashnext_plugin_sha256", "libcrucible_flashnext.so", "flashnext plugin"),
-                ("qwen4_plugin", q4_plugin_gz, "qwen4_plugin_sha256", "libcrucible_qwen4.so", "qwen4 plugin"),
-                ("glm5next_plugin", g5_plugin_gz, "glm5next_plugin_sha256", "libcrucible_glm5next.so", "glm5next plugin"),
-                ("inkling2_plugin", i2_plugin_gz, "inkling2_plugin_sha256", "libcrucible_inkling2.so", "inkling2 plugin"),
-            )
-            present_optional = [spec for spec in optional_specs if sums_has(sums_text, spec[1])]
-            fetch(f"{base}/{needs}", dl / needs, MAX_SMALL_BYTES, self.box)
-            fetch(f"{base}/{gz}", dl / gz, MAX_DOWNLOAD_BYTES, self.box)
-            for _, opt_gz, _, _, _ in present_optional:
-                fetch(f"{base}/{opt_gz}", dl / opt_gz, MAX_DOWNLOAD_BYTES, self.box)
-        except CheckFailed as exc:
-            raise CheckFailed(f"{exc} To build the engine from source instead, run: ./crucible update --source-build") from None
         sums = dl / "SHA256SUMS"
-        if self.sums_pin and sha256_file(sums) != self.sums_pin:
-            raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
-        text = sums.read_text(errors="replace")
-        check_names = (gz, needs, *(spec[1] for spec in present_optional))
-        for name in check_names:
-            want, have = sums_hash(text, name), sha256_file(dl / name)
-            if want != have:
-                raise CheckFailed(f"The sha256 of {name} does not match SHA256SUMS (expected {want}, got {have}). "
-                                  "The download is bad or partial.")
-            say(f"  sha256 ok: {name}")
-        manifest = self.read_manifest(dl / needs, tag, series)
-        if manifest["commit"] != pinned:
-            raise CheckFailed(f"The commit in the release manifest ({manifest['commit']}) is not the commit of tag {tag} ({pinned}).")
-        present_keys = {spec[0] for spec in present_optional}
-        for key, opt_gz, man_key, _, _ in optional_specs:
-            if man_key in manifest and key not in present_keys:
-                raise CheckFailed(f"The release manifest declares {man_key} but SHA256SUMS omits {opt_gz}.")
-            if key != "qwen4" and key in present_keys and man_key not in manifest:
-                raise CheckFailed(f"SHA256SUMS lists {opt_gz} but the release manifest omits {man_key}.")
-        engine = self.unpack(dl / gz, dl / "engine", manifest["binary_sha256"])
-        say("  engine sha256 ok after unpacking")
-        result = {"path": engine, "manifest": manifest, "asset": gz, "series": series}
-        for key, opt_gz, man_key, out_name, label in present_optional:
-            want_sha = manifest.get(man_key)
-            unpacked = self.unpack(dl / opt_gz, dl / out_name, want_sha)
-            actual_sha = want_sha or sha256_file(unpacked)
-            say(f"  {label} sha256 ok after unpacking")
-            result.update({f"{key}_path": unpacked, f"{key}_asset": opt_gz, f"{key}_sha256": actual_sha})
-        self.check_target(manifest)
-        return result
-
-    def read_manifest(self, path, tag, series=ROCM_SERIES):
-        keys, libs = {}, []
-        for line in path.read_text(errors="replace").splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "need":
-                libs.append(parts[1])
-            elif len(parts) == 2:
-                keys.setdefault(parts[0], parts[1])
-        if keys.get("format") != "1":
-            raise CheckFailed("The release manifest has an unknown format.")
-        if keys.get("tag") != tag:
-            raise CheckFailed(f"The release manifest is for another release ({keys.get('tag')}), not {tag}.")
-        if keys.get("arch") != ARCH:
-            raise CheckFailed(f"The release manifest is for another GPU ({keys.get('arch')}), not {ARCH}.")
-        if keys.get("rocm") != series:   # the word of the manifest must be the series of its file name
-            raise CheckFailed(f"The release manifest is for ROCm {keys.get('rocm')}, not {series}.")
-        if not HEX40.match(keys.get("commit", "")):
-            raise CheckFailed("The release manifest has a bad commit.")
-        if not HEX64.match(keys.get("binary_sha256", "")):
-            raise CheckFailed("The release manifest has a bad engine hash.")
-        for sha_key, label in (
-            ("qwen4_binary_sha256", "qwen4 engine"),
-            ("server_binary_sha256", "server binary"),
-            ("flashnext_plugin_sha256", "flashnext plugin"),
-            ("qwen4_plugin_sha256", "qwen4 plugin"),
-            ("glm5next_plugin_sha256", "glm5next plugin"),
-            ("inkling2_plugin_sha256", "inkling2 plugin"),
-        ):
-            if sha_key in keys and not HEX64.match(keys[sha_key]):
-                raise CheckFailed(f"The release manifest has a bad {label} hash.")
-        for key in ("glibc_min", "glibcxx_min"):
-            if not VERSION_RE.match(keys.get(key, "")):
-                raise CheckFailed(f"The release manifest has a bad {key}.")
-        if any(not LIB_RE.match(lib) for lib in libs):
-            raise CheckFailed("The release manifest names a library with a bad name.")
-        return {**keys, "needs": libs}
-
-    def unpack(self, gz_path, out_path, want_sha=None):
-        h = hashlib.sha256()
-        total = 0
+        archive = dl / bundle.asset_name(tag)
+        self.say(f"Downloading the release files of {tag} ...")
         try:
-            with gzip.open(gz_path, "rb") as src, self.box.open_out(out_path, "wb") as dst:
-                for block in iter(lambda: src.read(1 << 20), b""):
-                    total += len(block)
-                    if total > MAX_ENGINE_BYTES:
-                        raise CheckFailed(f"The unpacked engine is too large (more than {MAX_ENGINE_BYTES} bytes).")
-                    h.update(block)
-                    dst.write(block)
-        except (OSError, EOFError) as exc:
-            raise CheckFailed(f"The engine file could not be unpacked ({exc}).") from None
-        if want_sha is not None and h.hexdigest() != want_sha:
-            raise CheckFailed("The unpacked engine does not match the sha256 in the release manifest.")
-        self.box.chmod(out_path, 0o700)
-        return out_path
+            fetch(f"{base}/SHA256SUMS", sums, 1024, self.box)
+            if self.sums_pin and sha256_file(sums) != self.sums_pin:
+                raise CheckFailed("SHA256SUMS does not match the hash that you pinned with CRUCIBLE_SUMS_SHA256.")
+            digest = bundle.sums_hash(sums.read_bytes(), archive.name)
+            fetch(f"{base}/{archive.name}", archive, MAX_DOWNLOAD_BYTES, self.box)
+            if sha256_file(archive) != digest:
+                raise CheckFailed(f"The SHA-256 of {archive.name} does not match SHA256SUMS.")
+            manifest = bundle.verify(archive, tag, pinned, lambda name: self.box.open_out(dl / name, "xb"))
+        except (CheckFailed, ValueError) as exc:
+            raise CheckFailed(f"{exc} To build from source instead, run: ./crucible update --source-build") from None
+        self.check_target(manifest)
+        build = stage / "build"
+        if build.exists() or build.is_symlink():
+            raise CheckFailed("The release checkout already contains a build folder.")
+        self.box.mkdir(build / "lib")
+        for name in bundle.FILES:
+            self.box.chmod(dl / name, 0o755)
+            self.box.replace(dl / name, bundle.installed_path(build, name))
+        record = {**manifest, "format": 2, "asset": archive.name}
+        self.box.write_json(stage / release.RECORD, record)
+        self.say(f"  Verified {archive.name}, the server and all four plugins.")
 
     def check_target(self, manifest):
         """The libraries and the C library that the engine needs. The engine file is never run; ldd is not used."""
@@ -595,28 +441,42 @@ class Update:
         except (ValueError, OSError):
             libc = ""
         m = re.match(r"glibc ([0-9]+(?:\.[0-9]+)*)", libc)
-        floor = manifest.get("glibc_min", "")
-        if m and floor and tuple(map(int, m.group(1).split("."))) < tuple(map(int, floor.split("."))):
+        floor = manifest["glibc_floor"]
+        if floor and not m:
+            raise CheckFailed(f"Cannot verify glibc on this system. The release needs glibc {floor} or newer.")
+        if floor and tuple(map(int, m.group(1).split("."))) < tuple(map(int, floor.split("."))):
             raise CheckFailed(f"This system has glibc {m.group(1)}. The release engine needs glibc {floor} or newer. "
                               "To build the engine from source instead, run: ./crucible update --source-build")
-        missing = [lib for lib in manifest["needs"] if not self.lib_present(lib)]
+        listing = self.library_list()
+        floor = manifest["glibcxx_floor"]
+        if floor:
+            path = self.find_library("libstdc++.so.6", listing)
+            if not path or b"GLIBCXX_" + floor.encode() + b"\0" not in path.read_bytes():
+                raise CheckFailed(f"The release needs libstdc++ with GLIBCXX_{floor}. Install a newer libstdc++.")
+        missing = [lib for lib in manifest["needs_extra"] if not self.find_library(lib, listing)]
         if missing:
             raise CheckFailed(f"These libraries are missing: {' '.join(missing)}. Install the packages that hold them "
                               "(the install page of your system lists them), then run this again.")
 
-    def lib_present(self, name):
-        listing = ""
+    def library_list(self):
+        # Runner.out contains only the last 400 lines. A normal ldconfig cache can have thousands.
         for exe in (self.host.which("ldconfig"), "/sbin/ldconfig", "/usr/sbin/ldconfig"):
-            if exe and (os.path.exists(exe) or exe == self.host.which("ldconfig")):
-                listing = self.host.runner.run([exe, "-p"], env=dict(self.env)).out
-                break
-        if re.search(r"(?m)^\s*" + re.escape(name) + r"\s", listing):
-            return True
-        rocm = Path(self.host.env.get("ROCM_PATH") or self.host.rocm)
-        dirs = [rocm / "lib", rocm / "lib64"]
+            if exe and os.path.exists(exe):
+                log = io.BytesIO()
+                result = self.host.runner.run([exe, "-p"], env=dict(self.env), log=log)
+                if result.rc == 0:
+                    return log.getvalue().decode(errors="replace")
+        return ""
+
+    def find_library(self, name, listing):
+        hit = re.search(r"(?m)^\s*" + re.escape(name) + r"\s+\(.*?\) => (.+)$", listing)
+        if hit and Path(hit[1]).is_file():
+            return Path(hit[1])
+        rocm_root = Path(self.host.env.get("ROCM_PATH") or self.host.rocm)
+        dirs = [rocm_root / "lib", rocm_root / "lib64"]
         if not listing:
             dirs += [Path(p) for p in ("/usr/lib", "/usr/lib64", "/lib64", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu")]
-        return any((d / name).exists() for d in dirs)
+        return next((d / name for d in dirs if (d / name).is_file()), None)
 
     # staging ----------------------------------------------------------------------------------------------------
     def clone(self, stage, tag, pinned):
@@ -666,35 +526,6 @@ class Update:
             raise CheckFailed(f"Release {tag} has files named {', '.join(clash)}, and you have your own files with the "
                               "same names. Move your files away, then run this again.")
         return carry
-
-    def place_engine(self, stage, engine, tag):
-        eng = stage / "build/engine"
-        self.box.mkdir(eng)
-        self.box.copyfile(engine["path"], eng / "crucible.tmp")
-        self.box.chmod(eng / "crucible.tmp", 0o755)
-        self.box.replace(eng / "crucible.tmp", eng / "crucible")
-        m = engine["manifest"]
-        record = {"format": 1, "tag": tag, "commit": m["commit"], "engine_sha256": m["binary_sha256"], "arch": ARCH,
-                  "rocm": engine.get("series", ROCM_SERIES), "asset": engine["asset"], "glibc_min": m.get("glibc_min", ""),
-                  "glibcxx_min": m.get("glibcxx_min", "")}
-        optional_targets = (
-            ("qwen4", eng / "crucible-qwen4"),
-            ("server", stage / "build/crucible"),
-            ("flashnext_plugin", stage / "build/lib/libcrucible_flashnext.so"),
-            ("qwen4_plugin", stage / "build/lib/libcrucible_qwen4.so"),
-            ("glm5next_plugin", stage / "build/lib/libcrucible_glm5next.so"),
-            ("inkling2_plugin", stage / "build/lib/libcrucible_inkling2.so"),
-        )
-        for key, dst in optional_targets:
-            if engine.get(f"{key}_path"):
-                self.box.mkdir(dst.parent)
-                tmp = dst.with_name(dst.name + ".tmp")
-                self.box.copyfile(engine[f"{key}_path"], tmp)
-                self.box.chmod(tmp, 0o755)
-                self.box.replace(tmp, dst)
-                record[f"{key}_asset"] = engine[f"{key}_asset"]
-                record[f"{key}_sha256"] = engine[f"{key}_sha256"]
-        self.box.write_text(eng / "release.json", json.dumps(record) + "\n")
 
     def build(self, stage, work):
         """Source build install: make in the staging folder. The live tree and the running server are not touched."""

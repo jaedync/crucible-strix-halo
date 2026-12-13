@@ -80,11 +80,15 @@ class MakeTargetTest(unittest.TestCase):
     def dry(self, *args):
         return subprocess.run(["make", "-n", "release-engine", *args], cwd=ROOT, capture_output=True, text=True)
 
-    def test_target_builds_the_engine_then_writes_the_release_files(self):
+    def test_target_packages_only_the_server_and_plugins(self):
         r = self.dry("ROCM_PATH=/opt/rocm-x")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tools/release_engine.py release", r.stdout)
-        self.assertIn("--binary build/engine/crucible", r.stdout)
+        self.assertIn("CRUCIBLE_STATIC_CODECS=1 cargo build", r.stdout)
+        self.assertIn("GPU_ARCH=gfx1151 bash tools/build_release_plugins.sh", r.stdout)
+        self.assertIn("--server-binary build/crucible", r.stdout)
+        for family in ("flashnext", "qwen4", "glm5next", "inkling2"):
+            self.assertIn(f"--{family}-plugin build/lib/libcrucible_{family}.so", r.stdout)
         self.assertIn("--rocm-path /opt/rocm-x", r.stdout)
         self.assertIn("--tag v" + (ROOT / "VERSION").read_text().strip(), r.stdout)
         self.assertIn("--out dist/", r.stdout)

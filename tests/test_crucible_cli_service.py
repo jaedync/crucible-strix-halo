@@ -820,8 +820,8 @@ class SetupQuestionTest(Base):
         self.assertNotIn("systemd", out)
 
 
-REL = {"format": 1, "tag": "v0.34.0", "commit": "a" * 40, "engine_sha256": "b" * 64, "arch": "gfx1151", "rocm": "7.2",
-       "asset": "crucible-engine-v0.34.0-gfx1151-rocm7.2-linux-x86_64.gz"}
+REL = {"format": 2, "tag": "v0.34.0", "commit": "a" * 40, "arch": "gfx1151", "rocm_series": "10.2",
+       "asset": "crucible-v0.34.0-linux-x86_64-gfx1151.tar.gz"}
 
 
 class ReleaseEngineTest(Base):
@@ -857,6 +857,27 @@ class ReleaseEngineTest(Base):
         res, host, s = self.checks(rocm=False, hipcc=False)
         self.assertEqual(res["rocm-version"].status, "fail")
         self.assertEqual(res["rocm-version"].blocks, ("start",))
+
+    def test_plugin_install_starts_without_a_standalone_engine(self):
+        from bundle_fakes import PLUGINS, write_bundle
+        from crucible_cli import bundle
+
+        s = self.ready_repo()
+        s.engine.unlink()
+        archive = write_bundle(self.t, REL["tag"], REL["commit"])
+        manifest = bundle.verify(archive, REL["tag"])
+        (s.repo / "build/lib").mkdir()
+        (s.repo / "build/crucible").write_bytes(b"server")
+        for name in PLUGINS:
+            (s.repo / "build/lib" / name).write_bytes(name.encode())
+        (s.repo / "build/engine/release.json").write_text(json.dumps({**manifest, **REL}))
+        host = self.host(runner=FakeSystemd(), hipcc=False, tools=("git",))
+        self.assertEqual(doctor.engine_results(s)[0].status, "pass")
+        self.assertFalse([r for r in doctor.start_failures(host, s) if r.id == "engine"])
+        self.assertNotIn("--engine", launch.server_command(s)[1])
+        self.assertNotIn("--engine", launch.serve_script(s, str(s.venv_python)))
+        (s.repo / "build/lib" / PLUGINS[0]).unlink()
+        self.assertTrue([r for r in doctor.start_failures(host, s) if r.id == "engine"])
 
     def test_the_engine_check_names_the_release(self):
         s = self.ready_repo()

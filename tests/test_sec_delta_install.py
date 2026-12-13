@@ -102,19 +102,19 @@ class SourceBuildPinTest(unittest.TestCase):
         self.assertIn("manifest", out)
         self.assertFalse(self.w.dir.exists())
 
-    def test_n8_the_source_build_fetches_the_manifest_but_not_the_engine(self):
+    def test_n8_the_source_build_verifies_the_bundle_without_installing_it(self):
         r = self.w.install("--yes", "--source-build")
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         urls = " ".join(self.w.calls("curl"))
-        self.assertIn(".needs", urls)
+        self.assertIn(".tar.gz", urls)
         self.assertIn("SHA256SUMS", urls)
-        self.assertNotIn(".gz", urls)
+        self.assertFalse((self.w.dir / "build/crucible").exists())
         self.assertFalse((self.w.dir / "build/engine").exists())
 
     def test_n8_a_bad_hash_of_the_manifest_is_refused_with_the_source_build(self):
-        needs = self.w.release / f"{ish.STEM}.needs"
-        needs.write_text(needs.read_text() + "need libevil.so.1\n")
+        archive = self.w.release / f"{ish.STEM}.gz"
+        archive.write_bytes(archive.read_bytes()[:-10])
         r = self.w.install("--yes", "--source-build")
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
         self.assertFalse(self.w.dir.exists())

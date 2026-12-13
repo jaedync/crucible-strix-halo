@@ -15,7 +15,7 @@ import release_pin  # noqa: E402
 
 # The tag that install.sh pins now: the pin step after a release pins that tag again or a newer one.
 TAG = re.search(r'^PIN_TAG="(v[0-9.]+)"$', (ROOT / "install.sh").read_text(), re.M).group(1)
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
+STEM = f"crucible-{TAG}-linux-x86_64-gfx1151.tar"
 
 
 class ReleasePinTest(unittest.TestCase):
@@ -26,7 +26,7 @@ class ReleasePinTest(unittest.TestCase):
         self.install = self.t / "install.sh"
         self.install.write_text((ROOT / "install.sh").read_text())
         self.sums = self.t / "SHA256SUMS"
-        self.sums.write_text(f"{'1' * 64}  {STEM}.gz\n{'2' * 64}  {STEM}.needs\n")
+        self.sums.write_text(f"{'1' * 64}  {STEM}.gz\n")
         self.sha = hashlib.sha256(self.sums.read_bytes()).hexdigest()
 
     def lines(self, path):
@@ -50,6 +50,13 @@ class ReleasePinTest(unittest.TestCase):
         with self.assertRaises(release_pin.PinError):
             release_pin.pin(self.install, TAG, self.sums)
         self.assertEqual(self.install.read_text(), before)
+
+    def test_pin_rejects_extra_or_malformed_lines(self):
+        line = self.sums.read_text()
+        for data in (line * 2, line + "junk\n", line[1:]):
+            self.sums.write_text(data)
+            with self.assertRaises(release_pin.PinError):
+                release_pin.pin(self.install, TAG, self.sums)
 
     def test_a_tag_lower_than_the_pinned_tag_is_refused(self):
         with self.assertRaises(release_pin.PinError):

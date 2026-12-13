@@ -33,7 +33,13 @@ The device code compiles in parallel parts, and an edit rebuilds only the parts 
 The number of parallel compiles follows `make -j` (default 1). On the test machine, build with `make -j 1` only.
 The ISA is the same as with plain `hipcc`. Run `make SPLIT=0` for plain `hipcc`.
 
-Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when the system kills its compiler (for example out of memory). The helper removes the old output first and fails when the compiler leaves no output. The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash). `make release-engine` refuses an engine that does not match its commit.
+Every `hipcc` recipe runs through `tools/hipcc_checked.sh`. `hipcc` exits 0 when the system kills its compiler (for example out of memory). The helper removes the old output first and fails when the compiler leaves no output. The engine recipe also writes `build/engine/crucible.build-info` (commit, clean tree, hash). This record applies to the standalone engine.
+
+On a clean release tag, `make release-engine` builds the Rust server and the four portable plugins.
+The server build needs static JPEG, zlib and WebP libraries.
+The plugin build uses `tools/build_release_plugins.sh` and a container runtime.
+The packager checks the FlashNext plugin against its build stamp and reads the dependencies of all five files.
+It writes the archive and `SHA256SUMS` to `dist/release-<TAG>/`.
 
 After a kernel change:
 
@@ -45,7 +51,7 @@ After a kernel change:
 Before you add a kernel, read the comment above the `isa-check` target in the Makefile.
 The same binary provides `gen`, `serve`, and `pfbench` commands.
 Experimental batching uses options on `gen`, not a separate `batch` command.
-The HTTP server is the unified zero-Python Rust binary `build/crucible` (`make crucible`). It loads per-family engine plugins (`libcrucible_flashnext.so`, `libcrucible_qwen4.so`) in-process or talks to `build/engine/crucible` over `--engine`.
+The HTTP server is the unified zero-Python Rust binary `build/crucible` (`make crucible`). It loads per-family engine plugins (`libcrucible_*.so`) in-process or talks to `build/engine/crucible` over `--engine`.
 
 Build the standard C++ and HIP executables, without running them:
 

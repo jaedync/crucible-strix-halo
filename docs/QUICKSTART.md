@@ -15,7 +15,7 @@ n-gram table are options at the end.
 | Machine | Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory. A 96 GB machine (88 GiB to 120 GiB) runs the 3.05 pack with 2 sessions of 262,144 tokens. Other machines are not supported. |
 | Download | About 107 GB (the 4.05 pack). The 3.05 pack is about 85 GB, the 4.18 pack about 122 GB. |
 | Disk | About 110 GB for the pack (90 GB for 3.05, 125 GB for 4.18), plus up to 200 GiB (215 GB) for the conversation cache. Use an SSD. |
-| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads a 25 MB engine; it does not build). Steps 3 to 6 by hand: the download, plus a build of about 16 minutes with the ROCm 7.2.4 compiler. |
+| Time | One command: the pack download, plus about 1 to 2 minutes (it downloads the server and four plugins). Steps 3 to 6 by hand: the download, plus a build of about 16 minutes with the ROCm 7.2.4 compiler. |
 
 ## One command
 
@@ -30,15 +30,16 @@ The script downloads the release, checks its sha256 and starts `./crucible setup
 Press Enter to take a default. It downloads the model (about 107 GB) and starts the server. The default install
 folder is the folder `crucible` in your home folder, and the default port is 8790.
 
-The one command does not run `make`. It downloads the release engine (about 25 MB), checks its sha256, and puts it in
-`build/engine/`. The line `[build] done: release engine v0.38.1 (verified)` means this. So the build time of step 4
-does not apply, and no compiler is needed. In our test, with the pack already on the disk, setup took 65 seconds.
-With a new pack, the download time is added, and the first model load takes a few minutes. Add `--source-build` to
-build the engine from source instead (about 16 minutes with the ROCm 7.2.4 compiler).
+The installer checks the SHA-256 hash of the archive against `SHA256SUMS`.
+It checks the size and hash of each file against `manifest.json`.
+It installs the server at `build/crucible` and the plugins in `build/lib/`.
+The prebuilt files need no compiler. For an existing installation, see [Updates](UPDATES.md).
+
+Use `--source-build` to build from source. The installer still downloads the archive to check the tag commit.
 
 What the one command checks for steps 1 and 2:
 
-- The installer checks the tools (`git`, `curl`, `python3`, `gzip`, `sha256sum`) and the libraries of the engine.
+- The installer checks the tools (`git`, `curl`, `python3`, `sha256sum`) and the libraries of the engine.
   It does not install ROCm. It does not change the kernel command line (only setup can, after you type yes: see step 2).
 - Setup then prints `[check] done: N of N checks without a failure`. The checks cover the Linux system, the ROCm version (10.2, 10.1 and 7.2.4 pass with no message; an older or unknown version is a warning), `rocminfo` with `gfx1151`, access to `/dev/kfd` and a
   render node (the result of the `groups` check of step 1), 120 GiB or more of memory, and the GPU memory limit
@@ -245,7 +246,7 @@ Fallback: if `make` stops with `argument facts drift` (another ROCm build), run 
 **Check:**
 
 ```sh
-test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.20 or newer
+test -x build/engine/crucible && build/crucible --version   # expect: crucible 0.44.21 or newer
 ```
 
 ## Step 5: download the 4.05 pack

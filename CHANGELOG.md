@@ -3,6 +3,32 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.21 (2026-12-13)
+
+Release v0.44.21 accelerates Inkling-2-Mini `SAGE 4.09 bpw` cold prefill by `+34.4%` to `+38.0%` (`4K: 816.2 -> 1,126.0 tok/s`, `16K: 747.2 -> 1,029.9 tok/s`, `32K: 674.8 -> 906.7 tok/s`, with all four decode workloads flat to `+0.45%`, `123/123` zero-spill kernels on ROCm 10.2 and ROCm 7.2, and `10/10` `CRUCIBLE_EXACT=1` parity), consolidates GitHub release assets from 16 files down to 2 verified files (`crucible-v0.44.21-linux-x86_64-gfx1151.tar.gz` plus `SHA256SUMS`, deterministic USTAR/gzip with schema 2 `manifest.json`), and hardens Q4_1/Q8 KV NaN propagation and snapshot `kv_layout` bounds.
+
+### Inkling-2-Mini `+34%` to `+38%` cold prefill (`engine/model/inkling2/`, `engine/ffi/inkling2_ffi.hip`, `tests/inkling2/`)
+
+- Replaced inline per-block WHT-128 input transforms in wide (`>= 64` rows) EXL3 prefill projections and routed MoE with once-per-matrix and once-per-expert-group FP16 pre-transform kernels (`InklingExl3WhtInProjKernel`, `InklingExl3WhtInRoutedKernel`) reusing dead workspace buffers (`ws.expert_gu` / `ws.expert_act`, zero extra VRAM) paired with 128-row `RM=8` Wave32 WMMA kernels (`119` VGPRs, `32 KiB` LDS, `0` spills) and fail-closed launcher guards.
+- Raised default non-exact Inkling-2-Mini prefill chunk size from `512` to `2048` rows (`kMaxGroupedSlots` `4096 -> 16384`) and removed dynamic LDS in both `InklingMoeGroupWmmaKernel` and `InklingMoeGroupKernel` (reusing `inverse` with `0` dynamic LDS bytes so BlockFP and `CRUCIBLE_EXACT=1 --prefill 2048` stay well within 64 KiB LDS), cutting routed expert weight DRAM reads `4x`.
+- Enabled zero-materialization GQA-shared `InklingAttnFlashKernel` on SWA and within-rel chunks for `n_tokens >= 64` and overlapped `K` and `V^T` LDS in `kFlashRounded` (`37,968 -> 29,856 B`) for 2 workgroups/CU occupancy, while keeping `< 64`-row prompts and DFlash `P = 7` unembed on the 32-row path.
+- Live 2-round interleaved ABBA vs shipped `v0.44.20` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (ROCm 10.2, `performance` profile):
+  - Cold prefill `4K`: `816.2 -> 1,126.0 tok/s` (`+37.95%`).
+  - Cold prefill `16K`: `747.2 -> 1,029.9 tok/s` (`+37.84%`).
+  - Cold prefill `32K`: `674.8 -> 906.7 tok/s` (`+34.38%`).
+  - Decode workloads (`B=1` AR, `B=1` `--dflash`, `B=8` greedy, `B=8` sampled): flat to slightly faster (`+0.12%` to `+0.45%`).
+- Verified with `123/123` zero-spill Inkling-2 kernels on both ROCm 10.2 and ROCm 7.2, `5/5` GPU tests (including new parity coverage for `slots = 16384`, `Wmma128` `K = 2..8` projection/routed tails, and end-to-end `n_tokens = 65` EXL3 prefill), `10/10` `CRUCIBLE_EXACT=1` SHA-256 parity, `6/6` ASan+UBSan CPU tests, and `6/6` dead-kernel checks.
+
+### Single verified release archive (`install.sh`, `tools/crucible_cli/`, `tools/release_engine.py`, `tools/version_gate.py`, `docs/UPDATES.md`)
+
+- Replaced the 16-file release layout (standalone duplicate binaries and ROCm 7.2 compatibility copies) with two deterministic files: `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` (containing `crucible`, the four `libcrucible_*.so` plugins, and schema 2 `manifest.json`) and a single-entry `SHA256SUMS`.
+- Verified outer archive digest, USTAR structure (flat whitelisted regular files only; rejects traversal, symlinks, hardlinks, PAX/GNU headers, and trailing garbage), and every inner file digest in private `0700` staging before atomic placement.
+- Preserved legacy install detection, atomic upgrade from `v0.44.20` and earlier via the verified tag updater, and full tree rollback if startup or smoke fails.
+
+### Q4_1/Q8 KV NaN propagation and snapshot `kv_layout` bounds (`engine/layers/`, `engine/runtime/state_format.h`)
+
+- Propagated any partial-wave `NaN` into `scale_h` (and `min_h` for `Q4_1`) via `__any(isnan(val))` in `QsaStoreQ4_1Head` and `QsaStoreQ8Head`, added explicit `<cmath>` include in `qsa_capture.h`, and rejected `uint64_t -> int` overflow on `kv_layout` in `SetSnapshotKvFields` and `ReadKvFields` with GPU and CPU regression tests.
+
 ## v0.44.20 (2026-12-13)
 
 Release v0.44.20 adds opt-in hybrid `Q8` keys + `Q4_1` values QSA KV cache (`--kv-cache-dtype q8-q4_1`) for Qwen4-35B-A3B and Qwen3.8-Flash-Next (saving `9.65 GiB` vs `q8` at `C=16 256K` with `64/64` top-1 KL agreement, `12/12` `32K`/`128K` benign needle recall, `+2.34%` vs `q8` / `+6.71%` vs `fp16` on `C=16 6K` decode, `-4.6%` `128K` prefill wall time, and `0` spills across both ROCm 10.2 and ROCm 7.2), exposes live per-slot `max_model_len` and `context_length` in `GET /v1/models`, and adds `--model qwen4` support to `tools/ngram16/fetch.py` for demand-paged BF16 PLE tables.

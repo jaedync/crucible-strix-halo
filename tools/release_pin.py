@@ -13,8 +13,10 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from crucible_cli import bundle  # noqa: E402
+
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-STEM = "crucible-engine-{tag}-gfx1151-rocm10.2-linux-x86_64"
 PIN_TAG_RE = re.compile(r'^PIN_TAG="(v\d+\.\d+\.\d+)"$', re.M)
 PIN_SUMS_RE = re.compile(r'^PIN_SUMS_SHA256="([0-9a-f]{64})?"$', re.M)
 
@@ -41,11 +43,10 @@ def pin(install_sh, tag, sums_file):
     if want < _version(old_tag.group(1)):
         raise PinError(f"{tag} is lower than the pinned {old_tag.group(1)}")
     data = Path(sums_file).read_bytes()
-    names = {ln.split()[-1].lstrip("*") for ln in data.decode(errors="replace").splitlines() if len(ln.split()) == 2}
-    stem = STEM.format(tag=tag)
-    missing = [n for n in (stem + ".gz", stem + ".needs") if n not in names]
-    if missing:
-        raise PinError(f"{sums_file} does not list {', '.join(missing)}: it is not the SHA256SUMS of {tag}")
+    try:
+        bundle.sums_hash(data, bundle.asset_name(tag))
+    except ValueError as exc:
+        raise PinError(str(exc)) from exc
     sha = hashlib.sha256(data).hexdigest()
     text = PIN_TAG_RE.sub(f'PIN_TAG="{tag}"', text, count=1)
     text = PIN_SUMS_RE.sub(f'PIN_SUMS_SHA256="{sha}"', text, count=1)

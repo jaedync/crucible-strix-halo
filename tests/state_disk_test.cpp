@@ -1942,6 +1942,21 @@ void QsaKvLayoutStateDiskRoundTrip() {
   assert(StateKvCode(kQsaKvLayoutFp16) == "0.0");
   assert(StateKvCode(kQsaKvLayoutQ8) == "1.1");
   assert(StateKvCode(kQsaKvLayoutQ8Q4_1) == "1.5");
+  // Reject uint64_t -> int truncation on kv_layout (e.g. 1ULL << 32 would otherwise narrow to 0 == FP16).
+  {
+    KvLayoutSnapshot dst{};
+    assert(!SetSnapshotKvFields({uint64_t(1) << 32, 0u}, dst));
+    assert(!SetSnapshotKvFields({uint64_t(std::numeric_limits<int>::max()) + 1u, 1u}, dst));
+    assert(SetSnapshotKvFields({uint64_t(kQsaKvLayoutQ8Q4_1), 1u}, dst) && dst.kv_layout == kQsaKvLayoutQ8Q4_1);
+    StateBytesOut out;
+    out.U64(uint64_t(1) << 32);
+    out.U64(0u);
+    const auto& bytes = out.Bytes();
+    StateBytesIn in{bytes.data(), bytes.size()};
+    bool threw = false;
+    try { ReadKvFields(in, dst); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
   Logs logs;
   const auto key = Tokens(40, 29);
   const auto prompt = Tokens(50, 29);

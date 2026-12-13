@@ -1,5 +1,6 @@
 // Opt-in reproducible QSA input snapshots. No capture on the normal fast path.
 #pragma once
+#include <cmath>
 #include <fstream>
 #include <string>
 #include <vector>

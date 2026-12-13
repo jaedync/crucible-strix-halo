@@ -28,8 +28,8 @@ FILES = {
 }
 WANT = [(n, n.replace("_rocm_sdk_core/", "", 1)) for n in list(FILES)[:4]]
 LICENSES = [("_rocm_sdk_core/share/doc/rocr/LICENSE.md", "licenses/rocr-LICENSE.md")]
-REL = {"format": 1, "tag": "v0.34.0", "commit": "a" * 40, "engine_sha256": "b" * 64, "arch": "gfx1151", "rocm": "7.2",
-       "asset": "crucible-engine-v0.34.0-gfx1151-rocm7.2-linux-x86_64.gz"}
+REL = {"format": 2, "tag": "v0.34.0", "commit": "a" * 40, "arch": "gfx1151", "rocm_series": "10.2",
+       "asset": "crucible-v0.34.0-linux-x86_64-gfx1151.tar.gz"}
 
 
 def make_wheel():

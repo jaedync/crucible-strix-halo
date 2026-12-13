@@ -126,6 +126,40 @@ int TestUnpackQ4_1Pairs() {
   return diffs != 0;
 }
 
+__global__ void StoreNanWaveKernel(__half* k_q8, __half* v_q4, const float* vals) {
+  const int j = threadIdx.x;
+  QsaStoreQ8Head(k_q8, 0, 0, j, vals[j]);
+  QsaStoreQ4_1Head(v_q4, 0, 0, j, vals[j]);
+}
+
+// Partial-lane NaN inside one 32-element group must propagate NaN into scale_h (and min_h for Q4_1)
+// while leaving clean groups untouched.
+int TestPartialWaveNanPropagation() {
+  std::vector<float> vals(kHeadDim, 0.25f);
+  vals[3 * 32 + 17] = std::numeric_limits<float>::quiet_NaN();
+  float* d_vals = AllocCopy(vals);
+  uint8_t* d_k = AllocZero<uint8_t>(kQsaQ8PosBytes);
+  uint8_t* d_v = AllocZero<uint8_t>(kQsaQ4_1PosBytes);
+  StoreNanWaveKernel<<<1, 256>>>(reinterpret_cast<__half*>(d_k), reinterpret_cast<__half*>(d_v), d_vals);
+  HIP_OK(hipDeviceSynchronize());
+  auto hk = CopyBack(d_k, kQsaQ8PosBytes);
+  auto hv = CopyBack(d_v, kQsaQ4_1PosBytes);
+  HIP_OK(hipFree(d_vals)); HIP_OK(hipFree(d_k)); HIP_OK(hipFree(d_v));
+  const auto* ks = reinterpret_cast<const __half*>(hk.data() + kHeadDim);
+  const auto* vs = reinterpret_cast<const __half*>(hv.data() + kQsaQ4_1ScaleOffset);
+  const auto* vm = reinterpret_cast<const __half*>(hv.data() + kQsaQ4_1MinOffset);
+  bool ok = std::isnan(__half2float(ks[3])) && std::isnan(__half2float(vs[3])) && std::isnan(__half2float(vm[3]));
+  for (int gr = 0; gr < 8; ++gr) {
+    if (gr == 3) continue;
+    ok = ok && std::isfinite(__half2float(ks[gr])) && std::isfinite(__half2float(vs[gr])) &&
+         std::isfinite(__half2float(vm[gr]));
+  }
+  std::printf("[partial-wave NaN] k_nan=%d v_s_nan=%d v_m_nan=%d %s\n",
+              int(std::isnan(__half2float(ks[3]))), int(std::isnan(__half2float(vs[3]))),
+              int(std::isnan(__half2float(vm[3]))), ok ? "OK" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 void DequantQ4_1BufferToHalf(const std::vector<uint8_t>& q4, int ctx, std::vector<__half>& fp16_out) {
   fp16_out.resize((size_t)ctx * kKvHeads * kHeadDim);
   for (int p = 0; p < ctx; ++p) {
@@ -914,6 +948,7 @@ int main(int argc, char** argv) {
   int failures = 0;
   failures += TestUnpackPairs();
   failures += TestUnpackQ4_1Pairs();
+  failures += TestPartialWaveNanPropagation();
   failures += TestPrepQuantAndOutlierIsolation();
   // Compare unfused Q8 for R=1..4 and the single-row fused tail for all layouts.
   failures += TestDecodeParity(1, 2503, false, true, kQsaKvLayoutQ8, 106);

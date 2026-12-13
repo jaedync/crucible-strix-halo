@@ -2,7 +2,7 @@
 
 The library tests compile tiny ELF files with the system C compiler and skip when there is none.
 """
-import gzip
+import tarfile
 import hashlib
 import json
 import os
@@ -25,7 +25,8 @@ CC = shutil.which("cc") or shutil.which("gcc")
 READELF = shutil.which("readelf")
 TAG = "v9.9.9"
 COMMIT = "a" * 40
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
+ASSET = f"crucible-{TAG}-linux-x86_64-gfx1151.tar.gz"
+FAMILIES = ("flashnext", "qwen4", "glm5next", "inkling2")
 
 
 def sha256_file(p):
@@ -58,7 +59,8 @@ class Fixture(unittest.TestCase):
 
     def release_args(self, binary, out, *more):
         self.stamp(binary)
-        return ["release", "--binary", str(binary), "--tag", TAG, "--commit", COMMIT, "--out", str(out),
+        plugins = [arg for family in FAMILIES for arg in (f"--{family}-plugin", str(binary))]
+        return ["release", "--server-binary", str(binary), *plugins, "--tag", TAG, "--commit", COMMIT, "--out", str(out),
                 "--version-file", str(self.t / "VERSION"), "--install-sh", str(self.t / "install.sh"), *more]
 
 
@@ -185,29 +187,38 @@ class LibraryListTest(Fixture):
         self.assertEqual(r.returncode, 2)
         self.assertIn("ELF", r.stderr)
 
-    def test_release_writes_three_files_that_agree(self):
+    def test_release_writes_two_files_that_agree(self):
         binary, rocm = self.world()
         out = self.t / "dist"
-        r = self.tool(*self.release_args(binary, out, "--rocm-path", str(rocm)))
+        args = self.release_args(binary, out, "--rocm-path", str(rocm))
+        plugin = self.t / "qwen4.so"
+        self.cc(plugin, "int q(void){return 0;}", "-shared", "-fPIC", "-lz")
+        args[args.index("--qwen4-plugin") + 1] = str(plugin)
+        r = self.tool(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(["SHA256SUMS", f"{STEM}.gz", f"{STEM}.needs"]))
-        sums = dict(reversed(line.split("  ", 1)) for line in (out / "SHA256SUMS").read_text().splitlines())
-        self.assertEqual(sums[f"{STEM}.gz"], sha256_file(out / f"{STEM}.gz"))
-        self.assertEqual(sums[f"{STEM}.needs"], sha256_file(out / f"{STEM}.needs"))
-        self.assertEqual(len(sums), 2)
-        manifest = dict(line.split(" ", 1) for line in (out / f"{STEM}.needs").read_text().splitlines() if not line.startswith(("need ", "rocm_external ")))
-        self.assertEqual(manifest["tag"], TAG)
-        self.assertEqual(manifest["commit"], COMMIT)
-        self.assertEqual(manifest["arch"], "gfx1151")
-        self.assertEqual(manifest["format"], "1")
-        self.assertEqual(manifest["binary_sha256"], sha256_file(binary))
-        self.assertEqual(hashlib.sha256(gzip.decompress((out / f"{STEM}.gz").read_bytes())).hexdigest(), manifest["binary_sha256"])
-        lines = (out / f"{STEM}.needs").read_text().splitlines()
-        needs = [line.split(" ", 1)[1] for line in lines if line.startswith("need ")]
-        self.assertEqual(needs, [])  # install.sh requires only these
-        info = sorted(line.split(" ", 1)[1] for line in lines if line.startswith("rocm_external "))
-        self.assertEqual(info, ["libz.so.1", "libzstd.so.1"])  # information: the build host ROCm needs them, the target ROCm may not
-        self.assertTrue(sh(["sha256sum", "-c", "SHA256SUMS"], cwd=out).returncode == 0)
+        self.assertEqual({p.name for p in out.iterdir()}, {"SHA256SUMS", ASSET})
+        self.assertEqual((out / "SHA256SUMS").read_text(), f"{sha256_file(out / ASSET)}  {ASSET}\n")
+        self.assertEqual(sh(["sha256sum", "-c", "SHA256SUMS"], cwd=out).returncode, 0)
+        self.assertEqual((out / ASSET).read_bytes()[4:8], bytes(4))
+        names = {"crucible", *(f"libcrucible_{family}.so" for family in FAMILIES)}
+        with tarfile.open(out / ASSET) as tar:
+            self.assertEqual(tar.getnames(), sorted(names | {"manifest.json"}))
+            for item in tar:
+                self.assertTrue(item.isfile())
+                self.assertEqual((item.uid, item.gid, item.mtime, item.uname, item.gname), (0, 0, 0, "", ""))
+            manifest = json.load(tar.extractfile("manifest.json"))
+            self.assertEqual(set(manifest["members"]), names)
+            for name in names:
+                expected = plugin if name == "libcrucible_qwen4.so" else binary
+                self.assertEqual(tar.extractfile(name).read(), expected.read_bytes())
+                self.assertEqual(manifest["members"][name], {"sha256": sha256_file(expected), "size": expected.stat().st_size})
+        self.assertEqual((manifest["tag"], manifest["commit"], manifest["schema_version"]), (TAG, COMMIT, 2))
+        self.assertEqual((manifest["arch"], manifest["rocm_series"]), ("gfx1151", "10.2"))
+        self.assertEqual(manifest["build_info"]["commit"], COMMIT)
+        self.assertEqual(manifest["glibc_floor"], release_engine.version_floors(binary)["glibc_min"])
+        self.assertIn("glibcxx_floor", manifest)
+        self.assertEqual(manifest["needs_extra"], ["libz.so.1"])
+        self.assertEqual(manifest["rocm_needs"], ["libzstd.so.1"])
 
     def test_release_is_reproducible(self):
         binary, rocm = self.world()
@@ -215,42 +226,6 @@ class LibraryListTest(Fixture):
         for d in (a, b):
             self.assertEqual(self.tool(*self.release_args(binary, d, "--rocm-path", str(rocm))).returncode, 0)
         self.assertEqual((a / "SHA256SUMS").read_text(), (b / "SHA256SUMS").read_text())
-
-    def test_compat_series_emits_identical_gz_and_alias_manifest(self):
-        binary, rocm = self.world()
-        srv = self.t / "crucible-server"
-        fn = self.t / "libcrucible_flashnext.so"
-        shutil.copyfile(binary, srv)
-        shutil.copyfile(binary, fn)
-        out = self.t / "dist-compat"
-        args = self.release_args(binary, out, "--rocm-path", str(rocm)) + [
-            "--server-binary", str(srv),
-            "--flashnext-plugin", str(fn),
-            "--compat-series", "7.2",
-        ]
-        r = self.tool(*args)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        p_eng = out / f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64.gz"
-        c_eng = out / f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64.gz"
-        p_fn = out / f"libcrucible_flashnext-{TAG}-gfx1151-rocm10.2-linux-x86_64.so.gz"
-        c_fn = out / f"libcrucible_flashnext-{TAG}-gfx1151-rocm7.2-linux-x86_64.so.gz"
-        srv_gz = out / f"crucible-{TAG}-linux-x86_64.gz"
-        p_needs = out / f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64.needs"
-        c_needs = out / f"crucible-engine-{TAG}-gfx1151-rocm7.2-linux-x86_64.needs"
-        for path in (p_eng, c_eng, p_fn, c_fn, srv_gz, p_needs, c_needs):
-            self.assertTrue(path.is_file(), path.name)
-        self.assertEqual(p_eng.read_bytes(), c_eng.read_bytes())
-        self.assertEqual(p_fn.read_bytes(), c_fn.read_bytes())
-        self.assertIn("rocm 10.2\n", p_needs.read_text())
-        self.assertIn("rocm 7.2\n", c_needs.read_text())
-        self.assertEqual(
-            p_needs.read_text().replace("rocm 10.2\n", "rocm 7.2\n"),
-            c_needs.read_text(),
-        )
-        sums = (out / "SHA256SUMS").read_text()
-        for path in (p_eng, c_eng, p_fn, c_fn, srv_gz, p_needs, c_needs):
-            self.assertIn(f"  {path.name}\n", sums)
-        self.assertEqual(sh(["sha256sum", "-c", "SHA256SUMS"], cwd=out).returncode, 0)
 
     def strix_machine(self):
         """The read-only machine checks of install.sh see a Strix Halo machine with a free disk, not the test host
@@ -304,7 +279,7 @@ class LibraryListTest(Fixture):
             "CRUCIBLE_TTY": str(tty), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
             "CRUCIBLE_PROC": str(proc), "CRUCIBLE_SYS": str(sys_dir)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(sha256_file(home / "c/build/engine/crucible"), sha256_file(binary))
+        self.assertEqual(sha256_file(home / "c/build/crucible"), sha256_file(binary))
         self.assertIn("Libraries: all", r.stdout)
 
 
@@ -431,6 +406,19 @@ class StampTest(Fixture):
 
     def info(self):
         return dict(line.split(" ", 1) for line in Path(str(self.binary) + ".build-info").read_text().splitlines())
+
+    def test_release_accepts_a_clean_plugin_stamp_without_make_linker_flags(self):
+        plugin = self.repo / "libcrucible_flashnext.so"
+        info = Path(str(plugin) + ".build-info")
+        for phase in ("begin", "end"):
+            if phase == "end":
+                plugin.write_bytes(b"plugin")
+            result = self.tool("stamp", phase, "--plugin", str(plugin), "--repo", str(self.repo))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(release_engine.check_build_info(plugin, info, self.head)["binary_sha256"], sha256_file(plugin))
+        plugin.write_bytes(b"changed")
+        with self.assertRaises(release_engine.Refusal):
+            release_engine.check_build_info(plugin, info, self.head)
 
     def test_end_writes_commit_clean_and_the_hash_of_the_binary(self):
         self.assertEqual(self.stamp("begin").returncode, 0)
@@ -570,9 +558,9 @@ class PinTest(Fixture):
         self.assertEqual(r.returncode, 2)
         self.assertTrue((out / "keep").exists())
 
-    def test_compat_series_rejects_bad_or_primary_series(self):
+    def test_compat_series_option_is_removed(self):
         eng = self.make_elf()
-        for bad in ("10.2", "../7.2", "rocm7.2", ""):
+        for bad in ("7.2", "10.2", "../7.2", "rocm7.2", ""):
             r = self.tool(*self.release_args(eng, self.t / f"bad-{abs(hash(bad))}"), "--compat-series", bad)
             self.assertEqual(r.returncode, 2, (bad, r.stderr))
             self.assertIn("--compat-series", r.stderr)

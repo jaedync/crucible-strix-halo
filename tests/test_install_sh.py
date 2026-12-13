@@ -1,10 +1,9 @@
 """Tests of install.sh against a local fake release folder and a local git repo. No network, no real sudo, no GPU.
 
-The release folder has the three files of a real release: the engine (gzip), the manifest (.needs) and SHA256SUMS.
+The release folder has the archive and SHA256SUMS.
 The source repo is a local git repo with one tag. PATH shims log every call of sudo, git and the other tools.
 Every run uses its own session, so no run can read a real terminal: the answers come from CRUCIBLE_TTY (a file).
 """
-import gzip
 import hashlib
 import json
 import os
@@ -18,10 +17,12 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from bundle_fakes import STEM as ASSET_STEM, write_bundle
+
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "install.sh"
 TAG = "v9.9.9"
-STEM = f"crucible-engine-{TAG}-gfx1151-rocm10.2-linux-x86_64"
+STEM = ASSET_STEM.format(tag=TAG)
 PACK_FOLDER = "Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6"   # a pack folder that setup makes (tests/test_sec_install.py compares the list in install.sh)
 CANARY = "ENGINE-WAS-RUN"
 REAL_GIT = shutil.which("git")
@@ -144,30 +145,17 @@ class Env:
         self.commit = g("rev-parse", "HEAD").stdout.strip()
         self.repo_url = f"file://{self.src}"
 
-    def make_release(self, engine=None, glibc_min="2.1", glibcxx_min="3.4", needs=(), commit=None):
-        for p in self.release.iterdir():
-            p.unlink()
+    def make_release(self, engine=None, glibc_min="2.1", glibcxx_min="3.4", needs=(), commit=None, **kwargs):
         engine = engine if engine is not None else f"#!/bin/sh\necho {CANARY} > \"$HOME/engine.ran\"\n".encode()
-        raw = self.t / "engine.raw"
-        raw.write_bytes(engine if isinstance(engine, bytes) else engine.encode())
-        gz = self.release / f"{STEM}.gz"
-        with gzip.GzipFile(gz, "wb", mtime=0) as f:
-            f.write(raw.read_bytes())
-        self.engine_sha = sha256(raw)
-        lines = ["format 1", f"tag {TAG}", f"commit {commit or self.commit}", "arch gfx1151", "rocm 10.2",
-                 f"binary_sha256 {self.engine_sha}", f"glibc_min {glibc_min}", f"glibcxx_min {glibcxx_min}"]
-        lines += [f"need {n}" for n in needs]
-        (self.release / f"{STEM}.needs").write_text("\n".join(lines) + "\n")
-        self.write_sums()
-
-    def write_sums(self, skip=()):
-        out = [f"{sha256(self.release / n)}  {n}" for n in (f"{STEM}.gz", f"{STEM}.needs") if n not in skip]
-        (self.release / "SHA256SUMS").write_text("\n".join(out) + "\n")
+        raw = engine if isinstance(engine, bytes) else engine.encode()
+        self.engine_sha = hashlib.sha256(raw).hexdigest()
+        write_bundle(self.release, TAG, commit or self.commit, raw, glibc_floor=glibc_min,
+                     glibcxx_floor=glibcxx_min, needs_extra=needs, **kwargs)
 
     # run --------------------------------------------------------------------------------------------------------
     def env(self, **extra):
         e = {
-            "HOME": str(self.home), "PATH": f"{self.shims}:{os.environ['PATH']}", "SHIM_REAL_PATH": os.environ["PATH"],
+            "TMPDIR": str(self.t), "HOME": str(self.home), "PATH": f"{self.shims}:{os.environ['PATH']}", "SHIM_REAL_PATH": os.environ["PATH"],
             "CRUCIBLE_RELEASE_BASE": f"file://{self.release}", "CRUCIBLE_REPO_URL": self.repo_url, "CRUCIBLE_TAG": TAG,
             "CRUCIBLE_DIR": str(self.dir), "CRUCIBLE_TTY": str(self.tty), "CRUCIBLE_OS_RELEASE": str(self.os_release),
             "CRUCIBLE_PROC": str(self.proc), "CRUCIBLE_SYS": str(self.sys),
@@ -230,14 +218,14 @@ class GoodDownloadTest(InstallTestCase):
         r = self.w.install("--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         d = self.w.dir
-        engine = d / "build/engine/crucible"
+        engine = d / "build/crucible"
         self.assertTrue(engine.is_file() and os.access(engine, os.X_OK))
         self.assertEqual(sha256(engine), self.w.engine_sha)
         info = json.loads((d / "build/engine/release.json").read_text())
         self.assertEqual(info["tag"], TAG)
         self.assertEqual(info["commit"], self.w.commit)
-        self.assertEqual(info["engine_sha256"], self.w.engine_sha)
-        self.assertEqual(info["format"], 1)
+        self.assertEqual(info["members"]["crucible"]["sha256"], self.w.engine_sha)
+        self.assertEqual(info["format"], 2)
         self.assertEqual((d / "handover.args").read_text().strip(), "setup --yes")
         self.assertEqual(run([REAL_GIT, "-C", str(d), "rev-parse", "HEAD"]).stdout.strip(), self.w.commit)
         self.assertEqual(self.w.calls("sudo"), [])
@@ -279,10 +267,10 @@ class GoodDownloadTest(InstallTestCase):
 
     def test_rerun_downloads_again_when_the_engine_was_changed(self):
         self.assertEqual(self.w.install("--yes").returncode, 0)
-        (self.w.dir / "build/engine/crucible").write_text("#!/bin/sh\n# rebuilt\n")
+        (self.w.dir / "build/crucible").write_text("#!/bin/sh\n# rebuilt\n")
         r = self.w.install("--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
-        self.assertEqual(sha256(self.w.dir / "build/engine/crucible"), self.w.engine_sha)
+        self.assertEqual(sha256(self.w.dir / "build/crucible"), self.w.engine_sha)
 
 
 class SumsPinTest(InstallTestCase):
@@ -374,7 +362,7 @@ class BadDownloadTest(InstallTestCase):
         self.nothing_ran(self.w.install("--yes"))
 
     def test_missing_asset_runs_nothing(self):
-        (self.w.release / f"{STEM}.needs").unlink()
+        (self.w.release / f"{STEM}.gz").unlink()
         self.nothing_ran(self.w.install("--yes"))
 
     def test_missing_sums_runs_nothing(self):
@@ -382,14 +370,16 @@ class BadDownloadTest(InstallTestCase):
         self.nothing_ran(self.w.install("--yes"))
 
     def test_asset_not_listed_in_sums_runs_nothing(self):
-        self.w.write_sums(skip=(f"{STEM}.gz",))
+        (self.w.release / "SHA256SUMS").write_text("")
         r = self.w.install("--yes")
         self.nothing_ran(r)
-        self.assertIn("not listed", self.out(r))
+        self.assertIn("SHA256SUMS", self.out(r))
 
     def test_manifest_changed_after_sums_runs_nothing(self):
-        needs = self.w.release / f"{STEM}.needs"
-        needs.write_text(needs.read_text() + "need libevil.so.1\n")
+        sums = self.w.release / "SHA256SUMS"
+        previous = sums.read_bytes()
+        self.w.make_release(needs=["libother.so.1"])
+        sums.write_bytes(previous)
         self.nothing_ran(self.w.install("--yes"))
 
     def test_sums_pin_mismatch_runs_nothing(self):
@@ -402,15 +392,11 @@ class BadDownloadTest(InstallTestCase):
         self.assertEqual(r.returncode, 0, self.out(r))
 
     def test_manifest_for_another_tag_runs_nothing(self):
-        needs = self.w.release / f"{STEM}.needs"
-        needs.write_text(needs.read_text().replace(f"tag {TAG}", "tag v0.0.1"))
-        self.w.write_sums()
+        self.w.make_release(change=lambda entries, m: m.update(tag="v0.0.1"))
         self.nothing_ran(self.w.install("--yes"))
 
     def test_engine_hash_in_manifest_must_match_the_unpacked_file(self):
-        needs = self.w.release / f"{STEM}.needs"
-        needs.write_text(re.sub(r"binary_sha256 \w+", "binary_sha256 " + "1" * 64, needs.read_text()))
-        self.w.write_sums()
+        self.w.make_release(change=lambda entries, m: m["members"]["crucible"].update(sha256="1" * 64))
         self.nothing_ran(self.w.install("--yes"))
 
     def test_source_commit_must_match_the_manifest(self):
@@ -641,14 +627,10 @@ class TargetRocmTest(InstallTestCase):
         return out.read_bytes()
 
     def release(self, engine, needs=(), extra=()):
-        self.w.make_release(engine=engine, needs=needs)
-        if extra:
-            f = self.w.release / f"{STEM}.needs"
-            f.write_text(f.read_text() + "".join(f"{ln}\n" for ln in extra))
-            self.w.write_sums()
+        self.w.make_release(engine=engine, needs=needs, rocm_needs=extra)
 
     def test_a_library_that_only_the_build_host_rocm_needed_does_not_stop_the_install(self):
-        self.release(self.elf(), extra=["rocm_external libfmt.so.12", "rocm_external libglog.so.2"])
+        self.release(self.elf(), extra=["libfmt.so.12", "libglog.so.2"])
         self.w.ld_hide.write_text("libfmt.so.12\nlibglog.so.2\n")
         self.w.os_release.write_text("ID=ubuntu\n")
         r = self.w.install("--yes", ROCM_PATH=str(self.rocm))
@@ -755,13 +737,28 @@ class TargetRocmTest(InstallTestCase):
 
 
 class FallbackTest(InstallTestCase):
+    def test_unverified_libc_does_not_install_the_bundle(self):
+        shim = self.w.shims / "getconf"
+        shim.write_text("#!/bin/sh\nexit 1\n")
+        shim.chmod(0o755)
+        result = self.w.install("--yes")
+        self.assertEqual(result.returncode, 0, self.out(result))
+        self.assertFalse((self.w.dir / "build/crucible").exists())
+
+    def test_glibcxx_floor_still_applies_without_an_ldconfig_cache(self):
+        (self.w.shims / "ldconfig").write_text("#!/bin/sh\nexit 1\n")
+        self.w.make_release(glibcxx_min="3.4.999")
+        result = self.w.install("--yes")
+        self.assertEqual(result.returncode, 0, self.out(result))
+        self.assertFalse((self.w.dir / "build/crucible").exists())
+
     def test_old_glibc_falls_back_to_the_source_build(self):
         self.w.make_release(glibc_min="99.0")
         r = self.w.install("--yes")
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertIn("build the engine from source", self.out(r))
         self.assertFalse((self.w.dir / "build/engine/release.json").exists())
-        self.assertFalse((self.w.dir / "build/engine/crucible").exists())
+        self.assertFalse((self.w.dir / "build/crucible").exists())
         self.assertEqual((self.w.dir / "handover.args").read_text().strip(), "setup --yes")
 
     def test_old_libstdcxx_falls_back(self):
@@ -770,12 +767,12 @@ class FallbackTest(InstallTestCase):
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertFalse((self.w.dir / "build/engine/release.json").exists())
 
-    def test_source_build_flag_skips_the_engine_download(self):
+    def test_source_build_checks_the_archive_but_installs_no_binary(self):
         r = self.w.install("--yes", "--source-build")
         self.assertEqual(r.returncode, 0, self.out(r))
         # the manifest and the list are fetched: they pin the source to the commit of the release
         self.assertEqual(len(self.w.calls("curl")), 2, self.w.calls("curl"))
-        self.assertFalse([c for c in self.w.calls("curl") if c.endswith(".gz")])
+        self.assertTrue([c for c in self.w.calls("curl") if c.endswith(".tar.gz")])
         self.assertFalse((self.w.dir / "build/engine").exists())
         self.assertTrue((self.w.dir / "handover.args").exists())
 
@@ -1061,16 +1058,16 @@ class InCloneTest(InstallTestCase):
         self.assertEqual([x for x in self.w.calls("git") if " clone" in x], [])
         self.assertFalse((self.w.home / "crucible").exists())
         self.assertEqual((c / "handover.args").read_text().strip(), "setup --yes")
-        self.assertEqual(sha256(c / "build/engine/crucible"), self.w.engine_sha)
+        self.assertEqual(sha256(c / "build/crucible"), self.w.engine_sha)
         self.assertFalse((c / ".git/crucible-install").exists(), "uninstall must never remove a clone of the user")
         self.assertIn(str(c), self.out(r))
 
-    def test_a_clone_with_source_build_downloads_no_engine(self):
+    def test_a_clone_with_source_build_installs_no_binary(self):
         c = self.clone()
         r = self.run_in(c, "--yes", "--source-build")
         self.assertEqual(r.returncode, 0, self.out(r))
-        self.assertFalse([x for x in self.w.calls("curl") if x.endswith(".gz")])
-        self.assertFalse((c / "build/engine/crucible").exists())
+        self.assertTrue([c for c in self.w.calls("curl") if c.endswith(".tar.gz")])
+        self.assertFalse((c / "build/crucible").exists())
         self.assertTrue((c / "handover.args").exists())
 
     def test_a_clone_that_is_not_at_the_tag_builds_from_its_source_with_no_download(self):
@@ -1079,7 +1076,7 @@ class InCloneTest(InstallTestCase):
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertEqual(self.w.calls("curl"), [])
         self.assertEqual([x for x in self.w.calls("git") if " clone" in x], [])
-        self.assertFalse((c / "build/engine/crucible").exists())
+        self.assertFalse((c / "build/crucible").exists())
         self.assertTrue((c / "handover.args").exists())
         self.assertIn("from this source", self.out(r))
 
@@ -1169,7 +1166,7 @@ class EntryPointsTest(InstallTestCase):
 
     def test_status_notices_a_rebuilt_engine(self):
         self.installed()
-        (self.w.dir / "build/engine/crucible").write_text("#!/bin/sh\n# own build\n")
+        (self.w.dir / "build/crucible").write_text("#!/bin/sh\n# own build\n")
         r = self.w.install("status")
         self.assertIn("source build", r.stdout)
 

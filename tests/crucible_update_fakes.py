@@ -1,6 +1,6 @@
 """A fake world for the tests of `./crucible update` and `./crucible uninstall`.
 
-The world has: a local git repo with two release tags, a release folder for the new tag (the three release files), an
+The world has: a local git repo with two release tags, a release folder for the new tag (the two release files), an
 installed tree (a real git clone at the old tag with the work folder, the venv, the models and the release engine), a
 fake systemd, a fake server health check, and a runner that runs git and the stub `./crucible` of each tree for real.
 No network, no GPU, no real systemd, no sudo.
@@ -9,7 +9,6 @@ Markers: a file with one of these names in the tree that is at DIR makes the fak
   BAD_START    the service does not start        BAD_HEALTH  the service starts and /health does not answer
   BAD_SMOKE    the test request gets no token    BAD_INSTALL the stub `service install` exits 1
 """
-import gzip
 import hashlib
 import json
 import os
@@ -23,13 +22,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+from bundle_fakes import STEM, write_bundle  # noqa: E402
 from crucible_cli import host as hostmod  # noqa: E402
 from crucible_cli.packs import PACKS  # noqa: E402
 from crucible_cli.runner import Runner  # noqa: E402
 from crucible_cli_fakes import FakePrompt, make_machine  # noqa: E402
 
 OLD, NEW = "v0.1.0", "v0.2.0"
-STEM = "crucible-engine-{tag}-gfx1151-rocm10.2-linux-x86_64"
+
 CANARY = "ENGINE-WAS-RUN"
 XDG_HOMES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 GIT = shutil.which("git")
@@ -193,22 +193,13 @@ class World:
         self.repo_url = f"file://{self.src}"
 
     def make_release(self, engine=None, tag=NEW, commit=None, arch="gfx1151", rocm="10.2", needs=(), glibc_min="2.1",
-                     glibcxx_min="3.4", binary_sha=None, series=None, keep=False):
-        """series: the ROCm series word of the file names (default: the manifest word). keep: add to the files that are there."""
-        if not keep:
-            for p in self.release.iterdir():
-                p.unlink()
-        stem = STEM.replace("rocm10.2", f"rocm{series or rocm}").format(tag=tag)
-        raw = engine if engine is not None else f"#!/bin/sh\necho {CANARY}\n".encode()
-        self.new_engine = raw
-        self.new_engine_sha = sha256_bytes(raw)
-        with gzip.GzipFile(self.release / f"{stem}.gz", "wb", mtime=0) as f:
-            f.write(raw)
-        lines = ["format 1", f"tag {tag}", f"commit {commit or self.new_commit}", f"arch {arch}", f"rocm {rocm}",
-                 f"binary_sha256 {binary_sha or self.new_engine_sha}", f"glibc_min {glibc_min}", f"glibcxx_min {glibcxx_min}"]
-        lines += [f"need {n}" for n in needs]
-        (self.release / f"{stem}.needs").write_text("\n".join(lines) + "\n")
-        self.write_sums(tag)
+                     glibcxx_min="3.4", change=None):
+        for p in self.release.iterdir():
+            p.unlink()
+        self.new_engine = engine if engine is not None else f"#!/bin/sh\necho {CANARY}\n".encode()
+        self.new_engine_sha = sha256_bytes(self.new_engine)
+        write_bundle(self.release, tag, commit or self.new_commit, self.new_engine, change=change, arch=arch,
+                     rocm_series=rocm, glibc_floor=glibc_min, glibcxx_floor=glibcxx_min, needs_extra=needs)
 
     def write_sums(self, tag=NEW, skip=(), extra=()):
         names = sorted(p.name for p in self.release.iterdir() if p.name != "SHA256SUMS")
@@ -249,8 +240,10 @@ class World:
         (self.dir / "build/engine/crucible").chmod(0o755)
         self.old_engine_sha = sha256_bytes(engine)
         if release_engine:
-            rec = {"format": 1, "tag": OLD, "commit": self.old_src_commit, "engine_sha256": self.old_engine_sha,
-                   "arch": "gfx1151", "rocm": "10.2", "asset": STEM.format(tag=OLD) + ".gz", "glibc_min": "2.1",
+            qwen = self.dir / "build/engine/crucible-qwen4"
+            qwen.write_bytes(b"old qwen4")
+            rec = {"format": 1, "qwen4_sha256": sha256_file(qwen), "tag": OLD, "commit": self.old_src_commit, "engine_sha256": self.old_engine_sha,
+                   "arch": "gfx1151", "rocm": "10.2", "asset": f"crucible-engine-{OLD}-gfx1151-rocm10.2-linux-x86_64.gz", "glibc_min": "2.1",
                    "glibcxx_min": "3.4"}
             (self.dir / "build/engine/release.json").write_text(json.dumps(rec) + "\n")
         self.unit.parent.mkdir(parents=True)

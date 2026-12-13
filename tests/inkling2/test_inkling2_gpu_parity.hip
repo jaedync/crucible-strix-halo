@@ -784,7 +784,7 @@ static void TestExpertGroups() {
   auto* dev_perm = arena.UploadVector(perm);
   auto* dev_inverse = arena.UploadVector(inverse);
   auto* dev_tasks = arena.UploadVector(tasks);
-  for (int tokens : {2, 3, 4, 5, 6, 7, 8, 11, 16, 128, 255, 512}) {
+  for (int tokens : {2, 3, 4, 5, 6, 7, 8, 11, 16, 128, 255, 512, 2048}) {
     const int slots = tokens * k;
     for (int mode : {0, 1, 2}) {
       for (int i = 0; i < slots; ++i) {
@@ -794,7 +794,7 @@ static void TestExpertGroups() {
       for (bool wide : {true, false}) {
         const int bound = ExpertGroupBound(slots, g.n_experts, wide);
         const bool single_read = tokens <= 8 && wide;
-        InklingMoeGroupKernel<<<1, 128, size_t(slots) * sizeof(int)>>>(
+        InklingMoeGroupKernel<<<1, 128, 0>>>(
             dev_ids, slots, wide, bound, dev_tasks, dev_perm, dev_inverse, single_read);
         HIP_OK(hipGetLastError());
         HIP_OK(hipMemcpy(tasks.data(), dev_tasks, bound * sizeof(ExpertGroup), hipMemcpyDeviceToHost));
@@ -810,6 +810,29 @@ static void TestExpertGroups() {
           } else {
             assert(t.rows == 1 || t.rows == 2 || t.rows == 4 || (wide && t.rows == 8));
           }
+          assert(t.first >= 0 && t.first <= slots - t.rows);
+          for (int r = t.first; r < t.first + t.rows; ++r) {
+            const int s = perm[r];
+            assert(s >= 0 && s < slots && inverse[s] == r && t.expert == ids[s]);
+            ++seen[s];
+          }
+        }
+        assert(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+      }
+      // Also exercise InklingMoeGroupWmmaKernel for both max_rows=32 and max_rows=128 through slots=16384.
+      for (int max_rows : {32, 128}) {
+        const int bound = std::min(slots, (slots + (max_rows - 1) * g.n_experts) / max_rows + 1);
+        InklingMoeGroupWmmaKernel<<<1, 128, 0>>>(
+            dev_ids, slots, bound, max_rows, dev_tasks, dev_perm, dev_inverse);
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipMemcpy(tasks.data(), dev_tasks, bound * sizeof(ExpertGroup), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(perm.data(), dev_perm, slots * sizeof(int), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(inverse.data(), dev_inverse, slots * sizeof(int), hipMemcpyDeviceToHost));
+        std::vector<int> seen(slots);
+        for (int j = 0; j < bound; ++j) {
+          const auto& t = tasks[j];
+          if (!t.rows) continue;
+          assert(t.rows >= 1 && t.rows <= max_rows);
           assert(t.first >= 0 && t.first <= slots - t.rows);
           for (int r = t.first; r < t.first + t.rows; ++r) {
             const int s = perm[r];

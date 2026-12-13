@@ -1,6 +1,6 @@
 // Prefill gfx1151 Wave32 WMMA kernels for Inkling 2 (off under CRUCIBLE_EXACT=1):
 // 1. InklingAttnPrefillWmmaKernel: BQ=16 x BK=32 Flash-style tiled FP16 WMMA attention (head_dim=128).
-// 2. InklingExl3Wmma32ProjKernel / InklingExl3Wmma32RoutedKernel: 32-row fused-WHT128 EXL3 WMMA (K=2..8).
+// 2. InklingExl3Wmma32* (<64 rows / DFlash) & InklingExl3Wmma128* (>=64 rows pre-transformed) EXL3 WMMA (K=2..8).
 #pragma once
 
 #include "../../exl3/exl3.h"
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 namespace crucible::inkling2 {
 
@@ -228,12 +229,13 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
 }
 
 // ---------------------------------------------------------------------------
-// 2. 32-Row Fused-WHT128 EXL3 Wave32 WMMA (K = 2..8, !NumericsExact)
+// 2. 32-Row Inline & 128-Row Pre-Transformed Fused-WHT128 EXL3 Wave32 WMMA (K = 2..8, !NumericsExact)
 // ---------------------------------------------------------------------------
-// Reuses crucible::DecodeLane<K, kMulTrue16> + crucible::GemmBFragment<false> (zero LDS for B)
-// and streams 128 input cols at a time in 8 KiB XOR-swizzled LDS (reused as 8 KiB output WHT LDS).
-union Exl3Wmma32Smem {
-  _Float16 xs[32][128];
+// Short prompts (<64 rows) and DFlash unembed (P=7) keep the 8 KiB LDS single-launch 32-row kernel.
+// Long prefill chunks (>=64 rows) pre-transform FP16 WHT-128 inputs once and run 128-row RM=8 WMMA (32 KiB LDS).
+template <int RM>
+union Exl3WmmaSmem {
+  _Float16 xs[RM * 16][128];
   float out_tile[16][128];
 };
 
@@ -241,7 +243,7 @@ template <int K>
 __device__ __forceinline__ void Exl3Wmma32Body(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ suh, const __half* __restrict__ svh,
     const float* __restrict__ src, float* __restrict__ dst, int I, int O, int rows, int blk,
-    Exl3Wmma32Smem& smem) {
+    Exl3WmmaSmem<2>& smem) {
   const int tid = threadIdx.x;
   const int w = tid >> 5, lane = tid & 31, row16 = lane & 15;
   const int A = I >> 4;
@@ -257,14 +259,12 @@ __device__ __forceinline__ void Exl3Wmma32Body(
   typedef uint32_t U4 __attribute__((ext_vector_type(4)));
   const int chunk = lane >> 1;
   const int sub = lane & 1;
-  const int r0_sw = row16 & 7;
-  const int r1_sw = (16 + row16) & 7;
+  const int r_sw = row16 & 7;
   const bool live0 = row16 < rows;
   const bool live1 = (16 + row16) < rows;
 
   crucible::GemmF8 acc0 = {}, acc1 = {};
   for (int c0 = 0; c0 < I; c0 += 128) {
-    // Transform up to 32 rows x 128 cols via Wht128 into XOR-swizzled FP16 LDS (0 bank conflicts).
     __half s_in[4];
     crucible::LinScaleLane(suh, c0 + lane * 4, s_in);
     for (int r = w; r < rows; r += 8) {
@@ -294,21 +294,21 @@ __device__ __forceinline__ void Exl3Wmma32Body(
       __half2 p[4];
       crucible::DecodeLane<K, crucible::kMulTrue16>(w0, w1, w2, win.shift, p);
       const crucible::GemmH16 bw = crucible::GemmBFragment<false>(p, nullptr, lane);
-      const int k_c0 = sub_a * 2;
-      const int k_c1 = k_c0 + 1;
+      const int off0 = ((sub_a * 2) ^ r_sw) * 8;
+      const int off1 = ((sub_a * 2 + 1) ^ r_sw) * 8;
       crucible::GemmH16 af0 = {};
       if (live0) {
         U4* ap = reinterpret_cast<U4*>(&af0);
-        ap[0] = *reinterpret_cast<const U4*>(&smem.xs[row16][(k_c0 ^ r0_sw) * 8]);
-        ap[1] = *reinterpret_cast<const U4*>(&smem.xs[row16][(k_c1 ^ r0_sw) * 8]);
+        ap[0] = *reinterpret_cast<const U4*>(&smem.xs[row16][off0]);
+        ap[1] = *reinterpret_cast<const U4*>(&smem.xs[row16][off1]);
       }
       acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af0, bw, acc0);
       if (rows > 16) {
         crucible::GemmH16 af1 = {};
         if (live1) {
           U4* ap = reinterpret_cast<U4*>(&af1);
-          ap[0] = *reinterpret_cast<const U4*>(&smem.xs[16 + row16][(k_c0 ^ r1_sw) * 8]);
-          ap[1] = *reinterpret_cast<const U4*>(&smem.xs[16 + row16][(k_c1 ^ r1_sw) * 8]);
+          ap[0] = *reinterpret_cast<const U4*>(&smem.xs[16 + row16][off0]);
+          ap[1] = *reinterpret_cast<const U4*>(&smem.xs[16 + row16][off1]);
         }
         acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bw, acc1);
       }
@@ -319,7 +319,6 @@ __device__ __forceinline__ void Exl3Wmma32Body(
     __syncthreads();
   }
 
-  // Fused WHT-128 output transform + svh scaling via crucible::LinOutLane (zero partial global traffic).
   const int oc0 = blk * 128 + lane * 4;
   __half sv_h[4];
   crucible::LinScaleLane(svh, oc0, sv_h);
@@ -347,7 +346,7 @@ __device__ __forceinline__ void Exl3Wmma32Body(
 template <int K = 2>
 __device__ __forceinline__ void DispatchExl3Wmma32(
     int k, const uint32_t* tiles, const __half* suh, const __half* svh,
-    const float* src, float* dst, int I, int O, int rows, int blk, Exl3Wmma32Smem& smem) {
+    const float* src, float* dst, int I, int O, int rows, int blk, Exl3WmmaSmem<2>& smem) {
   if (k == K) Exl3Wmma32Body<K>(tiles, suh, svh, src, dst, I, O, rows, blk, smem);
   else if constexpr (K < crucible::kMaxWideDecodeK) {
     DispatchExl3Wmma32<K + 1>(k, tiles, suh, svh, src, dst, I, O, rows, blk, smem);
@@ -356,7 +355,7 @@ __device__ __forceinline__ void DispatchExl3Wmma32(
 
 __global__ void __launch_bounds__(256) InklingExl3Wmma32ProjKernel(
     const Exl3ProjectionBatch batch, int rows_total) {
-  __shared__ __align__(16) Exl3Wmma32Smem smem;
+  __shared__ __align__(16) Exl3WmmaSmem<2> smem;
   int index = 0;
 #pragma unroll
   for (int i = 1; i < 5; ++i) {
@@ -373,42 +372,10 @@ __global__ void __launch_bounds__(256) InklingExl3Wmma32ProjKernel(
                      batch.in, p.width, rows, blk, smem);
 }
 
-// Group equal experts into chunks of up to 32 rows for prefill WMMA (fits inside ws.groups [slots]).
-__global__ void __launch_bounds__(128) InklingMoeGroup32Kernel(
-    const int* ids, int slots, int bound, ExpertGroup* tasks, int* perm, int* inverse) {
-  const int tid = threadIdx.x;
-  __shared__ int count[128], start[128], next_row, next_group;
-  extern __shared__ int ordinal[];
-  count[tid] = 0;
-  if (!tid) next_row = next_group = 0;
-  __syncthreads();
-  for (int i = tid; i < slots; i += 128) ordinal[i] = atomicAdd(count + ids[i], 1);
-  __syncthreads();
-  int left = count[tid];
-  if (left) {
-    int row = start[tid] = atomicAdd(&next_row, left);
-    const int ng = (left + 31) / 32;
-    int group = atomicAdd(&next_group, ng);
-    while (left > 0) {
-      const int n = min(left, 32);
-      tasks[group++] = {tid, row, n};
-      left -= n;
-      row += n;
-    }
-  }
-  __syncthreads();
-  for (int i = next_group + tid; i < bound; i += 128) tasks[i] = {};
-  for (int i = tid; i < slots; i += 128) {
-    const int row = start[ids[i]] + ordinal[i];
-    perm[row] = i;
-    inverse[i] = row;
-  }
-}
-
 __global__ void __launch_bounds__(256) InklingExl3Wmma32RoutedKernel(
     const DeviceExl3Expert* __restrict__ experts, const float* __restrict__ x,
     float* __restrict__ y, int in, int out, bool down, const ExpertGroup* __restrict__ tasks, int slots) {
-  __shared__ __align__(16) Exl3Wmma32Smem smem;
+  __shared__ __align__(16) Exl3WmmaSmem<2> smem;
   const auto task = tasks[blockIdx.y];
   const int rows = task.rows;
   if (rows <= 0) return;
@@ -422,11 +389,229 @@ __global__ void __launch_bounds__(256) InklingExl3Wmma32RoutedKernel(
                      in, out, rows, int(blockIdx.x), smem);
 }
 
-inline int GroupExpertInputsWmma32(Inkling2DeviceWorkspace& ws, int slots, hipStream_t stream) {
+template <int RM, int K>
+__device__ __forceinline__ void Exl3WmmaBody(
+    const uint32_t* __restrict__ tiles, const __half* __restrict__ svh,
+    const __half* __restrict__ src_xh, float* __restrict__ dst, int I, int O, int rows, int blk,
+    Exl3WmmaSmem<RM>& smem) {
+  const int tid = threadIdx.x;
+  const int w = tid >> 5, lane = tid & 31, row16 = lane & 15;
+  const int A = I >> 4;
+  const int b_tile = blk * 8 + w;
+  constexpr int T = 8 * K;
+  const crucible::LaneWindow<K> win(lane);
+  const int o0 = win.d0;
+  const int o1 = (o0 + 1 < T) ? (o0 + 1) : (o0 + 1 - T);
+  const int o2 = (o0 + 2 < T) ? (o0 + 2) : (o0 + 2 - T);
+  const uint32_t* tile_base = tiles + size_t(b_tile) * size_t(A) * size_t(T);
+
+  typedef uint32_t U4 __attribute__((ext_vector_type(4)));
+  const int r_in = tid >> 4;  // 0..15 (16 rows loaded in parallel, 16 threads x 8 FP16s = 128 cols)
+  const int c8 = tid & 15;
+  // (rm * 16 + row16) & 7 == row16 & 7 for all rm since 16 is a multiple of 8.
+  const int r_sw = row16 & 7;
+
+  crucible::GemmF8 acc[RM] = {};
+  for (int c0 = 0; c0 < I; c0 += 128) {
+    // Load pre-transformed WHT-128 FP16 rows into XOR-swizzled LDS via 128-bit vector loads (0 bank conflicts).
+    for (int r = r_in; r < rows; r += 16) {
+      *reinterpret_cast<U4*>(&smem.xs[r][(c8 ^ (r & 7)) * 8]) =
+          *reinterpret_cast<const U4*>(src_xh + size_t(r) * I + c0 + c8 * 8);
+    }
+    __syncthreads();
+
+    const int a_base = c0 >> 4;
+    const uint32_t* tp0 = tile_base + size_t(a_base) * size_t(T);
+    uint32_t w0 = tp0[o0];
+    uint32_t w1 = tp0[o1];
+    uint32_t w2 = (K >= 5) ? tp0[o2] : 0u;
+#pragma unroll 1
+    for (int sub_a = 0; sub_a < 8; ++sub_a) {
+      uint32_t nw0 = 0u, nw1 = 0u, nw2 = 0u;
+      if (sub_a + 1 < 8) {
+        const uint32_t* ntp = tile_base + size_t(a_base + sub_a + 1) * size_t(T);
+        nw0 = ntp[o0];
+        nw1 = ntp[o1];
+        nw2 = (K >= 5) ? ntp[o2] : 0u;
+      }
+      __half2 p[4];
+      crucible::DecodeLane<K, crucible::kMulTrue16>(w0, w1, w2, win.shift, p);
+      const crucible::GemmH16 bw = crucible::GemmBFragment<false>(p, nullptr, lane);
+      const int k_c0 = sub_a * 2;
+      const int k_c1 = k_c0 + 1;
+      const int off0 = (k_c0 ^ r_sw) * 8;
+      const int off1 = (k_c1 ^ r_sw) * 8;
+#pragma unroll
+      for (int rm = 0; rm < RM; ++rm) {
+        if (rm == 0 || rows > rm * 16) {
+          const int rr = rm * 16 + row16;
+          crucible::GemmH16 af = {};
+          if (rr < rows) {
+            U4* ap = reinterpret_cast<U4*>(&af);
+            ap[0] = *reinterpret_cast<const U4*>(&smem.xs[rr][off0]);
+            ap[1] = *reinterpret_cast<const U4*>(&smem.xs[rr][off1]);
+          }
+          acc[rm] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bw, acc[rm]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+      w0 = nw0;
+      w1 = nw1;
+      w2 = nw2;
+    }
+    __syncthreads();
+  }
+
+  // Fused WHT-128 output transform + svh scaling via crucible::LinOutLane (zero partial global traffic).
+  const int oc0 = blk * 128 + lane * 4;
+  __half sv_h[4];
+  crucible::LinScaleLane(svh, oc0, sv_h);
+
+#pragma unroll
+  for (int h = 0; h < RM; ++h) {
+    const int r_base = h * 16;
+    if (r_base >= rows) break;
+    if (h > 0) __syncthreads();
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      smem.out_tile[crucible::prefill::FragmentRow(z)][w * 16 + row16] = acc[h][z];
+    }
+    __syncthreads();
+    const int n_h = min(16, rows - r_base);
+    for (int r = w; r < n_h; r += 8) {
+      float v[4];
+      crucible::LinOutLane(&smem.out_tile[r][lane * 4], sv_h, v);
+      float* d = dst + size_t(r_base + r) * O + oc0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) d[i] = v[i];
+    }
+  }
+}
+
+template <int RM, int K = 2>
+__device__ __forceinline__ void DispatchExl3Wmma(
+    int k, const uint32_t* tiles, const __half* svh,
+    const __half* src_xh, float* dst, int I, int O, int rows, int blk, Exl3WmmaSmem<RM>& smem) {
+  if (k == K) Exl3WmmaBody<RM, K>(tiles, svh, src_xh, dst, I, O, rows, blk, smem);
+  else if constexpr (K < crucible::kMaxWideDecodeK) {
+    DispatchExl3Wmma<RM, K + 1>(k, tiles, svh, src_xh, dst, I, O, rows, blk, smem);
+  }
+}
+
+// Pre-transform projection inputs ONCE per matrix (instead of repeating WHT-128 across all O/128 output blocks).
+__global__ void __launch_bounds__(256) InklingExl3WhtInProjKernel(
+    const Exl3ProjectionBatch batch, int rows_total, __half* __restrict__ xh_base) {
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int c0 = int(blockIdx.x) * 128;
+  const int r = int(blockIdx.y) * 8 + w;
+  const int j = int(blockIdx.z);
+  if (r >= rows_total || j >= batch.count) return;
+  const auto& p = batch.jobs[j];
+  __half s_in[4];
+  crucible::LinScaleLane(p.suh, c0 + lane * 4, s_in);
+  float v[4];
+  crucible::LinInLane(p.input + size_t(r) * batch.in + c0 + lane * 4, s_in, v);
+  typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+  const H4 h4 = {(_Float16)(v[0] * crucible::kHadNorm), (_Float16)(v[1] * crucible::kHadNorm),
+                 (_Float16)(v[2] * crucible::kHadNorm), (_Float16)(v[3] * crucible::kHadNorm)};
+  *reinterpret_cast<H4*>(xh_base + (size_t(j) * rows_total + size_t(r)) * batch.in + c0 + lane * 4) = h4;
+}
+
+__global__ void __launch_bounds__(256) InklingExl3Wmma128ProjKernel(
+    const Exl3ProjectionBatch batch, int rows_total, const __half* __restrict__ xh_base) {
+  __shared__ __align__(16) Exl3WmmaSmem<8> smem;
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < 5; ++i) {
+    if (i < batch.count && int(blockIdx.x) >= batch.jobs[i].first) index = i;
+  }
+  const auto& p = batch.jobs[index];
+  const int blk = int(blockIdx.x) - p.first;
+  const int r0 = int(blockIdx.y) * 128;
+  const int rows = min(128, rows_total - r0);
+  if (rows <= 0) return;
+  DispatchExl3Wmma<8>(p.k, p.tiles, p.svh,
+                      xh_base + (size_t(index) * rows_total + size_t(r0)) * batch.in,
+                      p.output + size_t(r0) * p.width,
+                      batch.in, p.width, rows, blk, smem);
+}
+
+// Group equal experts into chunks of up to max_rows (32 or 128) for prefill WMMA (0 dynamic LDS; reuses inverse).
+__global__ void __launch_bounds__(128) InklingMoeGroupWmmaKernel(
+    const int* ids, int slots, int bound, int max_rows, ExpertGroup* tasks, int* perm, int* inverse) {
+  const int tid = threadIdx.x;
+  __shared__ int count[128], start[128], next_row, next_group;
+  count[tid] = 0;
+  if (!tid) next_row = next_group = 0;
+  __syncthreads();
+  for (int i = tid; i < slots; i += 128) inverse[i] = atomicAdd(count + ids[i], 1);
+  __syncthreads();
+  int left = count[tid];
+  if (left) {
+    int row = start[tid] = atomicAdd(&next_row, left);
+    const int ng = (left + max_rows - 1) / max_rows;
+    int group = atomicAdd(&next_group, ng);
+    while (left > 0) {
+      const int n = min(left, max_rows);
+      tasks[group++] = {tid, row, n};
+      left -= n;
+      row += n;
+    }
+  }
+  __syncthreads();
+  for (int i = next_group + tid; i < bound; i += 128) tasks[i] = {};
+  for (int i = tid; i < slots; i += 128) {
+    const int row = start[ids[i]] + inverse[i];
+    perm[row] = i;
+    inverse[i] = row;
+  }
+}
+
+// Pre-transform routed expert inputs ONCE per expert group (instead of 9-18x across output blocks).
+__global__ void __launch_bounds__(256) InklingExl3WhtInRoutedKernel(
+    const DeviceExl3Expert* __restrict__ experts, const float* __restrict__ x,
+    __half* __restrict__ xh, int in, bool down, int z_idx, const ExpertGroup* __restrict__ tasks) {
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const auto task = tasks[blockIdx.y];
+  const int rows = task.rows;
+  if (rows <= 0) return;
+  const int c0 = int(blockIdx.x) * 128;
+  const auto& expert = experts[task.expert];
+  const auto& lin = down ? expert.down : (z_idx ? expert.up : expert.gate);
+  __half s_in[4];
+  crucible::LinScaleLane(lin.suh, c0 + lane * 4, s_in);
+  typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+  for (int r = w; r < rows; r += 8) {
+    float v[4];
+    crucible::LinInLane(x + size_t(task.first + r) * in + c0 + lane * 4, s_in, v);
+    const H4 h4 = {(_Float16)(v[0] * crucible::kHadNorm), (_Float16)(v[1] * crucible::kHadNorm),
+                   (_Float16)(v[2] * crucible::kHadNorm), (_Float16)(v[3] * crucible::kHadNorm)};
+    *reinterpret_cast<H4*>(xh + size_t(task.first + r) * in + c0 + lane * 4) = h4;
+  }
+}
+
+__global__ void __launch_bounds__(256) InklingExl3Wmma128RoutedKernel(
+    const DeviceExl3Expert* __restrict__ experts, const __half* __restrict__ xh,
+    float* __restrict__ y, int in, int out, bool down, int z_idx, const ExpertGroup* __restrict__ tasks, int slots) {
+  __shared__ __align__(16) Exl3WmmaSmem<8> smem;
+  const auto task = tasks[blockIdx.y];
+  const int rows = task.rows;
+  if (rows <= 0) return;
+  const auto& expert = experts[task.expert];
+  const auto& lin = down ? expert.down : (z_idx ? expert.up : expert.gate);
+  const int k = __builtin_amdgcn_readfirstlane(lin.k);
+  const size_t row = size_t(z_idx) * slots + size_t(task.first);
+  DispatchExl3Wmma<8>(k, lin.tiles, lin.svh,
+                      xh + size_t(task.first) * in,
+                      y + row * out,
+                      in, out, rows, int(blockIdx.x), smem);
+}
+
+inline int GroupExpertInputsWmma(Inkling2DeviceWorkspace& ws, int slots, int max_group_rows, hipStream_t stream) {
   const auto& g = ws.geom;
-  const int bound = std::min(slots, (slots + 31 * g.n_experts) / 32 + 1);
-  InklingMoeGroup32Kernel<<<1, 128, size_t(slots) * sizeof(int), stream>>>(
-      ws.top_k_idx, slots, bound, ws.groups, ws.sorted_slots, ws.packed_rows);
+  const int bound = std::min(slots, (slots + (max_group_rows - 1) * g.n_experts) / max_group_rows + 1);
+  InklingMoeGroupWmmaKernel<<<1, 128, 0, stream>>>(
+      ws.top_k_idx, slots, bound, max_group_rows, ws.groups, ws.sorted_slots, ws.packed_rows);
   HIP_OK(hipGetLastError());
   InklingGatherExpertInputsKernel<<<dim3((g.hidden + 255) / 256, slots), 256, 0, stream>>>(
       ws.mlp_in, ws.sorted_slots, g.top_k, g.hidden, ws.expert_out);
@@ -440,12 +625,43 @@ inline void LaunchExl3Wmma32Projections(const Exl3ProjectionBatch& batch, int ro
   HIP_OK(hipGetLastError());
 }
 
+inline void LaunchExl3Wmma128Projections(const Exl3ProjectionBatch& batch, int rows, __half* xh_scratch,
+                                         hipStream_t stream) {
+  if (!xh_scratch || rows <= 0 || batch.count <= 0 || batch.blocks <= 0 || batch.in <= 0 || (batch.in % 128) != 0) {
+    throw std::invalid_argument("inkling2: invalid LaunchExl3Wmma128Projections arguments");
+  }
+  const dim3 in_grid(batch.in / 128, (rows + 7) / 8, batch.count);
+  InklingExl3WhtInProjKernel<<<in_grid, 256, 0, stream>>>(batch, rows, xh_scratch);
+  HIP_OK(hipGetLastError());
+  const dim3 grid(batch.blocks, (rows + 127) / 128);
+  InklingExl3Wmma128ProjKernel<<<grid, 256, 0, stream>>>(batch, rows, xh_scratch);
+  HIP_OK(hipGetLastError());
+}
+
 inline void LaunchExl3Wmma32Routed(const DeviceExl3Expert* experts, const float* x, float* y,
                                    int slots, int in, int out, bool down, const ExpertGroup* tasks,
                                    int bound, hipStream_t stream) {
   const dim3 grid(out / 128, bound, down ? 1 : 2);
   InklingExl3Wmma32RoutedKernel<<<grid, 256, 0, stream>>>(experts, x, y, in, out, down, tasks, slots);
   HIP_OK(hipGetLastError());
+}
+
+inline void LaunchExl3Wmma128Routed(const DeviceExl3Expert* experts, const float* x, float* y, __half* xh_scratch,
+                                    int slots, int in, int out, bool down, const ExpertGroup* tasks,
+                                    int bound, hipStream_t stream) {
+  if (!experts || !x || !y || !xh_scratch || !tasks || slots <= 0 || bound <= 0 ||
+      in <= 0 || out <= 0 || (in % 128) != 0 || (out % 128) != 0) {
+    throw std::invalid_argument("inkling2: invalid LaunchExl3Wmma128Routed arguments");
+  }
+  const int z_count = down ? 1 : 2;
+  for (int z = 0; z < z_count; ++z) {
+    InklingExl3WhtInRoutedKernel<<<dim3(in / 128, bound), 256, 0, stream>>>(
+        experts, x, xh_scratch, in, down, z, tasks);
+    HIP_OK(hipGetLastError());
+    InklingExl3Wmma128RoutedKernel<<<dim3(out / 128, bound), 256, 0, stream>>>(
+        experts, xh_scratch, y, in, out, down, z, tasks, slots);
+    HIP_OK(hipGetLastError());
+  }
 }
 
 }  // namespace crucible::inkling2

@@ -5,14 +5,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- --yes --pack 4.05
 #
 # What it does, in order:
-#   1. checks this system and the tools it needs (git, curl, python3, gzip, sha256sum)
-#   2. downloads SHA256SUMS and the manifest of the pinned release tag into a temp folder
-#   3. downloads the release engine (gfx1151, built with ROCm 10.2; it runs on 10.2, 10.1 and 7.2.4) into the same folder
-#   4. checks the sha256 of every download. It runs nothing before this check passes
+#   1. checks this system and the tools it needs (git, curl, python3, sha256sum)
+#   2. downloads SHA256SUMS and checks its pin
+#   3. downloads the release archive (gfx1151, built with ROCm 10.2; it runs on 10.2, 10.1 and 7.2.4) into the same folder
+#   4. checks the archive and each file against manifest.json before installation
 #   5. checks that the libraries of the engine exist on this machine. A missing package is shown as an exact command,
 #      and the installer asks once before it runs sudo
 #   6. clones the source at the pinned tag (a normal git checkout, so updates work)
-#   7. puts the engine in build/engine/ and hands over to ./crucible setup
+#   7. puts the server in build/ and the plugins in build/lib/ and hands over to ./crucible setup
 # It never touches the boot loader, the kernel command line or any file outside the install folder, the install log and
 # the folders of a package install that you approve. The whole script is one { ... } group: bash reads it to the
 # closing brace before it runs a line, so a download that stops half way runs nothing.
@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.44.20"
-PIN_SUMS_SHA256="5577dc4792abd778cf39b981c6492d70c24ecd5f490a7a52426741973f0aabdc"
+PIN_TAG="v0.44.21"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"
@@ -104,7 +104,7 @@ Usage:
 Options:
   --dir DIR         install folder (default $HOME/crucible)
   --tag vX.Y.Z      install this release (alias: --version); overrides CRUCIBLE_TAG
-  --source-build    do not download the engine (the manifest is still checked); ./crucible setup builds it from source (about 16 minutes with the ROCm 7.2.4 compiler)
+  --source-build    verify the archive but skip binary installation; ./crucible setup builds it from source (about 16 minutes with the ROCm 7.2.4 compiler)
   --dry-run         show the plan and run the read-only machine checks; change nothing (exit 6: this machine cannot run Crucible)
   --yes, -y         no questions in ./crucible setup (the sudo question is never answered for you)
   --remove-models   with uninstall: also remove the model pack and the state folder
@@ -112,7 +112,7 @@ Options:
 Every other option goes to ./crucible setup (for example --pack 4.05 or --state-dir DIR). The installer checks these options
 before any download: use the full names (./crucible setup --help lists them).
 
-Steps: check the system, download SHA256SUMS and the manifest, download the engine, check every sha256, check the libraries,
+Steps: check the system, download SHA256SUMS and the release archive, check every sha256, check the libraries,
 get the source at the pinned tag, put the engine in place and run setup. Nothing runs before the sha256 check passes.
 The installer asks once before it runs sudo, and shows the exact command first. It never changes the boot settings.
 The log is $XDG_STATE_HOME/crucible/install.log (default ~/.local/state/crucible/install.log).
@@ -314,7 +314,6 @@ pkg_for() {
     arch:tool-python3) echo python ;;
     debian:tool-python3) echo "python3 python3-venv" ;;
     fedora:tool-python3) echo python3 ;;
-    arch:tool-gzip | debian:tool-gzip | fedora:tool-gzip) echo gzip ;;
     arch:tool-curl | debian:tool-curl | fedora:tool-curl) echo curl ;;
     arch:tool-sha256sum | debian:tool-sha256sum | fedora:tool-sha256sum) echo coreutils ;;
     arch:tool-make) echo "make gcc" ;;
@@ -403,7 +402,7 @@ venv_works() {
 check_tools() {
   local family missing=() pkgs=() tool p now=0
   family=$(os_family)
-  for tool in git curl python3 gzip sha256sum; do
+  for tool in git curl python3 sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if [ "${1:-}" = venv ] && command -v python3 >/dev/null 2>&1 && [ -n "$(pkg_for "$family" tool-python3-venv)" ] && ! venv_works; then
@@ -414,8 +413,8 @@ check_tools() {
     p=$(pkg_for "$family" "tool-$tool")
     [ -n "$p" ] || die 3 "The tool $tool is missing, and its package is not known for this system. Install it, then run this again."
     pkgs+=("$p")
-    # The download needs curl and the check needs sha256sum: those two cannot wait for the one question.
-    case "$tool" in curl | sha256sum) now=1 ;; esac
+    # The download and verification tools must be available before the library check.
+    case "$tool" in curl | sha256sum | python3) now=1 ;; esac
   done
   if [ "$now" = 1 ]; then
     ensure_packages "$family" "${pkgs[*]}"
@@ -729,16 +728,7 @@ init_settings() {
   if [ -z "$SUMS_PIN" ] && [ "$TAG" = "$PIN_TAG" ]; then
     SUMS_PIN=$PIN_SUMS_SHA256
   fi
-  STEM="crucible-engine-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64"
-  ASSET_GZ="$STEM.gz"
-  ASSET_NEEDS="$STEM.needs"
-  QWEN4_STEM="crucible-qwen4-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64"
-  QWEN4_GZ="$QWEN4_STEM.gz"
-  SERVER_GZ="crucible-${TAG}-linux-x86_64.gz"
-  FN_PLUGIN_GZ="libcrucible_flashnext-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
-  Q4_PLUGIN_GZ="libcrucible_qwen4-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
-  G5_PLUGIN_GZ="libcrucible_glm5next-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
-  I2_PLUGIN_GZ="libcrucible_inkling2-${TAG}-${GPU_ARCH_NAME}-rocm${ROCM_SERIES}-linux-x86_64.so.gz"
+  ASSET="crucible-${TAG}-linux-x86_64-${GPU_ARCH_NAME}.tar.gz"
   ROCM_DIR=${ROCM_PATH:-/opt/rocm}
   PROC_DIR=${CRUCIBLE_PROC:-/proc}
   SYS_DIR=${CRUCIBLE_SYS:-/sys}
@@ -820,188 +810,243 @@ file_sha256() {
   sha256sum "$1" | cut -d ' ' -f 1
 }
 
-# 0 when DIR holds the release engine of TAG as installed by this script
+# A piped install must check the download before it can use any code from the checkout.
+bundle_tool() {
+  python3 -I - "$@" <<'PYTHON'
+"""The release format. Keep the standalone copy in install.sh identical (see test_unified_release_assets)."""
+import contextlib
+import gzip
+import hashlib
+import json
+import re
+import tarfile
+import zlib
+
+ARCH = "gfx1151"
+ROCM_SERIES = "10.2"
+FAMILIES = ("flashnext", "glm5next", "inkling2", "qwen4")
+FILES = ("crucible", *(f"libcrucible_{family}.so" for family in FAMILIES))
+MAX_UNPACKED = 4 << 30
+MAX_MANIFEST = 1 << 20
+
+
+def asset_name(tag):
+    return f"crucible-{tag}-linux-x86_64-{ARCH}.tar.gz"
+
+
+def sums_hash(data, name):
+    match = re.fullmatch(rb"([0-9a-f]{64}) [ *]" + re.escape(name.encode()) + rb"\n?", data)
+    if not match:
+        raise ValueError(f"SHA256SUMS must list only {name} with one SHA-256 hash.")
+    return match[1].decode()
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate key in the release manifest.")
+    return result
+
+
+def check_manifest(m, tag, commit=None):
+    if not isinstance(m, dict) or type(m.get("schema_version")) is not int or m["schema_version"] != 2:
+        raise ValueError("Unknown release manifest format.")
+    for key, expected in (("tag", tag), ("arch", ARCH), ("rocm_series", ROCM_SERIES)):
+        if m.get(key) != expected:
+            raise ValueError(f"Release manifest {key} is {m.get(key)!r}, expected {expected!r}.")
+    if not isinstance(m.get("commit"), str) or not re.fullmatch(r"[0-9a-f]{40}", m["commit"]):
+        raise ValueError("Invalid release manifest commit.")
+    if commit is not None and m["commit"] != commit:
+        raise ValueError(f"Release manifest commit {m['commit']} differs from the commit of tag {tag} ({commit}).")
+    for key in ("glibc_floor", "glibcxx_floor"):
+        if not isinstance(m.get(key), str) or not re.fullmatch(r"(?:[0-9]{1,6}(?:\.[0-9]{1,6}){0,3})?", m[key]):
+            raise ValueError(f"Invalid {key} in the release manifest.")
+    for key in ("needs_extra", "rocm_needs"):
+        if not isinstance(m.get(key), list) or not all(
+            isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", n) for n in m[key]
+        ):
+            raise ValueError(f"Invalid library list: {key}.")
+    if not isinstance(m.get("build_info"), dict) or not isinstance(m.get("members"), dict) or set(m["members"]) != set(FILES):
+        raise ValueError("The release manifest must include build_info, the server and all four plugins.")
+    for name, entry in m["members"].items():
+        if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
+                or not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            raise ValueError(f"Invalid size or SHA-256 for {name}.")
+
+
+def _copy(src, size, dst):
+    digest = hashlib.sha256()
+    while size:
+        chunk = src.read(min(size, 1 << 20))
+        if not chunk:
+            raise ValueError("Truncated release archive.")
+        digest.update(chunk)
+        if dst is not None:
+            dst.write(chunk)
+        size -= len(chunk)
+    return digest.hexdigest()
+
+
+def verify(path, tag, commit=None, output=None):
+    """Read a flat USTAR stream once. Only the caller can choose output paths, in a private staging folder."""
+    remaining = {*FILES, "manifest.json"}
+    actual = {}
+    total = 0
+    try:
+        with gzip.open(path, "rb") as src:
+            while remaining:
+                # Read fixed headers, so extended names and sparse maps cannot allocate unbounded memory.
+                item = tarfile.TarInfo.frombuf(src.read(512), "utf-8", "strict")
+                name = item.name
+                if name not in remaining or item.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or item.linkname:
+                    raise ValueError(f"Unexpected, duplicate or non-regular archive member: {name!r}.")
+                remaining.remove(name)
+                total += item.size
+                if item.size <= 0 or total > MAX_UNPACKED or (name == "manifest.json" and item.size > MAX_MANIFEST):
+                    raise ValueError(f"Archive member {name} is empty or too large.")
+                if name == "manifest.json":
+                    manifest = json.loads(src.read(item.size).decode(), object_pairs_hook=_unique)
+                    check_manifest(manifest, tag, commit)
+                else:
+                    with output(name) if output else contextlib.nullcontext() as dst:
+                        actual[name] = {"size": item.size, "sha256": _copy(src, item.size, dst)}
+                if any(src.read(-item.size % 512)):
+                    raise ValueError(f"Invalid archive padding after {name}.")
+            # Consume the end markers and gzip trailer. Do not ignore a second archive or a bad CRC.
+            tail = src.read(tarfile.RECORDSIZE + 1025)
+            if len(tail) < 1024 or len(tail) % 512 or len(tail) > tarfile.RECORDSIZE + 512 or any(tail):
+                raise ValueError("Unexpected member or invalid end of release archive.")
+    except (tarfile.TarError, OSError, EOFError, zlib.error, RecursionError) as exc:
+        raise ValueError(f"Cannot unpack the release archive: {exc}") from exc
+    for name in FILES:
+        if actual[name] != manifest["members"][name]:
+            raise ValueError(f"The size or SHA-256 of {name} does not match the release manifest.")
+    return manifest
+
+
+def installed_path(build, name):
+    return build / name if name == "crucible" else build / "lib" / name
+
+
+def check_install(build, record, tag):
+    check_manifest(record, tag)
+    if record.get("asset") != asset_name(tag) or record.get("format") != 2:
+        raise ValueError("Invalid release record.")
+    if any(d.is_symlink() for d in (build, build / "lib", build / "engine")):
+        raise ValueError("Linked build folder.")
+    for name in FILES:
+        path = installed_path(build, name)
+        entry = record["members"][name]
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]:
+            raise ValueError(f"Missing or changed file: {path}")
+        with path.open("rb") as src:
+            if _copy(src, entry["size"], None) != entry["sha256"]:
+                raise ValueError(f"Invalid SHA-256: {path}")
+
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+
+def retired_engines(engines):
+    # Keep developer builds. Only retire files whose hashes still match the old installer record.
+    record = engines / "release.json"
+    if not record.is_file() or record.is_symlink():
+        return
+    try:
+        old = json.loads(record.read_text(), object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        return  # A damaged record proves no ownership.
+    if isinstance(old, dict) and old.get("format") == 1:
+        for name, key in (("crucible", "engine_sha256"), ("crucible-qwen4", "qwen4_sha256")):
+            path = engines / name
+            if not path.is_symlink() and path.is_file() and old.get(key):
+                with path.open("rb") as src:
+                    if _copy(src, path.stat().st_size, None) == old[key]:
+                        yield path
+
+
+def place(work, build):
+    for folder in (build, build / "lib", build / "engine"):
+        if folder.is_symlink():
+            raise ValueError(f"Refusing a linked folder: {folder}")
+        folder.mkdir(exist_ok=True)
+    # Copy across file systems before the first rename. Keep the old files until the record is in place.
+    targets = {name: installed_path(build, name) for name in FILES}
+    targets["release.json"] = build / "engine/release.json"
+    with tempfile.TemporaryDirectory(dir=build) as tmp:
+        stage = Path(tmp)
+        for name, dst in targets.items():
+            if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+                raise ValueError(f"Invalid install target: {dst}")
+            shutil.copyfile(work / name, stage / name)
+            (stage / name).chmod(0o644 if name == "release.json" else 0o755)
+            if dst.exists():
+                os.link(dst, stage / (name + ".old"))
+        changed = []
+        retired = []
+        try:
+            for path in retired_engines(build / "engine"):
+                path.replace(stage / (path.name + ".legacy"))
+                retired.append(path)
+            for name, dst in targets.items():
+                (stage / name).replace(dst)
+                changed.append(name)
+        except (OSError, ValueError):
+            for path in retired:
+                (stage / (path.name + ".legacy")).replace(path)
+            for name in reversed(changed):
+                old = stage / (name + ".old")
+                if old.exists():
+                    old.replace(targets[name])
+                else:
+                    targets[name].unlink()
+            raise
+
+
+try:
+    action, root, tag, *args = sys.argv[1:]
+    root = Path(root)
+    if action == "status":
+        record = root / "engine/release.json"
+        if record.is_symlink() or not record.is_file():
+            sys.exit(1)
+        check_install(root, json.loads(record.read_text(), object_pairs_hook=_unique), tag)
+    elif action == "place":
+        place(root, Path(args[0]))
+    elif action == "hash":
+        print(sums_hash((root / "SHA256SUMS").read_bytes(), asset_name(tag)))
+    elif action == "verify":
+        name = asset_name(tag)
+        output = None if args[0] == "1" else lambda n: (root / n).open("xb")
+        m = verify(root / name, tag, output=output)
+        (root / "release.json").write_text(json.dumps({**m, "format": 2, "asset": name}) + "\n")
+        print(m["commit"], m["glibc_floor"], m["glibcxx_floor"], *m["needs_extra"], sep="\n")
+except (OSError, ValueError, RecursionError) as exc:
+    sys.exit(str(exc))
+PYTHON
+}
+
 engine_record_ok() {
-  local rec="$DIR/build/engine/release.json" eng="$DIR/build/engine/crucible" q4="$DIR/build/engine/crucible-qwen4"
-  local srv="$DIR/build/crucible" fn_so="$DIR/build/lib/libcrucible_flashnext.so" q4_so="$DIR/build/lib/libcrucible_qwen4.so" g5_so="$DIR/build/lib/libcrucible_glm5next.so"
-  local i2_so="$DIR/build/lib/libcrucible_inkling2.so"
-  local sha
-  [ -f "$rec" ] && [ ! -L "$rec" ] && [ -f "$eng" ] && [ ! -L "$eng" ] || return 1
-  [ "$(json_get "$rec" tag)" = "$TAG" ] || return 1
-  [ "$(json_get "$rec" engine_sha256)" = "$(file_sha256 "$eng")" ] || return 1
-  sha=$(json_get "$rec" qwen4_sha256)
-  if [ -n "$sha" ]; then
-    [ -f "$q4" ] && [ ! -L "$q4" ] && [ "$sha" = "$(file_sha256 "$q4")" ] || return 1
-  fi
-  sha=$(json_get "$rec" server_sha256)
-  if [ -n "$sha" ]; then
-    [ -f "$srv" ] && [ ! -L "$srv" ] && [ "$sha" = "$(file_sha256 "$srv")" ] || return 1
-  fi
-  sha=$(json_get "$rec" flashnext_plugin_sha256)
-  if [ -n "$sha" ]; then
-    [ -f "$fn_so" ] && [ ! -L "$fn_so" ] && [ "$sha" = "$(file_sha256 "$fn_so")" ] || return 1
-  fi
-  sha=$(json_get "$rec" qwen4_plugin_sha256)
-  if [ -n "$sha" ]; then
-    [ -f "$q4_so" ] && [ ! -L "$q4_so" ] && [ "$sha" = "$(file_sha256 "$q4_so")" ] || return 1
-  fi
-  sha=$(json_get "$rec" glm5next_plugin_sha256)
-  if [ -n "$sha" ]; then
-    [ -f "$g5_so" ] && [ ! -L "$g5_so" ] && [ "$sha" = "$(file_sha256 "$g5_so")" ] || return 1
-  fi
-  sha=$(json_get "$rec" inkling2_plugin_sha256)
-  if [ -n "$sha" ]; then
-    [ -f "$i2_so" ] && [ ! -L "$i2_so" ] && [ "$sha" = "$(file_sha256 "$i2_so")" ] || return 1
-  fi
+  bundle_tool status "$DIR/build" "$TAG" 2>/dev/null
 }
 
 # ---- download and checks ------------------------------------------------------------------------------------------
 
 fetch() {
-  local name=$1 url="$RELEASE_BASE/$1" opts=(-fsSL)
+  local name=$1 url="$RELEASE_BASE/$1" opts=(-fsSL) limit=3221225472
+  [ "$name" = SHA256SUMS ] && limit=1024
   [ -t 2 ] && opts=(-fL --progress-bar)
   # https or a local file at the start; a redirect may go to https only (never to http, never to a file).
-  opts+=(--proto '=https,file' --proto-redir '=https')
+  opts+=(--max-filesize "$limit" --proto '=https,file' --proto-redir '=https')
   log_line "download $url"
   if ! curl "${opts[@]}" --retry 3 --connect-timeout 20 -o "$WORK/$name.part" "$url" </dev/null 2>>"${LOG:-/dev/null}"; then
     rm -f -- "$WORK/$name.part"
     die 4 "The download of $url failed. Nothing was installed. Check the network and run this again. To build the engine from source instead, run again with --source-build."
   fi
   mv -f -- "$WORK/$name.part" "$WORK/$name"
-}
-
-sums_hash() {
-  awk -v n="$1" '{ f = $2; sub(/^\*/, "", f); if (f == n) print $1 }' "$WORK/SHA256SUMS"
-}
-
-sums_has() {
-  [ -n "$(sums_hash "$1")" ]
-}
-
-verify_download() {
-  local name=$1 want have count
-  count=$(sums_hash "$name" | sort -u | wc -l)
-  [ "$count" -ge 1 ] || die 4 "$name is not listed in SHA256SUMS. Nothing was installed."
-  [ "$count" -eq 1 ] || die 4 "SHA256SUMS lists $name with different hashes. Nothing was installed."
-  want=$(sums_hash "$name" | head -n 1)
-  [[ $want =~ ^[0-9a-f]{64}$ ]] || die 4 "SHA256SUMS has a bad line for $name. Nothing was installed."
-  have=$(file_sha256 "$WORK/$name")
-  [ "$want" = "$have" ] || die 4 "The sha256 of $name does not match SHA256SUMS (expected $want, got $have). The download is bad or partial. Nothing was installed."
-  say "  sha256 ok: $name"
-}
-
-man_get() {
-  awk -v k="$1" '$1 == k { print $2; exit }' "$WORK/$ASSET_NEEDS"
-}
-
-check_manifest() {
-  [ "$(man_get format)" = "1" ] || die 4 "The manifest has an unknown format. Nothing was installed."
-  [ "$(man_get tag)" = "$TAG" ] || die 4 "The manifest is for another release ($(man_get tag)), not $TAG. Nothing was installed."
-  [ "$(man_get arch)" = "$GPU_ARCH_NAME" ] || die 4 "The manifest is for another GPU ($(man_get arch)). Nothing was installed."
-  [ "$(man_get rocm)" = "$ROCM_SERIES" ] || die 4 "The manifest is for ROCm $(man_get rocm), not $ROCM_SERIES. Nothing was installed."
-  MAN_COMMIT=$(man_get commit)
-  MAN_SHA=$(man_get binary_sha256)
-  MAN_QWEN4_SHA=$(man_get qwen4_binary_sha256)
-  MAN_SERVER_SHA=$(man_get server_binary_sha256)
-  MAN_FN_PLUGIN_SHA=$(man_get flashnext_plugin_sha256)
-  MAN_Q4_PLUGIN_SHA=$(man_get qwen4_plugin_sha256)
-  MAN_G5_PLUGIN_SHA=$(man_get glm5next_plugin_sha256)
-  MAN_I2_PLUGIN_SHA=$(man_get inkling2_plugin_sha256)
-  GLIBC_MIN=$(man_get glibc_min)
-  GLIBCXX_MIN=$(man_get glibcxx_min)
-  [[ $MAN_COMMIT =~ ^[0-9a-f]{40}$ ]] || die 4 "The manifest has a bad commit. Nothing was installed."
-  [[ $MAN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad engine hash. Nothing was installed."
-  if [ -n "$MAN_QWEN4_SHA" ]; then
-    [[ $MAN_QWEN4_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad qwen4 engine hash. Nothing was installed."
-  fi
-  if [ -n "$MAN_SERVER_SHA" ]; then
-    [[ $MAN_SERVER_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad server binary hash. Nothing was installed."
-  fi
-  if [ -n "$MAN_FN_PLUGIN_SHA" ]; then
-    [[ $MAN_FN_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad flashnext plugin hash. Nothing was installed."
-  fi
-  if [ -n "$MAN_Q4_PLUGIN_SHA" ]; then
-    [[ $MAN_Q4_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad qwen4 plugin hash. Nothing was installed."
-  fi
-  if [ -n "$MAN_G5_PLUGIN_SHA" ]; then
-    [[ $MAN_G5_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad glm5next plugin hash. Nothing was installed."
-  fi
-  if [ -n "$MAN_I2_PLUGIN_SHA" ]; then
-    [[ $MAN_I2_PLUGIN_SHA =~ ^[0-9a-f]{64}$ ]] || die 4 "The manifest has a bad inkling2 plugin hash. Nothing was installed."
-  fi
-  [[ $GLIBC_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad glibc version. Nothing was installed."
-  [[ $GLIBCXX_MIN =~ ^([0-9]+(\.[0-9]+)*)?$ ]] || die 4 "The manifest has a bad libstdc++ version. Nothing was installed."
-  NEEDS=()
-  local lib
-  while read -r lib; do
-    [[ $lib =~ ^[A-Za-z0-9._+-]+$ ]] || die 4 "The manifest names a library with a bad name. Nothing was installed."
-    NEEDS+=("$lib")
-  done < <(awk '$1 == "need" { print $2 }' "$WORK/$ASSET_NEEDS")
-}
-
-unpack_engine() {
-  gzip -dc "$WORK/$ASSET_GZ" >"$WORK/engine" 2>>"${LOG:-/dev/null}" || die 4 "The engine file could not be unpacked. Nothing was installed."
-  [ "$(file_sha256 "$WORK/engine")" = "$MAN_SHA" ] || die 4 "The unpacked engine does not match the sha256 in the manifest. Nothing was installed."
-  chmod 700 "$WORK/engine"
-  QWEN4_SHA=""
-  if [ "${HAS_QWEN4:-0}" = 1 ]; then
-    gzip -dc "$WORK/$QWEN4_GZ" >"$WORK/engine-qwen4" 2>>"${LOG:-/dev/null}" || die 4 "The qwen4 engine file could not be unpacked. Nothing was installed."
-    QWEN4_SHA=$(file_sha256 "$WORK/engine-qwen4")
-    if [ -n "$MAN_QWEN4_SHA" ] && [ "$QWEN4_SHA" != "$MAN_QWEN4_SHA" ]; then
-      die 4 "The unpacked qwen4 engine does not match the sha256 in the manifest. Nothing was installed."
-    fi
-    chmod 700 "$WORK/engine-qwen4"
-  fi
-  SERVER_SHA=""
-  if [ "${HAS_SERVER:-0}" = 1 ]; then
-    [ -n "$MAN_SERVER_SHA" ] || die 4 "SHA256SUMS lists $SERVER_GZ but server_binary_sha256 is missing from the manifest. Nothing was installed."
-    gzip -dc "$WORK/$SERVER_GZ" >"$WORK/crucible-server" 2>>"${LOG:-/dev/null}" || die 4 "The unified crucible binary could not be unpacked. Nothing was installed."
-    SERVER_SHA=$(file_sha256 "$WORK/crucible-server")
-    if [ "$SERVER_SHA" != "$MAN_SERVER_SHA" ]; then
-      die 4 "The unpacked crucible binary does not match the sha256 in the manifest. Nothing was installed."
-    fi
-    chmod 700 "$WORK/crucible-server"
-  fi
-  FN_PLUGIN_SHA=""
-  if [ "${HAS_FN_PLUGIN:-0}" = 1 ]; then
-    [ -n "$MAN_FN_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $FN_PLUGIN_GZ but flashnext_plugin_sha256 is missing from the manifest. Nothing was installed."
-    gzip -dc "$WORK/$FN_PLUGIN_GZ" >"$WORK/libcrucible_flashnext.so" 2>>"${LOG:-/dev/null}" || die 4 "The flashnext plugin could not be unpacked. Nothing was installed."
-    FN_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_flashnext.so")
-    if [ "$FN_PLUGIN_SHA" != "$MAN_FN_PLUGIN_SHA" ]; then
-      die 4 "The unpacked flashnext plugin does not match the sha256 in the manifest. Nothing was installed."
-    fi
-    chmod 700 "$WORK/libcrucible_flashnext.so"
-  fi
-  Q4_PLUGIN_SHA=""
-  if [ "${HAS_Q4_PLUGIN:-0}" = 1 ]; then
-    [ -n "$MAN_Q4_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $Q4_PLUGIN_GZ but qwen4_plugin_sha256 is missing from the manifest. Nothing was installed."
-    gzip -dc "$WORK/$Q4_PLUGIN_GZ" >"$WORK/libcrucible_qwen4.so" 2>>"${LOG:-/dev/null}" || die 4 "The qwen4 plugin could not be unpacked. Nothing was installed."
-    Q4_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_qwen4.so")
-    if [ "$Q4_PLUGIN_SHA" != "$MAN_Q4_PLUGIN_SHA" ]; then
-      die 4 "The unpacked qwen4 plugin does not match the sha256 in the manifest. Nothing was installed."
-    fi
-    chmod 700 "$WORK/libcrucible_qwen4.so"
-  fi
-  G5_PLUGIN_SHA=""
-  if [ "${HAS_G5_PLUGIN:-0}" = 1 ]; then
-    [ -n "$MAN_G5_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $G5_PLUGIN_GZ but glm5next_plugin_sha256 is missing from the manifest. Nothing was installed."
-    gzip -dc "$WORK/$G5_PLUGIN_GZ" >"$WORK/libcrucible_glm5next.so" 2>>"${LOG:-/dev/null}" || die 4 "The glm5next plugin could not be unpacked. Nothing was installed."
-    G5_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_glm5next.so")
-    if [ "$G5_PLUGIN_SHA" != "$MAN_G5_PLUGIN_SHA" ]; then
-      die 4 "The unpacked glm5next plugin does not match the sha256 in the manifest. Nothing was installed."
-    fi
-    chmod 700 "$WORK/libcrucible_glm5next.so"
-  fi
-  I2_PLUGIN_SHA=""
-  if [ "${HAS_I2_PLUGIN:-0}" = 1 ]; then
-    [ -n "$MAN_I2_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $I2_PLUGIN_GZ but inkling2_plugin_sha256 is missing from the manifest. Nothing was installed."
-    gzip -dc "$WORK/$I2_PLUGIN_GZ" >"$WORK/libcrucible_inkling2.so" 2>>"${LOG:-/dev/null}" || die 4 "The inkling2 plugin could not be unpacked. Nothing was installed."
-    I2_PLUGIN_SHA=$(file_sha256 "$WORK/libcrucible_inkling2.so")
-    if [ "$I2_PLUGIN_SHA" != "$MAN_I2_PLUGIN_SHA" ]; then
-      die 4 "The unpacked inkling2 plugin does not match the sha256 in the manifest. Nothing was installed."
-    fi
-    chmod 700 "$WORK/libcrucible_inkling2.so"
-  fi
 }
 
 # ---- the libraries of the target ------------------------------------------------------------------------------------
@@ -1029,7 +1074,6 @@ lib_present() {
 # Fills ENGINE_USABLE (1 or 0), ENGINE_WHY and MISSING (library names). A missing library is not a reason for the source
 # build: ROCm needs it too. It is a package to install.
 check_target() {
-  local pre=${1:-}
   LDD_USED=0
   ENGINE_USABLE=1
   ENGINE_WHY=""
@@ -1037,13 +1081,26 @@ check_target() {
   LDLIST=$(ldconfig_list)
   local have lib out libcxx
   have=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')
-  if [ -n "$have" ] && [ -n "$GLIBC_MIN" ] && ! ver_ge "$have" "$GLIBC_MIN"; then
+  if [ -n "$GLIBC_MIN" ] && ! [[ $have =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    ENGINE_USABLE=0
+    ENGINE_WHY="Cannot verify glibc on this system. The release needs glibc $GLIBC_MIN or newer."
+    return 0
+  fi
+  if [ -n "$GLIBC_MIN" ] && ! ver_ge "$have" "$GLIBC_MIN"; then
     ENGINE_USABLE=0
     ENGINE_WHY="This system has glibc $have. The release engine needs glibc $GLIBC_MIN or newer."
     return 0
   fi
   libcxx=$(printf '%s\n' "$LDLIST" | awk '$1 == "libstdc++.so.6" { print $NF; exit }')
-  if [ -n "$libcxx" ] && [ -f "$libcxx" ] && [ -n "$GLIBCXX_MIN" ]; then
+  if [ -z "$LDLIST" ]; then
+    local d
+    for d in /usr/lib /usr/lib64 /lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu; do
+      if [ -f "$d/libstdc++.so.6" ]; then libcxx="$d/libstdc++.so.6"; break; fi
+    done
+  fi
+  if [ -n "$GLIBCXX_MIN" ] && [ ! -r "$libcxx" ]; then
+    MISSING+=("libstdc++.so.6")
+  elif [ -n "$GLIBCXX_MIN" ]; then
     local pat
     pat="GLIBCXX_$(printf '%s' "$GLIBCXX_MIN" | sed 's/\./\\./g')"
     if ! LC_ALL=C grep -aqE "${pat}([^0-9]|\$)" "$libcxx"; then
@@ -1052,15 +1109,10 @@ check_target() {
       return 0
     fi
   fi
-  [ -n "$LDLIST" ] && [ -z "$libcxx" ] && MISSING+=("libstdc++.so.6")
-  # With ROCm on this machine, ldd shows the real list of the engine, and ROCm of this machine decides what it needs. It runs
-  # after the sha256 check, never before. Then ldd is the check, and the manifest list is not used: the ROCm of the build
-  # host may need libraries that the ROCm of this machine does not need. Before the unpack ("pre") there is no engine file
-  # yet, and without ROCm ldd cannot show the libraries of ROCm: then the manifest list (the libraries that the engine itself
-  # names) is the check.
+  # Only the local ROCm installation determines which indirect libraries are necessary.
   out=""
-  if [ "$pre" != pre ] && [ -d "$ROCM_DIR/lib" ]; then
-    out=$(LD_LIBRARY_PATH="$ROCM_DIR/lib:$ROCM_DIR/lib64" ldd "$WORK/engine" 2>/dev/null) || out=""
+  if [ -d "$ROCM_DIR/lib" ]; then
+    out=$(LD_LIBRARY_PATH="$ROCM_DIR/lib:$ROCM_DIR/lib64" ldd "$WORK/crucible" "$WORK"/libcrucible_*.so 2>/dev/null) || :
     grep -q '=>' <<<"$out" && LDD_USED=1
   fi
   if [ "$LDD_USED" = 1 ]; then
@@ -1143,73 +1195,35 @@ install_missing_libraries() {
 
 # ---- steps 2 to 5: the engine --------------------------------------------------------------------------------------
 
-# fetch_lists: SHA256SUMS and the manifest (the file that names the commit of the tag).
-fetch_lists() {
+get_pin() {
+  local want meta
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/crucible-install.XXXXXX") || die 4 "Could not make a temp folder."
-  step 2 "Download the release list and the manifest (release $TAG)"
+  step 2 "Download and check SHA256SUMS for $TAG"
   fetch SHA256SUMS
-  fetch "$ASSET_NEEDS"
   if [ -z "$SUMS_PIN" ]; then
     warn "WARN no pin for SHA256SUMS of $TAG: the check finds a damaged download, not a replaced release file."
   elif [ "$(file_sha256 "$WORK/SHA256SUMS")" != "$SUMS_PIN" ]; then
     die 4 "SHA256SUMS does not match the hash that is pinned in this installer. Nothing was installed."
   fi
-}
-
-# get_pin: with --source-build, no engine is downloaded. The manifest still pins the source: get_source compares the commit
-# of the tag with the commit in the manifest, so that a tag that was moved is refused.
-get_pin() {
-  fetch_lists
-  verify_download "$ASSET_NEEDS"
-  check_manifest
+  want=$(bundle_tool hash "$WORK" "$TAG") || die 4 "Invalid SHA256SUMS. Nothing was installed."
+  step 3 "Download $ASSET"
+  fetch "$ASSET"
+  step 4 "Check the archive and its manifest (ROCm $ROCM_SERIES)"
+  [ "$(file_sha256 "$WORK/$ASSET")" = "$want" ] || die 4 "The sha256 of $ASSET does not match SHA256SUMS. Nothing was installed."
+  bundle_tool verify "$WORK" "$TAG" "${1:-$SOURCE_BUILD}" >"$WORK/meta" || die 4 "Invalid release archive. Nothing was installed."
+  mapfile -t meta <"$WORK/meta"
+  MAN_COMMIT=${meta[0]}
+  GLIBC_MIN=${meta[1]}
+  GLIBCXX_MIN=${meta[2]}
+  NEEDS=("${meta[@]:3}")
+  say "  Archive and member sha256 checks passed."
 }
 
 get_engine() {
-  fetch_lists
-  HAS_QWEN4=0
-  HAS_SERVER=0
-  HAS_FN_PLUGIN=0
-  HAS_Q4_PLUGIN=0
-  HAS_G5_PLUGIN=0
-  HAS_I2_PLUGIN=0
-  if sums_has "$QWEN4_GZ"; then HAS_QWEN4=1; fi
-  if sums_has "$SERVER_GZ"; then HAS_SERVER=1; fi
-  if sums_has "$FN_PLUGIN_GZ"; then HAS_FN_PLUGIN=1; fi
-  if sums_has "$Q4_PLUGIN_GZ"; then HAS_Q4_PLUGIN=1; fi
-  if sums_has "$G5_PLUGIN_GZ"; then HAS_G5_PLUGIN=1; fi
-  if sums_has "$I2_PLUGIN_GZ"; then HAS_I2_PLUGIN=1; fi
-  step 3 "Download the engine ($ASSET_GZ)"
-  fetch "$ASSET_GZ"
-  if [ "$HAS_QWEN4" = 1 ]; then fetch "$QWEN4_GZ"; fi
-  if [ "$HAS_SERVER" = 1 ]; then fetch "$SERVER_GZ"; fi
-  if [ "$HAS_FN_PLUGIN" = 1 ]; then fetch "$FN_PLUGIN_GZ"; fi
-  if [ "$HAS_Q4_PLUGIN" = 1 ]; then fetch "$Q4_PLUGIN_GZ"; fi
-  if [ "$HAS_G5_PLUGIN" = 1 ]; then fetch "$G5_PLUGIN_GZ"; fi
-  if [ "$HAS_I2_PLUGIN" = 1 ]; then fetch "$I2_PLUGIN_GZ"; fi
-  step 4 "Check the sha256 of every download"
-  verify_download "$ASSET_GZ"
-  verify_download "$ASSET_NEEDS"
-  if [ "$HAS_QWEN4" = 1 ]; then verify_download "$QWEN4_GZ"; fi
-  if [ "$HAS_SERVER" = 1 ]; then verify_download "$SERVER_GZ"; fi
-  if [ "$HAS_FN_PLUGIN" = 1 ]; then verify_download "$FN_PLUGIN_GZ"; fi
-  if [ "$HAS_Q4_PLUGIN" = 1 ]; then verify_download "$Q4_PLUGIN_GZ"; fi
-  if [ "$HAS_G5_PLUGIN" = 1 ]; then verify_download "$G5_PLUGIN_GZ"; fi
-  if [ "$HAS_I2_PLUGIN" = 1 ]; then verify_download "$I2_PLUGIN_GZ"; fi
-  check_manifest
-  [ -z "$MAN_QWEN4_SHA" ] || [ "$HAS_QWEN4" = 1 ] || die 4 "The manifest declares qwen4_binary_sha256 but SHA256SUMS omits $QWEN4_GZ. Nothing was installed."
-  [ -z "$MAN_SERVER_SHA" ] || [ "$HAS_SERVER" = 1 ] || die 4 "The manifest declares server_binary_sha256 but SHA256SUMS omits $SERVER_GZ. Nothing was installed."
-  [ -z "$MAN_FN_PLUGIN_SHA" ] || [ "$HAS_FN_PLUGIN" = 1 ] || die 4 "The manifest declares flashnext_plugin_sha256 but SHA256SUMS omits $FN_PLUGIN_GZ. Nothing was installed."
-  [ -z "$MAN_Q4_PLUGIN_SHA" ] || [ "$HAS_Q4_PLUGIN" = 1 ] || die 4 "The manifest declares qwen4_plugin_sha256 but SHA256SUMS omits $Q4_PLUGIN_GZ. Nothing was installed."
-  [ -z "$MAN_G5_PLUGIN_SHA" ] || [ "$HAS_G5_PLUGIN" = 1 ] || die 4 "The manifest declares glm5next_plugin_sha256 but SHA256SUMS omits $G5_PLUGIN_GZ. Nothing was installed."
-  [ -z "$MAN_I2_PLUGIN_SHA" ] || [ "$HAS_I2_PLUGIN" = 1 ] || die 4 "The manifest declares inkling2_plugin_sha256 but SHA256SUMS omits $I2_PLUGIN_GZ. Nothing was installed."
-  [ "$HAS_SERVER" = 0 ] || [ -n "$MAN_SERVER_SHA" ] || die 4 "SHA256SUMS lists $SERVER_GZ but the manifest omits server_binary_sha256. Nothing was installed."
-  [ "$HAS_FN_PLUGIN" = 0 ] || [ -n "$MAN_FN_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $FN_PLUGIN_GZ but the manifest omits flashnext_plugin_sha256. Nothing was installed."
-  [ "$HAS_Q4_PLUGIN" = 0 ] || [ -n "$MAN_Q4_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $Q4_PLUGIN_GZ but the manifest omits qwen4_plugin_sha256. Nothing was installed."
-  [ "$HAS_G5_PLUGIN" = 0 ] || [ -n "$MAN_G5_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $G5_PLUGIN_GZ but the manifest omits glm5next_plugin_sha256. Nothing was installed."
-  [ "$HAS_I2_PLUGIN" = 0 ] || [ -n "$MAN_I2_PLUGIN_SHA" ] || die 4 "SHA256SUMS lists $I2_PLUGIN_GZ but the manifest omits inkling2_plugin_sha256. Nothing was installed."
+  get_pin
+  step 5 "Check the libraries of the server and plugins on this machine"
+  check_target
   if [ ${#PENDING_PKGS[@]} -gt 0 ]; then
-    # A tool is missing (gzip, for the unpack). Ask one question for the tool and for the libraries of the manifest.
-    check_target pre
     local groups=("${PENDING_PKGS[*]}")
     if [ "$ENGINE_USABLE" = 1 ] && [ ${#MISSING[@]} -gt 0 ]; then
       say "  Missing: ${MISSING[*]}"
@@ -1218,11 +1232,8 @@ get_engine() {
     fi
     ensure_packages "$(os_family)" "${groups[@]}"
     PENDING_PKGS=()
+    check_target
   fi
-  unpack_engine
-  say "  engine sha256 ok after unpacking"
-  step 5 "Check the libraries of the engine on this machine"
-  check_target
   if [ "$ENGINE_USABLE" = 1 ] && [ ${#MISSING[@]} -gt 0 ]; then
     say "  Missing: ${MISSING[*]}"
     install_missing_libraries
@@ -1241,87 +1252,46 @@ get_engine() {
   hip_runtime_note
 }
 
-place_atomic() {
-  local src=$1 dst=$2 label=$3
-  local tmp="${dst}.tmp"
-  rm -f -- "$tmp"
-  if ! { cp -- "$src" "$tmp" && chmod 755 "$tmp" && mv -f -- "$tmp" "$dst"; }; then
-    rm -f -- "$tmp"
-    die 4 "Could not write $label to $(dirname "$dst")."
-  fi
-}
-
 place_engine() {
-  local eng="$DIR/build/engine" libdir="$DIR/build/lib" extra=""
-  mkdir -p "$eng" || die 4 "Could not make $eng."
-  place_atomic "$WORK/engine" "$eng/crucible" "the engine"
-  if [ "${HAS_QWEN4:-0}" = 1 ]; then
-    place_atomic "$WORK/engine-qwen4" "$eng/crucible-qwen4" "the qwen4 engine"
-    extra+=", \"qwen4_asset\": \"$QWEN4_GZ\", \"qwen4_sha256\": \"$QWEN4_SHA\""
-  fi
-  if [ "${HAS_SERVER:-0}" = 1 ]; then
-    place_atomic "$WORK/crucible-server" "$DIR/build/crucible" "the unified crucible binary"
-    extra+=", \"server_asset\": \"$SERVER_GZ\", \"server_sha256\": \"$SERVER_SHA\""
-  fi
-  if [ "${HAS_FN_PLUGIN:-0}" = 1 ]; then
-    mkdir -p "$libdir" || die 4 "Could not make $libdir."
-    place_atomic "$WORK/libcrucible_flashnext.so" "$libdir/libcrucible_flashnext.so" "the flashnext plugin"
-    extra+=", \"flashnext_plugin_asset\": \"$FN_PLUGIN_GZ\", \"flashnext_plugin_sha256\": \"$FN_PLUGIN_SHA\""
-  fi
-  if [ "${HAS_Q4_PLUGIN:-0}" = 1 ]; then
-    mkdir -p "$libdir" || die 4 "Could not make $libdir."
-    place_atomic "$WORK/libcrucible_qwen4.so" "$libdir/libcrucible_qwen4.so" "the qwen4 plugin"
-    extra+=", \"qwen4_plugin_asset\": \"$Q4_PLUGIN_GZ\", \"qwen4_plugin_sha256\": \"$Q4_PLUGIN_SHA\""
-  fi
-  if [ "${HAS_G5_PLUGIN:-0}" = 1 ]; then
-    mkdir -p "$libdir" || die 4 "Could not make $libdir."
-    place_atomic "$WORK/libcrucible_glm5next.so" "$libdir/libcrucible_glm5next.so" "the glm5next plugin"
-    extra+=", \"glm5next_plugin_asset\": \"$G5_PLUGIN_GZ\", \"glm5next_plugin_sha256\": \"$G5_PLUGIN_SHA\""
-  fi
-  if [ "${HAS_I2_PLUGIN:-0}" = 1 ]; then
-    mkdir -p "$libdir" || die 4 "Could not make $libdir."
-    place_atomic "$WORK/libcrucible_inkling2.so" "$libdir/libcrucible_inkling2.so" "the inkling2 plugin"
-    extra+=", \"inkling2_plugin_asset\": \"$I2_PLUGIN_GZ\", \"inkling2_plugin_sha256\": \"$I2_PLUGIN_SHA\""
-  fi
-  rm -f -- "$eng/release.json.tmp"
-  if ! printf '{"format": 1, "tag": "%s", "commit": "%s", "engine_sha256": "%s", "arch": "%s", "rocm": "%s", "asset": "%s", "glibc_min": "%s", "glibcxx_min": "%s"%s}\n' \
-    "$TAG" "$MAN_COMMIT" "$MAN_SHA" "$GPU_ARCH_NAME" "$ROCM_SERIES" "$ASSET_GZ" "$GLIBC_MIN" "$GLIBCXX_MIN" "$extra" >"$eng/release.json.tmp"; then
-    rm -f -- "$eng/release.json.tmp"
-    die 4 "Could not write $eng/release.json."
-  fi
-  if ! mv -f -- "$eng/release.json.tmp" "$eng/release.json"; then
-    rm -f -- "$eng/release.json.tmp"
-    die 4 "Could not write $eng/release.json."
-  fi
+  local head
+  head=$(git -C "$DIR" rev-parse HEAD) || die 4 "Cannot check the installed commit."
+  [ "$head" = "$MAN_COMMIT" ] || die 4 "The checkout does not match the commit in the release manifest."
+  bundle_tool place "$WORK" "$TAG" "$DIR/build" || die 4 "Could not install the release in $DIR/build."
 }
 
 # ---- step 6: the source --------------------------------------------------------------------------------------------
 
+clone_checked() {
+  local dest=$1 commit head
+  log_line "git clone $REPO_URL $TAG"
+  git -c advice.detachedHead=false clone --quiet --branch "$TAG" -- "$REPO_URL" "$dest" </dev/null >>"${LOG:-/dev/null}" 2>&1 ||
+    die 4 "git clone of $TAG failed. Nothing was installed. Check the network and the log."
+  commit=$(git -C "$dest" rev-parse "refs/tags/$TAG^{commit}" 2>/dev/null) || die 4 "The clone has no tag $TAG."
+  # git clone --branch takes a branch before a tag of the same name. What is checked out must be the tag commit.
+  head=$(git -C "$dest" rev-parse HEAD 2>/dev/null) || head=""
+  [ "$head" = "$commit" ] || die 4 "The files that were cloned are not the commit of tag $TAG ($commit). The repository has a branch with the name of the tag. Nothing was installed."
+  if [ -n "${MAN_COMMIT:-}" ] && [ "$commit" != "$MAN_COMMIT" ]; then
+    die 4 "The commit of tag $TAG ($commit) is not the commit in the release manifest ($MAN_COMMIT). Nothing was installed."
+  fi
+  [ -f "$dest/crucible" ] || die 4 "The clone has no ./crucible command. Nothing was installed."
+}
+
 get_source() {
-  local state=$1 commit parent head
+  local state=$1 parent
   if [ "$state" = same ]; then
+    [ "$(git -C "$DIR" rev-parse HEAD)" = "$MAN_COMMIT" ] || die 4 "The checkout does not match the commit in the release manifest."
     say "  The source is at $TAG already."
     return 0
   fi
   parent=$(dirname "$DIR")
   mkdir -p "$parent" || die 4 "Could not make $parent."
   CLONE_TMP=$(mktemp -d "$parent/.crucible-install.XXXXXX") || die 4 "Could not make a folder in $parent."
-  log_line "git clone $REPO_URL $TAG"
-  git -c advice.detachedHead=false clone --quiet --branch "$TAG" "$REPO_URL" "$CLONE_TMP/src" </dev/null >>"${LOG:-/dev/null}" 2>&1 ||
-    die 4 "git clone of $TAG failed. Nothing was installed. Check the network and the log."
-  commit=$(git -C "$CLONE_TMP/src" rev-parse "refs/tags/$TAG^{commit}" 2>/dev/null) || die 4 "The clone has no tag $TAG."
-  # git clone --branch takes a branch before a tag of the same name. What is checked out must be the tag commit.
-  head=$(git -C "$CLONE_TMP/src" rev-parse HEAD 2>/dev/null) || head=""
-  [ "$head" = "$commit" ] || die 4 "The files that were cloned are not the commit of tag $TAG ($commit). The repository has a branch with the name of the tag. Nothing was installed."
-  if [ -n "${MAN_COMMIT:-}" ] && [ "$commit" != "$MAN_COMMIT" ]; then
-    die 4 "The commit of tag $TAG ($commit) is not the commit in the release manifest ($MAN_COMMIT). Nothing was installed."
-  fi
-  [ -f "$CLONE_TMP/src/crucible" ] || die 4 "The clone has no ./crucible command. Nothing was installed."
+  clone_checked "$CLONE_TMP/src"
   [ -d "$DIR" ] && rmdir "$DIR" 2>/dev/null
   mv -- "$CLONE_TMP/src" "$DIR" || die 4 "Could not move the source to $DIR."
   rmdir "$CLONE_TMP" 2>/dev/null
   printf 'installed by install.sh, tag %s\n' "$TAG" >"$DIR/.git/crucible-install"
-  say "  Source at $TAG ($commit) in $DIR"
+  say "  Source at $TAG ($MAN_COMMIT) in $DIR"
 }
 
 # ---- hand over -------------------------------------------------------------------------------------------------------
@@ -1363,7 +1333,7 @@ cmd_install() {
     say "Plan (nothing is changed):"
     say "  release:        $TAG"
     say "  install folder: $DIR ($state)"
-    say "  files:          $RELEASE_BASE/{SHA256SUMS,$ASSET_NEEDS,$ASSET_GZ}"
+    say "  files:          $RELEASE_BASE/{SHA256SUMS,$ASSET}"
     say "  SHA256SUMS pin: $([ -n "$SUMS_PIN" ] && echo "${SUMS_PIN:0:16}..." || echo "none (a WARN line; the check finds a damaged download only)")"
     if [ "$IN_CLONE" = 1 ]; then
       say "  source:         this clone ($DIR)$([ "$own_source" = 1 ] && echo " at $ref, not at $TAG")"
@@ -1398,7 +1368,7 @@ cmd_install() {
   fi
   if [ "$SOURCE_BUILD" = 1 ]; then
     get_pin
-    for n in 3 4 5; do step "$n" "Skipped (--source-build): setup builds the engine from source"; done
+    step 5 "Skipped (--source-build): setup builds the engine from source"
     USE_ENGINE=0
   else
     get_engine
@@ -1408,11 +1378,11 @@ cmd_install() {
   step 6 "Get the source at $TAG"
   get_source "$state"
   if [ "$USE_ENGINE" = 1 ]; then
-    if [ -f "$DIR/build/engine/crucible" ] && [ ! -f "$DIR/build/engine/release.json" ]; then
-      say "  An engine build is in $DIR/build/engine already. It is kept; setup uses it."
+    if [ -f "$DIR/build/crucible" ] && [ ! -f "$DIR/build/engine/release.json" ]; then
+      say "  A local build is in $DIR/build already. It is kept; setup uses it."
     else
       place_engine
-      say "  Release engine placed in $DIR/build/engine/crucible"
+      say "  Release engine placed in $DIR/build/crucible and $DIR/build/lib"
     fi
   elif [ "$SOURCE_BUILD" = 0 ]; then
     say "  Setup will build the engine from source (about 16 minutes with the ROCm 7.2.4 compiler), because the release engine cannot run here."
@@ -1432,7 +1402,7 @@ cmd_engine() {
   settle_packages
   [ "$ENGINE_USABLE" = 1 ] || die 5 "$ENGINE_WHY"
   place_engine
-  say "Release engine $TAG placed in $DIR/build/engine/crucible"
+  say "Release engine $TAG placed in $DIR/build/crucible and $DIR/build/lib"
 }
 
 is_install() {
@@ -1450,7 +1420,7 @@ cmd_status() {
   say "  Version:  $ref"
   if engine_record_ok_any; then
     say "  Engine:   release engine $(json_get "$DIR/build/engine/release.json" tag) (sha256 checked)"
-  elif [ -f "$DIR/build/engine/crucible" ]; then
+  elif [ -f "$DIR/build/crucible" ] || [ -f "$DIR/build/engine/crucible" ]; then
     say "  Engine:   source build (or an engine that changed after the install)"
   else
     say "  Engine:   none yet (setup builds it or installs it)"
@@ -1492,10 +1462,34 @@ engine_record_ok_any() {
   return $rc
 }
 
+# An old launcher cannot read a bundle. Import the new updater only after checking the tag and its commit.
+upgrade_legacy() {
+  local py
+  trap cleanup EXIT
+  get_pin 1
+  clone_checked "$WORK/src"
+  [ -f "$WORK/src/tools/crucible_cli/bundle.py" ] || die 4 "This tag has no bundle updater."
+  py=$(pick_python)
+  [ -n "$TAG_ARG" ] || PASS+=(--tag "$TAG")
+  CRUCIBLE_RELEASE_BASE="file://$WORK" CRUCIBLE_SUMS_SHA256="$SUMS_PIN" \
+    "${py:-python3}" -I -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from crucible_cli.cli import main
+sys.exit(main(["update", *sys.argv[3:]], repo=sys.argv[2]))' "$WORK/src/tools" "$DIR" "${PASS[@]}"
+}
+
 cmd_update() {
   is_install || { say "Crucible is not installed in $DIR."; return 1; }
   cd "$DIR" || return 1
   if [ -f tools/crucible_cli/update.py ]; then
+    [ "$SOURCE_BUILD" = 0 ] || PASS+=(--source-build)
+    if [ ! -f tools/crucible_cli/bundle.py ] && [ -f build/engine/release.json ] &&
+       grep -qE '"format"[[:space:]]*:[[:space:]]*1[,}]' build/engine/release.json; then
+      case " ${PASS[*]} " in
+        *" --check "* | *" --rollback "* | *" --source-build "*) ;;
+        *) upgrade_legacy; return $? ;;
+      esac
+    fi
     exec ./crucible update "${PASS[@]}"
   fi
   if [ -n "$TAG_ARG" ]; then

@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -124,7 +125,11 @@ template<class T> bool SetSnapshotKvFields(const std::vector<uint64_t>& fields, 
   if (fields.size() != StateKvFields<T>()) return false;
   size_t at = 0;
   if constexpr (requires { t.kv_quant; }) t.kv_quant = decltype(t.kv_quant)(fields[at++]);
-  if constexpr (requires { t.kv_layout; }) t.kv_layout = decltype(t.kv_layout)(fields[at++]);
+  if constexpr (requires { t.kv_layout; }) {
+    const uint64_t v = fields[at++];
+    if (v > uint64_t(std::numeric_limits<decltype(t.kv_layout)>::max())) return false;
+    t.kv_layout = decltype(t.kv_layout)(v);
+  }
   if constexpr (requires { t.qsa_pool_bf16; }) {
     if (fields[at] > 1u) return false;
     t.qsa_pool_bf16 = fields[at++] != 0u;
@@ -133,7 +138,13 @@ template<class T> bool SetSnapshotKvFields(const std::vector<uint64_t>& fields, 
 }
 template<class T> void ReadKvFields(StateBytesIn& in, T& t) {
   if constexpr (requires { t.kv_quant; }) t.kv_quant = decltype(t.kv_quant)(in.U64());
-  if constexpr (requires { t.kv_layout; }) t.kv_layout = decltype(t.kv_layout)(in.U64());
+  if constexpr (requires { t.kv_layout; }) {
+    const uint64_t v = in.U64();
+    if (v > uint64_t(std::numeric_limits<decltype(t.kv_layout)>::max())) {
+      throw std::runtime_error("state header bounds");
+    }
+    t.kv_layout = decltype(t.kv_layout)(v);
+  }
   if constexpr (requires { t.qsa_pool_bf16; }) {
     const uint64_t v = in.U64();
     if (v > 1u) throw std::runtime_error("state header bounds");

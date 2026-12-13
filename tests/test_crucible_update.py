@@ -7,7 +7,6 @@ was, the service was not touched, and nothing from the download ran.
 """
 import errno
 import fcntl
-import gzip
 import json
 import os
 import re
@@ -20,7 +19,7 @@ from unittest import mock
 from crucible_cli_fakes import TIMER_CGROUP  # noqa: E402
 from crucible_update_fakes import CANARY, EMAIL, GIT, GIT_ENV, NEW, OLD, STEM, World, git, sha256_bytes, sha256_file, snapshot  # noqa: E402
 
-from crucible_cli import cli, release, update  # noqa: E402
+from crucible_cli import bundle, cli, release, update  # noqa: E402
 
 
 class Crash(BaseException):
@@ -59,6 +58,7 @@ class Base(unittest.TestCase):
         self.assertEqual(self.w.unit.read_text(), "unit 0.1.0\n")
         self.assertEqual((self.w.dir / ".crucible/serve.sh").read_text(), "serve 0.1.0\n")
         self.assertEqual(sha256_file(self.w.dir / "build/engine/crucible"), self.w.old_engine_sha)
+        self.assertEqual((self.w.dir / "build/engine/crucible-qwen4").read_bytes(), b"old qwen4")
         self.assertEqual((self.w.pack / "weights.safetensors").read_text(), "WEIGHTS\n")
         self.assertEqual(self.w.leftovers(), [])
 
@@ -118,8 +118,10 @@ class UpdateSuccessTest(Base):
         self.assertEqual((d / "VERSION").read_text(), "0.2.0\n")
         self.assertEqual(git(d, "rev-parse", "HEAD"), w.new_commit)
         self.assertEqual(git(d, "describe", "--tags", "--exact-match"), NEW)
-        self.assertEqual(sha256_file(d / "build/engine/crucible"), w.new_engine_sha)
-        self.assertTrue(os.access(d / "build/engine/crucible", os.X_OK))
+        self.assertEqual(sha256_file(d / "build/crucible"), w.new_engine_sha)
+        self.assertTrue(os.access(d / "build/crucible", os.X_OK))
+        self.assertFalse((d / "build/engine/crucible").exists())
+        self.assertFalse((d / "build/engine/crucible-qwen4").exists())
         rec = release.engine_release(d)
         self.assertIsNotNone(rec, "release.json must prove the engine")
         self.assertEqual((rec["tag"], rec["commit"]), (NEW, w.new_commit))
@@ -482,11 +484,12 @@ class BadReleaseTest(Base):
         gz.write_bytes(gz.read_bytes()[: gz.stat().st_size // 2])
         self.check_refused(r"does not match")
 
-    def test_a_partial_manifest(self):
+    def test_a_truncated_gzip_trailer_with_updated_sums(self):
         w = self.world()
-        n = w.asset("needs")
-        n.write_text(n.read_text()[:30])
-        self.check_refused(r"does not match")
+        archive = w.asset("gz")
+        archive.write_bytes(archive.read_bytes()[:-4])
+        w.write_sums()
+        self.check_refused("Cannot unpack")
 
     def test_an_empty_download(self):
         w = self.world()
@@ -496,22 +499,22 @@ class BadReleaseTest(Base):
     def test_a_file_that_the_sums_do_not_list(self):
         w = self.world()
         w.write_sums(skip=(STEM.format(tag=NEW) + ".gz",))
-        self.check_refused(r"not listed")
+        self.check_refused("SHA256SUMS")
 
     def test_two_different_hashes_for_one_file(self):
         w = self.world()
         w.write_sums(extra=[f"{'0' * 64}  {STEM.format(tag=NEW)}.gz"])
-        self.check_refused(r"(?i)different hashes")
+        self.check_refused("SHA256SUMS")
 
     def test_a_malformed_hash_line(self):
         w = self.world()
         w.write_sums(skip=(STEM.format(tag=NEW) + ".gz",), extra=[f"zzzz  {STEM.format(tag=NEW)}.gz"])
-        self.check_refused(r"(?i)bad line|not listed")
+        self.check_refused("SHA256SUMS")
 
     def test_the_unpacked_engine_must_match_the_manifest(self):
         w = self.world()
-        w.make_release(binary_sha="1" * 64)
-        self.check_refused(r"(?i)unpacked engine")
+        w.make_release(change=lambda entries, m: m["members"]["crucible"].update(sha256="1" * 64))
+        self.check_refused(r"(?i)SHA-256")
 
     def test_the_manifest_commit_must_be_the_tag_commit(self):
         w = self.world()
@@ -520,14 +523,11 @@ class BadReleaseTest(Base):
 
     def test_the_manifest_must_be_for_this_tag(self):
         w = self.world()
-        w.make_release(tag=NEW)
-        text = w.asset("needs").read_text().replace(f"tag {NEW}", "tag v9.9.9")
-        w.asset("needs").write_text(text)
-        w.write_sums()
-        self.check_refused(r"(?i)another release")
+        w.make_release(change=lambda entries, m: m.update(tag="v9.9.9"))
+        self.check_refused("manifest tag")
 
     def test_the_manifest_must_be_for_this_gpu_and_rocm(self):
-        for kw, pattern in (({"arch": "gfx1100"}, r"(?i)GPU"), ({"rocm": "6.4"}, r"(?i)ROCm")):
+        for kw, pattern in (({"arch": "gfx1100"}, r"(?i)arch"), ({"rocm": "6.4"}, r"(?i)ROCm")):
             with self.subTest(kw=kw):
                 w = self.world()
                 w.make_release(**kw)
@@ -547,6 +547,16 @@ class BadReleaseTest(Base):
         w.make_release(needs=("libnotthere.so.1",))
         self.check_refused(r"libnotthere\.so\.1")
         self.assertNotIn("sudo ", self.out)
+
+    def test_unverified_libc_does_not_install_the_bundle(self):
+        self.world()
+        with mock.patch.object(os, "confstr", return_value=None):
+            self.check_refused("glibc")
+
+    def test_a_glibcxx_that_is_too_old(self):
+        w = self.world()
+        w.make_release(glibcxx_min="3.4.999")
+        self.check_refused("GLIBCXX")
 
     def test_a_glibc_that_is_too_old(self):
         w = self.world()
@@ -582,11 +592,8 @@ class BadReleaseTest(Base):
 
     def test_a_decompression_bomb_is_refused(self):
         w = self.world()
-        bomb = gzip.compress(b"\0" * (1 << 20))
-        w.make_release(engine=b"x")
-        w.asset("gz").write_bytes(bomb)
-        w.write_sums()
-        with mock.patch.object(update, "MAX_ENGINE_BYTES", 1 << 10):
+        w.make_release(engine=bytes(1 << 20))
+        with mock.patch.object(bundle, "MAX_UNPACKED", 1 << 10):
             self.assertEqual(self.update("--yes"), 1, self.out)
         self.assertRegex(self.out, r"(?i)too (big|large)")
         self.assertUntouched()
@@ -1079,84 +1086,18 @@ class ExchangeTest(unittest.TestCase):
 
 
 class SumsParserTest(unittest.TestCase):
-    def good(self, name="f.gz"):
-        return f"{'a' * 64}  {name}\n"
-
-    def test_a_star_before_the_name_is_allowed(self):
-        self.assertEqual(update.sums_hash(f"{'a' * 64} *f.gz\n", "f.gz"), "a" * 64)
-
-    def test_a_name_with_a_folder_part_does_not_match(self):
-        self.assertRaises(update.CheckFailed, update.sums_hash, self.good("../f.gz"), "f.gz")
-        self.assertRaises(update.CheckFailed, update.sums_hash, self.good("sub/f.gz"), "f.gz")
-
-    def test_the_same_hash_twice_is_fine_and_two_hashes_are_not(self):
-        self.assertEqual(update.sums_hash(self.good() * 2, "f.gz"), "a" * 64)
-        self.assertRaises(update.CheckFailed, update.sums_hash, self.good() + f"{'b' * 64}  f.gz\n", "f.gz")
-
-    def test_an_upper_case_or_short_hash_is_refused(self):
-        self.assertRaises(update.CheckFailed, update.sums_hash, f"{'A' * 64}  f.gz\n", "f.gz")
-        self.assertRaises(update.CheckFailed, update.sums_hash, f"{'a' * 63}  f.gz\n", "f.gz")
+    def test_only_one_exact_asset_name_and_hash(self):
+        digest = b"a" * 64
+        for sep in (b"  ", b" *"):
+            line = digest + sep + b"f.gz\n"
+            self.assertEqual(bundle.sums_hash(line, "f.gz"), digest.decode())
+            for bad in (line * 2, line.upper(), line[1:], line.replace(b"f.gz", b"../f.gz"), line + b"junk"):
+                self.assertRaises(ValueError, bundle.sums_hash, bad, "f.gz")
 
     def test_the_names_of_the_asset_files_match_the_release_tool(self):
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         import release_engine
-        self.assertEqual((update.ARCH, update.ROCM_SERIES), (release_engine.ARCH, release_engine.ROCM_SERIES))
-        self.assertEqual(update.asset_stem("v1.2.3"), STEM.format(tag="v1.2.3"))
-
-
-class SeriesTest(Base):
-    """ROCm 10.2 is the preferred release series, and update.py still accepts older rocm10.1 and rocm7.2 releases so
-    upgrades and rollbacks across the compiler transition work cleanly."""
-
-    def test_a_release_with_only_the_10_1_name_updates(self):
-        w = self.world()
-        w.make_release(rocm="10.1")
-        self.assertEqual(self.update("--yes"), 0, self.out)
-        rec = release.engine_release(w.dir)
-        self.assertEqual((rec["rocm"], rec["asset"]), ("10.1", STEM.replace("rocm10.2", "rocm10.1").format(tag=NEW) + ".gz"))
-        self.assertEqual(sha256_file(w.dir / "build/engine/crucible"), w.new_engine_sha)
-
-    def test_a_release_with_only_the_7_2_name_updates(self):
-        w = self.world()
-        w.make_release(rocm="7.2")
-        self.assertEqual(self.update("--yes"), 0, self.out)
-        rec = release.engine_release(w.dir)
-        self.assertEqual((rec["rocm"], rec["asset"]), ("7.2", STEM.replace("rocm10.2", "rocm7.2").format(tag=NEW) + ".gz"))
-        self.assertEqual(sha256_file(w.dir / "build/engine/crucible"), w.new_engine_sha)
-
-    def test_with_both_names_the_10_2_files_are_used(self):
-        w = self.world()
-        w.make_release(rocm="7.2", engine=b"#!/bin/sh\necho seven\n")
-        w.make_release(rocm="10.2", keep=True)
-        self.assertEqual(self.update("--yes"), 0, self.out)
-        rec = release.engine_release(w.dir)
-        self.assertEqual((rec["rocm"], rec["asset"]), ("10.2", STEM.format(tag=NEW) + ".gz"))
-        self.assertEqual(sha256_file(w.dir / "build/engine/crucible"), w.new_engine_sha)
-
-    def test_a_manifest_word_that_differs_from_its_file_name_is_refused(self):
-        w = self.world()
-        w.make_release(rocm="10.1", series="10.2")
-        self.assertEqual(self.update("--yes"), 1, self.out)
-        self.assertIn("ROCm 10.1", self.out)
-        self.assertUntouched()
-
-    def test_a_series_that_is_not_known_is_refused(self):
-        w = self.world()
-        w.make_release(rocm="6.4")
-        self.assertEqual(self.update("--yes"), 1, self.out)
-        self.assertUntouched()
-
-    def test_a_binary_mode_star_in_sha256sums_does_not_hide_the_other_name(self):
-        # sha256sum -b writes `HASH *NAME`; sums_hash strips the star, so pick_series must strip it too.
-        other = STEM.replace("rocm10.2", "rocm7.2").format(tag=NEW)
-        sums = f"{'a' * 64} *{other}.gz\n{'b' * 64} *{other}.needs\n"
-        self.assertEqual(update.pick_series(sums, NEW), "7.2")
-        mid = STEM.replace("rocm10.2", "rocm10.1").format(tag=NEW)
-        sums101 = sums + f"{'c' * 64} *{mid}.gz\n{'d' * 64} *{mid}.needs\n"
-        self.assertEqual(update.pick_series(sums101, NEW), "10.1")
-        new = STEM.format(tag=NEW)
-        both = sums101 + f"{'e' * 64} *{new}.gz\n{'f' * 64} *{new}.needs\n"
-        self.assertEqual(update.pick_series(both, NEW), "10.2")
+        self.assertEqual((bundle.ARCH, bundle.ROCM_SERIES), (release_engine.ARCH, release_engine.ROCM_SERIES))
+        self.assertEqual(bundle.asset_name("v1.2.3"), STEM.format(tag="v1.2.3") + ".gz")
 
 
 class TagTest(unittest.TestCase):

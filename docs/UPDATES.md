@@ -3,25 +3,30 @@
 Each release has a number `v0.<train>.<fix>`. The release notes are in [CHANGELOG.md](../CHANGELOG.md) and on the
 Releases page of this repository on GitHub. The file `VERSION` has the number of your
 checkout. The server shows it at start, in `GET /v1/crucible/version`, and in `GET /v1/models`
-(`crucible_version`). `build/engine/crucible --version` shows the number of the engine build.
+(`crucible_version`). `build/crucible --version` shows the server version.
 
-## Upgrading from v0.42.13 (or earlier) to v0.43.0
+## Upgrade to the release bundle
 
-Release `v0.43.0` retires the Python `server/` package and replaces it with the unified zero-Python Rust binary (`build/crucible`) and per-family engine plugins (`build/lib/libcrucible_qwen4.so`, `build/lib/libcrucible_flashnext.so`; `v0.44.0` adds `build/lib/libcrucible_glm5next.so`). If you upgrade from `v0.43.x` to `v0.44.0` with `./crucible update`, run `./install.sh engine` once after the upgrade to fetch `build/lib/libcrucible_glm5next.so`.
+Each bundle release has two files:
 
-The updater in `v0.42.13` and earlier downloads only `build/engine/crucible` and `build/engine/crucible-qwen4`. If you run `./crucible update` from `v0.42.13`, `build/crucible` is absent at restart, so the updater rolls back safely to `v0.42.13` and holds `v0.43.0`. Complete this one-time cutover with one of the commands below (later `v0.43.x` updates work automatically with `./crucible update`):
+- `crucible-<TAG>-linux-x86_64-gfx1151.tar.gz` contains the Rust server, four plugins and `manifest.json`.
+- `SHA256SUMS` contains the SHA-256 hash of the archive.
 
-- **Release binary install:** inside your install folder (default `~/crucible`), check out `v0.43.0`, fetch the verified binaries and plugins, and refresh the service:
+For installations through `v0.44.20`, use the current installer once. The old updater expects separate downloads.
+Run this command from the parent folder of the installation. Replace `$HOME/crucible` if necessary.
 
-  ```sh
-  git fetch --tags && git checkout v0.43.0 && ./install.sh engine && ./crucible service install
-  ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash -s -- update --dir "$HOME/crucible"
+```
 
-- **Source build install** (requires Rust `cargo` 1.91 or newer):
+The installer checks the archive and the tag commit before it runs the updater from that tag.
+For later releases, run `./crucible update` in the installation folder.
+The updater checks each file's size and SHA-256 hash before it stops the service.
+It installs `build/crucible`, the four plugins in `build/lib/` and the record in `build/engine/release.json`.
+If the new service fails to start or answer a test request, the updater restores the previous installation.
+This includes both standalone binaries from an older release.
 
-  ```sh
-  git fetch --tags && git checkout v0.43.0 && make -j8 engine crucible && ./crucible service install
-  ```
+## Release notifications
 
 **Watch for releases.** On GitHub, select Watch, then Custom, then Releases. GitHub sends you a message for each
 new release.
@@ -37,7 +42,9 @@ Automatic updates are off unless you turned on the timer. See "Updates" in the R
 The notice never changes anything. A failed check prints nothing. To turn the check off, set
 `CRUCIBLE_NO_UPDATE_CHECK=1` or start the server with `--no-update-check`.
 
-**Update by hand.** Run this in your clone:
+## Source builds
+
+**Update by hand.** Run this in your source checkout:
 
 ```sh
 make update

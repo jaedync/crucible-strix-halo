@@ -9,12 +9,12 @@ __global__ void __launch_bounds__(128) InklingMoeGroupKernel(
     const int* ids, int slots, bool wide, int bound, ExpertGroup* tasks, int* perm, int* inverse,
     bool single_read = false) {
   const int tid = threadIdx.x;
+  // Reuse inverse for per-slot ordinals so slots up to kMaxGroupedSlots (16384) need 0 dynamic LDS.
   __shared__ int count[128], start[128], next_row, next_group;
-  extern __shared__ int ordinal[];
   count[tid] = 0;
   if (!tid) next_row = next_group = 0;
   __syncthreads();
-  for (int i = tid; i < slots; i += 128) ordinal[i] = atomicAdd(count + ids[i], 1);
+  for (int i = tid; i < slots; i += 128) inverse[i] = atomicAdd(count + ids[i], 1);
   __syncthreads();
   int left = count[tid];
   if (left) {
@@ -33,7 +33,7 @@ __global__ void __launch_bounds__(128) InklingMoeGroupKernel(
   __syncthreads();
   for (int i = next_group + tid; i < bound; i += 128) tasks[i] = {};
   for (int i = tid; i < slots; i += 128) {
-    const int row = start[ids[i]] + ordinal[i];
+    const int row = start[ids[i]] + inverse[i];
     perm[row] = i;
     inverse[i] = row;
   }
@@ -50,7 +50,7 @@ inline int GroupExpertInputs(Inkling2DeviceWorkspace& ws, int slots, bool wide, 
                              bool single_read = false) {
   const auto& g = ws.geom;
   const int bound = ExpertGroupBound(slots, g.n_experts, wide);
-  InklingMoeGroupKernel<<<1, 128, size_t(slots) * sizeof(int), stream>>>(
+  InklingMoeGroupKernel<<<1, 128, 0, stream>>>(
       ws.top_k_idx, slots, wide, bound, ws.groups, ws.sorted_slots, ws.packed_rows, single_read);
   HIP_OK(hipGetLastError());
   // Down projection is the first writer after gate/up consumes this temporary input.
