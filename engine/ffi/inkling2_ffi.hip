@@ -11,6 +11,7 @@
 #include "../model/inkling2/gpu_mtp_state.h"
 #include "../model/inkling2/gpu_state.h"
 #include "../model/inkling2/mtp_cpu_forward.h"
+#include "../layers/numerics.h"
 #include "inkling2_backend.h"
 
 namespace crucible::inkling2 {
@@ -474,7 +475,7 @@ class Inkling2GpuEngine final : public EngineBackend {
     }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
-    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : 256;
+    info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 512);
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;

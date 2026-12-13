@@ -297,8 +297,15 @@
       }
       const dim3 grid(kGdnHeads,unsigned(verify_spans_.size()));
       const auto& last=verify_spans_.back();
-      if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,G.state_cache,0,gdn_state_bf16_);
-      else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,G.state_cache,0,gdn_state_bf16_);
+      int gdn_sc = G.state_cache;
+#ifdef QWEN4_MODEL_TARGET
+      // At >=8 packed spans, one GDN layer's FP32 state R+W is >=32 MiB (Strix Halo MALL size).
+      // Streaming loads and stores (state_cache=6, bitwise equal) keep EXL3 weights and HC tables hot in MALL.
+      static const bool gdn_sc_override = crucible::SwitchText("CRUCIBLE_STATE_CACHE") != nullptr;
+      if (!gdn_sc_override && !gdn_state_bf16_ && grid.y >= 8u) gdn_sc = 6;
+#endif
+      if (pend_rows_!=kMaxRows) LaunchGdnSpan(GdnSpanPackedArgs{args},grid,gdn_sc,0,gdn_state_bf16_);
+      else if (!loop_ab_delta_active_ && GdnVerifyOn(last.row+last.rows)) LaunchGdnVerify(args,grid.y,gdn_sc,0,gdn_state_bf16_);
       else if (gdn_state_bf16_) {
         if (G.state_cache==6) GdnKernel<4,true,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);
         else if (G.state_cache==4) GdnKernel<4,false,PackedStateArgs<GdnArgs,kMaxStreams>,uint16_t><<<grid,256>>>(args);

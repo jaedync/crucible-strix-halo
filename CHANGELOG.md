@@ -3,6 +3,28 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.12 (2026-12-12)
+
+Release v0.44.12 delivers a `2.42x` prefill speedup (`+142.3%` to `801.01 tok/s` at `4K`, `-5.9 W`) and `+5.1% to +20.7%` decode speedup on Inkling 2 Mini via Wave32 WMMA prefill and vectorized BF16 message/router gates, and pushes Qwen4-35B-A3B concurrent sampled decode to `425.56 tok/s` at `C=16` (`-3.19%` `ms/pass`, `-2.78%` at `C=12`) via MALL-preserving streaming GDN state stores and a single-pass 32-row EXL3 ring kernel (`0` spills across all four ROCm 10.2 plugins).
+
+### Inkling 2 Mini Wave32 WMMA prefill and vectorized BF16 decode (`libcrucible_inkling2.so`, `83/83` zero-spill)
+
+- Added Wave32 WMMA prefill (`engine/model/inkling2/gpu_prefill_wmma.h`), fused `DevAttnResMixFused` in `InklingAttnPrepKernel`, coalesced BF16 loads plus 4-wave split-K/split-rank fast BF16 kernels (`InklingMsgGateDownFastBf16Kernel`, `InklingMsgGateApplyFastBf16Kernel`, `InklingRouterScoresFastBf16Kernel`, gated by `!NumericsExact()`), and 8-row EXL3 chunking (`kExl3Row8MaxK = 6`).
+- 3-round interleaved same-prompt ABAB vs `v0.44.11` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (`performance` profile):
+  - `4K` prefill (`3,765` tokens): `330.58` to `801.01 tok/s` (`+142.31%` mean, `2.42x` faster; `11.39 -> 4.70 s`, `144.8 -> 138.9 W`).
+  - `AR` (`spec=0`, `2x256` tokens): `40.03` to `48.31 tok/s` (`+20.70%`, `79.1 W`).
+  - `spec=3` (`2x256` tokens): `39.67` to `44.32 tok/s` (`+11.70%`, `98.5 W`).
+  - `spec=7` (`2x256` tokens): `30.75` to `32.30 tok/s` (`+5.05%`, `113.3 W`).
+- Verified with `83/83` zero-spill ROCm 10.2 kernels, `6/6` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity, and `5/5` Inkling 2 C++ unit tests.
+
+### Qwen4-35B-A3B MALL-preserving streaming GDN state and single-pass 32-row EXL3 ring (`libcrucible_qwen4.so`, `1,159/1,159` zero-spill)
+
+- Enabled streaming GDN state loads and stores (`state_cache = 6`, `GdnVerifyKernel<4, true>`) on `QWEN4_MODEL_TARGET` packed passes at `>= 8` spans (`engine/runtime/batch_spec_forward.h`, when `CRUCIBLE_STATE_CACHE` is unset) so `33.55 MiB` state stores do not evict EXL3 weights and HC tables from the `32 MiB` MALL cache, and added single-pass `LinRingRowsDyn32Kernel<true>` (`engine/exl3/ring_rows.h`, `decode_gemv_ring_tu.hip`, bitwise identical) for `R=17..32` `G.a_out` projections.
+- 4-round interleaved same-prompt ABAB vs `v0.44.11` on `Qwen4-35B-A3B-exl3-4.08bpw-hq` (vendor non-thinking sampled preset `T=0.7, top_p=0.80, top_k=20, P=1.5`, `performance` profile):
+  - `C=16` MTP-7 sampled: no-stall `62.41 -> 60.42 ms/pass` (`-3.19%`, `+3.29%` pass rate), aggregate `389.37 -> 425.56 tok/s` (`+9.30%` mean, `+11.47%` median; `110.4 W`; `+12.68%` cumulative vs `v0.44.10`).
+  - `C=12` MTP-7 sampled: no-stall `57.81 -> 56.21 ms/pass` (`-2.78%`, `+2.85%` pass rate; aggregate `351.73 -> 354.49 tok/s`, `107.1 W`).
+  - `C=1` sampled (`107.58 -> 107.60 tok/s`, `+0.02%`) and `16K` prefill (`4,511.38 -> 4,503.30 tok/s`, `-0.18%`) stay flat, with `9/9` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity.
+
 ## v0.44.11 (2026-12-12)
 
 Release v0.44.11 pushes Qwen4-35B-A3B past `400 tok/s` on concurrent vendor-sampled decode (`C=16` MTP-7 `+7.65%` to `406.57 tok/s` and `C=12` MTP-7 `+5.25%` to `352.60 tok/s` via single-pass `R=17..32` INT8 WMMA hyper-connections), speeds up Qwen3.8-Flash-Next `16K` prefill by `+6.46%` (`2,321.75 tok/s`) and `C=4` sampled decode by `+2.02%` via an FP16 bulk prefill residual stream, and hardens GLM-5.3-Flash WMMA dispatch, rollback restore, and streaming loader error paths (`2,338/2,338` zero-spill ROCm 10.2 kernels across all four plugins).

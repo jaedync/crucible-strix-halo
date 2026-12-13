@@ -190,6 +190,7 @@ struct DeviceLayerWeights {
   const float* dense_gate_up = nullptr;
   const float* dense_down = nullptr;
   const DeviceExl3Expert* exl3_experts = nullptr;  // device array indexed by the router
+  int exl3_moe_max_k = crucible::kMaxWideDecodeK;
   DeviceBlockFp block_gu, block_down;
 
   DeviceMessageGate ctrl_q, ctrl_k, ctrl_v, ctrl_mlp;
