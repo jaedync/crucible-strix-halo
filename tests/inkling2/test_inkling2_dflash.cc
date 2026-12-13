@@ -176,6 +176,8 @@ static void TestConfig() {
                                      kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\""),
                                      kInkling2Mini));
+  CHECK_THROWS(ParseDFlashConfigText(Replace(up, R"("rope_theta": 10000.0)",
+                                             R"("rope_theta": 5000.0, "rope_theta": 10000.0)"), kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(up, kInkling2Tiny));
   // A second field must not replace a conflicting description of the same tensor.
   for (const char* field : {R"("dtype":"F16")", R"("shape":[2])", R"("data_offsets":[2,4])"}) {
