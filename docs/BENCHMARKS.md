@@ -21,6 +21,21 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.11: Qwen4 `406.6 tok/s` Sampled `C=16`, Flash-Next `+6.5%` Prefill, and GLM Hardening (ROCm 10.2)
+
+As of `v0.44.11` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), paired interleaved same-prompt ABAB runs vs `v0.44.10` measured single-pass `R=17..32` INT8 WMMA hyper-connections on Qwen4 `4.08 HQ` (`1,158/1,158` zero-spill, `9/9` `CRUCIBLE_EXACT=1` parity), the FP16 bulk prefill residual stream on Flash-Next `4.05 bpw` (`929/929` zero-spill, `6/6` `CRUCIBLE_EXACT=1` parity), and GLM-5.3-Flash review hardening (`188/188` zero-spill, `7/7` `CRUCIBLE_EXACT=1` parity).
+
+| Model and workload (same-prompt ABAB) | `v0.44.10` baseline | `v0.44.11` | Delta | Power / notes |
+|---|---:|---:|---:|---|
+| Qwen4 `4.08 HQ`, `C=16` MTP-7 sampled (`T=0.7, top_p=0.80, top_k=20, P=1.5`) | `377.67 tok/s` | `406.57 tok/s` | `+7.65%` | `108.7 W`, `62.96 ms/pass` (`-5.43%`) |
+| Qwen4 `4.08 HQ`, `C=12` MTP-7 sampled (`T=0.7, top_p=0.80, top_k=20, P=1.5`) | `335.00 tok/s` | `352.60 tok/s` | `+5.25%` | `107.1 W`, `57.05 ms/pass` (`-7.26%`) |
+| Qwen4 `4.08 HQ`, `C=1` MTP-7 sampled | `107.58 tok/s` | `107.69 tok/s` | `+0.10%` | `98.0 W` (flat) |
+| Qwen4 `4.08 HQ`, `16K` prefill (`14,733` tok) | `4,488.68 tok/s` | `4,507.48 tok/s` | `+0.42%` | `137.8 W` (flat) |
+| Flash-Next `4.05 bpw`, `16K` prefill (`14,722` tok) | `2,180.96 tok/s` | `2,321.75 tok/s` | `+6.46%` | `136.6 W`, `64/64` exact greedy match |
+| Flash-Next `4.05 bpw`, `C=4` MTP-7 sampled (`4x256` tok) | `113.70 tok/s` | `115.99 tok/s` | `+2.02%` | `125.8 W` (`-0.6 W`) |
+| Flash-Next `4.05 bpw`, `C=1` MTP-7 greedy (`2x256` tok) | `69.59 tok/s` | `69.57 tok/s` | `-0.04%` | `106.1 W` (`-1.8 W`) |
+| GLM-5.3-Flash `sc_2.60bpw`, `C=1` AR / `C=1` MTP-3 greedy / `C=4` MTP-3 sampled | `15.79 / 25.45 / 41.34 tok/s` | `15.86 / 25.51 / 41.28 tok/s` | `+0.41% / +0.24% / -0.15%` | `-0.8 W` at `C=4`; `8/8` review items hardened |
+
 ## Crucible v0.44.10: GLM-5.3-Flash Cold-Start, Prefill, and Decode Updates (ROCm 10.2)
 
 As of `v0.44.10` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), GLM-5.3-Flash (`sc_2.60bpw`, `108.92 GB`) gains sequential single-shard streaming cold starts (`Fixes #69`), tiled prefill projections with shared KDA state, and a Q2 coarse draft head with `RM=1` WMMA and fused rollback (`188/188` zero-spill kernels, `7/7` `CRUCIBLE_EXACT=1` raw token-ID parity).

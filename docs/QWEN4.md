@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.10` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.11` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -183,7 +183,9 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.10)
+## Latest measured highlights (v0.43.2 to v0.44.11)
+
+- **Single-pass `R=17..32` INT8 WMMA hyper-connections (As of `v0.44.11`, 4-round same-prompt ABAB vs `v0.44.10` on `4.08 HQ`, vendor non-thinking sampled `T=0.7, top_p=0.80, top_k=20, P=1.5`, `performance` profile, `9/9` `CRUCIBLE_EXACT=1` parity):** Cuts HC time `1.62x` at `C=12` and `1.79x` at `C=16`, lifting `C=16 MTP-7` sampled `377.67 -> 406.57 tok/s` (`+7.65%`, `62.96 ms/pass`, `108.7 W`) and `C=12 MTP-7` sampled `335.00 -> 352.60 tok/s` (`+5.25%`, `57.05 ms/pass`, `107.1 W`) with `1,158/1,158` zero-spill ROCm 10.2 kernels.
 
 Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA):
 

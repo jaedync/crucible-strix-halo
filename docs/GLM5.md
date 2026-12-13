@@ -85,6 +85,10 @@ build/crucible serve ~/models/GLM-5.3-Flash-exl3-sc_2.60bpw --port 8790 --vision
 
 ## Measured performance and gates
 
+### v0.44.11 (decode WMMA, restore, and stream loader hardening)
+
+As of `v0.44.11` (Dec 12, 2026, ROCm 10.2), GLM-5.3-Flash skips the unused `Glm5NextExl3InDirectKernel` launch before `K=6` WMMA (`gpu_exl3_kernels.h`), propagates `used_q2` explicitly in `RunMtpStepCoreGpu`, guards stream-loader thread spawning and partial OOM cleanup, adds per-chunk `POSIX_FADV_DONTNEED` eviction on dtype-converting ops, and enforces byte-tail and alignment checks in `Glm5NextRestoreVerifyKernel` (`188/188` zero-spill kernels, `7/7` `CRUCIBLE_EXACT=1` parity, ASan+UBSan `test_glm5next_stream_loader` pass).
+
 ### v0.44.10 (streaming cold start `#69`, prefill `+9.2%`, and MTP-3 decode `+8.1%`)
 
 As of `v0.44.10` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`):

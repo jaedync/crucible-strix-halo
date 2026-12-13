@@ -5,9 +5,9 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 
 | Model family | Formats and memory | Latest speed (greedy / vendor-sampled) |
 |---|---|---|
-| **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.8` sweep / `v0.44.9` ABAB `+9.0%` sampled `C=12`, `+4.1%` `C=1`): 4,616 prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 (`C=16`) |
+| **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.11` ABAB: `406.6` sampled `C=16` `+7.7%`, `352.6` `C=12` `+5.3%`; `v0.44.8` sweep): 4,616 prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 (`C=16`) |
 | **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · `v0.44.10` ABAB: 666 prefill (16K, `+9.2%`), `+8.1%` sampled `C=4` MTP3, `40 s` cold boot; `v0.44.8` sweep: 28.7 / 27.3 (`C=1`), 57.0 / 49.6 (`C=4`) |
-| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.8` sweep / `v0.44.9` ABAB `+10.9%` sampled `C=4`): 2,085 prefill (16K), 90.2 / 82.8 (`C=1`), 142.7 / 132.1 (`C=4`) |
+| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.11` ABAB: `2,322` prefill `+6.5%`, `+2.0%` sampled `C=4`; `v0.44.8` sweep): 90.2 / 82.8 (`C=1`), 142.7 / 132.1 (`C=4`) |
 | **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8 · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `v0.44.9` (`512` prompt): SAGE `418` prefill / `92.9` `spec=7`; Turbo `413` / `84.1`; Native `145` / `44.8 tok/s` |
 | **Source-build** | Qwen4-27B, HY4-Flash | [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
 
@@ -29,7 +29,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.10 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.11 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -70,7 +70,7 @@ See all measured arms, watts, and clocks in [Benchmarks](docs/BENCHMARKS.md).
 
 <sub>As of v0.42.6 (Dec 4, 2026): Radeon 8060S, performance, greedy, `--spec 7 --lookup 7`.</sub>
 
-`v0.44.8` (`4.08 HQ`): 4,616 prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 tok/s (`C=16`) ([Qwen4](docs/QWEN4.md)).
+`v0.44.11` ABAB (`4.08 HQ`, sampled): 406.6 (`C=16`, `+7.7%`), 352.6 (`C=12`); `v0.44.8` sweep: 4,616 prefill, 138.1 / 121.4 (`C=1`) ([Qwen4](docs/QWEN4.md)).
 
 ### GLM-5.3-Flash
 
