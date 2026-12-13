@@ -1,51 +1,46 @@
 # 16-bit n-gram table (opt-in, experimental)
 
-This is an opt-in, experimental setting. It is not the default.
-The model has an n-gram embedding table. A pack stores this table at low precision.
-The 16-bit setting makes a BF16 copy of the table from the original `Qwen/Qwen3.8-Flash-Next` weights
-(the `ngram_embedding.shard_*` tensors). The engine then reads rows from this copy instead of the pack's own table.
-There is no download of the finished file. You build it with one command:
+The engine can read BF16 rows from the original n-gram table instead of the low-precision rows in a pack.
+Build the table for your model. Use a separate output folder for each model.
 
 ```sh
 python -m pip install "huggingface_hub>=0.23"
+
+# Qwen3.8-Flash-Next (default, equivalent to --model flashnext)
 python tools/ngram16/fetch.py --out /path/to/ngram16
+
+# Qwen4-35B-A3B
+python tools/ngram16/fetch.py --model qwen4 --out /path/to/ngram16-qwen4
 ```
 
-The command does these steps:
+Use `--dry-run` to see the files and disk requirements before you download the weights.
+The command selects only files that contain `ngram_embedding.shard_N.weight` tensors.
 
-1. It reads `model.safetensors.index.json` of `Qwen/Qwen3.8-Flash-Next` at revision
-   `de4b8e4d43b917e7706784d8bb445c9af86a3540`.
-   It picks only the files that hold n-gram tensors: 33 files, `model-00005-of-00131.safetensors`
-   to `model-00037-of-00131.safetensors`. It prints the list and the size.
-2. It checks the free disk space and the free memory before it starts. It stops with a message (exit code 2)
-   if either is too small.
-3. It downloads the 33 files (a stopped download continues when you run the command again),
-   builds the BF16 file with `tools/ngram16/convert.py`, and checks the result.
-4. It prints the two lines to add to the environment of the engine.
+| Model | Source files | Download | BF16 file (bytes) | Peak disk space |
+|---|---|---:|---:|---:|
+| `flashnext` | 33, `model-00005-of-00131.safetensors` through `model-00037-of-00131.safetensors` | 104.3 GB | 102,400,496,832 | 207 GB |
+| `qwen4` | 11, `model-00001-of-00033.safetensors` through `model-00011-of-00033.safetensors` | 42,058,742,736 bytes | 40,960,922,816 | 83.02 GB |
 
-Use `--dry-run` to see the list and the sizes without a download. `--rate-mb` sets the write rate cap of the build
-(default 100). A stopped download or build continues when you run the command again.
+The index for `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d4537b7c6731738147378729d8920` lists 128 n-gram shards in layer 1.
+Each shard has 1,250,028 rows of 128 BF16 values. The tensor uses 40,960,917,504 bytes, plus 5,312 bytes for the file header.
 
-The command does not delete the downloaded files. When it ends, it tells you how much space they use.
-To remove them, run the command again with `--delete-source`. This run checks the size and the stored sha256 of
-the finished file again and then deletes only the downloaded files. It needs no free disk space.
+The command checks disk space and memory before the download. It stops with exit code 2 if either is too low.
+It needs at least 15,625,000 kB of `MemAvailable`. During conversion, it pauses below 13,600,000 kB.
+The Hugging Face client can also use space in `HF_HOME` (default `~/.cache/huggingface`).
 
-What it costs:
+The command checks each source file against the pinned SHA-256 list for the model.
+Then `convert.py` writes `ngram_embedding_bf16.safetensors` in the output folder.
+Use `--rate-mb` to set the write limit in MB/s (default 100).
+Run the same command again to resume a download or conversion.
 
-- Download: 104.3 GB (33 files).
-- Disk: about 207 GB at the peak (the downloaded files and the 102.4 GB output). After the build, the
-  output alone needs 102.4 GB.
-- Time: the download takes about 17 minutes at 100 MB/s. The build took 26 minutes on the test system
-  (66 MB/s, with the write cap at 100 MB/s).
-- Memory: the command stops (exit code 2) when `MemAvailable` is below 15,625,000 kB. During the build,
-  `convert.py` pauses when it falls below 13,600,000 kB.
-- Cache: the Hugging Face client can keep a download cache in `HF_HOME` (default `~/.cache/huggingface`).
-  If that disk is small, set `HF_HOME` to a larger disk before you run the command.
+The command checks the output size and the SHA-256 digest from the converter:
 
-The output is the file `ngram_embedding_bf16.safetensors` in the `--out` folder. It must be exactly 102,400,496,832 bytes,
-sha256 `71205584be130551594a3e1f43949f47c576a3cc65486f1e51f4e7ba45fa42be`.
-The command compares the size of the file and the sha256 that the build computed while it wrote the bytes.
-It refuses a file that differs. It does not read the finished file a second time.
+- For Qwen4, it reads the finished file and calculates the digest again.
+- For `Qwen/Qwen3.8-Flash-Next` at revision `de4b8e4d43b917e7706784d8bb445c9af86a3540`, it compares the digest with
+  `71205584be130551594a3e1f43949f47c576a3cc65486f1e51f4e7ba45fa42be`.
+
+Add `--delete-source` to the same command to remove the downloaded files after verification.
+You can also do this after the build, even on a full disk.
 
 To use the file, start the engine with these two variables. `CRUCIBLE_PLE_BF16` takes the path of the file,
 and it needs `CRUCIBLE_PLE_HOST=1`:
@@ -54,11 +49,11 @@ and it needs `CRUCIBLE_PLE_HOST=1`:
 CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_BF16=/path/to/ngram16/ngram_embedding_bf16.safetensors
 ```
 
-The engine reads the file from the SSD during decode, so there are constant disk reads.
-The file is 102.4 GB, which does not fit in memory with the model, so the engine reads the rows it needs from the disk.
+Use the path that the command prints for your model. The engine reads rows from the SSD during decode.
 Do not change or move the file while the engine runs.
 
-Measured effect on the 4.05 pack (the same binary, 5 A/B pairs for the speed rows):
+The Flash-Next build took 26 minutes on the test system (66 MB/s with a 100 MB/s limit).
+Measurements for the Flash-Next 4.05 pack (same binary, 5 A/B pairs for speed):
 
 | Measure | Own table (default) to BF16 table |
 |---|---|

@@ -2,15 +2,15 @@
 """Fetch the source files of the 16-bit n-gram table and build the BF16 file, in one command.
 
 Usage:
-  fetch.py [--out DIR] [--dry-run] [--delete-source] [--rate-mb 100]
+  fetch.py [--model {flashnext,qwen4}] [--out DIR] [--dry-run] [--delete-source] [--rate-mb 100]
 
 Steps:
-  1. Read model.safetensors.index.json of Qwen/Qwen3.8-Flash-Next at one fixed revision and
+  1. Read model.safetensors.index.json of the selected model at its fixed revision and
      pick only the files that hold *.ngram_embedding.shard_*.weight tensors.
   2. Print the files and the download size. Stop if the disk has too little free space
      (downloads that are still missing + the output file). --dry-run stops here.
   3. Download the files into DIR/src (a stopped download resumes), check the sha256 of each one against
-     the pinned list sources.sha256 (a bad file is removed: run again to fetch it again), run convert.py,
+     the model's pinned list (a bad file is removed: run again to fetch it again), run convert.py,
      and check the size and the sha256 of DIR/ngram_embedding_bf16.safetensors.
   4. Print the two environment lines for the engine. --delete-source also removes the
      downloaded files in DIR/src, but only after the checks pass. After a normal run, run the
@@ -39,10 +39,15 @@ REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 # 8 + header + 320,001,536 rows x 160 x 2 bytes; the sha256 is that of the converted file.
 OUT_BYTES = 102_400_496_832
 OUT_SHA256 = "71205584be130551594a3e1f43949f47c576a3cc65486f1e51f4e7ba45fa42be"
+QWEN4_REPO = "Qwen/Qwen4-35B-A3B"
+QWEN4_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+# 5,312 header bytes + 128 shards x 1,250,028 rows x 128 BF16 values.
+QWEN4_OUT_BYTES = 40_960_922_816
 OUT_NAME = "ngram_embedding_bf16.safetensors"
 NGRAM_MARK = ".ngram_embedding.shard_"
 HF = "https://huggingface.co"
 PINS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sources.sha256")
+QWEN4_PINS = os.path.join(os.path.dirname(PINS), "sources-qwen4.sha256")
 VERIFIED = ".verified.json"   # in DIR/src: name -> [size, mtime_ns, sha256] of each file that passed its check
 TIMEOUT_S = 60
 GB = 1e9
@@ -67,7 +72,7 @@ def pick_files(index: dict) -> list[str]:
 
 
 def load_pins(path: str | None = None) -> dict[str, str]:
-    """The sha256 of each source file of REVISION (from the Hugging Face file list of that revision, kept in the repo).
+    """The sha256 of each source file (from the Hugging Face file list of that revision, kept in the repo).
     Raises OSError when the file cannot be read and ValueError for a line that is not `<sha256> <name>`."""
     path = PINS if path is None else path
     pins = {}
@@ -159,19 +164,21 @@ def fail(text: str, code: int = 2) -> int:
     return code
 
 
-def verify(out: str, expected_bytes: int, expected_sha: str) -> str | None:
-    """Return a message when the output is wrong, else None.
-
-    The sha256 is the hash that convert.py computed while it wrote the bytes; the finished
-    file is not read again.
-    """
+def verify(out: str, expected_bytes: int, expected_sha: str | None) -> str | None:
+    """Check the converter's digest against the pinned hash or a fresh read of the file."""
     size = os.path.getsize(out)
     if size != expected_bytes:
         return f"size {size} bytes, expected {expected_bytes}"
     with open(out + ".sha256") as f:
-        digest = f.read().split()[0]
+        fields = f.read().split(maxsplit=1)
+    if not fields:
+        return "empty sha256 file"
+    digest = fields[0]
+    if expected_sha is None:
+        expected_sha = file_sha256(out)
     if digest != expected_sha:
         return f"sha256 {digest}, expected {expected_sha}"
+    print(f"checked: {size} bytes, sha256 {digest}")
     return None
 
 
@@ -195,10 +202,11 @@ def delete_source(src: str, files: list[str]) -> int:
     return freed
 
 
-def main(argv=None, *, repo_id=REPO, revision=REVISION, expected_bytes=OUT_BYTES,
-         expected_sha=OUT_SHA256, get_json=http_get_json, download=hub_download,
+def main(argv=None, *, repo_id=None, revision=None, expected_bytes=None,
+         expected_sha=None, get_json=http_get_json, download=hub_download,
          free_bytes=free_bytes, source_sha=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--model", choices=convert.ROW_DIMS, default="flashnext", help="source model (default: flashnext)")
     ap.add_argument("--out", default="ngram16", help="work folder (default ./ngram16)")
     ap.add_argument("--dry-run", action="store_true", help="list the files and the sizes, then stop")
     ap.add_argument("--delete-source", action="store_true",
@@ -207,6 +215,19 @@ def main(argv=None, *, repo_id=REPO, revision=REVISION, expected_bytes=OUT_BYTES
     ap.add_argument("--chunk-mb", type=float, default=64.0, help=argparse.SUPPRESS)
     ap.add_argument("--stop-at", help="stop the conversion at this local time, YYYY-MM-DD HH:MM")
     a = ap.parse_args(argv)
+
+    if a.model == "qwen4":
+        repo, pinned_revision, pins = QWEN4_REPO, QWEN4_REVISION, QWEN4_PINS
+        out_bytes, out_sha = QWEN4_OUT_BYTES, None
+    else:
+        repo, pinned_revision, pins = REPO, REVISION, PINS
+        out_bytes, out_sha = OUT_BYTES, OUT_SHA256
+    repo_id = repo_id or repo
+    revision = revision or pinned_revision
+    if expected_bytes is None:
+        expected_bytes = out_bytes
+    if expected_sha is None:
+        expected_sha = out_sha
 
     out_dir = os.path.abspath(a.out)
     src, final = os.path.join(out_dir, "src"), os.path.join(out_dir, OUT_NAME)
@@ -218,16 +239,16 @@ def main(argv=None, *, repo_id=REPO, revision=REVISION, expected_bytes=OUT_BYTES
     except (ValueError, KeyError, OSError) as e:
         return fail(f"cannot read the file list of {repo_id}: {e}")
 
-    if source_sha is None:
+    if source_sha is None and revision == pinned_revision:
         try:
-            source_sha = load_pins() if revision == REVISION else {}
+            source_sha = load_pins(pins)
         except (OSError, ValueError) as e:
-            return fail(f"cannot read the pinned sha256 list {PINS}: {e}. The file belongs to this tree; get it "
-                        f"again with git (git checkout -- tools/ngram16/sources.sha256). Nothing was downloaded.")
-    if source_sha:
+            return fail(f"cannot read the pinned sha256 list {pins}: {e}. Restore tools/ngram16/{os.path.basename(pins)} "
+                        "from git. Nothing was downloaded.")
+    if source_sha is not None:
         unpinned = [n for n, _ in plan if n not in source_sha]
         if unpinned:
-            return fail(f"no pinned sha256 for {', '.join(unpinned[:3])} (sources.sha256). Nothing was downloaded.")
+            return fail(f"no pinned sha256 for {', '.join(unpinned[:3])} in {pins}. Nothing was downloaded.")
     total = sum(s for _, s in plan)
     sidecar, part = final + ".sha256", final + ".part"
     have_final, have_sidecar = os.path.exists(final), os.path.exists(sidecar)
@@ -276,11 +297,12 @@ def main(argv=None, *, repo_id=REPO, revision=REVISION, expected_bytes=OUT_BYTES
     if source_sha:
         bad = check_sources(src, files_done, source_sha)
         if bad:
-            return fail(f"the sha256 of {', '.join(bad[:3])} does not match the pinned list (sources.sha256). "
+            return fail(f"the sha256 of {', '.join(bad[:3])} does not match the pinned list ({pins}). "
                         "The file was removed. Run the command again to download it again.", 3)
         print(f"sha256 ok: {len(files_done)} source files match the pinned list", flush=True)
 
-    args = [src, final, "--revision", revision, "--rate-mb", str(a.rate_mb), "--chunk-mb", str(a.chunk_mb)]
+    args = [src, final, "--model", a.model, "--revision", revision,
+            "--rate-mb", str(a.rate_mb), "--chunk-mb", str(a.chunk_mb)]
     if a.stop_at:
         args += ["--stop-at", a.stop_at]
     rc = convert.main(args)
@@ -295,7 +317,6 @@ def finish(final, src, files, total, expected_bytes, expected_sha, delete) -> in
     if problem:
         return fail(f"{final} (with {final}.sha256) failed its check: {problem}. The source files stay in "
                     f"{src}. Delete both output files before you run again.", 4)
-    print(f"checked: {os.path.getsize(final)} bytes, sha256 {expected_sha}")
     if delete:
         print(f"source deleted: freed {delete_source(src, files) / GB:.1f} GB")
     else:

@@ -78,6 +78,11 @@ def test_wrong_dtype_is_an_error(tmp_path):
     assert run(tmp_path / "src", tmp_path / "out.safetensors") == 2
 
 
+def test_qwen4_rejects_flashnext_row_width(shard_set, tmp_path):
+    src, _ = shard_set
+    assert run(src, tmp_path / "out.safetensors", "--model", "qwen4") == 2
+
+
 def test_resume_after_stop_gives_same_file(shard_set, tmp_path, monkeypatch):
     src, shards = shard_set
     out = tmp_path / "out.safetensors"
