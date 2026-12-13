@@ -3,6 +3,30 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.19 (2026-12-13)
+
+Release v0.44.19 adds automatic batched multi-stream execution for concurrent Inkling 2 Mini `--dflash` bursts (`B >= 3`), lifting `B=8` `--dflash` decode by `+82.3%` greedy (`158.70 tok/s`, `1.82x`) and `+92.0%` sampled (`150.98 tok/s`, `1.92x`) while holding solo `B=1` `--dflash` at `103.7 tok/s` (`142.3 tok/s` math) before and after bursts (`119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2), and lands four targeted correctness fixes across vision resizing and Inkling DFlash parsing and softmax scaling.
+
+### Inkling 2 Mini multi-stream `--dflash` bursts with deferred tap sync (`engine/model/inkling2/`, `engine/ffi/inkling2_ffi.hip`)
+
+- Routed `B >= 3` concurrent `--dflash` bursts into multi-slot batched AR while staging per-slot FP32 target taps via single-launch `DFlashScatterTapsSlotsKernel` (`9` VGPRs, `0` spills, 16-byte alignment guarded) into a pre-allocated 256-row deferred ring.
+- Surviving slots returning to `B <= 2` flush buffered taps lazily in one batched `CommitDFlashContextTu` call (using `DFlashBf16LinearKernel` under `CRUCIBLE_EXACT=1` for bit-exact K/V ring parity) and immediately resume full solo DFlash speed; slots that complete during the burst skip DFlash projection compute completely, and `B == 2` stays on serial DFlash when `spec > 0`.
+- Validated `DFlashTapBuffer` (`rows`, `capacity >= B`, and `ValidateDFlashAgainstTarget`) in `ValidateSlotBatch` before graph cache lookup/replay and in `EnqueueSlotBatch`, marked `SpecStep` mutated before `FlushPendingDraft`, drained `stream_` unconditionally in `Close(id)`, and added fail-closed GPU parity tests for invalid DFlash geometry and cached graph capacity shrink.
+- Folded minor `v0.44.18` review cleanups: `batch.count` (`1..5`) and `blocks > 0` guards in `LaunchExl3ProjectionsSplit1` / `LaunchExl3ProjectionsSplit8`, and output/partial buffer poisoning in `TestSplitProjectionKernels`.
+- Live 2-round interleaved ABBA vs shipped `v0.44.18` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (`--dflash --streams 8`, ROCm 10.2, `performance` profile):
+  - `B=8` `--dflash` greedy: `87.06 -> 158.70 tok/s` decode (`+82.3%`, `1.82x`), `78.22 -> 137.26 tok/s` e2e (`+75.5%`).
+  - `B=8` `--dflash` sampled (`T=1.0`): `78.63 -> 150.98 tok/s` decode (`+92.0%`, `1.92x`), `71.31 -> 131.41 tok/s` e2e (`+84.3%`).
+  - `B=4` `--dflash` greedy: `86.71 -> 109.84 tok/s` decode (`+26.7%`, `1.27x`), `78.06 -> 99.14 tok/s` e2e (`+27.0%`).
+  - `B=2` `--dflash` greedy: `91.25 -> 91.21 tok/s` decode (`1.00x`, threshold `B >= 3`).
+  - `B=1` solo `--dflash` BEFORE / AFTER burst: `103.56 -> 103.70` / `103.61 -> 103.74 tok/s` (`+0.13%`, `1.00x`; math `142.3 tok/s`).
+- Verified with `119/119` zero-spill Inkling 2 kernels on both ROCm 10.2 and ROCm 7.2, `7/7` `CRUCIBLE_EXACT=1` SHA-256 parity across `B=1 -> B=4 -> B=1` transitions, `4/4` Inkling 2 GPU tests, and `7/7` ASan+UBSan CPU tests.
+
+### Vision resize cap and Inkling DFlash parser and softmax fixes
+
+- Fixed `smart_resize` in `rust/crucible-server/src/vision/mod.rs` to enforce `max_pixels` after `min_pixels` upscaling and `UNIT` clamping on low pixel caps without distorting aspect ratios, and rejected `max_pixels < UNIT * UNIT`.
+- Centered logits before dividing by temperature in `DFlashSoftmax` (`engine/model/inkling2/dflash_cpu_forward.h`) and the explicit-uniform branch of `DFlashWalkKernel` (`engine/model/inkling2/gpu_dflash_kernels.h`) to prevent `NaN` probabilities at tiny positive temperatures.
+- Rejected duplicate tensor metadata fields (`dtype`, `shape`, `data_offsets`) in `engine/model/inkling2/dflash_pack.h` and duplicate `rope_parameters` keys in `engine/model/inkling2/dflash_geometry.h`.
+
 ## v0.44.18 (2026-12-13)
 
 Release v0.44.18 delivers the Inkling 2 Mini Wave 2 decode roofline pass (`159.71 tok/s` `B=8` default OpenAI sampled, `155.97 tok/s` `B=8` greedy, `103.58 tok/s` `B=1` `--dflash` with `142.16 tok/s` math, and `49.84 tok/s` `B=1` AR, `118/118` zero-spill kernels on both ROCm 10.2 and ROCm 7.2), folds all `v0.44.17` review follow-ups and GPU parity tests, and updates `test_glm5next_gpu_parity.hip` to `Glm5NextExl3DecodeWmmaKernel<6>`.

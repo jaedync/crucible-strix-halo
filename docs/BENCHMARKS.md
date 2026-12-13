@@ -21,6 +21,18 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.19: Inkling 2 Mini Multi-Stream `--dflash` (`158.7 tok/s` `B=8` Greedy, `151.0 tok/s` `T=1.0`, `1.82x–1.92x`) (ROCm 10.2)
+
+As of `v0.44.19` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini routes concurrent `--dflash` bursts (`B >= 3`) into batched AR while staging per-slot FP32 target taps via `DFlashScatterTapsSlotsKernel` (`9` VGPRs, `0` spills) into a pre-allocated 256-row deferred ring, flushing surviving slots back into solo DFlash via one batched `CommitDFlashContextTu` call (`119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `7/7` `CRUCIBLE_EXACT=1` SHA-256 parity across `B=1 -> B=4 -> B=1` transitions). All measurements are 2-round interleaved ABBA runs on live `crucible serve --dflash --streams 8` against shipped `v0.44.18` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
+
+| Inkling 2 Mini `SAGE 4.09` `--dflash --streams 8` (2-round ABBA) | `v0.44.18` | `v0.44.19` | Delta | Notes |
+|---|---:|---:|---:|---|
+| `B=8` `--dflash` greedy (decode / e2e) | `87.06` / `78.22 tok/s` | `158.70` / `137.26 tok/s` | `+82.3%` (`1.82x`) / `+75.5%` | Deferred tap sync; `7/7` `CRUCIBLE_EXACT=1` parity |
+| `B=8` `--dflash` `T=1.0` (decode / e2e) | `78.63` / `71.31 tok/s` | `150.98` / `131.41 tok/s` | `+92.0%` (`1.92x`) / `+84.3%` | Deferred tap sync; `7/7` `CRUCIBLE_EXACT=1` parity |
+| `B=4` `--dflash` greedy (decode / e2e) | `86.71` / `78.06 tok/s` | `109.84` / `99.14 tok/s` | `+26.7%` (`1.27x`) / `+27.0%` | Batched AR burst + deferred tap flush |
+| `B=2` `--dflash` greedy (decode / e2e) | `91.25` / `81.55 tok/s` | `91.21` / `81.52 tok/s` | `1.00x` | Threshold `B >= 3` keeps `B=2` on serial DFlash |
+| `B=1` solo `--dflash` before / after burst | `103.56` / `103.61 tok/s` | `103.70` / `103.74 tok/s` | `+0.13%` (`1.00x`) | Math `142.3 tok/s`, code `65.1 tok/s` preserved |
+
 ## Crucible v0.44.18: Inkling 2 Mini Wave 2 (`159.7 tok/s` `B=8` OpenAI, `103.6 tok/s` `--dflash`, `49.8 tok/s` `B=1` AR) (ROCm 10.2)
 
 As of `v0.44.18` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini adds split-K `B=8` EXL3 projections (`S=2` `qkvrg`, `S=4` `wo`), fused MoE weighted sum plus post-MLP ShortConv/residual on both multi-slot and solo `B=1` AR, 2-stage prefetch plus `LoadNT` in DFlash, decode-only `LoadNT` in BF16 message/router gates, and single-launch 2D rollback copy (`118/118` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve` against shipped `v0.44.17` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
