@@ -5,6 +5,7 @@
 
 #include "dflash_geometry.h"
 #include "gpu_arena.h"
+#include "gpu_attention_flash.h"
 #include "gpu_kernels.h"
 #include "gpu_moe_kernels.h"
 #include "gpu_mtp_state.h"
@@ -301,11 +302,18 @@ inline void EnqueueForwardBody(
 
     // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
+    const bool exact = crucible::NumericsExact();
+    const int splits = !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0) : 0;
+    // Past the relative window, full attention can reuse most KV tiles across
+    // query rows and heads without staging any relative bias for those tiles.
+    const bool flash = !exact && bf16_act_rounding && lw.is_full && lw.exl3_experts && pos0 >= rel_ext &&
+                       rel_ext >= g.d_rel &&
+                       FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
     InklingQRelClipKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
         ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
         n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
         lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-        ws.bias_table, ws.sinks);
+        ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr);
 
     // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
     auto attend = [&]<bool Mini>() {
@@ -316,7 +324,16 @@ inline void EnqueueForwardBody(
           n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
           g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
     };
-    if (!crucible::NumericsExact() && g.head_dim == 128 && n_tokens >= 16) {
+    if (splits) {
+      LaunchSplitFlash(ws.q_lin, kv_slot.k, kv_slot.v, ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin,
+                       n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, rel_ext, kv_slot.capacity, splits,
+                       bf16_act_rounding, ws.expert_gu, ws.attn_gated, stream);
+    } else if (flash) {
+      LaunchInklingAttnFlashT<kFlashRounded>(
+          ws.q_lin, kv_slot.k, kv_slot.v, stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
+          ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
+          g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream);
+    } else if (!exact && g.head_dim == 128 && n_tokens >= 16) {
       InklingAttnPrefillWmmaKernel<<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
           ws.q_lin, kv_slot.k, kv_slot.v,
           stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,

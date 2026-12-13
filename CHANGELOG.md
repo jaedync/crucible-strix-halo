@@ -3,6 +3,29 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.14 (2026-12-13)
+
+Release v0.44.14 accelerates multi-stream and long-context serving for Inkling 2 Mini (`libcrucible_inkling2.so`, `99/99` zero-spill kernels across ROCm 7.2 and 10.2): `B=8` concurrent batched AR reaches `120.60 tok/s` greedy (`2.57x` vs `v0.44.13`) and `114.59 tok/s` `T=1.0` (`2.47x`) with `8/8` exact SHA-256 parity against serial `B=1`, while tiled long full-attention and `64K` split-KV speed up `32K` prefill by `+10.9%` (`684.85 tok/s`), `78K` prefill by `+22.2%` (`534.86 tok/s`), and `78K` decode by `2.50x` (`24.89 tok/s` AR, `24.83 tok/s` DSpark) and enable clean end-to-end `128K` retrieval (`453.89 tok/s` prefill, `13.48 tok/s` AR decode).
+
+### Inkling 2 Mini `B=1..8` batched AR decode (`gpu_slot_batch.h`)
+
+- Added multi-slot `B=1..8` batched AR decode (`ForwardSlotBatchGpu`, `Inkling2ForwardGraphs::ForwardSlots`, `RunInkling2SlotBatchTu`) sharing embedding, AttnRes prep, EXL3/dense projections, router, grouped MoE, and unembed across independent active AR slots while preserving per-slot positions, short-conv rings, and KV caches.
+- Bound HIP graph replay keys to ordered slot allocations, capacities, and split-KV counts (`forward_graph_cache.h`), clearing captured slot-batch graphs before slot teardown in `Inkling2GpuSession::Close`, and added RAII stream sync guards (`SlotStreamSyncGuard`) plus pre-enqueue weight validation.
+- Live `crucible-server` A/B vs `v0.44.13` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (ROCm 10.2, `performance` profile, `--streams 8 --packed-op step`, `spec=0`, `8 x 256` completion tokens):
+  - Greedy (`T=0`): `46.98 -> 120.60 tok/s` (`2.57x`, `+156.7%`, wall time `43.59 -> 16.98 s`, `8/8` exact SHA-256 text parity vs `B=1`).
+  - Sampled (`T=1.0`): `46.36 -> 114.59 tok/s` (`2.47x`, `+147.2%`, wall time `44.18 -> 17.87 s`, `8/8` exact SHA-256 text parity vs `B=1`).
+
+### Inkling 2 Mini tiled long full-attention and `64K` split-KV (`gpu_attention_flash.h`)
+
+- Added zero-materialization Wave32 WMMA tiled full-attention (`InklingAttnFlashKernel`, staging `q_hi` in LDS when `!kScoreLo` for `0` VGPR spills on ROCm 7.2 and 10.2) past `rel_extent`, plus `64K` split-KV attention (`LaunchSplitFlash`, `InklingAttnSplitKvCombineKernel`, `AttentionSplits`, `SplitVerifyRows`) with identical reduction order between serial AR and speculative verification.
+- Live `crucible-server` A/B vs `v0.44.13` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (ROCm 10.2, `performance` profile, cold prefill `cache=0`):
+  - `4K` (`3,823` tok): `803.96 -> 818.39 tok/s` (`+1.79%`).
+  - `16K` (`15,289` tok): `707.90 -> 752.55 tok/s` (`+6.31%`).
+  - `32K` (`30,556` tok): `617.45 -> 684.85 tok/s` (`+10.92%`).
+  - `78K` (`78,056` tok, above `64K` split-KV threshold, exact needle retrieved on all runs): prefill `437.75 -> 534.86 tok/s` (`+22.18%`), AR decode `9.96 -> 24.89 tok/s` (`2.50x`), DSpark decode `10.11 -> 24.83 tok/s` (`2.46x`).
+  - `128K` (`118,061` tok, `--ctx 131072`): `v0.44.14` completed end-to-end in `260.1 s` (`453.89 tok/s` prefill, `13.48 tok/s` AR decode, exact needle retrieved), where `v0.44.13` exceeded the `300 s` worker timeout.
+- Preserves solo `B=1` AR (`52.79` greedy / `69.50` sampled) and `--dflash` (`94.51` greedy / `126.66` sampled, exact SHA-256 text parity); verified with `99/99` zero-spill kernels on ROCm 7.2 and 10.2, `4/4` Inkling 2 GPU tests (`test_inkling2_gpu_parity`, `test_inkling2_exl3_gpu`, `test_inkling2_dflash_gpu`, `test_inkling2_flash_attn`), and `7/7` ASan+UBSan Inkling 2 CPU tests.
+
 ## v0.44.13 (2026-12-13)
 
 Release v0.44.13 adds native zero-Python DFlash 2 speculative decoding (`--dflash`) and bounded HIP graph replay (`1..8` token AR/verify shapes) for Inkling 2 Mini (`+61.2%` greedy math to `76.75 tok/s`, `+46.8%` `T=1.0` math to `69.01 tok/s`, `+20.4%` greedy code to `57.66 tok/s`, with lossless SHA-256 text parity against AR), and cuts GLM-5.3-Flash `C=4` MTP-3 pass latency by `6.88%` full-16-row (`8.94%` no-stall) via expanded `K=4..6` decode WMMA (`>= 32` output groups) and non-temporal multi-stream KDA state streaming (`0` spills across all four ROCm 10.2 plugins).

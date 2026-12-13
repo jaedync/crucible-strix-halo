@@ -239,6 +239,28 @@ static void TestVerifyPrefix() {
   }
 }
 
+static void TestSplitVerifyShape() {
+  const auto& g = kInkling2Mini;
+  assert(AttentionSplits(g, 0, 1, 131071) == 0);
+  assert(AttentionSplits(g, -1, 1, 131071) == 0);
+  for (int capacity : {17, 32, 64, 128, 256, 512, 2048}) {
+    assert(AttentionSplits(g, capacity, 1, 32767) == 0);
+    assert(AttentionSplits(g, capacity, 1, 131071) > 0);
+    for (int pos = kSplitStart - 16; pos <= kSplitStart + 8; ++pos) {
+      for (int requested = 1; requested <= 8; ++requested) {
+        const int n = SplitVerifyRows(pos, requested);
+        assert(n > 0 && n <= requested);
+        const int splits = AttentionSplits(g, capacity, n, pos);
+        for (int row = 0; row < n; ++row) {
+          assert(splits == AttentionSplits(g, capacity, 1, pos + row));
+          assert((splits != 0) == (pos + row + 1 >= kSplitStart));
+        }
+        assert(size_t(n) * g.q_heads * splits * kSplitPartStride <=
+               size_t(capacity) * g.top_k * 2 * g.moe_inter);
+      }
+    }
+  }
+}
 static void TestGateScratchAlignment() {
   for (auto g : {kInkling2Mini, kInkling2Tiny}) {
     for (int rank : {1, 2, 3, 4, 8, 63, 64, 65}) {
@@ -357,6 +379,7 @@ int main() {
   TestAttentionSpans();
   TestAttentionStorage();
   TestExpertGroupBounds();
+  TestSplitVerifyShape();
   TestGateScratchAlignment();
   TestPrepStorage();
   TestVerifyPrefix();

@@ -36,7 +36,7 @@ class Inkling2ForwardGraphs {
       : dw_(&dw), pos_arena_(256), cache_(max_graphs, [](hipGraphExec_t e) {
           HIP_OK_CLEANUP(hipGraphExecDestroy(e));
         }) {
-    pos_dev_ = reinterpret_cast<int*>(pos_arena_.AllocBytes(sizeof(int)));
+    pos_dev_ = reinterpret_cast<int*>(pos_arena_.AllocBytes(kMaxGraphForwardTokens * sizeof(int)));
   }
   Inkling2ForwardGraphs(const Inkling2ForwardGraphs&) = delete;
   Inkling2ForwardGraphs& operator=(const Inkling2ForwardGraphs&) = delete;
@@ -61,7 +61,10 @@ class Inkling2ForwardGraphs {
     const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture);
 
     Cache::CachedGraph* entry = cache_.Find(key);
-    if (!entry) entry = &Capture(key, n_tokens, pos0, st, ws, bf16_act_rounding, stream, logits_mode, tap_ws, verify, capture);
+    if (!entry) entry = &Capture(key, ws, stream, [&] {
+      EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
+                         tap_ws, verify, capture);
+    });
     HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
     HIP_OK(hipGraphLaunch(entry->handle, stream));
@@ -69,6 +72,10 @@ class Inkling2ForwardGraphs {
     ws.h_next = entry->extra.h_next;
     return FinishForwardTokensGpu(dw, n_tokens, pos0, st, ws, stream, logits_mode, verify);
   }
+
+  std::vector<float> ForwardSlots(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+                                  const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
+                                  bool bf16, hipStream_t stream, ForwardLogitsMode mode);
 
   // Drops every graph. Call it before freeing or replacing a bound object.
   void Clear() { cache_.Clear(); }
@@ -86,6 +93,7 @@ class Inkling2ForwardGraphs {
     k.logits_mode = int(mode);
     k.bf16_act = bf16;
     k.numerics_exact = crucible::NumericsExact();
+    k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos);
     k.weights = addr(dw_);
     k.kv_base = addr(st.kv_arena.base);
     k.conv_base = addr(st.conv_arena.base);
@@ -109,15 +117,15 @@ class Inkling2ForwardGraphs {
     return k;
   }
 
-  Cache::CachedGraph& Capture(const ForwardGraphKey& key, int n_tokens, int pos0, Inkling2DeviceState& st,
-                        Inkling2DeviceWorkspace& ws, bool bf16, hipStream_t stream, ForwardLogitsMode mode,
-                        Inkling2MtpDeviceWorkspace* tap_ws, Inkling2VerifyStaging* verify, DFlashTapBuffer capture) {
+  template <class Enqueue>
+  Cache::CachedGraph& Capture(const ForwardGraphKey& key, Inkling2DeviceWorkspace& ws, hipStream_t stream,
+                              Enqueue enqueue) {
     float* const start_cur = ws.h_cur;
     float* const start_next = ws.h_next;
     HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
     hipGraph_t graph = nullptr;
     try {
-      EnqueueForwardBody(*dw_, n_tokens, pos0, pos_dev_, st, ws, bf16, nullptr, stream, mode, 0, tap_ws, verify, capture);
+      enqueue();
     } catch (...) {
       (void)hipStreamEndCapture(stream, &graph);
       if (graph) (void)hipGraphDestroy(graph);

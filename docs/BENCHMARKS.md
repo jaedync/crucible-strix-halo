@@ -21,6 +21,22 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.14: Inkling 2 Mini `B=8` Batched AR (`2.57x`) and `64K` Split-KV / Long-Context Prefill (ROCm 10.2)
+
+As of `v0.44.14` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini adds `B=1..8` multi-slot batched AR decode (`gpu_slot_batch.h`), tiled long full-attention, and `64K` split-KV attention (`gpu_attention_flash.h`) with `99/99` zero-spill kernels across ROCm 7.2 and 10.2. All measurements ran live on unmodified `crucible serve` against the shipped `v0.44.13` ROCm 10.2 plugin on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
+
+| Inkling 2 Mini `SAGE 4.09` workload | `v0.44.13` | `v0.44.14` | Delta | Parity / verification |
+|---|---:|---:|---:|---|
+| `B=8` batched AR, greedy (`8 x 256` tok, `spec=0`) | `46.98 tok/s` | `120.60 tok/s` | `+156.7%` (`2.57x`) | `8/8` exact SHA-256 match vs `B=1` |
+| `B=8` batched AR, `T=1.0` (`8 x 256` tok, `spec=0`) | `46.36 tok/s` | `114.59 tok/s` | `+147.2%` (`2.47x`) | `8/8` exact SHA-256 match vs `B=1` |
+| Cold prefill `4K` (`3,823` tok, 2-round ABBA) | `803.96 tok/s` | `818.39 tok/s` | `+1.79%` | `cache=0` |
+| Cold prefill `16K` (`15,289` tok, 2-round ABBA) | `707.90 tok/s` | `752.55 tok/s` | `+6.31%` | `cache=0` |
+| Cold prefill `32K` (`30,556` tok, 2-round ABBA) | `617.45 tok/s` | `684.85 tok/s` | `+10.92%` | `cache=0` |
+| `78K` (`78,056` tok) prefill (`> 64K` split-KV) | `437.75 tok/s` | `534.86 tok/s` | `+22.18%` | Exact needle retrieved |
+| `78K` (`78,056` tok) AR decode (`64` tok) | `9.96 tok/s` | `24.89 tok/s` | `+149.9%` (`2.50x`) | Exact needle retrieved |
+| `78K` (`78,056` tok) DSpark decode (`64` tok) | `10.11 tok/s` | `24.83 tok/s` | `+145.6%` (`2.46x`) | Exact needle retrieved |
+| `128K` (`118,061` tok, `--ctx 131072`) AR | `> 300 s` timeout | `453.89` pf / `13.48` dec | End-to-end pass | `260.1 s` prefill, exact needle retrieved |
+
 ## Crucible v0.44.13: Inkling 2 Mini Native DFlash 2 (`--dflash`) + HIP Graphs and GLM-5.3-Flash `C=4` Pass-Time Cut (ROCm 10.2)
 
 As of `v0.44.13` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini adds opt-in native zero-Python DFlash 2 (`--dflash`, `incoai/Inkling-2-Mini-DFlash2`) and bounded `1..8`-row HIP graph replay (`96/96` zero-spill, `4/4` exact SHA-256 text parity against AR), and GLM-5.3-Flash expands `K=4..6` decode WMMA (`>= 32` output groups) plus non-temporal KDA state streaming at `B >= 2` (`191/191` zero-spill, `7/7` `CRUCIBLE_EXACT=1` parity).
