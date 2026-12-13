@@ -26,8 +26,8 @@
 #   it makes a replaced release file visible as a commit on main (who replaces SHA256SUMS must change this line too);
 #   it does not protect against a person who can push to main.
 # An empty pin gives a WARN line; a pin that is present and does not match stops the install (exit 4).
-PIN_TAG="v0.44.20"
-PIN_SUMS_SHA256="5577dc4792abd778cf39b981c6492d70c24ecd5f490a7a52426741973f0aabdc"
+PIN_TAG="v0.44.21"
+PIN_SUMS_SHA256=""
 REPO_URL_DEFAULT="https://github.com/jaedync/crucible-strix-halo.git"
 RELEASE_BASE_DEFAULT="https://github.com/jaedync/crucible-strix-halo/releases/download"
 GPU_ARCH_NAME="gfx1151"

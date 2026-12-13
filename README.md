@@ -8,7 +8,7 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 | **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8, opt-in `q8-q4_1` KV · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.20` `q8-q4_1` KV: `-9.65 GiB` vs `q8` at `C=16 256K`, `12/12` `32K`/`128K` NIAH, `128K` prefill `-4.6%`; `v0.44.16` BF16 GDN: `449.4` sampled `C=16` `+8.3%` `57.9 ms/pass`, `110.5` `C=1` `+3.0%`, `4,490` `16K` prefill; `v0.44.8` sweep): 4,616 prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 (`C=16`) |
 | **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · `v0.44.13` ABBA: `C=4` MTP-3 `-6.9%` full-16 / `-8.9%` no-stall `ms/pass` (`41.7 tok/s` sampled); `v0.44.10` ABAB: `666` prefill (`16K`, `+9.2%`), `40 s` cold boot; `v0.44.8` sweep: 28.7 / 27.3 (`C=1`), 57.0 / 49.6 (`C=4`) |
 | **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.15` ABBA: `153.7` `C=8` `+29.1%`, `128.6` `C=4` `+8.9%`, `73.4` `C=1` `+3.1%`, `2,369` `16K` prefill; `v0.44.8` sweep): 90.2 / 82.8 (`C=1`), 142.7 / 132.1 (`C=4`) |
-| **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8, `--dflash` · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `v0.44.19` SAGE `4.09`: `B=8` `--dflash` `158.7` / `151.0` decode (`+82.3%` / `+92.0%` vs `v0.44.18`), `B=1` `--dflash` `103.7` (`142.3` math); `v0.44.18`: `B=8` default OpenAI `156.0` / `159.7`, `B=1` AR `49.8`; `v0.44.14`: `78K` decode `24.9` (`2.50x`) & prefill `535` (`+22%`) |
+| **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8, `--dflash` · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `v0.44.21` SAGE `4.09` prefill: `4K` `1,126` (`+38%`), `16K` `1,030` (`+38%`), `32K` `907` (`+34%`); `v0.44.19`: `B=8` `--dflash` `158.7` / `151.0` (`+82%` / `+92%`), `B=1` `--dflash` `103.7` (`142.3` math); `v0.44.18`: `B=8` OpenAI `156.0` / `159.7`, `B=1` AR `49.8` |
 | **Source-build** | Qwen4-27B, HY4-Flash | [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
 
 ## Install and serve
@@ -29,7 +29,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.20 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.21 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```

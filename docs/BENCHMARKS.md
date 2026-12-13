@@ -21,6 +21,17 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.21: Inkling-2-Mini `+34%` to `+38%` Cold Prefill (`1,126 / 1,030 / 907 tok/s`) (ROCm 10.2)
+
+As of `v0.44.21` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling-2-Mini replaces inline WHT-128 input transforms in wide (`>= 64` rows) EXL3 prefill projections and routed MoE with once-per-matrix/expert-group pre-transform kernels and 128-row `RM=8` Wave32 WMMA (`119` VGPRs, `32 KiB` LDS, `0` spills), raises default non-exact prefill chunk size from `512` to `2048` rows (`0` dynamic LDS in both MoE grouping kernels), and enables 2-WG/CU overlapped-LDS `InklingAttnFlashKernel` on SWA and within-rel chunks (`123/123` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `10/10` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve` against shipped `v0.44.20` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
+
+| Inkling-2-Mini `SAGE 4.09` workload (2-round ABBA) | `v0.44.20` | `v0.44.21` | Delta | Notes |
+|---|---:|---:|---:|---|
+| Cold prefill `4K` | `816.2 tok/s` | `1,126.0 tok/s` | `+37.95%` | 128-row WMMA + 2048-row chunk + 2-WG/CU flash |
+| Cold prefill `16K` | `747.2 tok/s` | `1,029.9 tok/s` | `+37.84%` | `4x` fewer routed expert weight DRAM reads |
+| Cold prefill `32K` | `674.8 tok/s` | `906.7 tok/s` | `+34.38%` | `10/10` `CRUCIBLE_EXACT=1` SHA-256 parity |
+| Decode (`B=1` AR, `B=1` `--dflash`, `B=8` greedy/sampled) | `v0.44.20` | flat to faster | `+0.12%` to `+0.45%` | `< 64`-row and DFlash `P=7` paths preserved |
+
 ## Crucible v0.44.20: Qwen4-35B-A3B Opt-In Hybrid `Q8` K / `Q4_1` V KV Cache (`-9.65 GiB` at `C=16 256K`, `12/12` `32K`/`128K` NIAH) (ROCm 10.2)
 
 As of `v0.44.20` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), `--kv-cache-dtype q8-q4_1` stores QSA keys in `Q8_0-g32` (`272 B/head`) and values in affine `Q4_1-g32` (`160 B/head`, `864 B/pos` total: `-57.8%` vs `fp16`, `-20.6%` vs `q8`), keeping `fp16` as the default and `q8` unchanged (`1,182/1,182` Qwen4 and `955/955` Flash-Next zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are on live `crucible serve` with `Qwen4-35B-A3B` EXL3 `4.08 HQ`.
