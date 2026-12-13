@@ -185,9 +185,9 @@ balanced power profile, 1,536-token budget; each mode produced a different answe
 
 ## Latest measured highlights (v0.43.2 to v0.44.11)
 
-- **Single-pass `R=17..32` INT8 WMMA hyper-connections (As of `v0.44.11`, 4-round same-prompt ABAB vs `v0.44.10` on `4.08 HQ`, vendor non-thinking sampled `T=0.7, top_p=0.80, top_k=20, P=1.5`, `performance` profile, `9/9` `CRUCIBLE_EXACT=1` parity):** Cuts HC time `1.62x` at `C=12` and `1.79x` at `C=16`, lifting `C=16 MTP-7` sampled `377.67 -> 406.57 tok/s` (`+7.65%`, `62.96 ms/pass`, `108.7 W`) and `C=12 MTP-7` sampled `335.00 -> 352.60 tok/s` (`+5.25%`, `57.05 ms/pass`, `107.1 W`) with `1,158/1,158` zero-spill ROCm 10.2 kernels.
-
 Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA):
+
+- **Single-pass `R=17..32` INT8 WMMA hyper-connections (As of `v0.44.11`, 4-round same-prompt ABAB vs `v0.44.10` on `4.08 HQ`, vendor non-thinking sampled `T=0.7, top_p=0.80, top_k=20, P=1.5`, `performance` profile, `9/9` `CRUCIBLE_EXACT=1` parity):** Cuts HC time `1.62x` at `C=12` and `1.79x` at `C=16`, lifting `C=16 MTP-7` sampled `377.67 -> 406.57 tok/s` (`+7.65%`, `62.96 ms/pass`, `108.7 W`) and `C=12 MTP-7` sampled `335.00 -> 352.60 tok/s` (`+5.25%`, `57.05 ms/pass`, `107.1 W`) with `1,158/1,158` zero-spill ROCm 10.2 kernels.
 
 - **Sampled solo MTP overlap and draft sync cleanup (As of `v0.44.10`, matched ROCm 10.2 runtime on `4.08 HQ`, `5/5` `CRUCIBLE_EXACT=1` parity):** Overlapped MTP KV catch-up in `Solo` and removed one redundant `choice_` D2H sync per draft step (`C=1` sampled `19.47 ms/round` vs `19.54 ms` greedy; `C=16` sampled `371.21 tok/s`; `1,155/1,155` zero-spill kernels).
 
