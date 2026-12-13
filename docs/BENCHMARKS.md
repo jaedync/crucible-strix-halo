@@ -21,6 +21,21 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.12: Inkling 2 Mini `+142.3%` Prefill and Qwen4 `425.6 tok/s` Sampled `C=16` (ROCm 10.2)
+
+As of `v0.44.12` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), paired interleaved same-prompt ABAB runs vs `v0.44.11` measured Wave32 WMMA prefill and vectorized BF16 message/router gates on Inkling 2 Mini (`SAGE 4.09 bpw`, `83/83` zero-spill, `6/6` `CRUCIBLE_EXACT=1` parity) and MALL-preserving streaming GDN state stores plus single-pass 32-row EXL3 ring projections on Qwen4 `4.08 HQ` (`1,159/1,159` zero-spill, `9/9` `CRUCIBLE_EXACT=1` parity).
+
+| Model and workload (same-prompt ABAB) | `v0.44.11` baseline | `v0.44.12` | Delta | Power / notes |
+|---|---:|---:|---:|---|
+| Inkling 2 Mini `SAGE 4.09`, `4K` prefill (`3,765` tok) | `330.58 tok/s` | `801.01 tok/s` | `+142.31%` (`2.42x`) | `138.9 W` (`-5.9 W`, `4.70 s`) |
+| Inkling 2 Mini `SAGE 4.09`, `AR` (`spec=0`, `2x256` tok) | `40.03 tok/s` | `48.31 tok/s` | `+20.70%` | `79.1 W` |
+| Inkling 2 Mini `SAGE 4.09`, `spec=3` (`2x256` tok) | `39.67 tok/s` | `44.32 tok/s` | `+11.70%` | `98.5 W` |
+| Inkling 2 Mini `SAGE 4.09`, `spec=7` (`2x256` tok) | `30.75 tok/s` | `32.30 tok/s` | `+5.05%` | `113.3 W` |
+| Qwen4 `4.08 HQ`, `C=16` MTP-7 sampled (`T=0.7, top_p=0.80, top_k=20, P=1.5`) | `389.37 tok/s` (`62.41 ms/pass`) | `425.56 tok/s` (`60.42 ms/pass`) | `+9.30%` (`-3.19%` ms/pass) | `110.4 W` (`+12.68%` vs `v0.44.10`) |
+| Qwen4 `4.08 HQ`, `C=12` MTP-7 sampled (`T=0.7, top_p=0.80, top_k=20, P=1.5`) | `351.73 tok/s` (`57.81 ms/pass`) | `354.49 tok/s` (`56.21 ms/pass`) | `+0.78%` (`-2.78%` ms/pass) | `107.1 W` |
+| Qwen4 `4.08 HQ`, `C=1` MTP-7 sampled | `107.58 tok/s` | `107.60 tok/s` | `+0.02%` | `97.3 W` (flat) |
+| Qwen4 `4.08 HQ`, `16K` prefill (`14,733` tok) | `4,511.38 tok/s` | `4,503.30 tok/s` | `-0.18%` | `138.3 W` (flat) |
+
 ## Crucible v0.44.11: Qwen4 `406.6 tok/s` Sampled `C=16`, Flash-Next `+6.5%` Prefill, and GLM Hardening (ROCm 10.2)
 
 As of `v0.44.11` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), paired interleaved same-prompt ABAB runs vs `v0.44.10` measured single-pass `R=17..32` INT8 WMMA hyper-connections on Qwen4 `4.08 HQ` (`1,158/1,158` zero-spill, `9/9` `CRUCIBLE_EXACT=1` parity), the FP16 bulk prefill residual stream on Flash-Next `4.05 bpw` (`929/929` zero-spill, `6/6` `CRUCIBLE_EXACT=1` parity), and GLM-5.3-Flash review hardening (`188/188` zero-spill, `7/7` `CRUCIBLE_EXACT=1` parity).
