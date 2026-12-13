@@ -77,4 +77,82 @@ inline void LaunchExl3Projections(const Exl3ProjectionBatch& batch, int rows, hi
   }
 }
 
+// Split-K B=1 EXL3 projection batch (non-exact only; off under CRUCIBLE_EXACT=1).
+// Eliminates wave-tail and under-occupancy on B=1 projections (wo: 18->72 blocks, qkvrg: 67->134 blocks).
+__global__ void __launch_bounds__(256) InklingProjectionSplit1Kernel(
+    const Exl3ProjectionBatch batch, float* __restrict__ partial, int splits) {
+  extern __shared__ uint32_t xs[];
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < 5; ++i) {
+    if (i < batch.count && int(blockIdx.x) >= batch.jobs[i].first) index = i;
+  }
+  const auto& p = batch.jobs[index];
+  const int blk = int(blockIdx.x) - p.first;
+  const int s = int(blockIdx.y);
+  const int total_o = batch.blocks * 128;
+  crucible::LinJob job{};
+  job.tiles = p.tiles;
+  job.suh = p.suh;
+  job.svh = p.svh;
+  job.src = p.input;
+  // Offset partial so block blk of job index writes to [s * total_o + (p.first + blk) * 128].
+  job.partial = partial + size_t(p.first) * 128;
+  job.dst = p.output;
+  job.I = job.lds = batch.in;
+  job.O = total_o;
+  job.ldd = p.width;
+  job.S = splits;
+  job.R = 1;
+  job.epi = crucible::kEpiStore;
+  RoutedDot<1>(p.k, job, {0, s, blk * 8, 8}, xs);
+}
+
+__global__ void __launch_bounds__(256) InklingProjectionSplit1ReduceKernel(
+    const Exl3ProjectionBatch batch, const float* __restrict__ partial, int splits) {
+  const int wave = threadIdx.x >> 5;
+  if (wave != 0) return;
+  const int gblk = int(blockIdx.x);
+  int index = 0;
+#pragma unroll
+  for (int i = 1; i < 5; ++i) {
+    if (i < batch.count && gblk >= batch.jobs[i].first) index = i;
+  }
+  const auto& p = batch.jobs[index];
+  const int blk = gblk - p.first;
+  const int lane = threadIdx.x & 31;
+  const int total_o = batch.blocks * 128;
+  const int gcol = gblk * 128 + lane * 4;
+  float sum[4] = {};
+  for (int s = 0; s < splits; ++s) {
+    const float* sp = partial + size_t(s) * total_o + gcol;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sum[i] += sp[i];
+  }
+  const int oc0 = blk * 128 + lane * 4;
+  __half sv_h[4];
+  crucible::LinScaleLane(p.svh, oc0, sv_h);
+  float v[4];
+  crucible::LinOutLaneAt(sum, sv_h, v, lane);
+  float* d = p.output + oc0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) d[i] = v[i];
+}
+
+inline bool LaunchExl3ProjectionsSplit1(const Exl3ProjectionBatch& batch, float* partial, size_t partial_cap_floats,
+                                        int splits, hipStream_t stream) {
+  if (!batch.count || splits < 2) return false;
+  const int a = batch.in >> 4;
+  if ((a % splits) != 0 || ((a / splits) % crucible::kPrefetch) != 0) return false;
+  const size_t need = size_t(splits) * size_t(batch.blocks) * 128;
+  if (need > partial_cap_floats) return false;
+  const size_t lds_bytes = size_t((a / splits) * 16) * sizeof(__half);
+  if (lds_bytes > 49152) return false;
+  InklingProjectionSplit1Kernel<<<dim3(batch.blocks, splits), 256, lds_bytes, stream>>>(batch, partial, splits);
+  HIP_OK(hipGetLastError());
+  InklingProjectionSplit1ReduceKernel<<<batch.blocks, 256, 0, stream>>>(batch, partial, splits);
+  HIP_OK(hipGetLastError());
+  return true;
+}
+
 }  // namespace crucible::inkling2

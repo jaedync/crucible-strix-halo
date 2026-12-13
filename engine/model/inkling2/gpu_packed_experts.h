@@ -161,7 +161,9 @@ template <int Rows, int K = 2>
 __device__ __forceinline__ void RoutedDot(int k, const crucible::LinJob& job,
                                          const crucible::GemvItem& item, uint32_t* xs) {
   constexpr int kLimit = (Rows > 4) ? kExl3Row8MaxK : crucible::kMaxWideDecodeK;
-  if (k == K) crucible::LinGemvBody<K, Rows, 0, false, true>(job, item, xs, true);
+  // Non-temporal streaming weight loads (CACHE=4) are bitwise identical to CACHE=0
+  // while keeping KV, blocks, suh/svh, and activations hot in the 32 MiB MALL.
+  if (k == K) crucible::LinGemvBody<K, Rows, 4, false, true>(job, item, xs, true);
   else if constexpr (K < kLimit) RoutedDot<Rows, K + 1>(k, job, item, xs);
 }
 
