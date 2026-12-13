@@ -365,7 +365,6 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
       }
-#ifdef QWEN4_MODEL_TARGET
       else if (L.epi == kEpiResidualFp16) {
         uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
 #pragma unroll
@@ -374,7 +373,6 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
           Fp16ResidualAdd4(base + s * kHidden, v, gs);
         }
       }
-#endif
       else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {

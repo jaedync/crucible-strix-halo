@@ -188,7 +188,6 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
   if (w >= n) return;
   const XfItem it = items[w];
   const LinJob& j = jobs[it.job];
-#ifdef QWEN4_MODEL_TARGET
   if (j.epi == kEpiResidualFp16) {
     const int lane = threadIdx.x & 31;
     float v[4];
@@ -202,7 +201,6 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
     }
     return;
   }
-#endif
   LinWriteBlock(j, it.r, it.blk);
 }
 #endif  // MODULAR_SKIP_SHARED_GLOBALS

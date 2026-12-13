@@ -1042,13 +1042,11 @@ class Engine {
   void CopyPrefillStacks(float* dst, int first, int rows) const {
     if (first < 0 || rows < 1 || first + rows > last_prefill_rows_) std::abort();
     const int ldh = PrefillHStride(last_prefill_rows_);
-#ifdef QWEN4_MODEL_TARGET
     if (UseFp16PrefillH(last_prefill_rows_)) {
       Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, rows), 256>>>(
           PrefillHFp16(last_prefill_rows_, first), ldh, dst, kWide, rows);
       return;
     }
-#endif
     HIP_OK(hipMemcpy2DAsync(dst, kWide * sizeof(float), PrefillH(last_prefill_rows_) + (size_t)first * ldh,
                             ldh * sizeof(float), kWide * sizeof(float), rows, hipMemcpyDeviceToDevice, 0));
   }
@@ -3493,15 +3491,11 @@ class Engine {
       HIP_OK(hipMalloc(&dump_pack_, floats * sizeof(float)));
       dump_pack_floats_ = floats;
     }
-#ifdef QWEN4_MODEL_TARGET
     if (h_fp16) {
       Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, R), 256>>>(
           reinterpret_cast<const uint16_t*>(H), ldh, dump_pack_, kWide, R);
       return dump_pack_;
     }
-#else
-    (void)h_fp16;
-#endif
     HIP_OK(hipMemcpy2D(dump_pack_,kWide*sizeof(float),H,ldh*sizeof(float),
                        kWide*sizeof(float),R,hipMemcpyDeviceToDevice));
     return dump_pack_;
@@ -3756,12 +3750,7 @@ class Engine {
   float* PrefillH(int R) const { return R > kMaxRows && pf_H_ ? pf_H_ : H_; }
   int PrefillHStride(int R) const { return R > kMaxRows && pf_H_ ? pf_hstride_ : kWide; }
   bool UseFp16PrefillH(int R) const {
-#ifdef QWEN4_MODEL_TARGET
     return pf_h_fp16_ && R > kMaxRows && pf_H_ != nullptr && pf_tiles_.Out(R).rm <= 8;
-#else
-    (void)R;
-    return false;
-#endif
   }
   float* PrefillHAt(int shape_rows, int row_offset) const {
     if (UseFp16PrefillH(shape_rows))

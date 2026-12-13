@@ -419,7 +419,6 @@ __device__ __forceinline__ void PersistentLinOut(ComputeContext& ct, int task, c
   if (w >= n) return;
   const XfItem it = items[w];
   const LinJob& j = jobs[it.job];
-#ifdef QWEN4_MODEL_TARGET
   if (j.epi == kEpiResidualFp16) {
     const int lane = ct.t & 31;
     float v[4];
@@ -433,7 +432,6 @@ __device__ __forceinline__ void PersistentLinOut(ComputeContext& ct, int task, c
     }
     return;
   }
-#endif
   LinWriteBlock(j, it.r, it.blk);
 }
 }  // namespace crucible

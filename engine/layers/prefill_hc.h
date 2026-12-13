@@ -796,7 +796,6 @@ void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, con
                          = false
 #endif
 ) {
-#ifdef QWEN4_MODEL_TARGET
   if (h_fp16) {
     if (fused || pf_split) std::abort();
     if (S >= 512 && fnf) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, true, true><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
@@ -807,9 +806,6 @@ void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, con
         fn, M, H, dots, ss, R, ldh);
     return;
   }
-#else
-  (void)h_fp16;
-#endif
   if (fused) PrefillHcDotsFusedKernel<128><<<dim3((R + kHcRows - 1) / kHcRows, kStreams), 256>>>(fn, M, H, dots, ss, R, ldh);
   else if (pf_split) PrefillHcDotsWsKernel<64, 0, true, 2, 4, true><<<kStreams * ((R + kHcRows - 1) / kHcRows), (kHcWsCompute + 2) * 32>>>(
       fn, M, H, dots, ss, R, ldh);

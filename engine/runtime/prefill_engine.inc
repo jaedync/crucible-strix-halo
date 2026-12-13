@@ -148,7 +148,6 @@ void Engine::InitPrefill() {
   a.dispatch.pairs=Zeros<int>(routes); a.dispatch.row_ids=Zeros<int>(routes);
   a.inverse=Zeros<int>(routes); a.item_counts=Zeros<int>(2);
   pf_tiles_=PrefillTilesFromEnv(pf_tiles_);
-#ifdef QWEN4_MODEL_TARGET
   {
     const bool hc_fused = NumericsOn("CRUCIBLE_PF_HC_FUSED");
     pf_h_fp16_ = pf_pad_h_ && !NumericsExact() && !pf_split_ && !hc_fused && !loop_loaded_ && !abl_y_ &&
@@ -159,7 +158,6 @@ void Engine::InitPrefill() {
         ;
     if (pf_h_fp16_) std::fprintf(stderr, "prefill residual stream: fp16 pf_H_ (stride %d)\n", pf_hstride_);
   }
-#endif
   pf_x_=Scratch<__half>((size_t)pf_room_rows_*kHidden);
   // Without the union list the flash runs per row: another key order.
   if (!NumericsOn("CRUCIBLE_PF_QSA_ROWS")) {
@@ -658,12 +656,10 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh,h_fp16);
 #else
-#ifdef QWEN4_MODEL_TARGET
     if (h_fp16) {
       if (half_pd) PrefillMoeCombineKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
       else PrefillMoeCombineKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
     } else
-#endif
     {
       if (half_pd) PrefillMoeCombineKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
       else PrefillMoeCombineKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
@@ -811,11 +807,8 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   const int draft_skip = dflash2_ ? dflash2_->PromptSkip(draft_slot, pos0, R) : R;
 #endif
   Mark("start");
-#ifdef QWEN4_MODEL_TARGET
   if (h_fp16) EmbedFp16Kernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,PrefillHFp16(R),ldh);
-  else
-#endif
-  EmbedKernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,bulk_H,ldh);
+  else EmbedKernel<<<dim3(kHidden/256,R),256>>>(m_.embed,tok_,bulk_H,ldh);
   OverlayImages(*sequence_,pos0,R,bulk_H,ldh,h_fp16);
   Mark("embed"); Dump(dump,0,R,bulk_H,ldh,h_fp16);
   const bool prune=PrefillPrunes(R,predict,keep,dump);
@@ -855,12 +848,10 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
 #endif
   if (!predict) { SleepForDevice(); Collect(); HIP_OK(hipDeviceSynchronize()); FinishPleGather(); CheckChunk(pos0,R,false); return {}; }
   float* last_row_ptr = bulk_H + (size_t)(R - 1) * ldh;
-#ifdef QWEN4_MODEL_TARGET
   if (h_fp16) {
     Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, 1), 256>>>(PrefillHFp16(R, R - 1), ldh, H_, kWide, 1);
     last_row_ptr = H_;
   }
-#endif
   HcReadR<1>(m_.final_hc,false,R-1,last_row_ptr);
   if (R>1) HIP_OK(hipMemcpyAsync(x_,x_+(size_t)(R-1)*kHidden,kHidden*sizeof(float),hipMemcpyDeviceToDevice,0));
   Mark("hc_mix");
@@ -1057,11 +1048,8 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   const int ldh = PrefillHStride(R);
   const bool h_fp16 = UseFp16PrefillH(R);
   Mark("start");
-#ifdef QWEN4_MODEL_TARGET
   if (h_fp16) EmbedFp16Kernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, PrefillHFp16(R), ldh);
-  else
-#endif
-  EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, bulk_H, ldh);
+  else EmbedKernel<<<dim3(kHidden / 256, R), 256>>>(m_.embed, tok_, bulk_H, ldh);
   Mark("embed");
   loop_pass_ = 0;
   RunTrunk([&](int) { PleBatch(spans, offsets, pos0s, R, bulk_H, ldh); Mark("ple"); },
@@ -1085,12 +1073,10 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   for (int i = int(spans.size()) - 1; i >= 0; --i) {
     const int last_row = offsets[i] + spans[i].rows - 1;
     float* row_ptr = bulk_H + (size_t)last_row * ldh;
-#ifdef QWEN4_MODEL_TARGET
     if (h_fp16) {
       Fp16RowsToFp32Kernel<<<dim3(kWide / 1024, 1), 256>>>(PrefillHFp16(R, last_row), ldh, H_, kWide, 1);
       row_ptr = H_;
     }
-#endif
     HcReadR<1>(m_.final_hc, false, last_row, row_ptr);
     if (last_row > 0)
       HIP_OK(hipMemcpyAsync(x_, x_ + (size_t)last_row * kHidden, kHidden * sizeof(float), hipMemcpyDeviceToDevice, 0));
@@ -1219,12 +1205,9 @@ bool Engine::MtpWarm(const float* first, const float* rows, const int* tokens, i
     const auto lin=[&](const char* n) { Mark(n); };
     for (const auto& group : plan->fuse) group.Run(true,true,lin);
   }
-#ifdef QWEN4_MODEL_TARGET
   if (UseFp16PrefillH(count))
     MtpFuseStrideFp16Kernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillHFp16(count),PrefillHStride(count));
-  else
-#endif
-  MtpFuseStrideKernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillH(count),PrefillHStride(count));
+  else MtpFuseStrideKernel<<<dim3(kWide/256,count),256>>>(kv_,z_,PrefillH(count),PrefillHStride(count));
   Mark("mtp_in");
   PrefillLayer dummy{};
   // Only the MTP cache rows matter here: the layer's output rows are dead (cache-only, as a pruned last layer).

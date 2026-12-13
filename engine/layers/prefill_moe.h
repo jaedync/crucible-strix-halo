@@ -836,14 +836,10 @@ void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMo
     if (half_pd) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(a, weights, post, H, ldh);
     else PrefillMoeCombineKernel<false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
   }
-#ifdef QWEN4_MODEL_TARGET
   else if (h_fp16) {
     if (half_pd) PrefillMoeCombineKernel<true, false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
     else PrefillMoeCombineKernel<false, false, true><<<blocks, 256>>>(a, weights, post, H, ldh);
-  }
-#endif
-  else {
-    (void)h_fp16;
+  } else {
     if (half_pd) PrefillMoeCombineKernel<true><<<blocks, 256>>>(a, weights, post, H, ldh);
     else PrefillMoeCombineKernel<false><<<blocks, 256>>>(a, weights, post, H, ldh);
   }

@@ -356,11 +356,9 @@ __device__ __forceinline__ void PrefillGemmOutRows(const LinJob* __restrict__ li
   else PrefillWideBody<5,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
   const LinJob L = lin[it.job];
-#ifdef QWEN4_MODEL_TARGET
   if constexpr (sizeof...(EPI) > 0 || Rows > 8) {
     if (L.epi == kEpiResidualFp16) __builtin_trap();
   }
-#endif
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll
@@ -395,7 +393,6 @@ __device__ __forceinline__ void PrefillGemmOutRows(const LinJob* __restrict__ li
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
       }
-#ifdef QWEN4_MODEL_TARGET
       else if (sizeof...(EPI) == 0 && Rows <= 8 && L.epi == kEpiResidualFp16) {
         uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
 #pragma unroll
@@ -404,7 +401,6 @@ __device__ __forceinline__ void PrefillGemmOutRows(const LinJob* __restrict__ li
           Fp16ResidualAdd4(base + s * kHidden, v, g);
         }
       }
-#endif
       else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -469,11 +465,9 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
   // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
   const LinJob L = lin[it.job];
-#ifdef QWEN4_MODEL_TARGET
   if constexpr (sizeof...(EPI) > 0 || RM > 8) {
     if (L.epi == kEpiResidualFp16) __builtin_trap();
   }
-#endif
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = it.b0 * 16 + lane * 4;
   float svh[4];
 #pragma unroll
@@ -508,7 +502,6 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[i] = v[i];
       }
-#ifdef QWEN4_MODEL_TARGET
       else if (sizeof...(EPI) == 0 && RM <= 8 && L.epi == kEpiResidualFp16) {
         uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
 #pragma unroll
@@ -517,7 +510,6 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
           Fp16ResidualAdd4(base + s * kHidden, v, g);
         }
       }
-#endif
       else {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {

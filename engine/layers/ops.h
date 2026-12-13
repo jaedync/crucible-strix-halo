@@ -28,7 +28,6 @@ __global__ void EmbedKernel(const uint16_t* __restrict__ table, const int* __res
   for (int s = 0; s < kStreams; ++s) H[(size_t)r * ldh + s * kHidden + d] = e;
 }
 
-#ifdef QWEN4_MODEL_TARGET
 __global__ void EmbedFp16Kernel(const uint16_t* __restrict__ table, const int* __restrict__ tokens,
                                 uint16_t* __restrict__ H, int ldh = kWide) {
   const int r = blockIdx.y;
@@ -49,7 +48,6 @@ __global__ void __launch_bounds__(256) Fp16RowsToFp32Kernel(const uint16_t* __re
   Fp16Unpack2(raw.y, out.z, out.w);
   *reinterpret_cast<float4*>(dst + (size_t)r * ldd + c) = out;
 }
-#endif
 
 // ---- dense fp16 matvec: y[r][o] = W[o] . x[r] ---------------------------------
 
@@ -1310,13 +1308,11 @@ __global__ void MtpFuseStrideKernel(const float* __restrict__ hp, const float* _
   H[(size_t)r * ldh + c] = hp[(size_t)r * kWide + c] + ep[(size_t)r * kHidden + c % kHidden];
 }
 
-#ifdef QWEN4_MODEL_TARGET
 __global__ void MtpFuseStrideFp16Kernel(const float* __restrict__ hp, const float* __restrict__ ep,
                                         uint16_t* __restrict__ H, int ldh) {
   const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
   H[(size_t)r * ldh + c] = Fp16FromFloat(hp[(size_t)r * kWide + c] + ep[(size_t)r * kHidden + c % kHidden]);
 }
-#endif
 
 // H[r][s][d] = fc_hidden(N[s])[d] + fc_embedding(E)[d].
 __global__ void MtpFuseKernel(const float* __restrict__ hp, const float* __restrict__ ep,
