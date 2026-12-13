@@ -16,7 +16,7 @@ git archive c2ff412e engine | tar -x -C "$OUT/base"
 cc="$ROCM_PATH/bin/hipcc"
 flags=(-O3 -std=c++20 --offload-arch=gfx1151 --rocm-path="$ROCM_PATH"
        -DMODULAR_BUILD=1 -DMODULAR_SKIP_SHARED_GLOBALS=1)
-for name in gpu_parity mtp_gpu exl3_gpu; do
+for name in gpu_parity mtp_gpu exl3_gpu dflash_gpu; do
   "$cc" "${flags[@]}" -I. "tests/inkling2/test_inkling2_$name.hip" -o "$OUT/$name"
 done
 src=tests/inkling2/bench_inkling2.hip
@@ -37,6 +37,7 @@ export CRUCIBLE_EXACT=1
 "$OUT/gpu_parity"
 "$OUT/mtp_gpu"
 "$OUT/exl3_gpu"
+"$OUT/dflash_gpu"
 "$OUT/plugin/inkling2_plugin_abi_test" "$OUT/plugin/lib/libcrucible_inkling2.so" --gpu
 "$OUT/bench" "$SCLK"
 ```

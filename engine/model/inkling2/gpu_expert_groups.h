@@ -6,7 +6,8 @@
 namespace crucible::inkling2 {
 
 __global__ void __launch_bounds__(128) InklingMoeGroupKernel(
-    const int* ids, int slots, bool wide, int bound, ExpertGroup* tasks, int* perm, int* inverse) {
+    const int* ids, int slots, bool wide, int bound, ExpertGroup* tasks, int* perm, int* inverse,
+    bool single_read = false) {
   const int tid = threadIdx.x;
   __shared__ int count[128], start[128], next_row, next_group;
   extern __shared__ int ordinal[];
@@ -18,9 +19,12 @@ __global__ void __launch_bounds__(128) InklingMoeGroupKernel(
   int left = count[tid];
   if (left) {
     int row = start[tid] = atomicAdd(&next_row, left);
-    int group = atomicAdd(&next_group, ExpertGroupCount(left, wide));
+    // Verification routes at most one row per token to any expert. Splitting 7 into
+    // 4 + 2 + 1 would fetch the same matrix three times.
+    const bool one = single_read && wide && left <= 8;
+    int group = atomicAdd(&next_group, one ? 1 : ExpertGroupCount(left, wide));
     while (left) {
-      const int n = ExpertGroupRows(left, wide);
+      const int n = one ? left : ExpertGroupRows(left, wide);
       tasks[group++] = {tid, row, n};
       left -= n;
       row += n;
@@ -42,11 +46,12 @@ __global__ void __launch_bounds__(256) InklingGatherExpertInputsKernel(
   if (i < d) output[size_t(row) * d + i] = input[size_t(perm[row] / top_k) * d + i];
 }
 
-inline int GroupExpertInputs(Inkling2DeviceWorkspace& ws, int slots, bool wide, hipStream_t stream) {
+inline int GroupExpertInputs(Inkling2DeviceWorkspace& ws, int slots, bool wide, hipStream_t stream,
+                             bool single_read = false) {
   const auto& g = ws.geom;
   const int bound = ExpertGroupBound(slots, g.n_experts, wide);
   InklingMoeGroupKernel<<<1, 128, size_t(slots) * sizeof(int), stream>>>(
-      ws.top_k_idx, slots, wide, bound, ws.groups, ws.sorted_slots, ws.packed_rows);
+      ws.top_k_idx, slots, wide, bound, ws.groups, ws.sorted_slots, ws.packed_rows, single_read);
   HIP_OK(hipGetLastError());
   // Down projection is the first writer after gate/up consumes this temporary input.
   InklingGatherExpertInputsKernel<<<dim3((g.hidden + 255) / 256, slots), 256, 0, stream>>>(

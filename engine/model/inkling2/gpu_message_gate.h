@@ -14,7 +14,7 @@ __device__ __forceinline__ float PrepValue(DevicePrepMatrix m, size_t i) {
 
 // The three projections run concurrently. Each row holds m, inv_h, inv_m and z.
 __device__ __forceinline__ float* GateRow(const InklingAttnPrepParams& p, int b, int t) {
-  return p.scratch + (size_t(b) * p.n_tokens + t) * (p.hidden + 2 + p.rank);
+  return p.scratch + (size_t(b) * p.n_tokens + t) * GateRowStride(p.hidden, p.rank);
 }
 
 __device__ __forceinline__ void StageGate(const InklingAttnPrepParams& p, int b, int t,
@@ -51,15 +51,14 @@ __global__ void __launch_bounds__(64) InklingMsgGateDownKernel(InklingAttnPrepPa
   const int b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
   const auto down = p.ctrl[b].down;
   const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  const size_t row_stride = GateRowStride(d, p.rank);
+  const float* const row0 = GateRow(p, b, first);
+  const float* const h0 = p.out[b] + size_t(first) * d;
   float inv_h[Rows], inv_m[Rows];
-  const float* rows_ptr[Rows];
-  const float* h_ptr[Rows];
 #pragma unroll
   for (int a = 0; a < Rows; ++a) {
-    const int t = first + (a < n_live ? a : 0);
-    const float* rp = GateRow(p, b, t);
-    rows_ptr[a] = rp;
-    h_ptr[a] = p.out[b] + size_t(t) * d;
+    const int aa = a < n_live ? a : 0;
+    const float* rp = row0 + size_t(aa) * row_stride;
     inv_h[a] = rp[d];
     inv_m[a] = rp[d + 1];
   }
@@ -85,7 +84,7 @@ __global__ void __launch_bounds__(64) InklingMsgGateDownKernel(InklingAttnPrepPa
 #pragma unroll
         for (int a = 0; a < Rows; ++a) {
           if (a >= n_live) break;
-          acc[a] += (h_ptr[a][idx] * inv_h[a]) * wh + (rows_ptr[a][idx] * inv_m[a]) * wm;
+          acc[a] += (h0[size_t(a) * d + idx] * inv_h[a]) * wh + (row0[size_t(a) * row_stride + idx] * inv_m[a]) * wm;
         }
       }
     }
@@ -96,7 +95,7 @@ __global__ void __launch_bounds__(64) InklingMsgGateDownKernel(InklingAttnPrepPa
 #pragma unroll
       for (int a = 0; a < Rows; ++a) {
         if (a >= n_live) break;
-        acc[a] += (h_ptr[a][i] * inv_h[a]) * wh + (rows_ptr[a][i] * inv_m[a]) * wm;
+        acc[a] += (h0[size_t(a) * d + i] * inv_h[a]) * wh + (row0[size_t(a) * row_stride + i] * inv_m[a]) * wm;
       }
     }
   }
@@ -124,6 +123,8 @@ __global__ void __launch_bounds__(32) InklingMsgGateApplyBf16Kernel(InklingAttnP
       s_z[a][rr] = GateRow(p, b, first + a)[d + 2 + rr];
     }
   }
+  // Tail lanes can supply z values for other columns. Synchronize before they exit.
+  __syncthreads();
   const int col = i2 * 2;
   if (col >= d) return;
 

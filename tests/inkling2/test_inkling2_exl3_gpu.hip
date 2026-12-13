@@ -1,6 +1,7 @@
 // End-to-end EXL3 pack upload: heterogeneous K, quantized embed, 128-row padded head.
 #include "../../engine/model/inkling2/gpu_checkpoint.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/gpu_forward_graph.h"
 #include "../../engine/model/inkling2/gpu_mtp_kernels.h"
 #include "pack_fixture.h"
 
@@ -179,6 +180,36 @@ void TestUpload(const fs::path& dir, bool hybrid) {
     assert(std::all_of(rows.begin(), rows.end(), [](float v) { return std::isfinite(v); }));
     assert(std::any_of(rows.begin(), rows.end(), [](float v) { return v != 0; }));
     assert(std::memcmp(all.data(), rows.data(), all.size() * sizeof(float)) == 0);
+
+    // HIP graph replay over EXL3 linears and experts: AR rows and 2..8 token
+    // chunks must match the eager forward bit for bit, with real reuse.
+    hipStream_t stream = nullptr;
+    HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    {
+      ink::Inkling2ForwardGraphs graphs(dw);
+      ink::Inkling2DeviceState graphed(g, 16);
+      std::vector<float> replayed;
+      for (int token : prompt) {
+        auto row = graphs.Forward(dw, {token}, graphed, ws, bf16, stream);
+        replayed.insert(replayed.end(), row.begin(), row.end());
+      }
+      assert(replayed.size() == rows.size());
+      assert(std::memcmp(replayed.data(), rows.data(), rows.size() * sizeof(float)) == 0);
+      assert(graphs.Stats().captures <= 2 && graphs.Stats().replays + graphs.Stats().captures == prompt.size());
+      ink::Inkling2DeviceState eager(g, 16), chunked(g, 16);
+      size_t at = 0;
+      for (int n : {2, 3, 2, 8}) {
+        if (at + size_t(n) > prompt.size()) at = 0;
+        const std::vector<int> chunk(prompt.begin() + long(at), prompt.begin() + long(at + size_t(n)));
+        at += size_t(n);
+        if (eager.pos + n > eager.max_ctx) break;
+        const auto a = ink::ForwardTokensGpu(dw, chunk, eager, ws, bf16, nullptr, stream);
+        const auto b = graphs.Forward(dw, chunk, chunked, ws, bf16, stream);
+        assert(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+      }
+      assert(eager.pos == chunked.pos && eager.pos == 15);
+    }
+    HIP_OK(hipStreamDestroy(stream));
   }
 }
 }  // namespace
@@ -190,5 +221,5 @@ int main() {
   fs::create_directory(dir / "hybrid");
   TestUpload(dir / "hybrid", true);
   fs::remove_all(dir);
-  std::puts("PASS: EXL3 and hybrid checkpoints, exact FP32 and BF16 chunk parity");
+  std::puts("PASS: EXL3 and hybrid checkpoints, exact FP32 and BF16 chunk parity, graph replay parity");
 }

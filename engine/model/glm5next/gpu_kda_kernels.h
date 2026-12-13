@@ -2417,6 +2417,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaDecodeGateNormBatchBf16Kernel(
 // Cuts static LDS from 34 KiB (1 WG/CU, 37.5% CU idle tail on 40 CUs) to 17.5 KiB (3 WGs/CU, 128 blocks = full wave!),
 // uses coalesced 128B uint4 row-half loads/stores, and is 100% bit-exact with Glm5NextKdaDecodeGateNormBf16Body when
 // followed by Glm5NextKdaGateNormKernel! Grid: (2 * n_heads), Block: 64 threads. SCRATCH=0.
+template <bool StreamState>
 __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
@@ -2441,14 +2442,21 @@ __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
   __shared__ float s_decay[D];
   alignas(16) __shared__ uint16_t s_S[D * HalfD];  // 16 KiB (total LDS = 17.5 KiB -> 3 WGs/CU!)
 
-  // Coalesced 128B cache-line uint4 load: 64 threads = 8 rows x 8 uint4s/row (8 * 16B = 128B = 64 uint16_t/row).
+  // Coalesced 128B cache-line uint4 load (NT=4 streaming for multi-stream batches to preserve MALL; cached for C=1).
+  using KdaB128 = uint32_t __attribute__((ext_vector_type(4)));
   const int r_in_grp = tid >> 3;  // 0..7
   const int c_u4 = tid & 7;       // 0..7
+  const auto s_rsrc = crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(S), D * D * 2u);
+  const int base_off = (r_in_grp * D + col0) * 2 + c_u4 * 16;
 #pragma unroll
   for (int r0 = 0; r0 < D; r0 += 8) {
     const int r = r0 + r_in_grp;
-    reinterpret_cast<uint4*>(s_S + r * HalfD)[c_u4] =
-        reinterpret_cast<const uint4*>(S + r * D + col0)[c_u4];
+    if constexpr (StreamState) {
+      const KdaB128 raw = __builtin_amdgcn_raw_buffer_load_b128(s_rsrc, base_off, r0 * D * 2, 4);
+      reinterpret_cast<uint4*>(s_S + r * HalfD)[c_u4] = make_uint4(raw[0], raw[1], raw[2], raw[3]);
+    } else {
+      reinterpret_cast<uint4*>(s_S + r * HalfD)[c_u4] = reinterpret_cast<const uint4*>(S + r * D + col0)[c_u4];
+    }
   }
   __syncthreads();
 
@@ -2485,11 +2493,21 @@ __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
 
     if (sp) {
       __syncthreads();
+      if constexpr (StreamState) {
+        const auto sp_rsrc = crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(sp), D * D * 2u);
 #pragma unroll
-      for (int r0 = 0; r0 < D; r0 += 8) {
-        const int r = r0 + r_in_grp;
-        reinterpret_cast<uint4*>(sp + r * D + col0)[c_u4] =
-            reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+        for (int r0 = 0; r0 < D; r0 += 8) {
+          const int r = r0 + r_in_grp;
+          const uint4 v = reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+          const KdaB128 raw = {v.x, v.y, v.z, v.w};
+          __builtin_amdgcn_raw_buffer_store_b128(raw, sp_rsrc, base_off, r0 * D * 2, 4);
+        }
+      } else {
+#pragma unroll
+        for (int r0 = 0; r0 < D; r0 += 8) {
+          const int r = r0 + r_in_grp;
+          reinterpret_cast<uint4*>(sp + r * D + col0)[c_u4] = reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+        }
       }
     }
     __syncthreads();
@@ -2498,8 +2516,13 @@ __device__ __forceinline__ void Glm5NextKdaDecodeSplitHalfBf16Body(
 #pragma unroll
   for (int r0 = 0; r0 < D; r0 += 8) {
     const int r = r0 + r_in_grp;
-    reinterpret_cast<uint4*>(S + r * D + col0)[c_u4] =
-        reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+    if constexpr (StreamState) {
+      const uint4 v = reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+      const KdaB128 raw = {v.x, v.y, v.z, v.w};
+      __builtin_amdgcn_raw_buffer_store_b128(raw, s_rsrc, base_off, r0 * D * 2, 4);
+    } else {
+      reinterpret_cast<uint4*>(S + r * D + col0)[c_u4] = reinterpret_cast<const uint4*>(s_S + r * HalfD)[c_u4];
+    }
   }
 }
 
@@ -2510,10 +2533,11 @@ __global__ void __launch_bounds__(64) Glm5NextKdaDecodeSplitHalfBf16Kernel(
     uint16_t* __restrict__ state_bf16_hxdxd, float* __restrict__ out_txhxd,
     uint16_t* __restrict__ snap0 = nullptr, uint16_t* __restrict__ snap1 = nullptr,
     uint16_t* __restrict__ snap2 = nullptr) {
-  Glm5NextKdaDecodeSplitHalfBf16Body(q_txhxd, k_txhxd, v_txhxd, log_decay_txhxd, beta_txh, T, n_heads, scale,
-                                     state_bf16_hxdxd, out_txhxd, snap0, snap1, snap2);
+  Glm5NextKdaDecodeSplitHalfBf16Body<false>(q_txhxd, k_txhxd, v_txhxd, log_decay_txhxd, beta_txh, T, n_heads, scale,
+                                            state_bf16_hxdxd, out_txhxd, snap0, snap1, snap2);
 }
 
+template <bool StreamState = true>
 __global__ void __launch_bounds__(64) Glm5NextKdaDecodeSplitHalfBatchBf16Kernel(
     const float* __restrict__ q_txhxd, const float* __restrict__ k_txhxd,
     const float* __restrict__ v_txhxd, const float* __restrict__ log_decay_txhxd,
@@ -2524,7 +2548,7 @@ __global__ void __launch_bounds__(64) Glm5NextKdaDecodeSplitHalfBatchBf16Kernel(
   const int off = args.off[b];
   const int tc = args.tc[b];
   const size_t kw = static_cast<size_t>(n_heads) * 128u;
-  Glm5NextKdaDecodeSplitHalfBf16Body(
+  Glm5NextKdaDecodeSplitHalfBf16Body<StreamState>(
       q_txhxd + static_cast<size_t>(off) * kw, k_txhxd + static_cast<size_t>(off) * kw,
       v_txhxd + static_cast<size_t>(off) * kw, log_decay_txhxd + static_cast<size_t>(off) * kw,
       beta_txh + static_cast<size_t>(off) * static_cast<size_t>(n_heads), tc, n_heads, scale, args.state_bf16[b],

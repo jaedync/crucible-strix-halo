@@ -944,7 +944,7 @@ fn actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Qwen4-35B-A3B: directory of a DFlash2 draft checkpoint for serial or batched verification.".into()),
+            help: Some("DFlash 2 draft directory for Qwen4-35B-A3B or the Inkling 2 Mini batch plugin.".into()),
             required: false,
         },
         Action {
@@ -1079,7 +1079,7 @@ mod tests {
 
     #[test]
     fn kv_cache_dtype_parses_fp16_q8_and_rejects_invalid() {
-        let p = parser("crucible-server", "0.44.12", 80);
+        let p = parser("crucible-server", "0.44.13", 80);
         let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
         assert_eq!(d0.str("kv_cache_dtype"), None);
         let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp16".into()]).expect("fp16"));

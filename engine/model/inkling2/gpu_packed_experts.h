@@ -201,7 +201,11 @@ __global__ void __launch_bounds__(256) InklingRoutedExl3Kernel(
   const auto k = __builtin_amdgcn_readfirstlane(lin.k);
   const crucible::GemvItem item{0, 0, blk * 8, 8};
   if (Grouped && rows == 8) RoutedDot<8>(k, job, item, xs);
+  else if (Grouped && rows == 7) RoutedDot<7>(k, job, item, xs);
+  else if (Grouped && rows == 6) RoutedDot<6>(k, job, item, xs);
+  else if (Grouped && rows == 5) RoutedDot<5>(k, job, item, xs);
   else if (Grouped && rows == 4) RoutedDot<4>(k, job, item, xs);
+  else if (Grouped && rows == 3) RoutedDot<3>(k, job, item, xs);
   else if (Grouped && rows == 2) RoutedDot<2>(k, job, item, xs);
   else RoutedDot<1>(k, job, item, xs);
   __syncthreads();

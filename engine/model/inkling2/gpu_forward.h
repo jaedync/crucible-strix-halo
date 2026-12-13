@@ -3,6 +3,7 @@
 // dispatching each linear through EXL3 mul1 K=2..8 or dense FP32.
 #pragma once
 
+#include "dflash_geometry.h"
 #include "gpu_arena.h"
 #include "gpu_kernels.h"
 #include "gpu_moe_kernels.h"
@@ -67,18 +68,12 @@ inline void CommitVerifyPrefix(Inkling2DeviceState& st, Inkling2VerifyStaging& s
   st.pos += keep;
 }
 
-// Runs a sequence of tokens through the full looped inkling2_loop trunk on GPU.
-// Returns flattened logits according to `logits_mode` after final_logit_softcap.
-// Optional `on_app` callback receives (app_idx, [tokens.size() * hidden]) after each logical app.
-inline std::vector<float> ForwardTokensGpu(
+// Fail-closed host checks shared by the eager and the graph entry points.
+inline void ValidateForwardTokensGpu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
-    Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding = false,
-    const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
-    hipStream_t stream = nullptr,
-    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
-    uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
-    Inkling2VerifyStaging* verify = nullptr) {
+    const Inkling2DeviceState& st, const Inkling2DeviceWorkspace& ws,
+    ForwardLogitsMode logits_mode, const Inkling2MtpDeviceWorkspace* tap_ws,
+    const Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}) {
   const auto& g = dw.geom;
   if (!g.IsValid()) throw std::invalid_argument("inkling2: invalid GPU weights geometry");
   if (g.MaxBlockStates() >= kMaxAttnResBlocks || g.n_experts > kMaxMoeExperts ||
@@ -119,7 +114,6 @@ inline std::vector<float> ForwardTokensGpu(
   const size_t prep_smem = CheckedMulBytes(CheckedAddBytes(CheckedMulBytes(2, size_t(g.hidden)),
                                                            size_t(g.loop_gate_rank)),
                                            sizeof(float));
-  const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   if (CheckedAddBytes(prep_smem, kPrepStaticLdsMargin) > kMaxDeviceLdsBytes) {
     throw std::invalid_argument("inkling2: dynamic LDS budget exceeds 64 KiB for gfx1151");
   }
@@ -129,7 +123,11 @@ inline std::vector<float> ForwardTokensGpu(
                  logits_mode != ForwardLogitsMode::kAllRows || verify->source)) {
     throw std::invalid_argument("inkling2: invalid verification batch or pending prefix");
   }
-  if (n_tokens == 0) return {};
+  if (n_tokens == 0) return;
+  if (capture.geom && (tap_ws || !capture.rows || capture.capacity < n_tokens ||
+                       !ValidateDFlashAgainstTarget(*capture.geom, g))) {
+    throw std::invalid_argument("inkling2: incompatible DFlash tap buffer");
+  }
   if (tap_ws && (!ValidateMtpAgainstTarget(tap_ws->geom, g) || n_tokens > tap_ws->max_warm_tokens)) {
     throw std::invalid_argument("inkling2: incompatible MTP tap workspace");
   }
@@ -146,15 +144,26 @@ inline std::vector<float> ForwardTokensGpu(
   for (int tok : tokens) {
     if (tok < 0 || tok >= g.vocab) throw std::out_of_range("inkling2: token_id out of vocab");
   }
+}
 
+// Enqueues every device operation of one forward, from the embedding to the
+// logit softcap. It has no host synchronization and no host-memory copies
+// unless `on_app` is set, so a stream capture can record it. With `pos_dev`
+// set, every position-dependent kernel reads the position from device memory.
+// ws.tokens must already hold the `n_tokens` token IDs.
+inline void EnqueueForwardBody(
+    const Inkling2DeviceWeights& dw, int n_tokens, int pos0, const int* pos_dev,
+    Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
+    const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
+    ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
+    Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}) {
+  const auto& g = dw.geom;
+  const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   const int d = g.hidden;
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
   const int r_dim = g.q_heads * g.d_rel;
-  const int pos0 = st.pos;
   const size_t tok_vec_bytes = CheckedMul3(size_t(n_tokens), size_t(d), sizeof(float));
-
-  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
 
   // 1. Embedding + embed_norm RMSNorm.
   if (dw.quant_embed) {
@@ -168,6 +177,11 @@ inline std::vector<float> ForwardTokensGpu(
   }
   HIP_OK(hipGetLastError());
 
+  if (capture.geom && DFlashTapForEmbedding(*capture.geom) == 0) {
+    const size_t bytes = size_t(d) * sizeof(float);
+    HIP_OK(hipMemcpy2DAsync(capture.rows, bytes * capture.geom->num_taps, ws.h_cur, bytes, bytes,
+                            n_tokens, hipMemcpyDeviceToDevice, stream));
+  }
   const auto sched = g.BuildSchedule();
   int n_blocks = 0;
   int n_pre_blocks = 0;
@@ -207,6 +221,9 @@ inline std::vector<float> ForwardTokensGpu(
 
     const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
     const int slot = step.cache_slot;
+    if (pos_dev && !crucible::NumericsExact() && n_tokens >= 16) {
+      throw std::logic_error("inkling2: prefill needs a host position");
+    }
     const float* msg_q_ptr =
         step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
     float* block_write_dst =
@@ -274,7 +291,7 @@ inline std::vector<float> ForwardTokensGpu(
         lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
         conv_slot.k, conv_slot.v,
         stage_swa ? chunk_k : kv_slot.k, stage_swa ? chunk_v : kv_slot.v,
-        n_tokens, pos0, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+        n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
         kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
     if (n_tokens > 1 && hist_len > 0) {
       update_conv(ws.k_lin, conv_slot.k, kv_dim);
@@ -286,7 +303,7 @@ inline std::vector<float> ForwardTokensGpu(
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
     InklingQRelClipKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
         ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-        n_tokens, pos0, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+        n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
         lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
         ws.bias_table, ws.sinks);
 
@@ -296,7 +313,7 @@ inline std::vector<float> ForwardTokensGpu(
           ws.q_lin, kv_slot.k, kv_slot.v,
           stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
           ws.bias_table, ws.sinks, ws.gate_lin,
-          n_tokens, pos0, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
+          n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
           g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated);
     };
     if (!crucible::NumericsExact() && g.head_dim == 128 && n_tokens >= 16) {
@@ -312,7 +329,7 @@ inline std::vector<float> ForwardTokensGpu(
       const int keep = std::min(n_tokens, kv_slot.capacity);
       const int start_t = n_tokens - keep;
       InklingCommitSwaChunkKernel<<<dim3((kv_dim + 255) / 256, keep), 256, 0, stream>>>(
-          ws.k_chunk, ws.v_chunk, kv_slot.k, kv_slot.v, pos0, start_t, keep, kv_dim, kv_slot.capacity);
+          ws.k_chunk, ws.v_chunk, kv_slot.k, kv_slot.v, pos0, pos_dev, start_t, keep, kv_dim, kv_slot.capacity);
     }
     HIP_OK(hipGetLastError());
 
@@ -370,7 +387,7 @@ inline std::vector<float> ForwardTokensGpu(
     const bool grouped = exl3_wmma32 || (n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
     const bool wide_groups = !lw.exl3_experts || exl3_wide;
     const int bound = exl3_wmma32 ? GroupExpertInputsWmma32(ws, slots, stream)
-                                  : (grouped ? GroupExpertInputs(ws, slots, wide_groups, stream) : 0);
+                                  : (grouped ? GroupExpertInputs(ws, slots, wide_groups, stream, exl3_wide && n_tokens <= 8) : 0);
     auto project = [&](bool down) {
       const float* x = down ? ws.expert_act : grouped ? ws.expert_out : ws.mlp_in;
       float* y = down ? ws.expert_out : ws.expert_gu;
@@ -406,8 +423,12 @@ inline std::vector<float> ForwardTokensGpu(
     // A tap refers to a logical visit, not a physical layer. Write it as
     // [token, tap, hidden] while the final residual is still in registers.
     float* tap = nullptr;
-    const int num_taps = tap_ws ? tap_ws->geom.num_taps : 0;
-    for (int k = 0; k < num_taps; ++k) {
+    const int num_taps = capture.geom ? capture.geom->num_taps : tap_ws ? tap_ws->geom.num_taps : 0;
+    if (capture.geom) {
+      const int k = DFlashTapAfterApp(*capture.geom, g, step.app);
+      if (k >= 0) tap = capture.rows + size_t(k) * d;
+    }
+    for (int k = 0; tap_ws && k < num_taps; ++k) {
       if (tap_ws->geom.target_layer_ids[k] == step.app + 1) tap = tap_ws->taps + size_t(k) * d;
     }
     InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
@@ -428,27 +449,43 @@ inline std::vector<float> ForwardTokensGpu(
   }
 
   // 10. Final AttnRes + final_norm + unembed + logit softcap 30.0.
+  const int logit_rows = (logits_mode == ForwardLogitsMode::kLastRowOnly) ? 1 : n_tokens;
+  const int row_offset = n_tokens - logit_rows;
+  // The last DFlash feature is the normalized output, not the last residual.
+  // Even prompt chunks without logits contribute context to the draft.
+  if (capture.geom || logits_mode != ForwardLogitsMode::kSkipLogits) {
+    const int norm_rows = capture.geom ? n_tokens : logit_rows;
+    float* last = capture.geom ? capture.rows + size_t(DFlashFinalNormTap(*capture.geom)) * d : nullptr;
+    InklingFinalAttnResNormKernel<<<norm_rows, 256, final_smem, stream>>>(
+        ws.h_cur, ws.blocks, n_blocks, dw.output_query, dw.final_norm, n_tokens, d, g.rms_norm_eps,
+        bf16_act_rounding, ws.h_next, n_tokens - norm_rows, last, capture.geom ? capture.geom->num_taps : 0);
+    HIP_OK(hipGetLastError());
+  }
+  if (logits_mode == ForwardLogitsMode::kSkipLogits) return;
+
+  const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
+  const float* head_input = ws.h_next + (capture.geom ? size_t(row_offset) * d : 0);
+  RunInkling2Linear(dw.unembed, head_input, logit_rows, unembed_stride, ws.logits, ws, stream);
+  InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, logit_rows), 256, 0, stream>>>(
+      ws.logits, logit_rows, g.unpadded_vocab, unembed_stride, g.final_logit_softcap);
+  HIP_OK(hipGetLastError());
+}
+
+// Copies the logits to the host, waits for the stream and advances the
+// position (or records the pending verification prefix).
+inline std::vector<float> FinishForwardTokensGpu(
+    const Inkling2DeviceWeights& dw, int n_tokens, int pos0, Inkling2DeviceState& st,
+    Inkling2DeviceWorkspace& ws, hipStream_t stream, ForwardLogitsMode logits_mode,
+    Inkling2VerifyStaging* verify) {
+  const auto& g = dw.geom;
   if (logits_mode == ForwardLogitsMode::kSkipLogits) {
     // Synchronize before returning so the caller's `tokens` host buffer is safe after async H2D copy.
     HIP_OK(hipStreamSynchronize(stream));
     st.pos = pos0 + n_tokens;
     return {};
   }
-
   const int logit_rows = (logits_mode == ForwardLogitsMode::kLastRowOnly) ? 1 : n_tokens;
-  const int row_offset = (logits_mode == ForwardLogitsMode::kLastRowOnly) ? (n_tokens - 1) : 0;
-
-  InklingFinalAttnResNormKernel<<<logit_rows, 256, final_smem, stream>>>(
-      ws.h_cur, ws.blocks, n_blocks, dw.output_query, dw.final_norm,
-      n_tokens, d, g.rms_norm_eps, bf16_act_rounding, ws.h_next, row_offset);
-  HIP_OK(hipGetLastError());
-
   const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
-  RunInkling2Linear(dw.unembed, ws.h_next, logit_rows, unembed_stride, ws.logits, ws, stream);
-  InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, logit_rows), 256, 0, stream>>>(
-      ws.logits, logit_rows, g.unpadded_vocab, unembed_stride, g.final_logit_softcap);
-  HIP_OK(hipGetLastError());
-
   std::vector<float> out_logits(size_t(logit_rows) * size_t(g.unpadded_vocab));
   if (unembed_stride == g.unpadded_vocab) {
     HIP_OK(hipMemcpyAsync(out_logits.data(), ws.logits, out_logits.size() * sizeof(float),
@@ -472,6 +509,28 @@ inline std::vector<float> ForwardTokensGpu(
     st.pos = pos0 + n_tokens;
   }
   return out_logits;
+}
+
+// Runs a sequence of tokens through the full looped inkling2_loop trunk on GPU.
+// Returns flattened logits according to `logits_mode` after final_logit_softcap.
+// Optional `on_app` callback receives (app_idx, [tokens.size() * hidden]) after each logical app.
+inline std::vector<float> ForwardTokensGpu(
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
+    bool bf16_act_rounding = false,
+    const std::function<void(int, const std::vector<float>&)>& on_app = nullptr,
+    hipStream_t stream = nullptr,
+    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
+    uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
+    Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}) {
+  ValidateForwardTokensGpu(dw, tokens, st, ws, logits_mode, tap_ws, verify, capture);
+  const int n_tokens = int(tokens.size());
+  if (n_tokens == 0) return {};
+  const int pos0 = st.pos;
+  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
+  EnqueueForwardBody(dw, n_tokens, pos0, nullptr, st, ws, bf16_act_rounding, on_app, stream, logits_mode,
+                     on_app_mask, tap_ws, verify, capture);
+  return FinishForwardTokensGpu(dw, n_tokens, pos0, st, ws, stream, logits_mode, verify);
 }
 
 }  // namespace crucible::inkling2

@@ -25,7 +25,29 @@ Geometry, pack validation, quantized embedding codec, state sizing, CPU referenc
 - `mtp_cpu_forward.h`: exact host FP32 DSpark MTP oracle (`WarmMtpContext`, `ProposeMtpBlock` with bidirectional GQA + Markov RNN head).
 - `gpu_mtp_state.h`: pure host+HIP-runtime DSpark MTP device weights, KV state, workspace, dense uploader, and speculative rollback buffer (zero `__global__` kernels).
 - `gpu_mtp_kernels.h`: fused `gfx1151` wave32 DSpark MTP kernels and `WarmMtpContextGpu`/`ProposeMtpBlockGpu` orchestrators.
+- `dflash_geometry.h`: DFlash 2 drafter geometry (`kInkling2MiniDFlash`, pinned to `incoai/Inkling-2-Mini-DFlash2` revision `4f9088ea66c2`), fail-closed `config.json` parser, feature tap map (id `v` is the residual before visit `v`; the last id is the post-final-norm row), ring KV sizing, and shared host+device BF16 helpers.
+- `dflash_pack.h`: single-file safetensors reader, 81-tensor manifest validator, and host BF16 loader for the DFlash 2 drafter.
+- `dflash_cpu_forward.h`: host FP32 DFlash 2 oracle (context commit, bidirectional block draft with grouped 2-tap convolutions, top-K candidates, after-correction selector lattice, greedy and sampled walks, lossless verify law).
+- `gpu_dflash_kernels.h`: `gfx1151` wave32 DFlash 2 drafter kernels (BF16 linear, RMSNorm, grouped conv, fused conv + add + norm, q/k norm + RoPE, ring KV write, bidirectional sliding-window attention, two-stage top-K, selector lattice, path walk).
 - `spec_verify.h`: pure-host DSpark MTP tap collector, bit-exact KV/ShortConv rollback journal, and exact keyed-match speculative verify (`VerifyDraftRows`, `SpeculativeStepCpu`).
+
+## Native DFlash 2
+
+Use the GPU batch plugin with the Mini target and the matching DFlash 2 directory.
+The directory must contain `config.json` and `model.safetensors` from `incoai/Inkling-2-Mini-DFlash2`.
+
+```sh
+crucible-server serve "$TARGET" --dflash "$DRAFT" --streams 1 --ctx 4096
+```
+
+Set `spec` to 7 for a full proposal or 0 for autoregressive decoding.
+The verifier uses the target distribution at each absolute position, including penalties and stop tokens.
+The draft uses the same seed and token keys to increase agreement with the target.
+The target supplies normalized embeddings, features 5, 23, 41 and 48, and the output projection.
+Feature 48 comes after final normalization.
+
+The GPU records a HIP graph for each decode or verification shape of one to eight tokens.
+Each replay reads the current sequence position from device memory.
 
 ## Exact decode
 
@@ -39,6 +61,6 @@ See [GPU checks](../../../tests/inkling2/README.md) for the parity tests and pai
 
 ## Invariants
 
-- Host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`, `mtp_geometry.h`, `mtp_pack.h`, `mtp_cpu_forward.h`, `spec_verify.h`) stay pure host C++20 with zero HIP dependency.
+- Host headers (`geometry.h`, `family.h`, `quant_embed.h`, `tensors.h`, `pack_reader.h`, `state.h`, `cpu_forward.h`, `arena_plan.h`, `mtp_geometry.h`, `mtp_pack.h`, `mtp_cpu_forward.h`, `spec_verify.h`, `dflash_geometry.h`, `dflash_pack.h`, `dflash_cpu_forward.h`) stay pure host C++20 with zero HIP dependency.
 - Includes stay within `model/inkling2/` and lower ranks (`gfx1151/`, `exl3/`).
 - No cross-family includes into `model/flashnext/`, and zero changes to `engine/engine.hip` or FlashNext/Qwen4 kernel binaries.

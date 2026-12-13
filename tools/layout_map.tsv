@@ -88,6 +88,9 @@ engine/mtp_bulk.h	engine/runtime/mtp_bulk.h	runtime	Bulk MTP warm-up.
 engine/mtp_sidecar.h	engine/model/flashnext/mtp_sidecar.h	model/flashnext	MTP draft sidecar text.	
 engine/multimodal.h	engine/model/flashnext/multimodal.h	model/flashnext	Image request rules and mRoPE positions.	Request parsing could move to serve/. It includes the leaf sha256.h.
 engine/numerics.h	engine/layers/numerics.h	layers	Numerics mode (NUMERICS.md) for layer kernels.	
+engine/layers/keyed_noise.h	engine/layers/keyed_noise.h	layers	Shared host and device sampling noise by seed, position and token ID.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/model/inkling2/dflash_device_state.h	engine/model/inkling2/dflash_device_state.h	model/inkling2	Target taps, draft weights and device workspace for Inkling 2 DFlash.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/model/inkling2/gpu_dflash_runtime.h	engine/model/inkling2/gpu_dflash_runtime.h	model/inkling2	DFlash context updates and proposal generation for Inkling 2.	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
 engine/ops.h	engine/layers/ops.h	layers	Non-EXL3 operators of the forward pass.	
 engine/packed_rows_option.h	engine/runtime/packed_rows_option.h	runtime	Rows of one packed verify pass (switch).	
 engine/packed_state.h	engine/layers/packed_state.h	layers	Kernel descriptor copies for ops.h.	
@@ -333,6 +336,8 @@ engine/model/inkling2/gpu_state.h	engine/model/inkling2/gpu_state.h	model/inklin
 engine/model/inkling2/gpu_kernels.h	engine/model/inkling2/gpu_kernels.h	model/inkling2	Fused gfx1151 wave32 embed, AttnRes, ShortConv, QRelClip, and GQA attention kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_moe_kernels.h	engine/model/inkling2/gpu_moe_kernels.h	model/inkling2	Fused gfx1151 wave32 post-attn, MoE router/softcap, final-head, and EXL3 mul1 K=2..8 reuse kernels for inkling2_loop.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_forward.h	engine/model/inkling2/gpu_forward.h	model/inkling2	GPU forward pass orchestrator for inkling2_loop prefill and incremental decode.	New file (feat/inkling2-phase2); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/model/inkling2/forward_graph_cache.h	engine/model/inkling2/forward_graph_cache.h	model/inkling2	Pure-host bounded LRU cache and address key for inkling2_loop forward HIP graphs.	Tests: tests/inkling2/test_inkling2_graph_cache.cc.
+engine/model/inkling2/gpu_forward_graph.h	engine/model/inkling2/gpu_forward_graph.h	model/inkling2	HIP graph capture and replay of the inkling2_loop target forward for 1..8 tokens (AR and verify).	Tests: tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_kernels_tu.hip	engine/model/inkling2/gpu_kernels_tu.hip	model/inkling2	Standalone gfx1151 translation unit for inkling2_loop kernels (zero -fgpu-rdc).	New file (feat/inkling2-phase2); kernel_regs.py zero-spill gate.
 engine/model/inkling2/gpu_attention_wave.h	engine/model/inkling2/gpu_attention_wave.h	model/inkling2	Pipelined 4-key wave32 GQA and contiguous SWA/staged attention spans for inkling2_loop.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_expert_groups.h	engine/model/inkling2/gpu_expert_groups.h	model/inkling2	Device-grouped MoE expert scheduling and bounds for inkling2_loop verification and prefill.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
@@ -379,3 +384,7 @@ engine/ffi/glm5next_backend.cc	engine/ffi/glm5next_backend.cc	ffi	Host plugin Lo
 engine/ffi/glm5next_ffi.hip	engine/ffi/glm5next_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_glm5next.so (independent of engine.hip).	New file (feat/glm5next-phase1); CMake target crucible_plugin_glm5next.
 engine/layers/lm_head_lora.h	engine/layers/lm_head_lora.h	layers	Host loader, fail-closed validator, and CPU reference for startup lm_head-only PEFT LoRA adapters.	New file (feat/issue50-lm-head-lora); tests/lm_head_lora_test.cpp.
 engine/layers/lm_head_lora_device.h	engine/layers/lm_head_lora_device.h	layers	Device gfx1151 wave32 kernels for startup lm_head-only PEFT LoRA logit delta addition.	New file (feat/issue50-lm-head-lora); tests/lm_head_lora_gpu_test.hip.
+engine/model/inkling2/dflash_geometry.h	engine/model/inkling2/dflash_geometry.h	model/inkling2	Inkling 2 Mini DFlash 2 drafter geometry, config.json parser, feature tap map, and host+device BF16 helpers.	Tests: tests/inkling2/test_inkling2_dflash.cc.
+engine/model/inkling2/dflash_pack.h	engine/model/inkling2/dflash_pack.h	model/inkling2	Fail-closed single-file safetensors reader, 81-tensor manifest validator, and BF16 loader for the DFlash 2 drafter.	Tests: tests/inkling2/test_inkling2_dflash.cc.
+engine/model/inkling2/dflash_cpu_forward.h	engine/model/inkling2/dflash_cpu_forward.h	model/inkling2	Host FP32 DFlash 2 drafter oracle: context ring, bidirectional block draft, top-K, selector lattice, walks, verify law.	Tests: tests/inkling2/test_inkling2_dflash.cc.
+engine/model/inkling2/gpu_dflash_kernels.h	engine/model/inkling2/gpu_dflash_kernels.h	model/inkling2	gfx1151 wave32 DFlash 2 drafter kernels (linear, norms, grouped conv, attention, top-K, lattice, walk).	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.

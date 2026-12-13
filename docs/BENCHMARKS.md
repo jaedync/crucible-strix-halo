@@ -21,6 +21,20 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.13: Inkling 2 Mini Native DFlash 2 (`--dflash`) + HIP Graphs and GLM-5.3-Flash `C=4` Pass-Time Cut (ROCm 10.2)
+
+As of `v0.44.13` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini adds opt-in native zero-Python DFlash 2 (`--dflash`, `incoai/Inkling-2-Mini-DFlash2`) and bounded `1..8`-row HIP graph replay (`96/96` zero-spill, `4/4` exact SHA-256 text parity against AR), and GLM-5.3-Flash expands `K=4..6` decode WMMA (`>= 32` output groups) plus non-temporal KDA state streaming at `B >= 2` (`191/191` zero-spill, `7/7` `CRUCIBLE_EXACT=1` parity).
+
+| Model and workload | Baseline | `v0.44.13` | Delta | Notes |
+|---|---:|---:|---:|---|
+| Inkling 2 Mini `SAGE 4.09`, math greedy (`256` tok, `--dflash` `spec=7` vs AR) | `47.62 tok/s` | `76.75 tok/s` | `+61.2%` | Exact SHA-256 text match (`e641eef12464268f`) |
+| Inkling 2 Mini `SAGE 4.09`, math `T=1.0` (`256` tok, `--dflash` `spec=7` vs AR) | `47.00 tok/s` | `69.01 tok/s` | `+46.8%` | Exact SHA-256 text match (`8c13a70cf503b281`) |
+| Inkling 2 Mini `SAGE 4.09`, code greedy (`256` tok, `--dflash` `spec=7` vs AR) | `47.89 tok/s` | `57.66 tok/s` | `+20.4%` | Exact SHA-256 text match (`b7048af599f930a7`) |
+| Inkling 2 Mini `SAGE 4.09`, code `T=1.0` (`256` tok, `--dflash` `spec=7` vs AR) | `47.25 tok/s` | `48.43 tok/s` | `+2.5%` | Exact SHA-256 text match (`7e8704931f1d35d3`) |
+| Inkling 2 Mini `SAGE 4.09`, cold prefill (`5,614` tok, `cache_n=0`) | n/a (`5,614`-tok prompt) | `771.72 tok/s` | Preserved | Wave32 WMMA prefill retained (`v0.44.12` `4K` ref: `801.01 tok/s`) |
+| GLM-5.3-Flash `sc_2.60bpw`, `C=4` MTP-3 sampled (2-round ABBA vs `v0.44.11`) | `185.24 ms/pass` (`41.17 tok/s`) | `172.49 ms/pass` (`41.69 tok/s`) | `-6.88%` ms/pass (`-8.94%` no-stall) | `179.83 -> 163.75 ms/pass` all-4 no-stall; `+1.24%` agg tok/s |
+| GLM-5.3-Flash `sc_2.60bpw`, `C=1` AR / `C=1` MTP-3 greedy / `16K` prefill | `15.86 / 25.47 / 730.71 tok/s` | `15.84 / 25.50 / 729.25 tok/s` | `-0.09% / +0.10% / -0.20%` | Flat; `7/7` `CRUCIBLE_EXACT=1` parity |
+
 ## Crucible v0.44.12: Inkling 2 Mini `+142.3%` Prefill and Qwen4 `425.6 tok/s` Sampled `C=16` (ROCm 10.2)
 
 As of `v0.44.12` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), paired interleaved same-prompt ABAB runs vs `v0.44.11` measured Wave32 WMMA prefill and vectorized BF16 message/router gates on Inkling 2 Mini (`SAGE 4.09 bpw`, `83/83` zero-spill, `6/6` `CRUCIBLE_EXACT=1` parity) and MALL-preserving streaming GDN state stores plus single-pass 32-row EXL3 ring projections on Qwen4 `4.08 HQ` (`1,159/1,159` zero-spill, `9/9` `CRUCIBLE_EXACT=1` parity).
