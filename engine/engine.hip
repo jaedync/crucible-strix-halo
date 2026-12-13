@@ -1515,10 +1515,8 @@ class Engine {
     Group a_in, a_out, gu, dn;
     // MTP layer (li == kLayers, R <= kMaxRows): KV+indexer-only input projection for catch-up rows, and R=1 q_proj.
     Group a_in_kv, a_in_q;
-#ifdef QWEN4_MODEL_TARGET
-    // Spill-free fused WMMA plan for R > 16 dense attention input projections (0 new kernels/scratch).
+    // Spill-free fused WMMA plan for wide-verify dense attention input projections.
     PrefillLinear a_in_wmma;
-#endif
     // CRUCIBLE_ABLATE_MODE=request: the ablated output projection of an ablated layer (a_out is then the stock one).
     Group a_out_abl;
     // CRUCIBLE_LOOP_ADAPTER: standalone shared-expert groups for layers with shared_expert LoRAs.
@@ -1554,14 +1552,12 @@ class Engine {
   struct Plans {
     LayerGroups L[kLayers + 1];  // index kLayers: the MTP block
     Group head, mtp_in;
-#ifdef QWEN4_MODEL_TARGET
-    // Spill-free fused WMMA plan for R > 16 LM head projections (0 new kernels/scratch).
+    // Spill-free fused WMMA plan for wide-verify LM head projections.
     PrefillLinear head_wmma;
     ~Plans() {
       for (auto& layer : L) layer.a_in_wmma.Free();
       head_wmma.Free();
     }
-#endif
     RowPolicy policy;
   };
 
@@ -2202,10 +2198,11 @@ class Engine {
         qwen4::LaunchBf16FusedProj2(L.gdn.qkv.bf16, kGdnQkvWidth, qkv_, L.gdn.z.bf16, kGdnValueWidth, z_, x_, kHidden,
                                     R);
       }
-    } else if (G.a_in_wmma.fused) {
-      G.a_in_wmma.Run(true, true);
     } else
 #endif
+    if (G.a_in_wmma.fused) {
+      G.a_in_wmma.Run(true, true);
+    } else
     RunGroup(G.a_in, true, true);
     loop_ab_delta_active_ = false;
     if (loop_active_passes_ > 0 && li < kLayers) {
@@ -2607,10 +2604,11 @@ class Engine {
 #ifdef QWEN4_MODEL_TARGET
     if (m_.head.IsBf16())
       qwen4::LaunchBf16Linear(m_.head.bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false);
-    else if (P.head_wmma.fused)
-      P.head_wmma.Run(true, true);
     else
 #endif
+    if (P.head_wmma.fused)
+      P.head_wmma.Run(true, true);
+    else
     RunGroup(P.head, true, true);
     if (lm_head_lora_.dev.Valid())
       crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, R, 0);
@@ -2631,10 +2629,15 @@ class Engine {
     return ids;
   }
 
-#ifdef QWEN4_MODEL_TARGET
-  // True when an EXL3 dense group at R > 16 fits the fused packed WMMA path (PrefillGemmOutKernel<2, 2>).
+  // True when an EXL3 dense group in wide verify fits the fused packed WMMA path:
+  // Qwen4 uses R > 16 (RM=2); Flash-Next uses R > 8 (RM=1 for R=9..16, RM=2 for R=17..32).
   static bool CanUseVerifyWmma(const std::vector<LinJob>& jobs, const std::vector<int>& front_s) {
-    if (NumericsExact() || jobs.empty() || jobs[0].R <= ring_rows::kRingChunkRows) return false;
+#ifdef QWEN4_MODEL_TARGET
+    constexpr int kMinWmmaRows = ring_rows::kRingChunkRows;
+#else
+    constexpr int kMinWmmaRows = kMaxRows;
+#endif
+    if (NumericsExact() || jobs.empty() || jobs[0].R <= kMinWmmaRows) return false;
     std::vector<int> widths;
     widths.reserve(jobs.size());
     bool front = false;
@@ -2651,7 +2654,9 @@ class Engine {
     const int wide = PrefillWideKOf(widths.data(), (int)widths.size());
     return classes.fused && wide >= 0;
   }
-#endif
+  static PrefillGemmShape VerifyWmmaShape(int R) {
+    return PrefillGemmShape{R <= ring_rows::kRingChunkRows ? 1 : 2, true};
+  }
 
   // li == kLayers is the MTP block, which the ablation never changes.
   void BuildLayer(LayerGroups& G, const Layer& L, int R, int li) {
@@ -2691,11 +2696,9 @@ class Engine {
                 {L.qsa.q.front_s}, 8, -1, 0, true);
         }
       }
-#ifdef QWEN4_MODEL_TARGET
       if (CanUseVerifyWmma(a_in_jobs, a_in_front))
-        G.a_in_wmma.Build(a_in_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_,
+        G.a_in_wmma.Build(a_in_jobs, VerifyWmmaShape(N), nullptr, partial_, partial_capacity_, xh_,
                           xh_capacity_, a_in_front);
-#endif
       Build(G.a_out, {Job(L.qsa.o, nullptr, 0, out_dst, out_ld, out_epi, out_aux, N)}, N, false, 0,
             {L.qsa.o.front_s});
       if (split)
@@ -2707,11 +2710,9 @@ class Engine {
           Job(L.gdn.z, x_, kHidden, z_, kGdnValueWidth, kEpiStore, nullptr, N)};
       const std::vector<int> a_in_front{L.gdn.qkv.front_s, L.gdn.z.front_s};
       Build(G.a_in, a_in_jobs, N, false, 0, a_in_front);
-#ifdef QWEN4_MODEL_TARGET
       if (CanUseVerifyWmma(a_in_jobs, a_in_front))
-        G.a_in_wmma.Build(a_in_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_,
+        G.a_in_wmma.Build(a_in_jobs, VerifyWmmaShape(N), nullptr, partial_, partial_capacity_, xh_,
                           xh_capacity_, a_in_front);
-#endif
       Build(G.a_out, {Job(L.gdn.out, nullptr, 0, out_dst, out_ld, out_epi, out_aux, N)}, N, false, 0,
             {L.gdn.out.front_s});
       if (split)
@@ -2827,11 +2828,9 @@ class Engine {
     std::vector<LinJob> head_jobs{Job(m_.head, x_, kHidden, logits_, kVocab, kEpiStore, nullptr, N)};
     const std::vector<int> head_front{m_.head.front_s};
     Build(P->head, head_jobs, N, false, 0, head_front);
-#ifdef QWEN4_MODEL_TARGET
     if (CanUseVerifyWmma(head_jobs, head_front))
-      P->head_wmma.Build(head_jobs, PrefillGemmShape{2, true}, nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
+      P->head_wmma.Build(head_jobs, VerifyWmmaShape(N), nullptr, partial_, partial_capacity_, xh_, xh_capacity_,
                          head_front);
-#endif
     // The MTP block runs at most kMaxRows rows.
     if (R > kMaxRows) {
       plans_[R] = std::move(P);

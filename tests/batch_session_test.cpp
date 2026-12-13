@@ -2059,15 +2059,15 @@ int main() {
     assert(crucible::kArDecoders == 8 && crucible::kBatchedMtpDecoders == 9);
     for (int c = 1; c <= 3; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 8);
     for (int c = 4; c <= 7; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == 16);
-#ifdef QWEN4_MODEL_TARGET
     assert(crucible::PackedPassRowCap(16, 4, 8) == 16);
     assert(crucible::PackedPassRowCap(8, 4, 8) == 8);
+#ifdef QWEN4_MODEL_TARGET
     for (int c = 9; c <= 16; ++c) {
       assert(crucible::PackedPassRowCap(16, 4, c) == crucible::kPackedRows);
       assert(crucible::PackedPassRowCap(8, 4, c) == c);
     }
 #else
-    for (int c = 8; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
+    for (int c = 9; c <= 16; ++c) assert(crucible::PackedPassRowCap(16, 4, c) == c);
 #endif
     for (int c = 1; c <= 16; ++c) {
       assert(crucible::PackedPassRowCap(16, 0, c) == 16);

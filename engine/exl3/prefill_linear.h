@@ -540,7 +540,14 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
       if (rm == 8) PrefillGemmOutKernel<8, 2, true, true, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
       else if (rm == 4) PrefillGemmOutKernel<4, 2, true, true, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
       else if (rm == 2) PrefillGemmOutKernel<2, 2, true, true, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
-      else { std::fprintf(stderr, "K6 fused output GEMM supports RM 2, 4 and 8\n"); std::abort(); }
+      else if (rm == 1) {
+        if constexpr (sizeof...(EPI) == 0) {
+          PrefillGemmOutKernel<1, 2, true, true, F><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count);
+        } else {
+          std::fprintf(stderr, "K6 fused output GEMM with epilogue supports RM 2, 4 and 8\n");
+          std::abort();
+        }
+      } else { std::fprintf(stderr, "K6 fused output GEMM supports RM 1, 2, 4 and 8\n"); std::abort(); }
     };
     if (front) g6(std::true_type{});
     else g6(std::false_type{});
@@ -557,13 +564,19 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
     if (rm == 16) gf(std::integral_constant<int,16>{});
     else if (rm == 8) gf(std::integral_constant<int,8>{});
     else if (rm == 4) gf(std::integral_constant<int,4>{});
-    else gf(std::integral_constant<int,2>{});
+    else if (rm == 1) {
+      if constexpr (sizeof...(EPI) == 0) gf(std::integral_constant<int,1>{});
+      else gf(std::integral_constant<int,2>{});
+    } else gf(std::integral_constant<int,2>{});
     return;
   }
   if (rm == 16) go(std::integral_constant<int,16>{});
   else if (rm == 8) go(std::integral_constant<int,8>{});
   else if (rm == 4) go(std::integral_constant<int,4>{});
-  else go(std::integral_constant<int,2>{});
+  else if (rm == 1) {
+    if constexpr (sizeof...(EPI) == 0) go(std::integral_constant<int,1>{});
+    else go(std::integral_constant<int,2>{});
+  } else go(std::integral_constant<int,2>{});
 }
 
 // A group of one wide width kw (7 or 8), engine or front tile order, RM 2, 4 or 8 (as K6).
