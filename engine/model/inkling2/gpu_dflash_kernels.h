@@ -211,6 +211,30 @@ __global__ void __launch_bounds__(64) DFlashCtxKvWriteKernel(const float* __rest
   v_ring[off + i + half] = DFlashF32ToBf16(vr[i + half]);
 }
 
+// kDFlashMaxSlotBatch is defined in dflash_device_state.h (included before gpu_dflash_kernels.h).
+struct DFlashTapDsts8 {
+  float* dst[kDFlashMaxSlotBatch] = {};
+};
+
+// Single-launch vectorized scatter of [B, feature_width] FP32 DFlash taps into per-slot deferred ring rows.
+// Replaces per-step DFlash fc/k/v projection compute during B>=3 bursts (~2 us vs ~9 ms); null entries skipped.
+__global__ void __launch_bounds__(256) DFlashScatterTapsSlotsKernel(
+    const float* __restrict__ src_taps, DFlashTapDsts8 dsts, int n_slots, int feat_width) {
+  const int b = blockIdx.x;
+  if (b >= n_slots || b >= kDFlashMaxSlotBatch) return;
+  float* dst = dsts.dst[b];
+  if (!dst) return;
+  const float* src = src_taps + size_t(b) * size_t(feat_width);
+  if ((feat_width & 3) == 0) {
+    const int n4 = feat_width >> 2;
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    for (int i = threadIdx.x; i < n4; i += 256) d4[i] = s4[i];
+  } else {
+    for (int i = threadIdx.x; i < feat_width; i += 256) dst[i] = src[i];
+  }
+}
+
 // Bidirectional sliding-window GQA. Query row r (position pos + r) reads context positions
 // [max(pos - ctx_rows, pos + r - window + 1), pos) from the BF16 ring and all block rows (FP32).
 // Grid (q_heads, rows), 32 threads; lane owns head_dim / 32 dims (head_dim == 128: 4 dims, float4 Q/O).
@@ -545,8 +569,8 @@ inline void LaunchDFlashWmma(const float* x, int rows, const uint16_t* w, int ou
 }
 
 inline void LaunchDFlashLinear(const float* x, int rows, const uint16_t* w, int out_dim, int in_dim, float* out,
-                               hipStream_t stream, bool bf16_input = true) {
-  if (bf16_input && rows >= 4 && in_dim % 16 == 0 && out_dim % 16 == 0) {
+                               hipStream_t stream, bool bf16_input = true, bool exact_linear = false) {
+  if (!exact_linear && bf16_input && rows >= 4 && in_dim % 16 == 0 && out_dim % 16 == 0) {
     return LaunchDFlashWmma(x, rows, w, out_dim, in_dim, out, stream);
   }
   for (int r0 = 0; r0 < rows; r0 += kDFlashLinRows) {

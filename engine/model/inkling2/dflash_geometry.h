@@ -34,6 +34,7 @@ namespace crucible::inkling2 {
 
 inline constexpr int kDFlashMaxTaps = 8;
 inline constexpr int kDFlashMaxBlock = 16;
+inline constexpr int kDFlashMaxSlotBatch = 8;
 inline constexpr int kDFlashMaxTopK = 32;
 
 struct Inkling2DFlashGeometry {

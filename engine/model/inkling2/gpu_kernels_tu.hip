@@ -42,8 +42,8 @@ std::vector<float> RunInkling2SlotBatchTu(
     Inkling2ForwardGraphs& graphs,
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding, hipStream_t stream) {
-  return graphs.ForwardSlots(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows);
+    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture) {
+  return graphs.ForwardSlots(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture);
 }
 
 void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {
@@ -71,6 +71,11 @@ MtpProposal RunInkling2MtpProposeTu(
 void CommitDFlashContextTu(const Inkling2DFlashDeviceWeights& w, const float* d_taps, int n, int pos0,
                            Inkling2DFlashDeviceState& st, Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream) {
   CommitDFlashContextGpu(w, d_taps, n, pos0, st, ws, stream);
+}
+
+void ScatterDFlashTapsSlotsTu(const float* d_src_taps, const std::vector<float*>& dst_rows, int feat_width,
+                              hipStream_t stream) {
+  ScatterDFlashTapsSlotsGpu(d_src_taps, dst_rows, feat_width, stream);
 }
 
 std::vector<int> ProposeDFlashBlockTu(const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,

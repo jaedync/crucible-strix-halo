@@ -112,19 +112,38 @@ struct Inkling2DFlashDeviceState {
   uint16_t* v = nullptr;
   int end = 0;
   int valid = 0;
+  // Deferred tap staging for B>=3 batched AR bursts: avoids running fc/k/v projections every step,
+  // flushing in a single batched CommitDFlashContextTu if the slot returns to solo B<=2 or fills.
+  // Pre-allocated in the constructor arena so OOM fails cleanly at Open() admission, never mid-Step.
+  static constexpr int kPendingCap = 256;
+  float* pending_taps = nullptr;
+  int pending_pos0 = 0;
+  int pending_count = 0;
 
   explicit Inkling2DFlashDeviceState(const Inkling2DFlashGeometry& g) : geom(g) {
     if (!DFlashKernelShapesSupported(g)) throw std::invalid_argument("inkling2 dflash: geometry unsupported");
-    const size_t bytes = size_t(g.layers) * size_t(g.sliding_window) * size_t(g.KvDim()) * sizeof(uint16_t);
-    arena = DeviceArena(2 * Align256(bytes));
-    k = reinterpret_cast<uint16_t*>(arena.AllocBytes(bytes));
-    v = reinterpret_cast<uint16_t*>(arena.AllocBytes(bytes));
+    const size_t kv_bytes = size_t(g.layers) * size_t(g.sliding_window) * size_t(g.KvDim()) * sizeof(uint16_t);
+    const size_t pending_bytes = size_t(kPendingCap) * size_t(g.FeatureWidth()) * sizeof(float);
+    arena = DeviceArena(2 * Align256(kv_bytes) + Align256(pending_bytes));
+    k = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
+    v = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
+    pending_taps = reinterpret_cast<float*>(arena.AllocBytes(pending_bytes));
     HIP_OK(hipMemset(arena.base, 0, arena.capacity));
   }
   uint16_t* KRing(int layer) const noexcept { return k + size_t(layer) * size_t(geom.sliding_window) * geom.KvDim(); }
   uint16_t* VRing(int layer) const noexcept { return v + size_t(layer) * size_t(geom.sliding_window) * geom.KvDim(); }
   int RowsAt(int pos) const noexcept { return end == pos ? valid : 0; }
-  void Reset() noexcept { end = valid = 0; }
+  void Reset() noexcept { end = valid = pending_pos0 = pending_count = 0; }
+  float* EnsurePendingRow(int pos) {
+    if (pending_count >= kPendingCap) {
+      throw std::logic_error("inkling2 dflash: pending tap buffer overflow");
+    }
+    if (pending_count == 0) pending_pos0 = pos;
+    float* row = pending_taps + size_t(pending_count) * size_t(geom.FeatureWidth());
+    ++pending_count;
+    return row;
+  }
+  void ClearPending() noexcept { pending_pos0 = pending_count = 0; }
   void Commit(int pos0, int n) noexcept {
     valid = std::min(geom.sliding_window, RowsAt(pos0) + n);
     end = pos0 + n;
@@ -223,6 +242,8 @@ struct DFlashProposeOptions {
 // Defined in engine/model/inkling2/gpu_kernels_tu.hip.
 void CommitDFlashContextTu(const Inkling2DFlashDeviceWeights& w, const float* d_taps, int n, int pos0,
                            Inkling2DFlashDeviceState& st, Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream);
+void ScatterDFlashTapsSlotsTu(const float* d_src_taps, const std::vector<float*>& dst_rows, int feat_width,
+                              hipStream_t stream);
 std::vector<int> ProposeDFlashBlockTu(const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
                                       Inkling2DeviceWorkspace* target_ws, const Inkling2DFlashDeviceState& st,
                                       Inkling2DFlashDeviceWorkspace& ws, int anchor_token, int pos,

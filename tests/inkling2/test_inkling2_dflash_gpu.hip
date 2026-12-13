@@ -7,6 +7,7 @@
 //      the oracle lattice (q rows within 1e-5)
 #include "../../engine/model/inkling2/dflash_cpu_forward.h"
 #include "../../engine/model/inkling2/gpu_dflash_kernels.h"
+#include "../../engine/model/inkling2/gpu_dflash_runtime.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
 #include "../../engine/runtime/sampling.h"
 
@@ -334,6 +335,74 @@ int main() {
     const auto nan_toks = Down(d_tok, size_t(P));
     for (int id : nan_cands) CHECK(id >= 0 && id < g.unpadded_vocab);
     for (int id : nan_toks) CHECK(id >= 0 && id < g.unpadded_vocab);
+  }
+  // Multi-slot ScatterDFlashTapsSlotsGpu + Inkling2DFlashDeviceState deferred staging/flush parity:
+  // 8 slots (including nullptr skipped slots) must scatter [b, FeatureWidth] bit-for-bit, and
+  // flushing 6 deferred rows in one CommitDFlashContextGpu under CRUCIBLE_EXACT=1 must match 6 serial
+  // 1-row commits bit-for-bit in both KRing and VRing across all layers.
+  {
+    constexpr int kSlots = 8;
+    const int F = g.FeatureWidth();
+    std::vector<float*> dsts_vec(kSlots, nullptr);
+    for (int b = 0; b < kSlots; ++b) {
+      if (b == 2 || b == 5) continue;  // exercise null-slot skipping
+      dsts_vec[b] = Alloc<float>(size_t(F));
+      HIP_OK(hipMemsetAsync(dsts_vec[b], 0xA5, size_t(F) * sizeof(float), s));
+    }
+    ScatterDFlashTapsSlotsGpu(d_feats, dsts_vec, F, s);
+    HIP_OK(hipDeviceSynchronize());
+    for (int b = 0; b < kSlots; ++b) {
+      if (!dsts_vec[b]) continue;
+      const auto got = Down(dsts_vec[b], size_t(F));
+      const std::vector<float> want(feats.begin() + long(size_t(b) * F), feats.begin() + long(size_t(b + 1) * F));
+      CHECK(got == want);
+    }
+
+    // End-to-end deferred flush vs serial 1-row commits under CRUCIBLE_EXACT=1.
+    // Note: gpu_dflash_runtime.h uses crucible::NumericsExact() -> DFlashBf16LinearKernel.
+    setenv("CRUCIBLE_EXACT", "1", 1);
+    Inkling2DFlashDeviceWeights dw_rt;
+    dw_rt.geom = g;
+    dw_rt.fc = d_fc;
+    dw_rt.hidden_norm = d_hn;
+    dw_rt.layers.resize(size_t(g.layers));
+    for (int l = 0; l < g.layers; ++l) {
+      dw_rt.layers[size_t(l)].k_proj = dl[size_t(l)].kp;
+      dw_rt.layers[size_t(l)].v_proj = dl[size_t(l)].vp;
+      dw_rt.layers[size_t(l)].k_norm = dl[size_t(l)].kn;
+    }
+    Inkling2DFlashDeviceWorkspace ws_rt(g, 32);
+    Inkling2DFlashDeviceState st_deferred(g), st_serial(g);
+    constexpr int kRows = 6, kPos0 = 3;
+    for (int r = 0; r < kRows; ++r) {
+      std::vector<float*> one_dst = {nullptr, st_deferred.EnsurePendingRow(kPos0 + r)};
+      ScatterDFlashTapsSlotsGpu(d_feats + size_t(r) * F - size_t(F) * (r > 0 ? 1 : 0),
+                                r > 0 ? one_dst : std::vector<float*>{st_deferred.pending_taps}, F, s);
+    }
+    CHECK(st_deferred.pending_count == kRows && st_deferred.pending_pos0 == kPos0);
+    // Re-scatter cleanly from d_feats[0..kRows-1] into st_deferred.pending_taps rows 0..kRows-1.
+    st_deferred.ClearPending();
+    CHECK(st_deferred.pending_count == 0);
+    for (int r = 0; r < kRows; ++r) {
+      std::vector<float*> dst = {st_deferred.EnsurePendingRow(kPos0 + r)};
+      ScatterDFlashTapsSlotsGpu(d_feats + size_t(r) * F, dst, F, s);
+    }
+    CommitDFlashContextGpu(dw_rt, st_deferred.pending_taps, st_deferred.pending_count, st_deferred.pending_pos0,
+                           st_deferred, ws_rt, s);
+    st_deferred.ClearPending();
+    for (int r = 0; r < kRows; ++r) {
+      CommitDFlashContextGpu(dw_rt, d_feats + size_t(r) * F, 1, kPos0 + r, st_serial, ws_rt, s);
+    }
+    HIP_OK(hipDeviceSynchronize());
+    CHECK(st_deferred.end == st_serial.end && st_deferred.valid == st_serial.valid);
+    const size_t ring_elems = size_t(g.sliding_window) * KV;
+    for (int l = 0; l < g.layers; ++l) {
+      CHECK(Down(st_deferred.KRing(l), ring_elems) == Down(st_serial.KRing(l), ring_elems));
+      CHECK(Down(st_deferred.VRing(l), ring_elems) == Down(st_serial.VRing(l), ring_elems));
+    }
+    st_deferred.Reset();
+    CHECK(st_deferred.end == 0 && st_deferred.valid == 0 && st_deferred.pending_count == 0);
+    unsetenv("CRUCIBLE_EXACT");
   }
   for (void* p : g_allocs) HIP_OK(hipFree(p));
   if (g_fail) {

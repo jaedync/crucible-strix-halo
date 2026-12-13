@@ -139,7 +139,9 @@ __global__ void __launch_bounds__(32) InklingProjectionSplit1ReduceKernel(
 
 inline bool LaunchExl3ProjectionsSplit1(const Exl3ProjectionBatch& batch, float* partial, size_t partial_cap_floats,
                                         int splits, hipStream_t stream) {
-  if (!batch.count || !partial || splits < 2 || (batch.in & 15) != 0) return false;
+  if (batch.count <= 0 || batch.count > 5 || batch.blocks <= 0 || !partial || splits < 2 || (batch.in & 15) != 0) {
+    return false;
+  }
   const int a = batch.in >> 4;
   if (a <= 0 || (a % splits) != 0 || ((a / splits) % crucible::kPrefetch) != 0) return false;
   const size_t need = size_t(splits) * size_t(batch.blocks) * 128;
@@ -217,7 +219,9 @@ __global__ void __launch_bounds__(256) InklingProjectionSplit8ReduceKernel(
 
 inline bool LaunchExl3ProjectionsSplit8(const Exl3ProjectionBatch& batch, float* partial, size_t partial_cap_floats,
                                         int splits, hipStream_t stream) {
-  if (!batch.count || !partial || splits < 2 || (batch.in & 15) != 0) return false;
+  if (batch.count <= 0 || batch.count > 5 || batch.blocks <= 0 || !partial || splits < 2 || (batch.in & 15) != 0) {
+    return false;
+  }
   int max_k = 0;
   for (int i = 0; i < batch.count; ++i) max_k = std::max(max_k, batch.jobs[i].k);
   if (max_k > kExl3Row8MaxK) return false;

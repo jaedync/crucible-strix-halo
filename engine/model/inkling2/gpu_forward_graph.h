@@ -75,7 +75,7 @@ class Inkling2ForwardGraphs {
 
   std::vector<float> ForwardSlots(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
                                   const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-                                  bool bf16, hipStream_t stream, ForwardLogitsMode mode);
+                                  bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {});
 
   // Drops every graph. Call it before freeing or replacing a bound object.
   void Clear() { cache_.Clear(); }
