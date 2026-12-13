@@ -50,6 +50,10 @@ inline void ValidateNumericsSwitches() {
   for (const SwitchInfo& info : kSwitches) {
     if (info.kind != SwitchKind::kNumerics) continue;
     const char* v = SwitchText(info);
+    if (std::string_view(info.name) == "CRUCIBLE_GDN_STATE_BF16") {
+      if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
+      throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
+    }
     if (std::string_view(info.default_value) == "auto") {
       (void)ResolveQsaPoolBf16(v, false, false);
       continue;
@@ -89,6 +93,22 @@ inline bool QsaPoolBf16FromEnv(bool native_fp8_bf16) {
   ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_QSA_POOL_BF16");
   return ResolveQsaPoolBf16(raw, NumericsExact(), native_fp8_bf16);
+}
+
+// Runtime CRUCIBLE_GDN_STATE_BF16 resolution: unset enables BF16 on Qwen4 (when not using persistent GDN)
+// and keeps FP32 on Flash-Next; "1" forces BF16; "0" forces FP32; CRUCIBLE_EXACT=1 forces FP32 unconditionally.
+inline bool GdnStateBf16FromEnv(bool use_pgdn = false) {
+  const char* v = NumericsEnv("CRUCIBLE_GDN_STATE_BF16");
+  if (!v || !*v) {
+#ifdef QWEN4_MODEL_TARGET
+    return !NumericsExact() && !use_pgdn;
+#else
+    return false;
+#endif
+  }
+  if (std::string(v) == "0") return false;
+  if (std::string(v) == "1") return true;
+  throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
 }
 
 // Runtime CRUCIBLE_QSA_KV_QUANT resolution: "fp16"/unset keeps FP16 K/V (kvl = 0), "q8" enables inline Q8_0-g32
