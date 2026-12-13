@@ -211,15 +211,17 @@ class Inkling2GpuSession final : public SessionBackend {
     std::vector<float> step_logits;
     step_logits.reserve(ids.size() * size_t(vocab));
     bool mutated = false;
-    // Fold consecutive requests without draft state into one multi-slot step.
-    // Rows keep the order of ids, so logits and events match the serial loop.
+    // Fold consecutive non-DFlash requests into one multi-slot AR step (B = 2..8).
+    // Rows keep the order of ids, so logits and events are bit-exact with serial B = 1.
+    // Requests carrying default DSpark mtp_state cleanly drop mtp_state upon entering
+    // batched AR so later B = 1 steps never see a stale mtp_state->pos.
     const size_t max_group = size_t(std::min({kSlotBatchMax, ws_.max_tokens, ws_.max_logit_rows}));
     try {
       for (size_t i = 0; i < ids.size();) {
         std::vector<Inkling2GpuRequest*> group;
         while (i + group.size() < ids.size() && group.size() < max_group) {
           Inkling2GpuRequest& next = requests_.find(ids[i + group.size()])->second;
-          if (next.HasDraft()) break;  // Draft taps are per request; keep the serial path.
+          if (next.dflash_state) break;  // Explicit --dflash requests stay on serial DFlash.
           group.push_back(&next);
         }
         if (group.size() < 2) {
@@ -233,6 +235,18 @@ class Inkling2GpuSession final : public SessionBackend {
           out.insert(out.end(), step_events.begin(), step_events.end());
           ++i;
           continue;
+        }
+        bool any_mtp = false;
+        for (Inkling2GpuRequest* r : group) {
+          if (r->mtp_state) {
+            any_mtp = true;
+            break;
+          }
+        }
+        if (any_mtp) {
+          // Ensure any prior async RunInkling2MtpWarmTu on stream_ completes before freeing mtp_state.
+          HIP_OK(hipStreamSynchronize(stream_.handle));
+          for (Inkling2GpuRequest* r : group) r->mtp_state.reset();
         }
         std::vector<int> tokens;
         std::vector<crucible::inkling2::Inkling2DeviceState*> states;
@@ -267,24 +281,45 @@ class Inkling2GpuSession final : public SessionBackend {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 GPU session: session is poisoned");
     ValidateStepIds(ids);
     if (!mtp_dw_ && !dflash_) return Step(ids);
-    bool any_spec = false;
+    if (ids.size() == 1) {
+      return requests_.at(ids[0]).HasDraft() ? SpecStep(ids[0]) : Step(ids);
+    }
+    // Concurrent standard OpenAI requests (auto-attached DSpark mtp_state, no --dflash):
+    // route directly into multi-slot batched AR (Step), which delivers ~3x aggregate throughput
+    // with bit-exact B = 1 logits while solo requests keep full DSpark / --dflash speculation.
+    bool any_dflash = false;
     for (uint64_t id : ids) {
-      const auto& r = requests_.at(id);
-      if (r.HasDraft()) {
-        any_spec = true;
+      if (requests_.at(id).dflash_state) {
+        any_dflash = true;
         break;
       }
     }
-    if (!any_spec) return Step(ids);
+    if (!any_dflash) return Step(ids);
     Events out;
     std::vector<float> agg_logits;
     agg_logits.reserve(ids.size() * size_t(dw_.geom.unpadded_vocab));
-    for (uint64_t id : ids) {
-      auto it = requests_.find(id);
-      if (it == requests_.end()) continue;
-      Events sub = it->second.HasDraft() ? SpecStep(id) : Step({id});
-      agg_logits.insert(agg_logits.end(), last_logits_->begin(), last_logits_->end());
-      out.insert(out.end(), sub.begin(), sub.end());
+    for (size_t i = 0; i < ids.size();) {
+      if (requests_.at(ids[i]).dflash_state) {
+        Events sub = SpecStep(ids[i]);
+        agg_logits.insert(agg_logits.end(), last_logits_->begin(), last_logits_->end());
+        out.insert(out.end(), sub.begin(), sub.end());
+        ++i;
+        continue;
+      }
+      size_t j = i;
+      while (j < ids.size() && !requests_.at(ids[j]).dflash_state) ++j;
+      if (j - i == 1) {
+        const uint64_t id = ids[i];
+        Events sub = requests_.at(id).HasDraft() ? SpecStep(id) : Step({id});
+        agg_logits.insert(agg_logits.end(), last_logits_->begin(), last_logits_->end());
+        out.insert(out.end(), sub.begin(), sub.end());
+      } else {
+        std::vector<uint64_t> run(ids.begin() + std::ptrdiff_t(i), ids.begin() + std::ptrdiff_t(j));
+        Events sub = Step(run);
+        agg_logits.insert(agg_logits.end(), last_logits_->begin(), last_logits_->end());
+        out.insert(out.end(), sub.begin(), sub.end());
+      }
+      i = j;
     }
     *last_logits_ = std::move(agg_logits);
     return out;

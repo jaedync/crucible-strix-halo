@@ -99,8 +99,9 @@ GDN_BF16_HD void UnpackBf16x2(uint32_t w, float& lo, float& hi) {
 #endif
 }
 
-// Reads CRUCIBLE_GDN_STATE_BF16 through NumericsOn (off by default, off when CRUCIBLE_EXACT=1).
-inline bool GdnStateBf16On() { return NumericsOn("CRUCIBLE_GDN_STATE_BF16"); }
+// Reads CRUCIBLE_GDN_STATE_BF16 through GdnStateBf16FromEnv (default on for Qwen4 in numerics B,
+// off on Flash-Next and under CRUCIBLE_EXACT=1).
+inline bool GdnStateBf16On(bool use_pgdn = false) { return GdnStateBf16FromEnv(use_pgdn); }
 
 #ifdef __HIPCC__
 

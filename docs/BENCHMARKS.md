@@ -21,6 +21,20 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.16: Inkling 2 Mini Default OpenAI `B=8` (`3.36x`) and Qwen4 BF16 GDN State (`+8.3%` `C=16`, `449.4 tok/s`) (ROCm 10.2)
+
+As of `v0.44.16` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini routes concurrent standard OpenAI requests (`B=2..8`) directly into batched AR with no `"spec": 0` flag needed (`99/99` zero-spill, `8/8` `CRUCIBLE_EXACT=1` parity across `B=1 -> B=4 -> B=1` transitions), and Qwen4-35B-A3B enables BF16 GDN recurrent state storage by default in numerics B (`1,159/1,159` zero-spill, `kl_mean = 0.000115..0.000201`, `128/128` top-1 agreement, `6/6` `32K`/`128K` needles, `9/9` `CRUCIBLE_EXACT=1` parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve`.
+
+| Model and workload (2-round ABBA) | Baseline | `v0.44.16` | Delta | Quality / notes |
+|---|---:|---:|---:|---|
+| Inkling 2 Mini `SAGE 4.09`, `B=8` standard OpenAI greedy (`--streams 8`) | `38.69 tok/s` | `130.12 tok/s` | `+236.30%` (`3.36x`) | No `"spec": 0` needed; `8/8` exact parity |
+| Inkling 2 Mini `SAGE 4.09`, `B=8` standard OpenAI `T=1.0` (`--streams 8`) | `35.66 tok/s` | `118.63 tok/s` | `+232.62%` (`3.33x`) | No `"spec": 0` needed; `8/8` exact parity |
+| Inkling 2 Mini `SAGE 4.09`, `B=1` solo DSpark greedy / sampled / `--dflash` | `34.38 / 30.62 / 57.06` | `34.33 / 30.63 / 57.08` | `-0.13% / +0.05% / +0.03%` | Solo speculation preserved |
+| Qwen4 `4.08 HQ`, `C=16` MTP-7 sampled (BF16 GDN vs FP32) | `414.89 tok/s` (`60.52 ms`) | `449.36 tok/s` (`57.85 ms`) | `+8.31%` (`-4.42%` ms/pass) | Peak `450.01 tok/s`; `128/128` top-1, `6/6` needles |
+| Qwen4 `4.08 HQ`, `C=12` MTP-7 sampled (BF16 GDN vs FP32) | `56.34 ms/pass` | `54.66 ms/pass` | `-2.98%` ms/pass | Default-unset verify: `379.39 tok/s` (`54.07 ms`) |
+| Qwen4 `4.08 HQ`, `C=1` MTP-7 sampled (BF16 GDN vs FP32) | `107.23 tok/s` | `110.47 tok/s` | `+3.02%` | `-1.7 W`; default-unset verify `110.69 tok/s` |
+| Qwen4 `4.08 HQ`, `16K` cold prefill (BF16 GDN vs FP32) | `4,433.2 tok/s` | `4,490.0 tok/s` | `+1.28%` | Default-unset verify `4,537.59 tok/s` |
+
 ## Crucible v0.44.15: Qwen3.8-Flash-Next `4.05 bpw` `+29.1%` `C=8` and `+8.9%` `C=4` Sampled Decode (ROCm 10.2)
 
 As of `v0.44.15` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Qwen3.8-Flash-Next adds single-pass `LoadNT` INT8 WMMA hyper-connection decode (`hc_wmma2.h`), `R=9..32` wide-verify WMMA (`PrefillGemmOutKernel<1,2>`), default-on bitwise-equal `GdnVerifyKernel`, and `C=8` 16-row batched MTP (`938/938` zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are cumulative 2-round interleaved ABBA results against `v0.44.13` on `Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6`.

@@ -3815,9 +3815,10 @@ class Engine {
   // CRUCIBLE_GDN_VERIFY (gdn_verify_switch.h): resolved here so a bad value stops the engine at start, not at the first
   // GDN launch. The launch paths read the same value through GdnVerifyOn.
   [[maybe_unused]] const int gdn_verify_ = GdnVerifyMinRows();
-  // CRUCIBLE_GDN_STATE_BF16 (layers/gdn_state_bf16.h): opt-in BF16 recurrent state storage (100% FP32 arithmetic).
+  // CRUCIBLE_GDN_STATE_BF16 (layers/gdn_state_bf16.h): BF16 recurrent state storage (100% FP32 arithmetic;
+  // default on for Qwen4 in numerics B, opt-in on Flash-Next, off under CRUCIBLE_EXACT=1).
   const bool gdn_state_bf16_ = [this] {
-    const bool on = GdnStateBf16On();
+    const bool on = GdnStateBf16On(use_pgdn_);
     if (on && use_pgdn_) {
       crucible::SwitchFatal("CRUCIBLE_GDN_STATE_BF16=1 needs CRUCIBLE_PERSISTENT_GDN=0");
     }
