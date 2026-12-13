@@ -121,6 +121,9 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   ValidateSlotBatchWeights(dw, ws);
 
   const int n = int(slots.size());
+  if (n < 1 || n > kMaxSlotBatch) {
+    throw std::invalid_argument("inkling2: EnqueueSlotBatch expects 1..kMaxSlotBatch slots");
+  }
   const int d = g.hidden;
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
@@ -206,7 +209,10 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
-      LaunchExl3Projections(batch, n, stream);
+      const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
+      const bool ran_split8 = n == 8 && !crucible::NumericsExact() &&
+                              LaunchExl3ProjectionsSplit8(batch, ws.exl3_partial, partial_cap, 2, stream);
+      if (!ran_split8) LaunchExl3Projections(batch, n, stream);
     } else {
       RunInkling2Linear(lw.wq, ws.q_in, n, q_dim, ws.q_lin, ws, stream);
       RunInkling2Linear(lw.wk, ws.k_in, n, kv_dim, ws.k_lin, ws, stream);
@@ -295,7 +301,17 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     HIP_OK(hipGetLastError());
 
     // o_proj (shared rows) + fused multi-slot post-attention short conv.
-    RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
+    if (!crucible::NumericsExact() && n == 8 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
+        d / 128 < 32) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
+      if (!LaunchExl3ProjectionsSplit8(obatch, ws.exl3_partial, partial_cap, 4, stream)) {
+        RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
+      }
+    } else {
+      RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
+    }
     const int d_blocks = (d + 255) / 256;
     InklingPostAttnConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, ws.h_cur,
@@ -363,13 +379,10 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
         ws.expert_act, grouped && lw.exl3_experts);
     HIP_OK(hipGetLastError());
     project(true);
-    InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
-        ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin, grouped ? ws.packed_rows : nullptr);
-
-    // Fused multi-slot post-MLP short conv + residual.
-    InklingPostMlpConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
-        ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, ws.residual,
-        n, d, g.sconv_kernel, bf16_act_rounding, ws.h_next);
+    // Fused MoE weighted sum + multi-slot post-MLP short conv + residual (zero ws.o_lin round-trip).
+    InklingMoeWeightedSumPostConvSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+        ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv, conv_mlp_ptrs,
+        ws.residual, n, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next);
     HIP_OK(hipGetLastError());
     std::swap(ws.h_cur, ws.h_next);
   }

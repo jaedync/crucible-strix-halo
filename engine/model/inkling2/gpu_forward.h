@@ -271,8 +271,13 @@ inline void EnqueueForwardBody(
       batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
-      if (!crucible::NumericsExact() && n_tokens >= 16) LaunchExl3Wmma32Projections(batch, n_tokens, stream);
-      else LaunchExl3Projections(batch, n_tokens, stream);
+      const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
+      if (!crucible::NumericsExact() && n_tokens >= 16) {
+        LaunchExl3Wmma32Projections(batch, n_tokens, stream);
+      } else if (crucible::NumericsExact() || n_tokens != 8 ||
+                 !LaunchExl3ProjectionsSplit8(batch, ws.exl3_partial, partial_cap, 2, stream)) {
+        LaunchExl3Projections(batch, n_tokens, stream);
+      }
     } else {
       RunInkling2Linear(lw.wq, ws.q_in, n_tokens, q_dim, ws.q_lin, ws, stream);
       RunInkling2Linear(lw.wk, ws.k_in, n_tokens, kv_dim, ws.k_lin, ws, stream);
@@ -355,6 +360,14 @@ inline void EnqueueForwardBody(
       Exl3ProjectionBatch obatch;
       obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
       LaunchExl3Wmma32Projections(obatch, n_tokens, stream);
+    } else if (!crucible::NumericsExact() && n_tokens == 8 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
+               d / 128 < 32) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      const size_t partial_cap = size_t(ws.exl3_r) * ws.max_io;
+      if (!LaunchExl3ProjectionsSplit8(obatch, ws.exl3_partial, partial_cap, 4, stream)) {
+        RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
+      }
     } else if (!crucible::NumericsExact() && n_tokens == 1 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
                d / 128 < 32) {
       Exl3ProjectionBatch obatch;
@@ -442,9 +455,6 @@ inline void EnqueueForwardBody(
     HIP_OK(hipGetLastError());
     project(true);
 
-    InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-        ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
-        grouped ? ws.packed_rows : nullptr);
     // A tap refers to a logical visit, not a physical layer. Write it as
     // [token, tap, hidden] while the final residual is still in registers.
     float* tap = nullptr;
@@ -456,11 +466,20 @@ inline void EnqueueForwardBody(
     for (int k = 0; tap_ws && k < num_taps; ++k) {
       if (tap_ws->geom.target_layer_ids[k] == step.app + 1) tap = tap_ws->taps + size_t(k) * d;
     }
-    InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-        ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
-        n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
-    if (n_tokens > 1 && hist_len > 0) {
-      update_conv(ws.o_lin, conv_slot.mlp, d);
+    if (!verify && n_tokens == 1) {
+      InklingMoeWeightedSumPostConv1Kernel<<<dim3(d_blocks), 256, 0, stream>>>(
+          ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv,
+          conv_slot.mlp, ws.residual, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap);
+    } else {
+      InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+          ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
+          grouped ? ws.packed_rows : nullptr);
+      InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+          ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
+          n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+      if (n_tokens > 1 && hist_len > 0) {
+        update_conv(ws.o_lin, conv_slot.mlp, d);
+      }
     }
     HIP_OK(hipGetLastError());
 

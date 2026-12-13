@@ -21,6 +21,18 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.18: Inkling 2 Mini Wave 2 (`159.7 tok/s` `B=8` OpenAI, `103.6 tok/s` `--dflash`, `49.8 tok/s` `B=1` AR) (ROCm 10.2)
+
+As of `v0.44.18` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini adds split-K `B=8` EXL3 projections (`S=2` `qkvrg`, `S=4` `wo`), fused MoE weighted sum plus post-MLP ShortConv/residual on both multi-slot and solo `B=1` AR, 2-stage prefetch plus `LoadNT` in DFlash, decode-only `LoadNT` in BF16 message/router gates, and single-launch 2D rollback copy (`118/118` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve` against shipped `v0.44.17` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.
+
+| Inkling 2 Mini `SAGE 4.09` workload (2-round ABBA) | `v0.44.17` | `v0.44.18` | Delta | Notes |
+|---|---:|---:|---:|---|
+| `B=1` `--dflash` (`spec=7`, math + code) | `101.41 tok/s` | `103.58 tok/s` | `+2.14%` | Math `137.91 -> 142.16 tok/s` (`+3.08%`) |
+| `B=8` default OpenAI `T=1.0` (no `"spec"`) | `156.57 tok/s` | `159.71 tok/s` | `+2.01%` | `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity |
+| `B=8` default OpenAI greedy (no `"spec"`) | `153.42 tok/s` | `155.97 tok/s` | `+1.67%` | `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity |
+| `B=1` AR greedy (`spec=0`) | `49.27 tok/s` | `49.84 tok/s` | `+1.16%` | Fused `B=1` MoE + post-MLP ShortConv (`-48` launches/tok) |
+| Cold prefill `4K` / `16K` / `32K` | `815.01 / 750.21 / 675.68` | `814.90 / 751.29 / 676.84` | `-0.01% / +0.14% / +0.17%` | Flat / slightly faster |
+
 ## Crucible v0.44.17: Inkling 2 Mini `+19.3%` `B=8` OpenAI Decode (`156.3 tok/s`) and `101.5 tok/s` `--dflash` (ROCm 10.2)
 
 As of `v0.44.17` (Dec 13, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), Inkling 2 Mini fuses all five per-slot decode loops (`1,920 -> 240` launches/step), enables bitwise-exact `LoadNT` (`CACHE=4`) EXL3 streaming loads plus single-barrier `DevAttnResMixFused`, and adds numerics-B split-K=4 `wo` (`107/107` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity). All measurements are 2-round interleaved ABBA runs on live `crucible serve` against shipped `v0.44.16` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw`.

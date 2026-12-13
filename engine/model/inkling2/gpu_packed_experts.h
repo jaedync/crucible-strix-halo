@@ -219,12 +219,13 @@ inline void LaunchRoutedExl3(const DeviceExl3Expert* experts, const int* ids, co
                              float* y, int slots, int top_k, int in, int out, bool down, hipStream_t stream,
                              const ExpertGroup* tasks = nullptr, int bound = 0, bool wide = false) {
   if (in % 128 || out % 128 || in > 32768) throw std::invalid_argument("inkling2: invalid routed EXL3 dimensions");
-  const dim3 grid(out / 128, tasks ? bound : slots, down ? 1 : 2);
   const size_t bytes = size_t(in) * sizeof(__half);
   if (tasks) {
+    const dim3 grid(out / 128, bound, down ? 1 : 2);
     InklingRoutedExl3Kernel<true><<<grid, 256, (wide ? 8 : 4) * bytes, stream>>>(
         experts, ids, x, y, top_k, in, out, down, tasks, slots);
   } else {
+    const dim3 grid(out / 128, slots, down ? 1 : 2);
     InklingRoutedExl3Kernel<false><<<grid, 256, bytes, stream>>>(
         experts, ids, x, y, top_k, in, out, down, nullptr, slots);
   }

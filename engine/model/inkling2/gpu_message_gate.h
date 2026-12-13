@@ -207,16 +207,18 @@ __global__ void __launch_bounds__(64) InklingMsgGateApplyKernel(InklingAttnPrepP
 }
 
 // High-occupancy 4-wave split-K BF16 message gate down (1 block/rank, zero __shfl, off under CRUCIBLE_EXACT=1).
-template <int Rows>
+template <int Rows, bool NT = true>
 __global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingAttnPrepParams p) {
   const int tid = threadIdx.x;
   const int wave = tid >> 5, lane = tid & 31;
   const int r = blockIdx.x, b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
   if (r >= p.rank) return;
   const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
-  const uint2* wh_base = reinterpret_cast<const uint2*>(
-      static_cast<const uint16_t*>(p.ctrl[b].down.data) + size_t(r) * 2 * d);
-  const uint2* wm_base = wh_base + (d >> 2);
+  const uint16_t* down_row = static_cast<const uint16_t*>(p.ctrl[b].down.data) + size_t(r) * 2 * d;
+  using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
+  const __amdgpu_buffer_rsrc_t w_rsrc =
+      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(down_row), short(0), d * 4, 0x31004000);
+  const int wm_byte_off = d * 2;
   float inv_h[Rows], inv_m[Rows];
   const float4* h_ptr[Rows];
   const float4* m_ptr[Rows];
@@ -232,8 +234,12 @@ __global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingA
   float acc[Rows] = {};
   const int n4 = d >> 2;
   for (int i = tid; i < n4; i += 128) {
-    const uint2 wh2 = wh_base[i];
-    const uint2 wm2 = wm_base[i];
+    const uint32_t boff = uint32_t(i) * 8u;
+    constexpr int kCache = NT ? 4 : 0;
+    const U32x2 rwh = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc, boff, 0, kCache);
+    const U32x2 rwm = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc, boff, wm_byte_off, kCache);
+    const uint2 wh2 = make_uint2(rwh[0], rwh[1]);
+    const uint2 wm2 = make_uint2(rwm[0], rwm[1]);
     const float wh0 = UnpackBf16Half(wh2.x, 0), wh1 = UnpackBf16Half(wh2.x, 1);
     const float wh2f = UnpackBf16Half(wh2.y, 0), wh3 = UnpackBf16Half(wh2.y, 1);
     const float wm0 = UnpackBf16Half(wm2.x, 0), wm1 = UnpackBf16Half(wm2.x, 1);
@@ -265,7 +271,7 @@ __global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingA
 }
 
 // High-occupancy 4-wave split-rank BF16 message gate apply (128 B coalesced wave loads, off under CRUCIBLE_EXACT=1).
-template <int Rows>
+template <int Rows, bool NT = true>
 __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(InklingAttnPrepParams p) {
   const int tid = threadIdx.x;
   const int wave = tid >> 5, lane = tid & 31;
@@ -283,14 +289,19 @@ __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(Inkling
 
   const int col = i2 * 2;
   const auto ctrl = p.ctrl[b];
-  const uint32_t* f_u32 = reinterpret_cast<const uint32_t*>(ctrl.forget.data);
-  const uint32_t* g_u32 = reinterpret_cast<const uint32_t*>(ctrl.gain.data);
-  const size_t d2 = size_t(d >> 1);
+  const __amdgpu_buffer_rsrc_t f_rsrc = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<void*>(ctrl.forget.data), short(0), rank * d * 2, 0x31004000);
+  const __amdgpu_buffer_rsrc_t g_rsrc = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<void*>(ctrl.gain.data), short(0), rank * d * 2, 0x31004000);
+  const uint32_t col_boff = uint32_t(i2) * 4u;
+  const int row_bytes = d * 2;
   float fg0[Rows] = {}, fg1[Rows] = {}, gm0[Rows] = {}, gm1[Rows] = {};
   if (col < d) {
     for (int r = wave; r < rank; r += 4) {
-      const uint32_t pf = f_u32[size_t(r) * d2 + i2];
-      const uint32_t pg = g_u32[size_t(r) * d2 + i2];
+      const int roff = r * row_bytes;
+      constexpr int kCache = NT ? 4 : 0;
+      const uint32_t pf = __builtin_amdgcn_raw_buffer_load_b32(f_rsrc, col_boff, roff, kCache);
+      const uint32_t pg = __builtin_amdgcn_raw_buffer_load_b32(g_rsrc, col_boff, roff, kCache);
       const float wf0 = UnpackBf16Half(pf, 0), wf1 = UnpackBf16Half(pf, 1);
       const float wg0 = UnpackBf16Half(pg, 0), wg1 = UnpackBf16Half(pg, 1);
 #pragma unroll
@@ -304,19 +315,28 @@ __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(Inkling
       }
     }
   }
-  __shared__ float s_fg0[4][32], s_fg1[4][32], s_gm0[4][32], s_gm1[4][32];
-  for (int a = 0; a < n_live; ++a) {
-    if (a > 0) __syncthreads();
-    s_fg0[wave][lane] = fg0[a];
-    s_fg1[wave][lane] = fg1[a];
-    s_gm0[wave][lane] = gm0[a];
-    s_gm1[wave][lane] = gm1[a];
+  // Reduce 4 rows in parallel across all 4 waves (1 barrier per 4 rows instead of 2 per row; bit-exact sum order).
+  constexpr int kBatch = (Rows >= 4) ? 4 : Rows;
+  __shared__ float s_fg0[kBatch][4][32], s_fg1[kBatch][4][32], s_gm0[kBatch][4][32], s_gm1[kBatch][4][32];
+  for (int a0 = 0; a0 < n_live; a0 += kBatch) {
+    if (a0 > 0) __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kBatch; ++j) {
+      const int a = a0 + j;
+      if (a < n_live) {
+        s_fg0[j][wave][lane] = fg0[a];
+        s_fg1[j][wave][lane] = fg1[a];
+        s_gm0[j][wave][lane] = gm0[a];
+        s_gm1[j][wave][lane] = gm1[a];
+      }
+    }
     __syncthreads();
-    if (wave == 0 && col < d) {
-      const float f0 = (s_fg0[0][lane] + s_fg0[1][lane]) + (s_fg0[2][lane] + s_fg0[3][lane]);
-      const float f1 = (s_fg1[0][lane] + s_fg1[1][lane]) + (s_fg1[2][lane] + s_fg1[3][lane]);
-      const float g0 = (s_gm0[0][lane] + s_gm0[1][lane]) + (s_gm0[2][lane] + s_gm0[3][lane]);
-      const float g1 = (s_gm1[0][lane] + s_gm1[1][lane]) + (s_gm1[2][lane] + s_gm1[3][lane]);
+    const int a = a0 + wave;
+    if (wave < kBatch && a < n_live && col < d) {
+      const float f0 = (s_fg0[wave][0][lane] + s_fg0[wave][1][lane]) + (s_fg0[wave][2][lane] + s_fg0[wave][3][lane]);
+      const float f1 = (s_fg1[wave][0][lane] + s_fg1[wave][1][lane]) + (s_fg1[wave][2][lane] + s_fg1[wave][3][lane]);
+      const float g0 = (s_gm0[wave][0][lane] + s_gm0[wave][1][lane]) + (s_gm0[wave][2][lane] + s_gm0[wave][3][lane]);
+      const float g1 = (s_gm1[wave][0][lane] + s_gm1[wave][1][lane]) + (s_gm1[wave][2][lane] + s_gm1[wave][3][lane]);
       const int t = first + a;
       float2* hp = reinterpret_cast<float2*>(p.out[b] + size_t(t) * d + col);
       const float2 hv = *hp;
@@ -337,14 +357,23 @@ inline void LaunchMessageGate(const InklingAttnPrepParams& p, int branches, hipS
     if (p.ctrl[b].down.type != PrepType::kBf16) all_down_bf16 = false;
     if (p.ctrl[b].forget.type != PrepType::kBf16 || p.ctrl[b].gain.type != PrepType::kBf16) all_apply_bf16 = false;
   }
+  // Decode (tiles == 1) streams weights once (NT=true); prefill (tiles > 1) reuses them across tiles (NT=false).
   if (all_down_bf16) {
-    InklingMsgGateDownFastBf16Kernel<Rows><<<dim3(p.rank, branches, tiles), 128, 0, stream>>>(p);
+    if (tiles == 1) {
+      InklingMsgGateDownFastBf16Kernel<Rows, true><<<dim3(p.rank, branches, tiles), 128, 0, stream>>>(p);
+    } else {
+      InklingMsgGateDownFastBf16Kernel<Rows, false><<<dim3(p.rank, branches, tiles), 128, 0, stream>>>(p);
+    }
   } else {
     InklingMsgGateDownKernel<Rows><<<dim3((p.rank + 1) / 2, branches, tiles), 64, 0, stream>>>(p);
   }
   HIP_OK(hipGetLastError());
   if (all_apply_bf16 && fast && p.rank <= 64) {
-    InklingMsgGateApplyFastBf16Kernel<Rows><<<dim3(((p.hidden / 2) + 31) / 32, branches, tiles), 128, 0, stream>>>(p);
+    if (tiles == 1) {
+      InklingMsgGateApplyFastBf16Kernel<Rows, true><<<dim3(((p.hidden / 2) + 31) / 32, branches, tiles), 128, 0, stream>>>(p);
+    } else {
+      InklingMsgGateApplyFastBf16Kernel<Rows, false><<<dim3(((p.hidden / 2) + 31) / 32, branches, tiles), 128, 0, stream>>>(p);
+    }
   } else if (all_apply_bf16) {
     InklingMsgGateApplyBf16Kernel<Rows><<<dim3(((p.hidden / 2) + 31) / 32, branches, tiles), 32, 0, stream>>>(p);
   } else {

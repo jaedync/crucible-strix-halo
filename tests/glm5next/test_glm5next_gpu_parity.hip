@@ -3381,7 +3381,7 @@ int main() {
         }
         hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3((M_d * (I_d / 128) + 7) / 8), dim3(256), 0, nullptr,
                            d_x.ptr, d_suh.ptr, d_xhp.ptr, M_d, I_d);
-        hipLaunchKernelGGL(Glm5NextExl3DecodeWmmaK6Kernel, dim3(O_d / 128), dim3(256), 0, nullptr,
+        hipLaunchKernelGGL((Glm5NextExl3DecodeWmmaKernel<6>), dim3(O_d / 128), dim3(256), 0, nullptr,
                            d_tiles.ptr, d_xhp.ptr, d_svh.ptr, d_bias.ptr, d_got.ptr, I_d, O_d, O_d, M_d);
         HIP_CHECK(hipDeviceSynchronize());
         CheckParity("M5 DecodeWmmaK6 (8-wave PF=4) vs FusedGemv<1>", MaxAbsDiff(d_ref.ToHost(), d_got.ToHost()), 3.0e-3f);

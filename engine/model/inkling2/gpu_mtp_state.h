@@ -367,6 +367,20 @@ inline Inkling2MtpDeviceWeights UploadInkling2MtpDenseWeights(const Inkling2MtpW
   return UploadMtpFloatWeights(w, 0);
 }
 
+// Single-launch 128-bit vectorized strided 2D copy (replaces hipMemcpy2DAsync's N separate copyBuffer dispatches).
+// Function template gives standard ODR-safe weak/COMDAT linkage across multiple HIP translation units.
+template <int = 0>
+__global__ void __launch_bounds__(256) InklingCopyStrided2DKernel(
+    uint8_t* __restrict__ dst, size_t dst_pitch, const uint8_t* __restrict__ src, size_t src_pitch,
+    size_t width_bytes, int n_slices) {
+  const int m = blockIdx.x;
+  if (m >= n_slices) return;
+  const size_t n16 = width_bytes >> 4;
+  uint4* d4 = reinterpret_cast<uint4*>(dst + size_t(m) * dst_pitch);
+  const uint4* s4 = reinterpret_cast<const uint4*>(src + size_t(m) * src_pitch);
+  for (size_t i = threadIdx.x; i < n16; i += 256) d4[i] = s4[i];
+}
+
 // Device rollback buffer for exact GPU speculative verify rollback.
 // Saves pre-verify short-conv rings and the <= verify_rows overwritten sliding-window KV slots
 // so rejected speculative tokens can be rolled back cleanly without copying full-attention KV.
@@ -434,11 +448,24 @@ struct Inkling2DeviceRollbackBuffer {
     const int cap = std::min(st.max_ctx, geom.sliding_window);
     const auto pitch = CheckedMulBytes(cap, row_bytes);
     auto copy = [&](int live_row, int saved_row, int count) {
+      if (count <= 0) return;
       auto* live = st.kv_arena.base + live_row * row_bytes;
       auto* saved = swa_backup + saved_row * row_bytes;
-      HIP_OK(hipMemcpy2DAsync(restore ? live : saved, restore ? pitch : backup_pitch,
-                              restore ? saved : live, restore ? backup_pitch : pitch,
-                              count * row_bytes, matrices, hipMemcpyDeviceToDevice, stream));
+      const size_t width_bytes = size_t(count) * row_bytes;
+      if ((row_bytes & 15u) == 0 &&
+          (reinterpret_cast<uintptr_t>(live) & 15u) == 0 &&
+          (reinterpret_cast<uintptr_t>(saved) & 15u) == 0) {
+        // Single-launch vectorized 2D copy replaces matrices (~48+) separate __amd_rocclr_copyBuffer dispatches.
+        InklingCopyStrided2DKernel<><<<matrices, 256, 0, stream>>>(
+            restore ? live : saved, restore ? pitch : backup_pitch,
+            restore ? saved : live, restore ? backup_pitch : pitch,
+            width_bytes, matrices);
+        HIP_OK(hipGetLastError());
+      } else {
+        HIP_OK(hipMemcpy2DAsync(restore ? live : saved, restore ? pitch : backup_pitch,
+                                restore ? saved : live, restore ? backup_pitch : pitch,
+                                width_bytes, matrices, hipMemcpyDeviceToDevice, stream));
+      }
     };
     const int rows = std::min(captured_rows, cap);
     const int start = captured_pos0 % cap;
