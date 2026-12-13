@@ -3,6 +3,23 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.17 (2026-12-13)
+
+Release v0.44.17 lifts Inkling 2 Mini `SAGE 4.09 bpw` multi-slot OpenAI decode by `+19.2%` to `+19.3%` over `v0.44.16` (`153.43 tok/s` greedy and `156.32 tok/s` `T=1.0` at `B=8`) and pushes solo `--dflash` past `100 tok/s` (`101.45 tok/s`, `+2.85%`) with `107/107` zero-spill kernels across both ROCm 10.2 and ROCm 7.2 and `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity.
+
+### Inkling 2 Mini fused multi-slot decode, `LoadNT` EXL3 streaming, and split-K `wo` (`engine/model/inkling2/`)
+
+- Fused all five per-slot serial decode loops in `EnqueueSlotBatch` (`1,920 -> 240` launches per step, bit-exact under `CRUCIBLE_EXACT=1`): `InklingKvConvClipSlotsKernel`, `InklingQRelClipSlotsKernel`, `InklingAttnGatedSlotsKernel<Mini>`, `InklingPostAttnConvResidualSlotsKernel`, and `InklingPostMlpConvResidualSlotsKernel`.
+- Enabled bitwise-identical non-temporal EXL3 tile loads (`CACHE=4` `LoadNT`) in `RoutedDot` and `InklingExl3GemvKernel` to preserve KV, blocks, and `suh`/`svh` in the 32 MiB MALL, and collapsed `DevAttnResMixFused` wave-sum reductions to a single barrier (bit-exact FP32 order).
+- Added split-K=4 `wo` (`InklingProjectionSplit1Kernel` and `InklingProjectionSplit1ReduceKernel`, `55` VGPRs, gated to `!NumericsExact()`) to lift `B=1` narrow `wo` from `18` to `72` blocks on 40 CUs.
+- Live 2-round interleaved ABBA vs shipped `v0.44.16` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (ROCm 10.2, `performance` profile):
+  - `B=8` default OpenAI greedy (no `"spec"`): `128.68 -> 153.43 tok/s` (`+19.23%`, PPT `101.6 -> 111.1 W`).
+  - `B=8` default OpenAI sampled (`T=1.0`, no `"spec"`): `130.99 -> 156.32 tok/s` (`+19.34%`, PPT `101.6 -> 114.2 W`).
+  - `B=1` `--dflash` (`spec=7`, math + code): `98.64 -> 101.45 tok/s` (`+2.85%`, PPT `97.7 -> 98.8 W`).
+  - `B=1` AR greedy (`spec=0`): `48.53 -> 49.23 tok/s` (`+1.45%`, PPT `78.9 -> 79.7 W`).
+  - Cold prefill stays flat: `4K` `814.97 -> 811.88` (`-0.38%`), `16K` `748.53 -> 747.72` (`-0.11%`), `32K` `674.36 -> 674.66` (`+0.05%`).
+- Verified with `107/107` zero-spill kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity against `v0.44.16`, `4/4` Inkling 2 GPU tests, and `7/7` ASan+UBSan Inkling 2 CPU tests.
+
 ## v0.44.16 (2026-12-13)
 
 Release v0.44.16 delivers automatic `3.36x` multi-stream Inkling 2 Mini serving for standard OpenAI clients (`130.12 tok/s` greedy and `118.63 tok/s` `T=1.0` at `B=8` with no `"spec": 0` flag needed, `99/99` zero-spill kernels) and enables BF16 GDN recurrent state storage by default on Qwen4-35B-A3B (`+8.31%` at `C=16` to `449.36 tok/s`, peak `450.01 tok/s`, `128/128` top-1 agreement, `6/6` `32K`/`128K` needles, `1,159/1,159` zero-spill kernels).
