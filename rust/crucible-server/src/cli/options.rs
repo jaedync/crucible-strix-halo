@@ -1079,7 +1079,7 @@ mod tests {
 
     #[test]
     fn kv_cache_dtype_parses_fp16_q8_and_rejects_invalid() {
-        let p = parser("crucible-server", "0.44.10", 80);
+        let p = parser("crucible-server", "0.44.11", 80);
         let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
         assert_eq!(d0.str("kv_cache_dtype"), None);
         let d1 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp16".into()]).expect("fp16"));

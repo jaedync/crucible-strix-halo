@@ -8,7 +8,7 @@
 #include <string>
 
 #ifndef ENGINE_BUILD_VERSION
-#define ENGINE_BUILD_VERSION "0.44.10"
+#define ENGINE_BUILD_VERSION "0.44.11"
 #endif
 
 namespace crucible {

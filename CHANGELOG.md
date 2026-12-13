@@ -3,6 +3,26 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.11 (2026-12-12)
+
+Release v0.44.11 pushes Qwen4-35B-A3B past `400 tok/s` on concurrent vendor-sampled decode (`C=16` MTP-7 `+7.65%` to `406.57 tok/s` and `C=12` MTP-7 `+5.25%` to `352.60 tok/s` via single-pass `R=17..32` INT8 WMMA hyper-connections), speeds up Qwen3.8-Flash-Next `16K` prefill by `+6.46%` (`2,321.75 tok/s`) and `C=4` sampled decode by `+2.02%` via an FP16 bulk prefill residual stream, and hardens GLM-5.3-Flash WMMA dispatch, rollback restore, and streaming loader error paths (`2,338/2,338` zero-spill ROCm 10.2 kernels across all four plugins).
+
+### Qwen4-35B-A3B single-pass `R=17..32` INT8 WMMA hyper-connections (`libcrucible_qwen4.so`, `1,158/1,158` zero-spill)
+
+- Added three zero-spill, zero-spin-wait INT8 WMMA HC kernels (`HcQ8Wmma32DotsKernel`, `HcQ8Wmma32MidKernel`, `HcQ8Wmma32MixKernel` in `engine/layers/hc_wmma.h` and `engine/layers/hc_wmma2.h`, guarded under `#ifdef QWEN4_MODEL_TARGET` and `!NumericsExact()`) so `R=17..32` verify passes read `q8.fn + q8.up` once per HC site instead of twice, cutting HC time `1.62x` at `C=12` and `1.79x` at `C=16`.
+- 4-round interleaved same-prompt ABAB vs `v0.44.10` on `Qwen4-35B-A3B-exl3-4.08bpw-hq` (vendor non-thinking sampled preset `T=0.7, top_p=0.80, top_k=20, P=1.5`, `performance` profile):
+  - `C=16` MTP-7 sampled: `377.67` to `406.57 tok/s` (`+7.65%` mean, `+7.64%` median; `66.57 -> 62.96 ms/pass`, `-5.43%`; `108.7 W`).
+  - `C=12` MTP-7 sampled: `335.00` to `352.60 tok/s` (`+5.25%` mean, `+6.11%` median; `61.52 -> 57.05 ms/pass`, `-7.26%`; `107.1 W`).
+  - `C=1` MTP-7 sampled (`107.58 -> 107.69 tok/s`, `+0.10%`) and `16K` prefill (`4,488.68 -> 4,507.48 tok/s`, `+0.42%`) remain flat, with `9/9` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity.
+
+### Qwen3.8-Flash-Next FP16 bulk prefill residual stream (`libcrucible_flashnext.so`, `929/929` zero-spill)
+
+- Enabled `UseFp16PrefillH` on Flash-Next (`CRUCIBLE_EXACT=1` still forces FP32 bulk prefill): 2-round interleaved same-prompt ABAB vs `v0.44.10` on `Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6` (`performance` profile) increases `16K` prefill (`14,722` tokens) from `2,180.96` to `2,321.75 tok/s` (`+6.46%`, `136.6 W`, `64/64` exact greedy match) and `C=4` MTP-7 sampled from `113.70` to `115.99 tok/s` (`+2.02%`, `-0.6 W`), with `C=1` greedy flat (`69.59 -> 69.57 tok/s`, `-1.8 W`) and `6/6` `CRUCIBLE_EXACT=1` raw token-ID SHA-256 parity.
+
+### GLM-5.3-Flash decode WMMA, restore, and stream loader hardening (`libcrucible_glm5next.so`, `188/188` zero-spill)
+
+- Removed the unused `Glm5NextExl3InDirectKernel` launch before `Glm5NextExl3DecodeWmmaK6Kernel` (`gpu_exl3_kernels.h`) with an `xh_packed_elems` bounds guard, returned `bool used_q2` from `RunMtpStepCoreGpu` (`gpu_model.h`), guarded `ExecuteGlm5NextStreamPlan` thread creation against `std::terminate` (`stream_loader.h`), added a byte-tail copy on `last_hidden` (`gpu_mla_dsa_kernels.h`) and 16-byte alignment check in `push_op`, added per-chunk `POSIX_FADV_DONTNEED` eviction on dtype-converting stream ops, rejected `kI16` in float-op factories, made `HipPinnedStages` and `HipDeviceStreamSink` exception-safe on partial OOM (`gpu_weights.h`), and validated rollback layout scalars in `can_batch_snap` (`7/7` `CRUCIBLE_EXACT=1` parity, ASan+UBSan `test_glm5next_stream_loader` pass).
+
 ## v0.44.10 (2026-12-12)
 
 Release v0.44.10 fixes GLM-5.3-Flash cold-start memory thrashing on 128 GB UMA hosts (Issue `#69`: cuts peak host `VmRSS` by `20.8x` from `20.0 GiB` to `982 MiB`, `VmSwap` from `609 MiB` to `0 MiB`, and cold start to `24.6 to 55.1 s`), accelerates GLM-5.3-Flash prefill (`+9.2%` at `16K`, `+8.8%` at `32K`) and MTP-3 decode (`+8.1%` sampled at `C=4`, `+3.8%` greedy at `C=1`), and overlaps sampled solo Qwen4 MTP catch-up while removing a redundant draft sync (`188/188` GLM and `1,155/1,155` Qwen4 zero-spill ROCm 10.2 kernels).

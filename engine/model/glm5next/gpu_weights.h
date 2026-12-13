@@ -374,15 +374,26 @@ struct HipPinnedStages {
   std::vector<Slot> slots;
 
   HipPinnedStages(int workers, size_t initial_bytes) : slots(static_cast<size_t>(workers)) {
-    for (auto& s : slots) {
-      if (hipHostMalloc(reinterpret_cast<void**>(&s.pinned), initial_bytes) == hipSuccess) {
-        s.pinned_cap = initial_bytes;
-      } else {
-        (void)hipGetLastError();
-        s.pinned = nullptr;
-        s.pinned_cap = 0;
-        s.fallback.resize(initial_bytes);
+    try {
+      for (auto& s : slots) {
+        if (hipHostMalloc(reinterpret_cast<void**>(&s.pinned), initial_bytes) == hipSuccess) {
+          s.pinned_cap = initial_bytes;
+        } else {
+          (void)hipGetLastError();
+          s.pinned = nullptr;
+          s.pinned_cap = 0;
+          s.fallback.resize(initial_bytes);
+        }
       }
+    } catch (...) {
+      for (auto& s : slots) {
+        if (s.pinned) {
+          (void)hipHostFree(s.pinned);
+          s.pinned = nullptr;
+          s.pinned_cap = 0;
+        }
+      }
+      throw;
     }
   }
   ~HipPinnedStages() {
@@ -415,7 +426,17 @@ struct HipDeviceStreamSink {
   std::vector<hipStream_t> streams;
 
   explicit HipDeviceStreamSink(int workers) : streams(static_cast<size_t>(workers), nullptr) {
-    for (auto& st : streams) HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+    try {
+      for (auto& st : streams) HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+    } catch (...) {
+      for (auto& st : streams) {
+        if (st) {
+          (void)hipStreamDestroy(st);
+          st = nullptr;
+        }
+      }
+      throw;
+    }
   }
   ~HipDeviceStreamSink() {
     for (auto& st : streams) {

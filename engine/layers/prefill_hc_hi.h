@@ -276,7 +276,6 @@ void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const float* 
     = false
 #endif
 ) {
-#ifdef QWEN4_MODEL_TARGET
   if (h_fp16) {
     if (hi) {
       const dim3 grid(kHidden/32,(R+127)/128);
@@ -288,9 +287,6 @@ void LaunchPrefillHcMix(bool hi,const __half* up,const __half* upf,const float* 
     else PrefillHcMixWideKernel<true,false,true><<<dim3(kHidden/16,(R+127)/128),256>>>(up,w1,thi,tlo,ss,H,mixed,R,xh,ldh);
     return;
   }
-#else
-  (void)h_fp16;
-#endif
   if (hi) {
     const dim3 grid(kHidden/16,HcMixHiRowBlocks(R));
     if (upf) PrefillHcMixHiKernel<true><<<grid,256>>>(upf,w1,thi,ss,H,mixed,R,xh,ldh);

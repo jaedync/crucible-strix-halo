@@ -3186,10 +3186,8 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
       const int stream_cap = std::min(rem, std::min(16, max_chunk));
       if (stream_cap >= 5 && pick_split(stream_cap) == s1) {
         const int in_waves = stream_cap * n_in_blocks;
-        hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
-                           stream, src_r, lin.suh, sc.xh, stream_cap, lin.in_dim);
-        const dim3 sgrid(static_cast<unsigned>(n_out_groups), static_cast<unsigned>(s1));
-        if (lin.k == 6 && !crucible::NumericsExact() && sc.xh_packed != nullptr && n_out_groups >= 64) {
+        if (lin.k == 6 && !crucible::NumericsExact() && sc.xh_packed != nullptr && n_out_groups >= 64 &&
+            static_cast<size_t>(stream_cap) * static_cast<size_t>(lin.in_dim) <= sc.xh_packed_elems) {
           hipLaunchKernelGGL(Glm5NextExl3InPackedKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
                              stream, src_r, lin.suh, sc.xh_packed, stream_cap, lin.in_dim);
           hipLaunchKernelGGL(Glm5NextExl3DecodeWmmaK6Kernel, dim3(static_cast<unsigned>(n_out_groups)), dim3(256), 0,
@@ -3199,6 +3197,9 @@ inline void LaunchGlm5NextLinearEx(const Glm5NextLinearRef& lin, const void* d_s
           r0 += stream_cap;
           continue;
         }
+        hipLaunchKernelGGL(Glm5NextExl3InDirectKernel, dim3(static_cast<unsigned>((in_waves + 7) / 8)), dim3(256), 0,
+                           stream, src_r, lin.suh, sc.xh, stream_cap, lin.in_dim);
+        const dim3 sgrid(static_cast<unsigned>(n_out_groups), static_cast<unsigned>(s1));
         if (stream_cap <= 8) {
           hipLaunchKernelGGL(Glm5NextExl3StreamGemvKernel<8>, sgrid, dim3(256), 0, stream,
                              lin.tiles, lin.svh, lin.bias, sc.xh, sc.partial, sc.done, dst_r,

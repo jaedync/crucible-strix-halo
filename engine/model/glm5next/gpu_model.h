@@ -1733,12 +1733,12 @@ inline bool LaunchGlm5NextDraftHeadQ2(const Glm5NextDeviceWeights& dw, const flo
   return true;
 }
 
-inline void RunMtpStepCoreGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, const float* d_h_prev,
+inline bool RunMtpStepCoreGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceState& st, const float* d_h_prev,
                               int next_tok, int mtp_pos, bool compute_logits, Glm5NextDeviceWorkspace& ws,
                               hipStream_t stream, const int* d_tok_ptr = nullptr) {
   if (!compute_logits) {
     RunMtpWarmBatchGpu(dw, st, d_h_prev, &next_tok, 1, mtp_pos, ws, stream);
-    return;
+    return false;
   }
   const auto& g = dw.cfg.geom;
   const int H = g.hidden_size;
@@ -1771,9 +1771,11 @@ inline void RunMtpStepCoreGpu(const Glm5NextDeviceWeights& dw, Glm5NextDeviceSta
                      ws.sub_in, ws.sub_out, static_cast<size_t>(H));
   hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(1), dim3(256), 0, stream, ws.sub_in, mtp.shared_head_norm, 1, H,
                      g.rms_norm_eps, ws.sub_norm);
-  if (!LaunchGlm5NextDraftHeadQ2(dw, ws.sub_norm, 1, g.vocab_size, ws.logits, ws.exl3, stream)) {
+  const bool used_q2 = LaunchGlm5NextDraftHeadQ2(dw, ws.sub_norm, 1, g.vocab_size, ws.logits, ws.exl3, stream);
+  if (!used_q2) {
     LaunchGlm5NextLinear(dw.lm_head, ws.sub_norm, 1, g.vocab_size, ws.logits, ws.exl3, stream);
   }
+  return used_q2;
 }
 
 }  // namespace detail
@@ -3139,7 +3141,27 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
         Glm5NextDsaSnapBatchArgs sargs{};
         size_t snap_step_stride = 0u, aligned_tail_b = 0u, aligned_pool_b = 0u;
         int n_saved_blks = 0;
-        const bool can_batch_snap = (B <= Glm5NextDsaSnapBatchArgs::kMaxSnapSlots && kpool <= kDsaMaxKpool);
+        bool can_batch_snap = (B <= Glm5NextDsaSnapBatchArgs::kMaxSnapSlots && kpool <= kDsaMaxKpool);
+        if (can_batch_snap && !verify_snaps.empty()) {
+          bool have_snap_layout = false;
+          for (int b = 0; b < B; ++b) {
+            const auto* vs = verify_snaps[static_cast<size_t>(b)];
+            if (!vs) continue;
+            const size_t at = Align256(vs->tail_bytes);
+            const size_t ap = Align256(vs->pool_row_bytes);
+            if (!have_snap_layout) {
+              snap_step_stride = vs->verify_step_stride;
+              aligned_tail_b = at;
+              aligned_pool_b = ap;
+              n_saved_blks = vs->n_saved_blocks;
+              have_snap_layout = true;
+            } else if (vs->verify_step_stride != snap_step_stride || at != aligned_tail_b || ap != aligned_pool_b ||
+                       vs->n_saved_blocks != n_saved_blks) {
+              can_batch_snap = false;
+              break;
+            }
+          }
+        }
         for (int b = 0; b < B; ++b) {
           auto& st = *states[static_cast<size_t>(b)];
           auto& st_mla = st.mla[static_cast<size_t>(l)];
@@ -3502,12 +3524,13 @@ inline Glm5NextMtpDraftChainResult Glm5NextProposeMtpDraftChainWithProbsGpu(
   const float* cur_h = st.last_hidden;
   for (int j = 0; j < actual_steps; ++j) {
     const int mtp_pos = base_mtp_pos + j;
-    detail::RunMtpStepCoreGpu(dw, st, cur_h, 0, mtp_pos, /*compute_logits=*/true, ws, stream, ws.d_tokens + j);
+    const bool used_q2 =
+        detail::RunMtpStepCoreGpu(dw, st, cur_h, 0, mtp_pos, /*compute_logits=*/true, ws, stream, ws.d_tokens + j);
     if (j + 1 < actual_steps) {
       HIP_OK(hipMemcpyAsync(ws.mtp_draft_h, ws.sub_norm, static_cast<size_t>(H) * sizeof(float),
                             hipMemcpyDeviceToDevice, stream));
     }
-    if (!crucible::NumericsExact() && dw.draft_head_q2_vocab == g.vocab_size && dw.draft_head_q2_chosen) {
+    if (used_q2) {
       hipLaunchKernelGGL(Glm5NextDraftQ2ArgmaxKernel, dim3(1), dim3(256), 0, stream, ws.logits,
                          dw.draft_head_q2_chosen, 1, g.vocab_size, ws.d_tokens + (j + 1),
                          compute_probs ? (ws.d_argmax_prob + j) : nullptr);
@@ -3828,14 +3851,19 @@ inline void Glm5NextRestoreVerifyStepGpu(const Glm5NextKdaRollbackBuffer& rb, in
   size_t off = base_off;
   auto push_op = [&](void* dst, size_t src_abs_off, size_t nbytes) -> bool {
     if (nbytes == 0u) return true;
-    if (args.n_ops >= Glm5NextRestoreVerifyArgs::kMaxOps || src_abs_off > UINT32_MAX || nbytes > UINT32_MAX) {
+    if (!dst || (reinterpret_cast<uintptr_t>(dst) & 15u) != 0u || (src_abs_off & 15u) != 0u ||
+        args.n_ops >= Glm5NextRestoreVerifyArgs::kMaxOps || src_abs_off > UINT32_MAX || nbytes > UINT32_MAX) {
       return false;
     }
     args.ops[args.n_ops++] = {reinterpret_cast<uint8_t*>(dst), static_cast<uint32_t>(src_abs_off),
                               static_cast<uint32_t>(nbytes)};
     return true;
   };
-  bool fits = true;
+  bool fits = (rb.base != nullptr) && ((reinterpret_cast<uintptr_t>(rb.base) & 15u) == 0u);
+  if (trunk_h_at_step && rb.hidden_bytes > 0u) {
+    fits &= (st.last_hidden != nullptr) && ((reinterpret_cast<uintptr_t>(trunk_h_at_step) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(st.last_hidden) & 15u) == 0u);
+  }
   for (size_t l : rb.kda_layers) {
     if (rb.conv_bytes > 0u) fits &= push_op(st.kda[l].conv_state, off, rb.conv_bytes);
     off += Align256(rb.conv_bytes);

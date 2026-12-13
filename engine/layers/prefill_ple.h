@@ -102,16 +102,12 @@ void LaunchPrefillPle(PleArgs a, __half* nv, float* gates, bool h_fp16
                       = false
 #endif
 ) {
-#ifdef QWEN4_MODEL_TARGET
   if (h_fp16) {
     PrefillPleNormKernel<true><<<dim3(kStreams, a.R), 512>>>(a, nv, gates);
     PrefillPleConvKernel<true><<<dim3(kWide / 256, a.R), 256>>>(a, nv, gates);
     PrefillPleRingKernel<<<dim3(kWide / 256, a.R < 16 ? a.R : 16), 256>>>(a, nv);
     return;
   }
-#else
-  (void)h_fp16;
-#endif
   PrefillPleNormKernel<false><<<dim3(kStreams, a.R), 512>>>(a, nv, gates);
   PrefillPleConvKernel<false><<<dim3(kWide / 256, a.R), 256>>>(a, nv, gates);
   PrefillPleRingKernel<<<dim3(kWide / 256, a.R < 16 ? a.R : 16), 256>>>(a, nv);

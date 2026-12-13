@@ -310,10 +310,117 @@ void TestStreamingParityAndInvariants() {
   fs::remove_all(dir);
 }
 
+void TestRejectI16InFloatOpsAndChunkedConvertEviction() {
+  const fs::path dir = fs::temp_directory_path() / ("glm5_stream_hardening_" + std::to_string(getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  // Build shard with an I16 tensor and large BF16 / F32 tensors exceeding 4096 B min stage_bytes.
+  std::vector<uint8_t> i16_bytes(64, 0);
+  const size_t n_large = 8192;  // 16384 B in BF16, 32768 B in F32 (exceeds 4096 B min stage_bytes).
+  std::vector<uint8_t> large_bf16(n_large * 2u);
+  std::vector<uint8_t> large_f32(n_large * 4u);
+  for (size_t i = 0; i < n_large; ++i) {
+    const float v = static_cast<float>(i % 97) * 0.03125f - 1.5f;
+    const uint16_t b = detail::HostF32ToBf16Bits(v);
+    std::memcpy(large_bf16.data() + i * 2u, &b, 2u);
+    std::memcpy(large_f32.data() + i * 4u, &v, 4u);
+  }
+  const int H = 8, Dk = 16, Dv = 16, R = 16;  // 2048 B/head -> 16384 B total (4 chunks at 4096 B stage).
+  std::vector<uint8_t> large_kv_f32(size_t(H) * size_t(Dk + Dv) * size_t(R) * 4u);
+  for (size_t i = 0; i < size_t(H) * size_t(Dk + Dv) * size_t(R); ++i) {
+    const float v = static_cast<float>(i % 53) * 0.0625f - 1.25f;
+    std::memcpy(large_kv_f32.data() + i * 4u, &v, 4u);
+  }
+
+  WriteShard(dir / "s0.safetensors", {
+      {"bad.i16", "I16", {32}, i16_bytes},
+      {"big.bf16", "BF16", {static_cast<int64_t>(n_large)}, large_bf16},
+      {"big.f32", "F32", {static_cast<int64_t>(n_large)}, large_f32},
+      {"big.kv_f32", "F32", {H, Dk + Dv, R}, large_kv_f32},
+  });
+  WriteIndex(dir, {
+      {"bad.i16", "s0.safetensors"},
+      {"big.bf16", "s0.safetensors"},
+      {"big.f32", "s0.safetensors"},
+      {"big.kv_f32", "s0.safetensors"},
+  });
+
+  st::Checkpoint ck(dir.string());
+  std::vector<uint8_t> dummy(128);
+  auto expect_reject_i16 = [&](auto fn) {
+    bool threw = false;
+    try {
+      (void)fn();
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    assert(threw);
+  };
+  expect_reject_i16([&] { return MakeToF32Op(ck, "bad.i16", dummy.data(), 32); });
+  expect_reject_i16([&] { return MakeToF16Op(ck, "bad.i16", dummy.data(), 32); });
+  expect_reject_i16([&] { return MakeToBf16Op(ck, "bad.i16", dummy.data(), 32); });
+  expect_reject_i16([&] { return MakeSplitKvF16Op(ck, "bad.i16", dummy.data(), dummy.data(), 1, 2, 2, 8); });
+
+  // Verify large dtype-converting ops emit per-chunk POSIX_FADV_DONTNEED and match byte-for-byte.
+  std::vector<uint8_t> dst_f32(n_large * 4u, 0);
+  std::vector<uint8_t> dst_f16(n_large * 2u, 0);
+  std::vector<uint8_t> dst_bf16(n_large * 2u, 0);
+  std::vector<uint8_t> dst_uk(size_t(H) * size_t(Dk) * size_t(R) * 2u, 0);
+  std::vector<uint8_t> dst_uv(size_t(H) * size_t(Dv) * size_t(R) * 2u, 0);
+  std::vector<Glm5NextUploadOp> ops;
+  ops.push_back(MakeToF32Op(ck, "big.bf16", dst_f32.data(), n_large));
+  ops.push_back(MakeToF16Op(ck, "big.bf16", dst_f16.data(), n_large));
+  ops.push_back(MakeToBf16Op(ck, "big.f32", dst_bf16.data(), n_large));
+  ops.push_back(MakeSplitKvF16Op(ck, "big.kv_f32", dst_uk.data(), dst_uv.data(), H, Dk, Dv, R));
+  ck.EvictAndReleaseAll();
+
+  HostDeviceSink sink;
+  const auto stats = ExecuteGlm5NextStreamPlan(dir.string(), ops, Glm5NextStreamConfig{2, 4096, 8192}, sink);
+  // Expect per-chunk fadvise evictions: kToF32 (8), kToF16 (4), kToBf16 (8), kSplitKvF16 (4) + windows + shard.
+  assert(stats.fadvise_dontneed_calls >= 24u);
+  assert(stats.bytes_evicted >= stats.bytes_read);
+  for (size_t i = 0; i < n_large; ++i) {
+    uint16_t b = 0;
+    std::memcpy(&b, large_bf16.data() + i * 2u, 2u);
+    const float exp_f = detail::Bf16BitsToF32(b);
+    float got_f = 0.0f;
+    std::memcpy(&got_f, dst_f32.data() + i * 4u, 4u);
+    assert(got_f == exp_f);
+    uint16_t got_h = 0;
+    std::memcpy(&got_h, dst_f16.data() + i * 2u, 2u);
+    assert(got_h == detail::HostF32ToF16Bits(exp_f));
+    float src_f = 0.0f;
+    std::memcpy(&src_f, large_f32.data() + i * 4u, 4u);
+    uint16_t got_bf = 0;
+    std::memcpy(&got_bf, dst_bf16.data() + i * 2u, 2u);
+    assert(got_bf == detail::HostF32ToBf16Bits(src_f));
+  }
+  for (int h = 0; h < H; ++h) {
+    for (int i = 0; i < Dk * R; ++i) {
+      float v = 0.0f;
+      std::memcpy(&v, large_kv_f32.data() + (size_t(h) * (Dk + Dv) * R + size_t(i)) * 4u, 4u);
+      uint16_t got = 0;
+      std::memcpy(&got, dst_uk.data() + (size_t(h) * Dk * R + size_t(i)) * 2u, 2u);
+      assert(got == detail::HostF32ToF16Bits(v));
+    }
+    for (int i = 0; i < Dv * R; ++i) {
+      float v = 0.0f;
+      std::memcpy(&v, large_kv_f32.data() + (size_t(h) * (Dk + Dv) * R + size_t(Dk) * R + size_t(i)) * 4u, 4u);
+      uint16_t got = 0;
+      std::memcpy(&got, dst_uv.data() + (size_t(h) * Dv * R + size_t(i)) * 2u, 2u);
+      assert(got == detail::HostF32ToF16Bits(v));
+    }
+  }
+
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
   TestStreamingParityAndInvariants();
+  TestRejectI16InFloatOpsAndChunkedConvertEviction();
   std::puts("test_glm5next_stream_loader: ok");
   return 0;
 }
