@@ -120,13 +120,54 @@ __device__ __forceinline__ void QsaStoreQ8Values(__half (&values)[256][24], QsaQ
   emit(v.data.y, v.data.w, d0 + 4);
 }
 
+struct QsaQ4_1ValueTile {
+  uint2 data;
+  uint32_t scale;
+  uint32_t minv;
+};
+
+__device__ __forceinline__ QsaQ4_1ValueTile QsaLoadQ4_1Values(const QsaArgs& q, int group, int pos) {
+  const uint8_t* head = reinterpret_cast<const uint8_t*>(q.c.v) +
+                        ((size_t)pos * kKvHeads + group) * kQsaQ4_1HeadBytes;
+  const int chunk = threadIdx.x >> 4;
+  return {reinterpret_cast<const uint2*>(head)[chunk],
+          reinterpret_cast<const uint16_t*>(head + kQsaQ4_1ScaleOffset)[chunk >> 1],
+          reinterpret_cast<const uint16_t*>(head + kQsaQ4_1MinOffset)[chunk >> 1]};
+}
+
+__device__ __forceinline__ void QsaStoreQ4_1Values(__half (&values)[256][24], QsaQ4_1ValueTile v) {
+  const int t = threadIdx.x, odd = t & 1, col = (t >> 1) & 7;
+  const int d0 = (t >> 4) * 16 + odd * 8;
+  const _Float16 sc = __builtin_bit_cast(_Float16, static_cast<uint16_t>(v.scale));
+  const _Float16 mn = __builtin_bit_cast(_Float16, static_cast<uint16_t>(v.minv));
+  const uint4 lo8 = QsaQ4_1Unpack8(v.data.x, sc, mn);
+  const uint4 hi8 = QsaQ4_1Unpack8(v.data.y, sc, mn);
+  const auto other = [](uint32_t w) {
+    return uint32_t(__builtin_amdgcn_mov_dpp(int(w), 0xb1, 0xf, 0xf, true));
+  };
+  auto rows = reinterpret_cast<uint32_t (*)[12]>(values);
+  auto emit_pair = [&](uint32_t a, uint32_t b, int d) {
+    const uint32_t mine = odd ? b : a, theirs = other(odd ? a : b);
+    const uint32_t even_u = odd ? theirs : mine, odd_u = odd ? mine : theirs;
+    rows[QsaQ8ValueRow(d)][col] = (even_u & 0xffffu) | (odd_u << 16);
+    rows[QsaQ8ValueRow(d + 1)][col] = (even_u >> 16) | (odd_u & 0xffff0000u);
+  };
+  emit_pair(lo8.x, hi8.x, d0);
+  emit_pair(lo8.y, hi8.y, d0 + 2);
+  emit_pair(lo8.z, hi8.z, d0 + 4);
+  emit_pair(lo8.w, hi8.w, d0 + 6);
+}
+
 // Packed operands replace hundreds of scalar conversions/loads per WMMA.
 // V is transposed once per token tile, with a padded stride for b128 LDS
 // reads and reduced bank conflicts. No half conversion of the fp32 softmax.
 // LO adds the low halves of q and P (two more WMMAs per product).
 template <bool Dense = false, bool LO = true, int KvLayout = kQsaKvLayoutFp16>
 __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
-  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8, "unsupported QSA KV layout");
+  static_assert(KvLayout == kQsaKvLayoutFp16 || KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1,
+                "unsupported QSA KV layout");
+  constexpr bool kQuantK = (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1);
+  constexpr bool kQuantV = (KvLayout == kQsaKvLayoutQ8 || KvLayout == kQsaKvLayoutQ8Q4_1);
   __shared__ float score[16 * 64], maxima[16], sums[16], scale[16];
   __shared__ __half probability[16][64], residual[LO ? 16 : 1][64], values[256][24];
   const QsaArgs q = a.input;
@@ -141,12 +182,19 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
   __syncthreads();
   for (int start = 0; start < n; start += 64) {
     // Keep the four value loads in flight during QK and the online softmax.
-    QsaQ8ValueTile v[4];
-    if constexpr (KvLayout == kQsaKvLayoutQ8) {
+    using VTile = std::conditional_t<KvLayout == kQsaKvLayoutQ8Q4_1, QsaQ4_1ValueTile, QsaQ8ValueTile>;
+    VTile v[4];
+    if constexpr (kQuantV) {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int idx = start + j * 16 + (lane & 15);
-        v[j] = idx < n ? QsaLoadQ8Values(q, group, Dense ? idx : QsaPosition(q, r, idx)) : QsaQ8ValueTile{};
+        if (idx < n) {
+          const int vpos = Dense ? idx : QsaPosition(q, r, idx);
+          if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) v[j] = QsaLoadQ4_1Values(q, group, vpos);
+          else v[j] = QsaLoadQ8Values(q, group, vpos);
+        } else {
+          v[j] = VTile{};
+        }
       }
     }
     if (wave < 4) {
@@ -156,12 +204,12 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
       const bool valid = Dense ? r + head < q.R : head < kQsaGqa;
       const int pos = index < n ? (Dense ? index : QsaPosition(q, r, index)) : 0;
       F8 high = {}, low = {};
-#pragma clang loop unroll_count(KvLayout == kQsaKvLayoutQ8 ? 4 : 1)
+#pragma clang loop unroll_count(kQuantK ? 4 : 1)
       for (int k = 0; k < 256; k += 16) {
         const H16 ah = valid ? HalfFragment(a.q_hi + qi + k) : H16{};
         H16 b = {};
         if (index < n) {
-          if constexpr (KvLayout == kQsaKvLayoutQ8) b = QsaQ8LoadH16(q.c.k, pos, group, k);
+          if constexpr (kQuantK) b = QsaQ8LoadH16(q.c.k, pos, group, k);
           else b = HalfFragment(q.c.k + ((size_t)pos * 2 + group) * 256 + k);
         }
         high = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah, b, high);
@@ -204,9 +252,11 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
     }
     __syncthreads();
     F8 high[2] = {}, low[2] = {};
-#pragma clang loop unroll_count(KvLayout == kQsaKvLayoutQ8 ? 4 : 1)
+#pragma clang loop unroll_count(kQuantV ? 4 : 1)
     for (int k = 0; k < 64; k += 16) {
-      if constexpr (KvLayout == kQsaKvLayoutQ8) {
+      if constexpr (KvLayout == kQsaKvLayoutQ8Q4_1) {
+        QsaStoreQ4_1Values(values, v[k / 16]);
+      } else if constexpr (KvLayout == kQsaKvLayoutQ8) {
         QsaStoreQ8Values(values, v[k / 16]);
       } else {
 #pragma clang loop unroll(disable)
@@ -221,7 +271,7 @@ __global__ void __launch_bounds__(256) QsaPrefillFlashKernel(QsaPrefill a) {
 #pragma unroll
       for (int part = 0; part < 2; ++part) {
         const int d = wave * 16 + part * 128 + (lane & 15);
-        const H16 b = HalfFragment(values[KvLayout == kQsaKvLayoutQ8 ? QsaQ8ValueRow(d) : d]);
+        const H16 b = HalfFragment(values[kQuantV ? QsaQ8ValueRow(d) : d]);
         high[part] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ah, b, high[part]);
         if constexpr (LO) {
           const H16 al = HalfFragment(residual[lane & 15] + k);
@@ -261,7 +311,8 @@ inline void LaunchQsaFlashSplitLayout(QsaPrefill a, hipStream_t stream) {
 }
 template <bool LO>
 inline void LaunchQsaFlashSplit(QsaPrefill a, hipStream_t stream) {
-  if (a.input.c.kv_layout == kQsaKvLayoutQ8) LaunchQsaFlashSplitLayout<LO, kQsaKvLayoutQ8>(a, stream);
+  if (a.input.c.kv_layout == kQsaKvLayoutQ8Q4_1) LaunchQsaFlashSplitLayout<LO, kQsaKvLayoutQ8Q4_1>(a, stream);
+  else if (a.input.c.kv_layout == kQsaKvLayoutQ8) LaunchQsaFlashSplitLayout<LO, kQsaKvLayoutQ8>(a, stream);
   else LaunchQsaFlashSplitLayout<LO, kQsaKvLayoutFp16>(a, stream);
 }
 inline void LaunchQsaFlash(QsaPrefill a, hipStream_t stream = nullptr) {
@@ -345,16 +396,19 @@ void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool 
     std::fprintf(stderr, "QSA prefill cache rows require 1..2048 rows and sufficient score stride\n");
     std::abort();
   }
-  const bool q8 = q.c.kv_layout == kQsaKvLayoutQ8;
+  const int kvl = q.c.kv_layout;
   if (kv_only) {
     const int units = QsaRawUsesChunk(q.c.raw_slots, q.R) ? 2 * kKvHeads : 2 * kKvHeads + 1;
-    if (q8) QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, true, kQsaKvLayoutQ8><<<dim3(units, q.R), 256, 0, stream>>>(q);
+    if (kvl == kQsaKvLayoutQ8Q4_1) QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, true, kQsaKvLayoutQ8Q4_1><<<dim3(units, q.R), 256, 0, stream>>>(q);
+    else if (kvl == kQsaKvLayoutQ8) QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, true, kQsaKvLayoutQ8><<<dim3(units, q.R), 256, 0, stream>>>(q);
     else QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, true, kQsaKvLayoutFp16><<<dim3(units, q.R), 256, 0, stream>>>(q);
   } else if (cache_units) {
-    if (q8) QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
+    if (kvl == kQsaKvLayoutQ8Q4_1) QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
+    else if (kvl == kQsaKvLayoutQ8) QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
     else QsaPrepKernel<QsaArgs, kQHeads, false, false, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaCacheUnits, q.R), 256, 0, stream>>>(q);
   } else {
-    if (q8) QsaPrepKernel<QsaArgs, 0, false, false, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
+    if (kvl == kQsaKvLayoutQ8Q4_1) QsaPrepKernel<QsaArgs, 0, false, false, kQsaPoolBf16, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
+    else if (kvl == kQsaKvLayoutQ8) QsaPrepKernel<QsaArgs, 0, false, false, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
     else QsaPrepKernel<QsaArgs, 0, false, false, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, q.R), 256, 0, stream>>>(q);
   }
   const int completed = (q.pos0 + q.R) / 4 - q.pos0 / 4;

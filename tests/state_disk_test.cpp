@@ -1941,6 +1941,7 @@ struct KvLayoutSnapshot {
 void QsaKvLayoutStateDiskRoundTrip() {
   assert(StateKvCode(kQsaKvLayoutFp16) == "0.0");
   assert(StateKvCode(kQsaKvLayoutQ8) == "1.1");
+  assert(StateKvCode(kQsaKvLayoutQ8Q4_1) == "1.5");
   Logs logs;
   const auto key = Tokens(40, 29);
   const auto prompt = Tokens(50, 29);
@@ -2015,6 +2016,46 @@ void QsaKvLayoutStateDiskRoundTrip() {
     auto opts = Options("r", logs, "kv-fp16-rt");
     opts.qsa_pool_bf16 = true;
     opts.kv_layout = kQsaKvLayoutQ8;
+    StateDisk<KvLayoutSnapshot> wrong_disk(opts);
+    assert(wrong_disk.Enabled());
+    const auto meta = wrong_disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    const auto st = stage_wait(wrong_disk, *meta);
+    assert(st.state != StageState::Ready);
+    assert(!wrong_disk.Ready(prompt, policy, false, Any).snapshot);
+  }
+  // Round-trip kvl = 5 (hybrid Q8 K / Q4_1 V), then reject reopening with FP16 (0) or Q8 (1).
+  const auto q84_snap = make_snap(kQsaKvLayoutQ8Q4_1, 19);
+  {
+    auto opts = Options("s", logs, "kv-q84-rt");
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = kQsaKvLayoutQ8Q4_1;
+    StateDisk<KvLayoutSnapshot> disk(opts);
+    assert(disk.Enabled());
+    assert(disk.Spill(key, policy, false, false, false, q84_snap, *q84_snap).empty());
+    assert(disk.Drain(kDrainS));
+    const auto meta = disk.Best(prompt, policy, false, Any);
+    assert(meta.has_value());
+    assert(stage_wait(disk, *meta).state == StageState::Ready);
+    const auto ready = disk.Ready(prompt, policy, false, Any);
+    assert(ready.snapshot && ready.snapshot->kv_layout == kQsaKvLayoutQ8Q4_1);
+    assert(ready.snapshot->bytes == q84_snap->bytes);
+  }
+  // Reject reopening kvl = 5 with FP16 (0) or Q8 (1) on separate dirs (a mismatch evicts the stale entry).
+  for (int idx = 0; idx < 2; ++idx) {
+    const char* tag = idx == 0 ? "kv-q84-vs-fp16" : "kv-q84-vs-q8";
+    const int wrong_kvl = idx == 0 ? kQsaKvLayoutFp16 : kQsaKvLayoutQ8;
+    {
+      auto opts = Options(idx == 0 ? "t" : "u", logs, tag);
+      opts.qsa_pool_bf16 = true;
+      opts.kv_layout = kQsaKvLayoutQ8Q4_1;
+      StateDisk<KvLayoutSnapshot> disk(opts);
+      assert(disk.Spill(key, policy, false, false, false, q84_snap, *q84_snap).empty());
+      assert(disk.Drain(kDrainS));
+    }
+    auto opts = Options(idx == 0 ? "t" : "u", logs, tag);
+    opts.qsa_pool_bf16 = true;
+    opts.kv_layout = wrong_kvl;
     StateDisk<KvLayoutSnapshot> wrong_disk(opts);
     assert(wrong_disk.Enabled());
     const auto meta = wrong_disk.Best(prompt, policy, false, Any);

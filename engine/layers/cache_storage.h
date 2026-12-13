@@ -145,11 +145,18 @@ inline bool ResolveQsaPoolBf16(const char* value, bool exact_mode, bool native_f
 }
 
 // Runtime policy for CRUCIBLE_QSA_KV_QUANT:
-//   - kvl = 0 (fp16, default): [ctx][kKvHeads][kHeadDim] FP16 (512 B/head, 1024 B/pos per K or V side).
-//   - kvl = 1 (q8): inline Q8_0 per-32 symmetric int8 + 8 FP16 scales per head (272 B/head, 544 B/pos per side).
+//   - kvl = 0 (fp16, default): [ctx][kKvHeads][kHeadDim] FP16 (512 B/head, 1024 B/pos per K or V side; 2048 total).
+//   - kvl = 1 (q8): inline Q8_0-g32 symmetric int8 + 8 FP16 scales per head (272 B/head, 544 B/pos per side; 1088 total).
+//   - kvl = 5 (q8-q4_1): hybrid Q8_0-g32 K (272 B/head, 544 B/pos) + affine Q4_1-g32 V (160 B/head, 320 B/pos; 864 total).
+//   - Reserved distinct IDs: 2 (q4_0/q4_0), 3 (q4_1/q4_1), 4 (q8/q4_0).
 //   - CRUCIBLE_EXACT=1 forces fp16 (0) unconditionally after validating the value.
 inline constexpr int kQsaKvLayoutFp16 = 0;
 inline constexpr int kQsaKvLayoutQ8 = 1;
+inline constexpr int kQsaKvLayoutQ4_0 = 2;
+inline constexpr int kQsaKvLayoutQ4_1 = 3;
+inline constexpr int kQsaKvLayoutQ8Q4_0 = 4;
+inline constexpr int kQsaKvLayoutQ8Q4_1 = 5;
+
 inline constexpr int kQsaQ8GroupSize = 32;
 inline constexpr int kQsaQ8GroupsPerHead = kHeadDim / kQsaQ8GroupSize;
 inline constexpr size_t kQsaQ8HeadBytes = size_t(kHeadDim) + size_t(kQsaQ8GroupsPerHead) * sizeof(uint16_t);
@@ -158,30 +165,76 @@ static_assert(kHeadDim % kQsaQ8GroupSize == 0);
 static_assert(kQsaQ8HeadBytes == 272 && kQsaQ8HeadBytes % 16 == 0);
 static_assert(kQsaQ8PosBytes == 544 && kQsaQ8PosBytes % 16 == 0);
 
+// Inline affine Q4_1-g32 head layout (160 B/head, 16-byte aligned):
+//   [0..127]  : 128 packed bytes (even channel j in bits 0..3, odd j+1 in bits 4..7)
+//   [128..143]: 8 FP16 scales d = half((max - min) / 15)
+//   [144..159]: 8 FP16 minima m = half(min)
+inline constexpr int kQsaQ4GroupSize = 32;
+inline constexpr int kQsaQ4GroupsPerHead = kHeadDim / kQsaQ4GroupSize;
+inline constexpr size_t kQsaQ4PayloadBytes = size_t(kHeadDim) / 2;
+inline constexpr size_t kQsaQ4_1ScaleOffset = kQsaQ4PayloadBytes;
+inline constexpr size_t kQsaQ4_1MinOffset = kQsaQ4PayloadBytes + size_t(kQsaQ4GroupsPerHead) * sizeof(uint16_t);
+inline constexpr size_t kQsaQ4_1HeadBytes = kQsaQ4_1MinOffset + size_t(kQsaQ4GroupsPerHead) * sizeof(uint16_t);
+inline constexpr size_t kQsaQ4_1PosBytes = size_t(kKvHeads) * kQsaQ4_1HeadBytes;
+static_assert(kHeadDim % kQsaQ4GroupSize == 0);
+static_assert(kQsaQ4PayloadBytes == 128 && kQsaQ4_1ScaleOffset == 128 && kQsaQ4_1MinOffset == 144);
+static_assert(kQsaQ4_1HeadBytes == 160 && kQsaQ4_1HeadBytes % 16 == 0);
+static_assert(kQsaQ4_1PosBytes == 320 && kQsaQ4_1PosBytes % 16 == 0);
+
+struct QsaKvLayoutDesc {
+  int id;
+  size_t k_head_bytes;
+  size_t v_head_bytes;
+  size_t k_pos_bytes;
+  size_t v_pos_bytes;
+  constexpr size_t TotalPosBytes() const noexcept { return k_pos_bytes + v_pos_bytes; }
+};
+
+inline constexpr bool KvqLayoutSupported(int kvl) noexcept {
+  return kvl == kQsaKvLayoutFp16 || kvl == kQsaKvLayoutQ8 || kvl == kQsaKvLayoutQ8Q4_1;
+}
+
+inline QsaKvLayoutDesc KvqLayoutDesc(int kvl) {
+  constexpr size_t kFp16Head = size_t(kHeadDim) * sizeof(uint16_t);
+  constexpr size_t kFp16Pos = size_t(kKvHeads) * kFp16Head;
+  if (kvl == kQsaKvLayoutFp16) return {kQsaKvLayoutFp16, kFp16Head, kFp16Head, kFp16Pos, kFp16Pos};
+  if (kvl == kQsaKvLayoutQ8) return {kQsaKvLayoutQ8, kQsaQ8HeadBytes, kQsaQ8HeadBytes, kQsaQ8PosBytes, kQsaQ8PosBytes};
+  if (kvl == kQsaKvLayoutQ8Q4_1) {
+    return {kQsaKvLayoutQ8Q4_1, kQsaQ8HeadBytes, kQsaQ4_1HeadBytes, kQsaQ8PosBytes, kQsaQ4_1PosBytes};
+  }
+  throw std::invalid_argument("unknown KV layout");
+}
+
 inline int ResolveQsaKvQuant(const char* value, bool exact_mode) {
   const std::string_view v = value ? std::string_view(value) : std::string_view{};
-  if (!v.empty() && v != "fp16" && v != "q8") {
-    throw std::invalid_argument("CRUCIBLE_QSA_KV_QUANT must be fp16 or q8");
+  if (!v.empty() && v != "fp16" && v != "q8" && v != "q8-q4_1") {
+    throw std::invalid_argument("CRUCIBLE_QSA_KV_QUANT must be fp16, q8, or q8-q4_1");
   }
   if (exact_mode) return kQsaKvLayoutFp16;
   if (v == "q8") return kQsaKvLayoutQ8;
+  if (v == "q8-q4_1") return kQsaKvLayoutQ8Q4_1;
   return kQsaKvLayoutFp16;
 }
 
-// The K (and V) bytes of one position in KV layout `kvl` (0: fp16 rows of 512 halves; 1: inline Q8_0-g32, 544 B/pos).
-// The only K/V size formula of a snapshot: a new layout adds its size here (kv-h9-store section 5).
+inline size_t KvqKPositionBytes(int kvl) { return KvqLayoutDesc(kvl).k_pos_bytes; }
+inline size_t KvqVPositionBytes(int kvl) { return KvqLayoutDesc(kvl).v_pos_bytes; }
+inline size_t KvqTotalPositionBytes(int kvl) { return KvqLayoutDesc(kvl).TotalPosBytes(); }
+
+// Legacy symmetric single-side byte helper; rejects asymmetric layouts so callers must split K and V strides.
 inline size_t KvqPositionBytes(int kvl) {
-  if (kvl == kQsaKvLayoutFp16) return size_t(kKvHeads) * kHeadDim * 2;
-  if (kvl == kQsaKvLayoutQ8) return kQsaQ8PosBytes;
-  throw std::invalid_argument("unknown KV layout");
+  const auto d = KvqLayoutDesc(kvl);
+  if (d.k_pos_bytes != d.v_pos_bytes) {
+    throw std::invalid_argument("asymmetric KV layout requires KvqKPositionBytes / KvqVPositionBytes");
+  }
+  return d.k_pos_bytes;
 }
 
 inline std::array<size_t, 4> QsaCacheBytes(int context, bool bounded, bool pool_bf16 = kQsaPoolBf16,
                                            int kv_layout = kQsaKvLayoutFp16) {
   // 1,048,576 = kRopeMaxPositions (engine/runtime/rope_mode.h): the RoPE mode sets the real cap (CheckRopeContext).
   if (context < 1 || context > 1048576) throw std::invalid_argument("QSA cache context is out of range");
-  const size_t kv_pos = KvqPositionBytes(kv_layout);
-  return {size_t(context) * kv_pos, size_t(context) * kv_pos,
+  const auto desc = KvqLayoutDesc(kv_layout);
+  return {size_t(context) * desc.k_pos_bytes, size_t(context) * desc.v_pos_bytes,
           size_t(bounded ? kQsaRawSlots : context) * kQsaRawDim * sizeof(float),
           QsaPoolBytes(context, pool_bf16)};
 }
@@ -227,10 +280,11 @@ struct QsaSnapshotSpan { size_t bytes, unit_rows, unit_bytes; };
 // and the block plan of the NVMe tier (state_blocks.h) both use it, so they cannot disagree.
 inline std::array<QsaSnapshotSpan, 4> QsaSnapshotSpans(int kvl, int raw_slots, size_t rows,
                                                        bool pool_bf16 = kQsaPoolBf16) {
-  const size_t kv = KvqPositionBytes(kvl), pool = QsaPoolTileBytes(pool_bf16);
+  const auto desc = KvqLayoutDesc(kvl);
+  const size_t pool = QsaPoolTileBytes(pool_bf16);
   const size_t raw_unit = raw_slots ? 0 : kQsaRawDim * sizeof(float);
-  return {{{rows * kv, 1, kv},
-           {rows * kv, 1, kv},
+  return {{{rows * desc.k_pos_bytes, 1, desc.k_pos_bytes},
+           {rows * desc.v_pos_bytes, 1, desc.v_pos_bytes},
            {QsaRawSnapshotBytes(raw_slots, rows), raw_slots ? size_t(0) : size_t(1), raw_unit},
            {(rows + 127) / 128 * pool, 128, pool}}};
 }

@@ -360,8 +360,11 @@
 #ifdef CRUCIBLE_QSA_TRACE
     QsaTrace(li, 0);
 #endif
-    const bool q8 = a.c.kv_layout == kQsaKvLayoutQ8;
-    if (q8) {
+    const int kvl = a.c.kv_layout;
+    if (kvl == kQsaKvLayoutQ8Q4_1) {
+      if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+      else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
+    } else if (kvl == kQsaKvLayoutQ8) {
       if (a.c.pool_bf16) QsaPrepKernel<QsaArgs, 0, true, true, true, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
       else QsaPrepKernel<QsaArgs, 0, true, true, false, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, 1), 256>>>(a);
     } else {
@@ -376,7 +379,9 @@
 #ifdef CRUCIBLE_QSA_TRACE
     QsaTrace(li, 2);
 #endif
-    if (q8)
+    if (kvl == kQsaKvLayoutQ8Q4_1)
+      QsaAttnTailKernel<kQsaKvLayoutQ8Q4_1><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
+    else if (kvl == kQsaKvLayoutQ8)
       QsaAttnTailKernel<kQsaKvLayoutQ8><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
     else
       QsaAttnTailKernel<kQsaKvLayoutFp16><<<dim3(kKvHeads, 1, kQsaSplits), kQsaGqa * 32>>>(a, qsa_scratch_, qsa_sync_);
@@ -397,7 +402,9 @@
 #ifdef CRUCIBLE_QSA_TRACE
       QsaTrace(li, 0);
 #endif
-      if (a.c.kv_layout == kQsaKvLayoutQ8)
+      if (a.c.kv_layout == kQsaKvLayoutQ8Q4_1)
+        QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8Q4_1><<<dim3(kQsaPrepUnits, R), 256>>>(a);
+      else if (a.c.kv_layout == kQsaKvLayoutQ8)
         QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutQ8><<<dim3(kQsaPrepUnits, R), 256>>>(a);
       else
         QsaPrepKernel<QsaArgs, 0, false, true, kQsaPoolBf16, false, kQsaKvLayoutFp16><<<dim3(kQsaPrepUnits, R), 256>>>(a);

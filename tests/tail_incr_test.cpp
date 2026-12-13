@@ -677,6 +677,9 @@ void CheckpointPublication() {
   SlotCheckpointIO::Save(donor, buf);
   buf.kv_layout = kQsaKvLayoutQ8;
   check();
+  SlotCheckpointIO::Save(donor, buf);
+  buf.kv_layout = kQsaKvLayoutQ8Q4_1;
+  check();
   for (size_t i = 0; i < SlotCheckpointIO::Spans(donor, n).size(); ++i) {
     SlotCheckpointIO::Save(donor, buf);
     fail_after = int(i);

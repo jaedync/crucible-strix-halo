@@ -286,8 +286,8 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
-            if args.str("kv_cache_dtype").as_deref() == Some("q8") {
-                return Err(m.error("--kv-cache-dtype q8 is only supported for Qwen4 MoE and Flash-Next checkpoints"));
+            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::GLM5NEXT_ENGINE_NAME))));
@@ -307,8 +307,8 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
-            if args.str("kv_cache_dtype").as_deref() == Some("q8") {
-                return Err(m.error("--kv-cache-dtype q8 is only supported for Qwen4 MoE and Flash-Next checkpoints"));
+            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::INKLING2_ENGINE_NAME))));
@@ -328,8 +328,8 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if args.get("lora").str().is_some() {
                 return Err(m.error("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints"));
             }
-            if args.str("kv_cache_dtype").as_deref() == Some("q8") {
-                return Err(m.error("--kv-cache-dtype q8 is only supported for Qwen4 MoE and Flash-Next checkpoints"));
+            if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+                return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
@@ -379,8 +379,8 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
     if args.str("model_name").unwrap_or_default().is_empty() {
         args.set("model_name", Arg::Str(formats::HY4_MODEL_NAME.into()));
     }
-    if args.str("kv_cache_dtype").as_deref() == Some("q8") {
-        return Err(m.error("--kv-cache-dtype q8 is only supported for Qwen4 MoE and Flash-Next checkpoints"));
+    if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
+        return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
     }
     let set = |d: &str| !args.get(d).is_none();
     let refused = [
@@ -1615,20 +1615,22 @@ mod tests {
             if let Some(g) = gen_cfg {
                 std::fs::write(s.0.join("generation_config.json"), g).unwrap();
             }
-            let argv = vec![
-                "crucible-server".into(),
-                s.0.to_string_lossy().into_owned(),
-                "--kv-cache-dtype".into(),
-                "q8".into(),
-            ];
-            let mut startup = super::super::native::NativeStartup::new(argv.clone());
-            let parser = super::super::options::parser("crucible-server", "0.44.13", 80);
-            let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
-            let mut m = Main { s: &mut startup, parser };
-            assert!(
-                hy4_start(&mut m, &mut args).is_err(),
-                "{name}: expected --kv-cache-dtype q8 to be rejected"
-            );
+            for dt in ["q8", "q8-q4_1"] {
+                let argv = vec![
+                    "crucible-server".into(),
+                    s.0.to_string_lossy().into_owned(),
+                    "--kv-cache-dtype".into(),
+                    dt.into(),
+                ];
+                let mut startup = super::super::native::NativeStartup::new(argv.clone());
+                let parser = super::super::options::parser("crucible-server", "0.44.13", 80);
+                let mut args = Args(parser.parse_args(&argv[1..]).expect("parse"));
+                let mut m = Main { s: &mut startup, parser };
+                assert!(
+                    hy4_start(&mut m, &mut args).is_err(),
+                    "{name}: expected --kv-cache-dtype {dt} to be rejected"
+                );
+            }
             // Same config with fp16 must succeed.
             let argv_fp16 = vec![
                 "crucible-server".into(),
@@ -1660,5 +1662,17 @@ mod tests {
         let mut m = Main { s: &mut startup, parser };
         let fam = hy4_start(&mut m, &mut args).expect("qwen4 moe must accept --kv-cache-dtype q8");
         assert_eq!(fam.model, ModelFamily::Qwen4Moe);
+        let argv_q4 = vec![
+            "crucible-server".into(),
+            s_q4.0.to_string_lossy().into_owned(),
+            "--kv-cache-dtype".into(),
+            "q8-q4_1".into(),
+        ];
+        let mut startup_q4 = super::super::native::NativeStartup::new(argv_q4.clone());
+        let parser_q4 = super::super::options::parser("crucible-server", "0.44.13", 80);
+        let mut args_q4 = Args(parser_q4.parse_args(&argv_q4[1..]).expect("parse"));
+        let mut m_q4 = Main { s: &mut startup_q4, parser: parser_q4 };
+        let fam_q4 = hy4_start(&mut m_q4, &mut args_q4).expect("qwen4 moe must accept --kv-cache-dtype q8-q4_1");
+        assert_eq!(fam_q4.model, ModelFamily::Qwen4Moe);
     }
 }

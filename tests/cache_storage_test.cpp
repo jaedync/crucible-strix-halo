@@ -179,17 +179,23 @@ int main() {
   assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, true)) == dummy + 2 * 8192);
   assert(static_cast<const uint8_t*>(QsaPoolTilePtr(dummy, 2, false)) == dummy + 2 * 16384);
 
-  // Runtime CRUCIBLE_QSA_KV_QUANT policy & inline Q8_0-g32 sizing (kvl = 1, 272 B/head, 544 B/pos).
+  // Runtime CRUCIBLE_QSA_KV_QUANT policy & inline Q8_0-g32 / hybrid Q8_0-K + Q4_1-V sizing.
   assert(KvqPositionBytes(kQsaKvLayoutFp16) == 1024);
   assert(KvqPositionBytes(kQsaKvLayoutQ8) == 544);
+  Reject([] { (void)KvqPositionBytes(kQsaKvLayoutQ8Q4_1); });  // asymmetric: must use KvqLayoutDesc
   Reject([] { (void)KvqPositionBytes(2); });
   Reject([] { (void)KvqPositionBytes(-1); });
+  assert(KvqKPositionBytes(kQsaKvLayoutQ8Q4_1) == 544);
+  assert(KvqVPositionBytes(kQsaKvLayoutQ8Q4_1) == 320);
+  assert(KvqTotalPositionBytes(kQsaKvLayoutQ8Q4_1) == 864);
   assert(ResolveQsaKvQuant(nullptr, false) == kQsaKvLayoutFp16);
   assert(ResolveQsaKvQuant("", false) == kQsaKvLayoutFp16);
   assert(ResolveQsaKvQuant("fp16", false) == kQsaKvLayoutFp16);
   assert(ResolveQsaKvQuant("q8", false) == kQsaKvLayoutQ8);
-  assert(ResolveQsaKvQuant("q8", true) == kQsaKvLayoutFp16);  // CRUCIBLE_EXACT=1 forces fp16
-  for (const char* bad : {"fp8", "q4", "int8", "1", "0", "auto", "Q8"}) {
+  assert(ResolveQsaKvQuant("q8-q4_1", false) == kQsaKvLayoutQ8Q4_1);
+  assert(ResolveQsaKvQuant("q8", true) == kQsaKvLayoutFp16);       // CRUCIBLE_EXACT=1 forces fp16
+  assert(ResolveQsaKvQuant("q8-q4_1", true) == kQsaKvLayoutFp16);  // CRUCIBLE_EXACT=1 forces fp16
+  for (const char* bad : {"fp8", "q4", "q4_0", "q8-q4_0", "int8", "1", "0", "auto", "Q8"}) {
     Reject([&] { (void)ResolveQsaKvQuant(bad, false); });
     Reject([&] { (void)ResolveQsaKvQuant(bad, true); });
   }
@@ -201,7 +207,12 @@ int main() {
     setenv("CRUCIBLE_QSA_KV_QUANT", "q8", 1);
     assert(QsaKvLayoutFromEnv() == kQsaKvLayoutFp16);
     ValidateNumericsSwitches();
+    setenv("CRUCIBLE_QSA_KV_QUANT", "q8-q4_1", 1);
+    assert(QsaKvLayoutFromEnv() == kQsaKvLayoutFp16);
+    ValidateNumericsSwitches();
     unsetenv("CRUCIBLE_EXACT");
+    assert(QsaKvLayoutFromEnv() == kQsaKvLayoutQ8Q4_1);
+    setenv("CRUCIBLE_QSA_KV_QUANT", "q8", 1);
     assert(QsaKvLayoutFromEnv() == kQsaKvLayoutQ8);
     unsetenv("CRUCIBLE_QSA_KV_QUANT");
     assert(QsaKvLayoutFromEnv() == kQsaKvLayoutFp16);
@@ -209,15 +220,27 @@ int main() {
   {
     const auto fp16 = QsaCacheBytes(262144, true, false, kQsaKvLayoutFp16);
     const auto q8 = QsaCacheBytes(262144, true, false, kQsaKvLayoutQ8);
+    const auto q84 = QsaCacheBytes(262144, true, false, kQsaKvLayoutQ8Q4_1);
     assert(q8[0] == size_t(262144) * 544 && q8[1] == q8[0]);
+    assert(q84[0] == size_t(262144) * 544 && q84[1] == size_t(262144) * 320);
     assert(q8[2] == fp16[2] && q8[3] == fp16[3]);
+    assert(q84[2] == fp16[2] && q84[3] == fp16[3]);
     assert(QsaSnapshotSpans(kQsaKvLayoutQ8, 16, 256, true)[0].bytes == 256ull * 544);
     assert(QsaSnapshotSpans(kQsaKvLayoutQ8, 16, 256, true)[1].unit_bytes == 544);
+    assert(QsaSnapshotSpans(kQsaKvLayoutQ8Q4_1, 16, 256, true)[0].bytes == 256ull * 544);
+    assert(QsaSnapshotSpans(kQsaKvLayoutQ8Q4_1, 16, 256, true)[0].unit_bytes == 544);
+    assert(QsaSnapshotSpans(kQsaKvLayoutQ8Q4_1, 16, 256, true)[1].bytes == 256ull * 320);
+    assert(QsaSnapshotSpans(kQsaKvLayoutQ8Q4_1, 16, 256, true)[1].unit_bytes == 320);
+    assert(ServeQsaCacheBytes(262144, true, 37120, 0, true, kQsaKvLayoutQ8Q4_1) <
+           ServeQsaCacheBytes(262144, true, 37120, 0, true, kQsaKvLayoutQ8));
     assert(ServeQsaCacheBytes(262144, true, 37120, 0, true, kQsaKvLayoutQ8) <
            ServeQsaCacheBytes(262144, true, 37120, 0, true, kQsaKvLayoutFp16));
     assert(MissingMtpCacheBytes(37120, true, false, true, kQsaKvLayoutQ8) ==
            QsaSequenceCacheBytes(262144, true, true, 37120, 0, true, kQsaKvLayoutQ8) -
                QsaSequenceCacheBytes(262144, true, false, 37120, 0, true, kQsaKvLayoutQ8));
+    assert(MissingMtpCacheBytes(37120, true, false, true, kQsaKvLayoutQ8Q4_1) ==
+           QsaSequenceCacheBytes(262144, true, true, 37120, 0, true, kQsaKvLayoutQ8Q4_1) -
+               QsaSequenceCacheBytes(262144, true, false, 37120, 0, true, kQsaKvLayoutQ8Q4_1));
   }
 
   AllocationTest(); ReleaseFailureTest(); LifetimeTest();

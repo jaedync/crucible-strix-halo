@@ -277,9 +277,12 @@ class Engine {
     if (compact_state_)
       std::fprintf(stderr, "sequence storage: CRUCIBLE_COMPACT_STATE=1 raw_slots=%d mtp=lazy logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    kQsaRawSlots, SequenceState::Bytes(ctx_, true, false, mtp_rows_, 0, 0, qsa_pool_bf16_, qsa_kv_layout_), SequenceState::FixedBytes());
-    if (qsa_kv_layout_ == kQsaKvLayoutQ8)
-      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=q8 layout=1 head_bytes=%zu pos_bytes=%zu\n",
-                   kQsaQ8HeadBytes, kQsaQ8PosBytes);
+    if (qsa_kv_layout_ != kQsaKvLayoutFp16) {
+      const auto kvd = KvqLayoutDesc(qsa_kv_layout_);
+      const char* lbl = qsa_kv_layout_ == kQsaKvLayoutQ8Q4_1 ? "q8-q4_1" : "q8";
+      std::fprintf(stderr, "qsa kv cache: CRUCIBLE_QSA_KV_QUANT=%s layout=%d k_head=%zu v_head=%zu pos_bytes=%zu\n",
+                   lbl, qsa_kv_layout_, kvd.k_head_bytes, kvd.v_head_bytes, kvd.TotalPosBytes());
+    }
     if (loop_loaded_)
       std::fprintf(stderr, "looped sequence storage: extra_gdn=%d extra_qsa=%d pooled_banks=%d loop_ctx=%d logical_state_bytes=%zu fixed_state_bytes=%zu\n",
                    SlotLoopExtraGdn(), SlotLoopExtraQsa(), loop_pool_banks_, LoopContext(),
@@ -631,7 +634,7 @@ class Engine {
       if (p.kind == "hidden") at = H + (size_t)r * ldh;
       else if (p.kind == "kv") {
         const auto& c = s.qc.at(p.layer);
-        at = c.kv_layout == kQsaKvLayoutQ8
+        at = (c.kv_layout == kQsaKvLayoutQ8 || c.kv_layout == kQsaKvLayoutQ8Q4_1)
                  ? static_cast<void*>(reinterpret_cast<uint8_t*>(c.k) + (size_t)p.pos * kQsaQ8PosBytes + kHeadDim)
                  : static_cast<void*>(c.k + (size_t)p.pos * 512);
       }
@@ -3687,9 +3690,9 @@ class Engine {
     std::vector<DeviceSpan> Spans() const {
       std::vector<DeviceSpan> spans;
       for (const auto& c : qsa) {
-        const size_t kv_bytes = size_t(bank_ctx) * KvqPositionBytes(c.kv_layout);
-        spans.push_back({c.k, kv_bytes});
-        spans.push_back({c.v, kv_bytes});
+        const auto kv_desc = KvqLayoutDesc(c.kv_layout);
+        spans.push_back({c.k, size_t(bank_ctx) * kv_desc.k_pos_bytes});
+        spans.push_back({c.v, size_t(bank_ctx) * kv_desc.v_pos_bytes});
         spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : bank_ctx) * 128 * sizeof(float)});
         spans.push_back({c.ik_pool, QsaPoolBytes(bank_ctx, c.pool_bf16)});
       }
@@ -3933,7 +3936,7 @@ class Engine {
     std::vector<DeviceSpan> added;
     if (!loop_loaded_ || loop_pool_banks_ <= 0 || !loop_banks_.empty()) return added;
     const int bctx = LoopBankContext();
-    const size_t kv_pos_bytes = KvqPositionBytes(qsa_kv_layout_);
+    const auto kv_desc = KvqLayoutDesc(qsa_kv_layout_);
     loop_banks_.reserve(size_t(loop_pool_banks_));
     for (int b = 0; b < loop_pool_banks_; ++b) {
       LoopPassBankStorage bank;
@@ -3941,8 +3944,8 @@ class Engine {
       for (int l = loop_cfg_.core_start; l < loop_cfg_.core_end; ++l) {
         if (IsQsa(l)) {
           QsaCache c{};
-          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_pos_bytes));
-          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_pos_bytes));
+          c.k = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.k_pos_bytes));
+          c.v = reinterpret_cast<__half*>(crucible::Zeros<uint8_t>(size_t(bctx) * kv_desc.v_pos_bytes));
           c.raw_slots = compact_state_ ? kQsaRawSlots : 0;
           c.ik_raw = crucible::Zeros<float>(size_t(c.raw_slots ? c.raw_slots : bctx) * 128);
           c.ik_pool = reinterpret_cast<QsaPoolElem*>(crucible::Zeros<uint8_t>(QsaPoolBytes(bctx, qsa_pool_bf16_)));

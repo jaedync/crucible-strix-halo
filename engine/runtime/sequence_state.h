@@ -91,9 +91,9 @@ struct SequenceState {
     std::vector<DeviceSpan> spans;
     for (const auto& [l, c] : qc) {
       const int rows = l == kLayers ? mtp_capacity : (l >= kAddonLoopStateBase && borrowed_loop_ctx > 0 ? borrowed_loop_ctx : ctx);
-      const size_t kv_bytes = (size_t)rows * KvqPositionBytes(c.kv_layout);
-      spans.push_back({c.k, kv_bytes});
-      spans.push_back({c.v, kv_bytes});
+      const auto kv_desc = KvqLayoutDesc(c.kv_layout);
+      spans.push_back({c.k, (size_t)rows * kv_desc.k_pos_bytes});
+      spans.push_back({c.v, (size_t)rows * kv_desc.v_pos_bytes});
       spans.push_back({c.ik_raw, size_t(c.raw_slots ? c.raw_slots : rows) * 128 * sizeof(float)});
       spans.push_back({c.ik_pool, QsaPoolBytes(rows, c.pool_bf16)});
     }
@@ -106,14 +106,14 @@ struct SequenceState {
                 bool pool_bf16 = kQsaPoolBf16, int kv_layout = kQsaKvLayoutFp16)
       : capacity(ctx), mtp_capacity(MtpCapacity(ctx, mtp_rows)), compact_state(compact),
         qsa_pool_bf16(pool_bf16), qsa_kv_layout(kv_layout) {
-    const size_t kv_pos_bytes = KvqPositionBytes(kv_layout);
+    const auto kv_desc = KvqLayoutDesc(kv_layout);
     for (int l = 0; l <= kLayers; ++l) {
       if (l == kLayers && compact) continue;
       if (l == kLayers || model.L[l].attn) {
         const int rows = l == kLayers ? mtp_capacity : ctx;
         QsaCache& c = qc[l];
-        c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_pos_bytes));
-        c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_pos_bytes));
+        c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.k_pos_bytes));
+        c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.v_pos_bytes));
         c.raw_slots = compact ? kQsaRawSlots : 0;
         c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : rows) * 128);
         c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(rows, pool_bf16)));
@@ -129,8 +129,8 @@ struct SequenceState {
     for (const auto& [state_id, is_qsa] : extra_layers) {
       if (is_qsa) {
         QsaCache& c = qc[state_id];
-        c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)ctx * kv_pos_bytes));
-        c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)ctx * kv_pos_bytes));
+        c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)ctx * kv_desc.k_pos_bytes));
+        c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)ctx * kv_desc.v_pos_bytes));
         c.raw_slots = compact ? kQsaRawSlots : 0;
         c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : ctx) * 128);
         c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(ctx, pool_bf16)));

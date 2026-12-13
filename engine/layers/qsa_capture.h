@@ -41,24 +41,37 @@ inline void QsaWritePoolCapture(const std::string& name, const QsaPoolElem* devi
   }
 }
 
-// K or V cache of n positions as FP16 [n][kKvHeads][kHeadDim], dequantizing inline Q8_0-g32 on host when needed.
-inline void QsaWriteKvCapture(const std::string& name, const __half* device, int n, int kv_layout) {
+// K or V cache of n positions as FP16 [n][kKvHeads][kHeadDim], dequantizing Q8_0-g32 or Q4_1-g32 on host when needed.
+inline void QsaWriteKvCapture(const std::string& name, const __half* device, int n, int kv_layout, bool is_v = false) {
   if (kv_layout == kQsaKvLayoutFp16) {
     QsaWriteCapture(name, device, (size_t)n * kKvHeads * kHeadDim);
     return;
   }
-  const size_t raw_bytes = (size_t)n * KvqPositionBytes(kv_layout);
+  const auto desc = KvqLayoutDesc(kv_layout);
+  const bool q4_1 = is_v && kv_layout == kQsaKvLayoutQ8Q4_1;
+  const size_t pos_bytes = is_v ? desc.v_pos_bytes : desc.k_pos_bytes;
+  const size_t head_bytes = is_v ? desc.v_head_bytes : desc.k_head_bytes;
+  const size_t raw_bytes = (size_t)n * pos_bytes;
   std::vector<uint8_t> raw(raw_bytes);
   HIP_OK(hipMemcpy(raw.data(), device, raw_bytes, hipMemcpyDeviceToHost));
   std::vector<__half> out((size_t)n * kKvHeads * kHeadDim);
   for (int p = 0; p < n; ++p) {
     for (int g = 0; g < kKvHeads; ++g) {
-      const uint8_t* head = raw.data() + ((size_t)p * kKvHeads + g) * kQsaQ8HeadBytes;
-      const auto* q = reinterpret_cast<const int8_t*>(head);
-      const auto* scales = reinterpret_cast<const __half*>(head + kHeadDim);
+      const uint8_t* head = raw.data() + ((size_t)p * kKvHeads + g) * head_bytes;
       __half* dst = out.data() + ((size_t)p * kKvHeads + g) * kHeadDim;
-      for (int d = 0; d < kHeadDim; ++d) {
-        dst[d] = __float2half(static_cast<float>(q[d]) * __half2float(scales[d >> 5]));
+      if (q4_1) {
+        const auto* scales = reinterpret_cast<const __half*>(head + kQsaQ4_1ScaleOffset);
+        const auto* mins = reinterpret_cast<const __half*>(head + kQsaQ4_1MinOffset);
+        for (int d = 0; d < kHeadDim; ++d) {
+          const int q = (int(head[d >> 1]) >> ((d & 1) * 4)) & 15;
+          dst[d] = __float2half(std::fma(static_cast<float>(q), __half2float(scales[d >> 5]), __half2float(mins[d >> 5])));
+        }
+      } else {
+        const auto* q = reinterpret_cast<const int8_t*>(head);
+        const auto* scales = reinterpret_cast<const __half*>(head + kHeadDim);
+        for (int d = 0; d < kHeadDim; ++d) {
+          dst[d] = __float2half(static_cast<float>(q[d]) * __half2float(scales[d >> 5]));
+        }
       }
     }
   }
@@ -100,8 +113,8 @@ inline void CaptureQsa(const QsaArgs& a, int layer, bool q_normed = true) {
   QsaWriteCapture(prefix+".q.f32",a.q,(size_t)a.R*kQsaQWidth);
   QsaWriteCapture(prefix+".idx.f32",a.idx,(size_t)a.R*kQsaIdxWidth);
   QsaWritePoolCapture(prefix+".pool.f32",a.c.ik_pool,n,a.c.pool_bf16);
-  QsaWriteKvCapture(prefix+".k.f16",a.c.k,n,a.c.kv_layout);
-  QsaWriteKvCapture(prefix+".v.f16",a.c.v,n,a.c.kv_layout);
+  QsaWriteKvCapture(prefix+".k.f16",a.c.k,n,a.c.kv_layout,false);
+  QsaWriteKvCapture(prefix+".v.f16",a.c.v,n,a.c.kv_layout,true);
   QsaWriteCapture(prefix+".sel.i32",a.sel,(size_t)a.R*512);
   QsaWriteCapture(prefix+".nsel.i32",a.nsel,a.R);
   QsaWriteCapture(prefix+".suh.f16",a.suh_o,kQsaOutWidth);

@@ -68,9 +68,9 @@ struct ConversationStateIO {
     const auto mtp = std::find_if(held.qsa_layout.begin(), held.qsa_layout.end(),
                                   [](const auto& item) { return item.first == kLayers; });
     const size_t mpos = size_t(std::max(held.resume.mpos, 0));
-    const size_t state_kv_pos = KvqPositionBytes(StateKvLayout(state));
+    const auto state_kv = KvqLayoutDesc(StateKvLayout(state));
     const size_t mtp_bytes = (mtp != held.qsa_layout.end())
-                                 ? (2 * mpos * state_kv_pos + QsaRawSnapshotBytes(mtp->second, mpos) +
+                                 ? (mpos * state_kv.TotalPosBytes() + QsaRawSnapshotBytes(mtp->second, mpos) +
                                     (mpos ? QsaPoolBytes(int(mpos), StatePoolBf16(state)) : 0))
                                  : 0;
     bool mtp_accounted = (mtp == held.qsa_layout.end());
@@ -84,14 +84,16 @@ struct ConversationStateIO {
       }
       if (l == kLayers) continue;
       const bool bf16 = CachePoolBf16(c);
-      const size_t kv_pos = KvqPositionBytes(CacheKvLayout(c));
-      const size_t kv = held_rows * kv_pos, raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
+      const auto kv_desc = KvqLayoutDesc(CacheKvLayout(c));
+      const size_t k_held = held_rows * kv_desc.k_pos_bytes;
+      const size_t v_held = held_rows * kv_desc.v_pos_bytes;
+      const size_t raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
       const size_t pool = QsaPoolBytes(int(held_rows), bf16);
-      shared.push_back({c.k, offset, rows * kv_pos});
-      shared.push_back({c.v, offset + kv, rows * kv_pos});
-      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + 2 * kv, QsaRawSnapshotBytes(0, rows)});
-      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolBytes(int(rows), bf16)});
-      offset += 2 * kv + raw + pool;
+      shared.push_back({c.k, offset, rows * kv_desc.k_pos_bytes});
+      shared.push_back({c.v, offset + k_held, rows * kv_desc.v_pos_bytes});
+      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + k_held + v_held, QsaRawSnapshotBytes(0, rows)});
+      shared.push_back({c.ik_pool, offset + k_held + v_held + raw, QsaPoolBytes(int(rows), bf16)});
+      offset += k_held + v_held + raw + pool;
     }
     // The rest of the base: trailing MTP rows (when no looped QSA layers >= kLayers exist) and the two stacks.
     if (!mtp_accounted) offset += mtp_bytes;
@@ -171,7 +173,7 @@ struct ConversationStateIO {
   }
   // The MTP rows that a restore allocates the MTP cache for (the snapshot holds them; the stream does not yet).
   static size_t MtpBytes(const SequenceState& state, size_t n) {
-    return 2 * n * KvqPositionBytes(StateKvLayout(state)) +
+    return n * KvqTotalPositionBytes(StateKvLayout(state)) +
            QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) +
            QsaPoolBytes(int(n), StatePoolBf16(state));
   }
