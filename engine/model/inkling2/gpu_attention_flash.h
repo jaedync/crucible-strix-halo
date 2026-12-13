@@ -118,12 +118,21 @@ inline constexpr int kFlashRounded = 4;
 template <int G, int Prec, bool Bf16>
 struct FlashSmem {
   static constexpr bool kScoreLo = Prec != kFlashPlain && Prec != kFlashRounded, kValueLo = Prec == kFlashFull;
-  uint16_t k[kFlashBn][kFlashHd];                                  // 8,192 B, 8-element chunks XOR (row & 7)
-  uint16_t vt[kFlashHd][kFlashBn + 8];                             // 10,240 B, V transposed
+  // For prefill kFlashRounded (no score_lo/value_lo), overlapping K and V^T keeps total LDS <= 32 KiB (2 WGs/CU).
+  static constexpr bool kOverlapKv = (Prec == kFlashRounded);
+  union {
+    uint16_t k[kFlashBn][kFlashHd];                                // 8,192 B, 8-element chunks XOR (row & 7)
+    uint16_t vt_ov[kOverlapKv ? kFlashHd : 1][kFlashBn + 8];       // 10,240 B when overlapped
+  };
+  uint16_t vt_sep[kOverlapKv ? 1 : kFlashHd][kFlashBn + 8];        // 10,240 B when separate
   uint16_t k_lo[kScoreLo ? kFlashBn : 1][kFlashHd];                // 8,192 B
   uint16_t q_lo[G][kFlashBq][kFlashHd + 8];                        // 13,056 B for G = 3 (q_lo, or q_hi when !kScoreLo)
   uint16_t vt_lo[kValueLo ? kFlashHd : 1][kFlashBn + 8];           // 10,240 B
   float rel[G][kFlashBq][16];                                       // 3,072 B, clipped rel row of each query
+  __device__ __forceinline__ uint16_t* VtRow(int d) {
+    if constexpr (kOverlapKv) return vt_ov[d];
+    else return vt_sep[d];
+  }
 };
 
 inline int SplitCount(const Inkling2DeviceWorkspace& ws, int n, int pos0) {
@@ -248,17 +257,15 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
         const int64_t off = row * kv_dim + int64_t(kvh) * HD + c4 * 4;
         kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
-        vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+        if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
+          vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+        }
       }
-      uint16_t kh[4], kl[4], vh[4], vl[4];
+      uint16_t kh[4], kl[4];
       FlashSplit<Bf16>(kv.x, kh[0], kl[0]);
       FlashSplit<Bf16>(kv.y, kh[1], kl[1]);
       FlashSplit<Bf16>(kv.z, kh[2], kl[2]);
       FlashSplit<Bf16>(kv.w, kh[3], kl[3]);
-      FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
-      FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
-      FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
-      FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
       const int sc = (c4 >> 1) ^ (kk & 7);
       *reinterpret_cast<uint2*>(&sm.k[kk][sc * 8 + (c4 & 1) * 4]) =
           make_uint2(FlashPack(kh[0], kh[1]), FlashPack(kh[2], kh[3]));
@@ -266,10 +273,17 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
         *reinterpret_cast<uint2*>(&sm.k_lo[kk][sc * 8 + (c4 & 1) * 4]) =
             make_uint2(FlashPack(kl[0], kl[1]), FlashPack(kl[2], kl[3]));
       }
+      if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
+        uint16_t vh[4], vl[4];
+        FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
+        FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
+        FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
+        FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        sm.vt[c4 * 4 + e][kk] = vh[e];
-        if constexpr (kValueLo) sm.vt_lo[c4 * 4 + e][kk] = vl[e];
+        for (int e = 0; e < 4; ++e) {
+          sm.VtRow(c4 * 4 + e)[kk] = vh[e];
+          if constexpr (kValueLo) sm.vt_lo[c4 * 4 + e][kk] = vl[e];
+        }
       }
     }
     if (need_bias) {
@@ -376,6 +390,30 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     l_run = l_run * alpha + p_sum;
     m_run = m_new;
 
+    if constexpr (FlashSmem<G, Prec, Bf16>::kOverlapKv) {
+      __syncthreads();  // sm.k is dead after S = K Q^T; reuse its LDS for V^T.
+#pragma clang loop unroll_count(1)
+      for (int i = tid; i < BN * (HD / 4); i += NT) {
+        const int kk = i >> 5, c4 = i & 31;
+        const int pk = k0 + kk;
+        float4 vv = make_float4(0, 0, 0, 0);
+        if (pk <= range.k_max) {
+          bool from_chunk = false;
+          const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
+          const int64_t off = row * kv_dim + int64_t(kvh) * HD + c4 * 4;
+          vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+        }
+        uint16_t vh[4], vl[4];
+        FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
+        FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
+        FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
+        FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) sm.VtRow(c4 * 4 + e)[kk] = vh[e];
+      }
+      __syncthreads();
+    }
+
     // O^T[dim][query] = alpha * O^T + V^T P^T.
 #pragma unroll
     for (int dt = 0; dt < HD / 16; ++dt) {
@@ -387,7 +425,7 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
         __builtin_amdgcn_sched_barrier(0);
-        const FlashU8 vf = FlashLoad16(&sm.vt[d][mt * 16]);
+        const FlashU8 vf = FlashLoad16(&sm.VtRow(d)[mt * 16]);
         if constexpr (kProbLo) tile = FlashMma<kPvBf16>(vf, pl[mt], tile);
         if constexpr (kValueLo) {
           tile = FlashMma<kPvBf16>(FlashLoad16(&sm.vt_lo[d][mt * 16]), pf[mt], tile);

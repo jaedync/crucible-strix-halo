@@ -422,7 +422,7 @@ struct ExpertGroup {
   int expert, first, rows;
 };
 
-inline constexpr int kMaxGroupedSlots = 4096;
+inline constexpr int kMaxGroupedSlots = 16384;
 
 #if defined(__HIPCC__)
 __host__ __device__
