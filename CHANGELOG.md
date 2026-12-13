@@ -3,6 +3,28 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.18 (2026-12-13)
+
+Release v0.44.18 delivers the Inkling 2 Mini Wave 2 decode roofline pass (`159.71 tok/s` `B=8` default OpenAI sampled, `155.97 tok/s` `B=8` greedy, `103.58 tok/s` `B=1` `--dflash` with `142.16 tok/s` math, and `49.84 tok/s` `B=1` AR, `119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2), folds all `v0.44.17` review follow-ups and GPU parity tests, and updates `test_glm5next_gpu_parity.hip` to `Glm5NextExl3DecodeWmmaKernel<6>`.
+
+### Inkling 2 Mini Wave 2 split-K `B=8` projections, fused MoE post-conv, DFlash prefetch, and single-launch 2D rollback (`engine/model/inkling2/`)
+
+- Added `InklingProjectionSplit8Kernel` and `InklingProjectionSplit8ReduceKernel` (`S=2` `qkvrg`, `S=4` `wo`, gated off under `CRUCIBLE_EXACT=1`) to cut `B=8` dynamic LDS (`48 -> 12 KiB` `wo`, `36 -> 18 KiB` `qkvrg`) and lift occupancy from 1 to 2 workgroups per CU on both `B=8` AR and `B=1` `--dflash`.
+- Fused MoE weighted sum with post-MLP ShortConv and residual on both multi-slot (`InklingMoeWeightedSumPostConvSlotsKernel`, eliminating 48 launches/step) and solo `B=1` AR (`InklingMoeWeightedSumPostConv1Kernel`, `11` VGPRs, eliminating 48 launches/token and the `ws.o_lin` DRAM round-trip, bit-exact).
+- Parallelized `InklingMsgGateApplyFastBf16Kernel` across 4 waves (`kBatch=4`), applied decode-only non-temporal weight loads across `MsgGateDown`, `MsgGateApply`, and `RouterScores`, added 2-stage prefetch plus `LoadNT` and `float4` loads in `DFlashWmma16Kernel` (`LoadNT` in `DFlashBf16LinearKernel`), cached AttnRes query in registers (`hidden <= 3072`) with `float4` stores in `DevAttnResMixFused`, and replaced `hipMemcpy2DAsync` in `Inkling2DeviceRollbackBuffer::CopySnapshot` with single-launch ODR-safe `InklingCopyStrided2DKernel<0>` (`10` VGPRs, 16-byte alignment guarded).
+- Folded `v0.44.17` review follow-ups: 32-thread `__launch_bounds__(32)` `InklingProjectionSplit1ReduceKernel`, slot-count and null-partial/alignment guards, and new GPU unit tests for `Split1`/`Split8` and `InklingAttnGatedSlotsKernel<true>` (`head_dim=128`).
+- Live 2-round interleaved ABBA vs shipped `v0.44.17` on `Inkling-2-Mini` SAGE EXL3 `4.09 bpw` (ROCm 10.2, `performance` profile):
+  - `B=1` `--dflash` (`spec=7`, math + code): `101.41 -> 103.58 tok/s` (`+2.14%`; math `137.91 -> 142.16 tok/s`, `+3.08%`).
+  - `B=8` default OpenAI sampled (`T=1.0`, no `"spec"`): `156.57 -> 159.71 tok/s` (`+2.01%`).
+  - `B=8` default OpenAI greedy (no `"spec"`): `153.42 -> 155.97 tok/s` (`+1.67%`).
+  - `B=1` AR greedy (`spec=0`): `49.27 -> 49.84 tok/s` (`+1.16%`).
+  - Cold prefill: `4K` `815.01 -> 814.90` (`-0.01%`), `16K` `750.21 -> 751.29` (`+0.14%`), `32K` `675.68 -> 676.84` (`+0.17%`).
+- Verified with `119/119` zero-spill Inkling 2 kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity against `v0.44.17`, `4/4` Inkling 2 GPU tests, and `8` ASan+UBSan CPU tests.
+
+### GLM-5.3-Flash GPU parity test fix (`tests/glm5next/test_glm5next_gpu_parity.hip`)
+
+- Updated the stale `Glm5NextExl3DecodeWmmaK6Kernel` symbol in `tests/glm5next/test_glm5next_gpu_parity.hip` to `(Glm5NextExl3DecodeWmmaKernel<6>)` so the GLM-5.3-Flash GPU parity binary compiles and passes cleanly (`191/191` zero-spill kernels).
+
 ## v0.44.17 (2026-12-13)
 
 Release v0.44.17 lifts Inkling 2 Mini `SAGE 4.09 bpw` multi-slot OpenAI decode by `+19.2%` to `+19.3%` over `v0.44.16` (`153.43 tok/s` greedy and `156.32 tok/s` `T=1.0` at `B=8`) and pushes solo `--dflash` past `100 tok/s` (`101.45 tok/s`, `+2.85%`) with `107/107` zero-spill kernels across both ROCm 10.2 and ROCm 7.2 and `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity.
