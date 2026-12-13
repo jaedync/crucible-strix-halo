@@ -322,7 +322,7 @@ int main() {
   }
   // H1 regression: all-NaN draft logits must sanitize missing candidate IDs instead of OOB faulting in DFlashLatticeKernel.
   {
-    HIP_OK(hipMemsetAsync(d_logits, 0xFF, logits.size() * sizeof(float), s));
+    HIP_OK(hipMemsetAsync(d_logits, 0xFF, size_t(P) * size_t(g.unpadded_vocab) * sizeof(float), s));
     DFlashTopKChunkKernel<<<dim3(kDFlashTopKChunks, P), 256, 0, s>>>(d_logits, g.unpadded_vocab, g.unpadded_vocab, K,
                                                                       d_tmp_ids, d_tmp_vals);
     DFlashTopKMergeKernel<<<P, 256, 0, s>>>(d_tmp_ids, d_tmp_vals, K, d_cand, d_unary);

@@ -86,8 +86,9 @@ struct Inkling2DFlashGeometry {
     for (int i = num_taps; i < kDFlashMaxTaps; ++i) {
       if (target_layer_ids[size_t(i)] != 0) return false;
     }
-    if (!(rms_norm_eps > 0.0f) || !std::isfinite(rms_norm_eps) || !(rope_theta > 0.0f) || !std::isfinite(rope_theta) ||
-        !(final_logit_softcap > 0.0f) || !std::isfinite(final_logit_softcap)) {
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    if (!(rms_norm_eps > 0.0f && rms_norm_eps < kInf) || !(rope_theta > 0.0f && rope_theta < kInf) ||
+        !(final_logit_softcap > 0.0f && final_logit_softcap < kInf)) {
       return false;
     }
     return max_context > 0;
