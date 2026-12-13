@@ -177,6 +177,12 @@ static void TestConfig() {
   CHECK_THROWS(ParseDFlashConfigText(Replace(up, "\"rope_type\": \"default\"", "\"rope_type\": \"yarn\""),
                                      kInkling2Mini));
   CHECK_THROWS(ParseDFlashConfigText(up, kInkling2Tiny));
+  // A second field must not replace a conflicting description of the same tensor.
+  for (const char* field : {R"("dtype":"F16")", R"("shape":[2])", R"("data_offsets":[2,4])"}) {
+    const std::string json = std::string(R"({"x":{)") + field +
+        R"(,"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})";
+    CHECK_THROWS(ParseDFlashSafetensorsHeader(json, json.size(), 8 + json.size() + 2, "duplicate"));
+  }
   // Overflow and size-cap hardening checks.
   CHECK_THROWS(DFlashElems({4294967296LL, 4294967296LL}));
   CHECK_THROWS(ParseDFlashSafetensorsHeader("{}", std::numeric_limits<uint64_t>::max(), 16, "overflow"));

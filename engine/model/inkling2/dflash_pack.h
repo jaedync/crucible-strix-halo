@@ -103,6 +103,8 @@ inline DFlashSafetensorsHeader ParseDFlashSafetensorsHeader(const std::string& j
     while (!s.Peek('}')) {
       const std::string k = s.Str();
       s.Expect(':');
+      if ((k == "dtype" && have_dtype) || (k == "shape" && have_shape) || (k == "data_offsets" && have_off))
+        throw std::runtime_error("inkling2 dflash: duplicate tensor field " + k + " on " + name);
       if (k == "dtype") { ti.dtype = s.Str(); have_dtype = true; }
       else if (k == "shape") { ti.shape = s.IntArray(); have_shape = true; }
       else if (k == "data_offsets") { off = s.IntArray(); have_off = true; }
