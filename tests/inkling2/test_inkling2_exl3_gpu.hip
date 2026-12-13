@@ -118,6 +118,7 @@ void TestUpload(const fs::path& dir, bool hybrid) {
   g.head_dim = 64;
   g.d_rel = 32;
   g.moe_inter = 128;
+  g.max_context = 128;
   auto tensors = BuildSyntheticExl3Pack(g, true, 128);
   const std::string loop = "model.llm.layers." + std::to_string(g.loop_start) + ".";
   tensors.at(loop + "mlp.gate.weight").dtype = "BF16";
@@ -244,6 +245,36 @@ void TestUpload(const fs::path& dir, bool hybrid) {
       }
     }
   }
+  // End-to-end wide prefill (n_tokens = 65 >= 64, bf16_act_rounding = true) exercises
+  // LaunchExl3Wmma128Projections, LaunchExl3Wmma128Routed, and InklingMoeGroupWmmaKernel vs serial R=1.
+  if (!hybrid) {
+    constexpr int kWideN = 65;
+    std::vector<int> wide_prompt(kWideN);
+    for (int i = 0; i < kWideN; ++i) wide_prompt[i] = prompt[size_t(i) % prompt.size()];
+    ink::Inkling2DeviceWorkspace wide_ws(g, kWideN, kWideN);
+    ink::Inkling2DeviceState st_bulk(g, g.max_context), st_serial(g, g.max_context);
+    const auto bulk_logits = ink::ForwardTokensGpu(dw, wide_prompt, st_bulk, wide_ws, true);
+    std::vector<float> serial_logits;
+    serial_logits.reserve(bulk_logits.size());
+    for (int tok : wide_prompt) {
+      const auto row = ink::ForwardTokensGpu(dw, {tok}, st_serial, wide_ws, true);
+      serial_logits.insert(serial_logits.end(), row.begin(), row.end());
+    }
+    assert(bulk_logits.size() == serial_logits.size() && st_bulk.pos == kWideN && st_serial.pos == kWideN);
+    double sum_sq_diff = 0.0, sum_sq_ref = 0.0;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < bulk_logits.size(); ++i) {
+      assert(std::isfinite(bulk_logits[i]) && std::isfinite(serial_logits[i]));
+      const float diff = std::fabs(bulk_logits[i] - serial_logits[i]);
+      max_abs = std::max(max_abs, diff);
+      sum_sq_diff += double(diff) * double(diff);
+      sum_sq_ref += double(serial_logits[i]) * double(serial_logits[i]);
+    }
+    const double rel_l2 = std::sqrt(sum_sq_diff / std::max(sum_sq_ref, 1e-12));
+    assert(rel_l2 < 2e-2 && max_abs < 0.25f);
+    std::printf("PASS: End-to-end EXL3 prefill parity (n_tokens=%d, WMMA128 vs R=1) rel_l2=%.3e max_abs=%.3e\n",
+                kWideN, rel_l2, max_abs);
+  }
 }
 }  // namespace
 
@@ -340,6 +371,166 @@ void TestSplitProjectionKernels(const fs::path& dir) {
   std::puts("PASS: TestSplitProjectionKernels (Split1 S=4 and Split8 S=2,4 + null-partial guards)");
 }
 
+// Exercise LaunchExl3Wmma128Projections and LaunchExl3Wmma128Routed across K=2..8, tail row counts,
+// poisoned scratch/output buffers, and fail-closed invalid-argument checks.
+void TestWmma128ProjectionAndRoutedParity() {
+  constexpr int kIn = 256;
+  constexpr int kOut = 256;
+  constexpr int kMaxRows = 145;
+  std::map<std::string, RawTensor> tensors;
+  for (int k = 2; k <= 8; ++k) {
+    AddExl3Linear(tensors, "p_k" + std::to_string(k), kIn, kOut, k);
+    AddExl3Linear(tensors, "g_k" + std::to_string(k), kIn, kOut, k);
+    AddExl3Linear(tensors, "u_k" + std::to_string(k), kIn, kOut, k);
+    AddExl3Linear(tensors, "d_k" + std::to_string(k), kIn, kOut, k);
+  }
+  std::mt19937 rng(913);
+  for (auto& [name, t] : tensors) {
+    if (t.dtype == "I16") {
+      for (auto& b : t.bytes) b = uint8_t(rng());
+    } else if (t.dtype == "F16") {
+      for (size_t i = 0; i < t.bytes.size(); i += 2) {
+        const float x = (rng() & 1) ? 0.125f : -0.125f;
+        const uint16_t bits = F32ToF16(x);
+        std::memcpy(t.bytes.data() + i, &bits, 2);
+      }
+    }
+  }
+  size_t arena_bytes = 0;
+  for (const auto& [name, t] : tensors) arena_bytes += ink::Align256(t.bytes.size()) + 256;
+  ink::DeviceArena w_arena(arena_bytes + 8192);
+  auto upload_mat = [&](const std::string& key, int k) {
+    const auto& tr = tensors.at(key + ".trellis");
+    const auto& su = tensors.at(key + ".suh");
+    const auto& sv = tensors.at(key + ".svh");
+    return ink::UploadExl3LinearToArena(w_arena, tr.bytes.data(),
+                                        reinterpret_cast<const uint16_t*>(su.bytes.data()),
+                                        reinterpret_cast<const uint16_t*>(sv.bytes.data()), kIn, kOut, k);
+  };
+
+  std::vector<ink::Inkling2LinearRef> proj_w(9);
+  std::vector<ink::DeviceExl3Expert> h_experts(9);
+  for (int k = 2; k <= 8; ++k) {
+    proj_w[k] = upload_mat("p_k" + std::to_string(k), k);
+    h_experts[k].gate = upload_mat("g_k" + std::to_string(k), k);
+    h_experts[k].up = upload_mat("u_k" + std::to_string(k), k);
+    h_experts[k].down = upload_mat("d_k" + std::to_string(k), k);
+  }
+  ink::DeviceArena io_arena(64 * 1024 * 1024);
+  auto* d_experts = reinterpret_cast<ink::DeviceExl3Expert*>(
+      io_arena.UploadRaw(h_experts.data(), h_experts.size() * sizeof(ink::DeviceExl3Expert)));
+
+  // 1. LaunchExl3Wmma128Projections vs LaunchExl3Projections across K=2..8 and tail rows.
+  std::vector<float> h_x(size_t(kMaxRows) * kIn);
+  for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = float(int(rng() % 31) - 15) * 0.0625f;
+  float* d_x = reinterpret_cast<float*>(io_arena.UploadRaw(h_x.data(), h_x.size() * sizeof(float)));
+  float* d_ref = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(kMaxRows) * kOut * sizeof(float)));
+  float* d_got = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(kMaxRows) * kOut * sizeof(float)));
+  __half* d_xh = reinterpret_cast<__half*>(io_arena.AllocBytes(size_t(kMaxRows) * kIn * sizeof(__half)));
+
+  // Fail-closed guard checks on LaunchExl3Wmma128Projections.
+  auto expect_throw = [](auto fn) {
+    bool threw = false;
+    try { fn(); } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+  };
+  {
+    ink::Exl3ProjectionBatch bad_b;
+    bad_b.Add(proj_w[4], d_x, d_got, kIn, kOut);
+    expect_throw([&] { ink::LaunchExl3Wmma128Projections(bad_b, 64, nullptr, nullptr); });
+    expect_throw([&] { ink::LaunchExl3Wmma128Projections(bad_b, 0, d_xh, nullptr); });
+    ink::Exl3ProjectionBatch empty_b;
+    expect_throw([&] { ink::LaunchExl3Wmma128Projections(empty_b, 64, d_xh, nullptr); });
+  }
+
+  for (int k = 2; k <= 8; ++k) {
+    for (int rows : {64, 65, 127, 128, 129, 143, 145}) {
+      ink::Exl3ProjectionBatch ref_b, got_b;
+      ref_b.Add(proj_w[k], d_x, d_ref, kIn, kOut);
+      got_b.Add(proj_w[k], d_x, d_got, kIn, kOut);
+      HIP_OK(hipMemset(d_got, 0xA5, size_t(rows) * kOut * sizeof(float)));
+      HIP_OK(hipMemset(d_xh, 0xA5, size_t(rows) * kIn * sizeof(__half)));
+      ink::LaunchExl3Projections(ref_b, rows, nullptr);
+      ink::LaunchExl3Wmma128Projections(got_b, rows, d_xh, nullptr);
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> a(size_t(rows) * kOut), b(size_t(rows) * kOut);
+      HIP_OK(hipMemcpy(a.data(), d_ref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(b.data(), d_got, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+      double diff2 = 0.0, ref2 = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+        const double d = double(a[i]) - double(b[i]);
+        diff2 += d * d;
+        ref2 += double(a[i]) * double(a[i]);
+      }
+      assert(std::sqrt(diff2 / std::max(ref2, 1e-12)) < 2e-3);
+    }
+  }
+
+  // 2. LaunchExl3Wmma128Routed (down=false and down=true) vs LaunchRoutedExl3 across K=2..8 and group tail sizes.
+  const std::vector<int> group_sizes{1, 15, 16, 17, 63, 64, 65, 127, 128};
+  int total_slots = 0;
+  for (int n : group_sizes) total_slots += n;
+  std::vector<float> h_rx(size_t(total_slots) * kIn);
+  for (size_t i = 0; i < h_rx.size(); ++i) h_rx[i] = float(int(rng() % 31) - 15) * 0.0625f;
+  float* d_rx = reinterpret_cast<float*>(io_arena.UploadRaw(h_rx.data(), h_rx.size() * sizeof(float)));
+  float* d_rref = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(2 * total_slots) * kOut * sizeof(float)));
+  float* d_rgot = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(2 * total_slots) * kOut * sizeof(float)));
+  __half* d_rxh = reinterpret_cast<__half*>(io_arena.AllocBytes(size_t(total_slots) * kIn * sizeof(__half)));
+  auto* d_tasks = reinterpret_cast<ink::ExpertGroup*>(
+      io_arena.AllocBytes(group_sizes.size() * sizeof(ink::ExpertGroup)));
+  auto* d_ref_tasks = reinterpret_cast<ink::ExpertGroup*>(
+      io_arena.AllocBytes(size_t(total_slots) * sizeof(ink::ExpertGroup)));
+
+  // Fail-closed guard checks on LaunchExl3Wmma128Routed.
+  expect_throw([&] { ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, nullptr, total_slots, kIn, kOut, false, d_tasks, 1, nullptr); });
+  expect_throw([&] { ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, kIn, kOut, false, d_tasks, 0, nullptr); });
+  expect_throw([&] { ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, 96, kOut, false, d_tasks, 1, nullptr); });
+  expect_throw([&] { ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, kIn, 96, true, d_tasks, 1, nullptr); });
+
+  for (int k = 2; k <= 8; ++k) {
+    std::vector<ink::ExpertGroup> h_tasks;
+    std::vector<ink::ExpertGroup> h_ref_tasks;
+    int off = 0;
+    for (int n : group_sizes) {
+      h_tasks.push_back({k, off, n});
+      // Split into <=4-row tasks for LaunchRoutedExl3 reference (valid for all K=2..8).
+      int left = n, cur = off;
+      while (left > 0) {
+        const int step = ink::ExpertGroupRows(left, false);
+        h_ref_tasks.push_back({k, cur, step});
+        cur += step;
+        left -= step;
+      }
+      off += n;
+    }
+    HIP_OK(hipMemcpy(d_tasks, h_tasks.data(), h_tasks.size() * sizeof(ink::ExpertGroup), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_ref_tasks, h_ref_tasks.data(), h_ref_tasks.size() * sizeof(ink::ExpertGroup), hipMemcpyHostToDevice));
+    for (bool down : {false, true}) {
+      const size_t y_elems = size_t(down ? 1 : 2) * size_t(total_slots) * kOut;
+      HIP_OK(hipMemset(d_rgot, 0xA5, y_elems * sizeof(float)));
+      HIP_OK(hipMemset(d_rxh, 0xA5, size_t(total_slots) * kIn * sizeof(__half)));
+      ink::LaunchRoutedExl3(d_experts, nullptr, d_rx, d_rref, total_slots, 1, kIn, kOut, down, nullptr,
+                            d_ref_tasks, int(h_ref_tasks.size()), false);
+      ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, kIn, kOut, down, d_tasks,
+                                   int(h_tasks.size()), nullptr);
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> a(y_elems), b(y_elems);
+      HIP_OK(hipMemcpy(a.data(), d_rref, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(b.data(), d_rgot, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+      double diff2 = 0.0, ref2 = 0.0;
+      for (size_t i = 0; i < y_elems; ++i) {
+        assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+        const double d = double(a[i]) - double(b[i]);
+        diff2 += d * d;
+        ref2 += double(a[i]) * double(a[i]);
+      }
+      assert(std::sqrt(diff2 / std::max(ref2, 1e-12)) < 2e-3);
+    }
+  }
+  std::puts("PASS: TestWmma128ProjectionAndRoutedParity (K=2..8, tail rows/groups, poisoned buffers, guards)");
+}
+
 int main() {
   const auto dir = fs::temp_directory_path() / ("inkling2-exl3-" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) return 1;
@@ -348,6 +539,7 @@ int main() {
   TestUpload(dir / "hybrid", true);
   fs::create_directory(dir / "split");
   TestSplitProjectionKernels(dir / "split");
+  TestWmma128ProjectionAndRoutedParity();
   fs::remove_all(dir);
-  std::puts("PASS: EXL3 and hybrid chunk, graph, split-K and slot batch parity");
+  std::puts("PASS: EXL3 and hybrid chunk, graph, split-K, WMMA128 and slot batch parity");
 }

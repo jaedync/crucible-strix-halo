@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 namespace crucible::inkling2 {
 
@@ -626,6 +627,9 @@ inline void LaunchExl3Wmma32Projections(const Exl3ProjectionBatch& batch, int ro
 
 inline void LaunchExl3Wmma128Projections(const Exl3ProjectionBatch& batch, int rows, __half* xh_scratch,
                                          hipStream_t stream) {
+  if (!xh_scratch || rows <= 0 || batch.count <= 0 || batch.blocks <= 0 || batch.in <= 0 || (batch.in % 128) != 0) {
+    throw std::invalid_argument("inkling2: invalid LaunchExl3Wmma128Projections arguments");
+  }
   const dim3 in_grid(batch.in / 128, (rows + 7) / 8, batch.count);
   InklingExl3WhtInProjKernel<<<in_grid, 256, 0, stream>>>(batch, rows, xh_scratch);
   HIP_OK(hipGetLastError());
@@ -645,6 +649,10 @@ inline void LaunchExl3Wmma32Routed(const DeviceExl3Expert* experts, const float*
 inline void LaunchExl3Wmma128Routed(const DeviceExl3Expert* experts, const float* x, float* y, __half* xh_scratch,
                                     int slots, int in, int out, bool down, const ExpertGroup* tasks,
                                     int bound, hipStream_t stream) {
+  if (!experts || !x || !y || !xh_scratch || !tasks || slots <= 0 || bound <= 0 ||
+      in <= 0 || out <= 0 || (in % 128) != 0 || (out % 128) != 0) {
+    throw std::invalid_argument("inkling2: invalid LaunchExl3Wmma128Routed arguments");
+  }
   const int z_count = down ? 1 : 2;
   for (int z = 0; z < z_count; ++z) {
     InklingExl3WhtInRoutedKernel<<<dim3(in / 128, bound), 256, 0, stream>>>(
