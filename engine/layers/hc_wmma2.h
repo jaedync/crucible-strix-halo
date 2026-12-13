@@ -525,6 +525,257 @@ __global__ void __launch_bounds__(256) HcW2Kernel(const __half* __restrict__ fn,
 constexpr int kHcW2Pf = kHidden / kHcWKs / 32, kHcW2Mt = 1, kHcW2GtMax = 1;
 constexpr int kHcW2GtR1 = 1, kHcW2GtR8 = 7, kHcW2GtR16 = 3, kHcW2GtSplitRows = 8, kHcW2Gt8 = 7;
 
+#if defined(QWEN4_MODEL_TARGET) && (!defined(MODULAR_BUILD) || defined(MODULAR_HC_TU))
+// Single-pass R = 17..32 int8 WMMA HC read (Qwen4 C=12..C=16 verify): reads q8.fn and q8.up once
+// across all R rows instead of looping HcW2Launch twice over 16-row slices (halves HC weight DRAM
+// traffic and removes cross-block spin-wait). Exact 32 KiB / 25.5 KiB LDS with XOR bank swizzle.
+__global__ void __launch_bounds__(128) HcQ8Wmma32DotsKernel(
+    const uint8_t* __restrict__ fnq, const uint8_t* __restrict__ upq, int M, const float* __restrict__ H, int R,
+    float* __restrict__ part32, float* __restrict__ pss32) {
+  static_assert(kHidden == 2048 && kStreams == 4 && kHcWKs == 4 && kHc8FnGroup == 64 && kRank == 256);
+  constexpr int KC = kHidden / kHcWKs;  // 512 (32 K-steps = 8 scale groups of 64)
+  constexpr int G = kHc8FnGroup;        // 64
+  constexpr int GT = 4;                 // 4 column tiles/block -> 5 * 16 = 80 blocks (2 WGs/CU on 40 CUs, 32 KiB LDS)
+  const int ntg = blockIdx.x;
+  const int s = blockIdx.y & 3;
+  const int kc = blockIdx.y >> 2;
+  const int t = threadIdx.x;
+  const int w = t >> 5, lane = t & 31, row = lane & 15;
+  const int nt = ntg * GT + w;
+  const int m = nt * 16 + row;
+  const bool active = m < M;
+
+  __shared__ __align__(16) _Float16 ahi[32][KC];
+
+  if (ntg == 0) PublishWeights(fnq);
+
+  // Stage R rows x 512 cols of stream s once per 4 column tiles (32 KiB exact, 0 bank conflicts).
+  const int chunk = t >> 1;  // 0..63 (each chunk = 8 _Float16 = 16 B)
+  const int sub = t & 1;     // 0..1 (4 _Float16 = 8 B)
+  typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+  const float* h_base = H + s * kHidden + kc * KC + t * 4;
+  for (int r = 0; r < R; ++r) {
+    const float4 v = *reinterpret_cast<const float4*>(h_base + (size_t)r * kWide);
+    const float f0 = v.x, f1 = v.y, f2 = v.z, f3 = v.w;
+    if (ntg == 0) {
+      float sq = WaveSum(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3);
+      if (lane == 0) pss32[((kc * kStreams + s) * 32 + r) * 4 + w] = sq;
+    }
+    const H4 h4 = {(_Float16)f0, (_Float16)f1, (_Float16)f2, (_Float16)f3};
+    const int sc_c = chunk ^ (r & 7);
+    *reinterpret_cast<H4*>(&ahi[r][sc_c * 8 + sub * 4]) = h4;
+  }
+  __syncthreads();
+
+  // Wave-uniform exit for out-of-range tiles (nt >= 17); all 32 lanes of a live tile stay convergent for WMMA.
+  if (nt * 16 >= M) return;
+
+  // Each wave owns all 32 K-steps (8 scale groups) of its column tile nt -> zero cross-wave reduction.
+  const int j_base = (s * kHidden + kc * KC) / 16;
+  const uint4* qp = reinterpret_cast<const uint4*>(fnq) + ((size_t)nt * (kWide / 16) + j_base) * 16 + row;
+  const _Float16* sp = reinterpret_cast<const _Float16*>(fnq + Hc8ScaleOffset(M, kWide)) +
+                       (size_t)m * (kWide / G) + (j_base >> 2);
+  const bool live0 = row < R;
+  const bool live1 = (16 + row) < R;
+  const int r0_sw = row & 7;
+  const int r1_sw = (16 + row) & 7;
+  typedef unsigned U4 __attribute__((ext_vector_type(4)));
+
+  prefill::F8 acc0 = {}, acc1 = {};
+#pragma unroll 1
+  for (int grp = 0; grp < 8; ++grp) {
+    uint4 q_cur[4] = {};
+    _Float16 s_cur = 0;
+    if (active) {
+      s_cur = sp[grp];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) q_cur[i] = qp[(grp * 4 + i) * 16];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int st = grp * 4 + i;
+      const int c0 = st * 2;
+      const int c1 = c0 + 1;
+      const prefill::H16 bw = Hc8Dequant(q_cur[i], s_cur);
+      prefill::H16 af0 = {};
+      if (live0) {
+        U4* ap = reinterpret_cast<U4*>(&af0);
+        ap[0] = *reinterpret_cast<const U4*>(&ahi[row][(c0 ^ r0_sw) * 8]);
+        ap[1] = *reinterpret_cast<const U4*>(&ahi[row][(c1 ^ r0_sw) * 8]);
+      }
+      acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af0, bw, acc0);
+      prefill::H16 af1 = {};
+      if (live1) {
+        U4* ap = reinterpret_cast<U4*>(&af1);
+        ap[0] = *reinterpret_cast<const U4*>(&ahi[16 + row][(c0 ^ r1_sw) * 8]);
+        ap[1] = *reinterpret_cast<const U4*>(&ahi[16 + row][(c1 ^ r1_sw) * 8]);
+      }
+      acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bw, acc1);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+  if (ntg == 0) PublishWeights(upq);
+
+  if (active) {
+    float* pbase = part32 + (size_t)(kc * kStreams + s) * 32 * kHcWPad + m;
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int rr = prefill::FragmentRow(z);
+      if (rr < R) pbase[(size_t)rr * kHcWPad] = acc0[z];
+      if (16 + rr < R) pbase[(size_t)(16 + rr) * kHcWPad] = acc1[z];
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) HcQ8Wmma32MidKernel(
+    int M, int R, const float* __restrict__ part32, const float* __restrict__ pss32,
+    float* __restrict__ inv32, __half* __restrict__ thi32, float* __restrict__ post) {
+  static_assert(kRank == 256 && kStreams == 4 && kHcWKs == 4);
+  constexpr int KS = kHcWKs;
+  const int r = blockIdx.x;
+  const int t = threadIdx.x;
+  __shared__ float inv_s[kStreams];
+  if (t < kStreams) {
+    float a = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < KS; ++kc) {
+#pragma unroll
+      for (int w = 0; w < 4; ++w) a += pss32[((kc * kStreams + t) * 32 + r) * 4 + w];
+    }
+    const float iv = rsqrtf(a / kHidden + kEps);
+    inv_s[t] = iv;
+    inv32[r * kStreams + t] = iv;
+  }
+  __syncthreads();
+  {
+    float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      float sum = 0.f;
+#pragma unroll
+      for (int kc = 0; kc < KS; ++kc) sum += part32[((size_t)(kc * kStreams + s) * 32 + r) * kHcWPad + t];
+      a += inv_s[s] * sum;
+    }
+    thi32[(size_t)r * kRank + t] = __float2half(Silu(a * 0.25f));
+  }
+  if (post && t < kStreams && kRank + t < M) {
+    const int m = kRank + t;
+    float a = 0.f;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+      float sum = 0.f;
+#pragma unroll
+      for (int kc = 0; kc < KS; ++kc) sum += part32[((size_t)(kc * kStreams + s) * 32 + r) * kHcWPad + m];
+      a += inv_s[s] * sum;
+    }
+    post[r * kStreams + t] = 2.f * Sigmoid(a * 0.25f);
+  }
+}
+
+__global__ void __launch_bounds__(256) HcQ8Wmma32MixKernel(
+    const uint8_t* __restrict__ upq, const float* __restrict__ w1, const float* __restrict__ H, int R,
+    const float* __restrict__ inv32, const __half* __restrict__ thi32, float* __restrict__ x) {
+  static_assert(kHidden == 2048 && kRank == 256 && kStreams == 4 && kHc8UpGroup == 32);
+  constexpr int STEPS = kRank / 32;  // 8
+  constexpr int G = kHc8UpGroup;     // 32
+  constexpr int NG = (STEPS * 16) / G;  // 4
+  constexpr int MT = 2;              // 64 blocks = 1 wave on 40 CUs, reuses ts/inv_s across 2 col tiles
+  const int b = blockIdx.x;
+  const int t = threadIdx.x;
+  const int wave = t >> 5, lane = t & 31, row = lane & 15;
+  const int s = wave & 3, kh = wave >> 2;
+
+  if (b == 0) PublishWeights(upq);
+
+  __shared__ __align__(16) _Float16 ts[32][kRank];
+  __shared__ float inv_s[32][kStreams];
+  __shared__ float w1_s[MT][kStreams][16];
+  __shared__ float g[2][kStreams][16][17];
+
+  for (int i = t; i < R * (kRank / 8); i += 256) {
+    const int r = i >> 5;
+    const int c = i & 31;
+    const int sc_c = c ^ (r & 7);
+    *reinterpret_cast<uint4*>(&ts[r][sc_c * 8]) = reinterpret_cast<const uint4*>(thi32)[i];
+  }
+  if (t < R * kStreams) inv_s[t >> 2][t & 3] = inv32[t];
+  if (t < MT * kStreams * 16) {
+    const int u = t >> 6, st = (t >> 4) & 3, ec = t & 15;
+    w1_s[u][st][ec] = w1[st * kHidden + (b * MT + u) * 16 + ec];
+  }
+  __syncthreads();
+
+  const bool live0 = row < R;
+  const bool live1 = (16 + row) < R;
+  const int r0_sw = row & 7;
+  const int r1_sw = (16 + row) & 7;
+  const int er = t >> 4, ec = t & 15;
+  typedef unsigned U4 __attribute__((ext_vector_type(4)));
+
+#pragma unroll 1
+  for (int u = 0; u < MT; ++u) {
+    const int d0 = (b * MT + u) * 16;
+    const size_t urow = (size_t)s * kHidden + d0;
+    const uint4* qp = reinterpret_cast<const uint4*>(upq) + ((urow / 16) * (kRank / 16) + kh * STEPS) * 16 + row;
+    const _Float16* sp = reinterpret_cast<const _Float16*>(upq + Hc8ScaleOffset(kWide, kRank)) +
+                         (urow + row) * (kRank / G) + kh * NG;
+
+    prefill::F8 acc0 = {}, acc1 = {};
+#pragma unroll
+    for (int half_st = 0; half_st < 2; ++half_st) {
+      uint4 qh[4];
+      _Float16 sv0 = sp[half_st * 2], sv1 = sp[half_st * 2 + 1];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) qh[i] = qp[(half_st * 4 + i) * 16];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int st = half_st * 4 + i;
+        const int c0 = kh * 16 + st * 2;
+        const int c1 = c0 + 1;
+        const prefill::H16 bw = Hc8Dequant(qh[i], i < 2 ? sv0 : sv1);
+        prefill::H16 af0 = {};
+        if (live0) {
+          U4* ap = reinterpret_cast<U4*>(&af0);
+          ap[0] = *reinterpret_cast<const U4*>(&ts[row][(c0 ^ r0_sw) * 8]);
+          ap[1] = *reinterpret_cast<const U4*>(&ts[row][(c1 ^ r0_sw) * 8]);
+        }
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af0, bw, acc0);
+        prefill::H16 af1 = {};
+        if (live1) {
+          U4* ap = reinterpret_cast<U4*>(&af1);
+          ap[0] = *reinterpret_cast<const U4*>(&ts[16 + row][(c0 ^ r1_sw) * 8]);
+          ap[1] = *reinterpret_cast<const U4*>(&ts[16 + row][(c1 ^ r1_sw) * 8]);
+        }
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bw, acc1);
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+
+    const int d = d0 + ec;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (u > 0 || h == 1) __syncthreads();
+#pragma unroll
+      for (int z = 0; z < 8; ++z) {
+        const int rr = prefill::FragmentRow(z);
+        g[kh][s][rr][row] = (h == 0) ? acc0[z] : acc1[z];
+      }
+      __syncthreads();
+      const int r = h * 16 + er;
+      if (r < R) {
+        float v[kStreams];
+#pragma unroll
+        for (int st = 0; st < kStreams; ++st) {
+          const float gs = g[0][st][er][ec] + g[1][st][er][ec];
+          v[st] = Sigmoid(gs) * H[((size_t)r * kStreams + st) * kHidden + d] * inv_s[r][st] * w1_s[u][st][ec];
+        }
+        x[(size_t)r * kHidden + d] = RoundH(((v[0] + v[1]) + (v[2] + v[3])) * 0.25f);
+      }
+    }
+  }
+}
+#endif
+
 inline HcWScratch HcW2Alloc() {
   HcWScratch sc;
   sc.part = Scratch<float>(HcWPartFloats<kHcWKs>());
@@ -534,6 +785,12 @@ inline HcWScratch HcW2Alloc() {
   sc.tlo = Scratch<__half>((size_t)kHcWRows * kRank);
   sc.count = Zeros<unsigned>(HcW2Counters<kHcW2GtMax>());
   sc.flag = Zeros<unsigned>(1);
+#ifdef QWEN4_MODEL_TARGET
+  sc.part32 = Scratch<float>((size_t)kHcWKs * kStreams * 32 * kHcWPad);
+  sc.pss32 = Scratch<float>((size_t)kHcWKs * kStreams * 32 * 4);
+  sc.inv32 = Scratch<float>(32 * kStreams);
+  sc.thi32 = Scratch<__half>((size_t)32 * kRank);
+#endif
   return sc;
 }
 
@@ -541,6 +798,10 @@ inline HcWScratch HcW2Alloc() {
 void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half* up, const __half* upf,
                 const float* w1, const float* H, int R, float* x, float* post, const HcWScratch& sc,
                 unsigned epoch, const HcW8& q8 = {});
+#ifdef QWEN4_MODEL_TARGET
+void HcQ8Wmma32Launch(int M, const float* w1, const float* H, int R, float* x, float* post,
+                      const HcWScratch& sc, const HcW8& q8);
+#endif
 void HcLookaheadInit(LookaheadState* s);
 #else
 template <int KS, int PF, bool Q8, int GT, int FB>
@@ -578,6 +839,17 @@ void HcW2Launch(const __half* fn, const __half* fnf, int M, const __half* up, co
   else
     HcW2Run<kHcWKs, kHcW2Pf, false, kHcW2GtR16, 0>(fn, M, up, w1, H, R, x, post, sc, epoch, {});
 }
+#ifdef QWEN4_MODEL_TARGET
+#ifndef MODULAR_BUILD
+inline
+#endif
+void HcQ8Wmma32Launch(int M, const float* w1, const float* H, int R, float* x, float* post,
+                      const HcWScratch& sc, const HcW8& q8) {
+  HcQ8Wmma32DotsKernel<<<dim3((kHcWTiles + 3) / 4, kStreams * kHcWKs), 128>>>(q8.fn, q8.up, M, H, R, sc.part32, sc.pss32);
+  HcQ8Wmma32MidKernel<<<R, kRank>>>(M, R, sc.part32, sc.pss32, sc.inv32, sc.thi32, post);
+  HcQ8Wmma32MixKernel<<<kHidden / 32, 256>>>(q8.up, w1, H, R, sc.inv32, sc.thi32, x);
+}
+#endif
 #endif
 
 }  // namespace crucible

@@ -3174,6 +3174,10 @@ class Engine {
                               pub_mix);
         return;
       }
+      if (hc.q8.fn && !NumericsExact() && R > kHcWRowsMax && R <= kPackedRows) {
+        HcQ8Wmma32Launch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8);
+        return;
+      }
 #endif
       // One arithmetic for every R: each row's x and post are bitwise equal
       // for any R and any row offset (Gates 2 and 3).
