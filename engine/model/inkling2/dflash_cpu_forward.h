@@ -356,10 +356,10 @@ inline void DFlashGreedyWalk(const Inkling2DFlashGeometry& g, const float* score
 // Softmax(x / temperature) over n in FP32.
 inline void DFlashSoftmax(const float* x, int n, float temperature, float* p) {
   float m = -INFINITY;
-  for (int i = 0; i < n; ++i) m = std::max(m, x[i] / temperature);
+  for (int i = 0; i < n; ++i) m = std::max(m, x[i]);
   float l = 0.0f;
   for (int i = 0; i < n; ++i) {
-    p[i] = std::exp(x[i] / temperature - m);
+    p[i] = std::exp((x[i] - m) / temperature);
     l += p[i];
   }
   for (int i = 0; i < n; ++i) p[i] /= l;

@@ -456,6 +456,10 @@ static void TestSelector() {
   for (int c = 0; c < K; ++c) qsum += q[size_t(c)];
   CHECK(std::fabs(qsum - 1.0f) < 1e-5f);
   CHECK_THROWS(DFlashSampleWalk(g, s.data(), cand.data(), P, u.data(), 0.0f, path.data(), tok.data(), q.data()));
+  // A finite positive temperature can overflow the unshifted scores.
+  DFlashSampleWalk(g, s.data(), cand.data(), 1, u.data(), std::numeric_limits<float>::min(),
+                   path.data(), tok.data(), q.data());
+  CHECK(path[0] == K - 1 && q[size_t(K - 1)] == 1.0f);
 }
 
 // Exact law: draft from q, accept with min(1, p/q), else residual -> the emitted token has distribution p.

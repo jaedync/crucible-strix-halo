@@ -480,10 +480,10 @@ __global__ void __launch_bounds__(32) DFlashWalkKernel(const float* __restrict__
       for (int c = 0; c < k; ++c) qe[c] = c == idx ? 1.0f : 0.0f;
     } else {
       float mx = -INFINITY;
-      for (int c = 0; c < k; ++c) mx = fmaxf(mx, s[c] / temperature);
+      for (int c = 0; c < k; ++c) mx = fmaxf(mx, s[c]);
       float l = 0.0f;
       for (int c = 0; c < k; ++c) {
-        qe[c] = expf(s[c] / temperature - mx);
+        qe[c] = expf((s[c] - mx) / temperature);
         l += qe[c];
       }
       float cum = 0.0f;
