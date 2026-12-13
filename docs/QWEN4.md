@@ -26,7 +26,7 @@ cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
 
 `install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
 `build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
-also download `crucible-qwen4` directly from the `v0.44.9` GitHub release assets.
+also download `crucible-qwen4` directly from the `v0.44.10` GitHub release assets.
 
 ## Download the weights and start the server
 
@@ -183,9 +183,11 @@ defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on 
 dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
 balanced power profile, 1,536-token budget; each mode produced a different answer).
 
-## Latest measured highlights (v0.43.2 to v0.44.9)
+## Latest measured highlights (v0.43.2 to v0.44.10)
 
 Measured live on AMD Radeon 8060S (`gfx1151`, 128 GB UMA):
+
+- **Sampled solo MTP overlap and draft sync cleanup (As of `v0.44.10`, matched ROCm 10.2 runtime on `4.08 HQ`, `5/5` `CRUCIBLE_EXACT=1` parity):** Overlapped MTP KV catch-up in `Solo` and removed one redundant `choice_` D2H sync per draft step (`C=1` sampled `19.47 ms/round` vs `19.54 ms` greedy; `C=16` sampled `371.21 tok/s`; `1,155/1,155` zero-spill kernels).
 
 - **Penalty-aware GPU shortlist and expert-ordered wide MoE routing (As of `v0.44.9`, paired ABAB on `4.08 HQ`, vendor `P=1.5`, `384` tokens, `performance` profile, `100%` raw token-ID SHA-256 parity across solo and `16/16` streams):** `C=1 MTP-7` `107.41 -> 111.82 tok/s` (`+4.1%` vs `v0.44.8`, `94.3 W`), `C=12 MTP-7` `309.07 -> 336.78 tok/s` (`+9.0%` vs `v0.44.8`, `111.5 W`), `C=16 MTP-7` `353.63 -> 368.98 tok/s` (`+4.3%` over shortlist, `111.9 W`), `1,155/1,155` zero-spill ROCm 10.2 kernels.
 

@@ -50,6 +50,42 @@ inline float Bf16BitsToF32(uint16_t b) noexcept {
   return f;
 }
 
+inline uint16_t HostF32ToF16Bits(float f) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  const uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+  }
+  const int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+  if (e <= 0) {
+    if (e < -10) return sign;
+    const uint32_t m = mant | 0x800000u;
+    const int shift = 14 - e;
+    const uint32_t half_bit = 1u << (shift - 1);
+    const uint32_t rounded = (m + half_bit - 1u + ((m >> shift) & 1u)) >> shift;
+    return static_cast<uint16_t>(sign | rounded);
+  }
+  const uint32_t rounded = mant + 0x0FFFu + ((mant >> 13) & 1u);
+  if (rounded & 0x800000u) {
+    if (e + 1 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e + 1) << 10));
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (rounded >> 13));
+}
+
+inline uint16_t HostF32ToBf16Bits(float f) noexcept {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  }
+  return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 inline bool IsFloatDtype(const std::string& dt) noexcept {
   return dt == "F32" || dt == "BF16" || dt == "F16";
 }
@@ -518,11 +554,12 @@ inline void RepackExl3TrellisToCrucible(const uint8_t* src_bytes, int in_dim, in
   const int b_blocks = out_dim / 16;
   const size_t t_dwords = static_cast<size_t>(crucible::TileDwords(k));
   const size_t t_bytes = t_dwords * sizeof(uint32_t);
-  for (int b = 0; b < b_blocks; ++b) {
-    for (int a = 0; a < a_blocks; ++a) {
-      const size_t src_tile = static_cast<size_t>(a) * static_cast<size_t>(b_blocks) + static_cast<size_t>(b);
+  // Read src_bytes sequentially in row-major order [a][b] to avoid strided page-fault thrashing.
+  for (int a = 0; a < a_blocks; ++a) {
+    const uint8_t* src_row = src_bytes + static_cast<size_t>(a) * static_cast<size_t>(b_blocks) * t_bytes;
+    for (int b = 0; b < b_blocks; ++b) {
       const size_t dst_tile = static_cast<size_t>(b) * static_cast<size_t>(a_blocks) + static_cast<size_t>(a);
-      std::memcpy(dst_tiles + dst_tile * t_dwords, src_bytes + src_tile * t_bytes, t_bytes);
+      std::memcpy(dst_tiles + dst_tile * t_dwords, src_row + static_cast<size_t>(b) * t_bytes, t_bytes);
     }
   }
 }

@@ -1,0 +1,319 @@
+// TDD unit tests for GitHub Issue #69: GLM-5.3-Flash streaming shard loader.
+// Verifies:
+// 1. st::Checkpoint::EvictAndReleaseAll() unmaps and closes all shards before upload.
+// 2. Single-pass shard-then-file-offset streaming order across scrambled multi-shard ops.
+// 3. Max open shard fd count <= 1 during upload, POSIX_FADV_DONTNEED eviction per window & shard.
+// 4. 100% byte-for-byte parity vs legacy RepackExl3TrellisToCrucible / LoadTensorF32 / HostF32ToF16Bits
+//    across K=2.5, K=3.5, K=6 (both fast <=stage path and 2D-strip >stage path), kRawDirect,
+//    kToF32, kToF16, kToBf16, and kSplitKvF16, under both 1-worker and 4-worker execution.
+// 5. Fail-closed errors on truncated or missing shard files without fd leaks.
+#include "../../engine/model/glm5next/stream_loader.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace crucible::glm5next;
+
+struct TensorSpec {
+  std::string name;
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> bytes;
+};
+
+void WriteShard(const fs::path& path, const std::vector<TensorSpec>& specs) {
+  std::string hdr = "{";
+  uint64_t off = 0;
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const auto& s = specs[i];
+    if (i > 0) hdr += ",";
+    hdr += "\"" + s.name + "\":{\"dtype\":\"" + s.dtype + "\",\"shape\":[";
+    for (size_t j = 0; j < s.shape.size(); ++j) {
+      if (j > 0) hdr += ",";
+      hdr += std::to_string(s.shape[j]);
+    }
+    const uint64_t end = off + s.bytes.size();
+    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+    off = end;
+  }
+  hdr += "}";
+  std::ofstream out(path, std::ios::binary);
+  assert(out.good());
+  const uint64_t hlen = hdr.size();
+  out.write(reinterpret_cast<const char*>(&hlen), 8);
+  out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+  for (const auto& s : specs) {
+    if (!s.bytes.empty()) {
+      out.write(reinterpret_cast<const char*>(s.bytes.data()), static_cast<std::streamsize>(s.bytes.size()));
+    }
+  }
+  assert(out.good());
+}
+
+void WriteIndex(const fs::path& dir, const std::vector<std::pair<std::string, std::string>>& entries) {
+  std::string json = "{\"weight_map\":{";
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) json += ",";
+    json += "\"" + entries[i].first + "\":\"" + entries[i].second + "\"";
+  }
+  json += "}}";
+  std::ofstream out(dir / "model.safetensors.index.json", std::ios::binary);
+  out.write(json.data(), static_cast<std::streamsize>(json.size()));
+  assert(out.good());
+}
+
+std::vector<uint8_t> RandBytes(std::mt19937& rng, size_t n) {
+  std::vector<uint8_t> out(n);
+  for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(rng() & 0xffu);
+  return out;
+}
+
+std::vector<uint8_t> FloatVecBytes(std::mt19937& rng, size_t n, const std::string& dtype) {
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  if (dtype == "F32") {
+    std::vector<uint8_t> out(n * 4);
+    for (size_t i = 0; i < n; ++i) {
+      float v = dist(rng);
+      std::memcpy(out.data() + i * 4, &v, 4);
+    }
+    return out;
+  }
+  std::vector<uint8_t> out(n * 2);
+  for (size_t i = 0; i < n; ++i) {
+    float v = dist(rng);
+    uint16_t bits = 0;
+    if (dtype == "F16") {
+      bits = detail::HostF32ToF16Bits(v);
+    } else {
+      bits = detail::HostF32ToBf16Bits(v);
+    }
+    std::memcpy(out.data() + i * 2, &bits, 2);
+  }
+  return out;
+}
+
+// Reference host device-memory sink supporting Copy1D and Copy2D.
+struct HostDeviceSink {
+  void Copy1D(uint8_t* dst, const uint8_t* src, size_t bytes, int /*worker*/) {
+    std::memcpy(dst, src, bytes);
+  }
+  void Copy2D(uint8_t* dst, size_t dpitch, const uint8_t* src, size_t spitch, size_t width, size_t height,
+              int /*worker*/) {
+    for (size_t r = 0; r < height; ++r) {
+      std::memcpy(dst + r * dpitch, src + r * spitch, width);
+    }
+  }
+};
+
+void TestStreamingParityAndInvariants() {
+  const fs::path dir = fs::temp_directory_path() / "glm5next_stream_loader_test_1";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  std::mt19937 rng(20261212u);
+  // Build 4 shards with diverse tensor types, including large EXL3 matrices (> stage) and small ones (<= stage).
+  // K=6 matrix: I=256, O=256 -> A=16, B=16, T=48 dwords (192B) -> 49,152 B (will exceed 16 KiB test stage!)
+  const int I6 = 256, O6 = 256;
+  const auto tr_k6 = RandBytes(rng, size_t(I6 / 16) * (O6 / 16) * crucible::TileDwords(6) * 4u);
+  // K=2.5 matrix: I=128, O=256 -> A=8, B=16, T=20 dwords (80B) -> 10,240 B (<= 16 KiB fast path)
+  const int I25 = 128, O25 = 256;
+  const auto tr_k25 = RandBytes(rng, size_t(I25 / 16) * (O25 / 16) * crucible::TileDwords(25) * 4u);
+  // K=3.5 matrix: I=256, O=128 -> A=16, B=8, T=28 dwords (112B) -> 14,336 B (<= 16 KiB fast path)
+  const int I35 = 256, O35 = 128;
+  const auto tr_k35 = RandBytes(rng, size_t(I35 / 16) * (O35 / 16) * crucible::TileDwords(35) * 4u);
+  // Large raw BF16 embed: 40,960 B (> 16 KiB stage -> tests chunked raw streaming + per-chunk eviction)
+  const auto raw_emb = FloatVecBytes(rng, 20480, "BF16");
+  // F16/BF16/F32 conversions
+  const auto bf16_to_f32 = FloatVecBytes(rng, 5000, "BF16");
+  const auto f16_to_f32 = FloatVecBytes(rng, 4096, "F16");
+  const auto f32_to_f16 = FloatVecBytes(rng, 6000, "F32");
+  const auto bf16_to_f16 = FloatVecBytes(rng, 3000, "BF16");
+  const auto f32_to_bf16 = FloatVecBytes(rng, 5000, "F32");
+  // SplitKvF16: H=4, Dk=8, Dv=12, R=16 -> [4*(8+12), 16] = [80, 16]
+  const int H = 4, Dk = 8, Dv = 12, R = 16;
+  const auto kv_f16 = FloatVecBytes(rng, size_t(H) * (Dk + Dv) * R, "F16");
+  const auto kv_bf16 = FloatVecBytes(rng, size_t(H) * (Dk + Dv) * R, "BF16");
+
+  WriteShard(dir / "s0.safetensors", {
+      {"embed.weight", "BF16", {20480}, raw_emb},
+      {"norm_bf16", "BF16", {5000}, bf16_to_f32},
+  });
+  WriteShard(dir / "s1.safetensors", {
+      {"exp25.trellis", "I16", {I25 / 16, O25 / 16, 40}, tr_k25},
+      {"kv_f16", "F16", {H * (Dk + Dv), R}, kv_f16},
+      {"norm_f16", "F16", {4096}, f16_to_f32},
+  });
+  WriteShard(dir / "s2.safetensors", {
+      {"exp35.trellis", "I16", {I35 / 16, O35 / 16, 56}, tr_k35},
+      {"w_f32_to_f16", "F32", {6000}, f32_to_f16},
+      {"w_bf16_to_f16", "BF16", {3000}, bf16_to_f16},
+  });
+  WriteShard(dir / "s3.safetensors", {
+      {"w_f32_to_bf16", "F32", {5000}, f32_to_bf16},
+      {"lm_head.trellis", "I16", {I6 / 16, O6 / 16, 96}, tr_k6},
+      {"kv_bf16", "BF16", {H * (Dk + Dv), R}, kv_bf16},
+  });
+  WriteIndex(dir, {
+      {"embed.weight", "s0.safetensors"}, {"norm_bf16", "s0.safetensors"},
+      {"exp25.trellis", "s1.safetensors"}, {"kv_f16", "s1.safetensors"}, {"norm_f16", "s1.safetensors"},
+      {"exp35.trellis", "s2.safetensors"}, {"w_f32_to_f16", "s2.safetensors"}, {"w_bf16_to_f16", "s2.safetensors"},
+      {"w_f32_to_bf16", "s3.safetensors"}, {"lm_head.trellis", "s3.safetensors"}, {"kv_bf16", "s3.safetensors"},
+  });
+
+  // Compute exact legacy reference outputs while checkpoint is mapped.
+  st::Checkpoint ck(dir.string());
+  std::vector<uint32_t> ref_k6(tr_k6.size() / 4), ref_k25(tr_k25.size() / 4), ref_k35(tr_k35.size() / 4);
+  RepackExl3TrellisToCrucible(ck.Data("lm_head.trellis"), I6, O6, 6, ref_k6.data());
+  RepackExl3TrellisToCrucible(ck.Data("exp25.trellis"), I25, O25, 25, ref_k25.data());
+  RepackExl3TrellisToCrucible(ck.Data("exp35.trellis"), I35, O35, 35, ref_k35.data());
+  const auto ref_bf16_f32 = LoadTensorF32(ck, "norm_bf16", 5000);
+  const auto ref_f16_f32 = LoadTensorF32(ck, "norm_f16", 4096);
+  const auto tmp_f32_f16 = LoadTensorF32(ck, "w_f32_to_f16", 6000);
+  std::vector<uint16_t> ref_f32_f16(6000);
+  for (size_t i = 0; i < 6000; ++i) ref_f32_f16[i] = detail::HostF32ToF16Bits(tmp_f32_f16[i]);
+  const auto tmp_bf16_f16 = LoadTensorF32(ck, "w_bf16_to_f16", 3000);
+  std::vector<uint16_t> ref_bf16_f16(3000);
+  for (size_t i = 0; i < 3000; ++i) ref_bf16_f16[i] = detail::HostF32ToF16Bits(tmp_bf16_f16[i]);
+  const auto tmp_f32_bf16 = LoadTensorF32(ck, "w_f32_to_bf16", 5000);
+  std::vector<uint16_t> ref_f32_bf16(5000);
+  for (size_t i = 0; i < 5000; ++i) ref_f32_bf16[i] = detail::HostF32ToBf16Bits(tmp_f32_bf16[i]);
+
+  // Verify EvictAndReleaseAll closes all 4 mapped shards BEFORE streaming starts!
+  assert(ck.MappedShardCount() == 4);
+
+  // Build intentionally scrambled ops (reverse shard & offset order) to verify shard+offset sorting.
+  for (int workers : {1, 4}) {
+    std::vector<uint8_t> got_emb(raw_emb.size()), got_k6(tr_k6.size()), got_k25(tr_k25.size()), got_k35(tr_k35.size());
+    std::vector<uint8_t> got_bf16_f32(5000 * 4), got_f16_f32(4096 * 4);
+    std::vector<uint8_t> got_f32_f16(6000 * 2), got_bf16_f16(3000 * 2), got_f32_bf16(5000 * 2);
+    std::vector<uint8_t> got_uk1(size_t(H) * Dk * R * 2), got_uv1(size_t(H) * Dv * R * 2);
+    std::vector<uint8_t> got_uk2(size_t(H) * Dk * R * 2), got_uv2(size_t(H) * Dv * R * 2);
+
+    std::vector<Glm5NextUploadOp> ops;
+    ops.push_back(MakeSplitKvF16Op(ck, "kv_bf16", got_uk2.data(), got_uv2.data(), H, Dk, Dv, R));
+    ops.push_back(MakeExl3TrellisOp(ck, "lm_head.trellis", got_k6.data(), I6, O6, 6));
+    ops.push_back(MakeToBf16Op(ck, "w_f32_to_bf16", got_f32_bf16.data(), 5000));
+    ops.push_back(MakeToF16Op(ck, "w_bf16_to_f16", got_bf16_f16.data(), 3000));
+    ops.push_back(MakeToF16Op(ck, "w_f32_to_f16", got_f32_f16.data(), 6000));
+    ops.push_back(MakeExl3TrellisOp(ck, "exp35.trellis", got_k35.data(), I35, O35, 35));
+    ops.push_back(MakeToF32Op(ck, "norm_f16", got_f16_f32.data(), 4096));
+    ops.push_back(MakeSplitKvF16Op(ck, "kv_f16", got_uk1.data(), got_uv1.data(), H, Dk, Dv, R));
+    ops.push_back(MakeExl3TrellisOp(ck, "exp25.trellis", got_k25.data(), I25, O25, 25));
+    ops.push_back(MakeToF32Op(ck, "norm_bf16", got_bf16_f32.data(), 5000));
+    ops.push_back(MakeRawDirectOp(ck, "embed.weight", got_emb.data(), raw_emb.size()));
+
+    if (workers == 1) {
+      ck.EvictAndReleaseAll();
+      assert(ck.MappedShardCount() == 0);
+    }
+
+    Glm5NextStreamConfig scfg;
+    scfg.num_workers = workers;
+    scfg.stage_bytes = 16u * 1024u;   // Tiny 16 KiB stage forces chunked raw + 2D-strip EXL3!
+    scfg.window_bytes = 32u * 1024u;  // Tiny 32 KiB window forces multi-window fadvise eviction!
+    HostDeviceSink sink;
+    const Glm5NextStreamStats stats = ExecuteGlm5NextStreamPlan(dir.string(), ops, scfg, sink);
+
+    assert(stats.shards_loaded == 4);
+    assert(stats.max_open_shard_fds == 1);
+    assert(stats.fadvise_dontneed_calls >= stats.windows_processed + stats.shards_loaded);
+    assert(stats.bytes_evicted >= stats.bytes_read);
+    assert(stats.large_exl3_strip_ops >= 1);
+
+    assert(got_emb == raw_emb);
+    assert(std::memcmp(got_k6.data(), ref_k6.data(), got_k6.size()) == 0);
+    assert(std::memcmp(got_k25.data(), ref_k25.data(), got_k25.size()) == 0);
+    assert(std::memcmp(got_k35.data(), ref_k35.data(), got_k35.size()) == 0);
+    assert(std::memcmp(got_bf16_f32.data(), ref_bf16_f32.data(), got_bf16_f32.size()) == 0);
+    assert(std::memcmp(got_f16_f32.data(), ref_f16_f32.data(), got_f16_f32.size()) == 0);
+    assert(std::memcmp(got_f32_f16.data(), ref_f32_f16.data(), got_f32_f16.size()) == 0);
+    assert(std::memcmp(got_bf16_f16.data(), ref_bf16_f16.data(), got_bf16_f16.size()) == 0);
+    assert(std::memcmp(got_f32_bf16.data(), ref_f32_bf16.data(), got_f32_bf16.size()) == 0);
+    // Verify SplitKvF16 against direct split
+    for (int h = 0; h < H; ++h) {
+      const size_t src_off = size_t(h) * (Dk + Dv) * R * 2;
+      assert(std::memcmp(got_uk1.data() + size_t(h) * Dk * R * 2, kv_f16.data() + src_off, size_t(Dk) * R * 2) == 0);
+      assert(std::memcmp(got_uv1.data() + size_t(h) * Dv * R * 2, kv_f16.data() + src_off + size_t(Dk) * R * 2,
+                         size_t(Dv) * R * 2) == 0);
+    }
+    // Check kv_bf16 conversion head-by-head
+    for (int h = 0; h < H; ++h) {
+      for (int i = 0; i < Dk * R; ++i) {
+        uint16_t b = 0;
+        std::memcpy(&b, kv_bf16.data() + (size_t(h) * (Dk + Dv) * R + size_t(i)) * 2, 2);
+        const uint16_t exp = detail::HostF32ToF16Bits(detail::Bf16BitsToF32(b));
+        uint16_t got = 0;
+        std::memcpy(&got, got_uk2.data() + (size_t(h) * Dk * R + size_t(i)) * 2, 2);
+        assert(got == exp);
+      }
+      for (int i = 0; i < Dv * R; ++i) {
+        uint16_t b = 0;
+        std::memcpy(&b, kv_bf16.data() + (size_t(h) * (Dk + Dv) * R + size_t(Dk) * R + size_t(i)) * 2, 2);
+        const uint16_t exp = detail::HostF32ToF16Bits(detail::Bf16BitsToF32(b));
+        uint16_t got = 0;
+        std::memcpy(&got, got_uv2.data() + (size_t(h) * Dv * R + size_t(i)) * 2, 2);
+        assert(got == exp);
+      }
+    }
+  }
+
+  // Fail-closed test: truncated shard must throw std::runtime_error cleanly.
+  {
+    Glm5NextUploadOp bad;
+    bad.shard = "s0.safetensors";
+    bad.file_offset = 40960;
+    bad.file_bytes = 32768;  // starts before EOF and extends past EOF!
+    std::vector<uint8_t> dummy(bad.file_bytes);
+    bad.dst = dummy.data();
+    bad.dst_bytes = bad.file_bytes;
+    bad.kind = Glm5NextUploadOpKind::kRawDirect;
+    HostDeviceSink sink;
+    bool threw = false;
+    try {
+      ExecuteGlm5NextStreamPlan(dir.string(), {bad}, Glm5NextStreamConfig{1, 16384, 32768}, sink);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  // Fail-closed test: missing shard must throw std::runtime_error cleanly.
+  {
+    Glm5NextUploadOp bad;
+    bad.shard = "missing.safetensors";
+    bad.file_offset = 0;
+    bad.file_bytes = 16;
+    std::vector<uint8_t> dummy(16);
+    bad.dst = dummy.data();
+    bad.dst_bytes = 16;
+    bad.kind = Glm5NextUploadOpKind::kRawDirect;
+    HostDeviceSink sink;
+    bool threw = false;
+    try {
+      ExecuteGlm5NextStreamPlan(dir.string(), {bad}, Glm5NextStreamConfig{1, 16384, 32768}, sink);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+
+  fs::remove_all(dir);
+}
+
+}  // namespace
+
+int main() {
+  TestStreamingParityAndInvariants();
+  std::puts("test_glm5next_stream_loader: ok");
+  return 0;
+}

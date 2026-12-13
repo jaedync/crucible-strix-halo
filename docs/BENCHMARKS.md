@@ -21,6 +21,20 @@ The tables identify each source commit of the private development history. Those
 GB uses decimal bytes. TFLOPS uses decimal floating-point operations per second.
 These are measured chip limits, not the theoretical rates on a product page.
 
+## Crucible v0.44.10: GLM-5.3-Flash Cold-Start, Prefill, and Decode Updates (ROCm 10.2)
+
+As of `v0.44.10` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), GLM-5.3-Flash (`sc_2.60bpw`, `108.92 GB`) gains sequential single-shard streaming cold starts (`Fixes #69`), tiled prefill projections with shared KDA state, and a Q2 coarse draft head with `RM=1` WMMA and fused rollback (`188/188` zero-spill kernels, `7/7` `CRUCIBLE_EXACT=1` raw token-ID parity).
+
+| GLM-5.3-Flash workload (`sc_2.60bpw`, same-prompt ABAB) | Baseline (`v0.44.9` / prefill-only) | `v0.44.10` | Delta | Notes |
+|---|---:|---:|---:|---|
+| Cold start to ready (`108.92 GB`, evicted) | `93.5 s` (`20.0 GiB` RSS, `609 MiB` swap) | `39.8 s` (`982 MiB` RSS, `0 MiB` swap) | `20.8x` lower RSS | `1` open shard fd, `2,126` `fadvise` evictions |
+| Cold `16K` prefill (`16,195` tok, vs `v0.44.9`) | `609.4 tok/s` (`26.53 s`) | `665.7 tok/s` (`24.28 s`) | `+9.24%` | `141.0 W`, `2,784 MHz` |
+| Cold `32K` prefill (`32,570` tok, vs `v0.44.9`) | `606.5 tok/s` (`53.73 s`) | `659.7 tok/s` (`49.39 s`) | `+8.78%` | `139.9 W`, `2,756 MHz` |
+| `C=1` MTP-3 greedy decode (ABAB vs prefill-only) | `24.54 tok/s` | `25.46 tok/s` | `+3.75%` | `-1.7 W` vs prefill-only |
+| `C=4` MTP-3 sampled decode (ABAB `T=1.0, top_p=0.95`, vs prefill-only) | `37.43 tok/s` | `40.45 tok/s` | `+8.07%` | `-0.7 W` vs prefill-only |
+
+Qwen4 `4.08 HQ` (`1,155/1,155` zero-spill, `5/5` `CRUCIBLE_EXACT=1` parity) overlaps sampled solo MTP catch-up and removes one redundant `choice_` D2H sync per draft step (`C=1` sampled `108.59 -> 108.88 tok/s`, `+0.27%`, `19.47 ms/round` vs `19.54 ms` greedy; `C=16` sampled `368.77 -> 371.21 tok/s`, `+0.66%`).
+
 ## Crucible v0.44.9: Paired ABAB Updates and Inkling 2 Mini 4-Pack Shootout (ROCm 10.2)
 
 As of `v0.44.9` (Dec 12, 2026, Radeon 8060S `gfx1151`, 128 GB UMA, ROCm 10.2, `platform_profile=performance`), paired interleaved ABAB runs measured the penalty-aware GPU top-k shortlist, Qwen4 expert-ordered route compaction, Flash-Next spill-free grouped keyed-sampled MTP drafts, and the prebuilt Inkling 2 Mini plugin (`libcrucible_inkling2.so`).
@@ -34,7 +48,7 @@ All Qwen4 (`4.08 HQ`) and Flash-Next (`4.05 bpw`) runs used the vendor non-think
 | Qwen4 `4.08 HQ`, `C=1` AR | `69.48` | `70.45` | `70.47` | `+1.4%` | `95.1 W` |
 | Qwen4 `4.08 HQ`, `C=1` MTP-7 | `107.41` | `111.78` | `111.82` | `+4.1%` | `94.3 W` |
 | Qwen4 `4.08 HQ`, `C=12` MTP-7 | `309.07` | `328.90` | `336.78` | `+9.0%` | `111.5 W` (`-8.9 W` vs shortlist) |
-| Qwen4 `4.08 HQ`, `C=16` MTP-7 | — | `353.63` | `368.98` | `+4.3%` vs shortlist | `111.9 W` (`-9.3 W` vs shortlist) |
+| Qwen4 `4.08 HQ`, `C=16` MTP-7 | n/a | `353.63` | `368.98` | `+4.3%` vs shortlist | `111.9 W` (`-9.3 W` vs shortlist) |
 | Flash-Next `4.05 bpw`, `C=1` AR | `38.21` | `38.46` | `38.46` | `+0.7%` | `103.3 W` |
 | Flash-Next `4.05 bpw`, `C=1` MTP-7 | `66.25` | `68.21` | `68.27` | `+3.0%` | `104.6 W` |
 | Flash-Next `4.05 bpw`, `C=4` MTP-7 | `108.09` | `112.08` | `119.86` | `+10.9%` | `121.7 W` (`-1.6 W` vs shortlist) |

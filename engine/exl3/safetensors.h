@@ -345,10 +345,24 @@ class Checkpoint {
   const TensorInfo& Info(const std::string& name) {
     const auto it = shard_of_.find(name);
     if (it == shard_of_.end()) Error(name, "required tensor is missing from index");
+    if (const auto t = tensors_.find(name); t != tensors_.end() && t->second.file == it->second) return t->second;
     LoadHeader(it->second);
     const auto t = tensors_.find(name);
     if (t == tensors_.end() || t->second.file != it->second) Error(name, "tensor is missing from its shard");
     return t->second;
+  }
+  size_t MappedShardCount() const noexcept { return maps_.size(); }
+  // Evicts page cache, unmaps every shard mapping, and closes every shard read_fd while retaining parsed
+  // TensorInfo metadata. Lets streaming loaders (e.g. glm5_next) release all shard fds/mmaps before GPU pin.
+  void EvictAndReleaseAll() noexcept {
+    for (const auto& [file, m] : maps_) {
+      (void)madvise(const_cast<uint8_t*>(m.base), m.size, MADV_DONTNEED);
+      munmap(const_cast<uint8_t*>(m.base), m.size);
+      (void)posix_fadvise(m.read_fd, 0, 0, POSIX_FADV_DONTNEED);
+      close(m.read_fd);
+    }
+    maps_.clear();
+    small_.clear();
   }
   const TensorInfo& Require(const std::string& name, std::initializer_list<std::string_view> dtypes,
                             const std::vector<int64_t>& shape) {
@@ -366,7 +380,9 @@ class Checkpoint {
     if (no_mapped_reads_) Error(name, "mapped payload read during validation; use ReadBytes");
     const auto& t = Info(name);
     if (bytes) *bytes = t.end - t.begin;
-    return maps_.at(t.file).base + t.begin;
+    const auto mit = maps_.find(t.file);
+    if (mit == maps_.end()) Error(name, "shard mapping was released");
+    return mit->second.base + t.begin;
   }
   // Reads the first n bytes of a tensor with pread on a descriptor without readahead,
   // or from the values that Prefetch already read.
@@ -377,7 +393,9 @@ class Checkpoint {
       if (n) std::memcpy(dst, held->second.data(), n);  // a 0-byte value has no data pointer
       return;
     }
-    if (const int error = PreadAll(maps_.at(t.file).read_fd, dst, n, t.begin)) Error(name, ReadFailure(error));
+    const auto mit = maps_.find(t.file);
+    if (mit == maps_.end()) Error(name, "shard mapping was released");
+    if (const int error = PreadAll(mit->second.read_fd, dst, n, t.begin)) Error(name, ReadFailure(error));
   }
   std::vector<std::string> NamesEndingWith(std::string_view suffix) const {
     std::vector<std::string> names;

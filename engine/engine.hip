@@ -805,7 +805,8 @@ class Engine {
   // to its own pinned slot (MtpLeadWait), the last row's stack to lead_keep (H() is scratch for every later pass),
   // and the call returns no IDs.
   std::vector<int> Mtp(const float* stacks, const int* tokens, int R, int mpos,
-                       bool score = true, bool full_head = false, float* lead_keep = nullptr) {
+                       bool score = true, bool full_head = false, float* lead_keep = nullptr,
+                       bool sync_choice = true) {
     InPrefillScope decode_scope(in_prefill_, false);
     if (!ContextRowsFit(mpos, R, sequence_->mtp_capacity, kMaxRows)) {
       std::fprintf(stderr, "MTP context full or invalid row count\n");
@@ -839,7 +840,7 @@ class Engine {
     }
     if (!draft_last_only_) return Head(m_.mtp.mixer, P, R, true);
     const float* last = H_ + (size_t)(R - 1) * kWide;
-    DraftChoice* const out_choice = lead_keep ? choice_lead_ : choice_;
+    DraftChoice* const out_choice = lead_keep ? choice_lead_ : (sync_choice ? choice_ : nullptr);
     MtpScoreLastRow(last, full_head, out_choice);
     if (lead_keep) {
       HIP_OK(hipMemcpyAsync(lead_keep, last, sizeof(float) * kWide, hipMemcpyDeviceToDevice, 0));
@@ -848,6 +849,12 @@ class Engine {
       HIP_OK(hipEventRecord(lead_ready_, 0));
       Collect();  // profile runs only: waits for the marks
       ++lead_epoch_;
+      return {};
+    }
+    if (!sync_choice) {
+      Mark("draft_head");
+      lookahead_.StopAsync();
+      Collect();
       return {};
     }
     Mark("draft_head");
@@ -2092,7 +2099,7 @@ class Engine {
     } else RunGroup(head, true, true);
     if (!dense_head && !block_head && !q_head && lm_head_lora_.dev.Valid())
       crucible::LaunchLmHeadLoraAdd(lm_head_lora_.dev, x_, kHidden, logits_, kVocab, lm_head_lora_.mid, 1, 0);
-    if (!q_head)
+    if (!q_head && out_choice)
       DraftChoiceKernel<<<1, 1024>>>(logits_, dense_head ? draft_size_ : block_head ? draft_head_.O : kVocab,
                                     full_head ? nullptr : draft_blocks_, out_choice, dense_head);
   }

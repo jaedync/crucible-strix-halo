@@ -1638,7 +1638,9 @@ class BatchSpecDecoder : public BatchMtpSlots {
 #ifdef QWEN4_MODEL_TARGET
     [&]<class E>(const E& e) {
       if constexpr (requires { e.CanOverlapMtp(s.mpos, int(input.size())); }) {
-        overlap = input.size() > 1 && !s.ActiveSampling().HostDraw() && !s.grammar && !s.mtp_off &&
+        // TargetShortlistPackets / CopyLogits read TargetLogits() -> overlap_->Logits(), so sampled solo steps
+        // overlap MTP KV catch-up with the target LM head identically to greedy solo steps.
+        overlap = input.size() > 1 && !s.grammar && !s.mtp_off &&
                   !s.mtp_needs_reset && s.proposal.consumed && e.CanOverlapMtp(s.mpos, int(input.size()));
       }
     }(engine_);
@@ -1881,6 +1883,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     }
     // Flash-Next grouped sampled drafts: collect per-row certified top-k packets in one GPU launch right
     // after MtpSpans and draw each stream's keyed draft with its provisional penalty history.
+    // On Qwen4 C=16 (depth ~ 1), greedy guesses already reach ~74% acceptance and shortlist overhead costs net tok/s.
     const auto sample_grouped_drafts = [&](std::vector<DraftChoice>& choices, auto chain_at) {
 #ifndef QWEN4_MODEL_TARGET
       sampling::ShortlistRowSpecs specs{};
@@ -2098,8 +2101,13 @@ class BatchSpecDecoder : public BatchMtpSlots {
   std::vector<int> SampledDrafts(State& s, int depth, int copy_depth, uint64_t next, bool& lookup) {
     float* stk = stk_[s.slot];
     const int rows = int(s.ctoks.size());
-    Timed(s, [&] { engine_.Mtp(stk, s.ctoks.data(), rows, s.mpos, true); });
-    s.mpos += rows;
+    const auto mtp_async_score = [&](const float* sptr, const int* toks, int count, int pos) {
+      if constexpr (requires { engine_.Mtp(sptr, toks, count, pos, true, false, nullptr, false); }) {
+        engine_.Mtp(sptr, toks, count, pos, true, false, nullptr, false);
+      } else {
+        engine_.Mtp(sptr, toks, count, pos, true);
+      }
+    };
     // A penalized draft sees the emitted tokens and the drafts before it, as its verify row does (chain.Add).
     crucible::sampling::ProvisionalTokens chain(s.penalties);
     bool draft_thinking = s.in_thinking;
@@ -2109,7 +2117,11 @@ class BatchSpecDecoder : public BatchMtpSlots {
       if (draft_thinking && s.think_end_id >= 0 && pick.first == s.think_end_id) draft_thinking = false;
       return pick;
     };
-    const auto [first, margin] = draw(rows, next);
+    const auto [first, margin] = Timed(s, [&] {
+      mtp_async_score(stk, s.ctoks.data(), rows, s.mpos);
+      return draw(rows, next);
+    });
+    s.mpos += rows;
     std::vector<int> drafts{first};
     auto copied = s.history.Continue(std::min(s.lookup, copy_depth), first);
     if (copied.size() > 1) {
@@ -2120,17 +2132,21 @@ class BatchSpecDecoder : public BatchMtpSlots {
     if (s.value)
       return ValueChain(s, s.sampled_cal, first, margin, depth, [&](int k, int previous) {
         CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
-        Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &previous, 1, s.mpos + k - 1); });
         chain.Add(previous);
-        return draw(1, next + uint64_t(k));
+        return Timed(s, [&] {
+          mtp_async_score(stk + size_t(kMaxRows) * kWide, &previous, 1, s.mpos + k - 1);
+          return draw(1, next + uint64_t(k));
+        });
       });
     float confidence = SampledDepthConfidence(margin);
     for (int k = 1; k < depth; ++k) {
       if (confidence * 0.75f < s.draft_q || crucible::IsStopToken(s.stops, drafts.back())) break;
       CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
-      Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &drafts.back(), 1, s.mpos + k - 1); });
       chain.Add(drafts.back());
-      const auto [token, next_margin] = draw(1, next + drafts.size());
+      const auto [token, next_margin] = Timed(s, [&] {
+        mtp_async_score(stk + size_t(kMaxRows) * kWide, &drafts.back(), 1, s.mpos + k - 1);
+        return draw(1, next + drafts.size());
+      });
       confidence *= SampledDepthConfidence(next_margin);
       if (confidence < s.draft_q) break;
       drafts.push_back(token);
@@ -2204,7 +2220,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
     const bool row_eligible = sampling::CanPenaltyShortlist(o) ||
                               (s.in_thinking && s.output_sampling && sampling::CanPenaltyShortlist(*s.output_sampling));
     bool use_packets = !s.grammar && !packets.empty() && row_eligible;
-    if (!use_packets && !s.grammar && !mtp_overlapped && depth + 1 <= sampling::kShortlistMaxRows) {
+    if (!use_packets && !s.grammar && depth + 1 <= sampling::kShortlistMaxRows) {
       if constexpr (requires { engine_.TargetShortlistPackets(depth + 1, first, sampling::ShortlistRowSpecs{}); }) {
         sampling::ShortlistRowSpecs specs{};
         sampling::FillShortlistRowSpec(specs, 0, o, std::nullopt, false);
