@@ -7,7 +7,7 @@ It serves OpenAI and Anthropic APIs with speculative decoding and a memory and S
 |---|---|---|
 | **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8 · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.12` ABAB: `425.6` sampled `C=16` `60.4 ms/pass`, `354.5` `C=12`; `v0.44.8` sweep): 4,616 prefill, 138.1 / 121.4 (`C=1`), 386.7 / 370.5 (`C=12`), 399.3 / 383.1 (`C=16`) |
 | **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · `v0.44.13` ABBA: `C=4` MTP-3 `-6.9%` full-16 / `-8.9%` no-stall `ms/pass` (`41.7 tok/s` sampled); `v0.44.10` ABAB: `666` prefill (`16K`, `+9.2%`), `40 s` cold boot; `v0.44.8` sweep: 28.7 / 27.3 (`C=1`), 57.0 / 49.6 (`C=4`) |
-| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.11` ABAB: `2,322` prefill `16K`, `+6.5%`, `+2.0%` sampled `C=4`; `v0.44.8` sweep): 90.2 / 82.8 (`C=1`), 142.7 / 132.1 (`C=4`) |
+| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.15` ABBA: `153.7` `C=8` `+29.1%`, `128.6` `C=4` `+8.9%`, `73.4` `C=1` `+3.1%`, `2,369` `16K` prefill; `v0.44.8` sweep): 90.2 / 82.8 (`C=1`), 142.7 / 132.1 (`C=4`) |
 | **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8, `--dflash` · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `v0.44.14` SAGE `4.09`: `B=8` AR `120.6` / `114.6` (`2.57x` / `2.47x`), `78K` decode `24.9` (`2.50x`) & prefill `535` (`+22%`), `32K` `685` (`+11%`); `v0.44.13` `--dflash`: `76.8` / `69.0` math (`+61%` / `+47%`) |
 | **Source-build** | Qwen4-27B, HY4-Flash | [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
 
@@ -29,7 +29,7 @@ build/crucible serve <checkpoint-or-hf-repo> --port 8790
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.44.14 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.44.15 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -108,7 +108,7 @@ See all measured arms, watts, and clocks in [Benchmarks](docs/BENCHMARKS.md).
 <sub>As of v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced.</sub>
 <!-- results:end table -->
 
-`v0.44.11` (`4.05`): 2,322 prefill (`16K`, `+6.5%`); `v0.44.8`: 90.2 / 82.8 (`C=1`), 142.7 / 132.1 tok/s (`C=4`). [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [Rivals](docs/RIVALS.md)
+`v0.44.15` (`4.05`): 153.7 (`C=8`, `+29%`), 128.6 (`C=4`, `+8.9%`), 73.4 (`C=1`, `+3.1%`), 2,369 `16K`. [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [Rivals](docs/RIVALS.md)
 
 ## Features
 

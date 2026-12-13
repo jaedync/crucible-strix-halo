@@ -3,6 +3,27 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.15 (2026-12-13)
+
+Release v0.44.15 lifts Qwen3.8-Flash-Next `4.05 bpw` decode and multi-stream serving across `C=1`, `C=4`, and `C=8` (`libcrucible_flashnext.so`, `938/938` zero-spill ROCm 10.2 kernels, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity): `C=8` concurrent sampled MTP-7 reaches `153.74 tok/s` (`+29.06%` vs `v0.44.13`, acceptance `1.00 -> 1.79`), `C=4` sampled MTP-7 reaches `128.62 tok/s` (`+8.86%`, no-stall `73.10 -> 68.66 ms/pass`, `-6.08%`), and `C=1` sampled MTP-7 reaches `73.39 tok/s` (`+3.08%`, no-stall `39.36 -> 37.91 ms/pass`, `-3.69%`), while keeping `16K` cold prefill at `2,368.76 tok/s`.
+
+### Flash-Next single-pass `LoadNT` INT8 WMMA hyper-connection decode (`hc_wmma2.h`)
+
+- Added unified single-pass `LoadNT` INT8 WMMA hyper-connection decode kernels (`HcQ8WmmaDotsKernel<1,2>`, `HcQ8WmmaMidKernel`, `HcQ8WmmaMixKernel<1,2>`, `42..62` VGPRs, `0` spills) for `R = 1..32`, replacing the `48`-block straggler wave and cached weight loads of `HcW2Kernel` across all `97` HC sites per pass.
+- Guarded all three Flash-Next `HcQ8Launch` sites on `!NumericsExact() && hcw_.hi_only` so `CRUCIBLE_EXACT=1` and `CRUCIBLE_HC_MIX_HI=0` fall back cleanly to the two-half `HcW2Launch` path, with an explicit `R` in `1..32` bounds guard in `HcQ8Launch`.
+- Measured 2-round interleaved ABBA vs `v0.44.13` (`Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6`, ROCm 10.2, `performance` profile): `C=1` sampled MTP-7 `71.19 -> 73.25 tok/s` (`+2.89%`, no-stall `-3.44%`), `C=4` sampled MTP-7 `118.16 -> 123.09 tok/s` (`+4.17%`, no-stall `-4.07%`), and `C=8` sampled AR `119.12 -> 123.28 tok/s` (`+3.49%`, no-stall `-3.50%`).
+
+### Flash-Next wide-verify WMMA (`R=9..32`), default `GdnVerifyKernel`, and `C=8` 16-row MTP
+
+- Added `PrefillGemmOutKernel<1, 2>` (`62` VGPRs, `0` spills) and enabled fused WMMA projections (`G.a_in_wmma`, `P->head_wmma`) for Flash-Next verify passes at `R = 9..32` (`RM=1` for `R=9..16`, `RM=2` for `R=17..32`, gated off under `CRUCIBLE_EXACT=1`), while gating `K=7/8` wide groups (`4.18bpw_h6_ng8`) in `CanUseVerifyWmma` to `R > 16` so `LaunchPrefillGemmOutWide` never receives `RM=1`.
+- Hardened `LaunchPrefillGemmOut` on `K=3..5` to abort explicitly on `rm == 1` with an epilogue (matching `K=6`).
+- Enabled bitwise-equal `GdnVerifyKernel` by default on Flash-Next (`CRUCIBLE_GDN_VERIFY` defaults to `1` unless `CRUCIBLE_SPEC_SPAN > 8`, saving `1.15 ms/pass` at `C=4`), and enabled `PackedPassRowCap(16, 4, 8) = 16` for `C=8` 16-row batched MTP on Flash-Next.
+- Cumulative 2-round interleaved ABBA vs `v0.44.13` (`Qwen3.8-Flash-Next-exl3-4.05bpw_h6_ng6`, ROCm 10.2, `performance` profile, `9/9` `CRUCIBLE_EXACT=1` SHA-256 parity):
+  - `C=1` sampled MTP-7: `71.19 -> 73.39 tok/s` (`+3.08%`, no-stall `39.36 -> 37.91 ms/pass`, `-3.69%`).
+  - `C=4` sampled MTP-7: `118.16 -> 128.62 tok/s` (`+8.86%`, no-stall `73.10 -> 68.66 ms/pass`, `-6.08%`).
+  - `C=8` sampled MTP-7: `119.12 -> 153.74 tok/s` (`+29.06%`, `accept 1.00 -> 1.79`).
+  - `16K` cold prefill: `2,363.99 -> 2,368.76 tok/s` (`+0.20%`, flat).
+
 ## v0.44.14 (2026-12-13)
 
 Release v0.44.14 accelerates multi-stream and long-context serving for Inkling 2 Mini (`libcrucible_inkling2.so`, `99/99` zero-spill kernels across ROCm 7.2 and 10.2): `B=8` concurrent batched AR reaches `120.60 tok/s` greedy (`2.57x` vs `v0.44.13`) and `114.59 tok/s` `T=1.0` (`2.47x`) with `8/8` exact SHA-256 parity against serial `B=1`, while tiled long full-attention and `64K` split-KV speed up `32K` prefill by `+10.9%` (`684.85 tok/s`), `78K` prefill by `+22.2%` (`534.86 tok/s`), and `78K` decode by `2.50x` (`24.89 tok/s` AR, `24.83 tok/s` DSpark) and enable clean end-to-end `128K` retrieval (`453.89 tok/s` prefill, `13.48 tok/s` AR decode).
