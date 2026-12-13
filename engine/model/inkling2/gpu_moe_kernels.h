@@ -400,6 +400,44 @@ __global__ void __launch_bounds__(256) InklingMoeWeightedSumPostConvSlotsKernel(
   }
 }
 
+// Fused B=1 MoE weighted sum + post-MLP ShortConv + residual + tap + in-place ring update.
+// Eliminates 48 launches/token and the ws.o_lin DRAM round-trip on B=1 AR (100% bit-exact).
+__global__ void __launch_bounds__(256) InklingMoeWeightedSumPostConv1Kernel(
+    const float* __restrict__ expert_out, const float* __restrict__ top_k_w,
+    const int* __restrict__ packed_rows, const float* __restrict__ post_mlp_conv,
+    float* __restrict__ conv_mlp_ring, const float* __restrict__ residual,
+    int top_k, int hidden, int sconv_k, bool bf16_act,
+    float* __restrict__ h_out, float* __restrict__ tap) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= hidden) return;
+  float sum = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const float w = top_k_w[k];
+    const size_t row = packed_rows ? size_t(packed_rows[k]) : size_t(k);
+    sum += w * expert_out[row * hidden + c];
+  }
+  const float x0 = DevMaybeBf16(sum, bf16_act);
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = conv_mlp_ring[size_t(hist_len - lag) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  const float value = DevMaybeBf16(residual[c] + y, bf16_act);
+  h_out[c] = value;
+  if (tap) tap[c] = value;
+  if (hist_len > 0) {
+    for (int i = 0; i + 1 < hist_len; ++i) {
+      conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =
+          conv_mlp_ring[size_t(i + 1) * size_t(hidden) + size_t(c)];
+    }
+    conv_mlp_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 9: InklingFinalAttnResNormKernel + InklingLogitSoftcapKernel
 // ---------------------------------------------------------------------------

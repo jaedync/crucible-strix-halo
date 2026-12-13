@@ -455,9 +455,6 @@ inline void EnqueueForwardBody(
     HIP_OK(hipGetLastError());
     project(true);
 
-    InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-        ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
-        grouped ? ws.packed_rows : nullptr);
     // A tap refers to a logical visit, not a physical layer. Write it as
     // [token, tap, hidden] while the final residual is still in registers.
     float* tap = nullptr;
@@ -469,11 +466,20 @@ inline void EnqueueForwardBody(
     for (int k = 0; tap_ws && k < num_taps; ++k) {
       if (tap_ws->geom.target_layer_ids[k] == step.app + 1) tap = tap_ws->taps + size_t(k) * d;
     }
-    InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
-        ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
-        n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
-    if (n_tokens > 1 && hist_len > 0) {
-      update_conv(ws.o_lin, conv_slot.mlp, d);
+    if (!verify && n_tokens == 1) {
+      InklingMoeWeightedSumPostConv1Kernel<<<dim3(d_blocks), 256, 0, stream>>>(
+          ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv,
+          conv_slot.mlp, ws.residual, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap);
+    } else {
+      InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+          ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
+          grouped ? ws.packed_rows : nullptr);
+      InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
+          ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
+          n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+      if (n_tokens > 1 && hist_len > 0) {
+        update_conv(ws.o_lin, conv_slot.mlp, d);
+      }
     }
     HIP_OK(hipGetLastError());
 
