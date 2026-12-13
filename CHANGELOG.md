@@ -5,7 +5,7 @@ The same text is in the notes of each release on GitHub.
 
 ## v0.44.18 (2026-12-13)
 
-Release v0.44.18 delivers the Inkling 2 Mini Wave 2 decode roofline pass (`159.71 tok/s` `B=8` default OpenAI sampled, `155.97 tok/s` `B=8` greedy, `103.58 tok/s` `B=1` `--dflash` with `142.16 tok/s` math, and `49.84 tok/s` `B=1` AR, `119/119` zero-spill kernels on both ROCm 10.2 and ROCm 7.2), folds all `v0.44.17` review follow-ups and GPU parity tests, and updates `test_glm5next_gpu_parity.hip` to `Glm5NextExl3DecodeWmmaKernel<6>`.
+Release v0.44.18 delivers the Inkling 2 Mini Wave 2 decode roofline pass (`159.71 tok/s` `B=8` default OpenAI sampled, `155.97 tok/s` `B=8` greedy, `103.58 tok/s` `B=1` `--dflash` with `142.16 tok/s` math, and `49.84 tok/s` `B=1` AR, `118/118` zero-spill kernels on both ROCm 10.2 and ROCm 7.2), folds all `v0.44.17` review follow-ups and GPU parity tests, and updates `test_glm5next_gpu_parity.hip` to `Glm5NextExl3DecodeWmmaKernel<6>`.
 
 ### Inkling 2 Mini Wave 2 split-K `B=8` projections, fused MoE post-conv, DFlash prefetch, and single-launch 2D rollback (`engine/model/inkling2/`)
 
@@ -19,7 +19,7 @@ Release v0.44.18 delivers the Inkling 2 Mini Wave 2 decode roofline pass (`159.7
   - `B=8` default OpenAI greedy (no `"spec"`): `153.42 -> 155.97 tok/s` (`+1.67%`).
   - `B=1` AR greedy (`spec=0`): `49.27 -> 49.84 tok/s` (`+1.16%`).
   - Cold prefill: `4K` `815.01 -> 814.90` (`-0.01%`), `16K` `750.21 -> 751.29` (`+0.14%`), `32K` `675.68 -> 676.84` (`+0.17%`).
-- Verified with `119/119` zero-spill Inkling 2 kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity against `v0.44.17`, `4/4` Inkling 2 GPU tests, and `8` ASan+UBSan CPU tests.
+- Verified with `118/118` zero-spill Inkling 2 kernels on both ROCm 10.2 and ROCm 7.2, `8/8` `CRUCIBLE_EXACT=1` SHA-256 parity against `v0.44.17`, `4/4` Inkling 2 GPU tests, and `8` ASan+UBSan CPU tests.
 
 ### GLM-5.3-Flash GPU parity test fix (`tests/glm5next/test_glm5next_gpu_parity.hip`)
 

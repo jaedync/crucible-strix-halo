@@ -332,35 +332,6 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
 }
 
-__global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
-    const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
-    SlotBatchPtrs8 conv_mlp_rings, const float* __restrict__ residual,
-    int n_slots, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out) {
-  const int c = blockIdx.x * 256 + threadIdx.x;
-  const int b = blockIdx.y;
-  if (c >= hidden || b >= n_slots) return;
-  float* conv_mlp_ring = conv_mlp_rings.ptr[b];
-  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
-  const float inv_norm = rsqrtf(float(sconv_k + 1));
-  const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
-  const size_t idx = size_t(b) * size_t(hidden) + size_t(c);
-  const float x0 = mlp_accum[idx];
-  float acc = x0 * wc[sconv_k - 1];
-  for (int lag = 1; lag < sconv_k; ++lag) {
-    const float xl = conv_mlp_ring[size_t(hist_len - lag) * size_t(hidden) + size_t(c)];
-    acc += xl * wc[sconv_k - 1 - lag];
-  }
-  const float y = (acc + x0) * inv_norm;
-  h_out[idx] = DevMaybeBf16(residual[idx] + y, bf16_act);
-  if (hist_len > 0) {
-    for (int i = 0; i + 1 < hist_len; ++i) {
-      conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =
-          conv_mlp_ring[size_t(i + 1) * size_t(hidden) + size_t(c)];
-    }
-    conv_mlp_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
-  }
-}
-
 // Fused MoE weighted sum + multi-slot post-MLP ShortConv + residual (eliminates 48 launches/step and
 // the ws.o_lin DRAM round-trip on B=2..8 decode; 100% bit-exact to separate kernels).
 __global__ void __launch_bounds__(256) InklingMoeWeightedSumPostConvSlotsKernel(
