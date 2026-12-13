@@ -127,6 +127,9 @@ inline Glm5NextUploadOp MakeExl3TrellisOp(st::Checkpoint& ck, const std::string&
 inline Glm5NextUploadOp MakeToF32Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
   const st::TensorInfo ti = ck.Info(name);
   const Glm5NextSrcDtype sdt = ParseGlm5NextSrcDtype(ti.dtype, name);
+  if (sdt == Glm5NextSrcDtype::kI16) {
+    throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for F32 op on " + name);
+  }
   const size_t file_bytes = elems * Glm5NextSrcElemBytes(sdt);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: F32 source byte mismatch on " + name);
@@ -146,6 +149,9 @@ inline Glm5NextUploadOp MakeToF32Op(st::Checkpoint& ck, const std::string& name,
 inline Glm5NextUploadOp MakeToF16Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
   const st::TensorInfo ti = ck.Info(name);
   const Glm5NextSrcDtype sdt = ParseGlm5NextSrcDtype(ti.dtype, name);
+  if (sdt == Glm5NextSrcDtype::kI16) {
+    throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for F16 op on " + name);
+  }
   const size_t file_bytes = elems * Glm5NextSrcElemBytes(sdt);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: F16 source byte mismatch on " + name);
@@ -165,6 +171,9 @@ inline Glm5NextUploadOp MakeToF16Op(st::Checkpoint& ck, const std::string& name,
 inline Glm5NextUploadOp MakeToBf16Op(st::Checkpoint& ck, const std::string& name, uint8_t* dst, size_t elems) {
   const st::TensorInfo ti = ck.Info(name);
   const Glm5NextSrcDtype sdt = ParseGlm5NextSrcDtype(ti.dtype, name);
+  if (sdt == Glm5NextSrcDtype::kI16) {
+    throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for BF16 op on " + name);
+  }
   const size_t file_bytes = elems * Glm5NextSrcElemBytes(sdt);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
     throw std::runtime_error("glm5_next stream_loader: BF16 source byte mismatch on " + name);
@@ -185,6 +194,9 @@ inline Glm5NextUploadOp MakeSplitKvF16Op(st::Checkpoint& ck, const std::string& 
                                          int H, int Dk, int Dv, int R) {
   const st::TensorInfo ti = ck.Info(name);
   const Glm5NextSrcDtype sdt = ParseGlm5NextSrcDtype(ti.dtype, name);
+  if (sdt == Glm5NextSrcDtype::kI16) {
+    throw std::runtime_error("glm5_next stream_loader: integer dtype I16 not allowed for SplitKv op on " + name);
+  }
   const size_t total_elems = static_cast<size_t>(H) * static_cast<size_t>(Dk + Dv) * static_cast<size_t>(R);
   const size_t file_bytes = total_elems * Glm5NextSrcElemBytes(sdt);
   if (static_cast<size_t>(ti.end - ti.begin) != file_bytes) {
@@ -385,13 +397,15 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
       const size_t dst_eb = (op.kind == Glm5NextUploadOpKind::kToF32) ? 4u : 2u;
       const size_t max_eb = std::max(src_eb, dst_eb);
       const size_t chunk_elems = std::max<size_t>(1u, stage_bytes / max_eb);
+      const bool per_chunk_evict = op.elems > chunk_elems;
       for (size_t e0 = 0; e0 < op.elems; e0 += chunk_elems) {
         const size_t ec = std::min(chunk_elems, op.elems - e0);
         const size_t sb = ec * src_eb;
         const size_t db = ec * dst_eb;
+        const uint64_t chunk_off = op.file_offset + e0 * src_eb;
         uint8_t* raw = ensure_raw(sb);
         uint8_t* stage = stage_provider->StageFor(w, db);
-        stream_detail::PreadExact(fd, raw, sb, op.file_offset + e0 * src_eb, op.shard);
+        stream_detail::PreadExact(fd, raw, sb, chunk_off, op.shard);
         bytes_read.fetch_add(sb, std::memory_order_relaxed);
         if (op.kind == Glm5NextUploadOpKind::kToF32) {
           float* out = reinterpret_cast<float*>(stage);
@@ -408,6 +422,11 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
           }
         }
         sink.Copy1D(op.dst + e0 * dst_eb, stage, db, w);
+        if (per_chunk_evict) {
+          (void)posix_fadvise(fd, static_cast<off_t>(chunk_off), static_cast<off_t>(sb), POSIX_FADV_DONTNEED);
+          fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+          bytes_evicted.fetch_add(sb, std::memory_order_relaxed);
+        }
       }
       return;
     }
@@ -422,12 +441,14 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
       const size_t head_dst_bytes = head_elems * sizeof(uint16_t);
       const int h_chunk = std::max(
           1, std::min(H, static_cast<int>(stage_bytes / std::max<size_t>(1u, std::max(head_src_bytes, head_dst_bytes)))));
+      const bool per_chunk_evict = H > h_chunk;
       uint8_t* raw = ensure_raw(static_cast<size_t>(h_chunk) * head_src_bytes);
       uint8_t* stage = stage_provider->StageFor(w, static_cast<size_t>(h_chunk) * head_dst_bytes);
       for (int h0 = 0; h0 < H; h0 += h_chunk) {
         const int hc = std::min(h_chunk, H - h0);
         const size_t sb = static_cast<size_t>(hc) * head_src_bytes;
-        stream_detail::PreadExact(fd, raw, sb, op.file_offset + static_cast<uint64_t>(h0) * head_src_bytes, op.shard);
+        const uint64_t chunk_off = op.file_offset + static_cast<uint64_t>(h0) * head_src_bytes;
+        stream_detail::PreadExact(fd, raw, sb, chunk_off, op.shard);
         bytes_read.fetch_add(sb, std::memory_order_relaxed);
         uint16_t* uk_stage = reinterpret_cast<uint16_t*>(stage);
         uint16_t* uv_stage = uk_stage + static_cast<size_t>(hc) * uk_elems;
@@ -455,6 +476,11 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
                     reinterpret_cast<const uint8_t*>(uk_stage), static_cast<size_t>(hc) * uk_elems * sizeof(uint16_t), w);
         sink.Copy1D(op.dst2 + static_cast<size_t>(h0) * uv_elems * sizeof(uint16_t),
                     reinterpret_cast<const uint8_t*>(uv_stage), static_cast<size_t>(hc) * uv_elems * sizeof(uint16_t), w);
+        if (per_chunk_evict) {
+          (void)posix_fadvise(fd, static_cast<off_t>(chunk_off), static_cast<off_t>(sb), POSIX_FADV_DONTNEED);
+          fadvise_calls.fetch_add(1, std::memory_order_relaxed);
+          bytes_evicted.fetch_add(sb, std::memory_order_relaxed);
+        }
       }
       return;
     }
@@ -505,7 +531,15 @@ inline Glm5NextStreamStats ExecuteGlm5NextStreamPlan(const std::string& dir, con
         };
         std::vector<std::thread> pool;
         pool.reserve(static_cast<size_t>(active_workers - 1));
-        for (int w = 1; w < active_workers; ++w) pool.emplace_back(worker_fn, w);
+        try {
+          for (int w = 1; w < active_workers; ++w) pool.emplace_back(worker_fn, w);
+        } catch (...) {
+          next.store(win_count, std::memory_order_relaxed);
+          for (auto& t : pool) {
+            if (t.joinable()) t.join();
+          }
+          throw;
+        }
         worker_fn(0);
         for (auto& t : pool) t.join();
         if (first_err) std::rethrow_exception(first_err);

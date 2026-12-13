@@ -1330,6 +1330,10 @@ __global__ void __launch_bounds__(256) Glm5NextRestoreVerifyKernel(
     uint4* d4 = reinterpret_cast<uint4*>(last_hidden_dst);
     const uint4* s4 = reinterpret_cast<const uint4*>(trunk_h_src);
     for (uint32_t v = tid; v < vecs; v += 256u) d4[v] = s4[v];
+    const uint32_t tail_off = vecs << 4;
+    uint8_t* db = reinterpret_cast<uint8_t*>(last_hidden_dst);
+    const uint8_t* sb = reinterpret_cast<const uint8_t*>(trunk_h_src);
+    for (uint32_t j = tail_off + tid; j < hidden_bytes; j += 256u) db[j] = sb[j];
   }
 }
 
