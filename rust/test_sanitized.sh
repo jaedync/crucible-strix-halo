@@ -29,12 +29,18 @@ status=0
 for program in "${programs[@]}"; do
   echo "== $(basename "$program")"
   log="$(mktemp)"
+  prog_fail=0
   if ! LD_PRELOAD="$asan" ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
       timeout -k 10 600 "$program" >"$log" 2>&1; then
-    status=1
+    prog_fail=1
   fi
-  if grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$log"; then status=1; fi
-  tail -3 "$log"
+  if grep -qE "ERROR: (Address|Leak)Sanitizer|runtime error:" "$log"; then prog_fail=1; fi
+  if [ "$prog_fail" -ne 0 ]; then
+    status=1
+    cat "$log"
+  else
+    tail -3 "$log"
+  fi
   rm -f "$log"
 done
 [ "$status" -eq 0 ] && echo "SANITIZED TESTS PASS" || echo "SANITIZED TESTS FAIL"
