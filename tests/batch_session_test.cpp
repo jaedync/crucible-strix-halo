@@ -2356,8 +2356,9 @@ int main() {
       assert(tail_saves == saves_before + 1);
     }
 
-    // Regression (D4 size-aware slot LRU): a recent 2K helper slot must be evicted before an older 200K coding slot.
-    {
+    // The chat template adds the same user-role tokens after a shared system header.
+    // Those tokens do not make a short helper a continuation of the 200K session.
+    for (const int common : {0, 515}) {
       MockEngine e; e.context = 262144; e.prefill_rows = 262144; e.launch_rows = 262144;
       crucible::BatchSession<MockEngine> s(e, 2);
       crucible::BatchCacheHooks ch;
@@ -2376,9 +2377,10 @@ int main() {
       s.Open(2, helper1, true);
       (void)s.Prefill(2);
       assert(e.selected == 1);
-      // Third independent 2K helper must evict slot 1 (2K helper), NOT slot 0 (older 200K coding session)!
       auto helper2 = Request(3, 1);
       helper2.ids.assign(2000, 33);
+      helper2.shared_prefix_tokens = common ? 512 : 0;
+      std::fill_n(helper2.ids.begin(), common, 11);
       s.Open(3, helper2, true);
       assert(e.selected == 1);
     }
