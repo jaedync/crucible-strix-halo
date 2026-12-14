@@ -1,31 +1,30 @@
 # Crucible
 
-A zero-Python EXL3 and FP8 inference engine for AMD Strix Halo (`gfx1151`) with a unified server and per-family ROCm/HIP plugins.
-It serves OpenAI and Anthropic APIs with speculative decoding and a memory and SSD cache.
+A native C++/HIP and Rust EXL3 inference engine for AMD Strix Halo (`gfx1151`).
+It serves OpenAI and Anthropic APIs with exact speculative decoding and a tiered memory/SSD KV cache.
 
-| Model family | Formats and memory | Latest speed (greedy / vendor-sampled) |
+| Model | Pack & Memory | `v0.44.22` Speed (greedy / sampled, tok/s) |
 |---|---|---|
-| **Qwen4-35B-A3B** | EXL3 (4.08 HQ, 5.05 bpw), FP8, opt-in `q8-q4_1` KV · 96 to 128 GB · 1M | [Guide](docs/QWEN4.md) · `4.08 HQ` (`v0.44.22` sweep): `4,389 / 4,517 / 4,449` prefill (`4K/16K/32K`), `113.5 / 108.0` (`C=1`), `374.9 / 393.8` (`C=12`), `439.4 / 449.3` (`C=16`); `q8-q4_1` KV (`-9.65 GiB` at `C=16 256K`) |
-| **GLM-5.3-Flash** | EXL3 `sc_2.60bpw` (101.4 GiB, vision) · 128 GB · 1M | [Guide](docs/GLM5.md) · `sc_2.60bpw` (`v0.44.22` sweep): `676` prefill (`16K`), `23.1 / 20.4` (`C=1` MTP-3), `39.0 / 35.5` (`C=4` MTP-3, `161.1 ms/pass` sampled), `31 s` load |
-| **Qwen3.8-Flash-Next** | EXL3 ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`) · 96 to 128 GB · 262K / 524K | [Setup](docs/QUICKSTART.md) · `4.05` (`v0.44.22` sweep): `2,268 / 2,263` prefill (`16K/32K`), `70.9 / 72.4` (`C=1`), `126.8 / 128.6` (`C=4`), `162.1 / 154.4` (`C=8`) |
-| **Inkling-2-Mini** | EXL3 (`4.09`, `sc_5.10`), Native NVFP4/MXFP8, `--dflash` · 96 GB | [Benchmarks](docs/BENCHMARKS.md) · `SAGE 4.09` + `--dflash` (`v0.44.22` sweep): `1,108 / 1,024 / 900` prefill (`4K/16K/32K`), `49.0 / 48.5` (`B=1` AR), `88.8 / 85.0` (`B=1` `--dflash`; `142.0 / 134.9` math), `153.6 / 147.0` (`B=8` `--dflash`) |
-| **Source-build** | Qwen4-27B, HY4-Flash | [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Architecture](docs/ARCHITECTURE.md) |
+| **[Qwen4-35B-A3B](docs/QWEN4.md)** | EXL3 **`4.08`**, `5.05 bpw`<br>96 to 128 GB · 1M ctx | 16K prefill: **4,517**<br>1-stream: **113.5 / 108.0**<br>16-stream: **439.4 / 449.3** |
+| **[Qwen3.8-Flash-Next](docs/QUICKSTART.md)** | EXL3 `3.05`, **`4.05`**, `4.18 bpw`<br>96 to 128 GB · 524K ctx | 16K prefill: **2,268**<br>1-stream: **70.9 / 72.4**<br>8-stream: **162.1 / 154.4** |
+| **[Inkling-2-Mini](docs/BENCHMARKS.md)** | EXL3 **`4.09`**, `5.10 bpw`<br>96 GB · 128K ctx | 16K prefill: **1,024**<br>1-stream (`--dflash`): **88.8 / 85.0**<br>8-stream (`--dflash`): **153.6 / 147.0** |
+| **[GLM-5.3-Flash](docs/GLM5.md)** | EXL3 **`2.60 bpw`** (vision)<br>128 GB · 1M ctx | 16K prefill: **676**<br>1-stream (MTP-3): **23.1 / 20.4**<br>4-stream (MTP-3): **39.0 / 35.5** |
 
 ## Install and serve
 
-**One archive.** Install the server and four plugins (SHA-256 verified):
+**One archive.** Install the server and all four model plugins (SHA-256 verified):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/install.sh | bash
 ```
 
-**Serve any model.** The server detects the family, sets its model ID, and fits UMA slots (`--vision`, `--lora`):
+**Serve a model.** It detects the family, sets its model ID, and fits UMA slots (`--vision`, `--lora`):
 
 ```sh
 build/crucible serve <checkpoint-or-hf-repo> --port 8790
 ```
 
-**Build from source.** Compilation takes about 16 minutes with ROCm 7.2.4; `./crucible setup` runs Flash-Next setup:
+**Build from source** with ROCm 10.2:
 
 <!-- results:start clone -->
 ```sh
@@ -46,18 +45,18 @@ curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application
 
 ## What you need
 
-- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 96 GB memory (Qwen4-35B-A3B, Flash-Next `3.05`) or 128 GB (GLM-5.3-Flash, Flash-Next `4.05`/`4.18`).
-- **OS:** Linux x86_64. Serving needs zero Python.
-- **ROCm:** built with ROCm 10.2; runs on 10.2 (recommended), 10.1, and 7.2.4.
-- **GPU memory:** two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)).
-- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
+- **Hardware:** AMD Ryzen AI Max+ 395 (Radeon 8060S, `gfx1151`), 96 GB memory (Qwen4-35B-A3B, Inkling-2-Mini, Flash-Next `3.05`) or 128 GB (GLM-5.3-Flash, Flash-Next `4.05`/`4.18`).
+- **OS:** Linux x86_64 (`GLIBC >= 2.36`).
+- **ROCm:** Built with ROCm 10.2. `./crucible setup` installs the private ROCm 10.2 runtime.
+- **GPU memory:** Two kernel parameters expose unified memory to the GPU ([setup steps](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)).
+- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the KV cache.
 
 ## Greedy vs sampled
 
-Greedy (`T=0`) is myopic: picking one top token every step traps reasoning models in loops.
+Greedy (`T=0`) picks one top token per step and can trap reasoning models in loops.
 We publish greedy ceilings beside daily vendor-sampled speeds (default since `v0.44.8`).
-Cold prefill holds `140 W` boost (`2.7 GHz`), while decode hits memory bandwidth at `103 to 138 W` (`2.9 GHz`).
-See all measured arms, watts, and clocks in [Benchmarks](docs/BENCHMARKS.md).
+Cold prefill holds `140 W` boost (`2.7 GHz`), while decode saturates memory bandwidth at `103 to 138 W` (`2.9 GHz`).
+See every arm, power draw, and clock in [Benchmarks](docs/BENCHMARKS.md).
 
 ## Benchmarks
 
@@ -74,11 +73,10 @@ See all measured arms, watts, and clocks in [Benchmarks](docs/BENCHMARKS.md).
 
 <sub>As of v0.44.22 (Dec 13, 2026): Radeon 8060S, ROCm 10.2, performance, greedy and vendor-sampled.</sub>
 
-[Qwen4](docs/QWEN4.md) (`4.08 HQ`): 439.4 / 449.3 (`C=16`), 4,517 `16K`.
-[GLM5](docs/GLM5.md) (`sc_2.60bpw`): 39.0 / 35.5 (`C=4`), 676 `16K`.
-Inkling-2 (`SAGE 4.09`): 153.6 / 147.0 (`B=8`), 1,024 `16K` ([results.json](docs/results.json)).
+Full raw data in [Benchmarks](docs/BENCHMARKS.md) and [results.json](docs/results.json).
+Flash-Next EXL3 packs ([`turboderp/Qwen3.8-Flash-Next-exl3`](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3)): `3.05bpw_h5_ng5`, `4.05bpw_h6_ng6`, `4.18bpw_h6_ng8`.
 
-### Qwen3.8-Flash-Next
+### Qwen3.8-Flash-Next history
 
 <!-- results:start charts -->
 <p>
@@ -110,29 +108,28 @@ Inkling-2 (`SAGE 4.09`): 153.6 / 147.0 (`B=8`), 1,024 `16K` ([results.json](docs
 <sub>As of v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced.</sub>
 <!-- results:end table -->
 
-`v0.44.22` (`4.05`): 162.1 / 154.4 (`C=8`), 126.8 / 128.6 (`C=4`), 70.9 / 72.4 (`C=1`), 2,268 `16K`. [Benchmarks](docs/BENCHMARKS.md) · [Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [Rivals](docs/RIVALS.md)
+[Long context](docs/LONG_CONTEXT.md) · [Method](docs/RESULTS.md) · [History](docs/HISTORY.md) · [Rivals](docs/RIVALS.md)
 
 ## Features
 
-- Per-family C++20 ROCm/HIP plugins (`libcrucible_*.so`) for EXL3 and FP8, loaded in-process by `build/crucible`.
+- Per-family C++20 ROCm/HIP EXL3 plugins (`libcrucible_*.so`), loaded in-process by the Rust `crucible` binary (experimental `Qwen4-27B` and `HY4-Flash` code lives in source).
 - Exact speculative decoding (MTP and DFlash2): the target model verifies every draft token ([Qwen4 limits](docs/QWEN4.md#batch-exactness)).
-- Tiered memory and SSD conversation cache for fast multi-turn resume across restarts.
+- Tiered memory and SSD KV cache for fast multi-turn conversation resume across restarts.
 - OpenAI Chat, OpenAI Responses, and Anthropic Messages APIs with streaming, tools, reasoning effort, `--vision`, `--lora`, and up to 16 sessions.
-- `./crucible` CLI for setup, host checks, systemd service, rollback updates, and removal.
-- [Kiln](https://github.com/jaedync/crucible-kiln), a dashboard and OpenAI-compatible gateway.
+- [Kiln](https://github.com/jaedync/crucible-kiln): multi-model dashboard and gateway.
 
 ## Read more
 
 - [Qwen4-35B-A3B](docs/QWEN4.md), [GLM-5.3-Flash](docs/GLM5.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [Server](docs/SERVER.md), and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): changes and known limits for each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` without TLS or a key; public binds require a key.
-- [Updates](docs/UPDATES.md): the server checks GitHub for newer releases every 24 hours (`--no-update-check` disables this).
+- [Updates](docs/UPDATES.md): checks GitHub for newer releases every 24 hours (`--no-update-check` disables this).
 
-This is research software for one GPU architecture. It is not a production service.
+This is research software for one GPU architecture.
 
 ## Licenses
 
 The engine uses Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-**Model weights carry each upstream family's license** (Apache-2.0 for Qwen4 and Inkling 2 Mini, MIT for GLM-5.3-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next).
-Read [model weight licenses](docs/THIRD_PARTY.md#model-weights) before you download weights.
+**Model weights carry each upstream family's license** (Apache-2.0 for Qwen4 and Inkling-2-Mini, MIT for GLM-5.3-Flash, Qwen Community License 1.0 for Qwen3.8-Flash-Next).
+Read [model weight licenses](docs/THIRD_PARTY.md#model-weights) before downloading weights.
 This repository does not include weights.

@@ -49,5 +49,3 @@ Each module also has a charter `README.md` in its directory.
 Only the named packs and gfx1151 are qualified. The server has no TLS and no tenant isolation, and one key is the only access control. The conversation
 cache is opt-in and sits in host memory unless the disk tier is on. Generated tool arguments can be invalid: the server reports the
 error and never runs a tool. A long-context timing is not a quality test.
-
-Progress report: [https://srv.jaedyn.me/strix-halo-engine-optimization/index.html](https://srv.jaedyn.me/strix-halo-engine-optimization/index.html).
