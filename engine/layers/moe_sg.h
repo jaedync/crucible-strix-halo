@@ -49,7 +49,10 @@ namespace crucible {
 // counters immediately after its J job entries; static_assert checks they fit inside kSgCtlWords.
 constexpr int kSgJobWords = 8;
 constexpr int kSgCombBlocks = kHidden / 128;
-constexpr int kSgCtlWords = 2 + kSgJobWords * (kPackedRows * kTopK + MoeSharedChunks(kPackedRows));
+constexpr int MoeSgCtlWords(int top_k = kTopK) {
+  return 2 + kSgJobWords * (kPackedRows * top_k + MoeSharedChunks(kPackedRows));
+}
+constexpr int kSgCtlWords = MoeSgCtlWords(kTopK);
 static_assert(2 + kSgJobWords * MoeExpertJobs(kMoeSgStageMaxR) + kSgCombBlocks <= kSgCtlWords,
               "kSgCtlWords must hold MoeSgStageKernel combine counters");
 constexpr int kSgGuUnits = 2 * (kMoeInter / 16);  // 80
@@ -767,7 +770,7 @@ __device__ __forceinline__ unsigned SgClaim(unsigned* ctl, int lane) {
 // late claim lead in steps (SgLate; 0 = the next claim at the unit start).
 template <int R, int D, int DS, int CACHE = 4, int MUT = 0, int WPE = 1, int CBG = 1, int CBD = 1, int NPO = 0>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE))) MoeSgKernel(const LinJob* __restrict__ gu, const LinJob* __restrict__ dn,
-                                                   unsigned* __restrict__ ctl, int pass_rows) {
+                                                   unsigned* __restrict__ ctl, int pass_rows, int top_k = kTopK) {
   constexpr int NP = NPO & 15, OPT = NPO >> 4;
   __shared__ uint32_t xl[8][2 * R * 32 + 32];  // 2 x slots and a spare line
   const int lane = threadIdx.x & 31;
@@ -792,7 +795,7 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE)))
   }
   if (MUT != 20 && (pass_rows > kPackedRows || (pass_rows < kMaxRows ? pass_rows : kMaxRows) != R)) __builtin_trap();
   const int prows = MUT == 20 ? R : pass_rows;
-  const int U = prows * kTopK, J = MoeExpertJobs(prows), NS = J - U;
+  const int U = prows * top_k, J = MoeExpertJobs(prows, top_k), NS = J - U;
   // Live routed jobs are 0..n-1 (MoeRowsUniqueKernel clears K of the others).
   int n = 0;
   for (int b = 0; b < U; b += 32) {
@@ -990,13 +993,14 @@ int MoeSgGrid() {
 
 template <int R, int MUT = 0, int D = kSgDepth, int WPE = kSgWaves, int NP = kSgNp, int DS = kSgDepthK6, int OPT = 0,
           int CB = 0, int CBD_ = 0>
-void MoeSgEngineLaunch(const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0) {
+void MoeSgEngineLaunch(const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0,
+                       int top_k = kTopK) {
   constexpr int kCbg = CB ? CB : kSgCbg;
   constexpr int kCbd = CBD_ ? CBD_ : (CB ? CB : kSgCbd);
   const auto kernel = MoeSgKernel<R, D, DS, 4, MUT, WPE, kCbg, kCbd, NP | OPT << 4>;
   const int grid = MoeSgGrid<R, MUT, D, WPE, NP, DS, OPT, CB, CBD_>();
   hipLaunchKernelGGL(kernel, dim3(grid_cap > 0 ? std::min(grid, grid_cap) : grid), dim3(256), 0, 0, gu, dn, ctl,
-                     pass_rows);
+                     pass_rows, top_k);
 }
 
 // The shape of mode 12 is MoeSgModeShape(kMoeB128Hold); any other mode launches the default shape (the template
@@ -1015,13 +1019,14 @@ static_assert(MoeSgModeShape(kMoeB128Stream).depth == kSgDepth && MoeSgModeShape
 // the shape of MoeSgModeShape(12) with its grid cap, any other mode the default shape (3). MUT: the bench
 // mutants. grid_cap > 0 (bench) replaces the mode's cap.
 template <int R, int MUT = 0>
-void MoeSgModeLaunch(int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0) {
+void MoeSgModeLaunch(int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows, int grid_cap = 0,
+                     int top_k = kTopK) {
   constexpr MoeSgShape s = kSgModeShape12;
   if (mode == kMoeB128Hold || mode == kMoeB128Stage)
     MoeSgEngineLaunch<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt, 0, s.cbd>(
-        gu, dn, ctl, pass_rows, grid_cap > 0 ? grid_cap : MoeSgGridCap(mode, pass_rows));
+        gu, dn, ctl, pass_rows, grid_cap > 0 ? grid_cap : MoeSgGridCap(mode, pass_rows), top_k);
   else
-    MoeSgEngineLaunch<R, MUT>(gu, dn, ctl, pass_rows, grid_cap);
+    MoeSgEngineLaunch<R, MUT>(gu, dn, ctl, pass_rows, grid_cap, top_k);
 }
 
 // The grid of the instance that MoeSgModeLaunch<R>(mode, ...) launches (the same template arguments as above).
@@ -1035,7 +1040,8 @@ int MoeSgModeGrid(int mode) {
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_DECODE_MOE_SG_TU)
 void MoeSgCheckGrids(int mode);
-void LaunchMoeSgModeModular(int R, int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows);
+void LaunchMoeSgModeModular(int R, int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows,
+                            int top_k = kTopK);
 #else
 // Start-up check of the active mode (called where MoeSgCtlNeeded(mode) allocates the control words): the instance of
 // every R the engine can launch, MoeSgFirstR to kMaxRows. Only the shape of the active mode is checked; the other

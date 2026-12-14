@@ -22,6 +22,7 @@ mod prefix_admission;
 pub mod prefix_marks;
 pub mod scheduler;
 pub mod serial;
+pub mod slot_lru;
 pub mod sync;
 
 #[cfg(test)]

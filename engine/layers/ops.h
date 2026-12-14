@@ -6,6 +6,7 @@
 #include "../exl3/exl3.h"
 #include "cache_storage.h"
 #include "gdn_state_bf16.h"
+#include "moe_routing_config.h"
 #include "nonfinite_probe.h"
 #include "packed_state.h"
 #include "ple_args.h"
@@ -1142,6 +1143,47 @@ __global__ void __launch_bounds__(kExperts) MoeRouteKernel(const float* __restri
     wts[r * kSlots + e] = __expf(sl[e] - sl[0]) / sum;
   }
   if (e == 0) wts[r * kSlots + kTopK] = Sigmoid(lg[kExperts]);
+}
+
+// Runtime top_k + Eq. 4 per-token alpha_norm router (CRUCIBLE_MOE_TOP_K, CRUCIBLE_MOE_ALPHA_NORM).
+// Preserves exact (logit desc, expert_id asc) tie-breaking. When alpha_norm != 0, sums exp(sl[k] - sl[0])
+// over the trained top-kTopK experts (Z_k) while emitting top_k experts weighted by exp(sl[e] - sl[0]) / Z_k.
+__global__ void __launch_bounds__(kExperts) MoeRouteDynKernel(const float* __restrict__ logits,
+                                                              int* __restrict__ sel,
+                                                              float* __restrict__ wts,
+                                                              int top_k, int alpha_norm) {
+  __shared__ float lv[kExperts];
+  __shared__ float sl[kMaxRuntimeMoeTopK];
+  const int r = blockIdx.x, e = threadIdx.x;
+  const int denom_k = alpha_norm ? kTopK : top_k;
+  const int need_k = top_k > denom_k ? top_k : denom_k;
+  if (top_k < 1 || need_k > kMaxRuntimeMoeTopK || need_k > kExperts) __builtin_trap();
+  const float* lg = logits + (size_t)r * (kExperts + 1);
+  const float v = lg[e];
+#if CRUCIBLE_DEBUG_NONFINITE & 1
+  if (NanOrPosInf(v)) FlagNonfinite(kNfDecodeRoute);
+#endif
+  if (e < need_k) sl[e] = 0.f;
+  if (e < top_k) sel[(size_t)r * top_k + e] = 0;
+  lv[e] = v;
+  __syncthreads();
+  int rank = 0;
+  for (int i = 0; i < kExperts; ++i) {
+    const float o = lv[i];
+    rank += (o > v) || (o == v && i < e);
+  }
+  if (rank < need_k) {
+    if (rank < top_k) sel[(size_t)r * top_k + rank] = e;
+    sl[rank] = v;
+  }
+  __syncthreads();
+  const int slots = top_k + 1;
+  if (e < top_k) {
+    float sum = 0.f;
+    for (int k = 0; k < denom_k; ++k) sum += __expf(sl[k] - sl[0]);
+    wts[(size_t)r * slots + e] = __expf(sl[e] - sl[0]) / sum;
+  }
+  if (e == 0) wts[(size_t)r * slots + top_k] = Sigmoid(lg[kExperts]);
 }
 
 // ---- PLE (layer 1) ------------------------------------------------------------

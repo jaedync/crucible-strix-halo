@@ -14,6 +14,7 @@ use super::scheduler::{
     choose_with, encoder_rows, interleave_passes, packed_mode, Action, ChooseOptions, PendingPrefill,
     BURST_SHORT_ROWS, ENCODER_SLICE_BAND, ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER, PASS_EVENTS,
 };
+use super::slot_lru::{SlotEvictionTracker, SlotFinishReason};
 use super::sync::lock;
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
@@ -99,6 +100,7 @@ pub struct LiveRequest {
     pub prefilled: i64,
     pub(super) prefix_cut: usize,
     pub slot_context: i64,
+    pub slot_id: Option<usize>,
     pub restored: bool,
     pub vision_slices: i64,
     pub last_step: Option<f64>,
@@ -118,6 +120,7 @@ impl LiveRequest {
             prefilled: 0,
             prefix_cut: 0,
             slot_context: 0,
+            slot_id: None,
             restored: false,
             vision_slices: 0,
             last_step: None,
@@ -205,6 +208,8 @@ pub struct Batch {
     pub waiting: VecDeque<Arc<SchedJob>>,
     pub free_contexts: Vec<i64>,
     pub expected_contexts: Vec<i64>,
+    /// Size-aware and heat-aware slot eviction tracker synchronized with physical slots.
+    pub slot_lru: SlotEvictionTracker,
     /// id(first job) -> (first job, slot class, time)
     pub kept: IndexMap<usize, (Arc<SchedJob>, i64, f64)>,
     pub staging: HashMap<usize, StageRecord>,
@@ -279,6 +284,7 @@ impl Batch {
             waiting: VecDeque::new(),
             free_contexts: vec![],
             expected_contexts: vec![],
+            slot_lru: SlotEvictionTracker::default(),
             kept: IndexMap::new(),
             staging: HashMap::new(),
             compile_waits: HashMap::new(),
@@ -324,6 +330,59 @@ impl Batch {
 
     fn mono(&self) -> f64 {
         self.shared.clock.monotonic()
+    }
+
+    fn job_prefix_tokens(job: &SchedJob) -> Vec<i64> {
+        if let Some(prompt) = &job.payload.prompt {
+            return prompt.ids().iter().take(256).copied().collect();
+        }
+        if let Some(Value::List(ids)) = job.payload.fields.get("ids") {
+            return ids.iter().take(256).filter_map(|v| int_of(Some(v))).collect();
+        }
+        Vec::new()
+    }
+
+    pub fn job_session_key(job: &SchedJob) -> u64 {
+        // FNV-1a 64-bit hash over tenant, ablate mode, and initial prompt prefix (up to 64 tokens).
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        if let Some(tenant) = job.payload.fields.get("tenant").and_then(Value::as_str) {
+            mix(&mut h, b"T:");
+            mix(&mut h, tenant.as_bytes());
+        }
+        if let Some(ablate) = job.payload.fields.get("ablate").and_then(|v| int_of(Some(v))) {
+            mix(&mut h, b"A:");
+            mix(&mut h, &ablate.to_le_bytes());
+        }
+        let mut hashed_tokens = 0usize;
+        if let Some(prompt) = &job.payload.prompt {
+            for &tok in prompt.ids().iter().take(64) {
+                mix(&mut h, &tok.to_le_bytes());
+                hashed_tokens += 1;
+            }
+        } else if let Some(Value::List(ids)) = job.payload.fields.get("ids") {
+            for v in ids.iter().take(64) {
+                if let Some(tok) = int_of(Some(v)) {
+                    mix(&mut h, &tok.to_le_bytes());
+                    hashed_tokens += 1;
+                }
+            }
+        }
+        if hashed_tokens == 0 {
+            mix(&mut h, &(job as *const SchedJob as usize).to_le_bytes());
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    pub fn apply_pending_slot_outcomes(&mut self) {
+        for (session_key, outcome, at) in self.shared.drain_slot_outcomes() {
+            self.slot_lru.apply_session_outcome(session_key, outcome, at);
+        }
     }
 
     fn now(&self) -> f64 {
@@ -593,11 +652,13 @@ impl Batch {
             match kind {
                 "opened" => {
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
+                    let mut cached_progress: Option<u64> = None;
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
                         if (0..=entry.job.ids_len()).contains(&cached) {
                             entry.job.turn_set("opened_cached", Value::Int(cached));
                             entry.prefilled = cached;
                             entry.restored = cached > 0;
+                            cached_progress = Some(cached as u64);
                         }
                     }
                     if let Some(slices) = int_of(event.get("vision_slices")) {
@@ -606,6 +667,9 @@ impl Batch {
                         {
                             entry.vision_slices = slices;
                         }
+                    }
+                    if let Some(cached) = cached_progress {
+                        self.slot_lru.record_progress(id, cached, mono);
                     }
                 }
                 "token" => {
@@ -618,20 +682,29 @@ impl Batch {
                         entry.capped_at = Some(mono);
                     }
                     let job = entry.job.clone();
+                    let total_tokens = (job.ids_len() + entry.count).max(0) as u64;
+                    self.slot_lru.record_progress(id, total_tokens, mono);
                     let stamped = self.shared.stamp(&job, event);
                     self.deliver(&job, stamped)?;
                 }
                 "error" => {
                     let job = entry.job.clone();
+                    self.slot_lru.finish_request(id, SlotFinishReason::Cancelled, None, mono);
                     let error = crate::dict! {"event" => "error", "error" => constraint::DEAD_END, "status" => 503i64};
                     self.deliver(&job, Value::Dict(error))?;
                 }
                 _ => {
                     let job = entry.job.clone();
+                    let slot_context = entry.slot_context;
+                    let total_tokens = (job.ids_len() + entry.count).max(0) as u64;
                     let Value::Dict(mut done) = event else {
                         return protocol("The engine returned a non-object batch event.");
                     };
-                    done.insert("slot_context".into(), Value::Int(entry.slot_context));
+                    let finish_reason = done.get("finish_reason").and_then(Value::as_str);
+                    let has_tool_calls = job.turn_get("tool_calls").is_some_and(|v| v.truthy());
+                    let outcome = SlotFinishReason::from_finish_reason(finish_reason, has_tool_calls);
+                    self.slot_lru.finish_request(id, outcome, Some(total_tokens), mono);
+                    done.insert("slot_context".into(), Value::Int(slot_context));
                     let stamped = self.shared.stamp(&job, Value::Dict(done));
                     self.deliver(&job, stamped)?;
                 }
@@ -893,6 +966,7 @@ impl Batch {
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
+                self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                 self.compile_pending(entry)?;
                 return Ok((start, end));
             }
@@ -963,6 +1037,7 @@ impl Batch {
     /// server/batch_backend.py: _release
     pub fn release(&mut self, id: u64) -> SchedResult<()> {
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: _release"))?;
+        self.slot_lru.release_if_busy(id, SlotFinishReason::Stop, self.mono());
         self.forget_job(&entry.job);
         self.free_contexts.push(entry.slot_context);
         Ok(())
@@ -1020,8 +1095,10 @@ impl Batch {
         if self.state_disk {
             self.stage_ahead()?;
         }
+        self.apply_pending_slot_outcomes();
         let mut looped_blocked = false;
-        for job in self.waiting.clone() {
+        let snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
+        for (idx, job) in snapshot.iter().enumerate() {
             // continue_job queues the continuation before it cancels the first job: wait for that close.
             if let Some(after) = &job.after {
                 if !job.is_cancelled() && self.running(after) {
@@ -1041,7 +1118,7 @@ impl Batch {
                     looped_blocked = true;
                     continue;
                 }
-                match self.slot_for(&job) {
+                match self.slot_for(job) {
                     Some(slot) => slot_context = Some(slot),
                     None => continue,
                 }
@@ -1051,16 +1128,47 @@ impl Batch {
                     looped_blocked = true;
                     continue;
                 }
-                match self.slot_for(&job) {
+                match self.slot_for(job) {
                     Some(slot) => slot_context = Some(slot),
                     None => continue,
                 }
-                if self.wait_for_prefix(&job) {
+                // Size/heat-aware slot protection: if admitting this cold/helper job would evict a hot large
+                // resident slot (>= 100K tokens, heat > 0) AND a queued returning turn of that hot session is
+                // ready for the same slot class, let the hot session reclaim its slot first.
+                if let Some(slot) = slot_context {
+                    if !self.slot_lru.slots().is_empty() {
+                        let mono = self.mono();
+                        let sk = Self::job_session_key(job);
+                        let pfx = Self::job_prefix_tokens(job);
+                        let ptok = job.ids_len().max(0) as u64;
+                        if self.slot_lru.would_evict_hot_large(slot, ptok, sk, &pfx, mono) {
+                            let hot_waiter_ready = snapshot[idx + 1..].iter().any(|other| {
+                                !other.is_cancelled()
+                                    && !self.compile_waits.contains_key(&other.key())
+                                    && other.after.as_ref().is_none_or(|a| !self.running(a))
+                                    && (other.loop_banks_needed() == 0
+                                        || (!looped_blocked && other.loop_banks_needed() <= self.free_loop_banks()))
+                                    && self.slot_for(other) == Some(slot)
+                                    && !self.wait_for_prefix(other)
+                                    && self.slot_lru.matches_hot_large_slot(
+                                        slot,
+                                        other.ids_len().max(0) as u64,
+                                        Self::job_session_key(other),
+                                        &Self::job_prefix_tokens(other),
+                                    )
+                            });
+                            if hot_waiter_ready {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if self.wait_for_prefix(job) {
                     continue;
                 }
                 // The disk read runs before the open, so the open restores from memory (FIFO: later turns wait too).
-                let position = self.position(&job);
-                if self.state_disk && !self.staged(&job, STAGE_POLL_SECONDS, true, position, true)? {
+                let position = self.position(job);
+                if self.state_disk && !self.staged(job, STAGE_POLL_SECONDS, true, position, true)? {
                     return Ok(false);
                 }
             }
@@ -1068,13 +1176,13 @@ impl Batch {
                 self.staging.remove(&job.key());
                 self.queued_polls.remove(&job.key());
             }
-            self.take_waiting(&job);
+            self.take_waiting(job);
             let Some(slot) = slot_context else {
                 self.shared.add_pending(-job.ids_len());
-                self.forget_job(&job);
+                self.forget_job(job);
                 return Ok(true);
             };
-            return self.open_waiting(&job, slot);
+            return self.open_waiting(job, slot);
         }
         Ok(false)
     }
@@ -1417,6 +1525,20 @@ impl Batch {
         entry.prefix_cut = cut;
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
+        self.apply_pending_slot_outcomes();
+        let session_key = Self::job_session_key(job);
+        let prefix_tokens = Self::job_prefix_tokens(job);
+        // Key HTTP finish_reason notifications by exact engine request_id so a reused slot never
+        // collides with another idle slot sharing a coarse session_key prefix.
+        job.set_session_key(id);
+        entry.slot_id = self.slot_lru.acquire_in_class_with_prefix(
+            slot_context,
+            id,
+            session_key,
+            job.ids_len().max(0) as u64,
+            &prefix_tokens,
+            entry.admitted_at,
+        );
         self.active.insert(id, entry);
         let now = self.now();
         job.with_turn(|turn| {
@@ -1470,11 +1592,16 @@ impl Batch {
                         .active
                         .shift_remove(&request_id)
                         .ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
-                    self.forget_job(&job);
                     let now = self.mono();
+                    self.slot_lru.finish_request(request_id, SlotFinishReason::Length, None, now);
+                    self.forget_job(&job);
                     self.kept.insert(job.key(), (job.clone(), entry.slot_context, now));
                 }
-                _ => self.release(request_id)?,
+                _ => {
+                    let now = self.mono();
+                    self.slot_lru.finish_request(request_id, SlotFinishReason::Cancelled, None, now);
+                    self.release(request_id)?;
+                }
             }
             progress = true;
         }
@@ -1898,6 +2025,7 @@ impl Batch {
 
     /// One pass of the _work loop: cancellations, admissions, one scheduled command. True when it made progress.
     pub fn work_once(&mut self) -> SchedResult<bool> {
+        self.apply_pending_slot_outcomes();
         let mut progress = self.cancelled()?;
         // Bound admissions per pass so a refusal stream cannot starve active decoders or shutdown.
         for _ in 0..WAITING_LIMIT {
@@ -1926,6 +2054,7 @@ impl Batch {
         drop(admission);
         self.kept.clear();
         self.free_contexts = self.expected_contexts.clone();
+        self.slot_lru.configure_slots(&self.expected_contexts, self.mono());
         self.sync_count();
     }
 }

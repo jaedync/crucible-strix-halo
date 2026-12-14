@@ -253,7 +253,7 @@ class SampledGeneration {
   Proposals Drafts(int limit, int copy_span) {
     Proposals out;
     const int copy_depth = std::min(o_.lookup, limit);
-    auto copied = history_.Direct(std::min(copy_span, limit));
+    auto copied = history_.StackedDraft(std::min(copy_span, limit));
     const int rows = int(ctoks_.size());
     metrics_.Begin();
     eng_.Mtp(stk_, ctoks_.data(), rows, mpos_, copied.empty());
@@ -301,7 +301,7 @@ class SampledGeneration {
       if (!o_.dflash_draft) return Drafts(limit, copy_span);
       Proposals p;
       if (const int lu = std::min(o_.lookup, limit); lu > 1) {
-        auto copied = history_.Draft(lu);
+        auto copied = history_.StackedDraft(lu);
         if (copied.size() > 1) {
           TrimDrafts(copied, o_.stop_ids, limit);
           p.ids = std::move(copied);
@@ -331,7 +331,7 @@ class SampledGeneration {
     // the top-k candidates; on overflow or uncertified row fall back per row.
     sampling::ShortlistPackets packets;
     sampling::CandidateRows compact;
-    if (!o_.target_trace && !o_.conversation && !o_.dflash_draft) {
+    if (!o_.target_trace && !o_.conversation) {
       if constexpr (requires { eng_.TargetShortlistPackets(depth + 1, 0, sampling::ShortlistRowSpecs{}); }) {
         if (sampling::CanPenaltyShortlist(o_.sampling) && depth + 1 <= sampling::kShortlistMaxRows) {
           sampling::ShortlistRowSpecs specs{};
@@ -377,7 +377,7 @@ class SampledGeneration {
     result_.attempted += depth;
     if (proposals.lookup) {
       result_.lookup_accepted += accepted;
-      if (!o_.dflash_draft) history_.ObserveCopy(depth, accepted);
+      history_.ObserveCopy(depth, accepted);
     }
     ++result_.forwards;
     metrics_.Accepted(depth, accepted);

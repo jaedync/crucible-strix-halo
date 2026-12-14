@@ -194,9 +194,6 @@
                    [&](int l) { Block(l, m_.L[l], P.L[l], R, 0, 0, R); },
                    [&](int l) {
                      Dump(dump, l + 1, R);
-#ifdef QWEN4_MODEL_TARGET
-                     if (dflash2_) dflash2_->CaptureLayer(l, H_, kWide, R);
-#endif
                    });
 #ifdef QWEN4_MODEL_TARGET
     if (dflash2_) {

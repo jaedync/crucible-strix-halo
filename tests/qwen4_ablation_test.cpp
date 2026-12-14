@@ -296,6 +296,88 @@ bool CheckFile(const char* path) {
          count[int(AblationKind::kShexp)] == 11;
 }
 
+void TestRank2ExtendedReferencesAndRotation() {
+  // Rank-2 abl_attn_in reference vs FP64 and b=0 bit-exact identity.
+  std::vector<float> a_in = Unit(kMixerOutWidth, 10), a_in1 = Unit(kMixerOutWidth, 11);
+  a_in.insert(a_in.end(), a_in1.begin(), a_in1.end());
+  std::vector<float> b_in = Wave(kHidden, 0.017, 0.6), b_in1 = Wave(kHidden, 0.023, -0.4);
+  b_in.insert(b_in.end(), b_in1.begin(), b_in1.end());
+  const auto x = Wave(kMixerOutWidth, 0.031, 1.5);
+  const auto y = Wave(kHidden, 0.019, 1.8);
+  const float post[kStreams] = {1.f, 0.5f, -0.25f, 0.f};
+
+  std::vector<double> y_fp64(kHidden);
+  crucible::AblateLinearRefFp64(y.data(), x.data(), kMixerOutWidth, kHidden, a_in.data(), b_in.data(), 2,
+                                y_fp64.data());
+  std::vector<float> H(size_t(kStreams) * kHidden, 0.5f);
+  crucible::AblateAttnInWriteRankRef(y.data(), x.data(), a_in.data(), b_in.data(), 2, post, H.data());
+  for (int s = 0; s < kStreams; ++s) {
+    for (int d = 0; d < kHidden; ++d) {
+      const double want = 0.5 + double(post[s]) * y_fp64[size_t(d)];
+      assert(std::fabs(double(H[size_t(s) * kHidden + d]) - want) < 1e-4);
+    }
+  }
+  std::vector<float> stock(size_t(kStreams) * kHidden, 0.5f), ident(stock);
+  const std::vector<float> zero2(2 * size_t(kHidden), 0.f);
+  crucible::AblateWriteStockRef(y.data(), post, stock.data());
+  crucible::AblateAttnInWriteRankRef(y.data(), x.data(), a_in.data(), zero2.data(), 2, post, ident.data());
+  assert(std::memcmp(stock.data(), ident.data(), stock.size() * sizeof(float)) == 0);
+
+  // Rank-2 abl_routed + abl_shexp reference vs FP64 and b=0 identity.
+  std::vector<float> ar = Unit(kHidden, 21), ar1 = Unit(kHidden, 22);
+  ar.insert(ar.end(), ar1.begin(), ar1.end());
+  std::vector<float> br = Wave(kHidden, 0.013, 0.09), br1 = Wave(kHidden, 0.029, -0.05);
+  br.insert(br.end(), br1.begin(), br1.end());
+  std::vector<float> as = Unit(kHidden, 31), as1 = Unit(kHidden, 32);
+  as.insert(as.end(), as1.begin(), as1.end());
+  std::vector<float> bs = Wave(kHidden, 0.019, 0.25), bs1 = Wave(kHidden, 0.037, -0.15);
+  bs.insert(bs.end(), bs1.begin(), bs1.end());
+  const auto y_r = Wave(kHidden, 0.015, 1.1), y_s = Wave(kHidden, 0.027, 1.4);
+  const float g = 0.41f;
+  std::vector<float> ym(kHidden);
+  for (int d = 0; d < kHidden; ++d) ym[d] = y_r[d] + g * y_s[d];
+  double cr0 = 0, cr1 = 0, cs0 = 0, cs1 = 0;
+  for (int d = 0; d < kHidden; ++d) {
+    const double yr_d = double(ym[d]) - g * double(y_s[d]);
+    cr0 += double(ar[d]) * yr_d;
+    cr1 += double(ar[kHidden + d]) * yr_d;
+    cs0 += double(as[d]) * double(y_s[d]);
+    cs1 += double(as[kHidden + d]) * double(y_s[d]);
+  }
+  std::vector<float> Hm(size_t(kStreams) * kHidden, -0.5f);
+  crucible::AblateMoeWriteRankRef(ym.data(), y_s.data(), g, ar.data(), br.data(), 2, as.data(), bs.data(), 2, post,
+                                  Hm.data());
+  for (int s = 0; s < kStreams; ++s) {
+    for (int d = 0; d < kHidden; ++d) {
+      const double v = double(ym[d]) - double(br[d]) * cr0 - double(br[kHidden + d]) * cr1 -
+                       g * double(bs[d]) * cs0 - g * double(bs[kHidden + d]) * cs1;
+      assert(std::fabs(double(Hm[size_t(s) * kHidden + d]) - (-0.5 + double(post[s]) * v)) < 1e-4);
+    }
+  }
+  std::vector<float> mstock(size_t(kStreams) * kHidden, -0.5f), mident(mstock);
+  crucible::AblateWriteStockRef(ym.data(), post, mstock.data());
+  crucible::AblateMoeWriteRankRef(ym.data(), y_s.data(), g, ar.data(), zero2.data(), 2, as.data(), zero2.data(), 2,
+                                  post, mident.data());
+  assert(std::memcmp(mstock.data(), mident.data(), mstock.size() * sizeof(float)) == 0);
+
+  // Rank-2 EXL3 suh rotation preserves both rows independently.
+  std::mt19937 rng(20261214);
+  std::uniform_real_distribution<float> uni(0.5f, 2.f);
+  std::vector<uint16_t> suh(kMixerOutWidth);
+  for (int i = 0; i < kMixerOutWidth; ++i) {
+    const _Float16 h = _Float16((rng() & 1 ? -1.f : 1.f) * uni(rng));
+    std::memcpy(&suh[size_t(i)], &h, 2);
+  }
+  const std::vector<float> r2 = crucible::RotateLoraAForExl3F16Scale(a_in, 2, kMixerOutWidth, suh.data());
+  const std::vector<float> r0 = crucible::RotateLoraAForExl3F16Scale(
+      std::vector<float>(a_in.begin(), a_in.begin() + kMixerOutWidth), 1, kMixerOutWidth, suh.data());
+  const std::vector<float> r1 = crucible::RotateLoraAForExl3F16Scale(
+      std::vector<float>(a_in.begin() + kMixerOutWidth, a_in.end()), 1, kMixerOutWidth, suh.data());
+  assert(r2.size() == 2 * size_t(kMixerOutWidth));
+  assert(std::memcmp(r2.data(), r0.data(), size_t(kMixerOutWidth) * sizeof(float)) == 0);
+  assert(std::memcmp(r2.data() + kMixerOutWidth, r1.data(), size_t(kMixerOutWidth) * sizeof(float)) == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -305,6 +387,7 @@ int main(int argc, char** argv) {
   TestMoeReference();
   TestQwen4Pins();
   TestAttnInExl3Rotation();
+  TestRank2ExtendedReferencesAndRotation();
   std::puts("qwen4_ablation_test: ok");
   int bad = 0;
   for (int i = 1; i < argc; ++i) bad += CheckFile(argv[i]) ? 0 : 1;

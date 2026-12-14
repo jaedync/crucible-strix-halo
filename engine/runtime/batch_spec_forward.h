@@ -93,9 +93,6 @@
                    [&](int layer) { Block(layer,m_.L[layer],P.L[layer],rows,0,0,1); },
                    [&](int layer) {
                      Dump(dump,layer+1,rows);
-#ifdef QWEN4_MODEL_TARGET
-                     if (dflash2_) dflash2_->CaptureLayer(layer, H_, kWide, rows);
-#endif
                    });
     return Head(m_.final_hc,P,rows);
   }

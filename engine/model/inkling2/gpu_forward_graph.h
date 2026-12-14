@@ -47,23 +47,25 @@ class Inkling2ForwardGraphs {
                              Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
                              hipStream_t stream, ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
                              Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
-                             Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}) {
+                             Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {},
+                             crucible::FamilyAblationPass abl = {}) {
     if (&dw != dw_) throw std::invalid_argument("inkling2: forward graphs are bound to other weights");
     if (!stream) throw std::invalid_argument("inkling2: forward graphs need a non-null stream");
     const int n_tokens = int(tokens.size());
     if (n_tokens > kMaxGraphForwardTokens) {
       ++eager_;
-      return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, tap_ws, verify, capture);
+      return ForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, tap_ws, verify,
+                              capture, abl);
     }
     ValidateForwardTokensGpu(dw, tokens, st, ws, logits_mode, tap_ws, verify, capture);
     if (n_tokens == 0) return {};
     const int pos0 = st.pos;
-    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture);
+    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture, abl);
 
     Cache::CachedGraph* entry = cache_.Find(key);
     if (!entry) entry = &Capture(key, ws, stream, [&] {
       EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
-                         tap_ws, verify, capture);
+                         tap_ws, verify, capture, abl);
     });
     std::copy_n(tokens.data(), size_t(n_tokens), host_tokens_.data());
     HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
@@ -80,7 +82,8 @@ class Inkling2ForwardGraphs {
                        Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
                        hipStream_t stream, ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
                        Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
-                       Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}) {
+                       Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {},
+                       crucible::FamilyAblationPass abl = {}) {
     if (&dw != dw_) throw std::invalid_argument("inkling2: forward graphs are bound to other weights");
     if (!stream) throw std::invalid_argument("inkling2: forward graphs need a non-null stream");
     const int n_tokens = int(tokens.size());
@@ -90,11 +93,11 @@ class Inkling2ForwardGraphs {
     }
     ValidateForwardTokensGpu(dw, tokens, st, ws, logits_mode, tap_ws, verify, capture);
     const int pos0 = st.pos;
-    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture);
+    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture, abl);
     Cache::CachedGraph* entry = cache_.Find(key);
     if (!entry) entry = &Capture(key, ws, stream, [&] {
       EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
-                         tap_ws, verify, capture);
+                         tap_ws, verify, capture, abl);
     });
     std::copy_n(tokens.data(), size_t(n_tokens), host_tokens_.data());
     HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
@@ -113,11 +116,13 @@ class Inkling2ForwardGraphs {
 
   std::vector<float> ForwardSlots(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
                                   const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-                                  bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {});
+                                  bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {},
+                                  crucible::FamilyAblationPass abl = {});
 
   void ForwardSlotsOnDevice(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
                             const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-                            bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {});
+                            bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {},
+                            crucible::FamilyAblationPass abl = {});
 
   // Drops every graph. Call it before freeing or replacing a bound object.
   void Clear() { cache_.Clear(); }
@@ -128,7 +133,8 @@ class Inkling2ForwardGraphs {
  private:
   ForwardGraphKey MakeKey(int n_tokens, ForwardLogitsMode mode, bool bf16, const Inkling2DeviceState& st,
                           const Inkling2DeviceWorkspace& ws, const Inkling2MtpDeviceWorkspace* tap_ws,
-                          const Inkling2VerifyStaging* verify, DFlashTapBuffer capture) const {
+                          const Inkling2VerifyStaging* verify, DFlashTapBuffer capture,
+                          crucible::FamilyAblationPass abl = {}) const {
     auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
     ForwardGraphKey k;
     k.n_tokens = n_tokens;
@@ -156,6 +162,8 @@ class Inkling2ForwardGraphs {
       k.draft_tap_ids = capture.geom->target_layer_ids;
     }
     k.pos_dev = addr(pos_dev_);
+    k.ablate = abl.Active() ? addr(abl.abl) : 0;
+    k.ablate_stock_mask = abl.Active() ? abl.stock_mask : 0;
     return k;
   }
 

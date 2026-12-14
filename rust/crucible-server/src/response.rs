@@ -551,6 +551,9 @@ impl CompletionResponse {
             }
         }
         let cached = event.get("cached_tokens").cloned();
+        if let Some(session_key) = wire.jobs.last().and_then(|j| j.session_key()) {
+            service.backend.record_finish_outcome(session_key, &reason);
+        }
         let timing = crate::timings::timings(&wire.jobs, self.prompt_count, n, cached.as_ref(), None);
         let timing = timing.map(|t| dict! {"timings" => Value::Dict(t)});
         if self.request.stream {

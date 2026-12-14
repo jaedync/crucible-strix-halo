@@ -35,6 +35,7 @@
 #include "../model/inkling2/pack_reader.h"
 #include "../model/inkling2/spec_verify.h"
 #include "../model/inkling2/state.h"
+#include "../runtime/ablate_request.h"
 #include "../runtime/fatal.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
@@ -856,10 +857,18 @@ inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int voca
         throw std::runtime_error("tenant must be 64 hex characters");
       }
       saw_tenant = true;
-      const std::string t = s.Str();
-      if (!IsValidTenantHex64(t)) throw std::runtime_error("tenant must be 64 hex characters");
+      const auto parsed = crucible::ParseTenantHex(s.Str());
+      if (!parsed) throw std::runtime_error("tenant must be 64 hex characters");
+      req.tenant = *parsed;
+    } else if (key == "ablate") {
+      const int v = ReadServeInt32(s, "ablate");
+      if (v != 0 && v != 1) throw std::runtime_error("ablate must be 0 or 1");
+      if (v == 1 && !crucible::AblateRequestMode()) {
+        throw std::runtime_error("ablate requires CRUCIBLE_ABLATE_MODE=request");
+      }
+      req.ablate = (v == 1);
     } else if (key == "images" || key == "constraint" || key == "constraint_from" || key == "output_sampling" ||
-               key == "think_end_id" || key == "in_thinking" || key == "top_logprobs" || key == "ablate" ||
+               key == "think_end_id" || key == "in_thinking" || key == "top_logprobs" ||
                key == "ablate_id" || key == "loop_passes" || key == "loop_id" || key == "lora_ids" ||
                key == "steer_ids") {
       s.Skip();
@@ -880,6 +889,7 @@ inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int voca
   if (req.penalty_prompt > int64_t(req.ids.size())) {
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   }
+  if (req.ablate) req.tenant = crucible::AblatedTenant(req.tenant);
   return req;
 }
 
@@ -1109,7 +1119,8 @@ class Inkling2HostServe final : public ServeBackend {
     ready += std::to_string(info_.vocab) + ",\"context\":" + std::to_string(info_.context) +
              ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" + std::to_string(info_.layers) +
              ",\"streams\":" + std::to_string(streams_) + ",\"prefill_rows\":" + std::to_string(info_.prefill_rows) +
-             ",\"slot_contexts\":" + slot_ctxs + ",\"ping\":true,\"cache_tail\":false,\"line_bytes\":" +
+             ",\"slot_contexts\":" + slot_ctxs + (info_.ablate_request ? ",\"ablate_request\":1" : "") +
+             ",\"ping\":true,\"cache_tail\":false,\"line_bytes\":" +
              std::to_string(kInkling2ServeLineBytes) + ",\"model\":{\"arch\":\"inkling2_loop\",\"vocab\":" +
              std::to_string(info_.vocab) + ",\"eos\":" + std::to_string(info_.eos) + ",\"layers\":" +
              std::to_string(info_.layers) + ",\"hidden\":" + std::to_string(info_.hidden) + "}}";
@@ -1143,6 +1154,10 @@ class Inkling2HostServe final : public ServeBackend {
         open_recoverable = true;
         if (cmd.open_error) throw std::runtime_error(*cmd.open_error);
         OpenRequest req = *cmd.open_req;
+        if (req.ablate && !info_.ablate_request) {
+          throw Failure(CRUCIBLE_E_REFUSED,
+                        "inkling2 serve: ablate=1 requires CRUCIBLE_ABLATE=FILE and CRUCIBLE_ABLATE_MODE=request");
+        }
         if (active_.contains(cmd.request_id)) {
           throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 serve: duplicate active request_id");
         }

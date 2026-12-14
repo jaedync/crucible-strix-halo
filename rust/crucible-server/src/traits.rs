@@ -29,6 +29,10 @@ pub trait Job: Send + Sync {
     fn bounded_at(&self) -> Value {
         Value::Null
     }
+    /// Session key assigned by the batched slot LRU tracker, if any.
+    fn session_key(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub type JobRef = Arc<dyn Job>;
@@ -97,6 +101,8 @@ pub trait Backend: Send + Sync {
     fn model_info_vocab(&self) -> i64 {
         LEGACY_VOCAB
     }
+    /// Reports a parsed HTTP turn finish_reason (e.g. "tool_calls", "stop", "length") to slot LRU tracking.
+    fn record_finish_outcome(&self, _session_key: u64, _finish_reason: &str) {}
 }
 
 pub const LEGACY_VOCAB: i64 = 248320;

@@ -361,4 +361,44 @@ mod tests {
             "top_k 20; non-thinking: temperature 0.7, top_k 0, top_p 1, min_p 0, presence_penalty 1.5"
         );
     }
+
+    #[test]
+    fn qwen4_coding_sampler_defaults_are_safe_against_t0_and_presence_penalty() {
+        let dir = std::env::temp_dir().join(format!("crucible-q4-sampler-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_args = Args(Default::default());
+
+        for (case, gen_cfg) in [
+            ("missing", None),
+            ("greedy_do_sample_false", Some(r#"{"do_sample": false, "temperature": 0.0}"#)),
+            ("greedy_temp_zero", Some(r#"{"do_sample": true, "temperature": 0.0}"#)),
+            ("vendor_thinking", Some(r#"{"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}"#)),
+        ] {
+            let sub = dir.join(case);
+            std::fs::create_dir_all(&sub).unwrap();
+            if let Some(cfg) = gen_cfg {
+                std::fs::write(sub.join("generation_config.json"), cfg).unwrap();
+            }
+            for family in [ModelFamily::Qwen4Moe, ModelFamily::Qwen4Dense] {
+                assert!(family.thinking(), "{family:?} must default to thinking mode");
+                let defs = family.defaults(&sub, &empty_args, Field::Max).unwrap().native();
+                // Thinking coding mode: never implicit T=0 loop trap; presence_penalty strictly 0.0.
+                assert_eq!(defs.temperature, 1.0, "{case} {family:?}");
+                assert_eq!(defs.top_p, 0.95, "{case} {family:?}");
+                assert_eq!(defs.top_k, 20, "{case} {family:?}");
+                assert_eq!(defs.presence_penalty, 0.0, "{case} {family:?}");
+                assert_eq!(defs.output_sampling_preset, "none", "{case} {family:?}");
+                // Non-thinking profile uses vendor non-thinking parameters cleanly.
+                let nt = defs.for_mode(false);
+                assert_eq!(nt.temperature, 0.7, "{case} {family:?}");
+                assert_eq!(nt.top_p, 0.8, "{case} {family:?}");
+                assert_eq!(nt.top_k, 20, "{case} {family:?}");
+                assert_eq!(nt.presence_penalty, 1.5, "{case} {family:?}");
+                // Explicit T=0 clears default penalties so greedy benchmarks remain exact.
+                assert_eq!(nt.penalties(0.0), [0.0, 0.0, 1.0], "{case} {family:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -141,8 +141,10 @@ void Engine::InitPrefill() {
   std::fprintf(stderr,"prefill numerics: %s\n",pf_split_ ? "exact split (CRUCIBLE_PF_EXACT_SPLIT)"
                : "fp16 HC dots and QSA operands, fp16 pd");
   auto& a=pf_moe_;
-  const size_t routes=(size_t)pf_room_rows_*kTopK, rows=(size_t)pf_room_rows_*kSlots;
+  const size_t routes=(size_t)pf_room_rows_*moe_top_k_, rows=(size_t)pf_room_rows_*moe_slots_;
   a.dispatch.selected=sel_moe_;
+  a.dispatch.top_k=moe_top_k_;
+  a.top_k=moe_top_k_;
   a.dispatch.tile_counts=Zeros<int>(kExperts*((routes+255)/256));
   a.dispatch.counts=Zeros<int>(kExperts); a.dispatch.offsets=Zeros<int>(kExperts+1);
   a.dispatch.pairs=Zeros<int>(routes); a.dispatch.row_ids=Zeros<int>(routes);
@@ -315,6 +317,14 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   const bool half_x=R>8;
   const bool h_fp16=UseFp16PrefillH(R);
   HcRead(L.hca,R,!cache_only,half_x ? pf_x_ : nullptr,half_x,PrefillH(R),PrefillHStride(R),0,h_fp16); Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+  if (li > 0 && li < kLayers && dflash2_ && prefill_draft_skip_ < R && qwen4::DFlashAuxSlot(li - 1) >= 0) {
+    const void* src = half_x
+        ? static_cast<const void*>(pf_x_ + size_t(prefill_draft_skip_) * kHidden)
+        : static_cast<const void*>(x_ + size_t(prefill_draft_skip_) * kHidden);
+    dflash2_->CaptureMixed(li - 1, src, R - prefill_draft_skip_, half_x, true);
+  }
+#endif
   const auto lin=[&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.k.IsBf16() : L.gdn.qkv.IsBf16();
   // The micro, eager, and WY WMMA scans read and write S_true only.
@@ -510,11 +520,13 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   if (moe_gate_lora)
     LoopLoraAddF32(x_, kHidden, rlog_, kExperts + 1, loop_pass_, li, LoopTarget::kMoeGate, R);
 #ifdef MODULAR_BUILD
-  LaunchPrefillMoeRouteWaveModular(rlog_,sel_moe_,wts_,R); Mark("moe_router");
+  LaunchPrefillMoeRouteWaveModular(rlog_,sel_moe_,wts_,R,moe_top_k_,moe_alpha_norm_); Mark("moe_router");
 #else
-  PrefillMoeRouteWaveKernel<<<(R+7)/8,256>>>(rlog_,sel_moe_,wts_,R); Mark("moe_router");
+  if (!MoeOverrideActive()) PrefillMoeRouteWaveKernel<<<(R+7)/8,256>>>(rlog_,sel_moe_,wts_,R);
+  else PrefillMoeRouteWaveDynKernel<<<(R+7)/8,256>>>(rlog_,sel_moe_,wts_,R,moe_top_k_,moe_alpha_norm_ ? 1 : 0);
+  Mark("moe_router");
 #endif
-  if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, loop_sh_w_, R);
+  if (sh_lora) LoopZeroSharedWeightKernel<<<(R + 255) / 256, 256>>>(wts_, loop_sh_w_, R, moe_top_k_);
   // prefill-rows: CRUCIBLE_ROUTE_DUMP also records the bulk launches (the MoE bench replays them).
   if (route_dump_ && li<kLayers) DumpRoutes(li,R);
 #ifdef QWEN4_MODEL_TARGET
@@ -523,15 +535,19 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     if (!fp8_pf_gu_tiles_ || !fp8_pf_dn_tiles_ || !fp8_pf_counts_) std::abort();
     auto a=pf_moe_;
     a.dispatch.rows=R;
-    prefill::LaunchMoeDispatch(a.dispatch);
-    qwen4::Fp8MoeInverseKernel<<<(R*kTopK+255)/256,256>>>(a.dispatch.pairs,a.inverse,R*kTopK);
+    a.dispatch.top_k=moe_top_k_;
+    a.top_k=moe_top_k_;
+    if (!MoeOverrideActive()) prefill::LaunchMoeDispatch(a.dispatch);
+    else prefill::LaunchMoeDispatchDyn(a.dispatch);
+    const int total_routes = R * moe_top_k_;
+    qwen4::Fp8MoeInverseKernel<<<(total_routes+255)/256,256>>>(a.dispatch.pairs,a.inverse,total_routes);
     qwen4::Fp8MoePrefillPlanKernel<<<1,256>>>(a.dispatch.offsets,fp8_pf_gu_tiles_,fp8_pf_dn_tiles_,fp8_pf_counts_);
     Mark("moe_route");
     float* routed_mid = a.pg;
-    float* shared_g = a.pg + (size_t)R * kTopK * kMoeInter;
+    float* shared_g = a.pg + (size_t)total_routes * kMoeInter;
     float* shared_u = a.pu;
     float* routed_dn = a.pd;
-    float* shared_dn = a.pd + (size_t)R * kTopK * kHidden;
+    float* shared_dn = a.pd + (size_t)total_routes * kHidden;
     qwen4::Fp8MoePrefillGateUpKernel<<<1024,256>>>(
         L.moe.d_fp8_experts,fp8_pf_gu_tiles_,fp8_pf_counts_,a.dispatch.row_ids,x_,routed_mid);
     Mark("moe_gateup");
@@ -543,17 +559,26 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     qwen4::LaunchBf16Linear(L.moe.sd.bf16,kHidden,kMoeInter,shared_g,kMoeInter,shared_dn,kHidden,nullptr,R,false,false);
     Mark("moe_down");
     if (const float* ab=AblMlp(li)) {
-      qwen4::Fp8MoeCombineKernel<true><<<dim3((kHidden+255)/256,R),256>>>(
-          routed_dn,shared_dn,a.inverse,wts_,nullptr,abl_y_,kHidden,R);
+      if (!MoeOverrideActive())
+        qwen4::Fp8MoeCombineKernel<true><<<dim3((kHidden+255)/256,R),256>>>(
+            routed_dn,shared_dn,a.inverse,wts_,nullptr,abl_y_,kHidden,R);
+      else
+        qwen4::Fp8MoeCombineDynKernel<true><<<dim3((kHidden+255)/256,R),256>>>(
+            routed_dn,shared_dn,a.inverse,wts_,nullptr,abl_y_,kHidden,R,moe_top_k_);
       AblateWriteMoe(li,ab,shared_dn,kHidden,H,ldh,R);
     } else {
-      qwen4::Fp8MoeCombineKernel<false><<<dim3((kHidden+255)/256,R),256>>>(
-          routed_dn,shared_dn,a.inverse,wts_,post_,H,ldh,R);
+      if (!MoeOverrideActive())
+        qwen4::Fp8MoeCombineKernel<false><<<dim3((kHidden+255)/256,R),256>>>(
+            routed_dn,shared_dn,a.inverse,wts_,post_,H,ldh,R);
+      else
+        qwen4::Fp8MoeCombineDynKernel<false><<<dim3((kHidden+255)/256,R),256>>>(
+            routed_dn,shared_dn,a.inverse,wts_,post_,H,ldh,R,moe_top_k_);
     }
     Mark("moe_combine");
     return;
   }
 #endif
+  const bool moe_override = MoeOverrideActive();
   // K6 projections (4.05 shared expert) select the K6 kernel instantiations, K7 and K8 (h6_ng8
   // shared experts) the wide ones, K3.5 experts with K7 the kPrefillMoeK7Half ones, K2 and K2.5 experts
   // with K6 the kPrefillMoeK6Low ones (PrefillWidthIssue rejects any other set before the GEMM path runs).
@@ -563,20 +588,23 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   // tile kernels (gate/up with the mid step, then down), bitwise equal to the pair or FX + Mid path and the RM6
   // down kernel. The plan then makes 192-row units and items for both.
   // prefill-rows: only launches of at least kPrefillMoeTileRows (8,192) rows take them (PrefillMoeTileLaunch).
-  const bool tile=PrefillMoeTileLaunch(R) && PrefillMoeTileShape(moe,half_pd,kmax);
+  const bool tile=!moe_override && PrefillMoeTileLaunch(R) && PrefillMoeTileShape(moe,half_pd,kmax);
   // Above 8 rows HcRead(hcm) leaves the fp16 copy of x_ in xh_ for the router
   // and the packed input transform.
-  auto a=pf_moe_; a.dispatch.rows=R; a.tile_rows=tile ? kTileRows : 16*moe.rm; a.packed=moe.packed; a.xh=xh_;
+  auto a=pf_moe_; a.dispatch.rows=R; a.dispatch.top_k=moe_top_k_; a.top_k=moe_top_k_;
+  a.tile_rows=tile ? kTileRows : 16*moe.rm; a.packed=moe.packed; a.xh=xh_;
   if (R<=8) LaunchPrefillPack(x_,xh_,nullptr,R*kHidden);
-  prefill::LaunchMoeDispatch(a.dispatch);
+  if (!moe_override) prefill::LaunchMoeDispatch(a.dispatch);
+  else prefill::LaunchMoeDispatchDyn(a.dispatch);
   HIP_OK(hipMemsetAsync(a.item_counts,0,2*sizeof(int),0));
   // Packed inputs: one queue kernel runs the input transform and gate/up.
-  const bool fused=a.packed;
+  const bool fused=a.packed && !moe_override;
 #ifdef MODULAR_BUILD
   LaunchPrefillMoePlanModular(fused,a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
 #else
   // PrefillBlockScan512 requires all 16 warps (512 threads); both kernels guard e < kExperts.
-  if (fused) PrefillMoeFxPlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
+  if (moe_override) PrefillMoePlanDynKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
+  else if (fused) PrefillMoeFxPlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
   else PrefillMoePlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
 #endif
   Mark("moe_route");
@@ -586,7 +614,7 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   // section 11); merge only after its night pair passes the kill line.
   // Only the byte-tested K sets take the pair path (prefill_moe_kset.h).
   const bool tested=PrefillMoePairKSet(k6,L.moe.sg.K,L.moe.su.K,L.moe.sd.K,L.moe.experts);
-  const bool pair=!tile && fused && tested && PrefillMoePairShape(moe);
+  const bool pair=!moe_override && !tile && fused && tested && PrefillMoePairShape(moe);
   // The producer/consumer kernels, bitwise equal to the tile kernels, for the KMAX
   // codes 5 and 6. kPrefillMoePc (prefill_moe_tile.h) is a compile-time switch, on: the fat gate/up kernel with the tile
   // down kernel (kPcFatDown false). Off, pc is false and the pc launches instantiate no kernel.
@@ -603,8 +631,13 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeInputModular(a.packed,R,a);
 #else
-    if (a.packed) PrefillMoeInputPackedKernel<<<dim3(2*(kHidden/128),(R*kSlots+15)/16),256>>>(a);
-    else PrefillMoeInputKernel<<<(R*kSlots*(2*(kHidden/128))+7)/8,256>>>(a);
+    if (!moe_override) {
+      if (a.packed) PrefillMoeInputPackedKernel<<<dim3(2*(kHidden/128),(R*kSlots+15)/16),256>>>(a);
+      else PrefillMoeInputKernel<<<(R*kSlots*(2*(kHidden/128))+7)/8,256>>>(a);
+    } else {
+      if (a.packed) PrefillMoeInputPackedDynKernel<<<dim3((R*moe_slots_+15)/16,2*(kHidden/128)),256>>>(a);
+      else PrefillMoeInputDynKernel<<<(R*moe_slots_*(2*(kHidden/128))+7)/8,256>>>(a);
+    }
 #endif
     Mark("moe_xform");
     LaunchPrefillMoeGemmK(moe,a.g_gu,a.i_gu,a.item_counts,kmax); Mark("moe_gateup");
@@ -612,7 +645,11 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #ifdef MODULAR_BUILD
   if (!pair && !tile) { LaunchPrefillMoeMidModular(R,a); Mark("moe_mid"); }
 #else
-  if (!pair && !tile) { PrefillMoeMidKernel<<<(R*kSlots*(kMoeInter/128)+7)/8,256>>>(a); Mark("moe_mid"); }
+  if (!pair && !tile) {
+    if (!moe_override) PrefillMoeMidKernel<<<(R*kSlots*(kMoeInter/128)+7)/8,256>>>(a);
+    else PrefillMoeMidDynKernel<<<(R*moe_slots_*(kMoeInter/128)+7)/8,256>>>(a);
+    Mark("moe_mid");
+  }
 #endif
   if (pc) LaunchPrefillMoePcDownEngine(kmax,a.g_down,a.i_down,a.item_counts+1);
   else if (tile) LaunchPrefillMoeTileDown(kmax,a.g_down,a.i_down,a.item_counts+1);
@@ -622,8 +659,13 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeCombineModular(half_pd,true,R,a,wts_,nullptr,abl_y_,kHidden);
 #else
-    if (half_pd) PrefillMoeCombineKernel<true,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
-    else PrefillMoeCombineKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
+    if (!moe_override) {
+      if (half_pd) PrefillMoeCombineKernel<true,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
+      else PrefillMoeCombineKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
+    } else {
+      if (half_pd) PrefillMoeCombineDynKernel<true,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
+      else PrefillMoeCombineDynKernel<false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,nullptr,abl_y_,kHidden);
+    }
 #endif
     if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, abl_y_, kHidden, false, first == 0);
 #ifdef QWEN4_ABLATE_EXT_WRITE
@@ -634,13 +676,22 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
 #ifdef MODULAR_BUILD
     LaunchPrefillMoeCombineModular(half_pd,false,R,a,wts_,post_,H,ldh,h_fp16);
 #else
-    if (h_fp16) {
-      if (half_pd) PrefillMoeCombineKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-      else PrefillMoeCombineKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-    } else
-    {
-      if (half_pd) PrefillMoeCombineKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
-      else PrefillMoeCombineKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+    if (!moe_override) {
+      if (h_fp16) {
+        if (half_pd) PrefillMoeCombineKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+        else PrefillMoeCombineKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+      } else {
+        if (half_pd) PrefillMoeCombineKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+        else PrefillMoeCombineKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+      }
+    } else {
+      if (h_fp16) {
+        if (half_pd) PrefillMoeCombineDynKernel<true,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+        else PrefillMoeCombineDynKernel<false,false,true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+      } else {
+        if (half_pd) PrefillMoeCombineDynKernel<true><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+        else PrefillMoeCombineDynKernel<false><<<(R*(kHidden/128)+7)/8,256>>>(a,wts_,post_,H,ldh);
+      }
     }
 #endif
     if (sh_lora) LoopRunSharedExpertPrefill(loop_pass_, li, P, R, H, ldh, true, first == 0);
@@ -791,6 +842,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
   Mark("embed"); Dump(dump,0,R,bulk_H,ldh,h_fp16);
   const bool prune=PrefillPrunes(R,predict,keep,dump);
   const int first=prune ? 0 : PrefillFirstRow(R,predict,keep,dump);
+#ifdef QWEN4_MODEL_TARGET
+  prefill_draft_skip_ = draft_skip;
+#endif
   RunActiveTrunk(R, bulk_H, ldh,
                  [&](int) { Ple(R,pos0,bulk_H,ldh,h_fp16); PrefillCutPle(pos0); Mark("ple"); },
                  [&](int l) {
@@ -799,13 +853,6 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                  },
                  [&](int l) {
                    Dump(dump,l+1,R,bulk_H,ldh,h_fp16);
-#ifdef QWEN4_MODEL_TARGET
-                   if (draft_skip < R) {
-                     const float* src = h_fp16 ? reinterpret_cast<const float*>(PrefillHFp16(R, draft_skip))
-                                               : bulk_H + size_t(draft_skip) * ldh;
-                     dflash2_->CaptureLayer(l, src, ldh, R - draft_skip, h_fp16, true);
-                   }
-#endif
                    if (between && InterleaveAfterLayer(l,between->every,kLayers)) {
                      // The decode pass selects its own streams and profile scope; the chunk continues on this sequence.
                      SequenceState* const prefilling=sequence_;
@@ -816,6 +863,9 @@ std::vector<int> Engine::Prefill(const int* tokens, int R, const std::string& du
                      loop_active_passes_ = saved_active; loop_pass_ = saved_pass;
                    }
                  });
+#ifdef QWEN4_MODEL_TARGET
+  prefill_draft_skip_ = 0;
+#endif
   // x4-tail: every cut copy ran once (a source that no part reached is a plan fault).
   for (const char done : pf_cut_done_) if (!done) std::abort();
   pf_cut_={}; pf_cut_done_.clear();
@@ -893,6 +943,11 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   const bool h_fp16 = UseFp16PrefillH(R);
   HcRead(L.hca, R, true, pf_x_, true, PrefillH(R), PrefillHStride(R), 0, h_fp16);
   Mark("hc_mix");
+#ifdef QWEN4_MODEL_TARGET
+  if (li > 0 && li < kLayers && dflash2_ && qwen4::DFlashAuxSlot(li - 1) >= 0) {
+    dflash2_->CaptureMixed(li - 1, pf_x_, R, true, true);
+  }
+#endif
   const auto lin = [&](const char* n) { Mark(n); };
   const bool bf16_attn = L.attn ? L.qsa.q.IsBf16() : L.gdn.qkv.IsBf16();
 #ifdef QWEN4_MODEL_TARGET
@@ -1021,11 +1076,7 @@ std::vector<int> Engine::PrefillBatch(const std::vector<PrefillSpan>& spans) {
   loop_pass_ = 0;
   RunTrunk([&](int) { PleBatch(spans, offsets, pos0s, R, bulk_H, ldh); Mark("ple"); },
            [&](int l) { PrefillBlockBatch(l, m_.L[l], plans.layers[l], spans, offsets, pos0s, R); },
-           [&]([[maybe_unused]] int l) {
-#ifdef QWEN4_MODEL_TARGET
-             if (dflash2_) dflash2_->CaptureLayer(l, bulk_H, ldh, R, h_fp16, true);
-#endif
-           });
+           [&]([[maybe_unused]] int l) {});
 #ifdef QWEN4_MODEL_TARGET
   if (dflash2_) {
     for (size_t i = 0; i < spans.size(); ++i) {

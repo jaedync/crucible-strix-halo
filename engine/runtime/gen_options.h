@@ -27,6 +27,8 @@ struct GenOptions {
   int lookup = 0, lookup_min = 8, last_head = 1, overlap = 0, draft_value = 0, selection_options = 0;
   std::vector<int> ids;
   int n = 32, chunk = 8, ctx = 32768, spec = 0;
+  int moe_top_k = -1, moe_alpha_norm = -1;
+  bool moe_top_k_set = false, moe_alpha_norm_set = false;
   bool steps = false;  // per-call GPU and wall timing of the decode loop
   crucible::sampling::Options sampling;
   std::vector<int> stop_ids;
@@ -62,7 +64,10 @@ bool AdaptiveDraft(const GenOptions& o) {
 // Serving can call RunGen directly. Resolve builtins before any sampler dispatch.
 std::vector<int> ResolveDraftBlocks(const GenOptions& o, const std::vector<int>& supplied) {
   if (o.spec == 0 || o.n == 1) return {};
-  if (supplied.empty() && BuiltinDraft(o))
+  if (supplied.empty() && BuiltinDraft(o)) {
+    if (!o.dflash.empty())
+      return {crucible::kDFlashDraftBlocks98k.begin(), crucible::kDFlashDraftBlocks98k.end()};
     return {crucible::kDefaultDraftBlocks.begin(), crucible::kDefaultDraftBlocks.end()};
+  }
   return supplied;
 }

@@ -18,7 +18,7 @@ bool LaunchMoeQ4OrSg(int pass_rows, const MoeFusedLaunchArgs& a) {
   if (a.kr != 4 || a.moe_b128 == 0 || a.ks != 6 || a.cache != 4) return false;
   if constexpr (R <= kMaxRows) {
     if (MoeB128UsesStreamGrid(a.moe_b128, pass_rows)) {
-      LaunchMoeSgModeModular(R, a.moe_b128, a.gu, a.dn, a.sg_ctl, pass_rows);
+      LaunchMoeSgModeModular(R, a.moe_b128, a.gu, a.dn, a.sg_ctl, pass_rows, a.top_k);
       return true;
     }
   }
@@ -28,7 +28,7 @@ bool LaunchMoeQ4OrSg(int pass_rows, const MoeFusedLaunchArgs& a) {
                        a.done);
     return true;
   }
-  if (a.moe_b128 == 1) {
+  if (a.moe_b128 == 1 || (a.top_k != kTopK && pass_rows == 1)) {
     hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 8, 1>), dim3(a.n_gu + a.n_dn), dim3(256),
                        MoeFusedLds(R, 0, a.gu_lds, a.dn_lds), 0, a.gu, a.gu_items, a.n_gu, a.dn, a.dn_items, a.n_dn,
                        a.done);
@@ -39,19 +39,30 @@ bool LaunchMoeQ4OrSg(int pass_rows, const MoeFusedLaunchArgs& a) {
 }  // namespace
 
 void LaunchMoeRowsUniqueModular(const int* sel, int R, const ExpertPtrs* experts, LinJob* gu, LinJob* dn, int* map,
-                                int* mapj, int* rows, unsigned* done) {
-  MoeRowsUniqueKernel<<<1, 512>>>(sel, R, experts, gu, dn, map, mapj, rows, done);
+                                int* mapj, int* rows, unsigned* done, int top_k) {
+  if (top_k == kTopK)
+    MoeRowsUniqueKernel<<<1, 512>>>(sel, R, experts, gu, dn, map, mapj, rows, done);
+  else
+    MoeRowsUniqueDynKernel<<<1, 512>>>(sel, R, top_k, experts, gu, dn, map, mapj, rows, done);
 }
 
-void LaunchMoeRowsInSlotsModular(const LinJob* jobs, const int* map, const int* mapj, int R) {
-  MoeRowsInSlotsKernel<<<MoeInSlotsBlocks(R), 256>>>(jobs, map, mapj, R);
+void LaunchMoeRowsInSlotsModular(const LinJob* jobs, const int* map, const int* mapj, int R, int top_k) {
+  if (top_k == kTopK)
+    MoeRowsInSlotsKernel<<<MoeInSlotsBlocks(R), 256>>>(jobs, map, mapj, R);
+  else
+    MoeRowsInSlotsDynKernel<<<MoeInSlotsBlocks(R, top_k), 256>>>(jobs, map, mapj, R, top_k);
 }
 
 void LaunchMoeRowsCombineModular(bool store_y, const LinJob* dn, const int* map, const int* mapj, const float* wts,
-                                 const float* post, float* H, int R) {
+                                 const float* post, float* H, int R, int top_k) {
   const int blocks = (R * (kHidden / 128) + 7) / 8;
-  if (store_y) MoeRowsCombineKernel<true><<<blocks, 256>>>(dn, map, mapj, wts, post, H, R);
-  else MoeRowsCombineKernel<<<blocks, 256>>>(dn, map, mapj, wts, post, H, R);
+  if (top_k == kTopK) {
+    if (store_y) MoeRowsCombineKernel<true><<<blocks, 256>>>(dn, map, mapj, wts, post, H, R);
+    else MoeRowsCombineKernel<<<blocks, 256>>>(dn, map, mapj, wts, post, H, R);
+  } else {
+    if (store_y) MoeRowsCombineDynKernel<true><<<blocks, 256>>>(dn, map, mapj, wts, post, H, R, top_k);
+    else MoeRowsCombineDynKernel<<<blocks, 256>>>(dn, map, mapj, wts, post, H, R, top_k);
+  }
 }
 
 void LaunchMoeStageModular(int kr, int grid, size_t lds, const MoeStageArgs& a) {

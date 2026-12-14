@@ -298,11 +298,14 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
     const float* __restrict__ logits_txe, const float* __restrict__ correction_bias_e,
     int T, int n_experts, int top_k, int n_group, int topk_group,
     int norm_topk_prob, float routed_scaling_factor,
-    int* __restrict__ out_ids_txk, float* __restrict__ out_weights_txk) {
+    int* __restrict__ out_ids_txk, float* __restrict__ out_weights_txk,
+    int native_top_k = 0, int alpha_norm = 0) {
   const int t = static_cast<int>(blockIdx.x);
-  if (t >= T || n_experts <= 0 || n_experts > kMoeMaxExperts || top_k <= 0 || top_k > n_experts ||
+  const int denom_k = (alpha_norm && native_top_k > 0) ? native_top_k : top_k;
+  const int sel_k = (top_k > denom_k) ? top_k : denom_k;
+  if (t >= T || n_experts <= 0 || n_experts > kMoeMaxExperts || top_k <= 0 || sel_k > n_experts ||
       n_group <= 0 || n_group > kMoeMaxGroups || topk_group <= 0 || topk_group > n_group ||
-      (n_experts % n_group) != 0 || top_k > (n_experts / n_group) * topk_group) {
+      (n_experts % n_group) != 0 || sel_k > (n_experts / n_group) * topk_group) {
     return;
   }
 
@@ -334,7 +337,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     float denom = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < sel_k; ++k) {
       int best_e = -1;
       float best_s = -1e38f;
       for (int e = tid; e < n_experts; e += 256) {
@@ -372,8 +375,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
         }
         if (win_e >= 0) {
           s_taken[win_e] = 1u;
-          dst_ids[k] = win_e;
-          denom += s_raw[win_e];
+          if (k < top_k) dst_ids[k] = win_e;
+          if (k < denom_k) denom += s_raw[win_e];
         }
       }
       __syncthreads();
@@ -416,7 +419,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
     }
 
     float denom = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < sel_k; ++k) {
       int best_e = -1;
       float best_s = -1e30f;
       for (int e = 0; e < n_experts; ++e) {
@@ -429,8 +432,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeRouterNoAuxTcKernel(
       }
       if (best_e < 0) break;
       s_taken[best_e] = 1u;
-      dst_ids[k] = best_e;
-      denom += s_raw[best_e];
+      if (k < top_k) dst_ids[k] = best_e;
+      if (k < denom_k) denom += s_raw[best_e];
     }
     const float inv_denom = norm_topk_prob ? (routed_scaling_factor / (denom + 1e-20f)) : routed_scaling_factor;
     for (int k = 0; k < top_k; ++k) {

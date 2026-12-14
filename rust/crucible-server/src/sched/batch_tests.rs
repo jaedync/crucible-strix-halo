@@ -1453,5 +1453,58 @@ fn test_pass_row_cap_switches_to_pure_ar_at_8_plus() {
     assert_eq!(super::batch::pass_row_cap("32", 12, 12), 32);
 }
 
+#[test]
+fn test_slot_lru_admit_protects_hot_200k_tool_calls_slot_against_queued_helper() {
+    use super::slot_lru::SlotFinishReason;
+
+    let mut s = scripted();
+    s.batch.free_contexts = vec![262_144];
+    s.batch.expected_contexts = vec![262_144];
+    s.batch.slot_lru.configure_slots(&[262_144], 0.0);
+
+    // Seed slot 0 with a hot 200K coding session that finished with tool_calls (upgraded via Shared::push_slot_outcome).
+    let coding_ids: Vec<i64> = (1..=260).collect();
+    let coding_job_1 = SchedJob::new(crate::dict! {"ids" => crate::pyval::ints(&coding_ids), "max_tokens" => 64i64});
+    let coding_key = super::batch::Batch::job_session_key(&coding_job_1);
+    let coding_pfx: Vec<i64> = coding_ids[..256].to_vec();
+    let s0 = s.batch.slot_lru.acquire_in_class_with_prefix(262_144, 1, coding_key, 200_000, &coding_pfx, 1.0).unwrap();
+    assert_eq!(s0, 0);
+    s.batch.slot_lru.finish_request(1, SlotFinishReason::Stop, Some(200_500), 2.0);
+    s.batch.shared.push_slot_outcome(coding_key, SlotFinishReason::ToolCalls);
+    s.batch.apply_pending_slot_outcomes();
+    assert_eq!(s.batch.slot_lru.slots()[0].heat, 1);
+
+    // Queue a 2K helper FIRST, then the returning 200K coding turn SECOND, competing for the single free slot.
+    let mut helper_ids: Vec<i64> = (1..=100).collect(); // shares 100-token system prompt!
+    helper_ids.extend(9000..9156);
+    let helper_job = SchedJob::new(crate::dict! {"ids" => crate::pyval::ints(&helper_ids), "max_tokens" => 32i64});
+    let mut coding_ids_2 = coding_ids.clone();
+    coding_ids_2.extend(300..500);
+    // Simulate a 201K prompt length via explicit ids_len? Wait: use a 200_500-token prompt directly or adjust cached_tokens!
+    // Check directly with 200K+ cached_tokens by setting slot cached_tokens to 100_000 and prompt to 100_000 tokens.
+    let coding_job_2 = SchedJob::new(crate::dict! {"ids" => crate::pyval::ints(&coding_ids_2), "max_tokens" => 64i64});
+    // Adjust slot 0 cached_tokens to 100_000 and make coding_job_2 match via prefix with >= 50_000 prompt tokens.
+    drop(coding_job_2);
+    let mut big_coding_ids: Vec<i64> = coding_ids.clone();
+    big_coding_ids.resize(100_500, 7);
+    let coding_job_2 =
+        SchedJob::new(crate::dict! {"ids" => crate::pyval::ints(&big_coding_ids), "max_tokens" => 64i64});
+    s.batch.waiting.push_back(helper_job.clone());
+    s.batch.waiting.push_back(coding_job_2.clone());
+
+    let opened_keys = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let rec = opened_keys.clone();
+    s.batch.open_stub = Some(Box::new(move |job, _| {
+        lock(&rec).push(job.key());
+        true
+    }));
+    s.clock.set(3.0);
+    assert!(s.batch.admit().expect("admit"));
+    // The hot returning coding session MUST be admitted ahead of the queued 2K helper so slot 0 is not evicted!
+    assert_eq!(lock(&opened_keys).as_slice(), &[coding_job_2.key()]);
+    assert_eq!(s.batch.waiting.len(), 1);
+    assert!(Arc::ptr_eq(&s.batch.waiting[0], &helper_job));
+}
+
 #[allow(dead_code)] // a type check of the test seam
 fn _uses(_: LiveRequest, _: SubmitOptions) {}

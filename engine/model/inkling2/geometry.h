@@ -58,6 +58,11 @@ struct Inkling2Geometry {
   float log_scale_n_floor = 0.0f;
   float log_scale_alpha = 0.0f;
   int max_context = 0;
+  // Runtime MoE top_k override + Eq. 4 alpha_norm (0 native_top_k means native == top_k).
+  int native_top_k = 0;
+  bool moe_alpha_norm = false;
+
+  constexpr int NativeTopK() const noexcept { return native_top_k > 0 ? native_top_k : top_k; }
 
   constexpr int LoopLen() const noexcept { return loop_end - loop_start; }
   constexpr int LogicalApps() const noexcept { return layers + (loop_passes - 1) * LoopLen(); }

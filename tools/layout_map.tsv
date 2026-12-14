@@ -1,8 +1,10 @@
 old_path	new_path	module	reason	decide
 bench/safetensors.h	engine/exl3/safetensors.h	exl3	Checkpoint container reader (mmap, JSON header, tensor bounds). Six engine headers include it from bench/.	Decision (Oct 10): move it.
 engine/ablation.h	engine/layers/ablation.h	layers	Host half of the opt-in HC write-back edit (CRUCIBLE_ABLATE).	
+engine/layers/ablation_core.h	engine/layers/ablation_core.h	layers	Family-agnostic pure-host Rank-1/Rank-2 ablation parser, SHA-256, packing, and FP32/FP64 references.	New file (ablate-v04424); tests/ablation_test.cpp.
 engine/ablation_device.h	engine/layers/ablation_device.h	layers	Device half of the HC write-back edit.	
 engine/layers/ablation_ext_device.h	engine/layers/ablation_ext_device.h	layers	Device half of the extended Qwen4 ablation write (abl_attn_in, abl_routed, abl_shexp).	New file (qwen4-ablate); tests/qwen4_ablation_kernel_test.hip.
+engine/layers/ablation_inplace_device.h	engine/layers/ablation_inplace_device.h	layers	Standalone gfx1151 in-place Rank-1/Rank-2 ablation kernels for GLM-5.3-Flash and Inkling-2-Mini.	New file (ablate-v04424); tests/ablation_inplace_kernel_test.hip.
 engine/model/flashnext/active_config.h	engine/model/flashnext/active_config.h	model/flashnext	One stderr line at engine start: set CRUCIBLE_* switches and the MTP sidecar by size and sha prefix.	
 engine/balanced_items.h	engine/exl3/balanced_items.h	exl3	Dense EXL3 work lists per column block.	
 engine/batch_admission.h	engine/runtime/batch_admission.h	runtime	Memory admission for batched streams.	
@@ -390,3 +392,4 @@ engine/model/inkling2/dflash_geometry.h	engine/model/inkling2/dflash_geometry.h	
 engine/model/inkling2/dflash_pack.h	engine/model/inkling2/dflash_pack.h	model/inkling2	Fail-closed single-file safetensors reader, 81-tensor manifest validator, and BF16 loader for the DFlash 2 drafter.	Tests: tests/inkling2/test_inkling2_dflash.cc.
 engine/model/inkling2/dflash_cpu_forward.h	engine/model/inkling2/dflash_cpu_forward.h	model/inkling2	Host FP32 DFlash 2 drafter oracle: context ring, bidirectional block draft, top-K, selector lattice, walks, verify law.	Tests: tests/inkling2/test_inkling2_dflash.cc.
 engine/model/inkling2/gpu_dflash_kernels.h	engine/model/inkling2/gpu_dflash_kernels.h	model/inkling2	gfx1151 wave32 DFlash 2 drafter kernels (linear, norms, grouped conv, attention, top-K, lattice, walk).	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/layers/moe_routing_config.h	engine/layers/moe_routing_config.h	layers	Runtime MoE top-k override (CRUCIBLE_MOE_TOP_K) and per-token alpha_norm (CRUCIBLE_MOE_ALPHA_NORM, arXiv:2612.13386 Eq. 4) parser and CPU math reference.	Tests: tests/moe_alpha_norm_test.cpp, tests/moe_alpha_norm_gpu_test.hip.

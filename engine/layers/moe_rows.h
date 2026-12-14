@@ -142,6 +142,71 @@ __global__ void __launch_bounds__(512) MoeRowsUniqueKernel(const int* __restrict
                                                            unsigned* __restrict__ done = nullptr) {
   MoeRowsUniqueBody(sel, R, experts, gu, dn, map, mapj, rows, done);
 }
+
+// Runtime top_k variant of MoeRowsUniqueKernel (CRUCIBLE_MOE_TOP_K != kTopK).
+// Supports 1 <= top_k <= kMaxRuntimeMoeTopK and 1 <= R <= kPackedRows with zero spills.
+__global__ void __launch_bounds__(512) MoeRowsUniqueDynKernel(const int* __restrict__ sel, int R, int top_k,
+                                                              const ExpertPtrs* __restrict__ experts,
+                                                              LinJob* gu, LinJob* dn, int* __restrict__ map,
+                                                              int* __restrict__ mapj, int* __restrict__ rows,
+                                                              unsigned* __restrict__ done = nullptr) {
+  constexpr int kMaxSlots = kPackedRows * kMaxRuntimeMoeTopK;
+  __shared__ int ss[kMaxSlots], occ[kMaxSlots];
+  __shared__ int list[kMaxSlots], count[kMaxSlots];
+  __shared__ int n;
+  const int t = threadIdx.x;
+  if (R < 1 || R > kPackedRows || top_k < 1 || top_k > kMaxRuntimeMoeTopK) __builtin_trap();
+  const int slots = R * top_k;
+  const int jobs_total = MoeExpertJobs(R, top_k);
+  if (done) {
+    for (int u = t; u < jobs_total; u += blockDim.x) done[u] = 0;
+  }
+  if (t == 0) n = 0;
+  for (int i = t; i < slots; i += blockDim.x) {
+    const int e = sel[i];
+    if (e < 0 || e >= kExperts) __builtin_trap();
+    ss[i] = e;
+  }
+  __syncthreads();
+  for (int i = t; i < slots; i += blockDim.x) occ[i] = MoeSlotOcc(ss, i);
+  __syncthreads();
+  for (int i = t; i < slots; i += blockDim.x) {
+    const int u = MoeSlotJob(ss, occ, i), j = occ[i] % kMaxRows;
+    map[i] = u;
+    mapj[i] = j;
+    rows[u * kMaxRows + j] = i / top_k;
+    if (j == 0) {
+      list[u] = ss[i];
+      count[u] = MoeSlotCountDyn(ss, occ, slots, i);
+      atomicAdd(&n, 1);
+    }
+  }
+  __syncthreads();
+  for (int u = t; u < jobs_total; u += blockDim.x) {
+    LinJob* g = gu + (size_t)u * 2;
+    LinJob* d = dn + u;
+    if (u >= slots) {
+      const int first = (u - slots) * kMaxRows, nr = min(kMaxRows, R);
+      for (int r = 0; r < nr; ++r) rows[u * kMaxRows + r] = first + r;
+    } else if (u < n) {
+      const ExpertPtrs& ep = experts[list[u]];
+      for (int k = 0; k < 2; ++k) {
+        g[k].tiles = ep.tiles[k];
+        g[k].suh = ep.suh[k];
+        g[k].svh = ep.svh[k];
+        g[k].K = ep.K[k];
+        g[k].R = count[u];
+      }
+      d->tiles = ep.tiles[2];
+      d->suh = ep.suh[2];
+      d->svh = ep.svh[2];
+      d->K = ep.K[2];
+      d->R = count[u];
+    } else {
+      g[0].K = g[1].K = d->K = 0;
+    }
+  }
+}
 #endif  // !MODULAR_BUILD || MODULAR_DECODE_MOE_NARROW_TU
 
 // MoeRowsInKernel (bench/kernels/moe_rows.h) without dead waves: launch with
@@ -153,7 +218,7 @@ __global__ void __launch_bounds__(512) MoeRowsUniqueKernel(const int* __restrict
 // same values as the bench MoeRowsInKernel with 11 R x 40 waves instead of
 // (R x kTopK + 1) x 2 x R x 20, of which most exit at once.
 constexpr int kMoeInBlocks = kHidden / 128;
-constexpr int MoeInSlotsBlocks(int R) { return (R * (kTopK + 1) * 2 * kMoeInBlocks + 7) / 8; }
+constexpr int MoeInSlotsBlocks(int R, int top_k = kTopK) { return (R * (top_k + 1) * 2 * kMoeInBlocks + 7) / 8; }
 #if !defined(MODULAR_BUILD) || defined(MODULAR_DECODE_MOE_NARROW_TU)
 __global__ void __launch_bounds__(256) MoeRowsInSlotsKernel(const LinJob* __restrict__ jobs,
                                                             const int* __restrict__ map,
@@ -165,6 +230,29 @@ __global__ void __launch_bounds__(256) MoeRowsInSlotsKernel(const LinJob* __rest
   const bool shared = i >= R * kTopK;
   const int row = shared ? i - R * kTopK : i / kTopK;
   const int u = shared ? MoeSharedJob(R, row) : map[i];
+  const int jr = shared ? MoeSharedRow(row) : mapj[i];
+  const LinJob& j = jobs[2 * u + m];
+  const int c0 = blk * 128 + lane * 4;
+  const float* s = j.src + (size_t)row * j.lds + c0;
+  float v[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) v[k] = RoundH(RoundH(s[k]) * __half2float(j.suh[c0 + k]));
+  Wht128Dpp(v);
+  __half* d = j.xh + (size_t)jr * j.I + c0;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) d[k] = __float2half(v[k] * kHadNorm);
+}
+
+__global__ void __launch_bounds__(256) MoeRowsInSlotsDynKernel(const LinJob* __restrict__ jobs,
+                                                               const int* __restrict__ map,
+                                                               const int* __restrict__ mapj, int R, int top_k) {
+  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (w >= R * (top_k + 1) * 2 * kMoeInBlocks) return;
+  const int lane = threadIdx.x & 31;
+  const int i = w / (2 * kMoeInBlocks), m = (w / kMoeInBlocks) & 1, blk = w % kMoeInBlocks;
+  const bool shared = i >= R * top_k;
+  const int row = shared ? i - R * top_k : i / top_k;
+  const int u = shared ? MoeSharedJob(R, row, top_k) : map[i];
   const int jr = shared ? MoeSharedRow(row) : mapj[i];
   const LinJob& j = jobs[2 * u + m];
   const int c0 = blk * 128 + lane * 4;
@@ -739,6 +827,47 @@ __global__ void __launch_bounds__(256) MoeRowsCombineKernel(const LinJob* __rest
   }
 }
 
+// Runtime top_k combine (CRUCIBLE_MOE_TOP_K != kTopK): streams slot-by-slot in exact order 0..top_k
+// to keep register footprint O(1) (~20 VGPRs, 0 spills) for any top_k up to kMaxRuntimeMoeTopK.
+template <bool StoreY = false>
+__global__ void __launch_bounds__(256) MoeRowsCombineDynKernel(const LinJob* __restrict__ dn,
+                                                               const int* __restrict__ map,
+                                                               const int* __restrict__ mapj,
+                                                               const float* __restrict__ wts,
+                                                               const float* __restrict__ post,
+                                                               float* __restrict__ H, int R, int top_k) {
+  constexpr int kCombBlocks = kHidden / 128;
+  const int wv = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (wv >= R * kCombBlocks) return;
+  const int r = wv / kCombBlocks, blk = wv % kCombBlocks, lane = threadIdx.x & 31;
+  const int c0 = blk * 128 + lane * 4;
+  const int slots = top_k + 1;
+  float y[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int k = 0; k < slots; ++k) {
+    const int u = k < top_k ? map[(size_t)r * top_k + k] : MoeSharedJob(R, r, top_k);
+    const int j = k < top_k ? mapj[(size_t)r * top_k + k] : MoeSharedRow(r);
+    const LinJob& d = dn[u];
+    const float4 p = *reinterpret_cast<const float4*>(d.partial + (size_t)j * d.O + c0);
+    float v[4] = {0.f + p.x, 0.f + p.y, 0.f + p.z, 0.f + p.w};
+    Wht128Dpp(v);
+    const float wk = wts[(size_t)r * slots + k];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) y[i] += wk * (v[i] * (kHadNorm * __half2float(d.svh[c0 + i])));
+  }
+  if constexpr (StoreY) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) H[(size_t)r * kHidden + c0 + i] = y[i];
+    return;
+  }
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) {
+    const float gs = post[r * kStreams + s];
+    float* h = H + ((size_t)r * kStreams + s) * kHidden + c0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] += gs * y[i];
+  }
+}
+
 #ifdef MODULAR_BUILD
 struct MoeFusedLaunchArgs {
   int kr, ks, cache, moe_ib, moe_b128;
@@ -752,13 +881,14 @@ struct MoeFusedLaunchArgs {
   int n_dn;
   unsigned* done;
   unsigned* sg_ctl;
+  int top_k = kTopK;
 };
 
 void LaunchMoeRowsUniqueModular(const int* sel, int R, const ExpertPtrs* experts, LinJob* gu, LinJob* dn, int* map,
-                                int* mapj, int* rows, unsigned* done);
-void LaunchMoeRowsInSlotsModular(const LinJob* jobs, const int* map, const int* mapj, int R);
+                                int* mapj, int* rows, unsigned* done, int top_k = kTopK);
+void LaunchMoeRowsInSlotsModular(const LinJob* jobs, const int* map, const int* mapj, int R, int top_k = kTopK);
 void LaunchMoeRowsCombineModular(bool store_y, const LinJob* dn, const int* map, const int* mapj, const float* wts,
-                                 const float* post, float* H, int R);
+                                 const float* post, float* H, int R, int top_k = kTopK);
 void LaunchMoeFusedNarrowModular(int R, int pass_rows, const MoeFusedLaunchArgs& a);
 void LaunchMoeFusedK3LoModular(int R, const MoeFusedLaunchArgs& a);
 void LaunchMoeFusedK3HiModular(int R, const MoeFusedLaunchArgs& a);

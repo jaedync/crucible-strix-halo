@@ -118,6 +118,94 @@ void CheckMoe(int R, int ldh, uint32_t stock, bool shexp, bool zero_b) {
   for (float* p : {dy, dys, dab, dw, dpost, dH}) HIP_OK(hipFree(p));
 }
 
+void CheckAttnInRank2(int R, int ldh, uint32_t stock, bool zero_b) {
+  std::vector<float> a_cat = UnitValues(kMixerOutWidth, 31);
+  const std::vector<float> a1 = UnitValues(kMixerOutWidth, 32);
+  a_cat.insert(a_cat.end(), a1.begin(), a1.end());
+  std::vector<float> b_cat = zero_b ? std::vector<float>(2 * kHidden, 0.f) : Values(2 * kHidden, 20.f, 33);
+  const std::vector<float> ab = PackAblationPair(a_cat, b_cat, 2, kMixerOutWidth, kHidden);
+
+  const int ldx = kMixerOutWidth + (ldh == kWide ? 0 : 64);
+  const std::vector<float> xf = Values((size_t)R * ldx, 6.f, 50 + R);
+  std::vector<__half> x(xf.size());
+  std::vector<float> xw(xf.size());
+  for (size_t i = 0; i < xf.size(); ++i) {
+    x[i] = __float2half(xf[i]);
+    xw[i] = __half2float(x[i]);
+  }
+  const std::vector<float> y = Values((size_t)R * kHidden, 4.f, 20 + R);
+  const std::vector<float> post = Values((size_t)R * kStreams, 3.f, 30 + R);
+  std::vector<float> H = Values((size_t)R * ldh, 50.f, 40 + R), want(H), stock_want(H);
+  for (int r = 0; r < R; ++r) {
+    const float* yr = y.data() + (size_t)r * kHidden;
+    const float* pr = post.data() + r * kStreams;
+    AblateWriteStockRef(yr, pr, stock_want.data() + (size_t)r * ldh);
+    if (r < 32 && (stock >> r & 1u)) {
+      AblateWriteStockRef(yr, pr, want.data() + (size_t)r * ldh);
+    } else {
+      AblateAttnInWriteRankRef(yr, xw.data() + (size_t)r * ldx, a_cat.data(), b_cat.data(), 2, pr,
+                               want.data() + (size_t)r * ldh);
+    }
+  }
+  if (zero_b && std::memcmp(want.data(), stock_want.data(), want.size() * sizeof(float))) {
+    std::fprintf(stderr, "FAIL: rank-2 attn_in reference with b = 0 is not the stock write\n");
+    std::exit(1);
+  }
+  float *dy = Device(y), *dab = Device(ab), *dpost = Device(post), *dH = Device(H);
+  __half* dx = Device(x);
+  LaunchAblateWriteAttnInRank2(R, dy, dx, ldx, dab, dpost, dH, ldh, stock);
+  HIP_OK(hipGetLastError());
+  Same(want, dH, zero_b ? "attn_in rank-2 identity" : "attn_in rank-2", R, ldh, stock);
+  for (float* p : {dy, dab, dpost, dH}) HIP_OK(hipFree(p));
+  HIP_OK(hipFree(dx));
+}
+
+void CheckMoeRank2(int R, int ldh, uint32_t stock, int routed_rank, int shexp_rank, bool zero_b) {
+  std::vector<float> a_r = UnitValues(kHidden, 41);
+  const std::vector<float> a_r1 = UnitValues(kHidden, 42);
+  a_r.insert(a_r.end(), a_r1.begin(), a_r1.end());
+  std::vector<float> b_r = zero_b ? std::vector<float>(2 * kHidden, 0.f) : Values(2 * kHidden, 0.2f, 43);
+
+  std::vector<float> a_s = UnitValues(kHidden, 44);
+  const std::vector<float> a_s1 = UnitValues(kHidden, 45);
+  a_s.insert(a_s.end(), a_s1.begin(), a_s1.end());
+  std::vector<float> b_s = zero_b ? std::vector<float>(2 * kHidden, 0.f) : Values(2 * kHidden, 15.f, 46);
+
+  std::vector<float> ab = PackAblationPair(a_r, b_r, 2, kHidden, kHidden);
+  const std::vector<float> ab_s = PackAblationPair(a_s, b_s, 2, kHidden, kHidden);
+  ab.insert(ab.end(), ab_s.begin(), ab_s.end());
+
+  const int ldys = kHidden + (ldh == kWide ? 0 : 128);
+  const std::vector<float> y = Values((size_t)R * kHidden, 4.f, 22 + R);
+  const std::vector<float> ys = Values((size_t)R * ldys, 5.f, 62 + R);
+  std::vector<float> wts = Values((size_t)R * kSlots, 1.f, 72 + R);
+  const std::vector<float> post = Values((size_t)R * kStreams, 3.f, 32 + R);
+  std::vector<float> H = Values((size_t)R * ldh, 50.f, 42 + R), want(H), stock_want(H);
+  for (int r = 0; r < R; ++r) {
+    const float* yr = y.data() + (size_t)r * kHidden;
+    const float* pr = post.data() + r * kStreams;
+    AblateWriteStockRef(yr, pr, stock_want.data() + (size_t)r * ldh);
+    if (r < 32 && (stock >> r & 1u)) {
+      AblateWriteStockRef(yr, pr, want.data() + (size_t)r * ldh);
+    } else {
+      AblateMoeWriteRankRef(yr, ys.data() + (size_t)r * ldys, wts[(size_t)r * kSlots + kTopK],
+                            routed_rank ? a_r.data() : nullptr, routed_rank ? b_r.data() : nullptr, routed_rank,
+                            shexp_rank ? a_s.data() : nullptr, shexp_rank ? b_s.data() : nullptr, shexp_rank,
+                            pr, want.data() + (size_t)r * ldh);
+    }
+  }
+  if (zero_b && std::memcmp(want.data(), stock_want.data(), want.size() * sizeof(float))) {
+    std::fprintf(stderr, "FAIL: rank-2 moe reference with b = 0 is not the stock write\n");
+    std::exit(1);
+  }
+  float *dy = Device(y), *dys = Device(ys), *dab = Device(ab), *dw = Device(wts), *dpost = Device(post),
+        *dH = Device(H);
+  LaunchAblateWriteMoeRank2(R, dy, dys, ldys, dab, routed_rank, shexp_rank, dw, dpost, dH, ldh, stock);
+  HIP_OK(hipGetLastError());
+  Same(want, dH, zero_b ? "moe rank-2 identity" : "moe rank-2", R, ldh, stock);
+  for (float* p : {dy, dys, dab, dw, dpost, dH}) HIP_OK(hipFree(p));
+}
+
 // MoeRowsSharedYKernel before the an earlier change format-seam change (v0.42.6 rebase), verbatim: the rebased kernel calls
 // LinScaleLane and LinOutLane<true> from engine/exl3/exl3.h and must give the same bits.
 __global__ void __launch_bounds__(256) OldMoeRowsSharedYKernel(const LinJob* __restrict__ dn, float* __restrict__ ys,
@@ -203,14 +291,23 @@ int main() {
     for (int ldh : {kWide, kWide + 64}) {
       CheckAttnIn(R, ldh, 0, false);
       CheckAttnIn(R, ldh, 0, true);
+      CheckAttnInRank2(R, ldh, 0, false);
+      CheckAttnInRank2(R, ldh, 0, true);
       for (bool shexp : {true, false}) CheckMoe(R, ldh, 0, shexp, false);
       CheckMoe(R, ldh, 0, true, true);
+      CheckMoeRank2(R, ldh, 0, 2, 2, false);
+      CheckMoeRank2(R, ldh, 0, 2, 1, false);
+      CheckMoeRank2(R, ldh, 0, 2, 0, false);
+      CheckMoeRank2(R, ldh, 0, 0, 2, false);
+      CheckMoeRank2(R, ldh, 0, 2, 2, true);
     }
   }
   for (int R : {2, 4, 8, 16})
     for (uint32_t stock : {1u, 1u << (R - 1), 0x5555u & ((1u << R) - 1), ((1u << R) - 1) & ~2u}) {
       CheckAttnIn(R, kWide, stock, false);
+      CheckAttnInRank2(R, kWide, stock, false);
       CheckMoe(R, kWide, stock, true, false);
+      CheckMoeRank2(R, kWide, stock, 2, 2, false);
     }
-  std::puts("qwen4_ablation_kernel_test: ok (shared y bit-equal to the pre-#86 body)");
+  std::puts("qwen4_ablation_kernel_test: ok (rank-1 + rank-2 0-ULP + shared y bit-equal)");
 }

@@ -5,6 +5,7 @@ use super::payload::{Payload, Prompt};
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::Res;
 use crucible_chat::{Dict, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The pixel files of one image request (server/pixel_files.py PixelFiles). remove() is idempotent.
@@ -28,6 +29,7 @@ pub struct SchedJob {
     think_cap: Mutex<Option<i64>>,
     pub bounded_at: Option<i64>,
     pub markers: [i64; 3],
+    session_key: AtomicU64,
 }
 
 /// Options of a new job (the dataclass fields that a caller sets).
@@ -74,6 +76,7 @@ impl SchedJob {
             think_cap: Mutex::new(parts.think_cap),
             bounded_at: parts.bounded_at,
             markers: parts.markers,
+            session_key: AtomicU64::new(0),
         });
         if let Some(first) = &job.after {
             *lock(&first.successor) = Some(Arc::downgrade(&job));
@@ -163,6 +166,17 @@ impl SchedJob {
         crate::looped::passes_to_banks(self.loop_passes())
     }
 
+    pub fn set_session_key(&self, key: u64) {
+        self.session_key.store(key, Ordering::Relaxed);
+    }
+
+    pub fn get_session_key(&self) -> Option<u64> {
+        match self.session_key.load(Ordering::Relaxed) {
+            0 => None,
+            k => Some(k),
+        }
+    }
+
     /// token in payload["stop_ids"]
     pub fn is_stop(&self, token: i64) -> bool {
         match self.payload.fields.get("stop_ids") {
@@ -193,6 +207,9 @@ impl crate::traits::Job for SchedJob {
     }
     fn bounded_at(&self) -> Value {
         self.bounded_at.map(Value::Int).unwrap_or(Value::Null)
+    }
+    fn session_key(&self) -> Option<u64> {
+        self.get_session_key()
     }
 }
 

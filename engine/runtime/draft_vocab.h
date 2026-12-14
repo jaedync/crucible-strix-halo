@@ -26,4 +26,18 @@ inline constexpr auto kDefaultDraftBlocks = [] {
   return blocks;
 }();
 static_assert(kDefaultDraftBlocks.back() == 1761);
+
+// 98K+control shortlist draft LM-head for Qwen4 DFlash2 (768 blocks = 98,304 tokens):
+// blocks 0..765 cover tokens 0..98,047 (ASCII, code, math, English, punctuation, byte fallback)
+// and blocks 1937..1938 cover Qwen4 control tokens 247,936..248,191 (<|endoftext|>, <|im_start|>,
+// <|im_end|>, <tool_call>, </tool_call>, <think>, </think>, <|MASK|>). Target verification always
+// runs over the full 248,320 vocabulary (100% lossless).
+inline constexpr auto kDFlashDraftBlocks98k = [] {
+  std::array<int, 768> blocks{};
+  for (int i = 0; i < 766; ++i) blocks[std::size_t(i)] = i;
+  blocks[766] = 1937;
+  blocks[767] = 1938;
+  return blocks;
+}();
+static_assert(kDFlashDraftBlocks98k.size() == 768 && kDFlashDraftBlocks98k.back() == 1938);
 }  // namespace crucible

@@ -424,6 +424,11 @@ struct ExpertGroup {
 
 inline constexpr int kMaxGroupedSlots = 16384;
 
+inline int Inkling2MaxPrefillRowsForTopK(int requested, int top_k) {
+  const int cap = std::max(1, kMaxGroupedSlots / std::max(1, top_k));
+  return requested > 0 ? std::min(requested, cap) : requested;
+}
+
 #if defined(__HIPCC__)
 __host__ __device__
 #endif

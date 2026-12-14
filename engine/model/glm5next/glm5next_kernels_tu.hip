@@ -7,6 +7,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#define MODULAR_ABLATION_INPLACE_DEFINE 1
 #include "gpu_model.h"
 
 namespace crucible::glm5next {
@@ -239,48 +240,51 @@ std::vector<float> RunGlm5NextForwardTu(const Glm5NextDeviceWeights& dw, const s
                                         const std::vector<float>* image_embeds, const std::vector<int>* image_slot_map,
                                         Glm5NextDeviceState& st, Glm5NextDeviceWorkspace& ws, bool last_row_only,
                                         bool warm_mtp, hipStream_t stream,
-                                        const Glm5NextKdaRollbackBuffer* verify_snap) {
+                                        const Glm5NextKdaRollbackBuffer* verify_snap,
+                                        crucible::FamilyAblationPass abl) {
   return Glm5NextForwardTokensGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp, stream,
-                                  verify_snap);
+                                  verify_snap, abl);
 }
 
 std::vector<int> RunGlm5NextForwardArgmaxTu(const Glm5NextDeviceWeights& dw, const std::vector<int>& tokens,
                                             const std::vector<float>* image_embeds,
                                             const std::vector<int>* image_slot_map, Glm5NextDeviceState& st,
                                             Glm5NextDeviceWorkspace& ws, bool last_row_only, bool warm_mtp,
-                                            hipStream_t stream, const Glm5NextKdaRollbackBuffer* verify_snap) {
+                                            hipStream_t stream, const Glm5NextKdaRollbackBuffer* verify_snap,
+                                            crucible::FamilyAblationPass abl) {
   return Glm5NextForwardTokensArgmaxGpu(dw, tokens, image_embeds, image_slot_map, st, ws, last_row_only, warm_mtp,
-                                        stream, verify_snap);
+                                        stream, verify_snap, abl);
 }
 
 std::vector<float> RunGlm5NextBatchedDecodeTu(const Glm5NextDeviceWeights& dw,
                                               const std::vector<Glm5NextDeviceState*>& states,
                                               const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
-                                              bool warm_mtp, hipStream_t stream) {
-  return Glm5NextForwardBatchedDecodeGpu(dw, states, tokens, ws, warm_mtp, stream);
+                                              bool warm_mtp, hipStream_t stream, crucible::FamilyAblationPass abl) {
+  return Glm5NextForwardBatchedDecodeGpu(dw, states, tokens, ws, warm_mtp, stream, abl);
 }
 
 std::vector<int> RunGlm5NextBatchedDecodeArgmaxTu(const Glm5NextDeviceWeights& dw,
                                                   const std::vector<Glm5NextDeviceState*>& states,
                                                   const std::vector<int>& tokens, Glm5NextDeviceWorkspace& ws,
-                                                  bool warm_mtp, hipStream_t stream) {
-  return Glm5NextForwardBatchedDecodeArgmaxGpu(dw, states, tokens, ws, warm_mtp, stream);
+                                                  bool warm_mtp, hipStream_t stream,
+                                                  crucible::FamilyAblationPass abl) {
+  return Glm5NextForwardBatchedDecodeArgmaxGpu(dw, states, tokens, ws, warm_mtp, stream, abl);
 }
 
 std::vector<float> RunGlm5NextBatchedVerifyTu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<std::vector<int>>& tokens_per_slot,
     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
-    hipStream_t stream) {
-  return Glm5NextForwardBatchedVerifyGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream);
+    hipStream_t stream, crucible::FamilyAblationPass abl) {
+  return Glm5NextForwardBatchedVerifyGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream, abl);
 }
 
 std::vector<int> RunGlm5NextBatchedVerifyArgmaxTu(
     const Glm5NextDeviceWeights& dw, const std::vector<Glm5NextDeviceState*>& states,
     const std::vector<std::vector<int>>& tokens_per_slot,
     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps, Glm5NextDeviceWorkspace& ws,
-    hipStream_t stream) {
-  return Glm5NextForwardBatchedVerifyArgmaxGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream);
+    hipStream_t stream, crucible::FamilyAblationPass abl) {
+  return Glm5NextForwardBatchedVerifyArgmaxGpu(dw, states, tokens_per_slot, verify_snaps, ws, stream, abl);
 }
 
 std::vector<float> RunGlm5NextVisionTu(const Glm5NextDeviceWeights& dw, const float* h_pixels_cthw, int grid_h,

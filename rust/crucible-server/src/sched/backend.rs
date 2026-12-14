@@ -7,6 +7,7 @@ use super::error::{SchedError, SchedResult};
 use super::job::{JobParts, PixelFiles, SchedJob};
 use super::lines::{self, int_of, LineSink, Trace};
 use super::link::{EngineLink, LinkObserver};
+use super::slot_lru::SlotFinishReason;
 use super::sync::{lock, BoundedQueue, Event};
 use crate::error::ApiError;
 use crate::request::Request;
@@ -57,7 +58,7 @@ pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
 /// server/backend.py: ENGINE_KEEP_SWITCHES (RA-15: the only CRUCIBLE_* engine switches that serve passes on)
-pub const ENGINE_KEEP_SWITCHES: [&str; 49] = [
+pub const ENGINE_KEEP_SWITCHES: [&str; 51] = [
     "CRUCIBLE_ABLATE",
     "CRUCIBLE_ABLATE_MODE",
     "CRUCIBLE_COMPACT_STATE",
@@ -75,7 +76,9 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 49] = [
     "CRUCIBLE_LOOKAHEAD",
     "CRUCIBLE_LOOKAHEAD_MIB",
     "CRUCIBLE_LOOP_ADAPTER",
+    "CRUCIBLE_MOE_ALPHA_NORM",
     "CRUCIBLE_MOE_B128",
+    "CRUCIBLE_MOE_TOP_K",
     "CRUCIBLE_MTP_SIDECAR",
     "CRUCIBLE_PACKED_ROWS",
     "CRUCIBLE_PERSISTENT_DECODE",
@@ -529,6 +532,8 @@ pub struct Shared {
     pub pixels: Arc<dyn PixelStore>,
     /// Every job that submit made: the continue_job lookup of a JobRef (Python passes the object itself).
     pub made: Mutex<IndexMap<usize, std::sync::Weak<SchedJob>>>,
+    /// Pending finish_reason notifications from HTTP handlers for size/heat-aware slot LRU heat tracking.
+    pub slot_outcomes: Mutex<Vec<(u64, SlotFinishReason, f64)>>,
 }
 
 impl Shared {
@@ -549,7 +554,22 @@ impl Shared {
             sink,
             pixels: Arc::new(crate::vision::pixel_files::PixelStore::new(None, None)),
             made: Mutex::new(IndexMap::new()),
+            slot_outcomes: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn push_slot_outcome(&self, session_key: u64, outcome: SlotFinishReason) {
+        const MAX_PENDING_SLOT_OUTCOMES: usize = 1024;
+        let now = self.clock.monotonic();
+        let mut q = lock(&self.slot_outcomes);
+        if q.len() >= MAX_PENDING_SLOT_OUTCOMES {
+            q.remove(0);
+        }
+        q.push((session_key, outcome, now));
+    }
+
+    pub fn drain_slot_outcomes(&self) -> Vec<(u64, SlotFinishReason, f64)> {
+        std::mem::take(&mut *lock(&self.slot_outcomes))
     }
 
     pub fn fatal(&self) -> Option<String> {

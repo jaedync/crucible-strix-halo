@@ -146,7 +146,26 @@ void StructuralTag(ConstraintVocab& vocab) {
   auto d = MakeConstraint(vocab, {"structural_tag", tag, false});
   for (const int id : Ids("<f>\n")) assert(d->Accept(id));
   assert(!d->Allows(Id(' ')) && !d->Allows(kNewline));  // no whitespace that the call parser refuses
-  std::puts("PASS: a structural tag keeps its exact newlines");
+  // Qwen4 </think><tool_call> with NO intervening newline: grammar arms on </think> and accepts <tool_call> directly.
+  const std::string q4_tag =
+      R"({"type":"structural_tag","format":{"type":"tag","begin":"<tool_call>\n<function=f>\n","content":)"
+      R"({"type":"const_string","value":"<parameter=x>\n1\n</parameter>\n"},"end":"</function>\n</tool_call>"}})";
+  auto qt = MakeConstraint(vocab, {"structural_tag", q4_tag, true}, kThink);
+  assert(!qt->Armed());
+  for (const int id : Ids("think")) assert(qt->Accept(id));
+  assert(qt->Accept(kThink) && qt->Armed());
+  // Immediate '<' of <tool_call> with zero newlines after </think>.
+  for (const int id : Ids("<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"))
+    assert(qt->Accept(id));
+  assert(qt->Accept(kStop) && qt->Terminated());
+  // Draft walk across </think><tool_call> boundary with rollback leaves state unarmed.
+  auto qtw = MakeConstraint(vocab, {"structural_tag", q4_tag, true}, kThink);
+  std::vector<int> span = Ids("ok");
+  span.push_back(kThink);
+  for (const int id : Ids("<tool_call>\n")) span.push_back(id);
+  assert(qtw->WalkDrafts(span) == int(span.size()));
+  assert(!qtw->Armed());
+  std::puts("PASS: a structural tag keeps its exact newlines and allows </think><tool_call> without newline");
 }
 
 void Errors(ConstraintVocab& vocab) {

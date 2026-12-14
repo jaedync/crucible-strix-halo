@@ -389,6 +389,7 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
         ("--short-streams", args.int("short_streams").is_some_and(|v| v != 0)),
         ("--fit", set("fit")),
         ("--admission-reserve-mib", set("admission_reserve_mib")),
+        ("--prompt-cache-ram-margin-gib", set("prompt_cache_ram_margin_gib")),
         ("--draft-blocks", set("draft_blocks")),
         ("--draft-capture", set("draft_capture")),
         ("--dflash", set("dflash")),
@@ -495,6 +496,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         ("--draft-capture", "draft_capture"),
         ("--draft-blocks", "draft_blocks"),
         ("--admission-reserve-mib", "admission_reserve_mib"),
+        ("--prompt-cache-ram-margin-gib", "prompt_cache_ram_margin_gib"),
     ] {
         if serial && !args.get(dest).is_none() {
             return Err(m.error(&format!("{flag} needs the batched stack; do not use it with --serial")));
@@ -602,6 +604,9 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     if max_thinking.is_some_and(|v| !(1..=262144).contains(&v)) {
         return Err(m.error("--max-thinking-tokens must be in [1,262144]"));
     }
+    if args.int("moe_top_k").is_some_and(|v| !(1..=32).contains(&v)) {
+        return Err(m.error("--moe-top-k must be an integer in 1..=32"));
+    }
     // Y2: above native_positions the engine needs a YaRN word; at or below it every request stays plain.
     let native = family.native_positions;
     let ctx = args.int("ctx").unwrap_or(CTX_DEFAULT);
@@ -641,11 +646,43 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     {
         return Err(m.error("--short-streams needs 1..streams-1 slots (not with --serial) and --short-ctx below --ctx"));
     }
-    let host_reserve = args.int("host_reserve_mib");
+    let mut host_reserve = args.int("host_reserve_mib");
     if host_reserve.is_some_and(|h| conversation_cache_mib == 0 || !(1024..=MAX_CONVERSATION_CACHE_MIB).contains(&h)) {
         return Err(m.error(&format!(
             "--host-reserve-mib needs --conversation-cache-mib and a value in [1024,{MAX_CONVERSATION_CACHE_MIB}]"
         )));
+    }
+    let prompt_cache_ram_margin_gib = args.int("prompt_cache_ram_margin_gib");
+    if prompt_cache_ram_margin_gib
+        .is_some_and(|g| !(0..=crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB).contains(&g))
+    {
+        return Err(m.error(&format!(
+            "--prompt-cache-ram-margin-gib must be in [0,{}]",
+            crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB
+        )));
+    }
+    let mut conversation_cache_mib = conversation_cache_mib;
+    if let Some(margin_gib) = prompt_cache_ram_margin_gib {
+        if margin_gib > 0 && conversation_cache_mib > 0 {
+            let ple_streaming = m.s.env("CRUCIBLE_PLE_HOST").as_deref() == Some("1")
+                || (family.model != ModelFamily::Qwen4Dense
+                    && checkpoint_path.join("ngram_embedding.safetensors").is_file());
+            if ple_streaming {
+                let dec = crate::sched::slot_lru::guard_prompt_cache_ram_margin(
+                    crate::sched::slot_lru::PromptCacheRamMarginRequest {
+                        available_for_cache_and_reserve_mib: None,
+                        requested_cache_mib: conversation_cache_mib,
+                        host_reserve_mib: host_reserve.unwrap_or(8192),
+                        explicit_host_reserve: host_reserve.is_some(),
+                        ple_host_streaming: true,
+                        prompt_cache_ram_margin_gib: margin_gib,
+                        explicit_margin: true,
+                    },
+                );
+                conversation_cache_mib = dec.effective_cache_mib;
+                host_reserve = Some(dec.effective_host_reserve_mib.min(MAX_CONVERSATION_CACHE_MIB));
+            }
+        }
     }
     let admission = args.int("admission_reserve_mib");
     if admission.is_some_and(|a| !(1024..=1048576).contains(&a)) {
@@ -860,6 +897,12 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
     }
     if let Some(kv_dtype) = args.str("kv_cache_dtype") {
         m.s.env_set("CRUCIBLE_QSA_KV_QUANT", &kv_dtype);
+    }
+    if let Some(moe_top_k) = args.int("moe_top_k") {
+        m.s.env_set("CRUCIBLE_MOE_TOP_K", &moe_top_k.to_string());
+    }
+    if args.flag("moe_alpha_norm") {
+        m.s.env_set("CRUCIBLE_MOE_ALPHA_NORM", "1");
     }
     // REPORT C #8: the first SIGTERM or SIGINT starts the stop; later ones are ignored.
     let old_handlers = m.s.install_stop().map_err(Flow::Raise)?;
@@ -1674,5 +1717,21 @@ mod tests {
         let mut m_q4 = Main { s: &mut startup_q4, parser: parser_q4 };
         let fam_q4 = hy4_start(&mut m_q4, &mut args_q4).expect("qwen4 moe must accept --kv-cache-dtype q8-q4_1");
         assert_eq!(fam_q4.model, ModelFamily::Qwen4Moe);
+    }
+
+    #[test]
+    fn prompt_cache_ram_margin_gib_rejects_serial_and_out_of_range() {
+        let s = Scratch::new("prompt-cache-margin-cli");
+        std::fs::write(s.0.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let ckpt = s.0.to_string_lossy().into_owned();
+        for bad_args in [
+            vec!["crucible-server".into(), ckpt.clone(), "--serial".into(), "--prompt-cache-ram-margin-gib".into(), "14".into()],
+            vec!["crucible-server".into(), ckpt.clone(), "--prompt-cache-ram-margin-gib".into(), "-1".into()],
+            vec!["crucible-server".into(), ckpt.clone(), "--prompt-cache-ram-margin-gib".into(), "129".into()],
+        ] {
+            let mut startup = super::super::native::NativeStartup::new(bad_args);
+            let flow = main(&mut startup);
+            assert!(matches!(flow, Flow::Exit(2)), "expected exit 2, got {flow:?}");
+        }
     }
 }

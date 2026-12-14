@@ -16,16 +16,17 @@ __global__ void DecodeMoeSgLookaheadInitKernel(LookaheadState* s) { g_lookahead 
 
 void DecodeMoeSgLookaheadInit(LookaheadState* s) { DecodeMoeSgLookaheadInitKernel<<<1, 1>>>(s); }
 
-void LaunchMoeSgModeModular(int R, int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows) {
+void LaunchMoeSgModeModular(int R, int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows,
+                            int top_k) {
   switch (R) {
-    case 1: MoeSgModeLaunch<1>(mode, gu, dn, ctl, pass_rows); break;
-    case 2: MoeSgModeLaunch<2>(mode, gu, dn, ctl, pass_rows); break;
-    case 3: MoeSgModeLaunch<3>(mode, gu, dn, ctl, pass_rows); break;
-    case 4: MoeSgModeLaunch<4>(mode, gu, dn, ctl, pass_rows); break;
-    case 5: MoeSgModeLaunch<5>(mode, gu, dn, ctl, pass_rows); break;
-    case 6: MoeSgModeLaunch<6>(mode, gu, dn, ctl, pass_rows); break;
-    case 7: MoeSgModeLaunch<7>(mode, gu, dn, ctl, pass_rows); break;
-    default: MoeSgModeLaunch<8>(mode, gu, dn, ctl, pass_rows); break;
+    case 1: MoeSgModeLaunch<1>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    case 2: MoeSgModeLaunch<2>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    case 3: MoeSgModeLaunch<3>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    case 4: MoeSgModeLaunch<4>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    case 5: MoeSgModeLaunch<5>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    case 6: MoeSgModeLaunch<6>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    case 7: MoeSgModeLaunch<7>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
+    default: MoeSgModeLaunch<8>(mode, gu, dn, ctl, pass_rows, 0, top_k); break;
   }
 }
 

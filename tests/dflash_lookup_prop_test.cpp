@@ -516,7 +516,7 @@ struct AdaptiveGreedyEngine : GreedyFakeEngine {
   }
 };
 void RunAdaptiveGreedyProperty(int cases) {
-  long total_fixed_rows = 0, total_adap_rows = 0;
+  long total_fixed_rows = 0, total_adap_rows = 0, total_def_rows = 0;
   for (int c = 0; c < cases; ++c) {
     g_seed = 0xD5A50000ull + uint64_t(c);
     std::mt19937_64 rng_base(g_seed);
@@ -562,10 +562,13 @@ void RunAdaptiveGreedyProperty(int cases) {
       PROP_CHECK(res.gen == ref);
       return std::pair<long, int>(eng.verified_rows, eng.max_verify_R);
     };
-    // Opt-in guard: draft_q=0.30 with draft_q_set=false must behave identically to fixed R=8 baseline.
-    const auto [fixed_r, fixed_max] = run_one(false, 0.f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
+    // Explicit --draft-q 0 disables trimming (fixed R=8 baseline); unset draft_q_set ignores stale draft_q
+    // and selects the calibrated default Logistic Dinkelbach policy.
+    const auto [fixed_r, fixed_max] = run_one(true, 0.f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
+    const auto [def_r, def_max] = run_one(false, 0.f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
     const auto [optout_r, optout_max] = run_one(false, 0.30f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
-    PROP_CHECK(optout_r == fixed_r && optout_max == fixed_max);
+    PROP_CHECK(optout_r == def_r && optout_max == def_max);
+    PROP_CHECK(def_r <= fixed_r && def_max <= fixed_max);
     const auto [adap_r, adap_max] = run_one(true, 0.30f, 0.f, false, 0xCAFE0000ull + uint64_t(c));
     (void)adap_max;
     if (c < 10) {
@@ -573,6 +576,10 @@ void RunAdaptiveGreedyProperty(int cases) {
       const auto [nan_r, nan_max] = run_one(true, 0.01f, 0.f, true, 0xCAFE0000ull + uint64_t(c));
       (void)nan_r;
       PROP_CHECK(nan_max <= 2);
+      // NaN margins under default Logistic Dinkelbach must also fail closed to R <= 2.
+      const auto [nan_def_r, nan_def_max] = run_one(false, 0.f, 0.f, true, 0xCAFE0000ull + uint64_t(c));
+      (void)nan_def_r;
+      PROP_CHECK(nan_def_max <= 2);
       // Explicit draft_margin trims without requiring draft_q_set.
       const auto [m_r, m_max] = run_one(false, 0.30f, 3.0f, false, 0xCAFE0000ull + uint64_t(c));
       (void)m_max;
@@ -580,10 +587,117 @@ void RunAdaptiveGreedyProperty(int cases) {
     }
     total_fixed_rows += fixed_r;
     total_adap_rows += adap_r;
+    total_def_rows += def_r;
   }
   PROP_CHECK(total_adap_rows < total_fixed_rows);
-  std::printf("dflash_lookup_prop_test adaptive greedy: %d cases PASS (fixed_rows=%ld, adap_rows=%ld)\n",
-              cases, total_fixed_rows, total_adap_rows);
+  PROP_CHECK(total_def_rows < total_fixed_rows);
+  std::printf("dflash_lookup_prop_test adaptive greedy: %d cases PASS (fixed_rows=%ld, adap_rows=%ld, dinkelbach_rows=%ld)\n",
+              cases, total_fixed_rows, total_adap_rows, total_def_rows);
+}
+
+void RunBoundedLookupProperty(int cases) {
+  // 1. Bounded memory & deterministic eviction across ring wraparound (multiple window cycles).
+  {
+    constexpr size_t kWin = 64;
+    LookupIndex idx(4, kWin);
+    PROP_CHECK(idx.Empty() && idx.MemoryBytes() == 0 && idx.WindowCapacity() == kWin);
+    std::vector<int> full;
+    std::mt19937_64 rng(0xB00D1234ull);
+    for (int step = 0; step < 300; ++step) {
+      std::vector<int> chunk(1 + int(rng() % 5));
+      for (int& t : chunk) t = int(rng() % 3);
+      idx.Append(chunk);
+      full.insert(full.end(), chunk.begin(), chunk.end());
+      PROP_CHECK(idx.Size() == full.size());
+      PROP_CHECK(idx.LiveSize() == std::min(full.size(), kWin));
+      PROP_CHECK(idx.MemoryBytes() > 0 && idx.MemoryBytes() < (1u << 16));
+      // Window-exactness: Draft() must equal LookupDraft over the surviving tail of length LiveSize().
+      const std::vector<int> tail(full.end() - ptrdiff_t(idx.LiveSize()), full.end());
+      PROP_CHECK(idx.Draft(8) == LookupDraft(tail, 8, 4));
+    }
+    // An early pattern strictly outside the evicted window must no longer match.
+    LookupIndex evict(4, 32);
+    const std::vector<int> unique_prefix{100, 101, 102, 103, 104, 105};
+    evict.Append(unique_prefix);
+    std::vector<int> filler(40);
+    for (int i = 0; i < 40; ++i) filler[i] = 200 + i;
+    evict.Append(filler);
+    evict.Append(std::vector<int>{100, 101, 102, 103});
+    PROP_CHECK(evict.Draft(4).empty());
+    PROP_CHECK(evict.StackedDraft(4).empty());
+  }
+
+  // 2. Rollback (Truncate) on draft rejection must match a fresh index built over the surviving window.
+  for (int c = 0; c < cases; ++c) {
+    g_seed = 0x700000ull + uint64_t(c);
+    std::mt19937_64 rng(g_seed);
+    const int min_m = 2 + int(rng() % 7);
+    const size_t win = 24 + size_t(rng() % 96);
+    LookupIndex idx(min_m, win);
+    std::vector<int> full;
+    size_t window_start = 0;
+    for (int op = 0; op < 60; ++op) {
+      if (!full.empty() && rng() % 3 == 0) {
+        const size_t drop = 1 + size_t(rng() % std::min<size_t>(12, full.size() - window_start + 1));
+        const size_t new_len = full.size() > drop ? full.size() - drop : 0;
+        idx.Truncate(new_len);
+        full.resize(new_len);
+        if (new_len < window_start) window_start = new_len;
+      } else {
+        std::vector<int> chunk(1 + int(rng() % 7));
+        for (int& t : chunk) t = int(rng() % 4);
+        idx.Append(chunk);
+        full.insert(full.end(), chunk.begin(), chunk.end());
+        if (full.size() > win && full.size() - win > window_start) window_start = full.size() - win;
+      }
+      PROP_CHECK(idx.Size() == full.size());
+      PROP_CHECK(idx.LiveSize() == full.size() - window_start);
+      // Compare against a fresh LookupIndex fed only the live window [window_start, full.size()).
+      LookupIndex fresh(min_m, win);
+      if (window_start < full.size()) {
+        fresh.Append(std::span<const int>(full.data() + window_start, full.size() - window_start));
+      }
+      const int depth = 1 + int(rng() % 12);
+      PROP_CHECK(idx.Draft(depth) == fresh.Draft(depth));
+      PROP_CHECK(idx.Continue(depth) == fresh.Continue(depth));
+      PROP_CHECK(idx.StackedDraft(depth) == fresh.StackedDraft(depth));
+    }
+  }
+
+  // 3. Overlapping LZ cyclic copy + adaptive coding-edit acceleration & prose backoff.
+  {
+    LookupIndex idx(8, 256);
+    // Simulate a coding-agent file edit: 6-token anchor matches even when default lookup_min=8.
+    const std::vector<int> code_line{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+    idx.Append(code_line);
+    idx.Append(std::vector<int>{999, 998});
+    idx.Append(std::vector<int>{10, 20, 30, 40, 50, 60});
+    const auto d1 = idx.StackedDraft(6);
+    PROP_CHECK(d1 == std::vector<int>({70, 80, 90, 100, 110, 120}));
+    // Verified copy hit drops adaptive threshold to 4 tokens so subsequent short code anchors match too.
+    idx.ObserveCopy(6, 6);
+    PROP_CHECK(idx.StackedMin() == 4);
+    idx.Append(std::vector<int>{777, 50, 60, 70, 80});
+    PROP_CHECK(idx.StackedDraft(4) == std::vector<int>({90, 100, 110, 120}));
+    // Prose false hit backs off steeply so prose does not waste verify steps.
+    idx.ObserveCopy(4, 0);
+    PROP_CHECK(idx.StackedMin() >= 10);
+    PROP_CHECK(idx.StackedDraft(4).empty());
+    // Overlapping cyclic copy (period 2) works cleanly across depth > period.
+    LookupIndex cyc(4, 128);
+    cyc.Append(std::vector<int>{1, 2, 1, 2, 1, 2});
+    PROP_CHECK(cyc.StackedDraft(8) == std::vector<int>({1, 2, 1, 2, 1, 2, 1, 2}));
+    // Truncate crossing window_start_ must mark Empty() (LiveSize()==0) so Back() is never read on evicted slots.
+    LookupIndex tr(4, 32);
+    std::vector<int> seq100(100);
+    for (int i = 0; i < 100; ++i) seq100[size_t(i)] = i;
+    tr.Append(seq100);
+    tr.Truncate(10);
+    PROP_CHECK(tr.Empty() && tr.LiveSize() == 0 && tr.Size() == 10);
+    tr.Append(std::vector<int>{42});
+    PROP_CHECK(!tr.Empty() && tr.LiveSize() == 1 && tr.Back() == 42);
+  }
+  std::printf("dflash_lookup_prop_test bounded lookup: %d cases PASS\n", cases);
 }
 
 }  // namespace
@@ -594,5 +708,6 @@ int main(int argc, char** argv) {
   RunGreedyProperty(greedy_cases);
   RunSampledProperty(sampled_cases);
   RunAdaptiveGreedyProperty(400);
+  RunBoundedLookupProperty(300);
   return 0;
 }

@@ -1,5 +1,6 @@
 // CPU unit tests for Qwen4 DFlash2 helpers (layer tap mapping, BF16 rounding, 2-tap grouped conv, bigram selector,
 // lossless sampled verification parity, and serve --dflash settings validation).
+#include "../engine/runtime/draft_vocab.h"
 #include "../engine/runtime/qwen4_dflash2.h"
 #include "../engine/runtime/sampling_generation.h"
 #include "../engine/serve/serve_settings.h"
@@ -510,10 +511,16 @@ int main() {
     const size_t df_end = esrc.find("Mark(\"dflash_head\")", df_pos);
     assert(df_end != std::string::npos);
     const std::string df_body = esrc.substr(df_pos, df_end - df_pos);
-    assert(df_body.find("bf16_draft_q_->Score(x_, xh_, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr)") !=
+    assert(df_body.find("bf16_draft_q_->Score(x_, xh_, proposals, logits_, draft_blocks_, nullptr)") !=
            std::string::npos);
-    assert(df_body.find("draft_q_->Score(hg.jobs[0].xh, qwen4::kDFlashProposals, logits_, draft_blocks_, nullptr)") !=
+    assert(df_body.find("draft_q_->Score(hg.jobs[0].xh, proposals, logits_, draft_blocks_, nullptr)") !=
            std::string::npos);
+    // Regression check: PersistentGdnSide fast path must also capture %next_mixed before BlockMoe.
+    const size_t pg_pos = esrc.find("PersistentGdnSide(li, L, G, pos0);");
+    assert(pg_pos != std::string::npos);
+    const size_t pg_end = esrc.find("BlockMoe(li, L, G, R);", pg_pos);
+    assert(pg_end != std::string::npos);
+    assert(esrc.substr(pg_pos, pg_end - pg_pos).find("CaptureMixed(li - 1, x_, 1") != std::string::npos);
   }
 
   // 9. Selector per-slot margins and adaptive verify depth trimming (lossless for greedy & sampled).
@@ -861,6 +868,106 @@ int main() {
     assert(attn_src.find("uint2") != std::string::npos);
     assert(attn_src.find("exp2f(") != std::string::npos);
     assert(attn_src.find("expf(") == std::string::npos);
+    assert(src.find("DFlashCaptureMixedKernel") != std::string::npos);
+    assert(src.find("LaunchDFlashQ4GateUpSwiglu(") != std::string::npos);
+  }
+
+  // 14. Calibrated 16-slot Logistic Dinkelbach verify-width selector & burst-gating hysteresis.
+  {
+    using namespace crucible;
+    std::array<int, 15> t15{};
+    for (int i = 0; i < 15; ++i) t15[size_t(i)] = 100 + i;
+    // Strong margins keep all 12..15 slots.
+    std::array<float, 15> hi15{};
+    hi15.fill(8.0f);
+    assert(DFlashLogisticDinkelbachCount(t15.data(), hi15.data(), 15) == 15);
+    assert(DFlashLogisticDinkelbachCount(t15.data(), hi15.data(), 12) == 12);
+    // Low tail after 3 confident slots stops near 3..4 (never wastes 15 verify rows).
+    std::array<float, 15> drop15{};
+    for (int i = 0; i < 15; ++i) drop15[size_t(i)] = (i < 3) ? 7.0f : 0.1f;
+    const int k_drop = DFlashLogisticDinkelbachCount(t15.data(), drop15.data(), 15);
+    assert(k_drop >= 3 && k_drop <= 5);
+    // NaN / negative margin fails closed immediately.
+    std::array<float, 15> nan15 = hi15;
+    nan15[2] = std::nanf("");
+    assert(DFlashLogisticDinkelbachCount(t15.data(), nan15.data(), 15) == 2);
+    nan15[0] = -1.f;
+    assert(DFlashLogisticDinkelbachCount(t15.data(), nan15.data(), 15) == 1);
+    // Default draft_q sentinel routes through Logistic Dinkelbach; explicit 0 keeps all usable.
+    assert(DFlashAdaptiveProposalCount(t15.data(), drop15.data(), 12, kDFlashDefaultDraftQ, 0.f) == k_drop);
+    assert(DFlashAdaptiveProposalCount(t15.data(), drop15.data(), 12, 0.f, 0.f) == 12);
+
+    // Burst gate hysteresis: solo promotes 8 -> 13 only on full B=8 saturation (accepted >= 7),
+    // holds burst while accepted >= 7, demotes on accepted < 7, and keeps multi-stream at 8.
+    DFlashBurstState burst;
+    assert(burst.BlockSize(13, true) == 8);
+    burst.Observe(8, 7, 6, true);
+    assert(burst.BlockSize(13, true) == 8);
+    burst.Observe(8, 7, 7, true);
+    assert(burst.BlockSize(13, true) == 13);
+    assert(burst.BlockSize(13, false) == 8);  // multi-stream stays B=8
+    burst.Observe(13, 12, 9, true);
+    assert(burst.BlockSize(13, true) == 13);
+    burst.Observe(13, 12, 6, true);
+    assert(burst.BlockSize(13, true) == 8);
+  }
+
+  // 15. Q4_64 (4.25 bpw) host packing, magic-bias unpack, non-finite sanitization, and GEMV accuracy.
+  {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    constexpr int O = 32, I = 128, R = 4;
+    std::vector<uint16_t> w_bf16(size_t(O) * I);
+    std::vector<float> w_f32(size_t(O) * I);
+    for (size_t i = 0; i < w_bf16.size(); ++i) {
+      w_bf16[i] = DFlashFloatToBf16(nd(rng));
+      w_f32[i] = DFlashBf16ToFloat(w_bf16[i]);
+    }
+    std::vector<uint32_t> q4_w;
+    std::vector<uint16_t> q4_s;
+    DFlashQ4QuantizeMatrixHost(w_bf16.data(), O, I, q4_w, q4_s);
+    std::vector<float> x(size_t(R) * I);
+    for (float& v : x) v = nd(rng);
+    std::vector<float> y_q4(size_t(R) * O, 0.f), y_ref(size_t(R) * O, 0.f);
+    DFlashQ4GemvRefHost(q4_w.data(), q4_s.data(), x.data(), I, y_q4.data(), O, I, R, false);
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (int r = 0; r < R; ++r) {
+      for (int o = 0; o < O; ++o) {
+        float acc = 0.f;
+        for (int i = 0; i < I; ++i) acc += w_f32[size_t(o) * I + i] * x[size_t(r) * I + i];
+        y_ref[size_t(r) * O + o] = acc;
+        dot += double(acc) * double(y_q4[size_t(r) * O + o]);
+        n1 += double(acc) * double(acc);
+        n2 += double(y_q4[size_t(r) * O + o]) * double(y_q4[size_t(r) * O + o]);
+      }
+    }
+    const double cos = dot / std::sqrt(n1 * n2);
+    assert(cos > 0.992);
+    // Non-finite weight sanitizes group to zero cleanly.
+    float bad64[kDFlashQ4GroupSize] = {};
+    bad64[7] = std::nanf("");
+    uint32_t bw[8] = {};
+    uint16_t bs = 1;
+    DFlashQ4QuantizeGroupHost(bad64, bw, &bs);
+    assert(bs == 0);
+  }
+
+  // 16. 98K+control DFlash2 shortlist block table includes Qwen4 control tokens (248044..248077).
+  {
+    const auto& b = crucible::kDFlashDraftBlocks98k;
+    assert(b.size() == 768);
+    for (size_t i = 1; i < b.size(); ++i) assert(b[i] > b[i - 1]);
+    auto has_tok = [&](int tok) {
+      const int blk = tok / 128;
+      return std::binary_search(b.begin(), b.end(), blk);
+    };
+    assert(has_tok(248044));  // <|endoftext|>
+    assert(has_tok(248046));  // <|im_end|>
+    assert(has_tok(248058));  // <tool_call>
+    assert(has_tok(248059));  // </tool_call>
+    assert(has_tok(248068));  // <think>
+    assert(has_tok(248069));  // </think>
+    assert(has_tok(248077));  // <|MASK|>
   }
 
   std::printf("qwen4_dflash2_test: OK\n");

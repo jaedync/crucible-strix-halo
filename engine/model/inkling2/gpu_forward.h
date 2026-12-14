@@ -3,6 +3,7 @@
 // dispatching each linear through EXL3 mul1 K=2..8 or dense FP32.
 #pragma once
 
+#include "../../layers/ablation_inplace_device.h"
 #include "dflash_geometry.h"
 #include "gpu_arena.h"
 #include "gpu_attention_flash.h"
@@ -157,7 +158,7 @@ inline void EnqueueForwardBody(
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
     const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
     ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
-    Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}) {
+    Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   const auto& g = dw.geom;
   const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
   const int d = g.hidden;
@@ -401,6 +402,7 @@ inline void EnqueueForwardBody(
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n_tokens, d, ws.o_lin, ws, stream);
     }
+    abl.ApplyAttn(step.phys, n_tokens, ws.o_lin, stream);
     const int d_blocks = (d + 255) / 256;
     InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
@@ -450,6 +452,10 @@ inline void EnqueueForwardBody(
                               size_t(d) * sizeof(__half) <= size_t(g.moe_inter) * sizeof(float);
     const bool exl3_wmma32 = exl3_wmma_ok && !exl3_wmma128;
     const bool grouped = exl3_wmma_ok || (n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
+    if (!grouped && slots > 65535) {
+      throw std::invalid_argument("inkling2 MoE ungrouped slots (" + std::to_string(slots) +
+                                  ") exceed HIP gridDim.y limit 65535");
+    }
     const bool wide_groups = !lw.exl3_experts || exl3_wide;
     const bool k4_uniform = !exact && lw.exl3_experts && lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 &&
                             (d % 128) == 0 && (g.moe_inter % 128) == 0;
@@ -522,7 +528,7 @@ inline void EnqueueForwardBody(
     for (int k = 0; tap_ws && k < num_taps; ++k) {
       if (tap_ws->geom.target_layer_ids[k] == step.app + 1) tap = tap_ws->taps + size_t(k) * d;
     }
-    if (!verify && n_tokens == 1) {
+    if (!verify && n_tokens == 1 && !abl.HasMlp(step.phys)) {
       InklingMoeWeightedSumPostConv1Kernel<<<dim3(d_blocks), 256, 0, stream>>>(
           ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv,
           conv_slot.mlp, ws.residual, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap);
@@ -530,6 +536,7 @@ inline void EnqueueForwardBody(
       InklingMoeWeightedSumKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
           ws.expert_out, ws.top_k_w, n_tokens, g.top_k, d, bf16_act_rounding, ws.o_lin,
           grouped ? ws.packed_rows : nullptr);
+      abl.ApplyMlp(step.phys, n_tokens, ws.o_lin, stream);
       InklingPostMlpConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
           ws.o_lin, lw.post_mlp_conv, conv_slot.mlp, ws.residual,
           n_tokens, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps,
@@ -623,14 +630,14 @@ inline std::vector<float> ForwardTokensGpu(
     hipStream_t stream = nullptr,
     ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
     uint64_t on_app_mask = ~0ULL, Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
-    Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}) {
+    Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   ValidateForwardTokensGpu(dw, tokens, st, ws, logits_mode, tap_ws, verify, capture);
   const int n_tokens = int(tokens.size());
   if (n_tokens == 0) return {};
   const int pos0 = st.pos;
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
   EnqueueForwardBody(dw, n_tokens, pos0, nullptr, st, ws, bf16_act_rounding, on_app, stream, logits_mode,
-                     on_app_mask, tap_ws, verify, capture);
+                     on_app_mask, tap_ws, verify, capture, abl);
   return FinishForwardTokensGpu(dw, n_tokens, pos0, st, ws, stream, logits_mode, verify);
 }
 

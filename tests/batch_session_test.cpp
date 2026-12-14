@@ -2355,5 +2355,32 @@ int main() {
       assert(!evs.empty());
       assert(tail_saves == saves_before + 1);
     }
+
+    // Regression (D4 size-aware slot LRU): a recent 2K helper slot must be evicted before an older 200K coding slot.
+    {
+      MockEngine e; e.context = 262144; e.prefill_rows = 262144; e.launch_rows = 262144;
+      crucible::BatchSession<MockEngine> s(e, 2);
+      crucible::BatchCacheHooks ch;
+      ch.tail = [&](const crucible::ServeRequest& r, std::span<const int>, int,
+                    crucible::BatchTailSource) -> std::optional<crucible::BatchResident> {
+        return crucible::BatchResident{r.ids.size(), 0, false};
+      };
+      s.SetCacheHooks(ch);
+      auto big = Request(1, 1);
+      big.ids.assign(200000, 11);
+      s.Open(1, big, true);
+      (void)s.Prefill(1);
+      assert(e.selected == 0);
+      auto helper1 = Request(2, 1);
+      helper1.ids.assign(2000, 22);
+      s.Open(2, helper1, true);
+      (void)s.Prefill(2);
+      assert(e.selected == 1);
+      // Third independent 2K helper must evict slot 1 (2K helper), NOT slot 0 (older 200K coding session)!
+      auto helper2 = Request(3, 1);
+      helper2.ids.assign(2000, 33);
+      s.Open(3, helper2, true);
+      assert(e.selected == 1);
+    }
   }
 }

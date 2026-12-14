@@ -668,6 +668,9 @@ impl Backend for BackendRef {
     fn model_info_vocab(&self) -> i64 {
         self.0.model_info_vocab()
     }
+    fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
+        self.0.record_finish_outcome(session_key, finish_reason);
+    }
 }
 
 /// The watchdog's reads of a native backend and server.
@@ -1082,5 +1085,58 @@ mod tests {
         assert_eq!(crate::cli::run::main(&mut s2), crate::cli::startup::Flow::Return(2));
         cap.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_ref_forwards_record_finish_outcome_to_inner_serve_backend() {
+        use std::sync::Mutex;
+        struct OutcomeSpy(Mutex<Vec<(u64, String)>>);
+        impl Backend for OutcomeSpy {
+            fn submit(
+                &self,
+                _ids: &[i64],
+                _request: &crate::request::Request,
+                _options: &crucible_chat::Dict,
+            ) -> crate::error::Res<crate::traits::JobRef> {
+                unreachable!()
+            }
+            fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
+                self.0.lock().unwrap().push((session_key, finish_reason.to_string()));
+            }
+        }
+        impl ServeBackend for OutcomeSpy {
+            fn last_event_at(&self) -> f64 {
+                0.0
+            }
+            fn ping_op(&self) -> bool {
+                false
+            }
+            fn awaiting(&self) -> bool {
+                false
+            }
+            fn pid(&self) -> Option<i64> {
+                None
+            }
+            fn exit_code(&self, _seconds: f64) -> Option<i64> {
+                None
+            }
+            fn memory_fit(&self) -> Option<MemoryFit> {
+                None
+            }
+            fn session_pair(&self) -> Option<(i64, i64)> {
+                Some((0, 2))
+            }
+            fn set_draft_detail(&self, _on: bool) {}
+            fn set_ping_idle_seconds(&self, _seconds: f64) {}
+            fn close(&self) {}
+        }
+        let spy = Arc::new(OutcomeSpy(Mutex::new(Vec::new())));
+        let wrapped: Arc<dyn Backend> = Arc::new(BackendRef(spy.clone()));
+        wrapped.record_finish_outcome(777, "tool_calls");
+        wrapped.record_finish_outcome(777, "stop");
+        assert_eq!(
+            *spy.0.lock().unwrap(),
+            vec![(777, "tool_calls".to_string()), (777, "stop".to_string())]
+        );
     }
 }

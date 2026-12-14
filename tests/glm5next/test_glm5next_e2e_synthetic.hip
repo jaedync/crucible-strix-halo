@@ -183,7 +183,7 @@ struct SafetensorsWriter {
   }
 };
 
-std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
+std::string WriteSyntheticExl3Checkpoint(const fs::path& dir, bool dense_f16_wq_b = false) {
   fs::create_directories(dir);
   const std::string cfg_json = R"({
     "architectures": ["Glm5NextForConditionalGeneration"],
@@ -309,7 +309,11 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
     w.AddF32(ap + "kv_a_layernorm.weight", {128}, vec(128, 0.05f, 1.0f));
     w.AddBf16(ap + "kv_b_proj.weight", {256, 128}, vec(256 * 128, 0.05f));
     w.AddExl3Linear(ap + "o_proj", 128, 128, 4, ++seed);
-    w.AddExl3Linear(ap + "indexer.wq_b", 128, 128, 4, ++seed);
+    if (dense_f16_wq_b) {
+      w.AddF16(ap + "indexer.wq_b.weight", {128, 128}, vec(128 * 128, 0.05f));
+    } else {
+      w.AddExl3Linear(ap + "indexer.wq_b", 128, 128, 4, ++seed);
+    }
     w.AddBf16(ap + "indexer.wk.weight", {64, 128}, vec(64 * 128, 0.05f));
     w.AddF32(ap + "indexer.k_norm.weight", {64}, vec(64, 0.05f, 1.0f));
     w.AddF32(ap + "indexer.k_norm.bias", {64}, vec(64, 0.02f));
@@ -417,6 +421,17 @@ std::string WriteSyntheticExl3Checkpoint(const fs::path& dir) {
 // Pure-host EXL3 linear helper matching GPU LaunchGlm5NextLinear (for exact CPU reference parity).
 std::vector<float> HostExl3Linear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
                                   bool allow_half, bool check_bias, const float* x_txi, int T) {
+  std::vector<float> bias;
+  if (check_bias && ck.Has(prefix + ".bias")) bias = LoadTensorF32(ck, prefix + ".bias", static_cast<size_t>(out_dim));
+  std::vector<float> out(static_cast<size_t>(T) * static_cast<size_t>(out_dim));
+  if (!ck.Has(prefix + ".trellis") && ck.Has(prefix + ".weight")) {
+    const auto w = LoadTensorF32(ck, prefix + ".weight", static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim));
+    for (int t = 0; t < T; ++t) {
+      MatVecBias(w.data(), bias.empty() ? nullptr : bias.data(), x_txi + static_cast<size_t>(t) * in_dim, out_dim,
+                 in_dim, out.data() + static_cast<size_t>(t) * out_dim);
+    }
+    return out;
+  }
   const st::TensorInfo tr = ck.Info(prefix + ".trellis");
   const int k = detail::Glm5NextTrellisK(tr.shape[2], allow_half);
   const size_t n_tiles = static_cast<size_t>(in_dim / 16) * static_cast<size_t>(out_dim / 16);
@@ -424,10 +439,6 @@ std::vector<float> HostExl3Linear(st::Checkpoint& ck, const std::string& prefix,
   RepackExl3TrellisToCrucible(ck.Data(prefix + ".trellis"), in_dim, out_dim, k, repacked.data());
   const auto* suh = reinterpret_cast<const uint16_t*>(ck.Data(prefix + ".suh"));
   const auto* svh = reinterpret_cast<const uint16_t*>(ck.Data(prefix + ".svh"));
-  std::vector<float> bias;
-  if (check_bias && ck.Has(prefix + ".bias")) bias = LoadTensorF32(ck, prefix + ".bias", static_cast<size_t>(out_dim));
-
-  std::vector<float> out(static_cast<size_t>(T) * static_cast<size_t>(out_dim));
   for (int t = 0; t < T; ++t) {
     HostExl3Mul1MatVec(repacked.data(), suh, svh, bias.empty() ? nullptr : bias.data(),
                        x_txi + static_cast<size_t>(t) * in_dim, in_dim, out_dim, k,
@@ -1449,9 +1460,11 @@ int main(int argc, char** argv) {
       HIP_OK(hipMemcpy(d_exps_k2, moe_k2.experts.data(), size_t(E) * sizeof(Glm5NextDeviceExpert), hipMemcpyHostToDevice));
       moe_k2.d_experts = d_exps_k2;
 
-      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr);
+      // Exercise BOTH exact_decode=true (forces path 3b FP32 chunking guard for T_h4=40 > moe_fp32_part_tk_cap=32*K!)
+      // AND exact_decode=false (now unlocked K=2 token-grouped WMMA path 3a!).
+      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr, /*exact_decode=*/true);
       for (int t = 0; t < T_h4; ++t) {
-        detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4 + size_t(t) * H, 1, d_out_h4_ref + size_t(t) * H, ws_h4, nullptr);
+        detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4 + size_t(t) * H, 1, d_out_h4_ref + size_t(t) * H, ws_h4, nullptr, /*exact_decode=*/true);
       }
       HIP_OK(hipDeviceSynchronize());
       std::vector<float> ob(size_t(T_h4 * H)), oref(size_t(T_h4 * H));
@@ -1460,6 +1473,13 @@ int main(int argc, char** argv) {
       float h4_err = 0.0f;
       for (size_t i = 0; i < ob.size(); ++i) h4_err = std::max(h4_err, std::fabs(ob[i] - oref[i]));
       CHECK(h4_err < 1e-4f);
+
+      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr, /*exact_decode=*/false);
+      HIP_OK(hipDeviceSynchronize());
+      HIP_OK(hipMemcpy(ob.data(), d_out_h4_batch, ob.size() * sizeof(float), hipMemcpyDeviceToHost));
+      float h4_wmma_err = 0.0f;
+      for (size_t i = 0; i < ob.size(); ++i) h4_wmma_err = std::max(h4_wmma_err, std::fabs(ob[i] - oref[i]));
+      CHECK(h4_wmma_err < 1.5e-2f);
 
       (void)hipFree(d_tgu); (void)hipFree(d_tdn); (void)hipFree(d_suh); (void)hipFree(d_svi);
       (void)hipFree(d_exps_k2); (void)hipFree(d_in_h4); (void)hipFree(d_out_h4_batch); (void)hipFree(d_out_h4_ref);
@@ -1924,6 +1944,136 @@ int main(int argc, char** argv) {
 
       ::dlclose(handle);
     }
+  }
+
+  // 9. Deliverable 1 GPU parity: hybrid EXL3 pack with dense F16 indexer.wq_b.weight (tekosML layout).
+  {
+    const fs::path f16_dir = tmp / "ckpt_f16_wq_b";
+    WriteSyntheticExl3Checkpoint(f16_dir, /*dense_f16_wq_b=*/true);
+    const Glm5NextConfig cfg_f16 = LoadGlm5NextConfig(f16_dir.string());
+    st::Checkpoint ck_f16(f16_dir.string());
+    const Glm5NextDeviceWeights dw_f16 = LoadGlm5NextGpuWeightsFromCheckpoint(f16_dir.string(), cfg_f16);
+    CHECK(dw_f16.format == PackFormat::kExl3Mul1);
+    CHECK(!dw_f16.layers[1].mla.idx_wq_b.IsExl3() && dw_f16.layers[1].mla.idx_wq_b.dense_w != nullptr);
+    CHECK(!dw_f16.mtp_layers[0].mla.idx_wq_b.IsExl3() && dw_f16.mtp_layers[0].mla.idx_wq_b.dense_w != nullptr);
+    HostState hst_f16;
+    hst_f16.kda_conv.assign(3 * 3 * 128, 0.0f);
+    hst_f16.kda_s.assign(2 * 64 * 64, 0.0f);
+    hst_f16.mla_fp8.assign(64 * 128, 0);
+    hst_f16.mla_sc.assign(64, 0.0f);
+    hst_f16.idx_k.assign(64 * 64, 0.0f);
+    hst_f16.idx_g.assign(64 * 64, 0.0f);
+    hst_f16.mtp_mla_fp8.assign(64 * 128, 0);
+    hst_f16.mtp_mla_sc.assign(64, 0.0f);
+    Glm5NextDeviceState gst_f16(cfg_f16, 64);
+    const std::vector<int> p_f16 = {3, 7, 11, 17, 23, 29, 31, 37};
+    const auto cpu_pf_f16 = HostTextForward(ck_f16, cfg_f16, p_f16, nullptr, hst_f16);
+    const auto gpu_pf_f16 = Glm5NextForwardTokensGpu(dw_f16, p_f16, nullptr, nullptr, gst_f16, ws, true, true);
+    float f16_err = 0.0f;
+    int top_c = 0, top_g = 0;
+    for (int i = 0; i < 128; ++i) {
+      f16_err = std::max(f16_err, std::fabs(cpu_pf_f16[i] - gpu_pf_f16[i]));
+      if (cpu_pf_f16[i] > cpu_pf_f16[top_c]) top_c = i;
+      if (gpu_pf_f16[i] > gpu_pf_f16[top_g]) top_g = i;
+    }
+    CHECK(f16_err < 3.5e-2f && top_c == top_g);
+    const auto cpu_dec_f16 = HostTextForward(ck_f16, cfg_f16, {top_c}, nullptr, hst_f16);
+    const auto gpu_dec_f16 = Glm5NextForwardTokensGpu(dw_f16, {top_g}, nullptr, nullptr, gst_f16, ws, true, true);
+    float f16_dec_err = 0.0f;
+    for (int i = 0; i < 128; ++i) f16_dec_err = std::max(f16_dec_err, std::fabs(cpu_dec_f16[i] - gpu_dec_f16[i]));
+    CHECK(f16_dec_err < 3.5e-2f);
+  }
+
+  // 10. Deliverable 2 GPU parity: GLM-5.3-Flash Rank-2 per-request abliteration (0-ULP b=0 & mixed batch).
+  {
+    auto unit_vec = [](int n, uint64_t seed) {
+      std::vector<float> v(static_cast<size_t>(n));
+      double s = 0.0;
+      for (int i = 0; i < n; ++i) {
+        v[static_cast<size_t>(i)] = DeterministicVal(seed, static_cast<size_t>(i), 1.0f);
+        s += double(v[static_cast<size_t>(i)]) * double(v[static_cast<size_t>(i)]);
+      }
+      for (float& x : v) x = float(double(x) / std::sqrt(s));
+      return v;
+    };
+    auto build_set = [&](bool zero_b) {
+      crucible::AblationSet set;
+      set.sha256 = std::string(64, 'b');
+      auto add_site = [&](int layer, bool mlp, uint64_t seed) {
+        crucible::AblationSite s;
+        s.layer = layer;
+        s.mlp = mlp;
+        s.kind = mlp ? crucible::AblationKind::kMlp : crucible::AblationKind::kAttn;
+        s.rank = 2;
+        const auto a0 = unit_vec(128, seed);
+        const auto a1 = unit_vec(128, seed + 1);
+        s.a.insert(s.a.end(), a0.begin(), a0.end());
+        s.a.insert(s.a.end(), a1.begin(), a1.end());
+        if (zero_b) {
+          s.b.assign(256u, 0.0f);
+        } else {
+          s.b.resize(256u);
+          for (size_t i = 0; i < 256u; ++i) s.b[i] = DeterministicVal(seed + 10, i, 1.5f);
+        }
+        set.sites.push_back(std::move(s));
+      };
+      add_site(0, false, 9100);
+      add_site(1, true, 9200);
+      return set;
+    };
+
+    const auto dev_zero = crucible::FamilyDeviceAblation::Upload(build_set(true), 2, 128, true);
+    const auto dev_nz = crucible::FamilyDeviceAblation::Upload(build_set(false), 2, 128, true);
+
+    Glm5NextDeviceState st_stock(cfg, 64), st_zero(cfg, 64), st_abl(cfg, 64);
+    const std::vector<int> p_ab = {5, 13, 19, 23};
+    const auto logits_stock = Glm5NextForwardTokensGpu(dw, p_ab, nullptr, nullptr, st_stock, ws, true, true);
+    const auto logits_zero = Glm5NextForwardTokensGpu(
+        dw, p_ab, nullptr, nullptr, st_zero, ws, true, true, nullptr, nullptr,
+        crucible::MakeSingleRowAblationPass(&dev_zero, true));
+    const auto logits_abl = Glm5NextForwardTokensGpu(
+        dw, p_ab, nullptr, nullptr, st_abl, ws, true, true, nullptr, nullptr,
+        crucible::MakeSingleRowAblationPass(&dev_nz, true));
+    CHECK(std::memcmp(logits_stock.data(), logits_zero.data(), logits_stock.size() * sizeof(float)) == 0);
+    float diff_nz = 0.0f;
+    for (size_t i = 0; i < logits_stock.size(); ++i) diff_nz = std::max(diff_nz, std::fabs(logits_stock[i] - logits_abl[i]));
+    CHECK(diff_nz > 1e-3f);
+
+    // Mixed batched decode: slot 0 ablated, slot 1 stock; stock slot 1 must stay 0-ULP identical to stock batch!
+    Glm5NextDeviceState mb0_s(cfg, 64), mb1_s(cfg, 64), mb0_m(cfg, 64), mb1_m(cfg, 64), solo_a(cfg, 64);
+    (void)Glm5NextForwardTokensGpu(dw, p_ab, nullptr, nullptr, mb0_s, ws, true, true);
+    (void)Glm5NextForwardTokensGpu(dw, {7, 11, 17}, nullptr, nullptr, mb1_s, ws, true, true);
+    (void)Glm5NextForwardTokensGpu(dw, p_ab, nullptr, nullptr, mb0_m, ws, true, true);
+    (void)Glm5NextForwardTokensGpu(dw, {7, 11, 17}, nullptr, nullptr, mb1_m, ws, true, true);
+    (void)Glm5NextForwardTokensGpu(dw, p_ab, nullptr, nullptr, solo_a, ws, true, true);
+    const auto batch_stock = Glm5NextForwardBatchedDecodeGpu(dw, {&mb0_s, &mb1_s}, {41, 43}, ws, true);
+    const std::vector<bool> flags = {true, false};
+    const auto batch_mixed = Glm5NextForwardBatchedDecodeGpu(
+        dw, {&mb0_m, &mb1_m}, {41, 43}, ws, true, nullptr,
+        crucible::MakeBatchAblationPass(&dev_nz, flags));
+    const auto single_abl = Glm5NextForwardTokensGpu(
+        dw, {41}, nullptr, nullptr, solo_a, ws, true, true, nullptr, nullptr,
+        crucible::MakeSingleRowAblationPass(&dev_nz, true));
+    CHECK(std::memcmp(batch_stock.data() + 128, batch_mixed.data() + 128, 128 * sizeof(float)) == 0);
+    float mix_err = 0.0f, mix_shift = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+      mix_err = std::max(mix_err, std::fabs(single_abl[i] - batch_mixed[i]));
+      mix_shift = std::max(mix_shift, std::fabs(batch_stock[i] - batch_mixed[i]));
+    }
+    CHECK(mix_err < 1e-4f && mix_shift > 1e-3f);
+
+    // Review M10: also verify T=32 prefill path (use_fp16_streams = true) with b=0 matches stock.
+    Glm5NextDeviceWorkspace ws32(cfg, /*max_rows=*/32, /*max_ctx=*/64, dw.max_kda_rank, /*max_logit_r=*/8);
+    Glm5NextDeviceState st32_stock(cfg, 64), st32_zero(cfg, 64);
+    std::vector<int> p32(32);
+    for (int i = 0; i < 32; ++i) p32[static_cast<size_t>(i)] = (i * 7 + 3) % 120;
+    const auto l32_stock = Glm5NextForwardTokensGpu(dw, p32, nullptr, nullptr, st32_stock, ws32, true, false);
+    const auto l32_zero = Glm5NextForwardTokensGpu(
+        dw, p32, nullptr, nullptr, st32_zero, ws32, true, false, nullptr, nullptr,
+        crucible::MakeSingleRowAblationPass(&dev_zero, true));
+    float t32_err = 0.0f;
+    for (size_t i = 0; i < l32_stock.size(); ++i) t32_err = std::max(t32_err, std::fabs(l32_stock[i] - l32_zero[i]));
+    CHECK(t32_err < 1e-5f);
   }
 
   fs::remove_all(tmp);

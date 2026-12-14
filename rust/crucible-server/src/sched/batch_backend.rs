@@ -489,6 +489,7 @@ impl BatchedEngineBackend {
         let mut batch = Batch::new(shared.clone(), link.clone());
         batch.expected_contexts = check.expected_contexts.clone();
         batch.free_contexts = check.free_contexts.clone();
+        batch.slot_lru.configure_slots(&check.free_contexts, shared.clock.monotonic());
         batch.prefill_rows = check.prefill_rows;
         if options.conversation_cache_mib > 0 && check.streams > 1 && shared.config().model.arch == "glm5_next" {
             batch.prefix_grid = check.prefill_rows.filter(|&grid| grid > 0).map(|grid| grid as usize);
@@ -709,6 +710,10 @@ impl Backend for BatchedEngineBackend {
     }
     fn model_info_vocab(&self) -> i64 {
         self.shared.config().model.vocab
+    }
+    fn record_finish_outcome(&self, session_key: u64, finish_reason: &str) {
+        let outcome = super::slot_lru::SlotFinishReason::from_finish_reason(Some(finish_reason), false);
+        self.shared.push_slot_outcome(session_key, outcome);
     }
 }
 

@@ -107,96 +107,277 @@ inline std::vector<int> LookupDraft(const std::vector<int>& history, int depth,
   return {history.begin() + best_end, history.begin() + best_end + std::min(depth, n - best_end)};
 }
 
-// LookupDraft over a growing history, with the same result: a full scan costs about 0.2 ms at 262K tokens, and
-// batched serve looks up every speculative request twice per pass. Ends whose preceding min_match tokens hash
-// alike are chained, latest first, so a lookup visits only ends that can match.
+// Bounded, lazily allocated O(1) host suffix matcher stacked ahead of MTP and DFlash2.
+// Keeps a fixed sliding window of the most recent `max_window` tokens in a circular ring with flat open-chained
+// hash tables (zero per-token heap nodes, deterministic eviction, exact reverse-order Truncate() rollback).
+// Primary index is keyed on `min_match` tokens (matching LookupDraft over the live window); when min_match > 4,
+// a secondary 4-gram index supports StackedDraft() so coding-agent edit/refactor runs chain copies with zero GPU
+// draft cost while ObserveCopy() backs off steeply on non-copy prose.
 class LookupIndex {
  public:
-  explicit LookupIndex(int min_match = 8) : min_(min_match) {
+  static constexpr size_t kDefaultWindow = 32768;
+  static constexpr size_t kMaxWindow = size_t(1) << 24;
+  static constexpr int kShortAnchor = 4;
+
+  explicit LookupIndex(int min_match = 8, size_t max_window = kDefaultWindow)
+      : min_(min_match),
+        window_(std::clamp(max_window, size_t(min_match > 0 ? min_match : 1) + 2, kMaxWindow)),
+        stacked_min_(std::min(min_match, kStackedInit)) {
     if (min_match < 1) throw std::invalid_argument("lookup minimum must be positive");
+    cap_ = NextPow2(window_ + 1);
+    mask_ = cap_ - 1;
+    table_size_ = std::min<size_t>(cap_, kMaxBuckets);
+    table_mask_ = table_size_ - 1;
+    has_short_ = (min_ > kShortAnchor);
   }
+
   void Append(std::span<const int> tokens) {
+    if (tokens.empty()) return;
+    EnsureAllocated();
     for (const int token : tokens) {
-      history_.push_back(token);
-      // LookupDraft scans ends up to n - 1, so the newest position becomes an end when the next token arrives;
-      // its key (the min_match tokens before it) is already known.
-      const int end = int(history_.size()) - 1;
-      if (end < min_) { previous_.push_back(-1); continue; }
-      const auto [head, added] = heads_.try_emplace(Key(end), end);
-      previous_.push_back(added ? -1 : head->second);
-      head->second = end;
+      const size_t end = total_len_;
+      const size_t slot = end & mask_;
+      ring_[slot] = token;
+      // Primary min_-gram key over [end - min_, end) if all min_ preceding tokens are live.
+      if (end >= window_start_ + size_t(min_)) {
+        const uint64_t h = HashAt(end, min_);
+        const uint16_t b = uint16_t(h & table_mask_);
+        prev_[slot] = buckets_[b];
+        tag_[slot] = uint32_t(h >> 32);
+        bidx_[slot] = b;
+        buckets_[b] = int64_t(end);
+      } else {
+        prev_[slot] = -1;
+        tag_[slot] = 0;
+        bidx_[slot] = kNoBucket;
+      }
+      if (has_short_) {
+        if (end >= window_start_ + size_t(kShortAnchor)) {
+          const uint64_t h4 = HashAt(end, kShortAnchor);
+          const uint16_t b4 = uint16_t(h4 & table_mask_);
+          prev4_[slot] = buckets4_[b4];
+          tag4_[slot] = uint32_t(h4 >> 32);
+          bidx4_[slot] = b4;
+          buckets4_[b4] = int64_t(end);
+        } else {
+          prev4_[slot] = -1;
+          tag4_[slot] = 0;
+          bidx4_[slot] = kNoBucket;
+        }
+      }
+      ++total_len_;
+      if (total_len_ > window_ && total_len_ - window_ > window_start_) {
+        window_start_ = total_len_ - window_;
+      }
     }
   }
+
+  // Exact rollback on draft rejection or conversation rewind.
+  void Truncate(size_t new_size) {
+    if (new_size >= total_len_) return;
+    if (new_size == 0) {
+      Clear();
+      return;
+    }
+    if (new_size < window_start_) {
+      window_start_ = new_size;
+      total_len_ = new_size;
+      if (!buckets_.empty()) std::fill(buckets_.begin(), buckets_.end(), int64_t(-1));
+      if (!buckets4_.empty()) std::fill(buckets4_.begin(), buckets4_.end(), int64_t(-1));
+      return;
+    }
+    for (size_t pos = total_len_; pos > new_size; --pos) {
+      const size_t end = pos - 1;
+      const size_t slot = end & mask_;
+      const uint16_t b = bidx_[slot];
+      if (b != kNoBucket && buckets_[b] == int64_t(end)) buckets_[b] = prev_[slot];
+      if (has_short_) {
+        const uint16_t b4 = bidx4_[slot];
+        if (b4 != kNoBucket && buckets4_[b4] == int64_t(end)) buckets4_[b4] = prev4_[slot];
+      }
+    }
+    total_len_ = new_size;
+  }
+
+  void Clear() {
+    total_len_ = 0;
+    window_start_ = 0;
+    direct_min_ = kTrusted;
+    stacked_min_ = std::min(min_, kStackedInit);
+    if (!buckets_.empty()) std::fill(buckets_.begin(), buckets_.end(), int64_t(-1));
+    if (!buckets4_.empty()) std::fill(buckets4_.begin(), buckets4_.end(), int64_t(-1));
+  }
+
   std::vector<int> Draft(int depth, int max_match = 32) const {
-    if (depth <= 0) return {};
-    const auto [end, length] = Find(max_match, -1, int(history_.size()));
+    if (depth <= 0 || LiveSize() <= size_t(min_)) return {};
+    const auto [end, length] = Find(max_match, -1, int(LiveSize()), min_, false);
     if (end < 0) return {};
-    return {history_.begin() + end, history_.begin() + end + std::min(depth, int(history_.size()) - end)};
+    const size_t copy_len = std::min<size_t>(size_t(depth), total_len_ - size_t(end));
+    std::vector<int> out;
+    out.reserve(copy_len);
+    for (size_t i = 0; i < copy_len; ++i) out.push_back(ring_[(size_t(end) + i) & mask_]);
+    return out;
   }
 
   // A neural first token can select an older occurrence of the same suffix. Neither the
   // predicted token nor an overlapping LZ copy enters history until the target verifies it.
   std::vector<int> Continue(int depth, int first = -1) const {
-    if (depth < 1) return {};
-    return Copy(Find(kMatchLimit, first, kProbeLimit), depth);
+    if (depth < 1 || LiveSize() <= size_t(min_)) return {};
+    return Copy(Find(kMatchLimit, first, kProbeLimit, min_, false), depth);
   }
 
   // A long match can replace the neural head. After a miss require stronger evidence
   // until a verified copy succeeds again. Short matches still use the neural check.
   std::vector<int> Direct(int depth) const {
-    if (depth < 2) return {};
-    const auto match = Find(kMatchLimit, -1, kProbeLimit);
+    if (depth < 2 || LiveSize() <= size_t(min_)) return {};
+    const auto match = Find(kMatchLimit, -1, kProbeLimit, min_, false);
     if (match.length < direct_min_) return {};
     return Copy(match, depth);
   }
+
+  // Adaptive host suffix drafter stacked ahead of MTP and DFlash2: uses a 4-gram anchor
+  // when min_ > 4 so coding-agent edit/refactor prompts chain verbatim copies at zero GPU
+  // draft cost, while ObserveCopy() raises stacked_min_ steeply on prose misses.
+  std::vector<int> StackedDraft(int depth) const {
+    if (depth < 2) return {};
+    const bool use_short = has_short_ && stacked_min_ < min_;
+    const int anchor = use_short ? kShortAnchor : min_;
+    if (LiveSize() <= size_t(anchor)) return {};
+    const auto match = Find(kMatchLimit, -1, kProbeLimit, stacked_min_, use_short);
+    if (match.length < stacked_min_) return {};
+    return Copy(match, depth);
+  }
+
   void ObserveCopy(int proposed, int accepted) {
     if (proposed < 2) return;
     if (accepted == proposed) direct_min_ = kTrusted;
     else if (accepted * 2 < proposed) direct_min_ = kCautious;
+
+    if (min_ < kShortAnchor) return;  // explicit small min_match keeps fixed threshold
+    if (accepted >= 2 && accepted * 2 >= proposed) {
+      stacked_min_ = std::min(min_, kStackedFast);
+    } else if (accepted * 2 < proposed) {
+      if (stacked_min_ < 8) stacked_min_ = 10;
+      else if (stacked_min_ < 12) stacked_min_ = 14;
+      else stacked_min_ = 18;
+    }
   }
-  bool Empty() const { return history_.empty(); }
-  int Back() const { return history_.back(); }
-  size_t Size() const { return history_.size(); }
+
+  bool Empty() const { return LiveSize() == 0; }
+  // Caller must ensure !Empty() (LiveSize() > 0).
+  int Back() const { return ring_[(total_len_ - 1) & mask_]; }
+  size_t Size() const { return total_len_; }
+  size_t LiveSize() const { return total_len_ - window_start_; }
+  size_t WindowCapacity() const { return window_; }
+  int StackedMin() const { return stacked_min_; }
+  size_t MemoryBytes() const {
+    return ring_.capacity() * sizeof(int) + prev_.capacity() * sizeof(int64_t) +
+           tag_.capacity() * sizeof(uint32_t) + bidx_.capacity() * sizeof(uint16_t) +
+           buckets_.capacity() * sizeof(int64_t) + prev4_.capacity() * sizeof(int64_t) +
+           tag4_.capacity() * sizeof(uint32_t) + bidx4_.capacity() * sizeof(uint16_t) +
+           buckets4_.capacity() * sizeof(int64_t);
+  }
 
  private:
   static constexpr int kProbeLimit = 16, kMatchLimit = 32;
   static constexpr int kTrusted = 12, kCautious = 24;
-  int direct_min_ = kTrusted;
-  struct Match { int end = -1, length = 0; };
-  Match Find(int max_match, int first, int probes) const {
-    const int n = int(history_.size());
-    if (n <= min_) return {};
-    const auto head = heads_.find(Key(n));
-    if (head == heads_.end()) return {};
+  static constexpr int kStackedInit = 6, kStackedFast = 4;
+  static constexpr size_t kMaxBuckets = 32768;  // fits uint16_t with kNoBucket = 0xFFFF
+  static constexpr uint16_t kNoBucket = 0xFFFFu;
+
+  static size_t NextPow2(size_t v) {
+    size_t p = 64;
+    while (p < v) p <<= 1;
+    return p;
+  }
+
+  void EnsureAllocated() {
+    if (!ring_.empty()) return;
+    ring_.assign(cap_, 0);
+    prev_.assign(cap_, -1);
+    tag_.assign(cap_, 0);
+    bidx_.assign(cap_, kNoBucket);
+    buckets_.assign(table_size_, -1);
+    if (has_short_) {
+      prev4_.assign(cap_, -1);
+      tag4_.assign(cap_, 0);
+      bidx4_.assign(cap_, kNoBucket);
+      buckets4_.assign(table_size_, -1);
+    }
+  }
+
+  struct Match { int64_t end = -1; int length = 0; };
+
+  Match Find(int max_match, int first, int probes, int req_min, bool use_short) const {
+    if (ring_.empty()) return {};
+    const int anchor = use_short ? kShortAnchor : min_;
+    if (LiveSize() <= size_t(anchor)) return {};
+    const uint64_t h = HashAt(total_len_, anchor);
+    const uint16_t b = uint16_t(h & table_mask_);
+    const uint32_t want_tag = uint32_t(h >> 32);
+    const auto& buckets = use_short ? buckets4_ : buckets_;
+    const auto& prev = use_short ? prev4_ : prev_;
+    const auto& tag = use_short ? tag4_ : tag_;
+    const int64_t min_valid_end = int64_t(window_start_ + size_t(anchor));
+    const bool full_scan = (probes >= int(LiveSize()));
+    int hops_left = full_scan ? int(LiveSize()) : std::max(probes * 4, 64);
     Match best;
-    // Newest first. Check the entire suffix even on a hash hit.
-    for (int end = head->second; end >= 0 && probes-- > 0; end = previous_[end]) {
-      if (first >= 0 && history_[end] != first) continue;
+    // Newest first. Check the entire suffix within the live window even on a hash hit.
+    for (int64_t end = buckets[b]; end >= min_valid_end && probes > 0 && hops_left-- > 0;
+         end = prev[size_t(end) & mask_]) {
+      if (tag[size_t(end) & mask_] != want_tag) continue;
+      --probes;
+      if (first >= 0 && ring_[size_t(end) & mask_] != first) continue;
+      const int avail = int(std::min<size_t>(size_t(max_match), size_t(end) - window_start_));
       int length = 0;
-      while (length < std::min(max_match, end) && history_[end - length - 1] == history_[n - length - 1]) ++length;
-      if (length < min_ || length <= best.length) continue;
+      while (length < avail &&
+             ring_[(size_t(end) - size_t(length) - 1) & mask_] ==
+                 ring_[(total_len_ - size_t(length) - 1) & mask_]) {
+        ++length;
+      }
+      if (length < req_min || length <= best.length) continue;
       best = {end, length};
       if (length == max_match) break;
     }
     return best;
   }
+
   std::vector<int> Copy(Match match, int depth) const {
     if (match.end < 0) return {};
-    const int period = int(history_.size()) - match.end;
+    const size_t period = total_len_ - size_t(match.end);
     std::vector<int> out;
-    out.reserve(depth);
-    for (int i = 0; i < depth; ++i) out.push_back(history_[match.end + i % period]);
+    out.reserve(size_t(depth));
+    for (int i = 0; i < depth; ++i)
+      out.push_back(ring_[(size_t(match.end) + size_t(i) % period) & mask_]);
     return out;
   }
-  // FNV-1a over the min_match tokens before `end`.
-  uint64_t Key(int end) const {
+
+  // FNV-1a over the `len` tokens before `end` inside the ring.
+  uint64_t HashAt(size_t end, int len) const {
     uint64_t hash = 1469598103934665603ull;
-    for (int i = end - min_; i < end; ++i) hash = (hash ^ uint32_t(history_[i])) * 1099511628211ull;
+    for (size_t i = end - size_t(len); i < end; ++i)
+      hash = (hash ^ uint32_t(ring_[i & mask_])) * 1099511628211ull;
     return hash;
   }
+
   int min_;
-  std::vector<int> history_, previous_;
-  std::unordered_map<uint64_t, int> heads_;
+  size_t window_;
+  size_t cap_ = 0;
+  size_t mask_ = 0;
+  size_t table_size_ = 0;
+  size_t table_mask_ = 0;
+  bool has_short_ = false;
+  size_t total_len_ = 0;
+  size_t window_start_ = 0;
+  int direct_min_ = kTrusted;
+  int stacked_min_ = kStackedInit;
+  std::vector<int> ring_;
+  std::vector<int64_t> prev_, buckets_;
+  std::vector<uint32_t> tag_;
+  std::vector<uint16_t> bidx_;
+  std::vector<int64_t> prev4_, buckets4_;
+  std::vector<uint32_t> tag4_;
+  std::vector<uint16_t> bidx4_;
 };
 
 // Tracks which sequence's verified logits currently live in AsyncHead::Logits().

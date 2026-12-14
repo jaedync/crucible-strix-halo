@@ -214,6 +214,30 @@ fn actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--moe-top-k".into()],
+            dest: "moe_top_k".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("N".into()),
+            help: Some("Override MoE active experts per token at runtime (maps to CRUCIBLE_MOE_TOP_K; default: checkpoint native top_k). Valid range 1..min(num_experts, 32).".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--moe-alpha-norm".into()],
+            dest: "moe_alpha_norm".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Enable Ebing & Glavas (arXiv:2612.13386 Eq. 4) per-token MoE alpha_norm (maps to CRUCIBLE_MOE_ALPHA_NORM=1): preserves native top-k denominator Z_k when --moe-top-k overrides active experts.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--model-id".into()],
             dest: "model_id".into(),
             kind: Kind::Store,
@@ -345,6 +369,18 @@ fn actions() -> Vec<Action> {
             default_is_str: false,
             metavar: Some("1024..131072".into()),
             help: Some("Free host memory (MemAvailable less free CMA pages (CmaFree)) that each conversation cache save keeps (default 11264 with the default cache; 8192, the engine's, with an explicit --conversation-cache-mib). On a unified-memory host the GPU uses the same memory.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--prompt-cache-ram-margin-gib".into()],
+            dest: "prompt_cache_ram_margin_gib".into(),
+            kind: Kind::Store,
+            convert: Some(to_int),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("0..128".into()),
+            help: Some("Free host RAM headroom in GiB kept for Linux page cache when SSD-streamed PLE tables (CRUCIBLE_PLE_HOST=1) are active (default 14 in crucible serve; 0 disables the PLE margin guard). Respects --host-reserve-mib and --conversation-cache-mib.".into()),
             required: false,
         },
         Action {
@@ -1089,5 +1125,34 @@ mod tests {
         let d3 = Args(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "q8-q4_1".into()]).expect("q8-q4_1"));
         assert_eq!(d3.str("kv_cache_dtype").as_deref(), Some("q8-q4_1"));
         assert!(p.parse_args(&["/tmp/ckpt".into(), "--kv-cache-dtype".into(), "fp8".into()]).is_err());
+    }
+
+    #[test]
+    fn prompt_cache_ram_margin_gib_parses_integer_or_omitted() {
+        let p = parser("crucible-server", "0.44.24", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.int("prompt_cache_ram_margin_gib"), None);
+        let d1 = Args(
+            p.parse_args(&["/tmp/ckpt".into(), "--prompt-cache-ram-margin-gib".into(), "14".into()]).expect("14"),
+        );
+        assert_eq!(d1.int("prompt_cache_ram_margin_gib"), Some(14));
+        assert!(
+            p.parse_args(&["/tmp/ckpt".into(), "--prompt-cache-ram-margin-gib".into(), "notanint".into()]).is_err()
+        );
+    }
+
+    #[test]
+    fn moe_top_k_and_alpha_norm_parse_cleanly() {
+        let p = parser("crucible-server", "0.44.24", 80);
+        let d0 = Args(p.parse_args(&["/tmp/ckpt".into()]).expect("default"));
+        assert_eq!(d0.int("moe_top_k"), None);
+        assert!(!d0.flag("moe_alpha_norm"));
+        let d1 = Args(
+            p.parse_args(&["/tmp/ckpt".into(), "--moe-top-k".into(), "16".into(), "--moe-alpha-norm".into()])
+                .expect("override"),
+        );
+        assert_eq!(d1.int("moe_top_k"), Some(16));
+        assert!(d1.flag("moe_alpha_norm"));
+        assert!(p.parse_args(&["/tmp/ckpt".into(), "--moe-top-k".into(), "abc".into()]).is_err());
     }
 }

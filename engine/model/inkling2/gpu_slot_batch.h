@@ -119,7 +119,8 @@ inline int ValidateSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
 
 inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<Inkling2DeviceState*>& slots,
                              Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-                             ForwardLogitsMode logits_mode, const int* positions, DFlashTapBuffer capture = {}) {
+                             ForwardLogitsMode logits_mode, const int* positions, DFlashTapBuffer capture = {},
+                             crucible::FamilyAblationPass abl = {}) {
   const auto& g = dw.geom;
   ValidateSlotBatchWeights(dw, ws);
 
@@ -325,6 +326,7 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     }
+    abl.ApplyAttn(step.phys, n, ws.o_lin, stream);
     const int d_blocks = (d + 255) / 256;
     InklingPostAttnConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, ws.h_cur,
@@ -408,9 +410,19 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       if (k >= 0) tap = capture.rows + size_t(k) * d;
     }
     // Fused MoE weighted sum + multi-slot post-MLP short conv + residual + optional DFlash tap capture.
-    InklingMoeWeightedSumPostConvSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
-        ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv, conv_mlp_ptrs,
-        ws.residual, n, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+    if (!abl.HasMlp(step.phys)) {
+      InklingMoeWeightedSumPostConvSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+          ws.expert_out, ws.top_k_w, grouped ? ws.packed_rows : nullptr, lw.post_mlp_conv, conv_mlp_ptrs,
+          ws.residual, n, g.top_k, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+    } else {
+      InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+          ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin,
+          grouped ? ws.packed_rows : nullptr);
+      abl.ApplyMlp(step.phys, n, ws.o_lin, stream);
+      InklingPostMlpConvResidualSlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+          ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, ws.residual, n, d, g.sconv_kernel, bf16_act_rounding,
+          ws.h_next, tap, num_taps);
+    }
     HIP_OK(hipGetLastError());
     std::swap(ws.h_cur, ws.h_next);
   }
@@ -464,16 +476,17 @@ inline std::vector<float> ForwardSlotBatchGpu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding = false, hipStream_t stream = nullptr,
-    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows, DFlashTapBuffer capture = {}) {
+    ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows, DFlashTapBuffer capture = {},
+    crucible::FamilyAblationPass abl = {}) {
   const int n_slots = ValidateSlotBatch(dw, tokens, slots, ws, logits_mode, capture);
   if (n_slots == 1) {
     // A one-slot batch is a plain decode step.
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
-                            nullptr, capture);
+                            nullptr, capture, abl);
   }
   SlotStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice, stream));
-  EnqueueSlotBatch(dw, slots, ws, bf16_act_rounding, stream, logits_mode, nullptr, capture);
+  EnqueueSlotBatch(dw, slots, ws, bf16_act_rounding, stream, logits_mode, nullptr, capture, abl);
   auto out = FinishSlotBatch(dw, slots, ws, stream, logits_mode);
   guard.active = false;
   return out;
@@ -482,12 +495,13 @@ inline std::vector<float> ForwardSlotBatchGpu(
 inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture) {
+    bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture,
+    crucible::FamilyAblationPass abl) {
   if (&dw != dw_ || !stream) throw std::invalid_argument("inkling2: invalid slot graph owner or stream");
   static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
   const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode, capture);
-  if (n == 1) return Forward(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture);
-  auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture);
+  if (n == 1) return Forward(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture, abl);
+  auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture, abl);
   std::array<int, kInkling2MaxDecodeSlots> positions{};
   for (int i = 0; i < n; ++i) {
     key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
@@ -498,7 +512,7 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
   }
   auto* entry = cache_.Find(key);
   if (!entry) entry = &Capture(key, ws, stream, [&] {
-    EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture);
+    EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture, abl);
   });
   // Guard declared after positions so unwind drains async H2D copies before positions leaves scope.
   SlotStreamSyncGuard guard{stream};
@@ -515,15 +529,16 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
 inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture) {
+    bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture,
+    crucible::FamilyAblationPass abl) {
   if (&dw != dw_ || !stream) throw std::invalid_argument("inkling2: invalid slot graph owner or stream");
   static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
   const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode, capture);
   if (n == 1) {
-    ForwardOnDevice(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture);
+    ForwardOnDevice(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture, abl);
     return;
   }
-  auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture);
+  auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture, abl);
   for (int i = 0; i < n; ++i) {
     key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
     key.slot_conv[i] = reinterpret_cast<uintptr_t>(slots[i]->conv_arena.base);
@@ -534,7 +549,7 @@ inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
   }
   auto* entry = cache_.Find(key);
   if (!entry) entry = &Capture(key, ws, stream, [&] {
-    EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture);
+    EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture, abl);
   });
   HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipMemcpyAsync(pos_dev_, host_positions_.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
@@ -602,7 +617,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     const std::vector<Inkling2DeviceState*>& slots,
     const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-    DFlashTapBuffer capture = {}) {
+    DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   ValidateVerifySlotBatch(dw, tokens, slots, stagings, kv_rows, ws, capture);
   const auto& g = dw.geom;
   const int n_slots = int(slots.size());
@@ -805,6 +820,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     }
+    abl.ApplyAttn(step.phys, n, ws.o_lin, stream);
     InklingPostAttnConvResidualVerifySlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, stage_conv_attn, ws.h_cur,
         n_slots, kv_rows, d, g.sconv_kernel, step.is_boundary, ws.residual);
@@ -885,6 +901,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin,
         grouped ? ws.packed_rows : nullptr);
+    abl.ApplyMlp(step.phys, n, ws.o_lin, stream);
     InklingPostMlpConvResidualVerifySlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
         ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, stage_conv_mlp, ws.residual,
         n_slots, kv_rows, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);

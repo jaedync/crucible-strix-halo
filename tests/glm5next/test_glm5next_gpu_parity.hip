@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -3648,6 +3649,248 @@ int main() {
                     std::memcmp(ad.data(), dd.data(), ad.size() * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
         CheckParity("MoeK25 DedupFast dn == base (bits)",
                     std::memcmp(rg.data(), dd.data(), rg.size() * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
+      }
+
+      // 4e. Integer K=2/3/4 unlock: grouped WMMA (4W64 + 8W128 + IntKernel), IntArFast == IntDedupFast (bits),
+      //     and full RunMoeSublayerGpu prefill (T=16, 64, 256) + mixed-K decode (T=1 == T=4 bits) parity!
+      {
+        // (i) Grouped WMMA Int4W64 + Int8W128 vs IntKernel (RM=2 independent reference) across all RM boundaries.
+        constexpr int Iw = 384, Ow = 256;
+        const std::vector<int> counts{1, 15, 16, 17, 32, 48, 64, 65, 80, 96, 112, 128, 129, 185, 256, 277};
+        for (int k : {2, 3, 4}) {
+          std::vector<uint32_t> tiles(size_t(Iw / 16) * (Ow / 16) * crucible::TileDwords(k));
+          for (auto& word : tiles) word = rng();
+          std::fill_n(tiles.begin(), crucible::TileDwords(k), 0u);
+          std::fill_n(tiles.end() - crucible::TileDwords(k), crucible::TileDwords(k), ~0u);
+          DevBuf<uint32_t> dw(tiles);
+          DevBuf<__half> dsc(std::vector<__half>(Ow, __float2half(-0.25f)));
+          Glm5NextDeviceExpert expert{};
+          expert.gate = {Iw, Ow, k, dw.ptr, nullptr, dsc.ptr, nullptr, nullptr};
+          DevBuf<Glm5NextDeviceExpert> experts(std::vector<Glm5NextDeviceExpert>{expert});
+          std::vector<Glm5NextMoeWmmaTask> all_tasks;
+          int rows = 0;
+          for (int count : counts) {
+            for (int m = 0; m < count; m += kGlm5NextMoeTaskRowSpan) {
+              for (int b = 0; b < Ow / 16; b += 8) all_tasks.push_back({0, rows, count, m, b});
+            }
+            rows += count;
+          }
+          std::vector<__half> hx(size_t(rows) * Iw);
+          for (auto& v : hx) v = __float2half(float(int(rng() % 2049) - 1024) / 1024.0f);
+          DevBuf<__half> dpacked(hx), dexp(size_t(rows) * Ow), dgot(size_t(rows) * Ow);
+          DevBuf<Glm5NextMoeWmmaTask> dtasks(all_tasks);
+          DevBuf<int> dcnt(std::vector<int>{int(all_tasks.size())});
+          HIP_CHECK(hipMemset(dexp.ptr, 0xff, size_t(rows) * Ow * sizeof(__half)));
+          HIP_CHECK(hipMemset(dgot.ptr, 0xff, size_t(rows) * Ow * sizeof(__half)));
+          hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaIntKernel, dim3(all_tasks.size()), dim3(128), 0, nullptr,
+                             experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dexp.ptr, Iw, Ow, 0, 2);
+          if (k == 2) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaInt4W64Kernel<2>, dim3(all_tasks.size()), dim3(128), 0, nullptr,
+                               experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dgot.ptr, Iw, Ow, 0);
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaInt8W128Kernel<2>, dim3(all_tasks.size()), dim3(256), 0, nullptr,
+                               experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dgot.ptr, Iw, Ow, 0);
+          } else if (k == 3) {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaInt4W64Kernel<3>, dim3(all_tasks.size()), dim3(128), 0, nullptr,
+                               experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dgot.ptr, Iw, Ow, 0);
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaInt8W128Kernel<3>, dim3(all_tasks.size()), dim3(256), 0, nullptr,
+                               experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dgot.ptr, Iw, Ow, 0);
+          } else {
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaInt4W64Kernel<4>, dim3(all_tasks.size()), dim3(128), 0, nullptr,
+                               experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dgot.ptr, Iw, Ow, 0);
+            hipLaunchKernelGGL(Glm5NextMoeGroupedWmmaInt8W128Kernel<4>, dim3(all_tasks.size()), dim3(256), 0, nullptr,
+                               experts.ptr, dtasks.ptr, dcnt.ptr, dpacked.ptr, dgot.ptr, Iw, Ow, 0);
+          }
+          HIP_CHECK(hipDeviceSynchronize());
+          const auto a = dexp.ToHost(), b = dgot.ToHost();
+          char lbl[96];
+          std::snprintf(lbl, sizeof(lbl), "MoeInt K=%d 4W64+8W128 == IntKernel RM=2 (bits)", k);
+          CheckParity(lbl, std::memcmp(a.data(), b.data(), a.size() * sizeof(__half)) == 0 ? 0.0f : 1.0f, 0.0f);
+        }
+
+        // (ii) IntArFast<K> & IntDedupFast<K> (K=2,3,4; cnt=1,2,3,4,6; I=256 n_chunks=1 and I=512 n_chunks=2)
+        //      vs baseline DedupIntGemv + bit-exact ArFast == DedupFast!
+        for (int k : {2, 3, 4}) {
+          for (const std::pair<int, int>& shp : std::vector<std::pair<int, int>>{{256, 128}, {512, 256}}) {
+            const int I = shp.first, O = shp.second, A = I / 16;
+            const size_t tw = size_t(A) * (O / 16) * crucible::TileDwords(k);
+            std::deque<DevBuf<uint32_t>> dtg, dtu;
+            std::vector<Glm5NextDeviceExpert> exps(4);
+            for (int e = 0; e < 4; ++e) {
+              auto hg = rand_u32(tw), hu = rand_u32(tw);
+              if (e == 0) {
+                std::fill_n(hg.begin(), crucible::TileDwords(k), 0u);
+                std::fill_n(hu.end() - crucible::TileDwords(k), crucible::TileDwords(k), ~0u);
+              }
+              dtg.emplace_back(hg);
+              dtu.emplace_back(hu);
+            }
+            for (int e = 0; e < 4; ++e) {
+              exps[e].gate = {I, O, k, dtg[e].ptr, nullptr, nullptr, nullptr, nullptr};
+              exps[e].up = {I, O, k, dtu[e].ptr, nullptr, nullptr, nullptr, nullptr};
+              exps[e].down = {I, O, k, dtg[e].ptr, nullptr, nullptr, nullptr, nullptr};
+            }
+            DevBuf<Glm5NextDeviceExpert> d_exps(exps);
+            // Covers cnt=1 (e=0), cnt=2 (e=1), cnt=3 (e=2), cnt=6 (>4 multi-pass: 4+2, e=3)!
+            const std::vector<int> h_ids = {0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3};
+            const int T_b = static_cast<int>(h_ids.size());
+            const auto hxg = to_f16(RandVec(rng, size_t(T_b * I), -0.4f, 0.4f));
+            const auto hxu = to_f16(RandVec(rng, size_t(T_b * I), -0.4f, 0.4f));
+            DevBuf<int> dids(h_ids), dnu(1);
+            DevBuf<__half> dxg(hxg), dxu(hxu);
+            DevBuf<float> dpg_ref(size_t(T_b * O)), dpu_ref(size_t(T_b * O));
+            DevBuf<float> dpg_ar(size_t(T_b * O)), dpu_ar(size_t(T_b * O));
+            DevBuf<float> dpg_dd(size_t(T_b * O)), dpu_dd(size_t(T_b * O));
+            DevBuf<float> dpd_ar(size_t(T_b * O)), dpd_dd(size_t(T_b * O));
+            DevBuf<Glm5NextMoeDedupBucket> dbkts(kGlm5NextMoeDedupMaxBuckets);
+            const size_t lds_int = size_t(4) * size_t(A) * 8u * sizeof(uint32_t);
+            hipLaunchKernelGGL(Glm5NextMoeDedupSmallBatchKernel, dim3(1), dim3(256), 0, nullptr,
+                               dids.ptr, T_b, dbkts.ptr, dnu.ptr);
+            hipLaunchKernelGGL(Glm5NextMoeDedupIntGemvKernel, dim3(2 * (O / 128), T_b, 1), dim3(256), lds_int, nullptr,
+                               d_exps.ptr, dbkts.ptr, dnu.ptr, dxg.ptr, dxu.ptr, dpg_ref.ptr, dpu_ref.ptr, I, O, 0, 1, 2);
+            auto launch_pair = [&](auto k_tag) {
+              constexpr int kVal = decltype(k_tag)::value;
+              hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<kVal>, dim3(16), dim3(256), 0, nullptr,
+                                 d_exps.ptr, dids.ptr, T_b, dxg.ptr, dxu.ptr, dpg_ar.ptr, dpu_ar.ptr, I, O, 0);
+              hipLaunchKernelGGL(Glm5NextMoeIntDedupFastKernel<kVal>, dim3(16), dim3(256), 0, nullptr,
+                                 d_exps.ptr, dbkts.ptr, dnu.ptr, dxg.ptr, dxu.ptr, dpg_dd.ptr, dpu_dd.ptr, I, O, 0);
+              hipLaunchKernelGGL(Glm5NextMoeIntArFastKernel<kVal>, dim3(16), dim3(256), 0, nullptr,
+                                 d_exps.ptr, dids.ptr, T_b, dxg.ptr, dxg.ptr, dpd_ar.ptr, dpd_ar.ptr, I, O, 1);
+              hipLaunchKernelGGL(Glm5NextMoeIntDedupFastKernel<kVal>, dim3(16), dim3(256), 0, nullptr,
+                                 d_exps.ptr, dbkts.ptr, dnu.ptr, dxg.ptr, dxg.ptr, dpd_dd.ptr, dpd_dd.ptr, I, O, 1);
+            };
+            if (k == 2) launch_pair(std::integral_constant<int, 2>{});
+            else if (k == 3) launch_pair(std::integral_constant<int, 3>{});
+            else launch_pair(std::integral_constant<int, 4>{});
+            HIP_CHECK(hipDeviceSynchronize());
+            const auto rg = dpg_ref.ToHost(), ru = dpu_ref.ToHost();
+            const auto ag = dpg_ar.ToHost(), au = dpu_ar.ToHost(), dg = dpg_dd.ToHost(), du = dpu_dd.ToHost();
+            const auto ad = dpd_ar.ToHost(), dd = dpd_dd.ToHost();
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "MoeInt K=%d (%dx%d) DedupFast gu vs base", k, I, O);
+            CheckParity(lbl, std::max(MaxAbsDiff(rg, dg), MaxAbsDiff(ru, du)), 5.0e-4f);
+            std::snprintf(lbl, sizeof(lbl), "MoeInt K=%d (%dx%d) DedupFast dn vs base", k, I, O);
+            CheckParity(lbl, MaxAbsDiff(rg, dd), 5.0e-4f);
+            std::snprintf(lbl, sizeof(lbl), "MoeInt K=%d (%dx%d) ArFast == DedupFast gu (bits)", k, I, O);
+            CheckParity(lbl,
+                        (std::memcmp(ag.data(), dg.data(), ag.size() * sizeof(float)) == 0 &&
+                         std::memcmp(au.data(), du.data(), au.size() * sizeof(float)) == 0) ? 0.0f : 1.0f,
+                        0.0f);
+            std::snprintf(lbl, sizeof(lbl), "MoeInt K=%d (%dx%d) ArFast == DedupFast dn (bits)", k, I, O);
+            CheckParity(lbl, std::memcmp(ad.data(), dd.data(), ad.size() * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
+          }
+        }
+
+        // (iii) End-to-end RunMoeSublayerGpu for pure K=2, pure K=3, and mixed (K=2, K=3, K=4, K=25, K=6)
+        //       at prefill T={16, 64, 256} (WMMA vs exact_decode=true) AND decode T=1 == T=4 (bits)!
+        {
+          Glm5NextConfig mcfg;
+          mcfg.geom = kGlm5NextTiny;
+          mcfg.geom.hidden_size = 512;
+          mcfg.geom.intermediate_size = 512;
+          mcfg.geom.moe_intermediate_size = 512;
+          mcfg.geom.n_routed_experts = 8;
+          mcfg.geom.num_experts_per_tok = 4;
+          mcfg.geom.n_shared_experts = 0;
+          mcfg.geom.num_hidden_layers = 4;
+          mcfg.geom.first_k_dense_replace = 0;
+          mcfg.geom.num_nextn_predict_layers = 0;
+          mcfg.geom.max_position_embeddings = 512;
+          mcfg.layer_types = mcfg.geom.DefaultLayerTypes();
+          mcfg.mlp_layer_types = mcfg.geom.DefaultMlpTypes();
+          const int Hm = mcfg.geom.hidden_size, Im = mcfg.geom.moe_intermediate_size, Em = mcfg.geom.n_routed_experts;
+          Glm5NextDeviceWorkspace ws_m(mcfg, 256, 512, 32, 4);
+
+          const auto hrw = to_f16(RandVec(rng, size_t(Em * Hm), -0.3f, 0.3f));
+          const auto hcb = RandVec(rng, size_t(Em), -0.1f, 0.1f);
+          const auto hsu = to_f16(RandVec(rng, size_t(Hm), 0.1f, 0.2f));
+          const auto hsv = to_f16(RandVec(rng, size_t(Im), 0.1f, 0.2f));
+          DevBuf<__half> drw(hrw), dsu(hsu), dsv(hsv);
+          DevBuf<float> dcb(hcb);
+
+          struct ProjK { int g, u, d; };
+          struct LayerSpec { const char* name; std::vector<ProjK> ks; };
+          const std::vector<LayerSpec> specs = {
+              {"pure_K2", {{2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}, {2, 2, 2}}},
+              {"pure_K3", {{3, 3, 3}, {3, 3, 3}, {3, 3, 3}, {3, 3, 3}, {3, 3, 3}, {3, 3, 3}, {3, 3, 3}, {3, 3, 3}}},
+              {"mixed_K2_K3_K4_K25_K6",
+               {{2, 2, 2}, {3, 3, 3}, {4, 4, 4}, {25, 25, 25}, {6, 6, 6}, {2, 2, 2}, {3, 3, 3}, {25, 25, 25}}},
+              {"mismatched_proj_K",
+               {{2, 3, 25}, {3, 25, 2}, {25, 6, 3}, {4, 2, 6}, {6, 4, 2}, {2, 25, 4}, {3, 2, 3}, {25, 3, 25}}},
+          };
+          for (const auto& sp : specs) {
+            std::deque<DevBuf<uint32_t>> dtg, dtu, dtd;
+            Glm5NextDeviceMoeWeights moe{};
+            moe.router_w_f16 = drw.ptr;
+            moe.correction_bias = dcb.ptr;
+            moe.has_shared = false;
+            moe.all_experts_exl3 = true;
+            moe.experts.resize(size_t(Em));
+            for (int e = 0; e < Em; ++e) {
+              const ProjK ek = sp.ks[size_t(e)];
+              dtg.emplace_back(rand_u32(size_t(Hm / 16) * (Im / 16) * crucible::TileDwords(ek.g)));
+              dtu.emplace_back(rand_u32(size_t(Hm / 16) * (Im / 16) * crucible::TileDwords(ek.u)));
+              dtd.emplace_back(rand_u32(size_t(Im / 16) * (Hm / 16) * crucible::TileDwords(ek.d)));
+              for (int pk : {ek.g, ek.u, ek.d}) {
+                if (crucible::HalfDecodeK(pk)) moe.has_half_experts = true;
+                else moe.has_int_experts = true;
+              }
+            }
+            for (int e = 0; e < Em; ++e) {
+              const ProjK ek = sp.ks[size_t(e)];
+              moe.experts[size_t(e)].gate = {Hm, Im, ek.g, dtg[size_t(e)].ptr, dsu.ptr, dsv.ptr, nullptr, nullptr};
+              moe.experts[size_t(e)].up = {Hm, Im, ek.u, dtu[size_t(e)].ptr, dsu.ptr, dsv.ptr, nullptr, nullptr};
+              moe.experts[size_t(e)].down = {Im, Hm, ek.d, dtd[size_t(e)].ptr, dsv.ptr, dsu.ptr, nullptr, nullptr};
+            }
+            DevBuf<Glm5NextDeviceExpert> dexps(moe.experts);
+            moe.d_experts = dexps.ptr;
+
+            // Prefill shapes T = 16, 64, 256: path 3a (WMMA) vs exact_decode=true (GEMV reference)!
+            for (int Tp : {16, 64, 256}) {
+              const auto hin = RandVec(rng, size_t(Tp * Hm), -0.35f, 0.35f);
+              DevBuf<float> din(hin), dout_wmma(size_t(Tp * Hm)), dout_ref(size_t(Tp * Hm));
+              detail::RunMoeSublayerGpu(mcfg.geom, moe, din.ptr, Tp, dout_wmma.ptr, ws_m, nullptr, false);
+              detail::RunMoeSublayerGpu(mcfg.geom, moe, din.ptr, Tp, dout_ref.ptr, ws_m, nullptr, true);
+              HIP_CHECK(hipDeviceSynchronize());
+              char lbl[96];
+              std::snprintf(lbl, sizeof(lbl), "RunMoeSublayerGpu %s prefill T=%d WMMA vs exact", sp.name, Tp);
+              CheckParity(lbl, MaxAbsDiff(dout_ref.ToHost(), dout_wmma.ToHost()), 1.5e-2f);
+            }
+
+            // Decode T=1 (AR) vs T=4 (Dedup): 100% bit-identical across all 4 token rows!
+            {
+              const int Td = 4;
+              const auto hin = RandVec(rng, size_t(Td * Hm), -0.35f, 0.35f);
+              DevBuf<float> din(hin), dout_d4(size_t(Td * Hm)), dout_ar(size_t(Td * Hm));
+              detail::RunMoeSublayerGpu(mcfg.geom, moe, din.ptr, Td, dout_d4.ptr, ws_m, nullptr, true);
+              for (int t = 0; t < Td; ++t) {
+                detail::RunMoeSublayerGpu(mcfg.geom, moe, din.ptr + size_t(t) * Hm, 1,
+                                          dout_ar.ptr + size_t(t) * Hm, ws_m, nullptr, true);
+              }
+              HIP_CHECK(hipDeviceSynchronize());
+              const auto h4 = dout_d4.ToHost(), h1 = dout_ar.ToHost();
+              char lbl[96];
+              std::snprintf(lbl, sizeof(lbl), "RunMoeSublayerGpu %s decode T=1 == T=4 (bits)", sp.name);
+              CheckParity(lbl, std::memcmp(h1.data(), h4.data(), h1.size() * sizeof(float)) == 0 ? 0.0f : 1.0f, 0.0f);
+            }
+          }
+
+          // (iv) Standalone EXL3 K=2 prefill WMMA (Glm5NextExl3PrefillGemmKernel) vs exact_decode=true
+          //      across full (M=32) and partial-tile (M=33) shapes.
+          for (int Ml : {32, 33}) {
+            const int Il = 512, Ol = 512;
+            const auto ht = rand_u32(size_t(Il / 16) * (Ol / 16) * crucible::TileDwords(2));
+            const auto hx = RandVec(rng, size_t(Ml * Il), -0.35f, 0.35f);
+            DevBuf<uint32_t> dt(ht);
+            DevBuf<float> dx(hx), dy_wmma(size_t(Ml * Ol)), dy_exact(size_t(Ml * Ol));
+            Glm5NextLinearRef lin_k2{Il, Ol, 2, dt.ptr, dsu.ptr, dsv.ptr, nullptr, nullptr};
+            LaunchGlm5NextLinear(lin_k2, dx.ptr, Ml, Ol, dy_wmma.ptr, ws_m.exl3, nullptr, /*exact_decode=*/false);
+            LaunchGlm5NextLinear(lin_k2, dx.ptr, Ml, Ol, dy_exact.ptr, ws_m.exl3, nullptr, /*exact_decode=*/true);
+            HIP_CHECK(hipDeviceSynchronize());
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "LaunchGlm5NextLinear K=2 prefill M=%d WMMA vs exact", Ml);
+            CheckParity(lbl, MaxAbsDiff(dy_exact.ToHost(), dy_wmma.ToHost()), 3.0e-3f);
+          }
+        }
       }
     }
   }

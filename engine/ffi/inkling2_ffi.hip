@@ -6,6 +6,7 @@
 #ifndef MODULAR_SKIP_SHARED_GLOBALS
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
+#define MODULAR_ABLATION_INPLACE_DECL_ONLY 1
 
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../model/inkling2/dflash_device_state.h"
@@ -13,6 +14,8 @@
 #include "../model/inkling2/gpu_mtp_state.h"
 #include "../model/inkling2/gpu_state.h"
 #include "../model/inkling2/mtp_cpu_forward.h"
+#include "../layers/ablation_inplace_device.h"
+#include "../layers/moe_routing_config.h"
 #include "../layers/numerics.h"
 #include "inkling2_backend.h"
 
@@ -25,30 +28,30 @@ std::vector<float> RunInkling2ForwardGraphTu(
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws,
     bool bf16_act_rounding, hipStream_t stream,
     ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify = nullptr,
-    DFlashTapBuffer capture = {});
+    DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {});
 void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream);
 // One AR token for each of 1..8 distinct slots (gpu_slot_batch.h). Returns [B, unpadded_vocab].
 std::vector<float> RunInkling2SlotBatchTu(
     Inkling2ForwardGraphs& graphs,
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture = {});
+    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {});
 void RunInkling2ForwardOnDeviceTu(
     Inkling2ForwardGraphs& graphs, const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
     ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify = nullptr,
-    DFlashTapBuffer capture = {});
+    DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {});
 void RunInkling2SlotBatchOnDeviceTu(
     Inkling2ForwardGraphs& graphs,
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
-    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture = {});
+    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {});
 void RunInkling2VerifySlotBatchOnDeviceTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots,
     const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
-    DFlashTapBuffer capture = {});
+    DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {});
 std::vector<int> SampleInkling2LogitsGpuTu(
     Inkling2DeviceWorkspace& ws, int n_rows, int vocab, int stride,
     const uint64_t* seeds, const uint64_t* positions, const float* temps, bool any_sampled,
@@ -172,8 +175,10 @@ class Inkling2GpuSession final : public SessionBackend {
   Inkling2GpuSession(const crucible::inkling2::Inkling2DeviceWeights& dw, int slots, int context, int prefill_rows,
                      Inkling2GpuLogitView* logit_view,
                      const crucible::inkling2::Inkling2MtpDeviceWeights* mtp_dw,
-                     const crucible::inkling2::Inkling2DFlashDeviceWeights* dflash)
+                     const crucible::inkling2::Inkling2DFlashDeviceWeights* dflash,
+                     const crucible::FamilyDeviceAblation* abl = nullptr)
       : dw_(dw),
+        abl_(abl),
         dflash_(dflash),
         mtp_dw_(mtp_dw),
         ws_(dw.geom,
@@ -217,6 +222,10 @@ class Inkling2GpuSession final : public SessionBackend {
     }
     const int slot_ctx = inkling2::ResolveSlotContext(request, info_.context);
     inkling2::ValidateOpenRequest(request, dw_.geom.unpadded_vocab, slot_ctx);
+    if (request.ablate && (!abl_ || !abl_->request_mode)) {
+      throw Failure(CRUCIBLE_E_REFUSED,
+                    "inkling2 GPU session: ablate=1 requires CRUCIBLE_ABLATE=FILE and CRUCIBLE_ABLATE_MODE=request");
+    }
     if (requests_.contains(id)) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 GPU session: duplicate request id");
     }
@@ -301,7 +310,8 @@ class Inkling2GpuSession final : public SessionBackend {
         auto* taps = r.mtp_state ? mtp_ws_.get() : nullptr;
         crucible::inkling2::RunInkling2ForwardOnDeviceTu(
             *r.graphs, dw_, {r.last_token}, r.state, ws_, true, stream_.handle,
-            crucible::inkling2::ForwardLogitsMode::kAllRows, taps, nullptr, Capture(r));
+            crucible::inkling2::ForwardLogitsMode::kAllRows, taps, nullptr, Capture(r),
+            crucible::MakeSingleRowAblationPass(abl_, r.req.ablate));
         const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
         const uint64_t seed = r.sampling_opts.seed;
         const float temp = float(r.sampling_opts.temperature);
@@ -327,10 +337,12 @@ class Inkling2GpuSession final : public SessionBackend {
         bool any_mtp = false, any_dflash = false, any_sampled = false;
         std::vector<int> tokens;
         std::vector<crucible::inkling2::Inkling2DeviceState*> states;
+        std::vector<bool> row_ablate;
         std::vector<uint64_t> seeds, positions;
         std::vector<float> temps;
         tokens.reserve(ids.size());
         states.reserve(ids.size());
+        row_ablate.reserve(ids.size());
         seeds.reserve(ids.size());
         positions.reserve(ids.size());
         temps.reserve(ids.size());
@@ -341,12 +353,14 @@ class Inkling2GpuSession final : public SessionBackend {
           if (r.dflash_state && r.req.spec > 0) any_dflash = true;
           tokens.push_back(r.last_token);
           states.push_back(&r.state);
+          row_ablate.push_back(r.req.ablate);
           seeds.push_back(r.sampling_opts.seed);
           positions.push_back(uint64_t(r.req.ids.size()) + uint64_t(r.generated));
           const float t = float(r.sampling_opts.temperature);
           temps.push_back(t);
           if (t > 0.0f) any_sampled = true;
         }
+        const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, row_ablate);
         if (any_mtp) {
           HIP_OK(hipStreamSynchronize(stream_.handle));
           for (Inkling2GpuRequest* r : group) r->mtp_state.reset();
@@ -359,7 +373,7 @@ class Inkling2GpuSession final : public SessionBackend {
         mutated = true;
         if (!slot_graphs_) slot_graphs_ = crucible::inkling2::CreateInkling2Graphs(dw_);
         crucible::inkling2::RunInkling2SlotBatchOnDeviceTu(*slot_graphs_, dw_, tokens, states, ws_, true,
-                                                           stream_.handle, batch_cap);
+                                                           stream_.handle, batch_cap, abl_pass);
         const auto drawn = crucible::inkling2::SampleInkling2LogitsGpuTu(
             ws_, int(group.size()), vocab, unembed_stride, seeds.data(), positions.data(), temps.data(),
             any_sampled, stream_.handle);
@@ -449,12 +463,16 @@ class Inkling2GpuSession final : public SessionBackend {
         }
         std::vector<int> tokens;
         std::vector<crucible::inkling2::Inkling2DeviceState*> states;
+        std::vector<bool> row_ablate;
         tokens.reserve(group.size());
         states.reserve(group.size());
+        row_ablate.reserve(group.size());
         for (Inkling2GpuRequest* r : group) {
           tokens.push_back(r->last_token);
           states.push_back(&r->state);
+          row_ablate.push_back(r->req.ablate);
         }
+        const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, row_ablate);
         crucible::inkling2::DFlashTapBuffer batch_cap{};
         if (any_dflash && dflash_) {
           batch_cap = {&dflash_->geom, reinterpret_cast<float*>(draft_taps_.base), ws_.max_tokens};
@@ -463,7 +481,7 @@ class Inkling2GpuSession final : public SessionBackend {
         mutated = true;
         if (!slot_graphs_) slot_graphs_ = crucible::inkling2::CreateInkling2Graphs(dw_);
         const auto logits = crucible::inkling2::RunInkling2SlotBatchTu(*slot_graphs_, dw_, tokens, states, ws_,
-                                                                        true, stream_.handle, batch_cap);
+                                                                        true, stream_.handle, batch_cap, abl_pass);
         const double dt = std::max(0.0, inkling2::SteadyNowSeconds() - t0);
         step_logits.insert(step_logits.end(), logits.begin(), logits.end());
         // EmitSampled may erase a finished request. Collect surviving dflash_states after EmitSampled so
@@ -650,10 +668,11 @@ class Inkling2GpuSession final : public SessionBackend {
         if (r.penalties.Active()) r.penalties.Remove(tok);
       };
       crucible::inkling2::SpecVerifyResult res;
+      const crucible::FamilyAblationPass abl_pass = crucible::MakeSingleRowAblationPass(abl_, r.req.ablate);
       if (CanGpuSample(r.sampling_opts, r.penalties)) {
         crucible::inkling2::RunInkling2ForwardOnDeviceTu(
             *r.graphs, dw_, verify_tokens, r.state, ws_, true, stream_.handle,
-            crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get(), Capture(r));
+            crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
         const int n_ver = int(verify_tokens.size());
         std::array<uint64_t, crucible::inkling2::Inkling2DeviceWorkspace::kSampleMaxRows> seeds{}, positions{};
         std::array<float, crucible::inkling2::Inkling2DeviceWorkspace::kSampleMaxRows> temps{};
@@ -687,7 +706,7 @@ class Inkling2GpuSession final : public SessionBackend {
       } else {
         const std::vector<float> verify_logits = crucible::inkling2::RunInkling2ForwardGraphTu(
             *r.graphs, dw_, verify_tokens, r.state, ws_, true, stream_.handle,
-            crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get(), Capture(r));
+            crucible::inkling2::ForwardLogitsMode::kAllRows, mtp_ws_.get(), staging_.get(), Capture(r), abl_pass);
         auto draw_row = [&](size_t row, const float* row_logits, int v) -> int {
           return inkling2::SampleInkling2Token(row_logits, v, r.sampling_opts, r.penalties, base_pos + uint64_t(row));
         };
@@ -877,10 +896,16 @@ class Inkling2GpuSession final : public SessionBackend {
       } sync_guard{stream_.handle};
 
       mutated = true;
+      std::vector<bool> row_ablate;
+      row_ablate.reserve(size_t(n_total));
+      for (int b = 0; b < B; ++b) {
+        row_ablate.insert(row_ablate.end(), size_t(kv_rows), reqs[size_t(b)]->req.ablate);
+      }
+      const crucible::FamilyAblationPass abl_pass = crucible::MakeBatchAblationPass(abl_, row_ablate);
       const crucible::inkling2::DFlashTapBuffer batch_cap{
           &dflash_->geom, reinterpret_cast<float*>(draft_taps_.base), ws_.max_tokens};
       crucible::inkling2::RunInkling2VerifySlotBatchOnDeviceTu(
-          dw_, verify_tokens, states, stagings, kv_rows, ws_, true, stream_.handle, batch_cap);
+          dw_, verify_tokens, states, stagings, kv_rows, ws_, true, stream_.handle, batch_cap, abl_pass);
       const auto drawn = crucible::inkling2::SampleInkling2LogitsGpuTu(
           ws_, n_total, vocab, unembed_stride, seeds.data(), positions.data(), temps.data(),
           any_sampled, stream_.handle);
@@ -1019,7 +1044,8 @@ class Inkling2GpuSession final : public SessionBackend {
                                     crucible::inkling2::ForwardLogitsMode mode) {
     auto* taps = r.mtp_state ? mtp_ws_.get() : nullptr;
     auto logits = crucible::inkling2::RunInkling2ForwardGraphTu(
-        *r.graphs, dw_, tokens, r.state, ws_, true, stream_.handle, mode, taps, nullptr, Capture(r));
+        *r.graphs, dw_, tokens, r.state, ws_, true, stream_.handle, mode, taps, nullptr, Capture(r),
+        crucible::MakeSingleRowAblationPass(abl_, r.req.ablate));
     if (r.dflash_state && r.state.pos <= dflash_->geom.max_context) CommitDraft(r, int(tokens.size()));
     if (taps) {
       crucible::inkling2::RunInkling2MtpWarmTu(*mtp_dw_, int(tokens.size()), *r.mtp_state, *taps, &ws_, stream_.handle);
@@ -1104,6 +1130,7 @@ class Inkling2GpuSession final : public SessionBackend {
   }
 
   const crucible::inkling2::Inkling2DeviceWeights& dw_;
+  const crucible::FamilyDeviceAblation* abl_ = nullptr;
   const crucible::inkling2::Inkling2DFlashDeviceWeights* dflash_ = nullptr;
   std::unique_ptr<crucible::inkling2::Inkling2DFlashDeviceWorkspace> draft_ws_;
   crucible::inkling2::DeviceArena draft_taps_;
@@ -1128,6 +1155,19 @@ class Inkling2GpuEngine final : public EngineBackend {
  public:
   explicit Inkling2GpuEngine(const LoadConfig& config, const std::string& draft_path = {}) {
     geom_ = inkling2::ResolveInkling2Geometry(config.checkpoint);
+    try {
+      const int max_top_k = std::min(geom_.n_experts, crucible::kMaxRuntimeMoeTopK);
+      const auto moe_cfg = crucible::MoeRoutingConfigFromEnv(geom_.top_k, geom_.n_experts, max_top_k);
+      geom_.native_top_k = geom_.top_k;
+      geom_.top_k = moe_cfg.top_k;
+      geom_.moe_alpha_norm = moe_cfg.alpha_norm;
+      if (moe_cfg.IsOverride() || moe_cfg.alpha_norm) {
+        std::fprintf(stderr, "inkling2 moe routing: top_k=%d (native=%d) alpha_norm=%d\n",
+                     geom_.top_k, geom_.native_top_k, geom_.moe_alpha_norm ? 1 : 0);
+      }
+    } catch (const std::invalid_argument& e) {
+      throw Failure(CRUCIBLE_E_CONFIG, e.what());
+    }
     if (config.context < 0) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT,
                     "inkling2 plugin: requested context must be positive, got " + std::to_string(config.context));
@@ -1167,13 +1207,23 @@ class Inkling2GpuEngine final : public EngineBackend {
     } catch (const std::exception& e) {
       throw Failure(CRUCIBLE_E_ENGINE, e.what());
     }
+    try {
+      const crucible::AblationGeometry abl_geom{geom_.layers, geom_.hidden, 0, false, "inkling2"};
+      ablation_ = crucible::LoadFamilyDeviceAblationFromEnv(abl_geom);
+    } catch (const std::exception& e) {
+      throw Failure(CRUCIBLE_E_CONFIG, std::string("CRUCIBLE_ABLATE error: ") + e.what());
+    }
     info_.vocab = geom_.unpadded_vocab;
     info_.context = ctx;
     info_.prefill_rows = config.prefill_rows >= 0 ? config.prefill_rows : (crucible::NumericsExact() ? 256 : 2048);
+    if (geom_.top_k != geom_.NativeTopK()) {
+      info_.prefill_rows = crucible::inkling2::Inkling2MaxPrefillRowsForTopK(info_.prefill_rows, geom_.top_k);
+    }
     info_.eos = geom_.eos;
     info_.layers = geom_.layers;
     info_.hidden = geom_.hidden;
     info_.fake = false;
+    info_.ablate_request = ablation_.has_value() && ablation_->request_mode;
   }
 
   EngineInfo Info() const override { return info_; }
@@ -1181,7 +1231,8 @@ class Inkling2GpuEngine final : public EngineBackend {
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<Inkling2GpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
-                                                &logit_view_, mtp_device_weights_.get(), dflash_.get());
+                                                &logit_view_, mtp_device_weights_.get(), dflash_.get(),
+                                                ablation_ ? &(*ablation_) : nullptr);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -1215,6 +1266,7 @@ class Inkling2GpuEngine final : public EngineBackend {
   std::unique_ptr<crucible::inkling2::Inkling2DeviceWeights> device_weights_;
   std::unique_ptr<crucible::inkling2::Inkling2DFlashDeviceWeights> dflash_;
   std::unique_ptr<crucible::inkling2::Inkling2MtpDeviceWeights> mtp_device_weights_;
+  std::optional<crucible::FamilyDeviceAblation> ablation_;
   EngineInfo info_;
   Inkling2GpuLogitView logit_view_;
 };

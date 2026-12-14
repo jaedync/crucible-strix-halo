@@ -140,12 +140,19 @@ class ReservedFrontiers {
   Lease Acquire(int ctx, std::span<const int> ids, const ConversationPolicy& policy, bool needs_mtp,
                 size_t host_hit = 0) {
     Slot* victim = nullptr;
+    uint64_t victim_eff = 0;
     Slot* owner = nullptr;
     const Cut* best = nullptr;
     for (auto& slot : slots_) {
       if (slot.busy || (slot.context && slot.context != ctx)) continue;
+      size_t slot_tokens = 0;
+      for (const auto& cut : slot.cuts) slot_tokens = std::max(slot_tokens, cut.length);
+      const uint64_t eff_access = slot.access + std::min<uint64_t>(slot_tokens / 32768u, 8u) * 8u;
       if (!victim || (!slot.state && victim->state) ||
-          (bool(slot.state) == bool(victim->state) && slot.access < victim->access)) victim = &slot;
+          (bool(slot.state) == bool(victim->state) && eff_access < victim_eff)) {
+        victim = &slot;
+        victim_eff = eff_access;
+      }
       if (!slot.state || slot.state->max_ctx != ctx || slot.policy != policy || policy.prefill_rows <= 0) continue;
       for (const auto& cut : slot.cuts) {
         if (cut.length < host_hit || (best && cut.length <= best->length)) continue;

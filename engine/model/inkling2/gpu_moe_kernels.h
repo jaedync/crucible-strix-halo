@@ -163,10 +163,13 @@ __global__ void __launch_bounds__(64) InklingRouterScoresKernel(
 
 // One wave per token. Compare biased scores but sum unmodified scores in selection order.
 __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
-    const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights) {
+    const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights,
+    int native_top_k = 0, int alpha_norm = 0) {
   const int lane = threadIdx.x;
   const size_t base = size_t(blockIdx.x) * top_k;
   scores += size_t(blockIdx.x) * experts;
+  const int denom_k = (alpha_norm && native_top_k > 0) ? native_top_k : top_k;
+  const int sel_k = top_k > denom_k ? top_k : denom_k;
   constexpr int stripes = kMaxMoeExperts / 32;
   static_assert(kMaxMoeExperts % 32 == 0 && stripes <= 32);
   float raw[stripes], biased[stripes];
@@ -178,7 +181,7 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
     biased[j] = e < experts ? raw[j] + bias[e] : -INFINITY;
   }
   float sum = 0;
-  for (int k = 0; k < top_k; ++k) {
+  for (int k = 0; k < sel_k; ++k) {
     int best = kMaxMoeExperts;
     float value = -INFINITY, score = 0;
 #pragma unroll
@@ -205,9 +208,11 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
     score = __shfl(score, 0);
     if (lane == (best & 31)) used |= 1u << (best / 32);
     if (!lane) {
-      ids[base + k] = best;
-      weights[base + k] = score;
-      sum += score;
+      if (k < top_k) {
+        ids[base + k] = best;
+        weights[base + k] = score;
+      }
+      if (k < denom_k) sum += score;
     }
   }
   if (!lane) {
@@ -289,7 +294,8 @@ inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLaye
   }
   HIP_OK(hipGetLastError());
   InklingRouterTopKKernel<<<p.n_tokens, 32, 0, stream>>>(
-      p.scratch, lw.router_bias, g.n_experts, g.top_k, g.route_scale, ids, weights);
+      p.scratch, lw.router_bias, g.n_experts, g.top_k, g.route_scale, ids, weights,
+      g.NativeTopK(), g.moe_alpha_norm ? 1 : 0);
   HIP_OK(hipGetLastError());
 }
 
@@ -399,6 +405,40 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKern
   const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
   h_out[idx] = value;
   if (tap) tap[size_t(row) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+}
+
+// Multi-slot unfused post-MLP ShortConv + residual + optional DFlash tap capture (used only on ablated MLP layers
+// so abl_mlp can edit ws.o_lin in place between InklingMoeWeightedSumKernel and the post-MLP conv).
+__global__ void __launch_bounds__(256) InklingPostMlpConvResidualSlotsKernel(
+    const float* __restrict__ mlp_accum, const float* __restrict__ post_mlp_conv,
+    SlotBatchPtrs8 conv_mlp_rings, const float* __restrict__ residual,
+    int n_slots, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
+    float* __restrict__ tap = nullptr, int num_taps = 0) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int b = blockIdx.y;
+  if (c >= hidden || b >= n_slots) return;
+  const size_t idx = size_t(b) * size_t(hidden) + size_t(c);
+  const float x0 = mlp_accum[idx];
+  float* conv_mlp_ring = conv_mlp_rings.ptr[b];
+  const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
+  const float inv_norm = rsqrtf(float(sconv_k + 1));
+  const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
+  float acc = x0 * wc[sconv_k - 1];
+  for (int lag = 1; lag < sconv_k; ++lag) {
+    const float xl = conv_mlp_ring[size_t(hist_len - lag) * size_t(hidden) + size_t(c)];
+    acc += xl * wc[sconv_k - 1 - lag];
+  }
+  const float y = (acc + x0) * inv_norm;
+  const float value = DevMaybeBf16(residual[idx] + y, bf16_act);
+  h_out[idx] = value;
+  if (tap) tap[size_t(b) * size_t(num_taps) * size_t(hidden) + size_t(c)] = value;
+  if (hist_len > 0) {
+    for (int i = 0; i + 1 < hist_len; ++i) {
+      conv_mlp_ring[size_t(i) * size_t(hidden) + size_t(c)] =
+          conv_mlp_ring[size_t(i + 1) * size_t(hidden) + size_t(c)];
+    }
+    conv_mlp_ring[size_t(hist_len - 1) * size_t(hidden) + size_t(c)] = x0;
+  }
 }
 
 // Fused MoE weighted sum + multi-slot post-MLP ShortConv + residual + optional DFlash tap capture
