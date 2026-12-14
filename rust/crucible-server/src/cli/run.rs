@@ -331,6 +331,11 @@ fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Family, Ear
             if let Some(dt @ ("q8" | "q8-q4_1")) = args.str("kv_cache_dtype").as_deref() {
                 return Err(m.error(&format!("--kv-cache-dtype {dt} is only supported for Qwen4 MoE and Flash-Next checkpoints")));
             }
+            if args.int("moe_top_k").is_some() || args.flag("moe_alpha_norm") {
+                return Err(m.error(
+                    "--moe-top-k and --moe-alpha-norm apply only to MoE models; remove them for Qwen4 dense checkpoints",
+                ));
+            }
             if args.get("engine").is_none() {
                 args.set("engine", Arg::Str(path_text(build.join(formats::QWEN4_ENGINE_NAME))));
             }

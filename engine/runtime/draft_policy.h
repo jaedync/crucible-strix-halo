@@ -113,11 +113,25 @@ inline std::vector<int> LookupDraft(const std::vector<int>& history, int depth,
 // Primary index is keyed on `min_match` tokens (matching LookupDraft over the live window); when min_match > 4,
 // a secondary 4-gram index supports StackedDraft() so coding-agent edit/refactor runs chain copies with zero GPU
 // draft cost while ObserveCopy() backs off steeply on non-copy prose.
+// Memory footprint once allocated (at default max_window=32768 -> cap=65536, table_size=32768):
+//   - min_match > 4 (dual table, default min_match=8): 2,621,440 bytes (2.50 MiB exact)
+//   - min_match <= 4 (single table):                   1,441,792 bytes (1.375 MiB exact)
 class LookupIndex {
  public:
   static constexpr size_t kDefaultWindow = 32768;
   static constexpr size_t kMaxWindow = size_t(1) << 24;
   static constexpr int kShortAnchor = 4;
+
+  static constexpr size_t ExpectedMemoryBytes(int min_match, size_t max_window = kDefaultWindow) {
+    const size_t lo = size_t(min_match > 0 ? min_match : 1) + 2;
+    const size_t win = max_window < lo ? lo : (max_window > kMaxWindow ? kMaxWindow : max_window);
+    const size_t cap = NextPow2(win + 1);
+    const size_t table_size = cap < kMaxBuckets ? cap : kMaxBuckets;
+    const size_t ring_bytes = cap * sizeof(int);
+    const size_t one_table =
+        cap * (sizeof(int64_t) + sizeof(uint32_t) + sizeof(uint16_t)) + table_size * sizeof(int64_t);
+    return ring_bytes + (min_match > kShortAnchor ? 2 * one_table : one_table);
+  }
 
   explicit LookupIndex(int min_match = 8, size_t max_window = kDefaultWindow)
       : min_(min_match),
@@ -285,7 +299,7 @@ class LookupIndex {
   static constexpr size_t kMaxBuckets = 32768;  // fits uint16_t with kNoBucket = 0xFFFF
   static constexpr uint16_t kNoBucket = 0xFFFFu;
 
-  static size_t NextPow2(size_t v) {
+  static constexpr size_t NextPow2(size_t v) {
     size_t p = 64;
     while (p < v) p <<= 1;
     return p;
@@ -379,6 +393,10 @@ class LookupIndex {
   std::vector<uint32_t> tag4_;
   std::vector<uint16_t> bidx4_;
 };
+static_assert(LookupIndex::ExpectedMemoryBytes(8, LookupIndex::kDefaultWindow) == 2621440u,
+              "default dual-table LookupIndex footprint is 2.50 MiB (2,621,440 bytes)");
+static_assert(LookupIndex::ExpectedMemoryBytes(4, LookupIndex::kDefaultWindow) == 1441792u,
+              "single-table LookupIndex footprint is 1.375 MiB (1,441,792 bytes)");
 
 // Tracks which sequence's verified logits currently live in AsyncHead::Logits().
 // Any non-overlapped target head write, Truncate(), or Reset() clears it so CopyLogits() never reads stale data.

@@ -153,6 +153,40 @@ void CheckFamilyDeviceUpload(int num_layers, int hidden) {
     std::fprintf(stderr, "FAIL: FamilyAblationPass mixed batch != CPU ref (H=%d)\n", hidden);
     std::exit(1);
   }
+  // R > 64 MakeBatchAblationPass edge cases: all-stock returns inactive (no throw), all-ablated active with mask 0,
+  // mixed with stock at r < 64 succeeds, mixed with stock at r >= 64 throws std::invalid_argument.
+  {
+    const FamilyAblationPass all_stock_70 = MakeBatchAblationPass(&dev, std::vector<bool>(70, false));
+    if (all_stock_70.Active()) {
+      std::fprintf(stderr, "FAIL: all-stock R=70 pass must be inactive\n");
+      std::exit(1);
+    }
+    const FamilyAblationPass all_abl_70 = MakeBatchAblationPass(&dev, std::vector<bool>(70, true));
+    if (!all_abl_70.Active() || all_abl_70.stock_mask != 0ull) {
+      std::fprintf(stderr, "FAIL: all-ablated R=70 pass must be active with mask=0\n");
+      std::exit(1);
+    }
+    std::vector<bool> ok_mix(70, true);
+    ok_mix[3] = false;
+    ok_mix[63] = false;
+    const FamilyAblationPass ok_pass = MakeBatchAblationPass(&dev, ok_mix);
+    if (!ok_pass.Active() || ok_pass.stock_mask != ((1ull << 3) | (1ull << 63))) {
+      std::fprintf(stderr, "FAIL: mixed R=70 stock<64 pass mask mismatch\n");
+      std::exit(1);
+    }
+    std::vector<bool> bad_mix(70, false);
+    bad_mix[65] = true;
+    bool threw = false;
+    try {
+      (void)MakeBatchAblationPass(&dev, bad_mix);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    if (!threw) {
+      std::fprintf(stderr, "FAIL: mixed R=70 stock at r=64 must throw\n");
+      std::exit(1);
+    }
+  }
   HIP_OK(hipFree(dy));
 }
 

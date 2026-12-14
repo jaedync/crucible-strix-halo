@@ -376,6 +376,77 @@ void TestRank2AndFamilies() {
   }
 }
 
+void TestCraftedOffsetsAndBatchStockMask() {
+  // Note 4.1: crafted data_offsets (INT64_MIN, reversed, negative, beyond payload, wrong arity) must reject
+  // cleanly with zero signed-overflow UB.
+  auto make_raw = [](const std::string& header, size_t payload_bytes) {
+    std::vector<uint8_t> out(8 + header.size() + payload_bytes, 0);
+    const uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out[size_t(i)] = uint8_t((n >> (8 * i)) & 0xffu);
+    std::memcpy(out.data() + 8, header.data(), header.size());
+    return out;
+  };
+  const std::string key_a = Key(0, "attn", 'a');
+  const std::string shape_s = "[" + std::to_string(kHidden) + "]";
+  const std::vector<std::string> bad_offsets = {
+      "[100,-9223372036854775808]",
+      "[10240,0]",
+      "[-4,10236]",
+      "[0,9223372036854775807]",
+      "[0]",
+      "[0,4,8]",
+      "[9223372036854775807,-9223372036854775808]",
+  };
+  for (const std::string& offs : bad_offsets) {
+    const std::string hdr = "{\"" + key_a + "\":{\"dtype\":\"F32\",\"shape\":" + shape_s +
+                            ",\"data_offsets\":" + offs + "}}";
+    Rejects(make_raw(hdr, size_t(kHidden) * 4), "data_offsets");
+  }
+
+  // Note 4.2: BuildBatchStockMask must return inactive (any_ablate=false, mask=0) for all-stock batches
+  // even when R > 64, allow all-ablated R > 64, allow mixed batches with stock only at r < 64, and throw
+  // std::invalid_argument when a mixed batch has any stock row at r >= 64.
+  {
+    bool any = true;
+    const uint64_t mask = crucible::BuildBatchStockMask(std::vector<bool>(70, false), any);
+    assert(!any && mask == 0ull);
+  }
+  {
+    bool any = false;
+    const uint64_t mask = crucible::BuildBatchStockMask(std::vector<bool>(70, true), any);
+    assert(any && mask == 0ull);
+  }
+  {
+    std::vector<bool> flags(70, true);
+    flags[0] = false;
+    flags[63] = false;
+    bool any = false;
+    const uint64_t mask = crucible::BuildBatchStockMask(flags, any);
+    assert(any && mask == ((1ull << 0) | (1ull << 63)));
+  }
+  for (const auto& flags : {
+           [] {
+             std::vector<bool> f(70, true);
+             f[64] = false;
+             return f;
+           }(),
+           [] {
+             std::vector<bool> f(70, false);
+             f[65] = true;
+             return f;
+           }(),
+       }) {
+    bool threw = false;
+    try {
+      bool any = false;
+      (void)crucible::BuildBatchStockMask(flags, any);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    assert(threw);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -385,6 +456,7 @@ int main(int argc, char** argv) {
   TestPin();
   TestReference();
   TestRank2AndFamilies();
+  TestCraftedOffsetsAndBatchStockMask();
   std::puts("ablation_test: ok");
   int refused = 0;
   for (int i = 1; i < argc; ++i) refused += CheckPackFile(argv[i]) ? 0 : 1;
