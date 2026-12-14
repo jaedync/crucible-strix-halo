@@ -1203,8 +1203,8 @@ __global__ void __launch_bounds__(128) Glm5NextExl3PrefillK6OutKernel(
   Glm5NextStoreFused128<4, HALF_OUT, 4>(acc, svh, bias, dst, out_stride, M, m0, b0, stage);
 }
 
-// High-occupancy 8-wave NB=1 RM=1 (<=16 rows!) PF=4 non-temporal K=4..6 WMMA decode kernel for C=4 verify (!NumericsExact).
-// 8 waves x PF=4 cache=4 hides DRAM latency completely while keeping ~56 VGPRs & 8.4 KiB LDS! SCRATCH=0.
+// Each wave computes a 16-column tile. Prefetch both WMMA operands so the dot product
+// does not wait for an activation load issued in the same iteration.
 template <int K>
 __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh_packed,
@@ -1241,9 +1241,11 @@ __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(
   const int o1 = ((win.d0 + 1) % kT) * 4;
   const int o2 = ((win.d0 + 2) % kT) * 4;
 
+  crucible::GemmH16 activations[kPf];
   uint32_t ring[kPf][kNeedW2 ? 3 : 2];
 #pragma unroll
   for (int f = 0; f < kPf; ++f) {
+    activations[f] = crucible::GemmAFragment<false>(xrs, xo, f, nullptr, 0, astep);
     const int so = f * kT * 4;
     ring[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kCache);
     ring[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kCache);
@@ -1256,10 +1258,12 @@ __global__ void __launch_bounds__(256) Glm5NextExl3DecodeWmmaKernel(
 #pragma unroll
     for (int f = 0; f < kPf; ++f) {
       const int a = base + f;
-      const crucible::GemmH16 afr = crucible::GemmAFragment<false>(xrs, xo, a, nullptr, 0, astep);
       __half2 p[4];
       const uint32_t w2 = kNeedW2 ? ring[f][2] : 0u;
       Glm5NextTileDecodeSched<K>(ring[f][0], ring[f][1], w2, win.shift, p);
+      const auto afr = activations[f];
+      // The bounded input descriptor zeroes refills past the last K tile.
+      activations[f] = crucible::GemmAFragment<false>(xrs, xo, a + kPf, nullptr, 0, astep);
       const int so_next = (a + kPf) * kT * 4;
       ring[f][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so_next, kCache);
       ring[f][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so_next, kCache);
@@ -2716,7 +2720,9 @@ __device__ __forceinline__ void Glm5NextMoeHalf8W128Dispatch(
     else if (rem <= 32) Glm5NextMoePipeline<K, 2>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
     else if (rem <= 48) Glm5NextMoePipeline<K, 3>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
     else if (rem <= 64) Glm5NextMoePipeline<K, 4>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else if (rem <= 80) Glm5NextMoePipeline<K, 5>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
     else if (rem <= 96) Glm5NextMoePipeline<K, 6>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
+    else if (rem <= 112) Glm5NextMoePipeline<K, 7>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
     else Glm5NextMoePipeline<K, 8>(tiles, x, svh, y, in_dim, out_dim, rows, m, b0, stage);
     // All waves must finish reading the output transpose before the next weight exchange.
     __syncthreads();

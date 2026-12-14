@@ -2774,7 +2774,8 @@ static void TestDedupK25(std::mt19937& rng) {
 // A sequence of 64-row reference blocks keeps the same K order and uses an independent load schedule.
 static void TestGroupedMoePipeline(std::mt19937& rng) {
   constexpr int I = 384, O = 256;
-  const std::vector<int> counts{65, 79, 80, 95, 96, 97, 127, 128, 129, 143, 160, 176, 192, 193, 255, 256, 321, 511};
+  const std::vector<int> counts{65, 79, 80, 81, 95, 96, 97, 111, 112, 113, 127, 128,
+                                129, 143, 160, 176, 192, 193, 255, 256, 321, 511};
   for (int k : {25, 35}) {
     std::vector<uint32_t> tiles(size_t(I / 16) * (O / 16) * crucible::TileDwords(k));
     for (auto& word : tiles) word = rng();
@@ -3353,7 +3354,7 @@ int main() {
   // Mission 5: 8-wave PF=4 WMMA DecodeK6, DraftHeadQ2 build/GEMV/rescore/argmax, batched DSA compress+snap, RestoreVerifyKernel.
   {
     std::printf("--- TestMission5DecodeTurboParity ---\n");
-    // 1. Glm5NextExl3DecodeWmmaK6Kernel (M=12, M=16) vs R=1 exact FusedGemvKernel<1, false>
+    // Exercise the shortest verify batch and a single padded row against the single-row GEMV.
     {
       const int I_d = 512, O_d = 512, A_d = I_d / 16, B_d = O_d / 16;
       std::vector<uint32_t> h_tiles(size_t(B_d) * A_d * 48u);
@@ -3365,7 +3366,7 @@ int main() {
       DevBuf<uint32_t> d_tiles(h_tiles);
       DevBuf<__half> d_suh(h_suh), d_svh(h_svh);
       DevBuf<float> d_bias(h_bias);
-      for (int M_d : {12, 16}) {
+      for (int M_d : {5, 12, 15, 16}) {
         const auto h_x = RandVec(rng, size_t(M_d) * I_d, -0.4f, 0.4f);
         DevBuf<float> d_x(h_x), d_ref(size_t(M_d) * O_d), d_got(size_t(M_d) * O_d), d_part{static_cast<size_t>(O_d)};
         DevBuf<__half> d_xh(size_t(M_d) * I_d), d_xhp(size_t(M_d) * I_d);
