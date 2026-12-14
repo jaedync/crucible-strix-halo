@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (`deepseek_v41`) Plugin Design and 128 GiB UMA Budget
 
-As of v0.44.26, this document specifies Crucible's fifth bundled per-family plugin, `libcrucible_deepseekv41.so`.
+As of v0.44.27, this document specifies Crucible's fifth bundled per-family plugin, `libcrucible_deepseekv41.so`.
 All shapes, equations, tensor inventories, and byte counts come from primary upstream sources:
 
 - `deepseek-ai/DeepSeek-V4.1-Flash-1214`: `config.json`, `inference/model.py`, `inference/engram.py`, `inference/kernel.py`, `inference/convert.py`, and `encoding/encoding.py`.
