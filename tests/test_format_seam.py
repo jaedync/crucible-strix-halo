@@ -81,14 +81,19 @@ ALLOWED = {
     'engine/layers/moe_sg.h': {'wht': 2, 'scale': 2},
     'engine/layers/ops.h': {'wht': 1, 'scale': 3, 'type': 1},
     'engine/layers/persistent_ops.h': {'wht': 2, 'scale': 2},
-    'engine/layers/prefill_moe.h': {'wht': 5, 'scale': 10},
+    # +1 scale (v0.44.23 Flash-Next): PrefillMoeCombineKernel wave-wide preload + 4-deep LoadNT.
+    'engine/layers/prefill_moe.h': {'wht': 5, 'scale': 11},
     'engine/layers/qsa_long.h': {'wht': 1, 'scale': 1},
     'engine/model/flashnext/model.h': {'scale': 2, 'type': 1},
     # Pillar-3 standalone plugin (libcrucible_glm5next.so, zero link/header coupling to engine/exl3/):
-    # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels, pack reader, and v0.44.10 standalone
-    # prefill packing / Q2 coarse draft head / RM=1 WMMA K=6 decode kernels (+3 wht, +5 scale).
-    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 6, 'scale': 10},
+    # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels, pack reader, v0.44.10 standalone
+    # prefill packing / Q2 coarse draft head / RM=1 WMMA K=6 decode kernels, and v0.44.23
+    # channel-staggered b128 K=6 GEMV + cooperative/staggered decode WMMA kernels (+3 wht, +3 scale).
+    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 9, 'scale': 13},
     'engine/model/glm5next/pack_reader.h': {'scale': 2},
+    # Pillar-3 standalone plugin (libcrucible_inkling2.so, zero link/header coupling to engine/exl3/):
+    # v0.44.23 specialized K=4 routed MoE EXL3 kernels (InklingRoutedExl3K4Row1/Grouped).
+    'engine/model/inkling2/gpu_packed_experts.h': {'wht': 2, 'scale': 6},
     'engine/runtime/draft_dense.h': {'wht': 1, 'scale': 1},
     'bench/kernels/exl3_moe_mid_probe.h': {'wht': 3, 'scale': 3},
     # New (moe-d1, bench only): MoeFusedOwnKernel copies MoeFusedKernel's down prep (the mid) so its probe
