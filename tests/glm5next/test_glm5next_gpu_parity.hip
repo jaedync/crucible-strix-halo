@@ -4097,7 +4097,9 @@ int main() {
               mlacfg.geom.num_attention_heads = 64;
               mlacfg.geom.num_key_value_heads = 64;
               mlacfg.geom.kv_lora_rank = 512;
+              mlacfg.geom.qk_head_dim = 256;
               mlacfg.geom.qk_nope_head_dim = 256;
+              mlacfg.geom.qk_rope_head_dim = 0;
               mlacfg.geom.v_head_dim = 256;
               mlacfg.geom.num_hidden_layers = 2;
               mlacfg.geom.first_k_dense_replace = 2;

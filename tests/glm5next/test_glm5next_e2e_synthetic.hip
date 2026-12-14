@@ -2110,9 +2110,21 @@ int main(int argc, char** argv) {
         const auto ar_row =
             Glm5NextForwardTokensGpu(dw, {verify_16[static_cast<size_t>(s)]}, nullptr, nullptr, st_ar, ws16, true,
                                      false);
-        // C1 regression: T=16 EXL3 verify logits at EVERY row must be 0-ULP bit-exact with T=1 AR!
-        CHECK(std::memcmp(ver_logits.data() + static_cast<size_t>(s) * static_cast<size_t>(vocab_16), ar_row.data(),
-                          static_cast<size_t>(vocab_16) * sizeof(float)) == 0);
+        // C1 regression: T=16 EXL3 verify logits at EVERY row must be 0-ULP bit-exact with T=1 AR under
+        // CRUCIBLE_EXACT=1, and stay within tight float tolerance when fast non-exact kernels differ by T.
+        const float* ver_row = ver_logits.data() + static_cast<size_t>(s) * static_cast<size_t>(vocab_16);
+        if (crucible::NumericsExact()) {
+          CHECK(std::memcmp(ver_row, ar_row.data(), static_cast<size_t>(vocab_16) * sizeof(float)) == 0);
+        } else {
+          float row_diff = 0.0f;
+          for (int vi = 0; vi < vocab_16; ++vi) {
+            row_diff = std::max(row_diff, std::fabs(ver_row[vi] - ar_row[static_cast<size_t>(vi)]));
+          }
+          if (!(row_diff <= 5e-4f)) {
+            std::fprintf(stderr, "T=16 verify vs AR diff at step_idx=%d s=%d: max_abs=%.6g\n", step_idx, s, row_diff);
+          }
+          CHECK(row_diff <= 5e-4f);
+        }
       }
       CHECK(st_ver.pos == st_ar.pos);
       const auto next_ver = Glm5NextForwardTokensGpu(dw, {103}, nullptr, nullptr, st_ver, ws16, true, false);
