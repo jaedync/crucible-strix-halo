@@ -38,6 +38,11 @@ struct SequenceState {
   // True after snapshot restore when gstate may hold either FP32 or BF16 (resolved by in-buffer tag on first use).
   bool gdn_bf16_unknown = false;
   float* ple_ring = nullptr;
+  // Single contiguous 256-byte-aligned device slab backing owned gstate, ghist, gpend, and ple_ring buffers.
+  ScopedFixedSlab fixed_slab_;
+  static void ReleaseFixedSlab(void* pointer) noexcept { HIP_OK_CLEANUP(hipFree(pointer)); }
+  const uint8_t* FixedSlabBase() const noexcept { return fixed_slab_.ptr; }
+  size_t FixedSlabBytes() const noexcept { return fixed_slab_.bytes; }
   // Image request context (engine/model/flashnext/multimodal.h). Reset() keeps it: the request owner binds it before
   // the prompt and clears it when the request ends, so text requests always see a null table.
   struct ImageSpan { int offset, count; const uint16_t* embeds; };
@@ -106,12 +111,40 @@ struct SequenceState {
                 bool pool_bf16 = kQsaPoolBf16, int kv_layout = kQsaKvLayoutFp16)
       : capacity(ctx), mtp_capacity(MtpCapacity(ctx, mtp_rows)), compact_state(compact),
         qsa_pool_bf16(pool_bf16), qsa_kv_layout(kv_layout) {
-    const auto kv_desc = KvqLayoutDesc(kv_layout);
-    for (int l = 0; l <= kLayers; ++l) {
-      if (l == kLayers && compact) continue;
-      if (l == kLayers || model.L[l].attn) {
-        const int rows = l == kLayers ? mtp_capacity : ctx;
-        QsaCache& c = qc[l];
+    try {
+      const auto kv_desc = KvqLayoutDesc(kv_layout);
+      std::vector<std::pair<int, int>> qsa_layers;
+      std::vector<int> gdn_layers;
+      qsa_layers.reserve(size_t(kLayers / kQsaPeriod) + 1 + extra_layers.size());
+      gdn_layers.reserve(size_t(kLayers) + extra_layers.size());
+      for (int l = 0; l <= kLayers; ++l) {
+        if (l == kLayers && compact) continue;
+        if (l == kLayers || model.L[l].attn) {
+          qsa_layers.emplace_back(l, l == kLayers ? mtp_capacity : ctx);
+        } else {
+          gdn_layers.push_back(l);
+        }
+      }
+      int extra_gdn = 0;
+      for (const auto& [state_id, is_qsa] : extra_layers) {
+        if (is_qsa) {
+          qsa_layers.emplace_back(state_id, ctx);
+        } else {
+          gdn_layers.push_back(state_id);
+          ++extra_gdn;
+        }
+      }
+      // Coalesce fixed per-slot GDN and PLE buffers into one 256-byte-aligned slab to avoid ROCr 2 MiB granule waste.
+      const size_t pend_bytes = PendBytes();
+      const FixedStateSlabPlan slab_plan = PlanFixedStateSlab(std::move(gdn_layers), pend_bytes);
+      if (slab_plan.total_bytes > 0) {
+        fixed_slab_ = ScopedFixedSlab(Zeros<uint8_t>(slab_plan.total_bytes), slab_plan.total_bytes, &ReleaseFixedSlab);
+      }
+      BindFixedStateSlab(*this, fixed_slab_.ptr, slab_plan);
+      for (const auto& [layer_id, rows] : qsa_layers) {
+        if (qc.contains(layer_id)) throw std::invalid_argument("sequence state received duplicate QSA layer ID");
+        QsaCache& c = qc[layer_id];
+        c = QsaCache{};
         c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.k_pos_bytes));
         c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)rows * kv_desc.v_pos_bytes));
         c.raw_slots = compact ? kQsaRawSlots : 0;
@@ -119,40 +152,20 @@ struct SequenceState {
         c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(rows, pool_bf16)));
         c.pool_bf16 = pool_bf16;
         c.kv_layout = kv_layout;
-      } else {
-        gstate[l] = Zeros<float>(kGdnStateBytes / sizeof(float));
-        ghist[l] = Zeros<float>(kGdnHistBytes / sizeof(float));
-        gpend[l] = Zeros<float>(PendBytes() / sizeof(float));
       }
-    }
-    int extra_gdn = 0;
-    for (const auto& [state_id, is_qsa] : extra_layers) {
-      if (is_qsa) {
-        QsaCache& c = qc[state_id];
-        c.k = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)ctx * kv_desc.k_pos_bytes));
-        c.v = reinterpret_cast<__half*>(Zeros<uint8_t>((size_t)ctx * kv_desc.v_pos_bytes));
-        c.raw_slots = compact ? kQsaRawSlots : 0;
-        c.ik_raw = Zeros<float>(size_t(c.raw_slots ? c.raw_slots : ctx) * 128);
-        c.ik_pool = reinterpret_cast<QsaPoolElem*>(Zeros<uint8_t>(QsaPoolBytes(ctx, pool_bf16)));
-        c.pool_bf16 = pool_bf16;
-        c.kv_layout = kv_layout;
-      } else {
-        gstate[state_id] = Zeros<float>(kGdnStateBytes / sizeof(float));
-        ghist[state_id] = Zeros<float>(kGdnHistBytes / sizeof(float));
-        gpend[state_id] = Zeros<float>(PendBytes() / sizeof(float));
-        ++extra_gdn;
-      }
-    }
-    ple_ring = Zeros<float>(kPleRingBytes / sizeof(float));
 #if CRUCIBLE_DEBUG_NONFINITE & 16
-    // a fresh sequence has no KV row, so every row is above its length. Reads above the length
-    // must not reach an output. Not for gen --jobs: ResetForJob zeroes the KV again, so only the first job checks it.
-    const auto spans = Spans();  // four KV spans per QSA cache first, then the fixed state
-    for (size_t i = 0; i < 4 * qc.size(); ++i) HIP_OK(hipMemset(const_cast<void*>(spans[i].pointer), 0xFF, spans[i].bytes));
+      // a fresh sequence has no KV row, so every row is above its length. Reads above the length
+      // must not reach an output. Not for gen --jobs: ResetForJob zeroes the KV again, so only the first job checks it.
+      const auto spans = Spans();  // four KV spans per QSA cache first, then the fixed state
+      for (size_t i = 0; i < 4 * qc.size(); ++i) HIP_OK(hipMemset(const_cast<void*>(spans[i].pointer), 0xFF, spans[i].bytes));
 #endif
-    // The admission formula and the copy list must name the same buffers.
-    if (!FixedStateMatches(*this, PendBytes(), FixedBytesWithExtra(extra_gdn)))
-      throw std::logic_error("sequence state buffers do not match SequenceState::FixedBytes");
+      // The admission formula and the copy list must name the same buffers.
+      if (!FixedStateMatches(*this, pend_bytes, FixedBytesWithExtra(extra_gdn)))
+        throw std::logic_error("sequence state buffers do not match SequenceState::FixedBytes");
+    } catch (...) {
+      ReleaseOwned();
+      throw;
+    }
   }
   void AllocateMtpCache() {
     if (qc.contains(kLayers)) return;
@@ -194,7 +207,7 @@ struct SequenceState {
     gpend[state_id] = gp;
     borrowed_gdn_layers.push_back(state_id);
   }
-  void DetachBorrowedLayers() {
+  void DetachBorrowedLayers() noexcept {
     for (int id : borrowed_qsa_layers) qc.erase(id);
     for (int id : borrowed_gdn_layers) {
       gstate.erase(id);
@@ -205,25 +218,44 @@ struct SequenceState {
     borrowed_gdn_layers.clear();
     borrowed_loop_ctx = 0;
   }
-  ~SequenceState() {
+  void ReleaseOwned() noexcept {
     DetachBorrowedLayers();
     for (const auto& [l, c] : qc)
-      for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool}) HIP_OK_CLEANUP(hipFree(p));
-    for (const auto* group : {&gstate, &ghist, &gpend})
-      for (const auto& [l, p] : *group) HIP_OK_CLEANUP(hipFree(p));
-    HIP_OK_CLEANUP(hipFree(ple_ring));
-    if (mrope) HIP_OK_CLEANUP(hipFree(mrope));
-    for (const auto& image : vision_images) if (image.embeds) HIP_OK_CLEANUP(hipFree(image.embeds));
-    if (vision_x) HIP_OK_CLEANUP(hipFree(vision_x));
+      for (void* p : {(void*)c.k, (void*)c.v, (void*)c.ik_raw, (void*)c.ik_pool})
+        if (p) HIP_OK_CLEANUP(hipFree(p));
+    qc.clear();
+    gstate.clear();
+    ghist.clear();
+    gpend.clear();
+    ple_ring = nullptr;
+    fixed_slab_.Reset();
+    if (mrope) {
+      HIP_OK_CLEANUP(hipFree(mrope));
+      mrope = nullptr;
+    }
+    for (auto& image : vision_images) {
+      if (image.embeds) {
+        HIP_OK_CLEANUP(hipFree(image.embeds));
+        image.embeds = nullptr;
+      }
+    }
+    vision_images.clear();
+    if (vision_x) {
+      HIP_OK_CLEANUP(hipFree(vision_x));
+      vision_x = nullptr;
+    }
   }
+  ~SequenceState() { ReleaseOwned(); }
 
   void Reset() {
-    for (const auto& [l, s] : gstate) HIP_OK(hipMemset(s, 0, kGdnStateBytes));  // with the scale (0 means 1)
+    if (fixed_slab_.ptr && fixed_slab_.bytes) HIP_OK(hipMemset(fixed_slab_.ptr, 0, fixed_slab_.bytes));
+    for (int id : borrowed_gdn_layers) {
+      HIP_OK(hipMemset(gstate.at(id), 0, kGdnStateBytes));  // with the scale (0 means 1)
+      HIP_OK(hipMemset(ghist.at(id), 0, kGdnHistBytes));
+    }
     gdn_lazy = false;
     gdn_bf16 = false;
     gdn_bf16_unknown = false;
-    for (const auto& [l, h] : ghist) HIP_OK(hipMemset(h, 0, sizeof(float) * 16 * kGdnQkvWidth));
-    HIP_OK(hipMemset(ple_ring, 0, sizeof(float) * 16 * kWide));
     hist.clear();
     retained.Reset();
   }
