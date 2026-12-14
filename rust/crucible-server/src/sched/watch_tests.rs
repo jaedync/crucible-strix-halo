@@ -248,3 +248,27 @@ fn test_session_counts() {
     let b = ping_backend(&[]);
     assert_eq!(b.counts(), (0, 2));
 }
+
+#[test]
+fn test_silence_detail_reports_in_flight_command_without_locking_batch_and_clears_after() {
+    let b = ping_backend(&[("FAKE_COMMAND_SECONDS", "1.0")]);
+    let detail = || b.shared.silence_detail(b.shared.clock.monotonic());
+    assert!(detail().is_none());
+    let mut opts = none();
+    opts.client_request_id = Some(Value::Str("gw-req-83".into()));
+    let job = b.submit_job(&[1, 2, 3], &request(2), &opts).expect("submit");
+    let mut seen = String::new();
+    assert!(wait_until(3.0, || {
+        if let Some(d) = detail() {
+            if d.contains("cid=gw-req-83") && d.contains("prompt=3") {
+                seen = d;
+                return true;
+            }
+        }
+        false
+    }));
+    assert!(seen.contains("op="), "unexpected detail: {seen}");
+    assert!(seen.contains("phase="), "unexpected detail: {seen}");
+    while job.events.get_timeout(10.0).as_ref().and_then(event_name) != Some("done") {}
+    assert!(wait_until(2.0, || detail().is_none()));
+}

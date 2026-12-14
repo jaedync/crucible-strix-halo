@@ -1,7 +1,9 @@
 //! server/batch_backend.py: one command worker controls prefill, packed decode, cancellation, and output
 //! backpressure over the batch-v1 protocol. Batch is the worker's own state (the attributes that only _work
 //! touches); BatchedEngineBackend (batch_backend.rs) is the object that the HTTP threads see.
-use super::backend::{error_event, Shared, OUTPUT_TIMED_OUT, QUEUED_SECONDS};
+use super::backend::{
+    error_event, ActiveSlotDiag, InFlightSnapshot, Shared, OUTPUT_TIMED_OUT, QUEUED_SECONDS,
+};
 use super::constraint;
 use super::engine_messages::{ENGINE_REJECTED, IMAGE_FAILED};
 use super::error::{SchedError, SchedResult};
@@ -253,6 +255,15 @@ pub struct Batch {
 pub type CommandStub = Box<dyn FnMut(&Dict, Option<i64>) -> (f64, f64) + Send>;
 pub type OpenStub = Box<dyn FnMut(&Arc<SchedJob>, i64) -> bool + Send>;
 pub type StageStub = Box<dyn FnMut(&Dict, i64, bool, i64) -> StageReply + Send>;
+
+/// Clears `Shared::watch.in_flight` automatically when `Batch::run_command` returns or unwinds.
+struct InFlightGuard(Arc<Shared>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.0.watch).in_flight = None;
+    }
+}
 
 impl Batch {
     /// A worker state with the class defaults of BatchedEngineBackend (object.__new__ in the Python tests).
@@ -698,6 +709,33 @@ impl Batch {
         };
         let mut decoders: Vec<u64> = if op == "prefill" { list("request_ids") } else { vec![] };
         let start = self.now();
+        let in_flight_now = self.mono();
+        let active_diag: Vec<ActiveSlotDiag> = self
+            .active
+            .iter()
+            .map(|(&engine_id, entry)| {
+                let cid = lock(&entry.job.turn)
+                    .get("client_request_id")
+                    .and_then(|v| lines::client_request_id(Some(v)))
+                    .map(str::to_string);
+                ActiveSlotDiag {
+                    engine_id,
+                    client_request_id: cid,
+                    phase: if entry.ready { "decode" } else { "prefill" },
+                    prompt_tokens: entry.job.ids_len(),
+                    prefilled: entry.prefilled,
+                    generated: entry.count,
+                    slot_context: entry.slot_context,
+                    in_cmd: selected.contains(&engine_id) || decoders.contains(&engine_id),
+                }
+            })
+            .collect();
+        lock(&self.shared.watch).in_flight = Some(InFlightSnapshot {
+            op: op.to_string(),
+            started_at: in_flight_now,
+            active: active_diag,
+        });
+        let _in_flight_guard = InFlightGuard(Arc::clone(&self.shared));
         if let Some(prompt) = open {
             let id = request_id.expect("open has a request ID");
             self.link.send_owned(format!(r#"{{"op":"open","request_id":{id},"request":{}}}"#, prompt.line()))?;

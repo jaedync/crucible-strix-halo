@@ -3,6 +3,21 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.44.22 (2026-12-13)
+
+Release v0.44.22 fixes two causes of long-context GLM-5.3-Flash watchdog kills and adds silence diagnostics for Issue #83: applying the `gfx1151` runtime memory defaults (`HSA_USERPTR_FOR_PAGED_MEM=0`, `HSA_USE_SVM=0`, `GPU_PINNED_MIN_XFER_SIZE=65536`) across server startup and both `libcrucible_glm5next.so` and `libcrucible_inkling2.so`, pre-allocating concurrent GLM-5.3-Flash MTP rollback buffers at session init, and reporting lock-safe in-flight command and active slot metadata in watchdog silence logs.
+
+### Runtime memory policy defaults and eager GLM-5.3-Flash rollback allocation (`engine/ffi/glm5next_ffi.hip`, `engine/ffi/inkling2_ffi.hip`, `rust/crucible-server/src/sched/backend.rs`)
+
+- Added `RUNTIME_MEMORY_DEFAULTS_ENV` (`HSA_USERPTR_FOR_PAGED_MEM=0`, `HSA_USE_SVM=0`, `GPU_PINNED_MIN_XFER_SIZE=65536`) in `engine_environment` on the single-threaded server startup path (preserving any explicit user overrides) and called `crucible::SetRuntimeMemoryDefaults()` in `LoadEngineBackend` and `StartServeBackend` for both `glm5next_ffi.hip` and `inkling2_ffi.hip`, preventing KFD userptr/SVM migration stalls on large pageable transfers under tight unified memory.
+- Pre-allocated concurrent MTP rollback buffers (`slots - 1`) in `Glm5NextGpuSession` construction (`MakeConcRollbacks`) rather than lazily on the first concurrent `VerifyStep`, matching `glm5next_fit.rs` startup memory budgeting.
+
+### Lock-safe watchdog silence diagnostics (`rust/crucible-server/src/sched/`, `rust/crucible-server/src/cli/`)
+
+- Published an `InFlightSnapshot` (`op`, elapsed seconds, and bounded active slot metadata: engine `id`, `*` in-command marker, validated `cid`, `phase`, `prompt`, `prefilled`, `gen`, and `ctx` counts) into `Shared::watch` via an RAII `InFlightGuard` in `Batch::run_command`.
+- Wired `silence_detail()` through `ServeBackend`, `NativeWatch`, and `WatchTarget` so `Watchdog::tick` logs the stalled engine command and active streams without locking `Mutex<Batch>`.
+- Verified with `721/721` `crucible-server` Rust unit tests (including blocked-command `silence_detail` and override-preservation tests), `cargo clippy --all-targets -- -D warnings`, `191/191` GLM-5.3-Flash and `123/123` Inkling-2 zero-spill ROCm 10.2 kernels, and `hygiene_scan.py`.
+
 ## v0.44.21 (2026-12-13)
 
 Release v0.44.21 accelerates Inkling-2-Mini `SAGE 4.09 bpw` cold prefill by `+34.4%` to `+38.0%` (`4K: 816.2 -> 1,126.0 tok/s`, `16K: 747.2 -> 1,029.9 tok/s`, `32K: 674.8 -> 906.7 tok/s`, with all four decode workloads flat to `+0.45%`, `123/123` zero-spill kernels on ROCm 10.2 and ROCm 7.2, and `10/10` `CRUCIBLE_EXACT=1` parity), consolidates GitHub release assets from 16 files down to 2 verified files (`crucible-v0.44.21-linux-x86_64-gfx1151.tar.gz` plus `SHA256SUMS`, deterministic USTAR/gzip with schema 2 `manifest.json`), and hardens Q4_1/Q8 KV NaN propagation and snapshot `kv_layout` bounds.

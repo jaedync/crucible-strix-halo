@@ -9,6 +9,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../gfx1151/runtime_memory_policy.h"
 #include "../layers/numerics.h"
 #include "../model/glm5next/gpu_state.h"
 #include "../model/glm5next/gpu_weights.h"
@@ -265,6 +266,17 @@ struct Glm5NextGpuRequest {
 
 class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
  public:
+  static std::vector<std::unique_ptr<crucible::glm5next::Glm5NextKdaRollbackBuffer>> MakeConcRollbacks(
+      const crucible::glm5next::Glm5NextConfig& cfg, int slots, bool enabled) {
+    std::vector<std::unique_ptr<crucible::glm5next::Glm5NextKdaRollbackBuffer>> out;
+    if (!enabled || slots <= 1) return out;
+    out.reserve(static_cast<size_t>(slots - 1));
+    for (int i = 1; i < slots; ++i) {
+      out.push_back(std::make_unique<crucible::glm5next::Glm5NextKdaRollbackBuffer>(cfg));
+    }
+    return out;
+  }
+
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, Glm5NextGpuLogitView* logit_view, const SessionConfig& settings)
       : Glm5NextSessionBase(slots, settings),
@@ -273,6 +285,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
             crucible::glm5next::Glm5NextLogitRows(slots)),
         rollback_(mtp_enabled && !dw.mtp_layers.empty() ?
                       std::make_unique<crucible::glm5next::Glm5NextKdaRollbackBuffer>(dw.cfg) : nullptr),
+        conc_rollbacks_(MakeConcRollbacks(dw.cfg, slots, mtp_enabled && !dw.mtp_layers.empty())),
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
         logit_view_(logit_view),
@@ -616,7 +629,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       return out;
     }
 
-    // Ensure rollback buffers exist for each slot in the batch (lazily allocated on first concurrent VerifyStep).
+    // Defensive guard: rollback buffers for all slots are pre-allocated in Glm5NextGpuSession.
     while (static_cast<int>(conc_rollbacks_.size()) + 1 < B) {
       conc_rollbacks_.push_back(std::make_unique<crucible::glm5next::Glm5NextKdaRollbackBuffer>(dw_.cfg));
     }
@@ -1312,11 +1325,17 @@ class Glm5NextGpuEngine final : public EngineBackend {
 }  // namespace
 
 std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
+  if (!crucible::SetRuntimeMemoryDefaults()) {
+    throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
+  }
   (void)crucible::glm5next::Glm5NextKernelTableAnchor();
   return std::make_unique<Glm5NextGpuEngine>(config);
 }
 
 std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineSink sink) {
+  if (!crucible::SetRuntimeMemoryDefaults()) {
+    throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
+  }
   (void)crucible::glm5next::Glm5NextKernelTableAnchor();
   return std::make_unique<glm5next::Glm5NextHostServe>(
       config, std::move(sink), [](const LoadConfig& lc) { return LoadEngineBackend(lc); });
