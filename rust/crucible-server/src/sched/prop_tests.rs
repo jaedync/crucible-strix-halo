@@ -695,6 +695,29 @@ fn tool_heat_is_independent_of_http_and_engine_finish_order() {
 }
 
 #[test]
+fn a_late_tool_outcome_cannot_reheat_a_cancelled_lease() {
+    use super::slot_lru::SlotFinishReason;
+
+    for early in [true, false] {
+        let mut h = Harness::new(128, &[64]);
+        let job = h.submit(4, 2, None, (0, false, false)).unwrap();
+        h.round();
+        let id = job.get_session_key().unwrap();
+        h.shared.push_slot_outcome(id, SlotFinishReason::ToolCalls);
+        job.cancel_job();
+        // The worker can already be past its first drain when HTTP queues the outcome.
+        if early {
+            h.batch.apply_pending_slot_outcomes();
+        }
+        assert!(h.batch.cancelled().unwrap());
+        h.batch.apply_pending_slot_outcomes();
+        let slot = &h.batch.slot_lru.slots()[0];
+        assert_eq!(slot.heat, 0, "early={early}");
+        assert_eq!(slot.last_outcome, Some(SlotFinishReason::Cancelled));
+    }
+}
+
+#[test]
 fn refused_and_pending_opens_preserve_the_resident_tool_session() {
     use super::slot_lru::SlotFinishReason;
 
