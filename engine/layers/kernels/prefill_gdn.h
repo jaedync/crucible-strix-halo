@@ -1495,6 +1495,17 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
   constexpr int U_STR = 40;
   constexpr int LA_STR = 40;
 
+#ifdef QWEN4_MODEL_TARGET
+  // Qwen4 (32 heads, 64 blocks) achieves full 4 blk/WGP = 80 >= 64 occupancy with s_gam/s_hs/s_A in LDS
+  // (28,160 B LDS, 0 SGPR spills on ROCm 10.2).
+  __shared__ alignas(16) __half s_K[BT * 128];
+  __shared__ alignas(16) __half s_Q[BT * 128];
+  __shared__ alignas(16) __half s_UT[64 * U_STR];
+  __shared__ alignas(16) __half s_L[BT * LA_STR];
+  __shared__ alignas(16) __half s_A[BT * LA_STR];
+  __shared__ float s_g[BT], s_eg[BT], s_beta[BT], s_end_sc[BT];
+  __shared__ float s_gam[128], s_hs[128];
+#else
   // Compact LDS (25,856 B <= 26,214 B) fits 5 resident blocks/WGP = 100 >= 96 blocks on Flash-Next (48 heads):
   // A(0,0) occupies s_L's unused upper-right quadrant (rows 0..15, cols 16..31), A(1,0..1) live in 16-row s_A1,
   // and gamma / suh_out read directly from L0/L1 constant cache inside gate_chunk.
@@ -1504,6 +1515,7 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
   __shared__ alignas(16) __half s_L[BT * LA_STR];
   __shared__ alignas(16) __half s_A1[16 * LA_STR];
   __shared__ float s_g[BT], s_eg[BT], s_beta[BT], s_end_sc[BT];
+#endif
 
   const int R = a.input.R;
   if (R <= 0) return;
@@ -1530,7 +1542,19 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
 
   // 4-slot ring buffer inside a.y for head h (rows >= 64 -> >= 32 KiB per head == 4 * 32 * 128 halfs).
   __half* y_ring = reinterpret_cast<__half*>(a.y + base * 128);
+#ifdef QWEN4_MODEL_TARGET
+  s_gam[tid] = a.input.gamma[tid];
+  if (a.input.suh_out) {
+    __half t[4];
+    LinScaleLane(a.input.suh_out + h * 128, lane * 4, t);
+    if (w == 0) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) s_hs[lane * 4 + i] = __half2float(t[i]);
+    }
+  }
+#else
   const __half* hs_head = a.input.suh_out ? (a.input.suh_out + h * 128) : nullptr;
+#endif
 
   float* state_h = a.input.state + (size_t)h * 128 * 128;
   const float init_scale = GdnLoadScale(a, h);
@@ -1586,7 +1610,11 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
         const __half* yh = reinterpret_cast<const __half*>(&yu);
         const float4 yv = make_float4(__half2float(yh[0]), __half2float(yh[1]), __half2float(yh[2]), __half2float(yh[3]));
         const float4 zv = *reinterpret_cast<const float4*>(a.input.z + (size_t)rr * kGdnValueWidth + h * 128 + lane * 4);
+#ifdef QWEN4_MODEL_TARGET
+        GdnGateRow<SiluGate>(a, rr, h, yv, zv, s_gam, s_hs);
+#else
         GdnGateRow<SiluGate>(a, rr, h, yv, zv, a.input.gamma, hs_head);
+#endif
       }
     }
   };
@@ -1725,6 +1753,22 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
         const H16 b_op = LdKSwiz128(s_K, tc * 16 + col, kt * 16);
         acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_op, b_op, acc);
       }
+#ifdef QWEN4_MODEL_TARGET
+      __half* dst = is_A ? s_A : s_L;
+      const int c_abs = tc * 16 + col;
+      const float gc = s_g[c_abs];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r_abs = tr * 16 + half_w + 2 * i;
+        float val = 0.f;
+        if (is_A) {
+          if (r_abs >= c_abs && r_abs < clen) val = acc[i] * expf(s_g[r_abs] - gc);
+        } else {
+          if (r_abs > c_abs && r_abs < clen) val = acc[i] * expf(s_g[r_abs] - gc) * s_beta[r_abs];
+        }
+        dst[r_abs * LA_STR + c_abs] = __float2half(val);
+      }
+#else
       __half* dst = (is_A && tr == 1) ? s_A1 : s_L;
       const int dst_r0 = (is_A && tr == 1) ? 0 : (tr * 16);
       const int dst_c0 = (is_A && tr == 0) ? 16 : (tc * 16);
@@ -1742,6 +1786,7 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
         }
         dst[(dst_r0 + r_loc) * LA_STR + dst_c0 + col] = __float2half(val);
       }
+#endif
     };
     if (w == 0) run_tile(false, 0, 0);
     else if (w == 1) run_tile(false, 1, 0);
@@ -1810,9 +1855,15 @@ __global__ void __launch_bounds__(128, 4) GdnPrefillWyWmmaKernel(
       }
       const H16 u0b = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
       const H16 u1b = LdStrided16(s_UT, w * 16 + col, U_STR, 16);
+#ifdef QWEN4_MODEL_TARGET
+      const H16 a00 = LdStrided16(s_A, col, LA_STR, 0);
+      const H16 a10 = LdStrided16(s_A, 16 + col, LA_STR, 0);
+      const H16 a11 = LdStrided16(s_A, 16 + col, LA_STR, 16);
+#else
       const H16 a00 = LdStrided16(s_L, col, LA_STR, 16);
       const H16 a10 = LdStrided16(s_A1, col, LA_STR, 0);
       const H16 a11 = LdStrided16(s_A1, col, LA_STR, 16);
+#endif
       y0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a00, u0b, y0);
       y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a10, u0b, y1);
       y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a11, u1b, y1);
