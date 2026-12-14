@@ -1449,9 +1449,11 @@ int main(int argc, char** argv) {
       HIP_OK(hipMemcpy(d_exps_k2, moe_k2.experts.data(), size_t(E) * sizeof(Glm5NextDeviceExpert), hipMemcpyHostToDevice));
       moe_k2.d_experts = d_exps_k2;
 
-      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr);
+      // Exercise BOTH exact_decode=true (forces path 3b FP32 chunking guard for T_h4=40 > moe_fp32_part_tk_cap=32*K!)
+      // AND exact_decode=false (now unlocked K=2 token-grouped WMMA path 3a!).
+      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr, /*exact_decode=*/true);
       for (int t = 0; t < T_h4; ++t) {
-        detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4 + size_t(t) * H, 1, d_out_h4_ref + size_t(t) * H, ws_h4, nullptr);
+        detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4 + size_t(t) * H, 1, d_out_h4_ref + size_t(t) * H, ws_h4, nullptr, /*exact_decode=*/true);
       }
       HIP_OK(hipDeviceSynchronize());
       std::vector<float> ob(size_t(T_h4 * H)), oref(size_t(T_h4 * H));
@@ -1460,6 +1462,13 @@ int main(int argc, char** argv) {
       float h4_err = 0.0f;
       for (size_t i = 0; i < ob.size(); ++i) h4_err = std::max(h4_err, std::fabs(ob[i] - oref[i]));
       CHECK(h4_err < 1e-4f);
+
+      detail::RunMoeSublayerGpu(cfg.geom, moe_k2, d_in_h4, T_h4, d_out_h4_batch, ws_h4, nullptr, /*exact_decode=*/false);
+      HIP_OK(hipDeviceSynchronize());
+      HIP_OK(hipMemcpy(ob.data(), d_out_h4_batch, ob.size() * sizeof(float), hipMemcpyDeviceToHost));
+      float h4_wmma_err = 0.0f;
+      for (size_t i = 0; i < ob.size(); ++i) h4_wmma_err = std::max(h4_wmma_err, std::fabs(ob[i] - oref[i]));
+      CHECK(h4_wmma_err < 1.5e-2f);
 
       (void)hipFree(d_tgu); (void)hipFree(d_tdn); (void)hipFree(d_suh); (void)hipFree(d_svi);
       (void)hipFree(d_exps_k2); (void)hipFree(d_in_h4); (void)hipFree(d_out_h4_batch); (void)hipFree(d_out_h4_ref);
