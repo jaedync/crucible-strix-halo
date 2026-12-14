@@ -7,6 +7,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../gfx1151/runtime_memory_policy.h"
 #include "../model/inkling2/dflash_device_state.h"
 #include "../model/inkling2/gpu_checkpoint.h"
 #include "../model/inkling2/gpu_mtp_state.h"
@@ -722,10 +723,16 @@ class Inkling2GpuEngine final : public EngineBackend {
 }  // namespace
 
 std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
+  if (!crucible::SetRuntimeMemoryDefaults()) {
+    throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
+  }
   return std::make_unique<Inkling2GpuEngine>(config);
 }
 
 std::unique_ptr<ServeBackend> StartServeBackend(const ServeConfig& config, LineSink sink) {
+  if (!crucible::SetRuntimeMemoryDefaults()) {
+    throw Failure(CRUCIBLE_E_ENGINE, "cannot set the HIP host allocation policy");
+  }
   return std::make_unique<inkling2::Inkling2HostServe>(
       config, std::move(sink), [](const LoadConfig& lc, const std::string& draft_path) {
         return std::make_unique<Inkling2GpuEngine>(lc, draft_path);

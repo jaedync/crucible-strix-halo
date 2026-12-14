@@ -48,6 +48,9 @@ impl ServeBackend for BatchedEngineBackend {
     fn awaiting(&self) -> bool {
         lock(&self.shared.watch).awaiting
     }
+    fn silence_detail(&self) -> Option<String> {
+        self.shared.silence_detail(self.shared.clock.monotonic())
+    }
     fn pid(&self) -> Option<i64> {
         self.link.pid().map(i64::from)
     }
@@ -80,6 +83,9 @@ impl ServeBackend for EngineBackend {
     }
     fn awaiting(&self) -> bool {
         lock(&self.shared.watch).awaiting
+    }
+    fn silence_detail(&self) -> Option<String> {
+        self.shared.silence_detail(self.shared.clock.monotonic())
     }
     fn pid(&self) -> Option<i64> {
         self.link.pid().map(i64::from)

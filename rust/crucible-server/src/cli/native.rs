@@ -27,6 +27,10 @@ pub trait ServeBackend: Backend {
     fn ping_op(&self) -> bool;
     /// bool(backend.awaiting)
     fn awaiting(&self) -> bool;
+    /// Optional lock-safe summary of the in-flight engine command and active slots for silence logs.
+    fn silence_detail(&self) -> Option<String> {
+        None
+    }
     /// backend.process.pid
     fn pid(&self) -> Option<i64>;
     /// _exit_code(backend.process): the exit code once the engine has exited (negative: the signal)
@@ -696,6 +700,9 @@ impl WatchTarget for NativeWatch {
     }
     fn last_event_at(&self) -> Result<f64, Fault> {
         Ok(self.backend.as_ref().ok_or_else(missing)?.last_event_at())
+    }
+    fn silence_detail(&self) -> Option<String> {
+        self.backend.as_ref()?.silence_detail()
     }
     fn session_counts(&self) -> Result<(String, String), Fault> {
         match self.backend.as_ref().ok_or_else(missing)?.session_pair() {

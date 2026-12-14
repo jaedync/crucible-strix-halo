@@ -47,6 +47,12 @@ pub const GLM5NEXT_MARKER_IDS: [i64; 3] = [154_842, 154_843, 154_844];
 pub const HY4_MARKER_IDS: [i64; 3] = [120030, 120035, 120036];
 /// server/hy4_format.py: ALLOCATOR_ENV
 pub const HY4_ALLOCATOR_ENV: [(&str, &str); 1] = [("HSA_DISABLE_FRAGMENT_ALLOCATOR", "1")];
+/// Matches engine/gfx1151/runtime_memory_policy.h: disable SVM/userptr queue-stopping migration on gfx1151.
+pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
+    ("HSA_USERPTR_FOR_PAGED_MEM", "0"),
+    ("HSA_USE_SVM", "0"),
+    ("GPU_PINNED_MIN_XFER_SIZE", "65536"),
+];
 /// The client text of an output timeout (backend._stop_output, batch_backend._ready).
 pub const OUTPUT_TIMED_OUT: &str = "The output consumer timed out. Retry the request.";
 
@@ -176,6 +182,11 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
         .filter(|(name, _)| !removed.contains(name) && !SERVICE_ENV_NAMES.contains(&name.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if checkpoint.is_some() {
+        for (name, value) in RUNTIME_MEMORY_DEFAULTS_ENV {
+            kept.entry(name.to_string()).or_insert_with(|| value.to_string());
+        }
+    }
     if checkpoint.is_some_and(is_hy4) {
         for (name, value) in HY4_ALLOCATOR_ENV {
             kept.entry(name.to_string()).or_insert_with(|| value.to_string());
@@ -388,6 +399,64 @@ pub fn validate_ready_base(config: &mut EngineConfig, ready: &Value) -> SchedRes
     Ok(())
 }
 
+/// One active slot captured before an engine command runs, readable by the watchdog without locking `Batch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSlotDiag {
+    pub engine_id: u64,
+    pub client_request_id: Option<String>,
+    pub phase: &'static str,
+    pub prompt_tokens: i64,
+    pub prefilled: i64,
+    pub generated: i64,
+    pub slot_context: i64,
+    pub in_cmd: bool,
+}
+
+/// Lock-safe snapshot of the command currently blocked in the engine, stored inside `Watch`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InFlightSnapshot {
+    pub op: String,
+    pub started_at: f64,
+    pub active: Vec<ActiveSlotDiag>,
+}
+
+const MAX_SILENCE_SLOTS: usize = 16;
+
+fn sanitize_diag_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '[' && *c != ']')
+        .take(64)
+        .collect()
+}
+
+impl InFlightSnapshot {
+    pub fn format(&self, now: f64) -> String {
+        let elapsed = (now - self.started_at).max(0.0).floor() as i64;
+        let op = sanitize_diag_token(&self.op);
+        let mut slots = Vec::with_capacity(self.active.len().min(MAX_SILENCE_SLOTS));
+        for slot in self.active.iter().take(MAX_SILENCE_SLOTS) {
+            let mark = if slot.in_cmd { "*" } else { "" };
+            let cid = slot
+                .client_request_id
+                .as_deref()
+                .map(sanitize_diag_token)
+                .filter(|c| !c.is_empty())
+                .map(|c| format!(" cid={c}"))
+                .unwrap_or_default();
+            slots.push(format!(
+                "id={}{mark}{cid} phase={} prompt={} prefilled={} gen={} ctx={}",
+                slot.engine_id, slot.phase, slot.prompt_tokens, slot.prefilled, slot.generated, slot.slot_context
+            ));
+        }
+        let extra = if self.active.len() > MAX_SILENCE_SLOTS {
+            format!(" (+{} more)", self.active.len() - MAX_SILENCE_SLOTS)
+        } else {
+            String::new()
+        };
+        format!("op={op} elapsed={elapsed}s active=[{}]{extra}", slots.join("; "))
+    }
+}
+
 /// The watchdog attributes (sd_notify.py reads them): last_event_at, awaiting, awaiting_since, the busy gaps.
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
@@ -396,6 +465,7 @@ pub struct Watch {
     pub awaiting_since: f64,
     pub measure_gaps: bool,
     pub largest_busy_gap: f64,
+    pub in_flight: Option<InFlightSnapshot>,
 }
 
 /// The pixel files of image requests (server/pixel_files.py PixelStore).
@@ -525,6 +595,11 @@ impl Shared {
             }
         }
         w.last_event_at = now;
+    }
+
+    /// Format the currently blocked engine command and active slots without taking the scheduler mutex.
+    pub fn silence_detail(&self, now: f64) -> Option<String> {
+        lock(&self.watch).in_flight.as_ref().map(|snap| snap.format(now))
     }
 
     /// The job that submit made for this JobRef (Python passes the Job object itself to continue_job).
@@ -1234,6 +1309,55 @@ mod tests {
         let (kept, removed) = engine_environment(&environ, None);
         assert_eq!(removed, vec!["CRUCIBLE_DUMP".to_string()]);
         assert_eq!(kept.keys().cloned().collect::<Vec<_>>(), vec!["CRUCIBLE_FUSE".to_string(), "PATH".into()]);
+    }
+
+    #[test]
+    fn engine_environment_sets_runtime_memory_defaults_for_checkpoints_and_preserves_overrides() {
+        let dir = std::env::temp_dir().join("crucible-issue83-env-test");
+        let environ: Environ = [("PATH", "/bin"), ("HSA_USE_SVM", "1")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let (kept, _) = engine_environment(&environ, Some(&dir));
+        assert_eq!(kept.get("HSA_USERPTR_FOR_PAGED_MEM").map(String::as_str), Some("0"));
+        assert_eq!(kept.get("HSA_USE_SVM").map(String::as_str), Some("1"), "explicit override preserved");
+        assert_eq!(kept.get("GPU_PINNED_MIN_XFER_SIZE").map(String::as_str), Some("65536"));
+    }
+
+    #[test]
+    fn in_flight_snapshot_formats_active_slots_and_sanitizes_control_chars() {
+        let snap = InFlightSnapshot {
+            op: "verify_step\nforged".into(),
+            started_at: 100.0,
+            active: vec![
+                ActiveSlotDiag {
+                    engine_id: 7,
+                    client_request_id: Some("cid-42\n[bad]".into()),
+                    phase: "decode",
+                    prompt_tokens: 45766,
+                    prefilled: 45766,
+                    generated: 512,
+                    slot_context: 131072,
+                    in_cmd: true,
+                },
+                ActiveSlotDiag {
+                    engine_id: 8,
+                    client_request_id: None,
+                    phase: "prefill",
+                    prompt_tokens: 23736,
+                    prefilled: 8192,
+                    generated: 0,
+                    slot_context: 131072,
+                    in_cmd: false,
+                },
+            ],
+        };
+        let text = snap.format(150.7);
+        assert!(!text.contains('\n'));
+        assert_eq!(
+            text,
+            "op=verify_stepforged elapsed=50s active=[id=7* cid=cid-42bad phase=decode prompt=45766 prefilled=45766 gen=512 ctx=131072; id=8 phase=prefill prompt=23736 prefilled=8192 gen=0 ctx=131072]"
+        );
     }
 
     #[test]

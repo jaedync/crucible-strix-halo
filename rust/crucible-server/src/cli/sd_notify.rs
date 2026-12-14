@@ -249,6 +249,10 @@ pub trait WatchTarget: Send + Sync {
     fn process_state(&self) -> Result<Option<String>, Fault>;
     /// backend.last_event_at (a number)
     fn last_event_at(&self) -> Result<f64, Fault>;
+    /// Optional lock-safe diagnostic detail about the stalled engine command and active requests.
+    fn silence_detail(&self) -> Option<String> {
+        None
+    }
     /// busy, total = backend.session_counts(): str() of each
     fn session_counts(&self) -> Result<(String, String), Fault>;
     /// _exit_code(backend.process): the exit code (an int), or None
@@ -440,7 +444,15 @@ impl Watchdog {
                     format!("HTTP loop silent for {} s", py_int(http_silent))
                 };
                 self.notifier.send(&format!("STATUS={what}"));
-                (self.log)(&format!("watchdog: {what}; the feed to systemd stops"));
+                let detail = if silent > self.stall_seconds {
+                    self.target.silence_detail().filter(|d| !d.is_empty())
+                } else {
+                    None
+                };
+                match detail {
+                    Some(d) => (self.log)(&format!("watchdog: {what} ({d}); the feed to systemd stops")),
+                    None => (self.log)(&format!("watchdog: {what}; the feed to systemd stops")),
+                }
             }
         }
         Ok(true)
@@ -952,5 +964,63 @@ mod tests {
         assert!(engine_stopped_line(&own, Some(1), None, false)
             .starts_with("The engine stopped (batch memory does not fit; exit code 1)."));
         assert!(engine_stopped_line(&generic, Some(-40), None, false).contains("signal 40, unknown"));
+    }
+
+    #[test]
+    fn silence_log_includes_in_flight_detail_when_provided() {
+        struct DetailedFake {
+            base: Fake,
+            detail: Mutex<Option<String>>,
+        }
+        impl WatchTarget for DetailedFake {
+            fn fatal(&self) -> Result<Fatal, Fault> { self.base.fatal() }
+            fn ping_op(&self) -> Result<bool, Fault> { self.base.ping_op() }
+            fn awaiting(&self) -> Result<bool, Fault> { self.base.awaiting() }
+            fn process_state(&self) -> Result<Option<String>, Fault> { self.base.process_state() }
+            fn last_event_at(&self) -> Result<f64, Fault> { self.base.last_event_at() }
+            fn silence_detail(&self) -> Option<String> { self.detail.lock().unwrap().clone() }
+            fn session_counts(&self) -> Result<(String, String), Fault> { self.base.session_counts() }
+            fn exit_code(&self, s: f64) -> Option<i64> { self.base.exit_code(s) }
+            fn server_port(&self) -> Option<String> { self.base.server_port() }
+            fn http_alive_at(&self) -> Result<Option<f64>, Fault> { self.base.http_alive_at() }
+            fn shutdown(&self) -> Result<(), Fault> { self.base.shutdown() }
+        }
+        let clock = Arc::new(Mutex::new(1000.0));
+        let notes = Arc::new(Notes::default());
+        *notes.watchdog_seconds.lock().unwrap() = Some(30.0);
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let logs_cb = logs.clone();
+        let target = Arc::new(DetailedFake {
+            base: Fake {
+                fatal: Mutex::new(None),
+                last_event_at: Mutex::new(1000.0),
+                awaiting: AtomicBool::new(true),
+                ping_op: true,
+                http_alive_at: Mutex::new(1055.0),
+                shut: Mutex::new(0),
+            },
+            detail: Mutex::new(Some("op=verify_step elapsed=51s active=[id=7* phase=decode prompt=45766 prefilled=45766 gen=512 ctx=131072]".into())),
+        });
+        let c = clock.clone();
+        let dog = Watchdog::new(
+            notes,
+            target,
+            WatchdogOptions {
+                stall_seconds: 50.0,
+                clock: Arc::new(move || *c.lock().unwrap()),
+                proc_state: Arc::new(|_| Ok(Some("S".into()))),
+                check_seconds: CHECK_SECONDS,
+                log: Arc::new(move |line| logs_cb.lock().unwrap().push(line.to_string())),
+            },
+        );
+        *clock.lock().unwrap() = 1055.0;
+        dog.tick().unwrap();
+        let lines = logs.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("engine silent for 55 s (op=verify_step elapsed=51s active=[id=7* phase=decode prompt=45766 prefilled=45766 gen=512 ctx=131072]); the feed to systemd stops"),
+            "got: {}",
+            lines[0]
+        );
     }
 }
