@@ -14,6 +14,7 @@
 #include "../runtime/packed_rows_option.h"
 #include "../runtime/spec_span.h"
 #include "../runtime/sampling_penalty.h"
+#include "../exl3/head_screen_policy.h"
 #include "../runtime/fatal.h"
 #include "../runtime/loop_pass_pool.h"
 #include <algorithm>
@@ -1123,6 +1124,12 @@ class BatchSession {
       }
       if constexpr (requires { engine_.SetPrefillJoin(PrefillJoinSpec{}); }) engine_.SetPrefillJoin(joined->spec);
     }
+    const auto prompt_hint = [&]() {
+      if (!final) return crucible::HeadScreenHint::kGreedy;
+      if (cache_.checkpoint_save && state.options.cache_control != "bypass") return crucible::HeadScreenHint::kExact;
+      return RequestHeadScreenHint(state);
+    }();
+    crucible::ScopedHeadScreenHint prompt_hs(engine_, prompt_hint);
     const auto output = bulk
         ? engine_.Prefill(ids.data() + state.cursor, rows, "", final, decoders.empty() ? nullptr : &between, keep)
         : engine_.Forward(ids.data() + state.cursor, rows, replay, rows);
@@ -1401,6 +1408,7 @@ class BatchSession {
       if (state.spec) {
         engine_.SelectStream(state.slot);
         const double start = Clock();
+        crucible::ScopedHeadScreenHint commit_hs(engine_, RequestHeadScreenHint(state));
         if (const auto greedy = spec_.commit(id, state.last)) {
           const int token = Sample(state, *greedy, 0);
           spec_.packed({id}, {0}, {token});
@@ -1433,6 +1441,9 @@ class BatchSession {
         b_slots.push_back(slot);
       }
       const double start = Clock();
+      auto step_hint = crucible::HeadScreenHint::kGreedy;
+      for (uint64_t bid : b_ids) step_hint = crucible::CombineHeadScreenHint(step_hint, RequestHeadScreenHint(*active_.at(bid)));
+      crucible::ScopedHeadScreenHint step_hs(engine_, step_hint);
       const auto greedy = engine_.ForwardBatch(b_tokens, b_slots);
       if (greedy.size() != b_ids.size()) throw std::runtime_error("engine returned the wrong batch width");
       std::vector<int> output;
@@ -1584,6 +1595,9 @@ class BatchSession {
       rows += int(span.tokens.size());
       spans.push_back(std::move(span));
     }
+    auto verify_hint = check_ ? crucible::HeadScreenHint::kExact : crucible::HeadScreenHint::kGreedy;
+    for (uint64_t vid : ids) verify_hint = crucible::CombineHeadScreenHint(verify_hint, RequestHeadScreenHint(*active_.at(vid)));
+    crucible::ScopedHeadScreenHint verify_hs(engine_, verify_hint);
     const auto greedy = engine_.ForwardVerifySpans(spans);
     if (greedy.size() != size_t(rows)) throw std::runtime_error("engine returned the wrong verify width");
     // Check mode: copy every row now; draft proposals for the next step reuse the logits buffer.
@@ -2602,6 +2616,17 @@ class BatchSession {
                                              replay, guarded, kind, state.id, {}, state.options.tenant,
                                              std::move(outputs), state.cold_plan && replay == 0, addons});
     return true;
+  }
+  static crucible::HeadScreenHint RequestHeadScreenHint(const Request& s) {
+    if (s.options.grammar || s.options.top_logprobs) return crucible::HeadScreenHint::kExact;
+    const auto for_opts = [](const sampling::Options& o) {
+      if (!o.HostDraw()) return crucible::HeadScreenHint::kGreedy;
+      return sampling::CanPenaltyShortlist(o) ? crucible::HeadScreenHint::kTopK : crucible::HeadScreenHint::kExact;
+    };
+    auto hint = for_opts(s.ActiveSampling());
+    if (s.in_thinking && s.options.output_sampling)
+      hint = crucible::CombineHeadScreenHint(hint, for_opts(*s.options.output_sampling));
+    return hint;
   }
   sampling::ShortlistPackets CollectBatchShortlistPackets(const std::vector<uint64_t>& ids) {
     if constexpr (requires { engine_.TargetShortlistPackets(int(ids.size()), 0, sampling::ShortlistRowSpecs{}); }) {

@@ -270,6 +270,7 @@ fn deepseekv41_128g_uma_fit_and_engram_ssd_exclusion() {
     let fp = CheckpointFootprint {
         weights_bytes: weights_text_dspark,
         ple_bytes: engram_ssd_bytes,
+        head_screen_bytes: 0,
         is_qwen4: false,
         is_qwen4_dense: false,
         is_hy4: false,

@@ -32,6 +32,16 @@ const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 
+/// Device footprint (2-bit front-ordered table + scales + workspace) of the EXL3 lm_head screen
+/// matching `engine/exl3/head_screen_policy.h::HeadScreenTotalBytes`.
+pub const fn head_screen_total_bytes(hidden: u64, vocab: u64) -> u64 {
+    let groups = hidden / 64;
+    let weights = vocab * groups * (16 + 2);
+    let n_blocks = vocab / 128;
+    let scratch = 16 * (n_blocks * 4 + 64 * 4 + 64 * 128 * 4 + 64 * 4 * 128 * 4 + 64 * 4 + hidden * 4);
+    weights + scratch
+}
+
 /// K + V bytes per position for QSA KV layouts (`engine/layers/cache_storage.h::KvqLayoutDesc`).
 pub const QSA_KV_FP16_POS_BYTES: u64 = 2048; // 1024 K + 1024 V (512 B/head each)
 pub const QSA_KV_Q8_POS_BYTES: u64 = 1088; // 544 K + 544 V (inline Q8_0-g32, 272 B/head)
@@ -164,6 +174,7 @@ pub struct HostMemory {
 pub struct CheckpointFootprint {
     pub weights_bytes: u64,
     pub ple_bytes: u64,
+    pub head_screen_bytes: u64,
     pub is_qwen4: bool,
     pub is_qwen4_dense: bool,
     pub is_hy4: bool,
@@ -238,7 +249,17 @@ pub(super) fn measure_checkpoint_for_window(
     let kv_layout = KvCacheLayout::resolve(exact.as_deref(), dtype.or(env_kv.as_deref()));
     let pool = std::env::var("CRUCIBLE_QSA_POOL_BF16").unwrap_or_default();
     let span = std::env::var("CRUCIBLE_SPEC_SPAN").unwrap_or_default();
-    measure_storage(checkpoint, compact, window, exact.as_deref() == Some("1"), &pool, kv_layout, pending_rows(&span))
+    let head_screen = std::env::var("CRUCIBLE_HEAD_SCREEN").unwrap_or_default();
+    measure_storage(
+        checkpoint,
+        compact,
+        window,
+        exact.as_deref() == Some("1"),
+        &pool,
+        &head_screen,
+        kv_layout,
+        pending_rows(&span),
+    )
 }
 
 /// Same as [`measure_checkpoint`], with deterministic switches for host tests.
@@ -248,7 +269,7 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = crate::request::default_mtp_window(formats::is_qwen4(checkpoint));
-    measure_storage(checkpoint, compact, window, false, "auto", kv_layout, 8).0
+    measure_storage(checkpoint, compact, window, false, "auto", "auto", kv_layout, 8).0
 }
 
 /// True when `name` is a single or sharded PLE n-gram sidecar (`ngram_embedding.safetensors` or
@@ -301,6 +322,7 @@ fn measure_storage(
     window: i64,
     exact: bool,
     pool: &str,
+    head_screen: &str,
     kv_layout: KvCacheLayout,
     pending_rows: u64,
 ) -> (CheckpointFootprint, SlotStorage) {
@@ -431,9 +453,23 @@ fn measure_storage(
             }
         }
     }
+    let head_screen_on = !exact
+        && head_screen != "0"
+        && exl3
+        && !is_qwen4_dense
+        && !is_hy4
+        && !is_inkling2
+        && !is_glm5next
+        && !is_deepseekv41;
+    let head_screen_bytes = if head_screen_on {
+        head_screen_total_bytes(if is_qwen4 { 2048 } else { 2560 }, 248_320)
+    } else {
+        0
+    };
     let footprint = CheckpointFootprint {
         weights_bytes,
         ple_bytes,
+        head_screen_bytes,
         is_qwen4,
         is_qwen4_dense,
         is_hy4,
@@ -712,6 +748,7 @@ pub(super) fn recommend_with_run(
     let fixed_bytes = ckpt
         .weights_bytes
         .saturating_add(ple_overhead)
+        .saturating_add(ckpt.head_screen_bytes)
         .saturating_add((reserve_mib as u64).saturating_mul(BYTES_PER_MIB));
     let headroom = budget_bytes.saturating_sub(fixed_bytes);
     let slot_bytes = if ckpt.slot_256k_bytes > 0 {
@@ -891,6 +928,7 @@ mod tests {
             mtp_window: 0,
             weights_bytes: 20 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
+            head_screen_bytes: head_screen_total_bytes(2048, 248_320),
             is_qwen4: true,
             is_qwen4_dense: false,
             is_hy4: false,
@@ -906,6 +944,7 @@ mod tests {
             mtp_window: 4096,
             weights_bytes: 70 * BYTES_PER_GIB,
             ple_bytes: 10 * BYTES_PER_GIB,
+            head_screen_bytes: head_screen_total_bytes(2560, 248_320),
             is_qwen4: false,
             is_qwen4_dense: false,
             is_hy4: false,
@@ -921,6 +960,7 @@ mod tests {
             mtp_window: 0,
             weights_bytes: 20 * BYTES_PER_GIB,
             ple_bytes: 0,
+            head_screen_bytes: 0,
             is_qwen4: false,
             is_qwen4_dense: false,
             is_hy4: true,
@@ -944,6 +984,7 @@ mod tests {
             mtp_window: 0,
             weights_bytes: 37 * BYTES_PER_GIB,
             ple_bytes: 20 * BYTES_PER_GIB,
+            head_screen_bytes: 0,
             is_qwen4: true,
             is_qwen4_dense: false,
             is_hy4: false,
@@ -1007,14 +1048,18 @@ mod tests {
         // EXL3: ten trunk layers plus full MTP, with two bytes per pooled key element.
         let fixed = 30 * (32 * 128 * 128 + 64 + 16 * 8192 + 32 * 8 * 258) * 4 + 16 * 8192 * 4;
         assert_eq!(before.slot_256k_bytes, fixed + 11 * (262_144 * 2112 + 8192));
-        assert_eq!(measure_storage(&dir, true, 0, true, "1", KvCacheLayout::Q8, 8).0.slot_256k_bytes, 6_361_869_824);
-        assert_eq!(measure_storage(&dir, true, 0, true, "1", KvCacheLayout::Q8Q4_1, 8).0.slot_256k_bytes, 6_361_869_824);
-        assert_eq!(measure_storage(&dir, true, 4096, false, "0", KvCacheLayout::Fp16, 8).0.slot_256k_bytes, 5_872_217_600);
+        assert_eq!(measure_storage(&dir, true, 0, true, "1", "auto", KvCacheLayout::Q8, 8).0.slot_256k_bytes, 6_361_869_824);
+        assert_eq!(measure_storage(&dir, true, 0, true, "1", "auto", KvCacheLayout::Q8Q4_1, 8).0.slot_256k_bytes, 6_361_869_824);
+        assert_eq!(measure_storage(&dir, true, 4096, false, "0", "auto", KvCacheLayout::Fp16, 8).0.slot_256k_bytes, 5_872_217_600);
+        // Head screen UMA accounting: active on EXL3 Qwen4 unless CRUCIBLE_EXACT=1 or CRUCIBLE_HEAD_SCREEN=0.
+        assert_eq!(before.head_screen_bytes, head_screen_total_bytes(2048, 248_320));
+        assert_eq!(measure_storage(&dir, true, 0, true, "auto", "1", KvCacheLayout::Fp16, 8).0.head_screen_bytes, 0);
+        assert_eq!(measure_storage(&dir, true, 0, false, "auto", "0", KvCacheLayout::Fp16, 8).0.head_screen_bytes, 0);
 
         // Dropping an unindexed 1207 mtp4.safetensors sidecar must add its bytes to weights_bytes.
         fs::write(dir.join("mtp4.safetensors"), vec![0u8; 2048]).unwrap();
         assert_eq!(measure_checkpoint_with_kv(&dir, true, KvCacheLayout::Q8).slot_256k_bytes, 3_409_079_808);
-        assert_eq!(measure_storage(&dir, true, 4096, false, "auto", KvCacheLayout::Q8, 8).0.slot_256k_bytes, 3_149_852_160);
+        assert_eq!(measure_storage(&dir, true, 4096, false, "auto", "auto", KvCacheLayout::Q8, 8).0.slot_256k_bytes, 3_149_852_160);
         // Hybrid Q8/Q4_1 saves 224 B/pos vs Q8 across 11 layers at 256K (616 MiB/slot -> 9.625 GiB at C=16).
         assert_eq!(
             measure_checkpoint_with_kv(&dir, true, KvCacheLayout::Q8Q4_1).slot_256k_bytes,

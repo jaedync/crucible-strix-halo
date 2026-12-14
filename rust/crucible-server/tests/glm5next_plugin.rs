@@ -269,6 +269,7 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
         mtp_window: 4096,
         weights_bytes: weights_101_3g,
         ple_bytes: 0,
+        head_screen_bytes: 0,
         is_qwen4: false,
         is_qwen4_dense: false,
         is_hy4: false,

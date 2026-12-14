@@ -82,6 +82,92 @@ __global__ void __launch_bounds__(kThreads) Collect(const float* __restrict__ lo
     }
   }
 }
+// Single-launch exact shortlist packet selector over sparse rescored 128-token EXL3 blocks (CRUCIBLE_HEAD_SCREEN).
+// One 256-thread workgroup per row: shard i = t + 256*m, exact same k_eff-th shard maximum cutoff,
+// subnormal clamp, NaN/+Inf invalid flag, and tie inclusion as Maxima + Threshold + Collect.
+__global__ void __launch_bounds__(kThreads) SelectRescored(
+    const float* __restrict__ rescored, const int* __restrict__ chosen, int top_b, int vocab,
+    ShortlistRowSpecs specs, ShortlistPacket* __restrict__ out) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(threadIdx.x);
+  const int lane = t & 31;
+  const int k = static_cast<int>(specs.k[row]);
+  if (k == 0) {
+    if (t == 0) {
+      out[row].count = 0;
+      out[row].invalid = 1;
+      out[row].cutoff = INFINITY;
+      out[row].pad = 0;
+    }
+    return;
+  }
+  const int total = top_b * 128;
+  const float* row_vals = rescored + static_cast<size_t>(row) * static_cast<size_t>(total);
+  const int* row_chosen = chosen + static_cast<size_t>(row) * static_cast<size_t>(top_b);
+
+  float best = -INFINITY;
+  int bad = 0;
+  for (int i = t; i < total; i += kThreads) {
+    const int g = row_chosen[i >> 7];
+    if (g < 0) continue;
+    const int tok = g * 128 + (i & 127);
+    if (tok >= vocab) continue;
+    const float v = row_vals[i];
+    if (isnan(v) || v == INFINITY) bad = 1;
+    else best = fmaxf(best, v);
+  }
+  __shared__ float m[kShards];
+  __shared__ float s_cutoff;
+  __shared__ int s_bad;
+  m[t] = best;
+  if (t == 0) {
+    s_bad = 0;
+    out[row].count = 0;
+    out[row].invalid = 0;
+    out[row].pad = 0;
+  }
+  __syncthreads();
+  if (bad) atomicExch(&s_bad, 1);
+
+  const int k_eff = k < 2 ? 2 : k;
+  int rank = 0;
+#pragma unroll 8
+  for (int i = 0; i < kShards; ++i) rank += m[i] > best || (m[i] == best && i < t);
+  if (rank == k_eff - 1) {
+    const float bound = best - specs.margin[row];
+    const float cutoff = fabsf(bound) < 0x1p-126f ? -0x1p-126f : bound;
+    s_cutoff = cutoff;
+    out[row].cutoff = cutoff;
+  }
+  __syncthreads();
+  if (s_bad) {
+    if (t == 0) out[row].invalid = 1;
+    return;
+  }
+  const float floor = s_cutoff;
+  for (int base = 0; base < total; base += kThreads) {
+    const int i = base + t;
+    float v = -INFINITY;
+    int tok = -1;
+    if (i < total) {
+      const int g = row_chosen[i >> 7];
+      if (g >= 0) {
+        const int cand_tok = g * 128 + (i & 127);
+        if (cand_tok < vocab) {
+          tok = cand_tok;
+          v = row_vals[i];
+        }
+      }
+    }
+    const unsigned mask = __ballot(tok >= 0 && v >= floor && isfinite(v));
+    if (!mask) continue;
+    const int start = lane == 0 ? atomicAdd(&out[row].count, __popc(mask)) : 0;
+    const int pos = __shfl(start, 0) + __popc(mask & ((1u << lane) - 1));
+    if ((mask & (1u << lane)) && pos < kShortlistCapacity) {
+      out[row].items[pos] = {tok, v};
+    }
+  }
+}
 }  // namespace shortlist
 
 class GpuShortlist {
@@ -115,6 +201,33 @@ class GpuShortlist {
     Maxima<<<grid, kThreads>>>(logits, stride, vocab, specs, device_->bounds);
     Threshold<<<rows, kThreads>>>(device_->bounds, device_->out, specs);
     Collect<<<grid, kThreads>>>(logits, stride, vocab, mapping, individual, specs, device_->bounds, device_->out);
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipMemcpy(host_.data(), device_->out, size_t(rows) * sizeof(ShortlistPacket), hipMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+      if (specs.k[r] == 0) continue;
+      const ShortlistPacket& p = host_.data()[r];
+      if (p.invalid || p.count < 1 || p.count > kShortlistCapacity) ++fallbacks_;
+      else ++rows_;
+    }
+    return {host_.data(), size_t(rows)};
+  }
+
+  // Select per-row shortlist packets directly from sparse rescored 128-token EXL3 blocks (CRUCIBLE_HEAD_SCREEN).
+  ShortlistPackets SelectRescoredPackets(const float* rescored, const int* chosen, int top_b, int rows, int vocab,
+                                         const ShortlistRowSpecs& specs) {
+    using namespace shortlist;
+    if (!rescored || !chosen || top_b < 2 || rows < 1 || rows > kPackedRows || vocab < 2) return {};
+    int active_rows = 0;
+    for (int r = 0; r < rows; ++r) {
+      if (specs.k[r] == 0) continue;
+      if (int(specs.k[r]) > kShortlistMaxK || vocab <= int(specs.k[r]) ||
+          !std::isfinite(specs.margin[r]) || specs.margin[r] < 0.f)
+        return {};
+      ++active_rows;
+    }
+    if (active_rows == 0) return {};
+    if (!device_) HIP_OK(hipMalloc(&device_, sizeof(Storage)));
+    SelectRescored<<<rows, kThreads>>>(rescored, chosen, top_b, vocab, specs, device_->out);
     HIP_OK(hipGetLastError());
     HIP_OK(hipMemcpy(host_.data(), device_->out, size_t(rows) * sizeof(ShortlistPacket), hipMemcpyDeviceToHost));
     for (int r = 0; r < rows; ++r) {

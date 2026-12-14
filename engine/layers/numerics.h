@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include "../exl3/head_screen_policy.h"
 #include "../exl3/row_policy.h"
 #include "cache_storage.h"
 
@@ -53,6 +54,10 @@ inline void ValidateNumericsSwitches() {
     if (std::string_view(info.name) == "CRUCIBLE_GDN_STATE_BF16") {
       if (!v || !*v || std::string(v) == "0" || std::string(v) == "1") continue;
       throw std::invalid_argument("CRUCIBLE_GDN_STATE_BF16 needs 0 or 1");
+    }
+    if (std::string_view(info.name) == "CRUCIBLE_HEAD_SCREEN") {
+      (void)ResolveHeadScreenMode(v, false);
+      continue;
     }
     if (std::string_view(info.default_value) == "auto") {
       (void)ResolveQsaPoolBf16(v, false, false);
@@ -114,5 +119,12 @@ inline int QsaKvLayoutFromEnv() {
   ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_QSA_KV_QUANT");
   return ResolveQsaKvQuant(raw, NumericsExact());
+}
+// Runtime CRUCIBLE_HEAD_SCREEN resolution: auto/unset/1 enables 2-bit EXL3 lm_head screening in numerics B,
+// 0 disables, and CRUCIBLE_EXACT=1 forces disabled unconditionally while still validating invalid values.
+inline bool HeadScreenFromEnv() {
+  ValidateNumericsSwitches();
+  const char* raw = NumericsEnv("CRUCIBLE_HEAD_SCREEN");
+  return ResolveHeadScreenMode(raw, NumericsExact());
 }
 }  // namespace crucible

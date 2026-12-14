@@ -113,6 +113,11 @@ target_compile_definitions(moe_alpha_norm_test PRIVATE QWEN4_MODEL_TARGET=1)
 target_compile_options(moe_alpha_norm_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME moe_alpha_norm_test COMMAND moe_alpha_norm_test)
 
+add_executable(head_screen_test tests/head_screen_test.cpp)
+target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME head_screen_test COMMAND head_screen_test)
+
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
@@ -372,6 +377,7 @@ add_hip_tu(crucible_hc_kernels            engine/layers/hc_kernels_tu.hip       
 add_hip_tu(crucible_qsa_kernels           engine/layers/qsa_kernels_tu.hip           QSA_TU_OBJ)
 add_hip_tu(crucible_gdn_kernels           engine/layers/gdn_kernels_tu.hip           GDN_TU_OBJ)
 add_hip_tu(crucible_exl3_kernels          engine/exl3/exl3_kernels_tu.hip            EXL3_TU_OBJ)
+add_hip_tu(crucible_head_screen           engine/exl3/head_screen_tu.hip             HEAD_SCREEN_TU_OBJ)
 add_hip_tu(crucible_layers_kernels        engine/layers/layers_kernels_tu.hip        LAYERS_TU_OBJ)
 # The engine core: engine/engine.hip with the C ABI backend (Pillar 2), the CLI entry renamed to CrucibleCliMain.
 add_hip_tu(crucible_engine_ffi            engine/ffi/engine_ffi.hip                  ENGINE_CORE_OBJ)
@@ -413,6 +419,7 @@ set(CRUCIBLE_KERNEL_TU_OBJS
   "${QSA_TU_OBJ}"
   "${GDN_TU_OBJ}"
   "${EXL3_TU_OBJ}"
+  "${HEAD_SCREEN_TU_OBJ}"
   "${LAYERS_TU_OBJ}"
 )
 # The extended ablation kernels (Qwen4 Heretic sidecars, format crucible.ablate.2): Qwen4 only.

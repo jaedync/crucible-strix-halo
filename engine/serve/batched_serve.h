@@ -1566,6 +1566,17 @@ class BatchSpecDecoder : public BatchMtpSlots {
       s.ctoks.erase(s.ctoks.begin(), s.ctoks.begin() + n);
     }
   }
+  static crucible::HeadScreenHint StateHeadScreenHint(const State& s) {
+    if (s.grammar) return crucible::HeadScreenHint::kExact;
+    const auto for_opts = [](const sampling::Options& o) {
+      if (!o.HostDraw()) return crucible::HeadScreenHint::kGreedy;
+      return sampling::CanPenaltyShortlist(o) ? crucible::HeadScreenHint::kTopK : crucible::HeadScreenHint::kExact;
+    };
+    auto hint = for_opts(s.ActiveSampling());
+    if (s.in_thinking && s.output_sampling)
+      hint = crucible::CombineHeadScreenHint(hint, for_opts(*s.output_sampling));
+    return hint;
+  }
   std::optional<int> Commit(State& s, int last) {
     Pending(s, last);
     if (s.replay == 0) return std::nullopt;
@@ -1657,6 +1668,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
       }
     }(engine_);
 #endif
+    crucible::ScopedHeadScreenHint hs_scope(engine_, StateHeadScreenHint(s));
     const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
     auto output = Accept(s, 0, greedy, overlap);
     if (s.resumed && s.proposal.consumed) {

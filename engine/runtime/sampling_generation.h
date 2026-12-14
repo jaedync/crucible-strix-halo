@@ -3,6 +3,7 @@
 #include "generation.h"
 #include "sampling.h"
 #include "sampling_penalty.h"
+#include "../exl3/head_screen_policy.h"
 #include "draft_policy.h"
 #include <optional>
 #include "conversation_resume.h"
@@ -211,8 +212,12 @@ class SampledGeneration {
 
   void Serial() {
     metrics_.Begin();
-    eng_.Forward(&result_.ids.back(), 1, replay_, 1, o_.dump);
     const bool save = o_.conversation && o_.conversation->save;
+    const auto hs_hint = (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling))
+                             ? crucible::HeadScreenHint::kTopK
+                             : crucible::HeadScreenHint::kExact;
+    crucible::ScopedHeadScreenHint hs_scope(eng_, hs_hint);
+    eng_.Forward(&result_.ids.back(), 1, replay_, 1, o_.dump);
     std::optional<int> compact_token;
     if constexpr (requires { eng_.TargetShortlistPackets(1, 0, sampling::ShortlistRowSpecs{}); }) {
       if (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
@@ -326,6 +331,11 @@ class SampledGeneration {
     std::vector<int> input{result_.ids.back()};
     input.insert(input.end(), proposals.ids.begin(), proposals.ids.end());
     metrics_.Begin();
+    const auto hs_hint = (!o_.target_trace && !o_.conversation && sampling::CanPenaltyShortlist(o_.sampling) &&
+                          depth + 1 <= sampling::kShortlistMaxRows)
+                             ? crucible::HeadScreenHint::kTopK
+                             : crucible::HeadScreenHint::kExact;
+    crucible::ScopedHeadScreenHint hs_scope(eng_, hs_hint);
     eng_.Forward(input.data(), depth + 1, replay_, 1);
     // Snapshots and traces need raw logits. Ordinary keyed verification only needs
     // the top-k candidates; on overflow or uncertified row fall back per row.

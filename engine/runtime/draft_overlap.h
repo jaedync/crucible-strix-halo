@@ -26,7 +26,11 @@ class AsyncHead {
   }
 
   void Begin(const Group& source, const float* x, const float* stacks, int R,
-             const crucible::LmHeadLoraDev* lora = nullptr) {
+             const crucible::LmHeadLoraDev* lora = nullptr,
+             const crucible::HeadScreenWeights* screen = nullptr,
+             crucible::HeadScreenHint hint = crucible::HeadScreenHint::kExact) {
+    screen_ws_.active = false;
+    last_R_ = R;
     if (!groups_.count(R)) {
       Group g = source;
       if (g.jobs.size() != 1 || g.jobs[0].S != 1) std::abort();
@@ -43,7 +47,63 @@ class AsyncHead {
     HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
     HIP_OK(hipEventRecord(ready_, 0));
     HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
-    const Group& g = groups_.at(R);
+    const bool use_screen = screen && (!lora || !lora->Valid()) && hint != crucible::HeadScreenHint::kExact &&
+                            R >= 1 && R <= crucible::kHeadScreenMaxRows;
+    if (use_screen) {
+      if (!screen_ws_.maxima) screen_ws_.Init(screen->I(), screen->O());
+      const int top_b = crucible::HeadScreenTopBForHint(hint);
+      screen->Score(x_, xh_, R, top_b, ids_, screen_ws_, stream_);
+      return;
+    }
+    RunExact(groups_.at(R), R, lora, true);
+  }
+
+#ifdef QWEN4_MODEL_TARGET
+  void BeginBf16(const uint16_t* head_bf16, const float* x, const float* stacks, int R,
+                 const crucible::LmHeadLoraDev* lora = nullptr) {
+    screen_ws_.active = false;
+    last_R_ = R;
+    HIP_OK(hipMemcpyAsync(x_, x, sizeof(float) * R * kHidden, hipMemcpyDeviceToDevice, 0));
+    HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
+    HIP_OK(hipEventRecord(ready_, 0));
+    HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
+    qwen4::LaunchBf16Linear(head_bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false,
+                            stream_);
+    if (lora && lora->Valid()) {
+      EnsureLoraMid(lora->rank);
+      crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
+    }
+    ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
+  }
+#endif
+
+  const float* Stacks() const { return stacks_; }
+  const float* Logits() const { return logits_; }
+  bool IsScreened() const { return screen_ws_.active; }
+  const crucible::HeadScreenWorkspace& ScreenWs() const { return screen_ws_; }
+
+  void EnsureFullLogits(const crucible::LmHeadLoraDev* lora = nullptr) {
+    if (!screen_ws_.active) return;
+    RunExact(groups_.at(last_R_), last_R_, lora, false);
+    HIP_OK(hipStreamSynchronize(stream_));
+    screen_ws_.active = false;
+  }
+
+  std::vector<int> Finish(float* stacks, int R) {
+    HIP_OK(hipStreamSynchronize(stream_));
+    HIP_OK(hipMemcpyAsync(stacks, stacks_, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
+    std::vector<int> ids(R);
+    HIP_OK(hipMemcpy(ids.data(), ids_, sizeof(int) * R, hipMemcpyDeviceToHost));
+#if CRUCIBLE_DEBUG_NONFINITE & 1
+    RequireNoNonfiniteSites();
+#endif
+    // These are the target rows of a verification pass, not drafts.
+    sampling::RequireFiniteHeadIds(ids);
+    return ids;
+  }
+
+ private:
+  void RunExact(const Group& g, int R, const crucible::LmHeadLoraDev* lora, bool run_argmax) {
     LinInKernel<<<(g.nin + 7) / 8, 256, 0, stream_>>>(g.d_jobs, g.d_in, g.nin);
     const bool ring_rows = R > 1 && g.d_front != nullptr && g.jobs[0].dst != nullptr && g.aligned_chunk
 #ifndef QWEN4_MODEL_TARGET
@@ -81,43 +141,9 @@ class AsyncHead {
       EnsureLoraMid(lora->rank);
       crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
     }
-    ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
+    if (run_argmax) ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
   }
 
-#ifdef QWEN4_MODEL_TARGET
-  void BeginBf16(const uint16_t* head_bf16, const float* x, const float* stacks, int R,
-                 const crucible::LmHeadLoraDev* lora = nullptr) {
-    HIP_OK(hipMemcpyAsync(x_, x, sizeof(float) * R * kHidden, hipMemcpyDeviceToDevice, 0));
-    HIP_OK(hipMemcpyAsync(stacks_, stacks, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
-    HIP_OK(hipEventRecord(ready_, 0));
-    HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
-    qwen4::LaunchBf16Linear(head_bf16, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr, R, false, false,
-                            stream_);
-    if (lora && lora->Valid()) {
-      EnsureLoraMid(lora->rank);
-      crucible::LaunchLmHeadLoraAdd(*lora, x_, kHidden, logits_, kVocab, lora_mid_, R, stream_);
-    }
-    ArgmaxKernel<<<R, 1024, 0, stream_>>>(logits_, kVocab, ids_);
-  }
-#endif
-
-  const float* Stacks() const { return stacks_; }
-  const float* Logits() const { return logits_; }
-
-  std::vector<int> Finish(float* stacks, int R) {
-    HIP_OK(hipStreamSynchronize(stream_));
-    HIP_OK(hipMemcpyAsync(stacks, stacks_, sizeof(float) * R * kWide, hipMemcpyDeviceToDevice, 0));
-    std::vector<int> ids(R);
-    HIP_OK(hipMemcpy(ids.data(), ids_, sizeof(int) * R, hipMemcpyDeviceToHost));
-#if CRUCIBLE_DEBUG_NONFINITE & 1
-    RequireNoNonfiniteSites();
-#endif
-    // These are the target rows of a verification pass, not drafts.
-    sampling::RequireFiniteHeadIds(ids);
-    return ids;
-  }
-
- private:
   template <int R> void Gemv(const Group& g) {
 #ifdef MODULAR_BUILD
     LaunchLinGemvModular(R, false, true, g.d_front != nullptr, g.d_jobs, g.d_items, g.nitems, g.lds, stream_);
@@ -167,4 +193,6 @@ class AsyncHead {
   int* ids_;
   hipStream_t stream_;
   hipEvent_t ready_;
+  crucible::HeadScreenWorkspace screen_ws_;
+  int last_R_ = 0;
 };

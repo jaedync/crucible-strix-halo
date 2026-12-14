@@ -153,6 +153,7 @@
           sub_t.reserve(idxs.size()); sub_s.reserve(idxs.size());
           for (size_t idx : idxs) { sub_t.push_back(tokens[idx]); sub_s.push_back(streams[idx]); }
           const auto sub_out = ForwardBatch(sub_t, sub_s, dump);
+          EnsureFullTargetLogits();
           for (size_t k = 0; k < idxs.size(); ++k) {
             const size_t dst = idxs[k];
             out[dst] = sub_out[k];
