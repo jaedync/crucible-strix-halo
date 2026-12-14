@@ -1786,8 +1786,10 @@ class Engine {
       if (site.kind == AblationKind::kAttnIn) abl_attn_in_[site.layer] = true;
     }
     bool moe_ys = false;
-    for (int l = 0; l < kLayers; ++l) {
-      if (!moe_routed_site[l] && !moe_shexp_site[l]) continue;
+    for (const AblationSite& site : set.sites) {
+      if ((site.kind != AblationKind::kRouted && site.kind != AblationKind::kShexp) || abl_moe_ext_[site.layer])
+        continue;
+      const int l = site.layer;
       const int rr = abl_moe_routed_rank_[l];
       const int sr = abl_moe_shexp_rank_[l];
       const bool use_r2 = (rr > 1 || sr > 1);
