@@ -333,6 +333,7 @@ __device__ __forceinline__ void DFlashBlockArgmax(float& v, int& id, float* sv, 
 }
 
 // Stage 1: grid (kDFlashTopKChunks, rows), 256 threads. Top-k of logits[row][chunk] by k argmax passes.
+// Caches up to 25 floats/thread in registers (covers 204,800 vocab at 32 chunks) for 1 global read instead of k.
 // tmp layout [row][chunk][k]. k <= kDFlashMaxTopK, n = unpadded vocab.
 __global__ void __launch_bounds__(256) DFlashTopKChunkKernel(const float* __restrict__ logits, int stride, int n,
                                                              int k, int* __restrict__ tmp_ids,
@@ -343,17 +344,41 @@ __global__ void __launch_bounds__(256) DFlashTopKChunkKernel(const float* __rest
   const int chunk = (n + kDFlashTopKChunks - 1) / kDFlashTopKChunks;
   const int begin = ch * chunk, end = min(n, begin + chunk);
   const float* row = logits + size_t(r) * stride;
+  constexpr int kRegCap = 25;
+  const int span = end - begin;
+  const bool use_reg = span <= kRegCap * 256;
+  float rvals[kRegCap];
+  if (use_reg) {
+#pragma unroll
+    for (int t = 0; t < kRegCap; ++t) {
+      const int i = begin + t * 256 + int(threadIdx.x);
+      rvals[t] = (i < end) ? row[i] : -INFINITY;
+    }
+  }
   float prev_v = INFINITY;
   int prev_id = -1;
   bool have_prev = false;
   for (int j = 0; j < k; ++j) {
     float bv = -INFINITY;
     int bid = -1;
-    for (int i = begin + int(threadIdx.x); i < end && (!have_prev || prev_id >= 0); i += 256) {
-      const float v = row[i];
-      // Strictly after the previous winner in (value desc, id asc) order.
-      const bool after = !have_prev || v < prev_v || (v == prev_v && i > prev_id);
-      if (after && DFlashBetter(v, i, bv, bid)) bv = v, bid = i;
+    if (!have_prev || prev_id >= 0) {
+      if (use_reg) {
+#pragma unroll
+        for (int t = 0; t < kRegCap; ++t) {
+          const int i = begin + t * 256 + int(threadIdx.x);
+          if (i < end) {
+            const float v = rvals[t];
+            const bool after = !have_prev || v < prev_v || (v == prev_v && i > prev_id);
+            if (after && DFlashBetter(v, i, bv, bid)) bv = v, bid = i;
+          }
+        }
+      } else {
+        for (int i = begin + int(threadIdx.x); i < end; i += 256) {
+          const float v = row[i];
+          const bool after = !have_prev || v < prev_v || (v == prev_v && i > prev_id);
+          if (after && DFlashBetter(v, i, bv, bid)) bv = v, bid = i;
+        }
+      }
     }
     DFlashBlockArgmax(bv, bid, sv, si);
     if (threadIdx.x == 0) {
@@ -502,9 +527,11 @@ __global__ void __launch_bounds__(32) DFlashWalkKernel(const float* __restrict__
 
 // ---- Host launch helpers -----------------------------------------------------------------------------
 
-// The draft block has eight rows. Partition K across eight waves to keep enough blocks
-// active even for a narrow projection. Each lane reads half a weight fragment once.
-__global__ void __launch_bounds__(256) DFlashWmma16Kernel(
+// Multi-row BF16 WMMA projection for DFlash2 (RM = 1: 16 rows, RM = 2: 32 rows, RM = 4: 64 rows).
+// Reads each 16x16 BF16 weight tile ONCE across all RM*16 rows, reusing the same 8 KiB LDS partial
+// buffer across RM output waves (0 spills, 4x fewer DRAM weight reads on B=8 batched DFlash2).
+template <int RM>
+__global__ void __launch_bounds__(256) DFlashWmmaKernel(
     const float* __restrict__ x, int rows, const uint16_t* __restrict__ w,
     int out_dim, int in_dim, float* __restrict__ out) {
   using B16 = short __attribute__((ext_vector_type(16)));
@@ -512,13 +539,12 @@ __global__ void __launch_bounds__(256) DFlashWmma16Kernel(
   using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int half = lane >> 4, i = lane & 15;
-  const int row = blockIdx.y * 16 + i, col = blockIdx.x * 16 + i;
+  const int row0 = blockIdx.y * (RM * 16), col = blockIdx.x * 16 + i;
   const uint16_t* w_base = w + size_t(blockIdx.x * 16) * size_t(in_dim);
   const __amdgpu_buffer_rsrc_t w_rsrc =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(w_base), short(0), 16 * in_dim * 2, 0x31004000);
   const uint32_t w_row_off = uint32_t(i) * uint32_t(in_dim) * 2u;
-  // 2-stage software prefetch on LoadNT weights hides DRAM latency behind shfl + x conversion + WMMA (bit-exact).
-  F8 acc = {};
+  F8 acc[RM] = {};
   const int k0 = 16 * wave;
   if (k0 < in_dim) {
     U32x4 packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k0 + half * 8) * 2u, 0, 4);
@@ -528,7 +554,7 @@ __global__ void __launch_bounds__(256) DFlashWmma16Kernel(
       if (k_next < in_dim) {
         packed = __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, w_row_off + uint32_t(k_next + half * 8) * 2u, 0, 4);
       }
-      B16 a = {}, b = {};
+      B16 b = {};
       const uint32_t words[] = {cur_w[0], cur_w[1], cur_w[2], cur_w[3]};
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -537,35 +563,54 @@ __global__ void __launch_bounds__(256) DFlashWmma16Kernel(
         b[2 * j] = short(lo); b[2 * j + 1] = short(lo >> 16);
         b[2 * j + 8] = short(hi); b[2 * j + 9] = short(hi >> 16);
       }
-      if (row < rows) {
-        const float4* x4 = reinterpret_cast<const float4*>(x + size_t(row) * in_dim + k);
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          const float4 xv = x4[q];
-          a[4 * q + 0] = short(__float_as_uint(xv.x) >> 16);
-          a[4 * q + 1] = short(__float_as_uint(xv.y) >> 16);
-          a[4 * q + 2] = short(__float_as_uint(xv.z) >> 16);
-          a[4 * q + 3] = short(__float_as_uint(xv.w) >> 16);
+      for (int rm = 0; rm < RM; ++rm) {
+        const int r = row0 + rm * 16 + i;
+        if (rm == 0 || row0 + rm * 16 < rows) {
+          B16 a = {};
+          if (r < rows) {
+            const float4* x4 = reinterpret_cast<const float4*>(x + size_t(r) * in_dim + k);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              const float4 xv = x4[q];
+              a[4 * q + 0] = short(__float_as_uint(xv.x) >> 16);
+              a[4 * q + 1] = short(__float_as_uint(xv.y) >> 16);
+              a[4 * q + 2] = short(__float_as_uint(xv.z) >> 16);
+              a[4 * q + 3] = short(__float_as_uint(xv.w) >> 16);
+            }
+          }
+          acc[rm] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[rm]);
         }
       }
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
     }
   }
   __shared__ float partial[8][8][32];
 #pragma unroll
-  for (int j = 0; j < 8; ++j) partial[wave][j][lane] = acc[j];
-  __syncthreads();
-  const int r = blockIdx.y * 16 + 2 * wave + half;
-  if (r >= rows) return;
-  float sum = 0;
+  for (int rm = 0; rm < RM; ++rm) {
+    if (row0 + rm * 16 >= rows) break;
+    if (rm > 0) __syncthreads();
 #pragma unroll
-  for (int p = 0; p < 8; ++p) sum += partial[p][wave][lane];
-  out[size_t(r) * out_dim + col] = DFlashRoundBf16(sum);
+    for (int j = 0; j < 8; ++j) partial[wave][j][lane] = acc[rm][j];
+    __syncthreads();
+    const int r = row0 + rm * 16 + 2 * wave + half;
+    if (r < rows) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int p = 0; p < 8; ++p) sum += partial[p][wave][lane];
+      out[size_t(r) * out_dim + col] = DFlashRoundBf16(sum);
+    }
+  }
 }
 
 inline void LaunchDFlashWmma(const float* x, int rows, const uint16_t* w, int out_dim, int in_dim, float* out,
                              hipStream_t stream) {
-  DFlashWmma16Kernel<<<dim3(out_dim / 16, (rows + 15) / 16), 256, 0, stream>>>(x, rows, w, out_dim, in_dim, out);
+  if (rows > 32) {
+    DFlashWmmaKernel<4><<<dim3(out_dim / 16, (rows + 63) / 64), 256, 0, stream>>>(x, rows, w, out_dim, in_dim, out);
+  } else if (rows > 16) {
+    DFlashWmmaKernel<2><<<dim3(out_dim / 16, (rows + 31) / 32), 256, 0, stream>>>(x, rows, w, out_dim, in_dim, out);
+  } else {
+    DFlashWmmaKernel<1><<<dim3(out_dim / 16, (rows + 15) / 16), 256, 0, stream>>>(x, rows, w, out_dim, in_dim, out);
+  }
   HIP_OK(hipGetLastError());
 }
 
@@ -580,6 +625,301 @@ inline void LaunchDFlashLinear(const float* x, int rows, const uint16_t* w, int 
                                                                   out + size_t(r0) * out_dim, out_dim);
   }
   HIP_OK(hipGetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// Multi-stream batched DFlash 2 kernels (B = 1..8 independent draft streams)
+// ---------------------------------------------------------------------------
+struct DFlashBatchMeta8 {
+  int pos[kDFlashMaxSlotBatch];
+  int ctx_rows[kDFlashMaxSlotBatch];
+  int anchor[kDFlashMaxSlotBatch];
+  float temperature[kDFlashMaxSlotBatch];
+  uint64_t seed[kDFlashMaxSlotBatch];
+};
+
+struct DFlashBatchRings8 {
+  const uint16_t* k[kDFlashMaxSlotBatch];
+  const uint16_t* v[kDFlashMaxSlotBatch];
+};
+
+struct DFlashBatchWriteRings8 {
+  uint16_t* k[kDFlashMaxSlotBatch];
+  uint16_t* v[kDFlashMaxSlotBatch];
+};
+
+__global__ void __launch_bounds__(256) DFlashConvBatchKernel(
+    const float* __restrict__ x, const float* __restrict__ proj, const uint16_t* __restrict__ base,
+    int side, int d, int taps, int group_size, int blk_size, float* __restrict__ y) {
+  const int row = int(blockIdx.y);
+  const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+  if (c >= d) return;
+  const int b = row / blk_size;
+  const int t = row - b * blk_size;
+  const int row0 = b * blk_size;
+  const int groups = d / group_size, nc = 2 * taps * groups, grp = c / group_size;
+  float acc = 0.0f;
+  for (int tap = 0; tap < taps && tap <= t; ++tap) {
+    const float delta = DFlashRoundBf16(proj[size_t(row) * nc + side * taps * groups + tap * groups + grp]);
+    acc += (DFlashBf16ToF32(base[size_t(side * taps + tap) * d + c]) + delta) * x[size_t(row0 + t - tap) * d + c];
+  }
+  y[size_t(row) * d + c] = DFlashRoundBf16(acc);
+}
+
+__global__ void __launch_bounds__(256) DFlashConvFinishAddNormBatchKernel(
+    const float* __restrict__ x, const float* __restrict__ proj, const uint16_t* __restrict__ base,
+    float* __restrict__ residual, const uint16_t* __restrict__ norm_w, int d, int taps, int group_size, float eps,
+    int blk_size, int row_begin, float* __restrict__ y_norm) {
+  __shared__ float smem[8];
+  const int out_row = int(blockIdx.x);
+  const int per = blk_size - row_begin;
+  const int b = out_row / per;
+  const int t = (out_row - b * per) + row_begin;
+  const int row0 = b * blk_size;
+  const int row = row0 + t;
+  const int groups = d / group_size, nc = 2 * taps * groups;
+  float vals[kDFlashNormPer];
+  float ss = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kDFlashNormPer; ++k) {
+    const int c = k * 256 + int(threadIdx.x);
+    vals[k] = 0.0f;
+    if (c < d) {
+      const int grp = c / group_size;
+      float acc = 0.0f;
+      for (int tap = 0; tap < taps && tap <= t; ++tap) {
+        const float delta = DFlashRoundBf16(proj[size_t(row) * nc + taps * groups + tap * groups + grp]);
+        acc += (DFlashBf16ToF32(base[size_t(taps + tap) * d + c]) + delta) * x[size_t(row0 + t - tap) * d + c];
+      }
+      const float s = DFlashRoundBf16(DFlashRoundBf16(acc) + residual[size_t(row) * d + c]);
+      residual[size_t(row) * d + c] = s;
+      vals[k] = s;
+      ss += s * s;
+    }
+  }
+  const float inv = rsqrtf(DFlashBlockSum256(ss, smem) / float(d) + eps);
+#pragma unroll
+  for (int k = 0; k < kDFlashNormPer; ++k) {
+    const int c = k * 256 + int(threadIdx.x);
+    if (c < d) y_norm[size_t(out_row) * d + c] = DFlashRoundBf16(vals[k] * inv * DFlashBf16ToF32(norm_w[c]));
+  }
+}
+
+__global__ void __launch_bounds__(64) DFlashBlockQkNormRopeBatchKernel(
+    float* __restrict__ q, float* __restrict__ k, const uint16_t* __restrict__ qn, const uint16_t* __restrict__ kn,
+    int q_heads, int kv_heads, int head_dim, float eps, float theta, int blk_size, DFlashBatchMeta8 meta) {
+  __shared__ float smem[2];
+  const int bh = int(blockIdx.x), row = int(blockIdx.y), i = int(threadIdx.x), half = head_dim / 2;
+  const int b = row / blk_size, t = row - b * blk_size;
+  const bool is_k = bh >= q_heads;
+  const int h = is_k ? bh - q_heads : bh;
+  float* p = is_k ? k + (size_t(row) * kv_heads + h) * head_dim : q + (size_t(row) * q_heads + h) * head_dim;
+  const bool live = i < half;
+  float a = live ? p[i] : 0.0f, bval = live ? p[i + half] : 0.0f;
+  DFlashHeadNormRopeDev(a, bval, live, is_k ? kn : qn, i, half, head_dim, eps, theta, meta.pos[b] + t, smem);
+  if (live) {
+    p[i] = DFlashRoundBf16(a);
+    p[i + half] = DFlashRoundBf16(bval);
+  }
+}
+
+__global__ void __launch_bounds__(32) DFlashBlockAttnBatchKernel(
+    const float* __restrict__ q, DFlashBatchRings8 rings,
+    const float* __restrict__ kb, const float* __restrict__ vb,
+    int q_heads, int kv_heads, int head_dim, int blk_size, int window, DFlashBatchMeta8 meta,
+    float* __restrict__ out) {
+  const int qh = int(blockIdx.x), row = int(blockIdx.y), lane = int(threadIdx.x);
+  const int b = row / blk_size, r = row - b * blk_size;
+  const int row0 = b * blk_size;
+  const int pos = meta.pos[b], ctx_rows = meta.ctx_rows[b];
+  const uint16_t* k_ring = rings.k[b];
+  const uint16_t* v_ring = rings.v[b];
+  const int kvh = qh / (q_heads / kv_heads), kvd = kv_heads * head_dim;
+  const int per = head_dim / 32;  // 1..4 (4 for Mini head_dim=128)
+  const float scale = rsqrtf(float(head_dim));
+  float qv[4], acc[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    qv[j] = j < per ? q[(size_t(row) * q_heads + qh) * head_dim + lane * per + j] : 0.0f;
+    acc[j] = 0.0f;
+  }
+  float m = -INFINITY, l = 0.0f;
+  auto step = [&](float dot_part, const float* vv) {
+    const float s = WaveSum(dot_part) * scale;
+    const float m_new = fmaxf(m, s);
+    const float alpha = l > 0.0f ? __expf(m - m_new) : 0.0f;
+    const float beta = __expf(s - m_new);
+    l = fmaf(l, alpha, beta);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = fmaf(acc[j], alpha, beta * vv[j]);
+    m = m_new;
+  };
+  const int first = max(pos - ctx_rows, pos + r - window + 1);
+  if (per == 4) {
+    for (int p = first; p < pos; ++p) {
+      const size_t off = size_t(p % window) * kvd + size_t(kvh) * head_dim + size_t(lane) * 4;
+      const uint2 kp = *reinterpret_cast<const uint2*>(k_ring + off);
+      const uint2 vp = *reinterpret_cast<const uint2*>(v_ring + off);
+      const float k0 = __uint_as_float(kp.x << 16), k1 = __uint_as_float(kp.x & 0xFFFF0000u);
+      const float k2 = __uint_as_float(kp.y << 16), k3 = __uint_as_float(kp.y & 0xFFFF0000u);
+      const float vv[4] = {__uint_as_float(vp.x << 16), __uint_as_float(vp.x & 0xFFFF0000u),
+                           __uint_as_float(vp.y << 16), __uint_as_float(vp.y & 0xFFFF0000u)};
+      step(qv[0] * k0 + qv[1] * k1 + qv[2] * k2 + qv[3] * k3, vv);
+    }
+    for (int jrow = 0; jrow < blk_size; ++jrow) {
+      const size_t off = size_t(row0 + jrow) * kvd + size_t(kvh) * head_dim + size_t(lane) * 4;
+      const float4 kf = *reinterpret_cast<const float4*>(kb + off);
+      const float4 vf = *reinterpret_cast<const float4*>(vb + off);
+      const float vv[4] = {vf.x, vf.y, vf.z, vf.w};
+      step(qv[0] * kf.x + qv[1] * kf.y + qv[2] * kf.z + qv[3] * kf.w, vv);
+    }
+  } else {
+    for (int p = first; p < pos; ++p) {
+      const size_t off = size_t(p % window) * kvd + size_t(kvh) * head_dim + size_t(lane) * per;
+      float d = 0.0f, vv[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const bool on = j < per;
+        d += on ? qv[j] * DFlashBf16ToF32(k_ring[off + j]) : 0.0f;
+        vv[j] = on ? DFlashBf16ToF32(v_ring[off + j]) : 0.0f;
+      }
+      step(d, vv);
+    }
+    for (int jrow = 0; jrow < blk_size; ++jrow) {
+      const size_t off = size_t(row0 + jrow) * kvd + size_t(kvh) * head_dim + size_t(lane) * per;
+      float d = 0.0f, vv[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const bool on = j < per;
+        d += on ? qv[j] * kb[off + j] : 0.0f;
+        vv[j] = on ? vb[off + j] : 0.0f;
+      }
+      step(d, vv);
+    }
+  }
+  const float inv_l = 1.0f / l;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (j < per) out[(size_t(row) * q_heads + qh) * head_dim + lane * per + j] = DFlashRoundBf16(acc[j] * inv_l);
+  }
+}
+
+__global__ void __launch_bounds__(256) DFlashLatticeBatchKernel(
+    const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb,
+    const float* __restrict__ hproj, const int* __restrict__ cand_ids,
+    const float* __restrict__ unary, DFlashBatchMeta8 meta, int proposals, int k,
+    int rank, float cap, float* __restrict__ scores) {
+  __shared__ float smem[8];
+  const int p = int(blockIdx.x), row = int(blockIdx.y), t = int(threadIdx.x);
+  const int b = row / proposals, e = row - b * proposals;
+  const int pred_raw = (e == 0) ? meta.anchor[b] : cand_ids[(row - 1) * k + p];
+  const int pred = pred_raw >= 0 ? pred_raw : 0;
+  const float ph = t < rank ? DFlashRoundBf16(DFlashBf16ToF32(pred_cb[size_t(pred) * rank + t]) *
+                                              hproj[size_t(row) * rank + t])
+                            : 0.0f;
+  for (int c = 0; c < k; ++c) {
+    const int cid_raw = cand_ids[row * k + c];
+    const int cid = cid_raw >= 0 ? cid_raw : 0;
+    const float part = t < rank ? ph * DFlashBf16ToF32(succ_cb[size_t(cid) * rank + t]) : 0.0f;
+    const float dot = DFlashBlockSum256(part, smem);
+    if (t == 0) {
+      scores[(size_t(row) * k + p) * k + c] = DFlashSoftcap(unary[row * k + c] + DFlashRoundBf16(dot), cap);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(32) DFlashWalkBatchKernel(
+    const float* __restrict__ scores, const int* __restrict__ cand_ids, int proposals, int k,
+    DFlashBatchMeta8 meta, int* __restrict__ path, int* __restrict__ tokens, float* __restrict__ q) {
+  const int b = int(blockIdx.x);
+  const int lane = int(threadIdx.x);
+  const float temperature = meta.temperature[b];
+  const uint64_t seed = meta.seed[b];
+  const uint64_t position = uint64_t(meta.pos[b]) + 1u;
+  const float* sc_b = scores + size_t(b) * size_t(proposals) * size_t(k) * size_t(k);
+  const int* cand_b = cand_ids + size_t(b) * size_t(proposals) * size_t(k);
+  int* path_b = path + size_t(b) * size_t(proposals);
+  int* tok_b = tokens + size_t(b) * size_t(proposals);
+  float* q_b = q + size_t(b) * size_t(proposals) * size_t(k);
+  int prev = 0;
+  if (temperature > 0.0f) {
+    for (int e = 0; e < proposals; ++e) {
+      const int id = lane < k ? cand_b[e * k + lane] : INT_MAX;
+      const auto u = crucible::sampling::KeyedUniform(seed, position + uint64_t(e), id);
+      const float logit = lane < k ? sc_b[(size_t(e) * k + prev) * k + lane] : -INFINITY;
+      float mx = logit;
+      for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor(mx, d));
+      const float weight = expf((logit - mx) / temperature);
+      float sum = weight;
+      for (int d = 16; d; d >>= 1) sum += __shfl_xor(sum, d);
+      if (lane < k) q_b[e * k + lane] = weight / sum;
+      double rate = double(weight) / -log(u);
+      int winner = id, rank = lane;
+      for (int d = 16; d; d >>= 1) {
+        const double other = __shfl_xor(rate, d);
+        const int token = __shfl_xor(winner, d), index = __shfl_xor(rank, d);
+        if (other > rate || (other == rate && token < winner)) {
+          rate = other;
+          winner = token;
+          rank = index;
+        }
+      }
+      prev = rank;
+      if (!lane) {
+        path_b[e] = rank;
+        tok_b[e] = winner;
+      }
+    }
+  } else if (lane == 0) {
+    for (int e = 0; e < proposals; ++e) {
+      const float* s = sc_b + (size_t(e) * k + prev) * k;
+      int idx = 0;
+      for (int c = 1; c < k; ++c) {
+        if (s[c] > s[idx]) idx = c;
+      }
+      path_b[e] = idx;
+      tok_b[e] = cand_b[e * k + idx];
+      prev = idx;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) DFlashGatherTapsBatchKernel(
+    const float* __restrict__ src_taps, const int* __restrict__ src_rows, int feat_width, float* __restrict__ dst_taps) {
+  const int m = int(blockIdx.x);
+  const float* src = src_taps + size_t(src_rows[m]) * size_t(feat_width);
+  float* dst = dst_taps + size_t(m) * size_t(feat_width);
+  const bool aligned16 = ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0;
+  if (aligned16 && (feat_width & 3) == 0) {
+    const int n4 = feat_width >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = int(threadIdx.x); i < n4; i += 256) d4[i] = s4[i];
+  } else {
+    for (int i = int(threadIdx.x); i < feat_width; i += 256) dst[i] = src[i];
+  }
+}
+
+__global__ void __launch_bounds__(64) DFlashCtxKvWriteBatchKernel(
+    const float* __restrict__ k_in, const float* __restrict__ v_in, const uint16_t* __restrict__ kn,
+    int kv_heads, int head_dim, float eps, float theta, int window,
+    const int* __restrict__ dst_slot, const int* __restrict__ dst_pos,
+    DFlashBatchWriteRings8 rings) {
+  __shared__ float smem[2];
+  const int h = int(blockIdx.x), r = int(blockIdx.y), i = int(threadIdx.x), half = head_dim / 2, kvd = kv_heads * head_dim;
+  const bool live = i < half;
+  const float* kr = k_in + size_t(r) * kvd + size_t(h) * head_dim;
+  const float* vr = v_in + size_t(r) * kvd + size_t(h) * head_dim;
+  float a = live ? kr[i] : 0.0f, bval = live ? kr[i + half] : 0.0f;
+  const int pos = dst_pos[r];
+  DFlashHeadNormRopeDev(a, bval, live, kn, i, half, head_dim, eps, theta, pos, smem);
+  if (!live) return;
+  const int slot = dst_slot[r];
+  const size_t off = size_t(pos % window) * kvd + size_t(h) * head_dim;
+  rings.k[slot][off + i] = DFlashF32ToBf16(a);
+  rings.k[slot][off + i + half] = DFlashF32ToBf16(bval);
+  rings.v[slot][off + i] = DFlashF32ToBf16(vr[i]);
+  rings.v[slot][off + i + half] = DFlashF32ToBf16(vr[i + half]);
 }
 
 }  // namespace crucible::inkling2

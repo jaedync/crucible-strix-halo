@@ -4,6 +4,7 @@
 #include "../../engine/model/inkling2/gpu_forward_graph.h"
 #include "../../engine/model/inkling2/gpu_mtp_kernels.h"
 #include "../../engine/model/inkling2/gpu_slot_batch.h"
+#include "../../engine/runtime/sampling.h"
 #include "pack_fixture.h"
 
 #include <memory>
@@ -274,6 +275,107 @@ void TestUpload(const fs::path& dir, bool hybrid) {
     assert(rel_l2 < 2e-2 && max_abs < 0.25f);
     std::printf("PASS: End-to-end EXL3 prefill parity (n_tokens=%d, WMMA128 vs R=1) rel_l2=%.3e max_abs=%.3e\n",
                 kWideN, rel_l2, max_abs);
+
+    // Inline verify staging (single-stream under CRUCIBLE_EXACT=1) + Batched Multi-Stream Verify
+    // (B = 2, 4, 8; kv_rows = 2, 5, 8; mixed starting positions; CommitVerifyPrefix + next AR token parity).
+    {
+      const char* prev_exact = std::getenv("CRUCIBLE_EXACT");
+      const std::string saved_exact = prev_exact ? prev_exact : "";
+      const bool had_exact = (prev_exact != nullptr);
+      auto restore_exact = [&]() {
+        if (had_exact) setenv("CRUCIBLE_EXACT", saved_exact.c_str(), 1);
+        else unsetenv("CRUCIBLE_EXACT");
+      };
+      setenv("CRUCIBLE_EXACT", "1", 1);
+      ink::Inkling2DeviceState st_ver(g, g.max_context), st_ref(g, g.max_context);
+      ink::Inkling2VerifyStaging stg(g, 8);
+      const std::vector<int> pfx{7, 3, 6};
+      (void)ink::ForwardTokensGpu(dw, pfx, st_ver, wide_ws, true);
+      (void)ink::ForwardTokensGpu(dw, pfx, st_ref, wide_ws, true);
+      const std::vector<int> ver_toks{9, 1, 4, 7, 3};
+      const auto ver_l = ink::ForwardTokensGpu(dw, ver_toks, st_ver, wide_ws, true, nullptr, nullptr,
+                                               ink::ForwardLogitsMode::kAllRows, ~0ULL, nullptr, &stg);
+      ink::CommitVerifyPrefix(st_ver, stg, 3, nullptr);
+      const auto post_ver = ink::ForwardTokensGpu(dw, {5}, st_ver, wide_ws, true);
+      std::vector<float> ref_l;
+      for (int i = 0; i < 5; ++i) {
+        const auto row = ink::ForwardTokensGpu(dw, {ver_toks[size_t(i)]}, st_ref, wide_ws, true);
+        ref_l.insert(ref_l.end(), row.begin(), row.end());
+      }
+      assert(std::memcmp(ver_l.data(), ref_l.data(), ver_l.size() * sizeof(float)) == 0);
+      // Re-run serial ref committing only 3 tokens then token 5.
+      ink::Inkling2DeviceState st_ref3(g, g.max_context);
+      (void)ink::ForwardTokensGpu(dw, pfx, st_ref3, wide_ws, true);
+      for (int i = 0; i < 3; ++i) (void)ink::ForwardTokensGpu(dw, {ver_toks[size_t(i)]}, st_ref3, wide_ws, true);
+      const auto post_ref = ink::ForwardTokensGpu(dw, {5}, st_ref3, wide_ws, true);
+      assert(st_ver.pos == st_ref3.pos && std::memcmp(post_ver.data(), post_ref.data(), post_ver.size() * sizeof(float)) == 0);
+      unsetenv("CRUCIBLE_EXACT");
+
+      // Multi-slot batched verify (B = 4, kv_rows = 5 and B = 8, kv_rows = 8) vs serial verify.
+      for (auto [B, kv_rows] : std::vector<std::pair<int, int>>{{4, 5}, {8, 8}}) {
+        const int n_tot = B * kv_rows;
+        ink::Inkling2DeviceWorkspace vws(g, n_tot, n_tot);
+        std::vector<std::unique_ptr<ink::Inkling2DeviceState>> b_st, s_st;
+        std::vector<std::unique_ptr<ink::Inkling2VerifyStaging>> b_stg, s_stg;
+        std::vector<ink::Inkling2DeviceState*> b_st_p;
+        std::vector<ink::Inkling2VerifyStaging*> b_stg_p;
+        const int lens[8] = {0, 2, 5, 1, 4, 6, 3, 7};
+        const int keeps[8] = {1, 3, 5, 2, 4, 5, 2, 3};
+        std::vector<int> vtoks(static_cast<size_t>(n_tot));
+        for (int b = 0; b < B; ++b) {
+          b_st.push_back(std::make_unique<ink::Inkling2DeviceState>(g, g.max_context));
+          s_st.push_back(std::make_unique<ink::Inkling2DeviceState>(g, g.max_context));
+          b_stg.push_back(std::make_unique<ink::Inkling2VerifyStaging>(g, 8));
+          s_stg.push_back(std::make_unique<ink::Inkling2VerifyStaging>(g, 8));
+          b_st_p.push_back(b_st.back().get());
+          b_stg_p.push_back(b_stg.back().get());
+          if (lens[b] > 0) {
+            std::vector<int> hp(prompt.begin(), prompt.begin() + lens[b]);
+            (void)ink::ForwardTokensGpu(dw, hp, *b_st.back(), vws, true);
+            (void)ink::ForwardTokensGpu(dw, hp, *s_st.back(), vws, true);
+          }
+          for (int t = 0; t < kv_rows; ++t) {
+            vtoks[size_t(b * kv_rows + t)] = prompt[size_t(b * 3 + t) % prompt.size()];
+          }
+        }
+        ink::ForwardVerifySlotBatchOnDevice(dw, vtoks, b_st_p, b_stg_p, kv_rows, vws, true, nullptr);
+        HIP_OK(hipDeviceSynchronize());
+        const int ustride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
+        std::vector<float> got_all(size_t(n_tot) * size_t(g.unpadded_vocab));
+        HIP_OK(hipMemcpy2D(got_all.data(), size_t(g.unpadded_vocab) * sizeof(float), vws.logits,
+                           size_t(ustride) * sizeof(float), size_t(g.unpadded_vocab) * sizeof(float),
+                           size_t(n_tot), hipMemcpyDeviceToHost));
+        double d2 = 0.0, r2 = 0.0;
+        for (int b = 0; b < B; ++b) {
+          std::vector<int> sub_t(vtoks.begin() + long(b * kv_rows), vtoks.begin() + long((b + 1) * kv_rows));
+          const auto ref_sub = ink::ForwardTokensGpu(dw, sub_t, *s_st[b], vws, true, nullptr, nullptr,
+                                                     ink::ForwardLogitsMode::kAllRows, ~0ULL, nullptr, s_stg[b].get());
+          for (size_t i = 0; i < ref_sub.size(); ++i) {
+            const float gv = got_all[size_t(b * kv_rows) * size_t(g.unpadded_vocab) + i];
+            assert(std::isfinite(gv) && std::isfinite(ref_sub[i]));
+            const double df = double(gv) - double(ref_sub[i]);
+            d2 += df * df;
+            r2 += double(ref_sub[i]) * double(ref_sub[i]);
+          }
+          const int keep = std::min(keeps[b], kv_rows);
+          ink::CommitVerifyPrefix(*b_st[b], *b_stg[b], keep, nullptr);
+          ink::CommitVerifyPrefix(*s_st[b], *s_stg[b], keep, nullptr);
+          assert(b_st[b]->pos == s_st[b]->pos);
+          const auto post_b = ink::ForwardTokensGpu(dw, {2}, *b_st[b], vws, true);
+          const auto post_s = ink::ForwardTokensGpu(dw, {2}, *s_st[b], vws, true);
+          double pd2 = 0.0, pr2 = 0.0;
+          for (size_t i = 0; i < post_b.size(); ++i) {
+            const double df = double(post_b[i]) - double(post_s[i]);
+            pd2 += df * df;
+            pr2 += double(post_s[i]) * double(post_s[i]);
+          }
+          assert(std::sqrt(pd2 / std::max(pr2, 1e-12)) < 1e-2);
+        }
+        assert(std::sqrt(d2 / std::max(r2, 1e-12)) < 2e-2);
+      }
+      restore_exact();
+      std::puts("PASS: Inline verify staging (CRUCIBLE_EXACT=1) and ForwardVerifySlotBatchOnDevice (B=4,8) parity");
+    }
   }
 }
 }  // namespace
@@ -531,6 +633,214 @@ void TestWmma128ProjectionAndRoutedParity() {
   std::puts("PASS: TestWmma128ProjectionAndRoutedParity (K=2..8, tail rows/groups, poisoned buffers, guards)");
 }
 
+// Exercise LaunchExl3Wmma64Projections, K=4 specialized MoE kernels (Row1 + Grouped72 + fused SoftcapAct),
+// and exact GPU argmax / keyed-noise sampler (including NaN / +Inf / -Inf fail-closed cases).
+void TestApexKernelsAndGpuSampler() {
+  // 1. LaunchExl3Wmma64Projections across K=2..8 and row counts 33..65 + fail-closed guards.
+  {
+    constexpr int kIn = 256, kOut = 256, kMaxR = 65;
+    std::map<std::string, RawTensor> tensors;
+    for (int k = 2; k <= 8; ++k) AddExl3Linear(tensors, "w" + std::to_string(k), kIn, kOut, k);
+    std::mt19937 rng(1207);
+    for (auto& [name, t] : tensors) {
+      if (t.dtype == "I16") {
+        for (auto& b : t.bytes) b = uint8_t(rng());
+      } else if (t.dtype == "F16") {
+        for (size_t i = 0; i < t.bytes.size(); i += 2) {
+          const uint16_t bits = F32ToF16((rng() & 1) ? 0.125f : -0.125f);
+          std::memcpy(t.bytes.data() + i, &bits, 2);
+        }
+      }
+    }
+    size_t ab = 0;
+    for (const auto& [name, t] : tensors) ab += ink::Align256(t.bytes.size()) + 256;
+    ink::DeviceArena w_arena(ab + 4096);
+    std::vector<ink::Inkling2LinearRef> ws_m(9);
+    for (int k = 2; k <= 8; ++k) {
+      const std::string p = "w" + std::to_string(k);
+      ws_m[k] = ink::UploadExl3LinearToArena(w_arena, tensors.at(p + ".trellis").bytes.data(),
+                                             reinterpret_cast<const uint16_t*>(tensors.at(p + ".suh").bytes.data()),
+                                             reinterpret_cast<const uint16_t*>(tensors.at(p + ".svh").bytes.data()),
+                                             kIn, kOut, k);
+    }
+    ink::DeviceArena io(8 * 1024 * 1024);
+    std::vector<float> hx(size_t(kMaxR) * kIn);
+    for (auto& v : hx) v = float(int(rng() % 31) - 15) * 0.0625f;
+    float* dx = reinterpret_cast<float*>(io.UploadRaw(hx.data(), hx.size() * sizeof(float)));
+    float* dref = reinterpret_cast<float*>(io.AllocBytes(size_t(kMaxR) * kOut * sizeof(float)));
+    float* dgot = reinterpret_cast<float*>(io.AllocBytes(size_t(kMaxR) * kOut * sizeof(float)));
+    __half* dxh = reinterpret_cast<__half*>(io.AllocBytes(size_t(kMaxR) * kIn * sizeof(__half)));
+    bool threw = false;
+    try {
+      ink::Exl3ProjectionBatch b;
+      b.Add(ws_m[6], dx, dgot, kIn, kOut);
+      ink::LaunchExl3Wmma64Projections(b, 56, nullptr, nullptr);
+    } catch (const std::invalid_argument&) { threw = true; }
+    assert(threw);
+    for (int k = 2; k <= 8; ++k) {
+      for (int rows : {33, 48, 56, 63, 64, 65}) {
+        ink::Exl3ProjectionBatch rb, gb;
+        rb.Add(ws_m[k], dx, dref, kIn, kOut);
+        gb.Add(ws_m[k], dx, dgot, kIn, kOut);
+        HIP_OK(hipMemset(dgot, 0xA5, size_t(rows) * kOut * sizeof(float)));
+        ink::LaunchExl3Projections(rb, rows, nullptr);
+        ink::LaunchExl3Wmma64Projections(gb, rows, dxh, nullptr);
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> a(size_t(rows) * kOut), b(size_t(rows) * kOut);
+        HIP_OK(hipMemcpy(a.data(), dref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(b.data(), dgot, b.size() * sizeof(float), hipMemcpyDeviceToHost));
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+          const double df = double(a[i]) - double(b[i]);
+          d2 += df * df;
+          r2 += double(a[i]) * double(a[i]);
+        }
+        assert(std::sqrt(d2 / std::max(r2, 1e-12)) < 2e-3);
+      }
+    }
+  }
+
+  // 2. K=4 specialized MoE kernels: LaunchRoutedExl3K4Row1 and LaunchRoutedExl3K4Grouped (ChunkTiles=72, fused SoftcapAct).
+  {
+    constexpr int kD = 1152, kI = 1152, kE = 4;
+    std::map<std::string, RawTensor> tensors;
+    for (int e = 0; e < kE; ++e) {
+      const std::string p = "e" + std::to_string(e) + ".";
+      AddExl3Linear(tensors, p + "g", kD, kI, 4);
+      AddExl3Linear(tensors, p + "u", kD, kI, 4);
+      AddExl3Linear(tensors, p + "d", kI, kD, 4);
+    }
+    std::mt19937 rng(2026);
+    for (auto& [name, t] : tensors) {
+      if (t.dtype == "I16") {
+        for (auto& b : t.bytes) b = uint8_t(rng());
+      } else if (t.dtype == "F16") {
+        for (size_t i = 0; i < t.bytes.size(); i += 2) {
+          const uint16_t bits = F32ToF16((rng() & 1) ? 0.125f : -0.125f);
+          std::memcpy(t.bytes.data() + i, &bits, 2);
+        }
+      }
+    }
+    size_t ab = 0;
+    for (const auto& [name, t] : tensors) ab += ink::Align256(t.bytes.size()) + 256;
+    ink::DeviceArena w_arena(ab + 8192);
+    std::vector<ink::DeviceExl3Expert> h_exp(kE);
+    auto up_m = [&](const std::string& p, int in, int out) {
+      return ink::UploadExl3LinearToArena(w_arena, tensors.at(p + ".trellis").bytes.data(),
+                                           reinterpret_cast<const uint16_t*>(tensors.at(p + ".suh").bytes.data()),
+                                           reinterpret_cast<const uint16_t*>(tensors.at(p + ".svh").bytes.data()),
+                                           in, out, 4);
+    };
+    for (int e = 0; e < kE; ++e) {
+      const std::string p = "e" + std::to_string(e) + ".";
+      h_exp[e].gate = up_m(p + "g", kD, kI);
+      h_exp[e].up = up_m(p + "u", kD, kI);
+      h_exp[e].down = up_m(p + "d", kI, kD);
+    }
+    ink::DeviceArena io(32 * 1024 * 1024);
+    auto* d_exp = reinterpret_cast<ink::DeviceExl3Expert*>(
+        io.UploadRaw(h_exp.data(), h_exp.size() * sizeof(ink::DeviceExl3Expert)));
+
+    // 2a. Row1 (slots = 4, B = 1) gate/up + fused down vs LaunchRoutedExl3 + InklingMoeSoftcapActKernel.
+    std::vector<int> h_ids{0, 1, 2, 3};
+    int* d_ids = reinterpret_cast<int*>(io.UploadRaw(h_ids.data(), h_ids.size() * sizeof(int)));
+    std::vector<float> hx1(kD);
+    for (auto& v : hx1) v = float(int(rng() % 31) - 15) * 0.0625f;
+    float* dx1 = reinterpret_cast<float*>(io.UploadRaw(hx1.data(), hx1.size() * sizeof(float)));
+    float* d_gu_ref = reinterpret_cast<float*>(io.AllocBytes(4 * 2 * kI * sizeof(float)));
+    float* d_gu_got = reinterpret_cast<float*>(io.AllocBytes(4 * 2 * kI * sizeof(float)));
+    float* d_act_ref = reinterpret_cast<float*>(io.AllocBytes(4 * kI * sizeof(float)));
+    float* d_out_ref = reinterpret_cast<float*>(io.AllocBytes(4 * kD * sizeof(float)));
+    float* d_out_got = reinterpret_cast<float*>(io.AllocBytes(4 * kD * sizeof(float)));
+    ink::LaunchRoutedExl3(d_exp, d_ids, dx1, d_gu_ref, 4, 4, kD, kI, false, nullptr);
+    ink::InklingMoeSoftcapActKernel<<<(4 * kI + 255) / 256, 256, 0, nullptr>>>(
+        d_gu_ref, 1, 4, kI, 10.0f, 10.0f, true, d_act_ref, false);
+    ink::LaunchRoutedExl3(d_exp, d_ids, d_act_ref, d_out_ref, 4, 4, kI, kD, true, nullptr);
+    assert(ink::LaunchRoutedExl3K4Row1(d_exp, d_ids, dx1, d_gu_got, 4, kD, kI, false, false, 10.0f, 10.0f, true, nullptr));
+    assert(ink::LaunchRoutedExl3K4Row1(d_exp, d_ids, d_gu_got, d_out_got, 4, kI, kD, true, true, 10.0f, 10.0f, true, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> a1(4 * kD), b1(4 * kD);
+    HIP_OK(hipMemcpy(a1.data(), d_out_ref, a1.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(b1.data(), d_out_got, b1.size() * sizeof(float), hipMemcpyDeviceToHost));
+    assert(std::memcmp(a1.data(), b1.data(), a1.size() * sizeof(float)) == 0);
+
+    // 2b. Grouped72 (rows 1..8 across 8 groups = 36 slots) gate/up + fused down vs LaunchRoutedExl3.
+    std::vector<ink::ExpertGroup> h_g;
+    int off = 0;
+    for (int r = 1; r <= 8; ++r) {
+      h_g.push_back({r % kE, off, r});
+      off += r;
+    }
+    const int tot = off;
+    auto* d_g = reinterpret_cast<ink::ExpertGroup*>(io.UploadRaw(h_g.data(), h_g.size() * sizeof(ink::ExpertGroup)));
+    std::vector<float> hxg(size_t(tot) * kD);
+    for (auto& v : hxg) v = float(int(rng() % 31) - 15) * 0.0625f;
+    float* dxg = reinterpret_cast<float*>(io.UploadRaw(hxg.data(), hxg.size() * sizeof(float)));
+    float* d_ggu_ref = reinterpret_cast<float*>(io.AllocBytes(size_t(2 * tot) * kI * sizeof(float)));
+    float* d_ggu_got = reinterpret_cast<float*>(io.AllocBytes(size_t(2 * tot) * kI * sizeof(float)));
+    float* d_gact_ref = reinterpret_cast<float*>(io.AllocBytes(size_t(tot) * kI * sizeof(float)));
+    float* d_gout_ref = reinterpret_cast<float*>(io.AllocBytes(size_t(tot) * kD * sizeof(float)));
+    float* d_gout_got = reinterpret_cast<float*>(io.AllocBytes(size_t(tot) * kD * sizeof(float)));
+    ink::LaunchRoutedExl3(d_exp, nullptr, dxg, d_ggu_ref, tot, 1, kD, kI, false, nullptr, d_g, int(h_g.size()), true);
+    ink::InklingMoeSoftcapActKernel<<<(tot * kI + 255) / 256, 256, 0, nullptr>>>(
+        d_ggu_ref, tot, 1, kI, 10.0f, 10.0f, true, d_gact_ref, true);
+    ink::LaunchRoutedExl3(d_exp, nullptr, d_gact_ref, d_gout_ref, tot, 1, kI, kD, true, nullptr, d_g, int(h_g.size()), true);
+    ink::LaunchRoutedExl3K4Grouped(d_exp, dxg, d_ggu_got, tot, kD, kI, false, d_g, int(h_g.size()), false, 10.0f, 10.0f, true, nullptr);
+    ink::LaunchRoutedExl3K4Grouped(d_exp, d_ggu_got, d_gout_got, tot, kI, kD, true, d_g, int(h_g.size()), true, 10.0f, 10.0f, true, nullptr);
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> ag(size_t(tot) * kD), bg(size_t(tot) * kD);
+    HIP_OK(hipMemcpy(ag.data(), d_gout_ref, ag.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(bg.data(), d_gout_got, bg.size() * sizeof(float), hipMemcpyDeviceToHost));
+    assert(std::memcmp(ag.data(), bg.data(), ag.size() * sizeof(float)) == 0);
+  }
+
+  // 3. Exact GPU argmax and keyed-noise sampler (n_rows = 64, mixed T = 0 / 0.7 / 1.0, NaN / +Inf / -Inf).
+  {
+    auto g = ink::kInkling2Tiny;
+    g.vocab = 4096;
+    g.unpadded_vocab = 4000;
+    ink::Inkling2DeviceWorkspace ws(g, 64, 64);
+    const int stride = int(ws.max_vocab_pad);
+    constexpr int kRows = 64;
+    std::mt19937 rng(31415);
+    std::vector<float> hlog(size_t(kRows) * size_t(stride), -5.0f);
+    std::vector<uint64_t> seeds(kRows), poss(kRows);
+    std::vector<float> temps(kRows);
+    for (int r = 0; r < kRows; ++r) {
+      for (int c = 0; c < g.unpadded_vocab; ++c) {
+        hlog[size_t(r) * size_t(stride) + size_t(c)] = float(int(rng() % 2001) - 1000) * 0.01f;
+      }
+      seeds[size_t(r)] = 777u + uint64_t(r);
+      poss[size_t(r)] = 100u + uint64_t(r * 3);
+      temps[size_t(r)] = (r % 3 == 0) ? 0.0f : ((r % 3 == 1) ? 1.0f : 0.7f);
+    }
+    HIP_OK(hipMemcpy(ws.logits, hlog.data(), hlog.size() * sizeof(float), hipMemcpyHostToDevice));
+    const auto gpu_toks = ink::SampleLogitsOnGpu(ws, kRows, g.unpadded_vocab, stride,
+                                                 seeds.data(), poss.data(), temps.data(), true, nullptr);
+    for (int r = 0; r < kRows; ++r) {
+      crucible::sampling::Options opts;
+      opts.temperature = double(temps[size_t(r)]);
+      opts.seed = seeds[size_t(r)];
+      const std::span<const float> row(hlog.data() + size_t(r) * size_t(stride), size_t(g.unpadded_vocab));
+      const int cpu_tok = (temps[size_t(r)] > 0.0f)
+                              ? crucible::sampling::FromLogits(row, opts).KeyedSample(opts.seed, poss[size_t(r)])
+                              : int(std::max_element(row.begin(), row.end()) - row.begin());
+      assert(gpu_toks[size_t(r)] == cpu_tok);
+    }
+    // Fail-closed nonfinite checks: row 0 = NaN -> -1, row 1 = +Inf -> -1, row 2 = all -Inf -> -2.
+    std::fill_n(hlog.data(), stride, 0.0f);
+    hlog[123] = std::numeric_limits<float>::quiet_NaN();
+    std::fill_n(hlog.data() + stride, stride, 0.0f);
+    hlog[stride + 456] = std::numeric_limits<float>::infinity();
+    std::fill_n(hlog.data() + 2 * stride, stride, -std::numeric_limits<float>::infinity());
+    HIP_OK(hipMemcpy(ws.logits, hlog.data(), 3 * size_t(stride) * sizeof(float), hipMemcpyHostToDevice));
+    const auto bad = ink::SampleLogitsOnGpu(ws, 3, g.unpadded_vocab, stride,
+                                            seeds.data(), poss.data(), temps.data(), true, nullptr);
+    assert(bad[0] == -1 && bad[1] == -1 && bad[2] == -2);
+  }
+  std::puts("PASS: TestApexKernelsAndGpuSampler (Wmma64, K4Row1/K4Grouped72 bit-exact, GPU sampler 64 rows + nonfinite)");
+}
+
 int main() {
   const auto dir = fs::temp_directory_path() / ("inkling2-exl3-" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) return 1;
@@ -540,6 +850,7 @@ int main() {
   fs::create_directory(dir / "split");
   TestSplitProjectionKernels(dir / "split");
   TestWmma128ProjectionAndRoutedParity();
+  TestApexKernelsAndGpuSampler();
   fs::remove_all(dir);
   std::puts("PASS: EXL3 and hybrid chunk, graph, split-K, WMMA128 and slot batch parity");
 }

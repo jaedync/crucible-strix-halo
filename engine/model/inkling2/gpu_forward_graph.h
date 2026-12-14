@@ -65,7 +65,8 @@ class Inkling2ForwardGraphs {
       EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
                          tap_ws, verify, capture);
     });
-    HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
+    std::copy_n(tokens.data(), size_t(n_tokens), host_tokens_.data());
+    HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
     HIP_OK(hipGraphLaunch(entry->handle, stream));
     ws.h_cur = entry->extra.h_cur;
@@ -73,9 +74,50 @@ class Inkling2ForwardGraphs {
     return FinishForwardTokensGpu(dw, n_tokens, pos0, st, ws, stream, logits_mode, verify);
   }
 
+  // Same as Forward(), leaving softcapped logits in ws.logits without a D2H copy.
+  // Advances st.pos (or arms verify) synchronously only after the caller drains `stream`.
+  void ForwardOnDevice(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+                       Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding,
+                       hipStream_t stream, ForwardLogitsMode logits_mode = ForwardLogitsMode::kAllRows,
+                       Inkling2MtpDeviceWorkspace* tap_ws = nullptr,
+                       Inkling2VerifyStaging* verify = nullptr, DFlashTapBuffer capture = {}) {
+    if (&dw != dw_) throw std::invalid_argument("inkling2: forward graphs are bound to other weights");
+    if (!stream) throw std::invalid_argument("inkling2: forward graphs need a non-null stream");
+    const int n_tokens = int(tokens.size());
+    if (n_tokens == 0) return;
+    if (n_tokens > kMaxGraphForwardTokens) {
+      throw std::invalid_argument("inkling2: ForwardOnDevice requires n_tokens <= kMaxGraphForwardTokens");
+    }
+    ValidateForwardTokensGpu(dw, tokens, st, ws, logits_mode, tap_ws, verify, capture);
+    const int pos0 = st.pos;
+    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture);
+    Cache::CachedGraph* entry = cache_.Find(key);
+    if (!entry) entry = &Capture(key, ws, stream, [&] {
+      EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
+                         tap_ws, verify, capture);
+    });
+    std::copy_n(tokens.data(), size_t(n_tokens), host_tokens_.data());
+    HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
+    HIP_OK(hipGraphLaunch(entry->handle, stream));
+    ws.h_cur = entry->extra.h_cur;
+    ws.h_next = entry->extra.h_next;
+    if (verify) {
+      verify->source = &st;
+      verify->pos = pos0;
+      verify->rows = n_tokens;
+    } else {
+      st.pos = pos0 + n_tokens;
+    }
+  }
+
   std::vector<float> ForwardSlots(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
                                   const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
                                   bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {});
+
+  void ForwardSlotsOnDevice(const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+                            const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
+                            bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture = {});
 
   // Drops every graph. Call it before freeing or replacing a bound object.
   void Clear() { cache_.Clear(); }
@@ -148,6 +190,8 @@ class Inkling2ForwardGraphs {
   const Inkling2DeviceWeights* dw_;
   DeviceArena pos_arena_;
   int* pos_dev_ = nullptr;
+  std::array<int, kMaxGraphForwardTokens> host_tokens_{};
+  std::array<int, kMaxGraphForwardTokens> host_positions_{};
   Cache cache_;
   size_t eager_ = 0;
 };

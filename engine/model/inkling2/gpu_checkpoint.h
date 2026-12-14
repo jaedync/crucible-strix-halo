@@ -85,8 +85,13 @@ inline void Exl3Layers(const Inkling2Geometry& g, const PackSummary& pack, const
       experts[e].down = Matrix(index, prefix + "down_proj", ck, bytes, arena);
     }
     if (arena) {
+      int min_k = crucible::kMaxWideDecodeK;
       int max_k = 0;
-      for (const auto& ex : experts) max_k = std::max({max_k, ex.gate.k, ex.up.k, ex.down.k});
+      for (const auto& ex : experts) {
+        min_k = std::min({min_k, ex.gate.k, ex.up.k, ex.down.k});
+        max_k = std::max({max_k, ex.gate.k, ex.up.k, ex.down.k});
+      }
+      dst.exl3_moe_min_k = experts.empty() ? 0 : min_k;
       dst.exl3_moe_max_k = max_k;
       dst.exl3_experts = arena->UploadVector(experts);
     }

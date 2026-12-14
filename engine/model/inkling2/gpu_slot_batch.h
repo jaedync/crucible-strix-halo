@@ -222,8 +222,9 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
       const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
-      const bool ran_split8 = n == 8 && !crucible::NumericsExact() &&
-                              LaunchExl3ProjectionsSplit8(batch, ws.exl3_partial, partial_cap, 2, stream);
+      const bool ran_split8 =
+          n == 8 && !crucible::NumericsExact() &&
+          LaunchExl3ProjectionsSplit8(batch, ws.exl3_partial, partial_cap, 2, stream);
       if (!ran_split8) LaunchExl3Projections(batch, n, stream);
     } else {
       RunInkling2Linear(lw.wq, ws.q_in, n, q_dim, ws.q_lin, ws, stream);
@@ -312,7 +313,7 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     }
     HIP_OK(hipGetLastError());
 
-    // o_proj (shared rows) + fused multi-slot post-attention short conv.
+    // o_proj (shared rows) + multi-slot post-attention short conv.
     if (!crucible::NumericsExact() && n == 8 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
         d / 128 < 32) {
       Exl3ProjectionBatch obatch;
@@ -365,14 +366,21 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
                            lw.exl3_moe_max_k <= kExl3Row8MaxK;
     const bool grouped = rows <= kMaxGroupedSlots && (packed_tiles || exl3_tiles);
     const bool wide_groups = !lw.exl3_experts || exl3_wide;
+    const bool k4_grouped = !crucible::NumericsExact() && grouped && exl3_wide && lw.exl3_experts &&
+                            lw.exl3_moe_min_k == 4 && lw.exl3_moe_max_k == 4 && (d % 1152) == 0 &&
+                            (g.moe_inter % 1152) == 0;
     const int bound = grouped ? GroupExpertInputs(ws, rows, wide_groups, stream, exl3_wide) : 0;
     auto project = [&](bool down) {
-      const float* x = down ? ws.expert_act : grouped ? ws.expert_out : ws.mlp_in;
+      const float* x = down ? (k4_grouped ? ws.expert_gu : ws.expert_act) : (grouped ? ws.expert_out : ws.mlp_in);
       float* y = down ? ws.expert_out : ws.expert_gu;
       const int in = down ? g.moe_inter : d;
       const int out = down ? d : 2 * g.moe_inter;
       const auto packed = down ? lw.block_down : lw.block_gu;
-      if (lw.exl3_experts) {
+      if (k4_grouped) {
+        LaunchRoutedExl3K4Grouped(lw.exl3_experts, x, y, rows, in, down ? d : g.moe_inter, down,
+                                  ws.groups, bound, down, g.mlp_gate_softcap, g.mlp_up_softcap,
+                                  bf16_act_rounding, stream);
+      } else if (lw.exl3_experts) {
         LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, rows, g.top_k, in, down ? d : g.moe_inter, down,
                          stream, grouped ? ws.groups : nullptr, bound, exl3_wide);
       } else if (grouped) {
@@ -386,10 +394,12 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       }
     };
     project(false);
-    InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
-        ws.expert_gu, n, g.top_k, g.moe_inter, g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding,
-        ws.expert_act, grouped && lw.exl3_experts);
-    HIP_OK(hipGetLastError());
+    if (!k4_grouped) {
+      InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
+          ws.expert_gu, n, g.top_k, g.moe_inter, g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding,
+          ws.expert_act, grouped && lw.exl3_experts);
+      HIP_OK(hipGetLastError());
+    }
     project(true);
     float* tap = nullptr;
     const int num_taps = capture.geom ? capture.geom->num_taps : 0;
@@ -500,6 +510,422 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
   auto out = FinishSlotBatch(dw, slots, ws, stream, mode);
   guard.active = false;
   return out;
+}
+
+inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
+    bool bf16, hipStream_t stream, ForwardLogitsMode mode, DFlashTapBuffer capture) {
+  if (&dw != dw_ || !stream) throw std::invalid_argument("inkling2: invalid slot graph owner or stream");
+  static_assert(kInkling2MaxDecodeSlots <= kMaxGraphForwardTokens);
+  const int n = ValidateSlotBatch(dw, tokens, slots, ws, mode, capture);
+  if (n == 1) {
+    ForwardOnDevice(dw, tokens, *slots.front(), ws, bf16, stream, mode, nullptr, nullptr, capture);
+    return;
+  }
+  auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture);
+  for (int i = 0; i < n; ++i) {
+    key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
+    key.slot_conv[i] = reinterpret_cast<uintptr_t>(slots[i]->conv_arena.base);
+    key.slot_ctx[i] = slots[i]->max_ctx;
+    key.slot_splits[i] = key.numerics_exact ? 0 : SplitCount(ws, 1, slots[i]->pos);
+    host_tokens_[size_t(i)] = tokens[size_t(i)];
+    host_positions_[size_t(i)] = slots[i]->pos;
+  }
+  auto* entry = cache_.Find(key);
+  if (!entry) entry = &Capture(key, ws, stream, [&] {
+    EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture);
+  });
+  HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(pos_dev_, host_positions_.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipGraphLaunch(entry->handle, stream));
+  ws.h_cur = entry->extra.h_cur;
+  ws.h_next = entry->extra.h_next;
+  for (Inkling2DeviceState* st : slots) ++st->pos;
+}
+
+// ---------------------------------------------------------------------------
+// Batched Multi-Stream Causal Verification (B = 2..8 slots x kv_rows = 2..8)
+// ---------------------------------------------------------------------------
+// Executes B * kv_rows tokens in one trunk pass so EXL3 attention projections,
+// routed MoE experts, and unembed are read ONCE across all B speculative streams.
+// Each slot's SWA KV and 4 short-conv histories stage into stagings[b]; caller
+// samples logits on device and commits accepted prefixes via CommitVerifyPrefix.
+inline void ValidateVerifySlotBatch(
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const std::vector<Inkling2DeviceState*>& slots,
+    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
+    const Inkling2DeviceWorkspace& ws, DFlashTapBuffer capture) {
+  ValidateSlotBatchWeights(dw, ws);
+  const auto& g = dw.geom;
+  const int b = int(slots.size());
+  if (b < 2 || b > kInkling2MaxDecodeSlots || stagings.size() != slots.size() || kv_rows < 2 ||
+      tokens.size() != size_t(b) * size_t(kv_rows)) {
+    throw std::invalid_argument("inkling2: verify slot batch needs 2..8 slots, matching stagings, and B*kv_rows tokens");
+  }
+  const int n_total = b * kv_rows;
+  if (!(ws.geom == g)) throw std::invalid_argument("inkling2: verify slot batch workspace mismatch");
+  if (n_total > ws.max_tokens || n_total > ws.max_logit_rows) {
+    throw std::out_of_range("inkling2: verify slot batch exceeds workspace token or logit capacity");
+  }
+  if (capture.geom && (!capture.rows || capture.capacity < n_total || !ValidateDFlashAgainstTarget(*capture.geom, g))) {
+    throw std::invalid_argument("inkling2: invalid DFlashTapBuffer for verify slot batch");
+  }
+  for (int i = 0; i < b; ++i) {
+    const Inkling2DeviceState* st = slots[size_t(i)];
+    const Inkling2VerifyStaging* stg = stagings[size_t(i)];
+    if (!st || !stg) throw std::invalid_argument("inkling2: null slot state or verify staging");
+    if (std::find(slots.begin(), slots.begin() + i, st) != slots.begin() + i) {
+      throw std::invalid_argument("inkling2: duplicate slot state in verify batch");
+    }
+    if (std::find(stagings.begin(), stagings.begin() + i, stg) != stagings.begin() + i) {
+      throw std::invalid_argument("inkling2: duplicate verify staging in verify batch");
+    }
+    if (!(st->geom == g) || !(stg->geom == g)) throw std::invalid_argument("inkling2: verify slot geometry mismatch");
+    if (st->pos < 0 || kv_rows > st->max_ctx - st->pos) {
+      throw std::out_of_range("inkling2: verify slot batch exceeds slot max_ctx");
+    }
+    if (kv_rows > stg->max_rows || stg->source != nullptr) {
+      throw std::invalid_argument("inkling2: verify staging busy or too small");
+    }
+    if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
+      throw std::invalid_argument("inkling2: verify slot cache count mismatch");
+    }
+  }
+  for (int tok : tokens) {
+    if (tok < 0 || tok >= g.vocab) throw std::out_of_range("inkling2: verify token_id out of vocab");
+  }
+}
+
+inline void ForwardVerifySlotBatchOnDevice(
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const std::vector<Inkling2DeviceState*>& slots,
+    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
+    Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
+    DFlashTapBuffer capture = {}) {
+  ValidateVerifySlotBatch(dw, tokens, slots, stagings, kv_rows, ws, capture);
+  const auto& g = dw.geom;
+  const int n_slots = int(slots.size());
+  const int n = n_slots * kv_rows;
+  const int d = g.hidden;
+  const int q_dim = g.q_heads * g.head_dim;
+  const int kv_dim = g.kv_heads * g.head_dim;
+  const int r_dim = g.q_heads * g.d_rel;
+  const int hist_len = g.sconv_kernel > 1 ? (g.sconv_kernel - 1) : 0;
+  const bool exact = crucible::NumericsExact();
+  const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
+  const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
+  const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(g.top_k),
+                                      size_t(2 * g.moe_inter), sizeof(float));
+
+  HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), size_t(n) * sizeof(int), hipMemcpyHostToDevice, stream));
+  if (dw.quant_embed) {
+    InklingQuantEmbedNormKernel<<<n, 256, 0, stream>>>(
+        dw.embed_trellis, dw.embed_signs, dw.embed_norm, ws.tokens,
+        n, d, dw.embed_groups, dw.embed_k, g.rms_norm_eps, bf16_act_rounding, ws.h_cur);
+  } else {
+    InklingDenseEmbedNormKernel<<<n, 256, 0, stream>>>(
+        dw.dense_embed, dw.embed_norm, ws.tokens, n, d, g.rms_norm_eps, bf16_act_rounding, ws.h_cur);
+  }
+  HIP_OK(hipGetLastError());
+
+  if (capture.geom && DFlashTapForEmbedding(*capture.geom) == 0) {
+    const size_t bytes = size_t(d) * sizeof(float);
+    HIP_OK(hipMemcpy2DAsync(capture.rows, bytes * capture.geom->num_taps, ws.h_cur, bytes, bytes,
+                            n, hipMemcpyDeviceToDevice, stream));
+  }
+
+  const auto sched = g.BuildSchedule();
+  int n_blocks = 0, n_pre_blocks = 0, n_prev_blocks = 0;
+  const int d_blocks = (d + 255) / 256;
+  for (const AppStep& step : sched) {
+    if (step.phys == g.loop_start && step.pass == 0) {
+      HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
+      n_pre_blocks = n_blocks;
+      if (n_pre_blocks > 0) {
+        HIP_OK(hipMemcpyAsync(ws.pre_blocks, ws.blocks, size_t(n_pre_blocks) * tok_vec_bytes,
+                              hipMemcpyDeviceToDevice, stream));
+      }
+    } else if (step.is_restart) {
+      n_prev_blocks = n_blocks - (n_pre_blocks + 1);
+      if (n_prev_blocks > 0) {
+        HIP_OK(hipMemcpyAsync(ws.prev_blocks, ws.blocks + size_t(n_pre_blocks + 1) * size_t(n) * size_t(d),
+                              size_t(n_prev_blocks) * tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
+      }
+      HIP_OK(hipMemcpyAsync(ws.prev_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
+      HIP_OK(hipMemcpyAsync(ws.h_cur, ws.pre_h, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
+      n_blocks = n_pre_blocks;
+      if (n_blocks > 0) {
+        HIP_OK(hipMemcpyAsync(ws.blocks, ws.pre_blocks, size_t(n_blocks) * tok_vec_bytes,
+                              hipMemcpyDeviceToDevice, stream));
+      }
+    }
+
+    const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
+    const int cache = step.cache_slot;
+
+    // AttnPrep (N shared rows).
+    InklingAttnPrepParams prep{};
+    prep.h_in = ws.h_cur;
+    prep.blocks = ws.blocks;
+    prep.prev_blocks = ws.prev_blocks;
+    prep.prev_h = ws.prev_h;
+    prep.attn_query = lw.attn_query;
+    prep.msg_queries = step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
+    prep.ctrl[0] = lw.ctrl_q;
+    prep.ctrl[1] = lw.ctrl_k;
+    prep.ctrl[2] = lw.ctrl_v;
+    prep.norm[0] = lw.is_full ? lw.q_input_norm : lw.input_norm;
+    prep.norm[1] = lw.is_full ? lw.k_input_norm : lw.input_norm;
+    prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
+    prep.block_write_dst = step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n) * size_t(d)) : nullptr;
+    prep.msg_mlp_out = ws.msg_mlp;
+    prep.scratch = ws.prep_scratch;
+    prep.out[0] = ws.q_in;
+    prep.out[1] = ws.k_in;
+    prep.out[2] = ws.v_in;
+    prep.n_blocks = n_blocks;
+    prep.n_prev_blocks = n_prev_blocks;
+    prep.n_tokens = n;
+    prep.hidden = d;
+    prep.rank = g.loop_gate_rank;
+    prep.phys = step.phys;
+    prep.eps = g.rms_norm_eps;
+    prep.is_full = lw.is_full ? 1 : 0;
+    prep.is_boundary = step.is_boundary ? 1 : 0;
+    prep.has_msg = step.has_msg ? 1 : 0;
+    prep.bf16_act = bf16_act_rounding ? 1 : 0;
+    LaunchInklingAttnPrep(prep, stream);
+
+    // Attention projections (N rows: Wmma128 reads weights ONCE for N > 32, Wmma32 for 16..32).
+    if (lw.wq.IsExl3()) {
+      Exl3ProjectionBatch batch;
+      batch.Add(lw.wq, ws.q_in, ws.q_lin, d, q_dim);
+      batch.Add(lw.wk, ws.k_in, ws.k_lin, d, kv_dim);
+      batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
+      batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
+      batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
+      const size_t xh_need = CheckedMul3(size_t(batch.count), size_t(n), size_t(d) * sizeof(__half));
+      if (!exact && n > 32 && n <= 64 && xh_need <= gu_bytes) {
+        LaunchExl3Wmma64Projections(batch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
+      } else if (!exact && n > 64 && xh_need <= gu_bytes) {
+        LaunchExl3Wmma128Projections(batch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
+      } else if (!exact && n >= 16) {
+        LaunchExl3Wmma32Projections(batch, n, stream);
+      } else {
+        LaunchExl3Projections(batch, n, stream);
+      }
+    } else {
+      RunInkling2Linear(lw.wq, ws.q_in, n, q_dim, ws.q_lin, ws, stream);
+      RunInkling2Linear(lw.wk, ws.k_in, n, kv_dim, ws.k_lin, ws, stream);
+      RunInkling2Linear(lw.wv, ws.v_in, n, kv_dim, ws.v_lin, ws, stream);
+      RunInkling2Linear(lw.wr, ws.q_in, n, r_dim, ws.rel_lin, ws, stream);
+      RunInkling2Linear(lw.gate_attn, ws.q_in, n, q_dim, ws.gate_lin, ws, stream);
+    }
+
+    // Per-slot causal KV conv + staging + Q/Rel clip + attention across B * kv_rows.
+    const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
+    SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{}, kv_k_ptrs{}, kv_v_ptrs{};
+    SlotBatchPtrs8 kv_k_dsts{}, kv_v_dsts{}, stage_swa_k{}, stage_swa_v{};
+    SlotBatchPtrs8 stage_conv_k{}, stage_conv_v{}, conv_attn_ptrs{}, stage_conv_attn{};
+    SlotBatchPtrs8 conv_mlp_ptrs{}, stage_conv_mlp{};
+    SlotBatchMeta8 slot_meta{};
+    for (int b = 0; b < n_slots; ++b) {
+      const Inkling2DeviceState& st = *slots[size_t(b)];
+      const Inkling2VerifyStaging& stg = *stagings[size_t(b)];
+      const DeviceKvSlot& kv_slot = st.kv[size_t(cache)];
+      const DeviceConvSlot& conv_slot = st.conv[size_t(cache)];
+      conv_k_ptrs.ptr[b] = conv_slot.k;
+      conv_v_ptrs.ptr[b] = conv_slot.v;
+      kv_k_ptrs.ptr[b] = kv_slot.k;
+      kv_v_ptrs.ptr[b] = kv_slot.v;
+      if (lw.is_full) {
+        kv_k_dsts.ptr[b] = kv_slot.k;
+        kv_v_dsts.ptr[b] = kv_slot.v;
+      } else {
+        stage_swa_k.ptr[b] = stg.Rows(st, kv_slot.k, true);
+        stage_swa_v.ptr[b] = stg.Rows(st, kv_slot.v, true);
+        kv_k_dsts.ptr[b] = stage_swa_k.ptr[b];
+        kv_v_dsts.ptr[b] = stage_swa_v.ptr[b];
+      }
+      if (hist_len > 0) {
+        stage_conv_k.ptr[b] = stg.Rows(st, conv_slot.k, false);
+        stage_conv_v.ptr[b] = stg.Rows(st, conv_slot.v, false);
+        stage_conv_attn.ptr[b] = stg.Rows(st, conv_slot.attn, false);
+        stage_conv_mlp.ptr[b] = stg.Rows(st, conv_slot.mlp, false);
+      }
+      conv_attn_ptrs.ptr[b] = conv_slot.attn;
+      conv_mlp_ptrs.ptr[b] = conv_slot.mlp;
+      slot_meta.pos[b] = st.pos;
+      slot_meta.kv_cap[b] = kv_slot.capacity;
+    }
+    InklingKvConvClipVerifySlotsKernel<<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+        ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
+        lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
+        conv_k_ptrs, conv_v_ptrs, kv_k_dsts, kv_v_dsts, stage_conv_k, stage_conv_v,
+        slot_meta, n_slots, kv_rows, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+        lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+    InklingQRelClipVerifySlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
+        ws.q_lin, ws.rel_lin, ws.q_in,
+        lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+        slot_meta, n_slots, kv_rows, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+        lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+        ws.bias_table, ws.sinks);
+    if (!exact && g.head_dim == 128 && kv_rows <= 16) {
+      InklingAttnVerifySlotsWmmaKernel<<<dim3(g.q_heads, n_slots), 128, 0, stream>>>(
+          ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+          ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
+          g.q_heads, g.kv_heads, rel_ext, g.sliding_window,
+          lw.is_full, bf16_act_rounding, ws.attn_gated);
+    } else if (g.head_dim == 128) {
+      InklingAttnGatedVerifySlotsKernel<true><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
+          ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+          ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
+          g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
+          lw.is_full, bf16_act_rounding, ws.attn_gated);
+    } else {
+      InklingAttnGatedVerifySlotsKernel<false><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
+          ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
+          ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
+          g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
+          lw.is_full, bf16_act_rounding, ws.attn_gated);
+    }
+    HIP_OK(hipGetLastError());
+
+    // o_proj (N rows): Wmma32 launches 36 WGs for wo (18 blocks x 2 y-tiles) across 40 CUs for N <= 64.
+    const size_t xh_need_o = CheckedMul3(size_t(n), size_t(q_dim), sizeof(__half));
+    if (!exact && n > 64 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 && xh_need_o <= gu_bytes) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      LaunchExl3Wmma128Projections(obatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
+    } else if (!exact && n >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
+      Exl3ProjectionBatch obatch;
+      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
+      LaunchExl3Wmma32Projections(obatch, n, stream);
+    } else {
+      RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
+    }
+    InklingPostAttnConvResidualVerifySlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+        ws.o_lin, lw.post_attn_conv, conv_attn_ptrs, stage_conv_attn, ws.h_cur,
+        n_slots, kv_rows, d, g.sconv_kernel, step.is_boundary, ws.residual);
+    HIP_OK(hipGetLastError());
+    if (step.is_boundary) ++n_blocks;
+
+    // MLP Prep + Router (N shared rows).
+    InklingAttnPrepParams mlp{};
+    mlp.mlp = true;
+    mlp.h_in = ws.residual;
+    mlp.blocks = ws.blocks;
+    mlp.n_blocks = n_blocks;
+    mlp.attn_query = lw.mlp_query;
+    mlp.msg_mlp_out = ws.msg_mlp;
+    mlp.ctrl[0] = lw.ctrl_mlp;
+    mlp.norm[0] = lw.mlp_norm;
+    mlp.out[0] = ws.mlp_in;
+    mlp.scratch = ws.prep_scratch;
+    mlp.n_tokens = n;
+    mlp.hidden = d;
+    mlp.rank = g.loop_gate_rank;
+    mlp.eps = g.rms_norm_eps;
+    mlp.has_msg = step.has_msg;
+    mlp.bf16_act = bf16_act_rounding;
+    LaunchInklingAttnPrep(mlp, stream);
+    LaunchInklingRouter(mlp, lw, g, ws.top_k_idx, ws.top_k_w, stream);
+
+    // Routed MoE over N * top_k rows (Wmma32Routed reads every active expert ONCE for N >= 16).
+    const size_t total_act = CheckedMul3(size_t(n), size_t(g.top_k), size_t(g.moe_inter));
+    const unsigned act_blocks = static_cast<unsigned>((total_act + 255u) / 256u);
+    const int rows = n * g.top_k;
+    const bool packed_tiles = lw.block_gu.values && lw.block_down.values && d % 128 == 0 && g.moe_inter % 128 == 0;
+    constexpr int kExl3LdsTileMaxDim = (48 * 1024) / (4 * static_cast<int>(sizeof(uint16_t)));
+    constexpr int kExl3LdsWideMaxDim = (48 * 1024) / (8 * static_cast<int>(sizeof(uint16_t)));
+    const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsTileMaxDim;
+    const bool exl3_wide = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsWideMaxDim &&
+                           lw.exl3_moe_max_k <= kExl3Row8MaxK;
+    const bool exl3_wmma32 = !exact && n >= 16 && lw.exl3_experts && rows <= kMaxGroupedSlots &&
+                             (d % 128) == 0 && (g.moe_inter % 128) == 0;
+    const bool grouped = exl3_wmma32 || (rows <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
+    const bool wide_groups = !lw.exl3_experts || exl3_wide;
+    const int bound = exl3_wmma32 ? GroupExpertInputsWmma(ws, rows, 32, stream)
+                                  : (grouped ? GroupExpertInputs(ws, rows, wide_groups, stream, exl3_wide) : 0);
+    auto project = [&](bool down) {
+      const float* x = down ? ws.expert_act : (grouped ? ws.expert_out : ws.mlp_in);
+      float* y = down ? ws.expert_out : ws.expert_gu;
+      const int in = down ? g.moe_inter : d;
+      const int out = down ? d : 2 * g.moe_inter;
+      const auto packed = down ? lw.block_down : lw.block_gu;
+      if (exl3_wmma32) {
+        LaunchExl3Wmma32Routed(lw.exl3_experts, x, y, rows, in, down ? d : g.moe_inter, down, ws.groups, bound, stream);
+      } else if (lw.exl3_experts) {
+        LaunchRoutedExl3(lw.exl3_experts, ws.top_k_idx, x, y, rows, g.top_k, in, down ? d : g.moe_inter, down,
+                         stream, grouped ? ws.groups : nullptr, bound, exl3_wide);
+      } else if (grouped) {
+        LaunchGroupedBlockFp(packed, x, ws.groups, bound, in, out, down, y, stream);
+      } else if (packed.values) {
+        LaunchBlockFp(packed, x, ws.top_k_idx, rows, g.top_k, in, out, down, y, stream);
+      } else {
+        InklingDenseMoeLinearKernel<<<dim3((out + 7) / 8, rows), 256, 0, stream>>>(
+            x, down ? lw.dense_down : lw.dense_gate_up, ws.top_k_idx, n, g.top_k, in, out, down, y);
+        HIP_OK(hipGetLastError());
+      }
+    };
+    project(false);
+    InklingMoeSoftcapActKernel<<<act_blocks, 256, 0, stream>>>(
+        ws.expert_gu, n, g.top_k, g.moe_inter, g.mlp_gate_softcap, g.mlp_up_softcap, bf16_act_rounding,
+        ws.expert_act, grouped && lw.exl3_experts);
+    HIP_OK(hipGetLastError());
+    project(true);
+
+    float* tap = nullptr;
+    const int num_taps = capture.geom ? capture.geom->num_taps : 0;
+    if (capture.geom) {
+      const int k = DFlashTapAfterApp(*capture.geom, g, step.app);
+      if (k >= 0) tap = capture.rows + size_t(k) * d;
+    }
+    InklingMoeWeightedSumKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+        ws.expert_out, ws.top_k_w, n, g.top_k, d, bf16_act_rounding, ws.o_lin,
+        grouped ? ws.packed_rows : nullptr);
+    InklingPostMlpConvResidualVerifySlotsKernel<<<dim3(d_blocks, n), 256, 0, stream>>>(
+        ws.o_lin, lw.post_mlp_conv, conv_mlp_ptrs, stage_conv_mlp, ws.residual,
+        n_slots, kv_rows, d, g.sconv_kernel, bf16_act_rounding, ws.h_next, tap, num_taps);
+    HIP_OK(hipGetLastError());
+    std::swap(ws.h_cur, ws.h_next);
+  }
+
+  float* last = capture.geom ? capture.rows + size_t(DFlashFinalNormTap(*capture.geom)) * d : nullptr;
+  InklingFinalAttnResNormKernel<<<n, 256, final_smem, stream>>>(
+      ws.h_cur, ws.blocks, n_blocks, dw.output_query, dw.final_norm, n, d, g.rms_norm_eps, bf16_act_rounding,
+      ws.h_next, 0, last, capture.geom ? capture.geom->num_taps : 0);
+  HIP_OK(hipGetLastError());
+
+  const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
+  const size_t xh_need_u = CheckedMul3(size_t(n), size_t(d), sizeof(__half));
+  if (!exact && n > 32 && n <= 64 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0 &&
+      xh_need_u <= gu_bytes) {
+    Exl3ProjectionBatch ubatch;
+    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
+    LaunchExl3Wmma64Projections(ubatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
+  } else if (!exact && n > 64 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0 &&
+             xh_need_u <= gu_bytes) {
+    Exl3ProjectionBatch ubatch;
+    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
+    LaunchExl3Wmma128Projections(ubatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
+  } else if (!exact && n >= 16 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0) {
+    Exl3ProjectionBatch ubatch;
+    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
+    LaunchExl3Wmma32Projections(ubatch, n, stream);
+  } else {
+    RunInkling2Linear(dw.unembed, ws.h_next, n, unembed_stride, ws.logits, ws, stream);
+  }
+  InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, n), 256, 0, stream>>>(
+      ws.logits, n, g.unpadded_vocab, unembed_stride, g.final_logit_softcap);
+  HIP_OK(hipGetLastError());
+
+  for (int b = 0; b < n_slots; ++b) {
+    stagings[size_t(b)]->source = slots[size_t(b)];
+    stagings[size_t(b)]->pos = slots[size_t(b)]->pos;
+    stagings[size_t(b)]->rows = kv_rows;
+  }
 }
 
 }  // namespace crucible::inkling2

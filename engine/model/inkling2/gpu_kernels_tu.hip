@@ -46,6 +46,37 @@ std::vector<float> RunInkling2SlotBatchTu(
   return graphs.ForwardSlots(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture);
 }
 
+void RunInkling2ForwardOnDeviceTu(
+    Inkling2ForwardGraphs& graphs, const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
+    ForwardLogitsMode logits_mode, Inkling2MtpDeviceWorkspace* taps, Inkling2VerifyStaging* verify, DFlashTapBuffer capture) {
+  graphs.ForwardOnDevice(dw, tokens, st, ws, bf16_act_rounding, stream, logits_mode, taps, verify, capture);
+}
+
+void RunInkling2SlotBatchOnDeviceTu(
+    Inkling2ForwardGraphs& graphs,
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const std::vector<Inkling2DeviceState*>& slots, Inkling2DeviceWorkspace& ws,
+    bool bf16_act_rounding, hipStream_t stream, DFlashTapBuffer capture) {
+  graphs.ForwardSlotsOnDevice(dw, tokens, slots, ws, bf16_act_rounding, stream, ForwardLogitsMode::kAllRows, capture);
+}
+
+void RunInkling2VerifySlotBatchOnDeviceTu(
+    const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
+    const std::vector<Inkling2DeviceState*>& slots,
+    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
+    Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
+    DFlashTapBuffer capture) {
+  ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stagings, kv_rows, ws, bf16_act_rounding, stream, capture);
+}
+
+std::vector<int> SampleInkling2LogitsGpuTu(
+    Inkling2DeviceWorkspace& ws, int n_rows, int vocab, int stride,
+    const uint64_t* seeds, const uint64_t* positions, const float* temps, bool any_sampled,
+    hipStream_t stream) {
+  return SampleLogitsOnGpu(ws, n_rows, vocab, stride, seeds, positions, temps, any_sampled, stream);
+}
+
 void CommitInkling2PrefixTu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage, int keep, hipStream_t stream) {
   CommitVerifyPrefix(st, stage, keep, stream);
 }
@@ -83,6 +114,19 @@ std::vector<int> ProposeDFlashBlockTu(const Inkling2DFlashDeviceWeights& w, cons
                                       Inkling2DFlashDeviceWorkspace& ws, int anchor_token, int pos,
                                       const DFlashProposeOptions& opt, hipStream_t stream) {
   return ProposeDFlashBlockGpu(w, head, target_ws, st, ws, anchor_token, pos, opt, stream);
+}
+
+std::vector<std::vector<int>> ProposeDFlashBatchTu(
+    const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
+    Inkling2DeviceWorkspace* target_ws, const std::vector<DFlashBatchSlotReq>& reqs,
+    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream) {
+  return ProposeDFlashBatchGpu(w, head, target_ws, reqs, ws, stream);
+}
+
+void CommitDFlashContextBatchTu(const Inkling2DFlashDeviceWeights& w, const float* d_taps,
+                                const std::vector<DFlashBatchCommitReq>& reqs,
+                                Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream) {
+  CommitDFlashContextBatchGpu(w, d_taps, reqs, ws, stream);
 }
 
 }  // namespace crucible::inkling2
