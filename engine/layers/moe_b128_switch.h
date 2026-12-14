@@ -21,11 +21,7 @@ inline constexpr int kMoeB128Stream = 3;
 inline constexpr int kMoeB128Hold = 12;
 inline constexpr int kMoeB128Stage = 13;
 inline constexpr int kMoeB128Default = kMoeB128Stage;
-#ifdef QWEN4_MODEL_TARGET
-inline constexpr int kMoeSgStageMaxR = 8;
-#else
 inline constexpr int kMoeSgStageMaxR = 4;
-#endif
 
 // Width pairs (routed kr, shared ks) served by persistent stream-grid MoeSgKernel and MoeSgStageKernel:
 //   - (4, 6): Qwen4 4.08bpw-hq, Flash-Next 4.05bpw
@@ -92,17 +88,12 @@ inline constexpr bool MoeSgStageUseStagedK6(int r, int ks) {
 #endif
 }
 
-// Minimum waves per EU for MoeSgStageKernel<R>: WPE = 8 for R <= 4 (<= 192 VGPRs -> 2 blocks/CU = 80 blocks),
-// WPE = 6 for R = 5..8 on Qwen4 (matches MoeSgKernel<5..8>, <= 256 VGPRs, 0 spills, grid_cap = 50).
+// Minimum waves per EU for MoeSgStageKernel<R> (R = 1..4): WPE = 8 (<= 192 VGPRs -> 2 blocks/CU = 80 blocks).
 inline constexpr int MoeSgStageWaves(int r, int kr, int default_waves) {
+  (void)r;
   (void)kr;
   (void)default_waves;
-#ifdef QWEN4_MODEL_TARGET
-  return r <= 4 ? 8 : 6;
-#else
-  (void)r;
   return 8;
-#endif
 }
 
 // Steps in flight for shared width `ks` (must divide both kHidden/64 and kMoeInter/64).

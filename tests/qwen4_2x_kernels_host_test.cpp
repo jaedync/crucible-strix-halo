@@ -1,13 +1,11 @@
 // Pure-host C++20 unit tests verifying exact bit-level indexing, reduction order, and numerical
 // invariants for the v0.44.26 Qwen4 2x structural breakthroughs:
-//   1. MtpPrepKernel 256-thread vs 1024-thread exact bit-for-bit (0 ULP) BlockSum<1024> parity
-//      on both Qwen4 (2048/8192) and Flash-Next (2560/10240).
-//   2. HcQ8WmmaHiLo FP16 hi+lo residual splitting accuracy (<1e-6 rel_l2 even on 80x outliers).
-//   3. DFlashQ4 coalesced 512 B WMMA tile-major layout + unpack bijection vs DFlashQ4GemvRefHost.
-//   4. DraftQ2 coalesced 512 B tile-pair reorder + exact 2-sub FP16 unpack + xs staging bijection
+//   1. HcQ8WmmaHiLo FP16 hi+lo residual splitting accuracy (<1e-6 rel_l2 even on 80x outliers).
+//   2. DFlashQ4 coalesced 512 B WMMA tile-major layout + unpack bijection vs DFlashQ4GemvRefHost.
+//   3. DraftQ2 coalesced 512 B tile-pair reorder + exact 2-sub FP16 unpack + xs staging bijection
 //      vs DraftQDotRef for both Qwen4 (kHidden=2048) and Flash-Next (kHidden=2560), including AppendBlocks.
-//   5. GdnVerifySplit ring-slot non-aliasing bound (R <= kSpecSpanMax = 13) and pend-write ordering.
-//   6. DFlashSlidingAttnGqa causal window + Split-K online-softmax parity across R = 1..16.
+//   4. GdnVerifySplit ring-slot non-aliasing bound (R <= kSpecSpanMax = 13) and pend-write ordering.
+//   5. DFlashSlidingAttnGqa causal window + Split-K online-softmax parity across R = 1..16.
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -31,96 +29,6 @@ uint32_t FloatBits(float x) {
   uint32_t u = 0;
   std::memcpy(&u, &x, sizeof(u));
   return u;
-}
-
-float BitsFloat(uint32_t u) {
-  float x = 0.f;
-  std::memcpy(&x, &u, sizeof(x));
-  return x;
-}
-
-// Exact host simulation of gfx1151 32-lane butterfly WaveSum (xor 16, 8, 4, 2, 1).
-float SimWaveSum32(const float v[32]) {
-  float cur[32];
-  for (int i = 0; i < 32; ++i) cur[i] = v[i];
-  for (int mask : {16, 8, 4, 2, 1}) {
-    float nxt[32];
-    for (int i = 0; i < 32; ++i) nxt[i] = cur[i] + cur[i ^ mask];
-    for (int i = 0; i < 32; ++i) cur[i] = nxt[i];
-  }
-  return cur[0];
-}
-
-void TestMtpPrep256BitExact() {
-  std::mt19937 rng(20260426);
-  std::normal_distribution<float> nd(0.f, 3.5f);
-  for (auto [hidden, wide] : std::array<std::pair<int, int>, 2>{{{2048, 8192}, {2560, 10240}}}) {
-    std::vector<uint16_t> emb(hidden);
-    std::vector<float> stack(wide);
-    for (int i = 0; i < hidden; ++i) {
-      float v = nd(rng);
-      if (i % 97 == 0) v *= 40.f;  // outlier stress
-      uint32_t u = FloatBits(v);
-      emb[i] = uint16_t(u >> 16);
-    }
-    for (int i = 0; i < wide; ++i) {
-      stack[i] = nd(rng) * ((i % 131 == 0) ? 50.f : 1.f);
-    }
-
-    // Reference 1024-thread BlockSum<1024> order: 32 waves of 32 lanes, summed in wave order 0..31.
-    float ref_red_e[32]{}, ref_red_h[32]{};
-    for (int wave = 0; wave < 32; ++wave) {
-      float le[32]{}, lh[32]{};
-      for (int lane = 0; lane < 32; ++lane) {
-        const int t = wave * 32 + lane;
-        float se = 0.f, sh = 0.f;
-        for (int d = t; d < hidden; d += 1024) {
-          const float v = BitsFloat(uint32_t(emb[d]) << 16);
-          se += v * v;
-        }
-        for (int c = t; c < wide; c += 1024) sh += stack[c] * stack[c];
-        le[lane] = se;
-        lh[lane] = sh;
-      }
-      ref_red_e[wave] = SimWaveSum32(le);
-      ref_red_h[wave] = SimWaveSum32(lh);
-    }
-    float ref_se = 0.f, ref_sh = 0.f;
-    for (int i = 0; i < 32; ++i) {
-      ref_se += ref_red_e[i];
-      ref_sh += ref_red_h[i];
-    }
-
-    // New 256-thread MtpPrepKernel: 8 waves x 4 quarters -> red[q * 8 + w], summed 0..31.
-    float got_red_e[32]{}, got_red_h[32]{};
-    for (int q = 0; q < 4; ++q) {
-      for (int w = 0; w < 8; ++w) {
-        float le[32]{}, lh[32]{};
-        for (int lane = 0; lane < 32; ++lane) {
-          const int vt = (w * 32 + lane) + 256 * q;
-          float se = 0.f, sh = 0.f;
-          for (int d = vt; d < hidden; d += 1024) {
-            const float v = BitsFloat(uint32_t(emb[d]) << 16);
-            se += v * v;
-          }
-          for (int c = vt; c < wide; c += 1024) sh += stack[c] * stack[c];
-          le[lane] = se;
-          lh[lane] = sh;
-        }
-        got_red_e[q * 8 + w] = SimWaveSum32(le);
-        got_red_h[q * 8 + w] = SimWaveSum32(lh);
-      }
-    }
-    float got_se = 0.f, got_sh = 0.f;
-    for (int i = 0; i < 32; ++i) {
-      assert(FloatBits(got_red_e[i]) == FloatBits(ref_red_e[i]));
-      assert(FloatBits(got_red_h[i]) == FloatBits(ref_red_h[i]));
-      got_se += got_red_e[i];
-      got_sh += got_red_h[i];
-    }
-    assert(FloatBits(got_se) == FloatBits(ref_se));
-    assert(FloatBits(got_sh) == FloatBits(ref_sh));
-  }
 }
 
 void TestHcHiLoSplitPrecision() {
@@ -506,12 +414,11 @@ void TestDFlashSlidingAttnGqaMath() {
 }  // namespace
 
 int main() {
-  TestMtpPrep256BitExact();
   TestHcHiLoSplitPrecision();
   TestDFlashQ4TileMajorBijection();
   TestDraftQ2TilePairBijection();
   TestGdnHistRingNonAliasingBound();
   TestDFlashSlidingAttnGqaMath();
-  std::printf("qwen4_2x_kernels_host_test: ALL 6 CHECKS PASSED\n");
+  std::printf("qwen4_2x_kernels_host_test: ALL 5 CHECKS PASSED\n");
   return 0;
 }

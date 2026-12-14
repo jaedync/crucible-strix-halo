@@ -151,7 +151,7 @@
     host_tokens_.CopyTo(tok_,tokens.data(),rows);
     profile_scope_="mtp_spans:";
     Mark("start");
-    MtpPrepKernel<<<rows,256>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
+    MtpPrepKernel<<<rows,1024>>>(m_.embed,tok_,mtp_stacks_,m_.mtp.ne1,m_.mtp.nh1,mE_,mN_);
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16,kHidden,kHidden,mE_,kHidden,mep_,kHidden,nullptr,rows,false,false);
@@ -307,7 +307,7 @@
           max_r = std::max(max_r, span.rows);
           max_kr = std::max(max_kr, span.replay + span.rows);
         }
-        if (max_r >= 1 && max_r <= kSpecSpanMax && max_kr <= 31) {
+        if (max_r >= 2 && max_r <= kSpecSpanMax && max_kr <= 31) {
           GdnSplitScratch sc = gdn_split_;
           sc.xh_base = G.a_out.jobs[0].xh;
           if (pend_rows_ != kMaxRows)

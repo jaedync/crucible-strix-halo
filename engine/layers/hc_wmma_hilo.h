@@ -1,7 +1,7 @@
 // Fused 2-launch high+low FP16 WMMA INT8 hyper-connection read for Qwen4 (R = 1..16).
 //
 // Replaces scalar FP32 VALU HcQ8DotsKernel + HcQ8MixKernel on Qwen4 multi-row decode/verify
-// (R = 2..16, !NumericsExact()) while preserving full FP32 precision via high/low residual
+// (R = 7..16, !NumericsExact()) while preserving full FP32 precision via high/low residual
 // splitting inside a single 16x16x16 WMMA tile:
 //   - Rows 0..7 of each WMMA A-tile hold hi = fp16(v); rows 8..15 hold lo = fp16((v - hi) * 4096).
 //   - For R <= 8 (ROW_TILES = 1), one WMMA per K-step computes both hi and lo with zero extra

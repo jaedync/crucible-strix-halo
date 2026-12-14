@@ -158,7 +158,99 @@ __device__ __forceinline__ prefill::H16 DraftQ2Unpack16(uint32_t w, _Float16 sc)
   return out;
 }
 
-// Single-pass R = 1..16 FP16 WMMA 2-bit coarse draft head (both Qwen4 kHidden=2048 and Flash-Next kHidden=2560).
+// Fast coalesced vector-dot 2-bit coarse draft head for n = 1..2 (MTP-7 single-row drafting).
+// Reads the exact same 512 B tile-paired layout as DraftQ2WmmaKernel with 4..8 KiB LDS, zero
+// shuffles inside the K loop, and full memory bandwidth (~220 GB/s), avoiding WMMA 16-row waste.
+template <int NR>
+__global__ void __launch_bounds__(256) DraftQ2TileVecKernel(
+    const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
+    const __half* __restrict__ xh, int n, int V,
+    float* __restrict__ logits, float* __restrict__ maxima) {
+  static_assert(NR == 1 || NR == 2);
+  constexpr int L = DraftQLoads(kHidden, 2);  // 32 on Qwen4, 40 on Flash-Next
+  constexpr int kLPairs = L / 2;
+  constexpr int H = kHidden / 2;
+  __shared__ uint32_t xs_raw[NR * H];
+  __shared__ float wave_max[8][NR];
+  const __half2* xs = reinterpret_cast<const __half2*>(xs_raw);
+
+  const int t = threadIdx.x;
+  const int wave = t >> 5, lane = t & 31, half = lane >> 4, r16 = lane & 15;
+  const int tile = blockIdx.x * 8 + wave;
+  for (int i = t; i < NR * H; i += 256) {
+    xs_raw[i] = i < n * H ? reinterpret_cast<const uint32_t*>(xh)[i] : 0u;
+  }
+  __syncthreads();
+
+  const __half2 bias = __float2half2_rn(1024.f), center = __float2half2_rn(1.5f);
+  const size_t tile_base = (size_t)tile * kLPairs;
+  static_assert((kLPairs & 1) == 0);
+  float acc[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) acc[r] = 0.f;
+
+  uint4 q0 = LoadNT(words_t + (tile_base + 0) * 32 + lane);
+  uint4 q1 = LoadNT(words_t + (tile_base + 1) * 32 + lane);
+  float s0 = __half2float(scales_t[(tile_base + 0) * 32 + lane]);
+  float s1 = __half2float(scales_t[(tile_base + 1) * 32 + lane]);
+#pragma unroll 1
+  for (int gp = 0; gp < kLPairs; gp += 2) {
+    uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = make_uint4(0u, 0u, 0u, 0u);
+    float ns0 = 0.f, ns1 = 0.f;
+    if (gp + 2 < kLPairs) {
+      n0 = LoadNT(words_t + (tile_base + gp + 2) * 32 + lane);
+      n1 = LoadNT(words_t + (tile_base + gp + 3) * 32 + lane);
+      ns0 = __half2float(scales_t[(tile_base + gp + 2) * 32 + lane]);
+      ns1 = __half2float(scales_t[(tile_base + gp + 3) * 32 + lane]);
+    }
+    const uint4 qs[2] = {q0, q1};
+    const float ss[2] = {s0, s1};
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int g = (gp + u) * 2 + half;
+      const uint32_t w4[4] = {qs[u].x, qs[u].y, qs[u].z, qs[u].w};
+      float part[NR];
+#pragma unroll
+      for (int r = 0; r < NR; ++r) part[r] = 0.f;
+#pragma unroll
+      for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) {
+          const uint32_t raw = ((w4[wi] >> (jj * 2)) & 0x00030003u) | 0x64006400u;
+          const __half2 v = __hsub2(__hsub2(*reinterpret_cast<const __half2*>(&raw), bias), center);
+#pragma unroll
+          for (int r = 0; r < NR; ++r) part[r] = Dot2(v, xs[r * H + (wi * 8 + jj) * L + g], part[r]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < NR; ++r) acc[r] += part[r] * ss[u];
+    }
+    q0 = n0; q1 = n1;
+    s0 = ns0; s1 = ns1;
+  }
+
+  const int tok = tile * 16 + r16;
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    if (r < n) {
+      const float val = acc[r] + __shfl_xor(acc[r], 16);
+      if (half == 0) logits[(size_t)r * V + tok] = val;
+      float mx = val;
+#pragma unroll
+      for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
+      if (lane == 0) wave_max[wave][r] = mx;
+    }
+  }
+  __syncthreads();
+  if (t < n) {
+    float m = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, wave_max[w][t]);
+    maxima[(size_t)t * (V / 128) + blockIdx.x] = m;
+  }
+}
+
+// Single-pass R = 3..16 FP16 WMMA 2-bit coarse draft head (both Qwen4 kHidden=2048 and Flash-Next kHidden=2560).
 // Grid: (blocks_) of 256 threads (8 waves, 16 tokens/wave = 128 tokens/block, exact 16 KiB LDS -> 4 blocks/CU).
 // Reads coalesced 512 B tile-paired words [(tile * (L/2) + gp) * 32 + lane] via LoadNT + __shfl_xor(16),
 // lifting 98K head bandwidth from ~93 GB/s VALU to ~220+ GB/s and scoring n = 1..16 rows in one DRAM pass.
@@ -412,10 +504,11 @@ class DraftQuantHead {
  public:
   template <typename Linear>
   DraftQuantHead(const Linear& head, const Linear& weights, const std::vector<int>& blocks, int bits,
-                 int cap_blocks = 0)
+                 int cap_blocks = 0, bool use_wmma = false)
       : bits_(bits), blocks_((int)blocks.size()),
         cap_blocks_(cap_blocks > (int)blocks.size() ? std::min(cap_blocks, kDraftQMaxBlocks) : (int)blocks.size()),
         V_((int)blocks.size() * 128), K_(weights.K),
+        wmma_q2_(use_wmma && bits == 2),
         tiles_(weights.tiles), svh_(weights.svh) {
 #ifdef QWEN4_MODEL_TARGET
     const bool ok_k = (K_ >= 3 && K_ <= 8);
@@ -548,7 +641,7 @@ class DraftQuantHead {
     HIP_OK(hipFree(dense));
     HIP_OK(hipFree(ids));
     const size_t dst_row = (size_t)dst_block0 * 128;
-    if (bits_ == 2) {
+    if (wmma_q2_) {
       // Reorder into coalesced 512 B WMMA tile-pairs: [tile][gp][lane 0..15=g0, 16..31=g1].
       const int L = DraftQLoads(kHidden, 2);
       const int LP = L / 2;
@@ -582,14 +675,22 @@ class DraftQuantHead {
   void Launch(const __half* xh, int n, float* logits, hipStream_t stream) const {
     const auto* w = reinterpret_cast<const uint4*>(words_);
     if constexpr (BITS == 2) {
-      for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
-        const int cn = std::min(kDraftQMaxRows, n - r0);
-        const __half* xh_c = xh + (size_t)r0 * kHidden;
-        float* log_c = logits + (size_t)r0 * V_;
-        float* max_c = maxima_ + (size_t)r0 * blocks_;
-        DraftQ2WmmaKernel<<<blocks_, 256, 0, stream>>>(w, scales_, xh_c, cn, V_, log_c, max_c);
+      if (wmma_q2_) {
+        for (int r0 = 0; r0 < n; r0 += kDraftQMaxRows) {
+          const int cn = std::min(kDraftQMaxRows, n - r0);
+          const __half* xh_c = xh + (size_t)r0 * kHidden;
+          float* log_c = logits + (size_t)r0 * V_;
+          float* max_c = maxima_ + (size_t)r0 * blocks_;
+          if (cn == 1) {
+            DraftQ2TileVecKernel<1><<<blocks_, 256, 0, stream>>>(w, scales_, xh_c, cn, V_, log_c, max_c);
+          } else if (cn == 2) {
+            DraftQ2TileVecKernel<2><<<blocks_, 256, 0, stream>>>(w, scales_, xh_c, cn, V_, log_c, max_c);
+          } else {
+            DraftQ2WmmaKernel<<<blocks_, 256, 0, stream>>>(w, scales_, xh_c, cn, V_, log_c, max_c);
+          }
+        }
+        return;
       }
-      return;
     }
     for (int r0 = 0; r0 < n; r0 += 8) {
       const int cn = std::min(8, n - r0);
@@ -606,6 +707,7 @@ class DraftQuantHead {
   }
 
   int bits_, blocks_, cap_blocks_, V_, K_;
+  bool wmma_q2_ = false;
   const uint32_t* tiles_;
   const __half* svh_;
   uint32_t* words_ = nullptr;

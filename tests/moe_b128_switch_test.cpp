@@ -31,18 +31,13 @@ int main() {
            MoeB128UsesStreamGrid(m, 24) && MoeB128UsesStreamGrid(m, 32) &&
            !MoeB128UsesStreamGrid(m, 1) && !MoeB128UsesStreamGrid(m, 33) && MoeSgCtlNeeded(m));
   }
-  // Unified fused-stage stream-grid kernel serves R = 1..kMoeSgStageMaxR in mode 13 only
-  // (R = 1..8 on Qwen4, R = 1..4 on Flash-Next; larger passes use unfused MoeSgKernel).
-#ifdef QWEN4_MODEL_TARGET
-  static_assert(kMoeSgStageMaxR == 8);
-#else
+  // Unified fused-stage stream-grid kernel serves R = 1..4 in mode 13 only (R = 5..32 use unfused MoeSgKernel).
   static_assert(kMoeSgStageMaxR == 4);
-#endif
   for (int r = 1; r <= kMoeSgStageMaxR; ++r) {
     assert(MoeB128UsesSgStage(13, r));
     assert(!MoeB128UsesSgStage(12, r) && !MoeB128UsesSgStage(3, r) && !MoeB128UsesSgStage(0, r));
   }
-  assert(!MoeB128UsesSgStage(13, 0) && !MoeB128UsesSgStage(13, kMoeSgStageMaxR + 1) &&
+  assert(!MoeB128UsesSgStage(13, 0) && !MoeB128UsesSgStage(13, 5) && !MoeB128UsesSgStage(13, 8) &&
          !MoeB128UsesSgStage(13, 16));
   // Multi-K stream-grid width support: K4+K6, K4/K5/K6+K8, and K3/K3.5/K4+K7.
   for (auto [kr, ks] : std::initializer_list<std::pair<int, int>>{

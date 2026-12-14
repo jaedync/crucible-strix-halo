@@ -413,7 +413,9 @@ class Engine {
     if (exl3_q_bits > 0) {
       const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
                                    : (int)blocks.size();
-      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks);
+      // Use WMMA tile-pair layout for DFlash2 multi-row drafting (n=3..16); keep DraftQGemv for MTP (n=1).
+      draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks,
+                                                  !build_front);
       HIP_OK(hipDeviceSynchronize());
       std::fprintf(stderr, "draft head q%d (CRUCIBLE_DRAFT_HEAD): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                    exl3_q_bits, draft_q_->Vocabulary(), draft_q_->Bytes() / 1e6, kDraftQBlocks);
@@ -2164,7 +2166,7 @@ class Engine {
 
   // Runs the MTP input fusion (embed + stack -> H_) for R rows reading device token IDs `d_tok` and stacks `stacks`.
   void MtpInputFusion(const Plans& P, const int* d_tok, const float* stacks, int R) {
-    MtpPrepKernel<<<R, 256>>>(m_.embed, d_tok, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
+    MtpPrepKernel<<<R, 1024>>>(m_.embed, d_tok, stacks, m_.mtp.ne1, m_.mtp.nh1, mE_, mN_);
 #ifdef QWEN4_MODEL_TARGET
     if (m_.mtp.fe.IsBf16())
       qwen4::LaunchBf16Linear(m_.mtp.fe.bf16, kHidden, kHidden, mE_, kHidden, mep_, kHidden, nullptr, R, false, false);
@@ -2536,15 +2538,7 @@ class Engine {
       case 1: MoeSgStageDispatchWidths<1>(moe_b128_, G.kr, G.ks, a); break;
       case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
       case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
-#ifdef QWEN4_MODEL_TARGET
-      case 4: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
-      case 5: MoeSgStageDispatchWidths<5>(moe_b128_, G.kr, G.ks, a); break;
-      case 6: MoeSgStageDispatchWidths<6>(moe_b128_, G.kr, G.ks, a); break;
-      case 7: MoeSgStageDispatchWidths<7>(moe_b128_, G.kr, G.ks, a); break;
-      default: MoeSgStageDispatchWidths<8>(moe_b128_, G.kr, G.ks, a); break;
-#else
       default: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
-#endif
     }
 #endif
   }
@@ -3312,7 +3306,9 @@ class Engine {
         //   does not contend with multi-row routed MoE traffic immediately following BlockMoe's HC read.
         const bool pub_dots = (R == 1) || !is_hcm;
         const bool pub_mix = (R == 1);
-        if (!NumericsExact() && R >= 1 && R <= kHcWRowsMax) {
+        // HcQ8WmmaHiLo wins from R >= 7 on gfx1151 silicon (R=8: 1.12x, R=12: 1.73x, R=16: 2.01x);
+        // R = 1..6 stays on LaunchHcQ8Rows (scalar VALU avoids WMMA tile waste and atomic Mid overhead).
+        if (!NumericsExact() && R >= 7 && R <= kHcWRowsMax) {
           HcQ8WmmaHiLoLaunch(hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, hc.q8, pub_dots, pub_mix);
         } else {
           qwen4::LaunchHcQ8Rows(hc.q8, hc.M, hc.w1, H_, R, x_, inject ? post_ : nullptr, hcw_, nullptr, pub_dots,

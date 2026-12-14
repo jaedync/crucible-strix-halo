@@ -241,7 +241,7 @@ void TestGdnVerifySplit() {
         if (R < 8 && replay > 7) continue;
         // a.hist is a 16-slot ring reading 3 prior slots, so R > kSpecSpanMax (13) is only non-aliasing at pos0 = 0.
         const int pos0 = (R > 13) ? 0 : 11;
-        const int commit = (R > 1) ? (R - 1) : 1;
+        const int commit = (replay > 0 || R <= 2) ? 1 : (R - 1);
         const bool use_span = (R > 8 || replay >= 8);
         const int pend_rows = use_span ? 2 * kMaxRows : kMaxRows;
 

@@ -240,8 +240,10 @@ void TestDraftQ2Wmma() {
   float* d_max = AllocZero<float>(16 * (size_t)kPBlocks);
 
   bool ok = true;
-  for (int n : {1, 7, 15}) {
-    DraftQ2WmmaKernel<<<kPBlocks, 256>>>(d_wt, d_st, d_x, n, kPV, d_log, d_max);
+  for (int n : {1, 2, 7, 15}) {
+    if (n == 1) DraftQ2TileVecKernel<1><<<kPBlocks, 256>>>(d_wt, d_st, d_x, n, kPV, d_log, d_max);
+    else if (n == 2) DraftQ2TileVecKernel<2><<<kPBlocks, 256>>>(d_wt, d_st, d_x, n, kPV, d_log, d_max);
+    else DraftQ2WmmaKernel<<<kPBlocks, 256>>>(d_wt, d_st, d_x, n, kPV, d_log, d_max);
     auto lg = CopyBack(d_log, (size_t)n * kPV);
     auto mx = CopyBack(d_max, (size_t)n * kPBlocks);
     float max_diff = 0.f, max_mdiff = 0.f;
@@ -260,9 +262,10 @@ void TestDraftQ2Wmma() {
       }
     }
     if (max_diff > 5e-2f || max_mdiff > 1e-6f) ok = false;
-    std::printf("  DraftQ2Wmma n=%2d: max_logit_diff=%.2e max_blkmax_diff=%.2e\n", n, max_diff, max_mdiff);
+    std::printf("  DraftQ2(%s) n=%2d: max_logit_diff=%.2e max_blkmax_diff=%.2e\n",
+                n <= 2 ? "TileVec" : "Wmma", n, max_diff, max_mdiff);
   }
-  Check(ok, "DraftQ2Wmma matches DraftQDotRef and block maxima across n=1, 7, 15");
+  Check(ok, "DraftQ2 (TileVec n=1..2 + Wmma n=7,15) matches DraftQDotRef and block maxima");
   HIP_OK(hipFree(d_wt)); HIP_OK(hipFree(d_st)); HIP_OK(hipFree(d_log)); HIP_OK(hipFree(d_max));
 
   // Full 98K benchmark!
@@ -270,12 +273,22 @@ void TestDraftQ2Wmma() {
   __half* d_s98 = AllocZero<__half>((size_t)V * L);
   float* d_l98 = AllocZero<float>(16 * (size_t)V);
   float* d_m98 = AllocZero<float>(16 * (size_t)kBlocks);
-  for (int n : {1, 7, 15}) {
+  for (int n : {1, 2, 7, 15}) {
     const float us = BenchUs([&] {
-      DraftQ2WmmaKernel<<<kBlocks, 256>>>(d_w98, d_s98, d_x, n, V, d_l98, d_m98);
+      if (n == 1) DraftQ2TileVecKernel<1><<<kBlocks, 256>>>(d_w98, d_s98, d_x, n, V, d_l98, d_m98);
+      else if (n == 2) DraftQ2TileVecKernel<2><<<kBlocks, 256>>>(d_w98, d_s98, d_x, n, V, d_l98, d_m98);
+      else DraftQ2WmmaKernel<<<kBlocks, 256>>>(d_w98, d_s98, d_x, n, V, d_l98, d_m98);
     }, 8, 30);
     const double gb = (double(V) * L * (16.0 + 2.0)) / 1e9;
-    std::printf("  BENCH DraftQ2Wmma 98K n=%2d: %.1f us (%.1f GB/s)\n", n, us, gb / (us * 1e-6));
+    std::printf("  BENCH DraftQ2(%s) 98K n=%2d: %.1f us (%.1f GB/s)\n",
+                n <= 2 ? "TileVec" : "Wmma", n, us, gb / (us * 1e-6));
+  }
+  {
+    const float us_old = BenchUs([&] {
+      DraftQGemvKernel<2, 1><<<kBlocks, 256, kHidden * sizeof(__half)>>>(d_w98, d_s98, d_x, 1, V, d_l98, d_m98);
+    }, 8, 30);
+    const double gb = (double(V) * L * (16.0 + 2.0)) / 1e9;
+    std::printf("  BENCH DraftQGemv<2,1> 98K n= 1: %.1f us (%.1f GB/s)\n", us_old, gb / (us_old * 1e-6));
   }
   HIP_OK(hipFree(d_w98)); HIP_OK(hipFree(d_s98)); HIP_OK(hipFree(d_l98)); HIP_OK(hipFree(d_m98)); HIP_OK(hipFree(d_x));
 }

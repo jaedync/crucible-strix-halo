@@ -53,11 +53,9 @@ struct MoeSgRouteState {
 constexpr int kSgRouteWaves = kExperts <= 256 ? 8 : 4;
 
 // Temporary routing scratch used only during the prologue; aliased with per-wave x/weight LDS (`smem.run`).
-// Caps concurrent candidate buffers at 4 waves so MoeSgRouteScratch<8> (<= 11.3 KB) stays strictly inside run.xl.
 template <int R>
 struct MoeSgRouteScratch {
-  static constexpr int kRouteW = R <= 4 ? kSgRouteWaves : 4;
-  static constexpr int kBufRows = R < kRouteW ? R : kRouteW;
+  static constexpr int kBufRows = R < kSgRouteWaves ? R : kSgRouteWaves;
   float cv[kBufRows * kExperts];
   int ci[kBufRows * kExperts];
   int sel[R * kTopK];
@@ -138,11 +136,10 @@ __device__ __forceinline__ void MoeSgStagePrologue(const MoeSgStageArgs& a, MoeS
                                                    MoeSgRouteScratch<R>& rt) {
   const int t = threadIdx.x, w = t >> 5, slots = R * kTopK;
   static_assert(R * kTopK <= 256 && R * kSlots <= 256, "prologue assumes single-pass slot threads");
-  constexpr int kRouteW = MoeSgRouteScratch<R>::kRouteW;
-  for (int r0 = 0; r0 < R; r0 += kRouteW) {
-    if (w < kRouteW && r0 + w < R)
+  for (int r0 = 0; r0 < R; r0 += kSgRouteWaves) {
+    if (w < kSgRouteWaves && r0 + w < R)
       MoeSgStageRouteRow<R>(a.logits + (size_t)(r0 + w) * (kExperts + 1), r0 + w, w, st, rt);
-    if constexpr (R > kRouteW) __syncthreads();
+    if constexpr (R > kSgRouteWaves) __syncthreads();
   }
   if (t == 0) st.n = 0;
   __syncthreads();
