@@ -1375,7 +1375,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3CoopDecodeWmmaK6Kernel(
   constexpr int kPad = 132;
   using B128u4 = uint32_t __attribute__((ext_vector_type(4)));
   alignas(16) __shared__ uint32_t s_wt[8 * kChunk * kT];               // 12,288 B
-  alignas(16) __shared__ uint32_t s_tr[8 * crucible::kGemmWaveWords];  // 4,096 B
+  alignas(16) __shared__ uint32_t s_tr[8 * crucible::kGemmWaveWords];  // 6,144 B (8 * 192 * 4)
   alignas(16) __shared__ float s_red[8][16][16];                       // 8,192 B
   alignas(16) __shared__ float stage[16 * kPad];                       // 8,448 B
 
@@ -2850,7 +2850,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25ArFastKernel(
 #endif
 }
 
-// Persistent zero-barrier K=25 dedup MoE GEMV (T in 2..16, S=1, 26.6 KiB LDS -> 2 WGs/CU; off under CRUCIBLE_EXACT=1).
+// Persistent zero-barrier K=25 dedup MoE GEMV (T in 2..16, S=1, 26,624 B LDS; 1 WG/CU at 208 VGPRs on gfx1151; off under CRUCIBLE_EXACT=1).
 // Eliminates workgroup barrier stalls (340M -> 0 cycles) and breaks 20 KiB gate/up stride camping (183 -> 223 GB/s).
 // Specializes cnt==1 (70-75% of buckets) and handles up to 4 rows/pass (looping for cnt>4, <2.2% of buckets). SCRATCH=0.
 __global__ void __launch_bounds__(256) Glm5NextMoeK25DedupFastKernel(
@@ -2864,7 +2864,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25DedupFastKernel(
   constexpr int kChunkBytes = kChunkDwords * 4;
   constexpr int kXChunkDwords = kChunk * 8;
   alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];       // 10,240 B
-  alignas(16) __shared__ uint32_t s_xs[8 * 4 * kXChunkDwords];  // 16,384 B (26,624 B total -> 2 WGs/CU!)
+  alignas(16) __shared__ uint32_t s_xs[8 * 4 * kXChunkDwords];  // 16,384 B (26,624 B LDS; 1 WG/CU at 208 VGPRs on gfx1151)
 
   const int u = __builtin_amdgcn_readfirstlane(*bucket_count);
   const int n_groups = __builtin_amdgcn_readfirstlane(out_dim >> 7);
