@@ -391,6 +391,7 @@ template<int RM,bool P,int KMAX=5,bool HALF=false> __global__ void __launch_boun
       if (j.K==2) PrefillMoeGemmBody<2,RM,P,HALF>(j,it,ws);
       else if (j.K==25) PrefillMoeGemmBody<25,RM,P,HALF>(j,it,ws);
       else if (j.K==3) PrefillMoeGemmBody<3,RM,P,HALF,1>(j,it,ws);
+      else if (j.K==5) PrefillMoeGemmBody<5,RM,P,HALF,1>(j,it,ws);
       else if (j.K==6) PrefillMoeGemmBody<6,RM,P,HALF,1>(j,it,ws);
       else __builtin_trap();
     }
@@ -401,6 +402,11 @@ template<int RM,bool P,int KMAX=5,bool HALF=false> __global__ void __launch_boun
     else if constexpr (KMAX==kPrefillMoeK7Half) {
       if (j.K==7) PrefillMoeGemmBody<7,RM,P,HALF,1>(j,it,ws);
       else if (j.K==35) PrefillMoeGemmBody<35,RM,P,HALF>(j,it,ws);
+      else __builtin_trap();
+    }
+    else if constexpr (KMAX==kPrefillMoeK8Half) {
+      if (j.K==8) PrefillMoeGemmBody<8,RM,P,HALF,1>(j,it,ws);
+      else if (j.K==35) PrefillMoeGemmBody<35,RM,P,HALF,1>(j,it,ws);
       else __builtin_trap();
     }
     else if constexpr (KMAX==8) {
@@ -484,6 +490,7 @@ inline void LaunchPrefillMoeGemm(PrefillGemmShape g, const Exl3GemmJob* jobs, co
 void LaunchPrefillMoeGemmF32Modular(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
                                     const int* count, int kmax) {
   if (kmax == kPrefillMoeK7Half) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK7Half, false>(g, jobs, items, count); return; }
+  if (kmax == kPrefillMoeK8Half) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK8Half, false>(g, jobs, items, count); return; }
   if (kmax == kPrefillMoeK6Low) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK6Low, false>(g, jobs, items, count); return; }
   if (kmax == 7) { LaunchPrefillMoeGemmWideHalf<7, false>(g, jobs, items, count); return; }
   if (kmax == 8) { LaunchPrefillMoeGemmWideHalf<8, false>(g, jobs, items, count); return; }
@@ -513,6 +520,7 @@ void LaunchPrefillMoeGemmF32Modular(PrefillGemmShape g, const Exl3GemmJob* jobs,
 void LaunchPrefillMoeGemmF16Modular(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
                                     const int* count, int kmax) {
   if (kmax == kPrefillMoeK7Half) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK7Half, true>(g, jobs, items, count); return; }
+  if (kmax == kPrefillMoeK8Half) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK8Half, true>(g, jobs, items, count); return; }
   if (kmax == kPrefillMoeK6Low) { LaunchPrefillMoeGemmWideHalf<kPrefillMoeK6Low, true>(g, jobs, items, count); return; }
   if (kmax == 7) { LaunchPrefillMoeGemmWideHalf<7, true>(g, jobs, items, count); return; }
   if (kmax == 8) { LaunchPrefillMoeGemmWideHalf<8, true>(g, jobs, items, count); return; }
@@ -663,6 +671,7 @@ template<int RM,int KMAX=5> __global__ void __launch_bounds__(128) PrefillMoeFxK
       if (j.K==2) PrefillMoeGemmBody<2,RM,true>(j,it,ws);
       else if (j.K==25) PrefillMoeGemmBody<25,RM,true>(j,it,ws);
       else if (j.K==3) PrefillMoeGemmBody<3,RM,true,false,1>(j,it,ws);
+      else if (j.K==5) PrefillMoeGemmBody<5,RM,true,false,1>(j,it,ws);
       else if (j.K==6) PrefillMoeGemmBody<6,RM,true,false,1>(j,it,ws);
       else __builtin_trap();
     }
@@ -673,6 +682,11 @@ template<int RM,int KMAX=5> __global__ void __launch_bounds__(128) PrefillMoeFxK
     else if constexpr (KMAX==kPrefillMoeK7Half) {
       if (j.K==7) PrefillMoeGemmBody<7,RM,true,false,1>(j,it,ws);
       else if (j.K==35) PrefillMoeGemmBody<35,RM,true>(j,it,ws);
+      else __builtin_trap();
+    }
+    else if constexpr (KMAX==kPrefillMoeK8Half) {
+      if (j.K==8) PrefillMoeGemmBody<8,RM,true,false,1>(j,it,ws);
+      else if (j.K==35) PrefillMoeGemmBody<35,RM,true,false,1>(j,it,ws);
       else __builtin_trap();
     }
     else if constexpr (KMAX==8) {
@@ -710,6 +724,7 @@ inline void LaunchPrefillMoeFx(int rm, const PrefillMoe& a, bool k6 = false) {
 inline void LaunchPrefillMoeGemmK(PrefillGemmShape g, const Exl3GemmJob* jobs, const Exl3GemmItem* items,
                                   const int* count, int kmax, bool half = false) {
   if (kmax == kPrefillMoeK7Half) LaunchPrefillMoeGemmWide<kPrefillMoeK7Half>(g, jobs, items, count, half);
+  else if (kmax == kPrefillMoeK8Half) LaunchPrefillMoeGemmWide<kPrefillMoeK8Half>(g, jobs, items, count, half);
   else if (kmax == kPrefillMoeK6Low) LaunchPrefillMoeGemmWide<kPrefillMoeK6Low>(g, jobs, items, count, half);
   else if (kmax == 7) LaunchPrefillMoeGemmWide<7>(g, jobs, items, count, half);
   else if (kmax == 8) LaunchPrefillMoeGemmWide<8>(g, jobs, items, count, half);
@@ -727,6 +742,10 @@ void LaunchPrefillMoeFxK(int rm, const PrefillMoe& a, int kmax) {
     if (rm==6) PrefillMoeFxKernel<6,kPrefillMoeK7Half><<<2048,128>>>(a,lead);
     else if (rm==4) PrefillMoeFxKernel<4,kPrefillMoeK7Half><<<2048,128>>>(a,lead);
     else PrefillMoeFxKernel<2,kPrefillMoeK7Half><<<2048,128>>>(a,lead);
+  } else if (kmax == kPrefillMoeK8Half) {
+    if (rm==6) PrefillMoeFxKernel<6,kPrefillMoeK8Half><<<2048,128>>>(a,lead);
+    else if (rm==4) PrefillMoeFxKernel<4,kPrefillMoeK8Half><<<2048,128>>>(a,lead);
+    else PrefillMoeFxKernel<2,kPrefillMoeK8Half><<<2048,128>>>(a,lead);
   } else if (kmax == kPrefillMoeK6Low) {
     if (rm==6) PrefillMoeFxKernel<6,kPrefillMoeK6Low><<<2048,128>>>(a,lead);
     else if (rm==4) PrefillMoeFxKernel<4,kPrefillMoeK6Low><<<2048,128>>>(a,lead);

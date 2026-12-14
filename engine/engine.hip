@@ -1523,13 +1523,15 @@ class Engine {
     Group a_out_abl;
     // CRUCIBLE_LOOP_ADAPTER: standalone shared-expert groups for layers with shared_expert LoRAs.
     Group sh_gu, sh_dn;
-    int kr = 3;  // routed expert K; the shared expert has kr + 2
-    // The shared expert's width: kr + 2 on the K3..6 packs, 7 or 8 on the h6_ng8 packs.
+    int kr = 3;     // routed expert gate/up K
+    int kr_dn = 3;  // routed expert down K (equals kr for uniform routed packs)
+    // The shared expert's width: kr + 2 on the K3..6 packs, or 4..8 on wide/v2/sc packs.
     int ks = 5;
     // R = 1: the gate/up items again in 8-block items (MoeStageKernel).
     GemvItem* d_gu8 = nullptr;
     int n_gu8 = 0;
     bool moe_chunk_fits = false;  // every expert split span is whole kMoeChunk stages
+    bool moe_uniform_k = false;  // all routed experts and shared projections share G.kr and G.ks
     int moe_ib = 16;  // column blocks per expert item: 16, or 20 for the Q4 body (CRUCIBLE_MOE_B128=2, R > 1)
     int state_cache = 0;
   };
@@ -2332,9 +2334,10 @@ class Engine {
   void BlockMoe(int li, const Layer& L, const LayerGroups& G, int R) {
     HcRead(L.hcm, R, true, nullptr, false, nullptr, kWide, 0, false, true);
     Mark("hc_mix");
-    // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps the h6_ng8 packs).
+    // The stage has the K3 and K4 instances only (MoeFusedKernelWide keeps wide and split packs).
     const bool sg_stage = MoeSgStageOn(li, R, G);
-    const bool stage = !sg_stage && MoeStageOn(li, R) && G.gu.cache == 4 && NarrowMoeWidths({G.kr, G.ks});
+    const bool stage = !sg_stage && MoeStageOn(li, R) && G.gu.cache == 4 &&
+                       NarrowMoeWidths(MoeWidths::Split(G.kr, G.kr_dn, G.ks));
 #ifdef QWEN4_MODEL_TARGET
     if (R <= kPackedRows)
       qwen4::LaunchF16RouterSplit4(L.moe.router, kExperts + 1, x_, kHidden, rlog_, kExperts + 1, R);
@@ -2491,7 +2494,7 @@ class Engine {
 #endif
   }
 
-  // Unified fused-stage stream-grid MoE for R = 1..4 (CRUCIBLE_MOE_B128=13, K4 routed + K6 shared, cache 4).
+  // Unified fused-stage stream-grid MoE for R = 1..4 (CRUCIBLE_MOE_B128=13, supported (kr, ks) pairs, cache 4).
   bool MoeSgStageOn(int li, int R, const LayerGroups& G) const {
     if (MoeOverrideActive()) return false;
 #if CRUCIBLE_DEBUG_NONFINITE & 1
@@ -2501,23 +2504,30 @@ class Engine {
 #endif
     const auto& moe = li == kLayers ? m_.mtp.L.moe : m_.L[li].moe;
     const bool layer_fp8 = moe.is_fp8;
-    const bool uniform_shared_k = moe.sg.K == moe.su.K && moe.sg.K == moe.sd.K;
-    return uniform_shared_k &&
+    return G.moe_uniform_k && G.kr == G.kr_dn &&
            MoeSgStageEligible(moe_b128_, R, G.kr, G.ks, G.gu.cache, m_.native_fp8_bf16, layer_fp8,
                               route_dump_ != nullptr, ecount_ != nullptr, AblMlp(li) != nullptr,
-                              loop_active_passes_ > 0, kDebugNonfinite);
+                              loop_active_passes_ > 0, kDebugNonfinite, G.kr_dn);
+  }
+
+  // Unfused stream-grid MoE (R = 2..32): requires uniform routed widths (kr == kr_dn) so split-routed layers
+  // (e.g. Vemloir Split(3, 5, 8) / Split(35, 5, 8)) always route fail-closed to MoeFusedKernelWide.
+  bool MoeSgOn(const LayerGroups& G, int pass_rows) const {
+    return G.moe_uniform_k && G.kr == G.kr_dn && G.gu.cache == 4 &&
+           MoeB128UsesStreamGrid(moe_b128_, pass_rows) &&
+           MoeSgModeSupportsWidths(moe_b128_, G.kr, G.kr_dn, G.ks);
   }
 
   void MoeSgStage(const Layer& L, const LayerGroups& G, int R) {
     const MoeSgStageArgs a{G.gu.d_jobs, G.dn.d_jobs, rlog_, L.moe.d_experts, post_, H_, moe_sg_ctl_};
 #ifdef MODULAR_BUILD
-    LaunchMoeSgStageModeModular(R, moe_b128_, a);
+    LaunchMoeSgStageModeModular(R, moe_b128_, G.kr, G.ks, a);
 #else
     switch (R) {
-      case 1: MoeSgStageModeLaunch<1>(moe_b128_, a); break;
-      case 2: MoeSgStageModeLaunch<2>(moe_b128_, a); break;
-      case 3: MoeSgStageModeLaunch<3>(moe_b128_, a); break;
-      default: MoeSgStageModeLaunch<4>(moe_b128_, a); break;
+      case 1: MoeSgStageDispatchWidths<1>(moe_b128_, G.kr, G.ks, a); break;
+      case 2: MoeSgStageDispatchWidths<2>(moe_b128_, G.kr, G.ks, a); break;
+      case 3: MoeSgStageDispatchWidths<3>(moe_b128_, G.kr, G.ks, a); break;
+      default: MoeSgStageDispatchWidths<4>(moe_b128_, G.kr, G.ks, a); break;
     }
 #endif
   }
@@ -2552,7 +2562,14 @@ class Engine {
   // pass_rows: rows of the forward (up to kPackedRows); R = min(pass_rows, kMaxRows).
   template <int R>
   void MoeFusedR(const LayerGroups& G, int pass_rows) {
-    if (NarrowMoeWidths({G.kr, G.ks})) {
+    const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
+    if constexpr (R <= kMaxRows) {
+      if (MoeSgOn(G, pass_rows)) {
+        MoeSgLaunch<R>(G, pass_rows);
+        return;
+      }
+    }
+    if (NarrowMoeWidths(w)) {
       if (G.kr == 4) MoeFusedLaunch<R, 4>(G, pass_rows);
       else MoeFusedLaunch<R, 3>(G, pass_rows);
     } else {
@@ -2560,42 +2577,43 @@ class Engine {
     }
   }
 
-  // One MoeFusedKernelWide launch for each pair of kWideMoeWidths (moe_widths_test checks the list).
+  // One MoeFusedKernelWide launch for each entry of kWideMoeWidths (moe_widths_test checks the list).
   template <int R, size_t N = 0>
   void MoeFusedWideR(const LayerGroups& G) {
     if constexpr (N < kWideMoeWidths.size()) {
       constexpr MoeWidths w = kWideMoeWidths[N];
-      if (G.kr == w.kr && G.ks == w.ks) MoeFusedWideLaunch<R, w.kr, w.ks>(G);
+      if (G.kr == w.kr && G.kr_dn == w.kr_dn && G.ks == w.ks) MoeFusedWideLaunch<R, w.kr, w.ks, w.kr_dn>(G);
       else MoeFusedWideR<R, N + 1>(G);
     } else {
       // ValidateLayer admits no other set of widths.
-      std::fprintf(stderr, "internal error: MoE widths routed %d shared %d\n", G.kr, G.ks);
+      std::fprintf(stderr, "internal error: MoE widths routed %d/%d shared %d\n", G.kr, G.kr_dn, G.ks);
       std::abort();
     }
   }
 
-  // MoeFusedLaunch for the h6_ng8 packs (MoeFusedKernelWide), with the same chunk rule; K2, K2.5 and
+  // MoeFusedLaunch for non-narrow packs (MoeFusedKernelWide), with the same chunk rule; K2, K2.5 and
   // K3.5 routed experts (codes 25, 35) stage in chunks as K3 does (not measured against full staging).
-  template <int R, int KR, int KS>
+  template <int R, int KR, int KS, int KRDN = KR>
   void MoeFusedWideLaunch(const LayerGroups& G) {
     bool chunk = false;
-    auto kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4> : MoeFusedKernelWide<R, KR, KS>;
+    auto kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, 0, KRDN>
+                                  : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, 0, KRDN>;
     if constexpr (R > 1 && (KR == 2 || KR == 25 || KR == 3 || KR == 35)) {
       chunk = G.moe_chunk_fits;
       if (chunk)
-        kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk>
-                                 : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk>;
+        kernel = G.gu.cache == 4 ? MoeFusedKernelWide<R, KR, KS, kMoePf, 4, kMoeCols, kMoeChunk, KRDN>
+                                 : MoeFusedKernelWide<R, KR, KS, kMoePf, 0, kMoeCols, kMoeChunk, KRDN>;
     }
     const size_t lds = MoeFusedLds(R, chunk ? kMoeChunk : 0, G.gu.lds, G.dn.lds);
     hipLaunchKernelGGL(kernel, dim3(G.gu.nitems + G.dn.nitems), dim3(256), lds, 0,
         G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems, moe_done_);
   }
 
-  // CRUCIBLE_MOE_B128=12 (default) and 3: the stream-grid kernel (moe_sg.h) on the jobs of BuildLayer (it ignores
-  // the items); 12 the grid-capped shape that holds the lookahead helper (moe-r35b, MoeSgModeShape, bitwise equal to 3).
+  // CRUCIBLE_MOE_B128=13 (default), 12 and 3: the stream-grid kernel (moe_sg.h) on the jobs of BuildLayer (it ignores
+  // the items); 12/13 use the grid-capped shape with LookaheadHold across all supported multi-K width pairs.
   template <int R>
   void MoeSgLaunch(const LayerGroups& G, int pass_rows) {
-    MoeSgModeLaunch<R>(moe_b128_, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, pass_rows, 0, moe_top_k_);
+    MoeSgDispatchWidths<R>(moe_b128_, G.kr, G.ks, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, pass_rows, 0, moe_top_k_);
   }
 
   template <int R, int KR>
@@ -2603,13 +2621,7 @@ class Engine {
     // CRUCIBLE_MOE_B128 (moe_b128.h, bitwise equal): K4 routed and K6 shared experts, cache policy 4, full
     // staging. 1: the B64 body on the engine items; 2: the Q4 body on the 20-block items of BuildLayer.
     if constexpr (KR == 4) {
-      if (moe_b128_ != 0 && G.ks == 6 && G.gu.cache == 4) {
-        if constexpr (R <= kMaxRows) {
-          if (MoeB128UsesStreamGrid(moe_b128_, pass_rows)) {
-            MoeSgLaunch<R>(G, pass_rows);
-            return;
-          }
-        }
+      if (moe_b128_ != 0 && G.kr_dn == 4 && G.ks == 6 && G.gu.cache == 4) {
         if (G.moe_ib == 20) {
           hipLaunchKernelGGL((MoeQ4Kernel<R, 4, 5, 0>), dim3(G.gu.nitems + G.dn.nitems), dim3(160),
                              MoeFusedLds(R, 0, G.gu.lds, G.dn.lds), 0, G.gu.d_jobs, G.gu.d_items, G.gu.nitems,
@@ -2647,27 +2659,32 @@ class Engine {
   void MoeFused(const LayerGroups& G, int R) {
 #ifdef MODULAR_BUILD
     const int r = std::min(R, kMaxRows);
+    const MoeWidths w = MoeWidths::Split(G.kr, G.kr_dn, G.ks);
+    if (MoeSgOn(G, R)) {
+      LaunchMoeSgModeModular(r, moe_b128_, G.kr, G.ks, G.gu.d_jobs, G.dn.d_jobs, moe_sg_ctl_, R, moe_top_k_);
+      return;
+    }
     const MoeFusedLaunchArgs a{G.kr, G.ks, G.gu.cache, G.moe_ib, moe_b128_, G.moe_chunk_fits, G.gu.lds, G.dn.lds,
                                G.gu.d_jobs, G.gu.d_items, G.gu.nitems, G.dn.d_jobs, G.dn.d_items, G.dn.nitems,
-                               moe_done_, moe_sg_ctl_, moe_top_k_};
-    if (NarrowMoeWidths({G.kr, G.ks})) {
+                               moe_done_, moe_sg_ctl_, moe_top_k_, G.kr_dn};
+    if (NarrowMoeWidths(w)) {
       LaunchMoeFusedNarrowModular(r, R, a);
     } else if (r <= 2) {
       LaunchMoeFusedWideR12Modular(r, a);
     } else if (r <= 4) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR34AModular(r, a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR34AModular(r, a);
       else LaunchMoeFusedWideR34BModular(r, a);
     } else if (r == 5) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR5AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR5AModular(a);
       else LaunchMoeFusedWideR5BModular(a);
     } else if (r == 6) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR6AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR6AModular(a);
       else LaunchMoeFusedWideR6BModular(a);
     } else if (r == 7) {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR7AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR7AModular(a);
       else LaunchMoeFusedWideR7BModular(a);
     } else {
-      if (WideMoeIsGroupA(G.kr, G.ks)) LaunchMoeFusedWideR8AModular(a);
+      if (WideMoeIsGroupA(w)) LaunchMoeFusedWideR8AModular(a);
       else LaunchMoeFusedWideR8BModular(a);
     }
 #else
@@ -2852,11 +2869,18 @@ class Engine {
       dn.push_back(Job(sh ? L.moe.sd : rd, nullptr, 0, nullptr, 0, kEpiStore, nullptr, nr));
     }
     G.kr = e0.K[0];
+    G.kr_dn = e0.K[2];
     G.ks = L.moe.sg.K;
+    bool uniform_k = L.moe.sg.K == L.moe.su.K && L.moe.sg.K == L.moe.sd.K;
+    for (int e = 0; uniform_k && e < kExperts; ++e) {
+      const ExpertPtrs& ep = L.moe.experts[e];
+      uniform_k = ep.K[0] == G.kr && ep.K[1] == G.kr && ep.K[2] == G.kr;
+    }
+    G.moe_uniform_k = uniform_k;
     // MoeFusedKernel<..., kMoeCols> items span kMoeItemBlocks columns.
     // CRUCIBLE_MOE_B128=2: the Q4 body takes 20-block items (MoeQ4Kernel W = 5) at R > 1. R = 1 keeps 16-block
     // items, because MoeStage needs one combine group per down item.
-    const bool q4 = moe_b128_ == 2 && R > 1 && G.kr == 4 && G.ks == 6;
+    const bool q4 = moe_b128_ == 2 && R > 1 && G.kr == 4 && G.kr_dn == 4 && G.ks == 6;
     const int ib = q4 ? 20 : kMoeItemBlocks<kMoeCols>;
     G.moe_ib = ib;
     const int gu_items = q4 ? 2 * ((kMoeInter / 16 + 19) / 20) : kMoeGuItems<kMoeCols>;

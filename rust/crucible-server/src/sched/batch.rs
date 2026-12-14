@@ -101,6 +101,7 @@ pub struct LiveRequest {
     pub(super) prefix_cut: usize,
     pub slot_context: i64,
     pub slot_id: Option<usize>,
+    http_outcome: Option<SlotFinishReason>,
     pub restored: bool,
     pub vision_slices: i64,
     pub last_step: Option<f64>,
@@ -121,6 +122,7 @@ impl LiveRequest {
             prefix_cut: 0,
             slot_context: 0,
             slot_id: None,
+            http_outcome: None,
             restored: false,
             vision_slices: 0,
             last_step: None,
@@ -380,8 +382,13 @@ impl Batch {
     }
 
     pub fn apply_pending_slot_outcomes(&mut self) {
-        for (session_key, outcome, at) in self.shared.drain_slot_outcomes() {
-            self.slot_lru.apply_session_outcome(session_key, outcome, at);
+        for (id, outcome, at) in self.shared.drain_slot_outcomes() {
+            // A client stop string can finish the HTTP response before the engine emits done.
+            if let Some(entry) = self.active.get_mut(&id) {
+                entry.http_outcome = Some(outcome);
+            } else {
+                self.slot_lru.apply_session_outcome(id, outcome, at);
+            }
         }
     }
 
@@ -648,17 +655,26 @@ impl Batch {
             let id = as_id(event.get("request_id")).ok_or_else(|| key_error("batch_backend.py: _publish"))?;
             let kind = str_of(&event, "event").unwrap_or_default();
             let mono = self.mono();
-            let entry = self.entry_mut(id)?;
+            let entry = self.active.get_mut(&id).ok_or_else(|| key_error("batch_backend.py: self.active[id]"))?;
             match kind {
                 "opened" => {
+                    // A pending grammar or refused open never takes a lease or evicts the previous resident.
+                    let job = &entry.job;
+                    job.set_session_key(id);
+                    entry.slot_id = self.slot_lru.acquire_in_class_with_prefix(
+                        entry.slot_context,
+                        id,
+                        Self::job_session_key(job),
+                        job.ids_len().max(0) as u64,
+                        &Self::job_prefix_tokens(job),
+                        mono,
+                    );
                     entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
-                    let mut cached_progress: Option<u64> = None;
                     if let Some(cached) = int_of(event.get("cached_tokens")) {
                         if (0..=entry.job.ids_len()).contains(&cached) {
                             entry.job.turn_set("opened_cached", Value::Int(cached));
                             entry.prefilled = cached;
                             entry.restored = cached > 0;
-                            cached_progress = Some(cached as u64);
                         }
                     }
                     if let Some(slices) = int_of(event.get("vision_slices")) {
@@ -667,9 +683,6 @@ impl Batch {
                         {
                             entry.vision_slices = slices;
                         }
-                    }
-                    if let Some(cached) = cached_progress {
-                        self.slot_lru.record_progress(id, cached, mono);
                     }
                 }
                 "token" => {
@@ -701,8 +714,10 @@ impl Batch {
                         return protocol("The engine returned a non-object batch event.");
                     };
                     let finish_reason = done.get("finish_reason").and_then(Value::as_str);
-                    let has_tool_calls = job.turn_get("tool_calls").is_some_and(|v| v.truthy());
-                    let outcome = SlotFinishReason::from_finish_reason(finish_reason, has_tool_calls);
+                    let outcome = entry.http_outcome.unwrap_or_else(|| {
+                        let has_tool_calls = job.turn_get("tool_calls").is_some_and(|v| v.truthy());
+                        SlotFinishReason::from_finish_reason(finish_reason, has_tool_calls)
+                    });
                     self.slot_lru.finish_request(id, outcome, Some(total_tokens), mono);
                     done.insert("slot_context".into(), Value::Int(slot_context));
                     let stamped = self.shared.stamp(&job, Value::Dict(done));
@@ -966,7 +981,6 @@ impl Batch {
             let error = rejection.get("error").and_then(Value::as_str);
             if op == "open" && constraint::pending(error) {
                 let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
-                self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, self.mono());
                 self.compile_pending(entry)?;
                 return Ok((start, end));
             }
@@ -1526,19 +1540,6 @@ impl Batch {
         entry.admitted_at = self.mono();
         entry.slot_context = slot_context;
         self.apply_pending_slot_outcomes();
-        let session_key = Self::job_session_key(job);
-        let prefix_tokens = Self::job_prefix_tokens(job);
-        // Key HTTP finish_reason notifications by exact engine request_id so a reused slot never
-        // collides with another idle slot sharing a coarse session_key prefix.
-        job.set_session_key(id);
-        entry.slot_id = self.slot_lru.acquire_in_class_with_prefix(
-            slot_context,
-            id,
-            session_key,
-            job.ids_len().max(0) as u64,
-            &prefix_tokens,
-            entry.admitted_at,
-        );
         self.active.insert(id, entry);
         let now = self.now();
         job.with_turn(|turn| {

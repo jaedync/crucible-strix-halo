@@ -519,6 +519,10 @@ impl SlotEvictionTracker {
                 .map(|(i, _)| i)?,
         };
         let entry = &mut self.slots[idx];
+        // Close discards the tail. A queued HTTP outcome cannot restore it after cancellation.
+        if entry.last_outcome == Some(SlotFinishReason::Cancelled) {
+            return None;
+        }
         entry.last_active_at = now;
         match outcome {
             SlotFinishReason::ToolCalls => {

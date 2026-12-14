@@ -2380,18 +2380,16 @@ class BatchSession {
     // a tail of another tenant shares nothing with this prompt, so its slot ranks as the slot left longest ago.
     // merge-pen review L1: a bypass request uses no state, so it ranks as another tenant: an empty slot first, then
     // the smallest loss, then the oldest. It must not take the slot that holds the session's state.
-    const size_t common = held && held->tenant == request.tenant && held->addons == RequestAddons(request) &&
-                                      request.cache_control != "bypass"
-                              ? size_t(std::mismatch(held->key.begin(), held->key.end(), key.begin(), key.end()).first -
-                                       held->key.begin()) : 0;
-    if (point > size_t(request.shared_prefix_tokens)) return {3, std::max(point, common), 0};
-    // Save points: a point at the shared header (it is at most the shared rows, so it passed the test above). A slot
-    // with no tail ranks as an empty one but first; a small tail ranks above the slot left longest ago. The tail test
-    // (kHeaderSlotTail) is reached only when the held tail shares at most the header with the prompt. A chat template
-    // goes on with the same role tokens after the system block, so the tail of the seed chat has common > shared and
-    // returns {1, common} above: for chat the tail limit does not apply. An empty slot (rank 2) beats this slot, so a
-    // second chat opens cold on an empty slot and the header point is not used (review H1, L2): the header point is
-    // off by default (kHeaderMinRows = 0).
+    const bool checkpoint = point > size_t(request.shared_prefix_tokens);
+    const uint64_t size_bonus = held ? std::min<uint64_t>(held->key.size() / 32768u, 8u) * 8u : 0;
+    // Keep checkpoint and small-tail affinity. For size-protected tails, use the scheduler's half-length
+    // rule: shared role tokens alone do not make a short helper a continuation of a large session.
+    size_t common = 0;
+    if (held && (checkpoint || !size_bonus || held->key.size() <= 2 * key.size()) &&
+        request.cache_control != "bypass" && held->tenant == request.tenant && held->addons == RequestAddons(request))
+      common = size_t(std::mismatch(held->key.begin(), held->key.end(), key.begin(), key.end()).first - held->key.begin());
+    if (checkpoint) return {3, std::max(point, common), 0};
+    // A shared header favors an empty slot or a small tail over losing a large resident.
     const bool header_point = exact_resume_ && header_min_ && point >= header_min_;
     // a slot that holds only a Frontier point is not empty (HIGH-1). Among the slots that other sessions
     // left, the smallest loss goes first (the Frontier point that the handover must copy), then the oldest.
@@ -2403,9 +2401,6 @@ class BatchSession {
       return {3, common, 0};
     if (common > size_t(request.shared_prefix_tokens)) return {1, common, 0};
     if (header_point && held->key.size() <= kHeaderSlotTail) return {1, point, 0};
-    // Size-aware effective idle: protect large resident KV tails (for example 200K coding sessions)
-    // against eviction by short 1K..2K helper bursts while allowing long-idle slots to expire.
-    const uint64_t size_bonus = std::min<uint64_t>(held->key.size() / 32768u, 8u) * 8u;
     const uint64_t eff_used = held->used + size_bonus;
     return {0, keep, std::numeric_limits<uint64_t>::max() - eff_used};
   }

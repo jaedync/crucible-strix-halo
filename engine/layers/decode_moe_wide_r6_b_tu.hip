@@ -7,6 +7,6 @@
 
 namespace crucible {
 void LaunchMoeFusedWideR6BModular(const MoeFusedLaunchArgs& a) {
-  LaunchMoeFusedWideRange<6, 4, kWideMoeWidths.size()>(a);
+  LaunchMoeFusedWideRange<6, kWideMoeGroupASize, kWideMoeWidths.size()>(a);
 }
 }  // namespace crucible

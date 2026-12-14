@@ -697,6 +697,21 @@ void RunBoundedLookupProperty(int cases) {
     tr.Append(std::vector<int>{42});
     PROP_CHECK(!tr.Empty() && tr.LiveSize() == 1 && tr.Back() == 42);
   }
+  // 4. Exact memory footprint pins for LookupIndex (2.50 MiB dual-table default; 1.375 MiB single-table).
+  {
+    static_assert(LookupIndex::ExpectedMemoryBytes(8, LookupIndex::kDefaultWindow) == 2621440u);
+    static_assert(LookupIndex::ExpectedMemoryBytes(4, LookupIndex::kDefaultWindow) == 1441792u);
+    LookupIndex def_idx(8);
+    PROP_CHECK(def_idx.MemoryBytes() == 0);  // lazy allocation until first Append
+    def_idx.Append(std::vector<int>{1, 2, 3, 4});
+    PROP_CHECK(def_idx.MemoryBytes() == 2621440u);
+    PROP_CHECK(def_idx.MemoryBytes() == LookupIndex::ExpectedMemoryBytes(8, LookupIndex::kDefaultWindow));
+    LookupIndex short_idx(4);
+    PROP_CHECK(short_idx.MemoryBytes() == 0);
+    short_idx.Append(std::vector<int>{1, 2, 3, 4});
+    PROP_CHECK(short_idx.MemoryBytes() == 1441792u);
+    PROP_CHECK(short_idx.MemoryBytes() == LookupIndex::ExpectedMemoryBytes(4, LookupIndex::kDefaultWindow));
+  }
   std::printf("dflash_lookup_prop_test bounded lookup: %d cases PASS\n", cases);
 }
 

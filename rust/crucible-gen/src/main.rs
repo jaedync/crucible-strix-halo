@@ -12,6 +12,8 @@
 //! --prompts FILE: one prompt per line (comma- or space-separated IDs). Each prompt prints one line `ids: ...`, in
 //! order, as gen prints it. Without --batch the prompts run one after another on one slot; with --batch they run
 //! together on one slot each, in one plain decode step per token.
+mod checkpoint_policy;
+
 use crucible_ffi::{Engine, Event, LoadConfig, OpenRequest, PrefillRows, Session, SessionConfig};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -121,6 +123,7 @@ fn parse_args() -> Result<Args, String> {
     if args.batch && args.prompts.len() > 8 {
         return Err("--batch takes at most 8 prompts".into());
     }
+    checkpoint_policy::validate_moe_flags(&args.checkpoint, args.moe_top_k, args.moe_alpha_norm)?;
     Ok(args)
 }
 

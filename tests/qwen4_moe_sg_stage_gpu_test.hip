@@ -1,6 +1,10 @@
 // Standalone GPU bitwise parity test for Unified MoeSgStageKernel<1..4> (CRUCIBLE_MOE_B128=13)
-// vs unfused MoeRouteKernel + MoeRowsUniqueKernel + MoeRowsInSlotsKernel + MoeSgKernel + MoeRowsCombineKernel
-// (and legacy MoeStageKernel<1, 4, kMoePf, 4> at R = 1).
+// and unfused MoeSgKernel<2..8> across all supported (KR, KS) width pairs:
+//   (4, 6), (4, 8), (5, 8), (6, 8), (3, 7), (35, 7), (4, 7)
+// Compares both MoeSgStageKernel and MoeSgKernel directly against independent ground-truth
+// MoeRouteKernel + MoeRowsUniqueKernel + MoeRowsInSlotsKernel + MoeFusedKernel/MoeFusedKernelWide +
+// MoeRowsCombineKernel (0-ULP bitwise equal, ctl zeroed on exit).
+//
 // Build (Qwen4):
 //   hipcc -DQWEN4_MODEL_TARGET=1 --offload-arch=gfx1151 -O3 -std=c++20 -I. \
 //         tests/qwen4_moe_sg_stage_gpu_test.hip -o build/tests/qwen4_moe_sg_stage_gpu_test
@@ -95,7 +99,16 @@ void FreeExpert(const ExpertMem& em) {
   }
 }
 
-template <int R>
+std::vector<GemvItem> MakeItems(const std::vector<LinJob>& jobs) {
+  std::vector<GemvItem> items;
+  constexpr int ib = kMoeItemBlocks<kMoeCols>;
+  for (size_t ji = 0; ji < jobs.size(); ++ji)
+    for (int b0 = 0; b0 < jobs[ji].O / 16; b0 += ib)
+      items.push_back({(int)ji, 0, b0, std::min(ib, jobs[ji].O / 16 - b0)});
+  return items;
+}
+
+template <int R, int KR, int KS>
 int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh, int mode_case, uint32_t seed) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<float> ux(-0.75f, 0.75f);
@@ -116,7 +129,6 @@ int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh,
       else h_logits[(size_t)r * (kExperts + 1) + e] = ul(rng);
     }
     if (mode_case == 2) {
-      // Force ties among 6 candidates around the top-K boundary to test deterministic id-ascending tie-break.
       for (int e = 0; e < kTopK + 4; ++e) h_logits[(size_t)r * (kExperts + 1) + ((e * 13 + r) % kExperts)] = 5.0f;
     }
   }
@@ -127,7 +139,6 @@ int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh,
   ExpertPtrs* d_experts = AllocCopy(h_experts);
 
   const int U = R * kTopK, J = MoeExpertJobs(R);
-  std::vector<LinJob> h_gu, h_dn;
   const size_t gu_part_n = (size_t)J * 2 * R * kMoeInter;
   const size_t dn_part_n = (size_t)J * R * kHidden;
   const size_t gu_xh_n = (size_t)J * 2 * R * kHidden;
@@ -148,7 +159,7 @@ int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh,
         j.src = d_x;
         j.I = kHidden;
         j.O = kMoeInter;
-        j.K = is_sh ? 6 : 4;
+        j.K = is_sh ? KS : KR;
         j.S = 1;
         j.R = R;
         j.lds = kHidden;
@@ -168,7 +179,7 @@ int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh,
       j.svh = is_sh ? sh.svh[2] : ep.svh[2];
       j.I = kMoeInter;
       j.O = kHidden;
-      j.K = is_sh ? 6 : 4;
+      j.K = is_sh ? KS : KR;
       j.S = 1;
       j.R = R;
       j.partial = part + poff;
@@ -179,62 +190,118 @@ int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh,
     }
   };
 
-  // --- Reference path: unfused MoeRoute + MoeRowsUnique + MoeRowsInSlots + MoeSgKernel(12) + MoeRowsCombine ---
+  // --- Independent reference path: MoeRoute + MoeRowsUnique + MoeRowsInSlots + MoeFusedKernel/Wide + MoeRowsCombine ---
   float* d_H_ref = AllocCopy(h_H0);
   float* d_part_ref = AllocZero<float>(gu_part_n + dn_part_n);
   __half* d_xh_ref = AllocZero<__half>(gu_xh_n + dn_xh_n);
+  std::vector<LinJob> h_gu, h_dn;
   make_jobs(d_part_ref, d_xh_ref, h_gu, h_dn);
+  const auto h_gu_items = MakeItems(h_gu);
+  const auto h_dn_items = MakeItems(h_dn);
   LinJob* d_gu_ref = AllocCopy(h_gu);
   LinJob* d_dn_ref = AllocCopy(h_dn);
+  GemvItem* d_gu_items = AllocCopy(h_gu_items);
+  GemvItem* d_dn_items = AllocCopy(h_dn_items);
   int* d_sel = AllocZero<int>(U);
   float* d_wts = AllocZero<float>(R * kSlots);
   int* d_map = AllocZero<int>(U);
   int* d_mapj = AllocZero<int>(U);
   int* d_rows = AllocZero<int>(J * kMaxRows);
   unsigned* d_done = AllocZero<unsigned>(J);
-  unsigned* d_ctl_ref = AllocZero<unsigned>(kSgCtlWords);
+
+  const size_t gu_lds = (size_t)R * (kHidden / 16) * 32;
+  const size_t dn_lds = (size_t)R * (kMoeInter / 16) * 32;
+  const size_t fused_lds = MoeFusedLds(R, 0, gu_lds, dn_lds);
 
   MoeRouteKernel<<<R, kExperts>>>(d_logits, d_sel, d_wts);
   MoeRowsUniqueKernel<<<1, 512>>>(d_sel, R, d_experts, d_gu_ref, d_dn_ref, d_map, d_mapj, d_rows, d_done);
   MoeRowsInSlotsKernel<<<MoeInSlotsBlocks(R), 256>>>(d_gu_ref, d_map, d_mapj, R);
-  MoeSgModeLaunch<R>(kMoeB128Hold, d_gu_ref, d_dn_ref, d_ctl_ref, R);
+  if constexpr (KR == 4 && KS == 6) {
+    hipLaunchKernelGGL((MoeFusedKernel<R, 4, kMoePf, 4>), dim3((int)(h_gu_items.size() + h_dn_items.size())), dim3(256),
+                       fused_lds, 0, d_gu_ref, d_gu_items, (int)h_gu_items.size(), d_dn_ref, d_dn_items,
+                       (int)h_dn_items.size(), d_done);
+  } else {
+    hipLaunchKernelGGL((MoeFusedKernelWide<R, KR, KS, kMoePf, 4>), dim3((int)(h_gu_items.size() + h_dn_items.size())),
+                       dim3(256), fused_lds, 0, d_gu_ref, d_gu_items, (int)h_gu_items.size(), d_dn_ref, d_dn_items,
+                       (int)h_dn_items.size(), d_done);
+  }
   MoeRowsCombineKernel<false><<<(R * (kHidden / 128) + 7) / 8, 256>>>(d_dn_ref, d_map, d_mapj, d_wts, d_post, d_H_ref, R);
   HIP_OK(hipDeviceSynchronize());
-
-  // --- Fused path: MoeSgStageModeLaunch<R>(kMoeB128Stage, ...) ---
-  // Run twice back-to-back (resetting H to h_H0 before launch 2) to prove ctl resets cleanly to 0 on exit.
-  float* d_H_fused = AllocCopy(h_H0);
-  float* d_part_fused = AllocZero<float>(gu_part_n + dn_part_n);
-  __half* d_xh_fused = AllocZero<__half>(gu_xh_n + dn_xh_n);
-  std::vector<LinJob> h_gu_f, h_dn_f;
-  make_jobs(d_part_fused, d_xh_fused, h_gu_f, h_dn_f);
-  LinJob* d_gu_f = AllocCopy(h_gu_f);
-  LinJob* d_dn_f = AllocCopy(h_dn_f);
-  unsigned* d_ctl_f = AllocZero<unsigned>(kSgCtlWords);
-
-  const MoeSgStageArgs args{d_gu_f, d_dn_f, d_logits, d_experts, d_post, d_H_fused, d_ctl_f};
-  MoeSgStageModeLaunch<R>(kMoeB128Stage, args);
-  HIP_OK(hipDeviceSynchronize());
-  const auto h_out_1 = CopyBack(d_H_fused, h_H0.size());
-  const auto ctl_after_1 = CopyBack(d_ctl_f, kSgCtlWords);
-
-  // Second launch using the same ctl buffer without host zeroing.
-  HIP_OK(hipMemcpy(d_H_fused, h_H0.data(), h_H0.size() * sizeof(float), hipMemcpyHostToDevice));
-  MoeSgStageModeLaunch<R>(kMoeB128Stage, args);
-  HIP_OK(hipDeviceSynchronize());
-  const auto h_out_2 = CopyBack(d_H_fused, h_H0.size());
-  const auto ctl_after_2 = CopyBack(d_ctl_f, kSgCtlWords);
-
   const auto h_out_ref = CopyBack(d_H_ref, h_H0.size());
-  float max_abs_1 = 0.f, max_abs_2 = 0.f;
-  const int diffs_1 = CountBitDiffsF32(h_out_ref, h_out_1, &max_abs_1);
-  const int diffs_2 = CountBitDiffsF32(h_out_ref, h_out_2, &max_abs_2);
-  int nonzero_ctl = 0;
-  for (unsigned w : ctl_after_1) nonzero_ctl += (w != 0u);
-  for (unsigned w : ctl_after_2) nonzero_ctl += (w != 0u);
 
-  std::printf("R=%d case=%d: diffs1=%d (max_abs=%.6g) diffs2=%d (max_abs=%.6g) nonzero_ctl=%d\n", R, mode_case,
-              diffs_1, max_abs_1, diffs_2, max_abs_2, nonzero_ctl);
+  // --- Unfused stream-grid path (MoeSgKernel, R >= 2) ---
+  int diffs_sg = 0, nonzero_ctl_sg = 0;
+  float max_abs_sg = 0.f;
+  if constexpr (R >= 2) {
+    float* d_H_sg = AllocCopy(h_H0);
+    float* d_part_sg = AllocZero<float>(gu_part_n + dn_part_n);
+    __half* d_xh_sg = AllocZero<__half>(gu_xh_n + dn_xh_n);
+    std::vector<LinJob> h_gu_s, h_dn_s;
+    make_jobs(d_part_sg, d_xh_sg, h_gu_s, h_dn_s);
+    LinJob* d_gu_s = AllocCopy(h_gu_s);
+    LinJob* d_dn_s = AllocCopy(h_dn_s);
+    unsigned* d_ctl_s = AllocZero<unsigned>(kSgCtlWords);
+
+    MoeRowsUniqueKernel<<<1, 512>>>(d_sel, R, d_experts, d_gu_s, d_dn_s, d_map, d_mapj, d_rows, d_done);
+    MoeRowsInSlotsKernel<<<MoeInSlotsBlocks(R), 256>>>(d_gu_s, d_map, d_mapj, R);
+    MoeSgModeLaunch<R, 0, KR, KS>(kMoeB128Hold, d_gu_s, d_dn_s, d_ctl_s, R);
+    MoeRowsCombineKernel<false><<<(R * (kHidden / 128) + 7) / 8, 256>>>(d_dn_s, d_map, d_mapj, d_wts, d_post, d_H_sg, R);
+    HIP_OK(hipDeviceSynchronize());
+    const auto h_out_sg = CopyBack(d_H_sg, h_H0.size());
+    const auto ctl_s = CopyBack(d_ctl_s, kSgCtlWords);
+    diffs_sg = CountBitDiffsF32(h_out_ref, h_out_sg, &max_abs_sg);
+    for (unsigned w : ctl_s) nonzero_ctl_sg += (w != 0u);
+
+    HIP_OK(hipFree(d_H_sg));
+    HIP_OK(hipFree(d_part_sg));
+    HIP_OK(hipFree(d_xh_sg));
+    HIP_OK(hipFree(d_gu_s));
+    HIP_OK(hipFree(d_dn_s));
+    HIP_OK(hipFree(d_ctl_s));
+  }
+
+  // --- Fused stage path: MoeSgStageModeLaunch<R, 0, KR, KS>(kMoeB128Stage, ...) for R <= kMoeSgStageMaxR ---
+  // Run twice back-to-back (resetting H to h_H0 before launch 2) to prove ctl resets cleanly to 0 on exit.
+  int diffs_1 = 0, diffs_2 = 0;
+  float max_abs_1 = 0.f, max_abs_2 = 0.f;
+  int nonzero_ctl = nonzero_ctl_sg;
+  if constexpr (R <= kMoeSgStageMaxR) {
+    float* d_H_fused = AllocCopy(h_H0);
+    float* d_part_fused = AllocZero<float>(gu_part_n + dn_part_n);
+    __half* d_xh_fused = AllocZero<__half>(gu_xh_n + dn_xh_n);
+    std::vector<LinJob> h_gu_f, h_dn_f;
+    make_jobs(d_part_fused, d_xh_fused, h_gu_f, h_dn_f);
+    LinJob* d_gu_f = AllocCopy(h_gu_f);
+    LinJob* d_dn_f = AllocCopy(h_dn_f);
+    unsigned* d_ctl_f = AllocZero<unsigned>(kSgCtlWords);
+
+    const MoeSgStageArgs args{d_gu_f, d_dn_f, d_logits, d_experts, d_post, d_H_fused, d_ctl_f};
+    MoeSgStageModeLaunch<R, 0, KR, KS>(kMoeB128Stage, args);
+    HIP_OK(hipDeviceSynchronize());
+    const auto h_out_1 = CopyBack(d_H_fused, h_H0.size());
+    const auto ctl_after_1 = CopyBack(d_ctl_f, kSgCtlWords);
+
+    HIP_OK(hipMemcpy(d_H_fused, h_H0.data(), h_H0.size() * sizeof(float), hipMemcpyHostToDevice));
+    MoeSgStageModeLaunch<R, 0, KR, KS>(kMoeB128Stage, args);
+    HIP_OK(hipDeviceSynchronize());
+    const auto h_out_2 = CopyBack(d_H_fused, h_H0.size());
+    const auto ctl_after_2 = CopyBack(d_ctl_f, kSgCtlWords);
+
+    diffs_1 = CountBitDiffsF32(h_out_ref, h_out_1, &max_abs_1);
+    diffs_2 = CountBitDiffsF32(h_out_ref, h_out_2, &max_abs_2);
+    for (unsigned w : ctl_after_1) nonzero_ctl += (w != 0u);
+    for (unsigned w : ctl_after_2) nonzero_ctl += (w != 0u);
+
+    HIP_OK(hipFree(d_H_fused));
+    HIP_OK(hipFree(d_part_fused));
+    HIP_OK(hipFree(d_xh_fused));
+    HIP_OK(hipFree(d_gu_f));
+    HIP_OK(hipFree(d_dn_f));
+    HIP_OK(hipFree(d_ctl_f));
+  }
+
+  std::printf("K(%d,%d) R=%d case=%d: sg_diffs=%d (%.6g) stage_d1=%d (%.6g) stage_d2=%d (%.6g) ctl=%d\n", KR, KS, R,
+              mode_case, diffs_sg, max_abs_sg, diffs_1, max_abs_1, diffs_2, max_abs_2, nonzero_ctl);
 
   HIP_OK(hipFree(d_x));
   HIP_OK(hipFree(d_logits));
@@ -245,36 +312,26 @@ int RunParityCase(const std::vector<ExpertPtrs>& h_experts, const ExpertMem& sh,
   HIP_OK(hipFree(d_xh_ref));
   HIP_OK(hipFree(d_gu_ref));
   HIP_OK(hipFree(d_dn_ref));
+  HIP_OK(hipFree(d_gu_items));
+  HIP_OK(hipFree(d_dn_items));
   HIP_OK(hipFree(d_sel));
   HIP_OK(hipFree(d_wts));
   HIP_OK(hipFree(d_map));
   HIP_OK(hipFree(d_mapj));
   HIP_OK(hipFree(d_rows));
   HIP_OK(hipFree(d_done));
-  HIP_OK(hipFree(d_ctl_ref));
-  HIP_OK(hipFree(d_H_fused));
-  HIP_OK(hipFree(d_part_fused));
-  HIP_OK(hipFree(d_xh_fused));
-  HIP_OK(hipFree(d_gu_f));
-  HIP_OK(hipFree(d_dn_f));
-  HIP_OK(hipFree(d_ctl_f));
 
-  return (diffs_1 == 0 && diffs_2 == 0 && nonzero_ctl == 0) ? 0 : 1;
+  return (diffs_sg == 0 && diffs_1 == 0 && diffs_2 == 0 && nonzero_ctl == 0) ? 0 : 1;
 }
 
-}  // namespace
-
-int main() {
-  // Verify startup occupancy check for all R = 1..4 instances.
-  MoeSgStageCheckGrids();
-
-  std::mt19937 rng(0x44710001u);
-  // Allocate a pool of 24 distinct K4 expert weight sets and alias across all kExperts slots.
-  constexpr int kPool = 24;
+template <int KR, int KS, bool AllR>
+int RunWidthPair(uint32_t seed) {
+  std::mt19937 rng(seed);
+  constexpr int kPool = 16;
   std::vector<ExpertMem> pool;
   pool.reserve(kPool);
-  for (int i = 0; i < kPool; ++i) pool.push_back(AllocRandomExpert(4, rng));
-  ExpertMem sh = AllocRandomExpert(6, rng);
+  for (int i = 0; i < kPool; ++i) pool.push_back(AllocRandomExpert(KR, rng));
+  ExpertMem sh = AllocRandomExpert(KS, rng);
 
   std::vector<ExpertPtrs> h_experts(kExperts);
   for (int e = 0; e < kExperts; ++e) {
@@ -283,24 +340,48 @@ int main() {
       h_experts[e].tiles[m] = em.tiles[m];
       h_experts[e].suh[m] = em.suh[m];
       h_experts[e].svh[m] = em.svh[m];
-      h_experts[e].K[m] = 4;
+      h_experts[e].K[m] = KR;
     }
   }
 
   int fail = 0;
-  for (int c = 0; c < 3; ++c) {
-    fail += RunParityCase<1>(h_experts, sh, c, 100u + c);
-    fail += RunParityCase<2>(h_experts, sh, c, 200u + c);
-    fail += RunParityCase<3>(h_experts, sh, c, 300u + c);
-    fail += RunParityCase<4>(h_experts, sh, c, 400u + c);
+  const int ncases = AllR ? 3 : 2;
+  for (int c = 0; c < ncases; ++c) {
+    fail += RunParityCase<1, KR, KS>(h_experts, sh, c, seed + 100u + c);
+    fail += RunParityCase<2, KR, KS>(h_experts, sh, c, seed + 200u + c);
+    if constexpr (AllR) fail += RunParityCase<3, KR, KS>(h_experts, sh, c, seed + 300u + c);
+    fail += RunParityCase<4, KR, KS>(h_experts, sh, c, seed + 400u + c);
+    if constexpr (AllR) fail += RunParityCase<5, KR, KS>(h_experts, sh, c, seed + 500u + c);
+    fail += RunParityCase<6, KR, KS>(h_experts, sh, c, seed + 600u + c);
+    if constexpr (AllR) fail += RunParityCase<7, KR, KS>(h_experts, sh, c, seed + 700u + c);
+    fail += RunParityCase<8, KR, KS>(h_experts, sh, c, seed + 800u + c);
   }
 
   FreeExpert(sh);
   for (const auto& em : pool) FreeExpert(em);
+  return fail;
+}
+
+}  // namespace
+
+int main() {
+  // Verify startup occupancy check for all R and all supported (KR, KS) pairs.
+  MoeSgCheckGrids(kMoeB128Stage);
+  MoeSgStageCheckGrids();
+
+  int fail = 0;
+  fail += RunWidthPair<4, 6, true>(0x44710001u);
+  fail += RunWidthPair<4, 8, false>(0x44710002u);
+  fail += RunWidthPair<5, 8, true>(0x44710003u);
+  fail += RunWidthPair<6, 8, false>(0x44710004u);
+  fail += RunWidthPair<3, 7, false>(0x44710005u);
+  fail += RunWidthPair<35, 7, true>(0x44710006u);
+  fail += RunWidthPair<4, 7, false>(0x44710007u);
+
   if (fail != 0) {
     std::fprintf(stderr, "qwen4_moe_sg_stage_gpu_test: FAILED (%d cases)\n", fail);
     return 1;
   }
-  std::printf("qwen4_moe_sg_stage_gpu_test: PASS (0 bit diffs across R=1..4)\n");
+  std::printf("qwen4_moe_sg_stage_gpu_test: PASS (0 bit diffs across R=1..8 and all 7 (KR,KS) pairs)\n");
   return 0;
 }

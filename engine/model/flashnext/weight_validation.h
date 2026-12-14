@@ -1,5 +1,6 @@
 // CPU-only validation must finish before device allocation or tensor conversion.
 #pragma once
+#include <algorithm>
 #include <filesystem>
 
 #include "../../exl3/safetensors.h"
@@ -182,29 +183,34 @@ inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn, b
     }
     return;
   }
-  // MoeFusedKernel<R, KR> (moe_rows.h) runs every routed projection at one width KR (3 or 4) and
-  // every shared projection at KR + 2. MoeFusedKernelWide runs the h6_ng8 packs' K8 shared expert with
-  // K4 or K5 routed experts, their K7 shared expert with K3, K3.5 or K4 routed experts and their K6
-  // shared expert with K2, K2.5 or K3 routed experts.
-  // kSupportedMoeWidths lists every pair.
-  const std::string e0 = m + "experts.0.gate_proj";
-  const int kr = ValidateLinear(ck, e0, kHidden, kMoeInter, true);
+  // MoeFusedKernel<R, KR> (moe_rows.h) runs uniform routed width KR (3 or 4) with shared width KR + 2.
+  // MoeFusedKernelWide runs all other entries in kSupportedMoeWidths, including uniform K4+5/K2.5+5/K4+4
+  // and split routed gate/up vs down widths (e.g. K3/K5+K8, K3.5/K5+K8).
+  const std::string e0_gu = m + "experts.0.gate_proj";
+  const std::string e0_dn = m + "experts.0.down_proj";
+  const int kr_gu = ValidateLinear(ck, e0_gu, kHidden, kMoeInter, true);
+  const int kr_dn = ValidateLinear(ck, e0_dn, kMoeInter, kHidden, true);
   std::string pairs;
   bool routed = false;
   for (const MoeWidths& w : kSupportedMoeWidths) {
-    pairs += (pairs.empty() ? "" : ", ") + KName(w.kr) + "+" + KName(w.ks);
-    routed = routed || w.kr == kr;
+    const std::string tag = w.UniformRouted() ? KName(w.kr) + "+" + KName(w.ks)
+                                              : KName(w.kr) + "/" + KName(w.kr_dn) + "+" + KName(w.ks);
+    pairs += (pairs.empty() ? "" : ", ") + tag;
+    routed = routed || (w.kr == kr_gu && w.kr_dn == kr_dn);
   }
+  const std::string routed_desc =
+      kr_gu == kr_dn ? "K" + KName(kr_gu) : "K" + KName(kr_gu) + "/K" + KName(kr_dn);
   if (!routed)
-    ck.Error(e0 + ".trellis", "routed experts of K" + KName(kr) +
-                                  " are not supported on this engine (routed+shared K: " + pairs + ")");
+    ck.Error((kr_gu == kr_dn ? e0_gu : e0_dn) + ".trellis",
+             "routed experts of " + routed_desc +
+                 " are not supported on this engine (routed+shared K: " + pairs + ")");
   int ks0 = -1;
   for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
     const bool down = proj == "down_proj";
     const std::string sp = m + "shared_expert." + proj;
     const int ks = ValidateLinear(ck, sp, down ? kMoeInter : kHidden, down ? kHidden : kMoeInter);
-    if (!SupportedMoeWidths({kr, ks}))
-      ck.Error(sp + ".trellis", "a K" + KName(ks) + " shared expert with K" + KName(kr) +
+    if (!SupportedMoeWidths(MoeWidths::Split(kr_gu, kr_dn, ks)))
+      ck.Error(sp + ".trellis", "a K" + KName(ks) + " shared expert with " + routed_desc +
                                     " routed experts is not supported on this engine (routed+shared K: " + pairs + ")");
     if (ks0 < 0) ks0 = ks;
     else if (ks != ks0)
@@ -214,8 +220,11 @@ inline void ValidateLayer(st::Checkpoint& ck, const std::string& p, bool attn, b
     const std::string ep = m + "experts." + std::to_string(e) + ".";
     for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
       const bool down = proj == "down_proj";
-      if (ValidateLinear(ck, ep + proj, down ? kMoeInter : kHidden, down ? kHidden : kMoeInter, true) != kr)
-        ck.Error(ep + proj + ".trellis", "all routed expert projections require one K on this engine");
+      const int want = down ? kr_dn : kr_gu;
+      if (ValidateLinear(ck, ep + proj, down ? kMoeInter : kHidden, down ? kHidden : kMoeInter, true) != want)
+        ck.Error(ep + proj + ".trellis",
+                 down ? "all routed expert down projections require one K on this engine"
+                      : "all routed expert gate/up projections require one K on this engine");
     }
   }
 }
@@ -439,8 +448,23 @@ inline void ValidateCheckpoint(st::Checkpoint& ck) {
 // Returns true when `mtp_fc_hidden_bf16.safetensors` was attached.
 inline bool AttachCheckpointSidecars(st::Checkpoint& ck, const std::string& dir, bool vision = false) {
   const std::filesystem::path root(dir);
-  if (std::filesystem::exists(root / "ngram_embedding.safetensors"))
+  if (std::filesystem::exists(root / "ngram_embedding.safetensors")) {
     ck.AddFile("ngram_embedding.safetensors");
+  } else {
+    std::error_code ec;
+    std::vector<std::string> ple_shards;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+      const std::string name = entry.path().filename().string();
+      // Matches ngram_embedding-<shard>.safetensors (for example ngram_embedding-00001-of-00002.safetensors).
+      if (name.rfind("ngram_embedding-", 0) == 0 && name.size() > 28 &&
+          name.compare(name.size() - 12, 12, ".safetensors") == 0) {
+        std::error_code fec;
+        if (std::filesystem::is_regular_file(entry.path(), fec)) ple_shards.push_back(name);
+      }
+    }
+    std::sort(ple_shards.begin(), ple_shards.end());
+    for (const std::string& shard : ple_shards) ck.AddFile(shard);
+  }
   // The 4.05 pack keeps its 6-bit tower outside the index; 3.05 keeps it in a shard.
   if (vision && std::filesystem::exists(root / "vision_k6.safetensors"))
     ck.AddFile("vision_k6.safetensors", /*wins=*/true);

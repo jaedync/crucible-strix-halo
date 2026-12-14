@@ -329,6 +329,8 @@ add_hip_tu(crucible_prefill_moe_gemm_f32  engine/layers/prefill_moe_gemm_f32_tu.
 add_hip_tu(crucible_prefill_moe_gemm_f16  engine/layers/prefill_moe_gemm_f16_tu.hip  PREFILL_MOE_GEMM_F16_OBJ)
 add_hip_tu(crucible_prefill_linear        engine/exl3/prefill_linear_tu.hip          PREFILL_LINEAR_OBJ)
 add_hip_tu(crucible_prefill_gdn_epi       engine/layers/prefill_gdn_epi_tu.hip       PREFILL_GDN_EPI_OBJ)
+add_hip_tu(crucible_decode_moe_sg_k8      engine/layers/decode_moe_sg_k8_tu.hip      DECODE_MOE_SG_K8_OBJ)
+add_hip_tu(crucible_decode_moe_sg_k7      engine/layers/decode_moe_sg_k7_tu.hip      DECODE_MOE_SG_K7_OBJ)
 add_hip_tu(crucible_decode_moe_sg         engine/layers/decode_moe_sg_tu.hip         DECODE_MOE_SG_OBJ)
 add_hip_tu(crucible_hc_kernels            engine/layers/hc_kernels_tu.hip            HC_TU_OBJ)
 add_hip_tu(crucible_qsa_kernels           engine/layers/qsa_kernels_tu.hip           QSA_TU_OBJ)
@@ -368,6 +370,8 @@ set(CRUCIBLE_KERNEL_TU_OBJS
   "${PREFILL_MOE_GEMM_F16_OBJ}"
   "${PREFILL_LINEAR_OBJ}"
   "${PREFILL_GDN_EPI_OBJ}"
+  "${DECODE_MOE_SG_K8_OBJ}"
+  "${DECODE_MOE_SG_K7_OBJ}"
   "${DECODE_MOE_SG_OBJ}"
   "${HC_TU_OBJ}"
   "${QSA_TU_OBJ}"

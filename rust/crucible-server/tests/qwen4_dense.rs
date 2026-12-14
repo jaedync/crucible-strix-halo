@@ -452,3 +452,24 @@ fn qwen4_dense_suppresses_spurious_ngram_ple_warning() {
     assert!(ngram_notice_for_family(None, true).is_none());
     assert!(ngram_notice_for_family(Some("0"), true).is_none());
 }
+
+#[test]
+fn qwen4_dense_refuses_moe_top_k_and_moe_alpha_norm_cli_flags() {
+    let dir = scratch_dir("refuse_moe_flags");
+    fs::write(
+        dir.join("config.json"),
+        r#"{"model_type":"qwen4","text_config":{"model_type":"qwen4_text","hidden_size":4096,"num_hidden_layers":4,"intermediate_size":12288,"indexer_n_heads":16,"indexer_kv_heads":1,"indexer_head_dim":256,"max_position_embeddings":524288}}"#,
+    )
+    .unwrap();
+    for extra in [&["--moe-top-k", "16"][..], &["--moe-alpha-norm"][..], &["--moe-top-k", "8", "--moe-alpha-norm"][..]] {
+        let mut argv: Vec<String> = vec![
+            "crucible-server".into(),
+            dir.to_string_lossy().into_owned(),
+            "--no-update-check".into(),
+        ];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        let mut st = NativeStartup::new(argv);
+        assert_eq!(run::main(&mut st), Flow::Exit(2), "expected exit 2 for {extra:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

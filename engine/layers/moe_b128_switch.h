@@ -23,6 +23,85 @@ inline constexpr int kMoeB128Stage = 13;
 inline constexpr int kMoeB128Default = kMoeB128Stage;
 inline constexpr int kMoeSgStageMaxR = 4;
 
+// Width pairs (routed kr, shared ks) served by persistent stream-grid MoeSgKernel and MoeSgStageKernel:
+//   - (4, 6): Qwen4 4.08bpw-hq, Flash-Next 4.05bpw
+//   - (4, 8), (5, 8), (6, 8): Qwen4 ProCreations 4.5bpw, 5.05bpw, 6.05bpw, Flash-Next 4.18bpw
+//   - (3, 7), (35, 7), (4, 7): Qwen4 3.17bpw, Flash-Next 3.18bpw / 3.68bpw
+inline constexpr bool MoeSgSupportedWidths(int kr, int ks) {
+  if (ks == 6) return kr == 4;
+  if (ks == 8) return kr == 4 || kr == 5 || kr == 6;
+  if (ks == 7) return kr == 3 || kr == 35 || kr == 4;
+  return false;
+}
+
+// Split-routed layers (kr != kr_dn, e.g. Vemloir Split(3, 5, 8) or Split(35, 5, 8)) must route fail-closed to
+// MoeFusedKernelWide because stream-grid kernels decode gate/up and down with one routed width kr.
+inline constexpr bool MoeSgSupportedWidths(int kr, int kr_dn, int ks) {
+  return kr == kr_dn && MoeSgSupportedWidths(kr, ks);
+}
+
+// Mode 12 and 13 support all multi-K stream-grid width pairs; legacy mode 3 keeps (4, 6) only.
+inline constexpr bool MoeSgModeSupportsWidths(int mode, int kr, int ks) {
+  if (mode == kMoeB128Hold || mode == kMoeB128Stage) return MoeSgSupportedWidths(kr, ks);
+  return mode == kMoeB128Stream && kr == 4 && ks == 6;
+}
+
+inline constexpr bool MoeSgModeSupportsWidths(int mode, int kr, int kr_dn, int ks) {
+  return kr == kr_dn && MoeSgModeSupportsWidths(mode, kr, ks);
+}
+
+// Steps in flight for routed width `kr` in unfused MoeSgKernel (must divide both kHidden/64 and kMoeInter/64).
+// On Qwen4, D = 2 beats D = 4 across R = 1..16 (fits 32 KB WGP I-cache and keeps 4..6 blocks/WGP with 0 spills).
+inline constexpr int MoeSgRoutedDepth(int kr, int default_depth) {
+#ifdef QWEN4_MODEL_TARGET
+  (void)kr;
+  (void)default_depth;
+  return 2;
+#else
+  return kr == 4 ? default_depth : 2;
+#endif
+}
+
+// Steps in flight for routed width `kr` in fused MoeSgStageKernel<R> (R = 1..4).
+// On Qwen4, D = 2 wins across R = 1..4 and all K widths with <= 168 VGPRs and 0 spills.
+// On Flash-Next, K4 keeps D = 5 unchanged and non-K4 widths use D = 2 for 0 spills at 2 blocks/CU.
+inline constexpr int MoeSgStageRoutedDepth(int r, int kr, int default_depth) {
+  (void)r;
+#ifdef QWEN4_MODEL_TARGET
+  (void)kr;
+  (void)default_depth;
+  return 2;
+#else
+  return kr == 4 ? default_depth : 2;
+#endif
+}
+
+// Coalesced per-wave LDS K6 shared expert (DS = 2) wins at R = 1..2 on Qwen4 where shared weights are
+// 10..16% of total MoE bytes and total LDS stays <= 12 KB (5..6 blocks/WGP); R >= 3 keeps 0-wt-LDS MoeSgUnitK6.
+inline constexpr bool MoeSgStageUseStagedK6(int r, int ks) {
+#ifdef QWEN4_MODEL_TARGET
+  return ks == 6 && r <= 2;
+#else
+  (void)r;
+  (void)ks;
+  return false;
+#endif
+}
+
+// Minimum waves per EU for MoeSgStageKernel<R> (R = 1..4): WPE = 8 (<= 192 VGPRs -> 2 blocks/CU = 80 blocks).
+inline constexpr int MoeSgStageWaves(int r, int kr, int default_waves) {
+  (void)r;
+  (void)kr;
+  (void)default_waves;
+  return 8;
+}
+
+// Steps in flight for shared width `ks` (must divide both kHidden/64 and kMoeInter/64).
+inline constexpr int MoeSgSharedDepth(int ks) { return ks == 6 ? 1 : 2; }
+inline constexpr int MoeSgStageSharedDepth(int r, int ks) {
+  return MoeSgStageUseStagedK6(r, ks) ? 2 : MoeSgSharedDepth(ks);
+}
+
 // nullptr (unset) gives the default; "0".."3", "12" and "13" give their value; any other text gives -1 (the caller stops).
 inline int ResolveMoeB128(const char* v) {
   if (!v) return kMoeB128Default;
@@ -44,13 +123,14 @@ inline constexpr bool MoeB128UsesSgStage(int mode, int pass_rows) {
 }
 
 // Complete eligibility check for MoeSgStageKernel<R> (pure function so CPU unit tests cover every fallback).
-// Only K4 routed + K6 shared with cache policy 4 and clean stock decode (no FP8, route dump, expert count,
+// Only supported (kr, ks) pairs with cache policy 4 and clean stock decode (no FP8, route dump, expert count,
 // ablation, loop adapter, or nonfinite route probe) enter MoeSgStageKernel; all other cases fall back cleanly.
 inline constexpr bool MoeSgStageEligible(int mode, int pass_rows, int kr, int ks, int cache, bool native_fp8_bf16,
                                          bool layer_fp8, bool route_dump, bool ecount, bool abl_mlp, bool loop_active,
-                                         bool debug_nonfinite) {
-  return MoeB128UsesSgStage(mode, pass_rows) && kr == 4 && ks == 6 && cache == 4 && !native_fp8_bf16 && !layer_fp8 &&
-         !route_dump && !ecount && !abl_mlp && !loop_active && !debug_nonfinite;
+                                         bool debug_nonfinite, int kr_dn = -1) {
+  return (kr_dn < 0 || kr == kr_dn) && MoeB128UsesSgStage(mode, pass_rows) && MoeSgSupportedWidths(kr, ks) &&
+         cache == 4 && !native_fp8_bf16 && !layer_fp8 && !route_dump && !ecount && !abl_mlp && !loop_active &&
+         !debug_nonfinite;
 }
 
 // The modes that launch MoeSgKernel or MoeSgStageKernel need the stream-grid control words.
@@ -60,20 +140,20 @@ inline constexpr bool MoeSgCtlNeeded(int mode) {
 
 // MoeSgKernel shape of a stream-grid mode: K4 steps in flight (depth), the K4 body set (MoeSgKernel's NP), waves per
 // SIMD (0 = the default VGPR cap kSgWaves), MoeSgKernel's OPT and the grid cap (0 = all resident blocks).
-// 3: D2, bodies for 1, 2, 4 and R rows at two call sites. 12 and 13 (moe-r35b / MoeSgStage): D4 (Qwen4) or D5
+// 3: D2, bodies for 1, 2, 4 and R rows at two call sites. 12 and 13 (moe-r35b / MoeSgStage): D2 (Qwen4) or D5
 // (Flash-Next), 6 waves per SIMD, OPT with shared down units last, mid loads first, LookaheadHold between ramp and
-// tail, late claim lead 16 (Qwen4) or 20 (Flash-Next), and a grid cap of 50 blocks for passes of 1..8 rows.
+// tail, late claim lead 16 (Qwen4) or 20 (Flash-Next), and a grid cap of 50 blocks for passes of 2..8 rows
+// (40 blocks at R = 1 on Qwen4, 60 blocks for packed passes of 9..32 rows).
 struct MoeSgShape {
   int depth, np, waves = 0, opt = 0, grid = 0, cbd = 1, packed_grid = 0;
 };
 inline constexpr MoeSgShape MoeSgModeShape(int mode) {
   const bool hold = mode == kMoeB128Hold || mode == kMoeB128Stage;
 #ifdef QWEN4_MODEL_TARGET
-  // Qwen4 has kHidden=2048 (steps=32) and kMoeInter=512 (steps=8): D=4 divides both 32 and 8 (D=5 traps).
-  // NP=2 adds compact 2-row and 4-row K4 bodies so 2..4-row routed experts at R=8..16 avoid the 8-row body;
-  // cbd=2 merges 2 down column blocks (8 KB, 16 steps) to halve down-unit atomics and fences;
-  // packed_grid=60 caps R=9..16 persistent blocks below 2/CU (80) to curb global atomic and L2 contention.
-  return hold ? MoeSgShape{4, 2, 6, 16 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
+  // Qwen4 has kHidden=2048 (steps=32) and kMoeInter=512 (steps=8): D=2 beats D=4 across R=1..16 on gfx1151
+  // (half I-cache footprint, <= 168 VGPRs, 4..6 blocks/WGP, 0 spills across all 7 width pairs).
+  // NP=2 keeps compact 1/2/4/R bodies; cbd=2 merges 2 down column blocks; packed_grid=60 saturates R=24..32.
+  return hold ? MoeSgShape{2, 2, 6, 16 << 8 | 27, 50, 2, 60} : MoeSgShape{2, 1};
 #else
   // Flash-Next has kHidden=2560 (steps=40, kSgDnUnits=40) and kMoeInter=640 (steps=10): D=5 divides both 40 and 10,
   // NP=2 (compact 1/2/4/R K4 bodies) + cbd=2 (8 KB down units) + packed_grid=60 won -1.41 ms/pass at C=1 MTP-7 and
@@ -87,10 +167,13 @@ inline constexpr bool MoeSgHoldsLookahead(int mode) {
   return MoeSgCtlNeeded(mode) && (MoeSgModeShape(mode).opt & 8) != 0;
 }
 
-// The grid cap of a mode for a pass (0: none). Decode/verify passes (1..8 rows) use `grid`; packed passes (9..32 rows)
-// use `packed_grid` (0 = full grid on Flash-Next, 60 blocks on Qwen4).
+// The grid cap of a mode for a pass (0: none). Decode/verify passes (2..8 rows) use `grid` (40 at R = 1 on Qwen4);
+// packed passes (9..32 rows) use `packed_grid` (60 blocks on both Qwen4 and Flash-Next).
 inline constexpr int MoeSgGridCap(int mode, int pass_rows) {
   const MoeSgShape s = MoeSgModeShape(mode);
+#ifdef QWEN4_MODEL_TARGET
+  if (pass_rows == 1 && (mode == kMoeB128Hold || mode == kMoeB128Stage)) return 40;
+#endif
   return pass_rows <= 8 ? s.grid : s.packed_grid;
 }
 
@@ -121,14 +204,15 @@ MOE_SG_SWITCH_HD inline constexpr MoeSgStageLdsMap MoeSgStageLaneLds(int lane) {
   return {sp, 8 * q0 + 2 * g + hi, 8 * (q0 + 1) + 2 * g + hi};
 }
 
-// Packs up to 4 activation row indices into one wave-uniform 32-bit word (1 byte per compact row).
+// Packs up to 8 activation row indices (0..7) into one wave-uniform 32-bit word (4 bits per compact row).
+inline constexpr uint32_t kMoeSgStageSharedRowPack = 0x76543210u;
 MOE_SG_SWITCH_HD inline constexpr uint32_t MoeSgStagePackRows(const int* rows, int count) {
   uint32_t packed = 0u;
-  for (int i = 0; i < count && i < kMoeSgStageMaxR; ++i) packed |= (uint32_t(rows[i] & 0xff) << (8 * i));
+  for (int i = 0; i < count && i < kMoeSgStageMaxR; ++i) packed |= (uint32_t(rows[i] & 0xf) << (4 * i));
   return packed;
 }
 MOE_SG_SWITCH_HD inline constexpr int MoeSgStageUnpackRow(uint32_t packed, int r) {
-  return int((packed >> (8 * r)) & 0xffu);
+  return int((packed >> (4 * r)) & 0xfu);
 }
 
 // Number of down-unit arrivals expected per 128-column Hadamard combine block (`blk = cb / 8`).

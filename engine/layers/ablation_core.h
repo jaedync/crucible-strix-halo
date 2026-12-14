@@ -290,8 +290,9 @@ inline AblationSet ParseAblationForGeometry(const std::vector<uint8_t>& bytes, c
         Reject(name + " must have shape [" + std::to_string(width) + "] or [2, " + std::to_string(width) + "]");
       }
       const int64_t elems = int64_t(rank) * int64_t(width);
-      if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] - offsets[0] != elems * 4 ||
-          uint64_t(offsets[1]) > payload_bytes) {
+      if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0] ||
+          uint64_t(offsets[1]) > payload_bytes ||
+          uint64_t(offsets[1]) - uint64_t(offsets[0]) != uint64_t(elems) * 4) {
         Reject("data_offsets of " + name + " lie outside the payload or do not match the shape");
       }
       auto& slot = found[{layer, kind}][part == 'a' ? 0 : 1];
@@ -441,6 +442,29 @@ inline void AblateLinearRefFp64(const float* y_in, const float* x_in, int read_w
     }
     y_out[d] = v;
   }
+}
+
+// Builds the 64-bit stock row bitmask for a batch where row_ablate[r] is true iff row r is ablated.
+// Sets any_ablate=false and returns 0 for all-stock batches of any size (including R > 64).
+// Throws std::invalid_argument only when a mixed batch has a stock row at index >= 64.
+inline uint64_t BuildBatchStockMask(const std::vector<bool>& row_ablate, bool& any_ablate) {
+  any_ablate = false;
+  bool has_high_stock = false;
+  uint64_t stock_mask = 0;
+  for (size_t r = 0; r < row_ablate.size(); ++r) {
+    if (row_ablate[r]) {
+      any_ablate = true;
+    } else if (r >= 64) {
+      has_high_stock = true;
+    } else {
+      stock_mask |= (1ull << r);
+    }
+  }
+  if (!any_ablate) return 0;
+  if (has_high_stock) {
+    throw std::invalid_argument("mixed stock/ablated batch exceeds 64-row stock_mask capacity");
+  }
+  return stock_mask;
 }
 
 }  // namespace crucible

@@ -12,6 +12,7 @@
 #include "../runtime/draft_accept.h"
 #include "../runtime/draft_value.h"
 #include "../runtime/dflash_lookup_greedy.h"
+#include "../exl3/safetensors.h"
 #include "../layers/moe_routing_config.h"
 #include "../runtime/gen_options.h"
 #include "version.h"
@@ -194,6 +195,65 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
   const int limit = o.draft_dense ? kVocab : kVocab / 128;
   if (!f || !ValidDraftSelection(blocks, limit)) {
     std::fprintf(stderr, "draft selection %s needs sorted unique IDs in [0, %d)\n", o.draft_blocks.c_str(), limit);
+    return 2;
+  }
+  return 0;
+}
+
+// Returns true when <ckpt_dir>/config.json identifies a dense (non-MoE) model:
+// top-level or nested text_config model_type "qwen4"/"qwen4_text", or explicit num_experts == 0.
+inline bool CheckpointIsDenseConfig(const std::string& ckpt_dir) {
+  const std::filesystem::path cfg_path = std::filesystem::path(ckpt_dir) / "config.json";
+  std::ifstream f(cfg_path);
+  if (!f) return false;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  const std::string text = ss.str();
+  try {
+    st::Scanner sc(text, cfg_path.string(), /*throw_on_error=*/true);
+    std::string top_type, text_type;
+    bool num_experts_zero = false;
+    auto parse_obj = [&](auto& self, bool in_text) -> void {
+      sc.Expect('{');
+      while (!sc.Peek('}')) {
+        const std::string key = sc.Str();
+        sc.Expect(':');
+        if (key == "model_type" && sc.Peek('"')) {
+          const std::string val = sc.Str();
+          if (in_text) text_type = val;
+          else top_type = val;
+        } else if (key == "num_experts") {
+          if (sc.Peek('-') || (sc.Peek('0') || sc.Peek('1') || sc.Peek('2') || sc.Peek('3') || sc.Peek('4') ||
+                              sc.Peek('5') || sc.Peek('6') || sc.Peek('7') || sc.Peek('8') || sc.Peek('9'))) {
+            if (sc.Int() == 0) num_experts_zero = true;
+          } else {
+            sc.Skip();
+          }
+        } else if (!in_text && key == "text_config" && sc.Peek('{')) {
+          self(self, true);
+        } else {
+          sc.Skip();
+        }
+        sc.Separator('}');
+      }
+      sc.Expect('}');
+    };
+    parse_obj(parse_obj, false);
+    if (top_type == "qwen4" || top_type == "qwen4_text" ||
+        text_type == "qwen4" || text_type == "qwen4_text") {
+      return true;
+    }
+    return num_experts_zero;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+// Validates checkpoint-dependent CLI flags before setting process env vars or loading weights.
+inline int CheckGenCheckpointOptions(const std::string& ckpt_dir, const GenOptions& o) {
+  if ((o.moe_top_k_set || o.moe_alpha_norm_set) && CheckpointIsDenseConfig(ckpt_dir)) {
+    std::fprintf(stderr,
+                 "--moe-top-k and --moe-alpha-norm apply only to MoE models; remove them for dense checkpoints\n");
     return 2;
   }
   return 0;
@@ -675,6 +735,7 @@ inline int GenJobsCommand(int argc, char** argv) {
     return 2;
   }
   const GenOptions& load = jobs.front().options;
+  if (const int rc = CheckGenCheckpointOptions(argv[2], load)) return rc;
   if (load.moe_top_k_set) setenv("CRUCIBLE_MOE_TOP_K", std::to_string(load.moe_top_k).c_str(), 1);
   if (load.moe_alpha_norm_set) setenv("CRUCIBLE_MOE_ALPHA_NORM", load.moe_alpha_norm ? "1" : "0", 1);
   std::optional<crucible::LmHeadLoraHost> lora_host;
@@ -788,6 +849,7 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
     return 2;
   }
   if (const int rc = CheckGenOptions(o, blocks)) return rc;
+  if (const int rc = CheckGenCheckpointOptions(argv[2], o)) return rc;
   if (o.moe_top_k_set) setenv("CRUCIBLE_MOE_TOP_K", std::to_string(o.moe_top_k).c_str(), 1);
   if (o.moe_alpha_norm_set) setenv("CRUCIBLE_MOE_ALPHA_NORM", o.moe_alpha_norm ? "1" : "0", 1);
   std::optional<crucible::LmHeadLoraHost> lora_host;

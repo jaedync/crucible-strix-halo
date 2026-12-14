@@ -7,7 +7,7 @@
 
 namespace crucible {
 void LaunchMoeFusedWideR34AModular(int R, const MoeFusedLaunchArgs& a) {
-  if (R == 3) LaunchMoeFusedWideRange<3, 0, 4>(a);
-  else LaunchMoeFusedWideRange<4, 0, 4>(a);
+  if (R == 3) LaunchMoeFusedWideRange<3, 0, kWideMoeGroupASize>(a);
+  else LaunchMoeFusedWideRange<4, 0, kWideMoeGroupASize>(a);
 }
 }  // namespace crucible

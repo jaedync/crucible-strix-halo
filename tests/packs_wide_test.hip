@@ -403,7 +403,12 @@ double BitsDiffer(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b
 template <int RM, int KMAX>
 void MoeCase(int M) {
   const int I = 256, O = 128;
-  const std::vector<int> widths = KMAX == kPrefillMoeK7Half ? std::vector<int>{3, 35, 7} : std::vector<int>{4, 5, KMAX};
+  const std::vector<int> widths =
+      KMAX == kPrefillMoeK7Half ? std::vector<int>{3, 35, 7}
+      : KMAX == kPrefillMoeK8Half ? std::vector<int>{3, 5, 35, 8}
+      : KMAX == kPrefillMoeK6Low  ? std::vector<int>{2, 25, 3, 5, 6}
+      : KMAX == 5                 ? std::vector<int>{3, 4, 5}
+                                  : std::vector<int>{4, 5, KMAX};
   std::vector<Mat> mats;
   std::vector<std::vector<__half>> xs;
   for (size_t n = 0; n < widths.size(); ++n) {
@@ -437,6 +442,28 @@ void MoeCase(int M) {
       Report(BitsDiffer(half[k], half7[n]) == 0, "prefill-moe K7half=KMAX7", same[n].K, RM, M, 16,
              BitsDiffer(half[k], half7[n]));
     }
+  } else if constexpr (KMAX == kPrefillMoeK8Half) {
+    const std::vector<Mat> same{mats[0], mats[1], mats[3]};
+    const std::vector<std::vector<__half>> same_x{xs[0], xs[1], xs[3]};
+    const auto full8 = MoeLaunch<RM, 8, false>(same, same_x, M);
+    const auto half8 = MoeLaunch<RM, 8, true>(same, same_x, M);
+    const size_t idx[3] = {0, 1, 3};
+    for (size_t n = 0; n < same.size(); ++n) {
+      const size_t k = idx[n];
+      Report(BitsDiffer(full[k], full8[n]) == 0, "prefill-moe K8half=KMAX8", same[n].K, RM, M, 32,
+             BitsDiffer(full[k], full8[n]));
+      Report(BitsDiffer(half[k], half8[n]) == 0, "prefill-moe K8half=KMAX8", same[n].K, RM, M, 16,
+             BitsDiffer(half[k], half8[n]));
+    }
+  } else if constexpr (KMAX == kPrefillMoeK6Low) {
+    const std::vector<Mat> same{mats[3]};
+    const std::vector<std::vector<__half>> same_x{xs[3]};
+    const auto full5 = MoeLaunch<RM, 5, false>(same, same_x, M);
+    const auto half5 = MoeLaunch<RM, 5, true>(same, same_x, M);
+    Report(BitsDiffer(full[3], full5[0]) == 0, "prefill-moe K6low=KMAX5", 5, RM, M, 32,
+           BitsDiffer(full[3], full5[0]));
+    Report(BitsDiffer(half[3], half5[0]) == 0, "prefill-moe K6low=KMAX5", 5, RM, M, 16,
+           BitsDiffer(half[3], half5[0]));
   }
 }
 
@@ -534,21 +561,162 @@ void MoeBodyPair() {
   }
 }
 
+// ---- 6. Full MoeFusedKernelWide end-to-end (gate/up + mid + down, including split KRDN != KR and KR == KS) ----
+
+void CpuWht128(double* v) {
+  for (int step = 1; step < 128; step <<= 1) {
+    for (int i = 0; i < 128; i += 2 * step) {
+      for (int j = 0; j < step; ++j) {
+        const double a = v[i + j], b = v[i + j + step];
+        v[i + j] = a + b;
+        v[i + j + step] = a - b;
+      }
+    }
+  }
+}
+
+double CpuFusedWideJobErr(const Mat& mg, const Mat& mu, const Mat& md,
+                          const std::vector<__half>& xg, const std::vector<__half>& xu,
+                          const std::vector<__half>& svh_g, const std::vector<__half>& svh_u,
+                          const std::vector<__half>& suh_d, int rows, const std::vector<float>& got) {
+  const double had_norm = 1.0 / std::sqrt(128.0);
+  std::vector<__half> xh_d((size_t)rows * kMoeInter);
+  for (int r = 0; r < rows; ++r) {
+    std::vector<double> gp(kMoeInter, 0.0), up(kMoeInter, 0.0);
+    for (int c = 0; c < kMoeInter; ++c) {
+      double sg = 0.0, su = 0.0;
+      for (int i = 0; i < kHidden; ++i) {
+        sg += Value(xg[(size_t)r * kHidden + i]) * mg.w[(size_t)i * kMoeInter + c];
+        su += Value(xu[(size_t)r * kHidden + i]) * mu.w[(size_t)i * kMoeInter + c];
+      }
+      gp[c] = sg;
+      up[c] = su;
+    }
+    for (int blk = 0; blk < kMoeInter; blk += 128) {
+      CpuWht128(&gp[blk]);
+      CpuWht128(&up[blk]);
+      double mv[128];
+      for (int j = 0; j < 128; ++j) {
+        const double g = gp[blk + j] * had_norm * Value(svh_g[blk + j]);
+        const double u = up[blk + j] * had_norm * Value(svh_u[blk + j]);
+        const double silu = g / (1.0 + std::exp(-g));
+        const float h1 = __half2float(__float2half(float(silu * u)));
+        mv[j] = double(__half2float(__float2half(h1 * float(Value(suh_d[blk + j])))));
+      }
+      CpuWht128(mv);
+      for (int j = 0; j < 128; ++j) xh_d[(size_t)r * kMoeInter + blk + j] = __float2half(float(mv[j] * had_norm));
+    }
+  }
+  return GemmError(md, xh_d, rows, got);
+}
+
+template <int R, int KR, int KS, int KRDN, int CACHE, int XC>
+void MoeFusedWideEndToEnd(int routed_rows, bool mutate_dn = false) {
+  const Mat rg = RandomMat(kHidden, kMoeInter, KR, 1001 + KR * 7 + R);
+  const Mat ru = RandomMat(kHidden, kMoeInter, KR, 1002 + KR * 7 + R);
+  Mat rd = RandomMat(kMoeInter, kHidden, KRDN, 1003 + KRDN * 7 + R);
+  const Mat sg = RandomMat(kHidden, kMoeInter, KS, 1004 + KS * 7 + R);
+  const Mat su = RandomMat(kHidden, kMoeInter, KS, 1005 + KS * 7 + R);
+  const Mat sd = RandomMat(kMoeInter, kHidden, KS, 1006 + KS * 7 + R);
+  std::vector<uint32_t> rd_tiles_gpu = rd.tiles;
+  if (mutate_dn) rd_tiles_gpu[rd_tiles_gpu.size() / 2 + 5] ^= 0x00100000u;
+
+  const auto r_xg = Half(Random((size_t)routed_rows * kHidden, .1f, 2001 + R));
+  const auto r_xu = Half(Random((size_t)routed_rows * kHidden, .1f, 2002 + R));
+  const auto s_xg = Half(Random((size_t)R * kHidden, .1f, 2003 + R));
+  const auto s_xu = Half(Random((size_t)R * kHidden, .1f, 2004 + R));
+  const auto r_svh_g = Half(Random(kMoeInter, 1.f, 2011)), r_svh_u = Half(Random(kMoeInter, 1.f, 2012));
+  const auto r_suh_d = Half(Random(kMoeInter, 1.f, 2013));
+  const auto s_svh_g = Half(Random(kMoeInter, 1.f, 2014)), s_svh_u = Half(Random(kMoeInter, 1.f, 2015));
+  const auto s_suh_d = Half(Random(kMoeInter, 1.f, 2016));
+
+  Buffer<uint32_t> d_rg(rg.tiles), d_ru(ru.tiles), d_rd(rd_tiles_gpu);
+  Buffer<uint32_t> d_sg(sg.tiles), d_su(su.tiles), d_sd(sd.tiles);
+  Buffer<__half> d_rxg(r_xg), d_rxu(r_xu), d_sxg(s_xg), d_sxu(s_xu);
+  Buffer<__half> d_rsvg(r_svh_g), d_rsvu(r_svh_u), d_rsud(r_suh_d);
+  Buffer<__half> d_ssvg(s_svh_g), d_ssvu(s_svh_u), d_ssud(s_suh_d);
+  Buffer<float> p_rg((size_t)routed_rows * kMoeInter), p_ru((size_t)routed_rows * kMoeInter),
+      p_rd((size_t)routed_rows * kHidden);
+  Buffer<float> p_sg((size_t)R * kMoeInter), p_su((size_t)R * kMoeInter), p_sd((size_t)R * kHidden);
+  p_rg.Nan(); p_ru.Nan(); p_rd.Nan(); p_sg.Nan(); p_su.Nan(); p_sd.Nan();
+
+  auto make_job = [&](uint32_t* t, __half* xh, __half* suh, __half* svh, float* p, int I, int O, int K, int rows) {
+    LinJob j{};
+    j.tiles = t; j.xh = xh; j.suh = suh; j.svh = svh; j.partial = p;
+    j.cache_policy = CACHE; j.I = I; j.O = O; j.K = K; j.S = 1; j.R = rows;
+    return j;
+  };
+  std::vector<LinJob> gu_jobs = {
+      make_job(d_rg.p, d_rxg.p, nullptr, d_rsvg.p, p_rg.p, kHidden, kMoeInter, KR, routed_rows),
+      make_job(d_ru.p, d_rxu.p, nullptr, d_rsvu.p, p_ru.p, kHidden, kMoeInter, KR, routed_rows),
+      make_job(d_sg.p, d_sxg.p, nullptr, d_ssvg.p, p_sg.p, kHidden, kMoeInter, KS, R),
+      make_job(d_su.p, d_sxu.p, nullptr, d_ssvu.p, p_su.p, kHidden, kMoeInter, KS, R),
+  };
+  std::vector<LinJob> dn_jobs = {
+      make_job(d_rd.p, nullptr, d_rsud.p, nullptr, p_rd.p, kMoeInter, kHidden, KRDN, routed_rows),
+      make_job(d_sd.p, nullptr, d_ssud.p, nullptr, p_sd.p, kMoeInter, kHidden, KS, R),
+  };
+  constexpr int ib = kMoeItemBlocks<kMoeCols>;
+  std::vector<GemvItem> gu_items, dn_items;
+  for (int ji = 0; ji < 4; ++ji)
+    for (int b = 0; b < kMoeInter / 16; b += ib) gu_items.push_back({ji, 0, b, std::min(ib, kMoeInter / 16 - b)});
+  for (int ji = 0; ji < 2; ++ji)
+    for (int b = 0; b < kHidden / 16; b += ib) dn_items.push_back({ji, 0, b, std::min(ib, kHidden / 16 - b)});
+  Buffer<LinJob> d_gu(gu_jobs), d_dn(dn_jobs);
+  Buffer<GemvItem> d_gui(gu_items), d_dni(dn_items);
+  Buffer<unsigned> d_done(std::vector<unsigned>{0u, 0u});
+
+  const size_t gu_lds = (size_t)R * (kHidden / 16) * 32;
+  const size_t dn_lds = (size_t)R * (kMoeInter / 16) * 32;
+  const size_t lds = MoeFusedLds(R, XC, gu_lds, dn_lds);
+  hipLaunchKernelGGL((MoeFusedKernelWide<R, KR, KS, kMoePf, CACHE, kMoeCols, XC, KRDN>),
+                     dim3(gu_items.size() + dn_items.size()), dim3(256), lds, 0,
+                     d_gu.p, d_gui.p, (int)gu_items.size(), d_dn.p, d_dni.p, (int)dn_items.size(), d_done.p);
+  CheckLaunch();
+
+  const double er = CpuFusedWideJobErr(rg, ru, rd, r_xg, r_xu, r_svh_g, r_svh_u, r_suh_d, routed_rows, p_rd.Get());
+  const double es = CpuFusedWideJobErr(sg, su, sd, s_xg, s_xu, s_svh_g, s_svh_u, s_suh_d, R, p_sd.Get());
+  if (mutate_dn) {
+    Report(!(er < 1e-4), "moe-fused-wide split dn mutant rejected", KRDN, R, routed_rows, KS, er);
+  } else {
+    Report(er < 1e-4, XC ? "moe-fused-wide-chunked routed" : "moe-fused-wide routed", KR * 100 + KRDN, R, routed_rows,
+           KS, er);
+    Report(es < 1e-4, XC ? "moe-fused-wide-chunked shared" : "moe-fused-wide shared", KR * 100 + KRDN, R, R, KS, es);
+  }
+}
+
 }  // namespace
 
 int main() {
-  DecodeCase<2>(); DecodeCase<3>(); DecodeCase<4>(); DecodeCase<5>();
+  DecodeCase<2>(); DecodeCase<25>(); DecodeCase<3>(); DecodeCase<4>(); DecodeCase<5>();
   DecodeCase<6>(); DecodeCase<7>(); DecodeCase<8>(); DecodeCase<35>();
   for (const int K : {3, 6, 7, 8}) GemvCases(K);
   for (const int K : {3, 6, 7, 8}) FrontGemvCases(K);
   PrefillCases<7>();
   PrefillCases<8>();
+  MoeCases<5>();
   MoeCases<7>();
   MoeCases<8>();
+  MoeCases<kPrefillMoeK6Low>();
   MoeCases<kPrefillMoeK7Half>();
+  MoeCases<kPrefillMoeK8Half>();
   MoeBodyPair<3>();
   MoeBodyPair<35>();
   MoeBodyPair<4>();
+  // End-to-end MoeFusedKernelWide checks for all 5 new v0.44.25 formats (v2-24GB, v2-16GB, MTP0, Flash-Next sc).
+  constexpr int kTestChunk = (kHidden / 16) % kMoeChunk == 0 ? kMoeChunk : 0;
+  MoeFusedWideEndToEnd<1, 4, 5, 4, 0, 0>(1);
+  MoeFusedWideEndToEnd<4, 4, 5, 4, 4, 0>(3);
+  MoeFusedWideEndToEnd<1, 25, 5, 25, 0, 0>(1);
+  MoeFusedWideEndToEnd<4, 25, 5, 25, 4, kTestChunk>(3);
+  MoeFusedWideEndToEnd<1, 4, 4, 4, 0, 0>(1);
+  MoeFusedWideEndToEnd<4, 4, 4, 4, 4, 0>(2);
+  MoeFusedWideEndToEnd<1, 3, 8, 5, 0, 0>(1);
+  MoeFusedWideEndToEnd<4, 3, 8, 5, 4, kTestChunk>(3);
+  MoeFusedWideEndToEnd<1, 35, 8, 5, 0, 0>(1);
+  MoeFusedWideEndToEnd<4, 35, 8, 5, 4, kTestChunk>(3);
+  MoeFusedWideEndToEnd<8, 35, 8, 5, 4, kTestChunk>(5);
+  MoeFusedWideEndToEnd<4, 35, 8, 5, 0, 0>(3, /*mutate_dn=*/true);
   std::printf("packs_wide_test: %d cases, %d failures: %s\n", cases, failures, failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }

@@ -16,7 +16,8 @@ template<class Experts> inline bool PrefillMoePairKSet(bool k6, int sg, int su, 
 // prefill-moe: the KMAX codes (PrefillMoeKmax) that the 192-row tile kernels hold (prefill_moe_tile.h): every
 // code of the RM6 MoE GEMM kernels, so every K set of kSupportedMoeWidths. 0 (no kernel set) keeps trunk's path.
 constexpr bool PrefillMoeTileKmax(int kmax) {
-  return kmax==5 || kmax==6 || kmax==7 || kmax==8 || kmax==kPrefillMoeK7Half || kmax==kPrefillMoeK6Low;
+  return kmax==5 || kmax==6 || kmax==7 || kmax==8 || kmax==kPrefillMoeK7Half || kmax==kPrefillMoeK8Half ||
+         kmax==kPrefillMoeK6Low;
 }
 // prefill-rows: the fewest launch rows of the tile path. On Flash-Next (512 experts, top-10), 4,096 rows gives
 // ~80 rows/expert so the 192-row items start at 8,192 (prefill-moe.md 14). On Qwen4 (256 experts, top-8), 3,072

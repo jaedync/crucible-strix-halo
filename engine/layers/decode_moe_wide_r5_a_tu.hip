@@ -6,5 +6,5 @@
 #include "moe_rows.h"
 
 namespace crucible {
-void LaunchMoeFusedWideR5AModular(const MoeFusedLaunchArgs& a) { LaunchMoeFusedWideRange<5, 0, 4>(a); }
+void LaunchMoeFusedWideR5AModular(const MoeFusedLaunchArgs& a) { LaunchMoeFusedWideRange<5, 0, kWideMoeGroupASize>(a); }
 }  // namespace crucible

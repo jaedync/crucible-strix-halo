@@ -282,22 +282,13 @@ inline FamilyAblationPass MakeSingleRowAblationPass(const FamilyDeviceAblation* 
 }
 
 // Builds a FamilyAblationPass for a batch of rows where row_ablate[r] is true iff row r is ablated.
-// Returns an inactive pass when every row is stock (zero kernel launches, 0-ULP stock invariance).
+// Returns an inactive pass when every row is stock (zero kernel launches, 0-ULP stock invariance),
+// including batches with more than 64 all-stock rows.
 inline FamilyAblationPass MakeBatchAblationPass(const FamilyDeviceAblation* abl, const std::vector<bool>& row_ablate) {
   if (!abl || !abl->Active()) return {};
   if (!abl->request_mode) return {abl, 0};
   bool any_ablate = false;
-  uint64_t stock_mask = 0;
-  for (size_t r = 0; r < row_ablate.size(); ++r) {
-    if (row_ablate[r]) {
-      any_ablate = true;
-    } else {
-      if (r >= 64) {
-        throw std::invalid_argument("mixed stock/ablated batch exceeds 64-row stock_mask capacity");
-      }
-      stock_mask |= (1ull << r);
-    }
-  }
+  const uint64_t stock_mask = BuildBatchStockMask(row_ablate, any_ablate);
   if (!any_ablate) return {};
   return {abl, stock_mask};
 }
