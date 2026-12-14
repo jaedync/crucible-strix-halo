@@ -61,8 +61,8 @@ same form of `--model-name`) or with the body field `"crucible_ablate": true`. `
 names only then. On a stock engine both forms get HTTP 400, never a stock answer.
 Use `GET /v1/crucible/version` to get the Crucible version and the git commit. `GET /v1/models` also has
 `crucible_version`.
-The server tells you at start when a newer release exists (one request a day to GitHub). Turn it off with
-`--no-update-check` or `CRUCIBLE_NO_UPDATE_CHECK=1`.
+The unified Rust server makes no outbound update requests at start; `--no-update-check` and
+`CRUCIBLE_NO_UPDATE_CHECK=1` are accepted as compatibility no-ops. Run `./crucible update --check` to check GitHub for a newer release (see [Updates](UPDATES.md)).
 Use `GET /health` for a readiness check: it answers `{"status":"ok","sessions":N,"context":C}` with the real slot count
 and `--ctx` (HTTP 503 if the engine has stopped). The memory fit at start can make them smaller than the request
 (`--fit`).

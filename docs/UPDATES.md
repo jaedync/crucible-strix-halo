@@ -84,7 +84,9 @@ The self-test checks the CPU part only. To add a short GPU test (a few greedy to
 stop the server and run `make update CKPT="$CKPT"`. This release stores token IDs for the 3.05 and 4.05 packs. A pack
 with no stored token IDs is skipped, and the command says so.
 
-**Automatic updates (off by default).** Nothing in this repository turns them on. To turn them on, run these three
+## Automatic updates
+
+Automatic updates are off by default. Nothing in this repository turns them on. To turn them on, run these three
 commands in your clone. They install a systemd user timer that runs `./crucible update --yes --unattended` once a day at about 04:00:
 
 ```sh

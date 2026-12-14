@@ -185,5 +185,5 @@ docker run --rm --name crucible \
 
 ## Updates
 
-The image sets `CRUCIBLE_NO_UPDATE_CHECK=1`, because a container does not update itself.
-For a new release, build again with a new `CRUCIBLE_VERSION`. `make update` does not apply to the image.
+The unified Rust server makes no outbound update requests at start, and the image sets `CRUCIBLE_NO_UPDATE_CHECK=1` for compatibility.
+For a new release, build the image again with a new `CRUCIBLE_VERSION`. Host `./crucible update` does not apply inside a container image.
